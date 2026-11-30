@@ -1,0 +1,213 @@
+# Column structs: several parallel arrays in one growable
+
+Status: proposal, not implemented (2026-11-30). Inputs: [research_dictionary.md](research_dictionary.md) "Result",
+[soa.md](soa.md), [root_structs.md](root_structs.md), [nested_growth.md](nested_growth.md) 4.5,
+[ownership.md](ownership.md) 11 (`sealed`), ImTools.cs of FastExpressionCompiler (`SmallMap`, `SmallSet`).
+
+**Problem.** The dictionary is 1.7-4x faster on misses with its tags in an array of their own
+(research_dictionary.md, Result 1: miss 2.73 least / 1.72 median at 1M, 1.96 / 3.98 at 100K),
+but two arrays make it a `root struct`, which cannot be a field or a result
+(`error: root struct R can only be owned by a local or global variable`), and the repository's own
+users need both (`Interpreter { variables: dictionary<...> }`, `fn count(...) -> dictionary<Code, i32>`).
+A set as `dictionary<K, E>` pays for `E`: `struct E {}` is one C byte (`uint8_t gs_empty`), and a
+zero-size value cannot be a field (`error: field z of struct S cannot be a zero-length array: u8[0] (§3.4)`).
+
+## 1. Why a struct owns one growable
+
+* Spec §1.3(2): "At most one *resizable* value is live per stack, and for its entire lifetime it is
+  the topmost value on that stack." Growth is `S.top += size`, and "no capacity checks are emitted".
+* Spec §1.2: "Growth never moves memory; references into a data stack are stable." References and
+  slices into a `[>..]` survive every push; that is the guarantee the language is built on.
+* Two growables on one stack: the lower one cannot grow without moving the upper one, which moves
+  bytes that references and views point into. nested_growth.md 4.5 rejects that ("it moves bytes
+  that references may point into, so every reference into the tape past the insertion point would
+  dangle").
+* Two growables on two stacks inside one value: the value is no longer one byte image. C.2's
+  "frame object" (fixed fields + one tail header, elements on one stack) and C.3's "move the
+  elements where an array moves its elements" assume one destination stack; a result (§7.3), a
+  by-value parameter, a generic `T` and a copy would each need N destination stacks. That is
+  exactly what `root struct` gives up (§3.4: "never ... a parameter, or a result").
+
+So the rule is about **regions**, not arrays: an ordinary value owns at most one growing region.
+Nothing says that region must hold one array.
+
+## 2. Options
+
+| | semantics | syntax sketch | compiler cost | run-time cost |
+|---|---|---|---|---|
+| **(a) column structs** | one growable region holds N parallel columns with one `len`; rows grow and shrink together | `columns struct R { meta: u32, kv: KV }` and `R[>..<]` | ~450-600 lines (below) | none on access; push = N stores; one bounds check covers all columns |
+| (b) several growables per struct | each on its own stack, as root fields, but by value | `struct D { a: u32[>..<], b: KV[>..<] }` | thousands: N-stack results, params, copies, generics (soa.md's full SoA was estimated at 2,300 lines for the same reason) | N stacks per live value; hidden stack args ×N; 4K aliasing between columns (soa.md: 2x) |
+| (c) groups in one array | Swiss-style `{ tags: u32[8], slots: KV[8] }[>..<]` | today | 0 | measured **slower** at 1M on every op (insert 0.81, hit 0.93, miss 0.88): 160 B groups, `i >> 3`, `i & 7` |
+| (d) zero-size fields | `struct E {}` takes 0 bytes as a field or column | `dictionary<K, E>` | ~150-250 lines | `dictionary<u64, E>` slot 16 -> 8 B (+4 B tag column) |
+
+**(a) placement inside the region: split, not packed.** The packed form (`[col0 cap][col1 cap]`,
+moved apart on growth) is the obvious one and breaks §1.2: every growth past capacity moves
+columns 1..N-1, so a push would invalidate views like a shrink. The region above a live resizable
+already belongs to it up to the end of the reservation (§1.3(2)). At construction the group takes
+`L = (remaining bytes - stagger) / sum(column sizes)` rows and places the columns back to back
+so that the last one ends at the reservation's end (the slack goes below column 0), with column k
+moved down by `k * 4096 / N` bytes against 4K aliasing (soa.md Measurements). Growth never moves anything, as for `[>..]`; pages are committed on touch (C.4).
+Push stores the last non-empty column first, so running out of rows faults in the guard gap
+as any growth does: still no capacity check. Every
+column gets its share of the same bytes an array-of-structs would get, so `L` equals the AoS
+array's limit. `S.top` is set to the region end while the group lives (`trim_memory` must not
+discard column pages; todo: trim per column).
+
+**(b)** is root structs by value: rejected for the cost, and because (a) covers every measured use.
+**(c)** keeps the API and is measured to lose; rejected. **(d)** is independent and small; with (a),
+a zero-size *column* vanishes for free (no pointer, no stores).
+
+## 3. Recommendation: (a) column structs + (d) zero-size fields
+
+### Syntax and rules
+
+```goose
+columns struct row<K, V> { sealed tag: u32, kv: slot<K, V> }   // two columns: tag, kv
+struct dictionary<K, V> { count: i64 = 0, t: row<K, V>[>..<] = [] }  // ordinary struct: a field, a result
+```
+
+* `columns` is contextual before `struct`, like `root`. Each **top-level field is one column**;
+  a struct-typed field stays packed inside its column (`kv` keeps key and value on one line). The
+  programmer chooses the split depth by nesting. A row value `row<K, V> { 0, s }` is an ordinary
+  fixed struct; only arrays of it are columnar. Columns are fixed-size (as §5.2 requires).
+* Array kinds: `R[>..<]`, `R[>..]`, `R[..k]`, `R[k]` (fixed: `[len][col0 k][col1 k]`, any field
+  position; it is SmallMap's inline part). Resizable kinds keep §3.4: a variable, param, result,
+  or the final field of an ordinary struct.
+* **Columns:** `xs.tag` is a slice `u32[:]` over the column, writable as the receiver is.
+  `xs.tag[i]`, `&xs.kv[i]`, `xs.kv[i].val += 1`, `for &t in xs.tag`, passing `xs.kv` to any
+  slice function: all existing rules (§3.10), views held by variables only (§5.2).
+  `xs.tag.len` is `xs.len`. Columns cannot grow on their own: `xs.tag.push` does not exist.
+  A field named like an array member (`len`, `push`, ...) is an error.
+* **Rows:** `xs.push(r)`, `xs.pop() -> R`, `xs.resize(n, r)`, `xs.clear()`, `xs.append(src)` scatter
+  a row value into every column. `xs[i]` reads a row by value (gather) and `xs[i] = r` writes one
+  (scatter); `&xs[i]` and `for &r in xs` are errors (no row has an address). `for r, i in xs`
+  iterates rows by value; the data-oriented loop is `for t, i in xs.tag`.
+* **Growth and shrink:** push never moves (split placement): views of every column stay valid as
+  for `[>..]`. `pop`/`resize` down/`clear` follow §5.2 with every column view counted as a view of
+  `xs`. Through a reference, `xs: row<K, V>[>..<]&` grows as §7.4 says (stack identity as today).
+* **Functions:** take `R[>..<]&` to grow, or a column slice `u32[:]` to read and write one column.
+  Results and by-value params move N column runs where an array moves one (C.3).
+* **sealed:** `sealed` on a field seals every column; `sealed` on a column seals that column, and
+  every row operation (push, pop, resize, clear, `xs[i] = r`) writes it, so those are file-only.
+  The dictionary seals `tag` and leaves `kv` open, since `get_or_insert` returns `V&` into it.
+* **Contracts and BCE:** one length, so `xs.tag.len == xs.kv.len` is not a contract but a fact the
+  checker rewrites (`.c.len` -> `.len`); Z3 sees one length variable. A checked `i < xs.len` covers
+  `xs.tag[i]` and `xs.kv[i]` (the root-struct variant checks both arrays separately).
+* **(d):** a type with no bytes of its own (`struct E {}`, a field-less variant) may be a struct
+  field or a column and takes 0 bytes there: C omits the member, a load yields the value, a store
+  through any path or `E&` emits nothing, `to_bytes` skips it; `index_of` and relative references
+  to it stay errors, and zero-size array *elements* stay forbidden.
+
+### SmallMap and SmallSet
+
+ImTools (abridged; 550 code lines for IEq, SmallMap and the SmallMap4/8/16 and SmallSet4/8/16 wrappers,
+plus the Stack/Size types elsewhere in the file):
+
+```csharp
+public struct SmallMap<K, TEntry, TEq, TStackCap, TStackHashes, TStackEntries, TEntries> where ... {
+    internal byte _capacityBitShift; internal int _count;
+    internal int[] _packedHashesAndIndexes;  // probe:5 | hash middle | entry index
+    internal TEntries _entries;              // SingleArrayEntries: TEntry[] doubled by Array.Resize
+    internal TStackHashes _stackHashes;      // Stack8<int>
+    internal TStackEntries StackEntries;     // Stack8<Entry<K, V>>
+}
+public struct SmallSet8<K, TEq>() where TEq : struct, IEq<K> {
+    public SmallMap<K, SmallMap.Entry<K>, TEq, Size8, Stack8<int>, Stack8<SmallMap.Entry<K>>,
+                    SmallMap.SingleArrayEntries<K, SmallMap.Entry<K>, TEq>> Set; }
+```
+
+Goose:
+
+```goose
+struct entry<K, V> { key: K, val: V }
+columns struct map_row<K, V> { h: u32, e: entry<K, V> }  // h: the hash (head) or packed meta (tail)
+struct small_map<K, V> {
+    count: i64 = 0,
+    head: map_row<K, V>[..8] = [],      // _stackHashes + StackEntries: scanned, no index
+    tail: map_row<K, V>[>..<] = [],     // _packedHashesAndIndexes + _entries; e dense in [0, count - 8)
+}
+// SmallSet<K> is small_map<K, E>: entry<K, E> is K bytes by (d), no Entry<K> twin, no wrappers.
+
+fn find<K, V>(m: small_map<K, V>&, key: K) -> entry<K, V>? {
+    let h = key.hash() as! u32;
+    if m.count <= 8 {                   // the head alone, by a scan of its hash column
+        for x, i in m.head.h { if x == h && m.head.e[i].key == key { return m.head.e[i]; } }
+        return null;
+    }
+    let mask = m.tail.len - 1;          // past 8, the tail's meta indexes head and tail entries
+    let mid = h & 0x7FFFFFF & ~(mask as u32);
+    var i = (h as i64) & mask;
+    var probe: u32 = 1;
+    loop {
+        let x = m.tail.h[i];
+        if x >> 27 < probe { return null; }
+        if x >> 27 == probe && (x & 0x7FFFFFF & ~(mask as u32)) == mid {
+            let j = (x as i64) & mask;
+            if j < 8 { if m.head.e[j].key == key { return m.head.e[j]; } }
+            else if m.tail.e[j - 8].key == key { return m.tail.e[j - 8]; }
+        }
+        i = (i + 1) & mask;
+        probe += 1;
+    }
+}
+```
+
+What is shorter, and why: 7 type parameters become 2 (`TEq` is `hash`/`==` found by UFCS, §11.1;
+`TStackCap`/`TStackHashes`/`TStackEntries` are one `[..8]` column array; `TEntries` is the growable
+column array); `IEntry`, `IEntries`, `IStack`, `ISize*`, `Use<T>`, the `Entry<K>` twin and six
+wrapper structs disappear; `GetSurePresentRef` (unchecked) becomes indexing the BCE pass proves.
+The probe and Robin Hood loops port line for line; the savings are all in the type plumbing.
+Memory: the entries column has the table's length (`L >= count * 8/7`) where ImTools doubles
+entries separately; the same order of slack. `ResizeHashes` becomes an in-place `tail.resize` plus
+the re-placement walk `dict_grow` already does (no second array, no GC).
+
+### Goose's dictionary
+
+Today's `dictionary_slot { key, val, tag }` becomes the two lines above with
+`struct slot<K, V> { key: K, val: V }`; the bodies are dictionary_soa.goose's with `d.tags` ->
+`d.t.tag` and `d.slots` -> `d.t.kv`, except the two places that change shape:
+
+```goose
+d.t.resize(cap, row<K, V> { 0, slot<K, V> { default<K>(), default<V>() } });  // was two resizes
+fn each<K, V, F>(d: dictionary<K, V>&) {
+    for t, i in d.t.tag { if t != 0 { F(d.t.kv[i].key, &d.t.kv[i].val); } }   // 16 tags per line
+}
+```
+
+It stays an ordinary struct, so its users and its API do not change, and `dictionary<u64, E>` is a
+set at 12 B/slot (8 B key + 4 B tag) instead of 16.
+
+## 4. Implementation plan
+
+1. **Parser, AST** (~40): `columns struct`; per-column `sealed` (the field rule already parses it).
+2. **Checker** (~200): `ValidateType` for columns structs (fixed columns, no member-name clash);
+   column member `xs.c` as a slice rooted at `xs`; row members via the existing array builtins with
+   a columns receiver; `&xs[i]`/`for &r` errors; §5.2 shrink scan counting column views; `sealed`
+   per column and row ops; `.c.len` -> `.len` for BCE and the contracts tier.
+3. **Codegen** (~250): header `{ T0 *c0; ...; int64_t len; }` in the frame object (C.2), so a column
+   slice is `{ c_k, len }` and every existing slice path works; construction computes `L` and the
+   staggered bases and sets `S.top`; push/resize scatter last-column-first; gather/scatter for
+   `xs[i]`; result and by-value moves per column; `[..k]`/`[k]` as a packed C struct of k-arrays.
+4. **(d) zero-size fields and columns** (~150-250): layout, loads, stores, `to_bytes`, render;
+   lift §3.4's field ban for types with no bytes; arrays keep it.
+5. **Spec and docs**: §3.3 table row, §3.4 bullet, §5.2 note on column views, C.2 layout, stdlib.md.
+6. **stdlib**: dictionary on a column array (~40 changed lines, API unchanged); calculator_interpreter
+   and knucleotide build unchanged.
+
+Tests: a runtime fixture of every member on a local, through a reference, on a global, as a struct
+tail, as a result and in a generic fn, with `// bce:` checks that one check covers both columns;
+a property test of random push/pop/resize/clear/`xs[i] = r` against two plain arrays;
+`test/errors_tc/` for `&xs[i]`, `xs.c.push`, a sealed column written outside, a zero-size array
+element; `stdlib_dictionary_model.goose` and `stdlib_dictionary_hashed.goose` unchanged and passing;
+a size check that `dictionary<u64, E>` uses 12 B per slot.
+
+Measure (dict_runs.py, paired builds, base = today's AoS dictionary, root-struct variant as a
+reference): miss, insert, insert reserved, hit, churn, iterate at 1M and 100K for u64 and string keys
+(expect the root variant's miss 2-4x and insert 1.1-1.4x, hit 0.9-1.0); `dictionary<u64, E>` against
+the hand 8 B set (today 1.3-1.7x slower; target under 1.2x); C lines of dict_bench, Goose-to-C time
+and gcc -O2 time (today 5568 lines, 0.55 s, 10.3 s); particles AoS vs a 7-column array (soa.md's
+kernel) to check the stagger.
+
+Not checked: the split placement on wasm (no reservation: it would need the packed, moving form
+behind a capacity check); per-column `trim_memory`; `for &r in xs` as a place alias (soa.md's first
+extension) is left out.
