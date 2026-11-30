@@ -461,6 +461,179 @@ GS_API void gs_qfree(gs_queue *q) {
     *q = NULL;
 }
 
+/* ---------------------------------------------------------------------------
+   par for (docs/design/child_threads.md). The chunks of a loop whose body the
+   compiler showed to store only to the elements its own iteration owns
+   (par.h) run on a pool of native threads of this program: made at the first
+   such loop, GOOSE_THREADS of them in all with the caller (default
+   hardware_threads()), never stopped, parked on a condition between loops.
+   The loop's range is cut into one chunk per thread, at multiples of `grain`
+   iterations (so two chunks never store into one cache line of the array
+   they write), which the threads and the caller take from one counter. The
+   body needs no data stack, so a pool thread has none. An abort in a chunk
+   ends that chunk, and the caller raises it, once every thread is done, as
+   an abort of its own with the same message: which one is reported when
+   several chunks abort is unspecified. A loop that starts while another runs
+   (from a worker thread program), or inside a chunk, runs on its own thread
+   only. */
+
+static gs_mutex gs_par_mu = GS_MUTEX_INIT;
+static gs_cond gs_par_wake = GS_COND_INIT, gs_par_done = GS_COND_INIT;
+static int64_t gs_par_n = -1;          /* pool threads; -1 until the first loop */
+static uint64_t gs_par_gen;            /* counts the loops, for the threads to see a new one */
+static int gs_par_busy;
+static GS_TLS int gs_par_in;           /* this thread is running chunks of a loop */
+static void (*gs_par_fn)(void *, int64_t, int64_t);
+static void *gs_par_env;
+static int64_t gs_par_lo, gs_par_hi, gs_par_grain, gs_par_chunks, gs_par_next, gs_par_active;
+static uint8_t *gs_par_msg;            /* The first abort of the loop's chunks: text, length. */
+static int64_t gs_par_msglen;
+
+/* The first iteration of chunk c of p, rounded down to a multiple of grain. */
+static int64_t gs_par_edge(int64_t c, int64_t p) {
+    if (c <= 0) return gs_par_lo;
+    if (c >= p) return gs_par_hi;
+    int64_t n = gs_par_hi - gs_par_lo;
+    int64_t e = gs_par_lo + n / p * c + n % p * c / p;
+    if (gs_par_grain > 1) e -= ((e % gs_par_grain) + gs_par_grain) % gs_par_grain;
+    return e < gs_par_lo ? gs_par_lo : e;
+}
+
+static void gs_par_chunk(int64_t a, int64_t b) {
+    gs_contained c;
+    gs_contained *outer = gs_contain;
+    c.msg = NULL;
+    c.len = 0;
+    if (gs_setjmp(c.jump)) {
+        gs_contain = outer;
+        gs_mutex_lock(&gs_par_mu);
+        if (!gs_par_msg) {
+            gs_par_msg = c.msg;
+            gs_par_msglen = c.len;
+        } else {
+            free(c.msg);
+        }
+        gs_par_next = gs_par_chunks;   /* No thread takes another chunk. */
+        gs_mutex_unlock(&gs_par_mu);
+        return;
+    }
+    gs_contain = &c;
+    gs_par_fn(gs_par_env, a, b);
+    gs_contain = outer;
+}
+
+/* Takes chunks of the loop in progress until none is left. */
+static void gs_par_work(void) {
+    gs_par_in = 1;
+    for (;;) {
+        gs_mutex_lock(&gs_par_mu);
+        int64_t c = gs_par_next < gs_par_chunks ? gs_par_next++ : gs_par_chunks;
+        gs_mutex_unlock(&gs_par_mu);
+        if (c >= gs_par_chunks) break;
+        int64_t a = gs_par_edge(c, gs_par_chunks), b = gs_par_edge(c + 1, gs_par_chunks);
+        if (a < b) gs_par_chunk(a, b);
+    }
+    gs_par_in = 0;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI gs_par_thread(LPVOID p)
+#else
+static void *gs_par_thread(void *p)
+#endif
+{
+    (void)p;
+    gs_native_stack_init();
+    uint64_t seen = 0;
+    for (;;) {
+        gs_mutex_lock(&gs_par_mu);
+        while (gs_par_gen == seen) gs_cond_wait(&gs_par_wake, &gs_par_mu);
+        seen = gs_par_gen;
+        gs_mutex_unlock(&gs_par_mu);
+        gs_par_work();
+        gs_mutex_lock(&gs_par_mu);
+        if (--gs_par_active == 0) gs_cond_signal(&gs_par_done);
+        gs_mutex_unlock(&gs_par_mu);
+    }
+}
+
+/* Decides the pool's size and makes its threads. Under gs_par_mu. */
+static void gs_par_start(void) {
+    int64_t n = gs_hardware_threads();
+    const char *env = getenv("GOOSE_THREADS");
+    if (env && *env) {
+        char *end;
+        long long k = strtoll(env, &end, 10);
+        if (*end == 0 && k >= 1) n = k;
+    }
+    if (n > 1024) n = 1024;
+    gs_par_n = 0;
+    for (int64_t i = 1; i < n; i++) {
+        int failed;
+        #ifdef _WIN32
+            HANDLE handle = CreateThread(NULL, GS_THREAD_STACK, gs_par_thread, NULL,
+                                          STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            failed = handle == NULL;
+            if (handle) CloseHandle(handle);
+        #else
+            pthread_t handle;
+            pthread_attr_t attr;
+            failed = pthread_attr_init(&attr);
+            if (!failed) {
+                size_t size = 0;
+                failed = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                if (!failed && !pthread_attr_getstacksize(&attr, &size) && size < GS_THREAD_STACK)
+                    failed = pthread_attr_setstacksize(&attr, GS_THREAD_STACK);
+                if (!failed) failed = pthread_create(&handle, &attr, gs_par_thread, NULL);
+                pthread_attr_destroy(&attr);
+            }
+        #endif
+        if (failed) break;   /* The loops run on the threads there are. */
+        gs_par_n++;
+    }
+}
+
+GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t lo, int64_t hi,
+                       int64_t grain) {
+    if (lo >= hi) return;
+    if (gs_par_in) {
+        fn(env, lo, hi);
+        return;
+    }
+    gs_mutex_lock(&gs_par_mu);
+    if (gs_par_n < 0) gs_par_start();
+    if (gs_par_n == 0 || gs_par_busy || hi - lo < 2) {
+        gs_mutex_unlock(&gs_par_mu);
+        fn(env, lo, hi);
+        return;
+    }
+    gs_par_busy = 1;
+    gs_par_fn = fn;
+    gs_par_env = env;
+    gs_par_lo = lo;
+    gs_par_hi = hi;
+    gs_par_grain = grain;
+    gs_par_chunks = gs_par_n + 1;
+    gs_par_next = 0;
+    gs_par_active = gs_par_n;
+    gs_par_msg = NULL;
+    gs_par_gen++;
+    gs_cond_broadcast(&gs_par_wake);
+    gs_mutex_unlock(&gs_par_mu);
+    gs_par_work();
+    gs_mutex_lock(&gs_par_mu);
+    while (gs_par_active) gs_cond_wait(&gs_par_done, &gs_par_mu);
+    gs_par_busy = 0;
+    uint8_t *msg = gs_par_msg;
+    int64_t len = gs_par_msglen;
+    gs_par_msg = NULL;
+    gs_mutex_unlock(&gs_par_mu);
+    /* The message the chunk kept ends in "(file:line)", as a contained abort leaves it. Raised
+       without a place, gs_fail prints it with the newline it adds, and keeps it as it is for a
+       contained worker. */
+    if (msg) gs_fail(msg, len, NULL, 0);
+}
+
 #endif  /* GS_NEED_THREADS */
 
 /* The records of the thread programs that aborted go with the program

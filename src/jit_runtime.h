@@ -4,6 +4,22 @@
 extern "C" {
 #endif
 
+#include <stdint.h>
+
+/* What a hosted run reports to the compiler while it is set (goose_jit_hooks):
+   the text `comptime.emit` gives, a file `os.read_file` opens, the declarations
+   `comptime.decls` asks for, and the message of an abort or failed check, which then is
+   not printed. */
+typedef struct {
+    void (*emit)(const uint8_t *text, int64_t len);
+    void (*readfile)(const uint8_t *path, int64_t len);
+    void (*fail)(const void *msg, int64_t len, const char *file, int line);
+    const char *(*decls)(int64_t *len);   /* comptime.decls: the table, once per run */
+    void (*failat)(const void *msg, int64_t mlen, const void *file, int64_t flen, int64_t line);
+    int (*expired)(void);                 /* a loop asks now and then: over the time limit? */
+} GooseJitHooks;
+void goose_jit_hooks(const GooseJitHooks *hooks);
+
 typedef struct {
     const char *name;
     const void *address;

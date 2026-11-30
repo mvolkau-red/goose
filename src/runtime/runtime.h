@@ -262,6 +262,19 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
 #define GS_UNREACHABLE(f, l) ((void)0)
 #endif
 
+/* The compiler's word on a loop (CodeGen::IterationsIndependent): no iteration
+   reads what another stores, so the C compiler need not check for it. Put on
+   the line before the `for`. */
+#if defined(__clang__)
+#define GS_IVDEP _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(_MSC_VER)
+#define GS_IVDEP __pragma(loop(ivdep))
+#elif defined(__GNUC__) && !defined(__TINYC__)
+#define GS_IVDEP _Pragma("GCC ivdep")
+#else
+#define GS_IVDEP
+#endif
+
 /* simd functions (§7.12): the compiler writes each one's body once per
    instruction-set level, the baseline under the function's name, and the
    baseline calls the highest version the CPU supports. GS_SIMD is the
@@ -983,6 +996,19 @@ GS_API int64_t gs_thread_start(void (*run)(void (*)(uint8_t *), uint8_t *),
 GS_API uint8_t gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len,
                                const char *file, int line);
 GS_API void gs_free_msg(uint8_t *msg);
+
+/* par for (runtime_threads.h): runs fn(env, a, b) over the chunks [a, b) of
+   [lo, hi) on the pool, a boundary a multiple of `grain` where it is not lo or
+   hi, and returns when every chunk is done. Where the pool has no thread
+   (GOOSE_THREADS=1) or the backend no threads (TinyCC, wasm), one call over
+   the whole range does it. */
+#if GS_NEED_THREADS && !defined(__TINYC__) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t lo, int64_t hi,
+                       int64_t grain);
+#define GS_PAR_FOR(fn, env, lo, hi, grain) gs_par_for((fn), (env), (lo), (hi), (grain))
+#else
+#define GS_PAR_FOR(fn, env, lo, hi, grain) (fn)((env), (lo), (hi))
+#endif
 
 /* One queue per flat element type the program uses (the compiler emits a
    gs_queue global per type, which main sets up before anything can use it).

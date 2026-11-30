@@ -44,8 +44,8 @@ def uri_of(path):
 
 
 class Client:
-    def __init__(self, exe, cwd):
-        self.p = subprocess.Popen([exe, "lsp"], cwd=cwd, stdin=subprocess.PIPE,
+    def __init__(self, exe, cwd, env=None):
+        self.p = subprocess.Popen([exe, "lsp"], cwd=cwd, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.seq = 0
         self.pending = []    # Notifications read while waiting for a reply.
@@ -284,7 +284,7 @@ def check_builtin_docs_sync(repo):
         return entries
 
     ref_members = table_entries(section_block(ref_text, r"### Members\n", r"\n### "), member_recv="a")
-    ref_pools = table_entries(section_block(ref_text, r"## 14\. Reusable pools\n", r"\n## "), member_recv="a")
+    ref_pools = table_entries(section_block(ref_text, r"## 14\. Reusable pools\n", r"(?:\n## |\n### Owning handles)"), member_recv="a")
     ref_threads = table_entries(section_block(ref_text, r"## 22\. Threads\n", r"\n---"))
     ref_serial = table_entries(section_block(ref_text, r"## 23\. Serialization\n", r"\n---"))
     sec25 = section_block(ref_text, r"## 25\. Builtins\n", r"\n---")
@@ -299,7 +299,7 @@ def check_builtin_docs_sync(repo):
     for tbl in (ref_members, ref_pools, ref_threads, ref_serial):
         canonical.update(tbl)
     for name in ("print", "str", "format", "assert", "abort", "exit", "copy", "default",
-                 "embed_file", "embed_shader", "src_file", "src_line"):
+                 "embed_file", "embed_shader", "src_file", "src_line", "take", "replace"):
         if name not in ref_sec25:
             raise RuntimeError(f"reference.md §25 missing {name}")
         canonical[name] = ref_sec25[name]

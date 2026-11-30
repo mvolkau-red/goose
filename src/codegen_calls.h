@@ -549,6 +549,67 @@ inline string CodeGen::BytesResultBase(const Dst &dd, string &stk) {
     return base;
 }
 
+// The call of a par for's chunk function (Parser::ParseParFor): the pool runs it
+// over chunks of [args[0], args[1]), through a thunk that unpacks what the chunk
+// function captured, which the call packs into a struct of its own as it makes
+// the call. The loop's range is the only argument that differs from one chunk to
+// the next; the rest is what any call of a nested function passes.
+inline void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &args) {
+    auto &ki = sinfo[sp];
+    if (ki.needssp)
+        Fail(c->line, "a par for body cannot make a growable value or call a function that does: "
+                      "no data stack stands behind a pool thread");
+    usespar = true;
+    // The chunk function's parameters as C declarations: "type name", split at the commas
+    // that no parenthesis holds.
+    auto params = SigParams(sp, false);
+    vector<string> decls;
+    int depth = 0;
+    size_t from = 0;
+    for (size_t i = 0; i <= params.size(); i++) {
+        if (i < params.size() && params[i] == '(') depth++;
+        if (i < params.size() && params[i] == ')') depth--;
+        if (i == params.size() || (params[i] == ',' && !depth)) {
+            auto d = params.substr(from, i - from);
+            d.erase(0, d.find_first_not_of(' '));
+            decls.push_back(d);
+            from = i + 1;
+        }
+    }
+    assert(decls.size() == args.size() && args.size() >= 2);
+    // The grain: the loop's index steps one element of each array it stores to, and a chunk
+    // starts at a multiple of the iterations that fill whole 64-byte cache lines of each.
+    int64_t grain = 1;
+    if (auto it = ast.parwrites.find(sp); it != ast.parwrites.end())
+        for (auto t : it->second) {
+            int64_t sz = IsFix(t) ? FixedSize(t) : 1;
+            if (sz < 1) sz = 1;
+            // 64 / gcd(64, sz): the gcd of a power of two with sz is sz's lowest set bit, at most 64.
+            grain = std::max<int64_t>(grain, 64 / std::min<int64_t>(64, sz & -sz));
+        }
+    auto n = nparthunks++;
+    auto env = cat("gs_parenv_", n), thunk = cat("gs_parthunk_", n);
+    string fields, call;
+    for (size_t i = 2; i < decls.size(); i++) {
+        auto d = decls[i];
+        auto at = d.size();
+        while (at > 0 && (isalnum((unsigned char)d[at - 1]) || d[at - 1] == '_')) at--;
+        auto type = d.substr(0, at);
+        for (auto q = type.find("__restrict "); q != string::npos; q = type.find("__restrict "))
+            type.erase(q, 11);
+        Append(fields, "    ", type, "f", i, ";\n");
+        Append(call, ", e->f", i);
+    }
+    Append(parthunks, "typedef struct {\n    void *gl;\n", fields, "} ", env, ";\n",
+           "static void ", thunk, "(void *e_, int64_t lo, int64_t hi) {\n    ", env, " *e = (",
+           env, " *)e_;\n    gs_gl = e->gl;\n    ", ki.cname, "(lo, hi", call, ");\n}\n\n");
+    auto t = T();
+    L(env, " ", t, ";");
+    L(t, ".gl = gs_gl;");
+    for (size_t i = 2; i < args.size(); i++) L(t, ".f", i, " = ", args[i], ";");
+    L("GS_PAR_FOR(", thunk, ", &", t, ", ", args[0], ", ", args[1], ", ", grain, ");");
+}
+
 inline vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<Dst> *alldst) {
     assert(sinfo.count(sp));
     auto &ki = sinfo[sp];
@@ -671,7 +732,9 @@ inline vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<
     // The callee reads and bumps the stacks it was handed, and no others.
     auto reach = SyncReach(sp, args, an);
     MarkFlush(reach);
-    if (ki.cret >= 0) {
+    if (sp->sf->ispar) {
+        EmitParCall(c, sp, args);
+    } else if (ki.cret >= 0) {
         auto r0 = T();
         L(CT(sp->rets[ki.cret]), " ", r0, " = ", callee, "(", argstr, ");");
         retex[ki.cret] = r0;

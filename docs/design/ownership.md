@@ -28,12 +28,16 @@
 - [7. Directions, side by side](#7-directions-side-by-side)
 - [8. Recommendation and order](#8-recommendation-and-order)
 - [9. Open questions](#9-open-questions)
+- [10. Implementation status](#10-implementation-status)
+  - [10.1 What is left open](#101-what-is-left-open)
 - [References](#references)
 
 </details>
 
-Research note, November 2026. Nothing here is implemented, and every piece
-of syntax is a placeholder. The question was whether Goose can have a notion
+Research note, November 2026. The linear form of section 4 has since been
+built on a branch; [section 10](#10-implementation-status) says what was
+built and where it departs from this note. The rest is not implemented, and
+its syntax is a placeholder. The question was whether Goose can have a notion
 of ownership strong enough to settle what [coroutines.md](coroutines.md)
 leaves open at R5 (a suspended coroutine can be dropped or copied, so no
 cleanup written inside it is reliable) and what
@@ -937,6 +941,194 @@ The order below is for the first case.
   implicit free into an error") disappear under this design, since every
   pool is linear; the question becomes whether any pool wants the affine
   release of direction 3.
+
+## 10. Implementation status
+
+The linear form of section 4 is implemented on the `rfc-ownership` branch
+(November 2026), to gain experience with it: `own` and `trusted fn`, the
+flow rules of 4.4, `take` and `replace`, the finalizer check of 4.6, arrays
+of `own`-holding elements with the scope-exit compare, owning operations on
+both pools, owned relative links, and a sample
+([33_owned_handles](../../samples/33_owned_handles.goose)). The rules as
+built are in [reference §14](../reference.md#owning-handles) and
+[spec §5.5](../goose_spec.md#55-owning-handles-experimental). Not built: the
+affine form (4.5), release as a shrink (4.8), `clear_all`, `handle_of`, and
+all of section 5. What the build leaves open, and in which order to take it
+up, is [10.1](#101-what-is-left-open).
+
+Where the implementation departs from sections 4 and 6:
+
+* **Borrowing is by type.** 4.2 lists the uses that borrow. As built, any
+  use of an `own` value at a destination whose type holds no `own` value
+  reads it as its plain type, and a destination whose type does hold one
+  consumes it. An untyped parameter therefore borrows. This is what makes an
+  `own u64` handle from C usable at all.
+* **A move is written.** A destination with no type written takes over only
+  a value that nothing holds yet: `let h = pool.take(v)`. Where a variable
+  holds the value, `let m = h;` and a function with an inferred result
+  returning `h` are errors that name the spellings: `let m: own T& = h`
+  moves, `let m .= h` borrows, `copy(h)` copies the pointee. Having the
+  untyped `let` move where the untyped parameter borrows left two readings
+  of one shape, with nothing at either to tell them apart.
+* **`trusted fn` covers three things, not one.** 4.6 and section 6 speak of
+  the trusted *end* of an obligation. A pool needs its *beginning* as well
+  (a plain `T&` returned as `own T&`) and the *overwrite* of a slot that
+  held `own` fields when it is reused. All three are what `trusted fn`
+  permits.
+* **Emptiness is a flow fact of its own.** 4.6 has the kill facts of §9.2
+  carry "this field was taken" from the release block to the trusted end.
+  They cannot: a call of a function value clears them in both directions.
+  Each tracked variable has a bit per `own` field instead, set by `take`,
+  joined with the flow state, and cleared by any other store of an `own`
+  value and by a call that may make one. A plain reference carries such
+  bits too, which is what lets `c.buf = pool.resize(take(c.buf), n)` be an
+  assignment.
+* **A known-empty state.** An `own T?` or `own T[:]` variable written as
+  `null` or `[]`, emptied by `take`, or found null by a condition, owes
+  nothing. Without it a list could not be walked and freed, and no
+  finalizer block could hand a field to a variable outside it.
+* **Codegen is not untouched.** Section 6's last row has no codegen change
+  beyond the length compare. A struct variable that is moved has its `own`
+  fields emptied in the generated code, because a reference bound to it
+  earlier would otherwise still read the moved value as live; `take` and
+  `replace` are stores; and the bounds-check eliminator sees all three as
+  writes.
+* **A stored handle forgets its pool.** An `own T?` field is a pointer; the
+  handle taken out of it is rooted nowhere the checker knows, and the static
+  check behind `free_ref` fails. `release` therefore checks the handle as
+  it runs (`index_of` with a message). `handle_of`, which would make an
+  `own` handle from any reference or index, was not provided: it is the
+  forge that makes the exactly-once claim false.
+* **The plain operations are closed to elements that own.** 4.6 leaves
+  `free` beside `release`. With both open, `free` of a slot whose element
+  still owned a run compiled, and the next `take` overwrote the run's only
+  handle. The pools' plain operations now begin with
+  `const assert !holds_own<T>`: a query and a statement
+  ([const_for.md 11.3 and 11.7](const_for.md#117-const-assert)) added for
+  this, since a library had no way to refuse an instantiation with a message
+  of its own. A `slice_pool` of such elements is refused outright, where
+  before every operation on one failed somewhere in its body.
+* **Owned relative links are in.** 4.6 and section 9 defer them. They took
+  forty lines, since a link loads as the reference it stands for, and they
+  are how Goose's pool structures link: four bytes, and the type names the
+  pool.
+* **A local pool ends by `release_all`.** 4.6 gives a local pool the compare
+  `free_slots.len == items.len`. The compiler knows arrays, not the
+  library's pool, so the rule is the array's: `items` must be empty, which
+  `release_all` brings about by popping. A pool whose elements own slots of
+  the same pool cannot shrink (§5.1), so it cannot be a local.
+* **Runs of `own`-holding elements are rejected**, where a trusted fn would
+  end one: nothing in the text could say each element was emptied.
+* **Arguments are checked from where the call began.** Consuming was the
+  first effect on the flow that a second check of an argument could not
+  repeat unnoticed, and call resolution checks arguments twice. A `let`
+  assigned in a block was the other, and had been rejecting valid programs:
+  `print(id(once() { x = 1; }))`. Every check that is made again now starts
+  from the flow its first began in, and a call's body is checked after its
+  arguments, so whatever linear state coroutines add needs no care of its
+  own there.
+* **Size.** About 1,850 lines of C++ (720 of them the new
+  `typecheck_own.h`), 90 lines of Goose in the two pools, and 90 error
+  fixtures, against section 6's "the largest new piece: `defer`'s flow work
+  was 196 lines".
+
+### 10.1 What is left open
+
+In the order they should be taken up:
+
+* **The pool's bookkeeping is open to every function.** The owning
+  operations, and the `const assert` on the plain ones, leave one way to
+  free a slot that nobody released: `items` and `free_slots` are ordinary
+  fields, and `pool.free_slots.push(0)` compiles anywhere. As built, the
+  guarantee is "exactly once, unless code outside the pool writes its
+  fields", which is not a sentence a checker should need. It is the price of
+  pools having moved from the compiler (`reusable`) into a library, and
+  closing it takes something the language has done without so far: a way to
+  say that a struct's fields are written only by the functions declared
+  with it, or only by `trusted` ones. Reads can stay open, which is all that
+  `in pool.items` types, `index_of` and the samples' `items.len` need. A
+  coroutine frame will ask for the same thing, so this is the first piece
+  of a second version rather than a refinement of this one.
+  *Fork: built as `sealed` fields, [11](#11-fork-changes).*
+* **A handle stored as a pointer is checked as the program runs.** An
+  `own T?` field has no pool in its type, so `release` of a handle read out
+  of one compares it against the pool (a subtraction, a remainder and a
+  compare, in the specializations that need it and no others) and aborts on
+  a handle of another pool. A relative link has neither the check nor the
+  abort, since its type names the pool. The check stays, as the cost of
+  something that did not exist before. Should it show in a benchmark, or the
+  abort surprise, the thing to design is a pointer with the link's static
+  identity: `T& in pool.items`, eight bytes and no base to add, which the
+  checker ties to an array as it ties a relative link.
+* **Locals.** A global pool does three things a local one cannot. A type
+  cannot name a local pool, so its stored handles are pointers, checked as
+  the program runs. Its scope exit knows the array and not the pool, so it
+  ends by `release_all` even where every slot was released. And a pool
+  whose elements own slots of the same pool cannot shrink (§5.1), so it
+  cannot be a local at all. The first is the root of the three and has
+  nothing to do with `own`. Global pools are enough for the experience this
+  branch is for; what locals need is to be worked out before the feature
+  leaves it.
+
+## 11. Fork changes
+
+This fork carries the `rfc-ownership` branch merged (November 2026, on top of the
+contracts and `#run` work). Where it differs from upstream's branch, and why:
+
+* **Sealed fields close 10.1's first gap.** `sealed free_slots: i64[>..<]` says
+  the field is written only by code in the file that declares its struct, and
+  by `trusted fn`; every function reads it. That is the "written only by the
+  functions declared with it, or only by `trusted` ones" of 10.1, as a word on
+  the fields that carry the invariant instead of on the whole struct: a pool's
+  `items` stay open (a plain reference cannot become `own` outside a trusted
+  fn, so writing elements breaks no claim), its `free_slots` do not (a freed slot
+  nobody released is two owners). A capability is a struct of sealed fields.
+  * *Declared with it* is the same file, so a library's operations, helpers and
+    nested functions may write, and the program that imports it may not. A block
+    passed to an operation is the text of the function it is written in, not of
+    the operation. `trusted fn` is the written-down way in from anywhere else.
+  * *Written* means all of it, down to the elements: a sealed field is
+    read-only as a `const` path is, so `pool.free_slots.push(0)`,
+    `pool.free_slots = []`, `pool.free_slots[0] += 1` and a write through a
+    reference or a local copy are errors that name the field and where it is
+    sealed.
+  * *Given a value* in a literal is a write too: `slot_pool<T> { free_slots: [1] }`
+    is an error outside the file, while `slot_pool<T> {}` and a literal that
+    names only open fields are not.
+  * `slot_pool.free_slots` and `slice_pool.nodes` and `.tree` are sealed.
+    `sealed` is a contextual word before a field's name (and its `let` or
+    `const`); a field of an enum variant cannot be sealed.
+  * Vx (`vx-lang/Vx`, type invariants, PR 2845) arrived at the same ownership of
+    writes, the type's own module, and its review settled two things that are
+    kept here: a write from outside is refused where it is written, and the
+    diagnostic points at the declaration. Where Vx's rule differs: Goose has no
+    invariant to check at the module's exits (a sealed field is a promise about
+    who writes, not about what), so a library function may break its own
+    fields freely, and there is no private-function clause because "the same
+    file" already is one. A struct invariant checked by the contracts tier at
+    the file's exits is the natural next step and is not built. Vx proposes
+    `final` for a field written only at construction; Goose has `let` for that.
+  * Not closed: an `extern` fn that takes a sealed field by reference (the slice
+    pool's span tree) is declared in the library's own files, and is a trust
+    the library makes; `items` can be shrunk by the program, which can only
+    abort the pool's own bounds checks, not forge a handle.
+* **Mutants of the releases.** `test/own_mutants.py` deletes each line that
+  releases something from `samples/33_owned_handles.goose` and requires the
+  checker to refuse the result: every release there is needed, which is the
+  `--contracts-mutate` question asked of `own`. The Z3 mutants themselves
+  (`Mutate` in `src/z3prove.h`) cannot ask it: they flip operators on the clone
+  the prover walks, after the flow checks ran, and have no statement-deletion
+  mutant. What a `release` with an `ensures` proved by Z3 needs is fields
+  and globals as Z3 constants per path, and a call that forgets only what its
+  effect summary writes (research_linear_capability_types.md 3c); neither
+  is built.
+* **`index_of`'s form with a message** has a documented second form, since this
+  fork lists its builtins' forms (`builtindocs`) and upstream's branch predates
+  that table; `take` and `replace` are in it.
+* **Merge.** The checker's `TextFn` (the function a block's text was written in)
+  was dropped by upstream master with the old `checkfree` check and is back,
+  for `trusted` and for `sealed`. `deprecated` and `trusted` are both function
+  modifiers, in that order.
 
 ## References
 

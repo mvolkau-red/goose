@@ -1,0 +1,302 @@
+// Goose compiler — compile-time execution (docs/design/contracts_smt_comptime.md 2):
+// what `#insert #run f(args);` does. The expression becomes the main of a program of its
+// own, parsed with the including file's imports, compiled to C and run on TinyCC inside
+// this process; the text it emitted (stdlib/comptime.goose) is what the parser splices
+// in (Parser::ParseRunDirective). Its result is kept under GOOSE_HOME/comptime, keyed by
+// everything the program is made of, so that an unchanged one is not run again.
+#pragma once
+
+struct ComptimeStats {
+    int runs = 0, hits = 0;
+    double ms = 0;
+};
+
+struct ComptimeEnv {
+    vector<string> stdlibdirs;
+    string exe;
+    string dumpdir;              // --dump-comptime: where each run's text is written, else beside the file.
+    ComptimeStats *stats = nullptr;
+    const Ast *outer = nullptr;  // The program being parsed: where errors and nested runs go.
+    double limit = 60;           // CPU seconds a run may use; 0 for no limit.
+    bool cacheonly = false;      // The editor's: use a result that is kept, run nothing.
+};
+
+// What the run being made reports through GooseJitHooks. One run at a time, as the
+// runtime's own state is (jit_runtime.c).
+struct ComptimeRun {
+    string out, failure;
+    vector<string> reads;        // Absolute paths of the files the program opened.
+    string decls;                // comptime.decls's table, made when first asked for.
+    bool usedecls = false;
+    bool expired = false;
+    bool failedat = false;       // comptime.fail: the error is at a place of the generator's input.
+    string failmsg, failfile;
+    int64_t failline = 0;
+    double limit = 0;
+    clock_t start = 0;
+    const Ast *outer = nullptr;
+    static inline ComptimeRun *current = nullptr;
+};
+
+// The declarations parsed so far, as comptime.decls gives them (docs/goose_spec.md 11.4): a
+// flat table of tab-separated rows, built from the Ast as it is before resolution, so types are
+// as written. A program reads it as a whole: the hash of this text is part of its cache entry.
+inline string ComptimeDecls(const Ast &ast) {
+    string s;
+    auto row = [&](std::initializer_list<string_view> cols) {
+        auto first = true;
+        for (auto c : cols) {
+            if (!first) s += '\t';
+            first = false;
+            s += c;
+        }
+        s += '\n';
+    };
+    auto type = [](const TypeExpr *t) {
+        string x;
+        if (t) t->Dump(x);
+        return x;
+    };
+    auto fields = [&](string_view owner, const vector<Field> &fs) {
+        for (auto &f : fs)
+            if (!f.ispad) row({ "field", owner, f.name, type(f.type) });
+    };
+    for (auto d : ast.topdecls) {
+        if (auto fd = Is<FnDecl>(d)) {
+            auto sf = fd->sf;
+            string params, rets, flags;
+            for (auto &p : sf->params) {
+                if (!params.empty()) params += ", ";
+                Append(params, p.isvar ? "var " : "", p.name, p.type ? ": " : "", type(p.type));
+            }
+            for (auto r : sf->rets) Append(rets, rets.empty() ? "" : ", ", type(r));
+            for (auto [on, name] : { pair { sf->isextern, "extern" }, { sf->checkfree, "checkfree" },
+                                     { sf->isinline, "inline" }, { sf->isrec, "recursive" },
+                                     { sf->issimd, "simd" }, { sf->isthread, "thread" },
+                                     { !sf->generics.empty(), "generic" } })
+                if (on) Append(flags, flags.empty() ? "" : " ", name);
+            row({ "fn", sf->qname, params, rets, flags });
+            for (auto c : sf->requires_src) row({ "requires", sf->qname, c });
+            for (auto c : sf->ensures_src) row({ "ensures", sf->qname, c });
+        } else if (auto sd = Is<StructDecl>(d)) {
+            row({ "struct", sd->st->qname });
+            fields(sd->st->qname, sd->st->fields);
+        } else if (auto ed = Is<EnumDecl>(d)) {
+            row({ "enum", ed->en->qname });
+            for (auto &v : ed->en->variants) {
+                row({ "variant", ed->en->qname, v.name });
+                fields(cat(ed->en->qname, ".", v.name), v.fields);
+            }
+        } else if (auto ad = Is<AliasDecl>(d)) {
+            row({ "type", ad->al->qname, type(ad->al->type) });
+        } else if (auto vd = Is<VarDecl>(d)) {
+            for (auto n : vd->names)
+                row({ "global", vd->isconst ? "const" : vd->isvar ? "var" : "let",
+                      vd->ns.empty() ? string(n) : cat(vd->ns, "::", n), type(vd->type) });
+        }
+    }
+    return s;
+}
+
+inline uint64_t ComptimeHash(uint64_t h, string_view s) {
+    for (auto c : s) h = (h ^ (uint8_t)c) * 1099511628211ull;
+    return h;
+}
+
+inline string ComptimeHashHex(string_view text) {
+    char buf[17];
+    snprintf(buf, sizeof buf, "%016llx", (unsigned long long)ComptimeHash(14695981039346656037ull, text));
+    return buf;
+}
+
+// A file's content hash as a cache entry records it, 16 characters; dashes for a file that is not there.
+inline string ComptimeFileHash(const string &path) {
+    string text;
+    return LoadFile(path, text) ? ComptimeHashHex(text) : "----------------";
+}
+
+// The text the #run `rq` emits, called by the parser with the file's name for it in
+// `name`, which a dump may change. Throws a CompileError with what went wrong.
+inline string RunComptime(const Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &env) {
+    auto t0 = chrono::steady_clock::now();
+    auto dir = DirOf(rq.origin);
+    auto vpath = cat(dir, PathStem(rq.file), "#run", rq.nth, ".goose");
+    auto vtext = cat(rq.imports, "\nfn main() {\n    ", rq.call, ";\n}\n");
+    Ast sub;
+    sub.cttick = true;
+    if (!env.cacheonly) sub.sink = env.outer->sink;
+    sub.comptime = env.outer->comptime;
+    auto fail = [&](const string &what) {
+        throw CompileError { cat(what, "\n  the program for `", rq.call, "`: ", vpath) };
+    };
+    ParseProgram(sub, vpath, env.stdlibdirs, DirOf(env.exe),
+                 [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
+    if (!sub.errors.empty()) fail("the program this #run runs has errors");
+
+    // The key: everything the program is made of, where it runs, and the compiler.
+    auto h = ComptimeHash(14695981039346656037ull, cat(CompilerVersion(), RuntimeVersion(),
+                                                       AbsolutePath(dir.empty() ? "." : dir)));
+    for (auto &[file, text] : sub.sources) h = ComptimeHash(h, *text);
+    char key[17];
+    snprintf(key, sizeof key, "%016llx", (unsigned long long)h);
+    auto entry = cat(GooseHome(), "/comptime/", key, ".txt");
+
+    string text;
+    auto cached = false;
+    // An entry: its dependencies, one `hash path` line each, `---`, the text.
+    if (string saved; LoadFile(entry, saved)) {
+        auto pos = saved.find('\n');
+        auto ok = pos != string::npos && saved.compare(0, pos, "goose-comptime 1") == 0;
+        for (++pos; ok;) {
+            auto eol = saved.find('\n', pos);
+            if (eol == string::npos) { ok = false; break; }
+            auto line = saved.substr(pos, eol - pos);
+            pos = eol + 1;
+            if (line == "---") break;
+            // `@decls <hash>`: the program read the declarations table.
+            if (line.compare(0, 7, "@decls ") == 0)
+                ok = line.substr(7) == ComptimeHashHex(ComptimeDecls(*env.outer));
+            else
+                ok = line.size() > 17 && ComptimeFileHash(line.substr(17)) == line.substr(0, 16);
+        }
+        if (ok) {
+            text = saved.substr(pos);
+            cached = true;
+        }
+    }
+    if (!cached && env.cacheonly) return "";   // Not run yet: no declarations from it, no error.
+    if (!cached) {
+        ResolveTypeNames(sub);
+        if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+        if (!sub.errors.empty()) fail("the program this #run runs has errors");
+        Optimizer opt(sub, 0);
+        string_view runtime_ext_text;
+        for (auto &rf : runtime_files)
+            if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
+        auto stackcfg = StackConfigOf({});
+        CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
+        if (!NativePackagesUsed(sub, cg.usedexterns).empty())
+            fail("a #run program cannot use a package with a native part yet");
+        if (cg.usesthreads) fail("a #run program cannot start threads (TinyCC cannot run them in memory)");
+        auto program = AssembleC(cg, vpath, {}, true, true);
+        auto jit = CompileJit(program, JitLibPath(DirOf(env.exe)), {});
+        ComptimeRun run;
+        run.outer = env.outer;
+        run.limit = env.limit;
+        run.start = clock();
+        ComptimeRun::current = &run;
+        GooseJitHooks hooks = {};
+        hooks.emit = [](const uint8_t *s, int64_t n) { ComptimeRun::current->out.append((const char *)s, (size_t)n); };
+        hooks.readfile = [](const uint8_t *s, int64_t n) {
+            std::error_code ec;
+            auto path = filesystem::absolute(filesystem::path(string((const char *)s, (size_t)n)), ec)
+                            .lexically_normal().generic_string();
+            ComptimeRun::current->reads.push_back(path);
+        };
+        hooks.decls = [](int64_t *n) -> const char * {
+            auto &r = *ComptimeRun::current;
+            if (!r.usedecls) r.decls = ComptimeDecls(*r.outer);
+            r.usedecls = true;
+            *n = (int64_t)r.decls.size();
+            return r.decls.data();
+        };
+        if (env.limit > 0)
+            hooks.expired = []() {
+                auto &r = *ComptimeRun::current;
+                r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
+                return (int)r.expired;
+            };
+        hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
+            auto &r = *ComptimeRun::current;
+            r.failedat = true;
+            r.failmsg.assign((const char *)msg, (size_t)n);
+            r.failfile.assign((const char *)file, (size_t)fn);
+            r.failline = line;
+        };
+        hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
+            auto &f = ComptimeRun::current->failure;
+            f.assign((const char *)msg, (size_t)n);
+            if (file) Append(f, " (", file, ":", line, ")");
+        };
+        // The program's relative paths are the including file's.
+        std::error_code ec;
+        auto before = filesystem::current_path(ec);
+        if (!dir.empty()) filesystem::current_path(filesystem::path(dir), ec);
+        goose_jit_hooks(&hooks);
+        fflush(stdout);
+        auto code = 0;
+        try {
+            code = RunJit(jit, vpath, {});
+        } catch (...) {
+            goose_jit_hooks(nullptr);
+            ComptimeRun::current = nullptr;
+            filesystem::current_path(before, ec);
+            throw;
+        }
+        goose_jit_hooks(nullptr);
+        ComptimeRun::current = nullptr;
+        filesystem::current_path(before, ec);
+        if (run.failedat) {
+            // The place the generator names is the error's, the directive a line under it.
+            Diagnostic d;
+            d.message = run.failmsg;
+            d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg,
+                         "\n  in the #insert #run at ", rq.file, ":", rq.line.line, " (", rq.call, ")");
+            throw CompileError { d.text, { d } };
+        }
+        if (run.expired)
+            fail(cat("the #run's program was ended at its limit of ", env.limit,
+                     " s of CPU time (--comptime-limit)"));
+        if (code) {
+            if (run.failure.empty()) fail(cat("the #run's program ended with exit code ", code));
+            fail(cat("the #run's program aborted: ", run.failure));
+        }
+        text = std::move(run.out);
+        string saved = "goose-comptime 1\n";
+        std::sort(run.reads.begin(), run.reads.end());
+        run.reads.erase(std::unique(run.reads.begin(), run.reads.end()), run.reads.end());
+        for (auto &path : run.reads) Append(saved, ComptimeFileHash(path), " ", path, "\n");
+        if (run.usedecls) Append(saved, "@decls ", ComptimeHashHex(run.decls), "\n");
+        Append(saved, "---\n", text);
+        WriteFileMakingDirs(entry, saved);   // A cache that cannot be written is only slower.
+    }
+    // The text as compiled is a file beside the including file (or in --dump-comptime's
+    // directory), under the name diagnostics, run-time aborts and a debugger's #line give:
+    // a header that says where it came from, then what the program emitted. It is written
+    // at every compile, hit or not, unless it already says the same, so the folder is what
+    // was compiled. A file that cannot be written leaves the text a virtual file.
+    {
+        auto here = DirOf(rq.file);
+        // Text that holds a #run of its own is already in such a folder.
+        auto nested = here.size() > 19 && here.compare(here.size() - 19, 19, "comptime-generated/") == 0;
+        auto dir = !env.dumpdir.empty() ? env.dumpdir : nested ? here.substr(0, here.size() - 1) : cat(here, "comptime-generated");
+        auto path = cat(dir, "/", PathStem(rq.file), ".run", rq.nth, ".goose");
+        auto call = rq.call;
+        for (auto &c : call) if (c == '\n' || c == '\r') c = ' ';
+        auto content = cat("// Written by the compiler: the text of the #insert #run at ", rq.file, ":",
+                           rq.line.line, "\n//     #run ", call, "\n// cache key ", key, ", ",
+                           CompilerVersion(), ". Rewritten at every compile; edit the generator, not this.\n",
+                           text);
+        string old;
+        if (env.cacheonly || (LoadFile(path, old) && old == content) || WriteFileMakingDirs(path, content))
+            name = path;
+        text = std::move(content);
+    }
+    if (env.stats) {
+        (cached ? env.stats->hits : env.stats->runs)++;
+        env.stats->ms += chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
+    }
+    return text;
+}
+
+// The language server's directives: a result the compiler kept is spliced in, so the
+// names it declares are known to the editor; one that was never run, or whose files
+// changed, declares nothing. The editor runs no program.
+void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe) {
+    auto env = make_shared<ComptimeEnv>();
+    env->stdlibdirs = stdlibdirs;
+    env->exe = exe;
+    env->cacheonly = true;
+    env->outer = &ast;
+    ast.comptime = [env](const Ast::ComptimeRequest &rq, string &name) { return RunComptime(rq, name, *env); };
+}

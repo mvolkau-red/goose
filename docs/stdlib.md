@@ -13,6 +13,7 @@
 - [quat](#quat)
 - [math](#math)
 - [os](#os)
+- [comptime](#comptime)
 - [ffi](#ffi)
 - [binary](#binary)
 - [base64](#base64)
@@ -26,8 +27,8 @@
 
 </details>
 
-The standard library has twenty modules under `stdlib/`: `std`,
-`dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, `os`, `ffi`, `binary`,
+The standard library has twenty-one modules under `stdlib/`: `std`,
+`dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, `os`, `comptime`, `ffi`, `binary`,
 `base64`, `csv`, `json`, `regex`, `audio`, `gfx`, `physics`, `ui`, and `exception`.
 Import each module by name,
 for example `import std;`. The compiler locates the library in its source
@@ -137,6 +138,10 @@ fn clz(x: u64) -> i64               // 64 for 0
 fn ctz(x: u64) -> i64               // 64 for 0
 fn rotl<N>(x: u32, n: N) -> u32     // and u64; rotr rotates right
 fn byte_swap(x: u32) -> u32         // and u16, u64
+fn mul_hi(a: u64, b: u64) -> u64    // the high 64 bits of a * b
+fn mul_wide(a: u64, b: u64) -> u64, u64   // a * b as high, low
+fn load_le64(s: u8[:], i: i64) -> u64     // s[i..i + 8] as one little-endian word; aborts past the end
+fn load_le32(s: u8[:], i: i64) -> u64     // s[i..i + 4], as a u64
 fn is_pow2<T>(x: T) -> bool         // integers; false for x <= 0
 fn ilog2<T>(x: T) -> i64            // floor(log2(x)); -1 for x <= 0
 fn isqrt<T>(x: T) -> T              // floor(sqrt(x)); aborts for x < 0
@@ -153,6 +158,15 @@ instruction where the C compiler has one (MSVC's `popcount` needs
 `/arch:AVX` or higher for that), and a loop under TinyCC. `rotl`, `rotr`
 and `byte_swap` are the runtime's as well, and one instruction each under
 GCC, clang and MSVC; the rest are Goose.
+
+`mul_hi` and `mul_wide` are the runtime's: one multiplication where the C
+compiler has 128-bit products (`unsigned __int128`, `_umul128`), four 32-bit
+products under TinyCC.
+
+`load_le64` and `load_le32` check once that the whole word is in the slice
+and then load it unaligned, so word-at-a-time scans (`valid_utf8`, the string
+hash) pay one load where eight byte loads, each with its own bounds check,
+cost 1.7 times as much in `valid_utf8`'s ASCII loop.
 
 `rotl` and `rotr` take a count of any integer type modulo the width, so
 every count is defined and a negative one rotates the other way:
@@ -238,7 +252,7 @@ let height = 170.0 + 7.5 * r.rand_gaussian();
 
 `rand_range` takes a count rather than an end, as a slice's length does, so
 `rand_range(r, lo, n)` has exactly `n` results; `lo + size - 1` has to fit
-in `i64`. Without `lo` it starts at 0, the same as `rand_int`. `rand_flt`
+in `i64`, or the call aborts. Without `lo` it starts at 0, the same as `rand_int`. `rand_flt`
 and `rand_f32` take the top 53 or 24 bits of a draw, so every result is a
 multiple of 2^-53 or 2^-24 and each is equally likely. `rand_gaussian` draws
 from the normal (Gaussian) distribution by Marsaglia's polar method. It
@@ -293,6 +307,7 @@ each_chunk(pixels, width) { line, y => row += line.len; };
 struct ByteSet { members: bool[256], ... }      // a set of bytes, prepared for searching
 fn byte_set(members: bool[256]) -> ByteSet
 fn byte_set(bytes: u8[:]) -> ByteSet            // the bytes listed: byte_set(",\"\n")
+fn find_byte(s: const u8[:], b: u8) -> i64      // first i with s[i] == b, -1 if none (memchr)
 fn find_any(s: const u8[:], set: const ByteSet&) -> i64
                                                 // first i with s[i] in the set, -1 if none
 fn find_pair(s: u8[:], a: const ByteSet&, d: i64, b: const ByteSet&) -> i64
@@ -351,7 +366,7 @@ fn copy_from<T>(dst: T[:], src: T[:])           // equal lengths; first to last
 fn copy_into<T>(dst: T[:], src: T[:])           // deprecated name of copy_from; a call warns
 fn reverse<T>(xs: T[:])
 fn sort<T>(xs: T[:])                            // by <; sort(xs) { a, b => ... } by the block
-fn stable_sort<T>(xs: T[:])                     // natural merge sort; one temporary of xs.len elements
+fn stable_sort<T>(xs: T[:])                     // stable partition and merge sort; one temporary of xs.len elements
 fn to_lower(s: u8[:])                           // ASCII, in place
 fn to_upper(s: u8[:])
 ```
@@ -371,10 +386,16 @@ branch on the comparisons, and a run of equal keys takes a linear pass
 rather than n log n. Heapsort takes over a range that partitioning keeps
 splitting badly, so the worst case is O(n log n).
 
-`stable_sort` is a
-natural merge sort: it finds the runs already in order (or in strictly
-descending order, which it reverses) and merges them pass by pass between
-`xs` and a temporary of `xs.len` elements on a fresh data stack.
+`stable_sort` partitions as fluxsort does: a range longer than 96 is split
+around a median pivot into the elements that do not go after it and the
+rest, each keeping its order, through a temporary of `xs.len` elements on a
+fresh data stack. The partition does not branch on the comparisons. A
+range of 96 or fewer is merge sorted: insertion sorted blocks of 32, then
+merges that fill the output from both ends at once, again without
+branching on the comparisons, and copy what is already in order. Input
+with few descents among 256 sampled pairs goes to the merge sort whole, and
+so does a range partitioning keeps splitting badly, so that the worst case
+is O(n log n).
 
 Both make a
 single pass over input that is already in order or strictly descending,
@@ -447,6 +468,7 @@ fn each_word<F>(s: u8[:])                                  // F(word)
 fn join<T>(out: u8[>..]&, parts: T[:], sep: u8[:])         // T any u8 array/slice type
 fn format_replaced(out: u8[>..]&, s: u8[:], old: u8[:], with: u8[:])
 fn each_utf8<F>(s: u8[:])                                  // F(codepoint); malformed bytes give 0xFFFD
+fn valid_utf8(s: u8[:]) -> bool                            // no malformed sequence, overlong form, surrogate or value past U+10FFFF
 fn push_utf8(out: u8[>..]&, cp: i64)                       // 0xFFFD's bytes for cp outside 0..0x10FFFF
 fn ascii::is_digit(c: u8) -> bool                          // '0'-'9'
 fn ascii::is_alpha(c: u8) -> bool                          // 'a'-'z', 'A'-'Z'
@@ -604,7 +626,19 @@ fn remove<K, V>(d: dictionary<K, V>&, key: K) -> bool
 fn clear<K, V>(d: dictionary<K, V>&)
 fn reserve<K, V>(d: dictionary<K, V>&, n: i64)                  // room for n entries without a rehash
 fn each<K, V, F>(d: dictionary<K, V>&)                          // F(key, val&); order unspecified
+fn find_hashed<K, V, F>(d: dictionary<K, V>&, h: u64) -> i64    // F(key) -> bool; slot index or -1
+fn get_or_insert_hashed<K, V, F>(d: dictionary<K, V>&, h: u64, key: K, v0: V) -> i64
 ```
+
+`find_hashed` and `get_or_insert_hashed` look an entry up by a hash the
+caller computes and an equality block `F(stored_key)`, for a table whose key
+is an id of something stored elsewhere (an interning table: the new value is
+pushed first, found equal to a stored one by content, and popped again) or
+that is its own hash. They return the slot, whose `key` and `val` are read
+through `d.slots[i]` before the next mutating call; `d.count` grows when
+`get_or_insert_hashed` added the entry. A table uses one hash function for
+all its entries (growth keeps the tags) and may not pass 2^31 slots, where
+growth would hash the keys again (an assert). `K` still needs `hash` for that.
 
 The table uses open addressing with linear probing, a power-of-two capacity
 and backward-shift deletion. Keys and values are fixed-size; a key type
@@ -805,6 +839,34 @@ the allocated slot.
 A root owner cannot be copied to a worker; worker-local pools are allowed.
 See [the migration plan](design/root_structs.md#separate-follow-up-reusable-pools-in-the-stdlib).
 
+**Owning handles** (experimental, [reference §14](reference.md#owning-handles)):
+
+```goose
+trusted fn take<T>(pool: slot_pool<T>&, value: T) -> own T&
+trusted fn take_with<T, F>(pool: slot_pool<T>&) -> own T&
+trusted fn release<T>(pool: slot_pool<T>&, h: own T&)
+trusted fn release<T, F>(pool: slot_pool<T>&, h: own T&)
+fn release_all<T, F>(pool: slot_pool<T>&)
+```
+
+`take` and `take_with` choose a slot as `alloc_ref` and `alloc_with` do and
+return it as an `own T&`, which the checker holds its holder to passing to
+`release` exactly once. `release` frees the slot. For a `T` with own fields
+it takes a block, which is given the element as `it` and must `take` every
+own field of it; the checker rejects a release that leaves one. A handle
+kept in a field and taken out again no longer names its pool to the
+checker, so `release` checks that the handle is a slot of this pool when it
+runs and aborts otherwise. `release_all` pops every element, live or free,
+and moves it to its block to be emptied, a released one owning nothing; it
+leaves the pool empty, which a local pool of own-holding elements must be
+where its scope ends. A pool whose elements own slots of the same pool
+cannot be emptied that way (its links would dangle as it shrinks), so it is
+a global. For such elements the plain operations are compile errors
+(`const assert !holds_own<T>`): a slot freed by index would be reused with
+whatever its element still owned. For elements that own nothing they stay
+beside the owning ones, unchecked. The fields `items` and `free_slots` are
+bookkeeping no code outside the pool should write.
+
 ## slice_pool
 
 `import slice_pool;` provides reusable contiguous runs of fixed-size elements.
@@ -820,7 +882,19 @@ fn free_slice<T>(pool: slice_pool<T>&, s: T[:])
 fn realloc_slice<T>(pool: slice_pool<T>&, s: T[:], n: i64) -> T[:]
 fn recycle_all<T>(pool: slice_pool<T>&)
 fn trim(pool: slice_pool<u8>&) -> bool
+
+// Owning runs (experimental, reference §14):
+trusted fn take_slice<T>(pool: slice_pool<T>&, n: i64) -> own T[:]
+trusted fn take_copy<T>(pool: slice_pool<T>&, src: T[:]) -> own T[:]
+trusted fn release<T>(pool: slice_pool<T>&, s: own T[:])
+trusted fn resize<T>(pool: slice_pool<T>&, s: own T[:], n: i64) -> own T[:]
 ```
+
+The owning forms are `alloc_slice`, `alloc_copy`, `free_slice` and
+`realloc_slice` with the run typed `own T[:]`: its holder must pass it to
+`release`, or to `resize`, which returns the run that replaces it, exactly
+once. An empty run owns nothing and is released harmlessly. Elements with
+own fields of their own are not supported in a run.
 
 ```goose
 import slice_pool;
@@ -1284,6 +1358,21 @@ can continue to use ordinary file operations and their chosen locations.
 `exit(code)` and `abort(msg)` are builtins, so that the checker knows they
 diverge. Subprocesses and networking are not in v1; they arrive as
 `extern fn`s when a program needs them.
+
+## comptime
+
+What a program run by `#insert #run f(args);` hands to the compiler
+([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)).
+
+```goose
+fn emit(text: const u8[:])    // appends to the text the directive splices in; to standard output anywhere else
+fn decls(out: u8[>..]&)       // appends one tab-separated row per declaration parsed before the directive
+fn fail(msg: const u8[:], file: const u8[:], line: i64)   // ends the run with `file:line: error: msg`, the directive a note
+```
+
+A generator is an ordinary program until it is put behind a directive: print its text with
+`emit`, run it as `goose gen.goose > out.goose`, or from a file as `#insert #run gen();`. `decls` appends
+nothing outside the compiler.
 
 ## ffi
 

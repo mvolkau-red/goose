@@ -154,12 +154,21 @@ def has_bce_annotations(f):
     return bool(re.search(r"//\s*bce:(?:elide|keep)\b", f.read_text(encoding="utf-8")))
 
 
-def front_args(line, bce):
+def has_contract_annotations(f):
+    """2: mutant annotations (they describe -O0), 1: contract annotations (-O1), else 0."""
+    text = f.read_text(encoding="utf-8")
+    return 2 if re.search(r"//\s*mutants:", text) else \
+        1 if re.search(r"//\s*(?:contract:(?:proved|kept|vacuous)|z3:(?:elide|keep))\b", text) else 0
+
+
+def front_args(line, bce, contracts=0):
     """The flags of a positive fixture's one parse, roundtrip and typecheck
-    run, by its first line and whether it has bce annotations."""
-    # The bce annotations describe -O1.
+    run, by its first line and whether it has bce, contract or mutant annotations."""
+    # The bce and contract annotations describe -O1, the mutant ones -O0.
+    o1 = ["-O0", "--contracts-mutate"] if contracts == 2 else ["-O1"] if bce or contracts else []
     return ["--roundtrip"] + (["--parse"] if "parse-only" in line else
-                              ["--check"] + (["-O1", "--bce-test"] if bce else []))
+                              ["--check"] + o1 + (["--bce-test"] if bce else []) +
+                              (["--contracts-test"] if contracts else []))
 
 
 def runtime_defines(source):
@@ -820,7 +829,7 @@ class Runner:
         if "dump-runtime" in line:
             dumpfile = self.dumpdir / f.name
             dumpfile.unlink(missing_ok=True)
-            code, out, err = self.goose("--dump-file", dumpfile, *front_args(line, bce), f)
+            code, out, err = self.goose("--dump-file", dumpfile, *front_args(line, bce, has_contract_annotations(f)), f)
         else:
             dumpfile = None
             code, out, err = self.screened(f, self.fronts[f]())
@@ -1725,7 +1734,8 @@ def main():
     for f in tests:
         line = first_line(f)
         if "dump-runtime" not in line:
-            fronts.setdefault(tuple(front_args(line, has_bce_annotations(f))), []).append(f)
+            fronts.setdefault(tuple(front_args(line, has_bce_annotations(f),
+                                               has_contract_annotations(f))), []).append(f)
     for args_, files in fronts.items():
         r.fronts.update(r.goose_each(list(args_), files))
     # The fixtures that take longest, those building and running graphics,
@@ -1896,8 +1906,8 @@ def main():
             return
         sig = re.search(r"^static void walk_g\w*\(([^)]*)\) \{$", cfile.read_text(),
                         re.MULTILINE)
-        want = (r"void \*\w+, int64_t \w+, gs_i64 \w+, gs_rhdr \*\w+, gs_stack \*\w+, "
-                r"void \*\w+, int64_t \w+")
+        want = (r"void \*(?:__restrict )?\w+, int64_t \w+, gs_i64 \w+, gs_rhdr \*\w+, gs_stack \*\w+, "
+                r"void \*(?:__restrict )?\w+, int64_t \w+")
         if not sig or not re.fullmatch(want, sig[1]):
             r.fail(f"member parameters {f.name}",
                    f"walk's parameters: got {sig[1] if sig else None}")
@@ -2797,6 +2807,17 @@ def main():
             r.fail("command line paths", str(e))
     r.show_task(cli_paths)
 
+    def comptime_cache():
+        from comptime_cache import check_comptime_cache
+        try:
+            check_comptime_cache(exe, gendir)
+            r.ok("#insert #run: results kept under GOOSE_HOME and used while the program and the "
+                 "files it read are the same, run again when one changes, relative paths from the "
+                 "including file, --dump-comptime, aborts and errors in the text mapped, comptime.decls")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("#insert #run", str(e))
+    r.show_task(comptime_cache)
+
     def emit_order():
         from emit_order import check_emit_order
         try:
@@ -3027,6 +3048,19 @@ def main():
             r.fail("libm calls", str(e))
     if cc or clang:
         r.show_task(libm_calls)
+
+    def float_digits():
+        from float_digits import check_float_digits
+        try:
+            skipped = check_float_digits(cc, gendir)
+            if skipped:
+                r.say(f"skip float digits ({skipped})")
+            else:
+                r.ok("float digits: the runtime's shortest digits equal the bignum algorithm's")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("float digits", str(e))
+    if cc:
+        r.show_task(float_digits)
 
     def commit_limit():
         from commit_limit import check_commit_limit

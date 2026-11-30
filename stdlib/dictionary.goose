@@ -26,39 +26,30 @@ struct dictionary<K, V> { count: i64 = 0, slots: dictionary_slot<K, V>[>..<] = [
 
 fn dict_tag(h: u64) -> u32 { (h as! u32) | 2147483648 }
 
-// The slot holding key, or -1.
-fn dict_probe<K, V>(d: dictionary<K, V>&, key: K) -> i64 {
-    if d.count == 0 { return -1; }
-    let h = key.hash();
+// The slot of the entry with hash h whose key F accepts, or else the unused
+// slot where such an entry goes, for a table that has one. Keys are compared
+// only where the tags agree.
+fn dict_slot<K, V, F>(d: dictionary<K, V>&, h: u64) -> i64 {
     let tag = dict_tag(h);
     let mask = d.slots.len - 1;
     var i = (h & (mask as u64)) as i64;
     loop {
         let t = d.slots[i].tag;
         if t == tag {
-            if d.slots[i].key == key { return i; }
-        } else if t == 0 {
-            return -1;
-        }
-        i = (i + 1) & mask;
-    }
-}
-
-// The slot holding key, or else the unused slot where it goes, for a table
-// that has one.
-fn dict_slot<K, V>(d: dictionary<K, V>&, key: K, h: u64) -> i64 {
-    let tag = dict_tag(h);
-    let mask = d.slots.len - 1;
-    var i = (h & (mask as u64)) as i64;
-    loop {
-        let t = d.slots[i].tag;
-        if t == tag {
-            if d.slots[i].key == key { return i; }
+            if F(d.slots[i].key) { return i; }
         } else if t == 0 {
             return i;
         }
         i = (i + 1) & mask;
     }
+}
+
+// The slot holding key, or -1.
+fn dict_probe<K, V>(d: dictionary<K, V>&, key: K) -> i64 {
+    if d.count == 0 { return -1; }
+    let i = dict_slot(d, key.hash()) { k => k == key };
+    if d.slots[i].tag == 0 { return -1; }
+    return i;
 }
 
 // Room for one more entry: the table starts at 8 slots and doubles at 2/3
@@ -116,7 +107,7 @@ fn contains<K, V>(d: dictionary<K, V>&, key: K) -> bool { dict_probe(d, key) >= 
 fn insert<K, V>(d: dictionary<K, V>&, key: K, val: V) -> bool {
     dict_room(d);
     let h = key.hash();
-    let i = dict_slot(d, key, h);
+    let i = dict_slot(d, h) { k => k == key };
     if d.slots[i].tag != 0 {
         // The whole slot, since `=` into a reference V would write its
         // pointee (§3.8); the stored key stays.
@@ -132,7 +123,7 @@ fn insert<K, V>(d: dictionary<K, V>&, key: K, val: V) -> bool {
 fn get_or_insert<K, V>(d: dictionary<K, V>&, key: K, v0: V) -> V& {
     dict_room(d);
     let h = key.hash();
-    let i = dict_slot(d, key, h);
+    let i = dict_slot(d, h) { k => k == key };
     if d.slots[i].tag == 0 {
         d.slots[i] = dictionary_slot<K, V> { key, v0, dict_tag(h) };
         d.count += 1;
@@ -144,12 +135,42 @@ fn get_or_insert<K, V>(d: dictionary<K, V>&, key: K, v0: V) -> V& {
 fn update<K, V, F>(d: dictionary<K, V>&, key: K, v0: V) {
     dict_room(d);
     let h = key.hash();
-    let i = dict_slot(d, key, h);
+    let i = dict_slot(d, h) { k => k == key };
     if d.slots[i].tag == 0 {
         d.slots[i] = dictionary_slot<K, V> { key, v0, dict_tag(h) };
         d.count += 1;
     }
     F(&d.slots[i].val);
+}
+
+// The entries of a table whose caller computes the hashes (an interning table
+// whose keys are ids of values stored elsewhere, a key that is its own hash):
+// h is the hash and F(key) the equality, which the caller defines on the
+// stored key, so the new key need not exist yet in a form K can compare. Use
+// one hash function for the whole table: growth keeps the tags, and hashes
+// the keys again only above 2^31 slots, which these refuse (the assert). K
+// still needs `hash`, for that case.
+
+// The slot of the entry with hash h whose key F accepts, or -1. Read the key
+// and value through d.slots[i] before the next mutating call.
+fn find_hashed<K, V, F>(d: dictionary<K, V>&, h: u64) -> i64 {
+    if d.count == 0 { return -1; }
+    let i = dict_slot(d, h, F);
+    if d.slots[i].tag == 0 { return -1; }
+    return i;
+}
+
+// The slot of the entry with hash h whose key F accepts; if there is none,
+// (key, v0) is added first (d.count grows).
+fn get_or_insert_hashed<K, V, F>(d: dictionary<K, V>&, h: u64, key: K, v0: V) -> i64 {
+    assert(d.slots.len < 2147483648);
+    dict_room(d);
+    let i = dict_slot(d, h, F);
+    if d.slots[i].tag == 0 {
+        d.slots[i] = dictionary_slot<K, V> { key, v0, dict_tag(h) };
+        d.count += 1;
+    }
+    return i;
 }
 
 // Removes key; true if it was there.

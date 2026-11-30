@@ -6484,6 +6484,82 @@ written is.
 
 ---
 
+### 6.16 Loop independence, `restrict` and `par for`
+
+Three ways the code generator tells the C compiler what the checker knows
+about aliasing, and what runs on more than one thread.
+
+* **`GS_IVDEP` on a loop** (`CodeGen::IterationsIndependent`, codegen_stmts.h).
+  A `for` over a range or an array gets `#pragma clang loop
+  vectorize(assume_safety)` (gcc: `#pragma GCC ivdep`, MSVC: `loop(ivdep)`,
+  TinyCC: nothing), through the `GS_IVDEP` macro on the line before it, when
+  no iteration can read what another stores. The body is straight-line code
+  (`StraightCode`) in which no bounds check is kept (`Index::nobc`) and no
+  division can fault; every store is to a local scalar or to `a[i]` (with
+  fields after it) at the loop's own counter, `a` a named array; an array
+  stored to is read only at that index, and every other array read, and
+  every other array stored to, is storage apart from it: a local that owns
+  its elements, a global against a parameter whose class is not a global's, or
+  two parameters of exact classes that differ (`RootArg::exact`, `cls`:
+  distinct classes are distinct roots at every call site of the
+  specialization). Where a call site passes one array twice the
+  specialization has one class for both, and the loop gets no hint.
+* **`restrict` on a slice's data pointer** (`CodeGen::SliceRestrict`,
+  codegen_frames.h). C honors `restrict` on a parameter only (clang and gcc
+  both ignore it on a local, which was measured), and an array reference's
+  elements are loaded from its header inside the function, so the qualifier can
+  only go on a slice parameter's `data` member, which ParamFields passes as a
+  C parameter of its own. It is put there when the parameter's class is its own
+  (shared with no other reference, slice or holder parameter), exact, and not a
+  global's (`RootArg::depthkey != 0`), and the function names no variable of an
+  enclosing function and is not extern or exported.
+* **`par for`** (spec §6.5). The parser (`ParseParFor`) writes the loop as a
+  nested function `__par_LINE_COL(__lo, __hi)` over one chunk of the range
+  and a call of it, so the checker, the optimizer (which never inlines it,
+  `SFunction::ispar`) and BCE see ordinary code. `ParCheck` (par.h) runs
+  after BCE and judges what the body may touch; `EmitParCall` writes the
+  call as a struct holding the captured arguments (`gs_parenv_N`), a thunk
+  `gs_parthunk_N(env, lo, hi)` that unpacks it, which waits in `parthunks`
+  until the function being emitted has been written so that it sits between
+  functions (`MergeSpecs` rewrites that text), and
+  `GS_PAR_FOR(thunk, &env, lo, hi, grain)`. The thunk also adopts the caller's
+  `gs_gl`, the program instance's globals, which is all a stackless body
+  needs of the thread-local state. `grain` makes a chunk start at a multiple
+  of the iterations that fill whole 64-byte lines of every array the body stores
+  to (`Ast::parwrites`).
+
+  The runtime (`gs_par_for`, runtime_threads.h) is a mutex and two condition
+  variables: the pool's threads, `GOOSE_THREADS - 1` of them (default
+  `hardware_threads()`), are made at the first loop and never stopped; a loop
+  publishes its range, bumps a generation, and every thread, the caller's
+  included, takes chunks (one per thread, `gs_par_edge` rounds their starts down to
+  `grain`) from one counter under the lock until none is left, then the
+  caller waits for every pool thread to say it is done. A chunk runs under
+  its own `gs_contained`, so an abort in it ends that chunk, no other thread
+  takes another, and the caller raises the first message kept as an abort of
+  its own once the loop is joined, which for a contained worker is the worker's
+  abort. A loop started inside a chunk, or while another loop runs (from a
+  worker thread program), runs on its own thread. No spinning: a fork and join
+  costs two condition-variable round trips, tens of microseconds, which is why
+  a loop with fewer than a few thousand iterations of a cheap body does not
+  repay itself. Where `GS_NEED_THREADS` is off for the program's C (TinyCC, so
+  `goose run`; wasm), `GS_PAR_FOR` is one call over the whole range. A program
+  with a `par for` and no workers defines `GS_NEED_THREADS` itself but keeps its
+  globals in the one static instance (`usespar` against `usesthreads`).
+
+* **`simd for`** is the same claim without the threads: `ParCheck` judges the
+  loop by the rules above (the variables of the enclosing function are read-only
+  in it, the function's parameters tell its arrays apart) and the loop gets
+  `GS_IVDEP` whatever else the body holds, so that a loop whose iterations
+  are independent but whose body `IterationsIndependent` does not read (it calls
+  a function, or loops inside) still tells the C compiler so. A kept bounds
+  check still keeps the C compiler from vectorizing it.
+
+  Left for later, as docs/design/child_threads.md has them: chunks of a
+  2-D array (writes at `y * W + x`, which needs the two-iteration disjointness
+  proof or the `chunk` builtins), integer reductions, child programs with growable
+  locals, a spinning pool and work stealing, and the SPMD lowering of `simd for`.
+
 ## 7. The runtime
 
 The runtime is a small amount of C99 code covering data stacks, integer
@@ -7457,7 +7533,7 @@ refuses outright:
   `copy_from(xs, tmp)` for a local `tmp` of views copied out of the
   parameter `xs` is an error, while the same call with slices that may each
   be `xs` or `tmp` is judged at the call by what each holds (std's
-  `stable_sort` merges its last pass into `xs` instead of copying back for
+  `stable_sort` hands its sort two slices that may each be `xs` or `tmp` for
   this reason).
 * The C backend rejects:
   * binding, copying or dispatching a *resizable* ADT payload;

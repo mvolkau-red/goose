@@ -145,7 +145,7 @@ inline fn ryu_digits(x: f64, out: u8[:]) -> i64, i64 {
     let m = frac | 0x10000000000000;
     let even = (m & 1) == 0;
     let p = float_text::POW5[k];
-    let nh, nl = float_text::mul_wide(m, p);
+    let nh, nl = mul_wide(m, p);
     // 4x, and the upper and lower bounds.
     let xh = (nh << 2) | (nl >> 62);
     let xl = nl << 2;

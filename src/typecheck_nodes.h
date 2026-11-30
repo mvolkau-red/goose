@@ -85,8 +85,10 @@ inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
     if (!expansionerror.empty()) tc.Error(this, string(expansionerror));
     if (auto vd = tc.LookupVar(name, ns, this)) {
         vdef = vd;
+        ownmove = false;
         if (tc.deferbodies) tc.NoteDeferMention(vd);
         tc.RequireAssigned(vd, this);
+        if (vd->owned) tc.UseOwn(vd, this);
         Val v;
         auto t = vd->narrowed ? vd->narrowed : vd->type;
         v.type = tc.LoadType(t);
@@ -258,6 +260,17 @@ inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
         setlitelems();
         return v;
     }
+    if (elems.empty() && !fillval && expected && expected->kind == TY_SLICE && expected->oq) {
+        // [] at an own slice is the empty run, which owns nothing and
+        // views nothing (docs/design/ownership.md 4.6): what a take()
+        // leaves behind. It points nowhere, so a variable it initializes
+        // takes its first binding from the run it is given later, at
+        // whatever depth that one's pool is.
+        v.type = expected;
+        v.SetUnknown();
+        v.writable = true;
+        return v;
+    }
     if (elems.empty() && !elem) {
         // [] adapts to any array type; callers re-check with an expected type
         // or report the missing context.
@@ -332,6 +345,19 @@ inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     }
     if (t->kind == TY_STRUCT) {
         auto st = t->struc->st;
+        if (!tc.MayWriteFields(st, this)) {
+            auto pos = 0;
+            for (auto &fi : inits) {
+                while (fi.name.empty() && pos < (int)st->fields.size() && st->fields[pos].ispad) pos++;
+                for (auto i = 0; i < (int)st->fields.size(); i++)
+                    if (st->fields[i].sealed && (fi.name.empty() ? i == pos : st->fields[i].name == fi.name))
+                        tc.Error(fi.val, cat("field ", st->fields[i].name, " of ", st->name,
+                                             " is sealed: it is given a value only by the functions "
+                                             "declared with it (in its file) and by trusted fn; "
+                                             "sealed at ", tc.Where(st->fields[i].line)));
+                pos++;
+            }
+        }
         if (t->struc->args.empty() && !st->generics.empty()) {
             // Infer the struct's generics from the field initializers as
             // written, in the order written: the first to bind a parameter
@@ -440,9 +466,15 @@ inline Val Binary::Check(TypeCheck &tc, TypeExpr *) {
     tc.ForgetCastAlt(this);
     if (op == T_DOTEQ || op == T_DOTNEQ) return tc.CheckRefIdentity(this);
     if (op == T_ANDAND || op == T_OROR) return tc.CheckLogical(this);
+    // An == of an array and a slice checks its operands again, as slices
+    // (CheckBinaryResult): from here, where they may do anything to the flow.
+    TypeCheck::FlowMark entry;
+    auto marked = (op == T_EQ || op == T_NEQ) &&
+                  (TypeCheck::MayAffectFlow(left) || TypeCheck::MayAffectFlow(right));
+    if (marked) entry = tc.MarkFlow();
     auto lv = tc.Operand(left);
     auto rv = tc.Operand(right);
-    return tc.CheckBinaryResult(this, lv, rv);
+    return tc.CheckBinaryResult(this, lv, rv, marked ? &entry : nullptr);
 }
 
 inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
@@ -597,9 +629,14 @@ inline Val ConstIf::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const if is only valid in statement, constructor initializer or match arm lists");
 }
 
+inline Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {
+    tc.Error(this, "const assert is only valid as a statement");
+}
+
 inline Val ConstQuery::Check(TypeCheck &tc, TypeExpr *) {
-    tc.Error(this, cat(query == Q_SAME ? "same" : "has_default",
-                       " is only valid in a const if condition"));
+    tc.Error(this, cat(query == Q_SAME ? "same" : query == Q_HOLDS_OWN ? "holds_own"
+                                                                       : "has_default",
+                       " is only valid in a const if or const assert condition"));
 }
 
 inline Val Block::Check(TypeCheck &tc, TypeExpr *expected) {

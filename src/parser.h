@@ -15,6 +15,7 @@ struct Import {
     string source;                   // The `from` string, "" for none.
     Line line;                       // Of `import`.
     Line end;                        // One past its `;`.
+    bool comptimeonly = false;       // `#import`: for the programs of `#run`s alone.
 };
 
 // What a token is, where its kind alone does not say, for the formatter
@@ -37,6 +38,11 @@ struct Parser {
     Lexer lex;
     int fileidx;
     vector<Import> imports;          // Imports encountered, for the driver.
+    // `#insert #run`: makes the text a run emitted a file of the program, for
+    // the parser to read as this one's own declarations, and gives its index
+    // in Ast::sources (ParseProgram). `runs` counts this file's directives.
+    function<int(const string &name, string text, Line site)> addsource;
+    int runs = 0;
 
     // The roles of the tokens parsed (TokenRole), by where each starts in
     // the source, for the formatter; null, and nothing recorded, in a
@@ -51,8 +57,9 @@ struct Parser {
     // if/while/for/match/guard scrutinee position, so `if x {` is unambiguous.
     bool no_struct_lit = false;
 
-    // Inside a `const if` condition, where `has_default<` and `same<` begin
-    // queries (const_for.md §11.1); elsewhere those names are identifiers.
+    // Inside the condition of a `const if` or a `const assert`, where
+    // `has_default<`, `same<` and `holds_own<` begin queries (const_for.md
+    // §11.1); elsewhere those names are identifiers.
     bool constcond = false;
     struct CondScope {
         Parser &p;
@@ -157,7 +164,7 @@ struct Parser {
             case T_DEFER: case T_RETURN: case T_BREAK: case T_CONTINUE:
                 return !declaration;
             default:
-                return AtInline() || AtCheckfree() || AtDeprecated();
+                return AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted();
         }
     }
 
@@ -309,6 +316,83 @@ struct Parser {
         return next == T_FN || next == T_RECURSIVE || next == T_THREADFN;
     }
 
+    // `requires` and `ensures` are keywords only after a function's signature: names
+    // everywhere else (docs/design/contracts_smt_comptime.md).
+    bool AtClause() {
+        return lex.tok == T_IDENT && (lex.attr == "requires" || lex.attr == "ensures");
+    }
+
+    // The checks a contract lowers to, one per clause, at the clause's line:
+    // `if Q {} else { abort("requires failed: Q") }`.
+    void PushChecks(vector<Node *> &out, const vector<Node *> &clauses,
+                    const vector<string_view> &texts, const char *what) {
+        for (size_t i = 0; i < clauses.size(); i++) {
+            auto q = clauses[i];
+            auto a = New<Call>(q->line, New<Ident>(q->line, "abort", curns));
+            a->args.push_back(New<StrLit>(q->line, cat(what, " failed: ", texts[i])));
+            auto fail = New<Block>(q->line);
+            fail->stmts.push_back(a);
+            auto check = New<IfExpr>(q->line, q->Clone(ast), New<Block>(q->line), fail);
+            check->contract = what[0] == 'r' ? 1 : what[0] == 'e' ? 2 : 3;
+            out.push_back(check);
+        }
+    }
+    void PushEnsures(vector<Node *> &out) { PushChecks(out, curfn->ensures_, curfn->ensures_src, "ensures"); }
+
+    // A returned value under `ensures`. A name is checked through a reference to it and
+    // still returned itself, so a non-fixed result is built in place as before (§4.1):
+    // { let result .= xs; checks; xs }. Any other value is evaluated once:
+    // { let result = v; checks; result }.
+    Node *EnsureResult(Node *v) {
+        auto line = v->line;
+        auto b = New<Block>(line);
+        auto d = New<VarDecl>(line, false);
+        d->names.push_back("result");
+        auto name = Is<Ident>(v) != nullptr;
+        d->byref = name;
+        d->inits.push_back(name ? v->Clone(ast) : v);
+        b->stmts.push_back(d);
+        PushEnsures(b->stmts);
+        b->tail = name ? v : New<Ident>(line, "result", curns);
+        return b;
+    }
+
+    // `return` under `ensures`: the value checked before it leaves. Out of line, since
+    // ParseExpr's frame is on the stack once per nesting level (the deep-block check).
+    Node *EnsureReturn(Return *r, Line line) {
+        if (!r->from.empty()) Error("return ... from inside a function with ensures is not supported yet");
+        if (r->vals.size() == 1) {
+            r->vals[0] = EnsureResult(r->vals[0]);
+        } else if (r->vals.empty()) {
+            auto b = New<Block>(line);
+            PushEnsures(b->stmts);
+            b->stmts.push_back(Finish(r));
+            return Finish(b);
+        }
+        return Finish(r);
+    }
+
+    // A loop's body after its `invariant P` clauses (docs/design/contracts_smt_comptime.md,
+    // C4): each invariant is checked at the start of every iteration, a check the prover
+    // drops where it proves the invariant holds on entry and is kept by the body.
+    Block *ParseLoopBody(const char *context) {
+        vector<Node *> invs;
+        vector<string_view> texts;
+        while (lex.tok == T_IDENT && lex.attr == "invariant") {
+            lex.Next();
+            auto from = lex.attr.data();
+            invs.push_back(ParseScrutinee());
+            texts.push_back(string_view(from, lex.prevend - from));
+        }
+        auto body = ParseBlockExpr(context);
+        if (!invs.empty()) {
+            vector<Node *> pre;
+            PushChecks(pre, invs, texts, "invariant");
+            body->stmts.insert(body->stmts.begin(), pre.begin(), pre.end());
+        }
+        return body;
+    }
+
     // `checkfree` likewise, before the rest of a declaration's modifiers
     // (`inline` among them, which is a name to the lexer).
     bool AtCheckfree() {
@@ -333,7 +417,8 @@ struct Parser {
         if (copy.tok == T_FN || copy.tok == T_RECURSIVE || copy.tok == T_THREADFN ||
             copy.tok == T_SIMD || copy.tok == T_EXTERN || copy.tok == T_EXPORT)
             return true;
-        return copy.tok == T_IDENT && (copy.attr == "inline" || copy.attr == "checkfree");
+        return copy.tok == T_IDENT && (copy.attr == "inline" || copy.attr == "checkfree" ||
+                                       copy.attr == "trusted");
     }
 
     // `deprecated` likewise, first among a declaration's modifiers, with an
@@ -341,6 +426,23 @@ struct Parser {
     bool AtDeprecated() {
         if (lex.tok != T_IDENT || lex.attr != "deprecated") return false;
         return DeprecatedIntro();
+    }
+
+    // `trusted` likewise (docs/design/ownership.md), before `checkfree` and
+    // the rest.
+    bool AtTrusted() {
+        if (lex.tok != T_IDENT || lex.attr != "trusted") return false;
+        auto next = lex.PeekTok();
+        return next == T_FN || next == T_RECURSIVE || next == T_SIMD || next == T_IDENT ||
+               next == T_EXTERN || next == T_EXPORT;
+    }
+
+    // `own` is a keyword only where a type begins and another type follows
+    // it, which no type name is followed by: it stays a name everywhere else.
+    bool AtOwn() {
+        if (lex.tok != T_IDENT || lex.attr != "own") return false;
+        auto next = lex.PeekTok();
+        return next == T_IDENT || next == T_CONST || next == T_COLONCOLON || IsPrimTypeToken(next);
     }
 
     void Expect(TType t, const char *context) {
@@ -515,29 +617,8 @@ struct Parser {
                 curns = filens;
                 return;
             }
-            case T_IMPORT: {
-                Import imp;
-                imp.line = line;
-                lex.Next();
-                imp.relative = IsNext(T_DOT);
-                imp.path = ExpectIdent("import");
-                while (IsNext(T_DOT)) Append(imp.path, "/", ExpectIdent("import"));
-                // `from` is an identifier here, as in `return x from f`.
-                if (lex.tok == T_IDENT && lex.attr == "from") {
-                    if (imp.relative || imp.path.find('/') != string::npos)
-                        Error("a sourced import names one package: import name from \"source\";");
-                    lex.Next();
-                    if (lex.tok != T_STRLIT) Error("expected the package's source, a string, after from");
-                    imp.source = lex.sval;
-                    lex.Next();
-                }
-                Expect(T_SEMI, "import");
-                imp.end = PrevEnd();
-                // Not a topdecl: the driver inlines the imported file's decls,
-                // which keeps a dump of the program self-contained.
-                imports.push_back(imp);
-                return;
-            }
+            case T_IMPORT: ParseImport(line, false); return;
+            case T_HASH: ParseRunDirective(line); return;
             default: break;
         }
         declseen = true;
@@ -546,7 +627,7 @@ struct Parser {
             ParseStructDecl(true);
             return;
         }
-        if (AtInline() || AtCheckfree() || AtDeprecated()) goto fndecl;
+        if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted()) goto fndecl;
         switch (lex.tok) {
             case T_STRUCT: ParseStructDecl(); return;
             case T_ENUM:   ParseEnumDecl();   return;
@@ -603,6 +684,99 @@ struct Parser {
             default:
                 Error(cat("top-level declaration expected, found \'", TokStr(), "\'"));
         }
+    }
+
+    // `import a.b;` (or `#import a.b;`, which only a #run's program has: the module is not
+    // part of this program, so what a generator defines, and what it pulls in, stays out of it).
+    void ParseImport(Line line, bool comptimeonly) {
+        Import imp;
+        imp.line = line;
+        lex.Next();
+        imp.relative = IsNext(T_DOT);
+        imp.path = ExpectIdent("import");
+        while (IsNext(T_DOT)) Append(imp.path, "/", ExpectIdent("import"));
+        // `from` is an identifier here, as in `return x from f`.
+        if (lex.tok == T_IDENT && lex.attr == "from") {
+            if (imp.relative || imp.path.find('/') != string::npos)
+                Error("a sourced import names one package: import name from \"source\";");
+            lex.Next();
+            if (lex.tok != T_STRLIT) Error("expected the package's source, a string, after from");
+            imp.source = lex.sval;
+            lex.Next();
+        }
+        Expect(T_SEMI, "import");
+        imp.end = PrevEnd();
+        // Not a topdecl: the driver inlines the imported file's decls,
+        // which keeps a dump of the program self-contained.
+        imp.comptimeonly = comptimeonly;
+        imports.push_back(imp);
+    }
+
+    // The file this one's text is part of: itself, or for text a #run emitted, the file
+    // that #run is in, however deep.
+    int OriginFile() {
+        auto f = fileidx;
+        while (ast.runsites.count(f)) f = ast.runsites[f].fileidx;
+        return f;
+    }
+
+    // `#insert #run f(args);` at file scope: the text f emits stands in for
+    // the directive, as declarations of this file (docs/design/
+    // contracts_smt_comptime.md 2). The expression is read as far as its `;`
+    // and handed over as written; the driver compiles and runs it.
+    void ParseRunDirective(Line line) {
+        lex.Next();
+        if (lex.tok == T_IMPORT) return ParseImport(line, true);
+        auto is = [&](string_view word) { return lex.tok == T_IDENT && lex.attr == word; };
+        if (!is("insert")) Error("expected #insert #run expression; or #import module; after #");
+        lex.Next();
+        Expect(T_HASH, "directive");
+        if (!is("run")) Error("expected #run after #insert");
+        lex.Next();
+        auto begin = lex.attr.data();
+        for (auto depth = 0; lex.tok != T_SEMI || depth > 0; lex.Next()) {
+            if (lex.tok == T_EOF) Error("expected ; after the #run expression");
+            if (lex.tok == T_LPAREN || lex.tok == T_LBRACKET || lex.tok == T_LCURLY) depth++;
+            if (lex.tok == T_RPAREN || lex.tok == T_RBRACKET || lex.tok == T_RCURLY) depth--;
+        }
+        if (lex.prevend <= begin) Error("expected an expression after #run");
+        Ast::ComptimeRequest rq { string(lex.filename), "", line, "", string(begin, lex.prevend), ++runs };
+        lex.Next();
+        if (!ast.comptime || !addsource) return;
+        for (auto &imp : imports) {
+            Append(rq.imports, "import ", imp.relative ? "." : "");
+            for (auto c : imp.path) rq.imports += c == '/' ? '.' : c;
+            if (!imp.source.empty()) Append(rq.imports, " from \"", imp.source, "\"");
+            rq.imports += ";\n";
+        }
+        auto depth = 0;
+        for (auto f = fileidx; ast.runsites.count(f); f = ast.runsites[f].fileidx) depth++;
+        if (depth >= 8) Error("#run nests too deep: its text emits a #run, which emits one again");
+        rq.origin = ast.sources[OriginFile()].first;
+        auto name = cat(rq.file, "#run", runs);
+        string text;
+        try {
+            text = ast.comptime(rq, name);
+        } catch (CompileError &e) {
+            // An error that has its own place (comptime.fail) is reported as it is.
+            if (!e.diags.empty() && e.diags[0].where.fileidx < 0) {
+                for (auto &d : e.diags) ast.Report(d);
+                return;
+            }
+            Diagnostic d;
+            d.where = LocOf(line);
+            d.message = e.msg;
+            ast.Report(d);
+            return;
+        }
+        auto idx = addsource(name, std::move(text), line);
+        Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
+        sub.filens = filens;
+        sub.nsaliases = nsaliases;
+        sub.declseen = true;
+        sub.addsource = addsource;
+        sub.ParseTop();
+        imports.insert(imports.end(), sub.imports.begin(), sub.imports.end());
     }
 
     void CheckFreshTypeName(string_view ns, string_view name) {
@@ -688,6 +862,14 @@ struct Parser {
                     lex.Next();
                 }
             } else {
+                // `sealed` first, a name where a colon follows it.
+                if (lex.tok == T_IDENT && lex.attr == "sealed" &&
+                    (lex.PeekTok() == T_IDENT || lex.PeekTok() == T_LET || lex.PeekTok() == T_CONST)) {
+                    if (strcmp(context, "struct body") != 0)
+                        Error("only a struct's fields are sealed");
+                    f.sealed = true;
+                    lex.Next();
+                }
                 // `const f: T` is `let f: const T` (§3.2).
                 auto constq = IsNext(T_CONST);
                 f.isconst = constq || IsNext(T_LET);
@@ -829,6 +1011,13 @@ struct Parser {
             checkfree = true;
             lex.Next();
         }
+        auto trusted = [&]() {
+            if (!AtTrusted()) return;
+            if (sf->trusted) Error("trusted repeated in a function declaration");
+            sf->trusted = true;
+            lex.Next();
+        };
+        trusted();
         if (lex.tok == T_EXPORT) {
             if (sf->isextern) Error("export fn cannot be extern");
             sf->isexport = true;
@@ -855,12 +1044,16 @@ struct Parser {
                 lex.Next();
             }
         }
+        trusted();
         if (!checkfree && AtCheckfree()) {
             checkfree = true;
             lex.Next();
         }
         if (checkfree && sf->isextern)
             Error("extern fn cannot be checkfree: it has no body to check");
+        if (sf->trusted && sf->isextern)
+            Error("extern fn cannot be trusted: its own parameters and results are C's to "
+                  "account for already");
         // A nested function is part of the body it is declared in.
         sf->checkfree = checkfree || (nested && curfn && curfn->checkfree);
         if (IsNext(T_SIMD)) {
@@ -937,6 +1130,19 @@ struct Parser {
                     if (!IsNext(T_COMMA)) break;
                 }
             }
+            while (AtClause()) {
+                auto req = lex.attr == "requires";
+                lex.Next();
+                auto from = lex.attr.data();
+                // the body's `{` follows the clause: no struct literal, as after `if`
+                (req ? sf->requires_ : sf->ensures_).push_back(ParseScrutinee());
+                (req ? sf->requires_src : sf->ensures_src).push_back(string_view(from, lex.prevend - from));
+            }
+            if (!sf->requires_.empty() || !sf->ensures_.empty()) {
+                if (sf->isextern) Error("an extern fn has no body to check its contract in");
+                if (!sf->ensures_.empty() && sf->rets.size() > 1)
+                    Error("ensures on a function with several results is not supported yet");
+            }
             if (sf->isextern) {
                 // The symbol where a body would go: `fn delay(ms: u32) = "SDL_Delay";`.
                 if (IsNext(T_ASSIGN)) {
@@ -983,13 +1189,25 @@ struct Parser {
                 ~FnScope() { p.curfn = saved; }
             } fs(*this, sf);
             sf->body = ParseBlockExpr("function body");
+            // The contract as checks (C1): requires at entry, ensures at the end of the body
+            // (each `return` is wrapped where it is parsed).
+            if (!sf->requires_.empty()) {
+                vector<Node *> pre;
+                PushChecks(pre, sf->requires_, sf->requires_src, "requires");
+                sf->body->stmts.insert(sf->body->stmts.begin(), pre.begin(), pre.end());
+            }
+            if (!sf->ensures_.empty()) {
+                if (sf->body->tail) sf->body->tail = EnsureResult(sf->body->tail);
+                else if (sf->rets.empty()) PushEnsures(sf->body->stmts);
+            }
         }
         sf->end = PrevEnd();
         BindGenericNames(firsttype, sf->generics);
         // Only the root file's `fn main` is the program entry; an imported
         // file's main is ignored entirely (§11.1), letting a runnable file
         // double as an importable library.
-        if (!nested && !(sf->name == "main" && fileidx != 0))
+        // Text a #run emitted is its including file's own, so it may define the entry.
+        if (!nested && !(sf->name == "main" && OriginFile() != 0))
             ast.NS(sf->ns).functionmap[sf->name].push_back(sf);
         return Finish(New<FnDecl>(line, sf));
     }
@@ -1056,11 +1274,17 @@ struct Parser {
         // Foo&` a reference to a read-only Foo, `const (u8[:])&` a reference
         // to a read-only slice value. Where no reference or slice follows,
         // the value's contents are read-only: `const i64[3]`.
+        // `own` qualifies the same one (docs/design/ownership.md): `own
+        // Node&` is a handle, `own u8[:]` a run, `own Window` a value that is
+        // itself the claim. It comes before `const`.
+        auto ownq = AtOwn();
+        if (ownq) lex.Next();
         auto constq = IsNext(T_CONST);
         auto t = ParseTypePrimary();
         auto qualify = [&](TypeExpr *n) {
             n->cq = constq;
-            constq = false;
+            n->oq = ownq;
+            constq = ownq = false;
         };
         // Postfix type operators, applied left to right.
         for (;;) {
@@ -1151,6 +1375,7 @@ struct Parser {
                 }
                 default:
                     if (constq) t = ast.ConstOf(t);
+                    if (ownq) t = ast.OwnOf(t);
                     return t;
             }
         }
@@ -1327,13 +1552,13 @@ struct Parser {
             case T_WHILE: {
                 lex.Next();
                 auto cond = ParseScrutinee();
-                auto e = Finish(New<While>(line, cond, ParseBlockExpr("while body")));
+                auto e = Finish(New<While>(line, cond, ParseLoopBody("while body")));
                 if (stmt_level) stmt_ended = true;
                 return e;
             }
             case T_LOOP: {
                 lex.Next();
-                auto e = Finish(New<LoopExpr>(line, ParseBlockExpr("loop body")));
+                auto e = Finish(New<LoopExpr>(line, ParseLoopBody("loop body")));
                 if (stmt_level) stmt_ended = true;
                 return e;
             }
@@ -1361,6 +1586,7 @@ struct Parser {
                     r->from = ParseQualifiedName("return from");
                     r->ns = curns;
                 }
+                if (curfn && !curfn->ensures_.empty()) return EnsureReturn(r, line);
                 return Finish(r);
             }
             case T_BREAK: {
@@ -1395,7 +1621,7 @@ struct Parser {
         return Finish(New<IfExpr>(line, cond, thenb, elseb));
     }
 
-    Node *ParseFor() {
+    Node *ParseFor(SFunction *chunk = nullptr) {
         auto line = CurLine();
         lex.Next();
         if (lex.tok == T_BITAND) Role(R_UNARY);
@@ -1423,10 +1649,94 @@ struct Parser {
             iter = ParseExpr();
             if (IsNext(T_DOTDOT)) iter = Finish(New<RangeExpr>(line, iter, ParseExpr()));
         }
-        auto f = New<ForLoop>(line, byref, var, idxvar, iter, ParseBlockExpr("for body"));
+        // The body of a `par for` is the body of its chunk function.
+        struct FnScope {
+            Parser &p;
+            SFunction *saved;
+            FnScope(Parser &_p, SFunction *sf) : p(_p), saved(_p.curfn) { if (sf) p.curfn = sf; }
+            ~FnScope() { p.curfn = saved; }
+        } fs(*this, chunk);
+        auto f = New<ForLoop>(line, byref, var, idxvar, iter, ParseLoopBody("for body"));
         f->vartype = vartype;
         f->idxtype = idxtype;
         return Finish(f);
+    }
+
+    // `par for i in lo..hi { body }`, `par for i in n { body }` and `par for &x, i in
+    // arr { body }` (docs/design/child_threads.md): the iterations run as chunks on
+    // the thread pool. Written out here as a nested function over one chunk
+    // [__lo, __hi) of the range and a call of it, which the checker, optimizer and
+    // code generator treat as any other nested function and call, but for the
+    // call's launch (CodeGen::EmitParCall) and what the body may touch
+    // (CodeGen::CheckParBody). `par` is a keyword only before `for`.
+    void ParseParFor(Block *b) {
+        auto line = CurLine();
+        lex.Next();
+        auto sf = new SFunction();
+        ast.functions.push_back(sf);
+        sf->line = line;
+        sf->isnested = true;
+        sf->ispar = true;
+        sf->outer = curfn;
+        sf->checkfree = curfn && curfn->checkfree;
+        sf->name = ast.Intern(cat("__par_", line.line, "_", line.col));
+        sf->ns = curns;
+        sf->qname = ast.QualifiedName(sf->ns, sf->name);
+        auto f = (ForLoop *)ParseFor(sf);
+        auto lo = ast.Intern("__lo"), hi = ast.Intern("__hi");
+        for (auto n : { lo, hi }) {
+            Param p;
+            p.name = n;
+            p.line = line;
+            p.type = ast.inttypes[IS_I64];
+            sf->params.push_back(p);
+        }
+        auto id = [&](string_view n) { return New<Ident>(line, n, curns); };
+        Node *from, *to;
+        Block *body = f->body;
+        ForLoop *inner;
+        if (f->byref) {
+            auto arr = Is<Ident>(f->iter);
+            if (!arr) Error("par for &x walks a named array: `par for &x, i in name { ... }`");
+            if (f->idxtype || f->vartype)
+                Error("par for does not take typed bindings: they are i64, as the range is");
+            from = New<IntLit>(line, 0);
+            to = New<Dot>(line, id(arr->name), "len");
+            // The slice of this chunk, whose elements are the ones this chunk owns; the
+            // index the body names is the element's in the whole array.
+            auto sl = New<SliceExpr>(line, id(arr->name));
+            sl->lo = id(lo);
+            sl->hi = id(hi);
+            auto j = ast.Intern("__j");
+            if (!f->idxvar.empty()) {
+                auto vd = New<VarDecl>(line, false);
+                vd->names.push_back(f->idxvar);
+                vd->ns = curns;
+                vd->inits.push_back(New<Binary>(line, T_PLUS, id(lo), id(j)));
+                body->stmts.insert(body->stmts.begin(), vd);
+            }
+            inner = New<ForLoop>(line, true, f->var, j, sl, body);
+        } else {
+            if (!f->idxvar.empty()) Error("par for takes no index binding: the range is the index");
+            if (auto r = Is<RangeExpr>(f->iter)) {
+                from = r->lo;
+                to = r->hi;
+            } else {
+                from = New<IntLit>(line, 0);
+                to = f->iter;
+            }
+            inner = New<ForLoop>(line, false, f->var, string_view {},
+                                 New<RangeExpr>(line, id(lo), id(hi)), body);
+            inner->vartype = f->vartype;
+        }
+        auto fb = New<Block>(line);
+        fb->stmts.push_back(inner);
+        sf->body = Finish(fb);
+        sf->end = PrevEnd();
+        b->stmts.push_back(Finish(New<FnDecl>(line, sf)));
+        auto call = New<Call>(line, id(sf->name));
+        call->args = { from, to };
+        b->stmts.push_back(Finish(call));
     }
 
     Node *ParseMatch() {
@@ -1767,7 +2077,7 @@ struct Parser {
             case T_LBRACKET: return ParseArrayLit(line);
             case T_IDENT: case T_COLONCOLON: {
                 if (constcond && lex.tok == T_IDENT && lex.PeekTok() == T_LT &&
-                    (lex.attr == "has_default" || lex.attr == "same"))
+                    (lex.attr == "has_default" || lex.attr == "same" || lex.attr == "holds_own"))
                     return ParseConstQuery(line);
                 auto name = ParseQualifiedName("expression");
                 auto nameend = PrevEnd();
@@ -1942,16 +2252,21 @@ struct Parser {
     }
 
     // A query of a `const if` condition (const_for.md §11.3): `has_default<A>`
-    // of an accessor binding, or `same<T1, T2>` of two types. Not a call: the
-    // angle brackets hold what is known during specialization.
+    // of an accessor binding, `same<T1, T2>` of two types, or `holds_own<T>`
+    // of one. Not a call: the angle brackets hold what is known during
+    // specialization.
     Node *ParseConstQuery(Line line) {
-        auto kind = lex.attr == "same" ? Q_SAME : Q_HAS_DEFAULT;
+        auto kind = lex.attr == "same" ? Q_SAME
+                  : lex.attr == "holds_own" ? Q_HOLDS_OWN : Q_HAS_DEFAULT;
         lex.Next();
         auto q = New<ConstQuery>(line, kind, string_view {});
         Role(R_ANGLE_OPEN);
         Expect(T_LT, "const if query");
         if (kind == Q_HAS_DEFAULT) {
             q->name = ExpectIdent("has_default");
+        } else if (kind == Q_HOLDS_OWN) {
+            q->types.push_back(ParseType());
+            if (lex.tok == T_COMMA) Error("holds_own takes exactly one type");
         } else {
             q->types.push_back(ParseType());
             Expect(T_COMMA, "same, which takes two types");
@@ -1960,6 +2275,39 @@ struct Parser {
         }
         ExpectClosingAngle("const if query");
         return Finish(q);
+    }
+
+    // `const assert` begins a compile-time assertion, unless `assert` is the
+    // name of a constant the statement declares.
+    bool AtConstAssert() {
+        if (lex.tok != T_CONST || lex.PeekTok() != T_IDENT) return false;
+        Lexer ahead = lex;
+        ahead.Next();
+        if (ahead.attr != "assert") return false;
+        auto after = ahead.PeekTok();
+        return after != T_ASSIGN && after != T_COLON;
+    }
+
+    // `const assert c, "message";` (const_for.md §11.7): c is a condition as
+    // a `const if` takes one.
+    Node *ParseConstAssert() {
+        auto line = CurLine();
+        Expect(T_CONST, "const assert");
+        lex.Next();
+        Node *cond;
+        {
+            CondScope cs(*this);
+            cond = ParseExpr();
+        }
+        Expect(T_COMMA, "const assert, which takes a message after its condition");
+        if (lex.tok != T_STRLIT)
+            Error(cat("const assert takes a string literal as its message, found '", TokStr(),
+                      "'"));
+        auto msg = New<StrLit>(CurLine(), lex.sval, lex.smultiline);
+        lex.Next();
+        Finish(msg);
+        Expect(T_SEMI, "const assert");
+        return Finish(New<ConstAssert>(line, cond, msg));
     }
 
     // `const if c { ... } else const if d { ... } else { ... }`, each branch
@@ -2147,8 +2495,10 @@ struct Parser {
     // One statement of b, or its tail; returns false once the block has
     // ended (its `}` consumed, by a guard's rest of the block included).
     bool ParseStatement(Block *b) {
-        if (AtInline() || AtCheckfree() || AtDeprecated()) goto nestedfndecl;
+        if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted()) goto nestedfndecl;
         switch (lex.tok) {
+            case T_HASH:
+                Error("#insert #run is for file scope: it cannot stand in a function body (yet)");
             case T_LET: case T_VAR: case T_CONST: case T_REUSABLE: {
                 if (lex.tok == T_CONST && lex.PeekTok() == T_FOR) {
                     b->stmts.push_back(ParseConstFor(false));
@@ -2158,18 +2508,39 @@ struct Parser {
                     b->stmts.push_back(ParseConstIf(false));
                     return true;
                 }
+                if (AtConstAssert()) {
+                    b->stmts.push_back(ParseConstAssert());
+                    return true;
+                }
                 auto vd = ParseVarDecl(false);
                 Expect(T_SEMI, "variable declaration");
                 b->stmts.push_back(vd);
                 return true;
             }
+            case T_SIMD:
+                // `simd for`: a loop of the body whose iterations are independent (par.h).
+                if (lex.PeekTok() == T_FOR) {
+                    lex.Next();
+                    auto f = (ForLoop *)ParseFor();
+                    f->simd = true;
+                    b->stmts.push_back(f);
+                    return true;
+                }
+                goto nestedfndecl;
             case T_RECURSIVE: case T_FN: case T_THREADFN: case T_EXTERN: case T_EXPORT:
-            case T_SIMD: nestedfndecl:
+            nestedfndecl:
                 b->stmts.push_back(ParseFnDecl(true));
                 return true;
             case T_GUARD:
                 ParseGuard(b);
                 return false;
+            case T_IDENT:
+                if (lex.attr == "par" && lex.PeekTok() == T_FOR) {
+                    ParseParFor(b);
+                    return true;
+                }
+                break;
+
             case T_DEFER:
                 b->stmts.push_back(ParseDefer());
                 return true;

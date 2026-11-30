@@ -752,6 +752,11 @@ inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
         Append(fnbody, "    uint8_t *", p.second, " = ", gnames[p.first], ".base;\n");
     fnbody += bodyout;
     auto name = er ? ernames[sp] : curinfo->cname;
+    // The thunks of the par fors in it go before it, between functions.
+    if (!parthunks.empty()) {
+        Append(code, parthunks);
+        parthunks.clear();
+    }
     // Where the function lies in the C, for MergeSpecs, taken once its
     // result type is: nothing emitted for that belongs to the function.
     // Under -g its #line directives lie within it, so a merged-away copy

@@ -65,11 +65,13 @@ inline void TypeExpr::Dump(string &s, size_t limit) const {
             if (IsRefOrSlice(p)) return true;
         return false;
     };
+    // `own` binds as `const` does, and is written before it.
+    if (oq) s += "own ";
     if (cq) s += "const ";
     auto SubDump = [&](const TypeExpr *inner) {
         // An index type takes no postfix of its own: `(u32 in a)[>..]`.
-        auto parens = inner->kind == TY_FN || inner->cq || inner->ix ||
-                      (cq && chainhasrs(inner));
+        auto parens = inner->kind == TY_FN || inner->cq || inner->oq || inner->ix ||
+                      ((cq || oq) && chainhasrs(inner));
         if (parens) s += "(";
         inner->Dump(s, limit);
         if (parens) s += ")";
@@ -357,12 +359,22 @@ inline void DumpFragments(string &s, int ind, const Block *body, bool armfragmen
     }
 }
 
+inline void ConstAssert::Dump(string &s, int ind) const {
+    s += "const assert ";
+    DumpOperand(s, cond, ind);
+    s += ", ";
+    msg->Dump(s, ind);
+}
+
 inline void ConstQuery::Dump(string &s, int) const {
     if (query == Q_SAME) {
         s += "same<";
         types[0]->Dump(s);
         s += ", ";
         types[1]->Dump(s);
+    } else if (query == Q_HOLDS_OWN) {
+        s += "holds_own<";
+        types[0]->Dump(s);
     } else {
         Append(s, "has_default<", name);
     }
@@ -558,6 +570,7 @@ inline void LoopExpr::Dump(string &s, int ind) const {
 }
 
 inline void ForLoop::Dump(string &s, int ind) const {
+    if (simd) s += "simd ";
     s += "for ";
     if (byref) s += "&";
     s += var;
@@ -672,6 +685,7 @@ inline void DumpFields(string &s, const vector<Field> &fields, int ind) {
         } else {
             // `let f: const T` is written back as its sugar, `const f: T`.
             auto sugar = f.isconst && f.type->cq;
+            if (f.sealed) s += "sealed ";
             if (f.isconst) s += sugar ? "const " : "let ";
             Append(s, f.name, ": ");
             if (sugar) {
@@ -707,6 +721,7 @@ inline void FnDecl::Dump(string &s, int ind) const {
         // Ast::Dump prints around the run of them.
         if (sf->dylib.empty()) s += "extern ";
     }
+    if (sf->trusted) s += "trusted ";
     // A nested function takes its enclosing function's checkfree.
     if (sf->checkfree && !(sf->isnested && sf->outer && sf->outer->checkfree))
         s += "checkfree ";

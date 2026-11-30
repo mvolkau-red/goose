@@ -436,6 +436,10 @@ Built-in members, which exist as the rules above allow:
   nowhere else: not in another field or element, nor inside an element. A
   parameter's storage is checked at each call (§10.2). A reference rooted
   elsewhere is a compile error.
+* `.index_of(r, msg) -> i64`: the same, for an `r` that is not rooted at the
+  array exactly. The call then checks as it runs that `r` is aligned to an
+  element inside the current length, and aborts with the string literal
+  `msg` otherwise.
 
 Growth always supplies element values, so no operation can expose
 uninitialized slots (§5.3). Per UFCS these are ordinary functions:
@@ -2008,6 +2012,74 @@ Only a plain reference variable or parameter is a pool reference: an
 optional one, a field, an element and a function's result are not, even
 where they point at a pool.
 
+### 5.5 Owning handles (experimental)
+
+`own` and `trusted fn` implement the linear form of
+[design/ownership.md](design/ownership.md), to gain experience with it; the
+rules may change. The [reference](reference.md#owning-handles) shows them in
+use. They are checked and erased: no destructor exists and no code runs at a
+scope exit, apart from the one length check below.
+
+* **Types.** `own` qualifies a reference (plain, optional, or a fixed-width
+  relative link), a slice, a non-root struct or an integer that is no index
+  type. It is written first in the type, before `const`. A struct with an
+  `own` field *holds* own values: it is fixed-size, neither flat nor
+  image-safe, and each such field is *emptyable*: an `own T?`, an
+  `own T[:]`, or a struct of those. An own value is no enum payload, no
+  element of a fixed or frozen array and no field of a root struct, and a
+  global holding one is emptyable or a growable array. `(own T)&` is not a
+  type: a reference to an own value has its plain type.
+* **The obligation.** A local or parameter whose type holds an own value is
+  *held* once bound, and is *consumed* exactly once on every path to the end
+  of its scope, to a `return`, to a `break` or `continue` that leaves its
+  scope, and to a call that may return past it (§7.11). A use at a
+  destination whose type holds an own value consumes it: an argument for an
+  `own` parameter, the value returned for an `own` result, the initializer
+  of an own field or of a pushed element, the initializer of a declaration
+  whose annotation holds an own value, the new value of `replace`. A `defer`
+  whose body consumes a variable declared outside it claims the variable for
+  every exit of the block the `defer` is in. Any other use reads the value
+  as its plain type and consumes nothing. Where paths join, a variable's
+  states agree; a loop body does not consume a variable declared outside it
+  without giving it a value again.
+* **No type written.** A declaration without an annotation, and a result
+  type that is inferred (§7.1), take over an own value that no variable
+  holds: a call's result, a literal, a `take`. Given a variable that holds
+  one, each is an error: the move is written with the type
+  (`let b: own T& = a`, `-> own T&`), the borrow as `let b .= a`. A block's
+  value moves as it is, since a block has no result type to write.
+* **Empty values.** A variable of type `own T?` or `own T[:]` known to hold
+  null or the empty run owes nothing: after a `null` or `[]`, after
+  `take`, and where a condition found it null.
+* **Storage.** `take(place)` yields the own value a place holds and leaves
+  its empty value; `replace(place, v)` stores `v` and yields what was there.
+  An assignment to storage holding an own value is an error, except to a
+  variable that holds nothing, to a field the function has seen emptied
+  through the same variable since the last store of an own value or call
+  that may make one, and in a `trusted fn`.
+* **Arrays.** For a growable array whose elements hold own values, `push`
+  consumes its argument and `pop` yields the element as an own value;
+  `clear`, `pop_n`, `resize`, `append`, `copy`, assignment of the whole
+  array and iteration by value are errors. A local such array aborts where
+  its scope ends unless its length is zero.
+* **`trusted fn`.** In a function declared `trusted` (which an `extern` one
+  is not), a plain value may be returned or stored as an own one, an `own`
+  parameter need not be consumed, and storage holding own values may be
+  assigned. Where a trusted fn ends without consuming an own reference
+  parameter whose pointee holds own values, every own field of the pointee
+  is known empty, or it is an error; an own slice parameter whose elements
+  hold own values is an error.
+* **`sealed` fields.** A field written `sealed` is written, down to its
+  elements, and given a value in a struct literal, only by code in the file
+  that declares its struct and by `trusted fn`; any code reads it. A block is
+  the code of the function it is written in. `free_slots` of `slot_pool` and
+  `nodes` and `tree` of `slice_pool` are sealed.
+* **Not carried.** An untyped parameter never becomes `own`: it borrows. An
+  own value does not cross `thread_spawn`, a queue or `to_bytes`. The code
+  generated differs only by the stores of `take` and `replace`, the emptying
+  of the own fields of a struct variable that was moved, and the length
+  check above.
+
 ---
 
 ## 6. Expressions and arithmetic
@@ -2507,11 +2579,18 @@ unify as constant arithmetic unifies them and compare at that type; an
 integer beside a float converts (§6.3); booleans and strings take `==` and
 `!=` only. A value computed at runtime, a local, a literal parameter (§7.7)
 or a field read is an error, never a runtime branch. The queries, valid in
-a `const if` condition only, are `has_default<A>`, `true` exactly when the
+such a condition only, are `has_default<A>`, `true` exactly when the
 field an accessor `A` from `fields<T>` stands for declares a written
-`= ...`, and `same<T1, T2>`, `true` when two types are identical after
-substitution, qualifiers included. The names `has_default` and `same` are
-contextual there and identifiers elsewhere.
+`= ...`; `same<T1, T2>`, `true` when two types are identical after
+substitution, qualifiers included; and `holds_own<T>`, `true` when the type
+holds an own value (§5.5). The names `has_default`, `same` and `holds_own`
+are contextual there and identifiers elsewhere.
+
+**Specialization-time assertion.** `const assert c, "message";` is a
+statement whose condition is one a `const if` takes. Where it is false in a
+specialization, the program is rejected with the message; where it is true
+the statement is nothing. `assert` is contextual after `const`, unless `=`
+or `:` follows it, which declares a constant of that name.
 
 ```goose
 fn missing<T>(seen: bool[:]) {
@@ -2532,6 +2611,73 @@ an `if`'s branch, and what follows is checked for the branch generated. In a
 constructor the chosen entries join the initializer list, and in a `match`
 the chosen arms join the arm list, before the checks of §4.2 and §8.1. The
 design is section 11 of [the `const for` design](design/const_for.md).
+
+**`par for`: iterations on a pool of threads.**
+
+```goose
+par for i in lo..hi { body }       // also `par for i in n`
+par for &x, i in arr { body }      // x is arr[i]; i is its index in the whole array
+```
+
+A `par for` computes what the same loop written as `for` computes: its
+iterations may run in any order, on any number of threads of the program
+(its chunks on a pool of native threads that the first such loop makes, as
+many as `GOOSE_THREADS` says, else `hardware_threads()`), or one after the
+other on the calling thread, which is what a build without threads (TinyCC,
+`goose run`) and `GOOSE_THREADS=1` do. The range is cut into one contiguous
+chunk per thread, each starting at a multiple of the iterations that fill
+whole 64-byte cache lines of the arrays the body stores to, so that no two
+chunks write one line. The statement ends when every iteration has. The
+loop variable is an `i64`, as the range is; the range is evaluated once,
+before any iteration, and may be empty. The binding of `&x` is the only one
+a `par for` takes besides `i`: `par for x in arr` is not accepted (write
+`arr[i]`).
+
+A `par for` is accepted when running its iterations in any order cannot be
+told from running them in turn. The compiler checks that, after the
+optimizer, and rejects the loop with the line it found the problem at:
+
+* **What the body stores.** Only to locals of its own (a variable or fixed
+  array declared in the body, or a parameter of a function it inlines) and to
+  `a[i]`, with any fields of the element after it, where `a` is a variable
+  of the enclosing function or a global array and `i` is the loop's own
+  index; and, for `&x`, through `x`. Every other variable of the enclosing
+  function, every global and everything reached through a reference or
+  slice is read-only in the body: no assignment, no `push`, no `.=`.
+  Totals are not accepted: keep one partial result per iteration in an
+  array element and add them after the loop.
+* **What the body reads.** Anything that it does not store to, and an array
+  that it does store to only as `a[i]` at its own index. An array stored to
+  and any array read must be different arrays: variables that own their
+  elements, or parameters whose call sites keep their storage apart (the root
+  classes of §9.2); two parameters of a function called
+  as `f(x, x)` are not, and the loop in `f` is rejected. A struct that holds
+  references is not followed, and is rejected.
+* **What the body calls.** Functions whose own stores go to their own locals
+  and that call only such functions, the math functions of `std`, and
+  `assert`, `abort`, `len`, `cap`, `default`, `copy`, `hardware_threads`,
+  `src_file` and `src_line`. `print`, `str`, `format`, queues, workers and
+  every other `extern` are rejected, as is a `par for` inside the body.
+* **No exit.** A `return`, or a `break` that is not of a loop in the body, is
+  rejected; `continue` ends the iteration. A local that grows (a `T[>..]` or a `T[]`) is rejected, since no data stack
+  stands behind a pool thread: the body, and what it calls, use native stack
+  only.
+
+An abort in a body (a failed check or `assert`, `abort(msg)`, a division by
+zero) ends the program with that message, as it does in the plain loop; where
+several iterations abort, which one is reported is unspecified. In a
+contained worker (§11.2) it ends that worker. A loop reached while another
+runs, from another worker or from a chunk, runs on its own thread only.
+
+**`simd for`.** `simd for` takes every form of `for` and makes the same claim
+as `par for` without leaving the calling thread: its iterations are
+independent, which the compiler checks by the same rules (what the body
+stores and reads, what it calls, no exit; the enclosing function's variables are
+read-only in it, and its parameters tell its arrays apart), and which it then
+tells the C compiler (clang's `vectorize(assume_safety)`, gcc's `ivdep`), so that
+the loop need not be proven independent or guarded against aliasing before it
+runs in vector registers. It computes what `for` computes; where the C compiler
+cannot vectorize it, as for a kept bounds check, it is the plain loop.
 
 ### 6.6 `defer`
 
@@ -4687,6 +4833,100 @@ element owns its own dynamically created stack and is accessed through fat
 references. It is not in v1. (The thread mechanism of §11.2 already
 introduces the dynamic-stack-block machinery this needs.)
 
+### 11.4 Compile-time execution: `#insert #run`
+
+This fork has compile-time execution (design:
+[contracts_smt_comptime.md](design/contracts_smt_comptime.md) 2). A file-scope directive runs a
+program while the compiler parses, and splices in the text the program gives back:
+
+```goose
+import std;
+import .gen;                                   // the module with the generator
+
+#insert #run make_table("PRIMES", "primes.txt");   // declarations, as if written here
+
+fn main() { print(PRIMES.len); }
+```
+
+`#insert #run f(args);` is one top-level declaration. Its expression is read as far as the `;`
+and becomes the body of a `main` in a program of its own, which has the `import` lines the file
+has above the directive and nothing else of the file: `f` comes from an imported module (the
+including file is still being parsed). That program is typechecked, built in memory and run
+as `goose run` would, before parsing goes on. What it passes to `emit(text)` of the
+standard library's `comptime` module (any number of calls; the pieces join in order) is parsed as
+declarations of the including file, in its namespace, at the place of the directive. The text may
+hold `import`s and further `#insert #run`s (eight deep). Several directives run one after
+another, each after the text of the one before it is in. `f`'s result is ignored. Run any other
+way, `emit` writes to standard output, so a generator written as an ordinary program
+(`goose gen.goose > spec.goose`) becomes a `#run` target by changing its prints to `emit` calls.
+
+The program is ordinary Goose with the whole standard library: `os` reads and writes files, and a
+relative path is relative to the including file's directory, not the compiler's working directory.
+Native code is not sandboxed: what a program does to the machine is its own business, and only
+what the cache below can see is determined. It has one thread (starting one is an error), and
+the runs of a compile are sequential. An `abort`, a failed check or a nonzero `exit` is an error at
+the directive, with the abort's message. A run has a budget of CPU seconds (`--comptime-limit S`,
+60 by default, 0 for none): every loop of the program counts its iterations and asks the clock every
+quarter million, so a program that loops ends with an error at the directive that names the limit
+(a program that never loops but recurses ends at the stack's limit, as any program does).
+
+*The generated text is a file.* At every compile, a cache hit included, each run's text is written to
+`comptime-generated/<including file's stem>.run<n>.goose`, in the including file's directory, after a
+three-line comment header that names the `#run` (file and line), its expression and the cache key.
+That file is what was compiled, line for line (the header counts); it is written at every compile
+unless it already says the same, so the folder always matches the last compile. Add
+`comptime-generated/` to `.gitignore`. (Beside the source rather than in the build's output directory because the
+including file's directory is where an editor and a debugger look; `--dump-comptime dir`
+puts the files in `dir` instead.) The compiler never reads the file back, so editing it does nothing: the
+generator is the source. An error in the text is reported at that file and line, so that a click in
+an editor opens the text that was compiled, followed by `in the text emitted by the #run at
+<file>:<line>`; so is a run-time abort in it (bounds, overflow, contract), and a debug build's
+(`-g`) C has `#line` directives for it, so a debugger steps through the generated code. A line `//#line N "file"` in the text (a comment to the parser) says that the line after it is
+line N of `file`, until the next such line: errors in the text then name that file and line
+(`Spec.tla:44: error: ...`) and still end with `in the text emitted by the #run at <file>:<line>
+(line <g> of <generated file>)`, the generated text's own line. A generator that makes code from
+a specification emits one directive per piece, pointing at the specification's line (errors,
+aborts and a debugger's lines then name the specification instead of the dumped file, and the
+note keeps the dumped file's line). Globals of the text initialize after those of the including file (they are in the order
+of the files). `--dump` shows the program after the splice, and `--roundtrip` checks that.
+
+*Cache.* A run's result is kept in `GOOSE_HOME/comptime/<key>.txt`, where the key hashes the text of
+every file the comptime program is made of (the standard library's included), the including
+file's directory and the compiler's version. The entry lists the files the program opened with
+`read_file` and their hashes (a file that was not there counts as one); it is used while each has
+the same hash, and a hit skips typechecking, TinyCC and the run. `--stats` prints the runs, hits and
+time. Files read in other ways, the environment and the clock are not tracked.
+
+*The generator and the program.* `#import a.b;` (or `#import .a.b;`) is `import` for the `#run` programs
+alone: the module is not part of the program being compiled, so neither its functions (which may
+share names with the program's own) nor what it imports reach the program or its binary. A
+`#run` program has all the imports of its file above the directive, `#import`s included. A
+generator in a namespace (`namespace gen;`, §11.1) is called as any function of one is:
+`#insert #run gen::make(args);`. The emitted text is part of its including file, so it
+may define the program's `main` there, if the file is the root: a `fn main` in text emitted into
+the root file is the entry, where one in an imported file is ignored (§11.1).
+`comptime.fail(msg, file, line)` ends the run with the error `file:line: error: msg` as the primary
+error, for a failure that belongs to a line of the generator's own input (a specification) and
+not to the generator, with `in the #insert #run at <file>:<line>` under it; run as an ordinary
+program it prints that line to standard error and exits with 1. The `#run`s of a program share
+no state: each is a program of its own, run after the text of the one before was spliced in,
+so one cannot set an option for the next except through a file it writes and the next reads
+(which the cache tracks for the reader), or through `comptime.decls`, which shows the declarations
+the earlier texts made.
+
+*Phase 1 limits.* The directive is read at file scope only; `#run` in a function body, or as a
+constant's value, is an error. The text sees the whole program as a file's own declarations do, but
+the comptime program sees none of it, except through `comptime.decls(out)`, which appends one
+row per declaration parsed before the directive (declarations of files the including file
+imports come after it, so are not in the table), columns separated by tabs: `struct`, name; `field`,
+owner, name, type; `enum`, name; `variant`, enum, name; `type`, name, target; `global`, kind, name,
+type; `fn`, name, params, returns, flags; `requires`, fn, clause text; `ensures`, fn, clause
+text; types as `--dump` writes them. A program that asked for the table runs again when a row
+changes. The formatter reads the directive and skips it. The language server splices in a result
+the compiler has kept, as a cache hit does, so the names it declares are known to the editor; for
+a directive never run, or whose files changed, it declares nothing until the next
+`goose check` runs it. The editor runs no program.
+
 ---
 
 ## 12. Builtins, the standard library, and what v1 leaves out
@@ -4702,6 +4942,7 @@ The language's own functions:
 | `abort(msg: u8[:])`, `exit(code: i64)` | end the program; both diverge (§9.3) |
 | `copy(x) -> T` | a fresh copy of the stored value `x` names (§4.1) |
 | `default<T>() -> T` | the value a fixed-size `T` has before anything is written to it (§4.2) |
+| `take(place) -> own T`, `replace(place, v) -> own T` | the own value a place holds, leaving it empty or holding `v` (§5.5) |
 | `hardware_threads() -> i64`, `thread_spawn(worker, args…) -> i64`, `thread_spawn_contained(worker, args…) -> i64`, `thread_wait(id) -> bool`, `thread_wait(id, msg) -> bool` | workers (§11.2) |
 | `qput(v) -> bool`, `qget<T>() -> T`, `qget<T>(ms) -> T, bool`, `qpoll<T>() -> T, bool` | the typed queues (§11.2) |
 | `qlimit<T>(n)` | a queue's limit of messages (§11.2) |
@@ -4723,7 +4964,7 @@ And the array members, ordinary functions of their receiver per UFCS
 | `.push(v) -> T&` | limited, grow-only, grow-shrink | one element, constructed in place (§3.3) |
 | `.append(src)` | limited, grow-only, grow-shrink | an array or slice of elements (§3.3) |
 | `.pop() -> T`, `.pop_n(n)`, `.resize(n, v?)`, `.clear()` | limited, grow-shrink; grow-only where §5.1 allows a shrink | shrinking, and growing with a fill value (§3.3, §5) |
-| `.index_of(r) -> i64` | fixed, limited, grow-only, grow-shrink | the index of the element `r` refers to (§3.3) |
+| `.index_of(r, msg?) -> i64` | fixed, limited, grow-only, grow-shrink | the index of the element `r` refers to (§3.3) |
 | `.range_index(s, msg?) -> i64` | the same, fixed-size elements | checked start of a contained slice; zero for empty (§3.3) |
 | `.check_length(n, msg?) -> i64` | grow-only, grow-shrink, fixed-size elements | validate a count without allocating (§3.3) |
 | `.move_from(src)` | slices, fixed-size elements | checked equal-length copy, safe for overlapping slices (§3.3) |
@@ -5174,7 +5415,8 @@ growth into a safe abort.
 program     := (namespace | nsalias | import)* topdecl*  // namespace at most once
 namespace   := "namespace" ident ";"
 nsalias     := "namespace" ident "=" ident ";"      // file-local
-topdecl     := import | struct | enum | typealias | fndecl | externblock | globaldecl
+topdecl     := import | struct | enum | typealias | fndecl | externblock | globaldecl | rundecl
+rundecl     := "#" "insert" "#" "run" expr ";" | "#" import   // §11.4: `insert` and `run` are contextual
 import      := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
 declname    := ident | ident "::" ident | "::" ident   // the namespace, else the file's
 qname       := ident | ident "::" ident | "::" ident   // a declaration reference
@@ -5182,11 +5424,11 @@ struct      := "root"? "struct" declname generics? "{" fieldlist "}"
 enum        := "enum" declname generics? "{" variant ("," variant)* ","? "}"
 variant     := ident ( "{" fieldlist "}" )?
 fieldlist   := field ("," field)* ","?
-field       := ("let" | "const")? ident ":" type ("=" expr)? | "pad" intlit?
+field       := "sealed"? ("let" | "const")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias   := "type" declname "=" type ";"
 generics    := "<" ident (":" type)? ("," ident (":" type)?)* ">"
 
-fndecl      := "deprecated" strlit? "checkfree"? ("export" strlit? | "extern" strlit?)?
+fndecl      := "deprecated" strlit? "trusted"? "checkfree"? ("export" strlit? | "extern" strlit?)?
                "checkfree"? "simd"? "inline"? "recursive"? ("fn" | "thread_fn")
                declname generics? "(" params? ")" ("->" rettypes)?
                (blockexpr | ("=" strlit)? ";")
@@ -5194,6 +5436,7 @@ fndecl      := "deprecated" strlit? "checkfree"? ("export" strlit? | "extern" st
                                                  // "extern" strlit: deprecated, the same
                                                  // "deprecated" strlit: a call or value warns (§7.15)
                                                  // checkfree at most once (§7.14)
+                                                 // trusted: not with extern (§5.5)
                                                  // nested: ident only
 externblock := "extern" strlit "{" externmember* "}"   // §7.10: the library, then its functions
 externmember := "fn" declname "(" params? ")" ("->" rettypes)? ("=" strlit)? ";"
@@ -5205,7 +5448,7 @@ rettypes    := type ("," type)*                  // no parens in declarations
 globaldecl  := ("reusable" ("[" "]")?)? ("let" | "var" | "const") declname (":" type)? ("=" expr)? ";"
                                                  // no initializer: var with a type only
 
-type        := "const"? (prim | qname tyargs? | "(" type ")") postfix*
+type        := "own"? "const"? (prim | qname tyargs? | "(" type ")") postfix*   // own: §5.5
              | "const"? indextype                // no postfix (§3.11)
                                                  // const: the first & or [:] (§9.5)
 indextype   := ("u8"|"u16"|"u32"|"u64") ("in" | "upto") qname
@@ -5236,7 +5479,9 @@ constfor    := "const" "for" "<" identlist ">" "in" source blockexpr   // §6.5;
 source      := ("fields" | "variants" | "types") tyargs                // initializer or arm
              | "[" exprlist? "]"                                       // list in those lists
 constif     := "const" "if" expr blockexpr ("else" (constif | blockexpr))?  // §6.5; likewise
-                                                 // expr: constants, has_default<A>, same<T, U>
+                                                 // expr: constants, has_default<A>, same<T, U>,
+                                                 // holds_own<T>
+constassert := "const" "assert" expr "," STRING ";"   // §6.5; expr as a constif's
 
 expr        := control | binary
 control     := ifexpr | matchexpr | blockexpr | loops | jumps

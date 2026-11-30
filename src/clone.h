@@ -197,8 +197,10 @@ inline Node *Block::Clone1(Ast &ast) const {
 }
 
 inline Node *IfExpr::Clone1(Ast &ast) const {
-    return ast.New<IfExpr>(line, cond->Clone(ast), (Block *)thenb->Clone(ast),
-                           CloneOrNull(ast, elseb));
+    auto c = ast.New<IfExpr>(line, cond->Clone(ast), (Block *)thenb->Clone(ast),
+                             CloneOrNull(ast, elseb));
+    c->contract = contract;
+    return c;
 }
 
 // An arm as written: a variants<E> binding in its pattern becomes the
@@ -254,6 +256,7 @@ inline Node *ForLoop::Clone1(Ast &ast) const {
                               (Block *)body->Clone(ast));
     f->vartype = ast.CloneExpansionType(vartype);
     f->idxtype = ast.CloneExpansionType(idxtype);
+    f->simd = simd;
     return f;
 }
 
@@ -355,6 +358,10 @@ inline Node *ConstQuery::Clone1(Ast &ast) const {
     return q;
 }
 
+inline Node *ConstAssert::Clone1(Ast &ast) const {
+    return ast.New<ConstAssert>(line, cond->Clone(ast), (StrLit *)msg->Clone(ast));
+}
+
 inline Node *ConstIf::Clone1(Ast &ast) const {
     auto ci = ast.New<ConstIf>(line);
     ci->armfragments = armfragments;
@@ -400,7 +407,8 @@ inline TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
                 if (b->kind != TY_ENUM) return invalid("variable mode requires an ADT type");
                 b = EnumOf(b->enu->en, b->enu->args, true, t->line);
             }
-            return t->cq ? ConstOf(b) : b;
+            if (t->cq) b = ConstOf(b);
+            return t->oq ? OwnOf(b) : b;
         }
     }
     // Copy compound templates: sizes and nested type arguments can depend
@@ -468,6 +476,8 @@ inline void ConstFor::Children(const function<void(Node *)> &f) const {
 }
 
 inline void ConstQuery::Children(const function<void(Node *)> &) const {}
+
+inline void ConstAssert::Children(const function<void(Node *)> &f) const { f(cond); }
 
 inline void ConstIf::Children(const function<void(Node *)> &f) const {
     for (auto &br : branches) {

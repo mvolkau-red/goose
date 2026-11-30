@@ -178,6 +178,13 @@ struct CodeGen {
     string code;        // Function bodies, size/eq helpers, thunks, main.
     string exportprotos;
     bool usesthreads = false;
+    // The program has a par for: the runtime's thread pool is compiled in, and the
+    // thunks the pool calls its chunks through (EmitParCall) wait for the function
+    // being emitted to end, where they sit between functions.
+    bool usespar = false;
+    string parthunks;
+    int nparthunks = 0;
+    void EmitParCall(Call *c, FnSpec *sp, const vector<string> &args);
     bool library = false;
     bool sharedlibrary = false;
     // Measurement only, and unsound: emit the whole `return ... from`
@@ -202,7 +209,7 @@ struct CodeGen {
     // ResetLines repeats a #line before any line put in after L wrote it.
     bool linedirs = false;
     Line srcline;                        // The statement being emitted; line 0 = none.
-    map<int, string> linefiles;          // fileidx -> its #line file literal.
+    map<string, string> linefiles;       // file name -> its #line file literal.
     static constexpr const char *LINE_RESET = "#line @@gs_reset";
     // And a debug map beside the C (codegen_debugmap.h): what a debugger
     // cannot learn from the C's own debug information, the Goose names and
@@ -220,20 +227,25 @@ struct CodeGen {
     void MapType(TypeExpr *t);
     string DebugMap();
 
-    string SourcePath(int fileidx) {   // Absolute and normalized, with forward slashes.
-        string f = fileidx >= 0 && fileidx < (int)ast.sources.size()
-                       ? ast.sources[fileidx].first : string("?");
+    string AbsPath(const string &f) {   // Absolute and normalized, with forward slashes.
         std::error_code ec;
         auto abs = filesystem::absolute(filesystem::path(f), ec);
         return ec ? f : abs.lexically_normal().generic_string();
     }
-    string LineFile(int fileidx) {
-        auto it = linefiles.find(fileidx);
+    string SourcePath(int fileidx) {
+        return AbsPath(fileidx >= 0 && fileidx < (int)ast.sources.size() ? ast.sources[fileidx].first
+                                                                          : string("?"));
+    }
+    // The file of a line's #line: a spliced text's `//#line` names another (PlaceOf).
+    string LineFile(const string &file) {
+        auto it = linefiles.find(file);
         if (it != linefiles.end()) return it->second;
-        return linefiles.emplace(fileidx, CStr(SourcePath(fileidx))).first->second;
+        return linefiles.emplace(file, CStr(AbsPath(file))).first->second;
     }
     void LineDir(string &s, Line l) {
-        if (linedirs && l.line > 0) Append(s, "#line ", l.line, " ", LineFile(l.fileidx), "\n");
+        if (!linedirs || l.line <= 0) return;
+        auto [file, line] = PlaceOf(l);
+        Append(s, "#line ", line, " ", LineFile(file), "\n");
     }
     // The assembled C made exact. Inside a function every line of code
     // gets a #line of its own, the one before it repeated where the line
@@ -318,24 +330,31 @@ struct CodeGen {
     // passes it on to the library functions it calls (SpecInfo::located).
     // Library code inlined into the program's is anchored at the call
     // already (Inliner::AtCallSite).
-    map<int, string> filerefs;
+    map<string, string> filerefs;
     map<pair<int, int>, string> locrefs;
 
+    // Where line l is for a person: the file and line a `//#line` in the text a #run
+    // emitted gives it (Ast::PlaceOf), else its own.
+    pair<string, int> PlaceOf(Line l) {
+        if (l.fileidx < 0 || l.fileidx >= (int)ast.sources.size()) return { "?", l.line };
+        auto [f, ln] = ast.PlaceOf(l.fileidx, l.line);
+        return { string(f), ln };
+    }
     string FileRef(Line l) {
-        auto it = filerefs.find(l.fileidx);
+        auto f = PlaceOf(l).first;
+        auto it = filerefs.find(f);
         if (it == filerefs.end()) {
-            auto f = l.fileidx >= 0 && l.fileidx < (int)ast.sources.size()
-                         ? ast.sources[l.fileidx].first : string("?");
+            auto key = f;
             for (auto &c : f) if (c == '\\') c = '/';
             auto name = Unique(cat("gs_file", filerefs.size()));
             Append(data, "static const char ", name, "[] = ", CStr(f), ";\n");
-            it = filerefs.emplace(l.fileidx, name).first;
+            it = filerefs.emplace(key, name).first;
         }
         return it->second;
     }
     bool AtCaller(Line l) { return curinfo && curinfo->located && ast.StdlibFile(l.fileidx); }
     string LocFile(Line l) { return AtCaller(l) ? string("gs_at->file") : FileRef(l); }
-    string LocLine(Line l) { return AtCaller(l) ? string("gs_at->line") : cat(l.line); }
+    string LocLine(Line l) { return AtCaller(l) ? string("gs_at->line") : cat(PlaceOf(l).second); }
     string LocArgs(Line l) { return cat(LocFile(l), ", ", LocLine(l)); }
     // What a call at l hands a callee that takes its caller's location.
     string CallerLoc(Line l) {
@@ -345,7 +364,7 @@ struct CodeGen {
         if (it == locrefs.end()) {
             auto file = FileRef(l);
             auto name = Unique(cat("gs_loc", locrefs.size()));
-            Append(data, "static const gs_loc ", name, " = { ", file, ", ", l.line, " };\n");
+            Append(data, "static const gs_loc ", name, " = { ", file, ", ", PlaceOf(l).second, " };\n");
             it = locrefs.emplace(key, name).first;
         }
         return cat("&", it->second);
@@ -671,6 +690,8 @@ struct CodeGen {
     // pool is set) is passed as, each a (C type, member name); none where it
     // is passed whole.
     vector<pair<string, string>> ParamFields(TypeExpr *t, bool pool);
+    bool SliceRestrict(FnSpec *sp, size_t i);
+    unordered_map<SFunction *, vector<FnSpec *>> specsof;   // livespecs by function, for SliceRestrict.
     void PushArg(vector<string> &args, TypeExpr *t, bool pool, const string &v);
     // The entry code reassembling the parameters ParamFields passes as
     // members, which SigParams' declaring form collects for the function's
@@ -1124,6 +1145,7 @@ struct CodeGen {
     // temporary that later statements cannot change (IndexLoc).
     bool locnow = false;
     Loc GenLocNow(Node *n);
+    Loc RelSlotNow(Node *n);
     bool QuietValue(Node *n);
     bool StableDest(Node *n);
     string BytesTemp(string &stk);
@@ -1272,6 +1294,8 @@ struct CodeGen {
     bool NeedsResultLocation(TypeExpr *t) { return IsFix(t) && t->kind != TY_REF && HasRelRef(t); }
     bool HasSelfRelRef(TypeExpr *t);
     void NoSelfRelCopy(Node *val);
+    void EmitOwnEmpty(const string &lv, TypeExpr *t);
+    string OwnPlace(Node *n, TypeExpr *t);
     bool HasUninitSlots(TypeExpr *t);
 
     // Byte span of the largest fixed value that can be a relative
@@ -1364,6 +1388,9 @@ struct CodeGen {
                      const string &forhead = "", Node *cond = nullptr, size_t first = 0,
                      vector<const VarDef *> binders = {});
     static bool StraightCode(Node *n);
+    // A line for the next GenLoopBody to put before its `for` (GS_IVDEP).
+    string loophint;
+    bool IterationsIndependent(ForLoop *f);
     bool InStraightLoop();
     static bool CallsRecursive(Node *n);
 
@@ -1751,6 +1778,8 @@ struct CodeGen {
         if (!library) EmitMain();
         MergeSpecs();
         if (usesthreads) predefs = "#define GS_NEED_THREADS 1\n";
+        // A par for runs its chunks in turn where there are no threads (TinyCC).
+        else if (usespar) predefs = "#ifndef __TINYC__\n#define GS_NEED_THREADS 1\n#endif\n";
         // The instance block: with workers each thread reaches its own
         // through gs_gl; without them there is only main's.
         Append(data, "typedef struct {\n", gblock.empty() ? "    uint8_t gs_none;\n" : gblock,

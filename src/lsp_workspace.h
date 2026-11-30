@@ -10,6 +10,7 @@ namespace goose {
 
 // In main.cpp.
 vector<string> StdlibDirs(const string &stdlibdir, const string &exe);
+void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe);
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
                   const string &exedir, const SourceProvider &sources);
 int RunOnCompilerStack(const function<int()> &fn);
@@ -304,6 +305,7 @@ struct Workspace {
                 // The parser and the checker go on past the errors they
                 // recover from, which the sink collects; the passes after
                 // the check want a program without any.
+                InstallEditorComptime(ast, stdlibdirs, exe);
                 ParseProgram(ast, r.path, stdlibdirs, DirOf(exe), sources);
                 ResolveTypeNames(ast);
                 an->parsed = true;
@@ -316,6 +318,8 @@ struct Workspace {
                 an->IndexSource();
                 TypeCheckProgram(ast, false, true);
                 an->Build();
+                if (!ast.errors.empty()) return 0;
+                ParCheck(ast).Run();
                 if (!ast.errors.empty()) return 0;
                 // At the level a run or build defaults to (DEFAULTOPTLEVEL),
                 // so that the checkfree verdicts here are theirs.

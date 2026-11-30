@@ -48,6 +48,7 @@ add_executable(goose
     src/typecheck_types.h
     src/typecheck_exprs.h
     src/typecheck_flow.h
+    src/typecheck_own.h
     src/typecheck_calls.h
     src/typecheck_builtins.h
     src/typecheck_nodes.h
@@ -57,6 +58,7 @@ add_executable(goose
     src/optimize_loops.h
     src/optimize_reassoc.h
     src/bce.h
+    src/par.h
     src/codegen.h
     src/codegen_types.h
     src/codegen_frames.h
@@ -151,6 +153,17 @@ target_link_libraries(goose PRIVATE goose_shaderc)
 include(cmake/libtcc.cmake)
 target_link_libraries(goose PRIVATE libtcc)
 add_dependencies(goose tcc_runtime)
+
+# Z3, optional: proves requires/ensures at compile time (src/z3prove.h,
+# docs/design/contracts_smt_comptime.md). Without it every contract stays a run-time check.
+set(GOOSE_Z3_DIR "" CACHE PATH "A Z3 release (include/z3.h, bin/ or lib/ libz3); empty for none")
+if(GOOSE_Z3_DIR)
+    find_path(GOOSE_Z3_INCLUDE z3.h PATHS "${GOOSE_Z3_DIR}/include" NO_DEFAULT_PATH REQUIRED)
+    find_library(GOOSE_Z3_LIB z3 PATHS "${GOOSE_Z3_DIR}/bin" "${GOOSE_Z3_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
+    target_include_directories(goose PRIVATE "${GOOSE_Z3_INCLUDE}")
+    target_link_libraries(goose PRIVATE "${GOOSE_Z3_LIB}")
+    target_compile_definitions(goose PRIVATE GOOSE_Z3=1)
+endif()
 
 # `value` as a C string literal in `out`. Paths reach the compiler as such
 # literals in generated headers rather than as -D definitions, which CMake

@@ -498,6 +498,32 @@ inline vector<pair<string, string>> CodeGen::ParamFields(TypeExpr *t, bool pool)
     return {};
 }
 
+// Whether the elements of slice parameter i of sp are reached through it
+// alone while the call runs, so its data pointer may be `restrict` (C's
+// restrict is only honored on a parameter, which is why an array reference's
+// elements, loaded from its header, never get it). Its class is one root's
+// storage at every call (RootArg::exact), shared with no other parameter, and
+// not a global, which the body could name; the body names no variable of an
+// enclosing function; and no C caller can have aliased two arguments.
+inline bool CodeGen::SliceRestrict(FnSpec *sp, size_t i) {
+    auto one = [&](FnSpec *s) {
+        auto &ra = s->roots[i];
+        if (!ra.exact || ra.cls <= 0 || ra.depthkey == 0 || ra.unknown) return false;
+        if (s->sf->isextern || s->sf->isexport || !sinfo[s].freevars.empty()) return false;
+        for (size_t j = 0; j < s->roots.size(); j++)
+            if (j != i && (s->roots[j].cls == ra.cls || (j < s->views.size() && s->views[j].cls == ra.cls)))
+                return false;
+        return true;
+    };
+    // The specializations of one function whose C is the same but for the qualifier would no
+    // longer merge (MergeSpecs): it is on the parameter of all of them or of none.
+    if (specsof.empty())
+        for (auto s : livespecs) specsof[s->sf].push_back(s);
+    for (auto s : specsof[sp->sf])
+        if (!one(s)) return false;
+    return true;
+}
+
 // An argument for a parameter of type t: its members where ParamFields
 // passes it so, read from a temporary unless it is a variable already.
 inline void CodeGen::PushArg(vector<string> &args, TypeExpr *t, bool pool, const string &v) {
@@ -527,7 +553,8 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
     };
     if (decls) paramcopies.clear();
     // A by-value parameter of C type ct named pn, or its members.
-    auto addval = [&](TypeExpr *t, bool pool, const string &ct, const string &pn) {
+    auto addval = [&](TypeExpr *t, bool pool, const string &ct, const string &pn,
+                      bool restr = false) {
         auto fs = ParamFields(t, pool);
         if (fs.empty()) {
             add(cat(ct, " ", pn));
@@ -538,7 +565,7 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
         string sets;
         for (auto &f : fs) {
             auto m = decls ? Unique2(cat(pn, "_", f.second)) : cat(pn, "_", f.second);
-            add(cat(f.first, m));
+            add(cat(f.first, restr && f.second == "data" ? "__restrict " : "", m));
             Append(sets, " ", pn, ".", f.second, " = ", m, ";");
         }
         if (decls) Append(paramcopies, "    ", ct, " ", pn, ";", sets, "\n");
@@ -589,7 +616,7 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
             add(cat(CT(pt), " *__restrict ", pn));
             if (decls) fvptr.insert(vd);
         } else {
-            addval(pt, false, CT(pt), pn);
+            addval(pt, false, CT(pt), pn, pt->kind == TY_SLICE && SliceRestrict(sp, i));
         }
     }
     auto fvn = 0;
