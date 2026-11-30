@@ -2642,9 +2642,17 @@ struct Ast {
         string imports;    // The `import` lines the file has above the directive.
         string call;       // The expression after `#run`, as written.
         int nth = 0;       // This is the nth directive of the file, from 1.
+        // `#run f(args)` as a value rather than `#insert #run`: the hook gives back the value's
+        // bytes, and `type` is the type it had, as the program that made it spells it.
+        bool value = false;
+        string type;
     };
     // `name` is how the text's file is called in diagnostics; the hook may change it.
-    function<string(const ComptimeRequest &, string &name)> comptime;
+    function<string(ComptimeRequest &, string &name)> comptime;
+    // A `#run` value's bytes, in `shaders` under "bake", a newline and its number (B_BAKED), and the
+    // type of the value the program of a `#run` gave (B_CT_BAKE), which the driver reads.
+    int nbakes = 0;
+    TypeExpr *baketype = nullptr;
     // Set for the program a `#run` runs: every loop counts its iterations and asks the
     // host now and then whether the run is over its time limit (GS_CT_TICK).
     bool cttick = false;

@@ -2818,6 +2818,17 @@ def main():
             r.fail("#insert #run", str(e))
     r.show_task(comptime_cache)
 
+    def comptime_value():
+        from comptime_cache import check_comptime_value
+        try:
+            check_comptime_value(exe, gendir)
+            r.ok("#run values and #insert #run in a body: bytes baked as static data and kept like text, "
+                 "run again when a file or the generator changes, what cannot be baked an error at the #run, "
+                 "errors in emitted statements mapped, the declarations as flat structs")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("#run values", str(e))
+    r.show_task(comptime_value)
+
     def emit_order():
         from emit_order import check_emit_order
         try:

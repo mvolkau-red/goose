@@ -152,6 +152,48 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L(CT(c->rettypes[0]), " ", t, " = { ", BlobRaw(blob), ", ", blob.size(), " };");
             return { t };
         }
+        case B_CT_BAKE: {
+            // The value's bytes go to the compiler as the text of an `emit` does: the element
+            // region of an array or slice, else the value itself in a local (typecheck).
+            EmitLeCheck(ln);
+            auto nt = an[0]->exprtype;
+            auto rt = nt->kind == TY_REF ? nt->ref->sub : nt;
+            string src, sz;
+            if (rt->kind == TY_ARRAY || rt->kind == TY_SLICE) {
+                PayloadOf(an[0], src, sz);
+            } else {
+                auto tv = T();
+                FixedLocal(rt, tv, GenX(an[0]));
+                src = cat("(const uint8_t *)&", tv);
+                sz = cat("sizeof(", tv, ")");
+            }
+            auto s = T();
+            L("sl_u8 ", s, " = { (uint8_t *)", src, ", ", sz, " };");
+            L("gs_ct_emit(", s, ");");
+            return {};
+        }
+        case B_BAKED: {
+            // The static bytes of a `#run`'s value: a view of them for an array, else a copy
+            // into a value of the type (the layout is the type's, as an image's is).
+            auto &blob = *c->shaderblob;
+            auto t = c->rettypes[0];
+            auto tv = T();
+            auto tn = [](TypeExpr *x) { string s; x->Dump(s); return s; };
+            if (t->kind == TY_SLICE) {
+                auto es = FixedSize(t->sub);
+                if (es ? blob.size() % es : blob.size())
+                    Fail(ln, cat("the #run's value is ", (int64_t)blob.size(), " bytes: not a whole number of ",
+                                 tn(t->sub), " elements"));
+                L(CT(t), " ", tv, " = { (void *)", BlobRaw(blob), ", ", es ? (int64_t)blob.size() / es : 0, " };");
+            } else {
+                if ((int64_t)blob.size() != FixedSize(t))
+                    Fail(ln, cat("the #run's value is ", (int64_t)blob.size(), " bytes, not the ",
+                                 FixedSize(t), " of a ", tn(t)));
+                FixedLocal(t, tv);
+                L("GS_MEMCPY(&", tv, ", ", BlobRaw(blob), ", ", (int64_t)blob.size(), ");");
+            }
+            return { tv };
+        }
         case B_THREAD_WAIT: {
             usesthreads = true;
             // Emitted here, not returned as text: a discarded result would

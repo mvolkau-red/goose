@@ -720,29 +720,54 @@ struct Parser {
         return f;
     }
 
-    // `#insert #run f(args);` at file scope: the text f emits stands in for
-    // the directive, as declarations of this file (docs/design/
-    // contracts_smt_comptime.md 2). The expression is read as far as its `;`
-    // and handed over as written; the driver compiles and runs it.
-    void ParseRunDirective(Line line) {
-        lex.Next();
-        if (lex.tok == T_IMPORT) return ParseImport(line, true);
-        auto is = [&](string_view word) { return lex.tok == T_IDENT && lex.attr == word; };
-        if (!is("insert")) Error("expected #insert #run expression; or #import module; after #");
+    // The comptime programs' side of the parser (docs/goose_spec.md 11.4). `#insert #run
+    // f(args);` stands where a declaration or a statement may, and `#insert #run f(args)` in an
+    // expression; the text f emits is parsed in place of it, as declarations of this file, as
+    // statements of the block, or as the expression. `#run f(args)` in an expression is the
+    // value f gives, as static data. The expression after `#run` is handed to the driver
+    // as written, to be the main of a program of its own.
+    bool AtWord(string_view word) { return lex.tok == T_IDENT && lex.attr == word; }
+
+    bool AtHashInsert() {
+        if (lex.tok != T_HASH) return false;
+        auto next = lex;
+        next.Next();
+        return next.tok == T_IDENT && next.attr == "insert";
+    }
+
+    // `insert # run` after the first `#`.
+    void ExpectInsertRun() {
+        if (!AtWord("insert")) Error("expected #insert #run expression; or #import module; after #");
         lex.Next();
         Expect(T_HASH, "directive");
-        if (!is("run")) Error("expected #run after #insert");
+        if (!AtWord("run")) Error("expected #run after #insert");
         lex.Next();
+    }
+
+    Ast::ComptimeRequest MakeRequest(Line line, const char *begin, const char *end) {
+        if (end <= begin) Error("expected an expression after #run");
+        return { string(lex.filename), "", line, "", string(begin, end), ++runs };
+    }
+
+    // The expression of `#insert #run expr;` as far as its `;`, which is consumed.
+    Ast::ComptimeRequest ParseRunToSemi(Line line) {
         auto begin = lex.attr.data();
         for (auto depth = 0; lex.tok != T_SEMI || depth > 0; lex.Next()) {
             if (lex.tok == T_EOF) Error("expected ; after the #run expression");
             if (lex.tok == T_LPAREN || lex.tok == T_LBRACKET || lex.tok == T_LCURLY) depth++;
             if (lex.tok == T_RPAREN || lex.tok == T_RBRACKET || lex.tok == T_RCURLY) depth--;
         }
-        if (lex.prevend <= begin) Error("expected an expression after #run");
-        Ast::ComptimeRequest rq { string(lex.filename), "", line, "", string(begin, lex.prevend), ++runs };
+        auto rq = MakeRequest(line, begin, lex.prevend);
         lex.Next();
-        if (!ast.comptime || !addsource) return;
+        return rq;
+    }
+
+    // Runs the program of `rq` and gives its result (text, or a value's bytes with its type
+    // in rq.type), or false where nothing ran: no compiler runs it (the formatter), or it
+    // failed, which is reported.
+    bool RunProgram(Ast::ComptimeRequest &rq, Line line, string &name, string &result) {
+        if (!ast.comptime || !addsource) return false;
+        if (tentative) Error("#run in a place the parser tries before it knows what it is");
         for (auto &imp : imports) {
             Append(rq.imports, "import ", imp.relative ? "." : "");
             for (auto c : imp.path) rq.imports += c == '/' ? '.' : c;
@@ -753,22 +778,52 @@ struct Parser {
         for (auto f = fileidx; ast.runsites.count(f); f = ast.runsites[f].fileidx) depth++;
         if (depth >= 8) Error("#run nests too deep: its text emits a #run, which emits one again");
         rq.origin = ast.sources[OriginFile()].first;
-        auto name = cat(rq.file, "#run", runs);
-        string text;
+        name = cat(rq.file, "#run", rq.nth);
         try {
-            text = ast.comptime(rq, name);
+            result = ast.comptime(rq, name);
         } catch (CompileError &e) {
             // An error that has its own place (comptime.fail) is reported as it is.
             if (!e.diags.empty() && e.diags[0].where.fileidx < 0) {
                 for (auto &d : e.diags) ast.Report(d);
-                return;
+                return false;
             }
             Diagnostic d;
             d.where = LocOf(line);
             d.message = e.msg;
             ast.Report(d);
-            return;
+            return false;
         }
+        return true;
+    }
+
+    // Parses the text a run emitted as a file of its own, in place of the directive: `f` reads
+    // it from the parser's lexer, which is that file's for the while.
+    template<typename F> void ParseEmitted(const string &name, string text, Line site, F f) {
+        auto idx = addsource(name, std::move(text), site);
+        auto &src = ast.sources[idx];
+        auto saved = lex;
+        auto savedfile = fileidx;
+        lex = Lexer(src.first, src.second->c_str(), idx, src.second->c_str() + src.second->size());
+        fileidx = idx;
+        try {
+            f();
+        } catch (...) {
+            lex = saved;
+            fileidx = savedfile;
+            throw;
+        }
+        lex = saved;
+        fileidx = savedfile;
+    }
+
+    // `#insert #run f(args);` at file scope.
+    void ParseRunDirective(Line line) {
+        lex.Next();
+        if (lex.tok == T_IMPORT) return ParseImport(line, true);
+        ExpectInsertRun();
+        auto rq = ParseRunToSemi(line);
+        string name, text;
+        if (!RunProgram(rq, line, name, text)) return;
         auto idx = addsource(name, std::move(text), line);
         Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
         sub.filens = filens;
@@ -777,6 +832,77 @@ struct Parser {
         sub.addsource = addsource;
         sub.ParseTop();
         imports.insert(imports.end(), sub.imports.begin(), sub.imports.end());
+    }
+
+    // `#insert #run f(args);` in a block: the statements f emits are the block's, here.
+    void ParseInsertStatements(Block *b) {
+        auto line = CurLine();
+        lex.Next();
+        ExpectInsertRun();
+        auto rq = ParseRunToSemi(line);
+        string name, text;
+        if (!RunProgram(rq, line, name, text)) return;
+        ParseEmitted(name, std::move(text), line, [&] {
+            while (lex.tok != T_EOF) {
+                stmt_level = false;
+                stmt_ended = false;
+                if (!ParseStatement(b))
+                    Error("the emitted statements end the block: a guard or a tail expression cannot "
+                          "stand in a #insert #run");
+            }
+        });
+    }
+
+    // `#run f(args)` and `#insert #run f(args)` in an expression. The expression is a call
+    // with what follows it (`.`, `[]`, `as`); wrapped in parentheses it can be any.
+    Node *ParseRunExpr(Line line) {
+        lex.Next();
+        auto insert = AtWord("insert");
+        if (insert) {
+            lex.Next();
+            Expect(T_HASH, "directive");
+        }
+        if (!AtWord("run")) Error("expected #run or #insert #run after #");
+        lex.Next();
+        auto begin = lex.attr.data();
+        {
+            auto sub = Sub();
+            ParsePostfix();
+        }
+        auto rq = MakeRequest(line, begin, lex.prevend);
+        rq.value = !insert;
+        auto end = PrevEnd();
+        string name, result;
+        auto ran = RunProgram(rq, line, name, result);
+        if (insert) {
+            if (!ran) return Finish(New<IntLit>(line, 0), end);
+            Node *e = nullptr;
+            ParseEmitted(name, std::move(result), line, [&] {
+                e = ParseExpr();
+                if (lex.tok != T_EOF) Error("#insert #run in an expression emits one expression");
+            });
+            return e;
+        }
+        // The value: its bytes are static data under a number, and the call to `__baked` of the
+        // type the program gave says which. Where no program ran, or the editor had no result,
+        // the call has no data, which the checker reports where the editor's check asks.
+        if (!ran) return Finish(New<IntLit>(line, 0), end);
+        auto type = !rq.type.empty() ? rq.type : string("i64");
+        auto c = New<Call>(line, Finish(New<Ident>(line, "__baked", curns), end));
+        if (!rq.type.empty()) {
+            c->args.push_back(Finish(New<IntLit>(line, ++ast.nbakes), end));
+            ast.shaders[cat("bake\n", ast.nbakes)] = std::move(result);
+        } else {
+            c->args.push_back(Finish(New<IntLit>(line, 0), end));
+        }
+        auto tidx = addsource(cat(lex.filename, "#run", rq.nth, ".type"), type, line);
+        Parser sub(ast, ast.sources[tidx].first, *ast.sources[tidx].second, tidx);
+        sub.curns = curns;
+        sub.filens = filens;
+        sub.nsaliases = nsaliases;
+        c->tyargs.push_back(sub.ParseType());
+        if (sub.lex.tok != T_EOF) sub.Error("the type of a #run's value, then nothing");
+        return Finish(c, end);
     }
 
     void CheckFreshTypeName(string_view ns, string_view name) {
@@ -2075,6 +2201,7 @@ struct Parser {
                 return e;
             }
             case T_LBRACKET: return ParseArrayLit(line);
+            case T_HASH: return ParseRunExpr(line);
             case T_IDENT: case T_COLONCOLON: {
                 if (constcond && lex.tok == T_IDENT && lex.PeekTok() == T_LT &&
                     (lex.attr == "has_default" || lex.attr == "same" || lex.attr == "holds_own"))
@@ -2498,7 +2625,9 @@ struct Parser {
         if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted()) goto nestedfndecl;
         switch (lex.tok) {
             case T_HASH:
-                Error("#insert #run is for file scope: it cannot stand in a function body (yet)");
+                if (!AtHashInsert()) break;   // `#run f(x)...` is an expression.
+                ParseInsertStatements(b);
+                return true;
             case T_LET: case T_VAR: case T_CONST: case T_REUSABLE: {
                 if (lex.tok == T_CONST && lex.PeekTok() == T_FOR) {
                     b->stmts.push_back(ParseConstFor(false));

@@ -173,7 +173,7 @@ Everything a build makes along the way goes under `GOOSE_HOME`. The program's
 C, objects and logs go in `build/prog/<name>-<hash>/`, one directory per
 root file. The runtime object is compiled the first time a C compiler is
 used, once per compiler and per release or debug configuration, into
-`build/runtime/`. What a `#insert #run` emitted is kept in `comptime/`, one
+`build/runtime/`. What a `#insert #run` emitted, or a `#run` value's bytes, is kept in `comptime/`, one
 file per program that was run ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)).
 When a compile or link fails, the error shows the command
 and what it printed, and says where the log is.
@@ -213,8 +213,8 @@ These options have the same meaning for `goose run`, `goose build`,
 | `--contracts-mutate` | For each function with `requires` or `ensures`, flip each operator (`<` and `<=`, `==` and `!=`, `+` and `-`, `&&` and `||`) and move each integer literal by one, then prove the clauses again. A mutant is killed when a check that held now fails; the report lists survivors, which mean a clause too weak to pin the body (or a change that changes nothing). Best at `-O0`, where each function is proved by itself. |
 | `--z3-bounds` | Try Z3 on every bounds check that bounds-check elimination kept, in every function. By default only functions with `requires`, `ensures` or `invariant` clauses are tried, since those clauses are the facts such proofs need; elsewhere the yield is small for the compile time (on the TLA+ checker: 11 of 153 checks for about 9x the front-end time). |
 | `--specs` | Print every specialization of each function, after optimization, as source. |
-| `--comptime-limit S` | End a `#insert #run` program that has used `S` seconds of CPU time (default 60; 0 for no limit) with an error at the directive ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). |
-| `--stats` | Print a few lines about what the compile did: the declarations parsed, the specializations and optimizations, the bounds checks removed, and the files written; with `#insert #run` in the program, how many ran, how many came from the cache, and the milliseconds they took ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). |
+| `--comptime-limit S` | End a `#insert #run` or `#run` program that has used `S` seconds of CPU time (default 60; 0 for no limit) with an error at the directive ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). |
+| `--stats` | Print a few lines about what the compile did: the declarations parsed, the specializations and optimizations, the bounds checks removed, and the files written; with `#insert #run` or `#run` in the program, how many ran, how many came from the cache, and the milliseconds they took ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). |
 | `--color auto\|always\|never` | Whether errors and warnings are in color ([§6](#6-what-goose-prints)). |
 | `--diagnostics text\|json` | Print errors and warnings as text on stderr (the default), or as JSON on stdout ([§6](#6-what-goose-prints)). |
 | `--offline` | Fetch nothing: a package that is not fetched yet is an error at its import ([§7](#7-packages)). |

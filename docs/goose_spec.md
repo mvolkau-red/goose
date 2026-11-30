@@ -4836,8 +4836,9 @@ introduces the dynamic-stack-block machinery this needs.)
 ### 11.4 Compile-time execution: `#insert #run`
 
 This fork has compile-time execution (design:
-[contracts_smt_comptime.md](design/contracts_smt_comptime.md) 2). A file-scope directive runs a
-program while the compiler parses, and splices in the text the program gives back:
+[contracts_smt_comptime.md](design/contracts_smt_comptime.md) 2). `#insert #run` runs a
+program while the compiler parses, and splices in the text the program gives back; `#run` alone
+bakes the value it gives back as static data (below). The directive at file scope:
 
 ```goose
 import std;
@@ -4914,17 +4915,72 @@ so one cannot set an option for the next except through a file it writes and the
 (which the cache tracks for the reader), or through `comptime.decls`, which shows the declarations
 the earlier texts made.
 
-*Phase 1 limits.* The directive is read at file scope only; `#run` in a function body, or as a
-constant's value, is an error. The text sees the whole program as a file's own declarations do, but
-the comptime program sees none of it, except through `comptime.decls(out)`, which appends one
+*`#run` as a value.* `#run f(args)` in an expression, in a global's initializer or anywhere in a
+function body, is the value `f` returns, computed while the compiler parses and written into the C
+as static data, where `#insert #run` would have printed it as source and had it parsed again:
+
+```goose
+import .gen;
+
+let PRIMES = #run primes(1000000);     // f returns u32[>..]: PRIMES is a const u32[:] of static data
+let ORIGIN = #run origin();            // f returns a Point: ORIGIN is one
+
+fn main() {
+    let half = #run table_size() / 2;  // `#run` takes a call and what follows it, as `-` does
+    print(PRIMES.len, " ", PRIMES[half], " ", ORIGIN.x);
+}
+```
+
+The expression after `#run` is a call with what follows it (`.`, `[]`, `as`), so `#run f(1) + 1`
+is `(#run f(1)) + 1`; parentheses make it anything else. It is the body of a program of its own,
+as for `#insert #run`, and the program serializes the result with the runtime's own image of an
+array (`bytes_of`, docs/design/serialization.md): the element region of an array or slice, the
+value's own bytes otherwise. The compiler keeps those bytes, with the value's type, and the
+program being compiled gets a call that copies them into the value (or, for an array, views
+them). Nothing is printed and nothing parsed. The value may be a number, a `bool`, a struct or
+a fixed array of such, which `#run` gives as itself; or a `T[>..]`, a `T[>..<]` or a slice of a
+flat, fixed-size `T`, strings included (`u8[>..]`), which it gives as a read-only `const T[:]`
+over the data, never copied and not growable. Any other result (a reference, a slice held in a
+struct, a limited or variable array, a resizable field, an `own`) is an error in the run's
+program, at the `#run`.
+
+The type is spelled as the run's program has it, in the including file: a builtin type, or one of
+a module the file imports, not one of a `#import`. The arguments are the run's own program, so they
+are literals and what the generator's modules define, not the including file's locals or
+constants. It has the cache, the limit, `--stats` and the errors of `#insert #run` (an abort or a
+failed check ends the compile at the `#run`), and what the program read is tracked the same way.
+A value leaves no file in `comptime-generated/`; the bytes are in the cache entry, and in the
+C as `static const uint8_t` data. The editor keeps no value: a `#run` it has no kept result for is an
+error there until `goose check` has run it. A `#run` stands where the parser is sure it is an
+expression, so not inside a generic call's type arguments or a function value's parameter list.
+
+*In a function body.* `#insert #run f(args);` as a statement of a block parses the text `f`
+emits as statements, which are the block's own at that place: a `let` in it is visible after, and
+a nested function declaration is one of the body. The text may not end the block (a `guard`, or an
+expression without `;` that would be the block's value). `#insert #run f(args)` in an expression
+parses the text as one expression. Both have the cache, the limit, the generated file
+(`comptime-generated/<stem>.run<n>.goose`, whose line numbers errors and a debugger's `#line`
+name) and the `//#line` mapping of file-scope directives. The run's program sees nothing of the
+body it is in: the arguments are as for a value.
+
+*What the program sees of the file.* The comptime program sees none of the including file,
+except through `comptime.decls(out)`, which appends one
 row per declaration parsed before the directive (declarations of files the including file
 imports come after it, so are not in the table), columns separated by tabs: `struct`, name; `field`,
 owner, name, type; `enum`, name; `variant`, enum, name; `type`, name, target; `global`, kind, name,
 type; `fn`, name, params, returns, flags; `requires`, fn, clause text; `ensures`, fn, clause
-text; types as `--dump` writes them. A program that asked for the table runs again when a row
-changes. The formatter reads the directive and skips it. The language server splices in a result
-the compiler has kept, as a cache hit does, so the names it declares are known to the editor; for
-a directive never run, or whose files changed, it declares nothing until the next
+text; types as `--dump` writes them. The same table is available as flat structs:
+`decl_pool()` gives the bytes every string of it is a span of (`DeclStr { off, len }`, read with
+`decl_str(pool, s)`), and one array for each kind (`decl_structs()`, `decl_fields()`,
+`decl_enums()`, `decl_variants()`, `decl_aliases()`, `decl_globals()`, `decl_fns()`,
+`decl_params()`, `decl_rets()` and `decl_clauses()`) holds its rows as structs with named fields
+(`DeclField { owner, name, ty }`, `DeclFn { name, flags }` with the `DECL_*` bits, `DeclParam { fn_,
+name, ty, isvar }` where `fn_` is the index of a row of `decl_fns()`, and so on), so a generator
+reads a function's parameters and clauses without splitting text. Types are text in both, as
+written, since the table is made before names are resolved. A program that asked for either form
+runs again when a row changes. The formatter reads the directives and skips them. The language server
+splices in a result the compiler has kept, as a cache hit does, so the names it declares are known to
+the editor; for a directive never run, or whose files changed, it declares nothing until the next
 `goose check` runs it. The editor runs no program.
 
 ---
@@ -5417,6 +5473,8 @@ namespace   := "namespace" ident ";"
 nsalias     := "namespace" ident "=" ident ";"      // file-local
 topdecl     := import | struct | enum | typealias | fndecl | externblock | globaldecl | rundecl
 rundecl     := "#" "insert" "#" "run" expr ";" | "#" import   // §11.4: `insert` and `run` are contextual
+runexpr     := "#" "run" postfix | "#" "insert" "#" "run" postfix   // a primary expression, §11.4
+runstmt     := "#" "insert" "#" "run" expr ";"                     // a statement of a block, §11.4
 import      := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
 declname    := ident | ident "::" ident | "::" ident   // the namespace, else the file's
 qname       := ident | ident "::" ident | "::" ident   // a declaration reference

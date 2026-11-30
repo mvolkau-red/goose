@@ -1368,11 +1368,21 @@ What a program run by `#insert #run f(args);` hands to the compiler
 fn emit(text: const u8[:])    // appends to the text the directive splices in; to standard output anywhere else
 fn decls(out: u8[>..]&)       // appends one tab-separated row per declaration parsed before the directive
 fn fail(msg: const u8[:], file: const u8[:], line: i64)   // ends the run with `file:line: error: msg`, the directive a note
+
+fn decl_pool() -> u8[>..]                  // the bytes every string of the tables below is a span of
+fn decl_str(pool: const u8[:], s: DeclStr) -> const u8[:]
+fn decl_structs() -> DeclStruct[>..]       // one array of flat structs for each kind of declaration:
+fn decl_fields() -> DeclField[>..]         //   decl_enums, decl_variants, decl_aliases, decl_globals,
+fn decl_fns() -> DeclFn[>..]               //   decl_params, decl_rets and decl_clauses likewise
 ```
 
 A generator is an ordinary program until it is put behind a directive: print its text with
 `emit`, run it as `goose gen.goose > out.goose`, or from a file as `#insert #run gen();`. `decls` appends
-nothing outside the compiler.
+nothing outside the compiler, and the `decl_*` functions give empty arrays. A function that returns a value
+is a `#run` target too: `let T = #run f(args);` bakes what it returns into the program as static data, with
+no `comptime` call in the generator. The `decl_*` tables are the declarations of `decls` as structs with
+named fields, `DeclFn { name, flags }`, `DeclParam { fn_, name, ty, isvar }` and the like
+(the spec lists them).
 
 ## ffi
 
