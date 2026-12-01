@@ -23,6 +23,7 @@ is measured with `bench/compile_cost.py`.
   TinyCC and its emitted Goose text is spliced in.
 - `let T = #run f(args);` bakes a value (numbers, structs, arrays, strings) as static data, with no
   re-parse: a 1M-entry table compiles in 0.3 s where printed literals took minutes.
+- `--audit` lists every `extern fn` and `trusted fn` the program reaches, by source file.
 - `#import` for generator-only modules, cache keyed by sources, files read and compiler version,
   `--comptime-limit` (CPU seconds), `comptime.fail(msg, file, line)`, `//#line` source maps,
   `comptime.decls`/`decl_*` declaration tables.

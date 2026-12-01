@@ -29,6 +29,7 @@
 #include "optimize_reassoc.h"
 #include "bce.h"
 #include "par.h"
+#include "audit.h"
 #include "z3prove.h"
 #include "codegen.h"
 #include "codegen_types.h"
@@ -782,6 +783,8 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --z3-bounds           Try Z3 on every bounds check BCE kept, not only in
                         functions with contracts (slower to compile).
   --specs               Print the specializations of each function.
+  --audit               List the extern and trusted functions the program
+                        reaches, by file.
 )";
 
 constexpr const char *DEBUGOPTION =
@@ -1482,7 +1485,7 @@ int Main(int argc, char **argv) {
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime;
     double comptimelimit = 60;
-    auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false;
+    auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false, audit = false;
     auto nocgen = false;
     auto roundtrip = false, multitest = false;
     auto nobce = false, bcetest = false, bcelines = false, norfcheck = false;
@@ -1524,6 +1527,7 @@ int Main(int argc, char **argv) {
             }
         }
         else if (arg == "--specs") specs = true;
+        else if (arg == "--audit") audit = true;
         else if (arg == "--stacks") stacks = true;
         else if (arg == "--stack-reserve" && i + 1 < argc) {
             uint64_t size;
@@ -1812,6 +1816,7 @@ int Main(int argc, char **argv) {
         // before the optimizer inlines the functions whose parameters' roots tell their arrays apart.
         ParCheck(ast).Run();
         if (!ast.errors.empty()) return 1;
+        if (audit) AuditReport(ast, msgs);
         Optimizer opt(ast, optlevel);
         if (specs) {
             string s;

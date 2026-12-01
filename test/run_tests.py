@@ -2905,6 +2905,16 @@ def main():
             r.fail("documentation comments", str(e))
     r.show_task(doc_comments)
 
+    def audit():
+        from audit import check_audit
+        try:
+            check_audit(exe, gendir)
+            r.ok("--audit: the extern and trusted functions a program reaches, by file, with their "
+                 "lines and C symbols; none that is not called, and any whose call is inlined")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("--audit", str(e))
+    r.show_task(audit)
+
     def format_layout():
         from format import check_format
         try:

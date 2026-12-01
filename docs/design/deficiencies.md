@@ -56,8 +56,9 @@ line says where it showed up. Ordered by area; within an area, the most limiting
      research_vx_dst.md.
 8. **Bounds proofs are opt-in.** Outside functions with contracts it is `--z3-bounds`, because
    the yield is 11 of 153 for 9x the front-end time on the TLA+ checker.
-9. **No `--contracts=prove|off` modes.** `checkfree` does not interact with contracts. There is
-   no `--audit` listing of trusted code (Vx).
+9. **No `--contracts=prove|off` modes.** `checkfree` does not interact with contracts.
+   `--audit` lists the extern and trusted functions a program reaches, by file; it does not
+   list what a trusted function assumes (Vx).
 10. **No verdict cache.** Z3 verdicts are not cached by a hash of the verification condition, so
     every build re-proves.
 11. **Some flags lack docs.** `--contracts-test` annotations exist, but `--z3-bounds` and the
