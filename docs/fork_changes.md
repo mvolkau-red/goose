@@ -63,6 +63,9 @@ is measured with `bench/compile_cost.py`.
 **From Roc's playbook**
 - `hash_fields<T>`: a key type's hash derived over its fields; `json::read<T>`/`write<T>` derived
   over fields and variants.
+- `dust`: the DUST notation (reader, compact/pretty/JSON writers, lossless to JSON) and typed
+  `dust::read<T>`/`write<T>` with no tree and no per-field allocation; errors name the path.
+  `derive` holds the field and variant walks both formats share.
 - `--audit`: the extern and trusted functions a program reaches, by file.
 - `#import_file "path" as name;`: the files a `#run` may read, part of its cache key; undeclared
   reads warn, or fail under strict mode.
@@ -79,7 +82,6 @@ is measured with `bench/compile_cost.py`.
 
 - **`pure`:** checked `pure fn`, property tests generated from contracts (measured against Z3 on
   the same mutants), `?` and `??`.
-- **`dust`:** the DUST data format with typed, zero-cost decoding.
 - **`net`:** upstream's `tcp` package, a fan-out experiment, queues addressed by worker (modeled in
   TLA+ first).
 - **`races`:** the comptime cache's in-place write and an unlocked package read.
