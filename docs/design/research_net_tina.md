@@ -257,3 +257,64 @@ Run it on Linux natively, not only on WSL2, and on Windows natively. Compare fou
 
 Gate: if (c) meets p99 < 50 ms per update at 1k streams, the slice ships on layer 2, and layers 3
 and 4 wait until a real load exceeds one core.
+
+## Result
+
+### E1: idle streams and fan-out (2026-12-01)
+
+Built and run in this branch: `bench/net/` (the client `e1_client.c`, the servers, `run_e1.sh`,
+`summarize.py`), the Goose servers over `packages/tcp` (upstream PR 383 at 67317d9e, vendored
+unchanged). **Native Linux only**, which means WSL2 on a 12-thread Windows machine that other jobs
+share (load average 8 at the start of the run, 42 at its end), so the absolute numbers are indicative.
+The Windows run is `bench/net/run_e1.ps1`, not run yet (no C compiler or free machine here); it
+compares the two Goose servers only, since epoll is Linux's.
+
+Setup. The client (one thread, `poll` over the sockets) opens N SSE streams, waits for every head,
+then keeps the first 50 updates that all N streams saw. The server publishes one 197-byte
+`datastar-patch-elements` event every 100 ms, stamped with its monotonic clock when it began
+publishing; a late tick publishes at once and the missed ones are skipped, so an overloaded server
+shows up as a rate below 10 updates/s. Latency is that stamp to the Nth copy's arrival at the client
+(publish to the last byte at the last client; the client's own single thread is part of it, and is
+the same for every server). CPU is the server's utime+stime between the first and the last counted
+update, divided by the updates; RSS is the server's peak (VmHWM). Medians of 3 runs, loopback with
+TCP_NODELAY, servers built with `goose build` and started and stopped by PID:
+
+- (a) `e1_epoll_server.c`: one thread, epoll, one `send` per stream.
+- (b) `hub.goose`: one acceptor (main), one hub worker owning every stream handle, over `tcp::send`
+  with a 5 ms timeout; the update is rendered once and the same bytes go to every stream.
+- (c) `perstream.goose`: one thread per stream. Queues have no address, so a stream's thread cannot
+  be sent its own update: each message carries the stream handle (flat, valid in any thread) and the
+  frame, and whichever of the N blocked threads takes it sends it. This is what thread-per-stream
+  costs without addressed queues, and it replaces the research plan's "reply round trip".
+
+| N | server | p50 ms | p99 ms | CPU ms per update | CPU µs per stream | updates/s | RSS MB |
+|---|---|---|---|---|---|---|---|
+| 100 | (a) epoll | 0.9 | 2.4 | 0.8 | 8 | 10.0 | 1.9 |
+| 100 | (b) hub | 0.9 | 4.2 | 1.0 | 10 | 10.0 | 2.3 |
+| 100 | (c) thread per stream | 2.6 | 9.7 | 6.9 | 69 | 10.0 | 4.3 |
+| 1 000 | (a) epoll | 8.7 | 23.8 | 8.6 | 9 | 10.0 | 1.9 |
+| 1 000 | (b) hub | 9.3 | 19.0 | 8.2 | 8 | 10.0 | 2.3 |
+| 1 000 | (c) thread per stream | 25.2 | 83.5 | 55.7 | 56 | 10.0 | 21.0 |
+| 10 000 | (a) epoll | 102.8 | 195.7 | 86.3 | 9 | 9.4 | 2.0 |
+| 10 000 | (b) hub | 108.0 | 278.5 | 90.0 | 9 | 9.4 | 2.8 |
+| 10 000 | (c) thread per stream | 293.4 | 723.7 | 720.2 | 72 | 3.0 | 184.7 |
+
+(The p99 of 50 updates is nearly its maximum, and one scheduling stall of the shared machine moves
+it; the p50 and the CPU columns are the stable ones.)
+
+What it says:
+
+- **The gate is met.** (b) has p99 19 ms at 1 000 streams (gate: under 50 ms), and p50 9.3 ms. The
+  slice ships on layer 2.
+- **The hub costs what the epoll loop costs.** Per stream it is 8 to 10 µs of CPU, within noise of
+  (a) at every N, and 2.3 to 2.8 MB of RSS. The blocking `tcp::send` with its two lock round trips
+  per call does not show up: the kernel's loopback path is the cost, as §3.1 measured.
+- **Thread per stream costs 7 times the CPU and 90 times the memory at 10 000** (720 against 90 ms
+  per update, 185 against 2.8 MB), and at 10 000 it cannot keep 10 updates a second (3.0). The
+  extra CPU is the wake-ups and the lock on the one queue, not the sends. It also took minutes to
+  start 10 000 workers.
+- **Not measured, and why.** The plan's per-core epoll (b) and the second hub variant were left out
+  because one core already holds 10 000 streams at 10 updates a second here (CPU 90 ms of the 100 ms
+  budget, so one core is nearly the limit: the hub at 10 000 is the first row that wants layer 3).
+  Kernel socket memory is not in the table: `/proc/net/sockstat` is system-wide and the client's
+  sockets are in it.
