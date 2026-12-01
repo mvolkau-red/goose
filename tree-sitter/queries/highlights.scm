@@ -111,6 +111,7 @@
 
 [
   "import"
+  "import_file"
   "from"
 ] @keyword.import
 

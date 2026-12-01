@@ -129,6 +129,7 @@ module.exports = grammar({
       $.namespace_declaration,
       $.namespace_alias,
       $.import_declaration,
+      $.import_file_declaration,
       $.struct_declaration,
       $.enum_declaration,
       $.type_alias_declaration,
@@ -154,6 +155,9 @@ module.exports = grammar({
     ),
 
     import_path: $ => sep1($.identifier, '.'),
+
+    // `#import_file "path" as name;`: a file the programs of `#run`s may read, part of their cache key.
+    import_file_declaration: $ => seq('#', 'import_file', field('path', $.string_literal), 'as', field('name', $.identifier), ';'),
 
     // `#insert #run f(args);` at file scope: the program f runs at compile
     // time, and the text it emits is declarations of this file.

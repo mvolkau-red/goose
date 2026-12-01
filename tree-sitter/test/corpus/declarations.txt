@@ -471,3 +471,17 @@ fn columns() { let columns = 1; }
       (variable_declaration
         (identifier)
         (int_literal)))))
+
+================================================================================
+Import file for #run programs
+================================================================================
+
+#import_file "lib/primes.txt" as primes;
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (import_file_declaration
+    (string_literal
+      (string_content))
+    (identifier)))

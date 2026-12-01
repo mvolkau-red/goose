@@ -112,6 +112,7 @@
 
 [
   "import"
+  "import_file"
   "from"
 ] @keyword.control.import
 
