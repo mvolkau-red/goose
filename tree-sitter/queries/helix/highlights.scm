@@ -68,10 +68,14 @@
 
 (function_modifier) @keyword.storage.modifier
 "root" @keyword.storage.modifier
+(field_declaration "sealed" @keyword.storage.modifier)
+(for_expression "simd" @keyword.storage.modifier)
 (extern_block "extern" @keyword.storage.modifier)
 
 ; The queries of a const if condition, keywords there only.
 (const_query name: (identifier) @keyword)
+; `assert` after `const`: elsewhere it is the builtin's name.
+(const_assert_statement "assert" @keyword)
 
 [
   "fn"
@@ -82,6 +86,7 @@
   "let"
   "var"
   "const"
+  "own"
   "pad"
   "reusable"
   "namespace"
@@ -92,7 +97,15 @@
   "types"
   "in"
   "upto"
+  "requires"
+  "ensures"
+  "invariant"
+  "insert"
+  "run"
 ] @keyword
+
+; `#run`, `#insert #run`, `#import`: the compile-time programs' directives.
+"#" @keyword.directive
 
 "as" @keyword.operator
 
@@ -113,6 +126,7 @@
 [
   "while"
   "for"
+  "par for"
   "loop"
   "break"
   (continue_expression)

@@ -407,3 +407,198 @@ fn f() {
         (binary_expression
           (identifier)
           (identifier))))))
+
+========================================
+Loop invariants
+========================================
+
+fn f(xs: i64[>..]&) {
+    var i = 0;
+    while i < 3 invariant i >= 0 invariant i <= 3 { i += 1; }
+    for k in xs.len invariant xs.len >= 0 { }
+    loop invariant i >= 0 { break; }
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (reference_type
+          (array_type
+            (primitive_type)))))
+    (block
+      (variable_declaration
+        (identifier)
+        (int_literal))
+      (while_expression
+        (binary_expression
+          (identifier)
+          (int_literal))
+        (invariant_clause
+          (binary_expression
+            (identifier)
+            (int_literal)))
+        (invariant_clause
+          (binary_expression
+            (identifier)
+            (int_literal)))
+        (block
+          (assignment_statement
+            (identifier)
+            (int_literal))))
+      (for_expression
+        (identifier)
+        (field_expression
+          (identifier)
+          (identifier))
+        (invariant_clause
+          (binary_expression
+            (field_expression
+              (identifier)
+              (identifier))
+            (int_literal)))
+        (block))
+      (loop_expression
+        (invariant_clause
+          (binary_expression
+            (identifier)
+            (int_literal)))
+        (block
+          (expression_statement
+            (break_expression)))))))
+
+========================================
+Parallel and vector loops
+========================================
+
+fn f(y: f32[>..]&, x: f32[>..]&) {
+    par for &v, i in y { v = x[i] + v; }
+    par   for i in 1..y.len - 1 { y[i] = 0.0; }
+    simd for i in y.len { y[i] = x[i]; }
+    let par = 1;
+    par = par + 1;
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (reference_type
+          (array_type
+            (primitive_type))))
+      (parameter
+        (identifier)
+        (reference_type
+          (array_type
+            (primitive_type)))))
+    (block
+      (for_expression
+        (identifier)
+        (identifier)
+        (identifier)
+        (block
+          (assignment_statement
+            (identifier)
+            (binary_expression
+              (index_expression
+                (identifier)
+                (identifier))
+              (identifier)))))
+      (for_expression
+        (identifier)
+        (range_expression
+          (int_literal)
+          (binary_expression
+            (field_expression
+              (identifier)
+              (identifier))
+            (int_literal)))
+        (block
+          (assignment_statement
+            (index_expression
+              (identifier)
+              (identifier))
+            (float_literal))))
+      (for_expression
+        (identifier)
+        (field_expression
+          (identifier)
+          (identifier))
+        (block
+          (assignment_statement
+            (index_expression
+              (identifier)
+              (identifier))
+            (index_expression
+              (identifier)
+              (identifier)))))
+      (variable_declaration
+        (identifier)
+        (int_literal))
+      (assignment_statement
+        (identifier)
+        (binary_expression
+          (identifier)
+          (int_literal))))))
+
+========================================
+Compile-time programs in a body
+========================================
+
+fn main() {
+    let local = #run squares(5);
+    x += #run answer() + 1;
+    #insert #run make_sum("total", "x", "100");
+    print(#insert #run make_expr(9));
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameters)
+    (block
+      (variable_declaration
+        (identifier)
+        (run_expression
+          (call_expression
+            (identifier)
+            (argument_list
+              (int_literal)))))
+      (assignment_statement
+        (identifier)
+        (binary_expression
+          (run_expression
+            (call_expression
+              (identifier)
+              (argument_list)))
+          (int_literal)))
+      (expression_statement
+        (run_expression
+          (call_expression
+            (identifier)
+            (argument_list
+              (string_literal
+                (string_content))
+              (string_literal
+                (string_content))
+              (string_literal
+                (string_content))))))
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list
+            (run_expression
+              (call_expression
+                (identifier)
+                (argument_list
+                  (int_literal))))))))))
