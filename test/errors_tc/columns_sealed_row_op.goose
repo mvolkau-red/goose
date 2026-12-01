@@ -3,5 +3,5 @@
 import dictionary;
 fn main() {
     var d = dictionary<i64, i64> {};
-    d.slots.push(dictionary_slot<i64, i64> { 1, 2, 3 });
+    d.slots.push(dictionary_slot<i64, i64> { 1, dictionary_entry<i64, i64> { 2, 3 } });
 }

@@ -229,49 +229,48 @@ What was built is the design with these differences.
 
 How to read the numbers: the machine had load 12-30 on 12 threads (other sessions' compiler builds and TLC runs) for the whole session, so each cell swings +-30% and the absolute ns/op of two runs differ by 2-4x. Timings are CPU time, best of 5 reps in the program; [dict_runs.py](../../bench/research/dict_runs.py) starts the two programs at one moment and reports base/new as the least ns/op over the pairs and the median of the per-pair ratios; above 1 means new is faster. Read a ratio only where both columns agree. Base is the same compiler building [dict_bench](../../bench/research/dict_bench.goose) against the array-of-structs stdlib dictionary (`--stdlib` a copy with the old file), so the zero-size field of step 1 is in both: the base's `dictionary<u64, E>` is already 12 B a slot, and the 16 B and the 1.3-1.7x of research_dictionary.md are the old compiler's. New cases for this table: hits in a random order (the hit keys are looked up in a shuffled order, so no layout is flattered by the order they went in) and a 100-entry table with a window of keys moving through it (remove one, add one).
 
-### Dictionary, as landed: columns `tag`, `key`, `val` (existing tests read `d.slots[i].key`)
+### Dictionary, as landed: columns `tag` and `kv` (the design's)
 
-| base/new, 1M / 100K (least, median) | 1M | 100K |
-|---|---|---|
-| insert | 1.10, 1.10 | 1.39, 1.39 |
-| insert, reserved | 1.20, 1.01 | 1.45, 1.23 |
-| hit | **0.51, 0.66** | 1.05, 0.80 |
-| hit, random order | 0.90, 0.85 | 0.79, 0.74 |
-| **miss** | **1.97, 1.94** | 1.31, 1.53 |
-| churn (remove + insert) | 1.05, 1.03 | 1.19, 1.22 |
-| churn, 100 entries | 0.84, 0.92 | 0.92, 1.06 |
-| iterate | 0.98, 0.98 | 1.05, 1.10 |
-| set dictionary<u64, E>, insert + miss | 1.20, 1.20 | 1.18, 1.26 |
-| str insert / hit / **miss** | 1.20 / 0.89 / **1.92** | 1.24 / 0.83 / **2.77** |
-| str churn / iterate | 0.77, 1.00 / 1.09, 1.03 | 1.54, 1.28 / 1.10, 1.09 |
+First the layout landed with three columns `tag`, `key`, `val` (so the existing test could keep reading `d.slots[i].key`); its hits lost, and the owner's decision was to take the design's `kv` column and change the three lines of `stdlib_dictionary_hashed.goose` that read the key. Both were measured: base/new, least and median of the pairs.
 
-Misses are 1.9-2x faster at 1M (1.3-1.5x at 100K; strings 1.9-2.8x), inserts 1.1-1.4x, as the root-struct measurement predicted. **Hits lose** (0.5-0.9): a hit reads the tag, the key and then the value, three lines where an array of slots has them on one. The design's single `kv` column avoids that, and measured so ([bench/research/dictionary_kv.goose](../../bench/research/dictionary_kv.goose), base/new at 1M, least and median):
+| 1M | 3 columns | `kv`, run 1 | `kv`, run 2 (final stdlib, a build running beside it) |
+|---|---|---|---|
+| insert | 1.10, 1.10 | 0.99, 1.02 | 3.03, 1.31 |
+| insert, reserved | 1.20, 1.01 | 0.98, 0.99 | 0.74, 1.06 |
+| hit | **0.51, 0.66** | 1.04, 0.80 | 1.41, 1.34 |
+| hit, random order | 0.90, 0.85 | 1.04, 0.90 | 1.47, 1.16 |
+| **miss** | 1.97, 1.94 | **3.07, 2.71** | 2.43, 1.57 |
+| churn (remove + insert) | 1.05, 1.03 | 0.87, 0.99 | 1.28, 1.23 |
+| churn, 100 entries | 0.84, 0.92 | 0.93, 0.97 | 0.81, 1.20 |
+| iterate | 0.98, 0.98 | 1.07, 1.08 | 0.97, 1.16 |
+| set dictionary<u64, E>, insert + miss | 1.20, 1.20 | 1.12, 1.23 | 1.08, 1.12 |
+| str insert / hit / **miss** | 1.20 / 0.89 / 1.92 | 1.11 / 0.95 / 1.81 | 1.04 / 0.91 / 1.78 |
+| str churn / iterate | 0.77, 1.00 / 1.09, 1.03 | 1.10, 1.08 / 1.12, 1.31 | 1.15, 1.23 / 1.04, 1.13 |
 
-| 1M | 3 columns (landed) | `kv` column |
-|---|---|---|
-| hit | 0.51, 0.66 | 1.04, 0.80 |
-| hit, random order | 0.90, 0.85 | 1.04, 0.90 |
-| miss | 1.97, 1.94 | 3.07, 2.71 |
-| insert | 1.10, 1.10 | 0.99, 1.02 |
-| churn | 1.05, 1.03 | 0.87, 0.99 |
-| set insert + miss | 1.20, 1.20 | 1.12, 1.23 |
-| str miss / hit | 1.92 / 0.89 | 1.81 / 0.95 |
+| 100K (`kv`, final stdlib) | least, median |
+|---|---|
+| insert / reserved | 1.25, 1.07 / 1.69, 1.67 |
+| hit / random order | 0.96, 1.04 / 0.92, 0.96 |
+| **miss** | **1.67, 1.91** |
+| churn / 100 entries | 1.14, 1.13 / 1.05, 0.98 |
+| iterate | 1.03, 0.95 |
+| set insert + miss | 1.14, 1.47 |
+| str insert / hit / **miss** | 1.31, 1.15 / 1.12, 1.17 / **1.96, 2.22** |
+| str churn / iterate | 1.34, 1.44 / 1.26, 1.24 |
 
-The `kv` layout is the better dictionary (the miss gain is not smaller and the hit is not lost); the stdlib keeps three columns only because the existing `stdlib_dictionary_hashed.goose` reads `tab.slots[i].key`, which a `kv` column turns into `tab.slots[i].kv.key` (three lines of that test and the doc sentence): a decision for the owner, with the variant file ready.
-
-The 100-entry window is where the split costs a little (0.84-1.06, all of it in L1 and L2, where the extra column addresses and the tag-then-key reads show); the column-array code did not make it better.
+Misses are 1.6-3x faster (strings 1.8-2.2x) and nothing else loses by more than the noise: hits are 0.8-1.4x, random-order hits 0.9-1.5x, inserts 1.0-1.3x. The three-column layout lost hits at 1M (0.5-0.9: tag, key and value on three lines); the `kv` column keeps a hit on two. The 100-entry window (everything in L1 and L2) is 0.81-1.2, the one place the split shows. [bench/research/dictionary_3col.goose](../../bench/research/dictionary_3col.goose) is the three-column file, to measure it again. The second `kv` run shared the machine with a compiler build and a test suite (load 30), and its 1M insert (3.03x) and 100-entry (0.81x) cells are outliers of that; run 1 is the quieter.
 
 ### Set against the hand-written 8-byte table
 
-`dictionary<u64, E>` insert + miss against the hand table in the same program: 1.45x slower today in research_dictionary.md (old compiler, 16 B slots), 235.6 vs 182.1 (1.29x) with the base dictionary here at 1M and 195.9 vs 173.2 (**1.13x**, target under 1.2x) with the columns, at 100K 78.4 vs 75.4 (1.04x).
+`dictionary<u64, E>` insert + miss against the hand table in the same program: 1.45x slower today in research_dictionary.md (old compiler, 16 B slots), 235.6 vs 182.1 (1.29x) with the base dictionary here at 1M and 195.9 vs 173.2 (**1.13x**, target under 1.2x) with three columns; the final `kv` layout measured 256.3 vs 254.9 (1.01x) at 1M in the loaded run 2 and 111.8 vs 98.1 (1.14x) at 100K.
 
 ### Memory
 
-Slot sizes (computed, one run of each column; the table sizes are unchanged): `dictionary<u64, u64>` 20 B (tag 4, key 8, value 8; the array-of-structs slot was 20 packed, 24 aligned in the research's C++ clone), `dictionary<u64, E>` **12 B** (tag 4, key 8, no value column: `test/stdlib/stdlib_set.goose` checks the two runs' lengths), 16 B before step 1. A columns array also reserves up to 4096 B of slack per column below the first, and the table is never smaller than 8 slots.
+Slot sizes (computed, one run of each column; the table sizes are unchanged): `dictionary<u64, u64>` 20 B (tag 4, key and value 16; the array-of-structs slot was 20 packed, 24 aligned in the research's C++ clone), `dictionary<u64, E>` **12 B** (tag 4, an entry that is its 8-byte key: `test/stdlib/stdlib_set.goose` checks the two runs' lengths), 16 B before step 1. A columns array also reserves up to 4096 B of slack per column below the first, and the table is never smaller than 8 slots.
 
 ### Compile cost
 
-dict_bench, Goose to C (CPU, least of 3), C lines, gcc -O2 -c (CPU, least of 3), `bench/compile_cost.py`: array-of-structs stdlib 0.80 s, 6623 lines, 11.7 s; columns 0.85 s, 7014 lines (+5.9%), 11.2 s; `kv` 0.81 s, 7018 lines, 12.8 s. The new cases of the bench account for the growth over the 5568 lines of research_dictionary.md; the gcc times are within the machine's noise.
+dict_bench, Goose to C (CPU, least of 3), C lines, gcc -O2 -c (CPU, least of 3), `bench/compile_cost.py`: array-of-structs stdlib 0.80 s, 6623 lines, 11.7 s; three columns 0.85 s, 7014 lines (+5.9%), 11.2 s; `kv` (landed) 0.81 s, 7018 lines, 12.8 s. The new cases of the bench account for the growth over the 5568 lines of research_dictionary.md; the gcc times are within the machine's noise.
 
 ### Particles, the stagger
 

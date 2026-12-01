@@ -1,3 +1,7 @@
+// The variant of stdlib/dictionary.goose with a column each for the tag, the key and the value (the stdlib keeps the key and the
+// value in one, `kv`), measured in docs/design/multi_column.md (Result): its misses are as fast, its hits read three lines. To measure
+// it, copy stdlib/ to a directory, put this file over dictionary.goose there and build a bench with `goose build --stdlib DIR`.
+//
 // The Goose standard library: `dictionary` (docs/stdlib.md).
 // Open addressing with linear probing over a power-of-two slot array,
 // hash(key) & mask, backward-shift deletion (no tombstones). Keys and
@@ -14,11 +18,6 @@
 // slot, so growth and removal never hash a key again (a larger table hashes
 // the keys it moves). The table doubles in place at 2/3 load.
 //
-// The variant of stdlib/dictionary.goose measured in docs/design/multi_column.md (Result): the key and the value in one
-// column `kv` (the layout the design chose) rather than a column each, which keeps a hit on two cache lines. The existing tests
-// read d.slots[i].key, so the stdlib keeps three columns. To measure it, copy stdlib/ to a directory, put this file over
-// dictionary.goose there and build a bench with `goose build --stdlib DIR`.
-//
 // The slots are a columns array (spec §3.4): the tags, the keys and the
 // values each have a run of their own, so a probe walks 4 bytes per slot
 // until it finds the key's tag or an unused one, and a miss touches no key.
@@ -32,8 +31,7 @@
 
 import std;
 
-struct kvpair<K, V> { key: K, val: V }
-columns struct dictionary_slot<K, V> { sealed tag: u32, kv: kvpair<K, V> }
+columns struct dictionary_slot<K, V> { sealed tag: u32, key: K, val: V }
 struct dictionary<K, V> { count: i64 = 0, slots: dictionary_slot<K, V>[>..<] = [] }
 
 // The value of a set, `dictionary<K, empty>`: it takes no bytes.
@@ -51,7 +49,7 @@ fn dict_slot<K, V, F>(d: dictionary<K, V>&, h: u64) -> i64 {
     loop {
         let t = d.slots[i].tag;
         if t == tag {
-            if F(d.slots[i].kv.key) { return i; }
+            if F(d.slots[i].key) { return i; }
         } else if t == 0 {
             return i;
         }
@@ -87,7 +85,7 @@ fn dict_room<K, V>(d: dictionary<K, V>&) {
 // entry yet to be moved ever lies on a moved entry's probe path.
 fn dict_grow<K, V>(d: dictionary<K, V>&, cap: i64) {
     let old = d.slots.len;
-    d.slots.resize(cap, dictionary_slot<K, V> { 0, kvpair<K, V> { default<K>(), default<V>() } });
+    d.slots.resize(cap, dictionary_slot<K, V> { 0, default<K>(), default<V>() });
     if d.count == 0 { return; }
     let mask = cap - 1;
     var s = 0;
@@ -98,7 +96,7 @@ fn dict_grow<K, V>(d: dictionary<K, V>&, cap: i64) {
         let t = d.slots[p].tag;
         if t != 0 {
             var q = (t as i64) & mask;
-            if mask >= 2147483648 { q = (d.slots[p].kv.key.hash() & (mask as u64)) as i64; }
+            if mask >= 2147483648 { q = (d.slots[p].key.hash() & (mask as u64)) as i64; }
             let e = d.slots[p];
             d.slots[p].tag = 0;
             while d.slots[q].tag != 0 { q = (q + 1) & mask; }
@@ -111,7 +109,7 @@ fn dict_grow<K, V>(d: dictionary<K, V>&, cap: i64) {
 fn get<K, V>(d: dictionary<K, V>&, key: K) -> V? {
     let i = dict_probe(d, key);
     if i < 0 { return null; }
-    return d.slots[i].kv.val;
+    return d.slots[i].val;
 }
 
 fn contains<K, V>(d: dictionary<K, V>&, key: K) -> bool { dict_probe(d, key) >= 0 }
@@ -126,10 +124,10 @@ fn insert<K, V>(d: dictionary<K, V>&, key: K, val: V) -> bool {
     if d.slots[i].tag != 0 {
         // The whole slot, since `=` into a reference V would write its
         // pointee (§3.8); the stored key stays.
-        d.slots[i] = dictionary_slot<K, V> { d.slots[i].tag, kvpair<K, V> { d.slots[i].kv.key, val } };
+        d.slots[i] = dictionary_slot<K, V> { d.slots[i].tag, d.slots[i].key, val };
         return false;
     }
-    d.slots[i] = dictionary_slot<K, V> { dict_tag(h), kvpair<K, V> { key, val } };
+    d.slots[i] = dictionary_slot<K, V> { dict_tag(h), key, val };
     d.count += 1;
     return true;
 }
@@ -140,10 +138,10 @@ fn get_or_insert<K, V>(d: dictionary<K, V>&, key: K, v0: V) -> V& {
     let h = key.hash();
     let i = dict_slot(d, h) { k => k == key };
     if d.slots[i].tag == 0 {
-        d.slots[i] = dictionary_slot<K, V> { dict_tag(h), kvpair<K, V> { key, v0 } };
+        d.slots[i] = dictionary_slot<K, V> { dict_tag(h), key, v0 };
         d.count += 1;
     }
-    return d.slots[i].kv.val;
+    return d.slots[i].val;
 }
 
 // F(val&) on the value for key, inserted as v0 first if absent.
@@ -152,10 +150,10 @@ fn update<K, V, F>(d: dictionary<K, V>&, key: K, v0: V) {
     let h = key.hash();
     let i = dict_slot(d, h) { k => k == key };
     if d.slots[i].tag == 0 {
-        d.slots[i] = dictionary_slot<K, V> { dict_tag(h), kvpair<K, V> { key, v0 } };
+        d.slots[i] = dictionary_slot<K, V> { dict_tag(h), key, v0 };
         d.count += 1;
     }
-    F(&d.slots[i].kv.val);
+    F(&d.slots[i].val);
 }
 
 // The entries of a table whose caller computes the hashes (an interning table
@@ -182,7 +180,7 @@ fn get_or_insert_hashed<K, V, F>(d: dictionary<K, V>&, h: u64, key: K, v0: V) ->
     dict_room(d);
     let i = dict_slot(d, h, F);
     if d.slots[i].tag == 0 {
-        d.slots[i] = dictionary_slot<K, V> { dict_tag(h), kvpair<K, V> { key, v0 } };
+        d.slots[i] = dictionary_slot<K, V> { dict_tag(h), key, v0 };
         d.count += 1;
     }
     return i;
@@ -199,7 +197,7 @@ fn remove<K, V>(d: dictionary<K, V>&, key: K) -> bool {
         let t = d.slots[j].tag;
         if t == 0 { break; }
         var h = (t as i64) & mask;
-        if mask >= 2147483648 { h = (d.slots[j].kv.key.hash() & (mask as u64)) as i64; }
+        if mask >= 2147483648 { h = (d.slots[j].key.hash() & (mask as u64)) as i64; }
         // An entry whose home is not in the cyclic range (i, j] can move up
         // into the hole without leaving its probe sequence.
         if ((j - h) & mask) >= ((j - i) & mask) {
@@ -207,7 +205,7 @@ fn remove<K, V>(d: dictionary<K, V>&, key: K) -> bool {
             i = j;
         }
     }
-    d.slots[i] = dictionary_slot<K, V> { 0, kvpair<K, V> { default<K>(), default<V>() } };
+    d.slots[i] = dictionary_slot<K, V> { 0, default<K>(), default<V>() };
     d.count -= 1;
     return true;
 }
@@ -225,7 +223,7 @@ fn reserve<K, V>(d: dictionary<K, V>&, n: i64) {
 
 // F(key, val&) for every entry, in no particular order.
 fn each<K, V, F>(d: dictionary<K, V>&) {
-    for t, i in d.slots.tag { if t != 0 { F(d.slots[i].kv.key, &d.slots[i].kv.val); } }
+    for t, i in d.slots.tag { if t != 0 { F(d.slots[i].key, &d.slots[i].val); } }
 }
 
 // A set is a dictionary of `empty`: these are its names for insert, contains

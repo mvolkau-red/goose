@@ -1,12 +1,13 @@
 // runtime-debug: a set is a dictionary of `empty`, whose value takes no bytes:
 // a slot of a u64 set is the 4-byte tag and the 8-byte key, 12 bytes where a
-// dictionary<u64, u64> has 20, and the value column does not exist. Random
+// dictionary<u64, u64> has 20: the key and the value share a column, and an
+// empty value adds nothing to it. Random
 // adds, removes and lookups against an array model, and the slot size
 // through the lengths of the columns that do exist.
 import dictionary;
 
 fn bytes_per_slot<V>(d: dictionary<u64, V>&) -> i64 {
-    return (bytes_of(d.slots.tag).len + bytes_of(d.slots.key).len) / d.slots.len;
+    return (bytes_of(d.slots.tag).len + bytes_of(d.slots.kv).len) / d.slots.len;
 }
 
 fn main() {
@@ -16,8 +17,7 @@ fn main() {
 
     var d = dictionary<u64, u64> {};
     d.insert(1, 2);
-    print(bytes_per_slot(d));                                  // the tag and key runs; the val run is a third
-    print(bytes_of(d.slots.val).len / d.slots.len);            // 8
+    print(bytes_per_slot(d));                                  // 20: the tags, then keys and values together
 
     s.clear();
     var model: bool[>..] = [];

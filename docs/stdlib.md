@@ -616,7 +616,8 @@ cannot leave, and it may not throw, catch, or call anything that does.
 ## dictionary
 
 ```goose
-columns struct dictionary_slot<K, V> { sealed tag: u32, key: K, val: V }   // spec §3.4
+struct dictionary_entry<K, V> { key: K, val: V }
+columns struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }   // spec §3.4
 struct dictionary<K, V> { count: i64, slots: dictionary_slot<K, V>[>..<] }
 struct empty {}                                                 // the value of a set
 fn add<K>(s: dictionary<K, empty>&, key: K) -> bool            // a set's insert; true if new
@@ -638,17 +639,18 @@ caller computes and an equality block `F(stored_key)`, for a table whose key
 is an id of something stored elsewhere (an interning table: the new value is
 pushed first, found equal to a stored one by content, and popped again) or
 that is its own hash. They return the slot, whose `key` and `val` are read
-through `d.slots[i]` (a row of the columns array, `d.slots.key[i]` the same key)
-before the next mutating call; `d.count` grows when
+through `d.slots[i]` (a row of the columns array: `d.slots[i].kv.key` and
+`.kv.val`) before the next mutating call; `d.count` grows when
 `get_or_insert_hashed` added the entry. A table uses one hash function for
 all its entries (growth keeps the tags) and may not pass 2^31 slots, where
 growth would hash the keys again (an assert). `K` still needs `hash` for that.
 
 The table uses open addressing with linear probing, a power-of-two capacity
 and backward-shift deletion. Keys and values are fixed-size; a key type
-needs `hash` and `==`. The slots are a columns array: the tags, the keys and
-the values each have a run of their own, so a probe walks 4 bytes a slot until
-it finds a tag that agrees or an unused slot, and a miss reads no key. A tag is
+needs `hash` and `==`. The slots are a columns array: the tags have a run of
+their own and the keys and values another, so a probe walks 4 bytes a slot until
+it finds a tag that agrees or an unused slot, a miss reads no key, and a hit
+reads its key and value from one line. A tag is
 31 bits of its key's hash, so a lookup compares keys only where the tags agree, and growth and removal
 do not hash keys again (in tables of up to 2^31 slots). `insert`, `update`
 and `get_or_insert` look a key up once, whether or not it is there. The
@@ -657,7 +659,7 @@ at that load.
 Strings are keyed as `u8[:]` slices into text the caller keeps (`const u8[:]`
 for literals or views of `const` data, §9.5), or as inline
 `u8[..k]`. A set is `dictionary<K, empty>`, built with `add` (and `contains`
-and `remove`): `empty` takes no bytes, so its value column does not exist and
+and `remove`): `empty` takes no bytes, so an entry is its key alone and
 a slot of a `u64` set is its 8-byte key and a 4-byte tag.
 
 The slot array is grow-shrink, so a reference into it (a `get` or
