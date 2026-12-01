@@ -2352,8 +2352,8 @@ GS_API uint8_t gs_trim_memory(void) {
                to say how many rows there are, the region is left alone. */
             int64_t rows = -1;
             for (int j = 0; j < gs_ncolnotes; j++) {
-                const gs_colhdr *h = gs_colnotes[j].h;
-                if (h->base == r->colsbase && h->len >= 0 && h->len > rows) rows = h->len;
+                gs_colhdr h; memcpy(&h, gs_colnotes[j].h, sizeof h); /* the note may sit unaligned in a packed frame */
+                if (h.base == r->colsbase && h.len >= 0 && h.len > rows) rows = h.len;
             }
             if (rows < 0) continue;
             for (int64_t k = 0; k < r->colsn; k++) {
