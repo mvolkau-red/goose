@@ -1,7 +1,8 @@
 # The fork: contracts with Z3, comptime, faster sorts, data parallelism, compiled TLA+
 
-Status, 2026-11-30. Branch `contracts-comptime` of the fork, local only. Each section says what
-was built, what it buys, and what it costs at compile time. Costs come from
+Status, 2026-12-01. Public as github.com/mvolkau-red/goose, branch `fork` (the list of changes is
+[docs/fork_changes.md](../fork_changes.md); what is still weak is [deficiencies.md](deficiencies.md)).
+Each section says what was built, what it buys, and what it costs at compile time. Costs come from
 [bench/compile_cost.py](../../bench/compile_cost.py) (CPU seconds; the laptop was shared with
 four builds, so compare rows from one run only).
 
@@ -35,6 +36,15 @@ fn squares(n: i64) -> i64[>..]
   - V2: `--contracts-mutate` flips each operator and moves each integer literal by one in a
     contract's function. A mutant no check kills marks a clause too weak, or an equivalent
     change.
+  - V2 also deletes one call, assignment or `++`/`--` at a time, and names, per mutant, the
+    clauses that caught it; a clause no mutant breaks is reported (the Vx rule: break each
+    assertion separately).
+- **Modular calls.** A call that stays a call judges the callee's `requires`, assumes its
+  `ensures` with `result` bound, and forgets only what BCE's effect summary says the callee
+  writes; `old(e)` names a value at entry. The 18-clause fixture proves 13 at -O0 (10 before), so
+  the annotations hold at -O0 and -O1.
+- **Overflow freedom.** Signed `+ - *` (and their compound forms) are proof goals; a proved one
+  loses its debug check (`--stats`: `overflow: N of M`).
 - **Bounds checks.** Bounds checks that BCE kept are judged too:
   - In functions with contracts, a stated fact removes the check. `invariant 0 <= i <= xs.len`
     removes `xs[i * 2]`.
@@ -73,8 +83,12 @@ pays, ~0.5 s. The self-hosted compiler's C grew by 86 lines (29,697 to 29,783) a
   - Errors, run-time aborts and `-g` line info point there.
   - Generated text can carry `//#line N "Spec.tla"` to point at its source instead.
   - `comptime.fail(msg, file, line)` makes `Spec.tla:12: error: …` the primary error.
-- **Compiler internals:** `comptime.decls` gives a generator the program's declarations,
-  including the `requires`/`ensures` text, as rows. Typed bodies and effects (P3) are next.
+- **Baked values (phase 2):** `let T = #run f(args);` turns what `f` returns (numbers, structs,
+  fixed arrays, arrays and strings of flat elements) into static data in the C, with nothing
+  printed and parsed again. `#insert #run` and `#run` values also work inside function bodies.
+- **Compiler internals:** `comptime.decl_*()` give a generator the program's declarations as
+  flat structs (functions with parameter, return and clause rows), and `comptime.decls` as text
+  rows. Typed bodies and effects (P3) are next.
 - **Editor:** the language server splices cached text, so names a `#run` declares resolve.
 
 | Cost / benefit | Number |
@@ -82,6 +96,8 @@ pays, ~0.5 s. The self-hosted compiler's C grew by 86 lines (29,697 to 29,783) a
 | Programs without `#run` | +0 s |
 | Small generator | 40 ms cold, 8-12 ms on a cache hit |
 | The TLA+ compiler as a `#run` | 0.4-0.7 s cold, 0.14-0.24 s hit; a whole checker build 2.8-15 s (gcc dominates) |
+| A 1M-entry u32 table, baked vs printed as literals | 0.30 s vs 2.78 s to C; gcc 1.6 s vs not done in 10 CPU minutes |
+| A 10K-entry struct table, baked vs literals | gcc 0.5 s vs 118 s |
 
 ## 3. Sorting and other stdlib wins
 
@@ -98,7 +114,21 @@ win:
 | `valid_utf8` (new), `load_le64/32`, `mul_hi/mul_wide` (upstream PR 437's API) | ASCII path 1.7x; the others are primitives | yes |
 | dictionary lookup with a caller's hash and equality | lets interning tables use the stdlib, speed unchanged | yes |
 | `rand_int` by Lemire | 0.7-0.9x of `%` on this CPU (fast divider) | no |
-| dictionary tags in their own array, a zero-cost `set` | misses 2.7x | blocked: a struct may own one growable array, and a zero-size field is not allowed; both are language changes |
+| dictionary on a columns struct (tags apart from key-value slots) | misses 1.7-1.9x at 1M, 1.6x at 100K (strings 2.2x), inserts 1.1-1.2x, hits unchanged | yes |
+| `set` as `dictionary<K, empty>` with zero-size fields | 12 B per u64 slot (16 B before) | yes |
+| `ordered_dictionary` (dense, insertion order) | iteration 4-10x faster, insert at 1M 120 → 81 ns, memory -25-35%; random hits 1.3-1.4x slower | yes, a separate type |
+| `string_dictionary` (keys in a byte arena it owns) | the caller's text need not outlive it; used for the regex DFA's state keys | yes, a separate type |
+
+**Columns structs** carry the dictionary result. A struct may still own one growable value; a
+`columns struct` stores each top-level field as its own column inside that one region, with one
+length and one bounds check for all columns (design and the SmallMap/SmallSet comparison with
+.NET's ImTools: [multi_column.md](multi_column.md); layouts measured and dropped:
+[dictionary_layouts.md](dictionary_layouts.md)):
+
+```goose
+columns struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }
+var slots: dictionary_slot<K, V>[>..<];   // slots.tag is a u32[:]; the probe reads only tags
+```
 
 ## 4. SIMD and data parallelism
 
@@ -122,7 +152,7 @@ win:
 | mandelbrot | 3.9x |
 | saxpy, stencil | 2.0-2.2x (memory-bound, flat from 4 threads) |
 
-## 5. TLA+ compiled to Goose: the 7 the models
+## 5. TLA+ compiled to Goose: seven platform models
 
 `tla2goose` runs the TLA+ interpreter on partial knowledge. Constants fold, small constant sets
 unroll, and each action becomes Goose guards with the successor written inside them. There are
@@ -142,11 +172,13 @@ It runs as a `#run`, so one `goose build` turns the `.tla` file into a checker.
 
 - **Correctness.** TLC's counts on all 7 models with both tiers. All 59 of the repo's seeded
   faults agree with TLC on the broken rule, interpreted and compiled.
-- **Liveness.** `□P ⇒ ◇□Q` under weak fairness. The checker stores the graph during the
-  search and runs Tarjan's SCC with the fairness test, printing the lasso in TLC's format.
-  a liveness outbox model and its two faults now check. Strong fairness and other shapes are refused by
-  name.
-- **Inductive invariants.** an outbox model's actions are written as contracts, and Z3 proves at
+- **Liveness.** `□P ⇒ ◇□Q`, `P ~> Q`, `◇P` and `◇□[¬A]_v`, under weak and strong fairness. The
+  checker stores the graph during the search and runs Tarjan's SCC with the fairness test,
+  printing the lasso in TLC's format; 40 of 40 on the liveness configs and their faults.
+- **Coverage.** `SYMMETRY`, constants from `INSTANCE ... WITH`, `LET` with parameters and a
+  predicate `Init` were added after a scan of all 88 configs of the TLA+ repo; the checker also
+  found a name defined twice in one module's `EXTENDS` chain, which SANY only warns about.
+- **Inductive invariants.** An outbox model's actions are written as contracts, and Z3 proves at
   compile time that each keeps the invariant (section 1).
 
 ## 6. Upstream
@@ -183,7 +215,14 @@ fork's aborts and #line already do).
 | research_liveness.md (private repo) | One model has liveness (an outbox model); all 17 liveness cfgs are `~>`, `◇`, `□⇒◇□` under fairness: no tableau needed | edges stored during the parallel BFS, one SCC pass per property with the fairness test; 27 liveness-only faults as the oracle |
 | research_tla_z3.md (private repo) | A proved inductive invariant replaces the safety part of BFS; a smaller model's is already checked with TLC | an outbox model actions as contracts (kept with the private TLA+ checker) |
 | [research_contracts_roadmap.md](research_contracts_roadmap.md) | Non-inlined calls forget everything, although BCE computes effect summaries | per-rule counters (`--stats=json`), then modular calls with `old()`, then a differential config matrix with a generator |
-| [research_linear_capability_types.md](research_linear_capability_types.md) | Upstream's unmerged `rfc-ownership` branch already builds `own`/`take`/`release` (~1,850 lines) | merge it into a fork branch, add the field-write rule, then capabilities for `#run` file reads |
+| [research_linear_capability_types.md](research_linear_capability_types.md) | Upstream's unmerged `rfc-ownership` branch already builds `own`/`take`/`release` (~1,850 lines) | merged, with sealed fields; capabilities for `#run` file reads next |
+| [research_vx.md](research_vx.md) | Vx breaks each assertion separately, by hand; the fork automates it | per-clause mutant reporting (done) |
+| [research_roc_0_1.md](research_roc_0_1.md) | Roc's one fact, checked purity, does three jobs the fork does with three mechanisms | `pure fn`, property tests from contracts measured against Z3 (in progress) |
+| [research_dictionary.md](research_dictionary.md), [research_lemire.md](research_lemire.md) | the free wins are primitives (wide loads, wide multiplies) and layout, not ported libraries | done, see section 3 |
+| [research_net_tina.md](research_net_tina.md) | blocking `tcp` is enough for a first slice; queues addressed by worker are the real gap | the E1 fan-out experiment and addressed queues, modeled in TLA+ first (in progress) |
+| [research_data_first_stack.md](research_data_first_stack.md), [research_data_ideas.md](research_data_ideas.md) | one schema compiled end to end by `#run`; change as data; without a GC data stays at the edges | only the DUST format, as a test of typed zero-cost decoding (in progress) |
+| [research_tla_for_goose.md](research_tla_for_goose.md) | model designs before code and programs, not the existing runtime; two races found by reading | the races fixed; the addressed-queue model (in progress) |
+| [../plans_for_thought.md](../plans_for_thought.md) | directions not yet scheduled, each with what would decide it | |
 
 ## 8. The test suite
 
@@ -195,3 +234,15 @@ environment:
   compiles from memory, so it now gets that file's directory as an include path.
 - The runtime I/O test checked file modes on a WSL Windows drive, which keeps no modes. It now
   skips that check where the filesystem cannot keep them.
+- The concurrent package-fetch test ran its git repositories on that drive, 30x slower than
+  local storage (303 s vs 10 s); it now uses local temp storage (4.8 s).
+
+Upstream's GitHub Actions run on the fork's overview PR: Linux, macOS, Windows, ASan + UBSan and
+the tree-sitter grammar. The fork had only been tested on Linux; the five failures were real:
+- Windows: JIT cleanup freed an `_aligned_malloc` block with `free` (heap corruption in every
+  JIT run), and the ownership state made the Debug compiler's stack too small for a 2000-call
+  chain (the compile thread now gets 128 MB in Debug).
+- ASan: a `par for` chunk's abort message was copied and the original never freed.
+- macOS: the VS Code grammar test lacked `take` and `replace`.
+- Ubuntu: two stdlib files were not formatted.
+- Tree-sitter: the grammar did not know contracts, `par for`, `#run` or `#import`.

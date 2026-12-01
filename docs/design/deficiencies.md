@@ -1,4 +1,4 @@
-# Known deficiencies of the fork, 2026-11-30
+# Known deficiencies of the fork, 2026-12-01
 
 What is missing, wrong or weak in what was built, from the problems met while building it. Each
 line says where it showed up. Ordered by area; within an area, the most limiting first.
@@ -95,12 +95,15 @@ line says where it showed up. Ordered by area; within an area, the most limiting
 
 ## Stdlib and runtime
 
-1. **The dictionary leaves 2.7x on misses.** Its tags should sit in their own array, but a
-   struct may own only one growable array, so that needs a language change.
-2. **No zero-cost `set`.** A zero-size field is not allowed (spec §3.3), so a set costs 16
-   bytes a slot.
-3. **Dictionary iteration is slow:** 16 ns per entry against 2.3 ns for a dense map. There is
-   no insertion-ordered dictionary.
+1. Fixed: the dictionary keeps its tags apart from its slots in a `columns struct` (misses
+   1.6-1.9x faster, hits unchanged), and zero-size fields make `set` (`dictionary<K, empty>`)
+   12 B a slot for u64 keys (multi_column.md).
+2. **Columns structs are partial:** no inline head `R[..k]`, no `&xs[i]` or slices of rows, no
+   wasm form (it needs a packed, moving fallback), and the tree-sitter parser does not know
+   them yet.
+3. Fixed: `ordered_dictionary` (insertion order, iteration 4-10x faster) and `string_dictionary`
+   (owns its keys in a byte arena). Both are root structs, so not fields or results; no
+   `remove_hashed`, no arena compaction.
 4. **No dedicated hash for small keys.** The string hash is close to wyhash.
 5. **SIMD-style code written in Goose needs primitives that don't exist yet:**
    - a 64-byte bitmask API walked with count-trailing-zeros (simdjson's stage 1)
@@ -108,24 +111,32 @@ line says where it showed up. Ordered by area; within an area, the most limiting
 6. **No JSON fast path, no URL or CSV parsers, no SIMD UTF-8 transcoding** (research_lemire.md).
 7. **`stable_sort` allocates n elements.** The fixed 16 KB stack buffer variant was only 1.3x,
    so it was dropped.
-8. **Untried ideas:**
-   - the cost of local functions (research_roc.md): read-only captures by value, `restrict` on
-     mutable ones, sharing copies of identical blocks
-   - Roc's `?`, `expect` and checked `pure fn`
+8. **Local functions that stay calls** pass every capture as a non-restrict pointer
+   (research_roc.md): read-only captures by value and shared copies of identical blocks are
+   not done.
+9. **Queues are one per type per process:** two clients doing `qput(Req)` then `qget<Reply>()`
+   can receive each other's replies, and no worker can be addressed or woken from a socket wait.
+   Worker-addressed queues are being designed (research_net_tina.md), with a TLA+ model first.
+10. **Two races found by reading the code** (research_tla_for_goose.md), being fixed: the comptime
+    cache writes an entry in place (a torn entry can pass as a hit), and a package fetch without
+    `--update` reads a directory another process may be updating.
+11. In progress on branches: checked `pure fn`, property tests generated from contracts, `?` and
+    `??` (`pure`); derived `hash`, `--audit`, declared `#run` file inputs, derived json
+    (`rocwins`); the DUST format with typed decoding (`dust`); the `tcp` package and the E1
+    network experiment (`net`).
 
 ## The TLA+ checker (kept in a private repo)
 
 1. Fixed: the packed queue's 12-worker slowdown; workers unpack their own rows now (3.25 s, 435 MB).
 2. **Tier 2 is no faster than tier 1** on a smaller model, and on 12 workers for the largest model.
-3. **Liveness covers one shape:**
-   - `□P ⇒ ◇□Q` with weak fairness only; strong fairness and other shapes are refused
-   - it runs on one thread
-   - the graph costs memory per edge
-   - it doesn't check that the fairness action is part of `Next`
-   - the 16 non-the liveness configs (other company models) all stop in the front end first: the `×`
-     character (a vocabulary module), `CONSTANTS` in a cfg, and `~>` are not read; their
-     properties are `~>` and `◇P`, shapes the liveness engine does not take yet
-4. **Unsupported TLA+:** `LET` in actions is one example found; the full list is in the README.
+3. **Liveness:** `□P ⇒ ◇□Q`, `P ~> Q`, `◇P` and `◇□[¬A]_v` under weak and strong fairness, but
+   on one thread only, with memory per graph edge, and without checking that a fairness action
+   is part of `Next`; symmetry with liveness is refused (as it is unsound in TLC).
+4. **Coverage of the repo's configs:** of 88, the first scan ran 50 and refused 34; since then
+   `SYMMETRY` (19 of 22 agree with TLC, 3 being rechecked), constants from `INSTANCE ... WITH`,
+   `LET` with parameters and a predicate `Init` were added. Still open: one config whose
+   `EXTENDS` chain defines a name twice (a spec bug, fixed separately in the TLA+ repo), and a
+   fresh scan.
 5. **No proof cross-features.** The checker does not use inductive invariants proved by Z3 to
    skip BFS, and the generated code carries no contracts.
 6. Fixed: the checkers use `#import`, an emitted `main` and `comptime.fail` (`Spec.tla:5: error: ...`).
@@ -136,14 +147,17 @@ line says where it showed up. Ordered by area; within an area, the most limiting
 
 ## Process and infrastructure
 
-1. **WSL crashed once under load 15-20.** A writer killed other runs by process-name pattern.
-   Suites run detached now, but a WSL crash still kills everything.
-2. **Timings are noisy (±30-50%)** because the laptop is shared. There is no quiet benchmark
-   machine and no CI for the fork.
-3. **Only one review pass.** Nothing has had the three review rounds (review-comments plus
+1. **One machine for everything.** Eight parallel compiler builds and suites hung WSL for two
+   hours and filled the disk; since then one heavy job runs at a time (`~/heavy.sh`, a flock)
+   with one session kept attached, so work lands in sequence, about 10 minutes per job.
+2. **Timings are noisy (±30-50%)** on a shared laptop; quiet-run numbers are marked as such.
+3. **CI exists but is not green yet:** the draft overview PR (github mvolkau-red/goose #1) runs
+   upstream's GitHub Actions on Linux, macOS, Windows, ASan and tree-sitter; the fixes for all
+   five are merged here and wait for the next push to be confirmed.
+4. **Only one review pass.** The work has not had the three review rounds (review-comments plus
    ponytails) the owner asks for.
-4. **Only local.** Nothing is pushed: the fork's branches exist only on this disk.
-5. **Upstream is not tracked yet:** PR 455 (`goose test`) and PR 437 (`mul_wide`) to take when
-   they merge; the watcher runs only while this session is open.
+5. **Upstream PRs to take when they merge:** 455 (`goose test`), 437 (`mul_wide`, already the
+   same API), 459 (backtraces under `goose run -g`). The watcher runs only while a session is
+   open.
 6. **Some research was not verified.** Several research notes cite sources marked [memory] that
    were not fetched.

@@ -44,23 +44,40 @@ is measured with `bench/compile_cost.py`.
   `load_le64/32`, `mul_hi/mul_wide`, dictionary lookups with a caller's hash and equality,
   `rand_range` overflow check.
 
+**Columns structs and zero-size fields**
+- `columns struct R { ... }` stores each top-level field as its own column in one growable
+  region, with one length and one bounds check; rows iterate by value, row literals, `copy`,
+  per-column `trim_memory`.
+- An empty struct takes 0 bytes as a field: `set` is `dictionary<K, empty>`, 12 B per u64 slot.
+- The dictionary keeps its tags apart from its key-value slots: misses 1.7-1.9x faster at 1M.
+- `ordered_dictionary` (insertion order, iteration 4-10x faster) and `string_dictionary` (owns
+  its keys in a byte arena).
+
+**More from the prover**
+- Modular calls: the callee's `requires` checked and `ensures` assumed at a call, only its
+  effects forgotten; `old(e)`; overflow freedom as a proof goal; statement-deletion mutants.
+
 **Fixes and tools**
 - `goose format` on the compiler stack, JIT headers beside `-o`, the runtime I/O test on drives
-  without file modes.
+  without file modes, the package-fetch test on local storage.
+- Cross-platform: Windows JIT cleanup (aligned free) and Debug compiler stack, an ASan leak in
+  `par for`, the tree-sitter and VS Code grammars for the fork's syntax.
 - `bench/compile_cost.py` (compile-time cost per feature), `scripts/upstream_watch.py` (what
   upstream changed since the last check).
 
 ## In progress (branches merged into `fork` when their suites pass)
 
-- **Columns structs** (`dod`): `columns struct R { ... }` stores each field as its own column in
-  one growable region; zero-size fields. The dictionary keeps its tags apart from its slots
-  (misses 2-3x faster) and `set` is `dictionary<K, empty>`.
-- **Prover** (`modular`): modular calls (callee's `requires` checked, `ensures` assumed, only its
-  effects forgotten), `old(e)`, overflow freedom as a proof goal, statement-deletion mutants.
-- **More dictionaries** (`dicts`): `ordered_dictionary` (insertion order, fast iteration) and
-  `string_dictionary` (owns its keys in a byte arena).
+- **`pure`:** checked `pure fn`, property tests generated from contracts (measured against Z3 on
+  the same mutants), `?` and `??`.
+- **`rocwins`:** derived `hash`, `--audit` of trusted and extern code, declared `#run` file inputs,
+  derived `json::read<T>`/`write<T>`.
+- **`dust`:** the DUST data format with typed, zero-cost decoding.
+- **`net`:** upstream's `tcp` package, a fan-out experiment, queues addressed by worker (modeled in
+  TLA+ first).
+- **`races`:** the comptime cache's in-place write and an unlocked package read.
 
 ## Next
 
 `par for` chunk contracts and captures by value, reductions, Z3 for array contents, capabilities
-for `#run` file reads, run-time kill matrix and fire counters; see deficiencies.md.
+for `#run` file reads, run-time kill matrix and fire counters; see
+[deficiencies.md](design/deficiencies.md) and [plans_for_thought.md](plans_for_thought.md).
