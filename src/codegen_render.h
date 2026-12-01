@@ -227,7 +227,7 @@ inline void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, Call 
                 PushSc(SC_PLAIN);
                 auto vt = VariantType(t, (int)vi);
                 Loc pl;
-                if (!EmptyLayout(ei->en->variants[vi].fields)) {
+                if (!VariantEmpty(ei, vi)) {
                     if (lv.val) {
                         pl = lv;
                         pl.t = vt;

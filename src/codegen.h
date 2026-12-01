@@ -492,6 +492,17 @@ struct CodeGen {
     const Layout &StructLayout(StructInst *si);
     const Layout &VariantLayout(EnumInst *ei, int vi);
     int64_t FixedSize(TypeExpr *t);
+    // A struct with no bytes of its own (spec §3.4): C gives the value one
+    // byte (FixedSize), but as a field it takes none and has no C member.
+    bool ZeroField(TypeExpr *t);
+    // A variant with no bytes of its own: no fields, or only zero-size ones.
+    bool VariantEmpty(EnumInst *ei, int vi);
+    int64_t FieldSize(TypeExpr *t) { return ZeroField(t) ? 0 : FixedSize(t); }
+    // Field i of the C struct at `obj`; a zero-size field has no member, so
+    // reads and stores through it go to its type's shared dummy, which no
+    // value of that type can tell from its own.
+    string FieldC(const string &obj, const vector<Field> &fields,
+                     const vector<TypeExpr *> &ftypes, size_t i);
 
     // ------------------------------------------------------------------
     // Naming: one global identifier space for types, functions, globals, and
@@ -533,6 +544,7 @@ struct CodeGen {
     set<EnumInst *> tagenums;
     unordered_map<EnumInst *, string> tagprefix;
     unordered_set<string> tagbases;   // The prefixes taken.
+    unordered_set<string> zerovars;   // The zero-size field dummies declared (FieldPath).
 
     void EnsureTagEnum(EnumInst *ei);
     string TagConst(EnumInst *ei, int vi);

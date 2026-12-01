@@ -879,11 +879,12 @@ inline void CodeGen::FoBytes(TypeExpr *t, const string &obj, const string &p, bo
             continue;
         }
         auto ft = si->ftypes[i];
-        auto flv = cat(obj, ".", Sanitize(fields[i].name));
+        auto flv = FieldC(obj, fields, si->ftypes, i);
         if (IsResz(ft)) {
             if (IsFrameObj(ft)) FoBytes(ft, flv, at, tobytes);
             return;
         }
+        if (ZeroField(ft)) continue;
         if (tobytes) L("*(", CT(ft), " *)", at, " = ", flv, ";");
         else L(flv, " = *(", CT(ft), " *)", at, ";");
         off += FixedSize(ft);
@@ -1052,6 +1053,10 @@ inline void CodeGen::FixedLitAtStk(Node *n, const string &stk) {
     // `fieldoff` is the field's byte offset within the value, which is
     // what a `self` initializer stores the negation of.
     auto EmitF = [&](Node *init, TypeExpr *ft, int64_t fieldoff = 0) {
+        if (init && ZeroField(ft)) {   // No bytes: only what evaluating it does.
+            L("(void)", GenX(init), ";");
+            return;
+        }
         if (!init) {   // Omitted optional: null.
             Gap(FixedSize(ft));
             return;
@@ -1111,7 +1116,7 @@ inline void CodeGen::FixedLitAtStk(Node *n, const string &stk) {
             Gap(lo.offs[i] - cur);
             cur = lo.offs[i];
             EmitF(sl->InitFor((int)i), ftypes[i], base + lo.offs[i]);
-            cur += FixedSize(ftypes[i]);
+            cur += FieldSize(ftypes[i]);
         }
         Gap(total - cur);
     };
@@ -1210,7 +1215,7 @@ inline void CodeGen::StructLitAt(StructLit *sl, const string &base, bool inroot)
             if (fields[i].ispad) continue;
             auto init = sl->InitFor((int)i);
             auto ft = ftypes[i];
-            auto path = cat(b, ".", Sanitize(fields[i].name));
+            auto path = FieldC(b, fields, ftypes, i);
             if (!init) {   // Omitted optional: null.
                 assert(ft->kind == TY_REF);
                 L("GS_MEMZERO(&", path, ", sizeof(", path, "));");
@@ -1250,7 +1255,7 @@ inline void CodeGen::StructLitAt(StructLit *sl, const string &base, bool inroot)
     auto ei = EIOf(et);
     auto vi = ei->en->VariantIndex(sl->variant);
     L(base, ".tag = ", TagConst(ei, vi), ";");
-    if (!EmptyLayout(ei->en->variants[vi].fields))
+    if (!VariantEmpty(ei, vi))
         fieldset(cat(base, ".u.v_", Sanitize(ei->en->variants[vi].name)),
                  ei->en->variants[vi].fields, ei->vftypes[vi], VariantLayout(ei, vi),
                  TagSize(ei->en));
@@ -1376,7 +1381,7 @@ inline void CodeGen::GenFrameObjLit(StructLit *sl, StructInst *si, const string 
         if (fields[i].ispad) continue;
         auto init = sl->InitFor((int)i);
         auto ft = si->ftypes[i];
-        auto flv = cat(obj, ".", Sanitize(fields[i].name));
+        auto flv = FieldC(obj, fields, si->ftypes, i);
         if (IsResz(ft)) {
             assert(init);
             if (IsFrameObj(ft)) {

@@ -986,7 +986,7 @@ inline vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *alldst
             } else {
                 for (size_t vi = 0; vi < snap.size(); vi++) {
                     if (c->dispatch[vi]->argtypes[pos]->kind == TY_REF ||
-                        EmptyLayout(ei->en->variants[vi].fields))
+                        VariantEmpty(ei, vi))
                         continue;
                     auto vt = VariantType(enumtype, (int)vi);
                     snap[vi] = T();
@@ -1075,7 +1075,7 @@ inline vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *alldst
             // The whole by-value enum was already copied before later
             // arguments ran. Its payload is the callee's private value.
             varg = payload;
-        } else if (EmptyLayout(ei->en->variants[vi].fields)) {
+        } else if (VariantEmpty(ei, vi)) {
             auto tv = T();
             FixedLocal(vt, tv, "{0}");
             varg = tv;

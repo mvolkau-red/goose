@@ -672,7 +672,7 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
                 cg.L("int64_t ", sz, " = ", cg.SizeX(vt, payload), ";");
                 cg.L("GS_MEMCPY(", cg.Top(stk), ", ", payload, ", (size_t)", sz, ");");
                 cg.Bump(stk, sz);
-            } else if (EmptyLayout(variant->fields)) {
+            } else if (cg.VariantEmpty(ei, vi)) {
                 cg.FixedLocal(vt, bn, "{0}");
             } else if (!payload.empty()) {
                 cg.FixedLocal(vt, bn, cat("*(", cg.CT(vt), " *)(", payload, ")"), true);

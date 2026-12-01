@@ -497,6 +497,14 @@ references cannot be copied (§3.9). Empty slices, including defaults, are valid
   no empty arrays or structs, so the C backend gives each zero-size value an
   element slot or a byte (Appendix C.2). Inside another value, that slot or
   byte would take bytes that the value's layout does not count.
+* **empty structs**, `struct E {}` or a struct whose fields are all empty
+  structs, have no bytes of their own either, but may be a struct field, a
+  variant's payload field or a column (§3.4). There the field takes 0 bytes: a
+  load yields the value, a store through the field or a reference to it
+  changes nothing, and `to_bytes` and `==` skip it, so a `dictionary<u64, E>`
+  slot is its key's 8 bytes. As a value of its own or an array element, an
+  empty struct is the one byte C gives it. A variant all of whose fields are
+  empty structs is a variant with no fields.
 
 An ordinary struct owns at most one resizable, on its tail. A **root struct**
 groups multiple independent components:
@@ -5285,8 +5293,9 @@ scope entry. No other runtime state exists.
 * Ordinary fixed structs/arrays: packed concatenation in declaration order. A
   zero-length array (`T[0]`, or `T[..0]` after its length field) has one
   element slot holding no element, since C has no empty arrays (§3.4). A
-  struct with no bytes of its own (no fields, and no `pad n`) takes up one
-  byte, since C has no empty structs. A variant type with no bytes of its
+  struct with no bytes of its own (no fields, and no `pad n`, or only such
+  fields) takes up one byte as a value of its own, since C has no empty
+  structs, and none as a field, which has no C member (§3.4). A variant type with no bytes of its
   own takes that byte only as a value of its own, and takes no byte behind
   its ADT's tag (§3.4).
 * `T[]` family: length field (of the declared storage type) then elements.

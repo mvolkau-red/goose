@@ -329,7 +329,7 @@ inline string CodeGen::FieldPtr(const string &base, const vector<Field> &fields,
     for (auto i = 0; i < fieldidx; i++) {
         auto &f = fields[i];
         if (f.ispad) { off += f.padsize > 0 ? f.padsize : 0; continue; }
-        if (IsFix(ftypes[i])) { off += FixedSize(ftypes[i]); continue; }
+        if (IsFix(ftypes[i])) { off += FieldSize(ftypes[i]); continue; }
         if (cur.empty()) {
             cur = T();
             L("uint8_t *", cur, " = ", base, " + ", off, ";");
@@ -960,7 +960,7 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
         if (lv.val) {
             Loc r = lv;
             r.t = ft;
-            r.s = cat(lv.s, ".", Sanitize(si->st->fields[fieldidx].name));
+            r.s = FieldC(lv.s, si->st->fields, si->ftypes, (size_t)fieldidx);
             r.viaref = lv.viaref || ft->kind == TY_REF;
             r.hbase.clear();
             r.hlen.clear();
@@ -988,7 +988,7 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
     if (lv.val) {
         Loc r = lv;
         r.t = ft;
-        r.s = cat(lv.s, ".", Sanitize(ei->en->variants[vi].fields[fieldidx].name));
+        r.s = FieldC(lv.s, ei->en->variants[vi].fields, ei->vftypes[vi], (size_t)fieldidx);
         r.viaref = lv.viaref || ft->kind == TY_REF;
         return r;
     }
@@ -1081,7 +1081,7 @@ inline string CodeGen::AdaptToFixed(Loc lv, TypeExpr *et, Line ln) {
         auto tv = T();
         FixedLocal(et, tv, HasUninitSlots(et) ? "{0}" : "");
         L(tv, ".tag = ", TagConst(ei, vi), ";");
-        if (!EmptyLayout(ei->en->variants[vi].fields))
+        if (!VariantEmpty(ei, vi))
             L(tv, ".u.v_", Sanitize(ei->en->variants[vi].name), " = ", lv.s, ";");
         return tv;
     }
