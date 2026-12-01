@@ -220,8 +220,22 @@ place by what a build step cannot do:
   inlined specializations, src/z3prove.h, no tier 0 yet), with integers as bitvectors, lengths,
   push/pop/resize effects, value-ifs, for ranges and while conditions; C4's `invariant` on
   `for`/`while`/`loop`, proved on entry and kept by one havocked pass; V1 above. Annotations are
-  checked at `-O1` only (`--contracts-test`), as the bce ones are, because inlining changes what is
-  provable per copy. rlimit 2,000,000 per query (200,000 left an easy invariant unknown).
+  checked at `-O1` and `-O0` (`--contracts-test`). rlimit 2,000,000 per query (200,000 left an easy
+  invariant unknown).
+- **Built: modular calls** (R2 of [research_contracts_roadmap.md](research_contracts_roadmap.md)). At a
+  call that stays a call, to a function that has clauses, the prover judges the callee's `requires` in
+  the caller (counted in `--stats` as `calls:`; `--contracts-report` says "at the call on line N"),
+  assumes its `ensures` with `result` bound to the call's value, and forgets only what the callee may
+  write: the globals and the by-reference arguments of its BCE effect summary (all of it for an opaque
+  summary). A callee with no clauses is the worst case, as before. The clauses are read as formulas
+  before the optimizer runs (`Snapshot`), over placeholder constants for the entry and the return
+  state, and substituted per call. A callee's own entry check is dropped when every one of its call
+  sites proves the clause (`bce.nsites` is the site count; a function reached any other way, such as
+  an export or a thread entry, keeps it). Assuming `ensures` at a recursive call is sound for partial
+  correctness, which is what dropping a check needs: a run that does not return reaches no later
+  check. A parameter the body writes is not the argument at return, so a clause naming it gets an
+  unknown there. At `-O0` the proved set now equals the `-O1` one on the fixtures
+  (`test/optimizer/contracts_z3.goose`: 13 of 18 proved at -O0 where 10 were, and the five kept clauses are the same at both levels).
 - **Prover for the other checks.** Bounds and overflow checks that BCE keeps are what stop a loop
   from vectorizing ([research_simd_parallel.md](research_simd_parallel.md)). The same prover, fed
   the `requires`/`invariant` facts, can judge them: contracts then pay for themselves in speed,

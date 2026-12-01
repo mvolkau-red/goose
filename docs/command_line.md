@@ -209,7 +209,7 @@ These options have the same meaning for `goose run`, `goose build`,
 | `--no-bce` | Keep every bounds check. The program's `checkfree` functions are then not verified, and the compiler warns about that. |
 | `--no-z3` | Keep every `requires`, `ensures` and `invariant` check as a run-time check: do not try to prove them with Z3. A compiler built without Z3 always does this. |
 | `--contracts-report` | Print each contract check: proved, or kept with the reason and, where Z3 found one, values that break it. |
-| `--contracts-test` | Verify the `// contract:proved` and `// contract:kept` annotations on clause lines, as the test suite does at `-O1`; a mismatch fails the compile. |
+| `--contracts-test` | Verify the `// contract:proved` and `// contract:kept` annotations on clause lines, as the test suite does at `-O1` and `-O0`; a mismatch fails the compile. |
 | `--contracts-mutate` | For each function with `requires` or `ensures`, flip each operator (`<` and `<=`, `==` and `!=`, `+` and `-`, `&&` and `||`) and move each integer literal by one, then prove the clauses again. A mutant is killed when a check that held now fails; the report lists survivors, which mean a clause too weak to pin the body (or a change that changes nothing). Best at `-O0`, where each function is proved by itself. |
 | `--z3-bounds` | Try Z3 on every bounds check that bounds-check elimination kept, in every function. By default only functions with `requires`, `ensures` or `invariant` clauses are tried, since those clauses are the facts such proofs need; elsewhere the yield is small for the compile time (on the TLA+ checker: 11 of 153 checks for about 9x the front-end time). |
 | `--specs` | Print every specialization of each function, after optimization, as source. |

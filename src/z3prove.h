@@ -16,8 +16,17 @@
 //  - `.len` of a variable is an unknown in 0..2^48 (BCE's axiom), forgotten at any call;
 //  - whatever is not modeled (fields, elements, floats, calls' results) is a fresh unknown;
 //  - an `if` forks and merges; a loop's body runs once on a state where everything it
-//    writes is unknown, and that is forgotten again after it; a call forgets globals;
+//    writes is unknown, and that is forgotten again after it; a call that is not inlined and
+//    whose callee has clauses is modular (below), any other call forgets globals;
 //  - a check is assumed to hold after it (the program aborts otherwise).
+// Modular calls (docs/design/research_contracts_roadmap.md, R2): at a call that stayed a call,
+// the callee's `requires` is judged in the caller (counted, and when every call of the callee
+// proves it the callee's own check is dropped), its `ensures` is assumed with `result` bound
+// to the call's value, and only what the callee may write (BCE's effect summaries) is
+// forgotten. The clauses are read as formulas before the optimizer runs (Snapshot), when each
+// is still the clause as written. Assuming `ensures` at a recursive call is sound for partial
+// correctness, which is all that dropping a check needs: a run that never returns reaches no
+// later check.
 // Z3 runs with a resource limit (rlimit), not a timeout: the same input gives the same
 // answer on every machine, and an exhausted limit is "unknown", which keeps the check.
 
@@ -33,6 +42,8 @@ struct ContractProver {
     bool report;
     FILE *out;
     int total = 0, proven = 0, refuted = 0, unknown = 0, vacuous = 0;
+    BCE *bce = nullptr;   // effect summaries and call-site counts, set before Run
+    int sitetotal = 0, siteproven = 0;   // requires judged at calls that are not inlined
     // Per clause line: copies proved for any values, copies proved unreachable, copies proved
     // where reachable. One unreachable copy is a branch folding made dead, not a weak clause.
     map<pair<int, int>, array<int, 3>> vacuity;
@@ -77,6 +88,7 @@ struct ContractProver {
         dry = &refuted;
         st = State {};
         steps = 0;
+        inl = 0;
         try { Exec(body); } catch (OutOfBudget &) {}
         dry = nullptr;
         return refuted;
@@ -153,6 +165,7 @@ struct ContractProver {
                     fprintf(out, "mutant %s:%d: %s %s%s\n", file, l.line, what.c_str(),
                             killed ? "killed" : "survived", lines.c_str());
                 }
+            
             }
         }
         for (auto &[where, n] : breaks)
@@ -165,17 +178,374 @@ struct ContractProver {
     map<pair<int, int>, int> breaks;
     int Unbroken() const { auto n = 0; for (auto &b : breaks) n += b.second == 0; return n; }
 
+    // ---- modular calls
+
+    using CK = tuple<int, int, int>;   // a clause's place: file, line, column
+    static CK KeyOf(IfExpr *i) { auto &l = i->Origin()->line; return { l.fileidx, l.line, l.col }; }
+
+    // A function's clauses as formulas over placeholder constants: S1 for the state at entry
+    // (parameters, globals, array lengths; every `old` snapshot is already a formula over
+    // those), S2 for the state at return. A call substitutes the placeholders.
+    struct Contract {
+        struct Req { CK key; Z3_ast f; };
+        struct Ens { Z3_ast f; VarDef *rv; };   // rv: the `result` variable of the return it was read at
+        vector<Req> req;
+        vector<Ens> ens;
+        map<VarDef *, Z3_ast> v1, v2, l1, l2;   // value / length placeholders, at entry / at return
+        vector<Z3_ast> c1, c2;                  // every constant either evaluation made
+        set<VarDef *> olds;                     // the `old` snapshot variables (their v1 is a formula)
+        set<VarDef *> unstable;                 // parameters the body may write
+        int selfcalls = 0;                      // calls to itself before the optimizer (a tail-call loop has fewer)
+    };
+    map<FnSpec *, Contract> contracts;
+    vector<Z3_ast> *freshlog = nullptr;   // while reading clauses: where the constants made go
+    bool snapping = false;
+
+    static bool HasClauses(FnSpec *sp) {
+        return sp->body && sp->sf && !sp->isfunval && !sp->lexparent &&
+               (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty());
+    }
+    static bool AnyClauses(Ast &ast) {
+        for (auto sp : ast.fnspecs) if (HasClauses(sp)) return true;
+        return false;
+    }
+
+    // Reads the clauses of every function that has some, on the typechecked bodies before the
+    // optimizer rewrites them.
+    void Snapshot() {
+        for (auto sp : ast.fnspecs) {
+            if (!HasClauses(sp)) continue;
+            auto &k = contracts[sp];
+            set<IfExpr *> sink;   // index checks in a clause are read, not judged
+            dry = &sink;
+            snapping = true;
+            try {
+                ReadClauses(sp, k);
+            } catch (OutOfBudget &) {
+                contracts.erase(sp);
+            }
+            snapping = false;
+            dry = nullptr;
+            freshlog = nullptr;
+        }
+        st = State {};
+    }
+
+    // A clause names only the parameters, `result`, `old` snapshots and globals: any other
+    // name (a local the clause happened to see) leaves the clause unread.
+    static bool OnlyNames(Node *cond, const set<VarDef *> &ok) {
+        auto good = true;
+        function<void(Node *)> walk = [&](Node *x) {
+            if (!x || !good) return;
+            if (auto id = Is<Ident>(x); id && id->vdef && !id->vdef->isglobal && !ok.count(id->vdef)) good = false;
+            x->Children(walk);
+        };
+        walk(cond);
+        return good;
+    }
+
+    void ReadClauses(FnSpec *sp, Contract &k) {
+        set<VarDef *> names(sp->params.begin(), sp->params.end());
+        st = State {};
+        steps = 0;
+        freshlog = &k.c1;
+        for (auto s0 : sp->body->stmts) {
+            if (auto i = Is<IfExpr>(s0); i && i->contract == 1) {
+                if (OnlyNames(i->cond, names))
+                    if (auto f = E(i->cond); IsBool(f)) k.req.push_back({ KeyOf(i), f });
+                continue;
+            }
+            if (auto d = Is<VarDecl>(s0); d && d->defs.size() == 1 && d->inits.size() == 1 && d->defs[0] &&
+                                          d->defs[0]->name.substr(0, 5) == "__old") {
+                k.olds.insert(d->defs[0]);
+                names.insert(d->defs[0]);
+                if (auto v = E(d->inits[0])) st.vals[d->defs[0]] = v;
+                continue;
+            }
+            break;
+        }
+        k.v1 = st.vals;
+        k.l1 = st.lens;
+        st = State {};
+        for (auto o : k.olds) if (auto it = k.v1.find(o); it != k.v1.end()) st.vals[o] = it->second;
+        freshlog = &k.c2;
+        set<CK> seen;
+        auto nonvoid = !sp->rets.empty();
+        function<void(Node *)> ends = [&](Node *x) {
+            if (!x || Is<FnDecl>(x) || Is<FunVal>(x)) return;
+            if (auto b = Is<Block>(x)) {
+                VarDef *rv = nullptr;
+                if (nonvoid && !b->stmts.empty())
+                    if (auto d = Is<VarDecl>(b->stmts[0]); d && d->defs.size() == 1 && d->defs[0] && d->defs[0]->name == "result")
+                        rv = d->defs[0];
+                for (auto s0 : b->stmts) {
+                    auto i = Is<IfExpr>(s0);
+                    if (!i || i->contract != 2 || seen.count(KeyOf(i)) || (nonvoid && !rv)) continue;
+                    auto ok = names;
+                    if (rv) ok.insert(rv);
+                    if (!OnlyNames(i->cond, ok)) continue;
+                    if (auto f = E(i->cond); IsBool(f)) {
+                        k.ens.push_back({ f, rv });
+                        seen.insert(KeyOf(i));
+                    }
+                }
+            }
+            x->Children(ends);
+        };
+        ends(sp->body);
+        k.v2 = st.vals;
+        k.l2 = st.lens;
+        // What the body may write of its parameters: a clause sees the value at return, which
+        // is the argument only where the body leaves the parameter alone.
+        function<void(Node *)> writes = [&](Node *x) {
+            if (!x) return;
+            auto mark = [&](Node *place) { if (auto v = RootVar(place); v && v->isparam) k.unstable.insert(v); };
+            if (auto a = Is<Assign>(x)) mark(a->lval);
+            if (auto d = Is<IncDec>(x)) mark(d->lval);
+            if (auto u = Is<Unary>(x); u && u->op == T_BITAND) mark(u->child);
+            if (auto d = Is<VarDecl>(x); d && d->byref) for (auto init : d->inits) mark(init);
+            if (auto cl = Is<Call>(x)) {
+                if (cl->spec == sp) k.selfcalls++;
+                for (auto a : cl->ArgNodes()) if (Is<Ident>(StripRef(a))) mark(StripRef(a));
+            }
+            x->Children(writes);
+        };
+        writes(sp->body);
+    }
+
+    // Is the call modular: a direct call of a function with clauses, whose effects are known?
+    struct Site { Contract *k; const BCE::Effects *ef; vector<Node *> an; };
+    map<FnSpec *, bool> trusted;
+    bool Trusted(FnSpec *sp, Contract &k) {
+        auto it = trusted.find(sp);
+        if (it != trusted.end()) return it->second;
+        auto n = 0;
+        function<void(Node *)> walk = [&](Node *x) {
+            if (!x) return;
+            if (auto cl = Is<Call>(x); cl && cl->spec == sp) n++;
+            x->Children(walk);
+        };
+        walk(sp->body);
+        return trusted[sp] = n == k.selfcalls;   // fewer: the optimizer turned a tail call into a loop
+    }
+    bool SiteOf(Call *call, Site &s) {
+        auto sp = call->spec;
+        if (!bce || !sp || call->builtin >= 0 || !call->dispatch.empty() || !call->fvremap.empty() || call->trailing)
+            return false;
+        auto kit = contracts.find(sp);
+        auto eit = bce->effects.find(sp);
+        if (kit == contracts.end() || eit == bce->effects.end() || !Trusted(sp, kit->second)) return false;
+        s.k = &kit->second;
+        s.ef = &eit->second;
+        s.an = call->ValueArgNodes();
+        return s.an.size() == sp->params.size();
+    }
+
+    // Forget what the callee may write: the globals and outer variables of its summary, the
+    // arguments passed for the parameters it writes; everything for an opaque summary.
+    void ForgetByEffects(Site &s) {
+        auto &ef = *s.ef;
+        auto all = ef.opaque || ef.intopaque;
+        for (auto j : ef.params) all = all || j >= (int)s.an.size();
+        for (auto j : ef.intparams) all = all || j >= (int)s.an.size();
+        auto forget = [&](VarDef *v) { if (v) { v = Target(v); st.vals.erase(v); st.lens.erase(v); } };
+        if (all) {
+            ForgetEffects();
+            for (auto a : s.an) forget(RootVar(a));
+            return;
+        }
+        for (auto v : ef.vars) forget(v);
+        for (auto v : ef.intvars) forget(v);
+        for (auto j : ef.params) forget(RootVar(s.an[j]));
+        for (auto j : ef.intparams) forget(RootVar(s.an[j]));
+    }
+
+    static int ParamIndex(FnSpec *sp, VarDef *v) {
+        for (size_t j = 0; j < sp->params.size(); j++) if (sp->params[j] == v) return (int)j;
+        return -1;
+    }
+    Z3_ast FreshLike(Z3_ast ph) { return Z3_mk_fresh_const(c, "m", Z3_get_sort(c, ph)); }
+    Z3_ast FreshLen() {
+        auto l = Z3_mk_fresh_const(c, "len", Z3_mk_bv_sort(c, 64));
+        st.pc.push_back(Z3_mk_bvule(c, l, Z3_mk_int64(c, (int64_t)1 << 48, Z3_get_sort(c, l))));
+        return l;
+    }
+    Z3_ast ValOf(VarDef *v) {
+        auto it = st.vals.find(v);
+        if (it != st.vals.end()) return it->second;
+        auto f = Fresh(v->type, string(v->name).c_str());   // first read: any value
+        if (f) st.vals[v] = f;
+        return f;
+    }
+    bool SameSort(Z3_ast a, Z3_ast b) { return a && b && Z3_get_sort(c, a) == Z3_get_sort(c, b); }
+
+    // Requires judged at a call of a function with clauses (as a check in the caller), its
+    // ensures assumed.
+    Z3_ast lastlen = nullptr;   // the length the last modular call's result has, for `let a = f(..)`
+    Call *lastcall = nullptr;
+    map<pair<FnSpec *, CK>, set<Call *>> siteok;   // the calls that proved a callee's requires clause
+    set<pair<FnSpec *, CK>> sitebad;               // the clauses some call did not prove
+
+    Z3_ast ModularCall(Call *call, Site &s) {
+        auto sp = call->spec;
+        auto &k = *s.k;
+        auto &ef = *s.ef;
+        auto &an = s.an;
+        vector<Z3_ast> av;
+        vector<VarDef *> root;   // the variable an argument is, where it is one (`x`, `&x`)
+        for (auto a : an) {
+            av.push_back(E(a));
+            auto id = Is<Ident>(StripRef(a));
+            root.push_back(id && id->vdef ? Target(id->vdef) : nullptr);
+        }
+        vector<Z3_ast> from, to;
+        set<Z3_ast> mapped;
+        auto add = [&](Z3_ast ph, Z3_ast val) {
+            if (!mapped.insert(ph).second) return;
+            from.push_back(ph);
+            to.push_back(val ? val : FreshLike(ph));
+        };
+        auto subst = [&](Z3_ast f) { return Z3_substitute(c, f, (unsigned)from.size(), from.data(), to.data()); };
+        // At entry: the arguments, the globals as they are now.
+        vector<Z3_ast> entrylen(an.size(), nullptr);
+        for (auto &[v, ph] : k.v1) {
+            if (k.olds.count(v)) continue;
+            auto j = ParamIndex(sp, v);
+            add(ph, j >= 0 ? (SameSort(av[j], ph) ? av[j] : nullptr) : v->isglobal ? ValOf(v) : nullptr);
+        }
+        for (auto &[v, ph] : k.l1) {
+            auto j = ParamIndex(sp, v);
+            Z3_ast val = j >= 0 ? (root[j] ? LenOf(root[j]) : nullptr) : v->isglobal ? LenOf(Target(v)) : nullptr;
+            if (j >= 0) entrylen[j] = val;
+            add(ph, val ? val : FreshLen());
+        }
+        for (auto ph : k.c1) add(ph, nullptr);   // anything else a clause read is unknown
+        for (auto &r : k.req) {
+            auto f = subst(r.f);
+            if (!dry) JudgeSite(call, sp, r.key, f);
+            st.pc.push_back(f);   // the callee aborts otherwise
+        }
+        ForgetByEffects(s);
+        // At return: the callee's writes are fresh values the clauses constrain; what it leaves
+        // alone, and a parameter it may only write locally, is as at entry or unknown.
+        auto res = Fresh(call->exprtype, "call");
+        Z3_ast reslen = nullptr;
+        for (auto &e : k.ens) {
+            if (!e.rv) continue;
+            if (auto it = k.v2.find(e.rv); it != k.v2.end()) add(it->second, res);
+            if (auto it = k.l2.find(e.rv); it != k.l2.end()) { reslen = FreshLen(); add(it->second, reslen); }
+        }
+        set<VarDef *> written;   // the variables the callee writes, apart from through a parameter it is the argument of
+        for (auto v : ef.vars) written.insert(v);
+        for (auto v : ef.intvars) written.insert(v);
+        auto wrote = [&](int j) { return ef.params.count(j) || ef.intparams.count(j); };
+        for (size_t j = 0; j < an.size(); j++) if (wrote((int)j) && root[j]) written.insert(root[j]);
+        // A by-value number is a copy; anything else may be reached by the callee some other way.
+        auto stable = [&](int j) {
+            auto t = sp->params[j]->type;
+            if (t && (t->kind == TY_INT || t->kind == TY_BOOL)) return true;
+            return root[j] && !root[j]->isglobal && !written.count(root[j]);
+        };
+        for (auto &[v, ph] : k.v2) {
+            if (k.olds.count(v)) continue;
+            auto j = ParamIndex(sp, v);
+            Z3_ast val = nullptr;
+            if (j >= 0) {
+                if (wrote(j)) {
+                    val = FreshLike(ph);
+                    if (root[j] && SameSort(val, ph)) st.vals[root[j]] = val;
+                } else if (!k.unstable.count(v) && stable(j) && SameSort(av[j], ph)) {
+                    val = av[j];
+                }
+            } else if (v->isglobal) {
+                val = ValOf(v);
+            }
+            add(ph, val);
+        }
+        for (auto &[v, ph] : k.l2) {
+            auto j = ParamIndex(sp, v);
+            Z3_ast val = nullptr;
+            if (j >= 0) {
+                if (wrote(j)) {
+                    val = FreshLen();
+                    if (root[j]) st.lens[root[j]] = val;
+                } else if (!k.unstable.count(v) && stable(j)) {
+                    val = entrylen[j];
+                }
+            } else if (v->isglobal) {
+                val = LenOf(Target(v));
+            }
+            add(ph, val ? val : FreshLen());
+        }
+        for (auto ph : k.c2) add(ph, nullptr);
+        for (auto &e : k.ens) st.pc.push_back(subst(e.f));
+        lastcall = call;
+        lastlen = reslen;
+        return res;
+    }
+
+    // The outcome of one requires clause at one call.
+    void JudgeSite(Call *call, FnSpec *sp, const CK &key, Z3_ast f) {
+        string model;
+        auto r = Query(f, &model);
+        sitetotal++;
+        siteproven += r == 0;
+        if (r == 0) siteok[{ sp, key }].insert(call);
+        else sitebad.insert({ sp, key });
+        if (!report) return;
+        auto fi = get<0>(key);
+        auto file = fi < (int)ast.sources.size() ? ast.sources[fi].first.c_str() : "?";
+        fprintf(out, "contract %s:%d: requires %s at the call on line %d", file, get<1>(key),
+                r == 0 ? "proved" : r == 1 ? "kept (not proved)" : "kept (unknown: rlimit)", call->line.line);
+        if (r == 1 && !model.empty()) {
+            for (auto &ch : model) if (ch == '\n') ch = ' ';
+            fprintf(out, ", the model allows %s", model.c_str());
+        }
+        fprintf(out, "\n");
+    }
+
+    // The own entry checks of functions that every call proves: held back until all bodies
+    // have been walked, then dropped where each of the callee's calls proved them.
+    struct Entry { FnSpec *sp; IfExpr *ife; int r; string model; };
+    vector<Entry> entries;
+    FnSpec *cur = nullptr;   // the specialization being walked
+    int inl = 0;             // depth of inlined bodies in the walk (their checks are copies)
+
+    bool Closed(FnSpec *sp) {
+        auto kit = contracts.find(sp);
+        return bce && kit != contracts.end() && !bce->opaquesites.count(sp) && bce->nsites.count(sp) &&
+               bce->nsites[sp] > 0 && Trusted(sp, kit->second);
+    }
+
+    void Finish() {
+        st = State {};
+        for (auto &e : entries) {
+            auto ok = false;
+            if (Closed(e.sp)) {
+                auto key = make_pair(e.sp, KeyOf(e.ife));
+                auto it = siteok.find(key);
+                ok = it != siteok.end() && !sitebad.count(key) && (int)it->second.size() == bce->nsites[e.sp];
+            }
+            Verdict(e.ife, ok ? 0 : e.r, e.model, nullptr, ok);
+        }
+        entries.clear();
+    }
+
     void Run() {
         for (auto sp : ast.fnspecs) {
             if (!sp->live || !sp->body || !HasContract(sp->body, allbounds)) continue;
             st = State {};
             steps = 0;
+            cur = sp;
+            inl = 0;
             try {
                 Exec(sp->body);
             } catch (OutOfBudget &) {
                 overbudget++;
             }
         }
+        cur = nullptr;
+        Finish();
     }
 
     // Only bodies with a contract check (their own, or an inlined callee's) or a bounds check
@@ -188,6 +558,8 @@ struct ContractProver {
         function<void(Node *)> walk = [&](Node *x) {
             if (found || !x) return;
             if (auto i = Is<IfExpr>(x); i && i->contract) { found = true; return; }
+            // a call that stayed a call judges the callee's requires and assumes its ensures
+            if (auto cl = Is<Call>(x); cl && cl->spec && HasClauses(cl->spec)) { found = true; return; }
             if (auto ix = Is<Index>(x); bounds && ix && !ix->nobc && Is<Ident>(ix->obj)) { found = true; return; }
             x->Children(walk);
         };
@@ -205,7 +577,9 @@ struct ContractProver {
     }
     Z3_ast Fresh(TypeExpr *t, const char *what = "v") {
         auto s = SortOf(t);
-        return s ? Z3_mk_fresh_const(c, what, s) : nullptr;
+        auto a = s ? Z3_mk_fresh_const(c, what, s) : nullptr;
+        if (a && freshlog) freshlog->push_back(a);
+        return a;
     }
     bool IsBv(Z3_ast a) { return a && Z3_get_sort_kind(c, Z3_get_sort(c, a)) == Z3_BV_SORT; }
     bool IsBool(Z3_ast a) { return a && Z3_get_sort_kind(c, Z3_get_sort(c, a)) == Z3_BOOL_SORT; }
@@ -261,6 +635,7 @@ struct ContractProver {
         auto lim = Z3_mk_int64(c, (int64_t)1 << 48, Z3_get_sort(c, l));
         st.pc.push_back(Z3_mk_bvule(c, l, lim));   // 0 <= len <= 2^48, unsigned
         st.lens[v] = l;
+        if (freshlog) freshlog->push_back(l);
         return l;
     }
 
@@ -277,12 +652,7 @@ struct ContractProver {
             case NK_BoolLit: return static_cast<BoolLit *>(n)->val ? Z3_mk_true(c) : Z3_mk_false(c);
             case NK_Ident: {
                 auto v = Target(static_cast<Ident *>(n)->vdef);
-                if (!v) return nullptr;
-                auto it = st.vals.find(v);
-                if (it != st.vals.end()) return it->second;
-                auto f = Fresh(v->type, string(v->name).c_str());   // first read: any value
-                if (f) st.vals[v] = f;
-                return f;
+                return v ? ValOf(v) : nullptr;
             }
             case NK_Unary: {
                 auto u = static_cast<Unary *>(n);
@@ -324,6 +694,9 @@ struct ContractProver {
             }
             case NK_Call: {
                 auto call = static_cast<Call *>(n);
+                if (snapping) return Fresh(n->exprtype, "call");   // a call in a clause: unknown
+                Site site;
+                if (SiteOf(call, site)) return ModularCall(call, site);
                 for (auto a : call->args) E(a);
                 // The length effect of push / pop / pop_n / clear / resize on a variable.
                 VarDef *arr = nullptr;
@@ -434,7 +807,10 @@ struct ContractProver {
             if (auto a = Is<Assign>(x)) { if (auto v = RootVar(a->lval)) { st.vals.erase(v); st.lens.erase(v); } }
             if (auto id = Is<IncDec>(x)) { if (auto v = RootVar(id->lval)) st.vals.erase(v); }
             if (auto d = Is<VarDecl>(x)) for (auto v : d->defs) if (v) st.vals.erase(v);
-            if (Is<Call>(x)) ForgetEffects();
+            if (auto cl = Is<Call>(x)) {
+                Site site;
+                if (SiteOf(cl, site)) ForgetByEffects(site); else ForgetEffects();
+            }
             x->Children(walk);
         };
         walk(n);
@@ -474,6 +850,8 @@ struct ContractProver {
                         auto n64 = al->fillcount ? To64(E(al->fillcount), al->fillcount)
                                                  : Z3_mk_int64(c, (int64_t)al->elems.size(), Z3_mk_bv_sort(c, 64));
                         if (n64) st.lens[v] = n64; else st.lens.erase(v);
+                    } else if (lastlen && lastcall == d->inits[i] && d->inits.size() == d->defs.size()) {
+                        st.lens[v] = lastlen;   // `let a = f(..)`: what f's ensures say of a's length
                     } else {
                         st.lens.erase(v);
                     }
@@ -539,7 +917,9 @@ struct ContractProver {
                 // `return` there leaves only the copy, so afterwards the state is the one
                 // before it with everything the copy writes unknown.
                 auto saved = st;
+                inl++;
                 Exec(static_cast<InlineBlock *>(n)->body);
+                inl--;
                 st = saved;
                 Havoc(n);
                 return true;
@@ -737,6 +1117,16 @@ struct ContractProver {
         // Both go on: a variable keeps a value only where both branches know it.
         State m;
         m.pc = before.pc;
+        // What a branch learned (an assumed ensures, a kept check) holds under its own condition.
+        auto learned = [&](State &b, Z3_ast guard) {
+            auto from = before.pc.size() + 1;   // the branch condition was pushed first
+            if (b.pc.size() <= from) return;
+            m.pc.push_back(Z3_mk_implies(c, guard, Z3_mk_and(c, (unsigned)(b.pc.size() - from), b.pc.data() + from)));
+        };
+        if (IsBool(cond)) {
+            learned(thenst, cond);
+            learned(st, Z3_mk_not(c, cond));
+        }
         for (auto &[v, x] : thenst.vals) {
             auto it = st.vals.find(v);
             if (it == st.vals.end()) continue;
@@ -804,7 +1194,7 @@ struct ContractProver {
     }
 
     // Record a check's outcome: proved drops it (its condition becomes true).
-    void Verdict(IfExpr *ife, int r, const string &model, const char *why = nullptr) {
+    void Verdict(IfExpr *ife, int r, const string &model, const char *why = nullptr, bool atcalls = false) {
         if (dry) {
             if (r == 1) dry->insert(ife);
             return;
@@ -822,7 +1212,8 @@ struct ContractProver {
             auto &l = ife->Origin()->line;
             vacuity[{ l.fileidx, l.line }][v]++;
             Report(ife, what, v == 0 ? "proved vacuously: the clause holds for any values"
-                            : v == 1 ? "proved vacuously: the check is unreachable" : "proved", nullptr);
+                            : v == 1 ? "proved vacuously: the check is unreachable"
+                            : atcalls ? "proved at every call" : "proved", nullptr);
             return;
         }
         (r == 1 ? refuted : unknown)++;
@@ -834,7 +1225,13 @@ struct ContractProver {
     // Is the clause implied by the path condition? Proven: the check's condition becomes true.
     void Judge(IfExpr *ife, Z3_ast cond) {
         string model;
-        Verdict(ife, IsBool(cond) ? Query(cond, &model) : 3, model);
+        auto r = IsBool(cond) ? Query(cond, &model) : 3;
+        // A function's own entry check waits for the verdicts of its calls (Finish).
+        if (r != 0 && ife->contract == 1 && !inl && !dry && cur && Closed(cur)) {
+            entries.push_back({ cur, ife, r, model });
+            return;
+        }
+        Verdict(ife, r, model);
     }
 
     // A proof that says nothing (design note 1.6, V1): the check point is unreachable, or the
