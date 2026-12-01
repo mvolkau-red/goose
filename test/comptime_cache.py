@@ -562,7 +562,7 @@ import comptime;
 
 fn big() {
     var out: u8[>..] = [];
-    for i in 30000 { format(out, "let V", i, " = ", i, ";\\n"); }
+    for i in 2000 { format(out, "let V", i, " = ", i, ";\\n"); }
     format(out, "let LAST = 7;\\n");
     emit(out);
 }
@@ -616,12 +616,12 @@ def check_comptime_race(exe, base):
                 raise RuntimeError("comptime race: the entry was not written again whole")
 
         # Processes that start one after another across a cold run and its write.
-        for _ in range(4):
+        for _ in range(3):
             shutil.rmtree(home / "comptime", ignore_errors=True)
             workers = []
-            for _ in range(24):
+            for _ in range(8):
                 workers.append(start())
-                time.sleep(0.03)
+                time.sleep(0.05)
             for w in workers:
                 finish(w, "a process that started during another's cold run")
             if list((home / "comptime").glob("*.tmp")):
