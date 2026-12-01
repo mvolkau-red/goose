@@ -458,3 +458,100 @@ def check_comptime_value(exe, base):
                 client.request("shutdown", None)
                 client.send("exit", request=False)
                 client.p.wait(timeout=30)
+
+
+IGEN = """import std;
+import os;
+import comptime;
+
+fn from_text(name: u8[:], text: u8[:]) {
+    var out: u8[>..] = [];
+    format(out, "let ", name, " = ", trim(text), ";\\n");
+    emit(out);
+}
+
+fn from_path(name: u8[:], path: u8[:]) {
+    var text: u8[>..] = [];
+    if !read_file(path, text) { abort("no data file"); }
+    from_text(name, text);
+}
+"""
+
+
+def check_comptime_inputs(exe, base):
+    """`#import_file "x" as name;`: the declared file's content is in the key (so an edit runs the
+    program again with no tracking), the program reads it as a global, a read of any other file is
+    a warning and under --comptime-strict an error, on a run and on a cache hit alike."""
+    base = Path(base).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="comptime-inputs-", dir=base) as tmp:
+        root = Path(tmp)
+        env = {k: v for k, v in os.environ.items() if k != "GOOSE_STDLIB"}
+        env["GOOSE_HOME"] = str(root / "home")
+        app = root / "app"
+        (app / "lib").mkdir(parents=True)
+        tc.write_text(app / "lib" / "igen.goose", IGEN)
+        prog = app / "main.goose"
+        data = app / "data.txt"
+        undeclared = r"main\.goose:5: warning: the #run reads \S+data\.txt, which no #import_file declares"
+
+        def run(args):
+            code, out, err = tc.run_capture([str(exe), *args], cwd=root, env=env, timeout=300)
+            return code, out + err
+
+        def require(good, what, text):
+            if not good:
+                raise RuntimeError(f"comptime inputs: {what}:\n{text}")
+
+        def counts(text):
+            m = re.search(r"comptime: (\d+) run\(s\), (\d+) cache hit\(s\)", text)
+            return (int(m.group(1)), int(m.group(2))) if m else None
+
+        def source(call, declare):
+            tc.write_text(prog, "import std;\nimport .lib.igen;\n\n"
+                          + ('#import_file "data.txt" as data;\n' if declare else "\n")
+                          + f"#insert #run {call};\n\nfn main() {{ print(LIMIT); }}\n")
+
+        # The file as the program's own global: nothing is read by the program, nothing is warned of.
+        tc.write_text(data, "41\n")
+        source('from_text("LIMIT", data)', True)
+        code, text = run(["run", "--stats", prog])
+        require(code == 0 and counts(text) == (1, 0) and "41" in text.split() and "no #import_file" not in text,
+                "a declared file is the program's global", text)
+        code, text = run(["run", "--stats", prog])
+        require(counts(text) == (0, 1), "and the result is kept", text)
+        # An edit changes the key itself: a different entry, run again.
+        tc.write_text(data, "42\n")
+        code, text = run(["run", "--stats", prog])
+        require(code == 0 and counts(text) == (1, 0) and "42" in text.split(), "an edit of the declared file runs it again", text)
+
+        # A declared file is also one the program may open by its path.
+        source('from_path("LIMIT", "data.txt")', True)
+        code, text = run(["run", "--stats", "--comptime-strict", prog])
+        require(code == 0 and "42" in text.split() and "no #import_file" not in text,
+                "a declared file may be opened by path, even under --comptime-strict", text)
+
+        # A file nobody declared: a warning, on the run and on the hit; an error under the flag.
+        source('from_path("LIMIT", "data.txt")', False)
+        code, text = run(["run", "--stats", prog])
+        require(code == 0 and counts(text) == (1, 0) and re.search(undeclared, text), "an undeclared read warns", text)
+        code, text = run(["run", "--stats", prog])
+        require(code == 0 and counts(text) == (0, 1) and re.search(undeclared, text), "and warns on a cache hit", text)
+        code, text = run(["check", "--comptime-strict", prog])
+        require(code != 0 and "which no #import_file declares (--comptime-strict)" in text,
+                "--comptime-strict refuses it on a cache hit", text)
+        tc.write_text(data, "43\n")
+        code, text = run(["check", "--comptime-strict", prog])
+        require(code != 0 and "which no #import_file declares (--comptime-strict)" in text and "main.goose:5" in text,
+                "and on a run, where the read itself is refused", text)
+
+        # What cannot be declared: a file that is not there, a name used twice.
+        source('from_text("LIMIT", data)', True)
+        data.unlink()
+        code, text = run(["check", prog])
+        require(code != 0 and "#import_file: cannot open" in text and "main.goose:5" in text,
+                "a declared file that is not there is an error at the directive", text)
+        tc.write_text(data, "1\n")
+        tc.write_text(prog, prog.read_text().replace('as data;\n', 'as data;\n#import_file "data.txt" as data;\n'))
+        code, text = run(["check", prog])
+        require(code != 0 and "duplicate #import_file name: data" in text, "a name declared twice is an error", text)

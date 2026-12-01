@@ -16,9 +16,10 @@ struct ComptimeEnv {
     string exe;
     string dumpdir;              // --dump-comptime: where each run's text is written, else beside the file.
     ComptimeStats *stats = nullptr;
-    const Ast *outer = nullptr;  // The program being parsed: where errors and nested runs go.
+    Ast *outer = nullptr;        // The program being parsed: where errors, warnings and nested runs go.
     double limit = 60;           // CPU seconds a run may use; 0 for no limit.
     bool cacheonly = false;      // The editor's: use a result that is kept, run nothing.
+    bool strict = false;         // --comptime-strict: a read of a file no #import_file declares is an error.
 };
 
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
@@ -35,6 +36,9 @@ struct ComptimeDecl {
 struct ComptimeRun {
     string out, failure;
     vector<string> reads;        // Absolute paths of the files the program opened.
+    set<string> declared;        // Those its #import_files name.
+    bool strict = false;         // Refuse (os.read_file fails) a read of any other, and say which.
+    vector<string> refused;
     string decls;                // comptime.decls's table, made when first asked for.
     ComptimeDecl tables;         // And the same as flat structs (comptime.decl_fns, ...).
     bool usedecls = false;
@@ -169,8 +173,28 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     auto t0 = chrono::steady_clock::now();
     auto dir = DirOf(rq.origin);
     auto vpath = cat(dir, PathStem(rq.file), "#run", rq.nth, ".goose");
+    auto absolute = [](const string &p) {
+        std::error_code ec;
+        return filesystem::absolute(filesystem::path(p), ec).lexically_normal().generic_string();
+    };
+    // `#import_file`s: the program sees each as a global the compiler read, so that its
+    // content is in the key below and the file is declared where the program reads it too.
+    string declared;
+    set<string> declaredpaths;
+    vector<pair<string, string>> filehashes;
+    for (auto &[fname, fpath] : rq.files) {
+        auto resolved = EmbeddedShaderPath(vpath, fpath);
+        string bytes;
+        if (!LoadFile(resolved, bytes))
+            throw CompileError { cat("#import_file: cannot open ", resolved) };
+        filehashes.emplace_back(resolved, ComptimeHashHex(bytes));
+        declaredpaths.insert(absolute(resolved));
+        string lit;
+        for (auto c : fpath) { if (c == '"' || c == '\\') lit += '\\'; lit += c; }
+        Append(declared, "let ", fname, " = embed_file(\"", lit, "\");\n");
+    }
     // A value's program hands its bytes over (B_CT_BAKE) where the text's emits its text.
-    auto vtext = cat(rq.imports, "\nfn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
+    auto vtext = cat(rq.imports, "\n", declared, "fn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
                      rq.value ? ")" : "", ";\n}\n");
     Ast sub;
     sub.cttick = true;
@@ -187,12 +211,14 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     auto h = ComptimeHash(14695981039346656037ull, cat(CompilerVersion(), RuntimeVersion(),
                                                        AbsolutePath(dir.empty() ? "." : dir)));
     for (auto &[file, text] : sub.sources) h = ComptimeHash(h, *text);
+    for (auto &[file, hash] : filehashes) h = ComptimeHash(h, cat(file, hash));
     char key[17];
     snprintf(key, sizeof key, "%016llx", (unsigned long long)h);
     auto entry = cat(GooseHome(), "/comptime/", key, ".txt");
 
     string text;
     auto cached = false;
+    vector<string> reads;   // The files the program opened, from the entry or the run.
     // An entry: its dependencies, one `hash path` line each, `---`, the text.
     if (string saved; LoadFile(entry, saved)) {
         auto pos = saved.find('\n');
@@ -208,8 +234,10 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                 ok = line.substr(7) == ComptimeHashHex(ComptimeDecls(*env.outer));
             else if (line.compare(0, 7, "@value ") == 0)
                 rq.type = line.substr(7);   // A value's type, as the program that made it spells it.
-            else
+            else {
                 ok = line.size() > 17 && ComptimeFileHash(line.substr(17)) == line.substr(0, 16);
+                if (ok) reads.push_back(line.substr(17));
+            }
         }
         if (ok) {
             text = saved.substr(pos);
@@ -240,6 +268,8 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         ComptimeRun run;
         run.outer = env.outer;
         run.limit = env.limit;
+        run.declared = declaredpaths;
+        run.strict = env.strict;
         run.start = clock();
         ComptimeRun::current = &run;
         GooseJitHooks hooks = {};
@@ -248,7 +278,11 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             std::error_code ec;
             auto path = filesystem::absolute(filesystem::path(string((const char *)s, (size_t)n)), ec)
                             .lexically_normal().generic_string();
-            ComptimeRun::current->reads.push_back(path);
+            auto &r = *ComptimeRun::current;
+            r.reads.push_back(path);
+            if (!r.strict || r.declared.count(path)) return 1;
+            r.refused.push_back(path);
+            return 0;
         };
         hooks.decls = [](int64_t *n) -> const char * {
             auto &r = *ComptimeRun::current;
@@ -301,6 +335,8 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         goose_jit_hooks(nullptr);
         ComptimeRun::current = nullptr;
         filesystem::current_path(before, ec);
+        if (!run.refused.empty())
+            fail(cat("the #run reads ", run.refused[0], ", which no #import_file declares (--comptime-strict)"));
         if (run.failedat) {
             // The place the generator names is the error's, the directive a line under it.
             Diagnostic d;
@@ -320,11 +356,22 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         string saved = "goose-comptime 1\n";
         std::sort(run.reads.begin(), run.reads.end());
         run.reads.erase(std::unique(run.reads.begin(), run.reads.end()), run.reads.end());
+        reads = run.reads;
         for (auto &path : run.reads) Append(saved, ComptimeFileHash(path), " ", path, "\n");
         if (run.usedecls) Append(saved, "@decls ", ComptimeHashHex(run.decls), "\n");
         if (rq.value) Append(saved, "@value ", rq.type, "\n");
         Append(saved, "---\n", text);
         WriteFileMakingDirs(entry, saved);   // A cache that cannot be written is only slower.
+    }
+    // A hit says the same as the run did: the files read are in the entry. Reads of the
+    // declared files are fine; the others are an error under --comptime-strict, and else
+    // a warning, since a result that depends on files nothing declares is not covered by
+    // the declarations.
+    for (auto &path : reads) {
+        if (declaredpaths.count(path)) continue;
+        auto what = cat("the #run reads ", path, ", which no #import_file declares");
+        if (env.strict) throw CompileError { cat(what, " (--comptime-strict)") };
+        if (!env.cacheonly) env.outer->Warn(LocOf(rq.line), cat(what, "; --comptime-strict makes it an error"));
     }
     if (rq.value) {
         if (env.stats) {
