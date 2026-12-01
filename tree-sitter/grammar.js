@@ -174,9 +174,9 @@ module.exports = grammar({
 
     // --- Declarations ---
 
-    // `root` and `columns` are keywords only before `struct`, at the top level.
+    // `root` and `soa` are keywords only before `struct`, at the top level.
     struct_declaration: $ => seq(
-      optional(choice('root', 'columns')),
+      optional(choice('root', 'soa')),
       'struct',
       field('name', $._qualified_name),
       optional(field('type_parameters', $.type_parameters)),

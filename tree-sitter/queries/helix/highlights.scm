@@ -68,7 +68,7 @@
 
 (function_modifier) @keyword.storage.modifier
 "root" @keyword.storage.modifier
-"columns" @keyword.storage.modifier
+"soa" @keyword.storage.modifier
 (field_declaration "sealed" @keyword.storage.modifier)
 (for_expression "simd" @keyword.storage.modifier)
 (extern_block "extern" @keyword.storage.modifier)

@@ -436,12 +436,12 @@ struct Res { sealed n: i64, let m: i64 }
         (primitive_type)))))
 
 ========================================
-Columns struct
+Soa struct
 ========================================
 
-columns struct Row { sealed tag: u32, key: u64, val: f64 }
+soa struct Row { sealed tag: u32, key: u64, val: f64 }
 root struct Node { n: i64 }
-fn columns() { let columns = 1; }
+fn soa() { let soa = 1; }
 
 ---
 
