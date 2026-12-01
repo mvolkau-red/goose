@@ -330,8 +330,8 @@ fn write_tree(out: u8[>..]&, root: json::Node?, layout: Layout) {
 // Reformats DUST text: parsed, then written compact or pretty. False and the
 // message if the text is not DUST.
 fn reformat(out: u8[>..]&, text: u8[:], pretty: bool) -> bool, u8[>..] {
-    var doc: json::Node[>..] = [];
-    var decoded: u8[>..] = [];
+    var doc:     json::Node[>..] = [];
+    var decoded: u8[>..]         = [];
     let root, msg = parse(text, doc, decoded);
     guard root else { return false, msg; }
     write_tree(out, root, if pretty { Layout.Pretty } else { Layout.Compact });
@@ -340,8 +340,8 @@ fn reformat(out: u8[>..]&, text: u8[:], pretty: bool) -> bool, u8[>..] {
 
 // Converts DUST text to compact JSON, and JSON text to DUST.
 fn to_json(out: u8[>..]&, text: u8[:]) -> bool, u8[>..] {
-    var doc: json::Node[>..] = [];
-    var decoded: u8[>..] = [];
+    var doc:     json::Node[>..] = [];
+    var decoded: u8[>..]         = [];
     let root, msg = parse(text, doc, decoded);
     guard root else { return false, msg; }
     write_tree(out, root, Layout.Json);
@@ -349,8 +349,8 @@ fn to_json(out: u8[>..]&, text: u8[:]) -> bool, u8[>..] {
 }
 
 fn from_json(out: u8[>..]&, text: u8[:], pretty: bool) -> bool, u8[>..] {
-    var doc: json::Node[>..] = [];
-    var decoded: u8[>..] = [];
+    var doc:     json::Node[>..] = [];
+    var decoded: u8[>..]         = [];
     let root, msg = json::parse(text, doc, decoded);
     guard root else { return false, msg; }
     write_tree(out, root, if pretty { Layout.Pretty } else { Layout.Compact });
@@ -369,12 +369,12 @@ struct Seg { key: const u8[:], index: i64 }
 // after it fails and every loop ends. The message is last, a growable being a
 // struct's last field.
 struct Dust {
-    text: const u8[:],
-    pos: i64 = 0,
-    depth: i64 = 0,
-    skip_unknown: bool = false,
-    path: Seg[32] = [Seg { key: "", index: 0 }; 32],
-    msg: u8[>..] = [],
+    text:         const u8[:],
+    pos:          i64     = 0,
+    depth:        i64     = 0,
+    skip_unknown: bool    = false,
+    path:         Seg[32] = [Seg { key: "", index: 0 }; 32],
+    msg:          u8[>..] = [],
 }
 
 // Records "dust: <path>: <what> <detail> at byte <pos>" if it is the first error,

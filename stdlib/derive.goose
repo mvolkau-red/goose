@@ -110,7 +110,7 @@ fn write_enum<F, E>(f: F&, v: E&) {
     match v {
         const for <N, V> in variants<E> {
             V p => write_variant(f, spell(f, v, N), p),
-        }
+        },
     }
 }
 
