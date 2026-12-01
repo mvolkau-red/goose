@@ -60,6 +60,13 @@ is measured with `bench/compile_cost.py`.
 - Modular calls: the callee's `requires` checked and `ensures` assumed at a call, only its
   effects forgotten; `old(e)`; overflow freedom as a proof goal; statement-deletion mutants.
 
+**From Roc's playbook**
+- `hash_fields<T>`: a key type's hash derived over its fields; `json::read<T>`/`write<T>` derived
+  over fields and variants.
+- `--audit`: the extern and trusted functions a program reaches, by file.
+- `#import_file "path" as name;`: the files a `#run` may read, part of its cache key; undeclared
+  reads warn, or fail under strict mode.
+
 **Fixes and tools**
 - `goose format` on the compiler stack, JIT headers beside `-o`, the runtime I/O test on drives
   without file modes, the package-fetch test on local storage.
@@ -72,8 +79,6 @@ is measured with `bench/compile_cost.py`.
 
 - **`pure`:** checked `pure fn`, property tests generated from contracts (measured against Z3 on
   the same mutants), `?` and `??`.
-- **`rocwins`:** derived `hash`, `--audit` of trusted and extern code, declared `#run` file inputs,
-  derived `json::read<T>`/`write<T>`.
 - **`dust`:** the DUST data format with typed, zero-cost decoding.
 - **`net`:** upstream's `tcp` package, a fan-out experiment, queues addressed by worker (modeled in
   TLA+ first).
