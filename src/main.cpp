@@ -1866,6 +1866,9 @@ int Main(int argc, char **argv) {
             if (stats && prover->sitetotal)
                 fprintf(msgs, "calls: %d of %d requires judged at a call that is not inlined proved\n",
                         prover->siteproven, prover->sitetotal);
+            if (stats && prover->ovftotal)
+                fprintf(msgs, "overflow: %d of %d signed +, - and * the debug build checks proved free of overflow\n",
+                        prover->ovfproved, prover->ovftotal);
             if (stats && prover->idxtotal)
                 fprintf(msgs, "z3 bounds: %d of %d index check(s) BCE kept proved\n",
                         prover->idxproved, prover->idxtotal);

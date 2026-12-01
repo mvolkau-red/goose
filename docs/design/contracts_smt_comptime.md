@@ -236,6 +236,16 @@ place by what a build step cannot do:
   check. A parameter the body writes is not the argument at return, so a clause naming it gets an
   unknown there. At `-O0` the proved set now equals the `-O1` one on the fixtures
   (`test/optimizer/contracts_z3.goose`: 13 of 18 proved at -O0 where 10 were, and the five kept clauses are the same at both levels).
+- **Built: overflow freedom as a goal.** Each signed `+ - *` (also `+= -= *=`, `++`, `--`) in a walked
+  body is asked of Z3 as a no-overflow query under the path's facts, the shape of the bounds query. A
+  proved one sets `nochk` on its node and codegen emits the wrapping form a release build has, without
+  the debug check. Values wrap in the model and nothing is assumed after the operation, so the proof
+  holds in a release build too. A clause or invariant read at a state of the prover's own choosing (loop
+  entry, after the loop, vacuity) is not judged: the program evaluates it elsewhere. `--stats` prints
+  `overflow: N of M`, `--contracts-report` each query with its time; `// z3:nochk` and `// z3:chk` annotate a line
+  (`test/optimizer/z3_overflow.goose`). A query gets a tenth of a clause's rlimit: the keepers are SAT in
+  milliseconds, and a product of two unknowns can burn the whole budget. Cost on `contracts_z3.goose`
+  (13 queries, 4 proved): about 0.25 s of compile CPU, 0.41 to 0.64 s at `-O1`.
 - **Built: `old(e)`** in an `ensures`: e's value at entry, a local `__old<k>` the body starts with, so the
   run-time check works unchanged and a modular call evaluates e before the call.
 - **Prover for the other checks.** Bounds and overflow checks that BCE keeps are what stop a loop

@@ -158,7 +158,7 @@ def has_contract_annotations(f):
     """2: mutant annotations (they describe -O0), 1: contract annotations (-O1), else 0."""
     text = f.read_text(encoding="utf-8")
     return 2 if re.search(r"//\s*mutants:", text) else \
-        1 if re.search(r"//\s*(?:contract:(?:proved|kept|vacuous)|z3:(?:elide|keep))\b", text) else 0
+        1 if re.search(r"//\s*(?:contract:(?:proved|kept|vacuous)|z3:(?:elide|keep|nochk|chk))\b", text) else 0
 
 
 def front_args(line, bce, contracts=0):

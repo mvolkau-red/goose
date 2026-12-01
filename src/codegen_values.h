@@ -564,7 +564,7 @@ inline string CodeGen::DivX(bool div, IntStorage s, const string &l, const strin
 // operands the typechecker unified without converting them. `nonneg`: a
 // signed `/`, `%` or `>>` computed unsigned (Binary::nonneg).
 inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                              bool nonneg, string lx, string rx) {
+                              bool nonneg, string lx, string rx, bool nochk) {
     assert(t->kind == TY_FLT || (t->kind == TY_INT && t->intstorage != IS_VARINT));
     switch (op) {
         case T_PLUSEQ:  op = T_PLUS;   break;
@@ -595,6 +595,12 @@ inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const stri
     }
     auto s = t->intstorage;
     auto sfx = IntSfx(s);
+    // Proved free of overflow (z3prove.h): the wrapping form a release build has, with no debug check.
+    if (nochk && !IsUnsigned(s) && (op == T_PLUS || op == T_MINUS || op == T_MUL)) {
+        auto o = op == T_PLUS ? " + " : op == T_MINUS ? " - " : " * ";
+        return s == IS_I64 ? cat("(int64_t)((uint64_t)(", l, ")", o, "(uint64_t)(", r, "))")
+                           : cat("(", ct, ")((int64_t)(", l, ")", o, "(int64_t)(", r, "))");
+    }
     switch (op) {
         case T_PLUS:  return cat("gs_add_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_MINUS: return cat("gs_sub_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");

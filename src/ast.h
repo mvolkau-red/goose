@@ -1078,6 +1078,9 @@ NODE(Binary)
     // is provably nonnegative and a divisor provably positive, so codegen
     // computes it unsigned, with no zero or overflow check to make.
     bool nonneg = false;
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     Binary(Line l, TType _op, Node *_l, Node *_r) : Node(l, NKind), op(_op), left(_l), right(_r) {}
 NODE_END
 
@@ -1511,6 +1514,9 @@ NODE(Assign)
     TType op;                   // T_ASSIGN, T_PLUSEQ, ...
     Node *lval, *rhs;
     bool pointee = false;       // Typecheck: lval is a reference and this writes its pointee.
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     Assign(Line l, TType _op, Node *_lval, Node *_rhs) : Node(l, NKind), op(_op), lval(_lval), rhs(_rhs) {}
 NODE_END
 
@@ -1519,6 +1525,9 @@ NODE(IncDec)
     BCE_MARK
     TType op;                   // T_INC / T_DEC.
     Node *lval;
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     IncDec(Line l, TType _op, Node *_lval) : Node(l, NKind), op(_op), lval(_lval) {}
 NODE_END
 

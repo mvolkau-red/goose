@@ -538,6 +538,7 @@ struct ContractProver {
             steps = 0;
             cur = sp;
             inl = 0;
+            ovfoff = 0;
             try {
                 Exec(sp->body);
             } catch (OutOfBudget &) {
@@ -755,7 +756,52 @@ struct ContractProver {
             if (!IsBool(l) || !IsBool(r)) return nullptr;
             return b->op == T_ANDAND ? And(l, r) : Or(l, r);
         }
-        return BinOp(b->op, E(b->left), E(b->right), Unsigned(b->left));
+        auto l = E(b->left);
+        auto r = E(b->right);
+        Overflow(b->op, l, r, b->exprtype, b->nochk, b->line);
+        return BinOp(b->op, l, r, Unsigned(b->left));
+    }
+
+    // A signed `+`, `-` or `*` is checked in a debug build. Proved free of overflow from the path's
+    // facts (the values wrap, so what holds is true of a release build too), the check is dropped.
+    // Not judged where a clause is read at a state other than the one the program evaluates it in
+    // (ovfoff), and nothing is assumed after: in a release build the operation wraps and goes on.
+    int ovftotal = 0, ovfproved = 0, ovfoff = 0;
+    map<pair<int, int>, pair<int, int>> ovflines;   // (file, line) -> (proved, kept), for z3: annotations
+    void Overflow(TType op, Z3_ast l, Z3_ast r, TypeExpr *t, bool &nochk, const Line &ln) {
+        if (dry || ovfoff || snapping || nochk || !IsBv(l) || !IsBv(r) || Width(l) != Width(r)) return;
+        if (!t || !IsIntT(t) || IsUnsigned(t->intstorage) || t->intstorage == IS_VARINT) return;
+        Z3_ast ok;
+        switch (op) {
+            case T_PLUS: ok = And(Z3_mk_bvadd_no_overflow(c, l, r, true), Z3_mk_bvadd_no_underflow(c, l, r)); break;
+            case T_MINUS: ok = And(Z3_mk_bvsub_no_overflow(c, l, r), Z3_mk_bvsub_no_underflow(c, l, r, true)); break;
+            case T_MUL: ok = And(Z3_mk_bvmul_no_overflow(c, l, r, true), Z3_mk_bvmul_no_underflow(c, l, r)); break;
+            default: return;
+        }
+        ovftotal++;
+        // A tenth of the budget of a clause: a no-overflow query for a product of two unknowns can
+        // burn all of it, and a check kept costs one compare in a debug build only.
+        auto keep = rlimit;
+        rlimit = keep / 10;
+        auto t0 = std::chrono::steady_clock::now();
+        auto verdict = Query(ok, nullptr);
+        auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        rlimit = keep;
+        auto proved = verdict == 0;
+        if (report) {
+            auto file = ln.fileidx < (int)ast.sources.size() ? ast.sources[ln.fileidx].first.c_str() : "?";
+            fprintf(out, "overflow %s:%d: %s (%.1f ms)\n", file, ln.line,
+                    proved ? "proved free of overflow" : verdict == 2 ? "kept (unknown: rlimit)" : "kept", ms);
+        }
+        if (proved) { nochk = true; ovfproved++; }
+        (proved ? ovflines[{ ln.fileidx, ln.line }].first : ovflines[{ ln.fileidx, ln.line }].second)++;
+    }
+    // A loop invariant read at a state of the prover's choosing, not where the program evaluates it.
+    Z3_ast EInv(Node *cond) {
+        ovfoff++;
+        auto v = E(cond);
+        ovfoff--;
+        return v;
     }
 
     // A binary operator on values (u: the operands are unsigned).
@@ -880,7 +926,10 @@ struct ContractProver {
                         {T_MODEQ, T_MOD}, {T_ANDEQ, T_BITAND}, {T_OREQ, T_BITOR}, {T_XOREQ, T_XOR},
                         {T_SHLEQ, T_SHL}, {T_SHREQ, T_SHR}};
                     auto bo = base.find(a->op);
-                    if (cur && bo != base.end()) val = BinOp(bo->second, cur, rhs, Unsigned(a->lval));
+                    if (cur && bo != base.end()) {
+                        Overflow(bo->second, cur, rhs, a->lval->exprtype, a->nochk, a->line);
+                        val = BinOp(bo->second, cur, rhs, Unsigned(a->lval));
+                    }
                 }
                 if (val) st.vals[v] = val; else st.vals.erase(v);
                 return true;
@@ -891,6 +940,7 @@ struct ContractProver {
                 auto cur = Is<Ident>(d->lval) ? E(d->lval) : nullptr;
                 if (v && cur && IsBv(cur)) {
                     auto one = Z3_mk_int64(c, 1, Z3_get_sort(c, cur));
+                    Overflow(d->op == T_INC ? T_PLUS : T_MINUS, cur, one, d->lval->exprtype, d->nochk, d->line);
                     st.vals[v] = d->op == T_INC ? Z3_mk_bvadd(c, cur, one) : Z3_mk_bvsub(c, cur, one);
                 } else if (v) st.vals.erase(v);
                 return true;
@@ -963,7 +1013,7 @@ struct ContractProver {
             auto keep = st;
             if (f && f->vdef && lo) st.vals[f->vdef] = lo;
             for (size_t k = 0; k < invs.size(); k++) {
-                auto p = E(invs[k]->cond);
+                auto p = EInv(invs[k]->cond);
                 entry[k] = IsBool(p) ? Query(p, &models[k]) : 3;
             }
             st = keep;
@@ -1006,7 +1056,7 @@ struct ContractProver {
             if (f && f->vdef && IsBv(counter))
                 st.vals[f->vdef] = Z3_mk_bvadd(c, counter, Z3_mk_int64(c, 1, Z3_get_sort(c, counter)));
             for (size_t k = 0; k < invs.size(); k++) {
-                auto p = E(invs[k]->cond);
+                auto p = EInv(invs[k]->cond);
                 string m;
                 kept[k] = IsBool(p) ? Query(p, &m) : 3;
                 if (models[k].empty()) models[k] = m;
@@ -1024,7 +1074,7 @@ struct ContractProver {
         if (f && f->vdef && hi) st.vals[f->vdef] = hi;
         for (size_t k = 0; k < invs.size(); k++)
             if (entry[k] == 0 && kept[k] == 0 && nobreak) {
-                auto p = E(invs[k]->cond);
+                auto p = EInv(invs[k]->cond);
                 if (IsBool(p)) st.pc.push_back(p);
             }
         for (size_t k = 0; k < invs.size(); k++) {
@@ -1241,7 +1291,9 @@ struct ContractProver {
         if (Query(Z3_mk_false(c), nullptr) == 0) return 1;
         auto keep = st;
         st = State {};
+        ovfoff++;
         auto q = E(ife->cond);
+        ovfoff--;
         auto r = IsBool(q) ? Query(q, nullptr) : 1;
         st = keep;
         return r == 0 ? 0 : 2;
@@ -1298,6 +1350,20 @@ struct ContractProver {
                         fprintf(stderr, "contracts-test: %s:%d: annotated %s, but %d proved / %d kept\n",
                                 ast.sources[fi].first.c_str(), line, zwant == 1 ? "z3:elide" : "z3:keep",
                                 pr, kp);
+                        fails++;
+                    }
+                }
+                // `// z3:nochk`: every signed + - * on the line is proved free of overflow (a debug
+                // build drops its check); `// z3:chk`: every one keeps it.
+                auto owant = sv.find("z3:nochk") != string_view::npos ? 1
+                           : sv.find("z3:chk") != string_view::npos ? 2 : 0;
+                if (owant) {
+                    auto it = ovflines.find({ (int)fi, line });
+                    auto pr = it == ovflines.end() ? 0 : it->second.first;
+                    auto kp = it == ovflines.end() ? 0 : it->second.second;
+                    if (owant == 1 ? pr == 0 || kp != 0 : kp == 0 || pr != 0) {
+                        fprintf(stderr, "contracts-test: %s:%d: annotated %s, but %d proved / %d kept\n",
+                                ast.sources[fi].first.c_str(), line, owant == 1 ? "z3:nochk" : "z3:chk", pr, kp);
                         fails++;
                     }
                 }

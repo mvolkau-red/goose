@@ -39,7 +39,10 @@ line says where it showed up. Ordered by area; within an area, the most limiting
    proved.
 3. **Loops are proved by one havocked pass.** Facts not stated as an `invariant` are lost; the
    prover infers no invariants.
-4. **No overflow-freedom goal.** It is the same query as the bounds check, but it is not built.
+4. **Overflow freedom is a goal only for `+`, `-`, `*`, `+=`, `-=`, `*=`, `++` and `--` on signed
+   integers.** Unary minus and the elementwise forms on structs and arrays keep their debug check.
+   Only bodies the prover walks (those with clauses, clause calls or, with `--z3-bounds`, kept
+   bounds checks) are judged.
 5. **Requires are judged per inlined copy.** A function's own entry check is dropped when every
    call site proves the clause, except for functions reached some way a site cannot describe
    (export, thread entry), and a call the prover does not judge (a global initializer, a call
