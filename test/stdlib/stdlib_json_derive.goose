@@ -8,22 +8,23 @@
 // error or a value, never an abort.
 import std;
 import json;
+import derive;
 
 enum shape { dot, circle { r: i64 }, rect { w: i32, h: f64 } }
-fn read_value(f: json::Json&, v: shape&) { json::read_enum(f, v); }
-fn write_value(out: u8[>..]&, v: shape&) { json::write_enum(out, v); }
+fn ::read_value<F>(f: F&, v: shape&) { derive::read_enum(f, v); }
+fn ::write_value<F>(f: F&, v: shape&) { derive::write_enum(f, v); }
 
 struct cell { a: i8, b: i16, c: i32, d: i64, e: u8, f: u16, g: u32, h: u64, x: f32, y: f64, ok: bool, s: shape }
-fn read_value(f: json::Json&, v: cell&) { json::read_struct(f, v); }
-fn write_value(out: u8[>..]&, v: cell&) { json::write_struct(out, v); }
+fn ::read_value<F>(f: F&, v: cell&) { derive::read_struct(f, v); }
+fn ::write_value<F>(f: F&, v: cell&) { derive::write_struct(f, v); }
 
 struct table { id: i64, cells: cell[>..] }
-fn read_value(f: json::Json&, v: table&) { json::read_struct(f, v); }
-fn write_value(out: u8[>..]&, v: table&) { json::write_struct(out, v); }
+fn ::read_value<F>(f: F&, v: table&) { derive::read_struct(f, v); }
+fn ::write_value<F>(f: F&, v: table&) { derive::write_struct(f, v); }
 
 struct named { n: i64, name: u8[>..] }
-fn read_value(f: json::Json&, v: named&) { json::read_struct(f, v); }
-fn write_value(out: u8[>..]&, v: named&) { json::write_struct(out, v); }
+fn ::read_value<F>(f: F&, v: named&) { derive::read_struct(f, v); }
+fn ::write_value<F>(f: F&, v: named&) { derive::write_struct(f, v); }
 
 fn random_cell(r: rng&) -> cell {
     let scale = if rand_int(r, 4) == 0 { 1.0e290 } else { 1.0 };

@@ -5,6 +5,7 @@
 namespace json;
 
 import std;
+import derive;
 
 // --- writing --------------------------------------------------------------------
 
@@ -889,24 +890,20 @@ fn skip_value(r: Reader&) {
 // --- derived reading and writing --------------------------------------------------
 //
 // `read<T>` and `write<T>` map JSON onto the caller's types with no code of
-// their own to write: a struct's case is one `const for` over `fields<T>`
-// (docs/design/const_for.md), so the shape is the type's. A format is a type,
-// here `Json`, and the primitives it reads are overloads on it
-// (`read_value(f: Json&, v: i32&)`), so a format for another notation is a
-// second type with the same overloads, and the derived functions, which call
-// `read_value` and `write_value` for each field, serve both. These two names
-// are global (`fn ::`), like std's `hash`: the overloads a program declares for
-// its own types sit in the same set as the primitives, and a derived function
-// finds them there. A shape that has no overload is a compile error at the
-// field, with the chain of calls that led to it.
+// their own to write: the walks over `fields<T>` and `variants<E>` are
+// derive.goose's, shared with every other notation. JSON is two types, `Json`
+// for reading and `Out` for writing, and the primitives and the few things the
+// walks ask of a format (derive.goose lists them) are overloads on them.
+// These names are global (`fn ::`), like std's `hash`: the overloads a program
+// declares for its own types sit in the same set as the primitives, and a
+// derived function finds them there. A struct or an enum opts in with a line for
+// each direction, since two derived overloads that are generic over any type
+// would be ambiguous:
 //
-// A struct or an enum opts in with a line for each direction, since two
-// derived overloads that are generic over any type would be ambiguous:
+//     fn ::read_value<F>(f: F&, v: S&) { derive::read_struct(f, v); }
+//     fn ::write_value<F>(f: F&, v: S&) { derive::write_struct(f, v); }
 //
-//     fn read_value(f: json::Json&, v: S&) { json::read_struct(f, v); }
-//     fn write_value(out: u8[>..]&, v: S&) { json::write_struct(out, v); }
-//
-// (`read_enum` and `write_enum` for an enum). A struct is an object, in any key
+// (`read_enum` and `write_enum` for an enum.) A struct is an object, in any key
 // order: a member that is not a field is skipped, and a field the text does not
 // mention keeps the value it had. An enum's variant with fields is
 // `{"name": {fields}}`, and one without is `"name"`. Growable arrays are JSON
@@ -914,6 +911,7 @@ fn skip_value(r: Reader&) {
 // byte slice is one when written; every integer type is a number that fits it.
 
 struct Json { r: Reader }
+struct Out { out: u8[>..]& }
 
 // Reads a T from the text into v, which keeps the value it had where the text
 // leaves a field out; true if the text was one JSON value of that shape, else
@@ -926,7 +924,10 @@ fn read<T>(text: const u8[:], v: T&) -> bool, u8[>..] {
 }
 
 // Appends v to out as JSON.
-fn write<T>(out: u8[>..]&, v: T&) { write_value(out, v); }
+fn write<T>(out: u8[>..]&, v: T&) {
+    var f = Out { out };
+    write_value(f, v);
+}
 
 fn read_ranged(f: Json&, lo: i64, hi: i64) -> i64 {
     let x = read_int(f.r);
@@ -953,105 +954,57 @@ fn ::read_value(f: json::Json&, v: u8[>..]&) {
     if v.len == 0 { v.append(s); }
 }
 
-fn ::read_value<E>(f: json::Json&, v: E[>..]&) {
-    v.clear();
-    json::each_element(f.r) {
-        var e = default<E>();
-        read_value(f, e);
-        v.push(e);
-    };
-}
+fn ::visit_members<K>(f: json::Json&) { json::each_member(f.r) { key => K(key); }; }
+fn ::visit_elements<K>(f: json::Json&) { json::each_element(f.r) { K(); }; }
+fn ::unknown_member(f: json::Json&, key: const u8[:]) { json::skip(f.r); }
+fn ::enter_member(f: json::Json&, name: u8[:]) {}
+fn ::enter_element(f: json::Json&, i: i64) {}
+fn ::leave(f: json::Json&) {}
+fn ::read_error(f: json::Json&, what: const u8[:]) { json::fail(f.r, what); }
+fn ::spell<E>(f: json::Json&, e: E&, name: u8[:]) -> u8[:] { name }
 
-fn read_struct<T>(f: Json&, v: T&) {
-    each_member(f.r) { key =>
-        var known = false;
-        const for <N, A> in fields<T> {
-            if !known && key == N { known = true; read_value(f, v.A); }
-        }
-        if !known { skip(f.r); }
-    };
-}
-
-fn read_enum<E>(f: Json&, v: E&) {
-    let unit = peek(f.r) == '"';
+fn ::begin_variant(f: json::Json&, scratch: u8[>..]&) -> const u8[:], bool {
+    let unit = json::peek(f.r) == '"';
     if !unit {
-        if peek(f.r) != '{' { fail(f.r, "expected a variant"); return; }
+        if json::peek(f.r) != '{' { json::fail(f.r, "expected a variant"); return "", false; }
         f.r.pos++;
     }
-    var scratch: u8[>..] = [];
-    let name = read_string(f.r, scratch);
+    let name = json::read_string(f.r, scratch);
     if !unit {
-        if peek(f.r) != ':' { fail(f.r, "expected ':'"); return; }
+        if json::peek(f.r) != ':' { json::fail(f.r, "expected ':'"); return "", false; }
         f.r.pos++;
     }
-    var known = false;
-    const for <N, V> in variants<E> {
-        if !known && name == N {
-            known = true;
-            var p = default<V>();
-            var has_fields = false;
-            const for <M, A> in fields<V> { has_fields = true; }
-            if unit && has_fields { fail(f.r, "a variant with fields is an object"); return; }
-            if !unit { read_struct(f, p); }
-            v = p;
-        }
-    }
-    if !known { fail(f.r, "unknown variant"); return; }
-    if unit { return; }
-    if peek(f.r) == '}' { f.r.pos++; } else { fail(f.r, "expected '}'"); }
+    return name, unit;
 }
 
-fn ::write_value(out: u8[>..]&, v: i8) { json::format_int(out, v); }
-fn ::write_value(out: u8[>..]&, v: i16) { json::format_int(out, v); }
-fn ::write_value(out: u8[>..]&, v: i32) { json::format_int(out, v); }
-fn ::write_value(out: u8[>..]&, v: i64) { json::format_int(out, v); }
-fn ::write_value(out: u8[>..]&, v: u8) { format(out, v); }
-fn ::write_value(out: u8[>..]&, v: u16) { format(out, v); }
-fn ::write_value(out: u8[>..]&, v: u32) { format(out, v); }
-fn ::write_value(out: u8[>..]&, v: u64) { format(out, v); }
-fn ::write_value(out: u8[>..]&, v: f32) { json::format_number(out, v); }
-fn ::write_value(out: u8[>..]&, v: f64) { json::format_number(out, v); }
-fn ::write_value(out: u8[>..]&, v: bool) { json::format_bool(out, v); }
-fn ::write_value(out: u8[>..]&, v: u8[>..]&) { json::format_string(out, v); }
-fn ::write_value(out: u8[>..]&, v: u8[:]) { json::format_string(out, v); }
-fn ::write_value<E>(out: u8[>..]&, v: E[>..]&) { json::write_elements(out, v); }
-fn ::write_value<E>(out: u8[>..]&, v: E[:]) { json::write_elements(out, v); }
-
-fn write_elements<E>(out: u8[>..]&, v: E[:]) {
-    out.push('[');
-    for e, i in v {
-        if i > 0 { out.push(','); }
-        write_value(out, e);
-    }
-    out.push(']');
+fn ::end_variant(f: json::Json&, unit: bool) {
+    if json::peek(f.r) == '}' { f.r.pos++; } else { json::fail(f.r, "expected '}'"); }
 }
 
-fn write_struct<T>(out: u8[>..]&, v: T&) {
-    out.push('{');
-    var first = true;
-    const for <N, A> in fields<T> {
-        if !first { out.push(','); }
-        first = false;
-        format_key(out, N);
-        write_value(out, v.A);
-    }
-    out.push('}');
-}
+fn ::write_value(f: json::Out&, v: i8) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: i16) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: i32) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: i64) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: u8) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: u16) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: u32) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: u64) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: f32) { json::format_number(f.out, v); }
+fn ::write_value(f: json::Out&, v: f64) { json::format_number(f.out, v); }
+fn ::write_value(f: json::Out&, v: bool) { json::format_bool(f.out, v); }
+fn ::write_value(f: json::Out&, v: u8[>..]&) { json::format_string(f.out, v); }
+fn ::write_value(f: json::Out&, v: u8[:]) { json::format_string(f.out, v); }
 
-fn write_enum<E>(out: u8[>..]&, v: E&) {
-    match v {
-        const for <N, V> in variants<E> {
-            V p => write_variant(out, N, p),
-        }
-    }
+fn ::spell<E>(f: json::Out&, e: E&, name: u8[:]) -> u8[:] { name }
+fn ::begin_object(f: json::Out&) { f.out.push('{'); }
+fn ::begin_member(f: json::Out&, name: u8[:], first: bool) {
+    if !first { f.out.push(','); }
+    json::format_key(f.out, name);
 }
-
-fn write_variant<V>(out: u8[>..]&, name: u8[:], p: V&) {
-    var has_fields = false;
-    const for <M, A> in fields<V> { has_fields = true; }
-    if !has_fields { format_string(out, name); return; }
-    out.push('{');
-    format_key(out, name);
-    write_struct(out, p);
-    out.push('}');
-}
+fn ::end_object(f: json::Out&) { f.out.push('}'); }
+fn ::begin_array(f: json::Out&) { f.out.push('['); }
+fn ::begin_element(f: json::Out&, first: bool) { if !first { f.out.push(','); } }
+fn ::end_array(f: json::Out&) { f.out.push(']'); }
+fn ::write_unit(f: json::Out&, tag: u8[:]) { json::format_string(f.out, tag); }
+fn ::begin_tagged(f: json::Out&, tag: u8[:]) { f.out.push('{'); json::format_key(f.out, tag); }
+fn ::end_tagged(f: json::Out&) { f.out.push('}'); }
