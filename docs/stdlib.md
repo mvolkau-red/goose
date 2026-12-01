@@ -1937,7 +1937,23 @@ For data with no references the text is a second encoding of the bytes that
 as they are. `bench/research/dust_flat.goose` times 100000 records of 31
 bytes (`{id i64, qty i32, flags u16, ok bool, price f64, weight f64}`):
 
-DUST_FLAT_TABLE
+| per record | ns | MB/s of the bytes moved |
+|---|---|---|
+| memcpy of the image (`append(bytes_of(a))`) | 7-15 | 2000-4000 |
+| `to_bytes(a, out)` | 10-15 | 2000-3000 |
+| `from_bytes` (verifier walk and copy) | 17-26 | 1200-1800 |
+| `dust::write` (70 bytes of text) | 490-600 | 120-145 |
+| `dust::read` | 580-800 | 90-120 |
+| `json::write` (82 bytes) | 420-600 | 140-200 |
+| `json::read` | 460-670 | 125-180 |
+
+The image is 31 bytes a record, the DUST text 70 and the JSON 82. Reading the text
+costs about 30 times `from_bytes` and writing it about 45 times `to_bytes`, which is
+what the notation pays for being text that people read: nearly all of it is
+parsing and printing the two floats and the digits of the integers, and the
+derived reader is about a quarter slower than the JSON one. The ranges are three
+runs on a machine shared with other jobs, so the ratios are the result and the
+digits are not.
 
 A value decoded once is its image from then on. Queue elements and `#run`
 results are flat values, copied as they are, so nothing parses after the

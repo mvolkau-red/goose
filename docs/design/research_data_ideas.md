@@ -259,3 +259,59 @@ the query planner and the remaining reference pages (grouping, ordering, project
 building) were not reread, and the checkers tutorial was not read. DUST comments were described
 but never seen in an example. The lineage is from memory, not reread. Nothing was built or
 measured.
+
+## Result (2026-12-01): DUST support, built and measured
+
+Decision (owner): only DUST goes in, as an internal utility and as the test of typed,
+zero-cost encoding and decoding on Goose's flat memory model. Branch `dust`: `stdlib/dust.goose`
+(the notation: a reader to the tree `json` parses to, writers in compact, pretty and JSON
+layouts, lossless to JSON; typed `dust::read<T>` and `dust::write<T>`), `stdlib/derive.goose`
+(the walks over `fields<T>` and `variants<E>`, moved out of `json` so that one derive serves two
+formats: a format is a type and a list of global overloads), docs in `docs/stdlib.md`.
+About 660 lines of dust and 135 of derive; `json` is 47 lines shorter for it.
+
+- **One derive, two formats: yes.** `read_struct`, `read_enum`, `write_struct` and `write_enum`
+  are generic over the format type; json's whole test (400 tables, 3000 damaged texts) passes
+  unchanged against the shared walks. Cost of the split: json's write signature gained a format
+  argument (`write_value(f: Out&, v)`), and a program's opt-in line is generic over the format
+  (`fn ::read_value<F>(f: F&, v: S&) { derive::read_struct(f, v); }`).
+- **No tree, no per-field allocation.** The typed reader is a cursor that reads a field where
+  it stands. The path of an error (`.users[3].age: expected i64 at byte 57`) is 32 fixed
+  slots in the cursor, written by two stores a field; the message is built only on error.
+  Unknown members are an error by default and skipped on request.
+- **Stable tags.** `variants<E>`'s name is not an identifier to persist, so the program gives
+  each variant its spelling in one exhaustive `match` (`dust_tag`), and the text is `#dot` and
+  `{#circ {r 3}}`. A renamed variant changes nothing written; an added one without a spelling
+  does not compile. (A spelling with a quote or backslash does not read back: a shortcut.)
+- **Tests.** 1500 random JSON documents with awkward strings round-trip JSON to DUST (compact and
+  pretty) to JSON, and DUST to tree to DUST, to the same text; 400 random typed tables and 1500
+  random strings round-trip; every parser and reader error; 7000 randomly damaged texts end in
+  an error or in a value that is stable under writing and reading again. This found one bug:
+  a float that overflows on reading (`E5953048`) was written as `null`, which does not read
+  back; it is now an error where it is read.
+- **What a text format costs over the flat image** (`bench/research/dust_flat.goose`, 100000
+  records of `{i64, i32, u16, bool, f64, f64}`: image 31 bytes, DUST 70, JSON 82; gcc -O2, on a
+  machine shared with other jobs, so ratios not digits):
+
+  | per record | ns |
+  |---|---|
+  | memcpy of the image | 7-15 |
+  | `to_bytes` / `from_bytes` | 10-15 / 17-26 |
+  | `dust::write` / `dust::read` | 490-600 / 580-800 |
+  | `json::write` / `json::read` | 420-600 / 460-670 |
+
+  The text path is about 45 times `to_bytes` and 30 times `from_bytes`, and the typed DUST
+  reader about a quarter slower than the typed JSON one. The notation is for edges, files and
+  definitions: at 600 ns a record a 1 MB table is 10 ms, and once decoded the value is the flat
+  image for good.
+- **Decode once, then no work.** `test/threads/dust_queue.goose`: a batch decoded from DUST in
+  `main` goes through `qput` to a worker, which sums it where it lies (no parser in the worker);
+  its image is `to_bytes`/`from_bytes` and the text of the loaded copy is the original.
+  `test/comptime/comptime_dust.goose`: `#import_file "table.dust"` and `let TABLE = #run
+  load(text)` bake the decoded table as static data in the binary; the program has no parse and
+  no allocation. The `#run` reads the file at compile time at the cost of one decode per edit of
+  the file (the cache is keyed by its content).
+- **Differences from Stardust's DUST** (kept for a smaller reader): double-quoted JSON strings,
+  words are one token (text with a space is quoted), `//` line comments only.
+- **Not done:** edit-in-place of a decoded tree, EDN output, the change algebra and everything
+  after experiment 1; no u64 above 2^63-1 (as in json).

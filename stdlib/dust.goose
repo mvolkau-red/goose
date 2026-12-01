@@ -28,7 +28,9 @@ import derive;
 fn delimiter(c: u8) -> bool { return c <= ' ' || c == '{' || c == '}' || c == '[' || c == ']' || c == '"'; }
 
 // pos past white space and `//` comments.
-fn skip_space(text: u8[:], at: i64) -> i64 {
+inline fn skip_space(text: u8[:], at: i64) -> i64 {
+    // Nearly always the next byte is the one wanted.
+    if at < text.len && text[at] > ' ' && text[at] != '/' { return at; }
     var pos = at;
     loop {
         pos = json::skip_space(text, pos);
@@ -477,9 +479,9 @@ fn ::read_value(f: dust::Dust&, v: u8[>..]&) {
     f.pos = end;
 }
 
-// The key at the cursor as written, escapes and all.
+// The key at the cursor (peek has found it) as written, escapes and all.
 fn read_key(f: Dust&) -> const u8[:] {
-    if peek(f) == '"' {
+    if f.pos < f.text.len && f.text[f.pos] == '"' {
         let start = f.pos + 1;
         let end, escaped = json::scan_string(f.text, start);
         if end < 0 || (escaped && !json::valid_escapes(f.text, start, end)) { fail(f, "bad string", ""); return ""; }
