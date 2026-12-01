@@ -483,6 +483,25 @@ GS_API void gs_ct_decls(gs_rref out) {
 #endif
 }
 
+/* comptime.decl_*: table `which` of the declarations parsed so far, as an image (a varint byte
+   count, then the element region) that `from_bytes` reads; nothing where no compiler runs the
+   program. */
+GS_API void gs_ct_table(int64_t which, gs_rref out) {
+#ifdef GS_HOSTED_JIT
+    int64_t n = 0;
+    const char *bytes = gs_jit_hooks.table ? gs_jit_hooks.table(which, &n) : NULL;
+    if (bytes) {
+        uint8_t prefix[10];
+        int64_t pn = gs_uleb_write(prefix, (uint64_t)n);
+        gs_bld_append(out, prefix, pn);
+        if (n > 0) gs_bld_append(out, bytes, n);
+    }
+#else
+    (void)which;
+    (void)out;
+#endif
+}
+
 GS_API void gs_ct_emit(sl_u8 s) {
 #ifdef GS_HOSTED_JIT
     if (gs_jit_hooks.emit) {

@@ -260,3 +260,201 @@ def check_comptime_cache(exe, base):
         require(code != 0 and re.search(r"^Spec\.tla:12: error: no such action$", text, re.M)
                 and re.search(r"^  in the #insert #run at .*failing\.goose:4 \(bad\(\)\)$", text, re.M),
                 "comptime.fail reports the generator's input line, with the directive under it", text)
+
+
+VGEN = """import std;
+import os;
+import comptime;
+
+struct Item { a: i32, b: i32 }
+
+fn numbers(path: u8[:]) -> i64[>..] {
+    var text: u8[>..] = [];
+    if !read_file(path, text) { abort("no data file"); }
+    var out: i64[>..] = [];
+    for line in split(text, '\\n') {
+        let v, ok = parse_int(trim(line));
+        if ok { out.push(v); }
+    }
+    return out;
+}
+
+fn limit(path: u8[:]) -> i64 {
+    let n = numbers(path);
+    return n.len;
+}
+
+fn nothing() { }
+fn limited() -> u32[..4] { var t: u32[..4] = []; return t; }
+fn items() -> Item[>..] { var t: Item[>..] = []; t.push(Item { a: 1, b: 2 }); return t; }
+
+fn lines(n: i64) {
+    var out: u8[>..] = [];
+    for i in 0..n { format(out, "total += ", i, ";\\n"); }
+    emit(out);
+}
+
+fn broken() {
+    emit("total += 1;\\n");
+    emit("total += ;\\n");
+}
+
+fn overrun() {
+    emit("let a = [1, 2, 3];\\n");
+    emit("total += a[total + 9];\\n");
+}
+
+fn structs() {
+    var out: u8[>..] = [];
+    let n = decl_structs();
+    format(out, "let N = ", n.len, ";\\n");
+    emit(out);
+}
+"""
+
+VMAIN = """import std;
+import .lib.vgen;
+
+let T = #run numbers("data.txt");
+
+fn main() {
+    var total = 0;
+    for x in T { total += x; }
+    print(total, " ", #run limit("data.txt"));
+}
+"""
+
+
+def check_comptime_value(exe, base):
+    """`#run f(args)` as a value, in a body, and the typed declaration tables, through the command
+    line: the bytes are kept like text is, a changed file or generator runs the program again, a
+    value that cannot be baked is an error at the `#run`, and errors in the statements a
+    `#insert #run` emits name the file they were compiled from."""
+    base = Path(base).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="comptime-value-", dir=base) as tmp:
+        root = Path(tmp)
+        home = root / "home"
+        env = {k: v for k, v in os.environ.items() if k != "GOOSE_STDLIB"}
+        env["GOOSE_HOME"] = str(home)
+
+        def run(argv, cwd=root):
+            code, out, err = tc.run_capture([str(a) for a in argv], cwd=cwd, env=env, timeout=300)
+            return code, out + err
+
+        def require(good, what, text):
+            if not good:
+                raise RuntimeError(f"comptime value: {what}:\n{text}")
+
+        def counts(text):
+            m = re.search(r"comptime: (\d+) run\(s\), (\d+) cache hit\(s\)", text)
+            return (int(m.group(1)), int(m.group(2))) if m else None
+
+        def printed(text):
+            m = re.search(r"^(\d+ \d+)$", text, re.M)
+            return m.group(1) if m else None
+
+        def posix(s):
+            return str(s).replace("\\", "/")
+
+        app = root / "app"
+        (app / "lib").mkdir(parents=True)
+        tc.write_text(app / "lib" / "vgen.goose", VGEN)
+        tc.write_text(app / "data.txt", "5\n6\n7\n")
+        prog = app / "main.goose"
+        tc.write_text(prog, VMAIN)
+
+        # Two values: the table and the count. Run, kept, and run again when what it read changes.
+        code, text = run([exe, "run", "--stats", prog])
+        require(code == 0 and counts(text) == (2, 0) and printed(text) == "18 3",
+                "a first run runs each #run and the table is in the program", text)
+        require(list((home / "comptime").glob("*.txt")), "entries under GOOSE_HOME/comptime", text)
+        require(not (app / "comptime-generated").exists(),
+                "a value leaves no generated file beside the source", text)
+        code, text = run([exe, "run", "--stats", prog])
+        require(code == 0 and counts(text) == (0, 2) and printed(text) == "18 3",
+                "an unchanged program is two cache hits", text)
+        tc.write_text(app / "data.txt", "5\n6\n7\n8\n")
+        code, text = run([exe, "run", "--stats", prog])
+        require(code == 0 and counts(text) == (2, 0) and printed(text) == "26 4",
+                "a changed data file runs the programs again, with new data", text)
+        tc.write_text(app / "lib" / "vgen.goose", VGEN + "\nfn unused() { }\n")
+        code, text = run([exe, "run", "--stats", prog])
+        require(counts(text) == (2, 0), "and so does a changed generator", text)
+
+        # The static data is in the C.
+        cfile = root / "main.c"
+        code, text = run([exe, "-o", cfile, prog])
+        require(code == 0 and "static const uint8_t gs_blob" in cfile.read_text(),
+                "the value is static data in the C", text)
+
+        # What cannot be baked, an abort, and a type the file cannot spell: errors at the #run.
+        def check(body, want, what, imports="import .lib.vgen;"):
+            f = app / "e.goose"
+            tc.write_text(f, f"import std;\n{imports}\n\n{body}\n\nfn main() {{}}\n")
+            code, text = run([exe, "check", f])
+            require(code != 0 and all(re.search(w, text) for w in want), what, text)
+
+        check("let A = #run limited();", [r"a #run's value must be flat, fixed-size data", r"u32\[\.\.4\]"],
+              "a limited array is not baked")
+        check("let A = #run nothing();", [r"a #run's value must be data, not void"], "nothing is not a value")
+        check("let A = #run items();", [r"e\.goose:4: error: unknown type: Item"],
+              "a type of a #import module is not one the file can spell", imports="#import .lib.vgen;")
+        (app / "data.txt").unlink()
+        check("let A = #run numbers(\"data.txt\");", [r"e\.goose:4: error: the #run's program aborted: no data file"],
+              "an abort is an error at the #run, with its message")
+        tc.write_text(app / "data.txt", "1\n")
+
+        # Statements emitted into a body: the text is a file, and errors name it.
+        def body_program(call):
+            tc.write_text(app / "body.goose", "import std;\nimport .lib.vgen;\n\nfn main() {\n    var total = 0;\n"
+                          f"    #insert #run {call};\n    print(total);\n}}\n")
+            return app / "body.goose"
+
+        gen = app / "comptime-generated" / "body.run1.goose"
+        code, text = run([exe, "run", "--stats", body_program("lines(4)")])
+        require(code == 0 and counts(text) == (1, 0) and re.search(r"^6$", text, re.M) and gen.is_file()
+                and "total += 3;" in gen.read_text(), "statements emitted into a body run, and are a file", text)
+        code, text = run([exe, "run", "--stats", app / "body.goose"])
+        require(counts(text) == (0, 1), "and are kept", text)
+        code, text = run([exe, "check", body_program("broken()")])
+        require(code != 0 and re.search(r"comptime-generated/body\.run1\.goose:5: error", posix(text))
+                and "in the text emitted by the #run at" in text,
+                "an error in emitted statements names the file that was compiled", text)
+        code, text = run([exe, "run", body_program("overrun()")])
+        require(code != 0 and "out of bounds" in text and "body.run1.goose:5" in posix(text),
+                "a run-time abort in emitted statements names that file and line", text)
+
+        # The declarations as flat structs: the run depends on them, as it does on the text.
+        decl = app / "decl.goose"
+        tc.write_text(decl, "import std;\nimport .lib.vgen;\nstruct A { x: i64 }\n#insert #run structs();\n"
+                            "fn main() { print(N, \" \", N); }\n")
+        code, text = run([exe, "run", "--stats", decl])
+        require(code == 0 and counts(text) == (1, 0) and printed(text) == "1 1", "the flat tables are filled", text)
+        code, text = run([exe, "run", "--stats", decl])
+        require(counts(text) == (0, 1), "and kept", text)
+        tc.write_text(decl, decl.read_text().replace("struct A { x: i64 }", "struct A { x: i64 }\nstruct B { y: i64 }"))
+        code, text = run([exe, "run", "--stats", decl])
+        require(counts(text) == (1, 0) and printed(text) == "2 2", "and run again when a declaration changes", text)
+
+        # The editor: a value it has a kept result for is known, one it has not is an error.
+        tc.write_text(app / "data.txt", "5\n6\n7\n")
+        code, text = run([exe, "check", prog])
+        require(code == 0, "the program checks", text)
+        for label, lsp_home, want_errors in (("kept", home, False), ("not kept", root / "home2", True)):
+            client = Client(exe, root, {**env, "GOOSE_HOME": str(lsp_home)})
+            try:
+                client.request("initialize", {"capabilities": {},
+                                              "initializationOptions": {"entryFiles": [str(prog)]}})
+                client.send("initialized", {}, request=False)
+                client.send("textDocument/didOpen", {"textDocument": {
+                    "uri": uri_of(prog), "languageId": "goose", "version": 1, "text": prog.read_text()}},
+                    request=False)
+                diags = client.diagnostics_for(uri_of(prog))
+                errors = [d["message"] for d in diags if d.get("severity") == 1]
+                require(bool(errors) == want_errors and (not want_errors or any("has no value" in e for e in errors)),
+                        f"the editor with a value {label}: its errors", str(errors))
+            finally:
+                client.request("shutdown", None)
+                client.send("exit", request=False)
+                client.p.wait(timeout=30)

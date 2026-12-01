@@ -17,6 +17,7 @@ typedef struct {
     const char *(*decls)(int64_t *len);   /* comptime.decls: the table, once per run */
     void (*failat)(const void *msg, int64_t mlen, const void *file, int64_t flen, int64_t line);
     int (*expired)(void);                 /* a loop asks now and then: over the time limit? */
+    const char *(*table)(int64_t which, int64_t *len);   /* comptime.decl_*: a flat table of the declarations */
 } GooseJitHooks;
 void goose_jit_hooks(const GooseJitHooks *hooks);
 

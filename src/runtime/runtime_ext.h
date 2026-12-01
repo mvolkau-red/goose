@@ -405,6 +405,7 @@ GS_API void gs_os_write_stderr(sl_u8 s);
 GS_API void gs_os_flush_stdout(void);
 GS_API void gs_ct_emit(sl_u8 s);
 GS_API void gs_ct_decls(gs_rref out);
+GS_API void gs_ct_table(int64_t which, gs_rref out);
 GS_API void gs_ct_check(void);
 GS_API void gs_ct_fail(sl_u8 msg, sl_u8 file, int64_t line);
 GS_API uint8_t gs_os_read_line(gs_rref out);

@@ -194,6 +194,60 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             v.writable = false;
             return v;
         }
+        case B_CT_BAKE: {
+            // What the program of `#run f(args)` does with the value (docs/goose_spec.md 11.4):
+            // codegen hands its bytes to the compiler, and the type goes with them. An array
+            // or slice gives its element region, anything else the value's own bytes.
+            auto av = CheckValue(args[0], nullptr);
+            NoUntypedEmptyArray(av, args[0], d.name);
+            auto t = av.type->kind == TY_REF ? av.type->ref->sub : av.type;
+            string why;
+            auto elem = t->kind == TY_SLICE ? t->sub : t->kind == TY_ARRAY ? t->arr->sub : nullptr;
+            auto ak = t->kind == TY_ARRAY ? t->arr->akind : A_FIXED;
+            if (t->kind == TY_VOID || t->kind == TY_FN)
+                Error(args[0], cat("a #run's value must be data, not ", TypeStr(t)));
+            if (elem ? (ak == A_LIMITED || ak == A_VAR || ClassOf(elem) != SC_FIXED || !IsFlat(elem))
+                     : (ClassOf(t) != SC_FIXED || !IsFlat(t)))
+                Error(args[0], cat("a #run's value must be flat, fixed-size data: a number, bool, struct or "
+                                   "fixed array of such, or a `T[>..]`, `T[>..<]` or slice of them, not ",
+                                   TypeStr(t)));
+            if (!ImageSafe(elem ? elem : t, why))
+                Error(args[0], cat("a #run's value cannot be baked: ", why));
+            ast.baketype = t;
+            return VoidVal();
+        }
+        case B_BAKED: {
+            // `#run f(args)` in the program being compiled (Parser::ParseRunValue): the bytes
+            // the run gave are static data, and the call's type argument is the type they had.
+            // A growable array or a slice comes out as a read-only view of them, any other
+            // value as itself.
+            if (c->tyargs.size() != 1) Error(c, "__baked<T>(id) needs exactly one type argument");
+            auto t = Subst(c->tyargs[0]);
+            ValidateType(t, c->line, VT_LOCAL);
+            auto id = Is<IntLit>(args[0]);
+            auto it = id ? ast.shaders.find(cat("bake\n", id->val)) : ast.shaders.end();
+            if (it == ast.shaders.end())
+                Error(c, "this #run has no value: a #run is run by the compiler, not by the editor "
+                         "(`goose check` runs it)");
+            args[0]->exprtype = ast.inttypes[IS_I64];
+            c->shaderblob = &it->second;
+            auto view = t->kind == TY_SLICE || (t->kind == TY_ARRAY && t->arr->akind != A_FIXED);
+            Val v;
+            if (view) {
+                auto st = ast.SliceOf(t->kind == TY_SLICE ? t->sub : t->arr->sub, c->line);
+                st->cq = true;
+                c->rettypes.push_back(st);
+                v.type = st;
+                v.Set(nullptr, true);   // Static data owns what it holds.
+                v.writable = false;
+                return v;
+            }
+            c->rettypes.push_back(t);
+            v.type = t;
+            v.Set(nullptr, true);
+            v.writable = true;
+            return TempCopy(v);
+        }
         case B_TAKE: return CheckTake(c, args);
         case B_REPLACE: return CheckReplace(c, args);
         case B_COPY: {

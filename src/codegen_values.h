@@ -1681,9 +1681,17 @@ inline string CodeGen::BlobRaw(const string &v) {
     if (it != blobdata.end()) return it->second;
     auto name = Unique(cat("gs_blob", blobdata.size()));
     Append(pdata, "static const uint8_t ", name, "[", v.size() ? v.size() : 1, "] = {");
+    // A #run's table is megabytes of this: the digits are written by hand, without a space.
+    pdata.reserve(pdata.size() + v.size() * 4 + v.size() / 32 + 16);
     for (size_t i = 0; i < v.size(); i++) {
-        if (i % 24 == 0) pdata += "\n   ";
-        Append(pdata, " ", (int)(uint8_t)v[i], ",");
+        if (i % 32 == 0) pdata += '\n';
+        auto b = (uint8_t)v[i];
+        char d[4], *p = d;
+        if (b >= 100) *p++ = (char)('0' + b / 100);
+        if (b >= 10) *p++ = (char)('0' + b / 10 % 10);
+        *p++ = (char)('0' + b % 10);
+        *p++ = ',';
+        pdata.append(d, (size_t)(p - d));
     }
     pdata += "\n};\n";
     auto expr = cat("((uint8_t *)", name, ")");

@@ -21,12 +21,22 @@ struct ComptimeEnv {
     bool cacheonly = false;      // The editor's: use a result that is kept, run nothing.
 };
 
+enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
+                 DT_PARAM, DT_RET, DT_CLAUSE, DT_COUNT };
+
+struct ComptimeDecl {
+    string text, tab[DT_COUNT];
+    void I(DeclTable t, int64_t v) { for (auto i = 0; i < 8; i++) tab[t] += (char)((uint64_t)v >> (8 * i)); }
+    void S(DeclTable t, string_view s) { I(t, (int64_t)tab[DT_POOL].size()); I(t, (int64_t)s.size()); tab[DT_POOL] += s; }
+};
+
 // What the run being made reports through GooseJitHooks. One run at a time, as the
 // runtime's own state is (jit_runtime.c).
 struct ComptimeRun {
     string out, failure;
     vector<string> reads;        // Absolute paths of the files the program opened.
     string decls;                // comptime.decls's table, made when first asked for.
+    ComptimeDecl tables;         // And the same as flat structs (comptime.decl_fns, ...).
     bool usedecls = false;
     bool expired = false;
     bool failedat = false;       // comptime.fail: the error is at a place of the generator's input.
@@ -38,11 +48,14 @@ struct ComptimeRun {
     static inline ComptimeRun *current = nullptr;
 };
 
-// The declarations parsed so far, as comptime.decls gives them (docs/goose_spec.md 11.4): a
-// flat table of tab-separated rows, built from the Ast as it is before resolution, so types are
-// as written. A program reads it as a whole: the hash of this text is part of its cache entry.
-inline string ComptimeDecls(const Ast &ast) {
-    string s;
+// The declarations parsed so far, as comptime.decls gives them (docs/goose_spec.md 11.4), built
+// from the Ast as it is before resolution, so types are as written: `text` is a flat table of
+// tab-separated rows, and `tab` the same facts as the flat structs of stdlib/comptime.goose
+// (DeclStr, DeclField, ...), each table the element region of its array, little-endian:
+// strings are (offset, length) pairs into table 0, the pool, and every field is 8 bytes. A
+// program reads them as a whole: the hash of the text is part of its cache entry.
+inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out) {
+    auto &s = out.text;
     auto row = [&](std::initializer_list<string_view> cols) {
         auto first = true;
         for (auto c : cols) {
@@ -59,43 +72,78 @@ inline string ComptimeDecls(const Ast &ast) {
     };
     auto fields = [&](string_view owner, const vector<Field> &fs) {
         for (auto &f : fs)
-            if (!f.ispad) row({ "field", owner, f.name, type(f.type) });
+            if (!f.ispad) {
+                auto ty = type(f.type);
+                row({ "field", owner, f.name, ty });
+                out.S(DT_FIELD, owner); out.S(DT_FIELD, f.name); out.S(DT_FIELD, ty);
+            }
     };
+    int64_t nfns = 0;
     for (auto d : ast.topdecls) {
         if (auto fd = Is<FnDecl>(d)) {
             auto sf = fd->sf;
             string params, rets, flags;
+            int64_t bits = 0;
             for (auto &p : sf->params) {
                 if (!params.empty()) params += ", ";
-                Append(params, p.isvar ? "var " : "", p.name, p.type ? ": " : "", type(p.type));
+                auto ty = type(p.type);
+                Append(params, p.isvar ? "var " : "", p.name, p.type ? ": " : "", ty);
+                out.I(DT_PARAM, nfns); out.S(DT_PARAM, p.name); out.S(DT_PARAM, ty); out.I(DT_PARAM, p.isvar);
             }
-            for (auto r : sf->rets) Append(rets, rets.empty() ? "" : ", ", type(r));
+            for (auto r : sf->rets) {
+                Append(rets, rets.empty() ? "" : ", ", type(r));
+                out.I(DT_RET, nfns); out.S(DT_RET, type(r));
+            }
+            auto bit = 1;
             for (auto [on, name] : { pair { sf->isextern, "extern" }, { sf->checkfree, "checkfree" },
                                      { sf->isinline, "inline" }, { sf->isrec, "recursive" },
                                      { sf->issimd, "simd" }, { sf->isthread, "thread" },
-                                     { !sf->generics.empty(), "generic" } })
-                if (on) Append(flags, flags.empty() ? "" : " ", name);
+                                     { !sf->generics.empty(), "generic" } }) {
+                if (on) { Append(flags, flags.empty() ? "" : " ", name); bits |= bit; }
+                bit <<= 1;
+            }
             row({ "fn", sf->qname, params, rets, flags });
-            for (auto c : sf->requires_src) row({ "requires", sf->qname, c });
-            for (auto c : sf->ensures_src) row({ "ensures", sf->qname, c });
+            out.S(DT_FN, sf->qname); out.I(DT_FN, bits);
+            for (auto c : sf->requires_src) {
+                row({ "requires", sf->qname, c });
+                out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 0); out.S(DT_CLAUSE, c);
+            }
+            for (auto c : sf->ensures_src) {
+                row({ "ensures", sf->qname, c });
+                out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 1); out.S(DT_CLAUSE, c);
+            }
+            nfns++;
         } else if (auto sd = Is<StructDecl>(d)) {
             row({ "struct", sd->st->qname });
+            out.S(DT_STRUCT, sd->st->qname);
             fields(sd->st->qname, sd->st->fields);
         } else if (auto ed = Is<EnumDecl>(d)) {
             row({ "enum", ed->en->qname });
+            out.S(DT_ENUM, ed->en->qname);
             for (auto &v : ed->en->variants) {
                 row({ "variant", ed->en->qname, v.name });
+                out.S(DT_VARIANT, ed->en->qname); out.S(DT_VARIANT, v.name);
                 fields(cat(ed->en->qname, ".", v.name), v.fields);
             }
         } else if (auto ad = Is<AliasDecl>(d)) {
-            row({ "type", ad->al->qname, type(ad->al->type) });
+            auto target = type(ad->al->type);
+            row({ "type", ad->al->qname, target });
+            out.S(DT_ALIAS, ad->al->qname); out.S(DT_ALIAS, target);
         } else if (auto vd = Is<VarDecl>(d)) {
-            for (auto n : vd->names)
-                row({ "global", vd->isconst ? "const" : vd->isvar ? "var" : "let",
-                      vd->ns.empty() ? string(n) : cat(vd->ns, "::", n), type(vd->type) });
+            for (auto n : vd->names) {
+                auto kind = vd->isconst ? "const" : vd->isvar ? "var" : "let";
+                auto name = vd->ns.empty() ? string(n) : cat(vd->ns, "::", n), ty = type(vd->type);
+                row({ "global", kind, name, ty });
+                out.I(DT_GLOBAL, vd->isconst ? 2 : vd->isvar ? 1 : 0); out.S(DT_GLOBAL, name); out.S(DT_GLOBAL, ty);
+            }
         }
     }
-    return s;
+}
+
+inline string ComptimeDecls(const Ast &ast) {
+    ComptimeDecl d;
+    ComptimeDeclTables(ast, d);
+    return d.text;
 }
 
 inline uint64_t ComptimeHash(uint64_t h, string_view s) {
@@ -117,11 +165,13 @@ inline string ComptimeFileHash(const string &path) {
 
 // The text the #run `rq` emits, called by the parser with the file's name for it in
 // `name`, which a dump may change. Throws a CompileError with what went wrong.
-inline string RunComptime(const Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &env) {
+inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &env) {
     auto t0 = chrono::steady_clock::now();
     auto dir = DirOf(rq.origin);
     auto vpath = cat(dir, PathStem(rq.file), "#run", rq.nth, ".goose");
-    auto vtext = cat(rq.imports, "\nfn main() {\n    ", rq.call, ";\n}\n");
+    // A value's program hands its bytes over (B_CT_BAKE) where the text's emits its text.
+    auto vtext = cat(rq.imports, "\nfn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
+                     rq.value ? ")" : "", ";\n}\n");
     Ast sub;
     sub.cttick = true;
     if (!env.cacheonly) sub.sink = env.outer->sink;
@@ -156,6 +206,8 @@ inline string RunComptime(const Ast::ComptimeRequest &rq, string &name, const Co
             // `@decls <hash>`: the program read the declarations table.
             if (line.compare(0, 7, "@decls ") == 0)
                 ok = line.substr(7) == ComptimeHashHex(ComptimeDecls(*env.outer));
+            else if (line.compare(0, 7, "@value ") == 0)
+                rq.type = line.substr(7);   // A value's type, as the program that made it spells it.
             else
                 ok = line.size() > 17 && ComptimeFileHash(line.substr(17)) == line.substr(0, 16);
         }
@@ -169,6 +221,11 @@ inline string RunComptime(const Ast::ComptimeRequest &rq, string &name, const Co
         ResolveTypeNames(sub);
         if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
         if (!sub.errors.empty()) fail("the program this #run runs has errors");
+        if (rq.value) {
+            if (!sub.baketype) fail("the #run gave no value");
+            rq.type.clear();
+            sub.baketype->Dump(rq.type);
+        }
         Optimizer opt(sub, 0);
         string_view runtime_ext_text;
         for (auto &rf : runtime_files)
@@ -195,10 +252,18 @@ inline string RunComptime(const Ast::ComptimeRequest &rq, string &name, const Co
         };
         hooks.decls = [](int64_t *n) -> const char * {
             auto &r = *ComptimeRun::current;
-            if (!r.usedecls) r.decls = ComptimeDecls(*r.outer);
+            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables); r.decls = r.tables.text; }
             r.usedecls = true;
             *n = (int64_t)r.decls.size();
             return r.decls.data();
+        };
+        hooks.table = [](int64_t which, int64_t *n) -> const char * {
+            auto &r = *ComptimeRun::current;
+            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables); r.decls = r.tables.text; }
+            r.usedecls = true;
+            if (which < 0 || which >= DT_COUNT) return nullptr;
+            *n = (int64_t)r.tables.tab[which].size();
+            return r.tables.tab[which].data();
         };
         if (env.limit > 0)
             hooks.expired = []() {
@@ -257,8 +322,16 @@ inline string RunComptime(const Ast::ComptimeRequest &rq, string &name, const Co
         run.reads.erase(std::unique(run.reads.begin(), run.reads.end()), run.reads.end());
         for (auto &path : run.reads) Append(saved, ComptimeFileHash(path), " ", path, "\n");
         if (run.usedecls) Append(saved, "@decls ", ComptimeHashHex(run.decls), "\n");
+        if (rq.value) Append(saved, "@value ", rq.type, "\n");
         Append(saved, "---\n", text);
         WriteFileMakingDirs(entry, saved);   // A cache that cannot be written is only slower.
+    }
+    if (rq.value) {
+        if (env.stats) {
+            (cached ? env.stats->hits : env.stats->runs)++;
+            env.stats->ms += chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
+        }
+        return text;
     }
     // The text as compiled is a file beside the including file (or in --dump-comptime's
     // directory), under the name diagnostics, run-time aborts and a debugger's #line give:
@@ -298,5 +371,5 @@ void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const str
     env->exe = exe;
     env->cacheonly = true;
     env->outer = &ast;
-    ast.comptime = [env](const Ast::ComptimeRequest &rq, string &name) { return RunComptime(rq, name, *env); };
+    ast.comptime = [env](Ast::ComptimeRequest &rq, string &name) { return RunComptime(rq, name, *env); };
 }

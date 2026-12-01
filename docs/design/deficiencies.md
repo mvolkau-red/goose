@@ -5,13 +5,18 @@ line says where it showed up. Ordered by area; within an area, the most limiting
 
 ## Comptime
 
-1. **No baked data.** `#run` only splices source text. There is no `let T = #run f();`
-   constant (phase 2), so a table must be printed as Goose literals and parsed again. The cost
-   grows with the size of the table.
-2. **No `#run` inside a function body** (phase 2); it is a parse error.
-3. **Only text crosses the boundary.** `comptime.decls` returns tab-separated rows, not typed
-   structs. Typed bodies, effects and def-use (P3) are not exposed, so metaprograms cannot
-   check linearity, effects or contracts on bodies.
+1. Fixed: `let T = #run f();` bakes what `f` returns as static data (a number, struct or
+   fixed array as itself, a `T[>..]` or slice of flat fixed-size elements as a `const T[:]`),
+   with no printing and parsing of literals. What is left: the value is flat data (no
+   references, no `T[]`, no limited arrays, no nested resizables), and its type must be
+   spellable in the including file.
+2. Fixed: `#insert #run` stands in a function body, as statements or as an expression, and
+   `#run` as a value anywhere in an expression. The run's program still sees nothing of the
+   body: its arguments are literals and what the generator's modules define.
+3. Partly fixed: `comptime.decl_*` give the declarations as flat structs (functions with
+   parameter, return and clause rows, flags as bits). Types are still text as written, before
+   names resolve. Typed bodies, effects and def-use (P3) are not exposed, so metaprograms
+   cannot check linearity, effects or contracts on bodies.
 4. **No shared state between `#run`s.** A first directive cannot set options for later ones;
    the workarounds are a file or `decls`.
 5. **No threads or native packages at comptime** (TinyCC). They are refused with an error.

@@ -1754,7 +1754,7 @@ int Main(int argc, char **argv) {
         ComptimeStats ctstats;
         ComptimeEnv ctenv { stdlibdirs, exe, dumpcomptime, &ctstats, &ast };
         ctenv.limit = comptimelimit;
-        ast.comptime = [&](const Ast::ComptimeRequest &rq, string &name) {
+        ast.comptime = [&](Ast::ComptimeRequest &rq, string &name) {
             return RunComptime(rq, name, ctenv);
         };
         ParseProgram(ast, filename, stdlibdirs, DirOf(exe));
