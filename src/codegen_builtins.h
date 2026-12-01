@@ -52,6 +52,15 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
     auto an = c->ArgNodes();
     auto ln = c->line;
     switch ((BuiltinKind)c->builtin) {
+        case B_PUSH: case B_APPEND: case B_POP: case B_POP_N: case B_RESIZE: case B_CLEAR: {
+            auto rt = an[0]->exprtype;
+            if (rt && rt->kind == TY_REF) rt = rt->ref->sub;
+            if (rt && IsColsArr(rt)) return EmitColsOp(c, an, ln);
+            break;
+        }
+        default: break;
+    }
+    switch ((BuiltinKind)c->builtin) {
         case B_PRINT: {
             // The whole line, newline included, is rendered before any of
             // it is written, so an argument that prints on its own (a call)

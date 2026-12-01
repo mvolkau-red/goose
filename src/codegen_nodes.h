@@ -336,6 +336,7 @@ inline string Binary::CgX(CodeGen &cg) {
 }
 
 inline string Dot::CgX(CodeGen &cg) {
+    if (colidx >= 0) return cg.GenColumn(this);
     if (variantconst) {
         auto et = exprtype;
         auto ei = einst;
@@ -926,6 +927,14 @@ inline void Assign::CgStmt(CodeGen &cg) {
     auto quiet = op == T_ASSIGN && !pointee && cg.QuietValue(rhs) && !cg.HasStmts(lval);
     auto lv = quiet || !cg.StableDest(lval) ? cg.GenLocNow(lval) : cg.GenLoc(lval);
     if (pointee) cg.DerefLoc(lv);
+    // A whole row of a columns array is stored to each of its columns.
+    if (!lv.colbase.empty()) {
+        if (op != T_ASSIGN) cg.Fail(line, "internal: compound assignment to a row of a columns array");
+        auto t = cg.T();
+        cg.FixedLocal(lv.t, t, cg.GenXD(rhs, lv.t));
+        cg.ColScatter(lv.t, lv.colbase, lv.colix, t);
+        return;
+    }
     // Resolve the destination before the RHS can rebind a reference or
     // change an index used by its C lvalue expression. A resizable one is
     // also its count and its stack, which a reference that can be rebound

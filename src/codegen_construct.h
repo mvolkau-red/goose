@@ -441,6 +441,7 @@ inline void CodeGen::GenConstruct(Node *n, const string &stk, TypeExpr *want, co
         else EmitValStore(stk, target, GenXD(n, target));
         return;
     }
+    if (GenColsConstruct(n, stk, want ? want : n->exprtype, lenlv)) return;
     // An inlined body's named result reaching the destination it was
     // bound to (OpenIbNrvo): the elements are in place, so all that is
     // left is the count or the reserved prefix. Any other use of that
@@ -826,6 +827,13 @@ inline void CodeGen::GenArrayFromLoc(Loc lv, TypeExpr *et, const string &stk, Li
     auto v = ArrayView(lv);
     auto nn = T();
     L("int64_t ", nn, " = ", v.len, ";");
+    if (IsColsArr(et) && !lenlv.empty()) {
+        if (lenlv.size() < 4 || lenlv.compare(lenlv.size() - 4, 4, ".len") != 0)
+            Fail(ln, "internal: a columns array copied through a reference");
+        EmitColsCopy(et, lenlv.substr(0, lenlv.size() - 4), stk, cat("(uint8_t *)(", v.elems, ")"), nn);
+        L(lenlv, " = ", nn, ";");
+        return;
+    }
     EmitArrayCount(stk, et, lenlv, nn, true);
     EmitCopyElems(stk, et->arr->sub, v.elems, nn);
 }
@@ -845,6 +853,10 @@ inline void CodeGen::EmitRzCopy(Loc lv, TypeExpr *et, const string &stk, const s
         L(lenlv, " = ", src, ";");
         auto dh = FoTailHdr(et, lenlv), sh = FoTailHdr(et, src);
         L(dh, ".base = ", Top(stk), ";");
+        if (IsColsArr(FoTailArr(et))) {
+            EmitColsCopy(FoTailArr(et), dh, stk, cat(sh, ".base"), cat(sh, ".len"));
+            return;
+        }
         EmitCopyElems(stk, FoTailArr(et)->arr->sub, cat(sh, ".base"), cat(sh, ".len"));
         return;
     }

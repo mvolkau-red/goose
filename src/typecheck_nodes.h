@@ -223,6 +223,9 @@ inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
         return t;
     };
     auto atslice = expected && expected->kind == TY_SLICE;
+    if (expected && IsColsArr(expected) && (fillval || !elems.empty()))
+        tc.Error(this, cat(tc.TypeStr(expected), " starts empty: build it with push, resize or "
+                           "append (a columns array takes no literal of rows)"));
     if (expected && expected->kind == TY_ARRAY) {
         elem = expected->arr->sub;
         if (expected->arr->akind == A_FIXED) wantcount = tc.ArraySize(expected->arr);
@@ -520,6 +523,17 @@ inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
         if (t->kind == TY_ARRAY || t->kind == TY_SLICE)
             tc.Error(this, cat(".", name, " is not available on ", tc.TypeStr(t)));
     }
+    if (IsColsArr(t)) {
+        auto w = ov.writable && !t->cq;
+        if (auto st = tc.ColumnSlice(this, t, w)) {
+            Val v;
+            v.type = st;
+            v.SetProv(ov);
+            v.writable = w;
+            v.reusable = false;
+            return v;
+        }
+    }
     TypeCheck::LVal lv;
     lv.type = t;
     lv.SetProv(ov);
@@ -548,6 +562,9 @@ inline Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
             tc.Error(this, "slices of variable-size elements can only be re-sliced "
                            "whole ([..])");
     } else if (lv.type->kind == TY_ARRAY) {
+        if (IsColsArr(lv.type))
+            tc.Error(this, cat("cannot slice ", tc.TypeStr(lv.type), ": its rows are scattered over "
+                               "its columns; slice a column (", tc.ExprStr(obj), ".name[a..b])"));
         elem = lv.type->arr->sub;
         if (tc.ClassOf(elem) != SC_FIXED && (lo || hi))
             tc.Error(this, "arrays of variable-size elements can only be sliced "

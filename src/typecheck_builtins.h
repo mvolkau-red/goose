@@ -210,6 +210,8 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                              "a reference"));
             if (ClassOf(v.type) == SC_ROOT)
                 Error(c, "root owners cannot be copied; bind a reference instead");
+            if (IsColsArr(v.type))
+                Error(c, "an array of a columns struct is not copied yet; append it to an empty one");
             if (v.type->kind == TY_SLICE)
                 Error(c, "copy takes a value or a reference, not a slice");
             if (!av.lvalue && !IsPlainRef(av.type))
@@ -368,6 +370,8 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
         if ((d.flags & BF_WRITE) && !rv.writable)
             NotWritable(c, args[0], cat("cannot .", d.name, " through a non-writable value "
                                         "(let, const, or a read-only instantiation, §9.5)"));
+        // A row operation writes every column, a sealed one included.
+        if ((d.flags & BF_WRITE) && recvarr && IsColsArr(recvarr)) SealedRowWrite(c, recvarr, d.name);
         // A reference that may point at such a pool, but is not a pool
         // reference, says so.
         auto notpoolref = [&](int ru) -> string {
@@ -660,6 +664,9 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                 if (t2->kind == TY_ARRAY) selem = t2->arr->sub;
                 if (t2->kind == TY_SLICE) selem = t2->sub;
                 if (av.strlit) selem = ast.inttypes[IS_U8];
+                if (recvarr && IsColsArr(recvarr) && (al || !IsColsArr(t2)))
+                    Error(c, cat(".", d.name, " takes another ", TypeStr(rv.type), " (a columns "
+                                 "array appends from one), got ", TypeStr(av.type)));
                 if (!selem || !TypeEq(selem, elem))
                     Error(c, cat(".", d.name, " takes an array or slice of ",
                                  TypeStr(elem), ", got ", TypeStr(av.type)));
@@ -722,6 +729,8 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             c->rettypes.push_back(v.type);
             break;
         case 'r':
+            // A row has no address (IsColsArr): push gives no reference.
+            if (recvarr && IsColsArr(recvarr)) break;
             // An element that is itself a reference gives the one it holds,
             // loaded if relative, as `&` of it does: there are no references
             // to references (§3.8).
@@ -855,6 +864,9 @@ inline void TypeCheck::CheckPrintable(Call *c, const char *what, vector<Node *> 
     auto &a = args[i];
     auto av = CheckValue(a, nullptr);
     NoUntypedEmptyArray(av, a, what);
+    if (IsColsArr(IsPlainRef(av.type) ? av.type->ref->sub : av.type))
+        Error(a, cat(what, " does not render an array of a columns struct: print a column, "
+                     "or the rows one by one"));
     // A reference is rendered as its pointee, so the links of a copy would
     // be followed from the copy.
     NoRelRefTempRead(a, av);

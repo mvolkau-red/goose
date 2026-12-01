@@ -257,6 +257,9 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
 /* Growth from the data stack whose top is `at` that no region could hold,
    reported as the fault handler reports an overrun into the guard gap. */
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
+/* Where the columns of an array of a columns struct go (runtime_impl.h). */
+GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t **end,
+                              int write);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
 GS_API GS_NORETURN void gs_divfail(const char *file, int line);
 GS_API GS_NORETURN void gs_divovf(const char *file, int line);
@@ -1692,6 +1695,9 @@ typedef struct {
        be uncommitted: skipped by growth or decommitted by slice_pool's
        trim. Unused on POSIX, where the kernel supplies pages on touch. */
     uint8_t *committed;
+    /* Holds the columns of an array of a columns struct, whose pages lie above
+       the stack's top: gs_trim_memory leaves the region alone. */
+    int cols;
 } gs_region;
 static GS_TLS gs_region *gs_regions;
 static GS_TLS volatile long gs_nregions;
@@ -2187,6 +2193,7 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
     gs_regions[i].size = usable + gs_region_gap;
     gs_regions[i].stack = stack;
     gs_regions[i].committed = p;
+    gs_regions[i].cols = 0;
     gs_nregions = i + 1;  /* Publish only the initialized entry. */
 
 )GSRT"
@@ -2200,6 +2207,60 @@ R"GSRT(    /* Region bases agree in their low 16 or more address bits (Windows
     long colors = 4096 / 64;
     size_t pad = (size_t)(i % colors) * 64;
     return p + pad;
+}
+
+)GSRT"
+R"GSRT(/* Column arrays (docs/design/multi_column.md): the n columns of an array of a
+   columns struct, with element sizes sz[0..n), share the rest of the region
+   the data stack top `at` lies in. Each takes the same number of rows, the
+   most the region holds, and the last column ends where the region does, so
+   running past the rows faults in the guard gap, as any growth does, before
+   it can touch another column. The columns below it start at addresses that
+   differ in their low 12 bits by a multiple of 4096 / n, so a loop storing to
+   one column and loading from another does not run into 4K aliasing. Column
+   0's address is the array's base; column k's lies in the word at base - 8k.
+   Returns the base and writes the words when `write` is set. The stack's top
+   stays where it is: a columns array that is dead when the stack is used again
+   is overwritten as any array is, and one that is live has nothing built over
+   it (the checker keeps a resizable topmost), but its pages lie above the top,
+   so the region is marked for gs_trim_memory to leave alone. The result
+   depends on `at` and the sizes alone, so the code that builds an array in a
+   place another call filled in finds its base again. */
+#define GS_MAX_COLS 32
+GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t **end,
+                              int write) {
+    uint8_t *e = NULL;
+    for (long i = 0; i < gs_nregions; i++) {
+        gs_region *r = &gs_regions[i];
+        if (at >= r->base && at < r->base + r->usable) {
+            e = r->base + r->usable;
+            if (write) r->cols = 1;
+            break;
+        }
+    }
+    if (!e || n < 1 || n > GS_MAX_COLS) gs_panic("column array on a stack outside any region");
+    int64_t total = 0;
+    for (int64_t k = 0; k < n; k++) total += sz[k];
+    int64_t slack = n * (4096 + 8);
+    if (e - at <= slack + total) gs_stack_overflow(at);
+    int64_t rows = (int64_t)((e - at) - slack) / total;
+    uint8_t *c[GS_MAX_COLS];
+    uintptr_t step = (uintptr_t)(4096 / n) & ~(uintptr_t)63, rlast = 0;
+    uint8_t *pos = e;
+    for (int64_t k = n - 1; k >= 0; k--) {
+        pos -= rows * sz[k];
+        if (k == n - 1) {
+            rlast = (uintptr_t)pos & 4095;
+        } else {
+            uintptr_t want = (rlast + 4096 - (uintptr_t)(n - 1 - k) * step) & 4095;
+            pos -= ((uintptr_t)pos - want) & 4095;
+        }
+        c[k] = pos;
+    }
+    if (write)
+        for (int64_t k = 1; k < n; k++) memcpy(c[0] - 8 * k, &c[k], sizeof(uint8_t *));
+    *end = e;
+    return c[0];
 }
 
 )GSRT"
@@ -2251,6 +2312,7 @@ GS_API uint8_t gs_trim_memory(void) {
     int ok = 1;
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
+        if (r->cols) continue;
         uintptr_t base = (uintptr_t)r->base, top = (uintptr_t)r->stack->top;
         /* A top outside its own region is a compiler or runtime bug, not
            something the OS refused: carrying on could discard live data. */

@@ -1,6 +1,6 @@
 # Column structs: several parallel arrays in one growable
 
-Status: proposal, not implemented (2026-11-30). Inputs: [research_dictionary.md](research_dictionary.md) "Result",
+Status: implemented on branch dod (2026-12-01), with the deviations under "Implementation notes" at the end and the numbers under "Result". Inputs: [research_dictionary.md](research_dictionary.md) "Result",
 [soa.md](soa.md), [root_structs.md](root_structs.md), [nested_growth.md](nested_growth.md) 4.5,
 [ownership.md](ownership.md) 11 (`sealed`), ImTools.cs of FastExpressionCompiler (`SmallMap`, `SmallSet`).
 
@@ -40,7 +40,7 @@ Nothing says that region must hold one array.
 | (c) groups in one array | Swiss-style `{ tags: u32[8], slots: KV[8] }[>..<]` | today | 0 | measured **slower** at 1M on every op (insert 0.81, hit 0.93, miss 0.88): 160 B groups, `i >> 3`, `i & 7` |
 | (d) zero-size fields | `struct E {}` takes 0 bytes as a field or column | `dictionary<K, E>` | ~150-250 lines | `dictionary<u64, E>` slot 16 -> 8 B (+4 B tag column) |
 
-**(a) placement inside the region: split, not packed.** The packed form (`[col0 cap][col1 cap]`,
+**(a) placement inside the region: split, not packed.** (The stack's top is left where it was rather than set to the region end, see the implementation notes.) The packed form (`[col0 cap][col1 cap]`,
 moved apart on growth) is the obvious one and breaks §1.2: every growth past capacity moves
 columns 1..N-1, so a push would invalidate views like a shrink. The region above a live resizable
 already belongs to it up to the end of the reservation (§1.3(2)). At construction the group takes
@@ -211,3 +211,16 @@ kernel) to check the stagger.
 Not checked: the split placement on wasm (no reservation: it would need the packed, moving form
 behind a capacity check); per-column `trim_memory`; `for &r in xs` as a place alias (soa.md's first
 extension) is left out.
+
+## Implementation notes (2026-12-01)
+
+What was built is the design with these differences.
+
+* **The header is the ordinary `{ base, len }`.** `base` is column 0's address and column k >= 1 is in the word at `base - 8k`, written by the runtime's `gs_cols_place` into the slack below column 0. No new header type, so every path that reads `.base` and `.len` (views, hoists, fat references, frame objects) works unchanged, and a column slice is `{ base_k, len }`. The cost is one load per column access, which a C compiler hoists out of a loop that stores nothing through a byte pointer.
+* **The stack's top is not moved.** The design set it to the region end; that breaks the stack sharing the allocator does by liveness (a second columns array on the stack of one whose last use is past found no room). The top stays at the base, a live array has nothing built over it by the topmost rule, and `gs_cols_place` marks the region so `trim_memory` leaves it alone (its per-column trim stays the todo).
+* **Only the growable kinds `T[>..]` and `T[>..<]`.** `T[..k]` and `T[k]` (SmallMap's inline head) are not built, so the SmallMap sample keeps one growable array and has no head scanned without probes.
+* **Not supported, each an error naming the way round:** a literal of rows, `copy` and printing a columns array, a by-value parameter, `for r in xs` (the loop over rows by value; iterate a column), a slice of rows and anything that takes an address of a row. Results work (a named result is built where it is wanted, another is placed and copied column by column).
+* **The checker types an array of a columns struct as the array of the row struct,** with `xs.col` a `Dot` that is a value (`Dot::colidx`), so rows read and write as elements, `xs[i].col` is `xs.col[i]`, and the bounds-check pass finds one length (`LenTermOf` of a column is the array's).
+* **A row `Loc` carries the base and the checked index** in two C variables (`Loc::colbase`, `colix`); a field step selects a column, a whole-row read gathers, a whole-row store scatters, last column first.
+* **Wasm** has no region to divide, so it needs the packed fallback the design names: columns at fixed offsets in one allocation that a growth moves (a capacity check on the push, and views dying at a growth as at a shrink). Nothing of it is written. `goose run` (the TinyCC JIT) works as the native build does; the runtime helper is in its symbol table.
+* **Tree-sitter's grammar** is not updated (its generated parser is not rebuilt here); the VS Code grammar and the compiler's parser, formatter, dump and language server accept `columns struct`.

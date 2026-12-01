@@ -856,7 +856,9 @@ time. Spec §3.3.
   or an enum payload, or passed or returned by value. References to roots
   follow the ordinary reference rules.
 * **Zero-size** values (`T[0]`, `T[..0]`, a variant with no fields) exist
-  only as values of their own, never as a field or an element.
+  only as values of their own, never as a field or an element. An empty
+  struct (`struct E {}`) may be a field and takes no bytes there, so a
+  `dictionary<u64, E>` slot is its key alone.
 
 No type contains itself by value, directly or through other types. It may
 refer to itself through a reference or a slice, which are fixed-size
@@ -1349,6 +1351,49 @@ main [7] 1
 ```
 
 Spec §3.4, Appendix C.2.
+
+### Columns structs
+
+A `columns struct` is an ordinary struct whose arrays store each field in a
+column of its own, which is the layout that loops over one field, and lookups
+that read a tag before a key, want. The struct is a value as any other; the
+columns are the arrays `T[>..]` and `T[>..<]` of it, which are as usable as an
+array of any struct (a variable, a reference parameter, a result, the tail of a
+struct) and share one length:
+
+```goose
+columns struct Particle { x: f32, y: f32, alive: bool }
+
+fn spawn(ps: Particle[>..<]&, n: i64) {
+    for i in n { ps.push(Particle { i, 0.0, i % 3 != 0 }); }
+}
+
+fn step(ps: Particle[>..<]&, dy: f32) {
+    for &y in ps.y { y += dy; }          // one column: the others are not touched
+}
+
+fn main() {
+    var ps: Particle[>..<] = [];
+    spawn(ps, 6);
+    step(ps, 0.5);
+    var live = 0;
+    for a in ps.alive { if a { live++; } }
+    ps[0] = Particle { 9.0, 9.0, true };  // a whole row
+    print(ps.len, " ", live, " ", ps.x[5], " ", ps[1].y, " ", ps[0]);
+}
+```
+
+```
+6 4 5.0 0.5 Particle { 9.0, 9.0, true }
+```
+
+`ps.y` is the slice of the column, so every slice function and loop takes it.
+`push`, `pop`, `resize`, `clear` and `append` act on every column, and
+`ps[i]` reads and writes a whole row by value; a row has no address, so there
+is no `&ps[i]`. `sealed` on a column keeps it, and the row operations that
+write it, to its file. A field of no bytes (`struct E {}`) has no column, so a
+`dictionary<K, E>` is a set whose slot is its tag and its key. Spec §3.4,
+Appendix C.2; [design](design/multi_column.md).
 
 ### Root structs
 

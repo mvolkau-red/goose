@@ -5,7 +5,7 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#strings" },
-    { "match": "\\broot\\b(?=\\s+struct\\b)", "name": "storage.modifier.goose" },
+    { "match": "\\b(?:root|columns)\\b(?=\\s+struct\\b)", "name": "storage.modifier.goose" },
     { "match": "\\bdeprecated\\b(?=\\s+(\"[^\"]*\"\\s+)?(checkfree|inline|simd|recursive|export|extern|fn|thread_fn)\\b)", "name": "storage.modifier.goose" },
     { "match": "#\\s*(?:insert|run)\\b", "name": "keyword.control.directive.goose" },
     { "include": "#declarations" },
