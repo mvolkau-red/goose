@@ -233,36 +233,36 @@ How to read the numbers: the machine had load 12-30 on 12 threads (other session
 
 First the layout landed with three columns `tag`, `key`, `val` (so the existing test could keep reading `d.slots[i].key`); its hits lost, and the owner's decision was to take the design's `kv` column and change the three lines of `stdlib_dictionary_hashed.goose` that read the key. Both were measured: base/new, least and median of the pairs.
 
-| 1M | 3 columns | `kv`, run 1 | `kv`, run 2 (final stdlib, a build running beside it) |
+| 1M | 3 columns | `kv`, run 1 | `kv`, final stdlib, quiet machine |
 |---|---|---|---|
-| insert | 1.10, 1.10 | 0.99, 1.02 | 3.03, 1.31 |
-| insert, reserved | 1.20, 1.01 | 0.98, 0.99 | 0.74, 1.06 |
-| hit | **0.51, 0.66** | 1.04, 0.80 | 1.41, 1.34 |
-| hit, random order | 0.90, 0.85 | 1.04, 0.90 | 1.47, 1.16 |
-| **miss** | 1.97, 1.94 | **3.07, 2.71** | 2.43, 1.57 |
-| churn (remove + insert) | 1.05, 1.03 | 0.87, 0.99 | 1.28, 1.23 |
-| churn, 100 entries | 0.84, 0.92 | 0.93, 0.97 | 0.81, 1.20 |
-| iterate | 0.98, 0.98 | 1.07, 1.08 | 0.97, 1.16 |
-| set dictionary<u64, E>, insert + miss | 1.20, 1.20 | 1.12, 1.23 | 1.08, 1.12 |
-| str insert / hit / **miss** | 1.20 / 0.89 / 1.92 | 1.11 / 0.95 / 1.81 | 1.04 / 0.91 / 1.78 |
-| str churn / iterate | 0.77, 1.00 / 1.09, 1.03 | 1.10, 1.08 / 1.12, 1.31 | 1.15, 1.23 / 1.04, 1.13 |
+| insert | 1.10, 1.10 | 0.99, 1.02 | 1.12, 1.20 |
+| insert, reserved | 1.20, 1.01 | 0.98, 0.99 | 0.87, 0.76 |
+| hit | **0.51, 0.66** | 1.04, 0.80 | 0.97, 0.93 |
+| hit, random order | 0.90, 0.85 | 1.04, 0.90 | 1.04, 0.98 |
+| **miss** | 1.97, 1.94 | **3.07, 2.71** | 1.86, 1.74 |
+| churn (remove + insert) | 1.05, 1.03 | 0.87, 0.99 | 1.21, 1.13 |
+| churn, 100 entries | 0.84, 0.92 | 0.93, 0.97 | 1.09, 1.09 |
+| iterate | 0.98, 0.98 | 1.07, 1.08 | 1.07, 1.07 |
+| set dictionary<u64, E>, insert + miss | 1.20, 1.20 | 1.12, 1.23 | 1.41, 1.19 |
+| str insert / hit / **miss** | 1.20 / 0.89 / 1.92 | 1.11 / 0.95 / 1.81 | 1.09 / 1.07 / 1.19 |
+| str churn / iterate | 0.77, 1.00 / 1.09, 1.03 | 1.10, 1.08 / 1.12, 1.31 | 0.98, 1.15 / 1.01, 1.01 |
 
-| 100K (`kv`, final stdlib) | least, median |
+| 100K (`kv`, final stdlib, quiet machine) | least, median |
 |---|---|
-| insert / reserved | 1.25, 1.07 / 1.69, 1.67 |
-| hit / random order | 0.96, 1.04 / 0.92, 0.96 |
-| **miss** | **1.67, 1.91** |
-| churn / 100 entries | 1.14, 1.13 / 1.05, 0.98 |
-| iterate | 1.03, 0.95 |
-| set insert + miss | 1.14, 1.47 |
-| str insert / hit / **miss** | 1.31, 1.15 / 1.12, 1.17 / **1.96, 2.22** |
-| str churn / iterate | 1.34, 1.44 / 1.26, 1.24 |
+| insert / reserved | 1.14, 1.10 / 1.48, 1.53 |
+| hit / random order | 1.01, 0.93 / 0.93, 0.98 |
+| **miss** | **1.60, 1.61** |
+| churn / 100 entries | 1.21, 1.21 / 1.07, 1.01 |
+| iterate | 1.01, 1.08 |
+| set insert + miss | 1.11, 1.21 |
+| str insert / hit / **miss** | 1.19, 1.26 / 1.18, 1.00 / **2.18, 2.20** |
+| str churn / iterate | 1.52, 1.41 / 1.06, 1.06 |
 
-Misses are 1.6-3x faster (strings 1.8-2.2x) and nothing else loses by more than the noise: hits are 0.8-1.4x, random-order hits 0.9-1.5x, inserts 1.0-1.3x. The three-column layout lost hits at 1M (0.5-0.9: tag, key and value on three lines); the `kv` column keeps a hit on two. The 100-entry window (everything in L1 and L2) is 0.81-1.2, the one place the split shows. [bench/research/dictionary_3col.goose](../../bench/research/dictionary_3col.goose) is the three-column file, to measure it again. The second `kv` run shared the machine with a compiler build and a test suite (load 30), and its 1M insert (3.03x) and 100-entry (0.81x) cells are outliers of that; run 1 is the quieter.
+Misses are 1.6-3x faster (strings 1.2-2.2x) and nothing else loses by more than the noise: hits 0.93-1.04, random-order hits 0.93-1.04, inserts 1.1-1.2x, churn 1.2x, the 100-entry window 1.0-1.1x. The three-column layout lost hits at 1M (0.5-0.9: tag, key and value on three lines); the `kv` column keeps a hit on two. [bench/research/dictionary_3col.goose](../../bench/research/dictionary_3col.goose) is the three-column file, to measure it again. The final run is the quiet one (load 8, run alone under the machine's heavy-job lock, 7 and 5 pairs); the earlier ones shared the machine with builds, and the miss gain there (3x) is the high end of what the layout measured, 1.9x at 1M here.
 
 ### Set against the hand-written 8-byte table
 
-`dictionary<u64, E>` insert + miss against the hand table in the same program: 1.45x slower today in research_dictionary.md (old compiler, 16 B slots), 235.6 vs 182.1 (1.29x) with the base dictionary here at 1M and 195.9 vs 173.2 (**1.13x**, target under 1.2x) with three columns; the final `kv` layout measured 256.3 vs 254.9 (1.01x) at 1M in the loaded run 2 and 111.8 vs 98.1 (1.14x) at 100K.
+`dictionary<u64, E>` insert + miss against the hand table in the same program: 1.45x slower today in research_dictionary.md (old compiler, 16 B slots); in the final quiet run 116.0 vs 109.7 ns (**1.06x**, target under 1.2x) at 1M and 72.8 vs 57.8 (1.26x) at 100K, where the base dictionary (also 12 B slots here) was 163.0 vs 125.4 (1.30x) and 80.8 vs 60.8 (1.33x). With three columns it was 1.13x at 1M.
 
 ### Memory
 
@@ -278,4 +278,4 @@ dict_bench, Goose to C (CPU, least of 3), C lines, gcc -O2 -c (CPU, least of 3),
 
 ### Not checked
 
-The numbers are of a machine under heavy load, with 5-7 pairs; wasm, Windows/MSVC and TinyCC speed are not measured (the TinyCC JIT runs every fixture; the whole suite passes); the base for the set's old 16 B slot is the research's figure, not a new run.
+The first tables are of a machine under heavy load, the final `kv` run of a quiet one, with 5-7 pairs; wasm, Windows/MSVC and TinyCC speed are not measured (the TinyCC JIT runs every fixture; the whole suite passes); the base for the set's old 16 B slot is the research's figure, not a new run.
