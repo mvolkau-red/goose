@@ -1,4 +1,4 @@
-// error: #insert #run is for file scope
+// error: the #run's program aborted: the generator gave up
 import std;
 import .comptime_lib.bad;
 

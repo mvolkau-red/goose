@@ -17,3 +17,14 @@ fn emit_broken() {
 fn fail_at() {
     fail("no such action: Frobnicate", "Spec.tla", 12);
 }
+
+// A value's generator that goes wrong, for #run as a value.
+fn abort_value() -> i64 {
+    abort("no value today");
+    return 0;
+}
+
+fn limited_value() -> u32[..4] {
+    var t: u32[..4] = [];
+    return t;
+}

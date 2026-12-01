@@ -160,6 +160,9 @@ def check_builtin_docs_sync(repo):
         if m:
             kind, name, flags = m.groups()
             defs[kind] = (name, flags.strip())
+    # The `__` builtins are the compiler's own (what a #run becomes), not the language's: no reference.
+    internal = {k for k, (n, _) in defs.items() if n.startswith("__")}
+    defs = {k: v for k, v in defs.items() if k not in internal}
 
     m_docs = re.search(r"builtindocs\[\]\s*=\s*\{\n(.*?)\n\};", builtins_text, re.S)
     if not m_docs:
@@ -230,6 +233,8 @@ def check_builtin_docs_sync(repo):
         if not m:
             continue
         kind, forms_raw, doc_raw = m.groups()
+        if kind in internal:
+            continue
         name, flags = defs[kind]
         forms_str = parse_cpp_str(forms_raw)
         cpp_text_docs[name] = parse_cpp_str(doc_raw)
