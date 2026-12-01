@@ -5,6 +5,7 @@
 // caller owns, or as inline u8[..k]. A user key type provides
 // `fn hash(k: key) -> u64` (and `==`), in its own namespace or the global
 // one: `key.hash()` looks in the key type's namespace first (spec §11.1).
+// `fn hash(k: key) -> u64 { hash_fields(k) }` derives it from the fields.
 // A reference value is an optional one, plain or `in pool`: new slots hold
 // default<V>(), which a non-optional reference has none of.
 //

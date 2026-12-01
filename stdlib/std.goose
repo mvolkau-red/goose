@@ -284,6 +284,17 @@ fn hash_combine(seed: u64, h: u64) -> u64 {
     seed ^ (h + 11400714819323198485 + (seed << 6) + (seed >> 2))
 }
 
+// The hash of a struct (or variant payload) from its fields' hashes, in
+// declaration order: each field needs a `hash` overload of its own. A key type
+// opts in with a one-liner, `fn hash(k: key) -> u64 { hash_fields(k) }`, and
+// `dictionary` then takes it. Fields combine in order, so swapped fields hash
+// apart.
+fn hash_fields<T>(v: T) -> u64 {
+    var h: u64 = 0;
+    const for <N, A> in fields<T> { h = hash_combine(h, hash(v.A)); }
+    return h;
+}
+
 // ---- random numbers ---------------------------------------------------------
 // splitmix64: one word of state, which is also the seed.
 

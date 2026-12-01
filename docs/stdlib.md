@@ -211,6 +211,7 @@ fn hash(x: i8) -> u64               // ... one overload per integer type
 fn hash(x: bool) -> u64             fn hash(x: f32) -> u64      fn hash(x: f64) -> u64
 fn hash(s: u8[:]) -> u64            // 8 bytes per multiply; any u8 array coerces
 fn hash_combine(seed: u64, h: u64) -> u64
+fn hash_fields<T>(v: T) -> u64      // hash_combine of the fields' hashes, in order
 ```
 
 These hashes mix all of their input into the low 32 bits. The scalar
@@ -220,13 +221,20 @@ masks those bits to find the home slot and keeps them as the slot's tag.
 A float hashes as its bits, `-0.0` as `0.0`, and an `f32` as the `f64` of
 its value.
 `dictionary` also picks up a `hash` overload for a user key type, declared
-globally or in the key type's namespace (it calls `key.hash()`, §11.1), and
-that overload should do the same, as `hash_combine` of the fields' hashes
-does:
+globally or in the key type's namespace (it calls `key.hash()`, §11.1).
+`hash_fields<T>(v)` writes it for you: it `hash_combine`s the hash of each
+field of a struct (or a variant's payload) in declaration order, through a
+`const for` over `fields<T>`, so the key type opts in with one line and
+keeps no field list to fall behind the declaration. Each field needs a `hash`
+of its own, which a nested key type opts into the same way; `==`, which
+`dictionary` also needs, is built in for structs.
 
 ```goose
 struct key { a: i64, b: i64 }
-fn hash(k: key) -> u64 { hash_combine(hash(k.a), hash(k.b)) }
+fn hash(k: key) -> u64 { hash_fields(k) }
+
+enum shape { circle { r: i64 }, rect { w: i64, h: i64 } }
+fn hash(s: shape) -> u64 { match s { const for <N, V> in variants<shape> { V v => hash_fields(v), } } }
 ```
 
 ### Random numbers
