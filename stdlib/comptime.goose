@@ -55,71 +55,24 @@ const DECL_GENERIC = 64;
 
 extern fn decl_image(which: i64, out: u8[>..]&) = "gs_ct_table";
 
-fn decl_pool() -> u8[>..] {
+// The rows of table `which`, which the compiler gives as an image (a varint byte count, then the elements).
+fn decl_rows<T>(which: i64) -> T[>..] {
     var raw: u8[>..] = [];
-    decl_image(0, raw);
-    let a, ok = from_bytes<u8[>..]>(raw);
+    decl_image(which, raw);
+    let a, ok = from_bytes<T[>..]>(raw);
     return a;
 }
+
+fn decl_pool() -> u8[>..] { return decl_rows<u8>(0); }
 fn decl_str(pool: const u8[:], s: DeclStr) -> const u8[:] { return pool[s.off..s.off + s.len]; }
 
-fn decl_structs() -> DeclStruct[>..] {
-    var raw: u8[>..] = [];
-    decl_image(1, raw);
-    let a, ok = from_bytes<DeclStruct[>..]>(raw);
-    return a;
-}
-fn decl_fields() -> DeclField[>..] {
-    var raw: u8[>..] = [];
-    decl_image(2, raw);
-    let a, ok = from_bytes<DeclField[>..]>(raw);
-    return a;
-}
-fn decl_enums() -> DeclEnum[>..] {
-    var raw: u8[>..] = [];
-    decl_image(3, raw);
-    let a, ok = from_bytes<DeclEnum[>..]>(raw);
-    return a;
-}
-fn decl_variants() -> DeclVariant[>..] {
-    var raw: u8[>..] = [];
-    decl_image(4, raw);
-    let a, ok = from_bytes<DeclVariant[>..]>(raw);
-    return a;
-}
-fn decl_aliases() -> DeclAlias[>..] {
-    var raw: u8[>..] = [];
-    decl_image(5, raw);
-    let a, ok = from_bytes<DeclAlias[>..]>(raw);
-    return a;
-}
-fn decl_globals() -> DeclGlobal[>..] {
-    var raw: u8[>..] = [];
-    decl_image(6, raw);
-    let a, ok = from_bytes<DeclGlobal[>..]>(raw);
-    return a;
-}
-fn decl_fns() -> DeclFn[>..] {
-    var raw: u8[>..] = [];
-    decl_image(7, raw);
-    let a, ok = from_bytes<DeclFn[>..]>(raw);
-    return a;
-}
-fn decl_params() -> DeclParam[>..] {
-    var raw: u8[>..] = [];
-    decl_image(8, raw);
-    let a, ok = from_bytes<DeclParam[>..]>(raw);
-    return a;
-}
-fn decl_rets() -> DeclRet[>..] {
-    var raw: u8[>..] = [];
-    decl_image(9, raw);
-    let a, ok = from_bytes<DeclRet[>..]>(raw);
-    return a;
-}
-fn decl_clauses() -> DeclClause[>..] {
-    var raw: u8[>..] = [];
-    decl_image(10, raw);
-    let a, ok = from_bytes<DeclClause[>..]>(raw);
-    return a;
-}
+fn decl_structs() -> DeclStruct[>..] { return decl_rows<DeclStruct>(1); }
+fn decl_fields() -> DeclField[>..] { return decl_rows<DeclField>(2); }
+fn decl_enums() -> DeclEnum[>..] { return decl_rows<DeclEnum>(3); }
+fn decl_variants() -> DeclVariant[>..] { return decl_rows<DeclVariant>(4); }
+fn decl_aliases() -> DeclAlias[>..] { return decl_rows<DeclAlias>(5); }
+fn decl_globals() -> DeclGlobal[>..] { return decl_rows<DeclGlobal>(6); }
+fn decl_fns() -> DeclFn[>..] { return decl_rows<DeclFn>(7); }
+fn decl_params() -> DeclParam[>..] { return decl_rows<DeclParam>(8); }
+fn decl_rets() -> DeclRet[>..] { return decl_rows<DeclRet>(9); }
+fn decl_clauses() -> DeclClause[>..] { return decl_rows<DeclClause>(10); }
