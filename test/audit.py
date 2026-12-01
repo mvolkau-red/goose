@@ -35,6 +35,7 @@ def check_audit(exe, base):
         code, out, err = tc.run_capture([str(exe), "check", "--audit", "main.goose"], cwd=root)
         if code != 0:
             raise RuntimeError(f"audit: the program does not check:\n{out}{err}")
+        out += err   # the report goes where --stats does, which is stderr under check
         lines = out.replace("\r\n", "\n").split("\n")
         # The file's heading, then its indented lines.
         heads = [i for i, l in enumerate(lines) if l.endswith("ffi.goose (program)")]
