@@ -8,6 +8,7 @@ submodule and an abandoned checkout. A .. in a repository's path stays in the
 cache's pkg/."""
 import os
 import shutil
+import tempfile
 import subprocess
 from pathlib import Path
 
@@ -36,7 +37,12 @@ def check_git_packages(exe, base, *, jit):
                 pass
         shutil.rmtree(path)
 
-    base = (Path(base) / "git-packages").resolve()
+    # Git and lock-file traffic on a Windows drive under WSL (/mnt/c) runs ~30x slower than on
+    # local storage (303 s vs 10 s for this check), so the repositories and the package cache
+    # live in a fixed temp directory, cleaned at the start of each run.
+    local = Path(tempfile.gettempdir()) / f"goose-git-packages-{os.getuid() if hasattr(os, 'getuid') else 0}"
+    home = str(local / "home")
+    base = local / "git-packages"
     rmtree(base)
     # What an earlier run left in the cache, so that this one fetches.
     for cached in (Path(home) / "pkg").glob("gitpkg-*"):
@@ -103,7 +109,7 @@ def check_git_packages(exe, base, *, jit):
 
     # These repositories and their submodule are local; allow Git's file
     # transport only in these test processes, without changing user config.
-    env = dict(os.environ, GIT_ALLOW_PROTOCOL="file")
+    env = dict(os.environ, GIT_ALLOW_PROTOCOL="file", GOOSE_HOME=home)
 
     def goose(*args):
         r = subprocess.run([exe, *args], cwd=base, env=env, capture_output=True, timeout=60)
@@ -121,8 +127,7 @@ def check_git_packages(exe, base, *, jit):
                 workers.append(subprocess.Popen([exe, "fetch", path], cwd=base, env=env,
                                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
             for worker in workers:
-                # 8 fetches race for one lock on a slow or loaded disk: 60 s was too tight there
-                output, _ = worker.communicate(timeout=300)
+                output, _ = worker.communicate(timeout=60)
                 output = tc.decode(output)
                 outputs.append(output)
                 if worker.returncode != 0 or tc.sanitizer_failure(output):
