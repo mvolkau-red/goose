@@ -637,9 +637,11 @@ fn map<T, F>(xs: T[:]) {
     return out;
 }
 
+// The elements with F(x), in order: all of them copied, then compacted by retain.
 fn filter<T, F>(xs: T[:]) -> T[>..] {
     var out: T[>..] = [];
-    for x in xs { if F(x) { out.push(copy(x)); } }
+    out.append(xs);
+    retain(out) { x => F(x) };
     return out;
 }
 
@@ -1138,14 +1140,14 @@ fn swap_remove<A>(xs: A&, i: i64) {
     return v;
 }
 
-// Keeps the elements with F(x), in order.
+// Keeps the elements with F(x), in order. Write then advance: every element is stored at w
+// and w moves by the condition as 0 or 1, so a random condition costs no mispredicted branch.
 fn retain<A, F>(xs: A&) {
     var w = 0;
     for i in xs.len {
-        if F(xs[i]) {
-            xs[w] .= xs[i];
-            w += 1;
-        }
+        let keep = F(xs[i]) as i64;
+        xs[w] .= xs[i];
+        w += keep;
     }
     xs.resize(w);
 }
