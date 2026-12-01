@@ -4948,6 +4948,14 @@ relative of the Linda tuple-space / coordination style.
   `qlimit<T>(n)` gives it one of `n` messages; lowering a limit below what
   the queue holds keeps the messages queued, and puts fail until fewer than
   `n` remain. A limit of zero or less aborts with a runtime diagnostic.
+* **Known pitfall: a queue has no addressee.** A message goes to whichever
+  receiver of its type asks first, not to the one it is for. With two clients
+  that each `qput(Req)` and then `qget<Reply>()`, client A can receive the
+  reply to client B's request (`test/threads/queue_crossed_replies.goose`
+  shows it). This is a limit of the design, not a bug. Until queues can be
+  addressed to a worker, give each receiver a reply type of its own
+  (`struct ReplyA`, `struct ReplyB`: queues are told apart by type), or keep
+  one request outstanding per reply type at a time.
 
 ### 11.3 Dynamic stacks (future)
 
