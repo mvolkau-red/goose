@@ -17,3 +17,23 @@ end-to-end slice.
   see research_net_tina.md. Research inputs: research_data_first_stack.md (Stardust, Acadia).
 - Decides it: requests per second and latency per update for the slice, lines of generated vs
   hand-written code, and whether the SQLite binding or the network layer is the bottleneck.
+
+## Property tests generated from contracts (2026-12-01)
+
+Property tests generated from contracts are a cheap, measurable check against Z3 on the same
+mutants. One contract, three uses: Z3 proves it at compile time where it can, it stays a run-time
+check where it cannot, and it drives generated tests: `requires` filters the generated inputs,
+`ensures` judges each result, seeded and reproducible, with counterexamples like Z3's models.
+
+- Why: automated property-based testing without writing generators or properties by hand; the
+  contracts already say what to test. It brings formal checking down from the ivory tower: the
+  same clause a developer writes for documentation is proved, checked and tested.
+- Ties in: the mutant ladder (V2 per clause: which clause each mutant breaks), Vx's "break every
+  assertion separately", fire counters (V4) and simulation (research_vx_dst.md), checked `pure fn`
+  (a pure body is safe to call with any generated input), comptime generators for input shapes
+  (`fields<T>`, columns structs).
+- Novel part: the comparison is built in. Run both on the same mutants and report, per clause,
+  whether Z3 proved it, a property test broke it, both, or neither: the clauses neither touches are
+  the weak spots, and the cost of each tool is measured on the same code.
+- Decides it: mutant kill rate and CPU time of property tests vs Z3 on the contract fixtures and on
+  real code (stdlib sort, dictionary, the TLA+ checker's tables); being built on branch `pure`.
