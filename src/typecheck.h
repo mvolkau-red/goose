@@ -1752,7 +1752,7 @@ struct TypeCheck {
     Val CheckIntAny(Node *n);
     bool HasRelRefT(TypeExpr *t, bool inpool = false);
     enum RelRefUse { RRU_COPY, RRU_TEMP_READ };
-    bool BuiltWhereReceived(Node *n, size_t result, RelRefUse use);
+    bool BuiltWhereReceived(Node *n, size_t result, RelRefUse use, TypeExpr *dest = nullptr);
     void NoRelRefCopy(Node *n, TypeExpr *t, size_t result = 0, const VarDecl *bind = nullptr,
                       const Val *src = nullptr);
     void NoRelRefTempRead(Node *base, TypeExpr *t, TypeExpr *member);
@@ -1827,6 +1827,8 @@ struct TypeCheck {
     bool CanContain(TypeExpr *t, TypeExpr *of);
     bool CanContainWalk(TypeExpr *t, TypeExpr *of);
     bool MayHoldValueOf(TypeExpr *t, TypeExpr *of);
+    bool LinksInto(TypeExpr *t, TypeExpr *in, TypeExpr *skip = nullptr);
+    void NoLimitedLinkDrop(Node *n, TypeExpr *from, TypeExpr *to);
     bool MaySameType(TypeExpr *a, TypeExpr *b);
     void ReachedThroughRefs(TypeExpr *t, vector<TypeExpr *> &out);
     bool ReachesThroughRefs(TypeExpr *t, TypeExpr *of);
@@ -2156,8 +2158,13 @@ struct TypeCheck {
     // consumes an expression's value it is a value-less expression, like a
     // call to abort, and reads as void.
     Val VoidIfBottom(Val v) {
-        if (!v.type) v.type = ast.voidtype;
+        if (!v.type) v.type = v.nominal ? v.nominal : ast.voidtype;
         return v;
+    }
+    // A branch's value where the branch does not fall through.
+    static void Bottom(Val &v) {
+        if (v.type && v.type->kind != TY_VOID) v.nominal = v.type;
+        v.type = nullptr;
     }
     Val CheckRefOf(Unary *x);
     void FoldInt(TType op, Val &l, Val &r, Val &out, Node *at);
@@ -2819,6 +2826,8 @@ struct TypeCheck {
     void NoteGlobalShrink(Node *at, const string &prefix, VarDef *vd, TypeExpr *bound);
     [[noreturn]] void ThreadIndexError(Node *at, TypeExpr *t);
     void CheckGlobalShrinks();
+    void CheckLinkReuse();
+    bool ZeroIsValue(TypeExpr *t);
     // Whether what a store record leads to may point into the array `arr`
     // of type `arrtype`: its stores followed through the containers they
     // copied and the calls that passed the parameter classes they name.
@@ -3340,6 +3349,7 @@ struct TypeCheck {
         if (library && !exportcount)
             throw CompileError { "--header and --shared require at least one export fn" };
         CheckRoot([&] { CheckGlobalShrinks(); });
+        CheckRoot([&] { CheckLinkReuse(); });
         CheckRoot([&] { SettleParamRootExactness(); });
         CheckRoot([&] { ResolveGrowConflicts(); });
         CheckRoot([&] { VerifyLiterals(); });
@@ -3571,13 +3581,22 @@ struct TypeCheck {
 
     // A `let` global whose references all lead into static data, as a
     // string literal's do: a worker's copy of it views the same read-only
-    // bytes, which no program can tell from a copy of its own (§11.2).
-    bool StaticViewsOnly(VarDef *g) {
+    // bytes, which no program can tell from a copy of its own (§11.2). A
+    // `const` global is such data too, where it holds no references or
+    // only such ones: no instance writes it once the globals are
+    // initialized, before any worker exists (§1.2).
+    bool StaticViewsOnly(VarDef *g, int depth = 0) {
         if (g->isvar) return false;
         if (Reaches(g->type, [](TypeExpr *t) { return IsRelRef(t); }))
             return false;
-        auto statics = [](const Roots &r) {
-            return !r.unknown && r.All([](const RootAlt &a) { return !a.root && a.exact; });
+        auto statics = [&](const Roots &r) {
+            return !r.unknown && r.All([&](const RootAlt &a) {
+                if (!a.exact) return false;
+                auto c = a.root;
+                return !c || (c->isglobal && !c->isvar && c->type && c->type->cq &&
+                              c != g && depth < 8 &&
+                              (IsFlat(c->type) || StaticViewsOnly(c, depth + 1)));
+            });
         };
         auto k = g->type->kind;
         return k == TY_REF || k == TY_SLICE ? statics(g->ref) : statics(g->contents);

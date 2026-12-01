@@ -34,6 +34,7 @@ inline TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
         // constructed only by its own initializer (§11.1): before that has
         // run, no path may start at it, whether it reads or writes.
         if (vd->isglobal) RequireAssigned(vd, n);
+        if (deferbodies) NoteDeferMention(vd);
         id->vdef = vd;
         id->ownmove = false;
         if (vd->owned && vd->assigned && ownassigning != n) UseOwn(vd, n);
@@ -1041,6 +1042,7 @@ inline Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite, bo
         MustFit(v, n, expected);
         NoRelRefCopy(n, expected);
         if (moved && reachable && HoldsOwn(expected)) ConsumeOwn(n, viaref);
+        NoLimitedLinkDrop(n, from, expected);
         if (reachable && expected->kind == TY_FLT) {
             if (IsIntT(from)) ToFloat(n, from, expected);
             else if (litfloat && !TypeEq(from, expected)) RetypeFlex(n, expected);
@@ -3327,27 +3329,29 @@ inline void TypeCheck::CheckStmts(Block *b) {
     blockpos.back().idx = b->stmts.size();
 }
 
-// Whether the code under n names `name`: a variable use, or a call of a
-// nested function whose body does. Syntactic, so a shadowing declaration
-// counts too, which only errs on the safe side.
+// Whether the code under n names `name`: a variable use, or a nested
+// function whose body does, called or passed as a static function argument
+// (§7.6). Syntactic, so a shadowing declaration counts too, which only errs
+// on the safe side.
 inline bool TypeCheck::MentionsName(Node *n, string_view name, set<SFunction *> &seen) {
     if (!n) return false;
-    if (auto id = Is<Ident>(n); id && id->name == name) return true;
+    auto localfn = [&](string_view fname) {
+        for (auto &[si, sf] : localfns)
+            if (sf->name == fname && sf->body && seen.insert(sf).second &&
+                MentionsName(sf->body, name, seen))
+                return true;
+        return false;
+    };
+    if (auto id = Is<Ident>(n)) {
+        if (id->name == name || localfn(id->name)) return true;
+    }
     if (auto fd = Is<FnDecl>(n)) {
         if (fd->sf->body && seen.insert(fd->sf).second &&
             MentionsName(fd->sf->body, name, seen))
             return true;
     }
     if (auto c = Is<Call>(n)) {
-        string_view callee;
-        if (auto id = Is<Ident>(c->callee)) callee = id->name;
-        else if (auto d = Is<Dot>(c->callee)) callee = d->name;
-        if (!callee.empty()) {
-            for (auto &[si, sf] : localfns)
-                if (sf->name == callee && sf->body && seen.insert(sf).second &&
-                    MentionsName(sf->body, name, seen))
-                    return true;
-        }
+        if (auto d = Is<Dot>(c->callee); d && localfn(d->name)) return true;
     }
     auto hit = false;
     n->Children([&](Node *ch) { hit = hit || MentionsName(ch, name, seen); });
