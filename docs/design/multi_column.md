@@ -263,7 +263,7 @@ The 100-entry window is where the split costs a little (0.84-1.06, all of it in 
 
 ### Set against the hand-written 8-byte table
 
-`dictionary<u64, E>` insert + miss against the hand table in the same program: 1.45x slower today in research_dictionary.md (old compiler, 16 B slots), 235.6 vs 182.1 (1.29x) with the base dictionary here at 1M and 195.9 vs 173.2 (**1.13x**, target under 1.2x) with the columns, at 100K 78.4 vs 75.4 (1.04x). The coordinator's layout study measured 1.45x for a plain layout at 1M; the zero-size value column accounts for the difference.
+`dictionary<u64, E>` insert + miss against the hand table in the same program: 1.45x slower today in research_dictionary.md (old compiler, 16 B slots), 235.6 vs 182.1 (1.29x) with the base dictionary here at 1M and 195.9 vs 173.2 (**1.13x**, target under 1.2x) with the columns, at 100K 78.4 vs 75.4 (1.04x).
 
 ### Memory
 
