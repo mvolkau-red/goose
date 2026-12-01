@@ -631,6 +631,12 @@ GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t 
     /* The message the chunk kept ends in "(file:line)", as a contained abort leaves it. Raised
        without a place, gs_fail prints it with the newline it adds, and keeps it as it is for a
        contained worker. */
+    if (msg && gs_contain) {
+        /* Handed over, not copied through gs_fail, which would leave this copy allocated. */
+        gs_contain->msg = msg;
+        gs_contain->len = len;
+        gs_longjmp(gs_contain->jump, 1);
+    }
     if (msg) gs_fail(msg, len, NULL, 0);
 }
 
