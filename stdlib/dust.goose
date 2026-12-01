@@ -407,26 +407,30 @@ fn peek(f: Dust&) -> u8 {
     return if f.pos < f.text.len { f.text[f.pos] } else { 0 };
 }
 
+// Whether a number that ends at `end` is the whole word at the cursor: it is a number, and a
+// word ends there, which saves finding the end of the word first.
+fn number_ends(f: Dust&, end: i64) -> bool {
+    return end > f.pos && (end == f.text.len || delimiter(f.text[end]));
+}
+
 // The integer in the word at the cursor, which is a number with neither a fraction nor an
 // exponent, within lo..hi; the type's name for the errors.
 fn read_ranged(f: Dust&, lo: i64, hi: i64, name: const u8[:]) -> i64 {
     peek(f);
-    let end = word_end(f.text, f.pos);
     let n = json::scan_number(f.text, f.pos);
-    if end == f.pos || n.end != end || !n.is_int { fail(f, "expected", name); return 0; }
+    if !number_ends(f, n.end) || !n.is_int { fail(f, "expected", name); return 0; }
     if n.int < lo || n.int > hi { fail(f, "out of range for", name); return 0; }
-    f.pos = end;
+    f.pos = n.end;
     return n.int;
 }
 
 fn read_float(f: Dust&, max: f64, name: const u8[:]) -> f64 {
     peek(f);
-    let end = word_end(f.text, f.pos);
     let n = json::scan_number(f.text, f.pos);
-    if end == f.pos || n.end != end { fail(f, "expected", name); return 0.0; }
+    if !number_ends(f, n.end) { fail(f, "expected", name); return 0.0; }
     // A float that overflows would be written as null, which does not read back.
     if n.value > max || n.value < -max { fail(f, "out of range for", name); return 0.0; }
-    f.pos = end;
+    f.pos = n.end;
     return n.value;
 }
 
@@ -618,6 +622,8 @@ fn write<T>(out: u8[>..]&, v: T&) {
     write_value(f, v);
 }
 
+// shortcut: a tag with a quote, a backslash or a control byte is written escaped but read back as
+// written, so it does not match; spellings are the program's constants, upgrade by decoding keys.
 fn write_tag(out: u8[>..]&, tag: u8[:]) {
     if bare_word(tag) { out.push('#'); out.append(tag); }
     else { out.append("\"#"); json::format_escaped(out, tag); out.push('"'); }

@@ -1,0 +1,7 @@
+// a price table: one record to a line
+[
+  {id 1 qty 2 ok true price 1.5}
+  {id 2 qty 1 ok false price 10.25}
+  {id 3 qty 4 ok true price 0.5}
+  {id 4 qty 0 ok true price 99.0}
+]
