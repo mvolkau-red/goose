@@ -13,8 +13,12 @@ end-to-end slice.
 - Why: Goose has no database or frontend story yet; one thin slice from the schema to the
   browser shows where the real costs are before choosing a bigger direction (a Goose-native
   data-first engine, CQRS projections compiled from a schema).
-- Open: the `net` part needs its own investigation first (upstream PR 383 is blocking TCP);
-  see research_net_tina.md. Research inputs: research_data_first_stack.md (Stardust, Acadia).
+- The `net` part (research_net_tina.md): keep upstream's blocking `tcp` package (PR 383) as the
+  bottom layer; slice v0 is one acceptor, one hub worker owning every SSE stream, one SQLite
+  writer, no runtime change. The gap that matters is queues: Goose's typed queues are one per type
+  per process, so no worker can be addressed, broadcast to or woken from socket waits; that comes
+  before any event loop. Thread-per-core (Tina, Seastar) only when one core is measured short.
+  Research inputs: research_data_first_stack.md (Stardust, Acadia).
 - Decides it: requests per second and latency per update for the slice, lines of generated vs
   hand-written code, and whether the SQLite binding or the network layer is the bottleneck.
 
