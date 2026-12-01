@@ -47,8 +47,8 @@ fn main() {
     let a = args();
     let n = parse_int(a[1]);
     let steps = parse_int(a[2]);
-    var aos: P[>..] = [];
-    var cols: C[>..] = [];
+    var aos:   P[>..] = [];
+    var cols:  C[>..] = [];
     var cols1: C[>..] = [];
     for i in n {
         let x = (i % 1000) as f32;

@@ -216,8 +216,12 @@ typedef struct {
        trim. Unused on POSIX, where the kernel supplies pages on touch. */
     uint8_t *committed;
     /* Holds the columns of an array of a columns struct, whose pages lie above
-       the stack's top: gs_trim_memory leaves the region alone. */
+       the stack's top (gs_cols_place): where it was placed, its base, its
+       column count and sizes, for gs_trim_memory to trim each column. */
     int cols;
+    uint8_t *colsat, *colsbase;
+    int64_t colsn;
+    const int64_t *colssz;
 } gs_region;
 static GS_TLS gs_region *gs_regions;
 static GS_TLS volatile long gs_nregions;
@@ -715,7 +719,7 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t
         gs_region *r = &gs_regions[i];
         if (at >= r->base && at < r->base + r->usable) {
             e = r->base + r->usable;
-            if (write) r->cols = 1;
+            if (write) { r->cols = 1; r->colsat = at; r->colsn = n; r->colssz = sz; }
             break;
         }
     }
@@ -738,11 +742,32 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t
         }
         c[k] = pos;
     }
-    if (write)
+    if (write) {
         for (int64_t k = 1; k < n; k++) memcpy(c[0] - 8 * k, &c[k], sizeof(uint8_t *));
+        for (long i = 0; i < gs_nregions; i++)
+            if (at >= gs_regions[i].base && at < gs_regions[i].base + gs_regions[i].usable)
+                gs_regions[i].colsbase = c[0];
+    }
     *end = e;
     return c[0];
 }
+
+/* The columns arrays live while a call that can reach gs_trim_memory runs:
+   each frame on the way notes its arrays' headers before the call and
+   releases them after it (gs_cols_mark returns what to release to), so the
+   trim finds how many rows each array has. A header it reads is checked
+   against the region it claims to be placed in, and the longest of those
+   that agree counts, so a note left by a frame that unwound is harmless. */
+typedef struct { uint8_t *base; int64_t len; } gs_colhdr; /* A gs_rhdr. */
+typedef struct { const gs_colhdr *h; } gs_colnote;
+#define GS_MAX_COLNOTES 256
+static GS_TLS gs_colnote gs_colnotes[GS_MAX_COLNOTES];
+static GS_TLS int gs_ncolnotes;
+GS_API int gs_cols_mark(void) { return gs_ncolnotes; }
+GS_API void gs_cols_note(const void *h) {
+    if (gs_ncolnotes < GS_MAX_COLNOTES) gs_colnotes[gs_ncolnotes++].h = (const gs_colhdr *)h;
+}
+GS_API void gs_cols_release(int mark) { gs_ncolnotes = mark; }
 
 /* Returns the pages [start, start + len) of one region to the OS, which
    reads them back as zeros; start and len are page-aligned. Windows
@@ -789,8 +814,27 @@ GS_API uint8_t gs_trim_memory(void) {
     int ok = 1;
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
-        if (r->cols) continue;
         uintptr_t base = (uintptr_t)r->base, top = (uintptr_t)r->stack->top;
+        if (r->cols && (uint8_t *)top == r->colsat) {
+            /* A columns array may be live here: each column keeps the pages of
+               its rows, and the rest of its run is discarded. Without a note
+               to say how many rows there are, the region is left alone. */
+            int64_t rows = -1;
+            for (int j = 0; j < gs_ncolnotes; j++) {
+                const gs_colhdr *h = gs_colnotes[j].h;
+                if (h->base == r->colsbase && h->len >= 0 && h->len > rows) rows = h->len;
+            }
+            if (rows < 0) continue;
+            for (int64_t k = 0; k < r->colsn; k++) {
+                uint8_t *ck = k ? *(uint8_t **)(r->colsbase - 8 * k) : r->colsbase;
+                uint8_t *next = k + 1 < r->colsn ? *(uint8_t **)(r->colsbase - 8 * (k + 1))
+                                                 : r->base + r->usable;
+                uintptr_t s = ((uintptr_t)ck + (uintptr_t)rows * (uintptr_t)r->colssz[k] + page - 1) / page * page;
+                uintptr_t e = (uintptr_t)next / page * page;
+                if (s < e && !gs_discard_pages(s, (size_t)(e - s))) ok = 0;
+            }
+            continue;
+        }
         /* A top outside its own region is a compiler or runtime bug, not
            something the OS refused: carrying on could discard live data. */
         if (top < base || top - base > r->usable)

@@ -2090,9 +2090,10 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
             if (vartype)
                 Error(x, cat("an array's element binds at its element type; a type on a for "
                              "loop's binder is for an integer range or count"));
-            if (IsColsArr(t))
-                Error(x, cat("cannot iterate the rows of ", TypeStr(t), ": a row has no address and the "
-                             "rows are scattered; iterate a column: for v, i in xs.name"));
+            if (IsColsArr(t) && x->byref)
+                Error(x, cat("cannot bind the rows of ", TypeStr(t), " by reference: a row has no address, "
+                             "its fields being columns; bind it by value (for r in xs), or iterate a "
+                             "column: for &v in xs.name"));
             auto elem = t->kind == TY_ARRAY ? t->arr->sub : t->sub;
             elemtype = elem;
             if (intemp) NoRelRefTempRead(x->iter, t, elem);

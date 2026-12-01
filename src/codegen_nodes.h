@@ -1187,6 +1187,20 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
         cg.L("if (", gi, " >= (", v.len, ")) goto ", cg.cscopes[si].brklbl, ";");
         cg.cscopes[si].usedbrk = true;
     };
+    if (IsColsArr(lv.t)) {
+        // The rows of a columns array, each gathered from its columns where the
+        // body binds it by value; the columns stay where they are.
+        auto cb = cg.T();
+        cg.L("uint8_t *", cb, " = (uint8_t *)(", v.elems, ");");
+        auto rowv = iv;
+        cg.GenLoopBody([&]() {
+            bindix();
+            cg.FixedLocal(et, rowv, cg.ColGather(v.elem, cb, gi), true);
+            cg.vnames[vdef] = rowv;
+        }, body, d, cat("for (int64_t ", gi, " = 0; ", gi, " < (", v.len, "); ", gi, "++) {"), nullptr, 0,
+           { vdef, idxdef });
+        return;
+    }
     if (!cg.IsFix(v.elem)) {
         // Sequential walk, &-binding only; the cursor advances in the
         // increment clause so `continue` behaves.

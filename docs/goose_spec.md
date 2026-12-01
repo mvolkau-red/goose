@@ -567,10 +567,10 @@ local, a parameter, a result), with fixed-size fields that hold no relative
 reference and no `own` value, none named like an array member (`len`, `push`,
 `resize`, ...). Only its arrays are columnar, and only the growable kinds
 `Row[>..]` and `Row[>..<]`, which are resizable and placed as any other
-(§3.4: a variable, a parameter by reference, a result, the final field of an
-ordinary struct). An array of a columns struct is not a by-value parameter,
-has no literal of rows (it starts as `[]`), and is not copied, printed or
-iterated by row. Each field is one column, and all columns have one length.
+(§3.4: a variable, a parameter, a result, the final field of an ordinary
+struct). Such an array takes a literal of rows (`[r1, r2]`, `[r; n]`), `copy`,
+printing like any array, and a loop over its rows by value. Each field is one
+column, and all columns have one length.
 
 * **Placement.** The array owns the rest of its data stack's region, which
   its construction divides into one run of the same number of rows per
@@ -589,12 +589,13 @@ iterated by row. Each field is one column, and all columns have one length.
   `&xs.col[i]` are the element and a reference to it, `xs.col.len` is
   `xs.len`, and a column cannot grow on its own: `xs.col.push` does not exist.
 * **Rows.** `xs.push(r)`, `xs.pop()`, `xs.pop_n(n)`, `xs.resize(n, r)`,
-  `xs.resize(n)`, `xs.clear()` and `xs.append(ys)` (`ys` another array of the
-  same columns struct, stored) act on every column, and `xs.push` gives no
-  reference. `xs[i]` reads a row by value, `xs[i] = r` writes one, and
-  `xs[i].col` is `xs.col[i]`. A row has no address, so `&xs[i]`, a binder
-  `.= xs[i]`, a row passed to a reference parameter, a slice of rows and `for
-  &r in xs` are errors, and so is a slice parameter given the array.
+  `xs.resize(n)`, `xs.clear()` and `xs.append(ys)` (`ys` a literal of rows, or
+  another array of the same columns struct, stored) act on every column, and
+  `xs.push` gives no reference. `xs[i]` reads a row by value, `xs[i] = r`
+  writes one, `for r, i in xs` binds each row by value, and `xs[i].col` is
+  `xs.col[i]`. A row has no address, so `&xs[i]`, a binder `.= xs[i]`, a row
+  passed to a reference parameter, a slice of rows and `for &r in xs` are
+  errors, and so is a slice parameter given the array.
 * **sealed.** `sealed` on a column seals that column (§3.2): `xs.col` is
   read-only outside its file, and every row operation, which writes the
   column too, is for the file alone.
@@ -5386,8 +5387,10 @@ runtime places the columns when the array is constructed (`gs_cols_place`).
 The data stack's top stays where it was: a push, pop, resize or clear writes
 the columns and the count alone, and nothing is built over a live array (it is
 topmost, §1.3), while a dead one is overwritten as any array is. The pages
-above the top are live, so `trim_memory` leaves the region of a stack that
-held a columns array alone. A
+above the top are live, so `trim_memory` trims such a region column by column
+instead: every frame that holds a columns array notes its header before a call
+that can reach `trim_memory` (`gs_cols_note`), and each column keeps the pages
+of the rows it has. A
 column of no bytes has no run. Copying such an array, as a result that is not
 a named one, places a new set of columns and copies each run.
 

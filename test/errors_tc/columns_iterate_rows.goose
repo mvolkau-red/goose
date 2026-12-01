@@ -1,4 +1,4 @@
-// error: cannot iterate the rows of Row[>..<]
+// error: cannot bind the rows of Row[>..<] by reference
 columns struct Row { a: u32, b: f64 }
 fn main() {
     var xs: Row[>..<] = [];

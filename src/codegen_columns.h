@@ -127,6 +127,38 @@ inline string CodeGen::ColsWatermark(TypeExpr *t, const string &base, const stri
     return wm;
 }
 
+// The header of the columns array local `name` of type t (an array, or a frame
+// object ending in one), noted with the scope that declares it, which a call
+// that can reach trim_memory hands to the runtime.
+inline void CodeGen::SaveColsNote(bool forlocal, TypeExpr *t, const string &name) {
+    if (!IsColsArr(t) && !(IsFrameObj(t) && IsColsArr(FoTailArr(t)))) return;
+    auto hdr = IsColsArr(t) ? name : FoTailHdr(t, name);
+    for (auto i = (int)cscopes.size() - 1; i >= 0; i--) {
+        if (forlocal && cscopes[i].kind == SC_STMT) continue;
+        cscopes[i].colhdrs.push_back(hdr);
+        return;
+    }
+}
+
+// Before a call that can reach trim_memory (SFunction::readsalltops): notes
+// every columns array live in this function, and the globals', and returns the
+// mark to release them to after the call (gs_cols_release); empty if none.
+inline string CodeGen::EmitColsNotes() {
+    vector<string> hdrs;
+    for (auto &sc : cscopes) for (auto &h : sc.colhdrs) hdrs.push_back(h);
+    for (auto &[vd, name] : gnames) {
+        auto t = vd->type;
+        if (!t || vd->reusable) continue;
+        if (IsColsArr(t)) hdrs.push_back(name);
+        else if (IsFrameObj(t) && IsColsArr(FoTailArr(t))) hdrs.push_back(FoTailHdr(t, name));
+    }
+    if (hdrs.empty()) return "";
+    auto m = T();
+    L("int ", m, " = gs_cols_mark();");
+    for (auto &h : hdrs) L("gs_cols_note(&", h, ");");
+    return m;
+}
+
 // The slice of the column a Dot names (Dot::colidx): a view of the run, as
 // long as the array.
 inline string CodeGen::GenColumn(Dot *d) {
@@ -235,6 +267,14 @@ inline vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line ln) 
             return {};
         }
         case B_APPEND: {
+            if (auto al = Is<ArrayLit>(an[1])) {
+                // A literal of rows: stored past the end, then counted.
+                auto ol = T();
+                L("int64_t ", ol, " = ", v.len, ";");
+                ColsFillLit(al, row, base(), ol);
+                L(v.lenlv, " = ", ol, " + ", LitCount(al), ";");
+                return {};
+            }
             auto sl = GenLoc(an[1]);
             if (sl.t->kind == TY_REF) DerefLoc(sl);
             auto sv = ArrayView(sl);
@@ -253,6 +293,30 @@ inline vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line ln) 
         default: Fail(ln, "internal: a member the checker should keep off a columns array");
     }
     return {};
+}
+
+// The rows of the array literal `al` stored from row `from` on: each element
+// evaluated, then scattered, or the one fill row to every row.
+inline void CodeGen::ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base, const string &from) {
+    auto &ci = Cols(row);
+    auto si = SI(row);
+    if (al->fillval) {
+        FillScope fill(*this, al->fillval, row);
+        auto fr = RowValue(al->fillval, row);
+        auto n = T(), iv = T();
+        L("int64_t ", n, " = ", from, " + ", LitCount(al), ";");
+        for (auto k = (int)ci.fld.size() - 1; k >= 0; k--) {
+            auto f = ci.fld[k];
+            L("for (int64_t ", iv, " = ", from, "; ", iv, " < ", n, "; ", iv, "++) ",
+              ColLv(row, base, iv, f), " = ", fr, ".", Sanitize(si->st->fields[f].name), ";");
+        }
+        return;
+    }
+    int64_t k = 0;
+    for (auto e : al->elems) {
+        auto ev = RowValue(e, row);
+        ColScatter(row, base, cat("(", from, ") + ", k++), ev);
+    }
 }
 
 // A columns array being constructed (GenConstruct): `[]` places the columns at
@@ -274,9 +338,14 @@ inline bool CodeGen::GenColsConstruct(Node *n, const string &stk, TypeExpr *t,
     auto at = T();
     L("uint8_t *", at, " = ", hdr, ".base;");
     if (auto al = Is<ArrayLit>(n)) {
-        assert(al->elems.empty() && !al->fillval);
         EmitColsPlace(t, hdr, stk, at, true);
         L(lenlv, " = 0;");
+        if (al->fillval || !al->elems.empty()) {
+            auto cb = T();
+            L("uint8_t *", cb, " = ", hdr, ".base;");
+            ColsFillLit(al, t->arr->sub, cb, "0");
+            L(lenlv, " = ", LitCount(al), ";");
+        }
         return true;
     }
     colsnext = true;

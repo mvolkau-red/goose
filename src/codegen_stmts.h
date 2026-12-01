@@ -952,11 +952,15 @@ inline Dst CodeGen::DeclStackLocal(VarDef *d, bool forlocal) {
             auto base = cat(FoTailHdr(t, name), ".base");
             L(base, " = ", Top(stk), ";");
             SaveBase(forlocal, stk, ColsWatermark(t, base, stk));
+            SaveColsNote(forlocal, t, name);
         }
         return Dst { DK_STACK, stk, t, name };
     }
     L("gs_rhdr ", name, " = { ", Top(stk), ", 0 };");
-    if (own) SaveBase(forlocal, stk, ColsWatermark(t, cat(name, ".base"), stk));
+    if (own) {
+        SaveBase(forlocal, stk, ColsWatermark(t, cat(name, ".base"), stk));
+        SaveColsNote(forlocal, t, name);
+    }
     if (d->reusable) {
         // Companion freelist: free slot indices on their own stack.
         auto flstk = AllocStk(forlocal);

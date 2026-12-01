@@ -210,8 +210,6 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                              "a reference"));
             if (ClassOf(v.type) == SC_ROOT)
                 Error(c, "root owners cannot be copied; bind a reference instead");
-            if (IsColsArr(v.type))
-                Error(c, "an array of a columns struct is not copied yet; append it to an empty one");
             if (v.type->kind == TY_SLICE)
                 Error(c, "copy takes a value or a reference, not a slice");
             if (!av.lvalue && !IsPlainRef(av.type))
@@ -664,9 +662,11 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                 if (t2->kind == TY_ARRAY) selem = t2->arr->sub;
                 if (t2->kind == TY_SLICE) selem = t2->sub;
                 if (av.strlit) selem = ast.inttypes[IS_U8];
-                if (recvarr && IsColsArr(recvarr) && (al || !IsColsArr(t2)))
-                    Error(c, cat(".", d.name, " takes another ", TypeStr(rv.type), " (a columns "
-                                 "array appends from one), got ", TypeStr(av.type)));
+                if (recvarr && IsColsArr(recvarr) &&
+                    (al ? false : (!IsColsArr(t2) || !(av.lvalue || IsPlainRef(av.type)))))
+                    Error(c, cat(".", d.name, " takes a literal of rows or another stored ",
+                                 TypeStr(rv.type), " (a call's result is built where it ends up, and "
+                                 "a columns array is not appended from one), got ", TypeStr(av.type)));
                 if (!selem || !TypeEq(selem, elem))
                     Error(c, cat(".", d.name, " takes an array or slice of ",
                                  TypeStr(elem), ", got ", TypeStr(av.type)));
@@ -864,9 +864,6 @@ inline void TypeCheck::CheckPrintable(Call *c, const char *what, vector<Node *> 
     auto &a = args[i];
     auto av = CheckValue(a, nullptr);
     NoUntypedEmptyArray(av, a, what);
-    if (IsColsArr(IsPlainRef(av.type) ? av.type->ref->sub : av.type))
-        Error(a, cat(what, " does not render an array of a columns struct: print a column, "
-                     "or the rows one by one"));
     // A reference is rendered as its pointee, so the links of a copy would
     // be followed from the copy.
     NoRelRefTempRead(a, av);

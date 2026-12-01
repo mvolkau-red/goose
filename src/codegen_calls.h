@@ -115,6 +115,7 @@ inline vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
         if (HoldsFatRef(pt)) grows = true;
     }
     if (sp->sf->takesloc) Append(argstr, an.empty() ? "" : ", ", CallerLoc(c->line));
+    auto colsmark = sp->sf->readsalltops ? EmitColsNotes() : string();
     if (grows) MarkFlush();
     vector<string> rets;
     if (sp->rets.empty()) {
@@ -125,6 +126,7 @@ inline vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
         rets.push_back(r0);
     }
     if (grows) MarkReload();
+    if (!colsmark.empty()) L("gs_cols_release(", colsmark, ");");
     return rets;
 }
 
@@ -731,6 +733,7 @@ inline vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<
     auto callee = ername.empty() ? ki.cname : ername;
     // The callee reads and bumps the stacks it was handed, and no others.
     auto reach = SyncReach(sp, args, an);
+    auto colsmark = sinfo[sp].readsalltops ? EmitColsNotes() : string();
     MarkFlush(reach);
     if (sp->sf->ispar) {
         EmitParCall(c, sp, args);
@@ -742,6 +745,7 @@ inline vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<
         L(callee, "(", argstr, ");");
     }
     MarkReload(reach);
+    if (!colsmark.empty()) L("gs_cols_release(", colsmark, ");");
     // Checked before the result is fixed up: a call that unwound left none,
     // and a value in flight to a target may sit behind its reserved prefix,
     // where a fixup would move it from where the target's catch finds it.
@@ -1119,10 +1123,12 @@ inline vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *alldst
         string argstr;
         for (size_t i = 0; i < args.size(); i++) Append(argstr, i ? ", " : "", args[i]);
         auto reach = SyncReach(sp, args, an);
+        auto colsmark = sinfo[sp].readsalltops ? EmitColsNotes() : string();
         MarkFlush(reach);
         if (ki.cret >= 0) L(retex[ki.cret], " = ", ki.cname, "(", argstr, ");");
         else L(ki.cname, "(", argstr, ");");
         MarkReload(reach);
+        if (!colsmark.empty()) L("gs_cols_release(", colsmark, ");");
         if (ki.hasrf) EmitRfCheck(sp);
         PopSc();
         ind--;

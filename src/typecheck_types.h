@@ -793,9 +793,6 @@ inline void TypeCheck::ValidateType(TypeExpr *t, Line l, int pos) {
                 t->arr->akind != A_GROW && t->arr->akind != A_GROWSHRINK)
                 Error(l, cat("an array of columns struct ", TypeStr(t->arr->sub),
                              " is growable, T[>..] or T[>..<]: ", TypeStr(t)));
-            if (pos == VT_PARAM && IsColsArr(t))
-                Error(l, cat("an array of columns struct is not passed by value: pass a reference, ",
-                             TypeStr(t), "&"));
             switch (t->arr->akind) {
                 case A_FIXED:
                     ArraySize(t->arr);

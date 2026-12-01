@@ -510,6 +510,9 @@ struct CodeGen {
     void EmitColsPlace(TypeExpr *arr, const string &hdr, const string &stk, const string &at,
                        bool write);
     string GenColumn(Dot *d);
+    void SaveColsNote(bool forlocal, TypeExpr *t, const string &name);
+    string EmitColsNotes();
+    void ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base, const string &from);
     string RowValue(Node *n, TypeExpr *row);
     string ColsWatermark(TypeExpr *t, const string &base, const string &stk);
     void EmitColsCopy(TypeExpr *arr, const string &hdr, const string &stk, const string &srcbase,
@@ -788,6 +791,7 @@ struct CodeGen {
         int kind;
         int stkbase;
         vector<pair<string, string>> saves;   // (stack expr, base var) to restore.
+        vector<string> colhdrs;               // Headers of the columns arrays declared here.
         // The `defer` bodies registered in this scope (§6.6), each with how
         // many saves came before it: an exit runs them among the restores,
         // latest first, each before the release of the storage declared

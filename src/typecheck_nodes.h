@@ -223,9 +223,6 @@ inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
         return t;
     };
     auto atslice = expected && expected->kind == TY_SLICE;
-    if (expected && IsColsArr(expected) && (fillval || !elems.empty()))
-        tc.Error(this, cat(tc.TypeStr(expected), " starts empty: build it with push, resize or "
-                           "append (a columns array takes no literal of rows)"));
     if (expected && expected->kind == TY_ARRAY) {
         elem = expected->arr->sub;
         if (expected->arr->akind == A_FIXED) wantcount = tc.ArraySize(expected->arr);

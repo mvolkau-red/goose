@@ -174,7 +174,9 @@ inline void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, Call 
             ind--;
             L("}");
             Loc el;
-            if (v.typedelems) {
+            if (t->kind == TY_ARRAY && IsColsArr(t)) {
+                el = ColRowLoc(lv, elem, v.elems, i);   // A row, gathered from its columns.
+            } else if (v.typedelems) {
                 el.t = elem;
                 el.val = true;
                 el.s = cat(p, "[", i, "]");
