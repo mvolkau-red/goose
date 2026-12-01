@@ -121,7 +121,8 @@ def check_git_packages(exe, base, *, jit):
                 workers.append(subprocess.Popen([exe, "fetch", path], cwd=base, env=env,
                                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
             for worker in workers:
-                output, _ = worker.communicate(timeout=60)
+                # 8 fetches race for one lock on a slow or loaded disk: 60 s was too tight there
+                output, _ = worker.communicate(timeout=300)
                 output = tc.decode(output)
                 outputs.append(output)
                 if worker.returncode != 0 or tc.sanitizer_failure(output):
