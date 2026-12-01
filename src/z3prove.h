@@ -112,9 +112,19 @@ struct ContractProver {
             if (!sp->live || !sp->body || !sp->sf || (sp->sf->requires_.empty() && sp->sf->ensures_.empty()))
                 continue;
             vector<Node *> sites;
+            struct Del { Node *s; Block *blk; size_t at; };
+            vector<Del> dels;   // statements a mutant deletes: a call, an assignment, a ++ or --
             function<void(Node *)> walk = [&](Node *x) {
                 if (!x) return;
                 if (auto i = Is<IfExpr>(x); i && i->contract) return;
+                if (auto blk = Is<Block>(x))
+                    for (size_t k = 0; k < blk->stmts.size(); k++) {
+                        auto st0 = blk->stmts[k];
+                        auto cl = Is<Call>(st0);
+                        if ((cl && cl->builtin != B_ABORT && cl->builtin != B_EXIT && cl->builtin != B_ASSERT) ||
+                            Is<Assign>(st0) || Is<IncDec>(st0))
+                            dels.push_back({ st0, blk, k });
+                    }
                 if (auto b = Is<Binary>(x); b && Flip(b->op) != b->op) sites.push_back(x);
                 if (Is<IntLit>(x)) sites.push_back(x);
                 x->Children(walk);
@@ -132,21 +142,8 @@ struct ContractProver {
             };
             clauses(sp->body);
             auto base = DryRun(sp->body);
-            for (auto s : sites) {
-                string what;
-                auto b = Is<Binary>(s);
-                auto lit = Is<IntLit>(s);
-                auto old = b ? b->op : T_PLUS;
-                auto oldval = lit ? lit->val : 0;
-                if (b) {
-                    b->op = Flip(old);
-                    what = cat(TName(old), " to ", TName(b->op));
-                } else {
-                    lit->val = oldval + 1;
-                    what = cat(to_string(oldval), " to ", to_string(oldval + 1));
-                }
-                auto got = DryRun(sp->body);
-                if (b) b->op = old; else lit->val = oldval;
+            // One mutant: the clause failures it caused that the body did not have, reported per clause.
+            auto judge = [&](Node *s, const string &what, const set<IfExpr *> &got) {
                 auto killed = false;
                 set<int> by;   // the clause lines that failed on this mutant and held on the body
                 for (auto r : got)
@@ -165,7 +162,29 @@ struct ContractProver {
                     fprintf(out, "mutant %s:%d: %s %s%s\n", file, l.line, what.c_str(),
                             killed ? "killed" : "survived", lines.c_str());
                 }
-            
+            };
+            for (auto s : sites) {
+                string what;
+                auto b = Is<Binary>(s);
+                auto lit = Is<IntLit>(s);
+                auto old = b ? b->op : T_PLUS;
+                auto oldval = lit ? lit->val : 0;
+                if (b) {
+                    b->op = Flip(old);
+                    what = cat(TName(old), " to ", TName(b->op));
+                } else {
+                    lit->val = oldval + 1;
+                    what = cat(to_string(oldval), " to ", to_string(oldval + 1));
+                }
+                auto got = DryRun(sp->body);
+                if (b) b->op = old; else lit->val = oldval;
+                judge(s, what, got);
+            }
+            for (auto &d : dels) {
+                d.blk->stmts.erase(d.blk->stmts.begin() + d.at);
+                auto got = DryRun(sp->body);
+                d.blk->stmts.insert(d.blk->stmts.begin() + d.at, d.s);
+                judge(d.s, Is<Call>(d.s) ? "delete call" : Is<Assign>(d.s) ? "delete assignment" : "delete increment", got);
             }
         }
         for (auto &[where, n] : breaks)

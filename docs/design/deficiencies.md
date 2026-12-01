@@ -50,7 +50,8 @@ line says where it showed up. Ordered by area; within an area, the most limiting
 6. **Struct and type invariants are missing.** There are sealed fields, but no invariant checked
    at the declaring file's exits.
 7. **Only V1 and V2 of the mutation ladder exist.**
-   - V2 has no statement-deletion mutant; the ownership writer needed one for `release`.
+   - V2 deletes a call, assignment or `++`/`--` statement, one at a time; not a `let`, a `return`,
+     a loop or a branch.
    - Mutants are operator flips and ±1 literals only.
    - There is no V3 run-time kill matrix and no V4 fire counters. The design is in
      research_vx_dst.md.

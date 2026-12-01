@@ -246,6 +246,8 @@ place by what a build step cannot do:
   (`test/optimizer/z3_overflow.goose`). A query gets a tenth of a clause's rlimit: the keepers are SAT in
   milliseconds, and a product of two unknowns can burn the whole budget. Cost on `contracts_z3.goose`
   (13 queries, 4 proved): about 0.25 s of compile CPU, 0.41 to 0.64 s at `-O1`.
+- **Built: statement-deletion mutants** in `--contracts-mutate`: each call, assignment and `++`/`--`
+  statement of a function with clauses is deleted in turn, reported per clause like the others.
 - **Built: `old(e)`** in an `ensures`: e's value at entry, a local `__old<k>` the body starts with, so the
   run-time check works unchanged and a modular call evaluates e before the call.
 - **Prover for the other checks.** Bounds and overflow checks that BCE keeps are what stop a loop
