@@ -6,6 +6,7 @@
 - [std](#std)
 - [exception](#exception)
 - [dictionary](#dictionary)
+- [ordered_dictionary and string_dictionary](#ordered_dictionary-and-string_dictionary)
 - [slot_pool](#slot_pool)
 - [slice_pool](#slice_pool)
 - [vec](#vec)
@@ -27,8 +28,8 @@
 
 </details>
 
-The standard library has twenty-one modules under `stdlib/`: `std`,
-`dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, `os`, `comptime`, `ffi`, `binary`,
+The standard library has twenty-three modules under `stdlib/`: `std`,
+`dictionary`, `ordered_dictionary`, `string_dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, `os`, `comptime`, `ffi`, `binary`,
 `base64`, `csv`, `json`, `regex`, `audio`, `gfx`, `physics`, `ui`, and `exception`.
 Import each module by name,
 for example `import std;`. The compiler locates the library in its source
@@ -108,7 +109,7 @@ The library uses these conventions:
   `T` the reference type. `stable_sort` sorts an array of `in pool` links,
   but its temporary array cannot hold copies of self-relative links (spec
   §3.9).
-* The `std`, `dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, and `os` names are global;
+* The `std`, `dictionary`, `ordered_dictionary`, `string_dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, and `os` names are global;
   `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
   `physics`, `ui` and `exception` use their own namespaces, and so do the
   helpers `std` and `json` read and write float text with, in `float_text`,
@@ -736,6 +737,93 @@ with the library rather than treating it as a stable serialization format.
 Pool references can be stored in ordinary structs, captured, returned while their
 owner lives, and made optional. This is more flexible than builtin pool references.
 The owning root itself remains local/global-only; nested owning roots are deferred.
+
+## ordered_dictionary and string_dictionary
+
+```goose
+root struct ordered_dictionary<K, V> { meta: od_meta[>..<], entries: od_entry<K, V>[>..<] }
+// the functions of dictionary, with len(d) for d.count, and
+fn remove_ordered<K, V>(d: ordered_dictionary<K, V>&, key: K) -> bool   // O(n), keeps the order
+// find_hashed and get_or_insert_hashed return the entry index, read through d.entries[i]
+
+root struct string_dictionary<V> { meta: sd_meta[>..<], entries: sd_entry<V>[>..<], bytes: u8[>..<] }
+fn get<V>(d: string_dictionary<V>&, key: const u8[:]) -> V?
+// contains, insert, get_or_insert, update, remove, clear, reserve, each, len(d), as above
+```
+
+`ordered_dictionary` keeps its entries in one dense array and finds them
+through an index of `{tag, entry index}` pairs (the probe, tag, growth and
+backward-shift deletion of `dictionary`, moved onto the index), so `each` walks the
+entries in insertion order, in a dense walk instead of a walk over every
+slot. `insert` over an old key keeps its place. `remove` is a swap-remove: the
+last entry moves into the hole, so the order is the insertion order until the
+first remove, and O(1); `remove_ordered` shifts the entries after the hole
+down and renumbers the index, O(n), and keeps the order of the others.
+`remove` hashes the moved entry's key with `hash`, so `find_hashed` and
+`get_or_insert_hashed`, whose hashes the caller chooses, go with `remove` only
+when that agrees with `K`'s `hash`. The entry index
+they return is also what a later `d.entries[i]` reads, and stays until a remove.
+
+`string_dictionary<V>` is `ordered_dictionary<u8[:], V>` that owns its keys:
+`insert` copies the key into one byte arena of the table, entries hold
+`{start, len}` handles, and keys never move, so the caller's text need not
+outlive the table or stay unchanged (`dictionary` and `ordered_dictionary`
+with slice keys require both). `each` passes the stored key. `remove` leaves the
+key's bytes in the arena until `clear`.
+
+Both are root structs because their arrays grow separately: a local or global
+variable, passed by reference, but not a field, an element or a result (use
+`dictionary` there). The rest of the rules are `dictionary`'s: a reference from
+`get`/`get_or_insert`, or an `each` binder, may not be in scope at the next
+`insert`, `update`, `remove` or `clear`, and a value may be an optional reference.
+
+```goose
+var seen = ordered_dictionary<u8[:], i32> {};
+for w in words { seen.update(w, 0) { it += 1; }; }
+seen.each() { w, n => print(w, " ", n); };        // first-seen order
+var names = string_dictionary<i64> {};
+names.insert(line[a..b], id);                      // `line` may be reused after this
+```
+
+Which table to pick:
+
+| | `dictionary` | `ordered_dictionary` | `string_dictionary` |
+|---|---|---|---|
+| use it for | the fastest random lookups, set, a table that is a field or a result | iteration, a deterministic or meaningful order, serialization, JSON-like objects | text keys the table owns, an interning table whose text is not kept elsewhere |
+| `each` order | none | insertion (until a remove) | insertion (until a remove) |
+| keys | stored in the slot | stored in the entry | copied into the table's arena |
+| `remove` | backward shift | swap-remove, O(1); `remove_ordered` O(n) | swap-remove |
+| can be a field, a result | yes | no (root struct) | no (root struct) |
+| bytes per entry, `u64 -> u64` / text -> `u64` + key text | 39 to 61 / 52 to 82 | 29 to 37 / 37 to 45 | - / 41 to 49 |
+
+Measured with `bench/research/dictlayout/dl_stdlib.py` (`dl_stdlib.goose`),
+ns per operation at 100 / 10K / 1M entries, `u64` keys xorshift64 and text
+keys of 8 to 16 bytes (slices into one text; `string_dictionary` copies them);
+the least of 10 runs, each the best of 5 in-process reps, CPU time, on a
+machine at load 10 to 39, so read only differences above about 25%. The
+"insertion order" hits visit the keys in the order they were inserted, which
+an ordered table answers from neighbouring entries:
+
+| | `dictionary` u64 | `ordered_dictionary` u64 | `dictionary` text | `ordered_dictionary` text | `string_dictionary` |
+|---|---|---|---|---|---|
+| insert | 18 / 49 / 120 | 18 / 47 / 81 | 23 / 72 / 188 | 22 / 58 / 100 | 30 / 66 / 143 |
+| hit, insertion order | 3.1 / 14 / 68 | 3.2 / 12 / 36 | 12 / 31 / 133 | 14 / 30 / 89 | 14 / 29 / 83 |
+| hit, scattered order | 5.1 / 27 / 106 | 6.4 / 23 / 144 | 17 / 46 / 353 | 19 / 50 / 454 | 20 / 58 / 575 |
+| miss | 4.9 / 33 / 89 | 4.8 / 27 / 62 | 8.9 / 47 / 137 | 9.8 / 38 / 121 | 7.8 / 38 / 101 |
+| churn (remove + insert) | 15 / 110 / 306 | 22 / 117 / 293 | 35 / 152 / 461 | 35 / 170 / 360 | 34 / 189 / 411 |
+| iterate (per entry) | 4.2 / 7.2 / 15 | 1.0 / 0.7 / 2.2 | 3.2 / 7.4 / 18 | 0.8 / 0.8 / 3.0 | 1.5 / 1.4 / 2.7 |
+| bytes per entry | 61 / 39 / 50 | 37 / 29 / 33 | 82 / 52 / 67 | 45 / 37 / 41 | 49 / 41 / 45 |
+
+Where the table loses: a lookup of a key in no particular order costs one more
+dependent cache miss than `dictionary` (the index, then the entry), which shows
+at a million entries (`u64` 1.4x, text 1.3x for `ordered_dictionary` and 1.6x for
+`string_dictionary`, whose key bytes are a third miss), and a churn of removes
+and inserts of `u64` keys at 100 entries is 1.5x slower (the swap-remove hashes
+the moved key again). Elsewhere they are within noise of `dictionary` or faster, and
+iteration is 4 to 10x faster at every size. The C of a small program using one
+`u64` table is 2684 lines for `dictionary`, 2774 for `ordered_dictionary` and 3229
+for `string_dictionary` (`bench/compile_cost.py`: Goose to C 0.26, 0.28 and 0.29 s;
+gcc -O2 2.5, 2.6 and 3.4 to 3.9 s on a loaded machine).
 
 ## slot_pool
 

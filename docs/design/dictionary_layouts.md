@@ -12,6 +12,12 @@ column structs proposal (`multi_column.md`, being implemented on another branch)
 | `dl_bench.goose`, `dl_runs.py` | dict_bench's data and operations, repeated `max(1, 1M/N)` rounds so N = 100 and 10K are measurable; all five builds started together per round |
 | `dl_check.goose` | random insert/remove/get against an array model (key ranges 40, 300, 70000: collisions, swap-removes, both width switches); passes for A, C and the arena dict |
 
+**Implemented (2026-12-01):** `stdlib/ordered_dictionary.goose` (A, with `remove_ordered` and the hashed
+variants) and `stdlib/string_dictionary.goose` (A + byte arena), documented in [stdlib.md](../stdlib.md),
+measured against `dictionary` by `dl_stdlib.goose` / `dl_stdlib.py` (same workloads as `dl_bench.goose`).
+Both are root structs as in the study. `stdlib/regex.goose` interns its DFA states in a `string_dictionary`
+(`dl_regex.goose`: compile time unchanged, one key buffer fewer).
+
 Compared with **base** (stdlib/dictionary.goose, AoS slot `{key, val, tag}`) and **soa** (dictionary_soa.goose,
 tags in their own array). All variants except base are root structs today (two or more growables).
 
