@@ -35,22 +35,28 @@ line says where it showed up. Ordered by area; within an area, the most limiting
 
 ## Contracts and Z3
 
-1. **Calls are not modular.** A call that is not inlined forgets every global and length, and
-   the callee's `ensures` is never assumed. BCE's effect summaries are not passed to the
-   prover. There is no `old()`. So -O0 proves much less than -O1, and annotations are pinned to
-   -O1.
+1. **Calls are modular only where the callee has clauses.** Such a call judges the callee's
+   `requires`, assumes its `ensures` and forgets what its BCE effect summary names; a callee
+   without clauses forgets every global and length, as before. `old(e)` exists. Annotations hold
+   at -O0 and -O1.
 2. **Array contents are not modeled.** Neither are struct fields or quantifiers: an element read
    is an unknown. Clauses about contents (sortedness, membership) and typestate cannot be
    proved.
 3. **Loops are proved by one havocked pass.** Facts not stated as an `invariant` are lost; the
    prover infers no invariants.
-4. **No overflow-freedom goal.** It is the same query as the bounds check, but it is not built.
-5. **Requires are judged per inlined copy.** There is no meet over all call sites, so a
-   function's `requires` at its entry is "kept" at -O0.
+4. **Overflow freedom is a goal only for `+`, `-`, `*`, `+=`, `-=`, `*=`, `++` and `--` on signed
+   integers.** Unary minus and the elementwise forms on structs and arrays keep their debug check.
+   Only bodies the prover walks (those with clauses, clause calls or, with `--z3-bounds`, kept
+   bounds checks) are judged.
+5. **Requires are judged per inlined copy.** A function's own entry check is dropped when every
+   call site proves the clause, except for functions reached some way a site cannot describe
+   (export, thread entry), and a call the prover does not judge (a global initializer, a call
+   inside an expression it does not model) keeps it.
 6. **Struct and type invariants are missing.** There are sealed fields, but no invariant checked
    at the declaring file's exits.
 7. **Only V1 and V2 of the mutation ladder exist.**
-   - V2 has no statement-deletion mutant; the ownership writer needed one for `release`.
+   - V2 deletes a call, assignment or `++`/`--` statement, one at a time; not a `let`, a `return`,
+     a loop or a branch.
    - Mutants are operator flips and ±1 literals only.
    - There is no V3 run-time kill matrix and no V4 fire counters. The design is in
      research_vx_dst.md.

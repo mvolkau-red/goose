@@ -1812,6 +1812,14 @@ int Main(int argc, char **argv) {
         // before the optimizer inlines the functions whose parameters' roots tell their arrays apart.
         ParCheck(ast).Run();
         if (!ast.errors.empty()) return 1;
+#ifdef GOOSE_Z3
+        // The clauses are read as written, before the optimizer rewrites the bodies (z3prove.h).
+        unique_ptr<ContractProver> prover;
+        if (!noz3 && ContractProver::AnyClauses(ast)) {
+            prover = make_unique<ContractProver>(ast, 2000000, contractsreport, msgs);
+            prover->Snapshot();
+        }
+#endif
         Optimizer opt(ast, optlevel);
         if (specs) {
             string s;
@@ -1845,27 +1853,34 @@ int Main(int argc, char **argv) {
         auto anycontract = false;
         for (auto sp : ast.fnspecs)
             anycontract = anycontract || (sp->live && sp->body && ContractProver::HasContract(sp->body, z3bounds));
-        if (!noz3 && anycontract) {
-            ContractProver prover(ast, 2000000, contractsreport, msgs);
-            prover.allbounds = z3bounds;
-            if (contractsmutate) prover.Mutate();   // before Run: Run drops proved checks
-            prover.Run();
-            if (stats && prover.total)
+        if (!noz3 && (prover || anycontract)) {
+            if (!prover) prover = make_unique<ContractProver>(ast, 2000000, contractsreport, msgs);
+            prover->bce = &bce;
+            prover->allbounds = z3bounds;
+            if (contractsmutate) prover->Mutate();   // before Run: Run drops proved checks
+            prover->Run();
+            if (stats && prover->total)
                 fprintf(msgs, "contracts: %d check(s), %d proved by z3 (%d vacuously), %d not proved, "
-                        "%d unknown, %d function(s) over budget\n", prover.total, prover.proven,
-                        prover.vacuous, prover.refuted, prover.unknown, prover.overbudget);
-            if (stats && prover.idxtotal)
+                        "%d unknown, %d function(s) over budget\n", prover->total, prover->proven,
+                        prover->vacuous, prover->refuted, prover->unknown, prover->overbudget);
+            if (stats && prover->sitetotal)
+                fprintf(msgs, "calls: %d of %d requires judged at a call that is not inlined proved\n",
+                        prover->siteproven, prover->sitetotal);
+            if (stats && prover->ovftotal)
+                fprintf(msgs, "overflow: %d of %d signed +, - and * the debug build checks proved free of overflow\n",
+                        prover->ovfproved, prover->ovftotal);
+            if (stats && prover->idxtotal)
                 fprintf(msgs, "z3 bounds: %d of %d index check(s) BCE kept proved\n",
-                        prover.idxproved, prover.idxtotal);
-            if (stats && !prover.mutants.empty()) {
+                        prover->idxproved, prover->idxtotal);
+            if (stats && !prover->mutants.empty()) {
                 auto killed = 0;
-                for (auto &m : prover.mutants) killed += m.killed;
+                for (auto &m : prover->mutants) killed += m.killed;
                 fprintf(msgs, "mutants: %d made, %d killed, %d survived; %d of %d clause(s) no mutant breaks\n",
-                        (int)prover.mutants.size(), killed, (int)prover.mutants.size() - killed,
-                        prover.Unbroken(), (int)prover.breaks.size());
+                        (int)prover->mutants.size(), killed, (int)prover->mutants.size() - killed,
+                        prover->Unbroken(), (int)prover->breaks.size());
             }
             if (contractstest) {
-                if (auto fails = prover.VerifyAnnotations()) {
+                if (auto fails = prover->VerifyAnnotations()) {
                     fprintf(stderr, "contracts-test: %d annotation failure(s)\n", fails);
                     return 1;
                 }

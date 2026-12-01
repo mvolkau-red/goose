@@ -1084,6 +1084,9 @@ NODE(Binary)
     // is provably nonnegative and a divisor provably positive, so codegen
     // computes it unsigned, with no zero or overflow check to make.
     bool nonneg = false;
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     Binary(Line l, TType _op, Node *_l, Node *_r) : Node(l, NKind), op(_op), left(_l), right(_r) {}
 NODE_END
 
@@ -1517,6 +1520,9 @@ NODE(Assign)
     TType op;                   // T_ASSIGN, T_PLUSEQ, ...
     Node *lval, *rhs;
     bool pointee = false;       // Typecheck: lval is a reference and this writes its pointee.
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     Assign(Line l, TType _op, Node *_lval, Node *_rhs) : Node(l, NKind), op(_op), lval(_lval), rhs(_rhs) {}
 NODE_END
 
@@ -1525,6 +1531,9 @@ NODE(IncDec)
     BCE_MARK
     TType op;                   // T_INC / T_DEC.
     Node *lval;
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     IncDec(Line l, TType _op, Node *_lval) : Node(l, NKind), op(_op), lval(_lval) {}
 NODE_END
 
@@ -1565,6 +1574,7 @@ struct SFunction {
     // the clauses as written. The parser also lowers them into the body as checks.
     vector<Node *> requires_, ensures_;
     vector<string_view> requires_src, ensures_src;  // their source text, for the checks' messages
+    vector<Node *> olds;        // each `old(e)` in an ensures: e, snapshotted at entry as `__old<k>`
     bool isrec = false;         // Declared with `recursive`.
     bool isinline = false;      // Declared with `inline`: inlined whatever its size (§7.13).
     bool issimd = false;        // Declared with `simd`: one version per instruction set (§7.12).

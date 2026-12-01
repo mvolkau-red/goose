@@ -225,8 +225,36 @@ place by what a build step cannot do:
   inlined specializations, src/z3prove.h, no tier 0 yet), with integers as bitvectors, lengths,
   push/pop/resize effects, value-ifs, for ranges and while conditions; C4's `invariant` on
   `for`/`while`/`loop`, proved on entry and kept by one havocked pass; V1 above. Annotations are
-  checked at `-O1` only (`--contracts-test`), as the bce ones are, because inlining changes what is
-  provable per copy. rlimit 2,000,000 per query (200,000 left an easy invariant unknown).
+  checked at `-O1` and `-O0` (`--contracts-test`). rlimit 2,000,000 per query (200,000 left an easy
+  invariant unknown).
+- **Built: modular calls** (R2 of [research_contracts_roadmap.md](research_contracts_roadmap.md)). At a
+  call that stays a call, to a function that has clauses, the prover judges the callee's `requires` in
+  the caller (counted in `--stats` as `calls:`; `--contracts-report` says "at the call on line N"),
+  assumes its `ensures` with `result` bound to the call's value, and forgets only what the callee may
+  write: the globals and the by-reference arguments of its BCE effect summary (all of it for an opaque
+  summary). A callee with no clauses is the worst case, as before. The clauses are read as formulas
+  before the optimizer runs (`Snapshot`), over placeholder constants for the entry and the return
+  state, and substituted per call. A callee's own entry check is dropped when every one of its call
+  sites proves the clause (`bce.nsites` is the site count; a function reached any other way, such as
+  an export or a thread entry, keeps it). Assuming `ensures` at a recursive call is sound for partial
+  correctness, which is what dropping a check needs: a run that does not return reaches no later
+  check. A parameter the body writes is not the argument at return, so a clause naming it gets an
+  unknown there. At `-O0` the proved set now equals the `-O1` one on the fixtures
+  (`test/optimizer/contracts_z3.goose`: 13 of 18 proved at -O0 where 10 were, and the five kept clauses are the same at both levels).
+- **Built: overflow freedom as a goal.** Each signed `+ - *` (also `+= -= *=`, `++`, `--`) in a walked
+  body is asked of Z3 as a no-overflow query under the path's facts, the shape of the bounds query. A
+  proved one sets `nochk` on its node and codegen emits the wrapping form a release build has, without
+  the debug check. Values wrap in the model and nothing is assumed after the operation, so the proof
+  holds in a release build too. A clause or invariant read at a state of the prover's own choosing (loop
+  entry, after the loop, vacuity) is not judged: the program evaluates it elsewhere. `--stats` prints
+  `overflow: N of M`, `--contracts-report` each query with its time; `// z3:nochk` and `// z3:chk` annotate a line
+  (`test/optimizer/z3_overflow.goose`). A query gets a tenth of a clause's rlimit: the keepers are SAT in
+  milliseconds, and a product of two unknowns can burn the whole budget. Cost on `contracts_z3.goose`
+  (13 queries, 4 proved): about 0.25 s of compile CPU, 0.41 to 0.64 s at `-O1`.
+- **Built: statement-deletion mutants** in `--contracts-mutate`: each call, assignment and `++`/`--`
+  statement of a function with clauses is deleted in turn, reported per clause like the others.
+- **Built: `old(e)`** in an `ensures`: e's value at entry, a local `__old<k>` the body starts with, so the
+  run-time check works unchanged and a modular call evaluates e before the call.
 - **Prover for the other checks.** Bounds and overflow checks that BCE keeps are what stop a loop
   from vectorizing ([research_simd_parallel.md](research_simd_parallel.md)). The same prover, fed
   the `requires`/`invariant` facts, can judge them: contracts then pay for themselves in speed,

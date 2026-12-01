@@ -158,7 +158,7 @@ def has_contract_annotations(f):
     """2: mutant annotations (they describe -O0), 1: contract annotations (-O1), else 0."""
     text = f.read_text(encoding="utf-8")
     return 2 if re.search(r"//\s*mutants:", text) else \
-        1 if re.search(r"//\s*(?:contract:(?:proved|kept|vacuous)|z3:(?:elide|keep))\b", text) else 0
+        1 if re.search(r"//\s*(?:contract:(?:proved|kept|vacuous)|z3:(?:elide|keep|nochk|chk))\b", text) else 0
 
 
 def front_args(line, bce, contracts=0):
@@ -856,6 +856,15 @@ class Runner:
                     self.fail(f"bce-test {f.name}", text)
                 else:
                     self.ok(f"bce-test {f.name}")
+        # The clause annotations hold at -O0 as well: nothing is inlined there, and the prover
+        # judges each call by the callee's clauses.
+        if has_contract_annotations(f) == 1:
+            code0, out0, err0 = self.screened(f, self.goose("--check", "-O0", "--contracts-test", f))
+            with self.into(res.bce):
+                if code0 != 0:
+                    self.fail(f"contracts-test -O0 {f.name}", out0 + err0)
+                else:
+                    self.ok(f"contracts-test -O0 {f.name}")
         return bool(dumpfile)
 
     def generate(self, f, line, res):

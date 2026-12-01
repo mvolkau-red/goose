@@ -312,7 +312,7 @@ inline string Binary::CgX(CodeGen &cg) {
         case T_PLUS: case T_MINUS: case T_MUL: case T_DIV: case T_MOD: {
             // Elementwise math on identical struct/fixed-array types (§6.1).
             if (!isint && !isflt) return cg.GenElemwise(this, l, r);
-            auto x = [&] { return cg.ArithX(op, lt, l, r, line, nonneg); };
+            auto x = [&] { return cg.ArithX(op, lt, l, r, line, nonneg, "", "", nochk); };
             CodeGen::Division dv;
             return CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, l, x, line) : x();
         }
@@ -1022,7 +1022,7 @@ inline void Assign::CgStmt(CodeGen &cg) {
         // widening. A `/=` or `%=` divides by the magic number of a divisor a
         // loop fixed, as `/` and `%` do.
         auto r = cg.GenX(rhs);
-        auto x = [&] { return cg.ArithX(op, lv.t, old, r, line, false, old, cat("(", r, ")")); };
+        auto x = [&] { return cg.ArithX(op, lv.t, old, r, line, false, old, cat("(", r, ")"), nochk); };
         CodeGen::Division dv;
         cg.L(lv.s, " = ", CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, old, x, line) : x(),
              ";");
@@ -1092,7 +1092,7 @@ inline void IncDec::CgStmt(CodeGen &cg) {
     auto lv = cg.GenLoc(lval);
     if (lv.t->kind == TY_REF) cg.DerefLoc(lv);
     assert(lv.val);
-    cg.L(lv.s, " = ", cg.ArithX(op == T_INC ? T_PLUS : T_MINUS, lv.t, lv.s, "1", line), ";");
+    cg.L(lv.s, " = ", cg.ArithX(op == T_INC ? T_PLUS : T_MINUS, lv.t, lv.s, "1", line, false, "", "", nochk), ";");
 }
 
 inline void FnDecl::CgStmt(CodeGen &) {}   // Nested declarations are separate specs.

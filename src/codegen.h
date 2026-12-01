@@ -1155,7 +1155,7 @@ struct CodeGen {
     string GenPure(Node *n);
     string DivX(bool div, IntStorage s, const string &l, const string &r, Line line);
     string ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                  bool nonneg = false, string lx = "", string rx = "");
+                  bool nonneg = false, string lx = "", string rx = "", bool nochk = false);
     string IndexTypeCheck(const string &x, TypeExpr *t, Line ln);
     static string IntStr(int64_t v);
     static string FltStr(double v, bool f32);

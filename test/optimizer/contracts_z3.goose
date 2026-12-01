@@ -1,8 +1,9 @@
 // The Z3 contract tier (src/z3prove.h): each clause line says whether its checks are all
 // gone at compile time (proved, or folded by the optimizer) or kept as run-time checks, at
-// -O1 (as the bce annotations are). There calls are inlined, so a requires is proved where
-// the arguments are known. A compiler built without Z3 keeps every check and does not
-// verify these annotations.
+// -O1 and at -O0. At -O1 calls are inlined, so a requires is proved where the arguments are
+// known; at -O0 each call is judged against the callee's clauses (modular calls), and a
+// requires every call proves loses the callee's own check. A compiler built without Z3 keeps
+// every check and does not verify these annotations.
 
 import os;
 

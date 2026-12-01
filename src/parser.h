@@ -56,6 +56,7 @@ struct Parser {
     // Rust-style restriction: no struct literals / trailing blocks directly in
     // if/while/for/match/guard scrutinee position, so `if x {` is unambiguous.
     bool no_struct_lit = false;
+    vector<Node *> *oldsink = nullptr;   // while an ensures clause parses: where `old(e)` operands go
 
     // Inside the condition of a `const if` or a `const assert`, where
     // `has_default<`, `same<` and `holds_own<` begin queries (const_for.md
@@ -1261,7 +1262,10 @@ struct Parser {
                 lex.Next();
                 auto from = lex.attr.data();
                 // the body's `{` follows the clause: no struct literal, as after `if`
-                (req ? sf->requires_ : sf->ensures_).push_back(ParseScrutinee());
+                oldsink = req ? nullptr : &sf->olds;
+                auto clause = ParseScrutinee();
+                oldsink = nullptr;
+                (req ? sf->requires_ : sf->ensures_).push_back(clause);
                 (req ? sf->requires_src : sf->ensures_src).push_back(string_view(from, lex.prevend - from));
             }
             if (!sf->requires_.empty() || !sf->ensures_.empty()) {
@@ -1321,6 +1325,16 @@ struct Parser {
                 vector<Node *> pre;
                 PushChecks(pre, sf->requires_, sf->requires_src, "requires");
                 sf->body->stmts.insert(sf->body->stmts.begin(), pre.begin(), pre.end());
+            }
+            if (!sf->olds.empty()) {   // after the requires: an operand may need them to be defined
+                vector<Node *> snaps;
+                for (size_t k = 0; k < sf->olds.size(); k++) {
+                    auto d = New<VarDecl>(sf->olds[k]->line, false);
+                    d->names.push_back(ast.Intern(cat("__old", k)));
+                    d->inits.push_back(sf->olds[k]);
+                    snaps.push_back(d);
+                }
+                sf->body->stmts.insert(sf->body->stmts.begin() + sf->requires_.size(), snaps.begin(), snaps.end());
             }
             if (!sf->ensures_.empty()) {
                 if (sf->body->tail) sf->body->tail = EnsureResult(sf->body->tail);
@@ -2203,6 +2217,16 @@ struct Parser {
             case T_LBRACKET: return ParseArrayLit(line);
             case T_HASH: return ParseRunExpr(line);
             case T_IDENT: case T_COLONCOLON: {
+                // `old(e)` in an ensures: the value e had at entry, a local the body starts with.
+                if (oldsink && lex.tok == T_IDENT && lex.attr == "old" && lex.PeekTok() == T_LPAREN) {
+                    lex.Next();
+                    lex.Next();
+                    auto sub = Sub();
+                    auto e = ParseExpr();
+                    Expect(T_RPAREN, "old(...)");
+                    oldsink->push_back(e);
+                    return Finish(New<Ident>(line, ast.Intern(cat("__old", oldsink->size() - 1)), curns));
+                }
                 if (constcond && lex.tok == T_IDENT && lex.PeekTok() == T_LT &&
                     (lex.attr == "has_default" || lex.attr == "same" || lex.attr == "holds_own"))
                     return ParseConstQuery(line);

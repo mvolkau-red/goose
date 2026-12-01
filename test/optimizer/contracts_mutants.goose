@@ -28,6 +28,17 @@ fn max2(a: i64, b: i64) -> i64
     if a > b { a } else { b }                  // mutants:survive
 }
 
+// Deleting a statement is a mutant too: each push is what makes the length grow by two, so the
+// clause is broken without either, and each deletion is killed.
+fn push_two(xs: i64[>..]&, v: i64)
+    ensures xs.len == old(xs.len) + 2          // mutants:broken
+{
+    xs.push(v);                                // mutants:killed
+    xs.push(v);                                // mutants:killed
+}
+
 fn main() {
-    print(next(1), " ", bigger(1), " ", max2(3, 4));
+    var xs: i64[>..] = [];
+    push_two(xs, 1);
+    print(next(1), " ", bigger(1), " ", max2(3, 4), " ", xs.len);
 }
