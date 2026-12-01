@@ -1,0 +1,34 @@
+roundtrips failed: 0 of 400 tables, 995 cells
+{"circle":{"r":3}} "dot" {"rect":{"w":2,"h":0.5}}
+{"n":1,"name":"a\"b\\c\n\u0001"}
+true 1 true
+ok 5 [x] 1
+ok 7 [A
+] 2
+ok 9 [] 0
+ok 1 [😀] 4
+json: expected an integer at byte 6
+json: expected an integer at byte 6
+json: expected a string at byte 17
+json: expected a key at byte 8
+json: trailing input at byte 9
+json: expected ',' or '}' at byte 7
+json: expected '{' at byte 0
+json: expected '{' at byte 0
+json: bad escape at byte 9
+json: expected an integer at byte 6
+json: integer out of range at byte 9
+json: integer out of range at byte 10
+json: integer out of range at byte 8
+json: integer out of range at byte 11
+json: integer out of range at byte 16
+json: integer out of range at byte 16
+json: integer out of range at byte 8
+fits
+json: a variant with fields is an object at byte 14
+json: unknown variant at byte 14
+ok
+json: expected '}' at byte 25
+json: expected a variant at byte 6
+ok
+damaged texts: 793 still read, 2207 errors, unstable: 0

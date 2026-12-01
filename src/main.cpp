@@ -29,6 +29,7 @@
 #include "optimize_reassoc.h"
 #include "bce.h"
 #include "par.h"
+#include "audit.h"
 #include "z3prove.h"
 #include "codegen.h"
 #include "codegen_types.h"
@@ -783,6 +784,8 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --z3-bounds           Try Z3 on every bounds check BCE kept, not only in
                         functions with contracts (slower to compile).
   --specs               Print the specializations of each function.
+  --audit               List the extern and trusted functions the program
+                        reaches, by file.
 )";
 
 constexpr const char *DEBUGOPTION =
@@ -1017,6 +1020,8 @@ Options:
                         instead of comptime-generated/ beside the including file.
   --comptime-limit S    End a `#insert #run` program that has used S seconds of CPU
                         time (default 60; 0 for no limit) with an error at the directive.
+  --comptime-strict     Make it an error for a `#run` to read a file that no
+                        `#import_file` above it declares (a warning without).
   --roundtrip           Check that the dump parses and dumps back to itself.
   --multi-test file...  Compile each file as a run of its own would, ending what
                         each printed with a line on stdout and on stderr:
@@ -1483,7 +1488,8 @@ int Main(int argc, char **argv) {
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime;
     double comptimelimit = 60;
-    auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false;
+    auto comptimestrict = false;
+    auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false, audit = false;
     auto nocgen = false;
     auto roundtrip = false, multitest = false;
     auto nobce = false, bcetest = false, bcelines = false, norfcheck = false;
@@ -1516,6 +1522,7 @@ int Main(int argc, char **argv) {
         else if (arg == "--roundtrip") roundtrip = true;
         else if (arg == "--dump-file" && i + 1 < argc) dumpfile = argv[++i];
         else if (arg == "--dump-comptime" && i + 1 < argc) dumpcomptime = argv[++i];
+        else if (arg == "--comptime-strict") comptimestrict = true;
         else if (arg == "--comptime-limit" && i + 1 < argc) {
             char *end = nullptr;
             comptimelimit = strtod(argv[++i], &end);
@@ -1525,6 +1532,7 @@ int Main(int argc, char **argv) {
             }
         }
         else if (arg == "--specs") specs = true;
+        else if (arg == "--audit") audit = true;
         else if (arg == "--stacks") stacks = true;
         else if (arg == "--stack-reserve" && i + 1 < argc) {
             uint64_t size;
@@ -1755,6 +1763,7 @@ int Main(int argc, char **argv) {
         ComptimeStats ctstats;
         ComptimeEnv ctenv { stdlibdirs, exe, dumpcomptime, &ctstats, &ast };
         ctenv.limit = comptimelimit;
+        ctenv.strict = comptimestrict;
         ast.comptime = [&](Ast::ComptimeRequest &rq, string &name) {
             return RunComptime(rq, name, ctenv);
         };
@@ -1821,6 +1830,7 @@ int Main(int argc, char **argv) {
             prover->Snapshot();
         }
 #endif
+        if (audit) AuditReport(ast, msgs);
         Optimizer opt(ast, optlevel);
         if (specs) {
             string s;

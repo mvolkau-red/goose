@@ -1,10 +1,11 @@
 // `#insert #run f(args);` at file scope: the programs run while the compiler
 // parses, and the text they emit becomes declarations of this file. A table
-// from a file (its path is relative to this file), a struct and a function.
+// from a file (its path is relative to this file, and declared), a struct and a function.
 import std;
 import .lib.gen;
 
-#insert #run make_table("PRIMES", "lib/primes.txt");
+#import_file "lib/primes.txt" as primes;
+#insert #run table_from("PRIMES", primes);
 #insert #run make_struct("Pair", "a b");
 #insert #run make_square();
 

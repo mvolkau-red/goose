@@ -38,6 +38,8 @@ struct Parser {
     Lexer lex;
     int fileidx;
     vector<Import> imports;          // Imports encountered, for the driver.
+    // `#import_file "path" as name;` (name, path), for the programs of `#run`s alone.
+    vector<pair<string, string>> inputs;
     // `#insert #run`: makes the text a run emitted a file of the program, for
     // the parser to read as this one's own declarations, and gives its index
     // in Ast::sources (ParseProgram). `runs` counts this file's directives.
@@ -742,7 +744,7 @@ struct Parser {
 
     // `insert # run` after the first `#`.
     void ExpectInsertRun() {
-        if (!AtWord("insert")) Error("expected #insert #run expression; or #import module; after #");
+        if (!AtWord("insert")) Error("expected #insert #run expression; #import module; or #import_file \"path\" as name; after #");
         lex.Next();
         Expect(T_HASH, "directive");
         if (!AtWord("run")) Error("expected #run after #insert");
@@ -773,6 +775,7 @@ struct Parser {
     bool RunProgram(Ast::ComptimeRequest &rq, Line line, string &name, string &result) {
         if (!ast.comptime || !addsource) return false;
         if (tentative) Error("#run in a place the parser tries before it knows what it is");
+        rq.files = inputs;
         for (auto &imp : imports) {
             Append(rq.imports, "import ", imp.relative ? "." : "");
             for (auto c : imp.path) rq.imports += c == '/' ? '.' : c;
@@ -825,6 +828,7 @@ struct Parser {
     void ParseRunDirective(Line line) {
         lex.Next();
         if (lex.tok == T_IMPORT) return ParseImport(line, true);
+        if (AtWord("import_file")) return ParseImportFile();
         ExpectInsertRun();
         auto rq = ParseRunToSemi(line);
         string name, text;
@@ -837,6 +841,22 @@ struct Parser {
         sub.addsource = addsource;
         sub.ParseTop();
         imports.insert(imports.end(), sub.imports.begin(), sub.imports.end());
+        inputs.insert(inputs.end(), sub.inputs.begin(), sub.inputs.end());
+    }
+
+    // `#import_file "path" as name;`: the file a #run's program may read, which the program
+    // sees as `let name: const u8[:]` (docs/goose_spec.md 11.4).
+    void ParseImportFile() {
+        lex.Next();
+        if (lex.tok != T_STRLIT) Error("expected the file's path, a string, after #import_file");
+        auto path = string(lex.sval);
+        lex.Next();
+        Expect(T_AS, "#import_file");
+        auto name = string(ExpectIdent("#import_file"));
+        for (auto &in : inputs)
+            if (in.first == name) Error(cat("duplicate #import_file name: ", name));
+        Expect(T_SEMI, "#import_file");
+        inputs.emplace_back(name, path);
     }
 
     // `#insert #run f(args);` in a block: the statements f emits are the block's, here.

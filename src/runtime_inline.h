@@ -5179,8 +5179,9 @@ static int gs_os_kind(const gs_os_char *p) {
 R"GSRT(static FILE *gs_os_open_read(sl_u8 path) {
     gs_os_char p[GS_OS_PATH_MAX];
 #ifdef GS_HOSTED_JIT
-    /* A #run's cache key covers every file it reads (comptime.h). */
-    if (gs_jit_hooks.readfile) gs_jit_hooks.readfile(path.data, path.len);
+    /* A #run's cache entry lists every file it reads, and the compiler may refuse one
+       (comptime.h): then the open fails. */
+    if (gs_jit_hooks.readfile && !gs_jit_hooks.readfile(path.data, path.len)) return NULL;
 #endif
     if (gs_os_native(path, p) < 0) return NULL;
     return gs_os_fopen(p, "rb");

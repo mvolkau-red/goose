@@ -5021,6 +5021,27 @@ file's directory and the compiler's version. The entry lists the files the progr
 the same hash, and a hit skips typechecking, TinyCC and the run. `--stats` prints the runs, hits and
 time. Files read in other ways, the environment and the clock are not tracked.
 
+*Declared inputs.* `#import_file "path" as name;` at file scope declares a file for the `#run`s
+below it in the file, as `#import` declares a module for them: the compiler reads the file
+(relative to the including file's directory, as `embed_file` does) and the program sees it as a
+global `let name: const u8[:]` of its bytes, which an argument of the `#run` can name:
+
+```goose
+#import_file "spec.json" as spec;
+#insert #run make_checker(spec);        // make_checker(text: u8[:]) parses it and emits code
+```
+
+The file's content is part of the key, so the key is complete before anything runs (an edit
+to the file makes a different entry, and a file that is not there is an error at the
+directive), and a program that reads only what it declares needs no tracking. The declared
+file is also the only one `os.read_file` and its kin may open from a `#run`: a read of any
+other path is a warning at the directive, `the #run reads <path>, which no #import_file
+declares`, and an error under `--comptime-strict`, where the read itself is refused as well
+(the program sees a file that cannot be opened). The check is made on the entry's list of
+files read, so a cache hit gives the same warning or error as a run. What it covers is what the
+cache tracks (the runtime's own file opens): native code is not sandboxed, so a program that
+calls C itself, lists a directory or reads the environment is outside it.
+
 *The generator and the program.* `#import a.b;` (or `#import .a.b;`) is `import` for the `#run` programs
 alone: the module is not part of the program being compiled, so neither its functions (which may
 share names with the program's own) nor what it imports reach the program or its binary. A
@@ -5069,8 +5090,8 @@ program, at the `#run`.
 
 The type is spelled as the run's program has it, in the including file: a builtin type, or one of
 a module the file imports, not one of a `#import`. The arguments are the run's own program, so they
-are literals and what the generator's modules define, not the including file's locals or
-constants. It has the cache, the limit, `--stats` and the errors of `#insert #run` (an abort or a
+are literals, what the generator's modules define and the names of the `#import_file`s above it,
+not the including file's locals or constants. It has the cache, the limit, `--stats` and the errors of `#insert #run` (an abort or a
 failed check ends the compile at the `#run`), and what the program read is tracked the same way.
 A value leaves no file in `comptime-generated/`; the bytes are in the cache entry, and in the
 C as `static const uint8_t` data. The editor keeps no value: a `#run` it has no kept result for is an

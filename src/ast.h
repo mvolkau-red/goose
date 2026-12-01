@@ -2666,6 +2666,7 @@ struct Ast {
         // bytes, and `type` is the type it had, as the program that made it spells it.
         bool value = false;
         string type;
+        vector<pair<string, string>> files;   // `#import_file`s above it: (name, path as written).
     };
     // `name` is how the text's file is called in diagnostics; the hook may change it.
     function<string(ComptimeRequest &, string &name)> comptime;

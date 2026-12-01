@@ -2838,6 +2838,16 @@ def main():
             r.fail("#run values", str(e))
     r.show_task(comptime_value)
 
+    def comptime_inputs():
+        from comptime_cache import check_comptime_inputs
+        try:
+            check_comptime_inputs(exe, gendir)
+            r.ok("#import_file: a #run's declared inputs are in the cache key, read as globals or by "
+                 "path, and a read of any other file warns, or is refused under --comptime-strict")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("#import_file", str(e))
+    r.show_task(comptime_inputs)
+
     def emit_order():
         from emit_order import check_emit_order
         try:
@@ -2913,6 +2923,16 @@ def main():
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             r.fail("documentation comments", str(e))
     r.show_task(doc_comments)
+
+    def audit():
+        from audit import check_audit
+        try:
+            check_audit(exe, gendir)
+            r.ok("--audit: the extern and trusted functions a program reaches, by file, with their "
+                 "lines and C symbols; none that is not called, and any whose call is inlined")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("--audit", str(e))
+    r.show_task(audit)
 
     def format_layout():
         from format import check_format

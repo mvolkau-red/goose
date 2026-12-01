@@ -59,6 +59,7 @@ add_executable(goose
     src/optimize_reassoc.h
     src/bce.h
     src/par.h
+    src/audit.h
     src/codegen.h
     src/codegen_types.h
     src/codegen_frames.h

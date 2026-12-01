@@ -9,14 +9,9 @@ fn make_square() {
     emit("fn square(x: i64) -> i64 { return x * x; }\n");
 }
 
-// `let <name>: i64[n] = [...];` and `let <name>_SUM`, from a file of numbers, one per line.
-fn make_table(name: u8[:], path: u8[:]) {
-    var text: u8[>..] = [];
-    if !read_file(path, text) {
-        var msg: u8[>..] = [];
-        format(msg, "cannot read ", path);
-        abort(msg);
-    }
+// `let <name>: i64[n] = [...];` and `let <name>_SUM`, from the text of a file of numbers, one per
+// line, which a `#import_file` hands over.
+fn table_from(name: u8[:], text: u8[:]) {
     var items: u8[>..] = [];
     var n = 0;
     var sum = 0;
