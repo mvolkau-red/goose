@@ -1753,6 +1753,72 @@ fn read_items(text: u8[:]) -> Item[>..] {
 }
 ```
 
+### Derived reading and writing
+
+`read<T>` and `write<T>` need no code of the caller's own for the type: the
+shape is the type's, found by a `const for` over `fields<T>` or
+`variants<E>` ([const_for.md](design/const_for.md)).
+
+```goose
+struct Json { r: Reader }                      // the format: a type, its primitives picked by overload
+fn read<T>(text: const u8[:], v: T&) -> bool, u8[>..]   // true, or false and "json: <what> at byte <n>"
+fn write<T>(out: u8[>..]&, v: T&)              // appends v as compact JSON
+fn read_struct<T>(f: Json&, v: T&)             // the derived readers and writers a type opts into
+fn write_struct<T>(out: u8[>..]&, v: T&)
+fn read_enum<E>(f: Json&, v: E&)
+fn write_enum<E>(out: u8[>..]&, v: E&)
+fn read_value(f: Json&, v: i32&)               // the primitives, global: one overload per type
+fn write_value(out: u8[>..]&, v: i32)          // (all the integers, f32, f64, bool, u8[>..], growable arrays)
+```
+
+A struct or an enum opts in with a line for each direction, in the global
+namespace, where `read_value` and `write_value` are: they are overloads on the
+format and the type, so the ones a program declares for its own types join the
+primitives, and a derived function reaches them for each field. Two derived
+overloads generic over any type would be ambiguous, which is why the one line
+is not left out.
+
+```goose
+enum shape { dot, circle { r: i64 }, rect { w: i32, h: f64 } }
+fn read_value(f: json::Json&, v: shape&) { json::read_enum(f, v); }
+fn write_value(out: u8[>..]&, v: shape&) { json::write_enum(out, v); }
+
+struct item { id: i64, price: f64, kind: shape }
+fn read_value(f: json::Json&, v: item&) { json::read_struct(f, v); }
+fn write_value(out: u8[>..]&, v: item&) { json::write_struct(out, v); }
+
+struct order { id: i64, items: item[>..] }      // the growable is the final field
+fn read_value(f: json::Json&, v: order&) { json::read_struct(f, v); }
+fn write_value(out: u8[>..]&, v: order&) { json::write_struct(out, v); }
+
+fn main() {
+    var o = order { 0, [] };
+    let ok, msg = json::read("{\"id\": 7, \"items\": [{\"id\": 1, \"price\": 2.5, \"kind\": {\"circle\": {\"r\": 3}}}]}", o);
+    if !ok { abort(msg); }
+    var out: u8[>..] = [];
+    json::write(out, o);                         // {"id":7,"items":[{"id":1,"price":2.5,"kind":{"circle":{"r":3}}}]}
+    print(out);
+}
+```
+
+A struct is an object. Reading takes the keys in any order, skips a member
+that is not a field, and leaves a field the text does not mention as it was in
+`v`, so a caller sets the defaults first; writing gives the fields in
+declaration order. An enum's variant with fields is `{"name": {fields}}`, and
+one without is `"name"`. An integer type reads a number that has no fraction
+or exponent and fits it (a `u64` up to 2^63-1) and is an error otherwise, with
+the byte; `f32` and `f64` read any number, and a non-finite float is written
+as `null`, which does not read back. A `u8[>..]` is a string; a string with
+escapes is decoded into it. Because a growable must be a struct's last field,
+a struct holds at most one string or array, at the end, and an array holds
+structs without one. A fixed array, a limited array, a slice or optional field
+has no overload: the call that reaches it is a compile error at the field, with
+the calls that led to it. What `read` returns is as `finish` judges it: one
+value and nothing but white space after it. Another notation would be a
+second format type with its own `read_value` and `write_value` primitives; the
+walkers over `fields<T>` and `variants<E>` call them by overload, and are a few
+lines each to write again for it.
+
 ## regex
 
 Regular expressions with the syntax and the matching rules of Rust's
