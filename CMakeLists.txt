@@ -67,6 +67,7 @@ add_executable(goose
     src/codegen_stmts.h
     src/codegen_calls.h
     src/codegen_builtins.h
+    src/codegen_columns.h
     src/codegen_render.h
     src/codegen_emit.h
     src/codegen_stacks.h

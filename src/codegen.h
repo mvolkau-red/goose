@@ -493,6 +493,44 @@ struct CodeGen {
     const Layout &VariantLayout(EnumInst *ei, int vi);
     int64_t FixedSize(TypeExpr *t);
 
+    // Columns structs (codegen_columns.h).
+    struct ColInfo {
+        vector<int> idx;      // Per field: its column, or -1 (a pad, or no bytes).
+        vector<int> fld;      // Per column: its field.
+        vector<int64_t> sz;   // Per column: the element size.
+        string szname;        // The table of those sizes the runtime places by.
+    };
+    map<const StructInst *, ColInfo> colinfos;
+    bool colsnext = false;    // The construction GenColsConstruct began is at hand.
+    const ColInfo &Cols(TypeExpr *row);
+    string ColPtr(const string &base, int k);
+    string ColLv(TypeExpr *row, const string &base, const string &ix, int f);
+    string ColGather(TypeExpr *row, const string &base, const string &ix);
+    void ColScatter(TypeExpr *row, const string &base, const string &ix, const string &val);
+    void EmitColsPlace(TypeExpr *arr, const string &hdr, const string &stk, const string &at,
+                       bool write);
+    string GenColumn(Dot *d);
+    void SaveColsNote(bool forlocal, TypeExpr *t, const string &name);
+    string EmitColsNotes();
+    void ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base, const string &from);
+    string RowValue(Node *n, TypeExpr *row);
+    string ColsWatermark(TypeExpr *t, const string &base, const string &stk);
+    void EmitColsCopy(TypeExpr *arr, const string &hdr, const string &stk, const string &srcbase,
+                      const string &srclen);
+    vector<string> EmitColsOp(Call *c, vector<Node *> &an, Line ln);
+    bool GenColsConstruct(Node *n, const string &stk, TypeExpr *t, const string &lenlv);
+    // A struct with no bytes of its own (spec §3.4): C gives the value one
+    // byte (FixedSize), but as a field it takes none and has no C member.
+    bool ZeroField(TypeExpr *t);
+    // A variant with no bytes of its own: no fields, or only zero-size ones.
+    bool VariantEmpty(EnumInst *ei, int vi);
+    int64_t FieldSize(TypeExpr *t) { return ZeroField(t) ? 0 : FixedSize(t); }
+    // Field i of the C struct at `obj`; a zero-size field has no member, so
+    // reads and stores through it go to its type's shared dummy, which no
+    // value of that type can tell from its own.
+    string FieldC(const string &obj, const vector<Field> &fields,
+                     const vector<TypeExpr *> &ftypes, size_t i);
+
     // ------------------------------------------------------------------
     // Naming: one global identifier space for types, functions, globals, and
     // static data; per-function spaces for locals seeded from it.
@@ -533,6 +571,7 @@ struct CodeGen {
     set<EnumInst *> tagenums;
     unordered_map<EnumInst *, string> tagprefix;
     unordered_set<string> tagbases;   // The prefixes taken.
+    unordered_set<string> zerovars;   // The zero-size field dummies declared (FieldPath).
 
     void EnsureTagEnum(EnumInst *ei);
     string TagConst(EnumInst *ei, int vi);
@@ -757,6 +796,7 @@ struct CodeGen {
         int kind;
         int stkbase;
         vector<pair<string, string>> saves;   // (stack expr, base var) to restore.
+        vector<string> colhdrs;               // Headers of the columns arrays declared here.
         // The `defer` bodies registered in this scope (§6.6), each with how
         // many saves came before it: an exit runs them among the restores,
         // latest first, each before the release of the storage declared
@@ -1028,6 +1068,10 @@ struct CodeGen {
         const VarDef *aliasof = nullptr;
         Node *aliaspath = nullptr;
         VarDef *rootowner = nullptr; // Direct owner: project to its component's normal Loc.
+        // A row of an array of a columns struct (IsColsArr): column 0's address
+        // and the checked index it is at, both in C variables. s is then the
+        // row gathered from the columns, a value, which only ColScatter stores to.
+        string colbase, colix;
     };
 
     bool PrefVar(const VarDef *vd);
@@ -1160,6 +1204,7 @@ struct CodeGen {
     static string IntStr(int64_t v);
     static string FltStr(double v, bool f32);
     Loc IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc);
+    Loc ColRowLoc(const Loc &lv, TypeExpr *row, const string &base, const string &ix);
     Index *LeadingCheck(Node *arm);
     bool SamePath(Node *a, Node *b);
     bool SameCheck(Index *a, Index *b);

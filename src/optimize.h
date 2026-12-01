@@ -985,6 +985,7 @@ inline Node *Dot::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<Dot>(line, inl.Cp(obj), name, ns);
     c->fieldidx = fieldidx;
     c->member = member;
+    c->colidx = colidx;
     c->variantconst = variantconst;
     c->einst = einst;
     return c;

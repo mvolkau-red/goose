@@ -422,6 +422,8 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
         if ((d.flags & BF_WRITE) && !rv.writable)
             NotWritable(c, args[0], cat("cannot .", d.name, " through a non-writable value "
                                         "(let, const, or a read-only instantiation, §9.5)"));
+        // A row operation writes every column, a sealed one included.
+        if ((d.flags & BF_WRITE) && recvarr && IsColsArr(recvarr)) SealedRowWrite(c, recvarr, d.name);
         // A reference that may point at such a pool, but is not a pool
         // reference, says so.
         auto notpoolref = [&](int ru) -> string {
@@ -718,6 +720,11 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                 if (t2->kind == TY_ARRAY) selem = t2->arr->sub;
                 if (t2->kind == TY_SLICE) selem = t2->sub;
                 if (av.strlit) selem = ast.inttypes[IS_U8];
+                if (recvarr && IsColsArr(recvarr) &&
+                    (al ? false : (!IsColsArr(t2) || !(av.lvalue || IsPlainRef(av.type)))))
+                    Error(c, cat(".", d.name, " takes a literal of rows or another stored ",
+                                 TypeStr(rv.type), " (a call's result is built where it ends up, and "
+                                 "a columns array is not appended from one), got ", TypeStr(av.type)));
                 if (!selem || !TypeEq(selem, elem))
                     Error(c, cat(".", d.name, " takes an array or slice of ",
                                  TypeStr(elem), ", got ", TypeStr(av.type)));
@@ -780,6 +787,8 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             c->rettypes.push_back(v.type);
             break;
         case 'r':
+            // A row has no address (IsColsArr): push gives no reference.
+            if (recvarr && IsColsArr(recvarr)) break;
             // An element that is itself a reference gives the one it holds,
             // loaded if relative, as `&` of it does: there are no references
             // to references (§3.8).

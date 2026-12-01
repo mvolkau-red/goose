@@ -68,6 +68,25 @@ inline TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
         auto base = lv.type;
         DerefLValue(lv, d->obj);
         CheckAccessorOwner(d, d->accessorowner, lv.type);
+        if (IsColsArr(lv.type)) {
+            // A column: the slice of its run, viewing the array, which no
+            // stored slice is (ColumnSlice).
+            auto w = lv.writable && !lv.type->cq;
+            if (auto st = ColumnSlice(d, lv.type, w)) {
+                lv.type = st;
+                lv.writable = w;
+                lv.var = nullptr;
+                lv.letbound = lv.fotail = lv.isvarint = lv.fromstorage = lv.isslot = false;
+                lv.throughref = false;
+                lv.reusable = 0;
+                n->exprtype = st;
+                Val cv;
+                cv.type = st;
+                cv.SetProv(lv);
+                RecordVal(n, cv);
+                return lv;
+            }
+        }
         ResolveMemberLValue(lv, d);
         if (lv.intemp) NoRelRefTempRead(d->obj, base, lv.type);
         n->exprtype = lv.type;
@@ -662,6 +681,49 @@ inline void TypeCheck::CheckAccessorOwner(Node *at, TypeExpr *owner, TypeExpr *t
 
 // Field / builtin-property resolution on an lvalue path, whose accessor the
 // caller has checked (CheckAccessorOwner).
+// The column the Dot names of the array of a columns struct `arr`: its slice
+// type, a view of the array rooted where the array is, which is no value
+// stored anywhere. `writable` is the array's, less a sealed column outside
+// its file. Null where the struct has no such column.
+inline TypeExpr *TypeCheck::ColumnSlice(Dot *d, TypeExpr *arr, bool &writable) {
+    auto inst = GetStructInst(arr->arr->sub);
+    for (auto i = 0; i < (int)inst->st->fields.size(); i++) {
+        auto &f = inst->st->fields[i];
+        if (f.ispad || f.name != d->name) continue;
+        d->colidx = i;
+        if (f.sealed && !MayWriteFields(inst->st, d)) writable = false;
+        auto t = ast.SliceOf(inst->ftypes[i], d->line);
+        t->cq = !writable;
+        return t;
+    }
+    return nullptr;
+}
+
+// Writing whole rows writes every column, so a sealed one is for its file alone.
+inline void TypeCheck::SealedRowWrite(Node *at, TypeExpr *arr, string_view what) {
+    auto st = arr->arr->sub->struc->st;
+    if (MayWriteFields(st, at)) return;
+    for (auto &f : st->fields)
+        if (f.sealed)
+            Error(at, cat("cannot ", what, " ", TypeStr(arr), ": a row operation writes column ",
+                          f.name, " of ", st->name, ", which is sealed, written only by the "
+                          "functions declared with it (in its file) and by trusted fn; sealed at ",
+                          Where(f.line)));
+}
+
+// A row of an array of a columns struct has no address: it is scattered over
+// the columns, so no reference, binder or slice can stand for it.
+inline void TypeCheck::NoRowAddress(Node *n) {
+    auto ix = Is<Index>(n);
+    if (!ix || !ix->obj->exprtype) return;
+    auto t = ix->obj->exprtype;
+    if (t->kind == TY_REF) t = t->ref->sub;
+    if (IsColsArr(t))
+        Error(n, cat("a row of ", TypeStr(t), " has no address, its fields being columns: "
+                     "read the row by value, or take the address of one column's element "
+                     "(&", ExprStr(ix->obj), ".column[i])"));
+}
+
 inline void TypeCheck::ResolveMemberLValue(LVal &lv, Dot *d) {
     auto t = lv.type;
     // Steps the path into the named field of a field run; a frame
@@ -780,6 +842,7 @@ inline bool TypeCheck::KeepsRef(const Val &v, TypeExpr *dt) {
 // through the reference, which is not so of an identity comparison's,
 // index_of's, or one bound to a `const T&`.
 inline Node *TypeCheck::AutoRef(Node *n, Val &v, bool writes) {
+    NoRowAddress(n);
     if (!Referenceable(n, v)) NoResizableRef(n);
     if (auto id = Is<Ident>(n); id && id->vdef && writes && v.writable)
         NoteWritableRef(id->vdef, n);
@@ -1153,6 +1216,7 @@ inline bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
     // An lvalue at a reference destination is the reference to it (§4.1),
     // a `const T&` where the lvalue is read-only (§9.5).
     if (BindsRef(v, dt)) {
+        if (fitnode) NoRowAddress(fitnode);
         SlotRoots(v);
         t = v.type = ast.RefTo(ast.PlainOf(StorageType(v)), dt->line);
         v.type->cq = !v.writable;
@@ -1170,7 +1234,7 @@ inline bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
     // which the rules below then judge as any slice (§9.2, §9.5).
     if (dt->kind == TY_SLICE) {
         auto at = IsPlainRef(t) && t->ref->sub->kind == TY_ARRAY ? t->ref->sub : t;
-        if (at->kind == TY_ARRAY && TypeEq(at->arr->sub, dt->sub)) {
+        if (at->kind == TY_ARRAY && !IsColsArr(at) && TypeEq(at->arr->sub, dt->sub)) {
             if (at != t) v.ClearReads();   // As DerefLValue.
             t = v.type = ast.SliceOf(at->arr->sub, dt->line);
             t->cq = !v.writable;
@@ -1534,6 +1598,7 @@ inline Val TypeCheck::VoidVal() {
 inline Val TypeCheck::CheckRefOf(Unary *x) {
     DestScope ds(*this, Dest {});
     auto lv = CheckLValue(x->child);
+    NoRowAddress(x->child);
     if (lv.var) RequireAssigned(lv.var, x);
     // A resizable value has a header of its own only as a whole variable or
     // as a frame object's tail (C.2).

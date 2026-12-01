@@ -1878,6 +1878,9 @@ struct TypeCheck {
     Val ContainerRead(LVal lv);
     void CheckAccessorOwner(Node *at, TypeExpr *owner, TypeExpr *t, StructLit *lit = nullptr);
     void ResolveMemberLValue(LVal &lv, Dot *d);
+    TypeExpr *ColumnSlice(Dot *d, TypeExpr *arr, bool &writable);
+    void NoRowAddress(Node *n);
+    void SealedRowWrite(Node *at, TypeExpr *arr, string_view what);
     // Where a holder value's references point: what was derived for it, else
     // for a reference or slice its own roots, and for a by-value holder what
     // they bound (a temporary's outlive nothing). A value whose own type

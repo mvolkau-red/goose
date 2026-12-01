@@ -2095,6 +2095,10 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
             if (vartype)
                 Error(x, cat("an array's element binds at its element type; a type on a for "
                              "loop's binder is for an integer range or count"));
+            if (IsColsArr(t) && x->byref)
+                Error(x, cat("cannot bind the rows of ", TypeStr(t), " by reference: a row has no address, "
+                             "its fields being columns; bind it by value (for r in xs), or iterate a "
+                             "column: for &v in xs.name"));
             auto elem = t->kind == TY_ARRAY ? t->arr->sub : t->sub;
             elemtype = elem;
             if (intemp) NoRelRefTempRead(x->iter, t, elem);
@@ -3004,6 +3008,12 @@ inline void TypeCheck::CheckAssign(Assign *a) {
     // The variable assigned as a whole may hold nothing yet (UseOwn).
     Saved<Node *> oa(ownassigning, a->lval);
     auto lv = CheckLValue(a->lval);
+    // `xs[i] = row` writes every column of the row.
+    if (auto ix = Is<Index>(a->lval); ix && ix->obj->exprtype) {
+        auto at = ix->obj->exprtype;
+        if (at->kind == TY_REF) at = at->ref->sub;
+        if (IsColsArr(at)) SealedRowWrite(a, at, "assign a row of");
+    }
     // Generic code stores a whole value of a type parameter's type with `.=`
     // (§3.8): it rebinds where the type is a reference, and assigns as `=`
     // does where it is not, so moving elements never writes through them.

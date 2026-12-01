@@ -628,6 +628,10 @@ struct Parser {
             ParseStructDecl(true);
             return;
         }
+        if (lex.tok == T_IDENT && lex.attr == "columns" && lex.PeekTok() == T_STRUCT) {
+            ParseStructDecl(false, true);
+            return;
+        }
         if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted()) goto fndecl;
         switch (lex.tok) {
             case T_STRUCT: ParseStructDecl(); return;
@@ -945,16 +949,17 @@ struct Parser {
         }
     }
 
-    void ParseStructDecl(bool isroot = false) {
+    void ParseStructDecl(bool isroot = false, bool iscols = false) {
         auto firsttype = ast.alltypes.size();
         auto line = CurLine();
         auto doc = lex.doc;
         auto depth = lex.DepthBefore();
         auto startp = lex.attr.data();
-        if (isroot) lex.Next();
+        if (isroot || iscols) lex.Next();
         Expect(T_STRUCT, "struct declaration");
         auto st = new SStruct();
         st->isroot = isroot;
+        st->iscolumns = iscols;
         ast.structs.push_back(st);
         st->name = ParseDeclName("struct declaration");
         st->ns = curns;

@@ -25,7 +25,7 @@ fn intern(tab: dictionary<i64, bool>&, off: i64, len: i64, mask: u64) -> i64 {
     let i = tab.get_or_insert_hashed(h, vh.len, true) { k => same(k, off, len) };
     if tab.count == n {
         words.resize(off);
-        return tab.slots[i].key;
+        return tab.slots[i].kv.key;
     }
     vh.push(VH { off, len, h });
     return vh.len - 1;
@@ -53,7 +53,7 @@ fn drive(rounds: i64, mask: u64, seed: u64) -> bool {
             made.push(got);
         }
         let seen = tab.find_hashed(vh[got].h) { k => same(k, vh[got].off, vh[got].len) };
-        if seen < 0 { ok = false; } else if tab.slots[seen].key != got { ok = false; }
+        if seen < 0 { ok = false; } else if tab.slots[seen].kv.key != got { ok = false; }
         if tab.count != made.len || tab.count != vh.len { ok = false; }
     }
     // What was never interned is not found.

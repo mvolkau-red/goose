@@ -54,7 +54,7 @@ inline string GenericsText(const vector<GenericParam> &gs) {
 
 // A type's declaration as its header line.
 inline string DeclDetail(const SStruct *st) {
-    return cat(st->isroot ? "root " : "", "struct ", st->qname, GenericsText(st->generics));
+    return cat(st->isroot ? "root " : st->iscolumns ? "columns " : "", "struct ", st->qname, GenericsText(st->generics));
 }
 inline string DeclDetail(const SEnum *en) { return cat("enum ", en->qname, GenericsText(en->generics)); }
 inline string DeclDetail(const SAlias *al) { return cat("type ", al->qname, " = ", TypeText(al->type)); }

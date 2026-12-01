@@ -833,6 +833,7 @@ inline bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out) {
                 if (si->st->fields[fi].ispad) continue;   // Pads zero-fill.
                 string fx;
                 if (!StaticInitX(sl->InitFor((int)fi), si->ftypes[fi], fx)) return false;
+                if (ZeroField(si->ftypes[fi])) continue;   // No member to initialize.
                 Append(s, any ? ", " : "", ".", Sanitize(si->st->fields[fi].name),
                        " = ", fx);
                 any = true;

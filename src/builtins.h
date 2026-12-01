@@ -42,6 +42,10 @@ enum BuiltinFlags {
 enum BuiltinRecv {
     BR_FIXED = 1 << 0, BR_VAR = 1 << 1, BR_LIMITED = 1 << 2,
     BR_GROW = 1 << 3, BR_GROWSHRINK = 1 << 4, BR_SLICE = 1 << 5,
+    // A grow-only or grow-shrink array of a `columns struct` (IsColsArr): it
+    // has only the members that name BR_COLS, and no slice, reference or
+    // address of a row.
+    BR_COLS = 1 << 6,
     BR_ANY = BR_FIXED | BR_VAR | BR_LIMITED | BR_GROW | BR_GROWSHRINK | BR_SLICE,
     BR_GROWABLE = BR_LIMITED | BR_GROW | BR_GROWSHRINK,
     // Array kinds `index_of` accepts (§3.3): fixed strides once the element
@@ -54,9 +58,15 @@ enum BuiltinRecv {
 
 // The receiver kind of a (dereferenced) type: one BR_ bit for an array
 // or slice, nothing for any other type.
+inline bool IsColsArr(const TypeExpr *t) {
+    return t->kind == TY_ARRAY && (t->arr->akind == A_GROW || t->arr->akind == A_GROWSHRINK) &&
+           t->arr->sub->kind == TY_STRUCT && t->arr->sub->struc->st->iscolumns;
+}
+
 inline int RecvKindOf(TypeExpr *t) {
     if (t->kind == TY_SLICE) return BR_SLICE;
     if (t->kind != TY_ARRAY) return 0;
+    if (IsColsArr(t)) return BR_COLS;
     switch (t->arr->akind) {
         case A_FIXED:      return BR_FIXED;
         case A_VAR:        return BR_VAR;
@@ -95,17 +105,17 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_BAKED,            "__baked",          1,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_FILE,             "src_file",         0,  0,   "",   "",  0,              "",            0) \
     F(B_LINE,             "src_line",         0,  0,   "",   "i", 0,              "",            0) \
-    F(B_LEN,              "len",              1,  1,   "",   "i", BR_ANY,         "",            BF_MEMBER | BF_PROPERTY) \
+    F(B_LEN,              "len",              1,  1,   "",   "i", BR_ANY | BR_COLS, "",          BF_MEMBER | BF_PROPERTY) \
     F(B_CAP,              "cap",              1,  1,   "",   "i", BR_LIMITED,     "",            BF_MEMBER | BF_PROPERTY) \
     F(B_INDEX_OF,         "index_of",         2,  3,   "",   "i", BR_INDEXABLE,   "",            BF_MEMBER) \
     F(B_RANGE_INDEX,      "range_index",      2,  3,   "",   "i", BR_INDEXABLE,   "",            BF_MEMBER) \
     F(B_CHECK_LENGTH,     "check_length",     2,  3,   "i",  "i", BR_GROW | BR_GROWSHRINK, "",     BF_MEMBER) \
-    F(B_PUSH,             "push",             2,  2,   "e",  "r", BR_GROWABLE,    "push into",   BF_MEMBER | BF_WRITE) \
-    F(B_APPEND,           "append",           2,  2,   "a",  "",  BR_GROWABLE,    "append to",   BF_MEMBER | BF_WRITE) \
-    F(B_POP,              "pop",              1,  1,   "",   "e", BR_SHRINKABLE,  "",            BF_MEMBER | BF_WRITE | BF_SHRINKS) \
-    F(B_POP_N,            "pop_n",            2,  2,   "i",  "",  BR_SHRINKABLE,  "",            BF_MEMBER | BF_WRITE | BF_SHRINKS) \
-    F(B_RESIZE,           "resize",           2,  3,   "",   "",  BR_SHRINKABLE,  "resize",      BF_MEMBER | BF_WRITE | BF_SHRINKS) \
-    F(B_CLEAR,            "clear",            1,  1,   "",   "",  BR_SHRINKABLE,  "",            BF_MEMBER | BF_WRITE | BF_SHRINKS) \
+    F(B_PUSH,             "push",             2,  2,   "e",  "r", BR_GROWABLE | BR_COLS, "push into",   BF_MEMBER | BF_WRITE) \
+    F(B_APPEND,           "append",           2,  2,   "a",  "",  BR_GROWABLE | BR_COLS, "append to",   BF_MEMBER | BF_WRITE) \
+    F(B_POP,              "pop",              1,  1,   "",   "e", BR_SHRINKABLE | BR_COLS, "",            BF_MEMBER | BF_WRITE | BF_SHRINKS) \
+    F(B_POP_N,            "pop_n",            2,  2,   "i",  "",  BR_SHRINKABLE | BR_COLS, "",            BF_MEMBER | BF_WRITE | BF_SHRINKS) \
+    F(B_RESIZE,           "resize",           2,  3,   "",   "",  BR_SHRINKABLE | BR_COLS, "resize",      BF_MEMBER | BF_WRITE | BF_SHRINKS) \
+    F(B_CLEAR,            "clear",            1,  1,   "",   "",  BR_SHRINKABLE | BR_COLS, "",            BF_MEMBER | BF_WRITE | BF_SHRINKS) \
     F(B_ALLOC_INDEX,      "alloc_index",      2,  2,   "e",  "i", BR_GROW,        "allocate in", BF_MEMBER | BF_WRITE | BF_REUSABLE) \
     F(B_ALLOC_REF,        "alloc_ref",        2,  2,   "e",  "r", BR_GROW,        "allocate in", BF_MEMBER | BF_WRITE | BF_REUSABLE) \
     F(B_FREE,             "free",             2,  2,   "i",  "",  BR_GROW,        "",            BF_MEMBER | BF_WRITE | BF_REUSABLE) \

@@ -55,7 +55,9 @@ Every type belongs to exactly one *size class*:
 
 An ordinary compound type's class is the max over its parts (fixed < variable <
 resizable), subject to the placement rules in §3.4. Root structs retain their
-class regardless of their fields; references to them are fixed-size.
+class regardless of their fields; references to them are fixed-size. A
+`columns struct` is an ordinary fixed struct: only its arrays are columnar
+(§3.4).
 
 Additionally, a type is **flat** if it contains no references, slices, or
 relative references at any depth and is not a root struct. Only flat values may
@@ -497,6 +499,14 @@ references cannot be copied (§3.9). Empty slices, including defaults, are valid
   no empty arrays or structs, so the C backend gives each zero-size value an
   element slot or a byte (Appendix C.2). Inside another value, that slot or
   byte would take bytes that the value's layout does not count.
+* **empty structs**, `struct E {}` or a struct whose fields are all empty
+  structs, have no bytes of their own either, but may be a struct field, a
+  variant's payload field or a column (§3.4). There the field takes 0 bytes: a
+  load yields the value, a store through the field or a reference to it
+  changes nothing, and `to_bytes` and `==` skip it, so a `dictionary<u64, E>`
+  slot is its key's 8 bytes. As a value of its own or an array element, an
+  empty struct is the one byte C gives it. A variant all of whose fields are
+  empty structs is a variant with no fields.
 
 An ordinary struct owns at most one resizable, on its tail. A **root struct**
 groups multiple independent components:
@@ -542,6 +552,55 @@ Eligible components can be serialized or viewed separately. Root owners and
 their references cannot cross worker/queue boundaries; workers may create local
 owners but cannot directly or transitively use root globals (§11.2). Unused root
 globals do not restrict a worker. See Appendix C.2 for the private representation.
+
+A **columns struct** is an ordinary fixed struct whose arrays keep each field
+in a column of its own, one array's worth of parallel runs in one region:
+
+```goose
+columns struct Row { sealed tag: u32, key: u64, val: f64 }
+struct Table { count: i64 = 0, rows: Row[>..<] = [] }   // an ordinary struct: a field, a result
+```
+
+`columns` is contextual immediately before `struct`, as `root` is. The struct
+itself is a fixed struct like any other (a row value `Row { 0, k, v }` is a
+local, a parameter, a result), with fixed-size fields that hold no relative
+reference and no `own` value, none named like an array member (`len`, `push`,
+`resize`, ...). Only its arrays are columnar, and only the growable kinds
+`Row[>..]` and `Row[>..<]`, which are resizable and placed as any other
+(§3.4: a variable, a parameter, a result, the final field of an ordinary
+struct). Such an array takes a literal of rows (`[r1, r2]`, `[r; n]`), `copy`,
+printing like any array, and a loop over its rows by value. Each field is one
+column, and all columns have one length.
+
+* **Placement.** The array owns the rest of its data stack's region, which
+  its construction divides into one run of the same number of rows per
+  column, the most it holds, so the limit is the one an array of the rows
+  would have. The last column ends where the region does, the others lie
+  below it with their starts a multiple of 4096 / n apart in their low 12
+  address bits, so a loop that stores to one column and loads from another
+  does not run into 4K aliasing. Growth never moves a column (§1.2): a push
+  stores each column's element, last column first, so a row past the end of
+  the region faults in the guard gap, as any growth does, before it can
+  overwrite another column.
+* **Columns.** `xs.col` is the slice of the column, as long as the array and
+  as writable as it is; every rule of slices (§3.10, §5.2) applies, and a
+  variable holding one is a view that a shrink of `xs` counts. A column of
+  no bytes (an empty struct, §3.4) has no slice. `xs.col[i]` and
+  `&xs.col[i]` are the element and a reference to it, `xs.col.len` is
+  `xs.len`, and a column cannot grow on its own: `xs.col.push` does not exist.
+* **Rows.** `xs.push(r)`, `xs.pop()`, `xs.pop_n(n)`, `xs.resize(n, r)`,
+  `xs.resize(n)`, `xs.clear()` and `xs.append(ys)` (`ys` a literal of rows, or
+  another array of the same columns struct, stored) act on every column, and
+  `xs.push` gives no reference. `xs[i]` reads a row by value, `xs[i] = r`
+  writes one, `for r, i in xs` binds each row by value, and `xs[i].col` is
+  `xs.col[i]`. A row has no address, so `&xs[i]`, a binder `.= xs[i]`, a row
+  passed to a reference parameter, a slice of rows and `for &r in xs` are
+  errors, and so is a slice parameter given the array.
+* **sealed.** `sealed` on a column seals that column (§3.2): `xs.col` is
+  read-only outside its file, and every row operation, which writes the
+  column too, is for the file alone.
+* **Bounds.** One length means one check: after `xs.a[i]` is checked, so are
+  `xs.b[i]` and `xs[i]`, and the bounds-check pass (§10.5) elides them.
 
 No type contains itself by value, either directly or through what it
 contains (fields, payloads in either ADT mode, variant types, array
@@ -5404,8 +5463,9 @@ scope entry. No other runtime state exists.
 * Ordinary fixed structs/arrays: packed concatenation in declaration order. A
   zero-length array (`T[0]`, or `T[..0]` after its length field) has one
   element slot holding no element, since C has no empty arrays (§3.4). A
-  struct with no bytes of its own (no fields, and no `pad n`) takes up one
-  byte, since C has no empty structs. A variant type with no bytes of its
+  struct with no bytes of its own (no fields, and no `pad n`, or only such
+  fields) takes up one byte as a value of its own, since C has no empty
+  structs, and none as a field, which has no C member (§3.4). A variant type with no bytes of its
   own takes that byte only as a value of its own, and takes no byte behind
   its ADT's tag (§3.4).
 * `T[]` family: length field (of the declared storage type) then elements.
@@ -5438,6 +5498,20 @@ The backend may cache component stack tops, lengths and array bases where alias
 and effect analysis permits, synchronizing them around calls. The descriptor is
 not a Goose fixed-size value or a foreign ABI. It supplies no byte view, packed
 offsets, whole-owner copy, or serialization format.
+
+**Arrays of a columns struct.** Their header is the ordinary `{ base, len }`
+with `base` the address of column 0; column k at least 1 is at the address in
+the word at `base - 8k`, below column 0 in the region the array owns. The
+runtime places the columns when the array is constructed (`gs_cols_place`).
+The data stack's top stays where it was: a push, pop, resize or clear writes
+the columns and the count alone, and nothing is built over a live array (it is
+topmost, §1.3), while a dead one is overwritten as any array is. The pages
+above the top are live, so `trim_memory` trims such a region column by column
+instead: every frame that holds a columns array notes its header before a call
+that can reach `trim_memory` (`gs_cols_note`), and each column keeps the pages
+of the rows it has. A
+column of no bytes has no run. Copying such an array, as a result that is not
+a named one, places a new set of columns and copies each run.
 
 **Resizable values.** A resizable's element region always tops its data
 stack (§1.3(2)). A resizable array is represented as a header in the owning

@@ -167,6 +167,14 @@ inline void TypeCheck::NotWritable(Node *at, Node *path, const string &generic) 
         if (auto d = Is<Dot>(n)) {
             auto t = d->obj->exprtype;
             if (t && IsPlainRef(t)) t = t->ref->sub;
+            if (t && IsColsArr(t) && d->colidx >= 0) {
+                auto st = t->arr->sub->struc->st;
+                if (st->fields[d->colidx].sealed && !MayWriteFields(st, d))
+                    Error(at, cat("cannot write ", ExprStr(path), ": column ", d->name, " of ",
+                                  st->name, " is sealed, written only by the functions declared "
+                                  "with it (in its file) and by trusted fn; sealed at ",
+                                  Where(st->fields[d->colidx].line)));
+            }
             if (t && t->kind == TY_STRUCT && d->fieldidx >= 0 &&
                 t->struc->st->fields[d->fieldidx].sealed && !MayWriteFields(t->struc->st, d))
                 Error(at, cat("cannot write ", ExprStr(path), ": field ", d->name, " of ",
