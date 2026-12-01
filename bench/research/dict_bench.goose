@@ -78,6 +78,11 @@ fn main() {
     }
     offs.push(text.len);
 
+    // the hits in a random order, so no layout is flattered by looking them up in the order they went in
+    var perm: i64[>..] = [];
+    for i in n { perm.push(i); }
+    for i in n { s = xs(s); let j = i + (s % ((n - i) as! u64)) as! i64; let tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp; }
+
     var b = [1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18, 1e18];
     var check: u64 = 0;
     var slots = 0;
@@ -92,6 +97,9 @@ fn main() {
         for i in n { let v = d.get(hit[i]); if v { check += v; } }
         ms = (cpu() - t) * 1000.0; if ms < b[1] { b[1] = ms; }
         t = cpu();
+        for i in n { let v = d.get(hit[perm[i]]); if v { check += v; } }
+        ms = (cpu() - t) * 1000.0; if ms < b[13] { b[13] = ms; }
+        t = cpu();
         for i in n { if d.contains(miss[i]) { check += 1; } }
         ms = (cpu() - t) * 1000.0; if ms < b[2] { b[2] = ms; }
         t = cpu();
@@ -101,6 +109,12 @@ fn main() {
         for r in 10 { d.each() { k, v => check += k ^ v; }; }
         ms = (cpu() - t) * 100.0; if ms < b[4] { b[4] = ms; }
         slots = d.slots.len;
+        // ---- 100 entries: a window of 100 keys moving through the table, one removed and one added each step
+        var dc = dictionary<u64, u64> {};
+        for i in 100 { dc.insert(hit[i], 1); }
+        t = cpu();
+        for i in n { dc.remove(hit[i % n]); dc.insert(hit[(i + 100) % n], 1); }
+        ms = (cpu() - t) * 1000.0; if ms < b[14] { b[14] = ms; }
         // ---- u64 -> u64 with reserve
         var dr = dictionary<u64, u64> {};
         t = cpu();
@@ -143,7 +157,9 @@ fn main() {
     report("u64 insert", n, b[0]);
     report("u64 insert(reserved)", n, b[5]);
     report("u64 hit", n, b[1]);
+    report("u64 hit(random order)", n, b[13]);
     report("u64 miss", n, b[2]);
+    report("u64 churn(100 entries)", n, b[14]);
     report("u64 churn(del+ins)", n, b[3]);
     report("u64 iterate", n, b[4]);
     if !quick {

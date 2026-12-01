@@ -224,3 +224,59 @@ What was built is the design with these differences.
 * **A row `Loc` carries the base and the checked index** in two C variables (`Loc::colbase`, `colix`); a field step selects a column, a whole-row read gathers, a whole-row store scatters, last column first.
 * **Wasm** has no region to divide, so it needs the packed fallback the design names: columns at fixed offsets in one allocation that a growth moves (a capacity check on the push, and views dying at a growth as at a shrink). Nothing of it is written. `goose run` (the TinyCC JIT) works as the native build does; the runtime helper is in its symbol table.
 * **Tree-sitter's grammar** is not updated (its generated parser is not rebuilt here); the VS Code grammar and the compiler's parser, formatter, dump and language server accept `columns struct`.
+
+## Result (2026-12-01, branch dod)
+
+How to read the numbers: the machine had load 12-30 on 12 threads (other sessions' compiler builds and TLC runs) for the whole session, so each cell swings +-30% and the absolute ns/op of two runs differ by 2-4x. Timings are CPU time, best of 5 reps in the program; [dict_runs.py](../../bench/research/dict_runs.py) starts the two programs at one moment and reports base/new as the least ns/op over the pairs and the median of the per-pair ratios; above 1 means new is faster. Read a ratio only where both columns agree. Base is the same compiler building [dict_bench](../../bench/research/dict_bench.goose) against the array-of-structs stdlib dictionary (`--stdlib` a copy with the old file), so the zero-size field of step 1 is in both: the base's `dictionary<u64, E>` is already 12 B a slot, and the 16 B and the 1.3-1.7x of research_dictionary.md are the old compiler's. New cases for this table: hits in a random order (the hit keys are looked up in a shuffled order, so no layout is flattered by the order they went in) and a 100-entry table with a window of keys moving through it (remove one, add one).
+
+### Dictionary, as landed: columns `tag`, `key`, `val` (existing tests read `d.slots[i].key`)
+
+| base/new, 1M / 100K (least, median) | 1M | 100K |
+|---|---|---|
+| insert | 1.10, 1.10 | 1.39, 1.39 |
+| insert, reserved | 1.20, 1.01 | 1.45, 1.23 |
+| hit | **0.51, 0.66** | 1.05, 0.80 |
+| hit, random order | 0.90, 0.85 | 0.79, 0.74 |
+| **miss** | **1.97, 1.94** | 1.31, 1.53 |
+| churn (remove + insert) | 1.05, 1.03 | 1.19, 1.22 |
+| churn, 100 entries | 0.84, 0.92 | 0.92, 1.06 |
+| iterate | 0.98, 0.98 | 1.05, 1.10 |
+| set dictionary<u64, E>, insert + miss | 1.20, 1.20 | 1.18, 1.26 |
+| str insert / hit / **miss** | 1.20 / 0.89 / **1.92** | 1.24 / 0.83 / **2.77** |
+| str churn / iterate | 0.77, 1.00 / 1.09, 1.03 | 1.54, 1.28 / 1.10, 1.09 |
+
+Misses are 1.9-2x faster at 1M (1.3-1.5x at 100K; strings 1.9-2.8x), inserts 1.1-1.4x, as the root-struct measurement predicted. **Hits lose** (0.5-0.9): a hit reads the tag, the key and then the value, three lines where an array of slots has them on one. The design's single `kv` column avoids that, and measured so ([bench/research/dictionary_kv.goose](../../bench/research/dictionary_kv.goose), base/new at 1M, least and median):
+
+| 1M | 3 columns (landed) | `kv` column |
+|---|---|---|
+| hit | 0.51, 0.66 | 1.04, 0.80 |
+| hit, random order | 0.90, 0.85 | 1.04, 0.90 |
+| miss | 1.97, 1.94 | 3.07, 2.71 |
+| insert | 1.10, 1.10 | 0.99, 1.02 |
+| churn | 1.05, 1.03 | 0.87, 0.99 |
+| set insert + miss | 1.20, 1.20 | 1.12, 1.23 |
+| str miss / hit | 1.92 / 0.89 | 1.81 / 0.95 |
+
+The `kv` layout is the better dictionary (the miss gain is not smaller and the hit is not lost); the stdlib keeps three columns only because the existing `stdlib_dictionary_hashed.goose` reads `tab.slots[i].key`, which a `kv` column turns into `tab.slots[i].kv.key` (three lines of that test and the doc sentence): a decision for the owner, with the variant file ready.
+
+The 100-entry window is where the split costs a little (0.84-1.06, all of it in L1 and L2, where the extra column addresses and the tag-then-key reads show); the column-array code did not make it better.
+
+### Set against the hand-written 8-byte table
+
+`dictionary<u64, E>` insert + miss against the hand table in the same program: 1.45x slower today in research_dictionary.md (old compiler, 16 B slots), 235.6 vs 182.1 (1.29x) with the base dictionary here at 1M and 195.9 vs 173.2 (**1.13x**, target under 1.2x) with the columns, at 100K 78.4 vs 75.4 (1.04x). The coordinator's layout study measured 1.45x for a plain layout at 1M; the zero-size value column accounts for the difference.
+
+### Memory
+
+Slot sizes (computed, one run of each column; the table sizes are unchanged): `dictionary<u64, u64>` 20 B (tag 4, key 8, value 8; the array-of-structs slot was 20 packed, 24 aligned in the research's C++ clone), `dictionary<u64, E>` **12 B** (tag 4, key 8, no value column: `test/stdlib/stdlib_set.goose` checks the two runs' lengths), 16 B before step 1. A columns array also reserves up to 4096 B of slack per column below the first, and the table is never smaller than 8 slots.
+
+### Compile cost
+
+dict_bench, Goose to C (CPU, least of 3), C lines, gcc -O2 -c (CPU, least of 3), `bench/compile_cost.py`: array-of-structs stdlib 0.80 s, 6623 lines, 11.7 s; columns 0.85 s, 7014 lines (+5.9%), 11.2 s; `kv` 0.81 s, 7018 lines, 12.8 s. The new cases of the bench account for the growth over the 5568 lines of research_dictionary.md; the gcc times are within the machine's noise.
+
+### Particles, the stagger
+
+[bench/research/columns_particles.goose](../../bench/research/columns_particles.goose): seven f32/i32 fields, 4M particles, 8 steps, ms per step: array of structs 90.3, columns in one loop 63.6 (1.42x faster), columns in two loops (the velocity pass apart) 69.7. The columns start 4096 / 7 apart, and the 2x of soa.md's six equally placed arrays is not there.
+
+### Not checked
+
+The numbers are of a machine under heavy load, with 5-7 pairs; wasm, Windows/MSVC and TinyCC speed are not measured (the TinyCC JIT runs every fixture; the whole suite passes); the base for the set's old 16 B slot is the research's figure, not a new run.
