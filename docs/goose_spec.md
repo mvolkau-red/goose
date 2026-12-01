@@ -2425,6 +2425,8 @@ mantissa rounds as every float result does.
   anything signed into any unsigned type (a negative value can hide in any
   signed operand, so `u32→i64` is silent but `i32→u64` is not); `u64` into
   any signed type; `f64 → f32`; and float → int.
+* `b as T` — a `bool` converts to any integer type, `false` as 0 and `true` as
+  1, the same in `as!`, and to no float or index type.
 * `x as T` — explicit conversion between any two numeric types,
   **range-checked in debug** (abort on value change), truncates/wraps/
   rounds-toward-zero silently in release. A conversion to a float is never

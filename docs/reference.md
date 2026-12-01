@@ -486,6 +486,7 @@ becomes an integer only through a cast.
 | a literal or named constant into any type its value fits | implicit |
 | any integer but `u64` into a `varint` store | implicit |
 | narrowing, same-width signedness change, signed to unsigned, `u64` to signed, `f64 → f32`, float to integer | `x as T` or `x as! T` |
+| `bool` to any integer (`false` is 0, `true` is 1) | `b as T` (`as!` too); never to a float |
 
 `x as T` converts between any two numeric types. It is range-checked in a
 debug build, which aborts if the value changes, and truncates, wraps or

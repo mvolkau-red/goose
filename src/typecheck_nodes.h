@@ -601,8 +601,8 @@ inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
         totype = ov.type = tc.Subst(type);
         return ov;
     }
-    if (!IsIntT(st) && st->kind != TY_FLT)
-        tc.Error(this, cat("as requires a numeric source, got ", tc.TypeStr(st)));
+    if (!IsIntT(st) && st->kind != TY_FLT && st->kind != TY_BOOL)
+        tc.Error(this, cat("as requires a numeric or bool source, got ", tc.TypeStr(st)));
     auto tt = tc.Subst(type);
     if (IsOpaque(tt)) {
         totype = ov.type = tt;
@@ -612,6 +612,9 @@ inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
         tc.Error(this, "cannot cast to varint (varints are written at construction only)");
     if (tt->kind != TY_INT && tt->kind != TY_FLT)
         tc.Error(this, cat("as can only convert between numeric types, not to ", tc.TypeStr(tt)));
+    // A bool is 0 or 1: it converts to an integer (the mask idiom), never to a float.
+    if (st->kind == TY_BOOL && tt->kind != TY_INT)
+        tc.Error(this, cat("a bool converts only to an integer, not to ", tc.TypeStr(tt)));
     Val v;
     totype = v.type = tt;
     // Into an index or bound type the conversion is a bounds check, made in
