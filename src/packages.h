@@ -248,7 +248,9 @@ inline void RunGit(const string &git, const vector<string> &args) {
 // the cache if it is not there (or, for a tag or branch, when --update asks
 // for it again): a shallow clone at the ref, with its submodules, or a
 // fetch of the one commit. An interrupted fetch leaves a .tmp directory,
-// never a half checkout under the name. A lock beside it keeps concurrent
+// never a half checkout under the name, and an update clones anew and swaps
+// the new checkout in, so that a build running meanwhile, which takes no
+// lock, uses the old checkout whole. A lock beside it keeps concurrent
 // fetches from removing or writing each other's temporary checkout.
 inline string FetchPackage(const PackageSource &s, const string &name) {
     auto dir = GitCacheDir(s);
@@ -279,36 +281,38 @@ inline string FetchPackage(const PackageSource &s, const string &name) {
         // Quiet, but for the progress a live line can show.
         auto progress = ProgressLive() ? "--progress" : "--no-progress";
         try {
-            if (update) {
-                RunGit(git, { "-C", dir, "fetch", "-q", progress, "--depth", "1", "--", s.url,
-                              s.ref });
-                RunGit(git, { "-C", dir, "checkout", "-q", "--detach", "FETCH_HEAD" });
-                RunGit(git, { "-C", dir, "submodule", "update", "-q", "--init", "--recursive",
-                              "--depth", "1" });
-            } else {
-                auto tmp = dir + ".tmp";
-                RemoveTree(tmp);
-                try {
-                    if (IsCommitHash(s.ref)) {
-                        RunGit(git, { "init", "-q", tmp });
-                        RunGit(git, { "-C", tmp, "fetch", "-q", progress, "--depth", "1", "--",
-                                      s.url, s.ref });
-                        RunGit(git, { "-C", tmp, "checkout", "-q", "--detach", "FETCH_HEAD" });
-                        RunGit(git, { "-C", tmp, "submodule", "update", "-q", "--init",
-                                      "--recursive", "--depth", "1" });
-                    } else {
-                        RunGit(git, { "clone", "-q", progress, "--depth", "1", "--branch", s.ref,
-                                      "--recurse-submodules", "--shallow-submodules", "--", s.url,
-                                      tmp });
-                    }
-                } catch (CompileError &) {
-                    RemoveTree(tmp);
-                    throw;
+            auto tmp = dir + ".tmp";
+            RemoveTree(tmp);
+            try {
+                if (IsCommitHash(s.ref)) {
+                    RunGit(git, { "init", "-q", tmp });
+                    RunGit(git, { "-C", tmp, "fetch", "-q", progress, "--depth", "1", "--",
+                                  s.url, s.ref });
+                    RunGit(git, { "-C", tmp, "checkout", "-q", "--detach", "FETCH_HEAD" });
+                    RunGit(git, { "-C", tmp, "submodule", "update", "-q", "--init",
+                                  "--recursive", "--depth", "1" });
+                } else {
+                    RunGit(git, { "clone", "-q", progress, "--depth", "1", "--branch", s.ref,
+                                  "--recurse-submodules", "--shallow-submodules", "--", s.url,
+                                  tmp });
                 }
-                ec = RenamePath(tmp, dir);
-                if (ec)
-                    throw CompileError { cat("cannot move ", tmp, " to ", dir, ": ", ec.message()) };
+            } catch (CompileError &) {
+                RemoveTree(tmp);
+                throw;
             }
+            // shortcut: between the two renames of a swap a build that already saw the
+            // old checkout finds none; renameat2(RENAME_EXCHANGE) would close it where it exists.
+            auto old = dir + ".old";
+            if (update) {
+                RemoveTree(old);
+                ec = RenamePath(dir, old);
+                if (ec)
+                    throw CompileError { cat("cannot move ", dir, " to ", old, ": ", ec.message()) };
+            }
+            ec = RenamePath(tmp, dir);
+            if (ec)
+                throw CompileError { cat("cannot move ", tmp, " to ", dir, ": ", ec.message()) };
+            if (update) RemoveTree(old);
         } catch (CompileError &e) {
             throw CompileError { cat("cannot fetch the package ", name, " from ", s.text, ":\n",
                                      e.msg) };
