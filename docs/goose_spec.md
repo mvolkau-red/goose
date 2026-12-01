@@ -4951,8 +4951,7 @@ constants. It has the cache, the limit, `--stats` and the errors of `#insert #ru
 failed check ends the compile at the `#run`), and what the program read is tracked the same way.
 A value leaves no file in `comptime-generated/`; the bytes are in the cache entry, and in the
 C as `static const uint8_t` data. The editor keeps no value: a `#run` it has no kept result for is an
-error there until `goose check` has run it. A `#run` stands where the parser is sure it is an
-expression, so not inside a generic call's type arguments or a function value's parameter list.
+error there until `goose check` has run it.
 
 *In a function body.* `#insert #run f(args);` as a statement of a block parses the text `f`
 emits as statements, which are the block's own at that place: a `let` in it is visible after, and

@@ -213,7 +213,12 @@ place by what a build step cannot do:
   text map errors to the spec's lines (`Ast::linemaps`); the text is always written to
   `comptime-generated/<stem>.run<n>.goose` beside the including file, which is the file errors, run-time
   aborts and `-g`'s `#line` directives name (as Jai's `.added_strings` files); the language server splices kept results
-  without running anything. Not done: `#run` in a function body or as a constant (phase 2), the
+  without running anything. Phase 2 is built too: `#run f(args)` in an expression bakes the value as
+  static data (the run's program hands the compiler the bytes of its image, `B_CT_BAKE`; the
+  program being compiled gets a `__baked<T>(id)` call that views or copies them, `B_BAKED`),
+  `#insert #run` stands in a body as statements or as an expression, and `comptime.decl_*` give
+  the declarations as flat structs. Measured against printing the same table as Goose literals
+  through `#insert #run`: bench/comptime_bake.md. Not done: the
   typechecked view (P3), a sandbox for what comptime code does to the machine, a step budget for
   recursion that never loops.
 - **Built:** C1 (parse and lower, commit 4cd76029); C3 before C2 (the Z3 tier straight over the
