@@ -14,6 +14,12 @@
 // slot, so growth and removal never hash a key again (a larger table hashes
 // the keys it moves). The table doubles in place at 2/3 load.
 //
+// The slots are a columns array (spec §3.4): the tags, the keys and the
+// values each have a run of their own, so a probe walks 4 bytes per slot
+// until it finds the key's tag or an unused one, and a miss touches no key.
+// A value that takes no bytes (`empty`, a set's) has no run at all, and a set
+// of u64 costs 12 bytes a slot.
+//
 // The slot array is grow-shrink so that growth can resize it in place
 // through a reference (spec §5.2); as a consequence a reference obtained
 // from get/get_or_insert, or a binder inside each, may not be in scope at
@@ -21,8 +27,11 @@
 
 import std;
 
-struct dictionary_slot<K, V> { key: K, val: V, tag: u32 }
+columns struct dictionary_slot<K, V> { sealed tag: u32, key: K, val: V }
 struct dictionary<K, V> { count: i64 = 0, slots: dictionary_slot<K, V>[>..<] = [] }
+
+// The value of a set, `dictionary<K, empty>`: it takes no bytes.
+struct empty {}
 
 fn dict_tag(h: u64) -> u32 { (h as! u32) | 2147483648 }
 
@@ -72,7 +81,7 @@ fn dict_room<K, V>(d: dictionary<K, V>&) {
 // entry yet to be moved ever lies on a moved entry's probe path.
 fn dict_grow<K, V>(d: dictionary<K, V>&, cap: i64) {
     let old = d.slots.len;
-    d.slots.resize(cap, dictionary_slot<K, V> { default<K>(), default<V>(), 0 });
+    d.slots.resize(cap, dictionary_slot<K, V> { 0, default<K>(), default<V>() });
     if d.count == 0 { return; }
     let mask = cap - 1;
     var s = 0;
@@ -111,10 +120,10 @@ fn insert<K, V>(d: dictionary<K, V>&, key: K, val: V) -> bool {
     if d.slots[i].tag != 0 {
         // The whole slot, since `=` into a reference V would write its
         // pointee (§3.8); the stored key stays.
-        d.slots[i] = dictionary_slot<K, V> { d.slots[i].key, val, d.slots[i].tag };
+        d.slots[i] = dictionary_slot<K, V> { d.slots[i].tag, d.slots[i].key, val };
         return false;
     }
-    d.slots[i] = dictionary_slot<K, V> { key, val, dict_tag(h) };
+    d.slots[i] = dictionary_slot<K, V> { dict_tag(h), key, val };
     d.count += 1;
     return true;
 }
@@ -125,7 +134,7 @@ fn get_or_insert<K, V>(d: dictionary<K, V>&, key: K, v0: V) -> V& {
     let h = key.hash();
     let i = dict_slot(d, h) { k => k == key };
     if d.slots[i].tag == 0 {
-        d.slots[i] = dictionary_slot<K, V> { key, v0, dict_tag(h) };
+        d.slots[i] = dictionary_slot<K, V> { dict_tag(h), key, v0 };
         d.count += 1;
     }
     return d.slots[i].val;
@@ -137,7 +146,7 @@ fn update<K, V, F>(d: dictionary<K, V>&, key: K, v0: V) {
     let h = key.hash();
     let i = dict_slot(d, h) { k => k == key };
     if d.slots[i].tag == 0 {
-        d.slots[i] = dictionary_slot<K, V> { key, v0, dict_tag(h) };
+        d.slots[i] = dictionary_slot<K, V> { dict_tag(h), key, v0 };
         d.count += 1;
     }
     F(&d.slots[i].val);
@@ -167,7 +176,7 @@ fn get_or_insert_hashed<K, V, F>(d: dictionary<K, V>&, h: u64, key: K, v0: V) ->
     dict_room(d);
     let i = dict_slot(d, h, F);
     if d.slots[i].tag == 0 {
-        d.slots[i] = dictionary_slot<K, V> { key, v0, dict_tag(h) };
+        d.slots[i] = dictionary_slot<K, V> { dict_tag(h), key, v0 };
         d.count += 1;
     }
     return i;
@@ -192,13 +201,13 @@ fn remove<K, V>(d: dictionary<K, V>&, key: K) -> bool {
             i = j;
         }
     }
-    d.slots[i] = dictionary_slot<K, V> { default<K>(), default<V>(), 0 };
+    d.slots[i] = dictionary_slot<K, V> { 0, default<K>(), default<V>() };
     d.count -= 1;
     return true;
 }
 
 fn clear<K, V>(d: dictionary<K, V>&) {
-    for &s in d.slots { s.tag = 0; }
+    for &t in d.slots.tag { t = 0; }
     d.count = 0;
 }
 
@@ -210,5 +219,10 @@ fn reserve<K, V>(d: dictionary<K, V>&, n: i64) {
 
 // F(key, val&) for every entry, in no particular order.
 fn each<K, V, F>(d: dictionary<K, V>&) {
-    for &s in d.slots { if s.tag != 0 { F(s.key, &s.val); } }
+    for t, i in d.slots.tag { if t != 0 { F(d.slots[i].key, &d.slots[i].val); } }
 }
+
+// A set is a dictionary of `empty`: these are its names for insert, contains
+// and remove (`contains` and `remove` are the dictionary's own). True if the
+// key was new.
+fn add<K>(s: dictionary<K, empty>&, key: K) -> bool { insert(s, key, empty {}) }
