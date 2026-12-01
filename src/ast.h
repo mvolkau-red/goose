@@ -1559,6 +1559,7 @@ struct SFunction {
     // the clauses as written. The parser also lowers them into the body as checks.
     vector<Node *> requires_, ensures_;
     vector<string_view> requires_src, ensures_src;  // their source text, for the checks' messages
+    vector<Node *> olds;        // each `old(e)` in an ensures: e, snapshotted at entry as `__old<k>`
     bool isrec = false;         // Declared with `recursive`.
     bool isinline = false;      // Declared with `inline`: inlined whatever its size (§7.13).
     bool issimd = false;        // Declared with `simd`: one version per instruction set (§7.12).

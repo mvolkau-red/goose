@@ -65,9 +65,26 @@ recursive fn halvings(n: i64) -> i64
     if n < 2 { 1 } else { halvings(n / 2) }
 }
 
+// old(e) is e at entry: the callee grows the array by one, and the caller learns the new length
+// from it. Without the ensures the call would leave the length unknown.
+recursive fn grow(xs: i64[>..]&, v: i64)
+    ensures xs.len == old(xs.len) + 1          // contract:proved
+{
+    xs.push(v);
+}
+
+fn grown() -> i64
+    ensures result == 3                        // contract:proved
+{
+    var xs: i64[>..] = [1, 2];
+    grow(xs, 7);
+    return xs.len + (xs[2] & 0);               // z3:elide
+}
+
 fn main() {
     let k = arg_count();
     print(bump(5), " ", twice(k % 50), " ", touch(k + 5), " ", positive(k + 1), " ", halvings(1000), "\n");
     frame();
     broken_frame();
+    print(grown(), "\n");
 }

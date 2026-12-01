@@ -236,6 +236,8 @@ place by what a build step cannot do:
   check. A parameter the body writes is not the argument at return, so a clause naming it gets an
   unknown there. At `-O0` the proved set now equals the `-O1` one on the fixtures
   (`test/optimizer/contracts_z3.goose`: 13 of 18 proved at -O0 where 10 were, and the five kept clauses are the same at both levels).
+- **Built: `old(e)`** in an `ensures`: e's value at entry, a local `__old<k>` the body starts with, so the
+  run-time check works unchanged and a modular call evaluates e before the call.
 - **Prover for the other checks.** Bounds and overflow checks that BCE keeps are what stop a loop
   from vectorizing ([research_simd_parallel.md](research_simd_parallel.md)). The same prover, fed
   the `requires`/`invariant` facts, can judge them: contracts then pay for themselves in speed,
