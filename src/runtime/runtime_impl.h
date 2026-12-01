@@ -728,7 +728,10 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t
     for (int64_t k = 0; k < n; k++) total += sz[k];
     int64_t slack = n * (4096 + 8);
     if (e - at <= slack + total) gs_stack_overflow(at);
-    int64_t rows = (int64_t)((e - at) - slack) / total;
+    /* A multiple of 16 rows, so every column starts 16-aligned (the region's end is a page's),
+       and the words at base - 8k are aligned for the pointers they hold. */
+    int64_t rows = (int64_t)((e - at) - slack) / total & ~(int64_t)15;
+    if (!rows) gs_stack_overflow(at);
     uint8_t *c[GS_MAX_COLS];
     uintptr_t step = (uintptr_t)(4096 / n) & ~(uintptr_t)63, rlast = 0;
     uint8_t *pos = e;
