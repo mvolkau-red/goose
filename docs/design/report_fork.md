@@ -114,19 +114,19 @@ win:
 | `valid_utf8` (new), `load_le64/32`, `mul_hi/mul_wide` (upstream PR 437's API) | ASCII path 1.7x; the others are primitives | yes |
 | dictionary lookup with a caller's hash and equality | lets interning tables use the stdlib, speed unchanged | yes |
 | `rand_int` by Lemire | 0.7-0.9x of `%` on this CPU (fast divider) | no |
-| dictionary on a columns struct (tags apart from key-value slots) | misses 1.7-1.9x at 1M, 1.6x at 100K (strings 2.2x), inserts 1.1-1.2x, hits unchanged | yes |
+| dictionary on an soa struct (tags apart from key-value slots) | misses 1.7-1.9x at 1M, 1.6x at 100K (strings 2.2x), inserts 1.1-1.2x, hits unchanged | yes |
 | `set` as `dictionary<K, empty>` with zero-size fields | 12 B per u64 slot (16 B before) | yes |
 | `ordered_dictionary` (dense, insertion order) | iteration 4-10x faster, insert at 1M 120 → 81 ns, memory -25-35%; random hits 1.3-1.4x slower | yes, a separate type |
 | `string_dictionary` (keys in a byte arena it owns) | the caller's text need not outlive it; used for the regex DFA's state keys | yes, a separate type |
 
-**Columns structs** carry the dictionary result. A struct may still own one growable value; a
-`columns struct` stores each top-level field as its own column inside that one region, with one
+**Soa structs** carry the dictionary result. A struct may still own one growable value; a
+`soa struct` stores each top-level field as its own column inside that one region, with one
 length and one bounds check for all columns (design and the SmallMap/SmallSet comparison with
-.NET's ImTools: [multi_column.md](multi_column.md); layouts measured and dropped:
+.NET's ImTools: [soa_structs.md](soa_structs.md); layouts measured and dropped:
 [dictionary_layouts.md](dictionary_layouts.md)):
 
 ```goose
-columns struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }
+soa struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }
 var slots: dictionary_slot<K, V>[>..<];   // slots.tag is a u32[:]; the probe reads only tags
 ```
 

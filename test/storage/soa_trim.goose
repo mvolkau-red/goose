@@ -1,10 +1,10 @@
-// runtime-debug: trim_memory gives back the pages a columns array's columns do
+// runtime-debug: trim_memory gives back the pages an soa array's columns do
 // not use, column by column, and keeps the rows it has, through the frames that
 // hold it (spec 1.2, C.2).
 import std;
 import os;
 
-columns struct Row { a: i64, b: u8, c: f64 }
+soa struct Row { a: i64, b: u8, c: f64 }
 
 fn check(xs: Row[>..<]&, n: i64) -> bool {
     var ok = xs.len == n;

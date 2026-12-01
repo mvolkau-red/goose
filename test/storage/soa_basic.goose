@@ -1,11 +1,11 @@
-// An array of a `columns struct` keeps each field in a column of its own in
-// the one region the array owns (docs/design/multi_column.md). Every member
+// An array of a `soa struct` keeps each field in a column of its own in
+// the one region the array owns (docs/design/soa_structs.md). Every member
 // on a local, through a reference, on a global, as the tail of a struct, as a
 // result, and in a generic function.
 import std;
 
-columns struct Row { id: u32, name: u8[3], pos: f64 }
-columns struct Pair<A, B> { a: A, b: B }
+soa struct Row { id: u32, name: u8[3], pos: f64 }
+soa struct Pair<A, B> { a: A, b: B }
 struct E {}
 
 struct Table {
@@ -14,6 +14,9 @@ struct Table {
 }
 
 var global_rows: Row[>..<] = [];
+
+// `soa` is a keyword only before `struct`: elsewhere it is a name.
+fn soa(n: i64) -> i64 { let soa = n * 2; soa }
 
 fn row(i: i64) -> Row { Row { i as u32, [(i % 26 + 97) as u8, 120, 121], i * 0.5 } }
 
@@ -76,7 +79,7 @@ fn main() {
     xs.pop_n(1);
     var ys: Row[>..<] = [];
     fill(ys, 3);
-    xs.append(ys);                                            // from another columns array
+    xs.append(ys);                                            // from another soa array
     print(xs.len, " ", xs[3].pos, " ", sum_ids(xs.id));
     xs.clear();
     print(xs.len);
@@ -101,4 +104,5 @@ fn main() {
     var qs: Pair<i16, f32>[>..<] = [];
     qs.push(Pair<i16, f32> { -4, 1.5 });
     print(firsts(qs), " ", qs.b[0]);
+    print(soa(3));
 }

@@ -7,7 +7,7 @@ decide it. Move an entry into a design note when work starts.
 
 SSE plus Datastar server in Goose over upstream's pending `net` module, with SQLite as storage.
 Comptime would generate the typed store and the HTML fragments from one schema file. That reuses
-three things we already built (comptime, column structs, contracts) and gives us a measurable
+three things we already built (comptime, soa structs, contracts) and gives us a measurable
 end-to-end slice.
 
 - Why: Goose has no database or frontend story yet; one thin slice from the schema to the
@@ -43,7 +43,7 @@ counterexample becomes a log the program replays), Datastar signal patches and u
 - First experiment: a DUST/EDN-subset reader and writer with typed decoding through
   `fields<T>`/`variants<E>`, errors naming the path, a policy for unknown keys; measured by a
   round-trip property test and decode speed against `from_bytes`. Then baked config via `#run`,
-  the change algebra, a datom log on columns structs with a tiny no-recursion Datalog compiled
+  the change algebra, a datom log on soa structs with a tiny no-recursion Datalog compiled
   by `#run`. Notes: research_data_ideas.md, research_data_first_stack.md.
 
 ## Property tests generated from contracts (2026-12-01)
@@ -59,7 +59,7 @@ check where it cannot, and it drives generated tests: `requires` filters the gen
 - Ties in: the mutant ladder (V2 per clause: which clause each mutant breaks), Vx's "break every
   assertion separately", fire counters (V4) and simulation (research_vx_dst.md), checked `pure fn`
   (a pure body is safe to call with any generated input), comptime generators for input shapes
-  (`fields<T>`, columns structs).
+  (`fields<T>`, soa structs).
 - Novel part: the comparison is built in. Run both on the same mutants and report, per clause,
   whether Z3 proved it, a property test broke it, both, or neither: the clauses neither touches are
   the weak spots, and the cost of each tool is measured on the same code.

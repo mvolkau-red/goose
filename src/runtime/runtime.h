@@ -226,7 +226,7 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
 /* Growth from the data stack whose top is `at` that no region could hold,
    reported as the fault handler reports an overrun into the guard gap. */
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
-/* Where the columns of an array of a columns struct go (runtime_impl.h). */
+/* Where the columns of an array of an soa struct go (runtime_impl.h). */
 GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t **end,
                               int write);
 /* The arrays a trim_memory below this call may find live (runtime_impl.h). */

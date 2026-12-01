@@ -7,7 +7,7 @@ expressions, macros, queries, bounds, mutations, patches, reactors; the tutorial
 acadia.engineering (README, every module's docs, both blog posts, the home page's migration
 example). The lineage is from memory and marked **[memory]**; the sources named there are the
 ones to read. Goose context: fork_changes.md, report_fork.md, contracts_smt_comptime.md,
-serialization.md, multi_column.md (branch `dod`), research_vx_dst.md, goose_spec.md `const for`.
+serialization.md, soa_structs.md (branch `dod`), research_vx_dst.md, goose_spec.md `const for`.
 
 **Why this note.** research_data_first_stack.md judged Stardust and Acadia as products. This one
 takes the approach: one value model for facts, definitions and changes, written in a notation
@@ -151,12 +151,12 @@ build reads, compiles and proves (Acadia).
   self-describing, diffable, schema-evolving layer: config, fixtures, logs, the wire, review.
   This is Stardust's DUST and TRON split. One caveat: `variants<E>` says its name string "is not
   a persistence identifier", so tag names used on the wire need explicit, stable spellings.
-- **Facts in columns structs.** `columns struct Datom { e: u32, a: u16, v: u64, tx: u32,
+- **Facts in soa structs.** `soa struct Datom { e: u32, a: u16, v: u64, tx: u32,
   added: bool }` is one growable region, and a scan of `xs.a` touches one column. Strings and
   blobs go to a byte arena, with `v` holding the offset. Index orders (EAVT, AEVT, AVET) are
   `u32` permutations sorted with `stable_sort`, rebuilt per segment of the log. The better
   layout falls out of comptime: an attribute ontology says which attributes occur together,
-  and `#run` emits one `columns struct` per *shape* (an ECS archetype: `Person { name, role, age
+  and `#run` emits one `soa struct` per *shape* (an ECS archetype: `Person { name, role, age
   }`). Datoms then stay the format of the log and the wire, and the projection is typed columns
   with field offsets, not joins. That is an open log with closed projections.
 - **Schema and ontology as data, compiled by comptime.** An `ontology.dust` declares attributes
@@ -176,7 +176,7 @@ build reads, compiles and proves (Acadia).
   SHACL's closed-world shapes are the right model and OWL's open world is not.
 - **Change as data: one value type.** `Change = { tx meta, ops: [assert e a v | retract e a v] }`,
   or the merge-patch form `{e {a v | null}}`, the same value everywhere. DB transactions and the
-  event log: an append-only `columns struct` of ops, persisted with `to_bytes`. TLA+ actions: a
+  event log: an append-only `soa struct` of ops, persisted with `to_bytes`. TLA+ actions: a
   generated checker emits the diff of `s` and `s'` as a `Change`, so a counterexample is a log
   the program replays. UI: `datastar-patch-signals` is merge-patch shaped (`null` removes a
   signal), and a fragment patch is a projection of a `Change`. Undo: the inverse, from the old
@@ -243,8 +243,8 @@ build reads, compiles and proves (Acadia).
 | 1 | **Notation reader/writer + `decode<T>` via `fields<T>`/`variants<E>`**: DUST layout, EDN-compatible subset (nil, bool, i64, f64, text, vector, map, `#tag`, comments), path errors, unknown-key policy | round-trip property test over generated values; decode MB/s against `from_bytes` and a hand-written parser; package lines (target < 500) | `variants` names are not persistence ids (needs a tag attribute or a table); a set or tuple type is wanted |
 | 2 | Same reader in `#run`: `let C = #run load<Config>("app.dust")` bakes typed config and fixtures | compile time for 1 MB and 100 MB of data (the 1M-entry baked-table result says it scales) | `#run` file reads have no capability check yet |
 | 3 | **Change algebra**: a `Patch` (merge patch) value with `apply`, `invert`, `compose`, `effective` | properties (invertibility, idempotence) under a fuzzer; reuse in a Datastar signals sample and an undo stack | null-as-value and list edits need a second op form |
-| 4 | **Datom log on a `columns struct` + tiny Datalog compiled by `#run`**: conjunctive clauses, `not`, predicates, no recursion (Acadia), `asOf` as a prefix | 10M datoms: query ns against the same query hand-written over shape columns; append rate with `to_bytes` + fsync | EAV joins lose to struct columns, and the measure is by how much |
-| 5 | **Ontology file -> shapes -> columns structs + `requires`** by comptime, with an Acadia-style migration check between versions | a dropped attribute with no migration fails the build; Z3 proved/kept per shape rule; `--contracts-mutate` kills each | ontology language creep; keep it to attributes, cardinality, shapes and predicates |
+| 4 | **Datom log on a `soa struct` + tiny Datalog compiled by `#run`**: conjunctive clauses, `not`, predicates, no recursion (Acadia), `asOf` as a prefix | 10M datoms: query ns against the same query hand-written over shape columns; append rate with `to_bytes` + fsync | EAV joins lose to struct columns, and the measure is by how much |
+| 5 | **Ontology file -> shapes -> soa structs + `requires`** by comptime, with an Acadia-style migration check between versions | a dropped attribute with no migration fails the build; Z3 proved/kept per shape rule; `--contracts-mutate` kills each | ontology language creep; keep it to attributes, cardinality, shapes and predicates |
 | 6 | **Trace validation of the log against a TLA+ model** (V5) on the outbox model, with the checker emitting counterexamples as `Change` logs that the program replays | each seeded fault is found from the log; seconds per trace | model and code drift unless the handlers are generated from the model |
 | 7 | **Program as facts**: `comptime.decls` plus contract and mutant results stored per build as datoms, queried with #4 | answers "kept checks never fired", "contract changed, body hash same" | compiler-internal churn |
 | 8 | **Big direction: one change-as-data type across model, store, wire and UI**: TLA+ actions, DB transactions, event log, Datastar patches and undo share `Change`; the ontology, compiled by comptime, gives types, constraints and projections | one ontology + one change type -> a checked model, a store, a wire format and UI patches with no hand-written mapping | building a database; single-writer only; offline needs CRDTs |

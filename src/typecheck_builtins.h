@@ -724,7 +724,7 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                     (al ? false : (!IsColsArr(t2) || !(av.lvalue || IsPlainRef(av.type)))))
                     Error(c, cat(".", d.name, " takes a literal of rows or another stored ",
                                  TypeStr(rv.type), " (a call's result is built where it ends up, and "
-                                 "a columns array is not appended from one), got ", TypeStr(av.type)));
+                                 "an soa array is not appended from one), got ", TypeStr(av.type)));
                 if (!selem || !TypeEq(selem, elem))
                     Error(c, cat(".", d.name, " takes an array or slice of ",
                                  TypeStr(elem), ", got ", TypeStr(av.type)));

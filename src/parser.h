@@ -630,7 +630,7 @@ struct Parser {
             ParseStructDecl(true);
             return;
         }
-        if (lex.tok == T_IDENT && lex.attr == "columns" && lex.PeekTok() == T_STRUCT) {
+        if (lex.tok == T_IDENT && lex.attr == "soa" && lex.PeekTok() == T_STRUCT) {
             ParseStructDecl(false, true);
             return;
         }
@@ -969,17 +969,17 @@ struct Parser {
         }
     }
 
-    void ParseStructDecl(bool isroot = false, bool iscols = false) {
+    void ParseStructDecl(bool isroot = false, bool issoa = false) {
         auto firsttype = ast.alltypes.size();
         auto line = CurLine();
         auto doc = lex.doc;
         auto depth = lex.DepthBefore();
         auto startp = lex.attr.data();
-        if (isroot || iscols) lex.Next();
+        if (isroot || issoa) lex.Next();
         Expect(T_STRUCT, "struct declaration");
         auto st = new SStruct();
         st->isroot = isroot;
-        st->iscolumns = iscols;
+        st->issoa = issoa;
         ast.structs.push_back(st);
         st->name = ParseDeclName("struct declaration");
         st->ns = curns;

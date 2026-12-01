@@ -1,8 +1,8 @@
-// Bounds-check elimination on an array of a columns struct: its columns have
+// Bounds-check elimination on an array of an soa struct: its columns have
 // one length, so one check against it covers every column and every row
-// access (docs/design/multi_column.md). Each annotated line is verified by
+// access (docs/design/soa_structs.md). Each annotated line is verified by
 // `goose --bce-test`, as in bce.goose.
-columns struct P { a: u32, b: u32, c: f64 }
+soa struct P { a: u32, b: u32, c: f64 }
 
 fn read(xs: P[>..<]&, i: i64) -> f64 {
     let a = xs.a[i];                          // bce:keep

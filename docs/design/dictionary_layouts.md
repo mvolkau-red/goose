@@ -1,7 +1,7 @@
 # Dictionary layouts: dense entries, index-only meta, index width (2026-12-01)
 
 Follows [research_dictionary.md](research_dictionary.md) (today's dictionary, the tags-apart variant) and the
-column structs proposal (`multi_column.md`, being implemented on another branch). Sources, all new, in
+soa structs proposal (`soa_structs.md`, being implemented on another branch). Sources, all new, in
 [bench/research/dictlayout/](../../bench/research/dictlayout/):
 
 | file | what |
@@ -118,17 +118,17 @@ names.insert(line[a..b], id);
 
 1. **Two growables of different lengths** (meta has the table's length, entries the count) make A a root
    struct: no field, no result, which breaks `Interpreter { variables: dictionary<...> }` and
-   `fn count(...) -> dictionary<Code, i32>`. Column structs do not fix this by themselves: they give one
+   `fn count(...) -> dictionary<Code, i32>`. Soa structs do not fix this by themselves: they give one
    length to all columns. They can hold A only with the entries column at the table's length, dense in
-   `[0, count)` (as multi_column.md's `small_map` does):
+   `[0, count)` (as soa_structs.md's `small_map` does):
    ```goose
-   columns struct dict_row<K, V> { sealed meta: dict_meta, e: dictionary_entry<K, V> }
+   soa struct dict_row<K, V> { sealed meta: dict_meta, e: dictionary_entry<K, V> }
    struct dictionary<K, V> { count: i64 = 0, t: dict_row<K, V>[>..<] = [] }   // ordinary struct
    fn each<K, V, F>(d: dictionary<K, V>&) { for &e in d.t.e[0..d.count] { F(e.key, &e.val); } }
    ```
    That keeps A's iterate and order but gives back its memory win (24 B per slot for u64, today's figure;
-   soa in columns is 20). B/C's `hashes` + `entries` are one length and would be one column array.
-2. **A set pays for E**: `struct E {}` is one byte, 8 with alignment. Zero-size fields (multi_column.md (d))
+   the soa struct is 20). B/C's `hashes` + `entries` are one length and would be one column array.
+2. **A set pays for E**: `struct E {}` is one byte, 8 with alignment. Zero-size fields (soa_structs.md (d))
    make `dictionary<K, E>` the set with no second container.
 3. **Owned string keys** need a third region (the arena). Today they work as a root struct (sdict.goose)
    or with the arena owned by the caller through `find_hashed` / `get_or_insert_hashed` and an equality
@@ -149,24 +149,24 @@ dependent-type change for one predictable compare per hit. Not worth it. **Gener
 
 **One layout change now, one type later.**
 
-1. **`dictionary` (and `set` = `dictionary<K, E>`): soa in a column struct**, as multi_column.md plans.
+1. **`dictionary` (and `set` = `dictionary<K, E>`): the layout on an soa struct**, as soa_structs.md plans.
    It wins misses 1.6-2.2x at 1M, string inserts 1.3x, the set rows 1.45x, memory -17% (-26% for a set
    with zero-size fields), with hits equal to base; its one cost is 1.3x on insert and churn at 100 entries
    (all three runs).
    Not A as the default: A's scattered hits at 1M are 1.4-1.6x slower and its small-table churn 1.6-2x
-   slower, and inside a column struct its memory advantage is gone.
+   slower, and inside an soa struct its memory advantage is gone.
 2. **`ordered_dictionary<K, V>` = A, later, when a user needs order** (JSON objects, deterministic
    serialization, TLC traces) or iterates a lot: same API, `each` 3-8x faster, insertion order, swap-remove.
-   As a column struct (entries column at table length) it is an ordinary struct at today's memory; as a root
+   As an soa struct (entries column at table length) it is an ordinary struct at today's memory; as a root
    struct (dense.goose as is) it saves 26-41% but cannot be a field.
 3. **`string_dictionary<V>`** (sdict.goose: A + byte arena) only on demand; it is the fastest string table
    measured here except for scattered hits at 1M, and frees the caller from keeping key text alive.
 4. **Drop** B (index-only meta), C (width switching; +1.5 KB per width for memory only on tiny tables),
    tombstone-ordered remove, comptime width selection, index types for entries, generic type aliases.
 
-**Language changes, in order**: (1) column structs (in progress; unblocks soa as an ordinary struct and A
+**Language changes, in order**: (1) soa structs (in progress; unblocks the soa layout as an ordinary struct and A
 at today's memory); (2) zero-size fields (~150-250 lines; the set at 12 B/slot, A's set entries at 8 B);
-(3) nothing else for the dictionary. Two independently sized growables in an ordinary struct (multi_column.md
+(3) nothing else for the dictionary. Two independently sized growables in an ordinary struct (soa_structs.md
 option (b)) is the one feature that would give A its full memory win as a field; at the thousands of lines
 estimated there, only if a measured user needs both the order and the memory.
 

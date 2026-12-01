@@ -681,7 +681,7 @@ inline void TypeCheck::CheckAccessorOwner(Node *at, TypeExpr *owner, TypeExpr *t
 
 // Field / builtin-property resolution on an lvalue path, whose accessor the
 // caller has checked (CheckAccessorOwner).
-// The column the Dot names of the array of a columns struct `arr`: its slice
+// The column the Dot names of the array of an soa struct `arr`: its slice
 // type, a view of the array rooted where the array is, which is no value
 // stored anywhere. `writable` is the array's, less a sealed column outside
 // its file. Null where the struct has no such column.
@@ -711,7 +711,7 @@ inline void TypeCheck::SealedRowWrite(Node *at, TypeExpr *arr, string_view what)
                           Where(f.line)));
 }
 
-// A row of an array of a columns struct has no address: it is scattered over
+// A row of an array of an soa struct has no address: it is scattered over
 // the columns, so no reference, binder or slice can stand for it.
 inline void TypeCheck::NoRowAddress(Node *n) {
     auto ix = Is<Index>(n);

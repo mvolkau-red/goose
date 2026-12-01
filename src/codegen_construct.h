@@ -829,7 +829,7 @@ inline void CodeGen::GenArrayFromLoc(Loc lv, TypeExpr *et, const string &stk, Li
     L("int64_t ", nn, " = ", v.len, ";");
     if (IsColsArr(et) && !lenlv.empty()) {
         if (lenlv.size() < 4 || lenlv.compare(lenlv.size() - 4, 4, ".len") != 0)
-            Fail(ln, "internal: a columns array copied through a reference");
+            Fail(ln, "internal: an soa array copied through a reference");
         EmitColsCopy(et, lenlv.substr(0, lenlv.size() - 4), stk, cat("(uint8_t *)(", v.elems, ")"), nn);
         L(lenlv, " = ", nn, ";");
         return;

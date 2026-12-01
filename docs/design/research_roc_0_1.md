@@ -86,9 +86,9 @@ Legend: **have** = already there; **cheap** = library or sugar with no new seman
 - What to copy exactly: each format owns its error type; `missing_field` is a format method;
   a shape the format does not support fails at specialization (a `const assert` in the
   generic); and no intermediate tree is built, which the `Reader` design already does.
-- **Columns (multi_column.md, on the `dod` branch)** and
-  zero-size fields: Roc has no SoA. Derived readers over a `columns struct` would read rows and
-  push them, so `fields<T>` of a columns struct must yield the row fields. Check this when
+- **Columns (soa_structs.md, on the `dod` branch)** and
+  zero-size fields: Roc has no SoA. Derived readers over a `soa struct` would read rows and
+  push them, so `fields<T>` of an soa struct must yield the row fields. Check this when
   `dod` merges.
 
 ### 2.3 Purity, comptime, capabilities

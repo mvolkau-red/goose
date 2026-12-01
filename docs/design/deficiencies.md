@@ -98,10 +98,10 @@ line says where it showed up. Ordered by area; within an area, the most limiting
 
 ## Stdlib and runtime
 
-1. Fixed: the dictionary keeps its tags apart from its slots in a `columns struct` (misses
+1. Fixed: the dictionary keeps its tags apart from its slots in a `soa struct` (misses
    1.6-1.9x faster, hits unchanged), and zero-size fields make `set` (`dictionary<K, empty>`)
-   12 B a slot for u64 keys (multi_column.md).
-2. **Columns structs are partial:** no inline head `R[..k]`, no `&xs[i]` or slices of rows, no
+   12 B a slot for u64 keys (soa_structs.md).
+2. **Soa structs are partial:** no inline head `R[..k]`, no `&xs[i]` or slices of rows, no
    wasm form (it needs a packed, moving fallback), and the tree-sitter parser does not know
    them yet.
 3. Fixed: `ordered_dictionary` (insertion order, iteration 4-10x faster) and `string_dictionary`

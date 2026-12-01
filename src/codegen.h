@@ -493,7 +493,7 @@ struct CodeGen {
     const Layout &VariantLayout(EnumInst *ei, int vi);
     int64_t FixedSize(TypeExpr *t);
 
-    // Columns structs (codegen_columns.h).
+    // Soa structs (codegen_soa.h).
     struct ColInfo {
         vector<int> idx;      // Per field: its column, or -1 (a pad, or no bytes).
         vector<int> fld;      // Per column: its field.
@@ -796,7 +796,7 @@ struct CodeGen {
         int kind;
         int stkbase;
         vector<pair<string, string>> saves;   // (stack expr, base var) to restore.
-        vector<string> colhdrs;               // Headers of the columns arrays declared here.
+        vector<string> colhdrs;               // Headers of the soa arrays declared here.
         // The `defer` bodies registered in this scope (§6.6), each with how
         // many saves came before it: an exit runs them among the restores,
         // latest first, each before the release of the storage declared
@@ -1068,7 +1068,7 @@ struct CodeGen {
         const VarDef *aliasof = nullptr;
         Node *aliaspath = nullptr;
         VarDef *rootowner = nullptr; // Direct owner: project to its component's normal Loc.
-        // A row of an array of a columns struct (IsColsArr): column 0's address
+        // A row of an array of an soa struct (IsColsArr): column 0's address
         // and the checked index it is at, both in C variables. s is then the
         // row gathered from the columns, a value, which only ColScatter stores to.
         string colbase, colix;

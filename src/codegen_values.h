@@ -952,7 +952,7 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
     if (lv.t->kind == TY_STRUCT) {
         auto si = SI(lv.t);
         auto ft = si->ftypes[fieldidx];
-        // A field of a row of a columns array is an element of its column.
+        // A field of a row of an soa array is an element of its column.
         if (!lv.colbase.empty() && !ZeroField(ft)) {
             Loc r;
             r.t = ft;
@@ -1808,7 +1808,7 @@ inline bool CodeGen::HasStmts(Node *n) {
 
 inline bool CodeGen::EmitsStmts(Node *n) {
     if (Is<Call>(n) || IsCtl(n) || Is<StrLit>(n)) return true;
-    // A row of a columns array and a column's slice read the base and the
+    // A row of an soa array and a column's slice read the base and the
     // length into temporaries first (ColRowLoc, GenColumn).
     if (auto d = Is<Dot>(n); d && d->colidx >= 0) return true;
     if (auto ix = Is<Index>(n); ix && ix->obj->exprtype) {

@@ -761,7 +761,7 @@ inline void FnDecl::Dump(string &s, int ind) const {
 
 inline void StructDecl::Dump(string &s, int ind) const {
     if (st->isroot) s += "root ";
-    if (st->iscolumns) s += "columns ";
+    if (st->issoa) s += "soa ";
     Append(s, "struct ", st->qname);
     DumpGenerics(s, st->generics);
     s += " {";

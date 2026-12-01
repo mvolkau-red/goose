@@ -1,7 +1,7 @@
 // A hash map and a hash set as data-oriented containers: one array of rows
 // stored by column, which in .NET takes SmallMap<K, TEntry, TEq, TStackCap,
 // TStackHashes, TStackEntries, TEntries> and six wrapper structs (ImTools,
-// FastExpressionCompiler). Here a `columns struct` gives the two arrays the
+// FastExpressionCompiler). Here a `soa struct` gives the two arrays the
 // map is made of, the packed probe words (`meta`) and the entries, one length
 // and one region, in a struct that is an ordinary value: a field, a result.
 //
@@ -17,7 +17,7 @@
 import std;
 
 struct entry<K, V> { key: K, val: V }
-columns struct map_row<K, V> { meta: u32, e: entry<K, V> }
+soa struct map_row<K, V> { meta: u32, e: entry<K, V> }
 struct small_map<K, V> { count: i64 = 0, rows: map_row<K, V>[>..<] = [] }
 
 // A set is a map to a value of no bytes: its entry is the key, and its

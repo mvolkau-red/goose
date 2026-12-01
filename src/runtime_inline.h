@@ -257,7 +257,7 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
 /* Growth from the data stack whose top is `at` that no region could hold,
    reported as the fault handler reports an overrun into the guard gap. */
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
-/* Where the columns of an array of a columns struct go (runtime_impl.h). */
+/* Where the columns of an array of an soa struct go (runtime_impl.h). */
 GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t **end,
                               int write);
 /* The arrays a trim_memory below this call may find live (runtime_impl.h). */
@@ -1699,7 +1699,7 @@ typedef struct {
        be uncommitted: skipped by growth or decommitted by slice_pool's
        trim. Unused on POSIX, where the kernel supplies pages on touch. */
     uint8_t *committed;
-    /* Holds the columns of an array of a columns struct, whose pages lie above
+    /* Holds the columns of an array of an soa struct, whose pages lie above
        the stack's top (gs_cols_place): where it was placed, its base, its
        column count and sizes, for gs_trim_memory to trim each column. */
     int cols;
@@ -2218,8 +2218,8 @@ R"GSRT(    /* Region bases agree in their low 16 or more address bits (Windows
 }
 
 )GSRT"
-R"GSRT(/* Column arrays (docs/design/multi_column.md): the n columns of an array of a
-   columns struct, with element sizes sz[0..n), share the rest of the region
+R"GSRT(/* Column arrays (docs/design/soa_structs.md): the n columns of an array of an
+   soa struct, with element sizes sz[0..n), share the rest of the region
    the data stack top `at` lies in. Each takes the same number of rows, the
    most the region holds, and the last column ends where the region does, so
    running past the rows faults in the guard gap, as any growth does, before
@@ -2228,7 +2228,7 @@ R"GSRT(/* Column arrays (docs/design/multi_column.md): the n columns of an array
    one column and loading from another does not run into 4K aliasing. Column
    0's address is the array's base; column k's lies in the word at base - 8k.
    Returns the base and writes the words when `write` is set. The stack's top
-   stays where it is: a columns array that is dead when the stack is used again
+   stays where it is: an soa array that is dead when the stack is used again
    is overwritten as any array is, and one that is live has nothing built over
    it (the checker keeps a resizable topmost), but its pages lie above the top,
    so the region is marked for gs_trim_memory to leave alone. The result
@@ -2279,7 +2279,7 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t
 }
 
 )GSRT"
-R"GSRT(/* The columns arrays live while a call that can reach gs_trim_memory runs:
+R"GSRT(/* The soa arrays live while a call that can reach gs_trim_memory runs:
    each frame on the way notes its arrays' headers before the call and
    releases them after it (gs_cols_mark returns what to release to), so the
    trim finds how many rows each array has. A header it reads is checked
@@ -2347,7 +2347,7 @@ GS_API uint8_t gs_trim_memory(void) {
         gs_region *r = &gs_regions[i];
         uintptr_t base = (uintptr_t)r->base, top = (uintptr_t)r->stack->top;
         if (r->cols && (uint8_t *)top == r->colsat) {
-            /* A columns array may be live here: each column keeps the pages of
+            /* An soa array may be live here: each column keeps the pages of
                its rows, and the rest of its run is discarded. Without a note
                to say how many rows there are, the region is left alone. */
             int64_t rows = -1;

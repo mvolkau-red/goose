@@ -1,5 +1,5 @@
-// Goose compiler — codegen's columns structs (definitions of CodeGen members,
-// codegen.h; docs/design/multi_column.md): an array of a `columns struct`
+// Goose compiler — codegen's soa structs (definitions of CodeGen members,
+// codegen.h; docs/design/soa_structs.md): an array of a `soa struct`
 // keeps each column in a run of its own inside the one region the array owns.
 // The header is the ordinary resizable's { base, len }, base being column 0's
 // address; column k >= 1 is in the word at base - 8k, below column 0 (the
@@ -27,7 +27,7 @@ inline const CodeGen::ColInfo &CodeGen::Cols(TypeExpr *row) {
         ci.sz.push_back(FixedSize(si->ftypes[i]));
     }
     if (ci.fld.empty() || ci.fld.size() > 32)
-        Fail(row->line, cat("columns struct ", si->st->name, " needs between 1 and 32 fields "
+        Fail(row->line, cat("soa struct ", si->st->name, " needs between 1 and 32 fields "
                             "that take bytes"));
     ci.szname = Unique(cat("gs_colsz_", Mangle(row)));
     string t;
@@ -103,7 +103,7 @@ inline void CodeGen::EmitColsPlace(TypeExpr *arr, const string &hdr, const strin
       write ? 1 : 0, ");");
 }
 
-// Places a columns array at the top of `stk` as a copy of the one at
+// Places an soa array at the top of `stk` as a copy of the one at
 // `srcbase` with `srclen` rows, behind header `hdr` (the count is the
 // caller's).
 inline void CodeGen::EmitColsCopy(TypeExpr *arr, const string &hdr, const string &stk,
@@ -127,7 +127,7 @@ inline string CodeGen::ColsWatermark(TypeExpr *t, const string &base, const stri
     return wm;
 }
 
-// The header of the columns array local `name` of type t (an array, or a frame
+// The header of the soa array local `name` of type t (an array, or a frame
 // object ending in one), noted with the scope that declares it, which a call
 // that can reach trim_memory hands to the runtime.
 inline void CodeGen::SaveColsNote(bool forlocal, TypeExpr *t, const string &name) {
@@ -141,7 +141,7 @@ inline void CodeGen::SaveColsNote(bool forlocal, TypeExpr *t, const string &name
 }
 
 // Before a call that can reach trim_memory (SFunction::readsalltops): notes
-// every columns array live in this function, and the globals', and returns the
+// every soa array live in this function, and the globals', and returns the
 // mark to release them to after the call (gs_cols_release); empty if none.
 inline string CodeGen::EmitColsNotes() {
     vector<string> hdrs;
@@ -186,7 +186,7 @@ inline string CodeGen::RowValue(Node *n, TypeExpr *row) {
     return Is<Ident>(n) && IsCName(x) ? x : Snapshot(row, x);
 }
 
-// A row operation on an array of a columns struct: push, pop, pop_n, resize,
+// A row operation on an array of an soa struct: push, pop, pop_n, resize,
 // clear and append, each a loop or a store per column (the checker keeps
 // every other member off it).
 inline vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line ln) {
@@ -290,7 +290,7 @@ inline vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line ln) 
             L(v.lenlv, " = ", ol, " + ", nn, ";");
             return {};
         }
-        default: Fail(ln, "internal: a member the checker should keep off a columns array");
+        default: Fail(ln, "internal: a member the checker should keep off an soa array");
     }
     return {};
 }
@@ -319,7 +319,7 @@ inline void CodeGen::ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base
     }
 }
 
-// A columns array being constructed (GenConstruct): `[]` places the columns at
+// An soa array being constructed (GenConstruct): `[]` places the columns at
 // the top of `stk`, where the header's base was pointed; any other source (a
 // call, or a branch building one) places them wherever it builds, and the
 // header's base is found again from the place the construction began.
@@ -331,7 +331,7 @@ inline bool CodeGen::GenColsConstruct(Node *n, const string &stk, TypeExpr *t,
     }
     if (!IsColsArr(t) || lenlv.empty()) return false;
     if (lenlv.size() < 4 || lenlv.compare(lenlv.size() - 4, 4, ".len") != 0)
-        Fail(n->line, "internal: a columns array constructed through a reference");
+        Fail(n->line, "internal: an soa array constructed through a reference");
     auto hdr = lenlv.substr(0, lenlv.size() - 4);
     // The header's base is where the construction begins (the caller pointed
     // it at the stack's top), whatever the top is by the time a call returns.

@@ -7,8 +7,8 @@
 // array. B is this file with dict_min_width() = 4 (u32 always; dl_runs.py
 // makes it). One body per width: each operation dispatches once on the width
 // and runs a generic loop over the meta element type M.
-// Three meta arrays + two columns make it a root struct; with column structs
-// the entries and hashes would be one `columns struct {h: u32, e: entry}`.
+// Three meta arrays + two columns make it a root struct; with soa structs
+// the entries and hashes would be one `soa struct {h: u32, e: entry}`.
 
 import std;
 

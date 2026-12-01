@@ -626,7 +626,7 @@ cannot leave, and it may not throw, catch, or call anything that does.
 
 ```goose
 struct dictionary_entry<K, V> { key: K, val: V }
-columns struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }   // spec §3.4
+soa struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }   // spec §3.4
 struct dictionary<K, V> { count: i64, slots: dictionary_slot<K, V>[>..<] }
 struct empty {}                                                 // the value of a set
 fn add<K>(s: dictionary<K, empty>&, key: K) -> bool            // a set's insert; true if new
@@ -648,7 +648,7 @@ caller computes and an equality block `F(stored_key)`, for a table whose key
 is an id of something stored elsewhere (an interning table: the new value is
 pushed first, found equal to a stored one by content, and popped again) or
 that is its own hash. They return the slot, whose `key` and `val` are read
-through `d.slots[i]` (a row of the columns array: `d.slots[i].kv.key` and
+through `d.slots[i]` (a row of the soa array: `d.slots[i].kv.key` and
 `.kv.val`) before the next mutating call; `d.count` grows when
 `get_or_insert_hashed` added the entry. A table uses one hash function for
 all its entries (growth keeps the tags) and may not pass 2^31 slots, where
@@ -656,7 +656,7 @@ growth would hash the keys again (an assert). `K` still needs `hash` for that.
 
 The table uses open addressing with linear probing, a power-of-two capacity
 and backward-shift deletion. Keys and values are fixed-size; a key type
-needs `hash` and `==`. The slots are a columns array: the tags have a run of
+needs `hash` and `==`. The slots are an soa array: the tags have a run of
 their own and the keys and values another, so a probe walks 4 bytes a slot until
 it finds a tag that agrees or an unused slot, a miss reads no key, and a hit
 reads its key and value from one line. A tag is

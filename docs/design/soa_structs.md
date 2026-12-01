@@ -1,4 +1,4 @@
-# Column structs: several parallel arrays in one growable
+# Soa structs: several parallel arrays in one growable
 
 Status: implemented on branch dod (2026-12-01), with the deviations under "Implementation notes" at the end and the numbers under "Result". Inputs: [research_dictionary.md](research_dictionary.md) "Result",
 [soa.md](soa.md), [root_structs.md](root_structs.md), [nested_growth.md](nested_growth.md) 4.5,
@@ -35,7 +35,7 @@ Nothing says that region must hold one array.
 
 | | semantics | syntax sketch | compiler cost | run-time cost |
 |---|---|---|---|---|
-| **(a) column structs** | one growable region holds N parallel columns with one `len`; rows grow and shrink together | `columns struct R { meta: u32, kv: KV }` and `R[>..<]` | ~450-600 lines (below) | none on access; push = N stores; one bounds check covers all columns |
+| **(a) soa structs** | one growable region holds N parallel columns with one `len`; rows grow and shrink together | `soa struct R { meta: u32, kv: KV }` and `R[>..<]` | ~450-600 lines (below) | none on access; push = N stores; one bounds check covers all columns |
 | (b) several growables per struct | each on its own stack, as root fields, but by value | `struct D { a: u32[>..<], b: KV[>..<] }` | thousands: N-stack results, params, copies, generics (soa.md's full SoA was estimated at 2,300 lines for the same reason) | N stacks per live value; hidden stack args ×N; 4K aliasing between columns (soa.md: 2x) |
 | (c) groups in one array | Swiss-style `{ tags: u32[8], slots: KV[8] }[>..<]` | today | 0 | measured **slower** at 1M on every op (insert 0.81, hit 0.93, miss 0.88): 160 B groups, `i >> 3`, `i & 7` |
 | (d) zero-size fields | `struct E {}` takes 0 bytes as a field or column | `dictionary<K, E>` | ~150-250 lines | `dictionary<u64, E>` slot 16 -> 8 B (+4 B tag column) |
@@ -57,16 +57,16 @@ discard column pages; todo: trim per column).
 **(c)** keeps the API and is measured to lose; rejected. **(d)** is independent and small; with (a),
 a zero-size *column* vanishes for free (no pointer, no stores).
 
-## 3. Recommendation: (a) column structs + (d) zero-size fields
+## 3. Recommendation: (a) soa structs + (d) zero-size fields
 
 ### Syntax and rules
 
 ```goose
-columns struct row<K, V> { sealed tag: u32, kv: slot<K, V> }   // two columns: tag, kv
+soa struct row<K, V> { sealed tag: u32, kv: slot<K, V> }   // two columns: tag, kv
 struct dictionary<K, V> { count: i64 = 0, t: row<K, V>[>..<] = [] }  // ordinary struct: a field, a result
 ```
 
-* `columns` is contextual before `struct`, like `root`. Each **top-level field is one column**;
+* `soa` is contextual before `struct`, like `root`. Each **top-level field is one column**;
   a struct-typed field stays packed inside its column (`kv` keeps key and value on one line). The
   programmer chooses the split depth by nesting. A row value `row<K, V> { 0, s }` is an ordinary
   fixed struct; only arrays of it are columnar. Columns are fixed-size (as §5.2 requires).
@@ -120,7 +120,7 @@ Goose:
 
 ```goose
 struct entry<K, V> { key: K, val: V }
-columns struct map_row<K, V> { h: u32, e: entry<K, V> }  // h: the hash (head) or packed meta (tail)
+soa struct map_row<K, V> { h: u32, e: entry<K, V> }  // h: the hash (head) or packed meta (tail)
 struct small_map<K, V> {
     count: i64 = 0,
     head: map_row<K, V>[..8] = [],      // _stackHashes + StackEntries: scanned, no index
@@ -179,8 +179,8 @@ set at 12 B/slot (8 B key + 4 B tag) instead of 16.
 
 ## 4. Implementation plan
 
-1. **Parser, AST** (~40): `columns struct`; per-column `sealed` (the field rule already parses it).
-2. **Checker** (~200): `ValidateType` for columns structs (fixed columns, no member-name clash);
+1. **Parser, AST** (~40): `soa struct`; per-column `sealed` (the field rule already parses it).
+2. **Checker** (~200): `ValidateType` for soa structs (fixed columns, no member-name clash);
    column member `xs.c` as a slice rooted at `xs`; row members via the existing array builtins with
    a columns receiver; `&xs[i]`/`for &r` errors; §5.2 shrink scan counting column views; `sealed`
    per column and row ops; `.c.len` -> `.len` for BCE and the contracts tier.
@@ -217,13 +217,13 @@ extension) is left out.
 What was built is the design with these differences.
 
 * **The header is the ordinary `{ base, len }`.** `base` is column 0's address and column k >= 1 is in the word at `base - 8k`, written by the runtime's `gs_cols_place` into the slack below column 0. No new header type, so every path that reads `.base` and `.len` (views, hoists, fat references, frame objects) works unchanged, and a column slice is `{ base_k, len }`. The cost is one load per column access, which a C compiler hoists out of a loop that stores nothing through a byte pointer.
-* **The stack's top is not moved.** The design set it to the region end; that breaks the stack sharing the allocator does by liveness (a second columns array on the stack of one whose last use is past found no room). The top stays at the base, and a live array has nothing built over it by the topmost rule. `trim_memory` trims such a region per column: `gs_cols_place` records where the columns are, every frame holding a columns array notes its header (`gs_cols_note`, released after the call) before a call that can reach `trim_memory`, and the runtime keeps each column's rows and discards the rest of its run; a header that does not name the region's base is ignored, the longest that does counts, and a region with none is left alone.
+* **The stack's top is not moved.** The design set it to the region end; that breaks the stack sharing the allocator does by liveness (a second soa array on the stack of one whose last use is past found no room). The top stays at the base, and a live array has nothing built over it by the topmost rule. `trim_memory` trims such a region per column: `gs_cols_place` records where the columns are, every frame holding an soa array notes its header (`gs_cols_note`, released after the call) before a call that can reach `trim_memory`, and the runtime keeps each column's rows and discards the rest of its run; a header that does not name the region's base is ignored, the longest that does counts, and a region with none is left alone.
 * **Only the growable kinds `T[>..]` and `T[>..<]`.** `T[..k]` and `T[k]` (SmallMap's inline head) are not built: a limited array is a C value `{ len, e[k] }` that literals, defaults, adaptations from slices, equality and serialization each build their own way, so a columns one touches about ten sites, not a handful. The SmallMap sample keeps one growable array and has no head scanned without probes.
 * **Row literals, `copy`, printing, `for r in xs` by value and a by-value parameter work.** A literal places the columns and scatters each row (or fills each column with the one fill row); `copy` and a result copy each run. Still errors, each naming the way round: a slice of rows and anything that takes an address of a row (`&xs[i]`, `for &r in xs`, a row to a reference parameter).
-* **The checker types an array of a columns struct as the array of the row struct,** with `xs.col` a `Dot` that is a value (`Dot::colidx`), so rows read and write as elements, `xs[i].col` is `xs.col[i]`, and the bounds-check pass finds one length (`LenTermOf` of a column is the array's).
+* **The checker types an array of an soa struct as the array of the row struct,** with `xs.col` a `Dot` that is a value (`Dot::colidx`), so rows read and write as elements, `xs[i].col` is `xs.col[i]`, and the bounds-check pass finds one length (`LenTermOf` of a column is the array's).
 * **A row `Loc` carries the base and the checked index** in two C variables (`Loc::colbase`, `colix`); a field step selects a column, a whole-row read gathers, a whole-row store scatters, last column first.
 * **Wasm** has no region to divide, so it needs the packed fallback the design names: columns at fixed offsets in one allocation that a growth moves (a capacity check on the push, and views dying at a growth as at a shrink). Nothing of it is written. `goose run` (the TinyCC JIT) works as the native build does; the runtime helper is in its symbol table.
-* **Tree-sitter's grammar** is not updated (its generated parser is not rebuilt here); the VS Code grammar and the compiler's parser, formatter, dump and language server accept `columns struct`.
+* **The tree-sitter grammar**, the VS Code grammar and the compiler's parser, formatter, dump and language server accept `soa struct`.
 
 ## Result (2026-12-01, branch dod)
 
@@ -266,7 +266,7 @@ Misses are 1.6-3x faster (strings 1.2-2.2x) and nothing else loses by more than 
 
 ### Memory
 
-Slot sizes (computed, one run of each column; the table sizes are unchanged): `dictionary<u64, u64>` 20 B (tag 4, key and value 16; the array-of-structs slot was 20 packed, 24 aligned in the research's C++ clone), `dictionary<u64, E>` **12 B** (tag 4, an entry that is its 8-byte key: `test/stdlib/stdlib_set.goose` checks the two runs' lengths), 16 B before step 1. A columns array also reserves up to 4096 B of slack per column below the first, and the table is never smaller than 8 slots.
+Slot sizes (computed, one run of each column; the table sizes are unchanged): `dictionary<u64, u64>` 20 B (tag 4, key and value 16; the array-of-structs slot was 20 packed, 24 aligned in the research's C++ clone), `dictionary<u64, E>` **12 B** (tag 4, an entry that is its 8-byte key: `test/stdlib/stdlib_set.goose` checks the two runs' lengths), 16 B before step 1. An soa array also reserves up to 4096 B of slack per column below the first, and the table is never smaller than 8 slots.
 
 ### Compile cost
 
@@ -274,7 +274,7 @@ dict_bench, Goose to C (CPU, least of 3), C lines, gcc -O2 -c (CPU, least of 3),
 
 ### Particles, the stagger
 
-[bench/research/columns_particles.goose](../../bench/research/columns_particles.goose): seven f32/i32 fields, 4M particles, 8 steps, ms per step: array of structs 90.3, columns in one loop 63.6 (1.42x faster), columns in two loops (the velocity pass apart) 69.7. The columns start 4096 / 7 apart, and the 2x of soa.md's six equally placed arrays is not there.
+[bench/research/soa_particles.goose](../../bench/research/soa_particles.goose): seven f32/i32 fields, 4M particles, 8 steps, ms per step: array of structs 90.3, soa in one loop 63.6 (1.42x faster), soa in two loops (the velocity pass apart) 69.7. The columns start 4096 / 7 apart, and the 2x of soa.md's six equally placed arrays is not there.
 
 ### Not checked
 

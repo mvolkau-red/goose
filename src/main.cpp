@@ -39,7 +39,7 @@
 #include "codegen_stmts.h"
 #include "codegen_calls.h"
 #include "codegen_builtins.h"
-#include "codegen_columns.h"
+#include "codegen_soa.h"
 #include "codegen_render.h"
 #include "codegen_emit.h"
 #include "codegen_stacks.h"

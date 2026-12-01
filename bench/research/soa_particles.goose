@@ -1,8 +1,8 @@
 // The particles kernel of docs/design/soa.md as an array of structs and as a
-// columns array of the same struct (docs/design/multi_column.md): seven
+// soa array of the same struct (docs/design/soa_structs.md): seven
 // fields, a loop that reads and writes all of them. The columns start
 // 4096 / 7 apart (gs_cols_place), which keeps the loop clear of 4K aliasing.
-// Usage: columns_particles N STEPS   (prints ms per step, best of 5, CPU time)
+// Usage: soa_particles N STEPS   (prints ms per step, best of 5, CPU time)
 import std;
 import os;
 
@@ -10,7 +10,7 @@ extern fn cpu_ticks() -> i64 = "clock";
 fn cpu() -> f64 { cpu_ticks() / 1000000.0 }
 
 struct P { px: f32, py: f32, pz: f32, vx: f32, vy: f32, vz: f32, age: i32 }
-columns struct C { px: f32, py: f32, pz: f32, vx: f32, vy: f32, vz: f32, age: i32 }
+soa struct C { px: f32, py: f32, pz: f32, vx: f32, vy: f32, vz: f32, age: i32 }
 
 fn step_aos(ps: P[>..]&, gy: f32) {
     for &p in ps {
@@ -69,7 +69,7 @@ fn main() {
         ms = (cpu() - t) * 1000.0 / steps; if ms < best[2] { best[2] = ms; }
     }
     print("array of structs   ms/step=", best[0]);
-    print("columns, one loop  ms/step=", best[1]);
-    print("columns, two loops ms/step=", best[2]);
+    print("soa, one loop  ms/step=", best[1]);
+    print("soa, two loops ms/step=", best[2]);
     print("check ", aos[n - 1].py, " ", cols1.py[n - 1], " ", cols.py[n - 1]);
 }

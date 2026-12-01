@@ -8,7 +8,7 @@
 
 > **This is a fork** of [aardappel/goose](https://github.com/aardappel/goose), tracking its
 > `master`. It adds contracts proved by Z3, compile-time execution (`#run`), ownership with
-> sealed fields, `par for`, columns structs and a faster standard library: see
+> sealed fields, `par for`, soa structs and a faster standard library: see
 > [docs/fork_changes.md](docs/fork_changes.md), the report
 > [docs/design/report_fork.md](docs/design/report_fork.md) and what is still weak,
 > [docs/design/deficiencies.md](docs/design/deficiencies.md).

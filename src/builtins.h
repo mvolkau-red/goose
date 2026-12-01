@@ -42,7 +42,7 @@ enum BuiltinFlags {
 enum BuiltinRecv {
     BR_FIXED = 1 << 0, BR_VAR = 1 << 1, BR_LIMITED = 1 << 2,
     BR_GROW = 1 << 3, BR_GROWSHRINK = 1 << 4, BR_SLICE = 1 << 5,
-    // A grow-only or grow-shrink array of a `columns struct` (IsColsArr): it
+    // A grow-only or grow-shrink array of a `soa struct` (IsColsArr): it
     // has only the members that name BR_COLS, and no slice, reference or
     // address of a row.
     BR_COLS = 1 << 6,
@@ -60,7 +60,7 @@ enum BuiltinRecv {
 // or slice, nothing for any other type.
 inline bool IsColsArr(const TypeExpr *t) {
     return t->kind == TY_ARRAY && (t->arr->akind == A_GROW || t->arr->akind == A_GROWSHRINK) &&
-           t->arr->sub->kind == TY_STRUCT && t->arr->sub->struc->st->iscolumns;
+           t->arr->sub->kind == TY_STRUCT && t->arr->sub->struc->st->issoa;
 }
 
 inline int RecvKindOf(TypeExpr *t) {

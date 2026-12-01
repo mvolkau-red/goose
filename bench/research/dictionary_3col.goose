@@ -1,5 +1,5 @@
 // The variant of stdlib/dictionary.goose with a column each for the tag, the key and the value (the stdlib keeps the key and the
-// value in one, `kv`), measured in docs/design/multi_column.md (Result): its misses are as fast, its hits read three lines. To measure
+// value in one, `kv`), measured in docs/design/soa_structs.md (Result): its misses are as fast, its hits read three lines. To measure
 // it, copy stdlib/ to a directory, put this file over dictionary.goose there and build a bench with `goose build --stdlib DIR`.
 //
 // The Goose standard library: `dictionary` (docs/stdlib.md).
@@ -18,7 +18,7 @@
 // slot, so growth and removal never hash a key again (a larger table hashes
 // the keys it moves). The table doubles in place at 2/3 load.
 //
-// The slots are a columns array (spec §3.4): the tags, the keys and the
+// The slots are an soa array (spec §3.4): the tags, the keys and the
 // values each have a run of their own, so a probe walks 4 bytes per slot
 // until it finds the key's tag or an unused one, and a miss touches no key.
 // A value that takes no bytes (`empty`, a set's) has no run at all, and a set
@@ -31,7 +31,7 @@
 
 import std;
 
-columns struct dictionary_slot<K, V> { sealed tag: u32, key: K, val: V }
+soa struct dictionary_slot<K, V> { sealed tag: u32, key: K, val: V }
 struct dictionary<K, V> { count: i64 = 0, slots: dictionary_slot<K, V>[>..<] = [] }
 
 // The value of a set, `dictionary<K, empty>`: it takes no bytes.

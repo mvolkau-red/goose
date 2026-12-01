@@ -1104,7 +1104,7 @@ NODE(Dot)
     // payload-less variant constant (obj names the enum type).
     int fieldidx = -1;
     int member = -1;                // BuiltinKind, builtins.h.
-    // A column of an array of a `columns struct` (IsColsArr): the field's index
+    // A column of an array of a `soa struct` (IsColsArr): the field's index
     // in the struct. The Dot is then the column's slice, a value, not a path.
     int colidx = -1;
     SVariant *variantconst = nullptr;
@@ -1646,7 +1646,7 @@ struct SStruct {
     Line end;                   // As SFunction::end.
     string_view doc;            // As SFunction::doc.
     bool isroot = false;       // Explicit owning layout (docs/design/root_structs.md).
-    bool iscolumns = false;    // `columns struct`: arrays of it store each field as a column (docs/design/multi_column.md).
+    bool issoa = false;    // `soa struct`: arrays of it store each field as a column (docs/design/soa_structs.md).
     vector<GenericParam> generics;
     vector<Field> fields;
     vector<StructInst *> insts;  // Instantiations (typecheck), owned by Ast.

@@ -15,7 +15,7 @@
 // slot, so growth and removal never hash a key again (a larger table hashes
 // the keys it moves). The table doubles in place at 2/3 load.
 //
-// The slots are a columns array (spec §3.4): the tags have a run of their
+// The slots are an soa array (spec §3.4): the tags have a run of their
 // own and the keys and values another, so a probe walks 4 bytes per slot
 // until it finds the key's tag or an unused one, a miss touches no key, and a
 // hit reads the key and the value from one line. A value that takes no bytes
@@ -30,7 +30,7 @@
 import std;
 
 struct dictionary_entry<K, V> { key: K, val: V }
-columns struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }
+soa struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }
 struct dictionary<K, V> { count: i64 = 0, slots: dictionary_slot<K, V>[>..<] = [] }
 
 // The value of a set, `dictionary<K, empty>`: it takes no bytes.

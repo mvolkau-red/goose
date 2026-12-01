@@ -4,7 +4,7 @@
 // The probe, tag, in-place growth and backward shift are stdlib/dictionary.goose's,
 // moved from the slots to the 8-byte meta array. remove is a swap-remove: the
 // last entry fills the hole, so the order is insertion order until a remove.
-// Two growables make this a root struct (columns struct cannot hold it either:
+// Two growables make this a root struct (an soa struct cannot hold it either:
 // meta has the table's length, entries the count).
 
 import std;

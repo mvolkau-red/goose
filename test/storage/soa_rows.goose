@@ -1,8 +1,8 @@
-// Rows of an array of a columns struct by value: a loop over the rows, array
+// Rows of an array of an soa struct by value: a loop over the rows, array
 // literals, copy, printing, and the array passed by value (spec 3.4).
 import std;
 
-columns struct Row { id: u32, tag: u8[2], w: f64 }
+soa struct Row { id: u32, tag: u8[2], w: f64 }
 
 fn row(i: i64) -> Row { Row { i as u32, [97, 98], i * 0.5 } }
 

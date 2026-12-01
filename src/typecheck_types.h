@@ -72,8 +72,8 @@ inline StructInst *TypeCheck::GetStructInst(TypeExpr *t) {
     LimitNestedInsts(t);
     auto inst = ast.NewStructInst();
     inst->st = st;
-    if (st->iscolumns && st->isroot)
-        Error(st->line, cat("struct ", st->name, " cannot be both root and columns"));
+    if (st->issoa && st->isroot)
+        Error(st->line, cat("struct ", st->name, " cannot be both root and soa"));
     if (st->isroot) {
         inst->sclass = SC_ROOT;
         // There is no single byte image, even if every component is flat.
@@ -104,19 +104,19 @@ inline StructInst *TypeCheck::GetStructInst(TypeExpr *t) {
         if (auto zs = ZeroSizeKind(ft))
             Error(st->line, cat("field ", st->fields[i].name, " of struct ", st->name,
                                 " cannot be ", zs, ": ", TypeStr(ft), " (§3.4)"));
-        if (st->iscolumns) {
+        if (st->issoa) {
             auto &f = st->fields[i];
             // A column is a fixed-size run of its own in the array's one region
-            // (docs/design/multi_column.md); its name is a member of the array.
+            // (docs/design/soa_structs.md); its name is a member of the array.
             if (ClassOf(ft) != SC_FIXED)
-                Error(st->line, cat("column ", f.name, " of columns struct ", st->name,
+                Error(st->line, cat("column ", f.name, " of soa struct ", st->name,
                                     " must be fixed-size: ", TypeStr(ft)));
             if (HasRelRefT(ft) || HoldsOwn(ft))
-                Error(st->line, cat("column ", f.name, " of columns struct ", st->name,
+                Error(st->line, cat("column ", f.name, " of soa struct ", st->name,
                                     " holds ", HoldsOwn(ft) ? "an own value" : "a relative reference",
                                     ", which a column run does not keep"));
             if (auto bd = LookupBuiltin(f.name); bd && (bd->flags & (BF_MEMBER | BF_PROPERTY)))
-                Error(st->line, cat("column ", f.name, " of columns struct ", st->name,
+                Error(st->line, cat("column ", f.name, " of soa struct ", st->name,
                                     " is named like an array member (.", f.name, "): rename it"));
         }
         if (HoldsOwn(ft)) {
@@ -787,11 +787,11 @@ inline void TypeCheck::ValidateType(TypeExpr *t, Line l, int pos) {
                              pos == VT_RET ? "returned" : "passed", " by value: declare it "
                              "where it lives, and pass a reference to it"));
             auto ec = ClassOf(t->arr->sub);
-            // The columns of a columns struct share one growing region, which
-            // only the grow kinds have (docs/design/multi_column.md).
-            if (t->arr->sub->kind == TY_STRUCT && t->arr->sub->struc->st->iscolumns &&
+            // The columns of an soa struct share one growing region, which
+            // only the grow kinds have (docs/design/soa_structs.md).
+            if (t->arr->sub->kind == TY_STRUCT && t->arr->sub->struc->st->issoa &&
                 t->arr->akind != A_GROW && t->arr->akind != A_GROWSHRINK)
-                Error(l, cat("an array of columns struct ", TypeStr(t->arr->sub),
+                Error(l, cat("an array of soa struct ", TypeStr(t->arr->sub),
                              " is growable, T[>..] or T[>..<]: ", TypeStr(t)));
             switch (t->arr->akind) {
                 case A_FIXED:

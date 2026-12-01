@@ -1352,9 +1352,9 @@ main [7] 1
 
 Spec §3.4, Appendix C.2.
 
-### Columns structs
+### Soa structs
 
-A `columns struct` is an ordinary struct whose arrays store each field in a
+A `soa struct` is an ordinary struct whose arrays store each field in a
 column of its own, which is the layout that loops over one field, and lookups
 that read a tag before a key, want. The struct is a value as any other; the
 columns are the arrays `T[>..]` and `T[>..<]` of it, which are as usable as an
@@ -1362,7 +1362,7 @@ array of any struct (a variable, a reference parameter, a result, the tail of a
 struct) and share one length:
 
 ```goose
-columns struct Particle { x: f32, y: f32, alive: bool }
+soa struct Particle { x: f32, y: f32, alive: bool }
 
 fn spawn(ps: Particle[>..<]&, n: i64) {
     for i in n { ps.push(Particle { i, 0.0, i % 3 != 0 }); }
@@ -1393,7 +1393,7 @@ fn main() {
 is no `&ps[i]`. `sealed` on a column keeps it, and the row operations that
 write it, to its file. A field of no bytes (`struct E {}`) has no column, so a
 `dictionary<K, E>` is a set whose slot is its tag and its key. Spec §3.4,
-Appendix C.2; [design](design/multi_column.md).
+Appendix C.2; [design](design/soa_structs.md).
 
 ### Root structs
 

@@ -977,9 +977,9 @@ inline void Assign::CgStmt(CodeGen &cg) {
     auto quiet = op == T_ASSIGN && !pointee && cg.QuietValue(rhs) && !cg.HasStmts(lval);
     auto lv = quiet || !cg.StableDest(lval) ? cg.GenLocNow(lval) : cg.GenLoc(lval);
     if (pointee) cg.DerefLoc(lv);
-    // A whole row of a columns array is stored to each of its columns.
+    // A whole row of an soa array is stored to each of its columns.
     if (!lv.colbase.empty()) {
-        if (op != T_ASSIGN) cg.Fail(line, "internal: compound assignment to a row of a columns array");
+        if (op != T_ASSIGN) cg.Fail(line, "internal: compound assignment to a row of an soa array");
         auto t = cg.T();
         cg.FixedLocal(lv.t, t, cg.GenXD(rhs, lv.t));
         cg.ColScatter(lv.t, lv.colbase, lv.colix, t);
@@ -1248,7 +1248,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
         cg.cscopes[si].usedbrk = true;
     };
     if (IsColsArr(lv.t)) {
-        // The rows of a columns array, each gathered from its columns where the
+        // The rows of an soa array, each gathered from its columns where the
         // body binds it by value; the columns stay where they are.
         auto cb = cg.T();
         cg.L("uint8_t *", cb, " = (uint8_t *)(", v.elems, ");");

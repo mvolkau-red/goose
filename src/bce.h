@@ -1253,7 +1253,7 @@ struct BCE {
     // 64-bit math the facts are stated in; NarrowStepTerm relates those).
 
     Term LenTermOf(Node *obj) {
-        // A column of an array of a columns struct is as long as the array.
+        // A column of an array of an soa struct is as long as the array.
         if (auto d = Is<Dot>(obj); d && d->colidx >= 0) return LenTermOf(d->obj);
         auto t = obj->exprtype;
         if (t && t->kind == TY_REF) t = t->ref->sub;

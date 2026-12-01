@@ -56,7 +56,7 @@ Every type belongs to exactly one *size class*:
 An ordinary compound type's class is the max over its parts (fixed < variable <
 resizable), subject to the placement rules in §3.4. Root structs retain their
 class regardless of their fields; references to them are fixed-size. A
-`columns struct` is an ordinary fixed struct: only its arrays are columnar
+`soa struct` is an ordinary fixed struct: only its arrays are columnar
 (§3.4).
 
 Additionally, a type is **flat** if it contains no references, slices, or
@@ -553,15 +553,15 @@ their references cannot cross worker/queue boundaries; workers may create local
 owners but cannot directly or transitively use root globals (§11.2). Unused root
 globals do not restrict a worker. See Appendix C.2 for the private representation.
 
-A **columns struct** is an ordinary fixed struct whose arrays keep each field
+An **soa struct** is an ordinary fixed struct whose arrays keep each field
 in a column of its own, one array's worth of parallel runs in one region:
 
 ```goose
-columns struct Row { sealed tag: u32, key: u64, val: f64 }
+soa struct Row { sealed tag: u32, key: u64, val: f64 }
 struct Table { count: i64 = 0, rows: Row[>..<] = [] }   // an ordinary struct: a field, a result
 ```
 
-`columns` is contextual immediately before `struct`, as `root` is. The struct
+`soa` is contextual immediately before `struct`, as `root` is. The struct
 itself is a fixed struct like any other (a row value `Row { 0, k, v }` is a
 local, a parameter, a result), with fixed-size fields that hold no relative
 reference and no `own` value, none named like an array member (`len`, `push`,
@@ -590,7 +590,7 @@ column, and all columns have one length.
   `xs.len`, and a column cannot grow on its own: `xs.col.push` does not exist.
 * **Rows.** `xs.push(r)`, `xs.pop()`, `xs.pop_n(n)`, `xs.resize(n, r)`,
   `xs.resize(n)`, `xs.clear()` and `xs.append(ys)` (`ys` a literal of rows, or
-  another array of the same columns struct, stored) act on every column, and
+  another array of the same soa struct, stored) act on every column, and
   `xs.push` gives no reference. `xs[i]` reads a row by value, `xs[i] = r`
   writes one, `for r, i in xs` binds each row by value, and `xs[i].col` is
   `xs.col[i]`. A row has no address, so `&xs[i]`, a binder `.= xs[i]`, a row
@@ -5520,7 +5520,7 @@ and effect analysis permits, synchronizing them around calls. The descriptor is
 not a Goose fixed-size value or a foreign ABI. It supplies no byte view, packed
 offsets, whole-owner copy, or serialization format.
 
-**Arrays of a columns struct.** Their header is the ordinary `{ base, len }`
+**Arrays of an soa struct.** Their header is the ordinary `{ base, len }`
 with `base` the address of column 0; column k at least 1 is at the address in
 the word at `base - 8k`, below column 0 in the region the array owns. The
 runtime places the columns when the array is constructed (`gs_cols_place`).
@@ -5528,7 +5528,7 @@ The data stack's top stays where it was: a push, pop, resize or clear writes
 the columns and the count alone, and nothing is built over a live array (it is
 topmost, §1.3), while a dead one is overwritten as any array is. The pages
 above the top are live, so `trim_memory` trims such a region column by column
-instead: every frame that holds a columns array notes its header before a call
+instead: every frame that holds an soa array notes its header before a call
 that can reach `trim_memory` (`gs_cols_note`), and each column keeps the pages
 of the rows it has. A
 column of no bytes has no run. Copying such an array, as a result that is not

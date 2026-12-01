@@ -3,7 +3,7 @@
 Status: research, nothing built. Read 2026-12-01 from stardustdb.com (home and the theory pages),
 acadia.engineering (all documentation modules, home, download, blog) and data-star.dev (Tao of
 Datastar, Rocket reference, Pro, Star Federation). Goose context: goose_spec.md §1, fork_changes.md,
-report_fork.md, contracts_smt_comptime.md, multi_column.md (branch `dod`), ownership.md §11,
+report_fork.md, contracts_smt_comptime.md, soa_structs.md (branch `dod`), ownership.md §11,
 serialization.md, coroutines.md, stdlib, upstream PR 383.
 
 **Problem.** Goose has no story for a database, or for a frontend tied to one. Both systems below put
@@ -127,7 +127,7 @@ Acadia compiles it. Goose's `#run` comptime is a compiler-side lever of exactly 
 5. **Verified migrations, Acadia style.** The same `#run` diffs the stored schema against the
    declared one. The build fails unless a migration function `old_row -> new_row` exists for each
    changed table.
-6. **An append-only event log store.** Events are flat structs in a `columns struct` and are
+6. **An append-only event log store.** Events are flat structs in a `soa struct` and are
    persisted with `to_bytes`/`append_file` plus a checksum. The verified loader (serialization.md)
    reads them back. Projections are fold functions whose invariants are stated as contracts.
 
@@ -150,7 +150,7 @@ Acadia compiles it. Goose's `#run` comptime is a compiler-side lever of exactly 
 | Fork feature | Use in a data-first stack |
 | --- | --- |
 | `#run` comptime (reads files, emits code, bakes values) | schema file or live SQLite schema -> row types, typed queries, templates, migration check; schema tables baked as static data |
-| `columns struct` (dod) | table storage: one column per field, one growable region, zero-size columns for tags/flags; scans touch only the columns a query reads |
+| `soa struct` (dod) | table storage: one column per field, one growable region, zero-size columns for tags/flags; scans touch only the columns a query reads |
 | contracts + Z3 | schema invariants as `requires`/`ensures` on insert/update; Acadia's "update keeps `id`" is a postcondition Z3 proves and elides, exactly as Acadia's symbolic evaluation does |
 | `--contracts-mutate` | proves each schema invariant can fail (no vacuous constraints) |
 | TLA+ -> Goose checker | model the protocol: idempotent command ids, single writer, `Last-Event-ID` resume, outbox to projections; the outbox model in report_fork.md is close already |

@@ -47,8 +47,8 @@ is measured with `bench/compile_cost.py`.
   `load_le64/32`, `mul_hi/mul_wide`, dictionary lookups with a caller's hash and equality,
   `rand_range` overflow check.
 
-**Columns structs and zero-size fields**
-- `columns struct R { ... }` stores each top-level field as its own column in one growable
+**Soa structs and zero-size fields**
+- `soa struct R { ... }` stores each top-level field as its own column in one growable
   region, with one length and one bounds check; rows iterate by value, row literals, `copy`,
   per-column `trim_memory`.
 - An empty struct takes 0 bytes as a field: `set` is `dictionary<K, empty>`, 12 B per u64 slot.

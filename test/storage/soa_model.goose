@@ -1,11 +1,11 @@
-// runtime-debug: an array of a columns struct against one plain array per
+// runtime-debug: an array of an soa struct against one plain array per
 // column. Random pushes, row stores, field stores, pops, shrinks, grows with
-// a fill row, clears and appends of a second columns array, with every
+// a fill row, clears and appends of a second soa array, with every
 // column and every row compared with the model after each step, and the
 // length checked as it goes.
 import std;
 
-columns struct Row { a: i64, b: u8, c: f64, d: u8[3], e: u16 }
+soa struct Row { a: i64, b: u8, c: f64, d: u8[3], e: u16 }
 
 fn rowof(k: i64) -> Row {
     Row { k * 7, (k % 251) as u8, k / 4.0, [(k % 5) as u8, 1, 2], (k % 1000) as u16 }
