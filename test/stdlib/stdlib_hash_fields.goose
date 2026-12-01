@@ -10,7 +10,6 @@ fn hash(k: pair) -> u64 { hash_fields(k) }
 struct mixed { p: pair, t: const u8[:], f: f64, ok: bool }
 fn hash(k: mixed) -> u64 { hash_fields(k) }
 
-struct empty {}
 
 enum shape { circle { r: i64 }, rect { w: i64, h: i64 } }
 // An enum's derived hash: each variant's payload.
