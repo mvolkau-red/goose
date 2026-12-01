@@ -36,6 +36,10 @@ counterexample becomes a log the program replays), Datastar signal patches and u
 - Challenge kept in view: without a GC, "everything is data" makes Goose a slow dynamic database
   with a language attached; data stays at the edges and comptime compiles it away. Merge patches
   do not commute (single writer only; offline or many writers need CRDTs); durability is SQLite's.
+- Decision (owner, 2026-12-01): too early or too sparse to adopt Stardust's or Acadia's model
+  now. Only DUST format support goes in: as an internal utility, and as the test of typed,
+  zero-cost encoding and decoding on Goose's flat memory model, where data crosses boundaries as
+  a memcpy and is used in place. The rest stays here as ideas.
 - First experiment: a DUST/EDN-subset reader and writer with typed decoding through
   `fields<T>`/`variants<E>`, errors naming the path, a policy for unknown keys; measured by a
   round-trip property test and decode speed against `from_bytes`. Then baked config via `#run`,
