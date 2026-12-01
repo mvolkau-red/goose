@@ -434,3 +434,40 @@ struct Res { sealed n: i64, let m: i64 }
       (field_declaration
         (identifier)
         (primitive_type)))))
+
+========================================
+Columns struct
+========================================
+
+columns struct Row { sealed tag: u32, key: u64, val: f64 }
+root struct Node { n: i64 }
+fn columns() { let columns = 1; }
+
+---
+
+(source_file
+  (struct_declaration
+    (identifier)
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (primitive_type))
+      (field_declaration
+        (identifier)
+        (primitive_type))
+      (field_declaration
+        (identifier)
+        (primitive_type))))
+  (struct_declaration
+    (identifier)
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (primitive_type))))
+  (function_declaration
+    (identifier)
+    (parameters)
+    (block
+      (variable_declaration
+        (identifier)
+        (int_literal)))))

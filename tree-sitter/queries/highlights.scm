@@ -67,6 +67,7 @@
 
 (function_modifier) @keyword.modifier
 "root" @keyword.modifier
+"columns" @keyword.modifier
 (field_declaration "sealed" @keyword.modifier)
 (for_expression "simd" @keyword.modifier)
 (extern_block "extern" @keyword.modifier)
