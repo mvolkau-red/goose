@@ -739,7 +739,7 @@ static string AssembleC(CodeGen &cg, const string &filename, const vector<string
         Append(out, RuntimeSections({ "runtime.h", "runtime_impl.h", "runtime_threads.h" }),
                cg.head, RuntimeSections({ "runtime_ext.h", "runtime_os.h" }), cg.result);
     if (embedded)
-        Append(out, "\nvoid gs_jit_cleanup(void) { free(gs_stks); gs_stks = NULL; "
+        Append(out, "\nvoid gs_jit_cleanup(void) { gs_aligned_free(gs_stks); gs_stks = NULL; "
                     "gs_nstks = 0; }\n");
     return out;
 }
@@ -2195,7 +2195,14 @@ string ExePath(const char *argv0) {
 // what a program's depth reaches is ever committed. The typechecker stops at
 // stackfloor, STACKHEADROOM short of the end, which leaves room for the frames
 // a body nests below its last check and for reporting the error.
+// A Debug build keeps every temporary of a function in its own stack slot, which the
+// ownership flow state (a FlowState is on the stack at every level) made a tenth deeper
+// per call than the 2000-call chain the tests check fits in 64 MB: reserved, not committed.
+#ifdef NDEBUG
 constexpr size_t COMPILERSTACK = (size_t)64 << 20;
+#else
+constexpr size_t COMPILERSTACK = (size_t)128 << 20;
+#endif
 constexpr size_t STACKHEADROOM = (size_t)4 << 20;
 
 struct CompilerThread {

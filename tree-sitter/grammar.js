@@ -135,6 +135,7 @@ module.exports = grammar({
       $.function_declaration,
       $.extern_block,
       $.variable_declaration,
+      $.insert_declaration,
     ),
 
     namespace_declaration: $ => seq('namespace', field('name', $.identifier), ';'),
@@ -143,8 +144,9 @@ module.exports = grammar({
     namespace_alias: $ => seq('namespace', field('name', $.identifier), '=', field('target', $.identifier), ';'),
 
     // `import a.b;`, `import .a.b;` (relative), `import name from "source";`.
+    // `#import a.b;` is for the programs of `#run`s alone.
     import_declaration: $ => seq(
-      'import',
+      choice('import', seq('#', 'import')),
       optional('.'),
       field('path', $.import_path),
       optional(seq('from', field('source', $.string_literal))),
@@ -152,6 +154,10 @@ module.exports = grammar({
     ),
 
     import_path: $ => sep1($.identifier, '.'),
+
+    // `#insert #run f(args);` at file scope: the program f runs at compile
+    // time, and the text it emits is declarations of this file.
+    insert_declaration: $ => seq('#', 'insert', '#', 'run', field('call', $._expression), ';'),
 
     // `name`, `ns::name`, or `::name`.
     scoped_identifier: $ => seq(
@@ -226,8 +232,15 @@ module.exports = grammar({
       optional(field('type_parameters', $.type_parameters)),
       field('parameters', $.parameters),
       optional(seq('->', field('result', sep1($._type, ',')))),
+      repeat($.contract_clause),
       // An extern's C symbol goes where its body would.
       choice(field('body', $.block), seq(optional($._symbol), ';')),
+    ),
+
+    // `requires` and `ensures` are keywords only after a signature.
+    contract_clause: $ => seq(
+      field('kind', choice('requires', 'ensures')),
+      field('condition', $._expression),
     ),
 
     // `extern "lib" { ... }`: functions bound from a shared library, each
@@ -565,6 +578,7 @@ module.exports = grammar({
     _value_expression: $ => choice(
       $.binary_expression,
       $.unary_expression,
+      $.run_expression,
       $._postfix_expression,
     ),
 
@@ -601,6 +615,16 @@ module.exports = grammar({
     unary_expression: $ => prec(PREC.UNARY, seq(
       field('operator', choice('-', '!', '~', '&')),
       field('operand', $._value_expression),
+    )),
+
+    // `#run f(args)`: the value f gives at compile time, as static data;
+    // `#insert #run f(args)`: the expression f emits. The operand is the
+    // call with what follows it (`.`, `[]`, `as`).
+    run_expression: $ => prec(PREC.UNARY, seq(
+      optional(seq('#', 'insert')),
+      '#',
+      'run',
+      field('call', $._postfix_expression),
     )),
 
     // `as!` converts unchecked.
@@ -802,13 +826,20 @@ module.exports = grammar({
     while_expression: $ => seq(
       'while',
       field('condition', $._expression),
+      repeat($.invariant_clause),
       field('body', $.block),
     ),
 
-    loop_expression: $ => seq('loop', field('body', $.block)),
+    loop_expression: $ => seq('loop', repeat($.invariant_clause), field('body', $.block)),
 
+    // Checked at the start of every iteration; a keyword only there.
+    invariant_clause: $ => seq('invariant', field('condition', $._expression)),
+
+    // `simd for`: iterations independent of each other; `par for`: the same,
+    // run on the thread pool. `par` is a name elsewhere, so the two words are
+    // one token (nothing but white space between them).
     for_expression: $ => seq(
-      'for',
+      choice('for', seq('simd', 'for'), alias(token(seq('par', /\s+/, 'for')), 'par for')),
       optional('&'),
       field('name', $.identifier),
       optional(seq(':', field('type', $._type_no_index))),
@@ -819,6 +850,7 @@ module.exports = grammar({
       )),
       'in',
       field('iterable', choice($._expression, $.range_expression)),
+      repeat($.invariant_clause),
       field('body', $.block),
     ),
 

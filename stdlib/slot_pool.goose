@@ -4,7 +4,7 @@
 // Like reusable, double frees are logical errors, not tracked occupancy checks.
 // free_slots is bookkeeping, sealed: only this file and trusted fns write it.
 root struct slot_pool<T> {
-    items:             T[>..]    = [],
+    items: T[>..] = [],
     sealed free_slots: i64[>..<] = [],
 }
 
