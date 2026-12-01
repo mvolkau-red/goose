@@ -60,7 +60,7 @@ For **text rendering, fonts and game HUDs**, start with
 [`ui`](#text-rendering-and-game-huds), which renders over `gfx`. For external
 binary file formats, use [`binary`](#binary); `from_bytes` reads Goose's own
 serialization format. Text formats have modules of their own:
-[`json`](#json), [`csv`](#csv) and [`base64`](#base64), and
+[`json`](#json), [`dust`](#dust), [`csv`](#csv) and [`base64`](#base64), and
 [`regex`](#regex) searches text with regular expressions.
 
 The library uses these conventions:
@@ -1855,39 +1855,42 @@ fn read_items(text: u8[:]) -> Item[>..] {
 
 `read<T>` and `write<T>` need no code of the caller's own for the type: the
 shape is the type's, found by a `const for` over `fields<T>` or
-`variants<E>` ([const_for.md](design/const_for.md)).
+`variants<E>` ([const_for.md](design/const_for.md)). The walks are
+[`derive`](#derive)'s, shared with [`dust`](#dust); json is a format that gives
+them its primitives.
 
 ```goose
-struct Json { r: Reader }                      // the format: a type, its primitives picked by overload
+struct Json { r: Reader }                      // the format for reading: a type, its primitives picked by overload
+struct Out { out: u8[>..]& }                   // and for writing
 fn read<T>(text: const u8[:], v: T&) -> bool, u8[>..]   // true, or false and "json: <what> at byte <n>"
 fn write<T>(out: u8[>..]&, v: T&)              // appends v as compact JSON
-fn read_struct<T>(f: Json&, v: T&)             // the derived readers and writers a type opts into
-fn write_struct<T>(out: u8[>..]&, v: T&)
-fn read_enum<E>(f: Json&, v: E&)
-fn write_enum<E>(out: u8[>..]&, v: E&)
 fn read_value(f: Json&, v: i32&)               // the primitives, global: one overload per type
-fn write_value(out: u8[>..]&, v: i32)          // (all the integers, f32, f64, bool, u8[>..], growable arrays)
+fn write_value(f: Out&, v: i32)                // (all the integers, f32, f64, bool, u8[>..], growable arrays)
 ```
 
 A struct or an enum opts in with a line for each direction, in the global
 namespace, where `read_value` and `write_value` are: they are overloads on the
 format and the type, so the ones a program declares for its own types join the
-primitives, and a derived function reaches them for each field. Two derived
-overloads generic over any type would be ambiguous, which is why the one line
-is not left out.
+primitives, and a derived function reaches them for each field. The line is
+generic over the format, so it serves every notation that has the primitives.
+Two derived overloads generic over any type would be ambiguous, which is why
+the one line is not left out.
 
 ```goose
+import json;
+import derive;
+
 enum shape { dot, circle { r: i64 }, rect { w: i32, h: f64 } }
-fn read_value(f: json::Json&, v: shape&) { json::read_enum(f, v); }
-fn write_value(out: u8[>..]&, v: shape&) { json::write_enum(out, v); }
+fn ::read_value<F>(f: F&, v: shape&) { derive::read_enum(f, v); }
+fn ::write_value<F>(f: F&, v: shape&) { derive::write_enum(f, v); }
 
 struct item { id: i64, price: f64, kind: shape }
-fn read_value(f: json::Json&, v: item&) { json::read_struct(f, v); }
-fn write_value(out: u8[>..]&, v: item&) { json::write_struct(out, v); }
+fn ::read_value<F>(f: F&, v: item&) { derive::read_struct(f, v); }
+fn ::write_value<F>(f: F&, v: item&) { derive::write_struct(f, v); }
 
 struct order { id: i64, items: item[>..] }      // the growable is the final field
-fn read_value(f: json::Json&, v: order&) { json::read_struct(f, v); }
-fn write_value(out: u8[>..]&, v: order&) { json::write_struct(out, v); }
+fn ::read_value<F>(f: F&, v: order&) { derive::read_struct(f, v); }
+fn ::write_value<F>(f: F&, v: order&) { derive::write_struct(f, v); }
 
 fn main() {
     var o = order { 0, [] };
@@ -1903,7 +1906,9 @@ A struct is an object. Reading takes the keys in any order, skips a member
 that is not a field, and leaves a field the text does not mention as it was in
 `v`, so a caller sets the defaults first; writing gives the fields in
 declaration order. An enum's variant with fields is `{"name": {fields}}`, and
-one without is `"name"`. An integer type reads a number that has no fraction
+one without is `"name"`, spelled as the variant is named (the name is not a
+persistence identifier: [`dust`](#dust) has the program give each variant its
+spelling). An integer type reads a number that has no fraction
 or exponent and fits it (a `u64` up to 2^63-1) and is an error otherwise, with
 the byte; `f32` and `f64` read any number, and a non-finite float is written
 as `null`, which does not read back. A `u8[>..]` is a string; a string with
@@ -1912,10 +1917,172 @@ a struct holds at most one string or array, at the end, and an array holds
 structs without one. A fixed array, a limited array, a slice or optional field
 has no overload: the call that reaches it is a compile error at the field, with
 the calls that led to it. What `read` returns is as `finish` judges it: one
-value and nothing but white space after it. Another notation would be a
-second format type with its own `read_value` and `write_value` primitives; the
-walkers over `fields<T>` and `variants<E>` call them by overload, and are a few
-lines each to write again for it.
+value and nothing but white space after it.
+
+## dust
+
+DUST, Stardust's notation, as an internal utility: JSON's value model written
+so that people read and diff it, `{name Ada age 36}`. `import dust;` puts it in
+namespace `dust`, which imports `json` for the document tree and the number
+and string scanners, and `derive` for the typed reading and writing.
+
+```
+// a price table, one record to a line
+{
+  version 3
+  owner ?who
+  rows [
+    {id 1 qty 2 ok true price 1.5}
+    {id 2 qty 1 ok false price 10.25}
+  ]
+  shape {#circ {r 3}}
+  link {#link #_ada}
+}
+```
+
+* A **word** is text unless it reads as a number (JSON's grammar: `007` is
+  text), `true`, `false` or `null`. It ends at white space, a bracket or a
+  quote. Text that is none of that, or empty, or starts with `//`, is a JSON
+  string in double quotes, with JSON's escapes: `"Ada Lovelace"`, `"12"`,
+  `""`. The writer quotes exactly what would not read back as the same text.
+* A **map** is `{key value ...}` and an **array** is `[a b c]`; members and
+  elements are separated by white space. A map written on several lines holds
+  one member to a line: if there is a line break before its first member, there
+  must be one before each of the others, and if not, none (`members are one per
+  line or all on one`). Keys are words or strings. Duplicate keys and the order
+  of members are kept in the tree.
+* A **comment** is `//` to the end of the line.
+* A **tag** is a map of one member whose key starts with `#`: `{#utc 1000}`,
+  `{#link #_ada}`. A **variable** is the word `?x` and a **temporary id** the
+  word `#_ada`. All three are JSON values, an object, a string and a string, so
+  there is nothing to lose in a conversion: `is_tag`, `is_variable` and
+  `is_temp_id` tell them apart where a program cares.
+
+This is a subset of Stardust's notation and differs from it in three ways that
+keep the reader small: strings are JSON's, in double quotes, where Stardust
+has single quotes and triple quotes for text on several lines; a word is one
+token, so text with a space is quoted; and a float too large for an `f64` is
+an error where it is read, since it would be written as `null`.
+
+```goose
+fn parse(text: u8[:], doc: json::Node[>..]&, decoded: u8[>..]&) -> json::Node?, u8[>..]
+enum Layout { Compact, Pretty, Json }
+fn write_tree(out: u8[>..]&, root: json::Node?, layout: Layout)
+fn reformat(out: u8[>..]&, text: u8[:], pretty: bool) -> bool, u8[>..]
+fn to_json(out: u8[>..]&, text: u8[:]) -> bool, u8[>..]
+fn from_json(out: u8[>..]&, text: u8[:], pretty: bool) -> bool, u8[>..]
+fn is_tag(n: json::Node?) -> bool
+```
+
+`parse` gives the tree `json::parse` gives, one pool of nodes in text order
+(so `json::member`, `each` and the `as_` functions read it), or null and
+`dust: <what> at byte <n>`. Strings with escapes are decoded onto `decoded`,
+which must outlive the tree. `write_tree` is one loop with a stack of its own, so
+a deep tree cannot overflow the call stack: `Compact` is one line, `Pretty` puts
+one member to a line, indented by two spaces, and keeps on one line an empty
+container, an array of scalars and a tag (`{#utc 1000}`, `{#circ {r 3}}`), and
+`Json` is compact JSON. `reformat`, `to_json` and `from_json` parse and write.
+Every document converts to JSON and back unchanged, apart from the spelling of
+numbers JSON does not fix (`1e5` is written `100000.0`) and a non-finite one
+(`null`).
+
+### Typed reading and writing
+
+`read<T>` and `write<T>` map the text onto a type with no tree: the reader is
+a cursor that reads each field where it stands, and nothing is allocated for a
+field (the cursor holds the first 32 steps of the path, and a string field
+grows its own `u8[>..]`).
+
+```goose
+fn read<T>(text: const u8[:], v: T&, skip_unknown: bool = false) -> bool, u8[>..]
+fn write<T>(out: u8[>..]&, v: T&)              // one line; reformat(.., true) lays it out
+```
+
+A type opts in as for json, with `derive::read_struct` and `derive::write_struct`
+(or `_enum`), once for every format. The rules are json's: members in any
+order, a missing field keeps its value, an integer must fit, a growable is the
+final field. Text is a quoted string or a word that is not another kind of
+value (`name 12` is not text). **An error names the path and the byte**:
+`dust: .users[3].age: expected i64 at byte 57`, `dust: .version: out of range
+for i32 at byte 54`; the cursor stops there, and `read` returns the message.
+**A member the type has no field for** is an error,
+`dust: .users: unknown key zzz at byte 19`, unless `skip_unknown` is true,
+which skips its value (checked for brackets, strings and key and value pairs,
+not for the layout of its maps).
+
+A variant is a tag, and **its spelling is the program's**: the name of a
+variant in the source is not a persistence identifier, so a type with an enum
+declares what each variant is called in the text, in one `match` that the
+compiler checks is exhaustive:
+
+```goose
+enum shape { dot, circle { r: i64 }, rect { w: i32, h: f64 } }
+fn ::dust_tag(e: shape&) -> u8[:] { match e { dot => "dot", circle c => "circ", rect r => "rect" } }
+fn ::read_value<F>(f: F&, v: shape&) { derive::read_enum(f, v); }
+fn ::write_value<F>(f: F&, v: shape&) { derive::write_enum(f, v); }
+// #dot   {#circ {r 3}}   {#rect {w 2 h 0.5}}
+```
+
+Renaming a variant in the source changes nothing the program wrote, and a
+variant added without a spelling is a compile error in the `match`. A variant
+without fields is the bare tag, and one with fields is the tag over them.
+JSON's enum is its own and is spelled by the variant's name.
+
+### The flat image
+
+For data with no references the text is a second encoding of the bytes that
+`to_bytes` and `from_bytes` ([serialization](design/serialization.md)) move
+as they are. `bench/research/dust_flat.goose` times 100000 records of 31
+bytes (`{id i64, qty i32, flags u16, ok bool, price f64, weight f64}`):
+
+| per record | ns | MB/s of the bytes moved |
+|---|---|---|
+| memcpy of the image (`append(bytes_of(a))`) | 7-15 | 2000-4000 |
+| `to_bytes(a, out)` | 10-15 | 2000-3000 |
+| `from_bytes` (verifier walk and copy) | 17-26 | 1200-1800 |
+| `dust::write` (70 bytes of text) | 490-600 | 120-145 |
+| `dust::read` | 580-800 | 90-120 |
+| `json::write` (82 bytes) | 420-600 | 140-200 |
+| `json::read` | 460-670 | 125-180 |
+
+The image is 31 bytes a record, the DUST text 70 and the JSON 82. Reading the text
+costs about 30 times `from_bytes` and writing it about 45 times `to_bytes`, which is
+what the notation pays for being text that people read: nearly all of it is
+parsing and printing the two floats and the digits of the integers, and the
+derived reader is about a quarter slower than the JSON one. The ranges are three
+runs on a machine shared with other jobs, so the ratios are the result and the
+digits are not.
+
+A value decoded once is its image from then on. Queue elements and `#run`
+results are flat values, copied as they are, so nothing parses after the
+decode (`test/threads/dust_queue.goose`, `test/comptime/comptime_dust.goose`):
+
+```goose
+#import_file "table.dust" as table_text;
+let TABLE = #run load(table_text);       // load(text) -> Rec[>..] reads the DUST file at compile time;
+                                         // TABLE is a const Rec[:] in the binary, no parser at run time
+qput(batch);                             // a decoded flat value crosses to a worker as a copy of its image
+```
+
+## derive
+
+`derive` holds the walks over `fields<T>` and `variants<E>` that `json` and
+`dust` share (`import derive;`), generic over a format type `F`:
+
+```goose
+fn read_struct<F, T>(f: F&, v: T&)
+fn read_enum<F, E>(f: F&, v: E&)
+fn write_struct<F, T>(f: F&, v: T&)
+fn write_enum<F, E>(f: F&, v: E&)
+```
+
+and the array overloads of `read_value` and `write_value`. A format is a type
+(or two, one to read and one to write) and everything it has to say is a global
+overload on it, listed at the top of `stdlib/derive.goose`: the primitives, how
+to walk the members of an object and the elements of an array, what to do with
+a member the type has not, where the reader is (for an error to name), how a
+variant is spelled and how an object, an array and a variant are opened and
+closed. A third notation is those overloads and no walk of its own.
 
 ## regex
 

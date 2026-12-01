@@ -4,15 +4,16 @@
 //
 //   goose bench/research/json_derive.goose
 import json;
+import derive;
 import os;
 
 struct item { id: i64, price: f64 }
-fn read_value(f: json::Json&, v: item&) { json::read_struct(f, v); }
-fn write_value(out: u8[>..]&, v: item&) { json::write_struct(out, v); }
+fn ::read_value<F>(f: F&, v: item&) { derive::read_struct(f, v); }
+fn ::write_value<F>(f: F&, v: item&) { derive::write_struct(f, v); }
 
 struct bag { n: i64, items: item[>..] }
-fn read_value(f: json::Json&, v: bag&) { json::read_struct(f, v); }
-fn write_value(out: u8[>..]&, v: bag&) { json::write_struct(out, v); }
+fn ::read_value<F>(f: F&, v: bag&) { derive::read_struct(f, v); }
+fn ::write_value<F>(f: F&, v: bag&) { derive::write_struct(f, v); }
 
 fn read_by_hand(text: u8[:], b: bag&) -> bool {
     var r = json::reader(text);
