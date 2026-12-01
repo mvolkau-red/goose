@@ -162,6 +162,14 @@ removal of false sharing in the runtime heap (PR 329). Issue 234 (data paralleli
 reads and disjoint writes) is upstream's statement of `par for`: section 4 follows its
 child_threads.md design.
 
+Merged again on 2026-12-01: 26 commits (defers reaching named results, self-relative links into
+removed elements, limited-array receives, MSVC fill copies, and upstream's final version of the
+call-argument-flow checks). Six type-checker files conflicted with the ownership RFC the fork had
+merged before upstream rebased it; both sides were kept, and the suite passes with no expected
+failures left.
+
+The fork is public as github.com/mvolkau-red/goose, branch `fork`.
+
 Open upstream PRs worth taking when they merge: 455, a `goose test` command and testing module
 (the natural home for V4 fire counters and a simulation mode); 437, wide multiply and carry
 helpers in std (the fork already has the same API); 459, Goose backtraces for `goose run -g` on
