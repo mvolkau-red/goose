@@ -219,10 +219,13 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     string text;
     auto cached = false;
     vector<string> reads;   // The files the program opened, from the entry or the run.
-    // An entry: its dependencies, one `hash path` line each, `---`, the text.
+    // An entry: its dependencies, one `hash path` line each, the text's `@size`, `---`, the text.
+    // An entry whose text is not `@size` bytes long is a torn one, a miss.
+    size_t size = 0;
+    auto sized = false;
     if (string saved; LoadFile(entry, saved)) {
         auto pos = saved.find('\n');
-        auto ok = pos != string::npos && saved.compare(0, pos, "goose-comptime 1") == 0;
+        auto ok = pos != string::npos && saved.compare(0, pos, "goose-comptime 2") == 0;
         for (++pos; ok;) {
             auto eol = saved.find('\n', pos);
             if (eol == string::npos) { ok = false; break; }
@@ -234,12 +237,14 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                 ok = line.substr(7) == ComptimeHashHex(ComptimeDecls(*env.outer));
             else if (line.compare(0, 7, "@value ") == 0)
                 rq.type = line.substr(7);   // A value's type, as the program that made it spells it.
+            else if (line.compare(0, 6, "@size ") == 0)
+                sized = true, size = strtoull(line.c_str() + 6, nullptr, 10);
             else {
                 ok = line.size() > 17 && ComptimeFileHash(line.substr(17)) == line.substr(0, 16);
                 if (ok) reads.push_back(line.substr(17));
             }
         }
-        if (ok) {
+        if (ok && sized && saved.size() - pos == size) {
             text = saved.substr(pos);
             cached = true;
         }
@@ -353,15 +358,15 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             fail(cat("the #run's program aborted: ", run.failure));
         }
         text = std::move(run.out);
-        string saved = "goose-comptime 1\n";
+        string saved = "goose-comptime 2\n";
         std::sort(run.reads.begin(), run.reads.end());
         run.reads.erase(std::unique(run.reads.begin(), run.reads.end()), run.reads.end());
         reads = run.reads;
         for (auto &path : run.reads) Append(saved, ComptimeFileHash(path), " ", path, "\n");
         if (run.usedecls) Append(saved, "@decls ", ComptimeHashHex(run.decls), "\n");
         if (rq.value) Append(saved, "@value ", rq.type, "\n");
-        Append(saved, "---\n", text);
-        WriteFileMakingDirs(entry, saved);   // A cache that cannot be written is only slower.
+        Append(saved, "@size ", text.size(), "\n---\n", text);
+        WriteFileAtomic(entry, saved);   // A cache that cannot be written is only slower.
     }
     // A hit says the same as the run did: the files read are in the entry. Reads of the
     // declared files are fine; the others are an error under --comptime-strict, and else
@@ -398,7 +403,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                            CompilerVersion(), ". Rewritten at every compile; edit the generator, not this.\n",
                            text);
         string old;
-        if (env.cacheonly || (LoadFile(path, old) && old == content) || WriteFileMakingDirs(path, content))
+        if (env.cacheonly || (LoadFile(path, old) && old == content) || WriteFileAtomic(path, content))
             name = path;
         text = std::move(content);
     }

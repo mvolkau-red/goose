@@ -2827,6 +2827,16 @@ def main():
             r.fail("#insert #run", str(e))
     r.show_task(comptime_cache)
 
+    def comptime_race():
+        from comptime_cache import check_comptime_race
+        try:
+            check_comptime_race(exe, gendir)
+            r.ok("#insert #run: an entry cut short is not a cache hit, and processes starting together "
+                 "on a cold cache all get the right program")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("#insert #run races", str(e))
+    r.show_task(comptime_race)
+
     def comptime_value():
         from comptime_cache import check_comptime_value
         try:

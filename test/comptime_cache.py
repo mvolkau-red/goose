@@ -555,3 +555,74 @@ def check_comptime_inputs(exe, base):
         tc.write_text(prog, prog.read_text().replace('as data;\n', 'as data;\n#import_file "data.txt" as data;\n'))
         code, text = run(["check", prog])
         require(code != 0 and "duplicate #import_file name: data" in text, "a name declared twice is an error", text)
+
+
+BIG_GEN = """import std;
+import comptime;
+
+fn big() {
+    var out: u8[>..] = [];
+    for i in 30000 { format(out, "let V", i, " = ", i, ";\\n"); }
+    format(out, "let LAST = 7;\\n");
+    emit(out);
+}
+"""
+
+BIG_MAIN = "import std;\nimport .gen;\n\n#insert #run big();\n\nfn main() { print(LAST); }\n"
+
+
+def check_comptime_race(exe, base):
+    """An entry another process (or a crash) left cut short is never a cache hit, and
+    processes that start together on a cold cache all get the right program.
+    Raises RuntimeError on a failure."""
+    import shutil
+    import subprocess
+
+    base = Path(base).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="comptime-race-", dir=base) as tmp:
+        root = Path(tmp)
+        home = root / "home"
+        env = {k: v for k, v in os.environ.items() if k != "GOOSE_STDLIB"}
+        env["GOOSE_HOME"] = str(home)
+        tc.write_text(root / "gen.goose", BIG_GEN)
+        prog = root / "main.goose"
+        tc.write_text(prog, BIG_MAIN)
+
+        def start():
+            return subprocess.Popen([str(exe), "run", "--stats", str(prog)], cwd=root, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+        def finish(p, what):
+            out = tc.decode(p.communicate(timeout=300)[0])
+            if p.returncode != 0 or not re.search(r"^7$", out, re.M):
+                raise RuntimeError(f"comptime race: {what}:\n{out}")
+            return out
+
+        # An entry cut off anywhere after its header, as a crash in the middle of a write leaves it.
+        finish(start(), "the first run")
+        entries = list((home / "comptime").glob("*.txt"))
+        if len(entries) != 1:
+            raise RuntimeError(f"comptime race: expected one entry, found {entries}")
+        whole = entries[0].read_bytes()
+        body = whole.index(b"\n---\n") + 5
+        for cut in (body, body + 1, (body + len(whole)) // 2, len(whole) - 1):
+            entries[0].write_bytes(whole[:cut])
+            out = finish(start(), f"an entry cut at byte {cut} of {len(whole)} is not a cache hit")
+            if "1 run(s), 0 cache hit(s)" not in out:
+                raise RuntimeError(f"comptime race: an entry cut at byte {cut} of {len(whole)} "
+                                   f"was used:\n{out}")
+            if entries[0].read_bytes() != whole:
+                raise RuntimeError("comptime race: the entry was not written again whole")
+
+        # Processes that start one after another across a cold run and its write.
+        for _ in range(4):
+            shutil.rmtree(home / "comptime", ignore_errors=True)
+            workers = []
+            for _ in range(24):
+                workers.append(start())
+                time.sleep(0.03)
+            for w in workers:
+                finish(w, "a process that started during another's cold run")
+            if list((home / "comptime").glob("*.tmp")):
+                raise RuntimeError("comptime race: a temporary file was left in the cache")
