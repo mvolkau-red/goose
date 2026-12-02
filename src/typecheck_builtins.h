@@ -126,19 +126,22 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             v.type = ast.booltype;
             return v;
         }
-        case B_QPUT: {
-            auto av = CheckValue(args[0], nullptr);
-            NoUntypedEmptyArray(av, args[0], d.name);
+        case B_QPUT: case B_MPUT: case B_MPUT_ALL: {
+            // mput(worker, v) addresses a mailbox; mput_all(v) every worker's (docs/design/addressed_queues.md).
+            auto vi = d.kind == B_MPUT ? 1 : 0;
+            if (vi) CheckArg(args[0], ast.inttypes[IS_I64]);
+            auto av = CheckValue(args[vi], nullptr);
+            NoUntypedEmptyArray(av, args[vi], d.name);
             if (av.type->kind == TY_VOID || av.type->kind == TY_FN || !IsFlat(av.type))
                 Error(c, cat("queue elements must be flat (§11.2), not ", TypeStr(av.type)));
             if (HoldsIndexT(av.type)) ThreadIndexError(c, av.type);
             NoteQueue(true, av.type, c);
             // false when the queue is full (§11.2); a call statement drops it.
             Val ok;
-            ok.type = ast.booltype;
+            ok.type = d.kind == B_MPUT_ALL ? ast.inttypes[IS_I64] : ast.booltype;
             return ok;
         }
-        case B_QGET: case B_QPOLL: case B_QLIMIT: {
+        case B_QGET: case B_QPOLL: case B_QLIMIT: case B_MGET: case B_MPOLL: {
             if (c->tyargs.size() != 1)
                 Error(c, cat(d.name,
                              d.kind == B_QLIMIT ? "<T>(n)" : args.empty() ? "<T>()" : "<T>(ms)",
@@ -161,7 +164,7 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             first.Set(TempRoot(), false);
             lastcallrets.clear();
             lastcallrets.push_back(first);
-            if (d.kind == B_QPOLL || !args.empty()) {
+            if (d.kind == B_QPOLL || d.kind == B_MPOLL || !args.empty()) {
                 Val b2;
                 b2.type = ast.booltype;
                 c->rettypes.push_back(ast.booltype);
@@ -884,7 +887,10 @@ inline void TypeCheck::ReportUnsentQueues() {
         }
         if (sent) continue;
         auto ts = TypeStr(t);
-        auto msg = cat("no qput sends ", ts, ", so ", c->builtin == B_QPOLL ? "qpoll" : "qget",
+        auto mail = c->builtin == B_MPOLL || c->builtin == B_MGET;
+        auto msg = cat("no ", mail ? "mput" : "qput", " sends ", ts, ", so ",
+                       c->builtin == B_QPOLL ? "qpoll" : c->builtin == B_QGET ? "qget" :
+                       c->builtin == B_MPOLL ? "mpoll" : "mget",
                        "<", ts, "> receives nothing (§11.2)");
         if (near) Append(msg, "; ", TypeStr(near), ", which a qput sends, has a queue of its own");
         Warn(c, msg);

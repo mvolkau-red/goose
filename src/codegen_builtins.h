@@ -230,26 +230,33 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             return { t };
         }
         case B_THREAD_SPAWN: case B_THREAD_SPAWN_CONTAINED: return EmitThreadSpawn(c, an);
-        case B_QPUT: {
-            auto t = an[0]->exprtype;
+        case B_QPUT: case B_MPUT: case B_MPUT_ALL: {
+            // mput(worker, v) and mput_all(v) put in mailboxes, the worker
+            // evaluated first (docs/design/addressed_queues.md).
+            auto vi = c->builtin == B_MPUT ? 1 : 0;
+            auto t = an[vi]->exprtype;
             auto q = QueueFor(t);
+            auto put = c->builtin == B_QPUT ? cat("gs_qput(&", q, ", ")
+                     : c->builtin == B_MPUT ? cat("gs_mput(", GenX(an[0]), ", &", q, ", ")
+                                            : cat("gs_mput_all(&", q, ", ");
+            auto rt = c->builtin == B_MPUT_ALL ? "int64_t " : "uint8_t ";
             // Emitted here, not returned as text: a discarded result would
             // drop the put.
             auto ok = T();
             if (IsResz(t)) {
-                auto src = GenLoc(an[0]);
+                auto src = GenLoc(an[vi]);
                 if (src.t->kind == TY_REF) DerefLoc(src);
                 string stk;
                 auto base = BytesTemp(stk);
                 EmitRzImage(src, t, stk, ln);
-                L("uint8_t ", ok, " = gs_qput(&", q, ", ", base, ", ", Top(stk), " - ", base, ");");
+                L(rt, ok, " = ", put, base, ", ", Top(stk), " - ", base, ");");
             } else if (IsBytesT(t)) {
-                auto p = GenPtr(an[0]);
-                L("uint8_t ", ok, " = gs_qput(&", q, ", ", p, ", ", SizeX(t, p), ");");
+                auto p = GenPtr(an[vi]);
+                L(rt, ok, " = ", put, p, ", ", SizeX(t, p), ");");
             } else {
                 auto tv = T();
-                FixedLocal(t, tv, GenX(an[0]));
-                L("uint8_t ", ok, " = gs_qput(&", q, ", &", tv, ", ", FixedSize(t), ");");
+                FixedLocal(t, tv, GenX(an[vi]));
+                L(rt, ok, " = ", put, "&", tv, ", ", FixedSize(t), ");");
             }
             return { ok };
         }
@@ -259,15 +266,17 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L("gs_qlimit(&", q, ", ", n, ", ", LocArgs(ln), ");");
             return {};
         }
-        case B_QGET: case B_QPOLL: {
+        case B_QGET: case B_QPOLL: case B_MGET: case B_MPOLL: {
             auto t = c->rettypes[0];
             auto q = QueueFor(t);
             auto nn = T();
-            // qpoll<T>() and qget<T>(ms) say whether a value came.
+            // qpoll<T>() and qget<T>(ms) say whether a value came; mget and
+            // mpoll are the same on the caller's mailbox.
             auto poll = c->rettypes.size() > 1;
-            if (c->builtin == B_QPOLL) L("gs_qnode *", nn, " = gs_qpoll(&", q, ");");
-            else if (poll) L("gs_qnode *", nn, " = gs_qwait(&", q, ", ", GenX(an[0]), ");");
-            else L("gs_qnode *", nn, " = gs_qget(&", q, ");");
+            auto mail = c->builtin == B_MGET || c->builtin == B_MPOLL ? "gs_m" : "gs_q";
+            if (c->builtin == B_QPOLL || c->builtin == B_MPOLL) L("gs_qnode *", nn, " = ", mail, "poll(&", q, ");");
+            else if (poll) L("gs_qnode *", nn, " = ", mail, "wait(&", q, ", ", GenX(an[0]), ");");
+            else L("gs_qnode *", nn, " = ", mail, "get(&", q, ");");
             string got;
             if (poll) {
                 got = T();

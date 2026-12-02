@@ -74,6 +74,12 @@ extern fn time_ns() -> i64 = "gs_os_time_ns";    // wall clock, nanoseconds sinc
 extern fn clock_ns() -> i64 = "gs_os_clock_ns";  // monotonic, high resolution
 extern fn sleep_ms(ms: i64) = "gs_os_sleep_ms";
 
+// Mailboxes (spec 11.2): the caller's worker id, -1 in main; and a descriptor that is readable
+// while the caller's mailbox is not empty, for a loop that waits on sockets and messages with
+// poll (-1 on Windows). mput, mget and mpoll are builtins.
+extern fn worker_id() -> i64 = "gs_worker_id";
+extern fn mail_fd() -> i64 = "gs_mail_fd";
+
 // A nanosecond count past 2^53 rounds to the nearest f64. A sleep is whole
 // milliseconds, truncated: `as!`, since that drops the fraction on purpose.
 fn time() -> f64 { time_ns() / 1000000000.0 }

@@ -23,7 +23,7 @@ def main():
     test_dir = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="goose-tcp-test-") as temp:
         env = dict(os.environ, GOOSE_HOME=str(Path(temp) / "cache"))
-        for name in ("basic", "echo", "cancel", "handoff"):
+        for name in ("basic", "echo", "cancel", "handoff", "wake"):
             source = test_dir / f"{name}.goose"
             output = test_dir / f"{name}.out"
             expected = output.read_text() if output.exists() else ""

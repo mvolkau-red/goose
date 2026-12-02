@@ -1116,6 +1116,7 @@ R"GSRT(/* One queue per flat element type the program uses (the compiler emits a
 typedef struct gs_qnode {
     struct gs_qnode *next;
     int64_t size;
+    const void *tag;   /* a mailbox message's type: the address of its type's gs_queue; NULL in a queue */
     /* Value bytes follow the header. */
 } gs_qnode;
 
@@ -1133,6 +1134,24 @@ GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line);
 /* Frees a queue and the messages left in it, once no thread program can
    use it (goose_exit); gs_qinit makes it again. */
 GS_API void gs_qfree(gs_queue *q);
+
+)GSRT"
+R"GSRT(/* Mailboxes (docs/design/addressed_queues.md): a queue of each worker, and of
+   main (worker -1), that holds messages of any type. `q` is the type's queue
+   variable, used for its address as the message's type and for its limit. A
+   get returns what gs_qget, gs_qwait and gs_qpoll do, from the caller's own
+   mailbox. gs_mput is 0, queueing nothing, when the worker is not running or
+   the mailbox holds the type's limit; gs_mput_all is the number of running
+   workers but the caller that got a copy. */
+GS_API uint8_t gs_mput(int64_t worker, gs_queue *q, const void *data, int64_t size);
+GS_API int64_t gs_mput_all(gs_queue *q, const void *data, int64_t size);
+GS_API gs_qnode *gs_mget(gs_queue *q);
+GS_API gs_qnode *gs_mwait(gs_queue *q, int64_t ms);
+GS_API gs_qnode *gs_mpoll(gs_queue *q);
+/* The caller's worker id, -1 in main; and a descriptor that is readable while
+   the caller's mailbox is not empty (-1 where there is none). */
+GS_API int64_t gs_worker_id(void);
+GS_API int64_t gs_mail_fd(void);
 
 )GSRT"
 R"GSRT(#ifndef GS_RUNTIME_OBJECT
@@ -3862,6 +3881,9 @@ R"GSRT(/* Goose runtime — threads and typed queues (§11.2), as runtime.h decl
 
 )GSRT"
 R"GSRT(#include <time.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 
 )GSRT"
 R"GSRT(/* hardware_threads() sizes worker pools, and a program that spawns none may
@@ -3994,13 +4016,38 @@ R"GSRT(typedef struct gs_thread {
     void (*entry)(uint8_t *args);
     uint8_t *args;
     int contained;
+    struct gs_mbox *mbox;   /* this worker's mailbox, made by gs_thread_start */
+    struct gs_thread *hnext;   /* the chain of its id's bucket in gs_thash */
 } gs_thread;
+
+)GSRT"
+R"GSRT(/* Mailboxes (docs/design/addressed_queues.md). The registry is a hash table
+   of the active workers by id (gs_thash, chained through hnext), from
+   gs_thread_start to the worker's exit, under gs_threads_mutex, which every
+   delivery holds, so a mailbox a sender found cannot be freed under it. It
+   allocates nothing: ids are never reused, so an array by id would only grow.
+   Shortcut: one registry lock for all senders; upgrade to a reader-writer
+   lock if senders contend. */
+typedef struct gs_mbox {
+    gs_qnode *head, *tail;
+    int64_t count;
+    gs_mutex mutex;
+    gs_cond cond;
+    int wake_r, wake_w;   /* the doorbell pipe of mail_fd(), -1 until asked for */
+} gs_mbox;
+#define GS_THASH 4096
+static gs_thread *gs_thash[GS_THASH];
+static gs_mbox gs_main_mbox_v;
+static int gs_main_mbox_ready;
+static GS_TLS gs_mbox *gs_mine;
 
 )GSRT"
 R"GSRT(static gs_thread *gs_threads;
 static int64_t gs_numthreads;
 static gs_mutex gs_threads_mutex = GS_MUTEX_INIT;
 static gs_cond gs_threads_done = GS_COND_INIT;
+static gs_mbox *gs_mbox_new(void);
+static void gs_mbox_free(gs_mbox *m);
 
 )GSRT"
 R"GSRT(/* The contained workers that aborted, from which thread_wait answers: a bit
@@ -4066,6 +4113,7 @@ static void *gs_thread_main(void *p)
     gs_regions_begin(gs_workerregions);
     gs_native_stack_init();
     gs_current_thread_id = t->id;
+    gs_mine = t->mbox;
     int aborted = 0;
     gs_contained contain;
     if (t->contained) aborted = gs_run_contained(t, &contain);
@@ -4083,6 +4131,10 @@ R"GSRT(    /* Publish completion only after all Goose storage has been released.
     while (*slot != t) slot = &(*slot)->next;
     *slot = t->next;
     if (aborted) gs_aborted_add(t->id, contain.msg, contain.len);
+    gs_mbox *mbox = t->mbox;
+    for (gs_thread **h = &gs_thash[t->id % GS_THASH]; *h; h = &(*h)->hnext)   /* no sender can reach it from here on */
+        if (*h == t) { *h = t->hnext; break; }
+    gs_mbox_free(mbox);   /* before the completion is published, like the rest of its storage */
     free(t);
     gs_cond_broadcast(&gs_threads_done);
     gs_mutex_unlock(&gs_threads_mutex);
@@ -4128,6 +4180,9 @@ R"GSRT(GS_API int64_t gs_thread_start(void (*run)(void (*)(uint8_t *), uint8_t *
     t->id = id;
     t->next = gs_threads;
     gs_threads = t;
+    t->mbox = gs_mbox_new();
+    t->hnext = gs_thash[id % GS_THASH];
+    gs_thash[id % GS_THASH] = t;
     int failed;
     #ifdef _WIN32
         HANDLE handle = CreateThread(NULL, GS_THREAD_STACK, gs_thread_main, t,
@@ -4152,7 +4207,9 @@ R"GSRT(GS_API int64_t gs_thread_start(void (*run)(void (*)(uint8_t *), uint8_t *
     if (failed) {
         gs_threads = t->next;
         --gs_numthreads;
+        gs_thash[id % GS_THASH] = t->hnext;
         gs_mutex_unlock(&gs_threads_mutex);
+        gs_mbox_free(t->mbox);
         free(t->args);
         free(t);
         gs_panic("cannot create thread");
@@ -4276,6 +4333,7 @@ GS_API uint8_t gs_qput(gs_queue *q, const void *data, int64_t size) {
     if (!n) gs_panic("out of memory in qput");
     n->next = NULL;
     n->size = size;
+    n->tag = NULL;
     memcpy(n + 1, data, (size_t)size);
     gs_mutex_lock(&s->mutex);
     if (s->count >= s->limit) {
@@ -4349,6 +4407,230 @@ GS_API void gs_qfree(gs_queue *q) {
     #endif
     free(s);
     *q = NULL;
+}
+
+)GSRT"
+R"GSRT(/* ---------------------------------------------------------------------------
+   Mailboxes (docs/design/addressed_queues.md): one list per worker, and one
+   for main, of messages of any type; a get takes the oldest message of its
+   type. Shortcut: one list for all types, so a get scans past the messages
+   of other types; upgrade to a list per type if a mailbox gets many. */
+
+)GSRT"
+R"GSRT(static void gs_mbox_init(gs_mbox *m) {
+    m->head = m->tail = NULL;
+    m->count = 0;
+    m->wake_r = m->wake_w = -1;
+    gs_mutex_init(&m->mutex);
+    #if defined(_WIN32) || defined(__APPLE__)
+        gs_cond_init(&m->cond);
+    #else
+        pthread_condattr_t attr;
+        pthread_condattr_init(&attr);
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&m->cond, &attr);
+        pthread_condattr_destroy(&attr);
+    #endif
+}
+
+)GSRT"
+R"GSRT(static gs_mbox *gs_mbox_new(void) {
+    gs_mbox *m = (gs_mbox *)malloc(sizeof(gs_mbox));
+    if (!m) gs_panic("out of memory making a mailbox");
+    gs_mbox_init(m);
+    return m;
+}
+
+)GSRT"
+R"GSRT(/* Frees the messages and the doorbell, not the mailbox itself (main's is static). */
+static void gs_mbox_release(gs_mbox *m) {
+    while (m->head) {
+        gs_qnode *n = m->head;
+        m->head = n->next;
+        free(n);
+    }
+    #ifndef _WIN32
+        if (m->wake_r >= 0) { close(m->wake_r); close(m->wake_w); }
+        pthread_mutex_destroy(&m->mutex);
+        pthread_cond_destroy(&m->cond);
+    #endif
+}
+
+)GSRT"
+R"GSRT(static void gs_mbox_free(gs_mbox *m) {
+    gs_mbox_release(m);
+    free(m);
+}
+
+)GSRT"
+R"GSRT(/* Main's mailbox, made on first use. Under gs_threads_mutex. */
+static gs_mbox *gs_main_mbox(void) {
+    if (!gs_main_mbox_ready) {
+        gs_mbox_init(&gs_main_mbox_v);
+        gs_main_mbox_ready = 1;
+    }
+    return &gs_main_mbox_v;
+}
+
+)GSRT"
+R"GSRT(/* The caller's mailbox: a worker's was set as it started. */
+static gs_mbox *gs_my_mbox(void) {
+    if (!gs_mine) {
+        gs_mutex_lock(&gs_threads_mutex);
+        gs_mine = gs_main_mbox();
+        gs_mutex_unlock(&gs_threads_mutex);
+    }
+    return gs_mine;
+}
+
+)GSRT"
+R"GSRT(static int64_t gs_qlimit_of(gs_queue *q) {
+    struct gs_qstate *s = *q;
+    gs_mutex_lock(&s->mutex);
+    int64_t n = s->limit;
+    gs_mutex_unlock(&s->mutex);
+    return n;
+}
+
+)GSRT"
+R"GSRT(/* Links n, which the mailbox then owns, unless it holds `limit` messages.
+   The doorbell rings when a message makes the mailbox non-empty. */
+static int gs_mbox_deliver(gs_mbox *m, gs_qnode *n, int64_t limit) {
+    gs_mutex_lock(&m->mutex);
+    if (m->count >= limit) {
+        gs_mutex_unlock(&m->mutex);
+        return 0;
+    }
+    n->next = NULL;
+    if (m->tail) m->tail->next = n; else m->head = n;
+    m->tail = n;
+    #ifndef _WIN32
+        if (m->count == 0 && m->wake_w >= 0) {
+            char b = 1;
+            ssize_t w = write(m->wake_w, &b, 1);
+            (void)w;   /* nonblocking, one byte at most in the pipe */
+        }
+    #endif
+    m->count++;
+    gs_mutex_unlock(&m->mutex);
+    gs_cond_signal(&m->cond);
+    return 1;
+}
+
+)GSRT"
+R"GSRT(static gs_qnode *gs_mbox_node(gs_queue *q, const void *data, int64_t size) {
+    gs_qnode *n = (gs_qnode *)malloc(sizeof(gs_qnode) + (size_t)size);
+    if (!n) gs_panic("out of memory in mput");
+    n->size = size;
+    n->tag = q;
+    memcpy(n + 1, data, (size_t)size);
+    return n;
+}
+
+)GSRT"
+R"GSRT(GS_API uint8_t gs_mput(int64_t worker, gs_queue *q, const void *data, int64_t size) {
+    int64_t limit = gs_qlimit_of(q);
+    gs_qnode *n = gs_mbox_node(q, data, size);
+    gs_mutex_lock(&gs_threads_mutex);
+    gs_mbox *m = NULL;
+    if (worker == -1) {
+        m = gs_main_mbox();
+    } else if (worker >= 0) {
+        for (gs_thread *t = gs_thash[worker % GS_THASH]; t; t = t->hnext)
+            if (t->id == worker) { m = t->mbox; break; }
+    }
+    int ok = m && gs_mbox_deliver(m, n, limit);
+    gs_mutex_unlock(&gs_threads_mutex);
+    if (!ok) free(n);
+    return (uint8_t)ok;
+}
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_mput_all(gs_queue *q, const void *data, int64_t size) {
+    int64_t limit = gs_qlimit_of(q), got = 0;
+    gs_mutex_lock(&gs_threads_mutex);
+    for (gs_thread *t = gs_threads; t; t = t->next) {
+        if (t->id == gs_current_thread_id) continue;
+        gs_qnode *n = gs_mbox_node(q, data, size);
+        if (gs_mbox_deliver(t->mbox, n, limit)) got++; else free(n);
+    }
+    gs_mutex_unlock(&gs_threads_mutex);
+    return got;
+}
+
+)GSRT"
+R"GSRT(/* Unlinks the oldest message of the type, under the mailbox lock; the
+   doorbell is drained when that leaves the mailbox empty. */
+static gs_qnode *gs_mbox_take(gs_mbox *m, gs_queue *q) {
+    gs_qnode *prev = NULL, *n = m->head;
+    while (n && n->tag != (const void *)q) {
+        prev = n;
+        n = n->next;
+    }
+    if (!n) return NULL;
+    if (prev) prev->next = n->next; else m->head = n->next;
+    if (m->tail == n) m->tail = prev;
+    if (--m->count == 0) {
+        #ifndef _WIN32
+            char b[16];
+            if (m->wake_r >= 0) while (read(m->wake_r, b, sizeof b) > 0) {}
+        #endif
+    }
+    return n;
+}
+
+)GSRT"
+R"GSRT(GS_API gs_qnode *gs_mget(gs_queue *q) {
+    gs_mbox *m = gs_my_mbox();
+    gs_qnode *n;
+    gs_mutex_lock(&m->mutex);
+    while (!(n = gs_mbox_take(m, q))) gs_cond_wait(&m->cond, &m->mutex);
+    gs_mutex_unlock(&m->mutex);
+    return n;
+}
+
+)GSRT"
+R"GSRT(GS_API gs_qnode *gs_mwait(gs_queue *q, int64_t ms) {
+    gs_mbox *m = gs_my_mbox();
+    if (ms > INT64_MAX / 2000000) ms = INT64_MAX / 2000000;
+    int64_t deadline = ms > 0 ? gs_qclock_ns() + ms * 1000000 : 0;
+    gs_qnode *n;
+    gs_mutex_lock(&m->mutex);
+    while (!(n = gs_mbox_take(m, q)) && ms > 0 &&
+           gs_cond_wait_until(&m->cond, &m->mutex, deadline)) {}
+    gs_mutex_unlock(&m->mutex);
+    return n;
+}
+
+)GSRT"
+R"GSRT(GS_API gs_qnode *gs_mpoll(gs_queue *q) { return gs_mwait(q, 0); }
+
+)GSRT"
+R"GSRT(/* Readable while the mailbox is not empty. A loop that waits on this and its
+   sockets drains the mailbox of every type it is sent, or the descriptor
+   stays readable. */
+GS_API int64_t gs_mail_fd(void) {
+    #ifdef _WIN32
+        return -1;   /* a loopback socket pair would do, see the design note */
+    #else
+        gs_mbox *m = gs_my_mbox();
+        gs_mutex_lock(&m->mutex);
+        if (m->wake_r < 0) {
+            int fd[2];
+            if (pipe(fd) == 0) {
+                for (int i = 0; i < 2; i++) {
+                    fcntl(fd[i], F_SETFD, FD_CLOEXEC);
+                    fcntl(fd[i], F_SETFL, fcntl(fd[i], F_GETFL) | O_NONBLOCK);
+                }
+                m->wake_r = fd[0];
+                m->wake_w = fd[1];
+                if (m->count) { char b = 1; ssize_t w = write(fd[1], &b, 1); (void)w; }
+            }
+        }
+        int64_t r = m->wake_r;
+        gs_mutex_unlock(&m->mutex);
+        return r;
+    #endif
 }
 
 )GSRT"
@@ -4539,7 +4821,17 @@ R"GSRT(GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, i
 }
 
 )GSRT"
+R"GSRT(#else  /* !GS_NEED_THREADS */
+
+)GSRT"
+R"GSRT(/* A program that spawns no worker and has no mailbox: the extern of os still links. */
+GS_API int64_t gs_mail_fd(void) { return -1; }
+
+)GSRT"
 R"GSRT(#endif  /* GS_NEED_THREADS */
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_worker_id(void) { return gs_current_thread_id; }
 
 )GSRT"
 R"GSRT(/* The records of the thread programs that aborted go with the program
@@ -4561,6 +4853,11 @@ GS_API void gs_rt_stop(void) {
     gs_abortbits = NULL;
     gs_abortbytes = 0;
     gs_numthreads = 0;
+    if (gs_main_mbox_ready) {
+        gs_mbox_release(&gs_main_mbox_v);
+        gs_main_mbox_ready = 0;
+    }
+    gs_mine = NULL;
     gs_mutex_unlock(&gs_threads_mutex);
 #endif
     gs_rt_release();

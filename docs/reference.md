@@ -4220,6 +4220,9 @@ locks, atomics or memory orderings.
 | `qget<T>(ms) -> T, bool` | the same, waiting at most `ms` milliseconds; else `T`'s zero value and `false` |
 | `qpoll<T>() -> T, bool` | takes one if there is one; else `T`'s zero value and `false` |
 | `qlimit<T>(n)` | lets the queue for `T` hold at most `n` messages |
+| `mput(worker, v) -> bool` | puts `v` in the mailbox of one worker (`-1` is main); `false`, at once, if it is not running or its mailbox holds `qlimit<T>` messages |
+| `mput_all(v) -> i64` | puts a copy in the mailbox of every running worker but the caller; how many got one |
+| `mget<T>() -> T`, `mget<T>(ms) -> T, bool`, `mpoll<T>() -> T, bool` | `qget` and `qpoll` on the caller's own mailbox, which holds messages of any type |
 
 Values cross between programs through **typed queues**, one per type.
 Whatever crosses, including a worker's arguments, must be **flat**: it
@@ -4232,6 +4235,18 @@ The queue is the one for the type the value has: a variant literal such as
 `Shape.Circle { r: 1.0 }` has its variant's type, and `7` is an `i64`, so
 neither reaches a `qget<Shape>()` or a `qget<i32>()`. A `qget` or `qpoll`
 of a type that no `qput` in the program sends gives a warning.
+
+A queue has no address: any worker that asks takes the next message. To send to
+one worker, or to all of them, use **mailboxes** (design:
+[addressed_queues.md](design/addressed_queues.md)). Each worker, and main as
+worker `-1`, has one mailbox that holds messages of any flat type.
+`mput(worker, v)` copies `v` into it and says whether it fit (the worker is
+running, and the mailbox holds fewer than `qlimit<T>` messages);
+`mput_all(v)` does so for every running worker but the caller;
+`mget<T>()`, `mget<T>(ms)` and `mpoll<T>()` take the oldest `T` from the
+caller's own mailbox and leave the other types. `os::worker_id()` is the
+caller's id, and `os::mail_fd()` a descriptor that is readable while the mailbox
+is not empty, for a loop that waits on sockets and messages together.
 
 <!-- check-only -->
 ```goose
@@ -4585,6 +4600,7 @@ standard library, written in Goose under `stdlib/` and documented in
 | `take(place) -> own T`, `replace(place, v) -> own T` | the own value a place holds, leaving it empty or holding `v` | [14](#owning-handles) |
 | `hardware_threads()`, `thread_spawn(worker, args…)`, `thread_spawn_contained(worker, args…)`, `thread_wait(id)`, `thread_wait(id, msg)` | workers | [22](#22-threads) |
 | `qput(v)`, `qget<T>()`, `qpoll<T>()`, `qlimit<T>(n)` | the typed queues | [22](#22-threads) |
+| `mput(worker, v)`, `mput_all(v)`, `mget<T>()`, `mpoll<T>()` | a worker's mailbox | [22](#22-threads) |
 | `to_bytes(a)`, `to_bytes(a, out)`, `bytes_of(a)`, `from_bytes<T[>..]>(b)` | serialization | [23](#23-serialization) |
 | `embed_file(path)`, `embed_shader(…)` | a file's bytes, or a compiled shader, read at compile time | [21](#embed_file) |
 | `src_file()`, `src_line()` | the call's file name and line; a default reports the call that omitted it | [21](#src_file-and-src_line) |

@@ -1026,6 +1026,7 @@ GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t 
 typedef struct gs_qnode {
     struct gs_qnode *next;
     int64_t size;
+    const void *tag;   /* a mailbox message's type: the address of its type's gs_queue; NULL in a queue */
     /* Value bytes follow the header. */
 } gs_qnode;
 
@@ -1041,6 +1042,23 @@ GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line);
 /* Frees a queue and the messages left in it, once no thread program can
    use it (goose_exit); gs_qinit makes it again. */
 GS_API void gs_qfree(gs_queue *q);
+
+/* Mailboxes (docs/design/addressed_queues.md): a queue of each worker, and of
+   main (worker -1), that holds messages of any type. `q` is the type's queue
+   variable, used for its address as the message's type and for its limit. A
+   get returns what gs_qget, gs_qwait and gs_qpoll do, from the caller's own
+   mailbox. gs_mput is 0, queueing nothing, when the worker is not running or
+   the mailbox holds the type's limit; gs_mput_all is the number of running
+   workers but the caller that got a copy. */
+GS_API uint8_t gs_mput(int64_t worker, gs_queue *q, const void *data, int64_t size);
+GS_API int64_t gs_mput_all(gs_queue *q, const void *data, int64_t size);
+GS_API gs_qnode *gs_mget(gs_queue *q);
+GS_API gs_qnode *gs_mwait(gs_queue *q, int64_t ms);
+GS_API gs_qnode *gs_mpoll(gs_queue *q);
+/* The caller's worker id, -1 in main; and a descriptor that is readable while
+   the caller's mailbox is not empty (-1 where there is none). */
+GS_API int64_t gs_worker_id(void);
+GS_API int64_t gs_mail_fd(void);
 
 #ifndef GS_RUNTIME_OBJECT
 

@@ -286,6 +286,23 @@ static uint64_t tcp_deadline(int64_t timeout_ms) {
     return now + (uint64_t)timeout_ms;
 }
 
+/* The descriptor tcp::watch registered for this thread (a worker's mail_fd()), or -1.
+   An idle read wait (recv, accept) also watches it and gives way when it is readable. */
+#ifdef _WIN32
+static int tcp_wake = -1;
+#else
+static __thread int tcp_wake = -1;
+#endif
+int64_t goose_tcp_watch(int64_t fd) {
+#ifdef _WIN32
+    return fd < 0 ? 1 : 0;   /* no wake descriptor on Windows yet, see docs/design/addressed_queues.md */
+#else
+    tcp_wake = fd < 0 || fd > INT_MAX ? -1 : (int)fd;
+    return 1;
+#endif
+}
+
+/* 1 ready, 0 timeout, -1 error, -2 the watched descriptor is readable (reads only). */
 static int tcp_poll(tcp_fd f, int writing, int timeout_ms) {
 #ifdef _WIN32
     fd_set ready, errors;
@@ -298,8 +315,10 @@ static int tcp_poll(tcp_fd f, int writing, int timeout_ms) {
     return select(0, writing ? NULL : &ready, writing ? &ready : NULL,
                   writing ? &errors : NULL, &timeout);
 #else
-    struct pollfd p = { f, writing ? POLLOUT : POLLIN, 0 };
-    return poll(&p, 1, timeout_ms);
+    struct pollfd p[2] = { { f, writing ? POLLOUT : POLLIN, 0 }, { tcp_wake, POLLIN, 0 } };
+    int watching = !writing && tcp_wake >= 0;
+    int r = poll(p, watching ? 2 : 1, timeout_ms);
+    return r > 0 && watching && (p[1].revents & POLLIN) ? -2 : r;
 #endif
 }
 
@@ -314,6 +333,7 @@ static int tcp_wait(int64_t handle, tcp_fd f, int writing, uint64_t deadline) {
         int cap = handle ? 50 : INT_MAX;
         int ready = tcp_poll(f, writing, left < (uint64_t)cap ? (int)left : cap);
         if (ready > 0) return 1;
+        if (ready == -2) return -2;
         if (ready < 0 && tcp_err() != TCP_EINTR) return -1;
     }
 }
@@ -483,7 +503,8 @@ uint8_t goose_tcp_send(int64_t s, tcp_bytes data, int64_t timeout_ms) {
 }
 
 /* recv appends one read's bytes, 0 at EOF, -1 for error or cancellation,
-   -2 for timeout. Only a positive result appends bytes. */
+   -2 for timeout, -3 when the descriptor of tcp::watch is readable. Only a
+   positive result appends bytes. */
 int64_t goose_tcp_recv(int64_t s, gs_rref out, int64_t timeout_ms) {
     if (timeout_ms < -1) return -1;
     tcp_fd f = tcp_acquire(s);
@@ -496,7 +517,7 @@ int64_t goose_tcp_recv(int64_t s, gs_rref out, int64_t timeout_ms) {
         if (n >= 0 || !tcp_retry(tcp_err())) break;
         int ready = tcp_wait(s, f, 0, deadline);
         if (ready > 0) continue;
-        n = ready == 0 ? -2 : -1;
+        n = ready == 0 ? -2 : ready == -2 ? -3 : -1;   /* -3: a message woke the worker */
         break;
     }
     if (!tcp_release(s)) return -1;

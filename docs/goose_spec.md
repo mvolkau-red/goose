@@ -4954,10 +4954,25 @@ relative of the Linda tuple-space / coordination style.
   receiver of its type asks first, not to the one it is for. With two clients
   that each `qput(Req)` and then `qget<Reply>()`, client A can receive the
   reply to client B's request (`test/threads/queue_crossed_replies.goose`
-  shows it). This is a limit of the design, not a bug. Until queues can be
-  addressed to a worker, give each receiver a reply type of its own
-  (`struct ReplyA`, `struct ReplyB`: queues are told apart by type), or keep
-  one request outstanding per reply type at a time.
+  shows it). Use mailboxes (below) when a message must reach a specific
+  worker, or give each receiver a reply type of its own.
+* **Mailboxes**: the typed queues have no address. Every worker, and main
+  (as worker `-1`), also has a *mailbox*, a queue of its own that holds
+  flat messages of any type (design: docs/design/addressed_queues.md).
+  `mput(worker, v) -> bool` copies `v` into worker `worker`'s mailbox, which
+  exists as soon as `thread_spawn` returns and goes with the worker's end.
+  It returns `false`, queueing nothing, when that worker is not running or
+  the mailbox already holds `qlimit<T>`'s limit of messages (all types
+  counted together). `mput_all(v) -> i64` does so for every running worker
+  but the caller, and returns how many mailboxes took a copy. `mget<T>()`,
+  `mget<T>(ms)` and `mpoll<T>()` are `qget` and `qpoll` on the caller's own
+  mailbox: they take the oldest `T` and leave messages of other types, so
+  messages of one type arrive in the order one sender put them. A mailbox
+  and a typed queue never see each other's messages. `os::worker_id()` is
+  the caller's id (`-1` in main), and `os::mail_fd()` a POSIX descriptor,
+  made on first use, that is readable while the caller's mailbox is not
+  empty (`-1` on Windows), for a loop that waits on sockets and messages
+  with `poll`.
 
 ### 11.3 Dynamic stacks (future)
 
@@ -5155,6 +5170,7 @@ The language's own functions:
 | `hardware_threads() -> i64`, `thread_spawn(worker, args…) -> i64`, `thread_spawn_contained(worker, args…) -> i64`, `thread_wait(id) -> bool`, `thread_wait(id, msg) -> bool` | workers (§11.2) |
 | `qput(v) -> bool`, `qget<T>() -> T`, `qget<T>(ms) -> T, bool`, `qpoll<T>() -> T, bool` | the typed queues (§11.2) |
 | `qlimit<T>(n)` | a queue's limit of messages (§11.2) |
+| `mput(worker, v) -> bool`, `mput_all(v) -> i64`, `mget<T>() -> T`, `mget<T>(ms) -> T, bool`, `mpoll<T>() -> T, bool` | worker mailboxes (§11.2) |
 | `to_bytes(a) -> u8[>..]`, `to_bytes(a, out)` | an array's image (a varint byte count, then its element region), either fresh or appended to a growable `u8` array (§3.9, `design/serialization.md`) |
 | `bytes_of(a) -> const u8[:]` | the element region alone, as a view: no copy, and never writable |
 | `from_bytes<T[>..]>(b: u8[:]) -> T[>..], bool` | a *verified* array from an untrusted image; empty and `false` if it is not one. Also builds `T[>..<]` and the `T[]` family |

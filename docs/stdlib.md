@@ -1397,6 +1397,8 @@ fn time() -> f64                                     // seconds since the epoch
 fn clock() -> f64                                    // monotonic, high resolution
 fn time_ns() -> i64         fn clock_ns() -> i64
 fn sleep(seconds: f64)      fn sleep_ms(ms: i64)
+fn worker_id() -> i64                                // -1 in main
+fn mail_fd() -> i64                                  // readable while this worker's mailbox is not empty; -1 on Windows
 fn random_seed() -> u64                              // entropy, for rng
 fn random_bytes(out: u8[:]) -> bool                  // cryptographic; false: the OS gave none
 ```

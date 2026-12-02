@@ -93,6 +93,10 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_QGET,             "qget",             0,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_QPOLL,            "qpoll",            0,  0,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_QLIMIT,           "qlimit",           1,  1,   "",   "",  0,              "",            BF_TYARGS) \
+    F(B_MPUT,             "mput",             2,  2,   "",   "",  0,              "",            0) \
+    F(B_MPUT_ALL,         "mput_all",         1,  1,   "",   "",  0,              "",            0) \
+    F(B_MGET,             "mget",             0,  1,   "",   "",  0,              "",            BF_TYARGS) \
+    F(B_MPOLL,            "mpoll",            0,  0,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_DEFAULT,          "default",          0,  0,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_COPY,             "copy",             1,  1,   "",   "",  0,              "",            0) \
     F(B_MOVE_FROM,        "move_from",        2,  2,   "",   "",  BR_SLICE,       "",            BF_MEMBER | BF_WRITE) \
@@ -189,6 +193,10 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_QGET, "qget<T>() -> T\nqget<T>(ms: i64) -> T, bool", "Takes the next `T` from its typed queue, blocking or waiting at most `ms` milliseconds (returning `T`'s zero value and `false` on timeout)." },
     { B_QPOLL, "qpoll<T>() -> T, bool", "Takes one `T` from its typed queue if available, else returns `T`'s zero value and `false`." },
     { B_QLIMIT, "qlimit<T>(n: i64)", "Sets the typed queue for `T` to hold at most `n` messages (`n > 0`)." },
+    { B_MPUT, "mput(worker: i64, v: T) -> bool", "Puts flat `v` in the mailbox of worker `worker` (-1 is main); returns `false` at once without queueing when that worker is not running or its mailbox holds the limit of `qlimit<T>`." },
+    { B_MPUT_ALL, "mput_all(v: T) -> i64", "Puts a copy of flat `v` in the mailbox of every running worker except the caller; returns how many got one." },
+    { B_MGET, "mget<T>() -> T\nmget<T>(ms: i64) -> T, bool", "Takes the oldest `T` from the caller's own mailbox, blocking or waiting at most `ms` milliseconds (returning `T`'s zero value and `false` on timeout)." },
+    { B_MPOLL, "mpoll<T>() -> T, bool", "Takes one `T` from the caller's own mailbox if there is one, else returns `T`'s zero value and `false`." },
     { B_DEFAULT, "default<T>() -> T", "Returns the value a fixed-size `T` has before anything is written to it, declared field defaults applied." },
     { B_COPY, "copy(x: T) -> T", "Returns a fresh copy of the stored value or reference `x` names." },
     { B_MOVE_FROM, "move_from(dst: T[:], src: T[:])", "Copies fixed-size elements from `src` into equal-length slice `dst` with overlap-safe ordering." },
