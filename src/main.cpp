@@ -30,6 +30,8 @@
 #include "bce.h"
 #include "par.h"
 #include "audit.h"
+#include "purity.h"
+#include "propgen.h"
 #include "z3prove.h"
 #include "codegen.h"
 #include "codegen_types.h"
@@ -1022,6 +1024,12 @@ Options:
                         time (default 60; 0 for no limit) with an error at the directive.
   --comptime-strict     Make it an error for a `#run` to read a file that no
                         `#import_file` above it declares (a warning without).
+  --contracts-prop      Run the file's contracts as property tests: generate arguments,
+                        keep those `requires` accepts, check `ensures` and `invariant`
+                        (-O0, no Z3). Follows `goose test`: --seed N, --repeat N,
+                        --replay SEED, --filter ID, --prop-cases N per attempt.
+  --comptime-pure       Let a `#run` call only `pure fn`s and the compiler's hooks
+                        (comptime.emit, decls, fail): no file, no clock.
   --roundtrip           Check that the dump parses and dumps back to itself.
   --multi-test file...  Compile each file as a run of its own would, ending what
                         each printed with a line on stdout and on stderr:
@@ -1489,6 +1497,9 @@ int Main(int argc, char **argv) {
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime;
     double comptimelimit = 60;
     auto comptimestrict = false;
+    auto comptimepure = false;
+    auto contractsprop = false;
+    PropOptions propopts;
     auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false, audit = false;
     auto nocgen = false;
     auto roundtrip = false, multitest = false;
@@ -1531,6 +1542,13 @@ int Main(int argc, char **argv) {
                 return 1;
             }
         }
+        else if (arg == "--comptime-pure") comptimepure = true;
+        else if (arg == "--contracts-prop") contractsprop = true;
+        else if (arg == "--seed" && i + 1 < argc) propopts.seed = strtoull(argv[++i], nullptr, 10);
+        else if (arg == "--replay" && i + 1 < argc) { propopts.seed = strtoull(argv[++i], nullptr, 10); propopts.replay = true; }
+        else if (arg == "--repeat" && i + 1 < argc) propopts.repeat = atoi(argv[++i]);
+        else if (arg == "--prop-cases" && i + 1 < argc) propopts.cases = atoi(argv[++i]);
+        else if (arg == "--filter" && i + 1 < argc) propopts.filters.push_back(argv[++i]);
         else if (arg == "--specs") specs = true;
         else if (arg == "--audit") audit = true;
         else if (arg == "--stacks") stacks = true;
@@ -1764,13 +1782,36 @@ int Main(int argc, char **argv) {
         ComptimeEnv ctenv { stdlibdirs, exe, dumpcomptime, &ctstats, &ast };
         ctenv.limit = comptimelimit;
         ctenv.strict = comptimestrict;
+        ctenv.pureonly = comptimepure;
         ast.comptime = [&](Ast::ComptimeRequest &rq, string &name) {
             return RunComptime(rq, name, ctenv);
         };
-        ParseProgram(ast, filename, stdlibdirs, DirOf(exe));
+        SourceProvider propsrc;
+        string proptext;
+        if (contractsprop) {
+            // The file's text with the harness after it, as the file itself (propgen.h).
+            if (optlevel < 0) optlevel = 0;
+            nobce = noz3 = true;
+            string text;
+            if (!LoadFile(filename, text)) throw CompileError { cat("cannot read ", filename) };
+            Ast tmp;
+            tmp.sink = [](const Diagnostic &) {};
+            ParseProgram(tmp, filename, stdlibdirs, DirOf(exe));
+            if (tmp.errors.empty()) {
+                PropHarness h(tmp, filename, propopts);
+                if (auto at = text.find("fn main("); at != string::npos) text.replace(at, 8, "fn __user_main(");
+                proptext = text + h.text;
+                auto abs = AbsolutePath(filename);
+                propsrc = [&proptext, abs](const string &p) -> const string * {
+                    return AbsolutePath(p) == abs ? &proptext : nullptr;
+                };
+                ast.propmode = true;
+            }
+        }
+        ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
         if (stats && ctstats.runs + ctstats.hits)
-            fprintf(msgs, "comptime: %d run(s), %d cache hit(s), %.1f ms\n", ctstats.runs, ctstats.hits,
-                    ctstats.ms);
+            fprintf(msgs, "comptime: %d run(s), %d cache hit(s), %.1f ms, %d with a pure generator\n",
+                    ctstats.runs, ctstats.hits, ctstats.ms, ctstats.pure);
         // The parser reported what it recovered from as it went; nothing
         // further is asked of a program with a syntax error.
         if (!ast.errors.empty()) return 1;
@@ -1822,11 +1863,20 @@ int Main(int argc, char **argv) {
         // before the optimizer inlines the functions whose parameters' roots tell their arrays apart.
         ParCheck(ast).Run();
         if (!ast.errors.empty()) return 1;
+        // Before the optimizer, on the bodies as written; the Z3 tier asks it about calls.
+        Purity purity(ast);
+        auto puritystart = chrono::steady_clock::now();
+        purity.Run();
+        if (stats) fprintf(msgs, "purity: %d of %d function body(ies) pure, %d declared, %.1f ms\n",
+                           purity.npure, purity.nbodies, purity.ndeclared,
+                           chrono::duration<double, milli>(chrono::steady_clock::now() - puritystart).count());
+        if (!ast.errors.empty()) return 1;
 #ifdef GOOSE_Z3
         // The clauses are read as written, before the optimizer rewrites the bodies (z3prove.h).
         unique_ptr<ContractProver> prover;
         if (!noz3 && ContractProver::AnyClauses(ast)) {
             prover = make_unique<ContractProver>(ast, 2000000, contractsreport, msgs);
+            prover->pure = &purity;
             prover->Snapshot();
         }
 #endif
@@ -1868,6 +1918,7 @@ int Main(int argc, char **argv) {
             if (!prover) prover = make_unique<ContractProver>(ast, 2000000, contractsreport, msgs);
             prover->bce = &bce;
             prover->allbounds = z3bounds;
+            prover->pure = &purity;
             if (contractsmutate) prover->Mutate();   // before Run: Run drops proved checks
             prover->Run();
             if (stats && prover->total)

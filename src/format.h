@@ -83,7 +83,7 @@ inline bool OperandEnd(const Item &t) {
         case T_IDENT: case T_INTLIT: case T_FLTLIT: case T_STRLIT:
         case T_TRUE: case T_FALSE: case T_NULLLIT: case T_SELF:
         case T_RPAREN: case T_RBRACKET: case T_RCURLY:
-        case T_INC: case T_DEC:
+        case T_INC: case T_DEC: case T_QUESTION:
             return true;
         default:
             return IsPrimTypeToken(t.tok) || (t.roles & (R_ANGLE_CLOSE | R_TYPE_POSTFIX));

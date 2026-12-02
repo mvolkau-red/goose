@@ -1590,6 +1590,10 @@ struct SFunction {
     // Declared with `checkfree`, or nested in such a function: a bounds
     // check left in any copy of the body is an error (bce.h).
     bool checkfree = false;
+    // Declared with `pure`: purity.h rejects the program if the body writes outside its own
+    // locals, reads a mutable global, does I/O or calls what is not pure. On an extern fn it is
+    // the declaration's word (a C function with no effect and no reference parameter).
+    bool ispure = false;
     // Declared with `trusted`: where an obligation begins or ends without a
     // check (docs/design/ownership.md). Its `own` parameters need no
     // consumer, a plain value meets an `own` destination in it, and it may
@@ -2703,6 +2707,8 @@ struct Ast {
     // Set by the language server: the checker gives each generic function
     // nothing instantiated an exemplar check (TypeCheck::CheckExemplars).
     bool exemplars = false;
+    // --contracts-prop (propgen.h): a failed contract check calls __contract_fail, not abort.
+    bool propmode = false;
 
     // Every `import` as a file wrote it, with the file it resolved to: what
     // a go to definition on the import line opens.

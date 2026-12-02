@@ -174,10 +174,7 @@ struct ParCheck {
         entered.insert(fn);
         string r;
         if (fn->sf->isextern) {
-            auto &path = ast.sources[fn->sf->line.fileidx].first;
-            auto math = ast.StdlibFile(fn->sf->line.fileidx) && path.size() >= 9 &&
-                        path.compare(path.size() - 9, 9, "math.goose") == 0;
-            if (!math) r = cat("it calls the C function ", fn->sf->name, ", which may have effects");
+            if (!fn->sf->ispure) r = cat("it calls the C function ", fn->sf->name, ", which is not declared pure");
         } else if (fn->body) {
             function<void(Node *)> walk = [&](Node *n) {
                 if (!n || !r.empty()) return;

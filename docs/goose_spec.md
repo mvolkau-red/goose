@@ -2209,6 +2209,9 @@ The operators follow C and Rust:
 
 * `++`/`--` as statements on integer lvalues, with no expression form.
 
+* `e?` and `a ?? d`: the failure of a call's last `bool` result, as an early
+  return or as a default (§6.7).
+
 Precedence follows Rust (Appendix D). Bitwise operators bind tighter than
 comparisons, so `x & mask != 0` means `(x & mask) != 0`. Shifts bind tighter
 than `&`. Range expressions `a..b` appear only in slicing brackets, `for`
@@ -2837,6 +2840,40 @@ workers still running when `main` returns. The process or the worker's end
 reclaims what the body would have released.
 
 ---
+
+### 6.7 `?` and `??`: the failure of a call that returns a value and a bool
+
+By convention the error is the last of a function's several results (§7.9),
+and a bool says whether the value is good: `parse_int(s) -> i64, bool`.
+Two operators on such a call remove the boilerplate:
+
+```goose
+fn sum_pair(a: u8[:], b: u8[:]) -> i64, bool {
+    let x = parse_int(a)?;       // or: return 0, false
+    let y = parse_int(b)?;
+    return x + y, true;
+}
+
+let n = parse_int(text) ?? 10;   // 10 where the text is not a number
+```
+
+* `e?` is the call's first result where its last is `true`. Where it is
+  `false`, the enclosing function returns its failure: `default<R>()` for
+  each result before the last (an empty array for a growable or slice
+  result), and for the last, `false` for a `bool` or `null` for an optional.
+  The function must therefore declare results whose last is a `bool` or an
+  optional, or `?` is an error. A function with `ensures` checks them on that
+  return too. `e` has exactly two results, a value and the bool; for a call with
+  more values, or none, write `let a, b, ok = f(); guard ok else { return ...; }`.
+* `a ?? d` is the same first result, or `d` where the bool is `false`. `d` is
+  evaluated only then. `??` binds looser than `||`, and `a ?? b ?? c` is
+  `(a ?? b) ?? c`.
+* Both are written out by the parser as `{ let __try1v, __try1ok = e; ... }` and
+  nothing after it knows them: the types, the specializations and the code are
+  those of that block, and a `return` it makes is an ordinary `return` of the
+  function it is written in (from inside a function value's block, of the
+  block). The optional form (`opt?` on a `T?`) and a `Result`-like ADT are not
+  covered: narrowing (§3.8) and `match` (§8.1) already do their jobs.
 
 ## 7. Functions
 
@@ -3984,6 +4021,68 @@ stop calling. It changes nothing about what the program computes.
   immediately.
 * `deprecated` is a keyword only in that position, so it stays usable as a
   name. It applies to nested functions and to `extern fn` the same way.
+
+### 7.16 `pure fn`: no effects
+
+```goose
+pure fn dist2(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    (ax - bx) * (ax - bx) + (ay - by) * (ay - by)
+}
+pure extern fn sqrt(x: f64) -> f64 = "gs_sqrt";
+```
+
+`pure` asks the compiler to reject the program unless the function's result
+depends on its arguments alone and running it changes nothing a caller can
+see. The compiler checks, in each specialization and before optimization, the
+smallest set of rules that makes this sound:
+
+* **Stores** only to variables the function declares itself, a by-value
+  parameter included. A store to a global, to a variable of an enclosing
+  function, or through a reference or slice (a `&` parameter, a `for &x`
+  binding, a `.=` alias) is an effect. Growing and shrinking its own arrays is
+  a store to them. A contract check (§ contracts) is not part of what the
+  function does.
+* **Reads** no `var` global. A mutable global is an input the arguments do not
+  name; a `let` or `const` global is fine.
+* **Calls** only what is pure: a `pure fn`, a function the compiler finds pure
+  (below), and an `extern fn` declared `pure`. Of the builtins, `print`,
+  `exit`, `hardware_threads`, the thread builtins and the queues are not; the
+  rest are (`assert` and `abort` end the program, which is not a value).
+  Through a function value or a case function's dispatch, every target counts.
+* A `pure extern fn` is the declaration's word, as every `extern fn` is (§7.10)
+  for what C does: it must have no effect and no reference parameter, and a
+  reference parameter is an error.
+
+The error names the first impure operation and the calls down to it:
+`pure fn outer is not pure: calls middle (f.goose:9), which calls bump
+(f.goose:7), which writes the global total (f.goose:6)`.
+
+**Inference.** A function not declared `pure` gets the same verdict: each
+body is scanned once and impurity spreads to its callers until nothing
+changes, so recursion needs no special case. `--stats` prints how many
+function bodies are pure and how many were declared so. A function that was
+not declared `pure` is called by a `pure fn` all the same when it is
+inferred pure, so the standard library need not be annotated; the math
+functions, `abs`, bit counts, rotations, byte swaps, loads and `find_byte` are.
+
+**What it is used for.**
+* A call in a contract clause must be pure (an error otherwise): a clause is an
+  assumption about the program, and running it, proving it or turning it
+  off must not change the program. The Z3 tier takes a call of a pure
+  function for an uninterpreted function of its arguments, the same value
+  for the same arguments, and forgets no global and no length across it.
+* A `#run` whose generator is pure reads no file, so its cache key is complete
+  and no file permission applies to it. `--comptime-pure` makes that a rule:
+  a `#run` may then call only pure functions and the compiler's hooks
+  (`comptime.emit`, `decls` and `fail`).
+* A `par for` body may call a `pure extern fn`, as it may the math functions.
+
+`pure` is a keyword only before `fn`, `recursive`, `simd`, `extern`, `inline`,
+`checkfree` or `trusted`, directly in front of the declaration's other
+qualifiers. A nested function that writes a variable of the function it is in
+is not pure, and so makes that function not pure. Not covered: a `par for`
+inside a pure function (its chunk function stores to the enclosing one's
+arrays), and effects that only the C compiler sees.
 
 ## 8. ADTs in use
 
@@ -5747,7 +5846,8 @@ binary      := (precedence climbing; tightest → loosest)
              | "as" "!"? type )*
    unary    := ("-" | "!" | "~" | "&") unary
    levels   := * / %  →  + -  →  << >>  →  &  →  ^  →  |
-             →  < <= > >=  →  == != .== .!=  →  &&  →  ||
+             →  < <= > >=  →  == != .== .!=  →  &&  →  ||  →  ??
+   postfixe also: ... | "?"      // `e?` (§6.7)
 primary     := literal | qname | "null" | "self" | "(" expr ")"
              | arraylit | structlit | genericcall | qname tyargs "." ident
 genericcall := qname tyargs "(" args ")" trailingblock?

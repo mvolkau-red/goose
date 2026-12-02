@@ -167,7 +167,7 @@ struct Parser {
             case T_DEFER: case T_RETURN: case T_BREAK: case T_CONTINUE:
                 return !declaration;
             default:
-                return AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted();
+                return AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtPure();
         }
     }
 
@@ -331,7 +331,7 @@ struct Parser {
                     const vector<string_view> &texts, const char *what) {
         for (size_t i = 0; i < clauses.size(); i++) {
             auto q = clauses[i];
-            auto a = New<Call>(q->line, New<Ident>(q->line, "abort", curns));
+            auto a = New<Call>(q->line, New<Ident>(q->line, ast.propmode ? "__contract_fail" : "abort", curns));
             a->args.push_back(New<StrLit>(q->line, cat(what, " failed: ", texts[i])));
             auto fail = New<Block>(q->line);
             fail->stmts.push_back(a);
@@ -375,6 +375,73 @@ struct Parser {
         return Finish(r);
     }
 
+    // `e?`: e is a call that gives a value and a bool, which says whether the value is good.
+    // Where it is not, the enclosing function returns its failure: zeros for its results,
+    // `false` (or `null`, for an optional) for the last. Parser sugar, so the checker and the
+    // code generator see ordinary multiple results (docs/design/contracts_smt_comptime.md 3):
+    //     { let __try1v, __try1ok = e; if !__try1ok { return zeros..., false; } __try1v }
+    int ntries = 0;
+    Node *FailureReturn(Line line) {
+        auto need = "`?` needs a function that returns a bool as its last result, or an optional: that is its failure";
+        if (!curfn || curfn->rets.empty()) Error(need);
+        auto r = New<Return>(line);
+        for (size_t i = 0; i < curfn->rets.size(); i++) {
+            auto t = curfn->rets[i];
+            Node *v;
+            if (i + 1 == curfn->rets.size()) {
+                if (t->kind == TY_BOOL) v = New<BoolLit>(line, false);
+                else if (t->kind == TY_REF && t->ref->optional) v = New<NullLit>(line);
+                else { Error(need); return nullptr; }
+            } else if ((t->kind == TY_ARRAY && t->arr->akind != A_FIXED) || t->kind == TY_SLICE) {
+                v = New<ArrayLit>(line);
+            } else {
+                auto c = New<Call>(line, New<Ident>(line, "default", curns));
+                c->tyargs.push_back(t);
+                v = c;
+            }
+            r->vals.push_back(v);
+        }
+        if (!curfn->ensures_.empty()) return EnsureReturn(r, line);
+        return Finish(r);
+    }
+
+    // The block and the declaration `let v, ok = e;` that both sugars start from.
+    Block *TryBlock(Node *e, Line line, string_view &v, string_view &ok) {
+        auto n = ++ntries;
+        v = ast.Intern(cat("__try", n, "v"));
+        ok = ast.Intern(cat("__try", n, "ok"));
+        auto b = New<Block>(line);
+        auto d = New<VarDecl>(line, false);
+        d->names.push_back(v);
+        d->names.push_back(ok);
+        d->inits.push_back(e);
+        b->stmts.push_back(Finish(d));
+        return b;
+    }
+
+    Node *TryOp(Node *e, Line line) {
+        string_view v, ok;
+        auto b = TryBlock(e, line, v, ok);
+        auto fail = New<Block>(line);
+        fail->stmts.push_back(FailureReturn(line));
+        b->stmts.push_back(Finish(New<IfExpr>(line, New<Unary>(line, T_NOT, New<Ident>(line, ok, curns)),
+                                              fail, nullptr)));
+        b->tail = New<Ident>(line, v, curns);
+        return Finish(b);
+    }
+
+    // `a ?? d`: a's value where it is good, else d (evaluated only then).
+    Node *CoalesceOp(Node *e, Node *dflt, Line line) {
+        string_view v, ok;
+        auto b = TryBlock(e, line, v, ok);
+        auto good = New<Block>(line);
+        good->tail = New<Ident>(line, v, curns);
+        auto bad = New<Block>(line);
+        bad->tail = dflt;
+        b->tail = Finish(New<IfExpr>(line, New<Ident>(line, ok, curns), good, bad));
+        return Finish(b);
+    }
+
     // A loop's body after its `invariant P` clauses (docs/design/contracts_smt_comptime.md,
     // C4): each invariant is checked at the start of every iteration, a check the prover
     // drops where it proves the invariant holds on entry and is kept by the body.
@@ -405,6 +472,14 @@ struct Parser {
                next == T_EXTERN || next == T_IDENT;
     }
 
+    // `pure` likewise (docs/design/contracts_smt_comptime.md 3), among a declaration's modifiers.
+    bool AtPure() {
+        if (lex.tok != T_IDENT || lex.attr != "pure") return false;
+        auto next = lex.PeekTok();
+        return next == T_FN || next == T_RECURSIVE || next == T_SIMD || next == T_IDENT ||
+               next == T_EXTERN;
+    }
+
     // The tokens after `deprecated` (and its optional message) are a function
     // declaration. The lexer copy lives here, not in AtDeprecated: that one
     // runs at every statement, and a copy in its frame overflows the native
@@ -421,7 +496,7 @@ struct Parser {
             copy.tok == T_SIMD || copy.tok == T_EXTERN || copy.tok == T_EXPORT)
             return true;
         return copy.tok == T_IDENT && (copy.attr == "inline" || copy.attr == "checkfree" ||
-                                       copy.attr == "trusted");
+                                       copy.attr == "trusted" || copy.attr == "pure");
     }
 
     // `deprecated` likewise, first among a declaration's modifiers, with an
@@ -634,7 +709,7 @@ struct Parser {
             ParseStructDecl(false, true);
             return;
         }
-        if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted()) goto fndecl;
+        if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtPure()) goto fndecl;
         switch (lex.tok) {
             case T_STRUCT: ParseStructDecl(); return;
             case T_ENUM:   ParseEnumDecl();   return;
@@ -1169,7 +1244,14 @@ struct Parser {
             sf->trusted = true;
             lex.Next();
         };
+        auto pure = [&]() {
+            if (!AtPure()) return;
+            if (sf->ispure) Error("pure repeated in a function declaration");
+            sf->ispure = true;
+            lex.Next();
+        };
         trusted();
+        pure();
         if (lex.tok == T_EXPORT) {
             if (sf->isextern) Error("export fn cannot be extern");
             sf->isexport = true;
@@ -1197,6 +1279,7 @@ struct Parser {
             }
         }
         trusted();
+        pure();
         if (!checkfree && AtCheckfree()) {
             checkfree = true;
             lex.Next();
@@ -1298,6 +1381,11 @@ struct Parser {
                 if (!sf->ensures_.empty() && sf->rets.size() > 1)
                     Error("ensures on a function with several results is not supported yet");
             }
+            if (sf->isextern && sf->ispure)
+                for (auto &p : sf->params)
+                    if (p.type && p.type->kind == TY_REF)
+                        Error(cat("a pure extern fn takes no reference parameter: ", p.name,
+                                  " could be written by C"));
             if (sf->isextern) {
                 // The symbol where a body would go: `fn delay(ms: u32) = "SDL_Delay";`.
                 if (IsNext(T_ASSIGN)) {
@@ -1522,6 +1610,9 @@ struct Parser {
                     }
                     continue;
                 }
+                case T_QQ:
+                    // `??` is the error sugar's token (6.7); after a type it is a second `?`.
+                    Error("type is already optional");
                 case T_DOTDOT: {
                     Role(R_TYPE_POSTFIX);
                     lex.Next();
@@ -2021,16 +2112,17 @@ struct Parser {
     // C), so `x & mask != 0` tests the masked bits (Appendix D).
     int BinPrec(TType t) {
         switch (t) {
-            case T_MUL: case T_DIV: case T_MOD:                return 10;
-            case T_PLUS: case T_MINUS:                         return 9;
-            case T_SHL: case T_SHR:                            return 8;
-            case T_BITAND:                                     return 7;
-            case T_XOR:                                        return 6;
-            case T_BITOR:                                      return 5;
-            case T_LT: case T_GT: case T_LTEQ: case T_GTEQ:    return 4;
-            case T_EQ: case T_NEQ: case T_DOTEQ: case T_DOTNEQ: return 3;
-            case T_ANDAND:                                     return 2;
-            case T_OROR:                                       return 1;
+            case T_MUL: case T_DIV: case T_MOD:                return 11;
+            case T_PLUS: case T_MINUS:                         return 10;
+            case T_SHL: case T_SHR:                            return 9;
+            case T_BITAND:                                     return 8;
+            case T_XOR:                                        return 7;
+            case T_BITOR:                                      return 6;
+            case T_LT: case T_GT: case T_LTEQ: case T_GTEQ:    return 5;
+            case T_EQ: case T_NEQ: case T_DOTEQ: case T_DOTNEQ: return 4;
+            case T_ANDAND:                                     return 3;
+            case T_OROR:                                       return 2;
+            case T_QQ:                                         return 1;
             default:                                           return 0;
         }
     }
@@ -2061,7 +2153,7 @@ struct Parser {
                 auto sub = Sub(no_struct_lit);
                 r = ParseBinary(prec + 1);  // All binary operators left-associate.
             }
-            l = Finish(New<Binary>(line, op, l, r));
+            l = op == T_QQ ? CoalesceOp(l, r, line) : Finish(New<Binary>(line, op, l, r));
         }
     }
 
@@ -2145,6 +2237,10 @@ struct Parser {
                     }
                     continue;
                 }
+                case T_QUESTION:
+                    lex.Next();
+                    e = TryOp(e, line);
+                    continue;
                 case T_AS: {
                     lex.Next();
                     if (lex.tok == T_NOT) Role(R_GLUE_LEFT);
@@ -2671,7 +2767,7 @@ struct Parser {
     // One statement of b, or its tail; returns false once the block has
     // ended (its `}` consumed, by a guard's rest of the block included).
     bool ParseStatement(Block *b) {
-        if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted()) goto nestedfndecl;
+        if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtPure()) goto nestedfndecl;
         switch (lex.tok) {
             case T_HASH:
                 if (!AtHashInsert()) break;   // `#run f(x)...` is an expression.

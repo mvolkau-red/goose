@@ -62,6 +62,15 @@ is measured with `bench/compile_cost.py`.
 **More from the prover**
 - Modular calls: the callee's `requires` checked and `ensures` assumed at a call, only its
   effects forgotten; `old(e)`; overflow freedom as a proof goal; statement-deletion mutants.
+- Checked `pure fn` (`src/purity.h`): no global/ref writes, no extern/I/O; pure calls stay
+  uninterpreted functions in Z3 instead of forgetting state, and `--comptime-pure` restricts `#run`
+  generators to `pure fn`s plus compiler hooks.
+- `--contracts-prop`: seeded property tests generated from `requires`/`ensures`/`invariant` clauses
+  (`src/propgen.h`, no Z3; measured against Z3 on 55 mutants in `bench/contracts_prop_vs_z3.py`:
+  14 Z3 kills vs 14 prop kills + 11 aborts, 6 Z3-only on loop invariants, 6 prop-only on array
+  contents).
+- `?` and `??` sugar for `(T, bool)` fallible returns (`e?` returns `(default, false)` on failure;
+  `e ?? fallback` supplies a default).
 
 **From Roc's playbook**
 - `hash_fields<T>`: a key type's hash derived over its fields; `json::read<T>`/`write<T>` derived
@@ -88,11 +97,6 @@ is measured with `bench/compile_cost.py`.
   upstream changed since the last check).
 - Concurrency fixes: atomic `#run` cache publish with torn-entry rejection, git package update by
   swapping in a fresh checkout, documented queue-addressee pitfall.
-
-## In progress (branches merged into `fork` when their suites pass)
-
-- **`pure`:** checked `pure fn`, property tests generated from contracts (measured against Z3 on
-  the same mutants), `?` and `??`.
 
 ## Next
 

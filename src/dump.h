@@ -722,6 +722,7 @@ inline void FnDecl::Dump(string &s, int ind) const {
         if (sf->dylib.empty()) s += "extern ";
     }
     if (sf->trusted) s += "trusted ";
+    if (sf->ispure) s += "pure ";
     // A nested function takes its enclosing function's checkfree.
     if (sf->checkfree && !(sf->isnested && sf->outer && sf->outer->checkfree))
         s += "checkfree ";

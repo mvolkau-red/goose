@@ -7,7 +7,7 @@
 #pragma once
 
 struct ComptimeStats {
-    int runs = 0, hits = 0;
+    int runs = 0, hits = 0, pure = 0;   // pure: runs and hits whose generator is a pure fn (purity.h)
     double ms = 0;
 };
 
@@ -20,6 +20,9 @@ struct ComptimeEnv {
     double limit = 60;           // CPU seconds a run may use; 0 for no limit.
     bool cacheonly = false;      // The editor's: use a result that is kept, run nothing.
     bool strict = false;         // --comptime-strict: a read of a file no #import_file declares is an error.
+    // --comptime-pure: a generator may call only pure functions and the compiler's hooks
+    // (comptime.emit, decls, fail). It reads no file and the clock, so the cache key is complete.
+    bool pureonly = false;
 };
 
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
@@ -102,7 +105,7 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out) {
             for (auto [on, name] : { pair { sf->isextern, "extern" }, { sf->checkfree, "checkfree" },
                                      { sf->isinline, "inline" }, { sf->isrec, "recursive" },
                                      { sf->issimd, "simd" }, { sf->isthread, "thread" },
-                                     { !sf->generics.empty(), "generic" } }) {
+                                     { !sf->generics.empty(), "generic" }, { sf->ispure, "pure" } }) {
                 if (on) { Append(flags, flags.empty() ? "" : " ", name); bits |= bit; }
                 bit <<= 1;
             }
@@ -217,7 +220,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     auto entry = cat(GooseHome(), "/comptime/", key, ".txt");
 
     string text;
-    auto cached = false;
+    auto cached = false, cachedpure = false;
     vector<string> reads;   // The files the program opened, from the entry or the run.
     // An entry: its dependencies, one `hash path` line each, the text's `@size`, `---`, the text.
     // An entry whose text is not `@size` bytes long is a torn one, a miss.
@@ -235,6 +238,8 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             // `@decls <hash>`: the program read the declarations table.
             if (line.compare(0, 7, "@decls ") == 0)
                 ok = line.substr(7) == ComptimeHashHex(ComptimeDecls(*env.outer));
+            else if (line == "@pure")
+                cachedpure = true;
             else if (line.compare(0, 7, "@value ") == 0)
                 rq.type = line.substr(7);   // A value's type, as the program that made it spells it.
             else if (line.compare(0, 6, "@size ") == 0)
@@ -244,16 +249,41 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                 if (ok) reads.push_back(line.substr(17));
             }
         }
-        if (ok && sized && saved.size() - pos == size) {
+        // Under --comptime-pure an entry that is not of a pure run is run again, to be refused.
+        if (ok && sized && saved.size() - pos == size && (cachedpure || !env.pureonly)) {
             text = saved.substr(pos);
             cached = true;
         }
     }
+    auto pureprog = cachedpure;
+    string impurewhy;
     if (!cached && env.cacheonly) return "";   // Not run yet: no declarations from it, no error.
     if (!cached) {
         ResolveTypeNames(sub);
         if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
         if (!sub.errors.empty()) fail("the program this #run runs has errors");
+        // Pure when everything main calls is: the generator can read no file, so the files
+        // in the entry are none and the key is complete.
+        Purity pu(sub);
+        pu.comptimeok = true;
+        pu.Run();
+        if (!sub.errors.empty()) fail("the program this #run runs has errors");
+        pureprog = true;
+        for (auto sp : sub.fnspecs) {
+            if (!sp->body || sp->sf->qname != "main") continue;
+            function<void(Node *)> walk = [&](Node *n) {
+                if (!n) return;
+                if (auto c = Is<Call>(n); c && c->builtin < 0 && c->spec && !pu.IsPure(c->spec) && pureprog) {
+                    pureprog = false;
+                    impurewhy = cat(c->spec->sf->name, " ", pu.Describe(c->spec));
+                }
+                RunChildren(n, walk);
+            };
+            walk(sp->body);
+        }
+        if (env.pureonly && !pureprog)
+            fail(cat("--comptime-pure: the #run's generator is not pure: ", impurewhy,
+                     "\n  declare it `pure fn`, or leave the flag off"));
         if (rq.value) {
             if (!sub.baketype) fail("the #run gave no value");
             rq.type.clear();
@@ -357,6 +387,8 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             if (run.failure.empty()) fail(cat("the #run's program ended with exit code ", code));
             fail(cat("the #run's program aborted: ", run.failure));
         }
+        if (pureprog && !run.reads.empty())
+            fail(cat("a pure generator opened ", run.reads[0], ": an extern declared pure reads files"));
         text = std::move(run.out);
         string saved = "goose-comptime 2\n";
         std::sort(run.reads.begin(), run.reads.end());
@@ -381,6 +413,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     if (rq.value) {
         if (env.stats) {
             (cached ? env.stats->hits : env.stats->runs)++;
+            env.stats->pure += pureprog;
             env.stats->ms += chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
         }
         return text;
@@ -409,6 +442,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     }
     if (env.stats) {
         (cached ? env.stats->hits : env.stats->runs)++;
+        env.stats->pure += pureprog;
         env.stats->ms += chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
     }
     return text;

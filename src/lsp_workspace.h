@@ -321,6 +321,8 @@ struct Workspace {
                 if (!ast.errors.empty()) return 0;
                 ParCheck(ast).Run();
                 if (!ast.errors.empty()) return 0;
+                Purity(ast).Run();
+                if (!ast.errors.empty()) return 0;
                 // At the level a run or build defaults to (DEFAULTOPTLEVEL),
                 // so that the checkfree verdicts here are theirs.
                 Optimizer opt(ast, DEFAULTOPTLEVEL);

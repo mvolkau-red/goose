@@ -52,6 +52,7 @@ const DECL_RECURSIVE = 8;
 const DECL_SIMD = 16;
 const DECL_THREAD = 32;
 const DECL_GENERIC = 64;
+const DECL_PURE = 128;
 
 extern fn decl_image(which: i64, out: u8[>..]&) = "gs_ct_table";
 

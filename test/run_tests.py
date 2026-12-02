@@ -2858,6 +2858,26 @@ def main():
             r.fail("#import_file", str(e))
     r.show_task(comptime_inputs)
 
+    def comptime_pure():
+        from comptime_pure import check_comptime_pure
+        try:
+            check_comptime_pure(exe, gendir)
+            r.ok("--comptime-pure: a #run whose generator is a pure fn reads nothing and is counted in "
+                 "--stats, one that reads a file is refused with the flag and runs without it")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("--comptime-pure", str(e))
+    r.show_task(comptime_pure)
+
+    def contracts_prop():
+        from contracts_prop import check_contracts_prop
+        try:
+            check_contracts_prop(exe, gendir)
+            r.ok("--contracts-prop: contracts as seeded property tests (a counterexample and the seed "
+                 "that replays it, the same run for the same seed, skipped functions listed)")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("--contracts-prop", str(e))
+    r.show_task(contracts_prop)
+
     def emit_order():
         from emit_order import check_emit_order
         try:

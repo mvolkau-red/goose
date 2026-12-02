@@ -24,9 +24,11 @@ line says where it showed up. Ordered by area; within an area, the most limiting
    generates in order to pick one.
 7. Partly fixed: `#import_file "x" as name;` declares a `#run`'s file inputs, whose content is in
    the key, and a read of a file nobody declared is a warning (an error under
-   `--comptime-strict`). What is left: the environment variables, the clock, directory
-   listings and C called through `extern` are not tracked, and native code is not sandboxed;
-   the capability design is in research_linear_capability_types.md.
+   `--comptime-strict`); `--comptime-pure` lets a `#run` call only `pure fn`s and the compiler's
+   hooks (no file, no clock), kept with `@pure` in its cache entry. What is left: the environment
+   variables, the clock, directory listings and C called through `extern` are not tracked for
+   non-pure runs, and native code is not sandboxed; the capability design is in
+   research_linear_capability_types.md.
 8. **The limit misses recursion.** The CPU limit counts loop ticks only, so infinite recursion
    without a loop ends at the stack limit.
 9. **Globals initialize in an odd order.** Globals in emitted text initialize after the
@@ -67,9 +69,12 @@ line says where it showed up. Ordered by area; within an area, the most limiting
 9. **No `--contracts=prove|off` modes.** `checkfree` does not interact with contracts.
    `--audit` lists the extern and trusted functions a program reaches, by file; it does not
    list what a trusted function assumes (Vx).
-10. **No verdict cache.** Z3 verdicts are not cached by a hash of the verification condition, so
+10. **Pure calls only are modeled.** A call of a `pure fn` (or one inferred pure, purity.h) is an
+    uninterpreted function of its arguments, and forgets nothing; any other call without a modular
+    contract still forgets every global and length.
+11. **No verdict cache.** Z3 verdicts are not cached by a hash of the verification condition, so
     every build re-proves.
-11. **Some flags lack docs.** `--contracts-test` annotations exist, but `--z3-bounds` and the
+12. **Some flags lack docs.** `--contracts-test` annotations exist, but `--z3-bounds` and the
     mutants flags are not in the spec, only in command_line.md.
 
 ## Ownership and sealed fields
@@ -116,17 +121,7 @@ line says where it showed up. Ordered by area; within an area, the most limiting
    so it was dropped.
 8. **Local functions that stay calls** pass every capture as a non-restrict pointer
    (research_roc.md): read-only captures by value and shared copies of identical blocks are
-   not done.
-9. **Queues are one per type per process:** two clients doing `qput(Req)` then `qget<Reply>()`
-   can receive each other's replies, and no worker can be addressed or woken from a socket wait.
-   Worker-addressed queues are being designed (research_net_tina.md), with a TLA+ model first.
-10. **Two races found by reading the code** (research_tla_for_goose.md), being fixed: the comptime
-    cache writes an entry in place (a torn entry can pass as a hit), and a package fetch without
-    `--update` reads a directory another process may be updating.
-11. In progress on branches: checked `pure fn`, property tests generated from contracts, `?` and
-    `??` (`pure`); derived `hash`, `--audit`, declared `#run` file inputs, derived json
-    (`rocwins`); the DUST format with typed decoding (`dust`); the `tcp` package and the E1
-    network experiment (`net`).
+   not done. (`?`, `??` and a checked `pure fn` are built: goose_spec.md 6.7 and 7.16.)
 
 ## The TLA+ checker (kept in a private repo)
 

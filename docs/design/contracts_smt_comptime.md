@@ -131,6 +131,42 @@ need:
 - Mutants are made on the clone the prover already walks, so no source is rewritten; with
   comptime (section 2) a metaprogram can supply domain mutants (the tla faults) the same way.
 
+### 1.7 Contracts as property tests
+
+`--contracts-prop` runs the contracts of a file as property tests, a second tool beside Z3
+that needs no solver: for each function with `requires`, `ensures` or loop `invariant`
+clauses it generates arguments, keeps those the `requires` accepts, runs the body, and lets
+the lowered `ensures` and `invariant` checks judge the result. A failed check reports the
+arguments (as Z3 reports a model) and the seed that replays it. Roc plans built-in property
+tests for 2027 and leaves proving out ([research_roc_0_1.md](research_roc_0_1.md)); this is
+the same idea fed by our clauses.
+
+- **How.** The compiler makes a harness out of the file's own text (src/propgen.h): the
+  file, its `main` renamed, then one `fn prop_<name>(seed)` per function and a `main` that
+  runs them. In this mode the parser lowers a failed contract check to `__contract_fail(msg)`,
+  which records the message and lets the body go on, so one run reports the clause and the
+  arguments (printed from a case string built before the call). It runs at -O0, with BCE
+  and Z3 off, so nothing is assumed from a clause that does not hold.
+- **Generated.** Integers of every width (edge values 0, 1, -1, min, max and their
+  neighbours a quarter of the time, small values around zero another third, any bits the rest),
+  bools, floats, and growable or fixed-size arrays of them (0 to 7 elements), by value or
+  `&`. Skipped, and listed: generics, functions in a namespace, struct, enum, optional and
+  `own` parameters, slices, `T[]` and limited arrays.
+- **Names and options** follow `goose test` of upstream PR 455, so that the fork merges
+  cleanly when it lands: a case is `file.goose::prop_<function>`; `--seed N` (default 1),
+  `--repeat N` (attempts, each seeded one higher), `--replay SEED`, `--filter ID`, and a failure
+  prints `replay: --replay SEED --filter name`. PR 455 reads the seed with
+  `testing::seed(ctx)` in a `prop_` function; the generator here is that code, and moving it
+  under `goose test --contracts` is a matter of calling it from a `prop_` case with the
+  context's seed. No `goose test` command is added here and nothing of the PR is vendored.
+- **Measured against Z3** (`python3 bench/contracts_prop_vs_z3.py --exe build/goose --repeat 10 --seed 1`,
+  55 mutants across `contracts_mutants.goose`, `contracts_z3.goose` and `contracts_prop_fixture.goose`):
+  Z3 killed 14 in 1.46 s; `--contracts-prop` killed 14 (plus 11 run-time aborts) in 140.4 s
+  (0.03 s on `contracts_mutants.goose`, 0.86 s on `contracts_prop_fixture.goose`, 139.5 s on
+  `contracts_z3.goose` because its unconstrained loop runs up to huge random `n`). Overlap: 8 killed by
+  both, 6 by Z3 only (loop invariants and one `u8` literal overflow), 6 by property tests only (array
+  content clauses Z3 does not model, such as `sorted`).
+
 ## 2. Compile-time execution
 
 ### 2.1 What Jai does, and what we take

@@ -58,6 +58,10 @@ struct ContractProver {
         vector<Z3_ast> pc;            // the path condition, as conjuncts
     };
     State st;
+    // Purity verdicts (purity.h): a call of a pure function is an uninterpreted function of its
+    // arguments, the same value for the same arguments, and forgets nothing.
+    Purity *pure = nullptr;
+    map<FnSpec *, Z3_func_decl> ufs;
 
     ContractProver(Ast &_ast, unsigned _rlimit, bool _report, FILE *_out)
         : ast(_ast), rlimit(_rlimit), report(_report), out(_out) {
@@ -159,7 +163,7 @@ struct ContractProver {
                     auto file = l.fileidx < (int)ast.sources.size() ? ast.sources[l.fileidx].first.c_str() : "?";
                     string lines;
                     for (auto n : by) lines += cat(lines.empty() ? " by line " : ", ", n);
-                    fprintf(out, "mutant %s:%d: %s %s%s\n", file, l.line, what.c_str(),
+                    fprintf(out, "mutant %s:%d:%d: %s %s%s\n", file, l.line, l.col, what.c_str(),
                             killed ? "killed" : "survived", lines.c_str());
                 }
             };
@@ -714,10 +718,25 @@ struct ContractProver {
             }
             case NK_Call: {
                 auto call = static_cast<Call *>(n);
-                if (snapping) return Fresh(n->exprtype, "call");   // a call in a clause: unknown
                 Site site;
-                if (SiteOf(call, site)) return ModularCall(call, site);
-                for (auto a : call->args) E(a);
+                if (!snapping && SiteOf(call, site)) return ModularCall(call, site);
+                vector<Z3_ast> av;
+                if (auto dot = Is<Dot>(call->callee); dot && call->builtin < 0) av.push_back(E(dot->obj));
+                for (auto a : call->args) av.push_back(E(a));
+                if (pure && call->builtin < 0 && call->spec && pure->IsPure(call->spec)) {
+                    // A reference argument is not a value: leave such a call to the general case.
+                    auto rs = call->rettypes.size() <= 1 ? SortOf(call->exprtype) : nullptr;
+                    auto ok = rs != nullptr;
+                    vector<Z3_sort> dom;
+                    for (auto a : av) { ok = ok && a; if (a) dom.push_back(Z3_get_sort(c, a)); }
+                    if (ok) {
+                        auto &f = ufs[call->spec];
+                        if (!f) f = Z3_mk_func_decl(c, Z3_mk_string_symbol(c, string(call->spec->sf->name).c_str()),
+                                                    (unsigned)dom.size(), dom.data(), rs);
+                        return Z3_mk_app(c, f, (unsigned)av.size(), av.data());
+                    }
+                }
+                if (snapping) return Fresh(n->exprtype, "call");   // an impure call in a clause: unknown
                 // The length effect of push / pop / pop_n / clear / resize on a variable.
                 VarDef *arr = nullptr;
                 Z3_ast newlen = nullptr;

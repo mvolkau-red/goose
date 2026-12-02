@@ -17,8 +17,8 @@ fn clamp<T>(x: T, lo: T, hi: T) -> T {
 
 fn abs<T>(x: T) -> T { if x < 0 { return -x; } return x; }
 // libm's, which clear the sign bit: abs(-0.0) is 0.0, as IEEE 754 has it.
-extern fn abs(x: f32) -> f32 = "fabsf";
-extern fn abs(x: f64) -> f64 = "fabs";
+pure extern fn abs(x: f32) -> f32 = "fabsf";
+pure extern fn abs(x: f64) -> f64 = "fabs";
 
 // Truncating remainder pairs with `/`. The product stays between a and
 // zero; divisor -1 has remainder zero even when its quotient cannot fit.
@@ -71,15 +71,15 @@ fn next_pow2(x: i64) -> i64 {
 
 // The bits set, and the leading / trailing zero bits, 64 for zero: the
 // runtime's (src/runtime/runtime_ext.h), one instruction where it can.
-extern fn popcount(x: u64) -> i64 = "gs_popcount";
-extern fn clz(x: u64) -> i64 = "gs_clz";
-extern fn ctz(x: u64) -> i64 = "gs_ctz";
+pure extern fn popcount(x: u64) -> i64 = "gs_popcount";
+pure extern fn clz(x: u64) -> i64 = "gs_clz";
+pure extern fn ctz(x: u64) -> i64 = "gs_ctz";
 
 // a * b in 128 bits: mul_hi is the high half (the runtime's, one
 // instruction where the C compiler has one), and mul_wide both halves from
 // one multiplication. Multi-precision arithmetic multiplies 64-bit limbs
 // with it.
-extern fn mul_hi(a: u64, b: u64) -> u64 = "gs_mul_hi";
+pure extern fn mul_hi(a: u64, b: u64) -> u64 = "gs_mul_hi";
 extern fn bits_detail::mul_wide(a: u64, b: u64, lo: u64&) -> u64 = "gs_mul_wide";
 fn mul_wide(a: u64, b: u64) -> u64, u64 {
     var lo: u64 = 0;
@@ -91,19 +91,19 @@ fn mul_wide(a: u64, b: u64) -> u64, u64 {
 // negative n turns the other way. Masking n first makes its conversion to
 // i64 exact at every count type. These and byte_swap are the runtime's, so
 // that each is one instruction where the C compiler has one.
-extern fn bits_detail::rotl32(x: u32, n: i64) -> u32 = "gs_rotl32";
-extern fn bits_detail::rotl64(x: u64, n: i64) -> u64 = "gs_rotl64";
-extern fn bits_detail::rotr32(x: u32, n: i64) -> u32 = "gs_rotr32";
-extern fn bits_detail::rotr64(x: u64, n: i64) -> u64 = "gs_rotr64";
+pure extern fn bits_detail::rotl32(x: u32, n: i64) -> u32 = "gs_rotl32";
+pure extern fn bits_detail::rotl64(x: u64, n: i64) -> u64 = "gs_rotl64";
+pure extern fn bits_detail::rotr32(x: u32, n: i64) -> u32 = "gs_rotr32";
+pure extern fn bits_detail::rotr64(x: u64, n: i64) -> u64 = "gs_rotr64";
 fn rotl<N>(x: u32, n: N) -> u32 { bits_detail::rotl32(x, (n & 31) as i64) }
 fn rotl<N>(x: u64, n: N) -> u64 { bits_detail::rotl64(x, (n & 63) as i64) }
 fn rotr<N>(x: u32, n: N) -> u32 { bits_detail::rotr32(x, (n & 31) as i64) }
 fn rotr<N>(x: u64, n: N) -> u64 { bits_detail::rotr64(x, (n & 63) as i64) }
 
 // x with its bytes in the opposite order.
-extern fn bits_detail::byte_swap16(x: u16) -> u16 = "gs_byte_swap16";
-extern fn bits_detail::byte_swap32(x: u32) -> u32 = "gs_byte_swap32";
-extern fn bits_detail::byte_swap64(x: u64) -> u64 = "gs_byte_swap64";
+pure extern fn bits_detail::byte_swap16(x: u16) -> u16 = "gs_byte_swap16";
+pure extern fn bits_detail::byte_swap32(x: u32) -> u32 = "gs_byte_swap32";
+pure extern fn bits_detail::byte_swap64(x: u64) -> u64 = "gs_byte_swap64";
 fn byte_swap(x: u16) -> u16 { bits_detail::byte_swap16(x) }
 fn byte_swap(x: u32) -> u32 { bits_detail::byte_swap32(x) }
 fn byte_swap(x: u64) -> u64 { bits_detail::byte_swap64(x) }
@@ -212,8 +212,8 @@ fn hash(x: f64) -> u64 {
 // unaligned load after one range check: s[i..i + 8] must exist. Byte tricks
 // on words (hashing, SWAR scans) are built on these, since eight byte loads
 // with a check each are 6x slower than the word.
-extern fn load_detail::le64(s: const u8[:], i: i64) -> u64 = "gs_load_le64";
-extern fn load_detail::le32(s: const u8[:], i: i64) -> u64 = "gs_load_le32";
+pure extern fn load_detail::le64(s: const u8[:], i: i64) -> u64 = "gs_load_le64";
+pure extern fn load_detail::le32(s: const u8[:], i: i64) -> u64 = "gs_load_le32";
 fn load_le64(s: u8[:], i: i64) -> u64 {
     assert(i >= 0 && i <= s.len - 8);
     return load_detail::le64(s, i);
@@ -340,8 +340,8 @@ fn rand_f32(r: rng&) -> f32 { (rand_u64(r) >> 40) * (1.0 / 16777216.0) }
 
 // std imports nothing, so it names the two libm functions rand_gaussian needs
 // itself, in a namespace of their own, apart from math's sqrt and log.
-extern fn rand_detail::sqrt(x: f64) -> f64 = "gs_sqrt";
-extern fn rand_detail::log(x: f64) -> f64 = "gs_log";
+pure extern fn rand_detail::sqrt(x: f64) -> f64 = "gs_sqrt";
+pure extern fn rand_detail::log(x: f64) -> f64 = "gs_log";
 
 // Gaussian: the standard normal distribution (mean 0, variance 1), by
 // Marsaglia's polar method. A point
@@ -613,7 +613,7 @@ fn byte_set(bytes: u8[:]) -> ByteSet {
 
 // The first i with s[i] == b, -1 if none: the C library's memchr, which is
 // several times faster than a loop over bytes from a few bytes up.
-extern fn find_byte(s: const u8[:], b: u8) -> i64 = "gs_find_byte";
+pure extern fn find_byte(s: const u8[:], b: u8) -> i64 = "gs_find_byte";
 
 // The first i with s[i] in the set, -1 if none.
 extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 = "gs_find_any";
