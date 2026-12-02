@@ -73,6 +73,12 @@ is measured with `bench/compile_cost.py`.
 - `#import_file "path" as name;`: the files a `#run` may read, part of its cache key; undeclared
   reads warn, or fail under strict mode.
 
+**Networking and worker mailboxes**
+- `packages/tcp` (upstream PR 383's blocking TCP package) plus `tcp::watch(fd)` for waking idle
+  `recv`/`accept` waits; fan-out benchmark (`bench/net/`, E1).
+- Per-worker mailboxes (`mput`, `mput_all`, `mget`, `mpoll`, `os::worker_id`, `os::mail_fd`),
+  modeled in TLA+ (`docs/design/addressed_queues.tla`) with 7 seeded faults killed.
+
 **Fixes and tools**
 - `goose format` on the compiler stack, JIT headers beside `-o`, the runtime I/O test on drives
   without file modes, the package-fetch test on local storage.
@@ -87,8 +93,6 @@ is measured with `bench/compile_cost.py`.
 
 - **`pure`:** checked `pure fn`, property tests generated from contracts (measured against Z3 on
   the same mutants), `?` and `??`.
-- **`net`:** upstream's `tcp` package, a fan-out experiment, queues addressed by worker (modeled in
-  TLA+ first).
 
 ## Next
 
