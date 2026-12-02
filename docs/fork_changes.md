@@ -46,6 +46,9 @@ is measured with `bench/compile_cost.py`.
 - `each_split` via memchr (2.6x), `parse_int` base 10 (1.6-1.8x), `valid_utf8` (new),
   `load_le64/32`, `mul_hi/mul_wide`, dictionary lookups with a caller's hash and equality,
   `rand_range` overflow check.
+- `bool as i64` (any integer, `as!` too) is 0 or 1; `filter` and `retain` write every element and advance
+  by the condition (no branch per element); `bits`: a bit array in `u64` words with compare-to-mask
+  `from`, `and/or/xor/andnot`, `count` and a ctz `each_set`.
 
 **Soa structs and zero-size fields**
 - `soa struct R { ... }` stores each top-level field as its own column in one growable
@@ -77,6 +80,8 @@ is measured with `bench/compile_cost.py`.
   `par for`, the tree-sitter and VS Code grammars for the fork's syntax.
 - `bench/compile_cost.py` (compile-time cost per feature), `scripts/upstream_watch.py` (what
   upstream changed since the last check).
+- Concurrency fixes: atomic `#run` cache publish with torn-entry rejection, git package update by
+  swapping in a fresh checkout, documented queue-addressee pitfall.
 
 ## In progress (branches merged into `fork` when their suites pass)
 
@@ -84,7 +89,6 @@ is measured with `bench/compile_cost.py`.
   the same mutants), `?` and `??`.
 - **`net`:** upstream's `tcp` package, a fan-out experiment, queues addressed by worker (modeled in
   TLA+ first).
-- **`races`:** the comptime cache's in-place write and an unlocked package read.
 
 ## Next
 

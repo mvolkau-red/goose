@@ -9,6 +9,7 @@
 - [ordered_dictionary and string_dictionary](#ordered_dictionary-and-string_dictionary)
 - [slot_pool](#slot_pool)
 - [slice_pool](#slice_pool)
+- [bits](#bits)
 - [vec](#vec)
 - [mat](#mat)
 - [quat](#quat)
@@ -28,8 +29,8 @@
 
 </details>
 
-The standard library has twenty-three modules under `stdlib/`: `std`,
-`dictionary`, `ordered_dictionary`, `string_dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, `os`, `comptime`, `ffi`, `binary`,
+The standard library has twenty-four modules under `stdlib/`: `std`,
+`dictionary`, `ordered_dictionary`, `string_dictionary`, `slot_pool`, `slice_pool`, `bits`, `vec`, `mat`, `quat`, `math`, `os`, `comptime`, `ffi`, `binary`,
 `base64`, `csv`, `json`, `regex`, `audio`, `gfx`, `physics`, `ui`, and `exception`.
 Import each module by name,
 for example `import std;`. The compiler locates the library in its source
@@ -110,7 +111,7 @@ The library uses these conventions:
   but its temporary array cannot hold copies of self-relative links (spec
   §3.9).
 * The `std`, `dictionary`, `ordered_dictionary`, `string_dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, and `os` names are global;
-  `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
+  `bits`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
   `physics`, `ui` and `exception` use their own namespaces, and so do the
   helpers `std` and `json` read and write float text with, in `float_text`,
   and `std`'s ASCII character classes, in `ascii`.
@@ -367,6 +368,10 @@ let evens = xs.filter() { it % 2 == 0 };
 let total = fold(xs, 0.0) { a, x => a + x };
 ```
 
+`filter` copies the slice and compacts the copy with `retain`, so it is
+`retain`'s mask form (below) on a copy. Both results, order included, are
+those of a branch per element.
+
 ### Arrays: in place
 
 ```goose
@@ -429,6 +434,13 @@ fn heap_push<A, T>(xs: A&, v: T)                // min-heap by <; block forms of
 fn heap_pop<A>(xs: A&) -> T
 fn make_heap<A>(xs: A&)                         // O(n)
 ```
+
+`retain` writes every element at the output index and advances the index by
+the condition as 0 or 1, instead of branching on it. The compiler cannot
+turn that branch into arithmetic itself, and a condition that is true about
+half the time mispredicts about half the time. It is the same in-place
+compaction, in the same order. The speed is in
+[bench/research/array_bench.md](../bench/research/array_bench.md).
 
 A `[>..<]` is the natural heap and queue container; a limited `[..k]` field
 works as well.
@@ -1086,6 +1098,45 @@ supported when `T` has a default.
 
 See the [slice-pool benchmark report](../bench/slice_pool.md) for comparisons
 against `reusable[]`, including preserved function-call boundaries.
+
+## bits
+
+A bit array: one bit per element in `u64` words, bit `i` at position
+`i % 64` of word `i / 64`. It is the type of a comparison's result over an
+array, where a `bool` array takes a byte per element. `import bits;`.
+
+```goose
+struct mask { sealed len: i64, sealed words: u64[>..] }     // read both, write neither
+
+fn bits::from<T, F>(xs: T[:]) -> mask           // bit i is F(xs[i]), a word at a time
+fn bits::get(m: const mask&, i: i64) -> bool    // 0 <= i < len
+fn bits::set(m: mask&, i: i64, v: bool)
+fn bits::count(m: const mask&) -> i64           // the set bits, by popcount
+fn bits::each_set<F>(m: const mask&)            // F(i) for each set bit, ascending, by ctz
+fn bits::and(a: mask&, b: const mask&)          // a = a & b: or, xor and andnot (a & ~b) too
+```
+
+```goose
+let big = bits::from(xs) { x => x > t };
+let n = big.count();
+big.each_set() { i => sum += xs[i]; };
+var both = bits::from(xs) { x => x > t };
+both.and(bits::from(ys) { y => y < u });        // equal lengths
+```
+
+The bits at and above `len` in the last word are always 0: `from` builds
+words that way, `and`, `or`, `xor` and `andnot` keep it, and there is no
+`not`, which would set them. So `count` and `each_set` read whole words, and
+assert the tail is clear. `len` and `words` are `sealed`; `set` and `get` assert
+their index is below `len`, and the two-mask operations that the lengths agree.
+A mask of `n` zero bits is `bits::from(xs) { x => false }` over any `n` elements.
+The operations take `a` by reference and change it, so none allocates, and a
+copy of a mask is another `from`.
+
+`each_set` costs its set bits, plus a word each, so a sparse mask is walked in
+less than the elements it covers; at around half set it does what a branch on a
+`bool` array does, and the mask's `from` and `count` are what win (measured in
+[bench/research/array_bench.md](../bench/research/array_bench.md)).
 
 ## vec
 
