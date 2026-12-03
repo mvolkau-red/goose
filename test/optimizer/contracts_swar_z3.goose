@@ -1,5 +1,6 @@
 // Z3 bitvector proofs for stdlib/swar.goose and saturating arithmetic (add_sat/sub_sat).
 // Every kernel is proven across all 64-bit inputs and every lane index k at compile time.
+import os;
 import std;
 import swar;
 
@@ -76,17 +77,15 @@ fn proof_compress_msb8(m: u64, k: u64) -> u64
 fn proof_add_sat_u8(a: u8, b: u8) -> u8
     ensures (a + b < a && result == 255) || (a + b >= a && result == a + b)                                           // contract:proved
 {
-    let max_v: u8 = 255;
     let s = a + b;
-    if s < a { return max_v; }
+    if s < a { return 255; }
     return s;
 }
 
 fn proof_sub_sat_u8(a: u8, b: u8) -> u8
     ensures (a <= b && result == 0) || (a > b && result + b == a)                                                     // contract:proved
 {
-    let zero_v: u8 = 0;
-    if a <= b { return zero_v; }
+    if a <= b { return 0; }
     return a - b;
 }
 
@@ -102,5 +101,6 @@ fn main() {
         ^ proof_add8_wrap(x, y, 6)
         ^ proof_sub8_wrap(x, y, 7)
         ^ proof_compress_msb8(x, 0);
-    print(r > 0, " ", proof_add_sat_u8(200, 100), " ", proof_sub_sat_u8(10, 50));
+    let z: u8 = (arg_count() - 1) as u8;
+    print(r > 0, " ", proof_add_sat_u8(200 + z, 100 + z), " ", proof_sub_sat_u8(10 + z, 50 + z));
 }

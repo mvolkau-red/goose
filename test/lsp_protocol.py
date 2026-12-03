@@ -304,6 +304,7 @@ def check_builtin_docs_sync(repo):
     for tbl in (ref_members, ref_pools, ref_threads, ref_serial):
         canonical.update(tbl)
     for name in ("print", "str", "format", "assert", "abort", "exit", "copy", "default",
+                 "prefetch_read", "prefetch_write",
                  "embed_file", "embed_shader", "src_file", "src_line", "take", "replace"):
         if name not in ref_sec25:
             raise RuntimeError(f"reference.md §25 missing {name}")

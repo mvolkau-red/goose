@@ -80,6 +80,13 @@ measured with `bench/compile_cost.py`.
   (`src/propgen.h`, no Z3; measured against Z3 on 55 mutants in `bench/contracts_prop_vs_z3.py`:
   14 Z3 kills vs 14 prop kills + 11 aborts, 6 Z3-only on loop invariants, 6 prop-only on array
   contents).
+- Exact finite-domain integer `match` exhaustiveness (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`
+  interval-union coverage lets exhaustive matches omit `_` and emits `else {` for the final arm),
+  unreachable `_` warnings on fully covered non-generic integer and enum matches, `ensures`
+  literal-return coercion (`return 255;` in `-> u8`), Z3 `MatchExpr` modeling with Elixir/Castagna
+  first-match complement narrowing (for both integer and enum matches), implicit lossless integer
+  widening in Z3, and preserved tail values across `-O1` `InlineBlock`s; verified by
+  `test/contracts_match_laws.py` differential compiler-law tests.
 - `?` and `??` sugar for `(T, bool)` fallible returns (`e?` returns `(default, false)` on failure;
   `e ?? fallback` supplies a default).
 

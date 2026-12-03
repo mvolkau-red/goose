@@ -590,8 +590,11 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
         auto k = [&](int64_t v) { return cat("(", sct, ")", cg.IntStr(v)); };
         auto xs = cat("(", sct, ")(", x, ")");
         auto first = true;
-        for (auto &arm : arms) {
-            if (arm.pat.kind == P_WILDCARD) {
+        for (size_t i = 0; i < arms.size(); i++) {
+            auto &arm = arms[i];
+            // CheckMatch proved the arms exhaustive, so the last arm needs no test
+            // (eliminating a redundant branch and -Wmaybe-uninitialized on value matches).
+            if (arm.pat.kind == P_WILDCARD || i + 1 == arms.size()) {
                 cg.L(first ? "{" : "} else {");
             } else {
                 auto several = arm.ranges.size() > 1;

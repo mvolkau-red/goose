@@ -644,12 +644,22 @@ struct ContractProver {
     }
 
     // An integer value widened (by its type's signedness) or cut to 64 bits.
+    Z3_ast Widen(Z3_ast a, bool uns, unsigned tw) {
+        if (!IsBv(a)) return a;
+        auto w = Width(a);
+        if (w >= tw) return a;
+        return uns ? Z3_mk_zero_ext(c, tw - w, a) : Z3_mk_sign_ext(c, tw - w, a);
+    }
+    Z3_ast WidenTo(Z3_ast a, Node *from, TypeExpr *to) {
+        if (!to || !IsIntT(to) || !IsBv(a)) return a;
+        return Widen(a, Unsigned(from), IntBits(to->intstorage));
+    }
     Z3_ast To64(Z3_ast a, Node *n) {
         if (!IsBv(a)) return nullptr;
         auto w = Width(a);
         if (w == 64) return a;
         if (w > 64) return Z3_mk_extract(c, 63, 0, a);
-        return Unsigned(n) ? Z3_mk_zero_ext(c, 64 - w, a) : Z3_mk_sign_ext(c, 64 - w, a);
+        return Widen(a, Unsigned(n), 64);
     }
 
     Z3_ast LenOf(VarDef *v) {
@@ -764,14 +774,36 @@ struct ContractProver {
                 if (arr && newlen) st.lens[arr] = newlen;
                 return Fresh(n->exprtype, "call");
             }
-            // In a value position too, an inlined call's checks and an if's branches are
-            // walked; the value itself is not modeled.
-            case NK_InlineBlock:
-                Exec(n);
-                return Fresh(n->exprtype);
+            // In a value position too, an inlined call's checks are walked; if the inlined
+            // body has no early returns and reaches its tail expression, return that value
+            // so -O1 inlining never weakens Z3 compared to a modular -O0 call.
+            case NK_InlineBlock: {
+                auto ib = static_cast<InlineBlock *>(n);
+                auto saved = st;
+                inl++;
+                Z3_ast rv = nullptr;
+                auto goes = Branch(ib->body, rv);
+                inl--;
+                auto hasret = false;
+                function<void(Node *)> findret = [&](Node *x) {
+                    if (hasret || !x) return;
+                    if (Is<Return>(x)) { hasret = true; return; }
+                    if (Is<InlineBlock>(x)) return;
+                    x->Children(findret);
+                };
+                findret(ib->body);
+                st = saved;
+                Havoc(n);
+                return (goes && !hasret && rv) ? rv : Fresh(n->exprtype);
+            }
             case NK_IfExpr: {
                 auto goes = true;
                 auto v = IfValue(static_cast<IfExpr *>(n), goes);
+                return v ? v : Fresh(n->exprtype);
+            }
+            case NK_MatchExpr: {
+                auto goes = true;
+                auto v = MatchValue(static_cast<MatchExpr *>(n), goes);
                 return v ? v : Fresh(n->exprtype);
             }
             case NK_Index: {
@@ -796,8 +828,19 @@ struct ContractProver {
         }
         auto l = E(b->left);
         auto r = E(b->right);
+        auto u = Unsigned(b->left);
+        if (IsBv(l) && IsBv(r) && Width(l) != Width(r)) {
+            if (b->op == T_SHL || b->op == T_SHR) {
+                if (Width(r) < Width(l)) r = Widen(r, Unsigned(b->right), Width(l));
+            } else if (Width(l) < Width(r)) {
+                l = Widen(l, Unsigned(b->left), Width(r));
+                u = Unsigned(b->right);
+            } else {
+                r = Widen(r, Unsigned(b->right), Width(l));
+            }
+        }
         Overflow(b->op, l, r, b->exprtype, b->nochk, b->line);
-        return BinOp(b->op, l, r, Unsigned(b->left));
+        return BinOp(b->op, l, r, u);
     }
 
     // A signed `+`, `-` or `*` is checked in a debug build. Proved free of overflow from the path's
@@ -926,7 +969,7 @@ struct ContractProver {
                 for (size_t i = 0; i < d->defs.size(); i++) {
                     auto v = d->defs[i];
                     if (!v) continue;
-                    auto val = d->inits.size() == d->defs.size() ? vals[i] : nullptr;
+                    auto val = d->inits.size() == d->defs.size() ? WidenTo(vals[i], d->inits[i], v->type) : nullptr;
                     if (val) st.vals[v] = val; else st.vals.erase(v);
                     // an array literal's length: [a, b] or [v; n]
                     auto al = d->inits.size() == d->defs.size() ? Is<ArrayLit>(d->inits[i]) : nullptr;
@@ -956,7 +999,7 @@ struct ContractProver {
                 }
                 if (!id || a->pointee) { st.vals.erase(v); st.lens.erase(v); return true; }
                 Z3_ast val = nullptr;
-                if (a->op == T_ASSIGN) val = rhs;
+                if (a->op == T_ASSIGN) val = WidenTo(rhs, a->rhs, a->lval->exprtype);
                 else if (rhs) {
                     auto cur = E(a->lval);
                     static const map<TType, TType> base = {
@@ -965,6 +1008,8 @@ struct ContractProver {
                         {T_SHLEQ, T_SHL}, {T_SHREQ, T_SHR}};
                     auto bo = base.find(a->op);
                     if (cur && bo != base.end()) {
+                        if (IsBv(cur) && IsBv(rhs) && Width(rhs) < Width(cur))
+                            rhs = Widen(rhs, Unsigned(a->rhs), Width(cur));
                         Overflow(bo->second, cur, rhs, a->lval->exprtype, a->nochk, a->line);
                         val = BinOp(bo->second, cur, rhs, Unsigned(a->lval));
                     }
@@ -984,6 +1029,11 @@ struct ContractProver {
                 return true;
             }
             case NK_IfExpr: return If(static_cast<IfExpr *>(n));
+            case NK_MatchExpr: {
+                auto goes = true;
+                MatchValue(static_cast<MatchExpr *>(n), goes);
+                return goes;
+            }
             case NK_Return: {
                 for (auto v : static_cast<Return *>(n)->vals) E(v);
                 return false;
@@ -1159,7 +1209,7 @@ struct ContractProver {
         return goes;
     }
 
-    // A branch of an if: false when its path ends; v gets its value (null if none).
+    // A branch of an if or match: false when its path ends; v gets its value (null if none).
     bool Branch(Node *b, Z3_ast &v) {
         v = nullptr;
         if (!b) return true;
@@ -1173,6 +1223,14 @@ struct ContractProver {
             v = IfValue(ei, goes);
             return goes;
         }
+        if (auto em = Is<MatchExpr>(b)) {
+            auto goes = true;
+            v = MatchValue(em, goes);
+            return goes;
+        }
+        if (Is<Return>(b) || Is<Break>(b) || Is<Continue>(b) || Is<Assign>(b) ||
+            Is<IncDec>(b) || Is<VarDecl>(b) || Is<While>(b) || Is<ForLoop>(b) || Is<EarlyBlock>(b))
+            return Exec(b);
         v = E(b);
         return true;
     }
@@ -1195,10 +1253,12 @@ struct ContractProver {
         if (IsBool(cond)) st.pc.push_back(cond);
         Z3_ast tv = nullptr, ev = nullptr;
         auto thengoes = Branch(ife->thenb, tv);
+        if (tv && ife->thenb) tv = WidenTo(tv, ife->thenb, ife->exprtype);
         auto thenst = st;
         st = before;
         if (IsBool(cond)) st.pc.push_back(Z3_mk_not(c, cond));
         auto elsegoes = Branch(ife->elseb, ev);
+        if (ev && ife->elseb) ev = WidenTo(ev, ife->elseb, ife->exprtype);
         if (!thengoes && !elsegoes) { goes = false; return nullptr; }
         if (!thengoes) return ev;              // the else state goes on
         if (!elsegoes) { st = thenst; return tv; }
@@ -1233,6 +1293,150 @@ struct ContractProver {
         st = m;
         if (tv && ev && IsBool(cond) && Z3_get_sort(c, tv) == Z3_get_sort(c, ev))
             return tv == ev ? tv : Z3_mk_ite(c, cond, tv, ev);
+        return nullptr;
+    }
+
+    // A match, as a statement or a value: each arm runs under first-match complement
+    // narrowing (!C_0 && ... && !C_{k-1} && C_k), surviving arm states and values merge
+    // via nested ite. Works for both integer ranges/literals and enum variants.
+    Z3_ast MatchValue(MatchExpr *m, bool &goes) {
+        goes = true;
+        auto sv = E(m->scrutinee);
+        auto stt = m->scrutinee->exprtype;
+        TypeExpr *et = nullptr;
+        if (stt && stt->kind == TY_REF && stt->ref && stt->ref->sub && stt->ref->sub->kind == TY_ENUM)
+            et = stt->ref->sub;
+        else if (stt && stt->kind == TY_ENUM)
+            et = stt;
+        auto isint = !et && IsBv(sv) && stt && IsIntT(stt);
+        auto uns = isint && IsUnsigned(stt->intstorage);
+        auto svsort = isint ? Z3_get_sort(c, sv) : nullptr;
+        Z3_ast etag = nullptr;
+        Z3_sort esort = nullptr;
+        auto en = et && et->enu ? et->enu->en : nullptr;
+        if (en && !en->variants.empty()) {
+            esort = Z3_mk_bv_sort(c, 64);
+            etag = Z3_mk_fresh_const(c, "tag", esort);
+            if (freshlog) freshlog->push_back(etag);
+            st.pc.push_back(Z3_mk_bvult(c, etag, Z3_mk_unsigned_int64(c, (uint64_t)en->variants.size(), esort)));
+        }
+        auto before = st;
+        auto mkint = [&](int64_t v) {
+            return uns ? Z3_mk_unsigned_int64(c, (uint64_t)v, svsort)
+                       : Z3_mk_int64(c, v, svsort);
+        };
+        auto andall = [&](const vector<Z3_ast> &xs) -> Z3_ast {
+            if (xs.empty()) return Z3_mk_true(c);
+            if (xs.size() == 1) return xs[0];
+            return Z3_mk_and(c, (unsigned)xs.size(), xs.data());
+        };
+        struct ArmRes { Z3_ast guard; State st; size_t basepc; Z3_ast val; };
+        vector<ArmRes> surv;
+        vector<Z3_ast> negated;
+        auto allguarded = isint || etag != nullptr;
+        for (auto &arm : m->arms) {
+            Z3_ast cond = nullptr;
+            if (arm.pat.kind == P_WILDCARD) {
+                cond = Z3_mk_true(c);
+            } else if (isint) {
+                vector<Z3_ast> disj;
+                for (auto &r : arm.ranges) {
+                    if (r.lo == r.hi) disj.push_back(Z3_mk_eq(c, sv, mkint(r.lo)));
+                    else disj.push_back(And(
+                        uns ? Z3_mk_bvuge(c, sv, mkint(r.lo)) : Z3_mk_bvsge(c, sv, mkint(r.lo)),
+                        uns ? Z3_mk_bvule(c, sv, mkint(r.hi)) : Z3_mk_bvsle(c, sv, mkint(r.hi))));
+                }
+                if (disj.size() == 1) cond = disj[0];
+                else if (disj.size() > 1) cond = Z3_mk_or(c, (unsigned)disj.size(), disj.data());
+            } else if (etag && en) {
+                vector<Z3_ast> disj;
+                for (auto *v : arm.variants) {
+                    auto vi = en->VariantIndex(v);
+                    disj.push_back(Z3_mk_eq(c, etag, Z3_mk_unsigned_int64(c, (uint64_t)vi, esort)));
+                }
+                if (disj.size() == 1) cond = disj[0];
+                else if (disj.size() > 1) cond = Z3_mk_or(c, (unsigned)disj.size(), disj.data());
+            }
+            st = before;
+            if (arm.binder) {
+                st.vals.erase(arm.binder);
+                st.lens.erase(arm.binder);
+                st.alias.erase(arm.binder);
+            }
+            vector<Z3_ast> gparts = negated;
+            if (arm.pat.kind != P_WILDCARD && IsBool(cond)) gparts.push_back(cond);
+            for (auto g : gparts) st.pc.push_back(g);
+            auto guard = allguarded ? andall(gparts) : nullptr;
+            auto basepc = st.pc.size();
+            Z3_ast av = nullptr;
+            auto agoes = Branch(arm.body, av);
+            if (av && arm.body) av = WidenTo(av, arm.body, m->exprtype);
+            if (agoes) surv.push_back({ guard, st, basepc, av });
+            if (arm.pat.kind != P_WILDCARD) {
+                if (IsBool(cond)) negated.push_back(Z3_mk_not(c, cond));
+                else allguarded = false;
+            }
+        }
+        if (surv.empty()) { goes = false; return nullptr; }
+        if (surv.size() == 1) { st = std::move(surv[0].st); return surv[0].val; }
+        State ms;
+        ms.pc = before.pc;
+        if (allguarded && surv.size() < m->arms.size()) {
+            vector<Z3_ast> sgs;
+            for (auto &a : surv) sgs.push_back(a.guard);
+            ms.pc.push_back(Z3_mk_or(c, (unsigned)sgs.size(), sgs.data()));
+        }
+        for (auto &a : surv) {
+            if (allguarded && a.st.pc.size() > a.basepc)
+                ms.pc.push_back(Z3_mk_implies(c, a.guard,
+                    Z3_mk_and(c, (unsigned)(a.st.pc.size() - a.basepc), a.st.pc.data() + a.basepc)));
+        }
+        auto merge_map = [&](auto getmap, auto &dst) {
+            auto &first = getmap(surv[0].st);
+            for (auto &[v, x0] : first) {
+                auto same = true, ok = true;
+                auto s0 = Z3_get_sort(c, x0);
+                for (size_t k = 1; k < surv.size(); k++) {
+                    auto &mp = getmap(surv[k].st);
+                    auto it = mp.find(v);
+                    if (it == mp.end() || Z3_get_sort(c, it->second) != s0) { ok = false; break; }
+                    if (it->second != x0) same = false;
+                }
+                if (!ok) continue;
+                if (same) { dst[v] = x0; continue; }
+                if (!allguarded) continue;
+                auto acc = getmap(surv.back().st).at(v);
+                for (size_t k = surv.size() - 1; k-- > 0;)
+                    acc = Z3_mk_ite(c, surv[k].guard, getmap(surv[k].st).at(v), acc);
+                dst[v] = acc;
+            }
+        };
+        merge_map([](State &s) -> auto & { return s.vals; }, ms.vals);
+        merge_map([](State &s) -> auto & { return s.lens; }, ms.lens);
+        for (auto &[v, a0] : surv[0].st.alias) {
+            auto same = true;
+            for (size_t k = 1; k < surv.size(); k++) {
+                auto it = surv[k].st.alias.find(v);
+                if (it == surv[k].st.alias.end() || it->second != a0) { same = false; break; }
+            }
+            if (same) ms.alias[v] = a0;
+        }
+        st = std::move(ms);
+        if (surv[0].val) {
+            auto same = true, ok = true;
+            auto s0 = Z3_get_sort(c, surv[0].val);
+            for (size_t k = 1; k < surv.size(); k++) {
+                if (!surv[k].val || Z3_get_sort(c, surv[k].val) != s0) { ok = false; break; }
+                if (surv[k].val != surv[0].val) same = false;
+            }
+            if (ok && same) return surv[0].val;
+            if (ok && allguarded) {
+                auto acc = surv.back().val;
+                for (size_t k = surv.size() - 1; k-- > 0;)
+                    acc = Z3_mk_ite(c, surv[k].guard, surv[k].val, acc);
+                return acc;
+            }
+        }
         return nullptr;
     }
 

@@ -5277,6 +5277,7 @@ The language's own functions:
 | `assert(c)` | aborts unless `c`, a `bool` or an optional, which it narrows (§9.3, §3.8) |
 | `abort(msg: u8[:])`, `exit(code: i64)` | end the program; both diverge (§9.3) |
 | `copy(x) -> T` | a fresh copy of the stored value `x` names (§4.1) |
+| `prefetch_read(x)`, `prefetch_write(x)` | non-faulting cache-line prefetch hints for stored value or reference `x` |
 | `default<T>() -> T` | the value a fixed-size `T` has before anything is written to it (§4.2) |
 | `take(place) -> own T`, `replace(place, v) -> own T` | the own value a place holds, leaving it empty or holding `v` (§5.5) |
 | `hardware_threads() -> i64`, `thread_spawn(worker, args…) -> i64`, `thread_spawn_contained(worker, args…) -> i64`, `thread_wait(id) -> bool`, `thread_wait(id, msg) -> bool` | workers (§11.2) |

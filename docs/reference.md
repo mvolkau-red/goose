@@ -1670,10 +1670,13 @@ big circle square true
   An arm of several statements is a block, `Rect &r => { … },`.
 
 **Over integers**, the arms are literals, named constants, half-open
-ranges, or a comma-separated list of those, and `_` is required. The first
-arm that matches is taken; an arm that an earlier arm covers entirely is an
-error. A name is a variant when the scrutinee is an enum and a constant
-when it is an integer.
+ranges, or a comma-separated list of those. `_` is required unless the
+earlier arms already cover the entire domain of the scrutinee's integer
+type (for example, `0..128` and `128..255, 255` over a `u8`); an
+unreachable `_` arm after full coverage emits a warning in non-generic
+functions. The first arm that matches is taken; an arm that earlier arms
+cover entirely is an error. A name is a variant when the scrutinee is an
+enum and a constant when it is an integer.
 
 ```goose
 let GROUND = 0;

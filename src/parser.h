@@ -353,6 +353,9 @@ struct Parser {
         d->names.push_back("result");
         auto name = Is<Ident>(v) != nullptr;
         d->byref = name;
+        if (!name && curfn && curfn->rets.size() == 1 && curfn->rets[0] &&
+            !(curfn->rets[0]->kind == TY_REF && curfn->rets[0]->ref && !curfn->rets[0]->ref->optional))
+            d->type = curfn->rets[0];
         d->inits.push_back(name ? v->Clone(ast) : v);
         b->stmts.push_back(d);
         PushEnsures(b->stmts);

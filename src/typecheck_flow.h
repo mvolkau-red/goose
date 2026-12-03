@@ -1603,8 +1603,15 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
         auto en = inst->en;
         vector<bool> covered(en->variants.size(), false);
         auto haswild = false;
+        auto ingen = !frames.empty() && frames.back().sf && frames.back().sf->IsGeneric();
         for (auto &arm : m->arms) {
             if (arm.pat.kind == P_WILDCARD) {
+                auto anygen = false;
+                for (auto &a : m->arms) if (a.generated) anygen = true;
+                if (!arm.generated && !anygen && !ingen && !covered.empty() &&
+                    std::all_of(covered.begin(), covered.end(), [](bool c) { return c; }))
+                    Warn(arm.body, cat("unreachable _ arm: earlier arms already cover every variant of ",
+                                       en->name));
                 haswild = true;
                 DoArm(arm, nullptr);
                 continue;
@@ -1761,11 +1768,34 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
             return cat(written(pi), " (", num(r.lo),
                        pi.hi ? cat("..", num((int64_t)((uint64_t)r.hi + 1))) : "", ")");
         };
+        // Exact domain of the scrutinee's integer type in unsigned key coordinates.
+        uint64_t dom_lo = 0, dom_hi = UINT64_MAX;
+        switch (sit) {
+            case IS_U8:  dom_lo = key(0);           dom_hi = key(255); break;
+            case IS_I8:  dom_lo = key(-128);        dom_hi = key(127); break;
+            case IS_U16: dom_lo = key(0);           dom_hi = key(65535); break;
+            case IS_I16: dom_lo = key(-32768);      dom_hi = key(32767); break;
+            case IS_U32: dom_lo = key(0);           dom_hi = key(0xFFFFFFFFLL); break;
+            case IS_I32: dom_lo = key(-2147483648LL); dom_hi = key(2147483647LL); break;
+            case IS_U64: case IS_I64: case IS_VARINT: dom_lo = 0; dom_hi = UINT64_MAX; break;
+        }
         // What earlier arms match: sorted, disjoint, non-adjacent key ranges,
-        // so a pattern that several arms cover between them lies in one.
+        // so a pattern that several arms cover between them lies in one, and
+        // the full integer domain is covered iff one merged range spans [dom_lo, dom_hi].
         vector<pair<uint64_t, uint64_t>> earlier;
+        auto full = [&]() {
+            return earlier.size() == 1 && earlier[0].first == dom_lo && earlier[0].second == dom_hi;
+        };
+        auto ingen = !frames.empty() && frames.back().sf && frames.back().sf->IsGeneric();
         for (auto &arm : m->arms) {
-            if (arm.pat.kind == P_WILDCARD) { haswild = true; DoArm(arm, nullptr); continue; }
+            if (arm.pat.kind == P_WILDCARD) {
+                if (!arm.generated && !ingen && full())
+                    Warn(arm.body, cat("unreachable _ arm: earlier arms already cover every value of ",
+                                       TypeStr(st)));
+                haswild = true;
+                DoArm(arm, nullptr);
+                continue;
+            }
             if (!arm.pat.binder.empty())
                 Error(arm.pat.items[0].lo, cat("constant pattern ", ExprStr(arm.pat.items[0].lo),
                                                " has no payload to bind"));
@@ -1822,7 +1852,7 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
             earlier = std::move(merged);
             DoArm(arm, nullptr);
         }
-        if (!haswild) Error(m, "integer match requires a _ arm");
+        if (!haswild && !full()) Error(m, "integer match requires a _ arm");
     } else {
         Error(m, cat("cannot match on a value of type ", TypeStr(st)));
     }
