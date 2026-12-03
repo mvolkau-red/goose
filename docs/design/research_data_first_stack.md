@@ -7,8 +7,8 @@ report_fork.md, contracts_smt_comptime.md, soa_structs.md (branch `dod`), owners
 serialization.md, coroutines.md, stdlib, upstream PR 383.
 
 **Problem.** Goose has no story for a database, or for a frontend tied to one. Both systems below put
-the source of truth in the data layer and make the application a thin layer over it. A BEDD
-experiment the owner runs in .NET already uses the Datastar half of this stack: server-rendered
+the source of truth in the data layer and make the application a thin layer over it. A reference
+web-app prototype uses the Datastar half of this stack: server-rendered
 HTML fragments and signals pushed over one SSE stream per tab, commands as idempotent POSTs,
 and the browser as a thin view.
 

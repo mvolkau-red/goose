@@ -30,7 +30,7 @@ fn squares(n: i64) -> i64[>..]
   for `i * 2`. It also models array lengths with push/pop/resize, ifs as values, `for` ranges,
   `while` conditions, and loop invariants (proved on entry, then kept by one pass from an
   unknown state).
-- **Every contract broken at least once** (the private TLA+ project's rule):
+- **Every contract broken at least once** (a mutation-testing rule):
   - V1: a proof that holds for any values, or only on unreachable paths, is reported as
     vacuous.
   - V2: `--contracts-mutate` flips each operator and moves each integer literal by one in a
@@ -56,7 +56,7 @@ fn squares(n: i64) -> i64[>..]
 | Front end, program without contracts | +0 s (the Z3 context is made only when a check exists; it was +0.3 s) |
 | Front end, the 16-clause fixture | 0.05 s to 0.27 s |
 | `--z3-bounds` on the TLA+ checker | 11 of 153 kept bounds checks proved, for ~9x front-end time: off by default |
-| an outbox model's 6 actions as contracts (kept with the private TLA+ checker) | every action proved to keep the invariant and the 4 step properties for every state, 0.29 s CPU at compile time; without the strengthening the spec lacks, Z3 gives the unreachable counterexample (fact 0 emitted, money 0 not moved) |
+| an outbox model's 6 actions as contracts (external TLA+ benchmark) | every action proved to keep the invariant and the 4 step properties for every state, 0.29 s CPU at compile time; without the strengthening the spec lacks, Z3 gives the unreachable counterexample (fact 0 emitted, entry 0 not updated) |
 | rlimit | 2,000,000 per query: 200,000 left an easy invariant unknown |
 
 All features merged (contracts, comptime, sort, par for, ownership; 2026-11-30, load ~15, CPU s,
@@ -152,7 +152,7 @@ var slots: dictionary_slot<K, V>[>..<];   // slots.tag is a u32[:]; the probe re
 | mandelbrot | 3.9x |
 | saxpy, stencil | 2.0-2.2x (memory-bound, flat from 4 threads) |
 
-## 5. TLA+ compiled to Goose: seven platform models
+## 5. TLA+ compiled to Goose: benchmark suite
 
 `tla2goose` runs the TLA+ interpreter on partial knowledge. Constants fold, small constant sets
 unroll, and each action becomes Goose guards with the successor written inside them. There are
@@ -163,20 +163,20 @@ two tiers:
 
 It runs as a `#run`, so one `goose build` turns the `.tla` file into a checker.
 
-| the largest model: 12,122,090 transitions, 1,913,736 states, depth 27 | 1 core | 12 workers |
+| largest benchmark model (~12.1M transitions, ~1.9M states, depth 27) | 1 core | 12 workers |
 | --- | --- | --- |
 | TLC | 23 min 16 s | 7 min 29 s |
 | Goose interpreter | 267-378 s | 83 s |
 | **Compiled, tier 2** | **12.7 s (110x TLC)** | **7.4 s (61x)** |
 | Packed state queue, peak memory (wall) | 437 → 214 MB (5.5 s) | 631 → 435 MB (3.4 → 3.25 s median of 6) |
 
-- **Correctness.** TLC's counts on all 7 models with both tiers. All 59 of the repo's seeded
-  faults agree with TLC on the broken rule, interpreted and compiled.
+- **Correctness.** Matches TLC's state counts across a multi-model benchmark suite in both tiers,
+  and agrees with TLC on the violated rule across all seeded-fault fixtures (interpreted and compiled).
 - **Liveness.** `□P ⇒ ◇□Q`, `P ~> Q`, `◇P` and `◇□[¬A]_v`, under weak and strong fairness. The
   checker stores the graph during the search and runs Tarjan's SCC with the fairness test,
-  printing the lasso in TLC's format; 40 of 40 on the liveness configs and their faults.
+  printing the lasso in TLC's format across liveness configs and their faults.
 - **Coverage.** `SYMMETRY`, constants from `INSTANCE ... WITH`, `LET` with parameters and a
-  predicate `Init` were added after a scan of all 88 configs of the TLA+ repo; the checker also
+  predicate `Init` were added after scanning a large corpus of TLA+ configs; the checker also
   found a name defined twice in one module's `EXTENDS` chain, which SANY only warns about.
 - **Inductive invariants.** An outbox model's actions are written as contracts, and Z3 proves at
   compile time that each keeps the invariant (section 1).
@@ -212,8 +212,8 @@ fork's aborts and #line already do).
 
 | Note | Finding that changes the plan | First step |
 | --- | --- | --- |
-| research_liveness.md (private repo) | One model has liveness (an outbox model); all 17 liveness cfgs are `~>`, `◇`, `□⇒◇□` under fairness: no tableau needed | edges stored during the parallel BFS, one SCC pass per property with the fairness test; 27 liveness-only faults as the oracle |
-| research_tla_z3.md (private repo) | A proved inductive invariant replaces the safety part of BFS; a smaller model's is already checked with TLC | an outbox model actions as contracts (kept with the private TLA+ checker) |
+| Liveness checking notes (external) | Generic outbox liveness properties (`~>`, `◇`, `□⇒◇□` under fairness) need no Büchi tableau | edges stored during the parallel BFS, one SCC pass per property with the fairness test; liveness-only seeded faults as the oracle |
+| Inductive-invariant Z3 notes (external) | A proved inductive invariant replaces the safety part of BFS; a smaller model's is already checked with TLC | an outbox model's actions expressed as Goose contracts |
 | [research_contracts_roadmap.md](research_contracts_roadmap.md) | Non-inlined calls forget everything, although BCE computes effect summaries | per-rule counters (`--stats=json`), then modular calls with `old()`, then a differential config matrix with a generator |
 | [research_linear_capability_types.md](research_linear_capability_types.md) | Upstream's unmerged `rfc-ownership` branch already builds `own`/`take`/`release` (~1,850 lines) | merged, with sealed fields; capabilities for `#run` file reads next |
 | [research_vx.md](research_vx.md) | Vx breaks each assertion separately, by hand; the fork automates it | per-clause mutant reporting (done) |

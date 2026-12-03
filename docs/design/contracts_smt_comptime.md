@@ -1,7 +1,7 @@
 # Contracts with an SMT tier, and compile-time execution
 
 Status: proposal, 2026-11-30. Fork-local experiment (mvolkau-red/goose), driven by a TLA+
-model checker written in Goose (kept in a private repo). Upstream later, if it earns it.
+model checker written in Goose. Upstream later, if it earns it.
 
 Two features, in this order:
 
@@ -103,9 +103,8 @@ checks they keep.
 
 ### 1.6 Every contract broken at least once
 
-The rule of the private TLA+ project this fork serves: a check that passes proves little until a
-deliberately broken spec makes it fail, so every invariant is killed by a seeded fault there. A
-proved contract has the same weakness: `ensures result >= 0` on a `u64` is proved and says
+A check that passes proves little until a deliberately broken spec makes it fail, so every
+invariant should be killed by a seeded fault. A proved contract has the same weakness: `ensures result >= 0` on a `u64` is proved and says
 nothing. A subtler case came up in the fixture: under `if k < 0 { diff(k, -k) }` the kept
 requires `k >= -k` leaves one state, `k = i64 min`, so the ensures was proved for that one value,
 by a path no test takes. Three levels, cheapest first; the prover already has every piece they

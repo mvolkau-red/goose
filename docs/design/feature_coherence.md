@@ -1,0 +1,171 @@
+# Feature Coherence & Keyword Minimization Matrix
+
+Status: living architecture tracker (2026-12-03). Tracks every Goose core feature, fork addition,
+in-flight upgrade, and researched direction in one place so features reinforce each other instead
+of overlapping or bloating the language.
+
+Related deep dives:
+- [docs/fork_changes.md](../fork_changes.md) — what is on `fork` today
+- [research_elixir_types.md](research_elixir_types.md) — Elixir set-theoretic types, `guard` vs `requires`, lightweight formalization
+- [research_simd_swar_perf.md](research_simd_swar_perf.md) — Lemire playbook, SwissTable/Boost/SWAR-RH hash tables, Eduardo Madrid SWAR, alignment & prefetch
+- [research_meta_roc_roadmap.md](research_meta_roc_roadmap.md) — Staged metaprogramming (beyond Jai) & Roc-inspired platform boundaries / ergonomics
+- [deficiencies.md](deficiencies.md) — known gaps and open issues
+
+---
+
+## 1. Design Principle: Small Core, High Leverage
+
+Every feature added to the fork must pass three gates:
+
+1. **Multiplies existing primitives:** does it unlock faster/safer stdlib data structures, stronger
+   proofs, or simpler metaprograms by composing what Goose already has?
+2. **Near-zero keyword cost:** reuse existing tokens, contextual clauses, or one uniform `@note`
+   attribute rather than reserving new global keywords.
+3. **Zero-use overhead:** programs that do not use the feature pay **0 ms** front-end time and
+   generate **byte-identical C** (tracked by `bench/compile_cost.py`).
+
+---
+
+## 2. Master Feature Table
+
+Status legend: **Core** = upstream `aardappel/goose`; **Fork** = shipped on `fork`;
+**Next** = prioritized short-term implementation; **Planned** = staged roadmap item.
+
+### 2.1 Data Layout, Flat Memory & Foundational Collections
+
+| Feature | Status | Syntax / Surface | Feeds Into / Synergies | Notes / Overlap Check |
+|---|---|---|---|---|
+| Contiguous flat regions & data stacks | Core | `T[>..]`, `T[>..<]`, `T[..k]`, `T[]` | Zero-GC memory, top-of-stack SIMD overrun slack, `to_bytes`/`from_bytes` | Core Goose invariant; never break packed flat representation. |
+| Cursor slices on sequential arrays | Core | `s[a..b]` (`a` cursor-checked) | Variable-size element views without copying | Merged from upstream `3fcfb2fd`. |
+| Index & bound types | Core | `u32 in a`, `u32 upto a`, `as` | Zero-cost BCE, smaller 32-bit/16-bit relative indices instead of 64-bit pointers, intrusive flat graphs/trees | Replaces pointer-heavy structures when paired with `soa struct` and `reusable[]`. |
+| Reusable slot & slice pools | Core | `reusable`, `alloc_index`, `alloc_slice` | Flat arenas, intrusive index-linked structures, `own` handles | Pair with `u32 in pool` for compact, cache-friendly intrusive graphs/lists. |
+| `soa struct` (Structure of Arrays) | Fork | `soa struct R { ... }` | 1-byte hash-table `ctrl` column, SIMD-friendly columnar scans, intrusive parallel arrays (`next: u32`, `tag: u8`, `val: T`), one shared `.len` & bounds check | Unifies data-oriented layout without `root struct` boilerplate. |
+| Zero-size empty structs | Fork | `struct empty {}` | `set<K>` = `dictionary<K, empty>` with zero value storage | Eliminates maintaining separate hash-set vs hash-map codebases. |
+| Separated-tag `dictionary`, `ordered_dictionary`, `string_dictionary` | Fork | `stdlib/dictionary.goose` | Built directly on `soa struct` + `empty`; 1.7–1.9x faster misses today | Next: upgrade `tag: u32` -> 1-byte `ctrl` group probing (SwissTable). |
+| 64-byte `soa` column alignment | Next | Runtime (`gs_cols_place` `& ~63`, 0 syntax) | Guarantees 64B cache-line aligned 1-byte `ctrl` groups, bit-planes, and SIMD vectors | Avoids general `alignas(N)` on user packed structs. |
+| SwissTable-class `dictionary` & `set` | Next | `stdlib/dictionary.goose` + 3 runtime group ops | 16-slot SSE2/NEON/SWAR match, 87.5% load, tombstone-free erase, `prefetch_read`, `set` drops 12 B -> 9 B/slot | Reuses `soa struct`, `empty`, `ctz`, `prefetch_read`; optional SWAR-RH specialist for >90% load. |
+
+### 2.2 Array-Oriented, Branchless, SIMD & SWAR
+
+| Feature | Status | Syntax / Surface | Feeds Into / Synergies | Notes / Overlap Check |
+|---|---|---|---|---|
+| `bool` -> integer conversion | Fork | `cond as i64` / `as!` (`0` or `1`) | Branchless accumulation, write-then-advance `filter`/`retain`, mask building | Zero new keywords; reuses `as`. |
+| Bit arrays (`stdlib/bits.goose`) | Fork | `bits::from`, `and`/`or`/`xor`/`andnot`, `count`, `each_set` | Stage-1 classify-to-bitmask pipelines, dense set algebra, `ctz` walks | Pairs with `byte_mask64` and `x86-64-v2` hardware `popcnt`. |
+| Write-then-advance `filter` / `retain` | Fork | `stdlib/std.goose` | Branchless compaction using `bool as i64` | Avoids branch mispredictions on 50/50 predicates. |
+| Bit & word primitives | Core / Fork | `popcount`, `clz`, `ctz`, `mul_hi`, `mul_wide`, `load_le64/32`, `mul_add` | Portable 64-bit SWAR kernels, fast hashing, `parse_int`, `valid_utf8`, `each_split`, Schubfach float formatting | Enable `-march=x86-64-v2` default so `popcount`/`ctz` emit 1 instruction instead of helper loops. |
+| `simd for`, `simd fn`, `GS_IVDEP`, `restrict` | Core / Fork | `simd for`, `simd fn` | Auto-vectorized numeric/stencil loops + runtime AVX2/AVX-512 dispatch | Next: enable `simd fn` multi-versioning on GCC too (currently Clang-only). |
+| `par for` data parallelism | Fork | `par for i in a..b` | 64B cache-line chunking, compile-time disjoint-write check, abort-safe | Next: add `reduce(op)` + propagate caller BCE facts into outlined thunks (closes 1.5x 1-thread gap). |
+| `byte_mask64`, `prefetch_read`/`write`, `add_sat`/`sub_sat` | Next | `runtime_ext.h` + `stdlib/bits.goose` / `std.goose` | Unlocks simdjson/simdcsv 64-byte stage-1 scanning (reusing `gs_scan_any` SSSE3/NEON tables), hash/graph prefetching, saturating SIMD | Replaces need for raw target intrinsics or explicit `f32x8` vector types. |
+| Z3-verified `stdlib/swar.goose` | Next | Pure Goose + `#run` packed-field generator | Portable 8x–21x lane-parallelism (Eduardo Madrid / Knuth patterns) with mechanical Z3 bitvector proofs | Proves zero cross-lane borrow bugs at `-O0` (`--contracts-report`). |
+| BCE `i + K <= len` window elision | Next | Compiler (`src/bce.h`, 0 syntax) | Removes `load_le64` double-assert inside SWAR loops (3x speedup in `valid_utf8`, `parse_int`) | Pure optimizer win; zero language surface. |
+
+### 2.3 Safety, Ownership, Concurrency & Platform Boundaries
+
+| Feature | Status | Syntax / Surface | Feeds Into / Synergies | Notes / Overlap Check |
+|---|---|---|---|---|
+| Ownership (`own`, `take`, `replace`, `trusted fn`) | Fork | `own T&`, `take(x)`, `replace(x, v)`, `trusted fn` | Linear resource safety, owning pools, unforgeable Roc-style capabilities (`RootCap`, `Fs`, `Net`) | Keeps `own` unforgeable when paired with `sealed` fields. |
+| `sealed` struct fields | Fork | `sealed field: T` | Writable only by declaring file & `trusted fn`s; guards invariants in `dictionary` tags & capability tokens | Zero runtime cost; enforces abstraction boundaries. |
+| `--audit` reachability report | Fork | CLI `--audit` | Lists every `extern fn` and `trusted fn` reached, by file | Next: `--audit-policy` restricts `extern`/`trusted` to designated platform modules (Roc platform boundary). |
+| Share-nothing `thread_fn` & global queues | Core | `thread_fn`, `qput`, `qget<T>`, `qlimit` | Isolated OS workers with flat copy-on-send | Same logical isolation as BEAM actors, with flat-memory sympathy. |
+| Per-worker mailboxes & blocking TCP + wake | Fork | `mput`, `mput_all`, `mget`, `mpoll`, `os::worker_id`, `os::mail_fd`, `packages/tcp` + `tcp::watch` | Addressed worker messaging, idle SSE fan-out, TLA+-verified queue protocol (`addressed_queues.tla`) | Next: check `mput` message types against target `thread_fn`'s `mget` set; `@must_use` warning on bounded `mput`/`qput` `bool`. |
+| Deterministic simulation (`goose sim`) | Planned | `stdlib/cap.goose`, virtual clock/RNG/faults, `sometimes(expr)` | Replays multi-worker races & network faults byte-for-byte; V4 fire counters for kept checks | Built on `--audit-policy` + `own`/`sealed` capabilities + `thread_fn` mailboxes. |
+
+### 2.4 Contracts, Purity & Lightweight Formal Methods
+
+| Feature | Status | Syntax / Surface | Feeds Into / Synergies | Notes / Overlap Check |
+|---|---|---|---|---|
+| Function & loop contracts | Fork | Contextual `requires`, `ensures` (`result`, `old(e)`), `invariant` | Modular Z3 proving, `--z3-bounds`, `--contracts-prop` input filtering, V1/V2 mutation kills, Stage 2 `ct_add_requires` | **0 reserved keywords** (contextual after fn/loop header). Distinct from `guard` (§4.1). |
+| Checked `pure fn` | Fork | Contextual `pure fn` (`src/purity.h`) | Uninterpreted functions in Z3 (no state havoc), `--comptime-pure` `#run` sandboxing, safe constant folding, Roc-style pure core | One purity pass powers verification, comptime sandboxing, and future auto-const-eval. |
+| Z3 bitvector & array-length prover | Fork | `src/z3prove.h`, `--contracts-report`, `--z3-bounds`, `--contracts-mutate` | Mechanical wraparound bitvector proofs (SWAR, overflow freedom, bounds, loop invariants) + V1 vacuity & V2 mutant kills | Next: add `MatchExpr` modeling (first-match complement narrowing from Elixir) + dead-arm diagnostics. |
+| Property-test contract generator | Fork | `--contracts-prop` (`src/propgen.h`) | Tests array contents & nonlinear logic where Z3 is incomplete; complements Z3 with zero solver dependency | Measured 50/50 complementary kill power vs Z3 on 55 mutants. |
+| Small-integer exhaustive `match` & compiler-law tests | Next | `CheckMatch` (~20 LOC) + property test suite | Omit dead `_` on full `u8`/`i8` coverage; Elixir `lynx_stt`-style algebraic law checks on BCE, `NarrowCond`, `z3prove` without Lean | Lightweight engineering alternative to a Lean compiler proof. |
+
+### 2.5 Metaprogramming, Reflection & Tooling
+
+| Feature | Status | Syntax / Surface | Feeds Into / Synergies | Notes / Overlap Check |
+|---|---|---|---|---|
+| `const for` / `const if` + `fields<T>` / `variants<E>` | Core | `const for`, `fields<T>`, `variants<E>` | **Owns type-directed codegen:** `stdlib/derive.goose`, `hash_fields<T>`, `json`, `dust`, future `cli`/`csv` | Never duplicate this in `#run` text splicing. |
+| Stage 0 `#run` / `#insert` & baked values | Fork | `#insert #run`, `let X = #run`, `#import`, `#import_file`, `--comptime-strict`, `--comptime-pure`, `comptime.decl_*` | External schema/spec codegen, 1M-row zero-reparse baked tables, compile-time checks, content-addressed cache | Next: integer step budget (`--comptime-steps` on loops + calls) replacing wall-clock tick; `comptime.gensym`; `@const_check` on `pure fn`. |
+| Lightweight declaration metadata `@note` | Planned | `@name` / `@name(...)` | Unifies `@derive`, `@must_use`, `@const_check`, `@trace`, user lint tags into **one syntax** | Prevents keyword creep across tooling/verification features. |
+| Stage 1 read-only flat SoA reflection tables | Planned | `stdlib/comptime.goose` v2 (`TypeRow`, `FnRow`, `CallEdgeRow`, `EffectRow`, `BodyNodeRow`) | Lazy post-Purity export via `gs_ct_table`; powers Stage 2 lints, API diffing, instrumentation, codemods | Replaces Jai's fragile mutable `Code_Node*` message loop. |
+| Stage 2 `#check #run` & `build.goose` DAG | Planned | `#check #run`, `stdlib/build.goose` | Whole-program lints (`@must_use`, effect `forbids`), synthetic contract injection, cached build graphs in Goose | Runs read-only post-Purity; zero phase inversions. |
+| Stage 3 declarative instrumentation & `goose fix` | Planned | `insert_before`/`wrap_fn` (max 1 re-check); `goose fix --codemod` | Coverage, tracing, V2/V4 domain mutants, automated version-to-version AST migrations + `goose format` | Single bounded edit pass before Optimizer; deterministic byte-range `SourceEdit`s. |
+
+### 2.6 Ergonomics, Pattern Matching & Fearless Scripting
+
+| Feature | Status | Syntax / Surface | Feeds Into / Synergies | Notes / Overlap Check |
+|---|---|---|---|---|
+| `guard c else { ... }` & flow narrowing | Core | `guard` (`T_GUARD`), `if`/`while`/`assert` narrowing (`T?` -> `T&`) | Clean early-exit control flow without deep nesting; narrowing improvements automatically benefit `requires` too | Keep separate from `requires` (§4.1). |
+| `match` & closed-world case functions | Core | `match`, `fn f(x: E.V)` | O(1) tag jump table, exhaustive ADT checking | Next: `match` guards (`if cond`), `..=`, struct destructuring, multi-value & slice patterns. |
+| Fallible `?` and `??` sugar | Fork | `e?`, `e ?? fallback` | Eliminates `(T, bool)` boilerplate in parsers, I/O, and scripts | Next: extend to `T?`, Result ADTs, and `? Tag` error remap. |
+| `stdlib/derive.goose`, `json`, `dust` | Fork | `derive`, `json::read/write`, `dust::read/write`, `hash_fields<T>` | Zero-tree streaming typed serialization & hashing over `fields<T>`/`variants<E>` | Next: default `hash_fields<T>` fallback in `dictionary`; `stdlib/cli.goose` + `csv` on same `derive` walk. |
+| Fast local functions & trailing blocks | Core / Planned | `{ a, b => ... }`, nested `fn` | Zero-heap closures | Next: read-only captures by value + `restrict`, structural block dedup (-15%+ C lines), multi-return inference, `Point { x: 1, ..base }`. |
+| Fearless scripting & `expect` | Planned | `#!` shebang, `GOOSE_HOME/scripts` cache, `expect expr;` | <15 ms repeat script startup; inline/top-level pure `expect` checks cached by generated C hash | Aligns with upstream PR `#455` (`goose test`). |
+
+---
+
+## 3. Five Cross-Feature Synergy Loops
+
+Rather than isolated features, the table above forms five closed feedback loops:
+
+1. **Flat Data-Oriented Collections Loop:**
+   `soa struct` + 64-byte column alignment + zero-size `empty` + `u32 in a` index types +
+   `reusable[]` pools + SwissTable 1-byte `ctrl` group match -> yields both 9 B/slot sets,
+   cache-optimal dictionaries, and pointer-free intrusive graphs/trees out of the same primitives.
+2. **Branchless & Vectorized Compute Loop:**
+   `bool as i64` + `bits` + `load_le64`/`popcount`/`ctz` + `byte_mask64` + `x86-64-v2` +
+   `simd for`/`simd fn` + `par for` + Z3 bitvector proofs -> delivers Lemire/Madrid-class
+   throughput in portable Goose without raw intrinsics soup or target-specific vector types.
+3. **One Formal Core, Four Consumers Loop:**
+   `pure fn` + `requires`/`ensures`/`invariant` feeds (a) Z3 modular proving & `--z3-bounds`,
+   (b) `--contracts-prop` property tests, (c) V1/V2/V4 vacuity & mutation/fire checks, and
+   (d) `--comptime-pure` `#run` sandboxing. Every improvement to `NarrowCond` or `z3prove.h`
+   (like modeling `match`) lifts all four at once.
+4. **Zero-Duplication Metaprogramming Loop:**
+   `const for` + `stdlib/derive.goose` handles all per-type codegen (`hash`, `json`, `dust`,
+   `cli`, `csv`), while `#run` + Stage 1 flat SoA tables handle whole-program inspection,
+   external schemas, `build.goose`, instrumentation, and `goose fix` migrations.
+5. **Roc-Style Platform Boundary Loop:**
+   `pure fn` + `own` + `sealed` fields + `--audit-policy` + share-nothing `thread_fn` mailboxes
+   give effect sandboxing and deterministic simulation (`goose sim`) with zero effect-polymorphism
+   syntax.
+
+---
+
+## 4. Keyword Minimization & Overlap Audit
+
+### 4.1 Current Reserved Keyword Count (`src/lexer.h`)
+
+Goose has **45 reserved keywords** in `TOKENS_KEYWORDS` (including 12 primitive type names `bool`,
+`varint`, `i8..i64`, `u8..u64`, `f32`, `f64`).
+
+**Reserved keywords added by this fork so far: `0`.**
+Every fork addition uses a contextual identifier (`requires`, `ensures`, `invariant`, `old`,
+`result`, `pure`, `own`, `sealed`, `trusted`, `soa`, `par`), an existing `#` directive (`#run`,
+`#insert`, `#import`, `#import_file`), or an operator (`?`, `??`).
+
+### 4.2 Resolved Overlap Decisions
+
+| Question | Decision | Rationale |
+|---|---|---|
+| **`guard` vs `requires`** | **Keep distinct.** | `guard` is body-local control flow (caller allowed to fail; runs arbitrary `else` block; may be impure). `requires` is a pure caller-blame contract (0 reserved keywords; proven/erased at call sites by Z3; input filter for `--contracts-prop`). Because `requires` lowers to `if Q {} else { abort }`, `NarrowCond` already shares narrowing logic across `guard`, `if`, `assert`, and `requires`. See [research_elixir_types.md](research_elixir_types.md) §2.1. |
+| **`const for` vs `#insert #run`** | **Strict split.** | `const for` + `stdlib/derive.goose` owns type-directed generic derivation; `#run` owns external inputs, baked tables, and whole-program Stage 1–3 reflection. |
+| **`@note` vs per-feature keywords** | **One `@name(...)` syntax.** | Replaces separate keywords for `derive`, `must_use`, `const_check`, `trace`, `doc`, and custom lint tags. |
+| **Explicit SIMD vector types (`f32x8`) vs `simd for` + narrow ops** | **Skip `f32x8` for now.** | `simd for` + `GS_IVDEP` + `simd fn` + 4 narrow runtime helpers (`match_byte16`, `byte_mask64`, `add_sat`/`sub_sat`, `lut16`) capture the performance without vector-width ABI sprawl. |
+| **Set-theoretic union/intersection types or Lean backend** | **Skip.** | Contradicts Goose's flat known-size memory layout and fast-compile ethos. Steal Elixir's *engineering wins* instead (`match` complement narrowing in `z3prove.h`, full small-int exhaustiveness, dead-arm warnings, compiler-law property tests). |
+| **Jai mutable AST message loop vs staged SoA tables** | **Staged SoA tables.** | Read-only Stage 1 tables + bounded single-pass Stage 3 edits avoid compiler-ABI lock-in and re-entrant fixpoint bugs. |
+| **Planned new reserved keywords across entire roadmap** | **`0`.** | At most 3 contextual forms total: `@note(...)`, `#check`, and `expect`. |
+
+---
+
+## 5. Upstream & Fork Watch Integration
+
+Periodic checks run via `python3 scripts/upstream_watch.py` (tracking `aardappel/goose` commits,
+PRs, and active community forks):
+
+- **Recently merged from upstream (`3fcfb2fd`):** cursor slices on variable-size arrays, BCE
+  improvements, 64 MB main-thread stack, `EmitSpecInvoke` cleanup, LSP improvements.
+- **Upstream PRs to watch for alignment/reuse:**
+  - `#455` (`goose test`) — align our `expect` & C-hash test caching directly with upstream's runner.
+  - `#469` (`Defer fn coroutines`) — monitor interaction with `own`, `pure`, and `tcp::watch` async I/O.
+  - `#362` (handle views) — check synergy with `u32 in a` index handles and `soa struct`.

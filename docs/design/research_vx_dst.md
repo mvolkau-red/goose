@@ -5,7 +5,7 @@
 2026-11-30. Research note, no code, nothing built or run. Read with
 [contracts_smt_comptime.md](contracts_smt_comptime.md) section 1.6 (V1/V2/V3),
 [report_fork.md](report_fork.md), [research_contracts_roadmap.md](research_contracts_roadmap.md)
-(R1-R8), [child_threads.md](child_threads.md) 4.6-4.7, spec section 11.2, and the private TLA+ project's rule list. Code facts are from `src/runtime/runtime_threads.h`, `runtime_os.h` and
+(R1-R8), [child_threads.md](child_threads.md) 4.6-4.7, spec section 11.2, and fault-injection TLA+ verification practices. Code facts are from `src/runtime/runtime_threads.h`, `runtime_os.h` and
 `docs/stdlib.md`. External sources marked **[memory]** were not fetched and must be checked before
 they are quoted; the rest were checked by a web search on this date.
 
@@ -17,7 +17,7 @@ they are quoted; the rest were checked by a web search on this date.
 | **TigerBeetle's VOPR** (Viewstamped Operation Replicator) and TigerStyle | The idea the ladder carries out at run time is VOPR's: thousands of assertions, a seeded simulator whose faults make them fire, and "coverage marks" that test a branch was taken **[memory]**. A spoken "V-O-P-R" can shrink to "Vx" | ~25% |
 | Antithesis / Moonpool `sometimes` and reachability assertions | The closest *named* form of "a check that must fire at least once": a `sometimes` assertion fails the run if it is never true across all iterations; an `unreachable` one if it is ever hit ([Antithesis](https://antithesis.com/docs/properties_assertions/assertions/), [Moonpool](https://pierrez.github.io/moonpool/part3-building/14-always-sometimes.html)) | ~5% as the name, high as the idea |
 | V language, Vale, Verus, VeriFast, Viper | Provers or languages; none has "kill each invariant once" as its signature. Verus and Viper already sit in the roadmap's gap table | <2% each |
-| A literal "Vx" methodology | No hit on the web; no hit for `vx`, `vopr`, `tigerbeetle`, `tigerstyle`, `antithesis` in `C:\rnd\*.md`, review-improvements, tla/docs, tla/.scratch, cursor-memory*, goose/docs | none found |
+| A literal "Vx" methodology | No hit on the web or in local design notes | none found |
 
 Working reading: **Vx is the V ladder, and its lineage is mutation testing plus TigerBeetle-style
 simulation.** The rest of this note extends the ladder with two run-time rungs, V4 and V5, built on a
@@ -25,9 +25,9 @@ deterministic simulator. Ask the owner once; if he meant VOPR, the plan below is
 
 The ladder today, and the gap: V1 and V2 judge clauses with Z3, V3 (not built) mutates the *code*
 and runs the tests. Nothing mutates the *environment*: a kept check that only a lost message, a
-full queue, a failed write or a late timeout can reach is never shown to fire. the project's rule list closes the
-same gap for TLA+ by seeding faults into specs; the Goose programs that implement those specs
-have no equivalent.
+full queue, a failed write or a late timeout can reach is never shown to fire. Seeding faults into
+TLA+ models closes that gap at the specification level; Goose programs implementing those protocols
+have no equivalent yet.
 
 ## 2. Ideas worth taking
 
@@ -125,8 +125,8 @@ behavior of the spec matches the log. Here:
   events (`trace_event(name, flat values)`) at the points the model's actions mark.
 - The checker is the fork's own gtlc (the TLA+ checker's `engine.goose`): its `hook_next` restricted to the
   successors that match the next logged event. A BFS over a narrow band, seconds per trace, no JVM.
-- First target: an outbox model, which has a TLA+ model, 9+59 seeded faults in the private TLA+ project and the
-  action-as-contract fixture (kept with the private TLA+ checker); a small Goose outbox with
+- First target: a generic transactional outbox TLA+ model with seeded faults and action-as-contract
+  fixtures; a small Goose outbox with
   worker threads and a "wallet" worker is the implementation under sim.
 - Kill matrix both ways: a V3 mutant of the Goose outbox must be rejected by V5 (the spec kills
   it) or by a V4 check; a TLA+ seeded fault mirrored into the code must show the same rule broken.

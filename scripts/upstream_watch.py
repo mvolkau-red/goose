@@ -16,7 +16,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 STATE = ROOT / ".work/upstream_state.json"
 DIGEST = ROOT / ".work/upstream_digest.md"
 # What the fork works on (docs/design/report_fork.md): a hit is worth reading before coding.
-TOPICS = r"contract|requires|ensures|invariant|z3|smt|prov(e|ing)|comptime|compile.time|#run|metaprog|"          r"sort|simd|vectori|par for|parallel|false sharing|bounds.check|bce|jit|tinycc|tla"
+TOPICS = (
+    r"contract|requires|ensures|invariant|\bz3\b|smt|prov(e|ing)|comptime|compile.time|#run|metaprog|"
+    r"\bsort|simd|vectori|par for|parallel|false sharing|bounds.check|\bbce\b|\bjit\b|tinycc|tla|"
+    r"\bsoa\b|swar|dict|hash|pure|own|sealed|coroutine|test"
+)
 # Files only the fork's features live in or lean on (not main.cpp or codegen, which every PR touches).
 FILES = ("src/z3prove.h", "src/bce.h", "src/jit.h", "src/format.h", "stdlib/std.goose")
 
@@ -67,6 +71,40 @@ def main():
     out += ["", "## Issues updated since then", ""]
     for i in sorted(issues, key=lambda i: i["number"]):
         out.append(f"{'!' if hot(i['title']) else ' '} #{i['number']} {i['state'].lower()} {i['title']} {i['url']}")
+
+    out += ["", "## Active community forks (non-self, branches ahead of upstream/master)", ""]
+    try:
+        forks = gh_json("api", f"repos/{REPO}/forks?sort=newest&per_page=20")
+        forks.sort(key=lambda f: f.get("pushed_at") or "", reverse=True)
+        forks = forks[:12]
+        found_fork = False
+        for f in forks:
+            full = f.get("full_name", "")
+            if not full or full.lower().startswith("mvolkau-red/"):
+                continue
+            pushed = (f.get("pushed_at") or "")[:10]
+            try:
+                branches = gh_json("api", f"repos/{full}/branches?per_page=15")
+            except Exception:
+                branches = []
+            for b in branches:
+                bname = b.get("name", "")
+                if not bname:
+                    continue
+                try:
+                    cmp = gh_json("api", f"repos/{REPO}/compare/master...{full.split('/')[0]}:{bname}")
+                    ahead = cmp.get("ahead_by", 0)
+                except Exception:
+                    ahead = 0
+                if ahead > 0:
+                    found_fork = True
+                    mark = "!" if hot(bname) else " "
+                    out.append(f"{mark} {full}:{bname} (pushed {pushed}, +{ahead} commit(s)) https://github.com/{full}/tree/{bname}")
+        if not found_fork:
+            out.append("(none ahead of master among recent forks)")
+    except Exception as e:
+        out.append(f"(fork scan skipped: {e})")
+
     text = "\n".join(out) + "\n"
     DIGEST.parent.mkdir(exist_ok=True)
     DIGEST.write_text(text, encoding="utf-8")

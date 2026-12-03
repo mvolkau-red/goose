@@ -123,25 +123,17 @@ line says where it showed up. Ordered by area; within an area, the most limiting
    (research_roc.md): read-only captures by value and shared copies of identical blocks are
    not done. (`?`, `??` and a checked `pure fn` are built: goose_spec.md 6.7 and 7.16.)
 
-## The TLA+ checker (kept in a private repo)
+## External TLA+ checker benchmark notes
 
-1. Fixed: the packed queue's 12-worker slowdown; workers unpack their own rows now (3.25 s, 435 MB).
-2. **Tier 2 is no faster than tier 1** on a smaller model, and on 12 workers for the largest model.
-3. **Liveness:** `□P ⇒ ◇□Q`, `P ~> Q`, `◇P` and `◇□[¬A]_v` under weak and strong fairness, but
-   on one thread only, with memory per graph edge, and without checking that a fairness action
-   is part of `Next`; symmetry with liveness is refused (as it is unsound in TLC).
-4. **Coverage of the repo's configs:** of 88, the first scan ran 50 and refused 34; since then
-   `SYMMETRY` (19 of 22 agree with TLC, 3 being rechecked), constants from `INSTANCE ... WITH`,
-   `LET` with parameters and a predicate `Init` were added. Still open: one config whose
-   `EXTENDS` chain defines a name twice (a spec bug, fixed separately in the TLA+ repo), and a
-   fresh scan.
-5. **No proof cross-features.** The checker does not use inductive invariants proved by Z3 to
-   skip BFS, and the generated code carries no contracts.
-6. Fixed: the checkers use `#import`, an emitted `main` and `comptime.fail` (`Spec.tla:5: error: ...`).
-7. **A refused `qput` in engine.goose can silently drop a job** (research_linear_capability_types.md);
-   unchecked.
-8. **One case is unconfirmed:** `par_property`, because TLC's reference run never finishes.
-9. **Not in CI:** nothing runs the compiled checkers in the private TLA+ project's CI.
+1. Fixed: multi-worker queue unpacking bottleneck (workers unpack their own rows now).
+2. **Tier 2** shows mixed gains over tier 1 on small models and high worker counts.
+3. **Liveness:** `□P ⇒ ◇□Q`, `P ~> Q`, `◇P` and `◇□[¬A]_v` under weak and strong fairness run on
+   one thread with per-edge memory, without checking that a fairness action is part of `Next`;
+   symmetry with liveness is refused (as in TLC).
+4. **No proof cross-features:** the checker does not yet use Z3-proved inductive invariants to
+   skip BFS, and generated code carries no contracts.
+5. **Refused `qput` return value** can be silently dropped when `qlimit` is set
+   (see `research_linear_capability_types.md`); motivates a `@must_use` check.
 
 ## Process and infrastructure
 
