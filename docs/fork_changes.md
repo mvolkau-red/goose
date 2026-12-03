@@ -59,6 +59,12 @@ measured with `bench/compile_cost.py`.
 - Release x86-64 builds default to `-march=x86-64-v2` (respecting explicit `-march=`/`-mcpu=`),
   giving hardware `popcnt`/`pshufb`/SSE4.2 (`bits::count` 3.45x faster); `simd fn` AVX2/AVX-512
   dispatch now builds under both GCC and Clang, and `par for` pool counters are cache-line padded.
+- Portable hardware-backed primitives (`byte_mask64`, `bits::from_byte_set` — 6.4x faster on 10 MB
+  JSON structural scan, `match_byte16`, `match_high_bit16`, `prefetch_read`/`prefetch_write`,
+  `add_sat`/`sub_sat`), Z3-verified `stdlib/swar.goose` (11/11 kernels proved at `-O0`), and
+  `stdlib/swiss_dictionary.goose` (aligned 16-byte SIMD `ctrl: u8` groups on 64 B-aligned `soa`,
+  87.5% load, 9 B/slot sets, tombstone-free `WasNeverFull` erase, in-place rehash; up to 3.8x
+  faster iteration, 1.6x faster sets/misses, and up to 2.35x less RAM at high load).
 - An empty struct takes 0 bytes as a field: `set` is `dictionary<K, empty>`, 12 B per u64 slot.
 - The dictionary keeps its tags apart from its key-value slots: misses 1.7-1.9x faster at 1M.
 - `ordered_dictionary` (insertion order, iteration 4-10x faster) and `string_dictionary` (owns

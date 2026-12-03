@@ -1344,3 +1344,24 @@ GS_API void gs_out_bytes(const uint8_t *p, int64_t len);
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set);
 GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t d,
                             const void *b);
+GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set);
+
+/* Cache-line prefetch hints behind prefetch_read / prefetch_write. */
+static inline void gs_prefetch_read(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __builtin_prefetch(p, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}
+static inline void gs_prefetch_write(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __builtin_prefetch(p, 1, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}

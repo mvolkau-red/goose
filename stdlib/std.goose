@@ -223,6 +223,50 @@ fn load_le32(s: u8[:], i: i64) -> u64 {
     return load_detail::le32(s, i);
 }
 
+// 16-byte group compare and high-bit extraction into a 16-bit mask (bit k for
+// s[i + k]). SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere.
+pure extern fn load_detail::match_byte16(s: const u8[:], i: i64, b: u8) -> u32 = "gs_match_byte16";
+pure extern fn load_detail::match_high_bit16(s: const u8[:], i: i64) -> u32 = "gs_match_high_bit16";
+fn match_byte16(s: const u8[:], i: i64, b: u8) -> u32 {
+    assert(i >= 0 && i <= s.len - 16);
+    return load_detail::match_byte16(s, i, b);
+}
+fn match_high_bit16(s: const u8[:], i: i64) -> u32 {
+    assert(i >= 0 && i <= s.len - 16);
+    return load_detail::match_high_bit16(s, i);
+}
+
+// Saturating addition and subtraction: clamp at the type's bounds instead of
+// wrapping. Branchless idioms auto-vectorize to paddusb/psubusb/paddsw inside simd for.
+fn add_sat(a: u8, b: u8) -> u8 { let s = a + b; if s < a { return 255; } return s; }
+fn sub_sat(a: u8, b: u8) -> u8 { if a <= b { return 0; } return a - b; }
+fn add_sat(a: u16, b: u16) -> u16 { let s = a + b; if s < a { return 65535; } return s; }
+fn sub_sat(a: u16, b: u16) -> u16 { if a <= b { return 0; } return a - b; }
+fn add_sat(a: u32, b: u32) -> u32 { let s = a + b; if s < a { return 4294967295; } return s; }
+fn sub_sat(a: u32, b: u32) -> u32 { if a <= b { return 0; } return a - b; }
+fn add_sat(a: u64, b: u64) -> u64 { let s = a + b; if s < a { return 0xFFFFFFFFFFFFFFFF; } return s; }
+fn sub_sat(a: u64, b: u64) -> u64 { if a <= b { return 0; } return a - b; }
+fn add_sat(a: i8, b: i8) -> i8 { clamp((a as i64) + b, -128, 127) as! i8 }
+fn sub_sat(a: i8, b: i8) -> i8 { clamp((a as i64) - b, -128, 127) as! i8 }
+fn add_sat(a: i16, b: i16) -> i16 { clamp((a as i64) + b, -32768, 32767) as! i16 }
+fn sub_sat(a: i16, b: i16) -> i16 { clamp((a as i64) - b, -32768, 32767) as! i16 }
+fn add_sat(a: i32, b: i32) -> i32 { clamp((a as i64) + b, -2147483648, 2147483647) as! i32 }
+fn sub_sat(a: i32, b: i32) -> i32 { clamp((a as i64) - b, -2147483648, 2147483647) as! i32 }
+fn add_sat(a: i64, b: i64) -> i64 {
+    let s = ((a as! u64) + (b as! u64)) as! i64;
+    if ((a ^ s) & (b ^ s)) < 0 {
+        return if a < 0 { -9223372036854775807 - 1 } else { 9223372036854775807 };
+    }
+    return s;
+}
+fn sub_sat(a: i64, b: i64) -> i64 {
+    let d = ((a as! u64) - (b as! u64)) as! i64;
+    if ((a ^ b) & (a ^ d)) < 0 {
+        return if a < 0 { -9223372036854775807 - 1 } else { 9223372036854775807 };
+    }
+    return d;
+}
+
 // Bytes, 8 at a time: one multiply and a rotate per word but the last,
 // which is the final 8 bytes (overlapping the words before) or, for a short
 // s, its bytes gathered into one word, and the length is the seed. The last
@@ -617,6 +661,10 @@ pure extern fn find_byte(s: const u8[:], b: u8) -> i64 = "gs_find_byte";
 
 // The first i with s[i] in the set, -1 if none.
 extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 = "gs_find_any";
+
+// Bitmask of the first min(s.len, 64) bytes of s that belong to `set`
+// (bit k set iff s[k] in set; bits at and above s.len are 0).
+extern fn byte_mask64(s: const u8[:], set: const ByteSet&) -> u64 = "gs_byte_mask64";
 
 // find_pair, but for its check of d.
 extern fn byte_set_pair(s: const u8[:], a: const ByteSet&, d: i64,

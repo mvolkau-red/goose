@@ -97,6 +97,20 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         case B_EXIT:
             L("gs_exit(", GenX(an[0]), ");");
             return {};
+        case B_PREFETCH_READ:
+        case B_PREFETCH_WRITE: {
+            auto lv = GenLoc(an[0]);
+            if (lv.t && IsPlainRef(lv.t)) DerefLoc(lv);
+            auto fn = c->builtin == B_PREFETCH_READ ? "gs_prefetch_read" : "gs_prefetch_write";
+            if (!lv.colbase.empty()) {
+                L(fn, "(", lv.colbase, ");");
+            } else if (!lv.val) {
+                L(fn, "(", lv.s, ");");
+            } else if (!lv.s.empty() && (!lv.t || !ZeroField(lv.t))) {
+                L(fn, "(&(", lv.s, "));");
+            }
+            return {};
+        }
         case B_COPY: {
             if (c->exprtype->kind != TY_SLICE)
                 return { LoadLoc(GenLoc(an[0]), c->exprtype, ln) };

@@ -1512,6 +1512,7 @@ static GS_SSSE3 GS_INLINE __m128i gs_bsm_tables(const gs_bsm *m, __m128i x) {
    first k positions and GS_BMASK_FIRST is the first that is left. */
 typedef unsigned gs_bmask;
 #define GS_BMASK(v) ((unsigned)_mm_movemask_epi8(v))
+#define GS_BMASK16(v) ((uint32_t)_mm_movemask_epi8(v))
 #define GS_BMASK_DROP(m, k) ((m) >> (k))
 #define GS_BMASK_FIRST(m) gs_ctz32(m)
 
@@ -1579,6 +1580,11 @@ static GS_INLINE uint64_t gs_bmask_neon(uint8x16_t v) {
     return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(v), 4)), 0);
 }
 #define GS_BMASK(v) gs_bmask_neon(v)
+static GS_INLINE uint32_t gs_bmask16_neon(uint8x16_t v) {
+    uint8x16_t m = vandq_u8(v, vld1q_u8(gs_bsm_bits));
+    return (uint32_t)vaddv_u8(vget_low_u8(m)) | ((uint32_t)vaddv_u8(vget_high_u8(m)) << 8);
+}
+#define GS_BMASK16(v) gs_bmask16_neon(v)
 #define GS_BMASK_DROP(m, k) ((m) >> (4 * (k)))
 #define GS_BMASK_FIRST(m) (__builtin_ctzll(m) >> 2)
 
@@ -1672,6 +1678,35 @@ static int64_t gs_scan_pair_blocks(const uint8_t *p, int64_t np, const gs_bytese
         default: return gs_scan_pair_k(p, np, a, d, b, 4, 4);
     }
 }
+
+static GS_INLINE uint64_t gs_scan_mask64_k(const uint8_t *p, const gs_byteset *s, int ks) {
+    gs_bsm m;
+    gs_bsm_init(&m, s, 0);
+    uint64_t m0 = GS_BMASK16(gs_bsm_test(&m, ks, GS_LOAD(p)));
+    uint64_t m1 = GS_BMASK16(gs_bsm_test(&m, ks, GS_LOAD(p + 16)));
+    uint64_t m2 = GS_BMASK16(gs_bsm_test(&m, ks, GS_LOAD(p + 32)));
+    uint64_t m3 = GS_BMASK16(gs_bsm_test(&m, ks, GS_LOAD(p + 48)));
+    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+}
+
+static GS_SSSE3 uint64_t gs_scan_mask64_tables(const uint8_t *p, const gs_byteset *s) {
+    gs_bsm m;
+    gs_bsm_init(&m, s, 1);
+    uint64_t m0 = GS_BMASK16(gs_bsm_tables(&m, GS_LOAD(p)));
+    uint64_t m1 = GS_BMASK16(gs_bsm_tables(&m, GS_LOAD(p + 16)));
+    uint64_t m2 = GS_BMASK16(gs_bsm_tables(&m, GS_LOAD(p + 32)));
+    uint64_t m3 = GS_BMASK16(gs_bsm_tables(&m, GS_LOAD(p + 48)));
+    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+}
+
+static uint64_t gs_scan_mask64_blocks(const uint8_t *p, const gs_byteset *s) {
+    switch (s->kind) {
+        case 1: return gs_scan_mask64_k(p, s, 1);
+        case 2: return gs_scan_mask64_k(p, s, 2);
+        case 3: return gs_scan_mask64_k(p, s, 3);
+        default: return gs_scan_mask64_k(p, s, 4);
+    }
+}
 #endif
 
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set) {
@@ -1685,6 +1720,30 @@ GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set) {
     if (n >= 16) return s->kind != 5 ? gs_scan_any_blocks(p, n, s) : gs_scan_any_tables(p, n, s);
 #endif
     return gs_scan_any_bytes(p, n, s);
+}
+
+GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set) {
+    const gs_byteset *s = (const gs_byteset *)set;
+    if (n <= 0) return 0;
+    if (n > 64) n = 64;
+    if (s->kind == 0) {
+        if (!s->invert) return 0;
+        return n == 64 ? ~(uint64_t)0 : ((uint64_t)1 << n) - 1;
+    }
+#ifdef GS_SCAN_SSE2
+    if (n == 64) {
+        if (s->kind != 5) return gs_scan_mask64_blocks(p, s);
+        if (gs_cpu_ssse3) return gs_scan_mask64_tables(p, s);
+    }
+#elif defined(GS_SCAN_NEON)
+    if (n == 64) {
+        return s->kind != 5 ? gs_scan_mask64_blocks(p, s) : gs_scan_mask64_tables(p, s);
+    }
+#endif
+    uint64_t r = 0;
+    for (int64_t i = 0; i < n; i++)
+        if (s->members[p[i]]) r |= (uint64_t)1 << i;
+    return r;
 }
 
 GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t d,

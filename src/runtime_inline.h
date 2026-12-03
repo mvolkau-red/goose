@@ -1475,6 +1475,28 @@ R"GSRT(/* Byte search behind std's find_any and find_pair (runtime_impl.h): the
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set);
 GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t d,
                             const void *b);
+GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set);
+
+)GSRT"
+R"GSRT(/* Cache-line prefetch hints behind prefetch_read / prefetch_write. */
+static inline void gs_prefetch_read(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __builtin_prefetch(p, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}
+static inline void gs_prefetch_write(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __builtin_prefetch(p, 1, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}
 )GSRT"
     ) },
     { "runtime_impl.h", string_view(
@@ -3101,6 +3123,7 @@ R"GSRT(/* A block's members as a mask, bit i for byte i; GS_BMASK_DROP removes t
    first k positions and GS_BMASK_FIRST is the first that is left. */
 typedef unsigned gs_bmask;
 #define GS_BMASK(v) ((unsigned)_mm_movemask_epi8(v))
+#define GS_BMASK16(v) ((uint32_t)_mm_movemask_epi8(v))
 #define GS_BMASK_DROP(m, k) ((m) >> (k))
 #define GS_BMASK_FIRST(m) gs_ctz32(m)
 
@@ -3177,6 +3200,11 @@ static GS_INLINE uint64_t gs_bmask_neon(uint8x16_t v) {
     return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(v), 4)), 0);
 }
 #define GS_BMASK(v) gs_bmask_neon(v)
+static GS_INLINE uint32_t gs_bmask16_neon(uint8x16_t v) {
+    uint8x16_t m = vandq_u8(v, vld1q_u8(gs_bsm_bits));
+    return (uint32_t)vaddv_u8(vget_low_u8(m)) | ((uint32_t)vaddv_u8(vget_high_u8(m)) << 8);
+}
+#define GS_BMASK16(v) gs_bmask16_neon(v)
 #define GS_BMASK_DROP(m, k) ((m) >> (4 * (k)))
 #define GS_BMASK_FIRST(m) (__builtin_ctzll(m) >> 2)
 
@@ -3281,6 +3309,38 @@ R"GSRT(static int64_t gs_scan_pair_blocks(const uint8_t *p, int64_t np, const gs
         default: return gs_scan_pair_k(p, np, a, d, b, 4, 4);
     }
 }
+
+)GSRT"
+R"GSRT(static GS_INLINE uint64_t gs_scan_mask64_k(const uint8_t *p, const gs_byteset *s, int ks) {
+    gs_bsm m;
+    gs_bsm_init(&m, s, 0);
+    uint64_t m0 = GS_BMASK16(gs_bsm_test(&m, ks, GS_LOAD(p)));
+    uint64_t m1 = GS_BMASK16(gs_bsm_test(&m, ks, GS_LOAD(p + 16)));
+    uint64_t m2 = GS_BMASK16(gs_bsm_test(&m, ks, GS_LOAD(p + 32)));
+    uint64_t m3 = GS_BMASK16(gs_bsm_test(&m, ks, GS_LOAD(p + 48)));
+    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+}
+
+)GSRT"
+R"GSRT(static GS_SSSE3 uint64_t gs_scan_mask64_tables(const uint8_t *p, const gs_byteset *s) {
+    gs_bsm m;
+    gs_bsm_init(&m, s, 1);
+    uint64_t m0 = GS_BMASK16(gs_bsm_tables(&m, GS_LOAD(p)));
+    uint64_t m1 = GS_BMASK16(gs_bsm_tables(&m, GS_LOAD(p + 16)));
+    uint64_t m2 = GS_BMASK16(gs_bsm_tables(&m, GS_LOAD(p + 32)));
+    uint64_t m3 = GS_BMASK16(gs_bsm_tables(&m, GS_LOAD(p + 48)));
+    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+}
+
+)GSRT"
+R"GSRT(static uint64_t gs_scan_mask64_blocks(const uint8_t *p, const gs_byteset *s) {
+    switch (s->kind) {
+        case 1: return gs_scan_mask64_k(p, s, 1);
+        case 2: return gs_scan_mask64_k(p, s, 2);
+        case 3: return gs_scan_mask64_k(p, s, 3);
+        default: return gs_scan_mask64_k(p, s, 4);
+    }
+}
 #endif
 
 )GSRT"
@@ -3295,6 +3355,31 @@ R"GSRT(GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set) 
     if (n >= 16) return s->kind != 5 ? gs_scan_any_blocks(p, n, s) : gs_scan_any_tables(p, n, s);
 #endif
     return gs_scan_any_bytes(p, n, s);
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set) {
+    const gs_byteset *s = (const gs_byteset *)set;
+    if (n <= 0) return 0;
+    if (n > 64) n = 64;
+    if (s->kind == 0) {
+        if (!s->invert) return 0;
+        return n == 64 ? ~(uint64_t)0 : ((uint64_t)1 << n) - 1;
+    }
+#ifdef GS_SCAN_SSE2
+    if (n == 64) {
+        if (s->kind != 5) return gs_scan_mask64_blocks(p, s);
+        if (gs_cpu_ssse3) return gs_scan_mask64_tables(p, s);
+    }
+#elif defined(GS_SCAN_NEON)
+    if (n == 64) {
+        return s->kind != 5 ? gs_scan_mask64_blocks(p, s) : gs_scan_mask64_tables(p, s);
+    }
+#endif
+    uint64_t r = 0;
+    for (int64_t i = 0; i < n; i++)
+        if (s->members[p[i]]) r |= (uint64_t)1 << i;
+    return r;
 }
 
 )GSRT"
@@ -5090,6 +5175,9 @@ static int64_t gs_find_byte(sl_u8 s, uint8_t b) {
 static int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
     return gs_scan_pair(s.data, s.len, a, d, b);
 }
+static uint64_t gs_byte_mask64(sl_u8 s, const void *set) {
+    return gs_scan_mask64(s.data, s.len, set);
+}
 
 )GSRT"
 R"GSRT(/* std's popcount, clz and ctz (64 for zero): the instruction where the C
@@ -5202,6 +5290,71 @@ static uint64_t gs_load_le32(sl_u8 s, int64_t i) {
 #endif
     return v;
 }
+
+)GSRT"
+R"GSRT(/* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
+   extraction into a 16-bit mask (bit k = lane k). The caller has checked
+   0 <= i <= s.len - 16. SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere. */
+#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
+#include <emmintrin.h>
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+    __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
+    return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)b)));
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+    __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
+    return (uint32_t)_mm_movemask_epi8(g);
+}
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+#include <arm_neon.h>
+static uint32_t gs_neon_pack16(uint8x16_t mask) {
+    static const uint8_t w[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t m = vandq_u8(mask, vld1q_u8(w));
+    return (uint32_t)vaddv_u8(vget_low_u8(m)) | ((uint32_t)vaddv_u8(vget_high_u8(m)) << 8);
+}
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+    return gs_neon_pack16(vceqq_u8(vld1q_u8(s.data + i), vdupq_n_u8(b)));
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+    return gs_neon_pack16(vcltzq_s8(vld1q_s8((const int8_t *)(s.data + i))));
+}
+#else
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t r = 0;
+    for (int k = 0; k < 16; k++)
+        if (s.data[i + k] == b) r |= 1u << k;
+    return r;
+#else
+    uint64_t w0, w1;
+    memcpy(&w0, s.data + i, 8);
+    memcpy(&w1, s.data + i + 8, 8);
+    const uint64_t L = 0x0101010101010101ULL, H = 0x8080808080808080ULL;
+    uint64_t needle = L * b;
+    uint64_t d0 = w0 ^ needle, m0 = H & ~(d0 | ((d0 | H) - L));
+    uint64_t d1 = w1 ^ needle, m1 = H & ~(d1 | ((d1 | H) - L));
+    uint32_t r0 = (uint32_t)(((m0 >> 7) * 0x0102040810204080ULL) >> 56);
+    uint32_t r1 = (uint32_t)(((m1 >> 7) * 0x0102040810204080ULL) >> 56);
+    return r0 | (r1 << 8);
+#endif
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t r = 0;
+    for (int k = 0; k < 16; k++)
+        if (s.data[i + k] & 0x80) r |= 1u << k;
+    return r;
+#else
+    uint64_t w0, w1;
+    memcpy(&w0, s.data + i, 8);
+    memcpy(&w1, s.data + i + 8, 8);
+    const uint64_t H = 0x8080808080808080ULL;
+    uint32_t r0 = (uint32_t)((((w0 & H) >> 7) * 0x0102040810204080ULL) >> 56);
+    uint32_t r1 = (uint32_t)((((w1 & H) >> 7) * 0x0102040810204080ULL) >> 56);
+    return r0 | (r1 << 8);
+#endif
+}
+#endif
 
 )GSRT"
 R"GSRT(/* std's rotl, rotr and byte_swap, so each is one instruction rather than an

@@ -263,6 +263,14 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
         }
         case B_TAKE: return CheckTake(c, args);
         case B_REPLACE: return CheckReplace(c, args);
+        case B_PREFETCH_READ:
+        case B_PREFETCH_WRITE: {
+            auto av = CheckV(args[0], nullptr);
+            args[0]->exprtype = av.type;
+            if (!av.lvalue && !IsPlainRef(av.type))
+                Error(c, cat(d.name, " takes a stored value or reference, not a temporary"));
+            return VoidVal();
+        }
         case B_COPY: {
             // copy(x): a fresh value from stored one (§4.1), for the
             // destinations that never copy implicitly.

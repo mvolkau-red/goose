@@ -35,6 +35,17 @@ fn from<T, F>(xs: T[:]) -> mask {
     return m;
 }
 
+// Bit i of the result is s[i] in set: 64 bytes per call via SIMD/table lookup.
+fn from_byte_set(s: const u8[:], set: const ByteSet&) -> mask {
+    var m = mask { len: s.len };
+    var i = 0;
+    while i < s.len {
+        m.words.push(byte_mask64(s[i..], set));
+        i += 64;
+    }
+    return m;
+}
+
 fn get(m: const mask&, i: i64) -> bool {
     assert(i >= 0 && i < m.len);
     return (m.words[i / 64] >> (i % 64) & 1) == 1;

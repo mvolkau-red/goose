@@ -4659,6 +4659,7 @@ standard library, written in Goose under `stdlib/` and documented in
 | `assert(c)` | aborts unless `c`, a `bool` or an optional, which it narrows | [20](#stopping-the-program) |
 | `abort(msg)`, `exit(code)` | end the program; neither returns | [20](#stopping-the-program) |
 | `copy(x) -> T` | a fresh copy of the stored value `x` names | [4](#copies-are-visible) |
+| `prefetch_read(x)`, `prefetch_write(x)` | non-faulting cache-line prefetch hints for stored value or reference `x` | [25](#25-builtins) |
 | `default<T>() -> T` | the value a fixed-size `T` has before anything is written to it, declared defaults applied | [8](#field-defaults) |
 | `take(place) -> own T`, `replace(place, v) -> own T` | the own value a place holds, leaving it empty or holding `v` | [14](#owning-handles) |
 | `hardware_threads()`, `thread_spawn(worker, args…)`, `thread_spawn_contained(worker, args…)`, `thread_wait(id)`, `thread_wait(id, msg)` | workers | [22](#22-threads) |

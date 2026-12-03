@@ -209,6 +209,9 @@ static int64_t gs_find_byte(sl_u8 s, uint8_t b) {
 static int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
     return gs_scan_pair(s.data, s.len, a, d, b);
 }
+static uint64_t gs_byte_mask64(sl_u8 s, const void *set) {
+    return gs_scan_mask64(s.data, s.len, set);
+}
 
 /* std's popcount, clz and ctz (64 for zero): the instruction where the C
    compiler has one, and counting under TinyCC. MSVC's popcount is an
@@ -318,6 +321,70 @@ static uint64_t gs_load_le32(sl_u8 s, int64_t i) {
 #endif
     return v;
 }
+
+/* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
+   extraction into a 16-bit mask (bit k = lane k). The caller has checked
+   0 <= i <= s.len - 16. SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere. */
+#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
+#include <emmintrin.h>
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+    __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
+    return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)b)));
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+    __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
+    return (uint32_t)_mm_movemask_epi8(g);
+}
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+#include <arm_neon.h>
+static uint32_t gs_neon_pack16(uint8x16_t mask) {
+    static const uint8_t w[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t m = vandq_u8(mask, vld1q_u8(w));
+    return (uint32_t)vaddv_u8(vget_low_u8(m)) | ((uint32_t)vaddv_u8(vget_high_u8(m)) << 8);
+}
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+    return gs_neon_pack16(vceqq_u8(vld1q_u8(s.data + i), vdupq_n_u8(b)));
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+    return gs_neon_pack16(vcltzq_s8(vld1q_s8((const int8_t *)(s.data + i))));
+}
+#else
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t r = 0;
+    for (int k = 0; k < 16; k++)
+        if (s.data[i + k] == b) r |= 1u << k;
+    return r;
+#else
+    uint64_t w0, w1;
+    memcpy(&w0, s.data + i, 8);
+    memcpy(&w1, s.data + i + 8, 8);
+    const uint64_t L = 0x0101010101010101ULL, H = 0x8080808080808080ULL;
+    uint64_t needle = L * b;
+    uint64_t d0 = w0 ^ needle, m0 = H & ~(d0 | ((d0 | H) - L));
+    uint64_t d1 = w1 ^ needle, m1 = H & ~(d1 | ((d1 | H) - L));
+    uint32_t r0 = (uint32_t)(((m0 >> 7) * 0x0102040810204080ULL) >> 56);
+    uint32_t r1 = (uint32_t)(((m1 >> 7) * 0x0102040810204080ULL) >> 56);
+    return r0 | (r1 << 8);
+#endif
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t r = 0;
+    for (int k = 0; k < 16; k++)
+        if (s.data[i + k] & 0x80) r |= 1u << k;
+    return r;
+#else
+    uint64_t w0, w1;
+    memcpy(&w0, s.data + i, 8);
+    memcpy(&w1, s.data + i + 8, 8);
+    const uint64_t H = 0x8080808080808080ULL;
+    uint32_t r0 = (uint32_t)((((w0 & H) >> 7) * 0x0102040810204080ULL) >> 56);
+    uint32_t r1 = (uint32_t)((((w1 & H) >> 7) * 0x0102040810204080ULL) >> 56);
+    return r0 | (r1 << 8);
+#endif
+}
+#endif
 
 /* std's rotl, rotr and byte_swap, so each is one instruction rather than an
    idiom the C compiler may or may not recognize: MSVC's intrinsics, GCC's
