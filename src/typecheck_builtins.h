@@ -136,19 +136,22 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             v.type = ast.booltype;
             return v;
         }
-        case B_QPUT: {
-            auto av = CheckValue(args[0], nullptr);
-            NoUntypedEmptyArray(av, args[0], d.name);
+        case B_QPUT: case B_MPUT: case B_MPUT_ALL: {
+            // mput(worker, v) addresses a mailbox; mput_all(v) every worker's (docs/design/addressed_queues.md).
+            auto vi = d.kind == B_MPUT ? 1 : 0;
+            if (vi) CheckArg(args[0], ast.inttypes[IS_I64]);
+            auto av = CheckValue(args[vi], nullptr);
+            NoUntypedEmptyArray(av, args[vi], d.name);
             if (av.type->kind == TY_VOID || av.type->kind == TY_FN || !IsFlat(av.type))
                 Error(c, cat("queue elements must be flat (§11.2), not ", TypeStr(av.type)));
             if (HoldsIndexT(av.type)) ThreadIndexError(c, av.type);
             NoteQueue(true, av.type, c);
             // false when the queue is full (§11.2); a call statement drops it.
             Val ok;
-            ok.type = ast.booltype;
+            ok.type = d.kind == B_MPUT_ALL ? ast.inttypes[IS_I64] : ast.booltype;
             return ok;
         }
-        case B_QGET: case B_QPOLL: case B_QLIMIT: {
+        case B_QGET: case B_QPOLL: case B_QLIMIT: case B_MGET: case B_MPOLL: {
             if (c->tyargs.size() != 1)
                 Error(c, cat(d.name,
                              d.kind == B_QLIMIT ? "<T>(n)" : args.empty() ? "<T>()" : "<T>(ms)",
@@ -171,7 +174,7 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             first.Set(TempRoot(), false);
             lastcallrets.clear();
             lastcallrets.push_back(first);
-            if (d.kind == B_QPOLL || !args.empty()) {
+            if (d.kind == B_QPOLL || d.kind == B_MPOLL || !args.empty()) {
                 Val b2;
                 b2.type = ast.booltype;
                 c->rettypes.push_back(ast.booltype);
@@ -204,12 +207,82 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             v.writable = false;
             return v;
         }
+        case B_CT_BAKE: {
+            // What the program of `#run f(args)` does with the value (docs/goose_spec.md 11.4):
+            // codegen hands its bytes to the compiler, and the type goes with them. An array
+            // or slice gives its element region, anything else the value's own bytes.
+            auto av = CheckValue(args[0], nullptr);
+            NoUntypedEmptyArray(av, args[0], d.name);
+            auto t = av.type->kind == TY_REF ? av.type->ref->sub : av.type;
+            string why;
+            auto elem = t->kind == TY_SLICE ? t->sub : t->kind == TY_ARRAY ? t->arr->sub : nullptr;
+            auto ak = t->kind == TY_ARRAY ? t->arr->akind : A_FIXED;
+            if (t->kind == TY_VOID || t->kind == TY_FN)
+                Error(args[0], cat("a #run's value must be data, not ", TypeStr(t)));
+            if (elem ? (ak == A_LIMITED || ak == A_VAR || ClassOf(elem) != SC_FIXED || !IsFlat(elem))
+                     : (ClassOf(t) != SC_FIXED || !IsFlat(t)))
+                Error(args[0], cat("a #run's value must be flat, fixed-size data: a number, bool, struct or "
+                                   "fixed array of such, or a `T[>..]`, `T[>..<]` or slice of them, not ",
+                                   TypeStr(t)));
+            if (!ImageSafe(elem ? elem : t, why))
+                Error(args[0], cat("a #run's value cannot be baked: ", why));
+            ast.baketype = t;
+            return VoidVal();
+        }
+        case B_BAKED: {
+            // `#run f(args)` in the program being compiled (Parser::ParseRunValue): the bytes
+            // the run gave are static data, and the call's type argument is the type they had.
+            // A growable array or a slice comes out as a read-only view of them, any other
+            // value as itself.
+            if (c->tyargs.size() != 1) Error(c, "__baked<T>(id) needs exactly one type argument");
+            auto t = Subst(c->tyargs[0]);
+            ValidateType(t, c->line, VT_LOCAL);
+            auto id = Is<IntLit>(args[0]);
+            auto it = id ? ast.shaders.find(cat("bake\n", id->val)) : ast.shaders.end();
+            if (it == ast.shaders.end())
+                Error(c, "this #run has no value: a #run is run by the compiler, not by the editor "
+                         "(`goose check` runs it)");
+            args[0]->exprtype = ast.inttypes[IS_I64];
+            c->shaderblob = &it->second;
+            auto view = t->kind == TY_SLICE || (t->kind == TY_ARRAY && t->arr->akind != A_FIXED);
+            Val v;
+            if (view) {
+                auto st = ast.SliceOf(t->kind == TY_SLICE ? t->sub : t->arr->sub, c->line);
+                st->cq = true;
+                c->rettypes.push_back(st);
+                v.type = st;
+                v.Set(nullptr, true);   // Static data owns what it holds.
+                v.writable = false;
+                return v;
+            }
+            c->rettypes.push_back(t);
+            v.type = t;
+            v.Set(nullptr, true);
+            v.writable = true;
+            return TempCopy(v);
+        }
+        case B_TAKE: return CheckTake(c, args);
+        case B_REPLACE: return CheckReplace(c, args);
+        case B_PREFETCH_READ:
+        case B_PREFETCH_WRITE: {
+            auto av = CheckV(args[0], nullptr);
+            args[0]->exprtype = av.type;
+            if (!av.lvalue && !IsPlainRef(av.type))
+                Error(c, cat(d.name, " takes a stored value or reference, not a temporary"));
+            return VoidVal();
+        }
         case B_COPY: {
             // copy(x): a fresh value from stored one (§4.1), for the
             // destinations that never copy implicitly.
             auto av = CheckV(args[0], nullptr);
             args[0]->exprtype = av.type;
             auto v = DecayRef(av);
+            // An own value is not copied (docs/design/ownership.md 4.2): its
+            // bits are read by borrowing it, and its obligation moves.
+            if (v.type && HoldsOwn(v.type))
+                Error(c, cat("copy of a ", TypeStr(v.type), ", which holds an own value: an own "
+                             "value is never copied; pass it on, or read what it holds through "
+                             "a reference"));
             if (ClassOf(v.type) == SC_ROOT)
                 Error(c, "root owners cannot be copied; bind a reference instead");
             if (v.type->kind == TY_SLICE)
@@ -362,8 +435,10 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
         if (!(RecvKindOf(rt) & d.recv))
             Error(c, cat(".", d.name, " is not available on ", TypeStr(rv.type)));
         if ((d.flags & BF_WRITE) && !rv.writable)
-            Error(c, cat("cannot .", d.name, " through a non-writable value "
-                         "(let, const, or a read-only instantiation, §9.5)"));
+            NotWritable(c, args[0], cat("cannot .", d.name, " through a non-writable value "
+                                        "(let, const, or a read-only instantiation, §9.5)"));
+        // A row operation writes every column, a sealed one included.
+        if ((d.flags & BF_WRITE) && recvarr && IsColsArr(recvarr)) SealedRowWrite(c, recvarr, d.name);
         // A reference that may point at such a pool, but is not a pool
         // reference, says so.
         auto notpoolref = [&](int ru) -> string {
@@ -402,6 +477,27 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             RequireComplete(rt, c->line);
         }
         elem = rt->arr->sub;
+    }
+    // An element holding an own value enters by push and leaves by pop
+    // (docs/design/ownership.md 4.6): a member that copies elements would
+    // copy what they own, and one that drops several would drop it, with no
+    // text per element to say what becomes of each. A trusted fn vouches
+    // for the elements it drops.
+    if (elem && HoldsOwn(elem)) {
+        ownused = true;
+        auto copies = d.kind == B_APPEND || (d.kind == B_RESIZE && args.size() == 3) ||
+                      d.kind == B_ALLOC_INDEX || d.kind == B_ALLOC_REF ||
+                      d.kind == B_ALLOC_SLICE || d.kind == B_REALLOC_SLICE ||
+                      d.kind == B_FREE || d.kind == B_FREE_SLICE;
+        auto drops = d.kind == B_POP_N || d.kind == B_CLEAR || d.kind == B_RESIZE;
+        if (copies)
+            Error(c, cat(".", d.name, " is not available on ", TypeStr(rv.type), ": its "
+                         "elements hold own values (", TypeStr(elem), "), which enter one at a "
+                         "time, by push, and are never copied"));
+        if (drops && !InTrusted())
+            Error(c, cat(".", d.name, " would drop the own values the elements of ",
+                         TypeStr(rv.type), " hold: pop them one at a time and consume each, as "
+                         "in `while xs.len > 0 { let x = xs.pop(); ... }`"));
     }
     // The receiver grows (§1.3(4)): logged ahead of the arguments, so that
     // a value built in place among them is checked against the growths
@@ -470,6 +566,9 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
         auto sv = CheckElemSliceArg(c, d.name, args[1], elem, elem);
         if (HasRelRefT(elem))
             Error(c, ".move_from cannot copy elements containing self-relative references");
+        if (HoldsOwn(elem))
+            Error(c, cat(".move_from copies elements, and a ", TypeStr(elem), " holds an own "
+                         "value, which is never copied"));
         AppendedCopies(args[1], sv, elem, rv);
         return VoidVal();
     }
@@ -501,10 +600,24 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             Warn(args[1], cat("redundant &: ", ExprStr(Is<Unary>(args[1])->child),
                               " is passed by reference without it (§4.1)"));
         args[1]->exprtype = av.type;
-        if (!IsPlainRef(av.type) || !TypeEq(av.type->ref->sub, elem))
+        // An own handle is borrowed here, as the reference it is.
+        auto at = av.type->oq ? ast.UnownedOf(av.type) : av.type;
+        if (!IsPlainRef(at) || !TypeEq(at->ref->sub, elem))
             Error(c, cat(".index_of takes a reference to an element of ", TypeStr(rv.type),
                          ", got ", TypeStr(StorageType(av))));
-        CheckRootedAtReceiver(c, d.name, rv, av, elem, "a reference", "§3.3");
+        if (args.size() == 3) {
+            // With a message to abort with, a reference the checker cannot
+            // place in this array is checked when the call runs, as
+            // range_index checks a slice: aligned to an element, and
+            // inside the length.
+            c->poolcheck = !RootedAtReceiver(rv, av, elem);
+            CheckArg(args[2], u8slice);
+            if (!Is<StrLit>(args[2]))
+                Error(args[2], ".index_of takes its abort message as a string literal");
+        } else {
+            c->poolcheck = false;
+            CheckRootedAtReceiver(c, d.name, rv, av, elem, "a reference", "§3.3");
+        }
     }
     if (d.kind == B_RANGE_INDEX || d.kind == B_CHECK_LENGTH) {
         if (d.kind == B_RANGE_INDEX) {
@@ -601,6 +714,11 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                 if (t2->kind == TY_ARRAY) selem = t2->arr->sub;
                 if (t2->kind == TY_SLICE) selem = t2->sub;
                 if (av.strlit) selem = ast.inttypes[IS_U8];
+                if (recvarr && IsColsArr(recvarr) &&
+                    (al ? false : (!IsColsArr(t2) || !(av.lvalue || IsPlainRef(av.type)))))
+                    Error(c, cat(".", d.name, " takes a literal of rows or another stored ",
+                                 TypeStr(rv.type), " (a call's result is built where it ends up, and "
+                                 "an soa array is not appended from one), got ", TypeStr(av.type)));
                 if (!selem || !TypeEq(selem, elem))
                     Error(c, cat(".", d.name, " takes an array or slice of ",
                                  TypeStr(elem), ", got ", TypeStr(av.type)));
@@ -644,6 +762,8 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             // holds is not rooted at the temporary (§9.2).
             if (IsRefOrSlice(elem)) {
                 heldread();
+                // One holding an own value has left the array for good.
+                if (elem->oq) v.lvalue = false;
                 break;
             }
             v.type = LoadType(elem);
@@ -661,17 +781,25 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             c->rettypes.push_back(v.type);
             break;
         case 'r':
+            // A row has no address (IsColsArr): push gives no reference.
+            if (recvarr && IsColsArr(recvarr)) break;
             // An element that is itself a reference gives the one it holds,
             // loaded if relative, as `&` of it does: there are no references
             // to references (§3.8).
             if (elem->kind == TY_REF) {
                 heldread();
+                // The element owns what it refers to: this is a borrow.
+                if (elem->oq) {
+                    v.type = ast.UnownedOf(v.type);
+                    c->rettypes.back() = v.type;
+                }
                 break;
             }
-            v.type = ast.RefTo(elem, c->line);
+            v.type = ast.RefTo(elem->oq ? ast.UnownedOf(elem) : elem, c->line);
             v.TakeAlts(rv);
             v.ClearReads();
-            v.writable = rv.writable;
+            // An own value's slot is exchanged by replace(), never written.
+            v.writable = rv.writable && !elem->oq;
             // What a receiver that decays the reference loads through.
             c->rettypes.push_back(v.type);
             break;
@@ -750,7 +878,10 @@ inline void TypeCheck::ReportUnsentQueues() {
         }
         if (sent) continue;
         auto ts = TypeStr(t);
-        auto msg = cat("no qput sends ", ts, ", so ", c->builtin == B_QPOLL ? "qpoll" : "qget",
+        auto mail = c->builtin == B_MPOLL || c->builtin == B_MGET;
+        auto msg = cat("no ", mail ? "mput" : "qput", " sends ", ts, ", so ",
+                       c->builtin == B_QPOLL ? "qpoll" : c->builtin == B_QGET ? "qget" :
+                       c->builtin == B_MPOLL ? "mpoll" : "mget",
                        "<", ts, "> receives nothing (§11.2)");
         if (near) Append(msg, "; ", TypeStr(near), ", which a qput sends, has a queue of its own");
         Warn(c, msg);
@@ -769,8 +900,8 @@ inline void TypeCheck::CheckByteOut(Call *c, Node *out, const string &form) {
                ot->arr->akind == A_LIMITED);
     if (!ok) Error(c, cat(form, " appends to a growable u8 array, not ", TypeStr(ov.type)));
     if (!ov.writable)
-        Error(c, "cannot append through a non-writable value (let, or "
-                 "non-writable provenance, §9.5)");
+        NotWritable(c, out, "cannot append through a non-writable value (let, or "
+                            "non-writable provenance, §9.5)");
     NoteGrow(c, ov, cat(BuiltinByKind(c->builtin).grows, " ", ExprStr(out)), ot);
 }
 

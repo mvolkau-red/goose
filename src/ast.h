@@ -310,6 +310,12 @@ struct TypeExpr {
     // reference or slice, one whose pointee or elements are. Part of the
     // type's identity (TypeEq); a C type does not carry it.
     bool cq = false;
+    // `own T` (docs/design/ownership.md): a value carrying an obligation,
+    // which is not copied and is consumed exactly once. On a reference or
+    // slice the obligation is a claim on what it points at, on any other
+    // value on the value itself. Part of the type's identity (TypeEq); a C
+    // type does not carry it.
+    bool oq = false;
     // A use of a type alias (resolve.h): a copy of the alias's type, whose
     // sizes name what they name where the alias is declared, at top level,
     // whatever scope the use is in (TypeCheck::ConstNamesIn).
@@ -401,6 +407,9 @@ struct Field {
     TypeExpr *type = nullptr;
     Node *defaultval = nullptr;
     bool isconst = false;       // "let" field: const after construction.
+    // Written only by code in the declaring file and by `trusted fn`s, read
+    // by all (TypeCheck::MayWriteFields, docs/design/ownership.md).
+    bool sealed = false;
     bool ispad = false;         // pad n / bare pad (padsize -1 = align next field).
     int64_t padsize = -1;
 };
@@ -846,6 +855,7 @@ enum NodeKind : uint8_t {
     NK_ConstFor,
     NK_ConstIf,
     NK_ConstQuery,
+    NK_ConstAssert,
     NK_Return,
     NK_Break,
     NK_Continue,
@@ -996,6 +1006,7 @@ NODE_END
 NODE(Ident)
     string_view expansionerror;
     BCE_MARK
+    BCE_WALK
     string_view name;               // As written: `x`, `ns::x` or `::x`. A qualified
                                     // spelling is one interned string, so it can never
                                     // coincide with a local's name.
@@ -1004,6 +1015,9 @@ NODE(Ident)
     // Filled by typecheck: exactly one of these.
     VarDef *vdef = nullptr;         // A variable.
     SFunction *fnref = nullptr;     // A named function used as a function value.
+    // A struct variable holding own values, moved from here (TypeCheck::
+    // ConsumeVar): the read leaves the variable's own fields empty.
+    bool ownmove = false;
     Ident(Line l, string_view _name, string_view _ns = {}) : Node(l, NKind), name(_name), ns(_ns) {}
 NODE_END
 
@@ -1055,6 +1069,7 @@ NODE_END
 
 NODE(Binary)
     BCE_WALK
+    BCE_MARK
     TType op;
     Node *left, *right;
     // Filled by typecheck for && and ||: optionals the right operand un-narrows.
@@ -1071,6 +1086,9 @@ NODE(Binary)
     // is provably nonnegative and a divisor provably positive, so codegen
     // computes it unsigned, with no zero or overflow check to make.
     bool nonneg = false;
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     Binary(Line l, TType _op, Node *_l, Node *_r) : Node(l, NKind), op(_op), left(_l), right(_r) {}
 NODE_END
 
@@ -1088,6 +1106,9 @@ NODE(Dot)
     // payload-less variant constant (obj names the enum type).
     int fieldidx = -1;
     int member = -1;                // BuiltinKind, builtins.h.
+    // A column of an array of a `soa struct` (IsColsArr): the field's index
+    // in the struct. The Dot is then the column's slice, a value, not a path.
+    int colidx = -1;
     SVariant *variantconst = nullptr;
     EnumInst *einst = nullptr;
     // A `.` with no name after it, which the parser reported and kept, with
@@ -1099,7 +1120,7 @@ NODE(Dot)
     // A field, which lies in its object's storage: a path, as codegen
     // addresses it (CodeGen::GenLoc). A property or a variant constant is a
     // value computed on the spot (Dot::CgX).
-    bool IsField() const { return !variantconst && member < 0; }
+    bool IsField() const { return !variantconst && member < 0 && colidx < 0; }
 NODE_END
 
 NODE(Call)
@@ -1275,6 +1296,8 @@ NODE(IfExpr)
     // in one of their own (IfExpr::CgAny), and the optimizer counts no C
     // block for the then-block (Optimizer::Around).
     bool flat = false;
+    // A check the parser lowered from a `requires` (1) or `ensures` (2) clause (z3prove.h).
+    int8_t contract = 0;
     IfExpr(Line l, Node *_cond, Block *_thenb, Node *_elseb)
         : Node(l, NKind), cond(_cond), thenb(_thenb), elseb(_elseb) {}
 NODE_END
@@ -1325,8 +1348,26 @@ NODE(LoopExpr)
     LoopExpr(Line l, Block *_body) : Node(l, NKind), body(_body) {}
 NODE_END
 
+enum ReduceOp : uint8_t {
+    RED_NONE = 0, RED_ADD, RED_MUL, RED_AND, RED_OR, RED_XOR, RED_MIN, RED_MAX
+};
+
+inline const char *ReduceOpName(ReduceOp r) {
+    switch (r) {
+        case RED_ADD: return "+";
+        case RED_MUL: return "*";
+        case RED_AND: return "&";
+        case RED_OR:  return "|";
+        case RED_XOR: return "^";
+        case RED_MIN: return "min";
+        case RED_MAX: return "max";
+        default:      return "";
+    }
+}
+
 NODE(ForLoop)
     BCE_WALK
+    ReduceOp reduce = RED_NONE;
     // Set by BCE for array/slice iteration: nothing in the body can change the
     // iterated array's length, so the view may be read once instead of every
     // iteration (§6.5 otherwise requires the re-read, since growing during
@@ -1351,6 +1392,9 @@ NODE(ForLoop)
     vector<Binary *> lanemods;
     bool sumred = false;
     BCE_MARK
+    // `simd for`: the iterations are independent, which ParCheck (par.h) judges and
+    // codegen then tells the C compiler (GS_IVDEP).
+    bool simd = false;
     bool byref;                 // for &x in ...
     string_view var;
     string_view idxvar;         // Optional second binding; empty if absent.
@@ -1382,15 +1426,15 @@ NODE(ConstFor)
     ConstFor(Line l) : Node(l, NKind) {}
 NODE_END
 
-// A compile-time query, valid in a `const if` condition only (const_for.md
-// §11.3): `has_default<A>` of a fields<T> accessor binding, or `same<T1, T2>`
-// of two types.
-enum QueryKind { Q_HAS_DEFAULT, Q_SAME };
+// A compile-time query, valid in the condition of a `const if` or a
+// `const assert` only (const_for.md §11.3): `has_default<A>` of a fields<T>
+// accessor binding, `same<T1, T2>` of two types, or `holds_own<T>` of one.
+enum QueryKind { Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_OWN };
 
 NODE(ConstQuery)
     QueryKind query;
     string_view name;               // has_default: the accessor binding, as written.
-    vector<TypeExpr *> types;       // same: the two types.
+    vector<TypeExpr *> types;       // same: the two types. holds_own: the one.
     // Filled by cloning under an expansion, as a Dot's accessor is: the
     // field the binding stands for, in its owning struct or variant type.
     TypeExpr *owner = nullptr;
@@ -1412,6 +1456,16 @@ NODE(ConstIf)
     vector<ConstIfBranch> branches;
     bool armfragments = false;      // Its fragments are match arms (in a match's arm list).
     ConstIf(Line l) : Node(l, NKind) {}
+NODE_END
+
+// `const assert c, "message";` (const_for.md §11.7): a statement whose
+// condition, of the kind a `const if` takes, holds in every specialization of
+// the function it is written in; where it does not, the compile fails there
+// with the message.
+NODE(ConstAssert)
+    Node *cond;
+    StrLit *msg;
+    ConstAssert(Line l, Node *_cond, StrLit *_msg) : Node(l, NKind), cond(_cond), msg(_msg) {}
 NODE_END
 
 NODE(Return)
@@ -1444,6 +1498,10 @@ NODE_END
 NODE(Defer)
     BCE_WALK
     Block *body;
+    // Made by the checker after the declaration of a local array whose
+    // elements hold own values (TypeCheck::GuardOwnArrays): its scope may
+    // not end while it holds any.
+    VarDef *ownguard = nullptr;
     Defer(Line l, Block *_body) : Node(l, NKind), body(_body) {}
 NODE_END
 
@@ -1485,6 +1543,9 @@ NODE(Assign)
     TType op;                   // T_ASSIGN, T_PLUSEQ, ...
     Node *lval, *rhs;
     bool pointee = false;       // Typecheck: lval is a reference and this writes its pointee.
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     Assign(Line l, TType _op, Node *_lval, Node *_rhs) : Node(l, NKind), op(_op), lval(_lval), rhs(_rhs) {}
 NODE_END
 
@@ -1493,6 +1554,9 @@ NODE(IncDec)
     BCE_MARK
     TType op;                   // T_INC / T_DEC.
     Node *lval;
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     IncDec(Line l, TType _op, Node *_lval) : Node(l, NKind), op(_op), lval(_lval) {}
 NODE_END
 
@@ -1529,6 +1593,11 @@ struct SFunction {
     vector<Param> params;
     vector<TypeExpr *> rets;    // Empty + !has_rets = inferred/none.
     bool has_rets = false;
+    // `requires P` / `ensures Q` after the signature (docs/design/contracts_smt_comptime.md):
+    // the clauses as written. The parser also lowers them into the body as checks.
+    vector<Node *> requires_, ensures_;
+    vector<string_view> requires_src, ensures_src;  // their source text, for the checks' messages
+    vector<Node *> olds;        // each `old(e)` in an ensures: e, snapshotted at entry as `__old<k>`
     bool isrec = false;         // Declared with `recursive`.
     bool isinline = false;      // Declared with `inline`: inlined whatever its size (§7.13).
     bool issimd = false;        // Declared with `simd`: one version per instruction set (§7.12).
@@ -1541,6 +1610,15 @@ struct SFunction {
     // Declared with `checkfree`, or nested in such a function: a bounds
     // check left in any copy of the body is an error (bce.h).
     bool checkfree = false;
+    // Declared with `pure`: purity.h rejects the program if the body writes outside its own
+    // locals, reads a mutable global, does I/O or calls what is not pure. On an extern fn it is
+    // the declaration's word (a C function with no effect and no reference parameter).
+    bool ispure = false;
+    // Declared with `trusted`: where an obligation begins or ends without a
+    // check (docs/design/ownership.md). Its `own` parameters need no
+    // consumer, a plain value meets an `own` destination in it, and it may
+    // write over storage holding `own` values.
+    bool trusted = false;
     bool isthread = false;
     bool isextern = false;      // A C function behind a Goose signature (§7.10); no body.
     bool isexport = false;      // A Goose function exposed through a C ABI wrapper.
@@ -1557,6 +1635,11 @@ struct SFunction {
     // which its callers pass as they do a library function's (CodeGen::CallerLoc).
     bool takesloc = false;
     bool isnested = false;
+    // The chunk function of a `par for` (Parser::ParseParFor): its one call
+    // runs the chunks on the thread pool, and the body is checked for what it
+    // may touch after checking (CodeGen::CheckParBody).
+    bool ispar = false;
+    ReduceOp parreduce = RED_NONE;
     SFunction *outer = nullptr;     // The function a nested one is declared in.
     Block *body = nullptr;
     // The body lost a statement to a parse error, or holds an incomplete
@@ -1588,6 +1671,7 @@ struct SStruct {
     Line end;                   // As SFunction::end.
     string_view doc;            // As SFunction::doc.
     bool isroot = false;       // Explicit owning layout (docs/design/root_structs.md).
+    bool issoa = false;    // `soa struct`: arrays of it store each field as a column (docs/design/soa_structs.md).
     vector<GenericParam> generics;
     vector<Field> fields;
     vector<StructInst *> insts;  // Instantiations (typecheck), owned by Ast.
@@ -1708,6 +1792,26 @@ NODE_END
 // have a fixed native size while its components occupy independent stacks.
 // Keep that distinction even for roots with no resizable fields.
 enum SizeClass { SC_FIXED, SC_VARIABLE, SC_RESIZABLE, SC_ROOT };
+
+// What the checker knows of a variable carrying an obligation
+// (docs/design/ownership.md): flow state, saved and joined with definite
+// assignment (TypeCheck::FlowState). It holds its value, a `defer` written
+// before here releases it at the exits of the scope `claim` (a
+// Scope::serial), it was consumed, or the paths here disagree; or it is an
+// optional reference or a slice known to be null or empty, which reads as
+// that and owes nothing. `empty` has a bit per own field of a struct it is
+// or points at (TypeCheck::OwnLeaves) that is known to hold nothing; `at`
+// is what consumed or claimed it, for diagnostics, and no part of the state.
+enum OwnState : uint8_t { OS_HELD, OS_CLAIMED, OS_CONSUMED, OS_MIXED, OS_EMPTY };
+struct OwnFlow {
+    OwnState state = OS_HELD;
+    uint32_t empty = 0;
+    int claim = 0;
+    const Node *at = nullptr;
+    bool operator==(const OwnFlow &o) const {
+        return state == o.state && empty == o.empty && claim == o.claim;
+    }
+};
 
 // One checked variable: a global, local, parameter, or binding (for/match/
 // function value). Created per specialization, so generic code has concrete
@@ -1836,6 +1940,16 @@ struct VarDef {
     bool assigned = false;
     bool maybeassigned = false;
     TypeExpr *narrowed = nullptr;  // T? narrowed to T& in the current region.
+    // A local or parameter whose value carries an obligation
+    // (TypeCheck::TrackOwn), and its flow state.
+    bool owned = false;
+    OwnFlow own;
+    // A `let` reference or a block's parameter bound to what an own handle
+    // variable points at: a take() through it is one through the handle.
+    VarDef *ownalias = nullptr;
+    // A plain reference to a struct with own fields, which owes nothing:
+    // `own.empty` says which of the fields the code here has seen emptied.
+    bool ownborrow = false;
     bool captured = false;         // Accessed from a nested fn / function value.
     // The first comparison relying on the variable being non-negative
     // (§6.1), and the first writable reference bound to it (§4.4), whichever
@@ -1902,6 +2016,7 @@ struct StructInst {
     FieldRun run;                  // st->fields with ftypes (RunsOf).
     SizeClass sclass = SC_FIXED;
     bool flat = true;
+    bool holdsown = false;         // A field holds an `own` value (HoldsOwnOf).
     bool validated = false;        // Guards against recursive by-value nesting.
     // Its build was cut short by the error that ended the root it was in
     // (TypeCheck::CheckRoot): never used again, and a use of it ends its own
@@ -1952,6 +2067,20 @@ template<typename F> bool AnyFieldOf(span<const FieldRun> runs, F f) {
 template<typename F> void EachFieldOf(span<const FieldRun> runs, F f) {
     for (auto &run : runs)
         for (auto ft : *run.ftypes) if (ft) f(ft);
+}
+
+// Whether a value of type t carries an obligation (docs/design/ownership.md):
+// it is `own` itself, or holds an `own` value by value at any depth, which a
+// plain reference or slice to one does not. `runs` is the pass's FieldRuns,
+// as for AnyFieldOf.
+template<typename R> bool HoldsOwnOf(TypeExpr *t, R runs) {
+    if (t->oq) return true;
+    switch (t->kind) {
+        case TY_REF: case TY_SLICE: return false;
+        case TY_ARRAY: return HoldsOwnOf(t->arr->sub, runs);
+        default:
+            return AnyFieldOf(runs(t), [&](TypeExpr *ft) { return HoldsOwnOf(ft, runs); });
+    }
 }
 
 // Whether a value of type t holds a relative reference by value, at any
@@ -2234,6 +2363,7 @@ struct EnvRead {
     VarDef *var = nullptr;
     bool assigned = false;
     bool maybeassigned = false;
+    OwnFlow own;
     bool refrootknown = false;
     Prov ref;
     Roots contents;
@@ -2246,6 +2376,8 @@ struct EnvRead {
 struct OuterExit {
     FnSpec *target = nullptr;
     set<VarDef *> assigned, maybeassigned;
+    // What the exits left of the own variables outside the target, joined.
+    vector<pair<VarDef *, OwnFlow>> own;
 };
 
 // The analysis a checked body exposes to its callers. A recursive round
@@ -2409,6 +2541,10 @@ struct FnSpec {
     Line joinedat;                 // The call that joined it to its cycle.
     set<FnSpec *> needs;           // Concrete `return from` targets enclosing every call.
     bool hasdefer = false;         // The body, a function value's run in it included, has a `defer`.
+    // The body, a function value's run in it or a callee included, may store
+    // an own value into storage (a replace, a trusted fn's assignment): what
+    // a caller knew to be empty may not be after a call (TypeCheck::NoteOwnFill).
+    bool fillsown = false;
     // Calls that reused this spec, with the call path each was checked on: a
     // target recorded later applies to those paths too. The call that created
     // the spec needs no entry, since its path starts every path a target
@@ -2535,7 +2671,42 @@ struct Ast {
     FieldInit CloneFieldInit(const FieldInit &fi);
     // Source buffers stay alive here; all string_views point into them. The
     // contents are heap-boxed so vector growth never moves an SSO buffer.
-    vector<pair<string, unique_ptr<string>>> sources;   // (filename, contents).
+    // A deque, so that a file spliced in while another is parsed does not move
+    // the name the parser of that one holds.
+    deque<pair<string, unique_ptr<string>>> sources;   // (filename, contents).
+
+    // `#insert #run` (docs/design/contracts_smt_comptime.md 2): the driver sets
+    // `comptime` to run a request and give back the text the run emitted, which the
+    // parser splices in as a file of its own. Unset, as in the formatter and the
+    // language server, the directive is read and skipped.
+    struct ComptimeRequest {
+        string file;       // The including file's path.
+        string origin;     // The file of the program it came from, where relative paths start:
+                           // `file`, or for a text a #run emitted, the file that #run is in.
+        Line line;         // Of the `#insert`.
+        string imports;    // The `import` lines the file has above the directive.
+        string call;       // The expression after `#run`, as written.
+        int nth = 0;       // This is the nth directive of the file, from 1.
+        // `#run f(args)` as a value rather than `#insert #run`: the hook gives back the value's
+        // bytes, and `type` is the type it had, as the program that made it spells it.
+        bool value = false;
+        string type;
+        vector<pair<string, string>> files;   // `#import_file`s above it: (name, path as written).
+    };
+    // `name` is how the text's file is called in diagnostics; the hook may change it.
+    function<string(ComptimeRequest &, string &name)> comptime;
+    // A `#run` value's bytes, in `shaders` under "bake", a newline and its number (B_BAKED), and the
+    // type of the value the program of a `#run` gave (B_CT_BAKE), which the driver reads.
+    int nbakes = 0;
+    TypeExpr *baketype = nullptr;
+    // Set for the program a `#run` runs: every loop counts its iterations and asks the
+    // host now and then whether the run is over its time limit (GS_CT_TICK).
+    bool cttick = false;
+    map<int, Line> runsites;   // A spliced file's index in `sources` -> its `#insert`.
+    // A spliced file's `//#line N "file"` directives: from generated line `gen` on, the
+    // text is line `line` of `file`, until the next.
+    struct LineMapEntry { int gen; int line; string file; };
+    map<int, vector<LineMapEntry>> linemaps;
 
     // Where a warning, or an error the compile went on past, goes: stderr,
     // as its text, or the sink the driver sets to collect it as data
@@ -2557,6 +2728,8 @@ struct Ast {
     // Set by the language server: the checker gives each generic function
     // nothing instantiated an exemplar check (TypeCheck::CheckExemplars).
     bool exemplars = false;
+    // --contracts-prop (propgen.h): a failed contract check calls __contract_fail, not abort.
+    bool propmode = false;
 
     // Every `import` as a file wrote it, with the file it resolved to: what
     // a go to definition on the import line opens.
@@ -2577,13 +2750,67 @@ struct Ast {
         return name;
     }
 
+    // Reads the `//#line N "file"` lines of a spliced file: the line after one is line N of
+    // `file`. Anything else after `//#line ` is not a directive and is left a comment.
+    void ReadLineMap(int fileidx) {
+        string_view text = *sources[fileidx].second;
+        auto n = 0;
+        for (size_t pos = 0; pos < text.size(); n++) {
+            auto eol = text.find('\n', pos);
+            if (eol == string_view::npos) eol = text.size();
+            auto ln = text.substr(pos, eol - pos);
+            pos = eol + 1;
+            auto at = ln.find_first_not_of(" \t");
+            if (at == string_view::npos || ln.substr(at, 8) != "//#line ") continue;
+            auto rest = ln.substr(at + 8);
+            auto digits = rest.find_first_not_of("0123456789");
+            if (digits == 0 || digits == string_view::npos || digits > 9) continue;
+            auto q = rest.find('"', digits);
+            auto close = q == string_view::npos ? q : rest.find('"', q + 1);
+            if (close == string_view::npos || rest.substr(digits, q - digits).find_first_not_of(" \t") != string_view::npos)
+                continue;
+            linemaps[fileidx].push_back({ n + 2, atoi(string(rest.substr(0, digits)).c_str()),
+                                          string(rest.substr(q + 1, close - q - 1)) });
+        }
+    }
+
+    // Where line `line` of file `fileidx` is, as a person reads it: the file and line
+    // a `//#line N "file"` in the text a `#run` emitted gives it (ParseProgram), else the
+    // file's own.
+    pair<string_view, int> PlaceOf(int fileidx, int line) const {
+        if (auto m = linemaps.find(fileidx); m != linemaps.end()) {
+            auto best = m->second.end();
+            for (auto e = m->second.begin(); e != m->second.end() && e->gen <= line; ++e) best = e;
+            if (best != m->second.end()) return { best->file, best->line + line - best->gen };
+        }
+        return { sources[fileidx].first, line };
+    }
+
+    // The text of a diagnostic in text a `#run` emitted: its place as `//#line` maps it, and
+    // a last line that says where the run is. Done once.
+    string RunSiteFix(const Diagnostic &d, string text) const {
+        auto site = runsites.find(d.where.fileidx);
+        if (site == runsites.end() || text.find("\n  in the text emitted by the #run at ") != string::npos)
+            return text;
+        auto &gen = sources[d.where.fileidx].first;
+        auto [file, line] = PlaceOf(d.where.fileidx, d.where.line);
+        auto note = cat("\n  in the text emitted by the #run at ", sources[site->second.fileidx].first, ":",
+                        site->second.line);
+        if (file != string_view(gen)) {
+            auto head = cat(gen, ":", d.where.line, ":");
+            if (text.compare(0, head.size(), head) == 0) text.replace(0, head.size(), cat(file, ":", line, ":"));
+            Append(note, " (line ", d.where.line, " of ", gen, ")");
+        }
+        return text + note;
+    }
+
     // The text the terminal shows for d (RenderDiagnostic), with the source
     // line it is on and a caret under its range.
     string DiagnosticText(const Diagnostic &d) const {
         auto known = d.where.fileidx >= 0 && d.where.fileidx < (int)sources.size();
-        return RenderDiagnostic(d, known ? sources[d.where.fileidx].first : string(),
-                                known ? string_view(*sources[d.where.fileidx].second)
-                                      : string_view());
+        return RunSiteFix(d, RenderDiagnostic(d, known ? sources[d.where.fileidx].first : string(),
+                                              known ? string_view(*sources[d.where.fileidx].second)
+                                                    : string_view()));
     }
 
     void Warn(Diagnostic d) {
@@ -2597,6 +2824,7 @@ struct Ast {
     void Report(Diagnostic d) {
         d.warning = false;
         if (d.text.empty()) d.text = DiagnosticText(d);
+        else d.text = RunSiteFix(d, d.text);
         errors.push_back(d);
         Emit(d);
     }
@@ -2649,6 +2877,9 @@ struct Ast {
     vector<StructInst *> structinsts;
     vector<EnumInst *> enuminsts;
     vector<FnSpec *> fnspecs;
+    // What each par for's chunk function stores to, as the types of the elements it owns
+    // (ParCheck): the code generator cuts chunks at 64-byte multiples of them.
+    unordered_map<FnSpec *, vector<TypeExpr *>> parwrites;
     vector<FnSpec *> fvenvs;     // FnSpec::isfunval environments, which only the checker reads.
     // The specializations exemplar checks made (FnSpec::exemplar), which
     // only the language server reads.
@@ -2765,15 +2996,33 @@ struct Ast {
         return n;
     }
 
-    // The same type without its own qualifier: what a load of a const value
+    // The same type without its own qualifiers: what a load of a const value
     // yields (a copy), and the pointee of a reference to one, whose
-    // constness the reference carries instead. A reference or slice keeps
-    // its qualifier, which is about its own pointee.
+    // constness the reference carries instead; a reference to an `own`
+    // value borrows it, as its plain type. A reference or slice keeps its
+    // qualifiers, which are about its own pointee.
     TypeExpr *PlainOf(TypeExpr *t) {
-        if (!t->cq || t->kind == TY_REF || t->kind == TY_SLICE) return t;
+        if ((!t->cq && !t->oq) || t->kind == TY_REF || t->kind == TY_SLICE) return t;
         auto n = NewType(t->kind, t->line);
         *n = *t;
-        n->cq = false;
+        n->cq = n->oq = false;
+        return n;
+    }
+
+    // The same type carrying an obligation (`own T`), and the same type
+    // without one: what a borrow of an `own` value reads it as.
+    TypeExpr *OwnOf(TypeExpr *t) {
+        if (t->oq) return t;
+        auto n = NewType(t->kind, t->line);
+        *n = *t;
+        n->oq = true;
+        return n;
+    }
+    TypeExpr *UnownedOf(TypeExpr *t) {
+        if (!t->oq) return t;
+        auto n = NewType(t->kind, t->line);
+        *n = *t;
+        n->oq = false;
         return n;
     }
 

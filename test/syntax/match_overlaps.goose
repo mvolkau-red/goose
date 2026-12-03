@@ -1,3 +1,4 @@
+// warning: unreachable _ arm: earlier arms already cover every value of u8
 // dump-runtime: match patterns may overlap as long as each can still
 // select its arm (§8.1). An earlier arm takes special cases out of a later
 // range, ranges meet end to end, a u64's largest value is matched before a

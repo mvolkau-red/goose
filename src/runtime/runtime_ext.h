@@ -97,12 +97,8 @@ static uint64_t gs_f64_to_bits(double x) {
 static inline double gs_mul_add_separate(double x, double y, double z) { return x * y + z; }
 static inline float gs_mul_addf_separate(float x, float y, float z) { return x * y + z; }
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
-static inline __attribute__((always_inline)) double gs_mul_add_fused(double x, double y, double z) {
-    return __builtin_fma(x, y, z);
-}
-static inline __attribute__((always_inline)) float gs_mul_addf_fused(float x, float y, float z) {
-    return __builtin_fmaf(x, y, z);
-}
+#define gs_mul_add_fused(x, y, z) __builtin_fma((x), (y), (z))
+#define gs_mul_addf_fused(x, y, z) __builtin_fmaf((x), (y), (z))
 #else
 static inline double gs_mul_add_fused(double x, double y, double z) { return fma(x, y, z); }
 static inline float gs_mul_addf_fused(float x, float y, float z) { return fmaf(x, y, z); }
@@ -205,8 +201,16 @@ GS_LIBM float gs_tanhf(float x) GS_LIBM1(tanhf)
 /* std's find_any and find_pair over a slice (gs_scan_any, gs_scan_pair); a
    set is a pointer to std's ByteSet. */
 static int64_t gs_find_any(sl_u8 s, const void *set) { return gs_scan_any(s.data, s.len, set); }
+/* std's find_byte: the first b by memchr, which libc runs 16 or more bytes at a time. */
+static int64_t gs_find_byte(sl_u8 s, uint8_t b) {
+    const uint8_t *q = s.len > 0 ? (const uint8_t *)memchr(s.data, b, (size_t)s.len) : NULL;
+    return q ? q - s.data : -1;
+}
 static int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
     return gs_scan_pair(s.data, s.len, a, d, b);
+}
+static uint64_t gs_byte_mask64(sl_u8 s, const void *set) {
+    return gs_scan_mask64(s.data, s.len, set);
 }
 
 /* std's popcount, clz and ctz (64 for zero): the instruction where the C
@@ -261,6 +265,126 @@ static int64_t gs_ctz(uint64_t x) {
     return n;
 #endif
 }
+/* std's mul_hi: the high 64 bits of a * b, one instruction (umulh on
+   arm64, mul on x86-64) through the divisions' gs_mulhi_u64 where the C
+   compiler has 128-bit products, and four 32-bit products elsewhere
+   (TinyCC). */
+static uint64_t gs_mul_hi(uint64_t a, uint64_t b) {
+#if GS_HAVE_U128
+    return gs_mulhi_u64(a, b);
+#else
+    uint64_t a0 = a & 0xFFFFFFFF, a1 = a >> 32, b0 = b & 0xFFFFFFFF, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF);
+    return a1 * b1 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+#endif
+}
+
+/* std's mul_wide: the 128-bit product of a and b, its low half through lo.
+   Under clang and GCC 14 on one unsigned __int128 product (mul on x86-64,
+   mul and umulh on arm64), which keeps the halves together in the carry
+   chains that follow: with GCC 16 on an i7-8700 RSA ran 8-22% and the NIST
+   curves 5-9% faster than with the halves apart. GCC 9 made slower code of
+   it than of the high half from gs_mul_hi and the low one from a * b, which
+   older GCCs keep. */
+static uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
+#if (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 14)) && defined(__SIZEOF_INT128__)
+    unsigned __int128 p = (unsigned __int128)a * b;
+    *lo = (uint64_t)p;
+    return (uint64_t)(p >> 64);
+#elif defined(_MSC_VER) && _MSC_VER >= 1920 && defined(_M_X64)
+    uint64_t hi;
+    *lo = _umul128(a, b, &hi);
+    return hi;
+#else
+    *lo = a * b;
+    return gs_mul_hi(a, b);
+#endif
+}
+
+/* std's load_le64 and load_le32: the bytes at s.data + i as one little-endian
+   word, one unaligned load (memcpy, which C compilers fold). The caller has
+   checked that they lie inside the slice. */
+static uint64_t gs_load_le64(sl_u8 s, int64_t i) {
+    uint64_t v;
+    memcpy(&v, s.data + i, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return v;
+}
+static uint64_t gs_load_le32(sl_u8 s, int64_t i) {
+    uint32_t v;
+    memcpy(&v, s.data + i, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+}
+
+/* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
+   extraction into a 16-bit mask (bit k = lane k). The caller has checked
+   0 <= i <= s.len - 16. SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere. */
+#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
+#include <emmintrin.h>
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+    __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
+    return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)b)));
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+    __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
+    return (uint32_t)_mm_movemask_epi8(g);
+}
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+#include <arm_neon.h>
+static uint32_t gs_neon_pack16(uint8x16_t mask) {
+    static const uint8_t w[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t m = vandq_u8(mask, vld1q_u8(w));
+    return (uint32_t)vaddv_u8(vget_low_u8(m)) | ((uint32_t)vaddv_u8(vget_high_u8(m)) << 8);
+}
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+    return gs_neon_pack16(vceqq_u8(vld1q_u8(s.data + i), vdupq_n_u8(b)));
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+    return gs_neon_pack16(vcltzq_s8(vld1q_s8((const int8_t *)(s.data + i))));
+}
+#else
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t r = 0;
+    for (int k = 0; k < 16; k++)
+        if (s.data[i + k] == b) r |= 1u << k;
+    return r;
+#else
+    uint64_t w0, w1;
+    memcpy(&w0, s.data + i, 8);
+    memcpy(&w1, s.data + i + 8, 8);
+    const uint64_t L = 0x0101010101010101ULL, H = 0x8080808080808080ULL;
+    uint64_t needle = L * b;
+    uint64_t d0 = w0 ^ needle, m0 = H & ~(d0 | ((d0 | H) - L));
+    uint64_t d1 = w1 ^ needle, m1 = H & ~(d1 | ((d1 | H) - L));
+    uint32_t r0 = (uint32_t)(((m0 >> 7) * 0x0102040810204080ULL) >> 56);
+    uint32_t r1 = (uint32_t)(((m1 >> 7) * 0x0102040810204080ULL) >> 56);
+    return r0 | (r1 << 8);
+#endif
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t r = 0;
+    for (int k = 0; k < 16; k++)
+        if (s.data[i + k] & 0x80) r |= 1u << k;
+    return r;
+#else
+    uint64_t w0, w1;
+    memcpy(&w0, s.data + i, 8);
+    memcpy(&w1, s.data + i + 8, 8);
+    const uint64_t H = 0x8080808080808080ULL;
+    uint32_t r0 = (uint32_t)((((w0 & H) >> 7) * 0x0102040810204080ULL) >> 56);
+    uint32_t r1 = (uint32_t)((((w1 & H) >> 7) * 0x0102040810204080ULL) >> 56);
+    return r0 | (r1 << 8);
+#endif
+}
+#endif
 
 /* std's rotl, rotr and byte_swap, so each is one instruction rather than an
    idiom the C compiler may or may not recognize: MSVC's intrinsics, GCC's
@@ -342,6 +466,11 @@ GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out);
 GS_API void gs_os_write_stdout(sl_u8 s);
 GS_API void gs_os_write_stderr(sl_u8 s);
 GS_API void gs_os_flush_stdout(void);
+GS_API void gs_ct_emit(sl_u8 s);
+GS_API void gs_ct_decls(gs_rref out);
+GS_API void gs_ct_table(int64_t which, gs_rref out);
+GS_API void gs_ct_check(void);
+GS_API void gs_ct_fail(sl_u8 msg, sl_u8 file, int64_t line);
 GS_API uint8_t gs_os_read_line(gs_rref out);
 GS_API void gs_os_read_stdin(gs_rref out);
 GS_API uint8_t gs_os_read_stdin_max(gs_rref out, int64_t max);

@@ -77,9 +77,11 @@ without a line feed after it is an error.
 [Appendix A](#appendix-a-keywords-and-operators). A few words are keywords
 only in one position and names everywhere else: `from` after a `return`
 value, `upto` after an unsigned type in a type, `inline` and `checkfree`
-before `fn`, `deprecated` before the other function qualifiers, `fields`,
-`variants` and `types` in a `const for` header, and `has_default` and
-`same` in a `const if` condition. `in` is a keyword throughout.
+before `fn`, `deprecated` and `trusted` before the other function qualifiers,
+`sealed` before a field name,
+`fields`, `variants` and `types` in a `const for` header,
+`has_default`, `same` and `holds_own` in a `const if` or `const assert`
+condition, and `assert` after `const`. `in` is a keyword throughout.
 
 **Integer literals** are decimal (`42`) or hexadecimal (`0xFF`). The whole
 unsigned 64-bit range is accepted: a value above `i64.max` is a `u64`
@@ -484,6 +486,7 @@ becomes an integer only through a cast.
 | a literal or named constant into any type its value fits | implicit |
 | any integer but `u64` into a `varint` store | implicit |
 | narrowing, same-width signedness change, signed to unsigned, `u64` to signed, `f64 → f32`, float to integer | `x as T` or `x as! T` |
+| `bool` to any integer (`false` is 0, `true` is 1) | `b as T` (`as!` too); never to a float |
 
 `x as T` converts between any two numeric types. It is range-checked in a
 debug build, which aborts if the value changes, and truncates, wraps or
@@ -856,7 +859,9 @@ time. Spec §3.3.
   or an enum payload, or passed or returned by value. References to roots
   follow the ordinary reference rules.
 * **Zero-size** values (`T[0]`, `T[..0]`, a variant with no fields) exist
-  only as values of their own, never as a field or an element.
+  only as values of their own, never as a field or an element. An empty
+  struct (`struct E {}`) may be a field and takes no bytes there, so a
+  `dictionary<u64, E>` slot is its key alone.
 
 No type contains itself by value, directly or through other types. It may
 refer to itself through a reference or a slice, which are fixed-size
@@ -915,7 +920,7 @@ read the same way.
 | `.pop_n(n)` | the same | drops the last `n` elements |
 | `.resize(n, v)`, `.resize(n)` | the same | grows with copies of `v`, or shrinks |
 | `.clear()` | the same | empties the array |
-| `.index_of(r) -> i64` | arrays of fixed-size elements | the index of the element `r` refers to |
+| `.index_of(r, msg?) -> i64` | arrays of fixed-size elements | the index of the element `r` refers to; with a message, a reference the compiler cannot place in the array is checked when it runs, aborting with the message |
 | `.range_index(s, msg?) -> i64` | the same | the start of a wholly contained slice; checked when provenance does not prove it |
 | `.check_length(n, msg?) -> i64` | grow-only, grow-shrink, fixed-size elements | validates a count against the data-stack reservation; returns it without changing the array |
 
@@ -1411,6 +1416,49 @@ main [7] 1
 
 Spec §3.4, Appendix C.2.
 
+### Soa structs
+
+A `soa struct` is an ordinary struct whose arrays store each field in a
+column of its own, which is the layout that loops over one field, and lookups
+that read a tag before a key, want. The struct is a value as any other; the
+columns are the arrays `T[>..]` and `T[>..<]` of it, which are as usable as an
+array of any struct (a variable, a reference parameter, a result, the tail of a
+struct) and share one length:
+
+```goose
+soa struct Particle { x: f32, y: f32, alive: bool }
+
+fn spawn(ps: Particle[>..<]&, n: i64) {
+    for i in n { ps.push(Particle { i, 0.0, i % 3 != 0 }); }
+}
+
+fn step(ps: Particle[>..<]&, dy: f32) {
+    for &y in ps.y { y += dy; }          // one column: the others are not touched
+}
+
+fn main() {
+    var ps: Particle[>..<] = [];
+    spawn(ps, 6);
+    step(ps, 0.5);
+    var live = 0;
+    for a in ps.alive { if a { live++; } }
+    ps[0] = Particle { 9.0, 9.0, true };  // a whole row
+    print(ps.len, " ", live, " ", ps.x[5], " ", ps[1].y, " ", ps[0]);
+}
+```
+
+```
+6 4 5.0 0.5 Particle { 9.0, 9.0, true }
+```
+
+`ps.y` is the slice of the column, so every slice function and loop takes it.
+`push`, `pop`, `resize`, `clear` and `append` act on every column, and
+`ps[i]` reads and writes a whole row by value; a row has no address, so there
+is no `&ps[i]`. `sealed` on a column keeps it, and the row operations that
+write it, to its file. A field of no bytes (`struct E {}`) has no column, so a
+`dictionary<K, E>` is a set whose slot is its tag and its key. Spec §3.4,
+Appendix C.2; [design](design/soa_structs.md).
+
 ### Root structs
 
 Like an ordinary struct, a `root struct` bundles related state behind named
@@ -1622,10 +1670,13 @@ big circle square true
   An arm of several statements is a block, `Rect &r => { … },`.
 
 **Over integers**, the arms are literals, named constants, half-open
-ranges, or a comma-separated list of those, and `_` is required. The first
-arm that matches is taken; an arm that an earlier arm covers entirely is an
-error. A name is a variant when the scrutinee is an enum and a constant
-when it is an integer.
+ranges, or a comma-separated list of those. `_` is required unless the
+earlier arms already cover the entire domain of the scrutinee's integer
+type (for example, `0..128` and `128..255, 255` over a `u8`); an
+unreachable `_` arm after full coverage emits a warning in non-generic
+functions. The first arm that matches is taken; an arm that earlier arms
+cover entirely is an error. A name is a variant when the scrutinee is an
+enum and a constant when it is an integer.
 
 ```goose
 let GROUND = 0;
@@ -2574,6 +2625,229 @@ Pass an owner as `slice_pool<T>&`, and use its `items` array for indexing and
 slicing. The [library contract](stdlib.md#slice_pool) covers defaults,
 subranges, empty slices, high-water storage and relocation.
 
+### Owning handles
+
+A slot or a run that is taken and never given back is a leak, and one given
+back twice puts two owners on the same storage. Declaring the handle `own`
+makes giving it back exactly once a rule the checker follows. This is the
+linear form of [design/ownership.md](design/ownership.md), implemented to
+gain experience with it: the rules here may still change.
+
+`own` is a type qualifier, written before the type: `own Conn&`,
+`own Conn?`, `own u8[:]`, `own Window` for a struct, `own u64` for an integer
+handle from C. A value of such a type carries an obligation. It is not
+copied, and on every path through the function holding it exactly one thing
+*consumes* it:
+
+* passing it to a parameter declared `own`;
+* returning it from a function whose result is declared `own`;
+* storing it where the type says `own`: a field of a struct literal, an
+  element pushed onto an array, a `replace`;
+* binding it to a variable whose declaration writes the type:
+  `let b: own Conn& = a;` moves, and `a` holds nothing afterwards;
+* a `defer` that does one of these, which claims it for every exit of the
+  block the `defer` is in.
+
+Every other use *borrows* it as its plain type: reading and writing through
+it, passing it to a parameter declared `Conn&` or left untyped, comparing
+it. A borrow discharges nothing. `own` is checked and then erased: there are
+no destructors, and no code runs at a scope exit.
+
+A declaration without a type takes over a value that nothing holds yet, such
+as the result of `open(1)` below. One that a variable holds it does not
+take: `let b = a;` is an error, because nothing in it would say which of
+three things is meant, and each has a spelling. `let b: own Conn& = a;`
+moves, `let b .= a;` borrows, and `let c = copy(a);` copies what `a` refers
+to, where that holds no own value itself. A function whose result type is
+inferred is held to the same: it returns a handle it was given only by
+declaring `-> own Conn&`.
+
+The pools give and take such handles beside their plain operations:
+
+| Operation | Meaning |
+|---|---|
+| `p.take(v) -> own T&` | a slot holding `v`, chosen as `alloc_ref` chooses it |
+| `p.take_with() { … } -> own T&` | the same, built in the slot, as `alloc_with` |
+| `p.release(h)` | ends the claim and frees the slot |
+| `p.release(h) { … }` | the same for an element with own fields: the block is given the element as `it` and must `take` every one of them |
+| `p.release_all() { … }` | empties the pool, moving every element to the block; how a local pool of own-holding elements ends |
+| `s.take_slice(n) -> own T[:]`, `s.take_copy(src) -> own T[:]` | a run, as `alloc_slice` and `alloc_copy` give it |
+| `s.release(r)` | ends the claim and frees the run |
+| `s.resize(r, n) -> own T[:]` | consumes the run and returns the one that replaces it |
+
+```goose
+import slice_pool;
+import slot_pool;
+
+struct Conn { id: i64, input: own u8[:] }
+
+var bytes = slice_pool<u8> {};
+var conns = slot_pool<Conn> {};
+
+fn open(id: i64) -> own Conn& {
+    conns.take(Conn { id: id, input: bytes.take_slice(4) })
+}
+
+fn close(c: own Conn&) {
+    conns.release(c) { bytes.release(take(it.input)); };
+}
+
+fn grow(c: Conn&, n: i64) {
+    c.input = bytes.resize(take(c.input), n);
+}
+
+fn main() {
+    let a = open(1);
+    let b = open(2);
+    grow(a, 16);                       // a borrow: a still holds the connection
+    print(a.id, " ", a.input.len, " ", b.input.len);
+    close(a);
+    let tmp = bytes.take_slice(8);
+    defer bytes.release(tmp);          // claimed: released on every way out of main
+    close(b);
+    print(conns.free_slots.len, " of ", conns.items.len, " slots free");
+}
+```
+
+```
+1 16 4
+2 of 2 slots free
+```
+
+Leaving a handle unconsumed on any path is an error where the path ends,
+and so is using one after it was consumed:
+
+```goose
+import slot_pool;
+var pool = slot_pool<i64> {};
+fn main() {
+    let h = pool.take(1);              // error: h is still held at the end of the function
+    print(h);
+}
+```
+
+```goose
+import slot_pool;
+var pool = slot_pool<i64> {};
+fn main() {
+    let h = pool.take(1);
+    pool.release(h);
+    print(h);                          // error: h was consumed by the release above
+}
+```
+
+Where the paths into a point disagree, one having consumed a handle and
+another not, the join is the error: consume it on both, or on neither. A
+loop may not consume a handle its next iteration would find gone, and a call
+that may leave by a `return … from` ([section 20](#return--from)) may not be
+made while an unclaimed handle is held: claim it with a `defer` first.
+
+**Fields.** A field may own. Its type is `own T?` or `own T[:]`, the two own
+types with an empty value (null, and the empty run), or a struct of such
+fields; a struct holding own fields is fixed-size and is itself not copied.
+A [relative link](#11-relative-references) may own as well,
+`own Node&<u32 in nodes.items>?`: four bytes in place of a pointer, read
+and taken as the `own Node?` it stands for.
+Storage holds a live value or an empty one at all times, and gives it up
+only through two builtins:
+
+* `take(place)` returns the value a place holds and leaves the place empty;
+* `replace(place, v)` stores `v` and returns what was there, to be consumed.
+
+Assigning over an own field would drop what it holds, so it is an error
+unless the code has just emptied the field, as `grow` above does. What the
+checker has seen emptied through a variable it forgets at any other store of
+an own value, and at a call that may make one: a block that empties an
+element takes its fields into variables first, and stores them afterwards.
+A variable of type `own T?` or `own T[:]` that is known empty owes nothing:
+one written as `null` or `[]`, one a `take` emptied, and one a condition
+found null.
+
+```goose
+import slot_pool;
+struct Node { key: i64, next: own Node? }
+var nodes = slot_pool<Node> {};
+
+fn main() {
+    var head: own Node? = null;
+    for k in 3 { head .= nodes.take(Node { key: k, next: take(head) }); }
+    var sum = 0;
+    while head {
+        sum += head.key;
+        var rest: own Node? = null;
+        nodes.release(head) { rest .= take(it.next); };
+        head .= rest;
+    }
+    print(sum, " ", nodes.free_slots.len);
+}
+```
+
+```
+3 3
+```
+
+A handle that was stored in a field no longer tells the checker which pool
+it came from, so `release` checks that when it runs and aborts on a handle of
+another pool, as [`index_of`](#members) does when given a message. A relative
+link keeps the pool in its type: a handle taken out of one is known to be
+that pool's, and storing another pool's handle in it is a compile error.
+
+A pool whose elements hold own values has the owning operations only. Its
+`alloc_ref`, `free`, `recycle_all` and their kin are compile errors, since a
+slot freed by index would be reused with whatever its element still owned;
+the library says so with `const assert !holds_own<T>`.
+
+The pool's free list is closed to code outside the pool: `free_slots` is a
+`sealed` field (so are the slice pool's `nodes` and `tree`). A sealed field is
+read by every function and written, down to its elements, only by code in the
+file that declares its struct and by `trusted fn`. A write anywhere else is an
+error naming the field and where it is sealed, whether it assigns the field,
+changes it (`pool.free_slots.push(0)`), writes an element, goes through a
+reference or a copy, or gives the field a value in a literal;
+`slot_pool<T> {}` is the empty pool, which anyone may make. `sealed` is
+written before the field's name: `struct Cap { sealed fd: i64 }`.
+
+**Arrays.** A growable array may hold elements with own fields. `push` moves
+an element in and `pop` moves one out; `clear`, `pop_n`, `resize`, `copy`
+and assignment of the whole array are rejected, and a `for` over it binds
+by reference. A local array of such elements must be empty where its scope
+ends, which is the one check ownership adds to a running program: it aborts
+otherwise, naming the declaration. A global one has no scope exit.
+
+**`trusted fn`.** An obligation begins and ends in a function declared
+`trusted`: only there may a plain value be returned as `own`, an `own`
+parameter end without a consumer, and a slot holding own fields be
+overwritten. The checker still holds a trusted fn to one thing: where it
+ends a handle's claim, the own fields of the element the handle points at
+must all be known empty, which is why `release` needs its block for a `Conn`.
+The pools' owning operations are trusted fns written in Goose. Wrapping a
+resource from C is the other use:
+
+```goose
+var open_windows = 0;
+trusted fn window_open() -> own u64 { open_windows += 1; return 7; }
+trusted fn window_close(w: own u64) { open_windows -= 1; }
+
+fn main() {
+    let w = window_open();
+    defer window_close(w);
+    print("window ", w, ", open ", open_windows);
+}
+```
+
+```
+window 7, open 1
+```
+
+**Limits.** An own value does not cross a thread boundary, a queue or a
+serialized image. It may not be an enum's payload, an element of a fixed or
+frozen array, a field of a root struct, or a global that is not an optional,
+a slice or an array. A slice of elements with own fields
+cannot be released as a run: keep such elements in a `slot_pool`. The plain
+pool operations (`alloc_ref`, `free`, `free_slice`) remain and are not
+checked: a pool's slots are owned as far as they are taken and released
+through the operations above.
+
 ### Deprecated builtin pools
 
 The legacy declarations `reusable var pool: T[>..] = [];` and
@@ -2954,6 +3228,44 @@ fn main() {
 
 (`count` wrapped to 0 after 256 increments, as a `u8` does.) Spec §6.5.
 
+### `par for`: iterations on a pool of threads
+
+`par for` is `for` whose iterations the program says are independent, so that the
+chunks of the range may run on several threads of the program at once.
+
+```goose
+fn triple(out: i64[>..]&, xs: i64[>..]&) {
+    par for i in xs.len { out[i] = xs[i] * 3; }
+}
+
+fn bump(xs: i64[>..]&) {
+    par for &x, i in xs { x += i; }       // x is xs[i]; i is its index in the whole array
+}
+
+fn main() {
+    var xs: i64[>..] = [];
+    var out: i64[>..] = [];
+    for i in 1000 { xs.push(i); out.push(0); }
+    triple(out, xs);
+    bump(out);
+    print(out[10], " ", out[999]);
+}
+```
+
+```
+40 3996
+```
+
+The result is what the plain loop gives, however many threads run it
+(`GOOSE_THREADS`, `goose run` and the TinyCC backend run it on one). The
+compiler accepts a `par for` only where that is certain, and says which line
+is the problem where it is not: the body may store only to its own locals and
+to the elements `a[i]` at the loop's own index, read an array it stores to only
+there, call only functions that do no more than that, and may not `return`,
+`break` or grow anything. A running total is not accepted; keep one partial
+result per iteration in an array and add them after the loop. An abort in the
+body ends the program with its message, as it does in a plain loop. Spec §6.5.
+
 ### `const for`: expansion at specialization time
 
 `const for` specializes a fragment once per entry of a compile-time
@@ -3104,13 +3416,15 @@ float converts, and booleans and strings take `==` and `!=` only. A local, a
 call, a field read or anything else computed at runtime is an error, not a
 runtime branch.
 
-The queries are valid in a `const if` condition only. `has_default<A>` is
+The queries are valid in such a condition only. `has_default<A>` is
 `true` exactly when the field an accessor `A` from `fields<T>` stands for
 declares a written `= …`, a default equal to the type's zero included;
 nothing is evaluated. `same<T1, T2>` is `true` when the two types are
 identical after substitution, `const` qualification included, so
 `same<V, Shape.Dot>` picks a variant and `same<T, i64>` a generic
-instantiation.
+instantiation. `holds_own<T>` is `true` when a value of the type carries an
+obligation or has a part that does ([section 14](#owning-handles)): an
+`own` type, a struct with an own field, an array of either.
 
 The branch not chosen is parsed but never checked, which is the point: a
 `const if` over a field can write to it in one branch and leave it alone in
@@ -3120,6 +3434,29 @@ nested block, not an expansion: `break`, `continue` and `return` in it mean
 what they mean in an `if`. In a constructor the chosen entries join the
 initializer list, and in a `match` the chosen arms join the arm list, so a
 `const for` over `variants<E>` can leave some variants to written arms.
+
+`const assert c, "message";` is the statement that requires such a condition
+instead of choosing by it. Where the condition is false in a specialization
+the compile fails with the message, reported at the call that made the
+specialization. It is how a generic function says what it cannot be
+instantiated with:
+
+```goose
+fn fill<T>(dst: T[:], v: T) {
+    const assert !holds_own<T>, "fill copies v, which a T that holds own values does not allow";
+    for i in dst.len { dst[i] = v; }
+}
+
+fn main() {
+    var xs = [0, 0, 0];
+    fill(xs, 7);
+    print(xs);
+}
+```
+
+```
+[7, 7, 7]
+```
 
 Spec §6.5, `docs/design/const_for.md` section 11.
 
@@ -3949,6 +4286,9 @@ locks, atomics or memory orderings.
 | `qget<T>(ms) -> T, bool` | the same, waiting at most `ms` milliseconds; else `T`'s zero value and `false` |
 | `qpoll<T>() -> T, bool` | takes one if there is one; else `T`'s zero value and `false` |
 | `qlimit<T>(n)` | lets the queue for `T` hold at most `n` messages |
+| `mput(worker, v) -> bool` | puts `v` in the mailbox of one worker (`-1` is main); `false`, at once, if it is not running or its mailbox holds `qlimit<T>` messages |
+| `mput_all(v) -> i64` | puts a copy in the mailbox of every running worker but the caller; how many got one |
+| `mget<T>() -> T`, `mget<T>(ms) -> T, bool`, `mpoll<T>() -> T, bool` | `qget` and `qpoll` on the caller's own mailbox, which holds messages of any type |
 
 Values cross between programs through **typed queues**, one per type.
 Whatever crosses, including a worker's arguments, must be **flat**: it
@@ -3961,6 +4301,18 @@ The queue is the one for the type the value has: a variant literal such as
 `Shape.Circle { r: 1.0 }` has its variant's type, and `7` is an `i64`, so
 neither reaches a `qget<Shape>()` or a `qget<i32>()`. A `qget` or `qpoll`
 of a type that no `qput` in the program sends gives a warning.
+
+A queue has no address: any worker that asks takes the next message. To send to
+one worker, or to all of them, use **mailboxes** (design:
+[addressed_queues.md](design/addressed_queues.md)). Each worker, and main as
+worker `-1`, has one mailbox that holds messages of any flat type.
+`mput(worker, v)` copies `v` into it and says whether it fit (the worker is
+running, and the mailbox holds fewer than `qlimit<T>` messages);
+`mput_all(v)` does so for every running worker but the caller;
+`mget<T>()`, `mget<T>(ms)` and `mpoll<T>()` take the oldest `T` from the
+caller's own mailbox and leave the other types. `os::worker_id()` is the
+caller's id, and `os::mail_fd()` a descriptor that is readable while the mailbox
+is not empty, for a loop that waits on sockets and messages together.
 
 <!-- check-only -->
 ```goose
@@ -4310,9 +4662,12 @@ standard library, written in Goose under `stdlib/` and documented in
 | `assert(c)` | aborts unless `c`, a `bool` or an optional, which it narrows | [20](#stopping-the-program) |
 | `abort(msg)`, `exit(code)` | end the program; neither returns | [20](#stopping-the-program) |
 | `copy(x) -> T` | a fresh copy of the stored value `x` names | [4](#copies-are-visible) |
+| `prefetch_read(x)`, `prefetch_write(x)` | non-faulting cache-line prefetch hints for stored value or reference `x` | [25](#25-builtins) |
 | `default<T>() -> T` | the value a fixed-size `T` has before anything is written to it, declared defaults applied | [8](#field-defaults) |
+| `take(place) -> own T`, `replace(place, v) -> own T` | the own value a place holds, leaving it empty or holding `v` | [14](#owning-handles) |
 | `hardware_threads()`, `thread_spawn(worker, args…)`, `thread_spawn_contained(worker, args…)`, `thread_wait(id)`, `thread_wait(id, msg)` | workers | [22](#22-threads) |
 | `qput(v)`, `qget<T>()`, `qpoll<T>()`, `qlimit<T>(n)` | the typed queues | [22](#22-threads) |
+| `mput(worker, v)`, `mput_all(v)`, `mget<T>()`, `mpoll<T>()` | a worker's mailbox | [22](#22-threads) |
 | `to_bytes(a)`, `to_bytes(a, out)`, `bytes_of(a)`, `from_bytes<T[>..]>(b)` | serialization | [23](#23-serialization) |
 | `embed_file(path)`, `embed_shader(…)` | a file's bytes, or a compiled shader, read at compile time | [21](#embed_file) |
 | `src_file()`, `src_line()` | the call's file name and line; a default reports the call that omitted it | [21](#src_file-and-src_line) |
@@ -4335,10 +4690,11 @@ varint i8 i16 i32 i64 u8 u16 u32 u64 f32 f64`.
 
 **Contextual keywords**, which are ordinary names everywhere else: `from`
 (after a `return` value), `upto` (after an unsigned type in a type),
-`inline` and `checkfree` (before `fn`, `recursive`, `simd` or `thread_fn`),
-`deprecated` (before the other function qualifiers, optionally followed by
-a string), `fields`, `variants` and `types` (in a `const for` header),
-`has_default` and `same` (in a `const if` condition).
+`inline`, `checkfree` and `trusted` (before `fn`, `recursive`, `simd` or
+`thread_fn`), `sealed` (before a field name), `deprecated` (before the other function qualifiers, optionally
+followed by a string), `own` (before a type), `fields`, `variants` and `types`
+(in a `const for` header), `has_default`, `same` and `holds_own` (in a
+`const if` or `const assert` condition), `assert` (after `const`).
 
 **Operators**, tightest first; the precedence is Rust's:
 

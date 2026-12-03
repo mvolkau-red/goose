@@ -12,6 +12,11 @@ static jmp_buf gs_jit_jump;
 static int gs_jit_status;
 static const char *gs_jit_resource_dir;
 static void gs_jit_exit(int code);
+static GooseJitHooks gs_jit_hooks;
+void goose_jit_hooks(const GooseJitHooks *hooks) {
+    static const GooseJitHooks none;
+    gs_jit_hooks = hooks ? *hooks : none;
+}
 
 #define GS_SEPARATE_RUNTIME 1
 #define GS_RUNTIME_OBJECT 1

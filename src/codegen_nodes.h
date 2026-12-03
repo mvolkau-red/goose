@@ -14,6 +14,9 @@ inline void ConstFor::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded 
 inline string ConstIf::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
 inline void ConstIf::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if"); }
 inline void ConstIf::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
+inline string ConstAssert::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
+inline void ConstAssert::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const assert"); }
+inline void ConstAssert::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
 inline string ConstQuery::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
 inline void ConstQuery::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if query"); }
 inline void ConstQuery::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
@@ -63,6 +66,13 @@ inline string StrLit::CgX(CodeGen &cg) {
 inline string Ident::CgX(CodeGen &cg) {
     assert(vdef);   // Named-function values never reach runtime.
     auto x = cg.LoadLoc(cg.VarLoc(vdef), exprtype, line);
+    // A struct moved out of its variable leaves the own values there empty
+    // (TypeCheck::ConsumeVar): a reference to the variable finds none.
+    if (ownmove && vdef->type && !vdef->type->oq) {
+        auto v = cg.Snapshot(exprtype, x);
+        cg.EmitOwnEmpty(cg.VarLoc(vdef).s, vdef->type);
+        return v;
+    }
     // A literal parameter (§7.7) is passed at its nominal type and read at
     // the type each use adapted it to; the call-site check made the
     // conversion exact. A named constant is read likewise at the type its
@@ -302,7 +312,7 @@ inline string Binary::CgX(CodeGen &cg) {
         case T_PLUS: case T_MINUS: case T_MUL: case T_DIV: case T_MOD: {
             // Elementwise math on identical struct/fixed-array types (§6.1).
             if (!isint && !isflt) return cg.GenElemwise(this, l, r);
-            auto x = [&] { return cg.ArithX(op, lt, l, r, line, nonneg); };
+            auto x = [&] { return cg.ArithX(op, lt, l, r, line, nonneg, "", "", nochk); };
             CodeGen::Division dv;
             return CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, l, x, line) : x();
         }
@@ -326,6 +336,7 @@ inline string Binary::CgX(CodeGen &cg) {
 }
 
 inline string Dot::CgX(CodeGen &cg) {
+    if (colidx >= 0) return cg.GenColumn(this);
     if (variantconst) {
         auto et = exprtype;
         auto ei = einst;
@@ -388,6 +399,7 @@ inline string AsCast::CgX(CodeGen &cg) {
         auto is = tt->intstorage;
         auto tct = cg.IntCT(is);
         auto named = [&] { return cat("\"", IntStorageName(is), "\", ", cg.LocArgs(line)); };
+        if (st->kind == TY_BOOL) return cat("(", tct, ")(", x, ")");   // 0 or 1 fits every integer
         if (st->kind == TY_FLT) {
             if (unchecked) return cat("(", tct, ")gs_f2iwrap(", x, ")");
             auto f32 = IsF32(st) ? "1" : "0";
@@ -448,7 +460,10 @@ inline string InlineBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 
 // Statements and compile-time-only nodes have no value expression.
 inline string While::CgX(CodeGen &cg) { cg.Fail(line, "internal: While as value"); }
-inline string ForLoop::CgX(CodeGen &cg) { cg.Fail(line, "internal: ForLoop as value"); }
+inline string ForLoop::CgX(CodeGen &cg) {
+    if (reduce != RED_NONE) return cg.CtlValX(this);
+    cg.Fail(line, "internal: ForLoop as value");
+}
 inline string Return::CgX(CodeGen &cg) { return cg.DivergeX(this); }
 inline string Break::CgX(CodeGen &cg) { return cg.DivergeX(this); }
 inline string Continue::CgX(CodeGen &cg) { return cg.DivergeX(this); }
@@ -578,8 +593,11 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
         auto k = [&](int64_t v) { return cat("(", sct, ")", cg.IntStr(v)); };
         auto xs = cat("(", sct, ")(", x, ")");
         auto first = true;
-        for (auto &arm : arms) {
-            if (arm.pat.kind == P_WILDCARD) {
+        for (size_t i = 0; i < arms.size(); i++) {
+            auto &arm = arms[i];
+            // CheckMatch proved the arms exhaustive, so the last arm needs no test
+            // (eliminating a redundant branch and -Wmaybe-uninitialized on value matches).
+            if (arm.pat.kind == P_WILDCARD || i + 1 == arms.size()) {
                 cg.L(first ? "{" : "} else {");
             } else {
                 auto several = arm.ranges.size() > 1;
@@ -665,7 +683,7 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
                 cg.L("int64_t ", sz, " = ", cg.SizeX(vt, payload), ";");
                 cg.L("GS_MEMCPY(", cg.Top(stk), ", ", payload, ", (size_t)", sz, ");");
                 cg.Bump(stk, sz);
-            } else if (EmptyLayout(variant->fields)) {
+            } else if (cg.VariantEmpty(ei, vi)) {
                 cg.FixedLocal(vt, bn, "{0}");
             } else if (!payload.empty()) {
                 cg.FixedLocal(vt, bn, cat("*(", cg.CT(vt), " *)(", payload, ")"), true);
@@ -922,7 +940,26 @@ inline void RangeExpr::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
 
 // Statement nodes reached with a discard destination just emit themselves.
 inline void While::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void ForLoop::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+inline void ForLoop::CgAny(CodeGen &cg, const Dst &d) {
+    if (reduce == RED_NONE) { cg.GenStmt2(this); return; }
+    auto acc = cg.T();
+    auto ct = cg.CT(exprtype);
+    cg.L(ct, " ", acc, " = ", cg.ReduceIdentity(reduce, exprtype), ";");
+    cg.nextredacc = acc;
+    cg.nextredop = reduce;
+    cg.nextredtype = exprtype;
+    cg.GenStmt2(this);
+    if (d.k == DK_LVALUE) {
+        auto dct = d.t ? cg.CT(d.t) : ct;
+        cg.L(d.s, " = (", dct, ")", acc, ";");
+    } else if (d.k == DK_STACK) {
+        auto dt = d.t ? d.t : exprtype;
+        auto dct = cg.CT(dt);
+        auto p = cg.T();
+        cg.L("uint8_t *", p, " = gs_stk_alloc(&", d.s, ", sizeof(", dct, "));");
+        cg.L("{ ", dct, " _rv = (", dct, ")", acc, "; memcpy(", p, ", &_rv, sizeof(", dct, ")); }");
+    }
+}
 inline void Return::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
 inline void Break::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
 inline void Continue::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
@@ -969,6 +1006,14 @@ inline void Assign::CgStmt(CodeGen &cg) {
     auto quiet = op == T_ASSIGN && !pointee && cg.QuietValue(rhs) && !cg.HasStmts(lval);
     auto lv = quiet || !cg.StableDest(lval) ? cg.GenLocNow(lval) : cg.GenLoc(lval);
     if (pointee) cg.DerefLoc(lv);
+    // A whole row of an soa array is stored to each of its columns.
+    if (!lv.colbase.empty()) {
+        if (op != T_ASSIGN) cg.Fail(line, "internal: compound assignment to a row of an soa array");
+        auto t = cg.T();
+        cg.FixedLocal(lv.t, t, cg.GenXD(rhs, lv.t));
+        cg.ColScatter(lv.t, lv.colbase, lv.colix, t);
+        return;
+    }
     // Resolve the destination before the RHS can rebind a reference or
     // change an index used by its C lvalue expression. A resizable one is
     // also its count and its stack, which a reference that can be rebound
@@ -1015,7 +1060,7 @@ inline void Assign::CgStmt(CodeGen &cg) {
         // widening. A `/=` or `%=` divides by the magic number of a divisor a
         // loop fixed, as `/` and `%` do.
         auto r = cg.GenX(rhs);
-        auto x = [&] { return cg.ArithX(op, lv.t, old, r, line, false, old, cat("(", r, ")")); };
+        auto x = [&] { return cg.ArithX(op, lv.t, old, r, line, false, old, cat("(", r, ")"), nochk); };
         CodeGen::Division dv;
         cg.L(lv.s, " = ", CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, old, x, line) : x(),
              ";");
@@ -1085,7 +1130,7 @@ inline void IncDec::CgStmt(CodeGen &cg) {
     auto lv = cg.GenLoc(lval);
     if (lv.t->kind == TY_REF) cg.DerefLoc(lv);
     assert(lv.val);
-    cg.L(lv.s, " = ", cg.ArithX(op == T_INC ? T_PLUS : T_MINUS, lv.t, lv.s, "1", line), ";");
+    cg.L(lv.s, " = ", cg.ArithX(op == T_INC ? T_PLUS : T_MINUS, lv.t, lv.s, "1", line, false, "", "", nochk), ";");
 }
 
 inline void FnDecl::CgStmt(CodeGen &) {}   // Nested declarations are separate specs.
@@ -1119,7 +1164,7 @@ inline void While::CgStmt(CodeGen &cg) {
 }
 
 inline void ForLoop::CgStmt(CodeGen &cg) {
-    if (cg.BulkDefaultLoop(this)) return;
+    if (reduce == RED_NONE && cg.BulkDefaultLoop(this)) return;
     auto d = Dst {};
     CodeGen::ViewScope vs(cg, hoistrefs, hoistfields);
     auto iv = cg.LocalName(vdef);
@@ -1165,7 +1210,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
             }
         };
         auto step = cat(ctr, "++", gi.empty() ? "" : cat(", ", gi, "++"));
-        if (auto k = cg.BlockSize(this)) {
+        if (reduce == RED_NONE) if (auto k = cg.BlockSize(this)) {
             auto lit = r ? Is<IntLit>(r->lo) : nullptr;
             auto fromzero = !r || (lit && !lit->uns && lit->val == 0);
             auto hilit = Is<IntLit>(r ? r->hi : iter);
@@ -1175,6 +1220,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
                           cat(ctr, " < ", hiv), !whole);
             return;
         }
+        if (simd || cg.IterationsIndependent(this)) cg.loophint = "GS_IVDEP";
         cg.GenLoopBody(bind, body, d,
             cat("for (", ict, " ", ctr, " = ", lov, "; ", ctr, " < ", hiv, "; ", step, ") {"),
             nullptr, 0, { vdef, idxdef });
@@ -1253,6 +1299,20 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
         cg.L("if (", gi, " >= (", v.len, ")) goto ", cg.cscopes[si].brklbl, ";");
         cg.cscopes[si].usedbrk = true;
     };
+    if (IsColsArr(lv.t)) {
+        // The rows of an soa array, each gathered from its columns where the
+        // body binds it by value; the columns stay where they are.
+        auto cb = cg.T();
+        cg.L("uint8_t *", cb, " = (uint8_t *)(", v.elems, ");");
+        auto rowv = iv;
+        cg.GenLoopBody([&]() {
+            bindix();
+            cg.FixedLocal(et, rowv, cg.ColGather(v.elem, cb, gi), true);
+            cg.vnames[vdef] = rowv;
+        }, body, d, cat("for (int64_t ", gi, " = 0; ", gi, " < (", v.len, "); ", gi, "++) {"), nullptr, 0,
+           { vdef, idxdef });
+        return;
+    }
     if (!cg.IsFix(v.elem)) {
         // Sequential walk, &-binding only; the cursor advances in the
         // increment clause so `continue` behaves.
@@ -1379,6 +1439,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
         cg.L("}");
         return;
     }
+    if (!exitlen && (simd || cg.IterationsIndependent(this))) cg.loophint = "GS_IVDEP";
     cg.GenLoopBody([&]() {
         testlen();
         bind();

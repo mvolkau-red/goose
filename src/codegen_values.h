@@ -329,7 +329,7 @@ inline string CodeGen::FieldPtr(const string &base, const vector<Field> &fields,
     for (auto i = 0; i < fieldidx; i++) {
         auto &f = fields[i];
         if (f.ispad) { off += f.padsize > 0 ? f.padsize : 0; continue; }
-        if (IsFix(ftypes[i])) { off += FixedSize(ftypes[i]); continue; }
+        if (IsFix(ftypes[i])) { off += FieldSize(ftypes[i]); continue; }
         if (cur.empty()) {
             cur = T();
             L("uint8_t *", cur, " = ", base, " + ", off, ";");
@@ -564,7 +564,7 @@ inline string CodeGen::DivX(bool div, IntStorage s, const string &l, const strin
 // operands the typechecker unified without converting them. `nonneg`: a
 // signed `/`, `%` or `>>` computed unsigned (Binary::nonneg).
 inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                              bool nonneg, string lx, string rx) {
+                              bool nonneg, string lx, string rx, bool nochk) {
     assert(t->kind == TY_FLT || (t->kind == TY_INT && t->intstorage != IS_VARINT));
     switch (op) {
         case T_PLUSEQ:  op = T_PLUS;   break;
@@ -595,6 +595,12 @@ inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const stri
     }
     auto s = t->intstorage;
     auto sfx = IntSfx(s);
+    // Proved free of overflow (z3prove.h): the wrapping form a release build has, with no debug check.
+    if (nochk && !IsUnsigned(s) && (op == T_PLUS || op == T_MINUS || op == T_MUL)) {
+        auto o = op == T_PLUS ? " + " : op == T_MINUS ? " - " : " * ";
+        return s == IS_I64 ? cat("(int64_t)((uint64_t)(", l, ")", o, "(uint64_t)(", r, "))")
+                           : cat("(", ct, ")((int64_t)(", l, ")", o, "(int64_t)(", r, "))");
+    }
     switch (op) {
         case T_PLUS:  return cat("gs_add_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_MINUS: return cat("gs_sub_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
@@ -675,6 +681,7 @@ inline CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc)
                        ? ArrSize(lv.t->arr) : -1;
     if (nobc || (il && statlen >= 0 && il->val >= 0 && il->val < statlen)) ix = idx;
     else ix = cat("GS_IDX((int64_t)(", idx, "), ", v.len, ", ", LocArgs(ln), ")");
+    if (lv.t->kind == TY_ARRAY && IsColsArr(lv.t)) return ColRowLoc(lv, v.elem, v.elems, ix);
     if (v.typedelems) {
         Loc r;
         r.t = v.elem;
@@ -896,10 +903,10 @@ inline string CodeGen::RzTemp(TypeExpr *t, string &stk) {
         auto base = cat(FoTailHdr(t, h), ".base");
         L(CT(t), " ", h, ";");
         L(base, " = ", Top(stk), ";");
-        SaveBase(false, stk, base);
+        SaveBase(false, stk, ColsWatermark(t, base, stk));
     } else {
         L("gs_rhdr ", h, " = { ", Top(stk), ", 0 };");
-        SaveBase(false, stk, cat(h, ".base"));
+        SaveBase(false, stk, ColsWatermark(t, cat(h, ".base"), stk));
     }
     return h;
 }
@@ -945,6 +952,16 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
     if (lv.t->kind == TY_STRUCT) {
         auto si = SI(lv.t);
         auto ft = si->ftypes[fieldidx];
+        // A field of a row of an soa array is an element of its column.
+        if (!lv.colbase.empty() && !ZeroField(ft)) {
+            Loc r;
+            r.t = ft;
+            r.val = true;
+            r.s = ColLv(lv.t, lv.colbase, lv.colix, fieldidx);
+            r.stk = lv.stk;
+            r.viaref = lv.viaref || ft->kind == TY_REF;
+            return r;
+        }
         if (si->st->isroot) {
             if (lv.rootowner) return VarLoc(lv.rootowner->components[fieldidx]);
             assert(lv.val);
@@ -960,12 +977,14 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
         if (lv.val) {
             Loc r = lv;
             r.t = ft;
-            r.s = cat(lv.s, ".", Sanitize(si->st->fields[fieldidx].name));
+            r.s = FieldC(lv.s, si->st->fields, si->ftypes, (size_t)fieldidx);
             r.viaref = lv.viaref || ft->kind == TY_REF;
             r.hbase.clear();
             r.hlen.clear();
             r.lenlv.clear();
             r.lenroot.clear();
+            r.colbase.clear();
+            r.colix.clear();
             if (IsResz(ft)) {
                 // A frame object's tail: its own header (or a nested
                 // frame object) is the member.
@@ -988,7 +1007,7 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
     if (lv.val) {
         Loc r = lv;
         r.t = ft;
-        r.s = cat(lv.s, ".", Sanitize(ei->en->variants[vi].fields[fieldidx].name));
+        r.s = FieldC(lv.s, ei->en->variants[vi].fields, ei->vftypes[vi], (size_t)fieldidx);
         r.viaref = lv.viaref || ft->kind == TY_REF;
         return r;
     }
@@ -1012,6 +1031,7 @@ inline string CodeGen::DivergeX(Node *n) {
 }
 
 inline bool CodeGen::IsCtl(Node *n) {
+    if (auto fl = Is<ForLoop>(n)) return fl->reduce != RED_NONE;
     return Is<IfExpr>(n) || Is<MatchExpr>(n) || Is<Block>(n) || Is<EarlyBlock>(n) ||
            Is<LoopExpr>(n) || Is<InlineBlock>(n);
 }
@@ -1090,7 +1110,7 @@ inline string CodeGen::AdaptToFixed(Loc lv, TypeExpr *et, Line ln) {
         auto tv = T();
         FixedLocal(et, tv, HasUninitSlots(et) ? "{0}" : "");
         L(tv, ".tag = ", TagConst(ei, vi), ";");
-        if (!EmptyLayout(ei->en->variants[vi].fields))
+        if (!VariantEmpty(ei, vi))
             L(tv, ".u.v_", Sanitize(ei->en->variants[vi].name), " = ", lv.s, ";");
         return tv;
     }
@@ -1700,9 +1720,17 @@ inline string CodeGen::BlobRaw(const string &v) {
     if (it != blobdata.end()) return it->second;
     auto name = Unique(cat("gs_blob", blobdata.size()));
     Append(pdata, "static const uint8_t ", name, "[", v.size() ? v.size() : 1, "] = {");
+    // A #run's table is megabytes of this: the digits are written by hand, without a space.
+    pdata.reserve(pdata.size() + v.size() * 4 + v.size() / 32 + 16);
     for (size_t i = 0; i < v.size(); i++) {
-        if (i % 24 == 0) pdata += "\n   ";
-        Append(pdata, " ", (int)(uint8_t)v[i], ",");
+        if (i % 32 == 0) pdata += '\n';
+        auto b = (uint8_t)v[i];
+        char d[4], *p = d;
+        if (b >= 100) *p++ = (char)('0' + b / 100);
+        if (b >= 10) *p++ = (char)('0' + b / 10 % 10);
+        *p++ = (char)('0' + b % 10);
+        *p++ = ',';
+        pdata.append(d, (size_t)(p - d));
     }
     pdata += "\n};\n";
     auto expr = cat("((uint8_t *)", name, ")");
@@ -1800,6 +1828,14 @@ inline bool CodeGen::HasStmts(Node *n) {
 
 inline bool CodeGen::EmitsStmts(Node *n) {
     if (Is<Call>(n) || IsCtl(n) || Is<StrLit>(n)) return true;
+    // A row of an soa array and a column's slice read the base and the
+    // length into temporaries first (ColRowLoc, GenColumn).
+    if (auto d = Is<Dot>(n); d && d->colidx >= 0) return true;
+    if (auto ix = Is<Index>(n); ix && ix->obj->exprtype) {
+        auto t = ix->obj->exprtype;
+        if (t->kind == TY_REF) t = t->ref->sub;
+        if (IsColsArr(t)) return true;
+    }
     auto found = false;
     n->Children([&](Node *c) { found = found || EmitsStmts(c); });
     return found;

@@ -133,6 +133,11 @@ static int gs_os_kind(const gs_os_char *p) {
 
 static FILE *gs_os_open_read(sl_u8 path) {
     gs_os_char p[GS_OS_PATH_MAX];
+#ifdef GS_HOSTED_JIT
+    /* A #run's cache entry lists every file it reads, and the compiler may refuse one
+       (comptime.h): then the open fails. */
+    if (gs_jit_hooks.readfile && !gs_jit_hooks.readfile(path.data, path.len)) return NULL;
+#endif
     if (gs_os_native(path, p) < 0) return NULL;
     return gs_os_fopen(p, "rb");
 }
@@ -443,6 +448,70 @@ GS_API void gs_os_write_stderr(sl_u8 s) {
 }
 
 GS_API void gs_os_flush_stdout(void) { fflush(stdout); }
+
+/* comptime.emit: the text a `#insert #run` splices in while the compiler runs
+   the program; standard output anywhere else, so that a generator is also an
+   ordinary program. */
+/* Every so many loop iterations of a program the compiler runs for a `#run` (GS_CT_TICK):
+   ends it where the host says its time is up. */
+GS_API void gs_ct_check(void) {
+#ifdef GS_HOSTED_JIT
+    if (gs_jit_hooks.expired && gs_jit_hooks.expired())
+        gs_failf(NULL, 0, "the compile-time run is over its time limit");
+#endif
+}
+
+/* comptime.fail: ends the program with an error at a place of the generator's input. */
+GS_API void gs_ct_fail(sl_u8 msg, sl_u8 file, int64_t line) {
+#ifdef GS_HOSTED_JIT
+    if (gs_jit_hooks.failat) {
+        gs_jit_hooks.failat(msg.data, msg.len, file.data, file.len, line);
+        gs_end(1);
+    }
+#endif
+    fprintf(stderr, "%.*s:%lld: error: %.*s\n", (int)file.len, (const char *)file.data, (long long)line,
+            (int)msg.len, (const char *)msg.data);
+    gs_end(1);
+}
+
+GS_API void gs_ct_decls(gs_rref out) {
+#ifdef GS_HOSTED_JIT
+    int64_t n = 0;
+    const char *text = gs_jit_hooks.decls ? gs_jit_hooks.decls(&n) : NULL;
+    if (text && n > 0) gs_bld_append(out, text, n);
+#else
+    (void)out;
+#endif
+}
+
+/* comptime.decl_*: table `which` of the declarations parsed so far, as an image (a varint byte
+   count, then the element region) that `from_bytes` reads; nothing where no compiler runs the
+   program. */
+GS_API void gs_ct_table(int64_t which, gs_rref out) {
+#ifdef GS_HOSTED_JIT
+    int64_t n = 0;
+    const char *bytes = gs_jit_hooks.table ? gs_jit_hooks.table(which, &n) : NULL;
+    if (bytes) {
+        uint8_t prefix[10];
+        int64_t pn = gs_uleb_write(prefix, (uint64_t)n);
+        gs_bld_append(out, prefix, pn);
+        if (n > 0) gs_bld_append(out, bytes, n);
+    }
+#else
+    (void)which;
+    (void)out;
+#endif
+}
+
+GS_API void gs_ct_emit(sl_u8 s) {
+#ifdef GS_HOSTED_JIT
+    if (gs_jit_hooks.emit) {
+        gs_jit_hooks.emit(s.data, s.len);
+        return;
+    }
+#endif
+    gs_os_write_stdout(s);
+}
 
 /* fgetc takes the stream's lock for every byte; read_line takes it once
    per line and reads the bytes without it. */

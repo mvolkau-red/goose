@@ -6,6 +6,7 @@
 #pragma once
 
 #include <filesystem>
+#include <random>
 #include <thread>
 
 namespace goose {
@@ -136,8 +137,23 @@ inline bool WriteFileMakingDirs(const string &path, const string &text) {
     filesystem::create_directories(filesystem::path(path).parent_path(), ec);
     auto f = fopen(path.c_str(), "wb");
     if (!f) return false;
-    auto ok = fwrite(text.data(), 1, text.size(), f) == text.size();
-    return fclose(f) == 0 && ok;
+    auto whole = fwrite(text.data(), 1, text.size(), f) == text.size();
+    return fclose(f) == 0 && whole;   // A full disk is a failure, not a short file.
+}
+
+// Writes `text` to `path` whole or not at all: through a file of its own
+// beside it, renamed over it, so that a reader in another process, or a
+// crash, finds the old file or the new one, never a part. The temporary's
+// name is random, so that concurrent writers of `path` do not share one.
+// False when it cannot be written.
+inline bool WriteFileAtomic(const string &path, const string &text) {
+    char tag[17];
+    snprintf(tag, sizeof tag, "%016llx", (unsigned long long)std::random_device{}() << 32 | std::random_device{}());
+    auto tmp = cat(path, ".", tag, ".tmp");
+    if (WriteFileMakingDirs(tmp, text) && !RenamePath(tmp, path)) return true;
+    std::error_code ec;
+    filesystem::remove(filesystem::path(tmp), ec);
+    return false;
 }
 
 // Writes `text` to `path` unless the file holds it already, so that its

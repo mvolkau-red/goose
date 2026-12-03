@@ -180,7 +180,7 @@ inline void ResolveTypeNames(Ast &ast) {
         if (!use->args.empty())
             ErrorAt(t, use, cat("type alias ", use->name, " takes no type arguments"));
         auto firstalias = ast.LookupAlias(use->name, use->ns);
-        auto cq = t->cq;
+        auto cq = t->cq, oq = t->oq;
         auto varmode = use->varmode;
         auto target = t;
         for (auto depth = 0; target->kind == TY_UNRESOLVED; depth++) {
@@ -191,6 +191,7 @@ inline void ResolveTypeNames(Ast &ast) {
             }
             target = ast.LookupAlias(target->named->name, target->named->ns)->type;
             cq = cq || target->cq;
+            oq = oq || target->oq;
         }
         if (varmode && target->kind == TY_ENUM && target->enu->varmode) {
             ErrorAt(t, use, "type is already variable-mode");
@@ -211,11 +212,13 @@ inline void ResolveTypeNames(Ast &ast) {
             t->kind = TY_ENUM;
             t->enu = d;
             t->cq = cq;
+            t->oq = oq;
         } else {
             auto line = t->line;
             *t = *target;
             t->line = line;
             t->cq = cq;   // `const` on the use or any alias in the chain stays.
+            t->oq = oq;   // And `own` on the use or any alias in the chain stays.
         }
         t->aliasuse = firstalias;
     }

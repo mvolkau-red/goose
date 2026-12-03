@@ -115,6 +115,7 @@ inline vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
         if (HoldsFatRef(pt)) grows = true;
     }
     if (sp->sf->takesloc) Append(argstr, an.empty() ? "" : ", ", CallerLoc(c->line));
+    auto colsmark = sp->sf->readsalltops ? EmitColsNotes() : string();
     if (grows) MarkFlush();
     vector<string> rets;
     if (sp->rets.empty()) {
@@ -125,6 +126,7 @@ inline vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
         rets.push_back(r0);
     }
     if (grows) MarkReload();
+    if (!colsmark.empty()) L("gs_cols_release(", colsmark, ");");
     return rets;
 }
 
@@ -612,6 +614,100 @@ inline string CodeGen::BytesResultBase(const Dst &dd, string &stk) {
     return base;
 }
 
+// The call of a par for's chunk function (Parser::ParseParFor): the pool runs it
+// over chunks of [args[0], args[1]), through a thunk that unpacks what the chunk
+// function captured, which the call packs into a struct of its own as it makes
+// the call. The loop's range is the only argument that differs from one chunk to
+// the next; the rest is what any call of a nested function passes.
+inline void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &args, string &retout,
+                                 bool declret) {
+    auto &ki = sinfo[sp];
+    if (ki.needssp)
+        Fail(c->line, "a par for body cannot make a growable value or call a function that does: "
+                      "no data stack stands behind a pool thread");
+    usespar = true;
+    // The chunk function's parameters as C declarations: "type name", split at the commas
+    // that no parenthesis holds.
+    auto params = SigParams(sp, false);
+    vector<string> decls;
+    int depth = 0;
+    size_t from = 0;
+    for (size_t i = 0; i <= params.size(); i++) {
+        if (i < params.size() && params[i] == '(') depth++;
+        if (i < params.size() && params[i] == ')') depth--;
+        if (i == params.size() || (params[i] == ',' && !depth)) {
+            auto d = params.substr(from, i - from);
+            d.erase(0, d.find_first_not_of(' '));
+            decls.push_back(d);
+            from = i + 1;
+        }
+    }
+    assert(decls.size() == args.size() && args.size() >= 2);
+    // The grain: the loop's index steps one element of each array it stores to, and a chunk
+    // starts at a multiple of the iterations that fill whole 64-byte cache lines of each.
+    int64_t grain = 1;
+    if (auto it = ast.parwrites.find(sp); it != ast.parwrites.end())
+        for (auto t : it->second) {
+            int64_t sz = IsFix(t) ? FixedSize(t) : 1;
+            if (sz < 1) sz = 1;
+            // 64 / gcd(64, sz): the gcd of a power of two with sz is sz's lowest set bit, at most 64.
+            grain = std::max<int64_t>(grain, 64 / std::min<int64_t>(64, sz & -sz));
+        }
+    auto n = nparthunks++;
+    auto env = cat("gs_parenv_", n), thunk = cat("gs_parthunk_", n);
+    string fields, call;
+    for (size_t i = 2; i < decls.size(); i++) {
+        auto d = decls[i];
+        auto at = d.size();
+        while (at > 0 && (isalnum((unsigned char)d[at - 1]) || d[at - 1] == '_')) at--;
+        auto type = d.substr(0, at);
+        for (auto q = type.find("__restrict "); q != string::npos; q = type.find("__restrict "))
+            type.erase(q, 11);
+        Append(fields, "    ", type, "f", i, ";\n");
+        Append(call, ", e->f", i);
+    }
+    if (sp->sf->parreduce != RED_NONE) {
+        auto rt = sp->rets[ki.cret];
+        auto rct = CT(rt);
+        Append(fields, "    ", rct, " partials[1024];\n    uint8_t ran[1024];\n");
+        Append(parthunks, "typedef struct {\n    void *gl;\n", fields, "} ", env, ";\n",
+               "static void ", thunk, "(void *e_, int64_t chunk, int64_t lo, int64_t hi) {\n    ",
+               env, " *e = (", env, " *)e_;\n    gs_gl = e->gl;\n    e->partials[chunk] = ",
+               ki.cname, "(lo, hi", call, ");\n    e->ran[chunk] = 1;\n}\n\n");
+        auto t = T(), nc = T(), ci = T();
+        L(env, " ", t, ";");
+        L(t, ".gl = gs_gl;");
+        L("memset(", t, ".ran, 0, sizeof(", t, ".ran));");
+        for (size_t i = 2; i < args.size(); i++) L(t, ".f", i, " = ", args[i], ";");
+        L("int64_t ", nc, " = GS_PAR_FOR_C(", thunk, ", &", t, ", ", args[0], ", ", args[1], ", ",
+          grain, ");");
+        if (declret) {
+            retout = T();
+            L(rct, " ", retout, " = ", ReduceIdentity(sp->sf->parreduce, rt), ";");
+        } else {
+            L(retout, " = ", ReduceIdentity(sp->sf->parreduce, rt), ";");
+        }
+        L("for (int64_t ", ci, " = 0; ", ci, " < ", nc, "; ", ci, "++) {");
+        ind++;
+        L("if (", t, ".ran[", ci, "]) {");
+        ind++;
+        EmitReduceStep(sp->sf->parreduce, rt, retout, cat(t, ".partials[", ci, "]"));
+        ind--;
+        L("}");
+        ind--;
+        L("}");
+        return;
+    }
+    Append(parthunks, "typedef struct {\n    void *gl;\n", fields, "} ", env, ";\n",
+           "static void ", thunk, "(void *e_, int64_t lo, int64_t hi) {\n    ", env, " *e = (",
+           env, " *)e_;\n    gs_gl = e->gl;\n    ", ki.cname, "(lo, hi", call, ");\n}\n\n");
+    auto t = T();
+    L(env, " ", t, ";");
+    L(t, ".gl = gs_gl;");
+    for (size_t i = 2; i < args.size(); i++) L(t, ".f", i, " = ", args[i], ";");
+    L("GS_PAR_FOR(", thunk, ", &", t, ", ", args[0], ", ", args[1], ", ", grain, ");");
+}
+
 inline string CodeGen::JoinArgs(const vector<string> &args) {
     string s;
     for (size_t i = 0; i < args.size(); i++) Append(s, i ? ", " : "", args[i]);
@@ -621,7 +717,7 @@ inline string CodeGen::JoinArgs(const vector<string> &args) {
 // Appends the trailing calling-convention arguments (stack pointer and source
 // location), syncs the stacks the callee can reach, emits the C call, and
 // checks for a long-distance return.
-inline void CodeGen::EmitSpecInvoke(FnSpec *sp, const string &callee, vector<string> &args,
+inline void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, vector<string> &args,
                                     const vector<Node *> &an, Line ln, string &retout,
                                     bool declret) {
     auto &ki = sinfo[sp];
@@ -633,8 +729,11 @@ inline void CodeGen::EmitSpecInvoke(FnSpec *sp, const string &callee, vector<str
     if (ki.located) args.push_back(CallerLoc(ln));
     auto argstr = JoinArgs(args);
     auto reach = SyncReach(sp, args, an);
+    auto colsmark = sinfo[sp].readsalltops ? EmitColsNotes() : string();
     MarkFlush(reach);
-    if (ki.cret >= 0) {
+    if (c && sp->sf->ispar) {
+        EmitParCall(c, sp, args, retout, declret);
+    } else if (ki.cret >= 0) {
         if (declret) {
             retout = T();
             L(CT(sp->rets[ki.cret]), " ", retout, " = ", callee, "(", argstr, ");");
@@ -645,6 +744,7 @@ inline void CodeGen::EmitSpecInvoke(FnSpec *sp, const string &callee, vector<str
         L(callee, "(", argstr, ");");
     }
     MarkReload(reach);
+    if (!colsmark.empty()) L("gs_cols_release(", colsmark, ");");
     // Checked before the result is fixed up: a call that unwound left none,
     // and a value in flight to a target may sit behind its reserved prefix,
     // where a fixup would move it from where the target's catch finds it.
@@ -762,7 +862,7 @@ inline vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<
         }
     }
     string cretout;
-    EmitSpecInvoke(sp, ername.empty() ? ki.cname : ername, args, an, c->line,
+    EmitSpecInvoke(c, sp, ername.empty() ? ki.cname : ername, args, an, c->line,
                    ki.cret >= 0 ? retex[ki.cret] : cretout, true);
     if (!reprefixbase.empty()) EmitReprefix(sp, reprefix, reprefixbase, reprefixcnt);
     if (!slidebase.empty()) {
@@ -1004,7 +1104,7 @@ inline vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *alldst
             } else {
                 for (size_t vi = 0; vi < snap.size(); vi++) {
                     if (c->dispatch[vi]->argtypes[pos]->kind == TY_REF ||
-                        EmptyLayout(ei->en->variants[vi].fields))
+                        VariantEmpty(ei, vi))
                         continue;
                     auto vt = VariantType(enumtype, (int)vi);
                     snap[vi] = T();
@@ -1093,7 +1193,7 @@ inline vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *alldst
             // The whole by-value enum was already copied before later
             // arguments ran. Its payload is the callee's private value.
             varg = payload;
-        } else if (EmptyLayout(ei->en->variants[vi].fields)) {
+        } else if (VariantEmpty(ei, vi)) {
             auto tv = T();
             FixedLocal(vt, tv, "{0}");
             varg = tv;
@@ -1129,7 +1229,7 @@ inline vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *alldst
             else if ((int)i != ki.cret) args.push_back(cat("&", retex[i]));
         }
         string cretout;
-        EmitSpecInvoke(sp, ki.cname, args, an, c->line,
+        EmitSpecInvoke(nullptr, sp, ki.cname, args, an, c->line,
                        ki.cret >= 0 ? retex[ki.cret] : cretout, false);
         PopSc();
         ind--;

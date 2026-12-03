@@ -52,6 +52,15 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
     auto an = c->ArgNodes();
     auto ln = c->line;
     switch ((BuiltinKind)c->builtin) {
+        case B_PUSH: case B_APPEND: case B_POP: case B_POP_N: case B_RESIZE: case B_CLEAR: {
+            auto rt = an[0]->exprtype;
+            if (rt && rt->kind == TY_REF) rt = rt->ref->sub;
+            if (rt && IsColsArr(rt)) return EmitColsOp(c, an, ln);
+            break;
+        }
+        default: break;
+    }
+    switch ((BuiltinKind)c->builtin) {
         case B_PRINT: {
             // The whole line, newline included, is rendered before any of
             // it is written, so an argument that prints on its own (a call)
@@ -69,6 +78,7 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             return {};
         }
         case B_ASSERT: {
+            if (c->nobc) return {};
             if (BranchChain(an[0])) {
                 auto ok = Lbl();
                 GenBranch(an[0], true, ok);
@@ -88,6 +98,20 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         case B_EXIT:
             L("gs_exit(", GenX(an[0]), ");");
             return {};
+        case B_PREFETCH_READ:
+        case B_PREFETCH_WRITE: {
+            auto lv = GenLoc(an[0]);
+            if (lv.t && IsPlainRef(lv.t)) DerefLoc(lv);
+            auto fn = c->builtin == B_PREFETCH_READ ? "gs_prefetch_read" : "gs_prefetch_write";
+            if (!lv.colbase.empty()) {
+                L(fn, "(", lv.colbase, ");");
+            } else if (!lv.val) {
+                L(fn, "(", lv.s, ");");
+            } else if (!lv.s.empty() && (!lv.t || !ZeroField(lv.t))) {
+                L(fn, "(&(", lv.s, "));");
+            }
+            return {};
+        }
         case B_COPY: {
             if (c->exprtype->kind != TY_SLICE)
                 return { LoadLoc(GenLoc(an[0]), c->exprtype, ln) };
@@ -152,6 +176,48 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L(CT(c->rettypes[0]), " ", t, " = { ", BlobRaw(blob), ", ", blob.size(), " };");
             return { t };
         }
+        case B_CT_BAKE: {
+            // The value's bytes go to the compiler as the text of an `emit` does: the element
+            // region of an array or slice, else the value itself in a local (typecheck).
+            EmitLeCheck(ln);
+            auto nt = an[0]->exprtype;
+            auto rt = nt->kind == TY_REF ? nt->ref->sub : nt;
+            string src, sz;
+            if (rt->kind == TY_ARRAY || rt->kind == TY_SLICE) {
+                PayloadOf(an[0], src, sz);
+            } else {
+                auto tv = T();
+                FixedLocal(rt, tv, GenX(an[0]));
+                src = cat("(const uint8_t *)&", tv);
+                sz = cat("sizeof(", tv, ")");
+            }
+            auto s = T();
+            L("sl_u8 ", s, " = { (uint8_t *)", src, ", ", sz, " };");
+            L("gs_ct_emit(", s, ");");
+            return {};
+        }
+        case B_BAKED: {
+            // The static bytes of a `#run`'s value: a view of them for an array, else a copy
+            // into a value of the type (the layout is the type's, as an image's is).
+            auto &blob = *c->shaderblob;
+            auto t = c->rettypes[0];
+            auto tv = T();
+            auto tn = [](TypeExpr *x) { string s; x->Dump(s); return s; };
+            if (t->kind == TY_SLICE) {
+                auto es = FixedSize(t->sub);
+                if (es ? blob.size() % es : blob.size())
+                    Fail(ln, cat("the #run's value is ", (int64_t)blob.size(), " bytes: not a whole number of ",
+                                 tn(t->sub), " elements"));
+                L(CT(t), " ", tv, " = { (void *)", BlobRaw(blob), ", ", es ? (int64_t)blob.size() / es : 0, " };");
+            } else {
+                if ((int64_t)blob.size() != FixedSize(t))
+                    Fail(ln, cat("the #run's value is ", (int64_t)blob.size(), " bytes, not the ",
+                                 FixedSize(t), " of a ", tn(t)));
+                FixedLocal(t, tv);
+                L("GS_MEMCPY(&", tv, ", ", BlobRaw(blob), ", ", (int64_t)blob.size(), ");");
+            }
+            return { tv };
+        }
         case B_THREAD_WAIT: {
             usesthreads = true;
             // Emitted here, not returned as text: a discarded result would
@@ -179,26 +245,33 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             return { t };
         }
         case B_THREAD_SPAWN: case B_THREAD_SPAWN_CONTAINED: return EmitThreadSpawn(c, an);
-        case B_QPUT: {
-            auto t = an[0]->exprtype;
+        case B_QPUT: case B_MPUT: case B_MPUT_ALL: {
+            // mput(worker, v) and mput_all(v) put in mailboxes, the worker
+            // evaluated first (docs/design/addressed_queues.md).
+            auto vi = c->builtin == B_MPUT ? 1 : 0;
+            auto t = an[vi]->exprtype;
             auto q = QueueFor(t);
+            auto put = c->builtin == B_QPUT ? cat("gs_qput(&", q, ", ")
+                     : c->builtin == B_MPUT ? cat("gs_mput(", GenX(an[0]), ", &", q, ", ")
+                                            : cat("gs_mput_all(&", q, ", ");
+            auto rt = c->builtin == B_MPUT_ALL ? "int64_t " : "uint8_t ";
             // Emitted here, not returned as text: a discarded result would
             // drop the put.
             auto ok = T();
             if (IsResz(t)) {
-                auto src = GenLoc(an[0]);
+                auto src = GenLoc(an[vi]);
                 if (src.t->kind == TY_REF) DerefLoc(src);
                 string stk;
                 auto base = BytesTemp(stk);
                 EmitRzImage(src, t, stk, ln);
-                L("uint8_t ", ok, " = gs_qput(&", q, ", ", base, ", ", Top(stk), " - ", base, ");");
+                L(rt, ok, " = ", put, base, ", ", Top(stk), " - ", base, ");");
             } else if (IsBytesT(t)) {
-                auto p = GenPtr(an[0]);
-                L("uint8_t ", ok, " = gs_qput(&", q, ", ", p, ", ", SizeX(t, p), ");");
+                auto p = GenPtr(an[vi]);
+                L(rt, ok, " = ", put, p, ", ", SizeX(t, p), ");");
             } else {
                 auto tv = T();
-                FixedLocal(t, tv, GenX(an[0]));
-                L("uint8_t ", ok, " = gs_qput(&", q, ", &", tv, ", ", FixedSize(t), ");");
+                FixedLocal(t, tv, GenX(an[vi]));
+                L(rt, ok, " = ", put, "&", tv, ", ", FixedSize(t), ");");
             }
             return { ok };
         }
@@ -208,15 +281,17 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L("gs_qlimit(&", q, ", ", n, ", ", LocArgs(ln), ");");
             return {};
         }
-        case B_QGET: case B_QPOLL: {
+        case B_QGET: case B_QPOLL: case B_MGET: case B_MPOLL: {
             auto t = c->rettypes[0];
             auto q = QueueFor(t);
             auto nn = T();
-            // qpoll<T>() and qget<T>(ms) say whether a value came.
+            // qpoll<T>() and qget<T>(ms) say whether a value came; mget and
+            // mpoll are the same on the caller's mailbox.
             auto poll = c->rettypes.size() > 1;
-            if (c->builtin == B_QPOLL) L("gs_qnode *", nn, " = gs_qpoll(&", q, ");");
-            else if (poll) L("gs_qnode *", nn, " = gs_qwait(&", q, ", ", GenX(an[0]), ");");
-            else L("gs_qnode *", nn, " = gs_qget(&", q, ");");
+            auto mail = c->builtin == B_MGET || c->builtin == B_MPOLL ? "gs_m" : "gs_q";
+            if (c->builtin == B_QPOLL || c->builtin == B_MPOLL) L("gs_qnode *", nn, " = ", mail, "poll(&", q, ");");
+            else if (poll) L("gs_qnode *", nn, " = ", mail, "wait(&", q, ", ", GenX(an[0]), ");");
+            else L("gs_qnode *", nn, " = ", mail, "get(&", q, ");");
             string got;
             if (poll) {
                 got = T();
@@ -319,6 +394,18 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             auto lv = RecvLoc(an[0]);
             auto v = ArrayView(lv);
             auto rx = GenX(an[1]);
+            if (c->poolcheck) {
+                // Not provably an element of this array: one compare rejects
+                // an address before the elements, which wraps, or past them.
+                auto esz = FixedSize(v.elem);
+                auto off = T(), i = T();
+                L("uint64_t ", off, " = (uint64_t)((uintptr_t)(", rx, ") - (uintptr_t)(",
+                  v.elems, "));");
+                L("if (", off, " % ", esz, " || ", off, " / ", esz, " >= (uint64_t)(", v.len,
+                  ")) ", FailCall("GS_E_ARRAYSLICE", an.size() > 2 ? an[2] : nullptr, ln), ";");
+                L("int64_t ", i, " = (int64_t)(", off, " / ", esz, ");");
+                return { i };
+            }
             return { cat("(((uint8_t *)(", rx, ") - (uint8_t *)(", v.elems, ")) / ",
                          FixedSize(v.elem), ")") };
         }
@@ -521,6 +608,39 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L(TopW(lv.flstk), " += 8;");
             L(lv.fl, ".len++;");
             return {};
+        }
+        case B_TAKE: {
+            // The value leaves its place, which is left holding nothing.
+            auto t = c->rettypes[0];
+            if (auto st = an[0]->exprtype; st && IsRelRef(st)) {
+                // A relative link: the reference it stands for is loaded,
+                // and the slot left with the null offset.
+                auto slot = RelSlotNow(an[0]);
+                auto v = Snapshot(t, LoadLoc(slot, t, ln));
+                L("*(", RelCT(st), " *)(", slot.s, ") = 0;");
+                return { v };
+            }
+            auto place = OwnPlace(an[0], t);
+            auto v = Snapshot(t, place);
+            EmitOwnEmpty(place, t);
+            return { v };
+        }
+        case B_REPLACE: {
+            // The new value is evaluated before the old one is read: what
+            // computing it takes out of the place is not read out again.
+            auto t = c->rettypes[0];
+            if (auto st = an[0]->exprtype; st && IsRelRef(st)) {
+                auto nv = Snapshot(t, GenX(an[1]));
+                auto slot = RelSlotNow(an[0]);
+                auto old = Snapshot(t, LoadLoc(slot, t, ln));
+                EmitRelStoreAt(slot.s, st, nv, ln, false, RelFacts {});
+                return { old };
+            }
+            auto place = OwnPlace(an[0], t);
+            auto nv = Snapshot(t, GenXD(an[1], t));
+            auto old = Snapshot(t, place);
+            L(place, " = ", nv, ";");
+            return { old };
         }
         default:
             Fail(ln, cat("builtin not implemented: ", builtindefs[c->builtin].name));

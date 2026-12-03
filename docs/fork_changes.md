@@ -1,0 +1,131 @@
+# What this fork adds to Goose
+
+The fork tracks upstream `master` (aardappel/goose) and adds the work below on the branch `fork`.
+For the living **Feature Coherence & Keyword Minimization Matrix** across all current and planned
+features, see [docs/design/feature_coherence.md](design/feature_coherence.md). Design notes and
+research are in [docs/design/report_fork.md](design/report_fork.md); the known gaps are in
+[docs/design/deficiencies.md](design/deficiencies.md). Compile-time cost of each feature is
+measured with `bench/compile_cost.py`.
+
+## On `fork` now
+
+**Contracts, proved by Z3 at compile time**
+- `requires`, `ensures` (with `result`) and loop `invariant`, lowered to checks with the clause text;
+  a Z3 tier (`src/z3prove.h`) proves what it can over the inlined code and keeps the rest as checks.
+- Bitvector integers (wraparound and shift masking modeled), array lengths through push/pop/resize,
+  value-ifs, `for` ranges, `while` conditions, invariants proved on entry and kept by one pass.
+- Every contract broken at least once: vacuous proofs reported (V1); `--contracts-mutate` flips
+  operators and moves literals and names which clause kills each mutant (V2, per clause).
+- Bounds checks BCE kept are proved from contract facts (`--z3-bounds` for all functions).
+- `--contracts-report`, `--contracts-test` (`// contract:proved|kept|vacuous`, `// z3:elide|keep`,
+  `// mutants:...` annotations), `--no-z3`. No cost for programs without contracts.
+
+**Compile-time execution (Jai style)**
+- `#insert #run f(args);` at file scope and in function bodies: the generator runs on the embedded
+  TinyCC and its emitted Goose text is spliced in.
+- `let T = #run f(args);` bakes a value (numbers, structs, arrays, strings) as static data, with no
+  re-parse: a 1M-entry table compiles in 0.3 s where printed literals took minutes.
+- `--audit` lists every `extern fn` and `trusted fn` the program reaches, by source file.
+- `#import_file "x" as name;` declares a `#run`'s file inputs (in the cache key by construction);
+  a `#run` reading an undeclared file warns, and `--comptime-strict` refuses it.
+- `#import` for generator-only modules, cache keyed by sources, files read and compiler version,
+  `--comptime-limit` (CPU seconds), `comptime.fail(msg, file, line)`, `//#line` source maps,
+  `comptime.decls`/`decl_*` declaration tables.
+- Every run's text is dumped to `comptime-generated/`; errors, aborts and `-g` point there.
+
+**Ownership** (upstream's `rfc-ownership` branch, merged before upstream rebased it)
+- `own`, `take`, `replace`, `trusted fn`, owning slot and slice pools.
+- Fork addition: `sealed` fields, written only by the declaring file and `trusted fn`s.
+
+**Data parallelism**
+- `par for` over ranges, counts and arrays on a lazy pool, chunk edges on 64 bytes, abort-safe;
+  bodies writing anything but their own elements are compile errors. `simd for` and `par simd for`.
+- Deterministic `reduce(op)` (`+`, `*`, `&`, `|`, `^`, `min`, `max`) over machine integers on
+  `for`, `simd for`, `par for`, and `par simd for` (0 new reserved keywords): each chunk accumulates
+  into a local scalar and writes one partial at chunk exit, combined in fixed chunk order `0..n-1`
+  for bit-identical results across thread counts; floats are rejected for determinism.
+- Chunk-sound BCE fact propagation into `par for` thunks (meeting facts across call sites,
+  preserving caller-proven array-length/bound equalities without leaking range-endpoint bounds)
+  and BCE `i + K <= s.len` window invariant + proven `assert(...)` elision (eliminating runtime
+  range checks from `load_le64`, `load_le32`, `match_byte16`, `match_high_bit16`, and `valid_utf8`).
+- No-alias vectorize hints (`GS_IVDEP`) and `restrict` on slice parameters.
+
+**Standard library and runtime**
+- `stable_sort` from Odin's hodgepodge sort (fluxsort partition, branchless merge): 2.2-5x faster.
+- Float to text by Schubfach: 21x faster, digits identical to the old code.
+- `each_split` via memchr (2.6x), `parse_int` base 10 (1.6-1.8x), `valid_utf8` (new),
+  `load_le64/32`, `mul_hi/mul_wide`, dictionary lookups with a caller's hash and equality,
+  `rand_range` overflow check.
+- `bool as i64` (any integer, `as!` too) is 0 or 1; `filter` and `retain` write every element and advance
+  by the condition (no branch per element); `bits`: a bit array in `u64` words with compare-to-mask
+  `from`, `and/or/xor/andnot`, `count` and a ctz `each_set`.
+
+**Soa structs and zero-size fields**
+- `soa struct R { ... }` stores each top-level field as its own 64-byte cache-line-aligned column in
+  one growable region, with one length and one bounds check; rows iterate by value, row literals,
+  `copy`, per-column `trim_memory`.
+- Release x86-64 builds default to `-march=x86-64-v2` (respecting explicit `-march=`/`-mcpu=`),
+  giving hardware `popcnt`/`pshufb`/SSE4.2 (`bits::count` 3.45x faster); `simd fn` AVX2/AVX-512
+  dispatch now builds under both GCC and Clang, and `par for` pool counters are cache-line padded.
+- Portable hardware-backed primitives (`byte_mask64`, `bits::from_byte_set` — 6.4x faster on 10 MB
+  JSON structural scan, `match_byte16`, `match_high_bit16`, `prefetch_read`/`prefetch_write`,
+  `add_sat`/`sub_sat`), Z3-verified `stdlib/swar.goose` (11/11 kernels proved at `-O0`), and
+  `stdlib/swiss_dictionary.goose` (aligned 16-byte SIMD `ctrl: u8` groups on 64 B-aligned `soa`,
+  87.5% load, 9 B/slot sets, tombstone-free `WasNeverFull` erase, in-place rehash; up to 3.8x
+  faster iteration, 1.6x faster sets/misses, and up to 2.35x less RAM at high load).
+- An empty struct takes 0 bytes as a field: `set` is `dictionary<K, empty>`, 12 B per u64 slot.
+- The dictionary keeps its tags apart from its key-value slots: misses 1.7-1.9x faster at 1M.
+- `ordered_dictionary` (insertion order, iteration 4-10x faster) and `string_dictionary` (owns
+  its keys in a byte arena).
+
+**More from the prover**
+- Modular calls: the callee's `requires` checked and `ensures` assumed at a call, only its
+  effects forgotten; `old(e)`; overflow freedom as a proof goal; statement-deletion mutants.
+- Checked `pure fn` (`src/purity.h`): no global/ref writes, no extern/I/O; pure calls stay
+  uninterpreted functions in Z3 instead of forgetting state, and `--comptime-pure` restricts `#run`
+  generators to `pure fn`s plus compiler hooks.
+- `--contracts-prop`: seeded property tests generated from `requires`/`ensures`/`invariant` clauses
+  (`src/propgen.h`, no Z3; measured against Z3 on 55 mutants in `bench/contracts_prop_vs_z3.py`:
+  14 Z3 kills vs 14 prop kills + 11 aborts, 6 Z3-only on loop invariants, 6 prop-only on array
+  contents).
+- Exact finite-domain integer `match` exhaustiveness (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`
+  interval-union coverage lets exhaustive matches omit `_` and emits `else {` for the final arm),
+  unreachable `_` warnings on fully covered non-generic integer and enum matches, `ensures`
+  literal-return coercion (`return 255;` in `-> u8`), Z3 `MatchExpr` modeling with Elixir/Castagna
+  first-match complement narrowing (for both integer and enum matches), implicit lossless integer
+  widening in Z3, and preserved tail values across `-O1` `InlineBlock`s; verified by
+  `test/contracts_match_laws.py` differential compiler-law tests.
+- `?` and `??` sugar for `(T, bool)` fallible returns (`e?` returns `(default, false)` on failure;
+  `e ?? fallback` supplies a default).
+
+**From Roc's playbook**
+- `hash_fields<T>`: a key type's hash derived over its fields; `json::read<T>`/`write<T>` derived
+  over fields and variants.
+- `dust`: the DUST notation (reader, compact/pretty/JSON writers, lossless to JSON) and typed
+  `dust::read<T>`/`write<T>` with no tree and no per-field allocation; errors name the path.
+  `derive` holds the field and variant walks both formats share.
+- `--audit`: the extern and trusted functions a program reaches, by file.
+- `#import_file "path" as name;`: the files a `#run` may read, part of its cache key; undeclared
+  reads warn, or fail under strict mode.
+
+**Networking and worker mailboxes**
+- `packages/tcp` (upstream PR 383's blocking TCP package) plus `tcp::watch(fd)` for waking idle
+  `recv`/`accept` waits; fan-out benchmark (`bench/net/`, E1).
+- Per-worker mailboxes (`mput`, `mput_all`, `mget`, `mpoll`, `os::worker_id`, `os::mail_fd`),
+  modeled in TLA+ (`docs/design/addressed_queues.tla`) with 7 seeded faults killed.
+
+**Fixes and tools**
+- `goose format` on the compiler stack, JIT headers beside `-o`, the runtime I/O test on drives
+  without file modes, the package-fetch test on local storage.
+- Cross-platform: Windows JIT cleanup (aligned free) and Debug compiler stack, an ASan leak in
+  `par for`, the tree-sitter and VS Code grammars for the fork's syntax.
+- `bench/compile_cost.py` (compile-time cost per feature), `scripts/upstream_watch.py` (what
+  upstream changed since the last check).
+- Concurrency fixes: atomic `#run` cache publish with torn-entry rejection, git package update by
+  swapping in a fresh checkout, documented queue-addressee pitfall.
+
+## Next
+
+`par for` chunk contracts and captures by value, reductions, Z3 for array contents, capabilities
+for `#run` file reads, run-time kill matrix and fire counters; see
+[deficiencies.md](design/deficiencies.md) and [plans_for_thought.md](plans_for_thought.md).

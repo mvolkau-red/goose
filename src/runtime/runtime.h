@@ -226,6 +226,13 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
 /* Growth from the data stack whose top is `at` that no region could hold,
    reported as the fault handler reports an overrun into the guard gap. */
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
+/* Where the columns of an array of an soa struct go (runtime_impl.h). */
+GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t **end,
+                              int write);
+/* The arrays a trim_memory below this call may find live (runtime_impl.h). */
+GS_API int gs_cols_mark(void);
+GS_API void gs_cols_note(const void *h);
+GS_API void gs_cols_release(int mark);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
 GS_API GS_NORETURN void gs_divfail(const char *file, int line);
 GS_API GS_NORETURN void gs_divovf(const char *file, int line);
@@ -262,13 +269,26 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
 #define GS_UNREACHABLE(f, l) ((void)0)
 #endif
 
+/* The compiler's word on a loop (CodeGen::IterationsIndependent): no iteration
+   reads what another stores, so the C compiler need not check for it. Put on
+   the line before the `for`. */
+#if defined(__clang__)
+#define GS_IVDEP _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(_MSC_VER)
+#define GS_IVDEP __pragma(loop(ivdep))
+#elif defined(__GNUC__) && !defined(__TINYC__)
+#define GS_IVDEP _Pragma("GCC ivdep")
+#else
+#define GS_IVDEP
+#endif
+
 /* simd functions (§7.12): the compiler writes each one's body once per
    instruction-set level, the baseline under the function's name, and the
    baseline calls the highest version the CPU supports. GS_SIMD is the
    highest level built: 0 just the baseline, 1 adds an AVX2 version (with
    FMA, BMI1, BMI2, LZCNT and POPCNT, which the check below asks for one by
    one), 2 an AVX-512 one as well (F, BW, CD, DQ and VL: x86-64-v4). The
-   versions are built by clang on x86-64, through its target attribute and
+   versions are built by clang and gcc on x86-64, through their target attribute and
    inline assembly for cpuid; the contraction pragma above keeps their float
    results the baseline's, though both have FMA: only math's mul_add uses
    it (GS_MUL_ADD_MODE, below). Elsewhere the versions are left out, and so
@@ -305,7 +325,7 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #define GS_VEC 0
 #endif
 
-#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
+#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
 #ifndef GS_SIMD
 #define GS_SIMD 2
 #endif
@@ -984,6 +1004,24 @@ GS_API uint8_t gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len,
                                const char *file, int line);
 GS_API void gs_free_msg(uint8_t *msg);
 
+/* par for (runtime_threads.h): runs fn(env, a, b) over the chunks [a, b) of
+   [lo, hi) on the pool, a boundary a multiple of `grain` where it is not lo or
+   hi, and returns when every chunk is done. Where the pool has no thread
+   (GOOSE_THREADS=1) or the backend no threads (TinyCC, wasm), one call over
+   the whole range does it. */
+#if GS_NEED_THREADS && !defined(__TINYC__) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t lo, int64_t hi,
+                       int64_t grain);
+GS_API int64_t gs_par_for_c(void (*fn)(void *, int64_t, int64_t, int64_t), void *env, int64_t lo,
+                            int64_t hi, int64_t grain);
+#define GS_PAR_FOR(fn, env, lo, hi, grain) gs_par_for((fn), (env), (lo), (hi), (grain))
+#define GS_PAR_FOR_C(fn, env, lo, hi, grain) gs_par_for_c((fn), (env), (lo), (hi), (grain))
+#else
+#define GS_PAR_FOR(fn, env, lo, hi, grain) (fn)((env), (lo), (hi))
+#define GS_PAR_FOR_C(fn, env, lo, hi, grain) \
+    ((lo) < (hi) ? ((fn)((env), 0, (lo), (hi)), (int64_t)1) : (int64_t)0)
+#endif
+
 /* One queue per flat element type the program uses (the compiler emits a
    gs_queue global per type, which main sets up before anything can use it).
    Values are contiguous byte images: gs_qget, gs_qwait and gs_qpoll return a
@@ -993,6 +1031,7 @@ GS_API void gs_free_msg(uint8_t *msg);
 typedef struct gs_qnode {
     struct gs_qnode *next;
     int64_t size;
+    const void *tag;   /* a mailbox message's type: the address of its type's gs_queue; NULL in a queue */
     /* Value bytes follow the header. */
 } gs_qnode;
 
@@ -1008,6 +1047,23 @@ GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line);
 /* Frees a queue and the messages left in it, once no thread program can
    use it (goose_exit); gs_qinit makes it again. */
 GS_API void gs_qfree(gs_queue *q);
+
+/* Mailboxes (docs/design/addressed_queues.md): a queue of each worker, and of
+   main (worker -1), that holds messages of any type. `q` is the type's queue
+   variable, used for its address as the message's type and for its limit. A
+   get returns what gs_qget, gs_qwait and gs_qpoll do, from the caller's own
+   mailbox. gs_mput is 0, queueing nothing, when the worker is not running or
+   the mailbox holds the type's limit; gs_mput_all is the number of running
+   workers but the caller that got a copy. */
+GS_API uint8_t gs_mput(int64_t worker, gs_queue *q, const void *data, int64_t size);
+GS_API int64_t gs_mput_all(gs_queue *q, const void *data, int64_t size);
+GS_API gs_qnode *gs_mget(gs_queue *q);
+GS_API gs_qnode *gs_mwait(gs_queue *q, int64_t ms);
+GS_API gs_qnode *gs_mpoll(gs_queue *q);
+/* The caller's worker id, -1 in main; and a descriptor that is readable while
+   the caller's mailbox is not empty (-1 where there is none). */
+GS_API int64_t gs_worker_id(void);
+GS_API int64_t gs_mail_fd(void);
 
 #ifndef GS_RUNTIME_OBJECT
 
@@ -1293,3 +1349,24 @@ GS_API void gs_out_bytes(const uint8_t *p, int64_t len);
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set);
 GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t d,
                             const void *b);
+GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set);
+
+/* Cache-line prefetch hints behind prefetch_read / prefetch_write. */
+static inline void gs_prefetch_read(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __builtin_prefetch(p, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}
+static inline void gs_prefetch_write(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __builtin_prefetch(p, 1, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}

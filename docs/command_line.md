@@ -173,7 +173,9 @@ Everything a build makes along the way goes under `GOOSE_HOME`. The program's
 C, objects and logs go in `build/prog/<name>-<hash>/`, one directory per
 root file. The runtime object is compiled the first time a C compiler is
 used, once per compiler and per release or debug configuration, into
-`build/runtime/`. When a compile or link fails, the error shows the command
+`build/runtime/`. What a `#insert #run` emitted, or a `#run` value's bytes, is kept in `comptime/`, one
+file per program that was run ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)).
+When a compile or link fails, the error shows the command
 and what it printed, and says where the log is.
 
 ## 4. Checking a program
@@ -205,8 +207,18 @@ These options have the same meaning for `goose run`, `goose build`,
 | `--stacks` | Report how many data stacks the program and each of its workers use, what that adds up to, and the cap it puts on `hardware_threads()`. |
 | `--bce-lines` | Report, for each source line, how many bounds checks the compiler removed and how many it kept. |
 | `--no-bce` | Keep every bounds check. The program's `checkfree` functions are then not verified, and the compiler warns about that. |
+| `--no-z3` | Keep every `requires`, `ensures` and `invariant` check as a run-time check: do not try to prove them with Z3. A compiler built without Z3 always does this. |
+| `--contracts-report` | Print each contract check: proved, or kept with the reason and, where Z3 found one, values that break it. |
+| `--contracts-test` | Verify the `// contract:proved` and `// contract:kept` annotations on clause lines, as the test suite does at `-O1` and `-O0`; a mismatch fails the compile. |
+| `--contracts-mutate` | For each function with `requires` or `ensures`, flip each operator (`<` and `<=`, `==` and `!=`, `+` and `-`, `&&` and `||`), move each integer literal by one, and delete each call, assignment and `++`/`--` statement, then prove the clauses again. A mutant is killed when a check that held now fails; the report lists survivors, which mean a clause too weak to pin the body (or a change that changes nothing). Best at `-O0`, where each function is proved by itself. |
+| `--contracts-prop` | Run the contracts of the file as property tests ([contracts_smt_comptime.md 1.7](design/contracts_smt_comptime.md)): for each function with `requires`, `ensures` or loop `invariant` clauses, generate arguments (integers with edge values, bools, floats, arrays of them), keep those `requires` accepts, run the body, and report the arguments that break a clause. Runs at `-O0` with no Z3. Exits 1 on a failure. Seeded and reproducible; the options follow `goose test` of upstream PR 455: `--seed N` (the first attempt's seed, default 1), `--repeat N` (attempts per function, default 10, each seeded one higher), `--prop-cases N` (cases per attempt, default 100), `--replay SEED` (one attempt with exactly that seed, as a failure prints it), `--filter S` (functions whose ID `file.goose::prop_name` contains `S`; repeatable). Generic functions, functions in a namespace and parameters of struct, enum, optional or `own` type are skipped and listed. |
+| `--z3-bounds` | Try Z3 on every bounds check that bounds-check elimination kept, in every function. By default only functions with `requires`, `ensures` or `invariant` clauses are tried, since those clauses are the facts such proofs need; elsewhere the yield is small for the compile time (on the TLA+ checker: 11 of 153 checks for about 9x the front-end time). |
+| `--comptime-pure` | Let a `#run` call only `pure fn`s and the compiler's own hooks (`comptime.emit`, `decls`, `fail`): no file, no clock. A generator that is not pure is an error at the directive, naming the operation. Such a run reads nothing, so its cache key is complete ([goose_spec.md §7.16](goose_spec.md#716-pure-fn-no-effects)). `--stats` counts the runs whose generator is pure. |
 | `--specs` | Print every specialization of each function, after optimization, as source. |
-| `--stats` | Print a few lines about what the compile did: the declarations parsed, the specializations and optimizations, the bounds checks removed, and the files written. |
+| `--audit` | List, by source file, every `extern fn` and `trusted fn` the program reaches from `main`, its threads, its exports and its global initializers, each with its line, and for an extern the C symbol (and the shared library, for one bound from an `extern` block). Any module may declare an extern, so this is where a program leaves the checked language; it also shows which of them are the standard library's and which are the program's or a package's. The walk is made before the optimizer inlines, so a call that is inlined still counts. The report goes where `--stats` goes. |
+| `--comptime-limit S` | End a `#insert #run` or `#run` program that has used `S` seconds of CPU time (default 60; 0 for no limit) with an error at the directive ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). |
+| `--comptime-strict` | Make it an error for a `#run` to read a file that no `#import_file` above it declares ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)); without the flag it is a warning. The read itself is refused, so the program sees an unreadable file. |
+| `--stats` | Print a few lines about what the compile did: the declarations parsed, the specializations and optimizations, the bounds checks removed, and the files written; with `#insert #run` or `#run` in the program, how many ran, how many came from the cache, and the milliseconds they took ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). |
 | `--color auto\|always\|never` | Whether errors and warnings are in color ([§6](#6-what-goose-prints)). |
 | `--diagnostics text\|json` | Print errors and warnings as text on stderr (the default), or as JSON on stdout ([§6](#6-what-goose-prints)). |
 | `--offline` | Fetch nothing: a package that is not fetched yet is an error at its import ([§7](#7-packages)). |
@@ -375,8 +387,8 @@ goose format < in.goose > out.goose
 `goose format` rewrites each file in place in the standard layout: the
 indentation, the spaces between tokens, blank lines and trailing commas.
 Line breaks stay where they are. A directory stands for the `.goose` files
-under it, except those in directories whose names start with a dot and in
-build trees (directories holding a `CMakeCache.txt`). With no file, or `-`,
+under it, except those in directories whose names start with a dot, in
+build trees (directories holding a `CMakeCache.txt`) and in `comptime-generated`. With no file, or `-`,
 it formats standard input to standard output. A file that does not parse is
 left as it is, and its errors are printed.
 
@@ -451,6 +463,7 @@ or, for the shell at hand, `source <(goose completion bash)`.
 | `GOOSE_HOME` | Where fetched packages, build intermediates and settings go. The default is `~/.goose` (`%USERPROFILE%\.goose` on Windows). |
 | `GOOSE_CC` | The C compiler, where `--cc` is not given. |
 | `GOOSE_STDLIB` | The standard library's directory, where `--stdlib` is not given. |
+| `GOOSE_THREADS` | Read by a *program* built from Goose, not by the compiler: the threads, the caller's included, that the program's `par for` loops (spec §6.5) run on. The default is `hardware_threads()`; `1` runs every `par for` on the calling thread, as `goose run` does, which prints what a run on all of them prints. Read once, at the first `par for`. |
 | `GOOSE_PROGRESS` | `plain` or `live`: how progress shows on stderr. |
 | `NO_COLOR` | Set and not empty: no color, unless `--color` says otherwise. |
 | `CLICOLOR_FORCE` | Set to anything but 0: color, even when stderr is not a terminal. |
@@ -500,6 +513,7 @@ These look into what the compiler does, and serve its test suite
 | `--dump` | Print the parsed program back as source. |
 | `--dump-docs` | Print the documentation comments of the program's declarations, fields and variants. |
 | `--dump-file out` | Write that dump to a file, and go on. |
+| `--dump-comptime dir` | Write the text each `#insert #run` splices in to `dir` instead of `comptime-generated/` beside the including file ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). The files are written at every compile, and are what errors, aborts and a debugger's `#line` name; add `comptime-generated/` to `.gitignore`. |
 | `--roundtrip` | Check that the dump parses and dumps back to itself. |
 | `--multi-test file...` | Compile each file as a run of its own would, and end what each printed with a line on stdout and stderr: `==== goose --multi-test: exit <code> <file>`. A `%` in `-o` stands for each file's name. |
 | `--bce-test` | Verify the `// bce:elide` and `// bce:keep` annotations in the source. |

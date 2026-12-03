@@ -36,6 +36,8 @@ inline TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
         if (vd->isglobal) RequireAssigned(vd, n);
         if (deferbodies) NoteDeferMention(vd);
         id->vdef = vd;
+        id->ownmove = false;
+        if (vd->owned && vd->assigned && ownassigning != n) UseOwn(vd, n);
         LVal lv;
         lv.type = vd->narrowed ? vd->narrowed : vd->type;
         lv.var = vd;
@@ -66,6 +68,25 @@ inline TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
         auto base = lv.type;
         DerefLValue(lv, d->obj);
         CheckAccessorOwner(d, d->accessorowner, lv.type);
+        if (IsColsArr(lv.type)) {
+            // A column: the slice of its run, viewing the array, which no
+            // stored slice is (ColumnSlice).
+            auto w = lv.writable && !lv.type->cq;
+            if (auto st = ColumnSlice(d, lv.type, w)) {
+                lv.type = st;
+                lv.writable = w;
+                lv.var = nullptr;
+                lv.letbound = lv.fotail = lv.isvarint = lv.fromstorage = lv.isslot = false;
+                lv.throughref = false;
+                lv.reusable = 0;
+                n->exprtype = st;
+                Val cv;
+                cv.type = st;
+                cv.SetProv(lv);
+                RecordVal(n, cv);
+                return lv;
+            }
+        }
         ResolveMemberLValue(lv, d);
         if (lv.intemp) NoRelRefTempRead(d->obj, base, lv.type);
         n->exprtype = lv.type;
@@ -679,17 +700,61 @@ inline void TypeCheck::CheckAccessorOwner(Node *at, TypeExpr *owner, TypeExpr *t
 
 // Field / builtin-property resolution on an lvalue path, whose accessor the
 // caller has checked (CheckAccessorOwner).
+// The column the Dot names of the array of an soa struct `arr`: its slice
+// type, a view of the array rooted where the array is, which is no value
+// stored anywhere. `writable` is the array's, less a sealed column outside
+// its file. Null where the struct has no such column.
+inline TypeExpr *TypeCheck::ColumnSlice(Dot *d, TypeExpr *arr, bool &writable) {
+    auto inst = GetStructInst(arr->arr->sub);
+    for (auto i = 0; i < (int)inst->st->fields.size(); i++) {
+        auto &f = inst->st->fields[i];
+        if (f.ispad || f.name != d->name) continue;
+        d->colidx = i;
+        if (f.sealed && !MayWriteFields(inst->st, d)) writable = false;
+        auto t = ast.SliceOf(inst->ftypes[i], d->line);
+        t->cq = !writable;
+        return t;
+    }
+    return nullptr;
+}
+
+// Writing whole rows writes every column, so a sealed one is for its file alone.
+inline void TypeCheck::SealedRowWrite(Node *at, TypeExpr *arr, string_view what) {
+    auto st = arr->arr->sub->struc->st;
+    if (MayWriteFields(st, at)) return;
+    for (auto &f : st->fields)
+        if (f.sealed)
+            Error(at, cat("cannot ", what, " ", TypeStr(arr), ": a row operation writes column ",
+                          f.name, " of ", st->name, ", which is sealed, written only by the "
+                          "functions declared with it (in its file) and by trusted fn; sealed at ",
+                          Where(f.line)));
+}
+
+// A row of an array of an soa struct has no address: it is scattered over
+// the columns, so no reference, binder or slice can stand for it.
+inline void TypeCheck::NoRowAddress(Node *n) {
+    auto ix = Is<Index>(n);
+    if (!ix || !ix->obj->exprtype) return;
+    auto t = ix->obj->exprtype;
+    if (t->kind == TY_REF) t = t->ref->sub;
+    if (IsColsArr(t))
+        Error(n, cat("a row of ", TypeStr(t), " has no address, its fields being columns: "
+                     "read the row by value, or take the address of one column's element "
+                     "(&", ExprStr(ix->obj), ".column[i])"));
+}
+
 inline void TypeCheck::ResolveMemberLValue(LVal &lv, Dot *d) {
     auto t = lv.type;
     // Steps the path into the named field of a field run; a frame
     // object's resizable tail has a header of its own to address (C.2).
     auto step = [&](const vector<Field> &fields, const vector<TypeExpr *> &ftypes,
-                    bool inframe) {
+                    bool inframe, const SStruct *st = nullptr) {
         for (auto i = 0; i < (int)fields.size(); i++) {
             auto &f = fields[i];
             if (f.ispad || f.name != d->name) continue;
             d->fieldidx = i;
             if (lv.type->cq) lv.writable = false;   // A field of a const value.
+            if (f.sealed && st && !MayWriteFields(st, d)) lv.writable = false;
             lv.letbound = f.isconst;
             lv.letname = f.name;
             lv.type = ftypes[i];
@@ -706,11 +771,11 @@ inline void TypeCheck::ResolveMemberLValue(LVal &lv, Dot *d) {
         auto inst = GetStructInst(t);
         if (inst->st->isroot) {
             auto parent = lv.AsRoots();
-            if (step(inst->st->fields, inst->ftypes, true)) {
+            if (step(inst->st->fields, inst->ftypes, true, inst->st)) {
                 lv.TakeAlts(ProjectRoots(parent, t, d->fieldidx));
                 return;
             }
-        } else if (step(inst->st->fields, inst->ftypes, FieldsInFrame(d))) return;
+        } else if (step(inst->st->fields, inst->ftypes, FieldsInFrame(d), inst->st)) return;
         if (inst->st->broken) throw Abandoned {};
         Error(d, cat("struct ", inst->st->name, " has no field ", d->name));
     }
@@ -796,6 +861,7 @@ inline bool TypeCheck::KeepsRef(const Val &v, TypeExpr *dt) {
 // through the reference, which is not so of an identity comparison's,
 // index_of's, or one bound to a `const T&`.
 inline Node *TypeCheck::AutoRef(Node *n, Val &v, bool writes) {
+    NoRowAddress(n);
     if (!Referenceable(n, v)) NoResizableRef(n);
     if (auto id = Is<Ident>(n); id && id->vdef && writes && v.writable)
         NoteWritableRef(id->vdef, n);
@@ -837,8 +903,10 @@ inline TypeExpr *TypeCheck::StorageType(const Val &v) {
 }
 
 inline bool TypeCheck::BindsRef(const Val &v, TypeExpr *dt) {
-    return dt->kind == TY_REF && v.lvalue && v.type->kind != TY_REF && !v.isnull &&
-           TypeEq(StorageType(v), dt->ref->sub);
+    if (dt->kind != TY_REF || !v.lvalue || v.type->kind == TY_REF || v.isnull) return false;
+    // A reference to an own value's storage borrows it, as its plain type.
+    auto st = StorageType(v);
+    return TypeEq(st->oq && st->kind != TY_SLICE ? ast.UnownedOf(st) : st, dt->ref->sub);
 }
 
 inline bool TypeCheck::IsNonFixedLValue(const Val &v) {
@@ -963,6 +1031,15 @@ inline Val TypeCheck::CheckInferredResult(Node *&n, FnSpec *tspec) {
         Error(n, "cannot infer the element type of []: an omitted result type is taken from "
                  "the value returned (§7.1); declare the function's result type");
     if (IsNonFixedLValue(v) && !IsOwnLocal(n)) n = AutoRef(n, v);
+    // An own value returned is the caller's from here on: one nothing holds
+    // yet, where the result type is inferred (OwnVarNamed).
+    if (v.type && !v.isnull && !v.emptyarr && (ownused || v.type->oq) && HoldsOwn(v.type)) {
+        if (auto src = OwnVarNamed(n); src && !v.pointee)
+            Error(n, cat("the result type of ", tspec->sf->name, " is inferred, which does not "
+                         "say that the own value ", src->name, " holds moves out: declare it "
+                         "(-> ", TypeStr(v.type), ")"));
+        ConsumeOwn(n, v.pointee);
+    }
     // All of a multi-value call's results are forwarded, as they are.
     if (auto c = Is<Call>(n); c && c->rettypes.size() > 1) return v;
     NoRelRefCopy(n, v.type);
@@ -1007,7 +1084,18 @@ inline Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite, bo
     if (auto c = Is<Call>(n); c && c->builtin == B_DEFAULT &&
         v.type->kind != TY_ARRAY && Is<StructLit>(c->defaultinit))
         n = c->defaultinit;
-    auto dt = expected && expected->kind != TY_VOID ? expected : DecayedType(v);
+    // An own value (docs/design/ownership.md) meets no destination type
+    // here as what it is where a variable or a fresh value gives it, which
+    // whatever takes it consumes: a handle stays the reference it is. Read
+    // out of other storage it is a borrow, of its plain type.
+    auto ownval = (ownused || (v.type && v.type->oq)) && v.type && !v.isnull && !v.emptyarr &&
+                  HoldsOwn(v.type);
+    auto keepown = false;
+    if (ownval && (!expected || expected->kind == TY_VOID)) {
+        if (!OwnPlace(n)) keepown = IsPlainRef(v.type);
+        else if (v.type->oq) v.type = ast.UnownedOf(v.type);
+    }
+    auto dt = expected && expected->kind != TY_VOID ? expected : keepown ? v.type : DecayedType(v);
     // An argument's parameter may bind the branch by reference instead, which
     // makes the & redundant another way: the argument's check against it
     // says which (argpath, RefCopyWarnings).
@@ -1017,7 +1105,9 @@ inline Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite, bo
     Val copied;
     if (!expected || expected->kind == TY_VOID) {
         if (branchcopy) CheckBranchCopy(v, n, dt, copied);
-        if (!inferred || !IsNonFixedRef(v)) v = DecayRef(v);
+        if (!keepown && (!inferred || !IsNonFixedRef(v))) v = DecayRef(v);
+        // A branch's value becomes its construct's: a move.
+        if (ownval && branchcopy && HoldsOwn(v.type)) ConsumeOwn(n, v.pointee);
     } else {
         if (!callsite && expected->kind == TY_REF && UserRefOf(n))
             Warn(n, cat("redundant &: ", ExprStr(Is<Unary>(n)->child),
@@ -1028,8 +1118,13 @@ inline Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite, bo
         if (!KeepsRef(v, expected)) v = DecayRef(v);
         auto from = LoadType(v.type);
         auto litfloat = v.litfloat;
+        // What the destination takes over, where its type holds an
+        // obligation; any other destination borrows (FitsAt).
+        auto moved = ownval && !v.isnull && HoldsOwn(v.type);
+        auto viaref = v.pointee;
         MustFit(v, n, expected);
         NoRelRefCopy(n, expected);
+        if (moved && reachable && HoldsOwn(expected)) ConsumeOwn(n, viaref);
         NoLimitedLinkDrop(n, from, expected);
         if (reachable && expected->kind == TY_FLT) {
             if (IsIntT(from)) ToFloat(n, from, expected);
@@ -1055,6 +1150,8 @@ inline Val TypeCheck::CheckValueAt(Node *&n, TypeExpr *expected, Dest d, bool ca
 inline Val TypeCheck::Operand(Node *n) {
     DestScope ds(*this, Dest {});
     auto v = DecayRef(CheckV(n, nullptr));
+    // An operator reads an own value, which borrows it.
+    if (v.type && v.type->oq) v.type = ast.UnownedOf(v.type);
     n->exprtype = v.type;
     // An operator computes with the number an index type holds (§3.11), so
     // nothing it computes is one. The operand keeps its type for the
@@ -1112,10 +1209,34 @@ inline void TypeCheck::MustFit(Val &v, Node *n, TypeExpr *dt) {
 // slots pass curdst null: parameters always die before their arguments'
 // roots).
 inline bool TypeCheck::FitsAt(Val &v, TypeExpr *dt) {
+    if (!dt->oq && !(v.type && v.type->oq)) return FitsPlain(v, dt);
+    // Ownership (docs/design/ownership.md): a destination that is not own
+    // borrows an own value, as its plain type. An own destination takes an
+    // own value, a null or a [], which hold nothing, and in a trusted fn a
+    // plain value, whose obligation begins there.
+    if (!dt->oq) {
+        if (!BindsRef(v, dt)) v.type = ast.UnownedOf(v.type);
+        return FitsPlain(v, dt);
+    }
+    if (!v.type->oq && !v.isnull && !v.emptyarr && !InTrusted()) {
+        fitfail = cat("expected an own value of type ", TypeStr(dt), ", got a ",
+                      TypeStr(BindsRef(v, ast.UnownedOf(dt)) ? ast.UnownedOf(dt) : v.type),
+                      ", which carries no obligation: only a function declared to return an "
+                      "own value, or a trusted fn, makes one");
+        return false;
+    }
+    if (v.type->oq) v.type = ast.UnownedOf(v.type);
+    if (!FitsPlain(v, ast.UnownedOf(dt))) return false;
+    v.type = dt;
+    return true;
+}
+
+inline bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
     auto t = v.type;
     // An lvalue at a reference destination is the reference to it (§4.1),
     // a `const T&` where the lvalue is read-only (§9.5).
     if (BindsRef(v, dt)) {
+        if (fitnode) NoRowAddress(fitnode);
         SlotRoots(v);
         t = v.type = ast.RefTo(ast.PlainOf(StorageType(v)), dt->line);
         v.type->cq = !v.writable;
@@ -1133,7 +1254,7 @@ inline bool TypeCheck::FitsAt(Val &v, TypeExpr *dt) {
     // which the rules below then judge as any slice (§9.2, §9.5).
     if (dt->kind == TY_SLICE) {
         auto at = IsPlainRef(t) && t->ref->sub->kind == TY_ARRAY ? t->ref->sub : t;
-        if (at->kind == TY_ARRAY && TypeEq(at->arr->sub, dt->sub)) {
+        if (at->kind == TY_ARRAY && !IsColsArr(at) && TypeEq(at->arr->sub, dt->sub)) {
             if (at != t) v.ClearReads();   // As DerefLValue.
             t = v.type = ast.SliceOf(at->arr->sub, dt->line);
             t->cq = !v.writable;
@@ -1455,6 +1576,10 @@ inline TypeExpr *TypeCheck::UnifyBranch(TypeExpr *a, TypeExpr *b, Node *at, bool
     if (!a) return b;
     if (!b) return a;
     if (TypeEq(a, b)) return a;
+    if (a->oq != b->oq && wantvalue)
+        Error(at, cat("branches disagree: one gives an own value (", TypeStr(a->oq ? a : b),
+                      "), which moves, and the other a ", TypeStr(a->oq ? b : a),
+                      ", which it only borrows"));
     if (TopConstEq(a, b)) return a->cq ? a : b;   // Read-only in one branch: in both.
     if (a->kind == TY_INT && b->kind == TY_INT && (a->ix || b->ix)) {
         // Index or bound types of one array join at the wider width, as a
@@ -1493,6 +1618,7 @@ inline Val TypeCheck::VoidVal() {
 inline Val TypeCheck::CheckRefOf(Unary *x) {
     DestScope ds(*this, Dest {});
     auto lv = CheckLValue(x->child);
+    NoRowAddress(x->child);
     if (lv.var) RequireAssigned(lv.var, x);
     // A resizable value has a header of its own only as a whole variable or
     // as a frame object's tail (C.2).
@@ -3290,6 +3416,7 @@ inline void TypeCheck::CheckStmts(Block *b) {
         blockpos.back().idx = i;
         if (auto cf = Is<ConstFor>(b->stmts[i])) b->stmts[i] = ExpandStatements(cf);
         if (auto ci = Is<ConstIf>(b->stmts[i])) b->stmts[i] = ExpandSelection(ci);
+        if (auto ca = Is<ConstAssert>(b->stmts[i])) b->stmts[i] = ExpandAssertion(ca);
         CheckStmt(b->stmts[i]);
     }
     if (lost(b->stmts.size())) throw Abandoned {};
@@ -3529,12 +3656,14 @@ inline void TypeCheck::CheckStmt(Node *n) {
     // the function's locals outlive it.
     FlagScope rs(inreturn, false);
     NodeScope ns(*this, n);
-    if (auto vd = Is<VarDecl>(n)) { CheckVarDecl(vd, false); return; }
-    if (auto a = Is<Assign>(n)) { CheckAssign(a); return; }
-    if (auto x = Is<IncDec>(n)) { CheckIncDec(x); return; }
-    if (auto fd = Is<FnDecl>(n)) { DeclareLocalFn(fd); return; }
-    if (auto d = Is<Defer>(n)) { CheckDefer(d); return; }
-    CheckStmtExpr(n);
+    auto fresh = cur.ownfresh.size();
+    if (auto vd = Is<VarDecl>(n)) CheckVarDecl(vd, false);
+    else if (auto a = Is<Assign>(n)) CheckAssign(a);
+    else if (auto x = Is<IncDec>(n)) CheckIncDec(x);
+    else if (auto fd = Is<FnDecl>(n)) DeclareLocalFn(fd);
+    else if (auto d = Is<Defer>(n)) CheckDefer(d);
+    else CheckStmtExpr(n);
+    NoOwnDropped(fresh);
 }
 
 }  // namespace goose

@@ -69,13 +69,13 @@ jobs:
           libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev
           libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libdbus-1-dev
           libibus-1.0-dev libudev-dev libthai-dev libpipewire-0.3-dev libwayland-dev
-          libdecor-0-dev liburing-dev mesa-vulkan-drivers libvulkan1
+          libdecor-0-dev liburing-dev mesa-vulkan-drivers libvulkan1 libz3-dev
 
       # CMAKE_BUILD_TYPE is what the single-config generators read and --config
       # is what the Visual Studio generator reads; passing both builds Debug
-      # (asserts on) everywhere.
+      # (asserts on) everywhere. Linux also enables Z3 so contract proofs run in CI.
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DGOOSE_BUILTIN_LIBS=all
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DGOOSE_BUILTIN_LIBS=all ${{ runner.os == 'Linux' && '-DGOOSE_Z3_DIR=/usr' || '' }}
 
       - name: Build
         run: cmake --build build --config Debug

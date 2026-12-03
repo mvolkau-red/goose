@@ -846,6 +846,8 @@ inline Node *Optimizer::RestoreType(Node *v, TypeExpr *to) {
 inline Node *Optimizer::TryInline(Call *c) {
     if (!caninline || !c->spec || c->builtin >= 0 || !c->dispatch.empty()) return nullptr;
     auto K = c->spec;
+    // A par for's chunk function is what the thread pool runs, never part of its caller.
+    if (K->sf->ispar) return nullptr;
     auto &info = inlineinfo[K];
     if (!K->live || !K->body) return nullptr;
     auto ncuhere = loopdepth > 0 && !colddepth ? ncu * LOOPNCU : ncu;
@@ -989,6 +991,8 @@ inline Node *ConstFor::Cp1(Inliner &) const { assert(false); return nullptr; }
 inline Node *ConstFor::Opt(Optimizer &) { assert(false); return nullptr; }
 inline Node *ConstIf::Cp1(Inliner &) const { assert(false); return nullptr; }
 inline Node *ConstIf::Opt(Optimizer &) { assert(false); return nullptr; }
+inline Node *ConstAssert::Cp1(Inliner &) const { assert(false); return nullptr; }
+inline Node *ConstAssert::Opt(Optimizer &) { assert(false); return nullptr; }
 inline Node *ConstQuery::Cp1(Inliner &) const { assert(false); return nullptr; }
 inline Node *ConstQuery::Opt(Optimizer &) { assert(false); return nullptr; }
 inline Node *BoolLit::Cp1(Inliner &inl) const { return inl.ast.New<BoolLit>(line, val); }
@@ -1012,6 +1016,7 @@ inline Node *Ident::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<Ident>(line, name, ns);
     c->vdef = inl.Remap(vdef);
     c->fnref = fnref;
+    c->ownmove = ownmove;
     return c;
 }
 
@@ -1048,6 +1053,7 @@ inline Node *Dot::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<Dot>(line, inl.Cp(obj), name, ns);
     c->fieldidx = fieldidx;
     c->member = member;
+    c->colidx = colidx;
     c->variantconst = variantconst;
     c->einst = einst;
     return c;
@@ -1118,6 +1124,7 @@ inline Node *IfExpr::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<IfExpr>(line, inl.Cp(cond), inl.CpBlock(thenb),
                                  elseb ? inl.Cp(elseb) : nullptr);
     c->flat = flat;
+    c->contract = contract;
     return c;
 }
 
@@ -1158,6 +1165,8 @@ inline Node *ForLoop::Cp1(Inliner &inl) const {
     c->vdef = inl.Remap(vdef);
     c->idxdef = inl.Remap(idxdef);
     c->iterkind = iterkind;
+    c->simd = simd;
+    c->reduce = reduce;
     return c;
 }
 
@@ -1516,6 +1525,9 @@ inline Node *IfExpr::Opt(Optimizer &o) {
                 o.folded++;
                 return v;
             }
+            // Keeping the if means codegen still emits the untaken branch;
+            // optimize it so folded/dropped locals are substituted there too.
+            o.OptBlock(thenb);
             return this;
         }
         o.OptBlock(thenb);
@@ -1524,6 +1536,7 @@ inline Node *IfExpr::Opt(Optimizer &o) {
                 o.folded++;
                 return v;
             }
+        if (elseb) elseb = o.Opt(elseb);
         return this;
     }
     // A branch that leaves where the other goes on is cold: the else of a
@@ -1575,6 +1588,7 @@ inline Node *MatchExpr::Opt(Optimizer &o) {
                 return v;
             }
             sel->body = opt;
+            for (auto &arm : arms) if (&arm != sel) arm.body = o.Opt(arm.body);
             return this;
         }
     }

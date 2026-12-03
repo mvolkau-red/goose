@@ -35,7 +35,7 @@
 namespace regex;
 
 import std;
-import dictionary;
+import string_dictionary;
 
 let MAX_STATES = 10000;     // per DFA
 let MAX_WORK = 50000000;    // per DFA: its states' threads times its columns
@@ -813,8 +813,7 @@ fn build_dfa(prog: Inst[:], sets: (bool[256])[:], classes: u8[256], start_pc: i3
     var lists:    i32[>..]  = [];   // every state's instructions, back to back
     var bounds:   i64[>..]  = [0];  // state k's are lists[bounds[k]..bounds[k + 1]]
     var matching: bool[>..] = [];
-    var keys:     u8[>..]   = [];   // the same lists, encoded as dictionary keys
-    var index = dictionary<const u8[:], i32> {};
+    var index = string_dictionary<i32> {};   // the same lists, encoded, to their state
     var trans: i32[>..] = [];       // by state index, stride entries per state
 
     var list: i32[>..] = [];        // the state being made
@@ -854,9 +853,7 @@ fn build_dfa(prog: Inst[:], sets: (bool[256])[:], classes: u8[256], start_pc: i3
         let known = index.get(probe);
         if known { return known; }
         let id = matching.len as i32;
-        let k = keys.len;
-        keys.append(probe);
-        index.insert(keys[k..], id);
+        index.insert(probe, id);
         lists.append(list);
         bounds.push(lists.len);
         matching.push(matched);

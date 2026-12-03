@@ -6,13 +6,16 @@
 - [std](#std)
 - [exception](#exception)
 - [dictionary](#dictionary)
+- [ordered_dictionary and string_dictionary](#ordered_dictionary-and-string_dictionary)
 - [slot_pool](#slot_pool)
 - [slice_pool](#slice_pool)
+- [bits](#bits)
 - [vec](#vec)
 - [mat](#mat)
 - [quat](#quat)
 - [math](#math)
 - [os](#os)
+- [comptime](#comptime)
 - [ffi](#ffi)
 - [binary](#binary)
 - [base64](#base64)
@@ -26,8 +29,8 @@
 
 </details>
 
-The standard library has twenty modules under `stdlib/`: `std`,
-`dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, `os`, `ffi`, `binary`,
+The standard library has twenty-four modules under `stdlib/`: `std`,
+`dictionary`, `ordered_dictionary`, `string_dictionary`, `slot_pool`, `slice_pool`, `bits`, `vec`, `mat`, `quat`, `math`, `os`, `comptime`, `ffi`, `binary`,
 `base64`, `csv`, `json`, `regex`, `audio`, `gfx`, `physics`, `ui`, and `exception`.
 Import each module by name,
 for example `import std;`. The compiler locates the library in its source
@@ -58,7 +61,7 @@ For **text rendering, fonts and game HUDs**, start with
 [`ui`](#text-rendering-and-game-huds), which renders over `gfx`. For external
 binary file formats, use [`binary`](#binary); `from_bytes` reads Goose's own
 serialization format. Text formats have modules of their own:
-[`json`](#json), [`csv`](#csv) and [`base64`](#base64), and
+[`json`](#json), [`dust`](#dust), [`csv`](#csv) and [`base64`](#base64), and
 [`regex`](#regex) searches text with regular expressions.
 
 The library uses these conventions:
@@ -107,8 +110,8 @@ The library uses these conventions:
   `T` the reference type. `stable_sort` sorts an array of `in pool` links,
   but its temporary array cannot hold copies of self-relative links (spec
   §3.9).
-* The `std`, `dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, and `os` names are global;
-  `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
+* The `std`, `dictionary`, `ordered_dictionary`, `string_dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, and `os` names are global;
+  `bits`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
   `physics`, `ui` and `exception` use their own namespaces, and so do the
   helpers `std` and `json` read and write float text with, in `float_text`,
   and `std`'s ASCII character classes, in `ascii`.
@@ -137,6 +140,10 @@ fn clz(x: u64) -> i64               // 64 for 0
 fn ctz(x: u64) -> i64               // 64 for 0
 fn rotl<N>(x: u32, n: N) -> u32     // and u64; rotr rotates right
 fn byte_swap(x: u32) -> u32         // and u16, u64
+fn mul_hi(a: u64, b: u64) -> u64    // the high 64 bits of a * b
+fn mul_wide(a: u64, b: u64) -> u64, u64   // a * b as high, low
+fn load_le64(s: u8[:], i: i64) -> u64     // s[i..i + 8] as one little-endian word; aborts past the end
+fn load_le32(s: u8[:], i: i64) -> u64     // s[i..i + 4], as a u64
 fn is_pow2<T>(x: T) -> bool         // integers; false for x <= 0
 fn ilog2<T>(x: T) -> i64            // floor(log2(x)); -1 for x <= 0
 fn isqrt<T>(x: T) -> T              // floor(sqrt(x)); aborts for x < 0
@@ -153,6 +160,15 @@ instruction where the C compiler has one (MSVC's `popcount` needs
 `/arch:AVX` or higher for that), and a loop under TinyCC. `rotl`, `rotr`
 and `byte_swap` are the runtime's as well, and one instruction each under
 GCC, clang and MSVC; the rest are Goose.
+
+`mul_hi` and `mul_wide` are the runtime's: one multiplication where the C
+compiler has 128-bit products (`unsigned __int128`, `_umul128`), four 32-bit
+products under TinyCC.
+
+`load_le64` and `load_le32` check once that the whole word is in the slice
+and then load it unaligned, so word-at-a-time scans (`valid_utf8`, the string
+hash) pay one load where eight byte loads, each with its own bounds check,
+cost 1.7 times as much in `valid_utf8`'s ASCII loop.
 
 `rotl` and `rotr` take a count of any integer type modulo the width, so
 every count is defined and a negative one rotates the other way:
@@ -197,6 +213,7 @@ fn hash(x: i8) -> u64               // ... one overload per integer type
 fn hash(x: bool) -> u64             fn hash(x: f32) -> u64      fn hash(x: f64) -> u64
 fn hash(s: u8[:]) -> u64            // 8 bytes per multiply; any u8 array coerces
 fn hash_combine(seed: u64, h: u64) -> u64
+fn hash_fields<T>(v: T) -> u64      // hash_combine of the fields' hashes, in order
 ```
 
 These hashes mix all of their input into the low 32 bits. The scalar
@@ -206,13 +223,20 @@ masks those bits to find the home slot and keeps them as the slot's tag.
 A float hashes as its bits, `-0.0` as `0.0`, and an `f32` as the `f64` of
 its value.
 `dictionary` also picks up a `hash` overload for a user key type, declared
-globally or in the key type's namespace (it calls `key.hash()`, §11.1), and
-that overload should do the same, as `hash_combine` of the fields' hashes
-does:
+globally or in the key type's namespace (it calls `key.hash()`, §11.1).
+`hash_fields<T>(v)` writes it for you: it `hash_combine`s the hash of each
+field of a struct (or a variant's payload) in declaration order, through a
+`const for` over `fields<T>`, so the key type opts in with one line and
+keeps no field list to fall behind the declaration. Each field needs a `hash`
+of its own, which a nested key type opts into the same way; `==`, which
+`dictionary` also needs, is built in for structs.
 
 ```goose
 struct key { a: i64, b: i64 }
-fn hash(k: key) -> u64 { hash_combine(hash(k.a), hash(k.b)) }
+fn hash(k: key) -> u64 { hash_fields(k) }
+
+enum shape { circle { r: i64 }, rect { w: i64, h: i64 } }
+fn hash(s: shape) -> u64 { match s { const for <N, V> in variants<shape> { V v => hash_fields(v), } } }
 ```
 
 ### Random numbers
@@ -238,7 +262,7 @@ let height = 170.0 + 7.5 * r.rand_gaussian();
 
 `rand_range` takes a count rather than an end, as a slice's length does, so
 `rand_range(r, lo, n)` has exactly `n` results; `lo + size - 1` has to fit
-in `i64`. Without `lo` it starts at 0, the same as `rand_int`. `rand_flt`
+in `i64`, or the call aborts. Without `lo` it starts at 0, the same as `rand_int`. `rand_flt`
 and `rand_f32` take the top 53 or 24 bits of a draw, so every result is a
 multiple of 2^-53 or 2^-24 and each is equally likely. `rand_gaussian` draws
 from the normal (Gaussian) distribution by Marsaglia's polar method. It
@@ -293,6 +317,7 @@ each_chunk(pixels, width) { line, y => row += line.len; };
 struct ByteSet { members: bool[256], ... }      // a set of bytes, prepared for searching
 fn byte_set(members: bool[256]) -> ByteSet
 fn byte_set(bytes: u8[:]) -> ByteSet            // the bytes listed: byte_set(",\"\n")
+fn find_byte(s: const u8[:], b: u8) -> i64      // first i with s[i] == b, -1 if none (memchr)
 fn find_any(s: const u8[:], set: const ByteSet&) -> i64
                                                 // first i with s[i] in the set, -1 if none
 fn find_pair(s: u8[:], a: const ByteSet&, d: i64, b: const ByteSet&) -> i64
@@ -343,6 +368,10 @@ let evens = xs.filter() { it % 2 == 0 };
 let total = fold(xs, 0.0) { a, x => a + x };
 ```
 
+`filter` copies the slice and compacts the copy with `retain`, so it is
+`retain`'s mask form (below) on a copy. Both results, order included, are
+those of a branch per element.
+
 ### Arrays: in place
 
 ```goose
@@ -351,7 +380,7 @@ fn copy_from<T>(dst: T[:], src: T[:])           // equal lengths; first to last
 fn copy_into<T>(dst: T[:], src: T[:])           // deprecated name of copy_from; a call warns
 fn reverse<T>(xs: T[:])
 fn sort<T>(xs: T[:])                            // by <; sort(xs) { a, b => ... } by the block
-fn stable_sort<T>(xs: T[:])                     // natural merge sort; one temporary of xs.len elements
+fn stable_sort<T>(xs: T[:])                     // stable partition and merge sort; one temporary of xs.len elements
 fn to_lower(s: u8[:])                           // ASCII, in place
 fn to_upper(s: u8[:])
 ```
@@ -371,10 +400,16 @@ branch on the comparisons, and a run of equal keys takes a linear pass
 rather than n log n. Heapsort takes over a range that partitioning keeps
 splitting badly, so the worst case is O(n log n).
 
-`stable_sort` is a
-natural merge sort: it finds the runs already in order (or in strictly
-descending order, which it reverses) and merges them pass by pass between
-`xs` and a temporary of `xs.len` elements on a fresh data stack.
+`stable_sort` partitions as fluxsort does: a range longer than 96 is split
+around a median pivot into the elements that do not go after it and the
+rest, each keeping its order, through a temporary of `xs.len` elements on a
+fresh data stack. The partition does not branch on the comparisons. A
+range of 96 or fewer is merge sorted: insertion sorted blocks of 32, then
+merges that fill the output from both ends at once, again without
+branching on the comparisons, and copy what is already in order. Input
+with few descents among 256 sampled pairs goes to the merge sort whole, and
+so does a range partitioning keeps splitting badly, so that the worst case
+is O(n log n).
 
 Both make a
 single pass over input that is already in order or strictly descending,
@@ -399,6 +434,13 @@ fn heap_push<A, T>(xs: A&, v: T)                // min-heap by <; block forms of
 fn heap_pop<A>(xs: A&) -> T
 fn make_heap<A>(xs: A&)                         // O(n)
 ```
+
+`retain` writes every element at the output index and advances the index by
+the condition as 0 or 1, instead of branching on it. The compiler cannot
+turn that branch into arithmetic itself, and a condition that is true about
+half the time mispredicts about half the time. It is the same in-place
+compaction, in the same order. The speed is in
+[bench/research/array_bench.md](../bench/research/array_bench.md).
 
 A `[>..<]` is the natural heap and queue container; a limited `[..k]` field
 works as well.
@@ -447,6 +489,7 @@ fn each_word<F>(s: u8[:])                                  // F(word)
 fn join<T>(out: u8[>..]&, parts: T[:], sep: u8[:])         // T any u8 array/slice type
 fn format_replaced(out: u8[>..]&, s: u8[:], old: u8[:], with: u8[:])
 fn each_utf8<F>(s: u8[:])                                  // F(codepoint); malformed bytes give 0xFFFD
+fn valid_utf8(s: u8[:]) -> bool                            // no malformed sequence, overlong form, surrogate or value past U+10FFFF
 fn push_utf8(out: u8[>..]&, cp: i64)                       // 0xFFFD's bytes for cp outside 0..0x10FFFF
 fn ascii::is_digit(c: u8) -> bool                          // '0'-'9'
 fn ascii::is_alpha(c: u8) -> bool                          // 'a'-'z', 'A'-'Z'
@@ -594,7 +637,11 @@ cannot leave, and it may not throw, catch, or call anything that does.
 ## dictionary
 
 ```goose
+struct dictionary_entry<K, V> { key: K, val: V }
+soa struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }   // spec §3.4
 struct dictionary<K, V> { count: i64, slots: dictionary_slot<K, V>[>..<] }
+struct empty {}                                                 // the value of a set
+fn add<K>(s: dictionary<K, empty>&, key: K) -> bool            // a set's insert; true if new
 fn get<K, V>(d: dictionary<K, V>&, key: K) -> V?               // reference to the value, or null
 fn contains<K, V>(d: dictionary<K, V>&, key: K) -> bool
 fn insert<K, V>(d: dictionary<K, V>&, key: K, val: V) -> bool   // overwrites; true if new
@@ -604,19 +651,37 @@ fn remove<K, V>(d: dictionary<K, V>&, key: K) -> bool
 fn clear<K, V>(d: dictionary<K, V>&)
 fn reserve<K, V>(d: dictionary<K, V>&, n: i64)                  // room for n entries without a rehash
 fn each<K, V, F>(d: dictionary<K, V>&)                          // F(key, val&); order unspecified
+fn find_hashed<K, V, F>(d: dictionary<K, V>&, h: u64) -> i64    // F(key) -> bool; slot index or -1
+fn get_or_insert_hashed<K, V, F>(d: dictionary<K, V>&, h: u64, key: K, v0: V) -> i64
 ```
+
+`find_hashed` and `get_or_insert_hashed` look an entry up by a hash the
+caller computes and an equality block `F(stored_key)`, for a table whose key
+is an id of something stored elsewhere (an interning table: the new value is
+pushed first, found equal to a stored one by content, and popped again) or
+that is its own hash. They return the slot, whose `key` and `val` are read
+through `d.slots[i]` (a row of the soa array: `d.slots[i].kv.key` and
+`.kv.val`) before the next mutating call; `d.count` grows when
+`get_or_insert_hashed` added the entry. A table uses one hash function for
+all its entries (growth keeps the tags) and may not pass 2^31 slots, where
+growth would hash the keys again (an assert). `K` still needs `hash` for that.
 
 The table uses open addressing with linear probing, a power-of-two capacity
 and backward-shift deletion. Keys and values are fixed-size; a key type
-needs `hash` and `==`. Each slot keeps 31 bits of its key's hash as a tag,
-so a lookup compares keys only where the tags agree, and growth and removal
+needs `hash` and `==`. The slots are an soa array: the tags have a run of
+their own and the keys and values another, so a probe walks 4 bytes a slot until
+it finds a tag that agrees or an unused slot, a miss reads no key, and a hit
+reads its key and value from one line. A tag is
+31 bits of its key's hash, so a lookup compares keys only where the tags agree, and growth and removal
 do not hash keys again (in tables of up to 2^31 slots). `insert`, `update`
 and `get_or_insert` look a key up once, whether or not it is there. The
 table doubles in place at 2/3 load; `reserve(n)` sizes it for `n` entries
 at that load.
 Strings are keyed as `u8[:]` slices into text the caller keeps (`const u8[:]`
 for literals or views of `const` data, §9.5), or as inline
-`u8[..k]`. A set is `dictionary<K, bool>`.
+`u8[..k]`. A set is `dictionary<K, empty>`, built with `add` (and `contains`
+and `remove`): `empty` takes no bytes, so an entry is its key alone and
+a slot of a `u64` set is its 8-byte key and a 4-byte tag.
 
 The slot array is grow-shrink, so a reference into it (a `get` or
 `get_or_insert` result, or an `each` binder) must have its last use before
@@ -702,6 +767,93 @@ with the library rather than treating it as a stable serialization format.
 Pool references can be stored in ordinary structs, captured, returned while their
 owner lives, and made optional. This is more flexible than builtin pool references.
 The owning root itself remains local/global-only; nested owning roots are deferred.
+
+## ordered_dictionary and string_dictionary
+
+```goose
+root struct ordered_dictionary<K, V> { meta: od_meta[>..<], entries: od_entry<K, V>[>..<] }
+// the functions of dictionary, with len(d) for d.count, and
+fn remove_ordered<K, V>(d: ordered_dictionary<K, V>&, key: K) -> bool   // O(n), keeps the order
+// find_hashed and get_or_insert_hashed return the entry index, read through d.entries[i]
+
+root struct string_dictionary<V> { meta: sd_meta[>..<], entries: sd_entry<V>[>..<], bytes: u8[>..<] }
+fn get<V>(d: string_dictionary<V>&, key: const u8[:]) -> V?
+// contains, insert, get_or_insert, update, remove, clear, reserve, each, len(d), as above
+```
+
+`ordered_dictionary` keeps its entries in one dense array and finds them
+through an index of `{tag, entry index}` pairs (the probe, tag, growth and
+backward-shift deletion of `dictionary`, moved onto the index), so `each` walks the
+entries in insertion order, in a dense walk instead of a walk over every
+slot. `insert` over an old key keeps its place. `remove` is a swap-remove: the
+last entry moves into the hole, so the order is the insertion order until the
+first remove, and O(1); `remove_ordered` shifts the entries after the hole
+down and renumbers the index, O(n), and keeps the order of the others.
+`remove` hashes the moved entry's key with `hash`, so `find_hashed` and
+`get_or_insert_hashed`, whose hashes the caller chooses, go with `remove` only
+when that agrees with `K`'s `hash`. The entry index
+they return is also what a later `d.entries[i]` reads, and stays until a remove.
+
+`string_dictionary<V>` is `ordered_dictionary<u8[:], V>` that owns its keys:
+`insert` copies the key into one byte arena of the table, entries hold
+`{start, len}` handles, and keys never move, so the caller's text need not
+outlive the table or stay unchanged (`dictionary` and `ordered_dictionary`
+with slice keys require both). `each` passes the stored key. `remove` leaves the
+key's bytes in the arena until `clear`.
+
+Both are root structs because their arrays grow separately: a local or global
+variable, passed by reference, but not a field, an element or a result (use
+`dictionary` there). The rest of the rules are `dictionary`'s: a reference from
+`get`/`get_or_insert`, or an `each` binder, may not be in scope at the next
+`insert`, `update`, `remove` or `clear`, and a value may be an optional reference.
+
+```goose
+var seen = ordered_dictionary<u8[:], i32> {};
+for w in words { seen.update(w, 0) { it += 1; }; }
+seen.each() { w, n => print(w, " ", n); };        // first-seen order
+var names = string_dictionary<i64> {};
+names.insert(line[a..b], id);                      // `line` may be reused after this
+```
+
+Which table to pick:
+
+| | `dictionary` | `ordered_dictionary` | `string_dictionary` |
+|---|---|---|---|
+| use it for | the fastest random lookups, set, a table that is a field or a result | iteration, a deterministic or meaningful order, serialization, JSON-like objects | text keys the table owns, an interning table whose text is not kept elsewhere |
+| `each` order | none | insertion (until a remove) | insertion (until a remove) |
+| keys | stored in the slot | stored in the entry | copied into the table's arena |
+| `remove` | backward shift | swap-remove, O(1); `remove_ordered` O(n) | swap-remove |
+| can be a field, a result | yes | no (root struct) | no (root struct) |
+| bytes per entry, `u64 -> u64` / text -> `u64` + key text | 39 to 61 / 52 to 82 | 29 to 37 / 37 to 45 | - / 41 to 49 |
+
+Measured with `bench/research/dictlayout/dl_stdlib.py` (`dl_stdlib.goose`),
+ns per operation at 100 / 10K / 1M entries, `u64` keys xorshift64 and text
+keys of 8 to 16 bytes (slices into one text; `string_dictionary` copies them);
+the least of 10 runs, each the best of 5 in-process reps, CPU time, on a
+machine at load 10 to 39, so read only differences above about 25%. The
+"insertion order" hits visit the keys in the order they were inserted, which
+an ordered table answers from neighbouring entries:
+
+| | `dictionary` u64 | `ordered_dictionary` u64 | `dictionary` text | `ordered_dictionary` text | `string_dictionary` |
+|---|---|---|---|---|---|
+| insert | 18 / 49 / 120 | 18 / 47 / 81 | 23 / 72 / 188 | 22 / 58 / 100 | 30 / 66 / 143 |
+| hit, insertion order | 3.1 / 14 / 68 | 3.2 / 12 / 36 | 12 / 31 / 133 | 14 / 30 / 89 | 14 / 29 / 83 |
+| hit, scattered order | 5.1 / 27 / 106 | 6.4 / 23 / 144 | 17 / 46 / 353 | 19 / 50 / 454 | 20 / 58 / 575 |
+| miss | 4.9 / 33 / 89 | 4.8 / 27 / 62 | 8.9 / 47 / 137 | 9.8 / 38 / 121 | 7.8 / 38 / 101 |
+| churn (remove + insert) | 15 / 110 / 306 | 22 / 117 / 293 | 35 / 152 / 461 | 35 / 170 / 360 | 34 / 189 / 411 |
+| iterate (per entry) | 4.2 / 7.2 / 15 | 1.0 / 0.7 / 2.2 | 3.2 / 7.4 / 18 | 0.8 / 0.8 / 3.0 | 1.5 / 1.4 / 2.7 |
+| bytes per entry | 61 / 39 / 50 | 37 / 29 / 33 | 82 / 52 / 67 | 45 / 37 / 41 | 49 / 41 / 45 |
+
+Where the table loses: a lookup of a key in no particular order costs one more
+dependent cache miss than `dictionary` (the index, then the entry), which shows
+at a million entries (`u64` 1.4x, text 1.3x for `ordered_dictionary` and 1.6x for
+`string_dictionary`, whose key bytes are a third miss), and a churn of removes
+and inserts of `u64` keys at 100 entries is 1.5x slower (the swap-remove hashes
+the moved key again). Elsewhere they are within noise of `dictionary` or faster, and
+iteration is 4 to 10x faster at every size. The C of a small program using one
+`u64` table is 2684 lines for `dictionary`, 2774 for `ordered_dictionary` and 3229
+for `string_dictionary` (`bench/compile_cost.py`: Goose to C 0.26, 0.28 and 0.29 s;
+gcc -O2 2.5, 2.6 and 3.4 to 3.9 s on a loaded machine).
 
 ## slot_pool
 
@@ -805,6 +957,34 @@ the allocated slot.
 A root owner cannot be copied to a worker; worker-local pools are allowed.
 See [the migration plan](design/root_structs.md#separate-follow-up-reusable-pools-in-the-stdlib).
 
+**Owning handles** (experimental, [reference §14](reference.md#owning-handles)):
+
+```goose
+trusted fn take<T>(pool: slot_pool<T>&, value: T) -> own T&
+trusted fn take_with<T, F>(pool: slot_pool<T>&) -> own T&
+trusted fn release<T>(pool: slot_pool<T>&, h: own T&)
+trusted fn release<T, F>(pool: slot_pool<T>&, h: own T&)
+fn release_all<T, F>(pool: slot_pool<T>&)
+```
+
+`take` and `take_with` choose a slot as `alloc_ref` and `alloc_with` do and
+return it as an `own T&`, which the checker holds its holder to passing to
+`release` exactly once. `release` frees the slot. For a `T` with own fields
+it takes a block, which is given the element as `it` and must `take` every
+own field of it; the checker rejects a release that leaves one. A handle
+kept in a field and taken out again no longer names its pool to the
+checker, so `release` checks that the handle is a slot of this pool when it
+runs and aborts otherwise. `release_all` pops every element, live or free,
+and moves it to its block to be emptied, a released one owning nothing; it
+leaves the pool empty, which a local pool of own-holding elements must be
+where its scope ends. A pool whose elements own slots of the same pool
+cannot be emptied that way (its links would dangle as it shrinks), so it is
+a global. For such elements the plain operations are compile errors
+(`const assert !holds_own<T>`): a slot freed by index would be reused with
+whatever its element still owned. For elements that own nothing they stay
+beside the owning ones, unchecked. The fields `items` and `free_slots` are
+bookkeeping no code outside the pool should write.
+
 ## slice_pool
 
 `import slice_pool;` provides reusable contiguous runs of fixed-size elements.
@@ -820,7 +1000,19 @@ fn free_slice<T>(pool: slice_pool<T>&, s: T[:])
 fn realloc_slice<T>(pool: slice_pool<T>&, s: T[:], n: i64) -> T[:]
 fn recycle_all<T>(pool: slice_pool<T>&)
 fn trim(pool: slice_pool<u8>&) -> bool
+
+// Owning runs (experimental, reference §14):
+trusted fn take_slice<T>(pool: slice_pool<T>&, n: i64) -> own T[:]
+trusted fn take_copy<T>(pool: slice_pool<T>&, src: T[:]) -> own T[:]
+trusted fn release<T>(pool: slice_pool<T>&, s: own T[:])
+trusted fn resize<T>(pool: slice_pool<T>&, s: own T[:], n: i64) -> own T[:]
 ```
+
+The owning forms are `alloc_slice`, `alloc_copy`, `free_slice` and
+`realloc_slice` with the run typed `own T[:]`: its holder must pass it to
+`release`, or to `resize`, which returns the run that replaces it, exactly
+once. An empty run owns nothing and is released harmlessly. Elements with
+own fields of their own are not supported in a run.
 
 ```goose
 import slice_pool;
@@ -906,6 +1098,45 @@ supported when `T` has a default.
 
 See the [slice-pool benchmark report](../bench/slice_pool.md) for comparisons
 against `reusable[]`, including preserved function-call boundaries.
+
+## bits
+
+A bit array: one bit per element in `u64` words, bit `i` at position
+`i % 64` of word `i / 64`. It is the type of a comparison's result over an
+array, where a `bool` array takes a byte per element. `import bits;`.
+
+```goose
+struct mask { sealed len: i64, sealed words: u64[>..] }     // read both, write neither
+
+fn bits::from<T, F>(xs: T[:]) -> mask           // bit i is F(xs[i]), a word at a time
+fn bits::get(m: const mask&, i: i64) -> bool    // 0 <= i < len
+fn bits::set(m: mask&, i: i64, v: bool)
+fn bits::count(m: const mask&) -> i64           // the set bits, by popcount
+fn bits::each_set<F>(m: const mask&)            // F(i) for each set bit, ascending, by ctz
+fn bits::and(a: mask&, b: const mask&)          // a = a & b: or, xor and andnot (a & ~b) too
+```
+
+```goose
+let big = bits::from(xs) { x => x > t };
+let n = big.count();
+big.each_set() { i => sum += xs[i]; };
+var both = bits::from(xs) { x => x > t };
+both.and(bits::from(ys) { y => y < u });        // equal lengths
+```
+
+The bits at and above `len` in the last word are always 0: `from` builds
+words that way, `and`, `or`, `xor` and `andnot` keep it, and there is no
+`not`, which would set them. So `count` and `each_set` read whole words, and
+assert the tail is clear. `len` and `words` are `sealed`; `set` and `get` assert
+their index is below `len`, and the two-mask operations that the lengths agree.
+A mask of `n` zero bits is `bits::from(xs) { x => false }` over any `n` elements.
+The operations take `a` by reference and change it, so none allocates, and a
+copy of a mask is another `from`.
+
+`each_set` costs its set bits, plus a word each, so a sparse mask is walked in
+less than the elements it covers; at around half set it does what a branch on a
+`bool` array does, and the mask's `from` and `count` are what win (measured in
+[bench/research/array_bench.md](../bench/research/array_bench.md)).
 
 ## vec
 
@@ -1166,6 +1397,8 @@ fn time() -> f64                                     // seconds since the epoch
 fn clock() -> f64                                    // monotonic, high resolution
 fn time_ns() -> i64         fn clock_ns() -> i64
 fn sleep(seconds: f64)      fn sleep_ms(ms: i64)
+fn worker_id() -> i64                                // -1 in main
+fn mail_fd() -> i64                                  // readable while this worker's mailbox is not empty; -1 on Windows
 fn random_seed() -> u64                              // entropy, for rng
 fn random_bytes(out: u8[:]) -> bool                  // cryptographic; false: the OS gave none
 ```
@@ -1284,6 +1517,31 @@ can continue to use ordinary file operations and their chosen locations.
 `exit(code)` and `abort(msg)` are builtins, so that the checker knows they
 diverge. Subprocesses and networking are not in v1; they arrive as
 `extern fn`s when a program needs them.
+
+## comptime
+
+What a program run by `#insert #run f(args);` hands to the compiler
+([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)).
+
+```goose
+fn emit(text: const u8[:])    // appends to the text the directive splices in; to standard output anywhere else
+fn decls(out: u8[>..]&)       // appends one tab-separated row per declaration parsed before the directive
+fn fail(msg: const u8[:], file: const u8[:], line: i64)   // ends the run with `file:line: error: msg`, the directive a note
+
+fn decl_pool() -> u8[>..]                  // the bytes every string of the tables below is a span of
+fn decl_str(pool: const u8[:], s: DeclStr) -> const u8[:]
+fn decl_structs() -> DeclStruct[>..]       // one array of flat structs for each kind of declaration:
+fn decl_fields() -> DeclField[>..]         //   decl_enums, decl_variants, decl_aliases, decl_globals,
+fn decl_fns() -> DeclFn[>..]               //   decl_params, decl_rets and decl_clauses likewise
+```
+
+A generator is an ordinary program until it is put behind a directive: print its text with
+`emit`, run it as `goose gen.goose > out.goose`, or from a file as `#insert #run gen();`. `decls` appends
+nothing outside the compiler, and the `decl_*` functions give empty arrays. A function that returns a value
+is a `#run` target too: `let T = #run f(args);` bakes what it returns into the program as static data, with
+no `comptime` call in the generator. The `decl_*` tables are the declarations of `decls` as structs with
+named fields, `DeclFn { name, flags }`, `DeclParam { fn_, name, ty, isvar }` and the like
+(the spec lists them).
 
 ## ffi
 
@@ -1645,6 +1903,239 @@ fn read_items(text: u8[:]) -> Item[>..] {
     return items;
 }
 ```
+
+### Derived reading and writing
+
+`read<T>` and `write<T>` need no code of the caller's own for the type: the
+shape is the type's, found by a `const for` over `fields<T>` or
+`variants<E>` ([const_for.md](design/const_for.md)). The walks are
+[`derive`](#derive)'s, shared with [`dust`](#dust); json is a format that gives
+them its primitives.
+
+```goose
+struct Json { r: Reader }                      // the format for reading: a type, its primitives picked by overload
+struct Out { out: u8[>..]& }                   // and for writing
+fn read<T>(text: const u8[:], v: T&) -> bool, u8[>..]   // true, or false and "json: <what> at byte <n>"
+fn write<T>(out: u8[>..]&, v: T&)              // appends v as compact JSON
+fn read_value(f: Json&, v: i32&)               // the primitives, global: one overload per type
+fn write_value(f: Out&, v: i32)                // (all the integers, f32, f64, bool, u8[>..], growable arrays)
+```
+
+A struct or an enum opts in with a line for each direction, in the global
+namespace, where `read_value` and `write_value` are: they are overloads on the
+format and the type, so the ones a program declares for its own types join the
+primitives, and a derived function reaches them for each field. The line is
+generic over the format, so it serves every notation that has the primitives.
+Two derived overloads generic over any type would be ambiguous, which is why
+the one line is not left out.
+
+```goose
+import json;
+import derive;
+
+enum shape { dot, circle { r: i64 }, rect { w: i32, h: f64 } }
+fn ::read_value<F>(f: F&, v: shape&) { derive::read_enum(f, v); }
+fn ::write_value<F>(f: F&, v: shape&) { derive::write_enum(f, v); }
+
+struct item { id: i64, price: f64, kind: shape }
+fn ::read_value<F>(f: F&, v: item&) { derive::read_struct(f, v); }
+fn ::write_value<F>(f: F&, v: item&) { derive::write_struct(f, v); }
+
+struct order { id: i64, items: item[>..] }      // the growable is the final field
+fn ::read_value<F>(f: F&, v: order&) { derive::read_struct(f, v); }
+fn ::write_value<F>(f: F&, v: order&) { derive::write_struct(f, v); }
+
+fn main() {
+    var o = order { 0, [] };
+    let ok, msg = json::read("{\"id\": 7, \"items\": [{\"id\": 1, \"price\": 2.5, \"kind\": {\"circle\": {\"r\": 3}}}]}", o);
+    if !ok { abort(msg); }
+    var out: u8[>..] = [];
+    json::write(out, o);                         // {"id":7,"items":[{"id":1,"price":2.5,"kind":{"circle":{"r":3}}}]}
+    print(out);
+}
+```
+
+A struct is an object. Reading takes the keys in any order, skips a member
+that is not a field, and leaves a field the text does not mention as it was in
+`v`, so a caller sets the defaults first; writing gives the fields in
+declaration order. An enum's variant with fields is `{"name": {fields}}`, and
+one without is `"name"`, spelled as the variant is named (the name is not a
+persistence identifier: [`dust`](#dust) has the program give each variant its
+spelling). An integer type reads a number that has no fraction
+or exponent and fits it (a `u64` up to 2^63-1) and is an error otherwise, with
+the byte; `f32` and `f64` read any number, and a non-finite float is written
+as `null`, which does not read back. A `u8[>..]` is a string; a string with
+escapes is decoded into it. Because a growable must be a struct's last field,
+a struct holds at most one string or array, at the end, and an array holds
+structs without one. A fixed array, a limited array, a slice or optional field
+has no overload: the call that reaches it is a compile error at the field, with
+the calls that led to it. What `read` returns is as `finish` judges it: one
+value and nothing but white space after it.
+
+## dust
+
+DUST, Stardust's notation, as an internal utility: JSON's value model written
+so that people read and diff it, `{name Ada age 36}`. `import dust;` puts it in
+namespace `dust`, which imports `json` for the document tree and the number
+and string scanners, and `derive` for the typed reading and writing.
+
+```
+// a price table, one record to a line
+{
+  version 3
+  owner ?who
+  rows [
+    {id 1 qty 2 ok true price 1.5}
+    {id 2 qty 1 ok false price 10.25}
+  ]
+  shape {#circ {r 3}}
+  link {#link #_ada}
+}
+```
+
+* A **word** is text unless it reads as a number (JSON's grammar: `007` is
+  text), `true`, `false` or `null`. It ends at white space, a bracket or a
+  quote. Text that is none of that, or empty, or starts with `//`, is a JSON
+  string in double quotes, with JSON's escapes: `"Ada Lovelace"`, `"12"`,
+  `""`. The writer quotes exactly what would not read back as the same text.
+* A **map** is `{key value ...}` and an **array** is `[a b c]`; members and
+  elements are separated by white space. A map written on several lines holds
+  one member to a line: if there is a line break before its first member, there
+  must be one before each of the others, and if not, none (`members are one per
+  line or all on one`). Keys are words or strings. Duplicate keys and the order
+  of members are kept in the tree.
+* A **comment** is `//` to the end of the line.
+* A **tag** is a map of one member whose key starts with `#`: `{#utc 1000}`,
+  `{#link #_ada}`. A **variable** is the word `?x` and a **temporary id** the
+  word `#_ada`. All three are JSON values, an object, a string and a string, so
+  there is nothing to lose in a conversion: `is_tag`, `is_variable` and
+  `is_temp_id` tell them apart where a program cares.
+
+This is a subset of Stardust's notation and differs from it in three ways that
+keep the reader small: strings are JSON's, in double quotes, where Stardust
+has single quotes and triple quotes for text on several lines; a word is one
+token, so text with a space is quoted; and a float too large for an `f64` is
+an error where it is read, since it would be written as `null`.
+
+```goose
+fn parse(text: u8[:], doc: json::Node[>..]&, decoded: u8[>..]&) -> json::Node?, u8[>..]
+enum Layout { Compact, Pretty, Json }
+fn write_tree(out: u8[>..]&, root: json::Node?, layout: Layout)
+fn reformat(out: u8[>..]&, text: u8[:], pretty: bool) -> bool, u8[>..]
+fn to_json(out: u8[>..]&, text: u8[:]) -> bool, u8[>..]
+fn from_json(out: u8[>..]&, text: u8[:], pretty: bool) -> bool, u8[>..]
+fn is_tag(n: json::Node?) -> bool
+```
+
+`parse` gives the tree `json::parse` gives, one pool of nodes in text order
+(so `json::member`, `each` and the `as_` functions read it), or null and
+`dust: <what> at byte <n>`. Strings with escapes are decoded onto `decoded`,
+which must outlive the tree. `write_tree` is one loop with a stack of its own, so
+a deep tree cannot overflow the call stack: `Compact` is one line, `Pretty` puts
+one member to a line, indented by two spaces, and keeps on one line an empty
+container, an array of scalars and a tag (`{#utc 1000}`, `{#circ {r 3}}`), and
+`Json` is compact JSON. `reformat`, `to_json` and `from_json` parse and write.
+Every document converts to JSON and back unchanged, apart from the spelling of
+numbers JSON does not fix (`1e5` is written `100000.0`) and a non-finite one
+(`null`).
+
+### Typed reading and writing
+
+`read<T>` and `write<T>` map the text onto a type with no tree: the reader is
+a cursor that reads each field where it stands, and nothing is allocated for a
+field (the cursor holds the first 32 steps of the path, and a string field
+grows its own `u8[>..]`).
+
+```goose
+fn read<T>(text: const u8[:], v: T&, skip_unknown: bool = false) -> bool, u8[>..]
+fn write<T>(out: u8[>..]&, v: T&)              // one line; reformat(.., true) lays it out
+```
+
+A type opts in as for json, with `derive::read_struct` and `derive::write_struct`
+(or `_enum`), once for every format. The rules are json's: members in any
+order, a missing field keeps its value, an integer must fit, a growable is the
+final field. Text is a quoted string or a word that is not another kind of
+value (`name 12` is not text). **An error names the path and the byte**:
+`dust: .users[3].age: expected i64 at byte 57`, `dust: .version: out of range
+for i32 at byte 54`; the cursor stops there, and `read` returns the message.
+**A member the type has no field for** is an error,
+`dust: .users: unknown key zzz at byte 19`, unless `skip_unknown` is true,
+which skips its value (checked for brackets, strings and key and value pairs,
+not for the layout of its maps).
+
+A variant is a tag, and **its spelling is the program's**: the name of a
+variant in the source is not a persistence identifier, so a type with an enum
+declares what each variant is called in the text, in one `match` that the
+compiler checks is exhaustive:
+
+```goose
+enum shape { dot, circle { r: i64 }, rect { w: i32, h: f64 } }
+fn ::dust_tag(e: shape&) -> u8[:] { match e { dot => "dot", circle c => "circ", rect r => "rect" } }
+fn ::read_value<F>(f: F&, v: shape&) { derive::read_enum(f, v); }
+fn ::write_value<F>(f: F&, v: shape&) { derive::write_enum(f, v); }
+// #dot   {#circ {r 3}}   {#rect {w 2 h 0.5}}
+```
+
+Renaming a variant in the source changes nothing the program wrote, and a
+variant added without a spelling is a compile error in the `match`. A variant
+without fields is the bare tag, and one with fields is the tag over them.
+JSON's enum is its own and is spelled by the variant's name.
+
+### The flat image
+
+For data with no references the text is a second encoding of the bytes that
+`to_bytes` and `from_bytes` ([serialization](design/serialization.md)) move
+as they are. `bench/research/dust_flat.goose` times 100000 records of 31
+bytes (`{id i64, qty i32, flags u16, ok bool, price f64, weight f64}`):
+
+| per record | ns | MB/s of the bytes moved |
+|---|---|---|
+| memcpy of the image (`append(bytes_of(a))`) | 7-15 | 2000-4000 |
+| `to_bytes(a, out)` | 10-15 | 2000-3000 |
+| `from_bytes` (verifier walk and copy) | 17-26 | 1200-1800 |
+| `dust::write` (70 bytes of text) | 490-600 | 120-145 |
+| `dust::read` | 580-800 | 90-120 |
+| `json::write` (82 bytes) | 420-600 | 140-200 |
+| `json::read` | 460-670 | 125-180 |
+
+The image is 31 bytes a record, the DUST text 70 and the JSON 82. Reading the text
+costs about 30 times `from_bytes` and writing it about 45 times `to_bytes`, which is
+what the notation pays for being text that people read: nearly all of it is
+parsing and printing the two floats and the digits of the integers, and the
+derived reader is about a quarter slower than the JSON one. The ranges are three
+runs on a machine shared with other jobs, so the ratios are the result and the
+digits are not.
+
+A value decoded once is its image from then on. Queue elements and `#run`
+results are flat values, copied as they are, so nothing parses after the
+decode (`test/threads/dust_queue.goose`, `test/comptime/comptime_dust.goose`):
+
+```goose
+#import_file "table.dust" as table_text;
+let TABLE = #run load(table_text);       // load(text) -> Rec[>..] reads the DUST file at compile time;
+                                         // TABLE is a const Rec[:] in the binary, no parser at run time
+qput(batch);                             // a decoded flat value crosses to a worker as a copy of its image
+```
+
+## derive
+
+`derive` holds the walks over `fields<T>` and `variants<E>` that `json` and
+`dust` share (`import derive;`), generic over a format type `F`:
+
+```goose
+fn read_struct<F, T>(f: F&, v: T&)
+fn read_enum<F, E>(f: F&, v: E&)
+fn write_struct<F, T>(f: F&, v: T&)
+fn write_enum<F, E>(f: F&, v: E&)
+```
+
+and the array overloads of `read_value` and `write_value`. A format is a type
+(or two, one to read and one to write) and everything it has to say is a global
+overload on it, listed at the top of `stdlib/derive.goose`: the primitives, how
+to walk the members of an object and the elements of an array, what to do with
+a member the type has not, where the reader is (for an error to name), how a
+variant is spelled and how an object, an array and a variant are opened and
+closed. A third notation is those overloads and no walk of its own.
 
 ## regex
 

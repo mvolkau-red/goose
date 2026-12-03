@@ -83,7 +83,7 @@ inline bool OperandEnd(const Item &t) {
         case T_IDENT: case T_INTLIT: case T_FLTLIT: case T_STRLIT:
         case T_TRUE: case T_FALSE: case T_NULLLIT: case T_SELF:
         case T_RPAREN: case T_RBRACKET: case T_RCURLY:
-        case T_INC: case T_DEC:
+        case T_INC: case T_DEC: case T_QUESTION:
             return true;
         default:
             return IsPrimTypeToken(t.tok) || (t.roles & (R_ANGLE_CLOSE | R_TYPE_POSTFIX));
@@ -104,7 +104,7 @@ inline int Space(const Item &a, const Item &b) {
     if (b.roles & (R_TYPE_POSTFIX | R_ANGLE_CLOSE | R_GLUE_LEFT | R_GLUE)) return 0;
     if (a.roles & (R_GLUE | R_ANGLE_OPEN | R_UNARY)) return 0;
     switch (a.tok) {
-        case T_LPAREN: case T_LBRACKET: case T_DOT: case T_COLONCOLON: return 0;
+        case T_LPAREN: case T_LBRACKET: case T_DOT: case T_COLONCOLON: case T_HASH: return 0;
         default: break;
     }
     if (b.tok == T_LCURLY) return 1;
@@ -955,8 +955,9 @@ inline bool WriteFormatted(const string &path, const string &text) {
 }
 
 // The files `goose format dir` formats: the .goose files under it, sorted,
-// leaving out directories whose names start with a dot and build trees (a
-// directory holding a CMakeCache.txt), whose files are copies.
+// leaving out directories whose names start with a dot, build trees (a
+// directory holding a CMakeCache.txt), whose files are copies, and the
+// comptime-generated/ folders a `#insert #run` writes its text to.
 inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
     std::error_code ec;
     vector<string> found;
@@ -968,7 +969,7 @@ inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
         auto name = e.path().filename().string();
         std::error_code ec2;
         if (e.is_directory(ec2)) {
-            if ((!name.empty() && name[0] == '.') ||
+            if ((!name.empty() && name[0] == '.') || name == "comptime-generated" ||
                 filesystem::exists(e.path() / "CMakeCache.txt", ec2))
                 it.disable_recursion_pending();
             continue;

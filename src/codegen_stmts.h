@@ -89,6 +89,11 @@ inline CodeGen::OpenedLoop CodeGen::OpenLoop(Block *bodyb, Node *cond,
     lp.si = (int)cscopes.size() - 1;
     cscopes[lp.si].brklbl = Lbl();
     cscopes[lp.si].cntlbl = Lbl();
+    if (nextredop != RED_NONE) {
+        cscopes[lp.si].redacc = std::exchange(nextredacc, "");
+        cscopes[lp.si].redop = std::exchange(nextredop, RED_NONE);
+        cscopes[lp.si].redtype = std::exchange(nextredtype, nullptr);
+    }
     EnterDst(lp.si, d);
     lp.loopid = MarkLoopBegin();
     return lp;
@@ -113,8 +118,10 @@ inline void CodeGen::GenLoopBody(const function<void()> &condexit, Block *bodyb,
                                  const string &forhead, Node *cond, size_t first,
                                  vector<const VarDef *> binders) {
     auto lp = OpenLoop(bodyb, cond, binders, d);
+    if (!loophint.empty()) L(std::exchange(loophint, ""));
     L(forhead.empty() ? "for (;;) {" : forhead);
     ind++;
+    if (ast.cttick) L("GS_CT_TICK();");   // The compile-time run's budget (Ast::cttick).
     // The condition is the loop's exit, a branch that stays, so only the
     // body's && and || may take the unconditional form.
     if (condexit) condexit();
@@ -151,6 +158,148 @@ inline bool CodeGen::CallsRecursive(Node *n) {
     auto found = false;
     RunChildren(n, [&](Node *ch) { found = found || CallsRecursive(ch); });
     return found;
+}
+
+// Whether no iteration of f can read what another stores, so the C compiler
+// may be told so (GS_IVDEP) instead of proving it, or versioning the loop on
+// the arrays' addresses. Only the straight-line body of a loop with a counter
+// qualifies: no call, no loop, no check that can abort (a kept bounds check,
+// a division by a value that may be zero), and every store goes to a local
+// scalar or to the element at the loop's own counter (or `&x` binder), as a
+// plain array variable names it. An array stored to is read only at that same
+// index, or else is distinct storage from every array read: another local, or
+// parameters whose root classes the call sites keep apart (RootArg: exact,
+// each its own class). Anything not listed here ends the search.
+inline bool CodeGen::IterationsIndependent(ForLoop *f) {
+    auto ctr = f->iterkind == IK_RANGE || f->iterkind == IK_COUNT ? f->vdef : f->idxdef;
+    auto elem = f->byref ? f->vdef : nullptr;
+    // A named array: a local that owns its elements, or a parameter that points at some.
+    auto arrayvar = [&](Node *n) -> VarDef * {
+        auto id = Is<Ident>(n);
+        auto v = id ? id->vdef : nullptr;
+        if (!v || fvptr.count(v)) return nullptr;
+        auto k = v->type->kind;
+        return k == TY_ARRAY || (!v->isglobal && (k == TY_SLICE || k == TY_REF)) ? v : nullptr;
+    };
+    vector<VarDef *> writes;   // Arrays stored to in some iteration.
+    vector<pair<VarDef *, Node *>> reads_at;
+    auto fail = false;
+    // The array variable of a stored-to place `a[i]`, `a[i].f`, or null for a local scalar.
+    function<void(Node *)> store = [&](Node *lv) {
+        while (auto d = Is<Dot>(lv))
+            if (d->IsField()) lv = d->obj; else { fail = true; return; }
+        if (auto ix = Is<Index>(lv)) {
+            auto a = arrayvar(ix->obj);
+            auto at = Is<Ident>(ix->idx);
+            if (!a || !ctr || !at || at->vdef != ctr) { fail = true; return; }
+            writes.push_back(a);
+            return;
+        }
+        auto id = Is<Ident>(lv);
+        auto v = id ? id->vdef : nullptr;
+        if (v && v == elem) { writes.push_back(arrayvar(f->iter)); fail = fail || !writes.back(); return; }
+        // A local value of this function's frame, which no pointer reaches.
+        if (!v || v->isglobal || fvptr.count(v) || v->copybind || !IsFix(v->type) ||
+            v->type->kind == TY_REF || v->type->kind == TY_SLICE || v->type->kind == TY_ARRAY)
+            fail = true;
+    };
+    function<void(Node *)> walk = [&](Node *n) {
+        if (!n || fail) return;
+        switch (n->nkind) {
+            case NK_IntLit: case NK_FltLit: case NK_BoolLit: case NK_Ident: case NK_Block:
+            case NK_IfExpr: case NK_AsCast:
+                break;
+            case NK_Unary:
+                fail = ((Unary *)n)->op == T_BITAND;
+                break;
+            case NK_Binary: {
+                auto b = (Binary *)n;
+                // A division the check of a zero divisor stays in.
+                auto lit = Is<IntLit>(b->right);
+                if ((b->op == T_DIV || b->op == T_MOD) && b->exprtype->kind != TY_FLT &&
+                    !(lit && lit->val != 0 && lit->val != -1))
+                    fail = true;
+                break;
+            }
+            case NK_Dot:
+                fail = !((Dot *)n)->IsField();
+                break;
+            case NK_Index: {
+                auto ix = (Index *)n;
+                auto a = arrayvar(ix->obj);
+                if (!a || !ix->nobc) { fail = true; return; }
+                reads_at.push_back({ a, ix->idx });
+                break;
+            }
+            case NK_VarDecl: {
+                auto vd = (VarDecl *)n;
+                if (vd->byref || vd->isglobal) fail = true;
+                for (auto d : vd->defs)
+                    if (!IsFix(d->type) || d->type->kind == TY_REF || d->type->kind == TY_SLICE ||
+                        d->type->kind == TY_ARRAY)
+                        fail = true;
+                break;
+            }
+            case NK_Assign: {
+                auto a = (Assign *)n;
+                if (a->op == T_DOTASSIGN) { fail = true; return; }
+                store(a->lval);
+                break;
+            }
+            case NK_IncDec:
+                store(((IncDec *)n)->lval);
+                break;
+            default:
+                fail = true;
+                return;
+        }
+        RunChildren(n, walk);
+    };
+    if (!ctr && !elem) return false;
+    if (f->iterkind != IK_RANGE && f->iterkind != IK_COUNT && f->iterkind != IK_ARRAY &&
+        f->iterkind != IK_SLICE)
+        return false;
+    walk(f->body);
+    if (fail || writes.empty()) return false;
+    // Storage that cannot be one another's: two parameters of exact classes, each its
+    // own, or a local owner of elements against anything else.
+    auto spec = curspec;
+    auto param = [&](VarDef *v) {
+        for (size_t i = 0; spec && i < spec->params.size(); i++)
+            if (spec->params[i] == v) return (int)i;
+        return -1;
+    };
+    auto owner = [&](VarDef *v) { return param(v) < 0 && v->type->kind == TY_ARRAY; };
+    // A parameter's storage is a caller's variable, or a global when its class sits at depth 0.
+    auto notglobal = [&](int p) { auto &r = spec->roots[p]; return r.exact && r.cls > 0 && r.depthkey != 0; };
+    auto apart = [&](VarDef *a, VarDef *b) {
+        if (a == b) return false;
+        auto pa = param(a), pb = param(b);
+        if (pa >= 0 && pb >= 0) {
+            auto &ra = spec->roots[pa], &rb = spec->roots[pb];
+            return ra.exact && rb.exact && ra.cls > 0 && rb.cls > 0 && ra.cls != rb.cls;
+        }
+        if (owner(a) && owner(b)) return true;
+        // An owner against a parameter: a local owner is never what a caller passed.
+        auto o = owner(a) ? a : b;
+        auto p = pa >= 0 ? pa : pb;
+        return p >= 0 && owner(o) && (!o->isglobal || notglobal(p));
+    };
+    // Two arrays stored to may not overlap either: a[i] of one could be b[i + 1] of the other.
+    for (auto a : writes)
+        for (auto b : writes)
+            if (a != b && !apart(a, b)) return false;
+    for (auto [r, at] : reads_at) {
+        auto id = Is<Ident>(at);
+        for (auto w : writes) {
+            if (r == w) {
+                if (!ctr || !id || id->vdef != ctr) return false;
+            } else if (!apart(r, w)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Whether the code being emitted is in a loop StraightCode accepts, the
@@ -503,10 +652,72 @@ inline string CodeGen::AtLeastLeft(TypeExpr *ct, const string &hi, const string 
 
 // One copy of a loop's body, from its statement `first` on, in the C loop the
 // caller opened, ending where a continue in it lands.
+inline string CodeGen::ReduceIdentity(ReduceOp op, TypeExpr *t) {
+    auto ct = CT(t);
+    auto st = t->intstorage;
+    switch (op) {
+        case RED_ADD: case RED_OR: case RED_XOR: return cat("(", ct, ")0");
+        case RED_MUL: return cat("(", ct, ")1");
+        case RED_AND: return cat("(", ct, ")~(uint64_t)0");
+        case RED_MIN:
+            switch (st) {
+                case IS_U8:  return "(uint8_t)255";
+                case IS_U16: return "(uint16_t)65535";
+                case IS_U32: return "4294967295U";
+                case IS_U64: return "18446744073709551615ULL";
+                case IS_I8:  return "(int8_t)127";
+                case IS_I16: return "(int16_t)32767";
+                case IS_I32: return "2147483647";
+                default:     return "9223372036854775807LL";
+            }
+        case RED_MAX:
+            switch (st) {
+                case IS_U8: case IS_U16: case IS_U32: case IS_U64: return cat("(", ct, ")0");
+                case IS_I8:  return "(int8_t)(-128)";
+                case IS_I16: return "(int16_t)(-32768)";
+                case IS_I32: return "(-2147483647 - 1)";
+                default:     return "(-9223372036854775807LL - 1)";
+            }
+        default: return "0";
+    }
+}
+
+inline void CodeGen::EmitReduceStep(ReduceOp op, TypeExpr *t, const string &acc,
+                                    const string &val) {
+    auto ct = CT(t);
+    auto bits = IntBits(t->intstorage);
+    auto uct = bits == 8 ? "uint8_t" : bits == 16 ? "uint16_t" : bits == 32 ? "uint32_t" : "uint64_t";
+    switch (op) {
+        case RED_ADD: L(acc, " = (", ct, ")((", uct, ")", acc, " + (", uct, ")(", val, "));"); break;
+        case RED_MUL: L(acc, " = (", ct, ")((", uct, ")", acc, " * (", uct, ")(", val, "));"); break;
+        case RED_AND: L(acc, " = (", ct, ")(", acc, " & (", ct, ")(", val, "));"); break;
+        case RED_OR:  L(acc, " = (", ct, ")(", acc, " | (", ct, ")(", val, "));"); break;
+        case RED_XOR: L(acc, " = (", ct, ")(", acc, " ^ (", ct, ")(", val, "));"); break;
+        case RED_MIN: L("{ ", ct, " _rv = (", ct, ")(", val, "); if (_rv < ", acc, ") ", acc, " = _rv; }"); break;
+        case RED_MAX: L("{ ", ct, " _rv = (", ct, ")(", val, "); if (_rv > ", acc, ") ", acc, " = _rv; }"); break;
+        default: break;
+    }
+}
+
 inline void CodeGen::GenBodyCopy(Block *bodyb, int si, size_t first) {
     termjump = false;
     for (auto i = first; i < bodyb->stmts.size(); i++) GenStmt(bodyb->stmts[i]);
-    if (bodyb->tail) GenStmt(bodyb->tail);
+    if (bodyb->tail) {
+        if (cscopes[si].redop != RED_NONE) {
+            PushSc(SC_STMT);
+            termjump = false;
+            auto v = GenVal(bodyb->tail);
+            if (!termjump)
+                EmitReduceStep(cscopes[si].redop, cscopes[si].redtype, cscopes[si].redacc, v);
+            if (termjump) {
+                cscopes.back().saves.clear();
+                cscopes.back().defers.clear();
+            }
+            PopSc();
+        } else {
+            GenStmt(bodyb->tail);
+        }
+    }
     if (!termjump) EmitRestores(cscopes[si]);
     if (cscopes[si].usedcnt) L(cscopes[si].cntlbl, ":;");
 }
@@ -817,12 +1028,16 @@ inline Dst CodeGen::DeclStackLocal(VarDef *d, bool forlocal) {
             // (`return ... from`), whose exit restores the stack from it.
             auto base = cat(FoTailHdr(t, name), ".base");
             L(base, " = ", Top(stk), ";");
-            SaveBase(forlocal, stk, base);
+            SaveBase(forlocal, stk, ColsWatermark(t, base, stk));
+            SaveColsNote(forlocal, t, name);
         }
         return Dst { DK_STACK, stk, t, name };
     }
     L("gs_rhdr ", name, " = { ", Top(stk), ", 0 };");
-    if (own) SaveBase(forlocal, stk, cat(name, ".base"));
+    if (own) {
+        SaveBase(forlocal, stk, ColsWatermark(t, cat(name, ".base"), stk));
+        SaveColsNote(forlocal, t, name);
+    }
     if (d->reusable) {
         // Companion freelist: free slot indices on their own stack.
         auto flstk = AllocStk(forlocal);

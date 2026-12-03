@@ -178,6 +178,16 @@ struct CodeGen {
     string code;        // Function bodies, size/eq helpers, thunks, main.
     string exportprotos;
     bool usesthreads = false;
+    // The program has a par for: the runtime's thread pool is compiled in, and the
+    // thunks the pool calls its chunks through (EmitParCall) wait for the function
+    // being emitted to end, where they sit between functions.
+    bool usespar = false;
+    string parthunks;
+    int nparthunks = 0;
+    void EmitParCall(Call *c, FnSpec *sp, const vector<string> &args, string &retout,
+                     bool declret);
+    string ReduceIdentity(ReduceOp op, TypeExpr *t);
+    void EmitReduceStep(ReduceOp op, TypeExpr *t, const string &acc, const string &val);
     bool library = false;
     bool sharedlibrary = false;
     // Measurement only, and unsound: emit the whole `return ... from`
@@ -202,7 +212,7 @@ struct CodeGen {
     // ResetLines repeats a #line before any line put in after L wrote it.
     bool linedirs = false;
     Line srcline;                        // The statement being emitted; line 0 = none.
-    map<int, string> linefiles;          // fileidx -> its #line file literal.
+    map<string, string> linefiles;       // file name -> its #line file literal.
     static constexpr const char *LINE_RESET = "#line @@gs_reset";
     // And a debug map beside the C (codegen_debugmap.h): what a debugger
     // cannot learn from the C's own debug information, the Goose names and
@@ -220,20 +230,25 @@ struct CodeGen {
     void MapType(TypeExpr *t);
     string DebugMap();
 
-    string SourcePath(int fileidx) {   // Absolute and normalized, with forward slashes.
-        string f = fileidx >= 0 && fileidx < (int)ast.sources.size()
-                       ? ast.sources[fileidx].first : string("?");
+    string AbsPath(const string &f) {   // Absolute and normalized, with forward slashes.
         std::error_code ec;
         auto abs = filesystem::absolute(filesystem::path(f), ec);
         return ec ? f : abs.lexically_normal().generic_string();
     }
-    string LineFile(int fileidx) {
-        auto it = linefiles.find(fileidx);
+    string SourcePath(int fileidx) {
+        return AbsPath(fileidx >= 0 && fileidx < (int)ast.sources.size() ? ast.sources[fileidx].first
+                                                                          : string("?"));
+    }
+    // The file of a line's #line: a spliced text's `//#line` names another (PlaceOf).
+    string LineFile(const string &file) {
+        auto it = linefiles.find(file);
         if (it != linefiles.end()) return it->second;
-        return linefiles.emplace(fileidx, CStr(SourcePath(fileidx))).first->second;
+        return linefiles.emplace(file, CStr(AbsPath(file))).first->second;
     }
     void LineDir(string &s, Line l) {
-        if (linedirs && l.line > 0) Append(s, "#line ", l.line, " ", LineFile(l.fileidx), "\n");
+        if (!linedirs || l.line <= 0) return;
+        auto [file, line] = PlaceOf(l);
+        Append(s, "#line ", line, " ", LineFile(file), "\n");
     }
     // The assembled C made exact. Inside a function every line of code
     // gets a #line of its own, the one before it repeated where the line
@@ -318,24 +333,31 @@ struct CodeGen {
     // passes it on to the library functions it calls (SpecInfo::located).
     // Library code inlined into the program's is anchored at the call
     // already (Inliner::AtCallSite).
-    map<int, string> filerefs;
+    map<string, string> filerefs;
     map<pair<int, int>, string> locrefs;
 
+    // Where line l is for a person: the file and line a `//#line` in the text a #run
+    // emitted gives it (Ast::PlaceOf), else its own.
+    pair<string, int> PlaceOf(Line l) {
+        if (l.fileidx < 0 || l.fileidx >= (int)ast.sources.size()) return { "?", l.line };
+        auto [f, ln] = ast.PlaceOf(l.fileidx, l.line);
+        return { string(f), ln };
+    }
     string FileRef(Line l) {
-        auto it = filerefs.find(l.fileidx);
+        auto f = PlaceOf(l).first;
+        auto it = filerefs.find(f);
         if (it == filerefs.end()) {
-            auto f = l.fileidx >= 0 && l.fileidx < (int)ast.sources.size()
-                         ? ast.sources[l.fileidx].first : string("?");
+            auto key = f;
             for (auto &c : f) if (c == '\\') c = '/';
             auto name = Unique(cat("gs_file", filerefs.size()));
             Append(data, "static const char ", name, "[] = ", CStr(f), ";\n");
-            it = filerefs.emplace(l.fileidx, name).first;
+            it = filerefs.emplace(key, name).first;
         }
         return it->second;
     }
     bool AtCaller(Line l) { return curinfo && curinfo->located && ast.StdlibFile(l.fileidx); }
     string LocFile(Line l) { return AtCaller(l) ? string("gs_at->file") : FileRef(l); }
-    string LocLine(Line l) { return AtCaller(l) ? string("gs_at->line") : cat(l.line); }
+    string LocLine(Line l) { return AtCaller(l) ? string("gs_at->line") : cat(PlaceOf(l).second); }
     string LocArgs(Line l) { return cat(LocFile(l), ", ", LocLine(l)); }
     // What a call at l hands a callee that takes its caller's location.
     string CallerLoc(Line l) {
@@ -345,7 +367,7 @@ struct CodeGen {
         if (it == locrefs.end()) {
             auto file = FileRef(l);
             auto name = Unique(cat("gs_loc", locrefs.size()));
-            Append(data, "static const gs_loc ", name, " = { ", file, ", ", l.line, " };\n");
+            Append(data, "static const gs_loc ", name, " = { ", file, ", ", PlaceOf(l).second, " };\n");
             it = locrefs.emplace(key, name).first;
         }
         return cat("&", it->second);
@@ -474,6 +496,44 @@ struct CodeGen {
     const Layout &VariantLayout(EnumInst *ei, int vi);
     int64_t FixedSize(TypeExpr *t);
 
+    // Soa structs (codegen_soa.h).
+    struct ColInfo {
+        vector<int> idx;      // Per field: its column, or -1 (a pad, or no bytes).
+        vector<int> fld;      // Per column: its field.
+        vector<int64_t> sz;   // Per column: the element size.
+        string szname;        // The table of those sizes the runtime places by.
+    };
+    map<const StructInst *, ColInfo> colinfos;
+    bool colsnext = false;    // The construction GenColsConstruct began is at hand.
+    const ColInfo &Cols(TypeExpr *row);
+    string ColPtr(const string &base, int k);
+    string ColLv(TypeExpr *row, const string &base, const string &ix, int f);
+    string ColGather(TypeExpr *row, const string &base, const string &ix);
+    void ColScatter(TypeExpr *row, const string &base, const string &ix, const string &val);
+    void EmitColsPlace(TypeExpr *arr, const string &hdr, const string &stk, const string &at,
+                       bool write);
+    string GenColumn(Dot *d);
+    void SaveColsNote(bool forlocal, TypeExpr *t, const string &name);
+    string EmitColsNotes();
+    void ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base, const string &from);
+    string RowValue(Node *n, TypeExpr *row);
+    string ColsWatermark(TypeExpr *t, const string &base, const string &stk);
+    void EmitColsCopy(TypeExpr *arr, const string &hdr, const string &stk, const string &srcbase,
+                      const string &srclen);
+    vector<string> EmitColsOp(Call *c, vector<Node *> &an, Line ln);
+    bool GenColsConstruct(Node *n, const string &stk, TypeExpr *t, const string &lenlv);
+    // A struct with no bytes of its own (spec §3.4): C gives the value one
+    // byte (FixedSize), but as a field it takes none and has no C member.
+    bool ZeroField(TypeExpr *t);
+    // A variant with no bytes of its own: no fields, or only zero-size ones.
+    bool VariantEmpty(EnumInst *ei, int vi);
+    int64_t FieldSize(TypeExpr *t) { return ZeroField(t) ? 0 : FixedSize(t); }
+    // Field i of the C struct at `obj`; a zero-size field has no member, so
+    // reads and stores through it go to its type's shared dummy, which no
+    // value of that type can tell from its own.
+    string FieldC(const string &obj, const vector<Field> &fields,
+                     const vector<TypeExpr *> &ftypes, size_t i);
+
     // ------------------------------------------------------------------
     // Naming: one global identifier space for types, functions, globals, and
     // static data; per-function spaces for locals seeded from it.
@@ -515,6 +575,7 @@ struct CodeGen {
     set<EnumInst *> tagenums;
     unordered_map<EnumInst *, string> tagprefix;
     unordered_set<string> tagbases;   // The prefixes taken.
+    unordered_set<string> zerovars;   // The zero-size field dummies declared (FieldPath).
 
     void EnsureTagEnum(EnumInst *ei);
     string TagConst(EnumInst *ei, int vi);
@@ -672,6 +733,8 @@ struct CodeGen {
     // pool is set) is passed as, each a (C type, member name); none where it
     // is passed whole.
     vector<pair<string, string>> ParamFields(TypeExpr *t, bool pool);
+    bool SliceRestrict(FnSpec *sp, size_t i);
+    unordered_map<SFunction *, vector<FnSpec *>> specsof;   // livespecs by function, for SliceRestrict.
     void PushArg(vector<string> &args, TypeExpr *t, bool pool, const string &v);
     // The entry code reassembling the parameters ParamFields passes as
     // members, which SigParams' declaring form collects for the function's
@@ -741,6 +804,7 @@ struct CodeGen {
         int kind;
         int stkbase;
         vector<pair<string, string>> saves;   // (stack expr, base var) to restore.
+        vector<string> colhdrs;               // Headers of the soa arrays declared here.
         // The `defer` bodies registered in this scope (§6.6), each with how
         // many saves came before it: an exit runs them among the restores,
         // latest first, each before the release of the storage declared
@@ -764,8 +828,14 @@ struct CodeGen {
         // code (StraightCode), whose body's && and || may evaluate a right
         // operand unconditionally.
         bool straight = false;
+        string redacc;
+        ReduceOp redop = RED_NONE;
+        TypeExpr *redtype = nullptr;
     };
     vector<CScope> cscopes;
+    string nextredacc;
+    ReduceOp nextredop = RED_NONE;
+    TypeExpr *nextredtype = nullptr;
 
     // The emitting calls (CT and the other type namers, Gen*, LoadLoc, Top,
     // LocArgs, StrRaw, ...) append to the output or take names and numbers
@@ -1014,6 +1084,10 @@ struct CodeGen {
         const VarDef *aliasof = nullptr;
         Node *aliaspath = nullptr;
         VarDef *rootowner = nullptr; // Direct owner: project to its component's normal Loc.
+        // A row of an array of an soa struct (IsColsArr): column 0's address
+        // and the checked index it is at, both in C variables. s is then the
+        // row gathered from the columns, a value, which only ColScatter stores to.
+        string colbase, colix;
     };
 
     bool PrefVar(const VarDef *vd);
@@ -1141,11 +1215,12 @@ struct CodeGen {
     string GenPure(Node *n);
     string DivX(bool div, IntStorage s, const string &l, const string &r, Line line);
     string ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                  bool nonneg = false, string lx = "", string rx = "");
+                  bool nonneg = false, string lx = "", string rx = "", bool nochk = false);
     string IndexTypeCheck(const string &x, TypeExpr *t, Line ln);
     static string IntStr(int64_t v);
     static string FltStr(double v, bool f32);
     Loc IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc);
+    Loc ColRowLoc(const Loc &lv, TypeExpr *row, const string &base, const string &ix);
     Index *LeadingCheck(Node *arm);
     bool SamePath(Node *a, Node *b);
     bool SameCheck(Index *a, Index *b);
@@ -1157,6 +1232,7 @@ struct CodeGen {
     // temporary that later statements cannot change (IndexLoc).
     bool locnow = false;
     Loc GenLocNow(Node *n);
+    Loc RelSlotNow(Node *n);
     bool QuietValue(Node *n);
     bool StableDest(Node *n);
     string BytesTemp(string &stk);
@@ -1307,6 +1383,8 @@ struct CodeGen {
     bool NeedsResultLocation(TypeExpr *t) { return IsFix(t) && t->kind != TY_REF && HasRelRef(t); }
     bool HasSelfRelRef(TypeExpr *t);
     void NoSelfRelCopy(Node *val);
+    void EmitOwnEmpty(const string &lv, TypeExpr *t);
+    string OwnPlace(Node *n, TypeExpr *t);
     bool HasUninitSlots(TypeExpr *t);
 
     // Byte span of the largest fixed value that can be a relative
@@ -1400,6 +1478,9 @@ struct CodeGen {
                      const string &forhead = "", Node *cond = nullptr, size_t first = 0,
                      vector<const VarDef *> binders = {});
     static bool StraightCode(Node *n);
+    // A line for the next GenLoopBody to put before its `for` (GS_IVDEP).
+    string loophint;
+    bool IterationsIndependent(ForLoop *f);
     bool InStraightLoop();
     static bool CallsRecursive(Node *n);
 
@@ -1567,7 +1648,7 @@ struct CodeGen {
     }
     void EmitFvArg(const VarDef *fv, vector<string> &args);
     static string JoinArgs(const vector<string> &args);
-    void EmitSpecInvoke(FnSpec *sp, const string &callee, vector<string> &args,
+    void EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, vector<string> &args,
                         const vector<Node *> &an, Line ln, string &retout, bool declret);
     vector<string> EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<Dst> *alldst);
     bool NeedsReprefix(const Dst &d, TypeExpr *rt);
@@ -1792,6 +1873,8 @@ struct CodeGen {
         if (!library) EmitMain();
         MergeSpecs();
         if (usesthreads) predefs = "#define GS_NEED_THREADS 1\n";
+        // A par for runs its chunks in turn where there are no threads (TinyCC).
+        else if (usespar) predefs = "#ifndef __TINYC__\n#define GS_NEED_THREADS 1\n#endif\n";
         // The instance block: with workers each thread reaches its own
         // through gs_gl; without them there is only main's.
         Append(data, "typedef struct {\n", gblock.empty() ? "    uint8_t gs_none;\n" : gblock,

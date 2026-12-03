@@ -316,6 +316,48 @@ inline bool CodeGen::HasSelfRelRef(TypeExpr *t) {
 // its destination only as the named result built there (§3.9, §7.3): the
 // checker allows nothing else (TypeCheck::AllowNamedResult), and a copy
 // would keep offsets measured from the local.
+// Leaves the own values the C lvalue lv of type t holds empty
+// (docs/design/ownership.md): a null reference, an empty slice, each of them
+// all zero bits, as their default is (EmitDefaultInto).
+inline void CodeGen::EmitOwnEmpty(const string &lv, TypeExpr *t) {
+    if (t->oq) {
+        L("GS_MEMZERO(&", lv, ", sizeof(", lv, "));");
+        return;
+    }
+    if (t->kind != TY_STRUCT) return;
+    auto si = SI(t);
+    for (size_t i = 0; i < si->st->fields.size(); i++) {
+        auto ft = si->ftypes[i];
+        if (!ft || !HoldsOwnOf(ft, [&](TypeExpr *x) { return FieldRuns(x); })) continue;
+        EmitOwnEmpty(cat(lv, ".", Sanitize(si->st->fields[i].name)), ft);
+    }
+}
+
+// The place take() or replace() exchanges a value of type t at, resolved
+// now, as a C lvalue through a pointer nothing later can move.
+inline string CodeGen::OwnPlace(Node *n, TypeExpr *t) {
+    auto lv = GenLocNow(n);
+    if (lv.t->kind == TY_REF && t->kind != TY_REF) DerefLoc(lv);
+    if (!lv.val || lv.ispref)
+        Fail(n->line, "internal: an own value in storage with no C layout of its own");
+    auto p = T();
+    L(CT(lv.t), " *", p, " = &(", lv.s, ");");
+    return cat("(*", p, ")");
+}
+
+// The relative-reference slot take() or replace() exchanges, resolved now:
+// a loc at the slot's address, held in a local nothing later can move.
+inline CodeGen::Loc CodeGen::RelSlotNow(Node *n) {
+    auto lv = GenLocNow(n);
+    string faddr, off;
+    RelParts(lv, faddr, off);
+    auto p = T();
+    L("uint8_t *", p, " = ", faddr, ";");
+    lv.s = p;
+    lv.val = false;
+    return lv;
+}
+
 inline void CodeGen::NoSelfRelCopy(Node *val) {
     auto id = Is<Ident>(val);
     if (id && id->vdef && id->vdef->type && HasSelfRelRef(id->vdef->type))
@@ -399,6 +441,7 @@ inline void CodeGen::GenConstruct(Node *n, const string &stk, TypeExpr *want, co
         else EmitValStore(stk, target, GenXD(n, target));
         return;
     }
+    if (GenColsConstruct(n, stk, want ? want : n->exprtype, lenlv)) return;
     // An inlined body's named result reaching the destination it was
     // bound to (OpenIbNrvo): the elements are in place, so all that is
     // left is the count or the reserved prefix. Any other use of that
@@ -785,6 +828,13 @@ inline void CodeGen::GenArrayFromLoc(Loc lv, TypeExpr *et, const string &stk, Li
     auto v = ArrayView(lv);
     auto nn = T();
     L("int64_t ", nn, " = ", v.len, ";");
+    if (IsColsArr(et) && !lenlv.empty()) {
+        if (lenlv.size() < 4 || lenlv.compare(lenlv.size() - 4, 4, ".len") != 0)
+            Fail(ln, "internal: an soa array copied through a reference");
+        EmitColsCopy(et, lenlv.substr(0, lenlv.size() - 4), stk, cat("(uint8_t *)(", v.elems, ")"), nn);
+        L(lenlv, " = ", nn, ";");
+        return;
+    }
     EmitArrayCount(stk, et, lenlv, nn, true);
     EmitCopyElems(stk, et->arr->sub, v.elems, nn);
 }
@@ -804,6 +854,10 @@ inline void CodeGen::EmitRzCopy(Loc lv, TypeExpr *et, const string &stk, const s
         L(lenlv, " = ", src, ";");
         auto dh = FoTailHdr(et, lenlv), sh = FoTailHdr(et, src);
         L(dh, ".base = ", Top(stk), ";");
+        if (IsColsArr(FoTailArr(et))) {
+            EmitColsCopy(FoTailArr(et), dh, stk, cat(sh, ".base"), cat(sh, ".len"));
+            return;
+        }
         EmitCopyElems(stk, FoTailArr(et)->arr->sub, cat(sh, ".base"), cat(sh, ".len"));
         return;
     }
@@ -838,11 +892,12 @@ inline void CodeGen::FoBytes(TypeExpr *t, const string &obj, const string &p, bo
             continue;
         }
         auto ft = si->ftypes[i];
-        auto flv = cat(obj, ".", Sanitize(fields[i].name));
+        auto flv = FieldC(obj, fields, si->ftypes, i);
         if (IsResz(ft)) {
             if (IsFrameObj(ft)) FoBytes(ft, flv, at, tobytes);
             return;
         }
+        if (ZeroField(ft)) continue;
         if (tobytes) L("*(", CT(ft), " *)", at, " = ", flv, ";");
         else L(flv, " = *(", CT(ft), " *)", at, ";");
         off += FixedSize(ft);
@@ -1015,6 +1070,10 @@ inline void CodeGen::FixedLitAtStk(Node *n, const string &stk) {
     // `fieldoff` is the field's byte offset within the value, which is
     // what a `self` initializer stores the negation of.
     auto EmitF = [&](Node *init, TypeExpr *ft, int64_t fieldoff = 0) {
+        if (init && ZeroField(ft)) {   // No bytes: only what evaluating it does.
+            L("(void)", GenX(init), ";");
+            return;
+        }
         if (!init) {   // Omitted optional: null.
             Gap(FixedSize(ft));
             return;
@@ -1074,7 +1133,7 @@ inline void CodeGen::FixedLitAtStk(Node *n, const string &stk) {
             Gap(lo.offs[i] - cur);
             cur = lo.offs[i];
             EmitF(sl->InitFor((int)i), ftypes[i], base + lo.offs[i]);
-            cur += FixedSize(ftypes[i]);
+            cur += FieldSize(ftypes[i]);
         }
         Gap(total - cur);
     };
@@ -1173,7 +1232,7 @@ inline void CodeGen::StructLitAt(StructLit *sl, const string &base, bool inroot)
             if (fields[i].ispad) continue;
             auto init = sl->InitFor((int)i);
             auto ft = ftypes[i];
-            auto path = cat(b, ".", Sanitize(fields[i].name));
+            auto path = FieldC(b, fields, ftypes, i);
             if (!init) {   // Omitted optional: null.
                 assert(ft->kind == TY_REF);
                 L("GS_MEMZERO(&", path, ", sizeof(", path, "));");
@@ -1213,7 +1272,7 @@ inline void CodeGen::StructLitAt(StructLit *sl, const string &base, bool inroot)
     auto ei = EIOf(et);
     auto vi = ei->en->VariantIndex(sl->variant);
     L(base, ".tag = ", TagConst(ei, vi), ";");
-    if (!EmptyLayout(ei->en->variants[vi].fields))
+    if (!VariantEmpty(ei, vi))
         fieldset(cat(base, ".u.v_", Sanitize(ei->en->variants[vi].name)),
                  ei->en->variants[vi].fields, ei->vftypes[vi], VariantLayout(ei, vi),
                  TagSize(ei->en));
@@ -1339,7 +1398,7 @@ inline void CodeGen::GenFrameObjLit(StructLit *sl, StructInst *si, const string 
         if (fields[i].ispad) continue;
         auto init = sl->InitFor((int)i);
         auto ft = si->ftypes[i];
-        auto flv = cat(obj, ".", Sanitize(fields[i].name));
+        auto flv = FieldC(obj, fields, si->ftypes, i);
         if (IsResz(ft)) {
             assert(init);
             if (IsFrameObj(ft)) {

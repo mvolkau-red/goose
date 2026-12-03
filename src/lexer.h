@@ -29,8 +29,8 @@ namespace goose {
     F(T_SHL,      "<<")  F(T_SHR,      ">>") F(T_SHLEQ, "<<=") F(T_SHREQ, ">>=") \
     F(T_NOT,      "!")   F(T_BITNOT,   "~") \
     F(T_BITAND,   "&")   F(T_BITOR,    "|")  F(T_XOR,   "^") \
-    F(T_ANDAND,   "&&")  F(T_OROR,     "||") \
-    F(T_ARROW,    "->")  F(T_FATARROW, "=>")
+    F(T_ANDAND,   "&&")  F(T_OROR,     "||")  F(T_QQ, "??") \
+    F(T_ARROW,    "->")  F(T_FATARROW, "=>") F(T_HASH, "#")
 
 #define TOKENS_KEYWORDS \
     F(T_IMPORT,   "import")    F(T_NAMESPACE, "namespace") \
@@ -280,7 +280,10 @@ struct Lexer {
             case ':':
                 if (*p == ':') { p++; Set(T_COLONCOLON); } else Set(T_COLON);
                 return;
-            case '?': Set(T_QUESTION); return;
+            case '?':
+                if (*p == '?') { p++; Set(T_QQ); } else Set(T_QUESTION);
+                return;
+            case '#': Set(T_HASH);     return;
             case '~': Set(T_BITNOT);   return;
 
             case '.':

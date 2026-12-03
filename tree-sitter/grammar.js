@@ -19,6 +19,7 @@
 // that reads `if x {` as a struct literal fails at the missing body.
 
 const PREC = {
+  COALESCE: 0,
   OR: 1,
   AND: 2,
   EQUALITY: 3,
@@ -62,6 +63,7 @@ function commaSep1(rule) {
 // expression grammar's operands, or a `const if` condition's.
 function binaryExpressions(operand) {
   const table = [
+    ['??', PREC.COALESCE],
     ['||', PREC.OR],
     ['&&', PREC.AND],
     ['==', PREC.EQUALITY],
@@ -129,12 +131,14 @@ module.exports = grammar({
       $.namespace_declaration,
       $.namespace_alias,
       $.import_declaration,
+      $.import_file_declaration,
       $.struct_declaration,
       $.enum_declaration,
       $.type_alias_declaration,
       $.function_declaration,
       $.extern_block,
       $.variable_declaration,
+      $.insert_declaration,
     ),
 
     namespace_declaration: $ => seq('namespace', field('name', $.identifier), ';'),
@@ -143,8 +147,9 @@ module.exports = grammar({
     namespace_alias: $ => seq('namespace', field('name', $.identifier), '=', field('target', $.identifier), ';'),
 
     // `import a.b;`, `import .a.b;` (relative), `import name from "source";`.
+    // `#import a.b;` is for the programs of `#run`s alone.
     import_declaration: $ => seq(
-      'import',
+      choice('import', seq('#', 'import')),
       optional('.'),
       field('path', $.import_path),
       optional(seq('from', field('source', $.string_literal))),
@@ -152,6 +157,13 @@ module.exports = grammar({
     ),
 
     import_path: $ => sep1($.identifier, '.'),
+
+    // `#import_file "path" as name;`: a file the programs of `#run`s may read, part of their cache key.
+    import_file_declaration: $ => seq('#', 'import_file', field('path', $.string_literal), 'as', field('name', $.identifier), ';'),
+
+    // `#insert #run f(args);` at file scope: the program f runs at compile
+    // time, and the text it emits is declarations of this file.
+    insert_declaration: $ => seq('#', 'insert', '#', 'run', field('call', $._expression), ';'),
 
     // `name`, `ns::name`, or `::name`.
     scoped_identifier: $ => seq(
@@ -164,9 +176,9 @@ module.exports = grammar({
 
     // --- Declarations ---
 
-    // `root` is a keyword only before `struct`, at the top level.
+    // `root` and `soa` are keywords only before `struct`, at the top level.
     struct_declaration: $ => seq(
-      optional('root'),
+      optional(choice('root', 'soa')),
       'struct',
       field('name', $._qualified_name),
       optional(field('type_parameters', $.type_parameters)),
@@ -180,6 +192,7 @@ module.exports = grammar({
     ),
 
     field_declaration: $ => seq(
+      optional('sealed'),
       optional(choice('let', 'const')),
       field('name', $.identifier),
       ':',
@@ -225,8 +238,15 @@ module.exports = grammar({
       optional(field('type_parameters', $.type_parameters)),
       field('parameters', $.parameters),
       optional(seq('->', field('result', sep1($._type, ',')))),
+      repeat($.contract_clause),
       // An extern's C symbol goes where its body would.
       choice(field('body', $.block), seq(optional($._symbol), ';')),
+    ),
+
+    // `requires` and `ensures` are keywords only after a signature.
+    contract_clause: $ => seq(
+      field('kind', choice('requires', 'ensures')),
+      field('condition', $._expression),
     ),
 
     // `extern "lib" { ... }`: functions bound from a shared library, each
@@ -255,6 +275,8 @@ module.exports = grammar({
     // `export` takes the C symbol's name, as `extern` did before the
     // symbol moved after the signature (still accepted, deprecated).
     function_modifier: $ => choice(
+      'trusted',
+      'pure',
       'checkfree',
       'simd',
       'inline',
@@ -277,7 +299,9 @@ module.exports = grammar({
     variable_declaration: $ => seq(
       optional(seq('reusable', optional(seq('[', ']')))),
       choice('let', 'var', 'const'),
-      sep1(field('name', $._qualified_name), ','),
+      // `assert` is a keyword after `const` (const_assert_statement), and
+      // still a name a declaration there can give.
+      sep1(field('name', choice($._qualified_name, alias('assert', $.identifier))), ','),
       optional(seq(':', field('type', $._type))),
       optional(seq(choice('=', '.='), sep1(field('value', $._expression), ','))),
       ';',
@@ -292,10 +316,14 @@ module.exports = grammar({
     _type_no_index: $ => choice(
       $._postfix_type,
       $.const_type,
+      $.own_type,
     ),
 
     // `const` qualifies the first reference or slice built on the base type.
     const_type: $ => seq('const', $._postfix_type),
+
+    // `own` qualifies the same one, and comes before `const`.
+    own_type: $ => seq('own', choice($._postfix_type, $.const_type)),
 
     _postfix_type: $ => choice(
       $.primitive_type,
@@ -405,6 +433,7 @@ module.exports = grammar({
       $.function_declaration,
       $.const_for_statement,
       $.const_if_statement,
+      $.const_assert_statement,
       $.guard_statement,
       $.defer_statement,
       $.assignment_statement,
@@ -486,9 +515,20 @@ module.exports = grammar({
 
     _const_if_head: $ => seq('const', 'if', field('condition', $._const_condition)),
 
+    // A condition that holds in every specialization, or the compile fails
+    // with the message: `const assert c, "message";`.
+    const_assert_statement: $ => seq(
+      'const',
+      'assert',
+      field('condition', $._const_condition),
+      ',',
+      field('message', $.string_literal),
+      ';',
+    ),
+
     // A condition is the expression grammar with the queries as primaries.
-    // A query is parsed here only, so `has_default` and `same` are
-    // identifiers elsewhere. A parenthesized condition without a query
+    // A query is parsed here only, so `has_default`, `same` and `holds_own`
+    // are identifiers elsewhere. A parenthesized condition without a query
     // parses as an ordinary parenthesized expression too; the dynamic
     // precedence keeps the condition's reading.
     _const_condition: $ => choice(
@@ -508,9 +548,10 @@ module.exports = grammar({
 
     _const_parenthesized_expression: $ => seq('(', $._const_condition, ')'),
 
-    // `has_default<A>` of a fields<T> accessor binding, `same<T1, T2>` of two types.
+    // `has_default<A>` of a fields<T> accessor binding, `same<T1, T2>` of two
+    // types, `holds_own<T>` of one.
     const_query: $ => seq(
-      field('name', alias(choice('has_default', 'same'), $.identifier)),
+      field('name', alias(choice('has_default', 'same', 'holds_own'), $.identifier)),
       '<',
       commaSep1($._type),
       '>',
@@ -544,6 +585,7 @@ module.exports = grammar({
     _value_expression: $ => choice(
       $.binary_expression,
       $.unary_expression,
+      $.run_expression,
       $._postfix_expression,
     ),
 
@@ -555,6 +597,7 @@ module.exports = grammar({
       $.slice_expression,
       $.field_expression,
       $.cast_expression,
+      $.try_expression,
     ),
 
     _primary_expression: $ => choice(
@@ -573,7 +616,7 @@ module.exports = grammar({
       $.variant_constant,
     ),
 
-    _expression_name: $ => choice($.identifier, $.scoped_identifier),
+    _expression_name: $ => choice($.identifier, alias('from', $.identifier), $.scoped_identifier),
 
     binary_expression: $ => binaryExpressions($._value_expression),
 
@@ -582,12 +625,28 @@ module.exports = grammar({
       field('operand', $._value_expression),
     )),
 
+    // `#run f(args)`: the value f gives at compile time, as static data;
+    // `#insert #run f(args)`: the expression f emits. The operand is the
+    // call with what follows it (`.`, `[]`, `as`).
+    run_expression: $ => prec(PREC.UNARY, seq(
+      optional(seq('#', 'insert')),
+      '#',
+      'run',
+      field('call', $._postfix_expression),
+    )),
+
     // `as!` converts unchecked.
     cast_expression: $ => prec(PREC.POSTFIX, seq(
       field('value', $._postfix_expression),
       'as',
       optional('!'),
       field('type', $._type),
+    )),
+
+    // `e?`: early return on a fallible call's trailing false bool.
+    try_expression: $ => prec(PREC.POSTFIX, seq(
+      field('value', $._postfix_expression),
+      '?',
     )),
 
     call_expression: $ => prec(PREC.POSTFIX, seq(
@@ -696,7 +755,7 @@ module.exports = grammar({
       $.const_if_initializer,
     ),
 
-    field_initializer: $ => seq(field('name', $.identifier), ':', field('value', $._expression)),
+    field_initializer: $ => seq(field('name', choice($.identifier, alias('from', $.identifier))), ':', field('value', $._expression)),
 
     const_for_initializer: $ => seq($._const_for_head, field('body', $.initializer_list)),
 
@@ -781,13 +840,20 @@ module.exports = grammar({
     while_expression: $ => seq(
       'while',
       field('condition', $._expression),
+      repeat($.invariant_clause),
       field('body', $.block),
     ),
 
-    loop_expression: $ => seq('loop', field('body', $.block)),
+    loop_expression: $ => seq('loop', repeat($.invariant_clause), field('body', $.block)),
 
+    // Checked at the start of every iteration; a keyword only there.
+    invariant_clause: $ => seq('invariant', field('condition', $._expression)),
+
+    // `simd for`: iterations independent of each other; `par for`: the same,
+    // run on the thread pool. `par` is a name elsewhere, so the two words are
+    // one token (nothing but white space between them).
     for_expression: $ => seq(
-      'for',
+      choice('for', seq('simd', 'for'), alias(token(seq('par', /\s+/, 'for')), 'par for')),
       optional('&'),
       field('name', $.identifier),
       optional(seq(':', field('type', $._type_no_index))),
@@ -798,6 +864,7 @@ module.exports = grammar({
       )),
       'in',
       field('iterable', choice($._expression, $.range_expression)),
+      repeat($.invariant_clause),
       field('body', $.block),
     ),
 

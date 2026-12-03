@@ -5,6 +5,7 @@
 namespace json;
 
 import std;
+import derive;
 
 // --- writing --------------------------------------------------------------------
 
@@ -145,7 +146,7 @@ inline fn ryu_digits(x: f64, out: u8[:]) -> i64, i64 {
     let m = frac | 0x10000000000000;
     let even = (m & 1) == 0;
     let p = float_text::POW5[k];
-    let nh, nl = float_text::mul_wide(m, p);
+    let nh, nl = mul_wide(m, p);
     // 4x, and the upper and lower bounds.
     let xh = (nh << 2) | (nl >> 62);
     let xl = nl << 2;
@@ -885,3 +886,125 @@ fn skip_value(r: Reader&) {
         }
     }
 }
+
+// --- derived reading and writing --------------------------------------------------
+//
+// `read<T>` and `write<T>` map JSON onto the caller's types with no code of
+// their own to write: the walks over `fields<T>` and `variants<E>` are
+// derive.goose's, shared with every other notation. JSON is two types, `Json`
+// for reading and `Out` for writing, and the primitives and the few things the
+// walks ask of a format (derive.goose lists them) are overloads on them.
+// These names are global (`fn ::`), like std's `hash`: the overloads a program
+// declares for its own types sit in the same set as the primitives, and a
+// derived function finds them there. A struct or an enum opts in with a line for
+// each direction, since two derived overloads that are generic over any type
+// would be ambiguous:
+//
+//     fn ::read_value<F>(f: F&, v: S&) { derive::read_struct(f, v); }
+//     fn ::write_value<F>(f: F&, v: S&) { derive::write_struct(f, v); }
+//
+// (`read_enum` and `write_enum` for an enum.) A struct is an object, in any key
+// order: a member that is not a field is skipped, and a field the text does not
+// mention keeps the value it had. An enum's variant with fields is
+// `{"name": {fields}}`, and one without is `"name"`. Growable arrays are JSON
+// arrays; a `u8[>..]` is a string (a final field, since a growable is) and any
+// byte slice is one when written; every integer type is a number that fits it.
+
+struct Json { r: Reader }
+struct Out { out: u8[>..]& }
+
+// Reads a T from the text into v, which keeps the value it had where the text
+// leaves a field out; true if the text was one JSON value of that shape, else
+// false and the message, which names the byte.
+fn read<T>(text: const u8[:], v: T&) -> bool, u8[>..] {
+    var f = Json { r: reader(text) };
+    read_value(f, v);
+    if !finish(f.r) { return false, message(f.r); }
+    return true, [];
+}
+
+// Appends v to out as JSON.
+fn write<T>(out: u8[>..]&, v: T&) {
+    var f = Out { out };
+    write_value(f, v);
+}
+
+fn read_ranged(f: Json&, lo: i64, hi: i64) -> i64 {
+    let x = read_int(f.r);
+    if x < lo || x > hi { fail(f.r, "integer out of range"); return 0; }
+    return x;
+}
+
+fn ::read_value(f: json::Json&, v: i8&) { v = json::read_ranged(f, -128, 127) as! i8; }
+fn ::read_value(f: json::Json&, v: i16&) { v = json::read_ranged(f, -32768, 32767) as! i16; }
+fn ::read_value(f: json::Json&, v: i32&) { v = json::read_ranged(f, -2147483648, 2147483647) as! i32; }
+fn ::read_value(f: json::Json&, v: i64&) { v = f.r.read_int(); }
+fn ::read_value(f: json::Json&, v: u8&) { v = json::read_ranged(f, 0, 255) as! u8; }
+fn ::read_value(f: json::Json&, v: u16&) { v = json::read_ranged(f, 0, 65535) as! u16; }
+fn ::read_value(f: json::Json&, v: u32&) { v = json::read_ranged(f, 0, 4294967295) as! u32; }
+// shortcut: a u64 above the i64 range does not read, since read_int is an i64; upgrade with a u64 scanner.
+fn ::read_value(f: json::Json&, v: u64&) { v = json::read_ranged(f, 0, 9223372036854775807) as! u64; }
+fn ::read_value(f: json::Json&, v: f32&) { v = f.r.read_number() as f32; }
+fn ::read_value(f: json::Json&, v: f64&) { v = f.r.read_number(); }
+fn ::read_value(f: json::Json&, v: bool&) { v = f.r.read_bool(); }
+
+fn ::read_value(f: json::Json&, v: u8[>..]&) {
+    v.clear();
+    let s = f.r.read_string(v);   // a string with escapes is decoded onto v itself
+    if v.len == 0 { v.append(s); }
+}
+
+fn ::visit_members<K>(f: json::Json&) { json::each_member(f.r) { key => K(key); }; }
+fn ::visit_elements<K>(f: json::Json&) { json::each_element(f.r) { K(); }; }
+fn ::unknown_member(f: json::Json&, key: const u8[:]) { json::skip(f.r); }
+fn ::enter_member(f: json::Json&, name: u8[:]) {}
+fn ::enter_element(f: json::Json&, i: i64) {}
+fn ::leave(f: json::Json&) {}
+fn ::read_error(f: json::Json&, what: const u8[:]) { json::fail(f.r, what); }
+fn ::spell<E>(f: json::Json&, e: E&, name: u8[:]) -> u8[:] { name }
+
+fn ::begin_variant(f: json::Json&, scratch: u8[>..]&) -> const u8[:], bool {
+    let unit = json::peek(f.r) == '"';
+    if !unit {
+        if json::peek(f.r) != '{' { json::fail(f.r, "expected a variant"); return "", false; }
+        f.r.pos++;
+    }
+    let name = json::read_string(f.r, scratch);
+    if !unit {
+        if json::peek(f.r) != ':' { json::fail(f.r, "expected ':'"); return "", false; }
+        f.r.pos++;
+    }
+    return name, unit;
+}
+
+fn ::end_variant(f: json::Json&, unit: bool) {
+    if json::peek(f.r) == '}' { f.r.pos++; } else { json::fail(f.r, "expected '}'"); }
+}
+
+fn ::write_value(f: json::Out&, v: i8) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: i16) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: i32) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: i64) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: u8) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: u16) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: u32) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: u64) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: f32) { json::format_number(f.out, v); }
+fn ::write_value(f: json::Out&, v: f64) { json::format_number(f.out, v); }
+fn ::write_value(f: json::Out&, v: bool) { json::format_bool(f.out, v); }
+fn ::write_value(f: json::Out&, v: u8[>..]&) { json::format_string(f.out, v); }
+fn ::write_value(f: json::Out&, v: u8[:]) { json::format_string(f.out, v); }
+
+fn ::spell<E>(f: json::Out&, e: E&, name: u8[:]) -> u8[:] { name }
+fn ::begin_object(f: json::Out&) { f.out.push('{'); }
+fn ::begin_member(f: json::Out&, name: u8[:], first: bool) {
+    if !first { f.out.push(','); }
+    json::format_key(f.out, name);
+}
+fn ::end_object(f: json::Out&) { f.out.push('}'); }
+fn ::begin_array(f: json::Out&) { f.out.push('['); }
+fn ::begin_element(f: json::Out&, first: bool) { if !first { f.out.push(','); } }
+fn ::end_array(f: json::Out&) { f.out.push(']'); }
+fn ::write_unit(f: json::Out&, tag: u8[:]) { json::format_string(f.out, tag); }
+fn ::begin_tagged(f: json::Out&, tag: u8[:]) { f.out.push('{'); json::format_key(f.out, tag); }
+fn ::end_tagged(f: json::Out&) { f.out.push('}'); }

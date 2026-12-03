@@ -1,13 +1,23 @@
 // A flat pool snapshot includes the initialized items and allocator metadata.
 // The worker reconstructs its own root owners from ordinary copied arguments.
+// The allocator metadata is sealed: only a trusted fn puts a copied one back.
 import slot_pool;
 import slice_pool;
+
+trusted fn restore(p: slot_pool<i64>&, free_slots: i64[>..<]&) { p.free_slots = copy(free_slots); }
+trusted fn restore(p: slice_pool<i64>&, nodes: slice_pool_detail::node[>..]&,
+                   tree: slice_pool_detail::tree) {
+    p.nodes = copy(nodes);
+    p.tree = tree;
+}
 
 thread_fn worker(var items: i64[>..], var free_slots: i64[>..<],
                  var runs: i64[>..], var nodes: slice_pool_detail::node[>..],
                  tree: slice_pool_detail::tree) {
-    var slots = slot_pool<i64> { items: copy(items), free_slots: copy(free_slots) };
-    var slices = slice_pool<i64> { items: copy(runs), nodes: copy(nodes), tree: tree };
+    var slots = slot_pool<i64> { items: copy(items) };
+    restore(slots, free_slots);
+    var slices = slice_pool<i64> { items: copy(runs) };
+    restore(slices, nodes, tree);
     assert(slots.alloc_index(20) == 0);
     let run = slices.alloc_slice(2);
     assert(slices.items.range_index(run) == 1);

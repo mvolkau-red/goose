@@ -300,3 +300,188 @@ thread_fn worker(n: const u8[:]?) { }
             (slice_type
               (primitive_type))))))
     (block)))
+
+========================================
+Contract clauses
+========================================
+
+fn clamp(x: i64, lo: i64, hi: i64) -> i64
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    x
+}
+fn add(n: i64)
+    requires n >= 0
+{
+}
+fn main() {
+    let requires = 1;
+    var ensures = requires + 1;
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (primitive_type))
+      (parameter
+        (identifier)
+        (primitive_type))
+      (parameter
+        (identifier)
+        (primitive_type)))
+    (primitive_type)
+    (contract_clause
+      (binary_expression
+        (identifier)
+        (identifier)))
+    (contract_clause
+      (binary_expression
+        (binary_expression
+          (identifier)
+          (identifier))
+        (binary_expression
+          (identifier)
+          (identifier))))
+    (block
+      (identifier)))
+  (function_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (primitive_type)))
+    (contract_clause
+      (binary_expression
+        (identifier)
+        (int_literal)))
+    (block))
+  (function_declaration
+    (identifier)
+    (parameters)
+    (block
+      (variable_declaration
+        (identifier)
+        (int_literal))
+      (variable_declaration
+        (identifier)
+        (binary_expression
+          (identifier)
+          (int_literal))))))
+
+========================================
+Compile-time programs at file scope
+========================================
+
+import std;
+#import .lib.gen_imp;
+#insert #run make_field_counts();
+let SQUARES = #run squares(10);
+let TABLE: const u32[:] = #run squares(3);
+
+---
+
+(source_file
+  (import_declaration
+    (import_path
+      (identifier)))
+  (import_declaration
+    (import_path
+      (identifier)
+      (identifier)))
+  (insert_declaration
+    (call_expression
+      (identifier)
+      (argument_list)))
+  (variable_declaration
+    (identifier)
+    (run_expression
+      (call_expression
+        (identifier)
+        (argument_list
+          (int_literal)))))
+  (variable_declaration
+    (identifier)
+    (const_type
+      (slice_type
+        (primitive_type)))
+    (run_expression
+      (call_expression
+        (identifier)
+        (argument_list
+          (int_literal))))))
+
+========================================
+Sealed field
+========================================
+
+struct Res { sealed n: i64, let m: i64 }
+
+---
+
+(source_file
+  (struct_declaration
+    (identifier)
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (primitive_type))
+      (field_declaration
+        (identifier)
+        (primitive_type)))))
+
+========================================
+Soa struct
+========================================
+
+soa struct Row { sealed tag: u32, key: u64, val: f64 }
+root struct Node { n: i64 }
+fn soa() { let soa = 1; }
+
+---
+
+(source_file
+  (struct_declaration
+    (identifier)
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (primitive_type))
+      (field_declaration
+        (identifier)
+        (primitive_type))
+      (field_declaration
+        (identifier)
+        (primitive_type))))
+  (struct_declaration
+    (identifier)
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (primitive_type))))
+  (function_declaration
+    (identifier)
+    (parameters)
+    (block
+      (variable_declaration
+        (identifier)
+        (int_literal)))))
+
+================================================================================
+Import file for #run programs
+================================================================================
+
+#import_file "lib/primes.txt" as primes;
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (import_file_declaration
+    (string_literal
+      (string_content))
+    (identifier)))

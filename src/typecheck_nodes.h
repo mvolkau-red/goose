@@ -85,8 +85,10 @@ inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
     if (!expansionerror.empty()) tc.Error(this, string(expansionerror));
     if (auto vd = tc.LookupVar(name, ns, this)) {
         vdef = vd;
+        ownmove = false;
         if (tc.deferbodies) tc.NoteDeferMention(vd);
         tc.RequireAssigned(vd, this);
+        if (vd->owned) tc.UseOwn(vd, this);
         Val v;
         auto t = vd->narrowed ? vd->narrowed : vd->type;
         v.type = tc.LoadType(t);
@@ -258,6 +260,17 @@ inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
         setlitelems();
         return v;
     }
+    if (elems.empty() && !fillval && expected && expected->kind == TY_SLICE && expected->oq) {
+        // [] at an own slice is the empty run, which owns nothing and
+        // views nothing (docs/design/ownership.md 4.6): what a take()
+        // leaves behind. It points nowhere, so a variable it initializes
+        // takes its first binding from the run it is given later, at
+        // whatever depth that one's pool is.
+        v.type = expected;
+        v.SetUnknown();
+        v.writable = true;
+        return v;
+    }
     if (elems.empty() && !elem) {
         // [] adapts to any array type; callers re-check with an expected type
         // or report the missing context.
@@ -332,6 +345,19 @@ inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     }
     if (t->kind == TY_STRUCT) {
         auto st = t->struc->st;
+        if (!tc.MayWriteFields(st, this)) {
+            auto pos = 0;
+            for (auto &fi : inits) {
+                while (fi.name.empty() && pos < (int)st->fields.size() && st->fields[pos].ispad) pos++;
+                for (auto i = 0; i < (int)st->fields.size(); i++)
+                    if (st->fields[i].sealed && (fi.name.empty() ? i == pos : st->fields[i].name == fi.name))
+                        tc.Error(fi.val, cat("field ", st->fields[i].name, " of ", st->name,
+                                             " is sealed: it is given a value only by the functions "
+                                             "declared with it (in its file) and by trusted fn; "
+                                             "sealed at ", tc.Where(st->fields[i].line)));
+                pos++;
+            }
+        }
         if (t->struc->args.empty() && !st->generics.empty()) {
             // Infer the struct's generics from the field initializers as
             // written, in the order written: the first to bind a parameter
@@ -494,6 +520,17 @@ inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
         if (t->kind == TY_ARRAY || t->kind == TY_SLICE)
             tc.Error(this, cat(".", name, " is not available on ", tc.TypeStr(t)));
     }
+    if (IsColsArr(t)) {
+        auto w = ov.writable && !t->cq;
+        if (auto st = tc.ColumnSlice(this, t, w)) {
+            Val v;
+            v.type = st;
+            v.SetProv(ov);
+            v.writable = w;
+            v.reusable = false;
+            return v;
+        }
+    }
     TypeCheck::LVal lv;
     lv.type = t;
     lv.SetProv(ov);
@@ -517,8 +554,12 @@ inline Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
     tc.SliceProvenance(lv, obj);
     TypeExpr *elem;
     if (lv.type->kind == TY_SLICE) elem = lv.type->sub;
-    else if (lv.type->kind == TY_ARRAY) elem = lv.type->arr->sub;
-    else tc.Error(this, cat("cannot slice a value of type ", tc.TypeStr(lv.type)));
+    else if (lv.type->kind == TY_ARRAY) {
+        if (IsColsArr(lv.type))
+            tc.Error(this, cat("cannot slice ", tc.TypeStr(lv.type), ": its rows are scattered over "
+                               "its columns; slice a column (", tc.ExprStr(obj), ".name[a..b])"));
+        elem = lv.type->arr->sub;
+    } else tc.Error(this, cat("cannot slice a value of type ", tc.TypeStr(lv.type)));
     if (lv.intemp) tc.NoRelRefTempRead(obj, lv.type, elem);
     if (lo) tc.CheckIntAny(lo);
     if (hi) tc.CheckIntAny(hi);
@@ -552,8 +593,8 @@ inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
         totype = ov.type = tc.Subst(type);
         return ov;
     }
-    if (!IsIntT(st) && st->kind != TY_FLT)
-        tc.Error(this, cat("as requires a numeric source, got ", tc.TypeStr(st)));
+    if (!IsIntT(st) && st->kind != TY_FLT && st->kind != TY_BOOL)
+        tc.Error(this, cat("as requires a numeric or bool source, got ", tc.TypeStr(st)));
     auto tt = tc.Subst(type);
     if (IsOpaque(tt)) {
         totype = ov.type = tt;
@@ -563,6 +604,9 @@ inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
         tc.Error(this, "cannot cast to varint (varints are written at construction only)");
     if (tt->kind != TY_INT && tt->kind != TY_FLT)
         tc.Error(this, cat("as can only convert between numeric types, not to ", tc.TypeStr(tt)));
+    // A bool is 0 or 1: it converts to an integer (the mask idiom), never to a float.
+    if (st->kind == TY_BOOL && tt->kind != TY_INT)
+        tc.Error(this, cat("a bool converts only to an integer, not to ", tc.TypeStr(tt)));
     Val v;
     totype = v.type = tt;
     // Into an index or bound type the conversion is a bounds check, made in
@@ -594,9 +638,14 @@ inline Val ConstIf::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const if is only valid in statement, constructor initializer or match arm lists");
 }
 
+inline Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {
+    tc.Error(this, "const assert is only valid as a statement");
+}
+
 inline Val ConstQuery::Check(TypeCheck &tc, TypeExpr *) {
-    tc.Error(this, cat(query == Q_SAME ? "same" : "has_default",
-                       " is only valid in a const if condition"));
+    tc.Error(this, cat(query == Q_SAME ? "same" : query == Q_HOLDS_OWN ? "holds_own"
+                                                                       : "has_default",
+                       " is only valid in a const if or const assert condition"));
 }
 
 inline Val Block::Check(TypeCheck &tc, TypeExpr *expected) {
@@ -631,9 +680,8 @@ inline Val LoopExpr::Check(TypeCheck &tc, TypeExpr *expected) {
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckLoop(this, e, true); }));
 }
 
-inline Val ForLoop::Check(TypeCheck &tc, TypeExpr *) {
-    tc.CheckFor(this);
-    return tc.VoidVal();
+inline Val ForLoop::Check(TypeCheck &tc, TypeExpr *expected) {
+    return tc.CheckFor(this, expected);
 }
 
 inline Val Return::Check(TypeCheck &tc, TypeExpr *) {

@@ -1,0 +1,1664 @@
+#pragma once
+
+// Contracts, Z3 tier (docs/design/contracts_smt_comptime.md §1.2, step C2a).
+//
+// The parser lowers every `requires` / `ensures` clause to a check, an IfExpr tagged
+// `contract` (1 requires, 2 ensures): `if Q {} else { abort(...) }`. After the optimizer and
+// BCE, this pass walks each live specialization's body symbolically and asks Z3 whether the
+// path condition at a check implies its clause. A proven check's condition becomes `true`,
+// which the C compiler drops; every other check stays, so an unproven clause is still
+// checked at run time.
+//
+// The model is deliberately small and always sound:
+//  - integers are bitvectors of their storage width (Goose arithmetic wraps; a signed
+//    overflow that aborts in a debug build aborts before any later check, so proving under
+//    wraparound is sound for both builds), bools are bools;
+//  - `.len` of a variable is an unknown in 0..2^48 (BCE's axiom), forgotten at any call;
+//  - whatever is not modeled (fields, elements, floats, calls' results) is a fresh unknown;
+//  - an `if` forks and merges; a loop's body runs once on a state where everything it
+//    writes is unknown, and that is forgotten again after it; a call that is not inlined and
+//    whose callee has clauses is modular (below), any other call forgets globals;
+//  - a check is assumed to hold after it (the program aborts otherwise).
+// Modular calls (docs/design/research_contracts_roadmap.md, R2): at a call that stayed a call,
+// the callee's `requires` is judged in the caller (counted, and when every call of the callee
+// proves it the callee's own check is dropped), its `ensures` is assumed with `result` bound
+// to the call's value, and only what the callee may write (BCE's effect summaries) is
+// forgotten. The clauses are read as formulas before the optimizer runs (Snapshot), when each
+// is still the clause as written. Assuming `ensures` at a recursive call is sound for partial
+// correctness, which is all that dropping a check needs: a run that never returns reaches no
+// later check.
+// Z3 runs with a resource limit (rlimit), not a timeout: the same input gives the same
+// answer on every machine, and an exhausted limit is "unknown", which keeps the check.
+
+#ifdef GOOSE_Z3
+#include <z3.h>
+
+namespace goose {
+
+struct ContractProver {
+    Ast &ast;
+    Z3_context c;
+    unsigned rlimit;
+    bool report;
+    FILE *out;
+    int total = 0, proven = 0, refuted = 0, unknown = 0, vacuous = 0;
+    BCE *bce = nullptr;   // effect summaries and call-site counts, set before Run
+    int sitetotal = 0, siteproven = 0;   // requires judged at calls that are not inlined
+    // Per clause line: copies proved for any values, copies proved unreachable, copies proved
+    // where reachable. One unreachable copy is a branch folding made dead, not a weak clause.
+    map<pair<int, int>, array<int, 3>> vacuity;
+    // Per clause line (file, line): (copies proved, copies kept), for --contracts-test.
+    map<pair<int, int>, pair<int, int>> lineout;
+
+    // The symbolic state of the path being walked.
+    struct State {
+        map<VarDef *, Z3_ast> vals;   // known values of scalar variables
+        map<VarDef *, Z3_ast> lens;   // known lengths of array variables
+        map<VarDef *, VarDef *> alias; // `let r .= x` / `.= &x`: r reads x
+        vector<Z3_ast> pc;            // the path condition, as conjuncts
+    };
+    State st;
+    // Purity verdicts (purity.h): a call of a pure function is an uninterpreted function of its
+    // arguments, the same value for the same arguments, and forgets nothing.
+    Purity *pure = nullptr;
+    map<FnSpec *, Z3_func_decl> ufs;
+
+    ContractProver(Ast &_ast, unsigned _rlimit, bool _report, FILE *_out)
+        : ast(_ast), rlimit(_rlimit), report(_report), out(_out) {
+        auto cfg = Z3_mk_config();
+        c = Z3_mk_context(cfg);   // terms live as long as the context
+        Z3_del_config(cfg);
+    }
+    ~ContractProver() { Z3_del_context(c); }
+
+    // Work per specialization is bounded: past it the walk stops, and the checks it has not
+    // reached are kept (those it proved stay proved: each was proved on a real path).
+    static constexpr long BUDGET = 200000;
+    long steps = 0;
+    struct OutOfBudget {};
+    void Step() { if (++steps > BUDGET) throw OutOfBudget {}; }
+    int overbudget = 0;
+
+    // V2 (design note 1.6): a mutant is the body with one operator flipped or one integer
+    // literal moved by one. It is killed when a check that held on the body fails on it.
+    // While `dry` is set, verdicts only collect the refuted checks and change nothing.
+    set<IfExpr *> *dry = nullptr;
+    bool allbounds = false;   // --z3-bounds: judge kept bounds checks in every body
+    struct Mutant { int file, line; string what; bool killed; };
+    vector<Mutant> mutants;
+
+    set<IfExpr *> DryRun(Node *body) {
+        set<IfExpr *> refuted;
+        dry = &refuted;
+        st = State {};
+        steps = 0;
+        inl = 0;
+        try { Exec(body); } catch (OutOfBudget &) {}
+        dry = nullptr;
+        return refuted;
+    }
+
+    static TType Flip(TType op) {
+        switch (op) {
+            case T_LT: return T_LTEQ;   case T_LTEQ: return T_LT;
+            case T_GT: return T_GTEQ;   case T_GTEQ: return T_GT;
+            case T_EQ: return T_NEQ;    case T_NEQ: return T_EQ;
+            case T_PLUS: return T_MINUS; case T_MINUS: return T_PLUS;
+            case T_ANDAND: return T_OROR; case T_OROR: return T_ANDAND;
+            default: return op;
+        }
+    }
+
+    // Mutants of the specializations whose own function has clauses (at -O0 each is its own
+    // body); sites inside the clauses' checks are not mutated.
+    void Mutate() {
+        for (auto sp : ast.fnspecs) {
+            if (!sp->live || !sp->body || !sp->sf || (sp->sf->requires_.empty() && sp->sf->ensures_.empty()))
+                continue;
+            vector<Node *> sites;
+            struct Del { Node *s; Block *blk; size_t at; };
+            vector<Del> dels;   // statements a mutant deletes: a call, an assignment, a ++ or --
+            function<void(Node *)> walk = [&](Node *x) {
+                if (!x) return;
+                if (auto i = Is<IfExpr>(x); i && i->contract) return;
+                if (auto blk = Is<Block>(x))
+                    for (size_t k = 0; k < blk->stmts.size(); k++) {
+                        auto st0 = blk->stmts[k];
+                        auto cl = Is<Call>(st0);
+                        if ((cl && cl->builtin != B_ABORT && cl->builtin != B_EXIT && cl->builtin != B_ASSERT) ||
+                            Is<Assign>(st0) || Is<IncDec>(st0))
+                            dels.push_back({ st0, blk, k });
+                    }
+                if (auto b = Is<Binary>(x); b && Flip(b->op) != b->op) sites.push_back(x);
+                if (Is<IntLit>(x)) sites.push_back(x);
+                x->Children(walk);
+            };
+            walk(sp->body);
+            // Vx's rule (research_vx.md): each clause must be shown to fail on its own, so every
+            // ensures and invariant of the body counts the mutants that make it fail.
+            function<void(Node *)> clauses = [&](Node *x) {
+                if (!x) return;
+                if (auto i = Is<IfExpr>(x); i && (i->contract == 2 || i->contract == 3)) {
+                    auto &l = i->Origin()->line;
+                    breaks.try_emplace({ l.fileidx, l.line }, 0);
+                }
+                x->Children(clauses);
+            };
+            clauses(sp->body);
+            auto base = DryRun(sp->body);
+            // One mutant: the clause failures it caused that the body did not have, reported per clause.
+            auto judge = [&](Node *s, const string &what, const set<IfExpr *> &got) {
+                auto killed = false;
+                set<int> by;   // the clause lines that failed on this mutant and held on the body
+                for (auto r : got)
+                    if (!base.count(r)) {
+                        killed = true;
+                        auto &cl = r->Origin()->line;
+                        by.insert(cl.line);
+                        if (auto it = breaks.find({ cl.fileidx, cl.line }); it != breaks.end()) it->second++;
+                    }
+                auto &l = s->Origin()->line;
+                mutants.push_back({ l.fileidx, l.line, what, killed });
+                if (report) {
+                    auto file = l.fileidx < (int)ast.sources.size() ? ast.sources[l.fileidx].first.c_str() : "?";
+                    string lines;
+                    for (auto n : by) lines += cat(lines.empty() ? " by line " : ", ", n);
+                    fprintf(out, "mutant %s:%d:%d: %s %s%s\n", file, l.line, l.col, what.c_str(),
+                            killed ? "killed" : "survived", lines.c_str());
+                }
+            };
+            for (auto s : sites) {
+                string what;
+                auto b = Is<Binary>(s);
+                auto lit = Is<IntLit>(s);
+                auto old = b ? b->op : T_PLUS;
+                auto oldval = lit ? lit->val : 0;
+                if (b) {
+                    b->op = Flip(old);
+                    what = cat(TName(old), " to ", TName(b->op));
+                } else {
+                    lit->val = oldval + 1;
+                    what = cat(to_string(oldval), " to ", to_string(oldval + 1));
+                }
+                auto got = DryRun(sp->body);
+                if (b) b->op = old; else lit->val = oldval;
+                judge(s, what, got);
+            }
+            for (auto &d : dels) {
+                d.blk->stmts.erase(d.blk->stmts.begin() + d.at);
+                auto got = DryRun(sp->body);
+                d.blk->stmts.insert(d.blk->stmts.begin() + d.at, d.s);
+                judge(d.s, Is<Call>(d.s) ? "delete call" : Is<Assign>(d.s) ? "delete assignment" : "delete increment", got);
+            }
+        }
+        for (auto &[where, n] : breaks)
+            if (n == 0 && report) {
+                auto file = where.first < (int)ast.sources.size() ? ast.sources[where.first].first.c_str() : "?";
+                fprintf(out, "clause %s:%d: no mutant breaks it\n", file, where.second);
+            }
+    }
+    // Per ensures/invariant line: how many mutants make it fail (0: not shown to do anything).
+    map<pair<int, int>, int> breaks;
+    int Unbroken() const { auto n = 0; for (auto &b : breaks) n += b.second == 0; return n; }
+
+    // ---- modular calls
+
+    using CK = tuple<int, int, int>;   // a clause's place: file, line, column
+    static CK KeyOf(IfExpr *i) { auto &l = i->Origin()->line; return { l.fileidx, l.line, l.col }; }
+
+    // A function's clauses as formulas over placeholder constants: S1 for the state at entry
+    // (parameters, globals, array lengths; every `old` snapshot is already a formula over
+    // those), S2 for the state at return. A call substitutes the placeholders.
+    struct Contract {
+        struct Req { CK key; Z3_ast f; };
+        struct Ens { Z3_ast f; VarDef *rv; };   // rv: the `result` variable of the return it was read at
+        vector<Req> req;
+        vector<Ens> ens;
+        map<VarDef *, Z3_ast> v1, v2, l1, l2;   // value / length placeholders, at entry / at return
+        vector<Z3_ast> c1, c2;                  // every constant either evaluation made
+        set<VarDef *> olds;                     // the `old` snapshot variables (their v1 is a formula)
+        set<VarDef *> unstable;                 // parameters the body may write
+        int selfcalls = 0;                      // calls to itself before the optimizer (a tail-call loop has fewer)
+    };
+    map<FnSpec *, Contract> contracts;
+    vector<Z3_ast> *freshlog = nullptr;   // while reading clauses: where the constants made go
+    bool snapping = false;
+
+    static bool HasClauses(FnSpec *sp) {
+        return sp->body && sp->sf && !sp->isfunval && !sp->lexparent &&
+               (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty());
+    }
+    static bool AnyClauses(Ast &ast) {
+        for (auto sp : ast.fnspecs) if (HasClauses(sp)) return true;
+        return false;
+    }
+
+    // Reads the clauses of every function that has some, on the typechecked bodies before the
+    // optimizer rewrites them.
+    void Snapshot() {
+        for (auto sp : ast.fnspecs) {
+            if (!HasClauses(sp)) continue;
+            auto &k = contracts[sp];
+            set<IfExpr *> sink;   // index checks in a clause are read, not judged
+            dry = &sink;
+            snapping = true;
+            try {
+                ReadClauses(sp, k);
+            } catch (OutOfBudget &) {
+                contracts.erase(sp);
+            }
+            snapping = false;
+            dry = nullptr;
+            freshlog = nullptr;
+        }
+        st = State {};
+    }
+
+    // A clause names only the parameters, `result`, `old` snapshots and globals: any other
+    // name (a local the clause happened to see) leaves the clause unread.
+    static bool OnlyNames(Node *cond, const set<VarDef *> &ok) {
+        auto good = true;
+        function<void(Node *)> walk = [&](Node *x) {
+            if (!x || !good) return;
+            if (auto id = Is<Ident>(x); id && id->vdef && !id->vdef->isglobal && !ok.count(id->vdef)) good = false;
+            x->Children(walk);
+        };
+        walk(cond);
+        return good;
+    }
+
+    void ReadClauses(FnSpec *sp, Contract &k) {
+        set<VarDef *> names(sp->params.begin(), sp->params.end());
+        st = State {};
+        steps = 0;
+        freshlog = &k.c1;
+        for (auto s0 : sp->body->stmts) {
+            if (auto i = Is<IfExpr>(s0); i && i->contract == 1) {
+                if (OnlyNames(i->cond, names))
+                    if (auto f = E(i->cond); IsBool(f)) k.req.push_back({ KeyOf(i), f });
+                continue;
+            }
+            if (auto d = Is<VarDecl>(s0); d && d->defs.size() == 1 && d->inits.size() == 1 && d->defs[0] &&
+                                          d->defs[0]->name.substr(0, 5) == "__old") {
+                k.olds.insert(d->defs[0]);
+                names.insert(d->defs[0]);
+                if (auto v = E(d->inits[0])) st.vals[d->defs[0]] = v;
+                continue;
+            }
+            break;
+        }
+        k.v1 = st.vals;
+        k.l1 = st.lens;
+        st = State {};
+        for (auto o : k.olds) if (auto it = k.v1.find(o); it != k.v1.end()) st.vals[o] = it->second;
+        freshlog = &k.c2;
+        set<CK> seen;
+        auto nonvoid = !sp->rets.empty();
+        function<void(Node *)> ends = [&](Node *x) {
+            if (!x || Is<FnDecl>(x) || Is<FunVal>(x)) return;
+            if (auto b = Is<Block>(x)) {
+                VarDef *rv = nullptr;
+                if (nonvoid && !b->stmts.empty())
+                    if (auto d = Is<VarDecl>(b->stmts[0]); d && d->defs.size() == 1 && d->defs[0] && d->defs[0]->name == "result")
+                        rv = d->defs[0];
+                for (auto s0 : b->stmts) {
+                    auto i = Is<IfExpr>(s0);
+                    if (!i || i->contract != 2 || seen.count(KeyOf(i)) || (nonvoid && !rv)) continue;
+                    auto ok = names;
+                    if (rv) ok.insert(rv);
+                    if (!OnlyNames(i->cond, ok)) continue;
+                    if (auto f = E(i->cond); IsBool(f)) {
+                        k.ens.push_back({ f, rv });
+                        seen.insert(KeyOf(i));
+                    }
+                }
+            }
+            x->Children(ends);
+        };
+        ends(sp->body);
+        k.v2 = st.vals;
+        k.l2 = st.lens;
+        // What the body may write of its parameters: a clause sees the value at return, which
+        // is the argument only where the body leaves the parameter alone.
+        function<void(Node *)> writes = [&](Node *x) {
+            if (!x) return;
+            auto mark = [&](Node *place) { if (auto v = RootVar(place); v && v->isparam) k.unstable.insert(v); };
+            if (auto a = Is<Assign>(x)) mark(a->lval);
+            if (auto d = Is<IncDec>(x)) mark(d->lval);
+            if (auto u = Is<Unary>(x); u && u->op == T_BITAND) mark(u->child);
+            if (auto d = Is<VarDecl>(x); d && d->byref) for (auto init : d->inits) mark(init);
+            if (auto cl = Is<Call>(x)) {
+                if (cl->spec == sp) k.selfcalls++;
+                for (auto a : cl->ArgNodes()) if (Is<Ident>(StripRef(a))) mark(StripRef(a));
+            }
+            x->Children(writes);
+        };
+        writes(sp->body);
+    }
+
+    // Is the call modular: a direct call of a function with clauses, whose effects are known?
+    struct Site { Contract *k; const BCE::Effects *ef; vector<Node *> an; };
+    map<FnSpec *, bool> trusted;
+    bool Trusted(FnSpec *sp, Contract &k) {
+        auto it = trusted.find(sp);
+        if (it != trusted.end()) return it->second;
+        auto n = 0;
+        function<void(Node *)> walk = [&](Node *x) {
+            if (!x) return;
+            if (auto cl = Is<Call>(x); cl && cl->spec == sp) n++;
+            x->Children(walk);
+        };
+        walk(sp->body);
+        return trusted[sp] = n == k.selfcalls;   // fewer: the optimizer turned a tail call into a loop
+    }
+    bool SiteOf(Call *call, Site &s) {
+        auto sp = call->spec;
+        if (!bce || !sp || call->builtin >= 0 || !call->dispatch.empty() || !call->fvremap.empty() || call->trailing)
+            return false;
+        auto kit = contracts.find(sp);
+        auto eit = bce->effects.find(sp);
+        if (kit == contracts.end() || eit == bce->effects.end() || !Trusted(sp, kit->second)) return false;
+        s.k = &kit->second;
+        s.ef = &eit->second;
+        s.an = call->ValueArgNodes();
+        return s.an.size() == sp->params.size();
+    }
+
+    // Forget what the callee may write: the globals and outer variables of its summary, the
+    // arguments passed for the parameters it writes; everything for an opaque summary.
+    void ForgetByEffects(Site &s) {
+        auto &ef = *s.ef;
+        auto all = ef.opaque || ef.intopaque;
+        for (auto j : ef.params) all = all || j >= (int)s.an.size();
+        for (auto j : ef.intparams) all = all || j >= (int)s.an.size();
+        auto forget = [&](VarDef *v) { if (v) { v = Target(v); st.vals.erase(v); st.lens.erase(v); } };
+        if (all) {
+            ForgetEffects();
+            for (auto a : s.an) forget(RootVar(a));
+            return;
+        }
+        for (auto v : ef.vars) forget(v);
+        for (auto v : ef.intvars) forget(v);
+        for (auto j : ef.params) forget(RootVar(s.an[j]));
+        for (auto j : ef.intparams) forget(RootVar(s.an[j]));
+    }
+
+    static int ParamIndex(FnSpec *sp, VarDef *v) {
+        for (size_t j = 0; j < sp->params.size(); j++) if (sp->params[j] == v) return (int)j;
+        return -1;
+    }
+    Z3_ast FreshLike(Z3_ast ph) { return Z3_mk_fresh_const(c, "m", Z3_get_sort(c, ph)); }
+    Z3_ast FreshLen() {
+        auto l = Z3_mk_fresh_const(c, "len", Z3_mk_bv_sort(c, 64));
+        st.pc.push_back(Z3_mk_bvule(c, l, Z3_mk_int64(c, (int64_t)1 << 48, Z3_get_sort(c, l))));
+        return l;
+    }
+    Z3_ast ValOf(VarDef *v) {
+        auto it = st.vals.find(v);
+        if (it != st.vals.end()) return it->second;
+        auto f = Fresh(v->type, string(v->name).c_str());   // first read: any value
+        if (f) st.vals[v] = f;
+        return f;
+    }
+    bool SameSort(Z3_ast a, Z3_ast b) { return a && b && Z3_get_sort(c, a) == Z3_get_sort(c, b); }
+
+    // Requires judged at a call of a function with clauses (as a check in the caller), its
+    // ensures assumed.
+    Z3_ast lastlen = nullptr;   // the length the last modular call's result has, for `let a = f(..)`
+    Call *lastcall = nullptr;
+    map<pair<FnSpec *, CK>, set<Call *>> siteok;   // the calls that proved a callee's requires clause
+    set<pair<FnSpec *, CK>> sitebad;               // the clauses some call did not prove
+
+    Z3_ast ModularCall(Call *call, Site &s) {
+        auto sp = call->spec;
+        auto &k = *s.k;
+        auto &ef = *s.ef;
+        auto &an = s.an;
+        vector<Z3_ast> av;
+        vector<VarDef *> root;   // the variable an argument is, where it is one (`x`, `&x`)
+        for (auto a : an) {
+            av.push_back(E(a));
+            auto id = Is<Ident>(StripRef(a));
+            root.push_back(id && id->vdef ? Target(id->vdef) : nullptr);
+        }
+        vector<Z3_ast> from, to;
+        set<Z3_ast> mapped;
+        auto add = [&](Z3_ast ph, Z3_ast val) {
+            if (!mapped.insert(ph).second) return;
+            from.push_back(ph);
+            to.push_back(val ? val : FreshLike(ph));
+        };
+        auto subst = [&](Z3_ast f) { return Z3_substitute(c, f, (unsigned)from.size(), from.data(), to.data()); };
+        // At entry: the arguments, the globals as they are now.
+        vector<Z3_ast> entrylen(an.size(), nullptr);
+        for (auto &[v, ph] : k.v1) {
+            if (k.olds.count(v)) continue;
+            auto j = ParamIndex(sp, v);
+            add(ph, j >= 0 ? (SameSort(av[j], ph) ? av[j] : nullptr) : v->isglobal ? ValOf(v) : nullptr);
+        }
+        for (auto &[v, ph] : k.l1) {
+            auto j = ParamIndex(sp, v);
+            Z3_ast val = j >= 0 ? (root[j] ? LenOf(root[j]) : nullptr) : v->isglobal ? LenOf(Target(v)) : nullptr;
+            if (j >= 0) entrylen[j] = val;
+            add(ph, val ? val : FreshLen());
+        }
+        for (auto ph : k.c1) add(ph, nullptr);   // anything else a clause read is unknown
+        for (auto &r : k.req) {
+            auto f = subst(r.f);
+            if (!dry) JudgeSite(call, sp, r.key, f);
+            st.pc.push_back(f);   // the callee aborts otherwise
+        }
+        ForgetByEffects(s);
+        // At return: the callee's writes are fresh values the clauses constrain; what it leaves
+        // alone, and a parameter it may only write locally, is as at entry or unknown.
+        auto res = Fresh(call->exprtype, "call");
+        Z3_ast reslen = nullptr;
+        for (auto &e : k.ens) {
+            if (!e.rv) continue;
+            if (auto it = k.v2.find(e.rv); it != k.v2.end()) add(it->second, res);
+            if (auto it = k.l2.find(e.rv); it != k.l2.end()) { reslen = FreshLen(); add(it->second, reslen); }
+        }
+        set<VarDef *> written;   // the variables the callee writes, apart from through a parameter it is the argument of
+        for (auto v : ef.vars) written.insert(v);
+        for (auto v : ef.intvars) written.insert(v);
+        auto wrote = [&](int j) { return ef.params.count(j) || ef.intparams.count(j); };
+        for (size_t j = 0; j < an.size(); j++) if (wrote((int)j) && root[j]) written.insert(root[j]);
+        // A by-value number is a copy; anything else may be reached by the callee some other way.
+        auto stable = [&](int j) {
+            auto t = sp->params[j]->type;
+            if (t && (t->kind == TY_INT || t->kind == TY_BOOL)) return true;
+            return root[j] && !root[j]->isglobal && !written.count(root[j]);
+        };
+        for (auto &[v, ph] : k.v2) {
+            if (k.olds.count(v)) continue;
+            auto j = ParamIndex(sp, v);
+            Z3_ast val = nullptr;
+            if (j >= 0) {
+                if (wrote(j)) {
+                    val = FreshLike(ph);
+                    if (root[j] && SameSort(val, ph)) st.vals[root[j]] = val;
+                } else if (!k.unstable.count(v) && stable(j) && SameSort(av[j], ph)) {
+                    val = av[j];
+                }
+            } else if (v->isglobal) {
+                val = ValOf(v);
+            }
+            add(ph, val);
+        }
+        for (auto &[v, ph] : k.l2) {
+            auto j = ParamIndex(sp, v);
+            Z3_ast val = nullptr;
+            if (j >= 0) {
+                if (wrote(j)) {
+                    val = FreshLen();
+                    if (root[j]) st.lens[root[j]] = val;
+                } else if (!k.unstable.count(v) && stable(j)) {
+                    val = entrylen[j];
+                }
+            } else if (v->isglobal) {
+                val = LenOf(Target(v));
+            }
+            add(ph, val ? val : FreshLen());
+        }
+        for (auto ph : k.c2) add(ph, nullptr);
+        for (auto &e : k.ens) st.pc.push_back(subst(e.f));
+        lastcall = call;
+        lastlen = reslen;
+        return res;
+    }
+
+    // The outcome of one requires clause at one call.
+    void JudgeSite(Call *call, FnSpec *sp, const CK &key, Z3_ast f) {
+        string model;
+        auto r = Query(f, &model);
+        sitetotal++;
+        siteproven += r == 0;
+        if (r == 0) siteok[{ sp, key }].insert(call);
+        else sitebad.insert({ sp, key });
+        if (!report) return;
+        auto fi = get<0>(key);
+        auto file = fi < (int)ast.sources.size() ? ast.sources[fi].first.c_str() : "?";
+        fprintf(out, "contract %s:%d: requires %s at the call on line %d", file, get<1>(key),
+                r == 0 ? "proved" : r == 1 ? "kept (not proved)" : "kept (unknown: rlimit)", call->line.line);
+        if (r == 1 && !model.empty()) {
+            for (auto &ch : model) if (ch == '\n') ch = ' ';
+            fprintf(out, ", the model allows %s", model.c_str());
+        }
+        fprintf(out, "\n");
+    }
+
+    // The own entry checks of functions that every call proves: held back until all bodies
+    // have been walked, then dropped where each of the callee's calls proved them.
+    struct Entry { FnSpec *sp; IfExpr *ife; int r; string model; };
+    vector<Entry> entries;
+    FnSpec *cur = nullptr;   // the specialization being walked
+    int inl = 0;             // depth of inlined bodies in the walk (their checks are copies)
+
+    bool Closed(FnSpec *sp) {
+        auto kit = contracts.find(sp);
+        return bce && kit != contracts.end() && !bce->opaquesites.count(sp) && bce->nsites.count(sp) &&
+               bce->nsites[sp] > 0 && Trusted(sp, kit->second);
+    }
+
+    void Finish() {
+        st = State {};
+        for (auto &e : entries) {
+            auto ok = false;
+            if (Closed(e.sp)) {
+                auto key = make_pair(e.sp, KeyOf(e.ife));
+                auto it = siteok.find(key);
+                ok = it != siteok.end() && !sitebad.count(key) && (int)it->second.size() == bce->nsites[e.sp];
+            }
+            Verdict(e.ife, ok ? 0 : e.r, e.model, nullptr, ok);
+        }
+        entries.clear();
+    }
+
+    void Run() {
+        for (auto sp : ast.fnspecs) {
+            if (!sp->live || !sp->body || !HasContract(sp->body, allbounds)) continue;
+            st = State {};
+            steps = 0;
+            cur = sp;
+            inl = 0;
+            ovfoff = 0;
+            try {
+                Exec(sp->body);
+            } catch (OutOfBudget &) {
+                overbudget++;
+            }
+        }
+        cur = nullptr;
+        Finish();
+    }
+
+    // Only bodies with a contract check (their own, or an inlined callee's) or a bounds check
+    // BCE kept are walked.
+    // Bounds checks alone get a walk only with --z3-bounds: on tlc.goose that proves 11 of 153
+    // kept checks for 9x the compile time (bench/compile_cost.py), so by default only bodies
+    // with contracts, whose facts make the proofs, have their kept bounds checks judged.
+    static bool HasContract(Node *n, bool bounds = false) {
+        auto found = false;
+        function<void(Node *)> walk = [&](Node *x) {
+            if (found || !x) return;
+            if (auto i = Is<IfExpr>(x); i && i->contract) { found = true; return; }
+            // a call that stayed a call judges the callee's requires and assumes its ensures
+            if (auto cl = Is<Call>(x); cl && cl->spec && HasClauses(cl->spec)) { found = true; return; }
+            if (auto ix = Is<Index>(x); bounds && ix && !ix->nobc && Is<Ident>(ix->obj)) { found = true; return; }
+            x->Children(walk);
+        };
+        walk(n);
+        return found;
+    }
+
+    // ---- sorts and values
+
+    Z3_sort SortOf(TypeExpr *t) {
+        if (!t) return nullptr;
+        if (t->kind == TY_BOOL) return Z3_mk_bool_sort(c);
+        if (IsIntT(t)) return Z3_mk_bv_sort(c, IntBits(t->intstorage));
+        return nullptr;
+    }
+    Z3_ast Fresh(TypeExpr *t, const char *what = "v") {
+        auto s = SortOf(t);
+        auto a = s ? Z3_mk_fresh_const(c, what, s) : nullptr;
+        if (a && freshlog) freshlog->push_back(a);
+        return a;
+    }
+    bool IsBv(Z3_ast a) { return a && Z3_get_sort_kind(c, Z3_get_sort(c, a)) == Z3_BV_SORT; }
+    bool IsBool(Z3_ast a) { return a && Z3_get_sort_kind(c, Z3_get_sort(c, a)) == Z3_BOOL_SORT; }
+    unsigned Width(Z3_ast a) { return Z3_get_bv_sort_size(c, Z3_get_sort(c, a)); }
+    bool Unsigned(Node *n) { return n->exprtype && IsIntT(n->exprtype) && IsUnsigned(n->exprtype->intstorage); }
+    Z3_ast And(Z3_ast a, Z3_ast b) { Z3_ast v[2] = {a, b}; return Z3_mk_and(c, 2, v); }
+    Z3_ast Or(Z3_ast a, Z3_ast b) { Z3_ast v[2] = {a, b}; return Z3_mk_or(c, 2, v); }
+
+    // The variable a place is rooted at (x, x.f, x[i], ...), or null.
+    VarDef *RootVar(Node *n) {
+        for (;;) {
+            if (auto id = Is<Ident>(n)) return id->vdef;
+            if (auto d = Is<Dot>(n)) { n = d->obj; continue; }
+            if (auto ix = Is<Index>(n)) { n = ix->obj; continue; }
+            return nullptr;
+        }
+    }
+
+    // The variable a reference variable stands for (`let r .= x`), else v itself.
+    VarDef *Target(VarDef *v) {
+        for (int i = 0; v && i < 16; i++) {
+            auto it = st.alias.find(v);
+            if (it == st.alias.end()) break;
+            v = it->second;
+        }
+        return v;
+    }
+    static Node *StripRef(Node *n) {
+        auto u = Is<Unary>(n);
+        return u && u->op == T_BITAND ? u->child : n;
+    }
+
+    // A call may write any global and resize any array it reaches: forget them.
+    void ForgetEffects() {
+        for (auto it = st.vals.begin(); it != st.vals.end();)
+            it = it->first->isglobal ? st.vals.erase(it) : std::next(it);
+        st.lens.clear();
+    }
+
+    // An integer value widened (by its type's signedness) or cut to 64 bits.
+    Z3_ast Widen(Z3_ast a, bool uns, unsigned tw) {
+        if (!IsBv(a)) return a;
+        auto w = Width(a);
+        if (w >= tw) return a;
+        return uns ? Z3_mk_zero_ext(c, tw - w, a) : Z3_mk_sign_ext(c, tw - w, a);
+    }
+    Z3_ast WidenTo(Z3_ast a, Node *from, TypeExpr *to) {
+        if (!to || !IsIntT(to) || !IsBv(a)) return a;
+        return Widen(a, Unsigned(from), IntBits(to->intstorage));
+    }
+    Z3_ast To64(Z3_ast a, Node *n) {
+        if (!IsBv(a)) return nullptr;
+        auto w = Width(a);
+        if (w == 64) return a;
+        if (w > 64) return Z3_mk_extract(c, 63, 0, a);
+        return Widen(a, Unsigned(n), 64);
+    }
+
+    Z3_ast LenOf(VarDef *v) {
+        auto it = st.lens.find(v);
+        if (it != st.lens.end()) return it->second;
+        auto l = Z3_mk_fresh_const(c, "len", Z3_mk_bv_sort(c, 64));
+        auto lim = Z3_mk_int64(c, (int64_t)1 << 48, Z3_get_sort(c, l));
+        st.pc.push_back(Z3_mk_bvule(c, l, lim));   // 0 <= len <= 2^48, unsigned
+        st.lens[v] = l;
+        if (freshlog) freshlog->push_back(l);
+        return l;
+    }
+
+    // ---- expressions: the value, or null when it is not modeled
+
+    Z3_ast E(Node *n) {
+        if (!n) return nullptr;
+        Step();
+        switch (n->nkind) {
+            case NK_IntLit: {
+                auto s = SortOf(n->exprtype);
+                return s && IsBvSort(s) ? Z3_mk_int64(c, static_cast<IntLit *>(n)->val, s) : nullptr;
+            }
+            case NK_BoolLit: return static_cast<BoolLit *>(n)->val ? Z3_mk_true(c) : Z3_mk_false(c);
+            case NK_Ident: {
+                auto v = Target(static_cast<Ident *>(n)->vdef);
+                return v ? ValOf(v) : nullptr;
+            }
+            case NK_Unary: {
+                auto u = static_cast<Unary *>(n);
+                auto a = E(u->child);
+                if (!a) return nullptr;
+                if (u->op == T_BITAND) return a;   // &x: x's value, read through the reference
+                if (u->op == T_NOT && IsBool(a)) return Z3_mk_not(c, a);
+                if (u->op == T_MINUS && IsBv(a)) return Z3_mk_bvneg(c, a);
+                if (u->op == T_BITNOT && IsBv(a)) return Z3_mk_bvnot(c, a);
+                return nullptr;
+            }
+            case NK_Binary: return Bin(static_cast<Binary *>(n));
+            case NK_AsCast: {
+                auto ac = static_cast<AsCast *>(n);
+                auto a = E(ac->child);
+                auto to = SortOf(n->exprtype);
+                if (!a || !IsBv(a) || !to || !IsBvSort(to)) return nullptr;
+                auto w = Width(a), tw = Z3_get_bv_sort_size(c, to);
+                if (tw == w) return a;
+                if (tw < w) return Z3_mk_extract(c, tw - 1, 0, a);
+                return Unsigned(ac->child) ? Z3_mk_zero_ext(c, tw - w, a) : Z3_mk_sign_ext(c, tw - w, a);
+            }
+            case NK_Dot: {
+                auto d = static_cast<Dot *>(n);
+                if (d->member == B_LEN && SortOf(n->exprtype)) {
+                    auto v = RootVar(d->obj);
+                    if (v && Is<Ident>(d->obj)) {
+                        auto l = LenOf(Target(v));
+                        auto w = Z3_get_bv_sort_size(c, SortOf(n->exprtype));
+                        return w == 64 ? l : Z3_mk_extract(c, w - 1, 0, l);
+                    }
+                }
+                return Fresh(n->exprtype);
+            }
+            case NK_Block: {
+                auto b = static_cast<Block *>(n);
+                for (auto s : b->stmts) if (!Exec(s)) return nullptr;
+                return b->tail ? E(b->tail) : nullptr;
+            }
+            case NK_Call: {
+                auto call = static_cast<Call *>(n);
+                Site site;
+                if (!snapping && SiteOf(call, site)) return ModularCall(call, site);
+                vector<Z3_ast> av;
+                if (auto dot = Is<Dot>(call->callee); dot && call->builtin < 0) av.push_back(E(dot->obj));
+                for (auto a : call->args) av.push_back(E(a));
+                if (pure && call->builtin < 0 && call->spec && pure->IsPure(call->spec)) {
+                    // A reference argument is not a value: leave such a call to the general case.
+                    auto rs = call->rettypes.size() <= 1 ? SortOf(call->exprtype) : nullptr;
+                    auto ok = rs != nullptr;
+                    vector<Z3_sort> dom;
+                    for (auto a : av) { ok = ok && a; if (a) dom.push_back(Z3_get_sort(c, a)); }
+                    if (ok) {
+                        auto &f = ufs[call->spec];
+                        if (!f) f = Z3_mk_func_decl(c, Z3_mk_string_symbol(c, string(call->spec->sf->name).c_str()),
+                                                    (unsigned)dom.size(), dom.data(), rs);
+                        return Z3_mk_app(c, f, (unsigned)av.size(), av.data());
+                    }
+                }
+                if (snapping) return Fresh(n->exprtype, "call");   // an impure call in a clause: unknown
+                // The length effect of push / pop / pop_n / clear / resize on a variable.
+                VarDef *arr = nullptr;
+                Z3_ast newlen = nullptr;
+                auto b = call->builtin;
+                if (b == B_PUSH || b == B_POP || b == B_POP_N || b == B_CLEAR || b == B_RESIZE) {
+                    auto dot = Is<Dot>(call->callee);
+                    auto recv = dot ? dot->obj : call->args.empty() ? nullptr : call->args[0];
+                    size_t first = dot ? 0 : 1;   // the first argument after the receiver
+                    auto id = recv ? Is<Ident>(StripRef(recv)) : nullptr;
+                    if (id && id->vdef) {
+                        arr = Target(id->vdef);
+                        auto old = LenOf(arr);
+                        auto one = Z3_mk_int64(c, 1, Z3_get_sort(c, old));
+                        auto arg = [&]() { return call->args.size() > first ? To64(E(call->args[first]), call->args[first]) : nullptr; };
+                        if (b == B_PUSH) newlen = Z3_mk_bvadd(c, old, one);
+                        else if (b == B_POP) newlen = Z3_mk_bvsub(c, old, one);   // pop on empty aborts
+                        else if (b == B_CLEAR) newlen = Z3_mk_int64(c, 0, Z3_get_sort(c, old));
+                        else if (b == B_POP_N) { auto k = arg(); if (k) newlen = Z3_mk_bvsub(c, old, k); }
+                        else { auto k = arg(); if (k) newlen = k; }
+                    }
+                }
+                ForgetEffects();
+                for (auto a : call->args)   // an argument passed by reference may be written
+                    if (auto v = RootVar(a)) { st.vals.erase(v); st.lens.erase(v); }
+                if (arr && newlen) st.lens[arr] = newlen;
+                return Fresh(n->exprtype, "call");
+            }
+            // In a value position too, an inlined call's checks are walked; if the inlined
+            // body has no early returns and reaches its tail expression, return that value
+            // so -O1 inlining never weakens Z3 compared to a modular -O0 call.
+            case NK_InlineBlock: {
+                auto ib = static_cast<InlineBlock *>(n);
+                auto saved = st;
+                inl++;
+                Z3_ast rv = nullptr;
+                auto goes = Branch(ib->body, rv);
+                inl--;
+                auto hasret = false;
+                function<void(Node *)> findret = [&](Node *x) {
+                    if (hasret || !x) return;
+                    if (Is<Return>(x)) { hasret = true; return; }
+                    if (Is<InlineBlock>(x)) return;
+                    x->Children(findret);
+                };
+                findret(ib->body);
+                st = saved;
+                Havoc(n);
+                return (goes && !hasret && rv) ? rv : Fresh(n->exprtype);
+            }
+            case NK_IfExpr: {
+                auto goes = true;
+                auto v = IfValue(static_cast<IfExpr *>(n), goes);
+                return v ? v : Fresh(n->exprtype);
+            }
+            case NK_MatchExpr: {
+                auto goes = true;
+                auto v = MatchValue(static_cast<MatchExpr *>(n), goes);
+                return v ? v : Fresh(n->exprtype);
+            }
+            case NK_Index: {
+                auto ix = static_cast<Index *>(n);
+                if (!Is<Ident>(ix->obj)) { Havoc(n); return Fresh(n->exprtype); }
+                IndexCheck(ix);
+                return Fresh(n->exprtype);   // element values are not modeled
+            }
+            default:
+                Havoc(n);
+                return Fresh(n->exprtype);
+        }
+    }
+    static bool IsBvSortKind(Z3_context c, Z3_sort s) { return Z3_get_sort_kind(c, s) == Z3_BV_SORT; }
+    bool IsBvSort(Z3_sort s) { return IsBvSortKind(c, s); }
+
+    Z3_ast Bin(Binary *b) {
+        if (b->op == T_ANDAND || b->op == T_OROR) {
+            auto l = E(b->left), r = E(b->right);
+            if (!IsBool(l) || !IsBool(r)) return nullptr;
+            return b->op == T_ANDAND ? And(l, r) : Or(l, r);
+        }
+        auto l = E(b->left);
+        auto r = E(b->right);
+        auto u = Unsigned(b->left);
+        if (IsBv(l) && IsBv(r) && Width(l) != Width(r)) {
+            if (b->op == T_SHL || b->op == T_SHR) {
+                if (Width(r) < Width(l)) r = Widen(r, Unsigned(b->right), Width(l));
+            } else if (Width(l) < Width(r)) {
+                l = Widen(l, Unsigned(b->left), Width(r));
+                u = Unsigned(b->right);
+            } else {
+                r = Widen(r, Unsigned(b->right), Width(l));
+            }
+        }
+        Overflow(b->op, l, r, b->exprtype, b->nochk, b->line);
+        return BinOp(b->op, l, r, u);
+    }
+
+    // A signed `+`, `-` or `*` is checked in a debug build. Proved free of overflow from the path's
+    // facts (the values wrap, so what holds is true of a release build too), the check is dropped.
+    // Not judged where a clause is read at a state other than the one the program evaluates it in
+    // (ovfoff), and nothing is assumed after: in a release build the operation wraps and goes on.
+    int ovftotal = 0, ovfproved = 0, ovfoff = 0;
+    map<pair<int, int>, pair<int, int>> ovflines;   // (file, line) -> (proved, kept), for z3: annotations
+    void Overflow(TType op, Z3_ast l, Z3_ast r, TypeExpr *t, bool &nochk, const Line &ln) {
+        if (dry || ovfoff || snapping || nochk || !IsBv(l) || !IsBv(r) || Width(l) != Width(r)) return;
+        if (!t || !IsIntT(t) || IsUnsigned(t->intstorage) || t->intstorage == IS_VARINT) return;
+        Z3_ast ok;
+        switch (op) {
+            case T_PLUS: ok = And(Z3_mk_bvadd_no_overflow(c, l, r, true), Z3_mk_bvadd_no_underflow(c, l, r)); break;
+            case T_MINUS: ok = And(Z3_mk_bvsub_no_overflow(c, l, r), Z3_mk_bvsub_no_underflow(c, l, r, true)); break;
+            case T_MUL: ok = And(Z3_mk_bvmul_no_overflow(c, l, r, true), Z3_mk_bvmul_no_underflow(c, l, r)); break;
+            default: return;
+        }
+        ovftotal++;
+        // A tenth of the budget of a clause: a no-overflow query for a product of two unknowns can
+        // burn all of it, and a check kept costs one compare in a debug build only.
+        auto keep = rlimit;
+        rlimit = keep / 10;
+        auto t0 = std::chrono::steady_clock::now();
+        auto verdict = Query(ok, nullptr);
+        auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        rlimit = keep;
+        auto proved = verdict == 0;
+        if (report) {
+            auto file = ln.fileidx < (int)ast.sources.size() ? ast.sources[ln.fileidx].first.c_str() : "?";
+            fprintf(out, "overflow %s:%d: %s (%.1f ms)\n", file, ln.line,
+                    proved ? "proved free of overflow" : verdict == 2 ? "kept (unknown: rlimit)" : "kept", ms);
+        }
+        if (proved) { nochk = true; ovfproved++; }
+        (proved ? ovflines[{ ln.fileidx, ln.line }].first : ovflines[{ ln.fileidx, ln.line }].second)++;
+    }
+    // A loop invariant read at a state of the prover's choosing, not where the program evaluates it.
+    Z3_ast EInv(Node *cond) {
+        ovfoff++;
+        auto v = E(cond);
+        ovfoff--;
+        return v;
+    }
+
+    // A binary operator on values (u: the operands are unsigned).
+    Z3_ast BinOp(TType op, Z3_ast l, Z3_ast r, bool u) {
+        if (!l || !r) return nullptr;
+        if (op == T_EQ || op == T_NEQ) {
+            if (Z3_get_sort(c, l) != Z3_get_sort(c, r)) return nullptr;
+            auto e = Z3_mk_eq(c, l, r);
+            return op == T_EQ ? e : Z3_mk_not(c, e);
+        }
+        // A shift count may have any int type, and is masked to 0..width-1 (goose_spec §3).
+        if ((op == T_SHL || op == T_SHR) && IsBv(l) && IsBv(r)) {
+            auto w = Width(l), rw = Width(r);
+            r = rw > w ? Z3_mk_extract(c, w - 1, 0, r) : rw < w ? Z3_mk_zero_ext(c, w - rw, r) : r;
+            r = Z3_mk_bvand(c, r, Z3_mk_int64(c, w - 1, Z3_get_sort(c, l)));
+        }
+        if (!IsBv(l) || !IsBv(r) || Width(l) != Width(r)) return nullptr;
+        switch (op) {
+            case T_PLUS: return Z3_mk_bvadd(c, l, r);
+            case T_MINUS: return Z3_mk_bvsub(c, l, r);
+            case T_MUL: return Z3_mk_bvmul(c, l, r);
+            case T_DIV: return u ? Z3_mk_bvudiv(c, l, r) : Z3_mk_bvsdiv(c, l, r);
+            // Goose's % is Euclidean: the result is in [0, |r|), so smod by |r|
+            case T_MOD: {
+                if (u) return Z3_mk_bvurem(c, l, r);
+                auto zero = Z3_mk_int64(c, 0, Z3_get_sort(c, r));
+                auto absr = Z3_mk_ite(c, Z3_mk_bvslt(c, r, zero), Z3_mk_bvneg(c, r), r);
+                return Z3_mk_bvsmod(c, l, absr);
+            }
+            case T_BITAND: return Z3_mk_bvand(c, l, r);
+            case T_BITOR: return Z3_mk_bvor(c, l, r);
+            case T_XOR: return Z3_mk_bvxor(c, l, r);
+            case T_SHL: return Z3_mk_bvshl(c, l, r);
+            case T_SHR: return u ? Z3_mk_bvlshr(c, l, r) : Z3_mk_bvashr(c, l, r);
+            case T_LT: return u ? Z3_mk_bvult(c, l, r) : Z3_mk_bvslt(c, l, r);
+            case T_LTEQ: return u ? Z3_mk_bvule(c, l, r) : Z3_mk_bvsle(c, l, r);
+            case T_GT: return u ? Z3_mk_bvugt(c, l, r) : Z3_mk_bvsgt(c, l, r);
+            case T_GTEQ: return u ? Z3_mk_bvuge(c, l, r) : Z3_mk_bvsge(c, l, r);
+            default: return nullptr;
+        }
+    }
+
+    // Forget every variable a subtree may write, and every length: the state is then
+    // whatever any run of the subtree could leave.
+    void Havoc(Node *n) {
+        function<void(Node *)> walk = [&](Node *x) {
+            if (!x) return;
+            Step();
+            if (auto a = Is<Assign>(x)) { if (auto v = RootVar(a->lval)) { st.vals.erase(v); st.lens.erase(v); } }
+            if (auto id = Is<IncDec>(x)) { if (auto v = RootVar(id->lval)) st.vals.erase(v); }
+            if (auto d = Is<VarDecl>(x)) for (auto v : d->defs) if (v) st.vals.erase(v);
+            if (auto cl = Is<Call>(x)) {
+                Site site;
+                if (SiteOf(cl, site)) ForgetByEffects(site); else ForgetEffects();
+            }
+            x->Children(walk);
+        };
+        walk(n);
+        st.lens.clear();
+    }
+
+    // ---- statements: false when the path ends here
+
+    bool Exec(Node *n) {
+        if (!n) return true;
+        Step();
+        switch (n->nkind) {
+            case NK_Block: {
+                auto b = static_cast<Block *>(n);
+                for (auto s : b->stmts) if (!Exec(s)) return false;
+                if (b->tail) E(b->tail);
+                return true;
+            }
+            case NK_VarDecl: {
+                auto d = static_cast<VarDecl *>(n);
+                if (d->byref && d->defs.size() == 1 && d->inits.size() == 1) {
+                    auto id = Is<Ident>(StripRef(d->inits[0]));
+                    if (id && id->vdef && d->defs[0]) { st.alias[d->defs[0]] = id->vdef; return true; }
+                }
+                // Each initializer once (evaluating one twice doubles the work per level of
+                // nesting); `let a, b = f()` gives no modeled values.
+                vector<Z3_ast> vals;
+                for (auto init : d->inits) vals.push_back(E(init));
+                for (size_t i = 0; i < d->defs.size(); i++) {
+                    auto v = d->defs[i];
+                    if (!v) continue;
+                    auto val = d->inits.size() == d->defs.size() ? WidenTo(vals[i], d->inits[i], v->type) : nullptr;
+                    if (val) st.vals[v] = val; else st.vals.erase(v);
+                    // an array literal's length: [a, b] or [v; n]
+                    auto al = d->inits.size() == d->defs.size() ? Is<ArrayLit>(d->inits[i]) : nullptr;
+                    if (al && !al->capexpr) {
+                        auto n64 = al->fillcount ? To64(E(al->fillcount), al->fillcount)
+                                                 : Z3_mk_int64(c, (int64_t)al->elems.size(), Z3_mk_bv_sort(c, 64));
+                        if (n64) st.lens[v] = n64; else st.lens.erase(v);
+                    } else if (lastlen && lastcall == d->inits[i] && d->inits.size() == d->defs.size()) {
+                        st.lens[v] = lastlen;   // `let a = f(..)`: what f's ensures say of a's length
+                    } else {
+                        st.lens.erase(v);
+                    }
+                }
+                return true;
+            }
+            case NK_Assign: {
+                auto a = static_cast<Assign *>(n);
+                auto rhs = E(a->rhs);
+                auto id = Is<Ident>(a->lval);
+                auto v = RootVar(a->lval);
+                if (!v) return true;
+                // xs[i] = ...: the index is judged; an element write leaves xs's length alone.
+                if (auto ix = Is<Index>(a->lval); ix && Is<Ident>(ix->obj) && !a->pointee) {
+                    IndexCheck(ix);
+                    st.vals.erase(v);
+                    return true;
+                }
+                if (!id || a->pointee) { st.vals.erase(v); st.lens.erase(v); return true; }
+                Z3_ast val = nullptr;
+                if (a->op == T_ASSIGN) val = WidenTo(rhs, a->rhs, a->lval->exprtype);
+                else if (rhs) {
+                    auto cur = E(a->lval);
+                    static const map<TType, TType> base = {
+                        {T_PLUSEQ, T_PLUS}, {T_MINUSEQ, T_MINUS}, {T_MULEQ, T_MUL}, {T_DIVEQ, T_DIV},
+                        {T_MODEQ, T_MOD}, {T_ANDEQ, T_BITAND}, {T_OREQ, T_BITOR}, {T_XOREQ, T_XOR},
+                        {T_SHLEQ, T_SHL}, {T_SHREQ, T_SHR}};
+                    auto bo = base.find(a->op);
+                    if (cur && bo != base.end()) {
+                        if (IsBv(cur) && IsBv(rhs) && Width(rhs) < Width(cur))
+                            rhs = Widen(rhs, Unsigned(a->rhs), Width(cur));
+                        Overflow(bo->second, cur, rhs, a->lval->exprtype, a->nochk, a->line);
+                        val = BinOp(bo->second, cur, rhs, Unsigned(a->lval));
+                    }
+                }
+                if (val) st.vals[v] = val; else st.vals.erase(v);
+                return true;
+            }
+            case NK_IncDec: {
+                auto d = static_cast<IncDec *>(n);
+                auto v = RootVar(d->lval);
+                auto cur = Is<Ident>(d->lval) ? E(d->lval) : nullptr;
+                if (v && cur && IsBv(cur)) {
+                    auto one = Z3_mk_int64(c, 1, Z3_get_sort(c, cur));
+                    Overflow(d->op == T_INC ? T_PLUS : T_MINUS, cur, one, d->lval->exprtype, d->nochk, d->line);
+                    st.vals[v] = d->op == T_INC ? Z3_mk_bvadd(c, cur, one) : Z3_mk_bvsub(c, cur, one);
+                } else if (v) st.vals.erase(v);
+                return true;
+            }
+            case NK_IfExpr: return If(static_cast<IfExpr *>(n));
+            case NK_MatchExpr: {
+                auto goes = true;
+                MatchValue(static_cast<MatchExpr *>(n), goes);
+                return goes;
+            }
+            case NK_Return: {
+                for (auto v : static_cast<Return *>(n)->vals) E(v);
+                return false;
+            }
+            case NK_Break: case NK_Continue: return false;
+            case NK_Call: {
+                auto call = static_cast<Call *>(n);
+                if (call->builtin == B_ABORT || call->builtin == B_EXIT) return false;
+                if (call->builtin == B_ASSERT && call->args.size() == 1) {
+                    auto a = E(call->args[0]);
+                    if (IsBool(a)) st.pc.push_back(a);
+                    return true;
+                }
+                E(n);
+                return true;
+            }
+            case NK_InlineBlock: {
+                // An inlined call: its checks are judged on its body, where they stand; a
+                // `return` there leaves only the copy, so afterwards the state is the one
+                // before it with everything the copy writes unknown.
+                auto saved = st;
+                inl++;
+                Exec(static_cast<InlineBlock *>(n)->body);
+                inl--;
+                st = saved;
+                Havoc(n);
+                return true;
+            }
+            case NK_While: case NK_LoopExpr: case NK_ForLoop: return Loop(n);
+            default:
+                E(n);
+                return true;
+        }
+    }
+
+    // A loop: one pass over the body from a state where everything it writes is unknown
+    // covers every iteration; afterwards that is unknown again. What the loop itself says is
+    // kept: a for's counter lies in its range (bounds read once, before the loop), the index
+    // of `for x, i in xs` in 0..xs.len, a while's condition holds in its body, and after a
+    // while with no break its negation.
+    bool Loop(Node *n) {
+        auto f = Is<ForLoop>(n);
+        auto w = Is<While>(n);
+        Z3_ast lo = nullptr, hi = nullptr, arrlen = nullptr;
+        if (f && f->vdef && f->iterkind == IK_RANGE) {
+            if (auto r = Is<RangeExpr>(f->iter)) { lo = E(r->lo); hi = E(r->hi); }
+        } else if (f && f->vdef && f->iterkind == IK_COUNT) {
+            hi = E(f->iter);
+            if (IsBv(hi)) lo = Z3_mk_int64(c, 0, Z3_get_sort(c, hi));
+        } else if (f && f->idxdef) {
+            if (auto id = Is<Ident>(f->iter); id && id->vdef) arrlen = LenOf(Target(id->vdef));
+        }
+        // The invariants: the checks the parser put first in the body.
+        Block *loopbody = w ? w->body : f ? f->body : static_cast<LoopExpr *>(n)->body;
+        vector<IfExpr *> invs;
+        for (auto st0 : loopbody->stmts) {
+            auto ie = Is<IfExpr>(st0);
+            if (!ie || ie->contract != 3) break;
+            invs.push_back(ie);
+        }
+        vector<int> entry(invs.size(), 3);
+        vector<string> models(invs.size());
+        if (!invs.empty()) {
+            // On entry: the state before the loop, a for's counter at its first value.
+            auto keep = st;
+            if (f && f->vdef && lo) st.vals[f->vdef] = lo;
+            for (size_t k = 0; k < invs.size(); k++) {
+                auto p = EInv(invs[k]->cond);
+                entry[k] = IsBool(p) ? Query(p, &models[k]) : 3;
+            }
+            st = keep;
+        }
+        Havoc(n);
+        if (f && f->vdef) st.vals.erase(f->vdef);
+        if (f && f->idxdef) st.vals.erase(f->idxdef);
+        auto saved = st;
+        Node *body = nullptr;
+        if (w) {
+            auto cond = E(w->cond);
+            if (IsBool(cond)) st.pc.push_back(cond);
+            body = w->body;
+        } else if (auto l = Is<LoopExpr>(n)) {
+            body = l->body;
+        } else {
+            body = f->body;
+            if (IsBv(lo) && IsBv(hi) && Width(lo) == Width(hi)) {
+                auto i = E(f->vdef ? MakeIdent(f->vdef) : nullptr);
+                if (IsBv(i) && Width(i) == Width(lo)) {
+                    auto u = IsIntT(f->vdef->type) && IsUnsigned(f->vdef->type->intstorage);
+                    st.pc.push_back(u ? Z3_mk_bvule(c, lo, i) : Z3_mk_bvsle(c, lo, i));
+                    st.pc.push_back(u ? Z3_mk_bvult(c, i, hi) : Z3_mk_bvslt(c, i, hi));
+                }
+            }
+            if (arrlen) {
+                auto i = E(MakeIdent(f->idxdef));
+                if (IsBv(i) && Width(i) == 64) {
+                    st.pc.push_back(Z3_mk_bvult(c, i, arrlen));
+                    st.pc.push_back(Z3_mk_bvsge(c, i, Z3_mk_int64(c, 0, Z3_get_sort(c, i))));
+                }
+            }
+        }
+        auto counter = f && f->vdef ? E(MakeIdent(f->vdef)) : nullptr;
+        auto goes = Exec(body);
+        // Kept by the body: after one pass (the counter one further), each still holds.
+        // A `continue` ends paths this walk does not follow back, so it is not proved then.
+        vector<int> kept(invs.size(), 3);
+        if (!invs.empty() && goes && !HasContinue(body)) {
+            if (f && f->vdef && IsBv(counter))
+                st.vals[f->vdef] = Z3_mk_bvadd(c, counter, Z3_mk_int64(c, 1, Z3_get_sort(c, counter)));
+            for (size_t k = 0; k < invs.size(); k++) {
+                auto p = EInv(invs[k]->cond);
+                string m;
+                kept[k] = IsBool(p) ? Query(p, &m) : 3;
+                if (models[k].empty()) models[k] = m;
+            }
+        }
+        st = saved;
+        Havoc(n);
+        auto nobreak = !HasBreak(body);
+        if (w && nobreak) {
+            auto cond = E(w->cond);
+            if (IsBool(cond)) st.pc.push_back(Z3_mk_not(c, cond));
+        }
+        // After the loop a proved invariant still holds, a for's counter at its end. Read
+        // before the verdicts: a proved check's condition becomes `true`.
+        if (f && f->vdef && hi) st.vals[f->vdef] = hi;
+        for (size_t k = 0; k < invs.size(); k++)
+            if (entry[k] == 0 && kept[k] == 0 && nobreak) {
+                auto p = EInv(invs[k]->cond);
+                if (IsBool(p)) st.pc.push_back(p);
+            }
+        for (size_t k = 0; k < invs.size(); k++) {
+            auto ok = entry[k] == 0 && kept[k] == 0;
+            Verdict(invs[k], ok ? 0 : max(entry[k], kept[k]), models[k],
+                    ok || max(entry[k], kept[k]) != 1 ? nullptr : entry[k] != 0 ? "kept (not proved on entry)" : "kept (not proved kept by the body)");
+        }
+        return true;
+    }
+
+    static bool HasContinue(Node *n) {
+        auto found = false;
+        function<void(Node *)> walk = [&](Node *x) {
+            if (found || !x) return;
+            if (Is<Continue>(x)) { found = true; return; }
+            x->Children(walk);
+        };
+        walk(n);
+        return found;
+    }
+
+    // An Ident reading v, for evaluating a variable the AST binds without one (a loop's counter).
+    Node *MakeIdent(VarDef *v) {
+        auto id = ast.New<Ident>(v->line, v->name);
+        id->vdef = v;
+        id->exprtype = v->type;
+        return id;
+    }
+
+    static bool HasBreak(Node *n) {
+        auto found = false;
+        function<void(Node *)> walk = [&](Node *x) {
+            if (found || !x) return;
+            if (Is<Break>(x)) { found = true; return; }
+            x->Children(walk);
+        };
+        walk(n);
+        return found;
+    }
+
+    bool If(IfExpr *ife) {
+        auto goes = true;
+        IfValue(ife, goes);
+        return goes;
+    }
+
+    // A branch of an if or match: false when its path ends; v gets its value (null if none).
+    bool Branch(Node *b, Z3_ast &v) {
+        v = nullptr;
+        if (!b) return true;
+        if (auto blk = Is<Block>(b)) {
+            for (auto s : blk->stmts) if (!Exec(s)) return false;
+            v = blk->tail ? E(blk->tail) : nullptr;
+            return true;
+        }
+        if (auto ei = Is<IfExpr>(b)) {
+            auto goes = true;
+            v = IfValue(ei, goes);
+            return goes;
+        }
+        if (auto em = Is<MatchExpr>(b)) {
+            auto goes = true;
+            v = MatchValue(em, goes);
+            return goes;
+        }
+        if (Is<Return>(b) || Is<Break>(b) || Is<Continue>(b) || Is<Assign>(b) ||
+            Is<IncDec>(b) || Is<VarDecl>(b) || Is<While>(b) || Is<ForLoop>(b) || Is<EarlyBlock>(b))
+            return Exec(b);
+        v = E(b);
+        return true;
+    }
+
+    // An if, as a statement or a value: both branches walked, the states merged, and the
+    // value ite(cond, then, else) where both branches have one.
+    Z3_ast IfValue(IfExpr *ife, bool &goes) {
+        goes = true;
+        auto cond = E(ife->cond);
+        if (ife->contract == 3) {   // an invariant at its loop's head: Loop judges it
+            if (IsBool(cond)) st.pc.push_back(cond);
+            return nullptr;
+        }
+        if (ife->contract) {
+            Judge(ife, cond);
+            if (IsBool(cond)) st.pc.push_back(cond);   // the program aborts otherwise
+            return nullptr;
+        }
+        auto before = st;
+        if (IsBool(cond)) st.pc.push_back(cond);
+        Z3_ast tv = nullptr, ev = nullptr;
+        auto thengoes = Branch(ife->thenb, tv);
+        if (tv && ife->thenb) tv = WidenTo(tv, ife->thenb, ife->exprtype);
+        auto thenst = st;
+        st = before;
+        if (IsBool(cond)) st.pc.push_back(Z3_mk_not(c, cond));
+        auto elsegoes = Branch(ife->elseb, ev);
+        if (ev && ife->elseb) ev = WidenTo(ev, ife->elseb, ife->exprtype);
+        if (!thengoes && !elsegoes) { goes = false; return nullptr; }
+        if (!thengoes) return ev;              // the else state goes on
+        if (!elsegoes) { st = thenst; return tv; }
+        // Both go on: a variable keeps a value only where both branches know it.
+        State m;
+        m.pc = before.pc;
+        // What a branch learned (an assumed ensures, a kept check) holds under its own condition.
+        auto learned = [&](State &b, Z3_ast guard) {
+            auto from = before.pc.size() + 1;   // the branch condition was pushed first
+            if (b.pc.size() <= from) return;
+            m.pc.push_back(Z3_mk_implies(c, guard, Z3_mk_and(c, (unsigned)(b.pc.size() - from), b.pc.data() + from)));
+        };
+        if (IsBool(cond)) {
+            learned(thenst, cond);
+            learned(st, Z3_mk_not(c, cond));
+        }
+        for (auto &[v, x] : thenst.vals) {
+            auto it = st.vals.find(v);
+            if (it == st.vals.end()) continue;
+            if (x == it->second) m.vals[v] = x;
+            else if (IsBool(cond) && Z3_get_sort(c, x) == Z3_get_sort(c, it->second))
+                m.vals[v] = Z3_mk_ite(c, cond, x, it->second);
+        }
+        for (auto &[v, l] : thenst.lens) {
+            auto it = st.lens.find(v);
+            if (it != st.lens.end() && it->second == l) m.lens[v] = l;
+        }
+        for (auto &[v, a] : thenst.alias) {
+            auto it = st.alias.find(v);
+            if (it != st.alias.end() && it->second == a) m.alias[v] = a;
+        }
+        st = m;
+        if (tv && ev && IsBool(cond) && Z3_get_sort(c, tv) == Z3_get_sort(c, ev))
+            return tv == ev ? tv : Z3_mk_ite(c, cond, tv, ev);
+        return nullptr;
+    }
+
+    // A match, as a statement or a value: each arm runs under first-match complement
+    // narrowing (!C_0 && ... && !C_{k-1} && C_k), surviving arm states and values merge
+    // via nested ite. Works for both integer ranges/literals and enum variants.
+    Z3_ast MatchValue(MatchExpr *m, bool &goes) {
+        goes = true;
+        auto sv = E(m->scrutinee);
+        auto stt = m->scrutinee->exprtype;
+        TypeExpr *et = nullptr;
+        if (stt && stt->kind == TY_REF && stt->ref && stt->ref->sub && stt->ref->sub->kind == TY_ENUM)
+            et = stt->ref->sub;
+        else if (stt && stt->kind == TY_ENUM)
+            et = stt;
+        auto isint = !et && IsBv(sv) && stt && IsIntT(stt);
+        auto uns = isint && IsUnsigned(stt->intstorage);
+        auto svsort = isint ? Z3_get_sort(c, sv) : nullptr;
+        Z3_ast etag = nullptr;
+        Z3_sort esort = nullptr;
+        auto en = et && et->enu ? et->enu->en : nullptr;
+        if (en && !en->variants.empty()) {
+            esort = Z3_mk_bv_sort(c, 64);
+            etag = Z3_mk_fresh_const(c, "tag", esort);
+            if (freshlog) freshlog->push_back(etag);
+            st.pc.push_back(Z3_mk_bvult(c, etag, Z3_mk_unsigned_int64(c, (uint64_t)en->variants.size(), esort)));
+        }
+        auto before = st;
+        auto mkint = [&](int64_t v) {
+            return uns ? Z3_mk_unsigned_int64(c, (uint64_t)v, svsort)
+                       : Z3_mk_int64(c, v, svsort);
+        };
+        auto andall = [&](const vector<Z3_ast> &xs) -> Z3_ast {
+            if (xs.empty()) return Z3_mk_true(c);
+            if (xs.size() == 1) return xs[0];
+            return Z3_mk_and(c, (unsigned)xs.size(), xs.data());
+        };
+        struct ArmRes { Z3_ast guard; State st; size_t basepc; Z3_ast val; };
+        vector<ArmRes> surv;
+        vector<Z3_ast> negated;
+        auto allguarded = isint || etag != nullptr;
+        for (auto &arm : m->arms) {
+            Z3_ast cond = nullptr;
+            if (arm.pat.kind == P_WILDCARD) {
+                cond = Z3_mk_true(c);
+            } else if (isint) {
+                vector<Z3_ast> disj;
+                for (auto &r : arm.ranges) {
+                    if (r.lo == r.hi) disj.push_back(Z3_mk_eq(c, sv, mkint(r.lo)));
+                    else disj.push_back(And(
+                        uns ? Z3_mk_bvuge(c, sv, mkint(r.lo)) : Z3_mk_bvsge(c, sv, mkint(r.lo)),
+                        uns ? Z3_mk_bvule(c, sv, mkint(r.hi)) : Z3_mk_bvsle(c, sv, mkint(r.hi))));
+                }
+                if (disj.size() == 1) cond = disj[0];
+                else if (disj.size() > 1) cond = Z3_mk_or(c, (unsigned)disj.size(), disj.data());
+            } else if (etag && en) {
+                vector<Z3_ast> disj;
+                for (auto *v : arm.variants) {
+                    auto vi = en->VariantIndex(v);
+                    disj.push_back(Z3_mk_eq(c, etag, Z3_mk_unsigned_int64(c, (uint64_t)vi, esort)));
+                }
+                if (disj.size() == 1) cond = disj[0];
+                else if (disj.size() > 1) cond = Z3_mk_or(c, (unsigned)disj.size(), disj.data());
+            }
+            st = before;
+            if (arm.binder) {
+                st.vals.erase(arm.binder);
+                st.lens.erase(arm.binder);
+                st.alias.erase(arm.binder);
+            }
+            vector<Z3_ast> gparts = negated;
+            if (arm.pat.kind != P_WILDCARD && IsBool(cond)) gparts.push_back(cond);
+            for (auto g : gparts) st.pc.push_back(g);
+            auto guard = allguarded ? andall(gparts) : nullptr;
+            auto basepc = st.pc.size();
+            Z3_ast av = nullptr;
+            auto agoes = Branch(arm.body, av);
+            if (av && arm.body) av = WidenTo(av, arm.body, m->exprtype);
+            if (agoes) surv.push_back({ guard, st, basepc, av });
+            if (arm.pat.kind != P_WILDCARD) {
+                if (IsBool(cond)) negated.push_back(Z3_mk_not(c, cond));
+                else allguarded = false;
+            }
+        }
+        if (surv.empty()) { goes = false; return nullptr; }
+        if (surv.size() == 1) { st = std::move(surv[0].st); return surv[0].val; }
+        State ms;
+        ms.pc = before.pc;
+        if (allguarded && surv.size() < m->arms.size()) {
+            vector<Z3_ast> sgs;
+            for (auto &a : surv) sgs.push_back(a.guard);
+            ms.pc.push_back(Z3_mk_or(c, (unsigned)sgs.size(), sgs.data()));
+        }
+        for (auto &a : surv) {
+            if (allguarded && a.st.pc.size() > a.basepc)
+                ms.pc.push_back(Z3_mk_implies(c, a.guard,
+                    Z3_mk_and(c, (unsigned)(a.st.pc.size() - a.basepc), a.st.pc.data() + a.basepc)));
+        }
+        auto merge_map = [&](auto getmap, auto &dst) {
+            auto &first = getmap(surv[0].st);
+            for (auto &[v, x0] : first) {
+                auto same = true, ok = true;
+                auto s0 = Z3_get_sort(c, x0);
+                for (size_t k = 1; k < surv.size(); k++) {
+                    auto &mp = getmap(surv[k].st);
+                    auto it = mp.find(v);
+                    if (it == mp.end() || Z3_get_sort(c, it->second) != s0) { ok = false; break; }
+                    if (it->second != x0) same = false;
+                }
+                if (!ok) continue;
+                if (same) { dst[v] = x0; continue; }
+                if (!allguarded) continue;
+                auto acc = getmap(surv.back().st).at(v);
+                for (size_t k = surv.size() - 1; k-- > 0;)
+                    acc = Z3_mk_ite(c, surv[k].guard, getmap(surv[k].st).at(v), acc);
+                dst[v] = acc;
+            }
+        };
+        merge_map([](State &s) -> auto & { return s.vals; }, ms.vals);
+        merge_map([](State &s) -> auto & { return s.lens; }, ms.lens);
+        for (auto &[v, a0] : surv[0].st.alias) {
+            auto same = true;
+            for (size_t k = 1; k < surv.size(); k++) {
+                auto it = surv[k].st.alias.find(v);
+                if (it == surv[k].st.alias.end() || it->second != a0) { same = false; break; }
+            }
+            if (same) ms.alias[v] = a0;
+        }
+        st = std::move(ms);
+        if (surv[0].val) {
+            auto same = true, ok = true;
+            auto s0 = Z3_get_sort(c, surv[0].val);
+            for (size_t k = 1; k < surv.size(); k++) {
+                if (!surv[k].val || Z3_get_sort(c, surv[k].val) != s0) { ok = false; break; }
+                if (surv[k].val != surv[0].val) same = false;
+            }
+            if (ok && same) return surv[0].val;
+            if (ok && allguarded) {
+                auto acc = surv.back().val;
+                for (size_t k = surv.size() - 1; k-- > 0;)
+                    acc = Z3_mk_ite(c, surv[k].guard, surv[k].val, acc);
+                return acc;
+            }
+        }
+        return nullptr;
+    }
+
+    // A bounds check BCE kept: proved from the path's facts (requires, invariants, loop
+    // ranges), codegen drops it, and a loop without kept checks can vectorize
+    // (research_simd_parallel.md). Kept, it holds after: the program aborts otherwise.
+    int idxtotal = 0, idxproved = 0;
+    map<pair<int, int>, pair<int, int>> idxlines;   // (file, line) -> (proved, kept), for z3: annotations
+    void IndexCheck(Index *ix) {
+        auto i = To64(E(ix->idx), ix->idx);
+        auto t = ix->obj->exprtype;
+        if (ix->nobc || !IsBv(i) || !t || (t->kind != TY_ARRAY && t->kind != TY_SLICE)) return;
+        auto len = LenOf(Target(static_cast<Ident *>(ix->obj)->vdef));
+        auto in = And(Z3_mk_bvsge(c, i, Z3_mk_int64(c, 0, Z3_get_sort(c, i))), Z3_mk_bvslt(c, i, len));
+        if (!dry) {
+            idxtotal++;
+            auto ok = Query(in, nullptr) == 0;
+            if (ok) { ix->nobc = true; idxproved++; }
+            auto &l = ix->Origin()->line;
+            auto &o = idxlines[{ l.fileidx, l.line }];
+            (ok ? o.first : o.second)++;
+        }
+        st.pc.push_back(in);
+    }
+
+    // Does the path condition imply cond? 0 proved, 1 not (model: one the abstraction
+    // allows), 2 unknown (rlimit).
+    int Query(Z3_ast cond, string *model) {
+        auto s = Z3_mk_solver(c);
+        Z3_solver_inc_ref(c, s);
+        auto p = Z3_mk_params(c);
+        Z3_params_inc_ref(c, p);
+        Z3_params_set_uint(c, p, Z3_mk_string_symbol(c, "rlimit"), rlimit);
+        Z3_solver_set_params(c, s, p);
+        for (auto a : st.pc) Z3_solver_assert(c, s, a);
+        Z3_solver_assert(c, s, Z3_mk_not(c, cond));
+        auto r = Z3_solver_check(c, s);
+        if (r == Z3_L_TRUE && model) {
+            auto m = Z3_solver_get_model(c, s);
+            Z3_model_inc_ref(c, m);
+            *model = Z3_model_to_string(c, m);
+            Z3_model_dec_ref(c, m);
+        }
+        Z3_params_dec_ref(c, p);
+        Z3_solver_dec_ref(c, s);
+        return r == Z3_L_FALSE ? 0 : r == Z3_L_TRUE ? 1 : 2;
+    }
+
+    // Record a check's outcome: proved drops it (its condition becomes true).
+    void Verdict(IfExpr *ife, int r, const string &model, const char *why = nullptr, bool atcalls = false) {
+        if (dry) {
+            if (r == 1) dry->insert(ife);
+            return;
+        }
+        total++;
+        const char *what = ife->contract == 1 ? "requires" : ife->contract == 2 ? "ensures" : "invariant";
+        if (r == 0) {
+            proven++;
+            auto v = Vacuous(ife);
+            auto t = ast.New<BoolLit>(ife->cond->line, true);
+            t->exprtype = ife->cond->exprtype;
+            ife->cond = t;
+            Note(ife, true);
+            if (v != 2) vacuous++;
+            auto &l = ife->Origin()->line;
+            vacuity[{ l.fileidx, l.line }][v]++;
+            Report(ife, what, v == 0 ? "proved vacuously: the clause holds for any values"
+                            : v == 1 ? "proved vacuously: the check is unreachable"
+                            : atcalls ? "proved at every call" : "proved", nullptr);
+            return;
+        }
+        (r == 1 ? refuted : unknown)++;
+        Note(ife, false);
+        auto verdict = why ? why : r == 1 ? "kept (not proved)" : r == 2 ? "kept (unknown: rlimit)" : "kept (not modeled)";
+        Report(ife, what, verdict, model.empty() ? nullptr : model.c_str());
+    }
+
+    // Is the clause implied by the path condition? Proven: the check's condition becomes true.
+    void Judge(IfExpr *ife, Z3_ast cond) {
+        string model;
+        auto r = IsBool(cond) ? Query(cond, &model) : 3;
+        // A function's own entry check waits for the verdicts of its calls (Finish).
+        if (r != 0 && ife->contract == 1 && !inl && !dry && cur && Closed(cur)) {
+            entries.push_back({ cur, ife, r, model });
+            return;
+        }
+        Verdict(ife, r, model);
+    }
+
+    // A proof that says nothing (design note 1.6, V1): the check point is unreachable, or the
+    // clause holds for any values of what it names, read before the body gave them values.
+    // 0: holds for any values, 1: unreachable, 2: not vacuous (the index into `vacuity`).
+    int Vacuous(IfExpr *ife) {
+        if (Query(Z3_mk_false(c), nullptr) == 0) return 1;
+        auto keep = st;
+        st = State {};
+        ovfoff++;
+        auto q = E(ife->cond);
+        ovfoff--;
+        auto r = IsBool(q) ? Query(q, nullptr) : 1;
+        st = keep;
+        return r == 0 ? 0 : 2;
+    }
+
+    void Note(IfExpr *ife, bool ok) {
+        auto &l = ife->Origin()->line;
+        auto &o = lineout[{ l.fileidx, l.line }];
+        (ok ? o.first : o.second)++;
+    }
+
+    // `// contract:proved` on a clause's line: no copy of its check is kept (each proved here,
+    // or folded away by the optimizer); `// contract:kept`: every copy is kept. The number of
+    // failures. Like the bce annotations, these describe -O1.
+    int VerifyAnnotations() {
+        auto fails = 0;
+        for (size_t fi = 0; fi < ast.sources.size(); fi++) {
+            auto &src = *ast.sources[fi].second;
+            auto line = 1;
+            size_t pos = 0;
+            while (pos <= src.size()) {
+                auto eol = src.find('\n', pos);
+                auto sv = string_view(src).substr(pos, (eol == string::npos ? src.size() : eol) - pos);
+                auto want = sv.find("contract:proved") != string_view::npos ? 1
+                          : sv.find("contract:kept") != string_view::npos ? 2
+                          : sv.find("contract:vacuous") != string_view::npos ? 3 : 0;
+                if (want) {
+                    auto it = lineout.find({ (int)fi, line });
+                    auto pr = it == lineout.end() ? 0 : it->second.first;
+                    auto kp = it == lineout.end() ? 0 : it->second.second;
+                    // proved: no copy kept (proved here, or folded away by the optimizer) and no
+                    // clause vacuous; vacuous: no copy kept, and the clause holds for any values
+                    // or every proved copy is unreachable
+                    auto vi = vacuity.find({ (int)fi, line });
+                    auto vac = vi != vacuity.end() &&
+                               (vi->second[0] > 0 || (vi->second[1] > 0 && vi->second[2] == 0));
+                    if (want == 2 ? !(kp > 0 && pr == 0) : kp != 0 || vac != (want == 3)) {
+                        fprintf(stderr, "contracts-test: %s:%d: annotated %s, but %d proved%s / %d kept\n",
+                                ast.sources[fi].first.c_str(), line,
+                                want == 1 ? "contract:proved" : want == 2 ? "contract:kept" : "contract:vacuous",
+                                pr, vac ? " (vacuously)" : "", kp);
+                        fails++;
+                    }
+                }
+                // `// z3:elide`: every bounds check BCE kept on the line is proved here; `// z3:keep`:
+                // every one is kept.
+                auto zwant = sv.find("z3:elide") != string_view::npos ? 1
+                           : sv.find("z3:keep") != string_view::npos ? 2 : 0;
+                if (zwant) {
+                    auto it = idxlines.find({ (int)fi, line });
+                    auto pr = it == idxlines.end() ? 0 : it->second.first;
+                    auto kp = it == idxlines.end() ? 0 : it->second.second;
+                    if (zwant == 1 ? pr == 0 || kp != 0 : kp == 0 || pr != 0) {
+                        fprintf(stderr, "contracts-test: %s:%d: annotated %s, but %d proved / %d kept\n",
+                                ast.sources[fi].first.c_str(), line, zwant == 1 ? "z3:elide" : "z3:keep",
+                                pr, kp);
+                        fails++;
+                    }
+                }
+                // `// z3:nochk`: every signed + - * on the line is proved free of overflow (a debug
+                // build drops its check); `// z3:chk`: every one keeps it.
+                auto owant = sv.find("z3:nochk") != string_view::npos ? 1
+                           : sv.find("z3:chk") != string_view::npos ? 2 : 0;
+                if (owant) {
+                    auto it = ovflines.find({ (int)fi, line });
+                    auto pr = it == ovflines.end() ? 0 : it->second.first;
+                    auto kp = it == ovflines.end() ? 0 : it->second.second;
+                    if (owant == 1 ? pr == 0 || kp != 0 : kp == 0 || pr != 0) {
+                        fprintf(stderr, "contracts-test: %s:%d: annotated %s, but %d proved / %d kept\n",
+                                ast.sources[fi].first.c_str(), line, owant == 1 ? "z3:nochk" : "z3:chk", pr, kp);
+                        fails++;
+                    }
+                }
+                // `// mutants:killed`: every mutant on the line is killed; `// mutants:survive`:
+                // at least one survives. Only checked when the mutants were made.
+                // `// mutants:broken` on a clause: some mutant makes it fail; `// mutants:unbroken`: none.
+                auto bwant = sv.find("mutants:broken") != string_view::npos ? 1
+                           : sv.find("mutants:unbroken") != string_view::npos ? 2 : 0;
+                if (bwant && !mutants.empty()) {
+                    auto it = breaks.find({ (int)fi, line });
+                    auto n = it == breaks.end() ? -1 : it->second;
+                    if (n < 0 || (bwant == 1) != (n > 0)) {
+                        fprintf(stderr, "contracts-test: %s:%d: annotated %s, but %d mutant(s) break it\n",
+                                ast.sources[fi].first.c_str(), line,
+                                bwant == 1 ? "mutants:broken" : "mutants:unbroken", n);
+                        fails++;
+                    }
+                }
+                auto mwant = sv.find("mutants:killed") != string_view::npos ? 1
+                           : sv.find("mutants:survive") != string_view::npos ? 2 : 0;
+                if (mwant && !mutants.empty()) {
+                    int k = 0, s = 0;
+                    for (auto &m : mutants)
+                        if (m.file == (int)fi && m.line == line) (m.killed ? k : s)++;
+                    if (mwant == 1 ? s != 0 || k == 0 : s == 0) {
+                        fprintf(stderr, "contracts-test: %s:%d: annotated %s, but %d killed / %d survived\n",
+                                ast.sources[fi].first.c_str(), line,
+                                mwant == 1 ? "mutants:killed" : "mutants:survive", k, s);
+                        fails++;
+                    }
+                }
+                if (eol == string::npos) break;
+                pos = eol + 1;
+                line++;
+            }
+        }
+        return fails;
+    }
+
+    void Report(IfExpr *ife, const char *what, const char *verdict, const char *model) {
+        if (!report) return;
+        auto &l = ife->Origin()->line;
+        auto file = l.fileidx < (int)ast.sources.size() ? ast.sources[l.fileidx].first.c_str() : "?";
+        fprintf(out, "contract %s:%d: %s %s", file, l.line, what, verdict);
+        if (model) {
+            string m = model;
+            for (auto &ch : m) if (ch == '\n') ch = ' ';
+            // a model of the abstraction: a real failure where nothing was made unknown
+            fprintf(out, ", the model allows %s", m.c_str());
+        }
+        fprintf(out, "\n");
+    }
+};
+
+}  // namespace goose
+#endif

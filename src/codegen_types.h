@@ -270,7 +270,7 @@ inline CodeGen::Layout CodeGen::LayoutFields(const vector<Field> &fields,
             continue;
         }
         lo.offs.push_back(off);
-        off += FixedSize(ftypes[i]);
+        off += FieldSize(ftypes[i]);
     }
     lo.size = off;
     return lo;
@@ -330,6 +330,24 @@ inline int64_t CodeGen::FixedSize(TypeExpr *t) {
         }
         default: assert(false); return 0;
     }
+}
+
+inline bool CodeGen::ZeroField(TypeExpr *t) {
+    return t->kind == TY_STRUCT && IsFix(t) && StructLayout(SI(t)).size == 0;
+}
+
+inline bool CodeGen::VariantEmpty(EnumInst *ei, int vi) {
+    return EmptyLayout(ei->en->variants[vi].fields) ||
+           (ei->allfixed && VariantLayout(ei, vi).size == 0);
+}
+
+inline string CodeGen::FieldC(const string &obj, const vector<Field> &fields,
+                                 const vector<TypeExpr *> &ftypes, size_t i) {
+    auto ft = ftypes[i];
+    if (!ZeroField(ft)) return cat(obj, ".", Sanitize(fields[i].name));
+    auto name = cat("gs_zv_", Mangle(ft));
+    if (zerovars.insert(name).second) Append(data, "static ", CT(ft), " ", name, ";", "\n");
+    return name;
 }
 
 // ------------------------------------------------------------------
@@ -598,7 +616,9 @@ inline string CodeGen::CT(TypeExpr *t, bool unaligned) {
         case TY_STRUCT: {
             auto si = SI(t);
             Append(d, "struct ", name, " {\n");
-            if (EmptyLayout(si->st->fields)) Append(d, "    uint8_t gs_empty;\n");
+            // A struct whose layout counts no bytes (no fields, or only zero-size
+            // ones) takes the one byte C gives it.
+            if (EmptyLayout(si->st->fields) || ZeroField(t)) Append(d, "    uint8_t gs_empty;\n");
             else if (si->st->isroot) {
                 for (size_t i = 0; i < si->ftypes.size(); i++) {
                     if (!si->ftypes[i]) continue;
@@ -615,7 +635,7 @@ inline string CodeGen::CT(TypeExpr *t, bool unaligned) {
             auto vi = ei->en->VariantIndex(t->var->variant);
             auto &v = ei->en->variants[vi];
             Append(d, "struct ", name, " {\n");
-            if (EmptyLayout(v.fields)) Append(d, "    uint8_t gs_empty;\n");
+            if (VariantEmpty(ei, vi)) Append(d, "    uint8_t gs_empty;\n");
             else EmitCFields(d, v.fields, ei->vftypes[vi]);
             Append(d, "};\n");
             break;
@@ -627,7 +647,7 @@ inline string CodeGen::CT(TypeExpr *t, bool unaligned) {
             Append(d, "struct ", name, " {\n    ", IntCT(TagStore(ei->en), false), " tag;\n");
             string members;
             for (size_t vi = 0; vi < ei->en->variants.size(); vi++) {
-                if (EmptyLayout(ei->en->variants[vi].fields)) continue;
+                if (VariantEmpty(ei, vi)) continue;
                 auto vt = VariantType(t, (int)vi);
                 Append(members, "        ", CT(vt), " v_",
                        Sanitize(ei->en->variants[vi].name), ";\n");
@@ -688,6 +708,7 @@ inline void CodeGen::EmitCFields(string &d, const vector<Field> &fields,
             if (sz > 0) Append(d, "    uint8_t gs_pad", npad++, "[", sz, "];\n");
             continue;
         }
+        if (ZeroField(ftypes[i])) continue;
         Append(d, "    ", CT(ftypes[i], false), " ", Sanitize(f.name), ";\n");
     }
     for (auto i = n; i < fields.size(); i++) {
@@ -805,7 +826,7 @@ inline void CodeGen::EmitSizeWalk(string &b, TypeExpr *t, const string &q) {
                         if (f.padsize > 0) Append(b, "    ", q, " += ", f.padsize, ";\n");
                         continue;
                     }
-                    EmitSizeWalk(b, (*run.ftypes)[i], q);
+                    if (!ZeroField((*run.ftypes)[i])) EmitSizeWalk(b, (*run.ftypes)[i], q);
                 }
             }
             return;
@@ -857,7 +878,7 @@ inline int64_t CodeGen::MinBytes(TypeExpr *t, bool zero) {
                 for (size_t i = 0; i < run.fields->size(); i++) {
                     auto &f = (*run.fields)[i];
                     if (f.ispad) { if (f.padsize > 0) n += f.padsize; continue; }
-                    n += MinBytes((*run.ftypes)[i], zero);
+                    n += ZeroField((*run.ftypes)[i]) ? 0 : MinBytes((*run.ftypes)[i], zero);
                 }
             }
             return n;
@@ -1012,6 +1033,7 @@ inline void CodeGen::EmitVerifyFields(string &b, const vector<Field> &fields,
             }
             continue;
         }
+        if (ZeroField(ftypes[i])) continue;
         if (lo && !NeedsVerifyWalk(ftypes[i])) continue;
         if (lo) Append(b, "    ", q, " = ", start, " + ", lo->offs[i], ";\n");
         EmitVerifyWalk(b, ftypes[i], elem, q, links);
@@ -1407,7 +1429,7 @@ inline void CodeGen::EmitEqFixed(string &bo, TypeExpr *t) {
             auto si = SI(t);
             for (size_t i = 0; i < si->st->fields.size(); i++) {
                 auto &f = si->st->fields[i];
-                if (f.ispad) continue;
+                if (f.ispad || ZeroField(si->ftypes[i])) continue;
                 auto fn = Sanitize(f.name);
                 Append(bo, "    if (!", EqX(si->ftypes[i], cat("a->", fn), cat("b->", fn)),
                        ") return 0;\n");
@@ -1420,7 +1442,7 @@ inline void CodeGen::EmitEqFixed(string &bo, TypeExpr *t) {
             auto vi = ei->en->VariantIndex(t->var->variant);
             auto &v = ei->en->variants[vi];
             for (size_t i = 0; i < v.fields.size(); i++) {
-                if (v.fields[i].ispad) continue;
+                if (v.fields[i].ispad || ZeroField(ei->vftypes[vi][i])) continue;
                 auto fn = Sanitize(v.fields[i].name);
                 Append(bo, "    if (!", EqX(ei->vftypes[vi][i], cat("a->", fn),
                                             cat("b->", fn)), ") return 0;\n");
@@ -1432,7 +1454,7 @@ inline void CodeGen::EmitEqFixed(string &bo, TypeExpr *t) {
             auto ei = EIOf(t);
             Append(bo, "    if (a->tag != b->tag) return 0;\n    switch (a->tag) {\n");
             for (size_t vi = 0; vi < ei->en->variants.size(); vi++) {
-                if (EmptyLayout(ei->en->variants[vi].fields)) continue;
+                if (VariantEmpty(ei, vi)) continue;
                 auto un = cat("u.v_", Sanitize(ei->en->variants[vi].name));
                 auto tagk = TagConst(ei, (int)vi);
                 auto eq = EqX(VariantType(t, (int)vi), cat("a->", un), cat("b->", un));
@@ -1604,7 +1626,8 @@ inline void CodeGen::EmitEqWalk(string &bo, TypeExpr *t, const string &pa, const
                 for (size_t i = 0; i < run.fields->size(); i++) {
                     auto &f = (*run.fields)[i];
                     if (!f.ispad) {
-                        EmitEqWalk(bo, (*run.ftypes)[i], pa, pb, depth);
+                        if (!ZeroField((*run.ftypes)[i]))
+                            EmitEqWalk(bo, (*run.ftypes)[i], pa, pb, depth);
                     } else if (f.padsize > 0) {
                         // Stepped over, never compared (§4.5). A bare pad has
                         // no bytes in a bytes layout.

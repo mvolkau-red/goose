@@ -54,7 +54,7 @@ inline string GenericsText(const vector<GenericParam> &gs) {
 
 // A type's declaration as its header line.
 inline string DeclDetail(const SStruct *st) {
-    return cat(st->isroot ? "root " : "", "struct ", st->qname, GenericsText(st->generics));
+    return cat(st->isroot ? "root " : st->issoa ? "soa " : "", "struct ", st->qname, GenericsText(st->generics));
 }
 inline string DeclDetail(const SEnum *en) { return cat("enum ", en->qname, GenericsText(en->generics)); }
 inline string DeclDetail(const SAlias *al) { return cat("type ", al->qname, " = ", TypeText(al->type)); }
@@ -134,6 +134,8 @@ inline string FnHeader(const SFunction *sf) {
     }
     if (sf->isexport) s += "export ";
     if (sf->isextern) s += "extern ";
+    if (sf->trusted) s += "trusted ";
+    if (sf->ispure) s += "pure ";
     if (sf->checkfree && !sf->isnested) s += "checkfree ";
     if (sf->isinline) s += "inline ";
     if (sf->issimd) s += "simd ";
