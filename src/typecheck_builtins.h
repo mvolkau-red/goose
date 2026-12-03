@@ -9,6 +9,16 @@ namespace goose {
 // ------------------------------------------------------------------
 // Builtins (§3.7, §9.3, §11.2) and array members (§3.3, §5.4).
 
+inline Val TypeCheck::CheckElemSliceArg(Call *c, const char *op, Node *arg, TypeExpr *elem,
+                                        TypeExpr *what) {
+    auto sv = CheckV(arg, nullptr);
+    if (IsPlainRef(sv.type) && sv.type->ref->sub->kind == TY_SLICE) sv = DecayRef(sv);
+    arg->exprtype = sv.type;
+    if (sv.type->kind != TY_SLICE || !TypeEq(sv.type->sub, elem))
+        Error(c, cat(".", op, " takes a slice of ", TypeStr(what), ", got ", TypeStr(sv.type)));
+    return sv;
+}
+
 // One entry for every builtin (builtins.h), for both spellings — f(a, b)
 // and a.f(b) arrive with a uniform argument list (receiver first). The
 // table drives arity, receiver kind/provenance, simple signatures and the
@@ -277,16 +287,10 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                 Error(c, "copying a resizable ADT or variant is not supported by the "
                          "C backend yet; construct a fresh value or pass the owning "
                          "value by reference");
+            v = TempCopy(v);
             v.lvalue = false;
-            // Keep the copy node and its own storage root through every
-            // argument check. Its contents still borrow from the source.
-            if (!v.holderset && HoldsPlainRef(v.type)) {
-                v.contents = Bounds(v);
-                v.holderfrom = HolderSource(v);
-                v.holderset = true;
-            }
-            v.Set(TempRoot(), true);
-            v.writable = false;
+            v.pointee = false;
+            if (v.type->kind != TY_REF) v.alts[0].exact = true;
             c->rettypes.push_back(v.type);
             return v;
         }
@@ -446,21 +450,6 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                          rv.reusable ? ", not on the slot pools of reusable" : "",
                          notpoolref(RU_SLICES), " (§5.4)"));
     }
-    if (d.kind == B_MOVE_FROM) {
-        if (ClassOf(elem) != SC_FIXED)
-            Error(c, ".move_from requires fixed-size elements");
-        auto sv = CheckV(args[1], nullptr);
-        args[1]->exprtype = sv.type;
-        if (sv.type->kind != TY_SLICE || !TypeEq(sv.type->sub, elem))
-            Error(c, cat(".move_from takes a slice of ", TypeStr(elem), ", got ", TypeStr(sv.type)));
-        if (HasRelRefT(elem))
-            Error(c, ".move_from cannot copy elements containing self-relative references");
-        if (HoldsOwn(elem))
-            Error(c, cat(".move_from copies elements, and a ", TypeStr(elem), " holds an own "
-                         "value, which is never copied"));
-        AppendedCopies(args[1], sv, elem, rv);
-        return VoidVal();
-    }
     // A pending `var x = []` receiver learns its element type from what
     // is first pushed or appended into it (§4.2).
     if (elem && elem->kind == TY_VOID) {
@@ -554,12 +543,7 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
     // it (§5.1); pop, pop_n and resize also need an element the shrink can
     // find, which a sequential array has not got.
     auto shrink = (d.flags & BF_SHRINKS) != 0;
-    if (ak == A_GROW && shrink) {
-        CheckGrowShrink(c, d.name, args[0], rv);
-        if (d.kind != B_CLEAR && ClassOf(elem) != SC_FIXED)
-            Error(c, cat(".", d.name, " needs fixed-size elements: ", TypeStr(rv.type),
-                         " is sequential (§3.3)"));
-    }
+    if (ak == A_GROW && shrink) CheckGrowShrink(c, d.name, args[0], rv);
     // A grow-shrink array shrinks from anywhere, provided nothing in scope
     // refers into it (§5.2).
     if (ak == A_GROWSHRINK && shrink)
@@ -567,6 +551,19 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                       IsPlainRef(rv.type) ? rv.type->ref->sub : rv.type,
                       d.kind == B_RESIZE && ResizesToMark(args[0], args[1]) ? SB_BALANCED
                                                                             : SB_UNBALANCED);
+    if ((d.flags & BF_FIXELEM) && ClassOf(elem) != SC_FIXED)
+        Error(c, cat(".", d.name, " needs fixed-size elements: ", TypeStr(rv.type),
+                     " is sequential (§3.3)"));
+    if (d.kind == B_MOVE_FROM) {
+        auto sv = CheckElemSliceArg(c, d.name, args[1], elem, elem);
+        if (HasRelRefT(elem))
+            Error(c, ".move_from cannot copy elements containing self-relative references");
+        if (HoldsOwn(elem))
+            Error(c, cat(".move_from copies elements, and a ", TypeStr(elem), " holds an own "
+                         "value, which is never copied"));
+        AppendedCopies(args[1], sv, elem, rv);
+        return VoidVal();
+    }
     // resize has two forms (§3.3); a target below zero is caught at runtime.
     if (d.kind == B_RESIZE) {
         CheckIntAny(args[1]);
@@ -588,9 +585,6 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
     // whole number of elements and inside the length, so the division is
     // exact and nothing has to be bounds-checked.
     if (d.kind == B_INDEX_OF) {
-        if (ClassOf(elem) != SC_FIXED)
-            Error(c, cat(".index_of needs fixed-size elements: ", TypeStr(rv.type),
-                         " is sequential (§3.3)"));
         auto av = CheckV(args[1], nullptr);
         if (av.lvalue && av.type->kind != TY_REF && TypeEq(StorageType(av), elem))
             args[1] = AutoRef(args[1], av, false);
@@ -618,15 +612,8 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
         }
     }
     if (d.kind == B_RANGE_INDEX || d.kind == B_CHECK_LENGTH) {
-        if (ClassOf(elem) != SC_FIXED)
-            Error(c, cat(".", d.name, " needs fixed-size elements: ", TypeStr(rv.type),
-                         " is sequential (§3.3)"));
         if (d.kind == B_RANGE_INDEX) {
-            auto sv = CheckV(args[1], nullptr);
-            args[1]->exprtype = sv.type;
-            if (sv.type->kind != TY_SLICE || !TypeEq(sv.type->sub, elem))
-                Error(c, cat(".range_index takes a slice of ", TypeStr(rv.type),
-                             ", got ", TypeStr(sv.type)));
+            auto sv = CheckElemSliceArg(c, d.name, args[1], elem, rv.type);
             // Empty slices from any storage (including default/null) yield
             // zero. Other origins are checked at runtime unless proven here.
             c->poolcheck = !RootedAtReceiver(rv, sv, elem);
@@ -645,11 +632,7 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
     // elements an operation adds are default values.
     if (d.kind == B_ALLOC_SLICE || d.kind == B_REALLOC_SLICE || d.kind == B_FREE_SLICE) {
         if (d.kind != B_ALLOC_SLICE) {
-            auto sv = CheckV(args[1], nullptr);
-            args[1]->exprtype = sv.type;
-            if (sv.type->kind != TY_SLICE || !TypeEq(sv.type->sub, elem))
-                Error(c, cat(".", d.name, " takes a slice of ", TypeStr(rv.type), ", got ",
-                             TypeStr(sv.type)));
+            auto sv = CheckElemSliceArg(c, d.name, args[1], elem, rv.type);
             if (!RootedAtReceiver(rv, sv, elem)) {
                 // Globals and this function's own variables are separate storage,
                 // so a slice exactly rooted at one is not the pool's when every
@@ -992,10 +975,11 @@ inline void TypeCheck::CheckPrintable(Call *c, const char *what, vector<Node *> 
     Val builder;
     builder.Set(buffer, true);
     builder.writable = true;
-    if (out && ClassOf(DecayedType(*out)) == SC_RESIZABLE) builder = *out;
+    if (out && IsArrayKind(DecayedType(*out), A_GROW)) builder = *out;
     auto context = ast.New<Call>(c->line, c->callee);
     RenderSeen seen;
-    CheckRenderable(context, what, av.type, a, seen, av, builder);
+    auto hasheader = !av.lvalue || Referenceable(a, av);
+    CheckRenderable(context, what, av.type, a, seen, av, builder, hasheader);
     // A type that reaches itself through references is rendered below its
     // first level by a function of its own, which runs no format overload
     // (RenderFn): an overload for a part of it needs one for the type.
@@ -1016,6 +1000,7 @@ inline void TypeCheck::CheckPrintable(Call *c, const char *what, vector<Node *> 
 // overload a value of the variant type has (RenderLoc). `seen` holds the
 // types walked.
 inline TypeExpr *TypeCheck::OverloadedPart(Call *c, TypeExpr *t, vector<TypeExpr *> &seen) {
+    if (!IsRefOrSlice(t) && t->cq) t = ast.PlainOf(t);
     for (auto s : seen) if (TypeEq(s, t)) return nullptr;
     seen.push_back(t);
     for (auto &fs : c->fmtspecs) if (TypeEq(fs.first, t)) return t;
@@ -1033,7 +1018,10 @@ inline TypeExpr *TypeCheck::OverloadedPart(Call *c, TypeExpr *t, vector<TypeExpr
 }
 
 inline void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, Node *at,
-                                       RenderSeen &seen, Val value, const Val &out) {
+                                       RenderSeen &seen, Val value, const Val &out,
+                                       bool hasheader) {
+    value.writable &= !t->cq;
+    if (!IsRefOrSlice(t) && t->cq) t = ast.PlainOf(t);
     // A type met again on the path reaches itself through references. The
     // levels below render as this one does, from the struct, variant or ADT
     // a reference or slice leads to on by a function that runs no format
@@ -1042,6 +1030,7 @@ inline void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, N
         if (!TypeEq(s, t)) continue;
         while (t->kind == TY_REF || t->kind == TY_SLICE || t->kind == TY_ARRAY)
             t = t->kind == TY_REF ? t->ref->sub : t->kind == TY_SLICE ? t->sub : t->arr->sub;
+        if (!IsRefOrSlice(t) && t->cq) t = ast.PlainOf(t);
         for (auto r : seen.recurring) if (TypeEq(r, t)) return;
         seen.recurring.push_back(t);
         return;
@@ -1049,8 +1038,7 @@ inline void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, N
     seen.path.push_back(t);
     struct PopSeen { vector<TypeExpr *> &types; ~PopSeen() { types.pop_back(); } } pop { seen.path };
     value.type = t;
-    value.writable &= !t->cq;
-    if (UserFormat(c, t, value, out, seen.path.size() == 1 ? at : nullptr)) return;
+    if (UserFormat(c, t, value, out, seen.path.size() == 1 ? at : nullptr, hasheader)) return;
     // The argument itself, unless an overload takes it whole, is read where
     // it lies, around the overloads its parts run, so that storage stays in
     // use meanwhile (HeldOperands, the argument being rendered).
@@ -1071,7 +1059,7 @@ inline void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, N
     } popwalk { *this, walk };
     // A part lies in the value's storage, or where the value points: a slice
     // part's slot is the value, as writable as that is (UserFormatIn).
-    auto child = [&](TypeExpr *ft, bool throughref, int component = -1) {
+    auto child = [&](TypeExpr *ft, bool throughref, int component, bool childhdr) {
         auto v = value;
         if (component >= 0) v.TakeAlts(ProjectRoots(value, t, component));
         v.hasslot = ft->kind == TY_SLICE;
@@ -1082,18 +1070,18 @@ inline void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, N
             v.TakeAlts(ReadBackRoot(ft, v, value.byteview, hascontents ? &contents : nullptr));
             v.writable = SlotLoadWritable(ft, value.writable);
         }
-        CheckRenderable(c, what, ft, at, seen, v, out);
+        CheckRenderable(c, what, ft, at, seen, v, out, childhdr);
     };
     switch (t->kind) {
         case TY_INT: case TY_FLT: case TY_BOOL: return;
-        case TY_ARRAY: child(t->arr->sub, IsRefOrSlice(t->arr->sub)); return;
-        case TY_SLICE: child(t->sub, IsRefOrSlice(t->sub)); return;
-        case TY_REF: child(t->ref->sub, false); return;
+        case TY_ARRAY: child(t->arr->sub, IsRefOrSlice(t->arr->sub), -1, false); return;
+        case TY_SLICE: child(t->sub, IsRefOrSlice(t->sub), -1, false); return;
+        case TY_REF: child(t->ref->sub, false, -1, true); return;
         case TY_STRUCT: case TY_ENUM: case TY_VARIANT:
             if (ClassOf(t) == SC_ROOT) {
                 auto si = GetStructInst(t);
                 for (size_t i = 0; i < si->ftypes.size(); i++)
-                    if (auto ft = si->ftypes[i]) child(ft, IsRefOrSlice(ft), (int)i);
+                    if (auto ft = si->ftypes[i]) child(ft, IsRefOrSlice(ft), (int)i, true);
                 return;
             }
             // An overload rendering one part of a fixed-mode value may
@@ -1102,7 +1090,10 @@ inline void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, N
             // takes once the tag is read (RenderLoc), a read-only temporary,
             // as a construct's value is.
             if (t->kind == TY_ENUM && !t->enu->varmode) value = TempCopy(value);
-            EachField(t, [&](TypeExpr *ft) { child(ft, IsRefOrSlice(ft)); });
+            {
+                auto childhdr = t->kind == TY_STRUCT && hasheader && GetStructInst(t)->frameobj;
+                EachField(t, [&](TypeExpr *ft) { child(ft, IsRefOrSlice(ft), -1, childhdr); });
+            }
             return;
         default:
             Error(at, cat(what, " cannot render a value of type ", TypeStr(t)));
@@ -1117,14 +1108,15 @@ inline void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, N
 // (docs/design/namespaces.md). `arg` is the argument where the value is all
 // of it, else null.
 inline FnSpec *TypeCheck::UserFormat(Call *c, TypeExpr *t, const Val &value, const Val &out,
-                                     Node *arg) {
+                                     Node *arg, bool hasheader) {
     auto tns = NominalNs(t);
-    if (auto sp = UserFormatIn(c, t, tns, value, out, arg)) return sp;
-    return tns.empty() ? nullptr : UserFormatIn(c, t, {}, value, out, arg);
+    if (auto sp = UserFormatIn(c, t, tns, value, out, arg, hasheader)) return sp;
+    return tns.empty() ? nullptr : UserFormatIn(c, t, {}, value, out, arg, hasheader);
 }
 
 inline FnSpec *TypeCheck::UserFormatIn(Call *c, TypeExpr *t, string_view ns,
-                                      const Val &value, const Val &out, Node *arg) {
+                                      const Val &value, const Val &out, Node *arg,
+                                      bool hasheader) {
     auto n = ast.FindNS(ns);
     if (!n) return nullptr;
     auto fit = n->functionmap.find("format");
@@ -1200,6 +1192,10 @@ inline FnSpec *TypeCheck::UserFormatIn(Call *c, TypeExpr *t, string_view ns,
             Error(c, cat("copying a value of type ", TypeStr(t), ", which contains "
                          "self-relative references, into the format overload taking it by "
                          "value is not supported; take it by reference"));
+        if (IsPlainRef(pt1) && ClassOf(pt1->ref->sub) == SC_RESIZABLE && !hasheader)
+            Error(c, cat("cannot pass ", TypeStr(t), " by reference to its format overload: "
+                         "it is nested in a variable-size prefix or an ADT payload and has no "
+                         "header of its own"));
         auto sp = GetOrCreateSpec(mi, argvals, c);
         // A kill in the value empties the argument's part, where it is all
         // of the value; the builder has no node here, and holds no references.
@@ -1825,6 +1821,7 @@ inline void TypeCheck::HolderFromLit(Val &v, const LitDeep &deep) {
 inline void TypeCheck::AddStoreEvent(const StoreEvent &e) {
     e.container->storedinto = true;
     storeevents.push_back(e);
+    containerstores[e.container].push_back(storeevents.size() - 1);
     madestores.push_back(e);
     NoteSlotStore(e);
     if (e.container->type || e.container->isglobal) return;
@@ -2160,7 +2157,10 @@ inline void TypeCheck::ApplyCalleeStores(FnSpec *spec, vector<Val> &argvals, Nod
             e.exact = a.exact;
             e.src = src;
             if (k == 0) storeevents[i] = e;
-            else storeevents.push_back(e);
+            else {
+                storeevents.push_back(e);
+                if (e.container) containerstores[e.container].push_back(storeevents.size() - 1);
+            }
         }
     }
     // What a store into a slot put there, as seen from here. A slice loaded
@@ -2527,40 +2527,48 @@ inline void TypeCheck::CheckGlobalShrinks() {
         vector<VarDef *> arrays;
         if (!gs.bound) arrays.push_back(gs.arr);
         else {
-            auto consider = [&](VarDef *gd) {
-                if (gd && gd->type && !IsRefOrSlice(gd->type) &&
-                    CanContain(LoadType(gd->type), gs.bound))
+            auto consider = [&](auto &&self, VarDef *gd) -> void {
+                if (!gd || !gd->type) return;
+                if (ClassOf(gd->type) == SC_ROOT) {
+                    for (auto c : gd->components) self(self, c);
+                    return;
+                }
+                if (!IsRefOrSlice(gd->type) && CanContain(LoadType(gd->type), gs.bound))
                     arrays.push_back(gd);
             };
             for (auto g : ast.globals)
-                for (auto gd : g->defs) {
-                    consider(gd);
-                    for (auto c : gd->components) consider(c);
-                }
+                for (auto gd : g->defs) consider(consider, gd);
         }
         for (auto arr : arrays) {
             auto arrtype = gs.bound ? gs.bound : LoadType(arr->type);
-            for (auto g : ast.globals) {
-                for (auto gd : g->defs) {
-                    if (gd == arr || !gd->type || !HoldsPlainRef(gd->type)) continue;
-                    // A reference to nothing the array's storage can hold,
-                    // nor a u8 that may be a byte view of it, is no concern.
-                    vector<TypeExpr *> ps;
-                    RefPointees(gd->type, ps);
-                    auto fits = false;
-                    for (auto pt : ps)
-                        fits = fits || (IsU8(pt) && Viewable(arrtype)) || CanContain(arrtype, pt);
-                    if (!fits) continue;
-                    auto into = cat(gs.prefix, ": global ", gd->name,
-                                    " may hold a reference into ",
-                                    gs.bound ? string(arr->name) : string("it"));
-                    GlobalReach reach { *this, arr, arrtype, bycontainer, {}, {} };
-                    Line where;
-                    if (!reach.Holds(gd, &where)) continue;
-                    ErrorIn(LocOf(gs.at), cat(into, ", stored at ", Where(where), " (§5.1)"),
-                            gs.chain);
+            auto checkholder = [&](auto &&self, VarDef *gd) -> void {
+                if (!gd || !gd->type) return;
+                if (ClassOf(gd->type) == SC_ROOT) {
+                    for (auto c : gd->components) self(self, c);
+                    return;
                 }
-            }
+                if (gd == arr || !HoldsPlainRef(gd->type)) return;
+                // A reference to nothing the array's storage can hold,
+                // nor a u8 that may be a byte view of it, is no concern.
+                vector<TypeExpr *> ps;
+                RefPointees(gd->type, ps);
+                auto fits = false;
+                for (auto pt : ps)
+                    fits = fits || (IsU8(pt) && Viewable(arrtype)) || CanContain(arrtype, pt);
+                if (!fits) return;
+                auto owner = gd;
+                while (owner->componentowner) owner = owner->componentowner;
+                auto into = cat(gs.prefix, ": global ", owner->name,
+                                " may hold a reference into ",
+                                gs.bound ? string(arr->name) : string("it"));
+                GlobalReach reach { *this, arr, arrtype, bycontainer, {}, {} };
+                Line where;
+                if (!reach.Holds(gd, &where)) return;
+                ErrorIn(LocOf(gs.at), cat(into, ", stored at ", Where(where), " (§5.1)"),
+                        gs.chain);
+            };
+            for (auto g : ast.globals)
+                for (auto gd : g->defs) checkholder(checkholder, gd);
         }
     });
 }
@@ -2652,7 +2660,7 @@ inline bool TypeCheck::GlobalReach::Root(VarDef *r, bool exact, VarDef *from, Ty
 // does. A class no call reached stands for nothing.
 inline bool TypeCheck::GlobalReach::Class(VarDef *cr, bool exact, TypeExpr *pointee,
                                           bool byteview) {
-    if (!rooted.insert({ cr, exact }).second) return false;
+    if (!rooted.insert({ cr, exact, Fits(pointee, false), byteview }).second) return false;
     auto it = tc.classuses.find(cr);
     if (it == tc.classuses.end()) return false;
     for (auto &u : it->second) {
@@ -2683,12 +2691,14 @@ inline bool TypeCheck::GlobalReach::Holds(VarDef *x, Line *where) {
                 if (!a.exact || (a.root && Holds(a.root))) return true;
         return false;
     }
-    if (auto it = bycontainer.find(x); it != bycontainer.end()) {
-        for (auto i : it->second) {
-            auto &e = tc.madestores[i];
-            if (!Event(e)) continue;
-            if (where) *where = e.at;
-            return true;
+    for (auto c = x; c; c = c->componentowner) {
+        if (auto it = bycontainer.find(c); it != bycontainer.end()) {
+            for (auto i : it->second) {
+                auto &e = tc.madestores[i];
+                if (!Event(e)) continue;
+                if (where) *where = e.at;
+                return true;
+            }
         }
     }
     if (x->type && IsRefOrSlice(x->type) && x->refrootknown) {
@@ -2767,9 +2777,13 @@ inline bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeExpr 
         if (incoming && e.incoming && !through) *incoming = holder;
         return true;
     };
-    for (auto i = from; i < storeevents.size(); i++) {
+    auto *idxs = containerstores.find(holder);
+    if (!idxs) return false;
+    auto startpos = (size_t)(std::lower_bound(idxs->begin(), idxs->end(), from) - idxs->begin());
+    for (auto k = startpos; k < idxs->size(); k++) {
+        auto i = (*idxs)[k];
         auto &e = storeevents[i];
-        if (e.container != holder || StoredLater(i)) continue;
+        if (StoredLater(i)) continue;
         auto hit = false;
         if (e.src && e.src->isglobal) {
             // A global's stores may come from functions not checked yet, so
@@ -2811,10 +2825,10 @@ inline bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeExpr 
     // one to the storage itself would: its own stores, followed above, and
     // for a slice's slot, which may be a slice variable, anything the class
     // outlives.
-    for (auto i = from; i < storeevents.size(); i++) {
+    for (auto k = startpos; k < idxs->size(); k++) {
+        auto i = (*idxs)[k];
         auto &e = storeevents[i];
-        if (e.container != holder || (e.src && (e.src->type || e.src->isglobal)) ||
-            StoredLater(i))
+        if ((e.src && (e.src->type || e.src->isglobal)) || StoredLater(i))
             continue;
         auto through = e.src ? StoredSlotMayPointInto(holder, e.pointee, e.sliceref, e.src,
                                                       e.classread, arr, arrtype, where, seen)
@@ -3153,6 +3167,36 @@ inline bool TypeCheck::SamePath(Node *a, Node *b) {
     if (!ia || !ib || !ia->vdef || ia->vdef != ib->vdef) return false;
     auto v = ia->vdef;
     return v->type && !(v->isvar && IsRefOrSlice(v->type));
+}
+
+// A lower bound on a sequential array or slice (§3.10): a literal 0, or the
+// index binder of a `for` over that same sequence, in that loop's body in
+// this function, where the loop's cursor is the element's address and no
+// walk is needed. The binder is a `let`, so it is the current index
+// throughout the body; a nested function or trailing block is a frame of
+// its own, which the search stops at. SamePath keeps out a sequence the
+// body could re-point, whose cursor would then walk another one.
+inline void TypeCheck::CheckCursorBound(SliceExpr *se, TypeExpr *seqtype) {
+    auto what = seqtype->kind == TY_SLICE ? "a slice" : "an array";
+    if (auto z = Is<IntLit>(se->lo); z && z->val == 0 && !se->lo_from_end) return;
+    auto id = Is<Ident>(se->lo);
+    if (id && id->vdef && !se->lo_from_end) {
+        for (auto i = (int)scopes.size() - 1; i >= frames.back().scopebase; i--) {
+            auto fl = scopes[i].kind == SK_LOOP ? Is<ForLoop>(scopes[i].node) : nullptr;
+            if (!fl || fl->idxdef != id->vdef) continue;
+            if (fl->iterkind != IK_ARRAY && fl->iterkind != IK_SLICE) break;
+            if (SamePath(fl->iter, se->obj)) return;
+            Error(se, cat(id->name, " is the index of a loop over another sequence, or over ",
+                          "one named through a `var` slice or reference, a slice or reference ",
+                          "field or an element, which the loop's body could re-point: ", what,
+                          " of variable-size elements is sliced from an index only by its own ",
+                          "loop, through a path of variables and fields that stay put (§3.10)"));
+        }
+    }
+    Error(se, cat(what, " of variable-size elements is sliced from an index other than 0 only ",
+                  "at the index of a `for` over it, in that loop's own body, where the loop's ",
+                  "cursor is the element; any other lower bound walks every element before it ",
+                  "(§3.10)"));
 }
 
 // The arrays a shrink of an `arr` rooted at root may free. An exact root
@@ -3523,9 +3567,13 @@ template<typename F> void TypeCheck::EachHolderRoot(VarDef *holder, size_t from,
         if (!seen.insert(h).second) return;
         if (h->type && ClassOf(h->type) == SC_ROOT)
             for (auto c : h->components) if (c) walk(c, start);
-        for (auto i = start; i < storeevents.size(); i++) {
+        auto *idxs = containerstores.find(h);
+        if (!idxs) return;
+        auto pos = (size_t)(std::lower_bound(idxs->begin(), idxs->end(), start) - idxs->begin());
+        for (auto k = pos; k < idxs->size(); k++) {
+            auto i = (*idxs)[k];
             auto e = storeevents[i];
-            if (e.container != h || StoredLater(i)) continue;
+            if (StoredLater(i)) continue;
             if (e.src && !e.src->isglobal && e.src->type) {
                 walk(e.src, 0);
                 continue;
@@ -4369,7 +4417,11 @@ template<typename F, typename G> void TypeCheck::EachUse(Node *n, F named, G cal
             return;
         }
         auto base = n;
-        for (auto d = Is<Dot>(base); d && d->fieldidx >= 0; d = Is<Dot>(base)) base = d->obj;
+        for (auto d = Is<Dot>(base);
+             d && d->fieldidx >= 0 &&
+             (!Is<Dot>(d->obj) || !d->obj->exprtype || d->obj->exprtype->kind != TY_REF);
+             d = Is<Dot>(base))
+            base = d->obj;
         if (auto id = Is<Ident>(base); id && id->vdef) {
             named(id, n);
             if (base != n) return;

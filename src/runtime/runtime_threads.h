@@ -222,7 +222,7 @@ static void *gs_thread_main(void *p)
     gs_current_thread_id = t->id;
     gs_mine = t->mbox;
     int aborted = 0;
-    gs_contained contain;
+    gs_contained contain = { 0 };
     if (t->contained) aborted = gs_run_contained(t, &contain);
     else t->run(t->entry, t->args);
     t->release();

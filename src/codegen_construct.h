@@ -479,6 +479,7 @@ inline void CodeGen::GenConstruct(Node *n, const string &stk, TypeExpr *want, co
         else EmitValStore(stk, want, GenXD(n, want));
         return;
     }
+    if (IsDivergeStmt(n)) { GenStmt2(n); return; }
     if (IsCtl(n)) { GenAny(n, Dst { DK_STACK, stk, want, lenlv }); return; }
     // What this places at stk while its parts are built sits in front of
     // any exit taken inside one of them (ExitStart).
@@ -958,13 +959,17 @@ inline bool CodeGen::RzShape(TypeExpr *t, int64_t &prefix, TypeExpr *&elem) {
         auto si = SI(t);
         auto last = LastRealField(si->st->fields);
         assert(last >= 0);
-        vector<Field> pre(si->st->fields.begin(), si->st->fields.begin() + last);
-        vector<TypeExpr *> pret(si->ftypes.begin(), si->ftypes.begin() + last);
-        for (auto ft : pret) if (ft && !IsFix(ft)) return false;
-        auto lo = LayoutFields(pre, pret);
+        int64_t n = 0;
+        for (int i = 0; i < last; i++) {
+            auto &f = si->st->fields[i];
+            if (f.ispad) { n += f.padsize > 0 ? f.padsize : 0; continue; }
+            auto ft = si->ftypes[i];
+            if (ft && !IsFix(ft)) return false;
+            if (ft) n += FixedSize(ft);
+        }
         int64_t sub = 0;
         if (!RzShape(si->ftypes[last], sub, elem)) return false;
-        prefix += lo.size + sub;
+        prefix += n + sub;
         return true;
     }
     return false;   // Resizable variable-mode ADTs: unsupported copies.

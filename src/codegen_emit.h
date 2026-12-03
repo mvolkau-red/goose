@@ -399,6 +399,7 @@ inline void CodeGen::ResetFnState() {
     fieldviews.clear();
     vstk.clear();
     vpool.clear();
+    cursors.clear();
     poolbases.clear();
     fvptr.clear();
     fnused.clear();
@@ -1060,7 +1061,7 @@ inline void CodeGen::EmitProgramInit() {
     // program's stacks, and the most regions it and any one worker hold.
     // The worker thunks follow, each opening its program's block.
     BoundStacks();
-    auto mainstacks = ProgramStacks(MainRoots());
+    auto mainstacks = ProgramStacks(MainRoots(), true);
     auto mainsf = ast.MainFunction();
     CheckStackLimit("the main program", mainstacks, mainsf ? mainsf->line : Line {});
     int64_t workerregions = 0;

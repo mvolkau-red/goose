@@ -1501,24 +1501,31 @@ inline Val TypeCheck::CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue) {
     return onjoin ? v : TempCopy(v);
 }
 
+inline Val TypeCheck::CheckBranchBody(Node *&body, TypeExpr *expected, bool wantvalue, bool onpath,
+                                      bool onjoin) {
+    if (!wantvalue) {
+        CheckStmtExpr(body);
+        return VoidVal();
+    }
+    PathScope ps(*this, onpath ? body : nullptr);
+    JoinPathScope js(*this, onjoin ? body : nullptr);
+    return CheckValue(body, expected, false, CopiesBranch(expected));
+}
+
+inline Val TypeCheck::CheckBlockBody(Block *b, TypeExpr *expected, bool wantvalue, bool onpath,
+                                     bool onjoin) {
+    BlockScope bs(*this, b);
+    CheckStmts(b);
+    return b->tail ? CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin) : VoidVal();
+}
+
 inline Val TypeCheck::CheckBlockVal(Block *b, TypeExpr *expected, bool wantvalue) {
     auto onpath = argpath == b;
     auto onjoin = joinpath == b;
     PushScope(b->expansionboundary ? SK_EXPANSION : SK_PLAIN);
-    BlockScope bs(*this, b);
-    CheckStmts(b);
-    Val v = VoidVal();
-    if (b->tail) {
-        if (wantvalue) {
-            PathScope ps(*this, onpath ? b->tail : nullptr);
-            JoinPathScope js(*this, onjoin ? b->tail : nullptr);
-            v = CheckValue(b->tail, expected, false, CopiesBranch(expected));
-        } else {
-            CheckStmtExpr(b->tail);
-        }
-    } else if (wantvalue && reachable && expected && expected->kind != TY_VOID) {
+    auto v = CheckBlockBody(b, expected, wantvalue, onpath, onjoin);
+    if (!b->tail && wantvalue && reachable && expected && expected->kind != TY_VOID)
         Error(b, "block used as a value must end in an expression");
-    }
     if (!reachable) Bottom(v);  // The block never produces.
     PopScope();
     CheckBranchRoot(v, CurDepth(), b->tail, "block");
@@ -1571,14 +1578,7 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
         RestoreFlow(entry);
         PushScope(SK_PLAIN);
         if (binder) vars.push_back(binder);
-        Val av;
-        if (wantvalue) {
-            PathScope ps(*this, onpath ? arm.body : nullptr);
-            JoinPathScope js(*this, onjoin ? arm.body : nullptr);
-            av = CheckValue(arm.body, expected, false, CopiesBranch(expected));
-        } else {
-            CheckStmtExpr(arm.body);
-        }
+        auto av = CheckBranchBody(arm.body, expected, wantvalue, onpath, onjoin);
         auto aflow = SaveFlow();
         if (!reachable) Bottom(av);
         PopScope();
@@ -1845,18 +1845,7 @@ inline Val TypeCheck::CheckEarlyBlock(EarlyBlock *x, TypeExpr *expected, bool wa
         scopes.back().onjoinpath = onjoin;
         scopes.back().inreturn = inreturn;
     }
-    BlockScope bs(*this, x->body);
-    CheckStmts(x->body);
-    Val v = VoidVal();
-    if (x->body->tail) {
-        if (wantvalue) {
-            PathScope ps(*this, onpath ? x->body->tail : nullptr);
-            JoinPathScope js(*this, onjoin ? x->body->tail : nullptr);
-            v = CheckValue(x->body->tail, expected, false, CopiesBranch(expected));
-        } else {
-            CheckStmtExpr(x->body->tail);
-        }
-    }
+    auto v = CheckBlockBody(x->body, expected, wantvalue, onpath, onjoin);
     if (!reachable) v.type = nullptr;
     auto sc = scopes.back();
     PopScope();
@@ -1876,9 +1865,7 @@ inline Val TypeCheck::CheckEarlyBlock(EarlyBlock *x, TypeExpr *expected, bool wa
 // A loop body: its statements, then a tail that is a statement like any
 // other (only a `break` gives a loop a value, §6.5).
 inline void TypeCheck::CheckLoopBody(Block *body) {
-    BlockScope bs(*this, body);
-    CheckStmts(body);
-    if (body->tail) CheckStmtExpr(body->tail);
+    CheckBlockBody(body, nullptr, false, false, false);
 }
 
 // A loop, whatever its header, checked to a fixpoint of what its body
@@ -2174,10 +2161,18 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
     // must still be narrowed where the body leads back to the head.
     VarDef *pathopt = nullptr;
     if (x->iterkind == IK_ARRAY || x->iterkind == IK_SLICE) {
-        auto p = x->iter;
+        auto unwrap = [](Node *n) {
+            auto u = Is<Unary>(n);
+            if (u && u->op == T_BITAND &&
+                (Is<Ident>(u->child) || Is<Dot>(u->child) || Is<Index>(u->child)) &&
+                u->child->exprtype && u->child->exprtype->kind != TY_REF)
+                return u->child;
+            return n;
+        };
+        auto p = unwrap(x->iter);
         for (;;) {
-            if (auto d = Is<Dot>(p)) p = d->obj;
-            else if (auto ix = Is<Index>(p)) p = ix->obj;
+            if (auto d = Is<Dot>(p)) p = unwrap(d->obj);
+            else if (auto ix = Is<Index>(p)) p = unwrap(ix->obj);
             else break;
         }
         if (auto id = Is<Ident>(p); id && id->vdef && id->vdef->narrowed &&
@@ -2398,14 +2393,14 @@ inline void TypeCheck::CheckDefer(Defer *d) {
     auto saved = SaveFlow();
     for (auto &e : saved.locals)
         if (e.var->isvar) e.var->narrowed = nullptr;
-    for (auto g : ast.globals)
-        for (auto v : g->defs)
-            if (v->isvar) v->narrowed = nullptr;
+    for (auto v : narrowedglobals)
+        if (v->isvar) v->narrowed = nullptr;
     auto ownbefore = SaveOwn();
     PushScope(SK_DEFER, d);
-    deferbodies++;
-    CheckBlockVal(d->body, nullptr, false);
-    deferbodies--;
+    {
+        Saved<int> db(deferbodies, deferbodies + 1);
+        CheckBlockVal(d->body, nullptr, false);
+    }
     PopScope();
     // An own variable the body consumes it claims (docs/design/ownership.md
     // 4.3): every exit of the block the defer is written in then releases
@@ -2583,6 +2578,8 @@ inline void TypeCheck::CheckDefers() {
                         while (!work.empty()) {
                             auto x = work.back();
                             work.pop_back();
+                            for (auto c : x->components)
+                                if (c && seen.insert(c).second) work.push_back(c);
                             auto &r = x->type && IsRefOrSlice(x->type) ? (const Roots &)x->ref
                                                                        : x->contents;
                             for (auto &a : r.alts) {
@@ -2680,7 +2677,7 @@ inline void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
             // An annotated one's binding FitsAt has noted.
             if (global && !ann && !v->isnull)
                 NoteGlobalBinding(d, v->AsRoots(), v->byteview, PointeeOf(t), init->line);
-        } else if (v && HoldsPlainRef(t)) {
+        } else if (v && HoldsPlainRef(t) && !(ClassOf(t) == SC_ROOT && Is<StructLit>(init))) {
             NoteHolderBinding(d, *v, init);
         }
         if (vd->reusable) {

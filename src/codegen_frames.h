@@ -418,13 +418,13 @@ inline void CodeGen::CollectSpecs() {
                 // A result is built as the call's own type (str() passed as
                 // a slice or returned as a u8[..16], say) before it is fitted.
                 for (auto rt : c->rettypes) si.needssp |= NeedsStack(rt);
-                // A limited receiver takes anything rendered structurally
-                // from a builder of its own (EmitFormatInto).
+                // A receiver that is not grow-only takes anything rendered
+                // structurally from a builder of its own (EmitFormatInto).
                 if (c->builtin == B_FORMAT) {
                     auto an = c->ArgNodes();
                     auto recv = an[0]->exprtype;
                     if (recv->kind == TY_REF) recv = recv->ref->sub;
-                    if (recv->kind == TY_ARRAY && recv->arr->akind == A_LIMITED)
+                    if (recv->kind == TY_ARRAY && recv->arr->akind != A_GROW)
                         for (size_t i = 1; i < an.size(); i++)
                             si.needssp |= !SimpleText(FmtContext(c, an[i]), an[i]->exprtype);
                 }
@@ -991,6 +991,11 @@ inline string CodeGen::ExpandTopMarkers1(const string &b, TopCachePlan &plan,
             }
             continue;
         }
+        if (LineIs(rest, EXITFLUSHMARK)) {
+            for (size_t k = 0; k < toporder.size(); k++)
+                if (!active[k].empty()) store(out, ind0, (int)k);
+            continue;
+        }
         auto isflush = LineIs(rest, FLUSHMARK);
         if (isflush || LineIs(rest, RELOADMARK)) {
             auto reach = rest.substr(strlen(isflush ? FLUSHMARK : RELOADMARK));
@@ -1034,12 +1039,13 @@ inline string CodeGen::ExpandTopMarkers1(const string &b, TopCachePlan &plan,
         for (size_t j = 0; j < lenslots.size(); j++) {
             if (lenlocal[j].empty()) continue;
             auto &sl = lenslots[j];
+            if (line.find(sl.root) == string::npos) continue;
             auto member = sl.lenlv.substr(sl.root.size(), sl.lenlv.size() - sl.root.size() - 3);
             string nl;
             for (size_t p = 0; p < line.size();) {
                 if (!occurs(line, p, sl.root)) { nl += line[p++]; continue; }
                 auto after = p + sl.root.size();
-                if (occurs(line, p, sl.lenlv)) {
+                if (!synced[sl.stk] && !(p > 0 && line[p - 1] == '&') && occurs(line, p, sl.lenlv)) {
                     nl += lenlocal[j];
                     p += sl.lenlv.size();
                     continue;

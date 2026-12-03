@@ -530,15 +530,15 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     for (size_t p = 0; p < ast.packages.size(); p++) {
         auto &pkg = ast.packages[p];
         for (auto &d : pkg.dylibs) {
-            auto declared = false;
+            auto found = false;
             for (auto sf : ast.functions)
                 if (sf->dylib == d.name && (p == 0 || ast.filepkg[sf->line.fileidx] == (int)p))
-                    declared = true;
-            for (size_t q = 1; q < ast.packages.size() && !declared; q++)
+                    found = true;
+            for (size_t q = 1; q < ast.packages.size() && !found; q++)
                 if ((p == 0 || q == p) && !ast.packages[q].stdlib && ast.packages[q].builtin < 0 &&
                     !ast.packages[q].root.empty() && scannedlibs(q).count(d.name))
-                    declared = true;
-            if (!declared)
+                    found = true;
+            if (!found)
                 throw CompileError { cat(pkg.sidecar, ": dylibs maps ", d.name, ", which no "
                                          "extern block ", p == 0 ? "in the program" : "of the package",
                                          " names") };
@@ -2257,13 +2257,14 @@ string ExePath(const char *argv0) {
 // what a program's depth reaches is ever committed. The typechecker stops at
 // stackfloor, STACKHEADROOM short of the end, which leaves room for the frames
 // a body nests below its last check and for reporting the error.
-// A Debug build keeps every temporary of a function in its own stack slot, which the
-// ownership flow state (a FlowState is on the stack at every level) made a tenth deeper
+// An MSVC Debug build keeps every temporary of a function in its own stack slot, which
+// the ownership flow state (a FlowState is on the stack at every level) made a tenth deeper
 // per call than the 2000-call chain the tests check fits in 64 MB: reserved, not committed.
-#ifdef NDEBUG
-constexpr size_t COMPILERSTACK = (size_t)64 << 20;
-#else
+// Keep 64 MB everywhere else (Linux ASan rejects stacks >= 128 MB in __asan_handle_no_return).
+#if defined(_MSC_VER) && !defined(NDEBUG)
 constexpr size_t COMPILERSTACK = (size_t)128 << 20;
+#else
+constexpr size_t COMPILERSTACK = (size_t)64 << 20;
 #endif
 constexpr size_t STACKHEADROOM = (size_t)4 << 20;
 

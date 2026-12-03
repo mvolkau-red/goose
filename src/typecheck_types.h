@@ -1061,32 +1061,7 @@ inline bool TypeCheck::AllowNamedResult(Ident *id, TypeExpr *t) {
 // the body that every return of the function gives, the tail included. A
 // return not checked as one of this function's counts as one.
 inline VarDef *TypeCheck::NamedResultOf(FnSpec *spec) {
-    auto body = spec->body;
-    set<VarDef *> top;
-    for (auto st : body->stmts)
-        if (auto d = Is<VarDecl>(st); d && d->defs.size() == 1) top.insert(d->defs[0]);
-    VarDef *cand = nullptr;
-    auto ok = true;
-    auto consider = [&](Node *v) {
-        auto id = Is<Ident>(v);
-        if (!id || !id->vdef || !top.count(id->vdef) || (cand && cand != id->vdef)) {
-            ok = false;
-            return;
-        }
-        cand = id->vdef;
-    };
-    function<void(Node *)> walk = [&](Node *n) {
-        if (!n || !ok) return;
-        if (auto r = Is<Return>(n); r && (r->target == spec->sf || !r->target)) {
-            if (r->vals.size() != 1) ok = false;
-            else consider(r->vals[0]);
-        }
-        RunChildren(n, walk);
-    };
-    walk(body);
-    if (body->tail && body->tail->exprtype && body->tail->exprtype->kind != TY_VOID)
-        consider(body->tail);
-    return ok ? cand : nullptr;
+    return const_cast<VarDef *>(goose::NamedResultOf(spec->body, spec->sf, 1, 0, nullptr, true));
 }
 
 // The returns that relied on being the body's named result (AllowNamedResult)
@@ -1437,6 +1412,8 @@ inline void TypeCheck::ShrinkScanVars(const function<void(VarDef *)> &f) {
     vector<bool> seen(frames.size(), false);
     for (auto fi = (int)frames.size() - 1; fi >= 0; fi--) {
         LexicalVars(fi, &seen, f);
+        auto nf = NamedFrames(fi, frames[fi].spec);
+        for (auto i = (int)nf.size() - 1; i >= 0; i--) LexicalVars(nf[i], &seen, f);
         if (!frames[fi].isfunval) break;
     }
 }
@@ -1745,9 +1722,9 @@ inline string TypeCheck::ReadBackWhy(const Roots &r) {
 
 // Whether a value of type t holds an `of` by value, at any depth.
 inline bool TypeCheck::HoldsByValue(TypeExpr *t, TypeExpr *of, vector<TypeExpr *> &open) {
-    if (TypeEq(t, of)) return true;
+    if (TopConstEq(t, of) || LoadedTypeEq(t, of)) return true;
     for (auto o : open)
-        if (TypeEq(o, t)) return false;
+        if (TopConstEq(o, t)) return false;
     open.push_back(t);
     auto holds = t->kind == TY_ARRAY ? HoldsByValue(t->arr->sub, of, open)
                                      : AnyField(t, [&](TypeExpr *ft) {
@@ -1763,9 +1740,10 @@ inline bool TypeCheck::HoldsByValue(TypeExpr *t, TypeExpr *of, vector<TypeExpr *
 // something else, makes more.
 inline int TypeCheck::ElemArrayPlaces(TypeExpr *t, TypeExpr *of) {
     vector<TypeExpr *> open;
-    if (TypeEq(t, of)) return 2;
+    if (TopConstEq(t, of) || LoadedTypeEq(t, of)) return 2;
     if (t->kind == TY_ARRAY) {
-        if (!TypeEq(t->arr->sub, of)) return HoldsByValue(t->arr->sub, of, open) ? 2 : 0;
+        if (!TopConstEq(t->arr->sub, of) && !LoadedTypeEq(t->arr->sub, of))
+            return HoldsByValue(t->arr->sub, of, open) ? 2 : 0;
         return AnyField(of, [&](TypeExpr *ft) { return HoldsByValue(ft, of, open); }) ? 2 : 1;
     }
     auto n = 0;
@@ -1781,7 +1759,7 @@ inline bool TypeCheck::OneArrayOf(VarDef *r, TypeExpr *elem) {
     if (!r) return false;
     if (r->type) return ElemArrayPlaces(r->type, elem) == 1;
     for (auto e : r->onearray)
-        if (TypeEq(e, elem)) return true;
+        if (TopConstEq(e, elem) || LoadedTypeEq(e, elem)) return true;
     return false;
 }
 
@@ -1792,16 +1770,17 @@ inline bool TypeCheck::OneArrayOf(VarDef *r, TypeExpr *elem) {
 inline void TypeCheck::ArrayElemsReached(TypeExpr *t, vector<TypeExpr *> &out,
                                          vector<TypeExpr *> &open) {
     for (auto o : open)
-        if (TypeEq(o, t)) return;
+        if (TopConstEq(o, t)) return;
     open.push_back(t);
     if (t->kind == TY_REF) {
         ArrayElemsReached(LoadType(t->ref->sub), out, open);
     } else if (t->kind == TY_SLICE) {
         ArrayElemsReached(t->sub, out, open);
     } else if (t->kind == TY_ARRAY) {
+        auto sub = ast.PlainOf(t->arr->sub);
         auto seen = false;
-        for (auto e : out) seen = seen || TypeEq(e, t->arr->sub);
-        if (!seen) out.push_back(t->arr->sub);
+        for (auto e : out) seen = seen || TopConstEq(e, sub);
+        if (!seen) out.push_back(sub);
         ArrayElemsReached(t->arr->sub, out, open);
     } else {
         EachField(t, [&](TypeExpr *ft) { ArrayElemsReached(ft, out, open); });

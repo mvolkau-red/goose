@@ -552,6 +552,7 @@ struct CodeGen {
     map<VarDef *, int> ixmangles;   // Index types' arrays, numbered for Mangle.
     // Per raw spelling, the types it was handed out for (one of each set of
     // parts, SameMangle) with the mangle each got; and every mangle handed out.
+    unordered_map<TypeExpr *, string> manglecache;
     unordered_map<string, vector<pair<TypeExpr *, string>>> mangleowners;
     unordered_set<string> mangles;
 
@@ -690,7 +691,7 @@ struct CodeGen {
         stackcalls[curspec].push_back({ callee, stknext, ln });
     }
     void BoundStacks();
-    int64_t ProgramStacks(const vector<FnSpec *> &roots);
+    int64_t ProgramStacks(const vector<FnSpec *> &roots, bool include_init = false);
     vector<FnSpec *> MainRoots();
     vector<pair<string, FnSpec *>> WorkerEntries();
     void CheckStackLimit(const string &what, int64_t stacks, Line ln);
@@ -755,6 +756,10 @@ struct CodeGen {
     unordered_map<const VarDef *, string> vnames;
     unordered_map<const VarDef *, string> vstk;    // Stack expr per nonfixed local.
     unordered_map<const VarDef *, pair<string, string>> vpool;  // fl base name, fl stack expr.
+    // The cursor of a `for` over a sequential array or slice, by its index
+    // binder: the current element's address, which a slice from that index
+    // starts at (GenSlice).
+    unordered_map<const VarDef *, string> cursors;
     set<const VarDef *> fvptr;           // Captured fixed vars arriving as pointers.
 
     // A named result built at its destination (§7.3): the local's elements are
@@ -945,6 +950,7 @@ struct CodeGen {
     set<string> capstkexprs;            // The captured resizables' `<fv>_stk` spellings.
 
     static constexpr const char *FLUSHMARK = "@@gsflush@@";
+    static constexpr const char *EXITFLUSHMARK = "@@gsexitflush@@";
     static constexpr const char *RELOADMARK = "@@gsreload@@";
     static constexpr const char *LOOPMARK = "@@gsloop@@";
     static constexpr const char *TOPMARK = "@@gstop";
@@ -962,6 +968,7 @@ struct CodeGen {
     // carries what the call can reach, so expansion can sync just those --
     // "*" means everything, which is what a function exit needs.
     void MarkFlush(const string &reach = "*")  { if (markers) L(FLUSHMARK, reach); }
+    void MarkExitFlush()                       { if (markers) L(EXITFLUSHMARK); }
     void MarkReload(const string &reach = "*") { if (markers) L(RELOADMARK, reach); }
 
     bool markers = false;                // A specialization's body: markers are expanded.
@@ -1234,6 +1241,8 @@ struct CodeGen {
     // already encodes operand unification and reference decay.
 
     static bool IsCtl(Node *n);
+    static bool IsDivergeStmt(Node *n);
+    string DivergeX(Node *n);
     string LoadLoc(Loc lv, TypeExpr *et, Line ln);
     string AdaptToFixed(Loc lv, TypeExpr *et, Line ln);
     void CopyIntoLimited(Loc lv, TypeExpr *et, Line ln, const string &dst, bool overlap);
@@ -1609,6 +1618,8 @@ struct CodeGen {
     // write (StableArg): such an argument is passed as a pointer to the
     // variable itself, with no copy.
     map<FnSpec *, vector<bool>> unwrittenparams;
+    map<FnSpec *, set<const VarDef *>> writablealiased;
+    const set<const VarDef *> &WritableAliased(FnSpec *sp);
     bool ParamUnwritten(FnSpec *sp, size_t i);
     bool StableArg(Node *n, TypeExpr *pt);
     // A spec's read-only by-pointer parameters that it hands, at their only
@@ -1627,6 +1638,9 @@ struct CodeGen {
         return d;
     }
     void EmitFvArg(const VarDef *fv, vector<string> &args);
+    static string JoinArgs(const vector<string> &args);
+    void EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, vector<string> &args,
+                        const vector<Node *> &an, Line ln, string &retout, bool declret);
     vector<string> EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<Dst> *alldst);
     bool NeedsReprefix(const Dst &d, TypeExpr *rt);
     void EmitReprefix(FnSpec *sp, const Dst &dd, const string &base, const string &cnt);
@@ -1899,13 +1913,15 @@ struct CodeGen {
             size_t n = 0;
             for (auto sp : usedexterns) {
                 if (sp->sf->dylib.empty()) continue;
-                assert(++n <= dlbinds && "an extern bound after gs_program_init was emitted");
+                ++n;
+                assert(n <= dlbinds && "an extern bound after gs_program_init was emitted");
                 auto d = DlSpelling(sp);
                 auto lib = std::find_if(dllibs.begin(), dllibs.end(),
                                         [&](auto &l) { return SameDylib(l, d); }) - dllibs.begin();
                 Append(externs, "    { ", lib, ", ", CStr(sp->sf->cname), ", (void **)&",
                        DlSlot(sp), " },\n");
             }
+            (void)n;
             externs += "};\n";
         }
         string includes;

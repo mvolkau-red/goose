@@ -646,7 +646,7 @@ struct TypeCheck {
     vector<Diagnostic::Related> Chain(string_view trace) {
         vector<Diagnostic::Related> chain;
         AppendTrace(chain, trace);
-        InstantiationChain(chain);
+        InstantiationChain(chain, trace);
         return chain;
     }
 
@@ -664,10 +664,9 @@ struct TypeCheck {
 
     // The compile-time call path, innermost first: one entry per
     // instantiation, at the call that made it.
-    void InstantiationChain(vector<Diagnostic::Related> &out) {
+    void InstantiationChain(vector<Diagnostic::Related> &out, string_view lasttrace = {}) {
         // A long chain shows its innermost and outermost instantiations.
         auto chain = 0, nth = 0;
-        string_view lasttrace;
         for (auto &f : frames) chain += f.sf && !f.isfunval;
         for (auto i = (int)frames.size() - 1; i > 0; i--) {
             auto &f = frames[i];
@@ -1115,12 +1114,14 @@ struct TypeCheck {
             }
             case TY_REF: {
                 auto sub = Subst(t->ref->sub);
-                if (sub == t->ref->sub) return t;
+                auto ownref = sub->kind == TY_REF && sub->oq && !t->ref->optional;
+                if (sub == t->ref->sub && (sub->kind != TY_REF || ownref)) return t;
                 // There are no references to references (§3.8): `T?` of a
                 // reference makes that reference nullable, as `X&?` does,
                 // and `T&` is the reference itself, as `&` of a location
                 // holding one gives the stored one, loaded if relative.
-                if (sub->kind == TY_REF && t->ref->lenstorage < 0) {
+                // Keep `(own T?)&` uncollapsed so ValidatePointee diagnoses it.
+                if (sub->kind == TY_REF && !ownref && t->ref->lenstorage < 0) {
                     if (!t->ref->optional) return LoadType(sub);
                     if (sub->ref->optional) return sub;
                     auto n = ast.NewType(TY_REF, t->line);
@@ -1141,7 +1142,7 @@ struct TypeCheck {
             }
             case TY_VARIANT: {
                 auto adt = Subst(t->var->adt);
-                if (adt == t->var->adt) return t;
+                if (adt == t->var->adt && (t->var->variant || adt->kind == TY_GENERIC)) return t;
                 if (adt->kind != TY_ENUM)
                     Error(t->line, cat("variant type of non-ADT type ", TypeStr(adt)));
                 auto name = t->var->name;
@@ -1286,6 +1287,7 @@ struct TypeCheck {
     // Is this a type an uninitialized `var x: T;` may have: fixed-size, so a
     // later whole-value assignment fully constructs it.
     bool UninitOK(TypeExpr *t) { return ClassOf(t) == SC_FIXED; }
+    bool SafeUninitAccess(TypeExpr *t);
 
     // ------------------------------------------------------------------
     // `var out = [];` (§4.2): a grow-only array whose element type is still
@@ -1496,11 +1498,14 @@ struct TypeCheck {
             }
             auto p = fr.lexframe;
             if (p < 0) return false;
-            for (auto i = (int)localfns.size() - 1; i >= 0; i--) {
-                auto [si, sf] = localfns[i];
-                if (si >= frames[p].scopebase && si < frames[p + 1].scopebase &&
-                    f(OuterFn { sf, frames[p].lexspec, scopes[si].serial, i }))
-                    return true;
+            auto sb0 = frames[p].scopebase, sb1 = frames[p + 1].scopebase;
+            if (sb0 < sb1) {
+                auto lo = scopes[sb0].fnbase;
+                auto hi = sb1 < (int)scopes.size() ? scopes[sb1].fnbase : (int)localfns.size();
+                for (auto i = hi - 1; i >= lo; i--) {
+                    auto [si, sf] = localfns[i];
+                    if (f(OuterFn { sf, frames[p].lexspec, scopes[si].serial, i })) return true;
+                }
             }
             fi = p;
         }
@@ -2324,6 +2329,8 @@ struct TypeCheck {
     Val TempCopy(Val v);
     Node *WholeSlice(Node *n);
     Val CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue);
+    Val CheckBranchBody(Node *&body, TypeExpr *expected, bool wantvalue, bool onpath, bool onjoin);
+    Val CheckBlockBody(Block *b, TypeExpr *expected, bool wantvalue, bool onpath, bool onjoin);
     Val CheckBlockVal(Block *b, TypeExpr *expected, bool wantvalue);
     Val CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalue);
     Val CheckEarlyBlock(EarlyBlock *x, TypeExpr *expected, bool wantvalue);
@@ -2677,6 +2684,7 @@ struct TypeCheck {
     // Builtins (§3.7, §9.3, §11.2) and array members (§3.3, §5.4).
 
     Val CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> &args, Val *precv);
+    Val CheckElemSliceArg(Call *c, const char *op, Node *arg, TypeExpr *elem, TypeExpr *what);
     void CheckByteOut(Call *c, Node *out, const string &form);
     void CheckPrintable(Call *c, const char *what, vector<Node *> &args, size_t i,
                         const Val *out = nullptr);
@@ -2688,10 +2696,11 @@ struct TypeCheck {
     };
     TypeExpr *OverloadedPart(Call *c, TypeExpr *t, vector<TypeExpr *> &seen);
     void CheckRenderable(Call *c, const char *what, TypeExpr *t, Node *at, RenderSeen &seen,
-                         Val value, const Val &out);
-    FnSpec *UserFormat(Call *c, TypeExpr *t, const Val &value, const Val &out, Node *arg);
+                         Val value, const Val &out, bool hasheader);
+    FnSpec *UserFormat(Call *c, TypeExpr *t, const Val &value, const Val &out, Node *arg,
+                       bool hasheader);
     FnSpec *UserFormatIn(Call *c, TypeExpr *t, string_view ns, const Val &value, const Val &out,
-                         Node *arg);
+                         Node *arg, bool hasheader);
     StrLit *ConstStrLit(Node *n);
     const string *EmbedShader(Call *c, vector<Node *> &args);
     const string *EmbedFile(Call *c, vector<Node *> &args);
@@ -2757,6 +2766,7 @@ struct TypeCheck {
     // (ast.h StoreEvent), program-wide: a function value's body stores into
     // its lexical function's containers while being checked in another frame.
     vector<StoreEvent> storeevents;
+    flat_map<VarDef *, vector<size_t>> containerstores;
     Node *fitnode = nullptr;         // The node MustFit is fitting, for RecordStore.
     // The deepest root among the references a literal under construction
     // holds: its holder root (§9.2). Each literal owns its accumulator, so
@@ -2840,7 +2850,7 @@ struct TypeCheck {
         TypeExpr *arrtype;
         const map<VarDef *, vector<size_t>> &bycontainer;
         set<VarDef *> held;
-        set<pair<VarDef *, bool>> rooted;
+        set<tuple<VarDef *, bool, bool, bool>> rooted;
         bool Fits(TypeExpr *pointee, bool byteview);
         bool Root(VarDef *r, bool exact, VarDef *from, TypeExpr *pointee, bool byteview);
         bool Class(VarDef *cr, bool exact, TypeExpr *pointee, bool byteview);
@@ -2877,6 +2887,7 @@ struct TypeCheck {
                           TypeExpr *bound = nullptr, ShrinkBalance balance = SB_UNBALANCED);
     bool ResizesToMark(Node *recv, Node *len);
     bool SamePath(Node *a, Node *b);
+    void CheckCursorBound(SliceExpr *se, TypeExpr *seqtype);
     // An array a shrink may free (§5.1, §5.2): the one in root's own storage,
     // or, where root cannot hold one, one its storage leads to through the
     // references it holds (`bound`: root only bounds that array's lifetime).
@@ -3325,11 +3336,6 @@ struct TypeCheck {
             auto sf = ast.functions[i];
             if (sf->isthread) CheckRoot([&] { EnsureThreadSpec(sf, sf->line); });
         }
-        // Thread programs may not touch globals: that would be shared mutable
-        // memory between programs (§11.2).
-        for (auto sf : ast.functions)
-            if (sf->isthread && !sf->specs.empty() && !sf->specs[0]->failed)
-                CheckRoot([&] { CheckThreadGlobals(sf->specs[0]); });
         // NOTE: in this compilation model, code no call reaches would never be
         // typechecked at all. That is right for generic functions (they need a
         // caller's types), but silently skipping plain dead code makes for a
@@ -3349,6 +3355,13 @@ struct TypeCheck {
             exportcount++;
             CheckRoot([&] { CheckExport(sf); });
         }
+        // Thread programs may not touch globals: that would be shared mutable
+        // memory between programs (§11.2). Check every specialization,
+        // including generic workers spawned from unreached or exported code.
+        for (auto sf : ast.functions)
+            if (sf->isthread)
+                for (auto sp : sf->specs)
+                    if (!sp->failed) CheckRoot([&] { CheckThreadGlobals(sp); });
         if (library && !exportcount)
             throw CompileError { "--header and --shared require at least one export fn" };
         CheckRoot([&] { CheckGlobalShrinks(); });

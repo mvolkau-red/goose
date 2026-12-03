@@ -463,7 +463,7 @@ inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *e
             for (auto &av : argvals)
                 if (HasOpaque(av.type)) {
                     TakeArgsAsChecked(c, argnodes, entry);
-                    Val v;
+                    v = Val {};
                     v.type = OpaqueMember();
                     return v;
                 }
@@ -1425,6 +1425,8 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
         auto vt = ast.VariantTypeOf(enumtype, &en->variants[vi], c->line);
         armvals[found] = argvals[found];
         armvals[found].type = byref ? ast.RefTo(vt, c->line) : vt;
+        if (byref && mi.paramtypes[found]->kind != TY_REF && HoldsPlainRef(vt))
+            armvals[found] = DecayRef(armvals[found]);
         RestoreFlow(argsflow);
         auto spec = GetOrCreateSpec(mi, armvals, c);
         ApplyCalleeShrinks(c, spec, armvals, name, argnodes);
@@ -1460,10 +1462,10 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
     // on a data stack (EmitDispatch), so also across the other cases. Where
     // one of them is a call into the caller's cycle, that copy is a non-fixed
     // temporary argument of the call (§7.8 (a)).
-    if (auto cur = frames.back().spec; cur && cur->incycle) {
+    if (auto curspec = frames.back().spec; curspec && curspec->incycle) {
         FnSpec *into = nullptr;
         for (auto spec : c->dispatch)
-            if (spec->incycle && CycleHead(spec) == CycleHead(cur)) into = spec;
+            if (spec->incycle && CycleHead(spec) == CycleHead(curspec)) into = spec;
         for (size_t vi = 0; into && vi < en->variants.size(); vi++) {
             auto vt = ast.VariantTypeOf(enumtype, &en->variants[vi], c->line);
             if (matches[vi].paramtypes[found]->kind == TY_REF || !NeedsCycleStack(vt)) continue;
@@ -1505,9 +1507,14 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
 inline void TypeCheck::LoadSliceArgs(vector<Val> &argvals, const vector<TypeExpr *> &ptypes) {
     for (size_t i = 0; i < argvals.size() && i < ptypes.size(); i++) {
         auto &av = argvals[i];
-        if (ptypes[i]->kind == TY_SLICE && IsPlainRef(av.type) &&
-            av.type->ref->sub->kind == TY_SLICE)
+        if (!IsPlainRef(av.type)) continue;
+        if (ptypes[i]->kind == TY_SLICE && av.type->ref->sub->kind == TY_SLICE) {
             av.SetProv(SlotView(av, av.type->ref->sub));
+        } else if (!IsRefOrSlice(ptypes[i]) && HoldsPlainRef(ptypes[i])) {
+            auto copies = std::move(av.refcopies);
+            av = DecayRef(av);
+            av.refcopies = std::move(copies);
+        }
     }
 }
 
@@ -3209,7 +3216,9 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
     exits.own.resize(exits.ownvars.size());
     exits.assigned.resize(exits.vars.size());
     exits.maybeassigned.resize(exits.vars.size());
-    for (auto g : ast.globals) for (auto v : g->defs) outernarrowed.push_back({ v, v->narrowed });
+    vector<pair<VarDef *, TypeExpr *>> outerglobals;
+    for (auto v : narrowedglobals)
+        if (v->narrowed) outerglobals.push_back({ v, v->narrowed });
     Frame f;
     f.sf = sf;
     f.spec = spec;
@@ -3588,6 +3597,8 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
     PopScope();
     frames.pop_back();
     for (auto [v, n] : outernarrowed) v->narrowed = n;
+    for (auto v : narrowedglobals) v->narrowed = nullptr;
+    for (auto [v, n] : outerglobals) v->narrowed = n;
     // Where the body's text ends no path may reach, as after an if whose
     // branches both return, a variable holds every fact and may be assigned
     // on no path; one the body found assigned is still as it was.
@@ -3877,8 +3888,10 @@ inline void TypeCheck::ReturnThroughCalls(Val &v, int tf, Return *r) {
         if (frames[k].isfunval || !s || s == frames[tf].spec) continue;
         s->storesout = true;
         auto classof = [&](const RootAlt &a) {
-            return a.root && find(s->classroots.begin(), s->classroots.end(), a.root) !=
-                                 s->classroots.end();
+            auto r = a.root;
+            while (r && r->componentowner) r = r->componentowner;
+            return r && find(s->classroots.begin(), s->classroots.end(), r) !=
+                            s->classroots.end();
         };
         for (auto &a : mapped.alts)
             if (a.root && a.root->ownerspec == s)
@@ -3953,9 +3966,13 @@ inline void TypeCheck::CheckReturn(Return *r) {
         tf = (int)frames.size() - 1;
         if (!frames[tf].sf) Error(r, "return outside of a function");
     }
-    // A return written in a defer body, or in a function value written in
-    // one, would leave the body (§6.6), whichever function it exits.
-    if (deferbodies && InDeferBody()) Error(r, "return cannot leave a defer body (§6.6)");
+    // A return written in a defer body, or in a function value written in or
+    // called from one, would leave the body (§6.6), whichever function it exits.
+    auto leavesdefer = InDeferBody();
+    if (!leavesdefer && frames.back().isfunval && tf + 1 < (int)frames.size())
+        for (auto i = frames[tf + 1].scopebase; i < (int)scopes.size(); i++)
+            if (scopes[i].kind == SK_DEFER) leavesdefer = true;
+    if (deferbodies && leavesdefer) Error(r, "return cannot leave a defer body (§6.6)");
     auto tspec = frames[tf].spec;
     r->target = frames[tf].sf;
     r->targetspec = tspec;
@@ -4153,6 +4170,7 @@ inline Val TypeCheck::CheckFunValCall(Call *c, const FnValBind &fb, TypeExpr *ex
         }
         if (!params[i].type || params[i].type->kind != TY_SLICE) NoArrayJoin(argvals[i]);
     }
+    LoadSliceArgs(argvals, ptypes);
     RefSliceArgs(argvals, ptypes, c->line);
     RewindFlow(entry);
     {

@@ -319,7 +319,7 @@ struct TypeExpr {
     // A use of a type alias (resolve.h): a copy of the alias's type, whose
     // sizes name what they name where the alias is declared, at top level,
     // whatever scope the use is in (TypeCheck::ConstNamesIn).
-    bool aliasuse = false;
+    SAlias *aliasuse = nullptr;
     // On a TY_INT: an index or bound type (TypeIndex). Outside the union,
     // since intstorage is the member a TY_INT uses.
     TypeIndex *ix = nullptr;
@@ -1063,6 +1063,7 @@ NODE(Unary)
     bool synth = false;         // A `&` the checker inserted (§4.1), not written by the user.
     bool litfloat = false;      // Filled by typecheck: its value is a Val::litfloat.
     bool flexint = false;       // Filled by typecheck: its value is a Val::flexint.
+    bool writes = true;         // False for a read-only synthesized AutoRef.
     Unary(Line l, TType _op, Node *_child) : Node(l, NKind), op(_op), child(_child) {}
 NODE_END
 

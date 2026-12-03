@@ -768,22 +768,22 @@ R"GSRT(#define gs_add_i32(a, b, f, l) ((int32_t)((int64_t)(a) + (int64_t)(b)))
 #define gs_shr_i32(a, n) ((int32_t)((int64_t)(a) >> ((n) & 31)))
 
 )GSRT"
-R"GSRT(#define gs_add_u8(a, b)  ((uint8_t)((a) + (b)))
-#define gs_sub_u8(a, b)  ((uint8_t)((a) - (b)))
+R"GSRT(#define gs_add_u8(a, b)  ((uint8_t)((uint32_t)(a) + (uint32_t)(b)))
+#define gs_sub_u8(a, b)  ((uint8_t)((uint32_t)(a) - (uint32_t)(b)))
 #define gs_mul_u8(a, b)  ((uint8_t)((uint64_t)(a) * (uint64_t)(b)))
 #define gs_shl_u8(a, n)  ((uint8_t)((uint64_t)(a) << ((n) & 7)))
 #define gs_shr_u8(a, n)  ((uint8_t)((uint64_t)(a) >> ((n) & 7)))
 
 )GSRT"
-R"GSRT(#define gs_add_u16(a, b) ((uint16_t)((a) + (b)))
-#define gs_sub_u16(a, b) ((uint16_t)((a) - (b)))
+R"GSRT(#define gs_add_u16(a, b) ((uint16_t)((uint32_t)(a) + (uint32_t)(b)))
+#define gs_sub_u16(a, b) ((uint16_t)((uint32_t)(a) - (uint32_t)(b)))
 #define gs_mul_u16(a, b) ((uint16_t)((uint64_t)(a) * (uint64_t)(b)))
 #define gs_shl_u16(a, n) ((uint16_t)((uint64_t)(a) << ((n) & 15)))
 #define gs_shr_u16(a, n) ((uint16_t)((uint64_t)(a) >> ((n) & 15)))
 
 )GSRT"
-R"GSRT(#define gs_add_u32(a, b) ((uint32_t)((a) + (b)))
-#define gs_sub_u32(a, b) ((uint32_t)((a) - (b)))
+R"GSRT(#define gs_add_u32(a, b) ((uint32_t)((uint32_t)(a) + (uint32_t)(b)))
+#define gs_sub_u32(a, b) ((uint32_t)((uint32_t)(a) - (uint32_t)(b)))
 #define gs_mul_u32(a, b) ((uint32_t)((uint64_t)(a) * (uint64_t)(b)))
 #define gs_shl_u32(a, n) ((uint32_t)((uint64_t)(a) << ((n) & 31)))
 #define gs_shr_u32(a, n) ((uint32_t)((uint64_t)(a) >> ((n) & 31)))
@@ -794,14 +794,14 @@ R"GSRT(#define gs_add_i64(a, b, f, l) ((int64_t)((uint64_t)(a) + (uint64_t)(b)))
 #define gs_mul_i64(a, b, f, l) ((int64_t)((uint64_t)(a) * (uint64_t)(b)))
 #define gs_neg_i64(a, f, l)    ((int64_t)(0u - (uint64_t)(a)))
 #define gs_shl_i64(a, n) ((int64_t)((uint64_t)(a) << ((n) & 63)))
-#define gs_shr_i64(a, n) ((int64_t)((a) >> ((n) & 63)))
+#define gs_shr_i64(a, n) ((int64_t)((int64_t)(a) >> ((n) & 63)))
 
 )GSRT"
-R"GSRT(#define gs_add_u64(a, b) ((uint64_t)((a) + (b)))
-#define gs_sub_u64(a, b) ((uint64_t)((a) - (b)))
-#define gs_mul_u64(a, b) ((uint64_t)((a) * (b)))
-#define gs_shl_u64(a, n) ((uint64_t)((a) << ((n) & 63)))
-#define gs_shr_u64(a, n) ((uint64_t)((a) >> ((n) & 63)))
+R"GSRT(#define gs_add_u64(a, b) ((uint64_t)((uint64_t)(a) + (uint64_t)(b)))
+#define gs_sub_u64(a, b) ((uint64_t)((uint64_t)(a) - (uint64_t)(b)))
+#define gs_mul_u64(a, b) ((uint64_t)((uint64_t)(a) * (uint64_t)(b)))
+#define gs_shl_u64(a, n) ((uint64_t)((uint64_t)(a) << ((n) & 63)))
+#define gs_shr_u64(a, n) ((uint64_t)((uint64_t)(a) >> ((n) & 63)))
 
 )GSRT"
 R"GSRT(#endif  /* GS_DEBUG */
@@ -933,7 +933,7 @@ R"GSRT(/* `as!` float-to-int: truncate toward zero, wrap modulo 2^64 (§6.3). De
    a libm call on baseline x86-64), so only NaN and the values beyond the
    range take the wrap, out of line. */
 static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
-    if (d != d) return 0;
+    if (!(d > -INFINITY && d < INFINITY)) return 0;
     d = fmod(trunc(d), 18446744073709551616.0);
     if (d < 0) d += 18446744073709551616.0;
     return (int64_t)(uint64_t)d;
@@ -3086,7 +3086,7 @@ R"GSRT(/* The same by the tables: pshufb looks up lo[x & 15] where x < 128 and
    the bit for x's bits 4 to 6, which the entry has or not. */
 static GS_SSSE3 GS_INLINE __m128i gs_bsm_tables(const gs_bsm *m, __m128i x) {
     __m128i lo = _mm_shuffle_epi8(m->a, x);
-    __m128i hi = _mm_shuffle_epi8(m->b, _mm_xor_si128(x, _mm_set1_epi8((char)0x80)));
+    __m128i hi = _mm_shuffle_epi8(m->b, _mm_xor_si128(x, _mm_set1_epi8(-128)));
     __m128i bit = _mm_shuffle_epi8(m->c, _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi8(7)));
     return _mm_cmpeq_epi8(_mm_and_si128(_mm_or_si128(lo, hi), bit), bit);
 }
@@ -4115,7 +4115,7 @@ static void *gs_thread_main(void *p)
     gs_current_thread_id = t->id;
     gs_mine = t->mbox;
     int aborted = 0;
-    gs_contained contain;
+    gs_contained contain = { 0 };
     if (t->contained) aborted = gs_run_contained(t, &contain);
     else t->run(t->entry, t->args);
     t->release();
@@ -5577,7 +5577,7 @@ GS_API uint8_t gs_os_rename_file(sl_u8 from, sl_u8 to) {
     gs_os_char f[GS_OS_PATH_MAX], t[GS_OS_PATH_MAX];
     if (gs_os_native(from, f) < 0 || gs_os_native(to, t) < 0) return 0;
 #ifdef _WIN32
-    return gs_os_replace(f, t);
+    return (uint8_t)gs_os_replace(f, t);
 #else
     if (rename(f, t) != 0) return 0;
     gs_os_sync_dir(t);
@@ -6005,7 +6005,7 @@ GS_API uint8_t gs_os_resource_dir(gs_rref out) {
     int n = gs_os_resource_native(path);
     if (!n) return 0;
 #ifdef _WIN32
-    return gs_os_append_wide(out, path, n);
+    return (uint8_t)gs_os_append_wide(out, path, n);
 #else
     gs_bld_append(out, path, (int64_t)n);
     return 1;

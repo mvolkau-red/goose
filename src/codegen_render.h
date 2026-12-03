@@ -36,7 +36,7 @@ inline Call *CodeGen::FmtContext(Call *c, Node *arg) {
 
 inline FnSpec *CodeGen::FmtSpecFor(Call *c, TypeExpr *t) {
     if (!c) return nullptr;
-    for (auto &fs : c->fmtspecs) if (TEq(fs.first, t)) return fs.second;
+    for (auto &fs : c->fmtspecs) if (SameMangle(fs.first, t)) return fs.second;
     return nullptr;
 }
 
@@ -77,7 +77,7 @@ inline void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, Call 
     auto nominal = t->kind == TY_STRUCT || t->kind == TY_VARIANT || t->kind == TY_ENUM;
     if (nominal && (!IsResz(t) || (!lv.hdr.empty() && !lv.stk.empty()))) {
         for (auto r : rendering) {
-            if (!TEq(r, t)) continue;
+            if (!SameMangle(r, t)) continue;
             EmitRenderCall(out, lv, t, ln);
             return;
         }
@@ -333,6 +333,23 @@ inline string CodeGen::PrefArg(const Loc &lv, Line ln) {
 inline void CodeGen::EmitUserFormat(Loc &out, Loc lv, FnSpec *sp, Line ln) {
     assert(!out.hdr.empty() && !out.stk.empty());
     PushSc(SC_PLAIN);
+    if (sp->sf->isextern) {
+        if (std::find(usedexterns.begin(), usedexterns.end(), sp) == usedexterns.end())
+            usedexterns.push_back(sp);
+        auto r = T();
+        L("gs_rref ", r, " = { (gs_rhdr *)&", out.hdr, ", ", out.stk, " };");
+        auto pt = sp->argtypes[1];
+        auto arg = pt->kind == TY_REF ? RefArg(lv, pt->ref->sub, ln) : LoadLoc(lv, pt, ln);
+        arg = Snapshot(pt, arg);
+        auto callee = sp->sf->dylib.empty() ? sp->sf->cname : DlCall(sp);
+        string argstr = cat(r, ", ", arg);
+        if (sp->sf->takesloc) Append(argstr, ", ", CallerLoc(ln));
+        MarkFlush();
+        L(callee, "(", argstr, ");");
+        MarkReload();
+        PopSc();
+        return;
+    }
     auto outpool = IsPoolParam(sp, 0), pool = IsPoolParam(sp, 1);
     string r;
     if (outpool) {
@@ -361,10 +378,9 @@ inline void CodeGen::EmitUserFormat(Loc &out, Loc lv, FnSpec *sp, Line ln) {
     else PushArg(args, pt, pool, arg);
     if (ki.needssp) args.push_back(SpTop());
     if (ki.located) args.push_back(CallerLoc(ln));
-    string argstr;
-    for (auto &a : args) Append(argstr, argstr.empty() ? "" : ", ", a);
-    L(ki.cname, "(", argstr, ");");
+    L(ki.cname, "(", JoinArgs(args), ");");
     MarkReload();   // The callee grew the builder's stack.
+    if (ki.hasrf) EmitRfCheck(sp);
     PopSc();
 }
 
@@ -491,8 +507,8 @@ inline void CodeGen::EmitFormatInto(Loc lv, Node *a, Line ln, Call *c) {
     auto v = ArrayView(lv);
     auto limited = lv.t->arr->akind == A_LIMITED;
     auto t = a->exprtype;
-    if (!SimpleText(c, t) && !limited) {
-        // An aggregate renders straight into the resizable.
+    if (!SimpleText(c, t) && lv.t->arr->akind == A_GROW) {
+        // An aggregate renders straight into the grow-only array.
         Loc out = lv;
         out.lenlv = v.lenlv;
         if (out.hdr.empty()) Fail(ln, "internal: format destination without a header");
@@ -538,23 +554,7 @@ inline void CodeGen::EmitFormatInto(Loc lv, Node *a, Line ln, Call *c) {
 // elements when the destination is a value slot (a u8[] element or field),
 // exactly as a named result lands there (§7.3).
 inline vector<string> CodeGen::EmitStr(Call *c, vector<Node *> &an, Dst d0, Line ln) {
-    EmitCoreTypes();
-    string stk = d0.s, lenlv = d0.lenlv, pref, hdr;
-    IntStorage ls = IS_U32;
-    if (d0.k != DK_STACK) {
-        // No destination of its own: a temporary on a statement stack.
-        hdr = RzTemp(GrowU8(), stk);
-        lenlv = cat(hdr, ".len");
-    } else if (lenlv.empty()) {
-        if (!d0.t || d0.t->kind != TY_ARRAY || d0.t->arr->akind != A_VAR)
-            Fail(ln, "str() needs a resizable or variable-array destination");
-        ls = LenStore(d0.t->arr);
-        pref = T();
-        L("uint8_t *", pref, " = ", Top(stk), ";");
-        Bump(stk, cat(PrefixBytes(ls)));
-    }
-    auto elems = T();
-    L("uint8_t *", elems, " = ", Top(stk), ";");
+    auto rd = OpenRzDest(GrowU8(), d0, ln, "str");
     auto cnt = T();
     L("int64_t ", cnt, " = 0;");
     for (auto a : an) {
@@ -564,21 +564,20 @@ inline vector<string> CodeGen::EmitStr(Call *c, vector<Node *> &an, Dst d0, Line
         if (!SimpleText(context, t)) {
             auto b = RenderToTemp(a, context);
             L("int64_t ", n, " = ", b.hdr, ".len;");
-            L("GS_MEMCPY(", Top(stk), ", ", b.hdr, ".base, (size_t)", n, ");");
+            L("GS_MEMCPY(", Top(rd.stk), ", ", b.hdr, ".base, (size_t)", n, ");");
         } else if (t->kind == TY_ARRAY || t->kind == TY_SLICE) {
             auto se = GenSrcElems(a);
             L("int64_t ", n, " = ", se.n, ";");
-            L(CopyFn(), "(", Top(stk), ", (const uint8_t *)(", se.elems, "), (size_t)",
+            L(CopyFn(), "(", Top(rd.stk), ", (const uint8_t *)(", se.elems, "), (size_t)",
               n, ");");
         } else {
-            L("int64_t ", n, " = ", FmtCall(a, Top(stk)), ";");
+            L("int64_t ", n, " = ", FmtCall(a, Top(rd.stk)), ";");
         }
-        Bump(stk, n);
+        Bump(rd.stk, n);
         L(cnt, " += ", n, ";");
     }
-    if (!pref.empty()) EmitPrefixPatch(pref, ls, stk, cnt, elems);
-    else L(lenlv, " = ", cnt, ";");
-    if (!hdr.empty()) return { hdr };
+    CloseRzDest(rd, cnt);
+    if (!rd.hdr.empty()) return { rd.hdr };
     return {};
 }
 

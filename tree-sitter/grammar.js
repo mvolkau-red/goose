@@ -19,6 +19,7 @@
 // that reads `if x {` as a struct literal fails at the missing body.
 
 const PREC = {
+  COALESCE: 0,
   OR: 1,
   AND: 2,
   EQUALITY: 3,
@@ -62,6 +63,7 @@ function commaSep1(rule) {
 // expression grammar's operands, or a `const if` condition's.
 function binaryExpressions(operand) {
   const table = [
+    ['??', PREC.COALESCE],
     ['||', PREC.OR],
     ['&&', PREC.AND],
     ['==', PREC.EQUALITY],
@@ -274,6 +276,7 @@ module.exports = grammar({
     // symbol moved after the signature (still accepted, deprecated).
     function_modifier: $ => choice(
       'trusted',
+      'pure',
       'checkfree',
       'simd',
       'inline',
@@ -594,6 +597,7 @@ module.exports = grammar({
       $.slice_expression,
       $.field_expression,
       $.cast_expression,
+      $.try_expression,
     ),
 
     _primary_expression: $ => choice(
@@ -612,7 +616,7 @@ module.exports = grammar({
       $.variant_constant,
     ),
 
-    _expression_name: $ => choice($.identifier, $.scoped_identifier),
+    _expression_name: $ => choice($.identifier, alias('from', $.identifier), $.scoped_identifier),
 
     binary_expression: $ => binaryExpressions($._value_expression),
 
@@ -637,6 +641,12 @@ module.exports = grammar({
       'as',
       optional('!'),
       field('type', $._type),
+    )),
+
+    // `e?`: early return on a fallible call's trailing false bool.
+    try_expression: $ => prec(PREC.POSTFIX, seq(
+      field('value', $._postfix_expression),
+      '?',
     )),
 
     call_expression: $ => prec(PREC.POSTFIX, seq(
@@ -745,7 +755,7 @@ module.exports = grammar({
       $.const_if_initializer,
     ),
 
-    field_initializer: $ => seq(field('name', $.identifier), ':', field('value', $._expression)),
+    field_initializer: $ => seq(field('name', choice($.identifier, alias('from', $.identifier))), ':', field('value', $._expression)),
 
     const_for_initializer: $ => seq($._const_for_head, field('body', $.initializer_list)),
 

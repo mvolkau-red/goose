@@ -461,9 +461,9 @@ inline string InlineBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 // Statements and compile-time-only nodes have no value expression.
 inline string While::CgX(CodeGen &cg) { cg.Fail(line, "internal: While as value"); }
 inline string ForLoop::CgX(CodeGen &cg) { cg.Fail(line, "internal: ForLoop as value"); }
-inline string Return::CgX(CodeGen &cg) { cg.Fail(line, "internal: Return as value"); }
-inline string Break::CgX(CodeGen &cg) { cg.Fail(line, "internal: Break as value"); }
-inline string Continue::CgX(CodeGen &cg) { cg.Fail(line, "internal: Continue as value"); }
+inline string Return::CgX(CodeGen &cg) { return cg.DivergeX(this); }
+inline string Break::CgX(CodeGen &cg) { return cg.DivergeX(this); }
+inline string Continue::CgX(CodeGen &cg) { return cg.DivergeX(this); }
 inline string Defer::CgX(CodeGen &cg) { cg.Fail(line, "internal: Defer as value"); }
 inline string RangeExpr::CgX(CodeGen &cg) { cg.Fail(line, "internal: RangeExpr as value"); }
 inline string FunVal::CgX(CodeGen &cg) { cg.Fail(line, "internal: FunVal as value"); }
@@ -525,7 +525,6 @@ inline void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
         cg.PushSc(CodeGen::SC_PLAIN);
         cg.GenBlockInner(thenb, d);
         cg.PopSc();
-        cg.termjump = false;
         return;
     }
     if (hoist) {
@@ -539,6 +538,7 @@ inline void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
     cg.ind++;
     cg.PushSc(CodeGen::SC_PLAIN);
     cg.GenBlockInner(thenb, d);
+    auto thenj = cg.termjump;
     cg.PopSc();
     cg.ind--;
     if (elseb) {
@@ -554,17 +554,20 @@ inline void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
         }
         cg.ind++;
         cg.PushSc(CodeGen::SC_PLAIN);
+        cg.termjump = false;
         if (auto b = Is<Block>(elseb)) cg.GenBlockInner(b, d);
         else cg.GenAny(elseb, d);
+        auto elsej = cg.termjump;
         cg.PopSc();
         cg.ind--;
         cg.L("}");
         if (!endlbl.empty()) cg.L(endlbl, ":;");
+        cg.termjump = endlbl.empty() && thenj && elsej;
     } else {
         cg.L("}");
         if (!lbl.empty()) cg.L(lbl, ":;");
+        cg.termjump = false;
     }
-    cg.termjump = false;
     // A body can be emitted more than once (element-run twins).
     if (hoist) ta->nobc = ea->nobc = false;
 }
@@ -1158,13 +1161,30 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
         auto hi = cg.GenX(r ? r->hi : iter);
         auto hiv = cg.T();
         cg.L(ict, " ", hiv, " = ", hi, ";");
-        if (!ix.empty()) cg.L("int64_t ", ix, " = 0;");
-        auto wide = ct->intstorage != vdef->type->intstorage;
+        auto sepix = idxdef && idxdef->refwrite;
+        auto gi = sepix ? cg.T() : ix;
+        if (!gi.empty()) cg.L("int64_t ", gi, " = 0;");
+        auto wide = ct->intstorage != vdef->type->intstorage || vdef->refwrite;
         auto ctr = wide ? cg.T() : iv;
+        auto nbinds = 0;
         auto bind = [&]() {
-            if (wide) cg.L(cg.CT(vdef->type), " ", iv, " = (", cg.CT(vdef->type), ")", ctr, ";");
+            auto rep = nbinds++ > 0;
+            if (wide) {
+                if (rep) {
+                    iv = cg.Unique2(cg.Sanitize(vdef->name));
+                    cg.vnames[vdef] = iv;
+                }
+                cg.L(cg.CT(vdef->type), " ", iv, " = (", cg.CT(vdef->type), ")", ctr, ";");
+            }
+            if (sepix) {
+                if (rep) {
+                    ix = cg.Unique2(cg.Sanitize(idxdef->name));
+                    cg.vnames[idxdef] = ix;
+                }
+                cg.L("int64_t ", ix, " = ", gi, ";");
+            }
         };
-        auto step = cat(ctr, "++", ix.empty() ? "" : cat(", ", ix, "++"));
+        auto step = cat(ctr, "++", gi.empty() ? "" : cat(", ", gi, "++"));
         if (auto k = cg.BlockSize(this)) {
             auto lit = r ? Is<IntLit>(r->lo) : nullptr;
             auto fromzero = !r || (lit && !lit->uns && lit->val == 0);
@@ -1213,12 +1233,18 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
     // again does: the next iteration takes the element at its index there. An
     // array's elements, and a resizable's, stay where they are otherwise.
     auto moves = !fixedlen && (lv.t->kind == TY_SLICE || lv.viaref);
-    // An index binder of a type of its own is a copy of the i64 counter.
-    auto typedix = idxdef && idxdef->type->intstorage != IS_I64;
+    // An index binder of a type of its own, or bound to a writable reference,
+    // is a copy of the i64 counter.
+    auto typedix = idxdef && (idxdef->type->intstorage != IS_I64 || idxdef->refwrite);
     auto gi = ix.empty() || typedix ? cg.T() : ix;
+    auto nixbinds = 0;
     auto bindix = [&]() {
-        if (typedix)
-            cg.L(cg.CT(idxdef->type), " ", ix, " = (", cg.CT(idxdef->type), ")", gi, ";");
+        if (!typedix) return;
+        if (nixbinds++) {
+            ix = cg.Unique2(cg.Sanitize(idxdef->name));
+            cg.vnames[idxdef] = ix;
+        }
+        cg.L(cg.CT(idxdef->type), " ", ix, " = (", cg.CT(idxdef->type), ")", gi, ";");
     };
     auto et = vdef->type;
     // An element that is a reference binds as the reference it holds, by
@@ -1267,6 +1293,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
         // increment clause so `continue` behaves.
         auto p = cg.T();
         cg.L("uint8_t *", p, " = (uint8_t *)(", v.elems, ");");
+        if (idxdef) cg.cursors[idxdef] = p;
         // Where the elements moved, the cursor walks from their start again.
         string at;
         if (moves) {
