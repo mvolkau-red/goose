@@ -596,6 +596,7 @@ inline void ForLoop::Dump(string &s, int ind) const {
     if (idxtype) binder(idxtype);
     s += " in ";
     DumpOperand(s, iter, ind);
+    if (reduce != RED_NONE) Append(s, " reduce(", ReduceOpName(reduce), ")");
     s += " ";
     body->Dump(s, ind);
 }

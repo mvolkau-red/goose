@@ -1012,9 +1012,14 @@ GS_API void gs_free_msg(uint8_t *msg);
 #if GS_NEED_THREADS && !defined(__TINYC__) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
 GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t lo, int64_t hi,
                        int64_t grain);
+GS_API int64_t gs_par_for_c(void (*fn)(void *, int64_t, int64_t, int64_t), void *env, int64_t lo,
+                            int64_t hi, int64_t grain);
 #define GS_PAR_FOR(fn, env, lo, hi, grain) gs_par_for((fn), (env), (lo), (hi), (grain))
+#define GS_PAR_FOR_C(fn, env, lo, hi, grain) gs_par_for_c((fn), (env), (lo), (hi), (grain))
 #else
 #define GS_PAR_FOR(fn, env, lo, hi, grain) (fn)((env), (lo), (hi))
+#define GS_PAR_FOR_C(fn, env, lo, hi, grain) \
+    ((lo) < (hi) ? ((fn)((env), 0, (lo), (hi)), (int64_t)1) : (int64_t)0)
 #endif
 
 /* One queue per flat element type the program uses (the compiler emits a

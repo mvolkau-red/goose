@@ -1166,6 +1166,7 @@ inline Node *ForLoop::Cp1(Inliner &inl) const {
     c->idxdef = inl.Remap(idxdef);
     c->iterkind = iterkind;
     c->simd = simd;
+    c->reduce = reduce;
     return c;
 }
 

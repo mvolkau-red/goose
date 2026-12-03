@@ -1903,7 +1903,7 @@ fn format_replaced(out: u8[>..]&, s: u8[:], old: u8[:], with: u8[:]) {
 fn valid_utf8(s: u8[:]) -> bool {
     var i = 0;
     loop {
-        while i + 16 <= s.len && (load_le64(s, i) | load_le64(s, i + 8)) & 0x8080808080808080 == 0 {
+        while i <= s.len - 16 && (load_le64(s, i) | load_le64(s, i + 8)) & 0x8080808080808080 == 0 {
             i += 16;
         }
         if i >= s.len { return true; }

@@ -375,8 +375,11 @@ inline void CodeGen::CollectSpecs() {
                     (IsBytesT(v->type) || HoldsFatRef(v->type)))
                     si.globals.insert(v);
             }
-            if (n->exprtype && n->exprtype->kind != TY_VOID && n->exprtype->kind != TY_FN &&
-                n->exprtype->kind != TY_GENERIC && NeedsStack(n->exprtype))
+            auto parcap = sp->sf->ispar && Is<Ident>(n) && ((Ident *)n)->vdef &&
+                          ((Ident *)n)->vdef->ownerspec != sp;
+            if (!parcap && n->exprtype && n->exprtype->kind != TY_VOID &&
+                n->exprtype->kind != TY_FN && n->exprtype->kind != TY_GENERIC &&
+                NeedsStack(n->exprtype))
                 si.needssp = true;
             // A declared variable is held on a data stack (BindLocal) even
             // when no expression names it.

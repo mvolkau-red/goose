@@ -257,6 +257,7 @@ inline Node *ForLoop::Clone1(Ast &ast) const {
     f->vartype = ast.CloneExpansionType(vartype);
     f->idxtype = ast.CloneExpansionType(idxtype);
     f->simd = simd;
+    f->reduce = reduce;
     return f;
 }
 

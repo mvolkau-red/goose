@@ -619,7 +619,8 @@ inline string CodeGen::BytesResultBase(const Dst &dd, string &stk) {
 // function captured, which the call packs into a struct of its own as it makes
 // the call. The loop's range is the only argument that differs from one chunk to
 // the next; the rest is what any call of a nested function passes.
-inline void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &args) {
+inline void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &args, string &retout,
+                                 bool declret) {
     auto &ki = sinfo[sp];
     if (ki.needssp)
         Fail(c->line, "a par for body cannot make a growable value or call a function that does: "
@@ -665,6 +666,38 @@ inline void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &args
         Append(fields, "    ", type, "f", i, ";\n");
         Append(call, ", e->f", i);
     }
+    if (sp->sf->parreduce != RED_NONE) {
+        auto rt = sp->rets[ki.cret];
+        auto rct = CT(rt);
+        Append(fields, "    ", rct, " partials[1024];\n    uint8_t ran[1024];\n");
+        Append(parthunks, "typedef struct {\n    void *gl;\n", fields, "} ", env, ";\n",
+               "static void ", thunk, "(void *e_, int64_t chunk, int64_t lo, int64_t hi) {\n    ",
+               env, " *e = (", env, " *)e_;\n    gs_gl = e->gl;\n    e->partials[chunk] = ",
+               ki.cname, "(lo, hi", call, ");\n    e->ran[chunk] = 1;\n}\n\n");
+        auto t = T(), nc = T(), ci = T();
+        L(env, " ", t, ";");
+        L(t, ".gl = gs_gl;");
+        L("memset(", t, ".ran, 0, sizeof(", t, ".ran));");
+        for (size_t i = 2; i < args.size(); i++) L(t, ".f", i, " = ", args[i], ";");
+        L("int64_t ", nc, " = GS_PAR_FOR_C(", thunk, ", &", t, ", ", args[0], ", ", args[1], ", ",
+          grain, ");");
+        if (declret) {
+            retout = T();
+            L(rct, " ", retout, " = ", ReduceIdentity(sp->sf->parreduce, rt), ";");
+        } else {
+            L(retout, " = ", ReduceIdentity(sp->sf->parreduce, rt), ";");
+        }
+        L("for (int64_t ", ci, " = 0; ", ci, " < ", nc, "; ", ci, "++) {");
+        ind++;
+        L("if (", t, ".ran[", ci, "]) {");
+        ind++;
+        EmitReduceStep(sp->sf->parreduce, rt, retout, cat(t, ".partials[", ci, "]"));
+        ind--;
+        L("}");
+        ind--;
+        L("}");
+        return;
+    }
     Append(parthunks, "typedef struct {\n    void *gl;\n", fields, "} ", env, ";\n",
            "static void ", thunk, "(void *e_, int64_t lo, int64_t hi) {\n    ", env, " *e = (",
            env, " *)e_;\n    gs_gl = e->gl;\n    ", ki.cname, "(lo, hi", call, ");\n}\n\n");
@@ -699,7 +732,7 @@ inline void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, v
     auto colsmark = sinfo[sp].readsalltops ? EmitColsNotes() : string();
     MarkFlush(reach);
     if (c && sp->sf->ispar) {
-        EmitParCall(c, sp, args);
+        EmitParCall(c, sp, args, retout, declret);
     } else if (ki.cret >= 0) {
         if (declret) {
             retout = T();

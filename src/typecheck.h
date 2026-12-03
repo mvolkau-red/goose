@@ -2338,7 +2338,7 @@ struct TypeCheck {
     Scope CheckLoopPasses(Node *x, FlowState &head, const function<void()> &pass);
     Val CheckLoop(LoopExpr *x, TypeExpr *expected, bool wantvalue);
     void CheckWhile(While *x);
-    void CheckFor(ForLoop *x);
+    Val CheckFor(ForLoop *x, TypeExpr *expected = nullptr);
     int RealFrameIndex();
     Frame &CurRealFrame() { return frames[RealFrameIndex()]; }
     int FindBreakScope(bool forcontinue);

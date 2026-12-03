@@ -147,7 +147,7 @@ struct BCE {
     Ast &ast;
 
     // Reporting: totals plus per-source-line outcomes for --bce-test.
-    int idxelided = 0, idxtotal = 0, slelided = 0, sltotal = 0;
+    int idxelided = 0, idxtotal = 0, slelided = 0, sltotal = 0, assertelided = 0;
     map<pair<int, int>, pair<int, int>> lineout;   // (file, line) -> (elided, kept).
 
     // checkfree (docs/design/index_types.md): no bounds check runs while a
@@ -827,6 +827,18 @@ struct BCE {
         vector<int64_t> c;
     };
     map<FnSpec *, Sites> sites;
+
+    // Chunk-sound entry facts for a `par for` chunk function sp(__lo, __hi):
+    // each entry records `l <= r + c` where nullptr means Zero(), sp->params[0]
+    // is __lo (>= from), sp->params[1] is __hi (<= to), and any other var is a
+    // captured free variable of sp (immutable during the par for per ParCheck).
+    struct ParFact {
+        bool l_islen, r_islen;
+        VarDef *l, *r;
+        int64_t c;
+    };
+    map<FnSpec *, vector<ParFact>> parfacts;
+    map<FnSpec *, int> parsites;
 
     // ------------------------------------------------------------------
     // Index and bound types (§3.11). A value of one is below its array's
@@ -2267,6 +2279,90 @@ struct BCE {
         return LenTermOf(a);
     }
 
+    // Records chunk-sound entry facts for a `par for` chunk function sp(__lo, __hi).
+    // At runtime gs_par invokes chunks [chunk_lo, chunk_hi) satisfying
+    // from <= chunk_lo <= chunk_hi <= to, while captured scalars and array lengths
+    // stay constant across every chunk (ParCheck). So lower bounds on `from` hold for
+    // `__lo`, upper bounds on `to` hold for `__hi`, and facts between captured vars/lens
+    // transfer directly — whereas upper bounds on `from` and lower bounds on `to` do NOT.
+    void RecordParSite(Call *c, FnSpec *sp, const vector<Term> &ints) {
+        if (!sp || !sp->sf->ispar || sp->params.size() < 2 || ints.size() < 2) return;
+        vector<pair<bool, VarDef *>> nodes;
+        vector<Term> terms;
+        nodes.push_back({ false, nullptr });
+        terms.push_back(Term { true, Zero(), 0 });
+        nodes.push_back({ false, sp->params[0] });
+        terms.push_back(ints[0]);
+        nodes.push_back({ false, sp->params[1] });
+        terms.push_back(ints[1]);
+        set<VarDef *> seen;
+        function<void(Node *)> scan = [&](Node *n) {
+            if (!n) return;
+            if (auto id = Is<Ident>(n); id && id->vdef) {
+                auto v = id->vdef;
+                if (v->ownerspec != sp && !v->isglobal && seen.insert(v).second) {
+                    auto cv = c->FreeVarArg(v);
+                    if (IntBaseVar(v)) {
+                        nodes.push_back({ false, v });
+                        terms.push_back(Term { true, VarBase(cv), 0 });
+                    } else if (LenTrackable(v->type)) {
+                        auto pid = PlaceOfVar(cv);
+                        if (pid >= 0) {
+                            nodes.push_back({ true, v });
+                            terms.push_back(Term { true, LenBase(pid), 0 });
+                        }
+                    }
+                }
+            }
+            n->Children(scan);
+        };
+        scan(sp->body);
+        vector<ParFact> cur;
+        cur.push_back({ false, false, sp->params[0], sp->params[1], 0 });   // __lo <= __hi
+        auto n = (int)nodes.size();
+        for (int x = 0; x < n; x++) {
+            if (!terms[x].ok) continue;
+            // x == 1 (__lo/from): we never transfer upper bounds `from <= y + d` to __lo.
+            if (x == 1) continue;
+            vector<Base> to;
+            vector<int> ys;
+            for (int y = 0; y < n; y++) {
+                if (y == x || !terms[y].ok) continue;
+                // x == 2 (__hi/to): only transfer `to <= y + d` to non-lo/hi targets.
+                if (x == 2 && y == 1) continue;
+                // y == 2 (__hi/to): never transfer lower bounds `x <= to + d` to __hi.
+                if (y == 2) continue;
+                to.push_back(terms[y].b);
+                ys.push_back(y);
+            }
+            if (to.empty()) continue;
+            auto d = DistsFrom(terms[x].b, to);
+            for (size_t k = 0; k < ys.size(); k++) {
+                if (d[k] == INF) continue;
+                auto y = ys[k];
+                auto cv = SatAdd(d[k], terms[x].off - terms[y].off);
+                if (cv == INF) continue;
+                cur.push_back({ nodes[x].first, nodes[y].first, nodes[x].second, nodes[y].second, cv });
+            }
+        }
+        auto &seen_n = parsites[sp];
+        auto &pf = parfacts[sp];
+        if (seen_n++ == 0) {
+            pf = std::move(cur);
+        } else {
+            // Meet across call sites: keep facts present in both with the weaker (max) bound.
+            vector<ParFact> met;
+            for (auto &a : pf)
+                for (auto &b : cur)
+                    if (a.l_islen == b.l_islen && a.r_islen == b.r_islen &&
+                        a.l == b.l && a.r == b.r) {
+                        met.push_back({ a.l_islen, a.r_islen, a.l, a.r, std::max(a.c, b.c) });
+                        break;
+                    }
+            pf = std::move(met);
+        }
+    }
+
     // Records what this site proves about each target's interface bases,
     // as the meet with what earlier sites proved (see Sites). `ints` holds
     // each integer argument's term as sampled right after its evaluation,
@@ -2275,6 +2371,10 @@ struct BCE {
     void RecordSite(Call *c, const vector<Node *> &an, const vector<Term> &ints,
                     const vector<Term> &slens, bool moved) {
         auto record = [&](FnSpec *sp) {
+            if (sp->sf->ispar) {
+                RecordParSite(c, sp, ints);
+                return;
+            }
             auto &S = sites[sp];
             S.seen++;
             if (!S.viable) return;
@@ -2322,6 +2422,30 @@ struct BCE {
     // when nothing reaches it any other way.
     void SeedEntryFacts(FnSpec *sp) {
         if (opaquesites.count(sp)) return;
+        if (sp->sf->ispar) {
+            auto nit = nsites.find(sp);
+            auto sit = parsites.find(sp);
+            auto pit = parfacts.find(sp);
+            if (nit == nsites.end() || sit == parsites.end() || pit == parfacts.end() ||
+                sit->second == 0 || sit->second != nit->second) return;
+            auto resolve = [&](bool islen, VarDef *v, Base &out) -> bool {
+                if (!v) { out = Zero(); return true; }
+                if (islen) {
+                    auto pid = PlaceOfVar(v);
+                    if (pid < 0) return false;
+                    out = LenBase(pid);
+                    return true;
+                }
+                out = VarBase(v);
+                return true;
+            };
+            for (auto &f : pit->second) {
+                Base lb, rb;
+                if (resolve(f.l_islen, f.l, lb) && resolve(f.r_islen, f.r, rb))
+                    AddFactB(lb, rb, f.c);
+            }
+            return;
+        }
         auto sit = sites.find(sp);
         auto nit = nsites.find(sp);
         if (sit == sites.end() || nit == nsites.end()) return;
@@ -3026,6 +3150,82 @@ struct BCE {
         }
     }
 
+    // Whether evaluating `c` has no side effects and cannot abort (no calls,
+    // no index/slice checks, and any +/- is provably wrap-free at its width).
+    bool PureCond(Node *c) {
+        if (!c) return false;
+        if (Is<BoolLit>(c) || Is<IntLit>(c) || Is<Ident>(c)) return true;
+        if (auto d = Is<Dot>(c)) return d->member == B_LEN && PureCond(d->obj);
+        if (auto u = Is<Unary>(c)) return u->op == T_NOT && PureCond(u->child);
+        if (auto b = Is<Binary>(c)) {
+            if (!PureCond(b->left) || !PureCond(b->right)) return false;
+            switch (b->op) {
+                case T_ANDAND: case T_OROR:
+                case T_LT: case T_LTEQ: case T_GT: case T_GTEQ: case T_EQ: case T_NEQ:
+                    return true;
+                case T_PLUS: case T_MINUS: {
+                    auto t = OpType(b);
+                    if (!t || !IsIntT(t) || t->intstorage == IS_VARINT) return false;
+                    auto tm = TermOf(b);
+                    return tm.ok && NoWrap(tm, t->intstorage);
+                }
+                default: return false;
+            }
+        }
+        return false;
+    }
+
+    // Whether current BCE facts already prove `c` evaluates to `truth` (used to
+    // elide proven range assertions like `assert(i >= 0 && i <= s.len - 8)` inside
+    // SWAR `load_le64` / `load_le32` / `match_byte16` loops).
+    bool ProvenCond(Node *c, bool truth) {
+        if (!c || mode == M_KILLS) return false;
+        if (auto bl = Is<BoolLit>(c)) return bl->val == truth;
+        if (auto u = Is<Unary>(c); u && u->op == T_NOT) return ProvenCond(u->child, !truth);
+        auto b = Is<Binary>(c);
+        if (!b) return false;
+        if (b->op == T_ANDAND)
+            return truth ? (ProvenCond(b->left, true) && ProvenCond(b->right, true))
+                         : (ProvenCond(b->left, false) || ProvenCond(b->right, false));
+        if (b->op == T_OROR)
+            return truth ? (ProvenCond(b->left, true) || ProvenCond(b->right, true))
+                         : (ProvenCond(b->left, false) && ProvenCond(b->right, false));
+        auto op = b->op;
+        if (op != T_LT && op != T_GT && op != T_LTEQ && op != T_GTEQ && op != T_EQ &&
+            op != T_NEQ)
+            return false;
+        auto ltype = b->left->exprtype, rtype = b->right->exprtype;
+        auto u64cmp = ltype && rtype && ltype->kind == TY_INT && rtype->kind == TY_INT &&
+                      ltype->intstorage == IS_U64 && rtype->intstorage == IS_U64;
+        if (!u64cmp && (!MachineInt(ltype) || !MachineInt(rtype))) return false;
+        auto lt = TermOf(b->left), rt = TermOf(b->right);
+        if (!lt.ok || !rt.ok || !CmpAdmissible(lt) || !CmpAdmissible(rt)) return false;
+        if (u64cmp && (!NoWrap(lt, IS_U64) || !NoWrap(rt, IS_U64) ||
+                       !Query(Zero(), lt.b, lt.off) || !Query(Zero(), rt.b, rt.off)))
+            return false;
+        if (!truth) {
+            switch (op) {
+                case T_LT:   op = T_GTEQ; break;
+                case T_LTEQ: op = T_GT; break;
+                case T_GT:   op = T_LTEQ; break;
+                case T_GTEQ: op = T_LT; break;
+                case T_EQ:   op = T_NEQ; break;
+                default:     op = T_EQ; break;
+            }
+        }
+        auto qle = [&](const Term &x, const Term &y, int64_t d) {
+            return Query(x.b, y.b, SatAdd(SatSub(y.off, x.off), d));
+        };
+        switch (op) {
+            case T_LT:   return qle(lt, rt, -1);
+            case T_LTEQ: return qle(lt, rt, 0);
+            case T_GT:   return qle(rt, lt, -1);
+            case T_GTEQ: return qle(rt, lt, 0);
+            case T_EQ:   return qle(lt, rt, 0) && qle(rt, lt, 0);
+            default:     return qle(lt, rt, -1) || qle(rt, lt, -1);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Speculation probes (Binary::specidx).
 
@@ -3540,11 +3740,16 @@ struct BCE {
             return v && wdecl.count(v) && !wbad.count(v) && !v->captured && !v->isglobal &&
                    !v->isparam && !addrof.count(v) && IntBaseVar(v);
         };
-        auto buildcands = [&] {
+        auto buildcands = [&](const map<VarDef *, vector<pair<int, int64_t>>> *seedle) {
             cands.clear();
             for (auto v : wdecl) {
                 if (!eligible(v)) continue;
                 auto &c = cands[v];
+                if (seedle) {
+                    auto it = seedle->find(v);
+                    if (it != seedle->end()) c.le = it->second;
+                    continue;
+                }
                 auto rit = relpids.find(v);
                 if (rit != relpids.end())
                     for (auto pid : rit->second) {
@@ -3557,11 +3762,14 @@ struct BCE {
                     }
             }
         };
-        buildcands();
-        while (!cands.empty()) {
+        buildcands(nullptr);
+        map<VarDef *, vector<pair<int, int64_t>>> leok;
+        for (auto &[v, c] : cands) if (!c.le.empty()) leok[v] = c.le;
+        for (int pass = 0; !cands.empty() && pass < 8; pass++) {
             ge0.clear();
             for (auto &[v, ok] : gge0) if (ok) ge0.insert(v);
             for (auto v : u64ok) ge0.insert(v);
+            lelen = leok;
             mode = M_RECORD;
             flow = Flow {};
             SeedEntryFacts(sp);
@@ -3575,9 +3783,32 @@ struct BCE {
                     dropped = true;
                 } else ++it;
             }
+            for (auto it = leok.begin(); it != leok.end();) {
+                auto cit = cands.find(it->first);
+                if (cit == cands.end() || !cit->second.declseen || cit->second.le.empty()) {
+                    it = leok.erase(it);
+                    dropped = true;
+                    continue;
+                }
+                // Sound post-fixpoint check: every assumed (pid, c) must be implied
+                // by some proved (pid, c2) with c2 <= c; otherwise weaken to proved.
+                auto allok = true;
+                for (auto [pid, c] : it->second) {
+                    auto ok = false;
+                    for (auto [pp, pc] : cit->second.le)
+                        if (pp == pid && pc <= c) { ok = true; break; }
+                    if (!ok) { allok = false; break; }
+                }
+                if (!allok) {
+                    it->second = cit->second.le;
+                    dropped = true;
+                }
+                ++it;
+            }
             if (!dropped) break;
-            buildcands();
+            buildcands(&leok);
         }
+        lelen.clear();
         ge0.clear();
         for (auto &[v, ok] : gge0) if (ok) ge0.insert(v);
         for (auto &[v, c] : cands) {
@@ -3839,6 +4070,22 @@ inline void Ident::BceMark(BCE &b) { b.NoteVar(vdef); }
 
 inline void Unary::BceMark(BCE &b) {
     if (op == T_BITAND) b.MarkAddr(child);
+    Node::BceMark(b);
+}
+
+inline void Binary::BceMark(BCE &b) {
+    if (op == T_LT || op == T_LTEQ || op == T_GT || op == T_GTEQ || op == T_EQ || op == T_NEQ) {
+        auto lenobj = [](Node *n) -> Node * {
+            if (auto d = Is<Dot>(n); d && d->member == B_LEN) return d->obj;
+            if (auto sub = Is<Binary>(n); sub && (sub->op == T_PLUS || sub->op == T_MINUS)) {
+                if (auto ld = Is<Dot>(sub->left); ld && ld->member == B_LEN) return ld->obj;
+                if (auto rd = Is<Dot>(sub->right); rd && rd->member == B_LEN) return rd->obj;
+            }
+            return nullptr;
+        };
+        if (auto o = lenobj(right)) b.NoteRel(o, left);
+        if (auto o = lenobj(left)) b.NoteRel(o, right);
+    }
     Node::BceMark(b);
 }
 
@@ -4257,7 +4504,20 @@ inline bool Call::BceWalk(BCE &b) {
             }
             case B_ASSERT: {
                 auto cond = FirstArg();
-                if (b.mode != BCE::M_KILLS && !b.HasKillEffects(cond)) b.CondFacts(cond, true);
+                if (b.mode != BCE::M_KILLS && !b.HasKillEffects(cond)) {
+                    auto ok = b.PureCond(cond) && b.ProvenCond(cond, true);
+                    if (b.probing) {
+                        if (!ok) b.probefail = true;
+                        break;
+                    }
+                    if (b.mode == BCE::M_JUDGE && ok) {
+                        nobc = true;
+                        b.assertelided++;
+                    }
+                    b.CondFacts(cond, true);
+                } else if (b.probing) {
+                    b.probefail = true;
+                }
                 // A statically false assertion ends the path.
                 if (auto bl = Is<BoolLit>(cond); bl && !bl->val) return false;
                 break;

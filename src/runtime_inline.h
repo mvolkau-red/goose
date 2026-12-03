@@ -1101,9 +1101,14 @@ R"GSRT(/* par for (runtime_threads.h): runs fn(env, a, b) over the chunks [a, b)
 #if GS_NEED_THREADS && !defined(__TINYC__) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
 GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t lo, int64_t hi,
                        int64_t grain);
+GS_API int64_t gs_par_for_c(void (*fn)(void *, int64_t, int64_t, int64_t), void *env, int64_t lo,
+                            int64_t hi, int64_t grain);
 #define GS_PAR_FOR(fn, env, lo, hi, grain) gs_par_for((fn), (env), (lo), (hi), (grain))
+#define GS_PAR_FOR_C(fn, env, lo, hi, grain) gs_par_for_c((fn), (env), (lo), (hi), (grain))
 #else
 #define GS_PAR_FOR(fn, env, lo, hi, grain) (fn)((env), (lo), (hi))
+#define GS_PAR_FOR_C(fn, env, lo, hi, grain) \
+    ((lo) < (hi) ? ((fn)((env), 0, (lo), (hi)), (int64_t)1) : (int64_t)0)
 #endif
 
 )GSRT"
@@ -4748,6 +4753,7 @@ R"GSRT(static struct {
     int64_t msglen;
     char pad[64];              /* Keep read-only job fields off the contended lock/counter line. */
     void (*fn)(void *, int64_t, int64_t);
+    void (*fn_c)(void *, int64_t, int64_t, int64_t);
     void *env;
     int64_t lo, hi, grain, chunks;
 } gs_par = { GS_MUTEX_INIT, GS_COND_INIT, GS_COND_INIT, -1 };
@@ -4765,7 +4771,7 @@ static int64_t gs_par_edge(int64_t c, int64_t p) {
 }
 
 )GSRT"
-R"GSRT(static void gs_par_chunk(int64_t a, int64_t b) {
+R"GSRT(static void gs_par_chunk(int64_t cid, int64_t a, int64_t b) {
     gs_contained c;
     gs_contained *outer = gs_contain;
     c.msg = NULL;
@@ -4784,7 +4790,8 @@ R"GSRT(static void gs_par_chunk(int64_t a, int64_t b) {
         return;
     }
     gs_contain = &c;
-    gs_par.fn(gs_par.env, a, b);
+    if (gs_par.fn_c) gs_par.fn_c(gs_par.env, cid, a, b);
+    else gs_par.fn(gs_par.env, a, b);
     gs_contain = outer;
 }
 
@@ -4798,7 +4805,7 @@ static void gs_par_work(void) {
         gs_mutex_unlock(&gs_par.mu);
         if (c >= gs_par.chunks) break;
         int64_t a = gs_par_edge(c, gs_par.chunks), b = gs_par_edge(c + 1, gs_par.chunks);
-        if (a < b) gs_par_chunk(a, b);
+        if (a < b) gs_par_chunk(c, a, b);
     }
     gs_par_in = 0;
 }
@@ -4864,27 +4871,30 @@ static void gs_par_start(void) {
 }
 
 )GSRT"
-R"GSRT(GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t lo, int64_t hi,
-                       int64_t grain) {
-    if (lo >= hi) return;
+R"GSRT(static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
+                          void (*fn_c)(void *, int64_t, int64_t, int64_t),
+                          void *env, int64_t lo, int64_t hi, int64_t grain) {
+    if (lo >= hi) return 0;
     if (gs_par_in) {
-        fn(env, lo, hi);
-        return;
+        if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
+        return 1;
     }
     gs_mutex_lock(&gs_par.mu);
     if (gs_par.n < 0) gs_par_start();
     if (gs_par.n == 0 || gs_par.busy || hi - lo < 2) {
         gs_mutex_unlock(&gs_par.mu);
-        fn(env, lo, hi);
-        return;
+        if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
+        return 1;
     }
     gs_par.busy = 1;
     gs_par.fn = fn;
+    gs_par.fn_c = fn_c;
     gs_par.env = env;
     gs_par.lo = lo;
     gs_par.hi = hi;
     gs_par.grain = grain;
-    gs_par.chunks = gs_par.n + 1;
+    int64_t nchunks = gs_par.n + 1;
+    gs_par.chunks = nchunks;
     gs_par.next = 0;
     gs_par.active = gs_par.n;
     gs_par.msg = NULL;
@@ -4909,6 +4919,19 @@ R"GSRT(GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, i
         gs_longjmp(gs_contain->jump, 1);
     }
     if (msg) gs_fail(msg, len, NULL, 0);
+    return nchunks;
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t lo, int64_t hi,
+                       int64_t grain) {
+    gs_par_run(fn, NULL, env, lo, hi, grain);
+}
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_par_for_c(void (*fn)(void *, int64_t, int64_t, int64_t), void *env, int64_t lo,
+                            int64_t hi, int64_t grain) {
+    return gs_par_run(NULL, fn, env, lo, hi, grain);
 }
 
 )GSRT"

@@ -460,7 +460,10 @@ inline string InlineBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 
 // Statements and compile-time-only nodes have no value expression.
 inline string While::CgX(CodeGen &cg) { cg.Fail(line, "internal: While as value"); }
-inline string ForLoop::CgX(CodeGen &cg) { cg.Fail(line, "internal: ForLoop as value"); }
+inline string ForLoop::CgX(CodeGen &cg) {
+    if (reduce != RED_NONE) return cg.CtlValX(this);
+    cg.Fail(line, "internal: ForLoop as value");
+}
 inline string Return::CgX(CodeGen &cg) { return cg.DivergeX(this); }
 inline string Break::CgX(CodeGen &cg) { return cg.DivergeX(this); }
 inline string Continue::CgX(CodeGen &cg) { return cg.DivergeX(this); }
@@ -937,7 +940,26 @@ inline void RangeExpr::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
 
 // Statement nodes reached with a discard destination just emit themselves.
 inline void While::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void ForLoop::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+inline void ForLoop::CgAny(CodeGen &cg, const Dst &d) {
+    if (reduce == RED_NONE) { cg.GenStmt2(this); return; }
+    auto acc = cg.T();
+    auto ct = cg.CT(exprtype);
+    cg.L(ct, " ", acc, " = ", cg.ReduceIdentity(reduce, exprtype), ";");
+    cg.nextredacc = acc;
+    cg.nextredop = reduce;
+    cg.nextredtype = exprtype;
+    cg.GenStmt2(this);
+    if (d.k == DK_LVALUE) {
+        auto dct = d.t ? cg.CT(d.t) : ct;
+        cg.L(d.s, " = (", dct, ")", acc, ";");
+    } else if (d.k == DK_STACK) {
+        auto dt = d.t ? d.t : exprtype;
+        auto dct = cg.CT(dt);
+        auto p = cg.T();
+        cg.L("uint8_t *", p, " = gs_stk_alloc(&", d.s, ", sizeof(", dct, "));");
+        cg.L("{ ", dct, " _rv = (", dct, ")", acc, "; memcpy(", p, ", &_rv, sizeof(", dct, ")); }");
+    }
+}
 inline void Return::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
 inline void Break::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
 inline void Continue::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
@@ -1142,7 +1164,7 @@ inline void While::CgStmt(CodeGen &cg) {
 }
 
 inline void ForLoop::CgStmt(CodeGen &cg) {
-    if (cg.BulkDefaultLoop(this)) return;
+    if (reduce == RED_NONE && cg.BulkDefaultLoop(this)) return;
     auto d = Dst {};
     CodeGen::ViewScope vs(cg, hoistrefs, hoistfields);
     auto iv = cg.LocalName(vdef);
@@ -1188,7 +1210,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
             }
         };
         auto step = cat(ctr, "++", gi.empty() ? "" : cat(", ", gi, "++"));
-        if (auto k = cg.BlockSize(this)) {
+        if (reduce == RED_NONE) if (auto k = cg.BlockSize(this)) {
             auto lit = r ? Is<IntLit>(r->lo) : nullptr;
             auto fromzero = !r || (lit && !lit->uns && lit->val == 0);
             auto hilit = Is<IntLit>(r ? r->hi : iter);

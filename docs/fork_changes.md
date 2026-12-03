@@ -39,7 +39,15 @@ measured with `bench/compile_cost.py`.
 
 **Data parallelism**
 - `par for` over ranges, counts and arrays on a lazy pool, chunk edges on 64 bytes, abort-safe;
-  bodies writing anything but their own elements are compile errors. `simd for`.
+  bodies writing anything but their own elements are compile errors. `simd for` and `par simd for`.
+- Deterministic `reduce(op)` (`+`, `*`, `&`, `|`, `^`, `min`, `max`) over machine integers on
+  `for`, `simd for`, `par for`, and `par simd for` (0 new reserved keywords): each chunk accumulates
+  into a local scalar and writes one partial at chunk exit, combined in fixed chunk order `0..n-1`
+  for bit-identical results across thread counts; floats are rejected for determinism.
+- Chunk-sound BCE fact propagation into `par for` thunks (meeting facts across call sites,
+  preserving caller-proven array-length/bound equalities without leaking range-endpoint bounds)
+  and BCE `i + K <= s.len` window invariant + proven `assert(...)` elision (eliminating runtime
+  range checks from `load_le64`, `load_le32`, `match_byte16`, `match_high_bit16`, and `valid_utf8`).
 - No-alias vectorize hints (`GS_IVDEP`) and `restrict` on slice parameters.
 
 **Standard library and runtime**

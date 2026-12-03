@@ -420,15 +420,16 @@ struct ParCheck {
     void Run() {
         for (auto fn : ast.fnspecs) {
             if (!fn->body) continue;
+            ForLoop *parloop = nullptr;
             if (fn->sf->ispar) {
-                ForLoop *l = nullptr;
                 for (auto st : fn->body->stmts)
-                    if (!l) l = Is<ForLoop>(st);
-                if (l) Judge(fn, l, false);
+                    if (!parloop) parloop = Is<ForLoop>(st);
+                if (!parloop && fn->body->tail) parloop = Is<ForLoop>(fn->body->tail);
+                if (parloop) Judge(fn, parloop, false);
             }
             function<void(Node *)> find_simd = [&](Node *n) {
                 if (!n) return;
-                if (auto l = Is<ForLoop>(n); l && l->simd) Judge(fn, l, true);
+                if (auto l = Is<ForLoop>(n); l && l->simd && l != parloop) Judge(fn, l, true);
                 RunChildren(n, find_simd);
             };
             find_simd(fn->body);

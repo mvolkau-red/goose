@@ -680,9 +680,8 @@ inline Val LoopExpr::Check(TypeCheck &tc, TypeExpr *expected) {
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckLoop(this, e, true); }));
 }
 
-inline Val ForLoop::Check(TypeCheck &tc, TypeExpr *) {
-    tc.CheckFor(this);
-    return tc.VoidVal();
+inline Val ForLoop::Check(TypeCheck &tc, TypeExpr *expected) {
+    return tc.CheckFor(this, expected);
 }
 
 inline Val Return::Check(TypeCheck &tc, TypeExpr *) {

@@ -1069,6 +1069,7 @@ NODE_END
 
 NODE(Binary)
     BCE_WALK
+    BCE_MARK
     TType op;
     Node *left, *right;
     // Filled by typecheck for && and ||: optionals the right operand un-narrows.
@@ -1347,8 +1348,26 @@ NODE(LoopExpr)
     LoopExpr(Line l, Block *_body) : Node(l, NKind), body(_body) {}
 NODE_END
 
+enum ReduceOp : uint8_t {
+    RED_NONE = 0, RED_ADD, RED_MUL, RED_AND, RED_OR, RED_XOR, RED_MIN, RED_MAX
+};
+
+inline const char *ReduceOpName(ReduceOp r) {
+    switch (r) {
+        case RED_ADD: return "+";
+        case RED_MUL: return "*";
+        case RED_AND: return "&";
+        case RED_OR:  return "|";
+        case RED_XOR: return "^";
+        case RED_MIN: return "min";
+        case RED_MAX: return "max";
+        default:      return "";
+    }
+}
+
 NODE(ForLoop)
     BCE_WALK
+    ReduceOp reduce = RED_NONE;
     // Set by BCE for array/slice iteration: nothing in the body can change the
     // iterated array's length, so the view may be read once instead of every
     // iteration (§6.5 otherwise requires the re-read, since growing during
@@ -1620,6 +1639,7 @@ struct SFunction {
     // runs the chunks on the thread pool, and the body is checked for what it
     // may touch after checking (CodeGen::CheckParBody).
     bool ispar = false;
+    ReduceOp parreduce = RED_NONE;
     SFunction *outer = nullptr;     // The function a nested one is declared in.
     Block *body = nullptr;
     // The body lost a statement to a parse error, or holds an incomplete

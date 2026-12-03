@@ -2006,7 +2006,7 @@ inline void TypeCheck::CheckWhile(While *x) {
     OwnAgree(x, "loop");
 }
 
-inline void TypeCheck::CheckFor(ForLoop *x) {
+inline Val TypeCheck::CheckFor(ForLoop *x, TypeExpr *expected) {
     FlagScope rs(inreturn, false);   // No part of a value being returned.
     auto byref = x->byref;
     TypeExpr *bindtype = nullptr;
@@ -2210,6 +2210,7 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
             pathopt = id->vdef;
     }
     auto head = SaveFlow();
+    TypeExpr *redtype = nullptr;
     auto sc = CheckLoopPasses(x, head, [&] {
         if (pathopt && !pathopt->narrowed)
             Error(x->iter, cat("optional value must be narrowed (if/guard/assert) before use: "
@@ -2247,10 +2248,33 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
             idx->assigned = idx->maybeassigned = true;
             x->idxdef = idx;
         }
-        CheckLoopBody(x->body);
+        if (x->reduce != RED_NONE) {
+            auto bv = CheckBlockVal(x->body, expected, true);
+            if (!bv.type || bv.type->kind == TY_VOID)
+                Error(x->body, cat("reduce(", ReduceOpName(x->reduce),
+                                   ") body must produce a machine integer value"));
+            auto bt = LoadType(bv.type);
+            if (bt->kind == TY_FLT)
+                Error(x->body, cat("reduce(", ReduceOpName(x->reduce),
+                                   ") requires an integer body type, not ", TypeStr(bt),
+                                   " (floating-point reduction order depends on chunk/vector width)"));
+            if (!IsIntT(bt) || bt->intstorage == IS_VARINT)
+                Error(x->body, cat("reduce(", ReduceOpName(x->reduce),
+                                   ") requires a machine integer body type, not ", TypeStr(bt)));
+            redtype = bt;
+        } else {
+            CheckLoopBody(x->body);
+        }
     });
     JoinBreakFlow(sc, true);
     OwnAgree(x, "loop");
+    if (x->reduce != RED_NONE) {
+        x->exprtype = redtype;
+        Val v;
+        v.type = redtype;
+        return v;
+    }
+    return VoidVal();
 }
 
 inline int TypeCheck::RealFrameIndex() {

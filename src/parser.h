@@ -384,6 +384,7 @@ struct Parser {
     // code generator see ordinary multiple results (docs/design/contracts_smt_comptime.md 3):
     //     { let __try1v, __try1ok = e; if !__try1ok { return zeros..., false; } __try1v }
     int ntries = 0;
+    int npars = 0;
     Node *FailureReturn(Line line) {
         auto need = "`?` needs a function that returns a bool as its last result, or an optional: that is its failure";
         if (!curfn || curfn->rets.empty()) Error(need);
@@ -1826,6 +1827,22 @@ struct Parser {
                 if (stmt_level) stmt_ended = true;
                 return e;
             }
+            case T_SIMD:
+                if (lex.PeekTok() == T_FOR) {
+                    lex.Next();
+                    auto f = (ForLoop *)ParseFor();
+                    f->simd = true;
+                    if (stmt_level) stmt_ended = true;
+                    return f;
+                }
+                return ParseBinary(1);
+            case T_IDENT:
+                if (AtParFor()) {
+                    auto e = ParseParForExpr();
+                    if (stmt_level) stmt_ended = true;
+                    return e;
+                }
+                return ParseBinary(1);
             case T_GUARD:
                 Error("guard is a statement: it guards the rest of the block it is in");
             case T_DEFER:
@@ -1880,6 +1897,34 @@ struct Parser {
         return Finish(New<IfExpr>(line, cond, thenb, elseb));
     }
 
+    bool AtParFor() const {
+        if (lex.tok != T_IDENT || lex.attr != "par") return false;
+        auto t1 = lex.PeekTok();
+        if (t1 == T_FOR) return true;
+        if (t1 != T_SIMD) return false;
+        auto copy = lex;
+        try { copy.Next(); copy.Next(); } catch (CompileError &) { return false; }
+        return copy.tok == T_FOR;
+    }
+
+    ReduceOp ParseReduceClause() {
+        if (lex.tok != T_IDENT || lex.attr != "reduce" || lex.PeekTok() != T_LPAREN)
+            return RED_NONE;
+        lex.Next();
+        Expect(T_LPAREN, "reduce clause");
+        ReduceOp op = RED_NONE;
+        if (IsNext(T_PLUS)) op = RED_ADD;
+        else if (IsNext(T_MUL)) op = RED_MUL;
+        else if (IsNext(T_BITAND)) op = RED_AND;
+        else if (IsNext(T_BITOR)) op = RED_OR;
+        else if (IsNext(T_XOR)) op = RED_XOR;
+        else if (lex.tok == T_IDENT && lex.attr == "min") { lex.Next(); op = RED_MIN; }
+        else if (lex.tok == T_IDENT && lex.attr == "max") { lex.Next(); op = RED_MAX; }
+        else Error("expected reduction operator (+, *, &, |, ^, min, or max) in reduce(...)");
+        Expect(T_RPAREN, "reduce clause");
+        return op;
+    }
+
     Node *ParseFor(SFunction *chunk = nullptr) {
         auto line = CurLine();
         lex.Next();
@@ -1908,6 +1953,7 @@ struct Parser {
             iter = ParseExpr();
             if (IsNext(T_DOTDOT)) iter = Finish(New<RangeExpr>(line, iter, ParseExpr()));
         }
+        auto red = ParseReduceClause();
         // The body of a `par for` is the body of its chunk function.
         struct FnScope {
             Parser &p;
@@ -1918,19 +1964,21 @@ struct Parser {
         auto f = New<ForLoop>(line, byref, var, idxvar, iter, ParseLoopBody("for body"));
         f->vartype = vartype;
         f->idxtype = idxtype;
+        f->reduce = red;
         return Finish(f);
     }
 
-    // `par for i in lo..hi { body }`, `par for i in n { body }` and `par for &x, i in
-    // arr { body }` (docs/design/child_threads.md): the iterations run as chunks on
-    // the thread pool. Written out here as a nested function over one chunk
-    // [__lo, __hi) of the range and a call of it, which the checker, optimizer and
-    // code generator treat as any other nested function and call, but for the
-    // call's launch (CodeGen::EmitParCall) and what the body may touch
-    // (CodeGen::CheckParBody). `par` is a keyword only before `for`.
-    void ParseParFor(Block *b) {
+    // `par [simd] for i in lo..hi [reduce(op)] { body }`, `par for i in n { body }`
+    // and `par for &x, i in arr { body }` (docs/design/child_threads.md): the
+    // iterations run as chunks on the thread pool. Written out here as a nested
+    // function over one chunk [__lo, __hi) of the range and a call of it, which the
+    // checker, optimizer and code generator treat as any other nested function and
+    // call, but for the call's launch (CodeGen::EmitParCall) and what the body may
+    // touch (ParCheck). `par` is a keyword only before `for` or `simd for`.
+    void BuildParFor(SFunction *&out_sf, Call *&out_call, bool &has_reduce) {
         auto line = CurLine();
-        lex.Next();
+        lex.Next();  // consume `par`
+        auto issimd = IsNext(T_SIMD);
         auto sf = new SFunction();
         ast.functions.push_back(sf);
         sf->line = line;
@@ -1938,7 +1986,7 @@ struct Parser {
         sf->ispar = true;
         sf->outer = curfn;
         sf->checkfree = curfn && curfn->checkfree;
-        sf->name = ast.Intern(cat("__par_", line.line, "_", line.col));
+        sf->name = ast.Intern(cat("__par_", ++npars));
         sf->ns = curns;
         sf->qname = ast.QualifiedName(sf->ns, sf->name);
         auto f = (ForLoop *)ParseFor(sf);
@@ -1988,14 +2036,48 @@ struct Parser {
                                  New<RangeExpr>(line, id(lo), id(hi)), body);
             inner->vartype = f->vartype;
         }
+        inner->simd = issimd;
+        inner->reduce = f->reduce;
+        sf->parreduce = f->reduce;
         auto fb = New<Block>(line);
-        fb->stmts.push_back(inner);
+        if (f->reduce != RED_NONE) fb->tail = inner;
+        else fb->stmts.push_back(inner);
         sf->body = Finish(fb);
         sf->end = PrevEnd();
-        b->stmts.push_back(Finish(New<FnDecl>(line, sf)));
         auto call = New<Call>(line, id(sf->name));
         call->args = { from, to };
-        b->stmts.push_back(Finish(call));
+        out_sf = sf;
+        out_call = Finish(call);
+        has_reduce = f->reduce != RED_NONE;
+    }
+
+    void ParseParFor(Block *b) {
+        auto line = CurLine();
+        SFunction *sf = nullptr;
+        Call *call = nullptr;
+        bool has_reduce = false;
+        BuildParFor(sf, call, has_reduce);
+        b->stmts.push_back(Finish(New<FnDecl>(line, sf)));
+        if (has_reduce) {
+            if (lex.tok == T_SEMI) { lex.Next(); b->stmts.push_back(call); }
+            else b->tail = call;
+        } else {
+            b->stmts.push_back(call);
+        }
+    }
+
+    Node *ParseParForExpr() {
+        auto line = CurLine();
+        SFunction *sf = nullptr;
+        Call *call = nullptr;
+        bool has_reduce = false;
+        BuildParFor(sf, call, has_reduce);
+        auto blk = New<Block>(line);
+        blk->stmts.push_back(Finish(New<FnDecl>(line, sf)));
+        if (has_reduce) blk->tail = call;
+        else blk->stmts.push_back(call);
+        blk->end = PrevEnd();
+        return Finish(blk);
     }
 
     Node *ParseMatch() {
@@ -2797,11 +2879,7 @@ struct Parser {
             case T_SIMD:
                 // `simd for`: a loop of the body whose iterations are independent (par.h).
                 if (lex.PeekTok() == T_FOR) {
-                    lex.Next();
-                    auto f = (ForLoop *)ParseFor();
-                    f->simd = true;
-                    b->stmts.push_back(f);
-                    return true;
+                    return ParseExprStatement(b, true);
                 }
                 goto nestedfndecl;
             case T_RECURSIVE: case T_FN: case T_THREADFN: case T_EXTERN: case T_EXPORT:
@@ -2812,9 +2890,9 @@ struct Parser {
                 ParseGuard(b);
                 return false;
             case T_IDENT:
-                if (lex.attr == "par" && lex.PeekTok() == T_FOR) {
+                if (AtParFor()) {
                     ParseParFor(b);
-                    return true;
+                    return b->tail == nullptr;
                 }
                 break;
 

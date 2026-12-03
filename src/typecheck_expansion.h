@@ -39,7 +39,8 @@ inline bool TypeCheck::IsValuelessTail(const Node *n) {
         // Normal expansion diagnoses an oversized reachable source. The
         // shape walk must stay bounded even for a tail never reached.
         if (++visited > ExpansionClone::MAXNODES) return false;
-        if (Is<While>(x) || Is<ForLoop>(x)) return true;
+        if (Is<While>(x)) return true;
+        if (auto fl = Is<ForLoop>(x)) return fl->reduce == RED_NONE;
         if (auto fi = Is<IfExpr>(x))
             return !fi->elseb || walk(fi->thenb) || walk(fi->elseb);
         if (auto m = Is<MatchExpr>(x)) return arms(m->arms);

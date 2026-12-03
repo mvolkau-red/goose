@@ -4,25 +4,32 @@
 
 import os;
 
+fn sum_strided(xs: const i64[:], stride: i64) -> i64
+    requires stride >= 1 && stride <= 4
+{
+    var s: i64 = 0;
+    // i * stride is variable-by-variable (nonlinear for BCE); with 0 <= i <= xs.len
+    // and 1 <= stride <= 4, Z3 proves 0 <= i * stride < xs.len (no i64 wraparound).
+    var i = 0;
+    while i * stride < xs.len
+        invariant i >= 0 && i <= xs.len           // contract:proved
+    {
+        s += xs[i * stride];                      // z3:elide
+        i += 1;
+    }
+    // The same loop without the invariant: i could be negative or wrap, so the check stays.
+    var j = 0;
+    while j * stride < xs.len {
+        s += xs[j * stride];                      // z3:keep
+        j += 1;
+    }
+    return s;
+}
+
 fn main() {
     let k = arg_count();
     var xs: i64[>..] = [];
     for i in 8 { xs.push(i * 10); }
-    var s: i64 = 0;
-    // i * 2 is nonlinear for BCE; with 0 <= i <= xs.len stated (i64 wraps, so i >= 0 alone
-    // allows i = 2^62, where i * 2 is negative), Z3 proves 0 <= i * 2 < xs.len.
-    var i = 0;
-    while i * 2 < xs.len
-        invariant i >= 0 && i <= xs.len           // contract:proved
-    {
-        s += xs[i * 2];                        // z3:elide
-        i += 1;
-    }
-    // The same loop without the invariant: i could be negative, so the check stays.
-    var j = 0;
-    while j * 2 < xs.len {
-        s += xs[j * 2];                        // z3:keep
-        j += 1;
-    }
-    print(s, " ", k > 0);
+    let stride = if k > 1000000 { 3 } else { 2 };
+    print(sum_strided(xs, stride), " ", k > 0);
 }

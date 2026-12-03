@@ -184,7 +184,10 @@ struct CodeGen {
     bool usespar = false;
     string parthunks;
     int nparthunks = 0;
-    void EmitParCall(Call *c, FnSpec *sp, const vector<string> &args);
+    void EmitParCall(Call *c, FnSpec *sp, const vector<string> &args, string &retout,
+                     bool declret);
+    string ReduceIdentity(ReduceOp op, TypeExpr *t);
+    void EmitReduceStep(ReduceOp op, TypeExpr *t, const string &acc, const string &val);
     bool library = false;
     bool sharedlibrary = false;
     // Measurement only, and unsound: emit the whole `return ... from`
@@ -825,8 +828,14 @@ struct CodeGen {
         // code (StraightCode), whose body's && and || may evaluate a right
         // operand unconditionally.
         bool straight = false;
+        string redacc;
+        ReduceOp redop = RED_NONE;
+        TypeExpr *redtype = nullptr;
     };
     vector<CScope> cscopes;
+    string nextredacc;
+    ReduceOp nextredop = RED_NONE;
+    TypeExpr *nextredtype = nullptr;
 
     // The emitting calls (CT and the other type namers, Gen*, LoadLoc, Top,
     // LocArgs, StrRaw, ...) append to the output or take names and numbers
