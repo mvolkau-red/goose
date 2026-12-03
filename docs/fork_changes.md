@@ -53,9 +53,12 @@ measured with `bench/compile_cost.py`.
   `from`, `and/or/xor/andnot`, `count` and a ctz `each_set`.
 
 **Soa structs and zero-size fields**
-- `soa struct R { ... }` stores each top-level field as its own column in one growable
-  region, with one length and one bounds check; rows iterate by value, row literals, `copy`,
-  per-column `trim_memory`.
+- `soa struct R { ... }` stores each top-level field as its own 64-byte cache-line-aligned column in
+  one growable region, with one length and one bounds check; rows iterate by value, row literals,
+  `copy`, per-column `trim_memory`.
+- Release x86-64 builds default to `-march=x86-64-v2` (respecting explicit `-march=`/`-mcpu=`),
+  giving hardware `popcnt`/`pshufb`/SSE4.2 (`bits::count` 3.45x faster); `simd fn` AVX2/AVX-512
+  dispatch now builds under both GCC and Clang, and `par for` pool counters are cache-line padded.
 - An empty struct takes 0 bytes as a field: `set` is `dictionary<K, empty>`, 12 B per u64 slot.
 - The dictionary keeps its tags apart from its key-value slots: misses 1.7-1.9x faster at 1M.
 - `ordered_dictionary` (insertion order, iteration 4-10x faster) and `string_dictionary` (owns

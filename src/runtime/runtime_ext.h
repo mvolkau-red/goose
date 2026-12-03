@@ -97,12 +97,8 @@ static uint64_t gs_f64_to_bits(double x) {
 static inline double gs_mul_add_separate(double x, double y, double z) { return x * y + z; }
 static inline float gs_mul_addf_separate(float x, float y, float z) { return x * y + z; }
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
-static inline __attribute__((always_inline)) double gs_mul_add_fused(double x, double y, double z) {
-    return __builtin_fma(x, y, z);
-}
-static inline __attribute__((always_inline)) float gs_mul_addf_fused(float x, float y, float z) {
-    return __builtin_fmaf(x, y, z);
-}
+#define gs_mul_add_fused(x, y, z) __builtin_fma((x), (y), (z))
+#define gs_mul_addf_fused(x, y, z) __builtin_fmaf((x), (y), (z))
 #else
 static inline double gs_mul_add_fused(double x, double y, double z) { return fma(x, y, z); }
 static inline float gs_mul_addf_fused(float x, float y, float z) { return fmaf(x, y, z); }

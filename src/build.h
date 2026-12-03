@@ -57,6 +57,12 @@ struct Builder {
             f = { "-O0", "-g" };
         } else {
             f = { "-O2" };
+            #if defined(__x86_64__) || defined(_M_X64)
+                bool hasarch = false;
+                for (auto &c : tc.cflags)
+                    if (c.rfind("-march=", 0) == 0 || c.rfind("-mcpu=", 0) == 0) hasarch = true;
+                if (!hasarch) f.push_back("-march=x86-64-v2");
+            #endif
         }
         for (auto &c : tc.cflags) f.push_back(c);
         return f;
