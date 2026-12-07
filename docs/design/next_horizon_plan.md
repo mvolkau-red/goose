@@ -1,0 +1,238 @@
+# Next Horizon Plan (Post-Step 10): Polish, 85/15 Builds, 95/5 Output, Beyond-TLA Verification & Fourneau-Class Web Stack
+
+Status: proposed roadmap (2026-12-07), following completion of Steps 1–10 (`8d4189e8`).
+Builds directly on [feature_coherence.md](feature_coherence.md), [build_performance.md](build_performance.md),
+and [tla_and_embedded_dsls.md](tla_and_embedded_dsls.md).
+
+Guiding constraint: **0 new reserved keywords**, ruthless reuse of existing primitives (`soa struct`,
+`linear`, `coro fn`, `pure fn`, `reusable[]`, `mput`/`mget`, `byte_mask64`/`match_byte16`, Z3,
+`#check #run`, `tag"""..."""`, `goose sim`, `tools/tla/`), and measurable benchmarks on every track.
+
+---
+
+## Track 1 — Closing Gaps, Consistency & Core Hardening
+
+Eliminate rough edges from Steps 1–10 and sync high-value upstream work before stacking larger systems.
+
+1. **TinyCC JIT concurrency flake (`test/threads/queue_crossed_replies.goose`)**
+   - Audit `gs_tls_state()` and mailbox wakeup/teardown under heavy host contention (`-j8`); add a
+     deterministic stress test and verify the protocol in `docs/design/addressed_queues.tla`.
+2. **Grammar, formatter & LSP parity across all Steps 1–10 features**
+   - Sync `tree-sitter` + VS Code grammar + `goose format --verify` for `soa struct`, `linear`,
+     `#check #run`, `#check #tag"""..."""`, `expect`, `..base`, `..=`, and `match` `if` guards.
+   - Surface cached `#check #run` / `@const_check` diagnostics directly in `goose lsp`.
+3. **Mailbox & concurrency compile-time checks (via Stage 2 `#check #run`)**
+   - Check `mput` payload types against the target `thread_fn`'s `mget<T>` set using Stage 1 SoA
+     reflection tables (`DT_CALL_EDGE`, `DT_BODY_NODE`).
+   - Enforce `@must_use` on bounded `mput`/`qput` `bool` returns (`stdlib/checks.goose`).
+4. **Upstream sync & selective adoption**
+   - Merge/align with upstream `aardappel/goose`:
+     - **`upstream/rfc-coroutines` (`coro fn`, 2.5 ns resume, flat value frames)** — foundational for
+       Track 5's low-RSS high-concurrency HTTP/2 + SSE server (check `sealed` fields across `yield`
+       and regenerate `tree-sitter/src/parser.c`).
+     - PR `#455` (`goose test` alignment with `expect`), PR `#489` (dispatch enums), `#481`/`#484` (LSP).
+5. **Close remaining `deficiencies.md` paper cuts**
+   - Multi-pass `#check #run` composition safety, `const` global initializer ordering in `#insert`,
+     and `os::exec` / `fs` stdlib completeness (driven directly by Track 3).
+
+---
+
+## Track 2 — Performance: Build 85/15 & Goose Output 95/5 (Compiled + Interpreted/JIT)
+
+### 2.1 Build Performance (85/15 — Squeezing the Next 2–3x Without a Salsa Rewrite)
+
+On our 96k-LOC (101-file, 6,000-fn) benchmark, warm 1-file `--fast` is **1,453 ms** (500 ms frontend,
+200 ms BCE, 259 ms C codegen/shards, 16 ms `libtcc`, 266 ms `ld.bfd`, 211 ms driver/I/O). Concrete
+85/15 wins that avoid daemon/incremental-frontend complexity:
+
+| Target | Change | Expected Win |
+|---|---|---|
+| **Parallel parse** | Lex & `ParseFileTop` independent imported files across a C++ worker pool (merge AST arenas in deterministic import order) | 500 ms frontend -> **~220–280 ms** |
+| **Parallel shard C emission + in-memory hash** | Emit per-file `.c` shards concurrently across cores; hash shard buffers in RAM and skip disk writes on `.o` cache hits | 259 ms codegen -> **~60–90 ms** |
+| **Trim AOT & JIT runtime headers** | Reuse `jit_c.h`'s minimal declarations in separate-runtime AOT shards + cache a precompiled `runtime.h` PCH beside `goose_runtime.o`; trim JIT preamble from ~88 KB to **<10 KB** | Cold `goose run` floor 30.5 ms -> **<12 ms**; AOT small/medium **20–40% faster** |
+| **Fast linker default + LSP parse cache** | Bundle/document `mold`/`lld` setup (already auto-detected: 266 ms -> **~45 ms**); cache unchanged parsed ASTs per file in `goose lsp` | 96k-LOC warm `--fast` **1,453 ms -> ~550–700 ms**; LSP edits **<30 ms** |
+
+**Explicit 85/15 stop line:** no persistent Salsa query daemon and no custom ELF/Mach-O/COFF linker
+until the self-hosted compiler (`test/goose_in_goose/`) is ready to own them.
+
+### 2.2 Goose Output Performance (95/5 — AOT `-O2`, TinyCC JIT, and TLA+ Engine)
+
+1. **Zero wasted work in AOT codegen (`-O2`)**
+   - Pass read-only local-function captures by value and emit `restrict` on slice/buffer parameters
+     (unblocks C auto-vectorization and eliminates spurious reloads).
+   - Structural block deduplication for shared `const for` / generic instantiations (shrinks I-cache
+     footprint and C compile time simultaneously).
+   - **Spin-then-futex `par for` pool** (`futex` on Linux, `WaitOnAddress` on Windows, `os_sync` on
+     macOS): replaces condition-variable parking with a short user-space spin + single atomic word,
+     eliminating 10–30 us wakeup cliffs on small/medium parallel loops.
+   - **Dedicated small-key hash** (`wyhash`/finalizer mix for `u32`/`u64`/pointer keys in `dictionary`)
+     + SIMD fast paths in stdlib for JSON scanning, CSV, URL percent-decoding, and HTML escaping
+     reusing existing `byte_mask64` / `match_byte16` primitives.
+2. **Closing the TinyCC JIT gap without losing instant startup**
+   - Expose hot SIMD kernels as `GS_API` symbols (`gs_match_byte16`, `gs_match_high_bit16`,
+     `gs_scan_mask64`, `gs_html_escape`, `gs_http_find_crlf`) so JIT-executed Goose scripts and
+     dev-mode servers run inner byte loops at native AVX2 speed.
+   - Evaluate a compact **SSA IR -> QBE 1.3 or TPDE** fast register-allocating middle tier **only**
+     if TinyCC's 2–3.5x scalar/loop gap becomes a bottleneck for interactive TLA+, `goose sim`, or
+     hot-reload (keeps GCC/Clang `-O2` exclusively for `--release`).
+3. **Speeding up the TLA+ engine (`tools/tla/`) another 3–10x**
+   - **Owner-sharded distributed FP table across persistent `mput`/`mget` workers**: today persistent
+     workers still ship successor batches back to the main thread for global `stab` insertion. Route
+     each successor fingerprint `fp` to worker `fp % W` via `mput` so **FP deduplication, seen-set
+     storage, and state expansion all scale linearly across 8–16 cores** with zero central bottleneck.
+   - **Full bit-packed word state + bitmap seen set**: when `\* @type:` or `TypeOK` bounds total
+     state width to `<= 64` or `<= 128` bits, pack each state into 1–2 `u64` words (no value-table
+     indirection, 8–16 B/state, 3–5x faster hashing and 4x lower RSS).
+   - **Dynamic `idbits` widening**: widen bit-packed slot widths in-place instead of aborting with
+     exit-4 `shape_escape` rebuilds.
+   - **Parallel liveness edge shards + Z3-pruned BFS**: shard Tarjan/SCC edge buffers per worker,
+     and let `tla2goose --contracts` skip per-state invariant evaluation during BFS for invariants
+     already proved inductive by Z3 (BFS then verifies only liveness and unproved properties).
+   - **Tier 2 interpreter speedup**: bytecode/flat-IR dispatch (threaded switch over compact `u32`
+     opcodes + register slots instead of AST tree walks in `interp.goose`) for 3–5x faster
+     interpreted `tlc.goose` runs when skipping `tla2goose` compilation.
+
+---
+
+## Track 3 — Dogfooding Goose for Verification Scripts & Core Scripting Improvements
+
+Replace Python test/verification drivers with `#!/usr/bin/env -S goose run` scripts (benefiting from
+`GOOSE_HOME/scripts` ~3–12 ms warm cache and native `par for` / `thread_fn` parallelism), feeding
+every friction point back into Goose core and stdlib:
+
+1. **Migrate verification scripts to Goose first**
+   - Port `test/step6..10_features.py`, `test/contracts_match_laws.py`, and `test/own_mutants.py`
+     to `test/*.goose` executables, then prototype a parallel `test/runner.goose` (reusing
+     `stdlib/build.goose` content-addressed hashing to skip unchanged fixtures!).
+2. **Core & stdlib scripting primitives surfaced by dogfooding**
+   - **`stdlib/proc.goose` (or `os::exec`)**: subprocess spawn with `argv`, `env` overrides, `cwd`,
+     stdout/stderr capture, timeout, and exit status (needed by `runner.goose`, `build.goose`,
+     `goose sim --verify-tla`, and everyday CLI scripts).
+   - **`stdlib/fs.goose` / `os` helpers**: `temp_dir()`, `walk_dir()`, `glob()`, `path::join/stem/ext/abs`,
+     `copy_file()`, `remove_tree()`.
+   - **`stdlib/test.goose`**: structured `assert_eq`, subtests, failure diffs, seed replay, and
+     JUnit/JSON summaries (aligned with upstream `goose test` PR `#455`).
+   - **Core ergonomics learned from scripting**: cleaner multi-line string interpolation for non-tagged
+     strings or `fmt"""..."""`, zero-ceremony `cli::parse` + `json`/`regex` composition, and faster
+     `--cache` dependency scanning.
+
+---
+
+## Track 4 — Beyond TLA+ (Without Going Full Lean): Synergistic Self-Verification
+
+Use our own fast compiled TLA+ (`tools/tla/`), Z3 contracts, `--contracts-prop`, Stage 2 `#check #run`,
+and `goose sim` together to verify **Goose's own compiler, runtime, stdlib, and future HTTP stack**
+— capturing most of Lean's real bug-finding power at a tiny fraction of the proof burden.
+
+### 4.1 External TLA+ Specs Verifying Goose Itself (Run Fast in CI via Compiled `tla2goose`)
+
+Keep specs external (`.tla` + `.cfg`) so standard TLC stays an independent oracle while Goose's
+compiled Tier 2 checks them in **<2 seconds per spec** in CI:
+1. **`docs/design/addressed_queues.tla`** (already written): wire into CI (verify `none` + kill all
+   7 seeded faults via compiled `tla2goose`, plus trace-validate real runtime traces from `goose sim`).
+2. **`docs/design/par_pool.tla`**: model the Track 2 spin-then-futex `par for` pool (`NoLostWakeup`,
+   `FirstAbortWins`, `BarrierComplete`, nested `par for` deadlock freedom).
+3. **`docs/design/tla_bfs_sharded.tla`**: dogfood TLA+ to verify Track 2's distributed owner-sharded
+   `mput`/`mget` BFS termination detection and FP ownership before shipping it.
+4. **`docs/design/cache_and_lsp.tla`**: verify atomic `.o`/comptime/script cache publication under
+   concurrent Goose builds and stale-parse cancellation in `goose lsp`.
+5. **`docs/design/http2_conn.tla` & `docs/design/sqlite_wal_actor.tla`**: specify Track 5's HTTP/2
+   stream/flow-control state machine and SQLite WAL group-commit writer actor before writing code.
+
+### 4.2 Going Beyond Plain TLA+ (The Verification Ladder)
+
+Combine five lightweight engines so each covers what the others cannot:
+
+| Layer | Engine | What It Proves / Catches | New Capability to Add |
+|---|---|---|---|
+| **L1 — Type & Linear Safety** | Typechecker + `linear` + `sealed` + `--audit-policy` | Memory/alias safety, resource leak freedom, effect confinement | **Struct type invariants** checked at declaring-module exits (turning `sealed` + invariant into zero-cost typestate) |
+| **L2 — Unbounded Inductive Proofs** | Z3 (`src/z3prove.h`) + `tla2goose --contracts` | Universal safety invariants across arbitrary `i64`/buffer sizes (no `0..2` finite cutoff!) | Model **struct fields & fixed arrays** (`QF_ABV`), **`--contracts=prove\|check\|off`**, and **CHC/Spacer k-induction** (already inside `libz3`!) to auto-strengthen invariants |
+| **L3 — Finite Concurrency & Liveness** | `tools/tla/` (`tlc` + `tla2goose`) + `#check #tla` | Multi-worker interleavings, deadlocks, `WF`/`SF` liveness lassos | Close remaining TLA+ gaps (`LOCAL`, `\div`/`^`, `Bags`, `ACTION_CONSTRAINT`, `POSTCONDITION`, >63 vars via multi-word masks) + Z3-pruned BFS |
+| **L4 — Executable Refinement & DST** | `goose sim` + `--verify-tla` + `--emit-test` + `--contracts-prop` | Spec-to-code drift, nonlinear/array-content bugs, fault tolerance | **Counterexample shrinking** in `--contracts-prop`, **P-style liveness monitors** in `goose sim`, full **V3 runtime kill matrix** + **V4 fire counters** via Stage 3 `instrument::domain_mutant` |
+| **L5 — Compiler-Law Differential Checks** | Goose-native law fuzzer (Track 3) | Optimizer/BCE/Z3/`coro fn`/`linear` soundness regressions | Differential `-O0` vs `-O2` vs `--no-bce` vs JIT execution across generated programs (extending `contracts_match_laws`) |
+
+---
+
+## Track 5 — All-In Web Server & Hypermedia Stack (Targeting & Beating Fourneau / Roux)
+
+Build an end-to-end, single-static-binary web server and hypermedia platform in Goose (on top of
+the merged `packages/tcp` + `mput`/`mget` foundation) aimed at **matching or beating every benchmark
+on [Fourneau HTTP Drag Race](https://fourneau.y2kbugger.com/?class=premium-4&protocol=tls)** (both
+`fourneau-zig` and `roux`) while requiring **less code, simpler composition, and stronger
+compile-time guarantees**.
+
+### 5.1 Benchmark Targets (`c-4-intel`, 4 vCPUs Xeon Gold 6548N, HTTP/2+TLS & HTTP/1.1+TLS)
+
+| Workload | Current Leader (`c-4-intel`) | Goose Target & Why Goose Can Beat It |
+|---|---|---|
+| **Plaintext** (`GET /plaintext`, H2+TLS 32×8) | `roux` **361,682 req/s** (p99 1.05 ms, 80.5 MiB RSS); h2c **391,028** | **>370k req/s, <25 MiB RSS**: thread-per-core `io_uring` + `kTLS` + `coro fn` flat value frames (no 64 KB stackful fibers like Zig/Roux -> 3–4x lower RSS, better L2/L3 cache locality!) |
+| **Echo 4 KiB** (`POST /echo`, H2+TLS 128×2) | `axum` **77,950** / `roux` **77,576 req/s** (p99 8.37 ms) | **>80k req/s**: `io_uring` registered fixed buffers + zero-copy body slices piped straight back via scatter-gather `sendmsg` |
+| **Templates 8.7 KB** (`GET /catalog`, 96 rows × 9 fields, H2+TLS 128×2) | `fourneau-zig` **63,443** / `roux` **49,569 req/s** (p99 11.28 ms) | **>70k req/s**: compile `#html"""..."""` directly to **inlined native Goose/C writes** into the ring slab buffer + Schubfach float/fast-int + SWAR `match_byte16` HTML escaping (zero bytecode VM overhead unlike Roux!) |
+| **SSE (Datastar)** (`GET /sse`, 10 events, H2+TLS 128×2) | `roux` **139,933 req/s** (p99 3.48 ms) | **>145k req/s**: zero-copy query signal parser + pre-sized chunked SSE frame writer + `coro fn` streaming without per-event heap allocs |
+| **Connection churn** (`GET /plaintext`, H1.1+TLS 64 one-shot) | `axum` **14,730** / `roux` **14,621 req/s** (p99 7.14 ms) | **>15.5k req/s**: multishot `io_uring` accept + `SO_REUSEPORT` per core + TLS 1.3 session ticket reuse + `kTLS` handoff + pre-allocated `reusable[]` connection pool |
+| **RealWorld (Conduit)** (SQLite reads + writes, H2+TLS 128×2) | `fourneau-zig` **8,000 req/s** (p99 60 ms) / `roux` **4,000 req/s** (p99 17.6 ms) | **>12,000 req/s (p99 <20 ms)**: WAL mode + per-core read connections + cached prepared statements + **dedicated batched group-commit writer `thread_fn` actor** over `mput` (amortizing fsyncs across concurrent writes!) |
+
+### 5.2 Honest Gap Audit: What We Have vs. What Is Missing
+
+| Layer | Already in Goose Fork | Missing to Beat Fourneau & Deliver Great DX |
+|---|---|---|
+| **Socket / Async I/O** | `packages/tcp` (blocking/poll + `watch(mail_fd)` + `take_native(s)` C handoff!), `thread_fn`, `mput`/`mget`, `reusable[]`, `soa struct` | **Thread-per-core `io_uring` engine** (`packages/http_io`: `SO_REUSEPORT`, ring file table, registered buffers, multishot accept/recv, `eventfd` wakeup for `mput` fan-out; `kqueue`/IOCP fallback) + **merge `upstream/rfc-coroutines` (`coro fn`)** so handlers read as straight-line async code on 2.5 ns flat frames |
+| **TLS 1.3 + ACME** | `take_native` socket transfer hook | Minimal C TLS 1.3 handshake adapter (OpenSSL/BoringSSL/wolfSSL) + **Linux `kTLS` offload** (`SOL_TLS` TX/RX keys handed to kernel so `io_uring` sends/recvs ciphertext with zero extra copies) + pure-Goose **ACME client** (auto Let's Encrypt certs, zero reverse proxy needed!) |
+| **HTTP/1.1 & HTTP/2** | `byte_mask64`/`match_byte16` SWAR, zero-copy `match` string-slice patterns (`"GET /articles/{slug}"`) | **`stdlib/http.goose`**: SWAR HTTP/1.1 parser, full HTTP/2 frame codec + HPACK static/dynamic table (`soa`/`string_dictionary`), stream multiplexing & flow control (verified first by `http2_conn.tla` + `goose sim` fuzzing!) |
+| **Templating** | `html"""..."""` (value-level XSS-safe `from_interpolation`), `#html"""..."""`, `const for`, Schubfach floats | **Compiled streaming `#html"""..."""` templates**: loops/conditionals/partials/fragments (`{{#each items as item}}` or native Goose `for`/`if` blocks inside `#html`) writing directly to a reusable `Writer` buffer (`u8[>..]&`) with SWAR HTML escaping, compile-time type-checked holes, and `<15 ms` TinyCC dev hot-reload (`goose watch`) |
+| **SSE & Hypermedia** | `mput`/`mput_all`, `mail_fd`, `packages/tcp` | **`stdlib/sse.goose` + `stdlib/datastar.goose` + `stdlib/dmax.goose`**: first-class Datastar (`datastar-patch-elements`/`signals`, query signal decode) and dmax SSE streaming + multi-tab pub/sub hub over `mput`/`mput_all` + backpressure & slow-client eviction |
+| **SQLite + Typed SQL** | `stdlib/sql.goose` (compile-time `STRICT` schema & query validator + typed row structs) | **`packages/sqlite`**: vendored SQLite amalgamation C binding + prepared statement cache + WAL multi-reader pool + **group-commit writer actor (`thread_fn` + `mput`)**, wired directly into `#sql"""..."""` so queries are checked at compile time and execute with zero dynamic binding overhead |
+| **Crypto / Compression / Static Files** | `embed_file`, `std` | Minimal `sha256`/`hmac`/`jwt`/Argon2/bcrypt (needed by RealWorld Conduit auth!), `gzip`/`zstd`/`brotli` + `sendfile`/zero-copy static asset serving with `ETag`/`Range` |
+| **DX & Verification** | `stdlib/cap.goose`, `--audit-policy`, `goose sim`, `goose build --fast`, `#check #run` | **`goose dev`** (watch + TinyCC hot-reload holding in-flight requests cleanly during reload), **typed router macro** (exhaustive routes + typed path/query/JSON params), **compile-time architectural lints** (`#check #run` forbidding blocking calls in event-loop handlers, verifying capability boundaries), and **full-stack `goose sim` HTTP/SSE/SQLite replay testing**! |
+
+### 5.3 Target Developer Experience (Less Code, Zero Boilerplate, Verified at Compile Time)
+
+What a full-stack typed HTTP/2 + SQLite + Datastar/dmax SSE endpoint looks like when Track 5 lands:
+
+```goose
+#import sql;
+#import html;
+import http;
+import sse;
+
+#sql"""
+SCHEMA "schema.sql"
+QUERY list_articles(lim: i64) -> ArticleRow:
+  SELECT id, slug, title, body FROM articles ORDER BY id DESC LIMIT ?1
+""";
+
+pure fn render_catalog(w: u8[>..]&, rows: const ArticleRow[:]) {
+    #html"""
+    <section id="catalog">
+      <ul>
+        @for r in rows { <li><a href="/a/${r.slug}">${r.title}</a></li> }
+      </ul>
+    </section>
+    """(w);
+}
+
+coro fn handle_catalog(req: http::Req&, res: http::Res&, db: sql::ReadCap&) {
+    let rows = db.list_articles(96)?;
+    res.status(200).content_type("text/html; charset=utf-8");
+    render_catalog(res.body_writer(), rows);
+}
+```
+
+Every layer is verified at compile time with **0 new keywords**:
+- SQLite `STRICT` schema, column names, and parameter types checked by `#sql"""..."""`.
+- XSS escaping and field types checked by `#html"""..."""` and compiled to straight-line writes.
+- Pure view rendering enforced by `pure fn`; database read-only access enforced by `sql::ReadCap` (`sealed` capability).
+- Non-blocking handler discipline enforced by Stage 2 `#check #run` + `--audit-policy`.
+- Concurrency, HTTP/2 flow control, and SQLite group-commit invariants verified by TLA+ + Z3 + `goose sim`.
+
+---
+
+## Suggested Execution Order (Phases 11–15)
+
+| Phase | Scope | Exit Gate |
+|---|---|---|
+| **Phase 11 — Hardening & Dogfood Scripting** | Track 1 (JIT thread flake fix, grammar/format sync, mailbox `#check`s, `upstream/rfc-coroutines` merge) + Track 3 (`stdlib/proc.goose`, `fs`, `test.goose`, port `step6..10` & `contracts_match_laws` to `.goose` scripts) | 0 flakes on 100x `queue_crossed_replies` JIT; all verification scripts run natively in Goose |
+| **Phase 12 — Build 85/15 & Output 95/5 + Faster TLA+** | Track 2 (parallel parse & shard codegen, trimmed JIT/AOT headers, spin-futex `par for` + `par_pool.tla`, distributed owner-sharded TLA+ BFS + bit-packed states + `tla_bfs_sharded.tla`) | Warm 96k-LOC `--fast` <700 ms; cold `goose run` <12 ms; TLA+ Tier 2 3–5x faster & scales to 8+ cores |
+| **Phase 13 — Beyond-TLA Self-Verification** | Track 4 (`addressed_queues.tla` + `par_pool.tla` + `cache_and_lsp.tla` in CI via compiled `tla2goose`, Z3 struct-field/array modeling + Spacer k-induction, struct invariants, V3/V4 mutant matrix, Goose differential law fuzzer) | All runtime/compiler TLA+ specs checked in <5 s total; zero vacuous proofs; V1–V4 matrix green |
+| **Phase 14 — Fourneau Engine (`io_uring` + `kTLS` + `coro fn` + HTTP/2 + SQLite)** | Track 5 core (`packages/http_io` `io_uring`+`kTLS`, `http2_conn.tla`, `stdlib/http.goose` H1.1/H2+HPACK, `packages/sqlite` WAL + group-commit writer actor + `sqlite_wal_actor.tla`) | Local Fourneau dragrace harness passing Plaintext, Echo, Churn, and Conduit benchmarks at/above `roux`/`fourneau-zig` |
+| **Phase 15 — Compiled Templates, Datastar/dmax SSE & `goose dev` DX** | Track 5 full stack (streaming compiled `#html"""..."""`, `stdlib/sse`/`datastar`/`dmax` + `mput` pub/sub, ACME TLS, `goose dev` TinyCC hot-reload, RealWorld Conduit reference app + `goose sim` replay suite) | Beat all 6 Fourneau benchmarks (`Plaintext`, `Echo`, `Templates`, `SSE`, `Churn`, `Conduit`) with <30 MiB RSS and 100% compile-time checked routes/SQL/HTML |
