@@ -9,6 +9,8 @@ Related deep dives:
 - [research_elixir_types.md](research_elixir_types.md) — Elixir set-theoretic types, `guard` vs `requires`, lightweight formalization
 - [research_simd_swar_perf.md](research_simd_swar_perf.md) — Lemire playbook, SwissTable/Boost/SWAR-RH hash tables, Eduardo Madrid SWAR, alignment & prefetch
 - [research_meta_roc_roadmap.md](research_meta_roc_roadmap.md) — Staged metaprogramming (beyond Jai) & Roc-inspired platform boundaries / ergonomics
+- [build_performance.md](build_performance.md) — 80/20 build performance engineering (compiler TU split, TinyCC TLS, sharded parallel builds, `--fast`, Z3 VC cache)
+- [tla_and_embedded_dsls.md](tla_and_embedded_dsls.md) — TLA+ completeness & compiler internalization + generalized embedded DSLs (Jai/Lit tagged raw strings + Roc `from_interpolation` + Roux SQL)
 - [deficiencies.md](deficiencies.md) — known gaps and open issues
 
 ---
@@ -100,7 +102,9 @@ Status legend: **Core** = upstream `aardappel/goose`; **Fork** = shipped on `for
 | Extended `?` and `??` sugar | Fork | `e?`, `e ?? fallback` | Works across `(T, bool)`, optional references `T?` (preserving `T&` on `?`), and 2-variant `Ok`/`Err` & `Some`/`None` enums | Eliminates boilerplate in parsers, lookups, and error propagation. |
 | `stdlib/derive.goose`, `json`, `dust`, auto `hash_fields<T>` | Fork | `derive`, `json::read/write`, `dust::read/write`, automatic `hash_fields<T>` | Zero-tree streaming typed serialization & automatic struct hashing over `fields<T>`/`variants<E>` | Custom `fn hash` still wins; future: `stdlib/cli.goose` on same `derive` walk. |
 | `..base` struct update & local functions | Core / Fork | `Point { x: 1, ..base }`, `{ a, b => ... }`, nested `fn` | Single-eval base, zero-copy ref borrow, generic inference, `sealed`/`linear` safe; zero-heap closures | Next: read-only captures by value + `restrict`, structural block dedup, multi-return inference. |
-| Fearless scripting & `expect` | Planned | `#!` shebang, `GOOSE_HOME/scripts` cache, `expect expr;` | <15 ms repeat script startup; inline/top-level pure `expect` checks cached by generated C hash | Aligns with upstream PR `#455` (`goose test`). |
+| Fearless scripting & `expect` | Fork / Planned | `#!` shebang (Fork), `GOOSE_HOME/scripts` cache, `expect expr;` | Directly executable `#!/usr/bin/env -S goose run` scripts; inline/top-level pure `expect` checks cached by generated C hash | Aligns with upstream PR `#455` (`goose test`). |
+| Build performance (TU split, sharded `.o` cache, `--fast`, Z3 VC cache) | Fork | `goose build [--fast\|--no-shards]`, `GOOSE_LD`, `GOOSE_NO_Z3_CACHE`, `gs_tls_state()` | 2.2–93x faster compiler self-builds; 12.8–20.8x faster 100k-LOC incremental user builds; TinyCC JIT now runs all 47/47 threaded & `par for` tests; Z3 VC disk cache | See [build_performance.md](build_performance.md); intentionally stops before the 80/20 cliff (no custom backend/linker/Salsa daemon). |
+| Generalized embedded DSLs (`tag"""..."""` + `from_interpolation`) | Planned | `tla"""..."""`, `sql"""..."""`, `html"""..."""` (0 reserved keywords) | Unifies inline TLA+ specs (same engine as external `.tla`/`.cfg`), Roux-style compile-time-checked SQLite queries, HTML, regex, and WGSL with tree-sitter syntax highlighting & Roc two-stage static dispatch | See [tla_and_embedded_dsls.md](tla_and_embedded_dsls.md); composes with `#run`/`#insert`, Stage 1 SoA `TypeRow`, and `linear` capabilities. |
 
 ---
 
