@@ -453,6 +453,8 @@ inline string ArrayLit::CgX(CodeGen &cg) { return cg.GenFixedArrayLit(this); }
 
 inline string Block::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 inline string IfExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+inline string TryExpr::CgX(CodeGen &cg) { return lowered->CgX(cg); }
+inline string StructUpdate::CgX(CodeGen &cg) { return lowered->CgX(cg); }
 inline string MatchExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 inline string EarlyBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 inline string LoopExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
@@ -575,6 +577,9 @@ inline void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
     if (hoist) ta->nobc = ea->nobc = false;
 }
 
+inline void TryExpr::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
+inline void StructUpdate::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
+
 inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     auto st = scrutinee->exprtype;
     TypeExpr *enumtype = nullptr;
@@ -585,39 +590,234 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     } else if (st->kind == TY_ENUM) {
         enumtype = st;
     }
-    if (!enumtype) {   // Integer match: an if-chain in arm order.
+    auto hasguard = false;
+    for (auto &arm : arms) if (arm.guard) hasguard = true;
+
+    if (!enumtype && !IsIntT(st)) {   // Byte-slice / string match.
+        auto sd = cg.T(), slen = cg.T();
+        if (st->kind == TY_SLICE) {
+            auto sx = cg.GenPure(scrutinee);
+            cg.L("const uint8_t *", sd, " = (const uint8_t *)(", sx, ".data);");
+            cg.L("int64_t ", slen, " = ", sx, ".len;");
+        } else {
+            auto lv = cg.GenLoc(scrutinee);
+            if (lv.t->kind == TY_REF) cg.DerefLoc(lv);
+            auto v = cg.ArrayView(lv);
+            cg.L("const uint8_t *", sd, " = (const uint8_t *)(", v.elems, ");");
+            cg.L("int64_t ", slen, " = ", v.len, ";");
+        }
+        auto end_lbl = cg.Lbl();
+        for (size_t i = 0; i < arms.size(); i++) {
+            auto &arm = arms[i];
+            if (arm.pat.kind == P_WILDCARD && !arm.guard && i + 1 == arms.size()) {
+                cg.L("{");
+                cg.ind++;
+                cg.PushSc(CodeGen::SC_PLAIN);
+                cg.GenAt(arm.body, d);
+                cg.PopSc();
+                cg.ind--;
+                cg.L("}");
+                break;
+            }
+            auto take = cg.T();
+            cg.L("{");
+            cg.ind++;
+            cg.PushSc(CodeGen::SC_PLAIN);
+            cg.L("uint8_t ", take, " = 0;");
+            if (arm.pat.kind == P_WILDCARD) {
+                auto gx = cg.GenPure(arm.guard);
+                cg.L("if (", gx, ") {");
+                cg.ind++;
+                cg.L(take, " = 1;");
+                cg.GenAt(arm.body, d);
+                cg.ind--;
+                cg.L("}");
+            } else if (arm.strpats.size() == 1 && !arm.strpats[0].capnames.empty()) {
+                auto &sp = arm.strpats[0];
+                auto k = sp.capnames.size();
+                int64_t minlen = 0;
+                for (auto &l : sp.lits) minlen += (int64_t)l.size();
+                auto ok = cg.T(), endv = cg.T(), pos = cg.T();
+                cg.L("uint8_t ", ok, " = ", slen, " >= ", minlen, "LL;");
+                if (!sp.lits[0].empty())
+                    cg.L("if (", ok, ") ", ok, " = memcmp(", sd, ", ", cg.CStr(sp.lits[0]), ", ",
+                         sp.lits[0].size(), ") == 0;");
+                cg.L("int64_t ", endv, " = ", slen, " - ", sp.lits[k].size(), "LL;");
+                if (!sp.lits[k].empty())
+                    cg.L("if (", ok, ") ", ok, " = memcmp(", sd, " + ", endv, ", ",
+                         cg.CStr(sp.lits[k]), ", ", sp.lits[k].size(), ") == 0;");
+                cg.L("int64_t ", pos, " = ", sp.lits[0].size(), "LL;");
+                vector<string> cap_s(k), cap_l(k);
+                for (size_t j = 0; j + 1 < k; j++) {
+                    cap_s[j] = cg.T(); cap_l[j] = cg.T();
+                    auto &sep = sp.lits[j + 1];
+                    cg.L("int64_t ", cap_s[j], " = ", pos, ", ", cap_l[j], " = 0;");
+                    cg.L("if (", ok, ") {");
+                    cg.ind++;
+                    auto lim = cg.T(), fnd = cg.T(), q = cg.T();
+                    cg.L("int64_t ", lim, " = ", endv, " - ", sep.size(), "LL, ", fnd, " = -1;");
+                    cg.L("for (int64_t ", q, " = ", pos, "; ", q, " <= ", lim, "; ", q, "++) {");
+                    cg.ind++;
+                    if (sep.size() == 1)
+                        cg.L("if (", sd, "[", q, "] == (uint8_t)", (unsigned)(uint8_t)sep[0],
+                             ") { ", fnd, " = ", q, "; break; }");
+                    else
+                        cg.L("if (", sd, "[", q, "] == (uint8_t)", (unsigned)(uint8_t)sep[0],
+                             " && memcmp(", sd, " + ", q, ", ", cg.CStr(sep), ", ", sep.size(),
+                             ") == 0) { ", fnd, " = ", q, "; break; }");
+                    cg.ind--;
+                    cg.L("}");
+                    cg.L("if (", fnd, " < 0) ", ok, " = 0;");
+                    cg.L("else { ", cap_l[j], " = ", fnd, " - ", pos, "; ", pos, " = ", fnd,
+                         " + ", sep.size(), "LL; }");
+                    cg.ind--;
+                    cg.L("}");
+                }
+                cap_s[k - 1] = pos;
+                cap_l[k - 1] = cat("(", endv, " - ", pos, ")");
+                cg.L("if (", ok, ") {");
+                cg.ind++;
+                for (size_t j = 0; j < k; j++) {
+                    auto cap = arm.captures[j];
+                    auto bn = cg.LocalName(cap);
+                    cg.L(cg.CT(cap->type), " ", bn, " = { (uint8_t *)(", sd, " + ", cap_s[j],
+                         "), ", cap_l[j], " };");
+                    cg.vnames[cap] = bn;
+                }
+                if (arm.guard) {
+                    auto gx = cg.GenPure(arm.guard);
+                    cg.L("if (", gx, ") {");
+                    cg.ind++;
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                    cg.ind--;
+                    cg.L("}");
+                } else {
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                }
+                cg.ind--;
+                cg.L("}");
+            } else {
+                string c;
+                for (auto &sp : arm.strpats) {
+                    if (!c.empty()) c += " || ";
+                    auto &lit = sp.lits[0];
+                    if (lit.empty()) Append(c, "(", slen, " == 0)");
+                    else Append(c, "(", slen, " == ", lit.size(), "LL && memcmp(", sd, ", ",
+                                cg.CStr(lit), ", ", lit.size(), ") == 0)");
+                }
+                cg.L("if (", c, ") {");
+                cg.ind++;
+                if (arm.guard) {
+                    auto gx = cg.GenPure(arm.guard);
+                    cg.L("if (", gx, ") {");
+                    cg.ind++;
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                    cg.ind--;
+                    cg.L("}");
+                } else {
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                }
+                cg.ind--;
+                cg.L("}");
+            }
+            cg.PopSc();
+            cg.L("if (", take, ") goto ", end_lbl, ";");
+            cg.ind--;
+            cg.L("}");
+        }
+        cg.L(end_lbl, ":;");
+        cg.termjump = false;
+        return;
+    }
+
+    if (!enumtype) {   // Integer match.
         auto x = cg.GenPure(scrutinee);
         // Compare at the scrutinee's type (unsigned scrutinees compare
         // unsigned; pattern constants carry that type's value bits).
         auto sct = cg.CT(scrutinee->exprtype);
         auto k = [&](int64_t v) { return cat("(", sct, ")", cg.IntStr(v)); };
         auto xs = cat("(", sct, ")(", x, ")");
-        auto first = true;
+        auto range_cond = [&](const MatchArm &arm) {
+            auto several = arm.ranges.size() > 1;
+            string c;
+            for (auto &r : arm.ranges) {
+                if (!c.empty()) c += " || ";
+                if (r.hi == r.lo) Append(c, xs, " == ", k(r.lo));
+                else Append(c, several ? "(" : "", xs, " >= ", k(r.lo), " && ", xs, " <= ",
+                            k(r.hi), several ? ")" : "");
+            }
+            return c;
+        };
+        if (!hasguard) {
+            auto first = true;
+            for (size_t i = 0; i < arms.size(); i++) {
+                auto &arm = arms[i];
+                // CheckMatch proved the arms exhaustive, so the last arm needs no test
+                // (eliminating a redundant branch and -Wmaybe-uninitialized on value matches).
+                if (arm.pat.kind == P_WILDCARD || i + 1 == arms.size()) {
+                    cg.L(first ? "{" : "} else {");
+                } else {
+                    cg.L(first ? "" : "} else ", "if (", range_cond(arm), ") {");
+                }
+                first = false;
+                cg.ind++;
+                cg.PushSc(CodeGen::SC_PLAIN);
+                cg.GenAt(arm.body, d);
+                cg.PopSc();
+                cg.ind--;
+            }
+            cg.L("}");
+            cg.termjump = false;
+            return;
+        }
+        auto end_lbl = cg.Lbl();
         for (size_t i = 0; i < arms.size(); i++) {
             auto &arm = arms[i];
-            // CheckMatch proved the arms exhaustive, so the last arm needs no test
-            // (eliminating a redundant branch and -Wmaybe-uninitialized on value matches).
-            if (arm.pat.kind == P_WILDCARD || i + 1 == arms.size()) {
-                cg.L(first ? "{" : "} else {");
-            } else {
-                auto several = arm.ranges.size() > 1;
-                string c;
-                for (auto &r : arm.ranges) {
-                    if (!c.empty()) c += " || ";
-                    if (r.hi == r.lo) Append(c, xs, " == ", k(r.lo));
-                    else Append(c, several ? "(" : "", xs, " >= ", k(r.lo), " && ", xs, " <= ",
-                                k(r.hi), several ? ")" : "");
-                }
-                cg.L(first ? "" : "} else ", "if (", c, ") {");
+            if (!arm.guard && i + 1 == arms.size()) {
+                cg.L("{");
+                cg.ind++;
+                cg.PushSc(CodeGen::SC_PLAIN);
+                cg.GenAt(arm.body, d);
+                cg.PopSc();
+                cg.ind--;
+                cg.L("}");
+                break;
             }
-            first = false;
+            auto take = cg.T();
+            cg.L("{");
             cg.ind++;
             cg.PushSc(CodeGen::SC_PLAIN);
-            cg.GenAt(arm.body, d);
+            cg.L("uint8_t ", take, " = 0;");
+            if (arm.pat.kind != P_WILDCARD) {
+                cg.L("if (", range_cond(arm), ") {");
+                cg.ind++;
+            }
+            if (arm.guard) {
+                auto gx = cg.GenPure(arm.guard);
+                cg.L("if (", gx, ") {");
+                cg.ind++;
+                cg.L(take, " = 1;");
+                cg.GenAt(arm.body, d);
+                cg.ind--;
+                cg.L("}");
+            } else {
+                cg.L(take, " = 1;");
+                cg.GenAt(arm.body, d);
+            }
+            if (arm.pat.kind != P_WILDCARD) {
+                cg.ind--;
+                cg.L("}");
+            }
             cg.PopSc();
+            cg.L("if (", take, ") goto ", end_lbl, ";");
             cg.ind--;
+            cg.L("}");
         }
-        cg.L("}");
+        cg.L(end_lbl, ":;");
         cg.termjump = false;
         return;
     }
@@ -645,61 +845,118 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
         if (!cg.IsCName(sv)) sv = cg.Snapshot(scrutinee->exprtype, sv);
         tag = cat(sv, ".tag");
     }
-    cg.L("switch (", tag, ") {");
-    auto haswild = false;
-    for (auto &arm : arms) {
-        if (arm.pat.kind == P_WILDCARD) {
-            haswild = true;
-            cg.L("default: {");
+    auto bind_enum = [&](MatchArm &arm) {
+        if (!arm.binder) return;
+        auto variant = arm.variants[0];     // A binder's arm matches one variant.
+        auto vi = ei->en->VariantIndex(variant);
+        auto vt = cg.VariantType(enumtype, vi);
+        auto bn = cg.LocalName(arm.binder);
+        string payload = varmode
+            ? cat("(", p, " + ", ts, ")")
+            : (isref ? cat("((uint8_t *)&((", cg.CT(enumtype), " *)", p, ")->u.v_",
+                           cg.Sanitize(variant->name), ")")
+                     : "");
+        if (arm.pat.byref) {
+            // Variable-mode payloads only (§8.1).
+            if (cg.IsBytesT(vt)) cg.L("uint8_t *", bn, " = ", payload, ";");
+            else cg.L(cg.CT(vt), " *", bn, " = (", cg.CT(vt), " *)(", payload, ");");
+        } else if (cg.IsBytesT(vt)) {
+            // By-value copy of a variable payload onto its own stack.
+            auto stk = cg.AllocStk(true);
+            cg.L("uint8_t *", bn, " = ", cg.Top(stk), ";");
+            cg.SaveBase(true, stk, bn);
+            cg.vstk[arm.binder] = stk;
+            auto sz = cg.T();
+            cg.L("int64_t ", sz, " = ", cg.SizeX(vt, payload), ";");
+            cg.L("GS_MEMCPY(", cg.Top(stk), ", ", payload, ", (size_t)", sz, ");");
+            cg.Bump(stk, sz);
+        } else if (cg.VariantEmpty(ei, vi)) {
+            cg.FixedLocal(vt, bn, "{0}");
+        } else if (!payload.empty()) {
+            cg.FixedLocal(vt, bn, cat("*(", cg.CT(vt), " *)(", payload, ")"), true);
         } else {
-            string cases;
-            for (auto v : arm.variants)
-                Append(cases, "case ", cg.TagConst(ei, ei->en->VariantIndex(v)), ": ");
-            cg.L(cases, "{");
+            cg.FixedLocal(vt, bn, cat(sv, ".u.v_", cg.Sanitize(variant->name)), true);
         }
+        cg.vnames[arm.binder] = bn;
+    };
+    if (!hasguard) {
+        cg.L("switch (", tag, ") {");
+        auto haswild = false;
+        for (auto &arm : arms) {
+            if (arm.pat.kind == P_WILDCARD) {
+                haswild = true;
+                cg.L("default: {");
+            } else {
+                string cases;
+                for (auto v : arm.variants)
+                    Append(cases, "case ", cg.TagConst(ei, ei->en->VariantIndex(v)), ": ");
+                cg.L(cases, "{");
+            }
+            cg.ind++;
+            cg.PushSc(CodeGen::SC_PLAIN);
+            bind_enum(arm);
+            cg.GenAt(arm.body, d);
+            cg.PopSc();
+            cg.ind--;
+            cg.L("} break;");
+        }
+        if (!haswild)
+            cg.L("default: GS_UNREACHABLE(", cg.LocArgs(line), ");");
+        cg.L("}");
+        cg.termjump = false;
+        return;
+    }
+    auto end_lbl = cg.Lbl();
+    for (size_t i = 0; i < arms.size(); i++) {
+        auto &arm = arms[i];
+        if (!arm.guard && i + 1 == arms.size()) {
+            cg.L("{");
+            cg.ind++;
+            cg.PushSc(CodeGen::SC_PLAIN);
+            bind_enum(arm);
+            cg.GenAt(arm.body, d);
+            cg.PopSc();
+            cg.ind--;
+            cg.L("}");
+            break;
+        }
+        auto take = cg.T();
+        cg.L("{");
         cg.ind++;
         cg.PushSc(CodeGen::SC_PLAIN);
-        if (arm.binder) {
-            auto variant = arm.variants[0];     // A binder's arm matches one variant.
-            auto vi = ei->en->VariantIndex(variant);
-            auto vt = cg.VariantType(enumtype, vi);
-            auto bn = cg.LocalName(arm.binder);
-            string payload = varmode
-                ? cat("(", p, " + ", ts, ")")
-                : (isref ? cat("((uint8_t *)&((", cg.CT(enumtype), " *)", p, ")->u.v_",
-                               cg.Sanitize(variant->name), ")")
-                         : "");
-            if (arm.pat.byref) {
-                // Variable-mode payloads only (§8.1).
-                if (cg.IsBytesT(vt)) cg.L("uint8_t *", bn, " = ", payload, ";");
-                else cg.L(cg.CT(vt), " *", bn, " = (", cg.CT(vt), " *)(", payload, ");");
-            } else if (cg.IsBytesT(vt)) {
-                // By-value copy of a variable payload onto its own stack.
-                auto stk = cg.AllocStk(true);
-                cg.L("uint8_t *", bn, " = ", cg.Top(stk), ";");
-                cg.SaveBase(true, stk, bn);
-                cg.vstk[arm.binder] = stk;
-                auto sz = cg.T();
-                cg.L("int64_t ", sz, " = ", cg.SizeX(vt, payload), ";");
-                cg.L("GS_MEMCPY(", cg.Top(stk), ", ", payload, ", (size_t)", sz, ");");
-                cg.Bump(stk, sz);
-            } else if (cg.VariantEmpty(ei, vi)) {
-                cg.FixedLocal(vt, bn, "{0}");
-            } else if (!payload.empty()) {
-                cg.FixedLocal(vt, bn, cat("*(", cg.CT(vt), " *)(", payload, ")"), true);
-            } else {
-                cg.FixedLocal(vt, bn, cat(sv, ".u.v_", cg.Sanitize(variant->name)), true);
+        cg.L("uint8_t ", take, " = 0;");
+        if (arm.pat.kind != P_WILDCARD) {
+            string c;
+            for (auto v : arm.variants) {
+                if (!c.empty()) c += " || ";
+                Append(c, tag, " == ", cg.TagConst(ei, ei->en->VariantIndex(v)));
             }
-            cg.vnames[arm.binder] = bn;
+            cg.L("if (", c, ") {");
+            cg.ind++;
         }
-        cg.GenAt(arm.body, d);
+        bind_enum(arm);
+        if (arm.guard) {
+            auto gx = cg.GenPure(arm.guard);
+            cg.L("if (", gx, ") {");
+            cg.ind++;
+            cg.L(take, " = 1;");
+            cg.GenAt(arm.body, d);
+            cg.ind--;
+            cg.L("}");
+        } else {
+            cg.L(take, " = 1;");
+            cg.GenAt(arm.body, d);
+        }
+        if (arm.pat.kind != P_WILDCARD) {
+            cg.ind--;
+            cg.L("}");
+        }
         cg.PopSc();
+        cg.L("if (", take, ") goto ", end_lbl, ";");
         cg.ind--;
-        cg.L("} break;");
+        cg.L("}");
     }
-    if (!haswild)
-        cg.L("default: GS_UNREACHABLE(", cg.LocArgs(line), ");");
-    cg.L("}");
+    cg.L(end_lbl, ":;");
     cg.termjump = false;
 }
 
@@ -1505,6 +1762,8 @@ inline void RangeExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 inline void Call::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 inline void Block::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 inline void IfExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+inline void TryExpr::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
+inline void StructUpdate::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
 inline void MatchExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 inline void EarlyBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 inline void LoopExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }

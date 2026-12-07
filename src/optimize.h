@@ -1128,6 +1128,25 @@ inline Node *IfExpr::Cp1(Inliner &inl) const {
     return c;
 }
 
+inline Node *TryExpr::Cp1(Inliner &inl) const {
+    if (lowered) return inl.CpBlock(lowered);
+    auto c = inl.ast.New<TryExpr>(line, inl.Cp(expr), dflt ? inl.Cp(dflt) : nullptr);
+    c->ns = ns;
+    return c;
+}
+
+inline Node *StructUpdate::Cp1(Inliner &inl) const {
+    if (lowered) return inl.CpBlock(lowered);
+    auto c = inl.ast.New<StructUpdate>(line, type, inl.Cp(base));
+    c->ns = ns;
+    for (auto &fi : inits) {
+        auto f = fi;
+        f.val = inl.Cp(fi.val);
+        c->inits.push_back(f);
+    }
+    return c;
+}
+
 inline Node *MatchExpr::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<MatchExpr>(line, inl.Cp(scrutinee));
     for (auto &arm : arms) {
@@ -1140,6 +1159,9 @@ inline Node *MatchExpr::Cp1(Inliner &inl) const {
         a.variants = arm.variants;
         a.binder = inl.Remap(arm.binder);
         a.ranges = arm.ranges;
+        a.strpats = arm.strpats;
+        for (auto cap : arm.captures) a.captures.push_back(inl.Remap(cap));
+        a.guard = arm.guard ? inl.Cp(arm.guard) : nullptr;
         a.body = inl.Cp(arm.body);
         c->arms.push_back(a);
     }
@@ -1510,6 +1532,16 @@ inline Node *Block::Opt(Optimizer &o) {
     return this;
 }
 
+inline Node *TryExpr::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
+    return this;
+}
+
+inline Node *StructUpdate::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
+    return this;
+}
+
 inline Node *IfExpr::Opt(Optimizer &o) {
     cond = o.Opt(cond);
     if (auto b = Is<BoolLit>(cond)) {
@@ -1560,7 +1592,9 @@ inline Node *IfExpr::Opt(Optimizer &o) {
 
 inline Node *MatchExpr::Opt(Optimizer &o) {
     scrutinee = o.Opt(scrutinee);
-    if (auto iv = Is<IntLit>(scrutinee)) {
+    auto hasguard = false;
+    for (auto &arm : arms) if (arm.guard) hasguard = true;
+    if (!hasguard) if (auto iv = Is<IntLit>(scrutinee)) {
         // An integer match on a constant selects its arm statically (first
         // matching arm; a _ arm is guaranteed present). Compare at the
         // scrutinee's signedness.
@@ -1593,7 +1627,10 @@ inline Node *MatchExpr::Opt(Optimizer &o) {
         }
     }
     o.branchdepth++;
-    for (auto &arm : arms) arm.body = o.OptIn(this, arm.body);
+    for (auto &arm : arms) {
+        if (arm.guard) arm.guard = o.Opt(arm.guard);
+        arm.body = o.OptIn(this, arm.body);
+    }
     o.branchdepth--;
     return this;
 }

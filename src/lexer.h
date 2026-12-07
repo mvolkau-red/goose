@@ -18,7 +18,7 @@ namespace goose {
     F(T_LCURLY,   "{")   F(T_RCURLY,   "}") \
     F(T_COMMA,    ",")   F(T_SEMI,     ";")  F(T_COLON, ":")  F(T_QUESTION, "?") \
     F(T_COLONCOLON, "::") \
-    F(T_DOT,      ".")   F(T_DOTDOT,   "..") F(T_DOTASSIGN, ".=") \
+    F(T_DOT,      ".")   F(T_DOTDOT,   "..") F(T_DOTDOTEQ, "..=") F(T_DOTASSIGN, ".=") \
     F(T_DOTEQ,    ".==") F(T_DOTNEQ,   ".!=") \
     F(T_PLUS,     "+")   F(T_MINUS,    "-")  F(T_MUL,   "*")  F(T_DIV, "/")  F(T_MOD, "%") \
     F(T_PLUSEQ,   "+=")  F(T_MINUSEQ,  "-=") F(T_MULEQ, "*=") F(T_DIVEQ, "/=") F(T_MODEQ, "%=") \
@@ -287,7 +287,10 @@ struct Lexer {
             case '~': Set(T_BITNOT);   return;
 
             case '.':
-                if (*p == '.') { p++; Set(T_DOTDOT); }
+                if (*p == '.') {
+                    p++;
+                    if (*p == '=') { p++; Set(T_DOTDOTEQ); } else Set(T_DOTDOT);
+                }
                 else if (*p == '=' && p[1] == '=') { p += 2; Set(T_DOTEQ); }
                 else if (*p == '!' && p[1] == '=') { p += 2; Set(T_DOTNEQ); }
                 else if (*p == '=') { p++; Set(T_DOTASSIGN); }

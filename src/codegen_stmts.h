@@ -544,7 +544,10 @@ inline vector<string> CodeGen::HoistDivisors(Block *loopbody, Node *cond,
         if (auto a = Is<Assign>(n)) written(a->lval);
         if (auto a = Is<IncDec>(n)) written(a->lval);
         if (auto fl = Is<ForLoop>(n)) { inner.insert(fl->vdef); inner.insert(fl->idxdef); }
-        if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) inner.insert(arm.binder);
+        if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) {
+            inner.insert(arm.binder);
+            for (auto c : arm.captures) inner.insert(c);
+        }
         if (auto c = Is<Call>(n)) {
             for (auto p : c->fvparams) inner.insert(p);
             if (c->builtin >= 0 && (BuiltinByKind(c->builtin).flags & BF_WRITE))
@@ -623,7 +626,10 @@ inline bool CodeGen::Dupable(Node *n) {
     auto ok = true;
     if (auto vd = Is<VarDecl>(n)) for (auto v : vd->defs) ok = ok && DupLocal(v);
     if (auto fl = Is<ForLoop>(n)) ok = DupLocal(fl->vdef) && DupLocal(fl->idxdef);
-    if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) ok = ok && DupLocal(arm.binder);
+    if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) {
+        ok = ok && DupLocal(arm.binder);
+        for (auto c : arm.captures) ok = ok && DupLocal(c);
+    }
     if (auto c = Is<Call>(n)) for (auto p : c->fvparams) ok = ok && DupLocal(p);
     RunChildren(n, [&](Node *ch) { ok = ok && Dupable(ch); });
     return ok;

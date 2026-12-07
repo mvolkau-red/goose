@@ -124,8 +124,10 @@ struct TailRecursion {
                                       vd->inits.size() == 1)
             bound[vd->defs[0]] = vd->inits[0];
         if (auto m = Is<MatchExpr>(n))
-            for (auto &arm : m->arms)
+            for (auto &arm : m->arms) {
                 if (arm.binder) bound[arm.binder] = m->scrutinee;
+                for (auto c : arm.captures) bound[c] = m->scrutinee;
+            }
         RunChildren(n, [&](Node *ch) { CollectBound(ch); });
     }
 

@@ -430,6 +430,7 @@ enum PatKind { P_WILDCARD, P_LIST };
 struct PatItem {
     Node *lo = nullptr;
     Node *hi = nullptr;
+    bool inclusive = false;     // `lo..=hi` inclusive integer range.
     // A variants<E> binding's variant: E, which the match must be over (a
     // variant of another ADT with the same name is not this one).
     TypeExpr *variantowner = nullptr;
@@ -447,8 +448,16 @@ struct ArmRange {
     int64_t lo = 0, hi = 0;
 };
 
+// One string match pattern: k+1 literal segments and k zero-copy capture names
+// (k == 0 for an exact literal match).
+struct StrPat {
+    vector<string> lits;
+    vector<string_view> capnames;
+};
+
 struct MatchArm {
     Pattern pat;
+    Node *guard = nullptr;          // Optional `if cond` guard on the arm.
     Node *body = nullptr;
     // A `const for` in the arm list: its arms are fragments, flattened into
     // the list before the match is checked (TypeCheck::ExpandArms). Such an
@@ -459,6 +468,8 @@ struct MatchArm {
     vector<SVariant *> variants;    // ADT arms: one per listed variant.
     VarDef *binder = nullptr;       // A lone variant's payload binding, if any.
     vector<ArmRange> ranges;        // Integer arms: one per listed value or range.
+    vector<StrPat> strpats;         // Byte-slice arms: literal or `{cap}` patterns.
+    vector<VarDef *> captures;      // Byte-slice `{cap}` bindings (const u8[:]).
 };
 
 // A function value bound to a generic parameter at some call (typecheck):
@@ -835,6 +846,7 @@ enum NodeKind : uint8_t {
     NK_Ident,
     NK_ArrayLit,
     NK_StructLit,
+    NK_StructUpdate,
     NK_Unary,
     NK_Binary,
     NK_Dot,
@@ -847,6 +859,7 @@ enum NodeKind : uint8_t {
     NK_RangeExpr,
     NK_Block,
     NK_IfExpr,
+    NK_TryExpr,
     NK_MatchExpr,
     NK_EarlyBlock,
     NK_While,
@@ -1300,6 +1313,27 @@ NODE(IfExpr)
     int8_t contract = 0;
     IfExpr(Line l, Node *_cond, Block *_thenb, Node *_elseb)
         : Node(l, NKind), cond(_cond), thenb(_thenb), elseb(_elseb) {}
+NODE_END
+
+NODE(TryExpr)                   // `e?` (dflt == null) or `e ?? dflt`
+    BCE_WALK
+    Node *expr;
+    Node *dflt = nullptr;
+    string_view ns;             // Namespace at parse site (for default<T> / ensures).
+    Block *lowered = nullptr;   // Filled by typecheck: Block implementing the try/coalesce.
+    TryExpr(Line l, Node *_expr, Node *_dflt = nullptr)
+        : Node(l, NKind), expr(_expr), dflt(_dflt) {}
+NODE_END
+
+NODE(StructUpdate)              // `T { f: v, ..base }`
+    BCE_WALK
+    TypeExpr *type;
+    vector<FieldInit> inits;
+    Node *base;
+    string_view ns;
+    Block *lowered = nullptr;   // Filled by typecheck: Block implementing the update.
+    StructUpdate(Line l, TypeExpr *_type, Node *_base)
+        : Node(l, NKind), type(_type), base(_base) {}
 NODE_END
 
 NODE(MatchExpr)

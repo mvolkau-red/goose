@@ -224,16 +224,15 @@ A float hashes as its bits, `-0.0` as `0.0`, and an `f32` as the `f64` of
 its value.
 `dictionary` also picks up a `hash` overload for a user key type, declared
 globally or in the key type's namespace (it calls `key.hash()`, §11.1).
-`hash_fields<T>(v)` writes it for you: it `hash_combine`s the hash of each
-field of a struct (or a variant's payload) in declaration order, through a
-`const for` over `fields<T>`, so the key type opts in with one line and
-keeps no field list to fall behind the declaration. Each field needs a `hash`
-of its own, which a nested key type opts into the same way; `==`, which
-`dictionary` also needs, is built in for structs.
+For any struct type without an explicit `hash` overload, `hash(k)` automatically
+falls back to `hash_fields<T>(k)`, which `hash_combine`s the hash of each field
+in declaration order through a `const for` over `fields<T>`. Each field needs a
+`hash` of its own (or be a struct that derives one the same way); `==`, which
+`dictionary` also needs, is built in for structs. Declare a custom `fn hash`
+when you want to skip fields, normalize values, or hash an enum:
 
 ```goose
-struct key { a: i64, b: i64 }
-fn hash(k: key) -> u64 { hash_fields(k) }
+struct key { a: i64, b: i64 }     // works directly as a dictionary key via hash_fields<key>
 
 enum shape { circle { r: i64 }, rect { w: i64, h: i64 } }
 fn hash(s: shape) -> u64 { match s { const for <N, V> in variants<shape> { V v => hash_fields(v), } } }
@@ -638,8 +637,8 @@ cannot leave, and it may not throw, catch, or call anything that does.
 
 ```goose
 struct dictionary_entry<K, V> { key: K, val: V }
-soa struct dictionary_slot<K, V> { sealed tag: u32, kv: dictionary_entry<K, V> }   // spec §3.4
-struct dictionary<K, V> { count: i64, slots: dictionary_slot<K, V>[>..<] }
+soa struct dictionary_slot<K, V> { sealed tag: u8, kv: dictionary_entry<K, V> }   // spec §3.4
+struct dictionary<K, V> { count: i64, growth_left: i64, slots: dictionary_slot<K, V>[>..<] }
 struct empty {}                                                 // the value of a set
 fn add<K>(s: dictionary<K, empty>&, key: K) -> bool            // a set's insert; true if new
 fn get<K, V>(d: dictionary<K, V>&, key: K) -> V?               // reference to the value, or null
@@ -651,37 +650,30 @@ fn remove<K, V>(d: dictionary<K, V>&, key: K) -> bool
 fn clear<K, V>(d: dictionary<K, V>&)
 fn reserve<K, V>(d: dictionary<K, V>&, n: i64)                  // room for n entries without a rehash
 fn each<K, V, F>(d: dictionary<K, V>&)                          // F(key, val&); order unspecified
-fn find_hashed<K, V, F>(d: dictionary<K, V>&, h: u64) -> i64    // F(key) -> bool; slot index or -1
-fn get_or_insert_hashed<K, V, F>(d: dictionary<K, V>&, h: u64, key: K, v0: V) -> i64
 ```
 
-`find_hashed` and `get_or_insert_hashed` look an entry up by a hash the
-caller computes and an equality block `F(stored_key)`, for a table whose key
-is an id of something stored elsewhere (an interning table: the new value is
-pushed first, found equal to a stored one by content, and popped again) or
-that is its own hash. They return the slot, whose `key` and `val` are read
-through `d.slots[i]` (a row of the soa array: `d.slots[i].kv.key` and
-`.kv.val`) before the next mutating call; `d.count` grows when
-`get_or_insert_hashed` added the entry. A table uses one hash function for
-all its entries (growth keeps the tags) and may not pass 2^31 slots, where
-growth would hash the keys again (an assert). `K` still needs `hash` for that.
-
-The table uses open addressing with linear probing, a power-of-two capacity
-and backward-shift deletion. Keys and values are fixed-size; a key type
-needs `hash` and `==`. The slots are an soa array: the tags have a run of
-their own and the keys and values another, so a probe walks 4 bytes a slot until
-it finds a tag that agrees or an unused slot, a miss reads no key, and a hit
-reads its key and value from one line. A tag is
-31 bits of its key's hash, so a lookup compares keys only where the tags agree, and growth and removal
-do not hash keys again (in tables of up to 2^31 slots). `insert`, `update`
-and `get_or_insert` look a key up once, whether or not it is there. The
-table doubles in place at 2/3 load; `reserve(n)` sizes it for `n` entries
-at that load.
+The default `dictionary` is a SwissTable: open addressing with power-of-two
+capacity (minimum 16), 1-byte control tags (`sealed tag: u8`) in a separate
+64-byte-aligned `soa` column, and aligned 16-slot SIMD group probing via
+`match_byte16` and `match_high_bit16` (triangular group offsets, 87.5% max
+load factor). Each occupied control byte holds the top 7 bits of the key's
+hash, so a lookup probes 16 slots per instruction and touches `kv` only on a
+7-bit tag hit; a miss stops at the first empty byte in the group without
+reading keys. `remove` uses single-group `WasNeverFull` detection to erase
+straight to `EMPTY` whenever the group still has an empty slot, writing a
+tombstone only in a full group; when tombstones exhaust `growth_left` below
+half load, the table rehashes in place (cycle-chasing without doubling).
+Keys and values are fixed-size; a key type needs `hash` (struct keys fall
+back to `hash_fields<T>` automatically) and `==`. `insert`, `update` and
+`get_or_insert` probe once; `reserve(n)` sizes the table for `n` entries at
+7/8 load.
 Strings are keyed as `u8[:]` slices into text the caller keeps (`const u8[:]`
-for literals or views of `const` data, §9.5), or as inline
-`u8[..k]`. A set is `dictionary<K, empty>`, built with `add` (and `contains`
-and `remove`): `empty` takes no bytes, so an entry is its key alone and
-a slot of a `u64` set is its 8-byte key and a 4-byte tag.
+for literals or views of `const` data, §9.5), or as inline `u8[..k]`. A set is
+`dictionary<K, empty>`, built with `add` (and `contains` and `remove`):
+`empty` takes no bytes, so a slot of a `u64` set is **9 bytes** (8-byte key +
+1-byte control tag). For caller-hashed interning tables (`find_hashed` /
+`get_or_insert_hashed`), use `ordered_dictionary`, which stores 31-bit hash
+tags alongside dense entry indices.
 
 The slot array is grow-shrink, so a reference into it (a `get` or
 `get_or_insert` result, or an `each` binder) must have its last use before
@@ -819,12 +811,12 @@ Which table to pick:
 
 | | `dictionary` | `ordered_dictionary` | `string_dictionary` |
 |---|---|---|---|
-| use it for | the fastest random lookups, set, a table that is a field or a result | iteration, a deterministic or meaningful order, serialization, JSON-like objects | text keys the table owns, an interning table whose text is not kept elsewhere |
+| use it for | the default table & set: fastest random lookups/misses, 9 B/slot sets, 87.5% load, usable as a field or result | deterministic insertion order, dense iteration (4–10x faster), serialization, or caller-hashed (`find_hashed`) interning tables | text keys the table owns (when caller slices cannot outlive the table) |
+| probing & load | SwissTable 16B SIMD `u8` tags, 7/8 load | linear probe `u32` tags + dense entry index, 2/3 load | linear probe `u32` tags + dense entry index + byte arena |
 | `each` order | none | insertion (until a remove) | insertion (until a remove) |
 | keys | stored in the slot | stored in the entry | copied into the table's arena |
-| `remove` | backward shift | swap-remove, O(1); `remove_ordered` O(n) | swap-remove |
+| `remove` | `WasNeverFull` empty / tombstone + in-place rehash | swap-remove, O(1); `remove_ordered` O(n) | swap-remove |
 | can be a field, a result | yes | no (root struct) | no (root struct) |
-| bytes per entry, `u64 -> u64` / text -> `u64` + key text | 39 to 61 / 52 to 82 | 29 to 37 / 37 to 45 | - / 41 to 49 |
 
 Measured with `bench/research/dictlayout/dl_stdlib.py` (`dl_stdlib.goose`),
 ns per operation at 100 / 10K / 1M entries, `u64` keys xorshift64 and text

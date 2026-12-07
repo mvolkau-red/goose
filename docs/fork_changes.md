@@ -70,13 +70,14 @@ measured with `bench/compile_cost.py`.
 - Portable hardware-backed primitives (`byte_mask64`, `bits::from_byte_set` — 6.4x faster on 10 MB
   JSON structural scan, `match_byte16`, `match_high_bit16`, `prefetch_read`/`prefetch_write`,
   `add_sat`/`sub_sat`), Z3-verified `stdlib/swar.goose` (11/11 kernels proved at `-O0`), and
-  `stdlib/swiss_dictionary.goose` (aligned 16-byte SIMD `ctrl: u8` groups on 64 B-aligned `soa`,
-  87.5% load, 9 B/slot sets, tombstone-free `WasNeverFull` erase, in-place rehash; up to 3.8x
-  faster iteration, 1.6x faster sets/misses, and up to 2.35x less RAM at high load).
-- An empty struct takes 0 bytes as a field: `set` is `dictionary<K, empty>`, 12 B per u64 slot.
-- The dictionary keeps its tags apart from its key-value slots: misses 1.7-1.9x faster at 1M.
-- `ordered_dictionary` (insertion order, iteration 4-10x faster) and `string_dictionary` (owns
-  its keys in a byte arena).
+  SwissTable default `stdlib/dictionary.goose` (aligned 16-byte SIMD `sealed tag: u8` groups on
+  64 B-aligned `soa`, 87.5% load, 9 B/slot sets via `dictionary<K, empty>`, tombstone-free
+  `WasNeverFull` erase, in-place cycle-chasing rehash; up to 3.8x faster iteration, 1.6x faster
+  sets/misses, and up to 2.35x less RAM at high load; no duplicate `swiss_dictionary` module).
+- An empty struct takes 0 bytes as a field: `set` is `dictionary<K, empty>`, 9 B per u64 slot.
+- `ordered_dictionary` (dense insertion order, 4-10x faster iteration, and caller-hashed
+  `find_hashed`/`get_or_insert_hashed` interning tables) and `string_dictionary` (owns its text
+  keys in a byte arena).
 
 **More from the prover**
 - Modular calls: the callee's `requires` checked and `ensures` assumed at a call, only its
@@ -95,8 +96,17 @@ measured with `bench/compile_cost.py`.
   first-match complement narrowing (for both integer and enum matches), implicit lossless integer
   widening in Z3, and preserved tail values across `-O1` `InlineBlock`s; verified by
   `test/contracts_match_laws.py` differential compiler-law tests.
-- `?` and `??` sugar for `(T, bool)` fallible returns (`e?` returns `(default, false)` on failure;
-  `e ?? fallback` supplies a default).
+- Extended `?` and `??` sugar for `(T, bool)` fallible returns, optional references `T?` (preserving
+  `T&` lvalue references on `e?` and coalescing `T? ?? fallback`), and 2-variant `Ok`/`Err` and
+  `Some`/`None` result/option enums (`ensures` verified on `?` early failure).
+- `match` ergonomics (0 new reserved keywords): inclusive `..=` integer ranges, `if cond` arm
+  guards (with exhaustiveness soundness and Z3 complement narrowing), and zero-copy string literal
+  + `{capture}` slice patterns (`"GET {path} HTTP/{ver}"`) with compile-time provenance checking.
+- Struct update syntax (`Point { x: 1, ..base }`): single-evaluation base binding, `const`/mutable
+  reference borrowing without copying the whole struct, generic argument inference from `base`,
+  `sealed` field protection, and `own` move compatibility.
+- Automatic `hash_fields<T>` fallback for struct keys in `hash(k)` (custom `fn hash` overloads
+  still take priority).
 
 **From Roc's playbook**
 - `hash_fields<T>`: a key type's hash derived over its fields; `json::read<T>`/`write<T>` derived

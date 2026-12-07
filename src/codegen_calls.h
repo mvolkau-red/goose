@@ -279,7 +279,10 @@ inline const set<const Ident *> &CodeGen::SingleUses(FnSpec *sp) {
         if (auto vd = Is<VarDecl>(n))
             for (auto v : vd->defs) u[v].declloop = loop;
         if (auto m = Is<MatchExpr>(n))
-            for (auto &a : m->arms) if (a.binder) u[a.binder].declloop = loop;
+            for (auto &a : m->arms) {
+                if (a.binder) u[a.binder].declloop = loop;
+                for (auto c : a.captures) u[c].declloop = loop;
+            }
         auto inner = loop;
         if (Is<While>(n) || Is<LoopExpr>(n) || Is<ForLoop>(n)) inner = ++loops;
         if (auto f = Is<ForLoop>(n)) {

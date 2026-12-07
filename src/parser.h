@@ -378,72 +378,28 @@ struct Parser {
         return Finish(r);
     }
 
-    // `e?`: e is a call that gives a value and a bool, which says whether the value is good.
-    // Where it is not, the enclosing function returns its failure: zeros for its results,
-    // `false` (or `null`, for an optional) for the last. Parser sugar, so the checker and the
-    // code generator see ordinary multiple results (docs/design/contracts_smt_comptime.md 3):
-    //     { let __try1v, __try1ok = e; if !__try1ok { return zeros..., false; } __try1v }
+    // `e?`: e is a `(T, bool)` call, an optional `T?`, or a 2-variant Ok/Err or
+    // Some/None enum. Lowered during typecheck once `e`'s type is known.
     int ntries = 0;
     int npars = 0;
-    Node *FailureReturn(Line line) {
-        auto need = "`?` needs a function that returns a bool as its last result, or an optional: that is its failure";
-        if (!curfn || curfn->rets.empty()) Error(need);
-        auto r = New<Return>(line);
-        for (size_t i = 0; i < curfn->rets.size(); i++) {
-            auto t = curfn->rets[i];
-            Node *v;
-            if (i + 1 == curfn->rets.size()) {
-                if (t->kind == TY_BOOL) v = New<BoolLit>(line, false);
-                else if (t->kind == TY_REF && t->ref->optional) v = New<NullLit>(line);
-                else { Error(need); return nullptr; }
-            } else if ((t->kind == TY_ARRAY && t->arr->akind != A_FIXED) || t->kind == TY_SLICE) {
-                v = New<ArrayLit>(line);
-            } else {
-                auto c = New<Call>(line, New<Ident>(line, "default", curns));
-                c->tyargs.push_back(t);
-                v = c;
-            }
-            r->vals.push_back(v);
-        }
-        if (!curfn->ensures_.empty()) return EnsureReturn(r, line);
-        return Finish(r);
-    }
-
-    // The block and the declaration `let v, ok = e;` that both sugars start from.
-    Block *TryBlock(Node *e, Line line, string_view &v, string_view &ok) {
-        auto n = ++ntries;
-        v = ast.Intern(cat("__try", n, "v"));
-        ok = ast.Intern(cat("__try", n, "ok"));
-        auto b = New<Block>(line);
-        auto d = New<VarDecl>(line, false);
-        d->names.push_back(v);
-        d->names.push_back(ok);
-        d->inits.push_back(e);
-        b->stmts.push_back(Finish(d));
-        return b;
-    }
 
     Node *TryOp(Node *e, Line line) {
-        string_view v, ok;
-        auto b = TryBlock(e, line, v, ok);
-        auto fail = New<Block>(line);
-        fail->stmts.push_back(FailureReturn(line));
-        b->stmts.push_back(Finish(New<IfExpr>(line, New<Unary>(line, T_NOT, New<Ident>(line, ok, curns)),
-                                              fail, nullptr)));
-        b->tail = New<Ident>(line, v, curns);
-        return Finish(b);
+        auto need = "`?` needs a function that returns a bool as its last result, or an optional: that is its failure";
+        if (!curfn || curfn->rets.empty()) Error(need);
+        auto last = curfn->rets.back();
+        if (last && last->kind != TY_BOOL && !(last->kind == TY_REF && last->ref && last->ref->optional) &&
+            last->kind != TY_UNRESOLVED && last->kind != TY_GENERIC && last->kind != TY_ENUM)
+            Error(need);
+        auto te = New<TryExpr>(line, e, nullptr);
+        te->ns = curns;
+        return Finish(te);
     }
 
     // `a ?? d`: a's value where it is good, else d (evaluated only then).
     Node *CoalesceOp(Node *e, Node *dflt, Line line) {
-        string_view v, ok;
-        auto b = TryBlock(e, line, v, ok);
-        auto good = New<Block>(line);
-        good->tail = New<Ident>(line, v, curns);
-        auto bad = New<Block>(line);
-        bad->tail = dflt;
-        b->tail = Finish(New<IfExpr>(line, New<Ident>(line, ok, curns), good, bad));
-        return Finish(b);
+        auto te = New<TryExpr>(line, e, dflt);
+        te->ns = curns;
+        return Finish(te);
     }
 
     // A loop's body after its `invariant P` clauses (docs/design/contracts_smt_comptime.md,
@@ -2106,6 +2062,7 @@ struct Parser {
                 arm.expansion = ParseConstIf(false, true);
             } else {
                 arm.pat = ParsePattern();
+                if (IsNext(T_IF)) arm.guard = ParseExpr();
                 Expect(T_FATARROW, "match arm");
                 arm.body = ParseExpr();
             }
@@ -2167,17 +2124,27 @@ struct Parser {
     PatItem ParsePatternItem() {
         PatItem r;
         r.lo = ParsePatternBound();
-        if (IsNext(T_DOTDOT)) r.hi = ParsePatternBound();
+        if (IsNext(T_DOTDOT)) {
+            r.hi = ParsePatternBound();
+        } else if (IsNext(T_DOTDOTEQ)) {
+            r.inclusive = true;
+            r.hi = ParsePatternBound();
+        }
         return r;
     }
 
-    // An integer pattern's value or range bound: a literal, or the name of
-    // a constant, either one negated.
+    // A pattern's value or range bound: a literal (integer or string), or the
+    // name of a constant/variant, integer bounds maybe negated.
     Node *ParsePatternBound() {
         auto line = CurLine();
         if (lex.tok == T_MINUS) Role(R_UNARY);
         auto neg = IsNext(T_MINUS);
         auto operandline = CurLine();
+        if (!neg && lex.tok == T_STRLIT) {
+            auto n = New<StrLit>(line, lex.sval, lex.smultiline);
+            lex.Next();
+            return Finish(n);
+        }
         if (lex.tok == T_IDENT || lex.tok == T_COLONCOLON) {
             Node *n = Finish(New<Ident>(operandline, ParseQualifiedName("match pattern"), curns));
             return neg ? Finish(New<Unary>(line, T_MINUS, n)) : n;
@@ -2705,15 +2672,23 @@ struct Parser {
         return Finish(ci);
     }
 
-    void ParseInitList(vector<FieldInit> &inits, bool &defaultall, bool fragment = false) {
+    void ParseInitList(vector<FieldInit> &inits, bool &defaultall, bool fragment = false,
+                       Node **base = nullptr) {
         if (lex.tok == T_LCURLY) Role(R_LIST);
         Expect(T_LCURLY, "constructor initializers");
         auto sub = Sub();
         while (lex.tok != T_RCURLY) {
-            // A trailing `..` fills in every field not given (§4.2).
+            // A trailing `..` fills in every field not given (§4.2);
+            // `..base` copies omitted fields from `base`.
             if (IsNext(T_DOTDOT)) {
                 if (fragment) Error("trailing .. belongs to the whole constructor, not a const for fragment");
-                defaultall = true;
+                if (lex.tok != T_RCURLY && lex.tok != T_COMMA) {
+                    if (!base) Error("..base is only allowed in struct literals");
+                    *base = ParseExpr();
+                    IsNext(T_COMMA);
+                } else {
+                    defaultall = true;
+                }
                 break;
             }
             FieldInit fi;
@@ -2737,9 +2712,28 @@ struct Parser {
         Expect(T_RCURLY, "struct literal");
     }
 
-    StructLit *ParseStructLitBody(TypeExpr *type, Line line) {
+    Node *ParseStructLitBody(TypeExpr *type, Line line) {
+        vector<FieldInit> inits;
+        bool defaultall = false;
+        Node *base = nullptr;
+        ParseInitList(inits, defaultall, false, &base);
+        if (base) {
+            auto su = New<StructUpdate>(line, type, base);
+            su->inits = std::move(inits);
+            su->ns = curns;
+            Finish(su);
+            auto named = 0;
+            for (auto &fi : su->inits) {
+                if (Is<ConstFor>(fi.val) || Is<ConstIf>(fi.val)) return su;
+                named += !fi.name.empty();
+            }
+            if (named != (int)su->inits.size())
+                Error("..base requires named field initializers");
+            return su;
+        }
         auto sl = New<StructLit>(line, type);
-        ParseInitList(sl->inits, sl->defaultall);
+        sl->inits = std::move(inits);
+        sl->defaultall = defaultall;
         Finish(sl);
         auto named = 0;
         for (auto &fi : sl->inits) {

@@ -97,8 +97,8 @@ inline bool BreaksWithValue(Node *body) {
 
 // A control construct, whose value is what one of its branches gives (§6.4).
 inline bool IsBranchConstruct(const Node *n) {
-    return Is<IfExpr>(n) || Is<MatchExpr>(n) || Is<Block>(n) || Is<EarlyBlock>(n) ||
-           Is<LoopExpr>(n);
+    return Is<IfExpr>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<MatchExpr>(n) ||
+           Is<Block>(n) || Is<EarlyBlock>(n) || Is<LoopExpr>(n);
 }
 
 struct TypeCheck {
@@ -2328,7 +2328,10 @@ struct TypeCheck {
     void CheckBranchRoot(const Val &v, int depth, Node *at, const char *construct);
     Val TempCopy(Val v);
     Node *WholeSlice(Node *n);
+    int ntries = 0;
     Val CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue);
+    Val CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wantvalue);
+    Val CheckStructUpdate(StructUpdate *su, TypeExpr *expected, bool wantvalue);
     Val CheckBranchBody(Node *&body, TypeExpr *expected, bool wantvalue, bool onpath, bool onjoin);
     Val CheckBlockBody(Block *b, TypeExpr *expected, bool wantvalue, bool onpath, bool onjoin);
     Val CheckBlockVal(Block *b, TypeExpr *expected, bool wantvalue);

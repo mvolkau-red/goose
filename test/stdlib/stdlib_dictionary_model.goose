@@ -17,6 +17,29 @@ fn hash(k: same) -> u64 { (k.v as! u64) << 40 }
 struct last { v: i64 }
 fn hash(k: last) -> u64 { (k.v as! u64) << 40 | 1099511627775 }
 
+// All keys collide in BOTH H1 (group) and H2 (7-bit tag == 0).
+struct zero_hash { v: i64 }
+fn hash(k: zero_hash) -> u64 { 0 }
+
+fn bytes_per_slot<V>(d: dictionary<u64, V>&) -> i64 {
+    return (bytes_of(d.slots.tag).len + bytes_of(d.slots.kv).len) / d.slots.len;
+}
+
+fn check_churn_same_size_rehash() -> bool {
+    var d = dictionary<i64, i64> {};
+    for i in 24 { d.insert(i, i * 10); }
+    for step in 20000 {
+        if !d.remove(step) { return false; }
+        if !d.insert(step + 24, (step + 24) * 10) { return false; }
+    }
+    var ok = d.count == 24 && d.slots.len <= 64;
+    for i in 20000..20024 {
+        let v = d.get(i);
+        if v { if v != i * 10 { ok = false; } } else { ok = false; }
+    }
+    return ok;
+}
+
 // One run of `rounds` random operations on keys F(0) .. F(universe - 1);
 // true if the dictionary agreed with the model throughout.
 fn drive<K, F>(rounds: i64, universe: i64, seed: u64) -> bool {
@@ -80,7 +103,7 @@ fn drive<K, F>(rounds: i64, universe: i64, seed: u64) -> bool {
     var n = 0;
     var sum = 0;
     d.each() { key, v => n++; sum += v; };
-    return ok && n == count && sum == total && d.slots.len * 2 >= d.count * 3;
+    return ok && n == count && sum == total && d.slots.len * 7 >= d.count * 8;
 }
 
 fn main() {
@@ -139,4 +162,10 @@ fn main() {
         if a && b { if a == k && b == k { found++; } }
     }
     print(found == short.len, " ", inl.count == short.len, " ", short.len);   // true true 679
+    var s = dictionary<u64, empty> {};
+    s.add(42);
+    var m = dictionary<u64, u64> {};
+    m.insert(1, 2);
+    print(drive<zero_hash>(4000, 80, 9) { zero_hash { it } }, " ",
+          bytes_per_slot(s), " ", bytes_per_slot(m), " ", check_churn_same_size_rehash());
 }

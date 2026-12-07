@@ -474,10 +474,29 @@ inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *e
                 for (auto sf : cands)
                     for (auto &p : sf->params)
                         if (p.type && MentionsUnknown(p.type)) throw Abandoned {};
-            Error(c, cat("no matching overload for call to ", name, failures));
+            // Default structural hashing: when no `hash` overload matches a struct,
+            // fall back to `std`'s `hash_fields<T>` without shadowing custom overloads.
+            auto fell_back = false;
+            if (name == "hash" && argvals.size() == 1 && c->tyargs.empty()) {
+                auto dt = DecayedType(argvals[0]);
+                if (dt && dt->kind == TY_STRUCT) {
+                    auto hfs = ast.LookupFunctions("hash_fields", "");
+                    if (!hfs.empty()) {
+                        vector<MatchInfo> hftied, hfconv;
+                        MatchCandidates(c, hfs, nullptr, argvals, hftied, hfconv, nullptr, "hash_fields");
+                        if (hftied.size() == 1) {
+                            cands.insert(cands.end(), hfs.begin(), hfs.end());
+                            best = hftied[0];
+                            fell_back = true;
+                        }
+                    }
+                }
+            }
+            if (!fell_back) Error(c, cat("no matching overload for call to ", name, failures));
+        } else {
+            if (converting.size() > 1) ambiguous(converting);
+            best = converting[0];
         }
-        if (converting.size() > 1) ambiguous(converting);
-        best = converting[0];
     }
     // Without a cast, the call resolves as it does where it comes to best
     // again: as the one match that ranks best, or as the one that converts

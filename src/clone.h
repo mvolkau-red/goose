@@ -137,6 +137,14 @@ inline Node *StructLit::Clone1(Ast &ast) const {
     return sl;
 }
 
+inline Node *StructUpdate::Clone1(Ast &ast) const {
+    auto su = ast.New<StructUpdate>(line, ast.CloneExpansionType(type), base->Clone(ast));
+    su->ns = ns;
+    su->inits.reserve(inits.size());
+    for (auto &fi : inits) su->inits.push_back(ast.CloneFieldInit(fi));
+    return su;
+}
+
 inline Node *Unary::Clone1(Ast &ast) const {
     return ast.New<Unary>(line, op, child->Clone(ast));
 }
@@ -203,6 +211,12 @@ inline Node *IfExpr::Clone1(Ast &ast) const {
     return c;
 }
 
+inline Node *TryExpr::Clone1(Ast &ast) const {
+    auto c = ast.New<TryExpr>(line, expr->Clone(ast), CloneOrNull(ast, dflt));
+    c->ns = ns;
+    return c;
+}
+
 // An arm as written: a variants<E> binding in its pattern becomes the
 // variant's name, which the match resolves as any other (§8.1).
 inline MatchArm CloneArm(Ast &ast, const MatchArm &arm) {
@@ -225,6 +239,7 @@ inline MatchArm CloneArm(Ast &ast, const MatchArm &arm) {
         }
         pi.hi = CloneOrNull(ast, pi.hi);
     }
+    a.guard = CloneOrNull(ast, arm.guard);
     a.body = CloneOrNull(ast, arm.body);
     return a;
 }
@@ -477,6 +492,7 @@ inline void ArmChildren(const vector<MatchArm> &arms, const function<void(Node *
             f(pi.lo);
             CH(pi.hi);
         }
+        CH(arm.guard);
         CH(arm.body);
     }
 }
@@ -526,6 +542,12 @@ inline void StructLit::Children(const function<void(Node *)> &f) const {
     for (auto &fi : inits) f(fi.val);
 }
 
+inline void StructUpdate::Children(const function<void(Node *)> &f) const {
+    if (lowered) { f(lowered); return; }
+    for (auto &fi : inits) f(fi.val);
+    f(base);
+}
+
 inline void Unary::Children(const function<void(Node *)> &f) const { f(child); }
 
 inline void Binary::Children(const function<void(Node *)> &f) const {
@@ -568,6 +590,12 @@ inline void IfExpr::Children(const function<void(Node *)> &f) const {
     f(cond);
     f(thenb);
     CH(elseb);
+}
+
+inline void TryExpr::Children(const function<void(Node *)> &f) const {
+    if (lowered) { f(lowered); return; }
+    f(expr);
+    CH(dflt);
 }
 
 inline void MatchExpr::Children(const function<void(Node *)> &f) const {
@@ -749,7 +777,10 @@ template<typename F> void NodeVars(Node *n, F f) {
     if (auto id = Is<Ident>(n)) f(id->vdef);
     if (auto vd = Is<VarDecl>(n)) for (auto d : vd->defs) f(d);
     if (auto fl = Is<ForLoop>(n)) { f(fl->vdef); f(fl->idxdef); }
-    if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) f(arm.binder);
+    if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) {
+        f(arm.binder);
+        for (auto c : arm.captures) f(c);
+    }
     if (auto c = Is<Call>(n)) for (auto p : c->fvparams) f(p);
 }
 

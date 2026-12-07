@@ -221,9 +221,10 @@ inline const Node *Written(const Node *n) {
 // Struct literals need grouping in scrutinee contexts.
 inline void DumpOperand(string &s, const Node *n, int ind, bool postfix = false) {
     n = Written(n);
-    auto parens = EndsInBlock(n) || Is<StructLit>(n) ||
+    auto parens = EndsInBlock(n) || Is<StructLit>(n) || Is<StructUpdate>(n) ||
                   Is<Return>(n) || Is<Break>(n) || Is<Continue>(n) ||
-                  (postfix && (Is<Unary>(n) || Is<IntLit>(n) || Is<FltLit>(n)));
+                  (postfix && (Is<Unary>(n) || Is<Binary>(n) || Is<IntLit>(n) || Is<FltLit>(n) ||
+                               (Is<TryExpr>(n) && static_cast<const TryExpr *>(n)->dflt)));
     if (parens) s += "(";
     n->Dump(s, ind);
     if (parens) s += ")";
@@ -329,6 +330,19 @@ inline void StructLit::Dump(string &s, int ind) const {
     }
     if (defaultall) s += inits.empty() ? ".." : ", ..";
     s += inits.empty() && !defaultall ? "}" : " }";
+}
+
+inline void StructUpdate::Dump(string &s, int ind) const {
+    type->Dump(s);
+    s += " { ";
+    for (size_t i = 0; i < inits.size(); i++) {
+        if (i) s += ", ";
+        if (!inits[i].name.empty()) Append(s, inits[i].name, ": ");
+        DumpBeforeComma(inits[i].val, s, ind);
+    }
+    s += inits.empty() ? ".." : ", ..";
+    base->Dump(s, ind);
+    s += " }";
 }
 
 inline void DumpArms(string &s, const vector<MatchArm> &arms, int ind);
@@ -525,6 +539,19 @@ inline void IfExpr::Dump(string &s, int ind) const {
     }
 }
 
+inline void TryExpr::Dump(string &s, int ind) const {
+    if (dflt) {
+        s += "(";
+        DumpOperand(s, expr, ind);
+        s += " ?? ";
+        DumpOperand(s, dflt, ind);
+        s += ")";
+    } else {
+        DumpOperand(s, expr, ind, true);
+        s += "?";
+    }
+}
+
 // A match's arms, each on a line of its own at ind + 1, then the closing
 // brace's line at ind: `pattern => expr,`, or a `const for` or `const if`
 // of arms.
@@ -541,11 +568,12 @@ inline void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
             if (&pi != &arm.pat.items[0]) s += ", ";
             pi.lo->Dump(s, ind);
             if (pi.hi) {
-                s += "..";
+                s += pi.inclusive ? "..=" : "..";
                 pi.hi->Dump(s, ind);
             }
         }
         if (!arm.pat.binder.empty()) Append(s, arm.pat.byref ? " &" : " ", arm.pat.binder);
+        if (arm.guard) { s += " if "; DumpOperand(s, arm.guard, ind + 1); }
         s += " => ";
         DumpBeforeComma(arm.body, s, ind + 1);
         s += ",";

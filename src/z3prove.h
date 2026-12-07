@@ -801,6 +801,14 @@ struct ContractProver {
                 auto v = IfValue(static_cast<IfExpr *>(n), goes);
                 return v ? v : Fresh(n->exprtype);
             }
+            case NK_TryExpr: {
+                auto te = static_cast<TryExpr *>(n);
+                return te->lowered ? E(te->lowered) : Fresh(n->exprtype);
+            }
+            case NK_StructUpdate: {
+                auto su = static_cast<StructUpdate *>(n);
+                return su->lowered ? E(su->lowered) : Fresh(n->exprtype);
+            }
             case NK_MatchExpr: {
                 auto goes = true;
                 auto v = MatchValue(static_cast<MatchExpr *>(n), goes);
@@ -1029,6 +1037,14 @@ struct ContractProver {
                 return true;
             }
             case NK_IfExpr: return If(static_cast<IfExpr *>(n));
+            case NK_TryExpr: {
+                auto te = static_cast<TryExpr *>(n);
+                return te->lowered ? Exec(te->lowered) : true;
+            }
+            case NK_StructUpdate: {
+                auto su = static_cast<StructUpdate *>(n);
+                return su->lowered ? Exec(su->lowered) : true;
+            }
             case NK_MatchExpr: {
                 auto goes = true;
                 MatchValue(static_cast<MatchExpr *>(n), goes);
@@ -1363,16 +1379,43 @@ struct ContractProver {
                 st.lens.erase(arm.binder);
                 st.alias.erase(arm.binder);
             }
+            for (auto cap : arm.captures) {
+                st.vals.erase(cap);
+                st.lens.erase(cap);
+                st.alias.erase(cap);
+            }
             vector<Z3_ast> gparts = negated;
             if (arm.pat.kind != P_WILDCARD && IsBool(cond)) gparts.push_back(cond);
             for (auto g : gparts) st.pc.push_back(g);
+            if (arm.guard) {
+                auto gc = E(arm.guard);
+                if (IsBool(gc)) {
+                    gparts.push_back(gc);
+                    st.pc.push_back(gc);
+                } else {
+                    allguarded = false;
+                }
+            }
             auto guard = allguarded ? andall(gparts) : nullptr;
             auto basepc = st.pc.size();
             Z3_ast av = nullptr;
             auto agoes = Branch(arm.body, av);
             if (av && arm.body) av = WidenTo(av, arm.body, m->exprtype);
             if (agoes) surv.push_back({ guard, st, basepc, av });
-            if (arm.pat.kind != P_WILDCARD) {
+            if (arm.guard) {
+                // Guarded arm: only narrow complement if guard was pure & expressible
+                // (`!(pat && guard)`), else stay sound by not narrowing.
+                auto gc = IsBool(gparts.empty() ? nullptr : gparts.back()) &&
+                          (arm.pat.kind == P_WILDCARD ? gparts.size() > negated.size()
+                                                      : gparts.size() > negated.size() + 1)
+                              ? gparts.back() : nullptr;
+                if (gc && (arm.pat.kind == P_WILDCARD || IsBool(cond))) {
+                    auto both = arm.pat.kind == P_WILDCARD ? gc : And(cond, gc);
+                    negated.push_back(Z3_mk_not(c, both));
+                } else {
+                    allguarded = false;
+                }
+            } else if (arm.pat.kind != P_WILDCARD) {
                 if (IsBool(cond)) negated.push_back(Z3_mk_not(c, cond));
                 else allguarded = false;
             }

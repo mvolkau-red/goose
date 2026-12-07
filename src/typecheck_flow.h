@@ -1371,6 +1371,10 @@ inline void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
         if (i->elseb) RetypeBranch(i->elseb, t);
     } else if (auto m = Is<MatchExpr>(x)) {
         for (auto &arm : m->arms) RetypeBranch(arm.body, t);
+    } else if (auto te = Is<TryExpr>(x); te && te->lowered) {
+        block(te->lowered);
+    } else if (auto su = Is<StructUpdate>(x); su && su->lowered) {
+        block(su->lowered);
     }
 }
 
@@ -1382,8 +1386,8 @@ inline void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
 // (RetypeFlex, RetypeFlexInt).
 inline void TypeCheck::RetypeBranch(Node *&n, TypeExpr *t) {
     if (!n || !n->exprtype || n->exprtype->kind == TY_VOID) return;   // It diverges.
-    if (Is<Block>(n) || Is<EarlyBlock>(n) || Is<IfExpr>(n) || Is<MatchExpr>(n) ||
-        Is<LoopExpr>(n)) {
+    if (Is<Block>(n) || Is<EarlyBlock>(n) || Is<IfExpr>(n) || Is<TryExpr>(n) ||
+        Is<StructUpdate>(n) || Is<MatchExpr>(n) || Is<LoopExpr>(n)) {
         n->exprtype = t;
         RetypeBranches(n, t);
         return;
@@ -1501,6 +1505,488 @@ inline Val TypeCheck::CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue) {
     return onjoin ? v : TempCopy(v);
 }
 
+// `e?` (dflt == null) and `e ?? dflt`: supports `(T, bool)` multi-value calls,
+// optional references `T?`, and 2-variant `Ok`/`Err` or `Some`/`None` enums.
+// Lowers once into `te->lowered` (a checked Block) so codegen, BCE, Z3, and
+// ownership/borrow checking reuse existing passes without duplication.
+inline Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wantvalue) {
+    auto line = te->line;
+    auto n = ++ntries;
+    auto vname = ast.Intern(cat("__try", n, "v"));
+    auto okname = ast.Intern(cat("__try", n, "ok"));
+    auto onpath = argpath == te;
+    auto onjoin = joinpath == te;
+
+    auto b = ast.New<Block>(line);
+    auto vd = ast.New<VarDecl>(line, false);
+    vd->inits.push_back(te->expr);
+
+    PushScope(SK_PLAIN);
+    auto res = VoidVal();
+    {
+        BlockScope bs(*this, b);
+        auto make_local = [&](string_view nm) {
+            auto d = ResetLocal(nullptr);
+            d->name = nm;
+            d->line = line;
+            d->isvar = false;
+            d->depth = CurDepth();
+            d->ownerspec = frames.back().spec;
+            return d;
+        };
+        auto finish_local = [&](VarDef *d, TypeExpr *t, const Val *v, Node *init) {
+            if (v && IsRefOrSlice(t) && !v->writable) t = ast.ConstOf(t);
+            if (t->kind == TY_VOID) Error(te, "initializer has no value");
+            d->type = t;
+            d->assigned = d->maybeassigned = true;
+            TrackOwn(d);
+            if (v && IsRefOrSlice(t)) {
+                BindRefProvenance(d, *v);
+                if (t->cq) d->ref.writable = false;
+            } else if (v && HoldsPlainRef(t) && !(ClassOf(t) == SC_ROOT && Is<StructLit>(init))) {
+                NoteHolderBinding(d, *v, init);
+            }
+            vars.push_back(d);
+            for (auto c : d->components) if (c) vars.push_back(c);
+            GuardOwnArrays(vd, d);
+        };
+
+        auto d0 = make_local(vname);
+        auto d1 = make_local(okname);
+        Val ev;
+        {
+            Saved<Node *> mn(multidestnode, Is<Call>(te->expr) ? te->expr : nullptr);
+            vector<Dest> dests = { Dest(d0), Dest(d1) };
+            Saved<vector<Dest>> md(multidests, std::move(dests));
+            DestScope ds(*this, Dest(d0));
+            ev = CheckValue(te->expr, nullptr);
+        }
+
+        // Enclosing named function (for `?` early failure return).
+        auto find_target_spec = [&]() -> FnSpec * {
+            auto tf = -1;
+            if (frames.back().isfunval) {
+                auto named = NamedSpec(frames.back().lexspec);
+                if (named) tf = FrameOfSpec(named);
+            } else if (frames.back().sf) {
+                tf = (int)frames.size() - 1;
+            }
+            if (tf < 0) Error(te, "`?` outside of a function");
+            return frames[tf].spec;
+        };
+
+        // Wrap a failure Return with the enclosing function's `ensures` checks.
+        auto wrap_ensures = [&](Return *r, SFunction *sf) -> Node * {
+            if (sf->ensures_.empty()) return r;
+            auto push_ensures = [&](vector<Node *> &out) {
+                for (size_t i = 0; i < sf->ensures_.size(); i++) {
+                    auto q = sf->ensures_[i];
+                    auto a = ast.New<Call>(q->line, ast.New<Ident>(q->line, ast.propmode ? "__contract_fail" : "abort", te->ns));
+                    a->args.push_back(ast.New<StrLit>(q->line, cat("ensures failed: ", sf->ensures_src[i])));
+                    auto fail = ast.New<Block>(q->line);
+                    fail->stmts.push_back(a);
+                    auto check = ast.New<IfExpr>(q->line, q->Clone(ast), ast.New<Block>(q->line), fail);
+                    check->contract = 2;
+                    out.push_back(check);
+                }
+            };
+            if (r->vals.size() == 1) {
+                auto eb = ast.New<Block>(line);
+                auto ed = ast.New<VarDecl>(line, false);
+                ed->names.push_back("result");
+                if (sf->rets.size() == 1 && sf->rets[0] &&
+                    !(sf->rets[0]->kind == TY_REF && sf->rets[0]->ref && !sf->rets[0]->ref->optional))
+                    ed->type = sf->rets[0];
+                ed->inits.push_back(r->vals[0]);
+                eb->stmts.push_back(ed);
+                push_ensures(eb->stmts);
+                eb->tail = ast.New<Ident>(line, "result", te->ns);
+                r->vals[0] = eb;
+            }
+            return r;
+        };
+
+        auto nonpad_fields = [](const SVariant *v) {
+            vector<const Field *> fs;
+            for (auto &f : v->fields) if (!f.ispad) fs.push_back(&f);
+            return fs;
+        };
+
+        // Build early-return statement for `?` failure.
+        auto build_failure_return = [&](SVariant *srcerr, string_view errbinder) -> Node * {
+            auto tspec = find_target_spec();
+            auto sf = tspec->sf;
+            auto need = "`?` needs a function that returns a bool as its last result, an optional `T?`, or a matching `Ok`/`Err` or `Some`/`None` enum";
+            if (!tspec->retsknown || tspec->rets.empty()) Error(te, need);
+            auto r = ast.New<Return>(line);
+            auto nrets = tspec->rets.size();
+            if (nrets == 1 && tspec->rets[0]->kind == TY_ENUM) {
+                auto ret_enum = tspec->rets[0];
+                auto en = ret_enum->enu->en;
+                string_view want_name = srcerr ? srcerr->name : string_view("None");
+                SVariant *dsterr = nullptr;
+                for (auto &v : en->variants)
+                    if (v.name == want_name) { dsterr = &v; break; }
+                if (!dsterr)
+                    Error(te, cat("`?` cannot propagate ", srcerr ? srcerr->name : string_view("failure"),
+                                  " into return type ", TypeStr(ret_enum)));
+                auto vt = ast.VariantTypeOf(ret_enum, dsterr, line);
+                auto sl = ast.New<StructLit>(line, vt);
+                if (dsterr->has_payload) {
+                    if (!srcerr || !srcerr->has_payload)
+                        Error(te, cat("`?` cannot construct payload variant ", en->name, ".", dsterr->name,
+                                      " without an error payload"));
+                    auto sfs = nonpad_fields(srcerr);
+                    auto dfs = nonpad_fields(dsterr);
+                    if (sfs.size() == 1 && dfs.size() == 1) {
+                        FieldInit fi;
+                        fi.name = dfs[0]->name;
+                        fi.val = ast.New<Dot>(line, ast.New<Ident>(line, errbinder, te->ns), sfs[0]->name, te->ns);
+                        sl->inits.push_back(fi);
+                    } else if (sfs.size() == dfs.size()) {
+                        for (auto df : dfs) {
+                            auto found = false;
+                            for (auto sfld : sfs) if (sfld->name == df->name) { found = true; break; }
+                            if (!found)
+                                Error(te, cat("`?` cannot map ", srcerr->name, " fields to ", en->name, ".", dsterr->name));
+                            FieldInit fi;
+                            fi.name = df->name;
+                            fi.val = ast.New<Dot>(line, ast.New<Ident>(line, errbinder, te->ns), df->name, te->ns);
+                            sl->inits.push_back(fi);
+                        }
+                    } else {
+                        Error(te, cat("`?` cannot map ", srcerr->name, " payload to ", en->name, ".", dsterr->name));
+                    }
+                }
+                r->vals.push_back(sl);
+                return wrap_ensures(r, sf);
+            }
+            for (size_t i = 0; i < nrets; i++) {
+                auto t = tspec->rets[i];
+                Node *v = nullptr;
+                if (i + 1 == nrets) {
+                    if (t->kind == TY_BOOL) v = ast.New<BoolLit>(line, false);
+                    else if (t->kind == TY_REF && t->ref->optional) v = ast.New<NullLit>(line);
+                    else Error(te, need);
+                } else if ((t->kind == TY_ARRAY && t->arr->akind != A_FIXED) || t->kind == TY_SLICE) {
+                    v = ast.New<ArrayLit>(line);
+                } else {
+                    auto c = ast.New<Call>(line, ast.New<Ident>(line, "default", te->ns));
+                    c->tyargs.push_back(t);
+                    v = c;
+                }
+                r->vals.push_back(v);
+            }
+            return wrap_ensures(r, sf);
+        };
+
+        auto find_try_enum = [](TypeExpr *t, TypeExpr *&et, SVariant *&okv, SVariant *&errv) -> bool {
+            if (!t) return false;
+            et = t->kind == TY_REF && t->ref->sub->kind == TY_ENUM ? t->ref->sub : t;
+            if (et->kind != TY_ENUM || !et->enu || et->enu->en->variants.size() != 2) return false;
+            auto en = et->enu->en;
+            auto &v0 = en->variants[0], &v1 = en->variants[1];
+            auto pair_ok = [&](SVariant &a, SVariant &b) {
+                if ((a.name == "Ok" && b.name == "Err") || (a.name == "Some" && b.name == "None")) {
+                    okv = &a; errv = &b; return true;
+                }
+                return false;
+            };
+            return pair_ok(v0, v1) || pair_ok(v1, v0);
+        };
+
+        auto call = Is<Call>(te->expr);
+        TypeExpr *et = nullptr;
+        SVariant *okv = nullptr, *errv = nullptr;
+
+        if (call && call->rettypes.size() == 2 && call->rettypes[1]->kind == TY_BOOL) {
+            // Case 1: `(T, bool)` multi-value call.
+            auto rets = lastcallrets;
+            vd->names = { vname, okname };
+            vd->defs = { d0, d1 };
+            for (size_t i = 0; i < 2; i++) {
+                auto d = vd->defs[i];
+                auto ownref = rets[i].type->oq && IsPlainRef(rets[i].type);
+                auto rv = ownref || IsNonFixedRef(rets[i]) ? rets[i] : DecayRef(rets[i]);
+                if (IsPlainRef(rets[i].type) && !IsRefOrSlice(rv.type))
+                    NoRelRefCopy(te->expr, rv.type, i, vd, &rv);
+                CheckBindingRoot(d, rv, te->expr);
+                finish_local(d, rv.type, &rv, te->expr);
+            }
+            cur.ownfresh.erase(remove(cur.ownfresh.begin(), cur.ownfresh.end(), te->expr),
+                               cur.ownfresh.end());
+            b->stmts.push_back(vd);
+            if (!te->dflt) {
+                auto fail = ast.New<Block>(line);
+                fail->stmts.push_back(build_failure_return(nullptr, {}));
+                auto guard = ast.New<IfExpr>(line, ast.New<Unary>(line, T_NOT, ast.New<Ident>(line, okname, te->ns)),
+                                             fail, nullptr);
+                b->stmts.push_back(guard);
+                CheckStmt(guard);
+                b->tail = ast.New<Ident>(line, vname, te->ns);
+                res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+            } else {
+                auto good = ast.New<Block>(line);
+                good->tail = ast.New<Ident>(line, vname, te->ns);
+                auto bad = ast.New<Block>(line);
+                bad->tail = te->dflt;
+                auto ife = ast.New<IfExpr>(line, ast.New<Ident>(line, okname, te->ns), good, bad);
+                b->tail = ife;
+                res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+            }
+        } else if (ev.type && IsOptional(ev.type)) {
+            // Case 2: optional reference `T?`.
+            vd->names = { vname };
+            vd->defs = { d0 };
+            CheckBindingRoot(d0, ev, te->expr);
+            finish_local(d0, ev.type, &ev, te->expr);
+            b->stmts.push_back(vd);
+            if (!te->dflt) {
+                auto fail = ast.New<Block>(line);
+                fail->stmts.push_back(build_failure_return(nullptr, {}));
+                auto cmp = ast.New<Binary>(line, T_EQ, ast.New<Ident>(line, vname, te->ns), ast.New<NullLit>(line));
+                auto guard = ast.New<IfExpr>(line, cmp, fail, nullptr);
+                b->stmts.push_back(guard);
+                CheckStmt(guard);
+                b->tail = ast.New<Ident>(line, vname, te->ns);
+                if (!wantvalue) {
+                    CheckStmtExpr(b->tail);
+                    res = VoidVal();
+                } else {
+                    PathScope ps(*this, onpath ? b->tail : nullptr);
+                    JoinPathScope js(*this, onjoin ? b->tail : nullptr);
+                    // Preserve `T&` when unannotated (so `let p .= d.get(k)?;` works);
+                    // `CheckValue` decays `T& -> T` for value contexts like `let v = d.get(k)?;`.
+                    res = CheckV(b->tail, expected);
+                    if (expected && expected->kind != TY_VOID && !KeepsRef(res, expected))
+                        res = DecayRef(res);
+                    b->tail->exprtype = res.type;
+                }
+            } else {
+                auto good = ast.New<Block>(line);
+                good->tail = ast.New<Ident>(line, vname, te->ns);
+                auto bad = ast.New<Block>(line);
+                bad->tail = te->dflt;
+                auto cmp = ast.New<Binary>(line, T_NEQ, ast.New<Ident>(line, vname, te->ns), ast.New<NullLit>(line));
+                auto ife = ast.New<IfExpr>(line, cmp, good, bad);
+                b->tail = ife;
+                // When no expected type is given and `dflt` is a fixed value `T`
+                // (e.g. `dict.get(k) ?? 0`), check `bad` first so `good` decays `T& -> T`.
+                if (!expected && wantvalue && ClassOf(d0->type->ref->sub) == SC_FIXED) {
+                    CheckCond(ife->cond);
+                    auto entry = SaveFlow();
+                    NarrowCond(ife->cond, false);
+                    Val dv;
+                    {
+                        PathScope ps(*this, onpath ? ife->elseb : nullptr);
+                        JoinPathScope js(*this, onjoin ? ife->elseb : nullptr);
+                        dv = CheckBlockVal(bad, nullptr, true);
+                    }
+                    bad->exprtype = dv.type ? dv.type : ast.voidtype;
+                    auto bflow = SaveFlow();
+                    RestoreFlow(entry);
+                    TypeExpr *then_exp = dv.type && !IsRefOrSlice(dv.type)
+                                             ? d0->type->ref->sub : nullptr;
+                    NarrowCond(ife->cond, true);
+                    Val tv;
+                    {
+                        PathScope ps(*this, onpath ? ife->thenb : nullptr);
+                        JoinPathScope js(*this, onjoin ? ife->thenb : nullptr);
+                        tv = CheckBlockVal(good, then_exp, true);
+                    }
+                    auto aflow = SaveFlow();
+                    RestoreFlow(entry);
+                    MergeFlow(aflow, bflow);
+                    OwnAgree(ife, "if");
+                    res = JoinBranches(tv, aflow.reachable, dv, bflow.reachable, ife, true, onjoin);
+                    if (!onjoin) res = TempCopy(res);
+                    ife->exprtype = res.type ? res.type : ast.voidtype;
+                } else {
+                    res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+                }
+            }
+        } else if (find_try_enum(ev.type, et, okv, errv)) {
+            // Case 3: 2-variant Ok/Err or Some/None enum.
+            vd->names = { vname };
+            vd->defs = { d0 };
+            auto ownref = ev.type->oq && IsPlainRef(ev.type);
+            auto rv = ownref || IsNonFixedRef(ev) ? ev : DecayRef(ev);
+            if (IsPlainRef(ev.type) && !IsRefOrSlice(rv.type))
+                NoRelRefCopy(te->expr, rv.type, 0, vd, &rv);
+            CheckBindingRoot(d0, rv, te->expr);
+            finish_local(d0, rv.type, &rv, te->expr);
+            b->stmts.push_back(vd);
+
+            auto m = ast.New<MatchExpr>(line, ast.New<Ident>(line, vname, te->ns));
+            // Success arm.
+            MatchArm okarm;
+            okarm.pat.kind = P_LIST;
+            okarm.pat.items.push_back({ ast.New<Ident>(line, okv->name, te->ns), nullptr, false, nullptr });
+            auto valname = ast.Intern(cat("__try", n, "val"));
+            if (okv->has_payload) {
+                okarm.pat.binder = valname;
+                okarm.pat.byref = et->enu->varmode;
+                auto fs = nonpad_fields(okv);
+                if (fs.size() == 1)
+                    okarm.body = ast.New<Dot>(line, ast.New<Ident>(line, valname, te->ns), fs[0]->name, te->ns);
+                else
+                    okarm.body = ast.New<Ident>(line, valname, te->ns);
+            } else {
+                okarm.body = ast.New<Block>(line);
+            }
+            m->arms.push_back(okarm);
+            // Failure arm.
+            MatchArm errarm;
+            errarm.pat.kind = P_LIST;
+            errarm.pat.items.push_back({ ast.New<Ident>(line, errv->name, te->ns), nullptr, false, nullptr });
+            if (te->dflt) {
+                errarm.body = te->dflt;
+            } else {
+                auto errname = ast.Intern(cat("__try", n, "err"));
+                if (errv->has_payload) {
+                    errarm.pat.binder = errname;
+                    errarm.pat.byref = et->enu->varmode;
+                }
+                auto fail = ast.New<Block>(line);
+                fail->stmts.push_back(build_failure_return(errv, errname));
+                errarm.body = fail;
+            }
+            m->arms.push_back(errarm);
+            b->tail = m;
+            res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+        } else {
+            auto op = te->dflt ? "??" : "?";
+            Error(te, cat("`", op, "` expects a `(T, bool)` call, an optional `T?`, or an `Ok`/`Err` or `Some`/`None` enum, got ",
+                          ev.type ? TypeStr(ev.type) : string("void")));
+        }
+    }
+    if (!reachable) Bottom(res);
+    PopScope();
+    CheckBranchRoot(res, CurDepth(), b->tail, te->dflt ? "??" : "?");
+    b->exprtype = res.type ? res.type : ast.voidtype;
+    te->lowered = b;
+    te->exprtype = b->exprtype;
+    return res;
+}
+
+// `T { f: v, ..base }`: evaluates `base` once into a hidden local (borrowed by
+// reference for non-own lvalues/refs to avoid whole-struct copies; moved by value
+// for own structs or rvalues), then lowers to an ordinary `StructLit` whose omitted
+// fields read `__baseN.field` (so `sealed`, `own`, `const`, and relative-ref rules
+// all apply identically to hand-written struct literals).
+inline Val TypeCheck::CheckStructUpdate(StructUpdate *su, TypeExpr *expected, bool wantvalue) {
+    ExpandInitializers(su->inits);
+    for (auto &fi : su->inits)
+        if (fi.name.empty()) Error(fi.val, "..base requires named field initializers");
+    auto line = su->line;
+    auto n = ++ntries;
+    auto bname = ast.Intern(cat("__base", n));
+    auto onpath = argpath == su;
+    auto onjoin = joinpath == su;
+
+    auto b = ast.New<Block>(line);
+    auto vd = ast.New<VarDecl>(line, false);
+    vd->inits.push_back(su->base);
+
+    PushScope(SK_PLAIN);
+    auto res = VoidVal();
+    {
+        BlockScope bs(*this, b);
+        auto d0 = ResetLocal(nullptr);
+        d0->name = bname;
+        d0->line = line;
+        d0->isvar = false;
+        d0->depth = CurDepth();
+        d0->ownerspec = frames.back().spec;
+
+        Val bv;
+        {
+            DestScope ds(*this, Dest(d0));
+            bv = CheckV(su->base, nullptr);
+        }
+        su->base->exprtype = bv.type;
+        if (!bv.type || bv.type->kind == TY_VOID)
+            Error(su->base, "..base expression has no value");
+        if (IsOptional(bv.type))
+            Error(su->base, cat("..base cannot be an optional reference (", TypeStr(bv.type), ")"));
+        auto bt = IsPlainRef(bv.type) ? bv.type->ref->sub : bv.type;
+
+        ConstNamesIn(su->type);
+        auto t = Subst(su->type);
+        if (t->kind == TY_STRUCT && t->struc->args.empty() && !t->struc->st->generics.empty() &&
+            bt->kind == TY_STRUCT && bt->struc->st == t->struc->st) {
+            t = bt;
+        }
+        if (t->kind != TY_STRUCT)
+            Error(su, cat("..base is only supported for struct literals, not ", TypeStr(t)));
+        auto st = t->struc->st;
+        auto inst = GetStructInst(t);
+        if (!TypeEq(bt, t))
+            Error(su->base, cat("..base has type ", TypeStr(bt), ", expected ", TypeStr(t)));
+
+        set<string_view> given;
+        for (auto &fi : su->inits) given.insert(fi.name);
+        auto omitted_own = false;
+        if (ownused || t->oq) {
+            for (size_t i = 0; i < st->fields.size(); i++) {
+                if (st->fields[i].ispad || given.count(st->fields[i].name)) continue;
+                if (HoldsOwn(inst->ftypes[i])) { omitted_own = true; break; }
+            }
+        }
+        TypeExpr *dt = nullptr;
+        if (!omitted_own && bv.lvalue && !IsRefOrSlice(bv.type)) {
+            vd->inits[0] = AutoRef(su->base, bv);
+            dt = vd->inits[0]->exprtype;
+            bv.type = dt;
+        } else if (!omitted_own && IsPlainRef(bv.type)) {
+            dt = bv.type;
+        } else {
+            if (IsPlainRef(bv.type)) {
+                bv = DecayRef(bv);
+                RequireCopyable(bv, su->base, t);
+            }
+            if (omitted_own && bv.type && !bv.isnull && HoldsOwn(bv.type))
+                ConsumeOwn(su->base, bv.pointee);
+            dt = t;
+        }
+        if (IsRefOrSlice(dt) && !bv.writable) dt = ast.ConstOf(dt);
+        d0->type = dt;
+        d0->assigned = d0->maybeassigned = true;
+        TrackOwn(d0);
+        if (IsRefOrSlice(dt)) {
+            BindRefProvenance(d0, bv);
+            if (dt->cq) d0->ref.writable = false;
+        } else if (HoldsPlainRef(dt) && !(ClassOf(dt) == SC_ROOT && Is<StructLit>(vd->inits[0]))) {
+            NoteHolderBinding(d0, bv, vd->inits[0]);
+        }
+        vd->names = { bname };
+        vd->defs = { d0 };
+        vars.push_back(d0);
+        for (auto c : d0->components) if (c) vars.push_back(c);
+        GuardOwnArrays(vd, d0);
+        b->stmts.push_back(vd);
+
+        auto sl = ast.New<StructLit>(line, t);
+        for (auto &fi : su->inits) sl->inits.push_back(fi);
+        for (auto &f : st->fields) {
+            if (f.ispad || given.count(f.name)) continue;
+            FieldInit fi;
+            fi.name = f.name;
+            fi.val = ast.New<Dot>(line, ast.New<Ident>(line, bname, su->ns), f.name, su->ns);
+            sl->inits.push_back(fi);
+        }
+        b->tail = sl;
+        res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+    }
+    if (!reachable) Bottom(res);
+    PopScope();
+    CheckBranchRoot(res, CurDepth(), b->tail, "struct update");
+    b->exprtype = res.type ? res.type : ast.voidtype;
+    su->lowered = b;
+    su->exprtype = b->exprtype;
+    return res;
+}
+
 inline Val TypeCheck::CheckBranchBody(Node *&body, TypeExpr *expected, bool wantvalue, bool onpath,
                                       bool onjoin) {
     if (!wantvalue) {
@@ -1549,6 +2035,9 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
     // A reference to an integer reads as its pointee (§3.8); one to an ADT
     // is kept, its tag and payload read where the value lies.
     if (IsPlainRef(sv.type) && IsIntT(LoadType(sv.type->ref->sub))) sv = DecayRef(sv);
+    if (IsPlainRef(sv.type) && sv.type->ref->sub->kind == TY_SLICE &&
+        IsU8(sv.type->ref->sub->sub))
+        sv = DecayRef(sv);
     m->scrutinee->exprtype = sv.type;
     auto st = sv.type;
     TypeExpr *enumtype = nullptr;
@@ -1559,6 +2048,13 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
     } else if (st->kind == TY_ENUM) {
         enumtype = st;
     }
+    auto is_bytes = [&](TypeExpr *t) {
+        if (t->kind == TY_SLICE && IsU8(t->sub)) return true;
+        if (t->kind == TY_ARRAY && IsU8(t->arr->sub)) return true;
+        if (IsPlainRef(t) && t->ref->sub->kind == TY_ARRAY && IsU8(t->ref->sub->arr->sub))
+            return true;
+        return false;
+    };
     // A bound variant retains its concrete ADT identity across modes and
     // cannot become a same-named constant in an integer match.
     for (auto &arm : m->arms) {
@@ -1578,6 +2074,11 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
         RestoreFlow(entry);
         PushScope(SK_PLAIN);
         if (binder) vars.push_back(binder);
+        for (auto cap : arm.captures) vars.push_back(cap);
+        if (arm.guard) {
+            CheckCond(arm.guard);
+            NarrowCond(arm.guard, true);
+        }
         auto av = CheckBranchBody(arm.body, expected, wantvalue, onpath, onjoin);
         auto aflow = SaveFlow();
         if (!reachable) Bottom(av);
@@ -1596,7 +2097,7 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
         }
     };
     for (size_t i = 0; i + 1 < m->arms.size(); i++)
-        if (m->arms[i].pat.kind == P_WILDCARD)
+        if (m->arms[i].pat.kind == P_WILDCARD && !m->arms[i].guard)
             Error(m->arms[i + 1].body, "_ must be the last match arm");
     if (enumtype) {
         auto inst = GetEnumInst(enumtype);
@@ -1605,6 +2106,7 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
         auto haswild = false;
         auto ingen = !frames.empty() && frames.back().sf && frames.back().sf->IsGeneric();
         for (auto &arm : m->arms) {
+            arm.captures.clear();
             if (arm.pat.kind == P_WILDCARD) {
                 auto anygen = false;
                 for (auto &a : m->arms) if (a.generated) anygen = true;
@@ -1612,7 +2114,7 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
                     std::all_of(covered.begin(), covered.end(), [](bool c) { return c; }))
                     Warn(arm.body, cat("unreachable _ arm: earlier arms already cover every variant of ",
                                        en->name));
-                haswild = true;
+                if (!arm.guard) haswild = true;
                 DoArm(arm, nullptr);
                 continue;
             }
@@ -1633,7 +2135,9 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
                                         : cat("variant ", id->name, " is already matched by "
                                               "an earlier arm"));
                 }
-                covered[vi] = true;
+                if (find(arm.variants.begin(), arm.variants.end(), found) != arm.variants.end())
+                    Error(arm.body, cat("variant ", id->name, " is listed twice"));
+                if (!arm.guard) covered[vi] = true;
                 arm.variants.push_back(found);
             }
             // Only a lone variant has a binder (the parser's rule).
@@ -1753,7 +2257,8 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
             return sit == IS_U64 ? (uint64_t)v : (uint64_t)v ^ (1ull << 63);
         };
         auto written = [&](const PatItem &pi) {
-            return pi.hi ? cat(ExprStr(pi.lo), "..", ExprStr(pi.hi)) : ExprStr(pi.lo);
+            return pi.hi ? cat(ExprStr(pi.lo), pi.inclusive ? "..=" : "..", ExprStr(pi.hi))
+                         : ExprStr(pi.lo);
         };
         // Literals, negated ones included (the parser folds those), which
         // unlike named constants cannot be aliases of each other.
@@ -1766,7 +2271,9 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
                 return sit == IS_U64 ? to_string((uint64_t)v) : to_string(v);
             };
             return cat(written(pi), " (", num(r.lo),
-                       pi.hi ? cat("..", num((int64_t)((uint64_t)r.hi + 1))) : "", ")");
+                       pi.hi ? (pi.inclusive ? cat("..=", num(r.hi))
+                                             : cat("..", num((int64_t)((uint64_t)r.hi + 1))))
+                             : "", ")");
         };
         // Exact domain of the scrutinee's integer type in unsigned key coordinates.
         uint64_t dom_lo = 0, dom_hi = UINT64_MAX;
@@ -1788,11 +2295,12 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
         };
         auto ingen = !frames.empty() && frames.back().sf && frames.back().sf->IsGeneric();
         for (auto &arm : m->arms) {
+            arm.captures.clear();
             if (arm.pat.kind == P_WILDCARD) {
                 if (!arm.generated && !ingen && full())
                     Warn(arm.body, cat("unreachable _ arm: earlier arms already cover every value of ",
                                        TypeStr(st)));
-                haswild = true;
+                if (!arm.guard) haswild = true;
                 DoArm(arm, nullptr);
                 continue;
             }
@@ -1813,12 +2321,18 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
                                             "type ", TypeStr(st)));
                 }
                 // The arm keeps the last value it matches: the value past it,
-                // which a range's end names, does not exist at the top of a type.
+                // which a half-open range's end names, does not exist at the top of a type.
                 r.hi = r.lo;
                 if (pi.hi) {
-                    if (sit == IS_U64 ? (uint64_t)end <= (uint64_t)r.lo : end <= r.lo)
-                        Error(arm.body, "empty range in match pattern");
-                    r.hi = (int64_t)((uint64_t)end - 1);
+                    if (pi.inclusive) {
+                        if (sit == IS_U64 ? (uint64_t)end < (uint64_t)r.lo : end < r.lo)
+                            Error(arm.body, "empty range in match pattern");
+                        r.hi = end;
+                    } else {
+                        if (sit == IS_U64 ? (uint64_t)end <= (uint64_t)r.lo : end <= r.lo)
+                            Error(arm.body, "empty range in match pattern");
+                        r.hi = (int64_t)((uint64_t)end - 1);
+                    }
                 }
                 auto klo = key(r.lo), khi = key(r.hi);
                 for (auto &[a, b] : earlier)
@@ -1839,20 +2353,116 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
                 }
                 arm.ranges.push_back(r);
             }
-            for (auto &r : arm.ranges) earlier.push_back({ key(r.lo), key(r.hi) });
-            sort(earlier.begin(), earlier.end());
-            vector<pair<uint64_t, uint64_t>> merged;
-            for (auto &kr : earlier) {
-                if (merged.empty() || (merged.back().second != UINT64_MAX &&
-                                       kr.first > merged.back().second + 1))
-                    merged.push_back(kr);
-                else
-                    merged.back().second = std::max(merged.back().second, kr.second);
+            if (!arm.guard) {
+                for (auto &r : arm.ranges) earlier.push_back({ key(r.lo), key(r.hi) });
+                sort(earlier.begin(), earlier.end());
+                vector<pair<uint64_t, uint64_t>> merged;
+                for (auto &kr : earlier) {
+                    if (merged.empty() || (merged.back().second != UINT64_MAX &&
+                                           kr.first > merged.back().second + 1))
+                        merged.push_back(kr);
+                    else
+                        merged.back().second = std::max(merged.back().second, kr.second);
+                }
+                earlier = std::move(merged);
             }
-            earlier = std::move(merged);
             DoArm(arm, nullptr);
         }
         if (!haswild && !full()) Error(m, "integer match requires a _ arm");
+    } else if (is_bytes(st)) {
+        auto haswild = false;
+        set<string> seen_exact;
+        auto parse_str_pat = [&](const string &raw, Node *at) -> StrPat {
+            StrPat sp;
+            string cur;
+            auto is_id_start = [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+            };
+            auto is_id_cont = [&](char c) {
+                return is_id_start(c) || (c >= '0' && c <= '9');
+            };
+            for (size_t i = 0; i < raw.size(); ) {
+                if (raw[i] == '{' && i + 1 < raw.size() && raw[i + 1] == '{') {
+                    cur.push_back('{');
+                    i += 2;
+                    continue;
+                }
+                if (raw[i] == '}' && i + 1 < raw.size() && raw[i + 1] == '}') {
+                    cur.push_back('}');
+                    i += 2;
+                    continue;
+                }
+                if (raw[i] == '{' && i + 1 < raw.size() && is_id_start(raw[i + 1])) {
+                    size_t j = i + 2;
+                    while (j < raw.size() && is_id_cont(raw[j])) j++;
+                    if (j < raw.size() && raw[j] == '}') {
+                        auto nm = ast.Intern(string(raw.data() + i + 1, j - (i + 1)));
+                        if (nm == "_") Error(at, "capture name in string pattern cannot be _");
+                        if (!sp.capnames.empty() && cur.empty())
+                            Error(at, "adjacent captures in string match pattern need a literal separator");
+                        for (auto prev : sp.capnames)
+                            if (prev == nm)
+                                Error(at, cat("duplicate capture name ", nm, " in string match pattern"));
+                        sp.lits.push_back(std::move(cur));
+                        cur.clear();
+                        sp.capnames.push_back(nm);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                cur.push_back(raw[i++]);
+            }
+            sp.lits.push_back(std::move(cur));
+            return sp;
+        };
+        auto captype = ast.ConstOf(ast.SliceOf(ast.inttypes[IS_U8], m->line));
+        for (auto &arm : m->arms) {
+            arm.strpats.clear();
+            arm.captures.clear();
+            if (arm.pat.kind == P_WILDCARD) {
+                if (!arm.guard) haswild = true;
+                DoArm(arm, nullptr);
+                continue;
+            }
+            if (!arm.pat.binder.empty())
+                Error(arm.pat.items[0].lo, "string match patterns bind captures via {name} inside the string");
+            set<string> arm_exact;
+            for (auto &pi : arm.pat.items) {
+                auto sl = Is<StrLit>(pi.lo);
+                if (!sl || pi.hi)
+                    Error(pi.lo, "string literal expected in string match pattern");
+                auto sp = parse_str_pat(sl->val, pi.lo);
+                if (!sp.capnames.empty() && arm.pat.items.size() > 1)
+                    Error(pi.lo, "a list of string patterns cannot bind {captures}: give the capture pattern an arm of its own");
+                if (sp.capnames.empty()) {
+                    if (seen_exact.count(sp.lits[0]))
+                        Error(pi.lo, cat("string pattern \"", sp.lits[0], "\" is already matched by an earlier arm"));
+                    if (!arm_exact.insert(sp.lits[0]).second)
+                        Error(pi.lo, cat("string pattern \"", sp.lits[0], "\" is listed twice"));
+                }
+                arm.strpats.push_back(std::move(sp));
+            }
+            if (!arm.guard) {
+                for (auto &sp : arm.strpats)
+                    if (sp.capnames.empty()) seen_exact.insert(sp.lits[0]);
+            }
+            if (arm.strpats.size() == 1 && !arm.strpats[0].capnames.empty()) {
+                for (auto nm : arm.strpats[0].capnames) {
+                    auto cap = ResetLocal(nullptr);
+                    cap->name = nm;
+                    cap->line = m->line;
+                    cap->depth = CurDepth() + 1;
+                    cap->ownerspec = frames.back().spec;
+                    cap->assigned = cap->maybeassigned = true;
+                    cap->type = captype;
+                    BindProv(cap, sv);
+                    cap->ref.writable = false;
+                    arm.captures.push_back(cap);
+                }
+            }
+            DoArm(arm, nullptr);
+        }
+        if (!haswild) Error(m, "string match requires a _ arm");
     } else {
         Error(m, cat("cannot match on a value of type ", TypeStr(st)));
     }
@@ -2675,6 +3285,7 @@ inline void TypeCheck::CheckStmtExpr(Node *n) {
     FlagScope rs(inreturn, false);
     NodeScope ns(*this, n);
     if (auto x = Is<IfExpr>(n)) { CheckIf(x, nullptr, false); n->exprtype = ast.voidtype; return; }
+    if (auto x = Is<TryExpr>(n)) { CheckTryExpr(x, nullptr, false); n->exprtype = ast.voidtype; return; }
     if (auto x = Is<Block>(n)) {
         CheckBlockVal(x, nullptr, false);
         n->exprtype = ast.voidtype;

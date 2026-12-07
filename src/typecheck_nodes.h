@@ -660,6 +660,16 @@ inline Val IfExpr::Check(TypeCheck &tc, TypeExpr *expected) {
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckIf(this, e, true); }));
 }
 
+inline Val TryExpr::Check(TypeCheck &tc, TypeExpr *expected) {
+    return tc.VoidIfBottom(
+        tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckTryExpr(this, e, true); }));
+}
+
+inline Val StructUpdate::Check(TypeCheck &tc, TypeExpr *expected) {
+    return tc.VoidIfBottom(
+        tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckStructUpdate(this, e, true); }));
+}
+
 inline Val MatchExpr::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckMatch(this, e, true); }));

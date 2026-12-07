@@ -286,7 +286,10 @@ struct ParCheck {
                 if (!n) return;
                 if (auto vd = Is<VarDecl>(n)) for (auto d : vd->defs) declared.insert(d);
                 if (auto f = Is<ForLoop>(n)) { declared.insert(f->vdef); if (f->idxdef) declared.insert(f->idxdef); }
-                if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) if (arm.binder) declared.insert(arm.binder);
+                if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) {
+                    if (arm.binder) declared.insert(arm.binder);
+                    for (auto c : arm.captures) declared.insert(c);
+                }
                 if (auto c = Is<Call>(n)) for (auto p : c->fvparams) declared.insert(p);
                 RunChildren(n, decl);
             };

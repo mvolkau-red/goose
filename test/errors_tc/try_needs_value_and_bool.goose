@@ -1,5 +1,5 @@
-// error: 2 names need that many values, and the call gives 1
-// `e?` takes a call with a value and a bool: a bool alone is written with guard.
+// error: `?` expects a `(T, bool)` call, an optional `T?`, or an `Ok`/`Err` or `Some`/`None` enum, got bool
+// `e?` takes `(T, bool)`, an optional `T?`, or a Result/Option enum: a bool alone is written with guard.
 fn ok(n: i64) -> bool { n > 0 }
 fn f(n: i64) -> bool {
     let h = ok(n)?;

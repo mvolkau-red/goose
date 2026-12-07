@@ -93,8 +93,8 @@ inline bool OperandEnd(const Item &t) {
 // The spaces between two tokens on one line: 0 or 1. The first rule that
 // applies decides.
 inline int Space(const Item &a, const Item &b) {
-    auto rangea = a.tok == T_DOTDOT && !(a.roles & (R_TYPE_POSTFIX | R_GLUE));
-    auto rangeb = b.tok == T_DOTDOT && !(b.roles & (R_TYPE_POSTFIX | R_GLUE));
+    auto rangea = (a.tok == T_DOTDOT || a.tok == T_DOTDOTEQ) && !(a.roles & (R_TYPE_POSTFIX | R_GLUE));
+    auto rangeb = (b.tok == T_DOTDOT || b.tok == T_DOTDOTEQ) && !(b.roles & (R_TYPE_POSTFIX | R_GLUE));
     switch (b.tok) {
         case T_COMMA: case T_SEMI: case T_RPAREN: case T_RBRACKET:
         case T_INC: case T_DEC: case T_QUESTION:

@@ -3516,7 +3516,10 @@ struct BCE {
             if (fl->idxdef) out.insert(fl->idxdef);
         }
         if (auto m = Is<MatchExpr>(n))
-            for (auto &arm : m->arms) if (arm.binder) out.insert(arm.binder);
+            for (auto &arm : m->arms) {
+                if (arm.binder) out.insert(arm.binder);
+                for (auto c : arm.captures) if (c) out.insert(c);
+            }
         if (auto c = Is<Call>(n)) for (auto p : c->fvparams) if (p) out.insert(p);
         RunChildren(n, [&](Node *ch) { DeclaredIn(ch, out); });
     }
@@ -4130,6 +4133,7 @@ inline void MatchExpr::BceMark(BCE &b) {
         if (arm.pat.byref) b.MarkAddr(scrutinee);
         b.NoteVar(arm.binder);
         b.NoteOwn(arm.binder);
+        for (auto c : arm.captures) { b.NoteVar(c); b.NoteOwn(c); }
     }
     Node::BceMark(b);
 }
@@ -4616,11 +4620,21 @@ inline bool IfExpr::BceWalk(BCE &b) {
     return true;
 }
 
+inline bool TryExpr::BceWalk(BCE &b) {
+    return lowered ? b.Walk(lowered) : true;
+}
+
+inline bool StructUpdate::BceWalk(BCE &b) {
+    return lowered ? b.Walk(lowered) : true;
+}
+
 inline bool MatchExpr::BceWalk(BCE &b) {
     b.Walk(scrutinee);
     if (b.mode == BCE::M_KILLS) {
         for (auto &arm : arms) {
             if (arm.binder) b.BumpVar(arm.binder, false);   // Re-bound per execution.
+            for (auto c : arm.captures) if (c) b.BumpVar(c, false);
+            if (arm.guard) b.Walk(arm.guard);
             b.Walk(arm.body);
         }
         return true;
@@ -4644,6 +4658,7 @@ inline bool MatchExpr::BceWalk(BCE &b) {
             b.AddFactB(BCE::Zero(), st.b, BCE::SatSub(st.off, lo));
             b.AddFactB(st.b, BCE::Zero(), BCE::SatSub(hi, st.off));
         }
+        if (arm.guard) b.Walk(arm.guard);
         if (b.Walk(arm.body)) {
             if (!anyfell) acc = std::move(b.flow);
             else acc = b.Meet(acc, b.flow);

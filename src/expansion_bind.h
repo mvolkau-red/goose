@@ -71,7 +71,7 @@ struct ExpansionBinder {
             if (a.expansion) { Walk(a.expansion); continue; }
             for (auto &p : a.pat.items) { Walk(p.lo); Walk(p.hi); }
             Scope scope(*this);
-            Hide(a.pat.binder); Walk(a.body);
+            Hide(a.pat.binder); Walk(a.guard); Walk(a.body);
         }
     }
     void Function(SFunction *sf) {
@@ -175,6 +175,7 @@ struct ExpansionBinder {
             if (b.accessor) n->expansionbinding = b.id;
         }
         if (auto sl = Is<StructLit>(n)) { Type(sl->type); Inits(sl->inits); return; }
+        if (auto su = Is<StructUpdate>(n)) { Type(su->type); Inits(su->inits); Walk(su->base); return; }
         if (auto vd = Is<VarDecl>(n)) Type(vd->type);
         if (auto c = Is<Call>(n)) for (auto t : c->tyargs) Type(t);
         if (auto c = Is<AsCast>(n)) Type(c->type);
