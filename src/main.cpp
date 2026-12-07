@@ -774,6 +774,10 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --specs               Print the specializations of each function.
   --audit               List the extern and trusted functions the program
                         reaches, by file.
+  --audit-policy file   Enforce allow/deny policy rules for extern and trusted
+                        functions (stdlib, package, *, or path substrings).
+  --expects             Run top-level `expect <expr>;` and `@expect pure fn`
+                        checks in a batched, content-cached JIT pass.
 )";
 
 constexpr const char *DEBUGOPTION =
@@ -797,6 +801,8 @@ Commands:
              file.goose does too.
   build      Build an executable or shared library with a C compiler.
   check      Parse and typecheck a program, and run nothing.
+  sim        Run a deterministic simulation (`stdlib/sim.goose`) and optional
+             TLA+ trace verification.
   fetch      Fetch the packages a program declares.
   format     Rewrite Goose files in the standard layout.
   toolchain  Report the C compiler, cmake and git found, and GOOSE_HOME.
@@ -829,6 +835,21 @@ goose help c covers writing the C yourself (goose -o out.c), and goose help
 internals the options for looking into the compiler and testing it. goose
 help --man prints all of the help as a man page.
 )";
+    if (topic == "sim") return cat(
+R"(usage: goose sim file.goose [options] [-- program args...]
+
+Runs a deterministic simulation using `stdlib/sim.goose`: executes top-level
+`expect` checks, sets GOOSE_SIM_SEED / GOOSE_SIM_STEPS / GOOSE_SIM_TRACE,
+runs the program, and optionally verifies the recorded JSONL trace against a
+TLA+ specification.
+
+Options:
+  --seed N              Seed for the deterministic PRNG (default 1).
+  --steps N             Maximum simulation steps (default 1000).
+  --trace file.jsonl    Write JSONL state trace snapshots to file.
+  --verify-tla Spec.tla Verify the recorded JSONL trace against Spec.tla via
+                        tools/tla/tlc.goose.
+)", DEBUGOPTION, COMPILEOPTIONS);
     if (topic == "run") return cat(
 R"(usage: goose run file.goose [options] [-- program args...]
        goose file.goose [options] [-- program args...]
@@ -1174,7 +1195,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #include "comptime.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "check", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "check", "sim", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // The edit distance between two words, for the command a mistyped one meant.
@@ -1491,12 +1512,15 @@ int Main(int argc, char **argv) {
     // Deep nesting recurses as compiling does: on the compiler thread's stack too.
     if (verb == "format")
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
-    string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime;
+    string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime, auditpolicy;
+    string simtrace, simtla;
+    uint64_t simseed = 1;
+    int64_t simsteps = 1000;
     double comptimelimit = 60;
     int64_t comptimesteps = 0;
     auto comptimestrict = false;
     auto comptimepure = false;
-    auto scriptcache = false, noscriptcache = false;
+    auto scriptcache = false, noscriptcache = false, runexpects = false;
     auto contractsprop = false;
     PropOptions propopts;
     auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false, audit = false;
@@ -1561,6 +1585,11 @@ int Main(int argc, char **argv) {
         else if (arg == "--filter" && i + 1 < argc) propopts.filters.push_back(argv[++i]);
         else if (arg == "--specs") specs = true;
         else if (arg == "--audit") audit = true;
+        else if (arg == "--audit-policy" && i + 1 < argc) auditpolicy = argv[++i];
+        else if (arg == "--expects") runexpects = true;
+        else if (arg == "--steps" && i + 1 < argc) simsteps = strtoll(argv[++i], nullptr, 10);
+        else if (arg == "--trace" && i + 1 < argc) simtrace = argv[++i];
+        else if (arg == "--verify-tla" && i + 1 < argc) simtla = argv[++i];
         else if (arg == "--stacks") stacks = true;
         else if (arg == "--stack-reserve" && i + 1 < argc) {
             uint64_t size;
@@ -1703,13 +1732,22 @@ int Main(int argc, char **argv) {
     // library, and the C goes to the program's build directory (build.h).
     BuildOptions buildopts;
     string builddir;
-    if (verb == "run") {
+    if (verb == "run" || verb == "sim") {
         if (!outname.empty()) {
-            fprintf(stderr, "goose run takes no -o: it compiles and runs the program in this "
-                            "process\n");
+            fprintf(stderr, "goose %s takes no -o: it compiles and runs the program in this "
+                            "process\n", verb.c_str());
             return 1;
         }
         forcejit = true;
+        if (verb == "sim") {
+            runexpects = true;
+            if (propopts.seed) simseed = propopts.seed;
+            if (simtrace.empty() && !simtla.empty())
+                simtrace = cat(GooseHome(), "/sim_trace.jsonl");
+            SetEnvVar("GOOSE_SIM_SEED", cat(simseed));
+            SetEnvVar("GOOSE_SIM_STEPS", cat(simsteps));
+            if (!simtrace.empty()) SetEnvVar("GOOSE_SIM_TRACE", simtrace);
+        }
     } else if (verb == "check") {
         nocgen = true;
     } else if (verb == "fetch") {
@@ -1889,10 +1927,19 @@ int Main(int argc, char **argv) {
         if (!ast.errors.empty()) return 1;
         RunConstChecks(ast, stdlibdirs, exe, comptimelimit, comptimesteps);
         if (!ast.errors.empty()) return 1;
+        if (runexpects) {
+            auto nexp = RunExpects(ast, stdlibdirs, exe, comptimelimit, comptimesteps);
+            if (!ast.errors.empty()) return 1;
+            if (stats && nexp) fprintf(msgs, "expects: %d passed\n", nexp);
+        }
         // The clauses are read as written, before the optimizer rewrites the bodies (z3prove.h).
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, purity, contractsreport, msgs);
         if (audit) RunAuditReport(ast, msgs);
+        if (!auditpolicy.empty()) {
+            RunAuditPolicy(ast, auditpolicy);
+            if (!ast.errors.empty()) return 1;
+        }
         string dumpspecs;
         auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr);
         if (specs) fputs(dumpspecs.c_str(), stdout);
@@ -2244,7 +2291,21 @@ int Main(int argc, char **argv) {
             // The program shares this process, so its exit code becomes ours
             // and whatever it wrote is already on the same streams.
             fflush(msgs);
-            return RunJit(jit, filename, progargs);
+            auto rc = RunJit(jit, filename, progargs);
+            if (rc == 0 && verb == "sim" && !simtla.empty()) {
+                string tlc;
+                for (auto &cand : { cat(DirOf(exe), "tools/tla/tlc.goose"),
+                                    cat(DirOf(exe), "../tools/tla/tlc.goose"),
+                                    string("tools/tla/tlc.goose") }) {
+                    if (FileExists(cand)) { tlc = cand; break; }
+                }
+                if (tlc.empty()) {
+                    fprintf(stderr, "error: tools/tla/tlc.goose not found for --verify-tla\n");
+                    return 1;
+                }
+                return RunPassthrough({ exe, "run", "--cache", tlc, "--", "--trace", simtrace, simtla });
+            }
+            return rc;
         };
         auto code = 0;
         try {

@@ -41,6 +41,7 @@ struct ComptimeRun {
     string out, failure;
     vector<string> reads;        // Absolute paths of the files the program opened.
     set<string> declared;        // Those its #import_files name.
+    vector<string> allowed_dirs; // Normalized absolute prefixes from #import_dir.
     bool strict = false;         // Refuse (os.read_file fails) a read of any other, and say which.
     vector<string> refused;
     string decls;                // comptime.decls's table, made when first asked for.
@@ -197,7 +198,18 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     // content is in the key below and the file is declared where the program reads it too.
     string declared;
     set<string> declaredpaths;
+    vector<string> alloweddirs;
     vector<pair<string, string>> filehashes;
+    for (auto &dpath : rq.dirs) {
+        auto resolved = absolute(EmbeddedShaderPath(vpath, dpath));
+        if (!resolved.empty() && resolved.back() != '/') resolved += '/';
+        alloweddirs.push_back(std::move(resolved));
+    }
+    auto in_allowed_dir = [&](const string &p) -> bool {
+        for (auto &d : alloweddirs)
+            if (p.size() >= d.size() && p.compare(0, d.size(), d) == 0) return true;
+        return false;
+    };
     for (auto &[fname, fpath] : rq.files) {
         auto resolved = EmbeddedShaderPath(vpath, fpath);
         string bytes;
@@ -320,6 +332,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         run.outer = env.outer;
         run.limit = env.limit;
         run.declared = declaredpaths;
+        run.allowed_dirs = alloweddirs;
         run.strict = env.strict;
         run.start = clock();
         ComptimeRun::current = &run;
@@ -332,6 +345,8 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             auto &r = *ComptimeRun::current;
             r.reads.push_back(path);
             if (!r.strict || r.declared.count(path)) return 1;
+            for (auto &d : r.allowed_dirs)
+                if (path.size() >= d.size() && path.compare(0, d.size(), d) == 0) return 1;
             r.refused.push_back(path);
             return 0;
         };
@@ -431,7 +446,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     // a warning, since a result that depends on files nothing declares is not covered by
     // the declarations.
     for (auto &path : reads) {
-        if (declaredpaths.count(path)) continue;
+        if (declaredpaths.count(path) || in_allowed_dir(path)) continue;
         auto what = cat("the #run reads ", path, ", which no #import_file declares");
         if (env.strict) throw CompileError { cat(what, " (--comptime-strict)") };
         if (!env.cacheonly) env.outer->Warn(LocOf(rq.line), cat(what, "; --comptime-strict makes it an error"));
@@ -725,4 +740,131 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
     } else {
         WriteFileAtomic(entry, "ok\n");
     }
+}
+
+// Runs all top-level `expect <expr>;` and `@expect pure fn` checks in one batched,
+// content-cached TinyCC JIT pass.
+inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
+                      double limit, int64_t steps) {
+    vector<SFunction *> expects;
+    for (auto sf : ast.functions) {
+        if (!HasNote(sf->notes, "expect")) continue;
+        if (!sf->ispure || !sf->params.empty()) {
+            Diagnostic d;
+            d.where = { sf->line.fileidx, sf->line.line, sf->line.col, sf->line.line, sf->line.col };
+            d.message = "@expect requires a 0-argument pure fn";
+            if (sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.sources.size())
+                d.text = RenderDiagnostic(d, ast.sources[sf->line.fileidx].first, *ast.sources[sf->line.fileidx].second);
+            ast.Report(d);
+            continue;
+        }
+        expects.push_back(sf);
+    }
+    if (expects.empty() || !ast.errors.empty()) return 0;
+
+    string vtext = "extern fn __gs_cc_fail(msg: const u8[:], file: const u8[:], line: i64) = \"gs_ct_fail\";\n";
+    for (auto d : ast.topdecls) {
+        if (auto fd = Is<FnDecl>(d)) {
+            if (fd->sf->isextern || !fd->sf->ispure || fd->sf->qname == "main") continue;
+            auto saved = std::move(fd->sf->notes);
+            d->Dump(vtext, 0);
+            fd->sf->notes = std::move(saved);
+            vtext += "\n";
+        } else if (Is<StructDecl>(d) || Is<EnumDecl>(d) || Is<AliasDecl>(d)) {
+            d->Dump(vtext, 0);
+            vtext += "\n";
+        } else if (auto vd = Is<VarDecl>(d); vd && vd->isconst) {
+            d->Dump(vtext, 0);
+            vtext += ";\n";
+        }
+    }
+    vtext += "fn main() {\n";
+    for (auto sf : expects) {
+        string fesc;
+        auto fname = (sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.sources.size())
+                         ? ast.sources[sf->line.fileidx].first : string("<input>");
+        EscapeString(fesc, fname, '"');
+        if (sf->rets.size() == 1 && sf->rets[0]->kind == TY_BOOL)
+            Append(vtext, "    if !(", sf->qname, "()) { ::__gs_cc_fail(\"expect failed\", ", fesc, ", ", sf->line.line, "); }\n");
+        else
+            Append(vtext, "    ", sf->qname, "();\n");
+    }
+    vtext += "}\n";
+
+    auto h = ComptimeHash(14695981039346656037ull, cat("expects1\n", CompilerVersion(),
+                                                       RuntimeVersion(), steps, "\n", vtext));
+    char key[17];
+    snprintf(key, sizeof key, "%016llx", (unsigned long long)h);
+    auto entry = cat(GooseHome(), "/expects/", key, ".ok");
+    if (FileExists(entry)) return (int)expects.size();
+
+    Ast sub;
+    sub.cttick = true;
+    sub.ctsteps = steps;
+    sub.sink = ast.sink;
+    string vpath = "<expects>";
+    ParseProgram(sub, vpath, stdlibdirs, DirOf(exe),
+                 [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
+    if (sub.errors.empty()) ResolveTypeNames(sub);
+    if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+    if (!sub.errors.empty()) {
+        Diagnostic d;
+        d.message = d.text = "error: expect test harness failed to compile";
+        ast.Report(d);
+        return 0;
+    }
+    RunOptimizer(sub, 0);
+    string_view runtime_ext_text;
+    for (auto &rf : RuntimeFiles())
+        if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
+    auto stackcfg = StackConfigOf({});
+    CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
+    auto program = AssembleC(cg, vpath, {}, true, true);
+    auto jit = CompileJit(program, JitLibPath(DirOf(exe)), {}, false);
+    ComptimeRun run;
+    run.outer = &ast;
+    run.limit = limit;
+    run.start = clock();
+    ComptimeRun::current = &run;
+    GooseJitHooks hooks = {};
+    hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
+        auto &r = *ComptimeRun::current;
+        r.failedat = true;
+        r.failmsg.assign((const char *)msg, (size_t)n);
+        r.failfile.assign((const char *)file, (size_t)fn);
+        r.failline = line;
+    };
+    hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
+        auto &f = ComptimeRun::current->failure;
+        f.assign((const char *)msg, (size_t)n);
+        if (file) Append(f, " (", file, ":", line, ")");
+    };
+    if (steps > 0) hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
+    else if (limit > 0) hooks.expired = []() {
+        auto &r = *ComptimeRun::current;
+        r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
+        return (int)r.expired;
+    };
+    goose_jit_hooks(&hooks);
+    int code = 0;
+    try { code = RunJit(jit, vpath, {}); } catch (...) {
+        goose_jit_hooks(nullptr); ComptimeRun::current = nullptr; throw;
+    }
+    goose_jit_hooks(nullptr);
+    ComptimeRun::current = nullptr;
+    if (run.failedat) {
+        Diagnostic d;
+        d.message = run.failmsg;
+        d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
+        ast.Report(d);
+    } else if (run.expired || code != 0) {
+        Diagnostic d;
+        d.message = d.text = run.failure.empty()
+            ? cat("error: expect aborted with exit code ", code)
+            : cat("error: expect failed: ", run.failure);
+        ast.Report(d);
+    } else {
+        WriteFileAtomic(entry, "ok\n");
+    }
+    return (int)expects.size();
 }

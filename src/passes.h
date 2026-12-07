@@ -96,6 +96,7 @@ void TypeCheckProgram(Ast &ast, bool library = false, bool nomain = false);
 // Optimizer & static checks (tu_optimize.cpp)
 void RunParCheck(Ast &ast);
 void RunAuditReport(Ast &ast, FILE *msgs);
+void RunAuditPolicy(Ast &ast, const string &policy_path);
 OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr);
 
 // Bounds-check elimination (tu_bce.cpp)

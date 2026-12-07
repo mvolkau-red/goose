@@ -1,0 +1,1603 @@
+// The front end: lexer, parser, INSTANCE and name resolution, constant marking, the
+// config and the module loader. Shared by the interpreter and the compiler.
+
+import std;
+import os;
+import vals;
+import state;
+import interp;
+
+// ---------------------------------------------------------------- lexer
+var src: u8[>..] = [];
+
+struct Tok { k: i64, line: i64, col: i64, a: i64, b: i64 }
+var toks: Tok[>..] = [];
+
+let T_EOF = 0;
+let T_ID = 1;
+let T_STR = 2;
+let T_NUM = 3;
+let T_END = 4;       // ==== closes a module
+let T_AND = 10;
+let T_OR = 11;
+let T_NOT = 12;
+let T_IN = 13;
+let T_NOTIN = 14;
+let T_CUP = 15;
+let T_CAP = 16;
+let T_SETMINUS = 17;
+let T_SUBEQ = 18;
+let T_MAPSTO = 19;
+let T_ARROW = 20;
+let T_IMPLIES = 21;
+let T_NEQ = 22;
+let T_EQ = 23;
+let T_DEFEQ = 24;
+let T_EXISTS = 25;
+let T_FORALL = 26;
+let T_BOX = 27;
+let T_DIAMOND = 28;
+let T_CIRC = 29;
+let T_LT = 30;
+let T_GT = 31;
+let T_LE = 32;
+let T_GE = 33;
+let T_PLUS = 34;
+let T_MINUS = 35;
+let T_STAR = 36;
+let T_DOTDOT = 37;
+let T_DOT = 38;
+let T_COMMA = 39;
+let T_COLON = 40;
+let T_LP = 41;
+let T_RP = 42;
+let T_LB = 43;
+let T_RB = 44;
+let T_LC = 45;
+let T_RC = 46;
+let T_LA = 47;
+let T_RA = 48;
+let T_PRIME = 49;
+let T_BANG = 50;
+let T_AT = 51;
+let T_SUB = 52;
+let T_EQUIV = 53;
+let T_LARROW = 54;
+let T_PERCENT = 55;
+let T_LEADSTO = 57;   // ~>
+let T_TIMES = 56;   // × or \X: the Cartesian product
+let T_COLONGT = 58; // :>
+let T_ATAT = 59;    // @@
+
+fn is_id_char(c: u8) -> bool { ascii::is_alpha(c) || ascii::is_digit(c) || c == '_' }
+
+// Unicode operators (UTF-8) and their token kinds.
+fn uni_kind(i: i64) -> i64, i64 {
+    let s = src[i..];
+    if starts_with(s, "∧") { return T_AND, 3; }
+    if starts_with(s, "∨") { return T_OR, 3; }
+    if starts_with(s, "¬") { return T_NOT, 2; }
+    if starts_with(s, "∈") { return T_IN, 3; }
+    if starts_with(s, "∉") { return T_NOTIN, 3; }
+    if starts_with(s, "∪") { return T_CUP, 3; }
+    if starts_with(s, "∩") { return T_CAP, 3; }
+    if starts_with(s, "⊆") { return T_SUBEQ, 3; }
+    if starts_with(s, "↦") { return T_MAPSTO, 3; }
+    if starts_with(s, "→") { return T_ARROW, 3; }
+    if starts_with(s, "⇒") { return T_IMPLIES, 3; }
+    if starts_with(s, "⇔") { return T_EQUIV, 3; }
+    if starts_with(s, "≡") { return T_EQUIV, 3; }
+    if starts_with(s, "≠") { return T_NEQ, 3; }
+    if starts_with(s, "∃") { return T_EXISTS, 3; }
+    if starts_with(s, "∀") { return T_FORALL, 3; }
+    if starts_with(s, "□") { return T_BOX, 3; }
+    if starts_with(s, "◇") { return T_DIAMOND, 3; }
+    if starts_with(s, "∘") { return T_CIRC, 3; }
+    if starts_with(s, "≤") { return T_LE, 3; }
+    if starts_with(s, "≥") { return T_GE, 3; }
+    if starts_with(s, "≜") { return T_DEFEQ, 3; }
+    if starts_with(s, "×") { return T_TIMES, 2; }
+    if starts_with(s, "⟨") { return T_LA, 3; }
+    if starts_with(s, "⟩") { return T_RA, 3; }
+    return -1, 0;
+}
+
+// ASCII operators, longest first.
+fn ascii_kind(i: i64) -> i64, i64 {
+    let s = src[i..];
+    if starts_with(s, "/\\") { return T_AND, 2; }
+    if starts_with(s, "\\/") { return T_OR, 2; }
+    if starts_with(s, "|->") { return T_MAPSTO, 3; }
+    if starts_with(s, "->") { return T_ARROW, 2; }
+    if starts_with(s, "=>") { return T_IMPLIES, 2; }
+    if starts_with(s, "<=>") { return T_EQUIV, 3; }
+    if starts_with(s, "~>") { return T_LEADSTO, 2; }
+    if starts_with(s, "[]") { return T_BOX, 2; }
+    if starts_with(s, "<-") { return T_LARROW, 2; }
+    if starts_with(s, "==") { return T_DEFEQ, 2; }
+    if starts_with(s, "/=") { return T_NEQ, 2; }
+    if starts_with(s, "<=") { return T_LE, 2; }
+    if starts_with(s, "=<") { return T_LE, 2; }
+    if starts_with(s, ">=") { return T_GE, 2; }
+    if starts_with(s, "<<") { return T_LA, 2; }
+    if starts_with(s, ">>") { return T_RA, 2; }
+    if starts_with(s, "<>") { return T_DIAMOND, 2; }
+    if starts_with(s, "..") { return T_DOTDOT, 2; }
+    if starts_with(s, ":>") { return T_COLONGT, 2; }
+    if starts_with(s, "@@") { return T_ATAT, 2; }
+    let c = src[i];
+    let k = match c {
+        '~' => T_NOT, '#' => T_NEQ, '=' => T_EQ, '<' => T_LT, '>' => T_GT,
+        '+' => T_PLUS, '-' => T_MINUS, '*' => T_STAR, '%' => T_PERCENT, '.' => T_DOT, ',' => T_COMMA,
+        ':' => T_COLON, '(' => T_LP, ')' => T_RP, '[' => T_LB, ']' => T_RB,
+        '{' => T_LC, '}' => T_RC, '\'' => T_PRIME, '!' => T_BANG, '@' => T_AT,
+        _ => -1,
+    };
+    return k, 1;
+}
+
+// Lexes src[from..] (one file) and appends its tokens.
+fn lex(from: i64) {
+    var i = from;
+    var line: i64 = ((file_ends.len - 1) << 20) + 1;
+    var bol = from;           // byte offset of the line start
+    fn col_of(at: i64) -> i64 {
+        var c: i64 = 0;
+        for j in bol..at { if (src[j] & 192) != 128 { c += 1; } }
+        return c;
+    }
+    while i < src.len {
+        let c = src[i];
+        if c == '\n' { i += 1; line += 1; bol = i; continue; }
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue; }
+        if starts_with(src[i..], "\\*") {
+            while i < src.len && src[i] != '\n' { i += 1; }
+            continue;
+        }
+        if starts_with(src[i..], "(*") {
+            var depth = 0;
+            while i < src.len {
+                if starts_with(src[i..], "(*") { depth += 1; i += 2; continue; }
+                if starts_with(src[i..], "*)") { depth -= 1; i += 2; if depth == 0 { break; } continue; }
+                if src[i] == '\n' { line += 1; bol = i + 1; }
+                i += 1;
+            }
+            continue;
+        }
+        if starts_with(src[i..], "----") {
+            while i < src.len && src[i] == '-' { i += 1; }
+            continue;
+        }
+        if starts_with(src[i..], "====") {
+            toks.push(Tok { k: T_END, line: line, col: 0, a: i, b: i });
+            return;
+        }
+        let col = col_of(i);
+        if c == '"' {
+            let start = i + 1;
+            i += 1;
+            while i < src.len && src[i] != '"' { if src[i] == '\\' { i += 1; } i += 1; }
+            toks.push(Tok { k: T_STR, line: line, col: col, a: start, b: i });
+            i += 1;
+            continue;
+        }
+        if ascii::is_digit(c) {
+            var v: i64 = 0;
+            while i < src.len && ascii::is_digit(src[i]) { v = v * 10 + (src[i] - '0'); i += 1; }
+            toks.push(Tok { k: T_NUM, line: line, col: col, a: v, b: 0 });
+            continue;
+        }
+        if c == '_' && toks.len > 0 && toks[toks.len - 1].k == T_RB {
+            toks.push(Tok { k: T_SUB, line: line, col: col, a: i, b: i + 1 });
+            i += 1;
+            continue;
+        }
+        if ascii::is_alpha(c) || c == '_' {
+            let start = i;
+            while i < src.len && is_id_char(src[i]) { i += 1; }
+            toks.push(Tok { k: T_ID, line: line, col: col, a: start, b: i });
+            continue;
+        }
+        if starts_with(src[i..], "\\/") {
+            toks.push(Tok { k: T_OR, line: line, col: col, a: i, b: i + 2 });
+            i += 2;
+            continue;
+        }
+        if c == '\\' {
+            // \in \notin \cup \union \cap \subseteq \E \A \o \circ, or set minus
+            var j = i + 1;
+            while j < src.len && ascii::is_alpha(src[j]) { j += 1; }
+            let w = src[i + 1..j];
+            let k = if w == "in" { T_IN } else if w == "notin" { T_NOTIN }
+                else if w == "cup" || w == "union" { T_CUP } else if w == "cap" || w == "intersect" { T_CAP }
+                else if w == "subseteq" { T_SUBEQ } else if w == "E" { T_EXISTS } else if w == "A" { T_FORALL }
+                else if w == "X" || w == "times" { T_TIMES }
+                else if w == "o" || w == "circ" { T_CIRC } else { -1 };
+            if k >= 0 { toks.push(Tok { k: k, line: line, col: col, a: i, b: j }); i = j; continue; }
+            toks.push(Tok { k: T_SETMINUS, line: line, col: col, a: i, b: i + 1 });
+            i += 1;
+            continue;
+        }
+        if c >= 128 {
+            let k, n = uni_kind(i);
+            if k < 0 { fail(line, "unknown character"); }
+            toks.push(Tok { k: k, line: line, col: col, a: i, b: i + n });
+            i += n;
+            continue;
+        }
+        let k, n = ascii_kind(i);
+        if k < 0 { fail(line, str("unknown character '", src[i..i + 1], "'")); }
+        toks.push(Tok { k: k, line: line, col: col, a: i, b: i + n });
+        i += n;
+    }
+    toks.push(Tok { k: T_END, line: line, col: 0, a: i, b: i });
+}
+
+// ---------------------------------------------------------------- names
+// Identifier text is interned to a small integer, the name id.
+struct Name { a: i64, b: i64 }
+var names: Name[>..] = [];
+
+fn name_of(s: const u8[:]) -> i64 {
+    for nm, i in names { if src[nm.a..nm.b] == s { return i; } }
+    return -1;
+}
+fn name_id(a: i64, b: i64) -> i64 {
+    let s = src[a..b];
+    for nm, i in names { if src[nm.a..nm.b] == s { return i; } }
+    names.push(Name { a: a, b: b });
+    return names.len - 1;
+}
+fn name_text(id: i64) -> const u8[:] { src[names[id].a..names[id].b] }
+
+// ---------------------------------------------------------------- AST
+let N_NUM = 1;        // a = value id (interned at parse time)
+let N_CONSTV = 2;     // a = value id
+let N_NAME = 3;       // a = name id (unresolved)
+let N_BOUND = 4;      // a = name id, b = hops up the environment chain
+let N_VAR = 5;        // a = state variable slot
+let N_DEF = 6;        // a = definition, no parameters
+let N_APPLY = 7;      // a = name id, then definition; kids = arguments
+let N_BUILTIN = 8;    // a = builtin id; kids = arguments
+let N_PRIME = 9;      // a
+let N_AND = 10;       // kids
+let N_OR = 11;        // kids
+let N_NOT = 12;
+let N_IMPLIES = 13;   // N_IMPLIES..N_CIRC: binary, a op b
+let N_EQ = 14;
+let N_NEQ = 15;
+let N_IN = 16;
+let N_NOTIN = 17;
+let N_SUBEQ = 18;
+let N_LT = 19;
+let N_GT = 20;
+let N_LE = 21;
+let N_GE = 22;
+let N_CUP = 23;
+let N_CAP = 24;
+let N_SETMINUS = 25;
+let N_PLUS = 26;
+let N_MINUS = 27;
+let N_STAR = 28;
+let N_DOTDOT = 29;
+let N_CIRC = 30;
+let N_IF = 31;        // a, b, c
+let N_SETENUM = 32;   // kids
+let N_SETMAP = 33;    // a = expression; kids = binders
+let N_SETFILTER = 34; // a = binder, b = predicate
+let N_EXISTS = 35;    // a = body; kids = binders
+let N_FORALL = 36;
+let N_FUNC = 37;      // a = body; kids = binders
+let N_FUNCSET = 38;   // a -> b
+let N_REC = 39;       // kids = fields
+let N_RECSET = 40;    // kids = fields
+let N_FIELD = 41;     // a = field name value id, b = expression
+let N_DOTF = 42;      // a = record, b = field name value id
+let N_INDEX = 43;     // a[b]
+let N_EXCEPT = 44;    // a = function; kids = N_EXC
+let N_EXC = 45;       // kids = path keys, b = new value
+let N_AT = 46;
+let N_TUPLE = 47;     // kids
+let N_UNCHANGED = 48; // a
+let N_ENABLED = 49;   // a
+let N_BOXACT = 50;    // [][a]_b
+let N_BINDER = 51;    // a = name id, b = set expression
+let N_NAT = 52;
+let N_TEMPORAL = 53;  // parsed, never evaluated; a = operand or -1
+let N_EQUIV = 54;     // a ⇔ b
+let N_SUBST = 55;     // an instance variable: a = the substituted node (resolved in the parent)
+let N_INSTREF = 56;   // I!Op(args): a = instance name, b = operator name; kids = arguments
+let N_CASE = 57;      // kids = N_ARM
+let N_ARM = 58;       // a = condition (-1 for OTHER), b = value
+let N_CHOOSE = 59;    // a = binder, b = predicate
+let N_UNION = 60;     // UNION a
+let N_DOMAIN = 61;    // DOMAIN a
+let N_INSTDECL = 62;  // INSTANCE: a = module name; kids = N_SUBSTDECL
+let N_SUBSTDECL = 63; // WITH x <- e: a = name, b = expression
+let N_SEQSET = 64;    // Seq(a)
+let N_MOD = 65;       // a % b
+let N_CROSS = 66;     // a × b × ...: kids are the sets
+let N_LEADSTO = 67;   // a ~> b: parsed, never evaluated
+let N_SUBSET = 68;    // SUBSET a
+let N_LET = 69;       // LET defs IN a: kids are N_LETDEF; resolve replaces it by its body
+let N_STRSET = 71;    // STRING: every string, infinite
+let N_LETDEF = 70;    // a = name id, b = expression
+let N_COLONGT = 72;   // a :> b (TLC singleton function)
+let N_ATAT = 73;      // a @@ b (TLC function merge)
+
+let AT_NAME = -2;    // the name @ is bound to inside EXCEPT
+
+let B_CARD = 1;
+let B_TOSTRING = 2;
+let B_LEN = 3;
+let B_APPEND = 4;
+let B_HEAD = 5;
+let B_TAIL = 6;
+let B_SUBSEQ = 7;
+
+struct Node { k: i64, a: i64 = 0, b: i64 = 0, c: i64 = 0, kid: i64 = 0, n: i64 = 0, line: i64 = 0,
+              isk: i64 = 0, cache: i64 = -1, rm: i64 = -1, pm: i64 = -1 }
+var nodes: Node[>..] = [];
+var kids: i64[>..] = [];
+var pstk: i64[>..<] = [];   // the parser's child list stack (balanced)
+
+fn node(k: i64, a: i64, b: i64, line: i64) -> i64 {
+    nodes.push(Node { k: k, a: a, b: b, line: line, .. });
+    return nodes.len - 1;
+}
+// A node whose children are pstk[mark..].
+fn node_kids(k: i64, a: i64, mark: i64, line: i64) -> i64 {
+    let first = kids.len;
+    for i in mark..pstk.len { kids.push(pstk[i]); }
+    let n = pstk.len - mark;
+    pstk.resize(mark);
+    nodes.push(Node { k: k, a: a, kid: first, n: n, line: line, .. });
+    return nodes.len - 1;
+}
+fn kid(n: i64, i: i64) -> i64 { kids[nodes[n].kid + i] }
+
+// Which fields of a node are child nodes (besides kids).
+fn a_ref(n: i64) -> bool {
+    let k = nodes[n].k;
+    if k == N_ARM || k == N_TEMPORAL { return nodes[n].a >= 0; }
+    return k == N_PRIME || k == N_NOT || (k >= N_IMPLIES && k <= N_CIRC) || k == N_EQUIV || k == N_MOD || k == N_IF
+        || k == N_SETMAP || k == N_SETFILTER || k == N_EXISTS || k == N_FORALL || k == N_FUNC || k == N_FUNCSET
+        || k == N_DOTF || k == N_INDEX || k == N_EXCEPT || k == N_UNCHANGED || k == N_ENABLED || k == N_BOXACT
+        || k == N_CHOOSE || k == N_UNION || k == N_DOMAIN || k == N_SEQSET || k == N_LEADSTO || k == N_SUBSET || k == N_LET
+        || k == N_COLONGT || k == N_ATAT;
+}
+fn b_ref(k: i64) -> bool {
+    (k >= N_IMPLIES && k <= N_CIRC) || k == N_EQUIV || k == N_MOD || k == N_INDEX || k == N_FUNCSET || k == N_IF || k == N_BINDER
+        || k == N_FIELD || k == N_EXC || k == N_ARM || k == N_CHOOSE || k == N_SETFILTER || k == N_SUBSTDECL || k == N_BOXACT
+        || k == N_LEADSTO || k == N_LETDEF || k == N_COLONGT || k == N_ATAT
+}
+
+// A fresh copy of a parsed (unresolved) tree: every instance resolves its own copy.
+recursive fn clone(n: i64) -> i64 {
+    let nd .= nodes[n];
+    let mark = pstk.len;
+    for i in 0..nd.n { pstk.push(clone(kid(n, i))); }
+    let a = if a_ref(n) { clone(nd.a) } else { nd.a };
+    let b = if b_ref(nd.k) { clone(nd.b) } else { nd.b };
+    let c = if nd.k == N_IF { clone(nd.c) } else { nd.c };
+    let r = node_kids(nd.k, a, mark, nd.line);
+    nodes[r].b = b;
+    nodes[r].c = c;
+    return r;
+}
+
+struct Def { name: i64, p0: i64, np: i64, body: i64, sf: i64 = 0 }
+var defs: Def[>..] = [];        // resolved definitions, one copy per instance
+var params: i64[>..] = [];
+var var_names: i64[>..] = [];   // the root module's variables: the state
+var assumes: i64[>..] = [];
+
+// Modules as parsed: definitions, variables, EXTENDS names and ASSUMEs, untouched.
+struct Mod { name: i64, d0: i64, nd: i64 = 0, v0: i64, nvar: i64 = 0, x0: i64, nx: i64 = 0, a0: i64, na: i64 = 0, inst: i64 = -1 }
+var mods: Mod[>..] = [];
+struct RawDef { name: i64, p0: i64, np: i64, body: i64 }
+var rawdefs: RawDef[>..] = [];
+var modvars: i64[>..] = [];
+var modext: i64[>..] = [];
+var modassume: i64[>..] = [];
+
+// Instances: the root module, one shared copy of each constant module, and
+// every INSTANCE ... WITH. An instance maps names to definitions (and to
+// nested instances) in imap[e0 .. e0+ne], and variables to substitutions.
+struct Inst { mod: i64, parent: i64, s0: i64, ns: i64, e0: i64 = 0, ne: i64 = 0 }
+var insts: Inst[>..] = [];
+struct Sub { name: i64, node: i64 }
+var isubs: Sub[>..] = [];
+struct MapE { name: i64, def: i64, inst: i64, decl: i64, own: bool }
+var imap: MapE[>..] = [];
+var cinst: i64 = 0;              // the instance being resolved
+var root_inst: i64 = -1;
+
+fn mod_named(nm: i64) -> i64 { for m, i in mods { if m.name == nm { return i; } } return -1; }
+
+recursive fn mod_is_const(m: i64) -> bool {
+    if mods[m].nvar > 0 { return false; }
+    for i in 0..mods[m].nx {
+        let e = mod_named(modext[mods[m].x0 + i]);
+        if e >= 0 && !mod_is_const(e) { return false; }
+    }
+    return true;
+}
+
+recursive fn mod_has_var(m: i64, nm: i64) -> bool {
+    for i in 0..mods[m].nvar { if modvars[mods[m].v0 + i] == nm { return true; } }
+    for i in 0..mods[m].nx {
+        let e = mod_named(modext[mods[m].x0 + i]);
+        if e >= 0 && mod_has_var(e, nm) { return true; }
+    }
+    return false;
+}
+
+// The root's state variables: those of the extended modules, then its own.
+recursive fn collect_vars(m: i64) {
+    for i in 0..mods[m].nx {
+        let e = mod_named(modext[mods[m].x0 + i]);
+        if e >= 0 { collect_vars(e); }
+    }
+    for i in 0..mods[m].nvar { var_names.push(modvars[mods[m].v0 + i]); }
+}
+
+fn inst_lookup(ins: i64, nm: i64) -> i64 {
+    var i = insts[ins].e0 + insts[ins].ne - 1;
+    while i >= insts[ins].e0 { if imap[i].name == nm { return i; } i -= 1; }
+    return -1;
+}
+
+// Phase 1 of an instance: map every definition it can see. Constant modules
+// are shared; a module with variables gets fresh copies of its definitions.
+recursive fn add_defs(m: i64) {
+    for i in 0..mods[m].nx {
+        let e = mod_named(modext[mods[m].x0 + i]);
+        if e < 0 { continue; }   // a standard module: built in
+        if mod_is_const(e) {
+            let ci = mods[e].inst;
+            for j in insts[ci].e0..insts[ci].e0 + insts[ci].ne {
+                let x = imap[j];
+                imap.push(MapE { name: x.name, def: x.def, inst: x.inst, decl: -1, own: false });
+            }
+        } else {
+            add_defs(e);
+        }
+    }
+    for i in mods[m].d0..mods[m].d0 + mods[m].nd {
+        let r = rawdefs[i];
+        if nodes[r.body].k == N_INSTDECL {
+            imap.push(MapE { name: r.name, def: -1, inst: -1, decl: r.body, own: true });
+        } else {
+            defs.push(Def { name: r.name, p0: r.p0, np: r.np, body: clone(r.body) });
+            imap.push(MapE { name: r.name, def: defs.len - 1, inst: -1, decl: -1, own: true });
+        }
+    }
+}
+
+// Resolves n in instance ins with no names bound around it.
+recursive fn resolve_in(ins: i64, n: i64) {
+    let save_inst = cinst;
+    let save_base = sbase;
+    let save_top = param_top;
+    let save_depth = prime_depth;
+    cinst = ins;
+    sbase = scope.len;
+    param_top = sbase;
+    prime_depth = 0;
+    resolve(n);
+    scope.resize(sbase);
+    sbase = save_base;
+    param_top = save_top;
+    prime_depth = save_depth;
+    cinst = save_inst;
+}
+
+recursive fn build_instance(m: i64, parent: i64, s0: i64, ns: i64) -> i64 {
+    insts.push(Inst { mod: m, parent: parent, s0: s0, ns: ns, .. });
+    let ins = insts.len - 1;
+    insts[ins].e0 = imap.len;
+    add_defs(m);
+    insts[ins].ne = imap.len - insts[ins].e0;
+    let e0 = insts[ins].e0;
+    let e1 = e0 + insts[ins].ne;
+    // Phase 2: nested instances; their substitutions are resolved here.
+    for j in e0..e1 {
+        let d = imap[j].decl;
+        if d < 0 { continue; }
+        let sub_mod = mod_named(nodes[d].a);
+        if sub_mod < 0 { fail(nodes[d].line, str("module ", name_text(nodes[d].a), " not loaded")); }
+        let sub0 = isubs.len;
+        for i in 0..nodes[d].n {
+            let sd = kid(d, i);
+            isubs.push(Sub { name: nodes[sd].a, node: clone(nodes[sd].b) });
+        }
+        for i in sub0..isubs.len { resolve_in(ins, isubs[i].node); }
+        imap[j].inst = build_instance(sub_mod, ins, sub0, isubs.len - sub0);
+    }
+    // Phase 3: the copied definition bodies, with their parameters in scope.
+    for j in e0..e1 {
+        let x = imap[j];
+        if !x.own || x.def < 0 { continue; }
+        let save_inst = cinst;
+        cinst = ins;
+        scope.clear();
+        sbase = 0;
+        for i in 0..defs[x.def].np { scope.push(params[defs[x.def].p0 + i]); }
+        param_top = scope.len;
+        resolve(defs[x.def].body);
+        param_top = 0;
+        scope.clear();
+        cinst = save_inst;
+    }
+    collect_assumes(ins, m);
+    return ins;
+}
+
+// The ASSUMEs of m and of the modules with variables it extends, resolved in ins.
+// (Constant modules' ASSUMEs come with their shared instance.)
+recursive fn collect_assumes(ins: i64, m: i64) {
+    for i in 0..mods[m].nx {
+        let e = mod_named(modext[mods[m].x0 + i]);
+        if e >= 0 && !mod_is_const(e) { collect_assumes(ins, e); }
+    }
+    for i in mods[m].a0..mods[m].a0 + mods[m].na {
+        let a = clone(modassume[i]);
+        resolve_in(ins, a);
+        assumes.push(a);
+    }
+}
+
+// ---------------------------------------------------------------- parser
+var pos: i64 = 0;
+var fence: i64 = 0;   // tokens at or left of this column end the expression
+var cfg_mode: bool = false;   // parsing a value of the cfg: a bare name is a model value
+
+fn kind() -> i64 {
+    let t = toks[pos];
+    if t.k == T_END { return T_EOF; }
+    if t.col <= fence { return T_EOF; }
+    return t.k;
+}
+fn line() -> i64 { toks[pos].line }
+fn is_kw(s: const u8[:]) -> bool { kind() == T_ID && src[toks[pos].a..toks[pos].b] == s }
+fn expect(k: i64, what: const u8[:]) {
+    if kind() != k { fail(line(), str("expected ", what, " at '", src[toks[pos].a..toks[pos].b], "'")); }
+    pos += 1;
+}
+fn expect_kw(s: const u8[:]) {
+    if !is_kw(s) { fail(line(), str("expected ", s)); }
+    pos += 1;
+}
+fn ident() -> i64 {
+    if kind() != T_ID { fail(line(), "expected a name"); }
+    let t = toks[pos];
+    pos += 1;
+    return name_id(t.a, t.b);
+}
+
+fn binprec(k: i64) -> i64 {
+    match k {
+        T_IMPLIES => 1,
+        T_EQUIV => 2,
+        T_LEADSTO => 2,
+        T_AND, T_OR => 3,
+        T_EQ, T_NEQ, T_IN, T_NOTIN, T_SUBEQ, T_LT, T_GT, T_LE, T_GE => 5,
+        T_ATAT => 6,
+        T_COLONGT => 7,
+        T_CUP, T_CAP, T_SETMINUS => 8,
+        T_DOTDOT => 9,
+        T_PLUS => 10,
+        T_MINUS => 11,
+        T_STAR, T_CIRC => 13,
+        T_PERCENT => 10,
+        T_TIMES => 10,
+        _ => -1,
+    }
+}
+fn binnode(k: i64) -> i64 {
+    match k {
+        T_IMPLIES => N_IMPLIES, T_EQUIV => N_EQUIV, T_LEADSTO => N_LEADSTO, T_AND => N_AND, T_OR => N_OR, T_EQ => N_EQ, T_NEQ => N_NEQ,
+        T_IN => N_IN, T_NOTIN => N_NOTIN, T_SUBEQ => N_SUBEQ, T_LT => N_LT, T_GT => N_GT,
+        T_LE => N_LE, T_GE => N_GE, T_CUP => N_CUP, T_CAP => N_CAP, T_SETMINUS => N_SETMINUS,
+        T_DOTDOT => N_DOTDOT, T_PLUS => N_PLUS, T_MINUS => N_MINUS, T_STAR => N_STAR, T_PERCENT => N_MOD,
+        T_COLONGT => N_COLONGT, T_ATAT => N_ATAT,
+        _ => N_CIRC,
+    }
+}
+
+recursive fn parse_expr(minp: i64) -> i64 {
+    var lhs = parse_prefix();
+    var junction: i64 = -1;   // the infix ∧ or ∨ used at this level
+    loop {
+        let k = kind();
+        let p = binprec(k);
+        if p < 0 || p < minp { break; }
+        let ln = line();
+        if k == T_AND || k == T_OR {
+            if junction >= 0 && junction != k { fail(ln, "infix ∧ and ∨ mixed without parentheses"); }
+            junction = k;
+        }
+        pos += 1;
+        if k == T_TIMES {
+            // A × B × C is the set of triples, not of pairs of pairs: the chain is one node
+            let mark = pstk.len;
+            pstk.push(lhs);
+            pstk.push(parse_expr(p + 1));
+            while kind() == T_TIMES { pos += 1; pstk.push(parse_expr(p + 1)); }
+            lhs = node_kids(N_CROSS, 0, mark, ln);
+            continue;
+        }
+        let rhs = if k == T_IMPLIES { parse_expr(p) } else { parse_expr(p + 1) };
+        if k == T_AND || k == T_OR {
+            let mark = pstk.len;
+            pstk.push(lhs);
+            pstk.push(rhs);
+            lhs = node_kids(binnode(k), 0, mark, ln);
+        } else {
+            lhs = node(binnode(k), lhs, rhs, ln);
+        }
+    }
+    return lhs;
+}
+
+// x ∈ S, y, z ∈ T : the binders go to pstk, one N_BINDER per name.
+recursive fn parse_binders() {
+    loop {
+        let mark = tmp.len;
+        loop {
+            tmp.push(ident());
+            if kind() != T_COMMA { break; }
+            pos += 1;
+        }
+        expect(T_IN, "\\in");
+        let s = parse_expr(4);
+        for i in mark..tmp.len { pstk.push(node(N_BINDER, tmp[i], s, line())); }
+        tmp.resize(mark);
+        if kind() != T_COMMA { break; }
+        pos += 1;
+    }
+}
+
+recursive fn parse_prefix() -> i64 {
+    let t = toks[pos];
+    let k = kind();
+    let ln = t.line;
+    if k == T_AND || k == T_OR {
+        // A junction list: every bullet at this column, each item fenced by it.
+        let save = fence;
+        let mark = pstk.len;
+        while toks[pos].k == k && toks[pos].col == t.col && toks[pos].col > save {
+            pos += 1;
+            fence = t.col;
+            pstk.push(parse_expr(0));
+            fence = save;
+        }
+        return node_kids(if k == T_AND { N_AND } else { N_OR }, 0, mark, ln);
+    }
+    if k == T_NOT { pos += 1; return node(N_NOT, parse_expr(4), 0, ln); }
+    if k == T_MINUS { pos += 1; return node(N_MINUS, node(N_NUM, mk_int(0), 0, ln), parse_expr(12), ln); }
+    if k == T_EXISTS || k == T_FORALL {
+        pos += 1;
+        let mark = pstk.len;
+        parse_binders();
+        expect(T_COLON, ":");
+        let body = parse_expr(0);
+        return node_kids(if k == T_EXISTS { N_EXISTS } else { N_FORALL }, body, mark, ln);
+    }
+    if k == T_BOX {
+        pos += 1;
+        if kind() == T_LB {
+            pos += 1;
+            let a = parse_expr(0);
+            expect(T_RB, "]");
+            expect(T_SUB, "_");
+            let sub = parse_postfix(parse_primary());
+            return node(N_BOXACT, a, sub, ln);
+        }
+        let bx = node(N_TEMPORAL, parse_expr(4), 0, ln);
+        nodes[bx].c = 1;   // □
+        return bx;
+    }
+    if k == T_DIAMOND {
+        pos += 1;
+        let dm = node(N_TEMPORAL, parse_expr(4), 0, ln);
+        nodes[dm].c = 2;   // ◇
+        return dm;
+    }
+    if k == T_ID {
+        if is_kw("IF") {
+            pos += 1;
+            let c = parse_expr(0);
+            expect_kw("THEN");
+            let a = parse_expr(0);
+            expect_kw("ELSE");
+            let b = parse_expr(0);
+            let n = node(N_IF, c, a, ln);
+            nodes[n].c = b;
+            return n;
+        }
+        if is_kw("CASE") {
+            // CASE p1 -> e1 □ p2 -> e2 □ OTHER -> e
+            pos += 1;
+            let mark = pstk.len;
+            loop {
+                var c: i64 = -1;
+                if is_kw("OTHER") { pos += 1; } else { c = parse_expr(0); }
+                expect(T_ARROW, "->");
+                pstk.push(node(N_ARM, c, parse_expr(0), ln));
+                if kind() != T_BOX { break; }
+                pos += 1;
+            }
+            return node_kids(N_CASE, 0, mark, ln);
+        }
+        if is_kw("CHOOSE") {
+            pos += 1;
+            let mark = pstk.len;
+            parse_binders();
+            if pstk.len - mark != 1 { fail(ln, "CHOOSE with several names"); }
+            let b = pstk.pop();
+            expect(T_COLON, ":");
+            return node(N_CHOOSE, b, parse_expr(0), ln);
+        }
+        if is_kw("UNION") { pos += 1; return node(N_UNION, parse_expr(14), 0, ln); }
+        if is_kw("DOMAIN") { pos += 1; return node(N_DOMAIN, parse_expr(14), 0, ln); }
+        if is_kw("UNCHANGED") { pos += 1; return node(N_UNCHANGED, parse_expr(4), 0, ln); }
+        if is_kw("ENABLED") { pos += 1; return node(N_ENABLED, parse_expr(4), 0, ln); }
+        if is_kw("SUBSET") { pos += 1; return node(N_SUBSET, parse_expr(14), 0, ln); }
+        if is_kw("LET") {
+            // LET d == e ... IN body, definitions without parameters: expanded where they are used (resolve)
+            pos += 1;
+            let mark = pstk.len;
+            loop {
+                if is_kw("IN") { pos += 1; break; }
+                let nm = ident();
+                if kind() == T_LP { fail(ln, "unsupported: LET operator with parameters"); }
+                expect(T_DEFEQ, "==");
+                pstk.push(node(N_LETDEF, nm, parse_expr(0), ln));
+            }
+            return node_kids(N_LET, parse_expr(0), mark, ln);
+        }
+        if is_kw("LAMBDA") {
+            fail(ln, str("unsupported: ", src[t.a..t.b]));
+        }
+    }
+    return parse_postfix(parse_primary());
+}
+
+recursive fn parse_postfix(e0: i64) -> i64 {
+    var e = e0;
+    loop {
+        let k = kind();
+        let ln = line();
+        if k == T_PRIME { pos += 1; e = node(N_PRIME, e, 0, ln); continue; }
+        if k == T_LB { pos += 1; let x = parse_expr(0); expect(T_RB, "]"); e = node(N_INDEX, e, x, ln); continue; }
+        if k == T_DOT {
+            pos += 1;
+            let t = toks[pos];
+            expect(T_ID, "a field");
+            e = node(N_DOTF, e, mk_str(src[t.a..t.b]), ln);
+            continue;
+        }
+        break;
+    }
+    return e;
+}
+
+recursive fn parse_args() {
+    loop { pstk.push(parse_expr(0)); if kind() != T_COMMA { break; } pos += 1; }
+    expect(T_RP, ")");
+}
+
+recursive fn parse_primary() -> i64 {
+    let t = toks[pos];
+    let k = kind();
+    let ln = t.line;
+    if k == T_NUM { pos += 1; return node(N_NUM, mk_int(t.a), 0, ln); }
+    if k == T_STR { pos += 1; return node(N_CONSTV, mk_str(src[t.a..t.b]), 0, ln); }
+    if k == T_LP { pos += 1; let e = parse_expr(0); expect(T_RP, ")"); return e; }
+    if k == T_LA {
+        pos += 1;
+        let mark = pstk.len;
+        if kind() != T_RA {
+            loop { pstk.push(parse_expr(0)); if kind() != T_COMMA { break; } pos += 1; }
+        }
+        expect(T_RA, ">>");
+        return node_kids(N_TUPLE, 0, mark, ln);
+    }
+    if k == T_LC {
+        pos += 1;
+        let mark = pstk.len;
+        if kind() == T_RC { pos += 1; return node_kids(N_SETENUM, 0, mark, ln); }
+        let e = parse_expr(0);
+        if kind() == T_COLON {
+            pos += 1;
+            let en = nodes[e];
+            if en.k == N_IN && nodes[en.a].k == N_NAME {
+                // {x ∈ S : p}
+                let b = node(N_BINDER, nodes[en.a].a, en.b, ln);
+                let p = parse_expr(0);
+                expect(T_RC, "}");
+                return node(N_SETFILTER, b, p, ln);
+            }
+            parse_binders();
+            expect(T_RC, "}");
+            return node_kids(N_SETMAP, e, mark, ln);
+        }
+        pstk.push(e);
+        while kind() == T_COMMA { pos += 1; pstk.push(parse_expr(0)); }
+        expect(T_RC, "}");
+        return node_kids(N_SETENUM, 0, mark, ln);
+    }
+    if k == T_LB {
+        pos += 1;
+        let t1 = toks[pos + 1].k;
+        if kind() == T_ID && (t1 == T_MAPSTO || t1 == T_COLON) {
+            // [a ↦ e, ...] or [a : S, ...]
+            let mark = pstk.len;
+            loop {
+                let f = toks[pos];
+                expect(T_ID, "a field");
+                pos += 1;
+                pstk.push(node(N_FIELD, mk_str(src[f.a..f.b]), parse_expr(0), ln));
+                if kind() != T_COMMA { break; }
+                pos += 1;
+            }
+            expect(T_RB, "]");
+            return node_kids(if t1 == T_MAPSTO { N_REC } else { N_RECSET }, 0, mark, ln);
+        }
+        if kind() == T_ID && t1 == T_IN {
+            let mark = pstk.len;
+            parse_binders();
+            expect(T_MAPSTO, "|->");
+            let body = parse_expr(0);
+            expect(T_RB, "]");
+            return node_kids(N_FUNC, body, mark, ln);
+        }
+        let e = parse_expr(0);
+        if kind() == T_ARROW {
+            pos += 1;
+            let r = parse_expr(0);
+            expect(T_RB, "]");
+            return node(N_FUNCSET, e, r, ln);
+        }
+        if is_kw("EXCEPT") {
+            // [f EXCEPT ![a][b].c = v, ...]: each N_EXC holds its key path
+            pos += 1;
+            let mark = pstk.len;
+            loop {
+                expect(T_BANG, "!");
+                let pmark = pstk.len;
+                loop {
+                    if kind() == T_DOT {
+                        pos += 1;
+                        let f = toks[pos];
+                        expect(T_ID, "a field");
+                        pstk.push(node(N_CONSTV, mk_str(src[f.a..f.b]), 0, ln));
+                    } else if kind() == T_LB {
+                        pos += 1;
+                        pstk.push(parse_expr(0));
+                        expect(T_RB, "]");
+                    } else { break; }
+                }
+                expect(T_EQ, "=");
+                let v = parse_expr(0);
+                let ex = node_kids(N_EXC, 0, pmark, ln);
+                nodes[ex].b = v;
+                pstk.push(ex);
+                if kind() != T_COMMA { break; }
+                pos += 1;
+            }
+            expect(T_RB, "]");
+            return node_kids(N_EXCEPT, e, mark, ln);
+        }
+        fail(ln, "unsupported [ form");
+    }
+    if k == T_AT { pos += 1; return node(N_AT, 0, 0, ln); }
+    if k == T_ID {
+        pos += 1;
+        let s = src[t.a..t.b];
+        if s == "TRUE" { return node(N_CONSTV, v_true, 0, ln); }
+        if s == "FALSE" { return node(N_CONSTV, v_false, 0, ln); }
+        if s == "BOOLEAN" {
+            let mark = tmp.len;
+            tmp.push(v_false);
+            tmp.push(v_true);
+            return node(N_CONSTV, mk_set(mark), 0, ln);
+        }
+        if s == "Nat" { return node(N_NAT, 0, 0, ln); }
+        if s == "STRING" { return node(N_STRSET, 0, 0, ln); }
+        // shortcut: a model value of a cfg is the string of its name (TLC prints it without quotes), until one is wanted that prints
+        if cfg_mode { return node(N_CONSTV, mk_mval(s), 0, ln); }
+        let nm = name_id(t.a, t.b);
+        if toks[pos].k == T_BANG && toks[pos].a == t.b && toks[pos + 1].k == T_ID {
+            // I!Op or I!Op(args)
+            let op = toks[pos + 1];
+            pos += 2;
+            let mark = pstk.len;
+            if toks[pos].k == T_LP && toks[pos].a == op.b { pos += 1; parse_args(); }
+            let n = node_kids(N_INSTREF, nm, mark, ln);
+            nodes[n].b = name_id(op.a, op.b);
+            return n;
+        }
+        if toks[pos].k == T_LP && toks[pos].a == t.b {
+            pos += 1;
+            let mark = pstk.len;
+            parse_args();
+            return node_kids(N_APPLY, nm, mark, ln);
+        }
+        return node(N_NAME, nm, 0, ln);
+    }
+    fail(ln, str("unexpected '", src[t.a..t.b], "'"));
+}
+
+// One module: tokens from pos to its T_END, into mods / rawdefs, unresolved.
+fn parse_module() {
+    fence = -1;
+    mods.push(Mod { name: -1, d0: rawdefs.len, v0: modvars.len, x0: modext.len, a0: modassume.len, .. });
+    let m = mods.len - 1;
+    while toks[pos].k != T_END {
+        let t = toks[pos];
+        let s = src[t.a..t.b];
+        if t.k == T_ID && s == "MODULE" { mods[m].name = name_id(toks[pos + 1].a, toks[pos + 1].b); pos += 2; continue; }
+        if t.k == T_ID && s == "EXTENDS" {
+            pos += 1;
+            fence = 0;
+            while kind() != T_EOF {
+                if kind() == T_ID { modext.push(ident()); } else { pos += 1; }
+            }
+            fence = -1;
+            continue;
+        }
+        if t.k == T_ID && (s == "VARIABLES" || s == "VARIABLE") {
+            pos += 1;
+            fence = 0;
+            loop { modvars.push(ident()); if kind() != T_COMMA { break; } pos += 1; }
+            fence = -1;
+            continue;
+        }
+        if t.k == T_ID && s == "ASSUME" {
+            pos += 1;
+            fence = 0;
+            if kind() == T_ID && toks[pos + 1].k == T_DEFEQ {
+                // ASSUME Name == expr: a definition that is also an assumption
+                let an = toks[pos];
+                let anm = ident();
+                pos += 1;
+                let ab = parse_expr(0);
+                rawdefs.push(RawDef { name: anm, p0: params.len, np: 0, body: ab });
+                modassume.push(node(N_NAME, anm, 0, an.line));
+            } else {
+                modassume.push(parse_expr(0));
+            }
+            fence = -1;
+            continue;
+        }
+        if t.k == T_ID && (s == "CONSTANT" || s == "CONSTANTS") {
+            // each constant is a definition without parameters whose body the cfg gives (load_model)
+            pos += 1;
+            fence = 0;
+            loop {
+                let cn = ident();
+                if kind() == T_LP {   // Op(_, _): its definition comes from the cfg's Op <- Other
+                    pos += 1;
+                    while kind() != T_RP && kind() != T_EOF { pos += 1; }
+                    expect(T_RP, ")");
+                }
+                rawdefs.push(RawDef { name: cn, p0: params.len, np: 0, body: -1 });
+                if kind() != T_COMMA { break; }
+                pos += 1;
+            }
+            fence = -1;
+            continue;
+        }
+        if t.k == T_ID && s == "RECURSIVE" {
+            // RECURSIVE Op(_, _): a definition may call itself, which needs no declaration here
+            pos += 1;
+            fence = 0;
+            loop {
+                ident();
+                if kind() == T_LP { while kind() != T_RP && kind() != T_EOF { pos += 1; } expect(T_RP, ")"); }
+                if kind() != T_COMMA { break; }
+                pos += 1;
+            }
+            fence = -1;
+            continue;
+        }
+        if t.k == T_ID && (s == "INSTANCE" || s == "LOCAL" || s == "THEOREM") {
+            fail(t.line, str("unsupported: ", s));
+        }
+        if t.k != T_ID { fail(t.line, str("unexpected '", s, "' at top level")); }
+        // Name == body, Name(p, q) == body, or Name == INSTANCE M WITH x <- e, ...
+        let nm = name_id(t.a, t.b);
+        pos += 1;
+        let p0 = params.len;
+        if toks[pos].k == T_LP {
+            pos += 1;
+            loop {
+                let p = toks[pos];
+                if p.k != T_ID { fail(p.line, "expected a parameter"); }
+                params.push(name_id(p.a, p.b));
+                pos += 1;
+                if toks[pos].k != T_COMMA { break; }
+                pos += 1;
+            }
+            if toks[pos].k != T_RP { fail(t.line, "expected )"); }
+            pos += 1;
+        }
+        if toks[pos].k != T_DEFEQ { fail(t.line, "expected =="); }
+        pos += 1;
+        fence = 0;
+        var body: i64 = 0;
+        if is_kw("INSTANCE") {
+            pos += 1;
+            let mn = ident();
+            let mark = pstk.len;
+            if is_kw("WITH") {
+                pos += 1;
+                loop {
+                    let x = ident();
+                    expect(T_LARROW, "<-");
+                    pstk.push(node(N_SUBSTDECL, x, parse_expr(0), t.line));
+                    if kind() != T_COMMA { break; }
+                    pos += 1;
+                }
+            }
+            body = node_kids(N_INSTDECL, mn, mark, t.line);
+            if params.len > p0 { fail(t.line, "parameterized INSTANCE is not supported"); }
+        } else {
+            body = parse_expr(0);
+        }
+        fence = -1;
+        if toks[pos].k != T_END && toks[pos].col != 0 { fail(toks[pos].line, "expression continues past its end"); }
+        rawdefs.push(RawDef { name: nm, p0: p0, np: params.len - p0, body: body });
+    }
+    mods[m].nd = rawdefs.len - mods[m].d0;
+    mods[m].nvar = modvars.len - mods[m].v0;
+    mods[m].nx = modext.len - mods[m].x0;
+    mods[m].na = modassume.len - mods[m].a0;
+    pos += 1;
+}
+
+// ---------------------------------------------------------------- resolve
+var scope: i64[>..<] = [];   // names bound around the node being resolved
+var sbase: i64 = 0;          // in_scope looks only above this mark
+var param_top: i64 = 0;      // scope[sbase..param_top) are the parameters of the definition
+var prime_depth: i64 = 0;    // > 0 inside ' or UNCHANGED
+
+fn in_scope(nm: i64) -> bool {
+    var i = scope.len - 1;
+    while i >= sbase { if scope[i] == nm { return true; } i -= 1; }
+    return false;
+}
+// The scope mirrors the runtime environment chain entry for entry (parameters,
+// binders, EXCEPT's @), so a bound name is a fixed number of hops up the chain.
+fn hops_to(nm: i64) -> i64 {
+    var i = scope.len - 1;
+    while i >= sbase { if scope[i] == nm { return scope.len - 1 - i; } i -= 1; }
+    return -1;
+}
+
+// A definition of the current instance (or -1), with its parameter count checked.
+fn def_in(ins: i64, nm: i64) -> i64 {
+    let e = inst_lookup(ins, nm);
+    if e < 0 { return -1; }
+    return imap[e].def;
+}
+
+recursive fn resolve_var(n: i64, nm: i64) -> bool {
+    let ins = insts[cinst];
+    if cinst == root_inst {
+        for v, i in var_names { if v == nm { nodes[n].k = N_VAR; nodes[n].a = i; return true; } }
+        return false;
+    }
+    if !mod_has_var(ins.mod, nm) { return false; }
+    for i in ins.s0..ins.s0 + ins.ns {
+        if isubs[i].name == nm { nodes[n].k = N_SUBST; nodes[n].a = isubs[i].node; return true; }
+    }
+    // implicit substitution: the same name in the parent
+    let x = node(N_NAME, nm, 0, nodes[n].line);
+    resolve_in(ins.parent, x);
+    nodes[n].k = N_SUBST;
+    nodes[n].a = x;
+    return true;
+}
+
+struct LetEnt { name: i64, tmpl: i64 }
+var lets: LetEnt[>..] = [];       // the LET definitions in scope while resolving a body: templates, never resolved themselves
+var lets_limit: i64 = 1 << 40;    // a definition sees only those before it
+
+// shortcut: a LET name is replaced by a resolved copy of its definition where it is used (no sharing, and a bound name of
+// the use that equals a free name of the definition would capture it: not checked), when a LET is wanted that is not pure macro
+recursive fn resolve(n: i64) {
+    let k = nodes[n].k;
+    if k == N_LET {
+        let mark = lets.len;
+        for i in 0..nodes[n].n { let ld = kid(n, i); lets.push(LetEnt { name: nodes[ld].a, tmpl: nodes[ld].b }); }
+        resolve(nodes[n].a);
+        lets.resize(mark);
+        nodes[n] = nodes[nodes[n].a];
+        return;
+    }
+    if k == N_NAME {
+        let nm = nodes[n].a;
+        var li = min(lets.len, lets_limit) - 1;
+        while li >= 0 && lets[li].name != nm { li -= 1; }
+        if li >= 0 {
+            let save = lets_limit;
+            lets_limit = li;
+            let cl = clone(lets[li].tmpl);
+            resolve(cl);
+            lets_limit = save;
+            nodes[n] = nodes[cl];
+            return;
+        }
+        let h = hops_to(nm);
+        if h >= 0 {
+            // shortcut: arguments are passed by value; v' for a parameter v would read the
+            // value at the call, so it is refused (TLC substitutes the expression)
+            if prime_depth > 0 && scope.len - 1 - h < param_top {
+                fail(nodes[n].line, str("parameter ", name_text(nm), " under ' or UNCHANGED is not supported"));
+            }
+            nodes[n].k = N_BOUND;
+            nodes[n].b = h;
+            return;
+        }
+        if resolve_var(n, nm) { return; }
+        let d = def_in(cinst, nm);
+        if d >= 0 && defs[d].np == 0 { nodes[n].k = N_DEF; nodes[n].a = d; return; }
+        return;   // unknown: an error only if evaluated (WF_vars and the like)
+    }
+    if k == N_APPLY || k == N_INSTREF {
+        for i in 0..nodes[n].n { resolve(kid(n, i)); }
+        var ins = cinst;
+        var nm = nodes[n].a;
+        if k == N_INSTREF {
+            let e = inst_lookup(cinst, nm);
+            if e < 0 || imap[e].inst < 0 { fail(nodes[n].line, str("no instance ", name_text(nm))); }
+            ins = imap[e].inst;
+            nm = nodes[n].b;
+        } else if def_in(ins, nm) < 0 {
+            let s = name_text(nm);
+            let b = if s == "Cardinality" { B_CARD } else if s == "ToString" { B_TOSTRING }
+                else if s == "Len" { B_LEN } else if s == "Append" { B_APPEND }
+                else if s == "Head" { B_HEAD } else if s == "Tail" { B_TAIL }
+                else if s == "SubSeq" { B_SUBSEQ } else if s == "Seq" { 0 } else { -1 };
+            if b >= 0 {
+                let want: i64 = if b == B_SUBSEQ { 3 } else if b == B_APPEND { 2 } else { 1 };
+                if nodes[n].n != want { fail(nodes[n].line, str(s, " takes ", want, " argument(s)")); }
+                if b == 0 { nodes[n].k = N_SEQSET; nodes[n].a = kid(n, 0); return; }
+                nodes[n].k = N_BUILTIN;
+                nodes[n].a = b;
+                return;
+            }
+        }
+        let d = def_in(ins, nm);
+        if d >= 0 && defs[d].np == nodes[n].n {
+            nodes[n].k = if nodes[n].n == 0 { N_DEF } else { N_APPLY };
+            nodes[n].a = d;
+            return;
+        }
+        if k == N_INSTREF { fail(nodes[n].line, str("no operator ", name_text(nm), " in that instance")); }
+        nodes[n].k = N_TEMPORAL;   // WF_vars(A) and other unknowns; b keeps the name, c = 3
+        nodes[n].b = nm;
+        nodes[n].c = 3;
+        nodes[n].a = -1;
+        return;
+    }
+    if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
+        let mark = scope.len;
+        for i in 0..nodes[n].n {
+            let b = kid(n, i);
+            resolve(nodes[b].b);
+            scope.push(nodes[b].a);
+        }
+        resolve(nodes[n].a);
+        scope.resize(mark);
+        return;
+    }
+    if k == N_SETFILTER || k == N_CHOOSE {
+        let b = nodes[n].a;
+        resolve(nodes[b].b);
+        scope.push(nodes[b].a);
+        resolve(nodes[n].b);
+        scope.pop();
+        return;
+    }
+    if k == N_EXC {
+        for i in 0..nodes[n].n { resolve(kid(n, i)); }
+        scope.push(AT_NAME);   // the new value sees @
+        resolve(nodes[n].b);
+        scope.pop();
+        return;
+    }
+    if k == N_AT {
+        nodes[n].b = hops_to(AT_NAME);
+        if nodes[n].b < 0 { fail(nodes[n].line, "@ outside an EXCEPT value"); }
+        return;
+    }
+    if k == N_PRIME || k == N_UNCHANGED {
+        prime_depth += 1;
+        resolve(nodes[n].a);
+        prime_depth -= 1;
+        return;
+    }
+    // everything else: resolve the children
+    for i in 0..nodes[n].n { resolve(kid(n, i)); }
+    if a_ref(n) { resolve(nodes[n].a); }
+    if b_ref(k) { resolve(nodes[n].b); }
+    if k == N_IF { resolve(nodes[n].c); }
+}
+
+// Instances bottom up: constant modules once (shared), then the root.
+fn build_all(root_mod: i64) {
+    for m in 0..mods.len {
+        if m != root_mod && mod_is_const(m) { mods[m].inst = build_instance(m, -1, 0, 0); }
+    }
+    collect_vars(root_mod);
+    root_inst = insts.len;   // the index build_instance is about to use
+    build_instance(root_mod, -1, 0, 0);
+}
+
+// A node is constant when it reads no state and every name it uses is bound
+// inside it: its value is computed once and cached on the node.
+recursive fn statefree(d: i64) -> bool {
+    if defs[d].sf == 0 {
+        defs[d].sf = 3;   // in progress: assume state-free for recursion
+        let save = sbase;
+        sbase = scope.len;
+        defs[d].sf = if konst_walk(defs[d].body, true) { 1 } else { 2 };
+        scope.resize(sbase);
+        sbase = save;
+    }
+    return defs[d].sf != 2;
+}
+
+// With params_ok, names bound outside the node are allowed (a definition
+// body's parameters); otherwise they make the node non-constant.
+recursive fn konst_walk(n: i64, params_ok: bool) -> bool {
+    let k = nodes[n].k;
+    if k == N_VAR || k == N_PRIME || k == N_ENABLED || k == N_UNCHANGED || k == N_AT || k == N_TEMPORAL
+        || k == N_NAME || k == N_BOXACT || k == N_INSTREF { return false; }
+    if k == N_BOUND { return params_ok || in_scope(nodes[n].a); }
+    if k == N_NUM || k == N_CONSTV || k == N_NAT { return true; }
+    if k == N_DEF { return statefree(nodes[n].a); }
+    if k == N_SUBST {
+        let save = sbase;
+        sbase = scope.len;
+        let ok = konst_walk(nodes[n].a, false);
+        sbase = save;
+        return ok;
+    }
+    if k == N_APPLY {
+        for i in 0..nodes[n].n { if !konst_walk(kid(n, i), params_ok) { return false; } }
+        return statefree(nodes[n].a);
+    }
+    if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
+        let mark = scope.len;
+        var ok = true;
+        for i in 0..nodes[n].n {
+            let b = kid(n, i);
+            if !konst_walk(nodes[b].b, params_ok) { ok = false; }
+            scope.push(nodes[b].a);
+        }
+        if ok { ok = konst_walk(nodes[n].a, params_ok); }
+        scope.resize(mark);
+        return ok;
+    }
+    if k == N_SETFILTER || k == N_CHOOSE {
+        let b = nodes[n].a;
+        if !konst_walk(nodes[b].b, params_ok) { return false; }
+        scope.push(nodes[b].a);
+        let ok = konst_walk(nodes[n].b, params_ok);
+        scope.pop();
+        return ok;
+    }
+    for i in 0..nodes[n].n { if !konst_walk(kid(n, i), params_ok) { return false; } }
+    if a_ref(n) && !konst_walk(nodes[n].a, params_ok) { return false; }
+    if b_ref(k) && !konst_walk(nodes[n].b, params_ok) { return false; }
+    if k == N_IF && !konst_walk(nodes[n].c, params_ok) { return false; }
+    return true;
+}
+
+// Nodes below first_resolved are the parsed templates, never evaluated.
+var first_resolved: i64 = 0;
+fn mark_constants() {
+    for n in first_resolved..nodes.len {
+        let k = nodes[n].k;
+        if k == N_NUM || k == N_CONSTV || k == N_BINDER || k == N_FIELD || k == N_EXC || k == N_ARM
+            || k == N_INSTDECL || k == N_SUBSTDECL { continue; }
+        scope.clear();
+        sbase = 0;
+        nodes[n].isk = if konst_walk(n, false) { 1 } else { 0 };
+    }
+    scope.clear();
+}
+
+// The variables a node reads, and those it reads primed (cached bit masks).
+recursive fn read_mask(n: i64) -> u64 {
+    if nodes[n].rm >= 0 { return nodes[n].rm as! u64; }
+    nodes[n].rm = 0;   // in progress
+    let k = nodes[n].k;
+    var m: u64 = 0;
+    if k == N_VAR { m = 1 << (nodes[n].a as! u64); }
+    else if k == N_SUBST { m = read_mask(nodes[n].a); }
+    else if k == N_DEF { m = read_mask(defs[nodes[n].a].body); }
+    else {
+        if k == N_APPLY { m = read_mask(defs[nodes[n].a].body); }
+        for i in 0..nodes[n].n { m |= read_mask(kid(n, i)); }
+        if a_ref(n) { m |= read_mask(nodes[n].a); }
+        if b_ref(k) { m |= read_mask(nodes[n].b); }
+        if k == N_IF { m |= read_mask(nodes[n].c); }
+    }
+    nodes[n].rm = m as! i64;
+    return m;
+}
+recursive fn prime_mask(n: i64) -> u64 {
+    if nodes[n].pm >= 0 { return nodes[n].pm as! u64; }
+    nodes[n].pm = 0;
+    let k = nodes[n].k;
+    var m: u64 = 0;
+    if k == N_PRIME || k == N_UNCHANGED { m = read_mask(nodes[n].a); }
+    else if k == N_VAR || k == N_ENABLED { m = 0; }
+    else if k == N_SUBST { m = prime_mask(nodes[n].a); }
+    else if k == N_DEF { m = prime_mask(defs[nodes[n].a].body); }
+    else {
+        if k == N_APPLY { m = prime_mask(defs[nodes[n].a].body); }
+        for i in 0..nodes[n].n { m |= prime_mask(kid(n, i)); }
+        if a_ref(n) { m |= prime_mask(nodes[n].a); }
+        if b_ref(k) { m |= prime_mask(nodes[n].b); }
+        if k == N_IF { m |= prime_mask(nodes[n].c); }
+    }
+    nodes[n].pm = m as! i64;
+    return m;
+}
+
+// ---------------------------------------------------------------- loading
+var invariants: i64[>..] = [];   // definition ids
+var constraints: i64[>..] = [];  // state constraint definition ids
+var view_def: i64 = -1;          // VIEW definition id, or -1
+var props: i64[>..] = [];        // definition ids whose body is [][A]_v
+var tprops: i64[>..] = [];       // definition ids of the temporal properties (load_temporal expands them)
+var spec_def: i64 = -1;          // the definition of the specification
+var init_n: i64 = -1;            // the Init and Next nodes
+var next_n: i64 = -1;
+var t_lex: f64 = 0.0;
+var t_parsed: f64 = 0.0;
+var t_resolved: f64 = 0.0;
+var t_marked: f64 = 0.0;
+var t_assumed: f64 = 0.0;
+var t_parse: f64 = 0.0;
+
+fn load(path: const u8[:]) -> i64 {
+    let from = src.len;
+    if !read_file(path, src) { return -1; }
+    src.push('\n');
+    file_names.append(path);
+    file_ends.push(file_names.len);
+    let t0 = toks.len;
+    lex(from);
+    return t0;
+}
+
+fn def_named(s: const u8[:]) -> i64 {
+    let nm = name_of(s);
+    let d = if nm >= 0 { def_in(root_inst, nm) } else { -1 };
+    if d < 0 { fail(0, str("no definition ", s)); }
+    return d;
+}
+
+// Loads the spec and its modules (the arguments from a0: spec, cfg, library dirs), resolves
+// them, evaluates the ASSUMEs, and reads the cfg into init_n, next_n, invariants and props.
+// The library directories, separated by spaces (set before load_model).
+var libs_text: u8[>..] = [];
+fn lib_count() -> i64 {
+    var n: i64 = 0;
+    var in_tok = false;
+    for c in libs_text { if c == ' ' { in_tok = false; } else if !in_tok { in_tok = true; n += 1; } }
+    return n;
+}
+fn lib_tok(i: i64) -> const u8[:] {
+    var k: i64 = -1;
+    var j: i64 = 0;
+    while j < libs_text.len {
+        if libs_text[j] == ' ' { j += 1; continue; }
+        var e = j;
+        while e < libs_text.len && libs_text[e] != ' ' { e += 1; }
+        k += 1;
+        if k == i { return libs_text[j..e]; }
+        j = e;
+    }
+    return libs_text[0..0];
+}
+
+var spec_leaves: i64[>..] = [];
+// The Init and □[Next]_v conjuncts of a specification, through ∧ and definitions without parameters;
+// fairness (and ∀ over it) is left to load_temporal.
+recursive fn flatten_spec(n: i64) {
+    let k = nodes[n].k;
+    if k == N_AND { for i in 0..nodes[n].n { flatten_spec(kid(n, i)); } return; }
+    if k == N_DEF && has_temporal_top(n) { flatten_spec(defs[nodes[n].a].body); return; }
+    if k == N_TEMPORAL || (k == N_FORALL && has_temporal_top(nodes[n].a)) { return; }
+    // a conjunct that is TRUE, itself or by a definition (a fairness that was taken out)
+    if k == N_CONSTV && nodes[n].a == v_true { return; }
+    if k == N_DEF && nodes[defs[nodes[n].a].body].k == N_CONSTV && nodes[defs[nodes[n].a].body].a == v_true { return; }
+    spec_leaves.push(n);
+}
+// Does the formula n state something temporal at its top (so a definition is looked through, and Init is not)?
+recursive fn has_temporal_top(n: i64) -> bool {
+    let k = nodes[n].k;
+    if k == N_TEMPORAL || k == N_BOXACT || k == N_LEADSTO { return true; }
+    if k == N_DEF { return has_temporal_top(defs[nodes[n].a].body); }
+    if k == N_FORALL { return has_temporal_top(nodes[n].a); }
+    if k == N_AND { for i in 0..nodes[n].n { if has_temporal_top(kid(n, i)) { return true; } } }
+    return false;
+}
+
+fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
+
+    // Modules: the spec, then what it EXTENDS (looked up beside it and in the
+    // library directories), parsed dependencies first.
+    var starts: i64[>..] = [];
+    let t0 = load(spec_path);
+    if t0 < 0 { print("cannot read ", spec_path); exit(2); }
+    starts.push(t0);
+    var dir: u8[>..] = [];
+    var slash = spec_path.len - 1;
+    while slash >= 0 && spec_path[slash] != '/' && spec_path[slash] != '\\' { slash -= 1; }
+    dir.append(spec_path[..slash + 1]);
+    // Every module named by EXTENDS or INSTANCE, each loaded once.
+    var wanted: i64[>..] = [];
+    var qi: i64 = 0;
+    while qi < starts.len {
+        var j = starts[qi];
+        qi += 1;
+        var in_ext = false;
+        while toks[j].k != T_END {
+            let t = toks[j];
+            j += 1;
+            if t.k != T_ID { continue; }
+            if t.col == 0 { in_ext = false; }
+            let w = src[t.a..t.b];
+            if w == "EXTENDS" { in_ext = true; continue; }
+            var r = t;
+            if w == "INSTANCE" && toks[j].k == T_ID { r = toks[j]; } else if !in_ext { continue; }
+            let m = src[r.a..r.b];
+            if m == "Naturals" || m == "Integers" || m == "FiniteSets" || m == "Sequences" || m == "TLC" { continue; }
+            let mid = name_id(r.a, r.b);
+            var seen = false;
+            for x in wanted { if x == mid { seen = true; } }
+            if seen { continue; }
+            wanted.push(mid);
+            var ok = false;
+            var p: u8[>..] = [];
+            for d in 0..lib_count() + 1 {
+                p.clear();
+                if d == 0 { p.append(dir); } else { p.append(lib_tok(d - 1)); p.push('/'); }
+                p.append(name_text(mid));
+                p.append(".tla");
+                let ts = load(p);
+                if ts >= 0 { starts.push(ts); ok = true; break; }
+            }
+            if !ok { print("cannot find module ", name_text(mid)); exit(2); }
+        }
+    }
+    t_lex = clock();
+    let has_cfg = cfg_path.len > 0;
+    let ct = if has_cfg { load(cfg_path) } else { -1 };
+    if has_cfg && ct < 0 { print("cannot read ", cfg_path); exit(2); }
+    var mi = starts.len - 1;
+    while mi >= 0 { pos = starts[mi]; parse_module(); mi -= 1; }
+    // The values of the constants: CONSTANT name = value, or name <- Operator
+    if has_cfg {
+        var ci = ct;
+        var in_const = false;
+        while toks[ci].k != T_END {
+            let ts = toks[ci];
+            let w = src[ts.a..ts.b];
+            if ts.k == T_ID && (w == "CONSTANT" || w == "CONSTANTS") { in_const = true; ci += 1; continue; }
+            if ts.k == T_ID && (w == "SPECIFICATION" || w == "INVARIANT" || w == "INVARIANTS" || w == "PROPERTY" || w == "PROPERTIES"
+                || w == "INIT" || w == "NEXT" || w == "SYMMETRY" || w == "CONSTRAINT" || w == "CONSTRAINTS" || w == "VIEW") { in_const = false; }
+            if !in_const { ci += 1; continue; }
+            if ts.k != T_ID { fail(ts.line, str("cfg: unexpected '", w, "'")); }
+            let cn = name_id(ts.a, ts.b);
+            var body: i64 = 0;
+            if toks[ci + 1].k == T_EQ {
+                pos = ci + 2;
+                fence = -1;
+                cfg_mode = true;
+                body = parse_expr(0);
+                cfg_mode = false;
+                ci = pos;
+            } else if toks[ci + 1].k == T_LARROW && toks[ci + 2].k == T_ID {
+                // CONSTANT c <- Op: c is a copy of the definition Op (its parameters and body)
+                let on = name_id(toks[ci + 2].a, toks[ci + 2].b);
+                var tr: i64 = -1;
+                for r in 0..rawdefs.len { if rawdefs[r].name == on && rawdefs[r].body >= 0 && tr < 0 { tr = r; } }
+                if tr < 0 { fail(ts.line, str("cfg: no operator ", name_text(on))); }
+                for r in 0..rawdefs.len {
+                    if rawdefs[r].name == cn && rawdefs[r].body < 0 {
+                        rawdefs[r].p0 = rawdefs[tr].p0;
+                        rawdefs[r].np = rawdefs[tr].np;
+                        rawdefs[r].body = rawdefs[tr].body;
+                    }
+                }
+                ci += 3;
+                continue;
+            } else { fail(ts.line, str("cfg: expected = or <- after ", w)); }
+            var found = false;
+            for r in 0..rawdefs.len { if rawdefs[r].name == cn && rawdefs[r].body < 0 && !found { rawdefs[r].body = body; found = true; } }
+            if !found { fail(ts.line, str("cfg: ", w, " is not a constant of the specification")); }
+        }
+        for r in 0..rawdefs.len {
+            if rawdefs[r].body < 0 { fail(0, str("the cfg gives no value to the constant ", name_text(rawdefs[r].name))); }
+        }
+    }
+    t_parsed = clock();
+    first_resolved = nodes.len;
+    build_all(mods.len - 1);   // the spec is parsed last
+    t_resolved = clock();
+    mark_constants();
+    t_marked = clock();
+    nv = var_names.len;
+    if nv > 63 { fail(0, "more than 63 variables (UNCHANGED masks are u64)"); }
+    for v in 0..nv { cur.push(-1); nxt.push(-1); }
+
+    for a in assumes { if !eval_bool(a, -1) { fail(nodes[a].line, "ASSUME is false"); } }
+    t_assumed = clock();
+
+    // The config: SPECIFICATION, INVARIANT(S), PROPERTY(IES); its constants were read above.
+    var spec: i64 = -1;
+    var cfg_init: i64 = -1;
+    var cfg_next: i64 = -1;
+    if has_cfg {
+        var i = ct;
+        var mode = 0;
+        while toks[i].k != T_END {
+            let s = if toks[i].k == T_ID { src[toks[i].a..toks[i].b] } else { "" };   // a number token holds its value, not a span
+            if s == "SPECIFICATION" { mode = 1; }
+            else if s == "INVARIANT" || s == "INVARIANTS" { mode = 2; }
+            else if s == "PROPERTY" || s == "PROPERTIES" { mode = 3; }
+            else if s == "INIT" { mode = 4; }
+            else if s == "NEXT" { mode = 5; }
+            else if s == "CONSTANT" || s == "CONSTANTS" { mode = 6; }
+            else if s == "CONSTRAINT" || s == "CONSTRAINTS" { mode = 7; }
+            else if s == "VIEW" { mode = 8; }
+            else if s == "SYMMETRY" { fail(toks[i].line, str("cfg: unsupported ", s)); }
+            else if mode == 1 { spec = def_named(s); }
+            else if mode == 4 { cfg_init = def_named(s); }
+            else if mode == 5 { cfg_next = def_named(s); }
+            else if mode == 2 { invariants.push(def_named(s)); }
+            else if mode == 7 { constraints.push(def_named(s)); }
+            else if mode == 8 { view_def = def_named(s); }
+            else if mode == 3 {
+                let d = def_named(s);
+                if nodes[defs[d].body].k == N_BOXACT { props.push(d); }
+                else { tprops.push(d); }
+            }
+            i += 1;
+        }
+    } else {
+        cfg_init = def_named("Init");
+        cfg_next = def_named("Next");
+    }
+    if spec >= 0 {
+        // Spec == Init ∧ □[Next]_vars ∧ WF_vars(A) ∧ ...
+        spec_def = spec;
+        spec_leaves.clear();
+        flatten_spec(defs[spec].body);
+        var box_n: i64 = -1;
+        init_n = -1;
+        for l in spec_leaves {
+            if nodes[l].k == N_BOXACT { box_n = l; }
+            else if init_n < 0 { init_n = l; }
+            else { fail(nodes[l].line, "Spec must be Init /\\ [][Next]_vars /\\ WF_vars(A) ..."); }
+        }
+        if init_n < 0 || box_n < 0 { fail(nodes[defs[spec].body].line, "Spec must be Init /\\ [][Next]_vars"); }
+        next_n = nodes[box_n].a;
+    } else {
+        if cfg_init < 0 || cfg_next < 0 { fail(0, "cfg needs SPECIFICATION, or INIT and NEXT"); }
+        init_n = defs[cfg_init].body;
+        next_n = defs[cfg_next].body;
+    }
+}

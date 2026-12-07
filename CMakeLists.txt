@@ -12,7 +12,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
 option(GOOSE_UNITY_BUILD "Compile the compiler as a single translation unit" OFF)
 
-set(goose_tu_sources
+set(goose_core_tu_sources
     src/tu_ast.cpp
     src/tu_parser.cpp
     src/tu_tc_types.cpp
@@ -27,6 +27,10 @@ set(goose_tu_sources
     src/tu_cg_stmts.cpp
     src/tu_cg_nodes.cpp
     src/tu_cg_emit.cpp
+)
+
+set(goose_tu_sources
+    ${goose_core_tu_sources}
     src/tu_lsp.cpp
 )
 
@@ -118,8 +122,7 @@ add_executable(goose
 if(GOOSE_UNITY_BUILD)
     target_compile_definitions(goose PRIVATE GOOSE_UNITY=1)
 else()
-    target_sources(goose PRIVATE ${goose_tu_sources})
-    target_precompile_headers(goose PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/includes.h>)
+    target_sources(goose PRIVATE src/tu_lsp.cpp)
     set_source_files_properties(
         src/runtime_inline.cpp
         src/process.cpp
@@ -297,18 +300,48 @@ else()
     target_compile_options(goose PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 endif()
 
+if(NOT GOOSE_UNITY_BUILD)
+    # Compile the 14 shared compiler TUs and the PCH once, reusing them across
+    # `goose` and `goose_lsp_test` instead of compiling every TU twice.
+    add_library(goose_core OBJECT ${goose_core_tu_sources})
+    foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS)
+        set_property(TARGET goose_core PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
+    endforeach()
+    target_precompile_headers(goose_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/includes.h>)
+    target_precompile_headers(goose REUSE_FROM goose_core)
+    target_sources(goose PRIVATE $<TARGET_OBJECTS:goose_core>)
+endif()
+
 option(GOOSE_BUILD_LSP_TESTS "Build deterministic language server tests" OFF)
 if(GOOSE_BUILD_LSP_TESTS)
-    get_target_property(goose_lsp_sources goose SOURCES)
-    list(REMOVE_ITEM goose_lsp_sources src/main.cpp src/tu_lsp.cpp)
-    add_executable(goose_lsp_test test/lsp_server.cpp ${goose_lsp_sources})
+    if(GOOSE_UNITY_BUILD)
+        get_target_property(goose_lsp_sources goose SOURCES)
+        list(REMOVE_ITEM goose_lsp_sources src/main.cpp src/tu_lsp.cpp)
+        add_executable(goose_lsp_test test/lsp_server.cpp ${goose_lsp_sources})
+    else()
+        add_executable(goose_lsp_test
+            test/lsp_server.cpp
+            src/runtime_inline.cpp
+            src/process.cpp
+            src/version.cpp
+            src/progress.cpp
+            src/jit_runtime.c
+            $<TARGET_OBJECTS:goose_core>
+        )
+        set_source_files_properties(
+            src/runtime_inline.cpp
+            src/process.cpp
+            src/version.cpp
+            src/progress.cpp
+            src/jit_runtime.c
+            PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+        )
+        target_precompile_headers(goose_lsp_test REUSE_FROM goose_core)
+    endif()
     foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
         set_property(TARGET goose_lsp_test PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
     endforeach()
-    if(NOT GOOSE_UNITY_BUILD)
-        target_precompile_headers(goose_lsp_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/includes.h>)
-    endif()
-    add_dependencies(goose_lsp_test tcc_runtime)
+    add_dependencies(goose_lsp_test tcc_runtime goose_version)
     enable_testing()
     add_test(NAME lsp_call_hierarchy COMMAND goose_lsp_test
         "${CMAKE_CURRENT_SOURCE_DIR}/stdlib" "${CMAKE_CURRENT_BINARY_DIR}/lsp_calls.goose")

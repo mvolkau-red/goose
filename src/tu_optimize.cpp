@@ -18,6 +18,10 @@ void RunAuditReport(Ast &ast, FILE *msgs) {
     AuditReport(ast, msgs);
 }
 
+void RunAuditPolicy(Ast &ast, const string &policy_path) {
+    AuditCheckPolicy(ast, policy_path);
+}
+
 OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs) {
     Optimizer opt(ast, optlevel);
     if (dumpspecs) opt.DumpSpecs(*dumpspecs);

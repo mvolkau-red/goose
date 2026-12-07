@@ -147,9 +147,20 @@ measured with `bench/compile_cost.py`.
 - `dust`: the DUST notation (reader, compact/pretty/JSON writers, lossless to JSON) and typed
   `dust::read<T>`/`write<T>` with no tree and no per-field allocation; errors name the path.
   `derive` holds the field and variant walks both formats share.
-- `--audit`: the extern and trusted functions a program reaches, by file.
-- `#import_file "path" as name;`: the files a `#run` may read, part of its cache key; undeclared
-  reads warn, or fail under strict mode.
+- `--audit` & `--audit-policy <file>`: reports reachable `extern`/`trusted` functions by file and
+  enforces first-match-wins allow/deny policy rules (`stdlib`, `package`, `*`, path substrings).
+- `stdlib/cap.goose`: sealed capability handles (`RootCap`, `Fs`, `Clock`, `Rng`, `Net`) with
+  directory-jail & attenuation helpers pairing with `--audit-policy`.
+- `#import_file "path" as name;` and `#import_dir "path";`: declare file and directory read
+  capabilities for `#run` under `--comptime-strict` with cache invalidation on edit.
+- Contextual top-level `expect <expr>;` & `@expect pure fn` (`--expects`), batched and content-cached
+  in `GOOSE_HOME/expects/`.
+- `goose sim [--seed N] [--steps N] [--trace out.jsonl] [--verify-tla Spec.tla]` + `stdlib/sim.goose`
+  (deterministic baton scheduler, virtual clock, SplitMix64 PRNG, fault injection, V4 check fire
+  counters `sim::verify_fired`, JSONL trace recorder) + internalized TLA+ model checker in
+  `tools/tla/` (`ModelValue`, `Sequences`, `TLC :>/@@`, `CONSTRAINT`/`VIEW`, `--trace` validation).
+- Shared `goose_core` CMake `OBJECT` library + PCH reuse across `goose` and `goose_lsp_test`
+  (2x faster header rebuilds).
 
 **Networking and worker mailboxes**
 - `packages/tcp` (upstream PR 383's blocking TCP package) plus `tcp::watch(fd)` for waking idle

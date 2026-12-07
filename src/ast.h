@@ -2745,6 +2745,7 @@ struct Ast {
         bool value = false;
         string type;
         vector<pair<string, string>> files;   // `#import_file`s above it: (name, path as written).
+        vector<string> dirs;                  // `#import_dir`s above it: directory paths as written.
     };
     // `name` is how the text's file is called in diagnostics; the hook may change it.
     function<string(ComptimeRequest &, string &name)> comptime;

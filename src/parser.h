@@ -29,6 +29,7 @@ struct Parser {
     vector<Import> imports;          // Imports encountered, for the driver.
     // `#import_file "path" as name;` (name, path), for the programs of `#run`s alone.
     vector<pair<string, string>> inputs;
+    vector<string> dirinputs;
     // `#insert #run`: makes the text a run emitted a file of the program, for
     // the parser to read as this one's own declarations, and gives its index
     // in Ast::sources (ParseProgram). `runs` counts this file's directives.
@@ -665,6 +666,30 @@ struct Parser {
             ParseStructDecl(false, true, std::move(notes), notedoc);
             return;
         }
+        if (lex.tok == T_IDENT && lex.attr == "expect" && notes.empty()) {
+            lex.Next();
+            auto cond = ParseExpr();
+            Expect(T_SEMI, "expect");
+            auto sf = new SFunction();
+            ast.functions.push_back(sf);
+            sf->line = line;
+            sf->end = PrevEnd();
+            sf->ispure = true;
+            sf->name = ast.Intern(cat("__gs_expect_", ast.functions.size()));
+            sf->ns = curns;
+            sf->qname = ast.QualifiedName(sf->ns, sf->name);
+            sf->notes.push_back({ "expect", "", line });
+            sf->has_rets = true;
+            sf->rets.push_back(ast.NewType(TY_BOOL, line));
+            auto ret = New<Return>(line);
+            ret->vals.push_back(cond);
+            auto b = New<Block>(line);
+            b->stmts.push_back(ret);
+            sf->body = b;
+            ast.NS(sf->ns).functionmap[sf->name].push_back(sf);
+            ast.topdecls.push_back(Finish(New<FnDecl>(line, sf)));
+            return;
+        }
         if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtPure()) goto fndecl;
         switch (lex.tok) {
             case T_STRUCT: ParseStructDecl(false, false, std::move(notes), notedoc); return;
@@ -986,6 +1011,7 @@ struct Parser {
         if (!ast.comptime || !addsource) return false;
         if (tentative) Error("#run in a place the parser tries before it knows what it is");
         rq.files = inputs;
+        rq.dirs = dirinputs;
         for (auto &imp : imports) {
             Append(rq.imports, "import ", imp.relative ? "." : "");
             for (auto c : imp.path) rq.imports += c == '/' ? '.' : c;
@@ -1039,6 +1065,7 @@ struct Parser {
         lex.Next();
         if (lex.tok == T_IMPORT) return ParseImport(line, true);
         if (AtWord("import_file")) return ParseImportFile();
+        if (AtWord("import_dir")) return ParseImportDir();
         Ast::ComptimeRequest rq;
         if (lex.tok == T_TAGSTR) {
             rq = MakeTaggedRequest(line, lex.stag, lex.sval);
@@ -1059,6 +1086,18 @@ struct Parser {
         sub.ParseTop();
         imports.insert(imports.end(), sub.imports.begin(), sub.imports.end());
         inputs.insert(inputs.end(), sub.inputs.begin(), sub.inputs.end());
+        dirinputs.insert(dirinputs.end(), sub.dirinputs.begin(), sub.dirinputs.end());
+    }
+
+    // `#import_dir "path";`: grants Tier-2 `#run` read capability to files inside `path`.
+    void ParseImportDir() {
+        lex.Next();
+        if (lex.tok != T_STRLIT) Error("expected a directory path string after #import_dir");
+        auto path = string(lex.sval);
+        lex.Next();
+        if (IsNext(T_AS)) (void)ExpectIdent("#import_dir");
+        Expect(T_SEMI, "#import_dir");
+        dirinputs.push_back(std::move(path));
     }
 
     // `#import_file "path" as name;`: the file a #run's program may read, which the program

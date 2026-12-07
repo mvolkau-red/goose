@@ -1,0 +1,2602 @@
+// tla2goose: a TLA+ to Goose compiler for the specs tlc.goose checks.
+//
+//   tla2goose [--unroll N] Spec.tla Spec.cfg [libdir ...]  >  checker.goose
+//
+// The front end, the value layer and the evaluator are the interpreter's. The compiler
+// is the interpreter run on partial knowledge: every node is evaluated with the constants
+// known and the state unknown. What is known (constants, bound names that range over a
+// constant set and are unrolled) folds to a value id, by calling the interpreter's own eval;
+// what is not emits Goose that does the same thing at search time. The action walker
+// (act) becomes code the same way: each conjunct is emitted, and the rest of the
+// conjunction (the continuation stack) is emitted inside it, so that a failing guard is
+// a skipped `if` and no tree is walked at run time. Whether a variable is assigned is
+// known statically at every point of the code.
+//
+// The generated program imports vals (the value table) and engine (search, workers,
+// traces) and defines the engine's hooks. Values stay hash-consed ids ("tier 1").
+
+import std;
+import os;
+import vals;
+import front;
+import interp;
+import state;
+import comptime;
+
+// The evaluator's ENABLED is the action walker's, which the compiler does not have; it never evaluates a
+// node that depends on the state.
+fn enabled_hook(n: i64, env: i64) -> bool { fail(nodes[n].line, "ENABLED at generation"); return false; }
+
+// ---------------------------------------------------------------- output
+var g: u8[>..<] = [];        // the function being generated
+var prog: u8[>..<] = [];     // finished functions
+var nt: i64 = 0;             // temp counter: t<n> value ids, b<n> bools, i<n> integers
+var unroll: i64 = 2;         // in action code, a constant set of at most this many elements is unrolled
+var vunroll: i64 = 0;        // the same in predicates (value mode and ENABLED)
+var g_unroll: i64 = 2;       // the limit in force: unroll, or vunroll inside a predicate
+
+fn tmpn() -> i64 { nt += 1; return nt; }
+
+// Value ids the generated code names as constants c<id>: replayed in id order at start-up.
+var used: bool[>..<] = [];
+recursive fn use_id(v: i64) {
+    while used.len <= v { used.push(false); }
+    if used[v] { return; }
+    used[v] = true;
+    let k = vk(v);
+    if k == V_SET || k == V_FUN { for i in 0..vlen(v) { use_id(velem(v, i)); } }
+}
+
+fn wesc(s: const u8[:]) {
+    for c in s {
+        if c == '"' || c == '\\' { g.push('\\'); g.push(c); }
+        else if c == '\n' { g.append("\\n"); }
+        else { g.push(c); }
+    }
+}
+// "file:line: " of a node, inside a string literal
+fn wloc(n: i64) {
+    let line = nodes[n].line;
+    let f = line >> 20;
+    if line <= 0 || f >= file_ends.len { return; }
+    let from = if f == 0 { 0 } else { file_ends[f - 1] };
+    wesc(file_names[from..file_ends[f]]);
+    format(g, ":", line & 1048575, ": ");
+}
+// a runtime error statement
+fn wfail(n: i64, what: const u8[:]) {
+    g.append("fail(0, \"");
+    wloc(n);
+    wesc(what);
+    g.append("\");\n");
+}
+
+// ---------------------------------------------------------------- symbolic values
+let K_CONST = 0;   // x = a value id, known now
+let K_ID = 1;      // t<x>: a value id computed at run time
+let K_BOOL = 2;    // b<x>: a bool
+let K_INT = 3;     // i<x>: an i64, not interned
+
+fn wref(k: i64, x: i64) {        // as a value id
+    if k == K_CONST { use_id(x); format(g, "c", x); }
+    else if k == K_ID { format(g, "t", x); }
+    else if k == K_BOOL { format(g, "(if b", x, " { 1 } else { 0 })"); }
+    else { format(g, "mk_int(n", x, ")"); }
+}
+// shortcut: a guard that is no boolean counts as false, where the interpreter stops with "not a boolean"; check
+// the type of the value (vk) where a spec has such a guard, or in a --debug build.
+fn wbool(k: i64, x: i64) {
+    if k == K_CONST { g.append(if x == v_true { "true" } else { "false" }); }
+    else if k == K_ID { format(g, "(t", x, " == 1)"); }
+    else if k == K_BOOL { format(g, "b", x); }
+    else { g.append("false"); }
+}
+fn wint(k: i64, x: i64) {
+    if k == K_CONST { format(g, "(", vh[x].off, ")"); } else { format(g, "n", x); }
+}
+// a bool temp from an expression the caller writes between begin_bool and end_stmt
+fn begin_bool() -> i64 { let b = tmpn(); format(g, "let b", b, ": bool = "); return b; }
+fn begin_id() -> i64 { let t = tmpn(); format(g, "let t", t, ": i64 = "); return t; }
+fn begin_int() -> i64 { let i = tmpn(); format(g, "let n", i, ": i64 = "); return i; }
+fn end_stmt() { g.append(";\n"); }
+
+fn const_bool(b: bool) -> i64 { return if b { v_true } else { v_false }; }
+
+// ---------------------------------------------------------------- what is known
+// The compile-time environment: the interpreter's chain of bound names, each now a
+// known value or the name of a Goose local.
+struct CEnt { name: i64, k: i64, x: i64, up: i64 }
+var cenv: CEnt[>..<] = [];
+fn cpush(name: i64, k: i64, x: i64, up: i64) -> i64 {
+    cenv.push(CEnt { name: name, k: k, x: x, up: up });
+    return cenv.len - 1;
+}
+fn clookup(hops: i64, env: i64) -> i64 {
+    var e = env;
+    for i in 0..hops { assert(e >= 0); e = cenv[e].up; }
+    assert(e >= 0);
+    return e;
+}
+
+// For a node: bit 63 when it reads or depends on the state, else the set of environment
+// entries (hops up from the node's environment) it reads.
+let DYN: u64 = 9223372036854775808;
+var sf_m: u64[>..<] = [];
+var sf_d: bool[>..<] = [];
+var sf_busy: bool[>..<] = [];   // sinfo is running on the node: a recursive operator calls itself
+
+fn shr(m: u64, s: i64) -> u64 { return (m & DYN) | ((m & ~DYN) >> (s as! u64)); }
+
+recursive fn sinfo(n: i64) -> u64 {
+    while sf_d.len < nodes.len { sf_d.push(false); sf_m.push(0); sf_busy.push(false); }
+    if sf_d[n] { return sf_m[n]; }
+    if sf_busy[n] { return DYN; }   // a call of a recursive operator inside itself: not known
+    sf_busy[n] = true;
+    let nd .= nodes[n];
+    let k = nd.k;
+    var m: u64 = 0;
+    if k == N_NUM || k == N_CONSTV || k == N_NAT { m = 0; }
+    else if k == N_BOUND || k == N_AT { m = if nd.b >= 63 { DYN } else { (1 as u64) << (nd.b as! u64) }; }
+    else if k == N_VAR || k == N_PRIME || k == N_ENABLED || k == N_UNCHANGED || k == N_BOXACT || k == N_TEMPORAL
+        || k == N_NAME || k == N_INSTREF { m = DYN; }
+    else if k == N_SUBST { m = sinfo(nd.a) & DYN; }
+    else if k == N_DEF { m = sinfo(defs[nd.a].body) & DYN; }
+    else if k == N_APPLY {
+        m = sinfo(defs[nd.a].body) & DYN;
+        for i in 0..nd.n { m |= sinfo(kid(n, i)); }
+    }
+    else if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
+        for i in 0..nd.n { m |= shr(sinfo(nodes[kid(n, i)].b), i); }
+        m |= shr(sinfo(nd.a), nd.n);
+    }
+    else if k == N_SETFILTER || k == N_CHOOSE {
+        m = sinfo(nodes[nd.a].b) | shr(sinfo(nd.b), 1);
+    }
+    else if k == N_EXCEPT {
+        m = sinfo(nd.a);
+        for i in 0..nd.n {
+            let ex = kid(n, i);
+            for j in 0..nodes[ex].n { m |= sinfo(kid(ex, j)); }
+            m |= shr(sinfo(nodes[ex].b), 1);
+        }
+    }
+    else {
+        for i in 0..nd.n { m |= sinfo(kid(n, i)); }
+        if a_ref(n) { m |= sinfo(nd.a); }
+        if b_ref(k) { m |= sinfo(nd.b); }
+        if k == N_IF { m |= sinfo(nd.c); }
+    }
+    sf_m[n] = m;
+    sf_d[n] = true;
+    sf_busy[n] = false;
+    return m;
+}
+
+// True when n's value is known: it reads no state and every entry it reads is known.
+fn is_static(n: i64, env: i64) -> bool {
+    var m = sinfo(n);
+    if m & DYN != 0 { return false; }
+    var e = env;
+    while m != 0 {
+        if m & 1 != 0 && cenv[e].k != K_CONST { return false; }
+        m = m >> 1;
+        if m != 0 { assert(e >= 0); e = cenv[e].up; }
+    }
+    return true;
+}
+
+var ftmp: i64[>..<] = [];
+// The value of a static node, by the interpreter.
+fn fold(n: i64, env: i64) -> i64 {
+    let mark = ftmp.len;
+    var e = env;
+    while e >= 0 { ftmp.push(e); e = cenv[e].up; }
+    let save = envs.len;
+    var r: i64 = -1;
+    var i = ftmp.len - 1;
+    while i >= mark {
+        let ce = cenv[ftmp[i]];
+        r = bind(ce.name, if ce.k == K_CONST { ce.x } else { -1 }, r);
+        i -= 1;
+    }
+    ftmp.resize(mark);
+    let v = eval(n, r);
+    envs.resize(save);
+    return v;
+}
+
+// ---------------------------------------------------------------- shapes (tier 2)
+// A state variable is one slot of the state (an id of the value table) unless TypeOK says more:
+//   a function over a constant domain [D -> T]: one group of slots per key (so f[k] with a
+//     known k is one slot, and [f EXCEPT ![k] = v] writes one slot, no function is built);
+//   a set over a constant universe U with at most 32 elements: one slot holding a bit mask.
+// The shapes are read off the invariants, not proved: a value that does not fit makes the
+// program stop with exit code 4, and cgtlc.sh then runs the program of tier 1.
+let SH_ATOM = 0;
+let SH_MASK = 1;
+let SH_ARR = 2;
+struct Shape { kind: i64, dom: i64, child: i64, size: i64 }   // dom: the keys (ARR) or the universe (MASK)
+var shapes: Shape[>..<] = [];
+struct VInfo { slot: i64, shape: i64 }
+var vinfo: VInfo[>..<] = [];
+var vset: bool[>..<] = [];
+var tier: i64 = 2;
+var ns: i64 = 0;               // slots in all
+
+let K_LOC = 4;     // x = a location in the state (see Loc): a variable, or a part of one
+let K_MASK = 5;    // m<x>: a set over a universe, as a u64 (mask_u[x] is the universe)
+
+struct Loc { v: i64, shape: i64, so: i64, dt: i64, src: i64 }   // slot vinfo[v].slot + so (+ t<dt> when dt > 0) of cur, nxt or st
+var locs: Loc[>..<] = [];
+var mask_u: i64[>..<] = [];
+var org_set: i64[>..<] = [];   // for a loop variable t<x> over a constant set: the set, else -1
+var org_j: i64[>..<] = [];     // and the loop counter j<n>
+fn set_org(x: i64, s: i64, j: i64) {
+    while org_set.len <= x { org_set.push(-1); org_j.push(-1); }
+    org_set[x] = s;
+    org_j[x] = j;
+}
+fn origin_pos(xk: i64, xx: i64, s: i64) -> i64 {   // the counter of the loop that makes t<xx> range over s, or -1
+    if xk != K_ID || xx >= org_set.len || org_set[xx] != s { return -1; }
+    return org_j[xx];
+}
+fn set_mu(m: i64, u: i64) {
+    while mask_u.len <= m { mask_u.push(-1); }
+    mask_u[m] = u;
+}
+fn new_loc(v: i64, shape: i64, so: i64, dt: i64, src: i64) -> i64 {
+    locs.push(Loc { v: v, shape: shape, so: so, dt: dt, src: src });
+    return locs.len - 1;
+}
+fn mk_shape(kind: i64, dom: i64, child: i64, size: i64) -> i64 {
+    shapes.push(Shape { kind: kind, dom: dom, child: child, size: size });
+    return shapes.len - 1;
+}
+var g_in_prop = false;        // generating a property: a primed expression is read after the successor is complete
+var g_cur: i64 = 0;            // 0: unprimed variables are read from cur; 3: from chk (invariants)
+fn curn() -> const u8[:] { return if g_cur == 3 { "chk" } else { "cur" }; }
+fn curv() -> const u8[:] { return if g_cur == 3 { "chk_ver" } else { "cur_ver" }; }
+fn wslot(src: i64, slot: i64, dt: i64) {
+    format(g, if src == 0 { curn() } else if src == 1 { "nxt" } else if src == 2 { "st" } else { "chk" }, "[", slot);
+    if dt > 0 { format(g, " + t", dt); }
+    g.append("]");
+}
+
+// The state variable a node stands for (through instance substitutions), or -1.
+fn var_of(n: i64) -> i64 {
+    var t = n;
+    while nodes[t].k == N_SUBST { t = nodes[t].a; }
+    if nodes[t].k == N_VAR { return nodes[t].a; }
+    return -1;
+}
+
+// The shape a set expression asks for.
+recursive fn shape_of_set(s: i64) -> i64 {
+    var t = s;
+    loop {
+        if nodes[t].k == N_SUBST { t = nodes[t].a; }
+        else if nodes[t].k == N_DEF { t = defs[nodes[t].a].body; }
+        else { break; }
+    }
+    if nodes[t].k == N_FUNCSET && is_static(nodes[t].a, -1) {
+        let d = fold(nodes[t].a, -1);
+        if vk(d) == V_SET && vlen(d) > 0 && vlen(d) <= 16 {
+            let c = shape_of_set(nodes[t].b);
+            let size = vlen(d) * shapes[c].size;
+            if size <= 32 { return mk_shape(SH_ARR, d, c, size); }
+        }
+    }
+    return 0;
+}
+
+// The type conjuncts `x ∈ T` and `x ⊆ S` of an invariant's top-level conjunction.
+recursive fn scan_types(n: i64) {
+    let k = nodes[n].k;
+    if k == N_AND { for i in 0..nodes[n].n { scan_types(kid(n, i)); } return; }
+    if k == N_DEF { scan_types(defs[nodes[n].a].body); return; }
+    if k == N_IN || k == N_SUBEQ {
+        let v = var_of(nodes[n].a);
+        if v < 0 || vset[v] { return; }
+        if k == N_IN {
+            let sh = shape_of_set(nodes[n].b);
+            if sh != 0 { vinfo[v].shape = sh; vset[v] = true; }
+        } else if is_static(nodes[n].b, -1) && !infinite_set(nodes[n].b) {
+            let u = fold(nodes[n].b, -1);
+            if vk(u) == V_SET && vlen(u) > 0 && vlen(u) <= 32 {
+                vinfo[v].shape = mk_shape(SH_MASK, u, 0, 1);
+                vset[v] = true;
+            }
+        }
+    }
+}
+
+fn layout_vars() {
+    shapes.push(Shape { kind: SH_ATOM, dom: 0, child: 0, size: 1 });
+    for v in 0..var_names.len { vinfo.push(VInfo { slot: 0, shape: 0 }); vset.push(false); }
+    if tier >= 2 { for i in 0..invariants.len { scan_types(defs[invariants[i]].body); } }
+    ns = 0;
+    for v in 0..var_names.len { vinfo[v].slot = ns; ns += shapes[vinfo[v].shape].size; }
+}
+
+// A location as a value: a leaf is read (a mask stays a mask), a function is rebuilt.
+recursive fn norm_loc(k: i64, x: i64) -> i64, i64 {
+    if k != K_LOC { return k, x; }
+    let l = locs[x];
+    let sh = shapes[l.shape];
+    if sh.kind == SH_MASK {
+        let m = tmpn();
+        format(g, "let m", m, ": u64 = ");
+        wslot(l.src, vinfo[l.v].slot + l.so, l.dt);
+        g.append(" as! u64;\n");
+        set_mu(m, sh.dom);
+        return K_MASK, m;
+    }
+    if sh.kind == SH_ATOM {
+        let t = begin_id();
+        wslot(l.src, vinfo[l.v].slot + l.so, l.dt);
+        end_stmt();
+        return K_ID, t;
+    }
+    let m = tmpn();
+    format(g, "let m", m, " = tmp.len;\n");
+    let cs = shapes[sh.child].size;
+    for i in 0..vlen(sh.dom) {
+        let ck, cx = norm_loc(K_LOC, new_loc(l.v, sh.child, l.so + i * cs, l.dt, l.src));
+        let pk, px = plain(ck, cx);
+        use_id(velem(sh.dom, i));
+        format(g, "tmp.push(c", velem(sh.dom, i), ");\ntmp.push(");
+        wref(pk, px);
+        g.append(");\n");
+    }
+    let t = begin_id();
+    format(g, "mk_fun(m", m, ")");
+    end_stmt();
+    return K_ID, t;
+}
+
+// A set as a mask becomes the set.
+fn plain(k: i64, x: i64) -> i64, i64 {
+    if k != K_MASK { return k, x; }
+    let u = mask_u[x];
+    use_id(u);
+    let t = begin_id();
+    format(g, "rt_mask_to_set(m", x, ", c", u, ")");
+    end_stmt();
+    return K_ID, t;
+}
+
+// The position of the key x in the domain dom, as a number (a known key) or a local.
+// Returns (k, p): K_CONST and the position, K_INT and a local, or -1 when a known key is no key.
+fn key_pos(dom: i64, xk: i64, xx: i64, at: i64, what: const u8[:]) -> i64, i64 {
+    if xk == K_CONST {
+        for i in 0..vlen(dom) { if velem(dom, i) == xx { return K_CONST, i; } }
+        return -1, 0;
+    }
+    let oj = origin_pos(xk, xx, dom);
+    if oj >= 0 {
+        let p = begin_int();
+        format(g, "j", oj);
+        end_stmt();
+        return K_INT, p;
+    }
+    use_id(dom);
+    let p = begin_int();
+    format(g, "rt_kpos(c", dom, ", ");
+    wref(xk, xx);
+    g.append(")");
+    end_stmt();
+    format(g, "if n", p, " < 0 { ");
+    wfail(at, what);
+    g.append("}\n");
+    return K_INT, p;
+}
+
+// The location of the part of l at the key x.
+fn loc_at(li: i64, xk: i64, xx: i64, at: i64, what: const u8[:]) -> i64 {
+    let l = locs[li];
+    let sh = shapes[l.shape];
+    let cs = shapes[sh.child].size;
+    let pk, px = key_pos(sh.dom, xk, xx, at, what);
+    if pk < 0 { wfail(at, what); return -1; }
+    if pk == K_CONST { return new_loc(l.v, sh.child, l.so + px * cs, l.dt, l.src); }
+    let d = tmpn();
+    format(g, "let t", d, ": i64 = ");
+    if l.dt > 0 { format(g, "t", l.dt, " + "); }
+    format(g, "n", px, " * ", cs);
+    end_stmt();
+    return new_loc(l.v, sh.child, l.so, d, l.src);
+}
+
+// ---- outlining: a definition without parameters or an instance substitution that is an
+// expression becomes a function of its own (sx<n>), emitted once and called where it is used:
+// the same expression is not generated in every disjunct of a property.
+var ol_key: i64[>..<] = [];     // node * 2 + primed
+var ol_fn: i64[>..<] = [];
+var nol: i64 = 0;
+var gstack: u8[>..<] = [];
+var gstack_marks: i64[>..<] = [];
+fn g_suspend() { gstack_marks.push(gstack.len); gstack.append(g); g.clear(); }
+fn g_resume() { let m = gstack_marks.pop(); g.clear(); g.append(gstack[m..gstack.len]); gstack.resize(m); }
+
+fn outline_ok(n: i64) -> bool {
+    if g_ehit >= 0 || initmode { return false; }
+    let body = if nodes[n].k == N_SUBST { nodes[n].a } else { defs[nodes[n].a].body };
+    // an expression that reads nxt (primed, or with ' inside) is only kept in a property, on a complete step:
+    // nxt_ver moves only at emit
+    if (primed || prime_mask(body) != 0) && (!g_in_prop || g_assigned != g_all) { return false; }
+    var t = body;
+    loop {
+        let k = nodes[t].k;
+        if k == N_SUBST { t = nodes[t].a; }
+        else if k == N_DEF { t = defs[nodes[t].a].body; }
+        else { break; }
+    }
+    let k = nodes[t].k;
+    return k != N_VAR && k != N_PRIME && k != N_INDEX && k != N_DOTF && k != N_BOUND && k != N_EXCEPT;
+}
+
+var has_loop_memo: i64[>..<] = [];     // per node: 0 unknown, 1 no, 2 yes
+recursive fn has_loop(n: i64) -> bool {
+    while has_loop_memo.len < nodes.len { has_loop_memo.push(0); }
+    if has_loop_memo[n] != 0 { return has_loop_memo[n] == 2; }
+    has_loop_memo[n] = 1;
+    let k = nodes[n].k;
+    var r = k == N_CHOOSE || k == N_SETFILTER || k == N_SETMAP || k == N_EXISTS || k == N_FORALL || k == N_FUNC;
+    if !r && (k == N_SUBST) { r = has_loop(nodes[n].a); }
+    if !r && (k == N_DEF || k == N_APPLY) { r = has_loop(defs[nodes[n].a].body); }
+    if !r { for i in 0..nodes[n].n { if has_loop(kid(n, i)) { r = true; break; } } }
+    if !r && a_ref(n) { r = has_loop(nodes[n].a); }
+    if !r && b_ref(k) { r = has_loop(nodes[n].b); }
+    if !r && k == N_IF { r = has_loop(nodes[n].c); }
+    has_loop_memo[n] = if r { 2 } else { 1 };
+    return r;
+}
+
+var oa_key: i64[>..<] = [];
+var oa_fn: i64[>..<] = [];
+var oa_state: i64[>..<] = [];   // per outlined function: 0 done, 1 being written, 2 being written and called by itself (recursive)
+var noa: i64 = 0;
+fn apply_ok(n: i64) -> bool {
+    if g_ehit >= 0 || initmode || nodes[n].n > 3 || nodes[n].n < 1 { return false; }
+    let body = defs[nodes[n].a].body;
+    if (primed || prime_mask(body) != 0) && (!g_in_prop || g_assigned != g_all) { return false; }
+    return has_loop(body);
+}
+
+recursive fn goutline_apply(n: i64, env: i64) -> i64, i64 {
+    let d = defs[nodes[n].a];
+    let mark = ftmp.len;
+    for i in 0..d.np {
+        let ak, ax = gx(kid(n, i), env);
+        ftmp.push(ak);
+        ftmp.push(ax);
+    }
+    let key = nodes[n].a * 4 + (if primed { 1 } else { 0 }) + (if g_cur == 3 { 2 } else { 0 });
+    var f: i64 = -1;
+    for i in 0..oa_key.len { if oa_key[i] == key { f = oa_fn[i]; if oa_state[f] == 1 { oa_state[f] = 2; } } }
+    if f < 0 {
+        f = noa;
+        noa += 1;
+        oa_key.push(key);
+        oa_fn.push(f);
+        oa_state.push(1);
+        let ver = if primed || prime_mask(d.body) != 0 { "nxt_ver" } else { curv() };
+        format(prog, "\nvar apv", f, ": i64[>..<] = [];\nvar apk", f, ": i64[>..<] = [];\nvar apr", f, ": i64[>..<] = [];\n");
+        g_suspend();
+        let save = cenv.len;
+        var e: i64 = -1;
+        var pn: i64 = 0;
+        for i in 0..d.np {
+            let x = tmpn();
+            if i == 0 { pn = x; }
+            e = cpush(params[d.p0 + i], K_ID, x, e);
+        }
+        // the cache: a direct-mapped table of 64 entries
+        format(g, "if apv", f, ".len == 0 { apv", f, ".resize(64, -1); apk", f, ".resize(", 64 * d.np, ", 0); apr", f, ".resize(64, 0); }\n");
+        g.append("let s = ((");
+        for i in 0..d.np { if i > 0 { g.append(" + "); } format(g, "t", pn + i, " * ", 31 + 2 * i); }
+        g.append(") & 63);\nif apv");
+        format(g, f, "[s] == ", ver, " ");
+        for i in 0..d.np { format(g, "&& apk", f, "[s * ", d.np, " + ", i, "] == t", pn + i, " "); }
+        format(g, "{ return apr", f, "[s]; }\n");
+        let rk, rx = gx(d.body, e);
+        cenv.resize(save);
+        format(g, "let r = ");
+        wref(rk, rx);
+        format(g, ";\napv", f, "[s] = ", ver, ";\n");
+        for i in 0..d.np { format(g, "apk", f, "[s * ", d.np, " + ", i, "] = t", pn + i, ";\n"); }
+        format(g, "apr", f, "[s] = r;\nreturn r;\n");
+        line_comment(prog, d.body);
+        format(prog, if oa_state[f] == 2 { "\nrecursive fn ap" } else { "\nfn ap" }, f, "(");
+        oa_state[f] = 0;
+        for i in 0..d.np { if i > 0 { prog.append(", "); } format(prog, "t", pn + i, ": i64"); }
+        prog.append(") -> i64 {\n");
+        prog.append(g);
+        prog.append("}\n");
+        g_resume();
+    }
+    let r = begin_id();
+    format(g, "ap", f, "(");
+    for i in 0..d.np { if i > 0 { g.append(", "); } wref(ftmp[mark + 2 * i], ftmp[mark + 2 * i + 1]); }
+    g.append(")");
+    end_stmt();
+    ftmp.resize(mark);
+    return K_ID, r;
+}
+
+recursive fn goutline(n: i64) -> i64, i64 {
+    let body = if nodes[n].k == N_SUBST { nodes[n].a } else { defs[nodes[n].a].body };
+    let key = n * 4 + (if primed { 1 } else { 0 }) + (if g_cur == 3 { 2 } else { 0 });
+    var f: i64 = -1;
+    for i in 0..ol_key.len { if ol_key[i] == key { f = ol_fn[i]; } }
+    if f < 0 {
+        f = nol;
+        nol += 1;
+        ol_key.push(key);
+        ol_fn.push(f);
+        let ver = if primed || prime_mask(body) != 0 { "nxt_ver" } else { curv() };
+        format(prog, "\nvar sxv", f, ": i64 = -1;\nvar sxr", f, ": i64 = 0;\n");
+        g_suspend();
+        format(g, "if sxv", f, " == ", ver, " { return sxr", f, "; }\n");
+        let k, x = gx(body, -1);
+        format(g, "sxr", f, " = ");
+        wref(k, x);
+        format(g, ";\nsxv", f, " = ", ver, ";\nreturn sxr", f, ";\n");
+        line_comment(prog, body);
+        format(prog, "\nfn sx", f, "() -> i64 {\n");
+        prog.append(g);
+        prog.append("}\n");
+        g_resume();
+    }
+    let r = begin_id();
+    format(g, "sx", f, "()");
+    end_stmt();
+    return K_ID, r;
+}
+
+// The N_FUNC a closed expression stands for (through substitutions and definitions), over a
+// known domain with one binder; -1 if it is none.
+fn closed_func(n: i64) -> i64 {
+    var t = n;
+    loop {
+        if nodes[t].k == N_SUBST { t = nodes[t].a; }
+        else if nodes[t].k == N_DEF { t = defs[nodes[t].a].body; }
+        else { break; }
+    }
+    if nodes[t].k != N_FUNC || nodes[t].n != 1 { return -1; }
+    if !is_static(nodes[kid(t, 0)].b, -1) { return -1; }
+    let d = fold(nodes[kid(t, 0)].b, -1);
+    if vk(d) != V_SET || vlen(d) > 16 { return -1; }
+    return t;
+}
+
+recursive fn gxl(n: i64, env: i64) -> i64, i64 {
+    if is_static(n, env) { return K_CONST, fold(n, env); }
+    if nodes[n].k == N_INDEX && tier >= 2 {
+        let f = closed_func(nodes[n].a);
+        if f >= 0 {
+            let b = kid(f, 0);
+            let d = fold(nodes[b].b, -1);
+            let xk, xx = gx(nodes[n].b, env);
+            var ok = false;
+            if xk == K_CONST { ok = pos_in(d, xx) >= 0; }
+            else {
+                ok = true;
+                if origin_pos(xk, xx, d) < 0 {
+                    use_id(d);
+                    g.append("if !set_has(");
+                    wref(K_CONST, d);
+                    g.append(", ");
+                    wref(xk, xx);
+                    g.append(") { ");
+                    wfail(n, "argument outside the domain");
+                    g.append("}\n");
+                }
+            }
+            if ok {
+                let save = cenv.len;
+                let e = cpush(nodes[b].a, xk, xx, -1);
+                let rk, rx = gxl(nodes[f].a, e);
+                cenv.resize(save);
+                return rk, rx;
+            }
+        }
+    }
+    if (nodes[n].k == N_SUBST || nodes[n].k == N_DEF) && outline_ok(n) { return goutline(n); }
+    if tier >= 2 {
+        let k = nodes[n].k;
+        if k == N_VAR && shapes[vinfo[nodes[n].a].shape].kind != SH_ATOM {
+            let v = nodes[n].a;
+            var src: i64 = if g_cur == 3 { 3 } else { 0 };
+            if initmode || primed {
+                if (g_assigned >> (v as! u64)) & 1 == 0 { wfail(n, "variable read before it is assigned"); return K_CONST, v_false; }
+                src = 1;
+            }
+            return K_LOC, new_loc(v, vinfo[v].shape, 0, 0, src);
+        }
+        if k == N_PRIME {
+            var t = nodes[n].a;
+            while nodes[t].k == N_SUBST { t = nodes[t].a; }
+            if nodes[t].k == N_VAR && shapes[vinfo[nodes[t].a].shape].kind != SH_ATOM {
+                let v = nodes[t].a;
+                if (g_assigned >> (v as! u64)) & 1 == 0 { wfail(n, "primed variable read before it is assigned"); return K_CONST, v_false; }
+                return K_LOC, new_loc(v, vinfo[v].shape, 0, 0, 1);
+            }
+        }
+        if k == N_SUBST { return gxl(nodes[n].a, -1); }
+        if k == N_DEF { return gxl(defs[nodes[n].a].body, -1); }
+        if k == N_INDEX || k == N_DOTF {
+            let bk, bx = gxl(nodes[n].a, env);
+            if bk == K_LOC && shapes[locs[bx].shape].kind == SH_ARR {
+                var xk: i64 = K_CONST;
+                var xx: i64 = nodes[n].b;
+                if k == N_INDEX { let k2, x2 = gx(nodes[n].b, env); xk = k2; xx = x2; }
+                let li = loc_at(bx, xk, xx, n, "argument outside the domain");
+                if li < 0 { return K_CONST, v_false; }
+                return K_LOC, li;
+            }
+            let nk, nx = norm_loc(bk, bx);
+            let pk, px = plain(nk, nx);
+            return gapply(n, pk, px, env);
+        }
+    }
+    return gxcore(n, env);
+}
+
+recursive fn gxm(n: i64, env: i64) -> i64, i64 {
+    let k, x = gxl(n, env);
+    return norm_loc(k, x);
+}
+
+recursive fn gx(n: i64, env: i64) -> i64, i64 {
+    let k, x = gxm(n, env);
+    return plain(k, x);
+}
+
+// ---------------------------------------------------------------- value mode
+// gx emits Goose that computes node n in environment env and returns what to read the
+// value from: a known value, or a Goose local.
+recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
+    if is_static(n, env) { return K_CONST, fold(n, env); }
+    let nd .= nodes[n];
+    let k = nd.k;
+    let ln = nd.line;
+    if k == N_BOUND || k == N_AT {
+        let e = clookup(nd.b, env);
+        return cenv[e].k, cenv[e].x;
+    }
+    if k == N_VAR {
+        if initmode || primed {
+            if (g_assigned >> (nd.a as! u64)) & 1 == 0 { wfail(n, "variable read before it is assigned"); return K_CONST, v_false; }
+            let t = begin_id();
+            format(g, "nxt[", vinfo[nd.a].slot, "]");
+            end_stmt();
+            return K_ID, t;
+        }
+        let t = begin_id();
+        format(g, curn(), "[", vinfo[nd.a].slot, "]");
+        end_stmt();
+        return K_ID, t;
+    }
+    if k == N_PRIME {
+        var t = nd.a;
+        var e2 = env;
+        while nodes[t].k == N_SUBST { t = nodes[t].a; e2 = -1; }
+        if nodes[t].k == N_VAR {
+            let v = nodes[t].a;
+            if (g_assigned >> (v as! u64)) & 1 == 0 { wfail(n, "primed variable read before it is assigned"); return K_CONST, v_false; }
+            let r = begin_id();
+            format(g, "nxt[", vinfo[v].slot, "]");
+            end_stmt();
+            return K_ID, r;
+        }
+        let save = primed;
+        primed = true;
+        let rk, rx = gx(t, e2);
+        primed = save;
+        return rk, rx;
+    }
+    if k == N_SUBST { return gx(nd.a, -1); }
+    if k == N_DEF { return gx(defs[nd.a].body, -1); }
+    if k == N_APPLY {
+        if apply_ok(n) { return goutline_apply(n, env); }
+        let d = defs[nd.a];
+        let mark = ftmp.len;
+        for i in 0..d.np { let ak, ax = gx(kid(n, i), env); ftmp.push(ak); ftmp.push(ax); }
+        let save = cenv.len;
+        var e: i64 = -1;
+        for i in 0..d.np { e = cpush(params[d.p0 + i], ftmp[mark + 2 * i], ftmp[mark + 2 * i + 1], e); }
+        ftmp.resize(mark);
+        let rk, rx = gx(d.body, e);
+        cenv.resize(save);
+        return rk, rx;
+    }
+    if k == N_BUILTIN { return gbuiltin(n, env); }
+    if k == N_AND { return gand(n, env); }
+    if k == N_OR { return gor(n, env); }
+    if k == N_NOT {
+        let ak, ax = gx(nd.a, env);
+        if ak == K_CONST { return K_CONST, const_bool(ax != v_true); }
+        let b = begin_bool();
+        g.append("!");
+        wbool(ak, ax);
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_IMPLIES {
+        let ak, ax = gx(nd.a, env);
+        if ak == K_CONST { if ax != v_true { return K_CONST, v_true; } return gx(nd.b, env); }
+        let r = tmpn();
+        format(g, "var b", r, ": bool = true;\nif ");
+        wbool(ak, ax);
+        g.append(" {\n");
+        let bk, bx = gx(nd.b, env);
+        format(g, "b", r, " = ");
+        wbool(bk, bx);
+        g.append(";\n}\n");
+        return K_BOOL, r;
+    }
+    if k == N_EQUIV {
+        let ak, ax = gx(nd.a, env);
+        let bk, bx = gx(nd.b, env);
+        let b = begin_bool();
+        wbool(ak, ax);
+        g.append(" == ");
+        wbool(bk, bx);
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_IF {
+        let ck, cx = gx(nd.a, env);
+        if ck == K_CONST { return gx(if cx == v_true { nd.b } else { nd.c }, env); }
+        let r = tmpn();
+        format(g, "var t", r, ": i64 = 0;\nif ");
+        wbool(ck, cx);
+        g.append(" {\n");
+        let ak, ax = gx(nd.b, env);
+        format(g, "t", r, " = ");
+        wref(ak, ax);
+        g.append(";\n} else {\n");
+        let bk, bx = gx(nd.c, env);
+        format(g, "t", r, " = ");
+        wref(bk, bx);
+        g.append(";\n}\n");
+        return K_ID, r;
+    }
+    if k == N_CASE {
+        let r = tmpn();
+        format(g, "var t", r, ": i64 = 0;\n");
+        var opened: i64 = 0;
+        var closed = false;
+        for i in 0..nd.n {
+            let arm = nodes[kid(n, i)];
+            var ck: i64 = K_CONST;
+            var cx: i64 = v_true;
+            if arm.a >= 0 { let k2, x2 = gx(arm.a, env); ck = k2; cx = x2; }
+            if ck == K_CONST {
+                if cx != v_true { continue; }
+                let vk2, vx = gx(arm.b, env);
+                format(g, "t", r, " = ");
+                wref(vk2, vx);
+                g.append(";\n");
+                closed = true;
+                break;
+            }
+            g.append("if ");
+            wbool(ck, cx);
+            g.append(" {\n");
+            let vk2, vx = gx(arm.b, env);
+            format(g, "t", r, " = ");
+            wref(vk2, vx);
+            g.append(";\n} else {\n");
+            opened += 1;
+        }
+        if !closed { wfail(n, "no CASE arm applies"); }
+        for i in 0..opened { g.append("}\n"); }
+        return K_ID, r;
+    }
+    if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC || k == N_CHOOSE || k == N_SETFILTER {
+        return gbinders(n, env);
+    }
+    if k == N_UNION {
+        let sk, sx = gx(nd.a, env);
+        let t = begin_id();
+        g.append("rt_union(");
+        wref(sk, sx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " == -1 { ");
+        wfail(n, "UNION of a non-set");
+        format(g, "} else if t", t, " == -2 { ");
+        wfail(n, "UNION of a set of non-sets");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if k == N_DOMAIN {
+        let fk, fx = gx(nd.a, env);
+        let t = begin_id();
+        g.append("rt_domain(");
+        wref(fk, fx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "DOMAIN of a non-function");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if (k == N_EQ || k == N_NEQ || k == N_SUBEQ || k == N_CUP || k == N_CAP || k == N_SETMINUS)
+        && (is_maskish(nd.a) || is_maskish(nd.b)) {
+        let mk, mx = gmask_op(n, env);
+        if mk >= 0 { return mk, mx; }
+    }
+    if (k == N_IN || k == N_NOTIN) && is_maskish(nd.b) {
+        let mk, mx = gmask_op(n, env);
+        if mk >= 0 { return mk, mx; }
+    }
+    if (k == N_EQ || k == N_NEQ) && tier >= 2 && !g_ehit_active() {
+        let mk, mx = gcmp_var(n, env);
+        if mk >= 0 { return mk, mx; }
+    }
+    if k == N_EQ || k == N_NEQ {
+        let ak, ax = gx(nd.a, env);
+        let bk, bx = gx(nd.b, env);
+        if is_intish(ak, ax) && is_intish(bk, bx) && (ak == K_INT || bk == K_INT) {
+            let b = begin_bool();
+            wint(ak, ax);
+            g.append(if k == N_EQ { " == " } else { " != " });
+            wint(bk, bx);
+            end_stmt();
+            return K_BOOL, b;
+        }
+        g.append("if vk(");
+        wref(ak, ax);
+        g.append(") != vk(");
+        wref(bk, bx);
+        g.append(") { ");
+        wfail(n, "comparing values of different kinds");
+        g.append("}\n");
+        let b = begin_bool();
+        wref(ak, ax);
+        g.append(if k == N_EQ { " == " } else { " != " });
+        wref(bk, bx);
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_IN || k == N_NOTIN {
+        let lk, lx = gxl(nd.a, env);
+        if lk == K_LOC && shapes[locs[lx].shape].kind == SH_ARR {
+            let mk, mx = gmember_loc(lx, nd.b, env, n);
+            if mk >= 0 {
+                if k == N_IN { return mk, mx; }
+                let b = begin_bool();
+                g.append("!");
+                wbool(mk, mx);
+                end_stmt();
+                return K_BOOL, b;
+            }
+        }
+        let nk0, nx0 = norm_loc(lk, lx);
+        let xk, xx = plain(nk0, nx0);
+        let rk, rx = gmember(xk, xx, nd.b, env, n);
+        if k == N_IN { return rk, rx; }
+        let b = begin_bool();
+        g.append("!");
+        wbool(rk, rx);
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_SUBEQ && infinite_set(nd.b) {
+        // x ⊆ Nat (or a record set over Nat, ...): every element is a member; the set is a literal, no names of ours in it
+        let bn = node(N_BINDER, -7, nd.a, nd.line);
+        let bound = node(N_BOUND, -7, 0, nd.line);
+        nodes[bound].b = 0;
+        let body = node(N_IN, bound, nd.b, nd.line);
+        let mark = pstk.len;
+        pstk.push(bn);
+        return gx(node_kids(N_FORALL, body, mark, nd.line), env);
+    }
+    if k == N_SUBEQ {
+        let ak, ax = gx(nd.a, env);
+        let bk, bx = gx(nd.b, env);
+        let t = begin_int();
+        g.append("rt_subseteq(");
+        wref(ak, ax);
+        g.append(", ");
+        wref(bk, bx);
+        g.append(")");
+        end_stmt();
+        format(g, "if n", t, " < 0 { ");
+        wfail(n, "\\subseteq on a non-set");
+        g.append("}\n");
+        let b = begin_bool();
+        format(g, "n", t, " == 1");
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_CUP || k == N_CAP || k == N_SETMINUS {
+        var t: i64 = 0;
+        if k != N_CAP && nodes[nd.b].k == N_SETENUM && nodes[nd.b].n == 1 {
+            let ak, ax = gx(nd.a, env);
+            let xk, xx = gx(kid(nd.b, 0), env);
+            t = begin_id();
+            g.append("rt_set_with(");
+            wref(ak, ax);
+            g.append(", ");
+            wref(xk, xx);
+            g.append(if k == N_CUP { ", true)" } else { ", false)" });
+        } else {
+            let ak, ax = gx(nd.a, env);
+            let bk, bx = gx(nd.b, env);
+            t = begin_id();
+            g.append("rt_set_op(");
+            wref(ak, ax);
+            g.append(", ");
+            wref(bk, bx);
+            format(g, ", ", if k == N_CUP { 0 } else if k == N_CAP { 1 } else { 2 }, ")");
+        }
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "set operator on a non-set");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if k == N_LT || k == N_GT || k == N_LE || k == N_GE || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_MOD {
+        let ak, ax = gint(nd.a, env, ln);
+        let bk, bx = gint(nd.b, env, ln);
+        if k == N_LT || k == N_GT || k == N_LE || k == N_GE {
+            let b = begin_bool();
+            wint(ak, ax);
+            g.append(if k == N_LT { " < " } else if k == N_GT { " > " } else if k == N_LE { " <= " } else { " >= " });
+            wint(bk, bx);
+            end_stmt();
+            return K_BOOL, b;
+        }
+        if k == N_MOD {
+            g.append("if ");
+            wint(bk, bx);
+            g.append(" <= 0 { ");
+            wfail(n, "% by a number that is not positive");
+            g.append("}\n");
+            let r = begin_int();
+            wint(ak, ax);
+            g.append(" % ");
+            wint(bk, bx);
+            end_stmt();
+            return K_INT, r;
+        }
+        let r = begin_int();
+        wint(ak, ax);
+        g.append(if k == N_PLUS { " + " } else if k == N_MINUS { " - " } else { " * " });
+        wint(bk, bx);
+        end_stmt();
+        format(g, "if n", r, " < -2147483648 || n", r, " > 2147483647 { ");
+        wfail(n, "integer overflow (TLC's range is 32-bit)");
+        g.append("}\n");
+        return K_INT, r;
+    }
+    if k == N_DOTDOT {
+        let ak, ax = gint(nd.a, env, ln);
+        let bk, bx = gint(nd.b, env, ln);
+        let t = begin_id();
+        g.append("rt_range(");
+        wint(ak, ax);
+        g.append(", ");
+        wint(bk, bx);
+        g.append(")");
+        end_stmt();
+        return K_ID, t;
+    }
+    if k == N_CIRC {
+        let ak, ax = gx(nd.a, env);
+        let bk, bx = gx(nd.b, env);
+        let t = begin_id();
+        g.append("rt_cat(");
+        wref(ak, ax);
+        g.append(", ");
+        wref(bk, bx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "\\o: only strings");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if k == N_SETENUM {
+        let mark = ftmp.len;
+        for i in 0..nd.n { let ek, ex = gx(kid(n, i), env); ftmp.push(ek); ftmp.push(ex); }
+        let m = tmpn();
+        format(g, "let m", m, " = tmp.len;\n");
+        for i in 0..nd.n { g.append("tmp.push("); wref(ftmp[mark + 2 * i], ftmp[mark + 2 * i + 1]); g.append(");\n"); }
+        ftmp.resize(mark);
+        let t = begin_id();
+        format(g, "mk_set(m", m, ")");
+        end_stmt();
+        return K_ID, t;
+    }
+    if k == N_REC || k == N_TUPLE {
+        let mark = ftmp.len;
+        for i in 0..nd.n {
+            let ex = if k == N_REC { nodes[kid(n, i)].b } else { kid(n, i) };
+            let ek, ex2 = gx(ex, env);
+            ftmp.push(ek);
+            ftmp.push(ex2);
+        }
+        let m = tmpn();
+        format(g, "let m", m, " = tmp.len;\n");
+        for i in 0..nd.n {
+            let key = if k == N_REC { nodes[kid(n, i)].a } else { mk_int(i + 1) };
+            use_id(key);
+            format(g, "tmp.push(c", key, ");\ntmp.push(");
+            wref(ftmp[mark + 2 * i], ftmp[mark + 2 * i + 1]);
+            g.append(");\n");
+        }
+        ftmp.resize(mark);
+        let t = begin_id();
+        format(g, "mk_fun(m", m, ")");
+        end_stmt();
+        return K_ID, t;
+    }
+    if k == N_DOTF || k == N_INDEX {
+        let fk, fx = gx(nd.a, env);
+        return gapply(n, fk, fx, env);
+    }
+    if k == N_EXCEPT { return gexcept(n, env); }
+    if k == N_ENABLED { return genabled(n, env); }
+    if k == N_UNCHANGED {
+        let u = unchanged_info(n);
+        return gunchanged(u, env, n);
+    }
+    if k == N_FUNCSET || k == N_RECSET {
+        fail(ln, "compiler: [S -> T] or a record set that depends on the state is not supported");
+        return K_CONST, v_false;
+    }
+    if k == N_SEQSET { wfail(n, "Seq(S) is infinite"); return K_CONST, v_false; }
+    if k == N_NAT { wfail(n, "Nat is infinite"); return K_CONST, v_false; }
+    if k == N_NAME { wfail(n, str("unknown name ", name_text(nd.a))); return K_CONST, v_false; }
+    wfail(n, "cannot evaluate this (temporal operator?)");
+    return K_CONST, v_false;
+}
+
+// The location li (an array of the shape of the domain of the function set s) is in s: each part
+// is in the range. (-1, 0) when s is no function set over that domain.
+recursive fn gmember_loc(li: i64, s0: i64, env: i64, at: i64) -> i64, i64 {
+    var s = s0;
+    var e = env;
+    loop {
+        if nodes[s].k == N_SUBST { s = nodes[s].a; e = -1; }
+        else if nodes[s].k == N_DEF { s = defs[nodes[s].a].body; e = -1; }
+        else { break; }
+    }
+    let l = locs[li];
+    let sh = shapes[l.shape];
+    if nodes[s].k != N_FUNCSET || !is_static(nodes[s].a, e) || fold(nodes[s].a, e) != sh.dom { return -1, 0; }
+    let r = tmpn();
+    format(g, "var b", r, ": bool = true;\n");
+    let cs = shapes[sh.child].size;
+    var opened: i64 = 0;
+    for i in 0..vlen(sh.dom) {
+        let cl = new_loc(l.v, sh.child, l.so + i * cs, l.dt, l.src);
+        var mk: i64 = -1;
+        var mx: i64 = 0;
+        if shapes[sh.child].kind == SH_ARR { let k2, x2 = gmember_loc(cl, nodes[s].b, e, at); mk = k2; mx = x2; }
+        if mk < 0 {
+            let vk0, vx0 = norm_loc(K_LOC, cl);
+            let vk1, vx1 = plain(vk0, vx0);
+            let k2, x2 = gmember(vk1, vx1, nodes[s].b, e, at);
+            mk = k2;
+            mx = x2;
+        }
+        format(g, "if b", r, " {\nif !");
+        wbool(mk, mx);
+        format(g, " { b", r, " = false; }\n");
+        opened += 1;
+    }
+    for j in 0..opened { g.append("}\n"); }
+    return K_BOOL, r;
+}
+
+fn is_intish(k: i64, x: i64) -> bool {
+    return k == K_INT || (k == K_CONST && vk(x) == V_INT);
+}
+// Writes "a == b" for two operands: as integers when both are, else as ids.
+fn weq(ak: i64, ax: i64, bk: i64, bx: i64) {
+    if is_intish(ak, ax) && is_intish(bk, bx) && (ak == K_INT || bk == K_INT) {
+        wint(ak, ax);
+        g.append(" == ");
+        wint(bk, bx);
+    } else {
+        wref(ak, ax);
+        g.append(" == ");
+        wref(bk, bx);
+    }
+}
+
+fn g_ehit_active() -> bool { return g_ehit >= 0; }
+
+// x' = rhs for a variable that is spread over slots, read from a complete step: the slots of nxt
+// against what rhs says (rhs is the variable, an IF between such, or [x EXCEPT ![k] = e] with one
+// key over a function whose values are one slot each), without building any function. (-1, 0)
+// when the equation is not of that kind.
+recursive fn gcmp_var(n: i64, env: i64) -> i64, i64 {
+    let nd .= nodes[n];
+    var lt = nd.a;
+    if nodes[lt].k != N_PRIME { return -1, 0; }
+    lt = nodes[lt].a;
+    let v = var_of(lt);
+    if v < 0 || shapes[vinfo[v].shape].kind == SH_ATOM || (g_assigned >> (v as! u64)) & 1 == 0 || initmode { return -1, 0; }
+    if !cmp_ok(v, nd.b) { return -1, 0; }
+    let r = tmpn();
+    format(g, "var b", r, ": bool = false;\n");
+    gcmp_into(v, nd.b, env, r);
+    if nd.k == N_EQ { return K_BOOL, r; }
+    let b = begin_bool();
+    format(g, "!b", r);
+    end_stmt();
+    return K_BOOL, b;
+}
+
+// Can gcmp_into do rhs (checked first, so that nothing is emitted for a form it cannot do)?
+recursive fn cmp_ok(v: i64, rhs: i64) -> bool {
+    let k = nodes[rhs].k;
+    if k == N_IF { return cmp_ok(v, nodes[rhs].b) && cmp_ok(v, nodes[rhs].c); }
+    if var_of(rhs) == v && k != N_PRIME { return !primed; }
+    if k == N_EXCEPT && var_of(nodes[rhs].a) == v && nodes[rhs].n == 1 {
+        let ex = kid(rhs, 0);
+        let sh = shapes[vinfo[v].shape];
+        return sh.kind == SH_ARR && nodes[ex].n == 1 && shapes[sh.child].size == 1;
+    }
+    return false;
+}
+
+// b<r> = (nxt's slots of v are what rhs says)
+recursive fn gcmp_into(v: i64, rhs: i64, env: i64, r: i64) {
+    let k = nodes[rhs].k;
+    let slot = vinfo[v].slot;
+    let sh = shapes[vinfo[v].shape];
+    if k == N_IF {
+        let ck, cx = gx(nodes[rhs].a, env);
+        if ck == K_CONST { gcmp_into(v, if cx == v_true { nodes[rhs].b } else { nodes[rhs].c }, env, r); return; }
+        g.append("if ");
+        wbool(ck, cx);
+        g.append(" {\n");
+        gcmp_into(v, nodes[rhs].b, env, r);
+        g.append("} else {\n");
+        gcmp_into(v, nodes[rhs].c, env, r);
+        g.append("}\n");
+        return;
+    }
+    if k != N_EXCEPT {
+        // v' = v
+        var opened: i64 = 0;
+        for s in slot..slot + sh.size { format(g, "if nxt[", s, "] == ", curn(), "[", s, "] {\n"); opened += 1; }
+        format(g, "b", r, " = true;\n");
+        for j in 0..opened { g.append("}\n"); }
+        return;
+    }
+    // v' = [v EXCEPT ![key] = e]
+    let ex = kid(rhs, 0);
+    let kk, kx = gx(kid(ex, 0), env);
+    let pk, px = key_pos(sh.dom, kk, kx, ex, "EXCEPT outside the domain");
+    if pk < 0 { wfail(ex, "EXCEPT outside the domain"); return; }
+    // @, the old value at the key, and the new value
+    let oldloc = if pk == K_CONST { new_loc(v, sh.child, px, 0, 0) } else { 0 };
+    var ok: i64 = 0;
+    var ox: i64 = 0;
+    if pk == K_CONST {
+        let k1, x1 = norm_loc(K_LOC, oldloc);
+        ok = k1;
+        ox = x1;
+    } else {
+        // a dynamic key: the old value is read through the position
+        let d = tmpn();
+        format(g, "let t", d, ": i64 = n", px, ";\n");
+        let l2 = new_loc(v, sh.child, 0, d, 0);
+        let k1, x1 = norm_loc(K_LOC, l2);
+        ok = k1;
+        ox = x1;
+    }
+    let save = cenv.len;
+    let e = cpush(AT_NAME, ok, ox, env);
+    let nk, nx = gxm(nodes[ex].b, e);
+    cenv.resize(save);
+    var opened: i64 = 0;
+    for i in 0..vlen(sh.dom) {
+        let s = slot + i;
+        if pk == K_CONST {
+            if i == px {
+                if shapes[sh.child].kind == SH_MASK {
+                    let mk, mx = mask_conv(nk, nx, shapes[sh.child].dom);
+                    if mk < 0 {
+                        let ck, cx = plain(nk, nx);
+                        format(g, "if nxt[", s, "] == rt_set_to_mask(");
+                        wref(ck, cx);
+                        format(g, ", c", shapes[sh.child].dom, ") {\n");
+                        use_id(shapes[sh.child].dom);
+                    } else { format(g, "if nxt[", s, "] == (m", mx, " as! i64) {\n"); }
+                } else {
+                    let ck, cx = plain(nk, nx);
+                    format(g, "if nxt[", s, "] == ");
+                    wref(ck, cx);
+                    g.append(" {\n");
+                }
+            } else { format(g, "if nxt[", s, "] == ", curn(), "[", s, "] {\n"); }
+        } else {
+            // the key is known only at run time: the slot is the new value where the position is i
+            if shapes[sh.child].kind == SH_MASK {
+                let mk, mx = mask_conv(nk, nx, shapes[sh.child].dom);
+                if mk < 0 { wfail(rhs, "a set outside the universe of its variable"); return; }
+                format(g, "if nxt[", s, "] == (if n", px, " == ", i, " { m", mx, " as! i64 } else { ", curn(), "[", s, "] }) {\n");
+            } else {
+                let ck, cx = plain(nk, nx);
+                format(g, "if nxt[", s, "] == (if n", px, " == ", i, " { ");
+                wref(ck, cx);
+                format(g, " } else { ", curn(), "[", s, "] }) {\n");
+            }
+        }
+        opened += 1;
+    }
+    format(g, "b", r, " = true;\n");
+    for j in 0..opened { g.append("}\n"); }
+}
+
+// ---- sets as masks
+recursive fn is_maskish(n: i64) -> bool {
+    if tier < 2 { return false; }
+    var t = n;
+    loop {
+        let k = nodes[t].k;
+        if k == N_SUBST { t = nodes[t].a; }
+        else if k == N_DEF { t = defs[nodes[t].a].body; }
+        else if k == N_PRIME { t = nodes[t].a; }
+        else { break; }
+    }
+    let k = nodes[t].k;
+    if k == N_VAR { return shapes[vinfo[nodes[t].a].shape].kind == SH_MASK; }
+    if k == N_CUP || k == N_CAP { return is_maskish(nodes[t].a) || is_maskish(nodes[t].b); }
+    if k == N_SETMINUS { return is_maskish(nodes[t].a); }
+    return false;
+}
+
+fn pos_in(u: i64, x: i64) -> i64 {
+    for i in 0..vlen(u) { if velem(u, i) == x { return i; } }
+    return -1;
+}
+
+// An operand as a mask over the universe u: a mask of u, or a known set within u. (-1, 0) if not.
+fn mask_conv(k: i64, x: i64, u: i64) -> i64, i64 {
+    if k == K_MASK { if mask_u[x] == u { return k, x; } return -1, 0; }
+    if k == K_CONST && vk(x) == V_SET {
+        var m: i64 = 0;
+        for i in 0..vlen(x) {
+            let p = pos_in(u, velem(x, i));
+            if p < 0 { return -1, 0; }
+            m |= (1 as i64) << p;
+        }
+        let t = tmpn();
+        format(g, "let m", t, ": u64 = ", m, ";\n");
+        set_mu(t, u);
+        return K_MASK, t;
+    }
+    return -1, 0;
+}
+
+// The bit of the element x of the universe u, as an expression: (kind, number); the number of a
+// dynamic one is a local that is -1 when x is no element.
+fn elem_bit(u: i64, xk: i64, xx: i64) -> i64, i64 {
+    if xk == K_CONST { return K_CONST, pos_in(u, xx); }
+    let oj = origin_pos(xk, xx, u);
+    if oj >= 0 {
+        let p = begin_int();
+        format(g, "j", oj);
+        end_stmt();
+        return K_INT, p;
+    }
+    use_id(u);
+    let p = begin_int();
+    format(g, "rt_kpos(c", u, ", ");
+    wref(xk, xx);
+    g.append(")");
+    end_stmt();
+    return K_INT, p;
+}
+fn wbit(pk: i64, px: i64) {
+    if pk == K_CONST { format(g, "(", (1 as i64) << px, " as u64)"); } else { format(g, "((1 as u64) << (n", px, " as! u64))"); }
+}
+
+// The operations of sets that are masks, where an operand is one; (-1, 0) when not applicable.
+recursive fn gmask_op(n: i64, env: i64) -> i64, i64 {
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_IN || k == N_NOTIN {
+        if !is_maskish(nd.b) { return -1, 0; }
+        let sk, sx = gxm(nd.b, env);
+        if sk != K_MASK { return -1, 0; }
+        let xk, xx = gx(nd.a, env);
+        let pk, px = elem_bit(mask_u[sx], xk, xx);
+        let b = begin_bool();
+        if k == N_NOTIN { g.append("!"); }
+        if pk == K_CONST {
+            if px < 0 { g.append("false"); } else { format(g, "((m", sx, " & "); wbit(pk, px); g.append(") != 0)"); }
+        } else {
+            format(g, "(n", px, " >= 0 && (m", sx, " & ");
+            wbit(pk, px);
+            g.append(") != 0)");
+        }
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_EQ || k == N_NEQ || k == N_SUBEQ {
+        let ak0, ax0 = gxm(nd.a, env);
+        let bk0, bx0 = gxm(nd.b, env);
+        var u: i64 = -1;
+        if ak0 == K_MASK { u = mask_u[ax0]; } else if bk0 == K_MASK { u = mask_u[bx0]; }
+        if u < 0 { return -1, 0; }
+        let ak, ax = mask_conv(ak0, ax0, u);
+        let bk, bx = mask_conv(bk0, bx0, u);
+        if ak < 0 || bk < 0 { return -1, 0; }
+        let b = begin_bool();
+        if k == N_SUBEQ { format(g, "(m", ax, " & ~m", bx, ") == 0"); }
+        else { format(g, "m", ax, if k == N_EQ { " == m" } else { " != m" }, bx); }
+        end_stmt();
+        return K_BOOL, b;
+    }
+    // ∪ ∩ \
+    let ak0, ax0 = gxm(nd.a, env);
+    if nodes[nd.b].k == N_SETENUM && nodes[nd.b].n == 1 && k != N_CAP && ak0 == K_MASK {
+        let u = mask_u[ax0];
+        let xk, xx = gx(kid(nd.b, 0), env);
+        let pk, px = elem_bit(u, xk, xx);
+        let m = tmpn();
+        if k == N_CUP {
+            if pk == K_CONST && px < 0 { g.append("shape_escape(\"an element outside the universe of a set\");\n"); }
+            if pk != K_CONST { format(g, "if n", px, " < 0 { shape_escape(\"an element outside the universe of a set\"); }\n"); }
+            format(g, "let m", m, ": u64 = m", ax0, " | ");
+            if pk == K_CONST && px < 0 { g.append("0"); } else { wbit(pk, px); }
+            g.append(";\n");
+        } else {
+            if pk == K_CONST && px < 0 { format(g, "let m", m, ": u64 = m", ax0, ";\n"); }
+            else if pk == K_CONST { format(g, "let m", m, ": u64 = m", ax0, " & ~"); wbit(pk, px); g.append(";\n"); }
+            else {
+                format(g, "var m", m, ": u64 = m", ax0, ";\nif n", px, " >= 0 { m", m, " = m", ax0, " & ~");
+                wbit(pk, px);
+                g.append("; }\n");
+            }
+        }
+        set_mu(m, u);
+        return K_MASK, m;
+    }
+    let bk0, bx0 = gxm(nd.b, env);
+    var u: i64 = -1;
+    if ak0 == K_MASK { u = mask_u[ax0]; } else if bk0 == K_MASK { u = mask_u[bx0]; }
+    if u < 0 { return -1, 0; }
+    let ak, ax = mask_conv(ak0, ax0, u);
+    let bk, bx = mask_conv(bk0, bx0, u);
+    if ak < 0 || bk < 0 { return -1, 0; }
+    let m = tmpn();
+    format(g, "let m", m, ": u64 = m", ax, if k == N_CUP { " | m" } else if k == N_CAP { " & m" } else { " & ~m" }, bx, ";\n");
+    set_mu(m, u);
+    return K_MASK, m;
+}
+
+// f[x] or f.field, with the function f already computed.
+recursive fn gapply(n: i64, fk: i64, fx: i64, env: i64) -> i64, i64 {
+    let nd .= nodes[n];
+    var xk: i64 = K_CONST;
+    var xx: i64 = nd.b;
+    if nd.k == N_INDEX { let k2, x2 = gx(nd.b, env); xk = k2; xx = x2; }
+    let t = begin_id();
+    g.append("rt_apply(");
+    wref(fk, fx);
+    g.append(", ");
+    wref(xk, xx);
+    g.append(")");
+    end_stmt();
+    format(g, "if t", t, " < 0 { rt_apply_fail(t", t, ", \"");
+    wloc(n);
+    g.append("\"); }\n");
+    return K_ID, t;
+}
+
+// A node as an integer: a constant, or an i64 local.
+recursive fn gint(n: i64, env: i64, ln: i64) -> i64, i64 {
+    let k, x = gx(n, env);
+    if k == K_INT { return k, x; }
+    if k == K_CONST {
+        if vk(x) != V_INT { wfail(n, "not an integer"); return K_CONST, mk_int(0); }
+        return k, x;
+    }
+    if k == K_ID {
+        format(g, "if vk(t", x, ") != V_INT { ");
+        wfail(n, "not an integer");
+        g.append("}\n");
+        let i = begin_int();
+        format(g, "vh[t", x, "].off");
+        end_stmt();
+        return K_INT, i;
+    }
+    wfail(n, "not an integer");
+    return K_CONST, mk_int(0);
+}
+
+recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
+    let nd .= nodes[n];
+    if nd.a == B_CARD && is_maskish(kid(n, 0)) {
+        let mk, mx = gxm(kid(n, 0), env);
+        if mk == K_MASK {
+            let i = begin_int();
+            format(g, "popcount(m", mx, ") as! i64");
+            end_stmt();
+            return K_INT, i;
+        }
+    }
+    let xk, xx = gx(kid(n, 0), env);
+    if nd.a == B_CARD || nd.a == B_LEN {
+        let i = begin_int();
+        g.append(if nd.a == B_CARD { "rt_card(" } else { "rt_len(" });
+        wref(xk, xx);
+        g.append(")");
+        end_stmt();
+        format(g, "if n", i, " < 0 { ");
+        wfail(n, if nd.a == B_CARD { "Cardinality of a non-set" } else { "Len of a non-sequence" });
+        g.append("}\n");
+        return K_INT, i;
+    }
+    if nd.a == B_TOSTRING {
+        let t = begin_id();
+        g.append("to_string(");
+        wref(xk, xx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "ToString: only numbers");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    // B_APPEND
+    let yk, yx = gx(kid(n, 1), env);
+    let t = begin_id();
+    g.append("seq_append(");
+    wref(xk, xx);
+    g.append(", ");
+    wref(yk, yx);
+    g.append(")");
+    end_stmt();
+    format(g, "if t", t, " < 0 { ");
+    wfail(n, "Append to a non-sequence");
+    g.append("}\n");
+    return K_ID, t;
+}
+
+recursive fn gand(n: i64, env: i64) -> i64, i64 {
+    let nd .= nodes[n];
+    for i in 0..nd.n {
+        let c = kid(n, i);
+        if is_static(c, env) && fold(c, env) == v_false { return K_CONST, v_false; }
+    }
+    let r = tmpn();
+    format(g, "var b", r, ": bool = false;\n");
+    var opened: i64 = 0;
+    for i in 0..nd.n {
+        let c = kid(n, i);
+        if is_static(c, env) { continue; }
+        let ck, cx = gx(c, env);
+        if ck == K_CONST {
+            if cx == v_false { for j in 0..opened { g.append("}\n"); } return K_CONST, v_false; }
+            continue;
+        }
+        g.append("if ");
+        wbool(ck, cx);
+        g.append(" {\n");
+        opened += 1;
+    }
+    format(g, "b", r, " = true;\n");
+    for j in 0..opened { g.append("}\n"); }
+    return K_BOOL, r;
+}
+
+recursive fn gor(n: i64, env: i64) -> i64, i64 {
+    let nd .= nodes[n];
+    for i in 0..nd.n {
+        let c = kid(n, i);
+        if is_static(c, env) && fold(c, env) == v_true { return K_CONST, v_true; }
+    }
+    let r = tmpn();
+    format(g, "var b", r, ": bool = false;\n");
+    var opened: i64 = 0;
+    for pass in 0..2 {
+      for i in 0..nd.n {
+        let c = kid(n, i);
+        if is_static(c, env) { continue; }
+        if (nodes[c].k == N_UNCHANGED) == (pass == 1) { continue; }
+        if opened > 0 { format(g, "if !b", r, " {\n"); opened += 1; } else { opened = 1; g.append("{\n"); }
+        let ck, cx = gx(c, env);
+        if ck == K_CONST {
+            if cx == v_true { format(g, "b", r, " = true;\n"); }
+        } else {
+            g.append("if ");
+            wbool(ck, cx);
+            format(g, " { b", r, " = true; }\n");
+        }
+      }
+    }
+    for j in 0..opened { g.append("}\n"); }
+    return K_BOOL, r;
+}
+
+// x in the set node s, as the interpreter's member(): infinite and function sets without
+// building them.
+recursive fn gmember(xk: i64, xx: i64, s: i64, env: i64, at: i64) -> i64, i64 {
+    let k = nodes[s].k;
+    if k == N_NAT {
+        let b = begin_bool();
+        g.append("(vk(");
+        wref(xk, xx);
+        g.append(") == V_INT && vh[");
+        wref(xk, xx);
+        g.append("].off >= 0)");
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_SUBST { return gmember(xk, xx, nodes[s].a, -1, at); }
+    if k == N_DOTDOT {
+        // a range is not built: 0..25000 would be 25,000 constants of the program
+        let lk, lx = gx(nodes[s].a, env);
+        let hk, hx = gx(nodes[s].b, env);
+        let b = begin_bool();
+        g.append("(vk(");
+        wref(xk, xx);
+        g.append(") == V_INT && vh[");
+        wref(xk, xx);
+        g.append("].off >= vh[");
+        wref(lk, lx);
+        g.append("].off && vh[");
+        wref(xk, xx);
+        g.append("].off <= vh[");
+        wref(hk, hx);
+        g.append("].off)");
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_STRSET {
+        let b = begin_bool();
+        g.append("(vk(");
+        wref(xk, xx);
+        g.append(") == V_STR)");
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_SUBSET {
+        // x is a set and every element is in the set
+        let r = tmpn();
+        format(g, "var b", r, ": bool = false;\nif vk(");
+        wref(xk, xx);
+        format(g, ") == V_SET {\nb", r, " = true;\n");
+        let j = tmpn();
+        g.append("for j");
+        format(g, j, " in 0..vlen(");
+        wref(xk, xx);
+        g.append(") {\n");
+        let v = begin_id();
+        g.append("velem(");
+        wref(xk, xx);
+        format(g, ", j", j, ")");
+        end_stmt();
+        let mk, mx = gmember(K_ID, v, nodes[s].a, env, at);
+        g.append("if !");
+        wbool(mk, mx);
+        format(g, " { b", r, " = false; break; }\n}\n}\n");
+        return K_BOOL, r;
+    }
+    if k == N_RECSET {
+        // a record with exactly these fields, each in its set
+        let r = tmpn();
+        format(g, "var b", r, ": bool = false;\nif vk(");
+        wref(xk, xx);
+        g.append(") == V_FUN && vlen(");
+        wref(xk, xx);
+        format(g, ") == ", 2 * nodes[s].n, " {\nb", r, " = true;\n");
+        for i in 0..nodes[s].n {
+            let f = kid(s, i);
+            let v = begin_id();
+            g.append("fun_at(");
+            wref(xk, xx);
+            g.append(", ");
+            wref(K_CONST, nodes[f].a);
+            g.append(")");
+            end_stmt();
+            format(g, "if t", v, " < 0 { b", r, " = false; }\nif b", r, " {\n");
+            let mk, mx = gmember(K_ID, v, nodes[f].b, env, at);
+            g.append("if !");
+            wbool(mk, mx);
+            format(g, " { b", r, " = false; }\n}\n");
+        }
+        g.append("}\n");
+        return K_BOOL, r;
+    }
+    if k == N_DEF { return gmember(xk, xx, defs[nodes[s].a].body, -1, at); }
+    if k == N_SETMINUS || k == N_CUP || k == N_CAP {
+        let r = tmpn();
+        // a \ b: x in a and not in b; a u b: in a or in b; a n b: in a and in b
+        format(g, "var b", r, ": bool = ", if k == N_CUP { "true" } else { "false" }, ";\n");
+        let ak, ax = gmember(xk, xx, nodes[s].a, env, at);
+        g.append("if ");
+        if k == N_CUP { g.append("!"); }
+        wbool(ak, ax);
+        g.append(" {\n");
+        let bk, bx = gmember(xk, xx, nodes[s].b, env, at);
+        format(g, "b", r, " = ");
+        if k == N_SETMINUS { g.append("!"); }
+        wbool(bk, bx);
+        g.append(";\n}\n");
+        return K_BOOL, r;
+    }
+    if k == N_SEQSET {
+        let ek, ex = gx(nodes[s].a, env);
+        let b = begin_bool();
+        g.append("rt_in_seq(");
+        wref(xk, xx);
+        g.append(", ");
+        wref(ek, ex);
+        g.append(")");
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_FUNCSET {
+        let dk, dx = gx(nodes[s].a, env);
+        let r = tmpn();
+        format(g, "var b", r, ": bool = false;\nif vk(");
+        wref(xk, xx);
+        g.append(") == V_FUN && vlen(");
+        wref(xk, xx);
+        g.append(") == 2 * vlen(");
+        wref(dk, dx);
+        format(g, ") {\nb", r, " = true;\n");
+        let j = tmpn();
+        g.append("for j");
+        format(g, j, " in 0..vlen(");
+        wref(dk, dx);
+        g.append(") {\nif velem(");
+        wref(xk, xx);
+        format(g, ", 2 * j", j, ") != velem(");
+        wref(dk, dx);
+        format(g, ", j", j, ") { b", r, " = false; break; }\n");
+        let v = begin_id();
+        g.append("velem(");
+        wref(xk, xx);
+        format(g, ", 2 * j", j, " + 1)");
+        end_stmt();
+        let mk, mx = gmember(K_ID, v, nodes[s].b, env, at);
+        g.append("if !");
+        wbool(mk, mx);
+        format(g, " { b", r, " = false; break; }\n}\n}\n");
+        return K_BOOL, r;
+    }
+    let sk, sx = gx(s, env);
+    if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(at, "\\in on a non-set"); g.append("}\n"); }
+    let b = begin_bool();
+    g.append("set_has(");
+    wref(sk, sx);
+    g.append(", ");
+    wref(xk, xx);
+    g.append(")");
+    end_stmt();
+    return K_BOOL, b;
+}
+
+// ---- binders: ∃ ∀ {e : x ∈ S} {x ∈ S : p} [x ∈ S ↦ e] CHOOSE
+var g_res: i64 = 0;         // the node kind's result local
+recursive fn gbinders(n: i64, env: i64) -> i64, i64 {
+    let k = nodes[n].k;
+    let r = tmpn();
+    if k == N_EXISTS || k == N_FORALL { format(g, "var b", r, ": bool = false;\n"); }
+    else if k == N_CHOOSE { format(g, "var t", r, ": i64 = -1;\nvar h", r, ": u64 = 0;\n"); }
+    else { format(g, "let m", r, " = tmp.len;\n"); }
+    gloops(n, 0, env, r);
+    if k == N_EXISTS { return K_BOOL, r; }
+    if k == N_FORALL {
+        let b = begin_bool();
+        format(g, "!b", r);
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_CHOOSE {
+        format(g, "if t", r, " < 0 { ");
+        wfail(n, "CHOOSE found nothing");
+        g.append("}\n");
+        return K_ID, r;
+    }
+    let t = begin_id();
+    format(g, if k == N_FUNC { "mk_fun(m" } else { "mk_set(m" }, r, ")");
+    end_stmt();
+    return K_ID, t;
+}
+
+// The binder i of n (a binder list, or the one of SETFILTER and CHOOSE) over its set.
+recursive fn gloops(n: i64, i: i64, env: i64, r: i64) {
+    let k = nodes[n].k;
+    let single = k == N_SETFILTER || k == N_CHOOSE;
+    if (single && i == 1) || (!single && i == nodes[n].n) { gbody(n, env, r); return; }
+    let b = if single { nodes[n].a } else { kid(n, i) };
+    let sk, sx = gx(nodes[b].b, env);
+    let stops = k == N_EXISTS || k == N_FORALL;
+    if sk == K_CONST && vk(sx) == V_SET && vlen(sx) <= vunroll {
+        var opened: i64 = 0;
+        for j in 0..vlen(sx) {
+            if stops && j > 0 { format(g, "if !b", r, " {\n"); opened += 1; }
+            let save = cenv.len;
+            let e = cpush(nodes[b].a, K_CONST, velem(sx, j), env);
+            gloops(n, i + 1, e, r);
+            cenv.resize(save);
+        }
+        for j in 0..opened { g.append("}\n"); }
+        return;
+    }
+    if sk == K_CONST && vk(sx) != V_SET { wfail(b, "binder over a non-set"); return; }
+    if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(b, "binder over a non-set"); g.append("}\n"); }
+    let j = tmpn();
+    let xv = tmpn();
+    g.append("for j");
+    format(g, j, " in 0..vlen(");
+    wref(sk, sx);
+    g.append(") {\n");
+    format(g, "let t", xv, ": i64 = velem(");
+    wref(sk, sx);
+    format(g, ", j", j, ");\n");
+    if sk == K_CONST { set_org(xv, sx, j); }
+    let save = cenv.len;
+    let e = cpush(nodes[b].a, K_ID, xv, env);
+    gloops(n, i + 1, e, r);
+    cenv.resize(save);
+    if stops { format(g, "if b", r, " { break; }\n"); }
+    g.append("}\n");
+}
+
+recursive fn gbody(n: i64, env: i64, r: i64) {
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_EXISTS || k == N_FORALL {
+        let bk, bx = gx(nd.a, env);
+        if k == N_EXISTS { g.append("if "); } else { g.append("if !"); }
+        wbool(bk, bx);
+        format(g, " { b", r, " = true; }\n");
+        return;
+    }
+    if k == N_SETMAP {
+        let ek, ex = gx(nd.a, env);
+        g.append("tmp.push(");
+        wref(ek, ex);
+        g.append(");\n");
+        return;
+    }
+    if k == N_FUNC {
+        if nd.n != 1 { fail(nd.line, "function with several binders"); }
+        let vk2, vx = gx(nd.a, env);
+        g.append("tmp.push(");
+        wref(cenv[env].k, cenv[env].x);
+        g.append(");\ntmp.push(");
+        wref(vk2, vx);
+        g.append(");\n");
+        return;
+    }
+    if k == N_SETFILTER {
+        let pk, px = gx(nd.b, env);
+        g.append("if ");
+        wbool(pk, px);
+        g.append(" { tmp.push(");
+        wref(cenv[env].k, cenv[env].x);
+        g.append("); }\n");
+        return;
+    }
+    // CHOOSE: the match with the smallest structural hash, as the interpreter does
+    let pk, px = gx(nd.b, env);
+    g.append("if ");
+    wbool(pk, px);
+    g.append(" {\n");
+    let xh = tmpn();
+    format(g, "let h", xh, " = struct_hash(");
+    wref(cenv[env].k, cenv[env].x);
+    format(g, ");\nif t", r, " < 0 || h", xh, " < h", r, " { t", r, " = ");
+    wref(cenv[env].k, cenv[env].x);
+    format(g, "; h", r, " = h", xh, "; }\n}\n");
+}
+
+// [f EXCEPT ![a][b] = v, ...]
+recursive fn gexcept(n: i64, env: i64) -> i64, i64 {
+    let nd .= nodes[n];
+    var fk: i64 = 0;
+    var fx: i64 = 0;
+    let f0k, f0x = gx(nd.a, env);
+    fk = f0k;
+    fx = f0x;
+    for i in 0..nd.n {
+        let ex = kid(n, i);
+        let m = nodes[ex].n;
+        // olds[j] = the value at the first j+1 keys; keys evaluated in env
+        let mark = ftmp.len;
+        var cur_k = fk;
+        var cur_x = fx;
+        for j in 0..m {
+            let kk, kx = gx(kid(ex, j), env);
+            ftmp.push(kk);
+            ftmp.push(kx);
+            let o = begin_id();
+            g.append("rt_apply(");
+            wref(cur_k, cur_x);
+            g.append(", ");
+            wref(kk, kx);
+            g.append(")");
+            end_stmt();
+            format(g, "if t", o, " == -1 { ");
+            wfail(ex, "EXCEPT on a non-function");
+            format(g, "} else if t", o, " == -2 { ");
+            wfail(ex, "EXCEPT outside the domain");
+            g.append("}\n");
+            ftmp.push(cur_k);   // the container of the level
+            ftmp.push(cur_x);
+            cur_k = K_ID;
+            cur_x = o;
+        }
+        // cur is the old value at the full path: @
+        let save = cenv.len;
+        let e = cpush(AT_NAME, cur_k, cur_x, env);
+        let vk2, vx = gx(nodes[ex].b, e);
+        cenv.resize(save);
+        // rebuild from the inside out
+        var nk = vk2;
+        var nx = vx;
+        var j = m - 1;
+        while j >= 0 {
+            let ck = ftmp[mark + 4 * j + 2];
+            let cx = ftmp[mark + 4 * j + 3];
+            let kk = ftmp[mark + 4 * j];
+            let kx = ftmp[mark + 4 * j + 1];
+            let t = begin_id();
+            g.append("fun_with(");
+            wref(ck, cx);
+            g.append(", ");
+            wref(kk, kx);
+            g.append(", ");
+            wref(nk, nx);
+            g.append(")");
+            end_stmt();
+            nk = K_ID;
+            nx = t;
+            j -= 1;
+        }
+        ftmp.resize(mark);
+        fk = nk;
+        fx = nx;
+    }
+    return fk, fx;
+}
+
+// Opens the blocks that hold when the closed expression e has the same value in cur and in nxt;
+// returns how many it opened. A function over a known domain is compared key by key.
+recursive fn gsame(e: i64, e_env: i64) -> i64 {
+    let f = if tier >= 2 && e_env == -1 { closed_func(e) } else { -1 };
+    if f >= 0 {
+        let b = kid(f, 0);
+        let d = fold(nodes[b].b, -1);
+        var opened: i64 = 0;
+        for i in 0..vlen(d) {
+            let save = cenv.len;
+            let ee = cpush(nodes[b].a, K_CONST, velem(d, i), -1);
+            let sp = primed;
+            primed = false;
+            let ak, ax = gx(nodes[f].a, ee);
+            primed = true;
+            let bk, bx = gx(nodes[f].a, ee);
+            primed = sp;
+            cenv.resize(save);
+            g.append("if ");
+            weq(ak, ax, bk, bx);
+            g.append(" {\n");
+            opened += 1;
+        }
+        return opened;
+    }
+    let sp = primed;
+    primed = false;
+    let ak, ax = gx(e, e_env);
+    primed = true;
+    let bk, bx = gx(e, e_env);
+    primed = sp;
+    g.append("if ");
+    weq(ak, ax, bk, bx);
+    g.append(" {\n");
+    return 1;
+}
+
+// ---------------------------------------------------------------- UNCHANGED
+// u: the unchanged_info of an UNCHANGED node or a [A]_v subscript. In value mode: do the
+// state variables and the expressions keep their value from cur to nxt?
+recursive fn gunchanged(u: i64, env: i64, at: i64) -> i64, i64 {
+    let m = ulist[u] as! u64;
+    let r = tmpn();
+    format(g, "var b", r, ": bool = false;\n");
+    var opened: i64 = 0;
+    for v in 0..nv {
+        if (m >> (v as! u64)) & 1 == 0 { continue; }
+        if (g_assigned >> (v as! u64)) & 1 == 0 { wfail(at, "UNCHANGED of an unassigned variable"); continue; }
+        for s in vinfo[v].slot..vinfo[v].slot + shapes[vinfo[v].shape].size {
+            format(g, "if nxt[", s, "] == ", curn(), "[", s, "] {\n");
+            opened += 1;
+        }
+    }
+    for i in 0..ulist[u + 1] {
+        let x = ulist[u + 2 + i];
+        let e = if x < 0 { -x - 1 } else { x };
+        let e_env = if x < 0 { -1 } else { env };
+        opened += gsame(e, e_env);
+    }
+    format(g, "b", r, " = true;\n");
+    for j in 0..opened { g.append("}\n"); }
+    return K_BOOL, r;
+}
+
+// ---------------------------------------------------------------- assignment to a variable's slots
+fn wescape(v: i64, what: const u8[:]) {
+    g.append("shape_escape(\"");
+    wesc(name_text(var_names[v]));
+    g.append(": ");
+    wesc(what);
+    g.append("\");\n");
+}
+
+// Stores the value (k, x) into the part of shape sh that starts at slot (+ t<dt>) of nxt.
+recursive fn gstore(v: i64, sh: i64, slot: i64, dt: i64, k: i64, x: i64, at: i64) {
+    let s = shapes[sh];
+    if s.kind == SH_ATOM {
+        let pk, px = plain(k, x);
+        wslot(1, slot, dt);
+        g.append(" = ");
+        wref(pk, px);
+        g.append(";\n");
+        return;
+    }
+    if s.kind == SH_MASK {
+        if k == K_MASK && mask_u[x] == s.dom {
+            wslot(1, slot, dt);
+            format(g, " = m", x, " as! i64;\n");
+            return;
+        }
+        if k == K_CONST {
+            var m: i64 = 0;
+            var ok = vk(x) == V_SET;
+            if ok {
+                for i in 0..vlen(x) {
+                    let p = pos_in(s.dom, velem(x, i));
+                    if p < 0 { ok = false; break; }
+                    m |= (1 as i64) << p;
+                }
+            }
+            if !ok { wescape(v, "a set outside the universe TypeOK gives it"); return; }
+            wslot(1, slot, dt);
+            format(g, " = ", m, ";\n");
+            return;
+        }
+        let pk, px = plain(k, x);
+        use_id(s.dom);
+        let mm = begin_int();
+        g.append("rt_set_to_mask(");
+        wref(pk, px);
+        format(g, ", c", s.dom, ")");
+        end_stmt();
+        format(g, "if n", mm, " < 0 { ");
+        wescape(v, "a set outside the universe TypeOK gives it");
+        g.append("}\n");
+        wslot(1, slot, dt);
+        format(g, " = n", mm, ";\n");
+        return;
+    }
+    let cs = shapes[s.child].size;
+    if k == K_CONST {
+        var ok = vk(x) == V_FUN && vlen(x) == 2 * vlen(s.dom);
+        if ok { for i in 0..vlen(s.dom) { if velem(x, 2 * i) != velem(s.dom, i) { ok = false; } } }
+        if !ok { wescape(v, "a function whose domain is not the one TypeOK gives it"); return; }
+        for i in 0..vlen(s.dom) { gstore(v, s.child, slot + i * cs, dt, K_CONST, velem(x, 2 * i + 1), at); }
+        return;
+    }
+    let pk, px = plain(k, x);
+    use_id(s.dom);
+    g.append("if !rt_fun_dom_ok(");
+    wref(pk, px);
+    format(g, ", c", s.dom, ") { ");
+    wescape(v, "a function whose domain is not the one TypeOK gives it");
+    g.append("}\n");
+    for i in 0..vlen(s.dom) {
+        let e = begin_id();
+        g.append("velem(");
+        wref(pk, px);
+        format(g, ", ", 2 * i + 1, ")");
+        end_stmt();
+        gstore(v, s.child, slot + i * cs, dt, K_ID, e, at);
+    }
+}
+
+// Can [f EXCEPT ![a][b]... = e] be applied to f's slots: does every path go through functions
+// over constant domains?
+fn path_resolves(v: i64, ex: i64) -> bool {
+    var sh = vinfo[v].shape;
+    for j in 0..nodes[ex].n {
+        if shapes[sh].kind != SH_ARR { return false; }
+        sh = shapes[sh].child;
+    }
+    return true;
+}
+
+// nxt's slots of v = [v EXCEPT ...]: copy, then write the slots the paths name.
+recursive fn gassign_except(v: i64, rx: i64, env: i64) {
+    let slot = vinfo[v].slot;
+    for s in slot..slot + shapes[vinfo[v].shape].size { format(g, "nxt[", s, "] = ", curn(), "[", s, "];\n"); }
+    for i in 0..nodes[rx].n {
+        let ex = kid(rx, i);
+        var li = new_loc(v, vinfo[v].shape, 0, 0, 1);
+        for j in 0..nodes[ex].n {
+            let kk, kx = gx(kid(ex, j), env);
+            li = loc_at(li, kk, kx, ex, "EXCEPT outside the domain");
+            if li < 0 { return; }
+        }
+        let ok, ox = norm_loc(K_LOC, li);   // @: the value there now, earlier paths included
+        let save = cenv.len;
+        let e = cpush(AT_NAME, ok, ox, env);
+        let nk, nx = gxm(nodes[ex].b, e);
+        cenv.resize(save);
+        let l = locs[li];
+        gstore(v, l.shape, slot + l.so, l.dt, nk, nx, ex);
+    }
+}
+
+// Writes nxt's slots of v for `v' = rhs`.
+recursive fn gassign(v: i64, rhs: i64, env: i64) {
+    let sh = vinfo[v].shape;
+    let slot = vinfo[v].slot;
+    if tier >= 2 && shapes[sh].kind != SH_ATOM {
+        let kk = nodes[rhs].k;
+        if kk == N_IF {
+            let ck, cx = gx(nodes[rhs].a, env);
+            if ck == K_CONST { gassign(v, if cx == v_true { nodes[rhs].b } else { nodes[rhs].c }, env); return; }
+            g.append("if ");
+            wbool(ck, cx);
+            g.append(" {\n");
+            gassign(v, nodes[rhs].b, env);
+            g.append("} else {\n");
+            gassign(v, nodes[rhs].c, env);
+            g.append("}\n");
+            return;
+        }
+        if !initmode && !primed && var_of(rhs) == v {
+            for s in slot..slot + shapes[sh].size { format(g, "nxt[", s, "] = ", curn(), "[", s, "];\n"); }
+            return;
+        }
+        if !initmode && kk == N_EXCEPT && var_of(nodes[rhs].a) == v && shapes[sh].kind == SH_ARR {
+            var all = true;
+            for i in 0..nodes[rhs].n { if !path_resolves(v, kid(rhs, i)) { all = false; } }
+            if all { gassign_except(v, rhs, env); return; }
+        }
+    }
+    let k, x = gxm(rhs, env);
+    gstore(v, sh, slot, 0, k, x, rhs);
+}
+
+// ---------------------------------------------------------------- action mode
+// todo: @optimize an ∃ with several binders runs the inner loops before a guard that needs only the outer
+// binder; emit the loops lazily, at the first conjunct that names the binder.
+var g_assigned: u64 = 0;       // variables assigned in the successor, at this point of the code
+var g_all: u64 = 0;
+var g_ehit: i64 = -1;          // inside ENABLED: the hit flag's number; else -1
+var gk: Cont[>..<] = [];
+var gkbase: i64 = 0;
+var unassigned_ok = true;
+
+recursive fn gcont() {
+    if gk.len == gkbase { gleaf(); return; }
+    let c = gk.pop();
+    ga(c.n, c.env);
+    gk.push(c);
+}
+
+fn gleaf() {
+    if g_ehit >= 0 { format(g, "eh", g_ehit, " = true;\n"); return; }
+    if g_assigned != g_all {
+        var v: i64 = 0;
+        while (g_assigned >> (v as! u64)) & 1 == 1 { v += 1; }
+        g.append("fail(0, \"successor leaves ");
+        wesc(name_text(var_names[v]));
+        g.append(" unassigned\");\n");
+        return;
+    }
+    g.append("emit();\nif vio_kind != 0 { return; }\n");
+}
+
+recursive fn genabled(n: i64, env: i64) -> i64, i64 {
+    let a = nodes[n].a;
+    let h = tmpn();
+    let sm = tmpn();
+    format(g, "let sm", sm, " = tmp.len;\nfor v in 0..nv { tmp.push(nxt[v]); nxt[v] = -1; }\nvar eh", h, ": bool = false;\n");
+    let save_assigned = g_assigned;
+    let save_ehit = g_ehit;
+    let save_base = gkbase;
+    let save_unroll = g_unroll;
+    g_unroll = vunroll;
+    g_assigned = 0;
+    g_ehit = h;
+    gkbase = gk.len;
+    ga(a, env);
+    gkbase = save_base;
+    g_unroll = save_unroll;
+    g_ehit = save_ehit;
+    g_assigned = save_assigned;
+    format(g, "for v in 0..nv { nxt[v] = tmp[sm", sm, " + v]; }\ntmp.resize(sm", sm, ");\n");
+    let b = begin_bool();
+    format(g, "eh", h);
+    end_stmt();
+    return K_BOOL, b;
+}
+
+recursive fn ga(n: i64, env: i64) {
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_AND {
+        let mark = gk.len;
+        var i = nd.n - 1;
+        while i >= 1 { gk.push(Cont { n: kid(n, i), env: env }); i -= 1; }
+        ga(kid(n, 0), env);
+        gk.resize(mark);
+        return;
+    }
+    if k == N_OR { for i in 0..nd.n { ga(kid(n, i), env); } return; }
+    if k == N_EXISTS { gexists(n, 0, env); return; }
+    if k == N_IF {
+        let ck, cx = gx(nd.a, env);
+        if ck == K_CONST { ga(if cx == v_true { nd.b } else { nd.c }, env); return; }
+        g.append("if ");
+        wbool(ck, cx);
+        g.append(" {\n");
+        ga(nd.b, env);
+        g.append("} else {\n");
+        ga(nd.c, env);
+        g.append("}\n");
+        return;
+    }
+    if k == N_DEF { ga(defs[nd.a].body, -1); return; }
+    if k == N_APPLY {
+        let d = defs[nd.a];
+        let mark = ftmp.len;
+        for i in 0..d.np { let ak, ax = gx(kid(n, i), env); ftmp.push(ak); ftmp.push(ax); }
+        let save = cenv.len;
+        var e: i64 = -1;
+        for i in 0..d.np { e = cpush(params[d.p0 + i], ftmp[mark + 2 * i], ftmp[mark + 2 * i + 1], e); }
+        ftmp.resize(mark);
+        ga(d.body, e);
+        cenv.resize(save);
+        return;
+    }
+    if k == N_EQ {
+        let v = assign_target(nd.a);
+        if v >= 0 {
+            let bit = (1 as u64) << (v as! u64);
+            if g_assigned & bit == 0 {
+                gassign(v, nd.b, env);
+                g_assigned |= bit;
+                gcont();
+                g_assigned &= ~bit;
+            } else {
+                // already assigned: a test of the value
+                let xk, xx = gx(nd.b, env);
+                let pk, px = gx(nd.a, env);   // x' as a value
+                g.append("if ");
+                wref(pk, px);
+                g.append(" == ");
+                wref(xk, xx);
+                g.append(" {\n");
+                gcont();
+                g.append("}\n");
+            }
+            return;
+        }
+    }
+    if k == N_IN {
+        let v = assign_target(nd.a);
+        let bit = if v >= 0 { (1 as u64) << (v as! u64) } else { 0 };
+        if v >= 0 && g_assigned & bit == 0 {
+            let sk, sx = gx(nd.b, env);
+            if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(n, "x' in S over a non-set"); g.append("}\n"); }
+            if sk == K_CONST && vk(sx) != V_SET { wfail(n, "x' in S over a non-set"); return; }
+            g_assigned |= bit;
+            let vs = vinfo[v].slot;
+            let vsh = vinfo[v].shape;
+            if sk == K_CONST && vlen(sx) <= g_unroll {
+                for j in 0..vlen(sx) { gstore(v, vsh, vs, 0, K_CONST, velem(sx, j), n); gcont(); }
+            } else {
+                let j = tmpn();
+                g.append("for j");
+                format(g, j, " in 0..vlen(");
+                wref(sk, sx);
+                g.append(") {\n");
+                if g_ehit >= 0 { format(g, "if eh", g_ehit, " { break; }\n"); }
+                let ev = begin_id();
+                g.append("velem(");
+                wref(sk, sx);
+                format(g, ", j", j, ")");
+                end_stmt();
+                gstore(v, vsh, vs, 0, K_ID, ev, n);
+                gcont();
+                g.append("}\n");
+            }
+            g_assigned &= ~bit;
+            return;
+        }
+    }
+    if k == N_UNCHANGED {
+        let u = unchanged_info(n);
+        let m = ulist[u] as! u64;
+        var opened: i64 = 0;
+        var newly: u64 = 0;
+        for v in 0..nv {
+            if (m >> (v as! u64)) & 1 == 0 { continue; }
+            let bit = (1 as u64) << (v as! u64);
+            if g_assigned & bit != 0 {
+                for s in vinfo[v].slot..vinfo[v].slot + shapes[vinfo[v].shape].size {
+                    format(g, "if nxt[", s, "] == ", curn(), "[", s, "] {\n");
+                    opened += 1;
+                }
+            }
+        }
+        for v in 0..nv {
+            if (m >> (v as! u64)) & 1 == 0 { continue; }
+            let bit = (1 as u64) << (v as! u64);
+            if g_assigned & bit == 0 {
+                for s in vinfo[v].slot..vinfo[v].slot + shapes[vinfo[v].shape].size { format(g, "nxt[", s, "] = ", curn(), "[", s, "];\n"); }
+                newly |= bit;
+            }
+        }
+        g_assigned |= newly;
+        for i in 0..ulist[u + 1] {
+            let x = ulist[u + 2 + i];
+            let e = if x < 0 { -x - 1 } else { x };
+            let e_env = if x < 0 { -1 } else { env };
+            if g_ehit >= 0 && (read_mask(e) & ~g_assigned) != 0 { continue; }
+            opened += gsame(e, e_env);
+        }
+        gcont();
+        for j in 0..opened { g.append("}\n"); }
+        g_assigned &= ~newly;
+        return;
+    }
+    // under ENABLED, a conjunct that reads a primed variable nothing has assigned yet is
+    // taken as satisfiable (see the interpreter)
+    if g_ehit >= 0 && (prime_mask(n) & ~g_assigned & g_all) != 0 { gcont(); return; }
+    let bk, bx = gx(n, env);
+    if bk == K_CONST {
+        if bx == v_true { gcont(); }
+        return;
+    }
+    g.append("if ");
+    wbool(bk, bx);
+    g.append(" {\n");
+    gcont();
+    g.append("}\n");
+}
+
+recursive fn gexists(n: i64, i: i64, env: i64) {
+    if i == nodes[n].n { ga(nodes[n].a, env); return; }
+    let b = kid(n, i);
+    let sk, sx = gx(nodes[b].b, env);
+    if sk == K_CONST && vk(sx) != V_SET { wfail(b, "binder over a non-set"); return; }
+    if sk == K_CONST && vlen(sx) <= g_unroll {
+        for j in 0..vlen(sx) {
+            let save = cenv.len;
+            let e = cpush(nodes[b].a, K_CONST, velem(sx, j), env);
+            gexists(n, i + 1, e);
+            cenv.resize(save);
+        }
+        return;
+    }
+    if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(b, "binder over a non-set"); g.append("}\n"); }
+    let j = tmpn();
+    let xv = tmpn();
+    g.append("for j");
+    format(g, j, " in 0..vlen(");
+    wref(sk, sx);
+    g.append(") {\n");
+    if g_ehit >= 0 { format(g, "if eh", g_ehit, " { break; }\n"); }
+    format(g, "let t", xv, ": i64 = velem(");
+    wref(sk, sx);
+    format(g, ", j", j, ");\n");
+    if sk == K_CONST { set_org(xv, sx, j); }
+    let save = cenv.len;
+    let e = cpush(nodes[b].a, K_ID, xv, env);
+    gexists(n, i + 1, e);
+    cenv.resize(save);
+    g.append("}\n");
+}
+
+// ---------------------------------------------------------------- functions
+var nfn: i64 = 0;
+var fn_head: u8[>..<] = [];
+// `//#line N "file"`: what follows is line N of the .tla, so an error in the generated text names it.
+fn line_comment(out: u8[>..<]&, n: i64) {
+    let line = nodes[n].line;
+    let f = line >> 20;
+    if line <= 0 || f >= file_ends.len { return; }
+    let from = if f == 0 { 0 } else { file_ends[f - 1] };
+    format(out, "\n//#line ", line & 1048575, " \"", file_names[from..file_ends[f]], "\"");
+}
+fn begin_fn(name: const u8[:], ret: const u8[:], at: i64) {
+    g.clear();
+    fn_head.clear();
+    line_comment(fn_head, at);
+    format(fn_head, "\nfn ", name, "()", ret, " {\n");
+}
+// The header is written with the body: outlined functions meanwhile go to prog on their own.
+fn end_fn() { prog.append(fn_head); prog.append(g); prog.append("}\n"); g.clear(); }
+
+// The leaf disjuncts of Init or Next, one function each: top-level ∨ and definitions
+// without parameters are looked through.
+var leaves: i64[>..<] = [];
+recursive fn top_leaves(n: i64) {
+    let k = nodes[n].k;
+    if k == N_DEF { top_leaves(defs[nodes[n].a].body); return; }
+    if k == N_OR { for i in 0..nodes[n].n { top_leaves(kid(n, i)); } return; }
+    leaves.push(n);
+}
+
+var raw_slot_mark: bool[>..<] = [];
+var slot_w: i64[>..<] = [];   // bits a slot needs
+var idbits: i64 = 12;         // bits of a value id in a state (a larger one stops the program with 4: tier 1 has 32)
+recursive fn mark_raw(sh: i64, base: i64) {
+    let s = shapes[sh];
+    if s.kind == SH_MASK { raw_slot_mark[base] = true; slot_w[base] = vlen(s.dom); }
+    if s.kind == SH_ARR { for i in 0..vlen(s.dom) { mark_raw(s.child, base + i * shapes[s.child].size); } }
+}
+
+fn main() {
+    let av = args();
+    var a0: i64 = 1;
+    loop {
+        if av.len > a0 + 1 && av[a0] == "--idbits" {
+            let w, ok = parse_int(av[a0 + 1]);
+            if !ok || w < 1 || w > 32 { print("--idbits is 1 to 32"); exit(2); }
+            idbits = w;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--tier" {
+            let w, ok = parse_int(av[a0 + 1]);
+            if !ok || w < 1 || w > 2 { print("--tier is 1 or 2"); exit(2); }
+            tier = w;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && (av[a0] == "--unroll" || av[a0] == "--vunroll") {
+            let w, ok = parse_int(av[a0 + 1]);
+            if !ok || w < 0 { print("--unroll and --vunroll take a count"); exit(2); }
+            if av[a0] == "--unroll" { unroll = w; } else { vunroll = w; }
+            a0 += 2;
+            continue;
+        }
+        break;
+    }
+    if av.len < a0 + 2 { print("usage: tla2goose [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
+    var libs: u8[>..] = [];
+    for i in a0 + 2..av.len { libs.append(av[i]); libs.push(' '); }
+    cmd_mode = true;   // an error goes to standard output with exit 2 (cgtlc.sh and tests.py read it), not to a compiler
+    tla2goose_compile(av[a0], av[a0 + 1], libs);
+}
+
+var cmd_mode: bool = false;
+
+// The compiler as a function, for `#insert #run tla2goose_compile("Spec.tla", "Spec.cfg", "libdir libdir");`
+// (paths relative to the including file): it emits the checker's text through comptime.emit, which prints
+// to standard output when no compiler runs it, so main() below is the same program as a command.
+// The compile-time environment of an instance of a property (the bindings of its ∀, all constants).
+recursive fn genv_of(env: i64) -> i64 {
+    if env < 0 { return -1; }
+    let up = genv_of(envs[env].up);
+    return cpush(envs[env].name, K_CONST, envs[env].val, up);
+}
+
+fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
+    ct_fail = !cmd_mode;
+    v_false = intern(V_BOOL, 0, 0);
+    v_true = intern(V_BOOL, 1, 0);
+    v_empty = mk_set(tmp.len);
+    libs_text.append(libs);
+    load_model(spec, cfg);
+    layout_vars();
+    g_unroll = unroll;
+    g_all = (((1 as u64) << (nv as! u64)) - 1);
+    use_id(v_false);
+    use_id(v_true);
+    use_id(v_empty);
+
+    // Init
+    begin_fn("gen_init", "", init_n);
+    initmode = true;
+    g_assigned = 0;
+    ga(init_n, -1);
+    initmode = false;
+    end_fn();
+
+    // Next, one function per leaf disjunct
+    leaves.clear();
+    top_leaves(next_n);
+    for i in 0..leaves.len {
+        begin_fn(str("gen_next", i), "", leaves[i]);
+        g_assigned = 0;
+        gk.clear();
+        gkbase = 0;
+        ga(leaves[i], -1);
+        end_fn();
+    }
+    prog.append("\nfn hook_next() {\n");
+    for i in 0..leaves.len { format(prog, "gen_next", i, "();\nif vio_kind != 0 { return; }\n"); }
+    prog.append("}\n");
+    prog.append("\nfn hook_init() { gen_init(); }\n");
+    format(prog, "\nfn hook_nvars() -> i64 { return ", nv, "; }\n");
+    prog.append("\nfn hook_var_value(v: i64, st: i64[:]) -> i64 {\nmatch v {\n");
+    for v in 0..nv {
+        g.clear();
+        format(g, v, " => {\n");
+        let vk0, vx0 = norm_loc(K_LOC, new_loc(v, vinfo[v].shape, 0, 0, 2));
+        let vk1, vx1 = plain(vk0, vx0);
+        g.append("return ");
+        wref(vk1, vx1);
+        g.append(";\n},\n");
+        prog.append(g);
+        g.clear();
+    }
+    prog.append("_ => { return 0; },\n}\nreturn 0;\n}\n");
+
+    // invariants: the index of the first that fails
+    for i in 0..invariants.len {
+        begin_fn(str("gen_inv", i), " -> bool", defs[invariants[i]].body);
+        g_assigned = 0;
+        g_cur = 3;
+        let bk, bx = gx(defs[invariants[i]].body, -1);
+        g.append("return ");
+        wbool(bk, bx);
+        g.append(";\n");
+        end_fn();
+        g_cur = 0;
+    }
+    prog.append("\nfn hook_inv() -> i64 {\n");
+    for i in 0..invariants.len { format(prog, "if !gen_inv", i, "() { return ", i, "; }\n"); }
+    prog.append("return -1;\n}\n");
+
+    // properties [A]_v: holds when v is unchanged or A holds. A known-true Next on the left
+    // of ⇒ is dropped: every step the search checks is a step of Next.
+    for i in 0..props.len {
+        let bn = defs[props[i]].body;
+        begin_fn(str("gen_prop", i), " -> bool", bn);
+        g_assigned = g_all;
+        g_in_prop = true;
+        let uk, ux = gunchanged(unchanged_info(bn), -1, bn);
+        g.append("if ");
+        wbool(uk, ux);
+        g.append(" { return true; }\n");
+        var a = nodes[bn].a;
+        // Next => R with Next the spec's own: R
+        if nodes[a].k == N_IMPLIES {
+            let l = nodes[a].a;
+            if nodes[l].k == N_DEF && nodes[next_n].k == N_DEF && nodes[l].a == nodes[next_n].a { a = nodes[a].b; }
+        }
+        let ak, ax = gx(a, -1);
+        g.append("return ");
+        wbool(ak, ax);
+        g.append(";\n");
+        end_fn();
+    }
+    g_in_prop = false;
+    prog.append("\nfn hook_prop() -> i64 {\n");
+    for i in 0..props.len { format(prog, "if !gen_prop", i, "() { return ", i, "; }\n"); }
+    prog.append("return -1;\n}\n");
+
+    // temporal property instances (live.goose, front.goose load_temporal): bits 2c and 2c+1 of the state's bits are "sub"
+    // and "mark"; fairness instances: bit i of a step is A_i (kind 2: the step breaks [~A]_v); engine.goose adds the
+    // "changes a variable" of A_v. The names a ∀ bound are constants here: the environment of an instance is copied.
+    load_temporal();
+    for c in 0..lps.len {
+        let lp = lps[c];
+        let ge = genv_of(lp.env);
+        for k in 0..2 {
+            let node = if k == 0 { lp.pn } else { lp.qn };
+            if node < 0 { continue; }
+            begin_fn(str("gen_live", c, "_", k), " -> bool", node);
+            g_assigned = 0;
+            g_cur = 3;
+            let bk, bx = gx(node, ge);
+            g.append("return ");
+            wbool(bk, bx);
+            g.append(";\n");
+            end_fn();
+            g_cur = 0;
+        }
+    }
+    prog.append("\nfn hook_sbits() -> u64 {\nvar b: u64 = 0;\n");
+    for c in 0..lps.len {
+        let lo: i64 = 1 << (2 * c);
+        let hi: i64 = 1 << (2 * c + 1);
+        if lps[c].kind == 0 {
+            format(prog, "if gen_live", c, "_0() { b |= ", lo, "; }\n");
+            format(prog, "if !gen_live", c, "_1() { b |= ", hi, "; }\n");
+        } else if lps[c].kind == 1 {
+            format(prog, "if !gen_live", c, "_1() { b |= ", lo, "; if gen_live", c, "_0() { b |= ", hi, "; } }\n");
+        } else {
+            format(prog, "if !gen_live", c, "_1() { b |= ", lo, "; }\n");
+        }
+    }
+    prog.append("return b;\n}\n");
+    for i in 0..lfs.len {
+        begin_fn(str("gen_fair", i), " -> bool", lfs[i].an);
+        g_assigned = g_all;
+        g_in_prop = true;
+        let fk, fx = gx(lfs[i].an, genv_of(lfs[i].env));
+        g.append("return ");
+        wbool(fk, fx);
+        g.append(";\n");
+        end_fn();
+    }
+    g_in_prop = false;
+    prog.append("\nfn hook_ebits() -> u64 {\nvar b: u64 = 0;\n");
+    for i in 0..lfs.len { format(prog, "if gen_fair", i, "() != ", if lfs[i].kind == 2 { "true" } else { "false" }, " { b |= ", 1 << i, "; }\n"); }
+    prog.append("return b;\n}\n");
+
+    // names
+    prog.append("\nfn hook_var_name(v: i64) -> const u8[:] {\nmatch v {\n");
+    for v in 0..nv { format(prog, v, " => \"", name_text(var_names[v]), "\",\n"); }
+    prog.append("_ => \"\",\n}\n}\n");
+    prog.append("\nfn hook_rule_name(kind: i64, i: i64) -> const u8[:] {\nif kind == 1 {\nreturn match i {\n");
+    for i in 0..invariants.len { format(prog, i, " => \"", name_text(defs[invariants[i]].name), "\",\n"); }
+    prog.append("_ => \"\",\n};\n}\nreturn match i {\n");
+    for i in 0..props.len { format(prog, i, " => \"", name_text(defs[props[i]].name), "\",\n"); }
+    prog.append("_ => \"\",\n};\n}\n");
+
+    // the constants, replayed in id order so that every c<id> is the id it names
+    var head: u8[>..<] = [];
+    head.append("// Generated by tla2goose from ");
+    head.append(spec);
+    head.append(". Do not edit.\n\nimport std;\nimport os;\nimport vals;\nimport engine;\nimport rt2;\n\n");
+    var rank: i64 = 0;
+    for v in 0..used.len { if used[v] { format(head, "let c", v, " = ", rank, ";\n"); rank += 1; } }
+    head.append("\nfn setup_values() {\n");
+    for v in 3..used.len {
+        if !used[v] { continue; }
+        let kd = vk(v);
+        if kd == V_INT { format(head, "assert(mk_int(", vh[v].off, ") == c", v, ");\n"); }
+        else if kd == V_STR || kd == V_MVAL {
+            head.append(if kd == V_MVAL { "assert(mk_mval(\"" } else { "assert(mk_str(\"" });
+            for j in vh[v].off..vh[v].off + vh[v].len {
+                let c = sbytes[j];
+                if c == '"' || c == '\\' { head.push('\\'); head.push(c); } else if c == '\n' { head.append("\\n"); } else { head.push(c); }
+            }
+            format(head, "\") == c", v, ");\n");
+        } else if kd == V_SET {
+            for i in 0..vlen(v) { format(head, "tmp.push(c", velem(v, i), ");\n"); }
+            format(head, "assert(mk_set(0) == c", v, ");\n");
+        } else {
+            for i in 0..vlen(v) { format(head, "tmp.push(c", velem(v, i), ");\n"); }
+            format(head, "assert(mk_fun(0) == c", v, ");\n");
+        }
+    }
+    head.append("}\n");
+    head.append("\nfn hook_constraint() -> bool { return true; }\nfn hook_view() -> u64 { return 0; }\nfn checker_main() {\n");
+    head.append("let av = args();\nv_false = intern(V_BOOL, 0, 0);\nv_true = intern(V_BOOL, 1, 0);\nv_empty = mk_set(tmp.len);\nsetup_values();\n");
+    format(head, "nv = ", ns, ";\nfor v in 0..nv { cur.push(-1); nxt.push(-1); }\n");
+    for s in 0..ns { raw_slot_mark.push(false); slot_w.push(if tier >= 2 { idbits } else { 32 }); }
+    for v in 0..nv { mark_raw(vinfo[v].shape, vinfo[v].slot); }
+    for s in 0..ns { if raw_slot_mark[s] { head.append("raw_slot.push(true);\n"); } else { head.append("raw_slot.push(false);\n"); } }
+    for s in 0..ns { format(head, "slot_bits.push(", slot_w[s], ");\n"); }
+    format(head, "live_checks = ", lps.len, ";\nlive_fair = ", lfs.len, ";\n");
+    for c in 0..lps.len { format(head, "live_kind.push(", lps[c].kind, ");\n"); }
+    for i in 0..lfs.len {
+        format(head, if lfs[i].kind == 0 { "live_wf" } else if lfs[i].kind == 1 { "live_sf" } else { "live_forbid" }, " |= ", 1 << i, ";\n");
+    }
+    head.append("inv_direct = true;\ntrust_assigned = true;\nfor v in 0..nv { chk.push(-1); }\n");
+    head.append("var workers: i64 = 0;\nif av.len > 2 && av[1] == \"--workers\" { let w, ok = parse_int(av[2]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n");
+    head.append("let t0 = clock();\nsearch(workers);\nprint(\"values interned: \", vh.len);\nprint(\"search \", ((t_end - t0) * 1000.0) as! i64, \" ms\");\n}\n");
+    emit(head);
+    emit(prog);
+    emit("\nfn main() { checker_main(); }\n");   // the root file's text defines the entry
+}

@@ -9,9 +9,8 @@
 
 namespace goose {
 
-inline void AuditReport(Ast &ast, FILE *out) {
+inline void AuditCollect(Ast &ast, set<SFunction *> &found) {
     set<FnSpec *> seen;
-    set<SFunction *> found;
     function<void(Node *)> walk;
     function<void(FnSpec *)> reach = [&](FnSpec *sp) {
         if (!sp || !seen.insert(sp).second) return;
@@ -32,6 +31,11 @@ inline void AuditReport(Ast &ast, FILE *out) {
     for (auto sf : ast.functions)
         if ((sf->isthread || sf->isexport) && !sf->specs.empty()) reach(sf->specs[0]);
     ast.ForEachRootTree([&](Node *n) { walk(n); });
+}
+
+inline void AuditReport(Ast &ast, FILE *out) {
+    set<SFunction *> found;
+    AuditCollect(ast, found);
 
     map<string, vector<SFunction *>> bymodule;
     auto externs = 0, trusteds = 0;
@@ -52,6 +56,77 @@ inline void AuditReport(Ast &ast, FILE *out) {
                 if (!sf->dylib.empty()) fprintf(out, " from \"%s\"", sf->dylib.c_str());
             } else fprintf(out, "  %d: trusted fn %s", sf->line.line, string(sf->qname).c_str());
             fputc('\n', out);
+        }
+    }
+}
+
+// --audit-policy <file>: enforces which modules may reach `extern fn` or `trusted fn`.
+// Policy file lines:
+//   allow-extern  <stdlib|package|path-substring>
+//   allow-trusted <stdlib|package|path-substring>
+//   deny-extern   <stdlib|package|path-substring>
+//   deny-trusted  <stdlib|package|path-substring>
+inline void AuditCheckPolicy(Ast &ast, const string &policy_path) {
+    string text;
+    if (!LoadFile(policy_path, text)) {
+        Diagnostic d;
+        d.message = d.text = cat("error: --audit-policy: cannot read policy file ", policy_path);
+        ast.Report(d);
+        return;
+    }
+    struct Rule { bool is_ext; bool is_allow; string pat; };
+    vector<Rule> rules;
+    auto trim = [](string s) {
+        auto a = s.find_first_not_of(" \t\r\n");
+        if (a == string::npos) return string();
+        return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+    };
+    for (size_t pos = 0; pos < text.size(); ) {
+        auto nl = text.find('\n', pos);
+        if (nl == string::npos) nl = text.size();
+        auto line = trim(text.substr(pos, nl - pos));
+        pos = nl + 1;
+        if (line.empty() || line[0] == '#') continue;
+        auto sp = line.find_first_of(" \t");
+        if (sp == string::npos) continue;
+        auto verb = line.substr(0, sp);
+        auto pat = trim(line.substr(sp + 1));
+        if (pat.empty()) continue;
+        if (verb == "allow-extern") rules.push_back({ true, true, pat });
+        else if (verb == "allow-trusted") rules.push_back({ false, true, pat });
+        else if (verb == "deny-extern") rules.push_back({ true, false, pat });
+        else if (verb == "deny-trusted") rules.push_back({ false, false, pat });
+    }
+    auto match_pat = [&](int fileidx, const string &norm, const string &p) -> bool {
+        if (p == "*") return true;
+        if (p == "stdlib" && ast.StdlibFile(fileidx)) return true;
+        if (p == "package" && ast.FetchedOrBuiltinFile(fileidx)) return true;
+        return norm.find(p) != string::npos;
+    };
+    set<SFunction *> found;
+    AuditCollect(ast, found);
+    for (auto sf : found) {
+        auto fidx = sf->line.fileidx;
+        const auto &file = ast.sources[fidx].first;
+        auto norm = file;
+        for (auto &c : norm) if (c == '\\') c = '/';
+        bool has_allow = false, decided = false, ok = true;
+        for (auto &r : rules) {
+            if (r.is_ext != sf->isextern) continue;
+            if (r.is_allow) has_allow = true;
+            if (!decided && match_pat(fidx, norm, r.pat)) {
+                ok = r.is_allow;
+                decided = true;
+            }
+        }
+        if (!decided && has_allow) ok = false;
+        if (!ok) {
+            Diagnostic d;
+            d.where = { fidx, sf->line.line, sf->line.col, sf->line.line, sf->line.col };
+            d.message = cat("--audit-policy: ", sf->isextern ? "extern fn " : "trusted fn ",
+                            sf->qname, " in ", file, " is disallowed by ", policy_path);
+            d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
+            ast.Report(d);
         }
     }
 }
