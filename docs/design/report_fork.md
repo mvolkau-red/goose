@@ -217,6 +217,12 @@ PR 480 (discard unreachable constant branches before codegen) overlaps the fork'
 fix from the 2026-12-02 sync; keep one of the two when it merges. Open PRs 473 and 475-479 are
 small fixes, taken with the sync when merged.
 
+Later check of 2026-12-07: that sync is in (`8b2dacff`); master has nothing new. Branch
+rfc-coroutines (9 commits, `coro fn` and `yield`: stackless coroutines whose frames are values)
+stays out until it lands on master. It touches the fork's ground in two places: the tree-sitter
+grammar and `parser.c` (regenerate, do not hand-merge) and linear fields emptied across a `yield`
+(check `sealed` fields there too).
+
 ## 7. Research for the next steps
 
 | Note | Finding that changes the plan | First step |
