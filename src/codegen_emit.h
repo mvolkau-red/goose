@@ -707,6 +707,7 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
             fdstsaves.push_back(cat("gs_fdst_", tid, "_", i, " = ", sav, ";"));
         }
     }
+    if (ast.cttick) L("GS_CT_TICK();");
     for (auto st : sp->body->stmts) GenStmt(st);
     if (auto tail = sp->body->tail) {
         auto asvalue = !sp->rets.empty();

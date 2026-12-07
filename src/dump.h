@@ -686,7 +686,16 @@ GOOSE_IMPL void FunVal::Dump(string &s, int ind) const {
     DumpBlockBody(s, body, ind);
 }
 
+GOOSE_IMPL void DumpNotes(string &s, const vector<Note> &notes, int ind) {
+    for (auto &n : notes) {
+        Append(s, "@", n.name);
+        if (!n.args.empty()) Append(s, "(", n.args, ")");
+        NL(s, ind);
+    }
+}
+
 GOOSE_IMPL void VarDecl::Dump(string &s, int ind) const {
+    if (!notes.empty()) DumpNotes(s, notes, ind);
     if (reusable) s += reusable == RU_SLICES ? "reusable[] " : "reusable ";
     s += isconst ? "const " : isvar ? "var " : "let ";
     // A namespaced global dumps with its qualifier: the dump merges every
@@ -717,6 +726,7 @@ GOOSE_IMPL void IncDec::Dump(string &s, int ind) const {
 GOOSE_IMPL void DumpFields(string &s, const vector<Field> &fields, int ind) {
     for (auto &f : fields) {
         NL(s, ind + 1);
+        DumpNotes(s, f.notes, ind + 1);
         if (f.ispad) {
             s += "pad";
             if (f.padsize >= 0) Append(s, " ", f.padsize);
@@ -743,6 +753,7 @@ GOOSE_IMPL void DumpFields(string &s, const vector<Field> &fields, int ind) {
 }
 
 GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
+    DumpNotes(s, sf->notes, ind);
     if (sf->isdeprecated) {
         s += "deprecated ";
         if (!sf->deprecatemsg.empty()) {
@@ -799,6 +810,7 @@ GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
 }
 
 GOOSE_IMPL void StructDecl::Dump(string &s, int ind) const {
+    DumpNotes(s, st->notes, ind);
     if (st->isroot) s += "root ";
     if (st->issoa) s += "soa ";
     Append(s, "struct ", st->qname);
@@ -810,6 +822,7 @@ GOOSE_IMPL void StructDecl::Dump(string &s, int ind) const {
 }
 
 GOOSE_IMPL void EnumDecl::Dump(string &s, int ind) const {
+    DumpNotes(s, en->notes, ind);
     Append(s, "enum ", en->qname);
     DumpGenerics(s, en->generics);
     s += " {";
@@ -828,7 +841,8 @@ GOOSE_IMPL void EnumDecl::Dump(string &s, int ind) const {
     s += "}";
 }
 
-GOOSE_IMPL void AliasDecl::Dump(string &s, int) const {
+GOOSE_IMPL void AliasDecl::Dump(string &s, int ind) const {
+    DumpNotes(s, al->notes, ind);
     Append(s, "type ", al->qname, " = ");
     al->type->Dump(s);
     s += ";";

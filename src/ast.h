@@ -400,6 +400,18 @@ struct Param {
     bool isvar = false;
 };
 
+// Lightweight declaration/field metadata: `@name` or `@name(args)`.
+struct Note {
+    string_view name;
+    string args;
+    Line line;
+};
+
+inline bool HasNote(const vector<Note> &notes, string_view name) {
+    for (auto &n : notes) if (n.name == name) return true;
+    return false;
+}
+
 struct Field {
     string_view name;
     Line line;                  // Of the name, or of `pad`.
@@ -412,6 +424,7 @@ struct Field {
     bool sealed = false;
     bool ispad = false;         // pad n / bare pad (padsize -1 = align next field).
     int64_t padsize = -1;
+    vector<Note> notes;
 };
 
 struct FieldInit {
@@ -1561,6 +1574,7 @@ NODE(VarDecl)
     bool inline_arg = false;    // Synthesized call argument: caller-scope storage.
     string_view ns;             // A global's namespace ("" = global; docs/design/namespaces.md).
     string_view doc;            // The comment lines above it (Lexer::doc).
+    vector<Note> notes;
     vector<string_view> names;  // let a, b = f();
     // The results of `a, b = f();`, which the assignments after it in its
     // block take (Parser::ParseMultiAssign).
@@ -1623,6 +1637,7 @@ struct SFunction {
     Line line;
     Line end;                   // One past the declaration's last byte (its `}` or `;`).
     string_view doc;            // The comment lines above it (Lexer::doc).
+    vector<Note> notes;
     vector<GenericParam> generics;
     vector<Param> params;
     vector<TypeExpr *> rets;    // Empty + !has_rets = inferred/none.
@@ -1706,6 +1721,7 @@ struct SStruct {
     string_view doc;            // As SFunction::doc.
     bool isroot = false;       // Explicit owning layout (docs/design/root_structs.md).
     bool issoa = false;    // `soa struct`: arrays of it store each field as a column (docs/design/soa_structs.md).
+    vector<Note> notes;
     vector<GenericParam> generics;
     vector<Field> fields;
     vector<StructInst *> insts;  // Instantiations (typecheck), owned by Ast.
@@ -1736,6 +1752,7 @@ struct SEnum {
     Line line;
     Line end;                   // As SFunction::end.
     string_view doc;            // As SFunction::doc.
+    vector<Note> notes;
     vector<GenericParam> generics;
     vector<SVariant> variants;  // Stable once parsing completes; pointed at by TY_VARIANT.
     vector<EnumInst *> insts;   // Instantiations (typecheck), owned by Ast.
@@ -1781,6 +1798,7 @@ struct SAlias {
     Line line;
     Line end;                   // As SFunction::end.
     string_view doc;            // As SFunction::doc.
+    vector<Note> notes;
     TypeExpr *type = nullptr;
 };
 
@@ -1855,6 +1873,7 @@ struct VarDef {
     string_view name;
     TypeExpr *type = nullptr;   // Concrete (post-substitution) declared type.
     Line line;
+    vector<Note> notes;
     bool isvar = false;         // Reassignable (§4.4).
     // A by-value `for` or `match` binding: a copy of the element, which a
     // write would silently update instead of the element, so none is
@@ -2733,9 +2752,10 @@ struct Ast {
     // type of the value the program of a `#run` gave (B_CT_BAKE), which the driver reads.
     int nbakes = 0;
     TypeExpr *baketype = nullptr;
-    // Set for the program a `#run` runs: every loop counts its iterations and asks the
-    // host now and then whether the run is over its time limit (GS_CT_TICK).
+    // Set for the program a `#run` runs: every loop and function entry counts ticks
+    // (GS_CT_TICK); when ctsteps > 0, aborts deterministically after ctsteps ticks.
     bool cttick = false;
+    int64_t ctsteps = 0;
     map<int, Line> runsites;   // A spliced file's index in `sources` -> its `#insert`.
     // A spliced file's `//#line N "file"` directives: from generated line `gen` on, the
     // text is line `line` of `file`, until the next.

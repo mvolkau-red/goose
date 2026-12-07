@@ -10,7 +10,8 @@ namespace goose {
     F(T_IDENT,    "identifier") \
     F(T_INTLIT,   "integer literal") \
     F(T_FLTLIT,   "float literal") \
-    F(T_STRLIT,   "string literal")
+    F(T_STRLIT,   "string literal") \
+    F(T_TAGSTR,   "tagged string")
 
 #define TOKENS_PUNCT \
     F(T_LPAREN,   "(")   F(T_RPAREN,   ")") \
@@ -30,7 +31,7 @@ namespace goose {
     F(T_NOT,      "!")   F(T_BITNOT,   "~") \
     F(T_BITAND,   "&")   F(T_BITOR,    "|")  F(T_XOR,   "^") \
     F(T_ANDAND,   "&&")  F(T_OROR,     "||")  F(T_QQ, "??") \
-    F(T_ARROW,    "->")  F(T_FATARROW, "=>") F(T_HASH, "#")
+    F(T_ARROW,    "->")  F(T_FATARROW, "=>") F(T_HASH, "#") F(T_AT, "@")
 
 #define TOKENS_KEYWORDS \
     F(T_IMPORT,   "import")    F(T_NAMESPACE, "namespace") \
@@ -117,7 +118,8 @@ struct Lexer {
     int64_t ival = 0;                // T_INTLIT value (also char literals).
     bool iuns = false;               // T_INTLIT above i64.max: a u64 constant.
     double fval = 0;                 // T_FLTLIT value.
-    string sval;                     // T_STRLIT decoded value.
+    string sval;                     // T_STRLIT / T_TAGSTR decoded value.
+    string_view stag;                // T_TAGSTR leading tag identifier.
     string numbuf;                   // Scratch buffer for INTLIT/FLTLIT digits
     bool smultiline = false;         // T_STRLIT: a """ string spanning lines.
     int tokline = 1;
@@ -290,6 +292,7 @@ struct Lexer {
                 if (*p == '?') { p++; Set(T_QQ); } else Set(T_QUESTION);
                 return;
             case '#': Set(T_HASH);     return;
+            case '@': Set(T_AT);       return;
             case '~': Set(T_BITNOT);   return;
 
             case '.':
@@ -502,7 +505,16 @@ struct Lexer {
                         #undef F
                     };
                     auto it = keywords.find(attr);
-                    if (it != keywords.end()) tok = it->second;
+                    if (it != keywords.end()) {
+                        tok = it->second;
+                        return;
+                    }
+                    if (p[0] == '"' && p[1] == '"' && p[2] == '"') {
+                        stag = attr;
+                        p += 3;
+                        LexRawString();
+                        Set(T_TAGSTR);
+                    }
                     return;
                 }
                 Error(cat("illegal character: ", QuotedCharAt(start)));

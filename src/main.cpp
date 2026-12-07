@@ -556,6 +556,7 @@ void DumpTokens(const string &path) {
             case T_INTLIT: Append(s, " ", lex.ival, " (", lex.attr, ")"); break;
             case T_FLTLIT: Append(s, " ", lex.fval); break;
             case T_STRLIT: s += " "; EscapeString(s, lex.sval, '"'); break;
+            case T_TAGSTR: Append(s, " ", lex.stag, " "); EscapeString(s, lex.sval, '"'); break;
             default: break;
         }
         s += "\n";
@@ -700,9 +701,14 @@ static string AssembleC(CodeGen &cg, const string &filename, const vector<string
     if (embedded)
         Append(out, "#define GS_EMBEDDED_JIT 1\n",
                RuntimeSections({ "jit_c.h" }));
-    if (cg.ast.cttick)
-        out += "static int64_t gs_ct_n;\n"
-               "#define GS_CT_TICK() do { if (!(++gs_ct_n & 0x3FFFF)) gs_ct_check(); } while (0)\n";
+    if (cg.ast.cttick) {
+        if (cg.ast.ctsteps > 0)
+            Append(out, "static uint64_t gs_ct_n;\n"
+                   "#define GS_CT_TICK() do { if (++gs_ct_n > ", cg.ast.ctsteps, "ULL) gs_ct_check(); } while (0)\n");
+        else
+            out += "static int64_t gs_ct_n;\n"
+                   "#define GS_CT_TICK() do { if (!(++gs_ct_n & 0x3FFFF)) gs_ct_check(); } while (0)\n";
+    }
     if (separate)
         Append(out, RuntimeSections({ "runtime.h" }), cg.head,
                RuntimeSections({ "runtime_ext.h" }), cg.result);
@@ -828,11 +834,15 @@ R"(usage: goose run file.goose [options] [-- program args...]
        goose file.goose [options] [-- program args...]
 
 Compiles the program and runs it in this process with TinyCC, and exits with
-its exit code. What follows -- is the program's arguments. A program that
-starts threads needs goose build.
+its exit code. What follows -- is the program's arguments. Scripts starting
+with `#!` (or passed `--cache`) cache a native binary under GOOSE_HOME/scripts
+for fast repeat startup; pass `--no-cache` to bypass it.
 
 Options:
   -O0, -O1, -O2         Inlining level (default -O2; -O0 with -g).
+  --cache               Cache a native executable in GOOSE_HOME/scripts for fast
+                        repeat startup (automatic for `#!` shebang scripts).
+  --no-cache            Always run in-process via TinyCC, bypassing the script cache.
 )", DEBUGOPTION, COMPILEOPTIONS,
 R"(  --cc name|path        The C compiler for packages' native parts: msvc,
                         clang-cl, clang, gcc, cc or a path (or GOOSE_CC).
@@ -1007,6 +1017,8 @@ Options:
                         instead of comptime-generated/ beside the including file.
   --comptime-limit S    End a `#insert #run` program that has used S seconds of CPU
                         time (default 60; 0 for no limit) with an error at the directive.
+  --comptime-steps N    Deterministic step budget for `#run` / `@const_check`
+                        (counts loop iterations and function entries; 0 for none).
   --comptime-strict     Make it an error for a `#run` to read a file that no
                         `#import_file` above it declares (a warning without).
   --contracts-prop      Run the file's contracts as property tests: generate arguments,
@@ -1481,8 +1493,10 @@ int Main(int argc, char **argv) {
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime;
     double comptimelimit = 60;
+    int64_t comptimesteps = 0;
     auto comptimestrict = false;
     auto comptimepure = false;
+    auto scriptcache = false, noscriptcache = false;
     auto contractsprop = false;
     PropOptions propopts;
     auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false, audit = false;
@@ -1528,7 +1542,17 @@ int Main(int argc, char **argv) {
                 return 1;
             }
         }
+        else if (arg == "--comptime-steps" && i + 1 < argc) {
+            char *end = nullptr;
+            comptimesteps = strtoll(argv[++i], &end, 10);
+            if (!end || *end || comptimesteps < 0) {
+                fprintf(stderr, "--comptime-steps takes a non-negative integer step budget (0 for none): %s\n", argv[i]);
+                return 1;
+            }
+        }
         else if (arg == "--comptime-pure") comptimepure = true;
+        else if (arg == "--cache") scriptcache = true;
+        else if (arg == "--no-cache") noscriptcache = true;
         else if (arg == "--contracts-prop") contractsprop = true;
         else if (arg == "--seed" && i + 1 < argc) propopts.seed = strtoull(argv[++i], nullptr, 10);
         else if (arg == "--replay" && i + 1 < argc) { propopts.seed = strtoull(argv[++i], nullptr, 10); propopts.replay = true; }
@@ -1772,6 +1796,7 @@ int Main(int argc, char **argv) {
         ComptimeStats ctstats;
         ComptimeEnv ctenv { stdlibdirs, exe, dumpcomptime, &ctstats, &ast };
         ctenv.limit = comptimelimit;
+        ctenv.steps = comptimesteps;
         ctenv.strict = comptimestrict;
         ctenv.pureonly = comptimepure;
         ast.comptime = [&](Ast::ComptimeRequest &rq, string &name) {
@@ -1861,6 +1886,8 @@ int Main(int argc, char **argv) {
         if (stats) fprintf(msgs, "purity: %d of %d function body(ies) pure, %d declared, %.1f ms\n",
                            purity.npure, purity.nbodies, purity.ndeclared,
                            chrono::duration<double, milli>(chrono::steady_clock::now() - puritystart).count());
+        if (!ast.errors.empty()) return 1;
+        RunConstChecks(ast, stdlibdirs, exe, comptimelimit, comptimesteps);
         if (!ast.errors.empty()) return 1;
         // The clauses are read as written, before the optimizer rewrites the bodies (z3prove.h).
         Z3SessionPtr prover;
@@ -2008,8 +2035,86 @@ int Main(int argc, char **argv) {
         return havetc;
     };
     auto run = [&](const string &file) -> int {
+        auto script_has_shebang = [](const string &p) -> bool {
+            FILE *f = fopen(p.c_str(), "rb");
+            if (!f) return false;
+            int c0 = fgetc(f), c1 = fgetc(f);
+            fclose(f);
+            return c0 == '#' && c1 == '!';
+        };
+        auto file_stamp = [](const string &p) -> string {
+            std::error_code ec;
+            auto sz = filesystem::file_size(filesystem::path(p), ec);
+            if (ec) return "";
+            auto mt = filesystem::last_write_time(filesystem::path(p), ec);
+            if (ec) return "";
+            return cat(sz, " ", (long long)mt.time_since_epoch().count());
+        };
+        auto script_cache_hit = [&](const string &deps, const string &bin) -> bool {
+            if (!FileExists(bin)) return false;
+            string text;
+            if (!LoadFile(deps, text)) return false;
+            size_t pos = 0, line_no = 0;
+            bool ok = false;
+            while (pos < text.size()) {
+                auto nl = text.find('\n', pos);
+                if (nl == string::npos) nl = text.size();
+                auto line = text.substr(pos, nl - pos);
+                pos = nl + 1;
+                if (line.empty()) continue;
+                if (line_no == 0) {
+                    if (line != file_stamp(exe)) return false;
+                    ok = true;
+                } else {
+                    auto sp1 = line.find(' ');
+                    auto sp2 = sp1 == string::npos ? string::npos : line.find(' ', sp1 + 1);
+                    if (sp2 == string::npos) return false;
+                    auto want = line.substr(0, sp2);
+                    auto dep = line.substr(sp2 + 1);
+                    if (file_stamp(dep) != want) return false;
+                }
+                line_no++;
+            }
+            return ok;
+        };
+        auto run_cached_bin = [&](const string &bin) -> int {
+            vector<string> av;
+            av.push_back(bin);
+            for (auto &a : progargs) av.push_back(a);
+            fflush(msgs);
+            return RunPassthrough(av);
+        };
+        bool want_script_cache = verb == "run" && !noscriptcache && !debuginfo && !nocgen &&
+                                 !parseonly && !dump && !tokens && !multitest && !contractsprop &&
+                                 (scriptcache || script_has_shebang(file));
+        string script_dir, script_bin, script_deps;
+        bool build_script_cache = false;
+        if (want_script_cache) {
+            auto abs = AbsolutePath(file);
+            auto key = ComptimeHashHex(cat("script1\n", abs, "\n", optlevel, "\n", nobce, "\n",
+                                           noz3, "\n", ccrequest));
+            script_dir = cat(GooseHome(), "/scripts");
+            #ifdef _WIN32
+                script_bin = cat(script_dir, "/", key, ".exe");
+            #else
+                script_bin = cat(script_dir, "/", key);
+            #endif
+            script_deps = cat(script_dir, "/", key, ".deps");
+            if (script_cache_hit(script_deps, script_bin))
+                return run_cached_bin(script_bin);
+            if (findtc()) {
+                std::error_code ec;
+                filesystem::create_directories(filesystem::path(script_dir), ec);
+                if (!ec) build_script_cache = true;
+            }
+        }
+        bool saved_jit = jit;
         filename = file;
         outfile = outname;
+        if (build_script_cache) {
+            jit = false;
+            outfile = cat(script_dir, "/", PathStem(script_bin), ".c");
+        }
         if (multitest && !outfile.empty()) {
             auto base = file.substr(file.find_last_of("/\\") + 1);
             auto stem = base.substr(0, base.find_last_of('.'));
@@ -2046,6 +2151,36 @@ int Main(int argc, char **argv) {
             // (CMakeLists.txt).
             auto code = RunOnCompilerStack(compile);
             if (code) return code;
+            if (build_script_cache) {
+                BuildOptions sopts { false, verbose, false, false, false, false, false, script_bin };
+                Builder b { tc, sopts, msgs };
+                vector<string> rsps;
+                for (auto pkg : nativepkgs) {
+                    auto &p = astp->packages[pkg];
+                    if (p.builtin >= 0) {
+                        rsps.push_back(BuiltinPackageLinkFile(builtin_packages[p.builtin],
+                                                              tc.style, DirOf(exe)));
+                        continue;
+                    }
+                    NativeBuild nb;
+                    if (!BuildNativePart(*astp, pkg, filename, b, false, nb)) return 1;
+                    rsps.push_back(nb.rsp);
+                }
+                if (BuildExecutable(filename, outfile, script_dir, tc, sopts, msgs, rsps,
+                                    astp->packages[0].output) != 0)
+                    return 1;
+                string deps = cat(file_stamp(exe), "\n");
+                set<string> seen;
+                for (auto &[src, _] : astp->sources) {
+                    if (src.empty() || src[0] == '<' || !FileExists(src)) continue;
+                    auto abs = AbsolutePath(src);
+                    if (!seen.insert(abs).second) continue;
+                    auto st = file_stamp(abs);
+                    if (!st.empty()) Append(deps, st, " ", abs, "\n");
+                }
+                WriteFileAtomic(script_deps, deps);
+                return run_cached_bin(script_bin);
+            }
             if (verb == "build") {
                 if (nocgen) return 0;
                 // The native parts first, so that the link can take their
@@ -2127,6 +2262,7 @@ int Main(int argc, char **argv) {
             }
             code = 1;
         }
+        jit = saved_jit;
         if (jsondiag) fputs(DiagnosticsJson(found, astp.get()).c_str(), stdout);
         return code;
     };

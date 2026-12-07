@@ -582,10 +582,11 @@ inline string ToolsReport(const Tools &t, bool json, const vector<string> &built
         s += "{\n";
         if (t.havecc) {
             auto &c = t.cc;
+            string ld = c.ldflag.rfind("-fuse-ld=", 0) == 0 ? c.ldflag.substr(9) : string("default");
             Append(s, "  \"cc\": {\"name\": ", q(c.name), ", \"style\": ", q(c.style),
                    ", \"path\": ", q(c.cc), ", \"cxx\": ", q(c.cxx),
                    ", \"version\": ", q(c.version), ", \"desc\": ", q(c.desc),
-                   ", \"id\": ", q(c.id), ", \"how\": ", q(c.how), "},\n");
+                   ", \"id\": ", q(c.id), ", \"linker\": ", q(ld), ", \"how\": ", q(c.how), "},\n");
         } else {
             Append(s, "  \"cc\": null,\n  \"cc_error\": ", q(t.ccwhy), ",\n");
         }
@@ -598,7 +599,17 @@ inline string ToolsReport(const Tools &t, bool json, const vector<string> &built
     if (t.havecc) {
         Append(s, "C compiler:   ", t.cc.desc, ", found ", t.cc.how, "\n              ", t.cc.cc, "\n");
         Append(s, "C++ compiler: ", t.cc.cxx.empty() ? "none" : t.cc.cxx, "\n");
+        string ld = t.cc.ldflag.rfind("-fuse-ld=", 0) == 0 ? t.cc.ldflag.substr(9) : string();
         Append(s, "style:        ", t.cc.style, "\nid:           ", t.cc.id, "\n");
+        if (t.cc.style == "cc") {
+            #if defined(__linux__) || defined(__FreeBSD__)
+                Append(s, "linker:       ",
+                       ld.empty() ? string("system default (install mold or lld for faster linking)")
+                                  : ld, "\n");
+            #else
+                if (!ld.empty()) Append(s, "linker:       ", ld, "\n");
+            #endif
+        }
     } else {
         Append(s, "C compiler:   ", t.ccwhy, "\n");
     }

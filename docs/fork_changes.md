@@ -19,10 +19,28 @@ measured with `bench/compile_cost.py`.
   (`GOOSE_HOME/build/obj/`), plus `goose build --fast` (in-process TinyCC `TCC_OUTPUT_OBJ` shard
   compilation) and `--no-shards` escape hatch: 100k-LOC incremental builds 12.8x faster (`-O2`)
   and 20.8x faster (`--fast`, ~16 ms per changed shard).
-- Fast linker auto-detection (`mold` -> `wild` -> `ld.lld`, `GOOSE_LD` override) and `(path, size,
-  mtime)` toolchain probe cache.
-- Z3 verification-condition disk cache (`GOOSE_HOME/build/z3cache/`, `GOOSE_NO_Z3_CACHE=1` opt-out)
-  and `#!` shebang support on line 1 (`#!/usr/bin/env -S goose run`).
+- Fast linker auto-detection (`mold` -> `wild` -> `ld.lld`, `GOOSE_LD` override), `(path, size,
+  mtime)` toolchain probe cache, and `goose toolchain` linker report/hint.
+- Z3 verification-condition disk cache (`GOOSE_HOME/build/z3cache/`, `GOOSE_NO_Z3_CACHE=1` opt-out),
+  `#!` shebang support on line 1 (`#!/usr/bin/env -S goose run`), and `GOOSE_HOME/scripts` compiled
+  script cache (`--cache` / `--no-cache`, automatic for `#!` scripts: ~3 ms warm startup with
+  automatic `.deps` invalidation).
+
+**Metaprogramming & Embedded DSLs (0 new reserved keywords)**
+- Unified `@note` / `@note(...)` metadata on top-level declarations and struct/variant fields,
+  exposed to `#run` via `comptime.decl_notes()` (`DT_NOTE`), and preserved by `--dump` / `--roundtrip`.
+- Batched, content-cached `@const_check` on `pure fn` (runs compile-time checks on constant calls
+  and `<ns>::check_segments` for `from_interpolation`), deterministic `--comptime-steps N` step
+  budget (loops + function entries), `comptime.gensym(prefix)`, and `#run` with threads/`par for`
+  enabled on TinyCC JIT.
+- Generalized tagged multi-line DSL literals: value-level `tag"""...${expr}..."""` (Roc-style
+  `from_quote` / `from_interpolation` static dispatch via lazy generic `__GsInterpN`) and explicit
+  comptime splice `#tag"""..."""` (`#insert #run tag::expand(...)` at top-level, statement, and
+  expression positions), with tree-sitter `injections.scm` (`#set! injection.combined`) and VS Code
+  TextMate highlighting for `tla`, `sql`, `html`, `regex`, `glsl`, and `wgsl`.
+- Dogfooded stdlib modules: `stdlib/html.goose` (XSS-safe HTML escaping + compile-time `<script>`
+  / `javascript:` rejection), `stdlib/regex.goose` (compile-time syntax validation + matcher), and
+  `stdlib/cli.goose` (struct-derived `--flag` parsing & usage via `const for` + `fields<T>`).
 
 **Contracts, proved by Z3 at compile time**
 - `requires`, `ensures` (with `result`) and loop `invariant`, lowered to checks with the clause text;

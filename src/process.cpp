@@ -20,12 +20,14 @@
     #define NOMINMAX
     #include <windows.h>
     #include <io.h>
+    #include <process.h>
 #else
     #include <unistd.h>
     #include <dlfcn.h>
     #include <fcntl.h>
     #include <sys/file.h>
     #include <sys/stat.h>
+    #include <sys/wait.h>
 #endif
 
 namespace goose {
@@ -85,6 +87,32 @@ ProcessResult RunProcess(const vector<string> &argv, const string &cwd, bool ech
     subprocess_destroy(&p);
     r.code = code;
     return r;
+}
+
+int RunPassthrough(const vector<string> &argv) {
+    if (argv.empty()) return -1;
+    vector<char *> args;
+    for (auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));
+    args.push_back(nullptr);
+    fflush(stdout);
+    fflush(stderr);
+    #ifdef _WIN32
+        return (int)_spawnv(_P_WAIT, argv[0].c_str(), args.data());
+    #else
+        pid_t pid = fork();
+        if (pid < 0) return -1;
+        if (pid == 0) {
+            execv(argv[0].c_str(), args.data());
+            _exit(127);
+        }
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) return -1;
+        }
+        if (WIFEXITED(status)) return WEXITSTATUS(status);
+        if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+        return 1;
+    #endif
 }
 
 static bool IsFile(const string &path) {

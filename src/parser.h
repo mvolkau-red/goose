@@ -649,19 +649,26 @@ struct Parser {
             default: break;
         }
         declseen = true;
+        vector<Note> notes;
+        string_view notedoc;
+        if (lex.tok == T_AT) {
+            ParseNotes(notes, notedoc);
+            line = CurLine();
+            doc = notedoc.empty() ? lex.doc : notedoc;
+        }
         // Contextual: a variable, field or function named root remains a name.
         if (lex.tok == T_IDENT && lex.attr == "root" && lex.PeekTok() == T_STRUCT) {
-            ParseStructDecl(true);
+            ParseStructDecl(true, false, std::move(notes), notedoc);
             return;
         }
         if (lex.tok == T_IDENT && lex.attr == "soa" && lex.PeekTok() == T_STRUCT) {
-            ParseStructDecl(false, true);
+            ParseStructDecl(false, true, std::move(notes), notedoc);
             return;
         }
         if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtPure()) goto fndecl;
         switch (lex.tok) {
-            case T_STRUCT: ParseStructDecl(); return;
-            case T_ENUM:   ParseEnumDecl();   return;
+            case T_STRUCT: ParseStructDecl(false, false, std::move(notes), notedoc); return;
+            case T_ENUM:   ParseEnumDecl(std::move(notes), notedoc);   return;
             case T_TYPE: {
                 lex.Next();
                 auto al = new SAlias();
@@ -671,6 +678,7 @@ struct Parser {
                 al->qname = ast.QualifiedName(al->ns, al->name);
                 al->line = line;
                 al->doc = doc;
+                al->notes = std::move(notes);
                 CheckFreshTypeName(al->ns, al->name);
                 Expect(T_ASSIGN, "type alias");
                 al->type = ParseType();
@@ -685,7 +693,7 @@ struct Parser {
                 // a shared library (§7.10), which the string alone does not
                 // tell from a declaration's symbol: the parse reads past it
                 // and hands the declaration what it consumed.
-                ExternPrefix pre { CurLine(), lex.doc, "", "" };
+                ExternPrefix pre { CurLine(), notedoc.empty() ? lex.doc : notedoc, "", "" };
                 auto depth = lex.DepthBefore();
                 auto startp = lex.attr.data();
                 lex.Next();
@@ -697,17 +705,19 @@ struct Parser {
                     ParseExternBlock(pre.cname, depth, startp);
                     return;
                 }
-                ast.topdecls.push_back(ParseFnDecl(false, &pre));
+                ast.topdecls.push_back(ParseFnDecl(false, &pre, std::move(notes), notedoc));
                 return;
             }
             case T_RECURSIVE: case T_FN: case T_THREADFN: case T_EXPORT:
             case T_SIMD: fndecl: {
-                auto fd = ParseFnDecl(false);
+                auto fd = ParseFnDecl(false, nullptr, std::move(notes), notedoc);
                 ast.topdecls.push_back(fd);
                 return;
             }
             case T_REUSABLE: case T_LET: case T_VAR: case T_CONST: {
                 auto vd = ParseVarDecl(true);
+                vd->notes = std::move(notes);
+                if (vd->doc.empty()) vd->doc = notedoc;
                 Expect(T_SEMI, "global declaration");
                 ast.topdecls.push_back(vd);
                 return;
@@ -759,11 +769,187 @@ struct Parser {
     // as written, to be the main of a program of its own.
     bool AtWord(string_view word) { return lex.tok == T_IDENT && lex.attr == word; }
 
+    void ParseNotes(vector<Note> &out, string_view &doc) {
+        while (lex.tok == T_AT) {
+            if (doc.empty() && !lex.doc.empty()) doc = lex.doc;
+            Note n;
+            n.line = CurLine();
+            lex.Next();
+            n.name = ExpectIdent("@note");
+            if (lex.tok == T_LPAREN) {
+                lex.Next();
+                auto begin = lex.attr.data();
+                auto depth = 1;
+                while (depth > 0) {
+                    if (lex.tok == T_EOF) Error("unterminated @note(...) arguments");
+                    if (lex.tok == T_LPAREN) depth++;
+                    else if (lex.tok == T_RPAREN) { depth--; if (depth == 0) break; }
+                    lex.Next();
+                }
+                if (lex.prevend > begin) n.args.assign(begin, lex.prevend);
+                lex.Next();
+            }
+            out.push_back(std::move(n));
+        }
+    }
+
+    // Splits a tagged triple-quoted string into literal segments and `${expr}` holes
+    // (`$${` escapes literal `${`). Always produces segs.size() == holes.size() + 1.
+    void SplitTaggedString(string_view raw, vector<string> &segs, vector<string> &holes) {
+        string cur;
+        for (size_t i = 0; i < raw.size(); ) {
+            if (i + 2 < raw.size() && raw[i] == '$' && raw[i + 1] == '$' && raw[i + 2] == '{') {
+                cur += "${";
+                i += 3;
+            } else if (i + 1 < raw.size() && raw[i] == '$' && raw[i + 1] == '{') {
+                segs.push_back(std::move(cur));
+                cur.clear();
+                i += 2;
+                size_t start = i;
+                int depth = 1;
+                while (i < raw.size() && depth > 0) {
+                    char ch = raw[i];
+                    if (ch == '"' || ch == '\'') {
+                        char q = ch;
+                        i++;
+                        while (i < raw.size() && raw[i] != q) {
+                            if (raw[i] == '\\' && i + 1 < raw.size()) i++;
+                            i++;
+                        }
+                        if (i < raw.size()) i++;
+                        continue;
+                    }
+                    if (ch == '{') depth++;
+                    else if (ch == '}') { depth--; if (depth == 0) break; }
+                    i++;
+                }
+                if (depth != 0) Error("unterminated ${...} interpolation in tagged string");
+                auto hole = raw.substr(start, i - start);
+                auto a = hole.find_first_not_of(" \t\r\n");
+                if (a == string_view::npos) Error("empty ${} interpolation in tagged string");
+                auto b = hole.find_last_not_of(" \t\r\n");
+                holes.emplace_back(hole.substr(a, b - a + 1));
+                i++; // skip '}'
+            } else {
+                cur += raw[i++];
+            }
+        }
+        segs.push_back(std::move(cur));
+    }
+
+    string_view ResolveTagNS(string_view tag) const {
+        if (auto it = nsaliases.find(tag); it != nsaliases.end()) return it->second;
+        return tag;
+    }
+
+    // Lazily emits `struct __GsInterpN<T0,...>` and `pure fn __gs_interp_N<T0,...>` once per arity.
+    void EnsureInterpHelper(size_t arity, Line line) {
+        auto sname = ast.Intern(cat("__GsInterp", arity));
+        if (ast.NS("").structmap.count(sname)) return;
+        string code;
+        Append(code, "struct __GsInterp", arity, "<");
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "T", i);
+        code += "> { ";
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "_", i, ": T", i);
+        Append(code, " }\npure fn __gs_interp_", arity, "<");
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "T", i);
+        code += ">(";
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "_", i, ": T", i);
+        Append(code, ") -> __GsInterp", arity, "<");
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "T", i);
+        Append(code, "> { return __GsInterp", arity, "<");
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "T", i);
+        code += "> { ";
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "_", i, ": _", i);
+        code += " }; }\n";
+        auto idx = addsource
+            ? addsource(cat("<interp", arity, ">"), std::move(code), line)
+            : (ast.sources.emplace_back(cat("<interp", arity, ">"), make_unique<string>(std::move(code))),
+               (int)ast.sources.size() - 1);
+        Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
+        sub.addsource = addsource;
+        sub.ParseTop();
+    }
+
+    // `tag"""s0 ${e0} s1"""` -> `tag::from_quote(s0)` (0 holes) or
+    // `tag::from_interpolation([s0, s1], ::__gs_interp_N(e0, ...))` (N holes).
+    Node *ParseTaggedExpr(Line line) {
+        auto tag = ResolveTagNS(lex.stag);
+        auto raw = lex.sval;
+        auto multi = lex.smultiline;
+        lex.Next();
+        auto end = PrevEnd();
+        vector<string> segs, holes;
+        SplitTaggedString(raw, segs, holes);
+        if (holes.empty()) {
+            auto fn = Finish(New<Ident>(line, ast.Intern(cat(tag, "::from_quote")), curns), end);
+            auto c = New<Call>(line, fn);
+            c->args.push_back(Finish(New<StrLit>(line, std::move(segs[0]), multi), end));
+            return Finish(c, end);
+        }
+        string curfile(lex.filename);
+        EnsureInterpHelper(holes.size(), line);
+        auto arr = New<ArrayLit>(line);
+        for (auto &s : segs) arr->elems.push_back(Finish(New<StrLit>(line, std::move(s), false), end));
+        auto icall = New<Call>(line, Finish(New<Ident>(line, ast.Intern(cat("::__gs_interp_", holes.size())), curns), end));
+        for (size_t i = 0; i < holes.size(); i++) {
+            auto hname = cat(curfile, ":", line.line, "#${", i, "}");
+            auto idx = addsource
+                ? addsource(hname, std::move(holes[i]), line)
+                : (ast.sources.emplace_back(hname, make_unique<string>(std::move(holes[i]))),
+                   (int)ast.sources.size() - 1);
+            Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
+            sub.curns = curns;
+            sub.filens = filens;
+            sub.nsaliases = nsaliases;
+            sub.curfn = curfn;
+            sub.addsource = addsource;
+            auto expr = sub.ParseExpr();
+            if (sub.lex.tok != T_EOF) sub.Error("unexpected tokens after expression in ${...}");
+            icall->args.push_back(expr);
+        }
+        if (fileidx >= 0 && fileidx < (int)ast.sources.size()) lex.filename = ast.sources[fileidx].first;
+        auto fn = Finish(New<Ident>(line, ast.Intern(cat(tag, "::from_interpolation")), curns), end);
+        auto c = New<Call>(line, fn);
+        c->args.push_back(Finish(arr, end));
+        c->args.push_back(Finish(icall, end));
+        return Finish(c, end);
+    }
+
+    // `#tag"""..."""` -> ComptimeRequest calling `tag::expand(file, line, segs, holes)`.
+    Ast::ComptimeRequest MakeTaggedRequest(Line line, string_view tag, string_view raw) {
+        tag = ResolveTagNS(tag);
+        vector<string> segs, holes;
+        SplitTaggedString(raw, segs, holes);
+        string call;
+        Append(call, tag, "::expand(");
+        EscapeString(call, lex.filename, '"');
+        Append(call, ", ", line.line, ", [");
+        for (size_t i = 0; i < segs.size(); i++) {
+            if (i) call += ", ";
+            EscapeString(call, segs[i], '"');
+        }
+        call += "], [";
+        for (size_t i = 0; i < holes.size(); i++) {
+            if (i) call += ", ";
+            EscapeString(call, holes[i], '"');
+        }
+        call += "])";
+        return { string(lex.filename), "", line, "", std::move(call), ++runs };
+    }
+
     bool AtHashInsert() {
         if (lex.tok != T_HASH) return false;
         auto next = lex;
         next.Next();
         return next.tok == T_IDENT && next.attr == "insert";
+    }
+
+    bool AtHashTag() {
+        if (lex.tok != T_HASH) return false;
+        auto next = lex;
+        next.Next();
+        return next.tok == T_TAGSTR;
     }
 
     // `insert # run` after the first `#`.
@@ -848,13 +1034,20 @@ struct Parser {
         fileidx = savedfile;
     }
 
-    // `#insert #run f(args);` at file scope.
+    // `#insert #run f(args);` or `#tag"""..."""` at file scope.
     void ParseRunDirective(Line line) {
         lex.Next();
         if (lex.tok == T_IMPORT) return ParseImport(line, true);
         if (AtWord("import_file")) return ParseImportFile();
-        ExpectInsertRun();
-        auto rq = ParseRunToSemi(line);
+        Ast::ComptimeRequest rq;
+        if (lex.tok == T_TAGSTR) {
+            rq = MakeTaggedRequest(line, lex.stag, lex.sval);
+            lex.Next();
+            IsNext(T_SEMI);
+        } else {
+            ExpectInsertRun();
+            rq = ParseRunToSemi(line);
+        }
         string name, text;
         if (!RunProgram(rq, line, name, text)) return;
         auto idx = addsource(name, std::move(text), line);
@@ -883,12 +1076,19 @@ struct Parser {
         inputs.emplace_back(name, path);
     }
 
-    // `#insert #run f(args);` in a block: the statements f emits are the block's, here.
+    // `#insert #run f(args);` or `#tag"""..."""` in a block: the emitted statements go here.
     void ParseInsertStatements(Block *b) {
         auto line = CurLine();
         lex.Next();
-        ExpectInsertRun();
-        auto rq = ParseRunToSemi(line);
+        Ast::ComptimeRequest rq;
+        if (lex.tok == T_TAGSTR) {
+            rq = MakeTaggedRequest(line, lex.stag, lex.sval);
+            lex.Next();
+            IsNext(T_SEMI);
+        } else {
+            ExpectInsertRun();
+            rq = ParseRunToSemi(line);
+        }
         string name, text;
         if (!RunProgram(rq, line, name, text)) return;
         ParseEmitted(name, std::move(text), line, [&] {
@@ -902,10 +1102,22 @@ struct Parser {
         });
     }
 
-    // `#run f(args)` and `#insert #run f(args)` in an expression. The expression is a call
-    // with what follows it (`.`, `[]`, `as`); wrapped in parentheses it can be any.
+    // `#run f(args)`, `#insert #run f(args)`, and `#tag"""..."""` in an expression.
     Node *ParseRunExpr(Line line) {
         lex.Next();
+        if (lex.tok == T_TAGSTR) {
+            auto rq = MakeTaggedRequest(line, lex.stag, lex.sval);
+            lex.Next();
+            auto end = PrevEnd();
+            string name, result;
+            if (!RunProgram(rq, line, name, result)) return Finish(New<IntLit>(line, 0), end);
+            Node *e = nullptr;
+            ParseEmitted(name, std::move(result), line, [&] {
+                e = ParseExpr();
+                if (lex.tok != T_EOF) Error("#tag\"\"\"...\"\"\" in an expression emits one expression");
+            });
+            return e;
+        }
         auto insert = AtWord("insert");
         if (insert) {
             lex.Next();
@@ -993,10 +1205,11 @@ struct Parser {
         }
     }
 
-    void ParseStructDecl(bool isroot = false, bool issoa = false) {
+    void ParseStructDecl(bool isroot = false, bool issoa = false,
+                         vector<Note> notes = {}, string_view notedoc = {}) {
         auto firsttype = ast.alltypes.size();
         auto line = CurLine();
-        auto doc = lex.doc;
+        auto doc = notedoc.empty() ? lex.doc : notedoc;
         auto depth = lex.DepthBefore();
         auto startp = lex.attr.data();
         if (isroot || issoa) lex.Next();
@@ -1010,6 +1223,7 @@ struct Parser {
         st->qname = ast.QualifiedName(st->ns, st->name);
         st->line = line;
         st->doc = doc;
+        st->notes = std::move(notes);
         CheckFreshTypeName(st->ns, st->name);
         ParseMembers(st->broken, depth, startp, [&](Ast::DeclMark &kept) {
             ParseGenerics(st->generics, &kept);
@@ -1031,7 +1245,13 @@ struct Parser {
             Field f;
             f.line = CurLine();
             f.doc = lex.doc;
+            if (lex.tok == T_AT) {
+                ParseNotes(f.notes, f.doc);
+                f.line = CurLine();
+                if (f.doc.empty()) f.doc = lex.doc;
+            }
             if (IsNext(T_PAD)) {
+                if (!f.notes.empty()) Error("cannot attach @note to pad");
                 f.ispad = true;
                 if (lex.tok == T_INTLIT) {
                     f.padsize = lex.ival;
@@ -1065,10 +1285,10 @@ struct Parser {
         }
     }
 
-    void ParseEnumDecl() {
+    void ParseEnumDecl(vector<Note> notes = {}, string_view notedoc = {}) {
         auto firsttype = ast.alltypes.size();
         auto line = CurLine();
-        auto doc = lex.doc;
+        auto doc = notedoc.empty() ? lex.doc : notedoc;
         auto depth = lex.DepthBefore();
         auto startp = lex.attr.data();
         lex.Next();
@@ -1079,6 +1299,7 @@ struct Parser {
         en->qname = ast.QualifiedName(en->ns, en->name);
         en->line = line;
         en->doc = doc;
+        en->notes = std::move(notes);
         CheckFreshTypeName(en->ns, en->name);
         ParseMembers(en->broken, depth, startp, [&](Ast::DeclMark &kept) {
             ParseGenerics(en->generics, &kept);
@@ -1151,14 +1372,16 @@ struct Parser {
         if (lex.DepthBefore() > depth) Expect(T_RCURLY, "extern block");
     }
 
-    FnDecl *ParseFnDecl(bool nested, const ExternPrefix *pre = nullptr) {
+    FnDecl *ParseFnDecl(bool nested, const ExternPrefix *pre = nullptr,
+                        vector<Note> notes = {}, string_view notedoc = {}) {
         auto firsttype = ast.alltypes.size();
         auto line = pre ? pre->line : CurLine();
         auto startp = lex.attr.data();
         auto sf = new SFunction();
         ast.functions.push_back(sf);
         sf->line = line;
-        sf->doc = pre ? pre->doc : lex.doc;
+        sf->doc = pre ? pre->doc : (notedoc.empty() ? lex.doc : notedoc);
+        sf->notes = std::move(notes);
         sf->isnested = nested;
         sf->outer = curfn;
         auto inblock = pre && !pre->dylib.empty();
@@ -2365,6 +2588,7 @@ struct Parser {
                 lex.Next();
                 return Finish(n);
             }
+            case T_TAGSTR: return ParseTaggedExpr(line);
             case T_TRUE:  lex.Next(); return Finish(New<BoolLit>(line, true));
             case T_FALSE: lex.Next(); return Finish(New<BoolLit>(line, false));
             case T_NULLLIT: lex.Next(); return Finish(New<NullLit>(line));
@@ -2838,7 +3062,7 @@ struct Parser {
         if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtPure()) goto nestedfndecl;
         switch (lex.tok) {
             case T_HASH:
-                if (!AtHashInsert()) break;   // `#run f(x)...` is an expression.
+                if (!AtHashInsert() && !AtHashTag()) break;   // `#run f(x)...` is an expression.
                 ParseInsertStatements(b);
                 return true;
             case T_LET: case T_VAR: case T_CONST: case T_REUSABLE: {

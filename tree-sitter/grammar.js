@@ -142,6 +142,20 @@ module.exports = grammar({
       $.extern_block,
       $.variable_declaration,
       $.insert_declaration,
+      $.tagged_directive,
+      $.note,
+    ),
+
+    note: $ => seq(
+      '@',
+      field('name', $.identifier),
+      optional(seq('(', commaSep($._expression), ')')),
+    ),
+
+    tagged_directive: $ => seq(
+      '#',
+      $.tagged_string,
+      optional(';'),
     ),
 
     namespace_declaration: $ => seq('namespace', field('name', $.identifier), ';'),
@@ -195,6 +209,7 @@ module.exports = grammar({
     ),
 
     field_declaration: $ => seq(
+      repeat($.note),
       optional('sealed'),
       optional(choice('let', 'const')),
       field('name', $.identifier),
@@ -612,6 +627,7 @@ module.exports = grammar({
       $.char_literal,
       $.string_literal,
       $.raw_string_literal,
+      $.tagged_string,
       $.boolean_literal,
       $.null,
       $.self,
@@ -939,6 +955,34 @@ module.exports = grammar({
       repeat(choice(/[^"]/, /"[^"]/, /""[^"]/)),
       '"""',
     )),
+
+    // Tagged multi-line DSL literal (`html"""...${x}..."""`, `#sql"""..."""`).
+    tagged_string: $ => seq(
+      field('tag', $.identifier),
+      token.immediate('"""'),
+      repeat(choice(
+        $.tagged_string_content,
+        $.tagged_interpolation,
+      )),
+      token.immediate('"""'),
+    ),
+
+    tagged_string_content: _ => token.immediate(prec(1, choice(
+      repeat1(choice(
+        '$${',
+        /[^"$]+/,
+        /"[^"]/,
+        /""[^"]/,
+        /\$[^{$"]/,
+      )),
+      '$',
+    ))),
+
+    tagged_interpolation: $ => seq(
+      token.immediate(prec(2, '${')),
+      field('expression', $._expression),
+      '}',
+    ),
 
     boolean_literal: _ => choice('true', 'false'),
 

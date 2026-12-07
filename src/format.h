@@ -75,7 +75,7 @@ inline bool IsBlockCurly(const Item &it) { return IsTok(it, T_LCURLY) && !(it.ro
 // suffix. A `(`, `[` or `<` after one belongs to it.
 inline bool OperandEnd(const Item &t) {
     switch (t.tok) {
-        case T_IDENT: case T_INTLIT: case T_FLTLIT: case T_STRLIT:
+        case T_IDENT: case T_INTLIT: case T_FLTLIT: case T_STRLIT: case T_TAGSTR:
         case T_TRUE: case T_FALSE: case T_NULLLIT: case T_SELF:
         case T_RPAREN: case T_RBRACKET: case T_RCURLY:
         case T_INC: case T_DEC: case T_QUESTION:
@@ -99,7 +99,7 @@ inline int Space(const Item &a, const Item &b) {
     if (b.roles & (R_TYPE_POSTFIX | R_ANGLE_CLOSE | R_GLUE_LEFT | R_GLUE)) return 0;
     if (a.roles & (R_GLUE | R_ANGLE_OPEN | R_UNARY)) return 0;
     switch (a.tok) {
-        case T_LPAREN: case T_LBRACKET: case T_DOT: case T_COLONCOLON: case T_HASH: return 0;
+        case T_LPAREN: case T_LBRACKET: case T_DOT: case T_COLONCOLON: case T_HASH: case T_AT: return 0;
         default: break;
     }
     if (b.tok == T_LCURLY) return 1;
@@ -325,8 +325,8 @@ inline string Shift(string_view text, int delta, bool comment, int &applied) {
         try {
             auto before = string(text), after = s;
             Lexer a("", before.c_str()), b("", after.c_str());
-            if (a.tok != T_STRLIT || b.tok != T_STRLIT || a.sval != b.sval ||
-                a.smultiline != b.smultiline || b.attr.size() != after.size())
+            if ((a.tok != T_STRLIT && a.tok != T_TAGSTR) || a.tok != b.tok || a.sval != b.sval ||
+                a.stag != b.stag || a.smultiline != b.smultiline || b.attr.size() != after.size())
                 return verbatim;
         } catch (CompileError &) {
             return verbatim;
@@ -683,8 +683,9 @@ inline void LexForCheck(const string &src, vector<CheckTok> &toks, vector<string
     for (;;) {
         scan(lex.prevend, lex.attr.data());
         if (lex.tok == T_EOF) break;
-        CheckTok t { lex.tok, lex.tok == T_STRLIT ? lex.sval : string(lex.attr),
-                     lex.tok == T_STRLIT && lex.smultiline, lex.tokline };
+        CheckTok t { lex.tok,
+                     lex.tok == T_STRLIT ? lex.sval : lex.tok == T_TAGSTR ? cat(lex.stag, "\n", lex.sval) : string(lex.attr),
+                     (lex.tok == T_STRLIT || lex.tok == T_TAGSTR) && lex.smultiline, lex.tokline };
         toks.push_back(t);
         lex.Next();
     }

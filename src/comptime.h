@@ -18,6 +18,7 @@ struct ComptimeEnv {
     ComptimeStats *stats = nullptr;
     Ast *outer = nullptr;        // The program being parsed: where errors, warnings and nested runs go.
     double limit = 60;           // CPU seconds a run may use; 0 for no limit.
+    int64_t steps = 0;           // --comptime-steps: deterministic tick limit (0 = wall-clock only).
     bool cacheonly = false;      // The editor's: use a result that is kept, run nothing.
     bool strict = false;         // --comptime-strict: a read of a file no #import_file declares is an error.
     // --comptime-pure: a generator may call only pure functions and the compiler's hooks
@@ -26,7 +27,7 @@ struct ComptimeEnv {
 };
 
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
-                 DT_PARAM, DT_RET, DT_CLAUSE, DT_COUNT };
+                 DT_PARAM, DT_RET, DT_CLAUSE, DT_NOTE, DT_COUNT };
 
 struct ComptimeDecl {
     string text, tab[DT_COUNT];
@@ -77,12 +78,19 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out) {
         if (t) t->Dump(x);
         return x;
     };
+    auto emitnotes = [&](string_view owner, const vector<Note> &ns) {
+        for (auto &n : ns) {
+            row({ "note", owner, n.name, n.args });
+            out.S(DT_NOTE, owner); out.S(DT_NOTE, n.name); out.S(DT_NOTE, n.args);
+        }
+    };
     auto fields = [&](string_view owner, const vector<Field> &fs) {
         for (auto &f : fs)
             if (!f.ispad) {
                 auto ty = type(f.type);
                 row({ "field", owner, f.name, ty });
                 out.S(DT_FIELD, owner); out.S(DT_FIELD, f.name); out.S(DT_FIELD, ty);
+                if (!f.notes.empty()) emitnotes(cat(owner, ".", f.name), f.notes);
             }
     };
     int64_t nfns = 0;
@@ -119,14 +127,17 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out) {
                 row({ "ensures", sf->qname, c });
                 out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 1); out.S(DT_CLAUSE, c);
             }
+            if (!sf->notes.empty()) emitnotes(sf->qname, sf->notes);
             nfns++;
         } else if (auto sd = Is<StructDecl>(d)) {
             row({ "struct", sd->st->qname });
             out.S(DT_STRUCT, sd->st->qname);
+            if (!sd->st->notes.empty()) emitnotes(sd->st->qname, sd->st->notes);
             fields(sd->st->qname, sd->st->fields);
         } else if (auto ed = Is<EnumDecl>(d)) {
             row({ "enum", ed->en->qname });
             out.S(DT_ENUM, ed->en->qname);
+            if (!ed->en->notes.empty()) emitnotes(ed->en->qname, ed->en->notes);
             for (auto &v : ed->en->variants) {
                 row({ "variant", ed->en->qname, v.name });
                 out.S(DT_VARIANT, ed->en->qname); out.S(DT_VARIANT, v.name);
@@ -136,12 +147,14 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out) {
             auto target = type(ad->al->type);
             row({ "type", ad->al->qname, target });
             out.S(DT_ALIAS, ad->al->qname); out.S(DT_ALIAS, target);
+            if (!ad->al->notes.empty()) emitnotes(ad->al->qname, ad->al->notes);
         } else if (auto vd = Is<VarDecl>(d)) {
             for (auto n : vd->names) {
                 auto kind = vd->isconst ? "const" : vd->isvar ? "var" : "let";
                 auto name = vd->ns.empty() ? string(n) : cat(vd->ns, "::", n), ty = type(vd->type);
                 row({ "global", kind, name, ty });
                 out.I(DT_GLOBAL, vd->isconst ? 2 : vd->isvar ? 1 : 0); out.S(DT_GLOBAL, name); out.S(DT_GLOBAL, ty);
+                if (!vd->notes.empty()) emitnotes(name, vd->notes);
             }
         }
     }
@@ -201,6 +214,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                      rq.value ? ")" : "", ";\n}\n");
     Ast sub;
     sub.cttick = true;
+    sub.ctsteps = env.steps;
     if (!env.cacheonly) sub.sink = env.outer->sink;
     sub.comptime = env.outer->comptime;
     auto fail = [&](const string &what) {
@@ -213,6 +227,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     // The key: everything the program is made of, where it runs, and the compiler.
     auto h = ComptimeHash(14695981039346656037ull, cat(CompilerVersion(), RuntimeVersion(),
                                                        AbsolutePath(dir.empty() ? "." : dir)));
+    if (env.steps > 0) h = ComptimeHash(h, cat("steps:", env.steps));
     for (auto &[file, text] : sub.sources) h = ComptimeHash(h, *text);
     for (auto &[file, hash] : filehashes) h = ComptimeHash(h, cat(file, hash));
     char key[17];
@@ -297,7 +312,8 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
         if (!NativePackagesUsed(sub, cg.usedexterns).empty())
             fail("a #run program cannot use a package with a native part yet");
-        if (cg.usesthreads) fail("a #run program cannot start threads (TinyCC cannot run them in memory)");
+        if (cg.usesthreads && !cg.fromids.empty())
+            fail("a #run program cannot combine threads with long-distance `return ... from` on TinyCC");
         auto program = AssembleC(cg, vpath, {}, true, true);
         auto jit = CompileJit(program, JitLibPath(DirOf(env.exe)), {}, false);
         ComptimeRun run;
@@ -334,12 +350,18 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             *n = (int64_t)r.tables.tab[which].size();
             return r.tables.tab[which].data();
         };
-        if (env.limit > 0)
+        if (env.steps > 0) {
+            hooks.expired = []() {
+                ComptimeRun::current->expired = true;
+                return 1;
+            };
+        } else if (env.limit > 0) {
             hooks.expired = []() {
                 auto &r = *ComptimeRun::current;
                 r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
                 return (int)r.expired;
             };
+        }
         hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
             auto &r = *ComptimeRun::current;
             r.failedat = true;
@@ -380,9 +402,13 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                          "\n  in the #insert #run at ", rq.file, ":", rq.line.line, " (", rq.call, ")");
             throw CompileError { d.text, { d } };
         }
-        if (run.expired)
+        if (run.expired) {
+            if (env.steps > 0)
+                fail(cat("the #run's program exceeded its deterministic step budget of ", env.steps,
+                         " steps (--comptime-steps)"));
             fail(cat("the #run's program was ended at its limit of ", env.limit,
                      " s of CPU time (--comptime-limit)"));
+        }
         if (code) {
             if (run.failure.empty()) fail(cat("the #run's program ended with exit code ", code));
             fail(cat("the #run's program aborted: ", run.failure));
@@ -458,4 +484,245 @@ void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const str
     env->cacheonly = true;
     env->outer = &ast;
     ast.comptime = [env](Ast::ComptimeRequest &rq, string &name) { return RunComptime(rq, name, *env); };
+}
+
+// Serializes a compile-time constant argument expression for `@const_check` execution.
+inline bool SerializeConstArg(Node *n, string &out) {
+    if (!n) return false;
+    if (auto s = Is<StrLit>(n)) { EscapeString(out, s->val, '"'); return true; }
+    if (auto i = Is<IntLit>(n)) {
+        if (i->uns) Append(out, (uint64_t)i->val, "u64");
+        else Append(out, i->val);
+        return true;
+    }
+    if (auto f = Is<FltLit>(n)) { out += f->text; return true; }
+    if (auto b = Is<BoolLit>(n)) { out += b->val ? "true" : "false"; return true; }
+    if (auto u = Is<Unary>(n); u && u->op == T_MINUS) {
+        if (auto i = Is<IntLit>(u->child)) { Append(out, "-", i->val); return true; }
+        if (auto f = Is<FltLit>(u->child)) { Append(out, "-", f->text); return true; }
+    }
+    if (auto a = Is<ArrayLit>(n); a && !a->fillval) {
+        out += "[";
+        for (size_t k = 0; k < a->elems.size(); k++) {
+            if (k) out += ", ";
+            if (!SerializeConstArg(a->elems[k], out)) return false;
+        }
+        out += "]";
+        return true;
+    }
+    return false;
+}
+
+// Runs all `@const_check pure fn` call sites (and `<ns>::check_segments` for
+// `<ns>::from_interpolation`) in one batched, content-cached TinyCC JIT pass.
+inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
+                           double limit, int64_t steps) {
+    auto report = [&](Line l, const string &msg) {
+        Diagnostic d;
+        d.message = msg;
+        if (l.fileidx >= 0 && l.fileidx < (int)ast.sources.size()) {
+            d.where = { l.fileidx, l.line, l.col, l.line, l.col };
+            d.text = RenderDiagnostic(d, ast.sources[l.fileidx].first, *ast.sources[l.fileidx].second);
+        }
+        ast.Report(d);
+    };
+    bool anyfn = false;
+    for (auto sf : ast.functions) {
+        if (!HasNote(sf->notes, "const_check")) continue;
+        anyfn = true;
+        if (!sf->ispure)
+            report(sf->line, "@const_check requires a pure fn");
+    }
+    if (!anyfn || !ast.errors.empty()) return;
+
+    enum RetKind { CC_OTHER, CC_BOOL, CC_STR };
+    auto retkind = [](const vector<TypeExpr *> &rets) -> RetKind {
+        if (rets.size() != 1) return CC_OTHER;
+        auto t = rets[0];
+        if (t->kind == TY_BOOL) return CC_BOOL;
+        if ((t->kind == TY_SLICE && IsU8(t->sub)) ||
+            (t->kind == TY_ARRAY && IsU8(t->arr->sub))) return CC_STR;
+        return CC_OTHER;
+    };
+
+    struct CheckSite {
+        Line line;
+        string fnname;
+        string callexpr;
+        RetKind rkind;
+    };
+    vector<CheckSite> sites;
+    auto isstrlitarr = [](Node *n) -> bool {
+        auto a = Is<ArrayLit>(n);
+        if (!a || a->fillval) return false;
+        for (auto e : a->elems) if (!Is<StrLit>(e)) return false;
+        return true;
+    };
+    function<void(Node *)> walk = [&](Node *n) {
+        if (!n) return;
+        if (auto c = Is<Call>(n); c && c->spec && c->spec->sf) {
+            auto sf = c->spec->sf;
+            if (HasNote(sf->notes, "const_check")) {
+                string args;
+                bool ok = true;
+                auto nargs = c->ndefaults > 0 ? (size_t)c->firstdefault : c->args.size();
+                for (size_t i = 0; i < nargs; i++) {
+                    if (i) args += ", ";
+                    if (!SerializeConstArg(c->args[i], args)) { ok = false; break; }
+                }
+                if (ok) {
+                    auto rk = retkind(c->rettypes);
+                    sites.push_back({ c->line, string(sf->qname), cat(sf->qname, "(", args, ")"), rk });
+                }
+            } else if (sf->name == "from_quote" && !c->args.empty() && Is<StrLit>(c->args[0])) {
+                for (auto csf : ast.functions) {
+                    if (csf->ns == sf->ns && csf->name == "check_quote" &&
+                        HasNote(csf->notes, "const_check") && csf->ispure && csf->params.size() == 1) {
+                        string arg;
+                        if (SerializeConstArg(c->args[0], arg)) {
+                            auto rk = retkind(csf->rets);
+                            sites.push_back({ c->line, string(csf->qname), cat(csf->qname, "(", arg, ")"), rk });
+                        }
+                        break;
+                    }
+                }
+            } else if (sf->name == "from_interpolation" && !c->args.empty() && isstrlitarr(c->args[0])) {
+                for (auto csf : ast.functions) {
+                    if (csf->ns == sf->ns && csf->name == "check_segments" &&
+                        HasNote(csf->notes, "const_check") && csf->ispure && csf->params.size() == 1) {
+                        string segs;
+                        if (SerializeConstArg(c->args[0], segs)) {
+                            auto rk = retkind(csf->rets);
+                            sites.push_back({ c->line, string(csf->qname), cat(csf->qname, "(", segs, ")"), rk });
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        RunChildren(n, walk);
+    };
+    for (auto sp : ast.fnspecs) {
+        if (!sp->body || !sp->sf || HasNote(sp->sf->notes, "const_check")) continue;
+        walk(sp->body);
+    }
+    if (sites.empty()) return;
+
+    string vtext = "extern fn __gs_cc_fail(msg: const u8[:], file: const u8[:], line: i64) = \"gs_ct_fail\";\n";
+    for (auto d : ast.topdecls) {
+        if (auto fd = Is<FnDecl>(d)) {
+            if (fd->sf->isextern || !fd->sf->ispure || fd->sf->qname == "main") continue;
+            auto saved = std::move(fd->sf->notes);
+            d->Dump(vtext, 0);
+            fd->sf->notes = std::move(saved);
+            vtext += "\n";
+        } else if (Is<StructDecl>(d) || Is<EnumDecl>(d) || Is<AliasDecl>(d)) {
+            d->Dump(vtext, 0);
+            vtext += "\n";
+        } else if (auto vd = Is<VarDecl>(d); vd && vd->isconst) {
+            d->Dump(vtext, 0);
+            vtext += ";\n";
+        }
+    }
+    vtext += "fn main() {\n";
+    for (size_t i = 0; i < sites.size(); i++) {
+        auto &s = sites[i];
+        string fesc;
+        auto fname = (s.line.fileidx >= 0 && s.line.fileidx < (int)ast.sources.size())
+                         ? ast.sources[s.line.fileidx].first : string("<input>");
+        EscapeString(fesc, fname, '"');
+        if (s.rkind == CC_STR) {
+            Append(vtext, "    let __cc", i, " = ", s.callexpr, ";\n",
+                   "    if __cc", i, ".len > 0 { ::__gs_cc_fail(__cc", i, ", ", fesc, ", ", s.line.line, "); }\n");
+        } else if (s.rkind == CC_BOOL) {
+            Append(vtext, "    if !(", s.callexpr, ") { ::__gs_cc_fail(\"@const_check failed: ",
+                   s.fnname, "\", ", fesc, ", ", s.line.line, "); }\n");
+        } else {
+            Append(vtext, "    let _ = ", s.callexpr, ";\n");
+        }
+    }
+    vtext += "}\n";
+
+    auto h = ComptimeHash(14695981039346656037ull, cat("constcheck1\n", CompilerVersion(),
+                                                       RuntimeVersion(), steps, "\n", vtext));
+    char key[17];
+    snprintf(key, sizeof key, "%016llx", (unsigned long long)h);
+    auto entry = cat(GooseHome(), "/constcheck/", key, ".ok");
+    if (FileExists(entry)) return;
+
+    Ast sub;
+    sub.cttick = true;
+    sub.ctsteps = steps;
+    sub.sink = ast.sink;
+    string vpath = "<const_check>";
+    ParseProgram(sub, vpath, stdlibdirs, DirOf(exe),
+                 [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
+    if (sub.errors.empty()) ResolveTypeNames(sub);
+    if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+    if (!sub.errors.empty()) {
+        report(sites[0].line, "@const_check program failed to compile");
+        return;
+    }
+    RunOptimizer(sub, 0);
+    string_view runtime_ext_text;
+    for (auto &rf : RuntimeFiles())
+        if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
+    auto stackcfg = StackConfigOf({});
+    CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
+    auto program = AssembleC(cg, vpath, {}, true, true);
+    auto jit = CompileJit(program, JitLibPath(DirOf(exe)), {}, false);
+    ComptimeRun run;
+    run.outer = &ast;
+    run.limit = limit;
+    run.start = clock();
+    ComptimeRun::current = &run;
+    GooseJitHooks hooks = {};
+    hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
+        auto &r = *ComptimeRun::current;
+        r.failedat = true;
+        r.failmsg.assign((const char *)msg, (size_t)n);
+        r.failfile.assign((const char *)file, (size_t)fn);
+        r.failline = line;
+    };
+    hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
+        auto &f = ComptimeRun::current->failure;
+        f.assign((const char *)msg, (size_t)n);
+        if (file) Append(f, " (", file, ":", line, ")");
+    };
+    if (steps > 0) {
+        hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
+    } else if (limit > 0) {
+        hooks.expired = []() {
+            auto &r = *ComptimeRun::current;
+            r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
+            return (int)r.expired;
+        };
+    }
+    goose_jit_hooks(&hooks);
+    int code = 0;
+    try {
+        code = RunJit(jit, vpath, {});
+    } catch (...) {
+        goose_jit_hooks(nullptr);
+        ComptimeRun::current = nullptr;
+        throw;
+    }
+    goose_jit_hooks(nullptr);
+    ComptimeRun::current = nullptr;
+    if (run.failedat) {
+        Diagnostic d;
+        d.message = run.failmsg;
+        d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
+        ast.Report(d);
+    } else if (run.expired) {
+        report(sites[0].line, steps > 0
+            ? cat("@const_check exceeded deterministic step budget of ", steps, " steps (--comptime-steps)")
+            : cat("@const_check exceeded CPU time limit of ", limit, " s (--comptime-limit)"));
+    } else if (code != 0) {
+        report(sites[0].line, run.failure.empty()
+            ? cat("@const_check aborted with exit code ", code)
+            : cat("@const_check failed: ", run.failure));
+    } else {
+        WriteFileAtomic(entry, "ok\n");
+    }
 }

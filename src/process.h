@@ -22,6 +22,9 @@ struct ProcessResult {
 // live line (progress.h) sees it.
 ProcessResult RunProcess(const vector<string> &argv, const string &cwd = "", bool echo = false);
 
+// Runs argv inheriting this process's stdin/stdout/stderr and returns its exit code (-1 on launch failure).
+int RunPassthrough(const vector<string> &argv);
+
 // The full path of the program `name` on PATH, or on `path` (a list in PATH's
 // form) where that is given, or "" when there is none. On Windows a name
 // without an extension is tried with the ones PATHEXT lists (.exe, .cmd,

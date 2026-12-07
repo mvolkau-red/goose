@@ -1,0 +1,61 @@
+==================
+Notes and tagged DSL strings
+==================
+
+@const_check
+@doc_tag("config")
+struct Cfg {
+    @flag("port")
+    port: i64,
+}
+
+#sql"""SELECT id FROM users WHERE id = ${id}"""
+
+fn main() {
+    let h = html"""<p>Hi ${name}!</p>""";
+    let r = regex"""^[a-z]+$""";
+}
+
+---
+
+(source_file
+  (note
+    name: (identifier))
+  (note
+    name: (identifier)
+    (string_literal
+      (string_content)))
+  (struct_declaration
+    name: (identifier)
+    body: (field_declaration_list
+      (field_declaration
+        (note
+          name: (identifier)
+          (string_literal
+            (string_content)))
+        name: (identifier)
+        type: (primitive_type))))
+  (tagged_directive
+    (tagged_string
+      tag: (identifier)
+      (tagged_string_content)
+      (tagged_interpolation
+        expression: (identifier))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (tagged_string
+          tag: (identifier)
+          (tagged_string_content)
+          (tagged_interpolation
+            expression: (identifier))
+          (tagged_string_content)))
+      (variable_declaration
+        name: (identifier)
+        value: (tagged_string
+          tag: (identifier)
+          (tagged_string_content)
+          (tagged_string_content))))))

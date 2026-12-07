@@ -44,6 +44,18 @@ struct DeclParam { fn_: i64, name: DeclStr, ty: DeclStr, isvar: i64 }
 struct DeclRet { fn_: i64, ty: DeclStr }
 // `ensures`: 0 for a `requires` clause, 1 for an `ensures` clause.
 struct DeclClause { fn_: i64, ensures: i64, text: DeclStr }
+// Declaration/field `@note` metadata (`owner` is `qname` or `Struct.field`).
+struct DeclNote { owner: DeclStr, name: DeclStr, args: DeclStr }
+
+// Deterministic unique identifier generator per compile-time run (`__gs_<prefix>_<n>`).
+var gs_gensym_counter: i64 = 0;
+fn gensym(prefix: const u8[:]) -> u8[>..] {
+    let n = gs_gensym_counter;
+    gs_gensym_counter += 1;
+    var out: u8[>..] = [];
+    format(out, "__gs_", prefix, "_", n);
+    return out;
+}
 
 const DECL_EXTERN = 1;
 const DECL_CHECKFREE = 2;
@@ -77,3 +89,4 @@ fn decl_fns() -> DeclFn[>..] { return decl_rows<DeclFn>(7); }
 fn decl_params() -> DeclParam[>..] { return decl_rows<DeclParam>(8); }
 fn decl_rets() -> DeclRet[>..] { return decl_rows<DeclRet>(9); }
 fn decl_clauses() -> DeclClause[>..] { return decl_rows<DeclClause>(10); }
+fn decl_notes() -> DeclNote[>..] { return decl_rows<DeclNote>(11); }

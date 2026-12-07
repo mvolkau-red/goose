@@ -4,6 +4,8 @@
   "scopeName": "source.goose",
   "patterns": [
     { "include": "#comments" },
+    { "match": "@[A-Za-z_][A-Za-z0-9_]*", "name": "storage.type.annotation.goose" },
+    { "include": "#tagged-strings" },
     { "include": "#strings" },
     { "match": "\\b(?:root|soa)\\b(?=\\s+struct\\b)", "name": "storage.modifier.goose" },
     { "match": "\\bdeprecated\\b(?=\\s+(\"[^\"]*\"\\s+)?(trusted|pure|checkfree|inline|simd|recursive|export|extern|fn|thread_fn)\\b)", "name": "storage.modifier.goose" },
@@ -33,6 +35,67 @@
       { "include": "#block-comment" }
     ] },
     "block-comment": { "name": "comment.block.goose", "begin": "/\\*", "end": "\\*/", "patterns": [{ "include": "#block-comment" }] },
+    "tagged-strings": { "patterns": [
+      {
+        "name": "meta.embedded.block.sql.goose",
+        "begin": "(#?)(sql)(\"\"\")",
+        "beginCaptures": { "1": { "name": "keyword.control.directive.goose" }, "2": { "name": "entity.name.tag.goose" }, "3": { "name": "punctuation.definition.string.begin.goose" } },
+        "end": "\"\"\"",
+        "endCaptures": { "0": { "name": "punctuation.definition.string.end.goose" } },
+        "patterns": [{ "include": "#tagged-interpolation" }, { "include": "source.sql" }]
+      },
+      {
+        "name": "meta.embedded.block.html.goose",
+        "begin": "(#?)(html)(\"\"\")",
+        "beginCaptures": { "1": { "name": "keyword.control.directive.goose" }, "2": { "name": "entity.name.tag.goose" }, "3": { "name": "punctuation.definition.string.begin.goose" } },
+        "end": "\"\"\"",
+        "endCaptures": { "0": { "name": "punctuation.definition.string.end.goose" } },
+        "patterns": [{ "include": "#tagged-interpolation" }, { "include": "text.html.basic" }]
+      },
+      {
+        "name": "meta.embedded.block.regex.goose",
+        "begin": "(#?)(regex)(\"\"\")",
+        "beginCaptures": { "1": { "name": "keyword.control.directive.goose" }, "2": { "name": "entity.name.tag.goose" }, "3": { "name": "punctuation.definition.string.begin.goose" } },
+        "end": "\"\"\"",
+        "endCaptures": { "0": { "name": "punctuation.definition.string.end.goose" } },
+        "patterns": [{ "include": "#tagged-interpolation" }, { "include": "source.regexp" }]
+      },
+      {
+        "name": "meta.embedded.block.tla.goose",
+        "begin": "(#?)(tla)(\"\"\")",
+        "beginCaptures": { "1": { "name": "keyword.control.directive.goose" }, "2": { "name": "entity.name.tag.goose" }, "3": { "name": "punctuation.definition.string.begin.goose" } },
+        "end": "\"\"\"",
+        "endCaptures": { "0": { "name": "punctuation.definition.string.end.goose" } },
+        "patterns": [{ "include": "#tagged-interpolation" }, { "include": "source.tlaplus" }]
+      },
+      {
+        "name": "meta.embedded.block.glsl.goose",
+        "begin": "(#?)(glsl|wgsl)(\"\"\")",
+        "beginCaptures": { "1": { "name": "keyword.control.directive.goose" }, "2": { "name": "entity.name.tag.goose" }, "3": { "name": "punctuation.definition.string.begin.goose" } },
+        "end": "\"\"\"",
+        "endCaptures": { "0": { "name": "punctuation.definition.string.end.goose" } },
+        "patterns": [{ "include": "#tagged-interpolation" }, { "include": "source.glsl" }]
+      },
+      {
+        "name": "string.quoted.triple.tagged.goose",
+        "begin": "(#?)([A-Za-z_][A-Za-z0-9_]*)(\"\"\")",
+        "beginCaptures": { "1": { "name": "keyword.control.directive.goose" }, "2": { "name": "entity.name.tag.goose" }, "3": { "name": "punctuation.definition.string.begin.goose" } },
+        "end": "\"\"\"",
+        "endCaptures": { "0": { "name": "punctuation.definition.string.end.goose" } },
+        "patterns": [{ "include": "#tagged-interpolation" }]
+      }
+    ] },
+    "tagged-interpolation": { "patterns": [
+      { "match": "\\$\\$\\{", "name": "constant.character.escape.goose" },
+      {
+        "name": "meta.interpolation.goose",
+        "begin": "\\$\\{",
+        "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.goose" } },
+        "end": "\\}",
+        "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.goose" } },
+        "patterns": [{ "include": "$self" }]
+      }
+    ] },
     "strings": { "patterns": [
       { "name": "string.quoted.triple.goose", "begin": "\"\"\"", "end": "\"\"\"" },
       { "name": "string.quoted.double.goose", "begin": "\"", "end": "\"|$", "patterns": [{ "include": "#escapes" }] },
