@@ -45,11 +45,17 @@ measured with `bench/compile_cost.py`.
   `sql"""..."""`), `stdlib/build.goose` (content-addressed build DAG runner), and
   `stdlib/tla.goose` (inline `#check #tla"""..."""` compile-time finite BFS + Z3 `REFINES`
   per-handler proof injection).
-- Stage 1–2 whole-program reflection & static analysis: lazy post-Purity flat SoA reflection tables
-  (`DT_CALL_EDGE`, `DT_EFFECT`, `DT_FN_LOC`, `DT_BODY_NODE` over `gs_ct_table`), `#check #run` /
-  `#check #tag"""..."""` emitting diagnostics or synthetic `requires`/`ensures` contracts (`ct_add_requires`,
-  `ct_add_ensures`) with a single bounded re-check before Z3, plus built-in checks in
-  `stdlib/checks.goose` (`checks::must_use`, `checks::forbid_effects`, `checks::api_diff`).
+- Stage 1–3 whole-program reflection, static analysis, instrumentation & codemods: lazy post-Purity
+  flat SoA reflection tables (`DT_CALL_EDGE`, `DT_EFFECT`, `DT_FN_LOC`, `DT_BODY_NODE` over
+  `gs_ct_table`), `#check #run` / `#check #tag"""..."""` emitting diagnostics, synthetic
+  `requires`/`ensures` contracts (`ct_add_requires`, `ct_add_ensures`), or bounded pre-Optimizer
+  instrumentation (`ct_insert_before`, `ct_wrap_fn`, `ct_register_mutant` — max 1 clean re-check
+  via `ResetTypeCheckState` before Z3/Optimizer), built-in checks in `stdlib/checks.goose`
+  (`checks::must_use`, `checks::forbid_effects`, `checks::api_diff`), pure-Goose instrumentation
+  plugins in `stdlib/instrument.goose` (`instrument::fn_coverage`, `instrument::trace_noted`,
+  `instrument::domain_mutant`), and `goose fix --codemod <script.goose> [--check]` applying
+  validated non-overlapping `SourceEdit`s (`ct_edit_bytes`, `ct_edit_lines`) formatted with
+  `goose format`.
 - Deterministic simulation & internalized TLA+ toolchain: `--audit-policy <file>`, `stdlib/cap.goose`
   sealed capability handles, `#import_dir`, contextual `expect` / `@expect pure fn` (`--expects`),
   `goose sim` + `stdlib/sim.goose` (baton scheduler, virtual clock, SplitMix64 RNG, fault injection,

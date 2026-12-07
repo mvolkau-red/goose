@@ -97,4 +97,94 @@ bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string
     return true;
 }
 
+bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code) {
+    if (!sf || !sf->body || sf->isextern) return false;
+    auto parse_stmts = [&](const string &code, vector<Node *> &out) -> bool {
+        if (code.empty()) return true;
+        auto saved = std::make_unique<string>(cat("{\n", code, "\n}"));
+        int fidx = (int)ast.sources.size();
+        ast.sources.emplace_back(cat("<instrument:", sf->qname, ">"), std::move(saved));
+        if (ast.filepkg.size() < ast.sources.size()) ast.filepkg.push_back(0);
+        Parser p(ast, ast.sources[fidx].first, *ast.sources[fidx].second, fidx);
+        p.curfn = sf;
+        p.curns = sf->ns;
+        Block *blk = nullptr;
+        try {
+            blk = p.ParseBlockExpr("instrument");
+        } catch (...) {
+            return false;
+        }
+        if (!blk) return false;
+        for (auto st : blk->stmts) out.push_back(st);
+        if (blk->tail) out.push_back(blk->tail);
+        return true;
+    };
+    // Insert entry instrumentation at the top of sf->body (after any leading requires checks).
+    if (!before_code.empty()) {
+        vector<Node *> pre;
+        if (!parse_stmts(before_code, pre)) return false;
+        sf->body->stmts.insert(sf->body->stmts.begin(), pre.begin(), pre.end());
+    }
+    // Insert exit instrumentation before every Return and at tail/fallthrough.
+    if (!after_code.empty()) {
+        bool ok = true;
+        int ret_id = 0;
+        function<void(Node *)> walk = [&](Node *n) {
+            if (!n || !ok) return;
+            if (auto blk = Is<Block>(n)) {
+                for (size_t i = 0; i < blk->stmts.size(); i++) {
+                    if (auto r = Is<Return>(blk->stmts[i])) {
+                        if (r->vals.empty()) {
+                            vector<Node *> post;
+                            if (!parse_stmts(after_code, post)) { ok = false; return; }
+                            blk->stmts.insert(blk->stmts.begin() + i, post.begin(), post.end());
+                            i += post.size();
+                        } else if (r->vals.size() == 1) {
+                            vector<Node *> post;
+                            if (!parse_stmts(after_code, post)) { ok = false; return; }
+                            auto wb = ast.New<Block>(r->line);
+                            auto nm = ast.Intern(cat("__gs_wrap_ret_", ret_id++));
+                            auto vd = ast.New<VarDecl>(r->line, false);
+                            vd->names.push_back(nm);
+                            vd->inits.push_back(r->vals[0]);
+                            wb->stmts.push_back(vd);
+                            for (auto ps : post) wb->stmts.push_back(ps);
+                            wb->tail = ast.New<Ident>(r->line, nm, sf->ns);
+                            r->vals[0] = wb;
+                        }
+                        continue;
+                    }
+                    walk(blk->stmts[i]);
+                }
+                walk(blk->tail);
+                return;
+            }
+            RunChildren(n, walk);
+        };
+        walk(sf->body);
+        if (!ok) return false;
+        if (sf->body->tail) {
+            vector<Node *> post;
+            if (!parse_stmts(after_code, post)) return false;
+            auto wb = ast.New<Block>(sf->body->tail->line);
+            auto nm = ast.Intern(cat("__gs_wrap_ret_", ret_id++));
+            auto vd = ast.New<VarDecl>(sf->body->tail->line, false);
+            vd->names.push_back(nm);
+            vd->inits.push_back(sf->body->tail);
+            wb->stmts.push_back(vd);
+            for (auto ps : post) wb->stmts.push_back(ps);
+            wb->tail = ast.New<Ident>(sf->body->tail->line, nm, sf->ns);
+            sf->body->tail = wb;
+        } else if (sf->rets.empty()) {
+            bool ends_with_ret = !sf->body->stmts.empty() && Is<Return>(sf->body->stmts.back());
+            if (!ends_with_ret) {
+                vector<Node *> post;
+                if (!parse_stmts(after_code, post)) return false;
+                for (auto ps : post) sf->body->stmts.push_back(ps);
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace goose

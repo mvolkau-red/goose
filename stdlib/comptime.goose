@@ -145,3 +145,60 @@ fn ct_add_ensures(fn_qname: const u8[:], expr: const u8[:]) {
     format(b, "ENSURES\t", fn_qname, "\t", expr, "\n");
     emit(b);
 }
+
+// Escapes tabs, newlines, CRs and backslashes for single-line directive transport.
+fn ct_escape_field(s: const u8[:], out: u8[>..]&) {
+    for c in s {
+        if c == '\\' { out.append("\\\\"); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c == '\r' { out.append("\\r"); }
+        else { out.push(c); }
+    }
+}
+
+// Stage 3 bounded pre-Optimizer instrumentation emitters (max 1 re-check before Optimizer).
+fn ct_insert_before(fn_qname: const u8[:], stmt_code: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "INSERT_BEFORE\t", fn_qname, "\t");
+    ct_escape_field(stmt_code, b);
+    b.push('\n');
+    emit(b);
+}
+
+fn ct_wrap_fn(fn_qname: const u8[:], before_stmt: const u8[:], after_stmt: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "WRAP_FN\t", fn_qname, "\t");
+    ct_escape_field(before_stmt, b);
+    b.push('\t');
+    ct_escape_field(after_stmt, b);
+    b.push('\n');
+    emit(b);
+}
+
+fn ct_register_mutant(fn_qname: const u8[:], mutant_id: const u8[:], guard_expr: const u8[:], mutant_stmt: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "REGISTER_MUTANT\t", fn_qname, "\t", mutant_id, "\t");
+    ct_escape_field(guard_expr, b);
+    b.push('\t');
+    ct_escape_field(mutant_stmt, b);
+    b.push('\n');
+    emit(b);
+}
+
+// `goose fix --codemod` SourceEdit emitters (validated non-overlapping & formatted via `goose format`).
+fn ct_edit_bytes(file: const u8[:], start_byte: i64, end_byte: i64, replacement: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "EDIT_BYTES\t", file, "\t", start_byte, "\t", end_byte, "\t");
+    ct_escape_field(replacement, b);
+    b.push('\n');
+    emit(b);
+}
+
+fn ct_edit_lines(file: const u8[:], start_line: i64, end_line: i64, replacement: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "EDIT_LINES\t", file, "\t", start_line, "\t", end_line, "\t");
+    ct_escape_field(replacement, b);
+    b.push('\n');
+    emit(b);
+}

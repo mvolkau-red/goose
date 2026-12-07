@@ -11,6 +11,12 @@ void TypeCheckProgram(Ast &ast, bool library, bool nomain) {
 }
 
 void ResetTypeCheckState(Ast &ast) {
+    for (auto t : ast.alltypes) {
+        if (t->kind == TY_STRUCT && t->struc) t->struc->inst = nullptr;
+        else if (t->kind == TY_ENUM && t->enu) t->enu->inst = nullptr;
+        else if (t->kind == TY_REF && t->ref) t->ref->pool = nullptr;
+        if (t->ix) t->ix->arr = nullptr;
+    }
     for (auto g : ast.globals) g->defs.clear();
     for (auto sf : ast.functions) sf->specs.clear();
     for (auto st : ast.structs) st->insts.clear();
@@ -19,10 +25,13 @@ void ResetTypeCheckState(Ast &ast) {
     for (auto i : ast.enuminsts) delete i;
     for (auto sp : ast.fnspecs) delete sp;
     for (auto sp : ast.exemplarspecs) delete sp;
+    for (auto sp : ast.fvenvs) delete sp;
     ast.structinsts.clear();
     ast.enuminsts.clear();
     ast.fnspecs.clear();
     ast.exemplarspecs.clear();
+    ast.fvenvs.clear();
+    ast.parwrites.clear();
 }
 
 }  // namespace goose

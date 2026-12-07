@@ -163,7 +163,8 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
                 auto name = vd->ns.empty() ? string(n) : cat(vd->ns, "::", n), ty = type(vd->type);
                 row({ "global", kind, name, ty });
                 out.I(DT_GLOBAL, vd->isconst ? 2 : vd->isvar ? 1 : 0); out.S(DT_GLOBAL, name); out.S(DT_GLOBAL, ty);
-            if (!vd->notes.empty()) emitnotes(name, vd->notes);
+                if (!vd->notes.empty()) emitnotes(name, vd->notes);
+            }
         }
     }
     if (!purity) return;
@@ -253,7 +254,6 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
         };
         walk(root);
     }
-}
 }
 
 inline string ComptimeDecls(const Ast &ast) {
@@ -964,14 +964,37 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
     return (int)expects.size();
 }
 
-// Stage 2 `#check #run`: runs post-TypeCheck & post-Purity with read-only Stage 1 flat SoA
-// reflection tables (`DT_CALL_EDGE`, `DT_EFFECT`, `DT_FN_LOC`, `DT_BODY_NODE`). Emitted lines:
+bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code);
+
+inline string UnescapeDirectiveField(string_view s) {
+    string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            char c = s[++i];
+            if (c == 'n') out.push_back('\n');
+            else if (c == 't') out.push_back('\t');
+            else if (c == 'r') out.push_back('\r');
+            else out.push_back(c);
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+// Stage 2 `#check #run` & Stage 3 bounded pre-Optimizer instrumentation: runs post-TypeCheck &
+// post-Purity with read-only Stage 1 flat SoA reflection tables (`DT_CALL_EDGE`, `DT_EFFECT`,
+// `DT_FN_LOC`, `DT_BODY_NODE`). Emitted lines:
 //   ERROR\t<file>\t<line>\t<msg>
 //   WARN\t<file>\t<line>\t<msg>
 //   NOTE\t<file>\t<line>\t<msg>
 //   REQUIRES\t<fn_qname>\t<expr>
 //   ENSURES\t<fn_qname>\t<expr>
-// Returns true if any synthetic contract clause was injected (requiring one bounded re-check).
+//   INSERT_BEFORE\t<fn_qname>\t<escaped_stmt>
+//   WRAP_FN\t<fn_qname>\t<escaped_before>\t<escaped_after>
+//   REGISTER_MUTANT\t<fn_qname>\t<id>\t<escaped_guard>\t<escaped_stmt>
+// Returns true if any contract or instrumentation AST edit was applied (max 1 bounded re-check).
 inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env) {
     bool need_recheck = false;
     auto absolute = [](const string &p) {
@@ -1162,8 +1185,241 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
                     d.message = d.text = cat("error: #check #run: failed to parse ", cmd, " clause for ", fname, ": ", expr);
                     ast.Report(d);
                 }
+            } else if (cmd == "INSERT_BEFORE" || cmd == "WRAP_FN" || cmd == "REGISTER_MUTANT") {
+                auto t2 = line.find('\t', t1 + 1);
+                if (t2 == string::npos) continue;
+                auto fname = line.substr(t1 + 1, t2 - t1 - 1);
+                SFunction *target = nullptr;
+                for (auto sf : ast.functions)
+                    if (sf->qname == fname) { target = sf; break; }
+                if (!target) {
+                    Diagnostic d;
+                    d.where = LocOf(rq.line);
+                    d.message = d.text = cat("error: #check #run: unknown function for ", cmd, ": ", fname);
+                    ast.Report(d);
+                    continue;
+                }
+                string before_code, after_code;
+                if (cmd == "INSERT_BEFORE") {
+                    before_code = UnescapeDirectiveField(string_view(line).substr(t2 + 1));
+                } else if (cmd == "WRAP_FN") {
+                    auto t3 = line.find('\t', t2 + 1);
+                    if (t3 == string::npos) continue;
+                    before_code = UnescapeDirectiveField(string_view(line).substr(t2 + 1, t3 - t2 - 1));
+                    after_code = UnescapeDirectiveField(string_view(line).substr(t3 + 1));
+                } else {
+                    // REGISTER_MUTANT\t<fn>\t<id>\t<guard>\t<stmt>
+                    auto t3 = line.find('\t', t2 + 1);
+                    auto t4 = t3 == string::npos ? string::npos : line.find('\t', t3 + 1);
+                    if (t3 == string::npos || t4 == string::npos) continue;
+                    auto guard = UnescapeDirectiveField(string_view(line).substr(t3 + 1, t4 - t3 - 1));
+                    auto mstmt = UnescapeDirectiveField(string_view(line).substr(t4 + 1));
+                    before_code = cat("if (", guard, ") {\n", mstmt, "\n}");
+                }
+                if (InstrumentFnBody(ast, target, before_code, after_code)) {
+                    need_recheck = true;
+                } else {
+                    Diagnostic d;
+                    d.where = LocOf(rq.line);
+                    d.message = d.text = cat("error: #check #run: failed to parse ", cmd, " instrumentation for ", fname);
+                    ast.Report(d);
+                }
             }
         }
     }
     return need_recheck;
+}
+
+// `goose fix --codemod <script.goose> [--check] <target.goose>`:
+// Runs a codemod script with Stage 1 flat SoA reflection tables for `<target.goose>`,
+// collects byte/line `SourceEdit`s (`EDIT_BYTES` / `EDIT_LINES`), rejects overlapping
+// ranges, applies edits in reverse offset order, and formats every modified file via
+// `goose format` (`Format`). Returns 0 on success, 1 on error or `--check` drift.
+inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path,
+                      const ComptimeEnv &env, bool check_only, FILE *msgs) {
+    Ast sub;
+    sub.cttick = true;
+    sub.ctsteps = env.steps;
+    sub.sink = ast.sink;
+    ParseProgram(sub, codemod_path, env.stdlibdirs, DirOf(env.exe));
+    if (sub.errors.empty()) ResolveTypeNames(sub);
+    if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+    if (!sub.errors.empty()) {
+        fprintf(stderr, "error: codemod failed to compile: %s\n", codemod_path.c_str());
+        return 1;
+    }
+    RunOptimizer(sub, 0);
+    string_view runtime_ext_text;
+    for (auto &rf : RuntimeFiles())
+        if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
+    auto stackcfg = StackConfigOf({});
+    CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
+    auto program = AssembleC(cg, codemod_path, {}, true, true);
+    auto jit = CompileJit(program, JitLibPath(DirOf(env.exe)), {}, false);
+
+    ComptimeRun run;
+    run.outer = &ast;
+    run.purity = &purity;
+    run.limit = env.limit;
+    run.strict = env.strict;
+    run.start = clock();
+    ComptimeRun::current = &run;
+    GooseJitHooks hooks = {};
+    hooks.emit = [](const uint8_t *s, int64_t n) { ComptimeRun::current->out.append((const char *)s, (size_t)n); };
+    hooks.readfile = [](const uint8_t *s, int64_t n) {
+        (void)s; (void)n;
+        return ComptimeRun::current->strict ? 0 : 1;
+    };
+    hooks.decls = [](int64_t *n) -> const char * {
+        auto &r = *ComptimeRun::current;
+        if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
+        r.usedecls = true;
+        *n = (int64_t)r.decls.size();
+        return r.decls.data();
+    };
+    hooks.table = [](int64_t which, int64_t *n) -> const char * {
+        auto &r = *ComptimeRun::current;
+        if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
+        r.usedecls = true;
+        if (which < 0 || which >= DT_COUNT) return nullptr;
+        *n = (int64_t)r.tables.tab[which].size();
+        return r.tables.tab[which].data();
+    };
+    hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
+        auto &r = *ComptimeRun::current;
+        r.failedat = true;
+        r.failmsg.assign((const char *)msg, (size_t)n);
+        r.failfile.assign((const char *)file, (size_t)fn);
+        r.failline = line;
+    };
+    hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
+        auto &f = ComptimeRun::current->failure;
+        f.assign((const char *)msg, (size_t)n);
+        if (file) Append(f, " (", file, ":", line, ")");
+    };
+    if (env.steps > 0) hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
+    else if (env.limit > 0) hooks.expired = []() {
+        auto &r = *ComptimeRun::current;
+        r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
+        return (int)r.expired;
+    };
+    goose_jit_hooks(&hooks);
+    int code = 0;
+    try { code = RunJit(jit, codemod_path, {}); } catch (...) {
+        goose_jit_hooks(nullptr); ComptimeRun::current = nullptr; throw;
+    }
+    goose_jit_hooks(nullptr);
+    ComptimeRun::current = nullptr;
+    if (run.failedat) {
+        fprintf(stderr, "%s:%lld: error: %s\n", run.failfile.c_str(), (long long)run.failline, run.failmsg.c_str());
+        return 1;
+    }
+    if (run.expired || code != 0) {
+        fprintf(stderr, "error: codemod failed: %s\n",
+                run.failure.empty() ? cat("exit code ", code).c_str() : run.failure.c_str());
+        return 1;
+    }
+
+    struct RawEdit { bool by_line; int64_t start; int64_t end; string repl; };
+    map<string, vector<RawEdit>> by_file;
+    bool had_error = false;
+    for (size_t pos = 0; pos < run.out.size(); ) {
+        auto nl = run.out.find('\n', pos);
+        if (nl == string::npos) nl = run.out.size();
+        auto line = run.out.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        auto t1 = line.find('\t');
+        if (t1 == string::npos) continue;
+        auto cmd = line.substr(0, t1);
+        if (cmd == "ERROR" || cmd == "WARN" || cmd == "NOTE") {
+            auto t2 = line.find('\t', t1 + 1);
+            auto t3 = t2 == string::npos ? string::npos : line.find('\t', t2 + 1);
+            if (t2 == string::npos || t3 == string::npos) continue;
+            auto f = line.substr(t1 + 1, t2 - t1 - 1);
+            auto ln = line.substr(t2 + 1, t3 - t2 - 1);
+            auto msg = line.substr(t3 + 1);
+            fprintf(stderr, "%s:%s: %s: %s\n", f.c_str(), ln.c_str(),
+                    cmd == "ERROR" ? "error" : cmd == "WARN" ? "warning" : "note", msg.c_str());
+            if (cmd == "ERROR") had_error = true;
+        } else if (cmd == "EDIT_BYTES" || cmd == "EDIT_LINES") {
+            auto t2 = line.find('\t', t1 + 1);
+            auto t3 = t2 == string::npos ? string::npos : line.find('\t', t2 + 1);
+            auto t4 = t3 == string::npos ? string::npos : line.find('\t', t3 + 1);
+            if (t2 == string::npos || t3 == string::npos || t4 == string::npos) continue;
+            auto f = line.substr(t1 + 1, t2 - t1 - 1);
+            int64_t s = strtoll(line.substr(t2 + 1, t3 - t2 - 1).c_str(), nullptr, 10);
+            int64_t e = strtoll(line.substr(t3 + 1, t4 - t3 - 1).c_str(), nullptr, 10);
+            auto repl = UnescapeDirectiveField(string_view(line).substr(t4 + 1));
+            by_file[f].push_back({ cmd == "EDIT_LINES", s, e, std::move(repl) });
+        }
+    }
+    if (had_error) return 1;
+
+    bool any_changed = false;
+    for (auto &[fpath, raw_edits] : by_file) {
+        string orig;
+        if (!LoadFile(fpath, orig)) {
+            fprintf(stderr, "error: goose fix: cannot read %s\n", fpath.c_str());
+            return 1;
+        }
+        // Build 1-based line -> byte offset table.
+        vector<size_t> line_starts = { 0 };
+        for (size_t i = 0; i < orig.size(); i++)
+            if (orig[i] == '\n') line_starts.push_back(i + 1);
+        line_starts.push_back(orig.size());
+
+        struct ByteEdit { size_t start, end; string repl; };
+        vector<ByteEdit> edits;
+        for (auto &re : raw_edits) {
+            size_t bs = 0, be = 0;
+            if (re.by_line) {
+                if (re.start < 1 || re.end < re.start || (size_t)re.end >= line_starts.size()) {
+                    fprintf(stderr, "error: goose fix: invalid line range %lld..%lld in %s\n",
+                            (long long)re.start, (long long)re.end, fpath.c_str());
+                    return 1;
+                }
+                bs = line_starts[(size_t)(re.start - 1)];
+                be = line_starts[(size_t)re.end];
+            } else {
+                if (re.start < 0 || re.end < re.start || (size_t)re.end > orig.size()) {
+                    fprintf(stderr, "error: goose fix: invalid byte range %lld..%lld in %s\n",
+                            (long long)re.start, (long long)re.end, fpath.c_str());
+                    return 1;
+                }
+                bs = (size_t)re.start;
+                be = (size_t)re.end;
+            }
+            edits.push_back({ bs, be, re.repl });
+        }
+        sort(edits.begin(), edits.end(), [](const ByteEdit &a, const ByteEdit &b) {
+            return a.start != b.start ? a.start < b.start : a.end < b.end;
+        });
+        for (size_t i = 1; i < edits.size(); i++) {
+            if (edits[i - 1].end > edits[i].start) {
+                fprintf(stderr, "error: goose fix: overlapping edits (%zu..%zu and %zu..%zu) in %s\n",
+                        edits[i - 1].start, edits[i - 1].end, edits[i].start, edits[i].end, fpath.c_str());
+                return 1;
+            }
+        }
+        string updated = orig;
+        for (size_t i = edits.size(); i-- > 0; )
+            updated.replace(edits[i].start, edits[i].end - edits[i].start, edits[i].repl);
+        auto fr = Format(updated, fpath, false);
+        string final_text = fr.ok ? fr.text : updated;
+        if (final_text != orig) {
+            any_changed = true;
+            if (check_only) {
+                fprintf(msgs, "goose fix --check: %s would be modified (%zu edit(s))\n",
+                        fpath.c_str(), edits.size());
+            } else {
+                WriteFileAtomic(fpath, final_text);
+                fprintf(msgs, "goose fix: %s (%zu edit(s) applied and formatted)\n",
+                        fpath.c_str(), edits.size());
+            }
+        }
+    }
+    if (check_only && any_changed) return 1;
+    return 0;
 }

@@ -803,6 +803,8 @@ Commands:
   check      Parse and typecheck a program, and run nothing.
   sim        Run a deterministic simulation (`stdlib/sim.goose`) and optional
              TLA+ trace verification.
+  fix        Run a Goose codemod script over Stage 1 reflection tables and
+             format edited files.
   fetch      Fetch the packages a program declares.
   format     Rewrite Goose files in the standard layout.
   toolchain  Report the C compiler, cmake and git found, and GOOSE_HOME.
@@ -835,6 +837,19 @@ goose help c covers writing the C yourself (goose -o out.c), and goose help
 internals the options for looking into the compiler and testing it. goose
 help --man prints all of the help as a man page.
 )";
+    if (topic == "fix") return cat(
+R"(usage: goose fix --codemod script.goose [options] file.goose
+
+Runs a Goose codemod script with Stage 1 flat SoA reflection tables populated
+for file.goose, validates non-overlapping `SourceEdit`s emitted via
+`ct_edit_bytes` / `ct_edit_lines`, applies them atomically, and formats every
+modified file with `goose format`.
+
+Options:
+  --codemod file.goose  The codemod script to execute against file.goose.
+  --check               Dry-run: report files that would change and exit 1 if
+                        edits are pending, without modifying files on disk.
+)", COMPILEOPTIONS);
     if (topic == "sim") return cat(
 R"(usage: goose sim file.goose [options] [-- program args...]
 
@@ -1195,7 +1210,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #include "comptime.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "check", "sim", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "check", "sim", "fix", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // The edit distance between two words, for the command a mistyped one meant.
@@ -1513,7 +1528,7 @@ int Main(int argc, char **argv) {
     if (verb == "format")
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime, auditpolicy;
-    string simtrace, simtla;
+    string simtrace, simtla, codemodfile;
     uint64_t simseed = 1;
     int64_t simsteps = 1000;
     double comptimelimit = 60;
@@ -1590,6 +1605,7 @@ int Main(int argc, char **argv) {
         else if (arg == "--steps" && i + 1 < argc) simsteps = strtoll(argv[++i], nullptr, 10);
         else if (arg == "--trace" && i + 1 < argc) simtrace = argv[++i];
         else if (arg == "--verify-tla" && i + 1 < argc) simtla = argv[++i];
+        else if (arg == "--codemod" && i + 1 < argc) codemodfile = argv[++i];
         else if (arg == "--stacks") stacks = true;
         else if (arg == "--stack-reserve" && i + 1 < argc) {
             uint64_t size;
@@ -1925,6 +1941,11 @@ int Main(int argc, char **argv) {
                            purity->npure, purity->nbodies, purity->ndeclared,
                            chrono::duration<double, milli>(chrono::steady_clock::now() - puritystart).count());
         if (!ast.errors.empty()) return 1;
+        if (verb == "fix") {
+            ComptimeEnv cenv { stdlibdirs, exe, dumpcomptime, nullptr, &ast,
+                               comptimelimit, comptimesteps, false, comptimestrict, comptimepure };
+            return RunCodemod(ast, *purity, codemodfile, cenv, nocgen, msgs);
+        }
         RunConstChecks(ast, stdlibdirs, exe, comptimelimit, comptimesteps);
         if (!ast.errors.empty()) return 1;
         if (runexpects) {
@@ -1938,7 +1959,11 @@ int Main(int argc, char **argv) {
             if (RunCheckDirectives(ast, *purity, cenv)) {
                 if (!ast.errors.empty()) return 1;
                 ResetTypeCheckState(ast);
-                TypeCheckProgram(ast, library, verb == "check");
+                if (verb == "fix" && codemodfile.empty()) {
+            fprintf(stderr, "error: goose fix requires --codemod <script.goose>\n");
+            return 1;
+        }
+        TypeCheckProgram(ast, library, verb == "check" || verb == "fix");
                 if (!ast.errors.empty()) return 1;
                 purity = std::make_unique<Purity>(ast);
                 purity->Run();
