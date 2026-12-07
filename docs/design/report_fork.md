@@ -208,6 +208,15 @@ helpers in std (the fork already has the same API); 459, Goose backtraces for `g
 a crash or abort (frames in generated code should name the comptime-generated/ file, as the
 fork's aborts and #line already do).
 
+Check of 2026-12-07: upstream master is 30+ commits ahead. Take it whole as the next sync merge,
+not by cherry-pick: it lands rfc-ownership on master and spells `own` as `linear` (the fork's
+ownership code and `sealed` fields must follow the rename), merges 459 (backtraces), and moves
+gfx/audio/ui to goose_gfx v4. Issues 424, 431, 449 and 456 are closed upstream; the sync brings
+their fixes, and their tests decide whether the fork's own fixes for the same ground can go. Open
+PR 480 (discard unreachable constant branches before codegen) overlaps the fork's `IfExpr::Opt`
+fix from the 2026-12-02 sync; keep one of the two when it merges. Open PRs 473 and 475-479 are
+small fixes, taken with the sync when merged.
+
 ## 7. Research for the next steps
 
 | Note | Finding that changes the plan | First step |
