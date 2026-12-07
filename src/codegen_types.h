@@ -768,9 +768,9 @@ GOOSE_IMPL string CodeGen::SizeFn(TypeExpr *t) {
     auto name = cat("gs_size_", m);
     if (sizefns.count(m)) return name;
     sizefns.insert(m);
-    Append(protos, "static int64_t ", name, "(const uint8_t *p);\n");
+    Append(protos, FnLink(), "int64_t ", name, "(const uint8_t *p);\n");
     string b;
-    Append(b, "static int64_t ", name, "(const uint8_t *p) {\n");
+    Append(b, FnLink(), "int64_t ", name, "(const uint8_t *p) {\n");
     Append(b, "    const uint8_t *q = p;\n");
     EmitSizeWalk(b, t, "q");
     Append(b, "    return q - p;\n}\n\n");
@@ -939,10 +939,10 @@ GOOSE_IMPL string CodeGen::VerifyFn(TypeExpr *elem) {
     auto name = cat("gs_verify_", m);
     if (verifyfns.count(m)) return name;
     verifyfns.insert(m);
-    Append(protos, "static int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm);\n");
+    Append(protos, FnLink(), "int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm);\n");
     vtmpn = 0;
     string b;
-    Append(b, "static int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm) {\n");
+    Append(b, FnLink(), "int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm) {\n");
     // A type whose values can occupy no bytes has no recoverable element
     // count: only the empty image is one of its arrays.
     if (MinBytes(elem) <= 0) {
@@ -1390,8 +1390,8 @@ GOOSE_IMPL string CodeGen::EqFn(TypeExpr *t) {
     if (eqfns.count(m)) return name;
     eqfns.insert(m);
     auto bytes = IsBytesT(t);
-    auto sig = bytes ? cat("static uint8_t ", name, "(const uint8_t *a, const uint8_t *b)")
-                     : cat("static uint8_t ", name, "(const ", CT(t), " *a, const ", CT(t),
+    auto sig = bytes ? cat(FnLink(), "uint8_t ", name, "(const uint8_t *a, const uint8_t *b)")
+                     : cat(FnLink(), "uint8_t ", name, "(const ", CT(t), " *a, const ", CT(t),
                            " *b)");
     Append(protos, sig, ";\n");
     string bo;

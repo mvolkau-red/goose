@@ -18,6 +18,12 @@ struct Import {
     bool comptimeonly = false;       // `#import`: for the programs of `#run`s alone.
 };
 
+struct ShardedProgram {
+    string common_h;
+    string main_c;
+    vector<pair<string, string>> shards;
+};
+
 struct Purity;
 
 // Summarized effects of a specialization, produced by BCE and consumed by Z3.

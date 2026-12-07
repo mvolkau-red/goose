@@ -38,6 +38,7 @@ struct Toolchain {
     string version;
     string desc;      // For people: "MSVC 19.44.35207 (toolset 14.44.35207)".
     vector<string> cflags;  // What every compile adds, to avoid a known miscompile of this version.
+    string ldflag;          // Optional fast linker flag (e.g. -fuse-ld=mold / -fuse-ld=lld).
     string id;        // For the cache: name-version-hash of the path, style and cflags.
     string how;       // Where it was found: on PATH, in Visual Studio, --cc, ...
 };
@@ -292,10 +293,46 @@ inline string NinjaPath() {
 
 // --- the C toolchain -----------------------------------------------------------
 
+// Caches `cc --version` probe results keyed by (path, size, mtime) so repeated
+// `goose build` invocations avoid spawning the C compiler just to ask its version.
+inline string CachedCcBanner(const string &cc, const vector<string> &args, bool refresh = false) {
+    std::error_code ec;
+    auto p = filesystem::path(cc);
+    auto sz = filesystem::file_size(p, ec);
+    auto mt = ec ? 0ll : filesystem::last_write_time(p, ec).time_since_epoch().count();
+    string cachepath;
+    if (!ec && !refresh) {
+        string key = cat(cc, "|", (unsigned long long)sz, "|", (long long)mt);
+        for (auto &a : args) Append(key, "|", a);
+        cachepath = cat(GooseHome(), "/build/tc-", Hex8(key), ".txt");
+        string cached;
+        if (LoadFile(cachepath, cached) && !cached.empty()) return cached;
+    }
+    vector<string> argv = { cc };
+    for (auto &a : args) argv.push_back(a);
+    auto r = RunProcess(argv);
+    if (!r.started) return "";
+    if (!cachepath.empty()) WriteFileMakingDirs(cachepath, r.output);
+    return r.output;
+}
+
+inline string VersionFromBanner(const string &banner) {
+    string first = banner.substr(0, banner.find('\n'));
+    // Same first-numeric-version extraction as ToolVersion.
+    for (size_t i = 0; i < first.size(); i++) {
+        if (!isdigit((unsigned char)first[i])) continue;
+        size_t j = i;
+        while (j < first.size() && (isdigit((unsigned char)first[j]) || first[j] == '.')) j++;
+        if (first.find('.', i) < j) return first.substr(i, j - i);
+        i = j;
+    }
+    return "";
+}
+
 // Fills in what the driver at `cc` says about itself: its version, the
 // description, the id.
 inline Toolchain DescribeToolchain(const string &name, const string &style, const string &cc,
-                                   const string &cxx, const string &how) {
+                                   const string &cxx, const string &how, bool refresh = false) {
     Toolchain t;
     t.name = name;
     t.style = style;
@@ -303,7 +340,7 @@ inline Toolchain DescribeToolchain(const string &name, const string &style, cons
     t.cxx = cxx;
     t.how = how;
     if (name == "msvc") {
-        t.version = ToolVersion(cc, {});
+        t.version = VersionFromBanner(CachedCcBanner(cc, {}, refresh));
         auto toolset = getenv("VCToolsVersion");
         t.desc = cat("MSVC ", t.version, toolset ? cat(" (toolset ", toolset, ")") : string());
         // 19.51 (toolset 14.51) compiles a copy out of memory that a loop just
@@ -314,7 +351,7 @@ inline Toolchain DescribeToolchain(const string &name, const string &style, cons
         // correctly. scripts/toolchain.py passes the same to the suite's cl.
         if (t.version.rfind("19.51.", 0) == 0) t.cflags.push_back("/d2ssa-patterns-intrinsic-");
     } else {
-        t.version = ToolVersion(cc, { "--version" });
+        t.version = VersionFromBanner(CachedCcBanner(cc, { "--version" }, refresh));
         t.desc = cat(name, " ", t.version);
     }
     auto key = cat(cc, "|", style);
@@ -325,10 +362,10 @@ inline Toolchain DescribeToolchain(const string &name, const string &style, cons
 
 // What the gcc-style driver at `path` is, by its banner: clang, gcc, or
 // just cc.
-inline string DriverKind(const string &path) {
-    auto r = RunProcess({ path, "--version" });
-    if (!r.started) return "cc";
-    string lower = r.output;
+inline string DriverKind(const string &path, bool refresh = false) {
+    auto banner = CachedCcBanner(path, { "--version" }, refresh);
+    if (banner.empty()) return "cc";
+    string lower = banner;
     for (auto &c : lower) c = (char)tolower((unsigned char)c);
     if (lower.find("clang") != string::npos) return "clang";
     if (lower.find("gcc") != string::npos || lower.find("free software foundation") != string::npos)
@@ -348,9 +385,25 @@ inline string CxxBeside(const string &kind, const string &cc) {
     return FindOnPath(plus, InheritedPath());
 }
 
+inline string DetectFastLinker(const Toolchain &tc) {
+    if (tc.style != "cc") return "";
+    if (auto env = getenv("GOOSE_LD"); env && *env) {
+        if (string_view(env) == "none") return "";
+        return cat("-fuse-ld=", env);
+    }
+    #if defined(__linux__) || defined(__FreeBSD__)
+        if (!FindOnPath("mold", InheritedPath()).empty()) return "-fuse-ld=mold";
+        if (!FindOnPath("wild", InheritedPath()).empty()) return "-fuse-ld=wild";
+        if (!FindOnPath("ld.lld", InheritedPath()).empty()) return "-fuse-ld=lld";
+    #endif
+    return "";
+}
+
 inline Toolchain GccStyle(const string &cc, const string &how, const string &kind = "") {
     auto k = kind.empty() ? DriverKind(cc) : kind;
-    return DescribeToolchain(k, "cc", cc, CxxBeside(k, cc), how);
+    auto tc = DescribeToolchain(k, "cc", cc, CxxBeside(k, cc), how);
+    tc.ldflag = DetectFastLinker(tc);
+    return tc;
 }
 
 inline Toolchain MsvcStyle(const string &name, const string &cc, const string &how) {

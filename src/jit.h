@@ -155,6 +155,28 @@ inline TCCState *CompileJit(const string &csrc, const string &libpath,
     return s;
 }
 
+// Compiles `csrc` directly to an object file (`objpath`) in-process via
+// vendored TinyCC (`goose build --fast`). Returns true on success.
+inline bool CompileJitObject(const string &csrc, const string &libpath, const string &objpath,
+                             bool debug, const string &incdir, string &err) {
+    string diags;
+    auto s = tcc_new();
+    if (!s) { err = "libtcc: out of memory"; return false; }
+    tcc_set_error_func(s, &diags, JitDiag);
+    tcc_set_lib_path(s, libpath.c_str());
+    tcc_set_options(s, "-nostdinc -nostdlib -Wl,-nostdlib");
+    if (debug) tcc_set_options(s, "-g1dwarf");
+    tcc_add_sysinclude_path(s, cat(libpath, "/goose/include").c_str());
+    tcc_add_sysinclude_path(s, cat(libpath, "/include").c_str());
+    if (!incdir.empty()) tcc_add_include_path(s, incdir.c_str());
+    auto ok = tcc_set_output_type(s, TCC_OUTPUT_OBJ) == 0 &&
+              tcc_compile_string(s, csrc.c_str()) == 0 &&
+              tcc_output_file(s, objpath.c_str()) == 0;
+    tcc_delete(s);
+    if (!ok) err = diags.empty() ? "libtcc: object compile failed" : diags;
+    return ok;
+}
+
 // Calls the main of a program CompileJit compiled, returning what it returned
 // or exited with, and frees it. `progargs` become the program's argv after
 // argv[0].

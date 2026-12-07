@@ -2301,3 +2301,7 @@ GS_API int64_t gs_fmt_quoted(uint8_t *dst, const uint8_t *s, int64_t n) {
 
 /* stdout is unbuffered (gs_rt_start): each print is this one write. */
 GS_API void gs_out_bytes(const uint8_t *p, int64_t len) { fwrite(p, 1, (size_t)len, stdout); }
+
+/* Host-side per-thread program state for TinyCC JIT / separate-runtime builds. */
+static GS_TLS gs_prog_tls gs_prog_tls_slot;
+GS_API gs_prog_tls *gs_tls_state(void) { return &gs_prog_tls_slot; }

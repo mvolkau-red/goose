@@ -9,6 +9,21 @@ measured with `bench/compile_cost.py`.
 
 ## On `fork` now
 
+**Build performance & tooling** (details and benchmarks in [docs/design/build_performance.md](design/build_performance.md))
+- Compiler self-build split into 15 modular subsystem TUs (`src/tu_*.cpp`) + CMake PCH (`src/includes.h`)
+  + out-of-line `src/runtime_inline.cpp` (unity build preserved via `-DGOOSE_UNITY_BUILD=ON`):
+  clean Release build 2.2x faster (148s -> 67.9s), incremental edits 7–93x faster.
+- TinyCC JIT TLS lift (`gs_tls_state()`): `goose run` now runs `thread_fn` and `par for` programs
+  directly in-process (47/47 previously skipped threaded JIT tests + both threaded samples pass).
+- Odin-style sharded multi-TU C emission + parallel compilation + content-addressed `.o` cache
+  (`GOOSE_HOME/build/obj/`), plus `goose build --fast` (in-process TinyCC `TCC_OUTPUT_OBJ` shard
+  compilation) and `--no-shards` escape hatch: 100k-LOC incremental builds 12.8x faster (`-O2`)
+  and 20.8x faster (`--fast`, ~16 ms per changed shard).
+- Fast linker auto-detection (`mold` -> `wild` -> `ld.lld`, `GOOSE_LD` override) and `(path, size,
+  mtime)` toolchain probe cache.
+- Z3 verification-condition disk cache (`GOOSE_HOME/build/z3cache/`, `GOOSE_NO_Z3_CACHE=1` opt-out)
+  and `#!` shebang support on line 1 (`#!/usr/bin/env -S goose run`).
+
 **Contracts, proved by Z3 at compile time**
 - `requires`, `ensures` (with `result`) and loop `invariant`, lowered to checks with the clause text;
   a Z3 tier (`src/z3prove.h`) proves what it can over the inlined code and keeps the rest as checks.

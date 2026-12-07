@@ -18,6 +18,8 @@ struct BuildOptions {
     bool dryrun = false;      // --dry-run: print the commands and run nothing
     bool standalone = false;  // --standalone: no runtime object
     bool shared = false;      // --shared: build a self-contained shared library
+    bool fast = false;        // --fast: compile shards in-process with vendored TinyCC
+    bool noshards = false;    // --no-shards: emit and compile one single C translation unit
     string exe;               // -o: the executable/library; "" puts it beside the root source
 };
 
@@ -115,8 +117,11 @@ struct Builder {
 
     // Compiles the C file `src` to the object `obj`, with `extra` flags
     // (a package's includes and defines) after the usual ones.
+    // When `use_progress` is false, skips constructing ProgressStep so multiple
+    // worker threads can invoke it concurrently without racing on the spinner.
     bool CompileObject(const string &src, const string &obj, const string &what,
-                       const string &logfile, const vector<string> &extra = {}) const {
+                       const string &logfile, const vector<string> &extra = {},
+                       bool use_progress = true) const {
         vector<string> argv = { tc.cc };
         for (auto &f : CFlags()) argv.push_back(f);
         for (auto &f : extra) argv.push_back(f);
@@ -131,7 +136,20 @@ struct Builder {
             argv.push_back("-o");
             argv.push_back(obj);
         }
-        return Run(argv, what, logfile);
+        if (use_progress) return Run(argv, what, logfile);
+        if (opts.verbose || opts.dryrun)
+            ProgressPrint(CommandLineText(argv));
+        if (opts.dryrun) return true;
+        auto r = RunProcess(argv, "", opts.verbose);
+        if (!logfile.empty()) WriteFileMakingDirs(logfile, r.output);
+        if (r.started && r.code == 0) return true;
+        auto msg = cat(what, " failed", r.started ? cat(" (exit ", r.code, ")") : string(), ":\n    ",
+                       CommandLineText(argv), "\n");
+        if (!opts.verbose) msg += r.output;
+        if (!logfile.empty())
+            Append(msg, msg.back() == '\n' ? "" : "\n", "(the output is in ", logfile, ")");
+        ProgressPrint(msg);
+        return false;
     }
 
     // Links `objects` and the system libraries `libs` (LibFlag spellings)
@@ -149,6 +167,7 @@ struct Builder {
             for (auto &l : libs) argv.push_back(l);
         } else {
             argv.push_back("-shared");
+            if (!tc.ldflag.empty()) argv.push_back(tc.ldflag);
             for (auto &o : objects) argv.push_back(o);
             argv.push_back("-o");
             argv.push_back(out);
@@ -173,10 +192,16 @@ struct Builder {
             argv.push_back(cat("/Fe:", exe));
             argv.push_back(cat("/Fo:", builddir, "/"));
             if (opts.debug) argv.push_back(cat("/Fd:", builddir, "/", PathStem(exe), ".pdb"));
-            argv.push_back(src);
+            if (!src.empty()) argv.push_back(src);
             for (auto &o : objects) argv.push_back(o);
             for (auto &r : rsps) argv.push_back(cat("@", r));
         } else {
+            if (!tc.ldflag.empty()) argv.push_back(tc.ldflag);
+            #if !defined(_WIN32) && !defined(__APPLE__)
+                // TinyCC emits minimal unwind stubs whose FDEs can overlap
+                // across shards under GNU ld.bfd's .eh_frame_hdr builder.
+                if (opts.fast) argv.push_back("-Wl,--no-eh-frame-hdr");
+            #endif
             if (opts.shared) {
                 // Not on Windows, where clang rejects the flag for its
                 // target (the code is position independent regardless).
@@ -194,8 +219,16 @@ struct Builder {
                     argv.push_back("-Wl,-stack_size,0x4000000");
                 #endif
             }
-            argv.push_back(src);
-            for (auto &o : objects) argv.push_back(o);
+            if (!src.empty()) argv.push_back(src);
+            if (objects.size() > 32 && !opts.dryrun) {
+                auto rsp = cat(builddir, "/objs.rsp");
+                string list;
+                for (auto &o : objects) Append(list, "\"", o, "\"\n");
+                WriteFileMakingDirs(rsp, list);
+                argv.push_back(cat("@", rsp));
+            } else {
+                for (auto &o : objects) argv.push_back(o);
+            }
             argv.push_back("-o");
             argv.push_back(exe);
             for (auto &r : rsps) argv.push_back(cat("@", r));
@@ -241,24 +274,21 @@ inline string RuntimeObject(const Builder &b) {
     return obj;
 }
 
-// What `goose build` does once the compiler has written the program's C to
-// `cfile` in `builddir`: finds the runtime object for the toolchain `tc`,
-// which built the native parts whose response files are `nativersps`
-// (native.h and builtin.h, found by the caller) in link order, a package's
-// before the packages it requires and the program's own C first of all, and
-// links the executable, or with --shared the shared library (lib<stem>.so,
-// lib<stem>.dylib or <stem>.dll), named by -o, the program's sidecar
-// (`output`) or the root file. The exit code.
-inline int BuildExecutable(const string &rootfile, const string &cfile, const string &builddir,
-                           const Toolchain &tc, const BuildOptions &opts, FILE *msgs,
-                           const vector<string> &nativersps, const string &output) {
-    Builder b { tc, opts, msgs };
-    vector<string> objects;
-    if (!opts.standalone) {
-        auto obj = RuntimeObject(b);
-        if (obj.empty()) return 1;
-        objects.push_back(obj);
-    }
+// 128-bit FNV-1a-style content hash (two independent 64-bit lanes) for
+// content-addressed shard object caching.
+inline string Hex16(string_view a, string_view b = "", string_view c = "") {
+    auto mix = [](uint64_t h, string_view s) {
+        for (auto ch : s) h = (h ^ (uint8_t)ch) * 1099511628211ull;
+        return (h ^ 0xFFull) * 1099511628211ull;
+    };
+    uint64_t h1 = mix(mix(mix(14695981039346656037ull, a), b), c);
+    uint64_t h2 = mix(mix(mix(1099511628211ull ^ 0x9e3779b97f4a7c15ull, c), a), b);
+    char buf[33];
+    snprintf(buf, sizeof buf, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+    return buf;
+}
+
+inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, const string &output) {
     auto exe = opts.exe;
     if (exe.empty()) {
         auto stem = output.empty() ? PathStem(rootfile) : output;
@@ -277,6 +307,185 @@ inline int BuildExecutable(const string &rootfile, const string &cfile, const st
             #endif
         }
     }
+    return exe;
+}
+
+// Declared in jit.h; compiles a C source string directly into a relocatable
+// object file via vendored libtcc (used by `goose build --fast`).
+bool CompileJitObject(const string &source, const string &libpath, const string &objpath,
+                      bool debuginfo, const string &incdir, string &err);
+
+// Odin-style sharded multi-TU build: content-addressed object cache under
+// GOOSE_HOME/build/obj/ + parallel compilation of changed shards (or in-process
+// TinyCC TCC_OUTPUT_OBJ under --fast), followed by a single fast link.
+inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &sp,
+                                  const string &builddir, const Toolchain &tc,
+                                  const BuildOptions &opts, FILE *msgs,
+                                  const vector<string> &nativersps, const string &output,
+                                  const string &tcc_libpath) {
+    Builder b { tc, opts, msgs };
+    auto rtobj = RuntimeObject(b);
+    if (rtobj.empty()) return 1;
+
+    auto objext = tc.style == "msvc" ? "obj" : "o";
+    string cfgtag = opts.fast
+        ? cat("tcc-", opts.debug ? "debug" : "fast")
+        : cat(tc.id, "-", opts.debug ? "debug" : "release");
+    auto cachebase = cat(GooseHome(), "/build/obj/", cfgtag);
+    auto common_hash = Hex16(sp.common_h, cfgtag);
+
+    // Write gs_shard_common.h only when its content changes (avoids gratuitous mtime churn
+    // and never collides with a user header named common.h).
+    auto common_path = cat(builddir, "/gs_shard_common.h");
+    auto common_hash_path = cat(builddir, "/gs_shard_common.hash");
+    if (!opts.fast) {
+        string prev;
+        if (!LoadFile(common_hash_path, prev) || prev != common_hash) {
+            if (!WriteFileMakingDirs(common_path, sp.common_h))
+                throw CompileError { cat("cannot write ", common_path) };
+            WriteFileMakingDirs(common_hash_path, common_hash);
+        }
+    }
+
+    struct ShardJob {
+        string stem;
+        string body;
+        bool is_main;
+        string objpath;
+    };
+    vector<ShardJob> jobs;
+    jobs.reserve(sp.shards.size() + 1);
+    auto add_job = [&](const string &stem, const string &body, bool is_main) {
+        auto key = Hex16(common_hash, body, is_main ? "M" : "S");
+        auto obj = cat(cachebase, "/", key.substr(0, 2), "/", key, ".", objext);
+        jobs.push_back({ stem, body, is_main, obj });
+    };
+    add_job("main_shard", sp.main_c, true);
+    for (auto &[stem, body] : sp.shards) add_job(stem, body, false);
+
+    vector<size_t> missing;
+    for (size_t i = 0; i < jobs.size(); i++)
+        if (!PathExists(jobs[i].objpath)) missing.push_back(i);
+
+    if (opts.verbose)
+        fprintf(msgs, "shards: %zu total, %zu cached, %zu to compile (%s)\n",
+                jobs.size(), jobs.size() - missing.size(), missing.size(),
+                opts.fast ? "libtcc" : tc.name.c_str());
+
+    // Unique per-invocation nonce so concurrent `goose build` processes never
+    // clobber each other's temporary .tmp.o files under GOOSE_HOME/build/obj/.
+    auto nonce = (unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count()
+                 ^ (unsigned long long)(uintptr_t)&jobs;
+
+    if (!missing.empty()) {
+        std::error_code ec;
+        filesystem::create_directories(filesystem::path(cachebase), ec);
+        if (opts.fast) {
+            // In-process TinyCC object emission: ~2-5ms per shard, zero subprocess spawns.
+            ProgressStep step(cat("compiling ", missing.size(), " shards (libtcc)"));
+            for (size_t m = 0; m < missing.size(); m++) {
+                auto &j = jobs[missing[m]];
+                filesystem::create_directories(filesystem::path(j.objpath).parent_path(), ec);
+                string csrc;
+                if (j.is_main) {
+                    auto inc = string("#include \"gs_shard_common.h\"\n");
+                    auto p = j.body.find(inc);
+                    if (p != string::npos)
+                        csrc = cat(j.body.substr(0, p), sp.common_h, "\n",
+                                   j.body.substr(p + inc.size()));
+                    else
+                        csrc = cat(sp.common_h, "\n", j.body);
+                } else {
+                    csrc = cat(sp.common_h, "\n", j.body);
+                }
+                auto tmp = cat(j.objpath, ".", nonce, ".", m, ".tmp.", objext);
+                string err;
+                if (!CompileJitObject(csrc, tcc_libpath, tmp, opts.debug, builddir, err)) {
+                    filesystem::remove(filesystem::path(tmp), ec);
+                    ProgressPrint(cat("compiling ", j.stem, " failed:\n", err));
+                    return 1;
+                }
+                RenamePath(tmp, j.objpath);
+            }
+        } else {
+            // Parallel compilation across CPU cores via the system C compiler.
+            ProgressStep step(cat("compiling ", missing.size(), " shards"));
+            atomic<size_t> next { 0 };
+            atomic<bool> failed { false };
+            unsigned nthreads = std::max(1u, std::thread::hardware_concurrency());
+            nthreads = (unsigned)std::min<size_t>(nthreads, missing.size());
+            vector<std::thread> pool;
+            pool.reserve(nthreads);
+            for (unsigned t = 0; t < nthreads; t++) {
+                pool.emplace_back([&, t] {
+                    try {
+                        for (;;) {
+                            auto k = next.fetch_add(1);
+                            if (k >= missing.size() || failed.load()) break;
+                            auto &j = jobs[missing[k]];
+                            std::error_code tec;
+                            filesystem::create_directories(filesystem::path(j.objpath).parent_path(), tec);
+                            auto cpath = cat(builddir, "/", j.stem, ".c");
+                            string csrc = j.is_main ? j.body : cat("#include \"gs_shard_common.h\"\n", j.body);
+                            if (!WriteFileMakingDirs(cpath, csrc)) { failed = true; break; }
+                            auto tmp = cat(j.objpath, ".", nonce, ".", t, ".tmp.", objext);
+                            auto log = cat(builddir, "/", j.stem, ".log");
+                            if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, {}, false)) {
+                                filesystem::remove(filesystem::path(tmp), tec);
+                                failed = true;
+                                break;
+                            }
+                            RenamePath(tmp, j.objpath);
+                        }
+                    } catch (...) {
+                        failed = true;
+                    }
+                });
+            }
+            for (auto &th : pool) th.join();
+            if (failed.load()) return 1;
+        }
+    }
+
+    vector<string> objects;
+    objects.reserve(jobs.size() + 2);
+    for (auto &j : jobs) objects.push_back(j.objpath);
+    objects.push_back(rtobj);
+    if (opts.fast && tc.style != "msvc") {
+        auto support = cat(tcc_libpath, "/libtcc1.a");
+        if (PathExists(support)) objects.push_back(support);
+    }
+
+    auto exe = ResolveExePath(rootfile, opts, output);
+    if (!opts.dryrun) {
+        std::error_code ec;
+        auto exedirpath = filesystem::path(exe).parent_path();
+        if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
+    }
+    if (!b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+    if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
+    return 0;
+}
+
+// What `goose build` does once the compiler has written the program's C to
+// `cfile` in `builddir`: finds the runtime object for the toolchain `tc`,
+// which built the native parts whose response files are `nativersps`
+// (native.h and builtin.h, found by the caller) in link order, a package's
+// before the packages it requires and the program's own C first of all, and
+// links the executable, or with --shared the shared library (lib<stem>.so,
+// lib<stem>.dylib or <stem>.dll), named by -o, the program's sidecar
+// (`output`) or the root file. The exit code.
+inline int BuildExecutable(const string &rootfile, const string &cfile, const string &builddir,
+                           const Toolchain &tc, const BuildOptions &opts, FILE *msgs,
+                           const vector<string> &nativersps, const string &output) {
+    Builder b { tc, opts, msgs };
+    vector<string> objects;
+    if (!opts.standalone) {
+        auto obj = RuntimeObject(b);
+        if (obj.empty()) return 1;
+        objects.push_back(obj);
+    }
+    auto exe = ResolveExePath(rootfile, opts, output);
     if (!opts.dryrun) {
         std::error_code ec;
         auto exedirpath = filesystem::path(exe).parent_path();

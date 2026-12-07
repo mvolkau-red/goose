@@ -138,6 +138,10 @@ struct Lexer {
           const char *_end = nullptr)
         : p(_source), filename(_filename), source(_source), end(_end), fileidx(_fileidx) {
         linestart = p;
+        // Skip a POSIX shebang (`#!/usr/bin/env -S goose run`) on line 1.
+        if (p[0] == '#' && p[1] == '!') {
+            while (*p && *p != '\n') p++;
+        }
         Next();
     }
 

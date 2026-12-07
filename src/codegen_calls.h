@@ -138,7 +138,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
 GOOSE_IMPL string CodeGen::ExternProto(FnSpec *sp) {
     auto dynamic = !sp->sf->dylib.empty();
     auto ret = sp->rets.empty() ? string("void") : CT(sp->rets[0]);
-    string s = dynamic ? "static " : "";
+    string s = dynamic ? (multitu ? "extern " : "static ") : "";
     s += ret;
     if (dynamic) Append(s, " (*", DlSlot(sp), ")(");
     else Append(s, " ", sp->sf->cname, "(");
@@ -155,9 +155,15 @@ GOOSE_IMPL string CodeGen::ExternProto(FnSpec *sp) {
     }
     if (sp->argtypes.empty()) s += "void", params = "void";
     s += ");\n";
-    if (dynamic)
-        Append(s, "static GS_DL_CALL ", ret, " ", DlCall(sp), "(", params, ") { ",
-               sp->rets.empty() ? "" : "return ", DlSlot(sp), "(", args, "); }\n");
+    if (dynamic) {
+        if (multitu)
+            Append(s, "#ifdef GS_MAIN_TU\n", ret, " (*", DlSlot(sp), ")(", params, ");\n#endif\n",
+                   "static GS_INLINE GS_DL_CALL ", ret, " ", DlCall(sp), "(", params, ") { ",
+                   sp->rets.empty() ? "" : "return ", DlSlot(sp), "(", args, "); }\n");
+        else
+            Append(s, "static GS_DL_CALL ", ret, " ", DlCall(sp), "(", params, ") { ",
+                   sp->rets.empty() ? "" : "return ", DlSlot(sp), "(", args, "); }\n");
+    }
     return s;
 }
 

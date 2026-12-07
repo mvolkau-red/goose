@@ -1094,7 +1094,7 @@ R"GSRT(/* par for (runtime_threads.h): runs fn(env, a, b) over the chunks [a, b)
    hi, and returns when every chunk is done. Where the pool has no thread
    (GOOSE_THREADS=1) or the backend no threads (TinyCC, wasm), one call over
    the whole range does it. */
-#if GS_NEED_THREADS && !defined(__TINYC__) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+#if GS_NEED_THREADS && (!defined(__TINYC__) || defined(GS_SEPARATE_RUNTIME)) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
 GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t lo, int64_t hi,
                        int64_t grain);
 GS_API int64_t gs_par_for_c(void (*fn)(void *, int64_t, int64_t, int64_t), void *env, int64_t lo,
@@ -1155,12 +1155,43 @@ GS_API int64_t gs_worker_id(void);
 GS_API int64_t gs_mail_fd(void);
 
 )GSRT"
+R"GSRT(/* Host-side TLS slot for backends without native ELF/COFF TLS sections
+   (TinyCC JIT and TinyCC object files linking the separate runtime). */
+typedef struct {
+    gs_stack *stks;
+    int64_t nstks;
+    void *gl;
+    int32_t rf;
+    int entry_state;
+} gs_prog_tls;
+
+)GSRT"
+R"GSRT(GS_API gs_prog_tls *gs_tls_state(void);
+
+)GSRT"
 R"GSRT(#ifndef GS_RUNTIME_OBJECT
 
 )GSRT"
 R"GSRT(/* The current thread program's stack block: every stack the compiler
    counted for it, reserved as the program starts (gs_stack_block).
    gs_sp-relative indices resolve through it. */
+#if defined(__TINYC__) && GS_NEED_THREADS && defined(GS_SEPARATE_RUNTIME)
+#define gs_stks        (gs_tls_state()->stks)
+#define gs_nstks       (gs_tls_state()->nstks)
+#define gs_gl          (gs_tls_state()->gl)
+#define gs_rf          (gs_tls_state()->rf)
+#define gs_entry_state (gs_tls_state()->entry_state)
+#elif defined(GS_MULTI_TU)
+#ifdef GS_MAIN_TU
+GS_TLS gs_stack *gs_stks;
+GS_TLS int64_t gs_nstks;
+GS_TLS void *gs_gl;
+#else
+extern GS_TLS gs_stack *gs_stks;
+extern GS_TLS int64_t gs_nstks;
+extern GS_TLS void *gs_gl;
+#endif
+#else
 static GS_TLS gs_stack *gs_stks;
 static GS_TLS int64_t gs_nstks;
 
@@ -1171,6 +1202,7 @@ R"GSRT(/* The current program instance's globals (goose_spec.md 11.1), a struct 
    at spawn like the arguments (11.2). No global is shared between program
    instances; the only C statics a program shares are read-only ones. */
 static GS_TLS void *gs_gl;
+#endif
 
 )GSRT"
 R"GSRT(/* The aligned allocators the chunks come from. Windows: the CRT's
@@ -3961,6 +3993,11 @@ R"GSRT(GS_API int64_t gs_fmt_quoted(uint8_t *dst, const uint8_t *s, int64_t n) {
 )GSRT"
 R"GSRT(/* stdout is unbuffered (gs_rt_start): each print is this one write. */
 GS_API void gs_out_bytes(const uint8_t *p, int64_t len) { fwrite(p, 1, (size_t)len, stdout); }
+
+)GSRT"
+R"GSRT(/* Host-side per-thread program state for TinyCC JIT / separate-runtime builds. */
+static GS_TLS gs_prog_tls gs_prog_tls_slot;
+GS_API gs_prog_tls *gs_tls_state(void) { return &gs_prog_tls_slot; }
 )GSRT"
     ) },
     { "runtime_threads.h", string_view(

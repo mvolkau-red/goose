@@ -715,6 +715,19 @@ static string AssembleC(CodeGen &cg, const string &filename, const vector<string
     return out;
 }
 
+static string AssembleShardedPreamble(CodeGen &cg, const vector<string> &cdefines, bool fast_tcc) {
+    string out = cat("#define GS_SEPARATE_RUNTIME 1\n#define GS_MULTI_TU 1\n"
+                     "#define GS_RUNTIME_VERSION ", RuntimeVersion(), "\n", cg.predefs);
+    for (auto &d : cdefines) {
+        auto eq = d.find('=');
+        Append(out, "#define ", eq == string::npos ? d : d.substr(0, eq), " ",
+               eq == string::npos ? string("1") : d.substr(eq + 1), "\n");
+    }
+    if (fast_tcc) Append(out, "#define GS_EMBEDDED_JIT 1\n", RuntimeSections({ "jit_c.h" }));
+    Append(out, RuntimeSections({ "runtime.h" }));
+    return out;
+}
+
 // At the end of this file, past the system headers it needs.
 int RunOnCompilerStack(const function<int()> &fn);
 
@@ -846,6 +859,11 @@ Options:
 )", COMPILEOPTIONS,
 R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
                         path (or GOOSE_CC; by default the first one found).
+  --fast                Compile per-file shards in-process with the embedded
+                        TinyCC backend (implies -O0 unless -O is given) and
+                        link with the system toolchain for rapid iteration.
+  --no-shards           Emit and compile a single C translation unit instead of
+                        parallel content-cached per-file shards.
   --standalone          Compile the runtime into the program rather than link
                         the runtime object built once per C compiler.
   --shared              Build a self-contained shared library (.dll, .dylib or
@@ -1476,6 +1494,7 @@ int Main(int argc, char **argv) {
     auto stacks = false;
     auto stats = false;
     auto forcejit = false, standalone = false, shared = false;
+    auto fastbuild = false, noshards = false;
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
     auto jsondiag = false;
@@ -1555,6 +1574,8 @@ int Main(int argc, char **argv) {
         else if (arg == "--jit") forcejit = true;
         else if (arg == "--standalone") standalone = true;
         else if (arg == "--shared") shared = true;
+        else if (arg == "--fast") fastbuild = true;
+        else if (arg == "--no-shards") noshards = true;
         else if (arg == "--multi-test") multitest = true;
         else if (arg == "--gen-runtime-header") {
             try {
@@ -1678,7 +1699,8 @@ int Main(int argc, char **argv) {
             return 1;
         }
         if (shared) standalone = true;
-        buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, outname };
+        if (fastbuild && optlevel < 0) optlevel = 0;
+        buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards, outname };
         outname.clear();
     }
     if (files.size() > 1 && !multitest) {
@@ -1729,6 +1751,8 @@ int Main(int argc, char **argv) {
     vector<string> includes;
     // What a JIT run compiles and starts, once the compile produced it.
     string program;
+    // Sharded C TUs when `goose build` compiles across multiple objects.
+    optional<ShardedProgram> sharded;
     // The program's Ast outlives the compile: a build and a JIT run read
     // its packages, for the native parts the program needs (native.h).
     unique_ptr<Ast> astp;
@@ -1907,8 +1931,11 @@ int Main(int argc, char **argv) {
         for (auto &rf : RuntimeFiles())
             if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
         auto stackcfg = StackConfigOf(cdefines);
+        bool useshards = verb == "build" && !nocgen && !buildopts.standalone && !buildopts.shared
+                         && !buildopts.noshards && !buildopts.dryrun && !debuginfo
+                         && (buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
         CodeGen cg(ast, runtime_ext_text, includes, norfcheck, library, shared,
-                   stackcfg.maxstacks, noelide, debuginfo);
+                   stackcfg.maxstacks, noelide, debuginfo, useshards);
         if (stacks) cg.StackReport(msgs, stackcfg);
         // The packages whose native parts the program needs, which a JIT
         // run takes functions from and a build links: its own, when it has
@@ -1933,7 +1960,11 @@ int Main(int argc, char **argv) {
             }
             return out;
         };
-        if (!outfile.empty() && !nocgen) {
+        if (useshards) {
+            auto pre = AssembleShardedPreamble(cg, cdefines, buildopts.fast);
+            auto ext = RuntimeSections({ "runtime_ext.h" });
+            sharded = cg.EmitSharded(filename, pre, ext);
+        } else if (!outfile.empty() && !nocgen) {
             auto out = assemble(!standalone);
             if (!WriteFileMakingDirs(outfile, out))
                 throw CompileError { cat("cannot write output file: ", outfile) };
@@ -1955,11 +1986,10 @@ int Main(int argc, char **argv) {
             if (stats) fprintf(msgs, "wrote %s (%d bytes)\n", headername.c_str(), (int)header.size());
         }
         if (jit && !nocgen) {
-            // TinyCC's in-memory runner rejects a thread-local section, and
-            // the runtime keeps each worker's data stacks in one.
-            if (cg.usesthreads)
-                throw CompileError { "JIT mode does not support threads yet (TinyCC cannot "
-                                     "place thread-local storage in an in-memory run); "
+            // Threads use gs_tls_state() in the host runtime (runtime.h); only
+            // long-distance `return ... from` still emits per-target GS_TLS slots.
+            if (cg.usesthreads && !cg.fromids.empty())
+                throw CompileError { "JIT mode does not support `return ... from` with threads yet; "
                                      "compile with -o and a C compiler instead" };
             program = assemble(true, true);
         }
@@ -2004,6 +2034,7 @@ int Main(int argc, char **argv) {
                 if (FileExists(inc)) inc = AbsolutePath(inc);
         }
         program.clear();
+        sharded.reset();
         astp.reset();
         nativepkgs.clear();
         found.clear();
@@ -2034,6 +2065,10 @@ int Main(int argc, char **argv) {
                     if (!BuildNativePart(*astp, pkg, filename, b, false, nb)) return 1;
                     rsps.push_back(nb.rsp);
                 }
+                if (sharded)
+                    return BuildShardedExecutable(filename, *sharded, builddir, tc, buildopts,
+                                                  msgs, rsps, astp->packages[0].output,
+                                                  JitLibPath(DirOf(exe)));
                 return BuildExecutable(filename, outfile, builddir, tc, buildopts, msgs, rsps,
                                        astp->packages[0].output);
             }

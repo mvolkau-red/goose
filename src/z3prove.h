@@ -1506,6 +1506,31 @@ struct ContractProver {
         st.pc.push_back(in);
     }
 
+    // In-process + on-disk SMT verification-condition cache keyed by
+    // (Z3 version, rlimit, want_model, canonical solver assertions).
+    unordered_map<string, pair<int, string>> vc_cache;
+
+    static string Z3CacheDir() {
+        if (auto no = getenv("GOOSE_NO_Z3_CACHE"); no && *no && string_view(no) != "0") return "";
+        if (auto h = getenv("GOOSE_HOME"); h && *h) return cat(h, "/build/z3cache");
+        if (auto h = getenv("HOME"); h && *h) return cat(h, "/.goose/build/z3cache");
+        if (auto h = getenv("USERPROFILE"); h && *h) return cat(h, "/.goose/build/z3cache");
+        return "";
+    }
+
+    static string VcKey(string_view z3ver, unsigned rl, bool want_model, string_view smt) {
+        auto mix = [](uint64_t h, string_view s) {
+            for (auto ch : s) h = (h ^ (uint8_t)ch) * 1099511628211ull;
+            return (h ^ 0xFFull) * 1099511628211ull;
+        };
+        auto meta = cat(z3ver, "|", rl, "|", want_model ? "M" : "N");
+        uint64_t h1 = mix(mix(14695981039346656037ull, meta), smt);
+        uint64_t h2 = mix(mix(1099511628211ull ^ 0x9e3779b97f4a7c15ull, smt), meta);
+        char buf[33];
+        snprintf(buf, sizeof buf, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+        return buf;
+    }
+
     // Does the path condition imply cond? 0 proved, 1 not (model: one the abstraction
     // allows), 2 unknown (rlimit).
     int Query(Z3_ast cond, string *model) {
@@ -1517,16 +1542,57 @@ struct ContractProver {
         Z3_solver_set_params(c, s, p);
         for (auto a : st.pc) Z3_solver_assert(c, s, a);
         Z3_solver_assert(c, s, Z3_mk_not(c, cond));
+
+        auto smt = Z3_solver_to_string(c, s);
+        auto key = VcKey(Z3_get_full_version(), rlimit, model != nullptr, smt ? smt : "");
+        if (auto it = vc_cache.find(key); it != vc_cache.end()) {
+            if (model) *model = it->second.second;
+            Z3_params_dec_ref(c, p);
+            Z3_solver_dec_ref(c, s);
+            return it->second.first;
+        }
+        auto dir = Z3CacheDir();
+        string diskpath = dir.empty() ? string() : cat(dir, "/", key.substr(0, 2), "/", key);
+        if (!diskpath.empty()) {
+            string saved;
+            if (LoadFile(diskpath, saved) && !saved.empty() && saved[0] >= '0' && saved[0] <= '2') {
+                int code = saved[0] - '0';
+                string m = saved.size() > 1 ? saved.substr(1) : string();
+                vc_cache.emplace(key, make_pair(code, m));
+                if (model) *model = std::move(m);
+                Z3_params_dec_ref(c, p);
+                Z3_solver_dec_ref(c, s);
+                return code;
+            }
+        }
+
         auto r = Z3_solver_check(c, s);
+        int code = r == Z3_L_FALSE ? 0 : r == Z3_L_TRUE ? 1 : 2;
+        string m;
         if (r == Z3_L_TRUE && model) {
-            auto m = Z3_solver_get_model(c, s);
-            Z3_model_inc_ref(c, m);
-            *model = Z3_model_to_string(c, m);
-            Z3_model_dec_ref(c, m);
+            auto zm = Z3_solver_get_model(c, s);
+            Z3_model_inc_ref(c, zm);
+            m = Z3_model_to_string(c, zm);
+            Z3_model_dec_ref(c, zm);
+            *model = m;
+        }
+        vc_cache.emplace(key, make_pair(code, m));
+        if (!diskpath.empty()) {
+            string payload;
+            payload.push_back((char)('0' + code));
+            if (code == 1 && !m.empty()) payload += m;
+            std::error_code ec;
+            filesystem::create_directories(filesystem::path(diskpath).parent_path(), ec);
+            if (!ec) {
+                if (auto f = fopen(diskpath.c_str(), "wb")) {
+                    fwrite(payload.data(), 1, payload.size(), f);
+                    fclose(f);
+                }
+            }
         }
         Z3_params_dec_ref(c, p);
         Z3_solver_dec_ref(c, s);
-        return r == Z3_L_FALSE ? 0 : r == Z3_L_TRUE ? 1 : 2;
+        return code;
     }
 
     // Record a check's outcome: proved drops it (its condition becomes true).

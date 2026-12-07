@@ -1331,7 +1331,7 @@ GOOSE_IMPL string CodeGen::EnsureThreadThunk(FnSpec *sp) {
     if (it != thunks.end()) return it->second;
     auto name = Unique(cat("gs_tmain_", Sanitize(sp->sf->ns, sp->sf->name)));
     thunks[sp] = name;
-    Append(protos, "static void ", name, "(uint8_t *p);\n");
+    Append(protos, FnLink(), "void ", name, "(uint8_t *p);\n");
     return name;
 }
 
@@ -1344,7 +1344,7 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
     auto name = thunks[sp];
     auto &ki = sinfo[sp];
     string b;
-    Append(b, "static void ", name, "(uint8_t *p) {\n    gs_stack_block(", stacks, ");\n",
+    Append(b, FnLink(), "void ", name, "(uint8_t *p) {\n    gs_stack_block(", stacks, ");\n",
            "    gs_entry_state = 2;\n");
     vector<string> args;
     int regions = 0;    // The dedicated stacks the thunk reserves (thunkregions).

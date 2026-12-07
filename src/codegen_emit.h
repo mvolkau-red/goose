@@ -438,7 +438,7 @@ GOOSE_IMPL string CodeGen::EnsureEr(FnSpec *sp) {
     auto name = Unique(cat(sinfo[sp].cname, "_er"));
     ernames[sp] = name;
     auto ret = SigRet(sp), params = SigParams(sp, false, true);
-    Append(protos, "static ", FnAttrs(sp), ret, " ", name, "(", params, ");\n");
+    Append(protos, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ");\n");
     erqueue.push_back(sp);
     return name;
 }
@@ -637,7 +637,7 @@ GOOSE_IMPL void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const 
                " static ", ret, " ", versions[lv], "(", params, ") {\n", fnbody,
                "}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE GS_MUL_ADD_BASE\n#endif\n");
     }
-    Append(code, "static ", ret, " ", name, "(", params, ") {\n",
+    Append(code, FnLink(), ret, " ", name, "(", params, ") {\n",
            "#if GS_SIMD >= 1\n    switch (gs_simd_level()) {\n");
     for (int lv = SIMD_LEVELS; lv >= 1; lv--) {
         if (lv > 1) Append(code, "#if GS_SIMD >= ", lv, "\n");
@@ -759,6 +759,7 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     fnbody += bodyout;
     auto name = er ? ernames[sp] : curinfo->cname;
     // The thunks of the par fors in it go before it, between functions.
+    auto thunk_begin = code.size();
     if (!parthunks.empty()) {
         Append(code, parthunks);
         parthunks.clear();
@@ -769,10 +770,10 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     // takes its own along.
     auto ret = SigRet(sp);
     if (linedirs) MapFunction(sp, name);
-    SpecText st { sp, er, code.size(), 0, { name } };
+    SpecText st { sp, er, thunk_begin, code.size(), 0, { name } };
     LineDir(code, sp->sf->line);
     if (sp->sf->issimd) EmitSimdVersions(sp, name, params, fnbody, st.names);
-    else Append(code, "static ", FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
+    else Append(code, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
                 "}\n\n");
     if (linedirs) Append(code, LINE_RESET, "\n");
     st.end = code.size();
@@ -1056,7 +1057,7 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
     // 2 while Goose code runs on the thread. Only 1 does: the export enters
     // at gs_sp 0, over stacks whose tops running Goose code may hold in
     // locals, and on a worker's block it may not even have its stacks.
-    Append(data, "static GS_TLS int gs_entry_state;\n");
+    Append(data, "#ifndef gs_entry_state\nstatic GS_TLS int gs_entry_state;\n#endif\n");
     // Every function is emitted by now, so the counts are final: the main
     // program's stacks, and the most regions it and any one worker hold.
     // The worker thunks follow, each opening its program's block.

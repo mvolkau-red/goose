@@ -1769,8 +1769,9 @@ GOOSE_IMPL string CodeGen::GenStrBytes(StrLit *s) {
         Append(pdata, "static const uint8_t ", name, "[", enc.size(), "] = ", CStr(enc),
                ";\n");
     } else {
-        Append(pdata, "static const struct { ", IntCT(ls), " len; uint8_t s[",
-               s->val.size() ? s->val.size() : 1, "]; } ", name, " = { ",
+        Append(pdata, "typedef struct { ", IntCT(ls), " len; uint8_t s[",
+               s->val.size() ? s->val.size() : 1, "]; } ", name, "_t;\n",
+               "static const ", name, "_t ", name, " = { ",
                s->val.size(), ", ", CStr(s->val), " };\n");
     }
     auto expr = cat("((uint8_t *)&", name, ")");
