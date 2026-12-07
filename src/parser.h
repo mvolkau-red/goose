@@ -1060,12 +1060,37 @@ struct Parser {
         fileidx = savedfile;
     }
 
-    // `#insert #run f(args);` or `#tag"""..."""` at file scope.
+    // `#insert #run f(args);`, `#check #run f(args);`, or `#tag"""..."""` at file scope.
     void ParseRunDirective(Line line) {
         lex.Next();
         if (lex.tok == T_IMPORT) return ParseImport(line, true);
         if (AtWord("import_file")) return ParseImportFile();
         if (AtWord("import_dir")) return ParseImportDir();
+        if (AtWord("check")) {
+            lex.Next();
+            Ast::ComptimeRequest rq;
+            if (lex.tok == T_TAGSTR) {
+                rq = MakeTaggedRequest(line, lex.stag, lex.sval);
+                lex.Next();
+                IsNext(T_SEMI);
+            } else {
+                Expect(T_HASH, "directive");
+                if (!AtWord("run")) Error("expected #run after #check");
+                lex.Next();
+                rq = ParseRunToSemi(line);
+            }
+            for (auto &imp : imports) {
+                Append(rq.imports, "import ", imp.relative ? "." : "");
+                for (auto c : imp.path) rq.imports += c == '/' ? '.' : c;
+                if (!imp.source.empty()) Append(rq.imports, " from \"", imp.source, "\"");
+                rq.imports += ";\n";
+            }
+            rq.files = inputs;
+            rq.dirs = dirinputs;
+            rq.origin = ast.sources[OriginFile()].first;
+            ast.check_requests.push_back(std::move(rq));
+            return;
+        }
         Ast::ComptimeRequest rq;
         if (lex.tok == T_TAGSTR) {
             rq = MakeTaggedRequest(line, lex.stag, lex.sval);

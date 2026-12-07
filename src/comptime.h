@@ -27,7 +27,8 @@ struct ComptimeEnv {
 };
 
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
-                 DT_PARAM, DT_RET, DT_CLAUSE, DT_NOTE, DT_COUNT };
+                 DT_PARAM, DT_RET, DT_CLAUSE, DT_NOTE,
+                 DT_CALL_EDGE, DT_EFFECT, DT_FN_LOC, DT_BODY_NODE, DT_COUNT };
 
 struct ComptimeDecl {
     string text, tab[DT_COUNT];
@@ -54,6 +55,7 @@ struct ComptimeRun {
     double limit = 0;
     clock_t start = 0;
     const Ast *outer = nullptr;
+    const Purity *purity = nullptr;
     static inline ComptimeRun *current = nullptr;
 };
 
@@ -63,7 +65,9 @@ struct ComptimeRun {
 // (DeclStr, DeclField, ...), each table the element region of its array, little-endian:
 // strings are (offset, length) pairs into table 0, the pool, and every field is 8 bytes. A
 // program reads them as a whole: the hash of the text is part of its cache entry.
-inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out) {
+// When `purity` is non-null (Stage 2 `#check #run`, post-TypeCheck & post-Purity), also populates
+// the Stage 1 flat SoA tables: DT_CALL_EDGE, DT_EFFECT, DT_FN_LOC, and DT_BODY_NODE.
+inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *purity = nullptr) {
     auto &s = out.text;
     auto row = [&](std::initializer_list<string_view> cols) {
         auto first = true;
@@ -95,9 +99,13 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out) {
             }
     };
     int64_t nfns = 0;
+    unordered_map<const SFunction *, int64_t> fn_index;
+    vector<const SFunction *> fn_list;
     for (auto d : ast.topdecls) {
         if (auto fd = Is<FnDecl>(d)) {
             auto sf = fd->sf;
+            fn_index[sf] = nfns;
+            fn_list.push_back(sf);
             string params, rets, flags;
             int64_t bits = 0;
             for (auto &p : sf->params) {
@@ -155,10 +163,97 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out) {
                 auto name = vd->ns.empty() ? string(n) : cat(vd->ns, "::", n), ty = type(vd->type);
                 row({ "global", kind, name, ty });
                 out.I(DT_GLOBAL, vd->isconst ? 2 : vd->isvar ? 1 : 0); out.S(DT_GLOBAL, name); out.S(DT_GLOBAL, ty);
-                if (!vd->notes.empty()) emitnotes(name, vd->notes);
-            }
+            if (!vd->notes.empty()) emitnotes(name, vd->notes);
         }
     }
+    if (!purity) return;
+    // Stage 1 lazy post-Purity flat SoA reflection tables.
+    auto file_of = [&](const Line &ln) -> string_view {
+        if (ln.fileidx >= 0 && ln.fileidx < (int)ast.sources.size())
+            return ast.sources[ln.fileidx].first;
+        return "<unknown>";
+    };
+    for (int64_t fi = 0; fi < (int64_t)fn_list.size(); fi++) {
+        auto sf = fn_list[fi];
+        auto ffile = file_of(sf->line);
+        int64_t loc_flags = (sf->trusted ? 1 : 0) |
+                            (ast.StdlibFile(sf->line.fileidx) ? 2 : 0) |
+                            (sf->isexport ? 4 : 0) |
+                            (sf->isextern ? 8 : 0);
+        out.I(DT_FN_LOC, fi); out.S(DT_FN_LOC, ffile);
+        out.I(DT_FN_LOC, sf->line.line); out.I(DT_FN_LOC, loc_flags);
+
+        // Effects: 0=pure, 1=impure, 2=extern, 3=trusted, 4=thread
+        if (sf->isextern) {
+            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 2); out.S(DT_EFFECT, sf->cname);
+            out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
+        } else if (sf->trusted) {
+            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 3); out.S(DT_EFFECT, "trusted");
+            out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
+        } else if (sf->isthread) {
+            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 4); out.S(DT_EFFECT, "thread_fn");
+            out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
+        } else if (!sf->specs.empty()) {
+            auto sp = sf->specs[0];
+            if (purity->IsPure(sp)) {
+                out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 0); out.S(DT_EFFECT, "pure");
+                out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
+            } else {
+                auto it = purity->impure.find(sp);
+                string_view why = it != purity->impure.end() ? string_view(it->second.what) : "impure";
+                Line at = it != purity->impure.end() && it->second.at.line > 0 ? it->second.at : sf->line;
+                out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 1); out.S(DT_EFFECT, why);
+                out.S(DT_EFFECT, file_of(at)); out.I(DT_EFFECT, at.line);
+            }
+        }
+
+        // Call edges + body nodes across specialized body (or parsed body if unspecialized).
+        Node *root = (!sf->specs.empty() && sf->specs[0]->body) ? sf->specs[0]->body : sf->body;
+        if (!root) continue;
+        set<const Node *> stmt_calls;
+        function<void(Node *)> walk = [&](Node *n) {
+            if (!n) return;
+            if (auto b = Is<Block>(n)) {
+                for (auto st : b->stmts) {
+                    if (auto c = Is<Call>(st)) stmt_calls.insert(c);
+                }
+            }
+            if (auto c = Is<Call>(n)) {
+                int64_t callee_idx = -1;
+                string_view target = "";
+                bool has_ret = false;
+                if (c->spec && c->spec->sf) {
+                    auto it = fn_index.find(c->spec->sf);
+                    if (it != fn_index.end()) callee_idx = it->second;
+                    target = c->spec->sf->qname;
+                    has_ret = !c->spec->sf->rets.empty();
+                } else if (auto id = Is<Ident>(c->callee)) {
+                    target = id->name;
+                }
+                int64_t discarded = (stmt_calls.count(c) && has_ret) ? 1 : 0;
+                out.I(DT_CALL_EDGE, fi); out.I(DT_CALL_EDGE, callee_idx);
+                out.S(DT_CALL_EDGE, file_of(c->line)); out.I(DT_CALL_EDGE, c->line.line);
+                out.I(DT_CALL_EDGE, discarded);
+                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 1);
+                out.S(DT_BODY_NODE, target); out.I(DT_BODY_NODE, c->line.line);
+            } else if (Is<While>(n) || Is<ForLoop>(n)) {
+                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 2);
+                out.S(DT_BODY_NODE, "loop"); out.I(DT_BODY_NODE, n->line.line);
+            } else if (Is<Return>(n)) {
+                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 3);
+                out.S(DT_BODY_NODE, "return"); out.I(DT_BODY_NODE, n->line.line);
+            } else if (Is<IfExpr>(n)) {
+                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 4);
+                out.S(DT_BODY_NODE, "if"); out.I(DT_BODY_NODE, n->line.line);
+            } else if (Is<MatchExpr>(n)) {
+                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 5);
+                out.S(DT_BODY_NODE, "match"); out.I(DT_BODY_NODE, n->line.line);
+            }
+            RunChildren(n, walk);
+        };
+        walk(root);
+    }
+}
 }
 
 inline string ComptimeDecls(const Ast &ast) {
@@ -352,14 +447,14 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         };
         hooks.decls = [](int64_t *n) -> const char * {
             auto &r = *ComptimeRun::current;
-            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables); r.decls = r.tables.text; }
+            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
             r.usedecls = true;
             *n = (int64_t)r.decls.size();
             return r.decls.data();
         };
         hooks.table = [](int64_t which, int64_t *n) -> const char * {
             auto &r = *ComptimeRun::current;
-            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables); r.decls = r.tables.text; }
+            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
             r.usedecls = true;
             if (which < 0 || which >= DT_COUNT) return nullptr;
             *n = (int64_t)r.tables.tab[which].size();
@@ -867,4 +962,208 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
         WriteFileAtomic(entry, "ok\n");
     }
     return (int)expects.size();
+}
+
+// Stage 2 `#check #run`: runs post-TypeCheck & post-Purity with read-only Stage 1 flat SoA
+// reflection tables (`DT_CALL_EDGE`, `DT_EFFECT`, `DT_FN_LOC`, `DT_BODY_NODE`). Emitted lines:
+//   ERROR\t<file>\t<line>\t<msg>
+//   WARN\t<file>\t<line>\t<msg>
+//   NOTE\t<file>\t<line>\t<msg>
+//   REQUIRES\t<fn_qname>\t<expr>
+//   ENSURES\t<fn_qname>\t<expr>
+// Returns true if any synthetic contract clause was injected (requiring one bounded re-check).
+inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env) {
+    bool need_recheck = false;
+    auto absolute = [](const string &p) {
+        std::error_code ec;
+        return filesystem::absolute(filesystem::path(p), ec).lexically_normal().generic_string();
+    };
+    auto find_file_idx = [&](const string &f) -> int {
+        for (size_t i = 0; i < ast.sources.size(); i++)
+            if (ast.sources[i].first == f) return (int)i;
+        return -1;
+    };
+    for (auto &rq : ast.check_requests) {
+        auto dir = DirOf(rq.origin);
+        auto vpath = cat(dir, PathStem(rq.file), "#check", rq.nth, ".goose");
+        string declared;
+        set<string> declaredpaths;
+        vector<string> alloweddirs;
+        for (auto &dpath : rq.dirs) {
+            auto resolved = absolute(EmbeddedShaderPath(vpath, dpath));
+            if (!resolved.empty() && resolved.back() != '/') resolved += '/';
+            alloweddirs.push_back(std::move(resolved));
+        }
+        for (auto &[fname, fpath] : rq.files) {
+            auto resolved = EmbeddedShaderPath(vpath, fpath);
+            declaredpaths.insert(absolute(resolved));
+            string lit;
+            for (auto c : fpath) { if (c == '"' || c == '\\') lit += '\\'; lit += c; }
+            Append(declared, "let ", fname, " = embed_file(\"", lit, "\");\n");
+        }
+        auto vtext = cat(rq.imports, "\n", declared, "fn main() {\n    ", rq.call, ";\n}\n");
+        Ast sub;
+        sub.cttick = true;
+        sub.ctsteps = env.steps;
+        sub.sink = ast.sink;
+        ParseProgram(sub, vpath, env.stdlibdirs, DirOf(env.exe),
+                     [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
+        if (sub.errors.empty()) ResolveTypeNames(sub);
+        if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+        if (!sub.errors.empty()) {
+            Diagnostic d;
+            d.where = LocOf(rq.line);
+            d.message = d.text = cat("error: #check #run program failed to compile: ", rq.call);
+            ast.Report(d);
+            continue;
+        }
+        RunOptimizer(sub, 0);
+        string_view runtime_ext_text;
+        for (auto &rf : RuntimeFiles())
+            if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
+        auto stackcfg = StackConfigOf({});
+        CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
+        auto program = AssembleC(cg, vpath, {}, true, true);
+        auto jit = CompileJit(program, JitLibPath(DirOf(env.exe)), {}, false);
+        ComptimeRun run;
+        run.outer = &ast;
+        run.purity = &purity;
+        run.limit = env.limit;
+        run.declared = declaredpaths;
+        run.allowed_dirs = alloweddirs;
+        run.strict = env.strict;
+        run.start = clock();
+        ComptimeRun::current = &run;
+        GooseJitHooks hooks = {};
+        hooks.emit = [](const uint8_t *s, int64_t n) { ComptimeRun::current->out.append((const char *)s, (size_t)n); };
+        hooks.readfile = [](const uint8_t *s, int64_t n) {
+            std::error_code ec;
+            auto path = filesystem::absolute(filesystem::path(string((const char *)s, (size_t)n)), ec)
+                            .lexically_normal().generic_string();
+            auto &r = *ComptimeRun::current;
+            r.reads.push_back(path);
+            if (!r.strict || r.declared.count(path)) return 1;
+            for (auto &d : r.allowed_dirs)
+                if (path.size() >= d.size() && path.compare(0, d.size(), d) == 0) return 1;
+            r.refused.push_back(path);
+            return 0;
+        };
+        hooks.decls = [](int64_t *n) -> const char * {
+            auto &r = *ComptimeRun::current;
+            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
+            r.usedecls = true;
+            *n = (int64_t)r.decls.size();
+            return r.decls.data();
+        };
+        hooks.table = [](int64_t which, int64_t *n) -> const char * {
+            auto &r = *ComptimeRun::current;
+            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
+            r.usedecls = true;
+            if (which < 0 || which >= DT_COUNT) return nullptr;
+            *n = (int64_t)r.tables.tab[which].size();
+            return r.tables.tab[which].data();
+        };
+        hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
+            auto &r = *ComptimeRun::current;
+            r.failedat = true;
+            r.failmsg.assign((const char *)msg, (size_t)n);
+            r.failfile.assign((const char *)file, (size_t)fn);
+            r.failline = line;
+        };
+        hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
+            auto &f = ComptimeRun::current->failure;
+            f.assign((const char *)msg, (size_t)n);
+            if (file) Append(f, " (", file, ":", line, ")");
+        };
+        if (env.steps > 0) hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
+        else if (env.limit > 0) hooks.expired = []() {
+            auto &r = *ComptimeRun::current;
+            r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
+            return (int)r.expired;
+        };
+        goose_jit_hooks(&hooks);
+        int code = 0;
+        try { code = RunJit(jit, vpath, {}); } catch (...) {
+            goose_jit_hooks(nullptr); ComptimeRun::current = nullptr; throw;
+        }
+        goose_jit_hooks(nullptr);
+        ComptimeRun::current = nullptr;
+        if (run.failedat) {
+            Diagnostic d;
+            d.message = run.failmsg;
+            d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
+            ast.Report(d);
+            continue;
+        }
+        if (run.expired || code != 0) {
+            Diagnostic d;
+            d.where = LocOf(rq.line);
+            d.message = d.text = run.failure.empty()
+                ? cat("error: #check #run aborted with exit code ", code)
+                : cat("error: #check #run failed: ", run.failure);
+            ast.Report(d);
+            continue;
+        }
+        // Process emitted check directives line by line.
+        for (size_t pos = 0; pos < run.out.size(); ) {
+            auto nl = run.out.find('\n', pos);
+            if (nl == string::npos) nl = run.out.size();
+            auto line = run.out.substr(pos, nl - pos);
+            pos = nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            auto t1 = line.find('\t');
+            if (t1 == string::npos) continue;
+            auto cmd = line.substr(0, t1);
+            if (cmd == "ERROR" || cmd == "WARN" || cmd == "NOTE") {
+                auto t2 = line.find('\t', t1 + 1);
+                auto t3 = t2 == string::npos ? string::npos : line.find('\t', t2 + 1);
+                if (t2 == string::npos || t3 == string::npos) continue;
+                auto f = line.substr(t1 + 1, t2 - t1 - 1);
+                int ln = (int)strtol(line.substr(t2 + 1, t3 - t2 - 1).c_str(), nullptr, 10);
+                auto msg = line.substr(t3 + 1);
+                int fidx = find_file_idx(f);
+                if (cmd == "ERROR") {
+                    Diagnostic d;
+                    if (fidx >= 0) {
+                        d.where = { fidx, ln, 1, ln, 1 };
+                        d.message = msg;
+                        d.text = RenderDiagnostic(d, ast.sources[fidx].first, *ast.sources[fidx].second);
+                    } else {
+                        d.message = msg;
+                        d.text = cat(f, ":", ln, ": error: ", msg);
+                    }
+                    ast.Report(d);
+                } else if (cmd == "WARN") {
+                    ast.Warn(fidx >= 0 ? LocOf(Line { fidx, ln, 1 }) : LocOf(rq.line), msg);
+                } else {
+                    fprintf(stderr, "%s:%d: note: %s\n", f.c_str(), ln, msg.c_str());
+                }
+            } else if (cmd == "REQUIRES" || cmd == "ENSURES") {
+                auto t2 = line.find('\t', t1 + 1);
+                if (t2 == string::npos) continue;
+                auto fname = line.substr(t1 + 1, t2 - t1 - 1);
+                auto expr = line.substr(t2 + 1);
+                SFunction *target = nullptr;
+                for (auto sf : ast.functions)
+                    if (sf->qname == fname) { target = sf; break; }
+                if (!target) {
+                    Diagnostic d;
+                    d.where = LocOf(rq.line);
+                    d.message = d.text = cat("error: #check #run: unknown function for ", cmd, ": ", fname);
+                    ast.Report(d);
+                    continue;
+                }
+                if (InjectContractClause(ast, target, cmd == "ENSURES", expr)) {
+                    need_recheck = true;
+                } else {
+                    Diagnostic d;
+                    d.where = LocOf(rq.line);
+                    d.message = d.text = cat("error: #check #run: failed to parse ", cmd, " clause for ", fname, ": ", expr);
+                    ast.Report(d);
+                }
+            }
+        }
+    }
+    return need_recheck;
 }

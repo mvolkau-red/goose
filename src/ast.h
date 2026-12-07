@@ -2749,6 +2749,7 @@ struct Ast {
     };
     // `name` is how the text's file is called in diagnostics; the hook may change it.
     function<string(ComptimeRequest &, string &name)> comptime;
+    vector<ComptimeRequest> check_requests;  // Stage 2 `#check #run` directives (run post-Purity).
     // A `#run` value's bytes, in `shaders` under "bake", a newline and its number (B_BAKED), and the
     // type of the value the program of a `#run` gave (B_CT_BAKE), which the driver reads.
     int nbakes = 0;

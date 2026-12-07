@@ -90,3 +90,58 @@ fn decl_params() -> DeclParam[>..] { return decl_rows<DeclParam>(8); }
 fn decl_rets() -> DeclRet[>..] { return decl_rows<DeclRet>(9); }
 fn decl_clauses() -> DeclClause[>..] { return decl_rows<DeclClause>(10); }
 fn decl_notes() -> DeclNote[>..] { return decl_rows<DeclNote>(11); }
+
+// Stage 1 lazy post-Purity flat SoA reflection tables (available in `#check #run`).
+struct CallEdgeRow { caller: i64, callee: i64, file: DeclStr, line: i64, discarded: i64 }
+struct EffectRow { fn_: i64, kind: i64, detail: DeclStr, file: DeclStr, line: i64 }
+struct FnLocRow { fn_: i64, file: DeclStr, line: i64, flags: i64 }
+struct BodyNodeRow { fn_: i64, kind: i64, target: DeclStr, line: i64 }
+
+const EFFECT_PURE = 0;
+const EFFECT_IMPURE = 1;
+const EFFECT_EXTERN = 2;
+const EFFECT_TRUSTED = 3;
+const EFFECT_THREAD = 4;
+
+const FN_LOC_TRUSTED = 1;
+const FN_LOC_STDLIB = 2;
+const FN_LOC_EXPORT = 4;
+const FN_LOC_EXTERN = 8;
+
+const BODY_CALL = 1;
+const BODY_LOOP = 2;
+const BODY_RETURN = 3;
+const BODY_IF = 4;
+const BODY_MATCH = 5;
+
+fn decl_call_edges() -> CallEdgeRow[>..] { return decl_rows<CallEdgeRow>(12); }
+fn decl_effects() -> EffectRow[>..] { return decl_rows<EffectRow>(13); }
+fn decl_fn_locs() -> FnLocRow[>..] { return decl_rows<FnLocRow>(14); }
+fn decl_body_nodes() -> BodyNodeRow[>..] { return decl_rows<BodyNodeRow>(15); }
+
+// Stage 2 `#check #run` structured diagnostic & contract injection emitters.
+fn check_error(file: const u8[:], line: i64, msg: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "ERROR\t", file, "\t", line, "\t", msg, "\n");
+    emit(b);
+}
+fn check_warn(file: const u8[:], line: i64, msg: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "WARN\t", file, "\t", line, "\t", msg, "\n");
+    emit(b);
+}
+fn check_note(file: const u8[:], line: i64, msg: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "NOTE\t", file, "\t", line, "\t", msg, "\n");
+    emit(b);
+}
+fn ct_add_requires(fn_qname: const u8[:], expr: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "REQUIRES\t", fn_qname, "\t", expr, "\n");
+    emit(b);
+}
+fn ct_add_ensures(fn_qname: const u8[:], expr: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "ENSURES\t", fn_qname, "\t", expr, "\n");
+    emit(b);
+}

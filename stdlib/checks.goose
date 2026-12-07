@@ -1,0 +1,138 @@
+// Built-in Stage 2 `#check #run` whole-program checks built purely on Stage 1
+// flat SoA reflection tables (`stdlib/comptime.goose`).
+//
+// Usage:
+//   #import checks;
+//   #check #run checks::must_use();
+//   #check #run checks::forbid_effects("domain/", EFFECT_IMPURE);
+//   #check #run checks::api_diff(baseline_snapshot);
+
+import std;
+import comptime;
+
+namespace checks;
+
+pure fn str_contains(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len == 0 { return true; }
+    if hay.len < needle.len { return false; }
+    var i: i64 = 0;
+    while i + needle.len <= hay.len {
+        if hay[i..i + needle.len] == needle { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// 1. `@must_use`: reports an error whenever a non-void call to a `@must_use`
+//    function discards its return value.
+fn must_use() {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+
+    var is_mu: bool[>..] = [];
+    is_mu.resize(fns.len, false);
+    for n in notes {
+        if decl_str(pool, n.name) == "must_use" {
+            let owner = decl_str(pool, n.owner);
+            for i in 0..fns.len {
+                if decl_str(pool, fns[i].name) == owner { is_mu[i] = true; }
+            }
+        }
+    }
+
+    for e in edges {
+        if e.discarded != 0 && e.callee >= 0 && e.callee < is_mu.len && is_mu[e.callee] {
+            var msg: u8[>..] = [];
+            format(msg, "@must_use return value of `", decl_str(pool, fns[e.callee].name), "` is discarded");
+            check_error(decl_str(pool, e.file), e.line, msg);
+        }
+    }
+}
+
+// 2. Module effect `forbids`: rejects any function whose source path contains
+//    `file_substr` if it exhibits `forbidden_kind` (`EFFECT_IMPURE`,
+//    `EFFECT_EXTERN`, `EFFECT_TRUSTED`, `EFFECT_THREAD`).
+fn forbid_effects(file_substr: const u8[:], forbidden_kind: i64) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let effs = decl_effects();
+
+    for ef in effs {
+        if ef.kind != forbidden_kind { continue; }
+        if ef.fn_ < 0 || ef.fn_ >= locs.len { continue; }
+        let fn_file = decl_str(pool, locs[ef.fn_].file);
+        if (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if !str_contains(fn_file, file_substr) { continue; }
+        var msg: u8[>..] = [];
+        format(msg, "forbidden effect (", decl_str(pool, ef.detail), ") in `",
+               decl_str(pool, fns[ef.fn_].name), "` under module filter `", file_substr, "`");
+        check_error(decl_str(pool, ef.file), ef.line, msg);
+    }
+}
+
+// 3. Public API diff: formats a deterministic non-stdlib API signature snapshot
+//    and reports any baseline signature line that was removed or changed.
+fn format_api_snapshot(out: u8[>..]&) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let params = decl_params();
+    let rets = decl_rets();
+
+    for i in 0..fns.len {
+        if i >= locs.len { continue; }
+        if (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let nm = decl_str(pool, fns[i].name);
+        if nm == "main" || (nm.len >= 4 && nm[..4] == "__gs") { continue; }
+        format(out, "fn ", nm, "(");
+        var first = true;
+        for p in params {
+            if p.fn_ == i {
+                if !first { out.append(", "); }
+                first = false;
+                out.append(decl_str(pool, p.ty));
+            }
+        }
+        out.append(")");
+        var rfirst = true;
+        for r in rets {
+            if r.fn_ == i {
+                if rfirst { out.append(" -> "); rfirst = false; } else { out.append(", "); }
+                out.append(decl_str(pool, r.ty));
+            }
+        }
+        out.push('\n');
+    }
+}
+
+fn api_diff(baseline: const u8[:]) {
+    var current: u8[>..] = [];
+    format_api_snapshot(current);
+    var pos: i64 = 0;
+    while pos < baseline.len {
+        var eol = pos;
+        while eol < baseline.len && baseline[eol] != '\n' { eol += 1; }
+        var end = eol;
+        if end > pos && baseline[end - 1] == '\r' { end -= 1; }
+        if end > pos {
+            let line = baseline[pos..end];
+            var found = false;
+            var cpos: i64 = 0;
+            while cpos < current.len {
+                var ceol = cpos;
+                while ceol < current.len && current[ceol] != '\n' { ceol += 1; }
+                if current[cpos..ceol] == line { found = true; break; }
+                cpos = if ceol < current.len { ceol + 1 } else { ceol };
+            }
+            if !found {
+                var msg: u8[>..] = [];
+                format(msg, "breaking API change: missing or modified signature `", line, "`");
+                check_error("<api-diff>", 1, msg);
+            }
+        }
+        pos = if eol < baseline.len { eol + 1 } else { eol };
+    }
+}

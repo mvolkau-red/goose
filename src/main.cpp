@@ -1918,11 +1918,11 @@ int Main(int argc, char **argv) {
         RunParCheck(ast);
         if (!ast.errors.empty()) return 1;
         // Before the optimizer, on the bodies as written; the Z3 tier asks it about calls.
-        Purity purity(ast);
+        auto purity = std::make_unique<Purity>(ast);
         auto puritystart = chrono::steady_clock::now();
-        purity.Run();
+        purity->Run();
         if (stats) fprintf(msgs, "purity: %d of %d function body(ies) pure, %d declared, %.1f ms\n",
-                           purity.npure, purity.nbodies, purity.ndeclared,
+                           purity->npure, purity->nbodies, purity->ndeclared,
                            chrono::duration<double, milli>(chrono::steady_clock::now() - puritystart).count());
         if (!ast.errors.empty()) return 1;
         RunConstChecks(ast, stdlibdirs, exe, comptimelimit, comptimesteps);
@@ -1932,9 +1932,23 @@ int Main(int argc, char **argv) {
             if (!ast.errors.empty()) return 1;
             if (stats && nexp) fprintf(msgs, "expects: %d passed\n", nexp);
         }
+        if (!ast.check_requests.empty()) {
+            ComptimeEnv cenv { stdlibdirs, exe, dumpcomptime, nullptr, &ast,
+                               comptimelimit, comptimesteps, false, comptimestrict, comptimepure };
+            if (RunCheckDirectives(ast, *purity, cenv)) {
+                if (!ast.errors.empty()) return 1;
+                ResetTypeCheckState(ast);
+                TypeCheckProgram(ast, library, verb == "check");
+                if (!ast.errors.empty()) return 1;
+                purity = std::make_unique<Purity>(ast);
+                purity->Run();
+                if (!ast.errors.empty()) return 1;
+            }
+            if (!ast.errors.empty()) return 1;
+        }
         // The clauses are read as written, before the optimizer rewrites the bodies (z3prove.h).
         Z3SessionPtr prover;
-        if (!noz3) prover = Z3SnapshotContracts(ast, purity, contractsreport, msgs);
+        if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs);
         if (audit) RunAuditReport(ast, msgs);
         if (!auditpolicy.empty()) {
             RunAuditPolicy(ast, auditpolicy);
@@ -1966,7 +1980,7 @@ int Main(int argc, char **argv) {
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
         if (!noz3) {
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats, msgs };
-            if (Z3VerifyContracts(ast, prover, purity, &bce, zcfg)) return 1;
+            if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
         }
         // Per-line outcomes, for comparing two builds of the pass.
         if (bcelines)

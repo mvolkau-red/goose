@@ -161,6 +161,14 @@ measured with `bench/compile_cost.py`.
   `tools/tla/` (`ModelValue`, `Sequences`, `TLC :>/@@`, `CONSTRAINT`/`VIEW`, `--trace` validation).
 - Shared `goose_core` CMake `OBJECT` library + PCH reuse across `goose` and `goose_lsp_test`
   (2x faster header rebuilds).
+- Stage 1 lazy post-Purity flat SoA reflection tables (`CallEdgeRow`, `EffectRow`, `FnLocRow`,
+  `BodyNodeRow` over `gs_ct_table`) + Stage 2 `#check #run` (`check_error`/`check_warn`/`check_note`,
+  `ct_add_requires`/`ct_add_ensures` with bounded single re-check) + built-in `stdlib/checks.goose`
+  (`must_use`, `forbid_effects`, `api_diff`).
+- Roux-style compile-time `STRICT` SQLite checker (`stdlib/sql.goose`: parameterized `sql"""..."""`
+  with `@const_check` injection guard + `sql::define_query` schema validator emitting typed Goose row
+  structs) and `stdlib/build.goose` content-addressed DAG runner with cycle detection and manifest
+  caching.
 
 **Networking and worker mailboxes**
 - `packages/tcp` (upstream PR 383's blocking TCP package) plus `tcp::watch(fd)` for waking idle

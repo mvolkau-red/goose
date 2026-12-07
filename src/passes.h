@@ -85,6 +85,7 @@ struct TextChange {
 // Frontend & formatter (tu_parser.cpp)
 vector<Import> ParseFileTop(Ast &ast, const string &filename, const string &source, int fileidx,
                             function<int(const string &, string, Line)> addsource);
+bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string &expr);
 void ResolveTypeNames(Ast &ast);
 FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false);
 vector<TextChange> LineChanges(string_view from, string_view to, int limit = 2000);
@@ -92,6 +93,7 @@ int RunFormat(const vector<string> &args);
 
 // Typechecker (tu_tc_types.cpp)
 void TypeCheckProgram(Ast &ast, bool library = false, bool nomain = false);
+void ResetTypeCheckState(Ast &ast);
 
 // Optimizer & static checks (tu_optimize.cpp)
 void RunParCheck(Ast &ast);
