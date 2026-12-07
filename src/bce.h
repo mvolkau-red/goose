@@ -127,21 +127,7 @@
 
 namespace goose {
 
-// Whether index ix is in bounds by the types alone: a fixed array indexed by
-// a constant within it, or by an integer whose type holds no value outside it
-// (a u8 into a [256]). Codegen speculates such an index whatever this pass
-// proved about it (CodeGen::Speculatable).
-inline bool IndexInRangeByType(Index *ix) {
-    auto at = ix->obj->exprtype;
-    if (at && IsPlainRef(at)) at = at->ref->sub;
-    if (!at || !IsArrayKind(at, A_FIXED) || at->arr->size <= 0) return false;
-    auto n = at->arr->size;
-    if (auto lit = Is<IntLit>(ix->idx)) return !lit->uns && lit->val >= 0 && lit->val < n;
-    auto it = ix->idx->exprtype;
-    if (!it || !IsIntT(it)) return false;
-    auto [lo, hi] = IntRange(it->intstorage);
-    return lo >= 0 && hi < n;
-}
+// IndexInRangeByType is defined in ast_ops.h.
 
 struct BCE {
     Ast &ast;
@@ -766,23 +752,7 @@ struct BCE {
     // member of the class -- and a write the analysis cannot attribute to
     // any of these makes the summary opaque, which a caller treats as the
     // blanket kill.
-    struct Effects {
-        set<int> params, intparams;
-        set<VarDef *> vars, intvars;
-        bool opaque = false, intopaque = false;
-        bool operator==(const Effects &o) const {
-            return params == o.params && intparams == o.intparams && vars == o.vars &&
-                   intvars == o.intvars && opaque == o.opaque && intopaque == o.intopaque;
-        }
-        void Merge(const Effects &o) {
-            params.insert(o.params.begin(), o.params.end());
-            intparams.insert(o.intparams.begin(), o.intparams.end());
-            vars.insert(o.vars.begin(), o.vars.end());
-            intvars.insert(o.intvars.begin(), o.intvars.end());
-            opaque = opaque || o.opaque;
-            intopaque = intopaque || o.intopaque;
-        }
-    };
+    using Effects = BceEffects;
     map<FnSpec *, Effects> effects;
     Effects *effsum = nullptr;   // Where the current walk records effects, while summarizing.
     set<VarDef *> ownvars;       // Variables this body declares, parameters included.
@@ -4067,16 +4037,16 @@ struct BCE {
 // The default recurses over Children, which is all a node whose only role is
 // to hold subexpressions needs.
 
-inline void Node::BceMark(BCE &b) { Children([&](Node *ch) { b.Mark(ch); }); }
+GOOSE_IMPL void Node::BceMark(BCE &b) { Children([&](Node *ch) { b.Mark(ch); }); }
 
-inline void Ident::BceMark(BCE &b) { b.NoteVar(vdef); }
+GOOSE_IMPL void Ident::BceMark(BCE &b) { b.NoteVar(vdef); }
 
-inline void Unary::BceMark(BCE &b) {
+GOOSE_IMPL void Unary::BceMark(BCE &b) {
     if (op == T_BITAND) b.MarkAddr(child);
     Node::BceMark(b);
 }
 
-inline void Binary::BceMark(BCE &b) {
+GOOSE_IMPL void Binary::BceMark(BCE &b) {
     if (op == T_LT || op == T_LTEQ || op == T_GT || op == T_GTEQ || op == T_EQ || op == T_NEQ) {
         auto lenobj = [](Node *n) -> Node * {
             if (auto d = Is<Dot>(n); d && d->member == B_LEN) return d->obj;
@@ -4092,12 +4062,12 @@ inline void Binary::BceMark(BCE &b) {
     Node::BceMark(b);
 }
 
-inline void Dot::BceMark(BCE &b) {
+GOOSE_IMPL void Dot::BceMark(BCE &b) {
     if (member == B_LEN) b.NotePlace(obj);
     Node::BceMark(b);
 }
 
-inline void Call::BceMark(BCE &b) {
+GOOSE_IMPL void Call::BceMark(BCE &b) {
     for (auto p : fvparams) b.NoteOwn(p);
     if (!fmtspecs.empty()) {
         auto writesref = false;
@@ -4115,20 +4085,20 @@ inline void Call::BceMark(BCE &b) {
     RunChildren(this, [&](Node *ch) { b.Mark(ch); });
 }
 
-inline void Index::BceMark(BCE &b) {
+GOOSE_IMPL void Index::BceMark(BCE &b) {
     b.NotePlace(obj);
     b.NoteRel(obj, idx);
     Node::BceMark(b);
 }
 
-inline void SliceExpr::BceMark(BCE &b) {
+GOOSE_IMPL void SliceExpr::BceMark(BCE &b) {
     b.NotePlace(obj);
     b.NoteRel(obj, lo);
     b.NoteRel(obj, hi);
     Node::BceMark(b);
 }
 
-inline void MatchExpr::BceMark(BCE &b) {
+GOOSE_IMPL void MatchExpr::BceMark(BCE &b) {
     for (auto &arm : arms) {
         if (arm.pat.byref) b.MarkAddr(scrutinee);
         b.NoteVar(arm.binder);
@@ -4138,7 +4108,7 @@ inline void MatchExpr::BceMark(BCE &b) {
     Node::BceMark(b);
 }
 
-inline void ForLoop::BceMark(BCE &b) {
+GOOSE_IMPL void ForLoop::BceMark(BCE &b) {
     if ((iterkind == IK_ARRAY || iterkind == IK_SLICE) && !vdef->copybind) b.MarkAddr(iter);
     b.NoteVar(vdef);
     b.NoteVar(idxdef);
@@ -4147,7 +4117,7 @@ inline void ForLoop::BceMark(BCE &b) {
     Node::BceMark(b);
 }
 
-inline void VarDecl::BceMark(BCE &b) {
+GOOSE_IMPL void VarDecl::BceMark(BCE &b) {
     for (auto d : defs) {
         b.NoteVar(d);
         b.NoteOwn(d);
@@ -4173,7 +4143,7 @@ inline void VarDecl::BceMark(BCE &b) {
     Node::BceMark(b);
 }
 
-inline void Assign::BceMark(BCE &b) {
+GOOSE_IMPL void Assign::BceMark(BCE &b) {
     if (auto id = Is<Ident>(lval); id && id->vdef && !pointee) {
         auto v = id->vdef;
         auto lit = Is<IntLit>(rhs);
@@ -4196,7 +4166,7 @@ inline void Assign::BceMark(BCE &b) {
     Node::BceMark(b);
 }
 
-inline void IncDec::BceMark(BCE &b) {
+GOOSE_IMPL void IncDec::BceMark(BCE &b) {
     if (auto id = Is<Ident>(lval); id && id->vdef &&
         (!id->vdef->type || id->vdef->type->kind != TY_REF))
         (op == T_INC ? b.wkinds[id->vdef].inc : b.wkinds[id->vdef].dec) = true;
@@ -4208,16 +4178,16 @@ inline void IncDec::BceMark(BCE &b) {
 // kills, or a bounds check. The default evaluates the children left to right
 // and falls through, which is exactly right for every operand-holding node.
 
-inline bool Node::BceWalk(BCE &b) {
+GOOSE_IMPL bool Node::BceWalk(BCE &b) {
     Children([&](Node *ch) { b.Walk(ch); });
     return true;
 }
 
 // A function-value template is never analyzed: the checked instance reached
 // through its call site is (Call::BceWalk).
-inline bool FunVal::BceWalk(BCE &) { return true; }
+GOOSE_IMPL bool FunVal::BceWalk(BCE &) { return true; }
 
-inline bool Binary::BceWalk(BCE &b) {
+GOOSE_IMPL bool Binary::BceWalk(BCE &b) {
     if ((op == T_ANDAND || op == T_OROR) && b.mode != BCE::M_KILLS) {
         // The right side runs only when the left settled it one way, so its
         // facts and effects merge against the short-circuit path.
@@ -4241,7 +4211,7 @@ inline bool Binary::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool Index::BceWalk(BCE &b) {
+GOOSE_IMPL bool Index::BceWalk(BCE &b) {
     b.Walk(obj);
     auto lent = b.mode == BCE::M_KILLS ? BCE::Term {}
                 : Is<SliceExpr>(obj)   ? b.slicelen
@@ -4257,13 +4227,13 @@ inline bool Index::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool AsCast::BceWalk(BCE &b) {
+GOOSE_IMPL bool AsCast::BceWalk(BCE &b) {
     b.Walk(child);
     if (totype && totype->ix) b.JudgeIndexCast(this);
     return true;
 }
 
-inline bool SliceExpr::BceWalk(BCE &b) {
+GOOSE_IMPL bool SliceExpr::BceWalk(BCE &b) {
     auto kills = b.mode == BCE::M_KILLS;
     b.Walk(obj);
     // The runtime check compares against a length snapshot taken before the
@@ -4343,12 +4313,12 @@ inline void BceUnknownWrite(BCE &b, Node *lval) {
 
 // A struct moved out of its variable leaves the linear slices there empty
 // (TypeCheck::ConsumeVar): a write of the variable's storage.
-inline bool Ident::BceWalk(BCE &b) {
+GOOSE_IMPL bool Ident::BceWalk(BCE &b) {
     if (linearmove && vdef) b.StorageWriteKill(BCE::UK_OWNED, vdef, vdef);
     return true;
 }
 
-inline bool Call::BceWalk(BCE &b) {
+GOOSE_IMPL bool Call::BceWalk(BCE &b) {
     Node *recv = nullptr;
     // A call into user code is a site (RecordSite): each integer argument's
     // term is sampled as it is evaluated, a slice argument's length as its
@@ -4556,7 +4526,7 @@ inline bool Call::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool Block::BceWalk(BCE &b) {
+GOOSE_IMPL bool Block::BceWalk(BCE &b) {
     auto fell = true;
     auto defers = false;
     size_t entered = 0;
@@ -4576,7 +4546,7 @@ inline bool Block::BceWalk(BCE &b) {
     return fell;
 }
 
-inline bool IfExpr::BceWalk(BCE &b) {
+GOOSE_IMPL bool IfExpr::BceWalk(BCE &b) {
     b.Walk(cond);
     if (b.mode == BCE::M_KILLS) {
         b.Walk(thenb);
@@ -4620,15 +4590,15 @@ inline bool IfExpr::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool TryExpr::BceWalk(BCE &b) {
+GOOSE_IMPL bool TryExpr::BceWalk(BCE &b) {
     return lowered ? b.Walk(lowered) : true;
 }
 
-inline bool StructUpdate::BceWalk(BCE &b) {
+GOOSE_IMPL bool StructUpdate::BceWalk(BCE &b) {
     return lowered ? b.Walk(lowered) : true;
 }
 
-inline bool MatchExpr::BceWalk(BCE &b) {
+GOOSE_IMPL bool MatchExpr::BceWalk(BCE &b) {
     b.Walk(scrutinee);
     if (b.mode == BCE::M_KILLS) {
         for (auto &arm : arms) {
@@ -4670,7 +4640,7 @@ inline bool MatchExpr::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool EarlyBlock::BceWalk(BCE &b) {
+GOOSE_IMPL bool EarlyBlock::BceWalk(BCE &b) {
     if (b.mode == BCE::M_KILLS) {
         b.Walk(body);
         return true;
@@ -4683,7 +4653,7 @@ inline bool EarlyBlock::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool While::BceWalk(BCE &b) {
+GOOSE_IMPL bool While::BceWalk(BCE &b) {
     b.loopdepth++;
     if (b.mode == BCE::M_KILLS) {
         b.Walk(cond);
@@ -4721,7 +4691,7 @@ inline bool While::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool LoopExpr::BceWalk(BCE &b) {
+GOOSE_IMPL bool LoopExpr::BceWalk(BCE &b) {
     b.loopdepth++;
     if (b.mode == BCE::M_KILLS) {
         b.Walk(body);
@@ -4739,7 +4709,7 @@ inline bool LoopExpr::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool ForLoop::BceWalk(BCE &b) {
+GOOSE_IMPL bool ForLoop::BceWalk(BCE &b) {
     if (b.mode == BCE::M_KILLS) {
         b.Walk(iter);
         b.loopdepth++;
@@ -4921,7 +4891,7 @@ inline bool ForLoop::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool InlineBlock::BceWalk(BCE &b) {
+GOOSE_IMPL bool InlineBlock::BceWalk(BCE &b) {
     if (b.mode == BCE::M_KILLS) {
         b.Walk(body);
         return true;
@@ -4956,17 +4926,17 @@ inline bool InlineBlock::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool Return::BceWalk(BCE &b) {
+GOOSE_IMPL bool Return::BceWalk(BCE &b) {
     for (auto v : vals) b.Walk(v);
     return false;
 }
 
-inline bool Break::BceWalk(BCE &b) {
+GOOSE_IMPL bool Break::BceWalk(BCE &b) {
     b.Walk(val);
     return false;
 }
 
-inline bool Continue::BceWalk(BCE &) { return false; }
+GOOSE_IMPL bool Continue::BceWalk(BCE &) { return false; }
 
 // A deferred body runs at every exit of its block, not where it is written
 // (§6.6). Its checks are judged without the facts that hold here, since a
@@ -4976,7 +4946,7 @@ inline bool Continue::BceWalk(BCE &) { return false; }
 // loop or `block` left by a break strips its whole body's kills after it,
 // this body's among them, and a loop's entry strips its body's, which a
 // continue returns to.
-inline bool Defer::BceWalk(BCE &b) {
+GOOSE_IMPL bool Defer::BceWalk(BCE &b) {
     if (b.mode != BCE::M_KILLS) {
         auto saved = std::move(b.flow);
         b.flow = BCE::Flow {};
@@ -4989,7 +4959,7 @@ inline bool Defer::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool VarDecl::BceWalk(BCE &b) {
+GOOSE_IMPL bool VarDecl::BceWalk(BCE &b) {
     if (b.InInlineArg(this)) {
         auto ib = b.inlined.back();
         b.inlined.pop_back();
@@ -5033,7 +5003,7 @@ inline bool VarDecl::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool Assign::BceWalk(BCE &b) {
+GOOSE_IMPL bool Assign::BceWalk(BCE &b) {
     b.WalkLvalParts(lval);
     auto gen = b.nextgen;
     b.Walk(rhs);
@@ -5130,7 +5100,7 @@ inline bool Assign::BceWalk(BCE &b) {
     return true;
 }
 
-inline bool IncDec::BceWalk(BCE &b) {
+GOOSE_IMPL bool IncDec::BceWalk(BCE &b) {
     b.WalkLvalParts(lval);
     auto lt = lval->exprtype;
     if (lt && lt->kind == TY_REF) {

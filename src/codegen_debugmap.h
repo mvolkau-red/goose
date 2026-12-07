@@ -29,7 +29,7 @@
 
 namespace goose {
 
-inline void CodeGen::MapFunction(FnSpec *sp, const string &cname) {
+GOOSE_IMPL void CodeGen::MapFunction(FnSpec *sp, const string &cname) {
     auto sf = sp->sf;
     string s = "    { \"c\": ";
     JsonQuote(s, cname);
@@ -96,7 +96,7 @@ inline void CodeGen::MapFunction(FnSpec *sp, const string &cname) {
 }
 
 // t's structs and enums, and those their fields name, into maptypes.
-inline void CodeGen::MapType(TypeExpr *t) {
+GOOSE_IMPL void CodeGen::MapType(TypeExpr *t) {
     if (!t) return;
     switch (t->kind) {
         case TY_SLICE: return MapType(t->sub);
@@ -160,7 +160,7 @@ inline void CodeGen::MapType(TypeExpr *t) {
     for (auto ft : inner) MapType(ft);
 }
 
-inline string CodeGen::DebugMap() {
+GOOSE_IMPL string CodeGen::DebugMap() {
     // The globals are members of one block, gs_globals_t: the main
     // program's is gs_globals_main, and each thread's own is behind gs_gl
     // when the program starts threads.

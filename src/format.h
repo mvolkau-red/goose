@@ -16,12 +16,7 @@ namespace goose {
 // In main.cpp: stdin and stdout as byte streams.
 void SetBinaryStdio();
 
-struct FormatResult {
-    bool ok = false;
-    string text;                 // The formatted file, where ok.
-    vector<Diagnostic> diags;    // Why the file does not parse.
-    string internal;             // Why the result failed its check: a formatter bug.
-};
+// FormatResult and TextChange are defined in passes.h.
 
 namespace format {
 
@@ -771,7 +766,7 @@ inline string CheckSame(const string &in, const string &out, const string &filen
 // `src` formatted. A file that does not parse is not formatted: its
 // diagnostics say why. `verify_idempotent` checks as well that formatting
 // the result again changes nothing.
-inline FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false) {
+GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool verify_idempotent) {
     FormatResult r;
     string src(input);
     StripBom(src);
@@ -832,12 +827,7 @@ inline FormatResult Format(string_view input, const string &filename, bool verif
     return r;
 }
 
-// A change that turns one text into another: bytes [start, end) of the old
-// text replaced by `text`.
-struct TextChange {
-    size_t start, end;
-    string text;
-};
+// TextChange is defined in passes.h.
 
 // The changes that turn `from` into `to`, line by line, as few as a diff of
 // their lines finds (Myers' algorithm), each a run of changed lines: what
@@ -845,7 +835,7 @@ struct TextChange {
 // A line ending in \r\n is the same line ending in \n. Where the texts
 // differ in more lines than `limit`, one change covers everything between
 // the lines they begin and end with in common.
-inline vector<TextChange> LineChanges(string_view from, string_view to, int limit = 2000) {
+GOOSE_IMPL vector<TextChange> LineChanges(string_view from, string_view to, int limit) {
     auto split = [](string_view t, vector<string_view> &lines, vector<size_t> &starts) {
         for (size_t pos = 0; pos < t.size();) {
             auto e = t.find('\n', pos);
@@ -984,7 +974,7 @@ inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
 // `goose format [--check] [path...]`, or `goose format [-]` for standard
 // input. Exits with 0 where every file is formatted (or now is), 1 where
 // --check found one that is not, and 2 on any error, which wins.
-inline int RunFormat(const vector<string> &args) {
+GOOSE_IMPL int RunFormat(const vector<string> &args) {
     auto check = false, verify = false, usestdin = false;
     vector<string> paths;
     for (auto &a : args) {

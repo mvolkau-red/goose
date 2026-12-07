@@ -11,7 +11,7 @@ namespace goose {
 // limited arrays were evaluated during checking; assert rather than
 // re-evaluate.
 
-inline bool CodeGen::TEq(TypeExpr *a, TypeExpr *b) {
+GOOSE_IMPL bool CodeGen::TEq(TypeExpr *a, TypeExpr *b) {
     if (a == b) return true;
     if (a->kind != b->kind) return false;
     switch (a->kind) {
@@ -41,7 +41,7 @@ inline bool CodeGen::TEq(TypeExpr *a, TypeExpr *b) {
 
 // Instantiations: the typechecker filled the per-TypeExpr caches for every
 // type it touched; fall back to an argument-equality search for clones.
-inline StructInst *CodeGen::SI(TypeExpr *t) {
+GOOSE_IMPL StructInst *CodeGen::SI(TypeExpr *t) {
     assert(t->kind == TY_STRUCT);
     if (t->struc->inst) return t->struc->inst;
     for (auto inst : t->struc->st->insts) {
@@ -55,7 +55,7 @@ inline StructInst *CodeGen::SI(TypeExpr *t) {
     return nullptr;
 }
 
-inline EnumInst *CodeGen::EIOf(TypeExpr *t) {
+GOOSE_IMPL EnumInst *CodeGen::EIOf(TypeExpr *t) {
     assert(t->kind == TY_ENUM);
     if (t->enu->inst) return t->enu->inst;
     for (auto inst : t->enu->en->insts) {
@@ -69,12 +69,12 @@ inline EnumInst *CodeGen::EIOf(TypeExpr *t) {
     return nullptr;
 }
 
-inline EnumInst *CodeGen::EIVar(TypeExpr *t) {   // For TY_VARIANT.
+GOOSE_IMPL EnumInst *CodeGen::EIVar(TypeExpr *t) {   // For TY_VARIANT.
     assert(t->kind == TY_VARIANT);
     return EIOf(t->var->adt);
 }
 
-inline span<const FieldRun> CodeGen::FieldRuns(TypeExpr *t) {
+GOOSE_IMPL span<const FieldRun> CodeGen::FieldRuns(TypeExpr *t) {
     switch (t->kind) {
         case TY_STRUCT: return RunsOf(SI(t));
         case TY_ENUM: return RunsOf(EIOf(t));
@@ -86,7 +86,7 @@ inline span<const FieldRun> CodeGen::FieldRuns(TypeExpr *t) {
     }
 }
 
-inline SizeClass CodeGen::Cls(TypeExpr *t) {
+GOOSE_IMPL SizeClass CodeGen::Cls(TypeExpr *t) {
     switch (t->kind) {
         case TY_INT: return t->intstorage == IS_VARINT ? SC_VARIABLE : SC_FIXED;
         case TY_REF: return t->ref->lenstorage == IS_VARINT ? SC_VARIABLE : SC_FIXED;
@@ -109,7 +109,7 @@ inline SizeClass CodeGen::Cls(TypeExpr *t) {
 }
 
 // The innermost tail's gs_rhdr lvalue within frame object `obj`.
-inline string CodeGen::FoTailHdr(TypeExpr *t, const string &obj) {
+GOOSE_IMPL string CodeGen::FoTailHdr(TypeExpr *t, const string &obj) {
     auto si = SI(t);
     auto ti = LastRealField(si->st->fields);
     auto s = cat(obj, ".", Sanitize(si->st->fields[ti].name));
@@ -117,7 +117,7 @@ inline string CodeGen::FoTailHdr(TypeExpr *t, const string &obj) {
     return IsFrameObj(ft) ? FoTailHdr(ft, s) : s;
 }
 
-inline TypeExpr *CodeGen::FoTailArr(TypeExpr *t) {
+GOOSE_IMPL TypeExpr *CodeGen::FoTailArr(TypeExpr *t) {
     auto si = SI(t);
     auto ft = si->ftypes[LastRealField(si->st->fields)];
     return IsFrameObj(ft) ? FoTailArr(ft) : ft;
@@ -125,13 +125,13 @@ inline TypeExpr *CodeGen::FoTailArr(TypeExpr *t) {
 
 // The bytes of a frame object before its innermost tail header, which is
 // the C struct's last member: the fixed fields at every nesting level.
-inline string CodeGen::FoPrefixSize(TypeExpr *t) {
+GOOSE_IMPL string CodeGen::FoPrefixSize(TypeExpr *t) {
     return cat("(sizeof(", CT(t), ") - sizeof(gs_rhdr))");
 }
 
 // Where the innermost tail's elements start in that bytes layout (FoBytes),
 // in which a bare pad inserts nothing, as in any variable-class layout.
-inline int64_t CodeGen::FoBytesPrefix(TypeExpr *t) {
+GOOSE_IMPL int64_t CodeGen::FoBytesPrefix(TypeExpr *t) {
     int64_t n = 0;
     TypeExpr *elem = nullptr;
     [[maybe_unused]] auto ok = RzShape(t, n, elem);
@@ -139,7 +139,7 @@ inline int64_t CodeGen::FoBytesPrefix(TypeExpr *t) {
     return n;
 }
 
-inline bool CodeGen::IsFatRef(TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::IsFatRef(TypeExpr *t) {
     return t->kind == TY_REF && t->ref->lenstorage < 0 && IsResz(t->ref->sub);
 }
 
@@ -150,12 +150,12 @@ inline bool CodeGen::IsFatRef(TypeExpr *t) {
 // (SyncReach). A nominal type reached again on the way
 // through itself has no further fat reference to offer, so `open` cuts the
 // recursion there.
-inline bool CodeGen::HoldsFatRef(TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::HoldsFatRef(TypeExpr *t) {
     set<const void *> open;
     return HoldsFatRefIn(t, open);
 }
 
-inline bool CodeGen::HoldsFatRefIn(TypeExpr *t, set<const void *> &open) {
+GOOSE_IMPL bool CodeGen::HoldsFatRefIn(TypeExpr *t, set<const void *> &open) {
     // A root descriptor reaches the stacks owned by all its components.
     if (IsRoot(t)) return true;
     switch (t->kind) {
@@ -175,7 +175,7 @@ inline bool CodeGen::HoldsFatRefIn(TypeExpr *t, set<const void *> &open) {
 
 // The stored length-field type of an array (A_VAR: declared or u32
 // default; A_LIMITED with static capacity: smallest fitting type).
-inline IntStorage CodeGen::LenStore(TypeArray *a) {
+GOOSE_IMPL IntStorage CodeGen::LenStore(TypeArray *a) {
     switch (a->akind) {
         case A_VAR:
             return a->lenstorage < 0 ? IS_U32 : (IntStorage)a->lenstorage;
@@ -189,7 +189,7 @@ inline IntStorage CodeGen::LenStore(TypeArray *a) {
     }
 }
 
-inline const char *CodeGen::IntCT(IntStorage s, bool unaligned) {
+GOOSE_IMPL const char *CodeGen::IntCT(IntStorage s, bool unaligned) {
     switch (s) {
         case IS_I8:  return "int8_t";
         case IS_I16: return unaligned ? "gs_i16" : "int16_t";
@@ -203,7 +203,7 @@ inline const char *CodeGen::IntCT(IntStorage s, bool unaligned) {
 }
 
 // The runtime arithmetic helper suffix per integer type (runtime.h).
-inline const char *CodeGen::IntSfx(IntStorage s) {
+GOOSE_IMPL const char *CodeGen::IntSfx(IntStorage s) {
     switch (s) {
         case IS_I8:  return "i8";
         case IS_I16: return "i16";
@@ -220,7 +220,7 @@ inline const char *CodeGen::IntSfx(IntStorage s) {
 // signed for a self-relative offset, which runs both ways from its own
 // field, unsigned for an `in pool` one, which is a distance from the
 // pool's base (§3.9).
-inline const char *CodeGen::RelCT(IntStorage s, bool uns) {
+GOOSE_IMPL const char *CodeGen::RelCT(IntStorage s, bool uns) {
     switch (IntSize(s)) {
         case 1: return uns ? "uint8_t" : "int8_t";
         case 2: return uns ? "gs_u16" : "gs_i16";
@@ -229,14 +229,14 @@ inline const char *CodeGen::RelCT(IntStorage s, bool uns) {
     }
 }
 
-inline const char *CodeGen::RelCT(TypeExpr *rt) {
+GOOSE_IMPL const char *CodeGen::RelCT(TypeExpr *rt) {
     return RelCT((IntStorage)rt->ref->lenstorage, rt->ref->pool != nullptr);
 }
 
 // StructInst / (EnumInst, variant).
 
 // The alignment `pad` (bare form) gives the next field: its scalar width.
-inline int64_t CodeGen::PadAlign(TypeExpr *t) {
+GOOSE_IMPL int64_t CodeGen::PadAlign(TypeExpr *t) {
     switch (t->kind) {
         case TY_INT: return t->intstorage == IS_VARINT ? 1 : IntSize(t->intstorage);
         case TY_FLT: return t->fltstorage == FS_F32 ? 4 : 8;
@@ -249,7 +249,7 @@ inline int64_t CodeGen::PadAlign(TypeExpr *t) {
     }
 }
 
-inline CodeGen::Layout CodeGen::LayoutFields(const vector<Field> &fields,
+GOOSE_IMPL CodeGen::Layout CodeGen::LayoutFields(const vector<Field> &fields,
                                              const vector<TypeExpr *> &ftypes) {
     Layout lo;
     int64_t off = 0;
@@ -276,21 +276,21 @@ inline CodeGen::Layout CodeGen::LayoutFields(const vector<Field> &fields,
     return lo;
 }
 
-inline const CodeGen::Layout &CodeGen::StructLayout(StructInst *si) {
+GOOSE_IMPL const CodeGen::Layout &CodeGen::StructLayout(StructInst *si) {
     auto key = pair<const void *, int>(si, -1);
     auto it = layouts.find(key);
     if (it != layouts.end()) return it->second;
     return layouts[key] = LayoutFields(si->st->fields, si->ftypes);
 }
 
-inline const CodeGen::Layout &CodeGen::VariantLayout(EnumInst *ei, int vi) {
+GOOSE_IMPL const CodeGen::Layout &CodeGen::VariantLayout(EnumInst *ei, int vi) {
     auto key = pair<const void *, int>(ei, vi);
     auto it = layouts.find(key);
     if (it != layouts.end()) return it->second;
     return layouts[key] = LayoutFields(ei->en->variants[vi].fields, ei->vftypes[vi]);
 }
 
-inline int64_t CodeGen::FixedSize(TypeExpr *t) {
+GOOSE_IMPL int64_t CodeGen::FixedSize(TypeExpr *t) {
     switch (t->kind) {
         case TY_INT:  assert(t->intstorage != IS_VARINT); return IntSize(t->intstorage);
         case TY_FLT:  return t->fltstorage == FS_F32 ? 4 : 8;
@@ -332,16 +332,16 @@ inline int64_t CodeGen::FixedSize(TypeExpr *t) {
     }
 }
 
-inline bool CodeGen::ZeroField(TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::ZeroField(TypeExpr *t) {
     return t->kind == TY_STRUCT && IsFix(t) && StructLayout(SI(t)).size == 0;
 }
 
-inline bool CodeGen::VariantEmpty(EnumInst *ei, int vi) {
+GOOSE_IMPL bool CodeGen::VariantEmpty(EnumInst *ei, int vi) {
     return EmptyLayout(ei->en->variants[vi].fields) ||
            (ei->allfixed && VariantLayout(ei, vi).size == 0);
 }
 
-inline string CodeGen::FieldC(const string &obj, const vector<Field> &fields,
+GOOSE_IMPL string CodeGen::FieldC(const string &obj, const vector<Field> &fields,
                                  const vector<TypeExpr *> &ftypes, size_t i) {
     auto ft = ftypes[i];
     if (!ZeroField(ft)) return cat(obj, ".", Sanitize(fields[i].name));
@@ -365,7 +365,7 @@ inline string CodeGen::FieldC(const string &obj, const vector<Field> &fields,
 //
 // The one name that crosses into real C untouched is an `extern fn`'s symbol,
 // which is the C name the declaration gives and never comes through here.
-inline string CodeGen::Sanitize(string_view name) {
+GOOSE_IMPL string CodeGen::Sanitize(string_view name) {
     string s(name);
     if (s.empty()) s = "_";
     // `result#1`, a name the parser makes that no program can write
@@ -379,12 +379,12 @@ inline string CodeGen::Sanitize(string_view name) {
 // keep the mapping injective -- `a::b_c` and `a_b::c` differ in them, and no
 // global name's C form ends in a digit -- without a list of characters to
 // replace.
-inline string CodeGen::Sanitize(string_view ns, string_view name) {
+GOOSE_IMPL string CodeGen::Sanitize(string_view ns, string_view name) {
     if (ns.empty()) return Sanitize(name);
     return cat(ns, "_", name, "_g", ns.size());
 }
 
-inline string CodeGen::Unique(string base) {
+GOOSE_IMPL string CodeGen::Unique(string base) {
     if (!used.count(base)) { used.insert(base); return base; }
     for (auto n = 2;; n++) {
         auto s = cat(base, "_", n);
@@ -403,7 +403,7 @@ inline string CodeGen::Unique(string base) {
 // one keeps it; a type of other parts (SameMangle) spelling it later gets a
 // suffix, `_m1` and up, past every mangle already handed out. Parts are
 // mangled here too, so a type built of told-apart ones is told apart too.
-inline string CodeGen::Mangle(TypeExpr *t) {
+GOOSE_IMPL string CodeGen::Mangle(TypeExpr *t) {
     if (auto it = manglecache.find(t); it != manglecache.end()) return it->second;
     auto raw = RawMangle(t);
     auto &owners = mangleowners[raw];
@@ -420,7 +420,7 @@ inline string CodeGen::Mangle(TypeExpr *t) {
 // a nominal type its declaration and arguments rather than its instance,
 // so that instances whose arguments differ only in `const`, which shares a
 // layout, keep sharing their C types too.
-inline bool CodeGen::SameMangle(TypeExpr *a, TypeExpr *b) {
+GOOSE_IMPL bool CodeGen::SameMangle(TypeExpr *a, TypeExpr *b) {
     if (a == b) return true;
     if (a->kind != b->kind) return false;
     auto sameargs = [&](const vector<TypeExpr *> &x, const vector<TypeExpr *> &y) {
@@ -459,7 +459,7 @@ inline bool CodeGen::SameMangle(TypeExpr *a, TypeExpr *b) {
     }
 }
 
-inline string CodeGen::RawMangle(TypeExpr *t) {
+GOOSE_IMPL string CodeGen::RawMangle(TypeExpr *t) {
     switch (t->kind) {
         case TY_INT: {
             if (t->intstorage == IS_VARINT) return "vi";
@@ -518,7 +518,7 @@ inline string CodeGen::RawMangle(TypeExpr *t) {
     }
 }
 
-inline void CodeGen::EmitCoreTypes() {
+GOOSE_IMPL void CodeGen::EmitCoreTypes() {
     if (corebuiltins) return;
     corebuiltins = true;
     // A resizable value is a frame header (C.2): the data pointer (element
@@ -540,7 +540,7 @@ inline void CodeGen::EmitCoreTypes() {
 // Clang 18's x86-64 ABI can truncate a member across an eight-byte boundary when
 // its type has reduced alignment. References and slices still use the
 // alignment-one aliases for accesses through escaped member addresses.
-inline string CodeGen::CT(TypeExpr *t, bool unaligned) {
+GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
     switch (t->kind) {
         case TY_INT:  assert(t->intstorage != IS_VARINT); return IntCT(t->intstorage, unaligned);
         case TY_FLT:  return t->fltstorage == FS_F32 ? (unaligned ? "gs_f32" : "float")
@@ -667,14 +667,14 @@ inline string CodeGen::CT(TypeExpr *t, bool unaligned) {
 // forward typedef the moment they are named (NameCT), so a reference to
 // one needs only the name and the body follows when the type is first
 // needed by value or through a pointer (PointeeLv).
-inline bool CodeGen::StructLike(TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::StructLike(TypeExpr *t) {
     return t->kind == TY_STRUCT || t->kind == TY_VARIANT ||
            (t->kind == TY_ENUM && !t->enu->varmode);
 }
 
 // The C name of a fixed-class type, assigned (and, for struct-like kinds,
 // forward-declared) on first sight; CT emits the body.
-inline string CodeGen::NameCT(TypeExpr *t) {
+GOOSE_IMPL string CodeGen::NameCT(TypeExpr *t) {
     auto m = Mangle(t);
     auto it = ctypes.find(m);
     if (it != ctypes.end()) return it->second;
@@ -690,7 +690,7 @@ inline string CodeGen::NameCT(TypeExpr *t) {
     return name;
 }
 
-inline void CodeGen::EmitCFields(string &d, const vector<Field> &fields,
+GOOSE_IMPL void CodeGen::EmitCFields(string &d, const vector<Field> &fields,
                                  const vector<TypeExpr *> &ftypes) {
     // A frame object's tail is not part of the packed layout: it is the
     // tail's own header (or nested frame object) after the fixed fields.
@@ -717,7 +717,7 @@ inline void CodeGen::EmitCFields(string &d, const vector<Field> &fields,
     }
 }
 
-inline void CodeGen::EnsureTagEnum(EnumInst *ei) {
+GOOSE_IMPL void CodeGen::EnsureTagEnum(EnumInst *ei) {
     if (tagenums.count(ei)) return;
     tagenums.insert(ei);
     // Use the base (mode-less) mangle as the constant prefix, told apart
@@ -735,12 +735,12 @@ inline void CodeGen::EnsureTagEnum(EnumInst *ei) {
     tdecls += d;
 }
 
-inline string CodeGen::TagConst(EnumInst *ei, int vi) {
+GOOSE_IMPL string CodeGen::TagConst(EnumInst *ei, int vi) {
     EnsureTagEnum(ei);
     return cat(tagprefix[ei], "_", Sanitize(ei->en->variants[vi].name), "_k");
 }
 
-inline TypeExpr *CodeGen::VariantType(TypeExpr *enumtype, int vi) {
+GOOSE_IMPL TypeExpr *CodeGen::VariantType(TypeExpr *enumtype, int vi) {
     auto ei = EIOf(enumtype);
     auto key = pair<EnumInst *, int>(ei, vi);
     auto it = varianttypes.find(key);
@@ -758,12 +758,12 @@ inline TypeExpr *CodeGen::VariantType(TypeExpr *enumtype, int vi) {
 
 // A C expression for the size of the value of type t at ptr; emits the
 // walker function on demand for dynamic types.
-inline string CodeGen::SizeX(TypeExpr *t, const string &ptr) {
+GOOSE_IMPL string CodeGen::SizeX(TypeExpr *t, const string &ptr) {
     if (IsFix(t)) return cat(FixedSize(t));
     return cat(SizeFn(t), "(", ptr, ")");
 }
 
-inline string CodeGen::SizeFn(TypeExpr *t) {
+GOOSE_IMPL string CodeGen::SizeFn(TypeExpr *t) {
     auto m = Mangle(t);
     auto name = cat("gs_size_", m);
     if (sizefns.count(m)) return name;
@@ -779,7 +779,7 @@ inline string CodeGen::SizeFn(TypeExpr *t) {
 }
 
 // Appends statements advancing cursor `q` over one value of type t.
-inline void CodeGen::EmitSizeWalk(string &b, TypeExpr *t, const string &q) {
+GOOSE_IMPL void CodeGen::EmitSizeWalk(string &b, TypeExpr *t, const string &q) {
     if (IsFix(t)) {
         Append(b, "    ", q, " += ", FixedSize(t), ";\n");
         return;
@@ -848,7 +848,7 @@ inline void CodeGen::EmitSizeWalk(string &b, TypeExpr *t, const string &q) {
     }
 }
 
-inline void CodeGen::EmitSizeElems(string &b, TypeExpr *elem, const string &q) {
+GOOSE_IMPL void CodeGen::EmitSizeElems(string &b, TypeExpr *elem, const string &q) {
     if (IsFix(elem)) {
         Append(b, "    ", q, " += n * ", FixedSize(elem), ";\n");
     } else {
@@ -862,7 +862,7 @@ inline void CodeGen::EmitSizeElems(string &b, TypeExpr *elem, const string &q) {
 // With `zero`, the size of the all-zeroes value instead, whose arrays are
 // empty and whose ADTs are at variant 0: what a missed qpoll writes so the
 // value stays valid.
-inline int64_t CodeGen::MinBytes(TypeExpr *t, bool zero) {
+GOOSE_IMPL int64_t CodeGen::MinBytes(TypeExpr *t, bool zero) {
     if (IsFix(t)) return FixedSize(t);
     switch (t->kind) {
         case TY_INT: case TY_REF: return 1;   // varint / varint-width relative ref
@@ -902,7 +902,7 @@ inline int64_t CodeGen::MinBytes(TypeExpr *t, bool zero) {
 // Does a value of this type hold a relative reference at any depth? Unlike
 // HasRelRef this looks through variable-size types too, since an image's
 // elements are exactly the types HasRelRef does not reach.
-inline bool CodeGen::HasRelRefAny(TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::HasRelRefAny(TypeExpr *t) {
     return HasRelRefOf(t, true, [&](TypeExpr *x) { return FieldRuns(x); });
 }
 
@@ -910,7 +910,7 @@ inline bool CodeGen::HasRelRefAny(TypeExpr *t) {
 // can simply skip its bytes: a fixed value with no ADT tag to range-check,
 // no boolean to validate, limited-array length to bound or relative reference to follow is
 // opaque payload either way.
-inline bool CodeGen::NeedsVerifyWalk(TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::NeedsVerifyWalk(TypeExpr *t) {
     if (!IsFix(t)) return true;
     switch (t->kind) {
         case TY_BOOL: return true;
@@ -925,7 +925,7 @@ inline bool CodeGen::NeedsVerifyWalk(TypeExpr *t) {
     }
 }
 
-inline void CodeGen::VNeed(string &b, const string &q, const string &bytes) {
+GOOSE_IMPL void CodeGen::VNeed(string &b, const string &q, const string &bytes) {
     Append(b, "    if (n - ", q, " < ", bytes, ") return -1;\n");
 }
 
@@ -934,7 +934,7 @@ inline void CodeGen::VNeed(string &b, const string &q, const string &bytes) {
 // multiples of their size, so their links are checked in the same pass that
 // frames them; variable ones need the framing pass to record the starts in
 // `bm` before a second pass can check a link against them.
-inline string CodeGen::VerifyFn(TypeExpr *elem) {
+GOOSE_IMPL string CodeGen::VerifyFn(TypeExpr *elem) {
     auto m = Mangle(elem);
     auto name = cat("gs_verify_", m);
     if (verifyfns.count(m)) return name;
@@ -976,7 +976,7 @@ inline string CodeGen::VerifyFn(TypeExpr *elem) {
 // must be the start of an element of the image, and, where the reference is
 // typed at a variant of the element ADT, an element carrying that tag (§3
 // step 3). Offset 0 is null, and only an optional reference may hold it.
-inline void CodeGen::EmitVerifyLink(string &b, TypeExpr *rt, TypeExpr *elem, const string &q,
+GOOSE_IMPL void CodeGen::EmitVerifyLink(string &b, TypeExpr *rt, TypeExpr *elem, const string &q,
                                     const string &off) {
     auto v = VTmp();
     // A reference typed at a variant addresses the *payload*, which is the
@@ -1014,7 +1014,7 @@ inline void CodeGen::EmitVerifyLink(string &b, TypeExpr *rt, TypeExpr *elem, con
 // A run of fields. `lo` is the packed layout of a fixed struct or variant,
 // whose field offsets may include alignment padding a sequential walk would
 // miss; bytes layouts have none and pass null.
-inline void CodeGen::EmitVerifyFields(string &b, const vector<Field> &fields,
+GOOSE_IMPL void CodeGen::EmitVerifyFields(string &b, const vector<Field> &fields,
                                       const vector<TypeExpr *> &ftypes, const Layout *lo,
                                       int64_t total, TypeExpr *elem, const string &q,
                                       bool links) {
@@ -1043,7 +1043,7 @@ inline void CodeGen::EmitVerifyFields(string &b, const vector<Field> &fields,
 
 // The checks and cursor advance for one value of type t at byte offset `q`
 // of the image; any failure returns -1 from the enclosing verifier.
-inline void CodeGen::EmitVerifyWalk(string &b, TypeExpr *t, TypeExpr *elem, const string &q,
+GOOSE_IMPL void CodeGen::EmitVerifyWalk(string &b, TypeExpr *t, TypeExpr *elem, const string &q,
                                     bool links) {
     if (!NeedsVerifyWalk(t)) {
         auto sz = FixedSize(t);
@@ -1254,7 +1254,7 @@ inline void CodeGen::EmitVerifyWalk(string &b, TypeExpr *t, TypeExpr *elem, cons
 
 // Does any field at any depth of a fixed type declare a default value? An
 // empty array has no fields.
-inline bool CodeGen::HasFieldDefaults(TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::HasFieldDefaults(TypeExpr *t) {
     switch (t->kind) {
         case TY_STRUCT: case TY_ENUM: case TY_VARIANT: {
             if (t->kind == TY_ENUM && t->enu->varmode) return false;
@@ -1278,7 +1278,7 @@ inline bool CodeGen::HasFieldDefaults(TypeExpr *t) {
 // Writes the default value of fixed type t into the C lvalue lv. A type
 // with a declared field default anywhere in it never gets here: the
 // checker builds its default as a literal (TypeCheck::CheckBuiltin).
-inline void CodeGen::EmitDefaultInto(const string &lv, TypeExpr *t) {
+GOOSE_IMPL void CodeGen::EmitDefaultInto(const string &lv, TypeExpr *t) {
     assert(!HasFieldDefaults(t));
     (void)t;
     L("GS_MEMZERO(&", lv, ", sizeof(", lv, "));");
@@ -1287,7 +1287,7 @@ inline void CodeGen::EmitDefaultInto(const string &lv, TypeExpr *t) {
 // An explicitly checked, flat zero default, including aggregate defaults
 // expanded into literals by type checking. Declared defaults keep their
 // normal construction, even if they happen to produce zero.
-inline bool CodeGen::ZeroDefaultValue(Node *n, TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::ZeroDefaultValue(Node *n, TypeExpr *t) {
     function<bool(TypeExpr *)> flat = [&](TypeExpr *ft) {
         if (!IsFix(ft)) return false;
         switch (ft->kind) {
@@ -1314,7 +1314,7 @@ inline bool CodeGen::ZeroDefaultValue(Node *n, TypeExpr *t) {
 // bytes values as pointers. Gap-free fixed types without floats or self-relative
 // references of more than a few scalars shortcut to memcmp.
 
-inline bool CodeGen::BitwiseEq(TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::BitwiseEq(TypeExpr *t) {
     if (!IsFix(t)) return false;
     switch (t->kind) {
         case TY_STRUCT: case TY_VARIANT: {
@@ -1336,7 +1336,7 @@ inline bool CodeGen::BitwiseEq(TypeExpr *t) {
     }
 }
 
-inline bool CodeGen::ScalarEq(TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::ScalarEq(TypeExpr *t) {
     return t->kind == TY_INT || t->kind == TY_FLT || t->kind == TY_BOOL ||
            (t->kind == TY_REF && IsFix(t) && !IsSelfRelRef(t) && !IsFatRef(t));
 }
@@ -1344,7 +1344,7 @@ inline bool CodeGen::ScalarEq(TypeExpr *t) {
 // How many scalars an equality test of fixed type t compares, counting
 // no further than cap. A leaf EqX has no comparison of its own for (a
 // function) counts as cap, which keeps memcmp.
-inline int64_t CodeGen::EqScalars(TypeExpr *t, int64_t cap) {
+GOOSE_IMPL int64_t CodeGen::EqScalars(TypeExpr *t, int64_t cap) {
     switch (t->kind) {
         case TY_STRUCT: case TY_VARIANT: {
             int64_t n = 0;
@@ -1366,7 +1366,7 @@ inline int64_t CodeGen::EqScalars(TypeExpr *t, int64_t cap) {
 
 // Equality of two values as a C expression; a/b are values (fixed) or
 // byte pointers (bytes-class). May emit an eq function.
-inline string CodeGen::EqX(TypeExpr *t, const string &a, const string &b) {
+GOOSE_IMPL string CodeGen::EqX(TypeExpr *t, const string &a, const string &b) {
     if (ScalarEq(t)) return cat("(", a, " == ", b, ")");
     if (t->kind == TY_REF && IsFatRef(t))
         return cat("(", a, ".hdr == ", b, ".hdr)");
@@ -1384,7 +1384,7 @@ inline string CodeGen::EqX(TypeExpr *t, const string &a, const string &b) {
     return cat(EqFn(t), "(", a, ", ", b, ")");
 }
 
-inline string CodeGen::EqFn(TypeExpr *t) {
+GOOSE_IMPL string CodeGen::EqFn(TypeExpr *t) {
     auto m = Mangle(t);
     auto name = cat("gs_eq_", m);
     if (eqfns.count(m)) return name;
@@ -1423,7 +1423,7 @@ inline string CodeGen::EqFn(TypeExpr *t) {
     return name;
 }
 
-inline void CodeGen::EmitEqFixed(string &bo, TypeExpr *t) {
+GOOSE_IMPL void CodeGen::EmitEqFixed(string &bo, TypeExpr *t) {
     switch (t->kind) {
         case TY_STRUCT: {
             auto si = SI(t);
@@ -1513,7 +1513,7 @@ inline void CodeGen::EmitEqFixed(string &bo, TypeExpr *t) {
     }
 }
 
-inline void CodeGen::EmitEqBytes(string &bo, TypeExpr *t) {
+GOOSE_IMPL void CodeGen::EmitEqBytes(string &bo, TypeExpr *t) {
     // Canonical encodings (minimal varints) make bytewise comparison exact
     // without pads, floats or self-relative references; walk-compare covers the rest.
     auto bitwise = [&](TypeExpr *tt) {
@@ -1550,7 +1550,7 @@ inline void CodeGen::EmitEqBytes(string &bo, TypeExpr *t) {
 }
 
 // Compares one value at *pa/*pb (advancing both); returns 0 on mismatch.
-inline void CodeGen::EmitEqWalk(string &bo, TypeExpr *t, const string &pa, const string &pb,
+GOOSE_IMPL void CodeGen::EmitEqWalk(string &bo, TypeExpr *t, const string &pa, const string &pb,
                                 int depth) {
     auto I = string("    ");
     if (IsFix(t)) {

@@ -37,7 +37,7 @@ namespace goose {
 // body (FrameOfSpec); another copy of that function between them would have
 // to run the body, so be keyed on it, and write a body of its own to key the
 // next copy on, without end, which MAXNESTEDSPECS refuses (§7.8).
-inline void CodeGen::MergeSpecs() {
+GOOSE_IMPL void CodeGen::MergeSpecs() {
     auto n = (int)spectexts.size();
     // Each function (and its element-run twins apart), and how many copies
     // of it were written: the candidates are the copies of one written more

@@ -5,18 +5,7 @@
 
 namespace goose {
 
-// An `import a.b.c;` (path a/b/c.goose relative to the importing file's
-// package root, §11.1), `import .a.b;` (relative to the importing file), or
-// `import name from "source";` (a package: declared by the root file,
-// required by any other, docs/design/packages.md §4).
-struct Import {
-    string path;                     // Slash-separated, no extension.
-    bool relative = false;           // Leading dot form.
-    string source;                   // The `from` string, "" for none.
-    Line line;                       // Of `import`.
-    Line end;                        // One past its `;`.
-    bool comptimeonly = false;       // `#import`: for the programs of `#run`s alone.
-};
+// `struct Import` is defined in passes.h.
 
 // What a token is, where its kind alone does not say, for the formatter
 // (format.h): a `<` or `>` of a generic list rather than a comparison, a

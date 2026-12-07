@@ -10,12 +10,28 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # cleanly into a plain /MT program.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
-add_executable(goose
-    src/main.cpp
-    src/process.cpp
-    src/version.cpp
+option(GOOSE_UNITY_BUILD "Compile the compiler as a single translation unit" OFF)
+
+set(goose_tu_sources
+    src/tu_ast.cpp
+    src/tu_parser.cpp
+    src/tu_tc_types.cpp
+    src/tu_tc_exprs.cpp
+    src/tu_tc_flow.cpp
+    src/tu_tc_calls.cpp
+    src/tu_tc_builtins.cpp
+    src/tu_optimize.cpp
+    src/tu_bce.cpp
+    src/tu_z3.cpp
+    src/tu_cg_values.cpp
+    src/tu_cg_stmts.cpp
+    src/tu_cg_nodes.cpp
+    src/tu_cg_emit.cpp
+    src/tu_lsp.cpp
+)
+
+set(goose_headers
     src/process.h
-    src/progress.cpp
     src/progress.h
     src/buildfile.h
     src/toolchain.h
@@ -31,6 +47,9 @@ add_executable(goose
     src/format.h
     src/builtin.h
     src/includes.h
+    src/tu_common.h
+    src/ast_ops.h
+    src/passes.h
     src/utils.h
     src/small_vector.h
     src/flat_map.h
@@ -44,6 +63,7 @@ add_executable(goose
     src/typecheck_expansion.h
     src/builtins.h
     src/typecheck.h
+    src/typecheck_templates.h
     src/type_queries.h
     src/typecheck_types.h
     src/typecheck_exprs.h
@@ -85,6 +105,30 @@ add_executable(goose
     src/runtime/goose.h
     src/gfx.h
 )
+
+add_executable(goose
+    src/main.cpp
+    src/runtime_inline.cpp
+    src/process.cpp
+    src/version.cpp
+    src/progress.cpp
+    ${goose_headers}
+)
+
+if(GOOSE_UNITY_BUILD)
+    target_compile_definitions(goose PRIVATE GOOSE_UNITY=1)
+else()
+    target_sources(goose PRIVATE ${goose_tu_sources})
+    target_precompile_headers(goose PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/includes.h>)
+    set_source_files_properties(
+        src/runtime_inline.cpp
+        src/process.cpp
+        src/version.cpp
+        src/progress.cpp
+        src/jit_runtime.c
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+    )
+endif()
 
 # Keep argv, CRT file access, filesystem paths and Win32's narrow APIs in
 # the same encoding as Goose strings. Windows 10 1903+ applies this before
@@ -256,11 +300,14 @@ endif()
 option(GOOSE_BUILD_LSP_TESTS "Build deterministic language server tests" OFF)
 if(GOOSE_BUILD_LSP_TESTS)
     get_target_property(goose_lsp_sources goose SOURCES)
-    list(REMOVE_ITEM goose_lsp_sources src/main.cpp)
+    list(REMOVE_ITEM goose_lsp_sources src/main.cpp src/tu_lsp.cpp)
     add_executable(goose_lsp_test test/lsp_server.cpp ${goose_lsp_sources})
     foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
         set_property(TARGET goose_lsp_test PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
     endforeach()
+    if(NOT GOOSE_UNITY_BUILD)
+        target_precompile_headers(goose_lsp_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/includes.h>)
+    endif()
     add_dependencies(goose_lsp_test tcc_runtime)
     enable_testing()
     add_test(NAME lsp_call_hierarchy COMMAND goose_lsp_test

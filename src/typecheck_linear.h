@@ -26,7 +26,7 @@
 
 namespace goose {
 
-inline bool TypeCheck::LinearTracked(TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::LinearTracked(TypeExpr *t) {
     if (!t) return false;
     if (t->lq) return true;
     return t->kind == TY_STRUCT && !t->struc->st->isroot && HoldsLinear(t);
@@ -35,13 +35,13 @@ inline bool TypeCheck::LinearTracked(TypeExpr *t) {
 // The struct whose linear fields a variable of type t answers for: the one it
 // is, or the one a linear reference, or a borrow of one, points at. Null where
 // there is none.
-inline TypeExpr *TypeCheck::LinearPointee(TypeExpr *t) {
+GOOSE_IMPL TypeExpr *TypeCheck::LinearPointee(TypeExpr *t) {
     if (t->kind == TY_REF && t->ref->lenstorage < 0) t = t->ref->sub;
     if (t->kind != TY_STRUCT || t->struc->st->isroot) return nullptr;
     return GetStructInst(t)->holdslinear ? t : nullptr;
 }
 
-inline void TypeCheck::LinearLeaves(TypeExpr *t, const string &prefix, vector<LinearLeaf> &out) {
+GOOSE_IMPL void TypeCheck::LinearLeaves(TypeExpr *t, const string &prefix, vector<LinearLeaf> &out) {
     auto inst = GetStructInst(t);
     for (size_t i = 0; i < inst->st->fields.size(); i++) {
         auto &f = inst->st->fields[i];
@@ -55,7 +55,7 @@ inline void TypeCheck::LinearLeaves(TypeExpr *t, const string &prefix, vector<Li
 
 // The bits of every linear field of the struct a variable of type t answers
 // for: all of them set is that struct holding nothing.
-inline uint32_t TypeCheck::LinearLeafMask(TypeExpr *t) {
+GOOSE_IMPL uint32_t TypeCheck::LinearLeafMask(TypeExpr *t) {
     auto st = LinearPointee(t);
     if (!st) return 0;
     vector<LinearLeaf> leaves;
@@ -70,7 +70,7 @@ inline uint32_t TypeCheck::LinearLeafMask(TypeExpr *t) {
 // The linear fields of the struct of type t that the literal n builds leaves
 // empty, as bits (LinearLeaves): one it gives no value, a null or a []. Zero
 // for any other expression, of which nothing is known.
-inline uint32_t TypeCheck::LitEmptyLeaves(Node *n, TypeExpr *t) {
+GOOSE_IMPL uint32_t TypeCheck::LitEmptyLeaves(Node *n, TypeExpr *t) {
     auto bit = 0;
     uint32_t mask = 0;
     auto count = [&](TypeExpr *st) {
@@ -113,7 +113,7 @@ inline uint32_t TypeCheck::LitEmptyLeaves(Node *n, TypeExpr *t) {
 
 // Whether n is written as a value that holds nothing: a null, a [], a
 // default.
-inline bool TypeCheck::HoldsNothing(Node *n) {
+GOOSE_IMPL bool TypeCheck::HoldsNothing(Node *n) {
     if (!n) return false;
     if (Is<NullLit>(n)) return true;
     if (auto al = Is<ArrayLit>(n)) return al->elems.empty() && !al->fillval && !al->capexpr;
@@ -121,7 +121,7 @@ inline bool TypeCheck::HoldsNothing(Node *n) {
     return c && c->builtin == B_DEFAULT;
 }
 
-inline void TypeCheck::TrackLinear(VarDef *vd) {
+GOOSE_IMPL void TypeCheck::TrackLinear(VarDef *vd) {
     if (!vd->type || vd->isglobal || vd->istemp || vd->copybind) return;
     if (!LinearTracked(vd->type)) {
         if (vd->type->kind == TY_REF && LinearPointee(vd->type)) {
@@ -140,13 +140,13 @@ inline void TypeCheck::TrackLinear(VarDef *vd) {
 
 // A sealed field is written by the file that declares its struct and by
 // `trusted fn`s, read by all (docs/design/ownership.md, "Fork changes").
-inline bool TypeCheck::MayWriteFields(const SStruct *st, const Node *at) {
+GOOSE_IMPL bool TypeCheck::MayWriteFields(const SStruct *st, const Node *at) {
     return at->line.fileidx == st->line.fileidx || InTrusted();
 }
 
 // The error for a write the checker found the path read-only for: a sealed
 // field's own words where the path steps into one, else `generic`.
-inline void TypeCheck::NotWritable(Node *at, Node *path, const string &generic) {
+GOOSE_IMPL void TypeCheck::NotWritable(Node *at, Node *path, const string &generic) {
     for (auto n = path;;) {
         Node *obj = nullptr;
         if (auto d = Is<Dot>(n)) {
@@ -179,17 +179,17 @@ inline void TypeCheck::NotWritable(Node *at, Node *path, const string &generic) 
 // Whether the code being checked is text of a `trusted fn`, a block written
 // in one included: where an obligation may begin and end unchecked. The text
 // is the innermost frame's, and a block's is the function it was written in.
-inline bool TypeCheck::InTrusted() {
+GOOSE_IMPL bool TypeCheck::InTrusted() {
     for (auto i = frames.size(); i-- > 0;)
         if (frames[i].sf) return frames[i].sf->trusted;
     return false;
 }
 
-inline string TypeCheck::LinearWhere(const Node *at) {
+GOOSE_IMPL string TypeCheck::LinearWhere(const Node *at) {
     return at && at->line.line ? cat(" at ", Where(at->line)) : string();
 }
 
-inline LinearFlow TypeCheck::JoinLinear(const LinearFlow &a, const LinearFlow &b) {
+GOOSE_IMPL LinearFlow TypeCheck::JoinLinear(const LinearFlow &a, const LinearFlow &b) {
     if (a.state == b.state && a.claim == b.claim) {
         auto r = a;
         r.empty = a.empty & b.empty;
@@ -214,7 +214,7 @@ inline LinearFlow TypeCheck::JoinLinear(const LinearFlow &a, const LinearFlow &b
 
 // A use of a linear variable, which must hold its value: every mention but
 // the assignment that gives it a new one.
-inline void TypeCheck::UseLinear(VarDef *vd, const Node *at) {
+GOOSE_IMPL void TypeCheck::UseLinear(VarDef *vd, const Node *at) {
     if (!vd->linear || !reachable) return;
     auto &o = vd->lin;
     if (o.state == LS_CONSUMED && o.at != at)
@@ -228,7 +228,7 @@ inline void TypeCheck::UseLinear(VarDef *vd, const Node *at) {
 }
 
 // vd's value passes to what `at` hands it to.
-inline void TypeCheck::ConsumeVar(VarDef *vd, Node *at) {
+GOOSE_IMPL void TypeCheck::ConsumeVar(VarDef *vd, Node *at) {
     if (!reachable) return;
     // A struct's linear fields lie in storage a reference may still name: the
     // move leaves them empty, so that nothing reads its claims out of them
@@ -259,7 +259,7 @@ inline void TypeCheck::ConsumeVar(VarDef *vd, Node *at) {
 
 // Whether n names storage that is no tracked variable of its own: a field,
 // an element, a global, a borrow.
-inline bool TypeCheck::LinearPlace(Node *n) {
+GOOSE_IMPL bool TypeCheck::LinearPlace(Node *n) {
     while (auto u = Is<Unary>(n)) {
         if (!u->synth) break;
         n = u->child;
@@ -272,7 +272,7 @@ inline bool TypeCheck::LinearPlace(Node *n) {
 // written does not take over (CheckVarDecl, CheckInferredResult). Nothing at
 // `let m = h` would say whether h moves, is borrowed or is copied, so each of
 // the three is spelled; a value no variable holds yet can only move.
-inline VarDef *TypeCheck::LinearVarNamed(Node *n) {
+GOOSE_IMPL VarDef *TypeCheck::LinearVarNamed(Node *n) {
     while (auto u = Is<Unary>(n)) {
         if (!u->synth) break;
         n = u->child;
@@ -285,7 +285,7 @@ inline VarDef *TypeCheck::LinearVarNamed(Node *n) {
 // took it: a variable's is consumed, a fresh value's is the destination's
 // from here on, and storage gives one up only through take(). `pointee`:
 // the value is what the reference n denotes points at, which is storage.
-inline void TypeCheck::ConsumeLinear(Node *n, bool pointee) {
+GOOSE_IMPL void TypeCheck::ConsumeLinear(Node *n, bool pointee) {
     if (!reachable) return;
     linearused = true;
     auto inner = n;
@@ -318,7 +318,7 @@ inline void TypeCheck::ConsumeLinear(Node *n, bool pointee) {
 // note): there is no text per element there to consume what they hold. The
 // one check `linear` adds at run time, written as the defer the program
 // would write: `defer if xs.len != 0 { abort(...) }`, after the declaration.
-inline void TypeCheck::GuardLinearArrays(VarDecl *decl, VarDef *d) {
+GOOSE_IMPL void TypeCheck::GuardLinearArrays(VarDecl *decl, VarDef *d) {
     auto t = d->type;
     if (!t) return;
     vector<string_view> fields;
@@ -364,7 +364,7 @@ inline void TypeCheck::GuardLinearArrays(VarDecl *decl, VarDef *d) {
 }
 
 // A linear value a call or a literal made, which nothing holds yet.
-inline void TypeCheck::NoteLinearFresh(Node *n, const Val &v) {
+GOOSE_IMPL void TypeCheck::NoteLinearFresh(Node *n, const Val &v) {
     // A call's results after the first reach only a declaration binding
     // them all: any other use drops them, and what they hold.
     if (auto c = Is<Call>(n); c && reachable && c->rettypes.size() > 1 && n != multidestnode)
@@ -383,7 +383,7 @@ inline void TypeCheck::NoteLinearFresh(Node *n, const Val &v) {
 
 // The statement whose check began with `base` values pending has ended:
 // one it made and nothing took was dropped.
-inline void TypeCheck::NoLinearDropped(size_t base) {
+GOOSE_IMPL void TypeCheck::NoLinearDropped(size_t base) {
     auto &f = cur.linearfresh;
     if (f.size() <= base) return;
     auto n = f[base];
@@ -398,7 +398,7 @@ inline void TypeCheck::NoLinearDropped(size_t base) {
 // obligation must hold nothing there, or be claimed by a defer the exit
 // runs. `ending`: the trusted fn whose own exit this is, where the claim of
 // a linear parameter of its ends, provided what it points at holds nothing.
-inline void TypeCheck::RequireLinearConsumed(int base, const Node *at, const string &exit,
+GOOSE_IMPL void TypeCheck::RequireLinearConsumed(int base, const Node *at, const string &exit,
                                              FnSpec *ending) {
     if (!linearused || !reachable) return;
     for (auto i = (int)vars.size() - 1; i >= base; i--) {
@@ -450,7 +450,7 @@ inline void TypeCheck::RequireLinearConsumed(int base, const Node *at, const str
 
 // A scope's text ended: its variables die there, and the defers written in
 // it have run, so what they claimed is consumed from here on.
-inline void TypeCheck::LinearScopeEnd(const Scope &s, int scopeidx) {
+GOOSE_IMPL void TypeCheck::LinearScopeEnd(const Scope &s, int scopeidx) {
     if (!linearused || !reachable) return;
     auto &fr = frames.back();
     auto fnend = s.kind == SK_FN && !fr.isfunval && scopeidx == fr.scopebase;
@@ -467,7 +467,7 @@ inline void TypeCheck::LinearScopeEnd(const Scope &s, int scopeidx) {
 
 // A jump leaves the scopes from `fromscope` on: their defers run, so what
 // they claimed is consumed in the flow the jump carries.
-inline void TypeCheck::RunLinearClaims(int fromscope) {
+GOOSE_IMPL void TypeCheck::RunLinearClaims(int fromscope) {
     if (!linearused) return;
     for (auto i = fromscope; i < (int)scopes.size(); i++) {
         if (!scopes[i].linearclaims) continue;
@@ -482,7 +482,7 @@ inline void TypeCheck::RunLinearClaims(int fromscope) {
 // The paths joining after `construct` at `at` must agree on every linear
 // variable (Austral's rule): one consumed on some and held on others would
 // have no state the code after it could rely on.
-inline void TypeCheck::LinearAgree(Node *at, const char *construct) {
+GOOSE_IMPL void TypeCheck::LinearAgree(Node *at, const char *construct) {
     if (!linearused || !reachable) return;
     for (auto v : vars) {
         if (!v->linear || v->lin.state != LS_MIXED || v->lin.claim < 0) continue;
@@ -492,19 +492,19 @@ inline void TypeCheck::LinearAgree(Node *at, const char *construct) {
     }
 }
 
-inline void TypeCheck::ClearLinearEmpties() {
+GOOSE_IMPL void TypeCheck::ClearLinearEmpties() {
     for (auto v : vars) if (v->linear || v->linearborrow) v->lin.empty = 0;
 }
 
 // Code here, or a callee, may store a linear value into storage: nothing the
 // checker took for empty is known to be any more, and the body's callers
 // learn the same (FnSpec::fillslinear).
-inline void TypeCheck::NoteLinearFill(Node *) {
+GOOSE_IMPL void TypeCheck::NoteLinearFill(Node *) {
     if (auto spec = CurRealFrame().spec) spec->fillslinear = true;
     ClearLinearEmpties();
 }
 
-inline TypeCheck::LinearSnapshot TypeCheck::SaveLinear() {
+GOOSE_IMPL TypeCheck::LinearSnapshot TypeCheck::SaveLinear() {
     LinearSnapshot o;
     if (!linearused) return o;
     for (auto v : vars) if (v->linear || v->linearborrow) o.vars.push_back({ v, v->lin });
@@ -512,7 +512,7 @@ inline TypeCheck::LinearSnapshot TypeCheck::SaveLinear() {
     return o;
 }
 
-inline void TypeCheck::RestoreLinear(const LinearSnapshot &o) {
+GOOSE_IMPL void TypeCheck::RestoreLinear(const LinearSnapshot &o) {
     if (!linearused) return;
     for (auto &[v, f] : o.vars) v->lin = f;
     if (cur.linearfresh.size() > o.fresh) cur.linearfresh.resize(o.fresh);
@@ -525,7 +525,7 @@ inline void TypeCheck::RestoreLinear(const LinearSnapshot &o) {
 // seen emptied through it (VarDef::linearborrow). The path crosses no other
 // reference and no element, whose storage no variable answers for. `whole`:
 // the path is the variable itself.
-inline bool TypeCheck::LinearPath(Node *n, VarDef *&base, uint32_t &bits, bool &whole) {
+GOOSE_IMPL bool TypeCheck::LinearPath(Node *n, VarDef *&base, uint32_t &bits, bool &whole) {
     vector<string_view> names;
     while (auto d = Is<Dot>(n)) {
         names.push_back(d->name);
@@ -565,7 +565,7 @@ inline bool TypeCheck::LinearPath(Node *n, VarDef *&base, uint32_t &bits, bool &
 // An assignment writes over storage holding a linear value, which would drop
 // what is there: a variable that holds nothing takes a new value, a trusted
 // fn vouches for the slot it reuses, and anything else is a replace().
-inline bool TypeCheck::LinearAssign(Node *at, const LVal &lv, TypeExpr *target) {
+GOOSE_IMPL bool TypeCheck::LinearAssign(Node *at, const LVal &lv, TypeExpr *target) {
     if (!HoldsLinear(target)) return false;
     linearused = true;
     if (lv.var && lv.var->linear) {
@@ -609,7 +609,7 @@ inline bool TypeCheck::LinearAssign(Node *at, const LVal &lv, TypeExpr *target) 
 // A call whose callee may leave by a `return ... from` or a block's return
 // (FnSpec::needs) exits every function on the way to its target: none may
 // hold an unclaimed linear value across it.
-inline void TypeCheck::CallMayPropagate(Node *at, FnSpec *spec, string_view name) {
+GOOSE_IMPL void TypeCheck::CallMayPropagate(Node *at, FnSpec *spec, string_view name) {
     if (!linearused || !reachable || !spec || spec->needs.empty()) return;
     auto base = (int)vars.size();
     for (auto t : spec->needs)
@@ -629,7 +629,7 @@ inline void TypeCheck::CallMayPropagate(Node *at, FnSpec *spec, string_view name
 // take(place): the linear value a place holds, leaving the place empty (§4.6
 // of the design note): an optional reference's null, a slice's empty run,
 // each linear field of a struct.
-inline Val TypeCheck::CheckTake(Call *c, vector<Node *> &args) {
+GOOSE_IMPL Val TypeCheck::CheckTake(Call *c, vector<Node *> &args) {
     linearused = true;
     auto lv = CheckLValue(args[0]);
     auto t = lv.var ? lv.var->type : lv.type;
@@ -699,7 +699,7 @@ inline Val TypeCheck::CheckTake(Call *c, vector<Node *> &args) {
 
 // replace(place, v): stores v in a place holding a linear value and gives
 // back what was there, for the caller to consume.
-inline Val TypeCheck::CheckReplace(Call *c, vector<Node *> &args) {
+GOOSE_IMPL Val TypeCheck::CheckReplace(Call *c, vector<Node *> &args) {
     linearused = true;
     auto lv = CheckLValue(args[0]);
     auto t = lv.var ? lv.var->type : lv.type;

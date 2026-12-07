@@ -1,0 +1,28 @@
+// Goose compiler — optimizer, par check & audit translation unit.
+#include "tu_common.h"
+#include "optimize.h"
+#include "optimize_basecase.h"
+#include "optimize_tre.h"
+#include "optimize_loops.h"
+#include "optimize_reassoc.h"
+#include "par.h"
+#include "audit.h"
+
+namespace goose {
+
+void RunParCheck(Ast &ast) {
+    ParCheck(ast).Run();
+}
+
+void RunAuditReport(Ast &ast, FILE *msgs) {
+    AuditReport(ast, msgs);
+}
+
+OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs) {
+    Optimizer opt(ast, optlevel);
+    if (dumpspecs) opt.DumpSpecs(*dumpspecs);
+    return { opt.inlined, opt.basecases, opt.folded, opt.propagated,
+             opt.tailloops, opt.reassociated };
+}
+
+}  // namespace goose

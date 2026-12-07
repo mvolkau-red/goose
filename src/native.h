@@ -186,7 +186,7 @@ inline string SymbolTableSource(const string &pkgname, const vector<string> &nam
 // gs_rref (spec §7.10). Every native part's C finds it in the part's build
 // directory, under include/.
 inline string GooseHeader() {
-    for (auto &rf : runtime_files)
+    for (auto &rf : RuntimeFiles())
         if (string_view(rf.name) == "goose.h") return string(rf.text);
     return {};
 }

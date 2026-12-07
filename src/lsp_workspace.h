@@ -319,16 +319,14 @@ struct Workspace {
                 TypeCheckProgram(ast, false, true);
                 an->Build();
                 if (!ast.errors.empty()) return 0;
-                ParCheck(ast).Run();
+                RunParCheck(ast);
                 if (!ast.errors.empty()) return 0;
                 Purity(ast).Run();
                 if (!ast.errors.empty()) return 0;
                 // At the level a run or build defaults to (DEFAULTOPTLEVEL),
                 // so that the checkfree verdicts here are theirs.
-                Optimizer opt(ast, DEFAULTOPTLEVEL);
-                BCE bce(ast);
-                bce.RunAll();
-                if (!bce.checkfreefails.empty()) throw bce.CheckfreeError();
+                RunOptimizer(ast, DEFAULTOPTLEVEL);
+                RunBcePass(ast, false);
                 return 0;
             });
         } catch (CompileError &e) {

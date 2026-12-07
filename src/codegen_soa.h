@@ -13,7 +13,7 @@ namespace goose {
 // The columns of the row struct `row`: which of its fields have a run (the
 // others have no bytes), their element sizes, and the name of the table the
 // runtime places them by.
-inline const CodeGen::ColInfo &CodeGen::Cols(TypeExpr *row) {
+GOOSE_IMPL const CodeGen::ColInfo &CodeGen::Cols(TypeExpr *row) {
     auto si = SI(row);
     auto it = colinfos.find(si);
     if (it != colinfos.end()) return it->second;
@@ -37,20 +37,20 @@ inline const CodeGen::ColInfo &CodeGen::Cols(TypeExpr *row) {
 }
 
 // Column k's address, given column 0's.
-inline string CodeGen::ColPtr(const string &base, int k) {
+GOOSE_IMPL string CodeGen::ColPtr(const string &base, int k) {
     if (k == 0) return base;
     return cat("(*(uint8_t **)((uint8_t *)(", base, ") - ", 8 * k, "))");
 }
 
 // Field f of the row at index `ix`, as a C lvalue in its column.
-inline string CodeGen::ColLv(TypeExpr *row, const string &base, const string &ix, int f) {
+GOOSE_IMPL string CodeGen::ColLv(TypeExpr *row, const string &base, const string &ix, int f) {
     auto &ci = Cols(row);
     auto ft = SI(row)->ftypes[f];
     return cat("(((", CT(ft), " *)(", ColPtr(base, ci.idx[f]), "))[", ix, "])");
 }
 
 // The row at `ix` as a C value of the row struct, read from every column.
-inline string CodeGen::ColGather(TypeExpr *row, const string &base, const string &ix) {
+GOOSE_IMPL string CodeGen::ColGather(TypeExpr *row, const string &base, const string &ix) {
     auto &ci = Cols(row);
     auto si = SI(row);
     string init;
@@ -63,7 +63,7 @@ inline string CodeGen::ColGather(TypeExpr *row, const string &base, const string
 // Stores the row value `val` (a C name of the row type) at `ix`, the last
 // column first: a row past the end of the region faults in the guard gap
 // before it can overwrite another column.
-inline void CodeGen::ColScatter(TypeExpr *row, const string &base, const string &ix,
+GOOSE_IMPL void CodeGen::ColScatter(TypeExpr *row, const string &base, const string &ix,
                                 const string &val) {
     auto &ci = Cols(row);
     auto si = SI(row);
@@ -76,7 +76,7 @@ inline void CodeGen::ColScatter(TypeExpr *row, const string &base, const string 
 // An index at which a column's run is addressed from: the bounds check of
 // `ix` (a bounds-checked row index, already an expression of no side effect)
 // and the array's base are read once, so every column shares them.
-inline CodeGen::Loc CodeGen::ColRowLoc(const Loc &lv, TypeExpr *row, const string &base,
+GOOSE_IMPL CodeGen::Loc CodeGen::ColRowLoc(const Loc &lv, TypeExpr *row, const string &base,
                                        const string &ix) {
     Loc r;
     r.t = row;
@@ -94,7 +94,7 @@ inline CodeGen::Loc CodeGen::ColRowLoc(const Loc &lv, TypeExpr *row, const strin
 // Places the columns of the array of type `arr` at the top of stack `stk`,
 // where its header `hdr` was pointed; `write` false only finds the base again
 // for a header whose columns another call placed (GenConstruct).
-inline void CodeGen::EmitColsPlace(TypeExpr *arr, const string &hdr, const string &stk,
+GOOSE_IMPL void CodeGen::EmitColsPlace(TypeExpr *arr, const string &hdr, const string &/*stk*/,
                                    const string &at, bool write) {
     auto &ci = Cols(arr->arr->sub);
     auto e = T();
@@ -106,7 +106,7 @@ inline void CodeGen::EmitColsPlace(TypeExpr *arr, const string &hdr, const strin
 // Places an soa array at the top of `stk` as a copy of the one at
 // `srcbase` with `srclen` rows, behind header `hdr` (the count is the
 // caller's).
-inline void CodeGen::EmitColsCopy(TypeExpr *arr, const string &hdr, const string &stk,
+GOOSE_IMPL void CodeGen::EmitColsCopy(TypeExpr *arr, const string &hdr, const string &stk,
                                   const string &srcbase, const string &srclen) {
     auto &ci = Cols(arr->arr->sub);
     auto at = T();
@@ -120,7 +120,7 @@ inline void CodeGen::EmitColsCopy(TypeExpr *arr, const string &hdr, const string
 // What a scope that declares the value of type t, whose header's base is
 // `base` and which starts at the top of `stk`, restores the stack to: the top
 // as it is now, where the value's columns are placed higher up than that.
-inline string CodeGen::ColsWatermark(TypeExpr *t, const string &base, const string &stk) {
+GOOSE_IMPL string CodeGen::ColsWatermark(TypeExpr *t, const string &base, const string &stk) {
     if (!IsColsArr(t) && !(IsFrameObj(t) && IsColsArr(FoTailArr(t)))) return base;
     auto wm = T();
     L("uint8_t *", wm, " = ", Top(stk), ";");
@@ -130,7 +130,7 @@ inline string CodeGen::ColsWatermark(TypeExpr *t, const string &base, const stri
 // The header of the soa array local `name` of type t (an array, or a frame
 // object ending in one), noted with the scope that declares it, which a call
 // that can reach trim_memory hands to the runtime.
-inline void CodeGen::SaveColsNote(bool forlocal, TypeExpr *t, const string &name) {
+GOOSE_IMPL void CodeGen::SaveColsNote(bool forlocal, TypeExpr *t, const string &name) {
     if (!IsColsArr(t) && !(IsFrameObj(t) && IsColsArr(FoTailArr(t)))) return;
     auto hdr = IsColsArr(t) ? name : FoTailHdr(t, name);
     for (auto i = (int)cscopes.size() - 1; i >= 0; i--) {
@@ -143,7 +143,7 @@ inline void CodeGen::SaveColsNote(bool forlocal, TypeExpr *t, const string &name
 // Before a call that can reach trim_memory (SFunction::readsalltops): notes
 // every soa array live in this function, and the globals', and returns the
 // mark to release them to after the call (gs_cols_release); empty if none.
-inline string CodeGen::EmitColsNotes() {
+GOOSE_IMPL string CodeGen::EmitColsNotes() {
     vector<string> hdrs;
     for (auto &sc : cscopes) for (auto &h : sc.colhdrs) hdrs.push_back(h);
     for (auto &[vd, name] : gnames) {
@@ -161,7 +161,7 @@ inline string CodeGen::EmitColsNotes() {
 
 // The slice of the column a Dot names (Dot::colidx): a view of the run, as
 // long as the array.
-inline string CodeGen::GenColumn(Dot *d) {
+GOOSE_IMPL string CodeGen::GenColumn(Dot *d) {
     auto lv = GenLoc(d->obj);
     if (lv.t->kind == TY_REF) DerefLoc(lv);
     auto row = lv.t->arr->sub;
@@ -181,7 +181,7 @@ inline string CodeGen::GenColumn(Dot *d) {
 // The row value `n`, evaluated before any column is written, as a C name.
 // (Pool-relative references in it are offsets from the pool, which a column
 // holds as a field does: ElemValue would have it built where it stays.)
-inline string CodeGen::RowValue(Node *n, TypeExpr *row) {
+GOOSE_IMPL string CodeGen::RowValue(Node *n, TypeExpr *row) {
     auto x = GenXD(n, row);
     return Is<Ident>(n) && IsCName(x) ? x : Snapshot(row, x);
 }
@@ -189,7 +189,7 @@ inline string CodeGen::RowValue(Node *n, TypeExpr *row) {
 // A row operation on an array of an soa struct: push, pop, pop_n, resize,
 // clear and append, each a loop or a store per column (the checker keeps
 // every other member off it).
-inline vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line ln) {
+GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line ln) {
     auto lv = RecvLoc(an[0]);
     auto v = ArrayView(lv);
     auto row = lv.t->arr->sub;
@@ -297,7 +297,7 @@ inline vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line ln) 
 
 // The rows of the array literal `al` stored from row `from` on: each element
 // evaluated, then scattered, or the one fill row to every row.
-inline void CodeGen::ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base, const string &from) {
+GOOSE_IMPL void CodeGen::ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base, const string &from) {
     auto &ci = Cols(row);
     auto si = SI(row);
     if (al->fillval) {
@@ -323,7 +323,7 @@ inline void CodeGen::ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base
 // the top of `stk`, where the header's base was pointed; any other source (a
 // call, or a branch building one) places them wherever it builds, and the
 // header's base is found again from the place the construction began.
-inline bool CodeGen::GenColsConstruct(Node *n, const string &stk, TypeExpr *t,
+GOOSE_IMPL bool CodeGen::GenColsConstruct(Node *n, const string &stk, TypeExpr *t,
                                       const string &lenlv) {
     if (colsnext) {
         colsnext = false;

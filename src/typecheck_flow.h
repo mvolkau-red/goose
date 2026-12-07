@@ -10,7 +10,7 @@ namespace goose {
 // Scopes, variables, and flow state (definite assignment + optional
 // narrowing, merged at control-flow joins).
 
-inline void TypeCheck::PushScope(int kind, Node *node) {
+GOOSE_IMPL void TypeCheck::PushScope(int kind, Node *node) {
     Scope s;
     s.kind = kind;
     s.serial = ++scopeserial;
@@ -20,7 +20,7 @@ inline void TypeCheck::PushScope(int kind, Node *node) {
     scopes.push_back(s);
 }
 
-inline void TypeCheck::PopScope() {
+GOOSE_IMPL void TypeCheck::PopScope() {
     auto &s = scopes.back();
     LinearScopeEnd(s, (int)scopes.size() - 1);
     // A `var x = []` that nothing ever pushed into has no type to give
@@ -39,7 +39,7 @@ inline void TypeCheck::PopScope() {
 // the tail of a struct or of a variant type's payload (elements are never
 // resizable, §3.3). An enum's payloads are left out: a resizable ADT's are
 // never bound by reference (§8.1), so no reference reaches into one.
-inline bool TypeCheck::ContainsGrowShrink(TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::ContainsGrowShrink(TypeExpr *t) {
     switch (t->kind) {
         case TY_ARRAY: return t->arr->akind == A_GROWSHRINK;
         case TY_STRUCT: case TY_VARIANT:
@@ -51,7 +51,7 @@ inline bool TypeCheck::ContainsGrowShrink(TypeExpr *t) {
 
 // The resizable array a value of type t holds: t itself, or the tail of a
 // struct or of a variable ADT's payload (§3.4); null if there is none.
-inline TypeExpr *TypeCheck::ResizableArrayIn(TypeExpr *t) {
+GOOSE_IMPL TypeExpr *TypeCheck::ResizableArrayIn(TypeExpr *t) {
     if (ClassOf(t) != SC_RESIZABLE) return nullptr;
     if (t->kind == TY_ARRAY) return t;
     TypeExpr *arr = nullptr;
@@ -61,13 +61,13 @@ inline TypeExpr *TypeCheck::ResizableArrayIn(TypeExpr *t) {
 
 // Whether references rooted at r may point into a grow-shrink array
 // (§5.2): r holds one, or stands for a call-site root that does.
-inline bool TypeCheck::IsGrowShrinkRoot(VarDef *r) {
+GOOSE_IMPL bool TypeCheck::IsGrowShrinkRoot(VarDef *r) {
     return r && (r->growshrink || (r->type && ContainsGrowShrink(r->type)));
 }
 
 // The element types of the grow-shrink arrays a value of type t holds by
 // value, where ContainsGrowShrink finds them.
-inline void TypeCheck::GrowShrinkElems(TypeExpr *t, vector<TypeExpr *> &out) {
+GOOSE_IMPL void TypeCheck::GrowShrinkElems(TypeExpr *t, vector<TypeExpr *> &out) {
     switch (t->kind) {
         case TY_ARRAY:
             if (t->arr->akind == A_GROWSHRINK) out.push_back(t->arr->sub);
@@ -83,7 +83,7 @@ inline void TypeCheck::GrowShrinkElems(TypeExpr *t, vector<TypeExpr *> &out) {
 // Whether a grow-shrink array inside a value of type t can hold an `of`
 // by value: the storage a reference to `of` rooted at that value could
 // point into and a shrink could then reuse.
-inline bool TypeCheck::GrowShrinkContains(TypeExpr *t, TypeExpr *of) {
+GOOSE_IMPL bool TypeCheck::GrowShrinkContains(TypeExpr *t, TypeExpr *of) {
     vector<TypeExpr *> elems;
     GrowShrinkElems(t, elems);
     for (auto e : elems)
@@ -96,7 +96,7 @@ inline bool TypeCheck::GrowShrinkContains(TypeExpr *t, TypeExpr *of) {
 // that array's elements can contain an `of`. A slice key read back out of
 // a dictionary's slots points into text the caller keeps, never into the
 // slots themselves, so it is not the kind of reference the rule is about.
-inline bool TypeCheck::GrowShrinkCanHold(VarDef *r, TypeExpr *of) {
+GOOSE_IMPL bool TypeCheck::GrowShrinkCanHold(VarDef *r, TypeExpr *of) {
     if (!IsGrowShrinkRoot(r)) return false;
     if (!of) return true;
     if (r->type) return GrowShrinkContains(r->type, of);
@@ -114,7 +114,7 @@ inline bool TypeCheck::GrowShrinkCanHold(VarDef *r, TypeExpr *of) {
 // bounds may point into a grow-shrink array in what r's references lead to
 // (BoundReach): one whose elements can contain an `of`, or one a byte view
 // can cover.
-inline bool TypeCheck::BoundReachesGrowShrink(VarDef *r, TypeExpr *of, bool byteview) {
+GOOSE_IMPL bool TypeCheck::BoundReachesGrowShrink(VarDef *r, TypeExpr *of, bool byteview) {
     vector<TypeExpr *> reach;
     BoundReach(r, reach);
     for (auto t : reach)
@@ -126,7 +126,7 @@ inline bool TypeCheck::BoundReachesGrowShrink(VarDef *r, TypeExpr *of, bool byte
 // Whether the reference or slice v of type t rooted at root, or for a holder
 // any reference it holds, may point into a grow-shrink array by what the
 // root holds: what §5.2 keeps out of every field, element and global.
-inline bool TypeCheck::IntoGrowShrink(const Prov &v, VarDef *root, TypeExpr *t, bool holder) {
+GOOSE_IMPL bool TypeCheck::IntoGrowShrink(const Prov &v, VarDef *root, TypeExpr *t, bool holder) {
     vector<TypeExpr *> pointees;
     if (holder) RefPointees(t, pointees); else pointees.push_back(PointeeOf(t));
     auto intogs = v.byteview && IsGrowShrinkRoot(root) && MayBeViewed(root);
@@ -141,7 +141,7 @@ inline bool TypeCheck::IntoGrowShrink(const Prov &v, VarDef *root, TypeExpr *t, 
 // slot, since what was never points into one (RootAlt::slotread), or, for a
 // reference to a slice, one that slice may point into. A byte view counts
 // the arrays a bound leads to only where no slot held it (Prov::freshview).
-inline VarDef *TypeCheck::GrowShrinkTaint(const Prov &p, TypeExpr *t, bool *reach) {
+GOOSE_IMPL VarDef *TypeCheck::GrowShrinkTaint(const Prov &p, TypeExpr *t, bool *reach) {
     if (!t || !IsRefOrSlice(t)) return nullptr;
     for (auto &a : p.alts) {
         if (a.slotread) continue;
@@ -161,7 +161,7 @@ inline VarDef *TypeCheck::GrowShrinkTaint(const Prov &p, TypeExpr *t, bool *reac
 // holds may. A holder's references were each checked where they were stored,
 // so what a root that only bounds them leads to says nothing more, and those
 // of one read out of a field or an element lie there still.
-inline VarDef *TypeCheck::StoredIntoGrowShrink(const Val &v, const Roots &roots, TypeExpr *t,
+GOOSE_IMPL VarDef *TypeCheck::StoredIntoGrowShrink(const Val &v, const Roots &roots, TypeExpr *t,
                                                bool holder, bool *reach) {
     if (holder) {
         for (auto &a : roots.alts)
@@ -180,7 +180,7 @@ inline VarDef *TypeCheck::StoredIntoGrowShrink(const Val &v, const Roots &roots,
 // (Prov::intogs), a parameter's class or the parameter where the argument
 // may. `reach`: root only bounds the reference, and the array is one root
 // leads to (GrowShrinkTaint).
-inline string TypeCheck::NeverStoredError(VarDef *root, bool may, bool reach) {
+GOOSE_IMPL string TypeCheck::NeverStoredError(VarDef *root, bool may, bool reach) {
     auto stored = ": such a reference lives in a variable, is passed down or returned, and "
                   "is never stored (§5.2)";
     if (reach)
@@ -196,7 +196,7 @@ inline string TypeCheck::NeverStoredError(VarDef *root, bool may, bool reach) {
 // "reached through p's references": where the grow-shrink array a root that
 // only bounds a reference leads to is, as a diagnostic names it; for a
 // parameter's class, the caller's storage behind the parameter.
-inline string TypeCheck::ReachedThroughStr(VarDef *root) {
+GOOSE_IMPL string TypeCheck::ReachedThroughStr(VarDef *root) {
     return root->type ? cat("reached through ", root->name, "'s references")
                       : cat("reached through the caller's storage behind ", root->name);
 }
@@ -207,12 +207,12 @@ inline string TypeCheck::ReachedThroughStr(VarDef *root) {
 // parameter class root has no type: it stands for every call site its
 // specialization serves, not only the one recorded in classfrom, so it may
 // always be viewed.
-inline bool TypeCheck::MayBeViewed(VarDef *r) {
+GOOSE_IMPL bool TypeCheck::MayBeViewed(VarDef *r) {
     if (!r || !r->type || IsRefOrSlice(r->type)) return true;
     return Viewable(LoadType(r->type));
 }
 
-inline bool TypeCheck::Viewable(TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::Viewable(TypeExpr *t) {
     if (t->kind == TY_ARRAY) {
         string why;
         return ImageSafe(t->arr->sub, why) || Viewable(t->arr->sub);
@@ -228,7 +228,7 @@ inline bool TypeCheck::Viewable(TypeExpr *t) {
 // `bound` where root only bounds it), a view the storage of a parameter's
 // class held leads where that storage's views do (ClassReadMayPointInto),
 // but for a `var`, as HeldRefsMayPointInto takes one.
-inline bool TypeCheck::RefMayPointInto(VarDef *v, VarDef *root, bool growonly, TypeExpr *bound) {
+GOOSE_IMPL bool TypeCheck::RefMayPointInto(VarDef *v, VarDef *root, bool growonly, TypeExpr *bound) {
     if (v->refrootknown) {
         for (auto &a : v->ref.alts) {
             if (DifferentComponents(a.root, a.exact || a.projected, root, !bound)) continue;
@@ -249,7 +249,7 @@ inline bool TypeCheck::RefMayPointInto(VarDef *v, VarDef *root, bool growonly, T
 // stores its callers made there being theirs to judge (NoteLiveViews). What
 // a rendering walks in place (`inplace`) follows a reference to a whole
 // resizable value into it.
-inline bool TypeCheck::ClassReadMayPointInto(VarDef *cls, VarDef *root, TypeExpr *bound,
+GOOSE_IMPL bool TypeCheck::ClassReadMayPointInto(VarDef *cls, VarDef *root, TypeExpr *bound,
                                              bool inplace) {
     auto arrtype = ShrunkType(root, bound);
     Line where;
@@ -262,7 +262,7 @@ inline bool TypeCheck::ClassReadMayPointInto(VarDef *cls, VarDef *root, TypeExpr
 // rebind could since have retargeted (§9.2), or it is not bound yet and may
 // commit to any array at its depth or outside -- unless this is a discovery
 // pass of a loop, whose next pass sees the binding (CheckLoopPasses).
-inline bool TypeCheck::RefMayRetarget(VarDef *v, VarDef *root) {
+GOOSE_IMPL bool TypeCheck::RefMayRetarget(VarDef *v, VarDef *root) {
     if (!v->refrootknown) return !UnboundIsBottom() && Depth(v) >= Depth(root);
     return v->isvar && Depth(v->ref.Root()) == Depth(root);
 }
@@ -271,7 +271,7 @@ inline bool TypeCheck::RefMayRetarget(VarDef *v, VarDef *root) {
 // or a global is a slot read (Prov::slotread): anything but a relative
 // reference, which points within the array that holds it, a grow-shrink one
 // included.
-inline bool TypeCheck::SlotReadable(TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::SlotReadable(TypeExpr *t) {
     return t->kind == TY_SLICE || (t->kind == TY_REF && t->ref->lenstorage < 0);
 }
 
@@ -297,7 +297,7 @@ inline bool TypeCheck::SlotReadable(TypeExpr *t) {
 // reference, with anything at that depth or outside it; there, as behind a
 // `var` reference or slice, an inexact one or any other parameter's class,
 // which stands for a slot of the caller's, the root only bounds the array.
-inline bool TypeCheck::HeldRefsMayPointInto(VarDef *v, const Prov &p, TypeExpr *t,
+GOOSE_IMPL bool TypeCheck::HeldRefsMayPointInto(VarDef *v, const Prov &p, TypeExpr *t,
                                             VarDef *root, TypeExpr *bound, bool growonly) {
     auto slice = t->kind == TY_SLICE;
     auto sub = slice ? t->sub : t->ref->sub;
@@ -423,7 +423,7 @@ inline bool TypeCheck::HeldRefsMayPointInto(VarDef *v, const Prov &p, TypeExpr *
 // the reference says it all: a writable one is only ever made to a slot
 // whose slice is writable or typed `const` (CheckRefOf, AutoRef), and a
 // slice a field or an element holds is as writable as the slot's type says.
-inline Prov TypeCheck::SlotView(const Prov &p, TypeExpr *slice) {
+GOOSE_IMPL Prov TypeCheck::SlotView(const Prov &p, TypeExpr *slice) {
     Prov out = p;
     out.alts.clear();
     if (slice->cq) out.writable = false;
@@ -473,7 +473,7 @@ inline Prov TypeCheck::SlotView(const Prov &p, TypeExpr *slice) {
 // available through it only where its type carries the freelist (§5.4).
 // Bound to places at the classes of an activation only, it is a fact for
 // that activation's loops and rounds, as a rebind is (AddBinding).
-inline void TypeCheck::BindProv(VarDef *vd, const Prov &p) {
+GOOSE_IMPL void TypeCheck::BindProv(VarDef *vd, const Prov &p) {
     vd->ref = p;
     vd->ref.reached = nullptr;
     if (!vd->type || !CarriesPool(vd->type)) vd->ref.reusable = 0;
@@ -487,7 +487,7 @@ inline void TypeCheck::BindProv(VarDef *vd, const Prov &p) {
 // Null commits the variable to nothing. A value that points nowhere yet
 // (Roots::unknown) binds the variable to nowhere yet: its reads are that,
 // and its next binding is its first.
-inline void TypeCheck::BindRefProvenance(VarDef *vd, const Val &v) {
+GOOSE_IMPL void TypeCheck::BindRefProvenance(VarDef *vd, const Val &v) {
     if (v.isnull) return;
     if (v.None()) {
         if (vd->refrootknown && vd->ref.Unknown()) return;   // As it was.
@@ -501,7 +501,7 @@ inline void TypeCheck::BindRefProvenance(VarDef *vd, const Val &v) {
 
 // A global `var` of reference or slice type, but for a self-relative one,
 // which holds only null (§3.9): any function may bind it.
-inline bool TypeCheck::BoundAnywhere(VarDef *vd) {
+GOOSE_IMPL bool TypeCheck::BoundAnywhere(VarDef *vd) {
     auto t = vd->type;
     return vd->isglobal && vd->isvar && t && IsRefOrSlice(t) &&
            !IsSelfRelRef(t);
@@ -517,7 +517,7 @@ inline bool TypeCheck::BoundAnywhere(VarDef *vd) {
 // rule keeping every binding of a global out of a grow-shrink array (§5.2,
 // FitsAt and CheckBindingRoot), so no global holding one that can hold the
 // pointee is among them.
-inline Prov TypeCheck::GlobalVarRead(VarDef *vd) {
+GOOSE_IMPL Prov TypeCheck::GlobalVarRead(VarDef *vd) {
     auto t = vd->type;
     Prov p = vd->ref;
     Roots self;
@@ -542,7 +542,7 @@ inline Prov TypeCheck::GlobalVarRead(VarDef *vd) {
 // rounds around it (NoteFact); a global's in the initializers; and a global
 // `let`'s, which only its initializer binds. It has no roots there, as the
 // literal has none (§9.5). Anything else is the temp sentinel.
-inline Prov TypeCheck::RefProvOf(VarDef *vd) {
+GOOSE_IMPL Prov TypeCheck::RefProvOf(VarDef *vd) {
     if (BoundAnywhere(vd) && CurRealFrame().spec) return GlobalVarRead(vd);
     Prov p = vd->ref;
     if (!vd->refrootknown) {
@@ -567,7 +567,7 @@ inline Prov TypeCheck::RefProvOf(VarDef *vd) {
     return p;
 }
 
-inline VarDef *TypeCheck::ResetLocal(VarDef *previous) {
+GOOSE_IMPL VarDef *TypeCheck::ResetLocal(VarDef *previous) {
     if (!previous) return ast.NewVarDef();
     // Cached nested specializations capture this identity. Recompute its
     // checking state, but retain the capture discovered on an earlier pass,
@@ -595,7 +595,7 @@ inline VarDef *TypeCheck::ResetLocal(VarDef *previous) {
     return previous;
 }
 
-inline VarDef *TypeCheck::RootComponent(VarDef *owner, TypeExpr *t, int field) {
+GOOSE_IMPL VarDef *TypeCheck::RootComponent(VarDef *owner, TypeExpr *t, int field) {
     t = ast.PlainOf(t); // Qualifiers change access, not storage identity.
     auto si = GetStructInst(t);
     assert(si->st->isroot && owner);
@@ -649,7 +649,7 @@ inline VarDef *TypeCheck::RootComponent(VarDef *owner, TypeExpr *t, int field) {
     return c;
 }
 
-inline Roots TypeCheck::ProjectRoots(const Roots &parents, TypeExpr *t, int field) {
+GOOSE_IMPL Roots TypeCheck::ProjectRoots(const Roots &parents, TypeExpr *t, int field) {
     Roots out;
     out.unknown = parents.unknown;
     for (auto a : parents.alts) {
@@ -690,7 +690,7 @@ inline Roots TypeCheck::ProjectRoots(const Roots &parents, TypeExpr *t, int fiel
 }
 
 // Find the argument naming a class or an ancestor of a projected class.
-inline int TypeCheck::ClassParam(FnSpec *spec, VarDef *root, bool &view) {
+GOOSE_IMPL int TypeCheck::ClassParam(FnSpec *spec, VarDef *root, bool &view) {
     for (auto r = root; r; r = r->componentowner)
         for (size_t p = 0; p < spec->params.size(); p++) {
             view = ViewClassOf(spec, p) == r;
@@ -699,14 +699,14 @@ inline int TypeCheck::ClassParam(FnSpec *spec, VarDef *root, bool &view) {
     return -1;
 }
 
-inline Roots TypeCheck::ProjectClass(VarDef *root, VarDef *base, const Roots &args) {
+GOOSE_IMPL Roots TypeCheck::ProjectClass(VarDef *root, VarDef *base, const Roots &args) {
     if (root == base) return args;
     assert(root && root->componentowner);
     return ProjectRoots(ProjectClass(root->componentowner, base, args),
                         root->componentbase, root->componentfield);
 }
 
-inline Roots TypeCheck::MapClass(FnSpec *spec, VarDef *root, const vector<Val> &args) {
+GOOSE_IMPL Roots TypeCheck::MapClass(FnSpec *spec, VarDef *root, const vector<Val> &args) {
     bool view = false;
     auto p = ClassParam(spec, root, view);
     if (p < 0 || p >= (int)args.size()) return RootsOf(root);
@@ -715,7 +715,7 @@ inline Roots TypeCheck::MapClass(FnSpec *spec, VarDef *root, const vector<Val> &
                                         : ClassArgRoots(spec->argtypes[p], args[p]));
 }
 
-inline VarDef *TypeCheck::NewVar(string_view name, TypeExpr *type, Line l, bool isvar,
+GOOSE_IMPL VarDef *TypeCheck::NewVar(string_view name, TypeExpr *type, Line l, bool isvar,
                                 VarDef *previous) {
     auto vd = ResetLocal(previous);
     vd->name = name;
@@ -733,7 +733,7 @@ inline VarDef *TypeCheck::NewVar(string_view name, TypeExpr *type, Line l, bool 
 // globals, in the namespace order of docs/design/namespaces.md, unless a type
 // parameter or nested function of the name hides them (§11.1). What a body
 // finds outside its own scopes, at `use`, is part of its key (NoteEnvRead).
-inline VarDef *TypeCheck::LookupVar(string_view name, string_view ns, Node *use) {
+GOOSE_IMPL VarDef *TypeCheck::LookupVar(string_view name, string_view ns, Node *use) {
     auto top = (int)frames.size() - 1;
     for (auto i = (int)vars.size() - 1; i >= frames[top].varbase; i--)
         if (vars[i]->name == name) return vars[i];
@@ -758,7 +758,7 @@ inline VarDef *TypeCheck::LookupVar(string_view name, string_view ns, Node *use)
 // (§11.1): a type parameter, whatever it is bound to, or a nested function,
 // either of which hides the globals and functions of the name. Null for
 // neither: the name resolves in the namespace, then globally.
-inline const char *TypeCheck::ScopeNameKind(string_view name) {
+GOOSE_IMPL const char *TypeCheck::ScopeNameKind(string_view name) {
     const FnValBind *fn;
     if (LookupTypeParam(name, fn) || fn) return "type parameter";
     if (LookupLocalFn(name)) return "nested function";
@@ -772,7 +772,7 @@ inline const char *TypeCheck::ScopeNameKind(string_view name) {
 // such a type parameter of a function around it. Such a name in a default
 // is an error, not the global or function of that name. `fnonly`: a function
 // is looked up (a member call), which no variable of the name would be.
-inline void TypeCheck::DefaultScopeName(string_view name, Node *at, bool fnonly) {
+GOOSE_IMPL void TypeCheck::DefaultScopeName(string_view name, Node *at, bool fnonly) {
     if (name.find("::") != string_view::npos) return;
     auto fi = (int)frames.size() - 1;
     while (fi >= 0 && !frames[fi].decl && !frames[fi].defaultfn) fi = frames[fi].lexframe;
@@ -819,7 +819,7 @@ inline void TypeCheck::DefaultScopeName(string_view name, Node *at, bool fnonly)
 // innermost block declaring one are its overload set, where of several with
 // the same parameter types the latest declared at or before this point
 // wins, then the first after it (LookupLocalFns).
-inline void TypeCheck::DeclareLocalFn(FnDecl *fd) {
+GOOSE_IMPL void TypeCheck::DeclareLocalFn(FnDecl *fd) {
     for (auto &p : fd->sf->params)
         if (p.type) ConstNamesIn(p.type);
     for (auto t : fd->sf->rets) ConstNamesIn(t);
@@ -860,7 +860,7 @@ inline void TypeCheck::DeclareLocalFn(FnDecl *fd) {
 // The frame whose vars the above may address next: used to find a spec's
 // frame index for lexparent chains. A function value's body environment
 // (FnSpec::isfunval) is the frame checking the body.
-inline int TypeCheck::FrameOfSpec(FnSpec *sp) {
+GOOSE_IMPL int TypeCheck::FrameOfSpec(FnSpec *sp) {
     for (auto i = (int)frames.size() - 1; i >= 0; i--)
         if (frames[i].isfunval ? frames[i].lexspec == sp : frames[i].spec == sp) return i;
     return -1;
@@ -871,7 +871,7 @@ inline int TypeCheck::FrameOfSpec(FnSpec *sp) {
 // body's check has ended (yielded as its value), and then continues in the
 // nearest environment around the body still being checked, as one a
 // finished block declared does.
-inline int TypeCheck::LexFrame(FnSpec *env) {
+GOOSE_IMPL int TypeCheck::LexFrame(FnSpec *env) {
     auto fi = FrameOfSpec(env);
     while (fi < 0 && env && env->isfunval) fi = FrameOfSpec(env = env->lexparent);
     return fi;
@@ -880,19 +880,19 @@ inline int TypeCheck::LexFrame(FnSpec *env) {
 // The same for a specialization of sf in env. A global initializer's frame
 // has no environment, so a function declared right in it has none either,
 // as a top-level function has none, and continues in that frame, 0.
-inline int TypeCheck::LexFrame(FnSpec *env, SFunction *sf) {
+GOOSE_IMPL int TypeCheck::LexFrame(FnSpec *env, SFunction *sf) {
     return env ? LexFrame(env) : sf->isnested ? 0 : -1;
 }
 
 // The same for a function value's body: a block written in a global
 // initializer continues in its frame too.
-inline int TypeCheck::LexFrame(const FnValBind &fb) {
+GOOSE_IMPL int TypeCheck::LexFrame(const FnValBind &fb) {
     return fb.named ? LexFrame(fb.env, fb.named) : fb.env ? LexFrame(fb.env) : 0;
 }
 
 // The frame scope index s belongs to: the innermost one whose scopes start
 // at or below it.
-inline int TypeCheck::FrameOfScope(int s) {
+GOOSE_IMPL int TypeCheck::FrameOfScope(int s) {
     for (auto fi = (int)frames.size() - 1; fi > 0; fi--)
         if (frames[fi].scopebase <= s) return fi;
     return 0;
@@ -901,7 +901,7 @@ inline int TypeCheck::FrameOfScope(int s) {
 // Whether code checked in frame fi can name the variables of frame target:
 // fi is that frame, or nested in it lexically, as the bodies of the nested
 // functions declared and the function values written there are (§7.5, §7.6).
-inline bool TypeCheck::NamesFrame(int fi, int target) {
+GOOSE_IMPL bool TypeCheck::NamesFrame(int fi, int target) {
     for (; fi >= 0; fi = frames[fi].lexframe)
         if (fi == target) return true;
     return false;
@@ -909,17 +909,17 @@ inline bool TypeCheck::NamesFrame(int fi, int target) {
 
 // The specialization of the named function a lexical environment is in
 // (null at globals): a function value's body is in the one it was written in.
-inline FnSpec *TypeCheck::NamedSpec(FnSpec *env) {
+GOOSE_IMPL FnSpec *TypeCheck::NamedSpec(FnSpec *env) {
     while (env && env->isfunval) env = env->lexparent;
     return env;
 }
 
-inline bool TypeCheck::LookupLocalFn(string_view name) {
+GOOSE_IMPL bool TypeCheck::LookupLocalFn(string_view name) {
     FnSpec *env;
     return !LookupLocalFns(name, env).empty();
 }
 
-inline small_vector<int, 8> TypeCheck::NamedFrames(int fi, FnSpec *spec) {
+GOOSE_IMPL small_vector<int, 8> TypeCheck::NamedFrames(int fi, FnSpec *spec) {
     small_vector<int, 8> chain;
     auto add = [&](int k) {
         for (; k >= 0; k = frames[k].lexframe) {
@@ -940,7 +940,7 @@ inline small_vector<int, 8> TypeCheck::NamedFrames(int fi, FnSpec *spec) {
     return chain;
 }
 
-inline TypeCheck::FlowState TypeCheck::SaveFlow() {
+GOOSE_IMPL TypeCheck::FlowState TypeCheck::SaveFlow() {
     FlowState f;
     EachNamedVar((int)frames.size() - 1, CurRealFrame().spec, [&](int i) {
         auto v = vars[i];
@@ -955,7 +955,7 @@ inline TypeCheck::FlowState TypeCheck::SaveFlow() {
     return f;
 }
 
-inline void TypeCheck::RestoreFlow(const FlowState &f) {
+GOOSE_IMPL void TypeCheck::RestoreFlow(const FlowState &f) {
     for (auto &e : f.locals) {
         if (!InScope(e.var, e.index)) continue;
         e.var->assigned = e.state.assigned;
@@ -970,16 +970,16 @@ inline void TypeCheck::RestoreFlow(const FlowState &f) {
     cur.kills = f.kills;
 }
 
-inline TypeCheck::FlowMark TypeCheck::MarkFlow() {
+GOOSE_IMPL TypeCheck::FlowMark TypeCheck::MarkFlow() {
     return { SaveFlow(), cur.linearfresh.size() };
 }
 
-inline void TypeCheck::RewindFlow(const FlowMark &m) {
+GOOSE_IMPL void TypeCheck::RewindFlow(const FlowMark &m) {
     RestoreFlow(m.flow);
     if (cur.linearfresh.size() > m.fresh) cur.linearfresh.resize(m.fresh);
 }
 
-inline TypeCheck::FlowState TypeCheck::JoinFlow(const FlowState &a, const FlowState &b) {
+GOOSE_IMPL TypeCheck::FlowState TypeCheck::JoinFlow(const FlowState &a, const FlowState &b) {
     auto narrow = [&](TypeExpr *an, TypeExpr *bn) {
         return !a.reachable ? bn : !b.reachable ? an : an && bn ? an : nullptr;
     };
@@ -1035,11 +1035,11 @@ inline TypeCheck::FlowState TypeCheck::JoinFlow(const FlowState &a, const FlowSt
     return joined;
 }
 
-inline bool TypeCheck::SameFlow(const FlowState &a, const FlowState &b) {
+GOOSE_IMPL bool TypeCheck::SameFlow(const FlowState &a, const FlowState &b) {
     return a == b;
 }
 
-inline void TypeCheck::MergeFlow(const FlowState &a, const FlowState &b) {
+GOOSE_IMPL void TypeCheck::MergeFlow(const FlowState &a, const FlowState &b) {
     RestoreFlow(JoinFlow(a, b));
 }
 
@@ -1047,7 +1047,7 @@ inline void TypeCheck::MergeFlow(const FlowState &a, const FlowState &b) {
 // the obvious compositions. `sense` = the region where cond is true.
 // `linearonly` leaves the types alone and settles just what a linear optional
 // found null owes, where a `while` exits on its condition.
-inline void TypeCheck::NarrowCond(Node *cond, bool sense, bool linearonly) {
+GOOSE_IMPL void TypeCheck::NarrowCond(Node *cond, bool sense, bool linearonly) {
     if (auto id = Is<Ident>(cond)) {
         if (!id->vdef) return;
         auto t = id->vdef->type;
@@ -1087,7 +1087,7 @@ inline void TypeCheck::NarrowCond(Node *cond, bool sense, bool linearonly) {
 // A holder value bound to a new variable: the variable's contents are the
 // value's, and the binding is a store like any other for the shrink rules,
 // made where the initializer is.
-inline void TypeCheck::NoteHolderBinding(VarDef *d, const Val &v, Node *at) {
+GOOSE_IMPL void TypeCheck::NoteHolderBinding(VarDef *d, const Val &v, Node *at) {
     auto saved = fitnode;
     fitnode = at;
     RecordStore(d, ContentsOf(v), v.byteview, nullptr, v.holderfrom);
@@ -1099,7 +1099,7 @@ inline void TypeCheck::NoteHolderBinding(VarDef *d, const Val &v, Node *at) {
 
 // What an optional reference type narrows to (§3.8): a plain reference to
 // the same pointee under the same qualifier.
-inline TypeExpr *TypeCheck::NarrowedRef(TypeExpr *t, Line l) {
+GOOSE_IMPL TypeExpr *TypeCheck::NarrowedRef(TypeExpr *t, Line l) {
     auto r = ast.RefTo(t->ref->sub, l);
     r->cq = t->cq;
     r->lq = t->lq;
@@ -1109,7 +1109,7 @@ inline TypeExpr *TypeCheck::NarrowedRef(TypeExpr *t, Line l) {
 // Merges the values of two branches (for roots: the deeper — i.e. more
 // conservative — root wins; writability must hold in both). A call merges
 // the roots its callee's returns give the same way (CallResult).
-inline Val TypeCheck::MergeVals(const Val &a, bool areach, const Val &b, bool breach, Node *at,
+GOOSE_IMPL Val TypeCheck::MergeVals(const Val &a, bool areach, const Val &b, bool breach, Node *at,
                                 bool wantvalue) {
     if (!areach) return b;
     if (!breach) return a;
@@ -1214,7 +1214,7 @@ inline Val TypeCheck::MergeVals(const Val &a, bool areach, const Val &b, bool br
 // unless a slice joins them too (joinhasslice). The joined value is only
 // its type: the construct checks its branches again as values of it, each
 // array a whole-array slice of itself, and they point where that says.
-inline Val TypeCheck::JoinBranches(const Val &a, bool areach, const Val &b, bool breach,
+GOOSE_IMPL Val TypeCheck::JoinBranches(const Val &a, bool areach, const Val &b, bool breach,
                                    Node *at, bool wantvalue, bool onjoin) {
     if (!areach && !breach) {
         auto v = b;
@@ -1270,7 +1270,7 @@ inline Val TypeCheck::JoinBranches(const Val &a, bool areach, const Val &b, bool
 // (§7.8): it points into static data, a global, a pool handed to the cycle,
 // or a local of an enclosing function outside it, which all outlive every
 // activation.
-inline bool TypeCheck::CycleStorable(VarDef *r) {
+GOOSE_IMPL bool TypeCheck::CycleStorable(VarDef *r) {
     auto spec = CurRealFrame().spec;
     return !r || r->isglobal || r->poolclass ||
            (r->ownerspec && r->ownerspec != spec && !r->ownerspec->incycle &&
@@ -1278,7 +1278,7 @@ inline bool TypeCheck::CycleStorable(VarDef *r) {
 }
 
 // The same of a value that may point at any of several places: each must be.
-inline bool TypeCheck::CycleStorable(const Roots &r) {
+GOOSE_IMPL bool TypeCheck::CycleStorable(const Roots &r) {
     return r.All([&](const RootAlt &a) { return CycleStorable(a.root); });
 }
 
@@ -1288,7 +1288,7 @@ inline bool TypeCheck::CycleStorable(const Roots &r) {
 // must not point into a variable declared in them or a temporary made there
 // (§9.2). `depth` is the scope the construct is in, whose own statement's
 // temporaries outlive the value.
-inline void TypeCheck::CheckBranchRoot(const Val &v, int depth, Node *at, const char *construct) {
+GOOSE_IMPL void TypeCheck::CheckBranchRoot(const Val &v, int depth, Node *at, const char *construct) {
     auto t = v.type;
     if (!t || v.isnull) return;
     auto isrs = IsRefOrSlice(t);
@@ -1336,7 +1336,7 @@ inline void TypeCheck::CheckBranchRoot(const Val &v, int depth, Node *at, const 
 // but the slot holding the slice is the temporary, no storage to bind
 // either (Val::slot). A reference parameter binds the storage a construct's
 // branches name instead (CheckBranchCopy), never the construct itself.
-inline Val TypeCheck::TempCopy(Val v) {
+GOOSE_IMPL Val TypeCheck::TempCopy(Val v) {
     if (v.type && ClassOf(v.type) == SC_ROOT)
         Error(v.type->line, "root owners cannot be copied into a temporary");
     if (!v.type || v.isnull || v.type->kind == TY_REF || v.type->kind == TY_VOID ||
@@ -1365,7 +1365,7 @@ inline Val TypeCheck::TempCopy(Val v) {
 // A construct whose value settled on the numeric type t (§6.3, §6.4): each
 // branch's value takes it, and each break's that gives the construct one,
 // down through the constructs nested as branches.
-inline void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
+GOOSE_IMPL void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
     auto block = [&](Block *b) {
         if (!b || !b->tail || !b->exprtype || b->exprtype->kind == TY_VOID) return;
         b->exprtype = t;
@@ -1397,7 +1397,7 @@ inline void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
 // literals takes an f32 t, and an integer computed from constants through a
 // shift (Val::flexint) any integer t, in every node computing it
 // (RetypeFlex, RetypeFlexInt).
-inline void TypeCheck::RetypeBranch(Node *&n, TypeExpr *t) {
+GOOSE_IMPL void TypeCheck::RetypeBranch(Node *&n, TypeExpr *t) {
     if (!n || !n->exprtype || n->exprtype->kind == TY_VOID) return;   // It diverges.
     if (Is<Block>(n) || Is<EarlyBlock>(n) || Is<IfExpr>(n) || Is<TryExpr>(n) ||
         Is<StructUpdate>(n) || Is<MatchExpr>(n) || Is<LoopExpr>(n)) {
@@ -1428,50 +1428,9 @@ inline void TypeCheck::RetypeBranch(Node *&n, TypeExpr *t) {
 // construction checks (growlog). A construct already on the path is a
 // branch of the one whose first check it is part of, which settles its
 // value.
-template<typename F> Val TypeCheck::CheckJoin(Node *x, TypeExpr *expected, F check) {
-    if ((expected && expected->kind != TY_VOID) || joinpath == x) return check(expected);
-    auto entry = SaveFlow();
-    auto warnbase = cur.pendingwarnings.size();
-    auto growbase = cur.growlog.size();
-    Val v;
-    {
-        struct Probe {
-            TypeCheck &tc;
-            JoinPathScope js;
-            Probe(TypeCheck &t, Node *n) : tc(t), js(t, n) { tc.cur.joinprobes++; }
-            ~Probe() { tc.cur.joinprobes--; }
-        } probe(*this, x);
-        v = check(expected);
-    }
-    // Arrays of different types alone: an argument's are its call's to
-    // judge against the parameter (argpath).
-    if (v.joinslice && !v.joinhasslice) {
-        if (argpath != x) NoArrayJoin(v);
-        if (!WarningsHeld()) FlushWarnings();
-        return v;
-    }
-    if (v.joinslice) {
-        RestoreFlow(entry);
-        cur.pendingwarnings.resize(warnbase);
-        // The second check logs the growths and shrinks in the branches
-        // again, for the values under construction around the construct.
-        cur.growlog.resize(growbase);
-        // The construct is no typed slot and constructs into no storage of
-        // its own: what receives its value judges it as a slice's.
-        DestScope ds(*this, Dest {});
-        SlotScope ss(*this, false);
-        return check(v.type);
-    }
-    if (!WarningsHeld()) FlushWarnings();
-    // An argument's is left to its check against its parameter (argpath).
-    if (v.implicitcopy && argpath != x) ImplicitCopyError(v.implicitcopy);
-    // Numeric branches join as one type (MergeVals), which each branch's
-    // value, checked with none, now takes.
-    if (v.type && (IsIntT(v.type) || v.type->kind == TY_FLT)) RetypeBranches(x, v.type);
-    return TempCopy(v);
-}
+// CheckJoin moved to typecheck_templates.h.
 
-inline Val TypeCheck::CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue) {
+GOOSE_IMPL Val TypeCheck::CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue) {
     auto onpath = argpath == x;
     auto onjoin = joinpath == x;
     CheckCond(x->cond);
@@ -1522,7 +1481,7 @@ inline Val TypeCheck::CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue) {
 // optional references `T?`, and 2-variant `Ok`/`Err` or `Some`/`None` enums.
 // Lowers once into `te->lowered` (a checked Block) so codegen, BCE, Z3, and
 // ownership/borrow checking reuse existing passes without duplication.
-inline Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wantvalue) {
+GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wantvalue) {
     auto line = te->line;
     auto n = ++ntries;
     auto vname = ast.Intern(cat("__try", n, "v"));
@@ -1887,7 +1846,7 @@ inline Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wantval
 // for own structs or rvalues), then lowers to an ordinary `StructLit` whose omitted
 // fields read `__baseN.field` (so `sealed`, `own`, `const`, and relative-ref rules
 // all apply identically to hand-written struct literals).
-inline Val TypeCheck::CheckStructUpdate(StructUpdate *su, TypeExpr *expected, bool wantvalue) {
+GOOSE_IMPL Val TypeCheck::CheckStructUpdate(StructUpdate *su, TypeExpr *expected, bool wantvalue) {
     ExpandInitializers(su->inits);
     for (auto &fi : su->inits)
         if (fi.name.empty()) Error(fi.val, "..base requires named field initializers");
@@ -2000,7 +1959,7 @@ inline Val TypeCheck::CheckStructUpdate(StructUpdate *su, TypeExpr *expected, bo
     return res;
 }
 
-inline Val TypeCheck::CheckBranchBody(Node *&body, TypeExpr *expected, bool wantvalue, bool onpath,
+GOOSE_IMPL Val TypeCheck::CheckBranchBody(Node *&body, TypeExpr *expected, bool wantvalue, bool onpath,
                                       bool onjoin) {
     if (!wantvalue) {
         CheckStmtExpr(body);
@@ -2011,14 +1970,14 @@ inline Val TypeCheck::CheckBranchBody(Node *&body, TypeExpr *expected, bool want
     return CheckValue(body, expected, false, CopiesBranch(expected));
 }
 
-inline Val TypeCheck::CheckBlockBody(Block *b, TypeExpr *expected, bool wantvalue, bool onpath,
+GOOSE_IMPL Val TypeCheck::CheckBlockBody(Block *b, TypeExpr *expected, bool wantvalue, bool onpath,
                                      bool onjoin) {
     BlockScope bs(*this, b);
     CheckStmts(b);
     return b->tail ? CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin) : VoidVal();
 }
 
-inline Val TypeCheck::CheckBlockVal(Block *b, TypeExpr *expected, bool wantvalue) {
+GOOSE_IMPL Val TypeCheck::CheckBlockVal(Block *b, TypeExpr *expected, bool wantvalue) {
     auto onpath = argpath == b;
     auto onjoin = joinpath == b;
     PushScope(b->expansionboundary ? SK_EXPANSION : SK_PLAIN);
@@ -2032,7 +1991,7 @@ inline Val TypeCheck::CheckBlockVal(Block *b, TypeExpr *expected, bool wantvalue
     return v;
 }
 
-inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalue) {
+GOOSE_IMPL Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalue) {
     // Arms a `const for` generates join the list first, so that every check
     // below is the one a written match gets (const_for.md §5).
     ExpandArms(m->arms);
@@ -2486,7 +2445,7 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
     return onjoin ? result : TempCopy(result);
 }
 
-inline Val TypeCheck::CheckEarlyBlock(EarlyBlock *x, TypeExpr *expected, bool wantvalue) {
+GOOSE_IMPL Val TypeCheck::CheckEarlyBlock(EarlyBlock *x, TypeExpr *expected, bool wantvalue) {
     auto onpath = argpath == x;
     auto onjoin = joinpath == x;
     x->breaks.clear();
@@ -2517,7 +2476,7 @@ inline Val TypeCheck::CheckEarlyBlock(EarlyBlock *x, TypeExpr *expected, bool wa
 
 // A loop body: its statements, then a tail that is a statement like any
 // other (only a `break` gives a loop a value, §6.5).
-inline void TypeCheck::CheckLoopBody(Block *body) {
+GOOSE_IMPL void TypeCheck::CheckLoopBody(Block *body) {
     CheckBlockBody(body, nullptr, false, false, false);
 }
 
@@ -2534,7 +2493,7 @@ inline void TypeCheck::CheckLoopBody(Block *body) {
 // the head, where a for exits once its iterations run out, and the caller
 // leaves the loop in the join of the states it exits in, its breaks'
 // among them (JoinBreakFlow).
-inline TypeCheck::Scope TypeCheck::CheckLoopPasses(Node *x, FlowState &head,
+GOOSE_IMPL TypeCheck::Scope TypeCheck::CheckLoopPasses(Node *x, FlowState &head,
                                                    const function<void()> &pass) {
     auto entry = head;
     auto firstbase = storeevents.size();
@@ -2587,7 +2546,7 @@ inline TypeCheck::Scope TypeCheck::CheckLoopPasses(Node *x, FlowState &head,
     return sc;
 }
 
-inline Val TypeCheck::CheckLoop(LoopExpr *x, TypeExpr *expected, bool wantvalue) {
+GOOSE_IMPL Val TypeCheck::CheckLoop(LoopExpr *x, TypeExpr *expected, bool wantvalue) {
     auto head = SaveFlow();
     auto onpath = argpath == x;
     auto onjoin = joinpath == x;
@@ -2610,7 +2569,7 @@ inline Val TypeCheck::CheckLoop(LoopExpr *x, TypeExpr *expected, bool wantvalue)
     return onjoin ? sc.breakvalue : TempCopy(sc.breakvalue);
 }
 
-inline void TypeCheck::CheckWhile(While *x) {
+GOOSE_IMPL void TypeCheck::CheckWhile(While *x) {
     // The condition runs before every iteration: what it narrows holds in
     // the body each time, a rebind inside the body un-narrows from that
     // point on, and the loop exits in the state the condition's last run
@@ -2629,7 +2588,7 @@ inline void TypeCheck::CheckWhile(While *x) {
     LinearAgree(x, "loop");
 }
 
-inline Val TypeCheck::CheckFor(ForLoop *x, TypeExpr *expected) {
+GOOSE_IMPL Val TypeCheck::CheckFor(ForLoop *x, TypeExpr *expected) {
     FlagScope rs(inreturn, false);   // No part of a value being returned.
     auto byref = x->byref;
     TypeExpr *bindtype = nullptr;
@@ -2900,13 +2859,13 @@ inline Val TypeCheck::CheckFor(ForLoop *x, TypeExpr *expected) {
     return VoidVal();
 }
 
-inline int TypeCheck::RealFrameIndex() {
+GOOSE_IMPL int TypeCheck::RealFrameIndex() {
     for (auto i = (int)frames.size() - 1; i >= 0; i--)
         if (!frames[i].isfunval) return i;
     return 0;
 }
 
-inline int TypeCheck::FindBreakScope(bool forcontinue) {
+GOOSE_IMPL int TypeCheck::FindBreakScope(bool forcontinue) {
     for (auto i = (int)scopes.size() - 1; i >= frames.back().scopebase; i--) {
         if (scopes[i].kind == SK_LOOP) return i;
         if (!forcontinue && scopes[i].kind == SK_BLOCK) return i;
@@ -2919,11 +2878,11 @@ inline int TypeCheck::FindBreakScope(bool forcontinue) {
 
 // A break or continue with no loop of its own between it and the defer body
 // it is in (§6.6): the construct it would leave is outside the body.
-inline void TypeCheck::JumpLeavesDefer(Node *at, const char *what) {
+GOOSE_IMPL void TypeCheck::JumpLeavesDefer(Node *at, const char *what) {
     Error(at, cat(what, " cannot leave a defer body (§6.6)"));
 }
 
-inline void TypeCheck::CheckBreak(Break *b) {
+GOOSE_IMPL void TypeCheck::CheckBreak(Break *b) {
     auto si = FindBreakScope(false);
     if (si == -2) Error(b, "break cannot cross a const for expansion boundary");
     if (si == -3) JumpLeavesDefer(b, "break");
@@ -3009,7 +2968,7 @@ inline void TypeCheck::CheckBreak(Break *b) {
 
 // A break out of the loop or block of scope si: where it can be reached,
 // the construct exits in what holds here too.
-inline void TypeCheck::NoteBreak(int si) {
+GOOSE_IMPL void TypeCheck::NoteBreak(int si) {
     auto &sc = scopes[si];
     if (!reachable) return;
     sc.hasbreak = true;
@@ -3022,7 +2981,7 @@ inline void TypeCheck::NoteBreak(int si) {
 // `ownexit` says it has one, which is what holds now -- the end of a
 // block's text, a while's condition found false, a for's head. A `loop`
 // has none.
-inline void TypeCheck::JoinBreakFlow(const Scope &sc, bool ownexit) {
+GOOSE_IMPL void TypeCheck::JoinBreakFlow(const Scope &sc, bool ownexit) {
     if (!sc.breakflows) return;
     if (ownexit) MergeFlow(SaveFlow(), sc.breakflow);
     else RestoreFlow(sc.breakflow);
@@ -3030,7 +2989,7 @@ inline void TypeCheck::JoinBreakFlow(const Scope &sc, bool ownexit) {
 
 // A continue is a back edge of its loop: what holds here joins what the
 // next iteration starts in (CheckLoopPasses).
-inline void TypeCheck::CheckContinue(Node *n) {
+GOOSE_IMPL void TypeCheck::CheckContinue(Node *n) {
     auto si = FindBreakScope(true);
     if (si == -2) Error(n, "continue cannot cross a const for expansion boundary");
     if (si == -3) JumpLeavesDefer(n, "continue");
@@ -3062,7 +3021,7 @@ inline void TypeCheck::CheckContinue(Node *n) {
 // FindBreakScope); what it may call, and whether it names the function's
 // named result, are checked once every specialization is known
 // (CheckDefers).
-inline void TypeCheck::CheckDefer(Defer *d) {
+GOOSE_IMPL void TypeCheck::CheckDefer(Defer *d) {
     auto &real = CurRealFrame();
     if (frames.back().isdefault || !real.sf || !real.spec)
         Error(d, "defer outside of a function: a global initializer has no scope exit (§6.6)");
@@ -3098,7 +3057,7 @@ inline void TypeCheck::CheckDefer(Defer *d) {
 
 // The scope of the innermost defer body the code being checked is written
 // in, as InDeferBody finds one; -1 for none.
-inline int TypeCheck::DeferDepth() {
+GOOSE_IMPL int TypeCheck::DeferDepth() {
     for (auto fi = (int)frames.size() - 1; fi >= 0;) {
         auto hi = fi + 1 < (int)frames.size() ? frames[fi + 1].scopebase : (int)scopes.size();
         for (auto i = hi - 1; i >= frames[fi].scopebase; i--)
@@ -3113,7 +3072,7 @@ inline int TypeCheck::DeferDepth() {
 // scopes of its frame, or of the frames it is lexically in through function
 // values, is a body's. A nested named function's own scopes end the chain,
 // since its returns and loops are its own.
-inline bool TypeCheck::InDeferBody() {
+GOOSE_IMPL bool TypeCheck::InDeferBody() {
     for (auto fi = (int)frames.size() - 1; fi >= 0;) {
         auto hi = fi + 1 < (int)frames.size() ? frames[fi + 1].scopebase : (int)scopes.size();
         for (auto i = hi - 1; i >= frames[fi].scopebase; i--)
@@ -3131,7 +3090,7 @@ inline bool TypeCheck::InDeferBody() {
 // (CheckDefers). The frames between a function value's and the one it is
 // written in are the call it runs under, whose scopes are not lexically
 // around it.
-inline void TypeCheck::NoteDeferMention(VarDef *v) {
+GOOSE_IMPL void TypeCheck::NoteDeferMention(VarDef *v) {
     for (auto fi = (int)frames.size() - 1; fi >= 0; fi = frames[fi].lexframe) {
         auto hi = fi + 1 < (int)frames.size() ? frames[fi + 1].scopebase : (int)scopes.size();
         for (auto i = hi - 1; i >= frames[fi].scopebase && i >= Depth(v); i--) {
@@ -3172,7 +3131,7 @@ inline void TypeCheck::NoteDeferMention(VarDef *v) {
 // function it passes as a value, is in that callee's record of the
 // variables outside its activation (FnSpec::envreads), which is complete
 // however the callee was reached, a reuse of its check included.
-inline void TypeCheck::CheckDefers() {
+GOOSE_IMPL void TypeCheck::CheckDefers() {
     vector<FnSpec *> withdefers;
     for (auto sp : ast.fnspecs)
         if (sp->hasdefer && sp->body && !sp->failed) withdefers.push_back(sp);
@@ -3293,7 +3252,7 @@ inline void TypeCheck::CheckDefers() {
 // An expression in statement position: control constructs want no value;
 // other values are computed and discarded. Like any statement, it is no
 // part of a value being returned (CheckStmt).
-inline void TypeCheck::CheckStmtExpr(Node *n) {
+GOOSE_IMPL void TypeCheck::CheckStmtExpr(Node *n) {
     DestScope ds(*this, Dest {});
     FlagScope rs(inreturn, false);
     NodeScope ns(*this, n);
@@ -3313,7 +3272,7 @@ inline void TypeCheck::CheckStmtExpr(Node *n) {
     NoLinearDropped(fresh);
 }
 
-inline void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
+GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
     TypeExpr *ann = nullptr;
     if (vd->type) {
         ConstNamesIn(vd->type);
@@ -3580,7 +3539,7 @@ inline void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
 // points into (§9.2) -- a temporary of the binding's own statement, say. A
 // value pointing into a block whose value it is never gets here: the block
 // rejected it as it closed (CheckBranchRoot).
-inline void TypeCheck::CheckBindingRoot(VarDef *d, const Val &v, Node *at) {
+GOOSE_IMPL void TypeCheck::CheckBindingRoot(VarDef *d, const Val &v, Node *at) {
     auto t = v.type;
     if (!t || v.isnull) return;
     auto isrs = IsRefOrSlice(t);
@@ -3612,7 +3571,7 @@ inline void TypeCheck::CheckBindingRoot(VarDef *d, const Val &v, Node *at) {
 // stack is taken before its initializer runs: a call into the recursive
 // cycle of frame fi there (JoinCycle counts them) keeps that stack across
 // the call, as one in the local's scope does (§7.8).
-inline void TypeCheck::CheckCycleInit(VarDef *d, int fi, int calls) {
+GOOSE_IMPL void TypeCheck::CheckCycleInit(VarDef *d, int fi, int calls) {
     if (frames[fi].cyclecalls == calls || !NeedsCycleStack(d->type)) return;
     Error(frames[fi].cyclecall,
           cat(FrameFnName(fi), " calls into its recursive cycle while initializing "
@@ -3620,7 +3579,7 @@ inline void TypeCheck::CheckCycleInit(VarDef *d, int fi, int calls) {
 }
 
 // §4.4: which lvalues accept `=` after construction.
-inline void TypeCheck::AssignableClassCheck(TypeExpr *t, Node *at) {
+GOOSE_IMPL void TypeCheck::AssignableClassCheck(TypeExpr *t, Node *at) {
     auto cls = ClassOf(t);
     if (cls == SC_ROOT) Error(at, "a root owner cannot be assigned as a whole; assign its fields instead");
     if (cls == SC_VARIABLE && !(t->kind == TY_ARRAY && t->arr->akind == A_LIMITED))
@@ -3637,7 +3596,7 @@ inline void TypeCheck::AssignableClassCheck(TypeExpr *t, Node *at) {
 // may grow (§1.3(4)) or even use (§4.4): a reference to the whole array that
 // it follows through a variable it takes one out of leads into the array
 // being built (rebuilding, ExposedLater).
-inline Val TypeCheck::CheckAssignedValue(Assign *a, TypeExpr *target, TypeExpr *arr,
+GOOSE_IMPL Val TypeCheck::CheckAssignedValue(Assign *a, TypeExpr *target, TypeExpr *arr,
                                          const Roots &built, Dest dest) {
     if (arr) {
         {
@@ -3662,7 +3621,7 @@ inline Val TypeCheck::CheckAssignedValue(Assign *a, TypeExpr *target, TypeExpr *
     return v;
 }
 
-inline void TypeCheck::CheckAssign(Assign *a) {
+GOOSE_IMPL void TypeCheck::CheckAssign(Assign *a) {
     // A result of `a, b = f();` stands for the call's value, which a target
     // takes as `a = f()` would take it: a non-fixed one is constructed there,
     // which from the result's variable is a copy of it (§7.1, §4.1).
@@ -3805,14 +3764,14 @@ inline void TypeCheck::CheckAssign(Assign *a) {
 // Whether the code being checked is a generic function's body, or a nested
 // function's or function value's written inside one: a function with type
 // parameters or untyped parameters (§7.7).
-inline bool TypeCheck::InGenericBody() {
+GOOSE_IMPL bool TypeCheck::InGenericBody() {
     for (auto sf = frames.back().sf; sf; sf = sf->outer)
         if (sf->IsGeneric()) return true;
     return false;
 }
 
 // `.=`: rebinds the reference stored at the location (§3.8).
-inline void TypeCheck::CheckRebind(Assign *a, LVal &lv) {
+GOOSE_IMPL void TypeCheck::CheckRebind(Assign *a, LVal &lv) {
     auto target = lv.var ? lv.var->type : lv.type;
     if (target->kind != TY_REF)
         Error(a, cat(".= rebinds references; the target has type ", TypeStr(target)));
@@ -3878,7 +3837,7 @@ inline void TypeCheck::CheckRebind(Assign *a, LVal &lv) {
 }
 
 // Provenance for writing the pointee of the reference at lv.
-inline bool TypeCheck::PointeeWritable(LVal &lv, Node *at) {
+GOOSE_IMPL bool TypeCheck::PointeeWritable(LVal &lv, Node *at) {
     if (lv.var) {
         RequireAssigned(lv.var, at);
         return lv.var->ref.writable;
@@ -3891,7 +3850,7 @@ inline bool TypeCheck::PointeeWritable(LVal &lv, Node *at) {
 // `r = v` through the reference at lv, whose pointee is the location `at`
 // (DerefLValue): where the reference points is the destination, which for a
 // reference to a slice is the slot it names (StoreIntoSlot).
-inline void TypeCheck::PointeeAssign(Assign *a, LVal &lv, const LVal &at) {
+GOOSE_IMPL void TypeCheck::PointeeAssign(Assign *a, LVal &lv, const LVal &at) {
     auto pt = lv.type->ref->sub;
     if (!PointeeWritable(lv, a))
         Error(a, "cannot write through this reference: non-writable provenance (§9.5)");
@@ -3925,7 +3884,7 @@ inline void TypeCheck::PointeeAssign(Assign *a, LVal &lv, const LVal &at) {
 // to it is made (EnvIs). A global's binding matters only to the judgement of
 // the globals, which the calls' re-bindings reach. Returns whether a binding
 // changed.
-inline bool TypeCheck::StoreIntoSlot(Node *at, VarDef *r, bool bound, TypeExpr *slice,
+GOOSE_IMPL bool TypeCheck::StoreIntoSlot(Node *at, VarDef *r, bool bound, TypeExpr *slice,
                                      const Val &v, const string &via) {
     if (bound) return false;
     if (auto sv = SliceVarOf(r)) return RebindSliceVar(at, sv, v, via);
@@ -3949,7 +3908,7 @@ inline bool TypeCheck::StoreIntoSlot(Node *at, VarDef *r, bool bound, TypeExpr *
 // nowhere yet, in a loop's discovery pass or a cycle's first round, is left
 // to the pass or round that binds it. A body nested in sv's function names
 // sv this way as surely as by its name (NoteEnvRead).
-inline bool TypeCheck::RebindSliceVar(Node *at, VarDef *sv, const Val &v, const string &via) {
+GOOSE_IMPL bool TypeCheck::RebindSliceVar(Node *at, VarDef *sv, const Val &v, const string &via) {
     if (!sv->refrootknown || sv->ref.Unknown()) return false;
     NoteEnvRead(sv);
     return CheckRefRebindRoot(at, sv, v, via);
@@ -3959,7 +3918,7 @@ inline bool TypeCheck::RebindSliceVar(Node *at, VarDef *sv, const Val &v, const 
 // note): re-assignments must carry the same root, or one at the same
 // scope depth (which is equivalent for the outlives check). Returns whether
 // the binding changed.
-inline bool TypeCheck::CheckRefRebindRoot(Node *at, VarDef *vd, const Val &rv,
+GOOSE_IMPL bool TypeCheck::CheckRefRebindRoot(Node *at, VarDef *vd, const Val &rv,
                                           const string &via) {
     auto changed = false;
     if (rv.byteview && !vd->ref.byteview) {
@@ -4036,14 +3995,14 @@ inline bool TypeCheck::CheckRefRebindRoot(Node *at, VarDef *vd, const Val &rv,
 }
 
 // A `let` binding or field is not assigned as a whole (§4.4).
-inline void TypeCheck::NoLetAssign(Node *at, const LVal &lv) {
+GOOSE_IMPL void TypeCheck::NoLetAssign(Node *at, const LVal &lv) {
     if (lv.letbound && !lv.copyof)
         Error(at, cat("cannot assign to let ", lv.letname, " (§4.4)"));
 }
 
 // A `let` declared without a value gets one once: where it does, no path
 // may have given it one before, the value just checked included (§4.4).
-inline void TypeCheck::NoLetReassign(Node *at, const VarDef *vd, const char *verb,
+GOOSE_IMPL void TypeCheck::NoLetReassign(Node *at, const VarDef *vd, const char *verb,
                                      const char *done) {
     if (!vd->isvar && vd->maybeassigned)
         Error(at, cat("cannot ", verb, " let ", vd->name, ", which may be ", done,
@@ -4052,7 +4011,7 @@ inline void TypeCheck::NoLetReassign(Node *at, const VarDef *vd, const char *ver
 
 // A by-value `for` or `match` binding is a copy of the element: a write
 // would update the copy and nothing else (§6.5, §8.1).
-inline void TypeCheck::NoCopyWrite(Node *at, const LVal &lv) {
+GOOSE_IMPL void TypeCheck::NoCopyWrite(Node *at, const LVal &lv) {
     if (lv.copyof)
         Error(at, cat("cannot write ", lv.copyof->name, ": a by-value binding is a copy "
                       "of the element; bind it by reference (&", lv.copyof->name,
@@ -4064,11 +4023,11 @@ inline void TypeCheck::NoCopyWrite(Node *at, const LVal &lv) {
 // NoCopyWrite): the `const` of its type is about its contents, so a
 // `var s: const u8[:]` moves on with `s = s[1..]` while its bytes stay
 // read-only (§9.5). A field or element is as writable as the path to it.
-inline bool TypeCheck::WholeWritable(const LVal &lv) {
+GOOSE_IMPL bool TypeCheck::WholeWritable(const LVal &lv) {
     return lv.var || lv.writable;
 }
 
-inline void TypeCheck::CompoundAssign(Assign *a, TypeExpr *st, bool writable) {
+GOOSE_IMPL void TypeCheck::CompoundAssign(Assign *a, TypeExpr *st, bool writable) {
     if (!writable)
         NotWritable(a, a->lval, "cannot assign through this path (const, or a read-only "
                                 "instantiation, §9.5)");
@@ -4113,7 +4072,7 @@ inline void TypeCheck::CompoundAssign(Assign *a, TypeExpr *st, bool writable) {
     }
 }
 
-inline void TypeCheck::CheckIncDec(IncDec *x) {
+GOOSE_IMPL void TypeCheck::CheckIncDec(IncDec *x) {
     auto lv = CheckLValue(x->lval);
     auto st = lv.type;
     auto writable = WholeWritable(lv);
@@ -4135,7 +4094,7 @@ inline void TypeCheck::CheckIncDec(IncDec *x) {
 
 // An update computes a plain integer, which an index or bound type does not
 // take back (§3.11).
-inline void TypeCheck::NoIndexUpdate(Node *at, const char *op, TypeExpr *st) {
+GOOSE_IMPL void TypeCheck::NoIndexUpdate(Node *at, const char *op, TypeExpr *st) {
     Error(at, cat(op, " cannot update a ", TypeStr(st), ": what it computes is a plain ",
                   IntStorageName(st->intstorage), "; compute it, then convert it back with `as ",
                   TypeStr(st), "` (§3.11)"));

@@ -7,7 +7,7 @@
 
 namespace goose {
 
-inline Val IntLit::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val IntLit::Check(TypeCheck &tc, TypeExpr *) {
     Val v;
     v.type = tc.ast.inttypes[uns ? IS_U64 : IS_I64];
     if (fixedtype) { v.type = fixedtype; v.nonneg = uns || val >= 0; return v; }
@@ -18,7 +18,7 @@ inline Val IntLit::Check(TypeCheck &tc, TypeExpr *) {
     return v;
 }
 
-inline Val FltLit::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val FltLit::Check(TypeCheck &tc, TypeExpr *) {
     Val v;
     v.type = tc.ast.flttypes[FS_F64];
     if (fixedtype) { v.type = fixedtype; return v; }
@@ -27,13 +27,13 @@ inline Val FltLit::Check(TypeCheck &tc, TypeExpr *) {
     return v;
 }
 
-inline Val BoolLit::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val BoolLit::Check(TypeCheck &tc, TypeExpr *) {
     Val v;
     v.type = tc.ast.booltype;
     return v;
 }
 
-inline Val NullLit::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val NullLit::Check(TypeCheck &tc, TypeExpr *expected) {
     Val v;
     v.isnull = true;
     v.writable = true;   // Nothing to write: fits a writable slot or parameter.
@@ -45,14 +45,14 @@ inline Val NullLit::Check(TypeCheck &tc, TypeExpr *expected) {
 
 // `self` is consumed by CheckInits in the only position that gives it a
 // meaning, so reaching the general expression path means it is misplaced.
-inline Val SelfRef::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val SelfRef::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "self is only valid as the initializer of a non-optional "
                    "relative-reference field of the literal containing it (§3.9)");
 }
 
 // A string literal is a `const u8[:]` into static data (§3.7), copyable
 // into any u8 array type.
-inline Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
     Val v;
     v.strlit = true;
     v.Set(nullptr, true);   // Static data owns what it holds.
@@ -81,7 +81,7 @@ inline Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
     return v;
 }
 
-inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *) {
     if (!expansionerror.empty()) tc.Error(this, string(expansionerror));
     if (auto vd = tc.LookupVar(name, ns, this)) {
         vdef = vd;
@@ -180,7 +180,7 @@ inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, cat("unknown identifier: ", name));
 }
 
-inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
     Val v;
     TypeCheck::LitDeep deep;
     if (capexpr) {
@@ -311,7 +311,7 @@ inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
     return v;
 }
 
-inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     tc.ExpandInitializers(inits);
     auto expandednamed = !inits.empty() && !inits[0].name.empty();
     for (auto &fi : inits)
@@ -433,7 +433,7 @@ inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     tc.Error(this, cat("cannot construct a value of type ", tc.TypeStr(t), " with a literal"));
 }
 
-inline Val Unary::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Unary::Check(TypeCheck &tc, TypeExpr *) {
     litfloat = false;
     flexint = false;
     tc.ForgetCastAlt(this);
@@ -460,7 +460,7 @@ inline Val Unary::Check(TypeCheck &tc, TypeExpr *) {
 
 // Keep operator-specific temporaries in helpers: this frame stays on the
 // native stack while an operand checks a whole chain of callees.
-inline Val Binary::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Binary::Check(TypeCheck &tc, TypeExpr *) {
     litfloat = false;
     flexint = false;
     tc.ForgetCastAlt(this);
@@ -477,7 +477,7 @@ inline Val Binary::Check(TypeCheck &tc, TypeExpr *) {
     return tc.CheckBinaryResult(this, lv, rv, marked ? &entry : nullptr);
 }
 
-inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Dot::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     if (incomplete) tc.IncompleteDot(this);
     // EnumName.Variant, or EnumName<T>.Variant of a generic enum: a
@@ -540,14 +540,14 @@ inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
     return tc.ContainerRead(lv);
 }
 
-inline Val Call::Check(TypeCheck &tc, TypeExpr *expected) { return tc.CheckCall(this, expected); }
+GOOSE_IMPL Val Call::Check(TypeCheck &tc, TypeExpr *expected) { return tc.CheckCall(this, expected); }
 
-inline Val Index::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Index::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     return tc.ContainerRead(tc.CheckLValue(this));
 }
 
-inline Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     auto lv = tc.LValueBase(obj, cmpview);
     tc.DerefLValue(lv, obj);
@@ -573,7 +573,7 @@ inline Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
     return v;
 }
 
-inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     // A conversion the checker inserted is checked again as the integer it
     // converts, which its destination or operator converts again
@@ -626,127 +626,127 @@ inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
     return v;
 }
 
-inline Val RangeExpr::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val RangeExpr::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "range expressions are only valid in for headers");
 }
 
-inline Val ConstFor::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val ConstFor::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const for is only valid in statement, constructor initializer or match arm lists");
 }
 
-inline Val ConstIf::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val ConstIf::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const if is only valid in statement, constructor initializer or match arm lists");
 }
 
-inline Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const assert is only valid as a statement");
 }
 
-inline Val ConstQuery::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val ConstQuery::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, cat(query == Q_SAME ? "same" : query == Q_HOLDS_LINEAR ? "holds_linear"
                                                                        : "has_default",
                        " is only valid in a const if or const assert condition"));
 }
 
-inline Val Block::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val Block::Check(TypeCheck &tc, TypeExpr *expected) {
     // On joinpath the construct that started it makes the copy (CheckJoin).
     auto onjoin = tc.joinpath == this;
     auto v = tc.CheckBlockVal(this, expected, true);
     return tc.VoidIfBottom(onjoin ? v : tc.TempCopy(v));
 }
 
-inline Val IfExpr::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val IfExpr::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckIf(this, e, true); }));
 }
 
-inline Val TryExpr::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val TryExpr::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckTryExpr(this, e, true); }));
 }
 
-inline Val StructUpdate::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val StructUpdate::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckStructUpdate(this, e, true); }));
 }
 
-inline Val MatchExpr::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val MatchExpr::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckMatch(this, e, true); }));
 }
 
-inline Val EarlyBlock::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val EarlyBlock::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(tc.CheckJoin(
         this, expected, [&](TypeExpr *e) { return tc.CheckEarlyBlock(this, e, true); }));
 }
 
-inline Val While::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val While::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckWhile(this);
     return tc.VoidVal();
 }
 
-inline Val LoopExpr::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val LoopExpr::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckLoop(this, e, true); }));
 }
 
-inline Val ForLoop::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val ForLoop::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.CheckFor(this, expected);
 }
 
-inline Val Return::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Return::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckReturn(this);
     return tc.VoidVal();
 }
 
-inline Val Break::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Break::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckBreak(this);
     return tc.VoidVal();
 }
 
-inline Val Continue::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Continue::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckContinue(this);
     return tc.VoidVal();
 }
 
-inline Val Defer::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Defer::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckDefer(this);
     return tc.VoidVal();
 }
 
-inline Val FunVal::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val FunVal::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "function values can only be passed to calls (§7.6)");
 }
 
-inline Val VarDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val VarDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val Assign::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Assign::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "an assignment is a statement, not a value");
 }
 
-inline Val IncDec::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val IncDec::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "an increment is a statement, not a value");
 }
 
-inline Val FnDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val FnDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val StructDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val StructDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val EnumDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val EnumDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val AliasDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val AliasDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val InlineBlock::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val InlineBlock::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "internal: optimizer node reached the typechecker");
 }
 

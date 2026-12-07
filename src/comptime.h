@@ -289,9 +289,9 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             rq.type.clear();
             sub.baketype->Dump(rq.type);
         }
-        Optimizer opt(sub, 0);
+        RunOptimizer(sub, 0);
         string_view runtime_ext_text;
-        for (auto &rf : runtime_files)
+        for (auto &rf : RuntimeFiles())
             if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
         auto stackcfg = StackConfigOf({});
         CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);

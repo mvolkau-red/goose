@@ -9,7 +9,7 @@ namespace goose {
 // ------------------------------------------------------------------
 // Builtins (§3.7, §9.3, §11.2) and array members (§3.3, §5.4).
 
-inline Val TypeCheck::CheckElemSliceArg(Call *c, const char *op, Node *arg, TypeExpr *elem,
+GOOSE_IMPL Val TypeCheck::CheckElemSliceArg(Call *c, const char *op, Node *arg, TypeExpr *elem,
                                         TypeExpr *what) {
     auto sv = CheckV(arg, nullptr);
     if (IsPlainRef(sv.type) && sv.type->ref->sub->kind == TY_SLICE) sv = DecayRef(sv);
@@ -23,7 +23,7 @@ inline Val TypeCheck::CheckElemSliceArg(Call *c, const char *op, Node *arg, Type
 // and a.f(b) arrive with a uniform argument list (receiver first). The
 // table drives arity, receiver kind/provenance, simple signatures and the
 // growths and shrinks; what it cannot express gets dedicated code below.
-inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> &args, Val *precv) {
+GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> &args, Val *precv) {
     c->builtin = d.kind;
     // src_file() and src_line() name the call they are checked as. A
     // parameter default is parsed at the declaration; the frame
@@ -818,7 +818,7 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
 
 // Whether two element types select one queue. Codegen names a queue after
 // its type's mangling (QueueFor), which leaves constness out.
-inline bool TypeCheck::SameQueue(TypeExpr *a, TypeExpr *b) {
+GOOSE_IMPL bool TypeCheck::SameQueue(TypeExpr *a, TypeExpr *b) {
     if (a->kind != b->kind) return false;
     auto args = [&](vector<TypeExpr *> &x, vector<TypeExpr *> &y) {
         if (x.size() != y.size()) return false;
@@ -841,7 +841,7 @@ inline bool TypeCheck::SameQueue(TypeExpr *a, TypeExpr *b) {
 // A qput's element type, or a qget's or qpoll's with the call. A call
 // checked again, or in another specialization with the same type, adds
 // nothing.
-inline void TypeCheck::NoteQueue(bool send, TypeExpr *t, Call *c) {
+GOOSE_IMPL void TypeCheck::NoteQueue(bool send, TypeExpr *t, Call *c) {
     if (send) {
         for (auto s : queuesends) if (SameQueue(s, t)) return;
         queuesends.push_back(t);
@@ -857,7 +857,7 @@ inline void TypeCheck::NoteQueue(bool send, TypeExpr *t, Call *c) {
 // type a qput sends that is near the one received -- a variant beside its
 // enum, or another width of integer or float -- is named, as the likely
 // slip: each has a queue of its own.
-inline void TypeCheck::ReportUnsentQueues() {
+GOOSE_IMPL void TypeCheck::ReportUnsentQueues() {
     // An error leaves some of the program unchecked, and so its sends unknown.
     if (!ast.errors.empty()) return;
     auto adt = [](TypeExpr *t) {
@@ -890,7 +890,7 @@ inline void TypeCheck::ReportUnsentQueues() {
 
 // The growable u8 array a builtin's `out` argument appends to (BF_OUTARG),
 // as `form` names the call: to_bytes(a, out), thread_wait(id, msg).
-inline void TypeCheck::CheckByteOut(Call *c, Node *out, const string &form) {
+GOOSE_IMPL void TypeCheck::CheckByteOut(Call *c, Node *out, const string &form) {
     auto ov = CheckV(out, nullptr);
     out->exprtype = ov.type;
     auto ot = ov.type;
@@ -914,7 +914,7 @@ inline void TypeCheck::CheckByteOut(Call *c, Node *out, const string &form) {
 // call for codegen. The arguments are evaluated and rendered in order, each
 // just before its text (EmitFormatInto, EmitStr), so the ones after
 // argument i use what they name after whatever it shrinks.
-inline void TypeCheck::CheckPrintable(Call *c, const char *what, vector<Node *> &args, size_t i,
+GOOSE_IMPL void TypeCheck::CheckPrintable(Call *c, const char *what, vector<Node *> &args, size_t i,
                                       const Val *out) {
     auto &a = args[i];
     auto av = CheckValue(a, nullptr);
@@ -1007,7 +1007,7 @@ inline void TypeCheck::CheckPrintable(Call *c, const char *what, vector<Node *> 
 // reach. An ADT's payload is rendered as its variant's literal, whatever
 // overload a value of the variant type has (RenderLoc). `seen` holds the
 // types walked.
-inline TypeExpr *TypeCheck::OverloadedPart(Call *c, TypeExpr *t, vector<TypeExpr *> &seen) {
+GOOSE_IMPL TypeExpr *TypeCheck::OverloadedPart(Call *c, TypeExpr *t, vector<TypeExpr *> &seen) {
     if (!IsRefOrSlice(t) && t->cq) t = ast.PlainOf(t);
     for (auto s : seen) if (TypeEq(s, t)) return nullptr;
     seen.push_back(t);
@@ -1025,7 +1025,7 @@ inline TypeExpr *TypeCheck::OverloadedPart(Call *c, TypeExpr *t, vector<TypeExpr
     }
 }
 
-inline void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, Node *at,
+GOOSE_IMPL void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, Node *at,
                                        RenderSeen &seen, Val value, const Val &out,
                                        bool hasheader) {
     value.writable &= !t->cq;
@@ -1115,14 +1115,14 @@ inline void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *t, N
 // follows the type, not the namespace of whoever prints it
 // (docs/design/namespaces.md). `arg` is the argument where the value is all
 // of it, else null.
-inline FnSpec *TypeCheck::UserFormat(Call *c, TypeExpr *t, const Val &value, const Val &out,
+GOOSE_IMPL FnSpec *TypeCheck::UserFormat(Call *c, TypeExpr *t, const Val &value, const Val &out,
                                      Node *arg, bool hasheader) {
     auto tns = NominalNs(t);
     if (auto sp = UserFormatIn(c, t, tns, value, out, arg, hasheader)) return sp;
     return tns.empty() ? nullptr : UserFormatIn(c, t, {}, value, out, arg, hasheader);
 }
 
-inline FnSpec *TypeCheck::UserFormatIn(Call *c, TypeExpr *t, string_view ns,
+GOOSE_IMPL FnSpec *TypeCheck::UserFormatIn(Call *c, TypeExpr *t, string_view ns,
                                       const Val &value, const Val &out, Node *arg,
                                       bool hasheader) {
     auto n = ast.FindNS(ns);
@@ -1224,7 +1224,7 @@ inline FnSpec *TypeCheck::UserFormatIn(Call *c, TypeExpr *t, string_view ns,
 // (RelyOnConstant), such a global keeps its initializer's value without a
 // mark: the slice in its slot is a literal's, read-only, so a reference to
 // the slot is read-only too (§9.5).
-inline StrLit *TypeCheck::ConstStrLit(Node *n) {
+GOOSE_IMPL StrLit *TypeCheck::ConstStrLit(Node *n) {
     if (auto s = Is<StrLit>(n)) return s;
     auto id = Is<Ident>(n);
     if (!id) return nullptr;
@@ -1243,7 +1243,7 @@ inline StrLit *TypeCheck::ConstStrLit(Node *n) {
 // file is. The argument is a string literal, or a let or const global
 // initialized with one, which stands in for it: the call reads nothing at
 // run time.
-inline const string *TypeCheck::EmbedFile(Call *c, vector<Node *> &args) {
+GOOSE_IMPL const string *TypeCheck::EmbedFile(Call *c, vector<Node *> &args) {
     auto &callfile = ast.sources[c->line.fileidx].first;
     auto lit = ConstStrLit(args[0]);
     if (!lit)
@@ -1268,7 +1268,7 @@ inline const string *TypeCheck::EmbedFile(Call *c, vector<Node *> &args) {
 // joined as lines, with #include relative to that file. The shader compiler's
 // errors are errors of the call, and one at a line of a """ source is
 // reported at that line of the program.
-inline const string *TypeCheck::EmbedShader(Call *c, vector<Node *> &args) {
+GOOSE_IMPL const string *TypeCheck::EmbedShader(Call *c, vector<Node *> &args) {
     auto &callfile = ast.sources[c->line.fileidx].first;
     vector<StrLit *> lits;
     vector<bool> named;
@@ -1346,7 +1346,7 @@ inline const string *TypeCheck::EmbedShader(Call *c, vector<Node *> &args) {
 // reference variable or parameter, in which case the array behind the
 // reference is what shrinks, or it is a struct's tail field, which shrinks
 // the storage the struct lies in, as a reference to the field would.
-inline void TypeCheck::CheckGrowShrink(Node *at, const char *op, Node *recv, const Val &rv) {
+GOOSE_IMPL void TypeCheck::CheckGrowShrink(Node *at, const char *op, Node *recv, const Val &rv) {
     auto id = Is<Ident>(recv);
     auto vd = id ? id->vdef : nullptr;
     auto at_type = rv.type->kind == TY_REF ? rv.type->ref->sub : rv.type;
@@ -1369,7 +1369,7 @@ inline void TypeCheck::CheckGrowShrink(Node *at, const char *op, Node *recv, con
 // would: the array's variable, a reference to it or to the value holding it,
 // or a struct's field on such a path, whose roots are those of the storage
 // it lies in (§5.1). CheckAssignedValue scans the shrink.
-inline void TypeCheck::GrowOnlyAssignKnown(Assign *a, const Roots &built, bool whole) {
+GOOSE_IMPL void TypeCheck::GrowOnlyAssignKnown(Assign *a, const Roots &built, bool whole) {
     if (!ShrinkRootsKnown(built))
         Error(a, cat("cannot assign ", whole ? "a grow-only array" : "a value holding a "
                      "grow-only array", " through a reference whose array is not known (§5.1)"));
@@ -1378,7 +1378,7 @@ inline void TypeCheck::GrowOnlyAssignKnown(Assign *a, const Roots &built, bool w
 // Whether a reference to `of`, or a byte view, may point into what a shrink
 // at root frees: the resizable part of root's storage, or for a bound, an
 // array of that type.
-inline bool TypeCheck::ShrinkMayFree(VarDef *root, TypeExpr *bound, bool growonly,
+GOOSE_IMPL bool TypeCheck::ShrinkMayFree(VarDef *root, TypeExpr *bound, bool growonly,
                                      TypeExpr *of, bool byteview) {
     if (byteview) return bound ? Viewable(bound) : MayBeViewed(root);
     if (bound) return !of || (growonly ? CanContain(bound, of) : GrowShrinkContains(bound, of));
@@ -1393,7 +1393,7 @@ inline bool TypeCheck::ShrinkMayFree(VarDef *root, TypeExpr *bound, bool growonl
 // it, may relay out or free a `t` a rendering walks in place (renderwalks):
 // the storage holds a t, which a whole assignment rebuilds, or the t holds
 // the array shrunk.
-inline bool TypeCheck::ShrinkMayMove(VarDef *root, TypeExpr *bound, TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::ShrinkMayMove(VarDef *root, TypeExpr *bound, TypeExpr *t) {
     if (!t) return true;
     if (bound) return CanContain(bound, t) || CanContain(t, bound);
     return !root->type || CanContain(LoadType(root->type), t);
@@ -1402,7 +1402,7 @@ inline bool TypeCheck::ShrinkMayMove(VarDef *root, TypeExpr *bound, TypeExpr *t)
 // Unnamed locations and views retained by an enclosing operation are live
 // just like named references: the values the statement evaluated before the
 // shrink and uses after it (HeldOperands).
-inline void TypeCheck::CheckHeldShrinks(Node *at, const string &op, VarDef *root,
+GOOSE_IMPL void TypeCheck::CheckHeldShrinks(Node *at, const string &op, VarDef *root,
                                         const string &what, bool growonly, TypeExpr *bound) {
     HeldOperands([&](const Held &h) {
         auto &[node, v, location, render, elems, loop, reread, inplace] = h;
@@ -1488,7 +1488,7 @@ inline void TypeCheck::CheckHeldShrinks(Node *at, const string &op, VarDef *root
 // pointee of a `let` reference or a parameter, which no rebinding moves,
 // then its fields. A path through an element, a slice or any other
 // reference names no such part.
-inline bool TypeCheck::KillPath(Node *n, VarDef *&base, string &path) {
+GOOSE_IMPL bool TypeCheck::KillPath(Node *n, VarDef *&base, string &path) {
     if (auto id = Is<Ident>(n)) {
         auto vd = id->vdef;
         if (!vd || vd->isglobal || vd->istemp) return false;
@@ -1517,7 +1517,7 @@ inline bool TypeCheck::KillPath(Node *n, VarDef *&base, string &path) {
 // here on, which the stores into it before event `at`, the one at which the
 // value began to be checked, then did not put there. Only the part of
 // storage one known container holds is so emptied.
-inline void TypeCheck::NoteKill(Node *lval, const Roots &loc, TypeExpr *target, const Val &v,
+GOOSE_IMPL void TypeCheck::NoteKill(Node *lval, const Roots &loc, TypeExpr *target, const Val &v,
                                 size_t at) {
     if (!target || !HoldsPlainRef(target)) return;
     auto held = ContentsOf(v);
@@ -1541,7 +1541,7 @@ inline void TypeCheck::NoteKill(Node *lval, const Roots &loc, TypeExpr *target, 
 // fields taken one by one. A slot a reference leads to lies in other
 // storage, which no kill of this one empties. `since` gets the earliest kill
 // relied on; with none relied on, nothing is said.
-inline bool TypeCheck::KilledFor(VarDef *c, VarDef *base, TypeExpr *t, TypeExpr *arr,
+GOOSE_IMPL bool TypeCheck::KilledFor(VarDef *c, VarDef *base, TypeExpr *t, TypeExpr *arr,
                                  size_t &since) {
     since = SIZE_MAX;
     if (cur.kills.empty()) return false;
@@ -1575,7 +1575,7 @@ inline bool TypeCheck::KilledFor(VarDef *c, VarDef *base, TypeExpr *t, TypeExpr 
 }
 
 // The type of the part kill k emptied, null where its path names no field.
-inline TypeExpr *TypeCheck::KillPartType(const Kill &k) {
+GOOSE_IMPL TypeExpr *TypeCheck::KillPartType(const Kill &k) {
     auto t = k.base->type;
     if (!t) return nullptr;
     if (t->kind == TY_REF) t = t->ref->sub;
@@ -1605,7 +1605,7 @@ inline TypeExpr *TypeCheck::KillPartType(const Kill &k) {
 // pointee may (MayHoldValueOf either way). A callee that can name the
 // caller's variables -- a nested function, one handed a function value --
 // may write through one bound into the part, and is taken to.
-inline bool TypeCheck::CallMayWrite(FnSpec *spec, const vector<Val> &argvals, const Kill &k) {
+GOOSE_IMPL bool TypeCheck::CallMayWrite(FnSpec *spec, const vector<Val> &argvals, const Kill &k) {
     auto part = KillPartType(k);
     if (!part || spec->sf->isnested || spec->isfunval) return true;
     for (auto &[name, fb] : spec->fnvals) {
@@ -1650,7 +1650,7 @@ inline bool TypeCheck::CallMayWrite(FnSpec *spec, const vector<Val> &argvals, co
 // callers, and each caller's variables are scanned at its call, from that
 // record -- the first caller's too, though this body is checked inside its
 // check -- where the rest of the caller's statement is in view.
-inline void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd,
+GOOSE_IMPL void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd,
                                         const string &what, TypeExpr *bound, TypeExpr *arr,
                                         bool viaclass) {
     struct ClassType {
@@ -1803,7 +1803,7 @@ inline void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd,
 // so it never points into a grow-shrink array (§5.2), even where FitsAt has
 // no destination to check it against: in an argument, which passes none
 // since parameters die before their arguments' roots, or in a result.
-inline void TypeCheck::NoteLitElem(LitDeep &deep, Node *at, const Val &v, TypeExpr *t) {
+GOOSE_IMPL void TypeCheck::NoteLitElem(LitDeep &deep, Node *at, const Val &v, TypeExpr *t) {
     if (!t) return;
     auto isrs = IsRefOrSlice(t);
     if (!isrs && !HoldsPlainRef(t)) return;
@@ -1816,7 +1816,7 @@ inline void TypeCheck::NoteLitElem(LitDeep &deep, Node *at, const Val &v, TypeEx
     deep.byteview = deep.byteview || v.byteview;
 }
 
-inline void TypeCheck::HolderFromLit(Val &v, const LitDeep &deep) {
+GOOSE_IMPL void TypeCheck::HolderFromLit(Val &v, const LitDeep &deep) {
     if (!v.type || !HoldsPlainRef(v.type)) return;
     v.holderset = true;
     v.contents = deep.roots;
@@ -1826,7 +1826,7 @@ inline void TypeCheck::HolderFromLit(Val &v, const LitDeep &deep) {
 // One store on record: program-wide, and on the specialization as well when
 // the container is storage of the caller's, which a parameter's class root
 // stands for -- the call sites map those back (§3.5).
-inline void TypeCheck::AddStoreEvent(const StoreEvent &e) {
+GOOSE_IMPL void TypeCheck::AddStoreEvent(const StoreEvent &e) {
     e.container->storedinto = true;
     storeevents.push_back(e);
     containerstores[e.container].push_back(storeevents.size() - 1);
@@ -1880,7 +1880,7 @@ inline void TypeCheck::AddStoreEvent(const StoreEvent &e) {
 // caller judges by the storage's stores (RootAlt::classread), or a slice
 // binding bounded by the slot's class. Its callers' calls map the stored
 // roots as they reach the body.
-inline void TypeCheck::NoteSlotStore(const StoreEvent &e) {
+GOOSE_IMPL void TypeCheck::NoteSlotStore(const StoreEvent &e) {
     auto x = e.container;
     if (x->type || x->isglobal || IsTemp(x)) return;
     auto own = CurRealFrame().spec;
@@ -1923,7 +1923,7 @@ inline void TypeCheck::NoteSlotStore(const StoreEvent &e) {
 // slice has none -- what it points at is its binding -- and neither has a
 // parameter's class root, which stands for storage of the caller's, whose
 // contents are the caller's to know.
-inline void TypeCheck::RecordStore(VarDef *container, const Roots &roots, bool byteview,
+GOOSE_IMPL void TypeCheck::RecordStore(VarDef *container, const Roots &roots, bool byteview,
                                     TypeExpr *pointee, VarDef *src, TypeExpr *reached,
                                     bool bound, bool slot, bool sliceref) {
     if (!container) return;
@@ -1987,7 +1987,7 @@ inline void TypeCheck::RecordStore(VarDef *container, const Roots &roots, bool b
 // the callee's summary records against the class -- a store into it, a
 // shrink or a growth of it -- happened to that storage, never to the
 // holder, which the callee received a copy of.
-inline Roots TypeCheck::ClassArgRoots(TypeExpr *pt, const Val &v) {
+GOOSE_IMPL Roots TypeCheck::ClassArgRoots(TypeExpr *pt, const Val &v) {
     return IsRefOrSlice(pt) ? v.AsRoots() : ContentsOf(v);
 }
 
@@ -2004,7 +2004,7 @@ inline Roots TypeCheck::ClassArgRoots(TypeExpr *pt, const Val &v) {
 // names assigns the slice variable each such storage may be (StoreIntoSlot).
 // A store into a holder grows its contents as the caller's own would, which
 // a loop around the call feeds back (NoteFact).
-inline void TypeCheck::ApplyCalleeStores(FnSpec *spec, vector<Val> &argvals, Node *at,
+GOOSE_IMPL void TypeCheck::ApplyCalleeStores(FnSpec *spec, vector<Val> &argvals, Node *at,
                                          vector<int> *origins) {
     auto base = storeevents.size();
     // The class event each store added from `from` on replays.
@@ -2452,7 +2452,7 @@ inline void TypeCheck::ApplyCalleeStores(FnSpec *spec, vector<Val> &argvals, Nod
 // its argument may point, or for a by-value holder where the references it
 // holds may (ClassArgRoots), and the container the holder is a copy of; and
 // what a view's class does, the slice its argument's slot held.
-inline void TypeCheck::NoteClassUses(FnSpec *spec, const vector<Val> &argvals) {
+GOOSE_IMPL void TypeCheck::NoteClassUses(FnSpec *spec, const vector<Val> &argvals) {
     for (size_t p = 0; p < spec->params.size() && p < argvals.size() &&
                        p < spec->argtypes.size(); p++) {
         if (auto vr = ViewClassOf(spec, p)) {
@@ -2477,7 +2477,7 @@ inline void TypeCheck::NoteClassUses(FnSpec *spec, const vector<Val> &argvals) {
     }
 }
 
-inline void TypeCheck::NoteClassUse(VarDef *cr, const ClassUse &u) {
+GOOSE_IMPL void TypeCheck::NoteClassUse(VarDef *cr, const ClassUse &u) {
     auto same = [&](const ClassUse &o) {
         return o.src == u.src && o.byteview == u.byteview &&
                o.roots.Same(u.roots, Roots::Compare::GlobalReach);
@@ -2488,7 +2488,7 @@ inline void TypeCheck::NoteClassUse(VarDef *cr, const ClassUse &u) {
 
 // A binding of global reference or slice variable gd, which is no store for
 // FitsAt: for the judgement of the globals it is one, of where it points.
-inline void TypeCheck::NoteGlobalBinding(VarDef *gd, const Roots &roots, bool byteview,
+GOOSE_IMPL void TypeCheck::NoteGlobalBinding(VarDef *gd, const Roots &roots, bool byteview,
                                          TypeExpr *pointee, Line at) {
     for (auto &a : roots.alts) {
         StoreEvent e;
@@ -2505,7 +2505,7 @@ inline void TypeCheck::NoteGlobalBinding(VarDef *gd, const Roots &roots, bool by
 
 // Each thread program has a copy of the globals of its own, which grow apart
 // once it runs, so an index of one copy says nothing about another (§3.11).
-inline void TypeCheck::ThreadIndexError(Node *at, TypeExpr *t) {
+GOOSE_IMPL void TypeCheck::ThreadIndexError(Node *at, TypeExpr *t) {
     Error(at, cat(TypeStr(t), " cannot pass between threads: it holds an index type, and each "
                   "thread program's copy of the array it names grows on its own (§3.11)"));
 }
@@ -2513,7 +2513,7 @@ inline void TypeCheck::ThreadIndexError(Node *at, TypeExpr *t) {
 // A shrink of global array vd, or of what vd only bounds, for
 // CheckGlobalShrinks. The first shrink checked stands for the others of the
 // same array, which differ in nothing that judgement asks.
-inline void TypeCheck::NoteGlobalShrink(Node *at, const string &prefix, VarDef *vd,
+GOOSE_IMPL void TypeCheck::NoteGlobalShrink(Node *at, const string &prefix, VarDef *vd,
                                         TypeExpr *bound) {
     for (auto &gs : globalshrinks)
         if (gs.arr == vd && !gs.bound == !bound && (!bound || TypeEq(gs.bound, bound))) return;
@@ -2526,7 +2526,7 @@ inline void TypeCheck::NoteGlobalShrink(Node *at, const string &prefix, VarDef *
 // function making it was checked: a shrink of the array is an error where
 // another global may hold one (§5.1). A bound stands for every array of its
 // type the root's references may lead to, which for a global are globals.
-inline void TypeCheck::CheckGlobalShrinks() {
+GOOSE_IMPL void TypeCheck::CheckGlobalShrinks() {
     if (globalshrinks.empty()) return;
     map<VarDef *, vector<size_t>> bycontainer;
     for (size_t i = 0; i < madestores.size(); i++)
@@ -2591,7 +2591,7 @@ inline void TypeCheck::CheckGlobalShrinks() {
 // trim_memory hands back the pages past the stacks' tops zeroed (§1.2):
 // a call of it is an error where zero bytes are no value of what some link
 // points at.
-inline void TypeCheck::CheckLinkReuse() {
+GOOSE_IMPL void TypeCheck::CheckLinkReuse() {
     vector<TypeExpr *> pointees;
     set<VarDef *> pools;
     for (auto t : ast.alltypes) {
@@ -2632,7 +2632,7 @@ inline void TypeCheck::CheckLinkReuse() {
 
 // Whether bytes all zero are a value of type t: no part of it is a
 // non-optional reference, or an index (§3.11), which zero may not be.
-inline bool TypeCheck::ZeroIsValue(TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::ZeroIsValue(TypeExpr *t) {
     switch (t->kind) {
         case TY_REF: return t->ref->optional;
         case TY_INT: return !IsIndexT(t);
@@ -2644,7 +2644,7 @@ inline bool TypeCheck::ZeroIsValue(TypeExpr *t) {
 
 // Whether a reference to a pointee of this type, or a byte view, can point
 // into the array.
-inline bool TypeCheck::GlobalReach::Fits(TypeExpr *pointee, bool byteview) {
+GOOSE_IMPL bool TypeCheck::GlobalReach::Fits(TypeExpr *pointee, bool byteview) {
     if (byteview) return tc.Viewable(arrtype);
     return !pointee || tc.CanContain(arrtype, pointee);
 }
@@ -2654,7 +2654,7 @@ inline bool TypeCheck::GlobalReach::Fits(TypeExpr *pointee, bool byteview) {
 // container points where the stores into that container put, and any other
 // only bounds the storage, which then may be the array wherever the pointee
 // fits it: nothing outlives a global.
-inline bool TypeCheck::GlobalReach::Root(VarDef *r, bool exact, VarDef *from, TypeExpr *pointee,
+GOOSE_IMPL bool TypeCheck::GlobalReach::Root(VarDef *r, bool exact, VarDef *from, TypeExpr *pointee,
                                          bool byteview) {
     if (tc.IsClassRoot(r)) return Class(r, exact, pointee, byteview);
     if (exact) return r == arr;
@@ -2666,7 +2666,7 @@ inline bool TypeCheck::GlobalReach::Root(VarDef *r, bool exact, VarDef *from, Ty
 // that reached it may point, each only as a bound where the reference was
 // one. A holder argument copied out of a container holds what that one
 // does. A class no call reached stands for nothing.
-inline bool TypeCheck::GlobalReach::Class(VarDef *cr, bool exact, TypeExpr *pointee,
+GOOSE_IMPL bool TypeCheck::GlobalReach::Class(VarDef *cr, bool exact, TypeExpr *pointee,
                                           bool byteview) {
     if (!rooted.insert({ cr, exact, Fits(pointee, false), byteview }).second) return false;
     auto it = tc.classuses.find(cr);
@@ -2687,7 +2687,7 @@ inline bool TypeCheck::GlobalReach::Class(VarDef *cr, bool exact, TypeExpr *poin
 // stands for the caller's storage behind it: what each call's argument
 // points at, anything where it only bounds that. `where` gets the line of
 // the store into x that leads to the array.
-inline bool TypeCheck::GlobalReach::Holds(VarDef *x, Line *where) {
+GOOSE_IMPL bool TypeCheck::GlobalReach::Holds(VarDef *x, Line *where) {
     if (!x || !held.insert(x).second) return false;
     if (x->type && tc.ClassOf(x->type) == SC_ROOT)
         for (auto c : x->components) if (c && Holds(c, where)) return true;
@@ -2721,7 +2721,7 @@ inline bool TypeCheck::GlobalReach::Holds(VarDef *x, Line *where) {
 
 // A store on record. A copy of a container's contents holds what that one
 // does; its own roots add only what is not among those (Covered).
-inline bool TypeCheck::GlobalReach::Event(const StoreEvent &e) {
+GOOSE_IMPL bool TypeCheck::GlobalReach::Event(const StoreEvent &e) {
     if (e.src) {
         if (Holds(e.src)) return true;
         if (Covered(e.src, e.root, e.exact)) return false;
@@ -2733,7 +2733,7 @@ inline bool TypeCheck::GlobalReach::Event(const StoreEvent &e) {
 // src's stores: src itself or a global's static bound, which is how the
 // copy of a container's or a global's contents is rooted, or one of the
 // roots its stores put there, no more exact than there.
-inline bool TypeCheck::GlobalReach::Covered(VarDef *src, VarDef *root, bool exact) {
+GOOSE_IMPL bool TypeCheck::GlobalReach::Covered(VarDef *src, VarDef *root, bool exact) {
     if (!exact && (root == src || (!root && src->isglobal))) return true;
     for (auto &c : src->contents.alts)
         if (c.root == root && (exact || !c.exact)) return true;
@@ -2749,14 +2749,14 @@ inline bool TypeCheck::GlobalReach::Covered(VarDef *src, VarDef *root, bool exac
 // parameter's class no record gives a type), which lets any pointee in. A holder whose type has no slot for a view
 // into those elements holds none (CanHoldViewInto), but where a reference
 // to the whole array is followed into it (pathslive).
-inline bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeExpr *arrtype,
+GOOSE_IMPL bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeExpr *arrtype,
                                           size_t from, Line *where, size_t *hit,
                                           TypeExpr **via, VarDef **incoming) {
     set<VarDef *> seen;
     return HolderMayPointInto(holder, arr, arrtype, from, where, seen, hit, via, incoming);
 }
 
-inline bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeExpr *arrtype,
+GOOSE_IMPL bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeExpr *arrtype,
                                           size_t from, Line *where, set<VarDef *> &seen,
                                           size_t *hitat, TypeExpr **via, VarDef **incoming) {
     if (!seen.insert(holder).second) return false;
@@ -2865,7 +2865,7 @@ inline bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeExpr 
 // -- is taken to hold anything that outlives it, an array at its depth or
 // outside it. A global can hold a view of a global array only, and a shrink
 // of one judges every global (CheckGlobalShrinks).
-inline TypeExpr *TypeCheck::StoredSlotMayPointInto(VarDef *holder, TypeExpr *pointee,
+GOOSE_IMPL TypeExpr *TypeCheck::StoredSlotMayPointInto(VarDef *holder, TypeExpr *pointee,
                                                    bool sliceref, VarDef *r, bool exact,
                                                    VarDef *arr, TypeExpr *arrtype, Line *where,
                                                    set<VarDef *> &seen) {
@@ -2908,7 +2908,7 @@ inline TypeExpr *TypeCheck::StoredSlotMayPointInto(VarDef *holder, TypeExpr *poi
 // The pointee types of the plain references and slices a value of type t
 // can hold: what a reference into some other array would be a reference
 // to. Relative references point into their own root or a named pool.
-inline void TypeCheck::RefPointees(TypeExpr *t, vector<TypeExpr *> &out) {
+GOOSE_IMPL void TypeCheck::RefPointees(TypeExpr *t, vector<TypeExpr *> &out) {
     switch (t->kind) {
         case TY_REF:
             if (t->ref->lenstorage < 0) out.push_back(LoadType(t->ref->sub));
@@ -2923,7 +2923,7 @@ inline void TypeCheck::RefPointees(TypeExpr *t, vector<TypeExpr *> &out) {
 // names the storage the slice's slot lies in, which may be a slice variable,
 // whose binding says what the slot holds, rather than storage whose store
 // record says it (StoredSlotMayPointInto).
-inline void TypeCheck::RefSlots(TypeExpr *t, vector<pair<TypeExpr *, bool>> &out) {
+GOOSE_IMPL void TypeCheck::RefSlots(TypeExpr *t, vector<pair<TypeExpr *, bool>> &out) {
     switch (t->kind) {
         case TY_REF:
             if (t->ref->lenstorage < 0) {
@@ -2940,7 +2940,7 @@ inline void TypeCheck::RefSlots(TypeExpr *t, vector<pair<TypeExpr *, bool>> &out
 // Whether a value of type t holds plain references or slices outside the
 // elements of its resizable array: in the fields before its tail, at any
 // depth of nested tails (§3.4).
-inline bool TypeCheck::RefsBesideTail(TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::RefsBesideTail(TypeExpr *t) {
     if (t->kind == TY_ARRAY) return false;
     return AnyField(t, [&](TypeExpr *ft) {
         return ResizableArrayIn(ft) ? RefsBesideTail(ft) : HoldsPlainRef(ft);
@@ -2953,7 +2953,7 @@ inline bool TypeCheck::RefsBesideTail(TypeExpr *t) {
 // from a reference stored there is stored in such a slot too, so a holder
 // without one never refers into the array (§5.1). A reference to a whole
 // resizable value is the path to it, which no array's elements hold (§3.3).
-inline bool TypeCheck::CanHoldViewInto(TypeExpr *t, TypeExpr *arr) {
+GOOSE_IMPL bool TypeCheck::CanHoldViewInto(TypeExpr *t, TypeExpr *arr) {
     vector<TypeExpr *> ps;
     ReachedThroughRefs(t, ps);
     for (auto pt : ps) {
@@ -2965,14 +2965,14 @@ inline bool TypeCheck::CanHoldViewInto(TypeExpr *t, TypeExpr *arr) {
 
 // Whether what a shrink of storage of type t frees is a grow-only array's:
 // t is one, or holds one as its tail (§3.4).
-inline bool TypeCheck::GrowOnlyTail(TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::GrowOnlyTail(TypeExpr *t) {
     auto arr = ResizableArrayIn(t);
     return arr && arr->arr->akind == A_GROW;
 }
 
 // Whether root r is (or stands for a call-site root that is) a grow-only
 // array, or holds one: the receiver of a §5.1 shrink rather than a §5.2 one.
-inline bool TypeCheck::IsGrowOnlyRootVar(VarDef *r) {
+GOOSE_IMPL bool TypeCheck::IsGrowOnlyRootVar(VarDef *r) {
     auto v = r;
     while (v && !v->type && v->classfrom) v = v->classfrom;
     return v && v->type && GrowOnlyTail(LoadType(v->type));
@@ -2982,7 +2982,7 @@ inline bool TypeCheck::IsGrowOnlyRootVar(VarDef *r) {
 // scope may refer into it. Such references are held only by variables
 // (they cannot be stored), so the scan is exact, up to a `var` reference
 // the same-depth rebinding rule could have retargeted into it.
-inline void TypeCheck::CheckShrinkHolders(Node *at, const string &op, VarDef *root,
+GOOSE_IMPL void TypeCheck::CheckShrinkHolders(Node *at, const string &op, VarDef *root,
                                           const string &what, TypeExpr *bound) {
     CheckHeldShrinks(at, op, root, what, false, bound);
     ShrinkScanVars([&](VarDef *v) {
@@ -3020,7 +3020,7 @@ inline void TypeCheck::CheckShrinkHolders(Node *at, const string &op, VarDef *ro
 }
 
 template <typename P, typename X>
-inline void TypeCheck::NoteRootEvent(VarDef *root, P param, X external) {
+GOOSE_IMPL void TypeCheck::NoteRootEvent(VarDef *root, P param, X external) {
     auto current = CurRealFrame().spec;
     if (!current) return;
     // A projected class is a path-bearing effect. Keeping the path in the
@@ -3059,7 +3059,7 @@ inline void TypeCheck::NoteRootEvent(VarDef *root, P param, X external) {
 // Records a shrink for callers (§5.2), a bound's with the type of the array
 // its storage leads to. An array stays balanced only while every shrink of
 // it is.
-inline void TypeCheck::NoteShrink(VarDef *root, TypeExpr *bound, ShrinkBalance balance) {
+GOOSE_IMPL void TypeCheck::NoteShrink(VarDef *root, TypeExpr *bound, ShrinkBalance balance) {
     auto note = [&](auto &bounds, auto key) {
         for (auto &b : bounds)
             if (b.key == key && TypeEq(b.type, bound)) {
@@ -3088,7 +3088,7 @@ inline void TypeCheck::NoteShrink(VarDef *root, TypeExpr *bound, ShrinkBalance b
 // being checked knows its own kills and class events: a shrink recorded on
 // a lexical parent's record, or in a body whose record a recursive cycle's
 // rounds replace, counts every class event and no kill.
-inline void TypeCheck::NoteShrinkOrder(VarDef *root, TypeExpr *bound) {
+GOOSE_IMPL void TypeCheck::NoteShrinkOrder(VarDef *root, TypeExpr *bound) {
     auto current = CurRealFrame().spec;
     auto note = [&](FnSpec *s, int param, VarDef *external) {
         auto known = s == current && !s->isfunval && !s->incycle && !s->sf->isrec;
@@ -3130,7 +3130,7 @@ inline void TypeCheck::NoteShrinkOrder(VarDef *root, TypeExpr *bound) {
                   [&](FnSpec *s, VarDef *r) { note(s, -1, r); });
 }
 
-inline void TypeCheck::ShrinkGrowShrink(Node *at, const string &op, VarDef *root,
+GOOSE_IMPL void TypeCheck::ShrinkGrowShrink(Node *at, const string &op, VarDef *root,
                                         const string &what, TypeExpr *bound,
                                         ShrinkBalance balance) {
     if (!root) return;
@@ -3147,7 +3147,7 @@ inline void TypeCheck::ShrinkGrowShrink(Node *at, const string &op, VarDef *root
 // reference bound to the `let` may have changed it (§4.4), which makes the
 // resize an ordinary shrink, and one bound after the resize relied on it an
 // error (NoteWritableRef), since the balance has been recorded by then.
-inline bool TypeCheck::ResizesToMark(Node *recv, Node *len) {
+GOOSE_IMPL bool TypeCheck::ResizesToMark(Node *recv, Node *len) {
     auto id = Is<Ident>(len);
     auto m = id ? LookupVar(id->name, id->ns) : nullptr;
     auto spec = CurRealFrame().spec;
@@ -3162,7 +3162,7 @@ inline bool TypeCheck::ResizesToMark(Node *recv, Node *len) {
 // one binding of the variable they start from: the same variable, which no
 // rebinding can move (a `var` reference can be rebound), then the same
 // fields, none of them a reference or slice, which could be moved.
-inline bool TypeCheck::SamePath(Node *a, Node *b) {
+GOOSE_IMPL bool TypeCheck::SamePath(Node *a, Node *b) {
     auto da = Is<Dot>(a), db = Is<Dot>(b);
     if (da || db) {
         auto field = [](Dot *d) {
@@ -3184,7 +3184,7 @@ inline bool TypeCheck::SamePath(Node *a, Node *b) {
 // throughout the body; a nested function or trailing block is a frame of
 // its own, which the search stops at. SamePath keeps out a sequence the
 // body could re-point, whose cursor would then walk another one.
-inline void TypeCheck::CheckCursorBound(SliceExpr *se, TypeExpr *seqtype) {
+GOOSE_IMPL void TypeCheck::CheckCursorBound(SliceExpr *se, TypeExpr *seqtype) {
     auto what = seqtype->kind == TY_SLICE ? "a slice" : "an array";
     if (auto z = Is<IntLit>(se->lo); z && z->val == 0 && !se->lo_from_end) return;
     auto id = Is<Ident>(se->lo);
@@ -3222,7 +3222,7 @@ inline void TypeCheck::CheckCursorBound(SliceExpr *se, TypeExpr *seqtype) {
 // what was read out of the storage behind it, or what that storage leads to
 // -- are only where the class leads (ShrinkTarget::viaclass), the class
 // itself coming first.
-inline vector<TypeCheck::ShrinkTarget> TypeCheck::ShrinkTargets(const Roots &roots,
+GOOSE_IMPL vector<TypeCheck::ShrinkTarget> TypeCheck::ShrinkTargets(const Roots &roots,
                                                                  TypeExpr *arr, bool slots,
                                                                  bool classbound) {
     vector<ShrinkTarget> out;
@@ -3262,7 +3262,7 @@ inline vector<TypeCheck::ShrinkTarget> TypeCheck::ShrinkTargets(const Roots &roo
 
 // One of those as a diagnostic names it: a bound by what it leads to, the
 // caller's storage for a parameter's class.
-inline string TypeCheck::TargetStr(const ShrinkTarget &t) {
+GOOSE_IMPL string TypeCheck::TargetStr(const ShrinkTarget &t) {
     if (!t.bound) return string(t.root->name);
     if (!t.root->type) return cat("the caller's storage behind ", t.root->name);
     return cat("what ", t.root->name, "'s references lead to");
@@ -3272,7 +3272,7 @@ inline string TypeCheck::TargetStr(const ShrinkTarget &t) {
 // `recv` (§5.1, §5.2): of every array it may free (ShrinkTargets). The
 // diagnostics name the root's array as the receiver does, and any other by
 // its own name and the receiver's.
-inline void TypeCheck::ShrinkThrough(Node *at, const string &verb, const string &recv,
+GOOSE_IMPL void TypeCheck::ShrinkThrough(Node *at, const string &verb, const string &recv,
                                      const Roots &roots, TypeExpr *arr, ShrinkBalance balance) {
     auto root = roots.Root();
     auto growonly = GrowOnlyTail(arr);
@@ -3294,7 +3294,7 @@ inline void TypeCheck::ShrinkThrough(Node *at, const string &verb, const string 
 // Whether a view rooted at r, still used after a shrink of root, is one
 // only the callers can tell apart from the array: one of the two is a
 // parameter's class. The scans judge every other view.
-inline bool TypeCheck::CallersJudge(VarDef *r, VarDef *root) {
+GOOSE_IMPL bool TypeCheck::CallersJudge(VarDef *r, VarDef *root) {
     return r && r != root && !IsTemp(r) && (IsClassRoot(r) || IsClassRoot(root));
 }
 
@@ -3305,7 +3305,7 @@ inline bool TypeCheck::CallersJudge(VarDef *r, VarDef *root) {
 // array the view points into. Kept for the call sites (NoteLiveShrink).
 // `prefix` names the shrink as the scans' errors do; `bound` is the type of
 // the array where root only bounds it.
-inline void TypeCheck::NoteLiveViews(Node *at, const string &prefix, VarDef *root,
+GOOSE_IMPL void TypeCheck::NoteLiveViews(Node *at, const string &prefix, VarDef *root,
                                      const string &what, bool growonly, TypeExpr *bound) {
     auto current = CurRealFrame().spec;
     // Neither a class nor a view rooted outside the activation can be in an
@@ -3444,7 +3444,7 @@ inline void TypeCheck::NoteLiveViews(Node *at, const string &prefix, VarDef *roo
 // well: a view of the class's contents (LiveShrink::contents) of h's type,
 // whose references lead wherever what came out of there does. `seen` holds
 // the holders followed so far.
-inline void TypeCheck::RecordedViews(VarDef *h, size_t from, TypeExpr *ht,
+GOOSE_IMPL void TypeCheck::RecordedViews(VarDef *h, size_t from, TypeExpr *ht,
                                      vector<LiveView> &out, set<VarDef *> &seen) {
     if (!seen.insert(h).second) return;
     EachHolderRoot(h, from, [&](const StoreEvent &e) {
@@ -3470,7 +3470,7 @@ inline void TypeCheck::RecordedViews(VarDef *h, size_t from, TypeExpr *ht,
 // each call judges (LiveShrink::contents), anything else but a global by its
 // root, as a bound. A stored value keeps no pointee where it is a copy of a
 // holder's contents, which may refer to any slot ht can.
-inline void TypeCheck::StoredViews(VarDef *r, bool exact, TypeExpr *pointee, bool sliceref,
+GOOSE_IMPL void TypeCheck::StoredViews(VarDef *r, bool exact, TypeExpr *pointee, bool sliceref,
                                    bool byteview, TypeExpr *ht, vector<LiveView> &out,
                                    set<VarDef *> &seen) {
     Prov ep;
@@ -3516,7 +3516,7 @@ inline void TypeCheck::StoredViews(VarDef *r, bool exact, TypeExpr *pointee, boo
 // anywhere its root bounds, as a `var` does, which a binding the record does
 // not show yet may have moved to another holder at that depth
 // (HeldRefsMayPointInto). A global holder is judged with the globals.
-inline void TypeCheck::HeldViews(const Prov &p, TypeExpr *held, bool isvar,
+GOOSE_IMPL void TypeCheck::HeldViews(const Prov &p, TypeExpr *held, bool isvar,
                                  vector<LiveView> &out, const TempHolds *temps, VarDef *base,
                                  TypeExpr *arrtype) {
     vector<TypeExpr *> pointees;
@@ -3612,7 +3612,7 @@ template<typename F> void TypeCheck::EachHolderRoot(VarDef *holder, size_t from,
 // about what a class's storage holds (LiveShrink::contents) wherever the
 // array is not the activation's own. False where nothing can tell the two
 // apart.
-inline bool TypeCheck::NoteLiveShrink(LiveShrink ls, FnSpec *current) {
+GOOSE_IMPL bool TypeCheck::NoteLiveShrink(LiveShrink ls, FnSpec *current) {
     auto s = ls.shrunk, l = ls.live;
     if (!s || !l || IsTemp(s) || IsTemp(l)) return true;
     auto outside = [&](VarDef *v) {
@@ -3683,7 +3683,7 @@ inline bool TypeCheck::NoteLiveShrink(LiveShrink ls, FnSpec *current) {
 // callers can are kept for them in turn. A callee in a recursive cycle still
 // being checked has the pairs of the round before (RecordOf), and none in
 // the cycle's first round.
-inline void TypeCheck::ApplyCalleeLiveShrinks(Node *at, FnSpec *spec, vector<Val> &argvals,
+GOOSE_IMPL void TypeCheck::ApplyCalleeLiveShrinks(Node *at, FnSpec *spec, vector<Val> &argvals,
                                               string_view name) {
     auto record = RecordOf(spec);
     if (!record) return;   // A cycle's first round: no record yet.
@@ -3851,7 +3851,7 @@ inline void TypeCheck::ApplyCalleeLiveShrinks(Node *at, FnSpec *spec, vector<Val
 // reach, provided no other shrink of the call may be of the same array. A
 // back edge applies the shrinks of the round before (RecordOf), and none
 // in the cycle's first round.
-inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &argvals,
+GOOSE_IMPL void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &argvals,
                                           string_view name, const vector<Node *> &argnodes) {
     // The callee may store into what the caller emptied in ways no event
     // shows (a store of its own unrecorded, one of a nested function's
@@ -4101,13 +4101,13 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
     ApplyCalleeLiveShrinks(at, spec, argvals, name);
 }
 
-inline bool TypeCheck::BuiltInPlace(TypeExpr *elem) {
+GOOSE_IMPL bool TypeCheck::BuiltInPlace(TypeExpr *elem) {
     return ClassOf(elem) != SC_FIXED || (elem->kind != TY_REF && HasRelRefT(elem, true));
 }
 
 // A T[k] of the receiver's elements, or a T[] where they are not
 // fixed-size, as only variable and grow-only arrays hold those (§3.3).
-inline TypeExpr *TypeCheck::AppendedRun(TypeExpr *elem, ArrayLit *al) {
+GOOSE_IMPL TypeExpr *TypeCheck::AppendedRun(TypeExpr *elem, ArrayLit *al) {
     if (ClassOf(elem) != SC_FIXED) return ast.ArrayOf(elem, A_VAR, al->line);
     // A negative fill count is the literal's own error to report.
     auto n = al->fillval ? FillCount(al->fillcount) : (int64_t)al->elems.size();
@@ -4119,7 +4119,7 @@ inline TypeExpr *TypeCheck::AppendedRun(TypeExpr *elem, ArrayLit *al) {
 // receiver (§9.2): bounded as they are in a copy of a whole array, or, out
 // of the storage a slice or reference views, as reading each element out of
 // it would bound them (§9.5).
-inline void TypeCheck::AppendedCopies(Node *an, const Val &av, TypeExpr *elem, const Val &rv) {
+GOOSE_IMPL void TypeCheck::AppendedCopies(Node *an, const Val &av, TypeExpr *elem, const Val &rv) {
     if (HasRelRefT(elem))
         Error(an, cat(".append copies the elements of ", ExprStr(an), ": copying a value of "
                       "type ", TypeStr(elem), ", which contains self-relative references, is "
@@ -4138,13 +4138,13 @@ inline void TypeCheck::AppendedCopies(Node *an, const Val &av, TypeExpr *elem, c
     MustFit(ev, an, ev.type);
 }
 
-inline TypeCheck::Alias TypeCheck::MayAliasRoots(VarDef *a, bool aexact, VarDef *b,
+GOOSE_IMPL TypeCheck::Alias TypeCheck::MayAliasRoots(VarDef *a, bool aexact, VarDef *b,
                                                  bool bexact) {
     return MayAliasRoots(a, aexact, b, bexact, CurRealFrame().spec);
 }
 
 // As the activation of `current` names the two roots.
-inline TypeCheck::Alias TypeCheck::MayAliasRoots(VarDef *a, bool aexact, VarDef *b,
+GOOSE_IMPL TypeCheck::Alias TypeCheck::MayAliasRoots(VarDef *a, bool aexact, VarDef *b,
                                                  bool bexact, FnSpec *current) {
     if (!a || !b || IsTemp(a) || IsTemp(b)) return AL_NO;
     if (a == b) return AL_YES;
@@ -4170,7 +4170,7 @@ inline TypeCheck::Alias TypeCheck::MayAliasRoots(VarDef *a, bool aexact, VarDef 
     return AL_NO;
 }
 
-inline TypeExpr *TypeCheck::SoleResizableIn(TypeExpr *t) {
+GOOSE_IMPL TypeExpr *TypeCheck::SoleResizableIn(TypeExpr *t) {
     if (!t || ClassOf(t) != SC_RESIZABLE) return nullptr;
     if (t->kind == TY_ARRAY) return t;
     TypeExpr *arr = nullptr;
@@ -4184,7 +4184,7 @@ inline TypeExpr *TypeCheck::SoleResizableIn(TypeExpr *t) {
     return mixed ? nullptr : arr;
 }
 
-inline void TypeCheck::NoteGrow(Node *at, const Roots &roots, const string &what, TypeExpr *t) {
+GOOSE_IMPL void TypeCheck::NoteGrow(Node *at, const Roots &roots, const string &what, TypeExpr *t) {
     auto arr = SoleResizableIn(t);
     auto note = [&](vector<TypeExpr *> &types) {
         for (auto u : types)
@@ -4203,7 +4203,7 @@ inline void TypeCheck::NoteGrow(Node *at, const Roots &roots, const string &what
 // A shrink of the array at root, or of one of its type that root bounds,
 // logged with the growths: a value under construction in the array meanwhile
 // would be freed under it (CheckGrowsSince).
-inline void TypeCheck::NoteShrinkEvent(Node *at, VarDef *root, TypeExpr *bound,
+GOOSE_IMPL void TypeCheck::NoteShrinkEvent(Node *at, VarDef *root, TypeExpr *bound,
                                        const string &what, TypeExpr *t) {
     if (!root || IsTemp(root)) return;
     cur.growlog.push_back({ at, root, !bound, what, true, SoleResizableIn(t) });
@@ -4216,7 +4216,7 @@ inline void TypeCheck::NoteShrinkEvent(Node *at, VarDef *root, TypeExpr *bound,
 // type is another array, whatever the roots, and lies outside the value, as
 // resizables are never elements and a stack holds one (§1.3, §3.4); any
 // other growable array may lie inside it.
-inline void TypeCheck::CheckGrowsSince(size_t base, const Roots &built, const string &what,
+GOOSE_IMPL void TypeCheck::CheckGrowsSince(size_t base, const Roots &built, const string &what,
                                        TypeExpr *t) {
     auto arr = SoleResizableIn(t);
     for (auto i = base; i < cur.growlog.size(); i++) {
@@ -4240,7 +4240,7 @@ inline void TypeCheck::CheckGrowsSince(size_t base, const Roots &built, const st
 // callers. A back edge's summary is incomplete, so what the callee's text
 // grows stands in for it. A C function appends to every builder it is
 // handed (§7.10).
-inline void TypeCheck::ApplyCalleeGrows(Node *at, FnSpec *spec, vector<Val> &argvals,
+GOOSE_IMPL void TypeCheck::ApplyCalleeGrows(Node *at, FnSpec *spec, vector<Val> &argvals,
                                         string_view name) {
     // A record notes a growth of a parameter's class (ClassArgRoot).
     auto grows = [&](size_t i, const char *how, TypeExpr *arr) {
@@ -4278,7 +4278,7 @@ inline void TypeCheck::ApplyCalleeGrows(Node *at, FnSpec *spec, vector<Val> &arg
 // field lies in by value. A variable lies in no other storage; the pointee
 // of a reference, which an assignment through a reference variable or field
 // writes (§3.8), may lie in anything that can hold a `target`.
-inline bool TypeCheck::MayHoldBuilt(TypeExpr *y, Node *lval, TypeExpr *target) {
+GOOSE_IMPL bool TypeCheck::MayHoldBuilt(TypeExpr *y, Node *lval, TypeExpr *target) {
     for (auto t = target; t;) {
         if (TypeEq(y, t) || TypeEq(LoadType(y), t)) return true;
         if (t->kind == TY_ARRAY) break;
@@ -4303,7 +4303,7 @@ inline bool TypeCheck::MayHoldBuilt(TypeExpr *y, Node *lval, TypeExpr *target) {
 // that can be or hold the location (MayHoldBuilt). A slice, or a reference
 // to anything else, points into the old elements, which the shrink the
 // assignment starts with keeps from being used (§5.1), or elsewhere.
-inline TypeCheck::Alias TypeCheck::ReachesBuilt(VarDef *v, VarDef *built, bool exact,
+GOOSE_IMPL TypeCheck::Alias TypeCheck::ReachesBuilt(VarDef *v, VarDef *built, bool exact,
                                                 Node *lval, TypeExpr *target, TypeExpr *arr,
                                                 VarDef *&root) {
     auto t = v->type;
@@ -4329,7 +4329,7 @@ inline TypeCheck::Alias TypeCheck::ReachesBuilt(VarDef *v, VarDef *built, bool e
 // which reaches the caller's arrays only through its arguments and what it
 // names outside its own activation. A use the checker cannot show to be of
 // a different array is an error, as a growth is (CheckGrowsSince).
-inline void TypeCheck::CheckBuiltUses(Node *rhs, Node *lval, TypeExpr *target,
+GOOSE_IMPL void TypeCheck::CheckBuiltUses(Node *rhs, Node *lval, TypeExpr *target,
                                       const Roots &built, TypeExpr *arr) {
     if (!built.Root() || IsTemp(built.Root())) return;
     auto what = ExprStr(lval);
@@ -4450,7 +4450,7 @@ template<typename F, typename G> void TypeCheck::EachUse(Node *n, F named, G cal
 // (MayHoldBuilt), at any remove, and, where `lval` ends in a reference whose
 // pointee is assigned, not that location itself. A view of the old
 // elements it leads to is the shrink rule's to judge (§5.1).
-inline bool TypeCheck::FieldsApart(Node *use, Node *lval, TypeExpr *target) {
+GOOSE_IMPL bool TypeCheck::FieldsApart(Node *use, Node *lval, TypeExpr *target) {
     auto path = [](Node *n, vector<Dot *> &fields) -> VarDef * {
         for (auto d = Is<Dot>(n); d; d = Is<Dot>(n)) {
             if (d->fieldidx < 0) return nullptr;
@@ -4491,7 +4491,7 @@ inline bool TypeCheck::FieldsApart(Node *use, Node *lval, TypeExpr *target) {
 // checked (a recursive cycle) is not known in full: it counts as naming
 // every global and every variable in scope on the path being checked, and
 // the result says so.
-inline bool TypeCheck::NamedOutside(FnSpec *spec, vector<VarDef *> &out) {
+GOOSE_IMPL bool TypeCheck::NamedOutside(FnSpec *spec, vector<VarDef *> &out) {
     if (auto it = namedoutside.find(spec); it != namedoutside.end()) {
         out = it->second;
         return false;
@@ -4535,7 +4535,7 @@ inline bool TypeCheck::NamedOutside(FnSpec *spec, vector<VarDef *> &out) {
 
 // Element construction targets the array's storage (relative references
 // in the element must derive from the same root, §3.9).
-inline void TypeCheck::ElemArg(Node *&n, TypeExpr *elem, Val &rv, bool fill) {
+GOOSE_IMPL void TypeCheck::ElemArg(Node *&n, TypeExpr *elem, Val &rv, bool fill) {
     SlotScope ss(*this, true);
     auto orig = n;
     Dest d(rv, false, rv.reached);

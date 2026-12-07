@@ -263,6 +263,24 @@ inline bool LoadSource(const string &path, string &dest) {
 // Where a file's text comes from before the disk: the text for the path, or
 // null for the disk's. The dump `--roundtrip` parses again is served this
 // way, as an editor's unsaved buffers would be.
+// Renames `from` to `to`. On Windows an antivirus or indexing pass can briefly
+// hold a file just written, so access/sharing errors are retried.
+inline std::error_code RenamePath(const string &from, const string &to) {
+    std::error_code ec;
+    for (int wait = 1;; wait *= 2) {
+        filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
+        #ifdef _WIN32
+            auto held = ec.category() == std::system_category() &&
+                        (ec.value() == 5 || ec.value() == 32);
+            if (held && wait <= 1024) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+                continue;
+            }
+        #endif
+        return ec;
+    }
+}
+
 using SourceProvider = function<const string *(const string &path)>;
 
 }  // namespace goose

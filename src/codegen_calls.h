@@ -16,7 +16,7 @@ namespace goose {
 // where the receiver wanted an element run: the count goes to lenlv and
 // the elements slide down over the prefix, whose bytes the stack top
 // gives back.
-inline void CodeGen::EmitSlidePrefix(const string &base, IntStorage ls, const string &stk,
+GOOSE_IMPL void CodeGen::EmitSlidePrefix(const string &base, IntStorage ls, const string &stk,
                                      const string &lenlv) {
     string metasz, count;
     if (ls == IS_VARINT) {
@@ -34,7 +34,7 @@ inline void CodeGen::EmitSlidePrefix(const string &base, IntStorage ls, const st
     L(TopW(stk), " -= ", ms, ";");
 }
 
-inline vector<string> CodeGen::EmitCall(Call *c, Dst d0, vector<Dst> *alldst) {
+GOOSE_IMPL vector<string> CodeGen::EmitCall(Call *c, Dst d0, vector<Dst> *alldst) {
     // An element-run destination for a variable-array result: builtins
     // and tag dispatch have no element-run form, so take the value form
     // and slide its length prefix out -- a builtin builds the value in the
@@ -72,7 +72,7 @@ inline vector<string> CodeGen::EmitCall(Call *c, Dst d0, vector<Dst> *alldst) {
 // assigned to its lvalue (a channel the callee wrote itself needs nothing).
 // A reference result whose destination wants the pointee's value (Dst::t,
 // a binding the checker decayed) loads through the reference.
-inline void CodeGen::EmitCallInto(Call *c, vector<Dst> &dsts) {
+GOOSE_IMPL void CodeGen::EmitCallInto(Call *c, vector<Dst> &dsts) {
     auto rets = EmitCall(c, dsts.empty() ? Dst {} : dsts[0], &dsts);
     for (size_t i = 0; i < dsts.size() && i < rets.size(); i++) {
         if (dsts[i].k != DK_LVALUE || rets[i].empty()) continue;
@@ -93,7 +93,7 @@ inline void CodeGen::EmitCallInto(Call *c, vector<Dst> &dsts) {
 // C type, no calling-convention extras but the location a runtime entry
 // point may take (SFunction::takesloc); a fixed result lands in a
 // temporary like any other C value.
-inline vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
+GOOSE_IMPL vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
     if (std::find(usedexterns.begin(), usedexterns.end(), sp) == usedexterns.end())
         usedexterns.push_back(sp);
     auto callee = sp->sf->dylib.empty() ? sp->sf->cname : DlCall(sp);
@@ -135,7 +135,7 @@ inline vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
 // called through, which gs_dl_bind fills, and the function calls go through
 // to reach it, which leaves the call out of clang's function-type check
 // (GS_DL_CALL).
-inline string CodeGen::ExternProto(FnSpec *sp) {
+GOOSE_IMPL string CodeGen::ExternProto(FnSpec *sp) {
     auto dynamic = !sp->sf->dylib.empty();
     auto ret = sp->rets.empty() ? string("void") : CT(sp->rets[0]);
     string s = dynamic ? "static " : "";
@@ -163,14 +163,14 @@ inline string CodeGen::ExternProto(FnSpec *sp) {
 
 // The arguments the callee's parameters take (Call::ArgNodes): the
 // function-value arguments that follow them are compile-time only.
-inline vector<Node *> CodeGen::CallArgNodes(Call *c, size_t nparams) {
+GOOSE_IMPL vector<Node *> CodeGen::CallArgNodes(Call *c, size_t nparams) {
     auto an = c->ArgNodes();
     an.resize(nparams);
     return an;
 }
 
 // One argument by the parameter's calling convention; appends to args.
-inline bool CodeGen::EmitArg(FnSpec *sp, const vector<Node *> &an, size_t i,
+GOOSE_IMPL bool CodeGen::EmitArg(FnSpec *sp, const vector<Node *> &an, size_t i,
                              vector<string> &args, bool later) {
     auto node = an[i];
     auto pt = sp->argtypes[i];
@@ -262,7 +262,7 @@ inline bool CodeGen::EmitArg(FnSpec *sp, const vector<Node *> &an, size_t i,
 // function twice (a nested function's variable is captured, which
 // MovableArg declines as well). Without a match binder's or a for loop's
 // variable's declloop, fewer uses are single: it costs copies, not values.
-inline const set<const Ident *> &CodeGen::SingleUses(FnSpec *sp) {
+GOOSE_IMPL const set<const Ident *> &CodeGen::SingleUses(FnSpec *sp) {
     auto it = singleuses.find(sp);
     if (it != singleuses.end()) return it->second;
     struct U { int n = 0; const Ident *id = nullptr; int useloop = 0; int declloop = 0; };
@@ -301,7 +301,7 @@ inline const set<const Ident *> &CodeGen::SingleUses(FnSpec *sp) {
 
 // A callee that builds a result at its destination (NeedsResultLocation),
 // piece by piece while it may still read its arguments.
-inline bool CodeGen::BuildsAtLocation(FnSpec *sp) {
+GOOSE_IMPL bool CodeGen::BuildsAtLocation(FnSpec *sp) {
     for (auto rt : sp->rets) if (NeedsResultLocation(rt)) return true;
     return false;
 }
@@ -324,7 +324,7 @@ inline bool CodeGen::BuildsAtLocation(FnSpec *sp) {
 // (a destination or a writable reference names the variable a second time,
 // which SingleUses declines), nor without reusable, the type, splitroots,
 // refalias or fvptr, alone or all at once (#341).
-inline bool CodeGen::MovableArg(FnSpec *sp, Node *n, TypeExpr *pt) {
+GOOSE_IMPL bool CodeGen::MovableArg(FnSpec *sp, Node *n, TypeExpr *pt) {
     auto id = Is<Ident>(n);
     if (noelide || !id || !id->vdef || !curspec) return false;
     if (BuildsAtLocation(sp)) return false;
@@ -359,12 +359,12 @@ inline bool CodeGen::MovableArg(FnSpec *sp, Node *n, TypeExpr *pt) {
 // Variables of `sp` to whose storage (or part of it) a writable reference or
 // writable slice is formed anywhere in `sp->body`, even on a field or element
 // where VarDef::refwrite is not set.
-inline const set<const VarDef *> &CodeGen::WritableAliased(FnSpec *sp) {
+GOOSE_IMPL const set<const VarDef *> &CodeGen::WritableAliased(FnSpec *sp) {
     auto it = writablealiased.find(sp);
     if (it != writablealiased.end()) return it->second;
     auto &out = writablealiased[sp];
     auto mark = [&](Node *lv) {
-        if (auto v = Reassociator::RootVar(lv)) out.insert(v);
+        if (auto v = RootVarOf(lv)) out.insert(v);
     };
     function<void(Node *)> walk = [&](Node *n) {
         if (!n) return;
@@ -402,7 +402,7 @@ inline const set<const VarDef *> &CodeGen::WritableAliased(FnSpec *sp) {
         }
         // Whole-array-to-writable-slice coercion (no SliceExpr node).
         if (n->exprtype && n->exprtype->kind == TY_SLICE && !n->exprtype->cq)
-            if (auto v = Reassociator::RootVar(n);
+            if (auto v = RootVarOf(n);
                 v && v->type && v->type->kind != TY_SLICE && v->type->kind != TY_REF)
                 out.insert(v);
         RunChildren(n, walk);
@@ -411,7 +411,7 @@ inline const set<const VarDef *> &CodeGen::WritableAliased(FnSpec *sp) {
     return out;
 }
 
-inline bool CodeGen::ParamUnwritten(FnSpec *sp, size_t i) {
+GOOSE_IMPL bool CodeGen::ParamUnwritten(FnSpec *sp, size_t i) {
     auto it = unwrittenparams.find(sp);
     if (it == unwrittenparams.end()) {
         auto &aliased = WritableAliased(sp);
@@ -425,7 +425,7 @@ inline bool CodeGen::ParamUnwritten(FnSpec *sp, size_t i) {
                     PtrAbi(sp->argtypes[p]) && !IsPoolParam(sp, p) && !ConsumedParam(sp, v);
         }
         auto written = [&](Node *lv) {
-            auto v = Reassociator::RootVar(lv);
+            auto v = RootVarOf(lv);
             for (size_t p = 0; p < sp->params.size(); p++)
                 if (v && v == sp->params[p]) ok[p] = false;
         };
@@ -459,7 +459,7 @@ inline bool CodeGen::ParamUnwritten(FnSpec *sp, size_t i) {
 // captured_lent; without refwrite, ref_lent. No test fails without reusable,
 // istemp, resulttemp, the type or fvptr, alone or the first four at once
 // (#341).
-inline bool CodeGen::StableArg(Node *n, TypeExpr *pt) {
+GOOSE_IMPL bool CodeGen::StableArg(Node *n, TypeExpr *pt) {
     auto id = Is<Ident>(n);
     if (noelide || !id || !id->vdef || !curspec) return false;
     auto v = id->vdef;
@@ -481,7 +481,7 @@ inline bool CodeGen::StableArg(Node *n, TypeExpr *pt) {
 // MovableArg's to say at the call; where it does not, the copy is made
 // there instead of at this spec's callers. A wrong answer here costs a copy,
 // not a value (ParamUnwritten), and no test notices one.
-inline bool CodeGen::ConsumedParam(FnSpec *sp, const VarDef *v) {
+GOOSE_IMPL bool CodeGen::ConsumedParam(FnSpec *sp, const VarDef *v) {
     if (!sp || !sp->body || !v || v->isvar || !v->isparam) return false;
     auto it = consumedparams.find(sp);
     if (it != consumedparams.end()) return it->second.count(v) > 0;
@@ -521,7 +521,7 @@ inline bool CodeGen::ConsumedParam(FnSpec *sp, const VarDef *v) {
 // outer3. No test fails without d.pool, NeedsResultLocation, ibfixed,
 // refalias, reusable or the defer check (fixed_pointer_abi's pick_deferred
 // was written for it), alone or all but refalias at once (#341).
-inline const VarDef *CodeGen::OpenIbFixed(InlineBlock *ib, const Dst &d) {
+GOOSE_IMPL const VarDef *CodeGen::OpenIbFixed(InlineBlock *ib, const Dst &d) {
     if (d.k != DK_LVALUE || !d.fresh || d.pool || !d.t || !PtrAbi(d.t) ||
         NeedsResultLocation(d.t))
         return nullptr;
@@ -563,7 +563,7 @@ inline const VarDef *CodeGen::OpenIbFixed(InlineBlock *ib, const Dst &d) {
 // relative-reference type's slot, is left to the ordinary snapshot.
 // No test fails without any one of the conditions after PtrAbi, nor
 // without all of them but the call's AdtFrom at once (#341).
-inline bool CodeGen::DiesAtCall(Node *n, TypeExpr *pt) {
+GOOSE_IMPL bool CodeGen::DiesAtCall(Node *n, TypeExpr *pt) {
     if (noelide || !PtrAbi(pt) || NeedsResultLocation(pt)) return false;
     // An inlined call's value and a literal are built where they are put
     // (OpenIbFixed, LeafAny).
@@ -577,7 +577,7 @@ inline bool CodeGen::DiesAtCall(Node *n, TypeExpr *pt) {
 }
 
 // A free variable of the callee, from the caller's frame (or passed on).
-inline void CodeGen::EmitFvArg(const VarDef *fv, vector<string> &args) {
+GOOSE_IMPL void CodeGen::EmitFvArg(const VarDef *fv, vector<string> &args) {
     auto name = VName(fv);
     // gs_init_globals has no curspec, and its locals no ownerspec.
     auto ours = fv->ownerspec == curspec;
@@ -609,7 +609,7 @@ inline void CodeGen::EmitFvArg(const VarDef *fv, vector<string> &args) {
 // Where a bytes-class return value goes: the destination's own stack where
 // it has one, a temporary otherwise, and the address its bytes start at,
 // which is that stack's top before the call writes anything.
-inline string CodeGen::BytesResultBase(const Dst &dd, string &stk) {
+GOOSE_IMPL string CodeGen::BytesResultBase(const Dst &dd, string &stk) {
     if (dd.k == DK_STACK) stk = dd.s;
     else BytesTemp(stk);
     auto base = T();
@@ -622,7 +622,7 @@ inline string CodeGen::BytesResultBase(const Dst &dd, string &stk) {
 // function captured, which the call packs into a struct of its own as it makes
 // the call. The loop's range is the only argument that differs from one chunk to
 // the next; the rest is what any call of a nested function passes.
-inline void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &args, string &retout,
+GOOSE_IMPL void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &args, string &retout,
                                  bool declret) {
     auto &ki = sinfo[sp];
     if (ki.needssp)
@@ -711,7 +711,7 @@ inline void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &args
     L("GS_PAR_FOR(", thunk, ", &", t, ", ", args[0], ", ", args[1], ", ", grain, ");");
 }
 
-inline string CodeGen::JoinArgs(const vector<string> &args) {
+GOOSE_IMPL string CodeGen::JoinArgs(const vector<string> &args) {
     string s;
     for (size_t i = 0; i < args.size(); i++) Append(s, i ? ", " : "", args[i]);
     return s;
@@ -720,7 +720,7 @@ inline string CodeGen::JoinArgs(const vector<string> &args) {
 // Appends the trailing calling-convention arguments (stack pointer and source
 // location), syncs the stacks the callee can reach, emits the C call, and
 // checks for a long-distance return.
-inline void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, vector<string> &args,
+GOOSE_IMPL void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, vector<string> &args,
                                     const vector<Node *> &an, Line ln, string &retout,
                                     bool declret) {
     auto &ki = sinfo[sp];
@@ -754,7 +754,7 @@ inline void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, v
     if (ki.hasrf) EmitRfCheck(sp);
 }
 
-inline vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<Dst> *alldst) {
+GOOSE_IMPL vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<Dst> *alldst) {
     assert(sinfo.count(sp));
     auto &ki = sinfo[sp];
     auto an = CallArgNodes(c, sp->params.size());
@@ -880,7 +880,7 @@ inline vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<
 // T[] of another length storage (a T[varint] field, say), whose layout the
 // callee cannot write: the slot's prefix goes in front of the elements
 // after the call (EmitReprefix).
-inline bool CodeGen::NeedsReprefix(const Dst &d, TypeExpr *rt) {
+GOOSE_IMPL bool CodeGen::NeedsReprefix(const Dst &d, TypeExpr *rt) {
     return d.k == DK_STACK && d.lenlv.empty() && d.t && d.t->kind == TY_ARRAY &&
            d.t->arr->akind == A_VAR && rt->kind == TY_ARRAY && rt->arr->akind == A_VAR &&
            LenStore(d.t->arr) != LenStore(rt->arr);
@@ -892,7 +892,7 @@ inline bool CodeGen::NeedsReprefix(const Dst &d, TypeExpr *rt) {
 // destination wants its own prefix in front of them. The run form only
 // patches the reserved bytes; the value form moves the elements by the
 // difference in prefix sizes, the same cost as the value-form slide.
-inline void CodeGen::EmitReprefix(FnSpec *sp, const Dst &dd, const string &base,
+GOOSE_IMPL void CodeGen::EmitReprefix(FnSpec *sp, const Dst &dd, const string &base,
                                   const string &cnt) {
     auto ls = LenStore(dd.t->arr);
     if (!cnt.empty()) {
@@ -927,7 +927,7 @@ inline void CodeGen::EmitReprefix(FnSpec *sp, const Dst &dd, const string &base,
     L(TopW(dd.s), " += ", ms, " - ", oms, ";");
 }
 
-inline void CodeGen::EmitRfCheck(FnSpec *callee) {
+GOOSE_IMPL void CodeGen::EmitRfCheck(FnSpec *callee) {
     if (norfcheck) return;
     L("if (gs_rf) {");
     ind++;
@@ -977,7 +977,7 @@ inline void CodeGen::EmitRfCheck(FnSpec *callee) {
 
 // Calling a function value: the checked body instance is spliced inline
 // (§7.6); its parameters are ordinary locals of this function.
-inline vector<string> CodeGen::EmitFvCall(Call *c, Dst d0) {
+GOOSE_IMPL vector<string> CodeGen::EmitFvCall(Call *c, Dst d0) {
     auto et = c->fvbody->exprtype;
     auto wantsval = !IsVoidT(et);
     // The call was checked against its destination and the body's value
@@ -1056,7 +1056,7 @@ inline vector<string> CodeGen::EmitFvCall(Call *c, Dst d0) {
 // Case-function tag dispatch (§8.2): switch on the tag, call the matching
 // specialization with the payload, sharing all other argument slots and
 // return channels across the arms.
-inline vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *alldst) {
+GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *alldst) {
     auto sp0 = c->dispatch[0];
     auto an = CallArgNodes(c, sp0->params.size());
     auto pos = c->dispatcharg;

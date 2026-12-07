@@ -67,7 +67,7 @@
 
 namespace goose {
 
-enum IterKind { IK_RANGE, IK_COUNT, IK_ARRAY, IK_SLICE };
+// IterKind is defined in ast_ops.h.
 
 // Type validation positions: what may be declared where.
 enum ValidPos { VT_LOCAL, VT_GLOBAL, VT_PARAM, VT_RET, VT_FIELD, VT_ELEM, VT_POINTEE };
@@ -3707,8 +3707,8 @@ struct TypeCheck {
 // (TypeCheck::CheckRoot, Ast::errors); one before the roots, or in what the
 // driver asked for (a program without main, a header without an export),
 // throws CompileError.
-inline void TypeCheckProgram(Ast &ast, bool library = false, bool nomain = false) {
-    TypeCheck tc(ast, library, nomain);
-}
+void WarnDeprecatedValue(TypeCheck &tc, Node *at, const vector<SFunction *> &fns);
 
 }  // namespace goose
+
+#include "typecheck_templates.h"

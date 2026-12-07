@@ -8,36 +8,36 @@
 
 namespace goose {
 
-inline string ConstFor::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
-inline void ConstFor::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const for"); }
-inline void ConstFor::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
-inline string ConstIf::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
-inline void ConstIf::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if"); }
-inline void ConstIf::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
-inline string ConstAssert::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
-inline void ConstAssert::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const assert"); }
-inline void ConstAssert::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
-inline string ConstQuery::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
-inline void ConstQuery::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if query"); }
-inline void ConstQuery::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
+GOOSE_IMPL string ConstFor::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
+GOOSE_IMPL void ConstFor::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const for"); }
+GOOSE_IMPL void ConstFor::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
+GOOSE_IMPL string ConstIf::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
+GOOSE_IMPL void ConstIf::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if"); }
+GOOSE_IMPL void ConstIf::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
+GOOSE_IMPL string ConstAssert::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
+GOOSE_IMPL void ConstAssert::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const assert"); }
+GOOSE_IMPL void ConstAssert::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
+GOOSE_IMPL string ConstQuery::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
+GOOSE_IMPL void ConstQuery::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if query"); }
+GOOSE_IMPL void ConstQuery::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
 
 // ---- CgX ------------------------------------------------------------------
 
-inline string IntLit::CgX(CodeGen &) {
+GOOSE_IMPL string IntLit::CgX(CodeGen &) {
     // A u64-typed value above i64.max has negative bits; emit it unsigned.
     if (val < 0 && exprtype && exprtype->kind == TY_INT && exprtype->intstorage == IS_U64)
         return cat((uint64_t)val, "ULL");
     return CodeGen::IntStr(val);
 }
 
-inline string FltLit::CgX(CodeGen &) {
+GOOSE_IMPL string FltLit::CgX(CodeGen &) {
     return CodeGen::FltStr(val, exprtype && exprtype->kind == TY_FLT &&
                                 exprtype->fltstorage == FS_F32);
 }
 
-inline string BoolLit::CgX(CodeGen &) { return val ? "1" : "0"; }
+GOOSE_IMPL string BoolLit::CgX(CodeGen &) { return val ? "1" : "0"; }
 
-inline string NullLit::CgX(CodeGen &cg) {
+GOOSE_IMPL string NullLit::CgX(CodeGen &cg) {
     if (exprtype && exprtype->kind == TY_REF && cg.IsResz(exprtype->ref->sub)) {
         auto t = cg.T();
         cg.L("gs_rref ", t, " = { 0, 0 };");
@@ -46,7 +46,7 @@ inline string NullLit::CgX(CodeGen &cg) {
     return "NULL";
 }
 
-inline string StrLit::CgX(CodeGen &cg) {
+GOOSE_IMPL string StrLit::CgX(CodeGen &cg) {
     auto et = exprtype;
     if (et->kind == TY_SLICE) {
         auto t = cg.T();
@@ -63,7 +63,7 @@ inline string StrLit::CgX(CodeGen &cg) {
     return t;
 }
 
-inline string Ident::CgX(CodeGen &cg) {
+GOOSE_IMPL string Ident::CgX(CodeGen &cg) {
     assert(vdef);   // Named-function values never reach runtime.
     auto x = cg.LoadLoc(cg.VarLoc(vdef), exprtype, line);
     // A struct moved out of its variable leaves the linear values there empty
@@ -88,7 +88,7 @@ inline string Ident::CgX(CodeGen &cg) {
     return x;
 }
 
-inline string Unary::CgX(CodeGen &cg) {
+GOOSE_IMPL string Unary::CgX(CodeGen &cg) {
     if (op == T_BITAND) {
         // Where the checker decayed the reference (an operand, a value
         // destination, a rendered value, a construct's branch with no
@@ -129,7 +129,7 @@ inline string Unary::CgX(CodeGen &cg) {
     }
 }
 
-inline string Binary::CgX(CodeGen &cg) {
+GOOSE_IMPL string Binary::CgX(CodeGen &cg) {
     if (op == T_DOTEQ || op == T_DOTNEQ) {
         // Reference identity: the addresses (a fat reference's header
         // pointer); null is the null address. A relative reference variable
@@ -335,7 +335,7 @@ inline string Binary::CgX(CodeGen &cg) {
     }
 }
 
-inline string Dot::CgX(CodeGen &cg) {
+GOOSE_IMPL string Dot::CgX(CodeGen &cg) {
     if (colidx >= 0) return cg.GenColumn(this);
     if (variantconst) {
         auto et = exprtype;
@@ -363,12 +363,12 @@ inline string Dot::CgX(CodeGen &cg) {
     return cg.LoadLoc(lv, exprtype, line);
 }
 
-inline string Index::CgX(CodeGen &cg) {
+GOOSE_IMPL string Index::CgX(CodeGen &cg) {
     auto lv = cg.GenLocNow(this);
     return cg.LoadLoc(lv, exprtype, line);
 }
 
-inline string SliceExpr::CgX(CodeGen &cg) {
+GOOSE_IMPL string SliceExpr::CgX(CodeGen &cg) {
     auto s = cg.GenSlice(this);
     if (!cg.IsStaticLimited(exprtype)) return s;
     // The range constructing a static-capacity limited array (§4.2).
@@ -384,7 +384,7 @@ inline string SliceExpr::CgX(CodeGen &cg) {
 // wraps or truncates (§6.3). A conversion to a float is never checked: it
 // rounds like float arithmetic does, and beyond f32's range it is an
 // infinity.
-inline string AsCast::CgX(CodeGen &cg) {
+GOOSE_IMPL string AsCast::CgX(CodeGen &cg) {
     // Into an index or bound type: the value converted is checked against
     // the array first, in every build (§3.11). A narrower width then
     // converts as any `as` does; what it wraps to is still in range.
@@ -430,7 +430,7 @@ inline string AsCast::CgX(CodeGen &cg) {
     return cat("(double)(", x, ")");
 }
 
-inline string Call::CgX(CodeGen &cg) {
+GOOSE_IMPL string Call::CgX(CodeGen &cg) {
     // A result adapted to an ADT converts into a temporary (CgAny).
     if (cg.AdtFrom(this)) return cg.CtlValX(this);
     auto rets = cg.EmitCall(this, Dst {});
@@ -442,48 +442,48 @@ inline string Call::CgX(CodeGen &cg) {
 // copies from. Values containing relative references are built at their
 // destination instead (FixedLitAt), since offsets from a temporary would
 // not survive the copy.
-inline string StructLit::CgX(CodeGen &cg) {
+GOOSE_IMPL string StructLit::CgX(CodeGen &cg) {
     auto tv = cg.T();
     cg.FixedLocal(exprtype, tv, cg.HasUninitSlots(exprtype) ? "{0}" : "");
     cg.StructLitAt(this, tv, false);
     return tv;
 }
 
-inline string ArrayLit::CgX(CodeGen &cg) { return cg.GenFixedArrayLit(this); }
+GOOSE_IMPL string ArrayLit::CgX(CodeGen &cg) { return cg.GenFixedArrayLit(this); }
 
-inline string Block::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string IfExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string TryExpr::CgX(CodeGen &cg) { return lowered->CgX(cg); }
-inline string StructUpdate::CgX(CodeGen &cg) { return lowered->CgX(cg); }
-inline string MatchExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string EarlyBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string LoopExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string InlineBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string Block::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string IfExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string TryExpr::CgX(CodeGen &cg) { return lowered->CgX(cg); }
+GOOSE_IMPL string StructUpdate::CgX(CodeGen &cg) { return lowered->CgX(cg); }
+GOOSE_IMPL string MatchExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string EarlyBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string LoopExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string InlineBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 
 // Statements and compile-time-only nodes have no value expression.
-inline string While::CgX(CodeGen &cg) { cg.Fail(line, "internal: While as value"); }
-inline string ForLoop::CgX(CodeGen &cg) {
+GOOSE_IMPL string While::CgX(CodeGen &cg) { cg.Fail(line, "internal: While as value"); }
+GOOSE_IMPL string ForLoop::CgX(CodeGen &cg) {
     if (reduce != RED_NONE) return cg.CtlValX(this);
     cg.Fail(line, "internal: ForLoop as value");
 }
-inline string Return::CgX(CodeGen &cg) { return cg.DivergeX(this); }
-inline string Break::CgX(CodeGen &cg) { return cg.DivergeX(this); }
-inline string Continue::CgX(CodeGen &cg) { return cg.DivergeX(this); }
-inline string Defer::CgX(CodeGen &cg) { cg.Fail(line, "internal: Defer as value"); }
-inline string RangeExpr::CgX(CodeGen &cg) { cg.Fail(line, "internal: RangeExpr as value"); }
-inline string FunVal::CgX(CodeGen &cg) { cg.Fail(line, "internal: FunVal as value"); }
-inline string SelfRef::CgX(CodeGen &cg) { cg.Fail(line, "internal: self as value"); }
-inline string VarDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: VarDecl as value"); }
-inline string Assign::CgX(CodeGen &cg) { cg.Fail(line, "internal: Assign as value"); }
-inline string IncDec::CgX(CodeGen &cg) { cg.Fail(line, "internal: IncDec as value"); }
-inline string FnDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: FnDecl as value"); }
-inline string StructDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
-inline string EnumDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
-inline string AliasDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
+GOOSE_IMPL string Return::CgX(CodeGen &cg) { return cg.DivergeX(this); }
+GOOSE_IMPL string Break::CgX(CodeGen &cg) { return cg.DivergeX(this); }
+GOOSE_IMPL string Continue::CgX(CodeGen &cg) { return cg.DivergeX(this); }
+GOOSE_IMPL string Defer::CgX(CodeGen &cg) { cg.Fail(line, "internal: Defer as value"); }
+GOOSE_IMPL string RangeExpr::CgX(CodeGen &cg) { cg.Fail(line, "internal: RangeExpr as value"); }
+GOOSE_IMPL string FunVal::CgX(CodeGen &cg) { cg.Fail(line, "internal: FunVal as value"); }
+GOOSE_IMPL string SelfRef::CgX(CodeGen &cg) { cg.Fail(line, "internal: self as value"); }
+GOOSE_IMPL string VarDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: VarDecl as value"); }
+GOOSE_IMPL string Assign::CgX(CodeGen &cg) { cg.Fail(line, "internal: Assign as value"); }
+GOOSE_IMPL string IncDec::CgX(CodeGen &cg) { cg.Fail(line, "internal: IncDec as value"); }
+GOOSE_IMPL string FnDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: FnDecl as value"); }
+GOOSE_IMPL string StructDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
+GOOSE_IMPL string EnumDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
+GOOSE_IMPL string AliasDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
 
 // ---- CgAny ----------------------------------------------------------------
 
-inline void Block::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void Block::CgAny(CodeGen &cg, const Dst &d) {
     // A self-call's arguments, bound in front of the base case inlined in
     // its place (optimize_basecase.h).
     auto first = cg.GenInlineArgs(this);
@@ -496,7 +496,7 @@ inline void Block::CgAny(CodeGen &cg, const Dst &d) {
     cg.L("}");
 }
 
-inline void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
     // Both arms starting with the same bounds check (same array, same index,
     // nothing before it): one check ahead of the branch, after the
     // condition, reporting the line of the arm that is taken. The arms'
@@ -577,10 +577,10 @@ inline void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
     if (hoist) ta->nobc = ea->nobc = false;
 }
 
-inline void TryExpr::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
-inline void StructUpdate::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
+GOOSE_IMPL void TryExpr::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
+GOOSE_IMPL void StructUpdate::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
 
-inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     auto st = scrutinee->exprtype;
     TypeExpr *enumtype = nullptr;
     auto isref = false;
@@ -960,7 +960,7 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     cg.termjump = false;
 }
 
-inline void EarlyBlock::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void EarlyBlock::CgAny(CodeGen &cg, const Dst &d) {
     cg.PushSc(CodeGen::SC_BLOCK);
     auto si = (int)cg.cscopes.size() - 1;
     cg.cscopes[si].brklbl = cg.Lbl();
@@ -977,12 +977,12 @@ inline void EarlyBlock::CgAny(CodeGen &cg, const Dst &d) {
     cg.termjump = false;
 }
 
-inline void LoopExpr::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void LoopExpr::CgAny(CodeGen &cg, const Dst &d) {
     CodeGen::ViewScope vs(cg, hoistrefs, hoistfields);
     cg.GenLoopBody({}, body, d);
 }
 
-inline void InlineBlock::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void InlineBlock::CgAny(CodeGen &cg, const Dst &d) {
     // The body delivers the callee's own result type; one the call site
     // adapted to an ADT converts on the way out.
     if (auto from = cg.AdtFrom(this)) {
@@ -1057,7 +1057,7 @@ inline void InlineBlock::CgAny(CodeGen &cg, const Dst &d) {
     EmitBody(cg, d);
 }
 
-inline void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
     auto named = cg.OpenIbNrvo(this, d);
     auto fixednamed = named ? nullptr : cg.OpenIbFixed(this, d);
     // The named result's elements sit at d from its declaration on.
@@ -1097,14 +1097,14 @@ inline void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
 // Whether a call of user code never resumes its caller (FnRecord::mayreturn):
 // its callee, or every case of a dispatch, aborts, loops forever or returns
 // from a function around the caller.
-inline bool CodeGen::NeverReturns(Call *c) {
+GOOSE_IMPL bool CodeGen::NeverReturns(Call *c) {
     if (c->builtin >= 0 || c->fvbody) return false;
     auto never = [](const FnSpec *s) { return s && !s->record.mayreturn; };
     if (!c->dispatch.empty()) return all_of(c->dispatch.begin(), c->dispatch.end(), never);
     return never(c->spec);
 }
 
-inline void Call::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void Call::CgAny(CodeGen &cg, const Dst &d) {
     // A call that does not return fits any destination, whatever result type
     // it declares (§7.3): its value never exists, so nothing is stored.
     if (d.k != DK_DISCARD && cg.NeverReturns(this)) {
@@ -1145,15 +1145,15 @@ inline void Call::CgAny(CodeGen &cg, const Dst &d) {
     }
 }
 
-inline void IntLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void FltLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void BoolLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void StrLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void NullLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void Ident::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void ArrayLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void StructLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void Unary::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void IntLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void FltLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void BoolLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void StrLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void NullLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void Ident::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void ArrayLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void StructLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void Unary::CgAny(CodeGen &cg, const Dst &d) {
     // An elementwise negation writes its members straight into a plain
     // destination, as Binary's does below.
     if (d.k == DK_LVALUE && op == T_MINUS && exprtype &&
@@ -1163,7 +1163,7 @@ inline void Unary::CgAny(CodeGen &cg, const Dst &d) {
     }
     cg.LeafAny(this, d);
 }
-inline void Binary::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void Binary::CgAny(CodeGen &cg, const Dst &d) {
     // An elementwise result (struct/fixed-array typed, §6.1) writes its
     // members straight into a plain destination — including one that aliases
     // an operand (see GenElemwiseInto).
@@ -1178,9 +1178,9 @@ inline void Binary::CgAny(CodeGen &cg, const Dst &d) {
     }
     cg.LeafAny(this, d);
 }
-inline void Dot::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void Index::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void SliceExpr::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void Dot::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void Index::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void SliceExpr::CgAny(CodeGen &cg, const Dst &d) {
     // A slice stored in a variable of its own type is built in the variable.
     if (d.k == DK_LVALUE && !d.pool && d.t && d.t->kind == TY_SLICE &&
         exprtype->kind == TY_SLICE) {
@@ -1192,12 +1192,12 @@ inline void SliceExpr::CgAny(CodeGen &cg, const Dst &d) {
     }
     cg.LeafAny(this, d);
 }
-inline void AsCast::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void RangeExpr::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void AsCast::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void RangeExpr::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
 
 // Statement nodes reached with a discard destination just emit themselves.
-inline void While::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void ForLoop::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void While::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void ForLoop::CgAny(CodeGen &cg, const Dst &d) {
     if (reduce == RED_NONE) { cg.GenStmt2(this); return; }
     auto acc = cg.T();
     auto ct = cg.CT(exprtype);
@@ -1217,23 +1217,23 @@ inline void ForLoop::CgAny(CodeGen &cg, const Dst &d) {
         cg.L("{ ", dct, " _rv = (", dct, ")", acc, "; memcpy(", p, ", &_rv, sizeof(", dct, ")); }");
     }
 }
-inline void Return::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Break::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Continue::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Defer::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void FunVal::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: FunVal emitted"); }
-inline void SelfRef::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: self emitted"); }
-inline void VarDecl::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Assign::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void IncDec::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void FnDecl::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void StructDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
-inline void EnumDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
-inline void AliasDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
+GOOSE_IMPL void Return::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Break::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Continue::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Defer::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void FunVal::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: FunVal emitted"); }
+GOOSE_IMPL void SelfRef::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: self emitted"); }
+GOOSE_IMPL void VarDecl::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Assign::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void IncDec::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void FnDecl::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void StructDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
+GOOSE_IMPL void EnumDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
+GOOSE_IMPL void AliasDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
 
 // ---- CgStmt ---------------------------------------------------------------
 
-inline void VarDecl::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void VarDecl::CgStmt(CodeGen &cg) {
     // Multi-name binding from one call: wire the call's channels straight
     // into the locals.
     if (names.size() > 1 && inits.size() == 1) {
@@ -1257,7 +1257,7 @@ inline void VarDecl::CgStmt(CodeGen &cg) {
         cg.BindLocal(defs[i], i < inits.size() ? inits[i] : nullptr, !inline_arg);
 }
 
-inline void Assign::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
     // A plain store of a value that runs nothing (QuietValue) uses its
     // destination as soon as it is resolved.
     auto quiet = op == T_ASSIGN && !pointee && cg.QuietValue(rhs) && !cg.HasStmts(lval);
@@ -1383,15 +1383,15 @@ inline void Assign::CgStmt(CodeGen &cg) {
     cg.GenAny(rhs, Dst { DK_LVALUE, lv.s, lv.t });
 }
 
-inline void IncDec::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void IncDec::CgStmt(CodeGen &cg) {
     auto lv = cg.GenLoc(lval);
     if (lv.t->kind == TY_REF) cg.DerefLoc(lv);
     assert(lv.val);
     cg.L(lv.s, " = ", cg.ArithX(op == T_INC ? T_PLUS : T_MINUS, lv.t, lv.s, "1", line, false, "", "", nochk), ";");
 }
 
-inline void FnDecl::CgStmt(CodeGen &) {}   // Nested declarations are separate specs.
-inline void While::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void FnDecl::CgStmt(CodeGen &) {}   // Nested declarations are separate specs.
+GOOSE_IMPL void While::CgStmt(CodeGen &cg) {
     Dst d;
     CodeGen::ViewScope vs(cg, hoistrefs, hoistfields);
     if (countdown) {
@@ -1420,7 +1420,7 @@ inline void While::CgStmt(CodeGen &cg) {
     }, body, d, "", cond);
 }
 
-inline void ForLoop::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
     if (reduce == RED_NONE && cg.BulkDefaultLoop(this)) return;
     auto d = Dst {};
     CodeGen::ViewScope vs(cg, hoistrefs, hoistfields);
@@ -1704,7 +1704,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
        nullptr, 0, { vdef, idxdef });
 }
 
-inline void Return::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void Return::CgStmt(CodeGen &cg) {
     // Exiting an inlined body?
     for (auto i = (int)cg.cscopes.size() - 1; i >= 0; i--) {
         if (cg.cscopes[i].kind == CodeGen::SC_IB && cg.cscopes[i].ibsf == target) {
@@ -1726,9 +1726,9 @@ inline void Return::CgStmt(CodeGen &cg) {
     cg.GenFromReturn(this);
 }
 
-inline void Break::CgStmt(CodeGen &cg) { cg.GenBreakPath(val); }
-inline void Defer::CgStmt(CodeGen &cg) { cg.RegisterDefer(this); }
-inline void Continue::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void Break::CgStmt(CodeGen &cg) { cg.GenBreakPath(val); }
+GOOSE_IMPL void Defer::CgStmt(CodeGen &cg) { cg.RegisterDefer(this); }
+GOOSE_IMPL void Continue::CgStmt(CodeGen &cg) {
     auto si = -1;
     for (auto i = (int)cg.cscopes.size() - 1; i >= 0; i--) {
         if (cg.cscopes[i].kind == CodeGen::SC_LOOP) { si = i; break; }
@@ -1744,34 +1744,34 @@ inline void Continue::CgStmt(CodeGen &cg) {
 }
 
 // Everything else in statement position evaluates for effect.
-inline void IntLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void FltLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void BoolLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void StrLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void NullLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Ident::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void ArrayLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void StructLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Unary::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Binary::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Dot::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Index::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void SliceExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void AsCast::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void RangeExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Call::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Block::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void IfExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void TryExpr::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
-inline void StructUpdate::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
-inline void MatchExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void EarlyBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void LoopExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void InlineBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void FunVal::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: FunVal statement"); }
-inline void SelfRef::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: self statement"); }
-inline void StructDecl::CgStmt(CodeGen &) {}
-inline void EnumDecl::CgStmt(CodeGen &) {}
-inline void AliasDecl::CgStmt(CodeGen &) {}
+GOOSE_IMPL void IntLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void FltLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void BoolLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void StrLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void NullLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Ident::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void ArrayLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void StructLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Unary::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Binary::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Dot::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Index::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void SliceExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void AsCast::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void RangeExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Call::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Block::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void IfExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void TryExpr::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
+GOOSE_IMPL void StructUpdate::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
+GOOSE_IMPL void MatchExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void EarlyBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void LoopExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void InlineBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void FunVal::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: FunVal statement"); }
+GOOSE_IMPL void SelfRef::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: self statement"); }
+GOOSE_IMPL void StructDecl::CgStmt(CodeGen &) {}
+GOOSE_IMPL void EnumDecl::CgStmt(CodeGen &) {}
+GOOSE_IMPL void AliasDecl::CgStmt(CodeGen &) {}
 
 }  // namespace goose

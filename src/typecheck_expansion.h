@@ -8,7 +8,7 @@ namespace goose {
 // supply a value. Arm fragments count only when their source is nonempty.
 // This reads source shapes without checking or expanding expressions: a
 // nested block's locals are not in scope yet, and its tail may be unreachable.
-inline bool TypeCheck::IsValuelessTail(const Node *n) {
+GOOSE_IMPL bool TypeCheck::IsValuelessTail(const Node *n) {
     size_t visited = 0;
     vector<pair<int, TypeExpr *>> bindings;
     function<TypeExpr *(TypeExpr *)> shape = [&](TypeExpr *t) -> TypeExpr * {
@@ -87,7 +87,7 @@ inline bool TypeCheck::IsValuelessTail(const Node *n) {
 // The constant a `const for` source entry or a `const if` operand (`what`)
 // is, as a literal node: a typed or adaptable integer, a float, a bool or a
 // string (const_for.md §3.3, §11.2).
-inline Node *TypeCheck::ExpansionConstant(Node *n, set<VarDecl *> &visiting, const char *what) {
+GOOSE_IMPL Node *TypeCheck::ExpansionConstant(Node *n, set<VarDecl *> &visiting, const char *what) {
     // Checking a named global may have inserted its ordinary integer-to-
     // float conversion. This is not permission for a source-level cast.
     if (auto a = Is<AsCast>(n); a && a->implicit) {
@@ -177,7 +177,7 @@ static bool CompareResult(TType op, int cmp) {
 // (const_for.md §11.2). Integers unify as constant arithmetic unifies them
 // (ConstIntValue's binary case); an integer beside a float converts (§6.3);
 // booleans and strings take `==` and `!=` only.
-inline bool TypeCheck::ConstComparison(Binary *b) {
+GOOSE_IMPL bool TypeCheck::ConstComparison(Binary *b) {
     auto what = constcondition;
     ConstNames(b->left, what);
     ConstNames(b->right, what);
@@ -237,7 +237,7 @@ inline bool TypeCheck::ConstComparison(Binary *b) {
     return equal == (b->op == T_EQ);
 }
 
-inline bool TypeCheck::ConstQueryValue(ConstQuery *q) {
+GOOSE_IMPL bool TypeCheck::ConstQueryValue(ConstQuery *q) {
     if (q->query == Q_HAS_DEFAULT) {
         if (!q->owner)
             Error(q, cat("has_default<", q->name, "> requires ", q->name,
@@ -271,7 +271,7 @@ inline bool TypeCheck::ConstQueryValue(ConstQuery *q) {
 // A `const if` condition's value in this specialization (const_for.md
 // §11.2): boolean constants and queries, `!`, `&&`, `||`, and comparisons of
 // constant operands. Anything else is an error, never a runtime branch.
-inline bool TypeCheck::ConstCondition(Node *n) {
+GOOSE_IMPL bool TypeCheck::ConstCondition(Node *n) {
     if (auto b = Is<BoolLit>(n)) return b->val;
     if (auto q = Is<ConstQuery>(n)) return ConstQueryValue(q);
     if (auto u = Is<Unary>(n); u && u->op == T_NOT) return !ConstCondition(u->child);
@@ -300,7 +300,7 @@ inline bool TypeCheck::ConstCondition(Node *n) {
     Error(n, cat(what, " requires a constant: ", ExprStr(n), " is not one"));
 }
 
-inline ConstIfBranch *TypeCheck::SelectBranch(ConstIf *ci) {
+GOOSE_IMPL ConstIfBranch *TypeCheck::SelectBranch(ConstIf *ci) {
     for (auto &br : ci->branches)
         if (!br.cond || ConstCondition(br.cond)) return &br;
     return nullptr;
@@ -311,7 +311,7 @@ inline ConstIfBranch *TypeCheck::SelectBranch(ConstIf *ci) {
 // and empty where no branch is chosen. The block is a plain scope, not an
 // expansion boundary: `break` and `continue` leave it as they leave an
 // `if`'s branch. The branch not chosen is never checked.
-inline Block *TypeCheck::ExpandSelection(ConstIf *ci) {
+GOOSE_IMPL Block *TypeCheck::ExpandSelection(ConstIf *ci) {
     auto out = ast.New<Block>(ci->line);
     out->origin = ci->Origin();
     out->expansiontrace = ci->expansiontrace;
@@ -322,7 +322,7 @@ inline Block *TypeCheck::ExpandSelection(ConstIf *ci) {
 // A `const assert` in this specialization (const_for.md §11.7): nothing,
 // where its condition holds, and the error its message words where it does
 // not, which the instantiation trace takes to the call that made it so.
-inline Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {
+GOOSE_IMPL Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {
     Saved<const char *> what(constcondition, "const assert condition");
     if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
     auto out = ast.New<Block>(ca->line);
@@ -331,7 +331,7 @@ inline Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {
     return out;
 }
 
-inline void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(ExpansionClone &)> &emit) {
+GOOSE_IMPL void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(ExpansionClone &)> &emit) {
     // Resolve the complete source before creating any fragment instances.
     vector<vector<ExpansionArg>> entries;
     vector<string> descriptions;
@@ -407,7 +407,7 @@ inline void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(Expansio
     }
 }
 
-inline Block *TypeCheck::ExpandStatements(ConstFor *cf) {
+GOOSE_IMPL Block *TypeCheck::ExpandStatements(ConstFor *cf) {
     auto out = ast.New<Block>(cf->line);
     out->origin = cf->Origin();
     out->expansiontrace = cf->expansiontrace;
@@ -422,7 +422,7 @@ inline Block *TypeCheck::ExpandStatements(ConstFor *cf) {
 // A match's arm list with each `const for` of arms replaced by its arms, one
 // set per entry, and each `const if` by its chosen branch's arms, in place:
 // the ordinary match checks then see every arm.
-inline void TypeCheck::ExpandArms(vector<MatchArm> &arms) {
+GOOSE_IMPL void TypeCheck::ExpandArms(vector<MatchArm> &arms) {
     if (none_of(arms.begin(), arms.end(), [](const MatchArm &a) { return a.expansion != nullptr; }))
         return;
     vector<MatchArm> flat;
@@ -452,7 +452,7 @@ inline void TypeCheck::ExpandArms(vector<MatchArm> &arms) {
     arms = std::move(flat);
 }
 
-inline void TypeCheck::ExpandInitializers(vector<FieldInit> &inits) {
+GOOSE_IMPL void TypeCheck::ExpandInitializers(vector<FieldInit> &inits) {
     auto expansion = [](const FieldInit &fi) { return Is<ConstFor>(fi.val) || Is<ConstIf>(fi.val); };
     if (none_of(inits.begin(), inits.end(), expansion)) return;
     vector<FieldInit> flat;

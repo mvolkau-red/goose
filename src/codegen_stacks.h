@@ -18,7 +18,7 @@ namespace goose {
 
 // Tarjan's components, callees' before callers', so a component's count can
 // take its external callees' as final.
-inline void CodeGen::BoundStacks() {
+GOOSE_IMPL void CodeGen::BoundStacks() {
     unordered_map<FnSpec *, int> index, low;
     vector<FnSpec *> stack;
     unordered_set<FnSpec *> onstack;
@@ -73,14 +73,14 @@ inline void CodeGen::BoundStacks() {
 
 // A program's count: over its entry points, and on the main thread what
 // gs_init_globals runs with gs_sp at 0 (the nullptr function).
-inline int64_t CodeGen::ProgramStacks(const vector<FnSpec *> &roots, bool include_init) {
+GOOSE_IMPL int64_t CodeGen::ProgramStacks(const vector<FnSpec *> &roots, bool include_init) {
     int64_t n = include_init ? stackneed[nullptr] : 0;
     for (auto r : roots) n = std::max(n, stackneed[r]);
     return n;
 }
 
 // Where the main program starts: fn main(), and a library's exports.
-inline vector<FnSpec *> CodeGen::MainRoots() {
+GOOSE_IMPL vector<FnSpec *> CodeGen::MainRoots() {
     vector<FnSpec *> roots;
     auto mainsf = ast.MainFunction();
     if (mainsf && !mainsf->specs.empty() && sinfo.count(mainsf->specs[0]))
@@ -93,7 +93,7 @@ inline vector<FnSpec *> CodeGen::MainRoots() {
 
 // The thread programs, by their entry's name: the order the generated C
 // and the report take them in.
-inline vector<pair<string, FnSpec *>> CodeGen::WorkerEntries() {
+GOOSE_IMPL vector<pair<string, FnSpec *>> CodeGen::WorkerEntries() {
     vector<pair<string, FnSpec *>> workers;
     for (auto &[sp, name] : thunks) workers.push_back({ string(sp->sf->qname), sp });
     sort(workers.begin(), workers.end());
@@ -102,14 +102,14 @@ inline vector<pair<string, FnSpec *>> CodeGen::WorkerEntries() {
 
 // GS_MAX_STACKS, as the program is configured, is a compile-time limit on a
 // thread program's count: the runtime reserves whatever it is told.
-inline void CodeGen::CheckStackLimit(const string &what, int64_t stacks, Line ln) {
+GOOSE_IMPL void CodeGen::CheckStackLimit(const string &what, int64_t stacks, Line ln) {
     if (maxstacks > 0 && stacks > maxstacks)
         Fail(ln, cat(what, " needs ", stacks, " data stacks at once, more than GS_MAX_STACKS (",
                      maxstacks, ") allows; `goose --stacks` shows each function's share"));
 }
 
 // A size in the largest unit that holds it exactly.
-inline string FmtSize(uint64_t bytes) {
+GOOSE_IMPL string FmtSize(uint64_t bytes) {
     static const char *const units[] = { "bytes", "KB", "MB", "GB", "TB" };
     int u = 0;
     while (u < 4 && bytes && bytes % 1024 == 0) {
@@ -119,7 +119,7 @@ inline string FmtSize(uint64_t bytes) {
     return cat(bytes, " ", units[u]);
 }
 
-inline void CodeGen::StackReport(FILE *out, const StackConfig &cfg) {
+GOOSE_IMPL void CodeGen::StackReport(FILE *out, const StackConfig &cfg) {
     auto per = cfg.reserve + cfg.gap;
     uint64_t total = per ? cfg.budget / per : 0;
     fprintf(out, "data stacks: %s reserved per stack, %s guard gap, %s budget: %llu regions, "

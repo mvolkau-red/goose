@@ -1,70 +1,38 @@
 // Goose compiler — driver. Includes establish the project-wide header order.
 
-#include "includes.h"
-#include "build_paths.h"   // GOOSE_STDLIB_PATH
-#include "utils.h"
-#include "small_vector.h"
-#include "flat_map.h"
-#include "lexer.h"
-#include "ast.h"
-#include "dump.h"
-#include "clone.h"
-#include "parser.h"
-#include "resolve.h"
-#include "builtins.h"
-#include "gfx.h"
-#include "typecheck.h"
-#include "typecheck_types.h"
-#include "typecheck_exprs.h"
-#include "typecheck_expansion.h"
-#include "typecheck_flow.h"
-#include "typecheck_linear.h"
-#include "typecheck_calls.h"
-#include "typecheck_builtins.h"
-#include "typecheck_nodes.h"
-#include "optimize.h"
-#include "optimize_basecase.h"
-#include "optimize_tre.h"
-#include "optimize_loops.h"
-#include "optimize_reassoc.h"
-#include "bce.h"
-#include "par.h"
-#include "audit.h"
+#include "tu_common.h"
 #include "purity.h"
 #include "propgen.h"
-#include "z3prove.h"
 #include "codegen.h"
-#include "codegen_types.h"
-#include "codegen_frames.h"
-#include "codegen_values.h"
-#include "codegen_construct.h"
-#include "codegen_stmts.h"
-#include "codegen_calls.h"
-#include "codegen_builtins.h"
-#include "codegen_soa.h"
-#include "codegen_render.h"
-#include "codegen_emit.h"
-#include "codegen_stacks.h"
-#include "codegen_merge.h"
-#include "codegen_nodes.h"
 #include "runtime_inline.h"
 #include "process.h"
 #include "jit.h"
 #include "progress.h"
 #include "buildfile.h"
 #include "json.h"
-#include "codegen_debugmap.h"
 #include "toolchain.h"
 #include "builtin.h"
 #include "build.h"
 #include "packages.h"
 #include "native.h"
-#include "format.h"
-#include "lsp_rpc.h"
-#include "lsp_analysis.h"
-#include "lsp_workspace.h"
-#include "lsp_features.h"
-#include "lsp.h"
+
+#ifdef GOOSE_UNITY
+#include "tu_ast.cpp"
+#include "tu_parser.cpp"
+#include "tu_tc_types.cpp"
+#include "tu_tc_exprs.cpp"
+#include "tu_tc_flow.cpp"
+#include "tu_tc_calls.cpp"
+#include "tu_tc_builtins.cpp"
+#include "tu_optimize.cpp"
+#include "tu_bce.cpp"
+#include "tu_z3.cpp"
+#include "tu_cg_values.cpp"
+#include "tu_cg_stmts.cpp"
+#include "tu_cg_nodes.cpp"
+#include "tu_cg_emit.cpp"
+#include "tu_lsp.cpp"
+#endif
 
 namespace goose {
 
@@ -304,20 +272,19 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         fileof[path] = fileidx;
         importsof.emplace_back();
         auto &[filename, source] = ast.sources.back();
-        Parser parser(ast, filename, *source, fileidx);
         // The text a `#insert #run` makes is a file of this package, which
         // nothing imports and which imports nothing of its own.
-        parser.addsource = [&, pkg](const string &name, string text, Line site) {
-            auto idx = (int)ast.sources.size();
-            ast.sources.emplace_back(name, make_unique<string>(std::move(text)));
-            ast.filepkg.push_back(pkg);
-            importsof.emplace_back();
-            ast.runsites[idx] = site;
-            ast.ReadLineMap(idx);
-            return idx;
-        };
-        parser.ParseTop();
-        for (auto &imp : parser.imports) {
+        auto imports = ParseFileTop(ast, filename, *source, fileidx,
+            [&, pkg](const string &name, string text, Line site) {
+                auto idx = (int)ast.sources.size();
+                ast.sources.emplace_back(name, make_unique<string>(std::move(text)));
+                ast.filepkg.push_back(pkg);
+                importsof.emplace_back();
+                ast.runsites[idx] = site;
+                ast.ReadLineMap(idx);
+                return idx;
+            });
+        for (auto &imp : imports) {
             // `#import`: the module belongs to the #run programs' side (Parser::ParseImport).
             if (imp.comptimeonly) continue;
             // The package this import declares or loads, where it does.
@@ -606,7 +573,7 @@ static const char *runtimefiles[] = { "runtime.h", "runtime_impl.h", "runtime_th
 static string RuntimeSections(std::initializer_list<const char *> names) {
     string s;
     for (auto name : names)
-        for (auto &rf : runtime_files)
+        for (auto &rf : RuntimeFiles())
             if (string_view(rf.name) == name)
                 Append(s, "/* ==== ", rf.name, " ==== */\n", rf.text, "\n");
     return s;
@@ -616,7 +583,7 @@ static string RuntimeSections(std::initializer_list<const char *> names) {
 // hash of the runtime's text, which names the runtime's entry point.
 string RuntimeVersion() {
     uint64_t h = 14695981039346656037ull;
-    for (auto &rf : runtime_files)
+    for (auto &rf : RuntimeFiles())
         for (auto c : string_view(rf.text)) h = (h ^ (uint8_t)c) * 1099511628211ull;
     char buf[17];
     snprintf(buf, sizeof(buf), "%012llx", (unsigned long long)(h >> 16));
@@ -657,14 +624,13 @@ string FindRuntimeDir(const char *exe) {
                          "set GOOSE_RUNTIME" };
 }
 
-// Regenerates src/runtime_inline.h from src/runtime/, so the compiler binary
+// Regenerates src/runtime_inline.cpp from src/runtime/, so the compiler binary
 // is self-contained. Anyone editing the runtime re-runs this and rebuilds.
 void GenRuntimeHeader(const char *exe) {
     auto dir = FindRuntimeDir(exe);
     string out = "// Generated by `goose --gen-runtime-header` from src/runtime/. "
-                 "Do not edit.\n#pragma once\n\nnamespace goose {\n\n"
-                 "struct RuntimeFile {\n    const char *name;\n    string_view text;\n"
-                 "};\n\ninline const RuntimeFile runtime_files[] = {\n";
+                 "Do not edit.\n#include \"includes.h\"\n#include \"runtime_inline.h\"\n\n"
+                 "namespace goose {\n\nconst RuntimeFile runtime_files[] = {\n";
     for (auto rf : runtimefiles) {
         string src;
         if (!LoadFile(cat(dir, rf), src))
@@ -696,8 +662,9 @@ void GenRuntimeHeader(const char *exe) {
         if (src.empty()) out += "\"\"\n";
         out += "    ) },\n";
     }
-    out += "};\n\n}  // namespace goose\n";
-    auto path = cat(dir, "../runtime_inline.h");
+    out += "};\n\nconst size_t runtime_files_count = sizeof(runtime_files) / sizeof(runtime_files[0]);\n\n"
+           "}  // namespace goose\n";
+    auto path = cat(dir, "../runtime_inline.cpp");
     auto f = fopen(path.c_str(), "wb");
     if (!f) throw CompileError { cat("cannot write ", path) };
     fwrite(out.data(), 1, out.size(), f);
@@ -1148,7 +1115,7 @@ bool ParseConfigValue(string s, uint64_t &out) {
 // the default in the report; the C compiler sees it either way.
 CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
     string_view runtime;
-    for (auto &rf : runtime_files)
+    for (auto &rf : RuntimeFiles())
         if (string_view(rf.name) == "runtime.h") runtime = rf.text;
     auto value = [&](const char *name, uint64_t &out) {
         auto key = cat("#define ", name, " ");
@@ -1861,7 +1828,7 @@ int Main(int argc, char **argv) {
         if (optlevel < 0) optlevel = debuginfo ? 0 : DEFAULTOPTLEVEL;
         // What the bodies of par for and simd for loops touch (par.h): on the checked bodies,
         // before the optimizer inlines the functions whose parameters' roots tell their arrays apart.
-        ParCheck(ast).Run();
+        RunParCheck(ast);
         if (!ast.errors.empty()) return 1;
         // Before the optimizer, on the bodies as written; the Z3 tier asks it about calls.
         Purity purity(ast);
@@ -1871,34 +1838,24 @@ int Main(int argc, char **argv) {
                            purity.npure, purity.nbodies, purity.ndeclared,
                            chrono::duration<double, milli>(chrono::steady_clock::now() - puritystart).count());
         if (!ast.errors.empty()) return 1;
-#ifdef GOOSE_Z3
         // The clauses are read as written, before the optimizer rewrites the bodies (z3prove.h).
-        unique_ptr<ContractProver> prover;
-        if (!noz3 && ContractProver::AnyClauses(ast)) {
-            prover = make_unique<ContractProver>(ast, 2000000, contractsreport, msgs);
-            prover->pure = &purity;
-            prover->Snapshot();
-        }
-#endif
-        if (audit) AuditReport(ast, msgs);
-        Optimizer opt(ast, optlevel);
-        if (specs) {
-            string s;
-            opt.DumpSpecs(s);
-            fputs(s.c_str(), stdout);
-        }
+        Z3SessionPtr prover;
+        if (!noz3) prover = Z3SnapshotContracts(ast, purity, contractsreport, msgs);
+        if (audit) RunAuditReport(ast, msgs);
+        string dumpspecs;
+        auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr);
+        if (specs) fputs(dumpspecs.c_str(), stdout);
         if (stats) fprintf(msgs, "typechecked ok: %d specialization(s), %d struct/%d enum instance(s); "
                 "optimized -O%d: %d inlined, %d base case(s), %d folded, %d propagated, "
                 "%d tail loop(s), %d reassociated\n",
                 (int)ast.fnspecs.size(), (int)ast.structinsts.size(),
                 (int)ast.enuminsts.size(), optlevel, opt.inlined, opt.basecases,
                 opt.folded, opt.propagated, opt.tailloops, opt.reassociated);
-        BCE bce(ast);
+        BceSummary bce;
         if (!nobce) {
-            bce.RunAll();
+            bce = RunBcePass(ast, bcetest);
             if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
                     bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
-            if (!bce.checkfreefails.empty()) throw bce.CheckfreeError();
         } else {
             for (auto sf : ast.functions)
                 // Not for the standard library's checkfree helpers, or every
@@ -1909,49 +1866,10 @@ int Main(int argc, char **argv) {
                 }
         }
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
-#ifdef GOOSE_Z3
-        // A Z3 context costs ~0.3 s to make (bench/compile_cost.py): only where there is a check.
-        auto anycontract = false;
-        for (auto sp : ast.fnspecs)
-            anycontract = anycontract || (sp->live && sp->body && ContractProver::HasContract(sp->body, z3bounds));
-        if (!noz3 && (prover || anycontract)) {
-            if (!prover) prover = make_unique<ContractProver>(ast, 2000000, contractsreport, msgs);
-            prover->bce = &bce;
-            prover->allbounds = z3bounds;
-            prover->pure = &purity;
-            if (contractsmutate) prover->Mutate();   // before Run: Run drops proved checks
-            prover->Run();
-            if (stats && prover->total)
-                fprintf(msgs, "contracts: %d check(s), %d proved by z3 (%d vacuously), %d not proved, "
-                        "%d unknown, %d function(s) over budget\n", prover->total, prover->proven,
-                        prover->vacuous, prover->refuted, prover->unknown, prover->overbudget);
-            if (stats && prover->sitetotal)
-                fprintf(msgs, "calls: %d of %d requires judged at a call that is not inlined proved\n",
-                        prover->siteproven, prover->sitetotal);
-            if (stats && prover->ovftotal)
-                fprintf(msgs, "overflow: %d of %d signed +, - and * the debug build checks proved free of overflow\n",
-                        prover->ovfproved, prover->ovftotal);
-            if (stats && prover->idxtotal)
-                fprintf(msgs, "z3 bounds: %d of %d index check(s) BCE kept proved\n",
-                        prover->idxproved, prover->idxtotal);
-            if (stats && !prover->mutants.empty()) {
-                auto killed = 0;
-                for (auto &m : prover->mutants) killed += m.killed;
-                fprintf(msgs, "mutants: %d made, %d killed, %d survived; %d of %d clause(s) no mutant breaks\n",
-                        (int)prover->mutants.size(), killed, (int)prover->mutants.size() - killed,
-                        prover->Unbroken(), (int)prover->breaks.size());
-            }
-            if (contractstest) {
-                if (auto fails = prover->VerifyAnnotations()) {
-                    fprintf(stderr, "contracts-test: %d annotation failure(s)\n", fails);
-                    return 1;
-                }
-                fprintf(msgs, "contracts-test: all annotations verified\n");
-            }
+        if (!noz3) {
+            Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats, msgs };
+            if (Z3VerifyContracts(ast, prover, purity, &bce, zcfg)) return 1;
         }
-#else
-        (void)noz3; (void)contractsreport; (void)contractstest; (void)contractsmutate; (void)z3bounds;
-#endif
         // Per-line outcomes, for comparing two builds of the pass.
         if (bcelines)
             for (auto &[where, counts] : bce.lineout)
@@ -1959,9 +1877,8 @@ int Main(int argc, char **argv) {
                         ast.sources[where.first].first.c_str(), where.second,
                         counts.first, counts.second);
         if (bcetest) {
-            auto fails = bce.VerifyAnnotations();
-            if (fails) {
-                fprintf(stderr, "bce-test: %d annotation failure(s)\n", fails);
+            if (bce.annotation_fails) {
+                fprintf(stderr, "bce-test: %d annotation failure(s)\n", bce.annotation_fails);
                 return 1;
             }
             fprintf(msgs, "bce-test: all annotations verified\n");
@@ -1987,7 +1904,7 @@ int Main(int argc, char **argv) {
         // The extern-support runtime is written against the generated types,
         // so it goes in after them rather than up front.
         string_view runtime_ext_text;
-        for (auto &rf : runtime_files)
+        for (auto &rf : RuntimeFiles())
             if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
         auto stackcfg = StackConfigOf(cdefines);
         CodeGen cg(ast, runtime_ext_text, includes, norfcheck, library, shared,
@@ -2323,6 +2240,7 @@ int RunOnCompilerStack(const function<int()> &fn) {
 
 }  // namespace goose
 
+#ifndef GOOSE_NO_MAIN
 // Defined by the runtime (runtime_impl.h). Linux raises the soft stack
 // limit; everywhere else it does nothing.
 extern "C" void gs_raise_main_stack(void);
@@ -2342,3 +2260,4 @@ int main(int argc, char **argv) {
     #endif
     return goose::Main(argc, argv);
 }
+#endif

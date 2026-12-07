@@ -42,7 +42,7 @@ struct ContractProver {
     bool report;
     FILE *out;
     int total = 0, proven = 0, refuted = 0, unknown = 0, vacuous = 0;
-    BCE *bce = nullptr;   // effect summaries and call-site counts, set before Run
+    const BceSummary *bce = nullptr;   // effect summaries and call-site counts, set before Run
     int sitetotal = 0, siteproven = 0;   // requires judged at calls that are not inlined
     // Per clause line: copies proved for any values, copies proved unreachable, copies proved
     // where reachable. One unreachable copy is a branch folding made dead, not a weak clause.
@@ -337,7 +337,7 @@ struct ContractProver {
     }
 
     // Is the call modular: a direct call of a function with clauses, whose effects are known?
-    struct Site { Contract *k; const BCE::Effects *ef; vector<Node *> an; };
+    struct Site { Contract *k; const BceEffects *ef; vector<Node *> an; };
     map<FnSpec *, bool> trusted;
     bool Trusted(FnSpec *sp, Contract &k) {
         auto it = trusted.find(sp);
@@ -536,8 +536,9 @@ struct ContractProver {
 
     bool Closed(FnSpec *sp) {
         auto kit = contracts.find(sp);
-        return bce && kit != contracts.end() && !bce->opaquesites.count(sp) && bce->nsites.count(sp) &&
-               bce->nsites[sp] > 0 && Trusted(sp, kit->second);
+        if (!bce || kit == contracts.end() || bce->opaquesites.count(sp)) return false;
+        auto nit = bce->nsites.find(sp);
+        return nit != bce->nsites.end() && nit->second > 0 && Trusted(sp, kit->second);
     }
 
     void Finish() {
@@ -547,7 +548,7 @@ struct ContractProver {
             if (Closed(e.sp)) {
                 auto key = make_pair(e.sp, KeyOf(e.ife));
                 auto it = siteok.find(key);
-                ok = it != siteok.end() && !sitebad.count(key) && (int)it->second.size() == bce->nsites[e.sp];
+                ok = it != siteok.end() && !sitebad.count(key) && (int)it->second.size() == bce->nsites.at(e.sp);
             }
             Verdict(e.ife, ok ? 0 : e.r, e.model, nullptr, ok);
         }
