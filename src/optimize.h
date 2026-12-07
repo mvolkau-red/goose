@@ -1016,7 +1016,7 @@ inline Node *Ident::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<Ident>(line, name, ns);
     c->vdef = inl.Remap(vdef);
     c->fnref = fnref;
-    c->ownmove = ownmove;
+    c->linearmove = linearmove;
     return c;
 }
 
@@ -1544,32 +1544,14 @@ inline Node *StructUpdate::Opt(Optimizer &o) {
 
 inline Node *IfExpr::Opt(Optimizer &o) {
     cond = o.Opt(cond);
-    if (auto b = Is<BoolLit>(cond)) {
+    auto b = Is<BoolLit>(cond);
+    if (b) {
         Node *taken = b->val ? (Node *)thenb : elseb;
         if (!taken) { o.folded++; return o.EmptyBlock(this); }
         if (exprtype->kind == TY_VOID || Optimizer::SameType(taken->exprtype, exprtype)) {
             o.folded++;
             return o.Opt(taken);
         }
-        if (!b->val) {
-            elseb = o.Opt(elseb);
-            if (auto v = o.RestoreType(elseb, exprtype)) {
-                o.folded++;
-                return v;
-            }
-            // Keeping the if means codegen still emits the untaken branch;
-            // optimize it so folded/dropped locals are substituted there too.
-            o.OptBlock(thenb);
-            return this;
-        }
-        o.OptBlock(thenb);
-        if (thenb->stmts.empty() && thenb->tail)
-            if (auto v = o.RestoreType(thenb->tail, exprtype)) {
-                o.folded++;
-                return v;
-            }
-        if (elseb) elseb = o.Opt(elseb);
-        return this;
     }
     // A branch that leaves where the other goes on is cold: the else of a
     // guard, or the body of an early return.
@@ -1587,11 +1569,24 @@ inline Node *IfExpr::Opt(Optimizer &o) {
     if (elseb) elseb = o.OptIn(this, elseb);
     o.colddepth -= elsecold;
     o.branchdepth--;
+    // A constant condition's branch whose value type the if widened (§6.3)
+    // replaces it once it is a value alone. Both branches are optimized
+    // first all the same: an if that stays is emitted whole, and a constant
+    // binding OptStmt drops would leave a use the walk skipped undeclared.
+    if (b) {
+        Node *v = b->val ? (thenb->stmts.empty() ? thenb->tail : nullptr) : elseb;
+        if (v)
+            if (auto r = o.RestoreType(v, exprtype)) {
+                o.folded++;
+                return r;
+            }
+    }
     return this;
 }
 
 inline Node *MatchExpr::Opt(Optimizer &o) {
     scrutinee = o.Opt(scrutinee);
+    MatchArm *sel = nullptr;
     auto hasguard = false;
     for (auto &arm : arms) if (arm.guard) hasguard = true;
     if (!hasguard) if (auto iv = Is<IntLit>(scrutinee)) {
@@ -1607,23 +1602,13 @@ inline Node *MatchExpr::Opt(Optimizer &o) {
                     return true;
             return false;
         };
-        MatchArm *sel = nullptr;
         for (auto &arm : arms) {
             if (arm.pat.kind == P_WILDCARD || inrange(arm)) { sel = &arm; break; }
         }
-        if (sel) {
-            if (exprtype->kind == TY_VOID) {
-                o.folded++;
-                return o.Opt(sel->body);
-            }
-            auto opt = o.Opt(sel->body);
-            if (auto v = o.RestoreType(opt, exprtype)) {
-                o.folded++;
-                return v;
-            }
-            sel->body = opt;
-            for (auto &arm : arms) if (&arm != sel) arm.body = o.Opt(arm.body);
-            return this;
+        if (sel && (exprtype->kind == TY_VOID ||
+                    Optimizer::SameType(sel->body->exprtype, exprtype))) {
+            o.folded++;
+            return o.Opt(sel->body);
         }
     }
     o.branchdepth++;
@@ -1632,6 +1617,13 @@ inline Node *MatchExpr::Opt(Optimizer &o) {
         arm.body = o.OptIn(this, arm.body);
     }
     o.branchdepth--;
+    // The selected arm's value of a type the match widened, as IfExpr::Opt
+    // folds a constant condition's branch.
+    if (sel)
+        if (auto v = o.RestoreType(sel->body, exprtype)) {
+            o.folded++;
+            return v;
+        }
     return this;
 }
 

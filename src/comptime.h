@@ -299,7 +299,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             fail("a #run program cannot use a package with a native part yet");
         if (cg.usesthreads) fail("a #run program cannot start threads (TinyCC cannot run them in memory)");
         auto program = AssembleC(cg, vpath, {}, true, true);
-        auto jit = CompileJit(program, JitLibPath(DirOf(env.exe)), {});
+        auto jit = CompileJit(program, JitLibPath(DirOf(env.exe)), {}, false);
         ComptimeRun run;
         run.outer = env.outer;
         run.limit = env.limit;

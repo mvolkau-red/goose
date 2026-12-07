@@ -1580,8 +1580,10 @@ R"GSRT(/* The end of a failed check or abort(msg) (§9.3), whose message is `len
    bytes at `msg` and the location after it. A contained worker's keeps the
    message, without the "goose runtime error: " every printed one starts
    with, and ends that worker; anything else's prints it and ends the
-   process. A NULL file is a check the runtime makes on its own, which has
-   no Goose location to print. */
+   process, under goose run -g with the Goose frames that led to it
+   after the message (gs_jit_trace, src/jit_runtime.c). A NULL file is a
+   check the runtime makes on its own, which has no Goose location to
+   print. */
 static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, int line) {
 #ifdef GS_HOSTED_JIT
     if (gs_jit_hooks.fail) {
@@ -1613,6 +1615,9 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
     }
     fwrite(text, 1, (size_t)(pre + len + loc), stderr);
     free(text);
+#ifdef GS_HOSTED_JIT
+    gs_jit_trace();
+#endif
     gs_end(1);
 }
 
@@ -5380,6 +5385,68 @@ static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
 #endif
 
 )GSRT"
+R"GSRT(/* std's add_carry and sub_borrow: a + b + c with its carry out through k,
+   and a - b - c with its borrow out, where any nonzero c counts as 1. c is
+   normalized on every path because MSVC's intrinsics read only a byte of
+   it, as zero or nonzero, while the builtins and the comparisons would add
+   all of it. In a chain c is the last call's 0 or 1, and the C compiler
+   drops the test. Sum and carry come from
+   one call, so that the C compiler sees one addition with carry in and out:
+   clang's (and GCC 14's) __builtin_addcll and __builtin_subcll, which LLVM
+   chains through the flags (adc and sbb on x86-64, adcs and sbcs on arm64),
+   MSVC's _addcarry_u64 and _subborrow_u64, and elsewhere unsigned
+   comparisons. With the sum and the carry apart, as comparisons on a sum
+   computed again, clang left a setb or cset and an add at every limb: P-256
+   ECDH ran 10.8k op/s against 13.7k on an i7-8700 (clang 17), and 10.5k
+   against 16.2k on an Apple M1. */
+#if defined(__has_builtin) && !defined(__TINYC__)
+#if __has_builtin(__builtin_addcll) && __has_builtin(__builtin_subcll)
+#define GS_ADDC_BUILTIN 1
+#endif
+#endif
+#if !defined(GS_ADDC_BUILTIN) && defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+#include <intrin.h>
+#define GS_ADDC_MSVC 1
+#endif
+static uint64_t gs_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
+    c = c != 0;
+#if defined(GS_ADDC_BUILTIN)
+    unsigned long long co;
+    uint64_t s = __builtin_addcll(a, b, c, &co);
+    *k = co;
+    return s;
+#elif defined(GS_ADDC_MSVC)
+    unsigned long long s;
+    *k = _addcarry_u64((unsigned char)c, a, b, &s);
+    return s;
+#else
+    uint64_t s = a + b;
+    uint64_t t = s + c;
+    *k = (uint64_t)(s < a) | (uint64_t)(t < s);
+    return t;
+#endif
+}
+
+)GSRT"
+R"GSRT(static uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
+    c = c != 0;
+#if defined(GS_ADDC_BUILTIN)
+    unsigned long long bo;
+    uint64_t d = __builtin_subcll(a, b, c, &bo);
+    *k = bo;
+    return d;
+#elif defined(GS_ADDC_MSVC)
+    unsigned long long d;
+    *k = _subborrow_u64((unsigned char)c, a, b, &d);
+    return d;
+#else
+    uint64_t d = a - b;
+    *k = (uint64_t)(a < b) | (uint64_t)(d < c);
+    return d - c;
+#endif
+}
+
+)GSRT"
 R"GSRT(/* std's rotl, rotr and byte_swap, so each is one instruction rather than an
    idiom the C compiler may or may not recognize: MSVC's intrinsics, GCC's
    and clang's byte-swap builtins, and the rotate idiom both GCC and clang
@@ -6415,10 +6482,30 @@ R"GSRT(GS_API void gs_os_sleep_ms(int64_t ms) {
         ms -= part;
     }
 #else
-    struct timespec ts;
+    /* A signal whose handler runs ends nanosleep early (EINTR), SA_RESTART
+       or not: a profiler's SIGPROF, a SIGCHLD handler. The sleep goes on to
+       a deadline on the monotonic clock rather than for what nanosleep says
+       is left, which loses the time each handler takes. */
+    struct timespec end, now, ts;
     ts.tv_sec = (time_t)(ms / 1000);
     ts.tv_nsec = (long)((ms % 1000) * 1000000);
-    nanosleep(&ts, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += ts.tv_sec;
+    end.tv_nsec += ts.tv_nsec;
+    if (end.tv_nsec >= 1000000000) {
+        end.tv_sec++;
+        end.tv_nsec -= 1000000000;
+    }
+    while (nanosleep(&ts, NULL) != 0 && errno == EINTR) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        ts.tv_sec = end.tv_sec - now.tv_sec;
+        ts.tv_nsec = end.tv_nsec - now.tv_nsec;
+        if (ts.tv_nsec < 0) {
+            ts.tv_sec--;
+            ts.tv_nsec += 1000000000;
+        }
+        if (ts.tv_sec < 0) break;
+    }
 #endif
 }
 

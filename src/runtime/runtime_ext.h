@@ -386,6 +386,66 @@ static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
 }
 #endif
 
+/* std's add_carry and sub_borrow: a + b + c with its carry out through k,
+   and a - b - c with its borrow out, where any nonzero c counts as 1. c is
+   normalized on every path because MSVC's intrinsics read only a byte of
+   it, as zero or nonzero, while the builtins and the comparisons would add
+   all of it. In a chain c is the last call's 0 or 1, and the C compiler
+   drops the test. Sum and carry come from
+   one call, so that the C compiler sees one addition with carry in and out:
+   clang's (and GCC 14's) __builtin_addcll and __builtin_subcll, which LLVM
+   chains through the flags (adc and sbb on x86-64, adcs and sbcs on arm64),
+   MSVC's _addcarry_u64 and _subborrow_u64, and elsewhere unsigned
+   comparisons. With the sum and the carry apart, as comparisons on a sum
+   computed again, clang left a setb or cset and an add at every limb: P-256
+   ECDH ran 10.8k op/s against 13.7k on an i7-8700 (clang 17), and 10.5k
+   against 16.2k on an Apple M1. */
+#if defined(__has_builtin) && !defined(__TINYC__)
+#if __has_builtin(__builtin_addcll) && __has_builtin(__builtin_subcll)
+#define GS_ADDC_BUILTIN 1
+#endif
+#endif
+#if !defined(GS_ADDC_BUILTIN) && defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+#include <intrin.h>
+#define GS_ADDC_MSVC 1
+#endif
+static uint64_t gs_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
+    c = c != 0;
+#if defined(GS_ADDC_BUILTIN)
+    unsigned long long co;
+    uint64_t s = __builtin_addcll(a, b, c, &co);
+    *k = co;
+    return s;
+#elif defined(GS_ADDC_MSVC)
+    unsigned long long s;
+    *k = _addcarry_u64((unsigned char)c, a, b, &s);
+    return s;
+#else
+    uint64_t s = a + b;
+    uint64_t t = s + c;
+    *k = (uint64_t)(s < a) | (uint64_t)(t < s);
+    return t;
+#endif
+}
+
+static uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
+    c = c != 0;
+#if defined(GS_ADDC_BUILTIN)
+    unsigned long long bo;
+    uint64_t d = __builtin_subcll(a, b, c, &bo);
+    *k = bo;
+    return d;
+#elif defined(GS_ADDC_MSVC)
+    unsigned long long d;
+    *k = _subborrow_u64((unsigned char)c, a, b, &d);
+    return d;
+#else
+    uint64_t d = a - b;
+    *k = (uint64_t)(a < b) | (uint64_t)(d < c);
+    return d - c;
+#endif
+}
+
 /* std's rotl, rotr and byte_swap, so each is one instruction rather than an
    idiom the C compiler may or may not recognize: MSVC's intrinsics, GCC's
    and clang's byte-swap builtins, and the rotate idiom both GCC and clang

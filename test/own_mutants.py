@@ -4,7 +4,7 @@ cannot be said to check (docs/design/ownership.md, "Fork changes").
 
     python test/own_mutants.py --exe build/goose [file.goose ...]
 
-Without files, runs on samples/33_owned_handles.goose. Prints each line whose
+Without files, runs on samples/33_linear_handles.goose. Prints each line whose
 deletion still compiles (a survivor) and exits nonzero if there is one that
 is not listed in EQUIVALENT."""
 import argparse
@@ -28,7 +28,7 @@ def main():
     ap.add_argument("--exe", required=True)
     ap.add_argument("files", nargs="*")
     a = ap.parse_args()
-    files = [Path(f) for f in a.files] or [ROOT / "samples/33_owned_handles.goose"]
+    files = [Path(f) for f in a.files] or [ROOT / "samples/33_linear_handles.goose"]
     bad = 0
     for f in files:
         lines = f.read_text().splitlines(keepends=True)

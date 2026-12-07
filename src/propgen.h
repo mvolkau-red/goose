@@ -46,13 +46,13 @@ struct PropHarness {
     // a reason when the type is not generated.
     string Declare(const string &name, TypeExpr *t, bool byref, string &why, set<string> &gens, string &arg) {
         arg = name;
-        if (t->oq) { why = "own"; return ""; }
+        if (t->lq) { why = "linear"; return ""; }
         if (t->kind == TY_REF && !t->ref->optional && t->ref->lenstorage < 0 && t->ref->poolname.empty() &&
             t->ref->sub->kind != TY_REF)
             return Declare(name, t->ref->sub, true, why, gens, arg);
         // The generator call for a scalar type (and the name of its type, ignoring const where asked).
         auto elem = [&](TypeExpr *e, bool constok = false) -> string {
-            if ((e->cq && !constok) || e->oq) return "";
+            if ((e->cq && !constok) || e->lq) return "";
             if (e->kind == TY_INT && e->intstorage != IS_VARINT && !e->ix) {
                 gens.insert(IntStorageName(e->intstorage));
                 return cat("__gen_", IntStorageName(e->intstorage), "()");

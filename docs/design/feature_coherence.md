@@ -38,7 +38,7 @@ Status legend: **Core** = upstream `aardappel/goose`; **Fork** = shipped on `for
 | Contiguous flat regions & data stacks | Core | `T[>..]`, `T[>..<]`, `T[..k]`, `T[]` | Zero-GC memory, top-of-stack SIMD overrun slack, `to_bytes`/`from_bytes` | Core Goose invariant; never break packed flat representation. |
 | Cursor slices on sequential arrays | Core | `s[a..b]` (`a` cursor-checked) | Variable-size element views without copying | Merged from upstream `3fcfb2fd`. |
 | Index & bound types | Core | `u32 in a`, `u32 upto a`, `as` | Zero-cost BCE, smaller 32-bit/16-bit relative indices instead of 64-bit pointers, intrusive flat graphs/trees | Replaces pointer-heavy structures when paired with `soa struct` and `reusable[]`. |
-| Reusable slot & slice pools | Core | `reusable`, `alloc_index`, `alloc_slice` | Flat arenas, intrusive index-linked structures, `own` handles | Pair with `u32 in pool` for compact, cache-friendly intrusive graphs/lists. |
+| Reusable slot & slice pools | Core | `slot_pool`, `slice_pool`, `linear` handles | Flat arenas, intrusive index-linked structures, `linear` handles | Pair with `u32 in pool` for compact, cache-friendly intrusive graphs/lists. |
 | `soa struct` (Structure of Arrays) | Fork | `soa struct R { ... }` | 1-byte hash-table `ctrl` column, SIMD-friendly columnar scans, intrusive parallel arrays (`next: u32`, `tag: u8`, `val: T`), one shared `.len` & bounds check | Unifies data-oriented layout without `root struct` boilerplate. |
 | Zero-size empty structs | Fork | `struct empty {}` | `set<K>` = `dictionary<K, empty>` with zero value storage | Eliminates maintaining separate hash-set vs hash-map codebases. |
 | 64-byte `soa` column alignment | Fork | Runtime (`gs_cols_place` `& ~63`, 0 syntax) | Guarantees 64B cache-line aligned 1-byte `ctrl` groups, bit-planes, and SIMD vectors (`soa_align_mod64=0,0,0`) | Avoids general `alignas(N)` on user packed structs. |
@@ -63,12 +63,12 @@ Status legend: **Core** = upstream `aardappel/goose`; **Fork** = shipped on `for
 
 | Feature | Status | Syntax / Surface | Feeds Into / Synergies | Notes / Overlap Check |
 |---|---|---|---|---|
-| Ownership (`own`, `take`, `replace`, `trusted fn`) | Fork | `own T&`, `take(x)`, `replace(x, v)`, `trusted fn` | Linear resource safety, owning pools, unforgeable Roc-style capabilities (`RootCap`, `Fs`, `Net`) | Keeps `own` unforgeable when paired with `sealed` fields. |
+| Linear types (`linear`, `take`, `replace`, `trusted fn`) | Core | `linear T&`, `take(x)`, `replace(x, v)`, `trusted fn` | Linear resource safety, linear pools, unforgeable Roc-style capabilities (`RootCap`, `Fs`, `Net`) | Merged from upstream `fe4f36ad`; stays unforgeable when paired with fork `sealed` fields. |
 | `sealed` struct fields | Fork | `sealed field: T` | Writable only by declaring file & `trusted fn`s; guards invariants in `dictionary` tags & capability tokens | Zero runtime cost; enforces abstraction boundaries. |
 | `--audit` reachability report | Fork | CLI `--audit` | Lists every `extern fn` and `trusted fn` reached, by file | Next: `--audit-policy` restricts `extern`/`trusted` to designated platform modules (Roc platform boundary). |
 | Share-nothing `thread_fn` & global queues | Core | `thread_fn`, `qput`, `qget<T>`, `qlimit` | Isolated OS workers with flat copy-on-send | Same logical isolation as BEAM actors, with flat-memory sympathy. |
 | Per-worker mailboxes & blocking TCP + wake | Fork | `mput`, `mput_all`, `mget`, `mpoll`, `os::worker_id`, `os::mail_fd`, `packages/tcp` + `tcp::watch` | Addressed worker messaging, idle SSE fan-out, TLA+-verified queue protocol (`addressed_queues.tla`) | Next: check `mput` message types against target `thread_fn`'s `mget` set; `@must_use` warning on bounded `mput`/`qput` `bool`. |
-| Deterministic simulation (`goose sim`) | Planned | `stdlib/cap.goose`, virtual clock/RNG/faults, `sometimes(expr)` | Replays multi-worker races & network faults byte-for-byte; V4 fire counters for kept checks | Built on `--audit-policy` + `own`/`sealed` capabilities + `thread_fn` mailboxes. |
+| Deterministic simulation (`goose sim`) | Planned | `stdlib/cap.goose`, virtual clock/RNG/faults, `sometimes(expr)` | Replays multi-worker races & network faults byte-for-byte; V4 fire counters for kept checks | Built on `--audit-policy` + `linear`/`sealed` capabilities + `thread_fn` mailboxes. |
 
 ### 2.4 Contracts, Purity & Lightweight Formal Methods
 
@@ -99,7 +99,7 @@ Status legend: **Core** = upstream `aardappel/goose`; **Fork** = shipped on `for
 | `match` & closed-world case functions | Core / Fork | `match`, `fn f(x: E.V)`, `..=`, `if cond` guards, `"GET {path} HTTP/{ver}"` | O(1) tag jump table, exhaustive ADT & exact int checking, inclusive `..=` ranges, guarded arms with Z3 narrowing, zero-copy string `{capture}` slice patterns with provenance checking | 0 new reserved keywords; future: struct destructuring & multi-value patterns. |
 | Extended `?` and `??` sugar | Fork | `e?`, `e ?? fallback` | Works across `(T, bool)`, optional references `T?` (preserving `T&` on `?`), and 2-variant `Ok`/`Err` & `Some`/`None` enums | Eliminates boilerplate in parsers, lookups, and error propagation. |
 | `stdlib/derive.goose`, `json`, `dust`, auto `hash_fields<T>` | Fork | `derive`, `json::read/write`, `dust::read/write`, automatic `hash_fields<T>` | Zero-tree streaming typed serialization & automatic struct hashing over `fields<T>`/`variants<E>` | Custom `fn hash` still wins; future: `stdlib/cli.goose` on same `derive` walk. |
-| `..base` struct update & local functions | Core / Fork | `Point { x: 1, ..base }`, `{ a, b => ... }`, nested `fn` | Single-eval base, zero-copy ref borrow, generic inference, `sealed`/`own` safe; zero-heap closures | Next: read-only captures by value + `restrict`, structural block dedup, multi-return inference. |
+| `..base` struct update & local functions | Core / Fork | `Point { x: 1, ..base }`, `{ a, b => ... }`, nested `fn` | Single-eval base, zero-copy ref borrow, generic inference, `sealed`/`linear` safe; zero-heap closures | Next: read-only captures by value + `restrict`, structural block dedup, multi-return inference. |
 | Fearless scripting & `expect` | Planned | `#!` shebang, `GOOSE_HOME/scripts` cache, `expect expr;` | <15 ms repeat script startup; inline/top-level pure `expect` checks cached by generated C hash | Aligns with upstream PR `#455` (`goose test`). |
 
 ---
@@ -126,7 +126,7 @@ Rather than isolated features, the table above forms five closed feedback loops:
    `cli`, `csv`), while `#run` + Stage 1 flat SoA tables handle whole-program inspection,
    external schemas, `build.goose`, instrumentation, and `goose fix` migrations.
 5. **Roc-Style Platform Boundary Loop:**
-   `pure fn` + `own` + `sealed` fields + `--audit-policy` + share-nothing `thread_fn` mailboxes
+   `pure fn` + `linear` + `sealed` fields + `--audit-policy` + share-nothing `thread_fn` mailboxes
    give effect sandboxing and deterministic simulation (`goose sim`) with zero effect-polymorphism
    syntax.
 
@@ -141,7 +141,7 @@ Goose has **45 reserved keywords** in `TOKENS_KEYWORDS` (including 12 primitive 
 
 **Reserved keywords added by this fork so far: `0`.**
 Every fork addition uses a contextual identifier (`requires`, `ensures`, `invariant`, `old`,
-`result`, `pure`, `own`, `sealed`, `trusted`, `soa`, `par`), an existing `#` directive (`#run`,
+`result`, `pure`, `sealed`, `soa`, `par`, `reduce`), an existing `#` directive (`#run`,
 `#insert`, `#import`, `#import_file`), or an operator (`?`, `??`).
 
 ### 4.2 Resolved Overlap Decisions
@@ -163,9 +163,11 @@ Every fork addition uses a contextual identifier (`requires`, `ensures`, `invari
 Periodic checks run via `python3 scripts/upstream_watch.py` (tracking `aardappel/goose` commits,
 PRs, and active community forks):
 
-- **Recently merged from upstream (`3fcfb2fd`):** cursor slices on variable-size arrays, BCE
-  improvements, 64 MB main-thread stack, `EmitSpecInvoke` cleanup, LSP improvements.
+- **Recently merged from upstream (`fe4f36ad`):** `linear` handles (renamed from `own`),
+  `goose run -g` backtraces (`#459`), `mul_hi`/`mul_wide`/`add_carry`/`sub_borrow` (`#437`),
+  `goose_gfx v4`, self-relative offset truncation fix (`#420`), and constant `if`/`match`
+  optimization (`6b7cb735`).
 - **Upstream PRs to watch for alignment/reuse:**
   - `#455` (`goose test`) — align our `expect` & C-hash test caching directly with upstream's runner.
-  - `#469` (`Defer fn coroutines`) — monitor interaction with `own`, `pure`, and `tcp::watch` async I/O.
+  - `#469` (`Defer fn coroutines`) — monitor interaction with `linear`, `pure`, and `tcp::watch` async I/O.
   - `#362` (handle views) — check synergy with `u32 in a` index handles and `soa struct`.

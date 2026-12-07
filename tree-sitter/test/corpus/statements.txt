@@ -270,7 +270,7 @@ Const assert
 ========================================
 
 fn f() {
-    const assert !holds_own<T> && same<T, i64>, "f takes a plain i64";
+    const assert !holds_linear<T> && same<T, i64>, "f takes a plain i64";
     const assert = 1;
     assert(true);
 }
@@ -361,6 +361,43 @@ fn f() {
         (return_expression
           (identifier)
           (identifier))))))
+
+========================================
+Returning a variable named from
+========================================
+
+fn f() {
+    return from[..n];
+    return from as i64;
+    return from;
+    return from ::g;
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (return_expression
+          (slice_expression
+            (identifier)
+            (slice_bound
+              (identifier)))))
+      (expression_statement
+        (return_expression
+          (cast_expression
+            (identifier)
+            (primitive_type))))
+      (expression_statement
+        (return_expression
+          (identifier)))
+      (expression_statement
+        (return_expression
+          (scoped_identifier
+            (identifier)))))))
 
 ========================================
 Block-ended statements need no semicolon

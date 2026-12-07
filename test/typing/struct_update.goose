@@ -20,10 +20,10 @@ fn copy_const(p: const Point&) -> Point {
     return Point { z: 99, ..p };
 }
 
-struct OwnItem { handle: own i64?, label: i64 }
+struct LinearItem { handle: linear i64?, label: i64 }
 
-trusted fn make_own(x: i64&) -> own i64? { return x; }
-trusted fn drop_own(h: own i64?) -> i64 {
+trusted fn make_linear(x: i64&) -> linear i64? { return x; }
+trusted fn drop_linear(h: linear i64?) -> i64 {
     if h { return h; }
     return -1;
 }
@@ -53,9 +53,9 @@ fn main() {
     let n2 = Node { p: Point { z: 42, ..n1.p }, ..n1 };
     print(n2.p.x, " ", n2.p.y, " ", n2.p.z, " ", n2.tag);
 
-    // Move semantics with `own` fields: explicit `take()` moves the handle while `..base` copies plain fields.
+    // Move semantics with `linear` fields: explicit `take()` moves the handle while `..base` copies plain fields.
     var slot = 55;
-    var o1 = OwnItem { handle: make_own(slot), label: 1 };
-    var o2 = OwnItem { handle: take(o1.handle), label: 2, ..o1 };
-    print(drop_own(take(o2.handle)), " ", o2.label);
+    var o1 = LinearItem { handle: make_linear(slot), label: 1 };
+    var o2 = LinearItem { handle: take(o1.handle), label: 2, ..o1 };
+    print(drop_linear(take(o2.handle)), " ", o2.label);
 }

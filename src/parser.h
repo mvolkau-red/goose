@@ -61,7 +61,7 @@ struct Parser {
     vector<Node *> *oldsink = nullptr;   // while an ensures clause parses: where `old(e)` operands go
 
     // Inside the condition of a `const if` or a `const assert`, where
-    // `has_default<`, `same<` and `holds_own<` begin queries (const_for.md
+    // `has_default<`, `same<` and `holds_linear<` begin queries (const_for.md
     // §11.1); elsewhere those names are identifiers.
     bool constcond = false;
     struct CondScope {
@@ -475,10 +475,10 @@ struct Parser {
                next == T_EXTERN || next == T_EXPORT;
     }
 
-    // `own` is a keyword only where a type begins and another type follows
+    // `linear` is a keyword only where a type begins and another type follows
     // it, which no type name is followed by: it stays a name everywhere else.
-    bool AtOwn() {
-        if (lex.tok != T_IDENT || lex.attr != "own") return false;
+    bool AtLinear() {
+        if (lex.tok != T_IDENT || lex.attr != "linear") return false;
         auto next = lex.PeekTok();
         return next == T_IDENT || next == T_CONST || next == T_COLONCOLON || IsPrimTypeToken(next);
     }
@@ -1247,7 +1247,7 @@ struct Parser {
         if (checkfree && sf->isextern)
             Error("extern fn cannot be checkfree: it has no body to check");
         if (sf->trusted && sf->isextern)
-            Error("extern fn cannot be trusted: its own parameters and results are C's to "
+            Error("extern fn cannot be trusted: its linear parameters and results are C's to "
                   "account for already");
         // A nested function is part of the body it is declared in.
         sf->checkfree = checkfree || (nested && curfn && curfn->checkfree);
@@ -1487,17 +1487,17 @@ struct Parser {
         // Foo&` a reference to a read-only Foo, `const (u8[:])&` a reference
         // to a read-only slice value. Where no reference or slice follows,
         // the value's contents are read-only: `const i64[3]`.
-        // `own` qualifies the same one (docs/design/ownership.md): `own
-        // Node&` is a handle, `own u8[:]` a run, `own Window` a value that is
-        // itself the claim. It comes before `const`.
-        auto ownq = AtOwn();
-        if (ownq) lex.Next();
+        // `linear` qualifies the same one (docs/design/ownership.md):
+        // `linear Node&` is a handle, `linear u8[:]` a run, `linear Window` a
+        // value that is itself the claim. It comes before `const`.
+        auto linearq = AtLinear();
+        if (linearq) lex.Next();
         auto constq = IsNext(T_CONST);
         auto t = ParseTypePrimary();
         auto qualify = [&](TypeExpr *n) {
             n->cq = constq;
-            n->oq = ownq;
-            constq = ownq = false;
+            n->lq = linearq;
+            constq = linearq = false;
         };
         // Postfix type operators, applied left to right.
         for (;;) {
@@ -1591,7 +1591,7 @@ struct Parser {
                 }
                 default:
                     if (constq) t = ast.ConstOf(t);
-                    if (ownq) t = ast.OwnOf(t);
+                    if (linearq) t = ast.LinearOf(t);
                     return t;
             }
         }
@@ -2401,7 +2401,7 @@ struct Parser {
                     return Finish(New<Ident>(line, ast.Intern(cat("__old", oldsink->size() - 1)), curns));
                 }
                 if (constcond && lex.tok == T_IDENT && lex.PeekTok() == T_LT &&
-                    (lex.attr == "has_default" || lex.attr == "same" || lex.attr == "holds_own"))
+                    (lex.attr == "has_default" || lex.attr == "same" || lex.attr == "holds_linear"))
                     return ParseConstQuery(line);
                 auto name = ParseQualifiedName("expression");
                 auto nameend = PrevEnd();
@@ -2576,21 +2576,21 @@ struct Parser {
     }
 
     // A query of a `const if` condition (const_for.md §11.3): `has_default<A>`
-    // of an accessor binding, `same<T1, T2>` of two types, or `holds_own<T>`
+    // of an accessor binding, `same<T1, T2>` of two types, or `holds_linear<T>`
     // of one. Not a call: the angle brackets hold what is known during
     // specialization.
     Node *ParseConstQuery(Line line) {
         auto kind = lex.attr == "same" ? Q_SAME
-                  : lex.attr == "holds_own" ? Q_HOLDS_OWN : Q_HAS_DEFAULT;
+                  : lex.attr == "holds_linear" ? Q_HOLDS_LINEAR : Q_HAS_DEFAULT;
         lex.Next();
         auto q = New<ConstQuery>(line, kind, string_view {});
         Role(R_ANGLE_OPEN);
         Expect(T_LT, "const if query");
         if (kind == Q_HAS_DEFAULT) {
             q->name = ExpectIdent("has_default");
-        } else if (kind == Q_HOLDS_OWN) {
+        } else if (kind == Q_HOLDS_LINEAR) {
             q->types.push_back(ParseType());
-            if (lex.tok == T_COMMA) Error("holds_own takes exactly one type");
+            if (lex.tok == T_COMMA) Error("holds_linear takes exactly one type");
         } else {
             q->types.push_back(ParseType());
             Expect(T_COMMA, "same, which takes two types");

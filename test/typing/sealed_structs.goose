@@ -19,7 +19,7 @@ fn reset(c: Counter&) {
 var pool = slot_pool<i64> {};
 
 // A trusted fn outside the pool's file is the way in that is written down.
-trusted fn forget(h: own i64&) {
+trusted fn forget(h: linear i64&) {
     pool.free_slots.push(pool.items.index_of(h, "forget: not a slot of the pool"));
 }
 

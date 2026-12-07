@@ -33,8 +33,8 @@ measured with `bench/compile_cost.py`.
   `comptime.decls`/`decl_*` declaration tables.
 - Every run's text is dumped to `comptime-generated/`; errors, aborts and `-g` point there.
 
-**Ownership** (upstream's `rfc-ownership` branch, merged before upstream rebased it)
-- `own`, `take`, `replace`, `trusted fn`, owning slot and slice pools.
+**Linear handles & `sealed` fields** (linear handles merged from upstream `fe4f36ad`)
+- Upstream `linear`, `take`, `replace`, `trusted fn`, linear `slot_pool`/`slice_pool`.
 - Fork addition: `sealed` fields, written only by the declaring file and `trusted fn`s.
 
 **Data parallelism**
@@ -54,8 +54,8 @@ measured with `bench/compile_cost.py`.
 - `stable_sort` from Odin's hodgepodge sort (fluxsort partition, branchless merge): 2.2-5x faster.
 - Float to text by Schubfach: 21x faster, digits identical to the old code.
 - `each_split` via memchr (2.6x), `parse_int` base 10 (1.6-1.8x), `valid_utf8` (new),
-  `load_le64/32`, `mul_hi/mul_wide`, dictionary lookups with a caller's hash and equality,
-  `rand_range` overflow check.
+  `load_le64/32`, dictionary lookups with a caller's hash and equality (`ordered_dictionary`),
+  `rand_range` overflow check (upstream `fe4f36ad` also brings `mul_hi`/`mul_wide`/`add_carry`/`sub_borrow` and `goose run -g` backtraces).
 - `bool as i64` (any integer, `as!` too) is 0 or 1; `filter` and `retain` write every element and advance
   by the condition (no branch per element); `bits`: a bit array in `u64` words with compare-to-mask
   `from`, `and/or/xor/andnot`, `count` and a ctz `each_set`.
@@ -104,7 +104,7 @@ measured with `bench/compile_cost.py`.
   + `{capture}` slice patterns (`"GET {path} HTTP/{ver}"`) with compile-time provenance checking.
 - Struct update syntax (`Point { x: 1, ..base }`): single-evaluation base binding, `const`/mutable
   reference borrowing without copying the whole struct, generic argument inference from `base`,
-  `sealed` field protection, and `own` move compatibility.
+  `sealed` field protection, and `linear` move compatibility.
 - Automatic `hash_fields<T>` fallback for struct keys in `hash(k)` (custom `fn hash` overloads
   still take priority).
 

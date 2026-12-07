@@ -420,14 +420,14 @@ inline TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
             if (!t->named->args.empty()) return invalid("const for type binding takes no type arguments");
             auto b = a->type;
             auto cq = t->cq || b->cq;
-            auto oq = t->oq || b->oq;
+            auto lq = t->lq || b->lq;
             if (t->named->varmode) {
                 if (b->kind != TY_ENUM) return invalid("variable mode requires an ADT type");
                 if (b->enu->varmode) return invalid("type is already variable-mode");
                 b = EnumOf(b->enu->en, b->enu->args, true, t->line);
             }
             if (cq) b = ConstOf(b);
-            return oq ? OwnOf(b) : b;
+            return lq ? LinearOf(b) : b;
         }
     }
     switch (t->kind) {

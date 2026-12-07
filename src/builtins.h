@@ -216,7 +216,7 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_LINE, "src_line() -> i64", "Returns the 1-based line number of the call (or of the caller when evaluated as an omitted default)." },
     { B_LEN, "", "The element count of the array or slice." },
     { B_CAP, "", "The capacity of the limited array (`T[..k]` or `T[..]`)." },
-    { B_INDEX_OF, "index_of(a, r: T&) -> i64\nindex_of(a, r: T&, msg: const u8[:]) -> i64", "Returns the index of the element `r` refers to in fixed-stride array `a` (proven rooted in `a`). With `msg`, a reference that is not an element of `a` aborts with `msg`, checked as it runs, where the first form proves it." },
+    { B_INDEX_OF, "index_of(a, r: T&) -> i64\nindex_of(a, r: T&, msg: const u8[:]) -> i64", "Returns the index of the element `r` refers to in fixed-stride array `a`: proven rooted in `a`, or with `msg` checked as the program runs, aborting with `msg` if `r` is no element of `a`." },
     { B_RANGE_INDEX, "range_index(a, s: T[:]) -> i64\nrange_index(a, s: T[:], msg: const u8[:]) -> i64", "Returns the start index in fixed-stride array `a` of contained slice `s` (0 when empty), aborting with `msg` if out of range." },
     { B_CHECK_LENGTH, "check_length(a, n: i64) -> i64\ncheck_length(a, n: i64, msg: const u8[:]) -> i64", "Validates `n` against a data-stack reservation without changing `a`, returning `n` or aborting with `msg`." },
     { B_PUSH, "push(a, v: T) -> T&", "Constructs element `v` in place at the end of growable array `a` and returns a reference to it." },
@@ -231,8 +231,8 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_ALLOC_SLICE, "alloc_slice(a, n: i64) -> T[:]", "Allocates or reuses a default-initialized run of `n` elements in a `reusable[]` pool. Deprecated: prefer `slice_pool<T>`." },
     { B_REALLOC_SLICE, "realloc_slice(a, s: T[:], n: i64) -> T[:]", "Resizes pool slice `s` to `n` elements in a `reusable[]` pool. Deprecated: prefer `slice_pool<T>`." },
     { B_FREE_SLICE, "free_slice(a, s: T[:])", "Marks slice `s` available for reuse in a `reusable[]` pool. Deprecated: prefer `slice_pool<T>`." },
-    { B_TAKE, "take(place) -> own T", "Moves the own value out of `place`, leaving it empty, so the claim passes to whoever takes it." },
-    { B_REPLACE, "replace(place, v) -> own T", "Stores the own value `v` in `place` and returns the own value that was there." },
+    { B_TAKE, "take(place) -> T", "Returns the linear value storage `place` holds and leaves the place empty: null, or the empty slice." },
+    { B_REPLACE, "replace(place, v: T) -> T", "Stores linear value `v` in storage `place` and returns the linear value that was there, to be consumed." },
 };
 
 static_assert(sizeof(builtindocs) / sizeof(builtindocs[0]) == B_COUNT,
