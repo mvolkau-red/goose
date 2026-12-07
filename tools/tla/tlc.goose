@@ -420,6 +420,7 @@ fn main() {
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
         if av.len > a0 + 1 && av[a0] == "--trace" { trace_arg = a0 + 1; a0 += 2; continue; }
+        if av.len > a0 + 1 && av[a0] == "--emit-test" { emit_test_path.clear(); emit_test_path.append(av[a0 + 1]); a0 += 2; continue; }
         if av.len > a0 + 1 && av[a0] == "--workers" {
             let w, ok = parse_int(av[a0 + 1]);
             if !ok || w < 0 { print("--workers takes a count"); exit(2); }

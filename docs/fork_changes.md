@@ -39,8 +39,25 @@ measured with `bench/compile_cost.py`.
   expression positions), with tree-sitter `injections.scm` (`#set! injection.combined`) and VS Code
   TextMate highlighting for `tla`, `sql`, `html`, `regex`, `glsl`, and `wgsl`.
 - Dogfooded stdlib modules: `stdlib/html.goose` (XSS-safe HTML escaping + compile-time `<script>`
-  / `javascript:` rejection), `stdlib/regex.goose` (compile-time syntax validation + matcher), and
-  `stdlib/cli.goose` (struct-derived `--flag` parsing & usage via `const for` + `fields<T>`).
+  / `javascript:` rejection), `stdlib/regex.goose` (compile-time syntax validation + matcher),
+  `stdlib/cli.goose` (struct-derived `--flag` parsing & usage via `const for` + `fields<T>`),
+  `stdlib/sql.goose` (Roux-style compile-time `STRICT` SQLite schema checker + parameterized
+  `sql"""..."""`), `stdlib/build.goose` (content-addressed build DAG runner), and
+  `stdlib/tla.goose` (inline `#check #tla"""..."""` compile-time finite BFS + Z3 `REFINES`
+  per-handler proof injection).
+- Stage 1–2 whole-program reflection & static analysis: lazy post-Purity flat SoA reflection tables
+  (`DT_CALL_EDGE`, `DT_EFFECT`, `DT_FN_LOC`, `DT_BODY_NODE` over `gs_ct_table`), `#check #run` /
+  `#check #tag"""..."""` emitting diagnostics or synthetic `requires`/`ensures` contracts (`ct_add_requires`,
+  `ct_add_ensures`) with a single bounded re-check before Z3, plus built-in checks in
+  `stdlib/checks.goose` (`checks::must_use`, `checks::forbid_effects`, `checks::api_diff`).
+- Deterministic simulation & internalized TLA+ toolchain: `--audit-policy <file>`, `stdlib/cap.goose`
+  sealed capability handles, `#import_dir`, contextual `expect` / `@expect pure fn` (`--expects`),
+  `goose sim` + `stdlib/sim.goose` (baton scheduler, virtual clock, SplitMix64 RNG, fault injection,
+  V4 check fire counters, `--verify-tla`), and `tools/tla/` (`tlc.goose` with persistent `mput`/`mget`
+  sharded parallel BFS, `ModelValue`, `Sequences`, `TLC :>/@@`, multi-binder functions `[x \in S, y \in T |-> ...]`,
+  tuple destructuring `<<a, b>> \in S`, `SelectSeq(s, LAMBDA ...)`, `CONSTRAINT`/`VIEW`, `--trace`,
+  `--emit-test` replay generation, plus `tla2goose.goose --contracts` emitting `\* @type:`-typed
+  pure Goose inductive invariants proved by Z3).
 
 **Contracts, proved by Z3 at compile time**
 - `requires`, `ensures` (with `result`) and loop `invariant`, lowered to checks with the clause text;

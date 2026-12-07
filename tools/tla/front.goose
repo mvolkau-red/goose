@@ -136,6 +136,45 @@ fn ascii_kind(i: i64) -> i64, i64 {
     return k, 1;
 }
 
+// Optional `\* @type: var : type` annotations for `tla2goose --contracts`.
+var var_type_names: i64[>..] = [];
+var var_type_buf: u8[>..] = [];
+var var_type_off: i64[>..] = [];
+var var_type_len: i64[>..] = [];
+
+fn record_var_type(cs: i64, ce: i64) {
+    var p = cs;
+    while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+    if !starts_with(src[p..ce], "@type:") { return; }
+    p += 6;
+    while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+    let va = p;
+    while p < ce && is_id_char(src[p]) { p += 1; }
+    let vb = p;
+    if va == vb { return; }
+    while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+    if p >= ce || src[p] != ':' { return; }
+    p += 1;
+    while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+    var te = ce;
+    while te > p && (src[te - 1] == ' ' || src[te - 1] == '\t' || src[te - 1] == '\r') { te -= 1; }
+    if p >= te { return; }
+    var_type_names.push(name_id(va, vb));
+    let off = var_type_buf.len;
+    var_type_buf.append(src[p..te]);
+    var_type_off.push(off);
+    var_type_len.push(te - p);
+}
+
+fn var_type_for(nm: i64) -> const u8[:] {
+    for i in 0..var_type_names.len {
+        if var_type_names[i] == nm {
+            return var_type_buf[var_type_off[i]..var_type_off[i] + var_type_len[i]];
+        }
+    }
+    return "i64";
+}
+
 // Lexes src[from..] (one file) and appends its tokens.
 fn lex(from: i64) {
     var i = from;
@@ -151,7 +190,9 @@ fn lex(from: i64) {
         if c == '\n' { i += 1; line += 1; bol = i; continue; }
         if c == ' ' || c == '\t' || c == '\r' { i += 1; continue; }
         if starts_with(src[i..], "\\*") {
+            let cs = i + 2;
             while i < src.len && src[i] != '\n' { i += 1; }
+            record_var_type(cs, i);
             continue;
         }
         if starts_with(src[i..], "(*") {
@@ -324,6 +365,7 @@ let N_STRSET = 71;    // STRING: every string, infinite
 let N_LETDEF = 70;    // a = name id, b = expression
 let N_COLONGT = 72;   // a :> b (TLC singleton function)
 let N_ATAT = 73;      // a @@ b (TLC function merge)
+let N_LAMBDA = 74;    // LAMBDA x, y : a (kids = param name ids, a = body)
 
 let AT_NAME = -2;    // the name @ is bound to inside EXCEPT
 
@@ -334,6 +376,7 @@ let B_APPEND = 4;
 let B_HEAD = 5;
 let B_TAIL = 6;
 let B_SUBSEQ = 7;
+let B_SELECTSEQ = 8;
 
 struct Node { k: i64, a: i64 = 0, b: i64 = 0, c: i64 = 0, kid: i64 = 0, n: i64 = 0, line: i64 = 0,
               isk: i64 = 0, cache: i64 = -1, rm: i64 = -1, pm: i64 = -1 }
@@ -364,7 +407,7 @@ fn a_ref(n: i64) -> bool {
         || k == N_SETMAP || k == N_SETFILTER || k == N_EXISTS || k == N_FORALL || k == N_FUNC || k == N_FUNCSET
         || k == N_DOTF || k == N_INDEX || k == N_EXCEPT || k == N_UNCHANGED || k == N_ENABLED || k == N_BOXACT
         || k == N_CHOOSE || k == N_UNION || k == N_DOMAIN || k == N_SEQSET || k == N_LEADSTO || k == N_SUBSET || k == N_LET
-        || k == N_COLONGT || k == N_ATAT;
+        || k == N_COLONGT || k == N_ATAT || k == N_LAMBDA;
 }
 fn b_ref(k: i64) -> bool {
     (k >= N_IMPLIES && k <= N_CIRC) || k == N_EQUIV || k == N_MOD || k == N_INDEX || k == N_FUNCSET || k == N_IF || k == N_BINDER
@@ -376,7 +419,8 @@ fn b_ref(k: i64) -> bool {
 recursive fn clone(n: i64) -> i64 {
     let nd .= nodes[n];
     let mark = pstk.len;
-    for i in 0..nd.n { pstk.push(clone(kid(n, i))); }
+    let raw_kids = nd.k == N_LAMBDA || (nd.k == N_BINDER && nd.c == 1);
+    for i in 0..nd.n { pstk.push(if raw_kids { kid(n, i) } else { clone(kid(n, i)) }); }
     let a = if a_ref(n) { clone(nd.a) } else { nd.a };
     let b = if b_ref(nd.k) { clone(nd.b) } else { nd.b };
     let c = if nd.k == N_IF { clone(nd.c) } else { nd.c };
@@ -641,19 +685,37 @@ recursive fn parse_expr(minp: i64) -> i64 {
     return lhs;
 }
 
-// x ∈ S, y, z ∈ T : the binders go to pstk, one N_BINDER per name.
+// x ∈ S, y, z ∈ T, or <<a, b>> ∈ S : the binders go to pstk, one N_BINDER per name (or tuple binder with c=1).
 recursive fn parse_binders() {
     loop {
-        let mark = tmp.len;
-        loop {
-            tmp.push(ident());
-            if kind() != T_COMMA { break; }
+        if kind() == T_LA {
+            let ln = line();
             pos += 1;
+            let kmark = pstk.len;
+            loop {
+                pstk.push(ident());
+                if kind() != T_COMMA { break; }
+                pos += 1;
+            }
+            expect(T_RA, ">>");
+            expect(T_IN, "\\in");
+            let s = parse_expr(4);
+            let bn = node_kids(N_BINDER, -9, kmark, ln);
+            nodes[bn].b = s;
+            nodes[bn].c = 1;
+            pstk.push(bn);
+        } else {
+            let mark = tmp.len;
+            loop {
+                tmp.push(ident());
+                if kind() != T_COMMA { break; }
+                pos += 1;
+            }
+            expect(T_IN, "\\in");
+            let s = parse_expr(4);
+            for i in mark..tmp.len { pstk.push(node(N_BINDER, tmp[i], s, line())); }
+            tmp.resize(mark);
         }
-        expect(T_IN, "\\in");
-        let s = parse_expr(4);
-        for i in mark..tmp.len { pstk.push(node(N_BINDER, tmp[i], s, line())); }
-        tmp.resize(mark);
         if kind() != T_COMMA { break; }
         pos += 1;
     }
@@ -759,7 +821,16 @@ recursive fn parse_prefix() -> i64 {
             return node_kids(N_LET, parse_expr(0), mark, ln);
         }
         if is_kw("LAMBDA") {
-            fail(ln, str("unsupported: ", src[t.a..t.b]));
+            pos += 1;
+            let kmark = pstk.len;
+            loop {
+                pstk.push(ident());
+                if kind() != T_COMMA { break; }
+                pos += 1;
+            }
+            expect(T_COLON, ":");
+            let body = parse_expr(0);
+            return node_kids(N_LAMBDA, body, kmark, ln);
         }
     }
     return parse_postfix(parse_primary());
@@ -771,7 +842,21 @@ recursive fn parse_postfix(e0: i64) -> i64 {
         let k = kind();
         let ln = line();
         if k == T_PRIME { pos += 1; e = node(N_PRIME, e, 0, ln); continue; }
-        if k == T_LB { pos += 1; let x = parse_expr(0); expect(T_RB, "]"); e = node(N_INDEX, e, x, ln); continue; }
+        if k == T_LB {
+            pos += 1;
+            let first = parse_expr(0);
+            if kind() == T_COMMA {
+                let mark = pstk.len;
+                pstk.push(first);
+                while kind() == T_COMMA { pos += 1; pstk.push(parse_expr(0)); }
+                expect(T_RB, "]");
+                e = node(N_INDEX, e, node_kids(N_TUPLE, 0, mark, ln), ln);
+            } else {
+                expect(T_RB, "]");
+                e = node(N_INDEX, e, first, ln);
+            }
+            continue;
+        }
         if k == T_DOT {
             pos += 1;
             let t = toks[pos];
@@ -1162,9 +1247,10 @@ recursive fn resolve(n: i64) {
             let b = if s == "Cardinality" { B_CARD } else if s == "ToString" { B_TOSTRING }
                 else if s == "Len" { B_LEN } else if s == "Append" { B_APPEND }
                 else if s == "Head" { B_HEAD } else if s == "Tail" { B_TAIL }
-                else if s == "SubSeq" { B_SUBSEQ } else if s == "Seq" { 0 } else { -1 };
+                else if s == "SubSeq" { B_SUBSEQ } else if s == "SelectSeq" { B_SELECTSEQ }
+                else if s == "Seq" { 0 } else { -1 };
             if b >= 0 {
-                let want: i64 = if b == B_SUBSEQ { 3 } else if b == B_APPEND { 2 } else { 1 };
+                let want: i64 = if b == B_SUBSEQ { 3 } else if b == B_APPEND || b == B_SELECTSEQ { 2 } else { 1 };
                 if nodes[n].n != want { fail(nodes[n].line, str(s, " takes ", want, " argument(s)")); }
                 if b == 0 { nodes[n].k = N_SEQSET; nodes[n].a = kid(n, 0); return; }
                 nodes[n].k = N_BUILTIN;
@@ -1190,8 +1276,19 @@ recursive fn resolve(n: i64) {
         for i in 0..nodes[n].n {
             let b = kid(n, i);
             resolve(nodes[b].b);
-            scope.push(nodes[b].a);
+            if nodes[b].c == 1 {
+                for j in 0..nodes[b].n { scope.push(kid(b, j)); }
+            } else {
+                scope.push(nodes[b].a);
+            }
         }
+        resolve(nodes[n].a);
+        scope.resize(mark);
+        return;
+    }
+    if k == N_LAMBDA {
+        let mark = scope.len;
+        for j in 0..nodes[n].n { scope.push(kid(n, j)); }
         resolve(nodes[n].a);
         scope.resize(mark);
         return;
@@ -1279,12 +1376,17 @@ recursive fn konst_walk(n: i64, params_ok: bool) -> bool {
         for i in 0..nodes[n].n {
             let b = kid(n, i);
             if !konst_walk(nodes[b].b, params_ok) { ok = false; }
-            scope.push(nodes[b].a);
+            if nodes[b].c == 1 {
+                for j in 0..nodes[b].n { scope.push(kid(b, j)); }
+            } else {
+                scope.push(nodes[b].a);
+            }
         }
         if ok { ok = konst_walk(nodes[n].a, params_ok); }
         scope.resize(mark);
         return ok;
     }
+    if k == N_LAMBDA { return false; }
     if k == N_SETFILTER || k == N_CHOOSE {
         let b = nodes[n].a;
         if !konst_walk(nodes[b].b, params_ok) { return false; }

@@ -3,6 +3,7 @@
 // interpreter or a generated checker defines.
 
 import std;
+import os;
 import vals;
 import state;
 import live;
@@ -274,10 +275,16 @@ recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
     }
 }
 
-// ---- threads
-struct Job { first: i64, n: i64, rows: u32[] }   // rows: the n states, packed
+// ---- threads (persistent mput/mget sharded workers)
+struct ValDelta { vstart: i64, vals: u32[] }
+struct Job { first: i64, n: i64, has_delta: i64, rows: u32[] }   // rows: the n states, packed
 struct Batch { wid: i64, first: i64, gen: i64, vbase: i64, vfrom: i64, vio_kind: i64, vio_parent: i64, vio_ord: i64, vio_rule: i64,
                vals: u32[], succ: u32[], vstate: u32[] }
+
+var worker_ids: i64[>..] = [];
+var worker_vh_sent: i64[>..] = [];
+var worker_base: i64 = 0;
+var emit_test_path: u8[>..] = [];
 
 // New values since `from`, encoded: kind, payload length, payload words.
 fn encode_values(from: i64, out: u32[>..]&) {
@@ -301,14 +308,61 @@ fn encode_values(from: i64, out: u32[>..]&) {
 thread_fn worker(wid: i64) {
     let base = vh.len;   // the snapshot: ids below it are main's ids too
     var sent = base;
+    var m2w = dictionary<i64, i64> {};
+    fn local_id(x: i64) -> i64 {
+        if x < base { return x; }
+        let v = m2w.get(x);
+        assert(v);
+        return v;
+    }
+    var m2w_seeded = false;
     loop {
-        let job = qget<Job>();
+        let job = mget<Job>();
         if job.n < 0 { break; }
+        if job.has_delta != 0 {
+            let vd = mget<ValDelta>();
+            var i: i64 = 0;
+            var mid = vd.vstart;
+            while i < vd.vals.len {
+                let k = vd.vals[i] as i64;
+                let n = vd.vals[i + 1] as i64;
+                i += 2;
+                var loc: i64 = 0;
+                if k == V_BOOL || k == V_INT {
+                    let lo: i64 = vd.vals[i];
+                    let x = lo | ((vd.vals[i + 1] as i64) << 32);
+                    loc = intern(k, x, 0);
+                } else if k == V_STR || k == V_MVAL {
+                    let off = sbytes.len;
+                    for j in 0..n { sbytes.push(vd.vals[i + j] as! u8); }
+                    loc = intern(k, off, n);
+                } else {
+                    let mark = tmp.len;
+                    for j in 0..n { tmp.push(local_id(vd.vals[i + j])); }
+                    loc = if k == V_SET { mk_set(mark) } else { mk_fun(mark) };
+                }
+                i += n;
+                m2w.insert(mid, loc);
+                m2w_seeded = true;
+                mid += 1;
+            }
+        }
         wout.clear();
         wgen = 0;
         if vio_kind == 0 {
-            ubuf.clear();   // this worker's own copy, unpacked here so that the main thread does not
+            ubuf.clear();
             unpack_rows(job.rows, job.n, ubuf);
+            // Translate any post-spawn main value ids to this worker's local ids.
+            if m2w_seeded {
+                for r in 0..job.n {
+                    for s in 0..nv {
+                        if s < raw_slot.len && raw_slot[s] { continue; }
+                        let idx = r * nv + s;
+                        let v = ubuf[idx] as i64;
+                        if v >= base { ubuf[idx] = local_id(v) as! u32; }
+                    }
+                }
+            }
             expand_job(job.first, job.n, ubuf[0..job.n * nv]);
         }
         var vals: u32[>..] = [];
@@ -317,9 +371,9 @@ thread_fn worker(wid: i64) {
         sent = vh.len;
         var vs: u32[>..] = [];
         for x in vio_state { vs.push(x as! u32); }
-        qput(Batch { wid: wid, first: job.first, gen: wgen, vbase: base, vfrom: vfrom, vio_kind: vio_kind, vio_parent: vio_parent, vio_ord: vio_ord,
+        let _ = mput(-1, Batch { wid: wid, first: job.first, gen: wgen, vbase: base, vfrom: vfrom, vio_kind: vio_kind, vio_parent: vio_parent, vio_ord: vio_ord,
                      vio_rule: vio_rule, vals: copy(vals), succ: copy(wout), vstate: copy(vs) });
-        vio_kind = 0;   // reported; this worker carries on with later jobs
+        vio_kind = 0;   // reported; this worker carries on with later jobs across all BFS levels
     }
 }
 
@@ -441,8 +495,57 @@ fn trace_and_exit(last: i64, what: const u8[:], st: i64[:]) {
         print("State ", total, ":");
         print_vars(st);
     }
+    if emit_test_path.len > 0 {
+        var replay: u8[>..] = [];
+        format(replay, "// Auto-generated counterexample replay test from TLA+ violation:\n// ", what, "\nimport std;\nimport sim;\n\nfn main() {\n    var s = sim::Sim { .. };\n    sim::init(s);\n    sim::register_check(s, \"tla_counterexample\");\n");
+        var k = chain.len - 1;
+        var step_no: i64 = 1;
+        while k >= 0 {
+            var u: u32[>..] = [];
+            unpack_into(chain[k], 1, u);
+            var row: i64[>..] = [];
+            for v in 0..nv { row.push(u[v]); }
+            format(replay, "    // State ", step_no, "\n    print(\"replay state ", step_no, ":");
+            for v in 0..hook_nvars() {
+                outb.clear();
+                fmt(hook_var_value(v, row));
+                format(replay, " ", hook_var_name(v), "=");
+                for c in outb {
+                    if c == '"' || c == '\\' { replay.push('\\'); replay.push(c); } else { replay.push(c); }
+                }
+            }
+            replay.append("\");\n");
+            step_no += 1;
+            k -= 1;
+        }
+        if st.len > 0 {
+            format(replay, "    // Violating state ", step_no, "\n    print(\"replay violating state ", step_no, ":");
+            for v in 0..hook_nvars() {
+                outb.clear();
+                fmt(hook_var_value(v, st));
+                format(replay, " ", hook_var_name(v), "=");
+                for c in outb {
+                    if c == '"' || c == '\\' { replay.push('\\'); replay.push(c); } else { replay.push(c); }
+                }
+            }
+            replay.append("\");\n");
+        }
+        replay.append("    sim::check(s, \"tla_counterexample\", false);\n}\n");
+        let _ = write_file(emit_test_path, replay);
+        print("wrote counterexample replay test: ", emit_test_path);
+    }
+    stop_workers();
     print(generated, " states generated, ", nstates, " distinct states found.");
     exit(12);
+}
+
+fn stop_workers() {
+    for id in worker_ids {
+        let _ = mput(id, Job { first: 0, n: -1, has_delta: 0, rows: [] });
+    }
+    for id in worker_ids { thread_wait(id); }
+    worker_ids.clear();
+    worker_vh_sent.clear();
 }
 
 fn report_violation() {
@@ -452,13 +555,11 @@ fn report_violation() {
     trace_and_exit(best_parent, str(what, hook_rule_name(best_kind, best_rule), " is violated."), best_state);
 }
 
-// One BFS level, states [from, to): inline, or in jobs for `workers` threads.
+// One BFS level, states [from, to): inline, or dispatched over persistent mput/mget workers.
 fn run_level(from: i64, to: i64, max_workers: i64) {
     let n = to - from;
-    // a spawn copies the worker's globals (a few ms): small levels stay inline
-    let workers = if n < 4096 { 0 } else { min(max_workers, n / 2048) };
+    let workers = if worker_ids.len == 0 || n < max(16, max_workers * 4) { 0 } else { min(max_workers, worker_ids.len) };
     if workers == 0 {
-        // wseen is kept from level to level: a state it holds was checked when first generated
         let chunk: i64 = 4096;
         var s = from;
         while s < to {
@@ -476,38 +577,36 @@ fn run_level(from: i64, to: i64, max_workers: i64) {
         }
         return;
     }
-    // jobs small enough to balance, large enough that a batch is one big copy
-    let chunk = max(64, min(65536, n / (workers * 8) + 1));
+    let chunk = max(8, min(65536, n / (workers * 4) + 1));
     var jobs: i64 = 0;
     var s = from;
     while s < to {
         let c = min(chunk, to - s);
-        qput(Job { first: s, n: c, rows: sts[s * row_words..(s + c) * row_words] });
+        let w = jobs % workers;
+        let has_delta = if vh.len > worker_vh_sent[w] { 1 } else { 0 };
+        let _ = mput(worker_ids[w], Job { first: s, n: c, has_delta: has_delta, rows: sts[s * row_words..(s + c) * row_words] });
+        if has_delta != 0 {
+            var dvals: u32[>..] = [];
+            encode_values(worker_vh_sent[w], dvals);
+            let _ = mput(worker_ids[w], ValDelta { vstart: worker_vh_sent[w], vals: copy(dvals) });
+            worker_vh_sent[w] = vh.len;
+        }
         jobs += 1;
         s += c;
     }
-    for w in 0..workers { qput(Job { first: 0, n: -1, rows: [] }); }
-    var ids: i64[>..] = [];
-    wseen.clear();   // a spawn copies it
-    wseen_n = 0;
-    wseen_all = false;
-    for w in 0..workers { ids.push(thread_spawn(worker, w)); }
-    xlat.clear();
     staged.clear();
     stage_words.clear();
     for j in 0..jobs { staged.push(Staged { here: false, wid: 0, vbase: 0, off: 0, len: 0 }); }
-    var next_job: i64 = 0;   // jobs before it are drained
+    var next_job: i64 = 0;
     for j in 0..jobs {
-        let b = qget<Batch>();
+        let b = mget<Batch>();
         decode_values(b);
         generated += b.gen;
         if b.vio_kind != 0 {
             var st: i64[>..] = [];
-            for s in 0..b.vstate.len { st.push(slot_gid(b.wid, b.vbase, s, b.vstate[s])); }
+            for sv in 0..b.vstate.len { st.push(slot_gid(b.wid, b.vbase, sv, b.vstate[sv])); }
             offer_violation(b.vio_kind, b.vio_parent, b.vio_ord, b.vio_rule, st);
         }
-        // Drained in job order, as soon as every earlier job is in: the next level's
-        // states come out in the inline order (deterministic traces) while workers run.
         let jb = (b.first - from) / chunk;
         staged[jb] = Staged { here: true, wid: b.wid, vbase: b.vbase, off: stage_words.len, len: b.succ.len };
         stage_words.append(b.succ);
@@ -517,17 +616,15 @@ fn run_level(from: i64, to: i64, max_workers: i64) {
             next_job += 1;
         }
     }
-    for id in ids { thread_wait(id); }
 }
 
 // ---- the search
 var t_init: f64 = 0.0;   // when the initial states were done
 var t_end: f64 = 0.0;    // when the last level was done
 
-// Initial states, then breadth first one level at a time (a level is the unit of work for
-// the threads); prints TLC's summary lines. A violation exits from report_violation.
+// Initial states, then breadth first one level at a time (persistent mput/mget workers
+// live across all levels); prints TLC's summary lines.
 fn search(workers_asked: i64) {
-    // the edges are recorded with the fingerprints of the main thread: one thread when there is liveness
     let workers = if live_checks > 0 { 0 } else { workers_asked };
     pack_init();
     initmode = true;
@@ -541,6 +638,20 @@ fn search(workers_asked: i64) {
     t_init = clock();
     n_init = nstates;
     print("Finished computing initial states: ", nstates, " distinct state(s) generated.");
+    // Spawn persistent sharded workers ONCE for the whole BFS search.
+    worker_ids.clear();
+    worker_vh_sent.clear();
+    xlat.clear();
+    if workers > 0 {
+        wseen.clear();
+        wseen_n = 0;
+        wseen_all = false;
+        worker_base = vh.len;
+        for w in 0..workers {
+            worker_ids.push(thread_spawn(worker, w));
+            worker_vh_sent.push(worker_base);
+        }
+    }
     var depth: i64 = 0;
     var from: i64 = 0;
     while from < nstates {
@@ -554,6 +665,7 @@ fn search(workers_asked: i64) {
                   nstates - from, " states left on queue, depth ", depth, ", ", ((clock() - t_init) as! i64), " s");
         }
     }
+    stop_workers();
     if live_checks > 0 { live_check(); }
     t_end = clock();
     print("Model checking completed. No error has been found.");

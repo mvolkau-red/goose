@@ -1075,9 +1075,15 @@ struct Parser {
                 IsNext(T_SEMI);
             } else {
                 Expect(T_HASH, "directive");
-                if (!AtWord("run")) Error("expected #run after #check");
-                lex.Next();
-                rq = ParseRunToSemi(line);
+                if (lex.tok == T_TAGSTR) {
+                    rq = MakeTaggedRequest(line, lex.stag, lex.sval);
+                    lex.Next();
+                    IsNext(T_SEMI);
+                } else {
+                    if (!AtWord("run")) Error("expected #run after #check");
+                    lex.Next();
+                    rq = ParseRunToSemi(line);
+                }
             }
             for (auto &imp : imports) {
                 Append(rq.imports, "import ", imp.relative ? "." : "");

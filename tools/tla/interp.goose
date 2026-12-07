@@ -125,14 +125,60 @@ recursive fn each_binding(n: i64, i: i64, env: i64) -> bool {
         if k == N_EXISTS { return eval_bool(nodes[n].a, env); }
         if k == N_FORALL { return !eval_bool(nodes[n].a, env); }
         if k == N_SETMAP { tmp.push(eval(nodes[n].a, env)); return false; }
-        // N_FUNC: one binder; key, value pair
-        tmp.push(envs[env].val);
+        // N_FUNC: single binder (or tuple binder) -> scalar/tuple key; multiple binders -> tuple key
+        let nb = nodes[n].n;
+        var key: i64 = 0;
+        if nb == 1 {
+            let b0 = kid(n, 0);
+            if nodes[b0].c == 1 {
+                // Skip past the destructured component bindings to the whole tuple value
+                var e = env;
+                for _ in 0..nodes[b0].n { e = envs[e].up; }
+                key = envs[e].val;
+            } else {
+                key = envs[env].val;
+            }
+        } else {
+            // Collect nb binder values from envs in order 1..nb
+            let kmark = tmp.len;
+            var e = env;
+            var idx = nb - 1;
+            while idx >= 0 {
+                let bi = kid(n, idx);
+                if nodes[bi].c == 1 {
+                    for _ in 0..nodes[bi].n { e = envs[e].up; }
+                }
+                tmp.push(mk_int(idx + 1));
+                tmp.push(envs[e].val);
+                e = envs[e].up;
+                idx -= 1;
+            }
+            key = mk_fun(kmark);
+        }
+        tmp.push(key);
         tmp.push(eval(nodes[n].a, env));
         return false;
     }
     let b = kid(n, i);
     let s = eval(nodes[b].b, env);
     if vk(s) != V_SET { fail(nodes[b].line, "binder over a non-set"); }
+    if nodes[b].c == 1 {
+        let arity = nodes[b].n;
+        for j in 0..vlen(s) {
+            let tup = velem(s, j);
+            if vk(tup) != V_FUN { fail(nodes[b].line, "tuple binder over a non-tuple"); }
+            var e = bind(-9, tup, env);
+            for t in 0..arity {
+                let cv = fun_at(tup, mk_int(t + 1));
+                if cv < 0 { fail(nodes[b].line, "tuple binder arity mismatch"); }
+                e = bind(kid(b, t), cv, e);
+            }
+            let stop = each_binding(n, i + 1, e);
+            envs.resize(envs.len - (1 + arity));
+            if stop { return true; }
+        }
+        return false;
+    }
     for j in 0..vlen(s) {
         let e = bind(nodes[b].a, velem(s, j), env);
         let stop = each_binding(n, i + 1, e);
@@ -334,6 +380,39 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                     tmp.push(v);
                     idx += 1;
                     j += 1;
+                }
+                return mk_fun(mark);
+            }
+            if nd.a == B_SELECTSEQ {
+                if vk(x) != V_FUN { fail(ln, "SelectSeq of a non-sequence"); }
+                let pred = kid(n, 1);
+                let pk = nodes[pred].k;
+                let nlen = vlen(x) / 2;
+                let mark = tmp.len;
+                var idx: i64 = 1;
+                for j in 1..nlen + 1 {
+                    let elem = fun_at(x, mk_int(j));
+                    if elem < 0 { fail(ln, "SelectSeq: non-contiguous sequence"); }
+                    var keep = false;
+                    if pk == N_LAMBDA {
+                        if nodes[pred].n != 1 { fail(ln, "SelectSeq LAMBDA must take 1 parameter"); }
+                        let e = bind(kid(pred, 0), elem, env);
+                        keep = eval_bool(nodes[pred].a, e);
+                        envs.pop();
+                    } else if pk == N_DEF {
+                        let d .= defs[nodes[pred].a];
+                        if d.np != 1 { fail(ln, "SelectSeq test operator must take 1 argument"); }
+                        let e = bind(params[d.p0], elem, -1);
+                        keep = eval_bool(d.body, e);
+                        envs.pop();
+                    } else {
+                        fail(ln, "SelectSeq second argument must be LAMBDA or 1-arg operator");
+                    }
+                    if keep {
+                        tmp.push(mk_int(idx));
+                        tmp.push(elem);
+                        idx += 1;
+                    }
                 }
                 return mk_fun(mark);
             }
@@ -567,7 +646,6 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             return mk_set(mark);
         },
         N_FUNC => {
-            if nd.n != 1 { fail(ln, "function with several binders"); }
             let mark = tmp.len;
             each_binding(n, 0, env);
             return mk_fun(mark);
