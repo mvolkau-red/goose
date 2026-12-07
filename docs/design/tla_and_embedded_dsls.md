@@ -3,207 +3,205 @@
 Status: design & roadmap research (2026-12-07). Extends
 [research_tla_for_goose.md](research_tla_for_goose.md) and
 [research_meta_roc_roadmap.md](research_meta_roc_roadmap.md) with:
-1. A concrete gap inventory for full TLA+/TLC coverage in the Goose TLA+ engine;
+1. A ground-truth inventory of TLA+/TLC coverage and remaining gaps in the Goose TLA+ engine;
 2. How to internalize TLA+ for compiler, runtime, and user-program verification — and address
-   classic TLA+ deficiencies through Goose's speed and Z3 contracts;
-3. A **generalized, zero-reserved-keyword embedded DSL mechanism** combining **Jai/Lit-style
-   tagged multi-line string literals** (syntax-highlighted by tag) with **Roc-style two-stage
-   `from_interpolation` static dispatch** and Goose's `#run`/`#insert` — unifying native inline
-   TLA+, Roux-style compile-time-checked SQL queries, HTML, regex, and shaders on one primitive.
+   classic TLA+ deficiencies through Goose's speed, share-nothing atomicity, and Z3 contracts;
+3. A **generalized, zero-reserved-keyword embedded DSL mechanism** (`tag"""..."""` and
+   `#tag"""..."""`) combining **Jai/Lit-style tagged multi-line literals** (syntax-highlighted by
+   tag) with **Roc-style two-stage `from_interpolation` static dispatch** and Goose's `#run`/`#insert`
+   — unifying inline TLA+, Roux-style compile-time-checked SQL queries, HTML, regex, and shaders.
 
 ---
 
-## 1. TLA+ Engine Completeness: What Works vs. What Is Still Missing
+## 1. TLA+ Engine Completeness: Supported vs. Missing
 
-A Goose-hosted TLA+ checker (interpreter + `tla2goose` partial-evaluation compiler, validated
-against TLC across 88 configs and 99 seeded faults) already matches TLC's exact generated/distinct
-state counts, safety invariants, step properties `□[A]_v`, `INSTANCE ... WITH`, `CHOOSE`,
-`ENABLED`, sequences/records/sets/functions, parallel multi-worker BFS, and Tarjan/Streett
-liveness for `P ~> Q`, `◇P`, `□P ⇒ ◇□Q` under `WF_`/`SF_` and `◇□[¬A]_v`.
+The Goose-hosted TLA+ toolchain (interpreter `tlc` + partial-evaluating `tla2goose` Tier 1/2
+compiler, runnable standalone or via `#insert #run`) matches TLC's exact generated/distinct state
+counts across **88/88** real-world `.cfg` specs (including 22 `SYMMETRY` configs and 16+ temporal
+liveness configs) and **593/594** seeded mutants (the lone difference is a same-depth multi-violation
+tie). On a 12.1M-transition / 1.91M-state / 22-variable / 6-instanced-module refinement model:
+- **TLC:** 23m16s (1w) / 7m29s (12w), 3.5 GB heap
+- **Goose interpreter:** ~4.5–6 min (1w) / 83s (12w), 234–361 MB RSS
+- **Goose compiled Tier 2:** **5.60s (1w) / 2.68s (8w)**, 183–435 MB RSS (**~110–250x** faster than 1w TLC)
 
 **New unlock from Build Performance Phase B2:** lifting TinyCC's TLS restriction (`gs_tls_state()`)
-eliminates the previous blocker where `goose run` refused multi-threaded TLA+ checkers. Both
-multi-worker BFS and `goose build --fast` sharded compilation now run directly with sub-second
-iteration.
+removes the previous blocker where `goose run` refused multi-threaded TLA+ checkers, and
+`goose build --fast` cuts compiled per-spec rebuilds from 3–18 s to ~1 s.
 
-### Remaining gaps for full external `.tla`/`.cfg` compatibility
+### Remaining gaps for full external `.tla` + `.cfg` parity
 
-| Area | Status today | What is missing | Priority & effort |
+| Area | Already Supported | Still Missing | Priority |
 |---|---|---|---|
-| **Core TLA+ syntax & semantics** | Covers 88 real-world `.cfg` models | `LAMBDA` operators; parameterized `LET Op(x) == ...`; pass-by-name primed operator parameters (`v'` inside `Op(v)` where caller passes a variable); `RECURSIVE` higher-order ops | **High** (medium effort — desugar `LET`/pass-by-name at resolution time) |
-| **CFG & state-space controls** | `INIT`, `NEXT`, `SPECIFICATION`, `INVARIANT`, `PROPERTY`, `CONSTANTS`, `CHECK_DEADLOCK` | `SYMMETRY` (canonical permutation representative); `VIEW` (state projection); `CONSTRAINT` / `ACTION_CONSTRAINT`; `ALIAS` trace formatting; `POSTCONDITION` | **High** (`CONSTRAINT`/`ACTION_CONSTRAINT` trivial; `SYMMETRY` medium — canonicalize packed states) |
-| **Standard modules** | `Naturals`, `Integers`, `Sequences`, `FiniteSets`, `TLC` subset | `Bags`, `Reals` (where finite), `Randomization`, `SequencesExt`, `FiniteSetsExt`, `Graphs`, `TLCExt` (`Trace`, `TLCDefer`, `AssertError`) | **Medium** (pure TLA+ or small runtime hooks) |
-| **Temporal logic & liveness** | No-tableau fast path covers `P ~> Q`, `◇P`, `□P ⇒ ◇□Q` with `WF`/`SF` + Streett refinement | General LTL-to-Büchi tableau (`TBGraph`) for arbitrary nested temporal operators (`□◇P ∧ ◇□Q`, until/release, arbitrary boolean combinations); exact `ENABLED` under complex `INSTANCE ... WITH` expression substitutions | **Medium** (needed for full TLC parity; keep fast no-tableau path as default) |
-| **State packing & speed ceiling** | Hash-consed tier-1 value ids + `u64` constant-universe set masks (up to ~65x faster than TLC) | Full bit-packed fixed-width state structs inferred from `TypeOK` (closes the remaining 5–10x gap to hand-written C/Goose verifiers); optional disk-backed fingerprint spill above 100M states | **High** (huge leverage — opens interactive & CI-inline checking!) |
-| **Trace interoperability** | TLC-compatible stdout trace format | Machine-readable JSON/NDJSON trace input & output for trace validation (CCF/PObserve style) and `goose sim` replay | **High** (small effort, unlocks §2 immediately) |
+| **Core TLA+ syntax & semantics** | Unicode + ASCII ops, `EXCEPT` w/ nested paths & `@`, `CASE`, `CHOOSE`, `\E`/`\A` (incl. primed assignment under constant `\A`), set/func maps `[x \in S \|-> e]`, `[S -> T]`, `UNION`, `DOMAIN`, `SUBSET`, `UNCHANGED`, `ENABLED`, 0-arg & parameterized `LET`, `INSTANCE ... WITH`, bullet fences | `LAMBDA` & higher-order operator args; multi-binder functions `[x \in S, y \in T \|-> e]`; tuple destructuring `<<x, y>> \in S` in binders/maps; integer `\div` and `^`; unbounded `CHOOSE`; `LOCAL` defs; unnamed/parameterized `INSTANCE`; pass-by-name `'` / `UNCHANGED` on operator params; capture-avoiding `LET` hygiene; >63 state vars (`u64` masks); distinct `ModelValue` kind (currently collides with strings); exact `ENABLED` under substituted expressions; PlusCal translation | **High** |
+| **Standard modules** | `Naturals`, `Integers`, `FiniteSets` (`Cardinality`, `IsFiniteSet`), `Sequences` (`Len`, `Append`, `SubSeq`, `\o`, `Seq`), `TLC` (`ToString`, `Permutations`) | `Sequences`: `Head`, `Tail`, `SelectSeq`; `TLC`: `:>`, `@@`, `Print`, `PrintT`, `Assert`, `SortSeq`, `RandomElement`, `TLCGet`/`TLCSet`; whole modules: `Bags`, `Reals`, `Randomization`, `CommunityModules` (`FoldSet`, `Min`/`Max`) | **Medium** |
+| **`.cfg` directives** | `SPECIFICATION`, `INIT`, `NEXT`, `INVARIANT(S)`, `PROPERTY(IES)` (`[][A]_v`, refinement, temporal), `CONSTANT(S)` (`=`, model values, `<-`), `SYMMETRY` (`Permutations` & unions ≤200K), `CHECK_DEADLOCK` | `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `VIEW`, `ALIAS`, `POSTCONDITION`, `SYMMETRY` + `VIEW` interaction checks | **High** |
+| **Temporal logic & liveness** | `P ~> Q`, `◇Q`, `□P => ◇□Q` (under constant `\A`), `WF_v(A)`, `SF_v(A)` (Latvala-Heljanko SCC refinement, avoiding TLC's 2^k PEM blowup), `◇□[~A]_v`; iterative Tarjan SCC + shortest-prefix lasso | General LTL-to-Büchi tableau (`TBGraph`) for arbitrary nested temporal formulas beyond the 3 shapes; >32 fairness / >32 property instances; static `A => Next` check for `ENABLED` shortcut; multi-threaded liveness (currently 1 worker); mmap/disk spill above 100M edges | **Medium** |
+| **Engine scaling & trace I/O** | Level-sync parallel BFS, read-only `stab` pre-filter (~85% dup drop), `TypeOK`-inferred `SH_ARR`/`SH_MASK` (≤32), bit-packed states (`--idbits`), Lemire fastrange FP table | **Persistent sharded parallel BFS** over `mput`/`mget` (replaces per-level `thread_spawn` copying `stab` + value table 27x and serial `drain()` saturation); full bit-packed word state + bitmap seen set for small domains; dynamic `idbits` widening instead of `shape_escape` exit-4 rebuild; state-dependent `[S -> T]`/record sets in compiler; **JSON/NDJSON `--trace` validation mode** | **High** |
 
 ---
 
 ## 2. Internalizing TLA+ for Goose Compiler & Runtime Development
 
-### 2.1 Where TLA+ pays off inside Goose itself (and where it does not)
+### 2.1 High-ROI Targets Inside Goose (and Where Not to Use TLA+)
 
-Following [research_tla_for_goose.md](research_tla_for_goose.md):
-- **Do NOT model sequential passes** (typechecker, BCE lattice, optimizer): Z3 contracts,
-  `contracts_match_laws.py` differential law testing, and `own_mutants.py` are strictly sharper for
-  pure value transformations.
-- **DO model and trace-validate concurrent protocols & cross-process state machines:**
-  1. **Runtime protocols** (already proven on `docs/design/addressed_queues.tla` before C landed):
-     expand to the planned futex/spin-park `par for` pool, `GooseThreads.tla` executable spec for
-     `goose sim`, and any future async/io_uring/event-loop scheduler.
-  2. **Compiler & build concurrency protocols**: the LSP editor/compile cancellation protocol,
-     cross-process package fetch/update locking, and concurrent shard/comptime cache publication
-     protocols.
-  3. **The TLA+ checker's own parallel BFS termination protocol**: classic dogfooding — model
-     work-stealing + idle-worker termination + shard ownership in TLA+ and trace-validate it.
+Per [research_tla_for_goose.md](research_tla_for_goose.md), **do not model sequential compiler
+passes** (typechecker, BCE lattice, optimizer): Z3 contracts, `contracts_match_laws.py`, and
+`own_mutants.py` are sharper for pure value transformations.
 
-### 2.2 Speed unlocks new verification workflows (fixing classic TLA+ deficiencies)
+**DO model and trace-validate concurrent protocols & cross-process state machines:**
+1. **Worker-addressed mailboxes + wake fd** (`docs/design/addressed_queues.tla`, already proven
+   before C landed): `NoLostWakeup`, `NoLostMessage`, per-sender FIFO, dead-worker refusal, shutdown.
+2. **Planned futex / `WaitOnAddress` `par for` pool**: spin-then-park on one atomic word +
+   generation counter + first-abort-wins + nested/worker-issued `par for`.
+3. **Parallel BFS engine itself** (dogfooding): persistent `mput`/`mget` sharded workers,
+   partitioned FP ownership, distributed termination detection, parallel liveness edge shards.
+4. **LSP worker/compile threads & `build.goose` DAG pool**: stale-parse cancellation, concurrent
+   cache publication, monotonic DAG barrier completion.
 
-Classic TLA+ suffers from four practical pain points: (1) **slow JVM/TLC cycles** (minutes),
-(2) **untyped specs** (silent domain mismatches caught late at runtime), (3) **spec/code drift**
-(hand-maintained `.tla` files diverge from real code immediately), and (4) **finite-instance-only
-proofs** (TLC checks `N = 2..3`, never all `N`).
+### 2.2 Synergy with Z3, `propgen`, and `goose sim` (Solving Classic TLA+ Pain Points)
 
-Because Goose's compiled checker runs **50–400x faster than TLC** and shares the same compiler as
-**Z3 contracts** and **`goose sim`**, four new capabilities open up:
+Goose's **share-nothing `thread_fn` workers make all computation between two runtime calls
+(`mput`/`mget`/`qput`/`qget`/`thread_spawn`/`thread_wait`) atomic with respect to every other
+worker.** PlusCal labels, P handlers, and IronFleet's reduction proof establish this by hand; Goose
+gets it for free.
 
-1. **Interactive / compile-time checking (`#check` / `#run`)**: checking a 100k-state protocol model
-   drops from ~15 s in TLC to **25–80 ms** compiled in Goose — fast enough to run inside `goose
-   check` or on save in LSP, just like typechecking!
-2. **Typed TLA+ ("Goose-TLA")**: when embedded in Goose (§3), state variables can carry Goose types
-   (`enum`, `struct`, bounded `u8`/`u32`, `u32 in N`) directly. That eliminates untyped `TypeOK`
-   boilerplate, gives `tla2goose` exact bit-widths for automatic bit-packed states, and catches
-   typos at compile time.
-3. **Hybrid Explicit + Symbolic Verification (TLA+ + Z3 + Spacer)**:
-   - Use compiled BFS for **liveness, deadlock, and mutant suites** (milliseconds).
-   - Emit each action as a pure Goose function with `requires Inv(s)` / `ensures Inv(result)` so
-     **Goose's Z3 prover checks inductiveness** at compile time without enumerating `IndInit` states.
-   - Use Z3's bitvector/Spacer engine to **synthesize missing inductive conjuncts** automatically,
-     and prove **per-handler refinement** (`ensures next_state == SpecAction(old_state, msg)`),
-     leveraging Goose's share-nothing guarantee for free atomicity cuts between runtime calls.
-4. **Zero-drift Trace Validation & Model-Based Simulation (`goose sim`)**:
-   - **Program -> Spec**: `goose sim` runs the real Goose program under seeded schedules/faults,
-     emitting structured `trace_event` logs validated against the compiled TLA+ spec at thousands of
-     traces/second.
-   - **Spec -> Program**: the checker generates minimal counterexample/coverage traces and replays
-     them as deterministic schedules in `goose sim`.
+```text
+ ┌────────────────────────────────────────────────────────────┐
+ │ TLA+ Spec (external .tla/.cfg OR inline #tla"""...""")     │
+ │ • Multi-worker interleavings, deadlocks, WF/SF liveness    │
+ └───────────┬──────────────────────────┬─────────────────────┘
+             │                          │
+   (1) Per-action refinement    (2) Trace validation & MBT
+       + inductive invariants       + P-style liveness monitors
+             ▼                          ▼
+ ┌─────────────────────────┐  ┌───────────────────────────────┐
+ │ Z3 Contracts + propgen  │  │ goose sim (DST baton runtime) │
+ │ • requires/ensures per  │  │ • Replays counterexample      │
+ │   handler fn (all vals) │  │   traces as runnable tests    │
+ │ • Proves Inv inductive  │  │ • Validates runtime traces    │
+ │   without Nat cutoffs   │  │   against TLA+ Next (seconds) │
+ └─────────────────────────┘  └───────────────────────────────┘
+```
+
+Four classic TLA+ pain points addressed without breaking standard TLA+:
+1. **Slow JVM/TLC cycles -> interactive & cached checking**: compiled Goose runs 100k-state models
+   in 25–80 ms; caching `(spec, cfg, imported modules, constants)` under `GOOSE_HOME/comptime`
+   returns unchanged checks in **<15 ms**.
+2. **Untyped specs -> optional Quint/Apalache-style `\* @type:` comments**: ignored verbatim by
+   TLC, while giving `tla2goose` static slot/mask packing (no exit-4 `shape_escape` rebuilds) and
+   direct Z3 bitvector emission.
+3. **Finite-instance-only proofs -> hybrid BFS + Z3 inductiveness / Spacer**: emit each action as a
+   scalar-parameter `pure fn` with `requires Inv(s) ensures Inv(result) && StepProp(s, result)`
+   (proven at **0.29 s** on the outbox inductive prototype without enumerating 23K `IndInit` states
+   or artificial `0..2` `Nat` cuts), plus per-handler refinement (`ensures next == SpecAction(...)`).
+4. **Spec/code drift -> inline bindings + `--trace` validation + `--emit-test`**: inline `#tla`
+   binds directly to Goose enums/constants; `--trace` validates `goose sim` `trace_event` logs
+   against compiled `Next` (CCF/PObserve style); `--emit-test` turns any counterexample or lasso
+   into a self-contained runnable `goose sim` replay test; P-style liveness monitors check hot-state
+   timeouts in `goose sim` and fair SCCs in the checker.
 
 ---
 
-## 3. Generalized Embedded DSLs: Tagged Multi-Line Strings + Roc `from_interpolation`
+## 3. Generalized Embedded DSLs: Tagged Multi-Line Literals + Roc `from_interpolation`
 
-We want **both** worlds on **one shared engine**:
-- **External world**: read standard `.tla`/`.cfg` (and `.sql`, `.wgsl`, ...) files directly for full
-  interoperability with existing TLA+ tooling and TLC cross-checks.
-- **Native embedded world**: write TLA+ specs, compile-time-checked SQL queries (a la
-  [Roux](https://github.com/Eldhus/roux/blob/master/docs/queries.md)), HTML templates, or regexes
-  **directly inside `.goose` files** — with **editor syntax highlighting**, **typed bindings to
-  Goose variables**, **compile-time error reporting at the exact embedded line/column**, and **zero
-  new reserved keywords**.
+We want **one shared mechanism** that preserves 100% compatibility with external `.tla`/`.cfg`/`.sql`
+files while letting developers embed TLA+, Roux-style compile-time-checked SQL, safe HTML, regex,
+and shaders natively inside `.goose` files — with **editor syntax highlighting**, **exact inner
+line/col diagnostics**, and **zero new reserved keywords**.
 
-### 3.1 Syntax: Jai / Lit-style Tagged Multi-Line Literals (0 new keywords)
+### 3.1 Syntax: `tag"""..."""` and `#tag"""..."""` (0 New Reserved Keywords)
 
-Goose already has raw multi-line strings `""" ... """` (and standard strings `"..."`).
-Extending the lexer with **tagged string literals** — an identifier immediately followed (no
-whitespace) by `"""` or `"` — adds **zero reserved keywords**:
+Goose already has dedented raw multi-line strings `"""..."""` (`LexRawString` in `src/lexer.h`), and
+`ident` immediately adjacent to `"""` (no whitespace) is currently a syntax error everywhere.
+Respecting Goose's explicit-comptime rule (`research_meta_roc_roadmap.md` §3.3 — no implicit
+arbitrary code splicing without `#`), we split cleanly on the existing `#` sigil:
+
+- **Plain `"""..."""`**: unchanged raw string (100% backward compatible).
+- **Inside `tag"""..."""` / `#tag"""..."""`**:
+  - Reuses `LexRawString` margin-dedent rules (works single-line or multi-line).
+  - `${expr}` denotes an interpolation hole (`$${` escapes literal `${`). Using `${...}` instead of
+    `{...}` avoids colliding with TLA+ sets (`{x \in S : P}`), JSON, regex quantifiers, and GLSL.
+  - Zero holes (`regex"""^[a-z]+$"""`) is just 1 segment and 0 interpolated expressions.
+
+### 3.2 Two-Tier Semantics (Unified by Tag Name, Zero DSL Hardcoding in Compiler)
+
+| Form | Allowed Positions | Desugars To (in `src/parser.h`) | Compile-Time Authority | Best For |
+|---|---|---|---|---|
+| **`tag"""s0 ${e1} s1"""`** *(Value expression)* | Any expression | 0 holes: `tag::from_quote(s0)`<br>N holes: `tag::from_interpolation([s0, s1], Args { _0: e1, ... })` (synthetic anonymous struct walked via `const for` — handles 1..N heterogeneous typed holes with zero boxing and zero arity boilerplate!) | Pure static dispatch (Roc `from_interpolation` model). When `tag::from_quote` / `tag::check_segments` is marked `@const_check pure fn`, static segments validate at compile time with `comptime.fail` pinned to the exact inner line. **Never splices code or reads files.** | `html`, `regex`, `json`, `dust`, `fmt`, `uri` |
+| **`#tag"""s0 ${e1} s1"""`** *(Explicit comptime splice)* | Top-level decl, block stmt, or expr (same as `#insert #run`) | `#insert #run tag::expand(Template { file, line, segs: [s0, s1], holes: ["e1"] });` | Standard Stage 0 `#insert #run` (`--comptime-pure`, `--comptime-strict`, `#import_file`, content-addressed cache, `comptime-generated/`, `//#line`, `comptime.fail`). Can generate nominal row structs, Z3 contracts, or baked tables! | `#tla`, `#sql`, `#wgsl`, compiled `#html` |
+
+### 3.3 Concrete Worked Examples
 
 ```goose
-// Embedded TLA+ spec — tree-sitter injects the `tla` grammar inside tla"""..."""
-#check tla"""
-  VARIABLES state, inflight
-  Init == state = ${Idle} /\ inflight = 0
-  Send == inflight < ${MAX_INFLIGHT} /\ inflight' = inflight + 1 /\ UNCHANGED state
-  Inv  == inflight <= ${MAX_INFLIGHT}
-"""
+// 1. Inline TLA+ sharing the exact `tla2goose` engine & Goose constants/enums:
+#import tla;
+const MAX_INFLIGHT = 4;
+enum Msg { Ping, Pong }
 
-// Roux-style compile-time-checked SQL query — tree-sitter injects `sql`
-fn dish_by_id(r: Sqlite::Read, id: i64) -> Result<DishRow, DbErr> {
-    return sql"""
+#tla"""
+  MODULE MailboxProto
+  CONSTANTS MaxInflight = ${MAX_INFLIGHT}, Msg = ${Msg}
+  VARIABLES q, asleep
+  ...
+  NoLostWakeup == [](q # <<>> /\ asleep => <>~asleep)
+"""
+// Emits check_MailboxProto(), Z3 handler-refinement contracts, and trace_MailboxProto()
+// with //#line pointing directly into this .goose file.
+
+// 2. Roux-style compile-time-checked SQL (https://github.com/Eldhus/roux/blob/master/docs/queries.md):
+#import sql;
+#import_file "db/schema.sql" as schema;
+
+fn dish_by_id(db: SqliteRead&, id: i64) -> DishRow, bool {
+    #sql"""
       -- :one
       SELECT id, name, price_cents, note
       FROM dish
-      WHERE id = ${id}
-    """;
+      WHERE id = ${id: i64}
+    """
 }
+// Validates STRICT table columns, LEFT JOIN nullability, Read vs Write linear capability,
+// and :one / :many(N) / :exec cardinality at compile time; binds params by prepared-stmt ID.
 
-// Compile-time-checked HTML template (Roc's own canonical example!)
-fn greeting(name: const u8[:]) -> Html {
-    return html"""<p>Hello, ${name}!</p>""";
-}
+// 3. Roc-style value DSLs (no `#` needed — pure static dispatch + @const_check):
+let page: Html = html"""<p>Hello, ${user_name}!</p>""";  // rejects `<script` at compile time; escapes `user_name`
+let pat = regex"""^[a-z0-9_-]{3,16}$""";                 // fails compile at exact inner column on bad regex
 ```
 
-Why this syntax works cleanly with Goose's grammar and tooling:
-- **Unambiguous in the lexer**: an identifier immediately adjacent to `"` or `"""` (`ident"""..."""`
-  or `ident"..."`) never appears in valid Goose today (`ident` followed by `"` is always a syntax
-  error).
-- **Zero reserved keywords**: `tla`, `sql`, `html`, `re`, `wgsl` are ordinary identifiers resolved by
-  normal module/namespace lookup!
-- **First-class syntax highlighting in VS Code / Neovim / Helix**: tree-sitter's standard
-  `injections.scm` matches `(tagged_string tag: (identifier) @injection.language body: (string_content) @injection.content)` — giving instant, accurate syntax highlighting for TLA+, SQL, HTML, Regex, WGSL, and any user-defined DSL with **one 3-line injection rule**!
-- **Lit / Jai ergonomics**: multi-line raw indentation stripping (Goose's existing `"""` rule) keeps
-  embedded DSL blocks readable and clean inside indented functions.
+### 3.4 Native Editor Syntax Highlighting (Tree-sitter + VS Code)
 
-### 3.2 Semantics: Roc's Two-Stage `from_interpolation` + Goose `#run` / `#insert`
+Because the tag identifier immediately precedes `"""` in both `tag"""..."""` and `#tag"""..."""`:
+- **`tree-sitter/grammar.js`** (~10 lines): adds `tagged_string` (`optional('#')`, `field('tag', $.identifier)`, `token.immediate('"""')`, segments + `${expr}` interpolations).
+- **`tree-sitter/queries/injections.scm`** (6 lines — automatically highlights *any* language with a Tree-sitter grammar):
+  ```scheme
+  ((tagged_string
+    tag: (identifier) @injection.language
+    (tagged_string_segment) @injection.content)
+   (#set! injection.combined))
+  ```
+  `#set! injection.combined` stitches segments across `${...}` holes so the embedded `sql`,
+  `tlaplus` (aliased from `tla`), `html`, `regex`, or `glsl` parser sees one coherent document.
+- **`vscode/syntaxes/goose.tmLanguage.json`**: repository rules for `#?(tla|sql|html|regex|glsl)"""`
+  embedding their respective TextMate scopes with `${...}` recursively including `$self`.
 
-In [Roc's static dispatch](https://www.roc-lang.org/docs/main/langref/static-dispatch/), an
-interpolated literal `"Hello, ${name}!"` desugars into **two stages**:
-1. **Stage 1 (Compile-Time)**: receives the literal's static segments `segments: const u8[:][:]`
-   (`["Hello, ", "!"]`) — known 100% at compile time — validates/parses them, and returns either a
-   compile-time error (`Err(...)`) or a specialized runtime assembler.
-2. **Stage 2 (Runtime)**: receives only the interpolated expressions (`name`, `id`, ...) on the
-   stack with **zero string concatenation** and **full type safety**.
+### 3.5 Resolving SQLite-in-Comptime Cleanly (`src/comptime.h`)
 
-Goose already has `#run` / `#insert` (Stage 0) and monomorphized generics + `const for` (compile-time
-specialization). Combining Roc's two-stage protocol with Goose's comptime gives an even more powerful
-**three-level generalization** using ONE protocol:
-
-```goose
-// Any namespace or type `Tag` can handle `tag"""..."""` by defining ONE of two hooks:
-//
-// Level A — Value DSL (Roc `from_interpolation` style, zero codegen):
-//   fn Tag::from_interpolation(comptime segments: const u8[:][:], args...) -> T
-//   Compile-time validates `segments` via #run / @const_check; runtime receives typed `args`
-//   directly on the stack (no heap allocations, no injection possible).
-//
-// Level B — Codegen / Verifier DSL (Goose `#run` / `#insert` style):
-//   #macro fn Tag::from_literal(ctx: LiteralCtx) -> ComptimeResult
-//   Receives:
-//     - segments: const u8[:][:]  (with exact source file/line/col spans per segment!)
-//     - arg_types: TypeRow[:]     (from Stage 1 SoA reflection — e.g. `id: i64`!)
-//     - expected_type: TypeRow?   (optional target type, e.g. `DishRow`)
-//   Can:
-//     1. Emit compile-time errors pinned to the EXACT line/col inside the embedded literal
-//     2. Run a verifier at compile time (e.g. `tla2goose` model check or Z3 inductiveness!)
-//     3. Generate typed Goose declarations/expressions (`#insert`), e.g. a Roux-style row struct
-//        + prepared-statement ID call bound directly to `args`!
-```
-
-### 3.3 How One Mechanism Powers Four Domains (Synergy Proof)
-
-| Embedded DSL | Tag | Stage 1 (Compile-Time Check & Codegen) | Stage 2 (Runtime / Output) | External File Compatibility |
-|---|---|---|---|---|
-| **TLA+ specs & configs** | `tla"""..."""`, `tlacfg"""..."""` | Calls the **exact same `front`/`interp`/`tla2goose` engine** used for `.tla`/`.cfg`; splices Goose `const`s / enums via `${...}`; runs fast compiled BFS or Z3 inductiveness check during `#check`; reports violations with line/col inside the `.goose` file! | Zero runtime cost for `#check tla"""..."""`; or returns a compiled trace-validator / `goose sim` oracle struct for runtime conformance! | 100% shared engine with external `.tla` + `.cfg` files |
-| **Roux-style SQLite queries** | `sql"""..."""` | Loads `db/schema.sql` (`STRICT` tables) into in-memory SQLite at `#run` time, prepares the query with named bindings (`:p0`, `:p1`, ... replacing `${expr}`), checks every column type, nullability (`LEFT JOIN`), read-vs-write capability (`Sqlite::Read` vs `Sqlite::Write`), and row-count contract (`:one`, `:many(N)`, `:exec`)! | Zero runtime SQL parsing or string building; emits a static prepared-statement index + stack-bound typed parameters + generated row struct — SQL injection is **structurally impossible**! | Also supports external `.sql` files via `#import_file` + `#insert #run` |
-| **Safe HTML / templates** | `html"""..."""` | Rejects `<script>` or malformed tags in static segments at compile time | Streams static byte slices + auto-escaped interpolated values directly into `u8[>..<]` buffer | Works with external `.html` templates too |
-| **Regex / WGSL / Shaders** | `re"""..."""`, `wgsl"""..."""` | Compiles DFA / validates shader bindings against Goose vertex/uniform structs at compile time | Emits flat jump table / validated SPIR-V blob baked via `let X = #run` | Shares shader compiler (`src/shader.h`) |
-
-### 3.4 Checking the Design Against Goose's Coherence Gates
-
-1. **Multiplies existing primitives?** YES — reuses `"""` raw strings, `#run`/`#insert` comptime
-   caching (unchanged SQL/TLA literals hit the content-addressed comptime cache in ~0 ms!), Stage 1
-   SoA `TypeRow` reflection, `linear`/`sealed` capabilities (`Sqlite::Read` / `Sqlite::Write`),
-   `tla2goose`, and Z3 contracts.
-2. **Near-zero keyword cost?** YES — **0 new reserved keywords** (remains at 45).
-3. **Zero-use overhead?** YES — programs without tagged literals pay **0 ms** frontend time and emit
-   **byte-identical C**.
+Today `#run` programs cannot call native FFI packages (`src/comptime.h`), which gives a clear two-step
+path for Roux-style `#sql`:
+- **Step 1 (Pure Goose, 0 compiler C++ changes):** a ~900-line pure-Goose `STRICT`-table SQLite
+  DDL/DML typechecker in `stdlib/sql_check.goose` — 100% `--comptime-pure`, deterministic cache,
+  <10 ms in TinyCC, covering standard `SELECT`/`JOIN`/`INSERT`/`UPDATE`/`DELETE`/`RETURNING`.
+- **Step 2 (Optional exact SQLite oracle, if needed for complex CTEs/subqueries):** one narrow
+  read-only host builtin `gs_ct_sqlite_prepare(schema, query)` over an in-memory `:memory:` SQLite
+  instance (optional CMake flag, like Z3), keyed deterministically by `(schema_bytes, query_bytes)`.
 
 ---
 
-## 4. Integrated Roadmap (Aligned with Steps 6+ in `feature_coherence.md`)
+## 4. Phased Build Order (Aligned with `feature_coherence.md` & `research_meta_roc_roadmap.md`)
 
-| Phase | Deliverable | Depends on | Payoff |
+| Phase | Roadmap Slot | Deliverable | Done Gate |
 |---|---|---|---|
-| **T1 (Ready now)** | External TLA+ engine parity & speed: `CONSTRAINT`/`ACTION_CONSTRAINT`, `SYMMETRY`, `LAMBDA`/param-`LET`, JSON trace I/O, bit-packed `TypeOK` states; run multi-threaded checker directly via `goose run` (unlocked by Phase B2!) & `goose build --fast` | Build Perf B2 (done!) | Closes TLC feature gaps; enables trace validation of `addressed_queues` & `par for` |
-| **T2 (With Step 6+)** | Tagged string literals (`tag"""..."""` / `tag"..."`) in `src/lexer.h` + `src/parser.h` + tree-sitter `injections.scm`, desugaring to Level-A Roc-style `Tag::from_interpolation(segments, args...)` | None (small self-contained lexer/parser/typecheck slice!) | Immediate syntax highlighting for `tla`/`sql`/`html`/`re` + zero-allocation typed interpolation |
-| **T3 (With Stage 1 SoA Reflection)** | Level-B compile-time `#run` literal hooks receiving `LiteralCtx` (source spans + `arg_types` + `expected_type`) + source-mapped diagnostic spans | Stage 1 SoA `TypeRow` tables (`research_meta_roc_roadmap.md`) | Unlocks Roux-style compile-time-checked `sql"""..."""` (SQLite `STRICT` + `Read`/`Write` linear caps) & inline `#check tla"""..."""` |
-| **T4 (With `goose sim` & Z3)** | Compiler/runtime TLA+ internalization: `GooseThreads.tla` reference, trace validation in `goose sim`, per-handler Z3 refinement (`ensures next == SpecAction(...)`), and Spacer inductive strengthening | T1 + T3 + `--audit-policy` | Zero-drift spec/code conformance & IronFleet-style verification at contract cost |
+| **T1: Tagged Templates + Highlighting** | **M2** (with `@note`, `@const_check`, step budget) | `tag"""..."""` (value dispatch + `@const_check`) & `#tag"""..."""` (`#insert #run`) in `src/lexer.h` + `src/parser.h`; `tree-sitter/` + `injections.scm` + TextMate; `html`/`regex` stdlib tags | 0 new reserved keywords; 0 ms & byte-identical C when unused; `tla`/`sql`/`html`/`regex` highlight natively in VS Code & Helix |
+| **T2: Internalize TLA+ + Trace Mode** | **M2 -> M3** | Vendor TLA+ engine under `stdlib/tla` (or `tools/tla`); `--trace` validation mode; `ModelValue` distinct kind + missing `Sequences`/`TLC` basics (`Head`, `Tail`, `:>`, `@@`, `CONSTRAINT`, `VIEW`); leverage Phase B2 TinyCC TLS lift + `--fast` for sub-second `goose run` / `#run` checks | Sub-second in-process `#tla"""..."""` check on small/medium models; `addressed_queues` & `par for` traces validated against `GooseThreads.tla` (3+ C mutants caught) |
+| **T3: Persistent Sharded BFS + Z3 Inductive Mode** | **M3 -> M4** | Persistent `mput`/`mget` sharded parallel BFS (eliminates 27x level copies & serial `drain()`); `tla2goose --contracts` scalar-slot Z3 inductive mode + optional `\* @type:` comments + `--emit-test` `goose sim` replay | ≥2x 8-worker scaling with flat per-level RSS; inductive proofs pass at `-O0 --contracts-report` without artificial `Nat` cutoffs |
+| **T4: `#check #run` + `#sql`** | **M4** (with Stage 1 SoA reflection & `#check #run`) | Bind `#tla"""..."""` into `#check #run` (spec + handler Z3 refinement with LSP diagnostics); ship `#sql"""..."""` over `#import_file "schema.sql"` (pure-Goose checker first; optional SQLite oracle) | Handler drift or bad SQL column fails `goose check` at exact inner line; cache hit <15 ms; zero runtime SQL parsing |
