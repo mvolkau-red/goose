@@ -51,6 +51,12 @@ struct Workspace {
     string exe;
     vector<string> stdlibdirs;
     map<string, Document> open;     // By PathKey.
+    struct DiskCacheEntry {
+        filesystem::file_time_type mtime;
+        uintmax_t size = 0;
+        string text;
+    };
+    unordered_map<string, DiskCacheEntry> diskcache;
     vector<unique_ptr<Root>> roots;
     // The commands the client runs itself, which code lenses may name: the
     // protocol has no way to ask, so its initialization options list them
@@ -282,10 +288,37 @@ struct Workspace {
         while (auto next = FirstDue()) Analyze(*next, false);
     }
 
-    // The text of a file as the editor has it, else null for the disk's.
+    // The text of a file as the editor has it, else cached from disk when
+    // unchanged (mtime + size match), else null to let ParseProgram report
+    // missing files as usual.
     const string *TextOf(const string &path) {
-        auto it = open.find(PathKey(path));
-        return it == open.end() ? nullptr : &it->second.text;
+        auto key = PathKey(path);
+        if (auto it = open.find(key); it != open.end()) return &it->second.text;
+        std::error_code ec;
+        auto mt = filesystem::last_write_time(path, ec);
+        if (ec) {
+            diskcache.erase(key);
+            return nullptr;
+        }
+        auto sz = filesystem::file_size(path, ec);
+        if (ec) {
+            diskcache.erase(key);
+            return nullptr;
+        }
+        auto cit = diskcache.find(key);
+        if (cit != diskcache.end() && cit->second.mtime == mt && cit->second.size == sz)
+            return &cit->second.text;
+        string buf;
+        if (!LoadSource(path, buf)) {
+            diskcache.erase(key);
+            return nullptr;
+        }
+        if (diskcache.size() >= 512) diskcache.clear();
+        auto &e = diskcache[key];
+        e.mtime = mt;
+        e.size = sz;
+        e.text = std::move(buf);
+        return &e.text;
     }
 
     // One analysis of a root: the whole program as `check` sees it, from

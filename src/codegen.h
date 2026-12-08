@@ -1666,6 +1666,16 @@ struct CodeGen {
         d.fresh = !noelide;
         return d;
     }
+    // Read-only scalar `let` free variables travel by value instead of T *,
+    // avoiding address-taken stack spills in callers and pointer reloads in
+    // nested functions and `par for` thunks.
+    static bool FvByValue(const VarDef *fv) {
+        if (!fv || fv->isvar || fv->reusable || fv->refwrite || fv->isglobal || !fv->type)
+            return false;
+        auto k = fv->type->kind;
+        if (k == TY_INT) return fv->type->intstorage != IS_VARINT;
+        return k == TY_FLT || k == TY_BOOL;
+    }
     void EmitFvArg(const VarDef *fv, vector<string> &args);
     static string JoinArgs(const vector<string> &args);
     void EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, vector<string> &args,

@@ -722,16 +722,59 @@ GS_API int64_t gs_mail_fd(void) {
    (from a worker thread program), or inside a chunk, runs on its own thread
    only. */
 
+#ifdef __linux__
+#include <linux/futex.h>
+#include <limits.h>
+#endif
+
+#if !defined(__TINYC__) && (defined(__GNUC__) || defined(__clang__))
+#define GS_PAR_ATOMIC 1
+static inline int64_t gs_at_load64(const volatile int64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void gs_at_store64(volatile int64_t *p, int64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
+static inline int32_t gs_at_load32s(const volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
+static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline void gs_cpu_pause(void) {
+    #if defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("pause" ::: "memory");
+    #elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+    #endif
+}
+#elif defined(_MSC_VER) && !defined(__TINYC__)
+#define GS_PAR_ATOMIC 1
+static inline int64_t gs_at_load64(const volatile int64_t *p) { return InterlockedOr64((volatile LONG64 *)p, 0); }
+static inline void gs_at_store64(volatile int64_t *p, int64_t v) { InterlockedExchange64((volatile LONG64 *)p, v); }
+static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return InterlockedExchangeAdd64((volatile LONG64 *)p, d); }
+static inline int32_t gs_at_load32s(const volatile int32_t *p) { return (int32_t)InterlockedOr((volatile LONG *)p, 0); }
+static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return (int32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d); }
+static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return (uint32_t)InterlockedOr((volatile LONG *)p, 0); }
+static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static inline void gs_cpu_pause(void) { YieldProcessor(); }
+#else
+#define GS_PAR_ATOMIC 0
+static inline void gs_cpu_pause(void) {}
+#endif
+
+#define GS_PAR_SPIN 256
+
 static struct {
     gs_mutex mu;
     gs_cond wake, done;
     int64_t n;                 /* pool threads; -1 until the first loop */
-    uint64_t gen;              /* counts the loops, for the threads to see a new one */
+    volatile uint32_t gen;     /* monotonic loop generation (futex word on Linux) */
+    volatile uint32_t waiters; /* parked worker count, to skip wake syscall when spinning */
     int busy;
-    int64_t next, active;
+    char pad0[64];             /* Separate hot atomic work counters from lock/cond line. */
+    volatile int64_t next;
+    volatile int32_t active;
     uint8_t *msg;              /* The first abort of the loop's chunks: text, length. */
     int64_t msglen;
-    char pad[64];              /* Keep read-only job fields off the contended lock/counter line. */
+    char pad1[64];             /* Keep read-only job fields off the contended counter line. */
     void (*fn)(void *, int64_t, int64_t);
     void (*fn_c)(void *, int64_t, int64_t, int64_t);
     void *env;
@@ -763,7 +806,11 @@ static void gs_par_chunk(int64_t cid, int64_t a, int64_t b) {
         } else {
             free(c.msg);
         }
-        gs_par.next = gs_par.chunks;   /* No thread takes another chunk. */
+        #if GS_PAR_ATOMIC
+            gs_at_store64(&gs_par.next, gs_par.chunks);
+        #else
+            gs_par.next = gs_par.chunks;   /* No thread takes another chunk. */
+        #endif
         gs_mutex_unlock(&gs_par.mu);
         return;
     }
@@ -773,15 +820,20 @@ static void gs_par_chunk(int64_t cid, int64_t a, int64_t b) {
     gs_contain = outer;
 }
 
-/* Takes chunks of the loop in progress until none is left. */
+/* Takes chunks of the loop in progress until none is left (lock-free atomic fetch). */
 static void gs_par_work(void) {
     gs_par_in = 1;
+    int64_t chunks = gs_par.chunks;
     for (;;) {
-        gs_mutex_lock(&gs_par.mu);
-        int64_t c = gs_par.next < gs_par.chunks ? gs_par.next++ : gs_par.chunks;
-        gs_mutex_unlock(&gs_par.mu);
-        if (c >= gs_par.chunks) break;
-        int64_t a = gs_par_edge(c, gs_par.chunks), b = gs_par_edge(c + 1, gs_par.chunks);
+        #if GS_PAR_ATOMIC
+            int64_t c = gs_at_fadd64(&gs_par.next, 1);
+        #else
+            gs_mutex_lock(&gs_par.mu);
+            int64_t c = gs_par.next < chunks ? gs_par.next++ : chunks;
+            gs_mutex_unlock(&gs_par.mu);
+        #endif
+        if (c >= chunks) break;
+        int64_t a = gs_par_edge(c, chunks), b = gs_par_edge(c + 1, chunks);
         if (a < b) gs_par_chunk(c, a, b);
     }
     gs_par_in = 0;
@@ -795,16 +847,47 @@ static void *gs_par_thread(void *p)
 {
     (void)p;
     gs_native_stack_init();
-    uint64_t seen = 0;
+    uint32_t seen = 0;
     for (;;) {
-        gs_mutex_lock(&gs_par.mu);
-        while (gs_par.gen == seen) gs_cond_wait(&gs_par.wake, &gs_par.mu);
-        seen = gs_par.gen;
-        gs_mutex_unlock(&gs_par.mu);
-        gs_par_work();
-        gs_mutex_lock(&gs_par.mu);
-        if (--gs_par.active == 0) gs_cond_signal(&gs_par.done);
-        gs_mutex_unlock(&gs_par.mu);
+        #if GS_PAR_ATOMIC
+            uint32_t g = gs_at_load32(&gs_par.gen);
+            for (int sp = 0; g == seen && sp < GS_PAR_SPIN; sp++) {
+                gs_cpu_pause();
+                g = gs_at_load32(&gs_par.gen);
+            }
+            if (g == seen) {
+                #ifdef __linux__
+                    while ((g = gs_at_load32(&gs_par.gen)) == seen)
+                        syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+                #else
+                    gs_mutex_lock(&gs_par.mu);
+                    gs_par.waiters++;
+                    while ((g = gs_at_load32(&gs_par.gen)) == seen) gs_cond_wait(&gs_par.wake, &gs_par.mu);
+                    gs_par.waiters--;
+                    gs_mutex_unlock(&gs_par.mu);
+                #endif
+            }
+            seen = g;
+            gs_par_work();
+            if (gs_at_fadd32s(&gs_par.active, -1) == 1) {
+                #ifdef __linux__
+                    syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+                #else
+                    gs_mutex_lock(&gs_par.mu);
+                    gs_cond_signal(&gs_par.done);
+                    gs_mutex_unlock(&gs_par.mu);
+                #endif
+            }
+        #else
+            gs_mutex_lock(&gs_par.mu);
+            while (gs_par.gen == seen) gs_cond_wait(&gs_par.wake, &gs_par.mu);
+            seen = gs_par.gen;
+            gs_mutex_unlock(&gs_par.mu);
+            gs_par_work();
+            gs_mutex_lock(&gs_par.mu);
+            if (--gs_par.active == 0) gs_cond_signal(&gs_par.done);
+            gs_mutex_unlock(&gs_par.mu);
+        #endif
     }
     return 0;
 }
@@ -869,20 +952,57 @@ static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
     gs_par.grain = grain;
     int64_t nchunks = gs_par.n + 1;
     gs_par.chunks = nchunks;
-    gs_par.next = 0;
-    gs_par.active = gs_par.n;
-    gs_par.msg = NULL;
-    gs_par.gen++;
-    gs_cond_broadcast(&gs_par.wake);
-    gs_mutex_unlock(&gs_par.mu);
-    gs_par_work();
-    gs_mutex_lock(&gs_par.mu);
-    while (gs_par.active) gs_cond_wait(&gs_par.done, &gs_par.mu);
-    gs_par.busy = 0;
-    uint8_t *msg = gs_par.msg;
-    int64_t len = gs_par.msglen;
-    gs_par.msg = NULL;
-    gs_mutex_unlock(&gs_par.mu);
+    #if GS_PAR_ATOMIC
+        gs_at_store64(&gs_par.next, 0);
+        gs_at_store32s(&gs_par.active, (int32_t)gs_par.n);
+        gs_par.msg = NULL;
+        uint32_t next_gen = gs_par.gen + 1;
+        gs_at_store32(&gs_par.gen, next_gen);
+        #ifdef __linux__
+            gs_mutex_unlock(&gs_par.mu);
+            syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        #else
+            if (gs_par.waiters > 0) gs_cond_broadcast(&gs_par.wake);
+            gs_mutex_unlock(&gs_par.mu);
+        #endif
+        gs_par_work();
+        int32_t rem = gs_at_load32s(&gs_par.active);
+        for (int sp = 0; rem > 0 && sp < GS_PAR_SPIN; sp++) {
+            gs_cpu_pause();
+            rem = gs_at_load32s(&gs_par.active);
+        }
+        if (rem > 0) {
+            #ifdef __linux__
+                while ((rem = gs_at_load32s(&gs_par.active)) > 0)
+                    syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAIT_PRIVATE, rem, NULL, NULL, 0);
+            #else
+                gs_mutex_lock(&gs_par.mu);
+                while (gs_at_load32s(&gs_par.active) > 0) gs_cond_wait(&gs_par.done, &gs_par.mu);
+                gs_mutex_unlock(&gs_par.mu);
+            #endif
+        }
+        gs_mutex_lock(&gs_par.mu);
+        gs_par.busy = 0;
+        uint8_t *msg = gs_par.msg;
+        int64_t len = gs_par.msglen;
+        gs_par.msg = NULL;
+        gs_mutex_unlock(&gs_par.mu);
+    #else
+        gs_par.next = 0;
+        gs_par.active = gs_par.n;
+        gs_par.msg = NULL;
+        gs_par.gen++;
+        gs_cond_broadcast(&gs_par.wake);
+        gs_mutex_unlock(&gs_par.mu);
+        gs_par_work();
+        gs_mutex_lock(&gs_par.mu);
+        while (gs_par.active) gs_cond_wait(&gs_par.done, &gs_par.mu);
+        gs_par.busy = 0;
+        uint8_t *msg = gs_par.msg;
+        int64_t len = gs_par.msglen;
+        gs_par.msg = NULL;
+        gs_mutex_unlock(&gs_par.mu);
+    #endif
     /* The message the chunk kept ends in "(file:line)", as a contained abort leaves it. Raised
        without a place, gs_fail prints it with the newline it adds, and keeps it as it is for a
        contained worker. */

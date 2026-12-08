@@ -1478,7 +1478,8 @@ fn load(path: const u8[:]) -> i64 {
     file_names.append(path);
     file_ends.push(file_names.len);
     let t0 = toks.len;
-    lex(from);
+    let lex_from = if src.len >= from + 3 && src[from] == 239 && src[from + 1] == 187 && src[from + 2] == 191 { from + 3 } else { from };
+    lex(lex_from);
     return t0;
 }
 

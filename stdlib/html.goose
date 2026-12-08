@@ -2,6 +2,7 @@
 // Static template segments are validated at compile time via `@const_check`;
 // interpolated values are HTML-escaped unless already wrapped in `html::Html`.
 namespace html;
+import swar;
 
 struct Html {
     raw: u8[>..],
@@ -32,15 +33,26 @@ pure fn check_segments(parts: (const u8[:])[:]) -> const u8[:] {
     return "";
 }
 
+// SIMD-accelerated HTML escaping: scans 16 bytes at a time via `swar::html_escape_scan`
+// and bulk-copies clean spans directly into `out`.
 fn escape(out: u8[>..]&, s: const u8[:]) {
-    for b in s {
-        match b {
-            38 => out.append("&amp;"),
-            60 => out.append("&lt;"),
-            62 => out.append("&gt;"),
-            34 => out.append("&quot;"),
-            39 => out.append("&#39;"),
-            _  => out.push(b),
+    var pos: i64 = 0;
+    while pos < s.len {
+        let clean = swar::html_escape_scan(s[pos..]);
+        if clean > 0 {
+            out.append(s[pos..pos + clean]);
+            pos += clean;
+        }
+        if pos < s.len {
+            match s[pos] {
+                38 => out.append("&amp;"),
+                60 => out.append("&lt;"),
+                62 => out.append("&gt;"),
+                34 => out.append("&quot;"),
+                39 => out.append("&#39;"),
+                _  => out.push(s[pos]),
+            }
+            pos += 1;
         }
     }
 }
@@ -69,6 +81,14 @@ fn append_hole(out: u8[>..]&, v: const u8[:]) {
 fn append_hole(out: u8[>..]&, v: const u8[>..]&) {
     escape(out, v);
 }
+
+// Numeric and bool values contain no HTML metacharacters: format directly into `out`.
+fn append_hole(out: u8[>..]&, v: i64) { format(out, v); }
+fn append_hole(out: u8[>..]&, v: u64) { format(out, v); }
+fn append_hole(out: u8[>..]&, v: i32) { format(out, v); }
+fn append_hole(out: u8[>..]&, v: u32) { format(out, v); }
+fn append_hole(out: u8[>..]&, v: f64) { format(out, v); }
+fn append_hole(out: u8[>..]&, v: bool) { format(out, v); }
 
 fn append_hole<T>(out: u8[>..]&, v: const T&) {
     var tmp: u8[>..] = [];

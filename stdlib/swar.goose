@@ -105,3 +105,7 @@ fn compress_msb8(m: u64) -> u64 {
 
 // Index 0..7 of the lowest set lane in a non-zero 8-byte BooleanSWAR mask.
 fn first_lane8(m: u64) -> i64 { ctz(m) >> 3 }
+
+// Host SIMD scanners (SSE2 on x86-64, exposed to both AOT and TinyCC JIT).
+pure extern fn html_escape_scan(s: const u8[:]) -> i64 = "gs_html_escape_scan";
+pure extern fn http_find_crlf(s: const u8[:]) -> i64 = "gs_http_find_crlf";

@@ -178,9 +178,10 @@ fn is_static(n: i64, env: i64) -> bool {
     if m & DYN != 0 { return false; }
     var e = env;
     while m != 0 {
+        if e < 0 { return false; }
         if m & 1 != 0 && cenv[e].k != K_CONST { return false; }
         m = m >> 1;
-        if m != 0 { assert(e >= 0); e = cenv[e].up; }
+        if m != 0 { e = cenv[e].up; }
     }
     return true;
 }
@@ -1452,6 +1453,45 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         g.append("}\n");
         return K_ID, t;
     }
+    if nd.a == B_HEAD {
+        let t = begin_id();
+        g.append("rt_seq_head(");
+        wref(xk, xx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "Head of an empty or non-sequence");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if nd.a == B_TAIL {
+        let t = begin_id();
+        g.append("rt_seq_tail(");
+        wref(xk, xx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "Tail of an empty or non-sequence");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if nd.a == B_SUBSEQ {
+        let lk, lx = gx(kid(n, 1), env);
+        let hk, hx = gx(kid(n, 2), env);
+        let t = begin_id();
+        g.append("rt_seq_subseq(");
+        wref(xk, xx);
+        g.append(", ");
+        wint(lk, lx);
+        g.append(", ");
+        wint(hk, hx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "SubSeq of a non-sequence or out of range");
+        g.append("}\n");
+        return K_ID, t;
+    }
     // B_APPEND
     let yk, yx = gx(kid(n, 1), env);
     let t = begin_id();
@@ -2344,7 +2384,8 @@ recursive fn top_leaves(n: i64) {
 
 var raw_slot_mark: bool[>..<] = [];
 var slot_w: i64[>..<] = [];   // bits a slot needs
-var idbits: i64 = 12;         // bits of a value id in a state (a larger one stops the program with 4: tier 1 has 32)
+var idbits: i64 = 12;         // initial bits of a value id in a state (widened dynamically in-place if exceeded)
+var skip_inv_mask: i64 = 0;   // bitmask of invariants already proved inductive (e.g. via Z3 --contracts), skipped in BFS
 recursive fn mark_raw(sh: i64, base: i64) {
     let s = shapes[sh];
     if s.kind == SH_MASK { raw_slot_mark[base] = true; slot_w[base] = vlen(s.dom); }
@@ -2359,6 +2400,13 @@ fn main() {
         if av.len > a0 && av[a0] == "--contracts" {
             contracts_mode = true;
             a0 += 1;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--skip-inv" {
+            let m, ok = parse_int(av[a0 + 1]);
+            if !ok || m < 0 { print("--skip-inv takes a non-negative bitmask"); exit(2); }
+            skip_inv_mask = m;
+            a0 += 2;
             continue;
         }
         if av.len > a0 + 1 && av[a0] == "--idbits" {
@@ -2664,7 +2712,10 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         g_cur = 0;
     }
     prog.append("\nfn hook_inv() -> i64 {\n");
-    for i in 0..invariants.len { format(prog, "if !gen_inv", i, "() { return ", i, "; }\n"); }
+    for i in 0..invariants.len {
+        if i < 63 && ((skip_inv_mask >> i) & 1) != 0 { continue; }
+        format(prog, "if !gen_inv", i, "() { return ", i, "; }\n");
+    }
     prog.append("return -1;\n}\n");
 
     // properties [A]_v: holds when v is unchanged or A holds. A known-true Next on the left

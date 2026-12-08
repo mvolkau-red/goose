@@ -1015,6 +1015,57 @@ GS_API uint8_t gs_os_resource_dir(gs_rref out) {
 #endif
 }
 
+/* Host-compiled SIMD kernels exported to TinyCC JIT + HTTP/HTML fast scanners. */
+GS_API uint32_t gs_jit_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+    return gs_match_byte16(s, i, b);
+}
+
+GS_API uint32_t gs_jit_match_high_bit16(sl_u8 s, int64_t i) {
+    return gs_match_high_bit16(s, i);
+}
+
+/* Returns the index of the first HTML-escapable byte (<, >, &, ", ') in `s`,
+   or `s.len` if the entire slice needs no escaping (16-byte SIMD fast path). */
+GS_API int64_t gs_html_escape_scan(sl_u8 s) {
+    const uint8_t *p = s.data;
+    int64_t n = s.len, i = 0;
+#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
+    __m128i vlt = _mm_set1_epi8('<');
+    __m128i vgt = _mm_set1_epi8('>');
+    __m128i vam = _mm_set1_epi8('&');
+    __m128i vdq = _mm_set1_epi8('"');
+    __m128i vsq = _mm_set1_epi8('\'');
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        __m128i m = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v, vlt), _mm_cmpeq_epi8(v, vgt)),
+            _mm_or_si128(_mm_cmpeq_epi8(v, vam),
+                         _mm_or_si128(_mm_cmpeq_epi8(v, vdq), _mm_cmpeq_epi8(v, vsq))));
+        uint32_t bits = (uint32_t)_mm_movemask_epi8(m);
+        if (bits) return i + gs_ctz((uint64_t)bits);
+    }
+#endif
+    for (; i < n; i++) {
+        uint8_t c = p[i];
+        if (c == '<' || c == '>' || c == '&' || c == '"' || c == '\'') return i;
+    }
+    return n;
+}
+
+/* Returns the byte offset of the first "\r\n" in `s`, or -1 if none. */
+GS_API int64_t gs_http_find_crlf(sl_u8 s) {
+    const uint8_t *p = s.data;
+    int64_t n = s.len, i = 0;
+    while (i + 1 < n) {
+        const uint8_t *q = (const uint8_t *)memchr(p + i, '\r', (size_t)(n - 1 - i));
+        if (!q) return -1;
+        int64_t off = (int64_t)(q - p);
+        if (p[off + 1] == '\n') return off;
+        i = off + 1;
+    }
+    return -1;
+}
+
 /* The shortest digits of a finite double (runtime_ext.h). */
 GS_API int64_t gs_f64_digits(double x, sl_u8 dig, int64_t *point) {
     uint64_t b, frac;

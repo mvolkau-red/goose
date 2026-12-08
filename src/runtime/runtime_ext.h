@@ -325,6 +325,12 @@ static uint64_t gs_load_le32(sl_u8 s, int64_t i) {
 /* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
    extraction into a 16-bit mask (bit k = lane k). The caller has checked
    0 <= i <= s.len - 16. SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere. */
+/* Host-compiled SIMD kernels exposed for TinyCC JIT + web-stack byte scanners. */
+GS_API uint32_t gs_jit_match_byte16(sl_u8 s, int64_t i, uint8_t b);
+GS_API uint32_t gs_jit_match_high_bit16(sl_u8 s, int64_t i);
+GS_API int64_t gs_html_escape_scan(sl_u8 s);
+GS_API int64_t gs_http_find_crlf(sl_u8 s);
+
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #include <emmintrin.h>
 static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
@@ -348,6 +354,9 @@ static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
 static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
     return gs_neon_pack16(vcltzq_s8(vld1q_s8((const int8_t *)(s.data + i))));
 }
+#elif defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME)
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) { return gs_jit_match_byte16(s, i, b); }
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) { return gs_jit_match_high_bit16(s, i); }
 #else
 static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__

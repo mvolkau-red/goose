@@ -60,39 +60,41 @@ var ubuf: u32[>..] = [];         // states unpacked: nv words each, for expand_j
 fn bits_of(v: i64) -> i64 { return if v < slot_bits.len { slot_bits[v] } else { 32 }; }
 
 var pk_w: u64[>..<] = [];        // the bits of each slot, for pack_push (the one thread that stores states)
+var pack_total_bits: i64 = 0;
+var pack64_fast = false;
+var pack_ver: i64 = 0;
+var worker_pack_ver: i64[>..] = [];
 
 fn pack_init() {
+    while slot_bits.len < nv { slot_bits.push(32); }
+    pk_w.clear();
     var b: i64 = 0;
-    for v in 0..nv { b += bits_of(v); pk_w.push(bits_of(v) as! u64); }
-    row_words = (b + 31) / 32;
-}
-
-// Appends the state s (nv slots, none negative) to sts. A 64-bit accumulator takes a slot at a time and a
-// word is written when it is full: this runs on the main thread for every new state (13% of the search
-// when it read and wrote the words with a shift per slot).
-fn pack_push(s: i64[:]) {
-    var acc: u64 = 0;
-    var nb: u64 = 0;
     for v in 0..nv {
-        let w = pk_w[v];
-        let x = s[v] as! u64;
-        if w < 32 && (x >> w) != 0 {
-            print("shape escape: a value needs more than ", w, " bits in slot ", v);
-            exit(4);
-        }
-        acc |= x << nb;
-        nb += w;
-        if nb >= 32 {
-            sts.push((acc & 4294967295) as! u32);
-            acc >>= 32;
-            nb -= 32;
-        }
+        let w = slot_bits[v];
+        b += w;
+        pk_w.push(w as! u64);
     }
-    if nb > 0 { sts.push(acc as! u32); }
+    pack_total_bits = b;
+    row_words = (b + 31) / 32;
+    pack64_fast = (b <= 64 && row_words > 0);
 }
 
 // Appends the n packed states in src (row_words words each), unpacked, to out.
 fn unpack_rows(src: u32[:], n: i64, out: u32[>..]&) {
+    if pack64_fast {
+        for i in 0..n {
+            let base = i * row_words;
+            var acc: u64 = src[base];
+            if row_words == 2 { acc |= (src[base + 1] as u64) << 32; }
+            for v in 0..nv {
+                let w = pk_w[v];
+                let y = if w < 32 { acc & (((1 as u64) << w) - 1) } else { acc & 4294967295 };
+                out.push(y as! u32);
+                acc >>= w;
+            }
+        }
+        return;
+    }
     for i in 0..n {
         let base = i * row_words;
         var p: i64 = 0;
@@ -107,6 +109,73 @@ fn unpack_rows(src: u32[:], n: i64, out: u32[>..]&) {
             p += w;
         }
     }
+}
+
+fn pack_push_unchecked(s: i64[:]) {
+    if pack64_fast {
+        var acc: u64 = 0;
+        var nb: u64 = 0;
+        for v in 0..nv {
+            acc |= (s[v] as! u64) << nb;
+            nb += pk_w[v];
+        }
+        sts.push((acc & 4294967295) as! u32);
+        if row_words == 2 { sts.push((acc >> 32) as! u32); }
+        return;
+    }
+    var acc: u64 = 0;
+    var nb: u64 = 0;
+    for v in 0..nv {
+        let w = pk_w[v];
+        let x = s[v] as! u64;
+        acc |= x << nb;
+        nb += w;
+        if nb >= 32 {
+            sts.push((acc & 4294967295) as! u32);
+            acc >>= 32;
+            nb -= 32;
+        }
+    }
+    if nb > 0 { sts.push(acc as! u32); }
+}
+
+// Dynamically widens overflowing slot bit widths in-place (repacking existing states)
+// instead of aborting on shape escape.
+fn pack_widen_for(s: i64[:]) {
+    var nb: i64[>..] = [];
+    for v in 0..nv {
+        var w = slot_bits[v];
+        let x = s[v] as! u64;
+        while w < 32 && (x >> (w as! u64)) != 0 {
+            w = min(32, w + 4);
+        }
+        nb.push(w);
+    }
+    var old_u: u32[>..] = [];
+    if nstates > 0 { unpack_rows(sts[0..nstates * row_words], nstates, old_u); }
+    for v in 0..nv { slot_bits[v] = nb[v]; }
+    pack_init();
+    pack_ver += 1;
+    sts.clear();
+    var row: i64[>..] = [];
+    for v in 0..nv { row.push(0); }
+    for i in 0..nstates {
+        for v in 0..nv { row[v] = old_u[i * nv + v]; }
+        pack_push_unchecked(row);
+    }
+}
+
+// Appends the state s (nv slots, none negative) to sts.
+fn pack_push(s: i64[:]) {
+    for v in 0..nv {
+        let w = pk_w[v];
+        let x = s[v] as! u64;
+        if w < 32 && (x >> w) != 0 {
+            pack_widen_for(s);
+            break;
+        }
+    }
+    pack_push_unchecked(s);
 }
 
 // Appends states from .. from+n-1, unpacked, to out.
@@ -213,6 +282,53 @@ recursive fn failing_invariant() -> i64 {
 // todo: @optimize at 12 million successors the probe of wseen (a cache miss on a 32 MB table) and the hash of
 // every slot are the biggest single costs left: pack the slots by their domain and index a bitmap when the
 // product of the domains is small, or batch the probes and prefetch.
+// Owner-sharded distributed BFS state (active inside shard_worker when workers > 1 and all slots are raw).
+const SHARD_BATCH: i64 = 64;
+var sharded_mode = false;
+var shard_wid: i64 = 0;
+var shard_nw: i64 = 0;
+var shard_peers: i64[>..] = [];
+var shard_out_cnt: i64[>..] = [];
+var shard_out_buf: u32[>..] = [];
+var shard_sent: i64 = 0;
+var shard_recv: i64 = 0;
+var shard_cur_depth: i64 = 0;
+var shard_max_depth: i64 = 0;
+var sdepth: u32[>..] = [];
+
+struct ShardInit { nw: i64, peers: i64[] }
+struct ShardMsg { kind: i64, count: i64, words: u32[] }
+struct ShardReport { wid: i64, kind: i64, gen: i64, distinct: i64, max_depth: i64,
+                     sent: i64, recv: i64, vio_kind: i64, vio_rule: i64, vstate: u32[] }
+
+fn shard_flush_peer(ow: i64) {
+    let cnt = shard_out_cnt[ow];
+    if cnt == 0 { return; }
+    let stride = 3 + nv;
+    let base = ow * SHARD_BATCH * stride;
+    let _ = mput(shard_peers[ow], ShardMsg {
+        kind: 0, count: cnt, words: shard_out_buf[base..base + cnt * stride]
+    });
+    shard_sent += cnt;
+    shard_out_cnt[ow] = 0;
+}
+
+fn shard_flush_all() {
+    for ow in 0..shard_nw { shard_flush_peer(ow); }
+}
+
+fn shard_route(ow: i64, fp: u64, d: i64) {
+    let stride = 3 + nv;
+    let c = shard_out_cnt[ow];
+    let base = (ow * SHARD_BATCH + c) * stride;
+    shard_out_buf[base] = (fp & 4294967295) as! u32;
+    shard_out_buf[base + 1] = (fp >> 32) as! u32;
+    shard_out_buf[base + 2] = d as! u32;
+    for v in 0..nv { shard_out_buf[base + 3 + v] = nxt[v] as! u32; }
+    shard_out_cnt[ow] = c + 1;
+    if c + 1 >= SHARD_BATCH { shard_flush_peer(ow); }
+}
+
 recursive fn emit() {
     if !trust_assigned { for v in 0..nv { if nxt[v] < 0 { fail(0, str("successor leaves ", hook_var_name(v), " unassigned")); } } }
     if trace_mode {
@@ -229,6 +345,26 @@ recursive fn emit() {
     ord += 1;
     let vh_fp = hook_view();
     let fp = (if vh_fp != 0 { vh_fp } else { state_hash(nxt) }) | 1;
+    if sharded_mode {
+        if !initmode {
+            let dp = hook_prop();
+            if dp >= 0 { record_violation(2, dp, true); return; }
+        }
+        let ow = ((fp >> 33) as! i64) % shard_nw;
+        let nd = shard_cur_depth + 1;
+        if ow == shard_wid {
+            if !fps_add(wseen, wseen_n, fp) {
+                let d = failing_invariant();
+                if d >= 0 { record_violation(1, d, true); return; }
+                pack_push(nxt);
+                sdepth.push(nd as! u32);
+                nstates += 1;
+            }
+        } else {
+            shard_route(ow, fp, nd);
+        }
+        return;
+    }
     let new_here = !fps_add(wseen, wseen_n, fp);
     if new_here {
         let d = failing_invariant();
@@ -247,6 +383,8 @@ recursive fn emit() {
     }
     if new_here {
         wout.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
+        wout.push((fp & 4294967295) as! u32);
+        wout.push((fp >> 32) as! u32);
         for v in 0..nv { wout.push(nxt[v] as! u32); }
         if live_checks > 0 { wout.push((last_sbits & 4294967295) as! u32); wout.push((last_sbits >> 32) as! u32); }
     }
@@ -276,8 +414,9 @@ recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
 }
 
 // ---- threads (persistent mput/mget sharded workers)
+struct PackSpec { bits: u32[] }
 struct ValDelta { vstart: i64, vals: u32[] }
-struct Job { first: i64, n: i64, has_delta: i64, rows: u32[] }   // rows: the n states, packed
+struct Job { first: i64, n: i64, has_pack: i64, has_delta: i64, rows: u32[] }   // rows: the n states, packed
 struct Batch { wid: i64, first: i64, gen: i64, vbase: i64, vfrom: i64, vio_kind: i64, vio_parent: i64, vio_ord: i64, vio_rule: i64,
                vals: u32[], succ: u32[], vstate: u32[] }
 
@@ -319,6 +458,12 @@ thread_fn worker(wid: i64) {
     loop {
         let job = mget<Job>();
         if job.n < 0 { break; }
+        if job.has_pack != 0 {
+            let ps = mget<PackSpec>();
+            slot_bits.clear();
+            for b in ps.bits { slot_bits.push(b); }
+            pack_init();
+        }
         if job.has_delta != 0 {
             let vd = mget<ValDelta>();
             var i: i64 = 0;
@@ -436,16 +581,30 @@ fn offer_violation(kind: i64, par: i64, o: i64, rule: i64, st: i64[:]) {
     for x in st { best_state.push(x); }
 }
 
-// Successors (parent, nv ids) into the seen set and the queue.
+// Successors (parent, fp_lo, fp_hi, nv ids) into the seen set and the queue.
 fn drain(succ: u32[:], wid: i64, vbase: i64) {
     var i: i64 = 0;
     while i < succ.len {
         let par = succ[i];
-        for v in 0..nv { nxt[v] = slot_gid(wid, vbase, v, succ[i + 1 + v]); }
-        i += 1 + nv;
+        let fp_lo = succ[i + 1] as u64;
+        let fp_hi = succ[i + 2] as u64;
+        i += 3;
+        var remapped = false;
+        for v in 0..nv {
+            let raw = succ[i + v] as i64;
+            let g = slot_gid(wid, vbase, v, raw);
+            if g != raw { remapped = true; }
+            nxt[v] = g;
+        }
+        i += nv;
         var sb: u64 = 0;
         if live_checks > 0 { sb = succ[i] | ((succ[i + 1] as u64) << 32); i += 2; }
-        let fp = state_hash(nxt) | 1;
+        let fp = if !remapped {
+            fp_lo | (fp_hi << 32)
+        } else {
+            let vh_fp = hook_view();
+            (if vh_fp != 0 { vh_fp } else { state_hash(nxt) }) | 1
+        };
         if fps_add(stab, stab_n, fp) { continue; }
         if live_checks > 0 { s_fp.push(fp); s_bits.push(sb); }
         pack_push(nxt);
@@ -541,11 +700,12 @@ fn trace_and_exit(last: i64, what: const u8[:], st: i64[:]) {
 
 fn stop_workers() {
     for id in worker_ids {
-        let _ = mput(id, Job { first: 0, n: -1, has_delta: 0, rows: [] });
+        let _ = mput(id, Job { first: 0, n: -1, has_pack: 0, has_delta: 0, rows: [] });
     }
     for id in worker_ids { thread_wait(id); }
     worker_ids.clear();
     worker_vh_sent.clear();
+    worker_pack_ver.clear();
 }
 
 fn report_violation() {
@@ -583,8 +743,15 @@ fn run_level(from: i64, to: i64, max_workers: i64) {
     while s < to {
         let c = min(chunk, to - s);
         let w = jobs % workers;
+        let has_pack = if pack_ver > worker_pack_ver[w] { 1 } else { 0 };
         let has_delta = if vh.len > worker_vh_sent[w] { 1 } else { 0 };
-        let _ = mput(worker_ids[w], Job { first: s, n: c, has_delta: has_delta, rows: sts[s * row_words..(s + c) * row_words] });
+        let _ = mput(worker_ids[w], Job { first: s, n: c, has_pack: has_pack, has_delta: has_delta, rows: sts[s * row_words..(s + c) * row_words] });
+        if has_pack != 0 {
+            var pbits: u32[>..] = [];
+            for b in slot_bits { pbits.push(b as! u32); }
+            let _ = mput(worker_ids[w], PackSpec { bits: copy(pbits) });
+            worker_pack_ver[w] = pack_ver;
+        }
         if has_delta != 0 {
             var dvals: u32[>..] = [];
             encode_values(worker_vh_sent[w], dvals);
@@ -622,6 +789,264 @@ fn run_level(from: i64, to: i64, max_workers: i64) {
 var t_init: f64 = 0.0;   // when the initial states were done
 var t_end: f64 = 0.0;    // when the last level was done
 
+fn all_raw_slots() -> bool {
+    if raw_slot.len < nv || nv == 0 { return false; }
+    for s in 0..nv { if !raw_slot[s] { return false; } }
+    return true;
+}
+
+fn shard_ingest(msg: ShardMsg&) {
+    let stride = 3 + nv;
+    for i in 0..msg.count {
+        let base = i * stride;
+        let fp: u64 = msg.words[base] | ((msg.words[base + 1] as u64) << 32);
+        let d = msg.words[base + 2];
+        for v in 0..nv { nxt[v] = msg.words[base + 3 + v]; }
+        if !fps_add(wseen, wseen_n, fp) {
+            let bad = failing_invariant();
+            if bad >= 0 { record_violation(1, bad, true); return; }
+            pack_push(nxt);
+            sdepth.push(d);
+            nstates += 1;
+        }
+    }
+}
+
+fn shard_send_report(kind: i64) {
+    var vs: u32[>..] = [];
+    for x in vio_state { vs.push(x as! u32); }
+    let _ = mput(-1, ShardReport {
+        wid: shard_wid, kind: kind, gen: wgen, distinct: nstates, max_depth: shard_max_depth,
+        sent: shard_sent, recv: shard_recv, vio_kind: vio_kind, vio_rule: vio_rule, vstate: copy(vs)
+    });
+}
+
+fn shard_wait_stop() {
+    shard_send_report(2);
+    loop {
+        let m2 = mget<ShardMsg>();
+        if m2.kind == 2 { return; }
+    }
+}
+
+thread_fn shard_worker(wid: i64) {
+    let si = mget<ShardInit>();
+    sharded_mode = true;
+    shard_wid = wid;
+    shard_nw = si.nw;
+    shard_peers.clear();
+    for p in si.peers { shard_peers.push(p); }
+    let stride = 3 + nv;
+    shard_out_cnt.clear();
+    shard_out_cnt.resize(shard_nw, 0);
+    shard_out_buf.clear();
+    shard_out_buf.resize(shard_nw * SHARD_BATCH * stride, 0);
+    sts.clear();
+    sdepth.clear();
+    wseen.clear();
+    wseen_n = 0;
+    nstates = 0;
+    wgen = 0;
+    shard_sent = 0;
+    shard_recv = 0;
+    shard_max_depth = 0;
+    vio_kind = 0;
+
+    var qhead: i64 = 0;
+    var pending_probe = false;
+    var dirty = true;
+
+    loop {
+        // Drain any arrived batches without blocking.
+        loop {
+            let msg, got = mpoll<ShardMsg>();
+            if !got { break; }
+            if msg.kind == 2 { return; }
+            if msg.kind == 1 { pending_probe = true; continue; }
+            shard_recv += msg.count;
+            shard_ingest(msg);
+            dirty = true;
+            if vio_kind != 0 { shard_wait_stop(); return; }
+        }
+        // Expand a chunk of local owned states.
+        if qhead < nstates {
+            let c = min(64, nstates - qhead);
+            ubuf.clear();
+            unpack_into(qhead, c, ubuf);
+            for v in 0..nv { nxt[v] = -1; }
+            for i in 0..c {
+                for v in 0..nv { cur[v] = ubuf[i * nv + v]; }
+                cur_index = qhead + i;
+                cur_ver += 1;
+                shard_cur_depth = sdepth[cur_index];
+                if shard_cur_depth > shard_max_depth { shard_max_depth = shard_cur_depth; }
+                nsucc = 0;
+                ord = 0;
+                hook_next();
+                if vio_kind != 0 { break; }
+                if nsucc == 0 {
+                    vio_kind = 3;
+                    vio_rule = -1;
+                    vio_state.clear();
+                    for v in 0..nv { vio_state.push(cur[v]); }
+                    break;
+                }
+            }
+            qhead += c;
+            dirty = true;
+            if vio_kind != 0 { shard_wait_stop(); return; }
+            continue;
+        }
+        // Local queue empty: flush outgoing batches, re-poll, then report idle/probe & wait.
+        shard_flush_all();
+        let mpoll_msg, got2 = mpoll<ShardMsg>();
+        if got2 {
+            if mpoll_msg.kind == 2 { return; }
+            if mpoll_msg.kind == 1 { pending_probe = true; }
+            else {
+                shard_recv += mpoll_msg.count;
+                shard_ingest(mpoll_msg);
+                dirty = true;
+                if vio_kind != 0 { shard_wait_stop(); return; }
+                continue;
+            }
+        }
+        if pending_probe {
+            shard_send_report(1);
+            pending_probe = false;
+            dirty = false;
+        } else if dirty {
+            shard_send_report(0);
+            dirty = false;
+        }
+        let wmsg = mget<ShardMsg>();
+        if wmsg.kind == 2 { return; }
+        if wmsg.kind == 1 { pending_probe = true; }
+        else {
+            shard_recv += wmsg.count;
+            shard_ingest(wmsg);
+            dirty = true;
+            if vio_kind != 0 { shard_wait_stop(); return; }
+        }
+    }
+}
+
+fn search_sharded(workers: i64, init_gen: i64) {
+    var peers: i64[>..] = [];
+    for w in 0..workers { peers.push(thread_spawn(shard_worker, w)); }
+    for w in 0..workers {
+        let _ = mput(peers[w], ShardInit { nw: workers, peers: copy(peers) });
+    }
+    // Route initial states to their owning shards.
+    var init_u: u32[>..] = [];
+    unpack_into(0, nstates, init_u);
+    var init_sent: i64 = 0;
+    for i in 0..nstates {
+        for v in 0..nv { nxt[v] = init_u[i * nv + v]; }
+        let vh_fp = hook_view();
+        let fp = (if vh_fp != 0 { vh_fp } else { state_hash(nxt) }) | 1;
+        let ow = ((fp >> 33) as! i64) % workers;
+        var msg_w: u32[>..] = [];
+        msg_w.push((fp & 4294967295) as! u32);
+        msg_w.push((fp >> 32) as! u32);
+        msg_w.push(0);
+        for v in 0..nv { msg_w.push(nxt[v] as! u32); }
+        let _ = mput(peers[ow], ShardMsg { kind: 0, count: 1, words: copy(msg_w) });
+        init_sent += 1;
+    }
+    var w_idle: bool[>..] = [];
+    var w_sent: i64[>..] = [];
+    var w_recv: i64[>..] = [];
+    var w_gen: i64[>..] = [];
+    var w_dist: i64[>..] = [];
+    var w_depth: i64[>..] = [];
+    var snap_sent: i64[>..] = [];
+    var snap_recv: i64[>..] = [];
+    for w in 0..workers {
+        w_idle.push(false); w_sent.push(0); w_recv.push(0);
+        w_gen.push(0); w_dist.push(0); w_depth.push(0);
+        snap_sent.push(0); snap_recv.push(0);
+    }
+    var probing = false;
+    var probe_acks: i64 = 0;
+    loop {
+        let rep = mget<ShardReport>();
+        if rep.kind == 2 {
+            for p in peers { let _ = mput(p, ShardMsg { kind: 2, count: 0, words: [] }); }
+            for p in peers { thread_wait(p); }
+            var st: i64[>..] = [];
+            for x in rep.vstate { st.push(x); }
+            if rep.vio_kind == 3 {
+                print("Error: Deadlock reached.");
+            } else {
+                let what = if rep.vio_kind == 1 { "Invariant " } else { "Action property " };
+                print("Error: ", what, hook_rule_name(rep.vio_kind, rep.vio_rule), " is violated.");
+            }
+            if st.len > 0 { print("Violating state:"); print_vars(st); }
+            exit(12);
+        }
+        w_sent[rep.wid] = rep.sent;
+        w_recv[rep.wid] = rep.recv;
+        w_gen[rep.wid] = rep.gen;
+        w_dist[rep.wid] = rep.distinct;
+        w_depth[rep.wid] = rep.max_depth;
+        if rep.kind == 1 {
+            probe_acks += 1;
+            if probe_acks == workers {
+                var same = true;
+                var ts = init_sent;
+                var tr: i64 = 0;
+                for w in 0..workers {
+                    ts += w_sent[w];
+                    tr += w_recv[w];
+                    if w_sent[w] != snap_sent[w] || w_recv[w] != snap_recv[w] { same = false; }
+                }
+                if same && ts == tr { break; }
+                if ts == tr {
+                    for w in 0..workers { snap_sent[w] = w_sent[w]; snap_recv[w] = w_recv[w]; }
+                    probe_acks = 0;
+                    for p in peers { let _ = mput(p, ShardMsg { kind: 1, count: 0, words: [] }); }
+                } else {
+                    probing = false;
+                    probe_acks = 0;
+                }
+            }
+            continue;
+        }
+        w_idle[rep.wid] = true;
+        if !probing {
+            var all_idle = true;
+            var ts = init_sent;
+            var tr: i64 = 0;
+            for w in 0..workers {
+                if !w_idle[w] { all_idle = false; }
+                ts += w_sent[w];
+                tr += w_recv[w];
+            }
+            if all_idle && ts == tr {
+                for w in 0..workers { snap_sent[w] = w_sent[w]; snap_recv[w] = w_recv[w]; }
+                probing = true;
+                probe_acks = 0;
+                for p in peers { let _ = mput(p, ShardMsg { kind: 1, count: 0, words: [] }); }
+            }
+        }
+    }
+    for p in peers { let _ = mput(p, ShardMsg { kind: 2, count: 0, words: [] }); }
+    for p in peers { thread_wait(p); }
+    generated = init_gen;
+    nstates = 0;
+    var depth: i64 = 0;
+    for w in 0..workers {
+        generated += w_gen[w];
+        nstates += w_dist[w];
+        if w_depth[w] > depth { depth = w_depth[w]; }
+    }
+    t_end = clock();
+    print("Model checking completed. No error has been found.");
+    print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");
+    print("The depth of the complete state graph search is ", depth + 1, ".");
+}
+
 // Initial states, then breadth first one level at a time (persistent mput/mget workers
 // live across all levels); prints TLC's summary lines.
 fn search(workers_asked: i64) {
@@ -638,9 +1063,14 @@ fn search(workers_asked: i64) {
     t_init = clock();
     n_init = nstates;
     print("Finished computing initial states: ", nstates, " distinct state(s) generated.");
+    if workers > 1 && live_checks == 0 && !trace_mode && emit_test_path.len == 0 && all_raw_slots() {
+        search_sharded(workers, generated);
+        return;
+    }
     // Spawn persistent sharded workers ONCE for the whole BFS search.
     worker_ids.clear();
     worker_vh_sent.clear();
+    worker_pack_ver.clear();
     xlat.clear();
     if workers > 0 {
         wseen.clear();
@@ -650,6 +1080,7 @@ fn search(workers_asked: i64) {
         for w in 0..workers {
             worker_ids.push(thread_spawn(worker, w));
             worker_vh_sent.push(worker_base);
+            worker_pack_ver.push(pack_ver);
         }
     }
     var depth: i64 = 0;

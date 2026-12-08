@@ -609,6 +609,10 @@ GOOSE_IMPL void CodeGen::EmitFvArg(const VarDef *fv, vector<string> &args) {
         args.push_back(name);
         return;
     }
+    if (FvByValue(fv)) {
+        args.push_back(fvptr.count(fv) ? cat("(*", name, ")") : name);
+        return;
+    }
     args.push_back(fvptr.count(fv) ? name : cat("&", name));
 }
 

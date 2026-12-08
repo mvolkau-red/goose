@@ -361,18 +361,39 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
         string objpath;
     };
     vector<ShardJob> jobs;
-    jobs.reserve(sp.shards.size() + 1);
-    auto add_job = [&](const string &stem, const string &body, bool is_main) {
-        auto key = Hex16(common_hash, body, is_main ? "M" : "S");
-        auto obj = cat(cachebase, "/", key.substr(0, 2), "/", key, ".", objext);
-        jobs.push_back({ stem, body, is_main, obj });
+    jobs.resize(sp.shards.size() + 1);
+    jobs[0] = { "main_shard", sp.main_c, true, "" };
+    for (size_t i = 0; i < sp.shards.size(); i++)
+        jobs[i + 1] = { sp.shards[i].first, sp.shards[i].second, false, "" };
+
+    vector<char> hit(jobs.size(), 0);
+    auto hash_one = [&](size_t i) {
+        auto key = Hex16(common_hash, jobs[i].body, jobs[i].is_main ? "M" : "S");
+        jobs[i].objpath = cat(cachebase, "/", key.substr(0, 2), "/", key, ".", objext);
+        hit[i] = PathExists(jobs[i].objpath) ? 1 : 0;
     };
-    add_job("main_shard", sp.main_c, true);
-    for (auto &[stem, body] : sp.shards) add_job(stem, body, false);
+    if (jobs.size() >= 8) {
+        atomic<size_t> hi { 0 };
+        unsigned nh = std::min<unsigned>(std::max(1u, std::thread::hardware_concurrency()),
+                                         (unsigned)jobs.size());
+        vector<std::thread> hpool;
+        hpool.reserve(nh);
+        for (unsigned t = 0; t < nh; t++)
+            hpool.emplace_back([&] {
+                for (;;) {
+                    auto i = hi.fetch_add(1);
+                    if (i >= jobs.size()) break;
+                    hash_one(i);
+                }
+            });
+        for (auto &th : hpool) th.join();
+    } else {
+        for (size_t i = 0; i < jobs.size(); i++) hash_one(i);
+    }
 
     vector<size_t> missing;
     for (size_t i = 0; i < jobs.size(); i++)
-        if (!PathExists(jobs[i].objpath)) missing.push_back(i);
+        if (!hit[i]) missing.push_back(i);
 
     if (opts.verbose)
         fprintf(msgs, "shards: %zu total, %zu cached, %zu to compile (%s)\n",

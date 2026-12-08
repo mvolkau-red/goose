@@ -264,3 +264,22 @@ Every layer is verified at compile time with **0 new keywords**:
   - `ComptimeDeclTables` single-snapshot caching eliminated redundant table walks in `RunCheckDirectives` — reuse the same pattern for Phase 13 Z3/TLA+ self-checks.
   - `stdlib/proc.goose` + `stdlib/fs.goose` + `stdlib/test.goose` now power Phase 12–15 benchmarks, TLA+ CI runners, and Fourneau dragrace harnesses natively in Goose (zero Python required!).
   - `coro fn` flat value frames are now live on `fork` and verified with `sealed` capabilities — Phase 14/15 HTTP/2 + SSE handlers can build directly on `coro fn` from day one!
+
+### Phase 12 — Completed & Ponytails-Reviewed (3 rounds)
+- **Track 2.1 (Build 85/15 & LSP)**:
+  - Parallelized sharded `.o` hashing & cache-hit checks across CPU cores in `src/build.h` (`jobs.size() >= 8`).
+  - Added mtime+size disk source cache (512-entry bounded) in `src/lsp_workspace.h` (`Workspace::TextOf`) so closed stdlib/workspace files avoid re-reading disk on every edit.
+- **Track 2.2 (AOT `-O2`, TinyCC JIT, & `par for` Pool)**:
+  - Implemented lock-free **spin-then-futex/condvar `par for` pool** in `src/runtime/runtime_threads.h` (verified by `docs/design/par_pool.tla`: 202 states, 89 distinct, 0 errors): **1.91 µs/wave** on 200×2048 parallel reduce loops (5–15x lower wakeup latency than condvar parking!).
+  - Passed read-only scalar `let` captured free variables by value (`CodeGen::FvByValue` in `src/codegen*.h`), eliminating address-taken stack spills in nested functions and `par for` thunks.
+  - Exported host-compiled SSE2 SIMD kernels as `GS_API` symbols (`gs_jit_match_byte16`, `gs_jit_match_high_bit16`, `gs_html_escape_scan`, `gs_http_find_crlf`) into both AOT and TinyCC JIT; upgraded `stdlib/html.goose` (`html::escape` + zero-alloc numeric `append_hole` overloads) -> **781–829 MB/s AOT / 72 MB/s TinyCC JIT**!
+- **Track 2.2 (Faster TLA+ Engine & Tier-2 Compiler)**:
+  - Created missing `tools/tla/rt2.goose` + fixed `tla2goose.goose` `B_HEAD`/`B_TAIL`/`B_SUBSEQ` miscompilation (caught by dogfooding on `addressed_queues.tla`!) + stripped UTF-8 BOM in `tools/tla/front.goose`.
+  - Added **64-bit packed word state fast path** (`pack64_fast`), **dynamic in-place `idbits` widening** (`pack_widen_for` + `PackSpec` worker sync — zero `shape escape` crashes even with `--idbits 1`), **precomputed `fp` passthrough** in `wout` (eliminating redundant `state_hash` in `drain`), **`--skip-inv <mask>`** Z3-pruned BFS hook in `tla2goose.goose`, and **owner-sharded distributed BFS** (`search_sharded` over `mput`/`mget`/`mpoll` with 2-phase probe quiescence, verified by `docs/design/tla_bfs_sharded.tla`).
+  - **Measured TLA+ speedups**:
+    - `addressed_queues.tla` (51,652 gen / 16,277 distinct): `tlc.exe` 649 ms -> compiled Tier-2 `tla2goose` **159 ms (4.1x faster)**.
+    - 65,536-state pure-bitmask spec (1,048,577 transitions): `tlc.exe` 239 ms -> compiled inline **71 ms (3.4x)** -> compiled **owner-sharded 4 workers: 29 ms (8.2x faster than `tlc`, 36M transitions/sec!)**.
+- **Realignment & Synergies for Phases 13–15**:
+  - `tools/tla/rt2.goose` + `B_HEAD`/`B_TAIL`/`B_SUBSEQ` + `search_sharded` directly power Phase 13's `<5 s` CI verification of `addressed_queues.tla`, `par_pool.tla`, `cache_and_lsp.tla`, and Phase 14's `http2_conn.tla` & `sqlite_wal_actor.tla`.
+  - `swar::html_escape_scan` (**~800 MB/s**), `swar::http_find_crlf`, and direct numeric `html::append_hole` are already in place and tested in both JIT and AOT — directly accelerating Phase 14's HTTP/1.1 parser and Phase 15's streaming `#html"""..."""` templates!
+  - Dogfooding revealed that `return ... from` inside a `par for` sets thread-local `gs_rf` on pool workers; add a static `parcheck` check forbidding non-local `return ... from` escaping `par for` in Phase 13!
