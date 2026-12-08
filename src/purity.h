@@ -86,7 +86,8 @@ struct Purity {
         switch (b) {
             case B_PRINT: case B_EXIT: case B_HARDWARE_THREADS: case B_THREAD_SPAWN:
             case B_THREAD_SPAWN_CONTAINED: case B_THREAD_WAIT: case B_QPUT: case B_QGET:
-            case B_QPOLL: case B_QLIMIT: case B_CT_BAKE:
+            case B_QPOLL: case B_QLIMIT: case B_MPUT: case B_MPUT_ALL: case B_MGET:
+            case B_MPOLL: case B_CT_BAKE:
                 return false;
             default:
                 return true;
@@ -122,13 +123,15 @@ struct Purity {
             // The receiver of a.f(b) is the callee's object; of f(a, b), the first argument.
             auto dot = Is<Dot>(c->callee);
             auto first = dot ? dot->obj : c->args.empty() ? nullptr : c->args[0];
-            if (first && ((d.flags & BF_WRITE) || c->builtin == B_TAKE || c->builtin == B_REPLACE))
+            if (first && ((d.flags & BF_WRITE) || c->builtin == B_TAKE || c->builtin == B_REPLACE ||
+                          c->builtin == B_RESUME))
                 if (auto s = StoreWhy(fn, first); !s.empty()) return s;
             if (d.flags & BF_OUTARG) {
                 auto k = dot ? 0 : 1;
                 if ((int)c->args.size() > k)
                     if (auto s = StoreWhy(fn, c->args[k]); !s.empty()) return s;
             }
+            if (c->builtin == B_RESUME && c->spec) edge(c->spec);
             for (auto &fs : c->fmtspecs) edge(fs.second);
             return "";
         }
@@ -230,7 +233,7 @@ struct Purity {
                 // Reads only: a clause that grows an array or takes from a place changes what it checks.
                 auto &d = BuiltinByKind(c->builtin);
                 if ((d.flags & (BF_WRITE | BF_OUTARG)) || !BuiltinOk(c->builtin) || c->builtin == B_TAKE ||
-                    c->builtin == B_REPLACE) {
+                    c->builtin == B_REPLACE || c->builtin == B_RESUME) {
                     Error(c->line, cat("a contract clause calls ", d.name, ", which is not a read"));
                     return;
                 }

@@ -232,6 +232,9 @@ R"GSRT(enum {
     GS_E_ARRAYLEN,     /* array element count negative or beyond a data stack */
     GS_E_ARRAYSLICE,   /* a nonempty slice is not wholly inside the array */
     GS_E_SPANTREE,     /* a stdlib slice_pool's nodes and tree are no span tree */
+    GS_E_CORODONE,     /* resume of a coroutine that has finished */
+    GS_E_COROSTATE,    /* resume of a coroutine that is running, or of a corrupt frame */
+    GS_E_COROANSWER,   /* a resume passed an answer the coroutine's yield does not accept */
 };
 
 )GSRT"
@@ -310,6 +313,22 @@ R"GSRT(/* The compiler's word on a loop (CodeGen::IterationsIndependent): no ite
 #define GS_IVDEP _Pragma("GCC ivdep")
 #else
 #define GS_IVDEP
+#endif
+
+)GSRT"
+R"GSRT(/* A coroutine's resume jumps into the middle of its function, where every C
+   local but the ones its frame keeps is uninitialized. One read there by
+   mistake would hold what the previous resume left at the same depth of the
+   C stack, and so look right; a debug build overwrites that stack before
+   each resume (codegen_calls.h EmitSpecCall), so that it does not. */
+#if GS_DEBUG
+static GS_NOINLINE void gs_coro_scribble(void) {
+    volatile uint8_t pad[8192];
+    for (size_t i = 0; i < sizeof(pad); i++) pad[i] = 0xA5;
+}
+#define GS_CORO_SCRIBBLE() gs_coro_scribble()
+#else
+#define GS_CORO_SCRIBBLE() ((void)0)
 #endif
 
 )GSRT"
@@ -1562,6 +1581,9 @@ R"GSRT(static const char *gs_errmsgs[] = {
     "invalid array length",
     "slice not within this array",
     "slice pool span tree is corrupt",
+    "resume of a coroutine that has finished",
+    "resume of a coroutine that is running, or whose frame is corrupt",
+    "a coroutine was resumed with an answer its yield does not accept",
 };
 
 )GSRT"

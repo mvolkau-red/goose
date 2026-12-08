@@ -203,7 +203,8 @@ GOOSE_IMPL void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, C
             RenderLit(out, cat(name, " { "));
             auto first = true;
             for (auto i = 0; i < (int)si->st->fields.size(); i++) {
-                if (si->st->fields[i].ispad) continue;
+                // A frame shows its parameters, not where its body stands.
+                if (si->st->fields[i].ispad || si->st->fields[i].hidden) continue;
                 if (!first) RenderLit(out, ", ");
                 first = false;
                 RenderLoc(out, FieldLocAt(lv, i), si->ftypes[i], true, c, ln);

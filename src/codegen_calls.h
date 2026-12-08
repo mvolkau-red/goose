@@ -740,6 +740,7 @@ GOOSE_IMPL void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &calle
     auto reach = SyncReach(sp, args, an);
     auto colsmark = sinfo[sp].readsalltops ? EmitColsNotes() : string();
     MarkFlush(reach);
+    if (sp->sf->coro) L("GS_CORO_SCRIBBLE();");
     if (c && sp->sf->ispar) {
         EmitParCall(c, sp, args, retout, declret);
     } else if (ki.cret >= 0) {

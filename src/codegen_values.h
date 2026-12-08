@@ -1835,7 +1835,7 @@ GOOSE_IMPL bool CodeGen::HasStmts(Node *n) {
 }
 
 GOOSE_IMPL bool CodeGen::EmitsStmts(Node *n) {
-    if (Is<Call>(n) || IsCtl(n) || Is<StrLit>(n)) return true;
+    if (Is<Call>(n) || IsCtl(n) || Is<StrLit>(n) || Is<Yield>(n)) return true;
     // A row of an soa array and a column's slice read the base and the
     // length into temporaries first (ColRowLoc, GenColumn).
     if (auto d = Is<Dot>(n); d && d->colidx >= 0) return true;

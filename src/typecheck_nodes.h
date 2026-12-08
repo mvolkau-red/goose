@@ -83,7 +83,7 @@ GOOSE_IMPL Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
 
 GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *) {
     if (!expansionerror.empty()) tc.Error(this, string(expansionerror));
-    if (auto vd = tc.LookupVar(name, ns, this)) {
+    if (auto vd = bound ? bound : tc.LookupVar(name, ns, this)) {
         vdef = vd;
         linearmove = false;
         if (tc.deferbodies) tc.NoteDeferMention(vd);
@@ -423,6 +423,8 @@ GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
             for (size_t i = 0; i < inst->ftypes.size(); i++)
                 if (inst->ftypes[i]) tc.RootComponent(tc.rootowner, t, (int)i);
         }
+        // Starting a coroutine is the use of it that a call is of a function.
+        if (st->coro) WarnDeprecatedFn(tc, this, st->coro);
         auto deep = tc.CheckInits(this, st->fields, inst->ftypes, st->name, t);
         Val v;
         v.type = t;
@@ -713,6 +715,8 @@ GOOSE_IMPL Val Defer::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckDefer(this);
     return tc.VoidVal();
 }
+
+GOOSE_IMPL Val Yield::Check(TypeCheck &tc, TypeExpr *) { return tc.CheckYield(this); }
 
 GOOSE_IMPL Val FunVal::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "function values can only be passed to calls (§7.6)");

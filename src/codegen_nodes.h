@@ -431,6 +431,7 @@ GOOSE_IMPL string AsCast::CgX(CodeGen &cg) {
 }
 
 GOOSE_IMPL string Call::CgX(CodeGen &cg) {
+    if (lowered) return cg.GenX(lowered);
     // A result adapted to an ADT converts into a temporary (CgAny).
     if (cg.AdtFrom(this)) return cg.CtlValX(this);
     auto rets = cg.EmitCall(this, Dst {});
@@ -470,6 +471,7 @@ GOOSE_IMPL string Return::CgX(CodeGen &cg) { return cg.DivergeX(this); }
 GOOSE_IMPL string Break::CgX(CodeGen &cg) { return cg.DivergeX(this); }
 GOOSE_IMPL string Continue::CgX(CodeGen &cg) { return cg.DivergeX(this); }
 GOOSE_IMPL string Defer::CgX(CodeGen &cg) { cg.Fail(line, "internal: Defer as value"); }
+GOOSE_IMPL string Yield::CgX(CodeGen &cg) { return cg.GenYield(this); }
 GOOSE_IMPL string RangeExpr::CgX(CodeGen &cg) { cg.Fail(line, "internal: RangeExpr as value"); }
 GOOSE_IMPL string FunVal::CgX(CodeGen &cg) { cg.Fail(line, "internal: FunVal as value"); }
 GOOSE_IMPL string SelfRef::CgX(CodeGen &cg) { cg.Fail(line, "internal: self as value"); }
@@ -1105,6 +1107,7 @@ GOOSE_IMPL bool CodeGen::NeverReturns(Call *c) {
 }
 
 GOOSE_IMPL void Call::CgAny(CodeGen &cg, const Dst &d) {
+    if (lowered) return cg.GenAny(lowered, d);
     // A call that does not return fits any destination, whatever result type
     // it declares (§7.3): its value never exists, so nothing is stored.
     if (d.k != DK_DISCARD && cg.NeverReturns(this)) {
@@ -1221,6 +1224,10 @@ GOOSE_IMPL void Return::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
 GOOSE_IMPL void Break::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
 GOOSE_IMPL void Continue::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
 GOOSE_IMPL void Defer::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Yield::CgAny(CodeGen &cg, const Dst &d) {
+    if (cg.IsVoidT(exprtype) || d.k == DK_DISCARD) cg.GenYield(this);
+    else cg.LeafAny(this, d);
+}
 GOOSE_IMPL void FunVal::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: FunVal emitted"); }
 GOOSE_IMPL void SelfRef::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: self emitted"); }
 GOOSE_IMPL void VarDecl::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
@@ -1303,9 +1310,12 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
     // where the RHS runs statements that could change it. Aggregates use
     // the ordinary elementwise lowering, with both operands evaluated
     // before writing any member of the destination.
+    // A yield in the RHS leaves no C local behind it, and its target is a
+    // local of the coroutine (TypeCheck::CheckSuspension), which nothing
+    // changes while it is suspended and the resume loads again.
     if (op != T_ASSIGN) {
         assert(lv.val);
-        auto old = cg.HasStmts(rhs) ? cg.Snapshot(lv.t, lv.s) : lv.s;
+        auto old = cg.HasStmts(rhs) && !HasYield(rhs) ? cg.Snapshot(lv.t, lv.s) : lv.s;
         if (lv.t->kind == TY_STRUCT || lv.t->kind == TY_ARRAY) {
             auto r = cg.GenPureVal(rhs);
             cg.GenElemwiseInto(lv.t, op, line, old, r, lv.s, false,
@@ -1421,6 +1431,7 @@ GOOSE_IMPL void While::CgStmt(CodeGen &cg) {
 }
 
 GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
+    if (suspends) return cg.GenCoroFor(this);
     if (reduce == RED_NONE && cg.BulkDefaultLoop(this)) return;
     auto d = Dst {};
     CodeGen::ViewScope vs(cg, hoistrefs, hoistfields);
@@ -1705,6 +1716,7 @@ GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
 }
 
 GOOSE_IMPL void Return::CgStmt(CodeGen &cg) {
+    if (finishes) return cg.GenCoroFinish(this);
     // Exiting an inlined body?
     for (auto i = (int)cg.cscopes.size() - 1; i >= 0; i--) {
         if (cg.cscopes[i].kind == CodeGen::SC_IB && cg.cscopes[i].ibsf == target) {
@@ -1728,6 +1740,7 @@ GOOSE_IMPL void Return::CgStmt(CodeGen &cg) {
 
 GOOSE_IMPL void Break::CgStmt(CodeGen &cg) { cg.GenBreakPath(val); }
 GOOSE_IMPL void Defer::CgStmt(CodeGen &cg) { cg.RegisterDefer(this); }
+GOOSE_IMPL void Yield::CgStmt(CodeGen &cg) { cg.GenYield(this); }
 GOOSE_IMPL void Continue::CgStmt(CodeGen &cg) {
     auto si = -1;
     for (auto i = (int)cg.cscopes.size() - 1; i >= 0; i--) {

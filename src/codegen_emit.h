@@ -655,8 +655,13 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     emiter = er;
     ResetFnState();
     spexpr = curinfo->needssp ? "gs_sp" : "0";
-    FindRefAliases(sp);
-    PlanTopClasses(sp);
+    // A resume function aliases no reference and caches no stack top: a
+    // yield would leave either in a C local it does not keep.
+    if (!sp->sf->coro) {
+        FindRefAliases(sp);
+        PlanTopClasses(sp);
+    }
+    corolabels.clear();
     markers = true;
     // The prologue is the declaration's line, where a breakpoint on the
     // function stops.
@@ -708,7 +713,17 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
         }
     }
     if (ast.cttick) L("GS_CT_TICK();");
-    for (auto st : sp->body->stmts) GenStmt(st);
+    // A coroutine's parameters are read out of the frame before the switch
+    // that continues the body, by every resume.
+    auto entered = !sp->sf->coro;
+    for (auto st : sp->body->stmts) {
+        if (auto vd = Is<VarDecl>(st); !entered && !(vd && vd->coroparam >= 0)) {
+            MarkCoroEntry();
+            entered = true;
+        }
+        GenStmt(st);
+    }
+    if (!entered) MarkCoroEntry();
     if (auto tail = sp->body->tail) {
         auto asvalue = !sp->rets.empty();
         if (auto fi = Is<IfExpr>(tail); fi && !fi->elseb) asvalue = false;
@@ -746,6 +761,14 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     auto bodyout = ExpandTopMarkers(body, plan);
     assert(bodyout.find("@@gs") == string::npos);
     auto decls = HoistAggregateDecls(bodyout);
+    if (sp->sf->coro) {
+        auto at = bodyout.find(COROMARK);
+        assert(at != string::npos);
+        auto from = bodyout.rfind('\n', at);
+        from = from == string::npos ? 0 : from + 1;
+        auto to = bodyout.find('\n', at);
+        bodyout.replace(from, to + 1 - from, CoroEntry(sp));
+    }
     string fnbody = paramcopies + decls;
     // A whole-body cache loads at entry; a per-loop one declares and loads
     // itself at its loop's edge.

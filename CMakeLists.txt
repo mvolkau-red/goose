@@ -73,6 +73,7 @@ set(goose_headers
     src/typecheck_exprs.h
     src/typecheck_flow.h
     src/typecheck_linear.h
+    src/typecheck_coro.h
     src/typecheck_calls.h
     src/typecheck_builtins.h
     src/typecheck_nodes.h
@@ -97,6 +98,7 @@ set(goose_headers
     src/codegen_emit.h
     src/codegen_stacks.h
     src/codegen_merge.h
+    src/codegen_coro.h
     src/codegen_nodes.h
     src/codegen_debugmap.h
     src/runtime_inline.h

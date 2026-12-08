@@ -271,6 +271,8 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
                 Error(c, cat(d.name, " takes a stored value or reference, not a temporary"));
             return VoidVal();
         }
+        case B_RESUME: return CheckResume(c, args, precv, callresulttype);
+        case B_RESULT: return CheckResult(c, args, precv, callresulttype);
         case B_COPY: {
             // copy(x): a fresh value from stored one (§4.1), for the
             // destinations that never copy implicitly.

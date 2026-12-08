@@ -395,6 +395,10 @@ inline string DetectFastLinker(const Toolchain &tc) {
         if (!FindOnPath("mold", InheritedPath()).empty()) return "-fuse-ld=mold";
         if (!FindOnPath("wild", InheritedPath()).empty()) return "-fuse-ld=wild";
         if (!FindOnPath("ld.lld", InheritedPath()).empty()) return "-fuse-ld=lld";
+    #elif defined(_WIN32)
+        if (!FindOnPath("ld.lld.exe", InheritedPath()).empty() ||
+            !FindOnPath("ld.lld", InheritedPath()).empty())
+            return "-fuse-ld=lld";
     #endif
     return "";
 }
@@ -470,9 +474,15 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
                 out = MsvcStyle("clang-cl", p, "in Visual Studio");
                 return true;
             }
-            if (auto p = FindOnPath("clang-cl", InheritedPath()); !p.empty()) {
-                out = MsvcStyle("clang-cl", p, "on PATH");
-                return true;
+            // Only auto-select clang-cl from PATH when an MSVC SDK environment exists;
+            // MinGW/WinLibs bundles clang-cl beside clang without MSVC headers/libs.
+            auto has_msvc_env = !name.empty() || !VsInstallDir().empty() ||
+                                (getenv("INCLUDE") && *getenv("INCLUDE"));
+            if (has_msvc_env) {
+                if (auto p = FindOnPath("clang-cl", InheritedPath()); !p.empty()) {
+                    out = MsvcStyle("clang-cl", p, "on PATH");
+                    return true;
+                }
             }
         }
         if (wanted("clang")) {
@@ -602,7 +612,7 @@ inline string ToolsReport(const Tools &t, bool json, const vector<string> &built
         string ld = t.cc.ldflag.rfind("-fuse-ld=", 0) == 0 ? t.cc.ldflag.substr(9) : string();
         Append(s, "style:        ", t.cc.style, "\nid:           ", t.cc.id, "\n");
         if (t.cc.style == "cc") {
-            #if defined(__linux__) || defined(__FreeBSD__)
+            #if defined(__linux__) || defined(__FreeBSD__) || defined(_WIN32)
                 Append(s, "linker:       ",
                        ld.empty() ? string("system default (install mold or lld for faster linking)")
                                   : ld, "\n");

@@ -12,12 +12,24 @@ import comptime;
 
 namespace checks;
 
-pure fn str_contains(hay: const u8[:], needle: const u8[:]) -> bool {
+pure fn path_eq_byte(a: u8, b: u8) -> bool {
+    let na = if a == '\\' { '/' } else { a };
+    let nb = if b == '\\' { '/' } else { b };
+    return na == nb;
+}
+
+pure fn path_contains(hay: const u8[:], needle: const u8[:]) -> bool {
     if needle.len == 0 { return true; }
     if hay.len < needle.len { return false; }
     var i: i64 = 0;
     while i + needle.len <= hay.len {
-        if hay[i..i + needle.len] == needle { return true; }
+        var ok = true;
+        var j: i64 = 0;
+        while j < needle.len {
+            if !path_eq_byte(hay[i + j], needle[j]) { ok = false; break; }
+            j += 1;
+        }
+        if ok { return true; }
         i += 1;
     }
     return false;
@@ -65,7 +77,7 @@ fn forbid_effects(file_substr: const u8[:], forbidden_kind: i64) {
         if ef.fn_ < 0 || ef.fn_ >= locs.len { continue; }
         let fn_file = decl_str(pool, locs[ef.fn_].file);
         if (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
-        if !str_contains(fn_file, file_substr) { continue; }
+        if !path_contains(fn_file, file_substr) { continue; }
         var msg: u8[>..] = [];
         format(msg, "forbidden effect (", decl_str(pool, ef.detail), ") in `",
                decl_str(pool, fns[ef.fn_].name), "` under module filter `", file_substr, "`");

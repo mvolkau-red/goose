@@ -8,4 +8,5 @@
 #include "codegen_emit.h"
 #include "codegen_stacks.h"
 #include "codegen_merge.h"
+#include "codegen_coro.h"
 #include "codegen_debugmap.h"
