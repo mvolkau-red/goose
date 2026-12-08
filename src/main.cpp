@@ -1552,6 +1552,7 @@ int Main(int argc, char **argv) {
     auto roundtrip = false, multitest = false;
     auto nobce = false, bcetest = false, bcelines = false, norfcheck = false;
     auto noz3 = false, contractsreport = false, contractstest = false, contractsmutate = false, z3bounds = false;
+    auto contracts_require_proved = false, contracts_off = false;
     auto noelide = false;
     auto stacks = false;
     auto stats = false;
@@ -1639,6 +1640,9 @@ int Main(int argc, char **argv) {
         }
         else if (arg == "--no-bce") nobce = true;
         else if (arg == "--no-z3") noz3 = true;
+        else if (arg == "--contracts=prove") { noz3 = false; contracts_require_proved = true; contracts_off = false; }
+        else if (arg == "--contracts=check") { noz3 = true; contracts_require_proved = false; contracts_off = false; }
+        else if (arg == "--contracts=off") { noz3 = true; contracts_require_proved = false; contracts_off = true; }
         else if (arg == "--contracts-report") contractsreport = true;
         else if (arg == "--contracts-test") contractstest = true;
         else if (arg == "--contracts-mutate") contractsmutate = true;
@@ -2012,8 +2016,9 @@ int Main(int argc, char **argv) {
                 }
         }
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
-        if (!noz3) {
-            Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats, msgs };
+        if (!noz3 || contracts_off) {
+            Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
+                               contracts_require_proved, contracts_off, msgs };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
         }
         // Per-line outcomes, for comparing two builds of the pass.
@@ -2187,7 +2192,7 @@ int Main(int argc, char **argv) {
         if (want_script_cache) {
             auto abs = AbsolutePath(file);
             auto key = ComptimeHashHex(cat("script1\n", abs, "\n", optlevel, "\n", nobce, "\n",
-                                           noz3, "\n", ccrequest));
+                                           noz3, "\n", contracts_off, "\n", ccrequest));
             script_dir = cat(GooseHome(), "/scripts");
             #ifdef _WIN32
                 script_bin = cat(script_dir, "/", key, ".exe");

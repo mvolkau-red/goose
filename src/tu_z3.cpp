@@ -29,6 +29,20 @@ Z3SessionPtr Z3SnapshotContracts(Ast &ast, Purity &purity, bool report, FILE *ms
 
 int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSummary *bce,
                       const Z3RunConfig &cfg) {
+    if (cfg.elide_all) {
+        function<void(Node *)> drop = [&](Node *n) {
+            if (!n) return;
+            if (auto ife = Is<IfExpr>(n); ife && ife->contract) {
+                auto b = ast.New<BoolLit>(ife->cond->line, true);
+                b->exprtype = ife->cond->exprtype;
+                ife->cond = b;
+            }
+            n->Children(drop);
+        };
+        for (auto sp : ast.fnspecs)
+            if (sp->live && sp->body) drop(sp->body);
+        return 0;
+    }
 #ifdef GOOSE_Z3
     auto anycontract = false;
     for (auto sp : ast.fnspecs)
@@ -72,9 +86,18 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
         }
         fprintf(cfg.msgs, "contracts-test: all annotations verified\n");
     }
+    if (cfg.require_proved && prover->total > prover->proven) {
+        fprintf(stderr, "contracts=prove: %d of %d contract check(s) could not be proved statically\n",
+                prover->total - prover->proven, prover->total);
+        return 1;
+    }
     return 0;
 #else
     (void)ast; (void)sess; (void)purity; (void)bce; (void)cfg;
+    if (cfg.require_proved) {
+        fprintf(stderr, "contracts=prove: built without Z3 support\n");
+        return 1;
+    }
     return 0;
 #endif
 }

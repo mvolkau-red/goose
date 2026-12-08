@@ -136,15 +136,25 @@ fn ascii_kind(i: i64) -> i64, i64 {
     return k, 1;
 }
 
-// Optional `\* @type: var : type` annotations for `tla2goose --contracts`.
+// Optional `\* @type: var : type` and `\* @sometimes PredName` annotations.
 var var_type_names: i64[>..] = [];
 var var_type_buf: u8[>..] = [];
 var var_type_off: i64[>..] = [];
 var var_type_len: i64[>..] = [];
+var sometimes_names: i64[>..] = [];
 
 fn record_var_type(cs: i64, ce: i64) {
     var p = cs;
     while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+    if starts_with(src[p..ce], "@sometimes") {
+        p += 10;
+        if p < ce && src[p] == ':' { p += 1; }
+        while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+        let sa = p;
+        while p < ce && is_id_char(src[p]) { p += 1; }
+        if p > sa { sometimes_names.push(name_id(sa, p)); }
+        return;
+    }
     if !starts_with(src[p..ce], "@type:") { return; }
     p += 6;
     while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
@@ -1089,7 +1099,11 @@ fn parse_module() {
             fence = -1;
             continue;
         }
-        if t.k == T_ID && (s == "INSTANCE" || s == "LOCAL" || s == "THEOREM") {
+        if t.k == T_ID && s == "LOCAL" {
+            pos += 1;
+            continue;
+        }
+        if t.k == T_ID && (s == "INSTANCE" || s == "THEOREM") {
             fail(t.line, str("unsupported: ", s));
         }
         if t.k != T_ID { fail(t.line, str("unexpected '", s, "' at top level")); }
@@ -1456,9 +1470,12 @@ recursive fn prime_mask(n: i64) -> u64 {
 }
 
 // ---------------------------------------------------------------- loading
-var invariants: i64[>..] = [];   // definition ids
-var constraints: i64[>..] = [];  // state constraint definition ids
-var view_def: i64 = -1;          // VIEW definition id, or -1
+var invariants: i64[>..] = [];         // definition ids
+var constraints: i64[>..] = [];        // state constraint definition ids
+var action_constraints: i64[>..] = []; // ACTION_CONSTRAINT definition ids
+var sometimes_defs: i64[>..] = [];     // \* @sometimes reachability definition ids
+var postcondition_def: i64 = -1;       // POSTCONDITION definition id, or -1
+var view_def: i64 = -1;                // VIEW definition id, or -1
 var props: i64[>..] = [];        // definition ids whose body is [][A]_v
 var tprops: i64[>..] = [];       // definition ids of the temporal properties (load_temporal expands them)
 var spec_def: i64 = -1;          // the definition of the specification
@@ -1600,7 +1617,8 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             let w = src[ts.a..ts.b];
             if ts.k == T_ID && (w == "CONSTANT" || w == "CONSTANTS") { in_const = true; ci += 1; continue; }
             if ts.k == T_ID && (w == "SPECIFICATION" || w == "INVARIANT" || w == "INVARIANTS" || w == "PROPERTY" || w == "PROPERTIES"
-                || w == "INIT" || w == "NEXT" || w == "SYMMETRY" || w == "CONSTRAINT" || w == "CONSTRAINTS" || w == "VIEW") { in_const = false; }
+                || w == "INIT" || w == "NEXT" || w == "SYMMETRY" || w == "CONSTRAINT" || w == "CONSTRAINTS"
+                || w == "ACTION_CONSTRAINT" || w == "ACTION_CONSTRAINTS" || w == "POSTCONDITION" || w == "VIEW") { in_const = false; }
             if !in_const { ci += 1; continue; }
             if ts.k != T_ID { fail(ts.line, str("cfg: unexpected '", w, "'")); }
             let cn = name_id(ts.a, ts.b);
@@ -1666,6 +1684,8 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             else if s == "CONSTANT" || s == "CONSTANTS" { mode = 6; }
             else if s == "CONSTRAINT" || s == "CONSTRAINTS" { mode = 7; }
             else if s == "VIEW" { mode = 8; }
+            else if s == "ACTION_CONSTRAINT" || s == "ACTION_CONSTRAINTS" { mode = 9; }
+            else if s == "POSTCONDITION" { mode = 10; }
             else if s == "SYMMETRY" { fail(toks[i].line, str("cfg: unsupported ", s)); }
             else if mode == 1 { spec = def_named(s); }
             else if mode == 4 { cfg_init = def_named(s); }
@@ -1673,6 +1693,8 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             else if mode == 2 { invariants.push(def_named(s)); }
             else if mode == 7 { constraints.push(def_named(s)); }
             else if mode == 8 { view_def = def_named(s); }
+            else if mode == 9 { action_constraints.push(def_named(s)); }
+            else if mode == 10 { postcondition_def = def_named(s); }
             else if mode == 3 {
                 let d = def_named(s);
                 if nodes[defs[d].body].k == N_BOXACT { props.push(d); }
@@ -1702,5 +1724,11 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
         if cfg_init < 0 || cfg_next < 0 { fail(0, "cfg needs SPECIFICATION, or INIT and NEXT"); }
         init_n = defs[cfg_init].body;
         next_n = defs[cfg_next].body;
+    }
+    sometimes_defs.clear();
+    for sn in sometimes_names {
+        let d = def_in(root_inst, sn);
+        if d < 0 { fail(0, str("@sometimes: undefined operator ", name_text(sn))); }
+        sometimes_defs.push(d);
     }
 }

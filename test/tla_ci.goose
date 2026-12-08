@@ -1,0 +1,82 @@
+// Goose-native CI verification runner for all external TLA+ specs verifying Goose itself:
+//   - docs/design/par_pool.tla (spin-then-futex par for pool)
+//   - docs/design/tla_bfs_sharded.tla (owner-sharded distributed BFS)
+//   - docs/design/cache_and_lsp.tla (atomic cache publication & LSP cancellation + @sometimes)
+//   - docs/design/addressed_queues.tla (Fault="none" + killing all 7 seeded faults!)
+//
+// Usage: goose run test/tla_ci.goose -- <tlc_exe_path>
+import std;
+import os;
+import proc;
+import fs;
+import test;
+
+fn check_spec_ok(t: test::Suite&, tlc: const u8[:], label: const u8[:], spec: const u8[:], cfg: const u8[:]) {
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let code = proc::run3(tlc, spec, cfg, out, err);
+    test::check(t, label, code == 0 && test::contains(out, "No error has been found"), str("code=", code, " ", out, err));
+}
+
+fn check_seeded_fault(t: test::Suite&, tlc: const u8[:], tmp_dir: const u8[:], fault: const u8[:]) {
+    var cfg_path: u8[>..] = [];
+    fs::join(cfg_path, tmp_dir, str("aq_", fault, ".cfg"));
+    var body: u8[>..] = [];
+    format(body, "SPECIFICATION Spec\nCONSTANTS\n    NW = 3\n    Limit = 1\n    Budget = 1\n    Fault = \"", fault, "\"\nINVARIANTS\n    TypeOK NoWrongWorker NoLostMessage NoDuplicate Bounded FIFO DoorbellExact NoStranded\nPROPERTIES\n    NoLostWakeup Termination EventuallyReceived\n");
+    let _ = write_file(cfg_path, body);
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let code = proc::run3(tlc, "docs/design/addressed_queues.tla", cfg_path, out, err);
+    test::check(t, str("addressed_queues kills fault: ", fault),
+                code == 12 && (test::contains(out, "Error:") || test::contains(out, "violated")),
+                str("code=", code, " out=", out));
+}
+
+fn main() {
+    let av = args();
+    var tlc: u8[>..] = [];
+    if av.len > 1 { tlc.append(av[1]); } else { tlc.append("build_win/tlc.exe"); }
+
+    var t = test::begin();
+
+    check_spec_ok(t, tlc, "par_pool.tla verified (0 errors)",
+                  "docs/design/par_pool.tla", "docs/design/par_pool.cfg");
+    check_spec_ok(t, tlc, "tla_bfs_sharded.tla verified (0 errors)",
+                  "docs/design/tla_bfs_sharded.tla", "docs/design/tla_bfs_sharded.cfg");
+    check_spec_ok(t, tlc, "cache_and_lsp.tla verified (+ @sometimes reachability)",
+                  "docs/design/cache_and_lsp.tla", "docs/design/cache_and_lsp.cfg");
+    check_spec_ok(t, tlc, "addressed_queues.tla (Fault=none) verified (0 errors)",
+                  "docs/design/addressed_queues.tla", "docs/design/addressed_queues.cfg");
+
+    var tmp_dir: u8[>..] = [];
+    var td: u8[>..] = [];
+    let _ = temp_dir(td);
+    fs::join(tmp_dir, td, "goose_tla_ci_faults");
+    let _ = make_dir(tmp_dir);
+
+    check_seeded_fault(t, tlc, tmp_dir, "typed_queue");
+    check_seeded_fault(t, tlc, tmp_dir, "wake_before_link");
+    check_seeded_fault(t, tlc, tmp_dir, "skip_wake_awake");
+    check_seeded_fault(t, tlc, tmp_dir, "refused_dropped");
+    check_seeded_fault(t, tlc, tmp_dir, "drain_after_check");
+    check_seeded_fault(t, tlc, tmp_dir, "bcast_signal_one");
+    check_seeded_fault(t, tlc, tmp_dir, "no_recheck");
+
+    // Verify @sometimes catches an UNREACHABLE predicate!
+    var bad_tla: u8[>..] = [];
+    var bad_cfg: u8[>..] = [];
+    fs::join(bad_tla, tmp_dir, "UnreachableSometimes.tla");
+    fs::join(bad_cfg, tmp_dir, "UnreachableSometimes.cfg");
+    let _ = write_file(bad_tla, "---- MODULE UnreachableSometimes ----\nEXTENDS Naturals\nVARIABLES x\nInit == x = 0\nNext == x' = IF x < 2 THEN x + 1 ELSE 2\nInv == x <= 2\n\\* @sometimes NeverTrue\nNeverTrue == x = 99\nSpec == Init /\\ [][Next]_x\n====\n");
+    let _ = write_file(bad_cfg, "SPECIFICATION Spec\nINVARIANT Inv\n");
+    var out5: u8[>..] = [];
+    var err5: u8[>..] = [];
+    let c5 = proc::run3(tlc, bad_tla, bad_cfg, out5, err5);
+    test::check(t, "@sometimes catches unreachable predicate",
+                c5 == 12 && test::contains(out5, "Sometimes property NeverTrue was never reached"),
+                str("code=", c5, " out=", out5));
+
+    let _ = fs::remove_tree(tmp_dir);
+    let rc = test::finish(t, "tla_ci");
+    if rc != 0 { exit(rc); }
+}

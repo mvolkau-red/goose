@@ -97,7 +97,30 @@ recursive fn hook_ebits() -> u64 {
     return b;
 }
 fn hook_var_value(v: i64, st: i64[:]) -> i64 { st[v] }
-fn hook_rule_name(kind: i64, i: i64) -> const u8[:] { name_text(defs[i].name) }
+fn hook_rule_name(kind: i64, i: i64) -> const u8[:] {
+    if kind == 3 { return name_text(defs[sometimes_defs[i]].name); }
+    return name_text(defs[i].name);
+}
+
+recursive fn hook_sometimes() -> u64 {
+    var b: u64 = 0;
+    for i in 0..sometimes_defs.len {
+        if i < 64 && ((sometimes_hit >> (i as! u64)) & 1) == 0 {
+            if eval_bool(defs[sometimes_defs[i]].body, -1) { b |= (1 as u64) << (i as! u64); }
+        }
+    }
+    return b;
+}
+
+recursive fn hook_action_constraint() -> bool {
+    for d in action_constraints { if !eval_bool(defs[d].body, -1) { return false; } }
+    return true;
+}
+
+recursive fn hook_postcondition() -> bool {
+    if postcondition_def < 0 { return true; }
+    return eval_bool(defs[postcondition_def].body, -1);
+}
 
 recursive fn hook_inv() -> i64 {
     for d in invariants { if !eval_bool(defs[d].body, -1) { return d; } }
@@ -459,6 +482,8 @@ fn main() {
     load_temporal();
     live_checks = lps.len;
     live_fair = lfs.len;
+    sometimes_count = sometimes_defs.len;
+    sometimes_hit = 0;
     for p in lps { live_kind.push(p.kind); }
     for i in 0..lfs.len {
         let bit = (1 as u32) << (i as! u32);

@@ -45,6 +45,8 @@ var chk_ver: i64 = 0;
 //                 state st of nv slots (a variable can be spread over several slots)
 // raw_slot[s]   : slot s holds a raw number, not a value id (a worker's ids are not translated)
 var raw_slot: bool[>..] = [];
+var sometimes_count: i64 = 0;    // number of `\* @sometimes` reachability predicates (<= 64)
+var sometimes_hit: u64 = 0;      // bit i set once sometimes predicate i held in any visited state
 var trace_mode = false;
 var trace_target: i64[>..] = [];
 var trace_matched = false;
@@ -262,7 +264,10 @@ recursive fn failing_invariant() -> i64 {
         let save_init = initmode;
         initmode = false;
         let bad = hook_inv();
-        if bad < 0 && live_checks > 0 { last_sbits = hook_sbits(); }
+        if bad < 0 {
+            if sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
+            if live_checks > 0 { last_sbits = hook_sbits(); }
+        }
         initmode = save_init;
         return bad;
     }
@@ -272,7 +277,10 @@ recursive fn failing_invariant() -> i64 {
     let save_init = initmode;
     initmode = false;
     let bad = hook_inv();
-    if bad < 0 && live_checks > 0 { last_sbits = hook_sbits(); }
+    if bad < 0 {
+        if sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
+        if live_checks > 0 { last_sbits = hook_sbits(); }
+    }
     initmode = save_init;
     for v in 0..nv { nxt[v] = cur[v]; cur[v] = sav[v]; }
     cur_ver += 1;
@@ -299,7 +307,7 @@ var sdepth: u32[>..] = [];
 struct ShardInit { nw: i64, peers: i64[] }
 struct ShardMsg { kind: i64, count: i64, words: u32[] }
 struct ShardReport { wid: i64, kind: i64, gen: i64, distinct: i64, max_depth: i64,
-                     sent: i64, recv: i64, vio_kind: i64, vio_rule: i64, vstate: u32[] }
+                     sent: i64, recv: i64, some_hit: u64, vio_kind: i64, vio_rule: i64, vstate: u32[] }
 
 fn shard_flush_peer(ow: i64) {
     let cnt = shard_out_cnt[ow];
@@ -340,6 +348,7 @@ recursive fn emit() {
     }
     nxt_ver += 1;
     if !hook_constraint() { return; }
+    if !initmode && !hook_action_constraint() { return; }
     wgen += 1;
     nsucc += 1;
     ord += 1;
@@ -417,7 +426,7 @@ recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
 struct PackSpec { bits: u32[] }
 struct ValDelta { vstart: i64, vals: u32[] }
 struct Job { first: i64, n: i64, has_pack: i64, has_delta: i64, rows: u32[] }   // rows: the n states, packed
-struct Batch { wid: i64, first: i64, gen: i64, vbase: i64, vfrom: i64, vio_kind: i64, vio_parent: i64, vio_ord: i64, vio_rule: i64,
+struct Batch { wid: i64, first: i64, gen: i64, vbase: i64, vfrom: i64, some_hit: u64, vio_kind: i64, vio_parent: i64, vio_ord: i64, vio_rule: i64,
                vals: u32[], succ: u32[], vstate: u32[] }
 
 var worker_ids: i64[>..] = [];
@@ -516,7 +525,7 @@ thread_fn worker(wid: i64) {
         sent = vh.len;
         var vs: u32[>..] = [];
         for x in vio_state { vs.push(x as! u32); }
-        let _ = mput(-1, Batch { wid: wid, first: job.first, gen: wgen, vbase: base, vfrom: vfrom, vio_kind: vio_kind, vio_parent: vio_parent, vio_ord: vio_ord,
+        let _ = mput(-1, Batch { wid: wid, first: job.first, gen: wgen, vbase: base, vfrom: vfrom, some_hit: sometimes_hit, vio_kind: vio_kind, vio_parent: vio_parent, vio_ord: vio_ord,
                      vio_rule: vio_rule, vals: copy(vals), succ: copy(wout), vstate: copy(vs) });
         vio_kind = 0;   // reported; this worker carries on with later jobs across all BFS levels
     }
@@ -769,6 +778,7 @@ fn run_level(from: i64, to: i64, max_workers: i64) {
         let b = mget<Batch>();
         decode_values(b);
         generated += b.gen;
+        sometimes_hit |= b.some_hit;
         if b.vio_kind != 0 {
             var st: i64[>..] = [];
             for sv in 0..b.vstate.len { st.push(slot_gid(b.wid, b.vbase, sv, b.vstate[sv])); }
@@ -817,7 +827,7 @@ fn shard_send_report(kind: i64) {
     for x in vio_state { vs.push(x as! u32); }
     let _ = mput(-1, ShardReport {
         wid: shard_wid, kind: kind, gen: wgen, distinct: nstates, max_depth: shard_max_depth,
-        sent: shard_sent, recv: shard_recv, vio_kind: vio_kind, vio_rule: vio_rule, vstate: copy(vs)
+        sent: shard_sent, recv: shard_recv, some_hit: sometimes_hit, vio_kind: vio_kind, vio_rule: vio_rule, vstate: copy(vs)
     });
 }
 
@@ -931,6 +941,19 @@ thread_fn shard_worker(wid: i64) {
     }
 }
 
+fn check_post_search() {
+    for i in 0..sometimes_count {
+        if i < 64 && ((sometimes_hit >> (i as! u64)) & 1) == 0 {
+            print("Error: Sometimes property ", hook_rule_name(3, i), " was never reached.");
+            exit(12);
+        }
+    }
+    if !hook_postcondition() {
+        print("Error: Postcondition is violated.");
+        exit(12);
+    }
+}
+
 fn search_sharded(workers: i64, init_gen: i64) {
     var peers: i64[>..] = [];
     for w in 0..workers { peers.push(thread_spawn(shard_worker, w)); }
@@ -990,6 +1013,7 @@ fn search_sharded(workers: i64, init_gen: i64) {
         w_gen[rep.wid] = rep.gen;
         w_dist[rep.wid] = rep.distinct;
         w_depth[rep.wid] = rep.max_depth;
+        sometimes_hit |= rep.some_hit;
         if rep.kind == 1 {
             probe_acks += 1;
             if probe_acks == workers {
@@ -1033,6 +1057,7 @@ fn search_sharded(workers: i64, init_gen: i64) {
     }
     for p in peers { let _ = mput(p, ShardMsg { kind: 2, count: 0, words: [] }); }
     for p in peers { thread_wait(p); }
+    check_post_search();
     generated = init_gen;
     nstates = 0;
     var depth: i64 = 0;
@@ -1098,6 +1123,7 @@ fn search(workers_asked: i64) {
     }
     stop_workers();
     if live_checks > 0 { live_check(); }
+    check_post_search();
     t_end = clock();
     print("Model checking completed. No error has been found.");
     print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");

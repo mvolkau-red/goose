@@ -339,8 +339,13 @@ struct ParCheck {
                         Error(n->line, cat(body(), " cannot make the growable local `", d->name,
                                            "`: no data stack stands behind a pool thread, and a lane has no stack"));
             }
-            if (auto r = Is<Return>(n); r && r->target == sp->sf)
-                Error(n->line, cat("a return cannot leave a ", what, ": end the iteration with `continue`"));
+            if (auto r = Is<Return>(n)) {
+                auto escapes = !r->target || r->target == sp->sf;
+                for (auto p = sp->lexparent; p && !escapes; p = p->lexparent)
+                    if (p->sf == r->target) escapes = true;
+                if (escapes)
+                    Error(n->line, cat("a return cannot leave a ", what, ": end the iteration with `continue`"));
+            }
             if (Is<Break>(n) && loops == 0)
                 Error(n->line, cat("a break cannot leave a ", what, ": end the iteration with `continue`"));
             if (auto c = Is<Call>(n)) {

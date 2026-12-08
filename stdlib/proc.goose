@@ -28,6 +28,13 @@ fn run_opts(argv: const u8[:], cwd: const u8[:], env: const u8[:],
     return exec_raw(argv, cwd, env, timeout_ms, out, err);
 }
 
+// Runs a subprocess from a slice of argument strings (zero manual push_arg boilerplate).
+fn run_args(av: (const u8[:])[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
+    var buf: u8[>..] = [];
+    for a in av { push_arg(buf, a); }
+    return exec_raw(buf, "", "", 0, out, err);
+}
+
 // Convenience helpers for common 1-to-4-argument invocations.
 fn run2(a0: const u8[:], a1: const u8[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
     var argv: u8[>..] = [];

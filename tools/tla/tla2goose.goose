@@ -2718,6 +2718,51 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     }
     prog.append("return -1;\n}\n");
 
+    for i in 0..sometimes_defs.len {
+        begin_fn(str("gen_some", i), " -> bool", defs[sometimes_defs[i]].body);
+        g_assigned = 0;
+        g_cur = 3;
+        let bk, bx = gx(defs[sometimes_defs[i]].body, -1);
+        g.append("return ");
+        wbool(bk, bx);
+        g.append(";\n");
+        end_fn();
+        g_cur = 0;
+    }
+    prog.append("\nfn hook_sometimes() -> u64 {\nvar b: u64 = 0;\n");
+    for i in 0..sometimes_defs.len {
+        if i < 64 {
+            format(prog, "if ((sometimes_hit >> ", i, ") & 1) == 0 && gen_some", i, "() { b |= (1 as u64) << ", i, "; }\n");
+        }
+    }
+    prog.append("return b;\n}\n");
+    for i in 0..action_constraints.len {
+        begin_fn(str("gen_ac", i), " -> bool", defs[action_constraints[i]].body);
+        g_assigned = g_all;
+        g_in_prop = true;
+        let ak, ax = gx(defs[action_constraints[i]].body, -1);
+        g.append("return ");
+        wbool(ak, ax);
+        g.append(";\n");
+        end_fn();
+    }
+    g_in_prop = false;
+    prog.append("\nfn hook_action_constraint() -> bool {\n");
+    for i in 0..action_constraints.len { format(prog, "if !gen_ac", i, "() { return false; }\n"); }
+    prog.append("return true;\n}\n");
+    if postcondition_def >= 0 {
+        begin_fn("gen_post", " -> bool", defs[postcondition_def].body);
+        g_assigned = 0;
+        let pk, px = gx(defs[postcondition_def].body, -1);
+        g.append("return ");
+        wbool(pk, px);
+        g.append(";\n");
+        end_fn();
+        prog.append("\nfn hook_postcondition() -> bool { return gen_post(); }\n");
+    } else {
+        prog.append("\nfn hook_postcondition() -> bool { return true; }\n");
+    }
+
     // properties [A]_v: holds when v is unchanged or A holds. A known-true Next on the left
     // of ⇒ is dropped: every step the search checks is a step of Next.
     for i in 0..props.len {
@@ -2800,7 +2845,9 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     prog.append("\nfn hook_var_name(v: i64) -> const u8[:] {\nmatch v {\n");
     for v in 0..nv { format(prog, v, " => \"", name_text(var_names[v]), "\",\n"); }
     prog.append("_ => \"\",\n}\n}\n");
-    prog.append("\nfn hook_rule_name(kind: i64, i: i64) -> const u8[:] {\nif kind == 1 {\nreturn match i {\n");
+    prog.append("\nfn hook_rule_name(kind: i64, i: i64) -> const u8[:] {\nif kind == 3 {\nreturn match i {\n");
+    for i in 0..sometimes_defs.len { format(prog, i, " => \"", name_text(defs[sometimes_defs[i]].name), "\",\n"); }
+    prog.append("_ => \"\",\n};\n}\nif kind == 1 {\nreturn match i {\n");
     for i in 0..invariants.len { format(prog, i, " => \"", name_text(defs[invariants[i]].name), "\",\n"); }
     prog.append("_ => \"\",\n};\n}\nreturn match i {\n");
     for i in 0..props.len { format(prog, i, " => \"", name_text(defs[props[i]].name), "\",\n"); }
@@ -2841,7 +2888,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     for v in 0..nv { mark_raw(vinfo[v].shape, vinfo[v].slot); }
     for s in 0..ns { if raw_slot_mark[s] { head.append("raw_slot.push(true);\n"); } else { head.append("raw_slot.push(false);\n"); } }
     for s in 0..ns { format(head, "slot_bits.push(", slot_w[s], ");\n"); }
-    format(head, "live_checks = ", lps.len, ";\nlive_fair = ", lfs.len, ";\n");
+    format(head, "live_checks = ", lps.len, ";\nlive_fair = ", lfs.len, ";\nsometimes_count = ", sometimes_defs.len, ";\nsometimes_hit = 0;\n");
     for c in 0..lps.len { format(head, "live_kind.push(", lps[c].kind, ");\n"); }
     for i in 0..lfs.len {
         format(head, if lfs[i].kind == 0 { "live_wf" } else if lfs[i].kind == 1 { "live_sf" } else { "live_forbid" }, " |= ", 1 << i, ";\n");

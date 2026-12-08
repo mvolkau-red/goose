@@ -52,11 +52,24 @@ struct ContractProver {
 
     // The symbolic state of the path being walked.
     struct State {
-        map<VarDef *, Z3_ast> vals;   // known values of scalar variables
-        map<VarDef *, Z3_ast> lens;   // known lengths of array variables
-        map<VarDef *, VarDef *> alias; // `let r .= x` / `.= &x`: r reads x
-        vector<Z3_ast> pc;            // the path condition, as conjuncts
+        map<VarDef *, Z3_ast> vals;            // known values of scalar variables
+        map<VarDef *, Z3_ast> lens;            // known lengths of array variables
+        map<pair<VarDef *, int>, Z3_ast> fields; // known scalar fields of struct variables
+        map<VarDef *, Z3_ast> arrs;            // QF_ABV array models (bv64 -> elem sort)
+        map<VarDef *, VarDef *> alias;         // `let r .= x` / `.= &x`: r reads x
+        vector<Z3_ast> pc;                     // the path condition, as conjuncts
     };
+    void EraseFieldsOf(VarDef *v) {
+        for (auto it = st.fields.lower_bound({ v, 0 }); it != st.fields.end() && it->first.first == v;)
+            it = st.fields.erase(it);
+    }
+    void EraseVar(VarDef *v) {
+        if (!v) return;
+        st.vals.erase(v);
+        st.lens.erase(v);
+        st.arrs.erase(v);
+        EraseFieldsOf(v);
+    }
     State st;
     // Purity verdicts (purity.h): a call of a pure function is an uninterpreted function of its
     // arguments, the same value for the same arguments, and forgets nothing.
@@ -371,7 +384,7 @@ struct ContractProver {
         auto all = ef.opaque || ef.intopaque;
         for (auto j : ef.params) all = all || j >= (int)s.an.size();
         for (auto j : ef.intparams) all = all || j >= (int)s.an.size();
-        auto forget = [&](VarDef *v) { if (v) { v = Target(v); st.vals.erase(v); st.lens.erase(v); } };
+        auto forget = [&](VarDef *v) { if (v) EraseVar(Target(v)); };
         if (all) {
             ForgetEffects();
             for (auto a : s.an) forget(RootVar(a));
@@ -641,7 +654,31 @@ struct ContractProver {
     void ForgetEffects() {
         for (auto it = st.vals.begin(); it != st.vals.end();)
             it = it->first->isglobal ? st.vals.erase(it) : std::next(it);
+        for (auto it = st.fields.begin(); it != st.fields.end();)
+            it = it->first.first->isglobal ? st.fields.erase(it) : std::next(it);
+        for (auto it = st.arrs.begin(); it != st.arrs.end();)
+            it = it->first->isglobal ? st.arrs.erase(it) : std::next(it);
         st.lens.clear();
+    }
+
+    Z3_ast FieldOf(VarDef *v, int fidx, TypeExpr *t) {
+        auto key = pair<VarDef *, int> { v, fidx };
+        auto it = st.fields.find(key);
+        if (it != st.fields.end()) return it->second;
+        auto f = Fresh(t, string(v->name).c_str());
+        if (f) st.fields[key] = f;
+        return f;
+    }
+
+    Z3_ast ArrayOf(VarDef *v, Z3_sort esort) {
+        auto it = st.arrs.find(v);
+        if (it != st.arrs.end() && Z3_get_array_sort_range(c, Z3_get_sort(c, it->second)) == esort)
+            return it->second;
+        auto asort = Z3_mk_array_sort(c, Z3_mk_bv_sort(c, 64), esort);
+        auto a = Z3_mk_fresh_const(c, string(v->name).c_str(), asort);
+        st.arrs[v] = a;
+        if (freshlog) freshlog->push_back(a);
+        return a;
     }
 
     // An integer value widened (by its type's signedness) or cut to 64 bits.
@@ -720,6 +757,10 @@ struct ContractProver {
                         return w == 64 ? l : Z3_mk_extract(c, w - 1, 0, l);
                     }
                 }
+                if (d->IsField() && SortOf(n->exprtype)) {
+                    auto id = Is<Ident>(StripRef(d->obj));
+                    if (id && id->vdef) return FieldOf(Target(id->vdef), d->fieldidx, n->exprtype);
+                }
                 return Fresh(n->exprtype);
             }
             case NK_Block: {
@@ -771,7 +812,8 @@ struct ContractProver {
                 }
                 ForgetEffects();
                 for (auto a : call->args)   // an argument passed by reference may be written
-                    if (auto v = RootVar(a)) { st.vals.erase(v); st.lens.erase(v); }
+                    if (auto v = RootVar(a)) EraseVar(Target(v));
+                if (arr) st.arrs.erase(arr);
                 if (arr && newlen) st.lens[arr] = newlen;
                 return Fresh(n->exprtype, "call");
             }
@@ -819,7 +861,13 @@ struct ContractProver {
                 auto ix = static_cast<Index *>(n);
                 if (!Is<Ident>(ix->obj)) { Havoc(n); return Fresh(n->exprtype); }
                 IndexCheck(ix);
-                return Fresh(n->exprtype);   // element values are not modeled
+                auto es = SortOf(n->exprtype);
+                auto id = static_cast<Ident *>(ix->obj);
+                if (es && id->vdef) {
+                    auto idx64 = To64(E(ix->idx), ix->idx);
+                    if (idx64) return Z3_mk_select(c, ArrayOf(Target(id->vdef), es), idx64);
+                }
+                return Fresh(n->exprtype);
             }
             default:
                 Havoc(n);
@@ -940,9 +988,9 @@ struct ContractProver {
         function<void(Node *)> walk = [&](Node *x) {
             if (!x) return;
             Step();
-            if (auto a = Is<Assign>(x)) { if (auto v = RootVar(a->lval)) { st.vals.erase(v); st.lens.erase(v); } }
-            if (auto id = Is<IncDec>(x)) { if (auto v = RootVar(id->lval)) st.vals.erase(v); }
-            if (auto d = Is<VarDecl>(x)) for (auto v : d->defs) if (v) st.vals.erase(v);
+            if (auto a = Is<Assign>(x)) { if (auto v = RootVar(a->lval)) EraseVar(Target(v)); }
+            if (auto id = Is<IncDec>(x)) { if (auto v = RootVar(id->lval)) EraseVar(Target(v)); }
+            if (auto d = Is<VarDecl>(x)) for (auto v : d->defs) if (v) EraseVar(v);
             if (auto cl = Is<Call>(x)) {
                 Site site;
                 if (SiteOf(cl, site)) ForgetByEffects(site); else ForgetEffects();
@@ -974,22 +1022,66 @@ struct ContractProver {
                 // Each initializer once (evaluating one twice doubles the work per level of
                 // nesting); `let a, b = f()` gives no modeled values.
                 vector<Z3_ast> vals;
-                for (auto init : d->inits) vals.push_back(E(init));
+                for (auto init : d->inits)
+                    vals.push_back((Is<StructLit>(init) || Is<ArrayLit>(init)) ? nullptr : E(init));
                 for (size_t i = 0; i < d->defs.size(); i++) {
                     auto v = d->defs[i];
                     if (!v) continue;
-                    auto val = d->inits.size() == d->defs.size() ? WidenTo(vals[i], d->inits[i], v->type) : nullptr;
-                    if (val) st.vals[v] = val; else st.vals.erase(v);
-                    // an array literal's length: [a, b] or [v; n]
-                    auto al = d->inits.size() == d->defs.size() ? Is<ArrayLit>(d->inits[i]) : nullptr;
+                    EraseVar(v);
+                    auto init = d->inits.size() == d->defs.size() ? d->inits[i] : nullptr;
+                    if (auto sl = init ? Is<StructLit>(init) : nullptr; sl && sl->sinst) {
+                        for (size_t fi = 0; fi < sl->sinst->st->fields.size(); fi++) {
+                            if (sl->sinst->st->fields[fi].ispad) continue;
+                            auto finit = sl->InitFor((int)fi);
+                            auto fval = finit ? E(finit) : nullptr;
+                            if (fval && fi < sl->sinst->ftypes.size() && SortOf(sl->sinst->ftypes[fi])) {
+                                auto wv = WidenTo(fval, finit, sl->sinst->ftypes[fi]);
+                                if (wv) st.fields[{ v, (int)fi }] = wv;
+                            }
+                        }
+                        continue;
+                    }
+                    // Struct variable copy (`var q = p`): propagate all known scalar fields.
+                    if (auto sid = init ? Is<Ident>(init) : nullptr; sid && sid->vdef && v->type && v->type->kind == TY_STRUCT) {
+                        auto sv = Target(sid->vdef);
+                        vector<pair<int, Z3_ast>> copied;
+                        for (auto it = st.fields.lower_bound({ sv, 0 }); it != st.fields.end() && it->first.first == sv; ++it)
+                            copied.push_back({ it->first.second, it->second });
+                        for (auto &[fi, fv] : copied) st.fields[{ v, fi }] = fv;
+                    }
+                    auto val = init ? WidenTo(vals[i], init, v->type) : nullptr;
+                    if (val) st.vals[v] = val;
+                    // an array literal's length & QF_ABV element model: [a, b] or [v; n]
+                    auto al = init ? Is<ArrayLit>(init) : nullptr;
                     if (al && !al->capexpr) {
+                        auto bv64 = Z3_mk_bv_sort(c, 64);
                         auto n64 = al->fillcount ? To64(E(al->fillcount), al->fillcount)
-                                                 : Z3_mk_int64(c, (int64_t)al->elems.size(), Z3_mk_bv_sort(c, 64));
-                        if (n64) st.lens[v] = n64; else st.lens.erase(v);
-                    } else if (lastlen && lastcall == d->inits[i] && d->inits.size() == d->defs.size()) {
+                                                 : Z3_mk_int64(c, (int64_t)al->elems.size(), bv64);
+                        if (n64) st.lens[v] = n64;
+                        auto et = v->type && v->type->kind == TY_ARRAY ? v->type->arr->sub : nullptr;
+                        auto es = SortOf(et);
+                        if (es) {
+                            if (al->fillval) {
+                                auto fv = WidenTo(E(al->fillval), al->fillval, et);
+                                if (fv && Z3_get_sort(c, fv) == es)
+                                    st.arrs[v] = Z3_mk_const_array(c, bv64, fv);
+                            } else if (al->elems.size() <= 32) {
+                                auto arr = Z3_mk_fresh_const(c, "arrinit", Z3_mk_array_sort(c, bv64, es));
+                                auto ok = true;
+                                for (size_t ei = 0; ei < al->elems.size(); ei++) {
+                                    auto ev = WidenTo(E(al->elems[ei]), al->elems[ei], et);
+                                    if (!ev || Z3_get_sort(c, ev) != es) { ok = false; break; }
+                                    arr = Z3_mk_store(c, arr, Z3_mk_int64(c, (int64_t)ei, bv64), ev);
+                                }
+                                if (ok) st.arrs[v] = arr;
+                            } else {
+                                Havoc(al);
+                            }
+                        } else {
+                            Havoc(al);
+                        }
+                    } else if (lastlen && lastcall == init && init) {
                         st.lens[v] = lastlen;   // `let a = f(..)`: what f's ensures say of a's length
-                    } else {
-                        st.lens.erase(v);
                     }
                 }
                 return true;
@@ -1000,13 +1092,50 @@ struct ContractProver {
                 auto id = Is<Ident>(a->lval);
                 auto v = RootVar(a->lval);
                 if (!v) return true;
-                // xs[i] = ...: the index is judged; an element write leaves xs's length alone.
+                // xs[i] = ...: the index is judged; an element write updates QF_ABV array model & leaves length alone.
                 if (auto ix = Is<Index>(a->lval); ix && Is<Ident>(ix->obj) && !a->pointee) {
                     IndexCheck(ix);
-                    st.vals.erase(v);
+                    auto tv = Target(v);
+                    auto es = SortOf(a->lval->exprtype);
+                    auto idx64 = es ? To64(E(ix->idx), ix->idx) : nullptr;
+                    Z3_ast val = nullptr;
+                    if (es && idx64 && a->op == T_ASSIGN && rhs)
+                        val = WidenTo(rhs, a->rhs, a->lval->exprtype);
+                    if (val && Z3_get_sort(c, val) == es)
+                        st.arrs[tv] = Z3_mk_store(c, ArrayOf(tv, es), idx64, val);
+                    else
+                        st.arrs.erase(tv);
+                    st.vals.erase(tv);
                     return true;
                 }
-                if (!id || a->pointee) { st.vals.erase(v); st.lens.erase(v); return true; }
+                // s.f = ... (or s.f += ...): update just field f on struct s without erasing other fields.
+                if (auto dot = Is<Dot>(a->lval); dot && dot->IsField() && !a->pointee) {
+                    if (auto sid = Is<Ident>(StripRef(dot->obj)); sid && sid->vdef) {
+                        auto tv = Target(sid->vdef);
+                        auto key = pair<VarDef *, int> { tv, dot->fieldidx };
+                        Z3_ast val = nullptr;
+                        if (a->op == T_ASSIGN) val = WidenTo(rhs, a->rhs, a->lval->exprtype);
+                        else if (rhs) {
+                            auto cur = FieldOf(tv, dot->fieldidx, a->lval->exprtype);
+                            static const map<TType, TType> base = {
+                                {T_PLUSEQ, T_PLUS}, {T_MINUSEQ, T_MINUS}, {T_MULEQ, T_MUL}, {T_DIVEQ, T_DIV},
+                                {T_MODEQ, T_MOD}, {T_ANDEQ, T_BITAND}, {T_OREQ, T_BITOR}, {T_XOREQ, T_XOR},
+                                {T_SHLEQ, T_SHL}, {T_SHREQ, T_SHR}};
+                            auto bo = base.find(a->op);
+                            if (cur && bo != base.end()) {
+                                if (IsBv(cur) && IsBv(rhs) && Width(rhs) < Width(cur))
+                                    rhs = Widen(rhs, Unsigned(a->rhs), Width(cur));
+                                Overflow(bo->second, cur, rhs, a->lval->exprtype, a->nochk, a->line);
+                                val = BinOp(bo->second, cur, rhs, Unsigned(a->lval));
+                            }
+                        }
+                        if (val) st.fields[key] = val; else st.fields.erase(key);
+                        return true;
+                    }
+                }
+                if (!id || a->pointee) { EraseVar(Target(v)); return true; }
+                EraseFieldsOf(Target(v));
+                st.arrs.erase(Target(v));
                 Z3_ast val = nullptr;
                 if (a->op == T_ASSIGN) val = WidenTo(rhs, a->rhs, a->lval->exprtype);
                 else if (rhs) {
@@ -1029,12 +1158,25 @@ struct ContractProver {
             case NK_IncDec: {
                 auto d = static_cast<IncDec *>(n);
                 auto v = RootVar(d->lval);
+                if (auto dot = Is<Dot>(d->lval); dot && dot->IsField()) {
+                    if (auto sid = Is<Ident>(StripRef(dot->obj)); sid && sid->vdef) {
+                        auto tv = Target(sid->vdef);
+                        auto cur = FieldOf(tv, dot->fieldidx, d->lval->exprtype);
+                        if (cur && IsBv(cur)) {
+                            auto one = Z3_mk_int64(c, 1, Z3_get_sort(c, cur));
+                            Overflow(d->op == T_INC ? T_PLUS : T_MINUS, cur, one, d->lval->exprtype, d->nochk, d->line);
+                            st.fields[{ tv, dot->fieldidx }] =
+                                d->op == T_INC ? Z3_mk_bvadd(c, cur, one) : Z3_mk_bvsub(c, cur, one);
+                        } else st.fields.erase({ tv, dot->fieldidx });
+                        return true;
+                    }
+                }
                 auto cur = Is<Ident>(d->lval) ? E(d->lval) : nullptr;
                 if (v && cur && IsBv(cur)) {
                     auto one = Z3_mk_int64(c, 1, Z3_get_sort(c, cur));
                     Overflow(d->op == T_INC ? T_PLUS : T_MINUS, cur, one, d->lval->exprtype, d->nochk, d->line);
                     st.vals[v] = d->op == T_INC ? Z3_mk_bvadd(c, cur, one) : Z3_mk_bvsub(c, cur, one);
-                } else if (v) st.vals.erase(v);
+                } else if (v) EraseVar(Target(v));
                 return true;
             }
             case NK_IfExpr: return If(static_cast<IfExpr *>(n));
@@ -1303,6 +1445,20 @@ struct ContractProver {
             auto it = st.lens.find(v);
             if (it != st.lens.end() && it->second == l) m.lens[v] = l;
         }
+        for (auto &[k, x] : thenst.fields) {
+            auto it = st.fields.find(k);
+            if (it == st.fields.end()) continue;
+            if (x == it->second) m.fields[k] = x;
+            else if (IsBool(cond) && Z3_get_sort(c, x) == Z3_get_sort(c, it->second))
+                m.fields[k] = Z3_mk_ite(c, cond, x, it->second);
+        }
+        for (auto &[v, a] : thenst.arrs) {
+            auto it = st.arrs.find(v);
+            if (it == st.arrs.end()) continue;
+            if (a == it->second) m.arrs[v] = a;
+            else if (IsBool(cond) && Z3_get_sort(c, a) == Z3_get_sort(c, it->second))
+                m.arrs[v] = Z3_mk_ite(c, cond, a, it->second);
+        }
         for (auto &[v, a] : thenst.alias) {
             auto it = st.alias.find(v);
             if (it != st.alias.end() && it->second == a) m.alias[v] = a;
@@ -1457,6 +1613,8 @@ struct ContractProver {
         };
         merge_map([](State &s) -> auto & { return s.vals; }, ms.vals);
         merge_map([](State &s) -> auto & { return s.lens; }, ms.lens);
+        merge_map([](State &s) -> auto & { return s.fields; }, ms.fields);
+        merge_map([](State &s) -> auto & { return s.arrs; }, ms.arrs);
         for (auto &[v, a0] : surv[0].st.alias) {
             auto same = true;
             for (size_t k = 1; k < surv.size(); k++) {
