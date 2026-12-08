@@ -340,5 +340,5 @@ Every layer is verified at compile time with **0 new keywords**:
 
 ## Next Steps (Phases 16–19)
 
-Phases 11–15 are complete on `fork`. The next stage roadmap — synthesizing our mechanical-sympathy (APL/BQN/SIMD/SWAR/coroutine-MLP) and Bend2/Interaction-Nets/algebraic-laws evaluations — continues in:
+Phases 11–15 are complete on `fork`. The next stage roadmap — synthesizing [research_mechanical_sympathy_simd_swar_apl.md](research_mechanical_sympathy_simd_swar_apl.md) and [research_bend2_interaction_nets_laws.md](research_bend2_interaction_nets_laws.md) — continues in:
 - **[Next Stage Plan (Phases 16–19): Verified Mechanical Sympathy](next_stage_plan_phases16_19.md)** (`goose --verdict`, Z3 `par reduce` monoid confluence, Godbolt cold outlining, Z3/`{==}`-verified `bits.goose`/`swar.goose`, `http.goose` SWAR + HPACK Huffman DFA, `nietras/Sep` `csv.goose`, `json.goose` SWAR, bitmap `slot_pool`, SwissTable string/ordered dicts, `coro fn` + `prefetch_read` TLA+ MLP, `gs_lut16`, 0-byte `sealed` witnesses + `linear ResponsePort`, flat-arena `#run` e-graphs, and Linux `io_uring`/kTLS dragrace).

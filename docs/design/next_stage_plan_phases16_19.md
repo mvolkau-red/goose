@@ -2,8 +2,8 @@
 
 > **Status:** Planned continuation after **Phases 11–15** ([next_horizon_plan.md](next_horizon_plan.md), completed on `fork` at `0ef4b5ce`, synced with upstream `aardappel/goose` `052dc6ff`).
 > **Inputs Evaluated:**
-> 1. *Mechanical Sympathy in Goose: APL/BQN, SIMD, SWAR & Flat/Intrusive Synergies* (`nietras/Sep`, Lemire/Muła/Langdale/Eisel, Lochbaum/BQN/Singeli, Madrid/SWAR, Godbolt, VLDB coroutine MLP, Khuong/Morin Eytzinger).
-> 2. *Principled Ideas from Bend2, Interaction Nets & Algebraic Laws — An 80/20 Lens for Goose* (relational `fast == spec` laws, `goose --verdict`, `#run` `{==}` finite reflection, erased sealed witnesses, Lafont monoid confluence, linear dual-port protocols, flat-arena e-graphs).
+> 1. [research_mechanical_sympathy_simd_swar_apl.md](research_mechanical_sympathy_simd_swar_apl.md) — *Mechanical Sympathy in Goose: APL/BQN, SIMD, SWAR & Flat/Intrusive Synergies* (`nietras/Sep`, Lemire/Muła/Langdale/Eisel, Lochbaum/BQN/Singeli, Madrid/SWAR, Godbolt, VLDB coroutine MLP, Khuong/Morin Eytzinger).
+> 2. [research_bend2_interaction_nets_laws.md](research_bend2_interaction_nets_laws.md) — *Principled Ideas from Bend2, Interaction Nets & Algebraic Laws — An 80/20 Lens for Goose* (relational `fast == spec` laws, `goose --verdict`, `#run` `{==}` finite reflection, erased sealed witnesses, Lafont monoid confluence, linear dual-port protocols, flat-arena e-graphs).
 > **Hard Constraints:** **0 new reserved keywords**, Ponytails discipline (smallest complete change, zero bloat), measurable native Clang/GCC benchmarks (`-O2`), and machine-checked verification (Z3 / `#run` `{==}` / TLA+ / `--verdict`) on every phase.
 
 ---
