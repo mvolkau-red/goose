@@ -28,9 +28,12 @@ typedef struct {
 
 const GooseJitSymbol *goose_jit_symbols(void);
 /* `walk` is TinyCC's _tcc_backtrace under goose run -g, which an
-   abort then prints the Goose frames with; NULL otherwise. */
+   abort then prints the Goose frames with; NULL otherwise. Sets
+   `*workers_alive` non-zero if detached workers remain active on return
+   so the caller does not unmap JIT code out from under them. */
 int goose_jit_run(int (*entry)(int, char **), void (*cleanup)(void),
-                  int argc, char **argv, const char *resource_dir, void *walk);
+                  int argc, char **argv, const char *resource_dir, void *walk,
+                  int *workers_alive);
 
 #ifdef __cplusplus
 }

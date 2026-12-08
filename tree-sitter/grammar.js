@@ -142,8 +142,26 @@ module.exports = grammar({
       $.extern_block,
       $.variable_declaration,
       $.insert_declaration,
+      $.check_directive,
+      $.expect_declaration,
       $.tagged_directive,
       $.note,
+    ),
+
+    check_directive: $ => seq(
+      '#',
+      'check',
+      choice(
+        seq('#', 'run', field('call', $._expression)),
+        seq('#', $.tagged_string),
+      ),
+      optional(';'),
+    ),
+
+    expect_declaration: $ => seq(
+      'expect',
+      field('condition', $._expression),
+      ';',
     ),
 
     note: $ => seq(
@@ -175,8 +193,8 @@ module.exports = grammar({
 
     import_path: $ => sep1($.identifier, '.'),
 
-    // `#import_file "path" as name;`: a file the programs of `#run`s may read, part of their cache key.
-    import_file_declaration: $ => seq('#', 'import_file', field('path', $.string_literal), 'as', field('name', $.identifier), ';'),
+    // `#import_file "path" as name;` and `#import_dir "path" as name;`.
+    import_file_declaration: $ => seq('#', choice('import_file', 'import_dir'), field('path', $.string_literal), 'as', field('name', $.identifier), ';'),
 
     // `#insert #run f(args);` at file scope: the program f runs at compile
     // time, and the text it emits is declarations of this file.
@@ -768,11 +786,14 @@ module.exports = grammar({
       field('variant', $.identifier),
     ),
 
-    // A trailing `..` fills in every field not given.
+    // A trailing `..` fills in defaults; `..base` copies omitted fields from base.
     initializer_list: $ => seq(
       '{',
       repeat(seq($._initializer, ',')),
-      optional(choice($._initializer, '..')),
+      optional(choice(
+        $._initializer,
+        seq('..', optional(field('base', $._expression)), optional(',')),
+      )),
       '}',
     ),
 
@@ -826,6 +847,7 @@ module.exports = grammar({
 
     match_arm: $ => seq(
       field('pattern', $._pattern),
+      optional(seq('if', field('guard', $._expression))),
       '=>',
       field('value', $._expression),
     ),
@@ -850,7 +872,7 @@ module.exports = grammar({
 
     range_pattern: $ => seq(
       field('start', $._pattern_bound),
-      '..',
+      choice('..', '..='),
       field('end', $._pattern_bound),
     ),
 
@@ -858,6 +880,7 @@ module.exports = grammar({
       $._expression_name,
       $.int_literal,
       $.char_literal,
+      $.string_literal,
       $.negative_pattern,
     ),
 
@@ -881,7 +904,12 @@ module.exports = grammar({
     // run on the thread pool. `par` is a name elsewhere, so the two words are
     // one token (nothing but white space between them).
     for_expression: $ => seq(
-      choice('for', seq('simd', 'for'), alias(token(seq('par', /\s+/, 'for')), 'par for')),
+      choice(
+        'for',
+        seq('simd', 'for'),
+        alias(token(seq('par', /\s+/, 'for')), 'par for'),
+        alias(token(seq('par', /\s+/, 'simd', /\s+/, 'for')), 'par simd for'),
+      ),
       optional('&'),
       field('name', $.identifier),
       optional(seq(':', field('type', $._type_no_index))),
@@ -892,6 +920,7 @@ module.exports = grammar({
       )),
       'in',
       field('iterable', choice($._expression, $.range_expression)),
+      optional(seq('reduce', '(', field('reduce_op', choice('+', '*', '&', '|', '^', 'min', 'max')), ')')),
       repeat($.invariant_clause),
       field('body', $.block),
     ),

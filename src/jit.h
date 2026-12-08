@@ -204,9 +204,10 @@ inline int RunJit(TCCState *s, const string &progname, const vector<string> &pro
     argv.push_back(nullptr);
     // Defined only under -g (CompileJit), for an abort's backtrace.
     auto walk = tcc_get_symbol(s, "_tcc_backtrace");
+    int workers_alive = 0;
     auto code = goose_jit_run(entry, cleanup, (int)argv.size() - 1, argv.data(),
-                              resource_dir.c_str(), walk);
-    tcc_delete(s);
+                              resource_dir.c_str(), walk, &workers_alive);
+    if (!workers_alive) tcc_delete(s);
     return code;
 }
 

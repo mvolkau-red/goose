@@ -97,7 +97,29 @@ int RunPassthrough(const vector<string> &argv) {
     fflush(stdout);
     fflush(stderr);
     #ifdef _WIN32
-        return (int)_spawnv(_P_WAIT, argv[0].c_str(), args.data());
+        // Windows CRT _spawnv joins argv with spaces without quoting, so any
+        // argument containing spaces (such as C:/Users/First Last/.goose/...)
+        // splits into multiple argv slots in the child unless quoted here.
+        vector<string> quoted;
+        quoted.reserve(argv.size());
+        for (auto &a : argv) {
+            bool need = a.empty() || a.find_first_of(" \t\"") != string::npos;
+            if (!need) { quoted.push_back(a); continue; }
+            string q = "\"";
+            size_t bs = 0;
+            for (char c : a) {
+                if (c == '\\') { bs++; }
+                else if (c == '"') { q.append(bs * 2 + 1, '\\'); q += '"'; bs = 0; }
+                else { q.append(bs, '\\'); q += c; bs = 0; }
+            }
+            q.append(bs * 2, '\\');
+            q += '"';
+            quoted.push_back(std::move(q));
+        }
+        vector<const char *> wargs;
+        for (auto &q : quoted) wargs.push_back(q.c_str());
+        wargs.push_back(nullptr);
+        return (int)_spawnv(_P_WAIT, argv[0].c_str(), wargs.data());
     #else
         pid_t pid = fork();
         if (pid < 0) return -1;

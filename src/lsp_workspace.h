@@ -11,6 +11,7 @@ namespace goose {
 // In main.cpp.
 vector<string> StdlibDirs(const string &stdlibdir, const string &exe);
 void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe);
+void RunEditorChecks(Ast &ast, const Purity &purity, const vector<string> &stdlibdirs, const string &exe);
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
                   const string &exedir, const SourceProvider &sources);
 int RunOnCompilerStack(const function<int()> &fn);
@@ -321,7 +322,10 @@ struct Workspace {
                 if (!ast.errors.empty()) return 0;
                 RunParCheck(ast);
                 if (!ast.errors.empty()) return 0;
-                Purity(ast).Run();
+                Purity purity(ast);
+                purity.Run();
+                if (!ast.errors.empty()) return 0;
+                RunEditorChecks(ast, purity, stdlibdirs, exe);
                 if (!ast.errors.empty()) return 0;
                 // At the level a run or build defaults to (DEFAULTOPTLEVEL),
                 // so that the checkfree verdicts here are theirs.

@@ -221,9 +221,38 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
             }
             if (auto c = Is<Call>(n)) {
                 int64_t callee_idx = -1;
+                string target_owned;
                 string_view target = "";
                 bool has_ret = false;
-                if (c->spec && c->spec->sf) {
+                if (c->builtin >= 0) {
+                    auto &bd = BuiltinByKind(c->builtin);
+                    target = bd.name;
+                    if (c->builtin == B_MPUT) {
+                        has_ret = true;
+                        auto pt = c->args.size() >= 2 ? type(c->args[1]->exprtype) : string();
+                        target_owned = cat("mput:", pt, stmt_calls.count(c) ? "!discard" : "");
+                        target = target_owned;
+                    } else if (c->builtin == B_QPUT) {
+                        has_ret = true;
+                        auto pt = !c->args.empty() ? type(c->args[0]->exprtype) : string();
+                        target_owned = cat("qput:", pt, stmt_calls.count(c) ? "!discard" : "");
+                        target = target_owned;
+                    } else if (c->builtin == B_MGET || c->builtin == B_MPOLL) {
+                        auto rt = !c->tyargs.empty() ? type(c->tyargs[0])
+                                : !c->rettypes.empty() ? type(c->rettypes[0])
+                                : type(c->exprtype);
+                        target_owned = cat(bd.name, ":", rt);
+                        target = target_owned;
+                    } else if (c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) {
+                        string_view wname = "";
+                        if (!c->args.empty()) {
+                            if (auto id = Is<Ident>(c->args[0]); id && id->fnref) wname = id->fnref->qname;
+                            else if (auto id = Is<Ident>(c->args[0])) wname = id->name;
+                        }
+                        target_owned = cat("thread_spawn:", wname);
+                        target = target_owned;
+                    }
+                } else if (c->spec && c->spec->sf) {
                     auto it = fn_index.find(c->spec->sf);
                     if (it != fn_index.end()) callee_idx = it->second;
                     target = c->spec->sf->qname;
@@ -626,7 +655,7 @@ inline bool SerializeConstArg(Node *n, string &out) {
 // Runs all `@const_check pure fn` call sites (and `<ns>::check_segments` for
 // `<ns>::from_interpolation`) in one batched, content-cached TinyCC JIT pass.
 inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
-                           double limit, int64_t steps) {
+                           double limit, int64_t steps, bool cacheonly = false) {
     auto report = [&](Line l, const string &msg) {
         Diagnostic d;
         d.message = msg;
@@ -758,7 +787,34 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
     char key[17];
     snprintf(key, sizeof key, "%016llx", (unsigned long long)h);
     auto entry = cat(GooseHome(), "/constcheck/", key, ".ok");
+    auto diag_entry = cat(GooseHome(), "/constcheck/", key, ".diag");
     if (FileExists(entry)) return;
+    if (cacheonly) {
+        string cached;
+        if (LoadFile(diag_entry, cached) && !cached.empty()) {
+            auto t1 = cached.find('\t');
+            auto t2 = t1 == string::npos ? string::npos : cached.find('\t', t1 + 1);
+            if (t1 != string::npos && t2 != string::npos) {
+                auto f = cached.substr(0, t1);
+                int ln = (int)strtol(cached.substr(t1 + 1, t2 - t1 - 1).c_str(), nullptr, 10);
+                auto msg = cached.substr(t2 + 1);
+                while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
+                int fidx = -1;
+                for (size_t i = 0; i < ast.sources.size(); i++)
+                    if (ast.sources[i].first == f) { fidx = (int)i; break; }
+                Diagnostic d;
+                d.message = msg;
+                if (fidx >= 0) {
+                    d.where = { fidx, ln, 1, ln, 1 };
+                    d.text = RenderDiagnostic(d, ast.sources[fidx].first, *ast.sources[fidx].second);
+                } else {
+                    d.text = cat(f, ":", ln, ": error: ", msg);
+                }
+                ast.Report(d);
+            }
+        }
+        return;
+    }
 
     Ast sub;
     sub.cttick = true;
@@ -824,6 +880,7 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
         d.message = run.failmsg;
         d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
         ast.Report(d);
+        WriteFileAtomic(diag_entry, cat(run.failfile, "\t", run.failline, "\t", run.failmsg, "\n"));
     } else if (run.expired) {
         report(sites[0].line, steps > 0
             ? cat("@const_check exceeded deterministic step budget of ", steps, " steps (--comptime-steps)")
@@ -1006,12 +1063,17 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             if (ast.sources[i].first == f) return (int)i;
         return -1;
     };
+    ComptimeDecl snap_tables;
+    if (!ast.check_requests.empty()) ComptimeDeclTables(ast, snap_tables, &purity);
+    uint64_t tables_hash = ComptimeHash(14695981039346656037ull, snap_tables.text);
+    for (size_t ti = 0; ti < DT_COUNT; ti++) tables_hash = ComptimeHash(tables_hash, snap_tables.tab[ti]);
     for (auto &rq : ast.check_requests) {
         auto dir = DirOf(rq.origin);
         auto vpath = cat(dir, PathStem(rq.file), "#check", rq.nth, ".goose");
         string declared;
         set<string> declaredpaths;
         vector<string> alloweddirs;
+        uint64_t files_hash = tables_hash;
         for (auto &dpath : rq.dirs) {
             auto resolved = absolute(EmbeddedShaderPath(vpath, dpath));
             if (!resolved.empty() && resolved.back() != '/') resolved += '/';
@@ -1020,11 +1082,23 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         for (auto &[fname, fpath] : rq.files) {
             auto resolved = EmbeddedShaderPath(vpath, fpath);
             declaredpaths.insert(absolute(resolved));
+            string fcontent;
+            if (LoadFile(resolved, fcontent)) files_hash = ComptimeHash(files_hash, fcontent);
             string lit;
             for (auto c : fpath) { if (c == '"' || c == '\\') lit += '\\'; lit += c; }
             Append(declared, "let ", fname, " = embed_file(\"", lit, "\");\n");
         }
         auto vtext = cat(rq.imports, "\n", declared, "fn main() {\n    ", rq.call, ";\n}\n");
+        auto ch = ComptimeHash(files_hash,
+                               cat("check1\n", CompilerVersion(), RuntimeVersion(),
+                                   env.steps, "\n", vtext));
+        char ckey[17];
+        snprintf(ckey, sizeof ckey, "%016llx", (unsigned long long)ch);
+        auto centry = cat(GooseHome(), "/checkcache/", ckey, ".out");
+        string check_out;
+        bool have_cached = env.cacheonly && LoadFile(centry, check_out);
+        if (env.cacheonly && !have_cached) continue;
+        if (!have_cached) {
         Ast sub;
         sub.cttick = true;
         sub.ctsteps = env.steps;
@@ -1051,6 +1125,9 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         ComptimeRun run;
         run.outer = &ast;
         run.purity = &purity;
+        run.tables = snap_tables;
+        run.decls = snap_tables.text;
+        run.usedecls = true;
         run.limit = env.limit;
         run.declared = declaredpaths;
         run.allowed_dirs = alloweddirs;
@@ -1127,17 +1204,21 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             ast.Report(d);
             continue;
         }
+        check_out = std::move(run.out);
+        if (run.reads.empty()) WriteFileAtomic(centry, check_out);
+        }
         // Process emitted check directives line by line.
-        for (size_t pos = 0; pos < run.out.size(); ) {
-            auto nl = run.out.find('\n', pos);
-            if (nl == string::npos) nl = run.out.size();
-            auto line = run.out.substr(pos, nl - pos);
+        for (size_t pos = 0; pos < check_out.size(); ) {
+            auto nl = check_out.find('\n', pos);
+            if (nl == string::npos) nl = check_out.size();
+            auto line = check_out.substr(pos, nl - pos);
             pos = nl + 1;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             auto t1 = line.find('\t');
             if (t1 == string::npos) continue;
             auto cmd = line.substr(0, t1);
+            if (env.cacheonly && cmd != "ERROR" && cmd != "WARN") continue;
             if (cmd == "ERROR" || cmd == "WARN" || cmd == "NOTE") {
                 auto t2 = line.find('\t', t1 + 1);
                 auto t3 = t2 == string::npos ? string::npos : line.find('\t', t2 + 1);
@@ -1422,4 +1503,14 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
     }
     if (check_only && any_changed) return 1;
     return 0;
+}
+
+// Replays cached `@const_check` and `#check #run` diagnostics for `goose lsp`
+// without executing user code in the editor process.
+void RunEditorChecks(Ast &ast, const Purity &purity, const vector<string> &stdlibdirs, const string &exe) {
+    RunConstChecks(ast, stdlibdirs, exe, 0.0, 0, true);
+    if (!ast.check_requests.empty()) {
+        ComptimeEnv cenv { stdlibdirs, exe, "", nullptr, &ast, 0.0, 0, true, false, false };
+        RunCheckDirectives(ast, purity, cenv);
+    }
 }

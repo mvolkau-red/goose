@@ -8,14 +8,16 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 #if defined(__APPLE__) || defined(__linux__)
 #include <sys/random.h>
-#else
-#include <unistd.h>
 #endif
 #endif
 
@@ -380,17 +382,15 @@ static int gs_os_names_put(gs_os_names *ns, gs_rref out) {
 }
 
 /* Appends the name of every entry of a directory but "." and "..", sorted
-   so that a listing does not depend on the file system; on a failure
-   appends nothing. */
-GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out) {
+   so that a listing does not depend on the file system; when `with_kinds` is
+   set, each line is prefixed with "d " (directory) or "f " (non-directory). */
+static uint8_t gs_os_list_dir_impl(sl_u8 path, gs_rref out, int with_kinds) {
     gs_os_char p[GS_OS_PATH_MAX + 2];
     int n = gs_os_native(path, p);
     if (n <= 0) return 0;
     gs_os_names ns = { 0 };
     int ok = 1;
 #ifdef _WIN32
-    /* FindFirstFileW takes a pattern, which "*" after the directory makes
-       every entry. */
     int dirlen = n;
     if (p[n - 1] != '/' && p[n - 1] != '\\' && p[n - 1] != ':') p[n++] = '\\';
     p[n++] = '*';
@@ -398,7 +398,6 @@ GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out) {
     WIN32_FIND_DATAW e;
     HANDLE h = FindFirstFileW(p, &e);
     if (h == INVALID_HANDLE_VALUE) {
-        /* No entry at all, not even "." and "..": the empty root of a drive. */
         int empty = GetLastError() == ERROR_FILE_NOT_FOUND;
         p[dirlen] = 0;
         return empty && gs_os_kind(p) == 2;
@@ -406,12 +405,16 @@ GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out) {
     do {
         const wchar_t *w = e.cFileName;
         if (w[0] == '.' && (!w[1] || (w[1] == '.' && !w[2]))) continue;
-        /* A name that is not valid UTF-16 has no UTF-8 spelling, and is left
-           out. */
-        char name[1024];
-        int k = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, name, sizeof name,
-                                    NULL, NULL);
-        if (k > 1 && !gs_os_names_add(&ns, name, (size_t)k - 1)) ok = 0;
+        char name[1028];
+        int pfx = 0;
+        if (with_kinds) {
+            name[0] = (e.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 'd' : 'f';
+            name[1] = ' ';
+            pfx = 2;
+        }
+        int k = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, name + pfx,
+                                    (int)(sizeof name - (size_t)pfx), NULL, NULL);
+        if (k > 1 && !gs_os_names_add(&ns, name, (size_t)(pfx + k - 1))) ok = 0;
     } while (ok && FindNextFileW(h, &e));
     if (ok && GetLastError() != ERROR_NO_MORE_FILES) ok = 0;
     FindClose(h);
@@ -427,9 +430,31 @@ GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out) {
         }
         const char *w = e->d_name;
         if (w[0] == '.' && (!w[1] || (w[1] == '.' && !w[2]))) continue;
-        if (!gs_os_names_add(&ns, w, strlen(w))) {
-            ok = 0;
-            break;
+        if (with_kinds) {
+            int isd = 0;
+            #ifdef DT_DIR
+                if (e->d_type == DT_DIR) isd = 1;
+                else if (e->d_type == DT_UNKNOWN || e->d_type == DT_LNK) {
+                    char full[GS_OS_PATH_MAX];
+                    int m = snprintf(full, sizeof full, "%s/%s", p, w);
+                    if (m > 0 && m < (int)sizeof full) isd = gs_os_kind(full) == 2;
+                }
+            #else
+                char full[GS_OS_PATH_MAX];
+                int m = snprintf(full, sizeof full, "%s/%s", p, w);
+                if (m > 0 && m < (int)sizeof full) isd = gs_os_kind(full) == 2;
+            #endif
+            size_t wl = strlen(w);
+            char *buf = (char *)malloc(wl + 3);
+            if (!buf) { ok = 0; break; }
+            buf[0] = isd ? 'd' : 'f';
+            buf[1] = ' ';
+            memcpy(buf + 2, w, wl + 1);
+            if (!gs_os_names_add(&ns, buf, wl + 2)) ok = 0;
+            free(buf);
+            if (!ok) break;
+        } else {
+            if (!gs_os_names_add(&ns, w, strlen(w))) { ok = 0; break; }
         }
     }
     closedir(d);
@@ -437,6 +462,359 @@ GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out) {
     ok = ok && gs_os_names_put(&ns, out);
     free(ns.text);
     return ok ? 1 : 0;
+}
+
+GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out) { return gs_os_list_dir_impl(path, out, 0); }
+GS_API uint8_t gs_os_list_dir_kinds(sl_u8 path, gs_rref out) { return gs_os_list_dir_impl(path, out, 1); }
+
+GS_API uint8_t gs_os_temp_dir(gs_rref out) {
+#ifdef _WIN32
+    wchar_t buf[GS_OS_PATH_MAX];
+    DWORD n = GetTempPathW(GS_OS_PATH_MAX, buf);
+    if (n == 0 || n >= GS_OS_PATH_MAX) return 0;
+    while (n > 1 && (buf[n - 1] == L'\\' || buf[n - 1] == L'/') && !(n == 3 && buf[1] == L':')) n--;
+    return (uint8_t)gs_os_append_wide(out, buf, (int)n);
+#else
+    const char *t = getenv("TMPDIR");
+    if (!t || !*t) t = "/tmp";
+    size_t n = strlen(t);
+    while (n > 1 && t[n - 1] == '/') n--;
+    gs_bld_append(out, t, (int64_t)n);
+    return 1;
+#endif
+}
+
+GS_API uint8_t gs_os_cwd(gs_rref out) {
+#ifdef _WIN32
+    wchar_t buf[GS_OS_PATH_MAX];
+    DWORD n = GetCurrentDirectoryW(GS_OS_PATH_MAX, buf);
+    if (n == 0 || n >= GS_OS_PATH_MAX) return 0;
+    return (uint8_t)gs_os_append_wide(out, buf, (int)n);
+#else
+    char buf[GS_OS_PATH_MAX];
+    if (!getcwd(buf, sizeof buf)) return 0;
+    gs_bld_append(out, buf, (int64_t)strlen(buf));
+    return 1;
+#endif
+}
+
+#ifdef _WIN32
+/* Appends one UTF-8 argument quoted per CommandLineToArgvW rules. */
+static void gs_win_append_arg(wchar_t **buf, size_t *len, size_t *cap, const char *arg, size_t alen) {
+    int wn = alen ? MultiByteToWideChar(CP_UTF8, 0, arg, (int)alen, NULL, 0) : 0;
+    wchar_t *w = wn ? (wchar_t *)malloc((size_t)wn * sizeof(wchar_t)) : NULL;
+    if (wn && w) MultiByteToWideChar(CP_UTF8, 0, arg, (int)alen, w, wn);
+    int needq = (wn == 0);
+    for (int i = 0; i < wn; i++)
+        if (w[i] == L' ' || w[i] == L'\t' || w[i] == L'\n' || w[i] == L'\v' || w[i] == L'"') { needq = 1; break; }
+    size_t worst = *len + (size_t)wn * 2 + 8;
+    if (worst > *cap) {
+        size_t nc = *cap ? *cap * 2 : 256;
+        while (nc < worst) nc *= 2;
+        *buf = (wchar_t *)realloc(*buf, nc * sizeof(wchar_t));
+        *cap = nc;
+    }
+    if (*len > 0) (*buf)[(*len)++] = L' ';
+    if (needq) (*buf)[(*len)++] = L'"';
+    for (int i = 0; i < wn; ) {
+        int bs = 0;
+        while (i < wn && w[i] == L'\\') { bs++; i++; }
+        if (i == wn) {
+            int emit = needq ? bs * 2 : bs;
+            while (emit-- > 0) (*buf)[(*len)++] = L'\\';
+        } else if (w[i] == L'"') {
+            int emit = bs * 2 + 1;
+            while (emit-- > 0) (*buf)[(*len)++] = L'\\';
+            (*buf)[(*len)++] = L'"';
+            i++;
+        } else {
+            while (bs-- > 0) (*buf)[(*len)++] = L'\\';
+            (*buf)[(*len)++] = w[i++];
+        }
+    }
+    if (needq) (*buf)[(*len)++] = L'"';
+    (*buf)[*len] = 0;
+    free(w);
+}
+
+static wchar_t *gs_win_build_env(sl_u8 env_nul) {
+    if (env_nul.len <= 0) return NULL;
+    /* Collect override keys (KEY=VAL), then merge with parent environment block. */
+    size_t cap = 4096, len = 0;
+    wchar_t *out = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (!out) return NULL;
+    /* Parse parent entries, skipping keys overridden by env_nul. */
+    LPWCH parent = GetEnvironmentStringsW();
+    for (const wchar_t *p = parent; p && *p; ) {
+        size_t elen = wcslen(p);
+        const wchar_t *eq = wcschr(p, L'=');
+        int overridden = 0;
+        if (eq && eq > p) {
+            size_t klen = (size_t)(eq - p);
+            for (int64_t off = 0; off < env_nul.len; ) {
+                const char *s = (const char *)env_nul.data + off;
+                int64_t end = off;
+                while (end < env_nul.len && env_nul.data[end] != 0) end++;
+                int64_t slen = end - off;
+                off = end + 1;
+                const char *seq = (const char *)memchr(s, '=', (size_t)slen);
+                if (!seq) continue;
+                int wk = MultiByteToWideChar(CP_UTF8, 0, s, (int)(seq - s), NULL, 0);
+                if (wk == (int)klen) {
+                    wchar_t kb[256];
+                    wchar_t *kp = wk < 256 ? kb : (wchar_t *)malloc((size_t)wk * sizeof(wchar_t));
+                    MultiByteToWideChar(CP_UTF8, 0, s, (int)(seq - s), kp, wk);
+                    if (_wcsnicmp(p, kp, klen) == 0) overridden = 1;
+                    if (kp != kb) free(kp);
+                    if (overridden) break;
+                }
+            }
+        }
+        if (!overridden) {
+            while (len + elen + 4 > cap) { cap *= 2; out = (wchar_t *)realloc(out, cap * sizeof(wchar_t)); }
+            memcpy(out + len, p, (elen + 1) * sizeof(wchar_t));
+            len += elen + 1;
+        }
+        p += elen + 1;
+    }
+    if (parent) FreeEnvironmentStringsW(parent);
+    for (int64_t off = 0; off < env_nul.len; ) {
+        const char *s = (const char *)env_nul.data + off;
+        int64_t end = off;
+        while (end < env_nul.len && env_nul.data[end] != 0) end++;
+        int64_t slen = end - off;
+        off = end + 1;
+        if (slen <= 0) continue;
+        int wn = MultiByteToWideChar(CP_UTF8, 0, s, (int)slen, NULL, 0);
+        if (wn <= 0) continue;
+        while (len + (size_t)wn + 4 > cap) { cap *= 2; out = (wchar_t *)realloc(out, cap * sizeof(wchar_t)); }
+        MultiByteToWideChar(CP_UTF8, 0, s, (int)slen, out + len, wn);
+        len += (size_t)wn;
+        out[len++] = 0;
+    }
+    out[len++] = 0;
+    return out;
+}
+#endif
+
+/* Spawns a child process from NUL-separated `argv_nul`, optional `cwd`,
+   optional NUL-separated `KEY=VAL` `env_nul`, optional `timeout_ms` (> 0).
+   Appends captured stdout/stderr into `out_stdout`/`out_stderr`.
+   Returns child exit code (>= 0), -1 on spawn error, -2 on timeout. */
+GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t timeout_ms,
+                          gs_rref out_stdout, gs_rref out_stderr) {
+    if (argv_nul.len <= 0) return -1;
+#ifdef _WIN32
+    wchar_t *cmd = NULL;
+    size_t clen = 0, ccap = 0;
+    for (int64_t off = 0; off < argv_nul.len; ) {
+        int64_t end = off;
+        while (end < argv_nul.len && argv_nul.data[end] != 0) end++;
+        gs_win_append_arg(&cmd, &clen, &ccap, (const char *)argv_nul.data + off, (size_t)(end - off));
+        off = end + 1;
+    }
+    if (!cmd || clen == 0) { free(cmd); return -1; }
+    wchar_t wcwd[GS_OS_PATH_MAX];
+    const wchar_t *cwdp = NULL;
+    if (cwd.len > 0) {
+        if (gs_os_native(cwd, wcwd) < 0) { free(cmd); return -1; }
+        cwdp = wcwd;
+    }
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    HANDLE out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&err_r, &err_w, &sa, 0)) {
+        if (out_r) CloseHandle(out_r); if (out_w) CloseHandle(out_w);
+        if (err_r) CloseHandle(err_r); if (err_w) CloseHandle(err_w);
+        free(cmd);
+        return -1;
+    }
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    wchar_t *envblk = gs_win_build_env(env_nul);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
+                             envblk ? CREATE_UNICODE_ENVIRONMENT : 0,
+                             envblk, cwdp, &si, &pi);
+    free(envblk);
+    free(cmd);
+    CloseHandle(out_w);
+    CloseHandle(err_w);
+    if (!ok) {
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    uint64_t deadline = timeout_ms > 0 ? GetTickCount64() + (uint64_t)timeout_ms : 0;
+    int timed_out = 0;
+    uint8_t buf[8192];
+    for (;;) {
+        int any = 0;
+        DWORD avail = 0, got = 0;
+        while (PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            if (!ReadFile(out_r, buf, sizeof buf, &got, NULL) || got == 0) break;
+            gs_bld_append(out_stdout, buf, (int64_t)got);
+            any = 1;
+        }
+        while (PeekNamedPipe(err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            if (!ReadFile(err_r, buf, sizeof buf, &got, NULL) || got == 0) break;
+            gs_bld_append(out_stderr, buf, (int64_t)got);
+            any = 1;
+        }
+        DWORD wr = WaitForSingleObject(pi.hProcess, any ? 0 : 2);
+        if (wr == WAIT_OBJECT_0) break;
+        if (timeout_ms > 0 && GetTickCount64() >= deadline) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            timed_out = 1;
+            break;
+        }
+    }
+    /* Final drain after process exits. */
+    DWORD got = 0;
+    while (ReadFile(out_r, buf, sizeof buf, &got, NULL) && got > 0)
+        gs_bld_append(out_stdout, buf, (int64_t)got);
+    while (ReadFile(err_r, buf, sizeof buf, &got, NULL) && got > 0)
+        gs_bld_append(out_stderr, buf, (int64_t)got);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(out_r);
+    CloseHandle(err_r);
+    CloseHandle(pi.hProcess);
+    return timed_out ? -2 : (int64_t)code;
+#else
+    /* Build NULL-terminated argv array. */
+    size_t argc = 0, acap = 16;
+    char **argv = (char **)malloc(acap * sizeof(char *));
+    if (!argv) return -1;
+    for (int64_t off = 0; off < argv_nul.len; ) {
+        int64_t end = off;
+        while (end < argv_nul.len && argv_nul.data[end] != 0) end++;
+        if (argc + 2 > acap) { acap *= 2; argv = (char **)realloc(argv, acap * sizeof(char *)); }
+        size_t n = (size_t)(end - off);
+        argv[argc] = (char *)malloc(n + 1);
+        memcpy(argv[argc], argv_nul.data + off, n);
+        argv[argc][n] = 0;
+        argc++;
+        off = end + 1;
+    }
+    argv[argc] = NULL;
+    if (argc == 0) { free(argv); return -1; }
+    char cwdp[GS_OS_PATH_MAX];
+    int has_cwd = 0;
+    if (cwd.len > 0) {
+        if (gs_os_native(cwd, cwdp) < 0) {
+            for (size_t i = 0; i < argc; i++) free(argv[i]);
+            free(argv);
+            return -1;
+        }
+        has_cwd = 1;
+    }
+    int outp[2], errp[2];
+    if (pipe(outp) != 0) {
+        for (size_t i = 0; i < argc; i++) free(argv[i]);
+        free(argv);
+        return -1;
+    }
+    if (pipe(errp) != 0) {
+        close(outp[0]); close(outp[1]);
+        for (size_t i = 0; i < argc; i++) free(argv[i]);
+        free(argv);
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(outp[0]); close(outp[1]); close(errp[0]); close(errp[1]);
+        for (size_t i = 0; i < argc; i++) free(argv[i]);
+        free(argv);
+        return -1;
+    }
+    if (pid == 0) {
+        dup2(outp[1], STDOUT_FILENO);
+        dup2(errp[1], STDERR_FILENO);
+        close(outp[0]); close(outp[1]); close(errp[0]); close(errp[1]);
+        if (has_cwd && chdir(cwdp) != 0) _exit(127);
+        for (int64_t off = 0; off < env_nul.len; ) {
+            int64_t end = off;
+            while (end < env_nul.len && env_nul.data[end] != 0) end++;
+            const char *s = (const char *)env_nul.data + off;
+            size_t slen = (size_t)(end - off);
+            const char *eq = (const char *)memchr(s, '=', slen);
+            if (eq && eq > s) {
+                char *k = (char *)malloc((size_t)(eq - s) + 1);
+                char *v = (char *)malloc(slen - (size_t)(eq - s));
+                memcpy(k, s, (size_t)(eq - s)); k[eq - s] = 0;
+                memcpy(v, eq + 1, slen - (size_t)(eq - s) - 1); v[slen - (size_t)(eq - s) - 1] = 0;
+                setenv(k, v, 1);
+                free(k); free(v);
+            }
+            off = end + 1;
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(outp[1]);
+    close(errp[1]);
+    for (size_t i = 0; i < argc; i++) free(argv[i]);
+    free(argv);
+    fcntl(outp[0], F_SETFL, fcntl(outp[0], F_GETFL) | O_NONBLOCK);
+    fcntl(errp[0], F_SETFL, fcntl(errp[0], F_GETFL) | O_NONBLOCK);
+    struct timespec ts0;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    int64_t start_ms = (int64_t)ts0.tv_sec * 1000 + ts0.tv_nsec / 1000000;
+    int open_out = 1, open_err = 1, timed_out = 0;
+    uint8_t buf[8192];
+    while (open_out || open_err) {
+        struct pollfd pfds[2];
+        int nf = 0, oi = -1, ei = -1;
+        if (open_out) { oi = nf; pfds[nf].fd = outp[0]; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
+        if (open_err) { ei = nf; pfds[nf].fd = errp[0]; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
+        int wait_ms = 50;
+        if (timeout_ms > 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t elapsed = ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000) - start_ms;
+            if (elapsed >= timeout_ms) { timed_out = 1; break; }
+            int64_t rem = timeout_ms - elapsed;
+            if (rem < wait_ms) wait_ms = (int)rem;
+        }
+        int pr = poll(pfds, (nfds_t)nf, wait_ms);
+        if (pr < 0 && errno == EINTR) continue;
+        if (oi >= 0 && (pfds[oi].revents & (POLLIN | POLLHUP | POLLERR))) {
+            for (;;) {
+                ssize_t r = read(outp[0], buf, sizeof buf);
+                if (r > 0) gs_bld_append(out_stdout, buf, (int64_t)r);
+                else if (r == 0 || (errno != EAGAIN && errno != EINTR)) { open_out = 0; break; }
+                else break;
+            }
+        }
+        if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
+            for (;;) {
+                ssize_t r = read(errp[0], buf, sizeof buf);
+                if (r > 0) gs_bld_append(out_stderr, buf, (int64_t)r);
+                else if (r == 0 || (errno != EAGAIN && errno != EINTR)) { open_err = 0; break; }
+                else break;
+            }
+        }
+    }
+    if (timed_out) kill(pid, SIGKILL);
+    close(outp[0]);
+    close(errp[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (timed_out) return -2;
+    if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + (int64_t)WTERMSIG(status);
+    return -1;
+#endif
 }
 
 GS_API void gs_os_write_stdout(sl_u8 s) {

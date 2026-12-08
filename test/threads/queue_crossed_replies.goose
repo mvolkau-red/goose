@@ -36,10 +36,10 @@ thread_fn client_b() {
 fn main() {
     // Client 1 puts its request, and is waiting for its reply long before
     // client 2 (which pauses before it waits) has asked for anything.
-    thread_spawn(client, 1, 0);
+    let w1 = thread_spawn(client, 1, 0);
     let a = qget<Req>();
     sleep_ms(200);
-    thread_spawn(client, 2, 400);
+    let w2 = thread_spawn(client, 2, 400);
     let b = qget<Req>();
     qput(Reply { to: b.client });
     let first = qget<Got>();
@@ -47,15 +47,19 @@ fn main() {
     qput(Reply { to: a.client });
     let second = qget<Got>();
     print("client ", second.client, " took the reply for client ", second.reply_to);
+    thread_wait(w1);
+    thread_wait(w2);
 
     // The workaround: the same exchange, each client with a reply type of its own.
-    thread_spawn(client_a);
+    let wa = thread_spawn(client_a);
     let a2 = qget<Req>();
     sleep_ms(200);
-    thread_spawn(client_b);
+    let wb = thread_spawn(client_b);
     let b2 = qget<Req>();
     qput(ReplyB { to: b2.client });
     qput(ReplyA { to: a2.client });
     print("client 1 took the reply for client ", qget<GotA>().reply_to);
     print("client 2 took the reply for client ", qget<GotB>().reply_to);
+    thread_wait(wa);
+    thread_wait(wb);
 }

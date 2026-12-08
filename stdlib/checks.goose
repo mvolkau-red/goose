@@ -148,3 +148,61 @@ fn api_diff(baseline: const u8[:]) {
         pos = if eol < baseline.len { eol + 1 } else { eol };
     }
 }
+
+pure fn starts_with(s: const u8[:], pfx: const u8[:]) -> bool {
+    return s.len >= pfx.len && s[..pfx.len] == pfx;
+}
+
+pure fn ends_with(s: const u8[:], sfx: const u8[:]) -> bool {
+    return s.len >= sfx.len && s[s.len - sfx.len..] == sfx;
+}
+
+// 4. Bounded queue/mailbox `@must_use`: flags discarded `mput(...)` / `qput(...)`
+//    bool return values (which silently drop messages when bounded by `qlimit`).
+fn must_use_queues() {
+    let pool = decl_pool();
+    let locs = decl_fn_locs();
+    let nodes = decl_body_nodes();
+    for bn in nodes {
+        if bn.kind != 1 { continue; }
+        if bn.fn_ < 0 || bn.fn_ >= locs.len { continue; }
+        if (locs[bn.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let tgt = decl_str(pool, bn.target);
+        if (starts_with(tgt, "mput:") || starts_with(tgt, "qput:")) && ends_with(tgt, "!discard") {
+            let op = if starts_with(tgt, "mput:") { "mput" } else { "qput" };
+            var msg: u8[>..] = [];
+            format(msg, "@must_use return value of bounded `", op, "` is discarded");
+            check_error(decl_str(pool, locs[bn.fn_].file), bn.line, msg);
+        }
+    }
+}
+
+// 5. Mailbox payload consistency: verifies every `mput` payload type `T` has a
+//    matching `mget<T>` or `mpoll<T>` receiver in some function of the program.
+fn mailbox_types() {
+    let pool = decl_pool();
+    let locs = decl_fn_locs();
+    let nodes = decl_body_nodes();
+    for bn in nodes {
+        if bn.kind != 1 { continue; }
+        if bn.fn_ < 0 || bn.fn_ >= locs.len { continue; }
+        if (locs[bn.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let tgt = decl_str(pool, bn.target);
+        if !starts_with(tgt, "mput:") { continue; }
+        var ty = tgt[5..];
+        if ends_with(ty, "!discard") { ty = ty[..ty.len - 8]; }
+        if ty.len == 0 { continue; }
+        var matched = false;
+        for r in nodes {
+            if r.kind != 1 { continue; }
+            let rt = decl_str(pool, r.target);
+            if starts_with(rt, "mget:") && rt[5..] == ty { matched = true; break; }
+            if starts_with(rt, "mpoll:") && rt[6..] == ty { matched = true; break; }
+        }
+        if !matched {
+            var msg: u8[>..] = [];
+            format(msg, "mput sends `", ty, "` which no function receives via mget<", ty, "> or mpoll<", ty, ">");
+            check_error(decl_str(pool, locs[bn.fn_].file), bn.line, msg);
+        }
+    }
+}

@@ -30,6 +30,15 @@ extern fn is_dir(path: const u8[:]) -> bool = "gs_os_is_dir";
 extern fn delete_dir(path: const u8[:]) -> bool = "gs_os_remove_dir";     // an empty one
 // Appends each entry's name and a '\n', sorted bytewise, "." and ".." left out.
 extern fn list_dir(path: const u8[:], out: u8[>..]&) -> bool = "gs_os_list_dir";
+// Same, with each line prefixed by "d " (directory) or "f " (non-directory).
+extern fn list_dir_kinds(path: const u8[:], out: u8[>..]&) -> bool = "gs_os_list_dir_kinds";
+extern fn temp_dir(out: u8[>..]&) -> bool = "gs_os_temp_dir";
+extern fn cwd(out: u8[>..]&) -> bool = "gs_os_cwd";
+
+// Subprocess spawn: NUL-separated argv, optional cwd, optional NUL-separated KEY=VAL env overrides,
+// optional timeout_ms (> 0). Appends stdout/stderr; returns exit code (>= 0), -1 spawn error, -2 timeout.
+extern fn exec_raw(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:],
+                   timeout_ms: i64, out_stdout: u8[>..]&, out_stderr: u8[>..]&) -> i64 = "gs_os_exec";
 
 // Standard streams.
 extern fn read_line(out: u8[>..]&) -> bool = "gs_os_read_line";  // one line of stdin, no newline; false at end

@@ -476,9 +476,18 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         rank[f] = next++;
     };
     for (size_t i = 0; i < ast.sources.size(); i++) visit((int)i);
+    // Globals emitted by `#insert` inherit their `#insert` site's file rank so
+    // stable_sort keeps them in exact source order within the including file.
+    auto origin_file = [&](int f) {
+        for (;;) {
+            auto it = ast.runsites.find(f);
+            if (it == ast.runsites.end() || it->second.fileidx == f) return f;
+            f = it->second.fileidx;
+        }
+    };
     std::stable_sort(ast.globals.begin(), ast.globals.end(),
                      [&](VarDecl *a, VarDecl *b) {
-                         return rank[a->line.fileidx] < rank[b->line.fileidx];
+                         return rank[origin_file(a->line.fileidx)] < rank[origin_file(b->line.fileidx)];
                      });
     // A sidecar's dylibs entry names a library some extern block declares
     // (§7.10): the program's, one in any package it uses; a package's, one
@@ -1942,6 +1951,10 @@ int Main(int argc, char **argv) {
                            chrono::duration<double, milli>(chrono::steady_clock::now() - puritystart).count());
         if (!ast.errors.empty()) return 1;
         if (verb == "fix") {
+            if (codemodfile.empty()) {
+                fprintf(stderr, "error: goose fix requires --codemod <script.goose>\n");
+                return 1;
+            }
             ComptimeEnv cenv { stdlibdirs, exe, dumpcomptime, nullptr, &ast,
                                comptimelimit, comptimesteps, false, comptimestrict, comptimepure };
             return RunCodemod(ast, *purity, codemodfile, cenv, nocgen, msgs);
@@ -1959,11 +1972,7 @@ int Main(int argc, char **argv) {
             if (RunCheckDirectives(ast, *purity, cenv)) {
                 if (!ast.errors.empty()) return 1;
                 ResetTypeCheckState(ast);
-                if (verb == "fix" && codemodfile.empty()) {
-            fprintf(stderr, "error: goose fix requires --codemod <script.goose>\n");
-            return 1;
-        }
-        TypeCheckProgram(ast, library, verb == "check" || verb == "fix");
+                TypeCheckProgram(ast, library, verb == "check");
                 if (!ast.errors.empty()) return 1;
                 purity = std::make_unique<Purity>(ast);
                 purity->Run();

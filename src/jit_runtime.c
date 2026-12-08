@@ -181,17 +181,40 @@ static const GooseJitSymbol gs_jit_symbols[] = {
 const GooseJitSymbol *goose_jit_symbols(void) { return gs_jit_symbols; }
 
 int goose_jit_run(int (*entry)(int, char **), void (*cleanup)(void),
-                  int argc, char **argv, const char *resource_dir, void *walk) {
+                  int argc, char **argv, const char *resource_dir, void *walk,
+                  int *workers_alive) {
     gs_jit_resource_dir = resource_dir;
     gs_jit_walk = (int (*)(gs_jit_frame *, const char *, va_list))walk;
     gs_thread_cap = INT64_MAX;
     gs_jit_status = 0;
     if (!setjmp(gs_jit_jump)) gs_jit_status = entry(argc, argv);
     fflush(NULL);
-    /* Main's regions and fault handling, then the program's stack block.
-       Workers the program left running are the process's to end, as a
-       built program's are (spec 11.2). */
-    gs_rt_release();
+    /* Give finishing detached workers a brief grace window to complete teardown
+       before releasing runtime state and unmapping JIT code; if any daemon
+       worker stays blocked, leave JIT code mapped for process exit (spec 11.2). */
+    int alive = 0;
+    gs_mutex_lock(&gs_threads_mutex);
+    if (gs_threads) {
+        #ifdef _WIN32
+            int64_t deadline = gs_qclock_ns() + 100000000LL; /* 100 ms */
+            while (gs_threads && gs_cond_wait_until(&gs_threads_done, &gs_threads_mutex, deadline)) {}
+        #elif defined(__APPLE__)
+            int64_t deadline = gs_qclock_ns() + 100000000LL;
+            while (gs_threads && gs_cond_wait_until(&gs_threads_done, &gs_threads_mutex, deadline)) {}
+        #else
+            /* gs_threads_done uses PTHREAD_COND_INITIALIZER (CLOCK_REALTIME). */
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+            while (gs_threads && pthread_cond_timedwait(&gs_threads_done, &gs_threads_mutex, &ts) == 0) {}
+        #endif
+        alive = gs_threads != NULL;
+    }
+    gs_mutex_unlock(&gs_threads_mutex);
+    if (workers_alive) *workers_alive = alive;
+    if (!alive) gs_rt_stop();
+    else gs_rt_release();
     cleanup();
     gs_jit_resource_dir = NULL;
     gs_jit_walk = NULL;
