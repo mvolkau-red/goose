@@ -206,3 +206,36 @@ fn mailbox_types() {
         }
     }
 }
+
+pure fn base_name(s: const u8[:]) -> const u8[:] {
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i + 1 < s.len {
+        if s[i] == ':' && s[i + 1] == ':' { start = i + 2; i += 2; continue; }
+        i += 1;
+    }
+    return s[start..];
+}
+
+// 6. Event-loop handler non-blocking lint: rejects blocking I/O / sleep calls inside
+//    functions whose unqualified name starts with `handler_prefix` (e.g. "handle_").
+fn forbid_blocking_in_handlers(handler_prefix: const u8[:]) {
+    let pool = decl_pool();
+    let locs = decl_fn_locs();
+    let fns = decl_fns();
+    let edges = decl_call_edges();
+    for e in edges {
+        if e.caller < 0 || e.caller >= locs.len || e.caller >= fns.len { continue; }
+        if (locs[e.caller].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let caller_full = decl_str(pool, fns[e.caller].name);
+        if !starts_with(base_name(caller_full), handler_prefix) { continue; }
+        if e.callee < 0 || e.callee >= fns.len { continue; }
+        let callee = base_name(decl_str(pool, fns[e.callee].name));
+        if callee == "sleep_ms" || callee == "exec_raw" || callee == "read_file"
+           || callee == "write_file" || callee == "thread_wait" {
+            var msg: u8[>..] = [];
+            format(msg, "non-blocking handler `", caller_full, "` must not call blocking `", callee, "`");
+            check_error(decl_str(pool, locs[e.caller].file), e.line, msg);
+        }
+    }
+}

@@ -3,6 +3,7 @@
 // interpolated values are HTML-escaped unless already wrapped in `html::Html`.
 namespace html;
 import swar;
+import comptime;
 
 struct Html {
     raw: u8[>..],
@@ -106,4 +107,108 @@ fn from_interpolation<A>(parts: (const u8[:])[:], args: A) -> Html {
         if idx < parts.len { out.append(parts[idx]); }
     }
     return Html { raw: out };
+}
+
+// ============================================================================
+// Compiled Streaming `#html"""..."""` Templates (zero runtime VM overhead)
+// ============================================================================
+// Compiles static HTML, `${expr}` escaped holes, `@for <pat> in <iter> {`,
+// `@if <cond> {`, `@else {`, and `}` directly into native Goose statements
+// appending into `w: u8[>..]&` (using SSE2 `swar::html_escape_scan` and direct
+// numeric formatting). Static segments are XSS-checked at compile time.
+
+fn emit_quoted_append(code: u8[>..]&, s: const u8[:]) {
+    if s.len == 0 { return; }
+    code.append("w.append(\"");
+    for c in s {
+        if c == '"' { code.append("\\\""); }
+        else if c == '\\' { code.append("\\\\"); }
+        else if c == '\n' { code.append("\\n"); }
+        else if c == '\r' { code.append("\\r"); }
+        else if c == '\t' { code.append("\\t"); }
+        else { code.push(c); }
+    }
+    code.append("\");\n");
+}
+
+fn compile_html_seg(code: u8[>..]&, seg: const u8[:], depth: i64&, lit_braces: i64&) {
+    var i: i64 = 0;
+    var lit_start: i64 = 0;
+    while i < seg.len {
+        if seg[i] == '@' && (
+            (i + 5 <= seg.len && seg[i..i + 5] == "@for ") ||
+            (i + 4 <= seg.len && seg[i..i + 4] == "@if ")
+        ) {
+            emit_quoted_append(code, seg[lit_start..i]);
+            var j = i + 1;
+            while j < seg.len && seg[j] != '{' { j += 1; }
+            if j < seg.len {
+                code.append(seg[i + 1..j + 1]);
+                code.push('\n');
+                depth += 1;
+                i = j + 1;
+                lit_start = i;
+                continue;
+            }
+        } else if seg[i] == '{' && depth > 0 {
+            lit_braces += 1;
+        } else if seg[i] == '}' {
+            if lit_braces > 0 {
+                lit_braces -= 1;
+            } else if depth > 0 {
+                emit_quoted_append(code, seg[lit_start..i]);
+                var k = i + 1;
+                while k < seg.len && (seg[k] == ' ' || seg[k] == '\t' || seg[k] == '\r' || seg[k] == '\n') { k += 1; }
+                if k + 5 <= seg.len && seg[k..k + 5] == "@else" {
+                    var j = k + 5;
+                    while j < seg.len && seg[j] != '{' { j += 1; }
+                    if j < seg.len {
+                        code.append("} ");
+                        code.append(seg[k + 1..j + 1]);
+                        code.push('\n');
+                        i = j + 1;
+                        lit_start = i;
+                        continue;
+                    }
+                }
+                code.append("}\n");
+                depth -= 1;
+                i += 1;
+                lit_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if lit_start < seg.len {
+        emit_quoted_append(code, seg[lit_start..seg.len]);
+    }
+}
+
+fn expand(file: const u8[:], line: i64, segs: (const u8[:])[:], holes: (const u8[:])[:]) {
+    let err = check_segments(segs);
+    if err.len > 0 { fail(err, file, line); }
+    var code: u8[>..] = [];
+    var depth: i64 = 0;
+    var lit_braces: i64 = 0;
+    for i in 0..segs.len {
+        compile_html_seg(code, segs[i], depth, lit_braces);
+        if i < holes.len {
+            let h = holes[i];
+            if h.len > 0 && h[0] == '@' {
+                // `${@raw_expr}` emits unescaped trusted HTML/fragment directly.
+                code.append("w.append(");
+                code.append(h[1..]);
+                code.append(");\n");
+            } else {
+                code.append("html::append_hole(w, ");
+                code.append(h);
+                code.append(");\n");
+            }
+        }
+    }
+    if depth != 0 {
+        fail("#html template has unclosed @for/@if block", file, line);
+    }
+    emit(code);
 }

@@ -810,6 +810,7 @@ Commands:
              file.goose does too.
   build      Build an executable or shared library with a C compiler.
   check      Parse and typecheck a program, and run nothing.
+  dev        Watch .goose files and hot-reload via TinyCC.
   sim        Run a deterministic simulation (`stdlib/sim.goose`) and optional
              TLA+ trace verification.
   fix        Run a Goose codemod script over Stage 1 reflection tables and
@@ -967,6 +968,15 @@ Exit status:
   1                     --check found a file that is not.
   2                     A file does not parse or cannot be read or written,
                         or an option is wrong.
+)";
+    if (topic == "dev") return
+R"(usage: goose dev [options] <file.goose> [-- args...]
+
+Watches <file.goose> and sibling .goose files and hot-reloads via TinyCC.
+
+Options:
+  --once                Run once and exit (for CI / smoke tests).
+  --interval-ms N       Poll interval in milliseconds (default 200).
 )";
     if (topic == "lsp") return
 R"(usage: goose lsp [--stdio] [--stdlib dir]
@@ -1219,7 +1229,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #include "comptime.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "check", "sim", "fix", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "check", "dev", "sim", "fix", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // The edit distance between two words, for the command a mistyped one meant.
@@ -1531,6 +1541,83 @@ int Main(int argc, char **argv) {
     if (verb == "version") {
         printf("goose %s (runtime %s)\n", CompilerVersion(), RuntimeVersion().c_str());
         return 0;
+    }
+    if (verb == "dev") {
+        string target;
+        bool once = false;
+        int interval_ms = 200;
+        vector<string> dev_args;
+        for (int i = firstarg; i < argc; i++) {
+            string a = argv[i];
+            if (a == "--") {
+                for (int j = i + 1; j < argc; j++) dev_args.push_back(argv[j]);
+                break;
+            }
+            if (a == "--once") once = true;
+            else if (a == "--interval-ms" && i + 1 < argc) interval_ms = max(25, atoi(argv[++i]));
+            else if (!a.empty() && a[0] == '-') {
+                fprintf(stderr, "error: unknown option for goose dev: %s\n", a.c_str());
+                return 2;
+            }
+            else if (target.empty()) target = a;
+        }
+        if (target.empty()) {
+            fprintf(stderr, "usage: goose dev [--once] [--interval-ms N] <file.goose> [-- args...]\n");
+            return 1;
+        }
+        std::error_code tec;
+        if (!filesystem::is_regular_file(target, tec)) {
+            fprintf(stderr, "error: goose dev: file not found: %s\n", target.c_str());
+            return 2;
+        }
+        auto scan_stamp = [&]() -> uint64_t {
+            struct Entry { string name; uint64_t mt, sz; };
+            vector<Entry> entries;
+            std::error_code ec;
+            auto dir = filesystem::path(target).parent_path();
+            if (dir.empty()) dir = ".";
+            for (auto &ent : filesystem::directory_iterator(dir, ec)) {
+                if (!ent.is_regular_file(ec)) continue;
+                if (ent.path().extension() != ".goose") continue;
+                entries.push_back({
+                    ent.path().filename().string(),
+                    (uint64_t)ent.last_write_time(ec).time_since_epoch().count(),
+                    (uint64_t)ent.file_size(ec),
+                });
+            }
+            sort(entries.begin(), entries.end(), [](const Entry &x, const Entry &y) {
+                return x.name < y.name;
+            });
+            uint64_t h = 14695981039346656037ULL;
+            auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+            for (auto &e : entries) {
+                for (unsigned char c : e.name) mix(c);
+                mix(e.mt);
+                mix(e.sz);
+            }
+            return h;
+        };
+        auto run_once = [&]() -> int {
+            vector<string> cmd = { exe, "run", "--no-cache", target };
+            if (!dev_args.empty()) {
+                cmd.push_back("--");
+                cmd.insert(cmd.end(), dev_args.begin(), dev_args.end());
+            }
+            return RunPassthrough(cmd);
+        };
+        auto stamp = scan_stamp();
+        fprintf(stderr, "goose dev: running %s (TinyCC hot-reload)\n", target.c_str());
+        int rc = run_once();
+        if (once) return rc;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+            auto ns = scan_stamp();
+            if (ns != stamp) {
+                stamp = ns;
+                fprintf(stderr, "goose dev: change detected, reloading %s...\n", target.c_str());
+                run_once();
+            }
+        }
     }
     if (verb == "lsp") return RunLsp(exe, vector<string>(argv + firstarg, argv + argc));
     // Deep nesting recurses as compiling does: on the compiler thread's stack too.

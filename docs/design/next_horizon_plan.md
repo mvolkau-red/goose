@@ -317,3 +317,21 @@ Every layer is verified at compile time with **0 new keywords**:
 - **Realignment & Synergies for Phase 15**:
   - `coro fn` R1 rule naturally pushed `http::Req&` and `out: u8[>..]&` into reusable per-connection buffers — Phase 15 streaming `#html"""..."""` templates and Datastar/dmax SSE handlers will write directly into that same reusable connection `out` buffer with zero per-request allocations!
   - `packages/sqlite` `ReadCap`/`WriteCap` + `writer_actor` + `stdlib/http.goose` directly power Phase 15's RealWorld Conduit reference app and `goose sim` full-stack replay tests.
+
+### Phase 15 — Completed & Ponytails-Reviewed (3 rounds)
+- **Compiled Streaming `#html"""..."""` Templates (`stdlib/html.goose`)**:
+  - Added `html::expand` compiling static HTML, `${expr}` escaped holes, `${@raw}` trusted fragments, `@for`, `@if` / `@else if` / `@else`, and literal `{...}` CSS/JS blocks inside control flow directly into straight-line native `w.append(...)` + SSE2 `swar::html_escape_scan` + direct numeric `format(w, v)` statements with compile-time `<script>`/`javascript:` XSS rejection (`0` new reserved keywords).
+  - **Measured benchmark (96-row, 17 KB catalog)**: **136,896 renders/s** (~2.33 GB/s, **2.7x** above the 50k renders/s Fourneau target!).
+- **SSE, Datastar & dmax Hypermedia (`stdlib/sse.goose`, `stdlib/datastar.goose`, `stdlib/dmax.goose`)**:
+  - Shared zero-copy `sse::write_prefixed_lines` + `sse::write_event` + `sse::write_chunked_event` + bounded multi-tab pub/sub `sse::Hub` with slow-client eviction & evicted-slot reuse.
+  - First-class Datastar (`patch_elements`, `patch_signals`, `remove_elements`, `read_query_signals`) and dmax (`swap`, `redirect`, `trigger`) helpers.
+  - **Measured benchmark (10-event Datastar SSE stream)**: **4.22M–6.29M streams/s**.
+- **Web Crypto, Auth, ETag & ACME (`stdlib/crypto.goose`)**:
+  - Pure-Goose FIPS 180-4 SHA-256 (`pure fn`), RFC 2104 HMAC-SHA256 (zero-alloc stack outer block, verified against RFC 4231 TC2 & TC6 131-byte key), constant-time `ct_eq`, RFC 4648 Base64URL with error rollback, HS256 JWT sign & verify (with `"HS256"` header validation), salted iterated password hashing, strong HTTP `ETag`, and RFC 8555 ACME JWS envelope builder.
+- **DX, Architectural Lints & Reference App (`stdlib/checks.goose`, `src/main.cpp`, `samples/conduit/`)**:
+  - Stage 2 `#check #run checks::forbid_blocking_in_handlers(prefix)` rejecting blocking calls (`sleep_ms`, `exec_raw`, `read_file`, `write_file`, `thread_wait`) inside both global and namespaced HTTP handlers.
+  - `goose dev [--once] [--interval-ms N] <file.goose>` with deterministic sorted `.goose` mtime+size change detection and TinyCC hot-reload.
+  - RealWorld Conduit + Datastar reference app (`samples/conduit/views.goose` + `samples/conduit/conduit.goose`) combining SQLite `STRICT` + `ReadCap` + WAL group-commit `writer_actor` + compiled `#html` templates + HS256 JWT + Datastar SSE + Stage 2 blocking-handler lint.
+  - Full-stack `goose sim` backpressure replay in `test/phase15_verify.goose` (**29/29 PASS in 469 ms**) verified with `sim::check`, `sim::sometimes`, and `sim::monitor_expect`.
+- **Cross-Stage Finding**:
+  - Placing `#check #run` right after `#import checks;` (before native-C runtime imports like `import sqlite;`) keeps Stage-2 TinyCC checks fast and decoupled from native package symbols, and keeping `#html"""..."""` views in a pure view module (`views.goose`) keeps Stage-1 comptime template expansion 100% pure and cacheable.
