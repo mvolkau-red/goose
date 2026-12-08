@@ -45,6 +45,10 @@ fn main() {
                   "docs/design/tla_bfs_sharded.tla", "docs/design/tla_bfs_sharded.cfg");
     check_spec_ok(t, tlc, "cache_and_lsp.tla verified (+ @sometimes reachability)",
                   "docs/design/cache_and_lsp.tla", "docs/design/cache_and_lsp.cfg");
+    check_spec_ok(t, tlc, "http2_conn.tla verified (+ @sometimes reachability)",
+                  "docs/design/http2_conn.tla", "docs/design/http2_conn.cfg");
+    check_spec_ok(t, tlc, "sqlite_wal_actor.tla verified (+ @sometimes reachability)",
+                  "docs/design/sqlite_wal_actor.tla", "docs/design/sqlite_wal_actor.cfg");
     check_spec_ok(t, tlc, "addressed_queues.tla (Fault=none) verified (0 errors)",
                   "docs/design/addressed_queues.tla", "docs/design/addressed_queues.cfg");
 

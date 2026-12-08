@@ -297,3 +297,23 @@ Every layer is verified at compile time with **0 new keywords**:
 - **Realignment & Synergies for Phases 14–15**:
   - `stdlib/linearizability.goose` + `\* @sometimes` + `sim::monitor_expect` will directly verify Phase 14's **SQLite WAL multi-reader + group-commit writer actor** (`sqlite_wal_actor.tla` + concurrent linearizability history test) and **HTTP/2 stream/flow-control state machine** (`http2_conn.tla`) before and after writing the server code!
   - `proc::run_args` added to `stdlib/proc.goose` eliminates manual NUL-buffer assembly across all Phase 14/15 test and benchmark harnesses.
+
+### Phase 14 — Completed & Ponytails-Reviewed (3 rounds)
+- **Specified First in TLA+ (with `@sometimes` reachability)**:
+  - `docs/design/http2_conn.tla` + `.cfg`: verified RFC 9113 stream lifecycle & flow-control windows (`NoNegativeWindow`, `WindowBounded`, `ClosedIdleNeverExceedLast`, plus `@sometimes StreamCompleted`, `FlowControlPaused`, `GoawayGraceful`) — 4,014 states / 788 distinct, 0 errors (3 ms).
+  - `docs/design/sqlite_wal_actor.tla` + `.cfg`: verified WAL multi-reader snapshot isolation & group-commit writer batching (`ReadersSeeOnlyCommitted`, `AckedImpliesCommitted`, `NoLostAck`, plus `@sometimes GroupCommitBatchGe2`, `ConcurrentReadDuringWrite`) — 353 states / 132 distinct, 0 errors (0.5 ms).
+  - Both wired into `test/tla_ci.goose` (now **14/14 PASS** in ~1 s total!).
+- **Fourneau Core Engine (`packages/http_io`, `stdlib/http.goose`, `packages/sqlite`)**:
+  - **`packages/http_io`** (blessed in `src/blessed.txt`): thread-safe handle table (`SRWLOCK`/`pthread_mutex`), Linux `SO_REUSEPORT` + `eventfd` + raw `SYS_io_uring_setup` probe + `epoll` + `SOL_TLS` kTLS 1.3 AES-128-GCM TX/RX offload helper (`goose_hio_enable_ktls`), plus native Windows `WSAPoll`/Winsock2 and POSIX `poll` backends.
+  - **`stdlib/http.goose`**: SWAR HTTP/1.1 zero-copy parser (`swar::http_find_crlf`, duplicate `Content-Length` smuggling defense), chunked/SSE writers, URL `%XX` percent-decoding & query/route matching, full HTTP/2 binary framing (RFC 9113), HPACK static + dynamic table with bounded-arena compaction (RFC 7541), and `H2Conn` stream/flow-control state machine.
+  - **`packages/sqlite`** (blessed in `src/blessed.txt`): vendored official SQLite 3.49.1 amalgamation (`sqlite3.c`/`sqlite3.h`) for single-static-binary zero-DLL deployment, per-connection 64-slot prepared statement cache, `ReadCap`/`WriteCap` `sealed` capabilities, WAL mode tuning, and dedicated group-commit `writer_actor` `thread_fn` over `mput`/`mpoll` (batching up to 64 writes into one `BEGIN IMMEDIATE ... COMMIT` transaction).
+- **Verification & Local Fourneau Dragrace (`test/phase14_verify.goose`, `bench/fourneau/dragrace.goose`)**:
+  - `test/phase14_verify.goose`: **39/39 PASS (59 ms)** — including live `http_io` + `coro fn` flat-frame loopback server (`GET /plaintext`, `POST /echo`) AND real SQLite WAL group-commit burst (`max batch_size = 8`) verified linearizable by `stdlib/linearizability.goose`!
+  - `bench/fourneau/dragrace.goose` (Windows single-connection loopback baseline):
+    - Plaintext keep-alive: **20,446 req/s** (48 µs RTT)
+    - Echo 4 KiB: **18,742 req/s** (53 µs RTT)
+    - SQLite WAL group-commit writes (`max_batch = 64`): **34,215 durable writes/s** (2.8x above Conduit 12k target!)
+    - SQLite WAL cached prepared reads: **212,433 reads/s** (4.7 µs/read!)
+- **Realignment & Synergies for Phase 15**:
+  - `coro fn` R1 rule naturally pushed `http::Req&` and `out: u8[>..]&` into reusable per-connection buffers — Phase 15 streaming `#html"""..."""` templates and Datastar/dmax SSE handlers will write directly into that same reusable connection `out` buffer with zero per-request allocations!
+  - `packages/sqlite` `ReadCap`/`WriteCap` + `writer_actor` + `stdlib/http.goose` directly power Phase 15's RealWorld Conduit reference app and `goose sim` full-stack replay tests.

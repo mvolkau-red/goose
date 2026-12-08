@@ -1,0 +1,6 @@
+// Self-contained vendored SQLite 3.49.1 package with prepared statement cache & WAL group-commit writer actor.
+c_sources = ["src/sqlite_bridge.c", "src/sqlite3.c"];
+c_include = ["src"];
+c_defines = ["SQLITE_THREADSAFE=1", "SQLITE_ENABLE_FTS5=1", "SQLITE_DQS=0", "SQLITE_OMIT_LOAD_EXTENSION=1"];
+c_libs_linux = ["pthread", "dl", "m"];
+exclude = ["test"];
