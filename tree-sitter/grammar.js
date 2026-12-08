@@ -128,7 +128,9 @@ module.exports = grammar({
   ],
 
   rules: {
-    source_file: $ => repeat($._top_level_item),
+    source_file: $ => seq(optional($.shebang), repeat($._top_level_item)),
+
+    shebang: _ => token(seq('#!', /[^\n]*/)),
 
     _top_level_item: $ => choice(
       $.namespace_declaration,
@@ -170,11 +172,11 @@ module.exports = grammar({
       optional(seq('(', commaSep($._expression), ')')),
     ),
 
-    tagged_directive: $ => seq(
+    tagged_directive: $ => prec.right(seq(
       '#',
       $.tagged_string,
       optional(';'),
-    ),
+    )),
 
     namespace_declaration: $ => seq('namespace', field('name', $.identifier), ';'),
 
@@ -479,6 +481,7 @@ module.exports = grammar({
       $.assignment_statement,
       $.increment_statement,
       $.expression_statement,
+      $.tagged_directive,
       $._block_ended_expression,
       prec(1, alias($._trailing_call, $.call_expression)),
       $.empty_statement,
