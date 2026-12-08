@@ -335,3 +335,10 @@ Every layer is verified at compile time with **0 new keywords**:
   - Full-stack `goose sim` backpressure replay in `test/phase15_verify.goose` (**29/29 PASS in 469 ms**) verified with `sim::check`, `sim::sometimes`, and `sim::monitor_expect`.
 - **Cross-Stage Finding**:
   - Placing `#check #run` right after `#import checks;` (before native-C runtime imports like `import sqlite;`) keeps Stage-2 TinyCC checks fast and decoupled from native package symbols, and keeping `#html"""..."""` views in a pure view module (`views.goose`) keeps Stage-1 comptime template expansion 100% pure and cacheable.
+
+---
+
+## Next Steps (Phases 16–19)
+
+Phases 11–15 are complete on `fork`. The next stage roadmap — synthesizing our mechanical-sympathy (APL/BQN/SIMD/SWAR/coroutine-MLP) and Bend2/Interaction-Nets/algebraic-laws evaluations — continues in:
+- **[Next Stage Plan (Phases 16–19): Verified Mechanical Sympathy](next_stage_plan_phases16_19.md)** (`goose --verdict`, Z3 `par reduce` monoid confluence, Godbolt cold outlining, Z3/`{==}`-verified `bits.goose`/`swar.goose`, `http.goose` SWAR + HPACK Huffman DFA, `nietras/Sep` `csv.goose`, `json.goose` SWAR, bitmap `slot_pool`, SwissTable string/ordered dicts, `coro fn` + `prefetch_read` TLA+ MLP, `gs_lut16`, 0-byte `sealed` witnesses + `linear ResponsePort`, flat-arena `#run` e-graphs, and Linux `io_uring`/kTLS dragrace).
