@@ -131,6 +131,16 @@ Rules, chosen so that nothing existing changes meaning:
   `fn main() { let code, ok = __top(); exit(if ok { code } else { 1 }); }`. A platform's `entry` may
   call `__top` differently (timing, a summary line, a seed loop under simulation). `exit(n)` still
   works anywhere; `return` is the structured form, so `defer`s at top level run.
+- **`?` and `??` at top level keep their meaning.** `parse_int(a)?` fails the script (exit code 1);
+  `parse_int(a) ?? 66` is the value 66 and the script goes on: `??` supplies a value, it never ends
+  anything. To end with a chosen code, the right side of `??` diverges. Measured on `fork`:
+  `parse_int(a) ?? exit(66)` already compiles and exits with 66, and `?? abort("not a number")`
+  exits with 1 and the message. **Proposed (Phase 23): `?? return 66`**, plus `?? break` and
+  `?? continue` in loops, as Kotlin's `?: return`. `??` is already rewritten to
+  `{ let v, ok = e; if ok { v } else { d } }` (spec 6.7), so allowing a `return`/`break`/`continue`
+  statement as `d` is a parser change of about 20 lines, useful in every function
+  (`let n = parse_int(s) ?? return 0, false;`), not only in scripts. At top level, unlike
+  `?? exit(66)`, it runs the top-level `defer`s.
 - `args` is not injected by the compiler; `os::args()` is there, and the script platform's prelude
   can emit `let args = args();` as the first statement. Platforms decide what is ambient.
 
