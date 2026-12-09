@@ -163,8 +163,10 @@ flowchart LR
      `.spawn()`);
    - **top-level statements** in a root file without `fn main` (`let`/`var` are locals of the entry,
      `const` stays global, `return n` sets the exit code, `?` exits 1; ~150 LOC);
-   - **`?? return x` / `?? break` / `?? continue`**: a diverging right side of `??` (Kotlin's
-     `?: return`); `?? exit(66)` works today, `?? return 66` is a parse error (~20 LOC);
+   - **one rule for `?`/`??`**: `??` is a value only (a leaving right side, `?? exit(66)` included,
+     warns and names the `?` form); every way of leaving is a `?` form: `? X`, `? { e => }`,
+     `? return x`, `? break`, `? continue`, `? exit(y)` ([platforms.md](platforms.md) section 3, "One
+     rule"); the forms take tokens that are a syntax error after `e?` today (~40 LOC);
    - **Roc-style error mapping** ([platforms.md](platforms.md) section 3, "Errors with a value"):
      a `-> T, E` failure shape (`E` an enum with an `Ok` variant), `e ? Variant` (wraps the inner
      error into a one-field variant), `e ? { err => expr }`; at top level the outer error is the exit
@@ -176,7 +178,7 @@ flowchart LR
      name that also resolves in scope is an error asking for the qualified form (~100 LOC typecheck,
      no syntax; instead of `using LoadErr` / `LoadErr.*`);
    - tree-sitter + TextMate for the new syntax (interpolation holes, single-line tags, `? Variant`,
-     `? { e => }`, `?? return`).
+     `? { e => }`, `? return`/`break`/`continue`).
 3. **`#platform name(params);`** (~180 LOC): `prelude`/`entry`/`check`/`entry_test`/`entry_sim` hooks
    desugared to `#insert #run` at the directive, `#insert #run` at the end of the root file and
    `#check #run`; params as a struct literal of `name::Params`. **Needed for `web`**: today
@@ -273,8 +275,9 @@ flowchart LR
    `'...'` groups one word literally; a hole touching text joins that word (`-DV=${v}`); no `$VAR`,
    globs, pipes or redirection syntax (platforms.md "Words and quoting").
 3. **Top-level `return n` sets the exit code**; `return;` and the end are 0, a failed `?` is 1;
-   `?? 66` stays a value (the script goes on); ending with a code is `?? return 66` (proposed) or
-   `?? exit(66)` (works today) (platforms.md section 3).
+   one rule: `??` is a value only (the script goes on), every way of leaving is a `?` form
+   (`? 66`, `? return 66`, `? break`, `? exit(66)`); `exit` is upstream's builtin, a call that never
+   returns (platforms.md section 3).
 4. **Error mapping as in Roc** (`? Variant`, `? { e => ... }`) on a `-> T, E` shape with `E.Ok`,
    no `Result` type, no open tag unions; at top level the mapped error is the exit code
    (platforms.md section 3).

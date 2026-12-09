@@ -131,21 +131,38 @@ Rules, chosen so that nothing existing changes meaning:
   `fn main() { let code, ok = __top(); exit(if ok { code } else { 1 }); }`. A platform's `entry` may
   call `__top` differently (timing, a summary line, a seed loop under simulation). `exit(n)` still
   works anywhere; `return` is the structured form, so `defer`s at top level run.
-- **`?` and `??` at top level keep their meaning.** `parse_int(a)?` fails the script (exit code 1);
-  `parse_int(a) ?? 66` is the value 66 and the script goes on: `??` supplies a value, it never ends
-  anything. To end with a chosen code, the right side of `??` diverges. Measured on `fork`:
-  `parse_int(a) ?? exit(66)` already compiles and exits with 66, and `?? abort("not a number")`
-  exits with 1 and the message. **Proposed (Phase 23): `?? return 66`**, plus `?? break` and
-  `?? continue` in loops, as Kotlin's `?: return`. `??` is already rewritten to
-  `{ let v, ok = e; if ok { v } else { d } }` (spec 6.7), so allowing a `return`/`break`/`continue`
-  statement as `d` is a parser change of about 20 lines, useful in every function
-  (`let n = parse_int(s) ?? return 0, false;`), not only in scripts. At top level, unlike
-  `?? exit(66)`, it runs the top-level `defer`s.
+- **`?` and `??` at top level**: the one rule of the next subsection, with the exit code as the
+  top level's "error": `?` leaves (the script ends), `??` stays (a value, the script goes on).
 - `args` is not injected by the compiler; `os::args()` is there, and the script platform's prelude
   can emit `let args = args();` as the first statement. Platforms decide what is ambient.
 
 Locals instead of globals are also the faster choice: they live on the stack frame of the entry,
 and BCE and the inliner treat them as any function's locals.
+
+### One rule: `??` is a value, `?` leaves (decided 2026-12-09)
+
+Which to use is decided by one question: does the code go on after a failure?
+
+- **`a ?? d` only supplies a value** and the code goes on. `d` must not leave: a `return`, `break`,
+  `continue` or a diverging call (`exit`, `abort`) on the right of `??` is a warning that names the
+  `?` form (`?? exit(66)` compiles today, because `exit` is a builtin call that never returns; it
+  becomes "write `? exit(66)`").
+- **`a ? ...` is every way of leaving on a failure.** What follows `?` says how:
+
+| Form | In a function | At top level (the "error" is the exit code) |
+| --- | --- | --- |
+| `f()?` | returns the failure unchanged (`false`, or the same `E`) | prints the error, exits 1 |
+| `f() ? X` | returns `X` as the error (`? Missing`, `? BadPort` wraps the inner error) | exits with `X` (`? 66`) |
+| `f() ? { e => expr }` | returns `expr` as the error, computed from `e` | exits with `expr` (`{ e => eprint("${e}"); 66 }`) |
+| `f() ? return x` | returns `x`, any results (also in a function with no failure shape: `-> i64`) | same as `? x`; `defer`s run |
+| `f() ? break` / `? continue` | leaves or skips the loop iteration | same |
+| `f() ? exit(y)` / `? abort(msg)` | ends the process (an `X` that never returns: no special case) | same |
+
+Grammar: `?` is a postfix operator today, and after `e?` only `.`, `[`, `as` and binary operators
+may follow (`f()?.len`, `f()? - 1` keep their meaning). The new forms start where nothing is legal
+today: a name, a literal, `(`, `{`, `return`, `break` or `continue` right after the `?`. A
+negative code needs parentheses (`? (-1)`), since `? - 1` is subtraction. Inside an `if` or `while`
+condition, a `? { ... }` needs parentheses, as a trailing block does.
 
 ### Errors with a value: `? Variant` and `? { e => ... }` (Roc's error mapping)
 
@@ -166,7 +183,7 @@ with nominal enums instead of Roc's open, inferred tag unions (rejected in resea
   dropped (and from a `-> T, bool` call there is nothing to keep).
 - **`e ? { err => expr }`** maps with a block, Goose's trailing-block syntax for Roc's `|e| ...`:
   `expr` is the outer error. It may also `return`, as any block in a function body.
-- **`??` is unchanged**: a value, never an exit (`?? return x` is the separate proposal above).
+- **`??` is unchanged**: a value, never an exit (the rule above).
 - As today, it is parser sugar: `{ let v, err = e; if err != E.Ok { return default<R>()..., map(err); } v }`,
   with no run-time cost beyond the compare. As for trailing blocks, an `if` condition needs
   parentheses around a `? { ... }`.
