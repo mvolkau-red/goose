@@ -164,6 +164,24 @@ today: a name, a literal, `(`, `{`, `return`, `break` or `continue` right after 
 negative code needs parentheses (`? (-1)`), since `? - 1` is subtraction. Inside an `if` or `while`
 condition, a `? { ... }` needs parentheses, as a trailing block does.
 
+**A failure is never dropped silently** (decided 2026-12-09). Today `parse_int(s);` as a statement
+compiles and drops both the value and the failure; measured on `fork`, a function went on and
+returned `0, true` after a failed parse. `checks::must_use` catches this only for functions marked
+`@must_use`, and none of the `-> T, bool` calls are. So a call whose results end in a failure (the
+shapes `?` accepts: `-> T, bool`, and `-> T, E` with `E.Ok`) used as a bare statement is a
+compiler warning, by default, naming the two ways out:
+- `f(1)?;` (or any `?` form): leave on failure, the value is not needed;
+- `let _ = f(1);`: drop the failure on purpose, visibly (the form the standard library already uses,
+  `let _ = write_file(...)`).
+
+(`f(1) ?? v;` would silence it with a value nobody reads, so the warning does not suggest it.)
+
+A single `-> bool` result is not covered: it is as often a predicate (`contains`, `is_tty`) as a
+success flag, and `@must_use` stays the way to mark the latter. The warning reuses the discarded-call
+information `checks::must_use` already reads (`CallEdgeRow.discarded`) and runs in the typechecker, so
+it needs no `#check`; `goose fix --codemod` can add the `let _ =` to existing code, after counting the
+hits in the repository.
+
 Whitespace means nothing here, as everywhere in Goose outside a tag touching its string:
 `f(1)? 66` and `f(1) ? 66` are the same. `goose format` writes plain propagation tight (`f(1)?`)
 and every continuing form spaced (`f(1) ? 66`, `f(1) ? return x`), so the two read differently. One

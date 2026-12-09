@@ -167,6 +167,10 @@ flowchart LR
      warns and names the `?` form); every way of leaving is a `?` form: `? X`, `? { e => }`,
      `? return x`, `? break`, `? continue`, `? exit(y)` ([platforms.md](platforms.md) section 3, "One
      rule"); the forms take tokens that are a syntax error after `e?` today (~40 LOC);
+   - **no silently dropped failure**: a bare statement `f(1);` whose call ends in a failure result
+     (`-> T, bool`, `-> T, E`) warns by default and names `f(1)?;` or `let _ = f(1);` (today it compiles
+     and drops the failure; measured). Reuses `CallEdgeRow.discarded`; single `-> bool` stays with
+     `@must_use`; count the repository's hits first and fix them with `goose fix --codemod` (~30 LOC);
    - **Roc-style error mapping** ([platforms.md](platforms.md) section 3, "Errors with a value"):
      a `-> T, E` failure shape (`E` an enum with an `Ok` variant), `e ? Variant` (wraps the inner
      error into a one-field variant), `e ? { err => expr }`; at top level the outer error is the exit
