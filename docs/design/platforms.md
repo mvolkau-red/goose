@@ -54,6 +54,12 @@ compile-time execution:
   declaring a package there is (11.1). Composition is by the extra entries (`entry_test`,
   `entry_sim`), not by stacking platforms: a web app under `goose test` is the web platform's test
   entry, which knows how to start the server in-process.
+- **Where a platform is found** (decided 2026-12-09): `#platform web` resolves as an import does
+  (spec 11.1), in a `platform/` subdirectory: the program's own `platform/web.goose` first, then a
+  declared package `web` (its entry module defines the hooks), then the standard library's
+  `stdlib/platform/web.goose`. The file declares `namespace web;`, so hooks are `web::entry` and
+  parameters `web::Params`. A program can therefore override or fork a standard platform by
+  copying it into its own `platform/`.
 - **Without `#platform`** nothing changes. A root file with top-level statements and no platform
   gets the default entry (section 3).
 - The platform's runtime part is imported as any module (`import script;` comes with the
@@ -100,7 +106,7 @@ fs::each_file("samples", "*.goose") { p =>
     if r.code != 0 { fails += 1; eprint("FAIL ${p}: ${r.err}"); }
 }
 print("checked in ${clock() - t0} s, ${fails} failed");
-if fails > 0 { exit(1); }
+if fails > 0 { return 1; }
 ```
 
 That is the DX report's 28-line example in 10 lines, the Python version's count, with no new API
@@ -118,10 +124,13 @@ Rules, chosen so that nothing existing changes meaning:
   (7.5) are the way to capture, as in any function body.
 - **A file with `fn main` and top-level statements is an error.** Library files never have them,
   so importing a script's helpers stays possible through a module, as today.
-- The statements compile into `fn __top() -> bool` (true at the end). `?` at top level returns
-  `false` there, so a failed `parse_int(a)?` ends the script with exit code 1. The **default entry**
-  (no platform) is `fn main() { if !__top() { exit(1); } }`. A platform's `entry` may call `__top`
-  differently (timing, a summary line, a seed loop under simulation).
+- **`return n;` at top level sets the exit code** (decided 2026-12-09, as C#): `return;` and
+  falling off the end are 0. The statements compile into `fn __top() -> i64, bool`: `return n` is
+  `return n, true`, the end is `return 0, true`, and a failing `?` (`parse_int(a)?`) returns its
+  failure, which the entry turns into exit code 1. The **default entry** (no platform) is
+  `fn main() { let code, ok = __top(); exit(if ok { code } else { 1 }); }`. A platform's `entry` may
+  call `__top` differently (timing, a summary line, a seed loop under simulation). `exit(n)` still
+  works anywhere; `return` is the structured form, so `defer`s at top level run.
 - `args` is not injected by the compiler; `os::args()` is there, and the script platform's prelude
   can emit `let args = args();` as the first statement. Platforms decide what is ambient.
 
@@ -131,15 +140,32 @@ and BCE and the inliner treat them as any function's locals.
 ## 4. Interpolation in ordinary string literals
 
 `"text ${expr} text"`, in any single-line string literal, holds an expression. `$${` writes `${`.
-Raw strings (`"""..."""` without a tag) stay raw. The rule for what it produces keeps it free:
+Raw strings (`"""..."""` without a tag) stay raw.
 
-- **As an argument of the format family** (the variadic builtins `print`, `eprint`, `format` and
-  `str`), the literal is spliced into the argument list: `print("x = ${x}, y = ${y}")` is exactly `print("x = ", x, ", y = ", y)`. No
+**Checked and compiled now, rendered when used** (decided 2026-12-09). An interpolated literal is a
+lazy value, `Interp<A>`: the static segments (static data) and the hole values, held in the same
+synthesized struct `__gs_interp_N` that tagged literals use today (so a plain literal is the
+built-in case of a tagged one). At compile time every hole is typechecked and its `format` overload
+resolved, so an error in a hole is reported even where the string is never used. At run time
+nothing is formatted, concatenated or allocated until something consumes it:
+
+- **Consumers render it directly into their output**: `print`, `eprint`, `format(out, ...)`, `str`
+  and any `format` hook walk the segments and holes (`const for` over `A`'s fields) and write once.
+  `print("x = ${x}, y = ${y}")` compiles to the same code as `print("x = ", x, ", y = ", y)`: no
   buffer, no allocation, one write.
-- **Anywhere else** it is `str(...)` of its pieces: a fresh `u8[>..]`, constructed in place of the
-  destination (NRVO, spec 4.3), so `let sku = "SKU-${1000 + i}";` replaces the two-line
-  `var sku: u8[>..] = []; format(sku, "SKU-", 1000 + i);`, and `abort("bad ${path}")` works.
-  A literal without holes is the plain `const u8[:]` it is today.
+- **Where a `u8[:]`/`const u8[:]` is expected** (a parameter, `abort("bad ${path}")`), it renders into
+  a temporary of that statement; **where a `u8[>..]` is expected** (`let sku: u8[>..] = "SKU-${i}";`,
+  a field, a `push`), it renders in place of the destination (NRVO, spec 4.3). `let s = "a ${x}";`
+  without a type keeps the lazy value; `str(s)` or a typed `let` materializes it.
+- **Unused, it costs nothing**: a lazy value no one consumes is dead, and so is its rendering code;
+  only the hole expressions remain, and those of a `pure` expression (`src/purity.h`) go too.
+- **When holes are evaluated**: at the literal, in order, as any expression is; only *rendering* is
+  deferred. Deferring evaluation itself would be observable: in `let s = "${next()}"; step();
+  print(s)`, `next()` would run after `step()`, and a hole reading a variable would show a later
+  value. Where a hole is `pure` and reads nothing that changes before the use, the compiler may move
+  it to the use, which no program can tell apart. Captured values follow the rules of any struct
+  holding them: scalars by value, a slice as a reference that must outlive the lazy value (9.1).
+- A literal without holes is the plain `const u8[:]` it is today.
 - A hole renders with `format`, so user `format` overloads apply. There is no format-spec
   mini-language (`{x:F2}` in C#): a format is a value with a `format` overload (`fixed(x, 2)`,
   `hex(x)`, `pad(s, 8)` returning small structs), which costs nothing and composes.
@@ -182,7 +208,7 @@ var child = sh"goose run server.goose".spawn();          // linear proc::Child: 
 
 "Quoting" is only about the **text typed in the template**, never about values in `${...}`. A hole
 is always exactly one argument: `msg = "fix: it's \"done\""` passed as `sh"git commit -m ${msg}"` is
-one argv entry with its spaces and quotes intact, and nothing is ever re-parsed. The open question
+one argv entry with its spaces and quotes intact, and nothing is ever re-parsed. The question
 was what typed text with a space in it means:
 
 ```goose
@@ -235,7 +261,7 @@ non-trivial dogfood of `sh"..."`, `spawn` and the cache.
 
 | | Work | Gate |
 | --- | --- | --- |
-| interpolation | parser: split as `SplitTaggedString` does, splice into format-family calls, else `str(...)` (~120 LOC) | `print("a ${x}")` compiles to the same C as `print("a ", x)` |
+| interpolation | parser: split as `SplitTaggedString` does into a lazy `Interp<A>`; `format` walks it; renders into a temporary or in place where a string type is expected (~160 LOC) | `print("a ${x}")` compiles to the same C as `print("a ", x)`; an unused literal with pure holes emits no C; a hole's type error is reported when unused |
 | single-line tags, `sh`, `eprint` | lexer (~20), `proc` (`Cmd`, `Out`, `spawn`, `Child`, ~250 Goose + ~120 C) | `sh` runs no shell; argv round-trips holes with spaces and quotes on Windows and Linux |
 | comma imports | parser (~15) | `--roundtrip` |
 | top-level statements | parser collects them into `__top`, scope rule for `let`/`var` (~150) | existing root files compile unchanged (suite) |

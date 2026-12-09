@@ -71,7 +71,7 @@ flowchart LR
 | Phase | Theme | Exit gate (measured) | Dogfood gate |
 | --- | --- | --- | --- |
 | **22** | Upstream harvest, returning APIs, quick DX wins | `distinct`, `chunk`, `read-file-direct`, `ring_buffer`, `time`, `os::stat`/`linear File`/`signal`, streaming `Sha256`, `str_pool`, SwissTable `ordered_dictionary`, one `eq_ci`/`base64url`/`hex` land with 0 regressions; LSP edit-check < 30 ms on `bench/fourneau` (from ~150–400 ms); `goose dev` restarts a server in < 150 ms | `tools/tla`, `stdlib/build.goose` and tests use the returning forms; `bench/fourneau/run_compare.py` ported (needs only `spawn`) |
-| **23** | Comptime 80/20, language surface, `#platform` (`script`, `test`, `build`), `zig cc` | static `x86_64-linux-musl` + `aarch64-linux-musl` + Windows builds from one `build.goose`; 5–10x faster multi-`#run` builds; `const assert sizeof<ConnSlot> <= 64` enforced; cold script ≤ 60 ms, warm ≤ 5 ms; `print("a ${x}")` = same C as `print("a ", x)` | 5 Python scripts ported, each ≤ 1.2x the Python's lines; packages' C built by the `build` platform |
+| **23** | Comptime 80/20, language surface, `#platform` (`script`, `test`, `build`), `zig cc` | static `x86_64-linux-musl` + `aarch64-linux-musl` + Windows builds from one `build.goose`; 5–10x faster multi-`#run` builds; `const assert sizeof<ConnSlot> <= 64` enforced; cold script ≤ 60 ms, warm ≤ 5 ms; `print("a ${x}")` = same C as `print("a ", x)`; an unused interpolated literal with pure holes emits no C, and a type error in its hole is still reported | 5 Python scripts ported, each ≤ 1.2x the Python's lines; packages' C built by the `build` platform |
 | **24** | `web` platform, Fourneau, dev loop, Linux engine | `io_uring` provided-buffer ring + TLS 1.3→kTLS + H2 `DATA`/SSE + `gzip` + `Containerfile`; Linux `wrk`/`oha`/`h2load` numbers beating `roux`/`fourneau-zig` with < 30 MiB RSS; `server.goose` ≤ 150 lines at ≥ today's req/s; reload without dropping SSE clients | Fourneau and `samples/conduit` on the `web` platform |
 | **25** | TLA+ tier-2 parity, 128+ variables, `wasm32-wasi`, PlusCal, `auto` | compiled tier-2 `TwoPhase` (4 RMs + `SYMMETRY`) > 5x faster than the interpreter; an 80-variable spec passes; `tlc.wasm` runs under `wasmtime`/browser; PlusCal corpus specs pass; external corpus 94/94 | auto driver written as a `script` program |
 | **26** | Spacer, SARIF + LSP inlays, 0-byte `sealed` witnesses, AVX2 `gs_lut32`, `entry_sim` | Spacer proves a non-1-inductive loop/TLA+ spec; `--verdict --format=sarif` + LSP inlays; `sizeof(ValidUtf8Witness) == 0`; `simdutf` UTF-8 & `vpshufb` Base64URL > 5x faster; AVX2 `csv::scan_tape` > 4 GB/s; `checks::max_coro_frame(64)`; a failing `web` seed replays byte for byte | `--verdict --format=sarif` in this repo's CI |
@@ -145,13 +145,16 @@ flowchart LR
      (cache-line, padding and C-ABI lints: `const assert sizeof<ConnSlot> <= 64`; also the layout hash
      of Tier 3 hot swap in Phase 24).
 2. **Language surface** ([platforms.md](platforms.md) sections 3–6):
-   - **interpolation in ordinary string literals**: `"x = ${x}"` is spliced into `print`/`eprint`/
-     `format`/`str` arguments, and is `str(...)` elsewhere (~120 LOC, reusing `SplitTaggedString`);
+   - **interpolation in ordinary string literals**: `"x = ${x}"` is a lazy `Interp<A>` value (the
+     tagged-literal `__gs_interp_N` struct), typechecked at compile time and rendered only by its
+     consumer: straight into `print`/`eprint`/`format`/`str`, into a temporary where a `u8[:]` is
+     expected, in place where a `u8[>..]` is; holes are evaluated at the literal (~160 LOC, reusing
+     `SplitTaggedString`);
    - **single-line tagged literals** `tag"..."` (~20 LOC lexer) and **`sh"..."`** in `proc`
      (argv per word, a hole is one word, no shell; `@must_use` `Cmd` with `.run()`/`.out()`/`.ok()`/
      `.spawn()`);
    - **top-level statements** in a root file without `fn main` (`let`/`var` are locals of the entry,
-     `const` stays global, `?` exits 1; ~150 LOC);
+     `const` stays global, `return n` sets the exit code, `?` exits 1; ~150 LOC);
    - tree-sitter + TextMate for all three.
 3. **`#platform name(params);`** (~180 LOC): `prelude`/`entry`/`check`/`entry_test`/`entry_sim` hooks
    desugared to `#insert #run` at the directive, `#insert #run` at the end of the root file and
@@ -236,15 +239,15 @@ flowchart LR
 | upstream PR `#455` `goose test` (watched only) | `test` platform aligned with it | one runner, not two |
 | `#import,file` / `#import,dir` respelling (Jai comma convention) | not done | two spellings for shipped directives; keep the comma for a new variant |
 
-## 5. Open questions to settle before Phase 23 (one decided)
+## 5. Decisions taken before Phase 23 (2026-12-09)
 
-1. **Interpolated literal outside the format family**: always `str(...)` (allocates), or a lazy
-   value that `format` consumes? `str(...)` is simpler; a lazy value saves a buffer when passed to a
-   user function taking `const u8[:]`. Start with `str(...)`, measure on Fourneau.
-2. **`sh` word splitting** (decided, [platforms.md](platforms.md) "Words and quoting"): a hole is
-   always one argument, never re-parsed; in the typed text, `'...'` groups one word literally; a hole
-   touching text joins that word (`-DV=${v}`); no `$VAR`, globs, pipes or redirection syntax.
-3. **Top-level `return n`** as the exit code (C# allows it), or `exit(n)` only? `exit` exists; skip
-   `return` unless the ports want it.
-4. **Platform location**: `stdlib/platform/*.goose` (namespace `platform::script`?) or top-level
-   `script.goose`? Prefer the subdirectory, `#platform script` resolving there first.
+1. **Interpolated literals are lazy**: checked and compiled at compile time, rendered only by their
+   consumer at run time, nothing emitted when unused; hole values are captured at the literal so
+   evaluation order stays visible ([platforms.md](platforms.md) section 4).
+2. **`sh` words and quoting**: a hole is always one argument, never re-parsed; in the typed text,
+   `'...'` groups one word literally; a hole touching text joins that word (`-DV=${v}`); no `$VAR`,
+   globs, pipes or redirection syntax (platforms.md "Words and quoting").
+3. **Top-level `return n` sets the exit code**; `return;` and the end are 0, a failed `?` is 1
+   (platforms.md section 3).
+4. **Platforms live in a `platform/` subdirectory**: the program's own `platform/`, then a declared
+   package, then `stdlib/platform/` (platforms.md section 2).
