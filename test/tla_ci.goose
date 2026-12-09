@@ -80,6 +80,16 @@ fn main() {
                 c5 == 12 && test::contains(out5, "Sometimes property NeverTrue was never reached"),
                 str("code=", c5, " out=", out5));
 
+    // Dogfood --simulate on Goose's own par_pool.tla spec
+    var out6: u8[>..] = [];
+    var err6: u8[>..] = [];
+    let sim_av: const u8[:][] = [tlc, "--simulate", "--seed", "42", "--depth", "80", "--traces", "100",
+                                 "docs/design/par_pool.tla", "docs/design/par_pool.cfg"];
+    let c6 = proc::run_args(sim_av, out6, err6);
+    test::check(t, "par_pool.tla --simulate (100 traces x 80 steps, 0 errors)",
+                c6 == 0 && test::contains(out6, "Simulation completed. No error has been found"),
+                str("code=", c6, " out=", out6, err6));
+
     let _ = fs::remove_tree(tmp_dir);
     let rc = test::finish(t, "tla_ci");
     if rc != 0 { exit(rc); }

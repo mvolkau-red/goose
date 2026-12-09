@@ -135,7 +135,7 @@ recursive fn sinfo(n: i64) -> u64 {
     let nd .= nodes[n];
     let k = nd.k;
     var m: u64 = 0;
-    if k == N_NUM || k == N_CONSTV || k == N_NAT { m = 0; }
+    if k == N_NUM || k == N_CONSTV || k == N_NAT || k == N_INTSET || k == N_STRSET { m = 0; }
     else if k == N_BOUND || k == N_AT { m = if nd.b >= 63 { DYN } else { (1 as u64) << (nd.b as! u64) }; }
     else if k == N_VAR || k == N_PRIME || k == N_ENABLED || k == N_UNCHANGED || k == N_BOXACT || k == N_TEMPORAL
         || k == N_NAME || k == N_INSTREF { m = DYN; }
@@ -941,7 +941,7 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         g.append("}\n");
         return K_ID, t;
     }
-    if k == N_LT || k == N_GT || k == N_LE || k == N_GE || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_MOD {
+    if k == N_LT || k == N_GT || k == N_LE || k == N_GE || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD {
         let ak, ax = gint(nd.a, env, ln);
         let bk, bx = gint(nd.b, env, ln);
         if k == N_LT || k == N_GT || k == N_LE || k == N_GE {
@@ -958,10 +958,39 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
             g.append(" <= 0 { ");
             wfail(n, "% by a number that is not positive");
             g.append("}\n");
-            let r = begin_int();
+            let r0 = begin_int();
             wint(ak, ax);
             g.append(" % ");
             wint(bk, bx);
+            end_stmt();
+            let r = begin_int();
+            format(g, "if n", r0, " < 0 { n", r0, " + ");
+            wint(bk, bx);
+            format(g, " } else { n", r0, " }");
+            end_stmt();
+            return K_INT, r;
+        }
+        if k == N_DIV {
+            g.append("if ");
+            wint(bk, bx);
+            g.append(" == 0 { ");
+            wfail(n, "\\div by zero");
+            g.append("}\n");
+            let q0 = begin_int();
+            wint(ak, ax);
+            g.append(" / ");
+            wint(bk, bx);
+            end_stmt();
+            let r = begin_int();
+            format(g, "if (");
+            wint(ak, ax);
+            g.append(" % ");
+            wint(bk, bx);
+            g.append(") != 0 && ((");
+            wint(ak, ax);
+            g.append(" < 0) != (");
+            wint(bk, bx);
+            format(g, " < 0)) { n", q0, " - 1 } else { n", q0, " }");
             end_stmt();
             return K_INT, r;
         }
@@ -1053,6 +1082,7 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
     }
     if k == N_SEQSET { wfail(n, "Seq(S) is infinite"); return K_CONST, v_false; }
     if k == N_NAT { wfail(n, "Nat is infinite"); return K_CONST, v_false; }
+    if k == N_INTSET { wfail(n, "Int is infinite"); return K_CONST, v_false; }
     if k == N_NAME { wfail(n, str("unknown name ", name_text(nd.a))); return K_CONST, v_false; }
     wfail(n, "cannot evaluate this (temporal operator?)");
     return K_CONST, v_false;
@@ -1574,6 +1604,14 @@ recursive fn gmember(xk: i64, xx: i64, s: i64, env: i64, at: i64) -> i64, i64 {
         g.append(") == V_INT && vh[");
         wref(xk, xx);
         g.append("].off >= 0)");
+        end_stmt();
+        return K_BOOL, b;
+    }
+    if k == N_INTSET {
+        let b = begin_bool();
+        g.append("(vk(");
+        wref(xk, xx);
+        g.append(") == V_INT)");
         end_stmt();
         return K_BOOL, b;
     }
@@ -2476,10 +2514,10 @@ recursive fn cexpr(n: i64) {
     if k == N_EQUIV { cbuf.append("(("); cexpr(nd.a); cbuf.append(") == ("); cexpr(nd.b); cbuf.append("))"); return; }
     if k == N_IF { cbuf.append("(if "); cexpr(nd.a); cbuf.append(" { "); cexpr(nd.b); cbuf.append(" } else { "); cexpr(nd.c); cbuf.append(" })"); return; }
     if k == N_EQ || k == N_NEQ || k == N_LT || k == N_LE || k == N_GT || k == N_GE
-        || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_MOD {
+        || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD {
         let op = match k {
             N_EQ => " == ", N_NEQ => " != ", N_LT => " < ", N_LE => " <= ", N_GT => " > ", N_GE => " >= ",
-            N_PLUS => " + ", N_MINUS => " - ", N_STAR => " * ", _ => " % ",
+            N_PLUS => " + ", N_MINUS => " - ", N_STAR => " * ", N_DIV => " / ", _ => " % ",
         };
         cbuf.push('('); cexpr(nd.a); cbuf.append(op); cexpr(nd.b); cbuf.push(')');
         return;
@@ -2881,7 +2919,8 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         }
     }
     head.append("}\n");
-    head.append("\nfn hook_constraint() -> bool { return true; }\nfn hook_view() -> u64 { return 0; }\nfn checker_main() {\n");
+    head.append("\nfn hook_constraint() -> bool { return true; }\nfn hook_view() -> u64 { return 0; }\nfn hook_sym_fp(st: i64[:]) -> u64 { return 0; }\nfn hook_alias(row: i64[:]) -> bool { return false; }\nfn checker_main() {\n");
+    if !check_deadlock { head.append("check_deadlock = false;\n"); }
     head.append("let av = args();\nv_false = intern(V_BOOL, 0, 0);\nv_true = intern(V_BOOL, 1, 0);\nv_empty = mk_set(tmp.len);\nsetup_values();\n");
     format(head, "nv = ", ns, ";\nfor v in 0..nv { cur.push(-1); nxt.push(-1); }\n");
     for s in 0..ns { raw_slot_mark.push(false); slot_w.push(if tier >= 2 { idbits } else { 32 }); }

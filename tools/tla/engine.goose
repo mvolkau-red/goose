@@ -50,6 +50,8 @@ var sometimes_hit: u64 = 0;      // bit i set once sometimes predicate i held in
 var trace_mode = false;
 var trace_target: i64[>..] = [];
 var trace_matched = false;
+var sim_mode = false;
+var sim_succs: i64[>..] = [];
 
 // The states found, packed: slot v takes slot_bits[v] bits (32 when none is given), a state is row_words
 // words, state i is sts[i*row_words ..]; also the BFS queue. A generated program says how many bits a
@@ -219,6 +221,14 @@ fn state_hash(s: i64[:]) -> u64 {
     return h;
 }
 
+fn state_fp(s: i64[:]) -> u64 {
+    let vh_fp = hook_view();
+    if vh_fp != 0 { return vh_fp | 1; }
+    let sf_fp = hook_sym_fp(s);
+    if sf_fp != 0 { return sf_fp | 1; }
+    return state_hash(s) | 1;
+}
+
 // True if fingerprint fp (never 0) was in the table; otherwise it is added.
 // The table doubles at half load, rebuilt from its own slots.
 fn fps_add(t: u64[>..<]&, count: i64&, fp: u64) -> bool {
@@ -349,11 +359,16 @@ recursive fn emit() {
     nxt_ver += 1;
     if !hook_constraint() { return; }
     if !initmode && !hook_action_constraint() { return; }
+    if sim_mode {
+        wgen += 1;
+        nsucc += 1;
+        for v in 0..nv { sim_succs.push(nxt[v]); }
+        return;
+    }
     wgen += 1;
     nsucc += 1;
     ord += 1;
-    let vh_fp = hook_view();
-    let fp = (if vh_fp != 0 { vh_fp } else { state_hash(nxt) }) | 1;
+    let fp = state_fp(nxt);
     if sharded_mode {
         if !initmode {
             let dp = hook_prop();
@@ -406,7 +421,7 @@ recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
     if !wseen_all {
         for i in 0..n {
             for v in 0..nv { nxt[v] = ids[i * nv + v]; }
-            fps_add(wseen, wseen_n, state_hash(nxt) | 1);
+            fps_add(wseen, wseen_n, state_fp(nxt));
         }
     }
     for v in 0..nv { nxt[v] = -1; }
@@ -418,7 +433,7 @@ recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
         ord = 0;
         hook_next();
         if vio_kind != 0 { return; }
-        if nsucc == 0 { record_violation(3, -1, false); return; }
+        if check_deadlock && nsucc == 0 { record_violation(3, -1, false); return; }
     }
 }
 
@@ -619,8 +634,7 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
         let fp = if !remapped {
             fp_lo | (fp_hi << 32)
         } else {
-            let vh_fp = hook_view();
-            (if vh_fp != 0 { vh_fp } else { state_hash(nxt) }) | 1
+            state_fp(nxt)
         };
         if fps_add(stab, stab_n, fp) { continue; }
         if live_checks > 0 { s_fp.push(fp); s_bits.push(sb); }
@@ -637,6 +651,7 @@ fn slot_gid(wid: i64, vbase: i64, s: i64, x: i64) -> i64 {
 }
 
 fn print_vars(row: i64[:]) {
+    if hook_alias(row) { return; }
     for v in 0..hook_nvars() {
         outb.clear();
         fmt(hook_var_value(v, row));
@@ -902,7 +917,7 @@ thread_fn shard_worker(wid: i64) {
                 ord = 0;
                 hook_next();
                 if vio_kind != 0 { break; }
-                if nsucc == 0 {
+                if check_deadlock && nsucc == 0 {
                     vio_kind = 3;
                     vio_rule = -1;
                     vio_state.clear();
@@ -974,8 +989,7 @@ fn search_sharded(workers: i64, init_gen: i64) {
     var init_sent: i64 = 0;
     for i in 0..nstates {
         for v in 0..nv { nxt[v] = init_u[i * nv + v]; }
-        let vh_fp = hook_view();
-        let fp = (if vh_fp != 0 { vh_fp } else { state_hash(nxt) }) | 1;
+        let fp = state_fp(nxt);
         let ow = ((fp >> 33) as! i64) % workers;
         var msg_w: u32[>..] = [];
         msg_w.push((fp & 4294967295) as! u32);
@@ -1136,4 +1150,100 @@ fn search(workers_asked: i64) {
     print("Model checking completed. No error has been found.");
     print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");
     print("The depth of the complete state graph search is ", depth, ".");
+}
+
+fn sim_trace_exit(hist: i64[:], nlen: i64, what: const u8[:], extra: i64[:]) {
+    print("Error: ", what);
+    let total = nlen + (if extra.len > 0 { 1 } else { 0 });
+    print("The behavior up to this point is (", total, " states):");
+    var row: i64[>..] = [];
+    row.resize(nv, 0);
+    for i in 0..nlen {
+        print("State ", i + 1, ":");
+        for v in 0..nv { row[v] = hist[i * nv + v]; }
+        print_vars(row);
+    }
+    if extra.len > 0 {
+        print("State ", total, ":");
+        print_vars(extra);
+    }
+    exit(12);
+}
+
+// Random simulation mode (`--simulate [--seed N] [--depth D] [--traces T]`).
+fn simulate(seed: u64, max_depth: i64, max_traces: i64) {
+    rng_state = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed };
+    sim_mode = true;
+    sim_succs.clear();
+    wgen = 0;
+    nsucc = 0;
+    initmode = true;
+    for v in 0..nv { cur[v] = -1; nxt[v] = -1; }
+    hook_init();
+    initmode = false;
+    let ninit = nsucc;
+    if ninit == 0 { print("Error: No initial states found."); exit(12); }
+    var init_pool: i64[>..] = [];
+    for x in sim_succs { init_pool.push(x); }
+    t_init = clock();
+    generated = ninit;
+    var total_steps: i64 = 0;
+    var hist: i64[>..] = [];
+    var extra: i64[>..] = [];
+    for tr in 0..max_traces {
+        hist.clear();
+        let pick0 = (sim_next_u64() % (ninit as! u64)) as! i64;
+        for v in 0..nv {
+            let val = init_pool[pick0 * nv + v];
+            cur[v] = val;
+            nxt[v] = -1;
+            hist.push(val);
+        }
+        cur_ver += 1;
+        let bad0 = hook_inv();
+        if bad0 >= 0 {
+            sim_trace_exit(hist, 1, str("Invariant ", hook_rule_name(1, bad0), " is violated."), extra);
+        }
+        if sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
+        for step in 0..max_depth {
+            sim_succs.clear();
+            nsucc = 0;
+            wgen = 0;
+            for v in 0..nv { nxt[v] = -1; }
+            hook_next();
+            generated += wgen;
+            if nsucc == 0 {
+                if check_deadlock {
+                    sim_trace_exit(hist, step + 1, "Deadlock reached.", extra);
+                }
+                break;
+            }
+            let pick = (sim_next_u64() % (nsucc as! u64)) as! i64;
+            for v in 0..nv { nxt[v] = sim_succs[pick * nv + v]; }
+            nxt_ver += 1;
+            let badp = hook_prop();
+            if badp >= 0 {
+                extra.clear();
+                for v in 0..nv { extra.push(nxt[v]); }
+                sim_trace_exit(hist, step + 1, str("Action property ", hook_rule_name(2, badp), " is violated."), extra);
+            }
+            for v in 0..nv {
+                cur[v] = nxt[v];
+                nxt[v] = -1;
+                hist.push(cur[v]);
+            }
+            cur_ver += 1;
+            total_steps += 1;
+            let badi = hook_inv();
+            if badi >= 0 {
+                sim_trace_exit(hist, step + 2, str("Invariant ", hook_rule_name(1, badi), " is violated."), extra);
+            }
+            if sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
+        }
+    }
+    sim_mode = false;
+    check_post_search();
+    t_end = clock();
+    print("Simulation completed. No error has been found.");
+    print(max_traces, " traces, ", total_steps, " steps, ", generated, " states generated.");
 }

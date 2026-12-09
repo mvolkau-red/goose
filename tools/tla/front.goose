@@ -68,6 +68,11 @@ let T_LEADSTO = 57;   // ~>
 let T_TIMES = 56;   // × or \X: the Cartesian product
 let T_COLONGT = 58; // :>
 let T_ATAT = 59;    // @@
+let T_DIV = 60;     // \div
+let T_POW = 61;     // ^
+let T_BAGADD = 62;  // (+) or \oplus
+let T_BAGSUB = 63;  // (-) or \ominus
+let T_SQSUBEQ = 64; // \sqsubseteq
 
 fn is_id_char(c: u8) -> bool { ascii::is_alpha(c) || ascii::is_digit(c) || c == '_' }
 
@@ -99,6 +104,10 @@ fn uni_kind(i: i64) -> i64, i64 {
     if starts_with(s, "×") { return T_TIMES, 2; }
     if starts_with(s, "⟨") { return T_LA, 3; }
     if starts_with(s, "⟩") { return T_RA, 3; }
+    if starts_with(s, "⊕") { return T_BAGADD, 3; }
+    if starts_with(s, "⊖") { return T_BAGSUB, 3; }
+    if starts_with(s, "⊑") { return T_SQSUBEQ, 3; }
+    if starts_with(s, "÷") { return T_DIV, 2; }
     return -1, 0;
 }
 
@@ -125,10 +134,12 @@ fn ascii_kind(i: i64) -> i64, i64 {
     if starts_with(s, "..") { return T_DOTDOT, 2; }
     if starts_with(s, ":>") { return T_COLONGT, 2; }
     if starts_with(s, "@@") { return T_ATAT, 2; }
+    if starts_with(s, "(+)") { return T_BAGADD, 3; }
+    if starts_with(s, "(-)") { return T_BAGSUB, 3; }
     let c = src[i];
     let k = match c {
         '~' => T_NOT, '#' => T_NEQ, '=' => T_EQ, '<' => T_LT, '>' => T_GT,
-        '+' => T_PLUS, '-' => T_MINUS, '*' => T_STAR, '%' => T_PERCENT, '.' => T_DOT, ',' => T_COMMA,
+        '+' => T_PLUS, '-' => T_MINUS, '*' => T_STAR, '%' => T_PERCENT, '^' => T_POW, '.' => T_DOT, ',' => T_COMMA,
         ':' => T_COLON, '(' => T_LP, ')' => T_RP, '[' => T_LB, ']' => T_RB,
         '{' => T_LC, '}' => T_RC, '\'' => T_PRIME, '!' => T_BANG, '@' => T_AT,
         _ => -1,
@@ -263,6 +274,9 @@ fn lex(from: i64) {
                 else if w == "cup" || w == "union" { T_CUP } else if w == "cap" || w == "intersect" { T_CAP }
                 else if w == "subseteq" { T_SUBEQ } else if w == "E" { T_EXISTS } else if w == "A" { T_FORALL }
                 else if w == "X" || w == "times" { T_TIMES }
+                else if w == "div" { T_DIV }
+                else if w == "oplus" { T_BAGADD } else if w == "ominus" { T_BAGSUB }
+                else if w == "sqsubseteq" { T_SQSUBEQ }
                 else if w == "o" || w == "circ" { T_CIRC } else { -1 };
             if k >= 0 { toks.push(Tok { k: k, line: line, col: col, a: i, b: j }); i = j; continue; }
             toks.push(Tok { k: T_SETMINUS, line: line, col: col, a: i, b: i + 1 });
@@ -376,6 +390,12 @@ let N_LETDEF = 70;    // a = name id, b = expression
 let N_COLONGT = 72;   // a :> b (TLC singleton function)
 let N_ATAT = 73;      // a @@ b (TLC function merge)
 let N_LAMBDA = 74;    // LAMBDA x, y : a (kids = param name ids, a = body)
+let N_DIV = 75;       // a \div b (TLA+ floor integer division)
+let N_POW = 76;       // a ^ b (integer exponentiation)
+let N_BAGADD = 77;    // B1 (+) B2 (Bags sum)
+let N_BAGSUB = 78;    // B1 (-) B2 (Bags difference)
+let N_SQSUBEQ = 79;   // B1 \sqsubseteq B2 (SubBag relation)
+let N_INTSET = 80;    // Int: every integer, infinite
 
 let AT_NAME = -2;    // the name @ is bound to inside EXCEPT
 
@@ -387,6 +407,21 @@ let B_HEAD = 5;
 let B_TAIL = 6;
 let B_SUBSEQ = 7;
 let B_SELECTSEQ = 8;
+let B_ISFINITESET = 9;
+let B_PERMUTATIONS = 10;
+let B_SORTSEQ = 11;
+let B_PRINT = 12;
+let B_PRINTT = 13;
+let B_ASSERT = 14;
+let B_RANDOMELEM = 15;
+let B_ISABAG = 16;
+let B_BAGTOS = 17;
+let B_STOBAG = 18;
+let B_BAGIN = 19;
+let B_COPIESIN = 20;
+let B_BAGCARD = 21;
+let B_BAGUNION = 22;
+let B_SUBBAG = 23;
 
 struct Node { k: i64, a: i64 = 0, b: i64 = 0, c: i64 = 0, kid: i64 = 0, n: i64 = 0, line: i64 = 0,
               isk: i64 = 0, cache: i64 = -1, rm: i64 = -1, pm: i64 = -1 }
@@ -417,19 +452,21 @@ fn a_ref(n: i64) -> bool {
         || k == N_SETMAP || k == N_SETFILTER || k == N_EXISTS || k == N_FORALL || k == N_FUNC || k == N_FUNCSET
         || k == N_DOTF || k == N_INDEX || k == N_EXCEPT || k == N_UNCHANGED || k == N_ENABLED || k == N_BOXACT
         || k == N_CHOOSE || k == N_UNION || k == N_DOMAIN || k == N_SEQSET || k == N_LEADSTO || k == N_SUBSET || k == N_LET
-        || k == N_COLONGT || k == N_ATAT || k == N_LAMBDA;
+        || k == N_COLONGT || k == N_ATAT || k == N_LAMBDA
+        || k == N_DIV || k == N_POW || k == N_BAGADD || k == N_BAGSUB || k == N_SQSUBEQ;
 }
 fn b_ref(k: i64) -> bool {
     (k >= N_IMPLIES && k <= N_CIRC) || k == N_EQUIV || k == N_MOD || k == N_INDEX || k == N_FUNCSET || k == N_IF || k == N_BINDER
         || k == N_FIELD || k == N_EXC || k == N_ARM || k == N_CHOOSE || k == N_SETFILTER || k == N_SUBSTDECL || k == N_BOXACT
         || k == N_LEADSTO || k == N_LETDEF || k == N_COLONGT || k == N_ATAT
+        || k == N_DIV || k == N_POW || k == N_BAGADD || k == N_BAGSUB || k == N_SQSUBEQ
 }
 
 // A fresh copy of a parsed (unresolved) tree: every instance resolves its own copy.
 recursive fn clone(n: i64) -> i64 {
-    let nd .= nodes[n];
+    let nd = nodes[n];
     let mark = pstk.len;
-    let raw_kids = nd.k == N_LAMBDA || (nd.k == N_BINDER && nd.c == 1);
+    let raw_kids = nd.k == N_LAMBDA || nd.k == N_LETDEF || (nd.k == N_BINDER && nd.c == 1);
     for i in 0..nd.n { pstk.push(if raw_kids { kid(n, i) } else { clone(kid(n, i)) }); }
     let a = if a_ref(n) { clone(nd.a) } else { nd.a };
     let b = if b_ref(nd.k) { clone(nd.b) } else { nd.b };
@@ -636,14 +673,15 @@ fn binprec(k: i64) -> i64 {
         T_EQUIV => 2,
         T_LEADSTO => 2,
         T_AND, T_OR => 3,
-        T_EQ, T_NEQ, T_IN, T_NOTIN, T_SUBEQ, T_LT, T_GT, T_LE, T_GE => 5,
+        T_EQ, T_NEQ, T_IN, T_NOTIN, T_SUBEQ, T_SQSUBEQ, T_LT, T_GT, T_LE, T_GE => 5,
         T_ATAT => 6,
         T_COLONGT => 7,
         T_CUP, T_CAP, T_SETMINUS => 8,
         T_DOTDOT => 9,
-        T_PLUS => 10,
-        T_MINUS => 11,
-        T_STAR, T_CIRC => 13,
+        T_PLUS, T_BAGADD => 10,
+        T_MINUS, T_BAGSUB => 11,
+        T_STAR, T_DIV, T_CIRC => 13,
+        T_POW => 14,
         T_PERCENT => 10,
         T_TIMES => 10,
         _ => -1,
@@ -652,9 +690,10 @@ fn binprec(k: i64) -> i64 {
 fn binnode(k: i64) -> i64 {
     match k {
         T_IMPLIES => N_IMPLIES, T_EQUIV => N_EQUIV, T_LEADSTO => N_LEADSTO, T_AND => N_AND, T_OR => N_OR, T_EQ => N_EQ, T_NEQ => N_NEQ,
-        T_IN => N_IN, T_NOTIN => N_NOTIN, T_SUBEQ => N_SUBEQ, T_LT => N_LT, T_GT => N_GT,
+        T_IN => N_IN, T_NOTIN => N_NOTIN, T_SUBEQ => N_SUBEQ, T_SQSUBEQ => N_SQSUBEQ, T_LT => N_LT, T_GT => N_GT,
         T_LE => N_LE, T_GE => N_GE, T_CUP => N_CUP, T_CAP => N_CAP, T_SETMINUS => N_SETMINUS,
-        T_DOTDOT => N_DOTDOT, T_PLUS => N_PLUS, T_MINUS => N_MINUS, T_STAR => N_STAR, T_PERCENT => N_MOD,
+        T_DOTDOT => N_DOTDOT, T_PLUS => N_PLUS, T_MINUS => N_MINUS, T_STAR => N_STAR, T_DIV => N_DIV, T_POW => N_POW,
+        T_BAGADD => N_BAGADD, T_BAGSUB => N_BAGSUB, T_PERCENT => N_MOD,
         T_COLONGT => N_COLONGT, T_ATAT => N_ATAT,
         _ => N_CIRC,
     }
@@ -682,7 +721,7 @@ recursive fn parse_expr(minp: i64) -> i64 {
             lhs = node_kids(N_CROSS, 0, mark, ln);
             continue;
         }
-        let rhs = if k == T_IMPLIES { parse_expr(p) } else { parse_expr(p + 1) };
+        let rhs = if k == T_IMPLIES || k == T_POW { parse_expr(p) } else { parse_expr(p + 1) };
         if k == T_AND || k == T_OR {
             let mark = pstk.len;
             pstk.push(lhs);
@@ -818,15 +857,28 @@ recursive fn parse_prefix() -> i64 {
         if is_kw("ENABLED") { pos += 1; return node(N_ENABLED, parse_expr(4), 0, ln); }
         if is_kw("SUBSET") { pos += 1; return node(N_SUBSET, parse_expr(14), 0, ln); }
         if is_kw("LET") {
-            // LET d == e ... IN body, definitions without parameters: expanded where they are used (resolve)
+            // LET d == e | f(x, y) == e ... IN body: expanded where used (resolve)
             pos += 1;
             let mark = pstk.len;
             loop {
                 if is_kw("IN") { pos += 1; break; }
+                let dln = line();
                 let nm = ident();
-                if kind() == T_LP { fail(ln, "unsupported: LET operator with parameters"); }
+                let pmark = pstk.len;
+                if kind() == T_LP {
+                    pos += 1;
+                    loop {
+                        pstk.push(ident());
+                        if kind() != T_COMMA { break; }
+                        pos += 1;
+                    }
+                    expect(T_RP, ")");
+                }
                 expect(T_DEFEQ, "==");
-                pstk.push(node(N_LETDEF, nm, parse_expr(0), ln));
+                let body = parse_expr(0);
+                let ld = node_kids(N_LETDEF, nm, pmark, dln);
+                nodes[ld].b = body;
+                pstk.push(ld);
             }
             return node_kids(N_LET, parse_expr(0), mark, ln);
         }
@@ -1001,7 +1053,9 @@ recursive fn parse_primary() -> i64 {
             return node(N_CONSTV, mk_set(mark), 0, ln);
         }
         if s == "Nat" { return node(N_NAT, 0, 0, ln); }
+        if s == "Int" { return node(N_INTSET, 0, 0, ln); }
         if s == "STRING" { return node(N_STRSET, 0, 0, ln); }
+        if s == "EmptyBag" { return node(N_CONSTV, mk_fun(tmp.len), 0, ln); }
         // shortcut: a model value of a cfg is the string of its name (TLC prints it without quotes), until one is wanted that prints
         if cfg_mode { return node(N_CONSTV, mk_mval(s), 0, ln); }
         let nm = name_id(t.a, t.b);
@@ -1202,17 +1256,103 @@ recursive fn resolve_var(n: i64, nm: i64) -> bool {
     return true;
 }
 
-struct LetEnt { name: i64, tmpl: i64 }
+struct LetEnt { name: i64, ld: i64, busy: bool }
 var lets: LetEnt[>..] = [];       // the LET definitions in scope while resolving a body: templates, never resolved themselves
-var lets_limit: i64 = 1 << 40;    // a definition sees only those before it
 
-// shortcut: a LET name is replaced by a resolved copy of its definition where it is used (no sharing, and a bound name of
-// the use that equals a free name of the definition would capture it: not checked), when a LET is wanted that is not pure macro
+// Clones an unresolved LET template node, replacing unshadowed parameter names (mask bit j) with clones of call_n's arg j.
+fn clear_param(mask: u64, ld: i64, nm: i64) -> u64 {
+    var m = mask;
+    for j in 0..nodes[ld].n {
+        if kid(ld, j) == nm { m &= ~((1 as u64) << (j as! u64)); }
+    }
+    return m;
+}
+recursive fn subst_let(n: i64, ld: i64, call_n: i64, mask: u64) -> i64 {
+    if mask == 0 { return clone(n); }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_NAME {
+        for j in 0..nodes[ld].n {
+            if ((mask >> (j as! u64)) & 1) != 0 && nd.a == kid(ld, j) { return clone(kid(call_n, j)); }
+        }
+        return clone(n);
+    }
+    if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
+        let mark = pstk.len;
+        var m2 = mask;
+        for i in 0..nd.n {
+            let b = kid(n, i);
+            let sb = subst_let(nodes[b].b, ld, call_n, m2);
+            if nodes[b].c == 1 {
+                let bmark = pstk.len;
+                for t in 0..nodes[b].n { let p = kid(b, t); pstk.push(p); m2 = clear_param(m2, ld, p); }
+                let bn = node_kids(N_BINDER, nodes[b].a, bmark, nodes[b].line);
+                nodes[bn].b = sb;
+                nodes[bn].c = 1;
+                pstk.push(bn);
+            } else {
+                pstk.push(node(N_BINDER, nodes[b].a, sb, nodes[b].line));
+                m2 = clear_param(m2, ld, nodes[b].a);
+            }
+        }
+        let body = subst_let(nd.a, ld, call_n, m2);
+        return node_kids(k, body, mark, nd.line);
+    }
+    if k == N_SETFILTER || k == N_CHOOSE {
+        let b = nd.a;
+        let sb = subst_let(nodes[b].b, ld, call_n, mask);
+        let nb = node(N_BINDER, nodes[b].a, sb, nodes[b].line);
+        let m2 = clear_param(mask, ld, nodes[b].a);
+        return node(k, nb, subst_let(nd.b, ld, call_n, m2), nd.line);
+    }
+    if k == N_LAMBDA {
+        let mark = pstk.len;
+        var m2 = mask;
+        for i in 0..nd.n { let p = kid(n, i); pstk.push(p); m2 = clear_param(m2, ld, p); }
+        return node_kids(N_LAMBDA, subst_let(nd.a, ld, call_n, m2), mark, nd.line);
+    }
+    if k == N_LET {
+        let mark = pstk.len;
+        var m2 = mask;
+        for i in 0..nd.n {
+            let d = kid(n, i);
+            var md = m2;
+            let pmark = pstk.len;
+            for t in 0..nodes[d].n { let p = kid(d, t); pstk.push(p); md = clear_param(md, ld, p); }
+            let dbody = subst_let(nodes[d].b, ld, call_n, md);
+            let nd2 = node_kids(N_LETDEF, nodes[d].a, pmark, nodes[d].line);
+            nodes[nd2].b = dbody;
+            pstk.push(nd2);
+            m2 = clear_param(m2, ld, nodes[d].a);
+        }
+        return node_kids(N_LET, subst_let(nd.a, ld, call_n, m2), mark, nd.line);
+    }
+    let mark = pstk.len;
+    let raw_kids = k == N_LETDEF || (k == N_BINDER && nd.c == 1);
+    for i in 0..nd.n { pstk.push(if raw_kids { kid(n, i) } else { subst_let(kid(n, i), ld, call_n, mask) }); }
+    var a = if a_ref(n) { subst_let(nd.a, ld, call_n, mask) } else { nd.a };
+    if k == N_APPLY {
+        for j in 0..nodes[ld].n {
+            if ((mask >> (j as! u64)) & 1) != 0 && nd.a == kid(ld, j) && nodes[kid(call_n, j)].k == N_NAME {
+                a = nodes[kid(call_n, j)].a;
+                break;
+            }
+        }
+    }
+    let b = if b_ref(k) { subst_let(nd.b, ld, call_n, mask) } else { nd.b };
+    let c = if k == N_IF { subst_let(nd.c, ld, call_n, mask) } else { nd.c };
+    let r = node_kids(k, a, mark, nd.line);
+    nodes[r].b = b;
+    nodes[r].c = c;
+    return r;
+}
+
+// shortcut: a LET name is replaced by a resolved copy of its definition where it is used
 recursive fn resolve(n: i64) {
     let k = nodes[n].k;
     if k == N_LET {
         let mark = lets.len;
-        for i in 0..nodes[n].n { let ld = kid(n, i); lets.push(LetEnt { name: nodes[ld].a, tmpl: nodes[ld].b }); }
+        for i in 0..nodes[n].n { let ld = kid(n, i); lets.push(LetEnt { name: nodes[ld].a, ld: ld, busy: false }); }
         resolve(nodes[n].a);
         lets.resize(mark);
         nodes[n] = nodes[nodes[n].a];
@@ -1220,14 +1360,13 @@ recursive fn resolve(n: i64) {
     }
     if k == N_NAME {
         let nm = nodes[n].a;
-        var li = min(lets.len, lets_limit) - 1;
-        while li >= 0 && lets[li].name != nm { li -= 1; }
+        var li = lets.len - 1;
+        while li >= 0 && (lets[li].busy || lets[li].name != nm || nodes[lets[li].ld].n != 0) { li -= 1; }
         if li >= 0 {
-            let save = lets_limit;
-            lets_limit = li;
-            let cl = clone(lets[li].tmpl);
+            lets[li].busy = true;
+            let cl = clone(nodes[lets[li].ld].b);
             resolve(cl);
-            lets_limit = save;
+            lets[li].busy = false;
             nodes[n] = nodes[cl];
             return;
         }
@@ -1248,6 +1387,22 @@ recursive fn resolve(n: i64) {
         return;   // unknown: an error only if evaluated (WF_vars and the like)
     }
     if k == N_APPLY || k == N_INSTREF {
+        if k == N_APPLY {
+            let nm0 = nodes[n].a;
+            var li = lets.len - 1;
+            while li >= 0 && (lets[li].busy || lets[li].name != nm0 || nodes[lets[li].ld].n != nodes[n].n) { li -= 1; }
+            if li >= 0 {
+                let ld = lets[li].ld;
+                let np = nodes[ld].n;
+                let mask: u64 = if np >= 64 { ~0 } else { ((1 as u64) << (np as! u64)) - 1 };
+                let cl = subst_let(nodes[ld].b, ld, n, mask);
+                lets[li].busy = true;
+                resolve(cl);
+                lets[li].busy = false;
+                nodes[n] = nodes[cl];
+                return;
+            }
+        }
         for i in 0..nodes[n].n { resolve(kid(n, i)); }
         var ins = cinst;
         var nm = nodes[n].a;
@@ -1262,11 +1417,27 @@ recursive fn resolve(n: i64) {
                 else if s == "Len" { B_LEN } else if s == "Append" { B_APPEND }
                 else if s == "Head" { B_HEAD } else if s == "Tail" { B_TAIL }
                 else if s == "SubSeq" { B_SUBSEQ } else if s == "SelectSeq" { B_SELECTSEQ }
+                else if s == "IsFiniteSet" { B_ISFINITESET } else if s == "Permutations" { B_PERMUTATIONS }
+                else if s == "SortSeq" { B_SORTSEQ } else if s == "Print" { B_PRINT }
+                else if s == "PrintT" { B_PRINTT } else if s == "Assert" { B_ASSERT }
+                else if s == "RandomElement" { B_RANDOMELEM }
+                else if s == "IsABag" { B_ISABAG } else if s == "BagToSet" { B_BAGTOS }
+                else if s == "SetToBag" { B_STOBAG } else if s == "BagIn" { B_BAGIN }
+                else if s == "CopiesIn" { B_COPIESIN } else if s == "BagCardinality" { B_BAGCARD }
+                else if s == "BagUnion" { B_BAGUNION } else if s == "SubBag" { B_SUBBAG }
                 else if s == "Seq" { 0 } else { -1 };
             if b >= 0 {
-                let want: i64 = if b == B_SUBSEQ { 3 } else if b == B_APPEND || b == B_SELECTSEQ { 2 } else { 1 };
+                let want: i64 = if b == B_SUBSEQ { 3 }
+                    else if b == B_APPEND || b == B_SELECTSEQ || b == B_SORTSEQ || b == B_PRINT || b == B_ASSERT || b == B_BAGIN || b == B_COPIESIN { 2 }
+                    else { 1 };
                 if nodes[n].n != want { fail(nodes[n].line, str(s, " takes ", want, " argument(s)")); }
                 if b == 0 { nodes[n].k = N_SEQSET; nodes[n].a = kid(n, 0); return; }
+                // SelectSeq/SortSeq may pass a 1-arg or 2-arg operator name as arg 1.
+                if (b == B_SELECTSEQ || b == B_SORTSEQ) && nodes[kid(n, 1)].k == N_NAME {
+                    let op = kid(n, 1);
+                    let od = def_in(ins, nodes[op].a);
+                    if od >= 0 { nodes[op].k = N_DEF; nodes[op].a = od; }
+                }
                 nodes[n].k = N_BUILTIN;
                 nodes[n].a = b;
                 return;
@@ -1370,8 +1541,12 @@ recursive fn konst_walk(n: i64, params_ok: bool) -> bool {
     let k = nodes[n].k;
     if k == N_VAR || k == N_PRIME || k == N_ENABLED || k == N_UNCHANGED || k == N_AT || k == N_TEMPORAL
         || k == N_NAME || k == N_BOXACT || k == N_INSTREF { return false; }
+    if k == N_BUILTIN {
+        let ba = nodes[n].a;
+        if ba == B_PRINT || ba == B_PRINTT || ba == B_ASSERT || ba == B_RANDOMELEM { return false; }
+    }
     if k == N_BOUND { return params_ok || in_scope(nodes[n].a); }
-    if k == N_NUM || k == N_CONSTV || k == N_NAT { return true; }
+    if k == N_NUM || k == N_CONSTV || k == N_NAT || k == N_INTSET || k == N_STRSET { return true; }
     if k == N_DEF { return statefree(nodes[n].a); }
     if k == N_SUBST {
         let save = sbase;
@@ -1418,15 +1593,34 @@ recursive fn konst_walk(n: i64, params_ok: bool) -> bool {
 
 // Nodes below first_resolved are the parsed templates, never evaluated.
 var first_resolved: i64 = 0;
-fn mark_constants() {
-    for n in first_resolved..nodes.len {
-        let k = nodes[n].k;
-        if k == N_NUM || k == N_CONSTV || k == N_BINDER || k == N_FIELD || k == N_EXC || k == N_ARM
-            || k == N_INSTDECL || k == N_SUBSTDECL { continue; }
+// Walk only live resolved nodes (skipping dead unresolved LET templates).
+recursive fn mark_live(n: i64) {
+    if n < first_resolved || nodes[n].isk != -1 { return; }
+    let k = nodes[n].k;
+    if k == N_NUM || k == N_CONSTV || k == N_BINDER || k == N_FIELD || k == N_EXC || k == N_ARM
+        || k == N_INSTDECL || k == N_SUBSTDECL || k == N_LETDEF || k == N_LET {
+        nodes[n].isk = 0;
+    } else {
         scope.clear();
         sbase = 0;
         nodes[n].isk = if konst_walk(n, false) { 1 } else { 0 };
     }
+    let nd = nodes[n];
+    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nd.c == 1);
+    if !raw_kids {
+        for i in 0..nd.n { mark_live(kid(n, i)); }
+    }
+    if a_ref(n) { mark_live(nd.a); }
+    if b_ref(k) { mark_live(nd.b); }
+    if k == N_IF { mark_live(nd.c); }
+    if k == N_SUBST { mark_live(nd.a); }
+}
+
+fn mark_constants() {
+    for n in first_resolved..nodes.len { nodes[n].isk = -1; }
+    for d in 0..defs.len { mark_live(defs[d].body); }
+    for a in assumes { mark_live(a); }
+    for n in first_resolved..nodes.len { if nodes[n].isk < 0 { nodes[n].isk = 0; } }
     scope.clear();
 }
 
@@ -1476,6 +1670,8 @@ var action_constraints: i64[>..] = []; // ACTION_CONSTRAINT definition ids
 var sometimes_defs: i64[>..] = [];     // \* @sometimes reachability definition ids
 var postcondition_def: i64 = -1;       // POSTCONDITION definition id, or -1
 var view_def: i64 = -1;                // VIEW definition id, or -1
+var symmetry_def: i64 = -1;            // SYMMETRY definition id, or -1
+var alias_def: i64 = -1;               // ALIAS definition id, or -1
 var props: i64[>..] = [];        // definition ids whose body is [][A]_v
 var tprops: i64[>..] = [];       // definition ids of the temporal properties (load_temporal expands them)
 var spec_def: i64 = -1;          // the definition of the specification
@@ -1583,7 +1779,7 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             var r = t;
             if w == "INSTANCE" && toks[j].k == T_ID { r = toks[j]; } else if !in_ext { continue; }
             let m = src[r.a..r.b];
-            if m == "Naturals" || m == "Integers" || m == "FiniteSets" || m == "Sequences" || m == "TLC" { continue; }
+            if m == "Naturals" || m == "Integers" || m == "FiniteSets" || m == "Sequences" || m == "TLC" || m == "Bags" { continue; }
             let mid = name_id(r.a, r.b);
             var seen = false;
             for x in wanted { if x == mid { seen = true; } }
@@ -1618,7 +1814,8 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             if ts.k == T_ID && (w == "CONSTANT" || w == "CONSTANTS") { in_const = true; ci += 1; continue; }
             if ts.k == T_ID && (w == "SPECIFICATION" || w == "INVARIANT" || w == "INVARIANTS" || w == "PROPERTY" || w == "PROPERTIES"
                 || w == "INIT" || w == "NEXT" || w == "SYMMETRY" || w == "CONSTRAINT" || w == "CONSTRAINTS"
-                || w == "ACTION_CONSTRAINT" || w == "ACTION_CONSTRAINTS" || w == "POSTCONDITION" || w == "VIEW") { in_const = false; }
+                || w == "ACTION_CONSTRAINT" || w == "ACTION_CONSTRAINTS" || w == "POSTCONDITION" || w == "VIEW"
+                || w == "CHECK_DEADLOCK" || w == "ALIAS") { in_const = false; }
             if !in_const { ci += 1; continue; }
             if ts.k != T_ID { fail(ts.line, str("cfg: unexpected '", w, "'")); }
             let cn = name_id(ts.a, ts.b);
@@ -1686,7 +1883,9 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             else if s == "VIEW" { mode = 8; }
             else if s == "ACTION_CONSTRAINT" || s == "ACTION_CONSTRAINTS" { mode = 9; }
             else if s == "POSTCONDITION" { mode = 10; }
-            else if s == "SYMMETRY" { fail(toks[i].line, str("cfg: unsupported ", s)); }
+            else if s == "CHECK_DEADLOCK" { mode = 11; }
+            else if s == "SYMMETRY" { mode = 12; }
+            else if s == "ALIAS" { mode = 13; }
             else if mode == 1 { spec = def_named(s); }
             else if mode == 4 { cfg_init = def_named(s); }
             else if mode == 5 { cfg_next = def_named(s); }
@@ -1695,6 +1894,13 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             else if mode == 8 { view_def = def_named(s); }
             else if mode == 9 { action_constraints.push(def_named(s)); }
             else if mode == 10 { postcondition_def = def_named(s); }
+            else if mode == 11 {
+                if s == "FALSE" { check_deadlock = false; }
+                else if s == "TRUE" { check_deadlock = true; }
+                else { fail(toks[i].line, str("cfg: CHECK_DEADLOCK expects TRUE or FALSE, got ", s)); }
+            }
+            else if mode == 12 { symmetry_def = def_named(s); }
+            else if mode == 13 { alias_def = def_named(s); }
             else if mode == 3 {
                 let d = def_named(s);
                 if nodes[defs[d].body].k == N_BOXACT { props.push(d); }

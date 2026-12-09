@@ -156,6 +156,80 @@ recursive fn hook_view() -> u64 {
     return struct_hash(v) | 1;
 }
 
+var sym_perms: i64[>..] = [];
+
+// Order-free structural hash of value `v` under permutation function `p` (zero allocations).
+recursive fn perm_val_hash(v: i64, p: i64) -> u64 {
+    let pv = fun_at(p, v);
+    if pv >= 0 { return struct_hash(pv); }
+    let k = vk(v);
+    if k != V_SET && k != V_FUN { return struct_hash(v); }
+    var h = hash_mix((k as! u64) + 101);
+    if k == V_SET {
+        var acc: u64 = 0;
+        for i in 0..vlen(v) { acc += hash_mix(perm_val_hash(velem(v, i), p)); }
+        h = hash_mix(h ^ acc);
+    } else {
+        var acc: u64 = 0;
+        for i in 0..vlen(v) / 2 {
+            acc += hash_mix(perm_val_hash(velem(v, 2 * i), p) * 31 ^ perm_val_hash(velem(v, 2 * i + 1), p));
+        }
+        h = hash_mix(h ^ acc);
+    }
+    return h | 1;
+}
+
+fn hook_sym_fp(st: i64[:]) -> u64 {
+    if sym_perms.len == 0 { return 0; }
+    var h0: u64 = 17;
+    for v in 0..st.len { h0 = hash_mix(h0 ^ struct_hash(st[v])); }
+    var best: u64 = h0 | 1;
+    for pi in 0..sym_perms.len {
+        let p = sym_perms[pi];
+        var h: u64 = 17;
+        for v in 0..st.len { h = hash_mix(h ^ perm_val_hash(st[v], p)); }
+        let fp = h | 1;
+        if fp < best { best = fp; }
+    }
+    return best;
+}
+
+recursive fn hook_alias(row: i64[:]) -> bool {
+    if alias_def < 0 { return false; }
+    var sv: i64[>..] = [];
+    for v in 0..nv { sv.push(cur[v]); cur[v] = row[v]; nxt[v] = -1; }
+    cur_ver += 1;
+    let save_init = initmode;
+    initmode = false;
+    let av = eval(defs[alias_def].body, -1);
+    initmode = save_init;
+    for v in 0..nv { cur[v] = sv[v]; }
+    cur_ver += 1;
+    if vk(av) == V_FUN {
+        for j in 0..vlen(av) / 2 {
+            let kf = velem(av, 2 * j);
+            let vf = velem(av, 2 * j + 1);
+            outb.clear();
+            fmt(vf);
+            if vk(kf) == V_STR {
+                print("/\\ ", sbytes[vh[kf].off..vh[kf].off + vh[kf].len], " = ", outb);
+            } else {
+                var kb: u8[>..] = [];
+                let om = outb.len;
+                fmt(kf);
+                kb.append(outb[om..]);
+                outb.resize(om);
+                print("/\\ ", kb, " = ", outb);
+            }
+        }
+    } else {
+        outb.clear();
+        fmt(av);
+        print("/\\ ALIAS = ", outb);
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------- JSONL trace validator
 var jsrc: u8[>..] = [];
 var jpos: i64 = 0;
@@ -440,14 +514,46 @@ fn main() {
     var ast_arg: i64 = -1;
     var trace_arg: i64 = -1;
     var workers: i64 = 0;
+    var do_sim = false;
+    var sim_seed: u64 = 42;
+    var sim_depth: i64 = 100;
+    var sim_traces: i64 = 1000;
+    var cli_no_deadlock = false;
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
         if av.len > a0 + 1 && av[a0] == "--trace" { trace_arg = a0 + 1; a0 += 2; continue; }
         if av.len > a0 + 1 && av[a0] == "--emit-test" { emit_test_path.clear(); emit_test_path.append(av[a0 + 1]); a0 += 2; continue; }
-        if av.len > a0 + 1 && av[a0] == "--workers" {
-            let w, ok = parse_int(av[a0 + 1]);
-            if !ok || w < 0 { print("--workers takes a count"); exit(2); }
-            workers = w;
+        if av.len > a0 && (av[a0] == "--no-deadlock" || av[a0] == "-deadlock") { cli_no_deadlock = true; a0 += 1; continue; }
+        if av.len > a0 && (av[a0] == "--simulate" || av[a0] == "-simulate") { do_sim = true; a0 += 1; continue; }
+        if av.len > a0 + 1 && (av[a0] == "--seed" || av[a0] == "-seed") {
+            let sd, ok = parse_int(av[a0 + 1]);
+            if !ok { print("--seed takes an integer"); exit(2); }
+            sim_seed = sd as! u64;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && (av[a0] == "--depth" || av[a0] == "-depth") {
+            let dp, ok = parse_int(av[a0 + 1]);
+            if !ok || dp <= 0 { print("--depth takes a positive integer"); exit(2); }
+            sim_depth = dp;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--traces" {
+            let tr, ok = parse_int(av[a0 + 1]);
+            if !ok || tr <= 0 { print("--traces takes a positive integer"); exit(2); }
+            sim_traces = tr;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && (av[a0] == "--workers" || av[a0] == "-workers") {
+            if av[a0 + 1] == "auto" {
+                workers = 4;
+            } else {
+                let w, ok = parse_int(av[a0 + 1]);
+                if !ok || w < 0 { print("--workers takes a count"); exit(2); }
+                workers = w;
+            }
             a0 += 2;
             continue;
         }
@@ -479,6 +585,17 @@ fn main() {
     let t_start = clock();
     for i in a0 + 2..av.len { libs_text.append(av[i]); libs_text.push(' '); }
     load_model(av[a0], av[a0 + 1]);
+    if cli_no_deadlock { check_deadlock = false; }
+    sym_perms.clear();
+    if symmetry_def >= 0 {
+        let ps = eval(defs[symmetry_def].body, -1);
+        if vk(ps) != V_SET { fail(nodes[defs[symmetry_def].body].line, "SYMMETRY must evaluate to a set of permutations"); }
+        for i in 0..vlen(ps) {
+            let p = velem(ps, i);
+            if vk(p) != V_FUN { fail(nodes[defs[symmetry_def].body].line, "SYMMETRY element is not a function"); }
+            sym_perms.push(p);
+        }
+    }
     load_temporal();
     live_checks = lps.len;
     live_fair = lfs.len;
@@ -491,7 +608,11 @@ fn main() {
     }
     if ast_arg > 0 { let d = def_named(av[ast_arg]); dump(defs[d].body, 0); }
     t_parse = clock();   // the end of loading; the search takes it from here
-    search(workers);
+    if do_sim {
+        simulate(sim_seed, sim_depth, sim_traces);
+    } else {
+        search(workers);
+    }
     print("values interned: ", vh.len, ", nodes: ", nodes.len, ", tokens: ", toks.len, ", source bytes: ", src.len);
     fn us(a: f64, b: f64) -> i64 { ((b - a) * 1000000.0) as! i64 }
     print("spans us: read+lex ", us(t_start, t_lex), ", parse ", us(t_lex, t_parsed), ", resolve ", us(t_parsed, t_resolved),
