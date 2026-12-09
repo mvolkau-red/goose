@@ -231,3 +231,17 @@ Each phase follows the same loop proven in Phases 11–15:
 - **Verification & Dogfooding**:
   - `test/tla_ci.goose`: **15/15 PASS (1,293 ms)** including dogfooding `--simulate` on `docs/design/par_pool.tla`.
   - `test/tla_examples_verify.goose`: **13/13 PASS (1,333 ms)** across classic `tlaplus/Examples` (`DieHard` = exact 16 states + 7-state `ALIAS` trace; `TwoPhase` 3 RMs = exact 288 -> **80 distinct states** under `SYMMETRY Permutations(RM)`, matching Burnside's Lemma 3.6× exact; `MissionariesAndCannibals` = exact 16 states + 11-move trace; `EWD840` N=3 = 202 states; `Bags` + `TLC` + `FiniteSets` + `SortSeq` + `Assert`; `--simulate`; and `tla2goose` Tier-2 alignment).
+
+### Phase 21 — Completed & Ponytails-Reviewed (3 rounds)
+- **Full Roux / Fourneau Dragrace Parity (`bench/fourneau/{server,views}.goose`)**:
+  - Unified self-contained binary (**1.58 MiB** statically linked with SQLite 3 WAL) implementing all 6 dragrace benchmarks & variants: `Plaintext` (`GET /plaintext`), `Echo 4 KiB` (`POST /echo`), `Templates 17 KiB` (`GET /templates` via compiled `#html"""..."""` + SSE2 `swar::html_escape_scan`), `SSE` & `Datastar SSE` (`GET /sse`, `GET /sse/datastar`), `Churn` (`GET /churn` with `Connection: close` over `bitmap_pool<ConnSlot>`), `Conduit` (`GET/POST /api/articles`, `GET /articles` SSR, `POST /api/users` salted password hash + HS256 JWT), plus **HTTP/2 `h2c`** (RFC 7541 Appendix B HPACK Huffman + `h2_write_frame`) and `--workers N` (`SO_REUSEPORT` thread-per-core on Linux).
+  - Enforces `#check #run checks::forbid_blocking_in_handlers("handle_")` and linear `http::ResponsePort`/`StreamPort` at compile time (**0 new reserved keywords**).
+- **Apples-to-Apples Local Comparative Benchmarks (`bench/fourneau/{compare.goose,ref_c.c,ref_node.mjs,ref_python.py,run_compare.py,README.md}`)**:
+  - Measured on identical routes/payloads/SQLite WAL schema (`--scale 2`, Windows 11 `WSAPoll`):
+    - **Templates 17 KiB**: Goose **22,335 req/s** (**3.34×** hand-written C `6,679`, **6.57×** Node.js v24 `3,399`, **8.62×** Python 3.12 `2,592`)
+    - **Echo 4 KiB**: Goose **33,815 req/s** (**1.21×** C `27,905`, **2.58×** Node.js `13,102`, **4.56×** Python `7,408`)
+    - **Conduit Read (SQLite WAL)**: Goose **21,809 req/s** (**1.13×** C `19,265`, **1.91×** Node.js `11,395`, **4.87×** Python `4,479`)
+    - **SSE 10-event**: Goose **32,822 req/s** (**1.02×** C `32,130`, **2.41×** Node.js `13,641`, **8.43×** Python `3,895`)
+    - **Plaintext**: Goose **37,988–41,257 req/s** (~1.0× C `40,966`, **2.49×** Node.js `15,280`, **4.59×** Python `8,285`)
+    - **Conduit Write (1c WAL)**: Goose **5,561 req/s** (vs C `5,344`, Node.js `5,016`, Python `3,201`)
+  - Complete Linux `io_uring`+`SO_REUSEPORT`+`kTLS` submission guide, `wrk`/`oha`/`h2load` commands, and race checklist documented in `bench/fourneau/README.md`.
