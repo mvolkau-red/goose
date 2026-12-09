@@ -235,6 +235,7 @@ fn main() {
     let r5, u5 = run_bench(port, "Churn close (4c)",    4,  100 * scale, req_churn, true);
     let r6, u6 = run_bench(port, "Conduit Read (8c)",   8,  300 * scale, req_cr, false);
     let r7, u7 = run_bench(port, "Conduit Write (1c)",  1,  100 * scale, req_cw, false);
-    print("SUMMARY|", name, "|", r1, "|", r2, "|", r3, "|", r4, "|", r5, "|", r6, "|", r7,
-          "|", u1, "|", u2, "|", u3, "|", u4, "|", u5, "|", u6, "|", u7);
+    let r8, us8 = run_bench(port, "Conduit Write (8c)",  8,   50 * scale, req_cw, false);
+    print("SUMMARY|", name, "|", r1, "|", r2, "|", r3, "|", r4, "|", r5, "|", r6, "|", r7, "|", r8,
+          "|", u1, "|", u2, "|", u3, "|", u4, "|", u5, "|", u6, "|", u7, "|", us8);
 }

@@ -1,96 +1,104 @@
-# Follow-Up Roadmap (Phases 22+): Closing Remaining Gaps & Open Opportunities
+# Follow-Up Roadmap (Phases 22–26): Closing Remaining Gaps, Profiling Findings & Evaluated Research
 
 **Date**: 2026-12-09
-**Branch**: `fork` (following completion of Phases 11–21; synced with upstream `origin/master` `fb318d84`)
-**Predecessors**:
+**Branch**: `fork` (following completion of Phases 11–21 + baseline Fourneau profiling & optimization; synced with upstream `origin/master` `fb318d84`)
+**Predecessors & Imported Research Reports**:
 - [Next Horizon Plan (Phases 11–15)](next_horizon_plan.md)
 - [Next Stage Plan (Phases 16–21): Verified Mechanical Sympathy, TLA+ Parity & Fourneau Dragrace](next_stage_plan_phases16_19.md)
-- [Research: Mechanical Sympathy, SIMD/SWAR & APL](research_mechanical_sympathy_simd_swar_apl.md)
-- [Research: Bend2, Interaction Nets & Algebraic Laws](research_bend2_interaction_nets_laws.md)
-- [Goose Fourneau Dragrace Suite & Comparative Benchmarks](../../bench/fourneau/README.md)
+- [Goose Fourneau Dragrace Suite & Profiled Comparative Benchmarks](../../bench/fourneau/README.md)
+- **Research Reports (Phases 16–19)**: [Mechanical Sympathy, SIMD/SWAR & APL](research_mechanical_sympathy_simd_swar_apl.md) | [Bend2, Interaction Nets & Algebraic Laws](research_bend2_interaction_nets_laws.md)
+- **New Research Reports (Evaluated Below for Phases 22–26)**:
+  1. [Remaining Jai Comptime Features for Goose](research_jai_remaining_comptime.md)
+  2. [Bridging Jai's Metaprogram Build System & Zig's "Build Everything on Everything"](research_jai_zig_metaprogram_build.md)
+  3. [Goose Stdlib Gap Audit & Stealable Upstream Branches / Community Forks](research_stdlib_gaps_and_upstream_forks.md)
 
 ---
 
-## 1. Step-Away Gap Audit (After Phases 11–21)
+## 1. Honest Evaluation of the 3 New Research Reports + Baseline Profiling Findings
 
-Stepping back from Phases 16–21, the Goose fork now has a cohesive end-to-end vertical stack with **0 new reserved keywords** and **100% tree-sitter parse parity (`3,681/3,681` files)**:
-- Formal verification: `goose --verdict`, Z3 bitvector/struct/array/`@monoid`/`@associative`/`@commutative` proving, flat-arena `stdlib/egraph.goose`, `stdlib/linearizability.goose`, `goose sim`, and `tools/tla/` passing `tlaplus/Examples` (`DieHard`, `TwoPhase` Burnside-exact `SYMMETRY`, `MissionariesAndCannibals`, `EWD840`, `Bags`, `TLC`, `--simulate`).
-- Mechanical sympathy & Fourneau web stack: `gs_lut16`, SWAR `http`/`csv`/`json`/`html`/`bits`/`swar`, RFC 7541 HPACK Huffman, `bitmap_pool<T>`, `radix_sort_u32/u64`, `eytzinger_lower_bound`, linear `ResponsePort`/`StreamPort`, and a 1.58 MiB race-ready server outperforming native C on Templates (3.34×), Echo (1.21×), and Conduit WAL Read (1.13×).
+### 1.1 Report Evaluation Matrix (Already Shipped vs. Adopt vs. Reject)
 
-Four concrete, high-leverage gaps remain where relatively focused engineering unlocks the next order-of-magnitude jump:
-
-| Area | Current State (End of Phase 21) | Concrete Remaining Gap | Highest-Leverage Next Step |
+| Report | Already Shipped on `fork` | High-ROI Adopt (0 New Keywords) | Explicitly Reject |
 |---|---|---|---|
-| **1. Linux Fourneau Dragrace** | Full 6-benchmark server + HTTP/2 `h2c` + `--workers N` verified on Windows `WSAPoll`; `packages/http_io` probes `io_uring` & has `SOL_TLS` kTLS helper | `packages/http_io` still dispatches events via `epoll` rather than an `io_uring` SQE/CQE ring; no live TLS 1.3 handshake glue for kTLS; H2 `POST /echo` (`H2_DATA`) & H2 SSE not yet wired | **Phase 22**: True `io_uring` SQE/CQE provided-buffer ring + TLS 1.3→`kTLS` handshake + H2 `DATA`/SSE + official Linux `c-4-intel` dragrace submission |
-| **2. TLA+ Tier-2 & Scale** | `tlc.goose` supports `SYMMETRY`, `ALIAS`, `Bags`, `TLC`, `\div`/`^`, param `LET`, `--simulate`; `tla2goose` supports `\div`, `CHECK_DEADLOCK`, param `LET` | `tla2goose` Tier-2 does not yet compile `SYMMETRY`, `VIEW`, `CONSTRAINT`, `ALIAS`, `Bags`, or `SortSeq`; `nv <= 63` single-`u64` mask cap; no PlusCal translator or WASM browser build | **Phase 23**: Compile `SYMMETRY`/`VIEW`/`CONSTRAINT` into Tier-2 `tla2goose`, lift `nv` to 128+ vars, add WASM (`wasm32-wasi`) build for EveryState-like browser checking & PlusCal preprocessor |
-| **3. Prover, Optimizer & IDE Loop** | 1-step Z3 contracts + `@monoid` laws + `--verdict` text output + standalone `stdlib/egraph.goose` + `--contracts-prop` | No multi-step/k-inductive proving (Spacer CHC); `--verdict` has no JSON/SARIF output or LSP live inlay hints; `sealed` proof witnesses still take 1 byte in C ABI; `--contracts-prop` lacks counterexample shrinking | **Phase 24**: Z3 Spacer k-induction (`tla2goose --contracts` + loops), `--verdict --format=json|sarif` + LSP verdict inlays, zero-byte `sealed` witness erasure, `--contracts-prop` shrinking & compiler-internal Z3-verified e-graph pass |
-| **4. Hardware SIMD v2 & Ecosystem** | Portable 16-byte SSSE3/NEON `gs_lut16` & `gs_scan_any`; `x86-64-v2` default; `radix_sort` + `eytzinger` | `valid_utf8` & `crypto::base64url` still scalar; no 32-byte AVX2 `gs_lut32`/`byte_mask64` runtime dispatch; no compile-time `coro fn` frame-size budget lint; upstream PRs (`#455` `goose test`, `#362` handle views) to track | **Phase 25**: `gs_lut16` `simdutf` UTF-8 + `vpshufb` Base64URL, AVX2 32B `gs_lut32`/`byte_mask64` dispatch, `#check` `coro fn` <= 64 B frame-size lint, PGO profile guide & upstream PR sync |
+| **[1. Jai Remaining Comptime](research_jai_remaining_comptime.md)** | `checks::must_use` already exists in `stdlib/checks.goose` using `CallEdgeRow.discarded` (just dogfood across `bench/fourneau/` & `tools/tla/`). | **(a)** `@note` + 3rd binder `<N, A, Ty>` + `sizeof`/`alignof`/`offsetof` in `const for`/`const if` (~150 LOC); **(b)** `const` value params (`#bake_arguments`, ~180 LOC); **(c)** batched single-JIT `#run` + pure-const baking (~120 LOC); **(d)** struct-field & file-scope `const if` (~120 LOC); **(e)** signature `const requires` (~100 LOC) + Stage 1 `decl_layouts` (~80 LOC). | `#expand` backtick macros, mutable `#code`/`Code_Node*` AST loops, ambient thread-local `context.allocator`, always-on `_type_table`, unsafe `#no_abc`. |
+| **[2. Jai + Zig Metaprogram Build](research_jai_zig_metaprogram_build.md)** | `stdlib/build.goose` content-addressed FNV-1a DAG & Stage 1–3 hooks (`#check #run`, `--audit-policy`, `--verdict`). | **(a)** `TargetSpec` + `--target <triple>` + `zig cc` cross-toolchain driver (`src/toolchain.h`, `src/build.h`, `src/packages.h`, ~180 LOC) enabling **static Linux `musl` Fourneau builds directly from Windows**!; **(b)** `TARGET_*`/`HOST_*` constants; **(c)** `stdlib/build.goose` v2 (`LazyPath`, `CompileGoose`, `CompileC`, parallel DAG, `goose do`, `Wsl`/`Podman`/`Wasmtime` runners, ~350 LOC) + Stage 1–3 hooks (~120 LOC); **(d)** optional `wasm32`/`wasm64-wasi` target. | Rebuilding LLVM/musl/mingw inside Goose; imperative non-cached build scripts; npm/Cargo SAT-solver package resolution. |
+| **[3. Stdlib Gaps & Upstream Forks](research_stdlib_gaps_and_upstream_forks.md)** | Upstream `master` 8 commits (`fb318d84`: `#433`, `#467`, `#468`, `#473`, `#491`, `#499`, `cute_spirv v1.15`) and `#479` are **already merged** at `1d20afdf`. | **(a)** Cherry-pick upstream `rfc-par-for` (`distinct` `__restrict`, `chunk`/`chunk_at`, by-value captures, force-inline `simd for`, `pure extern fn`, float/`min`/`max` reductions); **(b)** Cherry-pick soundness/perf PRs (`Christian-SC26` `#492`/`#493`/`#495`/`#497`, `DanielHesslow` `#426`, `aguspiza` `#444` `.h` rebuild, `peterkmg` `#510`/`#512`, `Adiuk24` `read-file-direct` + `#501`, `haydenflinner` `#347`, `Fasky05` `#416`, `bsandham` `circular-buffer`); **(c)** Fill top stdlib gaps (`ring_buffer`, `time`, `crc32`/`lz4`/`gzip`, `os::{stat, File, signal, mmap_ro}`, `url` + HTTP client + `ws`, streaming `crypto::Sha256` + `uuid`/`hkdf`/`chacha20_poly1305`, `str_pool`, `set`, `log`); **(d)** Ponytails dedup (`ordered_dictionary` -> SwissTable `soa`, unify `ascii::eq_ci`/`parse_int`/`base64url`/`hex`). | Speculative bloat (`dispatch-enum` until evaluated vs `const for <N, V> in variants<E>`). |
+
+### 1.2 Baseline Fourneau Profiling Findings & What They Unlock Next
+Profiling `bench/fourneau/server.goose` against native C (`clang -O2`), Node.js v24, and Python 3.12 yielded immediate, measured gains AND exposed the exact next compiler/stdlib leverage points:
+- **Shipped now (verified in [bench/fourneau/README.md](../../bench/fourneau/README.md))**:
+  - Zero-copy `goose_hio_recv` + pre-allocated `WSAPOLLFD` (`http_io.c`), 32-byte `ConnSlot` + lazy `rem_pool` + backlog `accept()` drain (**Churn +13–45%**), hybrid SSE2/inline `html::escape` (**Templates CPU +29%**, `16.6 µs → 12.9 µs`, **3.33–3.81× C**), pre-baked `send_response_raw` (**Plaintext write 2.44×**, end-to-end **41,384 req/s = 1.09× C**), MRU `last_hit` + `memcmp` SQLite cache, and non-blocking async SQLite WAL group-commit (**Conduit Write 8c = 15,670–17,647 req/s = 1.89–2.21× C / 2.3–3.0× Node.js / 4.0–12.3× Python**).
+- **Gaps exposed directly by profiling (feeding Phases 22–26)**:
+  1. **Layout visibility gap**: Our original `ConnSlot` silently weighed 8,224 bytes (copied on every `accept()`!). **Stage 1 `decl_layouts` + `const assert sizeof<ConnSlot> <= 64`** (Report #1) catches cache-line regressions at compile time!
+  2. **OS-conditional tuning gap**: `PRAGMA mmap_size` regressed Windows small-DB WAL reads (`7.4 µs → 10.6 µs`) while helping Linux. **Struct/file-scope `const if TARGET_OS == OS_LINUX`** (Reports #1 & #2) expresses OS-tuned hot paths cleanly with 0 runtime branches.
+  3. **Aliasing & specialization gap**: Profiling showed `http::begin_response`/`end_response` (`out[p] = ...` patching) lost ~3 µs on 23.7 KB Templates due to pointer-aliasing/inlining barriers, and `server.goose` route matching still runs sequential string compares. **Upstream `rfc-par-for`'s `distinct` (`__restrict`)** (Report #3) + **`const` value params (`#bake_arguments`)** (Report #1) will eliminate both!
+  4. **Cross-compilation to Linux dragrace host**: With **`zig cc` + `--target x86_64-linux-musl`** (Report #2), we can compile and verify static Linux `io_uring` Fourneau binaries straight from Windows + Podman/WSL2!
 
 ---
 
-## 2. Detailed Phase Plan (Phases 22–25)
+## 2. Integrated 5-Phase Execution Plan (Phases 22–26)
 
-### Phase 22 — Linux `io_uring` Ring Engine, TLS 1.3 → kTLS 1.3 & Official Fourneau Dragrace Submission
-- **Goal**: Close the final gap between our local Windows `WSAPoll` victory and an official Linux `c-4-intel` Fourneau HTTP/2+TLS dragrace submission beating `roux` and `fourneau-zig` on all 6 benchmarks.
-- **Deliverables**:
-  1. **True `io_uring` SQE/CQE Loop (`packages/http_io/src/http_io_bridge.c`)**:
-     - Implement multishot `IORING_OP_ACCEPT`, provided buffer ring (`IORING_REGISTER_PBUF_RING`), fixed file table (`IORING_REGISTER_FILES`), and batched `io_uring_enter` submission/reaping on Linux 5.19+ (keeping `epoll` fallback for older kernels and `WSAPoll` for Windows).
-  2. **TLS 1.3 Handshake → `kTLS` 1.3 Handoff (`packages/tls` or optional OpenSSL/wolfSSL bridge)**:
-     - Perform TLS 1.3 handshake + ALPN (`h2` / `http/1.1`) + session ticket reuse, extract AES-128-GCM TX/RX secrets, call `http_io::enable_ktls`, and drop the user-space TLS context so `io_uring` reads/writes plaintext directly via kernel crypto.
-     - Complete pure-Goose ACME HTTP-01 order flow using `stdlib/crypto.goose` (`acme_jws`).
-  3. **Full HTTP/2 Parity in `bench/fourneau/server.goose`**:
-     - Wire `H2_DATA` stream buffering + `http::H2Conn` `WINDOW_UPDATE` flow control for `POST /echo` and `POST /api/articles` over HTTP/2, plus multiplexed HTTP/2 `GET /sse` & `GET /sse/datastar` streaming.
-  4. **Linux / Podman / WSL2 Benchmark Verification**:
-     - Provide a `bench/fourneau/Containerfile` (Linux build + `wrk`/`oha`/`h2load` runner) and record official Linux multi-core `io_uring` + `SO_REUSEPORT` + `h2` numbers in `bench/fourneau/README.md`.
-- **Exit Gate**: All 6 benchmarks pass under `wrk`, `oha`, and `h2load` on Linux `io_uring` with `< 30 MiB` RSS and zero dropped requests.
-
-### Phase 23 — TLA+ Tier-2 Compilation Parity, 128+ Variables, WASM Build & PlusCal
-- **Goal**: Make Goose's TLA+ checker both faster than TLC/Apalache on large symmetric specs AND browser-accessible like EveryState.
-- **Deliverables**:
-  1. **Compiled Tier-2 `SYMMETRY`, `VIEW`, `CONSTRAINT` & `ALIAS` (`tools/tla/tla2goose.goose`)**:
-     - Emit specialized `hook_sym_fp` (unrolling small permutation groups over Tier-2 raw/mask slots!), `hook_view`, `hook_constraint`, and `hook_alias` in generated checkers, plus Tier-2 support for `N_POW`, `Bags`, `SortSeq`, and `SelectSeq`.
-     - Add TLC-style safety guard: reject or warn on liveness (`WF`/`SF`) combined with `SYMMETRY` unless explicitly overridden.
-  2. **Lift 63-Variable Limit (`tools/tla/{front,interp,act,tla2goose}.goose`)**:
-     - Replace single `u64` variable bitmasks (`read_mask`, `prime_mask`, `g_assigned`, `umask`) with a fixed 2-word `u64[2]` (128 state variables, zero heap allocation) or `u64[4]` (256 variables).
-  3. **Language Gaps**:
-     - Support parameterized `INSTANCE` (`I(p) == INSTANCE M WITH ...`) and higher-order operator arguments (`Op(F(_), x)`).
-     - Add a compact pure-Goose PlusCal (`--algorithm`) → TLA+ preprocessor (`tools/tla/pcal.goose`) so `tlaplus/Examples` PlusCal specs (`Peterson`, `Bakery`, `Paxos`, `Raft`) run directly without Java/TLA+ Toolbox.
-  4. **WebAssembly (`wasm32-wasi`) Target for `tlc.goose`**:
-     - Verify `goose build --emit-c tools/tla/tlc.goose` compiles cleanly with `clang --target=wasm32-wasi -O2` (no threads) for browser/EveryState-style interactive TLA+ exploration & counterexample visualization.
-- **Exit Gate**: Tier-2 compiled `TwoPhase` (4 RMs + `SYMMETRY`) runs >5× faster than interpreter; 80-variable synthetic spec passes; `tlc.wasm` checks `DieHard` & `TwoPhase` under `wasmtime`/browser.
-
-### Phase 24 — Spacer k-Induction, Machine-Readable `--verdict` + LSP Inlays & Compiler E-Graph Synergy
-- **Goal**: Close the loop between formal proof, optimizer rewrites, and live editor feedback with **0 new reserved keywords**.
-- **Deliverables**:
-  1. **Z3 Spacer CHC / k-Induction (`src/z3prove.h`, `tools/tla/tla2goose.goose`)**:
-     - When 1-step induction fails on a loop `invariant` or a `tla2goose --contracts` transition system, optionally query Z3 Spacer (`Z3_mk_fixedpoint`) to prove k-inductive safety or synthesize a strengthening invariant automatically.
-  2. **`--verdict --format=json|sarif` & LSP Live Verdict Hints (`src/main.cpp`, `src/lsp_handlers.h`)**:
-     - Emit structured JSON and SARIF 2.1.0 from `goose check --verdict` for GitHub Code Scanning / CI badges.
-     - Surface cached Z3 contract/law verdicts (`✓ proved`, `✓ monoid`, `⚠ kept`) as non-intrusive LSP inlay hints / code lenses in `goose lsp` (reusing the Z3 VC disk cache for <5 ms editor latency).
-  3. **Zero-Byte `sealed` Proof Witnesses (`src/codegen_types.h`)**:
-     - Allow `struct ValidUtf8Witness { sealed _proof: empty }` (0-byte struct via existing `empty`!) to erase proof witnesses completely to **0 bytes / 0 instructions** in emitted C while remaining unforgeable at compile time.
-  4. **`--contracts-prop` Counterexample Shrinking & V1–V4 CI Gate (`src/propgen.h`)**:
-     - Binary/delta-shrink failing integer & array counterexamples in `--contracts-prop` so minimal reproducing inputs are printed immediately.
-  5. **Z3-Verified E-Graph Rewrite Pass (`stdlib/egraph.goose` → Stage-3 / `src/opt.h`)**:
-     - Run bounded equality saturation on `@optimize_egraph`-noted pure bitvector/SWAR kernels (or inside `tla2goose` guard simplification), with every rule verified by `goose check --verdict` at build time.
-- **Exit Gate**: Spacer proves a non-1-inductive TLA+ / loop spec automatically; `goose check --verdict --format=sarif` validates against SARIF 2.1.0 schema; `sizeof(ValidUtf8Witness) == 0`.
-
-### Phase 25 — Hardware Mechanical Sympathy v2: `simdutf`, `vpshufb` Base64, AVX2 `gs_lut32` & Upstream Alignment
-- **Goal**: Extract the next 2–10× throughput tier from modern x86-64 (AVX2/AVX-512) and ARM64 (NEON) CPUs while staying portable and aligned with upstream `aardappel/goose`.
-- **Deliverables**:
-  1. **SIMD UTF-8 (`valid_utf8`) & `vpshufb` Base64/Base64URL (`stdlib/crypto.goose`, `stdlib/swar.goose`)**:
-     - Port the `simdutf` / Keiser–Lemire nibble-LUT state machine onto `gs_lut16` for 10+ GB/s UTF-8 validation and 6+ GB/s Base64URL encode/decode (accelerating JWT verification and JSON string validation).
-  2. **AVX2 32-Byte Dispatch (`gs_lut32`, `byte_mask64` AVX2 fast path)**:
-     - Add runtime CPUID-dispatched AVX2 (`_mm256_shuffle_epi8`, `_mm256_movemask_epi8`) fast paths behind the existing `gs_scan_any` and `gs_lut16` APIs (zero Goose API change) — targeting **>5 GB/s `csv::scan_tape`**, **>8 GB/s `json`**, and **>4 GB/s `html::escape`**.
-  3. **Compile-Time `coro fn` Frame-Size Budget Lint (`stdlib/checks.goose`)**:
-     - Export coroutine frame byte size in Stage-1 reflection tables (`DT_FN_LOC` / `DT_CORO`) and add `checks::max_coro_frame(64)` so Fourneau hot-path coroutines are guaranteed to fit inside a single 64-byte L1 cache line.
-  4. **Upstream Sync & Contribution Hygiene**:
-     - Run `scripts/upstream_watch.py` periodically to track upstream `aardappel/goose` (`#455` `goose test`, `#362` handle views, coroutine updates) and keep isolated high-value fixes (such as `tools/tla/front.goose` `clone()` value-copy fix, `GS_UNLIKELY`/`cold` runtime hints, and `const_globals` Z3 folding) clean for optional upstream PRs.
-- **Exit Gate**: `valid_utf8` and `crypto::base64url` pass RFC/exhaustive tests at >5× prior throughput; AVX2 `csv::scan_tape` >4 GB/s; `checks::max_coro_frame` enforced on `bench/fourneau/server.goose`.
+| Phase | Theme | Primary Sources | Exit Gate |
+|---|---|---|---|
+| **Phase 22** | **Upstream Soundness/Perf Harvest + Stdlib Production Gaps & Ponytails Consolidation** | Report #3 (`rfc-par-for`, Tier A/B PRs, stdlib gaps & dedup) | `distinct`, `chunk`, `read-file-direct`, `ring_buffer`, `time`, `os::stat`/`linear File`/`signal`, streaming `Sha256`, `str_pool`, SwissTable `ordered_dictionary`, unified `eq_ci`/`base64url`/`hex`; 0 regressions |
+| **Phase 23** | **Remaining Jai Comptime 80/20 + Unified Jai/Zig `build.goose` + `zig cc` Cross-Build** | Reports #1 & #2 (`@note`/`Ty`/`sizeof` in `const for`, `const` value params, batched `#run`, struct/file `const if`, `decl_layouts`, `--target` + `zig cc`, `build.goose` v2 `LazyPath` + `goose do`) | Static `x86_64-linux-musl` + `aarch64-linux-musl` + Windows builds from one `build.goose`; 5–10× faster multi-`#run` builds; `const assert sizeof<ConnSlot> <= 64` enforced |
+| **Phase 24** | **Linux `io_uring` Ring Engine, TLS 1.3→kTLS 1.3, Full H2 & Official Fourneau Submission** | Phase 21 profiling + Report #2 (`zig cc` Linux builds) | True `io_uring` provided-buffer ring + TLS 1.3→kTLS + H2 `DATA`/SSE + `Content-Encoding: gzip` + `Containerfile`; Linux `wrk`/`oha`/`h2load` numbers beating `roux`/`fourneau-zig` with `<30 MiB` RSS |
+| **Phase 25** | **TLA+ Tier-2 Parity (`SYMMETRY`/`VIEW`), 128+ Vars, `wasm32-wasi` & PlusCal** | Phase 20 gaps + Report #2 (`wasm32-wasi` via `zig cc`) | Compiled Tier-2 `TwoPhase` (4 RMs + `SYMMETRY`) >5× faster than interpreter; 80-var spec passes; `tlc.wasm` runs under `wasmtime`/browser; PlusCal corpus specs pass |
+| **Phase 26** | **Spacer k-Induction, SARIF `--verdict` + LSP Inlays, 0-Byte `sealed` Witnesses & AVX2 `gs_lut32`** | Phase 16–19 synergies + Report #3 (`achavasse` k-induction, `haydenflinner` NEON) | Spacer proves non-1-inductive loop/TLA+ spec; `--verdict --format=sarif` + LSP inlays; `sizeof(ValidUtf8Witness) == 0`; `simdutf` UTF-8 & `vpshufb` Base64URL >5× faster; AVX2 `csv::scan_tape` >4 GB/s; `checks::max_coro_frame(64)` |
 
 ---
 
-## 3. Execution Discipline (Unchanged)
-- **0 new reserved keywords** across all of Phases 22–25.
+## 3. Detailed Deliverables by Phase
+
+### Phase 22 — Upstream Harvest, Core Stdlib Gaps & Ponytails Consolidation
+1. **Upstream & Community PR Harvest**:
+   - Cherry-pick/integrate upstream `rfc-par-for` (`distinct` call-site-verified `__restrict`, `chunk`/`chunk_at`, by-value `par for` captures, force-inline `simd for`, `pure extern fn`, tree-shaped float/`min`/`max` reductions).
+   - Cherry-pick compiler/runtime soundness & perf fixes: `Christian-SC26` (`#492`, `#493`, `#495`, `#497`), `DanielHesslow` (`#426` big struct copy aliasing), `aguspiza` (`#444` rebuild package C on `.h` changes), `peterkmg` (`#510`, `#512` LTO symbols & Windows long paths), `Adiuk24` (`read-file-direct` zero-copy `read_file` + `#501` `native-find-bytes`), and `haydenflinner` (`#347` `find_all` + ARM64 NEON).
+2. **Fill Top Production Stdlib Gaps**:
+   - `stdlib/ring_buffer.goose` (adapted from `bsandham/goose:feat/circular-buffer` — power-of-2 ring buffer + two-slice `readable_slices` for `http_io`/SSE/BFS).
+   - `stdlib/time.goose` (PR `#416` + Howard Hinnant branchless calendar: `format_iso8601`, `parse_iso8601`, `format_http_date`, `Duration`).
+   - `stdlib/os.goose` + `src/runtime/runtime_os.h`: `stat(path) -> FileInfo, bool`, `on_signal` (`SIGINT`/`SIGTERM` graceful shutdown), `is_tty`, `pid`, `linear File` (`open`/`read`/`write`/`close`), and `mmap_ro`.
+   - `stdlib/crypto.goose`: streaming `Sha256` (`init`/`update`/`finish`, removing the `O(msg.len)` temp allocation in `hmac_sha256`!), `uuid_v4`/`uuid_v7`, `hkdf_sha256`, and constant-time `chacha20_poly1305`.
+   - `stdlib/crc32.goose` (slice-by-8 SWAR) + pure-Goose `lz4` block codec + `gzip`/`deflate` (`Content-Encoding: gzip` for Fourneau).
+   - `stdlib/url.goose` + HTTP client (`http::write_request`/`parse_response`, `parse_cookie`, `mime_for_ext`) + `stdlib/ws.goose` (RFC 6455 WebSocket with SWAR 8-byte XOR mask) + `stdlib/log.goose` (`src_file()`/`src_line()`).
+3. **Ponytails Consolidation**:
+   - Upgrade `stdlib/ordered_dictionary.goose` to SwissTable `soa struct { tag: u8, idx: u32 }` at 87.5% load (matching `dictionary` & `string_dictionary`).
+   - Extract `stdlib/str_pool.goose` (replaces 5 duplicate string arenas across `tla`/`build`/`sim`/`http`) and ergonomic `stdlib/set.goose`.
+   - Deduplicate `ascii::eq_ci` (3 copies), `std::parse_int` (4 copies), `base64url` (parameterize `stdlib/base64.goose` AVX2/AVX-512 SIMD), and `hex::encode`/`decode` (backed by `gs_lut16`).
+   - Dogfood `checks::must_use()` across `bench/fourneau/` and `tools/tla/`.
+
+### Phase 23 — Remaining Jai Comptime 80/20 + Unified Jai/Zig `build.goose` (`zig cc`)
+1. **Jai Comptime 80/20 (~650 LOC total, 0 new keywords)**:
+   - Bridge `@note` + 3rd binder `<N, A, Ty>` + `sizeof<T>`/`alignof<T>`/`offsetof<T, A>` into `const for`/`const if` (`src/typecheck_expansion.h`).
+   - `const` value parameters (`#bake_arguments`, `fn parse_csv<const SEP: u8>(...)`, `src/typecheck_calls.h`) — specialize & fold constants before BCE/Z3/`simd fn` (accelerate CSV delimiters, HTTP route literals, `ByteSet` masks, TLA+ `idbits`).
+   - Batched single-JIT `#run` value compilation + automatic pure-const baking (`const X = pure_fn(lit)`, `src/comptime.h`) for 5–10× faster multi-LUT builds.
+   - Struct-field & file-scope `const if` (`TARGET_OS`, `TARGET_ARCH`, `TARGET_PTR_BITS`, `BUILD_DEBUG`) + signature-level `const requires` (`#modify` lite) + Stage 1 `decl_layouts` table (automated cache-line/padding/C-ABI lints, e.g., `sizeof<ConnSlot> <= 64`).
+2. **Zig + Jai Unified Build System (~790 LOC total)**:
+   - **`TargetSpec` + `--target <triple>` + `zig cc` driver** (`src/toolchain.h`, `src/build.h`, `src/packages.h`): multi-token `cc_argv`, target-keyed `tc.id` cache, decouple `LoadSidecar`/`SystemLibs`/`CFlags` from `#ifdef _WIN32`.
+   - **`stdlib/build.goose` v2 + `goose do [step]`**: `LazyPath`, `CompileGoose`, `CompileC` (replacing CMake/Make for C packages like `sqlite3.c`/`http_io`), transitive input hashing, parallel worker execution, `Wsl`/`Podman`/`Qemu`/`Wasmtime` target runners, and declarative Stage 1–3 hooks (`--check`, `--audit-policy`, `--contracts=prove`, `--verdict`, generated OpenAPI/SQL artifacts).
+   - Optional package content-hash pinning (`import foo from "owner/repo@v1#sha256:..."` / `goose.hashes`).
+
+### Phase 24 — Linux `io_uring` Ring Engine, TLS 1.3 → kTLS 1.3 & Official Fourneau Dragrace Submission
+1. **True `io_uring` SQE/CQE Loop (`packages/http_io/src/http_io.c`)**: multishot `IORING_OP_ACCEPT`, provided buffer rings (`IORING_REGISTER_PBUF_RING`), fixed file table (`IORING_REGISTER_FILES`), and `IORING_OP_SEND_ZC` on Linux 5.19+ (keeping `epoll`/`WSAPoll` fallbacks).
+2. **TLS 1.3 Handshake → `kTLS` 1.3 Handoff**: minimal OpenSSL/wolfSSL TLS 1.3 handshake + ALPN (`h2`/`http/1.1`) + session ticket reuse handing AES-128-GCM TX/RX keys to `http_io::enable_ktls`, plus pure-Goose ACME HTTP-01 flow.
+3. **Full HTTP/2 & Compression Parity in `bench/fourneau/server.goose`**: wire `H2_DATA` stream buffering + `http::H2Conn` `WINDOW_UPDATE` for `POST /echo` & `POST /api/articles`, multiplexed HTTP/2 SSE/Datastar, `distinct` + `const` route baking, and `Content-Encoding: gzip`.
+4. **Linux / Podman / `zig cc` Reproducible Dragrace Kit**: add `bench/fourneau/Containerfile` and `build.goose` cross-building static `x86_64-linux-musl` + running `wrk`/`oha`/`h2load`, publishing official Linux multi-core numbers in `bench/fourneau/README.md`.
+
+### Phase 25 — TLA+ Tier-2 Parity (`SYMMETRY`/`VIEW`), 128+ Variables, `wasm32-wasi` & PlusCal
+1. **Compiled Tier-2 `SYMMETRY`, `VIEW`, `CONSTRAINT` & `ALIAS` (`tools/tla/tla2goose.goose`)**: emit specialized symmetry canonicalization over Tier-2 raw/mask slots + Tier-2 `N_POW`, `Bags`, `SortSeq`, `SelectSeq`, plus TLC-style warning when combining liveness with `SYMMETRY`.
+2. **Lift 63-Variable Limit**: upgrade `u64` variable masks (`read_mask`, `prime_mask`, `g_assigned`, `umask`) to fixed `u64[2]`/`u64[4]` (128–256 state variables, zero heap allocation).
+3. **Language & Ecosystem**: parameterized `INSTANCE`, higher-order operator params (`Op(F(_), x)`), pure-Goose PlusCal (`--algorithm`) → TLA+ preprocessor (`tools/tla/pcal.goose`), and **`tlc.wasm`** (`wasm32-wasi` via Phase 23 `zig cc` + `docs/design/wasm.md`) for EveryState-class browser model checking.
+
+### Phase 26 — Spacer k-Induction, SARIF `--verdict` + LSP Inlays, 0-Byte `sealed` Witnesses & AVX2 `gs_lut32`
+1. **Z3 Spacer CHC / k-Induction (`src/z3prove.h`, `tools/tla/tla2goose.goose`)**: prove k-inductive loop invariants and non-1-inductive TLA+ transition invariants automatically (informed by `achavasse/goose`).
+2. **Machine-Readable `--verdict --format=json|sarif` & LSP Live Verdict Hints (`src/main.cpp`, `src/lsp_handlers.h`)**: SARIF 2.1.0 CI output + cached Z3 contract/law inlay badges (`✓ proved`, `✓ monoid`, `⚠ kept`) in `goose lsp` (<5 ms via Z3 VC disk cache).
+3. **Zero-Byte `sealed` Proof Witnesses (`src/codegen_types.h`)**: allow `struct ValidUtf8Witness { sealed _p: empty }` to erase to **0 bytes / 0 instructions** in emitted C.
+4. **`--contracts-prop` Counterexample Shrinking + Compiler E-Graph Pass**: delta-shrink failing property inputs in `src/propgen.h` (aligned with PR `#455` `goose test`), and wire Z3-verified `stdlib/egraph.goose` into `@optimize_egraph` pure bitvector kernels & `tla2goose` guards.
+5. **Hardware Mechanical Sympathy v2**: port `simdutf` UTF-8 validation & `vpshufb` Base64URL onto `gs_lut16`, add runtime-dispatched AVX2 32-byte `gs_lut32`/`byte_mask64` (**>4 GB/s CSV**, **>8 GB/s JSON**, **>4 GB/s HTML escape**), and add Stage-1 `checks::max_coro_frame(64)` L1-cache-line coroutine frame budget lint.
+
+---
+
+## 4. Execution Discipline (Unchanged)
+- **0 new reserved keywords** across all of Phases 22–26.
 - **Mandatory 3-round Ponytails review** (`.agents/skills/ponytails/SKILL.md`) before committing each phase.
-- **100% tree-sitter parity** (`python tree-sitter/build.py --check`) and **zero regressions** in `tla_ci`, `tla_examples_verify`, `phase16..21`, `format.py`, and `lsp_protocol.py`.
+- **100% tree-sitter parity** (`python tree-sitter/build.py --check`) and **zero regressions** across `tla_ci`, `tla_examples_verify`, `phase14..21`, `format.py`, and `lsp_protocol.py`.

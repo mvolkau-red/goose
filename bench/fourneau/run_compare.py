@@ -73,11 +73,11 @@ def main():
         rows.append((name, backend, s))
 
     print("\n### Comparative Summary (req/s, higher is better)\n")
-    print("| Server | Plaintext | Echo 4 KiB | Templates 17 KiB | SSE (10 ev) | Churn (close) | Conduit Read | Conduit Write |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Server | Plaintext | Echo 4 KiB | Templates 23 KiB | SSE (10 ev) | Churn (close) | Conduit Read | Conduit Write (1c) | Conduit Write (8c) |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, _, s in rows:
         if s:
-            print(f"| {name} | {int(s[2]):,} | {int(s[3]):,} | {int(s[4]):,} | {int(s[5]):,} | {int(s[6]):,} | {int(s[7]):,} | {int(s[8]):,} |")
+            print(f"| {name} | {int(s[2]):,} | {int(s[3]):,} | {int(s[4]):,} | {int(s[5]):,} | {int(s[6]):,} | {int(s[7]):,} | {int(s[8]):,} | {int(s[9]):,} |")
 
 if __name__ == "__main__":
     main()

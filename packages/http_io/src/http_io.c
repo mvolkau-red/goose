@@ -93,6 +93,12 @@ typedef struct {
     hio_slot *slots;
     int cap;
     int count;
+#ifdef _WIN32
+    WSAPOLLFD *pfds;
+#else
+    struct pollfd *pfds;
+#endif
+    int pfds_cap;
 #ifdef __linux__
     int epfd;
     int wake_fd;
@@ -119,6 +125,13 @@ int64_t goose_hio_loop_new(int64_t max_conns) {
     if (!lp) { hio_unlock(); return -1; }
     lp->slots = (hio_slot *)calloc((size_t)max_conns, sizeof(hio_slot));
     if (!lp->slots) { free(lp); hio_unlock(); return -1; }
+    lp->pfds_cap = max_conns < 1024 ? (int)max_conns : 1024;
+#ifdef _WIN32
+    lp->pfds = (WSAPOLLFD *)calloc((size_t)lp->pfds_cap, sizeof(WSAPOLLFD));
+#else
+    lp->pfds = (struct pollfd *)calloc((size_t)lp->pfds_cap, sizeof(struct pollfd));
+#endif
+    if (!lp->pfds) { free(lp->slots); free(lp); hio_unlock(); return -1; }
     lp->cap = (int)max_conns;
     lp->count = 0;
 #ifdef __linux__
@@ -153,6 +166,7 @@ void goose_hio_loop_free(int64_t h) {
     if (lp->epfd >= 0) close(lp->epfd);
     if (lp->wake_fd >= 0) close(lp->wake_fd);
 #endif
+    free(lp->pfds);
     free(lp->slots);
     free(lp);
 }
@@ -245,10 +259,19 @@ int64_t goose_hio_accept(int64_t h, int64_t listen_fd) {
 int64_t goose_hio_recv(int64_t fd, gs_rref out, int64_t max_bytes) {
     if (max_bytes <= 0) return 0;
     if (max_bytes > 65536) max_bytes = 65536;
-    uint8_t tmp[65536];
-    int64_t n = (int64_t)recv((hio_fd)fd, (char *)tmp, (int)max_bytes, 0);
+    /* Zero-copy direct recv into Goose's demand-committed data stack:
+       touch 1 byte per 4 KiB page so Windows virtual stacks commit before Winsock recv. */
+    uint8_t *dst = (uint8_t *)out.stk->top;
+#ifdef _WIN32
+    for (int64_t p = 0; p < max_bytes; p += 4096) {
+        ((volatile uint8_t *)dst)[p] = 0;
+    }
+    ((volatile uint8_t *)dst)[max_bytes - 1] = 0;
+#endif
+    int64_t n = (int64_t)recv((hio_fd)fd, (char *)dst, (int)max_bytes, 0);
     if (n > 0) {
-        gs_bld_append(out, tmp, n);
+        out.stk->top += n;
+        out.hdr->len += n;
         return n;
     }
     if (n == 0) return 0;
@@ -321,11 +344,11 @@ int64_t goose_hio_poll(int64_t h, gs_rref out_fds, gs_rref out_kinds, int64_t ti
     }
 #endif
     int n = lp->count;
-    if (n > 1024) n = 1024;
+    if (n > lp->pfds_cap) n = lp->pfds_cap;
 #ifdef _WIN32
-    WSAPOLLFD pfds[1024];
+    WSAPOLLFD *pfds = lp->pfds;
 #else
-    struct pollfd pfds[1024];
+    struct pollfd *pfds = lp->pfds;
 #endif
     for (int i = 0; i < n; i++) {
         pfds[i].fd = lp->slots[i].fd;

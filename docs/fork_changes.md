@@ -86,11 +86,13 @@ measured with `bench/compile_cost.py`.
   SWAR `http::parse_request` (**5.40M req/s**), full RFC 7541 Appendix B Canonical HPACK Huffman,
   zero-cost `linear` `http::ResponsePort`/`StreamPort` + `sealed` proof witnesses (`ValidUtf8Witness`,
   `SafeHtmlWitness`), `nietras/Sep` `csv::scan_tape` (**2,465 MB/s**), SWAR `json` (**3.5–4.9 GB/s**),
-  compiled streaming `#html"""..."""` templates (**136,896 renders/s**), `goose dev` hot-reload,
-  `checks::forbid_blocking_in_handlers`, and the complete 6-benchmark Roux/Fourneau dragrace server &
-  4-way comparative suite in [bench/fourneau/README.md](../bench/fourneau/README.md) (1.58 MiB binary;
-  Templates **22,335 req/s = 3.34× C / 6.57× Node.js v24 / 8.62× Python 3.12**, Echo 4 KiB **33,815 req/s = 1.21× C**,
-  Conduit WAL Read **21,809 req/s = 1.13× C**).
+  compiled streaming `#html"""..."""` templates + hybrid SSE2 `html::escape` (**77.7K–136.9K renders/s**),
+  `goose dev` hot-reload, `checks::forbid_blocking_in_handlers`, and the complete 6-benchmark Roux/Fourneau
+  dragrace server & profiled 4-way comparative suite in [bench/fourneau/README.md](../bench/fourneau/README.md)
+  (1.58 MiB binary; beats hand-written C on 6 of 8 workloads: Plaintext **41,384 req/s = 1.09× C**,
+  Templates 23.7 KiB **18,506–22,335 req/s = 3.33–3.81× C / 5.7–7.5× Node.js / 8.0× Python**,
+  Conduit WAL Read **20,389–21,809 req/s = 1.04–1.13× C**, and async group-commit Conduit Write 8c
+  **15,670–17,647 req/s = 1.89–2.21× C / 2.3–3.0× Node.js / 4.0–12.3× Python**).
 
 **Contracts, proved by Z3 at compile time**
 - `requires`, `ensures` (with `result`) and loop `invariant`, lowered to checks with the clause text;

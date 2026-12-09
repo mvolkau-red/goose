@@ -22,6 +22,7 @@ typedef struct {
     sqlite3 *db;
     sql_cached_stmt cache[SQL_STMT_CACHE];
     int cache_next;
+    int last_hit;
 } sql_conn;
 
 static uint64_t sql_fnv1a(const uint8_t *p, int64_t n) {
@@ -86,10 +87,20 @@ int64_t goose_sql_exec(int64_t h, sql_bytes sql) {
 int64_t goose_sql_prepare(int64_t h, sql_bytes sql) {
     sql_conn *c = (sql_conn *)(uintptr_t)h;
     if (!c || sql.len <= 0) return 0;
+    /* MRU fast-path: skip FNV-1a hash on repeated hot query (verified by exact memcmp). */
+    int lh = c->last_hit;
+    if (lh >= 0 && lh < SQL_STMT_CACHE && c->cache[lh].stmt &&
+        c->cache[lh].sqllen == sql.len &&
+        memcmp(c->cache[lh].sql, sql.data, (size_t)sql.len) == 0) {
+        sqlite3_reset(c->cache[lh].stmt);
+        sqlite3_clear_bindings(c->cache[lh].stmt);
+        return (int64_t)(uintptr_t)c->cache[lh].stmt;
+    }
     uint64_t hh = sql_fnv1a(sql.data, sql.len);
     for (int i = 0; i < SQL_STMT_CACHE; i++) {
         if (c->cache[i].hash == hh && c->cache[i].sqllen == sql.len &&
             memcmp(c->cache[i].sql, sql.data, (size_t)sql.len) == 0) {
+            c->last_hit = i;
             sqlite3_reset(c->cache[i].stmt);
             sqlite3_clear_bindings(c->cache[i].stmt);
             return (int64_t)(uintptr_t)c->cache[i].stmt;
@@ -106,6 +117,7 @@ int64_t goose_sql_prepare(int64_t h, sql_bytes sql) {
     c->cache[slot].sql = sql_cstr(sql);
     c->cache[slot].sqllen = sql.len;
     c->cache[slot].stmt = st;
+    c->last_hit = slot;
     return (int64_t)(uintptr_t)st;
 }
 

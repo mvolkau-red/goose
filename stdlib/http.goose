@@ -894,6 +894,43 @@ trusted fn send_response(port: linear ResponsePort, out: u8[>..]&,
     write_response(out, status, content_type, body, keep_alive);
 }
 
+// Consumes `ResponsePort` by appending a pre-baked complete HTTP/1.1 response verbatim (0 formatting).
+trusted fn send_response_raw(port: linear ResponsePort, out: u8[>..]&, raw_resp: const u8[:]) {
+    let _ = port.id;
+    out.append(raw_resp);
+}
+
+// Zero-copy streaming body framing: writes headers with a 10-digit OWS `Content-Length` slot
+// so callers render directly into `out`, then `end_response` patches the exact length in-place!
+struct BodyPort { sealed cl_pos: i64, sealed body_start: i64 }
+
+trusted fn begin_response(port: linear ResponsePort, out: u8[>..]&,
+                          status: i64, content_type: const u8[:],
+                          keep_alive: bool = true) -> linear BodyPort {
+    let _ = port.id;
+    format(out, "HTTP/1.1 ", status, " ", status_reason(status),
+           "\r\nContent-Type: ", content_type,
+           "\r\nContent-Length: ");
+    let cl_pos = out.len;
+    out.append("          ");
+    out.append(if keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
+    return BodyPort { cl_pos: cl_pos, body_start: out.len };
+}
+
+trusted fn end_response(port: linear BodyPort, out: u8[>..]&) {
+    var v = out.len - port.body_start;
+    var p = port.cl_pos + 9;
+    if v == 0 {
+        out[p] = '0';
+        return;
+    }
+    while v > 0 && p >= port.cl_pos {
+        out[p] = ('0' + ((v % 10) as! u8));
+        v /= 10;
+        p -= 1;
+    }
+}
+
 trusted fn start_sse_response(port: linear ResponsePort, out: u8[>..]&) -> linear StreamPort {
     write_sse_headers(out);
     return StreamPort { id: port.id };

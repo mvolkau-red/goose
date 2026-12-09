@@ -33,13 +33,23 @@ import views;
 
 const JWT_SECRET: const u8[:] = "goose-fourneau-dragrace-jwt-key";
 const H2_PREFACE: const u8[:] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const RESP_PLAINTEXT_KA: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!";
+const RESP_PLAINTEXT_CL: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nHello, World!";
+const RESP_CHURN_CL: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
 
+// Cache-dense 32-byte connection slot (fits 2 per 64B cache line; 0 bytes copied for partial buffer on fast path).
 struct ConnSlot {
     fd:       i64 = -1,
+    gen:      i64 = 0,
     is_h2:    bool = false,
     h2_ready: bool = false,
-    rem_len:  i64 = 0,
-    rem:      u8[8192] = [0; 8192],
+    rem_idx:  i64 = -1,
+}
+
+// Allocated from `rem_pool` ONLY when a TCP segment splits a request across recv() calls.
+struct RemBuf {
+    len: i64 = 0,
+    buf: u8[8192] = [0; 8192],
 }
 
 fn build_catalog_items(out: views::CatalogItem[>..]&) {
@@ -53,21 +63,22 @@ fn build_catalog_items(out: views::CatalogItem[>..]&) {
     }
 }
 
-// ---- Non-blocking HTTP handlers (verified by Stage 2 `#check` + linear `ResponsePort`) ----
+// ---- Non-blocking HTTP handlers (verified by Stage 2 `#check` + linear `ResponsePort`/`BodyPort`) ----
 
 fn handle_plaintext(port: linear http::ResponsePort, w: u8[>..]&, keep_alive: bool) {
-    http::send_response(port, w, 200, "text/plain", "Hello, World!", keep_alive);
+    http::send_response_raw(port, w, if keep_alive { RESP_PLAINTEXT_KA } else { RESP_PLAINTEXT_CL });
 }
 
 fn handle_echo(port: linear http::ResponsePort, w: u8[>..]&, body: const u8[:], keep_alive: bool) {
     http::send_response(port, w, 200, "application/octet-stream", body, keep_alive);
 }
 
+// Zero-copy streaming catalog render directly into `w` via linear `BodyPort` (eliminates 23.7 KB double-copy!).
 fn handle_templates(port: linear http::ResponsePort, w: u8[>..]&,
-                    items: const views::CatalogItem[:], scratch: u8[>..]&, keep_alive: bool) {
-    scratch.clear();
-    views::render_catalog(scratch, "Fourneau 96-Item Catalog", items);
-    http::send_response(port, w, 200, "text/html; charset=utf-8", scratch, keep_alive);
+                    items: const views::CatalogItem[:], keep_alive: bool) {
+    let bp = http::begin_response(port, w, 200, "text/html; charset=utf-8", keep_alive);
+    views::render_catalog(w, "Fourneau 96-Item Catalog", items);
+    http::end_response(bp, w);
 }
 
 fn handle_sse(port: linear http::ResponsePort, w: u8[>..]&, is_datastar: bool, scratch: u8[>..]&) {
@@ -88,37 +99,35 @@ fn handle_sse(port: linear http::ResponsePort, w: u8[>..]&, is_datastar: bool, s
 }
 
 fn handle_churn(port: linear http::ResponsePort, w: u8[>..]&) {
-    http::send_response(port, w, 200, "text/plain", "ok", false);
+    http::send_response_raw(port, w, RESP_CHURN_CL);
 }
 
 fn handle_conduit_list_json(port: linear http::ResponsePort, w: u8[>..]&,
-                            rdb: const sqlite::ReadCap&, scratch: u8[>..]&, keep_alive: bool) {
+                            rdb: const sqlite::ReadCap&, slug: u8[>..]&, title: u8[>..]&, keep_alive: bool) {
     let db = sqlite::read_handle(rdb);
-    scratch.clear();
-    scratch.append("{\"articles\":[");
+    let bp = http::begin_response(port, w, 200, "application/json", keep_alive);
+    w.append("{\"articles\":[");
     let st = sqlite::prepare(db, "SELECT id, slug, title FROM articles ORDER BY id DESC LIMIT 20");
     var first = true;
-    var slug: u8[>..] = [];
-    var title: u8[>..] = [];
     while sqlite::step(st) == 1 {
-        if !first { scratch.push(','); }
+        if !first { w.push(','); }
         first = false;
         let id = sqlite::col_i64(st, 0);
         slug.clear(); title.clear();
         sqlite::col_text(st, 1, slug);
         sqlite::col_text(st, 2, title);
-        format(scratch, "{\"id\":", id, ",\"slug\":\"");
-        json::format_escaped(scratch, slug);
-        scratch.append("\",\"title\":\"");
-        json::format_escaped(scratch, title);
-        scratch.append("\"}");
+        format(w, "{\"id\":", id, ",\"slug\":\"");
+        json::format_escaped(w, slug);
+        w.append("\",\"title\":\"");
+        json::format_escaped(w, title);
+        w.append("\"}");
     }
-    scratch.append("]}");
-    http::send_response(port, w, 200, "application/json", scratch, keep_alive);
+    w.append("]}");
+    http::end_response(bp, w);
 }
 
 fn handle_conduit_ssr(port: linear http::ResponsePort, w: u8[>..]&,
-                      rdb: const sqlite::ReadCap&, scratch: u8[>..]&, keep_alive: bool) {
+                      rdb: const sqlite::ReadCap&, keep_alive: bool) {
     let db = sqlite::read_handle(rdb);
     var rows: views::ArticleRow[>..] = [];
     let st = sqlite::prepare(db, "SELECT id, slug, title, body FROM articles ORDER BY id DESC LIMIT 20");
@@ -133,22 +142,21 @@ fn handle_conduit_ssr(port: linear http::ResponsePort, w: u8[>..]&,
         sqlite::col_text(st, 3, body);
         rows.push(views::ArticleRow { id: id, slug: copy(slug), title: copy(title), body: copy(body) });
     }
-    scratch.clear();
-    views::render_conduit_page(scratch, "Goose Fourneau Conduit", rows);
-    http::send_response(port, w, 200, "text/html; charset=utf-8", scratch, keep_alive);
+    let bp = http::begin_response(port, w, 200, "text/html; charset=utf-8", keep_alive);
+    views::render_conduit_page(w, "Goose Fourneau Conduit", rows);
+    http::end_response(bp, w);
 }
 
-fn handle_conduit_register(port: linear http::ResponsePort, w: u8[>..]&,
-                           scratch: u8[>..]&, keep_alive: bool) {
+fn handle_conduit_register(port: linear http::ResponsePort, w: u8[>..]&, keep_alive: bool) {
     var phash: u8[>..] = [];
     crypto::password_hash("s3cr3t!", "salt42", 4, phash);
     var jwt: u8[>..] = [];
     crypto::jwt_sign_hs256("{\"sub\":\"bench@fourneau.dev\"}", JWT_SECRET, jwt);
-    scratch.clear();
-    scratch.append("{\"user\":{\"email\":\"bench@fourneau.dev\",\"token\":\"");
-    json::format_escaped(scratch, jwt);
-    scratch.append("\"}}");
-    http::send_response(port, w, 201, "application/json", scratch, keep_alive);
+    let bp = http::begin_response(port, w, 201, "application/json", keep_alive);
+    w.append("{\"user\":{\"email\":\"bench@fourneau.dev\",\"token\":\"");
+    json::format_escaped(w, jwt);
+    w.append("\"}}");
+    http::end_response(bp, w);
 }
 
 // Writes one HTTP/2 response (HEADERS + DATA) for a decoded stream request.
@@ -234,17 +242,37 @@ fn process_h2(conn: ConnSlot&, data: const u8[:], hpack: http::HpackTable&, item
     return pos;
 }
 
-fn close_conn(lp: i64, fd: i64, pool: bitmap_pool<ConnSlot>&, fd2slot: dictionary<i64, i64>&) {
+fn close_conn(lp: i64, fd: i64, pool: bitmap_pool<ConnSlot>&, rem_pool: bitmap_pool<RemBuf>&,
+              fd2slot: dictionary<i64, i64>&) {
     let slot = fd2slot.get(fd);
     if slot {
         let idx = slot;
-        pool.items[idx].rem_len = 0;
+        let ri = pool.items[idx].rem_idx;
+        if ri >= 0 {
+            rem_pool.items[ri].len = 0;
+            bp_free(rem_pool, ri);
+            pool.items[idx].rem_idx = -1;
+        }
         pool.items[idx].fd = -1;
         bp_free(pool, idx);
         let _ = fd2slot.remove(fd);
     }
     http_io::close(lp, fd);
 }
+
+fn stash_rem(conn: ConnSlot&, rem_pool: bitmap_pool<RemBuf>&, tail: const u8[:]) -> bool {
+    if tail.len == 0 { return true; }
+    if tail.len > 8192 { return false; }
+    if conn.rem_idx < 0 {
+        conn.rem_idx = bp_alloc(rem_pool, RemBuf { .. });
+    }
+    let ri = conn.rem_idx;
+    for j in 0..tail.len { rem_pool.items[ri].buf[j] = tail[j]; }
+    rem_pool.items[ri].len = tail.len;
+    return true;
+}
+
+struct PendingWrite { fd: i64, gen: i64, keep_alive: bool }
 
 struct WorkerInit {
     port:       i64,
@@ -253,7 +281,7 @@ struct WorkerInit {
     db_path:    u8[],
 }
 
-fn serve_event_loop(wid: i64, req_port: i64, writer: i64, db_path: const u8[:], allow_quit: bool) {
+fn serve_event_loop(wid: i64, reply_tid: i64, req_port: i64, writer: i64, db_path: const u8[:], allow_quit: bool) {
     let rdb = sqlite::open_read_cap(db_path);
     var catalog: views::CatalogItem[>..] = [];
     build_catalog_items(catalog);
@@ -265,26 +293,62 @@ fn serve_event_loop(wid: i64, req_port: i64, writer: i64, db_path: const u8[:], 
     if wid == 0 { print("READY ", bound_port, " backend=", http_io::backend_name(lp)); }
 
     var pool = bitmap_pool<ConnSlot> {};
+    var rem_pool = bitmap_pool<RemBuf> {};
     var fd2slot = dictionary<i64, i64> {};
+    var pending_wr = dictionary<i64, PendingWrite> {};
     var hpack = http::HpackTable { .. };
     var fds: i64[>..] = [];
     var kinds: i64[>..] = [];
     var rbuf: u8[>..] = [];
     var wbuf: u8[>..] = [];
     var scratch: u8[>..] = [];
+    var slug_tmp: u8[>..] = [];
+    var title_tmp: u8[>..] = [];
     var req = http::Req { .. };
     var next_art_seq: i64 = 1000 + wid * 1000000;
+    var next_conn_gen: i64 = 1;
     var running = true;
 
     while running {
-        let nev = http_io::poll(lp, fds, kinds, 100);
+        // Drain completed async SQLite WAL group-commit acknowledgements without blocking!
+        if pending_wr.count > 0 {
+            loop {
+                let ack, got = mpoll<sqlite::WriteAck>();
+                if !got { break; }
+                let pw = pending_wr.get(ack.tag);
+                if pw {
+                    let target_fd = pw.fd;
+                    let target_gen = pw.gen;
+                    let ka = pw.keep_alive;
+                    let _ = pending_wr.remove(ack.tag);
+                    let cs = fd2slot.get(target_fd);
+                    if cs && pool.items[cs].gen == target_gen {
+                        wbuf.clear();
+                        let wport = http::open_response(target_fd);
+                        let bp = http::begin_response(wport, wbuf, 201, "application/json", ka);
+                        format(wbuf, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
+                        http::end_response(bp, wbuf);
+                        if !http_io::send_all(target_fd, wbuf) || !ka {
+                            close_conn(lp, target_fd, pool, rem_pool, fd2slot);
+                        }
+                    }
+                }
+            }
+        }
+
+        let poll_ms: i64 = if pending_wr.count > 0 { 0 } else { 100 };
+        let nev = http_io::poll(lp, fds, kinds, poll_ms);
         for ei in 0..nev {
             let fd = fds[ei];
             let k = kinds[ei];
             if k == http_io::EV_ACCEPT {
-                let cfd = http_io::accept(lp, fd);
-                if cfd >= 0 {
-                    let sidx = bp_alloc(pool, ConnSlot { fd: cfd, .. });
+                // Drain entire accept backlog in one tick (crucial for connection churn!).
+                loop {
+                    let cfd = http_io::accept(lp, fd);
+                    if cfd < 0 { break; }
+                    let g = next_conn_gen;
+                    next_conn_gen += 1;
+                    let sidx = bp_alloc(pool, ConnSlot { fd: cfd, gen: g, .. });
                     fd2slot.insert(cfd, sidx);
                 }
             } else if k == http_io::EV_READ {
@@ -292,14 +356,17 @@ fn serve_event_loop(wid: i64, req_port: i64, writer: i64, db_path: const u8[:], 
                 if !sopt { http_io::close(lp, fd); continue; }
                 let sidx = sopt;
                 rbuf.clear();
-                let rlen0 = pool.items[sidx].rem_len;
-                if rlen0 > 0 {
-                    rbuf.append(pool.items[sidx].rem[0..rlen0]);
-                    pool.items[sidx].rem_len = 0;
+                let ri0 = pool.items[sidx].rem_idx;
+                if ri0 >= 0 {
+                    let rl = rem_pool.items[ri0].len;
+                    if rl > 0 { rbuf.append(rem_pool.items[ri0].buf[0..rl]); }
+                    rem_pool.items[ri0].len = 0;
+                    bp_free(rem_pool, ri0);
+                    pool.items[sidx].rem_idx = -1;
                 }
-                let nr = http_io::recv(fd, rbuf, 65536);
+                let nr = http_io::recv(fd, rbuf, 8192);
                 if nr <= 0 {
-                    if nr == 0 || nr == -2 { close_conn(lp, fd, pool, fd2slot); }
+                    if nr == 0 || nr == -2 { close_conn(lp, fd, pool, rem_pool, fd2slot); }
                     continue;
                 }
                 if !pool.items[sidx].is_h2 && rbuf.len >= 4 && rbuf[0..4] == "PRI " {
@@ -308,17 +375,12 @@ fn serve_event_loop(wid: i64, req_port: i64, writer: i64, db_path: const u8[:], 
                 if pool.items[sidx].is_h2 {
                     wbuf.clear();
                     let h2_used = process_h2(pool.items[sidx], rbuf, hpack, catalog, rdb, wbuf, scratch);
-                    if h2_used < 0 {
-                        close_conn(lp, fd, pool, fd2slot);
+                    if h2_used < 0 || !stash_rem(pool.items[sidx], rem_pool, rbuf[h2_used..]) {
+                        close_conn(lp, fd, pool, rem_pool, fd2slot);
                         continue;
                     }
-                    let rem = rbuf.len - h2_used;
-                    if rem > 0 && rem <= 8192 {
-                        for j in 0..rem { pool.items[sidx].rem[j] = rbuf[h2_used + j]; }
-                        pool.items[sidx].rem_len = rem;
-                    }
                     if wbuf.len > 0 && !http_io::send_all(fd, wbuf) {
-                        close_conn(lp, fd, pool, fd2slot);
+                        close_conn(lp, fd, pool, rem_pool, fd2slot);
                     }
                     continue;
                 }
@@ -340,7 +402,7 @@ fn serve_event_loop(wid: i64, req_port: i64, writer: i64, db_path: const u8[:], 
                         handle_echo(port, wbuf, http::req_body(slice, req), req.keep_alive);
                         if !req.keep_alive { should_close = true; }
                     } else if path == "/templates" {
-                        handle_templates(port, wbuf, catalog, scratch, req.keep_alive);
+                        handle_templates(port, wbuf, catalog, req.keep_alive);
                         if !req.keep_alive { should_close = true; }
                     } else if path == "/sse" {
                         handle_sse(port, wbuf, false, scratch);
@@ -350,29 +412,28 @@ fn serve_event_loop(wid: i64, req_port: i64, writer: i64, db_path: const u8[:], 
                         handle_churn(port, wbuf);
                         should_close = true;
                     } else if path == "/api/articles" && meth == "GET" {
-                        handle_conduit_list_json(port, wbuf, rdb, scratch, req.keep_alive);
+                        handle_conduit_list_json(port, wbuf, rdb, slug_tmp, title_tmp, req.keep_alive);
                         if !req.keep_alive { should_close = true; }
                     } else if path == "/api/articles" && meth == "POST" {
+                        // Truly non-blocking async SQLite WAL group-commit dispatch!
                         next_art_seq += 1;
-                        var sl: u8[>..] = []; format(sl, "post-", next_art_seq);
+                        let tag = next_art_seq;
+                        var sl: u8[>..] = []; format(sl, "post-", tag);
                         let _ = mput(writer, sqlite::WriteOp {
-                            reply_to: -1, tag: next_art_seq, stop: false,
+                            reply_to: reply_tid, tag: tag, stop: false,
                             sql: "INSERT INTO articles(slug, title, body) VALUES (?1, ?2, ?3)",
                             nparams: 3,
                             p1_is_str: true, p1_i: 0, p1_s: copy(sl),
                             p2_is_str: true, p2_i: 0, p2_s: "Benchmark Article",
                             p3_is_str: true, p3_i: 0, p3_s: "WAL group-commit write",
                         });
-                        let ack = mget<sqlite::WriteAck>();
-                        scratch.clear();
-                        format(scratch, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", next_art_seq, "}");
-                        http::send_response(port, wbuf, 201, "application/json", scratch, req.keep_alive);
-                        if !req.keep_alive { should_close = true; }
+                        pending_wr.insert(tag, PendingWrite { fd: fd, gen: pool.items[sidx].gen, keep_alive: req.keep_alive });
+                        http::abort_response(port);
                     } else if path == "/articles" {
-                        handle_conduit_ssr(port, wbuf, rdb, scratch, req.keep_alive);
+                        handle_conduit_ssr(port, wbuf, rdb, req.keep_alive);
                         if !req.keep_alive { should_close = true; }
                     } else if path == "/api/users" && meth == "POST" {
-                        handle_conduit_register(port, wbuf, scratch, req.keep_alive);
+                        handle_conduit_register(port, wbuf, req.keep_alive);
                         if !req.keep_alive { should_close = true; }
                     } else if path == "/health" {
                         http::send_response(port, wbuf, 200, "text/plain", "ok", req.keep_alive);
@@ -390,20 +451,14 @@ fn serve_event_loop(wid: i64, req_port: i64, writer: i64, db_path: const u8[:], 
                     if !http_io::send_all(fd, wbuf) { should_close = true; }
                 }
                 if should_close {
-                    close_conn(lp, fd, pool, fd2slot);
-                } else {
-                    let rem = rbuf.len - off;
-                    if rem > 0 {
-                        if rem > 8192 {
-                            close_conn(lp, fd, pool, fd2slot);
-                        } else {
-                            for j in 0..rem { pool.items[sidx].rem[j] = rbuf[off + j]; }
-                            pool.items[sidx].rem_len = rem;
-                        }
+                    close_conn(lp, fd, pool, rem_pool, fd2slot);
+                } else if off < rbuf.len {
+                    if !stash_rem(pool.items[sidx], rem_pool, rbuf[off..]) {
+                        close_conn(lp, fd, pool, rem_pool, fd2slot);
                     }
                 }
             } else if k == http_io::EV_CLOSE {
-                close_conn(lp, fd, pool, fd2slot);
+                close_conn(lp, fd, pool, rem_pool, fd2slot);
             }
         }
     }
@@ -414,7 +469,7 @@ fn serve_event_loop(wid: i64, req_port: i64, writer: i64, db_path: const u8[:], 
 
 thread_fn server_worker(wid: i64) {
     let cfg = mget<WorkerInit>();
-    serve_event_loop(wid, cfg.port, cfg.writer_tid, cfg.db_path, cfg.allow_quit);
+    serve_event_loop(wid, worker_id(), cfg.port, cfg.writer_tid, cfg.db_path, cfg.allow_quit);
 }
 
 fn main() {
@@ -467,7 +522,7 @@ fn main() {
 
     let writer = sqlite::start_writer(db_path);
     if workers <= 1 {
-        serve_event_loop(0, req_port, writer, db_path, allow_quit);
+        serve_event_loop(0, -1, req_port, writer, db_path, allow_quit);
     } else {
         var tids: i64[>..] = [];
         for w in 0..workers {
