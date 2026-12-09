@@ -15,15 +15,8 @@ fn begin(seed: u64 = 0) -> Suite {
     return Suite { passed: 0, failed: 0, start_ns: clock_ns(), seed: seed };
 }
 
-pure fn contains(hay: const u8[:], needle: const u8[:]) -> bool {
-    if needle.len == 0 { return true; }
-    if hay.len < needle.len { return false; }
-    var i: i64 = 0;
-    while i + needle.len <= hay.len {
-        if hay[i..i + needle.len] == needle { return true; }
-        i += 1;
-    }
-    return false;
+fn contains(hay: const u8[:], needle: const u8[:]) -> bool {
+    return find_bytes(hay, needle) >= 0;
 }
 
 fn check(s: Suite&, name: const u8[:], ok: bool, detail: const u8[:] = "") {
@@ -59,7 +52,15 @@ fn eq_str(s: Suite&, name: const u8[:], got: const u8[:], want: const u8[:]) {
 
 fn format_json(s: const Suite&, name: const u8[:], out: u8[>..]&) {
     let ms = (clock_ns() - s.start_ns) / 1000000;
-    format(out, "{\"suite\":\"", name, "\",\"passed\":", s.passed,
+    out.append("{\"suite\":\"");
+    for c in name {
+        if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else { out.push(c); }
+    }
+    format(out, "\",\"passed\":", s.passed,
            ",\"failed\":", s.failed, ",\"elapsed_ms\":", ms,
            ",\"seed\":", s.seed, "}\n");
 }

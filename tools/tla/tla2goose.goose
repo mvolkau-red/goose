@@ -146,10 +146,15 @@ recursive fn sinfo(n: i64) -> u64 {
         for i in 0..nd.n { m |= sinfo(kid(n, i)); }
     }
     else if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
-        for i in 0..nd.n { m |= shr(sinfo(nodes[kid(n, i)].b), i); }
+        for i in 0..nd.n {
+            let b = kid(n, i);
+            if nodes[b].c == 1 { fail(nodes[b].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
+            m |= shr(sinfo(nodes[b].b), i);
+        }
         m |= shr(sinfo(nd.a), nd.n);
     }
     else if k == N_SETFILTER || k == N_CHOOSE {
+        if nodes[nd.a].c == 1 { fail(nodes[nd.a].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
         m = sinfo(nodes[nd.a].b) | shr(sinfo(nd.b), 1);
     }
     else if k == N_EXCEPT {
@@ -851,21 +856,17 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
             return K_BOOL, b;
         }
         // as TLC (and the interpreter): a model value may be compared with a value of any kind
-        g.append("if vk(");
+        let ta = begin_id();
         wref(ak, ax);
-        g.append(") != vk(");
+        end_stmt();
+        let tb = begin_id();
         wref(bk, bx);
-        g.append(") && vk(");
-        wref(ak, ax);
-        g.append(") != V_MVAL && vk(");
-        wref(bk, bx);
-        g.append(") != V_MVAL { ");
+        end_stmt();
+        format(g, "if vk(t", ta, ") != vk(t", tb, ") && vk(t", ta, ") != V_MVAL && vk(t", tb, ") != V_MVAL { ");
         wfail(n, "comparing values of different kinds");
         g.append("}\n");
         let b = begin_bool();
-        wref(ak, ax);
-        g.append(if k == N_EQ { " == " } else { " != " });
-        wref(bk, bx);
+        format(g, "t", ta, if k == N_EQ { " == " } else { " != " }, "t", tb);
         end_stmt();
         return K_BOOL, b;
     }
@@ -1479,6 +1480,14 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
             return K_INT, i;
         }
     }
+    if nd.a == B_ISFINITESET {
+        return K_CONST, mk_bool(!infinite_set(kid(n, 0)));
+    }
+    if nd.a != B_CARD && nd.a != B_LEN && nd.a != B_TOSTRING && nd.a != B_HEAD
+        && nd.a != B_TAIL && nd.a != B_SUBSEQ && nd.a != B_APPEND {
+        fail(nd.line, "compiler: unsupported builtin (run with interpreted `tlc` instead)");
+        return K_CONST, v_false;
+    }
     let xk, xx = gx(kid(n, 0), env);
     if nd.a == B_CARD || nd.a == B_LEN {
         let i = begin_int();
@@ -1497,9 +1506,6 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         wref(xk, xx);
         g.append(")");
         end_stmt();
-        format(g, "if t", t, " < 0 { ");
-        wfail(n, "ToString: only numbers");
-        g.append("}\n");
         return K_ID, t;
     }
     if nd.a == B_HEAD {
@@ -1525,8 +1531,8 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         return K_ID, t;
     }
     if nd.a == B_SUBSEQ {
-        let lk, lx = gx(kid(n, 1), env);
-        let hk, hx = gx(kid(n, 2), env);
+        let lk, lx = gint(kid(n, 1), env, nd.line);
+        let hk, hx = gint(kid(n, 2), env, nd.line);
         let t = begin_id();
         g.append("rt_seq_subseq(");
         wref(xk, xx);
@@ -1541,19 +1547,22 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         g.append("}\n");
         return K_ID, t;
     }
-    // B_APPEND
-    let yk, yx = gx(kid(n, 1), env);
-    let t = begin_id();
-    g.append("seq_append(");
-    wref(xk, xx);
-    g.append(", ");
-    wref(yk, yx);
-    g.append(")");
-    end_stmt();
-    format(g, "if t", t, " < 0 { ");
-    wfail(n, "Append to a non-sequence");
-    g.append("}\n");
-    return K_ID, t;
+    if nd.a == B_APPEND {
+        let yk, yx = gx(kid(n, 1), env);
+        let t = begin_id();
+        g.append("seq_append(");
+        wref(xk, xx);
+        g.append(", ");
+        wref(yk, yx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "Append to a non-sequence");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    fail(nd.line, "compiler: unsupported builtin (run with interpreted `tlc` instead)");
+    return K_CONST, v_false;
 }
 
 recursive fn gand(n: i64, env: i64) -> i64, i64 {
@@ -1814,6 +1823,7 @@ recursive fn gloops(n: i64, i: i64, env: i64, r: i64) {
     let single = k == N_SETFILTER || k == N_CHOOSE;
     if (single && i == 1) || (!single && i == nodes[n].n) { gbody(n, env, r); return; }
     let b = if single { nodes[n].a } else { kid(n, i) };
+    if nodes[b].c == 1 { fail(nodes[b].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
     let sk, sx = gx(nodes[b].b, env);
     let stops = k == N_EXISTS || k == N_FORALL;
     if sk == K_CONST && vk(sx) == V_SET && vlen(sx) <= vunroll {
@@ -2466,6 +2476,7 @@ recursive fn ginit_pred(n: i64) -> i64 {
 recursive fn gexists(n: i64, i: i64, env: i64) {
     if i == nodes[n].n { ga(nodes[n].a, env); return; }
     let b = kid(n, i);
+    if nodes[b].c == 1 { fail(nodes[b].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
     let sk, sx = gx(nodes[b].b, env);
     if sk == K_CONST && vk(sx) != V_SET { wfail(b, "binder over a non-set"); return; }
     if sk == K_CONST && vlen(sx) <= g_unroll {
@@ -2713,10 +2724,10 @@ recursive fn cexpr(n: i64) {
     if k == N_EQUIV { cbuf.append("(("); cexpr(nd.a); cbuf.append(") == ("); cexpr(nd.b); cbuf.append("))"); return; }
     if k == N_IF { cbuf.append("(if "); cexpr(nd.a); cbuf.append(" { "); cexpr(nd.b); cbuf.append(" } else { "); cexpr(nd.c); cbuf.append(" })"); return; }
     if k == N_EQ || k == N_NEQ || k == N_LT || k == N_LE || k == N_GT || k == N_GE
-        || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD {
+        || k == N_PLUS || k == N_MINUS || k == N_STAR {
         let op = match k {
             N_EQ => " == ", N_NEQ => " != ", N_LT => " < ", N_LE => " <= ", N_GT => " > ", N_GE => " >= ",
-            N_PLUS => " + ", N_MINUS => " - ", N_STAR => " * ", N_DIV => " / ", _ => " % ",
+            N_PLUS => " + ", N_MINUS => " - ", _ => " * ",
         };
         cbuf.push('('); cexpr(nd.a); cbuf.append(op); cexpr(nd.b); cbuf.push(')');
         return;
@@ -2736,7 +2747,7 @@ recursive fn collect_disjuncts(n: i64, out: i64[>..]&) {
 }
 
 // Splits a single action conjunct tree into guard expressions (`guards`) and
-// primed variable assignments (`next_expr[v]`, or -1 if UNCHANGED / unprimed).
+// primed variable assignments (`next_expr[v]`, or -2 for UNCHANGED, -1 if unassigned).
 recursive fn split_action(n: i64, guards: i64[>..]&, next_expr: i64[>..]&) {
     let k = nodes[n].k;
     if k == N_DEF { split_action(defs[nodes[n].a].body, guards, next_expr); return; }
@@ -2745,14 +2756,20 @@ recursive fn split_action(n: i64, guards: i64[>..]&, next_expr: i64[>..]&) {
         return;
     }
     if k == N_UNCHANGED {
-        let m = unchanged_info(n);
+        let u = unchanged_info(n);
+        if ulist[u + 1] > 0 { fail(nodes[n].line, "--contracts: non-variable UNCHANGED expression not supported"); }
+        let m = ulist[u] as! u64;
         for v in 0..nv {
-            if ((m >> (v as! u64)) & 1) != 0 && next_expr[v] < 0 { next_expr[v] = -2; }
+            if ((m >> (v as! u64)) & 1) != 0 {
+                if next_expr[v] != -1 { fail(nodes[n].line, "--contracts: duplicate or conflicting assignment to variable"); }
+                next_expr[v] = -2;
+            }
         }
         return;
     }
     if k == N_EQ && nodes[nodes[n].a].k == N_PRIME && nodes[nodes[nodes[n].a].a].k == N_VAR {
         let v = nodes[nodes[nodes[n].a].a].a;
+        if next_expr[v] != -1 { fail(nodes[n].line, "--contracts: duplicate or conflicting assignment to variable"); }
         next_expr[v] = nodes[n].b;
         return;
     }
@@ -2826,6 +2843,9 @@ fn tla2goose_emit_contracts(spec: const u8[:], cfg: const u8[:], libs: const u8[
         cbuf.append("\n    ensures result\n{\n");
         for v in 0..nv {
             let nm = name_text(var_names[v]);
+            if next_expr[v] == -1 {
+                fail(nodes[acts[ai]].line, "--contracts: action leaves variable unassigned (must assign or mark UNCHANGED)");
+            }
             format(cbuf, "    let next_", nm, ": ", var_type_for(var_names[v]), " = ");
             if next_expr[v] >= 0 { cexpr(next_expr[v]); }
             else { cbuf.append(nm); }
@@ -2891,6 +2911,9 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     v_empty = mk_set(tmp.len);
     libs_text.append(libs);
     load_model(spec, cfg);
+    if constraints.len > 0 || view_def >= 0 {
+        fail(0, "tla2goose does not yet compile CONSTRAINT/VIEW (use `tlc` directly)");
+    }
     if symmetry_def >= 0 {
         // shortcut: the symmetry hash (engine's sym_fp) reads value ids, which tier 2's masks and
         // spread functions are not, so a spec with SYMMETRY compiles to tier 1; upgrade by
@@ -2964,6 +2987,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
 
     // invariants: the index of the first that fails
     for i in 0..invariants.len {
+        if i < 63 && ((skip_inv_mask >> i) & 1) != 0 { continue; }
         begin_fn(str("gen_inv", i), " -> bool", defs[invariants[i]].body);
         g_assigned = 0;
         g_cur = 3;
@@ -3093,8 +3117,8 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     }
     prog.append("\nfn hook_sbits() -> u64 {\nvar b: u64 = 0;\n");
     for c in 0..lps.len {
-        let lo: i64 = 1 << (2 * c);
-        let hi: i64 = 1 << (2 * c + 1);
+        let lo: u64 = (1 as u64) << ((2 * c) as! u64);
+        let hi: u64 = (1 as u64) << ((2 * c + 1) as! u64);
         if lps[c].kind == 0 {
             format(prog, "if gen_live", c, "_0() { b |= ", lo, "; }\n");
             format(prog, "if !gen_live", c, "_1() { b |= ", hi, "; }\n");

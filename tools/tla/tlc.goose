@@ -14,7 +14,6 @@
 
 import std;
 import os;
-import dictionary;
 
 
 import vals;
@@ -44,7 +43,8 @@ recursive fn dump(n: i64, depth: i64) {
     for i in 0..depth { outb.append("  "); }
     format(outb, "#", n, " ", kind_name(nd.k));
     if nd.k == N_VAR { format(outb, " ", name_text(var_names[nd.a]), " (slot ", nd.a, ")"); }
-    if nd.k == N_BOUND || nd.k == N_BINDER { format(outb, " ", name_text(nd.a)); }
+    if nd.k == N_BOUND || (nd.k == N_BINDER && nd.c == 0) { format(outb, " ", name_text(nd.a)); }
+    if nd.k == N_BINDER && nd.c == 1 { outb.append(" <<...>>"); }
     if nd.k == N_DEF || nd.k == N_APPLY { format(outb, " ", name_text(defs[nd.a].name)); }
     if nd.k == N_CONSTV || nd.k == N_NUM { outb.append(" "); fmt(nd.a); }
     if nd.isk == 1 { outb.append("   [constant, cached]"); }
@@ -567,6 +567,9 @@ fn main() {
     }
     load_temporal();
     live_checks = lps.len;
+    if symmetry_def >= 0 && live_checks > 0 {
+        fail(0, "SYMMETRY reduction is unsound under temporal liveness properties (PROPERTIES); check safety and liveness separately");
+    }
     live_fair = lfs.len;
     sometimes_count = sometimes_defs.len;
     sometimes_hit = 0;

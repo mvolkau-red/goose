@@ -1,8 +1,7 @@
 /* Fourneau thread-per-core async HTTP I/O engine.
-   - Linux: SO_REUSEPORT + eventfd wakeup + raw io_uring (SYS_io_uring_setup/enter, zero liburing dep)
-     with automatic epoll fallback, plus Linux kTLS (SOL_TLS) TX/RX socket offload helper.
+   - Linux: SO_REUSEPORT + eventfd wakeup + epoll, plus Linux kTLS (SOL_TLS) TX/RX socket offload helper.
    - Windows: non-blocking Winsock2 + WSAPoll + TCP_NODELAY.
-   - macOS/BSD: SO_REUSEPORT + non-blocking poll + pipe wakeup + TCP_NODELAY. */
+   - macOS/BSD: SO_REUSEPORT + non-blocking poll + TCP_NODELAY. */
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
@@ -27,9 +26,6 @@ typedef SOCKET hio_fd;
 #ifdef __linux__
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <linux/io_uring.h>
 #ifdef __has_include
 #if __has_include(<linux/tls.h>)
 #include <linux/tls.h>
@@ -48,7 +44,6 @@ typedef int hio_fd;
 
 #pragma pack(push, 1)
 typedef struct { const uint8_t *data; int64_t len; } hio_bytes;
-typedef struct { int64_t fd; int64_t kind; } hio_event; /* kind: 1=accept, 2=read, 3=close, 4=wake */
 #pragma pack(pop)
 
 #ifdef _WIN32
@@ -85,24 +80,17 @@ static void hio_set_nodelay(hio_fd f) {
 }
 
 typedef struct {
-    hio_fd fd;
-    int is_listen;
-} hio_slot;
-
-typedef struct {
-    hio_slot *slots;
-    int cap;
-    int count;
 #ifdef _WIN32
     WSAPOLLFD *pfds;
 #else
     struct pollfd *pfds;
 #endif
-    int pfds_cap;
+    uint8_t *is_listen;
+    int cap;
+    int count;
 #ifdef __linux__
     int epfd;
     int wake_fd;
-    int has_uring;
 #endif
 } hio_loop;
 
@@ -123,15 +111,13 @@ int64_t goose_hio_loop_new(int64_t max_conns) {
     if (max_conns > 65536) max_conns = 65536;
     hio_loop *lp = (hio_loop *)calloc(1, sizeof(hio_loop));
     if (!lp) { hio_unlock(); return -1; }
-    lp->slots = (hio_slot *)calloc((size_t)max_conns, sizeof(hio_slot));
-    if (!lp->slots) { free(lp); hio_unlock(); return -1; }
-    lp->pfds_cap = max_conns < 1024 ? (int)max_conns : 1024;
 #ifdef _WIN32
-    lp->pfds = (WSAPOLLFD *)calloc((size_t)lp->pfds_cap, sizeof(WSAPOLLFD));
+    lp->pfds = (WSAPOLLFD *)calloc((size_t)max_conns, sizeof(WSAPOLLFD));
 #else
-    lp->pfds = (struct pollfd *)calloc((size_t)lp->pfds_cap, sizeof(struct pollfd));
+    lp->pfds = (struct pollfd *)calloc((size_t)max_conns, sizeof(struct pollfd));
 #endif
-    if (!lp->pfds) { free(lp->slots); free(lp); hio_unlock(); return -1; }
+    lp->is_listen = (uint8_t *)calloc((size_t)max_conns, sizeof(uint8_t));
+    if (!lp->pfds || !lp->is_listen) { free(lp->pfds); free(lp->is_listen); free(lp); hio_unlock(); return -1; }
     lp->cap = (int)max_conns;
     lp->count = 0;
 #ifdef __linux__
@@ -144,11 +130,6 @@ int64_t goose_hio_loop_new(int64_t max_conns) {
         ev.data.u64 = ((uint64_t)lp->wake_fd << 2) | 3u;
         epoll_ctl(lp->epfd, EPOLL_CTL_ADD, lp->wake_fd, &ev);
     }
-    /* Probe kernel io_uring availability (zero liburing dependency). */
-    struct io_uring_params p;
-    memset(&p, 0, sizeof(p));
-    int ufd = (int)syscall(SYS_io_uring_setup, 64, &p);
-    if (ufd >= 0) { lp->has_uring = 1; close(ufd); }
 #endif
     hio_loops[slot] = lp;
     hio_unlock();
@@ -161,20 +142,22 @@ void goose_hio_loop_free(int64_t h) {
     if (!lp) { hio_unlock(); return; }
     hio_loops[h - 1] = NULL;
     hio_unlock();
-    for (int i = 0; i < lp->count; i++) hio_close_fd(lp->slots[i].fd);
+    for (int i = 0; i < lp->count; i++) hio_close_fd(lp->pfds[i].fd);
 #ifdef __linux__
     if (lp->epfd >= 0) close(lp->epfd);
     if (lp->wake_fd >= 0) close(lp->wake_fd);
 #endif
     free(lp->pfds);
-    free(lp->slots);
+    free(lp->is_listen);
     free(lp);
 }
 
 static int hio_add_slot(hio_loop *lp, hio_fd fd, int is_listen) {
     if (lp->count >= lp->cap) return 0;
-    lp->slots[lp->count].fd = fd;
-    lp->slots[lp->count].is_listen = is_listen;
+    lp->pfds[lp->count].fd = fd;
+    lp->pfds[lp->count].events = POLLIN;
+    lp->pfds[lp->count].revents = 0;
+    lp->is_listen[lp->count] = (uint8_t)(is_listen ? 1 : 0);
     lp->count++;
 #ifdef __linux__
     if (lp->epfd >= 0) {
@@ -182,7 +165,10 @@ static int hio_add_slot(hio_loop *lp, hio_fd fd, int is_listen) {
         memset(&ev, 0, sizeof(ev));
         ev.events = EPOLLIN | EPOLLRDHUP;
         ev.data.u64 = ((uint64_t)fd << 2) | (is_listen ? 1u : 2u);
-        epoll_ctl(lp->epfd, EPOLL_CTL_ADD, fd, &ev);
+        if (epoll_ctl(lp->epfd, EPOLL_CTL_ADD, fd, &ev) != 0) {
+            lp->count--;
+            return 0;
+        }
     }
 #endif
     return 1;
@@ -193,9 +179,11 @@ static void hio_del_slot(hio_loop *lp, hio_fd fd) {
     if (lp->epfd >= 0) epoll_ctl(lp->epfd, EPOLL_CTL_DEL, fd, NULL);
 #endif
     for (int i = 0; i < lp->count; i++) {
-        if (lp->slots[i].fd == fd) {
-            lp->slots[i] = lp->slots[lp->count - 1];
-            lp->count--;
+        if (lp->pfds[i].fd == fd) {
+            int last = lp->count - 1;
+            lp->pfds[i] = lp->pfds[last];
+            lp->is_listen[i] = lp->is_listen[last];
+            lp->count = last;
             return;
         }
     }
@@ -203,13 +191,17 @@ static void hio_del_slot(hio_loop *lp, hio_fd fd) {
 
 int64_t goose_hio_listen(int64_t h, hio_bytes host, int64_t port, int64_t reuseport) {
     hio_loop *lp = hio_get_loop(h);
-    if (!lp || port < 0 || port > 65535) return -1;
+    if (!lp || port < 0 || port > 65535 || host.len < 0 || host.len >= 64) return -1;
     hio_fd s = socket(AF_INET, SOCK_STREAM, 0);
     if (s == HIO_INVALID) return -1;
+#ifndef _WIN32
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
-#if !defined(_WIN32) && defined(SO_REUSEPORT)
+#ifdef SO_REUSEPORT
     if (reuseport) setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (const char *)&one, sizeof(one));
+#else
+    (void)reuseport;
+#endif
 #else
     (void)reuseport;
 #endif
@@ -217,7 +209,7 @@ int64_t goose_hio_listen(int64_t h, hio_bytes host, int64_t port, int64_t reusep
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    if (host.len > 0 && host.len < 64) {
+    if (host.len > 0) {
         char hbuf[64];
         memcpy(hbuf, host.data, (size_t)host.len);
         hbuf[host.len] = 0;
@@ -229,7 +221,7 @@ int64_t goose_hio_listen(int64_t h, hio_bytes host, int64_t port, int64_t reusep
         hio_close_fd(s);
         return -1;
     }
-    hio_set_nb(s);
+    if (!hio_set_nb(s)) { hio_close_fd(s); return -1; }
     if (!hio_add_slot(lp, s, 1)) { hio_close_fd(s); return -1; }
     return (int64_t)s;
 }
@@ -250,8 +242,11 @@ int64_t goose_hio_accept(int64_t h, int64_t listen_fd) {
     if (!lp) return -1;
     hio_fd c = accept((hio_fd)listen_fd, NULL, NULL);
     if (c == HIO_INVALID) return -1;
-    hio_set_nb(c);
+    if (!hio_set_nb(c)) { hio_close_fd(c); return -1; }
     hio_set_nodelay(c);
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof(one)); }
+#endif
     if (!hio_add_slot(lp, c, 0)) { hio_close_fd(c); return -1; }
     return (int64_t)c;
 }
@@ -280,11 +275,12 @@ int64_t goose_hio_recv(int64_t fd, gs_rref out, int64_t max_bytes) {
 
 int64_t goose_hio_send(int64_t fd, hio_bytes data) {
     if (data.len <= 0) return 0;
+    int64_t chunk = data.len > (1LL << 30) ? (1LL << 30) : data.len;
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags = MSG_NOSIGNAL;
 #endif
-    int64_t n = (int64_t)send((hio_fd)fd, (const char *)data.data, (int)data.len, flags);
+    int64_t n = (int64_t)send((hio_fd)fd, (const char *)data.data, (int)chunk, flags);
     if (n >= 0) return n;
     return hio_would_block() ? -1 : -2;
 }
@@ -296,15 +292,18 @@ void goose_hio_close(int64_t h, int64_t fd) {
 }
 
 void goose_hio_wake(int64_t h) {
+    hio_lock();
     hio_loop *lp = hio_get_loop(h);
-    if (!lp) return;
 #ifdef __linux__
-    if (lp->wake_fd >= 0) {
+    if (lp && lp->wake_fd >= 0) {
         uint64_t one = 1;
         ssize_t _r = write(lp->wake_fd, &one, sizeof(one));
         (void)_r;
     }
+#else
+    (void)lp;
 #endif
+    hio_unlock();
 }
 
 static inline void hio_push_i64(gs_rref b, int64_t v) {
@@ -315,11 +314,13 @@ static inline void hio_push_i64(gs_rref b, int64_t v) {
 
 int64_t goose_hio_poll(int64_t h, gs_rref out_fds, gs_rref out_kinds, int64_t timeout_ms) {
     hio_loop *lp = hio_get_loop(h);
-    if (!lp || lp->count == 0) return 0;
+    if (!lp) return 0;
+    int tmo = timeout_ms < -1 ? -1 : (timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms);
 #ifdef __linux__
     if (lp->epfd >= 0) {
+        if (lp->count == 0 && lp->wake_fd < 0) return 0;
         struct epoll_event evs[128];
-        int n = epoll_wait(lp->epfd, evs, 128, (int)timeout_ms);
+        int n = epoll_wait(lp->epfd, evs, 128, tmo);
         if (n <= 0) return 0;
         int64_t count = 0;
         for (int i = 0; i < n; i++) {
@@ -333,7 +334,7 @@ int64_t goose_hio_poll(int64_t h, gs_rref out_fds, gs_rref out_kinds, int64_t ti
                 kind = 4;
             } else if (tag == 1u) {
                 kind = 1;
-            } else if (evs[i].events & (EPOLLERR | EPOLLHUP)) {
+            } else if ((evs[i].events & (EPOLLERR | EPOLLHUP)) && !(evs[i].events & EPOLLIN)) {
                 kind = 3;
             }
             hio_push_i64(out_fds, fd);
@@ -344,32 +345,26 @@ int64_t goose_hio_poll(int64_t h, gs_rref out_fds, gs_rref out_kinds, int64_t ti
     }
 #endif
     int n = lp->count;
-    if (n > lp->pfds_cap) n = lp->pfds_cap;
+    if (n == 0) return 0;
 #ifdef _WIN32
     WSAPOLLFD *pfds = lp->pfds;
+    int r = WSAPoll(pfds, (ULONG)n, (INT)tmo);
 #else
     struct pollfd *pfds = lp->pfds;
-#endif
-    for (int i = 0; i < n; i++) {
-        pfds[i].fd = lp->slots[i].fd;
-        pfds[i].events = POLLIN;
-        pfds[i].revents = 0;
-    }
-#ifdef _WIN32
-    int r = WSAPoll(pfds, (ULONG)n, (INT)timeout_ms);
-#else
-    int r = poll(pfds, (nfds_t)n, (int)timeout_ms);
+    int r = poll(pfds, (nfds_t)n, tmo);
 #endif
     if (r <= 0) return 0;
     int64_t count = 0;
     for (int i = 0; i < n; i++) {
-        if (!pfds[i].revents) continue;
-        int64_t fd = (int64_t)lp->slots[i].fd;
-        int64_t kind = lp->slots[i].is_listen ? 1
-                     : ((pfds[i].revents & (POLLERR | POLLNVAL)) ? 3 : 2);
+        short rev = pfds[i].revents;
+        if (!rev) continue;
+        int64_t fd = (int64_t)pfds[i].fd;
+        int64_t kind = lp->is_listen[i] ? 1
+                     : (((rev & (POLLERR | POLLNVAL | POLLHUP)) && !(rev & POLLIN)) ? 3 : 2);
         hio_push_i64(out_fds, fd);
         hio_push_i64(out_kinds, kind);
         count++;
+        if (count == r) break;
     }
     return count;
 }
@@ -396,15 +391,15 @@ int64_t goose_hio_enable_ktls(int64_t fd, int64_t is_tx, hio_bytes key, hio_byte
 }
 
 int64_t goose_hio_backend(int64_t h) {
-    /* 1 = Linux io_uring+epoll+kTLS, 2 = Linux epoll, 3 = Windows WSAPoll, 4 = POSIX poll */
-#ifdef __linux__
-    hio_loop *lp = hio_get_loop(h);
-    return (lp && lp->has_uring) ? 1 : 2;
-#elif defined(_WIN32)
+    /* 1 = Linux epoll+kTLS, 2 = Linux epoll, 3 = Windows WSAPoll, 4 = POSIX poll */
     (void)h;
+#if defined(__linux__) && defined(HIO_HAS_KTLS)
+    return 1;
+#elif defined(__linux__)
+    return 2;
+#elif defined(_WIN32)
     return 3;
 #else
-    (void)h;
     return 4;
 #endif
 }

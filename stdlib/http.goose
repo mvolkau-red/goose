@@ -20,38 +20,21 @@ soa struct ReqHeader {
 }
 
 root struct Req {
-    method_off:  i64 = 0, method_len: i64 = 0,
-    target_off:  i64 = 0, target_len: i64 = 0,
-    path_off:    i64 = 0, path_len:   i64 = 0,
-    query_off:   i64 = 0, query_len:  i64 = 0,
-    body_off:    i64 = 0, body_len:   i64 = 0,
-    content_len: i64 = 0,
-    keep_alive:  bool = true,
+    method_off:  i64            = 0, method_len: i64 = 0,
+    target_off:  i64            = 0, target_len: i64 = 0,
+    path_off:    i64            = 0, path_len: i64 = 0,
+    query_off:   i64            = 0, query_len: i64 = 0,
+    body_off:    i64            = 0, body_len: i64 = 0,
+    content_len: i64            = 0,
+    keep_alive:  bool           = true,
     hdrs:        ReqHeader[>..] = [],
-}
-
-pure fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
-
-// Branchless 8-byte SWAR case-insensitive comparison + scalar tail.
-pure fn eq_ci(a: const u8[:], b: const u8[:]) -> bool {
-    if a.len != b.len { return false; }
-    var i: i64 = 0;
-    while i + 8 <= a.len {
-        if swar::ascii_lower8(load_le64(a, i)) != swar::ascii_lower8(load_le64(b, i)) { return false; }
-        i += 8;
-    }
-    while i < a.len {
-        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false; }
-        i += 1;
-    }
-    return true;
 }
 
 // SWAR 8-digit decimal parser + scalar tail.
 pure fn parse_dec_i64(s: const u8[:]) -> i64, bool {
     if s.len == 0 || s.len > 18 { return 0, false; }
     var acc: i64 = 0;
-    var i: i64 = 0;
+    var i:   i64 = 0;
     while i + 8 <= s.len {
         let w = load_le64(s, i);
         if !swar::is_eight_digits(w) { return 0, false; }
@@ -92,12 +75,13 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         if m4 == 0x20544547 || m4 == 0x20545550 { sp1 = 3; }
         else if m4 == 0x54534F50 && raw[4] == ' ' { sp1 = 4; }
     }
-    var scan_i: i64 = if sp1 >= 0 { sp1 + 1 } else { 0 };
-    while scan_i < eol0 {
-        if raw[scan_i] == ' ' {
-            if sp1 < 0 { sp1 = scan_i; } else { sp2 = scan_i; break; }
-        }
-        scan_i += 1;
+    if sp1 < 0 {
+        let r1 = find_byte(raw[0..eol0], ' ');
+        if r1 >= 0 { sp1 = r1; }
+    }
+    if sp1 >= 0 && sp1 + 1 < eol0 {
+        let r2 = find_byte(raw[sp1 + 1..eol0], ' ');
+        if r2 >= 0 { sp2 = sp1 + 1 + r2; }
     }
     if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 8 > eol0 { return -1; }
     r.method_off = 0;
@@ -106,15 +90,12 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     r.target_len = sp2 - (sp1 + 1);
 
     // Split target into path and optional ?query
-    var qpos: i64 = -1;
-    for i in r.target_off..r.target_off + r.target_len {
-        if raw[i] == '?' { qpos = i; break; }
-    }
-    if qpos >= 0 {
+    let qrel = find_byte(raw[r.target_off..r.target_off + r.target_len], '?');
+    if qrel >= 0 {
         r.path_off = r.target_off;
-        r.path_len = qpos - r.target_off;
-        r.query_off = qpos + 1;
-        r.query_len = r.target_off + r.target_len - (qpos + 1);
+        r.path_len = qrel;
+        r.query_off = r.target_off + qrel + 1;
+        r.query_len = r.target_len - (qrel + 1);
     } else {
         r.path_off = r.target_off;
         r.path_len = r.target_len;
@@ -122,8 +103,11 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         r.query_len = 0;
     }
 
-    // HTTP/1.0 defaults to close unless Connection: keep-alive; HTTP/1.1 defaults to keep-alive.
-    r.keep_alive = !(raw[sp2 + 1..eol0] == "HTTP/1.0");
+    // Strict RFC 9112 HTTP version validation: only HTTP/1.1 or HTTP/1.0.
+    let ver = raw[sp2 + 1..eol0];
+    if ver == "HTTP/1.1" { r.keep_alive = true; }
+    else if ver == "HTTP/1.0" { r.keep_alive = false; }
+    else { return -1; }
 
     var saw_cl = false;
     var pos = eol0 + 2;
@@ -136,11 +120,9 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
             break;
         }
         let line_end = pos + rel;
-        var colon: i64 = -1;
-        for i in pos..line_end {
-            if raw[i] == ':' { colon = i; break; }
-        }
-        if colon <= pos { return -1; }
+        let crel = find_byte(raw[pos..line_end], ':');
+        if crel <= 0 { return -1; }
+        let colon = pos + crel;
         let noff = pos;
         let nlen = colon - pos;
         var voff = colon + 1;
@@ -157,15 +139,17 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         });
         let hname = raw[noff..noff + nlen];
         let hval = raw[voff..voff + vlen];
-        if nlen == 14 && eq_ci(hname, "content-length") {
-            if saw_cl { return -1; }   // reject duplicate Content-Length (request smuggling)
+        if nlen == 14 && eq_ignore_ascii_case(hname, "content-length") {
+            if saw_cl { return -1; }   // reject duplicate CL smuggling (RFC 9112 §6.3)
             saw_cl = true;
             let cl, ok = parse_dec_i64(hval);
             if !ok || cl < 0 || cl > 67108864 { return -1; }
             r.content_len = cl;
-        } else if nlen == 10 && eq_ci(hname, "connection") {
-            if eq_ci(hval, "close") { r.keep_alive = false; }
-            else if eq_ci(hval, "keep-alive") { r.keep_alive = true; }
+        } else if nlen == 17 && eq_ignore_ascii_case(hname, "transfer-encoding") {
+            return -1;                 // chunked request decoding is unsupported; reject to prevent RFC 9112 §6.3 smuggling
+        } else if nlen == 10 && eq_ignore_ascii_case(hname, "connection") {
+            if eq_ignore_ascii_case(hval, "close") { r.keep_alive = false; }
+            else if eq_ignore_ascii_case(hval, "keep-alive") { r.keep_alive = true; }
         }
         pos = line_end + 2;
     }
@@ -185,7 +169,7 @@ pure fn req_header(raw: const u8[:], r: const Req&, name: const u8[:]) -> const 
         let nl = r.hdrs.name_len[i] as i64;
         if nl != name.len { continue; }
         let no = r.hdrs.name_off[i] as i64;
-        if eq_ci(raw[no..no + nl], name) {
+        if eq_ignore_ascii_case(raw[no..no + nl], name) {
             let vo = r.hdrs.val_off[i] as i64;
             let vl = r.hdrs.val_len[i] as i64;
             return raw[vo..vo + vl];
@@ -208,11 +192,12 @@ pure fn status_reason(code: i64) -> const u8[:] {
         409 => "Conflict",
         422 => "Unprocessable Entity",
         500 => "Internal Server Error",
-        _   => "OK",
+        _ => "OK",
     };
 }
 
 fn write_response(out: u8[>..]&, status: i64, content_type: const u8[:], body: const u8[:], keep_alive: bool = true) {
+    assert(find_byte(content_type, '\r') < 0 && find_byte(content_type, '\n') < 0);
     format(out, "HTTP/1.1 ", status, " ", status_reason(status),
            "\r\nContent-Type: ", content_type,
            "\r\nContent-Length: ", body.len,
@@ -224,26 +209,9 @@ fn write_sse_headers(out: u8[>..]&) {
     out.append("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n");
 }
 
-fn write_hex_u64(out: u8[>..]&, v: u64) {
-    let digits = "0123456789abcdef";
-    var tmp: u8[16] = [0; 16];
-    var n: i64 = 0;
-    var x = v;
-    if x == 0 { out.push('0'); return; }
-    while x > 0 {
-        tmp[n] = digits[(x & 15) as! i64];
-        x >>= 4;
-        n += 1;
-    }
-    while n > 0 {
-        n -= 1;
-        out.push(tmp[n]);
-    }
-}
-
 fn write_chunk(out: u8[>..]&, data: const u8[:]) {
     if data.len == 0 { return; }
-    write_hex_u64(out, data.len as! u64);
+    format_uint(out, data.len as! u64, 16);
     out.append("\r\n");
     out.append(data);
     out.append("\r\n");
@@ -256,13 +224,6 @@ fn write_chunk_end(out: u8[>..]&) {
 // ============================================================================
 // URL Percent-Decoding, Query Extraction & Zero-Copy Route Matching
 // ============================================================================
-
-pure fn hex_val(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { return c - '0'; }
-    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
-    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
-    return -1;
-}
 
 // 8-byte SWAR clean-span URL percent-decoder (bulk-appends unescaped runs).
 fn url_decode(s: const u8[:], out: u8[>..]&) {
@@ -282,8 +243,8 @@ fn url_decode(s: const u8[:], out: u8[>..]&) {
         if i >= s.len { break; }
         let c = s[i];
         if c == '%' && i + 2 < s.len {
-            let hi = hex_val(s[i + 1]);
-            let lo = hex_val(s[i + 2]);
+            let hi = ascii::hex_value(s[i + 1]);
+            let lo = ascii::hex_value(s[i + 2]);
             if hi >= 0 && lo >= 0 {
                 out.push(((hi << 4) | lo) as! u8);
                 i += 3;
@@ -302,10 +263,10 @@ fn url_decode(s: const u8[:], out: u8[>..]&) {
 fn query_param(query: const u8[:], key: const u8[:], out: u8[>..]&) -> bool {
     var pos: i64 = 0;
     while pos < query.len {
-        var amp = pos;
-        while amp < query.len && query[amp] != '&' { amp += 1; }
-        var eq = pos;
-        while eq < amp && query[eq] != '=' { eq += 1; }
+        let arel = find_byte(query[pos..], '&');
+        let amp = if arel < 0 { query.len } else { pos + arel };
+        let erel = find_byte(query[pos..amp], '=');
+        let eq = if erel < 0 { amp } else { pos + erel };
         if query[pos..eq] == key {
             out.clear();
             if eq < amp { url_decode(query[eq + 1..amp], out); }
@@ -324,11 +285,12 @@ fn match_route(pattern: const u8[:], path: const u8[:], param_out: u8[>..]&) -> 
     param_out.clear();
     while pi < pattern.len && si < path.len {
         if pattern[pi] == '{' {
-            while pi < pattern.len && pattern[pi] != '}' { pi += 1; }
-            if pi >= pattern.len { return false; }
-            pi += 1;
+            let close = find_byte(pattern[pi..], '}');
+            if close < 0 { return false; }
+            pi += close + 1;
             let cap_start = si;
-            while si < path.len && path[si] != '/' { si += 1; }
+            let slash = find_byte(path[si..], '/');
+            si = if slash < 0 { path.len } else { si + slash };
             if si == cap_start { return false; }
             param_out.append(path[cap_start..si]);
         } else {
@@ -357,23 +319,25 @@ const H2_WINDOW_UPDATE: u8 = 8;
 const H2_FLAG_END_STREAM:  u8 = 1;
 const H2_FLAG_ACK:         u8 = 1;
 const H2_FLAG_END_HEADERS: u8 = 4;
+const H2_FLAG_PADDED:      u8 = 8;
+const H2_FLAG_PRIORITY:    u8 = 32;
 
-const H2_INIT_WIN: i64 = 65535;
-const H2_MAX_WIN:  i64 = 2147483647;
+const H2_INIT_WIN:       i64 = 65535;
+const H2_MAX_WIN:        i64 = 2147483647;
+const H2_MAX_FRAME_SIZE: i64 = 16384;
 
 struct H2FrameHeader {
     length:    i64 = 0,
+    stream_id: u32 = 0,
     ftype:     u8  = 0,
     flags:     u8  = 0,
-    stream_id: u32 = 0,
 }
 
 // Parses one HTTP/2 frame header at `buf[off..]`.
 // Returns total frame bytes (9 + length) if complete, 0 if incomplete, -1 if invalid.
 fn h2_read_frame(buf: const u8[:], off: i64, hdr: H2FrameHeader&) -> i64 {
-    if off + 9 > buf.len { return 0; }
+    if off < 0 || off + 9 > buf.len { return 0; }
     let len: i64 = ((buf[off] as i64) << 16) | ((buf[off + 1] as i64) << 8) | buf[off + 2];
-    if len > 16777215 { return -1; }
     if off + 9 + len > buf.len { return 0; }
     hdr.length = len;
     hdr.ftype = buf[off + 3];
@@ -387,6 +351,7 @@ fn h2_read_frame(buf: const u8[:], off: i64, hdr: H2FrameHeader&) -> i64 {
 
 fn h2_write_frame(out: u8[>..]&, ftype: u8, flags: u8, stream_id: u32, payload: const u8[:]) {
     let n = payload.len;
+    assert(n <= 16777215);
     let sid = stream_id & 2147483647;
     var hdr: u8[9] = [
         ((n >> 16) & 255) as! u8,
@@ -434,7 +399,9 @@ fn hpack_encode_int(out: u8[>..]&, val: i64, prefix_bits: i64, prefix_mask: u8) 
     out.push(rem as! u8);
 }
 
-fn hpack_decode_int(buf: const u8[:], pos: i64&, prefix_bits: i64) -> i64, bool {
+fn hpack_decode_int(buf: const u8[:], pos: i64&, prefix_bits: i64) -> i64, bool
+    requires prefix_bits >= 1 && prefix_bits <= 8
+{
     if pos >= buf.len { return 0, false; }
     let max_p: i64 = (1 << prefix_bits) - 1;
     var val: i64 = buf[pos] & max_p;
@@ -454,62 +421,94 @@ fn hpack_decode_int(buf: const u8[:], pos: i64&, prefix_bits: i64) -> i64, bool 
 // ---- RFC 7541 Appendix B Canonical HPACK Huffman Codec ----
 // Bit lengths for symbols 0..255 (verbatim from IETF RFC 7541; EOS=256 has len 30, code 0x3fffffff).
 const HPACK_HUFF_LEN: u8[256] = [
-    13,23,28,28,28,28,28,28,28,24,30,28,28,30,28,28,28,28,28,28,28,28,30,28,28,28,28,28,28,28,28,28,
-    6,10,10,12,13,6,8,11,10,10,8,11,8,6,6,6,5,5,5,6,6,6,6,6,6,6,7,8,15,6,12,10,
-    13,6,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,7,8,13,19,13,14,6,
-    15,5,6,5,6,5,6,6,6,5,7,7,6,6,6,5,6,7,6,5,5,6,7,7,7,7,7,15,11,14,13,28,
-    20,22,20,20,22,22,22,23,22,23,23,23,23,23,24,23,24,24,22,23,24,23,23,23,23,21,22,23,22,23,23,24,
-    22,21,20,22,22,23,23,21,23,22,22,24,21,22,23,23,21,21,22,21,23,22,23,23,20,22,22,22,23,22,22,23,
-    26,26,20,19,22,23,22,25,26,26,26,27,27,26,24,25,19,21,26,27,27,26,27,24,21,21,26,26,28,27,27,27,
-    20,24,20,21,22,21,21,23,22,22,25,25,24,24,26,23,26,27,26,26,27,27,27,27,27,28,27,27,27,27,27,26,
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
 ];
 
-var huff_ready: bool = false;
-var huff_code: u32[256] = [0; 256];
-var huff_first_code: u32[31] = [0; 31];
-var huff_count: u16[31] = [0; 31];
-var huff_first_idx: u16[31] = [0; 31];
-var huff_syms: u8[256] = [0; 256];
-// Fast 8-bit prefix lookup for codes of length <= 8: (len << 8) | sym, or 0 if len > 8.
-var huff_fast8: u16[256] = [0; 256];
-
-fn huff_init() {
-    if huff_ready { return; }
-    for s in 0..256 { huff_count[HPACK_HUFF_LEN[s] as i64] += 1; }
-    var code: u32 = 0;
-    var idx: i64 = 0;
-    for l in 1..31 {
-        huff_first_code[l] = code;
-        huff_first_idx[l] = idx as! u16;
-        for s in 0..256 {
-            if HPACK_HUFF_LEN[s] == l {
-                huff_code[s] = code;
-                huff_syms[idx] = s as! u8;
-                if l <= 8 {
-                    let shift = 8 - l;
-                    let base = (code as i64) << shift;
-                    let span = 1 << shift;
-                    let entry = (((l << 8) | s) as! u16);
-                    for k in 0..span { huff_fast8[base + k] = entry; }
-                }
-                code += 1;
-                idx += 1;
-            }
-        }
-        code <<= 1;
-    }
-    huff_ready = true;
-}
+// Precomputed RFC 7541 Appendix B canonical Huffman tables (immutable: zero runtime init, zero data races).
+const HPACK_HUFF_CODE: u32[256] = [
+    8184, 8388568, 268435426, 268435427, 268435428, 268435429, 268435430, 268435431, 268435432, 16777194, 1073741820, 268435433,
+    268435434, 1073741821, 268435435, 268435436, 268435437, 268435438, 268435439, 268435440, 268435441, 268435442, 1073741822, 268435443,
+    268435444, 268435445, 268435446, 268435447, 268435448, 268435449, 268435450, 268435451, 20, 1016, 1017, 4090,
+    8185, 21, 248, 2042, 1018, 1019, 249, 2043, 250, 22, 23, 24,
+    0, 1, 2, 25, 26, 27, 28, 29, 30, 31, 92, 251,
+    32764, 32, 4091, 1020, 8186, 33, 93, 94, 95, 96, 97, 98,
+    99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
+    111, 112, 113, 114, 252, 115, 253, 8187, 524272, 8188, 16380, 34,
+    32765, 3, 35, 4, 36, 5, 37, 38, 39, 6, 116, 117,
+    40, 41, 42, 7, 43, 118, 44, 8, 9, 45, 119, 120,
+    121, 122, 123, 32766, 2044, 16381, 8189, 268435452, 1048550, 4194258, 1048551, 1048552,
+    4194259, 4194260, 4194261, 8388569, 4194262, 8388570, 8388571, 8388572, 8388573, 8388574, 16777195, 8388575,
+    16777196, 16777197, 4194263, 8388576, 16777198, 8388577, 8388578, 8388579, 8388580, 2097116, 4194264, 8388581,
+    4194265, 8388582, 8388583, 16777199, 4194266, 2097117, 1048553, 4194267, 4194268, 8388584, 8388585, 2097118,
+    8388586, 4194269, 4194270, 16777200, 2097119, 4194271, 8388587, 8388588, 2097120, 2097121, 4194272, 2097122,
+    8388589, 4194273, 8388590, 8388591, 1048554, 4194274, 4194275, 4194276, 8388592, 4194277, 4194278, 8388593,
+    67108832, 67108833, 1048555, 524273, 4194279, 8388594, 4194280, 33554412, 67108834, 67108835, 67108836, 134217694,
+    134217695, 67108837, 16777201, 33554413, 524274, 2097123, 67108838, 134217696, 134217697, 67108839, 134217698, 16777202,
+    2097124, 2097125, 67108840, 67108841, 268435453, 134217699, 134217700, 134217701, 1048556, 16777203, 1048557, 2097126,
+    4194281, 2097127, 2097128, 8388595, 4194282, 4194283, 33554414, 33554415, 16777204, 16777205, 67108842, 8388596,
+    67108843, 134217702, 67108844, 67108845, 134217703, 134217704, 134217705, 134217706, 134217707, 268435454, 134217708, 134217709,
+    134217710, 134217711, 134217712, 67108846,
+];
+const HPACK_HUFF_FIRST_CODE: u32[31] = [
+    0, 0, 0, 0, 0, 0, 20, 92, 248, 508, 1016, 2042,
+    4090, 8184, 16380, 32764, 65534, 131068, 262136, 524272, 1048550, 2097116, 4194258, 8388568,
+    16777194, 33554412, 67108832, 134217694, 268435426, 536870910, 1073741820,
+];
+const HPACK_HUFF_COUNT: u16[31] = [
+    0, 0, 0, 0, 0, 10, 26, 32, 6, 0, 5, 3, 2, 6, 2, 3,
+    0, 0, 0, 3, 8, 13, 26, 29, 12, 4, 15, 19, 29, 0, 3,
+];
+const HPACK_HUFF_FIRST_IDX: u16[31] = [
+    0, 0, 0, 0, 0, 0, 10, 36, 68, 74, 74, 79, 82, 84, 90, 92,
+    95, 95, 95, 95, 98, 106, 119, 145, 174, 186, 190, 205, 224, 253, 253,
+];
+const HPACK_HUFF_SYMS: u8[256] = [
+    48, 49, 50, 97, 99, 101, 105, 111, 115, 116, 32, 37, 45, 46, 47, 51, 52, 53, 54, 55, 56, 57, 61, 65,
+    95, 98, 100, 102, 103, 104, 108, 109, 110, 112, 114, 117, 58, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
+    77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89, 106, 107, 113, 118, 119, 120, 121, 122, 38, 42, 44, 59,
+    88, 90, 33, 34, 40, 41, 63, 39, 43, 124, 35, 62, 0, 36, 64, 91, 93, 126, 94, 125, 60, 96, 123, 92,
+    195, 208, 128, 130, 131, 162, 184, 194, 224, 226, 153, 161, 167, 172, 176, 177, 179, 209, 216, 217, 227, 229, 230, 129,
+    132, 133, 134, 136, 146, 154, 156, 160, 163, 164, 169, 170, 173, 178, 181, 185, 186, 187, 189, 190, 196, 198, 228, 232,
+    233, 1, 135, 137, 138, 139, 140, 141, 143, 147, 149, 150, 151, 152, 155, 157, 158, 165, 166, 168, 174, 175, 180, 182,
+    183, 188, 191, 197, 231, 239, 9, 142, 144, 145, 148, 159, 171, 206, 215, 225, 236, 237, 199, 207, 234, 235, 192, 193,
+    200, 201, 202, 205, 210, 213, 218, 219, 238, 240, 242, 243, 255, 203, 204, 211, 212, 214, 221, 222, 223, 241, 244, 245,
+    246, 247, 248, 250, 251, 252, 253, 254, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20,
+    21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127, 220, 249, 10, 13, 22,
+];
+const HPACK_HUFF_FAST8: u16[256] = [
+    1328, 1328, 1328, 1328, 1328, 1328, 1328, 1328, 1329, 1329, 1329, 1329, 1329, 1329, 1329, 1329,
+    1330, 1330, 1330, 1330, 1330, 1330, 1330, 1330, 1377, 1377, 1377, 1377, 1377, 1377, 1377, 1377,
+    1379, 1379, 1379, 1379, 1379, 1379, 1379, 1379, 1381, 1381, 1381, 1381, 1381, 1381, 1381, 1381,
+    1385, 1385, 1385, 1385, 1385, 1385, 1385, 1385, 1391, 1391, 1391, 1391, 1391, 1391, 1391, 1391,
+    1395, 1395, 1395, 1395, 1395, 1395, 1395, 1395, 1396, 1396, 1396, 1396, 1396, 1396, 1396, 1396,
+    1568, 1568, 1568, 1568, 1573, 1573, 1573, 1573, 1581, 1581, 1581, 1581, 1582, 1582, 1582, 1582,
+    1583, 1583, 1583, 1583, 1587, 1587, 1587, 1587, 1588, 1588, 1588, 1588, 1589, 1589, 1589, 1589,
+    1590, 1590, 1590, 1590, 1591, 1591, 1591, 1591, 1592, 1592, 1592, 1592, 1593, 1593, 1593, 1593,
+    1597, 1597, 1597, 1597, 1601, 1601, 1601, 1601, 1631, 1631, 1631, 1631, 1634, 1634, 1634, 1634,
+    1636, 1636, 1636, 1636, 1638, 1638, 1638, 1638, 1639, 1639, 1639, 1639, 1640, 1640, 1640, 1640,
+    1644, 1644, 1644, 1644, 1645, 1645, 1645, 1645, 1646, 1646, 1646, 1646, 1648, 1648, 1648, 1648,
+    1650, 1650, 1650, 1650, 1653, 1653, 1653, 1653, 1850, 1850, 1858, 1858, 1859, 1859, 1860, 1860,
+    1861, 1861, 1862, 1862, 1863, 1863, 1864, 1864, 1865, 1865, 1866, 1866, 1867, 1867, 1868, 1868,
+    1869, 1869, 1870, 1870, 1871, 1871, 1872, 1872, 1873, 1873, 1874, 1874, 1875, 1875, 1876, 1876,
+    1877, 1877, 1878, 1878, 1879, 1879, 1881, 1881, 1898, 1898, 1899, 1899, 1905, 1905, 1910, 1910,
+    1911, 1911, 1912, 1912, 1913, 1913, 1914, 1914, 2086, 2090, 2092, 2107, 2136, 2138, 0, 0,
+];
 
 // Encodes `src` using RFC 7541 Appendix B HPACK Huffman coding (with 1-bit EOS padding).
 fn hpack_huffman_encode(src: const u8[:], out: u8[>..]&) {
-    huff_init();
-    var acc: u64 = 0;
+    var acc:  u64 = 0;
     var bits: i64 = 0;
     for b in src {
         let s = b as i64;
         let l = HPACK_HUFF_LEN[s] as i64;
-        acc = (acc << (l as! u64)) | huff_code[s];
+        acc = (acc << (l as! u64)) | HPACK_HUFF_CODE[s];
         bits += l;
         while bits >= 8 {
             bits -= 8;
@@ -526,11 +525,10 @@ fn hpack_huffman_encode(src: const u8[:], out: u8[>..]&) {
 // Decodes RFC 7541 Appendix B HPACK Huffman bytes into `out` (8-bit fast LUT + canonical fallback).
 // Enforces RFC 7541 §5.2 strict EOS padding (<= 7 trailing bits, all 1s).
 fn hpack_huffman_decode(src: const u8[:], out: u8[>..]&) -> bool {
-    huff_init();
     out.clear();
-    var acc: u64 = 0;
+    var acc:  u64 = 0;
     var bits: i64 = 0;
-    var i: i64 = 0;
+    var i:    i64 = 0;
     loop {
         while bits < 32 && i < src.len {
             acc = (acc << 8) | src[i];
@@ -541,7 +539,7 @@ fn hpack_huffman_decode(src: const u8[:], out: u8[>..]&) -> bool {
         // Fast 8-bit direct LUT path (covers 95%+ of ASCII HTTP header bytes in 1 lookup!).
         if bits >= 8 {
             let top8 = ((acc >> ((bits - 8) as! u64)) & 255) as! i64;
-            let ent = huff_fast8[top8];
+            let ent = HPACK_HUFF_FAST8[top8];
             if ent != 0 {
                 let l = (ent >> 8) as i64;
                 out.push((ent & 255) as! u8);
@@ -549,17 +547,17 @@ fn hpack_huffman_decode(src: const u8[:], out: u8[>..]&) -> bool {
                 continue;
             }
         }
-        // Canonical length search (5..30 bits).
+        // Canonical length search (5..30 bits; FAST8 already covers 5..8 when bits >= 8 and len 9 has 0 codes).
         var matched = false;
         let max_l = if bits < 30 { bits } else { 30 };
-        var l: i64 = 5;
+        var l: i64 = if bits >= 8 { 10 } else { 5 };
         while l <= max_l {
-            let cnt = huff_count[l] as u32;
+            let cnt = HPACK_HUFF_COUNT[l] as u32;
             if cnt > 0 {
                 let cand = ((acc >> ((bits - l) as! u64)) & (((1 as u64) << (l as! u64)) - 1)) as! u32;
-                let fc = huff_first_code[l];
+                let fc = HPACK_HUFF_FIRST_CODE[l];
                 if cand >= fc && (cand - fc) < cnt {
-                    let sym = huff_syms[(huff_first_idx[l] as i64) + (cand - fc)];
+                    let sym = HPACK_HUFF_SYMS[(HPACK_HUFF_FIRST_IDX[l] as i64) + (cand - fc)];
                     out.push(sym);
                     bits -= l;
                     matched = true;
@@ -603,97 +601,177 @@ fn hpack_decode_str(buf: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
     return true;
 }
 
+// Complete RFC 7541 Appendix A Static Table (all 61 entries).
 pure fn hpack_static_entry(idx: i64) -> const u8[:], const u8[:] {
     return match idx {
-        1  => ":authority",       // empty val handled below
-        2  => ":method",
-        3  => ":method",
-        4  => ":path",
-        5  => ":path",
-        6  => ":scheme",
-        7  => ":scheme",
-        8  => ":status",
-        9  => ":status",
+        1 => ":authority",
+        2 => ":method",
+        3 => ":method",
+        4 => ":path",
+        5 => ":path",
+        6 => ":scheme",
+        7 => ":scheme",
+        8 => ":status",
+        9 => ":status",
         10 => ":status",
         11 => ":status",
         12 => ":status",
         13 => ":status",
         14 => ":status",
+        15 => "accept-charset",
+        16 => "accept-encoding",
+        17 => "accept-language",
+        18 => "accept-ranges",
+        19 => "accept",
+        20 => "access-control-allow-origin",
+        21 => "age",
+        22 => "allow",
         23 => "authorization",
         24 => "cache-control",
+        25 => "content-disposition",
+        26 => "content-encoding",
+        27 => "content-language",
         28 => "content-length",
+        29 => "content-location",
+        30 => "content-range",
         31 => "content-type",
+        32 => "cookie",
+        33 => "date",
+        34 => "etag",
+        35 => "expect",
+        36 => "expires",
+        37 => "from",
         38 => "host",
+        39 => "if-match",
+        40 => "if-modified-since",
+        41 => "if-none-match",
+        42 => "if-range",
+        43 => "if-unmodified-since",
+        44 => "last-modified",
+        45 => "link",
+        46 => "location",
+        47 => "max-forwards",
+        48 => "proxy-authenticate",
+        49 => "proxy-authorization",
+        50 => "range",
+        51 => "referer",
+        52 => "refresh",
+        53 => "retry-after",
+        54 => "server",
+        55 => "set-cookie",
+        56 => "strict-transport-security",
+        57 => "transfer-encoding",
         58 => "user-agent",
-        _  => "",
+        59 => "vary",
+        60 => "via",
+        61 => "www-authenticate",
+        _ => "",
     }, match idx {
-        2  => "GET",
-        3  => "POST",
-        4  => "/",
-        5  => "/index.html",
-        6  => "http",
-        7  => "https",
-        8  => "200",
-        9  => "204",
+        2 => "GET",
+        3 => "POST",
+        4 => "/",
+        5 => "/index.html",
+        6 => "http",
+        7 => "https",
+        8 => "200",
+        9 => "204",
         10 => "206",
         11 => "304",
         12 => "400",
         13 => "404",
         14 => "500",
-        _  => "",
+        16 => "gzip, deflate",
+        _ => "",
     };
 }
 
-root struct HpackTable {
-    max_size: i64 = 4096,
-    cur_size: i64 = 0,
-    buf:      u8[>..] = [],
-    n_off:    i64[>..] = [],
-    n_len:    i64[>..] = [],
-    v_off:    i64[>..] = [],
-    v_len:    i64[>..] = [],
+const HPACK_MAX_CAP:     i64 = 4096;
+const HPACK_MAX_ENTRIES: i64 = 128; // RFC 7541 §4.1: each entry >= 32 B -> max 4096/32 = 128 entries.
+
+// Value-type SoA HPACK dynamic table (0 heap allocs; storable directly in `bitmap_pool<HpackTable>`).
+struct HpackTable {
+    max_size: i64      = 4096,
+    cur_size: i64      = 0,
+    count:    i64      = 0,
+    buf_len:  i64      = 0,
+    n_off:    u16[128] = [0; 128],
+    n_len:    u16[128] = [0; 128],
+    v_off:    u16[128] = [0; 128],
+    v_len:    u16[128] = [0; 128],
+    buf:      u8[4096] = [0; 4096],
+}
+
+fn hpack_compact(t: HpackTable&) {
+    var pos: i64 = 0;
+    for i in 0..t.count {
+        let no: i64 = t.n_off[i];
+        let nl: i64 = t.n_len[i];
+        if pos != no {
+            for k in 0..nl { t.buf[pos + k] = t.buf[no + k]; }
+            t.n_off[i] = pos as! u16;
+        }
+        pos += nl;
+        let vo: i64 = t.v_off[i];
+        let vl: i64 = t.v_len[i];
+        if pos != vo {
+            for k in 0..vl { t.buf[pos + k] = t.buf[vo + k]; }
+            t.v_off[i] = pos as! u16;
+        }
+        pos += vl;
+    }
+    t.buf_len = pos;
+}
+
+fn hpack_evict_to(t: HpackTable&, target: i64) {
+    var drop: i64 = 0;
+    while (t.cur_size > target || (t.count - drop) > HPACK_MAX_ENTRIES) && drop < t.count {
+        let nl: i64 = t.n_len[drop];
+        let vl: i64 = t.v_len[drop];
+        t.cur_size -= nl + vl + 32;
+        drop += 1;
+    }
+    if drop == 0 { return; }
+    let keep = t.count - drop;
+    for i in 0..keep {
+        t.n_off[i] = t.n_off[i + drop];
+        t.n_len[i] = t.n_len[i + drop];
+        t.v_off[i] = t.v_off[i + drop];
+        t.v_len[i] = t.v_len[i + drop];
+    }
+    t.count = keep;
+    if keep == 0 {
+        t.buf_len = 0;
+        t.cur_size = 0;
+    }
 }
 
 fn hpack_dyn_add(t: HpackTable&, name: const u8[:], val: const u8[:]) {
+    let lim = min(t.max_size, HPACK_MAX_CAP);
     let esz = name.len + val.len + 32;
-    if esz > t.max_size {
-        t.cur_size = 0; t.buf.clear();
-        t.n_off.clear(); t.n_len.clear(); t.v_off.clear(); t.v_len.clear();
+    if esz > lim {
+        t.cur_size = 0; t.count = 0; t.buf_len = 0;
         return;
     }
-    let no = t.buf.len; t.buf.append(name);
-    let vo = t.buf.len; t.buf.append(val);
-    t.n_off.push(no); t.n_len.push(name.len);
-    t.v_off.push(vo); t.v_len.push(val.len);
+    hpack_evict_to(t, lim - esz);
+    if t.count >= HPACK_MAX_ENTRIES {
+        hpack_evict_to(t, t.cur_size - 1);
+    }
+    if t.buf_len + name.len + val.len > HPACK_MAX_CAP {
+        hpack_compact(t);
+    }
+    let no = t.buf_len;
+    for k in 0..name.len { t.buf[no + k] = name[k]; }
+    t.buf_len = no + name.len;
+    let vo = t.buf_len;
+    for k in 0..val.len { t.buf[vo + k] = val[k]; }
+    t.buf_len = vo + val.len;
+    let slot = t.count;
+    t.n_off[slot] = no as! u16;
+    t.n_len[slot] = name.len as! u16;
+    t.v_off[slot] = vo as! u16;
+    t.v_len[slot] = val.len as! u16;
+    t.count = slot + 1;
     t.cur_size += esz;
-    // Evict oldest entries from front if over max_size.
-    var drop: i64 = 0;
-    while t.cur_size > t.max_size && drop < t.n_off.len {
-        t.cur_size -= (t.n_len[drop] + t.v_len[drop] + 32);
-        drop += 1;
-    }
-    if drop > 0 {
-        let keep = t.n_off.len - drop;
-        for i in 0..keep {
-            t.n_off[i] = t.n_off[i + drop]; t.n_len[i] = t.n_len[i + drop];
-            t.v_off[i] = t.v_off[i + drop]; t.v_len[i] = t.v_len[i + drop];
-        }
-        t.n_off.resize(keep); t.n_len.resize(keep);
-        t.v_off.resize(keep); t.v_len.resize(keep);
-        if keep == 0 {
-            t.buf.clear();
-        } else if t.buf.len > t.max_size * 4 {
-            // Compact arena so long-lived HTTP/2 connections never leak memory in `buf`.
-            var nbuf: u8[>..] = [];
-            for i in 0..keep {
-                let nno = nbuf.len; nbuf.append(t.buf[t.n_off[i]..t.n_off[i] + t.n_len[i]]);
-                let nvo = nbuf.len; nbuf.append(t.buf[t.v_off[i]..t.v_off[i] + t.v_len[i]]);
-                t.n_off[i] = nno; t.v_off[i] = nvo;
-            }
-            t.buf.clear();
-            t.buf.append(nbuf);
-        }
-    }
 }
 
 fn hpack_lookup(t: const HpackTable&, idx: i64, name_out: u8[>..]&, val_out: u8[>..]&) -> bool {
@@ -708,12 +786,52 @@ fn hpack_lookup(t: const HpackTable&, idx: i64, name_out: u8[>..]&, val_out: u8[
         return true;
     }
     let dyn_i = idx - 62;
-    if dyn_i >= t.n_off.len { return false; }
+    if dyn_i >= t.count { return false; }
     // Dynamic table is indexed newest-first (RFC 7541 §2.3.3).
-    let slot = t.n_off.len - 1 - dyn_i;
-    name_out.append(t.buf[t.n_off[slot]..t.n_off[slot] + t.n_len[slot]]);
-    val_out.append(t.buf[t.v_off[slot]..t.v_off[slot] + t.v_len[slot]]);
+    let slot = t.count - 1 - dyn_i;
+    let no: i64 = t.n_off[slot];
+    let nl: i64 = t.n_len[slot];
+    let vo: i64 = t.v_off[slot];
+    let vl: i64 = t.v_len[slot];
+    name_out.append(t.buf[no..no + nl]);
+    val_out.append(t.buf[vo..vo + vl]);
     return true;
+}
+
+fn hpack_lookup_name(t: const HpackTable&, idx: i64, name_out: u8[>..]&) -> bool {
+    name_out.clear();
+    if idx <= 0 { return false; }
+    if idx <= 61 {
+        let n, _ = hpack_static_entry(idx);
+        if n.len == 0 { return false; }
+        name_out.append(n);
+        return true;
+    }
+    let dyn_i = idx - 62;
+    if dyn_i >= t.count { return false; }
+    let slot = t.count - 1 - dyn_i;
+    let no: i64 = t.n_off[slot];
+    let nl: i64 = t.n_len[slot];
+    name_out.append(t.buf[no..no + nl]);
+    return true;
+}
+
+// Formats a non-negative integer into a stack `u8[24]` and emits an HPACK string (0 heap allocs).
+fn hpack_encode_dec_str(out: u8[>..]&, v: i64) {
+    var digits: u8[24] = [0; 24];
+    var p:      i64    = 24;
+    var x = v;
+    if x <= 0 {
+        p = 23;
+        digits[23] = '0';
+    } else {
+        while x > 0 {
+            p -= 1;
+            digits[p] = ('0' + ((x % 10) as! u8));
+            x /= 10;
+        }
+    }
+    hpack_encode_str(out, digits[p..24]);
 }
 
 // Encodes a minimal HTTP/2 response header block (`:status`, `content-type`, `content-length`).
@@ -724,18 +842,14 @@ fn hpack_encode_response(out: u8[>..]&, status: i64, content_type: const u8[:], 
     else if status == 500 { out.push(0x8e); }   // indexed :status 500 (idx 14)
     else {
         hpack_encode_int(out, 8, 4, 0);         // literal without indexing, name idx 8 (:status)
-        var sbuf: u8[>..] = [];
-        format(sbuf, status);
-        hpack_encode_str(out, sbuf);
+        hpack_encode_dec_str(out, status);
     }
     // content-type (static idx 31)
     hpack_encode_int(out, 31, 4, 0);
     hpack_encode_str(out, content_type);
     // content-length (static idx 28)
     hpack_encode_int(out, 28, 4, 0);
-    var lbuf: u8[>..] = [];
-    format(lbuf, content_len);
-    hpack_encode_str(out, lbuf);
+    hpack_encode_dec_str(out, content_len);
 }
 
 // Encodes a minimal HTTP/2 request header block (`:method`, `:path`, `:scheme http`).
@@ -758,9 +872,9 @@ fn hpack_encode_request(out: u8[>..]&, method: const u8[:], path: const u8[:]) {
 fn hpack_decode_block(t: HpackTable&, blk: const u8[:],
                       out_buf: u8[>..]&, n_off: i64[>..]&, n_len: i64[>..]&,
                       v_off: i64[>..]&, v_len: i64[>..]&) -> bool {
-    var pos: i64 = 0;
+    var pos:  i64     = 0;
     var name: u8[>..] = [];
-    var val: u8[>..] = [];
+    var val:  u8[>..] = [];
     while pos < blk.len {
         let b = blk[pos];
         if (b & 128) != 0 {
@@ -772,26 +886,25 @@ fn hpack_decode_block(t: HpackTable&, blk: const u8[:],
             let idx, ok = hpack_decode_int(blk, pos, 6);
             if !ok { return false; }
             if idx > 0 {
-                var dummy: u8[>..] = [];
-                if !hpack_lookup(t, idx, name, dummy) { return false; }
+                if !hpack_lookup_name(t, idx, name) { return false; }
             } else {
                 if !hpack_decode_str(blk, pos, name) { return false; }
             }
             if !hpack_decode_str(blk, pos, val) { return false; }
             hpack_dyn_add(t, name, val);
         } else if (b & 32) != 0 {
-            // Dynamic Table Size Update (§6.3)
+            // Dynamic Table Size Update (§6.3): update limit (<= 4096) and immediately evict excess.
             let ns, ok = hpack_decode_int(blk, pos, 5);
-            if !ok { return false; }
+            if !ok || ns > HPACK_MAX_CAP { return false; }
             t.max_size = ns;
+            hpack_evict_to(t, ns);
             continue;
         } else {
             // Literal without / never indexing (§6.2.2 / §6.2.3)
             let idx, ok = hpack_decode_int(blk, pos, 4);
             if !ok { return false; }
             if idx > 0 {
-                var dummy: u8[>..] = [];
-                if !hpack_lookup(t, idx, name, dummy) { return false; }
+                if !hpack_lookup_name(t, idx, name) { return false; }
             } else {
                 if !hpack_decode_str(blk, pos, name) { return false; }
             }
@@ -807,23 +920,31 @@ fn hpack_decode_block(t: HpackTable&, blk: const u8[:],
 
 // ---- HTTP/2 Connection & Stream Flow-Control State Machine (`docs/design/http2_conn.tla`) ----
 
-const H2S_IDLE:        i64 = 0;
-const H2S_OPEN:        i64 = 1;
-const H2S_HALF_CLOSED: i64 = 2;
-const H2S_CLOSED:      i64 = 3;
+const H2S_IDLE:        u8 = 0;
+const H2S_OPEN:        u8 = 1;
+const H2S_HALF_CLOSED: u8 = 2;
+const H2S_CLOSED:      u8 = 3;
 
 root struct H2Conn {
-    conn_win:  i64 = 65535,
-    last_id:   u32 = 0,
-    goaway:    bool = false,
-    s_id:      u32[>..] = [],
-    s_state:   i64[>..] = [],
-    s_win:     i64[>..] = [],
+    conn_win:     i64      = 65535,
+    closed_count: i64      = 0,
+    last_id:      u32      = 0,
+    goaway:       bool     = false,
+    s_id:         u32[>..] = [],
+    s_state:      u8[>..]  = [],
+    s_win:        i32[>..] = [],
 }
 
+// O(log N) binary search (`s_id` is strictly increasing by `h2_open_stream`).
 fn h2_find_stream(c: const H2Conn&, sid: u32) -> i64 {
-    for i in 0..c.s_id.len {
-        if c.s_id[i] == sid { return i; }
+    var lo: i64 = 0;
+    var hi: i64 = c.s_id.len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let cur = c.s_id[mid];
+        if cur < sid { lo = mid + 1; }
+        else if cur > sid { hi = mid; }
+        else { return mid; }
     }
     return -1;
 }
@@ -834,7 +955,7 @@ fn h2_open_stream(c: H2Conn&, sid: u32, end_stream: bool) -> bool {
     c.last_id = sid;
     c.s_id.push(sid);
     c.s_state.push(if end_stream { H2S_HALF_CLOSED } else { H2S_OPEN });
-    c.s_win.push(H2_INIT_WIN);
+    c.s_win.push(H2_INIT_WIN as! i32);
     return true;
 }
 
@@ -844,29 +965,54 @@ fn h2_consume_send_window(c: H2Conn&, sid: u32, bytes: i64) -> bool {
     if idx < 0 { return false; }
     let st = c.s_state[idx];
     if st != H2S_OPEN && st != H2S_HALF_CLOSED { return false; }
-    if c.s_win[idx] < bytes { return false; }
+    let cur_win: i64 = c.s_win[idx];
+    if cur_win < bytes { return false; }
     c.conn_win -= bytes;
-    c.s_win[idx] -= bytes;
+    c.s_win[idx] = (cur_win - bytes) as! i32;
     return true;
 }
 
 fn h2_apply_window_update(c: H2Conn&, sid: u32, inc: i64) -> bool {
     if inc <= 0 { return false; }
     if sid == 0 {
-        if c.conn_win + inc > H2_MAX_WIN { return false; }
+        if inc > H2_MAX_WIN - c.conn_win { return false; }
         c.conn_win += inc;
         return true;
     }
     let idx = h2_find_stream(c, sid);
-    if idx < 0 { return false; }
-    if c.s_win[idx] + inc > H2_MAX_WIN { return false; }
-    c.s_win[idx] += inc;
+    if idx < 0 || c.s_state[idx] == H2S_CLOSED { return false; }
+    let cur: i64 = c.s_win[idx];
+    if inc > H2_MAX_WIN - cur { return false; }
+    c.s_win[idx] = (cur + inc) as! i32;
     return true;
 }
 
 fn h2_close_stream(c: H2Conn&, sid: u32) {
     let idx = h2_find_stream(c, sid);
-    if idx >= 0 { c.s_state[idx] = H2S_CLOSED; }
+    if idx >= 0 && c.s_state[idx] != H2S_CLOSED {
+        c.s_state[idx] = H2S_CLOSED;
+        c.closed_count += 1;
+    }
+    // Compact closed entries in amortized O(1) once enough closed slots accumulate.
+    if c.closed_count >= 128 {
+        var keep: i64 = 0;
+        for i in 0..c.s_id.len {
+            if c.s_state[i] != H2S_CLOSED {
+                if keep != i {
+                    c.s_id[keep] = c.s_id[i];
+                    c.s_state[keep] = c.s_state[i];
+                    c.s_win[keep] = c.s_win[i];
+                }
+                keep += 1;
+            }
+        }
+        if keep < c.s_id.len {
+            c.s_id.resize(keep, 0);
+            c.s_state.resize(keep, H2S_IDLE);
+            c.s_win.resize(keep, 0);
+        }
+        c.closed_count = 0;
+    }
 }
 
 fn h2_send_goaway(c: H2Conn&) {
@@ -879,7 +1025,7 @@ fn h2_send_goaway(c: H2Conn&) {
 // ============================================================================
 
 struct ResponsePort { sealed id: i64 }
-struct StreamPort   { sealed id: i64 }
+struct StreamPort { sealed id: i64 }
 
 // Creates a linear HTTP response obligation: every handler path MUST consume it
 // via exactly one terminal call (`send_response`, `start_sse_response`, or `abort_response`).
@@ -908,6 +1054,7 @@ trusted fn begin_response(port: linear ResponsePort, out: u8[>..]&,
                           status: i64, content_type: const u8[:],
                           keep_alive: bool = true) -> linear BodyPort {
     let _ = port.id;
+    assert(find_byte(content_type, '\r') < 0 && find_byte(content_type, '\n') < 0);
     format(out, "HTTP/1.1 ", status, " ", status_reason(status),
            "\r\nContent-Type: ", content_type,
            "\r\nContent-Length: ");
@@ -919,6 +1066,7 @@ trusted fn begin_response(port: linear ResponsePort, out: u8[>..]&,
 
 trusted fn end_response(port: linear BodyPort, out: u8[>..]&) {
     var v = out.len - port.body_start;
+    assert(v >= 0 && v < 10000000000);
     var p = port.cl_pos + 9;
     if v == 0 {
         out[p] = '0';
@@ -947,7 +1095,7 @@ trusted fn abort_response(port: linear ResponsePort) {
 
 // Sealed compile-time proof witnesses (unforgeable outside this module / trusted fns).
 struct ValidUtf8Witness { sealed ok: u8 }
-struct SafeHtmlWitness  { sealed ok: u8 }
+struct SafeHtmlWitness { sealed ok: u8 }
 
 trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
     if !valid_utf8(s) { return ValidUtf8Witness { ok: 0 }, false; }
@@ -955,8 +1103,6 @@ trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
 }
 
 trusted fn prove_safe_html(s: const u8[:]) -> SafeHtmlWitness, bool {
-    for i in 0..s.len {
-        if s[i] == '<' || s[i] == '>' { return SafeHtmlWitness { ok: 0 }, false; }
-    }
+    if swar::html_escape_scan(s) != s.len { return SafeHtmlWitness { ok: 0 }, false; }
     return SafeHtmlWitness { ok: 1 }, true;
 }

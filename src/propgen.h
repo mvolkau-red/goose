@@ -97,8 +97,7 @@ struct PropHarness {
 
     static string Edges(IntStorage s) {
         auto bits = IntBits(s);
-        auto ty = IntStorageName(s);
-        string max, min;
+        string max;
         if (IsUnsigned(s)) {
             max = bits == 64 ? "18446744073709551615" : to_string((1ull << bits) - 1);
             return cat("[0, 1, 2, 3, ", max, ", ", max, " - 1, ", to_string(1ull << (bits - 1)), ", ",
@@ -106,7 +105,6 @@ struct PropHarness {
         }
         max = to_string((1ull << (bits - 1)) - 1);
         return cat("[0, 1, -1, 2, ", max, ", -", max, " - 1, ", max, " - 1, -", max, "]");
-        (void)ty;
     }
 
     PropHarness(Ast &tmp, const string &filename, const PropOptions &o) {
@@ -150,20 +148,21 @@ struct PropHarness {
                    "        if __failed { return false; }\n",
                    "    }\n    __accepted += accepted;\n    return true;\n}\n");
         }
-        text = Prelude(gens, o);
+        text = Prelude(gens);
         text += cases;
         text += "fn main() {\n    var bad = 0;\n";
+        auto reps = o.replay ? 1 : (o.repeat > 0 ? o.repeat : 1);
         for (auto &f : tested) {
             auto id = cat(stem, ".goose::prop_", f);
             Append(text, "    __accepted = 0; __failed = false; __cases = 0;\n",
-                   "    for __k in ", o.replay ? 1 : o.repeat, " {\n",
+                   "    for __k in ", reps, " {\n",
                    "        let s: u64 = ", o.seed, " + __k as! u64;\n",
                    "        __cases += ", o.cases, ";\n",
                    "        if !prop_", f, "(s) {\n",
                    "            print(\"FAIL ", id, " seed=\", s, \": \", __message, \" with (\", __case, \")\\n  replay: --replay \", s, \" --filter ", f, "\");\n",
                    "            bad += 1;\n            break;\n        }\n    }\n",
                    "    if !__failed { print(\"ok   ", id, ": \", __cases, \" cases, \", __accepted, \" met requires, seeds ", o.seed,
-                   " to ", o.seed + (o.replay ? 1 : o.repeat) - 1, "\"); }\n");
+                   " to ", o.seed + reps - 1, "\"); }\n");
         }
         for (auto &s : skipped) Append(text, "    print(\"skip ", stem, ".goose: ", s, "\");\n");
         Append(text, "    if bad != 0 { exit(1); }\n}\n");
@@ -178,7 +177,7 @@ struct PropHarness {
         return r;
     }
 
-    static string Prelude(const set<string> &gens, const PropOptions &) {
+    static string Prelude(const set<string> &gens) {
         string t = R"(
 // ---- the contract property harness (src/propgen.h)
 var __s: u64 = 1;

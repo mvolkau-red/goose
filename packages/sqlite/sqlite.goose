@@ -2,7 +2,6 @@
 // and a dedicated group-commit writer `thread_fn` actor over `mput`/`mget`
 // (verified by `docs/design/sqlite_wal_actor.tla`).
 import std;
-import os;
 
 namespace sqlite;
 
@@ -54,21 +53,27 @@ fn errmsg(db: i64, out: u8[>..]&) { sql_native::errmsg(db, out); }
 const WRITER_MAX_BATCH: i64 = 64;
 
 struct WriteOp {
-    reply_to: i64,      // sender worker id (-1 for main)
-    tag:      i64,      // caller correlation id
-    stop:     bool,     // true = shut down writer cleanly
-    sql:      u8[],     // SQL DML statement (prepared & cached inside writer)
-    nparams:  i64,      // 0..3 bound parameters
-    p1_is_str: bool, p1_i: i64, p1_s: u8[],
-    p2_is_str: bool, p2_i: i64, p2_s: u8[],
-    p3_is_str: bool, p3_i: i64, p3_s: u8[],
+    reply_to:  i64 = -1,   // sender worker id (-1 for main)
+    tag:       i64 = 0,    // caller correlation id
+    nparams:   i64 = 0,    // 0..3 bound parameters
+    p1_i:      i64 = 0,
+    p2_i:      i64 = 0,
+    p3_i:      i64 = 0,
+    sql:       u8[] = "",  // SQL DML statement (prepared & cached inside writer)
+    p1_s:      u8[] = "",
+    p2_s:      u8[] = "",
+    p3_s:      u8[] = "",
+    stop:      bool = false, // true = shut down writer cleanly
+    p1_is_str: bool = false,
+    p2_is_str: bool = false,
+    p3_is_str: bool = false,
 }
 
 struct WriteAck {
     tag:        i64,
-    ok:         bool,
     rowid:      i64,
     batch_size: i64,
+    ok:         bool,
 }
 
 fn run_one_write(db: i64, op: const WriteOp&) -> bool, i64 {
@@ -110,7 +115,11 @@ thread_fn writer_actor() {
         batch_ok.clear();
         batch_rowid.clear();
 
-        let _ = exec(db, "BEGIN IMMEDIATE");
+        let began = exec(db, "BEGIN IMMEDIATE");
+        if !began {
+            let _ = mput(first.reply_to, WriteAck { tag: first.tag, rowid: 0, batch_size: 1, ok: false });
+            continue;
+        }
         let ok0, rid0 = run_one_write(db, first);
         batch_reply.push(first.reply_to);
         batch_tag.push(first.tag);
@@ -135,9 +144,9 @@ thread_fn writer_actor() {
         for i in 0..bsz {
             let _ = mput(batch_reply[i], WriteAck {
                 tag: batch_tag[i],
-                ok: committed && batch_ok[i],
                 rowid: batch_rowid[i],
                 batch_size: bsz,
+                ok: committed && batch_ok[i],
             });
         }
         if want_stop { break; }
@@ -152,11 +161,6 @@ fn start_writer(path: const u8[:]) -> i64 {
 }
 
 fn stop_writer(wid: i64) {
-    let _ = mput(wid, WriteOp {
-        reply_to: -1, tag: 0, stop: true, sql: "", nparams: 0,
-        p1_is_str: false, p1_i: 0, p1_s: "",
-        p2_is_str: false, p2_i: 0, p2_s: "",
-        p3_is_str: false, p3_i: 0, p3_s: "",
-    });
+    let _ = mput(wid, WriteOp { stop: true, .. });
     thread_wait(wid);
 }

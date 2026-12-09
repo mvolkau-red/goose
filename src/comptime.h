@@ -47,6 +47,7 @@ struct ComptimeRun {
     vector<string> refused;
     string decls;                // comptime.decls's table, made when first asked for.
     ComptimeDecl tables;         // And the same as flat structs (comptime.decl_fns, ...).
+    const ComptimeDecl *shared_tables = nullptr; // Precomputed snapshot (avoids deep copy in #check #run).
     bool usedecls = false;
     bool expired = false;
     bool failedat = false;       // comptime.fail: the error is at a place of the generator's input.
@@ -561,6 +562,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         reads = run.reads;
         for (auto &path : run.reads) Append(saved, ComptimeFileHash(path), " ", path, "\n");
         if (run.usedecls) Append(saved, "@decls ", ComptimeHashHex(run.decls), "\n");
+        if (pureprog) Append(saved, "@pure\n");
         if (rq.value) Append(saved, "@value ", rq.type, "\n");
         Append(saved, "@size ", text.size(), "\n---\n", text);
         WriteFileAtomic(entry, saved);   // A cache that cannot be written is only slower.
@@ -652,6 +654,26 @@ inline bool SerializeConstArg(Node *n, string &out) {
     return false;
 }
 
+inline string DumpPureDeclsForJit(const Ast &ast) {
+    string vtext = "extern fn __gs_cc_fail(msg: const u8[:], file: const u8[:], line: i64) = \"gs_ct_fail\";\n";
+    for (auto d : ast.topdecls) {
+        if (auto fd = Is<FnDecl>(d)) {
+            if (!fd->sf->ispure || !fd->sf->dylib.empty() || fd->sf->qname == "main") continue;
+            auto saved = std::move(fd->sf->notes);
+            d->Dump(vtext, 0);
+            fd->sf->notes = std::move(saved);
+            vtext += "\n";
+        } else if (Is<StructDecl>(d) || Is<EnumDecl>(d) || Is<AliasDecl>(d)) {
+            d->Dump(vtext, 0);
+            vtext += "\n";
+        } else if (auto vd = Is<VarDecl>(d); vd && vd->isconst) {
+            d->Dump(vtext, 0);
+            vtext += ";\n";
+        }
+    }
+    return vtext;
+}
+
 // Runs all `@const_check pure fn` call sites (and `<ns>::check_segments` for
 // `<ns>::from_interpolation`) in one batched, content-cached TinyCC JIT pass.
 inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
@@ -741,28 +763,14 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
         }
         RunChildren(n, walk);
     };
+    for (auto g : ast.globals) walk(g);
     for (auto sp : ast.fnspecs) {
         if (!sp->body || !sp->sf || HasNote(sp->sf->notes, "const_check")) continue;
         walk(sp->body);
     }
     if (sites.empty()) return;
 
-    string vtext = "extern fn __gs_cc_fail(msg: const u8[:], file: const u8[:], line: i64) = \"gs_ct_fail\";\n";
-    for (auto d : ast.topdecls) {
-        if (auto fd = Is<FnDecl>(d)) {
-            if (fd->sf->isextern || !fd->sf->ispure || fd->sf->qname == "main") continue;
-            auto saved = std::move(fd->sf->notes);
-            d->Dump(vtext, 0);
-            fd->sf->notes = std::move(saved);
-            vtext += "\n";
-        } else if (Is<StructDecl>(d) || Is<EnumDecl>(d) || Is<AliasDecl>(d)) {
-            d->Dump(vtext, 0);
-            vtext += "\n";
-        } else if (auto vd = Is<VarDecl>(d); vd && vd->isconst) {
-            d->Dump(vtext, 0);
-            vtext += ";\n";
-        }
-    }
+    string vtext = DumpPureDeclsForJit(ast);
     vtext += "fn main() {\n";
     for (size_t i = 0; i < sites.size(); i++) {
         auto &s = sites[i];
@@ -914,22 +922,7 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
     }
     if (expects.empty() || !ast.errors.empty()) return 0;
 
-    string vtext = "extern fn __gs_cc_fail(msg: const u8[:], file: const u8[:], line: i64) = \"gs_ct_fail\";\n";
-    for (auto d : ast.topdecls) {
-        if (auto fd = Is<FnDecl>(d)) {
-            if (fd->sf->isextern || !fd->sf->ispure || fd->sf->qname == "main") continue;
-            auto saved = std::move(fd->sf->notes);
-            d->Dump(vtext, 0);
-            fd->sf->notes = std::move(saved);
-            vtext += "\n";
-        } else if (Is<StructDecl>(d) || Is<EnumDecl>(d) || Is<AliasDecl>(d)) {
-            d->Dump(vtext, 0);
-            vtext += "\n";
-        } else if (auto vd = Is<VarDecl>(d); vd && vd->isconst) {
-            d->Dump(vtext, 0);
-            vtext += ";\n";
-        }
-    }
+    string vtext = DumpPureDeclsForJit(ast);
     vtext += "fn main() {\n";
     for (auto sf : expects) {
         string fesc;
@@ -1011,9 +1004,11 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
         ast.Report(d);
     } else if (run.expired || code != 0) {
         Diagnostic d;
-        d.message = d.text = run.failure.empty()
-            ? cat("error: expect aborted with exit code ", code)
-            : cat("error: expect failed: ", run.failure);
+        d.message = d.text = run.expired
+            ? string("error: expect exceeded comptime limit")
+            : run.failure.empty()
+                ? cat("error: expect aborted with exit code ", code)
+                : cat("error: expect failed: ", run.failure);
         ast.Report(d);
     } else {
         WriteFileAtomic(entry, "ok\n");
@@ -1089,22 +1084,26 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             Append(declared, "let ", fname, " = embed_file(\"", lit, "\");\n");
         }
         auto vtext = cat(rq.imports, "\n", declared, "fn main() {\n    ", rq.call, ";\n}\n");
-        auto ch = ComptimeHash(files_hash,
-                               cat("check1\n", CompilerVersion(), RuntimeVersion(),
-                                   env.steps, "\n", vtext));
-        char ckey[17];
-        snprintf(ckey, sizeof ckey, "%016llx", (unsigned long long)ch);
-        auto centry = cat(GooseHome(), "/checkcache/", ckey, ".out");
-        string check_out;
-        bool have_cached = env.cacheonly && LoadFile(centry, check_out);
-        if (env.cacheonly && !have_cached) continue;
-        if (!have_cached) {
         Ast sub;
         sub.cttick = true;
         sub.ctsteps = env.steps;
         sub.sink = ast.sink;
         ParseProgram(sub, vpath, env.stdlibdirs, DirOf(env.exe),
                      [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
+        uint64_t ch = ComptimeHash(files_hash,
+                                   cat("check2\n", CompilerVersion(), RuntimeVersion(),
+                                       env.steps, "\n", vtext));
+        for (auto &[sp, textp] : sub.sources) {
+            ch = ComptimeHash(ch, sp);
+            ch = ComptimeHash(ch, *textp);
+        }
+        char ckey[17];
+        snprintf(ckey, sizeof ckey, "%016llx", (unsigned long long)ch);
+        auto centry = cat(GooseHome(), "/checkcache/", ckey, ".out");
+        string check_out;
+        bool have_cached = LoadFile(centry, check_out);
+        if (env.cacheonly && !have_cached) continue;
+        if (!have_cached) {
         if (sub.errors.empty()) ResolveTypeNames(sub);
         if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
         if (!sub.errors.empty()) {
@@ -1125,8 +1124,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         ComptimeRun run;
         run.outer = &ast;
         run.purity = &purity;
-        run.tables = snap_tables;
-        run.decls = snap_tables.text;
+        run.shared_tables = &snap_tables;
         run.usedecls = true;
         run.limit = env.limit;
         run.declared = declaredpaths;
@@ -1150,18 +1148,21 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         };
         hooks.decls = [](int64_t *n) -> const char * {
             auto &r = *ComptimeRun::current;
-            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
+            const auto &tbl = r.shared_tables ? *r.shared_tables : r.tables;
+            if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
             r.usedecls = true;
-            *n = (int64_t)r.decls.size();
-            return r.decls.data();
+            const auto &txt = r.shared_tables ? tbl.text : r.decls;
+            *n = (int64_t)txt.size();
+            return txt.data();
         };
         hooks.table = [](int64_t which, int64_t *n) -> const char * {
             auto &r = *ComptimeRun::current;
-            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
+            if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
             r.usedecls = true;
             if (which < 0 || which >= DT_COUNT) return nullptr;
-            *n = (int64_t)r.tables.tab[which].size();
-            return r.tables.tab[which].data();
+            const auto &tbl = r.shared_tables ? *r.shared_tables : r.tables;
+            *n = (int64_t)tbl.tab[which].size();
+            return tbl.tab[which].data();
         };
         hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
             auto &r = *ComptimeRun::current;
@@ -1182,12 +1183,26 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             return (int)r.expired;
         };
         goose_jit_hooks(&hooks);
+        std::error_code cwd_ec;
+        auto prev_cwd = filesystem::current_path(cwd_ec);
+        bool chdir_ok = !cwd_ec && !dir.empty() && filesystem::is_directory(dir, cwd_ec);
+        if (chdir_ok) filesystem::current_path(dir, cwd_ec);
         int code = 0;
         try { code = RunJit(jit, vpath, {}); } catch (...) {
+            if (chdir_ok) filesystem::current_path(prev_cwd, cwd_ec);
             goose_jit_hooks(nullptr); ComptimeRun::current = nullptr; throw;
         }
+        if (chdir_ok) filesystem::current_path(prev_cwd, cwd_ec);
         goose_jit_hooks(nullptr);
         ComptimeRun::current = nullptr;
+        if (!run.refused.empty()) {
+            Diagnostic d;
+            d.where = LocOf(rq.line);
+            d.message = d.text = cat("error: #check #run reads ", run.refused[0],
+                                     ", which no #import_file declares (--comptime-strict)");
+            ast.Report(d);
+            continue;
+        }
         if (run.failedat) {
             Diagnostic d;
             d.message = run.failmsg;
@@ -1198,9 +1213,11 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         if (run.expired || code != 0) {
             Diagnostic d;
             d.where = LocOf(rq.line);
-            d.message = d.text = run.failure.empty()
-                ? cat("error: #check #run aborted with exit code ", code)
-                : cat("error: #check #run failed: ", run.failure);
+            d.message = d.text = run.expired
+                ? string("error: #check #run exceeded comptime limit")
+                : run.failure.empty()
+                    ? cat("error: #check #run aborted with exit code ", code)
+                    : cat("error: #check #run failed: ", run.failure);
             ast.Report(d);
             continue;
         }
@@ -1449,7 +1466,7 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
         vector<size_t> line_starts = { 0 };
         for (size_t i = 0; i < orig.size(); i++)
             if (orig[i] == '\n') line_starts.push_back(i + 1);
-        line_starts.push_back(orig.size());
+        if (orig.empty() || orig.back() != '\n') line_starts.push_back(orig.size());
 
         struct ByteEdit { size_t start, end; string repl; };
         vector<ByteEdit> edits;
@@ -1495,7 +1512,10 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
                 fprintf(msgs, "goose fix --check: %s would be modified (%zu edit(s))\n",
                         fpath.c_str(), edits.size());
             } else {
-                WriteFileAtomic(fpath, final_text);
+                if (!WriteFileAtomic(fpath, final_text)) {
+                    fprintf(stderr, "error: goose fix: cannot write %s\n", fpath.c_str());
+                    return 1;
+                }
                 fprintf(msgs, "goose fix: %s (%zu edit(s) applied and formatted)\n",
                         fpath.c_str(), edits.size());
             }

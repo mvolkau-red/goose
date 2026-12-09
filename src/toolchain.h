@@ -111,33 +111,7 @@ inline bool PathExists(const string &path) {
     return filesystem::exists(filesystem::path(path), ec);
 }
 
-// Renames `from` to `to`. On Windows a scanner (Defender, the indexer) may
-// RenamePath is defined in utils.h.
-
-// A file whose directory may not exist yet. False when it cannot be written.
-inline bool WriteFileMakingDirs(const string &path, const string &text) {
-    std::error_code ec;
-    filesystem::create_directories(filesystem::path(path).parent_path(), ec);
-    auto f = fopen(path.c_str(), "wb");
-    if (!f) return false;
-    auto whole = fwrite(text.data(), 1, text.size(), f) == text.size();
-    return fclose(f) == 0 && whole;   // A full disk is a failure, not a short file.
-}
-
-// Writes `text` to `path` whole or not at all: through a file of its own
-// beside it, renamed over it, so that a reader in another process, or a
-// crash, finds the old file or the new one, never a part. The temporary's
-// name is random, so that concurrent writers of `path` do not share one.
-// False when it cannot be written.
-inline bool WriteFileAtomic(const string &path, const string &text) {
-    char tag[17];
-    snprintf(tag, sizeof tag, "%016llx", (unsigned long long)std::random_device{}() << 32 | std::random_device{}());
-    auto tmp = cat(path, ".", tag, ".tmp");
-    if (WriteFileMakingDirs(tmp, text) && !RenamePath(tmp, path)) return true;
-    std::error_code ec;
-    filesystem::remove(filesystem::path(tmp), ec);
-    return false;
-}
+// RenamePath, WriteFileMakingDirs, and WriteFileAtomic are defined in utils.h.
 
 // Writes `text` to `path` unless the file holds it already, so that its
 // modification time, which a build tool goes by, moves only with its
@@ -230,13 +204,16 @@ inline bool ImportVcvars(bool refresh) {
     } else {
         // Through a batch file of our own: cmd's own quoting would otherwise
         // have to agree with the runner's.
-        auto bat = cat(cachedir, "/vcvars64-probe.bat");
+        std::random_device rd;
+        auto bat = cat(cachedir, "/vcvars64-probe-", (unsigned)rd(), ".bat");
         if (!WriteFileMakingDirs(bat, cat("@echo off\r\ncall \"", vcvars, "\" >nul 2>&1\r\nset\r\n")))
             return false;
         auto r = RunProcess({ "cmd.exe", "/c", bat });
+        std::error_code rem_ec;
+        filesystem::remove(filesystem::path(bat), rem_ec);
         if (!r.started || r.code != 0) return false;
         env = r.output;
-        WriteFileMakingDirs(cachefile, cat(header, env));
+        WriteFileAtomic(cachefile, cat(header, env));
     }
     InheritedPath();   // Taken before the PATH below replaces it.
     for (size_t i = 0; i < env.size();) {
@@ -301,18 +278,20 @@ inline string CachedCcBanner(const string &cc, const vector<string> &args, bool 
     auto sz = filesystem::file_size(p, ec);
     auto mt = ec ? 0ll : filesystem::last_write_time(p, ec).time_since_epoch().count();
     string cachepath;
-    if (!ec && !refresh) {
+    if (!ec) {
         string key = cat(cc, "|", (unsigned long long)sz, "|", (long long)mt);
         for (auto &a : args) Append(key, "|", a);
         cachepath = cat(GooseHome(), "/build/tc-", Hex8(key), ".txt");
-        string cached;
-        if (LoadFile(cachepath, cached) && !cached.empty()) return cached;
+        if (!refresh) {
+            string cached;
+            if (LoadFile(cachepath, cached) && !cached.empty()) return cached;
+        }
     }
     vector<string> argv = { cc };
     for (auto &a : args) argv.push_back(a);
     auto r = RunProcess(argv);
     if (!r.started) return "";
-    if (!cachepath.empty()) WriteFileMakingDirs(cachepath, r.output);
+    if (!cachepath.empty()) WriteFileAtomic(cachepath, r.output);
     return r.output;
 }
 
@@ -403,15 +382,17 @@ inline string DetectFastLinker(const Toolchain &tc) {
     return "";
 }
 
-inline Toolchain GccStyle(const string &cc, const string &how, const string &kind = "") {
-    auto k = kind.empty() ? DriverKind(cc) : kind;
-    auto tc = DescribeToolchain(k, "cc", cc, CxxBeside(k, cc), how);
+inline Toolchain GccStyle(const string &cc, const string &how, const string &kind = "",
+                          bool refresh = false) {
+    auto k = kind.empty() ? DriverKind(cc, refresh) : kind;
+    auto tc = DescribeToolchain(k, "cc", cc, CxxBeside(k, cc), how, refresh);
     tc.ldflag = DetectFastLinker(tc);
     return tc;
 }
 
-inline Toolchain MsvcStyle(const string &name, const string &cc, const string &how) {
-    return DescribeToolchain(name, "msvc", cc, cc, how);
+inline Toolchain MsvcStyle(const string &name, const string &cc, const string &how,
+                           bool refresh = false) {
+    return DescribeToolchain(name, "msvc", cc, cc, how, refresh);
 }
 
 // The C toolchain to build with: the one `request` asks for (a name: msvc,
@@ -419,8 +400,7 @@ inline Toolchain MsvcStyle(const string &name, const string &cc, const string &h
 // GOOSE_HOME/config, else the first found on this machine (the order in
 // docs/design/packages.md §6.1). False, with `why` saying what was looked
 // for, when there is none.
-inline bool FindToolchain(string request, Toolchain &out, string &why,
-                          [[maybe_unused]] bool refresh = false) {
+inline bool FindToolchain(string request, Toolchain &out, string &why, bool refresh = false) {
     // Visual Studio's environment takes a second or two to set up the first time.
     ProgressStep step("finding the C compiler");
     string how = "--cc";
@@ -453,9 +433,9 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
             #ifdef _WIN32
                 if (base == "cl" && FindOnPath("cl").empty()) ImportVcvars(refresh);
             #endif
-            out = MsvcStyle(base == "cl" ? "msvc" : base, request, how);
+            out = MsvcStyle(base == "cl" ? "msvc" : base, request, how, refresh);
         } else {
-            out = GccStyle(request, how);
+            out = GccStyle(request, how, "", refresh);
         }
         return true;
     }
@@ -465,13 +445,13 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
     #ifdef _WIN32
         if (wanted("msvc")) {
             if (auto cl = FindOnPath("cl", InheritedPath()); !cl.empty()) {
-                out = MsvcStyle("msvc", cl, "on PATH");
+                out = MsvcStyle("msvc", cl, "on PATH", refresh);
                 return true;
             }
         }
         if (wanted("clang-cl")) {
             if (auto p = VsLlvmTool("clang-cl"); !p.empty()) {
-                out = MsvcStyle("clang-cl", p, "in Visual Studio");
+                out = MsvcStyle("clang-cl", p, "in Visual Studio", refresh);
                 return true;
             }
             // Only auto-select clang-cl from PATH when an MSVC SDK environment exists;
@@ -480,25 +460,25 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
                                 (getenv("INCLUDE") && *getenv("INCLUDE"));
             if (has_msvc_env) {
                 if (auto p = FindOnPath("clang-cl", InheritedPath()); !p.empty()) {
-                    out = MsvcStyle("clang-cl", p, "on PATH");
+                    out = MsvcStyle("clang-cl", p, "on PATH", refresh);
                     return true;
                 }
             }
         }
         if (wanted("clang")) {
             if (auto p = FindOnPath("clang", InheritedPath()); !p.empty()) {
-                out = GccStyle(p, "on PATH", "clang");
+                out = GccStyle(p, "on PATH", "clang", refresh);
                 return true;
             }
             if (auto p = VsLlvmTool("clang"); !p.empty()) {
-                out = GccStyle(p, "in Visual Studio", "clang");
+                out = GccStyle(p, "in Visual Studio", "clang", refresh);
                 return true;
             }
             // Where the LLVM installer puts it, which it leaves off PATH unless asked to.
             if (auto pf = getenv("ProgramFiles")) {
                 auto p = cat(pf, "\\LLVM\\bin\\clang.exe");
                 if (PathExists(p)) {
-                    out = GccStyle(p, "in Program Files\\LLVM", "clang");
+                    out = GccStyle(p, "in Program Files\\LLVM", "clang", refresh);
                     return true;
                 }
             }
@@ -508,20 +488,20 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
             // and the libraries: the one path that takes a second to find.
             if (ImportVcvars(refresh)) {
                 if (auto cl = FindOnPath("cl"); !cl.empty()) {
-                    out = MsvcStyle("msvc", cl, "in Visual Studio (vcvars64)");
+                    out = MsvcStyle("msvc", cl, "in Visual Studio (vcvars64)", refresh);
                     return true;
                 }
             }
         }
         if (wanted("gcc")) {
             if (auto p = FindOnPath("gcc", InheritedPath()); !p.empty()) {
-                out = GccStyle(p, "on PATH", "gcc");
+                out = GccStyle(p, "on PATH", "gcc", refresh);
                 return true;
             }
         }
         if (wanted("cc")) {
             if (auto p = FindOnPath("cc", InheritedPath()); !p.empty()) {
-                out = GccStyle(p, "on PATH");
+                out = GccStyle(p, "on PATH", "", refresh);
                 return true;
             }
         }
@@ -543,7 +523,7 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
             if (auto p = FindOnPath(n); !p.empty()) {
                 // A `cc` is whatever it turns out to be; gcc and clang by
                 // name are what they say.
-                out = GccStyle(p, "on PATH", string(n) == "cc" ? "" : n);
+                out = GccStyle(p, "on PATH", string(n) == "cc" ? "" : n, refresh);
                 return true;
             }
         }

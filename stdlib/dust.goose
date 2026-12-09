@@ -35,7 +35,8 @@ inline fn skip_space(text: u8[:], at: i64) -> i64 {
     loop {
         pos = json::skip_space(text, pos);
         if pos + 1 < text.len && text[pos] == '/' && text[pos + 1] == '/' {
-            while pos < text.len && text[pos] != '\n' { pos++; }
+            let nl = find_byte(text[pos..], '\n');
+            pos = if nl < 0 { text.len } else { pos + nl };
             continue;
         }
         return pos;
@@ -43,9 +44,8 @@ inline fn skip_space(text: u8[:], at: i64) -> i64 {
 }
 
 // Whether text[from..to] has a line break.
-fn has_newline(text: u8[:], from: i64, to: i64) -> bool {
-    for i in from..to { if text[i] == '\n' { return true; } }
-    return false;
+pure fn has_newline(text: u8[:], from: i64, to: i64) -> bool {
+    return find_byte(text[from..to], '\n') >= 0;
 }
 
 // The end of the bare word that starts at pos.

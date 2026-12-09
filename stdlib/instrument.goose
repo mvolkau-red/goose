@@ -21,17 +21,25 @@ fn has_fn(name: const u8[:]) -> bool {
     return false;
 }
 
-// Wraps every non-stdlib function carrying `@<note_name>` (e.g. `@trace`) with
-// entry/exit trace logging via `ct_wrap_fn`.
+// Wraps every non-stdlib, instrumentable function carrying `@<note_name>` (e.g. `@trace`)
+// with entry/exit trace logging via `ct_wrap_fn`.
 fn trace_noted(note_name: const u8[:]) {
     let pool = decl_pool();
+    let fns = decl_fns();
     let notes = decl_notes();
     for n in notes {
         if decl_str(pool, n.name) != note_name { continue; }
         let owner = decl_str(pool, n.owner);
-        if !has_fn(owner) { continue; }
+        var ok = false;
+        for f in fns {
+            if decl_str(pool, f.name) == owner {
+                ok = (f.flags & (DECL_EXTERN | DECL_PURE | DECL_GENERIC | DECL_THREAD)) == 0;
+                break;
+            }
+        }
+        if !ok { continue; }
         var enter_s: u8[>..] = [];
-        var exit_s: u8[>..] = [];
+        var exit_s:  u8[>..] = [];
         format(enter_s, "print(\"[trace] enter ", owner, "\");");
         format(exit_s, "print(\"[trace] exit ", owner, "\");");
         ct_wrap_fn(owner, enter_s, exit_s);

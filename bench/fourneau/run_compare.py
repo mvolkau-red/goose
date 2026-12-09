@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Run apples-to-apples Fourneau dragrace comparative benchmarks across Goose, C, Node.js, and Python."""
-import os, sys, time, subprocess, shutil, urllib.request
+import os, sys, time, subprocess, shutil, urllib.request, argparse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BUILD = os.path.join(ROOT, "build_win")
-COMPARE = os.path.join(BUILD, "fourneau_compare.exe")
+EXE = ".exe" if os.name == "nt" else ""
 
 def find_node():
     for p in [shutil.which("node"), r"C:\Program Files\nodejs\node.exe"]:
@@ -12,7 +11,7 @@ def find_node():
             return p
     return None
 
-def run_target(name, cmd, full_verify=False, scale=1):
+def run_target(compare_bin, name, cmd, full_verify=False, scale=1):
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=ROOT)
     port = None
     backend = ""
@@ -32,7 +31,7 @@ def run_target(name, cmd, full_verify=False, scale=1):
         out = proc.stdout.read()
         raise RuntimeError(f"{name} failed to start: {out}")
     try:
-        args = [COMPARE, "--port", str(port), "--name", name, "--scale", str(scale)]
+        args = [compare_bin, "--port", str(port), "--name", name, "--scale", str(scale)]
         if full_verify:
             args.append("--full-verify")
         res = subprocess.run(args, capture_output=True, text=True, cwd=ROOT)
@@ -57,19 +56,31 @@ def run_target(name, cmd, full_verify=False, scale=1):
             proc.kill()
 
 def main():
-    scale = int(sys.argv[1]) if len(sys.argv) > 1 else 2
+    ap = argparse.ArgumentParser()
+    ap.add_argument("scale_pos", nargs="?", type=int, default=None)
+    ap.add_argument("--scale", type=int, default=None)
+    ap.add_argument("--build-dir", default=os.path.join(ROOT, "build_win" if os.name == "nt" else "build"))
+    ns = ap.parse_args()
+    scale = ns.scale if ns.scale is not None else (ns.scale_pos if ns.scale_pos is not None else 2)
+    build_dir = ns.build_dir
+    compare_bin = os.path.join(build_dir, "fourneau_compare" + EXE)
+
     targets = [
-        ("Goose Fourneau (-O2)", [os.path.join(BUILD, "fourneau_server.exe"), "--port", "0", "--allow-quit"], True),
-        ("C Baseline (clang -O2)", [os.path.join(BUILD, "fourneau_ref_c.exe"), "--port", "0", "--allow-quit"], False),
+        ("Goose Fourneau (-O2)", [os.path.join(build_dir, "fourneau_server" + EXE), "--port", "0", "--allow-quit"], True),
     ]
+    ref_c = os.path.join(build_dir, "fourneau_ref_c" + EXE)
+    if os.path.exists(ref_c):
+        targets.append(("C Baseline (clang -O2)", [ref_c, "--port", "0", "--allow-quit"], False))
     node = find_node()
     if node:
-        targets.append(("Node.js v24 (node:http)", [node, os.path.join(ROOT, "bench", "fourneau", "ref_node.mjs"), "--port", "0", "--allow-quit"], False))
-    targets.append(("Python 3.12 (http.server)", [sys.executable, os.path.join(ROOT, "bench", "fourneau", "ref_python.py"), "--port", "0", "--allow-quit"], False))
+        nv = subprocess.check_output([node, "-v"], text=True).strip()
+        targets.append((f"Node.js {nv} (node:http)", [node, os.path.join(ROOT, "bench", "fourneau", "ref_node.mjs"), "--port", "0", "--allow-quit"], False))
+    pyv = f"{sys.version_info.major}.{sys.version_info.minor}"
+    targets.append((f"Python {pyv} (http.server)", [sys.executable, os.path.join(ROOT, "bench", "fourneau", "ref_python.py"), "--port", "0", "--allow-quit"], False))
 
     rows = []
     for name, cmd, fv in targets:
-        s, backend = run_target(name, cmd, full_verify=fv, scale=scale)
+        s, backend = run_target(compare_bin, name, cmd, full_verify=fv, scale=scale)
         rows.append((name, backend, s))
 
     print("\n### Comparative Summary (req/s, higher is better)\n")

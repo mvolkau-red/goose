@@ -64,7 +64,7 @@ fn test_egraph_optimizations(t: test::Suite&, seed: u64) {
 
     // 3. TLA+ boolean predicate simplification: `!!(p && true) && (x == x) => p` (cost 0!)
     var gb = egraph::EGraph { .. };
-    let p = egraph::add_var(gb, 1);
+    let p = egraph::add_bool_var(gb, 1);
     let v = egraph::add_var(gb, 2);
     let t1 = egraph::add_const(gb, 1);
     let p_and_t = egraph::add_bin(gb, egraph::OP_LAND, p, t1);

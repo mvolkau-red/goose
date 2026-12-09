@@ -1491,6 +1491,7 @@ recursive fn resolve(n: i64) {
             let b = kid(n, i);
             resolve(nodes[b].b);
             if nodes[b].c == 1 {
+                scope.push(-9);
                 for j in 0..nodes[b].n { scope.push(kid(b, j)); }
             } else {
                 scope.push(nodes[b].a);
@@ -1610,6 +1611,7 @@ recursive fn konst_walk(n: i64, params_ok: bool) -> bool {
             let b = kid(n, i);
             if !konst_walk(nodes[b].b, params_ok) { ok = false; }
             if nodes[b].c == 1 {
+                scope.push(-9);
                 for j in 0..nodes[b].n { scope.push(kid(b, j)); }
             } else {
                 scope.push(nodes[b].a);

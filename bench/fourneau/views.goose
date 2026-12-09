@@ -13,7 +13,7 @@ struct CatalogItem {
     price: i64,
 }
 
-// 96-row ~17 KiB HTML catalog benchmark (Roux/Fourneau Templates variant).
+// 96-row ~23.7 KiB HTML catalog benchmark (Roux/Fourneau Templates variant).
 fn render_catalog(w: u8[>..]&, heading: const u8[:], items: const CatalogItem[:]) {
     #html"""<!doctype html><html><head><meta charset="utf-8"><title>${heading}</title></head><body><main id="catalog"><h1>${heading}</h1><table><thead><tr><th>#</th><th>SKU</th><th>Title</th><th>Description</th><th>Price</th></tr></thead><tbody>@for it in items { <tr data-id="${it.id}"><td>${it.id}</td><td>${it.sku}</td><td><a href="/items/${it.sku}">${it.title}</a></td><td>${it.desc}</td><td>${it.price}</td></tr> }</tbody></table></main></body></html>""";
 }

@@ -445,13 +445,14 @@ static uint8_t gs_os_list_dir_impl(sl_u8 path, gs_rref out, int with_kinds) {
                 if (m > 0 && m < (int)sizeof full) isd = gs_os_kind(full) == 2;
             #endif
             size_t wl = strlen(w);
-            char *buf = (char *)malloc(wl + 3);
+            char sbuf[512];
+            char *buf = (wl + 3 <= sizeof sbuf) ? sbuf : (char *)malloc(wl + 3);
             if (!buf) { ok = 0; break; }
             buf[0] = isd ? 'd' : 'f';
             buf[1] = ' ';
             memcpy(buf + 2, w, wl + 1);
             if (!gs_os_names_add(&ns, buf, wl + 2)) ok = 0;
-            free(buf);
+            if (buf != sbuf) free(buf);
             if (!ok) break;
         } else {
             if (!gs_os_names_add(&ns, w, strlen(w))) { ok = 0; break; }
@@ -678,12 +679,26 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
             break;
         }
     }
-    /* Final drain after process exits. */
-    DWORD got = 0;
-    while (ReadFile(out_r, buf, sizeof buf, &got, NULL) && got > 0)
-        gs_bld_append(out_stdout, buf, (int64_t)got);
-    while (ReadFile(err_r, buf, sizeof buf, &got, NULL) && got > 0)
-        gs_bld_append(out_stderr, buf, (int64_t)got);
+    /* Final drain after process exits; on timeout use non-blocking PeekNamedPipe so
+       an inherited grandchild handle cannot block ReadFile indefinitely. */
+    DWORD got = 0, avail = 0;
+    if (!timed_out) {
+        while (ReadFile(out_r, buf, sizeof buf, &got, NULL) && got > 0)
+            gs_bld_append(out_stdout, buf, (int64_t)got);
+        while (ReadFile(err_r, buf, sizeof buf, &got, NULL) && got > 0)
+            gs_bld_append(out_stderr, buf, (int64_t)got);
+    } else {
+        while (PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD want = avail > sizeof buf ? (DWORD)sizeof buf : avail;
+            if (!ReadFile(out_r, buf, want, &got, NULL) || got == 0) break;
+            gs_bld_append(out_stdout, buf, (int64_t)got);
+        }
+        while (PeekNamedPipe(err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD want = avail > sizeof buf ? (DWORD)sizeof buf : avail;
+            if (!ReadFile(err_r, buf, want, &got, NULL) || got == 0) break;
+            gs_bld_append(out_stderr, buf, (int64_t)got);
+        }
+    }
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(out_r);
@@ -730,6 +745,8 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         free(argv);
         return -1;
     }
+    fcntl(outp[0], F_SETFD, FD_CLOEXEC); fcntl(outp[1], F_SETFD, FD_CLOEXEC);
+    fcntl(errp[0], F_SETFD, FD_CLOEXEC); fcntl(errp[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) {
         close(outp[0]); close(outp[1]); close(errp[0]); close(errp[1]);
@@ -792,7 +809,7 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
             for (;;) {
                 ssize_t r = read(outp[0], buf, sizeof buf);
                 if (r > 0) gs_bld_append(out_stdout, buf, (int64_t)r);
-                else if (r == 0 || (errno != EAGAIN && errno != EINTR)) { open_out = 0; break; }
+                else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { open_out = 0; break; }
                 else break;
             }
         }
@@ -800,7 +817,7 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
             for (;;) {
                 ssize_t r = read(errp[0], buf, sizeof buf);
                 if (r > 0) gs_bld_append(out_stderr, buf, (int64_t)r);
-                else if (r == 0 || (errno != EAGAIN && errno != EINTR)) { open_err = 0; break; }
+                else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { open_err = 0; break; }
                 else break;
             }
         }
@@ -1044,6 +1061,20 @@ GS_API int64_t gs_html_escape_scan(sl_u8 s) {
         uint32_t bits = (uint32_t)_mm_movemask_epi8(m);
         if (bits) return i + gs_ctz((uint64_t)bits);
     }
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+    uint8x16_t vlt = vdupq_n_u8('<');
+    uint8x16_t vgt = vdupq_n_u8('>');
+    uint8x16_t vam = vdupq_n_u8('&');
+    uint8x16_t vdq = vdupq_n_u8('"');
+    uint8x16_t vsq = vdupq_n_u8('\'');
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t v = vld1q_u8(p + i);
+        uint8x16_t m = vorrq_u8(
+            vorrq_u8(vceqq_u8(v, vlt), vceqq_u8(v, vgt)),
+            vorrq_u8(vceqq_u8(v, vam), vorrq_u8(vceqq_u8(v, vdq), vceqq_u8(v, vsq))));
+        uint32_t bits = gs_neon_pack16(m);
+        if (bits) return i + gs_ctz((uint64_t)bits);
+    }
 #endif
     for (; i < n; i++) {
         uint8_t c = p[i];
@@ -1067,23 +1098,29 @@ GS_API int64_t gs_http_find_crlf(sl_u8 s) {
 }
 
 /* 16-byte SIMD table lookup (`pshufb` / `vqtbl1q_u8` / portable fallback).
+   Uses runtime CPUID (`gs_cpu_ssse3` + `GS_SSSE3`) on x86-64 so MSVC and default
+   x86-64 builds execute hardware `pshufb` without requiring `-mssse3` globally.
    For each byte k < min(idx.len, out.len):
      out[k] = (idx[k] & 0x80) ? 0 : lut[idx[k] & 15]
    Requires lut.len >= 16. */
-#if !defined(__TINYC__) && defined(__SSSE3__)
-#include <tmmintrin.h>
+#ifdef GS_SCAN_SSE2
+static GS_SSSE3 int64_t gs_lut16_ssse3(const uint8_t *lut, const uint8_t *idx, uint8_t *out, int64_t n) {
+    int64_t i = 0;
+    __m128i v_lut = _mm_loadu_si128((const __m128i *)lut);
+    for (; i + 16 <= n; i += 16) {
+        __m128i v_idx = _mm_loadu_si128((const __m128i *)(idx + i));
+        __m128i v_res = _mm_shuffle_epi8(v_lut, v_idx);
+        _mm_storeu_si128((__m128i *)(out + i), v_res);
+    }
+    return i;
+}
 #endif
 GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out) {
     if (lut.len < 16) return;
     int64_t n = idx.len < out.len ? idx.len : out.len;
     int64_t i = 0;
-#if !defined(__TINYC__) && defined(__SSSE3__)
-    __m128i v_lut = _mm_loadu_si128((const __m128i *)lut.data);
-    for (; i + 16 <= n; i += 16) {
-        __m128i v_idx = _mm_loadu_si128((const __m128i *)(idx.data + i));
-        __m128i v_res = _mm_shuffle_epi8(v_lut, v_idx);
-        _mm_storeu_si128((__m128i *)(out.data + i), v_res);
-    }
+#ifdef GS_SCAN_SSE2
+    if (n >= 16 && gs_cpu_ssse3) i = gs_lut16_ssse3(lut.data, idx.data, out.data, n);
 #elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
     uint8x16_t v_lut = vld1q_u8(lut.data);
     uint8x16_t v_mask = vdupq_n_u8(0x8F);

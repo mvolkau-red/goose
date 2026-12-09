@@ -225,12 +225,11 @@ static int64_t gs_popcount(uint64_t x) {
 #elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX__)
     return (int64_t)__popcnt64(x);
 #else
-    int64_t n = 0;
-    while (x) {
-        x &= x - 1;
-        n++;
-    }
-    return n;
+    /* Branchless 64-bit SWAR popcount (O(1) on TinyCC & MSVC without /arch:AVX). */
+    x -= (x >> 1) & 0x5555555555555555ULL;
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (int64_t)((x * 0x0101010101010101ULL) >> 56);
 #endif
 }
 static int64_t gs_clz(uint64_t x) {

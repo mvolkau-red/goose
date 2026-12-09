@@ -1,5 +1,6 @@
 ﻿build
 build-*
+build_*
 bench/gen
 samples/*.ppm
 samples/*.pgm

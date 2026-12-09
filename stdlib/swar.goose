@@ -44,14 +44,14 @@ pure fn eq16(a: u64, b: u64) -> u64 {
 // Fast unsigned >= across 8 byte lanes when bit 7 of every lane is 0 in both
 // operands (3 ops total). Result is a BooleanSWAR (MSB of each lane).
 pure fn ge8_msb_off(a: u64, b: u64) -> u64
-    requires (a & H8) == 0 && (b & H8) == 0
+    requires(a & H8) == 0 && (b & H8) == 0
 {
     return H8 & ((H8 | a) - b);
 }
 
 // Fast unsigned >= across 16 nibble lanes when bit 3 of every nibble is 0.
 pure fn ge4_msb_off(a: u64, b: u64) -> u64
-    requires (a & H4) == 0 && (b & H4) == 0
+    requires(a & H4) == 0 && (b & H4) == 0
 {
     return H4 & ((H4 | a) - b);
 }
@@ -93,6 +93,9 @@ pure fn select8(cond: u64, a: u64, b: u64) -> u64 {
 
 // Carry-free wrapping addition and borrow-free wrapping subtraction across 8
 // independent byte lanes (no bleed between adjacent lanes).
+@associative
+@commutative
+@monoid(0)
 pure fn add8_wrap(a: u64, b: u64) -> u64 {
     return ((a & ~H8) + (b & ~H8)) ^ ((a ^ b) & H8);
 }
@@ -120,7 +123,9 @@ pure fn compress_msb8(m: u64) -> u64 {
 }
 
 // Index 0..7 of the lowest set lane in a non-zero 8-byte BooleanSWAR mask.
-pure fn first_lane8(m: u64) -> i64 { ctz(m) >> 3 }
+pure fn first_lane8(m: u64) -> i64
+    requires m != 0
+{ ctz(m) >> 3 }
 
 // Branchless 8-byte ASCII lowercase fold ('A'..'Z' -> 'a'..'z', all other bytes unchanged).
 // 5 ALU ops, 0 branches, 0 inter-lane carry bleed (proved over all 2^64 inputs by Z3).
@@ -177,9 +182,9 @@ pure fn odd_backslash_mask(bs: u64, prev_escaped: u64) -> u64, u64 {
 }
 
 // Broadword select64 (Vigna / Knuth, 0 loops, 0 pdep): returns the 0-based bit
-// position (0..63) of the k-th set bit in w (requires k < popcount(w)).
+// position (0..63) of the k-th set bit in w, or 64 if k >= popcount(w).
 pure fn select64(w: u64, k: u64) -> u64 {
-    if w == 0 || k >= 64 { return 64; }
+    if w == 0 || k >= (popcount(w) as! u64) { return 64; }
     var s = w - ((w & 0xAAAAAAAAAAAAAAAA) >> 1);
     s = (s & 0x3333333333333333) + ((s >> 2) & 0x3333333333333333);
     s = ((s + (s >> 4)) & 0x0F0F0F0F0F0F0F0F) * L8;
@@ -206,8 +211,8 @@ extern fn lut16(lut: const u8[:], idx: const u8[:], out: u8[:]) = "gs_lut16";
 fn hex_encode_lut16(src: const u8[:], out: u8[>..]&) {
     let hex_lut = "0123456789abcdef";
     var nibs: u8[64] = [0; 64];
-    var enc: u8[64] = [0; 64];
-    var i: i64 = 0;
+    var enc:  u8[64] = [0; 64];
+    var i:    i64    = 0;
     while i < src.len {
         let chunk = min(32, src.len - i);
         for k in 0..chunk {

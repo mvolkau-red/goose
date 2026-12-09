@@ -86,10 +86,12 @@ fn main() {
     let av = args();
     var tlc: u8[>..] = [];
     if av.len > 1 { tlc.append(av[1]); } else { tlc.append("build_win/tlc.exe"); }
+    let bin_dir = fs::dir(tlc);
+    let exe_ext = fs::ext(tlc);
     var t2g: u8[>..] = [];
-    if av.len > 2 { t2g.append(av[2]); } else { t2g.append("build_win/tla2goose.exe"); }
+    if av.len > 2 { t2g.append(av[2]); } else { fs::join(t2g, bin_dir, str("tla2goose", exe_ext)); }
     var goose_exe: u8[>..] = [];
-    if av.len > 3 { goose_exe.append(av[3]); } else { goose_exe.append("build_win/goose.exe"); }
+    if av.len > 3 { goose_exe.append(av[3]); } else { fs::join(goose_exe, bin_dir, str("goose", exe_ext)); }
 
     var tmp_dir: u8[>..] = [];
     var td: u8[>..] = [];
@@ -477,17 +479,17 @@ Spec == Init /\ [][Next]_x
     write_pair(tmp_dir, "T2GDiv", t2g_tla,
                "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", tla_p, cfg_p);
     let gen_goose = "tools/tla/_p20_t2g_div.goose";
+    defer { let _ = fs::remove_tree(gen_goose); }
     out.clear(); err.clear();
     let argv7a: const u8[:][] = [t2g, tla_p, cfg_p];
     let c7a = proc::run_args(argv7a, out, err);
     let _ = write_file(gen_goose, out);
     var gen_exe: u8[>..] = [];
-    fs::join(gen_exe, tmp_dir, "t2g_div.exe");
+    fs::join(gen_exe, tmp_dir, str("t2g_div", exe_ext));
     var bout: u8[>..] = [];
     var berr: u8[>..] = [];
     let argv7b: const u8[:][] = [goose_exe, "build", "-O0", gen_goose, "-o", gen_exe];
     let c7b = if c7a == 0 { proc::run_args(argv7b, bout, berr) } else { 1 };
-    let _ = fs::remove_tree(gen_goose);
     var rout: u8[>..] = [];
     var rerr: u8[>..] = [];
     let argv7c: const u8[:][] = [gen_exe];

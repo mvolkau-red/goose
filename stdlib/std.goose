@@ -7,15 +7,15 @@
 
 // ---- scalars and bits --------------------------------------------------
 
-fn min<T>(a: T, b: T) -> T { if b < a { return b; } return a; }
-fn max<T>(a: T, b: T) -> T { if a < b { return b; } return a; }
-fn clamp<T>(x: T, lo: T, hi: T) -> T {
+pure fn min<T>(a: T, b: T) -> T { if b < a { return b; } return a; }
+pure fn max<T>(a: T, b: T) -> T { if a < b { return b; } return a; }
+pure fn clamp<T>(x: T, lo: T, hi: T) -> T {
     if x < lo { return lo; }
     if hi < x { return hi; }
     return x;
 }
 
-fn abs<T>(x: T) -> T { if x < 0 { return -x; } return x; }
+pure fn abs<T>(x: T) -> T { if x < 0 { return -x; } return x; }
 // libm's, which clear the sign bit: abs(-0.0) is 0.0, as IEEE 754 has it.
 pure extern fn abs(x: f32) -> f32 = "fabsf";
 pure extern fn abs(x: f64) -> f64 = "fabs";
@@ -232,11 +232,11 @@ fn hash(x: f64) -> u64 {
 // with a check each are 6x slower than the word.
 pure extern fn load_detail::le64(s: const u8[:], i: i64) -> u64 = "gs_load_le64";
 pure extern fn load_detail::le32(s: const u8[:], i: i64) -> u64 = "gs_load_le32";
-fn load_le64(s: u8[:], i: i64) -> u64 {
+pure fn load_le64(s: const u8[:], i: i64) -> u64 {
     assert(i >= 0 && i <= s.len - 8);
     return load_detail::le64(s, i);
 }
-fn load_le32(s: u8[:], i: i64) -> u64 {
+pure fn load_le32(s: const u8[:], i: i64) -> u64 {
     assert(i >= 0 && i <= s.len - 4);
     return load_detail::le32(s, i);
 }
@@ -245,39 +245,39 @@ fn load_le32(s: u8[:], i: i64) -> u64 {
 // s[i + k]). SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere.
 pure extern fn load_detail::match_byte16(s: const u8[:], i: i64, b: u8) -> u32 = "gs_match_byte16";
 pure extern fn load_detail::match_high_bit16(s: const u8[:], i: i64) -> u32 = "gs_match_high_bit16";
-fn match_byte16(s: const u8[:], i: i64, b: u8) -> u32 {
+pure fn match_byte16(s: const u8[:], i: i64, b: u8) -> u32 {
     assert(i >= 0 && i <= s.len - 16);
     return load_detail::match_byte16(s, i, b);
 }
-fn match_high_bit16(s: const u8[:], i: i64) -> u32 {
+pure fn match_high_bit16(s: const u8[:], i: i64) -> u32 {
     assert(i >= 0 && i <= s.len - 16);
     return load_detail::match_high_bit16(s, i);
 }
 
 // Saturating addition and subtraction: clamp at the type's bounds instead of
 // wrapping. Branchless idioms auto-vectorize to paddusb/psubusb/paddsw inside simd for.
-fn add_sat(a: u8, b: u8) -> u8 { let s = a + b; if s < a { return 255; } return s; }
-fn sub_sat(a: u8, b: u8) -> u8 { if a <= b { return 0; } return a - b; }
-fn add_sat(a: u16, b: u16) -> u16 { let s = a + b; if s < a { return 65535; } return s; }
-fn sub_sat(a: u16, b: u16) -> u16 { if a <= b { return 0; } return a - b; }
-fn add_sat(a: u32, b: u32) -> u32 { let s = a + b; if s < a { return 4294967295; } return s; }
-fn sub_sat(a: u32, b: u32) -> u32 { if a <= b { return 0; } return a - b; }
-fn add_sat(a: u64, b: u64) -> u64 { let s = a + b; if s < a { return 0xFFFFFFFFFFFFFFFF; } return s; }
-fn sub_sat(a: u64, b: u64) -> u64 { if a <= b { return 0; } return a - b; }
-fn add_sat(a: i8, b: i8) -> i8 { clamp((a as i64) + b, -128, 127) as! i8 }
-fn sub_sat(a: i8, b: i8) -> i8 { clamp((a as i64) - b, -128, 127) as! i8 }
-fn add_sat(a: i16, b: i16) -> i16 { clamp((a as i64) + b, -32768, 32767) as! i16 }
-fn sub_sat(a: i16, b: i16) -> i16 { clamp((a as i64) - b, -32768, 32767) as! i16 }
-fn add_sat(a: i32, b: i32) -> i32 { clamp((a as i64) + b, -2147483648, 2147483647) as! i32 }
-fn sub_sat(a: i32, b: i32) -> i32 { clamp((a as i64) - b, -2147483648, 2147483647) as! i32 }
-fn add_sat(a: i64, b: i64) -> i64 {
+@associative @commutative @monoid(0) pure fn add_sat(a: u8, b: u8) -> u8 { let s = a + b; if s < a { return 255; } return s; }
+pure fn sub_sat(a: u8, b: u8) -> u8 { if a <= b { return 0; } return a - b; }
+@associative @commutative @monoid(0) pure fn add_sat(a: u16, b: u16) -> u16 { let s = a + b; if s < a { return 65535; } return s; }
+pure fn sub_sat(a: u16, b: u16) -> u16 { if a <= b { return 0; } return a - b; }
+@associative @commutative @monoid(0) pure fn add_sat(a: u32, b: u32) -> u32 { let s = a + b; if s < a { return 4294967295; } return s; }
+pure fn sub_sat(a: u32, b: u32) -> u32 { if a <= b { return 0; } return a - b; }
+@associative @commutative @monoid(0) pure fn add_sat(a: u64, b: u64) -> u64 { let s = a + b; if s < a { return 0xFFFFFFFFFFFFFFFF; } return s; }
+pure fn sub_sat(a: u64, b: u64) -> u64 { if a <= b { return 0; } return a - b; }
+pure fn add_sat(a: i8, b: i8) -> i8 { clamp((a as i64) + b, -128, 127) as! i8 }
+pure fn sub_sat(a: i8, b: i8) -> i8 { clamp((a as i64) - b, -128, 127) as! i8 }
+pure fn add_sat(a: i16, b: i16) -> i16 { clamp((a as i64) + b, -32768, 32767) as! i16 }
+pure fn sub_sat(a: i16, b: i16) -> i16 { clamp((a as i64) - b, -32768, 32767) as! i16 }
+pure fn add_sat(a: i32, b: i32) -> i32 { clamp((a as i64) + b, -2147483648, 2147483647) as! i32 }
+pure fn sub_sat(a: i32, b: i32) -> i32 { clamp((a as i64) - b, -2147483648, 2147483647) as! i32 }
+pure fn add_sat(a: i64, b: i64) -> i64 {
     let s = ((a as! u64) + (b as! u64)) as! i64;
     if ((a ^ s) & (b ^ s)) < 0 {
         return if a < 0 { -9223372036854775807 - 1 } else { 9223372036854775807 };
     }
     return s;
 }
-fn sub_sat(a: i64, b: i64) -> i64 {
+pure fn sub_sat(a: i64, b: i64) -> i64 {
     let d = ((a as! u64) - (b as! u64)) as! i64;
     if ((a ^ b) & (a ^ d)) < 0 {
         return if a < 0 { -9223372036854775807 - 1 } else { 9223372036854775807 };
@@ -582,6 +582,23 @@ fn binary_search<T, F>(xs: T[:], v: T) -> i64, bool {
         if F(xs[mid], v) { lo = mid + 1; } else { hi = mid; }
     }
     return lo, lo < xs.len && !F(v, xs[lo]);
+}
+
+// Byte-slice substring search using hardware SIMD `find_byte` (`memchr`) for first-byte jumps.
+pure fn find_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
+    if sub.len == 0 { return 0; }
+    if sub.len > xs.len { return -1; }
+    let limit = xs.len - sub.len + 1;
+    let first = sub[0];
+    var i: i64 = 0;
+    while i < limit {
+        let hit = find_byte(xs[i..limit], first);
+        if hit < 0 { return -1; }
+        i += hit;
+        if xs[i..i + sub.len] == sub { return i; }
+        i += 1;
+    }
+    return -1;
 }
 
 // The first / last occurrence of a subsequence, -1 if none.
@@ -1730,16 +1747,57 @@ fn parse_flt(s: u8[:]) -> f64, bool {
     return v, true;
 }
 
-// Bytewise lexicographic: -1, 0, 1.
+// Bytewise lexicographic: -1, 0, 1 (8-byte SWAR `load_le64` + `ctz` fast path).
 fn compare(a: u8[:], b: u8[:]) -> i64 {
     let n = min(a.len, b.len);
-    for i in n {
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let wa = load_le64(a, i);
+        let wb = load_le64(b, i);
+        let diff = wa ^ wb;
+        if diff != 0 {
+            let k = i + (ctz(diff) >> 3);
+            return if a[k] < b[k] { -1 } else { 1 };
+        }
+        i += 8;
+    }
+    while i < n {
         if a[i] < b[i] { return -1; }
         if b[i] < a[i] { return 1; }
+        i += 1;
     }
     if a.len < b.len { return -1; }
     if b.len < a.len { return 1; }
     return 0;
+}
+
+// Branchless 8-byte SWAR ASCII case-insensitive equality ('A'..'Z' == 'a'..'z').
+pure fn eq_ignore_ascii_case(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    let n = a.len;
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let wa = load_le64(a, i);
+        let wb = load_le64(b, i);
+        if wa != wb {
+            let h8: u64 = 0x8080808080808080;
+            let ma = wa & ~h8;
+            let mb = wb & ~h8;
+            let la = wa | ((~wa & (ma + 0x3F3F3F3F3F3F3F3F) & ~(ma + 0x2525252525252525) & h8) >> 2);
+            let lb = wb | ((~wb & (mb + 0x3F3F3F3F3F3F3F3F) & ~(mb + 0x2525252525252525) & h8) >> 2);
+            if la != lb { return false; }
+        }
+        i += 8;
+    }
+    while i < n {
+        var ca = a[i];
+        var cb = b[i];
+        if ca >= 'A' && ca <= 'Z' { ca += 32; }
+        if cb >= 'A' && cb <= 'Z' { cb += 32; }
+        if ca != cb { return false; }
+        i += 1;
+    }
+    return true;
 }
 
 fn is_space(c: u8) -> bool {
@@ -1801,15 +1859,11 @@ fn split(s: u8[:], sep: u8[:]) -> const u8[:][>..] {
         return out;
     }
     var start = 0;
-    var i = 0;
-    while i + sep.len <= s.len {
-        if s[i..i + sep.len] == sep {
-            out.push(s[start..i]);
-            i += sep.len;
-            start = i;
-        } else {
-            i += 1;
-        }
+    loop {
+        let hit = find_bytes(s[start..], sep);
+        if hit < 0 { break; }
+        out.push(s[start..start + hit]);
+        start += hit + sep.len;
     }
     out.push(s[start..]);
     return out;
@@ -1832,15 +1886,11 @@ fn each_split<F>(s: u8[:], sep: u8[:]) {
         return;
     }
     var start = 0;
-    var i = 0;
-    while i + sep.len <= s.len {
-        if s[i..i + sep.len] == sep {
-            F(s[start..i]);
-            i += sep.len;
-            start = i;
-        } else {
-            i += 1;
-        }
+    loop {
+        let hit = find_bytes(s[start..], sep);
+        if hit < 0 { break; }
+        F(s[start..start + hit]);
+        start += hit + sep.len;
     }
     F(s[start..]);
 }
@@ -1854,7 +1904,7 @@ fn split_once(s: u8[:], sep: u8) -> const u8[:], const u8[:], bool {
     return s[..i], s[i + 1..], true;
 }
 fn split_once(s: u8[:], sep: u8[:]) -> const u8[:], const u8[:], bool {
-    let i = if sep.len == 0 { -1 } else { find(s, sep) };
+    let i = if sep.len == 0 { -1 } else { find_bytes(s, sep) };
     if i < 0 { return s, s[s.len..], false; }
     return s[..i], s[i + sep.len..], true;
 }
@@ -1899,16 +1949,12 @@ fn format_replaced(out: u8[>..]&, s: u8[:], old: u8[:], with: u8[:]) {
         return;
     }
     var start = 0;
-    var i = 0;
-    while i + old.len <= s.len {
-        if s[i..i + old.len] == old {
-            out.append(s[start..i]);
-            out.append(with);
-            i += old.len;
-            start = i;
-        } else {
-            i += 1;
-        }
+    loop {
+        let hit = find_bytes(s[start..], old);
+        if hit < 0 { break; }
+        out.append(s[start..start + hit]);
+        out.append(with);
+        start += hit + old.len;
     }
     out.append(s[start..]);
 }
@@ -2035,13 +2081,8 @@ const float_text::POW5: u64[28] = [1, 5, 25, 125, 625, 3125, 15625, 78125, 39062
                                    11920928955078125, 59604644775390625, 298023223876953125,
                                    1490116119384765625, 7450580596923828125];
 
-// The bits of a double.
-fn float_text::bits_of(x: f64) -> u64 {
-    let a: f64[1] = [x];
-    let b = bytes_of(a);
-    return b[0] | (b[1] as u64) << 8 | (b[2] as u64) << 16 | (b[3] as u64) << 24 |
-        (b[4] as u64) << 32 | (b[5] as u64) << 40 | (b[6] as u64) << 48 | (b[7] as u64) << 56;
-}
+// The bits of a double (direct runtime intrinsic).
+pure extern fn float_text::bits_of(x: f64) -> u64 = "gs_f64_to_bits";
 
 // 2^53: the integers up to it are exact in binary64.
 let float_text::MAX_EXACT: u64 = 9007199254740992;
@@ -2733,88 +2774,96 @@ fn eytzinger_lower_bound(eyt: const i64[:], key: i64) -> i64 {
     return k >> shift;
 }
 
-// 8-bit 4-pass LSD Radix Sort for `u32[:]` (skips constant-byte passes automatically).
+// 8-bit 4-pass LSD Radix Sort for `u32[:]` (single-pass histogram + skips constant bytes).
 fn radix_sort_u32(a: u32[:]) {
     let n = a.len;
     if n <= 1 { return; }
-    var or_all: u32 = 0;
-    var and_all: u32 = 0xFFFFFFFF;
-    for x in a { or_all |= x; and_all &= x; }
+    var hist:    i64[1024] = [0; 1024];
+    var or_all:  u32       = 0;
+    var and_all: u32       = 0xFFFFFFFF;
+    for x in a {
+        or_all |= x;
+        and_all &= x;
+        hist[(x & 255) as i64] += 1;
+        hist[256 + ((x >> 8) & 255) as i64] += 1;
+        hist[512 + ((x >> 16) & 255) as i64] += 1;
+        hist[768 + ((x >> 24) & 255) as i64] += 1;
+    }
     let diff = or_all ^ and_all;
     if diff == 0 { return; }
     var tmp: u32[>..] = [];
     tmp.resize(n, 0);
     var in_a = true;
-    var shift: u32 = 0;
-    while shift < 32 {
+    for pass in 0..4 {
+        let shift = (pass * 8) as! u32;
         if ((diff >> shift) & 255) != 0 {
-            var cnt: i64[256] = [0; 256];
-            if in_a {
-                for x in a { cnt[((x >> shift) & 255) as i64] += 1; }
-            } else {
-                for x in tmp { cnt[((x >> shift) & 255) as i64] += 1; }
-            }
+            let base = pass * 256;
             var sum: i64 = 0;
-            for b in 0..256 { let c = cnt[b]; cnt[b] = sum; sum += c; }
+            for b in 0..256 { let c = hist[base + b]; hist[base + b] = sum; sum += c; }
             if in_a {
                 for x in a {
-                    let b = ((x >> shift) & 255) as i64;
-                    tmp[cnt[b]] = x;
-                    cnt[b] += 1;
+                    let b = base + ((x >> shift) & 255);
+                    tmp[hist[b]] = x;
+                    hist[b] += 1;
                 }
             } else {
                 for x in tmp {
-                    let b = ((x >> shift) & 255) as i64;
-                    a[cnt[b]] = x;
-                    cnt[b] += 1;
+                    let b = base + ((x >> shift) & 255);
+                    a[hist[b]] = x;
+                    hist[b] += 1;
                 }
             }
             in_a = !in_a;
         }
-        shift += 8;
     }
     if !in_a { copy_from(a, tmp[..]); }
 }
 
-// 8-bit 8-pass LSD Radix Sort for `u64[:]` (skips constant-byte passes automatically).
+// 8-bit 8-pass LSD Radix Sort for `u64[:]` (single-pass histogram + skips constant bytes).
 fn radix_sort_u64(a: u64[:]) {
     let n = a.len;
     if n <= 1 { return; }
-    var or_all: u64 = 0;
-    var and_all: u64 = ~0;
-    for x in a { or_all |= x; and_all &= x; }
+    var hist:    i64[2048] = [0; 2048];
+    var or_all:  u64       = 0;
+    var and_all: u64       = ~0;
+    for x in a {
+        or_all |= x;
+        and_all &= x;
+        hist[(x & 255) as! i64] += 1;
+        hist[256 + ((x >> 8) & 255) as! i64] += 1;
+        hist[512 + ((x >> 16) & 255) as! i64] += 1;
+        hist[768 + ((x >> 24) & 255) as! i64] += 1;
+        hist[1024 + ((x >> 32) & 255) as! i64] += 1;
+        hist[1280 + ((x >> 40) & 255) as! i64] += 1;
+        hist[1536 + ((x >> 48) & 255) as! i64] += 1;
+        hist[1792 + ((x >> 56) & 255) as! i64] += 1;
+    }
     let diff = or_all ^ and_all;
     if diff == 0 { return; }
     var tmp: u64[>..] = [];
     tmp.resize(n, 0);
     var in_a = true;
-    var shift: u64 = 0;
-    while shift < 64 {
+    for pass in 0..8 {
+        let shift = (pass * 8) as! u64;
         if ((diff >> shift) & 255) != 0 {
-            var cnt: i64[256] = [0; 256];
-            if in_a {
-                for x in a { cnt[((x >> shift) & 255) as! i64] += 1; }
-            } else {
-                for x in tmp { cnt[((x >> shift) & 255) as! i64] += 1; }
-            }
+            let base = pass * 256;
             var sum: i64 = 0;
-            for b in 0..256 { let c = cnt[b]; cnt[b] = sum; sum += c; }
+            for b in 0..256 { let c = hist[base + b]; hist[base + b] = sum; sum += c; }
             if in_a {
                 for x in a {
-                    let b = ((x >> shift) & 255) as! i64;
-                    tmp[cnt[b]] = x;
-                    cnt[b] += 1;
+                    let b = base + ((x >> shift) & 255) as! i64;
+                    tmp[hist[b]] = x;
+                    hist[b] += 1;
                 }
             } else {
                 for x in tmp {
-                    let b = ((x >> shift) & 255) as! i64;
-                    a[cnt[b]] = x;
-                    cnt[b] += 1;
+                    let b = base + ((x >> shift) & 255) as! i64;
+                    a[hist[b]] = x;
+                    hist[b] += 1;
                 }
             }
             in_a = !in_a;
         }
-        shift += 8;
     }
     if !in_a { copy_from(a, tmp[..]); }
 }

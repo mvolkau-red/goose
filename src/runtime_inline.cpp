@@ -266,8 +266,7 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
    reported as the fault handler reports an overrun into the guard gap. */
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
 /* Where the columns of an array of an soa struct go (runtime_impl.h). */
-GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t **end,
-                              int write);
+GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int write);
 /* The arrays a trim_memory below this call may find live (runtime_impl.h). */
 GS_API int gs_cols_mark(void);
 GS_API void gs_cols_note(const void *h);
@@ -636,7 +635,7 @@ R"GSRT(/* Division and modulo, both builds: the zero check is not optional, `%` 
 #define GS_DIVS(T, a, b, f, l) \
     (GS_LIKELY((T)(b) != 0) ? (T)((int64_t)(T)(a) / (int64_t)(T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_MODS(T, t, a, b, f, l) \
-    ((T)(b) == 0 ? (gs_divfail((f), (l)), (T)0) \
+    (GS_UNLIKELY((T)(b) == 0) ? (gs_divfail((f), (l)), (T)0) \
      : (T)(((t) = (int64_t)(T)(a) % (int64_t)(T)(b)) < 0 \
                ? (t) + ((T)(b) < 0 ? -(int64_t)(T)(b) : (int64_t)(T)(b)) : (t)))
 
@@ -653,14 +652,14 @@ R"GSRT(#define gs_div_u8(a, b, f, l)  GS_DIVU(uint8_t, a, b, f, l)
 #define gs_mod_i16(t, a, b, f, l) GS_MODS(int16_t, t, a, b, f, l)
 #define gs_mod_i32(t, a, b, f, l) GS_MODS(int32_t, t, a, b, f, l)
 #define gs_div_i64(a, b, f, l) \
-    ((int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
-     : (int64_t)(a) == INT64_MIN && (int64_t)(b) == -1 ? (gs_divovf((f), (l)), (int64_t)0) \
+    (GS_UNLIKELY((int64_t)(b) == 0) ? (gs_divfail((f), (l)), (int64_t)0) \
+     : GS_UNLIKELY((int64_t)(a) == INT64_MIN && (int64_t)(b) == -1) ? (gs_divovf((f), (l)), (int64_t)0) \
      : (int64_t)(a) / (int64_t)(b))
 /* i64.min % -1 would trap, and is exactly 0 as every x % -1 is; |b| is
    unsigned, so a divisor of i64.min (unrepresentable negated) works. */
 #define gs_mod_i64(t, a, b, f, l) \
-    ((int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
-     : (int64_t)(b) == -1 ? (int64_t)0 \
+    (GS_UNLIKELY((int64_t)(b) == 0) ? (gs_divfail((f), (l)), (int64_t)0) \
+     : GS_UNLIKELY((int64_t)(b) == -1) ? (int64_t)0 \
      : ((t) = (int64_t)(a) % (int64_t)(b)) < 0 \
          ? (int64_t)((uint64_t)(t) + ((int64_t)(b) < 0 ? 0u - (uint64_t)(int64_t)(b) \
                                                        : (uint64_t)(int64_t)(b))) \
@@ -1812,7 +1811,6 @@ typedef struct {
     /* Holds the columns of an array of an soa struct, whose pages lie above
        the stack's top (gs_cols_place): where it was placed, its base, its
        column count and sizes, for gs_trim_memory to trim each column. */
-    int cols;
     uint8_t *colsat, *colsbase;
     int64_t colsn;
     const int64_t *colssz;
@@ -2311,7 +2309,7 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
     gs_regions[i].size = usable + gs_region_gap;
     gs_regions[i].stack = stack;
     gs_regions[i].committed = p;
-    gs_regions[i].cols = 0;
+    gs_regions[i].colsn = 0;
     gs_nregions = i + 1;  /* Publish only the initialized entry. */
 
 )GSRT"
@@ -2345,14 +2343,15 @@ R"GSRT(/* Column arrays (docs/design/soa_structs.md): the n columns of an array 
    depends on `at` and the sizes alone, so the code that builds an array in a
    place another call filled in finds its base again. */
 #define GS_MAX_COLS 32
-GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t **end,
-                              int write) {
+GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int write) {
+    gs_region *reg = NULL;
     uint8_t *e = NULL;
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
         if (at >= r->base && at < r->base + r->usable) {
+            reg = r;
             e = r->base + r->usable;
-            if (write) { r->cols = 1; r->colsat = at; r->colsn = n; r->colssz = sz; }
+            if (write) { r->colsat = at; r->colsn = n; r->colssz = sz; }
             break;
         }
     }
@@ -2381,11 +2380,8 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t
     }
     if (write) {
         for (int64_t k = 1; k < n; k++) memcpy(c[0] - 8 * k, &c[k], sizeof(uint8_t *));
-        for (long i = 0; i < gs_nregions; i++)
-            if (at >= gs_regions[i].base && at < gs_regions[i].base + gs_regions[i].usable)
-                gs_regions[i].colsbase = c[0];
+        reg->colsbase = c[0];
     }
-    *end = e;
     return c[0];
 }
 
@@ -2457,7 +2453,7 @@ GS_API uint8_t gs_trim_memory(void) {
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
         uintptr_t base = (uintptr_t)r->base, top = (uintptr_t)r->stack->top;
-        if (r->cols && (uint8_t *)top == r->colsat) {
+        if (r->colsn > 0 && (uint8_t *)top == r->colsat) {
             /* An soa array may be live here: each column keeps the pages of
                its rows, and the rest of its run is discarded. Without a note
                to say how many rows there are, the region is left alone. */
@@ -3197,8 +3193,8 @@ typedef unsigned gs_bmask;
 #define GS_BMASK_FIRST(m) gs_ctz32(m)
 
 )GSRT"
-R"GSRT(#elif !defined(__TINYC__) && defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN) && \
-    (defined(__GNUC__) || defined(__clang__))
+R"GSRT(#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #define GS_SCAN_NEON 1
 #include <arm_neon.h>
 #define GS_SSSE3
@@ -3275,7 +3271,12 @@ static GS_INLINE uint32_t gs_bmask16_neon(uint8x16_t v) {
 }
 #define GS_BMASK16(v) gs_bmask16_neon(v)
 #define GS_BMASK_DROP(m, k) ((m) >> (4 * (k)))
+#ifdef _MSC_VER
+static GS_INLINE int gs_neon_ctz64(uint64_t m) { unsigned long i; _BitScanForward64(&i, m); return (int)i; }
+#define GS_BMASK_FIRST(m) (gs_neon_ctz64(m) >> 2)
+#else
 #define GS_BMASK_FIRST(m) (__builtin_ctzll(m) >> 2)
+#endif
 
 )GSRT"
 R"GSRT(#else
@@ -4390,8 +4391,8 @@ R"GSRT(GS_API uint8_t gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len,
         gs_abort(err, file, line);
     }
     for (;;) {
-        gs_thread *t = gs_threads;
-        while (t && t->id != id) t = t->next;
+        gs_thread *t = gs_thash[(uint64_t)id % GS_THASH];
+        while (t && t->id != id) t = t->hnext;
         if (!t) break;
         gs_cond_wait(&gs_threads_done, &gs_threads_mutex);
     }
@@ -4858,11 +4859,14 @@ R"GSRT(static struct {
     gs_mutex mu;
     gs_cond wake, done;
     int64_t n;                 /* pool threads; -1 until the first loop */
+    int busy;
+    char pad_gen[64];          /* Isolate spin-read gen/waiters from lock/cond line. */
     volatile uint32_t gen;     /* monotonic loop generation (futex word on Linux) */
     volatile uint32_t waiters; /* parked worker count, to skip wake syscall when spinning */
-    int busy;
-    char pad0[64];             /* Separate hot atomic work counters from lock/cond line. */
+    volatile uint32_t caller_wait; /* caller parked on active futex (Linux) */
+    char pad0[64];             /* Isolate contended chunk counter `next`. */
     volatile int64_t next;
+    char pad_act[64];          /* Isolate completion counter `active` from `next`. */
     volatile int32_t active;
     uint8_t *msg;              /* The first abort of the loop's chunks: text, length. */
     int64_t msglen;
@@ -4879,8 +4883,9 @@ R"GSRT(/* The first iteration of chunk c of p, rounded down to a multiple of gra
 static int64_t gs_par_edge(int64_t c, int64_t p) {
     if (c <= 0) return gs_par.lo;
     if (c >= p) return gs_par.hi;
-    int64_t n = gs_par.hi - gs_par.lo;
-    int64_t e = gs_par.lo + n / p * c + n % p * c / p;
+    uint64_t n = (uint64_t)gs_par.hi - (uint64_t)gs_par.lo;
+    uint64_t uc = (uint64_t)c, up = (uint64_t)p;
+    int64_t e = (int64_t)((uint64_t)gs_par.lo + (n / up) * uc + ((n % up) * uc) / up);
     if (gs_par.grain > 1) e -= ((e % gs_par.grain) + gs_par.grain) % gs_par.grain;
     return e < gs_par.lo ? gs_par.lo : e;
 }
@@ -4953,8 +4958,10 @@ static void *gs_par_thread(void *p)
             }
             if (g == seen) {
                 #ifdef __linux__
-                    while ((g = gs_at_load32(&gs_par.gen)) == seen)
+                    __atomic_fetch_add(&gs_par.waiters, 1, __ATOMIC_SEQ_CST);
+                    while ((g = __atomic_load_n(&gs_par.gen, __ATOMIC_SEQ_CST)) == seen)
                         syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+                    __atomic_fetch_sub(&gs_par.waiters, 1, __ATOMIC_RELAXED);
                 #else
                     gs_mutex_lock(&gs_par.mu);
                     gs_par.waiters++;
@@ -4965,15 +4972,18 @@ static void *gs_par_thread(void *p)
             }
             seen = g;
             gs_par_work();
-            if (gs_at_fadd32s(&gs_par.active, -1) == 1) {
-                #ifdef __linux__
-                    syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
-                #else
+            #ifdef __linux__
+                if (__atomic_fetch_add(&gs_par.active, -1, __ATOMIC_SEQ_CST) == 1) {
+                    if (__atomic_load_n(&gs_par.caller_wait, __ATOMIC_SEQ_CST))
+                        syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+                }
+            #else
+                if (gs_at_fadd32s(&gs_par.active, -1) == 1) {
                     gs_mutex_lock(&gs_par.mu);
                     gs_cond_signal(&gs_par.done);
                     gs_mutex_unlock(&gs_par.mu);
-                #endif
-            }
+                }
+            #endif
         #else
             gs_mutex_lock(&gs_par.mu);
             while (gs_par.gen == seen) gs_cond_wait(&gs_par.wake, &gs_par.mu);
@@ -5036,7 +5046,7 @@ R"GSRT(static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
     }
     gs_mutex_lock(&gs_par.mu);
     if (gs_par.n < 0) gs_par_start();
-    if (gs_par.n == 0 || gs_par.busy || hi - lo < 2) {
+    if (gs_par.n == 0 || gs_par.busy || (uint64_t)hi - (uint64_t)lo < 2) {
         gs_mutex_unlock(&gs_par.mu);
         if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
         return 1;
@@ -5055,11 +5065,13 @@ R"GSRT(static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
         gs_at_store32s(&gs_par.active, (int32_t)gs_par.n);
         gs_par.msg = NULL;
         uint32_t next_gen = gs_par.gen + 1;
-        gs_at_store32(&gs_par.gen, next_gen);
         #ifdef __linux__
+            __atomic_store_n(&gs_par.gen, next_gen, __ATOMIC_SEQ_CST);
             gs_mutex_unlock(&gs_par.mu);
-            syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+            if (__atomic_load_n(&gs_par.waiters, __ATOMIC_SEQ_CST) > 0)
+                syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
         #else
+            gs_at_store32(&gs_par.gen, next_gen);
             if (gs_par.waiters > 0) gs_cond_broadcast(&gs_par.wake);
             gs_mutex_unlock(&gs_par.mu);
         #endif
@@ -5071,8 +5083,10 @@ R"GSRT(static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
         }
         if (rem > 0) {
             #ifdef __linux__
-                while ((rem = gs_at_load32s(&gs_par.active)) > 0)
+                __atomic_store_n(&gs_par.caller_wait, 1, __ATOMIC_SEQ_CST);
+                while ((rem = __atomic_load_n(&gs_par.active, __ATOMIC_SEQ_CST)) > 0)
                     syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAIT_PRIVATE, rem, NULL, NULL, 0);
+                __atomic_store_n(&gs_par.caller_wait, 0, __ATOMIC_RELAXED);
             #else
                 gs_mutex_lock(&gs_par.mu);
                 while (gs_at_load32s(&gs_par.active) > 0) gs_cond_wait(&gs_par.done, &gs_par.mu);
@@ -5407,12 +5421,11 @@ static int64_t gs_popcount(uint64_t x) {
 #elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX__)
     return (int64_t)__popcnt64(x);
 #else
-    int64_t n = 0;
-    while (x) {
-        x &= x - 1;
-        n++;
-    }
-    return n;
+    /* Branchless 64-bit SWAR popcount (O(1) on TinyCC & MSVC without /arch:AVX). */
+    x -= (x >> 1) & 0x5555555555555555ULL;
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (int64_t)((x * 0x0101010101010101ULL) >> 56);
 #endif
 }
 static int64_t gs_clz(uint64_t x) {
@@ -6253,13 +6266,14 @@ static uint8_t gs_os_list_dir_impl(sl_u8 path, gs_rref out, int with_kinds) {
                 if (m > 0 && m < (int)sizeof full) isd = gs_os_kind(full) == 2;
             #endif
             size_t wl = strlen(w);
-            char *buf = (char *)malloc(wl + 3);
+            char sbuf[512];
+            char *buf = (wl + 3 <= sizeof sbuf) ? sbuf : (char *)malloc(wl + 3);
             if (!buf) { ok = 0; break; }
             buf[0] = isd ? 'd' : 'f';
             buf[1] = ' ';
             memcpy(buf + 2, w, wl + 1);
             if (!gs_os_names_add(&ns, buf, wl + 2)) ok = 0;
-            free(buf);
+            if (buf != sbuf) free(buf);
             if (!ok) break;
         } else {
             if (!gs_os_names_add(&ns, w, strlen(w))) { ok = 0; break; }
@@ -6492,12 +6506,26 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
             break;
         }
     }
-    /* Final drain after process exits. */
-    DWORD got = 0;
-    while (ReadFile(out_r, buf, sizeof buf, &got, NULL) && got > 0)
-        gs_bld_append(out_stdout, buf, (int64_t)got);
-    while (ReadFile(err_r, buf, sizeof buf, &got, NULL) && got > 0)
-        gs_bld_append(out_stderr, buf, (int64_t)got);
+    /* Final drain after process exits; on timeout use non-blocking PeekNamedPipe so
+       an inherited grandchild handle cannot block ReadFile indefinitely. */
+    DWORD got = 0, avail = 0;
+    if (!timed_out) {
+        while (ReadFile(out_r, buf, sizeof buf, &got, NULL) && got > 0)
+            gs_bld_append(out_stdout, buf, (int64_t)got);
+        while (ReadFile(err_r, buf, sizeof buf, &got, NULL) && got > 0)
+            gs_bld_append(out_stderr, buf, (int64_t)got);
+    } else {
+        while (PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD want = avail > sizeof buf ? (DWORD)sizeof buf : avail;
+            if (!ReadFile(out_r, buf, want, &got, NULL) || got == 0) break;
+            gs_bld_append(out_stdout, buf, (int64_t)got);
+        }
+        while (PeekNamedPipe(err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD want = avail > sizeof buf ? (DWORD)sizeof buf : avail;
+            if (!ReadFile(err_r, buf, want, &got, NULL) || got == 0) break;
+            gs_bld_append(out_stderr, buf, (int64_t)got);
+        }
+    }
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(out_r);
@@ -6544,6 +6572,8 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         free(argv);
         return -1;
     }
+    fcntl(outp[0], F_SETFD, FD_CLOEXEC); fcntl(outp[1], F_SETFD, FD_CLOEXEC);
+    fcntl(errp[0], F_SETFD, FD_CLOEXEC); fcntl(errp[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) {
         close(outp[0]); close(outp[1]); close(errp[0]); close(errp[1]);
@@ -6590,7 +6620,8 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         struct pollfd pfds[2];
         int nf = 0, oi = -1, ei = -1;
         if (open_out) { oi = nf; pfds[nf].fd = outp[0]; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
-        if (open_err) { ei = nf; pfds[nf].fd = errp[0]; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
+)GSRT"
+R"GSRT(        if (open_err) { ei = nf; pfds[nf].fd = errp[0]; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
         int wait_ms = 50;
         if (timeout_ms > 0) {
             struct timespec now;
@@ -6606,16 +6637,15 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
             for (;;) {
                 ssize_t r = read(outp[0], buf, sizeof buf);
                 if (r > 0) gs_bld_append(out_stdout, buf, (int64_t)r);
-                else if (r == 0 || (errno != EAGAIN && errno != EINTR)) { open_out = 0; break; }
-)GSRT"
-R"GSRT(                else break;
+                else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { open_out = 0; break; }
+                else break;
             }
         }
         if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
             for (;;) {
                 ssize_t r = read(errp[0], buf, sizeof buf);
                 if (r > 0) gs_bld_append(out_stderr, buf, (int64_t)r);
-                else if (r == 0 || (errno != EAGAIN && errno != EINTR)) { open_err = 0; break; }
+                else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { open_err = 0; break; }
                 else break;
             }
         }
@@ -6877,6 +6907,20 @@ GS_API int64_t gs_html_escape_scan(sl_u8 s) {
         uint32_t bits = (uint32_t)_mm_movemask_epi8(m);
         if (bits) return i + gs_ctz((uint64_t)bits);
     }
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+    uint8x16_t vlt = vdupq_n_u8('<');
+    uint8x16_t vgt = vdupq_n_u8('>');
+    uint8x16_t vam = vdupq_n_u8('&');
+    uint8x16_t vdq = vdupq_n_u8('"');
+    uint8x16_t vsq = vdupq_n_u8('\'');
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t v = vld1q_u8(p + i);
+        uint8x16_t m = vorrq_u8(
+            vorrq_u8(vceqq_u8(v, vlt), vceqq_u8(v, vgt)),
+            vorrq_u8(vceqq_u8(v, vam), vorrq_u8(vceqq_u8(v, vdq), vceqq_u8(v, vsq))));
+        uint32_t bits = gs_neon_pack16(m);
+        if (bits) return i + gs_ctz((uint64_t)bits);
+    }
 #endif
     for (; i < n; i++) {
         uint8_t c = p[i];
@@ -6902,23 +6946,29 @@ GS_API int64_t gs_http_find_crlf(sl_u8 s) {
 
 )GSRT"
 R"GSRT(/* 16-byte SIMD table lookup (`pshufb` / `vqtbl1q_u8` / portable fallback).
+   Uses runtime CPUID (`gs_cpu_ssse3` + `GS_SSSE3`) on x86-64 so MSVC and default
+   x86-64 builds execute hardware `pshufb` without requiring `-mssse3` globally.
    For each byte k < min(idx.len, out.len):
      out[k] = (idx[k] & 0x80) ? 0 : lut[idx[k] & 15]
    Requires lut.len >= 16. */
-#if !defined(__TINYC__) && defined(__SSSE3__)
-#include <tmmintrin.h>
+#ifdef GS_SCAN_SSE2
+static GS_SSSE3 int64_t gs_lut16_ssse3(const uint8_t *lut, const uint8_t *idx, uint8_t *out, int64_t n) {
+    int64_t i = 0;
+    __m128i v_lut = _mm_loadu_si128((const __m128i *)lut);
+    for (; i + 16 <= n; i += 16) {
+        __m128i v_idx = _mm_loadu_si128((const __m128i *)(idx + i));
+        __m128i v_res = _mm_shuffle_epi8(v_lut, v_idx);
+        _mm_storeu_si128((__m128i *)(out + i), v_res);
+    }
+    return i;
+}
 #endif
 GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out) {
     if (lut.len < 16) return;
     int64_t n = idx.len < out.len ? idx.len : out.len;
     int64_t i = 0;
-#if !defined(__TINYC__) && defined(__SSSE3__)
-    __m128i v_lut = _mm_loadu_si128((const __m128i *)lut.data);
-    for (; i + 16 <= n; i += 16) {
-        __m128i v_idx = _mm_loadu_si128((const __m128i *)(idx.data + i));
-        __m128i v_res = _mm_shuffle_epi8(v_lut, v_idx);
-        _mm_storeu_si128((__m128i *)(out.data + i), v_res);
-    }
+#ifdef GS_SCAN_SSE2
+    if (n >= 16 && gs_cpu_ssse3) i = gs_lut16_ssse3(lut.data, idx.data, out.data, n);
 #elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
     uint8x16_t v_lut = vld1q_u8(lut.data);
     uint8x16_t v_mask = vdupq_n_u8(0x8F);

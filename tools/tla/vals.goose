@@ -32,7 +32,7 @@ let V_MVAL = 5;
 // initial states (the Init of a refinement), not an invariant.
 let INIT_PRED: i64 = 1048576;
 
-struct VH { k: i64, off: i64, len: i64, h: u64 }
+struct VH { off: i64, h: u64, k: u32, len: u32 }
 var vh: VH[>..] = [];
 var words: u32[>..<] = [];
 var sbytes: u8[>..<] = [];
@@ -80,7 +80,7 @@ fn intern(k: i64, off: i64, len: i64) -> i64 {
         }
         i = (i + 1) & mask;
     }
-    vh.push(VH { k: k, off: off, len: len, h: h });
+    vh.push(VH { off: off, h: h, k: k as! u32, len: len as! u32 });
     let id = vh.len - 1;
     if vh.len * 2 > vtab.len {
         let n = vtab.len * 2;
@@ -112,11 +112,15 @@ fn mk_mval(s: const u8[:]) -> i64 {
 // The set of the ids in tmp[mark..]: sorted, deduplicated, tmp popped back.
 fn mk_set(mark: i64) -> i64 {
     let n = tmp.len - mark;
-    for i in 1..n {             // insertion sort: sets here are small
-        let x = tmp[mark + i];
-        var j = i - 1;
-        while j >= 0 && tmp[mark + j] > x { tmp[mark + j + 1] = tmp[mark + j]; j -= 1; }
-        tmp[mark + j + 1] = x;
+    if n > 32 {
+        sort(tmp[mark..]);
+    } else {
+        for i in 1..n {             // insertion sort for small sets
+            let x = tmp[mark + i];
+            var j = i - 1;
+            while j >= 0 && tmp[mark + j] > x { tmp[mark + j + 1] = tmp[mark + j]; j -= 1; }
+            tmp[mark + j + 1] = x;
+        }
     }
     let off = words.len;
     var last: i64 = -1;
@@ -149,18 +153,20 @@ fn mk_fun(mark: i64) -> i64 {
     return intern(V_FUN, off, words.len - off);
 }
 
-fn set_has(s: i64, x: i64) -> bool {
+fn set_pos(s: i64, x: i64) -> i64 {
     var lo: i64 = 0;
     var hi = vlen(s);
     let off = vh[s].off;
     while lo < hi {
         let m = (lo + hi) / 2;
         let y = words[off + m] as i64;
-        if y == x { return true; }
+        if y == x { return m; }
         if y < x { lo = m + 1; } else { hi = m; }
     }
-    return false;
+    return -1;
 }
+
+fn set_has(s: i64, x: i64) -> bool { return set_pos(s, x) >= 0; }
 
 // f[x] for a function value, -1 when x is not in the domain.
 fn fun_at(f: i64, x: i64) -> i64 {
@@ -176,9 +182,9 @@ fn fun_at(f: i64, x: i64) -> i64 {
     return -1;
 }
 
-// op 0 union, 1 intersection, 2 difference; a merge of two sorted runs.
+// op 0 union, 1 intersection, 2 difference; direct merge of two sorted runs into `words`.
 fn set_op(a: i64, b: i64, op: i64) -> i64 {
-    let mark = tmp.len;
+    let off = words.len;
     var i: i64 = 0;
     var j: i64 = 0;
     let na = vlen(a);
@@ -186,11 +192,11 @@ fn set_op(a: i64, b: i64, op: i64) -> i64 {
     while i < na || j < nb {
         let x = if i < na { velem(a, i) } else { 9223372036854775807 };
         let y = if j < nb { velem(b, j) } else { 9223372036854775807 };
-        if x == y { if op != 2 { tmp.push(x); } i += 1; j += 1; }
-        else if x < y { if op != 1 { tmp.push(x); } i += 1; }
-        else { if op == 0 { tmp.push(y); } j += 1; }
+        if x == y { if op != 2 { words.push(x as! u32); } i += 1; j += 1; }
+        else if x < y { if op != 1 { words.push(x as! u32); } i += 1; }
+        else { if op == 0 { words.push(y as! u32); } j += 1; }
     }
-    return mk_set(mark);
+    return intern(V_SET, off, words.len - off);
 }
 
 // a with x added (add) or removed: one copy of the run, no singleton set, no merge.
@@ -273,12 +279,20 @@ recursive fn fmt(v: i64) {
 fn fun_with(f: i64, key: i64, val: i64) -> i64 {
     if vk(f) != V_FUN { return -1; }
     let n = vlen(f) / 2;
+    let foff = vh[f].off;
+    var lo: i64 = 0;
+    var hi = n;
     var p: i64 = -1;
-    for j in 0..n { if velem(f, 2 * j) == key { p = j; break; } }
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        let k = words[foff + 2 * m] as i64;
+        if k == key { p = m; break; }
+        if k < key { lo = m + 1; } else { hi = m; }
+    }
     if p < 0 { return -1; }
-    if velem(f, 2 * p + 1) == val { return f; }
+    if words[foff + 2 * p + 1] == val { return f; }
     let off = words.len;
-    for j in 0..2 * n { words.push(velem(f, j) as! u32); }
+    for j in 0..2 * n { words.push(words[foff + j]); }
     words[off + 2 * p + 1] = val as! u32;
     return intern(V_FUN, off, 2 * n);
 }

@@ -1,4 +1,4 @@
-// Thread-per-core async HTTP I/O package (`io_uring`+`kTLS` on Linux, `WSAPoll` on Windows, `poll` elsewhere).
+// Thread-per-core async HTTP I/O package (`epoll`+`kTLS` on Linux, `WSAPoll` on Windows, `poll` elsewhere).
 namespace http_io;
 
 const EV_ACCEPT: i64 = 1;
@@ -57,7 +57,7 @@ fn enable_ktls(fd: i64, is_tx: bool, key: const u8[:], iv: const u8[:], salt: co
 }
 fn backend_name(h: i64) -> const u8[:] {
     return match hio_native::backend(h) {
-        1 => "linux-io_uring+epoll+ktls",
+        1 => "linux-epoll+ktls",
         2 => "linux-epoll",
         3 => "windows-wsapoll",
         _ => "posix-poll",

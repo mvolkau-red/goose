@@ -239,8 +239,7 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
    reported as the fault handler reports an overrun into the guard gap. */
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
 /* Where the columns of an array of an soa struct go (runtime_impl.h). */
-GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t **end,
-                              int write);
+GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int write);
 /* The arrays a trim_memory below this call may find live (runtime_impl.h). */
 GS_API int gs_cols_mark(void);
 GS_API void gs_cols_note(const void *h);
@@ -587,7 +586,7 @@ static int gs_memeq(const void *a, const void *b, size_t n) {
 #define GS_DIVS(T, a, b, f, l) \
     (GS_LIKELY((T)(b) != 0) ? (T)((int64_t)(T)(a) / (int64_t)(T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_MODS(T, t, a, b, f, l) \
-    ((T)(b) == 0 ? (gs_divfail((f), (l)), (T)0) \
+    (GS_UNLIKELY((T)(b) == 0) ? (gs_divfail((f), (l)), (T)0) \
      : (T)(((t) = (int64_t)(T)(a) % (int64_t)(T)(b)) < 0 \
                ? (t) + ((T)(b) < 0 ? -(int64_t)(T)(b) : (int64_t)(T)(b)) : (t)))
 
@@ -603,14 +602,14 @@ static int gs_memeq(const void *a, const void *b, size_t n) {
 #define gs_mod_i16(t, a, b, f, l) GS_MODS(int16_t, t, a, b, f, l)
 #define gs_mod_i32(t, a, b, f, l) GS_MODS(int32_t, t, a, b, f, l)
 #define gs_div_i64(a, b, f, l) \
-    ((int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
-     : (int64_t)(a) == INT64_MIN && (int64_t)(b) == -1 ? (gs_divovf((f), (l)), (int64_t)0) \
+    (GS_UNLIKELY((int64_t)(b) == 0) ? (gs_divfail((f), (l)), (int64_t)0) \
+     : GS_UNLIKELY((int64_t)(a) == INT64_MIN && (int64_t)(b) == -1) ? (gs_divovf((f), (l)), (int64_t)0) \
      : (int64_t)(a) / (int64_t)(b))
 /* i64.min % -1 would trap, and is exactly 0 as every x % -1 is; |b| is
    unsigned, so a divisor of i64.min (unrepresentable negated) works. */
 #define gs_mod_i64(t, a, b, f, l) \
-    ((int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
-     : (int64_t)(b) == -1 ? (int64_t)0 \
+    (GS_UNLIKELY((int64_t)(b) == 0) ? (gs_divfail((f), (l)), (int64_t)0) \
+     : GS_UNLIKELY((int64_t)(b) == -1) ? (int64_t)0 \
      : ((t) = (int64_t)(a) % (int64_t)(b)) < 0 \
          ? (int64_t)((uint64_t)(t) + ((int64_t)(b) < 0 ? 0u - (uint64_t)(int64_t)(b) \
                                                        : (uint64_t)(int64_t)(b))) \

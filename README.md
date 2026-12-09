@@ -530,8 +530,8 @@ build/goose samples/01_tour.goose
 Or build an executable, which is written beside the source. The compiler
 finds a C compiler on the machine (`goose toolchain` shows which one) and
 links the generated C with the runtime and any native modules the program
-uses, including graphics. Programs that use threads must be built this way,
-since TinyCC cannot place thread-local storage.
+uses, including graphics. `goose run` runs single-threaded and threaded programs
+in-process via TinyCC (use `goose build -O2` for optimized binaries and benchmarks).
 
 ```bash
 build/goose build samples/01_tour.goose && samples/01_tour
@@ -594,15 +594,12 @@ has the configuration for Neovim, Helix and Emacs.
   order, from a tour of the language to a JSON parser, a threaded Mandelbrot, a
   file tree built from two pools, a spinning cube on the GPU, thousands of
   boxes raining into a heap and a to-do list in windows of widgets.
-* [Standard library](docs/stdlib.md): fourteen modules, all written in readable
-  Goose under `stdlib/`. They include `gfx` for graphics on SDL3's GPU API ([how
-  it is built](https://github.com/aardappel/goose_gfx/blob/main/docs/gfx.md))
-  and `physics` for rigid body physics on Box3D ([how it is
-  built](https://github.com/aardappel/goose_physics/blob/main/docs/physics.md)).
-  The `ui` module provides fonts, [text rendering and game
-  HUDs](docs/stdlib.md#text-rendering-and-game-huds). It also provides windows
-  and widgets on Nuklear, drawn through gfx ([how it is
-  built](https://github.com/aardappel/goose_gfx/blob/main/docs/ui.md)).
+* [Standard library](docs/stdlib.md): forty-three modules, all written in readable
+  Goose under `stdlib/`. They include core collections (`dictionary`, `ordered_dictionary`,
+  `string_dictionary`, `slot_pool`, `slice_pool`, `bits`), SWAR/formats (`swar`, `json`, `csv`,
+  `dust`, `base64`, `regex`), web/crypto (`http`, `html`, `sse`, `datastar`, `dmax`, `crypto`),
+  verification (`tla`, `sim`, `linearizability`, `egraph`, `cap`, `checks`, `instrument`, `test`),
+  and native packages (`gfx` on SDL3 GPU, `physics` on Box3D, `ui` on Nuklear, `audio`, `sqlite`, `tcp`, `http_io`).
 * [The command line](docs/command_line.md): every command and option of
   `goose`, from running and building to writing the C yourself, the
   formatter and the language server.

@@ -90,13 +90,19 @@ struct Builder {
 
     // Runs `argv`, `what` being what it does ("compiling the runtime"), with
     // its output kept in `logfile`. False when it failed, after saying so.
-    bool Run(const vector<string> &argv, const string &what, const string &logfile) const {
-        if (opts.dryrun || opts.verbose) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
+    bool Run(const vector<string> &argv, const string &what, const string &logfile,
+             bool use_progress = true) const {
+        if (opts.dryrun || opts.verbose) {
+            if (use_progress) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
+            else ProgressPrint(CommandLineText(argv));
+        }
         if (opts.dryrun) return true;
-        fflush(msgs);
+        if (use_progress) fflush(msgs);
         ProcessResult r;
-        {
+        if (use_progress) {
             ProgressStep step(what);
+            r = RunProcess(argv, "", opts.verbose);
+        } else {
             r = RunProcess(argv, "", opts.verbose);
         }
         if (!logfile.empty()) WriteFileMakingDirs(logfile, r.output);
@@ -136,20 +142,7 @@ struct Builder {
             argv.push_back("-o");
             argv.push_back(obj);
         }
-        if (use_progress) return Run(argv, what, logfile);
-        if (opts.verbose || opts.dryrun)
-            ProgressPrint(CommandLineText(argv));
-        if (opts.dryrun) return true;
-        auto r = RunProcess(argv, "", opts.verbose);
-        if (!logfile.empty()) WriteFileMakingDirs(logfile, r.output);
-        if (r.started && r.code == 0) return true;
-        auto msg = cat(what, " failed", r.started ? cat(" (exit ", r.code, ")") : string(), ":\n    ",
-                       CommandLineText(argv), "\n");
-        if (!opts.verbose) msg += r.output;
-        if (!logfile.empty())
-            Append(msg, msg.back() == '\n' ? "" : "\n", "(the output is in ", logfile, ")");
-        ProgressPrint(msg);
-        return false;
+        return Run(argv, what, logfile, use_progress);
     }
 
     // Links `objects` and the system libraries `libs` (LibFlag spellings)
@@ -281,19 +274,7 @@ inline string RuntimeObject(const Builder &b) {
     return obj;
 }
 
-// 128-bit FNV-1a-style content hash (two independent 64-bit lanes) for
-// content-addressed shard object caching.
-inline string Hex16(string_view a, string_view b = "", string_view c = "") {
-    auto mix = [](uint64_t h, string_view s) {
-        for (auto ch : s) h = (h ^ (uint8_t)ch) * 1099511628211ull;
-        return (h ^ 0xFFull) * 1099511628211ull;
-    };
-    uint64_t h1 = mix(mix(mix(14695981039346656037ull, a), b), c);
-    uint64_t h2 = mix(mix(mix(1099511628211ull ^ 0x9e3779b97f4a7c15ull, c), a), b);
-    char buf[33];
-    snprintf(buf, sizeof buf, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
-    return buf;
-}
+// Hex16 is defined in utils.h.
 
 inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, const string &output) {
     auto exe = opts.exe;
@@ -348,15 +329,15 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     if (!opts.fast) {
         string prev;
         if (!LoadFile(common_hash_path, prev) || prev != common_hash) {
-            if (!WriteFileMakingDirs(common_path, sp.common_h))
+            if (!WriteFileAtomic(common_path, sp.common_h))
                 throw CompileError { cat("cannot write ", common_path) };
-            WriteFileMakingDirs(common_hash_path, common_hash);
+            WriteFileAtomic(common_hash_path, common_hash);
         }
     }
 
     struct ShardJob {
         string stem;
-        string body;
+        string_view body;
         bool is_main;
         string objpath;
     };
@@ -402,8 +383,14 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
 
     // Unique per-invocation nonce so concurrent `goose build` processes never
     // clobber each other's temporary .tmp.o files under GOOSE_HOME/build/obj/.
-    auto nonce = (unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count()
-                 ^ (unsigned long long)(uintptr_t)&jobs;
+    auto nonce = ((unsigned long long)std::random_device{}() << 32) | std::random_device{}();
+    auto publish_obj = [](const string &tmp, const string &dst) -> bool {
+        auto rec = RenamePath(tmp, dst);
+        if (!rec) return true;
+        std::error_code remec;
+        filesystem::remove(filesystem::path(tmp), remec);
+        return PathExists(dst);   // Another concurrent builder already published identical content.
+    };
 
     if (!missing.empty()) {
         std::error_code ec;
@@ -433,7 +420,10 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                     ProgressPrint(cat("compiling ", j.stem, " failed:\n", err));
                     return 1;
                 }
-                RenamePath(tmp, j.objpath);
+                if (!publish_obj(tmp, j.objpath)) {
+                    ProgressPrint(cat("publishing ", j.objpath, " failed"));
+                    return 1;
+                }
             }
         } else {
             // Parallel compilation across CPU cores via the system C compiler.
@@ -454,8 +444,8 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                             std::error_code tec;
                             filesystem::create_directories(filesystem::path(j.objpath).parent_path(), tec);
                             auto cpath = cat(builddir, "/", j.stem, ".c");
-                            string csrc = j.is_main ? j.body : cat("#include \"gs_shard_common.h\"\n", j.body);
-                            if (!WriteFileMakingDirs(cpath, csrc)) { failed = true; break; }
+                            string csrc = j.is_main ? string(j.body) : cat("#include \"gs_shard_common.h\"\n", j.body);
+                            if (!WriteFileAtomic(cpath, csrc)) { failed = true; break; }
                             auto tmp = cat(j.objpath, ".", nonce, ".", t, ".tmp.", objext);
                             auto log = cat(builddir, "/", j.stem, ".log");
                             if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, {}, false)) {
@@ -463,7 +453,10 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                                 failed = true;
                                 break;
                             }
-                            RenamePath(tmp, j.objpath);
+                            if (!publish_obj(tmp, j.objpath)) {
+                                failed = true;
+                                break;
+                            }
                         }
                     } catch (...) {
                         failed = true;
@@ -480,7 +473,12 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     for (auto &j : jobs) objects.push_back(j.objpath);
     objects.push_back(rtobj);
     if (opts.fast && tc.style != "msvc") {
-        auto support = cat(tcc_libpath, "/libtcc1.a");
+        #ifdef _WIN32
+            auto support = cat(tcc_libpath, "/lib/libtcc1.a");
+            if (!PathExists(support)) support = cat(tcc_libpath, "/libtcc1.a");
+        #else
+            auto support = cat(tcc_libpath, "/libtcc1.a");
+        #endif
         if (PathExists(support)) objects.push_back(support);
     }
 

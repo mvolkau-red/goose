@@ -14,34 +14,15 @@ import derive;
 // escaped. Most strings have none of those, and go out in one piece.
 fn format_string(out: u8[>..]&, s: u8[:]) {
     out.push('"');
-    if plain(s) { out.append(s); } else { format_escaped(out, s); }
+    format_escaped(out, s);
     out.push('"');
 }
 
 // An object key and its colon.
 fn format_key(out: u8[>..]&, key: u8[:]) {
     out.push('"');
-    if plain(key) { out.append(key); } else { format_escaped(out, key); }
+    format_escaped(out, key);
     out.append("\":");
-}
-
-// Whether s holds nothing a JSON string escapes (8-byte SWAR scan + scalar tail).
-fn plain(s: u8[:]) -> bool {
-    let ctl = swar::broadcast8(0x20);
-    let qt = swar::broadcast8('"');
-    let bs = swar::broadcast8('\\');
-    var i: i64 = 0;
-    while i + 8 <= s.len {
-        let w = load_le64(s, i);
-        if (swar::lt8(w, ctl) | swar::eq8(w, qt) | swar::eq8(w, bs)) != 0 { return false; }
-        i += 8;
-    }
-    while i < s.len {
-        let c = s[i];
-        if c < 0x20 || c == '"' || c == '\\' { return false; }
-        i += 1;
-    }
-    return true;
 }
 
 // s with its quotes, backslashes and control characters escaped (8-byte SWAR clean-span skip).
@@ -50,7 +31,7 @@ fn format_escaped(out: u8[>..]&, s: u8[:]) {
     let qt = swar::broadcast8('"');
     let bs = swar::broadcast8('\\');
     var start: i64 = 0;
-    var i: i64 = 0;
+    var i:     i64 = 0;
     while i < s.len {
         while i + 8 <= s.len {
             let w = load_le64(s, i);
@@ -341,11 +322,13 @@ fn scan_string(text: u8[:], at: i64) -> i64, bool {
 }
 
 // Whether every escape in text[from..to], the body of a string, is one of
-// \" \\ \/ \b \f \n \r \t \uXXXX.
+// \" \\ \/ \b \f \n \r \t \uXXXX (SIMD `find_byte` skip between escapes).
 fn valid_escapes(text: u8[:], from: i64, to: i64) -> bool {
     var pos = from;
     while pos < to {
-        if text[pos] != '\\' { pos++; continue; }
+        let hit = find_byte(text[pos..to], '\\');
+        if hit < 0 { return true; }
+        pos += hit;
         guard pos + 1 < to else { return false; }
         let e = text[pos + 1];
         if e == 'u' {
@@ -364,14 +347,22 @@ fn valid_escapes(text: u8[:], from: i64, to: i64) -> bool {
 }
 
 // The escaped string text[at..end] decoded onto the end of out, and false
-// if an escape is malformed.
+// if an escape is malformed (bulk-copies unescaped runs via `find_byte`).
 fn decode_string(text: u8[:], at: i64, end: i64, out: u8[>..]&) -> const u8[:], bool {
     let first = out.len;
     var pos = at;
     while pos < end {
-        let c = text[pos];
+        let hit = find_byte(text[pos..end], '\\');
+        if hit < 0 {
+            out.append(text[pos..end]);
+            break;
+        }
+        if hit > 0 {
+            out.append(text[pos..pos + hit]);
+            pos += hit;
+        }
         pos++;
-        if c != '\\' { out.push(c); continue; }
+        guard pos < end else { return out[first..], false; }
         let e = text[pos];
         pos++;
         if e == '"' || e == '\\' || e == '/' { out.push(e); }
@@ -989,7 +980,15 @@ fn ::read_value(f: json::Json&, v: u16&) { v = json::read_ranged(f, 0, 65535) as
 fn ::read_value(f: json::Json&, v: u32&) { v = json::read_ranged(f, 0, 4294967295) as! u32; }
 // shortcut: a u64 above the i64 range does not read, since read_int is an i64; upgrade with a u64 scanner.
 fn ::read_value(f: json::Json&, v: u64&) { v = json::read_ranged(f, 0, 9223372036854775807) as! u64; }
-fn ::read_value(f: json::Json&, v: f32&) { v = f.r.read_number() as f32; }
+fn ::read_value(f: json::Json&, v: f32&) {
+    let x = f.r.read_number();
+    if x < -3.4028234663852886e38 || x > 3.4028234663852886e38 {
+        json::fail(f.r, "f32 out of range");
+        v = 0.0;
+        return;
+    }
+    v = x as f32;
+}
 fn ::read_value(f: json::Json&, v: f64&) { v = f.r.read_number(); }
 fn ::read_value(f: json::Json&, v: bool&) { v = f.r.read_bool(); }
 

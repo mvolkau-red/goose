@@ -72,18 +72,7 @@ fn rt_powerset(s: i64) -> i64 {
 }
 
 // Index of element id `x` in sorted universe set `u`, or -1 if absent.
-fn rt_kpos(u: i64, x: i64) -> i64 {
-    var lo: i64 = 0;
-    var hi = vlen(u);
-    let off = vh[u].off;
-    while lo < hi {
-        let m = (lo + hi) / 2;
-        let y = words[off + m] as i64;
-        if y == x { return m; }
-        if y < x { lo = m + 1; } else { hi = m; }
-    }
-    return -1;
-}
+fn rt_kpos(u: i64, x: i64) -> i64 { return set_pos(u, x); }
 
 // Reconstructs the interned V_SET value for bitmask `m` over universe set `u`.
 fn rt_mask_to_set(m: u64, u: i64) -> i64 {

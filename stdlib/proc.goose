@@ -37,26 +37,14 @@ fn run_args(av: (const u8[:])[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
 
 // Convenience helpers for common 1-to-4-argument invocations.
 fn run2(a0: const u8[:], a1: const u8[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
-    var argv: u8[>..] = [];
-    push_arg(argv, a0);
-    push_arg(argv, a1);
-    return exec_raw(argv, "", "", 0, out, err);
+    return run_args([a0, a1], out, err);
 }
 
 fn run3(a0: const u8[:], a1: const u8[:], a2: const u8[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
-    var argv: u8[>..] = [];
-    push_arg(argv, a0);
-    push_arg(argv, a1);
-    push_arg(argv, a2);
-    return exec_raw(argv, "", "", 0, out, err);
+    return run_args([a0, a1, a2], out, err);
 }
 
 fn run4(a0: const u8[:], a1: const u8[:], a2: const u8[:], a3: const u8[:],
         out: u8[>..]&, err: u8[>..]&) -> i64 {
-    var argv: u8[>..] = [];
-    push_arg(argv, a0);
-    push_arg(argv, a1);
-    push_arg(argv, a2);
-    push_arg(argv, a3);
-    return exec_raw(argv, "", "", 0, out, err);
+    return run_args([a0, a1, a2, a3], out, err);
 }

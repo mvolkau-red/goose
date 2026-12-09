@@ -33,12 +33,11 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
                 pos++;
                 let start = pos;
                 loop {
-                    guard pos < text.len else { return false; }
-                    if text[pos] == '"' {
-                        if pos + 1 < text.len && text[pos + 1] == '"' { pos += 2; continue; }
-                        break;
-                    }
-                    pos++;
+                    let hit = find_byte(text[pos..], '"');
+                    guard hit >= 0 else { return false; }
+                    pos += hit;
+                    if pos + 1 < text.len && text[pos + 1] == '"' { pos += 2; continue; }
+                    break;
                 }
                 fields.push(text[start..pos]);
                 pos++;
@@ -71,18 +70,20 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
 // (with bit 31 set for row-ending fields) without per-field slice allocations.
 // Uses branchless `swar::prefix_xor64` quote masks on blocks containing quotes.
 fn scan_tape(text: const u8[:], sep: u8, col_ends: u32[>..]&) {
+    assert(sep != '"' && sep != '\n' && sep != '\r');
+    assert(text.len < 2147483648);
     var sep_ch: u8[1] = [sep];
     let sep_set = byte_set(sep_ch[..]);
     let nl_set = byte_set("\n");
     let qt_set = byte_set("\"");
     var in_quote_carry: u64 = 0;
-    var off: i64 = 0;
+    var off:            i64 = 0;
     while off < text.len {
         let qm = byte_mask64(text[off..], qt_set);
         let sm = byte_mask64(text[off..], sep_set);
         let nm = byte_mask64(text[off..], nl_set);
         var real_sep: u64 = 0;
-        var real_nl: u64 = 0;
+        var real_nl:  u64 = 0;
         if (qm | in_quote_carry) == 0 {
             // Unquoted fast path (95%+ of real CSVs): zero quote state machine!
             real_sep = sm;

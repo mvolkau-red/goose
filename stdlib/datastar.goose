@@ -11,11 +11,13 @@ fn patch_elements(out: u8[>..]&, elements_html: const u8[:],
                   selector: const u8[:] = "", mode: const u8[:] = "") {
     out.append("event: datastar-patch-elements\n");
     if selector.len > 0 {
+        assert(find_byte(selector, '\r') < 0 && find_byte(selector, '\n') < 0);
         out.append("data: selector ");
         out.append(selector);
         out.push('\n');
     }
     if mode.len > 0 {
+        assert(find_byte(mode, '\r') < 0 && find_byte(mode, '\n') < 0);
         out.append("data: mode ");
         out.append(mode);
         out.push('\n');
@@ -33,6 +35,7 @@ fn patch_signals(out: u8[>..]&, signals_json: const u8[:], only_if_missing: bool
 }
 
 fn remove_elements(out: u8[>..]&, selector: const u8[:]) {
+    assert(find_byte(selector, '\r') < 0 && find_byte(selector, '\n') < 0);
     out.append("event: datastar-patch-elements\ndata: mode remove\ndata: selector ");
     out.append(selector);
     out.append("\n\n");

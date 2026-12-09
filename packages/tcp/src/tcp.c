@@ -288,9 +288,7 @@ static uint64_t tcp_deadline(int64_t timeout_ms) {
 
 /* The descriptor tcp::watch registered for this thread (a worker's mail_fd()), or -1.
    An idle read wait (recv, accept) also watches it and gives way when it is readable. */
-#ifdef _WIN32
-static int tcp_wake = -1;
-#else
+#ifndef _WIN32
 static __thread int tcp_wake = -1;
 #endif
 int64_t goose_tcp_watch(int64_t fd) {

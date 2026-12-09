@@ -226,7 +226,6 @@ typedef struct {
     /* Holds the columns of an array of an soa struct, whose pages lie above
        the stack's top (gs_cols_place): where it was placed, its base, its
        column count and sizes, for gs_trim_memory to trim each column. */
-    int cols;
     uint8_t *colsat, *colsbase;
     int64_t colsn;
     const int64_t *colssz;
@@ -688,7 +687,7 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
     gs_regions[i].size = usable + gs_region_gap;
     gs_regions[i].stack = stack;
     gs_regions[i].committed = p;
-    gs_regions[i].cols = 0;
+    gs_regions[i].colsn = 0;
     gs_nregions = i + 1;  /* Publish only the initialized entry. */
 
     /* Region bases agree in their low 16 or more address bits (Windows
@@ -720,14 +719,15 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
    depends on `at` and the sizes alone, so the code that builds an array in a
    place another call filled in finds its base again. */
 #define GS_MAX_COLS 32
-GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t **end,
-                              int write) {
+GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int write) {
+    gs_region *reg = NULL;
     uint8_t *e = NULL;
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
         if (at >= r->base && at < r->base + r->usable) {
+            reg = r;
             e = r->base + r->usable;
-            if (write) { r->cols = 1; r->colsat = at; r->colsn = n; r->colssz = sz; }
+            if (write) { r->colsat = at; r->colsn = n; r->colssz = sz; }
             break;
         }
     }
@@ -756,11 +756,8 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, uint8_t
     }
     if (write) {
         for (int64_t k = 1; k < n; k++) memcpy(c[0] - 8 * k, &c[k], sizeof(uint8_t *));
-        for (long i = 0; i < gs_nregions; i++)
-            if (at >= gs_regions[i].base && at < gs_regions[i].base + gs_regions[i].usable)
-                gs_regions[i].colsbase = c[0];
+        reg->colsbase = c[0];
     }
-    *end = e;
     return c[0];
 }
 
@@ -827,7 +824,7 @@ GS_API uint8_t gs_trim_memory(void) {
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
         uintptr_t base = (uintptr_t)r->base, top = (uintptr_t)r->stack->top;
-        if (r->cols && (uint8_t *)top == r->colsat) {
+        if (r->colsn > 0 && (uint8_t *)top == r->colsat) {
             /* An soa array may be live here: each column keeps the pages of
                its rows, and the rest of its run is discarded. Without a note
                to say how many rows there are, the region is left alone. */
@@ -1524,8 +1521,8 @@ typedef unsigned gs_bmask;
 #define GS_BMASK_DROP(m, k) ((m) >> (k))
 #define GS_BMASK_FIRST(m) gs_ctz32(m)
 
-#elif !defined(__TINYC__) && defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN) && \
-    (defined(__GNUC__) || defined(__clang__))
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #define GS_SCAN_NEON 1
 #include <arm_neon.h>
 #define GS_SSSE3
@@ -1594,7 +1591,12 @@ static GS_INLINE uint32_t gs_bmask16_neon(uint8x16_t v) {
 }
 #define GS_BMASK16(v) gs_bmask16_neon(v)
 #define GS_BMASK_DROP(m, k) ((m) >> (4 * (k)))
+#ifdef _MSC_VER
+static GS_INLINE int gs_neon_ctz64(uint64_t m) { unsigned long i; _BitScanForward64(&i, m); return (int)i; }
+#define GS_BMASK_FIRST(m) (gs_neon_ctz64(m) >> 2)
+#else
 #define GS_BMASK_FIRST(m) (__builtin_ctzll(m) >> 2)
+#endif
 
 #else
 static void gs_scan_init(void) {}

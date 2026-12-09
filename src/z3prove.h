@@ -78,11 +78,18 @@ struct ContractProver {
     map<FnSpec *, Z3_func_decl> ufs;
     map<VarDef *, Z3_ast> const_globals;
 
+    string cache_dir;
+    string z3_ver;
+    Z3_symbol rlimit_sym;
+
     ContractProver(Ast &_ast, unsigned _rlimit, bool _report, FILE *_out)
         : ast(_ast), rlimit(_rlimit), report(_report), out(_out) {
         auto cfg = Z3_mk_config();
         c = Z3_mk_context(cfg);   // terms live as long as the context
         Z3_del_config(cfg);
+        cache_dir = Z3CacheDir();
+        z3_ver = Z3_get_full_version();
+        rlimit_sym = Z3_mk_string_symbol(c, "rlimit");
         for (auto g : ast.globals) {
             if (!g || !g->isconst || g->defs.size() != 1 || g->inits.size() != 1) continue;
             auto vd = g->defs[0];
@@ -638,6 +645,7 @@ struct ContractProver {
             res = nullptr;
         }
         pure_inline_depth--;
+        if (!st.pc.empty()) res = nullptr;
         dry = saved_dry;
         st = std::move(saved_st);
         return res;
@@ -670,7 +678,8 @@ struct ContractProver {
                 else d.text = msg;
                 ast.Report(d);
             };
-            if (sp->params.size() != 2 || sp->rets.size() != 1 ||
+            if (!(pure && pure->IsPure(sp)) ||
+                sp->params.size() != 2 || sp->rets.size() != 1 ||
                 !SortOf(sp->params[0]->type) || !SortOf(sp->params[1]->type) || !SortOf(sp->rets[0]) ||
                 SortOf(sp->params[0]->type) != SortOf(sp->params[1]->type) ||
                 SortOf(sp->params[0]->type) != SortOf(sp->rets[0])) {
@@ -975,7 +984,7 @@ struct ContractProver {
                         arr = Target(id->vdef);
                         auto old = LenOf(arr);
                         auto one = Z3_mk_int64(c, 1, Z3_get_sort(c, old));
-                        auto arg = [&]() { return call->args.size() > first ? To64(E(call->args[first]), call->args[first]) : nullptr; };
+                        auto arg = [&]() { return first < av.size() && first < call->args.size() ? To64(av[first], call->args[first]) : nullptr; };
                         if (b == B_PUSH) newlen = Z3_mk_bvadd(c, old, one);
                         else if (b == B_POP) newlen = Z3_mk_bvsub(c, old, one);   // pop on empty aborts
                         else if (b == B_CLEAR) newlen = Z3_mk_int64(c, 0, Z3_get_sort(c, old));
@@ -984,6 +993,8 @@ struct ContractProver {
                     }
                 }
                 ForgetEffects();
+                if (auto dot = Is<Dot>(call->callee))
+                    if (auto v = RootVar(dot->obj)) EraseVar(Target(v));
                 for (auto a : call->args)   // an argument passed by reference may be written
                     if (auto v = RootVar(a)) EraseVar(Target(v));
                 if (arr) st.arrs.erase(arr);
@@ -1033,13 +1044,11 @@ struct ContractProver {
             case NK_Index: {
                 auto ix = static_cast<Index *>(n);
                 if (!Is<Ident>(ix->obj)) { Havoc(n); return Fresh(n->exprtype); }
-                IndexCheck(ix);
+                auto idx64 = IndexCheck(ix);
                 auto es = SortOf(n->exprtype);
                 auto id = static_cast<Ident *>(ix->obj);
-                if (es && id->vdef) {
-                    auto idx64 = To64(E(ix->idx), ix->idx);
-                    if (idx64) return Z3_mk_select(c, ArrayOf(Target(id->vdef), es), idx64);
-                }
+                if (es && id->vdef && idx64)
+                    return Z3_mk_select(c, ArrayOf(Target(id->vdef), es), idx64);
                 return Fresh(n->exprtype);
             }
             default:
@@ -1047,13 +1056,80 @@ struct ContractProver {
                 return Fresh(n->exprtype);
         }
     }
-    static bool IsBvSortKind(Z3_context c, Z3_sort s) { return Z3_get_sort_kind(c, s) == Z3_BV_SORT; }
-    bool IsBvSort(Z3_sort s) { return IsBvSortKind(c, s); }
+    bool IsBvSort(Z3_sort s) { return Z3_get_sort_kind(c, s) == Z3_BV_SORT; }
+
+    static TType BaseAssignOp(TType op) {
+        switch (op) {
+            case T_PLUSEQ: return T_PLUS;
+            case T_MINUSEQ: return T_MINUS;
+            case T_MULEQ: return T_MUL;
+            case T_DIVEQ: return T_DIV;
+            case T_MODEQ: return T_MOD;
+            case T_ANDEQ: return T_BITAND;
+            case T_OREQ: return T_BITOR;
+            case T_XOREQ: return T_XOR;
+            case T_SHLEQ: return T_SHL;
+            case T_SHREQ: return T_SHR;
+            default: return T_EOF;
+        }
+    }
+
+    void MergeStates(const State &before, State &thenst, State &elsest, Z3_ast cond) {
+        State m;
+        m.pc = before.pc;
+        auto learned = [&](State &b, Z3_ast guard) {
+            auto from = before.pc.size() + 1;
+            if (b.pc.size() <= from) return;
+            m.pc.push_back(Z3_mk_implies(c, guard, Z3_mk_and(c, (unsigned)(b.pc.size() - from), b.pc.data() + from)));
+        };
+        if (IsBool(cond)) {
+            learned(thenst, cond);
+            learned(elsest, Z3_mk_not(c, cond));
+        }
+        for (auto &[v, x] : thenst.vals) {
+            auto it = elsest.vals.find(v);
+            if (it == elsest.vals.end()) continue;
+            if (x == it->second) m.vals[v] = x;
+            else if (IsBool(cond) && Z3_get_sort(c, x) == Z3_get_sort(c, it->second))
+                m.vals[v] = Z3_mk_ite(c, cond, x, it->second);
+        }
+        for (auto &[v, l] : thenst.lens) {
+            auto it = elsest.lens.find(v);
+            if (it != elsest.lens.end() && it->second == l) m.lens[v] = l;
+        }
+        for (auto &[k, x] : thenst.fields) {
+            auto it = elsest.fields.find(k);
+            if (it == elsest.fields.end()) continue;
+            if (x == it->second) m.fields[k] = x;
+            else if (IsBool(cond) && Z3_get_sort(c, x) == Z3_get_sort(c, it->second))
+                m.fields[k] = Z3_mk_ite(c, cond, x, it->second);
+        }
+        for (auto &[v, a] : thenst.arrs) {
+            auto it = elsest.arrs.find(v);
+            if (it == elsest.arrs.end()) continue;
+            if (a == it->second) m.arrs[v] = a;
+            else if (IsBool(cond) && Z3_get_sort(c, a) == Z3_get_sort(c, it->second))
+                m.arrs[v] = Z3_mk_ite(c, cond, a, it->second);
+        }
+        for (auto &[v, a] : thenst.alias) {
+            auto it = elsest.alias.find(v);
+            if (it != elsest.alias.end() && it->second == a) m.alias[v] = a;
+        }
+        st = std::move(m);
+    }
 
     Z3_ast Bin(Binary *b) {
         if (b->op == T_ANDAND || b->op == T_OROR) {
-            auto l = E(b->left), r = E(b->right);
-            if (!IsBool(l) || !IsBool(r)) return nullptr;
+            auto l = E(b->left);
+            if (!IsBool(l)) return nullptr;
+            auto before = st;
+            auto guard = b->op == T_ANDAND ? l : Z3_mk_not(c, l);
+            st.pc.push_back(guard);
+            auto r = E(b->right);
+            auto rhs_st = std::move(st);
+            auto short_st = before;
+            MergeStates(before, rhs_st, short_st, guard);
+            if (!IsBool(r)) return nullptr;
             return b->op == T_ANDAND ? And(l, r) : Or(l, r);
         }
         auto l = E(b->left);
@@ -1190,7 +1266,11 @@ struct ContractProver {
                 auto d = static_cast<VarDecl *>(n);
                 if (d->byref && d->defs.size() == 1 && d->inits.size() == 1) {
                     auto id = Is<Ident>(StripRef(d->inits[0]));
-                    if (id && id->vdef && d->defs[0]) { st.alias[d->defs[0]] = id->vdef; return true; }
+                    if (id && id->vdef && d->defs[0]) {
+                        auto tgt = Target(id->vdef);
+                        if (tgt != d->defs[0]) st.alias[d->defs[0]] = tgt;
+                        return true;
+                    }
                 }
                 // Each initializer once (evaluating one twice doubles the work per level of
                 // nesting); `let a, b = f()` gives no modeled values.
@@ -1247,12 +1327,15 @@ struct ContractProver {
                                     arr = Z3_mk_store(c, arr, Z3_mk_int64(c, (int64_t)ei, bv64), ev);
                                 }
                                 if (ok) st.arrs[v] = arr;
+                                else Havoc(al);
                             } else {
                                 Havoc(al);
                             }
                         } else {
                             Havoc(al);
                         }
+                    } else if (al) {
+                        Havoc(al);
                     } else if (lastlen && lastcall == init && init) {
                         st.lens[v] = lastlen;   // `let a = f(..)`: what f's ensures say of a's length
                     }
@@ -1263,14 +1346,28 @@ struct ContractProver {
                 auto a = static_cast<Assign *>(n);
                 auto rhs = E(a->rhs);
                 auto id = Is<Ident>(a->lval);
+                if (a->op == T_DOTASSIGN && id && id->vdef) {
+                    auto old_tgt = Target(id->vdef);
+                    auto rid = Is<Ident>(StripRef(a->rhs));
+                    auto new_tgt = rid && rid->vdef ? Target(rid->vdef) : nullptr;
+                    for (auto it = st.alias.begin(); it != st.alias.end(); ) {
+                        if (it->second == id->vdef) {
+                            if (old_tgt && old_tgt != it->first && old_tgt != id->vdef) { it->second = old_tgt; ++it; }
+                            else it = st.alias.erase(it);
+                        } else ++it;
+                    }
+                    st.alias.erase(id->vdef);
+                    EraseVar(id->vdef);
+                    if (new_tgt && new_tgt != id->vdef) st.alias[id->vdef] = new_tgt;
+                    return true;
+                }
                 auto v = RootVar(a->lval);
                 if (!v) return true;
                 // xs[i] = ...: the index is judged; an element write updates QF_ABV array model & leaves length alone.
                 if (auto ix = Is<Index>(a->lval); ix && Is<Ident>(ix->obj) && !a->pointee) {
-                    IndexCheck(ix);
+                    auto idx64 = IndexCheck(ix);
                     auto tv = Target(v);
                     auto es = SortOf(a->lval->exprtype);
-                    auto idx64 = es ? To64(E(ix->idx), ix->idx) : nullptr;
                     Z3_ast val = nullptr;
                     if (es && idx64 && a->op == T_ASSIGN && rhs)
                         val = WidenTo(rhs, a->rhs, a->lval->exprtype);
@@ -1290,42 +1387,36 @@ struct ContractProver {
                         if (a->op == T_ASSIGN) val = WidenTo(rhs, a->rhs, a->lval->exprtype);
                         else if (rhs) {
                             auto cur = FieldOf(tv, dot->fieldidx, a->lval->exprtype);
-                            static const map<TType, TType> base = {
-                                {T_PLUSEQ, T_PLUS}, {T_MINUSEQ, T_MINUS}, {T_MULEQ, T_MUL}, {T_DIVEQ, T_DIV},
-                                {T_MODEQ, T_MOD}, {T_ANDEQ, T_BITAND}, {T_OREQ, T_BITOR}, {T_XOREQ, T_XOR},
-                                {T_SHLEQ, T_SHL}, {T_SHREQ, T_SHR}};
-                            auto bo = base.find(a->op);
-                            if (cur && bo != base.end()) {
+                            auto bo = BaseAssignOp(a->op);
+                            if (cur && bo != T_EOF) {
                                 if (IsBv(cur) && IsBv(rhs) && Width(rhs) < Width(cur))
                                     rhs = Widen(rhs, Unsigned(a->rhs), Width(cur));
-                                Overflow(bo->second, cur, rhs, a->lval->exprtype, a->nochk, a->line);
-                                val = BinOp(bo->second, cur, rhs, Unsigned(a->lval));
+                                Overflow(bo, cur, rhs, a->lval->exprtype, a->nochk, a->line);
+                                val = BinOp(bo, cur, rhs, Unsigned(a->lval));
                             }
                         }
                         if (val) st.fields[key] = val; else st.fields.erase(key);
                         return true;
                     }
                 }
-                if (!id || a->pointee) { EraseVar(Target(v)); return true; }
-                EraseFieldsOf(Target(v));
-                st.arrs.erase(Target(v));
+                auto tv = Target(v);
+                if (!id || a->pointee) { EraseVar(tv); return true; }
+                EraseFieldsOf(tv);
+                st.arrs.erase(tv);
+                if (a->op == T_ASSIGN) st.lens.erase(tv);
                 Z3_ast val = nullptr;
                 if (a->op == T_ASSIGN) val = WidenTo(rhs, a->rhs, a->lval->exprtype);
                 else if (rhs) {
                     auto cur = E(a->lval);
-                    static const map<TType, TType> base = {
-                        {T_PLUSEQ, T_PLUS}, {T_MINUSEQ, T_MINUS}, {T_MULEQ, T_MUL}, {T_DIVEQ, T_DIV},
-                        {T_MODEQ, T_MOD}, {T_ANDEQ, T_BITAND}, {T_OREQ, T_BITOR}, {T_XOREQ, T_XOR},
-                        {T_SHLEQ, T_SHL}, {T_SHREQ, T_SHR}};
-                    auto bo = base.find(a->op);
-                    if (cur && bo != base.end()) {
+                    auto bo = BaseAssignOp(a->op);
+                    if (cur && bo != T_EOF) {
                         if (IsBv(cur) && IsBv(rhs) && Width(rhs) < Width(cur))
                             rhs = Widen(rhs, Unsigned(a->rhs), Width(cur));
-                        Overflow(bo->second, cur, rhs, a->lval->exprtype, a->nochk, a->line);
-                        val = BinOp(bo->second, cur, rhs, Unsigned(a->lval));
+                        Overflow(bo, cur, rhs, a->lval->exprtype, a->nochk, a->line);
+                        val = BinOp(bo, cur, rhs, Unsigned(a->lval));
                     }
                 }
-                if (val) st.vals[v] = val; else st.vals.erase(v);
+                if (val) st.vals[tv] = val; else st.vals.erase(tv);
                 return true;
             }
             case NK_IncDec: {
@@ -1348,7 +1439,7 @@ struct ContractProver {
                 if (v && cur && IsBv(cur)) {
                     auto one = Z3_mk_int64(c, 1, Z3_get_sort(c, cur));
                     Overflow(d->op == T_INC ? T_PLUS : T_MINUS, cur, one, d->lval->exprtype, d->nochk, d->line);
-                    st.vals[v] = d->op == T_INC ? Z3_mk_bvadd(c, cur, one) : Z3_mk_bvsub(c, cur, one);
+                    st.vals[Target(v)] = d->op == T_INC ? Z3_mk_bvadd(c, cur, one) : Z3_mk_bvsub(c, cur, one);
                 } else if (v) EraseVar(Target(v));
                 return true;
             }
@@ -1452,7 +1543,7 @@ struct ContractProver {
         } else {
             body = f->body;
             if (IsBv(lo) && IsBv(hi) && Width(lo) == Width(hi)) {
-                auto i = E(f->vdef ? MakeIdent(f->vdef) : nullptr);
+                auto i = f->vdef ? ValOf(Target(f->vdef)) : nullptr;
                 if (IsBv(i) && Width(i) == Width(lo)) {
                     auto u = IsIntT(f->vdef->type) && IsUnsigned(f->vdef->type->intstorage);
                     st.pc.push_back(u ? Z3_mk_bvule(c, lo, i) : Z3_mk_bvsle(c, lo, i));
@@ -1460,14 +1551,14 @@ struct ContractProver {
                 }
             }
             if (arrlen) {
-                auto i = E(MakeIdent(f->idxdef));
+                auto i = ValOf(Target(f->idxdef));
                 if (IsBv(i) && Width(i) == 64) {
                     st.pc.push_back(Z3_mk_bvult(c, i, arrlen));
                     st.pc.push_back(Z3_mk_bvsge(c, i, Z3_mk_int64(c, 0, Z3_get_sort(c, i))));
                 }
             }
         }
-        auto counter = f && f->vdef ? E(MakeIdent(f->vdef)) : nullptr;
+        auto counter = f && f->vdef ? ValOf(Target(f->vdef)) : nullptr;
         auto goes = Exec(body);
         // Kept by the body: after one pass (the counter one further), each still holds.
         // A `continue` ends paths this walk does not follow back, so it is not proved then.
@@ -1491,7 +1582,15 @@ struct ContractProver {
         }
         // After the loop a proved invariant still holds, a for's counter at its end. Read
         // before the verdicts: a proved check's condition becomes `true`.
-        if (f && f->vdef && hi) st.vals[f->vdef] = hi;
+        if (f && f->vdef && hi) {
+            if (IsBv(lo) && IsBv(hi) && Width(lo) == Width(hi)) {
+                auto u = IsIntT(f->vdef->type) && IsUnsigned(f->vdef->type->intstorage);
+                auto le = u ? Z3_mk_bvule(c, lo, hi) : Z3_mk_bvsle(c, lo, hi);
+                st.vals[f->vdef] = Z3_mk_ite(c, le, hi, lo);
+            } else {
+                st.vals[f->vdef] = hi;
+            }
+        }
         for (size_t k = 0; k < invs.size(); k++)
             if (entry[k] == 0 && kept[k] == 0 && nobreak) {
                 auto p = EInv(invs[k]->cond);
@@ -1514,14 +1613,6 @@ struct ContractProver {
         };
         walk(n);
         return found;
-    }
-
-    // An Ident reading v, for evaluating a variable the AST binds without one (a loop's counter).
-    Node *MakeIdent(VarDef *v) {
-        auto id = ast.New<Ident>(v->line, v->name);
-        id->vdef = v;
-        id->exprtype = v->type;
-        return id;
     }
 
     static bool HasBreak(Node *n) {
@@ -1595,48 +1686,7 @@ struct ContractProver {
         if (!thengoes) return ev;              // the else state goes on
         if (!elsegoes) { st = thenst; return tv; }
         // Both go on: a variable keeps a value only where both branches know it.
-        State m;
-        m.pc = before.pc;
-        // What a branch learned (an assumed ensures, a kept check) holds under its own condition.
-        auto learned = [&](State &b, Z3_ast guard) {
-            auto from = before.pc.size() + 1;   // the branch condition was pushed first
-            if (b.pc.size() <= from) return;
-            m.pc.push_back(Z3_mk_implies(c, guard, Z3_mk_and(c, (unsigned)(b.pc.size() - from), b.pc.data() + from)));
-        };
-        if (IsBool(cond)) {
-            learned(thenst, cond);
-            learned(st, Z3_mk_not(c, cond));
-        }
-        for (auto &[v, x] : thenst.vals) {
-            auto it = st.vals.find(v);
-            if (it == st.vals.end()) continue;
-            if (x == it->second) m.vals[v] = x;
-            else if (IsBool(cond) && Z3_get_sort(c, x) == Z3_get_sort(c, it->second))
-                m.vals[v] = Z3_mk_ite(c, cond, x, it->second);
-        }
-        for (auto &[v, l] : thenst.lens) {
-            auto it = st.lens.find(v);
-            if (it != st.lens.end() && it->second == l) m.lens[v] = l;
-        }
-        for (auto &[k, x] : thenst.fields) {
-            auto it = st.fields.find(k);
-            if (it == st.fields.end()) continue;
-            if (x == it->second) m.fields[k] = x;
-            else if (IsBool(cond) && Z3_get_sort(c, x) == Z3_get_sort(c, it->second))
-                m.fields[k] = Z3_mk_ite(c, cond, x, it->second);
-        }
-        for (auto &[v, a] : thenst.arrs) {
-            auto it = st.arrs.find(v);
-            if (it == st.arrs.end()) continue;
-            if (a == it->second) m.arrs[v] = a;
-            else if (IsBool(cond) && Z3_get_sort(c, a) == Z3_get_sort(c, it->second))
-                m.arrs[v] = Z3_mk_ite(c, cond, a, it->second);
-        }
-        for (auto &[v, a] : thenst.alias) {
-            auto it = st.alias.find(v);
-            if (it != st.alias.end() && it->second == a) m.alias[v] = a;
-        }
-        st = m;
+        MergeStates(before, thenst, st, cond);
         if (tv && ev && IsBool(cond) && Z3_get_sort(c, tv) == Z3_get_sort(c, ev))
             return tv == ev ? tv : Z3_mk_ite(c, cond, tv, ev);
         return nullptr;
@@ -1705,13 +1755,11 @@ struct ContractProver {
             }
             st = before;
             if (arm.binder) {
-                st.vals.erase(arm.binder);
-                st.lens.erase(arm.binder);
+                EraseVar(arm.binder);
                 st.alias.erase(arm.binder);
             }
             for (auto cap : arm.captures) {
-                st.vals.erase(cap);
-                st.lens.erase(cap);
+                EraseVar(cap);
                 st.alias.erase(cap);
             }
             vector<Z3_ast> gparts = negated;
@@ -1820,10 +1868,10 @@ struct ContractProver {
     // (research_simd_parallel.md). Kept, it holds after: the program aborts otherwise.
     int idxtotal = 0, idxproved = 0;
     map<pair<int, int>, pair<int, int>> idxlines;   // (file, line) -> (proved, kept), for z3: annotations
-    void IndexCheck(Index *ix) {
+    Z3_ast IndexCheck(Index *ix) {
         auto i = To64(E(ix->idx), ix->idx);
         auto t = ix->obj->exprtype;
-        if (ix->nobc || !IsBv(i) || !t || (t->kind != TY_ARRAY && t->kind != TY_SLICE)) return;
+        if (ix->nobc || !IsBv(i) || !t || (t->kind != TY_ARRAY && t->kind != TY_SLICE)) return i;
         auto len = LenOf(Target(static_cast<Ident *>(ix->obj)->vdef));
         auto in = And(Z3_mk_bvsge(c, i, Z3_mk_int64(c, 0, Z3_get_sort(c, i))), Z3_mk_bvslt(c, i, len));
         if (!dry) {
@@ -1835,6 +1883,7 @@ struct ContractProver {
             (ok ? o.first : o.second)++;
         }
         st.pc.push_back(in);
+        return i;
     }
 
     // In-process + on-disk SMT verification-condition cache keyed by
@@ -1849,19 +1898,6 @@ struct ContractProver {
         return "";
     }
 
-    static string VcKey(string_view z3ver, unsigned rl, bool want_model, string_view smt) {
-        auto mix = [](uint64_t h, string_view s) {
-            for (auto ch : s) h = (h ^ (uint8_t)ch) * 1099511628211ull;
-            return (h ^ 0xFFull) * 1099511628211ull;
-        };
-        auto meta = cat(z3ver, "|", rl, "|", want_model ? "M" : "N");
-        uint64_t h1 = mix(mix(14695981039346656037ull, meta), smt);
-        uint64_t h2 = mix(mix(1099511628211ull ^ 0x9e3779b97f4a7c15ull, smt), meta);
-        char buf[33];
-        snprintf(buf, sizeof buf, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
-        return buf;
-    }
-
     // Does the path condition imply cond? 0 proved, 1 not (model: one the abstraction
     // allows), 2 unknown (rlimit).
     int Query(Z3_ast cond, string *model) {
@@ -1869,21 +1905,21 @@ struct ContractProver {
         Z3_solver_inc_ref(c, s);
         auto p = Z3_mk_params(c);
         Z3_params_inc_ref(c, p);
-        Z3_params_set_uint(c, p, Z3_mk_string_symbol(c, "rlimit"), rlimit);
+        Z3_params_set_uint(c, p, rlimit_sym, rlimit);
         Z3_solver_set_params(c, s, p);
         for (auto a : st.pc) Z3_solver_assert(c, s, a);
         Z3_solver_assert(c, s, Z3_mk_not(c, cond));
 
         auto smt = Z3_solver_to_string(c, s);
-        auto key = VcKey(Z3_get_full_version(), rlimit, model != nullptr, smt ? smt : "");
+        auto meta = cat(z3_ver, "|", rlimit, "|", model ? "M" : "N");
+        auto key = Hex16(meta, smt ? smt : "");
         if (auto it = vc_cache.find(key); it != vc_cache.end()) {
             if (model) *model = it->second.second;
             Z3_params_dec_ref(c, p);
             Z3_solver_dec_ref(c, s);
             return it->second.first;
         }
-        auto dir = Z3CacheDir();
-        string diskpath = dir.empty() ? string() : cat(dir, "/", key.substr(0, 2), "/", key);
+        string diskpath = cache_dir.empty() ? string() : cat(cache_dir, "/", key.substr(0, 2), "/", key);
         if (!diskpath.empty()) {
             string saved;
             if (LoadFile(diskpath, saved) && !saved.empty() && saved[0] >= '0' && saved[0] <= '2') {
@@ -1912,14 +1948,7 @@ struct ContractProver {
             string payload;
             payload.push_back((char)('0' + code));
             if (code == 1 && !m.empty()) payload += m;
-            std::error_code ec;
-            filesystem::create_directories(filesystem::path(diskpath).parent_path(), ec);
-            if (!ec) {
-                if (auto f = fopen(diskpath.c_str(), "wb")) {
-                    fwrite(payload.data(), 1, payload.size(), f);
-                    fclose(f);
-                }
-            }
+            WriteFileAtomic(diskpath, payload);
         }
         Z3_params_dec_ref(c, p);
         Z3_solver_dec_ref(c, s);

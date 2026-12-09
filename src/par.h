@@ -151,9 +151,16 @@ struct ParCheck {
             return p;
         }
         if (Inside(fn, v)) {
-            if (Fixed(v->type) && !v->copybind) { p.kind = LOCAL; return p; }
-            if (v->copybind && Fixed(v->type)) { p.kind = LOCAL; return p; }
-            p.why = cat("it writes through `", v->name, "`, a reference or slice");
+            if (!Fixed(v->type)) {
+                p.why = cat("it writes through `", v->name, "`, a reference or slice");
+                return p;
+            }
+            for (auto n : path)
+                if (!Fixed(n->exprtype)) {
+                    p.why = cat("it writes through a reference or slice inside `", v->name, "`");
+                    return p;
+                }
+            p.kind = LOCAL;
             return p;
         }
         p.why = cat("`", v->name, "` belongs to ", v->isglobal ? "the program, not the loop" :
@@ -166,11 +173,14 @@ struct ParCheck {
     // as it is entered, so the answer for its other members is the one found.
     unordered_map<FnSpec *, string> effects;
     set<FnSpec *> entered;
+    bool cycle_hit = false;
 
     string Effect(FnSpec *fn) {
         auto it = effects.find(fn);
         if (it != effects.end()) return it->second;
-        if (entered.count(fn)) return "";
+        if (entered.count(fn)) { cycle_hit = true; return ""; }
+        auto prev_cycle = cycle_hit;
+        cycle_hit = false;
         entered.insert(fn);
         string r;
         if (fn->sf->isextern) {
@@ -183,7 +193,10 @@ struct ParCheck {
             walk(fn->body);
         }
         entered.erase(fn);
-        return effects[fn] = r;
+        bool tainted = cycle_hit;
+        cycle_hit = prev_cycle || tainted;
+        if (!r.empty() || !tainted) effects[fn] = r;
+        return r;
     }
 
     // One node of the body of fn, where fn is a function the par body calls
@@ -235,6 +248,8 @@ struct ParCheck {
             auto e = Effect(s);
             if (!e.empty()) return cat("it calls ", s->sf->name, ", but ", e);
         }
+        if (!c->spec && c->dispatch.empty() && !c->fvbody)
+            return "it calls a function it cannot see";
         return "";
     }
 

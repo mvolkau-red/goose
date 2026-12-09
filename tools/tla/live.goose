@@ -68,6 +68,7 @@ fn live_build() {
         g_off.push(ptr);
         var en: u32 = 0;
         while ptr < m && e_src[ptr] == s {
+            if ptr + 16 < m { prefetch_read(tk[(e_dst[ptr + 16] & mask) as! i64]); }
             var j = (e_dst[ptr] & mask) as! i64;
             while tk[j] != e_dst[ptr] { assert(tk[j] != 0); j = (j + 1) & (mask as! i64); }
             g_dst.push(tv[j]);
@@ -307,32 +308,35 @@ fn live_check() {
                 for s in mem { if marked(s, c) { ok = true; } }
             }
             var refined = false;
-            for i in 0..live_fair {
-                if !ok || refined { break; }
-                let bit = (1 as u32) << (i as! u32);
-                if (live_forbid & bit) != 0 { continue; }
-                var taken = false;
-                var some_enabled = false;
-                var some_disabled = false;
+            if ok && live_fair > 0 {
+                // Single pass over the SCC accumulates taken/enabled bitmasks for all fairness actions.
+                var taken_m: u32 = 0;
+                var any_en: u32 = 0;
+                var all_en: u32 = ~live_forbid;
                 for s in mem {
-                    if (g_enab[s] & bit) != 0 { some_enabled = true; } else { some_disabled = true; }
+                    any_en |= g_enab[s];
+                    all_en &= g_enab[s];
                     for e in g_off[s]..g_off[s + 1] {
-                        if comp_id[g_dst[e] as i64] == cid && usable(e) && (e_bits[e] & bit) != 0 { taken = true; }
+                        if comp_id[g_dst[e] as i64] == cid && usable(e) { taken_m |= e_bits[e]; }
                     }
                 }
-                if taken { continue; }
-                if (live_wf & bit) != 0 {
-                    if !some_disabled { ok = false; }
-                } else if some_enabled {
-                    // SF: the states that enable the action are not on the cycle; look at what is left of the component
-                    let r = next_region;
-                    next_region += 1;
-                    var rest: i64[>..] = [];
-                    for s in mem {
-                        if (g_enab[s] & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
+                for i in 0..live_fair {
+                    if !ok || refined { break; }
+                    let bit = (1 as u32) << (i as! u32);
+                    if (live_forbid & bit) != 0 || (taken_m & bit) != 0 { continue; }
+                    if (live_wf & bit) != 0 {
+                        if (all_en & bit) != 0 { ok = false; }
+                    } else if (any_en & bit) != 0 {
+                        // SF: the states that enable the action are not on the cycle; look at what is left of the component
+                        let r = next_region;
+                        next_region += 1;
+                        var rest: i64[>..] = [];
+                        for s in mem {
+                            if (g_enab[s] & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
+                        }
+                        tarjan_run(c, r, rest);
+                        refined = true;
                     }
-                    tarjan_run(c, r, rest);
-                    refined = true;
                 }
             }
             if ok && !refined {

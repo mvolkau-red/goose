@@ -30,6 +30,10 @@ Z3SessionPtr Z3SnapshotContracts(Ast &ast, Purity &purity, bool report, FILE *ms
 int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSummary *bce,
                       const Z3RunConfig &cfg) {
     if (cfg.elide_all) {
+        if (cfg.verdict) {
+            fprintf(stderr, "error: --contracts=off cannot be combined with --verdict\n");
+            return 1;
+        }
         function<void(Node *)> drop = [&](Node *n) {
             if (!n) return;
             if (auto ife = Is<IfExpr>(n); ife && ife->contract) {

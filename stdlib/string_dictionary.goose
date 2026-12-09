@@ -12,10 +12,10 @@ const SD_DELETED: u8 = 254;   // 0xFE: MSB 1, tombstone (only when group was ful
 soa struct sd_meta { tag: u8, idx: u32 }
 struct sd_entry<V> { start: u32, len: u32, val: V }
 root struct string_dictionary<V> {
-    growth_left: i64 = 0,
-    meta:    sd_meta[>..<] = [],
-    entries: sd_entry<V>[>..<] = [],
-    bytes:   u8[>..<] = [],
+    growth_left: i64               = 0,
+    meta:        sd_meta[>..<]     = [],
+    entries:     sd_entry<V>[>..<] = [],
+    bytes:       u8[>..<]          = [],
 }
 
 fn sd_h2(h: u64) -> u8 { (h >> 57) as! u8 }
@@ -49,7 +49,7 @@ fn sd_find_insert<V>(d: string_dictionary<V>&, key: const u8[:], h: u64) -> i64 
     let h2 = sd_h2(h);
     let gmask = (d.meta.len >> 4) - 1;
     var g = (h as! i64) & gmask;
-    var step: i64 = 0;
+    var step:  i64 = 0;
     var first: i64 = -1;
     loop {
         let base = g << 4;
@@ -185,6 +185,7 @@ fn remove<V>(d: string_dictionary<V>&, key: const u8[:]) -> bool {
         d.entries[e] = l;
     }
     d.entries.pop();
+    if d.entries.len == 0 { d.bytes.clear(); }
     return true;
 }
 
@@ -196,8 +197,10 @@ fn clear<V>(d: string_dictionary<V>&) {
 }
 
 fn reserve<V>(d: string_dictionary<V>&, n: i64) {
+    if n <= 0 { return; }
     let need = max(next_pow2((n * 8 + 6) / 7), 16);
     if need > d.meta.len { sd_rehash(d, need); }
+    else if d.entries.len + d.growth_left < n { sd_rehash(d, d.meta.len); }
 }
 
 fn each<V, F>(d: string_dictionary<V>&) {

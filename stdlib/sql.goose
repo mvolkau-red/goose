@@ -18,11 +18,11 @@ import comptime;
 namespace sql;
 
 root struct SqlQuery {
-    text: u8[>..] = [],
-    param_count: i64 = 0,
-    param_buf: u8[>..] = [],
-    param_off: i64[>..] = [],
-    param_len: i64[>..] = [],
+    text:        u8[>..]  = [],
+    param_count: i64      = 0,
+    param_buf:   u8[>..]  = [],
+    param_off:   i64[>..] = [],
+    param_len:   i64[>..] = [],
 }
 
 pure fn has_semicolon_injection(s: const u8[:]) -> bool {
@@ -69,14 +69,16 @@ fn push_param_str(out: SqlQuery&, val: const u8[:]) {
 }
 
 fn push_param<T>(out: SqlQuery&, val: T) {
-    var tmp: u8[>..] = [];
-    format(tmp, val);
-    push_param_str(out, tmp);
+    let off = out.param_buf.len;
+    format(out.param_buf, val);
+    out.param_off.push(off);
+    out.param_len.push(out.param_buf.len - off);
+    out.param_count += 1;
 }
 
 fn from_interpolation<H>(segs: (const u8[:])[:], holes: H) -> u8[>..] {
     var sql_out: u8[>..] = [];
-    var idx: i64 = 0;
+    var idx:     i64     = 0;
     const for <N, A> in fields<H> {
         sql_out.append(segs[idx]);
         format(sql_out, "?", idx + 1);
@@ -90,32 +92,19 @@ fn from_interpolation<H>(segs: (const u8[:])[:], holes: H) -> u8[>..] {
 // Compile-time STRICT SQLite schema parser & typed query generator
 // ------------------------------------------------------------------
 
-pure fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
 pure fn is_ident_c(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
-pure fn upper_c(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
-
-pure fn eq_ci(a: const u8[:], b: const u8[:]) -> bool {
-    if a.len != b.len { return false; }
-    var i: i64 = 0;
-    while i < a.len {
-        if upper_c(a[i]) != upper_c(b[i]) { return false; }
-        i += 1;
-    }
-    return true;
-}
 
 root struct Schema {
-    buf: u8[>..] = [],
-    tbl_off: i64[>..] = [],
-    tbl_len: i64[>..] = [],
-    tbl_strict: bool[>..] = [],
-    col_tbl: i64[>..] = [],
+    buf:          u8[>..]  = [],
+    tbl_off:      i64[>..] = [],
+    tbl_len:      i64[>..] = [],
+    col_tbl:      i64[>..] = [],
     col_name_off: i64[>..] = [],
     col_name_len: i64[>..] = [],
-    col_ty_off: i64[>..] = [],
-    col_ty_len: i64[>..] = [],
+    col_ty_off:   i64[>..] = [],
+    col_ty_len:   i64[>..] = [],
 }
 
 fn add_word(sc: Schema&, s: const u8[:]) -> i64, i64 {
@@ -128,13 +117,26 @@ fn next_tok(s: const u8[:], p: i64&) -> i64, i64 {
     while p < s.len {
         if is_space(s[p]) { p += 1; continue; }
         if s[p] == '-' && p + 1 < s.len && s[p + 1] == '-' {
-            while p < s.len && s[p] != '\n' { p += 1; }
+            let nl = find_byte(s[p..], '\n');
+            p = if nl < 0 { s.len } else { p + nl };
             continue;
         }
         break;
     }
     if p >= s.len { return p, p; }
     let a = p;
+    if s[p] == '\'' {
+        p += 1;
+        while p < s.len {
+            if s[p] == '\'' {
+                p += 1;
+                if p < s.len && s[p] == '\'' { p += 1; continue; }
+                break;
+            }
+            p += 1;
+        }
+        return a, p;
+    }
     if is_ident_c(s[p]) {
         while p < s.len && is_ident_c(s[p]) { p += 1; }
         return a, p;
@@ -148,16 +150,15 @@ fn parse_schema(schema_sql: const u8[:], sc: Schema&, file: const u8[:], line: i
     loop {
         let a, b = next_tok(schema_sql, p);
         if a == b { break; }
-        if !eq_ci(schema_sql[a..b], "CREATE") { continue; }
+        if !eq_ignore_ascii_case(schema_sql[a..b], "CREATE") { continue; }
         let a2, b2 = next_tok(schema_sql, p);
-        if !eq_ci(schema_sql[a2..b2], "TABLE") { continue; }
+        if !eq_ignore_ascii_case(schema_sql[a2..b2], "TABLE") { continue; }
         let ta, tb = next_tok(schema_sql, p);
         if ta == tb { fail("sql: expected table name after CREATE TABLE", file, line); }
         let toff, tlen = add_word(sc, schema_sql[ta..tb]);
         let tid = sc.tbl_off.len;
         sc.tbl_off.push(toff);
         sc.tbl_len.push(tlen);
-        sc.tbl_strict.push(false);
         let lp_a, lp_b = next_tok(schema_sql, p);
         if lp_a == lp_b || schema_sql[lp_a] != '(' {
             fail("sql: expected '(' after table name", file, line);
@@ -168,7 +169,8 @@ fn parse_schema(schema_sql: const u8[:], sc: Schema&, file: const u8[:], line: i
             if ca == cb || schema_sql[ca] == ')' { break; }
             let cname = schema_sql[ca..cb];
             // Skip table-level constraints (PRIMARY, UNIQUE, FOREIGN, CHECK).
-            if eq_ci(cname, "PRIMARY") || eq_ci(cname, "UNIQUE") || eq_ci(cname, "FOREIGN") || eq_ci(cname, "CHECK") {
+            if eq_ignore_ascii_case(cname, "PRIMARY") || eq_ignore_ascii_case(cname, "UNIQUE")
+                || eq_ignore_ascii_case(cname, "FOREIGN") || eq_ignore_ascii_case(cname, "CHECK") {
                 var depth: i64 = 0;
                 loop {
                     let xa, xb = next_tok(schema_sql, p);
@@ -184,7 +186,9 @@ fn parse_schema(schema_sql: const u8[:], sc: Schema&, file: const u8[:], line: i
             let tya, tyb = next_tok(schema_sql, p);
             if tya == tyb { fail("sql: expected column type", file, line); }
             let tyn = schema_sql[tya..tyb];
-            if !eq_ci(tyn, "INTEGER") && !eq_ci(tyn, "INT") && !eq_ci(tyn, "REAL") && !eq_ci(tyn, "TEXT") && !eq_ci(tyn, "BLOB") {
+            if !eq_ignore_ascii_case(tyn, "INTEGER") && !eq_ignore_ascii_case(tyn, "INT")
+                && !eq_ignore_ascii_case(tyn, "REAL") && !eq_ignore_ascii_case(tyn, "TEXT")
+                && !eq_ignore_ascii_case(tyn, "BLOB") {
                 fail(str("sql: non-STRICT SQLite column type `", tyn, "` on column `", cname, "`"), file, line);
             }
             let coff, clen = add_word(sc, cname);
@@ -211,9 +215,8 @@ fn parse_schema(schema_sql: const u8[:], sc: Schema&, file: const u8[:], line: i
         loop {
             let xa, xb = next_tok(schema_sql, p);
             if xa == xb || schema_sql[xa] == ';' { break; }
-            if eq_ci(schema_sql[xa..xb], "STRICT") { is_strict = true; }
+            if eq_ignore_ascii_case(schema_sql[xa..xb], "STRICT") { is_strict = true; }
         }
-        sc.tbl_strict[tid] = is_strict;
         if !is_strict {
             fail(str("sql: table `", sc.buf[toff..toff + tlen], "` must be declared STRICT"), file, line);
         }
@@ -224,7 +227,7 @@ fn find_table(sc: Schema&, name: const u8[:]) -> i64 {
     for i in 0..sc.tbl_off.len {
         let off = sc.tbl_off[i];
         let n = sc.tbl_len[i];
-        if eq_ci(sc.buf[off..off + n], name) { return i; }
+        if eq_ignore_ascii_case(sc.buf[off..off + n], name) { return i; }
     }
     return -1;
 }
@@ -234,14 +237,14 @@ fn find_col(sc: Schema&, tid: i64, name: const u8[:]) -> i64 {
         if sc.col_tbl[i] != tid { continue; }
         let off = sc.col_name_off[i];
         let n = sc.col_name_len[i];
-        if eq_ci(sc.buf[off..off + n], name) { return i; }
+        if eq_ignore_ascii_case(sc.buf[off..off + n], name) { return i; }
     }
     return -1;
 }
 
 pure fn goose_type_of(sql_ty: const u8[:]) -> const u8[:] {
-    if eq_ci(sql_ty, "INTEGER") || eq_ci(sql_ty, "INT") { return "i64"; }
-    if eq_ci(sql_ty, "REAL") { return "f64"; }
+    if eq_ignore_ascii_case(sql_ty, "INTEGER") || eq_ignore_ascii_case(sql_ty, "INT") { return "i64"; }
+    if eq_ignore_ascii_case(sql_ty, "REAL") { return "f64"; }
     return "const u8[:]";
 }
 
@@ -255,7 +258,7 @@ fn define_query(query_name: const u8[:], row_type: const u8[:], schema_sql: cons
 
     var p: i64 = 0;
     let kw_a, kw_b = next_tok(query_sql, p);
-    if !eq_ci(query_sql[kw_a..kw_b], "SELECT") {
+    if !eq_ignore_ascii_case(query_sql[kw_a..kw_b], "SELECT") {
         fail("sql: define_query expects a SELECT statement", file, line);
     }
     // Collect selected column names until FROM.
@@ -266,7 +269,7 @@ fn define_query(query_name: const u8[:], row_type: const u8[:], schema_sql: cons
         let ca, cb = next_tok(query_sql, p);
         if ca == cb { fail("sql: expected FROM in SELECT", file, line); }
         let tok = query_sql[ca..cb];
-        if eq_ci(tok, "FROM") { break; }
+        if eq_ignore_ascii_case(tok, "FROM") { break; }
         if tok == "," { continue; }
         if tok == "*" { select_star = true; continue; }
         sel_a.push(ca);
@@ -280,18 +283,28 @@ fn define_query(query_name: const u8[:], row_type: const u8[:], schema_sql: cons
         fail(str("sql: unknown table `", tname, "`"), file, line);
     }
 
-    // Validate WHERE / ORDER BY identifiers (skip operators, literals, :params, keywords).
+    // Validate WHERE / ORDER BY identifiers (skip operators, string/number literals, :params, keywords).
     loop {
         let xa, xb = next_tok(query_sql, p);
         if xa == xb { break; }
         let tok = query_sql[xa..xb];
-        if tok == ":" || tok == "?" {
+        if tok.len > 0 && tok[0] == '\'' { continue; }
+        if tok == ":" {
             let _, _ = next_tok(query_sql, p);
             continue;
         }
-        if eq_ci(tok, "WHERE") || eq_ci(tok, "AND") || eq_ci(tok, "OR") || eq_ci(tok, "ORDER")
-            || eq_ci(tok, "BY") || eq_ci(tok, "ASC") || eq_ci(tok, "DESC") || eq_ci(tok, "LIMIT")
-            || eq_ci(tok, "OFFSET") || eq_ci(tok, "IS") || eq_ci(tok, "NOT") || eq_ci(tok, "NULL") {
+        if tok == "?" {
+            if p < query_sql.len && query_sql[p] >= '0' && query_sql[p] <= '9' {
+                let _, _ = next_tok(query_sql, p);
+            }
+            continue;
+        }
+        if eq_ignore_ascii_case(tok, "WHERE") || eq_ignore_ascii_case(tok, "AND") || eq_ignore_ascii_case(tok, "OR")
+            || eq_ignore_ascii_case(tok, "ORDER") || eq_ignore_ascii_case(tok, "BY")
+            || eq_ignore_ascii_case(tok, "ASC") || eq_ignore_ascii_case(tok, "DESC")
+            || eq_ignore_ascii_case(tok, "LIMIT") || eq_ignore_ascii_case(tok, "OFFSET")
+            || eq_ignore_ascii_case(tok, "IS") || eq_ignore_ascii_case(tok, "NOT")
+            || eq_ignore_ascii_case(tok, "NULL") {
             continue;
         }
         if tok.len > 0 && is_ident_c(tok[0]) && !(tok[0] >= '0' && tok[0] <= '9') {
@@ -327,6 +340,8 @@ fn define_query(query_name: const u8[:], row_type: const u8[:], schema_sql: cons
         let c = query_sql[i];
         if c == '"' || c == '\\' { code.push('\\'); code.push(c); }
         else if c == '\n' { code.append("\\n"); }
+        else if c == '\r' { code.append("\\r"); }
+        else if c == '\t' { code.append("\\t"); }
         else { code.push(c); }
     }
     code.append("\"; }\n");

@@ -67,9 +67,9 @@ fn check<S, Step: fn(S, i64, i64) -> StepResult<S>>(
     var visited = dictionary<u64, empty> {};
 
     // Iterative DFS stack: parallel arrays for (done_mask, state, next_candidate, chosen_op).
-    var st_mask: u64[>..] = [];
-    var st_val: S[>..] = [];
-    var st_cand: i64[>..] = [];
+    var st_mask:   u64[>..] = [];
+    var st_val:    S[>..]   = [];
+    var st_cand:   i64[>..] = [];
     var st_chosen: i64[>..] = [];
 
     st_mask.push(0);
@@ -84,27 +84,28 @@ fn check<S, Step: fn(S, i64, i64) -> StepResult<S>>(
             for k in 1..st_chosen.len { order_out.push(st_chosen[k]); }
             return true;
         }
-        // Wing-Gong rule: compute earliest return timestamp among all unlinearized ops.
+        // Wing-Gong rule: compute earliest return timestamp among all unlinearized ops using ctz.
         var min_fin: i64 = 9223372036854775807;
-        for i in 0..n {
-            if ((mask >> (i as! u64)) & 1) == 0 && h.op_fin[i] < min_fin {
-                min_fin = h.op_fin[i];
-            }
+        var rem_m = full_mask & ~mask;
+        while rem_m != 0 {
+            let i = ctz(rem_m);
+            if h.op_fin[i] < min_fin { min_fin = h.op_fin[i]; }
+            rem_m &= rem_m - 1;
         }
         var found = false;
         var cand = st_cand[top];
-        while cand < n {
-            let i = cand;
-            cand += 1;
-            if ((mask >> (i as! u64)) & 1) != 0 { continue; }
+        var cand_m = if cand >= 64 { 0 as u64 } else { (full_mask & ~mask) & (~0 << (cand as! u64)) };
+        while cand_m != 0 {
+            let i = ctz(cand_m);
+            cand_m &= cand_m - 1;
+            cand = i + 1;
             // Only ops invoked at or before `min_fin` can legally linearize next.
             if h.op_inv[i] > min_fin { continue; }
             let res = Step(st_val[top], h.op_kind[i], h.op_arg[i]);
             if !res.ok || res.ret != h.op_ret[i] { continue; }
             let nmask = mask | ((1 as u64) << (i as! u64));
             let key = hash_combine(hash_mix(nmask), res.next.hash());
-            if visited.get(key) { continue; }
-            visited.insert(key, empty {});
+            if !visited.insert(key, empty {}) { continue; }
             st_cand[top] = cand;
             st_mask.push(nmask);
             st_val.push(res.next);
@@ -127,18 +128,21 @@ fn check<S, Step: fn(S, i64, i64) -> StepResult<S>>(
 fn format_timeline(h: const History&, out: u8[>..]&) {
     let n = h.op_kind.len;
     if n == 0 { out.append("(empty history)\n"); return; }
+    let max_i64: i64 = 9223372036854775807;
     var min_t = h.op_inv[0];
-    var max_t = h.op_fin[0];
+    var max_t = if h.op_fin[0] == max_i64 { h.op_inv[0] } else { h.op_fin[0] };
     for i in 1..n {
         if h.op_inv[i] < min_t { min_t = h.op_inv[i]; }
-        if h.op_fin[i] > max_t { max_t = h.op_fin[i]; }
+        let ef = if h.op_fin[i] == max_i64 { h.op_inv[i] } else { h.op_fin[i] };
+        if ef > max_t { max_t = ef; }
     }
-    let span = max(1, max_t - min_t);
+    let span = max(1, max_t - min_t) as f64;
     let width: i64 = 40;
     format(out, "Linearizability History (", n, " ops, t=", min_t, "..", max_t, "):\n");
     for i in 0..n {
-        let s = (h.op_inv[i] - min_t) * width / span;
-        let e = max(s, (h.op_fin[i] - min_t) * width / span);
+        let s = ((((h.op_inv[i] - min_t) as f64) * width) / span) as! i64;
+        let e = if h.op_fin[i] == max_i64 { width }
+                else { max(s, ((((h.op_fin[i] - min_t) as f64) * width) / span) as! i64) };
         format(out, "  op#", i, " c=", h.op_client[i], " [", h.op_inv[i], "..", h.op_fin[i], "] ");
         for col in 0..width + 1 {
             if col < s || col > e { out.push(' '); }

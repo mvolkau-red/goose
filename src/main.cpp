@@ -1628,6 +1628,7 @@ int Main(int argc, char **argv) {
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime, auditpolicy;
     string simtrace, simtla, codemodfile;
+    bool simtrace_auto = false;
     uint64_t simseed = 1;
     int64_t simsteps = 1000;
     double comptimelimit = 60;
@@ -1861,9 +1862,14 @@ int Main(int argc, char **argv) {
         forcejit = true;
         if (verb == "sim") {
             runexpects = true;
-            if (propopts.seed) simseed = propopts.seed;
-            if (simtrace.empty() && !simtla.empty())
-                simtrace = cat(GooseHome(), "/sim_trace.jsonl");
+            simseed = propopts.seed;
+            if (simtrace.empty() && !simtla.empty()) {
+                char tag[17];
+                snprintf(tag, sizeof tag, "%016llx",
+                         (unsigned long long)std::random_device{}() << 32 | std::random_device{}());
+                simtrace = cat(GooseHome(), "/sim_trace_", tag, ".jsonl");
+                simtrace_auto = true;
+            }
             SetEnvVar("GOOSE_SIM_SEED", cat(simseed));
             SetEnvVar("GOOSE_SIM_STEPS", cat(simsteps));
             if (!simtrace.empty()) SetEnvVar("GOOSE_SIM_TRACE", simtrace);
@@ -1973,7 +1979,20 @@ int Main(int argc, char **argv) {
             ParseProgram(tmp, filename, stdlibdirs, DirOf(exe));
             if (tmp.errors.empty()) {
                 PropHarness h(tmp, filename, propopts);
-                if (auto at = text.find("fn main("); at != string::npos) text.replace(at, 8, "fn __user_main(");
+                if (auto mf = tmp.MainFunction(); mf && mf->line.fileidx == 0 && mf->line.line > 0) {
+                    size_t lpos = 0;
+                    for (int ln = 1; ln < mf->line.line && lpos < text.size(); ln++) {
+                        auto nl = text.find('\n', lpos);
+                        lpos = nl == string::npos ? text.size() : nl + 1;
+                    }
+                    auto col_off = mf->line.col > 1 ? (size_t)(mf->line.col - 1) : 0;
+                    auto start = min(lpos + col_off, text.size());
+                    auto at = text.find("main", start);
+                    if (at == string::npos) at = text.find("main", lpos);
+                    if (at != string::npos) text.replace(at, 4, "__user_main");
+                } else if (auto at = text.find("fn main("); at != string::npos) {
+                    text.replace(at, 8, "fn __user_main(");
+                }
                 proptext = text + h.text;
                 auto abs = AbsolutePath(filename);
                 propsrc = [&proptext, abs](const string &p) -> const string * {
@@ -2067,7 +2086,9 @@ int Main(int argc, char **argv) {
             if (RunCheckDirectives(ast, *purity, cenv)) {
                 if (!ast.errors.empty()) return 1;
                 ResetTypeCheckState(ast);
-                TypeCheckProgram(ast, library, verb == "check");
+                TypeCheckProgram(ast, library, nocgen);
+                if (!ast.errors.empty()) return 1;
+                RunParCheck(ast);
                 if (!ast.errors.empty()) return 1;
                 purity = std::make_unique<Purity>(ast);
                 purity->Run();
@@ -2076,6 +2097,11 @@ int Main(int argc, char **argv) {
             if (!ast.errors.empty()) return 1;
         }
         // The clauses are read as written, before the optimizer rewrites the bodies (z3prove.h).
+        if (verdict && (noz3 || contracts_off)) {
+            fprintf(stderr, "error: --verdict cannot be combined with %s\n",
+                    contracts_off ? "--contracts=off" : "--no-z3 / --contracts=check");
+            return 1;
+        }
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs);
         if (audit) RunAuditReport(ast, msgs);
@@ -2107,7 +2133,7 @@ int Main(int argc, char **argv) {
                 }
         }
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
-        if (!noz3 || contracts_off) {
+        if (!noz3 || contracts_off || verdict) {
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
                                contracts_require_proved, contracts_off, verdict, msgs };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
@@ -2282,8 +2308,11 @@ int Main(int argc, char **argv) {
         bool build_script_cache = false;
         if (want_script_cache) {
             auto abs = AbsolutePath(file);
-            auto key = ComptimeHashHex(cat("script1\n", abs, "\n", optlevel, "\n", nobce, "\n",
-                                           noz3, "\n", contracts_off, "\n", ccrequest));
+            string dkey;
+            for (auto &d : cdefines) Append(dkey, d, "\n");
+            auto key = ComptimeHashHex(cat("script2\n", abs, "\n", optlevel, "\n", nobce, "\n",
+                                           noz3, "\n", contracts_off, "\n", contracts_require_proved,
+                                           "\n", stdlibdir, "\n", ccrequest, "\n", dkey));
             script_dir = cat(GooseHome(), "/scripts");
             #ifdef _WIN32
                 script_bin = cat(script_dir, "/", key, ".exe");
@@ -2302,9 +2331,16 @@ int Main(int argc, char **argv) {
         bool saved_jit = jit;
         filename = file;
         outfile = outname;
+        string script_work;
         if (build_script_cache) {
             jit = false;
-            outfile = cat(script_dir, "/", PathStem(script_bin), ".c");
+            char stag[17];
+            snprintf(stag, sizeof stag, "%016llx",
+                     (unsigned long long)std::random_device{}() << 32 | std::random_device{}());
+            script_work = cat(script_dir, "/tmp_", PathStem(script_bin), "_", stag);
+            std::error_code ec;
+            filesystem::create_directories(filesystem::path(script_work), ec);
+            outfile = cat(script_work, "/", PathStem(script_bin), ".c");
         }
         if (multitest && !outfile.empty()) {
             auto base = file.substr(file.find_last_of("/\\") + 1);
@@ -2341,9 +2377,20 @@ int Main(int argc, char **argv) {
             // as large as the compile thread's where the platform lets it
             // (CMakeLists.txt).
             auto code = RunOnCompilerStack(compile);
-            if (code) return code;
+            if (code) {
+                if (build_script_cache && !script_work.empty()) {
+                    std::error_code ec;
+                    filesystem::remove_all(filesystem::path(script_work), ec);
+                }
+                return code;
+            }
             if (build_script_cache) {
-                BuildOptions sopts { false, verbose, false, false, false, false, false, script_bin };
+                #ifdef _WIN32
+                    auto tmp_bin = cat(script_work, "/", PathStem(script_bin), ".exe");
+                #else
+                    auto tmp_bin = cat(script_work, "/", PathStem(script_bin));
+                #endif
+                BuildOptions sopts { false, verbose, false, false, false, false, false, tmp_bin };
                 Builder b { tc, sopts, msgs };
                 vector<string> rsps;
                 for (auto pkg : nativepkgs) {
@@ -2354,12 +2401,24 @@ int Main(int argc, char **argv) {
                         continue;
                     }
                     NativeBuild nb;
-                    if (!BuildNativePart(*astp, pkg, filename, b, false, nb)) return 1;
+                    if (!BuildNativePart(*astp, pkg, filename, b, false, nb)) {
+                        std::error_code ec;
+                        filesystem::remove_all(filesystem::path(script_work), ec);
+                        return 1;
+                    }
                     rsps.push_back(nb.rsp);
                 }
-                if (BuildExecutable(filename, outfile, script_dir, tc, sopts, msgs, rsps,
-                                    astp->packages[0].output) != 0)
+                auto bcode = BuildExecutable(filename, outfile, script_work, tc, sopts, msgs, rsps,
+                                             astp->packages[0].output);
+                if (bcode != 0) {
+                    std::error_code ec;
+                    filesystem::remove_all(filesystem::path(script_work), ec);
                     return 1;
+                }
+                auto rec = RenamePath(tmp_bin, script_bin);
+                std::error_code ec;
+                filesystem::remove_all(filesystem::path(script_work), ec);
+                if (rec && !PathExists(script_bin)) return 1;
                 string deps = cat(file_stamp(exe), "\n");
                 set<string> seen;
                 for (auto &[src, _] : astp->sources) {
@@ -2447,7 +2506,16 @@ int Main(int argc, char **argv) {
                     fprintf(stderr, "error: tools/tla/tlc.goose not found for --verify-tla\n");
                     return 1;
                 }
-                return RunPassthrough({ exe, "run", "--cache", tlc, "--", "--trace", simtrace, simtla });
+                auto vrc = RunPassthrough({ exe, "run", "--cache", tlc, "--", "--trace", simtrace, simtla });
+                if (simtrace_auto) {
+                    std::error_code ec;
+                    filesystem::remove(filesystem::path(simtrace), ec);
+                }
+                return vrc;
+            }
+            if (simtrace_auto) {
+                std::error_code ec;
+                filesystem::remove(filesystem::path(simtrace), ec);
             }
             return rc;
         };

@@ -49,8 +49,17 @@ fn main() {
                   "docs/design/http2_conn.tla", "docs/design/http2_conn.cfg");
     check_spec_ok(t, tlc, "sqlite_wal_actor.tla verified (+ @sometimes reachability)",
                   "docs/design/sqlite_wal_actor.tla", "docs/design/sqlite_wal_actor.cfg");
+    check_spec_ok(t, tlc, "fourneau_conn.tla verified (+ @sometimes ABA drop reachability)",
+                  "docs/design/fourneau_conn.tla", "docs/design/fourneau_conn.cfg");
     check_spec_ok(t, tlc, "addressed_queues.tla (Fault=none) verified (0 errors)",
                   "docs/design/addressed_queues.tla", "docs/design/addressed_queues.cfg");
+    // Negative liveness check: without fairness, addressed_queues_unfair.cfg MUST fail Termination.
+    var uout: u8[>..] = [];
+    var uerr: u8[>..] = [];
+    let uc = proc::run3(tlc, "docs/design/addressed_queues.tla", "docs/design/addressed_queues_unfair.cfg", uout, uerr);
+    test::check(t, "addressed_queues_unfair.cfg fails liveness without fairness",
+                uc == 12 && (test::contains(uout, "Error:") || test::contains(uout, "violated")),
+                str("code=", uc, " out=", uout, uerr));
 
     var tmp_dir: u8[>..] = [];
     var td: u8[>..] = [];

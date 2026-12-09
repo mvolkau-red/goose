@@ -29,9 +29,17 @@
 
 </details>
 
-The standard library has twenty-four modules under `stdlib/`: `std`,
-`dictionary`, `ordered_dictionary`, `string_dictionary`, `slot_pool`, `slice_pool`, `bits`, `vec`, `mat`, `quat`, `math`, `os`, `comptime`, `ffi`, `binary`,
-`base64`, `csv`, `json`, `regex`, `audio`, `gfx`, `physics`, `ui`, and `exception`.
+The standard library has forty-three modules under `stdlib/`: twenty core
+modules (`std`, `dictionary`, `ordered_dictionary`, `string_dictionary`,
+`slot_pool`, `slice_pool`, `bits`, `vec`, `mat`, `quat`, `math`, `os`,
+`comptime`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `exception`),
+plus twenty-three fork modules for SWAR/web/tooling/verification (`swar`,
+`dust`, `derive`, `fs`, `proc`, `cli`, `build`, `test`, `cap`, `checks`,
+`instrument`, `http`, `html`, `sse`, `datastar`, `dmax`, `crypto`, `sql`,
+`tla`, `sim`, `linearizability`, `egraph`, and internal helper
+`slice_pool_internal`). The `audio`, `gfx`, `physics`, and `ui` modules are
+provided by external native packages alongside `stdlib/`.
+See [fork_changes.md](fork_changes.md) for the fork modules' API overview.
 Import each module by name,
 for example `import std;`. The compiler locates the library in its source
 tree; use `--stdlib <dir>` or `GOOSE_STDLIB` to select another location.
@@ -144,10 +152,8 @@ fn add_carry(a: u64, b: u64, c: u64) -> u64, u64    // a + b + c and its carry; 
 fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64   // a - b - c and its borrow; c != 0 is 1
 fn rotl<N>(x: u32, n: N) -> u32     // and u64; rotr rotates right
 fn byte_swap(x: u32) -> u32         // and u16, u64
-fn mul_hi(a: u64, b: u64) -> u64    // the high 64 bits of a * b
-fn mul_wide(a: u64, b: u64) -> u64, u64   // a * b as high, low
-fn load_le64(s: u8[:], i: i64) -> u64     // s[i..i + 8] as one little-endian word; aborts past the end
-fn load_le32(s: u8[:], i: i64) -> u64     // s[i..i + 4], as a u64
+fn load_le64(s: const u8[:], i: i64) -> u64     // s[i..i + 8] as one little-endian word; aborts past the end
+fn load_le32(s: const u8[:], i: i64) -> u64     // s[i..i + 4], as a u64
 fn is_pow2<T>(x: T) -> bool         // integers; false for x <= 0
 fn ilog2<T>(x: T) -> i64            // floor(log2(x)); -1 for x <= 0
 fn isqrt<T>(x: T) -> T              // floor(sqrt(x)); aborts for x < 0
@@ -783,7 +789,7 @@ root struct ordered_dictionary<K, V> { meta: od_meta[>..<], entries: od_entry<K,
 fn remove_ordered<K, V>(d: ordered_dictionary<K, V>&, key: K) -> bool   // O(n), keeps the order
 // find_hashed and get_or_insert_hashed return the entry index, read through d.entries[i]
 
-root struct string_dictionary<V> { meta: sd_meta[>..<], entries: sd_entry<V>[>..<], bytes: u8[>..<] }
+root struct string_dictionary<V> { meta: sd_meta[>..<], entries: sd_entry<V>[>..<], bytes: u8[>..<] } // SwissTable soa ctrl+idx with 16-byte SIMD probes
 fn get<V>(d: string_dictionary<V>&, key: const u8[:]) -> V?
 // contains, insert, get_or_insert, update, remove, clear, reserve, each, len(d), as above
 ```
@@ -1522,8 +1528,9 @@ it is not guaranteed to be writable. User-supplied paths, outputs and saves
 can continue to use ordinary file operations and their chosen locations.
 
 `exit(code)` and `abort(msg)` are builtins, so that the checker knows they
-diverge. Subprocesses and networking are not in v1; they arrive as
-`extern fn`s when a program needs them.
+diverge. Subprocesses are provided by `stdlib/proc` (backed by `os::exec_cmd`),
+filesystem path utilities by `stdlib/fs`, HTTP/SSE/HTML codecs by `stdlib/http`
+and `stdlib/sse`, and sockets/async HTTP I/O by `packages/tcp` and `packages/http_io`.
 
 ## comptime
 

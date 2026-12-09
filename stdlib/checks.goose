@@ -125,8 +125,8 @@ fn api_diff(baseline: const u8[:]) {
     format_api_snapshot(current);
     var pos: i64 = 0;
     while pos < baseline.len {
-        var eol = pos;
-        while eol < baseline.len && baseline[eol] != '\n' { eol += 1; }
+        let nl = find_byte(baseline[pos..], '\n');
+        let eol = if nl < 0 { baseline.len } else { pos + nl };
         var end = eol;
         if end > pos && baseline[end - 1] == '\r' { end -= 1; }
         if end > pos {
@@ -134,8 +134,8 @@ fn api_diff(baseline: const u8[:]) {
             var found = false;
             var cpos: i64 = 0;
             while cpos < current.len {
-                var ceol = cpos;
-                while ceol < current.len && current[ceol] != '\n' { ceol += 1; }
+                let cnl = find_byte(current[cpos..], '\n');
+                let ceol = if cnl < 0 { current.len } else { cpos + cnl };
                 if current[cpos..ceol] == line { found = true; break; }
                 cpos = if ceol < current.len { ceol + 1 } else { ceol };
             }
@@ -147,14 +147,6 @@ fn api_diff(baseline: const u8[:]) {
         }
         pos = if eol < baseline.len { eol + 1 } else { eol };
     }
-}
-
-pure fn starts_with(s: const u8[:], pfx: const u8[:]) -> bool {
-    return s.len >= pfx.len && s[..pfx.len] == pfx;
-}
-
-pure fn ends_with(s: const u8[:], sfx: const u8[:]) -> bool {
-    return s.len >= sfx.len && s[s.len - sfx.len..] == sfx;
 }
 
 // 4. Bounded queue/mailbox `@must_use`: flags discarded `mput(...)` / `qput(...)`
@@ -209,7 +201,7 @@ fn mailbox_types() {
 
 pure fn base_name(s: const u8[:]) -> const u8[:] {
     var start: i64 = 0;
-    var i: i64 = 0;
+    var i:     i64 = 0;
     while i + 1 < s.len {
         if s[i] == ':' && s[i + 1] == ':' { start = i + 2; i += 2; continue; }
         i += 1;
@@ -235,7 +227,7 @@ fn forbid_blocking_in_handlers(handler_prefix: const u8[:]) {
            || callee == "write_file" || callee == "thread_wait" {
             var msg: u8[>..] = [];
             format(msg, "non-blocking handler `", caller_full, "` must not call blocking `", callee, "`");
-            check_error(decl_str(pool, locs[e.caller].file), e.line, msg);
+            check_error(decl_str(pool, e.file), e.line, msg);
         }
     }
 }

@@ -494,21 +494,28 @@ recursive fn emit() {
     ord += 1;
     let fp = state_fp(nxt);
     if sharded_mode {
-        if !initmode {
-            let dp = hook_prop();
-            if dp >= 0 { record_violation(2, dp, true); return; }
-        }
         let ow = ((fp >> 33) as! i64) % shard_nw;
         let nd = shard_cur_depth + 1;
         if ow == shard_wid {
             if !fps_add(wseen, wseen_n, fp) {
                 let d = failing_invariant();
                 if d >= 0 { record_violation(1, d, true); return; }
+                if !initmode {
+                    let dp = hook_prop();
+                    if dp >= 0 { record_violation(2, dp, true); return; }
+                }
                 pack_push(nxt);
                 sdepth.push(nd as! u32);
                 nstates += 1;
+            } else if !initmode {
+                let dp = hook_prop();
+                if dp >= 0 { record_violation(2, dp, true); return; }
             }
         } else {
+            if !initmode {
+                let dp = hook_prop();
+                if dp >= 0 { record_violation(2, dp, true); return; }
+            }
             shard_route(ow, fp, nd);
         }
         return;
@@ -577,16 +584,16 @@ var emit_test_path: u8[>..] = [];
 fn encode_values(from: i64, out: u32[>..]&) {
     for v in from..vh.len {
         let h = vh[v];
-        out.push(h.k as! u32);
+        out.push(h.k);
         if h.k == V_BOOL || h.k == V_INT {
             out.push(2);
             out.push((h.off & 4294967295) as! u32);
             out.push(((h.off >> 32) & 4294967295) as! u32);
         } else if h.k == V_STR || h.k == V_MVAL {
-            out.push(h.len as! u32);
+            out.push(h.len);
             for j in h.off..h.off + h.len { out.push(sbytes[j]); }
         } else {
-            out.push(h.len as! u32);
+            out.push(h.len);
             for j in h.off..h.off + h.len { out.push(words[j]); }
         }
     }
@@ -760,7 +767,9 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
         } else {
             state_fp(nxt)
         };
-        if fps_add(stab, stab_n, fp) { continue; }
+        if !(wseen_all && !remapped) {
+            if fps_add(stab, stab_n, fp) { continue; }
+        }
         if live_checks > 0 { s_fp.push(fp); s_bits.push(sb); }
         pack_push(nxt);
         parent.push(par);
@@ -962,6 +971,12 @@ fn all_raw_slots() -> bool {
 fn shard_ingest(msg: ShardMsg&) {
     let stride = 3 + nv;
     for i in 0..msg.count {
+        if i + 16 < msg.count && wseen.len > 0 {
+            let pbase = (i + 16) * stride;
+            let pfp: u64 = msg.words[pbase] | ((msg.words[pbase + 1] as u64) << 32);
+            let pslot = (((pfp >> 32) * (wseen.len as! u64)) >> 32) as! i64;
+            prefetch_read(wseen[pslot]);
+        }
         let base = i * stride;
         let fp: u64 = msg.words[base] | ((msg.words[base + 1] as u64) << 32);
         let d = msg.words[base + 2];
@@ -1229,6 +1244,7 @@ fn search_sharded(workers: i64, init_gen: i64) {
 // live across all levels); prints TLC's summary lines.
 fn search(workers_asked: i64) {
     let workers = if live_checks > 0 { 0 } else { workers_asked };
+    if workers > 0 { wseen_all = false; }
     pack_init();
     initmode = true;
     cur_index = -1;

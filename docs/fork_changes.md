@@ -90,10 +90,10 @@ measured with `bench/compile_cost.py`.
   compiled streaming `#html"""..."""` templates + hybrid SSE2 `html::escape` (**77.7K–136.9K renders/s**),
   `goose dev` hot-reload, `checks::forbid_blocking_in_handlers`, and the complete 6-benchmark Roux/Fourneau
   dragrace server & profiled 4-way comparative suite in [bench/fourneau/README.md](../bench/fourneau/README.md)
-  (1.58 MiB binary; beats hand-written C on 6 of 8 workloads: Plaintext **41,384 req/s = 1.09× C**,
-  Templates 23.7 KiB **18,506–22,335 req/s = 3.33–3.81× C / 5.7–7.5× Node.js / 8.0× Python**,
-  Conduit WAL Read **20,389–21,809 req/s = 1.04–1.13× C**, and async group-commit Conduit Write 8c
-  **15,670–17,647 req/s = 1.89–2.21× C / 2.3–3.0× Node.js / 4.0–12.3× Python**).
+  (1.58 MiB binary; beats fair hand-written C on 4 of 8 workloads and ties on the other 4:
+  Plaintext **42,850 req/s** (~1.00× C), Templates 23.7 KiB **25,714 req/s = 2.41× fair C / 7.20× Node.js / 8.95× Python**,
+  SSE 10-ev **41,744 req/s = 1.16× C**, Conduit WAL Read **26,533 req/s = 1.17× C**, and async group-commit Conduit Write 8c
+  **29,904 req/s = 6.11× C / 5.88× Node.js / 21.3× Python**).
 
 **Contracts, proved by Z3 at compile time**
 - `requires`, `ensures` (with `result`) and loop `invariant`, lowered to checks with the clause text;

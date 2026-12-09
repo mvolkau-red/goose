@@ -150,10 +150,27 @@ recursive fn act_exists(n: i64, i: i64, env: i64) {
     let b = kid(n, i);
     let s = eval(nodes[b].b, env);
     if vk(s) != V_SET { fail(nodes[b].line, "binder over a non-set"); }
-    for j in 0..vlen(s) {
-        let e = bind(nodes[b].a, velem(s, j), env);
-        act_exists(n, i + 1, e);
-        envs.pop();
+    let emark = envs.len;
+    if nodes[b].c == 1 {
+        let m = nodes[b].n;
+        for j in 0..vlen(s) {
+            let tup = velem(s, j);
+            if vk(tup) != V_FUN || vlen(tup) / 2 != m { fail(nodes[b].line, "tuple binder over a non-tuple"); }
+            var e = bind(-9, tup, env);
+            for k in 0..m {
+                let cv = fun_at(tup, mk_int(k + 1));
+                if cv < 0 { fail(nodes[b].line, "tuple binder over a non-tuple"); }
+                e = bind(kid(b, k), cv, e);
+            }
+            act_exists(n, i + 1, e);
+            envs.resize(emark);
+        }
+    } else {
+        for j in 0..vlen(s) {
+            let e = bind(nodes[b].a, velem(s, j), env);
+            act_exists(n, i + 1, e);
+            envs.resize(emark);
+        }
     }
 }
 

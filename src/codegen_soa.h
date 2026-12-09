@@ -94,12 +94,10 @@ GOOSE_IMPL CodeGen::Loc CodeGen::ColRowLoc(const Loc &lv, TypeExpr *row, const s
 // Places the columns of the array of type `arr` at the top of stack `stk`,
 // where its header `hdr` was pointed; `write` false only finds the base again
 // for a header whose columns another call placed (GenConstruct).
-GOOSE_IMPL void CodeGen::EmitColsPlace(TypeExpr *arr, const string &hdr, const string &/*stk*/,
+GOOSE_IMPL void CodeGen::EmitColsPlace(TypeExpr *arr, const string &hdr,
                                    const string &at, bool write) {
     auto &ci = Cols(arr->arr->sub);
-    auto e = T();
-    L("uint8_t *", e, ";");
-    L(hdr, ".base = gs_cols_place(", at, ", ", ci.fld.size(), ", ", ci.szname, ", &", e, ", ",
+    L(hdr, ".base = gs_cols_place(", at, ", ", ci.fld.size(), ", ", ci.szname, ", ",
       write ? 1 : 0, ");");
 }
 
@@ -111,7 +109,7 @@ GOOSE_IMPL void CodeGen::EmitColsCopy(TypeExpr *arr, const string &hdr, const st
     auto &ci = Cols(arr->arr->sub);
     auto at = T();
     L("uint8_t *", at, " = ", Top(stk), ";");
-    EmitColsPlace(arr, hdr, stk, at, true);
+    EmitColsPlace(arr, hdr, at, true);
     for (auto k = (int)ci.fld.size() - 1; k >= 0; k--)
         L("if (", srclen, ") memcpy(", ColPtr(cat(hdr, ".base"), k), ", ", ColPtr(srcbase, k),
           ", (size_t)((", srclen, ") * ", ci.sz[k], "));");
@@ -338,7 +336,7 @@ GOOSE_IMPL bool CodeGen::GenColsConstruct(Node *n, const string &stk, TypeExpr *
     auto at = T();
     L("uint8_t *", at, " = ", hdr, ".base;");
     if (auto al = Is<ArrayLit>(n)) {
-        EmitColsPlace(t, hdr, stk, at, true);
+        EmitColsPlace(t, hdr, at, true);
         L(lenlv, " = 0;");
         if (al->fillval || !al->elems.empty()) {
             auto cb = T();
@@ -351,7 +349,7 @@ GOOSE_IMPL bool CodeGen::GenColsConstruct(Node *n, const string &stk, TypeExpr *
     colsnext = true;
     GenConstruct(n, stk, t, lenlv);
     colsnext = false;
-    EmitColsPlace(t, hdr, stk, at, false);
+    EmitColsPlace(t, hdr, at, false);
     return true;
 }
 

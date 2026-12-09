@@ -148,6 +148,7 @@ root struct bitmap_pool<T> {
 }
 
 fn bp_alloc<T>(p: bitmap_pool<T>&, value: T) -> i64 {
+    const assert !holds_linear<T>, "bitmap_pool cannot hold linear types";
     for g in 0..p.l1.len {
         let m1 = p.l1[g];
         if m1 == 0 { continue; }
@@ -174,6 +175,7 @@ fn bp_alloc<T>(p: bitmap_pool<T>&, value: T) -> i64 {
 }
 
 fn bp_free<T>(p: bitmap_pool<T>&, slot: i64) {
+    const assert !holds_linear<T>, "bitmap_pool cannot hold linear types";
     if slot < 0 || slot >= p.items.len { abort("bitmap_pool.bp_free: slot out of range"); }
     let wi = slot / 64;
     let bit = (1 as u64) << ((slot % 64) as! u64);
@@ -184,7 +186,7 @@ fn bp_free<T>(p: bitmap_pool<T>&, slot: i64) {
     p.live -= 1;
 }
 
-fn bp_is_live<T>(p: const bitmap_pool<T>&, slot: i64) -> bool {
+pure fn bp_is_live<T>(p: const bitmap_pool<T>&, slot: i64) -> bool {
     if slot < 0 || slot >= p.items.len { return false; }
     return ((p.l0[slot / 64] >> ((slot % 64) as! u64)) & 1) == 0;
 }

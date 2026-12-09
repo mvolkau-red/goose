@@ -40,20 +40,23 @@ pure fn arity(op: u8) -> i64 {
 
 pure fn op_cost(op: u8) -> i64 {
     return match op {
-        OP_CONST  => 0,
-        OP_VAR    => 0,
-        OP_MUL    => 3,
+        OP_CONST => 0,
+        OP_VAR => 0,
+        OP_MUL => 3,
         OP_FILTER => 5,
-        _         => 1,
+        _ => 1,
     };
 }
 
 root struct EGraph {
-    parent:   u32[>..] = [],
-    nodes:    ENode[>..] = [],
-    node_cls: u32[>..] = [],
-    hashcons: dictionary<ENode, u32> = dictionary<ENode, u32> {},
-    dirty:    bool = false,
+    parent:    u32[>..]               = [],
+    has_const: u8[>..]                = [],
+    is_bool:   u8[>..]                = [],
+    const_val: i64[>..]               = [],
+    nodes:     ENode[>..]             = [],
+    node_cls:  u32[>..]               = [],
+    hashcons:  dictionary<ENode, u32> = dictionary<ENode, u32> {},
+    dirty:     bool                   = false,
 }
 
 fn find(g: EGraph&, id: u32) -> u32 {
@@ -83,6 +86,11 @@ fn add(g: EGraph&, raw: ENode) -> u32 {
     if existing != null { return find(g, existing); }
     let cls = g.parent.len as! u32;
     g.parent.push(cls);
+    g.has_const.push(if n.op == OP_CONST { 1 } else { 0 });
+    let bflag: u8 = if n.op == OP_EQ || n.op == OP_LAND || n.op == OP_LOR || n.op == OP_LNOT
+                       || (n.op == OP_CONST && (n.imm == 0 || n.imm == 1)) { 1 } else { 0 };
+    g.is_bool.push(bflag);
+    g.const_val.push(if n.op == OP_CONST { n.imm } else { 0 });
     g.nodes.push(n);
     g.node_cls.push(cls);
     let _ = g.hashcons.insert(n, cls);
@@ -90,7 +98,12 @@ fn add(g: EGraph&, raw: ENode) -> u32 {
 }
 
 fn add_const(g: EGraph&, v: i64) -> u32 { add(g, ENode { op: OP_CONST, a: 0, b: 0, imm: v }) }
-fn add_var(g: EGraph&, id: i64) -> u32  { add(g, ENode { op: OP_VAR, a: 0, b: 0, imm: id }) }
+fn add_var(g: EGraph&, id: i64) -> u32 { add(g, ENode { op: OP_VAR, a: 0, b: 0, imm: id }) }
+fn add_bool_var(g: EGraph&, id: i64) -> u32 {
+    let cls = add_var(g, id);
+    g.is_bool[find(g, cls) as i64] = 1;
+    return cls;
+}
 fn add_un(g: EGraph&, op: u8, a: u32) -> u32 { add(g, ENode { op: op, a: a, b: 0, imm: 0 }) }
 fn add_bin(g: EGraph&, op: u8, a: u32, b: u32) -> u32 { add(g, ENode { op: op, a: a, b: b, imm: 0 }) }
 
@@ -98,21 +111,29 @@ fn merge(g: EGraph&, a: u32, b: u32) -> bool {
     let ra = find(g, a);
     let rb = find(g, b);
     if ra == rb { return false; }
-    if ra < rb { g.parent[rb as i64] = ra; } else { g.parent[ra as i64] = rb; }
+    let dst = if ra < rb { ra } else { rb };
+    let src = if ra < rb { rb } else { ra };
+    g.parent[src as i64] = dst;
+    if g.has_const[dst as i64] == 0 && g.has_const[src as i64] != 0 {
+        g.has_const[dst as i64] = 1;
+        g.const_val[dst as i64] = g.const_val[src as i64];
+    }
+    if g.is_bool[src as i64] != 0 {
+        g.is_bool[dst as i64] = 1;
+    }
     g.dirty = true;
     return true;
 }
 
-// Restores hash-consing & congruence invariants across all e-nodes.
+// Restores hash-consing & congruence invariants across all e-nodes, compacting duplicates in place.
 fn rebuild(g: EGraph&) {
     while g.dirty {
         g.dirty = false;
         g.hashcons.clear();
+        var w: i64 = 0;
         for i in 0..g.nodes.len {
             let n = canonicalize(g, g.nodes[i]);
-            g.nodes[i] = n;
             let cls = find(g, g.node_cls[i]);
-            g.node_cls[i] = cls;
             let prev = g.hashcons.get(n);
             if prev != null {
                 let pcls = find(g, prev);
@@ -121,20 +142,29 @@ fn rebuild(g: EGraph&) {
                 }
             } else {
                 let _ = g.hashcons.insert(n, cls);
+                g.nodes[w] = n;
+                g.node_cls[w] = cls;
+                w += 1;
             }
+        }
+        if w < g.nodes.len {
+            g.nodes.resize(w, ENode { op: 0, a: 0, b: 0, imm: 0 });
+            g.node_cls.resize(w, 0);
         }
     }
 }
 
-// Checks whether e-class `cls` contains a constant literal and returns it.
+// O(1) lookup: checks whether e-class `cls` contains a constant literal.
 fn class_const(g: EGraph&, cls: u32) -> i64, bool {
-    let r = find(g, cls);
-    for i in 0..g.nodes.len {
-        if find(g, g.node_cls[i]) == r && g.nodes[i].op == OP_CONST {
-            return g.nodes[i].imm, true;
-        }
-    }
+    let r = find(g, cls) as i64;
+    if g.has_const[r] != 0 { return g.const_val[r], true; }
     return 0, false;
+}
+
+// Soundness guard: boolean identity/double-negation (`x && 1 => x`, `!!x => x`) holds
+// only when e-class `cls` is provably normalized to {0, 1}.
+fn class_is_bool(g: EGraph&, cls: u32) -> bool {
+    return g.is_bool[find(g, cls) as i64] != 0;
 }
 
 // Applies one saturation iteration of Z3-sound algebraic, boolean, and columnar fusion rules.
@@ -150,19 +180,21 @@ fn saturate_step(g: EGraph&) -> i64 {
         if arity(op) == 2 {
             let ca, ha = class_const(g, n.a);
             let cb, hb = class_const(g, n.b);
-            // 1. Constant folding
+            // 1. Constant folding (wrapping u64 arithmetic avoids signed-overflow traps)
             if ha && hb {
-                if op == OP_ADD { if merge(g, cls, add_const(g, ca + cb)) { merges += 1; } }
-                else if op == OP_SUB { if merge(g, cls, add_const(g, ca - cb)) { merges += 1; } }
-                else if op == OP_MUL { if merge(g, cls, add_const(g, ca * cb)) { merges += 1; } }
+                let ua = ca as! u64;
+                let ub = cb as! u64;
+                if op == OP_ADD { if merge(g, cls, add_const(g, (ua + ub) as! i64)) { merges += 1; } }
+                else if op == OP_SUB { if merge(g, cls, add_const(g, (ua - ub) as! i64)) { merges += 1; } }
+                else if op == OP_MUL { if merge(g, cls, add_const(g, (ua * ub) as! i64)) { merges += 1; } }
                 else if op == OP_AND { if merge(g, cls, add_const(g, ca & cb)) { merges += 1; } }
-                else if op == OP_OR  { if merge(g, cls, add_const(g, ca | cb)) { merges += 1; } }
+                else if op == OP_OR { if merge(g, cls, add_const(g, ca | cb)) { merges += 1; } }
                 else if op == OP_XOR { if merge(g, cls, add_const(g, ca ^ cb)) { merges += 1; } }
-                else if op == OP_SHL && cb >= 0 && cb < 64 { if merge(g, cls, add_const(g, ca << cb)) { merges += 1; } }
-                else if op == OP_SHR && cb >= 0 && cb < 64 { if merge(g, cls, add_const(g, ((ca as! u64) >> (cb as! u64)) as! i64)) { merges += 1; } }
-                else if op == OP_EQ  { if merge(g, cls, add_const(g, if ca == cb { 1 } else { 0 })) { merges += 1; } }
+                else if op == OP_SHL && cb >= 0 && cb < 64 { if merge(g, cls, add_const(g, (ua << ub) as! i64)) { merges += 1; } }
+                else if op == OP_SHR && cb >= 0 && cb < 64 { if merge(g, cls, add_const(g, (ua >> ub) as! i64)) { merges += 1; } }
+                else if op == OP_EQ { if merge(g, cls, add_const(g, if ca == cb { 1 } else { 0 })) { merges += 1; } }
                 else if op == OP_LAND { if merge(g, cls, add_const(g, if ca != 0 && cb != 0 { 1 } else { 0 })) { merges += 1; } }
-                else if op == OP_LOR  { if merge(g, cls, add_const(g, if ca != 0 || cb != 0 { 1 } else { 0 })) { merges += 1; } }
+                else if op == OP_LOR { if merge(g, cls, add_const(g, if ca != 0 || cb != 0 { 1 } else { 0 })) { merges += 1; } }
             }
             // 2. Identities, annihilators & strength reduction (all Z3-proved!)
             if op == OP_ADD {
@@ -190,7 +222,7 @@ fn saturate_step(g: EGraph&) -> i64 {
                 // Shift fusion: (x << k1) << k2 => x << (k1 + k2) when k1 >= 0, k2 >= 0, k1 + k2 < 64
                 if hb && cb >= 0 && cb < 64 {
                     for j in 0..n_init {
-                        if find(g, g.node_cls[j]) == n.a && g.nodes[j].op == OP_SHL {
+                        if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == OP_SHL {
                             let ck1, hk1 = class_const(g, g.nodes[j].b);
                             if hk1 && ck1 >= 0 && ck1 + cb < 64 {
                                 if merge(g, cls, add_bin(g, OP_SHL, g.nodes[j].a, add_const(g, ck1 + cb))) { merges += 1; }
@@ -220,29 +252,36 @@ fn saturate_step(g: EGraph&) -> i64 {
                 if merge(g, cls, add_bin(g, OP_EQ, n.b, n.a)) { merges += 1; }
             } else if op == OP_LAND {
                 if (hb && cb == 0) || (ha && ca == 0) { if merge(g, cls, add_const(g, 0)) { merges += 1; } }
-                if hb && cb != 0 { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca != 0 { if merge(g, cls, n.b) { merges += 1; } }
-                if n.a == n.b { if merge(g, cls, n.a) { merges += 1; } }
+                if hb && cb != 0 && class_is_bool(g, n.a) { if merge(g, cls, n.a) { merges += 1; } }
+                if ha && ca != 0 && class_is_bool(g, n.b) { if merge(g, cls, n.b) { merges += 1; } }
+                if n.a == n.b && class_is_bool(g, n.a) { if merge(g, cls, n.a) { merges += 1; } }
                 if merge(g, cls, add_bin(g, OP_LAND, n.b, n.a)) { merges += 1; }
             } else if op == OP_LOR {
                 if (hb && cb != 0) || (ha && ca != 0) { if merge(g, cls, add_const(g, 1)) { merges += 1; } }
-                if hb && cb == 0 { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca == 0 { if merge(g, cls, n.b) { merges += 1; } }
-                if n.a == n.b { if merge(g, cls, n.a) { merges += 1; } }
+                if hb && cb == 0 && class_is_bool(g, n.a) { if merge(g, cls, n.a) { merges += 1; } }
+                if ha && ca == 0 && class_is_bool(g, n.b) { if merge(g, cls, n.b) { merges += 1; } }
+                if n.a == n.b && class_is_bool(g, n.a) { if merge(g, cls, n.a) { merges += 1; } }
                 if merge(g, cls, add_bin(g, OP_LOR, n.b, n.a)) { merges += 1; }
             } else if op == OP_FILTER {
                 // Columnar/SQL filter fusion: filter(p1, filter(p2, rel)) => filter(p1 && p2, rel)
                 for j in 0..n_init {
-                    if find(g, g.node_cls[j]) == n.b && g.nodes[j].op == OP_FILTER {
+                    if find(g, g.node_cls[j]) == find(g, n.b) && g.nodes[j].op == OP_FILTER {
                         let fused_p = add_bin(g, OP_LAND, n.a, g.nodes[j].a);
                         if merge(g, cls, add_bin(g, OP_FILTER, fused_p, g.nodes[j].b)) { merges += 1; }
                     }
                 }
             }
         } else if arity(op) == 1 {
-            // Double negation: !!x => x, ~~x => x
+            // Unary constant folding
+            let ca, ha = class_const(g, n.a);
+            if ha {
+                if op == OP_NOT { if merge(g, cls, add_const(g, ~ca)) { merges += 1; } }
+                else if op == OP_LNOT { if merge(g, cls, add_const(g, if ca == 0 { 1 } else { 0 })) { merges += 1; } }
+            }
+            // Double negation: ~~x => x; !!x => x (sound when x is boolean-valued).
             for j in 0..n_init {
-                if find(g, g.node_cls[j]) == n.a && g.nodes[j].op == op {
+                if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == op {
+                    if op == OP_LNOT && !class_is_bool(g, g.nodes[j].a) { continue; }
                     if merge(g, cls, g.nodes[j].a) { merges += 1; }
                 }
             }

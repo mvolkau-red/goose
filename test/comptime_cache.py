@@ -493,7 +493,7 @@ def check_comptime_inputs(exe, base):
         tc.write_text(app / "lib" / "igen.goose", IGEN)
         prog = app / "main.goose"
         data = app / "data.txt"
-        undeclared = r"main\.goose:5: warning: the #run reads \S+data\.txt, which no #import_file declares"
+        undeclared = r"main\.goose:5: warning: the #run reads .+?data\.txt, which no #import_file declares"
 
         def run(args):
             code, out, err = tc.run_capture([str(exe), *args], cwd=root, env=env, timeout=300)

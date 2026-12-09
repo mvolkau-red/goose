@@ -333,8 +333,8 @@ GS_API uint8_t gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len,
         gs_abort(err, file, line);
     }
     for (;;) {
-        gs_thread *t = gs_threads;
-        while (t && t->id != id) t = t->next;
+        gs_thread *t = gs_thash[(uint64_t)id % GS_THASH];
+        while (t && t->id != id) t = t->hnext;
         if (!t) break;
         gs_cond_wait(&gs_threads_done, &gs_threads_mutex);
     }
@@ -766,11 +766,14 @@ static struct {
     gs_mutex mu;
     gs_cond wake, done;
     int64_t n;                 /* pool threads; -1 until the first loop */
+    int busy;
+    char pad_gen[64];          /* Isolate spin-read gen/waiters from lock/cond line. */
     volatile uint32_t gen;     /* monotonic loop generation (futex word on Linux) */
     volatile uint32_t waiters; /* parked worker count, to skip wake syscall when spinning */
-    int busy;
-    char pad0[64];             /* Separate hot atomic work counters from lock/cond line. */
+    volatile uint32_t caller_wait; /* caller parked on active futex (Linux) */
+    char pad0[64];             /* Isolate contended chunk counter `next`. */
     volatile int64_t next;
+    char pad_act[64];          /* Isolate completion counter `active` from `next`. */
     volatile int32_t active;
     uint8_t *msg;              /* The first abort of the loop's chunks: text, length. */
     int64_t msglen;
@@ -786,8 +789,9 @@ static GS_TLS int gs_par_in;           /* this thread is running chunks of a loo
 static int64_t gs_par_edge(int64_t c, int64_t p) {
     if (c <= 0) return gs_par.lo;
     if (c >= p) return gs_par.hi;
-    int64_t n = gs_par.hi - gs_par.lo;
-    int64_t e = gs_par.lo + n / p * c + n % p * c / p;
+    uint64_t n = (uint64_t)gs_par.hi - (uint64_t)gs_par.lo;
+    uint64_t uc = (uint64_t)c, up = (uint64_t)p;
+    int64_t e = (int64_t)((uint64_t)gs_par.lo + (n / up) * uc + ((n % up) * uc) / up);
     if (gs_par.grain > 1) e -= ((e % gs_par.grain) + gs_par.grain) % gs_par.grain;
     return e < gs_par.lo ? gs_par.lo : e;
 }
@@ -857,8 +861,10 @@ static void *gs_par_thread(void *p)
             }
             if (g == seen) {
                 #ifdef __linux__
-                    while ((g = gs_at_load32(&gs_par.gen)) == seen)
+                    __atomic_fetch_add(&gs_par.waiters, 1, __ATOMIC_SEQ_CST);
+                    while ((g = __atomic_load_n(&gs_par.gen, __ATOMIC_SEQ_CST)) == seen)
                         syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+                    __atomic_fetch_sub(&gs_par.waiters, 1, __ATOMIC_RELAXED);
                 #else
                     gs_mutex_lock(&gs_par.mu);
                     gs_par.waiters++;
@@ -869,15 +875,18 @@ static void *gs_par_thread(void *p)
             }
             seen = g;
             gs_par_work();
-            if (gs_at_fadd32s(&gs_par.active, -1) == 1) {
-                #ifdef __linux__
-                    syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
-                #else
+            #ifdef __linux__
+                if (__atomic_fetch_add(&gs_par.active, -1, __ATOMIC_SEQ_CST) == 1) {
+                    if (__atomic_load_n(&gs_par.caller_wait, __ATOMIC_SEQ_CST))
+                        syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+                }
+            #else
+                if (gs_at_fadd32s(&gs_par.active, -1) == 1) {
                     gs_mutex_lock(&gs_par.mu);
                     gs_cond_signal(&gs_par.done);
                     gs_mutex_unlock(&gs_par.mu);
-                #endif
-            }
+                }
+            #endif
         #else
             gs_mutex_lock(&gs_par.mu);
             while (gs_par.gen == seen) gs_cond_wait(&gs_par.wake, &gs_par.mu);
@@ -938,7 +947,7 @@ static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
     }
     gs_mutex_lock(&gs_par.mu);
     if (gs_par.n < 0) gs_par_start();
-    if (gs_par.n == 0 || gs_par.busy || hi - lo < 2) {
+    if (gs_par.n == 0 || gs_par.busy || (uint64_t)hi - (uint64_t)lo < 2) {
         gs_mutex_unlock(&gs_par.mu);
         if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
         return 1;
@@ -957,11 +966,13 @@ static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
         gs_at_store32s(&gs_par.active, (int32_t)gs_par.n);
         gs_par.msg = NULL;
         uint32_t next_gen = gs_par.gen + 1;
-        gs_at_store32(&gs_par.gen, next_gen);
         #ifdef __linux__
+            __atomic_store_n(&gs_par.gen, next_gen, __ATOMIC_SEQ_CST);
             gs_mutex_unlock(&gs_par.mu);
-            syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+            if (__atomic_load_n(&gs_par.waiters, __ATOMIC_SEQ_CST) > 0)
+                syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
         #else
+            gs_at_store32(&gs_par.gen, next_gen);
             if (gs_par.waiters > 0) gs_cond_broadcast(&gs_par.wake);
             gs_mutex_unlock(&gs_par.mu);
         #endif
@@ -973,8 +984,10 @@ static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
         }
         if (rem > 0) {
             #ifdef __linux__
-                while ((rem = gs_at_load32s(&gs_par.active)) > 0)
+                __atomic_store_n(&gs_par.caller_wait, 1, __ATOMIC_SEQ_CST);
+                while ((rem = __atomic_load_n(&gs_par.active, __ATOMIC_SEQ_CST)) > 0)
                     syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAIT_PRIVATE, rem, NULL, NULL, 0);
+                __atomic_store_n(&gs_par.caller_wait, 0, __ATOMIC_RELAXED);
             #else
                 gs_mutex_lock(&gs_par.mu);
                 while (gs_at_load32s(&gs_par.active) > 0) gs_cond_wait(&gs_par.done, &gs_par.mu);

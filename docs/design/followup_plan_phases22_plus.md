@@ -1,6 +1,6 @@
 # Follow-Up Roadmap (Phases 22–26): Shared Foundations, Platforms, and the Gaps the Profiling Found
 
-**Date**: 2026-12-09, revised the same day to fold in the DX report and the platform design.
+**Date**: 2026-12-09, revised the same day to fold in the DX report, platform design, and fair Fourneau measurements.
 **Branch**: `fork` (Phases 11–21 complete; synced with upstream `origin/master` `fb318d84`).
 **Predecessors**: [Phases 11–15](next_horizon_plan.md) | [Phases 16–21](next_stage_plan_phases16_19.md) | [Fourneau dragrace](../../bench/fourneau/README.md)
 **Sources evaluated here**:
@@ -39,17 +39,18 @@
 ### Profiling findings that set priorities (from Phase 21)
 
 Shipped in the Phase 21 profiling pass ([bench/fourneau/README.md](../../bench/fourneau/README.md)):
-zero-copy `goose_hio_recv` + pre-allocated `WSAPOLLFD`, 32-byte `ConnSlot` + lazy `rem_pool` + backlog
-`accept()` drain (Churn +13–45%), hybrid SSE2 `html::escape` (Templates CPU +29%, 16.6 → 12.9 µs,
-3.33–3.81x C), pre-baked `send_response_raw` (Plaintext write 2.44x, 41,384 req/s = 1.09x C), MRU
-`memcmp` SQLite statement cache, async SQLite WAL group commit (Conduit Write 8c 15,670–17,647 req/s =
-1.89–2.21x C). What it exposed:
+zero-copy `goose_hio_recv` + direct `WSAPOLLFD` slot table, compact `ConnSlot` + lazy `rem_pool` +
+per-connection `bitmap_pool<HpackTable>` + backlog `accept()` drain, hybrid SSE2/inline `html::escape`
+(Templates 23.7 KB: **25,714 req/s = 2.41x fair C**), pre-baked `send_response_raw` (Plaintext
+**42,850 req/s = 1.00x C**, SSE **41,744 req/s = 1.16x C**), stack `sbuf[512]` + MRU `memcmp` SQLite
+statement cache (Conduit Read **26,533 req/s = 1.17x C**), and async SQLite WAL group commit (Conduit
+Write 8c **29,904 req/s = 6.11x C / 5.88x Node.js / 21.3x Python**). What it exposed:
 
 1. **Layout visibility**: `ConnSlot` silently weighed 8,224 bytes → `decl_layouts` + `const assert sizeof<ConnSlot> <= 64` (Phase 23).
 2. **OS-conditional tuning**: `PRAGMA mmap_size` helped Linux but regressed Windows small-DB WAL reads (7.4 µs → 10.6 µs) → file/struct `const if TARGET_OS == OS_LINUX` (Phase 23).
 3. **Aliasing & specialization**: `http::begin_response`/`end_response` patching (`out[p] = ...`) lost ~3 µs on the 23.7 KB Templates page behind aliasing/inlining barriers, and routes are matched by sequential string compares → `distinct` (Phase 22) + `const` value params (Phase 23) + routes baked by the `web` platform's entry (Phase 24).
 4. **Linux dragrace host**: `zig cc --target x86_64-linux-musl` from Windows (Phase 23, used in 24).
-5. **Compactness** (DX report): `server.goose` is 531 lines because the app owns the event loop → the `web` platform owns it (Phase 24).
+5. **Compactness** (DX report): `server.goose` is ~570 lines because the app owns the event loop → the `web` platform owns it (Phase 24).
 
 ---
 

@@ -38,6 +38,9 @@ goose file.goose [options] [-- program args...]
 | `goose run file.goose` | Compile the program and run it in this process ([§2](#2-running-a-program)). `goose file.goose` is the same. |
 | `goose build file.goose` | Build an executable, or with `--shared` a shared library, using a C compiler on this machine ([§3](#3-building-an-executable)). |
 | `goose check file.goose` | Parse and typecheck the program, and write and run nothing ([§4](#4-checking-a-program)). |
+| `goose dev file.goose` | Watch-loop development runner compiling & executing via TinyCC (`--once` for a single cycle). |
+| `goose sim file.goose` | Run deterministic simulation (`--sim-seed`, `--sim-trace`, `--sim-replay`, `--verify-tla`). |
+| `goose fix --codemod script.goose file.goose` | Run a Stage 3 comptime codemod (`--check` for dry-run), applying non-overlapping edits atomically and formatting. |
 | `goose fetch file.goose` | Fetch the packages the program declares ([§7](#7-packages)). |
 | `goose format file.goose\|dir...` | Rewrite files in the standard layout ([§9](#9-formatting)). |
 | `goose toolchain` | Report the C compiler, cmake and git found, and `GOOSE_HOME` ([§11](#11-toolchain-version-help-and-completion)). |
@@ -92,11 +95,9 @@ not compile also exits with 1, after its errors.
 
 What a run cannot do, a build can:
 
-* A program that starts threads must be built. TinyCC cannot place the
-  thread-local storage that each worker's data stacks are kept in, so
-  `goose run` refuses it.
-* TinyCC does not optimize, so a run is for trying things out, and
-  timing is done on a build.
+* TinyCC does not optimize, so a run is for trying things out and fast iteration,
+  and timing is done on a build (`goose build -O2`). Threaded programs work in
+  `goose run` via `gs_tls_state()`; only compile-time `#run` directives disallow threads.
 * An `extern fn` that binds a C library function resolves in a run only
   for the C99 `<math.h>` functions, in both widths (all but
   `nexttoward`). Any other is not found when the run links; it needs a
@@ -208,16 +209,23 @@ These options have the same meaning for `goose run`, `goose build`,
 | `--bce-lines` | Report, for each source line, how many bounds checks the compiler removed and how many it kept. |
 | `--no-bce` | Keep every bounds check. The program's `checkfree` functions are then not verified, and the compiler warns about that. |
 | `--no-z3` | Keep every `requires`, `ensures` and `invariant` check as a run-time check: do not try to prove them with Z3. A compiler built without Z3 always does this. |
+| `--contracts=prove\|off` | `prove` (same as `--contracts-require-proved`) fails the build if any contract clause is not proved by Z3; `off` elides runtime contract checks for benchmarking. |
+| `--verdict` | Emit a machine-readable JSON verification verdict summarizing Z3 proofs, algebraic laws, `@const_check`s, and audit status; exits non-zero on any unproved required clause. |
 | `--contracts-report` | Print each contract check: proved, or kept with the reason and, where Z3 found one, values that break it. |
 | `--contracts-test` | Verify the `// contract:proved` and `// contract:kept` annotations on clause lines, as the test suite does at `-O1` and `-O0`; a mismatch fails the compile. |
-| `--contracts-mutate` | For each function with `requires` or `ensures`, flip each operator (`<` and `<=`, `==` and `!=`, `+` and `-`, `&&` and `||`), move each integer literal by one, and delete each call, assignment and `++`/`--` statement, then prove the clauses again. A mutant is killed when a check that held now fails; the report lists survivors, which mean a clause too weak to pin the body (or a change that changes nothing). Best at `-O0`, where each function is proved by itself. |
+| `--contracts-mutate` | For each function with `requires` or `ensures`, flip each operator (`<` and `<=`, `==` and `!=`, `+` and `-`, `&&` and `||`), move each integer literal by one, and delete each call, assignment and `++`/`--` statement, then prove the clauses again (`--contracts-v3` / `--contracts-v4` run the runtime kill matrix and fire counters). |
 | `--contracts-prop` | Run the contracts of the file as property tests ([contracts_smt_comptime.md 1.7](design/contracts_smt_comptime.md)): for each function with `requires`, `ensures` or loop `invariant` clauses, generate arguments (integers with edge values, bools, floats, arrays of them), keep those `requires` accepts, run the body, and report the arguments that break a clause. Runs at `-O0` with no Z3. Exits 1 on a failure. Seeded and reproducible; the options follow `goose test` of upstream PR 455: `--seed N` (the first attempt's seed, default 1), `--repeat N` (attempts per function, default 10, each seeded one higher), `--prop-cases N` (cases per attempt, default 100), `--replay SEED` (one attempt with exactly that seed, as a failure prints it), `--filter S` (functions whose ID `file.goose::prop_name` contains `S`; repeatable). Generic functions, functions in a namespace and parameters of struct, enum, optional or `own` type are skipped and listed. |
 | `--z3-bounds` | Try Z3 on every bounds check that bounds-check elimination kept, in every function. By default only functions with `requires`, `ensures` or `invariant` clauses are tried, since those clauses are the facts such proofs need; elsewhere the yield is small for the compile time (on the TLA+ checker: 11 of 153 checks for about 9x the front-end time). |
 | `--comptime-pure` | Let a `#run` call only `pure fn`s and the compiler's own hooks (`comptime.emit`, `decls`, `fail`): no file, no clock. A generator that is not pure is an error at the directive, naming the operation. Such a run reads nothing, so its cache key is complete ([goose_spec.md §7.16](goose_spec.md#716-pure-fn-no-effects)). `--stats` counts the runs whose generator is pure. |
 | `--specs` | Print every specialization of each function, after optimization, as source. |
 | `--audit` | List, by source file, every `extern fn` and `trusted fn` the program reaches from `main`, its threads, its exports and its global initializers, each with its line, and for an extern the C symbol (and the shared library, for one bound from an `extern` block). Any module may declare an extern, so this is where a program leaves the checked language; it also shows which of them are the standard library's and which are the program's or a package's. The walk is made before the optimizer inlines, so a call that is inlined still counts. The report goes where `--stats` goes. |
+| `--audit-policy file` | Enforce an allow/deny policy over reachable `extern fn` and `trusted fn` symbols (fails the build if a disallowed symbol is reached). |
 | `--comptime-limit S` | End a `#insert #run` or `#run` program that has used `S` seconds of CPU time (default 60; 0 for no limit) with an error at the directive ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). |
-| `--comptime-strict` | Make it an error for a `#run` to read a file that no `#import_file` above it declares ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)); without the flag it is a warning. The read itself is refused, so the program sees an unreadable file. |
+| `--comptime-steps N` | Deterministic loop-tick budget for `#run` / `#insert #run` / `@const_check` programs (aborts deterministically when exceeded). |
+| `--comptime-strict` | Make it an error for a `#run` to read a file that no `#import_file` or `#import_dir` above it declares ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)); without the flag it is a warning. The read itself is refused, so the program sees an unreadable file. |
+| `--cache` / `--no-cache` | Enable or bypass the content-addressed compiled script cache for `goose run` (enabled automatically for `#!` scripts). |
+| `--fast` | Fast incremental build profile (sharded parallel compilation with content-addressed `.o` cache). |
+| `--expects` | Execute `expect` assertions in the compiled program (and fail on any failing `expect`). |
 | `--stats` | Print a few lines about what the compile did: the declarations parsed, the specializations and optimizations, the bounds checks removed, and the files written; with `#insert #run` or `#run` in the program, how many ran, how many came from the cache, and the milliseconds they took ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). |
 | `--color auto\|always\|never` | Whether errors and warnings are in color ([§6](#6-what-goose-prints)). |
 | `--diagnostics text\|json` | Print errors and warnings as text on stderr (the default), or as JSON on stdout ([§6](#6-what-goose-prints)). |

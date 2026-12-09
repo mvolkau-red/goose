@@ -71,6 +71,22 @@ struct Purity {
     // What a store to the place `lv` in `fn` is, when it is not to a variable of its own;
     // `rebind`: `r .= x`, which moves the reference variable r and writes nothing through it.
     string StoreWhy(FnSpec *fn, Node *lv, bool rebind = false) {
+        for (auto cur = lv; cur; ) {
+            if (auto d = Is<Dot>(cur)) {
+                auto k = d->obj && d->obj->exprtype ? d->obj->exprtype->kind : TY_INT;
+                if (k == TY_REF || k == TY_SLICE) return "writes through a reference or slice";
+                cur = d->obj;
+                continue;
+            }
+            if (auto ix = Is<Index>(cur)) {
+                auto k = ix->obj && ix->obj->exprtype ? ix->obj->exprtype->kind : TY_INT;
+                if (k == TY_REF || k == TY_SLICE) return "writes through a reference or slice";
+                cur = ix->obj;
+                continue;
+            }
+            if (auto u = Is<Unary>(cur); u && u->op == T_BITAND) { cur = u->child; continue; }
+            break;
+        }
         auto v = RootOf(lv);
         if (!v) return "stores to a place it cannot show is its own";
         if (v->isglobal) return cat("writes the global ", v->name);
@@ -228,6 +244,10 @@ struct Purity {
 
     void Clause(Node *n) {
         if (!n) return;
+        if (Is<Assign>(n) || Is<IncDec>(n)) {
+            Error(n->line, "a contract clause cannot mutate state");
+            return;
+        }
         if (auto c = Is<Call>(n)) {
             if (c->builtin >= 0) {
                 // Reads only: a clause that grows an array or takes from a place changes what it checks.
@@ -244,6 +264,11 @@ struct Purity {
             };
             if (c->spec && c->builtin < 0) one(c->spec);
             for (auto s : c->dispatch) one(s);
+            for (auto &fs : c->fmtspecs) one(fs.second);
+            if (c->builtin < 0 && !c->spec && c->dispatch.empty() && !c->fvbody) {
+                Error(c->line, "a contract clause calls a function it cannot see");
+                return;
+            }
         }
         RunChildren(n, [&](Node *ch) { Clause(ch); });
     }

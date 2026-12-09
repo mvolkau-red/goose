@@ -113,12 +113,9 @@ fn test_sqlite_wal_and_linearizability(t: test::Suite&) {
     var t_clk: i64 = 0;
     for k in 1..9 {
         let _ = mput(writer, sqlite::WriteOp {
-            reply_to: -1, tag: k, stop: false,
+            tag: k, nparams: 2, p1_i: k * 10,
             sql: "UPDATE kv SET val = ?1, label = ?2 WHERE id = 1",
-            nparams: 2,
-            p1_is_str: false, p1_i: k * 10, p1_s: "",
-            p2_is_str: true,  p2_i: 0,      p2_s: "batched",
-            p3_is_str: false, p3_i: 0,      p3_s: "",
+            p2_s: "batched", p2_is_str: true, ..
         });
     }
     var max_batch: i64 = 0;

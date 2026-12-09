@@ -1,6 +1,8 @@
 // Goose compiler — project-wide utilities.
 #pragma once
 
+#include <random>
+
 namespace goose {
 
 // String building: small variadic append/cat helpers, no iostreams.
@@ -279,6 +281,41 @@ inline std::error_code RenamePath(const string &from, const string &to) {
         #endif
         return ec;
     }
+}
+
+// Writes `text` to `path`, creating parent directories as needed. False on failure.
+inline bool WriteFileMakingDirs(const string &path, const string &text) {
+    std::error_code ec;
+    filesystem::create_directories(filesystem::path(path).parent_path(), ec);
+    auto f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto whole = fwrite(text.data(), 1, text.size(), f) == text.size();
+    return fclose(f) == 0 && whole;   // A full disk is a failure, not a short file.
+}
+
+// Writes `text` to `path` whole or not at all through a random sibling temp + atomic rename.
+inline bool WriteFileAtomic(const string &path, const string &text) {
+    char tag[17];
+    snprintf(tag, sizeof tag, "%016llx",
+             (unsigned long long)std::random_device{}() << 32 | std::random_device{}());
+    auto tmp = cat(path, ".", tag, ".tmp");
+    if (WriteFileMakingDirs(tmp, text) && !RenamePath(tmp, path)) return true;
+    std::error_code ec;
+    filesystem::remove(filesystem::path(tmp), ec);
+    return false;
+}
+
+// 128-bit FNV-1a-style content hash (two independent 64-bit lanes) for cache keys.
+inline string Hex16(string_view a, string_view b = "", string_view c = "") {
+    auto mix = [](uint64_t h, string_view s) {
+        for (auto ch : s) h = (h ^ (uint8_t)ch) * 1099511628211ull;
+        return (h ^ 0xFFull) * 1099511628211ull;
+    };
+    uint64_t h1 = mix(mix(mix(14695981039346656037ull, a), b), c);
+    uint64_t h2 = mix(mix(mix(1099511628211ull ^ 0x9e3779b97f4a7c15ull, c), a), b);
+    char buf[33];
+    snprintf(buf, sizeof buf, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+    return buf;
 }
 
 using SourceProvider = function<const string *(const string &path)>;

@@ -9,24 +9,14 @@ struct Html {
     raw: u8[>..],
 }
 
-pure fn eq_ascii_ci(s: const u8[:], pos: i64, pat: const u8[:]) -> bool {
-    if pos + pat.len > s.len { return false; }
-    for i in 0..pat.len {
-        var c = s[pos + i];
-        if c >= 65 && c <= 90 { c = c + 32; }
-        if c != pat[i] { return false; }
-    }
-    return true;
-}
-
 @const_check
 pure fn check_segments(parts: (const u8[:])[:]) -> const u8[:] {
     for p in parts {
         for i in 0..p.len {
-            if eq_ascii_ci(p, i, "<script") {
+            if i + 7 <= p.len && eq_ignore_ascii_case(p[i..i + 7], "<script") {
                 return "html literal disallows <script> tag";
             }
-            if eq_ascii_ci(p, i, "javascript:") {
+            if i + 11 <= p.len && eq_ignore_ascii_case(p[i..i + 11], "javascript:") {
                 return "html literal disallows javascript: URI";
             }
         }
@@ -64,7 +54,7 @@ fn escape(out: u8[>..]&, s: const u8[:]) {
                 62 => out.append("&gt;"),
                 34 => out.append("&quot;"),
                 39 => out.append("&#39;"),
-                _  => out.push(s[pos]),
+                _ => out.push(s[pos]),
             }
             pos += 1;
         }
@@ -150,7 +140,7 @@ fn emit_quoted_append(code: u8[>..]&, s: const u8[:]) {
 }
 
 fn compile_html_seg(code: u8[>..]&, seg: const u8[:], depth: i64&, lit_braces: i64&) {
-    var i: i64 = 0;
+    var i:         i64 = 0;
     var lit_start: i64 = 0;
     while i < seg.len {
         if seg[i] == '@' && (
@@ -206,9 +196,9 @@ fn compile_html_seg(code: u8[>..]&, seg: const u8[:], depth: i64&, lit_braces: i
 fn expand(file: const u8[:], line: i64, segs: (const u8[:])[:], holes: (const u8[:])[:]) {
     let err = check_segments(segs);
     if err.len > 0 { fail(err, file, line); }
-    var code: u8[>..] = [];
-    var depth: i64 = 0;
-    var lit_braces: i64 = 0;
+    var code:       u8[>..] = [];
+    var depth:      i64     = 0;
+    var lit_braces: i64     = 0;
     for i in 0..segs.len {
         compile_html_seg(code, segs[i], depth, lit_braces);
         if i < holes.len {

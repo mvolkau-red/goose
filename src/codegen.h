@@ -512,8 +512,7 @@ struct CodeGen {
     string ColLv(TypeExpr *row, const string &base, const string &ix, int f);
     string ColGather(TypeExpr *row, const string &base, const string &ix);
     void ColScatter(TypeExpr *row, const string &base, const string &ix, const string &val);
-    void EmitColsPlace(TypeExpr *arr, const string &hdr, const string &stk, const string &at,
-                       bool write);
+    void EmitColsPlace(TypeExpr *arr, const string &hdr, const string &at, bool write);
     string GenColumn(Dot *d);
     void SaveColsNote(bool forlocal, TypeExpr *t, const string &name);
     string EmitColsNotes();

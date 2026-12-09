@@ -91,9 +91,6 @@ ProcessResult RunProcess(const vector<string> &argv, const string &cwd, bool ech
 
 int RunPassthrough(const vector<string> &argv) {
     if (argv.empty()) return -1;
-    vector<char *> args;
-    for (auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));
-    args.push_back(nullptr);
     fflush(stdout);
     fflush(stderr);
     #ifdef _WIN32
@@ -121,6 +118,10 @@ int RunPassthrough(const vector<string> &argv) {
         wargs.push_back(nullptr);
         return (int)_spawnv(_P_WAIT, argv[0].c_str(), wargs.data());
     #else
+        vector<char *> args;
+        args.reserve(argv.size() + 1);
+        for (auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));
+        args.push_back(nullptr);
         pid_t pid = fork();
         if (pid < 0) return -1;
         if (pid == 0) {

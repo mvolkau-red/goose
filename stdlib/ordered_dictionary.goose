@@ -223,6 +223,7 @@ fn clear<K, V>(d: ordered_dictionary<K, V>&) {
 
 // Room for n entries without growing.
 fn reserve<K, V>(d: ordered_dictionary<K, V>&, n: i64) {
+    if n <= 0 { return; }
     let need = max(next_pow2((n * 3 + 1) / 2), 8);
     if need > d.meta.len { od_grow(d, need); }
 }

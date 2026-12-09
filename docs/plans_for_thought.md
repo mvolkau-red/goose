@@ -3,7 +3,9 @@
 Directions worth trying that are not scheduled yet. Each entry: the idea, why, and what would
 decide it. Move an entry into a design note when work starts.
 
-## A data-first end-to-end slice (2026-12-01)
+## A data-first end-to-end slice (2026-12-01 — Shipped in Phases 14–15 & 21)
+
+> **Status (2026-12-09):** Shipped! Addressed worker queues (`mput`/`mget`/`mpoll`), vendored SQLite 3 WAL (`packages/sqlite`), async HTTP I/O (`packages/http_io`), compiled `#html"""..."""` templates, `stdlib/sse` + `stdlib/datastar` + `stdlib/dmax`, and the full Conduit + Fourneau reference server (`samples/conduit/`, `bench/fourneau/server.goose`) are all implemented and benchmarked. See [bench/fourneau/README.md](../bench/fourneau/README.md) and [next_horizon_plan.md](design/next_horizon_plan.md).
 
 SSE plus Datastar server in Goose over upstream's pending `net` module, with SQLite as storage.
 Comptime would generate the typed store and the HTML fragments from one schema file. That reuses
@@ -46,10 +48,11 @@ counterexample becomes a log the program replays), Datastar signal patches and u
   the change algebra, a datom log on soa structs with a tiny no-recursion Datalog compiled
   by `#run`. Notes: research_data_ideas.md, research_data_first_stack.md.
 
-## Property tests generated from contracts (2026-12-01)
+## Property tests generated from contracts (2026-12-01 — Shipped)
 
-Property tests generated from contracts are a cheap, measurable check against Z3 on the same
-mutants. One contract, three uses: Z3 proves it at compile time where it can, it stays a run-time
+> **Status (2026-12-09):** Shipped as `--contracts-prop` (`src/propgen.h`), V1–V4 mutation ladder (`--contracts-mutate`, `--contracts-v3`, `--contracts-v4`), and `--verdict`. See [command_line.md](command_line.md) and [fork_changes.md](fork_changes.md).
+
+Property tests generated from contracts are a cheap, measurable check against Z3 on the same mutants. One contract, three uses: Z3 proves it at compile time where it can, it stays a run-time
 check where it cannot, and it drives generated tests: `requires` filters the generated inputs,
 `ensures` judges each result, seeded and reproducible, with counterexamples like Z3's models.
 

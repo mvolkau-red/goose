@@ -45,6 +45,10 @@ PAGES.append(("samples/README.md", "samples/index.html"))
 for src in sorted(glob.glob(os.path.join(ROOT, "bench", "*.md"))):
     name = os.path.basename(src)
     PAGES.append(("bench/" + name, "bench/" + name[:-3] + ".html"))
+PAGES.append(("bench/fourneau/README.md", "bench/fourneau/index.html"))
+for src in sorted(glob.glob(os.path.join(ROOT, "bench", "research", "*.md"))):
+    name = os.path.basename(src)
+    PAGES.append(("bench/research/" + name, "bench/research/" + name[:-3] + ".html"))
 PAGES.append(("vscode/README.md", "vscode/index.html"))
 PAGES.append(("test/goose_in_goose/README.md", "test/goose_in_goose/index.html"))
 

@@ -12,6 +12,15 @@
 #define MAX_CONNS 512
 #define RBUF_CAP  16384
 #define WBUF_CAP  65536
+#define SCRATCH_CAP 32768
+
+typedef struct {
+    int id;
+    int price;
+    char sku[32];
+    char title[64];
+    char desc[160];
+} CatalogItem;
 
 typedef struct {
     SOCKET fd;
@@ -22,58 +31,87 @@ typedef struct {
 static Conn conns[MAX_CONNS];
 static WSAPOLLFD pfds[MAX_CONNS + 1];
 static char wbuf[WBUF_CAP];
-static char scratch[32768];
+static char scratch[SCRATCH_CAP];
+static CatalogItem g_catalog[96];
 static sqlite3 *g_db = NULL;
 static sqlite3_stmt *g_list_stmt = NULL;
 static sqlite3_stmt *g_ins_stmt = NULL;
 static int g_art_seq = 1000;
 
-static int append_esc_html(char *dst, int pos, const char *s) {
+static void init_catalog(void) {
+    for (int i = 0; i < 96; i++) {
+        int id = i + 1;
+        g_catalog[i].id = id;
+        g_catalog[i].price = 100 + id * 7;
+        snprintf(g_catalog[i].sku, sizeof(g_catalog[i].sku), "SKU-%d", 1000 + id);
+        snprintf(g_catalog[i].title, sizeof(g_catalog[i].title), "Fourneau Widget #%d <A&B>", id);
+        snprintf(g_catalog[i].desc, sizeof(g_catalog[i].desc),
+                 "High-throughput mechanical-sympathy item #%d with SWAR HTML escaping & zero-alloc streaming.", id);
+    }
+}
+
+static int append_esc_html(char *dst, int pos, int cap, const char *s) {
     for (; *s; s++) {
+        const char *rep = NULL;
+        int rlen = 0;
         switch (*s) {
-            case '&': memcpy(dst + pos, "&amp;", 5); pos += 5; break;
-            case '<': memcpy(dst + pos, "&lt;", 4); pos += 4; break;
-            case '>': memcpy(dst + pos, "&gt;", 4); pos += 4; break;
-            case '"': memcpy(dst + pos, "&quot;", 6); pos += 6; break;
-            case '\'': memcpy(dst + pos, "&#39;", 5); pos += 5; break;
-            default: dst[pos++] = *s; break;
+            case '&':  rep = "&amp;";  rlen = 5; break;
+            case '<':  rep = "&lt;";   rlen = 4; break;
+            case '>':  rep = "&gt;";   rlen = 4; break;
+            case '"':  rep = "&quot;"; rlen = 6; break;
+            case '\'': rep = "&#39;";  rlen = 5; break;
+            default: break;
+        }
+        if (rep) {
+            if (pos + rlen >= cap) return pos;
+            memcpy(dst + pos, rep, (size_t)rlen);
+            pos += rlen;
+        } else {
+            if (pos + 1 >= cap) return pos;
+            dst[pos++] = *s;
         }
     }
     return pos;
 }
 
-static int render_catalog(char *dst) {
-    int p = sprintf(dst, "<!doctype html><html><head><meta charset=\"utf-8\"><title>Fourneau 96-Item Catalog</title></head><body><main id=\"catalog\"><h1>Fourneau 96-Item Catalog</h1><table><thead><tr><th>#</th><th>SKU</th><th>Title</th><th>Description</th><th>Price</th></tr></thead><tbody>");
-    char sku[32], title[64], desc[160];
-    for (int i = 1; i <= 96; i++) {
-        sprintf(sku, "SKU-%d", 1000 + i);
-        sprintf(title, "Fourneau Widget #%d <A&B>", i);
-        sprintf(desc, "High-throughput mechanical-sympathy item #%d with SWAR HTML escaping & zero-alloc streaming.", i);
-        p += sprintf(dst + p, "<tr data-id=\"%d\"><td>%d</td><td>%s</td><td><a href=\"/items/%s\">", i, i, sku, sku);
-        p = append_esc_html(dst, p, title);
-        p += sprintf(dst + p, "</a></td><td>");
-        p = append_esc_html(dst, p, desc);
-        p += sprintf(dst + p, "</td><td>%d</td></tr>", 100 + i * 7);
+static int render_catalog(char *dst, int cap) {
+    int p = snprintf(dst, (size_t)cap, "<!doctype html><html><head><meta charset=\"utf-8\"><title>Fourneau 96-Item Catalog</title></head><body><main id=\"catalog\"><h1>Fourneau 96-Item Catalog</h1><table><thead><tr><th>#</th><th>SKU</th><th>Title</th><th>Description</th><th>Price</th></tr></thead><tbody>");
+    for (int i = 0; i < 96 && p < cap - 256; i++) {
+        const CatalogItem *it = &g_catalog[i];
+        p += snprintf(dst + p, (size_t)(cap - p), "<tr data-id=\"%d\"><td>%d</td><td>%s</td><td><a href=\"/items/%s\">",
+                      it->id, it->id, it->sku, it->sku);
+        p = append_esc_html(dst, p, cap, it->title);
+        p += snprintf(dst + p, (size_t)(cap - p), "</a></td><td>");
+        p = append_esc_html(dst, p, cap, it->desc);
+        p += snprintf(dst + p, (size_t)(cap - p), "</td><td>%d</td></tr>", it->price);
     }
-    p += sprintf(dst + p, "</tbody></table></main></body></html>");
+    if (p < cap - 64) {
+        p += snprintf(dst + p, (size_t)(cap - p), "</tbody></table></main></body></html>");
+    }
     return p;
 }
 
 static int send_all(SOCKET fd, const char *buf, int len) {
     int off = 0;
+    int spins = 0;
     while (off < len) {
         int n = send(fd, buf + off, len - off, 0);
-        if (n > 0) { off += n; continue; }
-        if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+        if (n > 0) { off += n; spins = 0; continue; }
+        if (WSAGetLastError() == WSAEWOULDBLOCK) {
+            if (++spins > 100000) return 0;
+            continue;
+        }
         return 0;
     }
     return 1;
 }
 
-static int write_resp(char *dst, int status, const char *reason, const char *ctype, const char *body, int blen, int keep) {
-    int h = sprintf(dst, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: %s\r\n\r\n",
-                    status, reason, ctype, blen, keep ? "keep-alive" : "close");
-    if (blen > 0) memcpy(dst + h, body, blen);
+static int write_resp(char *dst, int cap, int status, const char *reason, const char *ctype, const char *body, int blen, int keep) {
+    if (cap < 128) return 0;
+    int h = snprintf(dst, (size_t)cap, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: %s\r\n\r\n",
+                     status, reason, ctype, blen, keep ? "keep-alive" : "close");
+    if (h < 0 || h + blen > cap) return 0;
+    if (blen > 0) memcpy(dst + h, body, (size_t)blen);
     return h + blen;
 }
 
@@ -87,10 +125,20 @@ static int find_header_end(const char *b, int n) {
 static int parse_cl(const char *b, int hlen) {
     for (int i = 0; i + 15 < hlen; i++) {
         if (_strnicmp(b + i, "Content-Length:", 15) == 0) {
-            return atoi(b + i + 15);
+            char *end = NULL;
+            long long v = strtoll(b + i + 15, &end, 10);
+            if (end == b + i + 15 || v < 0 || v > 67108864) return -1;
+            return (int)v;
         }
     }
     return 0;
+}
+
+static void cleanup_db_files(const char *dbp) {
+    char side[MAX_PATH + 8];
+    DeleteFileA(dbp);
+    snprintf(side, sizeof(side), "%s-wal", dbp); DeleteFileA(side);
+    snprintf(side, sizeof(side), "%s-shm", dbp); DeleteFileA(side);
 }
 
 int main(int argc, char **argv) {
@@ -101,10 +149,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--allow-quit") == 0) allow_quit = 1;
     }
 
+    init_catalog();
     char tmp[MAX_PATH], dbp[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp);
     snprintf(dbp, MAX_PATH, "%sfourneau_ref_c_%lu.sqlite", tmp, (unsigned long)GetCurrentProcessId());
-    DeleteFileA(dbp);
+    cleanup_db_files(dbp);
 
     sqlite3_open(dbp, &g_db);
     sqlite3_exec(g_db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;", NULL, NULL, NULL);
@@ -175,7 +224,7 @@ int main(int argc, char **argv) {
             if (!pfds[pi].revents) continue;
             int idx = map[pi];
             Conn *c = &conns[idx];
-            if (pfds[pi].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if ((pfds[pi].revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfds[pi].revents & POLLRDNORM)) {
                 closesocket(c->fd); c->fd = INVALID_SOCKET; c->rlen = 0; continue;
             }
             int nr = recv(c->fd, c->rbuf + c->rlen, RBUF_CAP - c->rlen, 0);
@@ -191,6 +240,7 @@ int main(int argc, char **argv) {
                 int hend = find_header_end(c->rbuf + off, c->rlen - off);
                 if (hend < 0) break;
                 int cl = parse_cl(c->rbuf + off, hend);
+                if (cl < 0) { do_close = 1; break; }
                 int total = hend + cl;
                 if (off + total > c->rlen) break;
                 const char *req = c->rbuf + off;
@@ -199,55 +249,68 @@ int main(int argc, char **argv) {
                 const char *sp2 = sp1 ? memchr(sp1 + 1, ' ', hend - (int)(sp1 + 1 - req)) : NULL;
                 int plen = (sp1 && sp2) ? (int)(sp2 - (sp1 + 1)) : 0;
                 const char *path = sp1 ? sp1 + 1 : "/";
+                if (wlen > WBUF_CAP / 2) {
+                    if (!send_all(c->fd, wbuf, wlen)) { do_close = 1; break; }
+                    wlen = 0;
+                }
+                int rem_w = WBUF_CAP - wlen;
+                int wrote = 0;
                 if (plen == 10 && memcmp(path, "/plaintext", 10) == 0) {
-                    wlen += write_resp(wbuf + wlen, 200, "OK", "text/plain", "Hello, World!", 13, 1);
+                    wrote = write_resp(wbuf + wlen, rem_w, 200, "OK", "text/plain", "Hello, World!", 13, 1);
                 } else if (plen == 5 && memcmp(path, "/echo", 5) == 0) {
-                    wlen += write_resp(wbuf + wlen, 200, "OK", "application/octet-stream", req + hend, cl, 1);
+                    wrote = write_resp(wbuf + wlen, rem_w, 200, "OK", "application/octet-stream", req + hend, cl, 1);
                 } else if (plen == 10 && memcmp(path, "/templates", 10) == 0) {
-                    int bl = render_catalog(scratch);
-                    wlen += write_resp(wbuf + wlen, 200, "OK", "text/html; charset=utf-8", scratch, bl, 1);
+                    int bl = render_catalog(scratch, SCRATCH_CAP);
+                    wrote = write_resp(wbuf + wlen, rem_w, 200, "OK", "text/html; charset=utf-8", scratch, bl, 1);
                 } else if (plen == 4 && memcmp(path, "/sse", 4) == 0) {
-                    wlen += sprintf(wbuf + wlen, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n");
-                    for (int s = 1; s <= 10; s++) {
-                        int el = sprintf(scratch, "id: %d\nevent: tick\ndata: {\"seq\":%d,\"msg\":\"fourneau\"}\n\n", s, s);
-                        wlen += sprintf(wbuf + wlen, "%x\r\n", el);
-                        memcpy(wbuf + wlen, scratch, el); wlen += el;
-                        wbuf[wlen++] = '\r'; wbuf[wlen++] = '\n';
+                    if (rem_w > 1200) {
+                        int s0 = wlen;
+                        wlen += snprintf(wbuf + wlen, (size_t)(WBUF_CAP - wlen), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n");
+                        for (int s = 1; s <= 10; s++) {
+                            int el = snprintf(scratch, SCRATCH_CAP, "id: %d\nevent: tick\ndata: {\"seq\":%d,\"msg\":\"fourneau\"}\n\n", s, s);
+                            wlen += snprintf(wbuf + wlen, (size_t)(WBUF_CAP - wlen), "%x\r\n", el);
+                            memcpy(wbuf + wlen, scratch, (size_t)el); wlen += el;
+                            wbuf[wlen++] = '\r'; wbuf[wlen++] = '\n';
+                        }
+                        memcpy(wbuf + wlen, "0\r\n\r\n", 5); wlen += 5;
+                        wrote = wlen - s0;
+                        wlen = s0;
                     }
-                    memcpy(wbuf + wlen, "0\r\n\r\n", 5); wlen += 5;
                 } else if (plen == 6 && memcmp(path, "/churn", 6) == 0) {
-                    wlen += write_resp(wbuf + wlen, 200, "OK", "text/plain", "ok", 2, 0);
+                    wrote = write_resp(wbuf + wlen, rem_w, 200, "OK", "text/plain", "ok", 2, 0);
                     do_close = 1;
                 } else if (plen == 13 && memcmp(path, "/api/articles", 13) == 0 && !is_post) {
-                    int sp = sprintf(scratch, "{\"articles\":[");
+                    int sp = snprintf(scratch, SCRATCH_CAP, "{\"articles\":[");
                     sqlite3_reset(g_list_stmt);
                     int first = 1;
-                    while (sqlite3_step(g_list_stmt) == SQLITE_ROW) {
+                    while (sqlite3_step(g_list_stmt) == SQLITE_ROW && sp < SCRATCH_CAP - 256) {
                         if (!first) scratch[sp++] = ',';
                         first = 0;
-                        sp += sprintf(scratch + sp, "{\"id\":%lld,\"slug\":\"%s\",\"title\":\"%s\"}",
-                                      (long long)sqlite3_column_int64(g_list_stmt, 0),
-                                      (const char*)sqlite3_column_text(g_list_stmt, 1),
-                                      (const char*)sqlite3_column_text(g_list_stmt, 2));
+                        sp += snprintf(scratch + sp, (size_t)(SCRATCH_CAP - sp), "{\"id\":%lld,\"slug\":\"%s\",\"title\":\"%s\"}",
+                                       (long long)sqlite3_column_int64(g_list_stmt, 0),
+                                       (const char*)sqlite3_column_text(g_list_stmt, 1),
+                                       (const char*)sqlite3_column_text(g_list_stmt, 2));
                     }
-                    sp += sprintf(scratch + sp, "]}");
-                    wlen += write_resp(wbuf + wlen, 200, "OK", "application/json", scratch, sp, 1);
+                    sp += snprintf(scratch + sp, (size_t)(SCRATCH_CAP - sp), "]}");
+                    wrote = write_resp(wbuf + wlen, rem_w, 200, "OK", "application/json", scratch, sp, 1);
                 } else if (plen == 13 && memcmp(path, "/api/articles", 13) == 0 && is_post) {
                     g_art_seq++;
-                    char sl[32]; sprintf(sl, "post-%d", g_art_seq);
+                    char sl[32]; snprintf(sl, sizeof(sl), "post-%d", g_art_seq);
                     sqlite3_reset(g_ins_stmt);
                     sqlite3_bind_text(g_ins_stmt, 1, sl, -1, SQLITE_TRANSIENT);
                     sqlite3_bind_text(g_ins_stmt, 2, "Benchmark Article", -1, SQLITE_STATIC);
                     sqlite3_bind_text(g_ins_stmt, 3, "WAL write", -1, SQLITE_STATIC);
-                    sqlite3_step(g_ins_stmt);
-                    int sp = sprintf(scratch, "{\"ok\":true,\"id\":%d}", g_art_seq);
-                    wlen += write_resp(wbuf + wlen, 201, "Created", "application/json", scratch, sp, 1);
+                    int src = sqlite3_step(g_ins_stmt);
+                    int sp = snprintf(scratch, SCRATCH_CAP, "{\"ok\":%s,\"id\":%d}", src == SQLITE_DONE ? "true" : "false", g_art_seq);
+                    wrote = write_resp(wbuf + wlen, rem_w, 201, "Created", "application/json", scratch, sp, 1);
                 } else if (allow_quit && plen == 5 && memcmp(path, "/quit", 5) == 0) {
-                    wlen += write_resp(wbuf + wlen, 200, "OK", "text/plain", "bye", 3, 0);
+                    wrote = write_resp(wbuf + wlen, rem_w, 200, "OK", "text/plain", "bye", 3, 0);
                     do_close = 1; running = 0;
                 } else {
-                    wlen += write_resp(wbuf + wlen, 404, "Not Found", "text/plain", "not found", 9, 1);
+                    wrote = write_resp(wbuf + wlen, rem_w, 404, "Not Found", "text/plain", "not found", 9, 1);
                 }
+                if (wrote <= 0) { do_close = 1; break; }
+                wlen += wrote;
                 off += total;
                 if (do_close) break;
             }
@@ -265,7 +328,7 @@ int main(int argc, char **argv) {
     sqlite3_finalize(g_list_stmt);
     sqlite3_finalize(g_ins_stmt);
     sqlite3_close(g_db);
-    DeleteFileA(dbp);
+    cleanup_db_files(dbp);
     WSACleanup();
     return 0;
 }

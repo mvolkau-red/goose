@@ -167,7 +167,7 @@ recursive fn each_binding(n: i64, i: i64, env: i64) -> bool {
         let arity = nodes[b].n;
         for j in 0..vlen(s) {
             let tup = velem(s, j);
-            if vk(tup) != V_FUN { fail(nodes[b].line, "tuple binder over a non-tuple"); }
+            if vk(tup) != V_FUN || vlen(tup) / 2 != arity { fail(nodes[b].line, "tuple binder arity mismatch"); }
             var e = bind(-9, tup, env);
             for t in 0..arity {
                 let cv = fun_at(tup, mk_int(t + 1));

@@ -1,5 +1,7 @@
 # The fork: contracts with Z3, comptime, faster sorts, data parallelism, compiled TLA+
 
+> **Historical snapshot (2026-12-01):** This report captures the first milestone of the `fork` branch. For the current full inventory (Phases 11–21, Fourneau, TLA+ parity, SWAR/SIMD, algebraic laws, and latest benchmarks), see [docs/fork_changes.md](../fork_changes.md), [next_horizon_plan.md](next_horizon_plan.md), and [deficiencies.md](deficiencies.md).
+
 Status, 2026-12-01. Public as github.com/mvolkau-red/goose, branch `fork` (the list of changes is
 [docs/fork_changes.md](../fork_changes.md); what is still weak is [deficiencies.md](deficiencies.md)).
 Each section says what was built, what it buys, and what it costs at compile time. Costs come from

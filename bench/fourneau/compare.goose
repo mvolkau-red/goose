@@ -8,6 +8,7 @@ import std;
 import os;
 import tcp;
 import http;
+import swar;
 
 // Reads one complete HTTP/1.1 response (Content-Length or chunked `0\r\n\r\n`) from socket `c`.
 fn recv_http_resp(c: i64, buf: u8[>..]&) -> i64 {
@@ -19,31 +20,23 @@ fn recv_http_resp(c: i64, buf: u8[>..]&) -> i64 {
         let nr = tcp::recv(c, buf);
         if nr <= 0 { break; }
         if hend < 0 {
-            for i in 0..buf.len - 3 {
-                if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
-                    hend = i + 4;
-                    // Check Content-Length or Transfer-Encoding: chunked
-                    if hend >= 15 {
-                        for j in 0..hend - 15 {
-                            if http::eq_ci(buf[j..j + 15], "Content-Length:") {
-                                var p = j + 15;
-                                while p < hend && buf[p] == ' ' { p += 1; }
-                                var v: i64 = 0;
-                                while p < hend && buf[p] >= '0' && buf[p] <= '9' {
-                                    v = v * 10 + (buf[p] - '0');
-                                    p += 1;
-                                }
-                                cl = v;
-                                break;
-                            }
-                        }
+            let eoh = find_bytes(buf, "\r\n\r\n");
+            if eoh >= 0 {
+                hend = eoh + 4;
+                var line_start: i64 = 0;
+                while line_start < eoh {
+                    let rel = swar::http_find_crlf(buf[line_start..hend]);
+                    let line_end = if rel >= 0 { line_start + rel } else { eoh };
+                    let line = buf[line_start..line_end];
+                    if line.len >= 15 && eq_ignore_ascii_case(line[0..15], "Content-Length:") {
+                        var p: i64 = 15;
+                        while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1; }
+                        let v, ok = http::parse_dec_i64(line[p..]);
+                        if ok { cl = v; }
+                    } else if cl < 0 && line.len >= 18 && eq_ignore_ascii_case(line[0..18], "Transfer-Encoding:") {
+                        if find_bytes(line[18..], "chunked") >= 0 { chunked = true; }
                     }
-                    if cl < 0 && hend >= 7 {
-                        for j in 0..hend - 7 {
-                            if http::eq_ci(buf[j..j + 7], "chunked") { chunked = true; break; }
-                        }
-                    }
-                    break;
+                    line_start = line_end + 2;
                 }
             }
         }
@@ -128,15 +121,6 @@ fn run_bench(port: i64, label: const u8[:], nthreads: i64, per_thread: i64,
     return rps, avg_us;
 }
 
-fn contains_sub(hay: const u8[:], needle: const u8[:]) -> bool {
-    if needle.len == 0 { return true; }
-    if hay.len < needle.len { return false; }
-    for i in 0..hay.len - needle.len + 1 {
-        if hay[i..i + needle.len] == needle { return true; }
-    }
-    return false;
-}
-
 fn verify_goose_extras(port: i64) {
     var resp: u8[>..] = [];
     // 1. Datastar SSE
@@ -144,7 +128,7 @@ fn verify_goose_extras(port: i64) {
     assert(ok1);
     let _ = tcp::send(c1, "GET /sse/datastar HTTP/1.1\r\nHost: localhost\r\n\r\n");
     let _ = recv_http_resp(c1, resp);
-    assert(contains_sub(resp, "datastar-patch-elements") && contains_sub(resp, "datastar-patch-signals"));
+    assert(find_bytes(resp, "datastar-patch-elements") >= 0 && find_bytes(resp, "datastar-patch-signals") >= 0);
     let _ = tcp::close(c1);
 
     // 2. Conduit SSR (/articles) + Register (/api/users) + Templates HTML escaping
@@ -152,22 +136,22 @@ fn verify_goose_extras(port: i64) {
     assert(ok2);
     let _ = tcp::send(c2, "GET /templates HTTP/1.1\r\nHost: localhost\r\n\r\n");
     let _ = recv_http_resp(c2, resp);
-    assert(contains_sub(resp, "Fourneau 96-Item Catalog") && contains_sub(resp, "&lt;A&amp;B&gt;") && resp.len > 15000);
+    assert(find_bytes(resp, "Fourneau 96-Item Catalog") >= 0 && find_bytes(resp, "&lt;A&amp;B&gt;") >= 0 && resp.len > 20000);
 
     let _ = tcp::send(c2, "GET /articles HTTP/1.1\r\nHost: localhost\r\n\r\n");
     let _ = recv_http_resp(c2, resp);
-    assert(contains_sub(resp, "Goose Fourneau Conduit") && contains_sub(resp, "article-20"));
+    assert(find_bytes(resp, "Goose Fourneau Conduit") >= 0 && find_bytes(resp, "article-20") >= 0);
 
     let _ = tcp::send(c2, "POST /api/users HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}");
     let _ = recv_http_resp(c2, resp);
-    assert(contains_sub(resp, "201 Created") && contains_sub(resp, "\"token\":\""));
+    assert(find_bytes(resp, "201 Created") >= 0 && find_bytes(resp, "\"token\":\"") >= 0);
     let _ = tcp::close(c2);
 
-    // 3. HTTP/2 (h2c) preface + HPACK GET /plaintext + GET /templates + GET /api/articles
+    // 3. HTTP/2 (h2c) preface + HPACK GET /plaintext + GET /api/articles (valid JSON) + GET /templates (>16 KiB multi-frame DATA)
     let c3, ok3 = tcp::connect("127.0.0.1", port);
     assert(ok3);
     var h2w: u8[>..] = [];
-    h2w.append("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    h2w.append(http::H2_PREFACE);
     http::h2_write_frame(h2w, http::H2_SETTINGS, 0, 0, "");
     var hblk: u8[>..] = [];
     http::hpack_encode_request(hblk, "GET", "/plaintext");
@@ -175,17 +159,59 @@ fn verify_goose_extras(port: i64) {
     hblk.clear();
     http::hpack_encode_request(hblk, "GET", "/api/articles");
     http::h2_write_frame(h2w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS | http::H2_FLAG_END_STREAM, 3, hblk);
+    hblk.clear();
+    http::hpack_encode_request(hblk, "GET", "/templates");
+    http::h2_write_frame(h2w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS | http::H2_FLAG_END_STREAM, 5, hblk);
     let _ = tcp::send(c3, h2w);
     resp.clear();
+    var s1_body: u8[>..] = [];
+    var s3_body: u8[>..] = [];
+    var s5_body: u8[>..] = [];
+    var s5_frames: i64 = 0;
+    var done_streams: i64 = 0;
+    var parsed_pos: i64 = 0;
+    var fh = http::H2FrameHeader { .. };
     var spins: i64 = 0;
-    while !contains_sub(resp, "article-20") && spins < 20 {
+    while done_streams < 3 && spins < 40 {
         let nr = tcp::recv(c3, resp);
         if nr <= 0 { break; }
+        while parsed_pos + 9 <= resp.len {
+            let tot = http::h2_read_frame(resp, parsed_pos, fh);
+            if tot <= 0 { break; }
+            let pl = resp[parsed_pos + 9..parsed_pos + tot];
+            if fh.ftype == http::H2_DATA {
+                assert(fh.length <= (http::H2_MAX_FRAME_SIZE as! u32));
+                if fh.stream_id == 1 { s1_body.append(pl); }
+                else if fh.stream_id == 3 { s3_body.append(pl); }
+                else if fh.stream_id == 5 { s5_body.append(pl); s5_frames += 1; }
+                if (fh.flags & http::H2_FLAG_END_STREAM) != 0 { done_streams += 1; }
+            }
+            parsed_pos += tot;
+        }
         spins += 1;
     }
-    assert(contains_sub(resp, "Hello, World!") && contains_sub(resp, "article-20"));
+    assert(s1_body == "Hello, World!");
+    assert(find_bytes(s3_body, "\"slug\":\"article-20\"") >= 0);
+    assert(s5_frames >= 2 && s5_body.len > 20000 && find_bytes(s5_body, "Fourneau 96-Item Catalog") >= 0 && find_bytes(s5_body, "&lt;A&amp;B&gt;") >= 0);
     let _ = tcp::close(c3);
-    print("  [verify] Datastar SSE, Templates HTML escaping, Conduit SSR+JWT, HTTP/2 h2c HPACK: PASS");
+
+    // 4. Pipelined HTTP/1.1 async POST /api/articles + GET /plaintext in one TCP write (strict FIFO, no hang!)
+    let c4, ok4 = tcp::connect("127.0.0.1", port);
+    assert(ok4);
+    let pipe_req = "POST /api/articles HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let _ = tcp::send(c4, pipe_req);
+    resp.clear();
+    var pspins: i64 = 0;
+    while (find_bytes(resp, "201 Created") < 0 || find_bytes(resp, "Hello, World!") < 0) && pspins < 40 {
+        let nr = tcp::recv(c4, resp);
+        if nr <= 0 { break; }
+        pspins += 1;
+    }
+    let pos201 = find_bytes(resp, "201 Created");
+    let pos200 = find_bytes(resp, "Hello, World!");
+    assert(pos201 >= 0 && pos200 > pos201);
+    let _ = tcp::close(c4);
+    print("  [verify] Datastar SSE, Templates HTML escaping, Conduit SSR+JWT, HTTP/2 h2c HPACK+multi-frame DATA, pipelined async write FIFO: PASS");
 }
 
 fn main() {
@@ -230,7 +256,7 @@ fn main() {
 
     let r1, u1 = run_bench(port, "Plaintext (8c)",      8, 1000 * scale, req_pt, false);
     let r2, u2 = run_bench(port, "Echo 4KiB (8c)",      8,  300 * scale, req_echo, false);
-    let r3, u3 = run_bench(port, "Templates 17KiB (8c)",8,  200 * scale, req_tpl, false);
+    let r3, u3 = run_bench(port, "Templates 23KiB (8c)",8,  200 * scale, req_tpl, false);
     let r4, u4 = run_bench(port, "SSE 10-ev (8c)",      8,  150 * scale, req_sse, false);
     let r5, u5 = run_bench(port, "Churn close (4c)",    4,  100 * scale, req_churn, true);
     let r6, u6 = run_bench(port, "Conduit Read (8c)",   8,  300 * scale, req_cr, false);

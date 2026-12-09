@@ -1,6 +1,6 @@
 # Next Horizon Plan (Post-Step 10): Polish, 85/15 Builds, 95/5 Output, Beyond-TLA Verification & Fourneau-Class Web Stack
 
-Status: proposed roadmap (2026-12-07), following completion of Steps 1–10 (`8d4189e8`).
+Status: Phases 11–15 completed (2026-12-09), followed by Phases 16–21 ([next_stage_plan_phases16_19.md](next_stage_plan_phases16_19.md)) and Phases 22–26 ([followup_plan_phases22_plus.md](followup_plan_phases22_plus.md)).
 Builds directly on [feature_coherence.md](feature_coherence.md), [build_performance.md](build_performance.md),
 and [tla_and_embedded_dsls.md](tla_and_embedded_dsls.md).
 
@@ -258,7 +258,7 @@ Every layer is verified at compile time with **0 new keywords**:
 - **Track 1.1 (JIT thread flake)**: Root-caused UAF in `goose_jit_run` / `RunJit` unmapping TinyCC code while detached workers were finishing teardown; added 100 ms condvar drain grace window + `workers_alive` guard (`jit_unjoined_workers`: 100/100 PASS, `queue_crossed_replies`: 24/24 PASS under `-j8`).
 - **Track 1.2 (Grammar, formatter, LSP)**: Updated `tree-sitter/grammar.js` (`..base`, `..=`, `match` `if` guard, string patterns, `reduce(op)`, `par simd for`, `#check #run`, `#import_dir`, `expect`) — **3,639/3,639** `.goose` files parse cleanly (0 failures) and 41/41 corpus tests pass; updated VS Code grammar; added case-insensitive `Content-Length:` (upstream PR `#479`) and zero-JIT cached `@const_check`/`#check #run` diagnostics in `goose lsp`.
 - **Track 1.3 (Mailbox Stage 2 checks)**: Enriched `DT_BODY_NODE` with `mput:`/`qput:`/`mget:`/`mpoll:`/`thread_spawn:` tags and added `checks::must_use_queues()` + `checks::mailbox_types()` in `stdlib/checks.goose`.
-- **Track 1.5 + Dogfood findings**: Fixed `#insert` global initialization ordering (`ast.runsites` origin rank), fixed `RunPassthrough` Win32 `_spawnv` space-quoting bug (discovered via shebang script cache under `C:/Users/Dell XPS/.goose/scripts/`!), fixed Windows `toolchain.h` `clang-cl` auto-select without MSVC SDK + `ld.lld` auto-detection, and fixed `stdlib/checks.goose` Windows path separator normalization.
+- **Track 1.5 + Dogfood findings**: Fixed `#insert` global initialization ordering (`ast.runsites` origin rank), fixed `RunPassthrough` Win32 `_spawnv` space-quoting bug (discovered via shebang script cache under `C:/Users/<User Name>/.goose/scripts/`!), fixed Windows `toolchain.h` `clang-cl` auto-select without MSVC SDK + `ld.lld` auto-detection, and fixed `stdlib/checks.goose` Windows path separator normalization.
 - **Track 3 (Dogfood scripting)**: Added cross-platform `gs_os_exec`, `gs_os_list_dir_kinds` (aligned with upstream PR `#500`), `gs_os_temp_dir`, `gs_os_cwd`, plus `stdlib/{proc,fs,test}.goose`, `test/phase11_verify.goose` (18/18 PASS), `test/contracts_match_laws.goose` (3/3 PASS in 70 ms), and parallel content-cached `test/runner.goose` (371 ms cold / 2 ms warm!).
 - **Realignment for Phases 12–15**:
   - `ComptimeDeclTables` single-snapshot caching eliminated redundant table walks in `RunCheckDirectives` — reuse the same pattern for Phase 13 Z3/TLA+ self-checks.
@@ -304,12 +304,12 @@ Every layer is verified at compile time with **0 new keywords**:
   - `docs/design/sqlite_wal_actor.tla` + `.cfg`: verified WAL multi-reader snapshot isolation & group-commit writer batching (`ReadersSeeOnlyCommitted`, `AckedImpliesCommitted`, `NoLostAck`, plus `@sometimes GroupCommitBatchGe2`, `ConcurrentReadDuringWrite`) — 353 states / 132 distinct, 0 errors (0.5 ms).
   - Both wired into `test/tla_ci.goose` (now **14/14 PASS** in ~1 s total!).
 - **Fourneau Core Engine (`packages/http_io`, `stdlib/http.goose`, `packages/sqlite`)**:
-  - **`packages/http_io`** (blessed in `src/blessed.txt`): thread-safe handle table (`SRWLOCK`/`pthread_mutex`), Linux `SO_REUSEPORT` + `eventfd` + raw `SYS_io_uring_setup` probe + `epoll` + `SOL_TLS` kTLS 1.3 AES-128-GCM TX/RX offload helper (`goose_hio_enable_ktls`), plus native Windows `WSAPoll`/Winsock2 and POSIX `poll` backends.
+  - **`packages/http_io`** (blessed in `src/blessed.txt`): thread-safe handle table (`SRWLOCK`/`pthread_mutex`), Linux `SO_REUSEPORT` + `eventfd` + `epoll` + `SOL_TLS` kTLS 1.3 AES-128-GCM TX/RX offload helper (`goose_hio_enable_ktls`), plus native Windows `WSAPoll`/Winsock2 and POSIX `poll` backends.
   - **`stdlib/http.goose`**: SWAR HTTP/1.1 zero-copy parser (`swar::http_find_crlf`, duplicate `Content-Length` smuggling defense), chunked/SSE writers, URL `%XX` percent-decoding & query/route matching, full HTTP/2 binary framing (RFC 9113), HPACK static + dynamic table with bounded-arena compaction (RFC 7541), and `H2Conn` stream/flow-control state machine.
   - **`packages/sqlite`** (blessed in `src/blessed.txt`): vendored official SQLite 3.49.1 amalgamation (`sqlite3.c`/`sqlite3.h`) for single-static-binary zero-DLL deployment, per-connection 64-slot prepared statement cache, `ReadCap`/`WriteCap` `sealed` capabilities, WAL mode tuning, and dedicated group-commit `writer_actor` `thread_fn` over `mput`/`mpoll` (batching up to 64 writes into one `BEGIN IMMEDIATE ... COMMIT` transaction).
-- **Verification & Local Fourneau Dragrace (`test/phase14_verify.goose`, `bench/fourneau/dragrace.goose`)**:
+- **Verification & Local Fourneau Dragrace (`test/phase14_verify.goose`; later consolidated into `bench/fourneau/{server,compare}.goose`)**:
   - `test/phase14_verify.goose`: **39/39 PASS (59 ms)** — including live `http_io` + `coro fn` flat-frame loopback server (`GET /plaintext`, `POST /echo`) AND real SQLite WAL group-commit burst (`max batch_size = 8`) verified linearizable by `stdlib/linearizability.goose`!
-  - `bench/fourneau/dragrace.goose` (Windows single-connection loopback baseline):
+  - Initial Phase 14 single-connection loopback baseline (superseded by the 4-way suite in [bench/fourneau/README.md](../../bench/fourneau/README.md)):
     - Plaintext keep-alive: **20,446 req/s** (48 µs RTT)
     - Echo 4 KiB: **18,742 req/s** (53 µs RTT)
     - SQLite WAL group-commit writes (`max_batch = 64`): **34,215 durable writes/s** (2.8x above Conduit 12k target!)

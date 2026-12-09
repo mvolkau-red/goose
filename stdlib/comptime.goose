@@ -73,6 +73,7 @@ fn decl_rows<T>(which: i64) -> T[>..] {
     var raw: u8[>..] = [];
     decl_image(which, raw);
     let a, ok = from_bytes<T[>..]>(raw);
+    assert(ok);
     return a;
 }
 
@@ -119,33 +120,6 @@ fn decl_effects() -> EffectRow[>..] { return decl_rows<EffectRow>(13); }
 fn decl_fn_locs() -> FnLocRow[>..] { return decl_rows<FnLocRow>(14); }
 fn decl_body_nodes() -> BodyNodeRow[>..] { return decl_rows<BodyNodeRow>(15); }
 
-// Stage 2 `#check #run` structured diagnostic & contract injection emitters.
-fn check_error(file: const u8[:], line: i64, msg: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "ERROR\t", file, "\t", line, "\t", msg, "\n");
-    emit(b);
-}
-fn check_warn(file: const u8[:], line: i64, msg: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "WARN\t", file, "\t", line, "\t", msg, "\n");
-    emit(b);
-}
-fn check_note(file: const u8[:], line: i64, msg: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "NOTE\t", file, "\t", line, "\t", msg, "\n");
-    emit(b);
-}
-fn ct_add_requires(fn_qname: const u8[:], expr: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "REQUIRES\t", fn_qname, "\t", expr, "\n");
-    emit(b);
-}
-fn ct_add_ensures(fn_qname: const u8[:], expr: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "ENSURES\t", fn_qname, "\t", expr, "\n");
-    emit(b);
-}
-
 // Escapes tabs, newlines, CRs and backslashes for single-line directive transport.
 fn ct_escape_field(s: const u8[:], out: u8[>..]&) {
     for c in s {
@@ -155,6 +129,43 @@ fn ct_escape_field(s: const u8[:], out: u8[>..]&) {
         else if c == '\r' { out.append("\\r"); }
         else { out.push(c); }
     }
+}
+
+// Stage 2 `#check #run` structured diagnostic & contract injection emitters.
+fn check_error(file: const u8[:], line: i64, msg: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "ERROR\t", file, "\t", line, "\t");
+    ct_escape_field(msg, b);
+    b.push('\n');
+    emit(b);
+}
+fn check_warn(file: const u8[:], line: i64, msg: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "WARN\t", file, "\t", line, "\t");
+    ct_escape_field(msg, b);
+    b.push('\n');
+    emit(b);
+}
+fn check_note(file: const u8[:], line: i64, msg: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "NOTE\t", file, "\t", line, "\t");
+    ct_escape_field(msg, b);
+    b.push('\n');
+    emit(b);
+}
+fn ct_add_requires(fn_qname: const u8[:], expr: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "REQUIRES\t", fn_qname, "\t");
+    ct_escape_field(expr, b);
+    b.push('\n');
+    emit(b);
+}
+fn ct_add_ensures(fn_qname: const u8[:], expr: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, "ENSURES\t", fn_qname, "\t");
+    ct_escape_field(expr, b);
+    b.push('\n');
+    emit(b);
 }
 
 // Stage 3 bounded pre-Optimizer instrumentation emitters (max 1 re-check before Optimizer).

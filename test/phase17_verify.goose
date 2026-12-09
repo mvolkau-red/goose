@@ -20,8 +20,8 @@ fn hex_to_bytes(hex: const u8[:], out: u8[>..]&) {
     out.clear();
     var i: i64 = 0;
     while i + 1 < hex.len {
-        let hi = http::hex_val(hex[i]);
-        let lo = http::hex_val(hex[i + 1]);
+        let hi = ascii::hex_value(hex[i]);
+        let lo = ascii::hex_value(hex[i + 1]);
         if hi >= 0 && lo >= 0 {
             out.push(((hi << 4) | lo) as! u8);
             i += 2;

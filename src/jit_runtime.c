@@ -180,10 +180,17 @@ static const GooseJitSymbol gs_jit_symbols[] = {
 
 const GooseJitSymbol *goose_jit_symbols(void) { return gs_jit_symbols; }
 
+static char gs_jit_resdir_buf[4096];
+
 int goose_jit_run(int (*entry)(int, char **), void (*cleanup)(void),
                   int argc, char **argv, const char *resource_dir, void *walk,
                   int *workers_alive) {
-    gs_jit_resource_dir = resource_dir;
+    if (resource_dir) {
+        snprintf(gs_jit_resdir_buf, sizeof(gs_jit_resdir_buf), "%s", resource_dir);
+        gs_jit_resource_dir = gs_jit_resdir_buf;
+    } else {
+        gs_jit_resource_dir = NULL;
+    }
     gs_jit_walk = (int (*)(gs_jit_frame *, const char *, va_list))walk;
     gs_thread_cap = INT64_MAX;
     gs_jit_status = 0;
@@ -195,11 +202,8 @@ int goose_jit_run(int (*entry)(int, char **), void (*cleanup)(void),
     int alive = 0;
     gs_mutex_lock(&gs_threads_mutex);
     if (gs_threads) {
-        #ifdef _WIN32
+        #if defined(_WIN32) || defined(__APPLE__)
             int64_t deadline = gs_qclock_ns() + 100000000LL; /* 100 ms */
-            while (gs_threads && gs_cond_wait_until(&gs_threads_done, &gs_threads_mutex, deadline)) {}
-        #elif defined(__APPLE__)
-            int64_t deadline = gs_qclock_ns() + 100000000LL;
             while (gs_threads && gs_cond_wait_until(&gs_threads_done, &gs_threads_mutex, deadline)) {}
         #else
             /* gs_threads_done uses PTHREAD_COND_INITIALIZER (CLOCK_REALTIME). */
@@ -207,7 +211,10 @@ int goose_jit_run(int (*entry)(int, char **), void (*cleanup)(void),
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 100000000L;
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
-            while (gs_threads && pthread_cond_timedwait(&gs_threads_done, &gs_threads_mutex, &ts) == 0) {}
+            while (gs_threads) {
+                int rc = pthread_cond_timedwait(&gs_threads_done, &gs_threads_mutex, &ts);
+                if (rc != 0 && rc != EINTR) break;
+            }
         #endif
         alive = gs_threads != NULL;
     }
@@ -216,7 +223,9 @@ int goose_jit_run(int (*entry)(int, char **), void (*cleanup)(void),
     if (!alive) gs_rt_stop();
     else gs_rt_release();
     cleanup();
-    gs_jit_resource_dir = NULL;
-    gs_jit_walk = NULL;
+    if (!alive) {
+        gs_jit_resource_dir = NULL;
+        gs_jit_walk = NULL;
+    }
     return gs_jit_status;
 }

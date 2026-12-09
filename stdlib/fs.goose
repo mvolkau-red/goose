@@ -62,7 +62,7 @@ pure fn stem(path: const u8[:]) -> const u8[:] {
 // Appends an absolute path (using `os::cwd` when `path` is relative).
 fn abs(out: u8[>..]&, path: const u8[:]) -> bool {
     let is_abs = (path.len >= 1 && is_sep(path[0])) ||
-                 (path.len >= 2 && path[1] == ':');
+                 (path.len >= 3 && path[1] == ':' && is_sep(path[2]));
     if is_abs {
         out.append(path);
         return true;
@@ -101,9 +101,10 @@ fn make_dirs(path: const u8[:]) -> bool {
 fn make_temp_dir(prefix: const u8[:], out: u8[>..]&) -> bool {
     var base_tmp: u8[>..] = [];
     if !temp_dir(base_tmp) { return false; }
+    var cand: u8[>..] = [];
     for _ in 0..32 {
         let tag = random_seed();
-        var cand: u8[>..] = [];
+        cand.clear();
         join(cand, base_tmp, prefix);
         format(cand, "_", tag);
         if !is_dir(cand) && !file_exists(cand) && make_dir(cand) {
@@ -132,6 +133,9 @@ fn remove_tree(path: const u8[:]) -> bool {
     lens.push(path.len);
     done.push(0);
     text.append(path);
+    var cur_copy: u8[>..] = [];
+    var listing:  u8[>..] = [];
+    var child:    u8[>..] = [];
     while offs.len > 0 {
         let idx = offs.len - 1;
         let off = offs[idx];
@@ -146,18 +150,18 @@ fn remove_tree(path: const u8[:]) -> bool {
             continue;
         }
         done[idx] = 1;
-        var cur_copy: u8[>..] = [];
+        cur_copy.clear();
         cur_copy.append(text[off..off + n]);
-        var listing: u8[>..] = [];
+        listing.clear();
         if !list_dir_kinds(cur_copy, listing) { return false; }
         var pos: i64 = 0;
         while pos < listing.len {
-            var eol = pos;
-            while eol < listing.len && listing[eol] != '\n' { eol += 1; }
+            let nl = find_byte(listing[pos..], '\n');
+            let eol = if nl < 0 { listing.len } else { pos + nl };
             if eol - pos >= 3 {
                 let kind = listing[pos];
                 let name = listing[pos + 2..eol];
-                var child: u8[>..] = [];
+                child.clear();
                 join(child, cur_copy, name);
                 if kind == 'd' {
                     offs.push(text.len);
@@ -182,23 +186,28 @@ fn walk_dir(root: const u8[:], out: u8[>..]&) -> bool {
     offs.push(0);
     lens.push(root.len);
     text.append(root);
+    var cur:      u8[>..]  = [];
+    var listing:  u8[>..]  = [];
+    var child:    u8[>..]  = [];
+    var sub_offs: i64[>..] = [];
+    var sub_lens: i64[>..] = [];
     while offs.len > 0 {
         let off = offs.pop();
         let n = lens.pop();
-        var cur: u8[>..] = [];
+        cur.clear();
         cur.append(text[off..off + n]);
-        var listing: u8[>..] = [];
+        listing.clear();
         if !list_dir_kinds(cur, listing) { return false; }
-        var sub_offs: i64[>..] = [];
-        var sub_lens: i64[>..] = [];
-        var pos:      i64      = 0;
+        sub_offs.clear();
+        sub_lens.clear();
+        var pos: i64 = 0;
         while pos < listing.len {
-            var eol = pos;
-            while eol < listing.len && listing[eol] != '\n' { eol += 1; }
+            let nl = find_byte(listing[pos..], '\n');
+            let eol = if nl < 0 { listing.len } else { pos + nl };
             if eol - pos >= 3 {
                 let kind = listing[pos];
                 let name = listing[pos + 2..eol];
-                var child: u8[>..] = [];
+                child.clear();
                 join(child, cur, name);
                 if kind == 'd' {
                     sub_offs.push(text.len);
@@ -254,8 +263,8 @@ fn glob(root: const u8[:], pattern: const u8[:], out: u8[>..]&) -> bool {
     if !walk_dir(root, all) { return false; }
     var pos: i64 = 0;
     while pos < all.len {
-        var eol = pos;
-        while eol < all.len && all[eol] != '\n' { eol += 1; }
+        let nl = find_byte(all[pos..], '\n');
+        let eol = if nl < 0 { all.len } else { pos + nl };
         let line = all[pos..eol];
         if line.len > 0 && glob_match(pattern, base(line)) {
             out.append(line);

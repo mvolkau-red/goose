@@ -29,11 +29,6 @@ set(goose_core_tu_sources
     src/tu_cg_emit.cpp
 )
 
-set(goose_tu_sources
-    ${goose_core_tu_sources}
-    src/tu_lsp.cpp
-)
-
 set(goose_headers
     src/process.h
     src/progress.h
@@ -85,6 +80,10 @@ set(goose_headers
     src/bce.h
     src/par.h
     src/audit.h
+    src/comptime.h
+    src/purity.h
+    src/propgen.h
+    src/z3prove.h
     src/codegen.h
     src/codegen_types.h
     src/codegen_frames.h
@@ -318,7 +317,7 @@ option(GOOSE_BUILD_LSP_TESTS "Build deterministic language server tests" OFF)
 if(GOOSE_BUILD_LSP_TESTS)
     if(GOOSE_UNITY_BUILD)
         get_target_property(goose_lsp_sources goose SOURCES)
-        list(REMOVE_ITEM goose_lsp_sources src/main.cpp src/tu_lsp.cpp)
+        list(REMOVE_ITEM goose_lsp_sources src/main.cpp)
         add_executable(goose_lsp_test test/lsp_server.cpp ${goose_lsp_sources})
     else()
         add_executable(goose_lsp_test
@@ -343,6 +342,7 @@ if(GOOSE_BUILD_LSP_TESTS)
     foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
         set_property(TARGET goose_lsp_test PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
     endforeach()
+    set_property(TARGET goose_lsp_test PROPERTY C_STANDARD 11)
     add_dependencies(goose_lsp_test tcc_runtime goose_version)
     enable_testing()
     add_test(NAME lsp_call_hierarchy COMMAND goose_lsp_test

@@ -12,16 +12,16 @@ namespace build;
 root struct Dag {
     buf: u8[>..] = [],
     // Targets
-    name_off: i64[>..] = [],
-    name_len: i64[>..] = [],
-    cmd_off: i64[>..] = [],
-    cmd_len: i64[>..] = [],
-    key_hash: u64[>..] = [],
-    ran: bool[>..] = [],
-    skipped: bool[>..] = [],
+    name_off: i64[>..]  = [],
+    name_len: i64[>..]  = [],
+    cmd_off:  i64[>..]  = [],
+    cmd_len:  i64[>..]  = [],
+    key_hash: u64[>..]  = [],
+    ran:      bool[>..] = [],
+    skipped:  bool[>..] = [],
     // Dependency edges (target -> dep target)
     dep_from: i64[>..] = [],
-    dep_to: i64[>..] = [],
+    dep_to:   i64[>..] = [],
     // Input files per target
     in_tgt: i64[>..] = [],
     in_off: i64[>..] = [],
@@ -33,7 +33,7 @@ root struct Dag {
     // Manifest cache (name -> previous hash hex)
     cache_name_off: i64[>..] = [],
     cache_name_len: i64[>..] = [],
-    cache_hash: u64[>..] = [],
+    cache_hash:     u64[>..] = [],
 }
 
 fn push_str(d: Dag&, s: const u8[:]) -> i64, i64 {
@@ -57,11 +57,13 @@ fn add_target(d: Dag&, name: const u8[:], cmd: const u8[:]) -> i64 {
 }
 
 fn add_dep(d: Dag&, tgt: i64, dep: i64) {
+    assert(tgt >= 0 && tgt < d.name_off.len && dep >= 0 && dep < d.name_off.len);
     d.dep_from.push(tgt);
     d.dep_to.push(dep);
 }
 
 fn add_input(d: Dag&, tgt: i64, path: const u8[:]) {
+    assert(tgt >= 0 && tgt < d.name_off.len);
     let off, n = push_str(d, path);
     d.in_tgt.push(tgt);
     d.in_off.push(off);
@@ -69,42 +71,11 @@ fn add_input(d: Dag&, tgt: i64, path: const u8[:]) {
 }
 
 fn add_output(d: Dag&, tgt: i64, path: const u8[:]) {
+    assert(tgt >= 0 && tgt < d.name_off.len);
     let off, n = push_str(d, path);
     d.out_tgt.push(tgt);
     d.out_off.push(off);
     d.out_len.push(n);
-}
-
-pure fn fnv_mix(h: u64, data: const u8[:]) -> u64 {
-    var x = h;
-    var i: i64 = 0;
-    while i < data.len {
-        x = (x ^ data[i]) * 1099511628211;
-        i += 1;
-    }
-    return x;
-}
-
-pure fn fnv_mix_u64(h: u64, v: u64) -> u64 {
-    var x = h;
-    var s: u64 = 0;
-    while s < 64 {
-        x = (x ^ ((v >> s) & 255)) * 1099511628211;
-        s += 8;
-    }
-    return x;
-}
-
-fn parse_u64_dec(s: const u8[:]) -> u64 {
-    var acc: u64 = 0;
-    var i: i64 = 0;
-    while i < s.len {
-        let c = s[i];
-        if c < '0' || c > '9' { break; }
-        acc = acc * 10 + (c - '0');
-        i += 1;
-    }
-    return acc;
 }
 
 fn load_manifest(d: Dag&, path: const u8[:]) {
@@ -115,15 +86,16 @@ fn load_manifest(d: Dag&, path: const u8[:]) {
     if !read_file(path, text) { return; }
     var pos: i64 = 0;
     while pos < text.len {
-        var eol = pos;
-        while eol < text.len && text[eol] != '\n' { eol += 1; }
-        var tab = pos;
-        while tab < eol && text[tab] != '\t' { tab += 1; }
-        if tab < eol {
+        let nl = find_byte(text[pos..], '\n');
+        let eol = if nl < 0 { text.len } else { pos + nl };
+        let trel = find_byte(text[pos..eol], '\t');
+        if trel >= 0 {
+            let tab = pos + trel;
             let noff, nlen = push_str(d, text[pos..tab]);
             d.cache_name_off.push(noff);
             d.cache_name_len.push(nlen);
-            d.cache_hash.push(parse_u64_dec(text[tab + 1..eol]));
+            let hval, _ = parse_uint(trim(text[tab + 1..eol]));
+            d.cache_hash.push(hval);
         }
         pos = if eol < text.len { eol + 1 } else { eol };
     }
@@ -174,17 +146,21 @@ fn topo_order(d: Dag&, order: i64[>..]&) -> bool {
 }
 
 fn compute_key(d: Dag&, t: i64) -> u64 {
-    var h: u64 = 14695981039346656037;
-    h = fnv_mix(h, d.buf[d.cmd_off[t]..d.cmd_off[t] + d.cmd_len[t]]);
+    var h: u64 = hash(d.buf[d.cmd_off[t]..d.cmd_off[t] + d.cmd_len[t]]);
     for e in 0..d.dep_from.len {
-        if d.dep_from[e] == t { h = fnv_mix_u64(h, d.key_hash[d.dep_to[e]]); }
+        if d.dep_from[e] == t { h = hash_combine(h, d.key_hash[d.dep_to[e]]); }
     }
+    var bytes: u8[>..] = [];
     for k in 0..d.in_tgt.len {
         if d.in_tgt[k] != t { continue; }
         let p = d.buf[d.in_off[k]..d.in_off[k] + d.in_len[k]];
-        h = fnv_mix(h, p);
-        var bytes: u8[>..] = [];
-        if read_file(p, bytes) { h = fnv_mix(h, bytes); }
+        h = hash_combine(h, hash(p));
+        bytes.clear();
+        if read_file(p, bytes) {
+            h = hash_combine(h, hash_combine(hash(bytes.len), hash(bytes)));
+        } else {
+            h = hash_combine(h, 0xDEAD0001 as u64);
+        }
     }
     return h;
 }

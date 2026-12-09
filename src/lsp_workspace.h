@@ -209,8 +209,8 @@ struct Workspace {
     }
 
     // An incremental edit: the range (protocol positions) in `text` that
-    // `replacement` replaces. Clamped to the text, like OffsetOfPosition.
-    static string Splice(const string &text, const Json &range, const string &replacement) {
+    // `replacement` replaces. Mutates `text` in place (clamped like OffsetOfPosition).
+    static void SpliceInPlace(string &text, const Json &range, const string &replacement) {
         TextIndex t;
         t.Index(text);
         auto pos = [&](const Json *p) {
@@ -220,8 +220,7 @@ struct Workspace {
         auto to = range.kind == Json::OBJECT ? pos(range.Get("end")) : text.size();
         from = min(from, text.size());
         to = min(max(to, from), text.size());
-        auto out = text;
-        return out.replace(from, to - from, replacement);
+        text.replace(from, to - from, replacement);
     }
 
     // Applies one didChange notification: every incremental edit (one with
@@ -237,7 +236,7 @@ struct Workspace {
         for (auto &c : changes.arr) {
             if (c.kind != Json::OBJECT) continue;
             if (auto r = c.Get("range"); r && r->kind == Json::OBJECT)
-                it->second.text = Splice(it->second.text, *r, JsonStr(c.Get("text")));
+                SpliceInPlace(it->second.text, *r, JsonStr(c.Get("text")));
             else
                 it->second.text = JsonStr(c.Get("text"));
         }

@@ -12,8 +12,9 @@ import swar;
 
 struct mask { sealed len: i64 = 0, sealed words: u64[>..] = [] }
 
-// The invariant: the bits at and above len in the last word are 0.
+// The invariant: valid length/words sizing and bits at and above len in the last word are 0.
 fn tail_clear(m: const mask&) -> bool {
+    if m.len < 0 || m.words.len != (m.len + 63) / 64 { return false; }
     return m.len % 64 == 0 || m.words[m.words.len - 1] >> (m.len % 64) == 0;
 }
 
@@ -54,7 +55,7 @@ fn from_byte_set(s: const u8[:], set: const ByteSet&) -> mask {
     return m;
 }
 
-fn get(m: const mask&, i: i64) -> bool {
+pure fn get(m: const mask&, i: i64) -> bool {
     assert(i >= 0 && i < m.len);
     return (m.words[i / 64] >> (i % 64) & 1) == 1;
 }
@@ -62,11 +63,12 @@ fn get(m: const mask&, i: i64) -> bool {
 fn set(m: mask&, i: i64, v: bool) {
     assert(i >= 0 && i < m.len);
     let w = i / 64;
-    m.words[w] = (m.words[w] & ~(1 << (i % 64))) | (v as u64) << (i % 64);
+    let b = (i % 64) as! u64;
+    m.words[w] = (m.words[w] & ~((1 as u64) << b)) | ((v as u64) << b);
 }
 
 // The set bits.
-fn count(m: const mask&) -> i64 {
+pure fn count(m: const mask&) -> i64 {
     assert(tail_clear(m));
     var n = 0;
     for w in m.words { n += popcount(w); }
@@ -89,6 +91,7 @@ fn each_set<F>(m: const mask&) {
 // 4-way unrolled tzcnt/blsr extraction (zero pre-clear memset, single pass).
 fn where(m: const mask&, out: u32[>..]&) {
     assert(tail_clear(m));
+    assert(m.len <= 4294967295);
     for wi in m.words.len {
         var w = m.words[wi];
         let base = (wi * 64) as! u32;
@@ -147,7 +150,7 @@ fn select_kth(m: const mask&, k: i64) -> i64 {
 
 // a = a OP b, word by word; the two have the same length.
 fn zip_words<F>(a: mask&, b: const mask&) {
-    assert(a.len == b.len);
+    assert(a.len == b.len && tail_clear(a) && tail_clear(b));
     for i in a.words.len { a.words[i] = F(a.words[i], b.words[i]); }
 }
 

@@ -1170,7 +1170,7 @@ fn format_replaced<F>(out: u8[>..]&, re: Regex&, text: u8[:]) {
 pure fn check_quote(pat: const u8[:]) -> const u8[:] {
     var in_class = false;
     var class_len: i64 = 0;
-    var parens: i64 = 0;
+    var parens:    i64 = 0;
     var prev_atom = false;
     var i: i64 = 0;
     while i < pat.len {
@@ -1222,6 +1222,7 @@ pure fn check_quote(pat: const u8[:]) -> const u8[:] {
             if !prev_atom { return "regex: quantifier without preceding atom"; }
             prev_atom = false;
             i += 1;
+            if i < pat.len && pat[i] == 63 { i += 1; }   // allow lazy quantifiers *?, +?, ??
             continue;
         }
         if c == 124 {

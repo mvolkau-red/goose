@@ -9,8 +9,8 @@ namespace sse;
 fn write_prefixed_lines(out: u8[>..]&, prefix: const u8[:], text: const u8[:]) {
     var pos: i64 = 0;
     loop {
-        var nl = pos;
-        while nl < text.len && text[nl] != '\n' { nl += 1; }
+        let rel = find_byte(text[pos..], '\n');
+        let nl = if rel < 0 { text.len } else { pos + rel };
         var line_end = nl;
         if line_end > pos && text[line_end - 1] == '\r' { line_end -= 1; }
         out.append(prefix);
@@ -24,11 +24,13 @@ fn write_prefixed_lines(out: u8[>..]&, prefix: const u8[:], text: const u8[:]) {
 // Appends one SSE event directly into `out` (splitting multi-line `data` per WHATWG spec).
 fn write_event(out: u8[>..]&, ev_name: const u8[:], id: const u8[:], data: const u8[:]) {
     if ev_name.len > 0 {
+        assert(find_byte(ev_name, '\r') < 0 && find_byte(ev_name, '\n') < 0);
         out.append("event: ");
         out.append(ev_name);
         out.push('\n');
     }
     if id.len > 0 {
+        assert(find_byte(id, '\r') < 0 && find_byte(id, '\n') < 0);
         out.append("id: ");
         out.append(id);
         out.push('\n');
@@ -50,13 +52,14 @@ fn write_keepalive(out: u8[>..]&) {
 
 // ---- Multi-tab Pub/Sub Hub with Bounded Queue Backpressure & Slow-Client Eviction ----
 root struct Hub {
-    max_pending_bytes: i64 = 65536,
-    sub_id:      i64[>..] = [],
-    sub_active:  bool[>..] = [],
-    sub_pending: i64[>..] = [],
-    evicted:     i64 = 0,
-    published:   i64 = 0,
-    delivered:   i64 = 0,
+    max_pending_bytes: i64       = 65536,
+    sub_id:            i64[>..]  = [],
+    sub_active:        bool[>..] = [],
+    sub_pending:       i64[>..]  = [],
+    active_count:      i64       = 0,
+    evicted:           i64       = 0,
+    published:         i64       = 0,
+    delivered:         i64       = 0,
 }
 
 fn hub_subscribe(h: Hub&, client_id: i64) -> i64 {
@@ -65,6 +68,7 @@ fn hub_subscribe(h: Hub&, client_id: i64) -> i64 {
             h.sub_id[i] = client_id;
             h.sub_active[i] = true;
             h.sub_pending[i] = 0;
+            h.active_count += 1;
             return i;
         }
     }
@@ -72,13 +76,15 @@ fn hub_subscribe(h: Hub&, client_id: i64) -> i64 {
     h.sub_id.push(client_id);
     h.sub_active.push(true);
     h.sub_pending.push(0);
+    h.active_count += 1;
     return slot;
 }
 
 fn hub_unsubscribe(h: Hub&, slot: i64) {
-    if slot >= 0 && slot < h.sub_active.len {
+    if slot >= 0 && slot < h.sub_active.len && h.sub_active[slot] {
         h.sub_active[slot] = false;
         h.sub_pending[slot] = 0;
+        h.active_count -= 1;
     }
 }
 
@@ -98,9 +104,10 @@ fn hub_publish(h: Hub&, payload_bytes: i64) -> i64 {
     var ok_cnt: i64 = 0;
     for i in 0..h.sub_active.len {
         if !h.sub_active[i] { continue; }
-        if h.sub_pending[i] + payload_bytes > h.max_pending_bytes {
+        if payload_bytes > h.max_pending_bytes - h.sub_pending[i] {
             h.sub_active[i] = false;
             h.sub_pending[i] = 0;
+            h.active_count -= 1;
             h.evicted += 1;
         } else {
             h.sub_pending[i] += payload_bytes;
@@ -111,8 +118,4 @@ fn hub_publish(h: Hub&, payload_bytes: i64) -> i64 {
     return ok_cnt;
 }
 
-pure fn hub_active_count(h: const Hub&) -> i64 {
-    var n: i64 = 0;
-    for a in h.sub_active { if a { n += 1; } }
-    return n;
-}
+pure fn hub_active_count(h: const Hub&) -> i64 { h.active_count }

@@ -17,12 +17,12 @@ fn read_bytes(data: const u8[:], at: i64, size: i64) -> const u8[:], bool {
     return data[at..at + size], true;
 }
 // Little- and big-endian values at an offset the caller has checked.
-fn u16le(data: const u8[:], at: i64) -> u16 { data[at] | (data[at + 1] as u16 << 8) }
-fn u32le(data: const u8[:], at: i64) -> u32 { u16le(data, at) | (u16le(data, at + 2) as u32 << 16) }
-fn u64le(data: const u8[:], at: i64) -> u64 { u32le(data, at) | (u32le(data, at + 4) as u64 << 32) }
-fn u16be(data: const u8[:], at: i64) -> u16 { (data[at] as u16 << 8) | data[at + 1] }
-fn u32be(data: const u8[:], at: i64) -> u32 { (u16be(data, at) as u32 << 16) | u16be(data, at + 2) }
-fn u64be(data: const u8[:], at: i64) -> u64 { (u32be(data, at) as u64 << 32) | u32be(data, at + 4) }
+pure fn u16le(data: const u8[:], at: i64) -> u16 { data[at] | (data[at + 1] as u16 << 8) }
+pure fn u32le(data: const u8[:], at: i64) -> u32 { load_le32(data, at) as! u32 }
+pure fn u64le(data: const u8[:], at: i64) -> u64 { load_le64(data, at) }
+pure fn u16be(data: const u8[:], at: i64) -> u16 { byte_swap(u16le(data, at)) }
+pure fn u32be(data: const u8[:], at: i64) -> u32 { byte_swap(u32le(data, at)) }
+pure fn u64be(data: const u8[:], at: i64) -> u64 { byte_swap(u64le(data, at)) }
 
 // Floats keep their bits exactly, NaN payloads included.
 pure extern fn f32_of_bits(bits: u32) -> f32 = "gs_f32_from_bits";
@@ -108,9 +108,8 @@ fn read_f64be(data: const u8[:], at: i64) -> f64, bool {
 fn read_name(data: const u8[:], at: i64, width: i64) -> const u8[:], bool {
     let field, ok = read_bytes(data, at, width);
     if !ok { return field, false; }
-    var size = 0;
-    while size < field.len && field[size] != 0 { size++; }
-    return field[..size], true;
+    let z = find_byte(field, 0);
+    return if z < 0 { field } else { field[..z] }, true;
 }
 
 // Every read returns its own success flag. Failures leave pos unchanged, so

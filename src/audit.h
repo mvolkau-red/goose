@@ -81,21 +81,41 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path) {
         if (a == string::npos) return string();
         return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
     };
+    int lineno = 0;
     for (size_t pos = 0; pos < text.size(); ) {
+        lineno++;
         auto nl = text.find('\n', pos);
         if (nl == string::npos) nl = text.size();
         auto line = trim(text.substr(pos, nl - pos));
         pos = nl + 1;
         if (line.empty() || line[0] == '#') continue;
         auto sp = line.find_first_of(" \t");
-        if (sp == string::npos) continue;
+        if (sp == string::npos) {
+            Diagnostic d;
+            d.message = d.text = cat("audit-policy: ", policy_path, ":", lineno,
+                                     ": malformed rule (expected '<verb> <pattern>'): ", line);
+            ast.Report(d);
+            continue;
+        }
         auto verb = line.substr(0, sp);
         auto pat = trim(line.substr(sp + 1));
-        if (pat.empty()) continue;
+        if (pat.empty()) {
+            Diagnostic d;
+            d.message = d.text = cat("audit-policy: ", policy_path, ":", lineno,
+                                     ": missing pattern after ", verb);
+            ast.Report(d);
+            continue;
+        }
         if (verb == "allow-extern") rules.push_back({ true, true, pat });
         else if (verb == "allow-trusted") rules.push_back({ false, true, pat });
         else if (verb == "deny-extern") rules.push_back({ true, false, pat });
         else if (verb == "deny-trusted") rules.push_back({ false, false, pat });
+        else {
+            Diagnostic d;
+            d.message = d.text = cat("audit-policy: ", policy_path, ":", lineno,
+                                     ": unknown directive '", verb, "'");
+            ast.Report(d);
+        }
     }
     auto match_pat = [&](int fileidx, const string &norm, const string &p) -> bool {
         if (p == "*") return true;

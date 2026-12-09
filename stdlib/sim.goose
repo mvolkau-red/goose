@@ -12,67 +12,46 @@ import os;
 
 namespace sim;
 
+struct SimEvent {
+    at_ms:   i64,
+    seq:     i64,
+    actor:   i64,
+    kind:    i64,
+    payload: i64,
+}
+
 root struct Sim {
-    seed: u64 = 1,
-    rng_state: u64 = 1,
-    now_ms: i64 = 0,
-    steps: i64 = 0,
-    max_steps: i64 = 1000,
-    fault_rate_ppm: i64 = 0,
-    trace_path: u8[>..] = [],
-    trace_buf: u8[>..] = [],
-    // Baton event queue (flat SoA vectors)
-    ev_at_ms: i64[>..] = [],
-    ev_actor: i64[>..] = [],
-    ev_kind: i64[>..] = [],
-    ev_payload: i64[>..] = [],
-    ev_used: bool[>..] = [],
+    seed:           u64     = 1,
+    rng_state:      u64     = 1,
+    now_ms:         i64     = 0,
+    steps:          i64     = 0,
+    max_steps:      i64     = 1000,
+    fault_rate_ppm: i64     = 0,
+    next_seq:       i64     = 0,
+    trace_path:     u8[>..] = [],
+    trace_buf:      u8[>..] = [],
+    // Binary min-heap event queue (O(log N) schedule/pop, O(pending) RAM, deterministic FIFO tie-break)
+    events: SimEvent[>..] = [],
     // V4 check fire counters (flat byte pool for names)
-    check_name_bytes: u8[>..] = [],
-    check_name_off: i64[>..] = [],
-    check_name_len: i64[>..] = [],
-    check_fires: i64[>..] = [],
-    check_fails: i64[>..] = [],
+    check_name_bytes: u8[>..]  = [],
+    check_name_off:   i64[>..] = [],
+    check_name_len:   i64[>..] = [],
+    check_fires:      i64[>..] = [],
     // Stateright-style `sometimes` reachability counters
-    some_name_bytes: u8[>..] = [],
-    some_name_off: i64[>..] = [],
-    some_name_len: i64[>..] = [],
-    some_hits: i64[>..] = [],
+    some_name_bytes: u8[>..]  = [],
+    some_name_off:   i64[>..] = [],
+    some_name_len:   i64[>..] = [],
+    some_hits:       i64[>..] = [],
     // P-style bounded-time liveness monitors (expect by deadline_ms, satisfy clears)
-    mon_name_bytes: u8[>..] = [],
-    mon_name_off: i64[>..] = [],
-    mon_name_len: i64[>..] = [],
-    mon_deadline: i64[>..] = [],
-    mon_pending: bool[>..] = [],
+    mon_name_bytes: u8[>..]   = [],
+    mon_name_off:   i64[>..]  = [],
+    mon_name_len:   i64[>..]  = [],
+    mon_deadline:   i64[>..]  = [],
+    mon_pending:    bool[>..] = [],
 }
 
-pure fn parse_u64_str(s: const u8[:], fallback: u64) -> u64 {
-    if s.len == 0 { return fallback; }
-    var acc: u64 = 0;
-    var i: i64 = 0;
-    while i < s.len {
-        let c = s[i];
-        if c < '0' || c > '9' { return fallback; }
-        acc = acc * 10 + (c - '0');
-        i += 1;
-    }
-    return acc;
-}
-
-pure fn parse_i64_str(s: const u8[:], fallback: i64) -> i64 {
-    if s.len == 0 { return fallback; }
-    var neg = false;
-    var i: i64 = 0;
-    if s[0] == '-' { neg = true; i = 1; }
-    if i >= s.len { return fallback; }
-    var acc: i64 = 0;
-    while i < s.len {
-        let c = s[i];
-        if c < '0' || c > '9' { return fallback; }
-        acc = acc * 10 + (c - '0');
-        i += 1;
-    }
-    return if neg { -acc } else { acc };
+pure fn ev_before(a: SimEvent, b: SimEvent) -> bool {
+    a.at_ms < b.at_ms || (a.at_ms == b.at_ms && a.seq < b.seq)
 }
 
 fn init_seed(s: Sim&, seed: u64, max_steps: i64) {
@@ -82,18 +61,14 @@ fn init_seed(s: Sim&, seed: u64, max_steps: i64) {
     s.steps = 0;
     s.max_steps = max_steps;
     s.fault_rate_ppm = 0;
+    s.next_seq = 0;
     s.trace_path.clear();
     s.trace_buf.clear();
-    s.ev_at_ms.clear();
-    s.ev_actor.clear();
-    s.ev_kind.clear();
-    s.ev_payload.clear();
-    s.ev_used.clear();
+    s.events.clear();
     s.check_name_bytes.clear();
     s.check_name_off.clear();
     s.check_name_len.clear();
     s.check_fires.clear();
-    s.check_fails.clear();
     s.some_name_bytes.clear();
     s.some_name_off.clear();
     s.some_name_len.clear();
@@ -108,14 +83,16 @@ fn init_seed(s: Sim&, seed: u64, max_steps: i64) {
 // Initialize from `goose sim` environment variables.
 fn init(s: Sim&) {
     var seed_buf: u8[>..] = [];
-    var seed: u64 = 1;
+    var seed:     u64     = 1;
     if env("GOOSE_SIM_SEED", seed_buf) {
-        seed = parse_u64_str(seed_buf, 1);
+        let v, ok = parse_uint(seed_buf);
+        if ok { seed = v; }
     }
     var steps_buf: u8[>..] = [];
-    var max_steps: i64 = 1000;
+    var max_steps: i64     = 1000;
     if env("GOOSE_SIM_STEPS", steps_buf) {
-        max_steps = parse_i64_str(steps_buf, 1000);
+        let v, ok = parse_int(steps_buf);
+        if ok { max_steps = v; }
     }
     init_seed(s, seed, max_steps);
     var trace_buf: u8[>..] = [];
@@ -134,8 +111,9 @@ fn next_u64(s: Sim&) -> u64 {
 
 fn next_range(s: Sim&, lo: i64, hi: i64) -> i64 {
     assert(hi > lo);
-    let span = (hi - lo) as! u64;
-    return lo + ((next_u64(s) % span) as! i64);
+    let span = (hi as! u64) - (lo as! u64);
+    let off = next_u64(s) % span;
+    return ((lo as! u64) + off) as! i64;
 }
 
 fn inject_fault(s: Sim&) -> bool {
@@ -146,32 +124,55 @@ fn inject_fault(s: Sim&) -> bool {
 
 fn schedule(s: Sim&, delay_ms: i64, actor: i64, kind: i64, payload: i64) {
     assert(delay_ms >= 0);
-    s.ev_at_ms.push(s.now_ms + delay_ms);
-    s.ev_actor.push(actor);
-    s.ev_kind.push(kind);
-    s.ev_payload.push(payload);
-    s.ev_used.push(false);
+    let ev = SimEvent {
+        at_ms:   s.now_ms + delay_ms,
+        seq:     s.next_seq,
+        actor:   actor,
+        kind:    kind,
+        payload: payload,
+    };
+    s.next_seq += 1;
+    var i = s.events.len;
+    s.events.push(ev);
+    while i > 0 {
+        let p = (i - 1) >> 1;
+        if !ev_before(s.events[i], s.events[p]) { break; }
+        let tmp = s.events[p];
+        s.events[p] = s.events[i];
+        s.events[i] = tmp;
+        i = p;
+    }
 }
 
 fn next_event(s: Sim&, out_actor: i64&, out_kind: i64&, out_payload: i64&) -> bool {
-    if s.steps >= s.max_steps { return false; }
-    var best: i64 = -1;
-    var i: i64 = 0;
-    while i < s.ev_at_ms.len {
-        if !s.ev_used[i] {
-            if best < 0 || s.ev_at_ms[i] < s.ev_at_ms[best] {
-                best = i;
-            }
+    if s.steps >= s.max_steps || s.events.len == 0 { return false; }
+    let best = s.events[0];
+    let last = s.events.len - 1;
+    if last > 0 {
+        s.events[0] = s.events[last];
+        s.events.pop();
+        var i: i64 = 0;
+        let n = s.events.len;
+        loop {
+            let l = i * 2 + 1;
+            if l >= n { break; }
+            var m = l;
+            let r = l + 1;
+            if r < n && ev_before(s.events[r], s.events[l]) { m = r; }
+            if !ev_before(s.events[m], s.events[i]) { break; }
+            let tmp = s.events[i];
+            s.events[i] = s.events[m];
+            s.events[m] = tmp;
+            i = m;
         }
-        i += 1;
+    } else {
+        s.events.pop();
     }
-    if best < 0 { return false; }
-    s.ev_used[best] = true;
-    s.now_ms = s.ev_at_ms[best];
+    s.now_ms = best.at_ms;
     s.steps += 1;
-    out_actor = s.ev_actor[best];
-    out_kind = s.ev_kind[best];
-    out_payload = s.ev_payload[best];
+    out_actor = best.actor;
+    out_kind = best.kind;
+    out_payload = best.payload;
     return true;
 }
 
@@ -188,7 +189,6 @@ fn find_or_add_check(s: Sim&, name: const u8[:]) -> i64 {
     s.check_name_off.push(off);
     s.check_name_len.push(name.len);
     s.check_fires.push(0);
-    s.check_fails.push(0);
     return s.check_name_off.len - 1;
 }
 
@@ -202,13 +202,12 @@ fn check(s: Sim&, name: const u8[:], cond: bool) {
     let idx = find_or_add_check(s, name);
     s.check_fires[idx] += 1;
     if !cond {
-        s.check_fails[idx] += 1;
         print("sim check failed: ", name, " seed=", s.seed, " step=", s.steps);
         abort("simulation check violated");
     }
 }
 
-// V4: every registered check must fire at least once with zero failures.
+// V4: every registered check must fire at least once.
 fn verify_fired(s: Sim&) -> bool {
     var ok = true;
     var i: i64 = 0;
@@ -217,9 +216,6 @@ fn verify_fired(s: Sim&) -> bool {
             let off = s.check_name_off[i];
             let n = s.check_name_len[i];
             print("sim vacuous check (0 fires): ", s.check_name_bytes[off..off + n]);
-            ok = false;
-        }
-        if s.check_fails[i] > 0 {
             ok = false;
         }
         i += 1;
