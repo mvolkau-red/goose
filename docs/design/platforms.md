@@ -175,12 +175,36 @@ with nominal enums instead of Roc's open, inferred tag unions (rejected in resea
 enum LoadErr { Ok, Missing, BadPort { cause: ParseErr }, BadLine { line: i64 } }
 
 fn load(path: const u8[:]) -> Config, LoadErr {
-    let text = read_file(path) ? LoadErr.Missing;                 // -> T, bool: nothing to keep
-    let port = parse_port(field(text, "port")) ? LoadErr.BadPort;  // -> T, ParseErr: wrapped as cause
-    let host = field_at(text, 2) ? { e => LoadErr.BadLine { line: 2 } };
-    return Config { port: port, host: host }, LoadErr.Ok;
+    let text = read_file(path) ? Missing;                  // -> T, bool: nothing to keep
+    let port = parse_port(field(text, "port")) ? BadPort;  // -> T, ParseErr: wrapped as cause
+    let host = field_at(text, 2) ? { e => BadLine { line: 2 } };
+    return Config { port: port, host: host }, Ok;
 }
 ```
+
+**Variant names without the enum's name, where the type is known** (proposed with the above). `match`
+already does it: an arm names `Missing`, not `LoadErr.Missing`, because the scrutinee's type says
+which enum (spec 8.1). The same rule applies wherever an expression has an *expected type* that is
+an enum, which the typechecker already knows for construction (spec 4.2):
+- the right side of a typed `let`, an assignment, a field or element initializer;
+- an argument, against its parameter's type;
+- each value of a `return`, against that result's type (`return cfg, Ok`);
+- the mapped side of `? Variant` / `? { e => ... }`, against the enclosing function's last result;
+- the other operand of `==`/`!=` with an enum value (`if err == Missing`), and a `match` arm (today).
+
+A bare name that the scope does not resolve is then looked up among the variants of the expected
+type, with or without a payload literal (`BadLine { line: 2 }`). A name that is both a variant there
+and something in scope (a local, a global, a function) is an error asking for `LoadErr.Missing`, so
+adding a global never changes what a line means. Without an expected type (`let e = Missing;`) it
+stays an unknown identifier. This is Swift's `.missing` and Zig's `.missing` without the dot, which
+Goose's `match` arms already spell without one.
+
+Why not `-> Config, using LoadErr` or `LoadErr.*`: both bring the variant names into the whole
+body as names. They are a new keyword or a new form in a type position, they shadow (or are
+shadowed by) locals and functions named `Ok` anywhere in the body, and they help only the one enum
+named in the signature, not `set_mode(Fast)` or `state = Idle`. The expected type already says
+which enum a name belongs to, at exactly the places it is needed. Cost: identifier resolution takes
+the expected type where `typecheck` already passes it down (about 100 lines), no syntax.
 
 **At top level**, the outer "error type" is the exit code, which makes the rule uniform:
 - `load(p)?` prints `error: <file>:<line>: <the error, by format>` on stderr and ends with 1;

@@ -163,6 +163,10 @@ flowchart LR
      code (`? 66`, `? { e => ...; 66 }`, plain `?` prints the error and exits 1). Proposed in
      research_meta_roc_roadmap.md M1(a), never built; nominal enums, not Roc's open tag unions
      (~120 LOC parser + typecheck);
+   - **bare variant names where an enum type is expected** (`return cfg, Ok`, `? Missing`,
+     `state = Idle`, `err == Missing`, `set_mode(Fast)`), as `match` arms already resolve them; a
+     name that also resolves in scope is an error asking for the qualified form (~100 LOC typecheck,
+     no syntax; instead of `using LoadErr` / `LoadErr.*`);
    - tree-sitter + TextMate for all three.
 3. **`#platform name(params);`** (~180 LOC): `prelude`/`entry`/`check`/`entry_test`/`entry_sim` hooks
    desugared to `#insert #run` at the directive, `#insert #run` at the end of the root file and
