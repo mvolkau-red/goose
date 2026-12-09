@@ -245,3 +245,10 @@ Each phase follows the same loop proven in Phases 11–15:
     - **Plaintext**: Goose **37,988–41,257 req/s** (~1.0× C `40,966`, **2.49×** Node.js `15,280`, **4.59×** Python `8,285`)
     - **Conduit Write (1c WAL)**: Goose **5,561 req/s** (vs C `5,344`, Node.js `5,016`, Python `3,201`)
   - Complete Linux `io_uring`+`SO_REUSEPORT`+`kTLS` submission guide, `wrk`/`oha`/`h2load` commands, and race checklist documented in `bench/fourneau/README.md`.
+
+---
+
+## Next Steps (Phases 22+)
+
+Phases 16–21 are complete, Ponytails-reviewed, verified (including **100% tree-sitter parse parity across 3,681/3,681 `.goose` files**), and pushed on `fork`. The follow-up gap analysis and roadmap continue in:
+- **[Follow-Up Roadmap (Phases 22+): Closing Remaining Gaps & Open Opportunities](followup_plan_phases22_plus.md)** (Linux `io_uring` provided-buffer ring + TLS 1.3→kTLS dragrace submission, Tier-2 compiled TLA+ `SYMMETRY`/`VIEW` + 128+ vars + WASM/PlusCal, Z3 Spacer k-induction + SARIF `--verdict` + LSP inlays + 0-byte `sealed` witnesses, and `simdutf`/AVX2 `gs_lut32` mechanical sympathy v2).

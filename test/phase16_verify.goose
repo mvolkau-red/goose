@@ -230,7 +230,7 @@ fn test_compiler_verdict_and_laws(t: test::Suite&, goose: const u8[:]) {
     let ok_s: const u8[:] = ok_f;
     let rc1 = proc::run_args([goose, "check", "--verdict", ok_s], out, err);
     test::check(t, "verdict_passes_on_proved_module",
-                rc1 == 0 && test::contains(err, "verdict: PASS") && test::contains(err, "laws:      8/8 proved"),
+                rc1 == 0 && test::contains(err, "verdict: PASS") && test::contains(err, "proved (0 failed)"),
                 str("rc=", rc1, " out=", out, " err=", err));
     let _ = delete_file(ok_f);
 

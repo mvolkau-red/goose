@@ -338,7 +338,8 @@ Every layer is verified at compile time with **0 new keywords**:
 
 ---
 
-## Next Steps (Phases 16–19)
+## Next Steps (Phases 16–21 & Phases 22+)
 
-Phases 11–15 are complete on `fork`. The next stage roadmap — synthesizing [research_mechanical_sympathy_simd_swar_apl.md](research_mechanical_sympathy_simd_swar_apl.md) and [research_bend2_interaction_nets_laws.md](research_bend2_interaction_nets_laws.md) — continues in:
-- **[Next Stage Plan (Phases 16–19): Verified Mechanical Sympathy](next_stage_plan_phases16_19.md)** (`goose --verdict`, Z3 `par reduce` monoid confluence, Godbolt cold outlining, Z3/`{==}`-verified `bits.goose`/`swar.goose`, `http.goose` SWAR + HPACK Huffman DFA, `nietras/Sep` `csv.goose`, `json.goose` SWAR, bitmap `slot_pool`, SwissTable string/ordered dicts, `coro fn` + `prefetch_read` TLA+ MLP, `gs_lut16`, 0-byte `sealed` witnesses + `linear ResponsePort`, flat-arena `#run` e-graphs, and Linux `io_uring`/kTLS dragrace).
+Phases 11–15 and **Phases 16–21** are complete on `fork`:
+- **[Completed Stage Plan (Phases 16–21): Verified Mechanical Sympathy, TLA+ Parity & Fourneau Dragrace](next_stage_plan_phases16_19.md)** (`goose --verdict`, Z3 `@monoid`/`@associative`/`@commutative`, Godbolt cold outlining, Z3-verified `swar.goose`/`bits.goose`, RFC 7541 HPACK Huffman `http.goose`, `nietras/Sep` `csv.goose`, SWAR `json.goose`, `bitmap_pool`, SwissTable `string_dictionary`, `gs_lut16`, `linear ResponsePort`/`sealed` witnesses, Eytzinger + radix sort, flat-arena `egraph.goose`, full TLA+ `SYMMETRY`/`Bags`/`TLC`/`--simulate` + `tlaplus/Examples` suite, and all 6 Fourneau dragrace benchmarks with 4-way comparative results in [bench/fourneau/README.md](../../bench/fourneau/README.md)).
+- **[Follow-Up Roadmap (Phases 22+): Closing Remaining Gaps & Open Opportunities](followup_plan_phases22_plus.md)** (Linux `io_uring` ring + TLS 1.3→kTLS, Tier-2 TLA+ `SYMMETRY` + WASM + PlusCal, Spacer k-induction + SARIF `--verdict` + LSP inlays, and `simdutf`/AVX2 `gs_lut32`).

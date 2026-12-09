@@ -59,11 +59,38 @@ measured with `bench/compile_cost.py`.
 - Deterministic simulation & internalized TLA+ toolchain: `--audit-policy <file>`, `stdlib/cap.goose`
   sealed capability handles, `#import_dir`, contextual `expect` / `@expect pure fn` (`--expects`),
   `goose sim` + `stdlib/sim.goose` (baton scheduler, virtual clock, SplitMix64 RNG, fault injection,
-  V4 check fire counters, `--verify-tla`), and `tools/tla/` (`tlc.goose` with persistent `mput`/`mget`
-  sharded parallel BFS, `ModelValue`, `Sequences`, `TLC :>/@@`, multi-binder functions `[x \in S, y \in T |-> ...]`,
-  tuple destructuring `<<a, b>> \in S`, `SelectSeq(s, LAMBDA ...)`, `CONSTRAINT`/`VIEW`, `--trace`,
-  `--emit-test` replay generation, plus `tla2goose.goose --contracts` emitting `\* @type:`-typed
-  pure Goose inductive invariants proved by Z3).
+  V4 check fire counters, `sim::sometimes`, P-style `monitor_expect`, `--verify-tla`),
+  `stdlib/linearizability.goose` (Wing–Gong / Porcupine checker), and `tools/tla/` (`tlc.goose` with
+  persistent `mput`/`mget` sharded parallel BFS, 16-state-ahead `prefetch_read` MLP in `drain()`,
+  `ModelValue`, `Sequences`, `Bags`, `FiniteSets!IsFiniteSet`, `TLC!{:>, @@, Permutations, SortSeq, Print, PrintT, Assert, RandomElement}`,
+  floor `\div`, Euclidean `%`, `^`, `Int`, parameterized `LET`, multi-binder functions, tuple destructuring,
+  `LOCAL`, `CONSTRAINT`/`ACTION_CONSTRAINT`/`POSTCONDITION`/`VIEW`/`CHECK_DEADLOCK`/`ALIAS`,
+  zero-alloc canonical `SYMMETRY` (Burnside-exact 288 → 80 on 3-RM TwoPhase), `\* @sometimes` reachability,
+  `--simulate`, `--trace`, `--emit-test` replay, plus `tla2goose.goose` Tier-2 compiler & `--contracts`
+  emitting `\* @type:`-typed pure Goose inductive invariants proved by Z3).
+
+**Verified Mechanical Sympathy, Algebraic Laws & Fourneau Web Stack (Phases 14–21)**
+- Single-command audit gate `goose check --verdict [--contracts-mutate]`, Z3 algebraic law proving
+  (`@associative`, `@commutative`, `@monoid(id)` + `EvalPureCall` + `const_globals` folding),
+  Godbolt `GS_LIKELY`/`GS_UNLIKELY` + `cold, noinline` abort outlining, and portable `gs_lut16`
+  (SSSE3 `_mm_shuffle_epi8` / NEON `vqtbl1q_u8` / scalar fallback) exported via `GS_API` to AOT & JIT.
+- Z3-verified `stdlib/swar.goose` (`ascii_lower8`, `is_eight_digits`, `parse_eight_digits` at ~5.3 GB/s,
+  `prefix_xor64`, exact Langdale–Lemire `odd_backslash_mask`, broadword `select64`, carry-free `add8_sat`,
+  `hex_encode_lut16`), APL/BQN `stdlib/bits.goose` (`where`, `compress`, `prefix_xor`, `select_kth`,
+  tail-safe `not`), `stdlib/std.goose` (`eytzinger_build`/`eytzinger_lower_bound`, `radix_sort_u32`/`u64`
+  with constant-byte pass skipping: **4.0× faster AOT / 6.3× faster JIT** than `std::sort`),
+  2-level 64-way `slot_pool::bitmap_pool<T>` (1.016 bits/slot), SwissTable `string_dictionary` (5 B/slot),
+  and flat-arena equality saturation `stdlib/egraph.goose` with Z3-verified bitvector/TLA+/SQL rulesets.
+- Complete Fourneau full-stack HTTP/1.1 + HTTP/2 + SQLite WAL engine (`packages/http_io`, `packages/sqlite`,
+  `stdlib/{http,html,sse,datastar,dmax,crypto}.goose`, `stdlib/{csv,json}.goose` SWAR):
+  SWAR `http::parse_request` (**5.40M req/s**), full RFC 7541 Appendix B Canonical HPACK Huffman,
+  zero-cost `linear` `http::ResponsePort`/`StreamPort` + `sealed` proof witnesses (`ValidUtf8Witness`,
+  `SafeHtmlWitness`), `nietras/Sep` `csv::scan_tape` (**2,465 MB/s**), SWAR `json` (**3.5–4.9 GB/s**),
+  compiled streaming `#html"""..."""` templates (**136,896 renders/s**), `goose dev` hot-reload,
+  `checks::forbid_blocking_in_handlers`, and the complete 6-benchmark Roux/Fourneau dragrace server &
+  4-way comparative suite in [bench/fourneau/README.md](../bench/fourneau/README.md) (1.58 MiB binary;
+  Templates **22,335 req/s = 3.34× C / 6.57× Node.js v24 / 8.62× Python 3.12**, Echo 4 KiB **33,815 req/s = 1.21× C**,
+  Conduit WAL Read **21,809 req/s = 1.13× C**).
 
 **Contracts, proved by Z3 at compile time**
 - `requires`, `ensures` (with `result`) and loop `invariant`, lowered to checks with the clause text;
@@ -211,6 +238,9 @@ measured with `bench/compile_cost.py`.
 
 ## Next
 
-`par for` chunk contracts and captures by value, reductions, Z3 for array contents, capabilities
-for `#run` file reads, run-time kill matrix and fire counters; see
-[deficiencies.md](design/deficiencies.md) and [plans_for_thought.md](plans_for_thought.md).
+Phases 11–21 are complete on `fork` (synced with upstream `origin/master` `fb318d84`, 0 new reserved keywords, **3,681/3,681** tree-sitter parity). See:
+- [Next Horizon Plan (Phases 11–15)](design/next_horizon_plan.md)
+- [Next Stage Plan (Phases 16–21)](design/next_stage_plan_phases16_19.md)
+- [Follow-Up Roadmap (Phases 22+)](design/followup_plan_phases22_plus.md)
+- [Goose Fourneau Dragrace Suite & Comparative Benchmarks](../bench/fourneau/README.md)
+- [deficiencies.md](design/deficiencies.md) and [plans_for_thought.md](plans_for_thought.md).
