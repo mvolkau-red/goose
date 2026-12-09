@@ -401,3 +401,7 @@ non-trivial dogfood of `sh"..."`, `spawn` and the cache.
   it cannot inject names silently.
 - **No `#import,file` respelling** of the shipped `#import_file`/`#import_dir`: two spellings for one
   thing. Use the comma modifier only for a new variant that needs one.
+- **No implicit syntax switching from `#platform`.** A platform never silently changes the surface
+  syntax of headerless `.goose` files; optional surface syntax (`#syntax jai(braces|indent)` /
+  `#syntax default`) is always explicit in the file and sequenced after Platforms
+  ([research_pluggable_syntax_hooks.md](research_pluggable_syntax_hooks.md)).

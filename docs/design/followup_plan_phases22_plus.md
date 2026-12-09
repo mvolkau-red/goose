@@ -9,6 +9,7 @@
 3. [Stdlib gaps & upstream forks](research_stdlib_gaps_and_upstream_forks.md)
 4. [DX, hot reload, effects, dragrace compactness & scripting](research_dx_usability_hotreload_effects_scripting.md) (reviewed 2026-12-09, see its header)
 5. [Platforms](platforms.md): the design this plan is built around (`#platform`, top-level statements, interpolation, `sh"..."`)
+6. [Pluggable compile-time syntax (`#syntax`)](research_pluggable_syntax_hooks.md): Stage -1 `#syntax jai(braces|indent)` + `#syntax default` sections, Volar `SpanMap` LSP & `goose desugar` (deferred to post-platforms experimental track after Phases 23–24)
 
 ---
 
@@ -35,6 +36,7 @@
 | 3. Stdlib gaps | upstream `master` (`fb318d84`: `#433`, `#467`, `#468`, `#473`, `#491`, `#499`, `cute_spirv v1.15`) and `#479` merged at `1d20afdf` | `rfc-par-for`, soundness PRs, stdlib gaps (incl. `Fasky05` `#416` time, `bsandham` circular buffer), dedup (Phase 22) | `dispatch-enum` until evaluated against `const for <N, V> in variants<E>` |
 | 4. DX report | `goose run --cache` (4 ms warm, measured), `goose dev` (blocking), `purity.h`, `fs::glob`, `cli::parse<T>` | `goose dev` Tier 1, LSP AST cache, LSP effect modifier, `#run` init order (Phase 22); Fourneau loop as `web` platform, hot swap (Phase 24) | script SDK and `--script` (→ platforms); `#fmt` tag (→ plain interpolation); `#import`+`import` "paper-cut" (not one: delete the line); `Str` aliases; `=>`/`!` syntax |
 | 5. Platforms | — | `#platform` + `script`/`test`/`build` (Phase 23), `web` (Phase 24), `entry_sim` (Phase 26) | `#script`, `#out"..."`/`#err"..."`, `#import,file` respelling (platforms.md 9) |
+| 6. Pluggable `#syntax` | `ReadLineMap` (`//#line`), Stage 0 `#run`, `tag"""..."""` | Post-platforms experimental track (after 23–24): Stage -1 col-0 `#syntax` / `#syntax default`, `SpanMap` + LSP semantic tokens, `goose desugar`, `stdlib/syntax/` SDK + `#syntax jai(braces\|indent)` (outside core `stdlib/`) | Modifying `src/parser.h`, mid-expression syntax switching, `#syntax` in core `stdlib/`, TLA+-as-syntax, extension-mapped imports (deferred), Gherkin BDD (separate track) |
 
 ### Profiling findings that set priorities (from Phase 21)
 
@@ -288,3 +290,8 @@ flowchart LR
    (platforms.md section 3).
 5. **Platforms live in a `platform/` subdirectory**: the program's own `platform/`, then a declared
    package, then `stdlib/platform/` (platforms.md section 2).
+6. **Pluggable surface syntax (`#syntax`) is sequenced after Platforms (Phases 23–24)**: kept outside
+   core `stdlib/` via Stage -1 pure translation (`#syntax jai(braces|indent)` + `#syntax default`
+   sections, Volar `SpanMap` in LSP, whole-file `goose desugar`), with TLA+ kept as a formal proof
+   compiler and Gherkin/BDD deferred to its own separate track
+   ([research_pluggable_syntax_hooks.md](research_pluggable_syntax_hooks.md)).
