@@ -134,7 +134,18 @@ line says where it showed up. Ordered by area; within an area, the most limiting
    skip BFS, and generated code carries no contracts.
 5. **Refused `qput` return value** can be silently dropped when `qlimit` is set
    (see `research_linear_capability_types.md`); motivates a `@must_use` check.
-6. **`SYMMETRY` limits:** a spec with `SYMMETRY` compiles to tier 1, since the orbit hash reads value
+6. **Interpreter or compiled is a choice the user makes.** On an external corpus (94 cfgs), the
+   interpreter is best below about a million transitions (77 of 93 under a second; a gcc build costs
+   1.5-3 s, up to 15 s) and the compiled checker 3-35x faster above it; `--fast` (TinyCC) checkers
+   run 6-9x slower than gcc's. Interpreting first and compiling past a budget would take the corpus
+   from 390 s to 105-122 s; not built (followup_plan Phase 25 item 4).
+7. **Induction checks interpreted:** a predicate `Init` with 1.38M initial states is enumerated 13x
+   slower than compiled and on one thread; with 8 workers memory reaches 2.0-2.6 GB.
+8. **The parity numbers came from another copy.** Until 2026-12-09 the docs gave parity figures
+   measured with a copy of the checker kept beside the external specs, which had diverged from
+   `tools/tla`; `tools/tla` itself then gave TLC's results on 82 (interpreted) and 70 (compiled) of
+   94, and gives them on 93 of 94 now. Run the corpus on `tools/tla` itself before quoting a figure.
+9. **`SYMMETRY` limits:** a spec with `SYMMETRY` compiles to tier 1, since the orbit hash reads value
    ids and not tier-2 masks and slots; permutation sets over overlapping domains are refused (unions
    of `Permutations` over disjoint sets are the supported, common case).
 

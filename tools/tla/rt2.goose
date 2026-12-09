@@ -10,6 +10,67 @@ fn shape_escape(what: const u8[:]) {
     exit(4);
 }
 
+// The number at d[at..] (an optional '-' then digits), and the index just past it.
+fn rt_num(d: const u8[:], at: i64) -> i64, i64 {
+    var i = at;
+    var neg = false;
+    if i < d.len && d[i] == '-' { neg = true; i += 1; }
+    var x: i64 = 0;
+    while i < d.len && d[i] >= '0' && d[i] <= '9' { x = x * 10 + ((d[i] as i64) - 48); i += 1; }
+    return if neg { -x } else { x }, i;
+}
+
+// Interns the constant values of a generated checker from the table tla2goose writes, one record per
+// value in id order: `I<int> `, `S<len>:<bytes>`, `M<len>:<bytes>` (a model value), `E<n> <id> ...`
+// (a set) and `F<n> <key> <value> ...` (a function, n numbers). Each must intern to the next id from
+// `first`, the id tla2goose gave it. Data and not statements: a model with tens of thousands of
+// constant values (an inductive Init over a function set) wrote 250k lines that gcc took minutes on.
+fn rt_setup_table(d: const u8[:], first: i64) {
+    var i: i64 = 0;
+    var want = first;
+    while i < d.len {
+        let k = d[i];
+        i += 1;
+        let n, j = rt_num(d, i);
+        var id: i64 = -1;
+        if k == 'I' {
+            i = j + 1;
+            id = mk_int(n);
+        } else if k == 'S' || k == 'M' {
+            let s = d[j + 1..j + 1 + n];
+            i = j + 1 + n;
+            id = if k == 'S' { mk_str(s) } else { mk_mval(s) };
+        } else {
+            i = j + 1;
+            let mark = tmp.len;
+            var q: i64 = 0;
+            while q < n {
+                let r, j2 = rt_num(d, i);
+                tmp.push(r);
+                i = j2 + 1;
+                q += 1;
+            }
+            id = if k == 'E' { mk_set(mark) } else { mk_fun(mark) };
+        }
+        if id != want { print("constant table: value ", want, " interned as ", id); exit(2); }
+        want += 1;
+    }
+}
+
+// SUBSET s (s a set of at most 20 elements, as the interpreter takes): every subset, or -1.
+fn rt_powerset(s: i64) -> i64 {
+    if vk(s) != V_SET || vlen(s) > 20 { return -1; }
+    let c = vlen(s);
+    let mark = tmp.len;
+    for m in 0..(1 << c) {
+        let sm = tmp.len;
+        for j in 0..c { if (m >> j) & 1 == 1 { tmp.push(velem(s, j)); } }
+        let sub = mk_set(sm);
+        tmp.push(sub);
+    }
+    return mk_set(mark);
+}
+
 // Index of element id `x` in sorted universe set `u`, or -1 if absent.
 fn rt_kpos(u: i64, x: i64) -> i64 {
     var lo: i64 = 0;

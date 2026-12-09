@@ -251,6 +251,30 @@ measured with `bench/compile_cost.py`.
     checkers did not build; `rt2.goose` defines it (exit 4: rerun at tier 1).
   - Tests: `tla_examples_verify` 2d (union symmetry, interpreter), 7b (tier-2 set), 7c (compiled
     symmetry).
+- TLA+ checker, second pass (2026-12-09), an external corpus of 94 cfgs run in both modes against
+  TLC: 82 of 94 gave TLC's counts and verdict interpreted and 70 compiled; now 93 of 94 in both (the
+  94th is PlusCal that needs translating first, which TLC refuses as well). Fixed:
+  - `THEOREM`, `LEMMA`, `PROPOSITION`, `COROLLARY` (and their proofs) were refused; they are skipped.
+  - A constant of an instanced module that the cfg gives no value (`INSTANCE M WITH C <- e`, or the
+    same name in the instancing module) was refused; it is substituted as a variable is. Only the
+    constant modules a module `EXTENDS` get a shared instance (one that is only instanced gets its
+    `WITH`).
+  - A refinement property `Abs!Spec` was refused: its `Init` is now asked of the initial states and its
+    `[][Next]_v` of every step, worded as TLC words them (`Property CInit is violated by the initial
+    state`, `Action property line L ... of module M is violated`), interpreted and compiled.
+  - `ENABLED` inside a predicate `Init` (an induction check, `Init == TypeOK ∧ Inv`) read the state
+    before it was assigned; the values assigned so far are the state it is asked about.
+  - Compiled: a model value compared with a string failed ("comparing values of different kinds",
+    which TLC and the interpreter allow), and `SUBSET` of a state-dependent set was not compiled.
+  - Compile time of generated checkers, measured on the same corpus: every constant value was written
+    as statements (31k values, 250k lines), now a data table decoded at startup (`rt_setup_table`);
+    a predicate of `Init` such as `∧ Inv` and every `ENABLED A` were inlined at each use, now one
+    function each; a step `(∃ a ∈ S : ∨ A1 ∨ ... ∨ An) ∧ B` was one 16-20k-line function, now one leaf
+    per disjunct and per element of a small constant `S` when the conjuncts before it make no choice
+    (same successors in the same order). The largest program went from 293k lines and a 351 s gcc
+    build to 12k lines and 13 s; the largest build is 14 s.
+  - Tests: `tla_examples_verify` 8a-8f (35/35, each case interpreted and compiled, results pinned to
+    TLC).
 
 ## Next
 

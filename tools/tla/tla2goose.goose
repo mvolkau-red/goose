@@ -850,11 +850,16 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
             end_stmt();
             return K_BOOL, b;
         }
+        // as TLC (and the interpreter): a model value may be compared with a value of any kind
         g.append("if vk(");
         wref(ak, ax);
         g.append(") != vk(");
         wref(bk, bx);
-        g.append(") { ");
+        g.append(") && vk(");
+        wref(ak, ax);
+        g.append(") != V_MVAL && vk(");
+        wref(bk, bx);
+        g.append(") != V_MVAL { ");
         wfail(n, "comparing values of different kinds");
         g.append("}\n");
         let b = begin_bool();
@@ -1080,6 +1085,19 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
     if k == N_FUNCSET || k == N_RECSET {
         fail(ln, "compiler: [S -> T] or a record set that depends on the state is not supported");
         return K_CONST, v_false;
+    }
+    if k == N_SUBSET {
+        // SUBSET of a set that depends on the state (a constant one was evaluated already)
+        let sk, sx = gx(nd.a, env);
+        let t = begin_id();
+        g.append("rt_powerset(");
+        wref(sk, sx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "SUBSET of a non-set or of a set of more than 20 elements");
+        g.append("}\n");
+        return K_ID, t;
     }
     if k == N_SEQSET { wfail(n, "Seq(S) is infinite"); return K_CONST, v_false; }
     if k == N_NAT { wfail(n, "Nat is infinite"); return K_CONST, v_false; }
@@ -2188,11 +2206,23 @@ fn gleaf() {
     g.append("emit();\nif vio_kind != 0 { return; }\n");
 }
 
-recursive fn genabled(n: i64, env: i64) -> i64, i64 {
-    let a = nodes[n].a;
+// ENABLED A: A's successors are searched with nxt cleared, and the first one found sets the hit flag.
+// A closed A (no bound names) is written once as a function en<f>() and called: inlined, an invariant
+// such as ~ENABLED Next copied the whole Next into every place it was used (an inductive Init grew to
+// 24k lines). In Init the values assigned so far are the state ENABLED is asked about: they become cur
+// while A runs (the interpreter does the same, act.goose enabled).
+var oe_key: i64[>..<] = [];
+var oe_fn: i64[>..<] = [];
+var noe: i64 = 0;
+recursive fn genabled_body(a: i64, env: i64) -> i64 {
     let h = tmpn();
     let sm = tmpn();
     format(g, "let sm", sm, " = tmp.len;\nfor v in 0..nv { tmp.push(nxt[v]); nxt[v] = -1; }\nvar eh", h, ": bool = false;\n");
+    let in_init = initmode;
+    if in_init {
+        format(g, "for v in 0..nv { tmp.push(cur[v]); cur[v] = tmp[sm", sm, " + v]; }\ncur_ver += 1;\n");
+        initmode = false;
+    }
     let save_assigned = g_assigned;
     let save_ehit = g_ehit;
     let save_base = gkbase;
@@ -2206,9 +2236,44 @@ recursive fn genabled(n: i64, env: i64) -> i64, i64 {
     g_unroll = save_unroll;
     g_ehit = save_ehit;
     g_assigned = save_assigned;
+    if in_init {
+        format(g, "for v in 0..nv { cur[v] = tmp[sm", sm, " + nv + v]; }\ncur_ver += 1;\n");
+        initmode = true;
+    }
     format(g, "for v in 0..nv { nxt[v] = tmp[sm", sm, " + v]; }\ntmp.resize(sm", sm, ");\n");
     let b = begin_bool();
     format(g, "eh", h);
+    end_stmt();
+    return b;
+}
+recursive fn genabled(n: i64, env: i64) -> i64, i64 {
+    let a = nodes[n].a;
+    if env >= 0 || g_ehit >= 0 {
+        // bound names in scope (they are locals here), or ENABLED inside ENABLED: inline
+        let b = genabled_body(a, env);
+        return K_BOOL, b;
+    }
+    let key = n * 8 + (if g_cur == 3 { 2 } else { 0 }) + (if initmode { 4 } else { 0 });
+    var f: i64 = -1;
+    for i in 0..oe_key.len { if oe_key[i] == key { f = oe_fn[i]; } }
+    if f < 0 {
+        f = noe;
+        noe += 1;
+        oe_key.push(key);
+        oe_fn.push(f);
+        g_suspend();
+        let b = genabled_body(a, env);
+        g.append("return ");
+        wbool(K_BOOL, b);
+        g.append(";\n");
+        line_comment(prog, n);
+        format(prog, "\nrecursive fn en", f, "() -> bool {\n");
+        prog.append(g);
+        prog.append("}\n");
+        g_resume();
+    }
+    let b = begin_bool();
+    format(g, "en", f, "()");
     end_stmt();
     return K_BOOL, b;
 }
@@ -2235,6 +2300,16 @@ recursive fn ga(n: i64, env: i64) {
         ga(nd.b, env);
         g.append("} else {\n");
         ga(nd.c, env);
+        g.append("}\n");
+        return;
+    }
+    if initmode && g_ehit < 0 && k == N_DEF && prime_mask(n) == 0 && (read_mask(n) & ~g_assigned & g_all) == 0 {
+        // a named state predicate of Init whose variables are all assigned (an inductive Init's ∧ Inv):
+        // written once, as an invariant is (reading chk, outlining on), and called on a copy of nxt.
+        // Inlined in Init, where nothing is outlined, one Inv grew to 14k lines that gcc took minutes on.
+        let f = ginit_pred(n);
+        format(g, "for v in 0..nv { chk[v] = nxt[v]; }\nchk_ver += 1;\nif ip", f, "() {\n");
+        gcont();
         g.append("}\n");
         return;
     }
@@ -2358,6 +2433,36 @@ recursive fn ga(n: i64, env: i64) {
     g.append("}\n");
 }
 
+var oi_key: i64[>..<] = [];
+var noi: i64 = 0;
+// The function ip<f>() for the named state predicate n of Init (see ga), written on first use.
+recursive fn ginit_pred(n: i64) -> i64 {
+    let key = nodes[n].a;
+    for i in 0..oi_key.len { if oi_key[i] == key { return i; } }
+    let f = noi;
+    noi += 1;
+    oi_key.push(key);
+    g_suspend();
+    let save_cur = g_cur;
+    let save_assigned = g_assigned;
+    g_cur = 3;
+    g_assigned = 0;
+    initmode = false;
+    let bk, bx = gx(n, -1);
+    g.append("return ");
+    wbool(bk, bx);
+    g.append(";\n");
+    initmode = true;
+    g_assigned = save_assigned;
+    g_cur = save_cur;
+    line_comment(prog, n);
+    format(prog, "\nfn ip", f, "() -> bool {\n");
+    prog.append(g);
+    prog.append("}\n");
+    g_resume();
+    return f;
+}
+
 recursive fn gexists(n: i64, i: i64, env: i64) {
     if i == nodes[n].n { ga(nodes[n].a, env); return; }
     let b = kid(n, i);
@@ -2411,14 +2516,107 @@ fn begin_fn(name: const u8[:], ret: const u8[:], at: i64) {
 // The header is written with the body: outlined functions meanwhile go to prog on their own.
 fn end_fn() { prog.append(fn_head); prog.append(g); prog.append("}\n"); g.clear(); }
 
-// The leaf disjuncts of Init or Next, one function each: top-level ∨ and definitions
-// without parameters are looked through.
-var leaves: i64[>..<] = [];
-recursive fn top_leaves(n: i64) {
-    let k = nodes[n].k;
-    if k == N_DEF { top_leaves(defs[nodes[n].a].body); return; }
-    if k == N_OR { for i in 0..nodes[n].n { top_leaves(kid(n, i)); } return; }
-    leaves.push(n);
+// The leaves of Next, one function each. A leaf is a list of conjuncts, each with its compile-time
+// environment (constants bound by an unrolled ∃), run as ga runs a conjunction: leaf i is
+// leaf_n/leaf_env[leaf_off[i]..leaf_off[i + 1]]. Top-level ∨ and definitions without parameters are
+// looked through, and so are, among the conjuncts, a disjunction X ∧ (A ∨ B) ∧ Y (into the leaves
+// X ∧ A ∧ Y and X ∧ B ∧ Y) and ∃ a ∈ S : A over a constant S of at most `unroll` elements (which ga
+// unrolls anyway; one leaf per element). Only when every conjunct before it makes no choice (a guard,
+// x' = e or UNCHANGED): then the successors come in the same order, so the counts and the traces are
+// the same. Kept whole, a step such as (∃ a ∈ {a1, a2} : ∨ A1 ∨ ... ∨ An) ∧ B became one 16-20k-line
+// function, and gcc is superlinear in the size of a function. Up to LEAVES_MAX leaves.
+var leaf_n: i64[>..<] = [];
+var leaf_env: i64[>..<] = [];
+var leaf_off: i64[>..<] = [];
+let LEAVES_MAX = 512;
+
+// Does conjunct n (of an action) pick nothing: a guard, x' = e with e unprimed, or UNCHANGED?
+recursive fn choice_free(n: i64) -> bool {
+    var d = n;
+    while nodes[d].k == N_DEF { d = defs[nodes[d].a].body; }
+    if prime_mask(d) == 0 { return true; }
+    let k = nodes[d].k;
+    if k == N_UNCHANGED { return true; }
+    if k == N_EQ && nodes[nodes[d].a].k == N_PRIME && prime_mask(nodes[d].b) == 0 { return true; }
+    if k == N_AND {
+        for i in 0..nodes[d].n { if !choice_free(kid(d, i)) { return false; } }
+        return true;
+    }
+    return false;
+}
+
+// The lists top_leaves works on: list = lstk[base..base + len], (node, env) pairs. A new list is
+// pushed above the current one and popped after (no dynamic local may live across the recursion).
+var lstk: i64[>..<] = [];
+
+// Pushes the list at base with item i replaced by its first `nrep` values already at lstk[from..]
+// (moved into place): returns the base of the new list.
+fn leaf_push(base: i64, len: i64, i: i64, from: i64, nrep: i64) -> i64 {
+    let nb = lstk.len;
+    for j in 0..2 * i { lstk.push(lstk[base + j]); }
+    for j in 0..nrep { lstk.push(lstk[from + j]); }
+    for j in 2 * i + 2..len { lstk.push(lstk[base + j]); }
+    return nb;
+}
+
+recursive fn top_leaves(base: i64, len: i64) {
+    let nleaves = leaf_off.len - 1;
+    if nleaves < LEAVES_MAX {
+        for i in 0..len / 2 {
+            var d = lstk[base + 2 * i];
+            var env = lstk[base + 2 * i + 1];
+            while nodes[d].k == N_DEF { d = defs[nodes[d].a].body; env = -1; }
+            let k = nodes[d].k;
+            if k == N_AND {
+                let mark = lstk.len;
+                for j in 0..nodes[d].n { lstk.push(kid(d, j)); lstk.push(env); }
+                let nb = leaf_push(base, len, i, mark, 2 * nodes[d].n);
+                top_leaves(nb, len - 2 + 2 * nodes[d].n);
+                lstk.resize(mark);
+                return;
+            }
+            if k == N_OR {
+                for j in 0..nodes[d].n {
+                    let mark = lstk.len;
+                    lstk.push(kid(d, j));
+                    lstk.push(env);
+                    let nb = leaf_push(base, len, i, mark, 2);
+                    top_leaves(nb, len);
+                    lstk.resize(mark);
+                }
+                return;
+            }
+            if k == N_EXISTS {
+                let b = kid(d, 0);
+                let set = nodes[b].b;
+                if nodes[b].c == 0 && is_static(set, env) {
+                    let sv = fold(set, env);
+                    if vk(sv) == V_SET && vlen(sv) <= unroll {
+                        for j in 0..vlen(sv) {
+                            let e = cpush(nodes[b].a, K_CONST, velem(sv, j), env);
+                            var body = nodes[d].a;
+                            if nodes[d].n > 1 {
+                                // the other binders, in the environment of this one (their sets may name it)
+                                let pm = pstk.len;
+                                for x in 1..nodes[d].n { pstk.push(kid(d, x)); }
+                                body = node_kids(N_EXISTS, nodes[d].a, pm, nodes[d].line);
+                            }
+                            let mark = lstk.len;
+                            lstk.push(body);
+                            lstk.push(e);
+                            let nb = leaf_push(base, len, i, mark, 2);
+                            top_leaves(nb, len);
+                            lstk.resize(mark);
+                        }
+                        return;
+                    }
+                }
+            }
+            if !choice_free(d) { break; }
+        }
+    }
+    for x in 0..len / 2 { leaf_n.push(lstk[base + 2 * x]); leaf_env.push(lstk[base + 2 * x + 1]); }
+    leaf_off.push(leaf_n.len);
 }
 
 var raw_slot_mark: bool[>..<] = [];
@@ -2705,6 +2903,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         }
         use_id(sym_ps);
     }
+    load_temporal();   // before the invariants and step properties are written: it adds those of a refinement property
     layout_vars();
     g_unroll = unroll;
     g_all = (((1 as u64) << (nv as! u64)) - 1);
@@ -2721,18 +2920,31 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     end_fn();
 
     // Next, one function per leaf disjunct
-    leaves.clear();
-    top_leaves(next_n);
-    for i in 0..leaves.len {
-        begin_fn(str("gen_next", i), "", leaves[i]);
+    leaf_n.clear();
+    leaf_env.clear();
+    leaf_off.clear();
+    leaf_off.push(0);
+    lstk.clear();
+    lstk.push(next_n);
+    lstk.push(-1);
+    top_leaves(0, 2);
+    let nleaves = leaf_off.len - 1;
+    for i in 0..nleaves {
+        let a0 = leaf_off[i];
+        let a1 = leaf_off[i + 1];
+        begin_fn(str("gen_next", i), "", leaf_n[a0]);
         g_assigned = 0;
         gk.clear();
         gkbase = 0;
-        ga(leaves[i], -1);
+        // the conjuncts after the first wait on the continuation stack, as in ga's ∧
+        var j = a1 - 1;
+        while j > a0 { gk.push(Cont { n: leaf_n[j], env: leaf_env[j] }); j -= 1; }
+        ga(leaf_n[a0], leaf_env[a0]);
+        gk.clear();
         end_fn();
     }
     prog.append("\nfn hook_next() {\n");
-    for i in 0..leaves.len { format(prog, "gen_next", i, "();\nif vio_kind != 0 { return; }\n"); }
+    for i in 0..nleaves { format(prog, "gen_next", i, "();\nif vio_kind != 0 { return; }\n"); }
     prog.append("}\n");
     prog.append("\nfn hook_init() { gen_init(); }\n");
     format(prog, "\nfn hook_nvars() -> i64 { return ", nv, "; }\n");
@@ -2762,10 +2974,26 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         end_fn();
         g_cur = 0;
     }
+    for i in 0..init_preds.len {
+        begin_fn(str("gen_initp", i), " -> bool", defs[init_preds[i]].body);
+        g_assigned = 0;
+        g_cur = 3;
+        let bk, bx = gx(defs[init_preds[i]].body, -1);
+        g.append("return ");
+        wbool(bk, bx);
+        g.append(";\n");
+        end_fn();
+        g_cur = 0;
+    }
     prog.append("\nfn hook_inv() -> i64 {\n");
     for i in 0..invariants.len {
         if i < 63 && ((skip_inv_mask >> i) & 1) != 0 { continue; }
         format(prog, "if !gen_inv", i, "() { return ", i, "; }\n");
+    }
+    if init_preds.len > 0 {
+        prog.append("if cur_index < 0 {\n");
+        for i in 0..init_preds.len { format(prog, "if !gen_initp", i, "() { return ", INIT_PRED + i, "; }\n"); }
+        prog.append("}\n");
     }
     prog.append("return -1;\n}\n");
 
@@ -2900,6 +3128,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     for i in 0..sometimes_defs.len { format(prog, i, " => \"", name_text(defs[sometimes_defs[i]].name), "\",\n"); }
     prog.append("_ => \"\",\n};\n}\nif kind == 1 {\nreturn match i {\n");
     for i in 0..invariants.len { format(prog, i, " => \"", name_text(defs[invariants[i]].name), "\",\n"); }
+    for i in 0..init_preds.len { format(prog, INIT_PRED + i, " => \"", name_text(defs[init_preds[i]].name), "\",\n"); }
     prog.append("_ => \"\",\n};\n}\nreturn match i {\n");
     for i in 0..props.len { format(prog, i, " => \"", name_text(defs[props[i]].name), "\",\n"); }
     prog.append("_ => \"\",\n};\n}\n");
@@ -2910,27 +3139,66 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     head.append(spec);
     head.append(". Do not edit.\n\nimport std;\nimport os;\nimport vals;\nimport engine;\nimport rt2;\n\n");
     var rank: i64 = 0;
-    for v in 0..used.len { if used[v] { format(head, "let c", v, " = ", rank, ";\n"); rank += 1; } }
-    head.append("\nfn setup_values() {\n");
+    var rank_of: i64[>..] = [];
+    for v in 0..used.len {
+        rank_of.push(rank);
+        if used[v] { rank += 1; }
+    }
+    // a name c<id> only for the ids the code names (the elements of a constant set need none): a
+    // model with 31k constant values wrote 31k of these lines
+    var named: bool[>..] = [];
+    named.resize(used.len, false);
+    fn is_word(c: u8) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+    // marks x for every whole word c<x> of t
+    fn scan_names(t: const u8[:], named: bool[>..]&) {
+        var i: i64 = 0;
+        while i < t.len {
+            if !is_word(t[i]) { i += 1; continue; }
+            var j = i + 1;
+            while j < t.len && is_word(t[j]) { j += 1; }
+            if t[i] == 'c' && j > i + 1 {
+                var x: i64 = 0;
+                var digits = true;
+                for q in i + 1..j {
+                    if t[q] < '0' || t[q] > '9' { digits = false; break; }
+                    x = x * 10 + ((t[q] as i64) - 48);
+                }
+                if digits && x < named.len { named[x] = true; }
+            }
+            i = j;
+        }
+    }
+    scan_names(prog, named);
+    if sym_ps >= 0 && sym_ps < named.len { named[sym_ps] = true; }
+    for v in 0..used.len { if used[v] && named[v] { format(head, "let c", v, " = ", rank_of[v], ";\n"); } }
+    // the values as data for rt_setup_table (rt2.goose), in string pieces of about 4 KB
+    head.append("\nfn setup_values() {\nvar d: u8[>..<] = [];\nd.append(\"");
+    var first: i64 = 0;
+    for v in 0..3 { if v < used.len && used[v] { first += 1; } }
+    var piece: i64 = 0;
+    fn put_byte(out: u8[>..<]&, c: u8, piece: i64&) {
+        if piece >= 4000 { out.append("\");\nd.append(\""); piece = 0; }
+        if c == '"' || c == '\\' { out.push('\\'); out.push(c); piece += 2; }
+        else if c == '\n' { out.append("\\n"); piece += 2; }
+        else if c == '\r' { out.append("\\r"); piece += 2; }
+        else if c == '\t' { out.append("\\t"); piece += 2; }
+        else { out.push(c); piece += 1; }
+    }
+    fn put_text(out: u8[>..<]&, t: const u8[:], piece: i64&) { for c in t { put_byte(out, c, piece); } }
     for v in 3..used.len {
         if !used[v] { continue; }
         let kd = vk(v);
-        if kd == V_INT { format(head, "assert(mk_int(", vh[v].off, ") == c", v, ");\n"); }
-        else if kd == V_STR || kd == V_MVAL {
-            head.append(if kd == V_MVAL { "assert(mk_mval(\"" } else { "assert(mk_str(\"" });
-            for j in vh[v].off..vh[v].off + vh[v].len {
-                let c = sbytes[j];
-                if c == '"' || c == '\\' { head.push('\\'); head.push(c); } else if c == '\n' { head.append("\\n"); } else { head.push(c); }
-            }
-            format(head, "\") == c", v, ");\n");
-        } else if kd == V_SET {
-            for i in 0..vlen(v) { format(head, "tmp.push(c", velem(v, i), ");\n"); }
-            format(head, "assert(mk_set(0) == c", v, ");\n");
+        if kd == V_INT {
+            put_text(head, str("I", vh[v].off, " "), piece);
+        } else if kd == V_STR || kd == V_MVAL {
+            put_text(head, str(if kd == V_MVAL { "M" } else { "S" }, vh[v].len, ":"), piece);
+            for j in vh[v].off..vh[v].off + vh[v].len { put_byte(head, sbytes[j], piece); }
         } else {
-            for i in 0..vlen(v) { format(head, "tmp.push(c", velem(v, i), ");\n"); }
-            format(head, "assert(mk_fun(0) == c", v, ");\n");
+            put_text(head, str(if kd == V_SET { "E" } else { "F" }, vlen(v), " "), piece);
+            for i in 0..vlen(v) { put_text(head, str(rank_of[velem(v, i)], " "), piece); }
         }
     }
+    format(head, "\");\nrt_setup_table(d, ", first, ");\n");
     head.append("}\n");
     head.append("\nfn hook_constraint() -> bool { return true; }\nfn hook_view() -> u64 { return 0; }\nfn hook_sym_fp(st: i64[:]) -> u64 { return sym_fp(st); }\nfn hook_alias(row: i64[:]) -> bool { return false; }\nfn checker_main() {\n");
     if !check_deadlock { head.append("check_deadlock = false;\n"); }

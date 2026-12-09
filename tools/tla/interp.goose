@@ -1084,8 +1084,8 @@ recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
     let k = nodes[n].k;
     let ln = nodes[n].line;
     if k == N_AND { for i in 0..nodes[n].n { expand_temporal(kid(n, i), env, mode, d); } return; }
-    if k == N_DEF && (mode == 1 || has_temporal_top(n)) { expand_temporal(defs[nodes[n].a].body, -1, mode, d); return; }
-    if k == N_FORALL && (mode == 1 || has_temporal_top(nodes[n].a)) { expand_bind(n, 0, env, mode, d); return; }
+    if k == N_DEF && (has_temporal_top(n) || (mode == 1 && has_temporal(n))) { expand_temporal(defs[nodes[n].a].body, -1, mode, d); return; }
+    if k == N_FORALL && (has_temporal_top(nodes[n].a) || (mode == 1 && has_temporal(n))) { expand_bind(n, 0, env, mode, d); return; }
     if mode == 0 {
         // a conjunct of the specification: Init and □[Next]_v were read by load_model
         if k == N_BOXACT || !has_temporal_top(n) { return; }
@@ -1108,6 +1108,21 @@ recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
         }
         fail(ln, "unsupported temporal formula in the specification: only WF_v(A), SF_v(A) and <>[][~A]_v");
     }
+    // a conjunct of a refinement property (Abs!Spec): [][A]_v is a step property, and a formula
+    // without temporal operators is asked of the initial states
+    if k == N_BOXACT {
+        // TLC names such a failure by its place: line, col (not tracked: 1) to line, col of module M
+        let ls = ln & 1048575;
+        defs.push(Def { name: synth_name(str("line ", ls, ", col 1 to line ", ls, ", col 1 of module ", module_of_line(ln))), p0: 0, np: 0, body: n });
+        props.push(defs.len - 1);
+        return;
+    }
+    if !has_temporal(n) {
+        if env >= 0 { fail(ln, "a state predicate under a forall in a property"); }
+        defs.push(Def { name: if k == N_DEF { defs[nodes[n].a].name } else { defs[d].name }, p0: 0, np: 0, body: n });
+        init_preds.push(defs.len - 1);
+        return;
+    }
     let l = nodes[n].a;
     let r = nodes[n].b;
     if k == N_IMPLIES && nodes[l].k == N_TEMPORAL && nodes[l].c == 1 && nodes[r].k == N_TEMPORAL && nodes[r].c == 2
@@ -1124,10 +1139,30 @@ recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
     fail(ln, str("only [][A]_v, []P => <>[]Q, P ~> Q, []<>... as []<>(P => <>Q), <>Q properties (and a forall over constant sets of them): ", name_text(defs[d].name)));
 }
 
-// The fairness conjuncts and temporal properties as instances (lfs, lps).
+// Does the formula contain a temporal operator (through definitions, to a depth that a RECURSIVE
+// operator cannot exhaust: a temporal formula is not recursive)?
+fn has_temporal(n: i64) -> bool { return has_temporal_d(n, 64); }
+recursive fn has_temporal_d(n: i64, depth: i64) -> bool {
+    if depth == 0 { return false; }
+    let k = nodes[n].k;
+    if k == N_TEMPORAL || k == N_BOXACT || k == N_LEADSTO { return true; }
+    if k == N_DEF || k == N_APPLY { return has_temporal_d(defs[nodes[n].a].body, depth - 1); }
+    for i in 0..nodes[n].n { if has_temporal_d(kid(n, i), depth) { return true; } }
+    if a_ref(n) && has_temporal_d(nodes[n].a, depth) { return true; }
+    if b_ref(k) && has_temporal_d(nodes[n].b, depth) { return true; }
+    if k == N_IF && has_temporal_d(nodes[n].c, depth) { return true; }
+    return false;
+}
+
+// The fairness conjuncts and temporal properties as instances (lfs, lps), and the step properties
+// and initial-state predicates of a refinement property (props, init_preds). Runs once.
+var temporal_loaded = false;
 fn load_temporal() {
+    if temporal_loaded { return; }
+    temporal_loaded = true;
     lps.clear();
     lfs.clear();
+    init_preds.clear();
     if spec_def >= 0 { expand_temporal(defs[spec_def].body, -1, 0, -1); }
     for d in tprops { expand_temporal(defs[d].body, -1, 1, d); }
     if lfs.len > 32 { fail(0, "more than 32 fairness instances"); }

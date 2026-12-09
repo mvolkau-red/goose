@@ -28,6 +28,9 @@ let V_STR = 2;
 let V_SET = 3;
 let V_FUN = 4;
 let V_MVAL = 5;
+// Rule INIT_PRED + i (hook_inv, hook_rule_name) is the i-th state predicate a property asks of the
+// initial states (the Init of a refinement), not an invariant.
+let INIT_PRED: i64 = 1048576;
 
 struct VH { k: i64, off: i64, len: i64, h: u64 }
 var vh: VH[>..] = [];

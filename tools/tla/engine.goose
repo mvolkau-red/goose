@@ -867,6 +867,13 @@ fn stop_workers() {
 fn report_violation() {
     if best_kind == 0 { return; }
     if best_kind == 3 { trace_and_exit(best_parent, "Deadlock reached.", best_state); }
+    if best_kind == 1 && best_rule >= INIT_PRED {   // a state predicate a property asks of the initial states
+        print("Error: Property ", hook_rule_name(1, best_rule), " is violated by the initial state:");
+        print_vars(best_state);
+        stop_workers();
+        print(generated, " states generated, ", nstates, " distinct states found.");
+        exit(12);
+    }
     let what = if best_kind == 1 { "Invariant " } else { "Action property " };
     trace_and_exit(best_parent, str(what, hook_rule_name(best_kind, best_rule), " is violated."), best_state);
 }

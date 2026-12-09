@@ -24,12 +24,25 @@ recursive fn enabled(n: i64, env: i64) -> bool {
     let save_mode = enabled_mode;
     let save_hit = enabled_hit;
     let mark = tmp.len;
+    let save_init = initmode;
     for v in 0..nv { tmp.push(nxt[v]); nxt[v] = -1; }
+    if save_init {
+        // in Init (an Init that is a predicate, such as an inductive invariant) the values assigned
+        // so far are the state ENABLED is asked about: they become the current state
+        for v in 0..nv { tmp.push(cur[v]); cur[v] = tmp[mark + v]; }
+        cur_ver += 1;
+        initmode = false;
+    }
     kbase = kst.len;
     enabled_mode = true;
     enabled_hit = false;
     act(n, env);
     let hit = enabled_hit;
+    if save_init {
+        for v in 0..nv { cur[v] = tmp[mark + nv + v]; }
+        cur_ver += 1;
+        initmode = true;
+    }
     for v in 0..nv { nxt[v] = tmp[mark + v]; }
     tmp.resize(mark);
     kbase = save_base;

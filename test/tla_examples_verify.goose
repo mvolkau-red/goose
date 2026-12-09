@@ -2,7 +2,11 @@
 // Tests: DieHard (+ CHECK_DEADLOCK FALSE + ALIAS), TwoPhase (+ SYMMETRY reduction + bug detection),
 // MissionariesAndCannibals (parameterized LET + \div + CHECK_DEADLOCK FALSE), EWD840,
 // Bags + TLC/FiniteSets/Sequences builtins (incl. floor \div, Euclidean %, ^, SortSeq, SelectSeq, Assert),
-// --simulate mode, and tla2goose Tier-2 alignment.
+// --simulate mode, tla2goose Tier-2 alignment, and (8) constructs of external specs, each run by the
+// interpreter and the compiled checker: THEOREM, constants of instanced modules, refinement
+// properties, ENABLED in a predicate Init, model value = string, state-dependent SUBSET, and the
+// size of the program an inductive Init compiles to.
+// Arguments: tlc, tla2goose, goose (defaults: build_win/*.exe); run from the repository root.
 import std;
 import os;
 import proc;
@@ -45,6 +49,37 @@ fn compiled_run(t2g: const u8[:], goose_exe: const u8[:], tla: const u8[:], cfg:
     let cr = proc::run_args(argv_run, out, err);
     if cr != 0 { why.append(str("checker code=", cr, " ", out, err)); return []; }
     return out;
+}
+
+// The interpreter and the compiled checker on one spec (module `name` in `dir`, with `cfg`): both
+// outputs must contain `want` (TLC's result line); the compiled program is also asked to stay under
+// `max_lines` generated lines when max_lines > 0.
+fn check_both(t: test::Suite&, label: const u8[:], tlc: const u8[:], t2g: const u8[:], goose_exe: const u8[:],
+              dir: const u8[:], name: const u8[:], tla: const u8[:], cfg: const u8[:], want: const u8[:],
+              max_lines: i64) {
+    var tla_p: u8[>..] = [];
+    var cfg_p: u8[>..] = [];
+    write_pair(dir, name, tla, cfg, tla_p, cfg_p);
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let ci = proc::run3(tlc, tla_p, cfg_p, out, err);
+    test::check(t, str(label, " (interpreter)"), test::contains(out, want), str("code=", ci, " out=", out, err));
+    if max_lines > 0 {
+        out.clear(); err.clear();
+        let argv: const u8[:][] = [t2g, tla_p, cfg_p];
+        let cg = proc::run_args(argv, out, err);
+        var lines: i64 = 0;
+        for c in out { if c == '\n' { lines += 1; } }
+        test::check(t, str(label, " (tla2goose writes at most ", max_lines, " lines)"), cg == 0 && lines <= max_lines,
+                    str("code=", cg, " lines=", lines, " ", err));
+    }
+    var why: u8[>..] = [];
+    var exe: u8[>..] = [];
+    fs::join(exe, dir, str(name, ".exe"));
+    let gen = str("tools/tla/_p20_t2g_", name, ".goose");
+    let outc = compiled_run(t2g, goose_exe, tla_p, cfg_p, gen, exe, why);
+    // a violation exits 12: compiled_run then leaves the checker's output in `why`
+    test::check(t, str(label, " (compiled)"), test::contains(outc, want) || test::contains(why, want), str(why, outc));
 }
 
 fn main() {
@@ -480,6 +515,128 @@ Spec == Init /\ [][Next]_x
     let out7c = compiled_run(t2g, goose_exe, tla_p, cfg_p, "tools/tla/_p20_t2g_pairs_sym.goose", exe7c, why7c);
     test::check(t, "tla2goose SYMMETRY = TLC's 7 distinct states",
                 test::contains(out7c, " 7 distinct states found"), str(why7c, out7c));
+
+    // ---------------------------------------------------------------- 8. Constructs of external specs (2026-12-09)
+    // Found by running a set of 94 external cfgs against TLC; each expected line is TLC's.
+    // 8a. THEOREM and LEMMA (with their proofs) are for the prover: skipped.
+    check_both(t, "THEOREM and LEMMA skipped", tlc, t2g, goose_exe, tmp_dir, "Thm", """
+---- MODULE Thm ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Spec == Init /\ [][Next]_x
+THEOREM Spec => [](x \in 0..2)
+LEMMA x = x
+====
+""", "SPECIFICATION Spec\n", " 3 distinct states found", 0);
+
+    // 8b. A constant of an instanced module that the cfg gives no value (Limit <- Max), and a
+    // refinement property Abs!CSpec: its Init is asked of the initial states, its [][CNext]_n of
+    // every step, both worded as TLC words them.
+    let _ = write_file(str(tmp_dir, "/Counter.tla"), """
+---- MODULE Counter ----
+EXTENDS Naturals
+CONSTANT Limit
+VARIABLE n
+CInit == n = 0
+CNext == n < Limit /\ n' = n + 1
+CSpec == CInit /\ [][CNext]_n
+====
+""");
+    let wrap = """
+EXTENDS Naturals
+CONSTANTS Max, Start, Stride
+VARIABLES k, done
+Abs == INSTANCE Counter WITH Limit <- Max, n <- k
+Init == k = Start /\ done = FALSE
+Step == k < Max /\ k' = k + Stride /\ UNCHANGED done
+Finish == k >= Max /\ ~done /\ done' = TRUE /\ UNCHANGED k
+Next == Step \/ Finish
+Spec == Init /\ [][Next]_<<k, done>>
+Refines == Abs!CSpec
+====
+""";
+    let wrap_cfg = "SPECIFICATION Spec\nPROPERTY Refines\nCHECK_DEADLOCK FALSE\nCONSTANTS Max = 3\n    ";
+    check_both(t, "refinement of an instance with a constant: holds", tlc, t2g, goose_exe, tmp_dir, "Wrap",
+               str("---- MODULE Wrap ----", wrap), str(wrap_cfg, "Start = 0\n    Stride = 1\n"), " 5 distinct states found", 0);
+    check_both(t, "refinement: its Init fails", tlc, t2g, goose_exe, tmp_dir, "WrapInit",
+               str("---- MODULE WrapInit ----", wrap), str(wrap_cfg, "Start = 1\n    Stride = 1\n"),
+               "Property CInit is violated by the initial state", 0);
+    check_both(t, "refinement: a step breaks it", tlc, t2g, goose_exe, tmp_dir, "WrapStep",
+               str("---- MODULE WrapStep ----", wrap), str(wrap_cfg, "Start = 0\n    Stride = 2\n"),
+               "of module Counter is violated", 0);
+
+    // 8b2. A constant module that is only instanced, its constant given by the WITH.
+    let _ = write_file(str(tmp_dir, "/Lim.tla"), """
+---- MODULE Lim ----
+EXTENDS Naturals
+CONSTANT L
+Cap == L * 2
+====
+""");
+    check_both(t, "constant module instanced WITH its constant", tlc, t2g, goose_exe, tmp_dir, "UseLim", """
+---- MODULE UseLim ----
+EXTENDS Naturals
+VARIABLE x
+I == INSTANCE Lim WITH L <- 2
+Init == x = 0
+Next == x < I!Cap /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+====
+""", "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n", " 5 distinct states found", 0);
+
+    // 8c. ENABLED in an Init that is a predicate (an induction check: every state of Inv).
+    check_both(t, "ENABLED in a predicate Init", tlc, t2g, goose_exe, tmp_dir, "IndEn", """
+---- MODULE IndEn ----
+EXTENDS Naturals
+VARIABLE x
+Next == x < 3 /\ x' = x + 1
+Inv == x \in 0..3 /\ (x = 3 => ~ENABLED Next)
+IndInit == x \in 0..5 /\ Inv
+Spec == IndInit /\ [][Next]_x
+====
+""", "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", " 4 distinct states found", 0);
+
+    // 8d. A model value compared with a string (TLC allows it; the compiled code refused it).
+    check_both(t, "model value = string", tlc, t2g, goose_exe, tmp_dir, "MvCmp", """
+---- MODULE MvCmp ----
+CONSTANT S
+NoS == "none"
+VARIABLE cur
+Init == cur = NoS
+Next == \/ cur = NoS /\ \E s \in S : cur' = s
+        \/ cur \in S /\ cur' = NoS
+TypeOK == cur \in S \cup {NoS}
+Spec == Init /\ [][Next]_cur
+====
+""", "CONSTANT S = {s1, s2}\nSPECIFICATION Spec\nINVARIANT TypeOK\n", " 3 distinct states found", 0);
+
+    // 8e. SUBSET of a set that depends on the state.
+    check_both(t, "SUBSET of a state-dependent set", tlc, t2g, goose_exe, tmp_dir, "SubsetDyn", """
+---- MODULE SubsetDyn ----
+EXTENDS Naturals
+VARIABLES have, shown
+Init == have \in SUBSET {1, 2} /\ shown \in SUBSET have
+Next == \E x \in have : x \notin shown /\ shown' = shown \cup {x} /\ UNCHANGED have
+Spec == Init /\ [][Next]_<<have, shown>>
+====
+""", "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n", " 9 distinct states found", 0);
+
+    // 8f. An inductive Init over a function set, with ENABLED in its Inv: the generated program wrote
+    // every constant value as statements and copied Inv (and Next, for ENABLED) into Init, 3,200 lines
+    // here and 293k (a 6-minute gcc build) on a real model; now a value table and shared functions.
+    check_both(t, "inductive Init stays small", tlc, t2g, goose_exe, tmp_dir, "IndBig", """
+---- MODULE IndBig ----
+EXTENDS Naturals
+VARIABLE f
+D == 1..4
+Next == \E i \in D : f[i] < 4 /\ f' = [f EXCEPT ![i] = f[i] + 1]
+Inv == f \in [D -> 1..4] /\ ((\A i \in D : f[i] = 4) => ~ENABLED Next)
+IndInit == f \in [D -> 1..4] /\ Inv
+Spec == IndInit /\ [][Next]_f
+====
+""", "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", " 256 distinct states found", 1000);
 
     let _ = fs::remove_tree(tmp_dir);
     let rc = test::finish(t, "tla_examples_verify");

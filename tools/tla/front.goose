@@ -515,6 +515,25 @@ recursive fn mod_is_const(m: i64) -> bool {
     return true;
 }
 
+// The definition of a constant the cfg gives a value, of m or of the modules it extends (-1 if none):
+// the root's own, not the same name in a module that is instanced.
+recursive fn find_cparam(m: i64, nm: i64) -> i64 {
+    for i in mods[m].d0..mods[m].d0 + mods[m].nd { if rawdefs[i].name == nm && rawdefs[i].body < 0 { return i; } }
+    for i in 0..mods[m].nx {
+        let e = mod_named(modext[mods[m].x0 + i]);
+        if e >= 0 {
+            let r = find_cparam(e, nm);
+            if r >= 0 { return r; }
+        }
+    }
+    return -1;
+}
+
+// A constant of m (or of a module it extends) the cfg gives no value: when m is instanced it is
+// substituted by the WITH of the instance, or by the same name in the instancing module, as a
+// variable is.
+recursive fn mod_has_cparam(m: i64, nm: i64) -> bool { return find_cparam(m, nm) >= 0; }
+
 recursive fn mod_has_var(m: i64, nm: i64) -> bool {
     for i in 0..mods[m].nvar { if modvars[mods[m].v0 + i] == nm { return true; } }
     for i in 0..mods[m].nx {
@@ -557,6 +576,7 @@ recursive fn add_defs(m: i64) {
     }
     for i in mods[m].d0..mods[m].d0 + mods[m].nd {
         let r = rawdefs[i];
+        if r.body < 0 { continue; }   // a constant without a value: a parameter of an instance (resolve_var)
         if nodes[r.body].k == N_INSTDECL {
             imap.push(MapE { name: r.name, def: -1, inst: -1, decl: r.body, own: true });
         } else {
@@ -1157,7 +1177,14 @@ fn parse_module() {
             pos += 1;
             continue;
         }
-        if t.k == T_ID && (s == "INSTANCE" || s == "THEOREM") {
+        if t.k == T_ID && (s == "THEOREM" || s == "LEMMA" || s == "PROPOSITION" || s == "COROLLARY") {
+            // a theorem and its proof are for the prover, not the checker: skipped up to the next
+            // token in column 0 (the next unit of the module), as TLC does not check them either
+            pos += 1;
+            while toks[pos].k != T_END && toks[pos].k != T_EOF && toks[pos].col > 0 { pos += 1; }
+            continue;
+        }
+        if t.k == T_ID && s == "INSTANCE" {
             fail(t.line, str("unsupported: ", s));
         }
         if t.k != T_ID { fail(t.line, str("unexpected '", s, "' at top level")); }
@@ -1244,7 +1271,8 @@ recursive fn resolve_var(n: i64, nm: i64) -> bool {
         for v, i in var_names { if v == nm { nodes[n].k = N_VAR; nodes[n].a = i; return true; } }
         return false;
     }
-    if !mod_has_var(ins.mod, nm) { return false; }
+    if !mod_has_var(ins.mod, nm) && !mod_has_cparam(ins.mod, nm) { return false; }
+    if ins.parent < 0 { return false; }   // the shared instance of an extended constant module: nothing to substitute
     for i in ins.s0..ins.s0 + ins.ns {
         if isubs[i].name == nm { nodes[n].k = N_SUBST; nodes[n].a = isubs[i].node; return true; }
     }
@@ -1384,6 +1412,7 @@ recursive fn resolve(n: i64) {
         if resolve_var(n, nm) { return; }
         let d = def_in(cinst, nm);
         if d >= 0 && defs[d].np == 0 { nodes[n].k = N_DEF; nodes[n].a = d; return; }
+        if mod_has_cparam(insts[cinst].mod, nm) { fail(nodes[n].line, str("the cfg gives no value to the constant ", name_text(nm))); }
         return;   // unknown: an error only if evaluated (WF_vars and the like)
     }
     if k == N_APPLY || k == N_INSTREF {
@@ -1511,10 +1540,25 @@ recursive fn resolve(n: i64) {
     if k == N_IF { resolve(nodes[n].c); }
 }
 
-// Instances bottom up: constant modules once (shared), then the root.
+// The shared instance of a constant module, after those of the constant modules it extends.
+recursive fn build_const(m: i64) {
+    if mods[m].inst >= 0 { return; }
+    for i in 0..mods[m].nx {
+        let e = mod_named(modext[mods[m].x0 + i]);
+        if e >= 0 && mod_is_const(e) { build_const(e); }
+    }
+    mods[m].inst = build_instance(m, -1, 0, 0);
+}
+
+// Instances bottom up: the constant modules that a module EXTENDS once (shared), then the root. A
+// constant module that is only instanced gets an instance per INSTANCE (build_instance), with the
+// substitutions for its constants.
 fn build_all(root_mod: i64) {
     for m in 0..mods.len {
-        if m != root_mod && mod_is_const(m) { mods[m].inst = build_instance(m, -1, 0, 0); }
+        for i in 0..mods[m].nx {
+            let e = mod_named(modext[mods[m].x0 + i]);
+            if e >= 0 && e != root_mod && mod_is_const(e) { build_const(e); }
+        }
     }
     collect_vars(root_mod);
     root_inst = insts.len;   // the index build_instance is about to use
@@ -1674,6 +1718,7 @@ var symmetry_def: i64 = -1;            // SYMMETRY definition id, or -1
 var alias_def: i64 = -1;               // ALIAS definition id, or -1
 var props: i64[>..] = [];        // definition ids whose body is [][A]_v
 var tprops: i64[>..] = [];       // definition ids of the temporal properties (load_temporal expands them)
+var init_preds: i64[>..] = [];   // state predicates a property asks of the initial states (the Init of a refinement)
 var spec_def: i64 = -1;          // the definition of the specification
 var init_n: i64 = -1;            // the Init and Next nodes
 var next_n: i64 = -1;
@@ -1748,6 +1793,26 @@ recursive fn has_temporal_top(n: i64) -> bool {
     if k == N_FORALL { return has_temporal_top(nodes[n].a); }
     if k == N_AND { for i in 0..nodes[n].n { if has_temporal_top(kid(n, i)) { return true; } } }
     return false;
+}
+
+// A name that is not in the source: the text is appended to it and interned.
+fn synth_name(text: const u8[:]) -> i64 {
+    let a = src.len;
+    src.append(text);
+    return name_id(a, src.len);
+}
+
+// The module a node of the source belongs to (the file stem), for TLC's wording of a refinement failure.
+fn module_of_line(line: i64) -> const u8[:] {
+    let f = line >> 20;
+    if f >= file_ends.len { return "?"; }
+    let from = if f == 0 { 0 } else { file_ends[f - 1] };
+    let p = file_names[from..file_ends[f]];
+    var a: i64 = p.len;
+    while a > 0 && p[a - 1] != '/' && p[a - 1] != '\\' { a -= 1; }
+    var b: i64 = p.len;
+    if b - a > 4 && p[b - 4] == '.' { b -= 4; }
+    return p[a..b];
 }
 
 fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
@@ -1833,22 +1898,18 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
                 var tr: i64 = -1;
                 for r in 0..rawdefs.len { if rawdefs[r].name == on && rawdefs[r].body >= 0 && tr < 0 { tr = r; } }
                 if tr < 0 { fail(ts.line, str("cfg: no operator ", name_text(on))); }
-                for r in 0..rawdefs.len {
-                    if rawdefs[r].name == cn && rawdefs[r].body < 0 {
-                        rawdefs[r].p0 = rawdefs[tr].p0;
-                        rawdefs[r].np = rawdefs[tr].np;
-                        rawdefs[r].body = rawdefs[tr].body;
-                    }
+                let cr = find_cparam(mods.len - 1, cn);
+                if cr >= 0 {
+                    rawdefs[cr].p0 = rawdefs[tr].p0;
+                    rawdefs[cr].np = rawdefs[tr].np;
+                    rawdefs[cr].body = rawdefs[tr].body;
                 }
                 ci += 3;
                 continue;
             } else { fail(ts.line, str("cfg: expected = or <- after ", w)); }
-            var found = false;
-            for r in 0..rawdefs.len { if rawdefs[r].name == cn && rawdefs[r].body < 0 && !found { rawdefs[r].body = body; found = true; } }
-            if !found { fail(ts.line, str("cfg: ", w, " is not a constant of the specification")); }
-        }
-        for r in 0..rawdefs.len {
-            if rawdefs[r].body < 0 { fail(0, str("the cfg gives no value to the constant ", name_text(rawdefs[r].name))); }
+            let cr = find_cparam(mods.len - 1, cn);
+            if cr < 0 { fail(ts.line, str("cfg: ", w, " is not a constant of the specification")); }
+            rawdefs[cr].body = body;
         }
     }
     t_parsed = clock();

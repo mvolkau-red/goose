@@ -15,22 +15,77 @@ Status: design & roadmap research (2026-12-07). Extends
 
 ## 1. TLA+ Engine Completeness: Supported vs. Missing
 
-The Goose-hosted TLA+ toolchain (interpreter `tlc` + partial-evaluating `tla2goose` Tier 1/2
-compiler, runnable standalone or via `#insert #run`) matches TLC's exact generated/distinct state
-counts across **88/88** real-world `.cfg` specs (including 22 `SYMMETRY` configs and 16+ temporal
-liveness configs) and **593/594** seeded mutants (the lone difference is a same-depth multi-violation
-tie). Correction (2026-12-09): a `SYMMETRY` over a union of `Permutations` sets reduced by the listed
-permutations only, fewer orbits merged than TLC (8 states where TLC finds 7); fixed, see
-`docs/fork_changes.md`, Fixes and tools. On a 12.1M-transition / 1.91M-state / 22-variable / 6-instanced-module refinement model:
-- **TLC:** 23m16s (1w) / 7m29s (12w), 3.5 GB heap
-- **Goose interpreter:** ~4.5–6 min (1w) / 83s (12w), 234–361 MB RSS
-- **Goose compiled Tier 2:** **5.60s (1w) / 2.68s (8w)**, 183–435 MB RSS (**~110–250x** faster than 1w TLC)
+The Goose-hosted TLA+ toolchain is the interpreter `tlc` and the partial-evaluating compiler
+`tla2goose` (tier 1/2), runnable standalone or via `#insert #run`.
+
+Correction (2026-12-09): the parity figures this section used to give (88/88 real-world cfgs, 593/594
+seeded mutants) were measured with a copy of the checker kept in the external repository whose specs
+they are, not with `tools/tla` here. The two had diverged. Running `tools/tla` itself on that corpus
+gave the table below and the fixes listed in `docs/fork_changes.md` (Fixes and tools, both TLA+
+entries).
+
+**The corpus.** 94 cfgs of production-style service models: refinement mappings over instanced
+modules, induction checks (a predicate `Init`), `SYMMETRY`, liveness under fairness, up to 1.9M
+distinct states, 12.1M transitions and 22 variables. TLC 2026.11 is the oracle. A case counts when
+the generated and distinct counts and the verdict are TLC's.
+
+| | interpreter | compiled |
+| --- | --- | --- |
+| at `aa8fc375` | 82 of 94 (9 refused, 1 over 5 min) | 70 of 94 (refused, or failed at run time) |
+| now | **93 of 94** | **93 of 94** |
+
+The 94th is a PlusCal file that needs translating first, which TLC refuses as well.
+
+**Interpreter or compiled.** Times on one 6-core/12-thread laptop. Each goose run was the only job;
+the TLC runs were 4 at a time, one worker each.
+
+| model (distinct / generated states) | TLC, 1 worker | interpreter 1 / 8 workers | compiled: build, then 1 / 8 workers |
+| --- | ---: | ---: | ---: |
+| refinement, 6 instanced modules (1.91M / 12.1M) | 27 min 7 s | 214 s / 73 s | 6.3 s, then 6.2 s / 2.0 s |
+| induction check, 1.38M initial states | 5 min 56 s | 83 s / 75 s | 2.6 s, then 6.2 s / 5.7 s |
+| (1.08M / 9.0M) | 4 min 26 s | 21.7 s / 6.8 s | 1.7 s, then 5.4 s / 1.6 s |
+| `SYMMETRY` (834k / 4.0M) | 5 min 41 s | 15.2 s / 4.9 s | 2.9 s, then 5.2 s / 1.6 s |
+| (1.86M / 4.9M) | 52 s | 3.7 s / 1.1 s | 1.7 s, then 1.3 s / 0.5 s |
+| the whole corpus, 93 cfgs, 1 worker, one after another | 74 min | 390 s | 292 s of builds + 38 s |
+
+- 77 of the 93 cfgs finish interpreted in under a second (65 under 0.1 s), and a build costs
+  1.5-3 s (median 1.6 s, the largest 15 s for a 28k-line program). Below about a million
+  transitions the interpreter wins. Above it the compiled checker wins by 3-35x, and an induction
+  check is always faster compiled: the interpreter spends 70 of its 83 s enumerating the predicate
+  `Init`, which does not run in parallel.
+- `goose build --fast` (TinyCC) builds in 0.15-1 s, but its checkers run 6-9x slower than gcc's, and
+  slower than the interpreter (39 s against 15 s on the `SYMMETRY` model). Build with gcc (the
+  default); `-O0` saves little.
+- Workers give 3-4x in both modes (8 workers on 6 cores).
+- **Best default: interpret first, compile past a budget.** Interpret; when the run passes a budget
+  of 1-5 s, generate, build (cached by the hash of the generated program) and run the compiled
+  checker. On the corpus that totals 105-122 s against 390 s interpreted only, 330 s compiled
+  only and 78 s for the best choice per cfg made in advance. Unchanged specs with a warm cache cost
+  only the compiled runs (38 s). Not built yet: Phase 25 item 4 in
+  [followup_plan_phases22_plus.md](followup_plan_phases22_plus.md).
+
+Earlier figures on the 1.91M-state model, from the external copy: TLC 23m16s (1 worker) / 7m29s
+(12 workers), 3.5 GB heap; interpreter 4.5-6 min (1 worker) / 83 s (12 workers); compiled tier 2
+5.60 s (1 worker) / 2.68 s (8 workers).
 
 **New unlock from Build Performance Phase B2:** lifting TinyCC's TLS restriction (`gs_tls_state()`)
 removes the previous blocker where `goose run` refused multi-threaded TLA+ checkers, and
-`goose build --fast` cuts compiled per-spec rebuilds from 3–18 s to ~1 s.
+`goose build --fast` cuts compiled per-spec rebuilds from 3–18 s to ~1 s (but see above: the
+checker it builds runs 6-9x slower).
 
 ### Remaining gaps for full external `.tla` + `.cfg` parity
+
+Status 2026-12-09, from the corpus above:
+- PlusCal: a `--algorithm` file has to be translated first (by `pcal.trans`); 1 cfg of 94.
+- The interpreter enumerates a predicate `Init` (an induction check) 13x slower than the compiled
+  checker, on one thread; with workers, memory grows with the initial states (2.6 GB at 8 workers for
+  1.38M of them, compiled; 2.0 GB interpreted).
+- Interpret-then-compile (`auto`) is not built (Phase 25 item 4).
+- Compiled: `[S -> T]` and record sets that depend on the state; `SYMMETRY` runs at tier 1 only.
+
+The table is the 2026-12-07 inventory. Much of its "Still Missing" column was done in Phase 20 (`\div`,
+`^`, `LOCAL`, `Bags`, the `TLC` operators, `CONSTRAINT`/`ACTION_CONSTRAINT`/`VIEW`/`ALIAS`/
+`POSTCONDITION`, the persistent sharded BFS): see `docs/fork_changes.md`.
 
 | Area | Already Supported | Still Missing | Priority |
 |---|---|---|---|

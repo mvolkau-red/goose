@@ -99,6 +99,7 @@ recursive fn hook_ebits() -> u64 {
 fn hook_var_value(v: i64, st: i64[:]) -> i64 { st[v] }
 fn hook_rule_name(kind: i64, i: i64) -> const u8[:] {
     if kind == 3 { return name_text(defs[sometimes_defs[i]].name); }
+    if kind == 1 && i >= INIT_PRED { return name_text(defs[init_preds[i - INIT_PRED]].name); }
     return name_text(defs[i].name);
 }
 
@@ -124,6 +125,9 @@ recursive fn hook_postcondition() -> bool {
 
 recursive fn hook_inv() -> i64 {
     for d in invariants { if !eval_bool(defs[d].body, -1) { return d; } }
+    if cur_index < 0 {   // the initial states only
+        for i in 0..init_preds.len { if !eval_bool(defs[init_preds[i]].body, -1) { return INIT_PRED + i; } }
+    }
     return -1;
 }
 
