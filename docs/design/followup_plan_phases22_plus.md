@@ -58,7 +58,7 @@ zero-copy `goose_hio_recv` + pre-allocated `WSAPOLLFD`, 32-byte `ConnSlot` + laz
 ```mermaid
 flowchart LR
     P22["Phase 22: shared foundations<br/>returning os/fs/proc APIs, proc::spawn, eprint,<br/>comma imports, goose dev Tier 1, LSP cache"]
-    P23["Phase 23: comptime + language surface<br/>batched #run, const for Ty/@note, const if, TARGET_*<br/>interpolation, tag\"...\", sh, top-level statements<br/>#platform: script, test, build (+ zig cc)"]
+    P23["Phase 23: comptime + language surface<br/>batched #35;run, const for Ty/@note, const if, TARGET_*<br/>interpolation, tag#quot;...#quot;, sh#quot;...#quot;, top-level statements,<br/>? forms and error mapping, #35;platform: script, test, build (+ zig cc)"]
     P24["Phase 24: web platform<br/>Fourneau loop as platform, routes by @note,<br/>goose dev host + hot swap, io_uring, TLS, H2"]
     P25["Phase 25: TLA+<br/>auto driver as a script program, tier 2,<br/>PlusCal, wasm"]
     P26["Phase 26: verification & tooling<br/>Spacer, SARIF, sealed witnesses,<br/>entry_sim, gs_lut32"]
