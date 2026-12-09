@@ -70,7 +70,7 @@ flowchart LR
 
 | Phase | Theme | Exit gate (measured) | Dogfood gate |
 | --- | --- | --- | --- |
-| **22** | Upstream harvest, returning APIs, quick DX wins | `distinct`, `chunk`, `read-file-direct`, `ring_buffer`, `time`, `os::stat`/`linear File`/`signal`, streaming `Sha256`, `str_pool`, SwissTable `ordered_dictionary`, one `eq_ci`/`base64url`/`hex` land with 0 regressions; LSP edit-check < 30 ms on `bench/fourneau` (from ~150–400 ms); `goose dev` restarts a server in < 150 ms | `tools/tla`, `stdlib/build.goose` and tests use the returning forms; `bench/fourneau/run_compare.py` ported (needs only `spawn`) |
+| **22** | Upstream harvest, returning APIs, quick DX wins | `distinct`, `chunk`, `read-file-direct`, `ring_buffer`, `time`, `os::stat`/`linear File`/`signal`, streaming `Sha256`, `str_pool`, SwissTable `ordered_dictionary`, one `eq_ci`/`base64url`/`hex` land with 0 regressions; LSP edit-check < 30 ms on `bench/fourneau` (baseline to measure; estimated 150–400 ms); `goose dev` restarts a server in < 150 ms | `tools/tla`, `stdlib/build.goose` and tests use the returning forms; `bench/fourneau/run_compare.py` ported (needs only `spawn`) |
 | **23** | Comptime 80/20, language surface, `#platform` (`script`, `test`, `build`), `zig cc` | static `x86_64-linux-musl` + `aarch64-linux-musl` + Windows builds from one `build.goose`; 5–10x faster multi-`#run` builds; `const assert sizeof<ConnSlot> <= 64` enforced; cold script ≤ 60 ms, warm ≤ 5 ms; `print("a ${x}")` = same C as `print("a ", x)`; an unused interpolated literal with pure holes emits no C, and a type error in its hole is still reported | 5 Python scripts ported, each ≤ 1.2x the Python's lines; packages' C built by the `build` platform |
 | **24** | `web` platform, Fourneau, dev loop, Linux engine | `io_uring` provided-buffer ring + TLS 1.3→kTLS + H2 `DATA`/SSE + `gzip` + `Containerfile`; Linux `wrk`/`oha`/`h2load` numbers beating `roux`/`fourneau-zig` with < 30 MiB RSS; `server.goose` ≤ 150 lines at ≥ today's req/s; reload without dropping SSE clients | Fourneau and `samples/conduit` on the `web` platform |
 | **25** | TLA+ tier-2 parity, 128+ variables, `wasm32-wasi`, PlusCal, `auto` | compiled tier-2 `TwoPhase` (4 RMs + `SYMMETRY`) > 5x faster than the interpreter; an 80-variable spec passes; `tlc.wasm` runs under `wasmtime`/browser; PlusCal corpus specs pass; external corpus 94/94 | auto driver written as a `script` program |
@@ -82,12 +82,16 @@ flowchart LR
 
 ### Phase 22 — Upstream harvest, returning APIs, quick DX wins
 
-1. **Upstream & community harvest**:
+1. **Upstream & community harvest** (checked 2026-12-09: every PR below is still **open** upstream, and
+   `rfc-par-for` is 14 unmerged commits, last 2026-12-08; take each when upstream merges it, or carry it
+   as a fork patch with a note to drop on merge):
+   - sync upstream `master` first: `077df1a1` (`#481`, LSP document highlight, type definition, prepare
+     rename, code actions, range/on-type formatting) is not on `fork` yet and touches the LSP work of item 5;
    - upstream `rfc-par-for`: `distinct` (call-site-verified `__restrict`), `chunk`/`chunk_at`, by-value
      `par for` captures, force-inline `simd for`, `pure extern fn`, tree-shaped float/`min`/`max` reductions;
    - soundness & perf fixes: `Christian-SC26` (`#492`, `#493`, `#495`, `#497`), `DanielHesslow` (`#426`
-     big struct copy aliasing), `aguspiza` (`#444` rebuild package C on `.h` changes), `peterkmg` (`#510`,
-     `#512` LTO symbols & Windows long paths), `Adiuk24` (`read-file-direct` zero-copy `read_file` +
+     big struct copy aliasing), `aguspiza` (`#444` rebuild package C on `.h` changes), `peterkmg` (`#510` no LTO
+     on generated `goose_symbols` tables, `#512` tinycc `-ar` temporary file name), `Adiuk24` (`read-file-direct` zero-copy `read_file` +
      `#501` `native-find-bytes`), `haydenflinner` (`#347` `find_all` + ARM64 NEON).
 2. **Returning and iterating forms of `os`/`fs`/`proc`** (replaces the script SDK; NRVO, so no copy):
    `read_file(p) -> u8[>..], bool`, `fs::join(a, b) -> u8[>..]`, `os::temp_dir() -> u8[>..]`,
@@ -98,7 +102,8 @@ flowchart LR
 3. **Stdlib production gaps**:
    - `stdlib/ring_buffer.goose` (from `bsandham/goose:feat/circular-buffer`): power-of-2 ring + two-slice
      `readable_slices` for `http_io`, SSE and BFS queues;
-   - `stdlib/time.goose` (PR `#416` + Howard Hinnant's branchless calendar): `format_iso8601`,
+   - `stdlib/time.goose` (on PR `#416`, "UTC timestamp formatting in `os`", + Howard Hinnant's branchless
+     calendar): `format_iso8601`,
      `parse_iso8601`, `format_http_date`, `Duration`;
    - `stdlib/os.goose` + `src/runtime/runtime_os.h`: `stat(path) -> FileInfo, bool`, `on_signal`
      (`SIGINT`/`SIGTERM` graceful shutdown), `is_tty`, `pid`, `linear File` (`open`/`read`/`write`/
@@ -113,10 +118,12 @@ flowchart LR
 4. **Ponytails consolidation**:
    - `stdlib/ordered_dictionary.goose` on SwissTable `soa struct { tag: u8, idx: u32 }` at 87.5% load
      (as `dictionary` and `string_dictionary`);
-   - `stdlib/str_pool.goose` (replaces 5 duplicate string arenas in `tla`/`build`/`sim`/`http`) and
-     `stdlib/set.goose`;
-   - one `ascii::eq_ci` (3 copies today), one `std::parse_int` (4 copies), `base64url` as a parameter of
-     `stdlib/base64.goose`'s AVX2/AVX-512 code, `hex::encode`/`decode` on `gs_lut16`;
+   - `stdlib/str_pool.goose` and `stdlib/set.goose` (count the arenas it replaces first: `tools/tla`'s
+     `sbytes` is one; the earlier "5 in `tla`/`build`/`sim`/`http`" was not verified);
+   - one `ascii::eq_ci` (2 copies today: `http`, `sql`); `std::parse_int` used instead of the
+     hand-rolled decimal loops (`x * 10 + d` in 12 files, `tools/tla/rt2.goose` included);
+     `crypto::base64url_*` (scalar) as a mode of `stdlib/base64.goose`'s AVX2/AVX-512 code;
+     `hex::encode`/`decode` on `gs_lut16` (`swar::hex_encode_lut16` exists);
    - `checks::must_use()` on in `bench/fourneau/` and `tools/tla/`;
    - delete the redundant `#import html;` in both `views.goose` (verified unnecessary).
 5. **Quick DX wins** (no design needed):
@@ -124,7 +131,8 @@ flowchart LR
    - **`goose dev` Tier 1**: spawn and kill the child instead of waiting on it, watch the program's
      files and `#import_file`/`#import_dir` inputs recursively, rebuild with the shard cache (~80 LOC,
      `src/main.cpp`);
-   - **LSP stdlib AST cache** across edits (~200 LOC, `src/lsp.h`);
+   - **LSP stdlib AST cache** across edits (~200 LOC, `src/lsp.h`); measure the edit-check baseline
+     first (the DX report's 150–400 ms is an estimate);
    - **LSP effect modifier**: a semantic-token modifier on calls that reach `extern`/global writes/
      threads, from `src/purity.h` (~40 LOC; the `!` look without syntax);
    - **`#insert #run` globals initialize at the directive's position**, not after the file's globals
@@ -148,8 +156,8 @@ flowchart LR
    - **interpolation in ordinary string literals**: `"x = ${x}"` is a lazy `Interp<A>` value (the
      tagged-literal `__gs_interp_N` struct), typechecked at compile time and rendered only by its
      consumer: straight into `print`/`eprint`/`format`/`str`, into a temporary where a `u8[:]` is
-     expected, in place where a `u8[>..]` is; holes are evaluated at the literal (~160 LOC, reusing
-     `SplitTaggedString`);
+     expected, in place where a `u8[>..]` is; holes are evaluated at the literal, and a hole that is a
+     temporary (`${str(x)}`) moves into the lazy value (~160 LOC, reusing `SplitTaggedString`);
    - **single-line tagged literals** `tag"..."` (~20 LOC lexer) and **`sh"..."`** in `proc`
      (argv per word, a hole is one word, no shell; `@must_use` `Cmd` with `.run()`/`.out()`/`.ok()`/
      `.spawn()`);
@@ -167,10 +175,14 @@ flowchart LR
      `state = Idle`, `err == Missing`, `set_mode(Fast)`), as `match` arms already resolve them; a
      name that also resolves in scope is an error asking for the qualified form (~100 LOC typecheck,
      no syntax; instead of `using LoadErr` / `LoadErr.*`);
-   - tree-sitter + TextMate for all three.
+   - tree-sitter + TextMate for the new syntax (interpolation holes, single-line tags, `? Variant`,
+     `? { e => }`, `?? return`).
 3. **`#platform name(params);`** (~180 LOC): `prelude`/`entry`/`check`/`entry_test`/`entry_sim` hooks
    desugared to `#insert #run` at the directive, `#insert #run` at the end of the root file and
-   `#check #run`; params as a struct literal of `name::Params`.
+   `#check #run`; params as a struct literal of `name::Params`. **Needed for `web`**: today
+   `comptime.decls()` lists only the including file's declarations (spec 11.4: imported files come
+   after it), so the end-of-root `entry` run must also list the imported modules' declarations and
+   `@note`s (~40 LOC), or handlers in other files are invisible.
    - **`script`** (~40 lines): imports, `args`, `__top` + exit code, `checks::must_use`.
    - **`test`**: `entry` collects `test_*` functions and `expect` blocks; aligned with upstream PR
      `#455` (`goose test`) so the two converge, not fork.
@@ -199,7 +211,8 @@ flowchart LR
    replacing the column-by-column reads and the 11-field `WriteOp` literals.
 3. **The dev loop on the platform host**: the platform holds the listening socket across `goose dev`
    restarts (Tier 1 handoff, no refused connections); then **Tier 2** hot swap (`--shared --fast` app
-   part, the platform as the stable host owning sockets, SSE hub and SQLite); **Tier 3** migrates
+   part, after checking that `--shared` (which implies `--standalone`) builds with `--fast` at all;
+   the platform as the stable host owning sockets, SSE hub and SQLite); **Tier 3** migrates
    `AppState` when its `decl_layouts` hash is unchanged, else restarts.
 4. **Linux engine** (in the `web` platform's runtime, `packages/http_io/src/http_io.c`):
    - true `io_uring` SQE/CQE loop: multishot `IORING_OP_ACCEPT`, provided buffer rings
@@ -226,8 +239,8 @@ flowchart LR
 
 ### Phase 26 — Spacer k-Induction, SARIF `--verdict` + LSP Inlays, 0-Byte `sealed` Witnesses & AVX2 `gs_lut32`
 1. **Z3 Spacer CHC / k-Induction (`src/z3prove.h`, `tools/tla/tla2goose.goose`)**: prove k-inductive loop invariants and non-1-inductive TLA+ transition invariants automatically (informed by `achavasse/goose`).
-2. **Machine-Readable `--verdict --format=json|sarif` & LSP Live Verdict Hints (`src/main.cpp`, `src/lsp_handlers.h`)**: SARIF 2.1.0 CI output + cached Z3 contract/law inlay badges (`✓ proved`, `✓ monoid`, `⚠ kept`) in `goose lsp` (<5 ms via Z3 VC disk cache).
-3. **Zero-Byte `sealed` Proof Witnesses (`src/codegen_types.h`)**: allow `struct ValidUtf8Witness { sealed _p: empty }` to erase to **0 bytes / 0 instructions** in emitted C.
+2. **Machine-Readable `--verdict --format=json|sarif` & LSP Live Verdict Hints (`src/main.cpp`, `src/lsp_features.h`)**: SARIF 2.1.0 CI output + cached Z3 contract/law inlay badges (`✓ proved`, `✓ monoid`, `⚠ kept`) in `goose lsp` (<5 ms via Z3 VC disk cache).
+3. **Zero-Byte `sealed` Proof Witnesses (`src/codegen_types.h`)**: a struct with no fields but `sealed` construction (Goose has no `empty` type to spell `sealed _p: empty`) erases to **0 bytes / 0 instructions** in emitted C.
 4. **`--contracts-prop` Counterexample Shrinking + Compiler E-Graph Pass**: delta-shrink failing property inputs in `src/propgen.h` (aligned with PR `#455` `goose test`), and wire Z3-verified `stdlib/egraph.goose` into `@optimize_egraph` pure bitvector kernels & `tla2goose` guards.
 5. **Hardware Mechanical Sympathy v2**: port `simdutf` UTF-8 validation & `vpshufb` Base64URL onto `gs_lut16`, add runtime-dispatched AVX2 32-byte `gs_lut32`/`byte_mask64` (**>4 GB/s CSV**, **>8 GB/s JSON**, **>4 GB/s HTML escape**), and add Stage-1 `checks::max_coro_frame(64)` L1-cache-line coroutine frame budget lint.
 6. **`entry_sim` for the `web` platform**: the same handlers under `goose sim` with `cap.goose`'s virtual clock, seeded RNG and fault-injecting fs/net, replaying a failing seed byte for byte (the Roc-platform boundary, used for deterministic simulation instead of a host split).
