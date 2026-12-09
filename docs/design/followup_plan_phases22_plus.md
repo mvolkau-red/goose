@@ -22,24 +22,32 @@
   scripts (82 files, 19k lines today), hand-written loops, duplicate helpers. Each phase lists what.
 - **Measured gates.** Every performance claim in an exit gate is a number measured before and after.
 - **0 new reserved keywords.** Directives are `#` words (`#platform` is not a keyword).
-- **Mandatory 3-round Ponytails review**, **100% tree-sitter parity**, **0 regressions** across
+- **Mandatory 3-round Ponytails review** (`.agents/skills/ponytails/SKILL.md`), **100% tree-sitter parity**
+  (`python tree-sitter/build.py --check`), **0 regressions** across
   `tla_ci`, `tla_examples_verify`, `phase14..21`, `format.py`, `lsp_protocol.py`.
 
 ## 1. What each source contributes
 
 | Source | Already on `fork` | Adopt (where) | Reject / superseded |
 | --- | --- | --- | --- |
-| 1. Jai comptime | `checks::must_use`, `const for`/`const if` in statements, `@note`, `#run` values | `@note`/`Ty`/`sizeof` in `const for`; `const` value params; batched `#run`; file/struct `const if` + `TARGET_*`; `decl_layouts` (Phase 23) | `#expand` macros, mutable `#code` AST, ambient `context.allocator`, always-on `_type_table`, `#no_abc` |
-| 2. Jai/Zig build | `stdlib/build.goose` content-addressed DAG; Stage 1–3 hooks | `--target` + `zig cc`; `build.goose` v2 + `goose do` **as the `build` platform** (Phase 23) | rebuilding LLVM/musl in Goose; SAT package resolution |
-| 3. Stdlib gaps | upstream `master` merged at `1d20afdf` | `rfc-par-for`, soundness PRs, stdlib gaps, dedup (Phase 22) | `dispatch-enum` until measured |
+| 1. Jai comptime | `checks::must_use` (`stdlib/checks.goose`, on `CallEdgeRow.discarded`), `const for`/`const if` in statements, `@note`, `#run` values | `@note`/`Ty`/`sizeof` in `const for`; `const` value params; batched `#run`; file/struct `const if` + `TARGET_*`; `decl_layouts` (Phase 23) | `#expand` backtick macros, mutable `#code`/`Code_Node*` AST loops, ambient thread-local `context.allocator`, always-on `_type_table`, unsafe `#no_abc` |
+| 2. Jai/Zig build | `stdlib/build.goose` content-addressed DAG; Stage 1–3 hooks | `--target` + `zig cc`; `TARGET_*`/`HOST_*`; `build.goose` v2 + `goose do` **as the `build` platform** (Phase 23); optional `wasm32`/`wasm64-wasi` target (`tlc.wasm`, Phase 25) | rebuilding LLVM/musl in Goose; SAT package resolution |
+| 3. Stdlib gaps | upstream `master` (`fb318d84`: `#433`, `#467`, `#468`, `#473`, `#491`, `#499`, `cute_spirv v1.15`) and `#479` merged at `1d20afdf` | `rfc-par-for`, soundness PRs, stdlib gaps (incl. `Fasky05` `#416` time, `bsandham` circular buffer), dedup (Phase 22) | `dispatch-enum` until evaluated against `const for <N, V> in variants<E>` |
 | 4. DX report | `goose run --cache` (4 ms warm, measured), `goose dev` (blocking), `purity.h`, `fs::glob`, `cli::parse<T>` | `goose dev` Tier 1, LSP AST cache, LSP effect modifier, `#run` init order (Phase 22); Fourneau loop as `web` platform, hot swap (Phase 24) | script SDK and `--script` (→ platforms); `#fmt` tag (→ plain interpolation); `#import`+`import` "paper-cut" (not one: delete the line); `Str` aliases; `=>`/`!` syntax |
 | 5. Platforms | — | `#platform` + `script`/`test`/`build` (Phase 23), `web` (Phase 24), `entry_sim` (Phase 26) | `#script`, `#out"..."`/`#err"..."`, `#import,file` respelling (platforms.md 9) |
 
 ### Profiling findings that set priorities (from Phase 21)
 
+Shipped in the Phase 21 profiling pass ([bench/fourneau/README.md](../../bench/fourneau/README.md)):
+zero-copy `goose_hio_recv` + pre-allocated `WSAPOLLFD`, 32-byte `ConnSlot` + lazy `rem_pool` + backlog
+`accept()` drain (Churn +13–45%), hybrid SSE2 `html::escape` (Templates CPU +29%, 16.6 → 12.9 µs,
+3.33–3.81x C), pre-baked `send_response_raw` (Plaintext write 2.44x, 41,384 req/s = 1.09x C), MRU
+`memcmp` SQLite statement cache, async SQLite WAL group commit (Conduit Write 8c 15,670–17,647 req/s =
+1.89–2.21x C). What it exposed:
+
 1. **Layout visibility**: `ConnSlot` silently weighed 8,224 bytes → `decl_layouts` + `const assert sizeof<ConnSlot> <= 64` (Phase 23).
-2. **OS-conditional tuning**: `PRAGMA mmap_size` helped Linux, hurt Windows → file/struct `const if TARGET_OS` (Phase 23).
-3. **Aliasing & specialization**: `begin_response`/`end_response` patching and sequential route compares → `distinct` (Phase 22) + `const` value params (Phase 23) + routes baked by the `web` platform's entry (Phase 24).
+2. **OS-conditional tuning**: `PRAGMA mmap_size` helped Linux but regressed Windows small-DB WAL reads (7.4 µs → 10.6 µs) → file/struct `const if TARGET_OS == OS_LINUX` (Phase 23).
+3. **Aliasing & specialization**: `http::begin_response`/`end_response` patching (`out[p] = ...`) lost ~3 µs on the 23.7 KB Templates page behind aliasing/inlining barriers, and routes are matched by sequential string compares → `distinct` (Phase 22) + `const` value params (Phase 23) + routes baked by the `web` platform's entry (Phase 24).
 4. **Linux dragrace host**: `zig cc --target x86_64-linux-musl` from Windows (Phase 23, used in 24).
 5. **Compactness** (DX report): `server.goose` is 531 lines because the app owns the event loop → the `web` platform owns it (Phase 24).
 
@@ -62,11 +70,11 @@ flowchart LR
 
 | Phase | Theme | Exit gate (measured) | Dogfood gate |
 | --- | --- | --- | --- |
-| **22** | Upstream harvest, returning APIs, quick DX wins | LSP edit-check < 30 ms on `bench/fourneau` (from ~150–400 ms); `goose dev` restarts a server in < 150 ms | `tools/tla`, `stdlib/build.goose` and tests use the returning forms; `bench/fourneau/run_compare.py` ported (needs only `spawn`) |
-| **23** | Comptime 80/20, language surface, `#platform` (`script`, `test`, `build`), `zig cc` | cold script ≤ 60 ms, warm ≤ 5 ms; `print("a ${x}")` = same C as `print("a ", x)`; static musl Fourneau from Windows | 5 Python scripts ported, each ≤ 1.2x the Python's lines; packages' C built by the `build` platform |
-| **24** | `web` platform, Fourneau, dev loop, Linux engine | `server.goose` ≤ 150 lines at ≥ today's req/s; reload without dropping SSE clients | Fourneau and `samples/conduit` on the `web` platform |
-| **25** | TLA+ | see Phase 25 | auto driver written as a `script` program |
-| **26** | Verification & tooling | see Phase 26 | `--verdict --format=sarif` in this repo's CI |
+| **22** | Upstream harvest, returning APIs, quick DX wins | `distinct`, `chunk`, `read-file-direct`, `ring_buffer`, `time`, `os::stat`/`linear File`/`signal`, streaming `Sha256`, `str_pool`, SwissTable `ordered_dictionary`, one `eq_ci`/`base64url`/`hex` land with 0 regressions; LSP edit-check < 30 ms on `bench/fourneau` (from ~150–400 ms); `goose dev` restarts a server in < 150 ms | `tools/tla`, `stdlib/build.goose` and tests use the returning forms; `bench/fourneau/run_compare.py` ported (needs only `spawn`) |
+| **23** | Comptime 80/20, language surface, `#platform` (`script`, `test`, `build`), `zig cc` | static `x86_64-linux-musl` + `aarch64-linux-musl` + Windows builds from one `build.goose`; 5–10x faster multi-`#run` builds; `const assert sizeof<ConnSlot> <= 64` enforced; cold script ≤ 60 ms, warm ≤ 5 ms; `print("a ${x}")` = same C as `print("a ", x)` | 5 Python scripts ported, each ≤ 1.2x the Python's lines; packages' C built by the `build` platform |
+| **24** | `web` platform, Fourneau, dev loop, Linux engine | `io_uring` provided-buffer ring + TLS 1.3→kTLS + H2 `DATA`/SSE + `gzip` + `Containerfile`; Linux `wrk`/`oha`/`h2load` numbers beating `roux`/`fourneau-zig` with < 30 MiB RSS; `server.goose` ≤ 150 lines at ≥ today's req/s; reload without dropping SSE clients | Fourneau and `samples/conduit` on the `web` platform |
+| **25** | TLA+ tier-2 parity, 128+ variables, `wasm32-wasi`, PlusCal, `auto` | compiled tier-2 `TwoPhase` (4 RMs + `SYMMETRY`) > 5x faster than the interpreter; an 80-variable spec passes; `tlc.wasm` runs under `wasmtime`/browser; PlusCal corpus specs pass; external corpus 94/94 | auto driver written as a `script` program |
+| **26** | Spacer, SARIF + LSP inlays, 0-byte `sealed` witnesses, AVX2 `gs_lut32`, `entry_sim` | Spacer proves a non-1-inductive loop/TLA+ spec; `--verdict --format=sarif` + LSP inlays; `sizeof(ValidUtf8Witness) == 0`; `simdutf` UTF-8 & `vpshufb` Base64URL > 5x faster; AVX2 `csv::scan_tape` > 4 GB/s; `checks::max_coro_frame(64)`; a failing `web` seed replays byte for byte | `--verdict --format=sarif` in this repo's CI |
 
 ---
 
@@ -74,23 +82,43 @@ flowchart LR
 
 ### Phase 22 — Upstream harvest, returning APIs, quick DX wins
 
-1. **Upstream & community harvest** (unchanged): `rfc-par-for` (`distinct` `__restrict`, `chunk`/`chunk_at`,
-   by-value `par for` captures, force-inline `simd for`, `pure extern fn`, tree-shaped float/`min`/`max`
-   reductions); soundness/perf PRs `Christian-SC26` `#492`/`#493`/`#495`/`#497`, `DanielHesslow` `#426`,
-   `aguspiza` `#444`, `peterkmg` `#510`/`#512`, `Adiuk24` `read-file-direct` + `#501`, `haydenflinner` `#347`.
+1. **Upstream & community harvest**:
+   - upstream `rfc-par-for`: `distinct` (call-site-verified `__restrict`), `chunk`/`chunk_at`, by-value
+     `par for` captures, force-inline `simd for`, `pure extern fn`, tree-shaped float/`min`/`max` reductions;
+   - soundness & perf fixes: `Christian-SC26` (`#492`, `#493`, `#495`, `#497`), `DanielHesslow` (`#426`
+     big struct copy aliasing), `aguspiza` (`#444` rebuild package C on `.h` changes), `peterkmg` (`#510`,
+     `#512` LTO symbols & Windows long paths), `Adiuk24` (`read-file-direct` zero-copy `read_file` +
+     `#501` `native-find-bytes`), `haydenflinner` (`#347` `find_all` + ARM64 NEON).
 2. **Returning and iterating forms of `os`/`fs`/`proc`** (replaces the script SDK; NRVO, so no copy):
    `read_file(p) -> u8[>..], bool`, `fs::join(a, b) -> u8[>..]`, `os::temp_dir() -> u8[>..]`,
    `fs::each_file(root, pattern) { p => ... }` over `fs::glob`, `each_line(text) { l => ... }`,
    `proc::run(argv) -> proc::Out { code, out, err }`; the out-parameter forms stay for hot paths.
    **`proc::spawn(argv) -> linear Child`** (`read_line`, `write`, `wait`, `kill`) and the **`eprint`**
    builtin. ~350 Goose + ~150 C.
-3. **Stdlib production gaps** (unchanged scope): `ring_buffer`, `time` (PR `#416` + Hinnant calendar),
-   `os::{stat, on_signal, is_tty, pid, linear File, mmap_ro}`, streaming `crypto::Sha256` + `uuid` +
-   `hkdf` + `chacha20_poly1305`, `crc32` + `lz4` + `gzip`, `url` + HTTP client + `ws`, `log`.
-4. **Ponytails consolidation**: SwissTable `ordered_dictionary`; `str_pool` (5 duplicate arenas in
-   `tla`/`build`/`sim`/`http`) and `set`; one `ascii::eq_ci`, `parse_int`, `base64url`, `hex`;
-   `checks::must_use()` on in `bench/fourneau/` and `tools/tla/`; delete the redundant `#import html;`
-   in both `views.goose` (verified unnecessary).
+3. **Stdlib production gaps**:
+   - `stdlib/ring_buffer.goose` (from `bsandham/goose:feat/circular-buffer`): power-of-2 ring + two-slice
+     `readable_slices` for `http_io`, SSE and BFS queues;
+   - `stdlib/time.goose` (PR `#416` + Howard Hinnant's branchless calendar): `format_iso8601`,
+     `parse_iso8601`, `format_http_date`, `Duration`;
+   - `stdlib/os.goose` + `src/runtime/runtime_os.h`: `stat(path) -> FileInfo, bool`, `on_signal`
+     (`SIGINT`/`SIGTERM` graceful shutdown), `is_tty`, `pid`, `linear File` (`open`/`read`/`write`/
+     `close`), `mmap_ro`;
+   - `stdlib/crypto.goose`: streaming `Sha256` (`init`/`update`/`finish`, removing the `O(msg.len)`
+     temporary in `hmac_sha256`), `uuid_v4`/`uuid_v7`, `hkdf_sha256`, constant-time `chacha20_poly1305`;
+   - `stdlib/crc32.goose` (slice-by-8 SWAR) + pure-Goose `lz4` block codec + `gzip`/`deflate`
+     (`Content-Encoding: gzip` for Fourneau);
+   - `stdlib/url.goose` + HTTP client (`http::write_request`/`parse_response`, `parse_cookie`,
+     `mime_for_ext`) + `stdlib/ws.goose` (RFC 6455, SWAR 8-byte XOR mask) + `stdlib/log.goose`
+     (`src_file()`/`src_line()`).
+4. **Ponytails consolidation**:
+   - `stdlib/ordered_dictionary.goose` on SwissTable `soa struct { tag: u8, idx: u32 }` at 87.5% load
+     (as `dictionary` and `string_dictionary`);
+   - `stdlib/str_pool.goose` (replaces 5 duplicate string arenas in `tla`/`build`/`sim`/`http`) and
+     `stdlib/set.goose`;
+   - one `ascii::eq_ci` (3 copies today), one `std::parse_int` (4 copies), `base64url` as a parameter of
+     `stdlib/base64.goose`'s AVX2/AVX-512 code, `hex::encode`/`decode` on `gs_lut16`;
+   - `checks::must_use()` on in `bench/fourneau/` and `tools/tla/`;
+   - delete the redundant `#import html;` in both `views.goose` (verified unnecessary).
 5. **Quick DX wins** (no design needed):
    - **comma imports** `import std, os, fs;` (~15 LOC, `ParseImport`);
    - **`goose dev` Tier 1**: spawn and kill the child instead of waiting on it, watch the program's
@@ -104,12 +132,18 @@ flowchart LR
 
 ### Phase 23 — Comptime 80/20, language surface, `#platform`, `build` + `zig cc`
 
-1. **Comptime 80/20** (from source 1; batched `#run` first, because every platform hook is a `#run`):
-   - batched single-JIT `#run` + pure-const baking (5–10x on files with many `#run`s);
-   - `@note` + 3rd binder `<N, A, Ty>` + `sizeof`/`alignof`/`offsetof` in `const for`/`const if`;
-   - `const` value parameters (`fn parse_csv<const SEP: u8>`), feeding route baking (24) and TLA+ `idbits`;
-   - file-scope and struct-field `const if` + `TARGET_*`/`HOST_*` constants; `const requires`;
-     Stage 1 `decl_layouts` (`const assert sizeof<ConnSlot> <= 64`).
+1. **Comptime 80/20** (from source 1, ~650 LOC; batched `#run` first, because every platform hook is a `#run`):
+   - batched single-JIT `#run` value compilation + automatic pure-const baking (`const X = pure_fn(lit)`,
+     `src/comptime.h`): 5–10x faster on files with many `#run`s (LUTs, platform hooks);
+   - `@note` + 3rd binder `<N, A, Ty>` + `sizeof<T>`/`alignof<T>`/`offsetof<T, A>` in `const for`/
+     `const if` (`src/typecheck_expansion.h`);
+   - `const` value parameters (Jai's `#bake_arguments`; `fn parse_csv<const SEP: u8>(...)`,
+     `src/typecheck_calls.h`): specialize and fold before BCE/Z3/`simd fn` (CSV delimiters, HTTP route
+     literals for the `web` platform, `ByteSet` masks, TLA+ `idbits`);
+   - struct-field and file-scope `const if` with `TARGET_OS`, `TARGET_ARCH`, `TARGET_PTR_BITS`,
+     `HOST_*`, `BUILD_DEBUG`; signature-level `const requires` (`#modify` lite); Stage 1 `decl_layouts`
+     (cache-line, padding and C-ABI lints: `const assert sizeof<ConnSlot> <= 64`; also the layout hash
+     of Tier 3 hot swap in Phase 24).
 2. **Language surface** ([platforms.md](platforms.md) sections 3–6):
    - **interpolation in ordinary string literals**: `"x = ${x}"` is spliced into `print`/`eprint`/
      `format`/`str` arguments, and is `str(...)` elsewhere (~120 LOC, reusing `SplitTaggedString`);
@@ -125,11 +159,16 @@ flowchart LR
    - **`script`** (~40 lines): imports, `args`, `__top` + exit code, `checks::must_use`.
    - **`test`**: `entry` collects `test_*` functions and `expect` blocks; aligned with upstream PR
      `#455` (`goose test`) so the two converge, not fork.
-4. **`build` platform = `build.goose` v2 + `goose do [step]`** (~650 LOC with the toolchain part):
-   the top-level statements of `build.goose` declare the graph on `stdlib/build.goose`'s DAG
-   (`LazyPath`, `CompileGoose`, `CompileC`, parallel, cached); `TargetSpec` + `--target <triple>` +
-   `zig cc` driver (`src/toolchain.h`, `src/build.h`, `src/packages.h` without `#ifdef _WIN32` in
-   `LoadSidecar`); `Wsl`/`Podman`/`Wasmtime` runners; optional `#sha256` package pinning.
+4. **`build` platform = `build.goose` v2 + `goose do [step]`** (~790 LOC with the toolchain part):
+   - **`TargetSpec` + `--target <triple>` + `zig cc` driver** (`src/toolchain.h`, `src/build.h`,
+     `src/packages.h`): multi-token `cc_argv`, target-keyed `tc.id` cache, `LoadSidecar`/`SystemLibs`/
+     `CFlags` decoupled from `#ifdef _WIN32`;
+   - **`build.goose` v2 under `#platform build`**: its top-level statements declare the graph on
+     `stdlib/build.goose`'s DAG (`LazyPath`, `CompileGoose`, `CompileC` replacing CMake/Make for C
+     packages such as `sqlite3.c`/`http_io`), transitive input hashing, parallel workers, `Wsl`/
+     `Podman`/`Qemu`/`Wasmtime` runners, and declarative Stage 1–3 steps (`--check`, `--contracts=prove`,
+     `--verdict`, generated OpenAPI/SQL artifacts; audit policy through the platform `check` hook);
+   - optional package content-hash pinning (`import foo from "owner/repo@v1#sha256:..."` / `goose.hashes`).
 5. **Dogfood**: port `bench/fourneau/run_compare.py` (if not done in 22), `scripts/upstream_watch.py`,
    `bench/compile_cost.py`, `test/step7_features.py`, `test/comptime_cache.py` to `#platform script`;
    build `packages/sqlite` and `packages/http_io` C through the `build` platform.
@@ -147,10 +186,18 @@ flowchart LR
    restarts (Tier 1 handoff, no refused connections); then **Tier 2** hot swap (`--shared --fast` app
    part, the platform as the stable host owning sockets, SSE hub and SQLite); **Tier 3** migrates
    `AppState` when its `decl_layouts` hash is unchanged, else restarts.
-4. **Linux engine** (unchanged): `io_uring` multishot accept, provided buffer rings, fixed files,
-   `SEND_ZC`; TLS 1.3 handshake → kTLS 1.3 + ALPN + ACME HTTP-01; HTTP/2 `DATA`, `WINDOW_UPDATE`,
-   multiplexed SSE, `gzip`; `Containerfile` + static musl via the `build` platform; official
-   `wrk`/`oha`/`h2load` numbers.
+4. **Linux engine** (in the `web` platform's runtime, `packages/http_io/src/http_io.c`):
+   - true `io_uring` SQE/CQE loop: multishot `IORING_OP_ACCEPT`, provided buffer rings
+     (`IORING_REGISTER_PBUF_RING`), fixed file table (`IORING_REGISTER_FILES`), `IORING_OP_SEND_ZC` on
+     Linux 5.19+, keeping the `epoll`/`WSAPoll` fallbacks;
+   - TLS 1.3 handshake → kTLS 1.3: minimal OpenSSL/wolfSSL handshake + ALPN (`h2`/`http/1.1`) + session
+     ticket reuse, AES-128-GCM TX/RX keys handed to `http_io::enable_ktls`; pure-Goose ACME HTTP-01;
+   - HTTP/2 and compression parity: `H2_DATA` stream buffering + `http::H2Conn` `WINDOW_UPDATE` for
+     `POST /echo` and `POST /api/articles`, multiplexed HTTP/2 SSE/Datastar, `distinct` + `const` route
+     baking, `Content-Encoding: gzip`;
+   - reproducible dragrace kit: `bench/fourneau/Containerfile`, static `x86_64-linux-musl` through the
+     `build` platform, `wrk`/`oha`/`h2load` runs, official Linux multi-core numbers in
+     `bench/fourneau/README.md`.
 
 ### Phase 25 — TLA+ Tier-2 Parity (`SYMMETRY`/`VIEW`), 128+ Variables, `wasm32-wasi` & PlusCal
 1. **Compiled Tier-2 `SYMMETRY`, `VIEW`, `CONSTRAINT` & `ALIAS` (`tools/tla/tla2goose.goose`)**: emit specialized symmetry canonicalization over Tier-2 raw/mask slots + Tier-2 `N_POW`, `Bags`, `SortSeq`, `SelectSeq`, plus TLC-style warning when combining liveness with `SYMMETRY`.
@@ -189,13 +236,14 @@ flowchart LR
 | upstream PR `#455` `goose test` (watched only) | `test` platform aligned with it | one runner, not two |
 | `#import,file` / `#import,dir` respelling (Jai comma convention) | not done | two spellings for shipped directives; keep the comma for a new variant |
 
-## 5. Open questions to settle before Phase 23
+## 5. Open questions to settle before Phase 23 (one decided)
 
 1. **Interpolated literal outside the format family**: always `str(...)` (allocates), or a lazy
    value that `format` consumes? `str(...)` is simpler; a lazy value saves a buffer when passed to a
    user function taking `const u8[:]`. Start with `str(...)`, measure on Fourneau.
-2. **`sh` word splitting**: quotes in static text (`sh"git commit -m 'two words'"`) or none (holes
-   only)? Quotes are friendlier and cost a 30-line splitter.
+2. **`sh` word splitting** (decided, [platforms.md](platforms.md) "Words and quoting"): a hole is
+   always one argument, never re-parsed; in the typed text, `'...'` groups one word literally; a hole
+   touching text joins that word (`-DV=${v}`); no `$VAR`, globs, pipes or redirection syntax.
 3. **Top-level `return n`** as the exit code (C# allows it), or `exit(n)` only? `exit` exists; skip
    `return` unless the ports want it.
 4. **Platform location**: `stdlib/platform/*.goose` (namespace `platform::script`?) or top-level

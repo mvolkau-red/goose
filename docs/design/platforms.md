@@ -169,14 +169,44 @@ if !sh"cmp -s ${a} ${b}".ok() { ... }
 var child = sh"goose run server.goose".spawn();          // linear proc::Child: read_line, wait, kill
 ```
 
-- The static text is split into words at spaces (quotes group a word); **each hole is one word**
-  (or one word per element, for a slice of strings), whatever it contains. No shell runs, so there
-  is no injection, no quoting, and the same code works on Windows (as Bun's shell and `zx`).
+- The static text is split into words; **each hole is one word** (or one word per element, for a
+  slice of strings), whatever it contains. No shell runs, so there is no injection and no quoting
+  of values, and the same code works on Windows (as Bun's shell and `zx`). The word rules are below.
 - The result is a `proc::Cmd` marked `@must_use`, so a bare `sh"..."`; that forgot `.run()` is an
   error through `checks::must_use`, which the script platform's `check` hook turns on.
 - Pipes and redirection are methods (`.pipe(...)`, `.stdin(data)`, `.cwd(dir)`), not syntax; a real
   shell is one explicit word away (`sh"bash -c ${line}"`).
 - `proc::spawn`/`Child` is the missing piece that kept `bench/fourneau/run_compare.py` in Python.
+
+### Words and quoting
+
+"Quoting" is only about the **text typed in the template**, never about values in `${...}`. A hole
+is always exactly one argument: `msg = "fix: it's \"done\""` passed as `sh"git commit -m ${msg}"` is
+one argv entry with its spaces and quotes intact, and nothing is ever re-parsed. The open question
+was what typed text with a space in it means:
+
+```goose
+sh"git commit -m 'fix typo'".run();
+// (a) no quote syntax:  ["git", "commit", "-m", "'fix", "typo'"]      (what you meant? no)
+// (b) single quotes:    ["git", "commit", "-m", "fix typo"]
+```
+
+Decision: **(b), single quotes only**, with three rules (about 30 lines of splitter):
+1. Words split at runs of spaces and tabs (and newlines, in the `sh"""..."""` form, so a long command
+   can wrap over several lines).
+2. `'...'` in the static text groups its content into one word, literally: no escapes inside, and
+   `''` is an empty argument. A `'` cannot appear inside a quoted word; for that text, use a hole.
+   (`"` needs no rule: it would end the Goose literal, and `\"` inside it is just a character.)
+3. **A hole touching static text joins that word**: `sh"cc -o ${out} -DVERSION=${v} ${srcs}"` gives
+   `-DVERSION=1.2` as one word, as the shell's `-DVERSION="$v"` would; `${srcs}` alone is one word per
+   element. A slice hole touching text is an error (which element would the text join?).
+
+Not supported, on purpose: `$VAR` expansion (use `${env("VAR")}`), globs (use `fs::glob`), `~`,
+`|`, `>`, `&&`, `;` (methods `.pipe(...)`, `.stdout_to(path)`, `.cwd(dir)`, or two statements). These
+characters are ordinary text in a word, so `sh"echo a|b"` prints `a|b`. Anything that needs a real
+shell says so: `sh"bash -c ${line}"`. On Windows the argv is turned into one command line with the
+`CommandLineToArgvW` quoting rules the runtime already applies to `proc::run_args`
+(`src/runtime/runtime_os.h`), so a hole holding quotes or backslashes still arrives as one argument.
 
 ## 6. Comma-separated imports
 
