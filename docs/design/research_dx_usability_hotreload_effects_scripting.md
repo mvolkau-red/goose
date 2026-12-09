@@ -2,6 +2,29 @@
 
 > **Evaluation Lens:** Brutal honesty grounded in the live `fork` branch (`bench/fourneau/`, `samples/conduit/`, `src/main.cpp`, `stdlib/`, `docs/design/build_performance.md`, `docs/design/research_roc_0_1.md`). Every critique pairs directly with a **small-budget, high-leverage 80/20 fix** that preserves Goose's explicitness, flat-memory model, and zero-magic clarity.
 
+> **Review, 2026-12-09** (against the code, and folded into [followup_plan_phases22_plus.md](followup_plan_phases22_plus.md)):
+> - **Superseded: the script SDK and `--script` prelude (section 6, priorities 1 and 6).** Replaced by
+>   [platforms.md](platforms.md): `#platform name(params);`, a comptime metaprogram with `prelude`,
+>   `entry` and `check` hooks over the existing `#insert #run`/`#check #run`, top-level statements in
+>   the root file, interpolation in ordinary string literals, a single-line `sh"..."` tag, comma
+>   imports, and returning overloads in `os`/`fs`/`proc` instead of a parallel `script` API.
+> - **Wrong: the duplicate `#import html;` + `import html;` (section 1 item 2, section 5 paper-cut 1).**
+>   A `#run` program already has every `import` above it; `samples/conduit` checks with the
+>   `#import` line deleted. Not a compiler change: delete the line in the two `views.goose`.
+> - **Wrong: `#fmt"""SKU-${...}"""` "already supported" (section 1 item 6).** There is no `fmt` tag.
+>   Interpolation in ordinary literals (platforms.md section 4) replaces it.
+> - **Already there: `fs::glob`, `fs::walk_dir`, `cli::parse<T>`, `proc::run_args`** (section 6 asked
+>   for them); what is missing is their returning forms and `proc::spawn`.
+> - **Measured (WSL, small `fs::walk_dir` script, mean of 10):** `goose run --cache` 4 ms warm,
+>   `goose run` 36 ms (TinyCC each time), `python3` 19 ms (not 25-40). Shebangs should say
+>   `goose run --cache`.
+> - **Rejected:** `Str`/`StrBuf` aliases in std (section 1 item 5), and the `=>`/`!` effect syntax and
+>   lint (section 4 option 2) for now; option 1 (an LSP semantic modifier from `src/purity.h`) stays.
+> - **Kept, scheduled:** `goose dev` Tier 1 (Phase 22), the Fourneau loop as the `web` platform and
+>   `goose dev` host (Phase 24), the LSP stdlib AST cache (Phase 22), `#insert #run` global init order
+>   (Phase 22), batched `#run` (Phase 23), `sqlite::query_into<T>` (Phase 24), Tier 2/3 hot swap (Phase
+>   24, after the `web` platform).
+
 ---
 
 ## 1. Roux / Fourneau Dragrace Compactness Audit: Are We Winning?
@@ -189,6 +212,8 @@ fn main() {
 5. **`fn main() { ... }` wrapper** even for 8-line shell scripts.
 
 ### Designing the "Script SDK + Optional Prelude" Cleanly (Concise *and* Explicit!)
+
+> Superseded (2026-12-09) by [platforms.md](platforms.md); kept for the record.
 
 A **curated script SDK / global prelude mechanism that stays explicit and auditable when needed** solves this cleanly with a **2-layer design** that avoids hidden magic while matching Python's brevity and beating Python 5–50× on startup + runtime speed:
 

@@ -281,6 +281,6 @@ measured with `bench/compile_cost.py`.
 Phases 11–21 are complete on `fork` (synced with upstream `origin/master` `fb318d84`, 0 new reserved keywords, **3,681/3,681** tree-sitter parity). See:
 - [Next Horizon Plan (Phases 11–15)](design/next_horizon_plan.md)
 - [Next Stage Plan (Phases 16–21)](design/next_stage_plan_phases16_19.md)
-- [Follow-Up Roadmap (Phases 22+)](design/followup_plan_phases22_plus.md)
+- [Follow-Up Roadmap (Phases 22+)](design/followup_plan_phases22_plus.md), built around [platforms](design/platforms.md)
 - [Goose Fourneau Dragrace Suite & Comparative Benchmarks](../bench/fourneau/README.md)
 - [deficiencies.md](design/deficiencies.md) and [plans_for_thought.md](plans_for_thought.md).

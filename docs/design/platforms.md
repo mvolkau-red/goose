@@ -1,0 +1,226 @@
+# Platforms: One Comptime Mechanism for Scripts, Servers, Tests, Simulation and Builds
+
+Status: design, 2026-12-09. Replaces the "script SDK + `--script` prelude" proposal of
+[research_dx_usability_hotreload_effects_scripting.md](research_dx_usability_hotreload_effects_scripting.md)
+section 6, and is the spine of Phases 23-24 in
+[followup_plan_phases22_plus.md](followup_plan_phases22_plus.md).
+
+## 1. The problem, and why not an SDK
+
+A 10-line Python ops script is 28 lines of Goose today. The DX report counted where the lines go:
+imports (5), `fn main` (2), out-parameter buffers and `run3`-style arity helpers, newline-packed
+directory listings, and `print("a ", x, " b")` argument lists. Its answer was a `stdlib/script.goose`
+SDK: aliases (`Str`, `StrBuf`), returning wrappers (`read`, `join`, `sh`) and a `--script` mode that
+injects `import script;` and wraps a `main`.
+
+That answer is a one-off, and it forks the API. Every helper in it exists already in `os`, `fs` and
+`proc` in another shape, so a script and a program would do the same thing two ways, and nothing it
+adds helps a server, a test or a build. The useful parts are general, and each belongs elsewhere:
+
+| What the script needs | Where it goes instead | Who else gains |
+| --- | --- | --- |
+| no `fn main`, imports done for it | the **platform** (`#platform script;`), a comptime metaprogram (section 2) | servers, tests, simulation, builds: each is a platform |
+| `"x = ${x}"` instead of `print("x = ", x)` | **interpolation in ordinary string literals** (section 4) | all code: `abort`, `format`, `str`, logs |
+| `sh"goose check ${p}"` | a **single-line tagged literal** in `proc` (section 5), on the existing tag machinery | any program that runs a process; `html"..."`, `regex"..."` on one line |
+| `read(path)`, `join(a, b)`, `run(argv) -> Out` | **returning overloads** of `os`/`fs`/`proc` (NRVO, no copy), `proc::spawn` | `tools/tla`, `build`, tests, Fourneau |
+| `import std, os, fs;` on one line | **comma-separated imports** | every file |
+
+So the "SDK" dissolves into four general features and a 40-line platform module.
+
+## 2. `#platform name(params);`
+
+A platform is an ordinary module (in `stdlib/platform/` or a package) that may define any of three
+comptime hooks. The root file names it once, before its declarations:
+
+```goose
+#platform script;                         // stdlib/platform/script.goose
+#platform web(port = 8080, workers = 4);  // parameters: a struct literal of web::Params
+```
+
+The directive is sugar over machinery that exists (goose_spec.md 11.4), so it adds no new kind of
+compile-time execution:
+
+| Hook (in the platform module) | Runs | Desugars to | Typical use |
+| --- | --- | --- | --- |
+| `fn prelude(p: Params)` | at the directive | `#insert #run name::prelude(name::Params { ... });` | `emit("import std, os, fs, proc;\n")`, namespace aliases |
+| `fn entry(p: Params)` | after the root file is parsed | `#insert #run name::entry(...);` at the end of the root file, so `comptime.decls()` sees every declaration | emit `fn main()`: wrap the top-level statements, collect `@note("route")` handlers or `test_*` functions |
+| `fn check(p: Params)` | after typechecking | `#check #run name::check(...);` | policy: `checks::forbid_effects`, `checks::forbid_blocking_in_handlers`, `checks::must_use` |
+| `fn entry_test`, `fn entry_sim` | instead of `entry`, under `goose test` / `goose sim` | as `entry` | the same app under the test runner or the deterministic simulator |
+
+- **Parameters** are a struct of the platform (`struct Params { port: i64 = 8080 }`), so they are
+  typed and have defaults, as Jai's module parameters (`#import "Basic"(MEMORY_DEBUGGER=true)`) and
+  .NET's `#:property` are. The directive's `(port = 8080)` is the literal's field list.
+- **One per program, in the root file.** A `#platform` in an imported file is an error, as
+  declaring a package there is (11.1). Composition is by the extra entries (`entry_test`,
+  `entry_sim`), not by stacking platforms: a web app under `goose test` is the web platform's test
+  entry, which knows how to start the server in-process.
+- **Without `#platform`** nothing changes. A root file with top-level statements and no platform
+  gets the default entry (section 3).
+- The platform's runtime part is imported as any module (`import script;` comes with the
+  directive), and its code is audited as any code is. A strict platform's `check` hook enforces the
+  Roc boundary ("only the platform reaches `extern`") with the `EffectRow` table
+  `checks::forbid_effects` already reads, instead of a separate `--audit-policy` file.
+
+### Why a directive, and why `#platform script` rather than `#script` or `#platform,script`
+
+- `#script` alone is the one-off this design avoids: the next request would be `#server`, `#test`.
+- In Jai, `#directive,modifier` changes *how* a directive works (`#import,file`, `#import,dir`,
+  `#run,stallable`); the module is the argument (`#import "Basic"`). A platform is a module, so
+  `#platform script` follows Jai's convention, and parameters follow Jai's module parameters. A
+  comma modifier is still the right spelling for a variant of the directive itself, should one be
+  needed (`#platform,strict web` instead of a `strict` field); none is needed yet.
+- The `#` keeps Goose's rule that compile-time work is visible where it happens: the reader sees
+  that this line runs a metaprogram. `--dump` shows the emitted prelude and `main`.
+
+### Prior art, and where this differs
+
+| | Roc | Jai | .NET 10 file apps | Goose platform |
+| --- | --- | --- | --- | --- |
+| choose | `app [main!] { pf: platform "..." }` | `#run build()` metaprogram, module params | `#:sdk Microsoft.NET.Sdk.Web` | `#platform web(port = 8080)` |
+| entry | platform fixes `main!`'s type | `main` | top-level statements | `entry` hook emits `main`; top-level statements allowed |
+| effects | only through the platform (no FFI in apps) | anything | anything | anything, unless the platform's `check` forbids it |
+| host | separate language, app is a library | the program | the runtime | the same program: the platform is Goose code |
+
+Goose takes Roc's *boundary* (the platform owns I/O and `main`, swappable for a simulator) without
+its *host split* (there is no second language and no library boundary, so no FFI cost and no
+hot path behind a call). It takes Jai's metaprogram and parameters, and .NET's single-file form.
+
+## 3. Top-level statements (no `fn main`)
+
+In the **root file only**, and only when it declares no `fn main`, statements may appear at top
+level, among the declarations. They form the body of the program's entry, in source order:
+
+```goose
+#platform script;
+
+let t0 = clock();
+var fails = 0;
+fs::each_file("samples", "*.goose") { p =>
+    let r = sh"goose check ${p}".run();
+    if r.code != 0 { fails += 1; eprint("FAIL ${p}: ${r.err}"); }
+}
+print("checked in ${clock() - t0} s, ${fails} failed");
+if fails > 0 { exit(1); }
+```
+
+That is the DX report's 28-line example in 10 lines, the Python version's count, with no new API
+in a script module. (`fs::each_file` is the trailing-block form of the existing `fs::glob`, one of
+the returning/iterating overloads of Phase 22; `eprint` is section 4.)
+
+Rules, chosen so that nothing existing changes meaning:
+- **`let` and `var` at the top level of such a file are locals of the entry**, initialized when the
+  statements reach them (as C# top-level statements make them locals of `Main`). Anything else
+  would run a `let x = sh"...".out()` before the `print` above it, since globals initialize before
+  `main`. `const` declarations stay global (static data, usable in sizes).
+- **Functions are not closures over them.** A top-level `fn` of the file is a global function as
+  always; naming a script local in it is an error that says so ("`fails` is a local of the
+  top-level statements: pass it, or declare the function inside a block"). Goose's nested functions
+  (7.5) are the way to capture, as in any function body.
+- **A file with `fn main` and top-level statements is an error.** Library files never have them,
+  so importing a script's helpers stays possible through a module, as today.
+- The statements compile into `fn __top() -> bool` (true at the end). `?` at top level returns
+  `false` there, so a failed `parse_int(a)?` ends the script with exit code 1. The **default entry**
+  (no platform) is `fn main() { if !__top() { exit(1); } }`. A platform's `entry` may call `__top`
+  differently (timing, a summary line, a seed loop under simulation).
+- `args` is not injected by the compiler; `os::args()` is there, and the script platform's prelude
+  can emit `let args = args();` as the first statement. Platforms decide what is ambient.
+
+Locals instead of globals are also the faster choice: they live on the stack frame of the entry,
+and BCE and the inliner treat them as any function's locals.
+
+## 4. Interpolation in ordinary string literals
+
+`"text ${expr} text"`, in any single-line string literal, holds an expression. `$${` writes `${`.
+Raw strings (`"""..."""` without a tag) stay raw. The rule for what it produces keeps it free:
+
+- **As an argument of the format family** (the variadic builtins `print`, `eprint`, `format` and
+  `str`), the literal is spliced into the argument list: `print("x = ${x}, y = ${y}")` is exactly `print("x = ", x, ", y = ", y)`. No
+  buffer, no allocation, one write.
+- **Anywhere else** it is `str(...)` of its pieces: a fresh `u8[>..]`, constructed in place of the
+  destination (NRVO, spec 4.3), so `let sku = "SKU-${1000 + i}";` replaces the two-line
+  `var sku: u8[>..] = []; format(sku, "SKU-", 1000 + i);`, and `abort("bad ${path}")` works.
+  A literal without holes is the plain `const u8[:]` it is today.
+- A hole renders with `format`, so user `format` overloads apply. There is no format-spec
+  mini-language (`{x:F2}` in C#): a format is a value with a `format` overload (`fixed(x, 2)`,
+  `hex(x)`, `pad(s, 8)` returning small structs), which costs nothing and composes.
+- Measured: no `.goose` file in the repository has `${` in an ordinary string literal today, so the
+  change breaks nothing here; a generator that emits `${` text writes `$${`.
+
+`eprint` (stderr, newline, one write) joins `print` as a builtin; today stderr is
+`write_stderr(s)` only.
+
+**On `#out"..."` / `#err"..."`.** They are possible, but neither form should exist:
+- the `#` form means "runs at compile time" and printing does not; the compile-time check a tag can
+  give (`@const_check` on `from_quote`) needs no `#`;
+- the value form `out"..."` is a 5-line tag any module can define (`fn from_interpolation` that
+  writes to stdout), but it would be a second way to print beside `print("...${x}")`, one token
+  shorter. If a platform wants it, it can define it; the standard library should not.
+
+## 5. `sh"..."`: processes without a shell
+
+Tagged literals (`tag"""..."""`) become legal on one line (`tag"..."`), which `html"..."` and
+`regex"..."` also want. In `proc`, `sh` is a tag whose `from_interpolation` builds an argv, not a
+command line:
+
+```goose
+let out = sh"git log -1 --format=%h ${path}".out();     // stdout; on failure: stderr + exit code, abort
+let r = sh"goose check ${p}".run();                     // proc::Out { code, out, err }
+if !sh"cmp -s ${a} ${b}".ok() { ... }
+var child = sh"goose run server.goose".spawn();          // linear proc::Child: read_line, wait, kill
+```
+
+- The static text is split into words at spaces (quotes group a word); **each hole is one word**
+  (or one word per element, for a slice of strings), whatever it contains. No shell runs, so there
+  is no injection, no quoting, and the same code works on Windows (as Bun's shell and `zx`).
+- The result is a `proc::Cmd` marked `@must_use`, so a bare `sh"..."`; that forgot `.run()` is an
+  error through `checks::must_use`, which the script platform's `check` hook turns on.
+- Pipes and redirection are methods (`.pipe(...)`, `.stdin(data)`, `.cwd(dir)`), not syntax; a real
+  shell is one explicit word away (`sh"bash -c ${line}"`).
+- `proc::spawn`/`Child` is the missing piece that kept `bench/fourneau/run_compare.py` in Python.
+
+## 6. Comma-separated imports
+
+`import std, os, fs, proc;` and `#import html, sql;`. Each item keeps its own form (`.gen` relative,
+`name from "source"` in the root file). Parser-only, about 15 lines in `ParseImport`.
+
+Measured while reviewing: `samples/conduit/views.goose` writes `#import html;` and `import html;`,
+which the DX report listed as a compiler paper-cut. It is not: a `#run` program already has every
+`import` above it, and the sample checks with the `#import` removed. The fix is deleting the line
+(in `bench/fourneau/views.goose` too).
+
+## 7. The platforms worth shipping, and what each reuses
+
+| Platform | Hooks | Reuses | Replaces / delivers |
+| --- | --- | --- | --- |
+| `script` | prelude (imports, `args`), entry (`__top`, exit code), check (`must_use`) | interpolation, `sh`, returning `fs`/`proc`, `goose run --cache` (4 ms warm) | the repository's 82 Python files (19k lines) one by one; `bench/fourneau/run_compare.py` first |
+| `web` | prelude, entry (routes from `@note("GET /x")` handlers via `comptime.decls`), check (`forbid_blocking_in_handlers`), entry_test | the Fourneau loop (`http_io`, `bitmap_pool`, `RemBuf`, h2c) moved out of `bench/fourneau/server.goose` | `server.goose` from 531 to about 130 lines; the stable host for `goose dev` reloads (Tier 1 now, Tier 2 hot swap later) |
+| `test` | entry: every `test_*` function and `expect` block, filter and seed flags | upstream PR 455 (`goose test`), `stdlib/test.goose` | the generic part of `test/*.py` runners |
+| `sim` | `entry_sim` of any platform; or a platform of its own | `goose sim`, `cap.goose` (virtual clock, seeded RNG, faulty fs/net) | deterministic replays of the same app code |
+| `build` | entry: the top-level statements are the build graph (`b.step(...)`), `goose do step` runs it | `stdlib/build.goose` DAG and cache, `--target` / `zig cc` | Jai's build metaprogram and Zig's `build.zig` in one file; CMake for packages' C |
+
+The `tools/tla` interpret-then-compile driver (Phase 25) is a `script` program: it is the first
+non-trivial dogfood of `sh"..."`, `spawn` and the cache.
+
+## 8. Cost and performance gates
+
+| | Work | Gate |
+| --- | --- | --- |
+| interpolation | parser: split as `SplitTaggedString` does, splice into format-family calls, else `str(...)` (~120 LOC) | `print("a ${x}")` compiles to the same C as `print("a ", x)` |
+| single-line tags, `sh`, `eprint` | lexer (~20), `proc` (`Cmd`, `Out`, `spawn`, `Child`, ~250 Goose + ~120 C) | `sh` runs no shell; argv round-trips holes with spaces and quotes on Windows and Linux |
+| comma imports | parser (~15) | `--roundtrip` |
+| top-level statements | parser collects them into `__top`, scope rule for `let`/`var` (~150) | existing root files compile unchanged (suite) |
+| `#platform` | directive, hook lookup, deferred end-of-file run, params literal (~180) | cold `goose run` of a script ≤ 60 ms (two `#run`s; batched `#run` of Phase 23 makes them one), warm ≤ 5 ms (measured today: 4 ms warm with `--cache`, 36 ms without, Python 19 ms) |
+| `script` platform | ~40 lines of Goose | `run_compare.py` and 4 more scripts ported, each at most 1.2x the Python's lines |
+
+## 9. What this does not do (on purpose)
+
+- **No type aliases `Str`/`StrBuf` in std.** The size class in `const u8[:]` versus `u8[>..]` is
+  the point of the type; with interpolation, returning APIs and `let` inference a script rarely
+  spells either.
+- **No mandatory `!` on effectful calls.** Purity inference (`src/purity.h`) already knows; the
+  editor shows it (an LSP semantic modifier, Phase 22). A `!` convention lint stays a
+  possible `#check` of a strict platform, not a language rule.
+- **No ambient globals from the platform.** A platform emits text the reader can see in `--dump`;
+  it cannot inject names silently.
+- **No `#import,file` respelling** of the shipped `#import_file`/`#import_dir`: two spellings for one
+  thing. Use the comma modifier only for a new variant that needs one.

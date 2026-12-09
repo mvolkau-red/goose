@@ -8,7 +8,9 @@ Related deep dives:
 - [docs/fork_changes.md](../fork_changes.md) — what is on `fork` today
 - [next_horizon_plan.md](next_horizon_plan.md) — Phases 11–15 execution log
 - [next_stage_plan_phases16_19.md](next_stage_plan_phases16_19.md) — Phases 16–21 verified mechanical sympathy, TLA+ parity & Fourneau dragrace
-- [followup_plan_phases22_plus.md](followup_plan_phases22_plus.md) — Phases 22–26 follow-up roadmap (evaluating Jai comptime, Jai+Zig metaprogram build, stdlib/upstream forks, and Fourneau profiling)
+- [followup_plan_phases22_plus.md](followup_plan_phases22_plus.md) — Phases 22–26 follow-up roadmap (Jai comptime, Jai+Zig metaprogram build, stdlib/upstream forks, Fourneau profiling, DX report), built around platforms
+- [platforms.md](platforms.md) — `#platform name(params);` comptime metaprograms (`script`, `test`, `build`, `web`, `sim`), top-level statements, interpolation in string literals, `sh"..."`, comma imports
+- [research_dx_usability_hotreload_effects_scripting.md](research_dx_usability_hotreload_effects_scripting.md) — DX, hot reload, effects, scripting (reviewed 2026-12-09; its script SDK superseded by platforms.md)
 - [research_mechanical_sympathy_simd_swar_apl.md](research_mechanical_sympathy_simd_swar_apl.md) & [research_bend2_interaction_nets_laws.md](research_bend2_interaction_nets_laws.md) — Phases 16–19 research reports
 - [research_jai_remaining_comptime.md](research_jai_remaining_comptime.md), [research_jai_zig_metaprogram_build.md](research_jai_zig_metaprogram_build.md) & [research_stdlib_gaps_and_upstream_forks.md](research_stdlib_gaps_and_upstream_forks.md) — Phases 22–26 research reports
 - [bench/fourneau/README.md](../../bench/fourneau/README.md) — Fourneau dragrace submission kit & profiled 4-way comparative benchmarks
