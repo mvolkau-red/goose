@@ -591,9 +591,17 @@ fn offer_violation(kind: i64, par: i64, o: i64, rule: i64, st: i64[:]) {
 }
 
 // Successors (parent, fp_lo, fp_hi, nv ids) into the seen set and the queue.
+// Uses 16-state-ahead `prefetch_read` MLP into `stab` to overlap DRAM misses.
 fn drain(succ: u32[:], wid: i64, vbase: i64) {
+    let stride = 3 + nv + (if live_checks > 0 { 2 } else { 0 });
     var i: i64 = 0;
     while i < succ.len {
+        let ahead = i + 16 * stride;
+        if ahead + 2 < succ.len && stab.len > 0 {
+            let pfp = succ[ahead + 1] | ((succ[ahead + 2] as u64) << 32);
+            let pslot = (((pfp >> 32) * (stab.len as! u64)) >> 32) as! i64;
+            prefetch_read(stab[pslot]);
+        }
         let par = succ[i];
         let fp_lo = succ[i + 1] as u64;
         let fp_hi = succ[i + 2] as u64;

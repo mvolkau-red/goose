@@ -2695,3 +2695,126 @@ const float_text::POW10_128: u64[1392] = [
     0xD6444E39C3DB9B09, 0x848CE34679ABB01C, 0x85EAB0E41A6940E5, 0xF2D80E0C0C0B4E11,   // 1e344, 1e345
     0xA7655D1D2103911F, 0x6F8E118F0F0E2195, 0xD13EB46469447567, 0x4B7195F2D2D1A9FB,   // 1e346, 1e347
 ];
+
+// ============================================================================
+// Eytzinger (BFS Implicit) Branchless Search & 8-Bit LSD Radix Sort
+// ============================================================================
+
+recursive fn eytzinger_place(sorted: const i64[:], out: i64[:], k: i64, idx: i64&) {
+    if k >= out.len { return; }
+    eytzinger_place(sorted, out, k * 2, idx);
+    out[k] = sorted[idx];
+    idx += 1;
+    eytzinger_place(sorted, out, k * 2 + 1, idx);
+}
+
+// Builds a 1-based Eytzinger (BFS implicit binary tree) layout of `sorted` into `out`.
+// `out[0]` is a sentinel; `out[1..=sorted.len]` holds the keys.
+fn eytzinger_build(sorted: const i64[:], out: i64[>..]&) {
+    out.clear();
+    out.resize(sorted.len + 1, 0);
+    var idx: i64 = 0;
+    eytzinger_place(sorted, out[..], 1, idx);
+}
+
+// Branchless Eytzinger lower_bound (Khuong & Morin): returns the 1-based index `k`
+// in `eyt` of the smallest element >= `key`, or `0` if every element is < `key`.
+// Prefetches 4 levels ahead (`k * 16`) to hide L2/L3 latency.
+fn eytzinger_lower_bound(eyt: const i64[:], key: i64) -> i64 {
+    let n = eyt.len - 1;
+    if n <= 0 { return 0; }
+    var k: i64 = 1;
+    while k <= n {
+        let pf = k * 16;
+        if pf <= n { prefetch_read(eyt[pf]); }
+        k = k * 2 + (if eyt[k] < key { 1 } else { 0 });
+    }
+    let shift = ctz(~(k as! u64)) + 1;
+    return k >> shift;
+}
+
+// 8-bit 4-pass LSD Radix Sort for `u32[:]` (skips constant-byte passes automatically).
+fn radix_sort_u32(a: u32[:]) {
+    let n = a.len;
+    if n <= 1 { return; }
+    var or_all: u32 = 0;
+    var and_all: u32 = 0xFFFFFFFF;
+    for x in a { or_all |= x; and_all &= x; }
+    let diff = or_all ^ and_all;
+    if diff == 0 { return; }
+    var tmp: u32[>..] = [];
+    tmp.resize(n, 0);
+    var in_a = true;
+    var shift: u32 = 0;
+    while shift < 32 {
+        if ((diff >> shift) & 255) != 0 {
+            var cnt: i64[256] = [0; 256];
+            if in_a {
+                for x in a { cnt[((x >> shift) & 255) as i64] += 1; }
+            } else {
+                for x in tmp { cnt[((x >> shift) & 255) as i64] += 1; }
+            }
+            var sum: i64 = 0;
+            for b in 0..256 { let c = cnt[b]; cnt[b] = sum; sum += c; }
+            if in_a {
+                for x in a {
+                    let b = ((x >> shift) & 255) as i64;
+                    tmp[cnt[b]] = x;
+                    cnt[b] += 1;
+                }
+            } else {
+                for x in tmp {
+                    let b = ((x >> shift) & 255) as i64;
+                    a[cnt[b]] = x;
+                    cnt[b] += 1;
+                }
+            }
+            in_a = !in_a;
+        }
+        shift += 8;
+    }
+    if !in_a { copy_from(a, tmp[..]); }
+}
+
+// 8-bit 8-pass LSD Radix Sort for `u64[:]` (skips constant-byte passes automatically).
+fn radix_sort_u64(a: u64[:]) {
+    let n = a.len;
+    if n <= 1 { return; }
+    var or_all: u64 = 0;
+    var and_all: u64 = ~0;
+    for x in a { or_all |= x; and_all &= x; }
+    let diff = or_all ^ and_all;
+    if diff == 0 { return; }
+    var tmp: u64[>..] = [];
+    tmp.resize(n, 0);
+    var in_a = true;
+    var shift: u64 = 0;
+    while shift < 64 {
+        if ((diff >> shift) & 255) != 0 {
+            var cnt: i64[256] = [0; 256];
+            if in_a {
+                for x in a { cnt[((x >> shift) & 255) as! i64] += 1; }
+            } else {
+                for x in tmp { cnt[((x >> shift) & 255) as! i64] += 1; }
+            }
+            var sum: i64 = 0;
+            for b in 0..256 { let c = cnt[b]; cnt[b] = sum; sum += c; }
+            if in_a {
+                for x in a {
+                    let b = ((x >> shift) & 255) as! i64;
+                    tmp[cnt[b]] = x;
+                    cnt[b] += 1;
+                }
+            } else {
+                for x in tmp {
+                    let b = ((x >> shift) & 255) as! i64;
+                    a[cnt[b]] = x;
+                    cnt[b] += 1;
+                }
+            }
+            in_a = !in_a;
+        }
+        shift += 8;
+    }
+    if !in_a { copy_from(a, tmp[..]); }
+}

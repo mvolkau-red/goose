@@ -330,6 +330,7 @@ GS_API uint32_t gs_jit_match_byte16(sl_u8 s, int64_t i, uint8_t b);
 GS_API uint32_t gs_jit_match_high_bit16(sl_u8 s, int64_t i);
 GS_API int64_t gs_html_escape_scan(sl_u8 s);
 GS_API int64_t gs_http_find_crlf(sl_u8 s);
+GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out);
 
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #include <emmintrin.h>

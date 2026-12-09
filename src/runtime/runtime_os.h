@@ -1066,6 +1066,38 @@ GS_API int64_t gs_http_find_crlf(sl_u8 s) {
     return -1;
 }
 
+/* 16-byte SIMD table lookup (`pshufb` / `vqtbl1q_u8` / portable fallback).
+   For each byte k < min(idx.len, out.len):
+     out[k] = (idx[k] & 0x80) ? 0 : lut[idx[k] & 15]
+   Requires lut.len >= 16. */
+#if !defined(__TINYC__) && defined(__SSSE3__)
+#include <tmmintrin.h>
+#endif
+GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out) {
+    if (lut.len < 16) return;
+    int64_t n = idx.len < out.len ? idx.len : out.len;
+    int64_t i = 0;
+#if !defined(__TINYC__) && defined(__SSSE3__)
+    __m128i v_lut = _mm_loadu_si128((const __m128i *)lut.data);
+    for (; i + 16 <= n; i += 16) {
+        __m128i v_idx = _mm_loadu_si128((const __m128i *)(idx.data + i));
+        __m128i v_res = _mm_shuffle_epi8(v_lut, v_idx);
+        _mm_storeu_si128((__m128i *)(out.data + i), v_res);
+    }
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+    uint8x16_t v_lut = vld1q_u8(lut.data);
+    uint8x16_t v_mask = vdupq_n_u8(0x8F);
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t v_idx = vandq_u8(vld1q_u8(idx.data + i), v_mask);
+        vst1q_u8(out.data + i, vqtbl1q_u8(v_lut, v_idx));
+    }
+#endif
+    for (; i < n; i++) {
+        uint8_t b = idx.data[i];
+        out.data[i] = (b & 0x80u) ? 0u : lut.data[b & 15u];
+    }
+}
+
 /* The shortest digits of a finite double (runtime_ext.h). */
 GS_API int64_t gs_f64_digits(double x, sl_u8 dig, int64_t *point) {
     uint64_t b, frac;

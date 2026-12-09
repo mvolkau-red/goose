@@ -872,3 +872,54 @@ fn h2_close_stream(c: H2Conn&, sid: u32) {
 fn h2_send_goaway(c: H2Conn&) {
     c.goaway = true;
 }
+
+// ============================================================================
+// Zero-Cost Linear Dual-Port Protocol Obligations & Sealed Proof Witnesses
+// (0 new reserved keywords — uses Goose's existing `linear` + `sealed`!)
+// ============================================================================
+
+struct ResponsePort { sealed id: i64 }
+struct StreamPort   { sealed id: i64 }
+
+// Creates a linear HTTP response obligation: every handler path MUST consume it
+// via exactly one terminal call (`send_response`, `start_sse_response`, or `abort_response`).
+trusted fn open_response(id: i64) -> linear ResponsePort {
+    return ResponsePort { id: id };
+}
+
+trusted fn send_response(port: linear ResponsePort, out: u8[>..]&,
+                         status: i64, content_type: const u8[:], body: const u8[:],
+                         keep_alive: bool = true) {
+    let _ = port.id;
+    write_response(out, status, content_type, body, keep_alive);
+}
+
+trusted fn start_sse_response(port: linear ResponsePort, out: u8[>..]&) -> linear StreamPort {
+    write_sse_headers(out);
+    return StreamPort { id: port.id };
+}
+
+trusted fn finish_stream(port: linear StreamPort, out: u8[>..]&) {
+    let _ = port.id;
+    write_chunk_end(out);
+}
+
+trusted fn abort_response(port: linear ResponsePort) {
+    let _ = port.id;
+}
+
+// Sealed compile-time proof witnesses (unforgeable outside this module / trusted fns).
+struct ValidUtf8Witness { sealed ok: u8 }
+struct SafeHtmlWitness  { sealed ok: u8 }
+
+trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
+    if !valid_utf8(s) { return ValidUtf8Witness { ok: 0 }, false; }
+    return ValidUtf8Witness { ok: 1 }, true;
+}
+
+trusted fn prove_safe_html(s: const u8[:]) -> SafeHtmlWitness, bool {
+    for i in 0..s.len {
+        if s[i] == '<' || s[i] == '>' { return SafeHtmlWitness { ok: 0 }, false; }
+    }
+    return SafeHtmlWitness { ok: 1 }, true;
+}
