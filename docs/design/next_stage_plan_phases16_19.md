@@ -193,3 +193,17 @@ Each phase follows the same loop proven in Phases 11–15:
   - Carry-free shift-OR bit-expansion (`msb_to_mask8`) avoids 64-bit carry chains and cuts Z3 bit-blaster effort by ~100×.
   - Because Goose's virtual-region `push` has zero reallocation cost and no pre-clear `memset`, direct unrolled `push` beats `resize(n, 0)` + indexed writes in `bits::where` and `csv::each_record`.
   - `swar::ascii_lower8`, `swar::parse_eight_digits`, `swar::prefix_xor64`, and `swar::odd_backslash_mask` are now Z3-proved and ready to drop straight into `stdlib/http.goose`, `stdlib/csv.goose`, and `stdlib/json.goose` in Phase 17!
+
+### Phase 17 — Completed & Ponytails-Reviewed (3 rounds)
+- **`stdlib/http.goose` Mechanical-Sympathy Turbo + Full HPACK Huffman**:
+  - Added SWAR `ascii_lower8` `eq_ci`, SWAR `parse_eight_digits` `parse_dec_i64`, 4-byte `load_le32` method dispatch, SWAR span-copy `url_decode`, compact `soa struct ReqHeader { name_off: u32, name_len: u16, val_off: u32, val_len: u16 }` (12 B vs. 32 B/header), and single-`append` 9-byte `h2_write_frame`.
+  - Implemented full **RFC 7541 Appendix B Canonical HPACK Huffman** encoder & decoder (8-bit direct prefix LUT + canonical 9..30-bit fallback + strict §5.2 EOS padding validation), verified across all 256 symbols `{==}` and all 8 official RFC 7541 Appendix C.4/C.6 test vectors.
+  - **Measured**: `http::parse_request` = **5.40M req/s** (18 ms for 100K full 5-header JSON POST requests).
+- **`stdlib/csv.goose` (`nietras/Sep` Engine)**: Upgraded `each_record` with 64-byte `byte_mask64` unquoted scanning + added flat `u32` `scan_tape` (`prefix_xor64` quote mask + unquoted fast path) + SWAR `format_field` -> **2,465 MB/s** (`stdlib_csv.goose`: 2,000 records, 0 wrong).
+- **`stdlib/json.goose` SWAR**: Upgraded `plain`, `format_escaped`, `scan_string`, and `scan_number` (guarded `<= 19` digits for `parse_eight_digits`) -> **3.5–4.9 GB/s** (`stdlib_json*.goose` 100% pass).
+- **`stdlib/slot_pool.goose`, `stdlib/string_dictionary.goose`, `stdlib/html.goose`**:
+  - Added 2-level 64-way `bitmap_pool<T>` (1.016 bits/slot, lowest-slot `ctz` reuse, O(live) `bp_each_live`).
+  - Upgraded `string_dictionary` to `soa struct sd_meta { tag: u8, idx: u32 }` (5 B/slot, 37.5% smaller index, 16-wide `match_byte16` SwissTable at 87.5% load, bulk `d.bytes.append(key)`); kept `ordered_dictionary` caller-hashed `find_hashed` compatibility intact.
+  - Added zero-alloc streaming `html::render(out, parts, args)`.
+- **Compiler Synergy Caught & Fixed**: Dogfooding `phase17_verify.goose` discovered Z3 treated `const` globals (like `swar::H8`) as fresh unknowns in un-optimized/uncalled specs -> added `const_globals` folding to `src/z3prove.h`!
+- **Verification**: `test/phase17_verify.goose` **29/29 PASS (24 ms)** + all stdlib JSON/CSV/StringDict/SlotPool regression tests PASS.

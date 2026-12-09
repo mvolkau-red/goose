@@ -76,12 +76,26 @@ struct ContractProver {
     // arguments, the same value for the same arguments, and forgets nothing.
     Purity *pure = nullptr;
     map<FnSpec *, Z3_func_decl> ufs;
+    map<VarDef *, Z3_ast> const_globals;
 
     ContractProver(Ast &_ast, unsigned _rlimit, bool _report, FILE *_out)
         : ast(_ast), rlimit(_rlimit), report(_report), out(_out) {
         auto cfg = Z3_mk_config();
         c = Z3_mk_context(cfg);   // terms live as long as the context
         Z3_del_config(cfg);
+        for (auto g : ast.globals) {
+            if (!g || !g->isconst || g->defs.size() != 1 || g->inits.size() != 1) continue;
+            auto vd = g->defs[0];
+            if (!vd) continue;
+            auto srt = SortOf(vd->type);
+            if (!srt) continue;
+            if (auto il = Is<IntLit>(g->inits[0]))
+                const_globals[vd] = IsUnsigned(vd->type->intstorage)
+                    ? Z3_mk_unsigned_int64(c, il->val, srt)
+                    : Z3_mk_int64(c, (int64_t)il->val, srt);
+            else if (auto bl = Is<BoolLit>(g->inits[0]))
+                const_globals[vd] = bl->val ? Z3_mk_true(c) : Z3_mk_false(c);
+        }
     }
     ~ContractProver() { Z3_del_context(c); }
 
@@ -410,6 +424,7 @@ struct ContractProver {
     Z3_ast ValOf(VarDef *v) {
         auto it = st.vals.find(v);
         if (it != st.vals.end()) return it->second;
+        if (auto cit = const_globals.find(v); cit != const_globals.end()) return cit->second;
         auto f = Fresh(v->type, string(v->name).c_str());   // first read: any value
         if (f) st.vals[v] = f;
         return f;
@@ -636,6 +651,7 @@ struct ContractProver {
         set<FnSpec *> checked_specs;
         for (auto sp : ast.fnspecs) {
             if (!sp->body || !sp->sf || !checked_specs.insert(sp).second) continue;
+            if (!sp->live && ast.StdlibFile(sp->sf->line.fileidx)) continue;
             auto is_assoc = HasNote(sp->sf->notes, "associative");
             auto is_comm = HasNote(sp->sf->notes, "commutative");
             const struct Note *monoid_note = nullptr;

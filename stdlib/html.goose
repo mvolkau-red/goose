@@ -97,8 +97,8 @@ fn append_hole<T>(out: u8[>..]&, v: const T&) {
     escape(out, tmp);
 }
 
-fn from_interpolation<A>(parts: (const u8[:])[:], args: A) -> Html {
-    var out: u8[>..] = [];
+// Streaming interpolation directly into an existing output buffer (zero intermediate allocation).
+fn render<A>(out: u8[>..]&, parts: (const u8[:])[:], args: A) {
     var idx: i64 = 0;
     if parts.len > 0 { out.append(parts[0]); }
     const for <N, F> in fields<A> {
@@ -106,6 +106,11 @@ fn from_interpolation<A>(parts: (const u8[:])[:], args: A) -> Html {
         idx += 1;
         if idx < parts.len { out.append(parts[idx]); }
     }
+}
+
+fn from_interpolation<A>(parts: (const u8[:])[:], args: A) -> Html {
+    var out: u8[>..] = [];
+    render(out, parts, args);
     return Html { raw: out };
 }
 

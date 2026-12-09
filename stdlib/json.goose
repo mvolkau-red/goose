@@ -5,6 +5,7 @@
 namespace json;
 
 import std;
+import swar;
 import derive;
 
 // --- writing --------------------------------------------------------------------
@@ -24,19 +25,46 @@ fn format_key(out: u8[>..]&, key: u8[:]) {
     out.append("\":");
 }
 
-// Whether s holds nothing a JSON string escapes.
+// Whether s holds nothing a JSON string escapes (8-byte SWAR scan + scalar tail).
 fn plain(s: u8[:]) -> bool {
-    for c in s {
+    let ctl = swar::broadcast8(0x20);
+    let qt = swar::broadcast8('"');
+    let bs = swar::broadcast8('\\');
+    var i: i64 = 0;
+    while i + 8 <= s.len {
+        let w = load_le64(s, i);
+        if (swar::lt8(w, ctl) | swar::eq8(w, qt) | swar::eq8(w, bs)) != 0 { return false; }
+        i += 8;
+    }
+    while i < s.len {
+        let c = s[i];
         if c < 0x20 || c == '"' || c == '\\' { return false; }
+        i += 1;
     }
     return true;
 }
 
-// s with its quotes, backslashes and control characters escaped.
+// s with its quotes, backslashes and control characters escaped (8-byte SWAR clean-span skip).
 fn format_escaped(out: u8[>..]&, s: u8[:]) {
-    var start = 0;
-    for c, i in s {
-        if c >= 0x20 && c != '"' && c != '\\' { continue; }
+    let ctl = swar::broadcast8(0x20);
+    let qt = swar::broadcast8('"');
+    let bs = swar::broadcast8('\\');
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < s.len {
+        while i + 8 <= s.len {
+            let w = load_le64(s, i);
+            let bad = swar::lt8(w, ctl) | swar::eq8(w, qt) | swar::eq8(w, bs);
+            if bad != 0 { i += swar::first_lane8(bad); break; }
+            i += 8;
+        }
+        while i < s.len {
+            let c = s[i];
+            if c < 0x20 || c == '"' || c == '\\' { break; }
+            i += 1;
+        }
+        if i >= s.len { break; }
+        let c = s[i];
         out.append(s[start..i]);
         start = i + 1;
         if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
@@ -50,6 +78,7 @@ fn format_escaped(out: u8[>..]&, s: u8[:]) {
             out.push("0123456789abcdef"[c >> 4]);
             out.push("0123456789abcdef"[c & 15]);
         }
+        i += 1;
     }
     out.append(s[start..]);
 }
@@ -289,9 +318,19 @@ fn skip_space(text: u8[:], pos: i64) -> i64 {
 // over unchecked: decode_string or valid_escapes checks them.
 fn scan_string(text: u8[:], at: i64) -> i64, bool {
     guard at >= 0 else { return -1, false; }
+    let ctl = swar::broadcast8(0x20);
+    let qt = swar::broadcast8('"');
+    let bs = swar::broadcast8('\\');
     var pos = at;
     var escaped = false;
     while pos < text.len {
+        while pos + 8 <= text.len {
+            let w = load_le64(text, pos);
+            let bad = swar::lt8(w, ctl) | swar::eq8(w, qt) | swar::eq8(w, bs);
+            if bad != 0 { pos += swar::first_lane8(bad); break; }
+            pos += 8;
+        }
+        if pos >= text.len { break; }
         let c = text[pos];
         if c == '"' { return pos, escaped; }
         if c == '\\' { escaped = true; pos += 2; continue; }
@@ -387,6 +426,12 @@ fn scan_number(text: u8[:], at: i64) -> Number {
     if pos < text.len && text[pos] == '-' { neg = true; pos++; }
     let int_start = pos;
     var mant: u64 = 0;
+    while pos + 8 <= text.len && pos - int_start <= 11 {
+        let w = load_le64(text, pos);
+        if !swar::is_eight_digits(w) { break; }
+        mant = mant * 100000000 + swar::parse_eight_digits(w);
+        pos += 8;
+    }
     while pos < text.len && ascii::is_digit(text[pos]) {
         mant = mant * 10 + (text[pos] - '0');
         pos++;

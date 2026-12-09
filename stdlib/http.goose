@@ -12,6 +12,13 @@ namespace http;
 // HTTP/1.1 Zero-Copy Request Parser & Response Writer
 // ============================================================================
 
+soa struct ReqHeader {
+    name_off: u32,
+    name_len: u16,
+    val_off:  u32,
+    val_len:  u16,
+}
+
 root struct Req {
     method_off:  i64 = 0, method_len: i64 = 0,
     target_off:  i64 = 0, target_len: i64 = 0,
@@ -20,28 +27,42 @@ root struct Req {
     body_off:    i64 = 0, body_len:   i64 = 0,
     content_len: i64 = 0,
     keep_alive:  bool = true,
-    hdr_name_off: i64[>..] = [],
-    hdr_name_len: i64[>..] = [],
-    hdr_val_off:  i64[>..] = [],
-    hdr_val_len:  i64[>..] = [],
+    hdrs:        ReqHeader[>..] = [],
 }
 
 pure fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
+// Branchless 8-byte SWAR case-insensitive comparison + scalar tail.
 pure fn eq_ci(a: const u8[:], b: const u8[:]) -> bool {
     if a.len != b.len { return false; }
-    for i in 0..a.len {
+    var i: i64 = 0;
+    while i + 8 <= a.len {
+        if swar::ascii_lower8(load_le64(a, i)) != swar::ascii_lower8(load_le64(b, i)) { return false; }
+        i += 8;
+    }
+    while i < a.len {
         if ascii_lower(a[i]) != ascii_lower(b[i]) { return false; }
+        i += 1;
     }
     return true;
 }
 
+// SWAR 8-digit decimal parser + scalar tail.
 pure fn parse_dec_i64(s: const u8[:]) -> i64, bool {
-    if s.len == 0 { return 0, false; }
+    if s.len == 0 || s.len > 18 { return 0, false; }
     var acc: i64 = 0;
-    for c in s {
+    var i: i64 = 0;
+    while i + 8 <= s.len {
+        let w = load_le64(s, i);
+        if !swar::is_eight_digits(w) { return 0, false; }
+        acc = acc * 100000000 + (swar::parse_eight_digits(w) as! i64);
+        i += 8;
+    }
+    while i < s.len {
+        let c = s[i];
         if c < '0' || c > '9' { return 0, false; }
         acc = acc * 10 + (c - '0');
+        i += 1;
     }
     return acc, true;
 }
@@ -54,10 +75,7 @@ fn req_reset(r: Req&) {
     r.body_off = 0;   r.body_len = 0;
     r.content_len = 0;
     r.keep_alive = true;
-    r.hdr_name_off.clear();
-    r.hdr_name_len.clear();
-    r.hdr_val_off.clear();
-    r.hdr_val_len.clear();
+    r.hdrs.clear();
 }
 
 // Parses one HTTP/1.1 request from `raw`.
@@ -66,13 +84,20 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     req_reset(r);
     let eol0 = swar::http_find_crlf(raw);
     if eol0 < 0 { return 0; }
-    // Request line: METHOD SP TARGET SP HTTP/1.x
+    // Fast 4-byte `load_le32` HTTP method dispatch ("GET ", "POST", "PUT ").
     var sp1: i64 = -1;
     var sp2: i64 = -1;
-    for i in 0..eol0 {
-        if raw[i] == ' ' {
-            if sp1 < 0 { sp1 = i; } else if sp2 < 0 { sp2 = i; break; }
+    if eol0 >= 12 {
+        let m4 = load_le32(raw, 0);
+        if m4 == 0x20544547 || m4 == 0x20545550 { sp1 = 3; }
+        else if m4 == 0x54534F50 && raw[4] == ' ' { sp1 = 4; }
+    }
+    var scan_i: i64 = if sp1 >= 0 { sp1 + 1 } else { 0 };
+    while scan_i < eol0 {
+        if raw[scan_i] == ' ' {
+            if sp1 < 0 { sp1 = scan_i; } else { sp2 = scan_i; break; }
         }
+        scan_i += 1;
     }
     if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 8 > eol0 { return -1; }
     r.method_off = 0;
@@ -123,19 +148,22 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         var vend = line_end;
         while vend > voff && (raw[vend - 1] == ' ' || raw[vend - 1] == '\t') { vend -= 1; }
         let vlen = vend - voff;
-        r.hdr_name_off.push(noff);
-        r.hdr_name_len.push(nlen);
-        r.hdr_val_off.push(voff);
-        r.hdr_val_len.push(vlen);
+        if nlen > 65535 || vlen > 65535 { return -1; }
+        r.hdrs.push(ReqHeader {
+            name_off: noff as! u32,
+            name_len: nlen as! u16,
+            val_off:  voff as! u32,
+            val_len:  vlen as! u16,
+        });
         let hname = raw[noff..noff + nlen];
         let hval = raw[voff..voff + vlen];
-        if eq_ci(hname, "content-length") {
+        if nlen == 14 && eq_ci(hname, "content-length") {
             if saw_cl { return -1; }   // reject duplicate Content-Length (request smuggling)
             saw_cl = true;
             let cl, ok = parse_dec_i64(hval);
             if !ok || cl < 0 || cl > 67108864 { return -1; }
             r.content_len = cl;
-        } else if eq_ci(hname, "connection") {
+        } else if nlen == 10 && eq_ci(hname, "connection") {
             if eq_ci(hval, "close") { r.keep_alive = false; }
             else if eq_ci(hval, "keep-alive") { r.keep_alive = true; }
         }
@@ -153,12 +181,13 @@ pure fn req_query(raw: const u8[:], r: const Req&) -> const u8[:] { raw[r.query_
 pure fn req_body(raw: const u8[:], r: const Req&) -> const u8[:] { raw[r.body_off..r.body_off + r.body_len] }
 
 pure fn req_header(raw: const u8[:], r: const Req&, name: const u8[:]) -> const u8[:] {
-    for i in 0..r.hdr_name_off.len {
-        let no = r.hdr_name_off[i];
-        let nl = r.hdr_name_len[i];
+    for i in 0..r.hdrs.len {
+        let nl = r.hdrs.name_len[i] as i64;
+        if nl != name.len { continue; }
+        let no = r.hdrs.name_off[i] as i64;
         if eq_ci(raw[no..no + nl], name) {
-            let vo = r.hdr_val_off[i];
-            let vl = r.hdr_val_len[i];
+            let vo = r.hdrs.val_off[i] as i64;
+            let vl = r.hdrs.val_len[i] as i64;
             return raw[vo..vo + vl];
         }
     }
@@ -235,9 +264,22 @@ pure fn hex_val(c: u8) -> i64 {
     return -1;
 }
 
+// 8-byte SWAR clean-span URL percent-decoder (bulk-appends unescaped runs).
 fn url_decode(s: const u8[:], out: u8[>..]&) {
+    let pct8 = swar::broadcast8('%');
+    let plus8 = swar::broadcast8('+');
     var i: i64 = 0;
     while i < s.len {
+        let start = i;
+        while i + 8 <= s.len {
+            let w = load_le64(s, i);
+            let m = swar::eq8(w, pct8) | swar::eq8(w, plus8);
+            if m != 0 { i += swar::first_lane8(m); break; }
+            i += 8;
+        }
+        while i < s.len && s[i] != '%' && s[i] != '+' { i += 1; }
+        if i > start { out.append(s[start..i]); }
+        if i >= s.len { break; }
         let c = s[i];
         if c == '%' && i + 2 < s.len {
             let hi = hex_val(s[i + 1]);
@@ -345,16 +387,19 @@ fn h2_read_frame(buf: const u8[:], off: i64, hdr: H2FrameHeader&) -> i64 {
 
 fn h2_write_frame(out: u8[>..]&, ftype: u8, flags: u8, stream_id: u32, payload: const u8[:]) {
     let n = payload.len;
-    out.push(((n >> 16) & 255) as! u8);
-    out.push(((n >> 8) & 255) as! u8);
-    out.push((n & 255) as! u8);
-    out.push(ftype);
-    out.push(flags);
     let sid = stream_id & 2147483647;
-    out.push(((sid >> 24) & 255) as! u8);
-    out.push(((sid >> 16) & 255) as! u8);
-    out.push(((sid >> 8) & 255) as! u8);
-    out.push((sid & 255) as! u8);
+    var hdr: u8[9] = [
+        ((n >> 16) & 255) as! u8,
+        ((n >> 8) & 255) as! u8,
+        (n & 255) as! u8,
+        ftype,
+        flags,
+        ((sid >> 24) & 255) as! u8,
+        ((sid >> 16) & 255) as! u8,
+        ((sid >> 8) & 255) as! u8,
+        (sid & 255) as! u8,
+    ];
+    out.append(hdr[..]);
     if n > 0 { out.append(payload); }
 }
 
@@ -406,9 +451,143 @@ fn hpack_decode_int(buf: const u8[:], pos: i64&, prefix_bits: i64) -> i64, bool 
     }
 }
 
+// ---- RFC 7541 Appendix B Canonical HPACK Huffman Codec ----
+// Bit lengths for symbols 0..255 (verbatim from IETF RFC 7541; EOS=256 has len 30, code 0x3fffffff).
+const HPACK_HUFF_LEN: u8[256] = [
+    13,23,28,28,28,28,28,28,28,24,30,28,28,30,28,28,28,28,28,28,28,28,30,28,28,28,28,28,28,28,28,28,
+    6,10,10,12,13,6,8,11,10,10,8,11,8,6,6,6,5,5,5,6,6,6,6,6,6,6,7,8,15,6,12,10,
+    13,6,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,7,8,13,19,13,14,6,
+    15,5,6,5,6,5,6,6,6,5,7,7,6,6,6,5,6,7,6,5,5,6,7,7,7,7,7,15,11,14,13,28,
+    20,22,20,20,22,22,22,23,22,23,23,23,23,23,24,23,24,24,22,23,24,23,23,23,23,21,22,23,22,23,23,24,
+    22,21,20,22,22,23,23,21,23,22,22,24,21,22,23,23,21,21,22,21,23,22,23,23,20,22,22,22,23,22,22,23,
+    26,26,20,19,22,23,22,25,26,26,26,27,27,26,24,25,19,21,26,27,27,26,27,24,21,21,26,26,28,27,27,27,
+    20,24,20,21,22,21,21,23,22,22,25,25,24,24,26,23,26,27,26,26,27,27,27,27,27,28,27,27,27,27,27,26,
+];
+
+var huff_ready: bool = false;
+var huff_code: u32[256] = [0; 256];
+var huff_first_code: u32[31] = [0; 31];
+var huff_count: u16[31] = [0; 31];
+var huff_first_idx: u16[31] = [0; 31];
+var huff_syms: u8[256] = [0; 256];
+// Fast 8-bit prefix lookup for codes of length <= 8: (len << 8) | sym, or 0 if len > 8.
+var huff_fast8: u16[256] = [0; 256];
+
+fn huff_init() {
+    if huff_ready { return; }
+    for s in 0..256 { huff_count[HPACK_HUFF_LEN[s] as i64] += 1; }
+    var code: u32 = 0;
+    var idx: i64 = 0;
+    for l in 1..31 {
+        huff_first_code[l] = code;
+        huff_first_idx[l] = idx as! u16;
+        for s in 0..256 {
+            if HPACK_HUFF_LEN[s] == l {
+                huff_code[s] = code;
+                huff_syms[idx] = s as! u8;
+                if l <= 8 {
+                    let shift = 8 - l;
+                    let base = (code as i64) << shift;
+                    let span = 1 << shift;
+                    let entry = (((l << 8) | s) as! u16);
+                    for k in 0..span { huff_fast8[base + k] = entry; }
+                }
+                code += 1;
+                idx += 1;
+            }
+        }
+        code <<= 1;
+    }
+    huff_ready = true;
+}
+
+// Encodes `src` using RFC 7541 Appendix B HPACK Huffman coding (with 1-bit EOS padding).
+fn hpack_huffman_encode(src: const u8[:], out: u8[>..]&) {
+    huff_init();
+    var acc: u64 = 0;
+    var bits: i64 = 0;
+    for b in src {
+        let s = b as i64;
+        let l = HPACK_HUFF_LEN[s] as i64;
+        acc = (acc << (l as! u64)) | huff_code[s];
+        bits += l;
+        while bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> (bits as! u64)) & 255) as! u8);
+        }
+    }
+    if bits > 0 {
+        let pad_bits = 8 - bits;
+        let last = ((acc << (pad_bits as! u64)) | (((1 as u64) << (pad_bits as! u64)) - 1)) & 255;
+        out.push(last as! u8);
+    }
+}
+
+// Decodes RFC 7541 Appendix B HPACK Huffman bytes into `out` (8-bit fast LUT + canonical fallback).
+// Enforces RFC 7541 §5.2 strict EOS padding (<= 7 trailing bits, all 1s).
+fn hpack_huffman_decode(src: const u8[:], out: u8[>..]&) -> bool {
+    huff_init();
+    out.clear();
+    var acc: u64 = 0;
+    var bits: i64 = 0;
+    var i: i64 = 0;
+    loop {
+        while bits < 32 && i < src.len {
+            acc = (acc << 8) | src[i];
+            bits += 8;
+            i += 1;
+        }
+        if bits == 0 { return true; }
+        // Fast 8-bit direct LUT path (covers 95%+ of ASCII HTTP header bytes in 1 lookup!).
+        if bits >= 8 {
+            let top8 = ((acc >> ((bits - 8) as! u64)) & 255) as! i64;
+            let ent = huff_fast8[top8];
+            if ent != 0 {
+                let l = (ent >> 8) as i64;
+                out.push((ent & 255) as! u8);
+                bits -= l;
+                continue;
+            }
+        }
+        // Canonical length search (5..30 bits).
+        var matched = false;
+        let max_l = if bits < 30 { bits } else { 30 };
+        var l: i64 = 5;
+        while l <= max_l {
+            let cnt = huff_count[l] as u32;
+            if cnt > 0 {
+                let cand = ((acc >> ((bits - l) as! u64)) & (((1 as u64) << (l as! u64)) - 1)) as! u32;
+                let fc = huff_first_code[l];
+                if cand >= fc && (cand - fc) < cnt {
+                    let sym = huff_syms[(huff_first_idx[l] as i64) + (cand - fc)];
+                    out.push(sym);
+                    bits -= l;
+                    matched = true;
+                    break;
+                }
+            }
+            l += 1;
+        }
+        if !matched {
+            if i < src.len { return false; }
+            // Remaining bits must be strict RFC 7541 §5.2 EOS padding: < 8 bits, all 1s.
+            if bits >= 8 { return false; }
+            let mask = ((1 as u64) << (bits as! u64)) - 1;
+            return (acc & mask) == mask;
+        }
+    }
+}
+
 fn hpack_encode_str(out: u8[>..]&, s: const u8[:]) {
     hpack_encode_int(out, s.len, 7, 0);
     out.append(s);
+}
+
+fn hpack_encode_str_huffman(out: u8[>..]&, s: const u8[:]) {
+    var enc: u8[>..] = [];
+    hpack_huffman_encode(s, enc);
+    hpack_encode_int(out, enc.len, 7, 128);
+    out.append(enc);
 }
 
 fn hpack_decode_str(buf: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
@@ -416,10 +595,11 @@ fn hpack_decode_str(buf: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
     let huffman = (buf[pos] & 128) != 0;
     let n, ok = hpack_decode_int(buf, pos, 7);
     if !ok || pos + n > buf.len { return false; }
-    if huffman { return false; }   // raw literal path (RFC 7541 §5.2)
-    out.clear();
-    out.append(buf[pos..pos + n]);
+    let slice = buf[pos..pos + n];
     pos += n;
+    if huffman { return hpack_huffman_decode(slice, out); }
+    out.clear();
+    out.append(slice);
     return true;
 }
 

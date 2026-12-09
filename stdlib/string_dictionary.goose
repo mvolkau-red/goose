@@ -1,105 +1,130 @@
 // The Goose standard library: `string_dictionary` (docs/stdlib.md), an
-// insertion-ordered dictionary from text to V that owns its keys. A key is
-// copied into one byte arena of the table, so the caller's text need not
-// outlive it, and the entries {start, len, val} are dense in insertion order
-// behind the index of `ordered_dictionary` (docs/design/dictionary_layouts.md).
-// Keys are appended and never move: the key slice `each` passes is valid
-// until the next insert or clear.
-//
-// remove is a swap-remove (the last entry moves into the hole, so the order
-// is the insertion order until the first remove). It leaves the key's bytes
-// in the arena until clear.
-// shortcut: no arena compaction, so a table that churns keeps its dead key
-// bytes; upgrade with a rebuild once they pass the live ones.
-//
-// Three growables make this a root struct: a local or global variable, not a
-// field or a result. A reference from get/get_or_insert, or an `each`
-// binder, may not be in scope at the next insert, update, remove or clear.
+// insertion-ordered dictionary from text to V that owns its keys.
+// Uses SwissTable 16-wide SIMD `soa struct` metadata (`tag: u8, idx: u32` —
+// 5 B/slot, 37.5% smaller index, 87.5% load factor, `match_byte16` probing)
+// backed by dense insertion-ordered entries and a single key byte arena.
 
 import std;
 
-struct sd_meta { tag: u32, idx: u32 }
+const SD_EMPTY:   u8 = 128;   // 0x80: MSB 1, never occupied since last rehash
+const SD_DELETED: u8 = 254;   // 0xFE: MSB 1, tombstone (only when group was full)
+
+soa struct sd_meta { tag: u8, idx: u32 }
 struct sd_entry<V> { start: u32, len: u32, val: V }
-root struct string_dictionary<V> { meta: sd_meta[>..<] = [], entries: sd_entry<V>[>..<] = [], bytes: u8[>..<] = [] }
+root struct string_dictionary<V> {
+    growth_left: i64 = 0,
+    meta:    sd_meta[>..<] = [],
+    entries: sd_entry<V>[>..<] = [],
+    bytes:   u8[>..<] = [],
+}
 
-fn sd_tag(h: u64) -> u32 { (h as! u32) | 2147483648 }
+fn sd_h2(h: u64) -> u8 { (h >> 57) as! u8 }
+fn sd_max_load(cap: i64) -> i64 { cap - (cap >> 3) }
 
-// The index slot of the entry for key (hash h), or else the unused slot where
-// it goes, for a table that has one.
-fn sd_slot<V>(d: string_dictionary<V>&, key: const u8[:], h: u64) -> i64 {
-    let tag = sd_tag(h);
-    let mask = d.meta.len - 1;
-    var i = (h & (mask as u64)) as i64;
+// Returns the meta slot holding `key`, or -1 if absent.
+fn sd_find_slot<V>(d: string_dictionary<V>&, key: const u8[:], h: u64) -> i64 {
+    if d.entries.len == 0 || d.meta.len == 0 { return -1; }
+    let h2 = sd_h2(h);
+    let gmask = (d.meta.len >> 4) - 1;
+    var g = (h as! i64) & gmask;
+    var step: i64 = 0;
     loop {
-        let m = d.meta[i];
-        if m.tag == tag {
-            let e = d.entries[m.idx as i64];
+        let base = g << 4;
+        var m = match_byte16(d.meta.tag, base, h2);
+        while m != 0 {
+            let slot = base + ctz(m as u64);
+            let e = d.entries[d.meta.idx[slot] as i64];
             let s = e.start as i64;
-            if d.bytes[s..s + e.len as i64] == key { return i; }
-        } else if m.tag == 0 {
-            return i;
+            if d.bytes[s..s + e.len as i64] == key { return slot; }
+            m &= m - 1;
         }
-        i = (i + 1) & mask;
+        if match_byte16(d.meta.tag, base, SD_EMPTY) != 0 { return -1; }
+        step += 1;
+        g = (g + step) & gmask;
     }
 }
 
-// The entry index of key, or -1.
+// Returns the meta slot holding `key`, or the first insertable slot (`EMPTY` or `DELETED`).
+fn sd_find_insert<V>(d: string_dictionary<V>&, key: const u8[:], h: u64) -> i64 {
+    let h2 = sd_h2(h);
+    let gmask = (d.meta.len >> 4) - 1;
+    var g = (h as! i64) & gmask;
+    var step: i64 = 0;
+    var first: i64 = -1;
+    loop {
+        let base = g << 4;
+        var m = match_byte16(d.meta.tag, base, h2);
+        while m != 0 {
+            let slot = base + ctz(m as u64);
+            let e = d.entries[d.meta.idx[slot] as i64];
+            let s = e.start as i64;
+            if d.bytes[s..s + e.len as i64] == key { return slot; }
+            m &= m - 1;
+        }
+        if first < 0 {
+            let nf = match_high_bit16(d.meta.tag, base);
+            if nf != 0 { first = base + ctz(nf as u64); }
+        }
+        if match_byte16(d.meta.tag, base, SD_EMPTY) != 0 { return first; }
+        step += 1;
+        g = (g + step) & gmask;
+    }
+}
+
 fn sd_probe<V>(d: string_dictionary<V>&, key: const u8[:]) -> i64 {
-    if d.entries.len == 0 { return -1; }
-    let m = d.meta[sd_slot(d, key, hash(key))];
-    if m.tag == 0 { return -1; }
-    return m.idx as i64;
+    let slot = sd_find_slot(d, key, hash(key));
+    if slot < 0 { return -1; }
+    return d.meta.idx[slot] as i64;
 }
 
-// Room for one more entry: the index starts at 8 slots and doubles at 2/3 load.
-fn sd_room<V>(d: string_dictionary<V>&) {
-    let n = d.meta.len;
-    if n == 0 {
-        sd_grow(d, 8);
-    } else if (d.entries.len + 1) * 3 > n * 2 {
-        sd_grow(d, n * 2);
-    }
-}
-
-// Grows the index to cap slots, a power of two above its length, in place
-// (dict_grow of dictionary.goose): the tags are the home slots, so no key is
-// read or hashed below 2^31 slots.
-fn sd_grow<V>(d: string_dictionary<V>&, cap: i64) {
-    let old = d.meta.len;
-    d.meta.resize(cap, sd_meta { 0, 0 });
-    if d.entries.len == 0 { return; }
-    let mask = cap - 1;
-    var s = 0;
-    while d.meta[s].tag != 0 { s += 1; }
-    for k in 1..old {
-        var p = s + k;
-        if p >= old { p -= old; }
-        let m = d.meta[p];
-        if m.tag != 0 {
-            var q = (m.tag as i64) & mask;
-            if mask >= 2147483648 {
-                let e = d.entries[m.idx as i64];
-                let b = e.start as i64;
-                q = (hash(d.bytes[b..b + e.len as i64]) & (mask as u64)) as i64;
+// Rebuilds the `soa` SwissTable index to `cap` slots (a multiple of 16, power of two).
+fn sd_rehash<V>(d: string_dictionary<V>&, cap: i64) {
+    d.meta.clear();
+    d.meta.resize(cap, sd_meta { tag: SD_EMPTY, idx: 0 });
+    let gmask = (cap >> 4) - 1;
+    for ei in 0..d.entries.len {
+        let e = d.entries[ei];
+        let s = e.start as i64;
+        let h = hash(d.bytes[s..s + e.len as i64]);
+        let h2 = sd_h2(h);
+        var g = (h as! i64) & gmask;
+        var step: i64 = 0;
+        loop {
+            let base = g << 4;
+            let em = match_byte16(d.meta.tag, base, SD_EMPTY);
+            if em != 0 {
+                let slot = base + ctz(em as u64);
+                d.meta.tag[slot] = h2;
+                d.meta.idx[slot] = ei as! u32;
+                break;
             }
-            d.meta[p] = sd_meta { 0, 0 };
-            while d.meta[q].tag != 0 { q = (q + 1) & mask; }
-            d.meta[q] = m;
+            step += 1;
+            g = (g + step) & gmask;
         }
     }
+    d.growth_left = sd_max_load(cap) - d.entries.len;
 }
 
-// Appends key (copied) and val as the last entry, whose index slot is i.
-fn sd_add<V>(d: string_dictionary<V>&, i: i64, h: u64, key: const u8[:], val: V) {
-    d.meta[i] = sd_meta { sd_tag(h), d.entries.len as! u32 };
+fn sd_room<V>(d: string_dictionary<V>&) {
+    if d.meta.len == 0 {
+        sd_rehash(d, 16);
+    } else if d.growth_left == 0 {
+        let n = d.meta.len;
+        let cap = if d.entries.len * 2 < n { n } else { n * 2 };
+        sd_rehash(d, cap);
+    }
+}
+
+fn sd_add<V>(d: string_dictionary<V>&, slot: i64, h: u64, key: const u8[:], val: V) {
+    if d.meta.tag[slot] == SD_EMPTY { d.growth_left -= 1; }
+    d.meta.tag[slot] = sd_h2(h);
+    d.meta.idx[slot] = d.entries.len as! u32;
     d.entries.push(sd_entry<V> { d.bytes.len as! u32, key.len as! u32, val });
-    for b in key { d.bytes.push(b); }
+    d.bytes.append(key);
 }
 
-// The number of entries.
 fn len<V>(d: string_dictionary<V>&) -> i64 { d.entries.len }
 
-// A reference to the value for key, or null.
 fn get<V>(d: string_dictionary<V>&, key: const u8[:]) -> V? {
     let e = sd_probe(d, key);
     if e < 0 { return null; }
@@ -108,69 +133,55 @@ fn get<V>(d: string_dictionary<V>&, key: const u8[:]) -> V? {
 
 fn contains<V>(d: string_dictionary<V>&, key: const u8[:]) -> bool { sd_probe(d, key) >= 0 }
 
-// Sets key to val; true if the key was new (it is then copied and goes last).
 fn insert<V>(d: string_dictionary<V>&, key: const u8[:], val: V) -> bool {
     sd_room(d);
     let h = hash(key);
-    let i = sd_slot(d, key, h);
-    let m = d.meta[i];
-    if m.tag != 0 {
-        let e = m.idx as i64;
-        // The whole entry, since `=` into a reference V would write its pointee (§3.8).
+    let slot = sd_find_insert(d, key, h);
+    if (d.meta.tag[slot] & 128) == 0 {
+        let e = d.meta.idx[slot] as i64;
         d.entries[e] = sd_entry<V> { d.entries[e].start, d.entries[e].len, val };
         return false;
     }
-    sd_add(d, i, h, key, val);
+    sd_add(d, slot, h, key, val);
     return true;
 }
 
-// The value for key, inserted as v0 first if absent.
 fn get_or_insert<V>(d: string_dictionary<V>&, key: const u8[:], v0: V) -> V& {
     sd_room(d);
     let h = hash(key);
-    let i = sd_slot(d, key, h);
-    if d.meta[i].tag == 0 { sd_add(d, i, h, key, v0); }
-    return d.entries[d.meta[i].idx as i64].val;
+    let slot = sd_find_insert(d, key, h);
+    if (d.meta.tag[slot] & 128) != 0 { sd_add(d, slot, h, key, v0); }
+    return d.entries[d.meta.idx[slot] as i64].val;
 }
 
-// F(val&) on the value for key, inserted as v0 first if absent.
 fn update<V, F>(d: string_dictionary<V>&, key: const u8[:], v0: V) {
     sd_room(d);
     let h = hash(key);
-    let i = sd_slot(d, key, h);
-    if d.meta[i].tag == 0 { sd_add(d, i, h, key, v0); }
-    F(&d.entries[d.meta[i].idx as i64].val);
+    let slot = sd_find_insert(d, key, h);
+    if (d.meta.tag[slot] & 128) != 0 { sd_add(d, slot, h, key, v0); }
+    F(&d.entries[d.meta.idx[slot] as i64].val);
 }
 
 // Removes key; true if it was there. The last entry moves into its place.
 fn remove<V>(d: string_dictionary<V>&, key: const u8[:]) -> bool {
-    if d.entries.len == 0 { return false; }
-    var i = sd_slot(d, key, hash(key));
-    let gone = d.meta[i];
-    if gone.tag == 0 { return false; }
-    let mask = d.meta.len - 1;
-    var j = i;
-    loop {
-        j = (j + 1) & mask;
-        let m = d.meta[j];
-        if m.tag == 0 { break; }
-        let h = (m.tag as i64) & mask;
-        // See `remove` of dictionary.goose: an entry whose home is not in (i, j] moves up.
-        if ((j - h) & mask) >= ((j - i) & mask) {
-            d.meta[i] = m;
-            i = j;
-        }
+    let slot = sd_find_slot(d, key, hash(key));
+    if slot < 0 { return false; }
+    let e = d.meta.idx[slot] as i64;
+    let base = slot & ~15;
+    if match_byte16(d.meta.tag, base, SD_EMPTY) != 0 {
+        d.meta.tag[slot] = SD_EMPTY;
+        d.growth_left += 1;
+    } else {
+        d.meta.tag[slot] = SD_DELETED;
     }
-    d.meta[i] = sd_meta { 0, 0 };
-    let e = gone.idx as i64;
     let last = d.entries.len - 1;
     if e != last {
-        // The last entry's index slot, found from its key's hash.
         let l = d.entries[last];
         let b = l.start as i64;
-        var q = (hash(d.bytes[b..b + l.len as i64]) & (mask as u64)) as i64;
-        while d.meta[q].tag == 0 || d.meta[q].idx as i64 != last { q = (q + 1) & mask; }
-        d.meta[q].idx = e as! u32;
+        let lkey = d.bytes[b..b + l.len as i64];
+        let lslot = sd_find_slot(d, lkey, hash(lkey));
+        assert(lslot >= 0);
+        d.meta.idx[lslot] = e as! u32;
         d.entries[e] = l;
     }
     d.entries.pop();
@@ -178,18 +189,17 @@ fn remove<V>(d: string_dictionary<V>&, key: const u8[:]) -> bool {
 }
 
 fn clear<V>(d: string_dictionary<V>&) {
-    for &m in d.meta { m.tag = 0; }
+    for i in 0..d.meta.len { d.meta.tag[i] = SD_EMPTY; }
+    d.growth_left = sd_max_load(d.meta.len);
     d.entries.clear();
     d.bytes.clear();
 }
 
-// Room for n entries without growing the index.
 fn reserve<V>(d: string_dictionary<V>&, n: i64) {
-    let need = max(next_pow2((n * 3 + 1) / 2), 8);
-    if need > d.meta.len { sd_grow(d, need); }
+    let need = max(next_pow2((n * 8 + 6) / 7), 16);
+    if need > d.meta.len { sd_rehash(d, need); }
 }
 
-// F(key, val&) for every entry, in insertion order (until a remove).
 fn each<V, F>(d: string_dictionary<V>&) {
     for &e in d.entries {
         let b = e.start as i64;

@@ -132,3 +132,76 @@ fn release_all<T, F>(pool: slot_pool<T>&) {
     while pool.items.len > 0 { F(pool.items.pop()); }
     pool.free_slots.clear();
 }
+
+// ============================================================================
+// 2-Level 64-Way Free-Bitmap Pool (`bitmap_pool<T>`):
+//   - 1.016 bits/slot free metadata (64x smaller than i64 freelist)
+//   - O(1) lowest-free-slot allocation via `ctz` (keeps working set cache-dense)
+//   - O(live) active-slot sweep skipping 64 empty slots per cycle via `~l0[wi]`
+// ============================================================================
+
+root struct bitmap_pool<T> {
+    items: T[>..] = [],
+    sealed l0: u64[>..] = [],   // bit b of l0[w] == 1 iff slot (w*64 + b) is FREE
+    sealed l1: u64[>..] = [],   // bit j of l1[g] == 1 iff l0[g*64 + j] != 0
+    sealed live: i64 = 0,
+}
+
+fn bp_alloc<T>(p: bitmap_pool<T>&, value: T) -> i64 {
+    for g in 0..p.l1.len {
+        let m1 = p.l1[g];
+        if m1 == 0 { continue; }
+        let j = ctz(m1);
+        let wi = g * 64 + j;
+        let m0 = p.l0[wi];
+        let b = ctz(m0);
+        let slot = wi * 64 + b;
+        let nm0 = m0 & ~((1 as u64) << (b as! u64));
+        p.l0[wi] = nm0;
+        if nm0 == 0 { p.l1[g] = m1 & ~((1 as u64) << (j as! u64)); }
+        p.items[slot] .= value;
+        p.live += 1;
+        return slot;
+    }
+    let slot = p.items.len;
+    p.items.push(value);
+    let wi = slot / 64;
+    if wi >= p.l0.len { p.l0.push(0); }
+    let g = wi / 64;
+    if g >= p.l1.len { p.l1.push(0); }
+    p.live += 1;
+    return slot;
+}
+
+fn bp_free<T>(p: bitmap_pool<T>&, slot: i64) {
+    if slot < 0 || slot >= p.items.len { abort("bitmap_pool.bp_free: slot out of range"); }
+    let wi = slot / 64;
+    let bit = (1 as u64) << ((slot % 64) as! u64);
+    if (p.l0[wi] & bit) != 0 { return; }
+    p.l0[wi] |= bit;
+    let g = wi / 64;
+    p.l1[g] |= (1 as u64) << ((wi % 64) as! u64);
+    p.live -= 1;
+}
+
+fn bp_is_live<T>(p: const bitmap_pool<T>&, slot: i64) -> bool {
+    if slot < 0 || slot >= p.items.len { return false; }
+    return ((p.l0[slot / 64] >> ((slot % 64) as! u64)) & 1) == 0;
+}
+
+// Visits every live slot index in ascending order, skipping 64 empty slots per cycle.
+fn bp_each_live<T, F>(p: bitmap_pool<T>&) {
+    let n = p.items.len;
+    for wi in 0..p.l0.len {
+        let base = wi * 64;
+        if base >= n { break; }
+        let rem = n - base;
+        let valid: u64 = if rem >= 64 { ~0 } else { ((1 as u64) << (rem as! u64)) - 1 };
+        var live_bits = (~p.l0[wi]) & valid;
+        while live_bits != 0 {
+            let slot = base + ctz(live_bits);
+            F(slot, p.items[slot]);
+            live_bits &= live_bits - 1;
+        }
+    }
+}
