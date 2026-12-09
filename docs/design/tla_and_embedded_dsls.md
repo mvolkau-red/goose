@@ -19,7 +19,9 @@ The Goose-hosted TLA+ toolchain (interpreter `tlc` + partial-evaluating `tla2goo
 compiler, runnable standalone or via `#insert #run`) matches TLC's exact generated/distinct state
 counts across **88/88** real-world `.cfg` specs (including 22 `SYMMETRY` configs and 16+ temporal
 liveness configs) and **593/594** seeded mutants (the lone difference is a same-depth multi-violation
-tie). On a 12.1M-transition / 1.91M-state / 22-variable / 6-instanced-module refinement model:
+tie). Correction (2026-12-09): a `SYMMETRY` over a union of `Permutations` sets reduced by the listed
+permutations only, fewer orbits merged than TLC (8 states where TLC finds 7); fixed, see
+`docs/fork_changes.md`, Fixes and tools. On a 12.1M-transition / 1.91M-state / 22-variable / 6-instanced-module refinement model:
 - **TLC:** 23m16s (1w) / 7m29s (12w), 3.5 GB heap
 - **Goose interpreter:** ~4.5–6 min (1w) / 83s (12w), 234–361 MB RSS
 - **Goose compiled Tier 2:** **5.60s (1w) / 2.68s (8w)**, 183–435 MB RSS (**~110–250x** faster than 1w TLC)

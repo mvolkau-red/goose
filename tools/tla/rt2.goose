@@ -2,6 +2,14 @@
 import std;
 import vals;
 
+// A value does not fit the shape tla2goose read off TypeOK (a key outside a function's domain, an
+// element outside a set's universe): this run would not give TLC's result, so stop with exit code 4,
+// on which the caller runs the tier-1 checker, which assumes no shape.
+fn shape_escape(what: const u8[:]) {
+    print("shape escape: ", what);
+    exit(4);
+}
+
 // Index of element id `x` in sorted universe set `u`, or -1 if absent.
 fn rt_kpos(u: i64, x: i64) -> i64 {
     var lo: i64 = 0;

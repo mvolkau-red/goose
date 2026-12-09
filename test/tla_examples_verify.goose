@@ -19,10 +19,42 @@ fn write_pair(dir: const u8[:], name: const u8[:], tla: const u8[:], cfg: const 
     let _ = write_file(cfg_p, cfg);
 }
 
+// A relation over two sets of model values, grown one pair at a time (module name `m`).
+fn pairs_tla(m: const u8[:]) -> u8[>..] {
+    return str("---- MODULE ", m, " ----\nEXTENDS TLC\nCONSTANTS A, B\nVARIABLES r\nTypeOK == r \\subseteq A \\X B\n",
+               "Init == r = {}\nNext == \\E a \\in A, b \\in B : r' = r \\cup {<<a, b>>}\n",
+               "Sym == Permutations(A) \\cup Permutations(B)\nSpec == Init /\\ [][Next]_r\n====\n");
+}
+
+// tla2goose, then goose build -O0, then the checker: its output, or "" with the failure in `why`.
+fn compiled_run(t2g: const u8[:], goose_exe: const u8[:], tla: const u8[:], cfg: const u8[:], gen_goose: const u8[:],
+                exe: const u8[:], why: u8[>..]&) -> u8[>..] {
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let argv_gen: const u8[:][] = [t2g, tla, cfg];
+    let cg = proc::run_args(argv_gen, out, err);
+    if cg != 0 { why.append(str("tla2goose code=", cg, " ", out, err)); return []; }
+    let _ = write_file(gen_goose, out);
+    out.clear(); err.clear();
+    let argv_build: const u8[:][] = [goose_exe, "build", "-O0", gen_goose, "-o", exe];
+    let cb = proc::run_args(argv_build, out, err);
+    let _ = fs::remove_tree(gen_goose);
+    if cb != 0 { why.append(str("goose build code=", cb, " ", out, err)); return []; }
+    out.clear(); err.clear();
+    let argv_run: const u8[:][] = [exe];
+    let cr = proc::run_args(argv_run, out, err);
+    if cr != 0 { why.append(str("checker code=", cr, " ", out, err)); return []; }
+    return out;
+}
+
 fn main() {
     let av = args();
     var tlc: u8[>..] = [];
     if av.len > 1 { tlc.append(av[1]); } else { tlc.append("build_win/tlc.exe"); }
+    var t2g: u8[>..] = [];
+    if av.len > 2 { t2g.append(av[2]); } else { t2g.append("build_win/tla2goose.exe"); }
+    var goose_exe: u8[>..] = [];
+    if av.len > 3 { goose_exe.append(av[3]); } else { goose_exe.append("build_win/goose.exe"); }
 
     var tmp_dir: u8[>..] = [];
     var td: u8[>..] = [];
@@ -180,6 +212,17 @@ Spec == Init /\ [][Next]_rmState
     test::check(t, "SYMMETRY preserves safety bug detection",
                 c2c == 12 && test::contains(out, "Consistent is violated"),
                 str("code=", c2c, " out=", out, err));
+
+    // 2d. SYMMETRY over two sets: TLC reduces by the group that Permutations(A) \cup Permutations(B)
+    // generates, which also swaps both at once. r grows a relation over A \X B: TLC finds 16 states,
+    // 7 under symmetry; reducing by the listed permutations alone found 8.
+    write_pair(tmp_dir, "Pairs", pairs_tla("Pairs"),
+               "SPECIFICATION Spec\nCONSTANTS A = {a1, a2}\n    B = {b1, b2}\nSYMMETRY Sym\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n", tla_p, cfg_p);
+    out.clear(); err.clear();
+    let c2d = proc::run3(tlc, tla_p, cfg_p, out, err);
+    test::check(t, "SYMMETRY Permutations(A) \\cup Permutations(B) = TLC's 7 distinct states",
+                c2d == 0 && test::contains(out, " 7 distinct states found"),
+                str("code=", c2d, " out=", out, err));
 
     // ---------------------------------------------------------------- 3. MissionariesAndCannibals (parameterized LET + \div)
     let mc_tla = """
@@ -400,14 +443,14 @@ Spec == Init /\ [][Next]_x
                "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", tla_p, cfg_p);
     let gen_goose = "tools/tla/_p20_t2g_div.goose";
     out.clear(); err.clear();
-    let argv7a: const u8[:][] = ["build_win/tla2goose.exe", tla_p, cfg_p];
+    let argv7a: const u8[:][] = [t2g, tla_p, cfg_p];
     let c7a = proc::run_args(argv7a, out, err);
     let _ = write_file(gen_goose, out);
     var gen_exe: u8[>..] = [];
     fs::join(gen_exe, tmp_dir, "t2g_div.exe");
     var bout: u8[>..] = [];
     var berr: u8[>..] = [];
-    let argv7b: const u8[:][] = ["build_win/goose.exe", "build", "-O0", gen_goose, "-o", gen_exe];
+    let argv7b: const u8[:][] = [goose_exe, "build", "-O0", gen_goose, "-o", gen_exe];
     let c7b = if c7a == 0 { proc::run_args(argv7b, bout, berr) } else { 1 };
     let _ = fs::remove_tree(gen_goose);
     var rout: u8[>..] = [];
@@ -417,6 +460,26 @@ Spec == Init /\ [][Next]_x
     test::check(t, "tla2goose compiles & runs \\div + CHECK_DEADLOCK FALSE + param LET",
                 c7a == 0 && c7b == 0 && c7c == 0 && test::contains(rout, "6 distinct states found"),
                 str("c7a=", c7a, " c7b=", c7b, " c7c=", c7c, " err=", err, berr, rerr, " rout=", rout));
+
+    // 7b. Tier 2 keeps a set over a constant universe as a bit mask; that code calls rt2's shape_escape.
+    write_pair(tmp_dir, "PairsT2", pairs_tla("PairsT2"),
+               "SPECIFICATION Spec\nCONSTANTS A = {a1, a2}\n    B = {b1, b2}\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n", tla_p, cfg_p);
+    var why7b: u8[>..] = [];
+    var exe7b: u8[>..] = [];
+    fs::join(exe7b, tmp_dir, "t2g_pairs.exe");
+    let out7b = compiled_run(t2g, goose_exe, tla_p, cfg_p, "tools/tla/_p20_t2g_pairs.goose", exe7b, why7b);
+    test::check(t, "tla2goose tier 2 compiles a set-valued variable (16 distinct states)",
+                test::contains(out7b, " 16 distinct states found"), str(why7b, out7b));
+
+    // 7c. SYMMETRY in a generated checker (tier 1): TLC's 7 distinct states, as in 2d.
+    write_pair(tmp_dir, "PairsSym", pairs_tla("PairsSym"),
+               "SPECIFICATION Spec\nCONSTANTS A = {a1, a2}\n    B = {b1, b2}\nSYMMETRY Sym\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n", tla_p, cfg_p);
+    var why7c: u8[>..] = [];
+    var exe7c: u8[>..] = [];
+    fs::join(exe7c, tmp_dir, "t2g_pairs_sym.exe");
+    let out7c = compiled_run(t2g, goose_exe, tla_p, cfg_p, "tools/tla/_p20_t2g_pairs_sym.goose", exe7c, why7c);
+    test::check(t, "tla2goose SYMMETRY = TLC's 7 distinct states",
+                test::contains(out7c, " 7 distinct states found"), str(why7c, out7c));
 
     let _ = fs::remove_tree(tmp_dir);
     let rc = test::finish(t, "tla_examples_verify");

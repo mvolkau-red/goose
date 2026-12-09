@@ -222,6 +222,7 @@ struct VInfo { slot: i64, shape: i64 }
 var vinfo: VInfo[>..<] = [];
 var vset: bool[>..<] = [];
 var tier: i64 = 2;
+var sym_ps: i64 = -1;        // the SYMMETRY set of permutations, or -1
 var ns: i64 = 0;               // slots in all
 
 let K_LOC = 4;     // x = a location in the state (see Loc): a variable, or a part of one
@@ -2692,6 +2693,18 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     v_empty = mk_set(tmp.len);
     libs_text.append(libs);
     load_model(spec, cfg);
+    if symmetry_def >= 0 {
+        // shortcut: the symmetry hash (engine's sym_fp) reads value ids, which tier 2's masks and
+        // spread functions are not, so a spec with SYMMETRY compiles to tier 1; upgrade by
+        // permuting tier-2 slots directly when a symmetric spec needs tier 2's speed.
+        tier = 1;
+        sym_ps = eval(defs[symmetry_def].body, -1);
+        if vk(sym_ps) != V_SET { fail(nodes[defs[symmetry_def].body].line, "SYMMETRY must evaluate to a set of permutations"); }
+        for i in 0..vlen(sym_ps) {
+            if vk(velem(sym_ps, i)) != V_FUN { fail(nodes[defs[symmetry_def].body].line, "SYMMETRY element is not a function"); }
+        }
+        use_id(sym_ps);
+    }
     layout_vars();
     g_unroll = unroll;
     g_all = (((1 as u64) << (nv as! u64)) - 1);
@@ -2919,9 +2932,10 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         }
     }
     head.append("}\n");
-    head.append("\nfn hook_constraint() -> bool { return true; }\nfn hook_view() -> u64 { return 0; }\nfn hook_sym_fp(st: i64[:]) -> u64 { return 0; }\nfn hook_alias(row: i64[:]) -> bool { return false; }\nfn checker_main() {\n");
+    head.append("\nfn hook_constraint() -> bool { return true; }\nfn hook_view() -> u64 { return 0; }\nfn hook_sym_fp(st: i64[:]) -> u64 { return sym_fp(st); }\nfn hook_alias(row: i64[:]) -> bool { return false; }\nfn checker_main() {\n");
     if !check_deadlock { head.append("check_deadlock = false;\n"); }
     head.append("let av = args();\nv_false = intern(V_BOOL, 0, 0);\nv_true = intern(V_BOOL, 1, 0);\nv_empty = mk_set(tmp.len);\nsetup_values();\n");
+    if sym_ps >= 0 { format(head, "let sym_err = sym_load(c", sym_ps, ");\nif sym_err.len > 0 { print(sym_err); exit(2); }\n"); }
     format(head, "nv = ", ns, ";\nfor v in 0..nv { cur.push(-1); nxt.push(-1); }\n");
     for s in 0..ns { raw_slot_mark.push(false); slot_w.push(if tier >= 2 { idbits } else { 32 }); }
     for v in 0..nv { mark_raw(vinfo[v].shape, vinfo[v].slot); }

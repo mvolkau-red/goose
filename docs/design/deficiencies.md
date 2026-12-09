@@ -134,6 +134,9 @@ line says where it showed up. Ordered by area; within an area, the most limiting
    skip BFS, and generated code carries no contracts.
 5. **Refused `qput` return value** can be silently dropped when `qlimit` is set
    (see `research_linear_capability_types.md`); motivates a `@must_use` check.
+6. **`SYMMETRY` limits:** a spec with `SYMMETRY` compiles to tier 1, since the orbit hash reads value
+   ids and not tier-2 masks and slots; permutation sets over overlapping domains are refused (unions
+   of `Permutations` over disjoint sets are the supported, common case).
 
 ## Process and infrastructure
 

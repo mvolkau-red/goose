@@ -221,6 +221,130 @@ fn state_hash(s: i64[:]) -> u64 {
     return h;
 }
 
+// ---------------------------------------------------------------- symmetry
+// SYMMETRY reduces a state to one fingerprint per orbit: the least hash of the state under every
+// permutation of the group. Shared by the interpreter and the generated checkers (tier 1, whose
+// state slots are value ids).
+var sym_perms: i64[>..] = [];
+
+// perm_val_hash of a set or function value v under permutation pi is at sym_memo[v * (perms + 1) + pi + 1]
+// (0: not yet). Values are hash-consed, so a state shares most of its sub-values with the states before
+// it, and without the memo each state rehashes its whole value tree once per permutation (3x slower
+// on an 834k-state model with 4 permutations). Each worker keeps its own copy, like every global.
+// shortcut: 8 bytes per value per permutation, so only below SYM_MEMO_MAX permutations; a hash map
+// keyed by (value, permutation) would bound it when a model with many permutations is slow.
+let SYM_MEMO_MAX = 32;
+var sym_memo: u64[>..] = [];
+
+// Order-free structural hash of value `v` under permutation pi (an index of sym_perms), or under the
+// identity when pi < 0. The identity must hash with this same function, or a state and its image would
+// not get the same least hash.
+recursive fn perm_val_hash(v: i64, pi: i64) -> u64 {
+    let pv = if pi >= 0 { fun_at(sym_perms[pi], v) } else { -1 };
+    if pv >= 0 { return struct_hash(pv); }
+    let k = vk(v);
+    if k != V_SET && k != V_FUN { return struct_hash(v); }
+    let memo = sym_perms.len < SYM_MEMO_MAX;
+    let at = v * (sym_perms.len + 1) + pi + 1;
+    if memo && at < sym_memo.len && sym_memo[at] != 0 { return sym_memo[at]; }
+    var h = hash_mix((k as! u64) + 101);
+    if k == V_SET {
+        var acc: u64 = 0;
+        for i in 0..vlen(v) { acc += hash_mix(perm_val_hash(velem(v, i), pi)); }
+        h = hash_mix(h ^ acc);
+    } else {
+        var acc: u64 = 0;
+        for i in 0..vlen(v) / 2 {
+            acc += hash_mix(perm_val_hash(velem(v, 2 * i), pi) * 31 ^ perm_val_hash(velem(v, 2 * i + 1), pi));
+        }
+        h = hash_mix(h ^ acc);
+    }
+    if memo {
+        while sym_memo.len <= at { sym_memo.push(0); }
+        sym_memo[at] = h | 1;
+    }
+    return h | 1;
+}
+
+// The fingerprint of state st under SYMMETRY, or 0 without one.
+fn sym_fp(st: i64[:]) -> u64 {
+    if sym_perms.len == 0 { return 0; }
+    var best: u64 = 0;
+    for pi in -1..sym_perms.len {
+        var h: u64 = 17;
+        for v in 0..st.len { h = hash_mix(h ^ perm_val_hash(st[v], pi)); }
+        let fp = h | 1;
+        if pi < 0 || fp < best { best = fp; }
+    }
+    // the least of n hashes is skewed small, and the seen set places a fingerprint by its top bits:
+    // unmixed, every state of a symmetric model probed from the first slots of the table
+    return hash_mix(best) | 1;
+}
+
+// The domain of function f, as a set value.
+fn fun_dom(f: i64) -> i64 {
+    let mark = tmp.len;
+    for i in 0..vlen(f) / 2 { tmp.push(velem(f, 2 * i)); }
+    return mk_set(mark);
+}
+
+// Fills sym_perms with the group the permutations in set ps generate, as TLC reduces by it: "" or
+// what is wrong. `Permutations(A) \cup Permutations(B)` lists the permutations of A and of B, not
+// their products, so without this a state and its image under a product got two fingerprints.
+// shortcut: takes ps as groups over pairwise disjoint domains (unions of Permutations) and multiplies
+// them; overlapping domains fail, upgrade to a generic closure when a spec needs one.
+fn sym_load(ps: i64) -> const u8[:] {
+    sym_perms.clear();
+    sym_memo.clear();
+    // group the permutations by their domain: run r holds members[off[r]..off[r + 1]]
+    var run_dom: i64[>..] = [];
+    var perm_run: i64[>..] = [];
+    for i in 0..vlen(ps) {
+        let d = fun_dom(velem(ps, i));
+        var r: i64 = 0;
+        while r < run_dom.len && run_dom[r] != d { r += 1; }
+        if r == run_dom.len { run_dom.push(d); }
+        perm_run.push(r);
+    }
+    let nr = run_dom.len;
+    for a in 0..nr {
+        for b in a + 1..nr {
+            for j in 0..vlen(run_dom[a]) {
+                if set_has(run_dom[b], velem(run_dom[a], j)) { return "SYMMETRY over overlapping sets is not supported"; }
+            }
+        }
+    }
+    var off: i64[>..] = [];
+    for r in 0..nr + 1 { off.push(0); }
+    for r in perm_run { off[r + 1] += 1; }
+    for r in 0..nr { off[r + 1] += off[r]; }
+    var fill: i64[>..] = [];
+    var members: i64[>..] = [];
+    for r in 0..nr { fill.push(off[r]); }
+    for i in 0..vlen(ps) { members.push(0); }
+    for i in 0..vlen(ps) { members[fill[perm_run[i]]] = velem(ps, i); fill[perm_run[i]] += 1; }
+    // every product of one permutation per run (mixed-radix counter idx)
+    var idx: i64[>..] = [];
+    for r in 0..nr { idx.push(0); }
+    while true {
+        let mark = tmp.len;
+        for r in 0..nr {
+            let p = members[off[r] + idx[r]];
+            for j in 0..vlen(p) { tmp.push(velem(p, j)); }
+        }
+        sym_perms.push(mk_fun(mark));
+        var r: i64 = 0;
+        while r < nr {
+            idx[r] += 1;
+            if off[r] + idx[r] < off[r + 1] { break; }
+            idx[r] = 0;
+            r += 1;
+        }
+        if r == nr { break; }
+    }
+    return "";
+}
+
 fn state_fp(s: i64[:]) -> u64 {
     let vh_fp = hook_view();
     if vh_fp != 0 { return vh_fp | 1; }

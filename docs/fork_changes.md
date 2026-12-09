@@ -65,7 +65,8 @@ measured with `bench/compile_cost.py`.
   `ModelValue`, `Sequences`, `Bags`, `FiniteSets!IsFiniteSet`, `TLC!{:>, @@, Permutations, SortSeq, Print, PrintT, Assert, RandomElement}`,
   floor `\div`, Euclidean `%`, `^`, `Int`, parameterized `LET`, multi-binder functions, tuple destructuring,
   `LOCAL`, `CONSTRAINT`/`ACTION_CONSTRAINT`/`POSTCONDITION`/`VIEW`/`CHECK_DEADLOCK`/`ALIAS`,
-  zero-alloc canonical `SYMMETRY` (Burnside-exact 288 → 80 on 3-RM TwoPhase), `\* @sometimes` reachability,
+  `SYMMETRY` by the group the listed permutations generate, as TLC (Burnside-exact 288 → 80 on 3-RM
+  TwoPhase, unions of `Permutations` sets), also compiled by `tla2goose` (tier 1), `\* @sometimes` reachability,
   `--simulate`, `--trace`, `--emit-test` replay, plus `tla2goose.goose` Tier-2 compiler & `--contracts`
   emitting `\* @type:`-typed pure Goose inductive invariants proved by Z3).
 
@@ -237,6 +238,19 @@ measured with `bench/compile_cost.py`.
   upstream changed since the last check).
 - Concurrency fixes: atomic `#run` cache publish with torn-entry rejection, git package update by
   swapping in a fresh checkout, documented queue-addressee pitfall.
+- TLA+ checker (2026-12-09), found by checking external specs against TLC:
+  - `SYMMETRY Permutations(A) ∪ Permutations(B)` reduced by the listed permutations only, not by their
+    products as TLC does, so symmetric states stayed apart (8 distinct states where TLC finds 7). The
+    group is now built once (`sym_load` in `engine.goose`, shared by `tlc` and generated checkers).
+  - The orbit fingerprint was the least of n hashes, skewed small, and the seen set places a
+    fingerprint by its top bits: every state probed from the first slots. It is remixed now, and the
+    per-permutation value hashes are memoized. A symmetric 834k-state model: 550 s before, 17 s now
+    (TLC 57 s).
+  - `tla2goose` ignored `SYMMETRY` (a stub hook); it now compiles it through tier 1.
+  - Tier-2 code for a set kept as a bit mask called `shape_escape`, which no module defined, so such
+    checkers did not build; `rt2.goose` defines it (exit 4: rerun at tier 1).
+  - Tests: `tla_examples_verify` 2d (union symmetry, interpreter), 7b (tier-2 set), 7c (compiled
+    symmetry).
 
 ## Next
 

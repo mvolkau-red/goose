@@ -156,43 +156,7 @@ recursive fn hook_view() -> u64 {
     return struct_hash(v) | 1;
 }
 
-var sym_perms: i64[>..] = [];
-
-// Order-free structural hash of value `v` under permutation function `p` (zero allocations).
-recursive fn perm_val_hash(v: i64, p: i64) -> u64 {
-    let pv = fun_at(p, v);
-    if pv >= 0 { return struct_hash(pv); }
-    let k = vk(v);
-    if k != V_SET && k != V_FUN { return struct_hash(v); }
-    var h = hash_mix((k as! u64) + 101);
-    if k == V_SET {
-        var acc: u64 = 0;
-        for i in 0..vlen(v) { acc += hash_mix(perm_val_hash(velem(v, i), p)); }
-        h = hash_mix(h ^ acc);
-    } else {
-        var acc: u64 = 0;
-        for i in 0..vlen(v) / 2 {
-            acc += hash_mix(perm_val_hash(velem(v, 2 * i), p) * 31 ^ perm_val_hash(velem(v, 2 * i + 1), p));
-        }
-        h = hash_mix(h ^ acc);
-    }
-    return h | 1;
-}
-
-fn hook_sym_fp(st: i64[:]) -> u64 {
-    if sym_perms.len == 0 { return 0; }
-    var h0: u64 = 17;
-    for v in 0..st.len { h0 = hash_mix(h0 ^ struct_hash(st[v])); }
-    var best: u64 = h0 | 1;
-    for pi in 0..sym_perms.len {
-        let p = sym_perms[pi];
-        var h: u64 = 17;
-        for v in 0..st.len { h = hash_mix(h ^ perm_val_hash(st[v], p)); }
-        let fp = h | 1;
-        if fp < best { best = fp; }
-    }
-    return best;
-}
+fn hook_sym_fp(st: i64[:]) -> u64 { return sym_fp(st); }
 
 recursive fn hook_alias(row: i64[:]) -> bool {
     if alias_def < 0 { return false; }
@@ -593,8 +557,9 @@ fn main() {
         for i in 0..vlen(ps) {
             let p = velem(ps, i);
             if vk(p) != V_FUN { fail(nodes[defs[symmetry_def].body].line, "SYMMETRY element is not a function"); }
-            sym_perms.push(p);
         }
+        let err = sym_load(ps);
+        if err.len > 0 { fail(nodes[defs[symmetry_def].body].line, err); }
     }
     load_temporal();
     live_checks = lps.len;
