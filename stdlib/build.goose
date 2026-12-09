@@ -84,28 +84,22 @@ fn load_manifest(d: Dag&, path: const u8[:]) {
     d.cache_hash.clear();
     var text: u8[>..] = [];
     if !read_file(path, text) { return; }
-    var pos: i64 = 0;
-    while pos < text.len {
-        let nl = find_byte(text[pos..], '\n');
-        let eol = if nl < 0 { text.len } else { pos + nl };
-        let trel = find_byte(text[pos..eol], '\t');
-        if trel >= 0 {
-            let tab = pos + trel;
-            let noff, nlen = push_str(d, text[pos..tab]);
+    each_split(text, '\n') { line =>
+        let tab = find_byte(line, '\t');
+        if tab >= 0 {
+            let noff, nlen = push_str(d, line[..tab]);
             d.cache_name_off.push(noff);
             d.cache_name_len.push(nlen);
-            let hval, _ = parse_uint(trim(text[tab + 1..eol]));
+            let hval, _ = parse_uint(trim(line[tab + 1..]));
             d.cache_hash.push(hval);
         }
-        pos = if eol < text.len { eol + 1 } else { eol };
-    }
+    };
 }
 
 fn save_manifest(d: Dag&, path: const u8[:]) -> bool {
     var out: u8[>..] = [];
     for i in 0..d.name_off.len {
-        let nm = d.buf[d.name_off[i]..d.name_off[i] + d.name_len[i]];
-        format(out, nm, "\t", d.key_hash[i], "\n");
+        format(out, target_name(d, i), "\t", d.key_hash[i], "\n");
     }
     return write_file(path, out);
 }
@@ -146,7 +140,7 @@ fn topo_order(d: Dag&, order: i64[>..]&) -> bool {
 }
 
 fn compute_key(d: Dag&, t: i64) -> u64 {
-    var h: u64 = hash(d.buf[d.cmd_off[t]..d.cmd_off[t] + d.cmd_len[t]]);
+    var h: u64 = hash(target_cmd(d, t));
     for e in 0..d.dep_from.len {
         if d.dep_from[e] == t { h = hash_combine(h, d.key_hash[d.dep_to[e]]); }
     }
@@ -182,8 +176,7 @@ fn plan(d: Dag&, manifest_path: const u8[:], order: i64[>..]&) -> bool {
         let h = compute_key(d, t);
         d.key_hash[t] = h;
         // Check if cached hash matches AND all declared outputs exist.
-        let nm = d.buf[d.name_off[t]..d.name_off[t] + d.name_len[t]];
-        let prev, hit = cached_hash_of(d, nm);
+        let prev, hit = cached_hash_of(d, target_name(d, t));
         var outs_ok = true;
         for k in 0..d.out_tgt.len {
             if d.out_tgt[k] != t { continue; }

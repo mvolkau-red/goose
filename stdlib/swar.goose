@@ -202,26 +202,5 @@ pure fn select64(w: u64, k: u64) -> u64 {
     return (byte_idx as! u64) * 8 + bit;
 }
 
-// Host SIMD scanners & universal 16-byte shuffle (SSE2/SSSE3/NEON, exposed to AOT + TinyCC JIT).
-pure extern fn html_escape_scan(s: const u8[:]) -> i64 = "gs_html_escape_scan";
-pure extern fn http_find_crlf(s: const u8[:]) -> i64 = "gs_http_find_crlf";
+// Universal 16-byte SIMD LUT shuffle (SSSE3 pshufb / NEON vqtbl1q / portable fallback).
 extern fn lut16(lut: const u8[:], idx: const u8[:], out: u8[:]) = "gs_lut16";
-
-// Fast hex encoder powered by `swar::lut16` (`pshufb` 16 bytes -> 32 hex chars per call).
-fn hex_encode_lut16(src: const u8[:], out: u8[>..]&) {
-    let hex_lut = "0123456789abcdef";
-    var nibs: u8[64] = [0; 64];
-    var enc:  u8[64] = [0; 64];
-    var i:    i64    = 0;
-    while i < src.len {
-        let chunk = min(32, src.len - i);
-        for k in 0..chunk {
-            let b = src[i + k];
-            nibs[k * 2] = b >> 4;
-            nibs[k * 2 + 1] = b & 15;
-        }
-        lut16(hex_lut, nibs[..chunk * 2], enc[..chunk * 2]);
-        out.append(enc[..chunk * 2]);
-        i += chunk;
-    }
-}

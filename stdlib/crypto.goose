@@ -1,14 +1,19 @@
 // Pure-Goose web cryptography & protocol helpers:
 //   - FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256
 //   - Constant-time comparison (`ct_eq`)
-//   - RFC 4648 Base64URL (unpadded, for JWT & ACME JWS)
 //   - HS256 JWT sign & verify (RealWorld Conduit auth)
 //   - Salted iterated SHA-256 password hashing
 //   - HTTP ETag & ACME JWS envelope builder
 import std;
 import swar;
+import base64;
 
 namespace crypto;
+
+const SHA256_IV: u32[8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
 
 const SHA256_K: u32[64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -80,15 +85,26 @@ pure fn sha256_finish(h0: u32[8], msg: const u8[:], total_len: i64) -> u8[32] {
 
 // Computes raw 32-byte SHA-256 digest of `msg`.
 pure fn sha256(msg: const u8[:]) -> u8[32] {
-    let iv: u32[8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    return sha256_finish(iv, msg, msg.len);
+    return sha256_finish(SHA256_IV, msg, msg.len);
 }
 
+// Fast hex encoder powered by `swar::lut16` (`pshufb` 16 bytes -> 32 hex chars per call).
 fn to_hex(bytes: const u8[:], out: u8[>..]&) {
-    swar::hex_encode_lut16(bytes, out);
+    let hex_lut = "0123456789abcdef";
+    var nibs: u8[64] = [0; 64];
+    var enc:  u8[64] = [0; 64];
+    var i:    i64    = 0;
+    while i < bytes.len {
+        let chunk = min(32, bytes.len - i);
+        for k in 0..chunk {
+            let b = bytes[i + k];
+            nibs[k * 2] = b >> 4;
+            nibs[k * 2 + 1] = b & 15;
+        }
+        swar::lut16(hex_lut, nibs[..chunk * 2], enc[..chunk * 2]);
+        out.append(enc[..chunk * 2]);
+        i += chunk;
+    }
 }
 
 fn sha256_hex(msg: const u8[:], out: u8[>..]&) {
@@ -115,11 +131,7 @@ pure fn hmac_sha256(key: const u8[:], msg: const u8[:]) -> u8[32] {
     }
     var ipad: u8[64] = [0; 64];
     for i in 0..64 { ipad[i] = kblk[i] ^ 0x36; }
-    let iv: u32[8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let ih = sha256_finish(sha256_block(iv, ipad[..], 0), msg, 64 + msg.len);
+    let ih = sha256_finish(sha256_block(SHA256_IV, ipad[..], 0), msg, 64 + msg.len);
 
     var outer: u8[96] = [0; 96];
     for i in 0..64 { outer[i] = kblk[i] ^ 0x5c; }
@@ -127,79 +139,16 @@ pure fn hmac_sha256(key: const u8[:], msg: const u8[:]) -> u8[32] {
     return sha256(outer[..]);
 }
 
-// RFC 4648 Base64URL without '=' padding (JWT & ACME JWS).
-fn base64url_encode(src: const u8[:], out: u8[>..]&) {
-    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    var i: i64 = 0;
-    while i + 3 <= src.len {
-        let v: u32 = ((src[i] as u32) << 16) | ((src[i + 1] as u32) << 8) | src[i + 2];
-        out.push(alpha[(v >> 18) & 63]);
-        out.push(alpha[(v >> 12) & 63]);
-        out.push(alpha[(v >> 6) & 63]);
-        out.push(alpha[v & 63]);
-        i += 3;
-    }
-    let rem = src.len - i;
-    if rem == 1 {
-        let v: u32 = (src[i] as u32) << 16;
-        out.push(alpha[(v >> 18) & 63]);
-        out.push(alpha[(v >> 12) & 63]);
-    } else if rem == 2 {
-        let v: u32 = ((src[i] as u32) << 16) | ((src[i + 1] as u32) << 8);
-        out.push(alpha[(v >> 18) & 63]);
-        out.push(alpha[(v >> 12) & 63]);
-        out.push(alpha[(v >> 6) & 63]);
-    }
-}
-
-pure fn b64url_val(c: u8) -> i64 {
-    if c >= 'A' && c <= 'Z' { return c - 'A'; }
-    if c >= 'a' && c <= 'z' { return c - 'a' + 26; }
-    if c >= '0' && c <= '9' { return c - '0' + 52; }
-    if c == '-' { return 62; }
-    if c == '_' { return 63; }
-    return -1;
-}
-
-fn base64url_decode(src: const u8[:], out: u8[>..]&) -> bool {
-    let start = out.len;
-    var i: i64 = 0;
-    while i < src.len {
-        let rem = src.len - i;
-        if rem == 1 { out.resize(start, 0); return false; }
-        let a = b64url_val(src[i]);
-        let b = b64url_val(src[i + 1]);
-        if a < 0 || b < 0 { out.resize(start, 0); return false; }
-        out.push((((a << 2) | (b >> 4)) & 255) as! u8);
-        if rem == 2 {
-            if (b & 15) != 0 { out.resize(start, 0); return false; }
-        } else {
-            let c = b64url_val(src[i + 2]);
-            if c < 0 { out.resize(start, 0); return false; }
-            out.push(((((b & 15) << 4) | (c >> 2)) & 255) as! u8);
-            if rem == 3 {
-                if (c & 3) != 0 { out.resize(start, 0); return false; }
-            } else {
-                let d = b64url_val(src[i + 3]);
-                if d < 0 { out.resize(start, 0); return false; }
-                out.push(((((c & 3) << 6) | d) & 255) as! u8);
-            }
-        }
-        i += 4;
-    }
-    return true;
-}
-
 // Signs an HS256 JWT (`header.payload.sig`) for Conduit authentication.
 fn jwt_sign_hs256(payload_json: const u8[:], secret: const u8[:], out: u8[>..]&) {
     let hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
     let start = out.len;
-    base64url_encode(hdr, out);
+    base64::encode_url(out, hdr);
     out.push('.');
-    base64url_encode(payload_json, out);
+    base64::encode_url(out, payload_json);
     let mac = hmac_sha256(secret, out[start..]);
     out.push('.');
-    base64url_encode(mac[..], out);
+    base64::encode_url(out, mac[..]);
 }
 
 // Checks that a JSON object header has `"alg": "HS256"` (not merely `"HS256"` anywhere).
@@ -232,28 +181,14 @@ fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], payload_out: u8[>..
     let dot2 = dot1 + 1 + d2_rel;
     if dot2 + 1 >= token.len || find_byte(token[dot2 + 1..], '.') >= 0 { return false; }
     var hdr: u8[>..] = [];
-    if !base64url_decode(token[..dot1], hdr) { return false; }
+    if !base64::decode_url(hdr, token[..dot1]) { return false; }
     if !jwt_hdr_is_hs256(hdr) { return false; }
     let mac = hmac_sha256(secret, token[..dot2]);
-    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    var expected_sig: u8[43] = [0; 43];
-    var ei:           i64    = 0;
-    var mi:           i64    = 0;
-    while mi + 3 <= 32 {
-        let v: u32 = ((mac[mi] as u32) << 16) | ((mac[mi + 1] as u32) << 8) | mac[mi + 2];
-        expected_sig[ei] = alpha[(v >> 18) & 63];
-        expected_sig[ei + 1] = alpha[(v >> 12) & 63];
-        expected_sig[ei + 2] = alpha[(v >> 6) & 63];
-        expected_sig[ei + 3] = alpha[v & 63];
-        mi += 3; ei += 4;
-    }
-    let vtail: u32 = ((mac[30] as u32) << 16) | ((mac[31] as u32) << 8);
-    expected_sig[40] = alpha[(vtail >> 18) & 63];
-    expected_sig[41] = alpha[(vtail >> 12) & 63];
-    expected_sig[42] = alpha[(vtail >> 6) & 63];
-    if !ct_eq(token[dot2 + 1..], expected_sig[..]) { return false; }
+    var expected_sig: u8[>..] = [];
+    base64::encode_url(expected_sig, mac[..]);
+    if !ct_eq(token[dot2 + 1..], expected_sig) { return false; }
     payload_out.clear();
-    return base64url_decode(token[dot1 + 1..dot2], payload_out);
+    return base64::decode_url(payload_out, token[dot1 + 1..dot2]);
 }
 
 // Salted iterated HMAC-SHA256 password hash (`pbkdf-lite` for Conduit user auth).
@@ -273,14 +208,7 @@ fn password_hash(password: const u8[:], salt: const u8[:], rounds: i64, out: u8[
 
 fn password_verify(password: const u8[:], stored: const u8[:], rounds: i64) -> bool {
     if rounds < 1 { return false; }
-    var sep: i64 = -1;
-    var pos: i64 = 0;
-    while pos < stored.len {
-        let hit = find_byte(stored[pos..], '$');
-        if hit < 0 { break; }
-        sep = pos + hit;
-        pos = sep + 1;
-    }
+    let sep = rfind(stored, "$");
     if sep <= 0 { return false; }
     var check: u8[>..] = [];
     password_hash(password, stored[..sep], rounds, check);
@@ -299,13 +227,13 @@ fn etag_for(body: const u8[:], out: u8[>..]&) {
 fn acme_jws_envelope(protected_json: const u8[:], payload_json: const u8[:],
                      key_secret: const u8[:], out: u8[>..]&) {
     var sign_in: u8[>..] = [];
-    base64url_encode(protected_json, sign_in);
+    base64::encode_url(sign_in, protected_json);
     let prot_end = sign_in.len;
     sign_in.push('.');
     let pay_start = sign_in.len;
-    base64url_encode(payload_json, sign_in);
+    base64::encode_url(sign_in, payload_json);
     let mac = hmac_sha256(key_secret, sign_in);
     var sig_b64: u8[>..] = [];
-    base64url_encode(mac[..], sig_b64);
+    base64::encode_url(sig_b64, mac[..]);
     format(out, "{\"protected\":\"", sign_in[0..prot_end], "\",\"payload\":\"", sign_in[pay_start..], "\",\"signature\":\"", sig_b64, "\"}");
 }

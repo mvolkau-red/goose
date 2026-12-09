@@ -48,10 +48,12 @@ pure fn op_cost(op: u8) -> i64 {
     };
 }
 
+const FLAG_CONST: u8 = 1;
+const FLAG_BOOL:  u8 = 2;
+
 root struct EGraph {
     parent:    u32[>..]               = [],
-    has_const: u8[>..]                = [],
-    is_bool:   u8[>..]                = [],
+    flags:     u8[>..]                = [],
     const_val: i64[>..]               = [],
     nodes:     ENode[>..]             = [],
     node_cls:  u32[>..]               = [],
@@ -86,10 +88,12 @@ fn add(g: EGraph&, raw: ENode) -> u32 {
     if existing != null { return find(g, existing); }
     let cls = g.parent.len as! u32;
     g.parent.push(cls);
-    g.has_const.push(if n.op == OP_CONST { 1 } else { 0 });
-    let bflag: u8 = if n.op == OP_EQ || n.op == OP_LAND || n.op == OP_LOR || n.op == OP_LNOT
-                       || (n.op == OP_CONST && (n.imm == 0 || n.imm == 1)) { 1 } else { 0 };
-    g.is_bool.push(bflag);
+    var fl: u8 = if n.op == OP_CONST { FLAG_CONST } else { 0 };
+    if n.op == OP_EQ || n.op == OP_LAND || n.op == OP_LOR || n.op == OP_LNOT
+       || (n.op == OP_CONST && (n.imm == 0 || n.imm == 1)) {
+        fl |= FLAG_BOOL;
+    }
+    g.flags.push(fl);
     g.const_val.push(if n.op == OP_CONST { n.imm } else { 0 });
     g.nodes.push(n);
     g.node_cls.push(cls);
@@ -101,7 +105,7 @@ fn add_const(g: EGraph&, v: i64) -> u32 { add(g, ENode { op: OP_CONST, a: 0, b: 
 fn add_var(g: EGraph&, id: i64) -> u32 { add(g, ENode { op: OP_VAR, a: 0, b: 0, imm: id }) }
 fn add_bool_var(g: EGraph&, id: i64) -> u32 {
     let cls = add_var(g, id);
-    g.is_bool[find(g, cls) as i64] = 1;
+    g.flags[find(g, cls) as i64] |= FLAG_BOOL;
     return cls;
 }
 fn add_un(g: EGraph&, op: u8, a: u32) -> u32 { add(g, ENode { op: op, a: a, b: 0, imm: 0 }) }
@@ -114,13 +118,11 @@ fn merge(g: EGraph&, a: u32, b: u32) -> bool {
     let dst = if ra < rb { ra } else { rb };
     let src = if ra < rb { rb } else { ra };
     g.parent[src as i64] = dst;
-    if g.has_const[dst as i64] == 0 && g.has_const[src as i64] != 0 {
-        g.has_const[dst as i64] = 1;
+    let sfl = g.flags[src as i64];
+    if (g.flags[dst as i64] & FLAG_CONST) == 0 && (sfl & FLAG_CONST) != 0 {
         g.const_val[dst as i64] = g.const_val[src as i64];
     }
-    if g.is_bool[src as i64] != 0 {
-        g.is_bool[dst as i64] = 1;
-    }
+    g.flags[dst as i64] |= sfl;
     g.dirty = true;
     return true;
 }
@@ -157,20 +159,21 @@ fn rebuild(g: EGraph&) {
 // O(1) lookup: checks whether e-class `cls` contains a constant literal.
 fn class_const(g: EGraph&, cls: u32) -> i64, bool {
     let r = find(g, cls) as i64;
-    if g.has_const[r] != 0 { return g.const_val[r], true; }
+    if (g.flags[r] & FLAG_CONST) != 0 { return g.const_val[r], true; }
     return 0, false;
 }
 
 // Soundness guard: boolean identity/double-negation (`x && 1 => x`, `!!x => x`) holds
 // only when e-class `cls` is provably normalized to {0, 1}.
 fn class_is_bool(g: EGraph&, cls: u32) -> bool {
-    return g.is_bool[find(g, cls) as i64] != 0;
+    return (g.flags[find(g, cls) as i64] & FLAG_BOOL) != 0;
 }
 
 // Applies one saturation iteration of Z3-sound algebraic, boolean, and columnar fusion rules.
 // Returns the number of newly merged equivalences.
 fn saturate_step(g: EGraph&) -> i64 {
     var merges: i64 = 0;
+    fn mrg(g: EGraph&, a: u32, b: u32, merges: i64&) { if merge(g, a, b) { merges += 1; } }
     let n_init = g.nodes.len;
     for i in 0..n_init {
         if g.nodes.len > 16384 { break; }
@@ -184,105 +187,99 @@ fn saturate_step(g: EGraph&) -> i64 {
             if ha && hb {
                 let ua = ca as! u64;
                 let ub = cb as! u64;
-                if op == OP_ADD { if merge(g, cls, add_const(g, (ua + ub) as! i64)) { merges += 1; } }
-                else if op == OP_SUB { if merge(g, cls, add_const(g, (ua - ub) as! i64)) { merges += 1; } }
-                else if op == OP_MUL { if merge(g, cls, add_const(g, (ua * ub) as! i64)) { merges += 1; } }
-                else if op == OP_AND { if merge(g, cls, add_const(g, ca & cb)) { merges += 1; } }
-                else if op == OP_OR { if merge(g, cls, add_const(g, ca | cb)) { merges += 1; } }
-                else if op == OP_XOR { if merge(g, cls, add_const(g, ca ^ cb)) { merges += 1; } }
-                else if op == OP_SHL && cb >= 0 && cb < 64 { if merge(g, cls, add_const(g, (ua << ub) as! i64)) { merges += 1; } }
-                else if op == OP_SHR && cb >= 0 && cb < 64 { if merge(g, cls, add_const(g, (ua >> ub) as! i64)) { merges += 1; } }
-                else if op == OP_EQ { if merge(g, cls, add_const(g, if ca == cb { 1 } else { 0 })) { merges += 1; } }
-                else if op == OP_LAND { if merge(g, cls, add_const(g, if ca != 0 && cb != 0 { 1 } else { 0 })) { merges += 1; } }
-                else if op == OP_LOR { if merge(g, cls, add_const(g, if ca != 0 || cb != 0 { 1 } else { 0 })) { merges += 1; } }
+                if op == OP_ADD { mrg(g, cls, add_const(g, (ua + ub) as! i64), merges); }
+                else if op == OP_SUB { mrg(g, cls, add_const(g, (ua - ub) as! i64), merges); }
+                else if op == OP_MUL { mrg(g, cls, add_const(g, (ua * ub) as! i64), merges); }
+                else if op == OP_AND { mrg(g, cls, add_const(g, ca & cb), merges); }
+                else if op == OP_OR { mrg(g, cls, add_const(g, ca | cb), merges); }
+                else if op == OP_XOR { mrg(g, cls, add_const(g, ca ^ cb), merges); }
+                else if op == OP_SHL && cb >= 0 && cb < 64 { mrg(g, cls, add_const(g, (ua << ub) as! i64), merges); }
+                else if op == OP_SHR && cb >= 0 && cb < 64 { mrg(g, cls, add_const(g, (ua >> ub) as! i64), merges); }
+                else if op == OP_EQ { mrg(g, cls, add_const(g, if ca == cb { 1 } else { 0 }), merges); }
+                else if op == OP_LAND { mrg(g, cls, add_const(g, if ca != 0 && cb != 0 { 1 } else { 0 }), merges); }
+                else if op == OP_LOR { mrg(g, cls, add_const(g, if ca != 0 || cb != 0 { 1 } else { 0 }), merges); }
             }
             // 2. Identities, annihilators & strength reduction (all Z3-proved!)
             if op == OP_ADD {
-                if hb && cb == 0 { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca == 0 { if merge(g, cls, n.b) { merges += 1; } }
-                if n.a == n.b { if merge(g, cls, add_bin(g, OP_SHL, n.a, add_const(g, 1))) { merges += 1; } }
-                // Commutativity
-                if merge(g, cls, add_bin(g, OP_ADD, n.b, n.a)) { merges += 1; }
+                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
+                if ha && ca == 0 { mrg(g, cls, n.b, merges); }
+                if n.a == n.b { mrg(g, cls, add_bin(g, OP_SHL, n.a, add_const(g, 1)), merges); }
+                mrg(g, cls, add_bin(g, OP_ADD, n.b, n.a), merges);
             } else if op == OP_SUB {
-                if hb && cb == 0 { if merge(g, cls, n.a) { merges += 1; } }
-                if n.a == n.b { if merge(g, cls, add_const(g, 0)) { merges += 1; } }
+                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
+                if n.a == n.b { mrg(g, cls, add_const(g, 0), merges); }
             } else if op == OP_MUL {
-                if (hb && cb == 0) || (ha && ca == 0) { if merge(g, cls, add_const(g, 0)) { merges += 1; } }
-                if hb && cb == 1 { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca == 1 { if merge(g, cls, n.b) { merges += 1; } }
-                // Power-of-two strength reduction: x * 2^k => x << k (cost 3 -> cost 1!)
+                if (hb && cb == 0) || (ha && ca == 0) { mrg(g, cls, add_const(g, 0), merges); }
+                if hb && cb == 1 { mrg(g, cls, n.a, merges); }
+                if ha && ca == 1 { mrg(g, cls, n.b, merges); }
                 if hb && cb > 1 && (cb & (cb - 1)) == 0 {
-                    let sh = ctz(cb as! u64);
-                    if merge(g, cls, add_bin(g, OP_SHL, n.a, add_const(g, sh))) { merges += 1; }
+                    mrg(g, cls, add_bin(g, OP_SHL, n.a, add_const(g, ctz(cb as! u64))), merges);
                 }
-                if merge(g, cls, add_bin(g, OP_MUL, n.b, n.a)) { merges += 1; }
+                mrg(g, cls, add_bin(g, OP_MUL, n.b, n.a), merges);
             } else if op == OP_SHL {
-                if hb && cb == 0 { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca == 0 { if merge(g, cls, add_const(g, 0)) { merges += 1; } }
-                // Shift fusion: (x << k1) << k2 => x << (k1 + k2) when k1 >= 0, k2 >= 0, k1 + k2 < 64
+                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
+                if ha && ca == 0 { mrg(g, cls, add_const(g, 0), merges); }
+                // todo: @perf index e-nodes by class to avoid O(N^2) scan in OP_SHL/OP_FILTER/double-negation
                 if hb && cb >= 0 && cb < 64 {
                     for j in 0..n_init {
                         if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == OP_SHL {
                             let ck1, hk1 = class_const(g, g.nodes[j].b);
                             if hk1 && ck1 >= 0 && ck1 + cb < 64 {
-                                if merge(g, cls, add_bin(g, OP_SHL, g.nodes[j].a, add_const(g, ck1 + cb))) { merges += 1; }
+                                mrg(g, cls, add_bin(g, OP_SHL, g.nodes[j].a, add_const(g, ck1 + cb)), merges);
                             }
                         }
                     }
                 }
             } else if op == OP_SHR {
-                if hb && cb == 0 { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca == 0 { if merge(g, cls, add_const(g, 0)) { merges += 1; } }
+                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
+                if ha && ca == 0 { mrg(g, cls, add_const(g, 0), merges); }
             } else if op == OP_XOR {
-                if hb && cb == 0 { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca == 0 { if merge(g, cls, n.b) { merges += 1; } }
-                if n.a == n.b { if merge(g, cls, add_const(g, 0)) { merges += 1; } }
-                if merge(g, cls, add_bin(g, OP_XOR, n.b, n.a)) { merges += 1; }
+                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
+                if ha && ca == 0 { mrg(g, cls, n.b, merges); }
+                if n.a == n.b { mrg(g, cls, add_const(g, 0), merges); }
+                mrg(g, cls, add_bin(g, OP_XOR, n.b, n.a), merges);
             } else if op == OP_AND {
-                if (hb && cb == 0) || (ha && ca == 0) { if merge(g, cls, add_const(g, 0)) { merges += 1; } }
-                if n.a == n.b { if merge(g, cls, n.a) { merges += 1; } }
-                if merge(g, cls, add_bin(g, OP_AND, n.b, n.a)) { merges += 1; }
+                if (hb && cb == 0) || (ha && ca == 0) { mrg(g, cls, add_const(g, 0), merges); }
+                if n.a == n.b { mrg(g, cls, n.a, merges); }
+                mrg(g, cls, add_bin(g, OP_AND, n.b, n.a), merges);
             } else if op == OP_OR {
-                if hb && cb == 0 { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca == 0 { if merge(g, cls, n.b) { merges += 1; } }
-                if n.a == n.b { if merge(g, cls, n.a) { merges += 1; } }
-                if merge(g, cls, add_bin(g, OP_OR, n.b, n.a)) { merges += 1; }
+                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
+                if ha && ca == 0 { mrg(g, cls, n.b, merges); }
+                if n.a == n.b { mrg(g, cls, n.a, merges); }
+                mrg(g, cls, add_bin(g, OP_OR, n.b, n.a), merges);
             } else if op == OP_EQ {
-                if n.a == n.b { if merge(g, cls, add_const(g, 1)) { merges += 1; } }
-                if merge(g, cls, add_bin(g, OP_EQ, n.b, n.a)) { merges += 1; }
+                if n.a == n.b { mrg(g, cls, add_const(g, 1), merges); }
+                mrg(g, cls, add_bin(g, OP_EQ, n.b, n.a), merges);
             } else if op == OP_LAND {
-                if (hb && cb == 0) || (ha && ca == 0) { if merge(g, cls, add_const(g, 0)) { merges += 1; } }
-                if hb && cb != 0 && class_is_bool(g, n.a) { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca != 0 && class_is_bool(g, n.b) { if merge(g, cls, n.b) { merges += 1; } }
-                if n.a == n.b && class_is_bool(g, n.a) { if merge(g, cls, n.a) { merges += 1; } }
-                if merge(g, cls, add_bin(g, OP_LAND, n.b, n.a)) { merges += 1; }
+                if (hb && cb == 0) || (ha && ca == 0) { mrg(g, cls, add_const(g, 0), merges); }
+                if hb && cb != 0 && class_is_bool(g, n.a) { mrg(g, cls, n.a, merges); }
+                if ha && ca != 0 && class_is_bool(g, n.b) { mrg(g, cls, n.b, merges); }
+                if n.a == n.b && class_is_bool(g, n.a) { mrg(g, cls, n.a, merges); }
+                mrg(g, cls, add_bin(g, OP_LAND, n.b, n.a), merges);
             } else if op == OP_LOR {
-                if (hb && cb != 0) || (ha && ca != 0) { if merge(g, cls, add_const(g, 1)) { merges += 1; } }
-                if hb && cb == 0 && class_is_bool(g, n.a) { if merge(g, cls, n.a) { merges += 1; } }
-                if ha && ca == 0 && class_is_bool(g, n.b) { if merge(g, cls, n.b) { merges += 1; } }
-                if n.a == n.b && class_is_bool(g, n.a) { if merge(g, cls, n.a) { merges += 1; } }
-                if merge(g, cls, add_bin(g, OP_LOR, n.b, n.a)) { merges += 1; }
+                if (hb && cb != 0) || (ha && ca != 0) { mrg(g, cls, add_const(g, 1), merges); }
+                if hb && cb == 0 && class_is_bool(g, n.a) { mrg(g, cls, n.a, merges); }
+                if ha && ca == 0 && class_is_bool(g, n.b) { mrg(g, cls, n.b, merges); }
+                if n.a == n.b && class_is_bool(g, n.a) { mrg(g, cls, n.a, merges); }
+                mrg(g, cls, add_bin(g, OP_LOR, n.b, n.a), merges);
             } else if op == OP_FILTER {
-                // Columnar/SQL filter fusion: filter(p1, filter(p2, rel)) => filter(p1 && p2, rel)
                 for j in 0..n_init {
                     if find(g, g.node_cls[j]) == find(g, n.b) && g.nodes[j].op == OP_FILTER {
                         let fused_p = add_bin(g, OP_LAND, n.a, g.nodes[j].a);
-                        if merge(g, cls, add_bin(g, OP_FILTER, fused_p, g.nodes[j].b)) { merges += 1; }
+                        mrg(g, cls, add_bin(g, OP_FILTER, fused_p, g.nodes[j].b), merges);
                     }
                 }
             }
         } else if arity(op) == 1 {
-            // Unary constant folding
             let ca, ha = class_const(g, n.a);
             if ha {
-                if op == OP_NOT { if merge(g, cls, add_const(g, ~ca)) { merges += 1; } }
-                else if op == OP_LNOT { if merge(g, cls, add_const(g, if ca == 0 { 1 } else { 0 })) { merges += 1; } }
+                if op == OP_NOT { mrg(g, cls, add_const(g, ~ca), merges); }
+                else if op == OP_LNOT { mrg(g, cls, add_const(g, if ca == 0 { 1 } else { 0 }), merges); }
             }
-            // Double negation: ~~x => x; !!x => x (sound when x is boolean-valued).
             for j in 0..n_init {
                 if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == op {
                     if op == OP_LNOT && !class_is_bool(g, g.nodes[j].a) { continue; }
-                    if merge(g, cls, g.nodes[j].a) { merges += 1; }
+                    mrg(g, cls, g.nodes[j].a, merges);
                 }
             }
         }

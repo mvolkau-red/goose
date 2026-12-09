@@ -134,6 +134,12 @@ static int parse_cl(const char *b, int hlen) {
     return 0;
 }
 
+static void close_slot(Conn *c) {
+    closesocket(c->fd);
+    c->fd = INVALID_SOCKET;
+    c->rlen = 0;
+}
+
 static void cleanup_db_files(const char *dbp) {
     char side[MAX_PATH + 8];
     DeleteFileA(dbp);
@@ -161,7 +167,7 @@ int main(int argc, char **argv) {
     sqlite3_exec(g_db, "BEGIN;", NULL, NULL, NULL);
     for (int k = 1; k <= 20; k++) {
         char q[256];
-        sprintf(q, "INSERT INTO articles(slug, title, body) VALUES ('article-%d', 'Goose Fourneau #%d', 'Zero-alloc HTML & SQLite WAL article body #%d');", k, k, k);
+        snprintf(q, sizeof(q), "INSERT INTO articles(slug, title, body) VALUES ('article-%d', 'Goose Fourneau #%d', 'Zero-alloc HTML & SQLite WAL article body #%d');", k, k, k);
         sqlite3_exec(g_db, q, NULL, NULL, NULL);
     }
     sqlite3_exec(g_db, "COMMIT;", NULL, NULL, NULL);
@@ -225,13 +231,11 @@ int main(int argc, char **argv) {
             int idx = map[pi];
             Conn *c = &conns[idx];
             if ((pfds[pi].revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfds[pi].revents & POLLRDNORM)) {
-                closesocket(c->fd); c->fd = INVALID_SOCKET; c->rlen = 0; continue;
+                close_slot(c); continue;
             }
             int nr = recv(c->fd, c->rbuf + c->rlen, RBUF_CAP - c->rlen, 0);
             if (nr <= 0) {
-                if (nr == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
-                    closesocket(c->fd); c->fd = INVALID_SOCKET; c->rlen = 0;
-                }
+                if (nr == 0 || WSAGetLastError() != WSAEWOULDBLOCK) close_slot(c);
                 continue;
             }
             c->rlen += nr;
@@ -316,7 +320,7 @@ int main(int argc, char **argv) {
             }
             if (wlen > 0 && !send_all(c->fd, wbuf, wlen)) do_close = 1;
             if (do_close) {
-                closesocket(c->fd); c->fd = INVALID_SOCKET; c->rlen = 0;
+                close_slot(c);
             } else if (off > 0) {
                 int rem = c->rlen - off;
                 if (rem > 0) memmove(c->rbuf, c->rbuf + off, rem);

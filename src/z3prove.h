@@ -234,7 +234,6 @@ struct ContractProver {
     }
     // Per ensures/invariant line: how many mutants make it fail (0: not shown to do anything).
     map<pair<int, int>, int> breaks;
-    int Unbroken() const { auto n = 0; for (auto &b : breaks) n += b.second == 0; return n; }
 
     // ---- modular calls
 
@@ -1443,7 +1442,7 @@ struct ContractProver {
                 } else if (v) EraseVar(Target(v));
                 return true;
             }
-            case NK_IfExpr: return If(static_cast<IfExpr *>(n));
+            case NK_IfExpr: { auto goes = true; IfValue(static_cast<IfExpr *>(n), goes); return goes; }
             case NK_TryExpr: {
                 auto te = static_cast<TryExpr *>(n);
                 return te->lowered ? Exec(te->lowered) : true;
@@ -1563,7 +1562,7 @@ struct ContractProver {
         // Kept by the body: after one pass (the counter one further), each still holds.
         // A `continue` ends paths this walk does not follow back, so it is not proved then.
         vector<int> kept(invs.size(), 3);
-        if (!invs.empty() && goes && !HasContinue(body)) {
+        if (!invs.empty() && goes && !HasNode<Continue>(body)) {
             if (f && f->vdef && IsBv(counter))
                 st.vals[f->vdef] = Z3_mk_bvadd(c, counter, Z3_mk_int64(c, 1, Z3_get_sort(c, counter)));
             for (size_t k = 0; k < invs.size(); k++) {
@@ -1575,7 +1574,7 @@ struct ContractProver {
         }
         st = saved;
         Havoc(n);
-        auto nobreak = !HasBreak(body);
+        auto nobreak = !HasNode<Break>(body);
         if (w && nobreak) {
             auto cond = E(w->cond);
             if (IsBool(cond)) st.pc.push_back(Z3_mk_not(c, cond));
@@ -1604,32 +1603,15 @@ struct ContractProver {
         return true;
     }
 
-    static bool HasContinue(Node *n) {
+    template<class T> static bool HasNode(Node *n) {
         auto found = false;
         function<void(Node *)> walk = [&](Node *x) {
             if (found || !x) return;
-            if (Is<Continue>(x)) { found = true; return; }
+            if (Is<T>(x)) { found = true; return; }
             x->Children(walk);
         };
         walk(n);
         return found;
-    }
-
-    static bool HasBreak(Node *n) {
-        auto found = false;
-        function<void(Node *)> walk = [&](Node *x) {
-            if (found || !x) return;
-            if (Is<Break>(x)) { found = true; return; }
-            x->Children(walk);
-        };
-        walk(n);
-        return found;
-    }
-
-    bool If(IfExpr *ife) {
-        auto goes = true;
-        IfValue(ife, goes);
-        return goes;
     }
 
     // A branch of an if or match: false when its path ends; v gets its value (null if none).
@@ -2050,35 +2032,22 @@ struct ContractProver {
                         fails++;
                     }
                 }
-                // `// z3:elide`: every bounds check BCE kept on the line is proved here; `// z3:keep`:
-                // every one is kept.
-                auto zwant = sv.find("z3:elide") != string_view::npos ? 1
-                           : sv.find("z3:keep") != string_view::npos ? 2 : 0;
-                if (zwant) {
-                    auto it = idxlines.find({ (int)fi, line });
-                    auto pr = it == idxlines.end() ? 0 : it->second.first;
-                    auto kp = it == idxlines.end() ? 0 : it->second.second;
-                    if (zwant == 1 ? pr == 0 || kp != 0 : kp == 0 || pr != 0) {
+                auto check_pair = [&](const char *yes_tag, const char *no_tag,
+                                      const map<pair<int, int>, pair<int, int>> &tbl) {
+                    auto w = sv.find(yes_tag) != string_view::npos ? 1
+                           : sv.find(no_tag) != string_view::npos ? 2 : 0;
+                    if (!w) return;
+                    auto it = tbl.find({ (int)fi, line });
+                    auto pr = it == tbl.end() ? 0 : it->second.first;
+                    auto kp = it == tbl.end() ? 0 : it->second.second;
+                    if (w == 1 ? pr == 0 || kp != 0 : kp == 0 || pr != 0) {
                         fprintf(stderr, "contracts-test: %s:%d: annotated %s, but %d proved / %d kept\n",
-                                ast.sources[fi].first.c_str(), line, zwant == 1 ? "z3:elide" : "z3:keep",
-                                pr, kp);
+                                ast.sources[fi].first.c_str(), line, w == 1 ? yes_tag : no_tag, pr, kp);
                         fails++;
                     }
-                }
-                // `// z3:nochk`: every signed + - * on the line is proved free of overflow (a debug
-                // build drops its check); `// z3:chk`: every one keeps it.
-                auto owant = sv.find("z3:nochk") != string_view::npos ? 1
-                           : sv.find("z3:chk") != string_view::npos ? 2 : 0;
-                if (owant) {
-                    auto it = ovflines.find({ (int)fi, line });
-                    auto pr = it == ovflines.end() ? 0 : it->second.first;
-                    auto kp = it == ovflines.end() ? 0 : it->second.second;
-                    if (owant == 1 ? pr == 0 || kp != 0 : kp == 0 || pr != 0) {
-                        fprintf(stderr, "contracts-test: %s:%d: annotated %s, but %d proved / %d kept\n",
-                                ast.sources[fi].first.c_str(), line, owant == 1 ? "z3:nochk" : "z3:chk", pr, kp);
-                        fails++;
-                    }
-                }
+                };
+                check_pair("z3:elide", "z3:keep", idxlines);
+                check_pair("z3:nochk", "z3:chk", ovflines);
                 // `// mutants:killed`: every mutant on the line is killed; `// mutants:survive`:
                 // at least one survives. Only checked when the mutants were made.
                 // `// mutants:broken` on a clause: some mutant makes it fail; `// mutants:unbroken`: none.
@@ -2127,6 +2096,83 @@ struct ContractProver {
             fprintf(out, ", the model allows %s", m.c_str());
         }
         fprintf(out, "\n");
+    }
+
+    int FinishAndReport(const BceSummary *bce_sum, const Z3RunConfig &cfg) {
+        int mut_total = (int)mutants.size(), mut_killed = 0;
+        for (auto &m : mutants) mut_killed += m.killed;
+        int mut_survived = mut_total - mut_killed;
+        if (cfg.stats) {
+            if (total)
+                fprintf(cfg.msgs, "contracts: %d check(s), %d proved by z3 (%d vacuously), %d not proved, "
+                        "%d unknown, %d function(s) over budget\n", total, proven,
+                        vacuous, refuted, unknown, overbudget);
+            if (lawtotal)
+                fprintf(cfg.msgs, "laws: %d of %d algebraic law(s) proved by z3 (%d failed)\n",
+                        lawproven, lawtotal, lawfailed);
+            if (sitetotal)
+                fprintf(cfg.msgs, "calls: %d of %d requires judged at a call that is not inlined proved\n",
+                        siteproven, sitetotal);
+            if (ovftotal)
+                fprintf(cfg.msgs, "overflow: %d of %d signed +, - and * the debug build checks proved free of overflow\n",
+                        ovfproved, ovftotal);
+            if (idxtotal)
+                fprintf(cfg.msgs, "z3 bounds: %d of %d index check(s) BCE kept proved\n",
+                        idxproved, idxtotal);
+            if (mut_total) {
+                int unbroken = 0;
+                for (auto &b : breaks) unbroken += b.second == 0;
+                fprintf(cfg.msgs, "mutants: %d made, %d killed, %d survived; %d of %d clause(s) no mutant breaks\n",
+                        mut_total, mut_killed, mut_survived, unbroken, (int)breaks.size());
+            }
+        }
+        if (cfg.verdict) {
+            int ext_cnt = 0, trusted_cnt = 0, narrow_cnt = 0;
+            set<SFunction *> seen_fn;
+            function<void(Node *)> count_narrows = [&](Node *n) {
+                if (!n) return;
+                if (auto ac = Is<AsCast>(n); ac && ac->unchecked && !ac->implicit) narrow_cnt++;
+                n->Children(count_narrows);
+            };
+            for (auto sp : ast.fnspecs) {
+                if (!sp->live || !sp->sf || ast.StdlibFile(sp->sf->line.fileidx)) continue;
+                if (seen_fn.insert(sp->sf).second) {
+                    ext_cnt += sp->sf->isextern;
+                    trusted_cnt += sp->sf->trusted;
+                }
+                if (sp->body) count_narrows(sp->body);
+            }
+            int kept = total - proven;
+            bool pass = kept == 0 && vacuous == 0 && unknown == 0 && overbudget == 0 &&
+                        lawfailed == 0 && (!cfg.mutate || mut_survived == 0);
+            fprintf(cfg.msgs, "verdict: %s\n", pass ? "PASS" : "FAIL");
+            fprintf(cfg.msgs, "  contracts: %d/%d proved (%d vacuous, %d kept, %d unknown)\n",
+                    proven, total, vacuous, kept, unknown);
+            fprintf(cfg.msgs, "  laws:      %d/%d proved (%d failed)\n", lawproven, lawtotal, lawfailed);
+            if (bce_sum)
+                fprintf(cfg.msgs, "  bounds:    %d/%d index, %d/%d slice elided\n",
+                        bce_sum->idxelided, bce_sum->idxtotal, bce_sum->slelided, bce_sum->sltotal);
+            fprintf(cfg.msgs, "  escapes:   %d extern, %d trusted, %d narrowing as! (non-stdlib)\n",
+                    ext_cnt, trusted_cnt, narrow_cnt);
+            if (cfg.mutate)
+                fprintf(cfg.msgs, "  mutants:   %d/%d killed (%d survived)\n",
+                        mut_killed, mut_total, mut_survived);
+            if (!pass) return 1;
+        }
+        if (lawfailed > 0) return 1;
+        if (cfg.test) {
+            if (auto fails = VerifyAnnotations()) {
+                fprintf(stderr, "contracts-test: %d annotation failure(s)\n", fails);
+                return 1;
+            }
+            fprintf(cfg.msgs, "contracts-test: all annotations verified\n");
+        }
+        if (cfg.require_proved && total > proven) {
+            fprintf(stderr, "contracts=prove: %d of %d contract check(s) could not be proved statically\n",
+                    total - proven, total);
+            return 1;
+        }
+        return 0;
     }
 };
 

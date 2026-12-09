@@ -29,16 +29,16 @@
 
 </details>
 
-The standard library has forty-three modules under `stdlib/`: twenty core
+The standard library has forty modules under `stdlib/`: twenty core
 modules (`std`, `dictionary`, `ordered_dictionary`, `string_dictionary`,
 `slot_pool`, `slice_pool`, `bits`, `vec`, `mat`, `quat`, `math`, `os`,
 `comptime`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `exception`),
-plus twenty-three fork modules for SWAR/web/tooling/verification (`swar`,
+plus twenty fork modules for SWAR/web/tooling/verification (`swar`,
 `dust`, `derive`, `fs`, `proc`, `cli`, `build`, `test`, `cap`, `checks`,
-`instrument`, `http`, `html`, `sse`, `datastar`, `dmax`, `crypto`, `sql`,
-`tla`, `sim`, `linearizability`, `egraph`, and internal helper
-`slice_pool_internal`). The `audio`, `gfx`, `physics`, and `ui` modules are
-provided by external native packages alongside `stdlib/`.
+`http`, `html`, `sse`, `crypto`, `sql`, `tla`, `sim`, `linearizability`,
+`egraph`, and internal helper `slice_pool_internal`). The `audio`, `gfx`,
+`physics`, and `ui` modules are provided by external native packages
+alongside `stdlib/`.
 See [fork_changes.md](fork_changes.md) for the fork modules' API overview.
 Import each module by name,
 for example `import std;`. The compiler locates the library in its source

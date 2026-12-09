@@ -12,22 +12,16 @@ import comptime;
 
 namespace checks;
 
-pure fn path_eq_byte(a: u8, b: u8) -> bool {
-    let na = if a == '\\' { '/' } else { a };
-    let nb = if b == '\\' { '/' } else { b };
-    return na == nb;
-}
-
 pure fn path_contains(hay: const u8[:], needle: const u8[:]) -> bool {
     if needle.len == 0 { return true; }
     if hay.len < needle.len { return false; }
     var i: i64 = 0;
     while i + needle.len <= hay.len {
         var ok = true;
-        var j: i64 = 0;
-        while j < needle.len {
-            if !path_eq_byte(hay[i + j], needle[j]) { ok = false; break; }
-            j += 1;
+        for j in 0..needle.len {
+            let a = if hay[i + j] == '\\' { '/' } else { hay[i + j] };
+            let b = if needle[j] == '\\' { '/' } else { needle[j] };
+            if a != b { ok = false; break; }
         }
         if ok { return true; }
         i += 1;
@@ -56,9 +50,8 @@ fn must_use() {
 
     for e in edges {
         if e.discarded != 0 && e.callee >= 0 && e.callee < is_mu.len && is_mu[e.callee] {
-            var msg: u8[>..] = [];
-            format(msg, "@must_use return value of `", decl_str(pool, fns[e.callee].name), "` is discarded");
-            check_error(decl_str(pool, e.file), e.line, msg);
+            check_error(decl_str(pool, e.file), e.line,
+                        str("@must_use return value of `", decl_str(pool, fns[e.callee].name), "` is discarded"));
         }
     }
 }
@@ -78,10 +71,9 @@ fn forbid_effects(file_substr: const u8[:], forbidden_kind: i64) {
         let fn_file = decl_str(pool, locs[ef.fn_].file);
         if (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
         if !path_contains(fn_file, file_substr) { continue; }
-        var msg: u8[>..] = [];
-        format(msg, "forbidden effect (", decl_str(pool, ef.detail), ") in `",
-               decl_str(pool, fns[ef.fn_].name), "` under module filter `", file_substr, "`");
-        check_error(decl_str(pool, ef.file), ef.line, msg);
+        check_error(decl_str(pool, ef.file), ef.line,
+                    str("forbidden effect (", decl_str(pool, ef.detail), ") in `",
+                        decl_str(pool, fns[ef.fn_].name), "` under module filter `", file_substr, "`"));
     }
 }
 
@@ -123,30 +115,18 @@ fn format_api_snapshot(out: u8[>..]&) {
 fn api_diff(baseline: const u8[:]) {
     var current: u8[>..] = [];
     format_api_snapshot(current);
-    var pos: i64 = 0;
-    while pos < baseline.len {
-        let nl = find_byte(baseline[pos..], '\n');
-        let eol = if nl < 0 { baseline.len } else { pos + nl };
-        var end = eol;
-        if end > pos && baseline[end - 1] == '\r' { end -= 1; }
-        if end > pos {
-            let line = baseline[pos..end];
+    each_split(baseline, '\n') { raw_line =>
+        let line = if raw_line.len > 0 && raw_line[raw_line.len - 1] == '\r' { raw_line[..raw_line.len - 1] } else { raw_line };
+        if line.len > 0 {
             var found = false;
-            var cpos: i64 = 0;
-            while cpos < current.len {
-                let cnl = find_byte(current[cpos..], '\n');
-                let ceol = if cnl < 0 { current.len } else { cpos + cnl };
-                if current[cpos..ceol] == line { found = true; break; }
-                cpos = if ceol < current.len { ceol + 1 } else { ceol };
-            }
+            each_split(current, '\n') { cur_line =>
+                if cur_line == line { found = true; }
+            };
             if !found {
-                var msg: u8[>..] = [];
-                format(msg, "breaking API change: missing or modified signature `", line, "`");
-                check_error("<api-diff>", 1, msg);
+                check_error("<api-diff>", 1, str("breaking API change: missing or modified signature `", line, "`"));
             }
         }
-        pos = if eol < baseline.len { eol + 1 } else { eol };
-    }
+    };
 }
 
 // 4. Bounded queue/mailbox `@must_use`: flags discarded `mput(...)` / `qput(...)`
@@ -162,9 +142,8 @@ fn must_use_queues() {
         let tgt = decl_str(pool, bn.target);
         if (starts_with(tgt, "mput:") || starts_with(tgt, "qput:")) && ends_with(tgt, "!discard") {
             let op = if starts_with(tgt, "mput:") { "mput" } else { "qput" };
-            var msg: u8[>..] = [];
-            format(msg, "@must_use return value of bounded `", op, "` is discarded");
-            check_error(decl_str(pool, locs[bn.fn_].file), bn.line, msg);
+            check_error(decl_str(pool, locs[bn.fn_].file), bn.line,
+                        str("@must_use return value of bounded `", op, "` is discarded"));
         }
     }
 }
@@ -192,9 +171,8 @@ fn mailbox_types() {
             if starts_with(rt, "mpoll:") && rt[6..] == ty { matched = true; break; }
         }
         if !matched {
-            var msg: u8[>..] = [];
-            format(msg, "mput sends `", ty, "` which no function receives via mget<", ty, "> or mpoll<", ty, ">");
-            check_error(decl_str(pool, locs[bn.fn_].file), bn.line, msg);
+            check_error(decl_str(pool, locs[bn.fn_].file), bn.line,
+                        str("mput sends `", ty, "` which no function receives via mget<", ty, "> or mpoll<", ty, ">"));
         }
     }
 }
@@ -225,9 +203,60 @@ fn forbid_blocking_in_handlers(handler_prefix: const u8[:]) {
         let callee = base_name(decl_str(pool, fns[e.callee].name));
         if callee == "sleep_ms" || callee == "exec_raw" || callee == "read_file"
            || callee == "write_file" || callee == "thread_wait" {
-            var msg: u8[>..] = [];
-            format(msg, "non-blocking handler `", caller_full, "` must not call blocking `", callee, "`");
-            check_error(decl_str(pool, e.file), e.line, msg);
+            check_error(decl_str(pool, e.file), e.line,
+                        str("non-blocking handler `", caller_full, "` must not call blocking `", callee, "`"));
         }
     }
+}
+
+// ---- Stage 3 Pre-Optimizer Instrumentation Plugins ----
+
+// 7. Wraps every non-stdlib, instrumentable function carrying `@<note_name>` with entry/exit trace logging.
+fn trace_noted(note_name: const u8[:]) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    for n in decl_notes() {
+        if decl_str(pool, n.name) != note_name { continue; }
+        let owner = decl_str(pool, n.owner);
+        var ok = false;
+        for f in fns {
+            if decl_str(pool, f.name) == owner {
+                ok = (f.flags & (DECL_EXTERN | DECL_PURE | DECL_GENERIC | DECL_THREAD)) == 0;
+                break;
+            }
+        }
+        if !ok { continue; }
+        ct_wrap_fn(owner,
+                   str("print(\"[trace] enter ", owner, "\");"),
+                   str("print(\"[trace] exit ", owner, "\");"));
+    }
+}
+
+// 8. Instruments every non-stdlib, non-extern, non-`main` function with `<counter_var> += 1;`.
+fn fn_coverage(counter_var: const u8[:]) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    for loc in decl_fn_locs() {
+        if (loc.flags & (FN_LOC_STDLIB | FN_LOC_EXTERN)) != 0 { continue; }
+        if loc.fn_ < 0 || loc.fn_ >= fns.len { continue; }
+        let fn_row = fns[loc.fn_];
+        if (fn_row.flags & (DECL_EXTERN | DECL_PURE | DECL_GENERIC | DECL_THREAD)) != 0 { continue; }
+        let nm = decl_str(pool, fn_row.name);
+        if nm == "main" { continue; }
+        ct_insert_before(nm, str(counter_var, " += 1;"));
+    }
+}
+
+// 9. Injects a guarded V2-V4 domain mutant branch at the entry of `fn_name`.
+fn domain_mutant(fn_name: const u8[:], mutant_id: const u8[:], guard_expr: const u8[:], mutant_stmt: const u8[:]) {
+    let pool = decl_pool();
+    var found = false;
+    for f in decl_fns() {
+        if decl_str(pool, f.name) == fn_name { found = true; break; }
+    }
+    if !found {
+        check_error("<checks>", 1, str("checks::domain_mutant: unknown function `", fn_name, "`"));
+        return;
+    }
+    ct_register_mutant(fn_name, mutant_id, guard_expr, mutant_stmt);
 }

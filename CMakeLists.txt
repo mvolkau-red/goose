@@ -111,27 +111,23 @@ set(goose_headers
     src/gfx.h
 )
 
-add_executable(goose
-    src/main.cpp
+set(goose_support_sources
     src/runtime_inline.cpp
     src/process.cpp
     src/version.cpp
     src/progress.cpp
+)
+
+add_executable(goose
+    src/main.cpp
     ${goose_headers}
 )
 
 if(GOOSE_UNITY_BUILD)
+    target_sources(goose PRIVATE ${goose_support_sources} src/jit_runtime.c src/jit_runtime.h)
     target_compile_definitions(goose PRIVATE GOOSE_UNITY=1)
 else()
-    target_sources(goose PRIVATE src/tu_lsp.cpp)
-    set_source_files_properties(
-        src/runtime_inline.cpp
-        src/process.cpp
-        src/version.cpp
-        src/progress.cpp
-        src/jit_runtime.c
-        PROPERTIES SKIP_PRECOMPILE_HEADERS ON
-    )
+    target_sources(goose PRIVATE src/tu_lsp.cpp src/jit_runtime.h)
 endif()
 
 # Keep argv, CRT file access, filesystem paths and Win32's narrow APIs in
@@ -259,7 +255,6 @@ foreach(header runtime.h runtime_ext.h)
     endforeach()
 endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/jit_symbols.inc" CONTENT "${jit_symbols}" @ONLY)
-target_sources(goose PRIVATE src/jit_runtime.c src/jit_runtime.h)
 # goose run -g walks an abort's stack from inside this file's runtime
 # out to the program's frames by frame pointer (gs_jit_trace). MSVC's
 # frames are unwound with their unwind data instead.
@@ -302,15 +297,20 @@ else()
 endif()
 
 if(NOT GOOSE_UNITY_BUILD)
-    # Compile the 14 shared compiler TUs and the PCH once, reusing them across
-    # `goose` and `goose_lsp_test` instead of compiling every TU twice.
+    # Compile the 14 shared compiler TUs, the PCH, and the 5 non-PCH support files once,
+    # reusing them across `goose` and `goose_lsp_test` instead of compiling twice.
     add_library(goose_core OBJECT ${goose_core_tu_sources})
-    foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS)
-        set_property(TARGET goose_core PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
+    add_library(goose_support OBJECT ${goose_support_sources} src/jit_runtime.c)
+    set_property(TARGET goose_support PROPERTY C_STANDARD 11)
+    add_dependencies(goose_support goose_version tcc_runtime)
+    foreach(tgt goose_core goose_support)
+        foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS)
+            set_property(TARGET ${tgt} PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
+        endforeach()
     endforeach()
     target_precompile_headers(goose_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/includes.h>)
     target_precompile_headers(goose REUSE_FROM goose_core)
-    target_sources(goose PRIVATE $<TARGET_OBJECTS:goose_core>)
+    target_sources(goose PRIVATE $<TARGET_OBJECTS:goose_core> $<TARGET_OBJECTS:goose_support>)
 endif()
 
 option(GOOSE_BUILD_LSP_TESTS "Build deterministic language server tests" OFF)
@@ -322,20 +322,8 @@ if(GOOSE_BUILD_LSP_TESTS)
     else()
         add_executable(goose_lsp_test
             test/lsp_server.cpp
-            src/runtime_inline.cpp
-            src/process.cpp
-            src/version.cpp
-            src/progress.cpp
-            src/jit_runtime.c
+            $<TARGET_OBJECTS:goose_support>
             $<TARGET_OBJECTS:goose_core>
-        )
-        set_source_files_properties(
-            src/runtime_inline.cpp
-            src/process.cpp
-            src/version.cpp
-            src/progress.cpp
-            src/jit_runtime.c
-            PROPERTIES SKIP_PRECOMPILE_HEADERS ON
         )
         target_precompile_headers(goose_lsp_test REUSE_FROM goose_core)
     endif()

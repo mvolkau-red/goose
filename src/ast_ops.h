@@ -27,6 +27,14 @@ inline VarDef *RootVarOf(Node *n) {
     }
 }
 
+// Whether v is a local or parameter owned by fn (or a lexical child nested inside fn).
+inline bool VarInFn(FnSpec *fn, VarDef *v) {
+    if (v->isglobal) return false;
+    for (auto s = v->ownerspec; s; s = s->lexparent)
+        if (s == fn) return true;
+    return false;
+}
+
 inline thread_local bool dumpwritten = false;
 
 enum IterKind { IK_RANGE, IK_COUNT, IK_ARRAY, IK_SLICE };

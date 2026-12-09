@@ -4,7 +4,6 @@
 import std;
 import os;
 import vals;
-import state;
 import interp;
 
 // ---------------------------------------------------------------- lexer
@@ -1245,11 +1244,7 @@ var sbase: i64 = 0;          // in_scope looks only above this mark
 var param_top: i64 = 0;      // scope[sbase..param_top) are the parameters of the definition
 var prime_depth: i64 = 0;    // > 0 inside ' or UNCHANGED
 
-fn in_scope(nm: i64) -> bool {
-    var i = scope.len - 1;
-    while i >= sbase { if scope[i] == nm { return true; } i -= 1; }
-    return false;
-}
+fn in_scope(nm: i64) -> bool { return hops_to(nm) >= 0; }
 // The scope mirrors the runtime environment chain entry for entry (parameters,
 // binders, EXCEPT's @), so a bound name is a fixed number of hops up the chain.
 fn hops_to(nm: i64) -> i64 {
@@ -1754,25 +1749,6 @@ fn def_named(s: const u8[:]) -> i64 {
 // them, evaluates the ASSUMEs, and reads the cfg into init_n, next_n, invariants and props.
 // The library directories, separated by spaces (set before load_model).
 var libs_text: u8[>..] = [];
-fn lib_count() -> i64 {
-    var n: i64 = 0;
-    var in_tok = false;
-    for c in libs_text { if c == ' ' { in_tok = false; } else if !in_tok { in_tok = true; n += 1; } }
-    return n;
-}
-fn lib_tok(i: i64) -> const u8[:] {
-    var k: i64 = -1;
-    var j: i64 = 0;
-    while j < libs_text.len {
-        if libs_text[j] == ' ' { j += 1; continue; }
-        var e = j;
-        while e < libs_text.len && libs_text[e] != ' ' { e += 1; }
-        k += 1;
-        if k == i { return libs_text[j..e]; }
-        j = e;
-    }
-    return libs_text[0..0];
-}
 
 var spec_leaves: i64[>..] = [];
 // The Init and □[Next]_v conjuncts of a specification, through ∧ and definitions without parameters;
@@ -1854,15 +1830,22 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             wanted.push(mid);
             var ok = false;
             var p: u8[>..] = [];
-            for d in 0..lib_count() + 1 {
+            let mname = name_text(mid);
+            format(p, dir, mname, ".tla");
+            let ts0 = load(p);
+            if ts0 >= 0 { starts.push(ts0); ok = true; }
+            var lp: i64 = 0;
+            while !ok && lp < libs_text.len {
+                if libs_text[lp] == ' ' { lp += 1; continue; }
+                var le = lp;
+                while le < libs_text.len && libs_text[le] != ' ' { le += 1; }
                 p.clear();
-                if d == 0 { p.append(dir); } else { p.append(lib_tok(d - 1)); p.push('/'); }
-                p.append(name_text(mid));
-                p.append(".tla");
+                format(p, libs_text[lp..le], "/", mname, ".tla");
                 let ts = load(p);
                 if ts >= 0 { starts.push(ts); ok = true; break; }
+                lp = le;
             }
-            if !ok { print("cannot find module ", name_text(mid)); exit(2); }
+            if !ok { print("cannot find module ", mname); exit(2); }
         }
     }
     t_lex = clock();

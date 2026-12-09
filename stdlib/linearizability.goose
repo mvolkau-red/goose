@@ -24,24 +24,6 @@ root struct History {
     op_fin:    i64[>..] = [],
 }
 
-fn begin_op(h: History&, client: i64, kind: i64, arg: i64, t: i64) -> i64 {
-    let idx = h.op_kind.len;
-    h.op_client.push(client);
-    h.op_kind.push(kind);
-    h.op_arg.push(arg);
-    h.op_ret.push(0);
-    h.op_inv.push(t);
-    h.op_fin.push(9223372036854775807);
-    return idx;
-}
-
-fn end_op(h: History&, idx: i64, ret: i64, t: i64) {
-    assert(idx >= 0 && idx < h.op_fin.len);
-    assert(t >= h.op_inv[idx]);
-    h.op_ret[idx] = ret;
-    h.op_fin[idx] = t;
-}
-
 fn record(h: History&, client: i64, kind: i64, arg: i64, ret: i64, inv_t: i64, fin_t: i64) {
     assert(fin_t >= inv_t);
     h.op_client.push(client);

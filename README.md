@@ -594,11 +594,11 @@ has the configuration for Neovim, Helix and Emacs.
   order, from a tour of the language to a JSON parser, a threaded Mandelbrot, a
   file tree built from two pools, a spinning cube on the GPU, thousands of
   boxes raining into a heap and a to-do list in windows of widgets.
-* [Standard library](docs/stdlib.md): forty-three modules, all written in readable
+* [Standard library](docs/stdlib.md): forty modules, all written in readable
   Goose under `stdlib/`. They include core collections (`dictionary`, `ordered_dictionary`,
   `string_dictionary`, `slot_pool`, `slice_pool`, `bits`), SWAR/formats (`swar`, `json`, `csv`,
-  `dust`, `base64`, `regex`), web/crypto (`http`, `html`, `sse`, `datastar`, `dmax`, `crypto`),
-  verification (`tla`, `sim`, `linearizability`, `egraph`, `cap`, `checks`, `instrument`, `test`),
+  `dust`, `base64`, `regex`), web/crypto (`http`, `html`, `sse`, `crypto`),
+  verification (`tla`, `sim`, `linearizability`, `egraph`, `cap`, `checks`, `test`),
   and native packages (`gfx` on SDL3 GPU, `physics` on Box3D, `ui` on Nuklear, `audio`, `sqlite`, `tcp`, `http_io`).
 * [The command line](docs/command_line.md): every command and option of
   `goose`, from running and building to writing the C yourself, the

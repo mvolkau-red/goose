@@ -983,7 +983,22 @@ struct Parser {
             EscapeString(call, holes[i], '"');
         }
         call += "])";
-        return { string(lex.filename), "", line, "", std::move(call), ++runs };
+        // Forward only the tag's own module import (plus #imports) so #html"""..."""
+        // in an app file does not parse or cache-couple to unrelated runtime imports.
+        string tag_imports;
+        for (auto &imp : imports) {
+            auto sl = imp.path.find_last_of('/');
+            string_view tail = sl == string::npos ? string_view(imp.path) : string_view(imp.path).substr(sl + 1);
+            if (imp.comptimeonly || tail == tag) AppendImport(tag_imports, imp);
+        }
+        return { string(lex.filename), "", line, std::move(tag_imports), std::move(call), ++runs };
+    }
+
+    static void AppendImport(string &out, const Import &imp) {
+        Append(out, "import ", imp.relative ? "." : "");
+        for (auto c : imp.path) out += c == '/' ? '.' : c;
+        if (!imp.source.empty()) Append(out, " from \"", imp.source, "\"");
+        out += ";\n";
     }
 
     bool AtHashInsert() {
@@ -1035,11 +1050,8 @@ struct Parser {
         if (tentative) Error("#run in a place the parser tries before it knows what it is");
         rq.files = inputs;
         rq.dirs = dirinputs;
-        for (auto &imp : imports) {
-            Append(rq.imports, "import ", imp.relative ? "." : "");
-            for (auto c : imp.path) rq.imports += c == '/' ? '.' : c;
-            if (!imp.source.empty()) Append(rq.imports, " from \"", imp.source, "\"");
-            rq.imports += ";\n";
+        if (rq.imports.empty()) {
+            for (auto &imp : imports) AppendImport(rq.imports, imp);
         }
         auto depth = 0;
         for (auto f = fileidx; ast.runsites.count(f); f = ast.runsites[f].fileidx) depth++;
@@ -3550,5 +3562,195 @@ struct Parser {
         if (rest->tail) b->tail = ife; else b->stmts.push_back(ife);
     }
 };
+
+// Creates a synthetic source entry and Parser configured for parsing snippets inside `sf`.
+static Parser MakeSnippetParser(Ast &ast, SFunction *sf, string tag, string code) {
+    auto saved = std::make_unique<string>(std::move(code));
+    int fidx = (int)ast.sources.size();
+    ast.sources.emplace_back(cat("<", tag, ":", sf->qname, ">"), std::move(saved));
+    if (ast.filepkg.size() < ast.sources.size()) ast.filepkg.push_back(0);
+    Parser p(ast, ast.sources[fidx].first, *ast.sources[fidx].second, fidx);
+    p.curfn = sf;
+    p.curns = sf->ns;
+    return p;
+}
+
+// Wraps every exit of `sf->body` (returns, match-arm returns, tail expression, and void
+// fallthrough) with statements produced by `emit_stmts(out)`. Skips nested functions/lambdas.
+template<typename EmitStmts, typename MakeTmpName>
+static bool WrapFnExits(Ast &ast, SFunction *sf, EmitStmts &&emit_stmts, MakeTmpName &&make_tmp,
+                        bool skip_trailing_ret_fallthrough) {
+    bool ok = true;
+    auto wrap_val = [&](Node *val) -> Node * {
+        vector<Node *> post;
+        if (!emit_stmts(post)) { ok = false; return val; }
+        auto wb = ast.New<Block>(val->line);
+        auto nm = make_tmp();
+        auto vd = ast.New<VarDecl>(val->line, false);
+        vd->names.push_back(nm);
+        vd->inits.push_back(val);
+        wb->stmts.push_back(vd);
+        for (auto ps : post) wb->stmts.push_back(ps);
+        wb->tail = ast.New<Ident>(val->line, nm, sf->ns);
+        return wb;
+    };
+    auto wrap_ret = [&](Return *r) {
+        if (r->vals.size() == 1) r->vals[0] = wrap_val(r->vals[0]);
+    };
+    function<void(Node *)> walk = [&](Node *n) {
+        if (!n || !ok || Is<FnDecl>(n) || Is<FunVal>(n)) return;
+        if (auto blk = Is<Block>(n)) {
+            for (size_t i = 0; i < blk->stmts.size(); i++) {
+                if (auto r = Is<Return>(blk->stmts[i])) {
+                    if (r->vals.empty()) {
+                        vector<Node *> post;
+                        if (!emit_stmts(post)) { ok = false; return; }
+                        blk->stmts.insert(blk->stmts.begin() + i, post.begin(), post.end());
+                        i += post.size();
+                    } else {
+                        wrap_ret(r);
+                    }
+                    continue;
+                }
+                walk(blk->stmts[i]);
+            }
+            if (auto r = Is<Return>(blk->tail)) {
+                if (r->vals.empty()) {
+                    vector<Node *> post;
+                    if (!emit_stmts(post)) { ok = false; return; }
+                    for (auto ps : post) blk->stmts.push_back(ps);
+                } else {
+                    wrap_ret(r);
+                }
+            } else {
+                walk(blk->tail);
+            }
+            return;
+        }
+        if (auto m = Is<MatchExpr>(n)) {
+            walk(m->scrutinee);
+            for (auto &arm : m->arms) {
+                walk(arm.guard);
+                if (auto r = Is<Return>(arm.body)) {
+                    if (r->vals.empty()) {
+                        vector<Node *> post;
+                        if (!emit_stmts(post)) { ok = false; return; }
+                        auto wb = ast.New<Block>(r->line);
+                        for (auto ps : post) wb->stmts.push_back(ps);
+                        wb->tail = r;
+                        arm.body = wb;
+                    } else {
+                        wrap_ret(r);
+                    }
+                } else {
+                    walk(arm.body);
+                }
+            }
+            return;
+        }
+        if (auto r = Is<Return>(n)) {
+            wrap_ret(r);
+            return;
+        }
+        RunChildren(n, walk);
+    };
+    walk(sf->body);
+    if (!ok) return false;
+    if (sf->body->tail && !Is<Return>(sf->body->tail)) {
+        sf->body->tail = wrap_val(sf->body->tail);
+        if (!ok) return false;
+    } else if (sf->rets.empty() && !Is<Return>(sf->body->tail)) {
+        bool ends_with_ret = !sf->body->stmts.empty() && Is<Return>(sf->body->stmts.back());
+        if (!skip_trailing_ret_fallthrough || !ends_with_ret) {
+            vector<Node *> post;
+            if (!emit_stmts(post)) return false;
+            for (auto ps : post) sf->body->stmts.push_back(ps);
+        }
+    }
+    return true;
+}
+
+GOOSE_IMPL bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string &expr) {
+    if (!sf || !sf->body || sf->isextern) return false;
+    auto p = MakeSnippetParser(ast, sf, "check-contract", expr);
+    auto old_count = sf->olds.size();
+    p.oldsink = is_ensures ? &sf->olds : nullptr;
+    Node *clause = nullptr;
+    try { clause = p.ParseExpr(); } catch (...) { return false; }
+    p.oldsink = nullptr;
+    if (!clause) return false;
+    auto text = ast.Intern(expr);
+    auto emit_check = [&](vector<Node *> &out, const char *kind) -> bool {
+        vector<Node *> one = { clause };
+        vector<string_view> onet = { text };
+        p.PushChecks(out, one, onet, kind);
+        return true;
+    };
+    if (!is_ensures) {
+        sf->requires_.push_back(clause);
+        sf->requires_src.push_back(text);
+        vector<Node *> pre;
+        emit_check(pre, "requires");
+        sf->body->stmts.insert(sf->body->stmts.begin(), pre.begin(), pre.end());
+        return true;
+    }
+    sf->ensures_.push_back(clause);
+    sf->ensures_src.push_back(text);
+    if (sf->olds.size() > old_count) {
+        vector<Node *> snaps;
+        for (size_t k = old_count; k < sf->olds.size(); k++) {
+            auto d = p.New<VarDecl>(sf->olds[k]->line, false);
+            d->names.push_back(ast.Intern(cat("__old", k)));
+            d->inits.push_back(sf->olds[k]);
+            snaps.push_back(d);
+        }
+        auto at = min(sf->requires_.size(), sf->body->stmts.size());
+        sf->body->stmts.insert(sf->body->stmts.begin() + at, snaps.begin(), snaps.end());
+    }
+    return WrapFnExits(
+        ast, sf,
+        [&](vector<Node *> &out) { return emit_check(out, "ensures"); },
+        []() -> string_view { return "result"; },
+        /*skip_trailing_ret_fallthrough=*/false);
+}
+
+GOOSE_IMPL bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code,
+                                 const string &after_code) {
+    if (!sf || !sf->body || sf->isextern) return false;
+    auto parse_stmts = [&](const string &code, vector<Node *> &out) -> bool {
+        if (code.empty()) return true;
+        auto p = MakeSnippetParser(ast, sf, "instrument", cat("{\n", code, "\n}"));
+        Block *blk = nullptr;
+        try { blk = p.ParseBlockExpr("instrument"); } catch (...) { return false; }
+        if (!blk) return false;
+        for (auto st : blk->stmts) out.push_back(st);
+        if (blk->tail) out.push_back(blk->tail);
+        return true;
+    };
+    if (!before_code.empty()) {
+        vector<Node *> pre;
+        if (!parse_stmts(before_code, pre)) return false;
+        size_t at = 0;
+        while (at < sf->body->stmts.size()) {
+            auto s = sf->body->stmts[at];
+            if (auto ie = Is<IfExpr>(s); ie && ie->contract == 1) { at++; continue; }
+            if (auto vd = Is<VarDecl>(s); vd && vd->names.size() == 1 &&
+                vd->names[0].rfind("__old", 0) == 0) {
+                at++; continue;
+            }
+            break;
+        }
+        sf->body->stmts.insert(sf->body->stmts.begin() + at, pre.begin(), pre.end());
+    }
+    if (!after_code.empty()) {
+        int ret_id = 0;
+        return WrapFnExits(
+            ast, sf,
+            [&](vector<Node *> &out) { return parse_stmts(after_code, out); },
+            [&]() { return ast.Intern(cat("__gs_wrap_ret_", ret_id++)); },
+            /*skip_trailing_ret_fallthrough=*/true);
+    }
+    return true;
+}
 
 }  // namespace goose

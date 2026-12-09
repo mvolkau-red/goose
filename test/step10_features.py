@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Integration tests for Step 10 (M5) features:
 - Stage 3 bounded pre-Optimizer instrumentation (`ct_insert_before`, `ct_wrap_fn`, `ct_register_mutant`)
-- Pure-Goose plugins (`stdlib/instrument.goose`: `trace_noted`, `fn_coverage`, `domain_mutant`)
+- Pure-Goose plugins (`stdlib/checks.goose`: `trace_noted`, `fn_coverage`, `domain_mutant`)
 - `goose fix --codemod <script.goose> [--check] <target.goose>` with overlap rejection + `goose format`.
 """
 import argparse
@@ -34,11 +34,11 @@ def main():
             failed += 1
 
     with tempfile.TemporaryDirectory() as tmp:
-        # 1. Stage 3 `instrument::fn_coverage` (`ct_insert_before`)
+        # 1. Stage 3 `checks::fn_coverage` (`ct_insert_before`)
         cov_file = os.path.join(tmp, "cov_test.goose")
         with open(cov_file, "w") as f:
             f.write(
-                '#import instrument;\n'
+                '#import checks;\n'
                 'var cov_hits: i64 = 0;\n'
                 'fn helper_a(x: i64) -> i64 { return x + 1; }\n'
                 'fn helper_b(x: i64) -> i64 { return helper_a(x) * 2; }\n'
@@ -47,17 +47,17 @@ def main():
                 '    assert(r == 13);\n'
                 '    print("hits=", cov_hits);\n'
                 '}\n'
-                '#check #run instrument::fn_coverage("cov_hits");\n'
+                '#check #run checks::fn_coverage("cov_hits");\n'
             )
         r = run([exe, "run", cov_file])
-        check("Stage 3 instrument::fn_coverage counts user function calls",
+        check("Stage 3 checks::fn_coverage counts user function calls",
               r.returncode == 0 and "hits=3" in r.stdout, r.stdout + r.stderr)
 
-        # 2. Stage 3 `instrument::trace_noted` (`ct_wrap_fn` on value + early return + void fns)
+        # 2. Stage 3 `checks::trace_noted` (`ct_wrap_fn` on value + early return + void fns)
         trace_file = os.path.join(tmp, "trace_test.goose")
         with open(trace_file, "w") as f:
             f.write(
-                '#import instrument;\n'
+                '#import checks;\n'
                 '@trace\n'
                 'fn compute(x: i64) -> i64 {\n'
                 '    if x < 0 { return -x; }\n'
@@ -73,10 +73,10 @@ def main():
                 '    ping();\n'
                 '    print("res=", a, ",", b);\n'
                 '}\n'
-                '#check #run instrument::trace_noted("trace");\n'
+                '#check #run checks::trace_noted("trace");\n'
             )
         r = run([exe, "run", trace_file])
-        check("Stage 3 instrument::trace_noted wraps entry & all exits preserving values",
+        check("Stage 3 checks::trace_noted wraps entry & all exits preserving values",
               r.returncode == 0
               and r.stdout.count("[trace] enter compute") == 2
               and r.stdout.count("[trace] exit compute") == 2
@@ -85,12 +85,12 @@ def main():
               and "res=3,40" in r.stdout,
               r.stdout + r.stderr)
 
-        # 3. Stage 3 `instrument::domain_mutant` (`ct_register_mutant`)
+        # 3. Stage 3 `checks::domain_mutant` (`ct_register_mutant`)
         mut_file = os.path.join(tmp, "mutant_test.goose")
         with open(mut_file, "w") as f:
             f.write(
                 'import os;\n'
-                '#import instrument;\n'
+                '#import checks;\n'
                 'fn mutant_on(id: const u8[:]) -> bool {\n'
                 '    var v: u8[>..] = [];\n'
                 '    return env("GOOSE_MUTANT", v) && v == id;\n'
@@ -102,7 +102,7 @@ def main():
                 '    assert(apply_fee(100) == 95);\n'
                 '    print("clean-ok");\n'
                 '}\n'
-                '#check #run instrument::domain_mutant("apply_fee", "skip_fee", "mutant_on(\\"skip_fee\\")", "return amount;");\n'
+                '#check #run checks::domain_mutant("apply_fee", "skip_fee", "mutant_on(\\"skip_fee\\")", "return amount;");\n'
             )
         env_clean = dict(os.environ)
         env_clean.pop("GOOSE_MUTANT", None)

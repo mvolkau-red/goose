@@ -20,7 +20,6 @@ import os;
 import vals;
 import front;
 import interp;
-import state;
 import comptime;
 
 // The evaluator's ENABLED is the action walker's, which the compiler does not have; it never evaluates a
@@ -99,8 +98,6 @@ fn begin_bool() -> i64 { let b = tmpn(); format(g, "let b", b, ": bool = "); ret
 fn begin_id() -> i64 { let t = tmpn(); format(g, "let t", t, ": i64 = "); return t; }
 fn begin_int() -> i64 { let i = tmpn(); format(g, "let n", i, ": i64 = "); return i; }
 fn end_stmt() { g.append(";\n"); }
-
-fn const_bool(b: bool) -> i64 { return if b { v_true } else { v_false }; }
 
 // ---------------------------------------------------------------- what is known
 // The compile-time environment: the interpreter's chain of bound names, each now a
@@ -388,7 +385,7 @@ fn key_pos(dom: i64, xk: i64, xx: i64, at: i64, what: const u8[:]) -> i64, i64 {
     }
     use_id(dom);
     let p = begin_int();
-    format(g, "rt_kpos(c", dom, ", ");
+    format(g, "set_pos(c", dom, ", ");
     wref(xk, xx);
     g.append(")");
     end_stmt();
@@ -586,7 +583,7 @@ recursive fn gxl(n: i64, env: i64) -> i64, i64 {
             let d = fold(nodes[b].b, -1);
             let xk, xx = gx(nodes[n].b, env);
             var ok = false;
-            if xk == K_CONST { ok = pos_in(d, xx) >= 0; }
+            if xk == K_CONST { ok = set_pos(d, xx) >= 0; }
             else {
                 ok = true;
                 if origin_pos(xk, xx, d) < 0 {
@@ -723,7 +720,7 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
     if k == N_OR { return gor(n, env); }
     if k == N_NOT {
         let ak, ax = gx(nd.a, env);
-        if ak == K_CONST { return K_CONST, const_bool(ax != v_true); }
+        if ak == K_CONST { return K_CONST, mk_bool(ax != v_true); }
         let b = begin_bool();
         g.append("!");
         wbool(ak, ax);
@@ -840,7 +837,7 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         let mk, mx = gmask_op(n, env);
         if mk >= 0 { return mk, mx; }
     }
-    if (k == N_EQ || k == N_NEQ) && tier >= 2 && !g_ehit_active() {
+    if (k == N_EQ || k == N_NEQ) && tier >= 2 && g_ehit < 0 {
         let mk, mx = gcmp_var(n, env);
         if mk >= 0 { return mk, mx; }
     }
@@ -1162,7 +1159,6 @@ fn weq(ak: i64, ax: i64, bk: i64, bx: i64) {
     }
 }
 
-fn g_ehit_active() -> bool { return g_ehit >= 0; }
 
 // x' = rhs for a variable that is spread over slots, read from a complete step: the slots of nxt
 // against what rhs says (rhs is the variable, an IF between such, or [x EXCEPT ![k] = e] with one
@@ -1308,18 +1304,13 @@ recursive fn is_maskish(n: i64) -> bool {
     return false;
 }
 
-fn pos_in(u: i64, x: i64) -> i64 {
-    for i in 0..vlen(u) { if velem(u, i) == x { return i; } }
-    return -1;
-}
-
 // An operand as a mask over the universe u: a mask of u, or a known set within u. (-1, 0) if not.
 fn mask_conv(k: i64, x: i64, u: i64) -> i64, i64 {
     if k == K_MASK { if mask_u[x] == u { return k, x; } return -1, 0; }
     if k == K_CONST && vk(x) == V_SET {
         var m: i64 = 0;
         for i in 0..vlen(x) {
-            let p = pos_in(u, velem(x, i));
+            let p = set_pos(u, velem(x, i));
             if p < 0 { return -1, 0; }
             m |= (1 as i64) << p;
         }
@@ -1334,7 +1325,7 @@ fn mask_conv(k: i64, x: i64, u: i64) -> i64, i64 {
 // The bit of the element x of the universe u, as an expression: (kind, number); the number of a
 // dynamic one is a local that is -1 when x is no element.
 fn elem_bit(u: i64, xk: i64, xx: i64) -> i64, i64 {
-    if xk == K_CONST { return K_CONST, pos_in(u, xx); }
+    if xk == K_CONST { return K_CONST, set_pos(u, xx); }
     let oj = origin_pos(xk, xx, u);
     if oj >= 0 {
         let p = begin_int();
@@ -1344,7 +1335,7 @@ fn elem_bit(u: i64, xk: i64, xx: i64) -> i64, i64 {
     }
     use_id(u);
     let p = begin_int();
-    format(g, "rt_kpos(c", u, ", ");
+    format(g, "set_pos(c", u, ", ");
     wref(xk, xx);
     g.append(")");
     end_stmt();
@@ -2072,7 +2063,7 @@ recursive fn gstore(v: i64, sh: i64, slot: i64, dt: i64, k: i64, x: i64, at: i64
             var ok = vk(x) == V_SET;
             if ok {
                 for i in 0..vlen(x) {
-                    let p = pos_in(s.dom, velem(x, i));
+                    let p = set_pos(s.dom, velem(x, i));
                     if p < 0 { ok = false; break; }
                     m |= (1 as i64) << p;
                 }
@@ -2220,7 +2211,7 @@ fn gleaf() {
 // A closed A (no bound names) is written once as a function en<f>() and called: inlined, an invariant
 // such as ~ENABLED Next copied the whole Next into every place it was used (an inductive Init grew to
 // 24k lines). In Init the values assigned so far are the state ENABLED is asked about: they become cur
-// while A runs (the interpreter does the same, act.goose enabled).
+// while A runs (the interpreter does the same, tlc.goose enabled_hook).
 var oe_key: i64[>..<] = [];
 var oe_fn: i64[>..<] = [];
 var noe: i64 = 0;
@@ -2985,29 +2976,24 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     }
     prog.append("_ => { return 0; },\n}\nreturn 0;\n}\n");
 
-    // invariants: the index of the first that fails
-    for i in 0..invariants.len {
-        if i < 63 && ((skip_inv_mask >> i) & 1) != 0 { continue; }
-        begin_fn(str("gen_inv", i), " -> bool", defs[invariants[i]].body);
+    fn emit_state_pred(name: const u8[:], body: i64, env: i64) {
+        begin_fn(name, " -> bool", body);
         g_assigned = 0;
         g_cur = 3;
-        let bk, bx = gx(defs[invariants[i]].body, -1);
+        let bk, bx = gx(body, env);
         g.append("return ");
         wbool(bk, bx);
         g.append(";\n");
         end_fn();
         g_cur = 0;
     }
+    // invariants: the index of the first that fails
+    for i in 0..invariants.len {
+        if i < 63 && ((skip_inv_mask >> i) & 1) != 0 { continue; }
+        emit_state_pred(str("gen_inv", i), defs[invariants[i]].body, -1);
+    }
     for i in 0..init_preds.len {
-        begin_fn(str("gen_initp", i), " -> bool", defs[init_preds[i]].body);
-        g_assigned = 0;
-        g_cur = 3;
-        let bk, bx = gx(defs[init_preds[i]].body, -1);
-        g.append("return ");
-        wbool(bk, bx);
-        g.append(";\n");
-        end_fn();
-        g_cur = 0;
+        emit_state_pred(str("gen_initp", i), defs[init_preds[i]].body, -1);
     }
     prog.append("\nfn hook_inv() -> i64 {\n");
     for i in 0..invariants.len {
@@ -3022,15 +3008,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     prog.append("return -1;\n}\n");
 
     for i in 0..sometimes_defs.len {
-        begin_fn(str("gen_some", i), " -> bool", defs[sometimes_defs[i]].body);
-        g_assigned = 0;
-        g_cur = 3;
-        let bk, bx = gx(defs[sometimes_defs[i]].body, -1);
-        g.append("return ");
-        wbool(bk, bx);
-        g.append(";\n");
-        end_fn();
-        g_cur = 0;
+        emit_state_pred(str("gen_some", i), defs[sometimes_defs[i]].body, -1);
     }
     prog.append("\nfn hook_sometimes() -> u64 {\nvar b: u64 = 0;\n");
     for i in 0..sometimes_defs.len {
@@ -3097,22 +3075,13 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     // temporal property instances (live.goose, front.goose load_temporal): bits 2c and 2c+1 of the state's bits are "sub"
     // and "mark"; fairness instances: bit i of a step is A_i (kind 2: the step breaks [~A]_v); engine.goose adds the
     // "changes a variable" of A_v. The names a ∀ bound are constants here: the environment of an instance is copied.
-    load_temporal();
     for c in 0..lps.len {
         let lp = lps[c];
         let ge = genv_of(lp.env);
         for k in 0..2 {
             let node = if k == 0 { lp.pn } else { lp.qn };
             if node < 0 { continue; }
-            begin_fn(str("gen_live", c, "_", k), " -> bool", node);
-            g_assigned = 0;
-            g_cur = 3;
-            let bk, bx = gx(node, ge);
-            g.append("return ");
-            wbool(bk, bx);
-            g.append(";\n");
-            end_fn();
-            g_cur = 0;
+            emit_state_pred(str("gen_live", c, "_", k), node, ge);
         }
     }
     prog.append("\nfn hook_sbits() -> u64 {\nvar b: u64 = 0;\n");
@@ -3161,7 +3130,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     var head: u8[>..<] = [];
     head.append("// Generated by tla2goose from ");
     head.append(spec);
-    head.append(". Do not edit.\n\nimport std;\nimport os;\nimport vals;\nimport engine;\nimport rt2;\n\n");
+    head.append(". Do not edit.\n\nimport std;\nimport os;\nimport vals;\nimport engine;\n\n");
     var rank: i64 = 0;
     var rank_of: i64[>..] = [];
     for v in 0..used.len {
@@ -3172,14 +3141,13 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     // model with 31k constant values wrote 31k of these lines
     var named: bool[>..] = [];
     named.resize(used.len, false);
-    fn is_word(c: u8) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
     // marks x for every whole word c<x> of t
     fn scan_names(t: const u8[:], named: bool[>..]&) {
         var i: i64 = 0;
         while i < t.len {
-            if !is_word(t[i]) { i += 1; continue; }
+            if !is_id_char(t[i]) { i += 1; continue; }
             var j = i + 1;
-            while j < t.len && is_word(t[j]) { j += 1; }
+            while j < t.len && is_id_char(t[j]) { j += 1; }
             if t[i] == 'c' && j > i + 1 {
                 var x: i64 = 0;
                 var digits = true;
@@ -3195,7 +3163,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     scan_names(prog, named);
     if sym_ps >= 0 && sym_ps < named.len { named[sym_ps] = true; }
     for v in 0..used.len { if used[v] && named[v] { format(head, "let c", v, " = ", rank_of[v], ";\n"); } }
-    // the values as data for rt_setup_table (rt2.goose), in string pieces of about 4 KB
+    // the values as data for rt_setup_table (vals.goose), in string pieces of about 4 KB
     head.append("\nfn setup_values() {\nvar d: u8[>..<] = [];\nd.append(\"");
     var first: i64 = 0;
     for v in 0..3 { if v < used.len && used[v] { first += 1; } }

@@ -14,8 +14,7 @@ import proc;
 import fs;
 import html;
 import sse;
-import datastar;
-import dmax;
+import base64;
 import crypto;
 import sim;
 import test;
@@ -81,10 +80,10 @@ fn test_compiled_html_templates(t: test::Suite&, goose: const u8[:]) {
 
 fn test_sse_datastar_dmax(t: test::Suite&) {
     var out: u8[>..] = [];
-    datastar::patch_elements(out, "<div id=\"a\">hi</div>\n<span>2</span>", "#a", "outer");
-    datastar::patch_signals(out, "{\"count\":42}", true);
-    dmax::swap(out, "#list", "<li>item</li>");
-    dmax::trigger(out, "toast", "{\"ok\":true}");
+    sse::datastar_patch_elements(out, "<div id=\"a\">hi</div>\n<span>2</span>", "#a", "outer");
+    sse::datastar_patch_signals(out, "{\"count\":42}", true);
+    sse::dmax_swap(out, "#list", "<li>item</li>");
+    sse::dmax_trigger(out, "toast", "{\"ok\":true}");
     test::check(t, "datastar_patch_elements_wire",
                 test::contains(out, "event: datastar-patch-elements\ndata: selector #a\ndata: mode outer\ndata: elements <div id=\"a\">hi</div>\ndata: elements <span>2</span>\n\n"));
     test::check(t, "datastar_patch_signals_wire",
@@ -94,7 +93,7 @@ fn test_sse_datastar_dmax(t: test::Suite&) {
 
     var sigs: u8[>..] = [];
     test::check(t, "datastar_query_signals_decode",
-                datastar::read_query_signals("foo=1&datastar=%7B%22n%22%3A7%7D", sigs) && sigs == "{\"n\":7}");
+                sse::datastar_query_signals("foo=1&datastar=%7B%22n%22%3A7%7D", sigs) && sigs == "{\"n\":7}");
 
     // Benchmark 10-event Datastar SSE stream generation
     let t0 = clock();
@@ -102,7 +101,7 @@ fn test_sse_datastar_dmax(t: test::Suite&) {
     for s in 0..streams {
         out.clear();
         for ev in 0..10 {
-            datastar::patch_elements(out, "<div id=\"t\">tick</div>");
+            sse::datastar_patch_elements(out, "<div id=\"t\">tick</div>");
         }
     }
     let dt = clock() - t0;
@@ -148,7 +147,7 @@ fn test_crypto_and_acme(t: test::Suite&) {
     // Base64URL decode rollback on invalid input
     var b64_buf: u8[>..] = [];
     b64_buf.append("keep:");
-    test::check(t, "b64url_invalid_rolls_back", !crypto::base64url_decode("AAAA!bad", b64_buf) && b64_buf == "keep:");
+    test::check(t, "b64url_invalid_rolls_back", !base64::decode_url(b64_buf, "AAAA!bad") && b64_buf == "keep:");
 
     // JWT HS256 sign, verify & tamper detection
     var tok: u8[>..] = [];

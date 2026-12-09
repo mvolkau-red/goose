@@ -34,12 +34,23 @@ struct PropHarness {
     string stem;
     vector<string> tested, skipped;
 
-    static bool HasInvariant(Node *n) {
-        if (!n) return false;
-        if (auto i = Is<IfExpr>(n); i && i->contract == 3) return true;
-        auto found = false;
-        n->Children([&](Node *c) { found = found || HasInvariant(c); });
-        return found;
+    // Renames the user's `main` to `__user_main` in `text` and appends this harness.
+    string SpliceMain(Ast &tmp, string text_copy) const {
+        if (auto mf = tmp.MainFunction(); mf && mf->line.fileidx == 0 && mf->line.line > 0) {
+            size_t lpos = 0;
+            for (int ln = 1; ln < mf->line.line && lpos < text_copy.size(); ln++) {
+                auto nl = text_copy.find('\n', lpos);
+                lpos = nl == string::npos ? text_copy.size() : nl + 1;
+            }
+            auto col_off = mf->line.col > 1 ? (size_t)(mf->line.col - 1) : 0;
+            auto start = min(lpos + col_off, text_copy.size());
+            auto at = text_copy.find("main", start);
+            if (at == string::npos) at = text_copy.find("main", lpos);
+            if (at != string::npos) text_copy.replace(at, 4, "__user_main");
+        } else if (auto at = text_copy.find("fn main("); at != string::npos) {
+            text_copy.replace(at, 8, "fn __user_main(");
+        }
+        return text_copy + text;
     }
 
     // The statements that declare variable `name` of type t with a generated value, or "" and
@@ -111,9 +122,16 @@ struct PropHarness {
         stem = PathStem(filename);
         set<string> gens;
         string cases;
+        function<bool(Node *)> has_inv = [&](Node *n) -> bool {
+            if (!n) return false;
+            if (auto i = Is<IfExpr>(n); i && i->contract == 3) return true;
+            auto found = false;
+            n->Children([&](Node *c) { found = found || has_inv(c); });
+            return found;
+        };
         for (auto sf : tmp.functions) {
             if (sf->isnested || sf->isextern || sf->line.fileidx != 0 || !sf->body) continue;
-            if (sf->requires_.empty() && sf->ensures_.empty() && !HasInvariant(sf->body)) continue;
+            if (sf->requires_.empty() && sf->ensures_.empty() && !has_inv(sf->body)) continue;
             auto id = cat(stem, ".goose::prop_", sf->name);
             if (!o.filters.empty()) {
                 auto hit = false;

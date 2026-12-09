@@ -14,13 +14,173 @@
 
 import std;
 import os;
-
+import json;
 
 import vals;
 import front;
 import interp;
-import act;
 import engine;
+
+// ---------------------------------------------------------------- actions
+// Successors from a continuation stack (TLC's getNextStates with pending conjuncts).
+fn unassigned_mask() -> u64 {
+    var m: u64 = 0;
+    for v in 0..nv { if nxt[v] < 0 { m |= 1 << (v as! u64); } }
+    return m;
+}
+
+var kst: Cont[>..<] = [];
+var kbase: i64 = 0;
+var enabled_mode = false;
+var enabled_hit = false;
+
+recursive fn enabled_hook(n: i64, env: i64) -> bool {
+    let save_base = kbase;
+    let save_mode = enabled_mode;
+    let save_hit = enabled_hit;
+    let mark = tmp.len;
+    let save_init = initmode;
+    for v in 0..nv { tmp.push(nxt[v]); nxt[v] = -1; }
+    if save_init {
+        for v in 0..nv { tmp.push(cur[v]); cur[v] = tmp[mark + v]; }
+        cur_ver += 1;
+        initmode = false;
+    }
+    kbase = kst.len;
+    enabled_mode = true;
+    enabled_hit = false;
+    act(n, env);
+    let hit = enabled_hit;
+    if save_init {
+        for v in 0..nv { cur[v] = tmp[mark + nv + v]; }
+        cur_ver += 1;
+        initmode = true;
+    }
+    for v in 0..nv { nxt[v] = tmp[mark + v]; }
+    tmp.resize(mark);
+    kbase = save_base;
+    enabled_mode = save_mode;
+    enabled_hit = save_hit;
+    return hit;
+}
+
+recursive fn cont() {
+    if vio_kind != 0 { return; }
+    if kst.len == kbase {
+        if enabled_mode { enabled_hit = true; } else { emit(); }
+        return;
+    }
+    let c = kst.pop();
+    act(c.n, c.env);
+    kst.push(c);
+}
+
+recursive fn act(n: i64, env: i64) {
+    if enabled_mode && enabled_hit { return; }
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_AND {
+        let mark = kst.len;
+        var i = nd.n - 1;
+        while i >= 1 { kst.push(Cont { n: kid(n, i), env: env }); i -= 1; }
+        act(kid(n, 0), env);
+        kst.resize(mark);
+        return;
+    }
+    if k == N_OR { for i in 0..nd.n { act(kid(n, i), env); } return; }
+    if k == N_EXISTS { act_exists(n, 0, env); return; }
+    if k == N_IF { if eval_bool(nd.a, env) { act(nd.b, env); } else { act(nd.c, env); } return; }
+    if k == N_DEF { act(defs[nd.a].body, -1); return; }
+    if k == N_APPLY {
+        let d = defs[nd.a];
+        var e: i64 = -1;
+        for i in 0..d.np { e = bind(params[d.p0 + i], eval(kid(n, i), env), e); }
+        act(d.body, e);
+        envs.resize(envs.len - d.np);
+        return;
+    }
+    if k == N_EQ {
+        let v = assign_target(nd.a);
+        if v >= 0 {
+            let x = eval(nd.b, env);
+            if nxt[v] < 0 {
+                nxt[v] = x;
+                cont();
+                nxt[v] = -1;
+            } else if nxt[v] == x {
+                cont();
+            }
+            return;
+        }
+    }
+    if k == N_IN {
+        let v = assign_target(nd.a);
+        if v >= 0 && nxt[v] < 0 {
+            let s = eval(nd.b, env);
+            if vk(s) != V_SET { fail(nd.line, "x' in S over a non-set"); }
+            for j in 0..vlen(s) {
+                nxt[v] = velem(s, j);
+                cont();
+            }
+            nxt[v] = -1;
+            return;
+        }
+    }
+    if k == N_UNCHANGED {
+        let u = unchanged_info(n);
+        let m = ulist[u] as! u64;
+        for v in 0..nv {
+            if (m >> (v as! u64)) & 1 == 1 && nxt[v] >= 0 && nxt[v] != cur[v] { return; }
+        }
+        var set: u64 = 0;
+        for v in 0..nv {
+            if (m >> (v as! u64)) & 1 == 1 && nxt[v] < 0 { nxt[v] = cur[v]; set |= 1 << (v as! u64); }
+        }
+        var ok = true;
+        for i in 0..ulist[u + 1] {
+            let x = ulist[u + 2 + i];
+            let e = if x < 0 { -x - 1 } else { x };
+            let e_env = if x < 0 { -1 } else { env };
+            if enabled_mode && (read_mask(e) & unassigned_mask()) != 0 { continue; }
+            if eval(e, e_env) != eval_primed(e, e_env) { ok = false; break; }
+        }
+        if ok { cont(); }
+        for v in 0..nv { if (set >> (v as! u64)) & 1 == 1 { nxt[v] = -1; } }
+        return;
+    }
+    // shortcut: under ENABLED, a conjunct reading an unassigned primed variable is taken as satisfiable (matches TLC).
+    if enabled_mode && (prime_mask(n) & unassigned_mask()) != 0 { cont(); return; }
+    if eval_bool(n, env) { cont(); }
+}
+
+recursive fn act_exists(n: i64, i: i64, env: i64) {
+    if i == nodes[n].n { act(nodes[n].a, env); return; }
+    let b = kid(n, i);
+    let s = eval(nodes[b].b, env);
+    if vk(s) != V_SET { fail(nodes[b].line, "binder over a non-set"); }
+    let emark = envs.len;
+    if nodes[b].c == 1 {
+        let m = nodes[b].n;
+        for j in 0..vlen(s) {
+            let tup = velem(s, j);
+            if vk(tup) != V_FUN || vlen(tup) / 2 != m { fail(nodes[b].line, "tuple binder over a non-tuple"); }
+            var e = bind(-9, tup, env);
+            for k in 0..m {
+                let cv = fun_at(tup, mk_int(k + 1));
+                if cv < 0 { fail(nodes[b].line, "tuple binder over a non-tuple"); }
+                e = bind(kid(b, k), cv, e);
+            }
+            act_exists(n, i + 1, e);
+            envs.resize(emark);
+        }
+    } else {
+        for j in 0..vlen(s) {
+            let e = bind(nodes[b].a, velem(s, j), env);
+            act_exists(n, i + 1, e);
+            envs.resize(emark);
+        }
+    }
+}
 
 // The resolved node tree of a definition, one node per line (for the report).
 fn kind_name(k: i64) -> const u8[:] {
@@ -199,145 +359,54 @@ recursive fn hook_alias(row: i64[:]) -> bool {
 }
 
 // ---------------------------------------------------------------- JSONL trace validator
-var jsrc: u8[>..] = [];
-var jpos: i64 = 0;
-var jstr_buf: u8[>..] = [];
-
-fn jskip() {
-    while jpos < jsrc.len && (jsrc[jpos] == ' ' || jsrc[jpos] == '\t' || jsrc[jpos] == '\r' || jsrc[jpos] == '\n') {
-        jpos += 1;
-    }
-}
-
-fn jparse_str(out: u8[>..]&) -> bool {
-    jskip();
-    if jpos >= jsrc.len || jsrc[jpos] != '"' { return false; }
-    jpos += 1;
-    out.clear();
-    while jpos < jsrc.len && jsrc[jpos] != '"' {
-        if jsrc[jpos] == '\\' && jpos + 1 < jsrc.len {
-            jpos += 1;
-            let e = jsrc[jpos];
-            if e == 'n' { out.push('\n'); }
-            else if e == 't' { out.push('\t'); }
-            else if e == 'r' { out.push('\r'); }
-            else { out.push(e); }
-        } else {
-            out.push(jsrc[jpos]);
-        }
-        jpos += 1;
-    }
-    if jpos >= jsrc.len { return false; }
-    jpos += 1;
-    return true;
-}
-
-recursive fn jparse_val() -> i64 {
-    jskip();
-    if jpos >= jsrc.len { fail(0, "trace json: unexpected end"); }
-    let c = jsrc[jpos];
+// Converts one JSON value via `stdlib/json` into an interned TLA+ value id
+// (supports `{"$mval":"A"}`, `{"$set":[...]}`, arrays -> 1-indexed sequences, objects -> records).
+recursive fn jread_val(r: json::Reader&, scratch: u8[>..]&) -> i64 {
+    let c = json::peek(r);
     if c == '"' {
-        if !jparse_str(jstr_buf) { fail(0, "trace json: bad string"); }
-        return mk_str(jstr_buf);
+        scratch.clear();
+        return mk_str(json::read_string(r, scratch));
     }
-    if c == 't' && jpos + 4 <= jsrc.len && jsrc[jpos..jpos + 4] == "true" { jpos += 4; return v_true; }
-    if c == 'f' && jpos + 5 <= jsrc.len && jsrc[jpos..jpos + 5] == "false" { jpos += 5; return v_false; }
-    if c == '-' || (c >= '0' && c <= '9') {
-        var neg = false;
-        if c == '-' { neg = true; jpos += 1; }
-        var x: i64 = 0;
-        while jpos < jsrc.len && jsrc[jpos] >= '0' && jsrc[jpos] <= '9' {
-            x = x * 10 + (jsrc[jpos] - '0');
-            jpos += 1;
-        }
-        return mk_int(if neg { -x } else { x });
-    }
+    if c == 't' || c == 'f' { return mk_bool(json::read_bool(r)); }
+    if c == '-' || (c >= '0' && c <= '9') { return mk_int(json::read_int(r)); }
     if c == '[' {
-        jpos += 1;
         let mark = tmp.len;
         var idx: i64 = 1;
-        jskip();
-        if jpos < jsrc.len && jsrc[jpos] != ']' {
-            loop {
-                let v = jparse_val();
-                tmp.push(mk_int(idx));
-                tmp.push(v);
-                idx += 1;
-                jskip();
-                if jpos < jsrc.len && jsrc[jpos] == ',' { jpos += 1; continue; }
-                break;
-            }
-        }
-        if jpos >= jsrc.len || jsrc[jpos] != ']' { fail(0, "trace json: expected ]"); }
-        jpos += 1;
+        json::each_element(r) {
+            let v = jread_val(r, scratch);
+            tmp.push(mk_int(idx));
+            tmp.push(v);
+            idx += 1;
+        };
         return mk_fun(mark);
     }
     if c == '{' {
-        jpos += 1;
-        jskip();
-        if jpos < jsrc.len && jsrc[jpos] == '}' { jpos += 1; return mk_fun(tmp.len); }
-        if !jparse_str(jstr_buf) { fail(0, "trace json: expected object key"); }
-        let is_mval = jstr_buf == "$mval";
-        let is_set = jstr_buf == "$set";
-        let k0 = if is_mval || is_set { -1 } else { mk_str(jstr_buf) };
-        jskip();
-        if jpos >= jsrc.len || jsrc[jpos] != ':' { fail(0, "trace json: expected :"); }
-        jpos += 1;
-        // Special encodings: {"$mval":"A"} and {"$set":[...]}
-        if is_mval {
-            if !jparse_str(jstr_buf) { fail(0, "trace json: $mval expects string"); }
-            let mv = mk_mval(jstr_buf);
-            jskip();
-            if jpos >= jsrc.len || jsrc[jpos] != '}' { fail(0, "trace json: expected }"); }
-            jpos += 1;
-            return mv;
-        }
-        if is_set {
-            jskip();
-            if jpos >= jsrc.len || jsrc[jpos] != '[' { fail(0, "trace json: $set expects array"); }
-            jpos += 1;
-            let mark = tmp.len;
-            jskip();
-            if jpos < jsrc.len && jsrc[jpos] != ']' {
-                loop {
-                    tmp.push(jparse_val());
-                    jskip();
-                    if jpos < jsrc.len && jsrc[jpos] == ',' { jpos += 1; continue; }
-                    break;
-                }
-            }
-            if jpos >= jsrc.len || jsrc[jpos] != ']' { fail(0, "trace json: expected ]"); }
-            jpos += 1;
-            jskip();
-            if jpos >= jsrc.len || jsrc[jpos] != '}' { fail(0, "trace json: expected }"); }
-            jpos += 1;
-            return mk_set(mark);
-        }
         let mark = tmp.len;
-        let v0 = jparse_val();
-        tmp.push(k0);
-        tmp.push(v0);
-        loop {
-            jskip();
-            if jpos < jsrc.len && jsrc[jpos] == ',' {
-                jpos += 1;
-                if !jparse_str(jstr_buf) { fail(0, "trace json: expected key"); }
-                let kk = mk_str(jstr_buf);
-                jskip();
-                if jpos >= jsrc.len || jsrc[jpos] != ':' { fail(0, "trace json: expected :"); }
-                jpos += 1;
-                let v = jparse_val();
+        var special: i64 = -1;
+        var count: i64 = 0;
+        json::each_member(r) { key =>
+            if count == 0 && key == "$mval" {
+                scratch.clear();
+                special = mk_mval(json::read_string(r, scratch));
+            } else if count == 0 && key == "$set" {
+                let smark = tmp.len;
+                json::each_element(r) { tmp.push(jread_val(r, scratch)); };
+                special = mk_set(smark);
+            } else {
+                let kk = mk_str(key);
+                let v = jread_val(r, scratch);
                 tmp.push(kk);
                 tmp.push(v);
-                continue;
             }
-            break;
+            count += 1;
+        };
+        if special >= 0 {
+            if count != 1 { json::fail(r, "extra field in $mval/$set"); }
+            return special;
         }
-        if jpos >= jsrc.len || jsrc[jpos] != '}' { fail(0, "trace json: expected }"); }
-        jpos += 1;
         return mk_fun(mark);
     }
-    fail(0, "trace json: unexpected token");
+    json::fail(r, "unexpected token");
     return v_false;
 }
 
@@ -351,18 +420,18 @@ fn validate_trace(trace_path: const u8[:]) {
     trace_target.resize(nv, -1);
     var prev: i64[>..] = [];
     prev.resize(nv, -1);
+    var scratch: u8[>..] = [];
     var step: i64 = 0;
     var pos0: i64 = 0;
     while pos0 < content.len {
-        var eol = pos0;
-        while eol < content.len && content[eol] != '\n' { eol += 1; }
-        jsrc.clear();
-        jsrc.append(content[pos0..eol]);
+        let rel = find_byte(content[pos0..], '\n');
+        let eol = if rel < 0 { content.len } else { pos0 + rel };
+        let line = content[pos0..eol];
         pos0 = if eol < content.len { eol + 1 } else { eol };
-        jpos = 0;
-        jskip();
-        if jpos >= jsrc.len { continue; }
-        let rec = jparse_val();
+        var r = json::reader(line);
+        if json::peek(r) == 0 { continue; }
+        let rec = jread_val(r, scratch);
+        if !json::finish(r) { fail(0, str("trace ", json::message(r))); }
         if vk(rec) != V_FUN {
             print("trace error at step ", step, ": each line must be a JSON object");
             exit(1);

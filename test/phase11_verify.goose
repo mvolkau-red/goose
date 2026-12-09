@@ -6,11 +6,6 @@ import proc;
 import fs;
 import test;
 
-fn run_goose(exe: const u8[:], cmd: const u8[:], arg: const u8[:],
-             out: u8[>..]&, err: u8[>..]&) -> i64 {
-    return proc::run3(exe, cmd, arg, out, err);
-}
-
 fn main() {
     var exe: u8[>..] = [];
     if arg_count() >= 2 {
@@ -77,7 +72,7 @@ fn main() {
 """);
     var out1: u8[>..] = [];
     var err1: u8[>..] = [];
-    let rc1 = run_goose(exe, "run", mb_ok, out1, err1);
+    let rc1 = proc::run3(exe, "run", mb_ok, out1, err1);
     test::check(suite, "Stage 2 mailbox checks allow valid mput/mget", rc1 == 0, err1);
 
     var mb_disc: u8[>..] = [];
@@ -95,7 +90,7 @@ fn main() {
 """);
     var out2: u8[>..] = [];
     var err2: u8[>..] = [];
-    let rc2 = run_goose(exe, "check", mb_disc, out2, err2);
+    let rc2 = proc::run3(exe, "check", mb_disc, out2, err2);
     test::check(suite, "Stage 2 must_use_queues rejects discarded mput",
                 rc2 != 0 && test::contains(err2, "@must_use"), err2);
 
@@ -116,7 +111,7 @@ fn main() {
 """);
     var out3: u8[>..] = [];
     var err3: u8[>..] = [];
-    let rc3 = run_goose(exe, "check", mb_mismatch, out3, err3);
+    let rc3 = proc::run3(exe, "check", mb_mismatch, out3, err3);
     test::check(suite, "Stage 2 mailbox_types rejects unmatched mput payload",
                 rc3 != 0 && test::contains(err3, "mput sends"), err3);
 
@@ -143,7 +138,7 @@ fn main() {
 """);
     var out4: u8[>..] = [];
     var err4: u8[>..] = [];
-    let rc4 = run_goose(exe, "run", coro_cap, out4, err4);
+    let rc4 = proc::run3(exe, "run", coro_cap, out4, err4);
     test::check(suite, "coro fn keeps sealed-field capability across yield", rc4 == 0, err4);
 
     var coro_cap_bad: u8[>..] = [];
@@ -163,7 +158,7 @@ fn main() {
 """);
     var out4b: u8[>..] = [];
     var err4b: u8[>..] = [];
-    let rc4b = run_goose(exe, "check", coro_cap_bad, out4b, err4b);
+    let rc4b = proc::run3(exe, "check", coro_cap_bad, out4b, err4b);
     test::check(suite, "coro fn cannot mutate sealed field across yield",
                 rc4b != 0 && test::contains(err4b, "sealed"), err4b);
 
@@ -184,7 +179,7 @@ fn main() { assert(DERIVED_VAL == 42); print(DERIVED_VAL); }
 """);
     var out5: u8[>..] = [];
     var err5: u8[>..] = [];
-    let rc5 = run_goose(exe, "run", ins_use, out5, err5);
+    let rc5 = proc::run3(exe, "run", ins_use, out5, err5);
     test::check(suite, "#insert const global initializes before later globals",
                 rc5 == 0 && test::contains(out5, "42"), err5);
 

@@ -50,19 +50,10 @@ struct ParCheck {
         bad = true;
     }
 
-    // Whether v is the body's own: a local or parameter of the function being
-    // judged, or of a function value's body in it.
-    static bool Inside(FnSpec *fn, VarDef *v) {
-        if (v->isglobal) return false;
-        for (auto s = v->ownerspec; s; s = s->lexparent)
-            if (s == fn) return true;
-        return false;
-    }
-
     // Whether v is the loop's own: in a par for, what its chunk function declares; in
     // a simd for, what its header and body declare, the function's other variables being
     // the enclosing function's.
-    bool InLoop(VarDef *v) { return simdmode ? declared.count(v) > 0 : Inside(sp, v); }
+    bool InLoop(VarDef *v) { return simdmode ? declared.count(v) > 0 : VarInFn(sp, v); }
 
     static bool Fixed(TypeExpr *t) {
         if (!t) return true;
@@ -106,7 +97,7 @@ struct ParCheck {
 
     Place Classify(FnSpec *fn, Node *lv, bool inbody) {
         Place p;
-        auto Inside = [&](FnSpec *, VarDef *v) { return inbody ? InLoop(v) : ParCheck::Inside(fn, v); };
+        auto Inside = [&](VarDef *v) { return inbody ? InLoop(v) : VarInFn(fn, v); };
         // The value fields after the place are inside the element.
         vector<Node *> path;
         while (true) {
@@ -117,7 +108,7 @@ struct ParCheck {
                 auto base = Is<Ident>(ix->obj);
                 auto at = Is<Ident>(ix->idx);
                 auto v = base ? base->vdef : nullptr;
-                if (v && inbody && at && ctrs.count(at->vdef) && !Inside(fn, v) && IsArrayish(v->type)) {
+                if (v && inbody && at && ctrs.count(at->vdef) && !Inside(v) && IsArrayish(v->type)) {
                     for (auto n : path)
                         if (!Fixed(n->exprtype)) { p.why = "through a reference or slice in the element"; return p; }
                     p.kind = OWNED;
@@ -125,11 +116,11 @@ struct ParCheck {
                     p.elem = ix->exprtype;
                     return p;
                 }
-                if (v && Inside(fn, v) && v->type->kind == TY_ARRAY && Fixed(v->type)) {
+                if (v && Inside(v) && v->type->kind == TY_ARRAY && Fixed(v->type)) {
                     p.kind = LOCAL;   // An element of a fixed array the body made.
                     return p;
                 }
-                if (v && !Inside(fn, v)) {
+                if (v && !Inside(v)) {
                     p.why = cat("the element `", v->name, "[...]` is not at the loop's own index");
                 } else {
                     p.why = "an element of an array the body does not own";
@@ -150,7 +141,7 @@ struct ParCheck {
             p.elem = v->type->kind == TY_REF ? v->type->ref->sub : v->type;
             return p;
         }
-        if (Inside(fn, v)) {
+        if (Inside(v)) {
             if (!Fixed(v->type)) {
                 p.why = cat("it writes through `", v->name, "`, a reference or slice");
                 return p;

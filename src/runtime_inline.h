@@ -15,4 +15,10 @@ inline span<const RuntimeFile> RuntimeFiles() {
     return { runtime_files, runtime_files_count };
 }
 
+inline string_view RuntimeFileText(string_view name) {
+    for (auto &rf : RuntimeFiles())
+        if (string_view(rf.name) == name) return rf.text;
+    return {};
+}
+
 }  // namespace goose

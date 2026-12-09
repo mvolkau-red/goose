@@ -67,11 +67,14 @@ inline void AuditReport(Ast &ast, FILE *out) {
 //   deny-extern   <stdlib|package|path-substring>
 //   deny-trusted  <stdlib|package|path-substring>
 inline void AuditCheckPolicy(Ast &ast, const string &policy_path) {
+    auto report_err = [&](string msg) {
+        Diagnostic d;
+        d.message = d.text = std::move(msg);
+        ast.Report(d);
+    };
     string text;
     if (!LoadFile(policy_path, text)) {
-        Diagnostic d;
-        d.message = d.text = cat("error: --audit-policy: cannot read policy file ", policy_path);
-        ast.Report(d);
+        report_err(cat("error: --audit-policy: cannot read policy file ", policy_path));
         return;
     }
     struct Rule { bool is_ext; bool is_allow; string pat; };
@@ -91,31 +94,21 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path) {
         if (line.empty() || line[0] == '#') continue;
         auto sp = line.find_first_of(" \t");
         if (sp == string::npos) {
-            Diagnostic d;
-            d.message = d.text = cat("audit-policy: ", policy_path, ":", lineno,
-                                     ": malformed rule (expected '<verb> <pattern>'): ", line);
-            ast.Report(d);
+            report_err(cat("audit-policy: ", policy_path, ":", lineno,
+                           ": malformed rule (expected '<verb> <pattern>'): ", line));
             continue;
         }
         auto verb = line.substr(0, sp);
         auto pat = trim(line.substr(sp + 1));
         if (pat.empty()) {
-            Diagnostic d;
-            d.message = d.text = cat("audit-policy: ", policy_path, ":", lineno,
-                                     ": missing pattern after ", verb);
-            ast.Report(d);
+            report_err(cat("audit-policy: ", policy_path, ":", lineno, ": missing pattern after ", verb));
             continue;
         }
         if (verb == "allow-extern") rules.push_back({ true, true, pat });
         else if (verb == "allow-trusted") rules.push_back({ false, true, pat });
         else if (verb == "deny-extern") rules.push_back({ true, false, pat });
         else if (verb == "deny-trusted") rules.push_back({ false, false, pat });
-        else {
-            Diagnostic d;
-            d.message = d.text = cat("audit-policy: ", policy_path, ":", lineno,
-                                     ": unknown directive '", verb, "'");
-            ast.Report(d);
-        }
+        else report_err(cat("audit-policy: ", policy_path, ":", lineno, ": unknown directive '", verb, "'"));
     }
     auto match_pat = [&](int fileidx, const string &norm, const string &p) -> bool {
         if (p == "*") return true;

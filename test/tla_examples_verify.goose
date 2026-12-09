@@ -32,12 +32,14 @@ fn pairs_tla(m: const u8[:]) -> u8[>..] {
 
 // tla2goose, then goose build -O0, then the checker: its output, or "" with the failure in `why`.
 fn compiled_run(t2g: const u8[:], goose_exe: const u8[:], tla: const u8[:], cfg: const u8[:], gen_goose: const u8[:],
-                exe: const u8[:], why: u8[>..]&) -> u8[>..] {
+                exe: const u8[:], why: u8[>..]&, gen_lines: i64&) -> u8[>..] {
     var out: u8[>..] = [];
     var err: u8[>..] = [];
     let argv_gen: const u8[:][] = [t2g, tla, cfg];
     let cg = proc::run_args(argv_gen, out, err);
     if cg != 0 { why.append(str("tla2goose code=", cg, " ", out, err)); return []; }
+    gen_lines = 0;
+    for c in out { if c == '\n' { gen_lines += 1; } }
     let _ = write_file(gen_goose, out);
     out.clear(); err.clear();
     let argv_build: const u8[:][] = [goose_exe, "build", "-O0", gen_goose, "-o", exe];
@@ -64,20 +66,16 @@ fn check_both(t: test::Suite&, label: const u8[:], tlc: const u8[:], t2g: const 
     var err: u8[>..] = [];
     let ci = proc::run3(tlc, tla_p, cfg_p, out, err);
     test::check(t, str(label, " (interpreter)"), test::contains(out, want), str("code=", ci, " out=", out, err));
-    if max_lines > 0 {
-        out.clear(); err.clear();
-        let argv: const u8[:][] = [t2g, tla_p, cfg_p];
-        let cg = proc::run_args(argv, out, err);
-        var lines: i64 = 0;
-        for c in out { if c == '\n' { lines += 1; } }
-        test::check(t, str(label, " (tla2goose writes at most ", max_lines, " lines)"), cg == 0 && lines <= max_lines,
-                    str("code=", cg, " lines=", lines, " ", err));
-    }
     var why: u8[>..] = [];
     var exe: u8[>..] = [];
-    fs::join(exe, dir, str(name, ".exe"));
+    fs::join(exe, dir, str(name, fs::ext(tlc)));
     let gen = str("tools/tla/_p20_t2g_", name, ".goose");
-    let outc = compiled_run(t2g, goose_exe, tla_p, cfg_p, gen, exe, why);
+    var glines: i64 = 0;
+    let outc = compiled_run(t2g, goose_exe, tla_p, cfg_p, gen, exe, why, glines);
+    if max_lines > 0 {
+        test::check(t, str(label, " (tla2goose writes at most ", max_lines, " lines)"),
+                    glines > 0 && glines <= max_lines, str("lines=", glines, " ", why));
+    }
     // a violation exits 12: compiled_run then leaves the checker's output in `why`
     test::check(t, str(label, " (compiled)"), test::contains(outc, want) || test::contains(why, want), str(why, outc));
 }
@@ -478,33 +476,21 @@ Spec == Init /\ [][Next]_x
 """;
     write_pair(tmp_dir, "T2GDiv", t2g_tla,
                "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", tla_p, cfg_p);
-    let gen_goose = "tools/tla/_p20_t2g_div.goose";
-    defer { let _ = fs::remove_tree(gen_goose); }
-    out.clear(); err.clear();
-    let argv7a: const u8[:][] = [t2g, tla_p, cfg_p];
-    let c7a = proc::run_args(argv7a, out, err);
-    let _ = write_file(gen_goose, out);
-    var gen_exe: u8[>..] = [];
-    fs::join(gen_exe, tmp_dir, str("t2g_div", exe_ext));
-    var bout: u8[>..] = [];
-    var berr: u8[>..] = [];
-    let argv7b: const u8[:][] = [goose_exe, "build", "-O0", gen_goose, "-o", gen_exe];
-    let c7b = if c7a == 0 { proc::run_args(argv7b, bout, berr) } else { 1 };
-    var rout: u8[>..] = [];
-    var rerr: u8[>..] = [];
-    let argv7c: const u8[:][] = [gen_exe];
-    let c7c = if c7b == 0 { proc::run_args(argv7c, rout, rerr) } else { 1 };
+    var why7: u8[>..] = [];
+    var exe7: u8[>..] = [];
+    var gl7: i64 = 0;
+    fs::join(exe7, tmp_dir, str("t2g_div", exe_ext));
+    let out7 = compiled_run(t2g, goose_exe, tla_p, cfg_p, "tools/tla/_p20_t2g_div.goose", exe7, why7, gl7);
     test::check(t, "tla2goose compiles & runs \\div + CHECK_DEADLOCK FALSE + param LET",
-                c7a == 0 && c7b == 0 && c7c == 0 && test::contains(rout, "6 distinct states found"),
-                str("c7a=", c7a, " c7b=", c7b, " c7c=", c7c, " err=", err, berr, rerr, " rout=", rout));
+                test::contains(out7, "6 distinct states found"), str(why7, out7));
 
-    // 7b. Tier 2 keeps a set over a constant universe as a bit mask; that code calls rt2's shape_escape.
+    // 7b. Tier 2 keeps a set over a constant universe as a bit mask; that code calls shape_escape.
     write_pair(tmp_dir, "PairsT2", pairs_tla("PairsT2"),
                "SPECIFICATION Spec\nCONSTANTS A = {a1, a2}\n    B = {b1, b2}\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n", tla_p, cfg_p);
     var why7b: u8[>..] = [];
     var exe7b: u8[>..] = [];
-    fs::join(exe7b, tmp_dir, "t2g_pairs.exe");
-    let out7b = compiled_run(t2g, goose_exe, tla_p, cfg_p, "tools/tla/_p20_t2g_pairs.goose", exe7b, why7b);
+    fs::join(exe7b, tmp_dir, str("t2g_pairs", exe_ext));
+    let out7b = compiled_run(t2g, goose_exe, tla_p, cfg_p, "tools/tla/_p20_t2g_pairs.goose", exe7b, why7b, gl7);
     test::check(t, "tla2goose tier 2 compiles a set-valued variable (16 distinct states)",
                 test::contains(out7b, " 16 distinct states found"), str(why7b, out7b));
 
@@ -513,8 +499,8 @@ Spec == Init /\ [][Next]_x
                "SPECIFICATION Spec\nCONSTANTS A = {a1, a2}\n    B = {b1, b2}\nSYMMETRY Sym\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n", tla_p, cfg_p);
     var why7c: u8[>..] = [];
     var exe7c: u8[>..] = [];
-    fs::join(exe7c, tmp_dir, "t2g_pairs_sym.exe");
-    let out7c = compiled_run(t2g, goose_exe, tla_p, cfg_p, "tools/tla/_p20_t2g_pairs_sym.goose", exe7c, why7c);
+    fs::join(exe7c, tmp_dir, str("t2g_pairs_sym", exe_ext));
+    let out7c = compiled_run(t2g, goose_exe, tla_p, cfg_p, "tools/tla/_p20_t2g_pairs_sym.goose", exe7c, why7c, gl7);
     test::check(t, "tla2goose SYMMETRY = TLC's 7 distinct states",
                 test::contains(out7c, " 7 distinct states found"), str(why7c, out7c));
 

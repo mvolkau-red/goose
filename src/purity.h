@@ -44,13 +44,6 @@ struct Purity {
     unordered_set<FnSpec *> pures;
     bool IsPure(FnSpec *sp) const { return pures.count(sp) > 0; }
 
-    static bool Inside(FnSpec *fn, VarDef *v) {
-        if (v->isglobal) return false;
-        for (auto s = v->ownerspec; s; s = s->lexparent)
-            if (s == fn) return true;
-        return false;
-    }
-
     // The variable a place is rooted at (x, x.f, x[i], &x), or null.
     static VarDef *RootOf(Node *n) {
         for (;;) {
@@ -90,7 +83,7 @@ struct Purity {
         auto v = RootOf(lv);
         if (!v) return "stores to a place it cannot show is its own";
         if (v->isglobal) return cat("writes the global ", v->name);
-        if (!Inside(fn, v)) return cat("writes ", v->name, ", a variable of the enclosing function");
+        if (!VarInFn(fn, v)) return cat("writes ", v->name, ", a variable of the enclosing function");
         auto k = v->type ? v->type->kind : TY_INT;
         if (!rebind && (k == TY_REF || k == TY_SLICE)) return cat("writes through ", v->name, ", a reference or slice");
         return "";
@@ -165,13 +158,6 @@ struct Purity {
         return cat("calls ", w.via->sf->name, " (", Where(w.at), "), which ", Describe(w.via));
     }
 
-    // The compiler's own hooks a #run's generator may call (comptime.goose): the declaration
-    // table it reads, the text it emits, the failure it names. Not files, not the clock.
-    static bool CtHook(SFunction *sf) {
-        return sf->cname == "gs_ct_emit" || sf->cname == "gs_ct_decls" || sf->cname == "gs_ct_table" ||
-               sf->cname == "gs_ct_fail";
-    }
-
     // The verdicts, to a fixpoint; then the errors: a `pure fn` that is not, and a contract
     // clause that calls what is not.
     void Run() {
@@ -181,9 +167,11 @@ struct Purity {
         for (auto sp : ast.fnspecs) {
             if (sp->isfunval) continue;
             if (!sp->body) {
-                // An extern's body is C's: pure only where its declaration says so.
-                auto ok = sp->sf->isextern && (sp->sf->ispure || (comptimeok && CtHook(sp->sf)));
-                if (!ok) {
+                // An extern's body is C's: pure only where its declaration says so (or a comptime hook).
+                auto cn = sp->sf->cname;
+                auto ct_hook = comptimeok && (cn == "gs_ct_emit" || cn == "gs_ct_decls" ||
+                                              cn == "gs_ct_table" || cn == "gs_ct_fail");
+                if (!sp->sf->isextern || (!sp->sf->ispure && !ct_hook)) {
                     impure[sp] = { sp->sf->line, sp->sf->isextern ? cat("is the extern fn ", sp->sf->name,
                                    ", not declared pure") : "has no body", nullptr };
                     work.push_back(sp);

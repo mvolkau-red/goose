@@ -50,10 +50,10 @@ measured with `bench/compile_cost.py`.
   `gs_ct_table`), `#check #run` / `#check #tag"""..."""` emitting diagnostics, synthetic
   `requires`/`ensures` contracts (`ct_add_requires`, `ct_add_ensures`), or bounded pre-Optimizer
   instrumentation (`ct_insert_before`, `ct_wrap_fn`, `ct_register_mutant` — max 1 clean re-check
-  via `ResetTypeCheckState` before Z3/Optimizer), built-in checks in `stdlib/checks.goose`
-  (`checks::must_use`, `checks::forbid_effects`, `checks::api_diff`), pure-Goose instrumentation
-  plugins in `stdlib/instrument.goose` (`instrument::fn_coverage`, `instrument::trace_noted`,
-  `instrument::domain_mutant`), and `goose fix --codemod <script.goose> [--check]` applying
+  via `ResetTypeCheckState` before Z3/Optimizer), built-in checks and Stage 3
+  instrumentation plugins in `stdlib/checks.goose` (`checks::must_use`,
+  `checks::forbid_effects`, `checks::api_diff`, `checks::fn_coverage`,
+  `checks::trace_noted`, `checks::domain_mutant`), and `goose fix --codemod <script.goose> [--check]` applying
   validated non-overlapping `SourceEdit`s (`ct_edit_bytes`, `ct_edit_lines`) formatted with
   `goose format`.
 - Deterministic simulation & internalized TLA+ toolchain: `--audit-policy <file>`, `stdlib/cap.goose`
@@ -76,18 +76,20 @@ measured with `bench/compile_cost.py`.
   Godbolt `GS_LIKELY`/`GS_UNLIKELY` + `cold, noinline` abort outlining, and portable `gs_lut16`
   (SSSE3 `_mm_shuffle_epi8` / NEON `vqtbl1q_u8` / scalar fallback) exported via `GS_API` to AOT & JIT.
 - Z3-verified `stdlib/swar.goose` (`ascii_lower8`, `is_eight_digits`, `parse_eight_digits` at ~5.3 GB/s,
-  `prefix_xor64`, exact Langdale–Lemire `odd_backslash_mask`, broadword `select64`, carry-free `add8_sat`,
-  `hex_encode_lut16`), APL/BQN `stdlib/bits.goose` (`where`, `compress`, `prefix_xor`, `select_kth`,
+  `prefix_xor64`, exact Langdale–Lemire `odd_backslash_mask`, broadword `select64`, carry-free `add8_sat`),
+  APL/BQN `stdlib/bits.goose` (`where`, `compress`, `prefix_xor`, `select_kth`,
   tail-safe `not`), `stdlib/std.goose` (`eytzinger_build`/`eytzinger_lower_bound`, `radix_sort_u32`/`u64`
   with constant-byte pass skipping: **4.0× faster AOT / 6.3× faster JIT** than `std::sort`),
   2-level 64-way `slot_pool::bitmap_pool<T>` (1.016 bits/slot), SwissTable `string_dictionary` (5 B/slot),
   and flat-arena equality saturation `stdlib/egraph.goose` with Z3-verified bitvector/TLA+/SQL rulesets.
 - Complete Fourneau full-stack HTTP/1.1 + HTTP/2 + SQLite WAL engine (`packages/http_io`, `packages/sqlite`,
-  `stdlib/{http,html,sse,datastar,dmax,crypto}.goose`, `stdlib/{csv,json}.goose` SWAR):
+  `stdlib/{http,html,sse,crypto}.goose`, `stdlib/{base64,csv,json}.goose` SIMD/SWAR):
   SWAR `http::parse_request` (**5.40M req/s**), full RFC 7541 Appendix B Canonical HPACK Huffman,
-  zero-cost `linear` `http::ResponsePort`/`StreamPort` + `sealed` proof witnesses (`ValidUtf8Witness`,
-  `SafeHtmlWitness`), `nietras/Sep` `csv::scan_tape` (**2,465 MB/s**), SWAR `json` (**3.5–4.9 GB/s**),
+  zero-cost `linear` `http::ResponsePort`/`StreamPort` + `sealed` proof witnesses (`http::ValidUtf8Witness`,
+  `html::SafeHtmlWitness`), `nietras/Sep` `csv::scan_tape` (**2,465 MB/s**), SWAR `json` (**3.5–4.9 GB/s**),
   compiled streaming `#html"""..."""` templates + hybrid SSE2 `html::escape` (**77.7K–136.9K renders/s**),
+  `stdlib/sse.goose` (standard SSE + Datastar/dmax hypermedia helpers), `stdlib/base64.goose` (SIMD
+  standard + URL-safe), `stdlib/crypto.goose` (`to_hex` via `gs_lut16`, SHA-256, HMAC, HS256 JWT),
   `goose dev` hot-reload, `checks::forbid_blocking_in_handlers`, and the complete 6-benchmark Roux/Fourneau
   dragrace server & profiled 4-way comparative suite in [bench/fourneau/README.md](../bench/fourneau/README.md)
   (1.58 MiB binary; beats fair hand-written C on 4 of 8 workloads and ties on the other 4:

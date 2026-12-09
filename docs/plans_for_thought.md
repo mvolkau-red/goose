@@ -5,7 +5,7 @@ decide it. Move an entry into a design note when work starts.
 
 ## A data-first end-to-end slice (2026-12-01 — Shipped in Phases 14–15 & 21)
 
-> **Status (2026-12-09):** Shipped! Addressed worker queues (`mput`/`mget`/`mpoll`), vendored SQLite 3 WAL (`packages/sqlite`), async HTTP I/O (`packages/http_io`), compiled `#html"""..."""` templates, `stdlib/sse` + `stdlib/datastar` + `stdlib/dmax`, and the full Conduit + Fourneau reference server (`samples/conduit/`, `bench/fourneau/server.goose`) are all implemented and benchmarked. See [bench/fourneau/README.md](../bench/fourneau/README.md) and [next_horizon_plan.md](design/next_horizon_plan.md).
+> **Status (2026-12-09):** Shipped! Addressed worker queues (`mput`/`mget`/`mpoll`), vendored SQLite 3 WAL (`packages/sqlite`), async HTTP I/O (`packages/http_io`), compiled `#html"""..."""` templates, `stdlib/sse` (with Datastar/dmax hypermedia helpers), and the full Conduit + Fourneau reference server (`samples/conduit/conduit.goose`, `bench/fourneau/server.goose`) are all implemented and benchmarked. See [bench/fourneau/README.md](../bench/fourneau/README.md) and [next_horizon_plan.md](design/next_horizon_plan.md).
 
 SSE plus Datastar server in Goose over upstream's pending `net` module, with SQLite as storage.
 Comptime would generate the typed store and the HTML fragments from one schema file. That reuses

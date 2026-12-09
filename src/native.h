@@ -185,11 +185,7 @@ inline string SymbolTableSource(const string &pkgname, const vector<string> &nam
 // the values an extern fn passes that it cannot spell itself, a builder's
 // gs_rref (spec §7.10). Every native part's C finds it in the part's build
 // directory, under include/.
-inline string GooseHeader() {
-    for (auto &rf : RuntimeFiles())
-        if (string_view(rf.name) == "goose.h") return string(rf.text);
-    return {};
-}
+inline string GooseHeader() { return string(RuntimeFileText("goose.h")); }
 
 inline string NativeIncludeDir(const NativeBuild &out) { return cat(out.dir, "/include"); }
 

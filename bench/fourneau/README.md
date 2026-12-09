@@ -1,12 +1,12 @@
 # Goose Fourneau — Roux / Fourneau Dragrace Suite & Submission Kit
 
-Goose Fourneau (`bench/fourneau/server.goose` + `bench/fourneau/views.goose`) implements **all 6 Roux / Fourneau dragrace benchmarks and protocol variants** in a single, zero-dependency, self-contained native binary (**1.58 MiB** statically linked with SQLite 3 WAL):
+Goose Fourneau (`bench/fourneau/server.goose`) implements **all 6 Roux / Fourneau dragrace benchmarks and protocol variants** in a single, zero-dependency, self-contained native binary (**1.58 MiB** statically linked with SQLite 3 WAL):
 
 - **Compile-time handler safety**: `#check #run checks::forbid_blocking_in_handlers("handle_")` refuses blocking I/O inside HTTP handlers at compile time.
 - **Zero-cost linear protocol safety**: `http::ResponsePort` / `http::StreamPort` (`linear` + `sealed`, **0 new reserved keywords**) guarantee at compile time that every handler path emits exactly one HTTP response or cleanly finishes an SSE stream.
 - **Mechanical sympathy**:
   - SWAR `http::parse_request` (`ascii_lower8`, `parse_eight_digits`, 4-byte method dispatch, `soa struct ReqHeader` 12 B/header; **5.40M req/s** in-process parse rate).
-  - Compiled streaming `#html"""..."""` templates with SSE2 `swar::html_escape_scan` (zero runtime template VM, zero intermediate string allocations).
+  - Compiled streaming `#html"""..."""` templates with SSE2 `html::escape_scan` (zero runtime template VM, zero intermediate string allocations).
   - Full **RFC 7541 Appendix B Canonical HPACK Huffman** HTTP/2 (`h2c`) codec + 9-byte batched `h2_write_frame`.
   - 2-level 64-way `slot_pool::bitmap_pool<ConnSlot>` (1.016 bits/slot, lowest-slot `ctz` reuse) for zero-allocation connection churn.
   - SQLite 3 `STRICT` WAL with `ReadCap` lock-free concurrent readers and a single `writer_actor` group-commit thread.
@@ -59,7 +59,7 @@ python bench/fourneau/run_compare.py 2
 Profiling and auditing the server uncovered concrete bottlenecks fixed using existing Goose primitives:
 1. **Zero-copy `goose_hio_recv` + direct `WSAPOLLFD` slot table** (`packages/http_io/src/http_io.c`): eliminated 64 KiB + 16 KiB stack buffers (`__chkstk` page probes + double `memcpy`) AND the per-poll `pfds` rebuild loop.
 2. **Cache-dense `ConnSlot` + lazy `rem_pool` + per-connection `bitmap_pool<HpackTable>` + backlog `accept()` drain** (`bench/fourneau/server.goose`): zero-alloc HTTP/1.1 fast path + isolated RFC 7541 HPACK tables per H2 connection + compliant 16 KiB H2 `DATA` chunking.
-3. **Hybrid `html::escape`** (`stdlib/html.goose`): SSE2 `swar::html_escape_scan` on spans `>= 16 B` + inline pure-Goose scan on `< 16 B` (**Templates 25,714 req/s**, **2.41× faster than fair pre-built C**).
+3. **Hybrid `html::escape`** (`stdlib/html.goose`): SSE2 `html::escape_scan` on spans `>= 16 B` + inline pure-Goose scan on `< 16 B` (**Templates 25,714 req/s**, **2.41× faster than fair pre-built C**).
 4. **Pre-baked `http::send_response_raw` + linear `BodyPort` (`begin_response`/`end_response`)** (`stdlib/http.goose`): Plaintext write **2.44× faster** (`8 ns → 3 ns`), compile-time enforced via `linear`.
 5. **Stack `sbuf[512]` + MRU `last_hit` + `memcmp` SQLite statement cache** (`packages/sqlite/src/sqlite_bridge.c`): zero `malloc` on `BEGIN IMMEDIATE`/`COMMIT` and hot prepared queries (also confirmed empirically that Windows `PRAGMA mmap_size` regresses small WAL reads `7.4 µs → 10.6 µs`, so kept SQLite's in-memory page cache!).
 6. **Truly non-blocking async SQLite WAL group-commit** (`mput`/`mpoll` + `conn_gen` ABA guard verified by `docs/design/fourneau_conn.tla`): concurrent `POST /api/articles` clients automatically batch inside `writer_actor` (**29,904 durable writes/s**, **6.11× faster than native C!**).

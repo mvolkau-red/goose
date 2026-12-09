@@ -16,13 +16,13 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Library and tools
 
-* [Standard library](stdlib.md): forty-three modules under `stdlib/` — core data
+* [Standard library](stdlib.md): forty modules under `stdlib/` — core data
   structures (`std`, `dictionary`, `ordered_dictionary`, `string_dictionary`,
   `slot_pool`, `slice_pool`, `bits`), math (`vec`, `mat`, `quat`, `math`), OS/tooling
   (`os`, `fs`, `proc`, `cli`, `build`, `comptime`, `ffi`, `test`), formats/SWAR (`binary`,
   `base64`, `csv`, `json`, `dust`, `derive`, `regex`, `swar`), web/crypto (`http`, `html`,
-  `sse`, `datastar`, `dmax`, `crypto`, `sql`), verification (`tla`, `sim`,
-  `linearizability`, `egraph`, `cap`, `checks`, `instrument`, `exception`), plus `gfx`,
+  `sse`, `crypto`, `sql`), verification (`tla`, `sim`,
+  `linearizability`, `egraph`, `cap`, `checks`, `exception`), plus `gfx`,
   `audio`, `physics` and `ui` packages.
 * [The command line](command_line.md): every command and option of
   `goose`: running, building and checking programs, what the compiler

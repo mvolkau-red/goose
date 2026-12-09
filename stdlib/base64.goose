@@ -111,3 +111,35 @@ simd fn decode(out: u8[>..]&, src: const u8[:]) -> bool {
     if !valid { out.resize(start); }
     return valid;
 }
+
+// RFC 4648 §5 Base64URL without '=' padding (reuses SIMD `encode`).
+fn encode_url(out: u8[>..]&, src: const u8[:]) {
+    let start = out.len;
+    encode(out, src);
+    while out.len > start && out[out.len - 1] == '=' { out.resize(out.len - 1); }
+    for i in start..out.len {
+        if out[i] == '+' { out[i] = '-'; }
+        else if out[i] == '/' { out[i] = '_'; }
+    }
+}
+
+// RFC 4648 §5 Base64URL without '=' padding, enforcing §3.5 canonical trailing zero bits.
+fn decode_url(out: u8[>..]&, src: const u8[:]) -> bool {
+    let rem = src.len % 4;
+    if rem == 1 { return false; }
+    var tmp: u8[>..] = [];
+    tmp.resize(src.len + (if rem > 0 { 4 - rem } else { 0 }), '=');
+    for i in 0..src.len {
+        let c = src[i];
+        if c == '+' || c == '/' || c == '=' { return false; }
+        tmp[i] = if c == '-' { '+' } else if c == '_' { '/' } else { c };
+    }
+    if rem == 2 {
+        let b = value(tmp[src.len - 1]);
+        if b == INVALID || (b & 15) != 0 { return false; }
+    } else if rem == 3 {
+        let c = value(tmp[src.len - 1]);
+        if c == INVALID || (c & 3) != 0 { return false; }
+    }
+    return decode(out, tmp);
+}

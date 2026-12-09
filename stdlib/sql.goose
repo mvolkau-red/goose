@@ -17,14 +17,6 @@ import comptime;
 
 namespace sql;
 
-root struct SqlQuery {
-    text:        u8[>..]  = [],
-    param_count: i64      = 0,
-    param_buf:   u8[>..]  = [],
-    param_off:   i64[>..] = [],
-    param_len:   i64[>..] = [],
-}
-
 pure fn has_semicolon_injection(s: const u8[:]) -> bool {
     var i: i64 = 0;
     while i < s.len {
@@ -51,30 +43,7 @@ pure fn check_segments(segs: (const u8[:])[:]) -> bool {
     return segs.len > 0;
 }
 
-fn from_quote(s: const u8[:], out: SqlQuery&) {
-    out.text.clear();
-    out.text.append(s);
-    out.param_count = 0;
-    out.param_buf.clear();
-    out.param_off.clear();
-    out.param_len.clear();
-}
-
-fn push_param_str(out: SqlQuery&, val: const u8[:]) {
-    let off = out.param_buf.len;
-    out.param_buf.append(val);
-    out.param_off.push(off);
-    out.param_len.push(val.len);
-    out.param_count += 1;
-}
-
-fn push_param<T>(out: SqlQuery&, val: T) {
-    let off = out.param_buf.len;
-    format(out.param_buf, val);
-    out.param_off.push(off);
-    out.param_len.push(out.param_buf.len - off);
-    out.param_count += 1;
-}
+pure fn from_quote(s: const u8[:]) -> const u8[:] { s }
 
 fn from_interpolation<H>(segs: (const u8[:])[:], holes: H) -> u8[>..] {
     var sql_out: u8[>..] = [];
@@ -92,9 +61,7 @@ fn from_interpolation<H>(segs: (const u8[:])[:], holes: H) -> u8[>..] {
 // Compile-time STRICT SQLite schema parser & typed query generator
 // ------------------------------------------------------------------
 
-pure fn is_ident_c(c: u8) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-}
+pure fn is_ident_c(c: u8) -> bool { ascii::is_alnum(c) || c == '_' }
 
 root struct Schema {
     buf:          u8[>..]  = [],
@@ -164,6 +131,18 @@ fn parse_schema(schema_sql: const u8[:], sc: Schema&, file: const u8[:], line: i
             fail("sql: expected '(' after table name", file, line);
         }
         // Parse column definitions until matching ')'.
+        fn skip_to_comma_or_rparen(s: const u8[:], p: i64&) {
+            var depth: i64 = 0;
+            loop {
+                let xa, xb = next_tok(s, p);
+                if xa == xb { break; }
+                if s[xa] == '(' { depth += 1; }
+                else if s[xa] == ')' {
+                    if depth == 0 { p = xa; break; }
+                    depth -= 1;
+                } else if s[xa] == ',' && depth == 0 { break; }
+            }
+        }
         loop {
             let ca, cb = next_tok(schema_sql, p);
             if ca == cb || schema_sql[ca] == ')' { break; }
@@ -171,16 +150,7 @@ fn parse_schema(schema_sql: const u8[:], sc: Schema&, file: const u8[:], line: i
             // Skip table-level constraints (PRIMARY, UNIQUE, FOREIGN, CHECK).
             if eq_ignore_ascii_case(cname, "PRIMARY") || eq_ignore_ascii_case(cname, "UNIQUE")
                 || eq_ignore_ascii_case(cname, "FOREIGN") || eq_ignore_ascii_case(cname, "CHECK") {
-                var depth: i64 = 0;
-                loop {
-                    let xa, xb = next_tok(schema_sql, p);
-                    if xa == xb { break; }
-                    if schema_sql[xa] == '(' { depth += 1; }
-                    else if schema_sql[xa] == ')' {
-                        if depth == 0 { p = xa; break; }
-                        depth -= 1;
-                    } else if schema_sql[xa] == ',' && depth == 0 { break; }
-                }
+                skip_to_comma_or_rparen(schema_sql, p);
                 continue;
             }
             let tya, tyb = next_tok(schema_sql, p);
@@ -198,17 +168,7 @@ fn parse_schema(schema_sql: const u8[:], sc: Schema&, file: const u8[:], line: i
             sc.col_name_len.push(clen);
             sc.col_ty_off.push(tyoff);
             sc.col_ty_len.push(tylen);
-            // Skip column modifiers up to ',' or ')'.
-            var depth: i64 = 0;
-            loop {
-                let xa, xb = next_tok(schema_sql, p);
-                if xa == xb { break; }
-                if schema_sql[xa] == '(' { depth += 1; }
-                else if schema_sql[xa] == ')' {
-                    if depth == 0 { p = xa; break; }
-                    depth -= 1;
-                } else if schema_sql[xa] == ',' && depth == 0 { break; }
-            }
+            skip_to_comma_or_rparen(schema_sql, p);
         }
         // Require STRICT before ';'.
         var is_strict = false;
@@ -336,14 +296,7 @@ fn define_query(query_name: const u8[:], row_type: const u8[:], schema_sql: cons
         }
     }
     format(code, "}\npure fn ", query_name, "_sql() -> const u8[:] { return \"");
-    for i in 0..query_sql.len {
-        let c = query_sql[i];
-        if c == '"' || c == '\\' { code.push('\\'); code.push(c); }
-        else if c == '\n' { code.append("\\n"); }
-        else if c == '\r' { code.append("\\r"); }
-        else if c == '\t' { code.append("\\t"); }
-        else { code.push(c); }
-    }
+    ct_escape_quoted(query_sql, code);
     code.append("\"; }\n");
     emit(code);
 }

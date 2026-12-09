@@ -8,7 +8,6 @@ import std;
 import os;
 import tcp;
 import http;
-import swar;
 
 // Reads one complete HTTP/1.1 response (Content-Length or chunked `0\r\n\r\n`) from socket `c`.
 fn recv_http_resp(c: i64, buf: u8[>..]&) -> i64 {
@@ -25,7 +24,7 @@ fn recv_http_resp(c: i64, buf: u8[>..]&) -> i64 {
                 hend = eoh + 4;
                 var line_start: i64 = 0;
                 while line_start < eoh {
-                    let rel = swar::http_find_crlf(buf[line_start..hend]);
+                    let rel = http::find_crlf(buf[line_start..hend]);
                     let line_end = if rel >= 0 { line_start + rel } else { eoh };
                     let line = buf[line_start..line_end];
                     if line.len >= 15 && eq_ignore_ascii_case(line[0..15], "Content-Length:") {

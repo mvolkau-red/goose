@@ -5,7 +5,6 @@
 import std;
 import os;
 import vals;
-import state;
 import live;
 import dictionary;
 
@@ -281,13 +280,6 @@ fn sym_fp(st: i64[:]) -> u64 {
     return hash_mix(best) | 1;
 }
 
-// The domain of function f, as a set value.
-fn fun_dom(f: i64) -> i64 {
-    let mark = tmp.len;
-    for i in 0..vlen(f) / 2 { tmp.push(velem(f, 2 * i)); }
-    return mk_set(mark);
-}
-
 // Fills sym_perms with the group the permutations in set ps generate, as TLC reduces by it: "" or
 // what is wrong. `Permutations(A) \cup Permutations(B)` lists the permutations of A and of B, not
 // their products, so without this a state and its image under a product got two fingerprints.
@@ -300,7 +292,7 @@ fn sym_load(ps: i64) -> const u8[:] {
     var run_dom: i64[>..] = [];
     var perm_run: i64[>..] = [];
     for i in 0..vlen(ps) {
-        let d = fun_dom(velem(ps, i));
+        let d = rt_domain(velem(ps, i));
         var r: i64 = 0;
         while r < run_dom.len && run_dom[r] != d { r += 1; }
         if r == run_dom.len { run_dom.push(d); }
@@ -455,10 +447,6 @@ fn shard_flush_peer(ow: i64) {
     shard_out_cnt[ow] = 0;
 }
 
-fn shard_flush_all() {
-    for ow in 0..shard_nw { shard_flush_peer(ow); }
-}
-
 fn shard_route(ow: i64, fp: u64, d: i64) {
     let stride = 3 + nv;
     let c = shard_out_cnt[ow];
@@ -496,26 +484,19 @@ recursive fn emit() {
     if sharded_mode {
         let ow = ((fp >> 33) as! i64) % shard_nw;
         let nd = shard_cur_depth + 1;
+        var is_new = false;
+        if ow == shard_wid && !fps_add(wseen, wseen_n, fp) {
+            let d = failing_invariant();
+            if d >= 0 { record_violation(1, d, true); return; }
+            is_new = true;
+        }
+        if !initmode {
+            let dp = hook_prop();
+            if dp >= 0 { record_violation(2, dp, true); return; }
+        }
         if ow == shard_wid {
-            if !fps_add(wseen, wseen_n, fp) {
-                let d = failing_invariant();
-                if d >= 0 { record_violation(1, d, true); return; }
-                if !initmode {
-                    let dp = hook_prop();
-                    if dp >= 0 { record_violation(2, dp, true); return; }
-                }
-                pack_push(nxt);
-                sdepth.push(nd as! u32);
-                nstates += 1;
-            } else if !initmode {
-                let dp = hook_prop();
-                if dp >= 0 { record_violation(2, dp, true); return; }
-            }
+            if is_new { pack_push(nxt); sdepth.push(nd as! u32); nstates += 1; }
         } else {
-            if !initmode {
-                let dp = hook_prop();
-                if dp >= 0 { record_violation(2, dp, true); return; }
-            }
             shard_route(ow, fp, nd);
         }
         return;
@@ -602,14 +583,8 @@ fn encode_values(from: i64, out: u32[>..]&) {
 thread_fn worker(wid: i64) {
     let base = vh.len;   // the snapshot: ids below it are main's ids too
     var sent = base;
-    var m2w = dictionary<i64, i64> {};
-    fn local_id(x: i64) -> i64 {
-        if x < base { return x; }
-        let v = m2w.get(x);
-        assert(v);
-        return v;
-    }
-    var m2w_seeded = false;
+    var m2w = dictionary<u64, i64> {};
+    var delta_seeded = false;
     loop {
         let job = mget<Job>();
         if job.n < 0 { break; }
@@ -621,31 +596,8 @@ thread_fn worker(wid: i64) {
         }
         if job.has_delta != 0 {
             let vd = mget<ValDelta>();
-            var i: i64 = 0;
-            var mid = vd.vstart;
-            while i < vd.vals.len {
-                let k = vd.vals[i] as i64;
-                let n = vd.vals[i + 1] as i64;
-                i += 2;
-                var loc: i64 = 0;
-                if k == V_BOOL || k == V_INT {
-                    let lo: i64 = vd.vals[i];
-                    let x = lo | ((vd.vals[i + 1] as i64) << 32);
-                    loc = intern(k, x, 0);
-                } else if k == V_STR || k == V_MVAL {
-                    let off = sbytes.len;
-                    for j in 0..n { sbytes.push(vd.vals[i + j] as! u8); }
-                    loc = intern(k, off, n);
-                } else {
-                    let mark = tmp.len;
-                    for j in 0..n { tmp.push(local_id(vd.vals[i + j])); }
-                    loc = if k == V_SET { mk_set(mark) } else { mk_fun(mark) };
-                }
-                i += n;
-                m2w.insert(mid, loc);
-                m2w_seeded = true;
-                mid += 1;
-            }
+            decode_values(m2w, 0, base, vd.vstart, vd.vals);
+            if vd.vals.len > 0 { delta_seeded = true; }
         }
         wout.clear();
         wgen = 0;
@@ -653,13 +605,13 @@ thread_fn worker(wid: i64) {
             ubuf.clear();
             unpack_rows(job.rows, job.n, ubuf);
             // Translate any post-spawn main value ids to this worker's local ids.
-            if m2w_seeded {
+            if delta_seeded {
                 for r in 0..job.n {
                     for s in 0..nv {
                         if s < raw_slot.len && raw_slot[s] { continue; }
                         let idx = r * nv + s;
                         let v = ubuf[idx] as i64;
-                        if v >= base { ubuf[idx] = local_id(v) as! u32; }
+                        if v >= base { ubuf[idx] = lookup_id(m2w, 0, base, v) as! u32; }
                     }
                 }
             }
@@ -683,38 +635,38 @@ var staged: Staged[>..] = [];
 var stage_words: u32[>..] = [];
 var xlat = dictionary<u64, i64> {};   // (worker << 32 | worker's value id) -> main's id
 
-fn global_id(wid: i64, vbase: i64, x: i64) -> i64 {
+fn lookup_id(dict: dictionary<u64, i64>&, wid: i64, vbase: i64, x: i64) -> i64 {
     if x < vbase { return x; }
-    let g = xlat.get(((wid as! u64) << 32) | (x as! u64));
-    assert(g);   // every worker id at or above its snapshot arrived in an earlier or the same batch
+    let g = dict.get(((wid as! u64) << 32) | (x as! u64));
+    assert(g);   // every id at or above the snapshot arrived in an earlier or the same batch
     return g;
 }
 
-// Interns a batch's new values in main's table, recording the id mapping.
-fn decode_values(b: Batch&) {
+// Interns an encoded value stream (`ValDelta` on workers or `Batch` on main), recording id translations in `dict`.
+fn decode_values(dict: dictionary<u64, i64>&, wid: i64, vbase: i64, vfrom: i64, vals: u32[:]) {
     var i: i64 = 0;
-    var local = b.vfrom;   // this batch's values are the worker's ids vfrom, vfrom+1, ...
-    while i < b.vals.len {
-        let k = b.vals[i] as i64;
-        let n = b.vals[i + 1] as i64;
+    var src_id = vfrom;
+    while i < vals.len {
+        let k = vals[i] as i64;
+        let n = vals[i + 1] as i64;
         i += 2;
         var g: i64 = 0;
         if k == V_BOOL || k == V_INT {
-            let lo: i64 = b.vals[i];
-            let x = lo | ((b.vals[i + 1] as i64) << 32);
+            let lo: i64 = vals[i];
+            let x = lo | ((vals[i + 1] as i64) << 32);
             g = intern(k, x, 0);
         } else if k == V_STR || k == V_MVAL {
             let off = sbytes.len;
-            for j in 0..n { sbytes.push(b.vals[i + j] as! u8); }
+            for j in 0..n { sbytes.push(vals[i + j] as! u8); }
             g = intern(k, off, n);
         } else {
             let mark = tmp.len;
-            for j in 0..n { tmp.push(global_id(b.wid, b.vbase, b.vals[i + j])); }
+            for j in 0..n { tmp.push(lookup_id(dict, wid, vbase, vals[i + j])); }
             g = if k == V_SET { mk_set(mark) } else { mk_fun(mark) };
         }
         i += n;
-        xlat.insert(((b.wid as! u64) << 32) | (local as! u64), g);
-        local += 1;
+        dict.insert(((wid as! u64) << 32) | (src_id as! u64), g);
+        src_id += 1;
     }
 }
 
@@ -780,7 +732,7 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
 // A slot of a state a worker sent: a value id to translate, or a raw number.
 fn slot_gid(wid: i64, vbase: i64, s: i64, x: i64) -> i64 {
     if s < raw_slot.len && raw_slot[s] { return x; }
-    return global_id(wid, vbase, x);
+    return lookup_id(xlat, wid, vbase, x);
 }
 
 fn print_vars(row: i64[:]) {
@@ -822,14 +774,8 @@ fn trace_and_exit(last: i64, what: const u8[:], st: i64[:]) {
     if emit_test_path.len > 0 {
         var replay: u8[>..] = [];
         format(replay, "// Auto-generated counterexample replay test from TLA+ violation:\n// ", what, "\nimport std;\nimport sim;\n\nfn main() {\n    var s = sim::Sim { .. };\n    sim::init(s);\n    sim::register_check(s, \"tla_counterexample\");\n");
-        var k = chain.len - 1;
-        var step_no: i64 = 1;
-        while k >= 0 {
-            var u: u32[>..] = [];
-            unpack_into(chain[k], 1, u);
-            var row: i64[>..] = [];
-            for v in 0..nv { row.push(u[v]); }
-            format(replay, "    // State ", step_no, "\n    print(\"replay state ", step_no, ":");
+        fn emit_replay_row(tag: const u8[:], label: const u8[:], step_no: i64, row: i64[:]) {
+            format(replay, "    // ", tag, " ", step_no, "\n    print(\"replay ", label, " ", step_no, ":");
             for v in 0..hook_nvars() {
                 outb.clear();
                 fmt(hook_var_value(v, row));
@@ -839,21 +785,19 @@ fn trace_and_exit(last: i64, what: const u8[:], st: i64[:]) {
                 }
             }
             replay.append("\");\n");
+        }
+        var k = chain.len - 1;
+        var step_no: i64 = 1;
+        while k >= 0 {
+            var u: u32[>..] = [];
+            unpack_into(chain[k], 1, u);
+            var row: i64[>..] = [];
+            for v in 0..nv { row.push(u[v]); }
+            emit_replay_row("State", "state", step_no, row);
             step_no += 1;
             k -= 1;
         }
-        if st.len > 0 {
-            format(replay, "    // Violating state ", step_no, "\n    print(\"replay violating state ", step_no, ":");
-            for v in 0..hook_nvars() {
-                outb.clear();
-                fmt(hook_var_value(v, st));
-                format(replay, " ", hook_var_name(v), "=");
-                for c in outb {
-                    if c == '"' || c == '\\' { replay.push('\\'); replay.push(c); } else { replay.push(c); }
-                }
-            }
-            replay.append("\");\n");
-        }
+        if st.len > 0 { emit_replay_row("Violating state", "violating state", step_no, st); }
         replay.append("    sim::check(s, \"tla_counterexample\", false);\n}\n");
         let _ = write_file(emit_test_path, replay);
         print("wrote counterexample replay test: ", emit_test_path);
@@ -939,7 +883,7 @@ fn run_level(from: i64, to: i64, max_workers: i64) {
     var next_job: i64 = 0;
     for j in 0..jobs {
         let b = mget<Batch>();
-        decode_values(b);
+        decode_values(xlat, b.wid, b.vbase, b.vfrom, b.vals);
         generated += b.gen;
         sometimes_hit |= b.some_hit;
         if b.vio_kind != 0 {
@@ -961,12 +905,6 @@ fn run_level(from: i64, to: i64, max_workers: i64) {
 // ---- the search
 var t_init: f64 = 0.0;   // when the initial states were done
 var t_end: f64 = 0.0;    // when the last level was done
-
-fn all_raw_slots() -> bool {
-    if raw_slot.len < nv || nv == 0 { return false; }
-    for s in 0..nv { if !raw_slot[s] { return false; } }
-    return true;
-}
 
 fn shard_ingest(msg: ShardMsg&) {
     let stride = 3 + nv;
@@ -1035,17 +973,23 @@ thread_fn shard_worker(wid: i64) {
     var pending_probe = false;
     var dirty = true;
 
+    // Processes one ShardMsg; returns 2 on stop, 1 on violation, 0 to continue.
+    fn handle_shard_msg(msg: const ShardMsg&) -> i64 {
+        if msg.kind == 2 { return 2; }
+        if msg.kind == 1 { pending_probe = true; return 0; }
+        shard_recv += msg.count;
+        shard_ingest(msg);
+        dirty = true;
+        if vio_kind != 0 { shard_wait_stop(); return 1; }
+        return 0;
+    }
+
     loop {
         // Drain any arrived batches without blocking.
         loop {
             let msg, got = mpoll<ShardMsg>();
             if !got { break; }
-            if msg.kind == 2 { return; }
-            if msg.kind == 1 { pending_probe = true; continue; }
-            shard_recv += msg.count;
-            shard_ingest(msg);
-            dirty = true;
-            if vio_kind != 0 { shard_wait_stop(); return; }
+            if handle_shard_msg(msg) != 0 { return; }
         }
         // Expand a chunk of local owned states.
         if qhead < nstates {
@@ -1077,18 +1021,11 @@ thread_fn shard_worker(wid: i64) {
             continue;
         }
         // Local queue empty: flush outgoing batches, re-poll, then report idle/probe & wait.
-        shard_flush_all();
+        for ow in 0..shard_nw { shard_flush_peer(ow); }
         let mpoll_msg, got2 = mpoll<ShardMsg>();
         if got2 {
-            if mpoll_msg.kind == 2 { return; }
-            if mpoll_msg.kind == 1 { pending_probe = true; }
-            else {
-                shard_recv += mpoll_msg.count;
-                shard_ingest(mpoll_msg);
-                dirty = true;
-                if vio_kind != 0 { shard_wait_stop(); return; }
-                continue;
-            }
+            if handle_shard_msg(mpoll_msg) != 0 { return; }
+            if mpoll_msg.kind == 0 { continue; }
         }
         if pending_probe {
             shard_send_report(1);
@@ -1099,14 +1036,7 @@ thread_fn shard_worker(wid: i64) {
             dirty = false;
         }
         let wmsg = mget<ShardMsg>();
-        if wmsg.kind == 2 { return; }
-        if wmsg.kind == 1 { pending_probe = true; }
-        else {
-            shard_recv += wmsg.count;
-            shard_ingest(wmsg);
-            dirty = true;
-            if vio_kind != 0 { shard_wait_stop(); return; }
-        }
+        if handle_shard_msg(wmsg) != 0 { return; }
     }
 }
 
@@ -1257,7 +1187,9 @@ fn search(workers_asked: i64) {
     t_init = clock();
     n_init = nstates;
     print("Finished computing initial states: ", nstates, " distinct state(s) generated.");
-    if workers > 1 && live_checks == 0 && !trace_mode && emit_test_path.len == 0 && all_raw_slots() {
+    var all_raw = raw_slot.len >= nv && nv > 0;
+    for s in 0..nv { if all_raw && !raw_slot[s] { all_raw = false; } }
+    if workers > 1 && live_checks == 0 && !trace_mode && emit_test_path.len == 0 && all_raw {
         search_sharded(workers, generated);
         return;
     }
@@ -1319,7 +1251,7 @@ fn sim_trace_exit(hist: i64[:], nlen: i64, what: const u8[:], extra: i64[:]) {
 
 // Random simulation mode (`--simulate [--seed N] [--depth D] [--traces T]`).
 fn simulate(seed: u64, max_depth: i64, max_traces: i64) {
-    rng_state = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed };
+    sim_rng.s = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed };
     sim_mode = true;
     sim_succs.clear();
     wgen = 0;

@@ -1,6 +1,17 @@
-// The value layer shared by the interpreter, the compiler and the generated checkers:
-// every value is hash-consed into one table and is a u32 id; plus the error exit.
+// The value & state layer shared by the interpreter, the compiler and the generated checkers:
+// every value is hash-consed into one table and is a u32 id, plus search state & runtime helpers.
+import std;
 import comptime;
+
+// The state the engine searches and the code that expands it reads and writes: nv slots, each a number.
+var nv: i64 = 0;
+var cur: i64[>..<] = [];     // the state being expanded
+var nxt: i64[>..<] = [];     // the successor being built, -1 = unassigned
+var initmode = false;        // unprimed variables are assigned (Init)
+var check_deadlock = true;   // false when CHECK_DEADLOCK FALSE or --no-deadlock
+var sim_rng = rng { s: 0x9e3779b97f4a7c15 };
+
+fn sim_next_u64() -> u64 { return rand_u64(sim_rng); }
 
 // A line number carries its file: file index << 20 | line in that file.
 var file_names: u8[>..] = [];
@@ -415,4 +426,141 @@ fn rt_range(a: i64, b: i64) -> i64 {
     var x = a;
     while x <= b { tmp.push(mk_int(x)); x += 1; }
     return mk_set(mark);
+}
+
+// ---- Compiled checker & Tier-2 runtime helpers (also shared with the interpreter) ----
+
+// A value does not fit the shape tla2goose read off TypeOK (a key outside a function's domain, an
+// element outside a set's universe): stop with exit code 4 so caller can rerun at tier 1.
+fn shape_escape(what: const u8[:]) {
+    print("shape escape: ", what);
+    exit(4);
+}
+
+fn rt_num(d: const u8[:], at: i64) -> i64, i64 {
+    var i = at;
+    var neg = false;
+    if i < d.len && d[i] == '-' { neg = true; i += 1; }
+    var x: i64 = 0;
+    while i < d.len && d[i] >= '0' && d[i] <= '9' { x = x * 10 + ((d[i] as i64) - 48); i += 1; }
+    return if neg { -x } else { x }, i;
+}
+
+// Interns constant values of a generated checker from a compact data table (`I`, `S`, `M`, `E`, `F`).
+fn rt_setup_table(d: const u8[:], first: i64) {
+    var i: i64 = 0;
+    var want = first;
+    while i < d.len {
+        let k = d[i];
+        i += 1;
+        let n, j = rt_num(d, i);
+        var id: i64 = -1;
+        if k == 'I' {
+            i = j + 1;
+            id = mk_int(n);
+        } else if k == 'S' || k == 'M' {
+            let s = d[j + 1..j + 1 + n];
+            i = j + 1 + n;
+            id = if k == 'S' { mk_str(s) } else { mk_mval(s) };
+        } else {
+            i = j + 1;
+            let mark = tmp.len;
+            var q: i64 = 0;
+            while q < n {
+                let r, j2 = rt_num(d, i);
+                tmp.push(r);
+                i = j2 + 1;
+                q += 1;
+            }
+            id = if k == 'E' { mk_set(mark) } else { mk_fun(mark) };
+        }
+        if id != want { print("constant table: value ", want, " interned as ", id); exit(2); }
+        want += 1;
+    }
+}
+
+// SUBSET s (s a set of at most 20 elements): -1 if not a set, -2 if |s| > 20.
+fn rt_powerset(s: i64) -> i64 {
+    if vk(s) != V_SET { return -1; }
+    let c = vlen(s);
+    if c > 20 { return -2; }
+    let mark = tmp.len;
+    for m in 0..(1 << c) {
+        let sm = tmp.len;
+        for j in 0..c { if (m >> j) & 1 == 1 { tmp.push(velem(s, j)); } }
+        let sub = mk_set(sm);
+        tmp.push(sub);
+    }
+    return mk_set(mark);
+}
+
+fn rt_mask_to_set(m: u64, u: i64) -> i64 {
+    let mark = tmp.len;
+    var bits = m;
+    while bits != 0 {
+        let idx = ctz(bits);
+        tmp.push(velem(u, idx));
+        bits &= bits - 1;
+    }
+    return mk_set(mark);
+}
+
+fn rt_set_to_mask(s: i64, u: i64) -> i64 {
+    if vk(s) != V_SET { return -1; }
+    var m: i64 = 0;
+    let n = vlen(s);
+    for i in 0..n {
+        let p = set_pos(u, velem(s, i));
+        if p < 0 { return -1; }
+        m |= (1 << p);
+    }
+    return m;
+}
+
+fn rt_fun_dom_ok(f: i64, dom: i64) -> bool {
+    if vk(f) != V_FUN { return false; }
+    let n = vlen(dom);
+    if vlen(f) != n * 2 { return false; }
+    for i in 0..n {
+        if velem(f, 2 * i) != velem(dom, i) { return false; }
+    }
+    return true;
+}
+
+fn rt_seq_head(x: i64) -> i64 {
+    if vk(x) != V_FUN || vlen(x) == 0 { return -1; }
+    return fun_at(x, mk_int(1));
+}
+
+fn rt_seq_tail(x: i64) -> i64 {
+    if vk(x) != V_FUN || vlen(x) == 0 { return -1; }
+    let nlen = vlen(x) / 2;
+    let mark = tmp.len;
+    var i: i64 = 2;
+    while i <= nlen {
+        let v = fun_at(x, mk_int(i));
+        if v < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(i - 1));
+        tmp.push(v);
+        i += 1;
+    }
+    return mk_fun(mark);
+}
+
+fn rt_seq_subseq(x: i64, lo: i64, hi: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let nlen = vlen(x) / 2;
+    let mark = tmp.len;
+    var i = lo;
+    var k: i64 = 1;
+    while i <= hi {
+        if i < 1 || i > nlen { tmp.resize(mark); return -1; }
+        let v = fun_at(x, mk_int(i));
+        if v < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(k));
+        tmp.push(v);
+        i += 1;
+        k += 1;
+    }
+    return mk_fun(mark);
 }

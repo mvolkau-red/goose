@@ -31,38 +31,11 @@ fn check(s: Suite&, name: const u8[:], ok: bool, detail: const u8[:] = "") {
 }
 
 fn eq_i64(s: Suite&, name: const u8[:], got: i64, want: i64) {
-    if got == want {
-        s.passed += 1;
-        print("PASS: ", name);
-    } else {
-        s.failed += 1;
-        print("FAIL: ", name, " (got ", got, ", want ", want, ")");
-    }
+    if got == want { check(s, name, true); } else { check(s, name, false, str("got ", got, ", want ", want)); }
 }
 
 fn eq_str(s: Suite&, name: const u8[:], got: const u8[:], want: const u8[:]) {
-    if got == want {
-        s.passed += 1;
-        print("PASS: ", name);
-    } else {
-        s.failed += 1;
-        print("FAIL: ", name, "\n  got:  ", got, "\n  want: ", want);
-    }
-}
-
-fn format_json(s: const Suite&, name: const u8[:], out: u8[>..]&) {
-    let ms = (clock_ns() - s.start_ns) / 1000000;
-    out.append("{\"suite\":\"");
-    for c in name {
-        if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else { out.push(c); }
-    }
-    format(out, "\",\"passed\":", s.passed,
-           ",\"failed\":", s.failed, ",\"elapsed_ms\":", ms,
-           ",\"seed\":", s.seed, "}\n");
+    if got == want { check(s, name, true); } else { check(s, name, false, str("got:  ", got, "\n  want: ", want)); }
 }
 
 fn finish(s: const Suite&, label: const u8[:]) -> i64 {

@@ -89,6 +89,7 @@ struct TextChange {
 vector<Import> ParseFileTop(Ast &ast, const string &filename, const string &source, int fileidx,
                             function<int(const string &, string, Line)> addsource);
 bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string &expr);
+bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code);
 void ResolveTypeNames(Ast &ast);
 FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false);
 vector<TextChange> LineChanges(string_view from, string_view to, int limit = 2000);

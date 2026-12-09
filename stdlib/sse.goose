@@ -1,7 +1,8 @@
-// Server-Sent Events (SSE) zero-alloc frame writer & bounded multi-tab pub/sub hub
-// with backpressure slow-client eviction.
+// Server-Sent Events (SSE) zero-alloc frame writer, Datastar & dmax hypermedia SSE helpers,
+// and bounded multi-tab pub/sub hub with backpressure slow-client eviction.
 import std;
 import http;
+import json;
 
 namespace sse;
 
@@ -39,15 +40,61 @@ fn write_event(out: u8[>..]&, ev_name: const u8[:], id: const u8[:], data: const
     out.push('\n');
 }
 
-// Appends one SSE event wrapped as an HTTP/1.1 chunked frame directly into `out`.
-fn write_chunked_event(out: u8[>..]&, ev_name: const u8[:], id: const u8[:], data: const u8[:]) {
-    var frame: u8[>..] = [];
-    write_event(frame, ev_name, id, data);
-    http::write_chunk(out, frame);
-}
-
 fn write_keepalive(out: u8[>..]&) {
     out.append(": keepalive\n\n");
+}
+
+// ---- Datastar & dmax Hypermedia SSE Helpers ----
+
+fn datastar_patch_elements(out: u8[>..]&, elements_html: const u8[:],
+                           selector: const u8[:] = "", mode: const u8[:] = "") {
+    out.append("event: datastar-patch-elements\n");
+    if selector.len > 0 {
+        assert(find_byte(selector, '\r') < 0 && find_byte(selector, '\n') < 0);
+        format(out, "data: selector ", selector, "\n");
+    }
+    if mode.len > 0 {
+        assert(find_byte(mode, '\r') < 0 && find_byte(mode, '\n') < 0);
+        format(out, "data: mode ", mode, "\n");
+    }
+    write_prefixed_lines(out, "data: elements ", elements_html);
+    out.push('\n');
+}
+
+fn datastar_patch_signals(out: u8[>..]&, signals_json: const u8[:], only_if_missing: bool = false) {
+    out.append("event: datastar-patch-signals\n");
+    if only_if_missing { out.append("data: onlyIfMissing true\n"); }
+    write_prefixed_lines(out, "data: signals ", signals_json);
+    out.push('\n');
+}
+
+fn datastar_remove_elements(out: u8[>..]&, selector: const u8[:]) {
+    assert(find_byte(selector, '\r') < 0 && find_byte(selector, '\n') < 0);
+    format(out, "event: datastar-patch-elements\ndata: mode remove\ndata: selector ", selector, "\n\n");
+}
+
+fn datastar_query_signals(query: const u8[:], out: u8[>..]&) -> bool {
+    return http::query_param(query, "datastar", out);
+}
+
+fn dmax_swap(out: u8[>..]&, target: const u8[:], fragment_html: const u8[:], mode: const u8[:] = "morph") {
+    assert(find_byte(target, '\r') < 0 && find_byte(target, '\n') < 0);
+    assert(find_byte(mode, '\r') < 0 && find_byte(mode, '\n') < 0);
+    format(out, "event: dmax-swap\ndata: target ", target, "\ndata: mode ", mode, "\n");
+    write_prefixed_lines(out, "data: html ", fragment_html);
+    out.push('\n');
+}
+
+fn dmax_redirect(out: u8[>..]&, url: const u8[:]) {
+    write_event(out, "dmax-redirect", "", url);
+}
+
+fn dmax_trigger(out: u8[>..]&, event_name: const u8[:], detail_json: const u8[:]) {
+    var payload: u8[>..] = [];
+    payload.append("{\"event\":\"");
+    json::format_escaped(payload, event_name);
+    format(payload, "\",\"detail\":", detail_json, "}");
+    write_event(out, "dmax-trigger", "", payload);
 }
 
 // ---- Multi-tab Pub/Sub Hub with Bounded Queue Backpressure & Slow-Client Eviction ----

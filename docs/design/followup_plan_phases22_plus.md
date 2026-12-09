@@ -124,11 +124,12 @@ flowchart LR
    - `stdlib/str_pool.goose` and `stdlib/set.goose` (count the arenas it replaces first: `tools/tla`'s
      `sbytes` is one; the earlier "5 in `tla`/`build`/`sim`/`http`" was not verified);
    - one `ascii::eq_ci` (2 copies today: `http`, `sql`); `std::parse_int` used instead of the
-     hand-rolled decimal loops (`x * 10 + d` in 12 files, `tools/tla/rt2.goose` included);
-     `crypto::base64url_*` (scalar) as a mode of `stdlib/base64.goose`'s AVX2/AVX-512 code;
-     `hex::encode`/`decode` on `gs_lut16` (`swar::hex_encode_lut16` exists);
-   - `checks::must_use()` on in `bench/fourneau/` and `tools/tla/`;
-   - delete the redundant `#import html;` in both `views.goose` (verified unnecessary).
+     hand-rolled decimal loops (`x * 10 + d` in 12 files, `tools/tla/vals.goose` included);
+     *(done in semantic compression: `base64::encode_url`/`decode_url` SIMD mode, `crypto::to_hex`
+     on `gs_lut16`, `views.goose` inlined into `conduit.goose` & `server.goose` without duplicate
+     `#import html;`, `rt2.goose`/`state.goose` merged into `vals.goose`, `act.goose` into `tlc.goose`,
+     `dmax`/`datastar` into `sse.goose`, `instrument` into `checks.goose`)*;
+   - `checks::must_use()` on in `bench/fourneau/` and `tools/tla/`.
 5. **Quick DX wins** (no design needed):
    - **comma imports** `import std, os, fs;` (~15 LOC, `ParseImport`);
    - **`goose dev` Tier 1**: spawn and kill the child instead of waiting on it, watch the program's

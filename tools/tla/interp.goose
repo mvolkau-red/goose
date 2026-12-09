@@ -5,7 +5,6 @@
 import std;
 import vals;
 import front;
-import state;
 
 // ---------------------------------------------------------------- temporal part of a model
 // One instance of a temporal property: kind 0 is □P ⇒ ◇□Q, 1 is P ~> Q (also □(P ⇒ ◇Q)), 2 is ◇Q; env binds the
@@ -271,13 +270,7 @@ recursive fn except_path(f: i64, ex: i64, i: i64, env: i64) -> i64 {
     } else {
         nv2 = except_path(old, ex, i + 1, env);
     }
-    let mark = tmp.len;
-    for j in 0..vlen(f) / 2 {
-        let kk = velem(f, 2 * j);
-        tmp.push(kk);
-        tmp.push(if kk == key { nv2 } else { velem(f, 2 * j + 1) });
-    }
-    return mk_fun(mark);
+    return fun_with(f, key, nv2);
 }
 
 recursive fn eval_primed(n: i64, env: i64) -> i64 {
@@ -331,18 +324,7 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             }
             let x = eval(kid(n, 0), env);
             if nd.a == B_CARD { if vk(x) != V_SET { fail(ln, "Cardinality of a non-set"); } return mk_int(vlen(x)); }
-            if nd.a == B_TOSTRING {
-                if vk(x) == V_STR { return x; }
-                let off = sbytes.len;
-                if vk(x) == V_INT { format(sbytes, vh[x].off); }
-                else {   // any other value as the text TLC would print (a tuple prints as a function: injective all the same)
-                    let om = outb.len;
-                    fmt(x);
-                    for j in om..outb.len { sbytes.push(outb[j]); }
-                    outb.resize(om);
-                }
-                return intern(V_STR, off, sbytes.len - off);
-            }
+            if nd.a == B_TOSTRING { return to_string(x); }
             if nd.a == B_PRINT {
                 let v = eval(kid(n, 1), env);
                 let om = outb.len;
@@ -560,50 +542,26 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             }
             if nd.a == B_APPEND {
                 if vk(x) != V_FUN { fail(ln, "Append to a non-sequence"); }
-                let y = eval(kid(n, 1), env);
-                let mark = tmp.len;
-                for j in 0..vlen(x) { tmp.push(velem(x, j)); }
-                tmp.push(mk_int(vlen(x) / 2 + 1));
-                tmp.push(y);
-                return mk_fun(mark);
+                return seq_append(x, eval(kid(n, 1), env));
             }
             if nd.a == B_HEAD {
-                if vk(x) != V_FUN || vlen(x) == 0 { fail(ln, "Head of an empty or non-sequence"); }
-                let v = fun_at(x, mk_int(1));
-                if v < 0 { fail(ln, "Head: key 1 not in sequence"); }
+                let v = rt_seq_head(x);
+                if v < 0 { fail(ln, "Head of an empty or non-sequence"); }
                 return v;
             }
             if nd.a == B_TAIL {
-                if vk(x) != V_FUN || vlen(x) == 0 { fail(ln, "Tail of an empty or non-sequence"); }
-                let nlen = vlen(x) / 2;
-                let mark = tmp.len;
-                for j in 2..nlen + 1 {
-                    let v = fun_at(x, mk_int(j));
-                    if v < 0 { fail(ln, "Tail: non-contiguous sequence"); }
-                    tmp.push(mk_int(j - 1));
-                    tmp.push(v);
-                }
-                return mk_fun(mark);
+                let v = rt_seq_tail(x);
+                if v < 0 { fail(ln, "Tail of an empty or non-sequence"); }
+                return v;
             }
             if nd.a == B_SUBSEQ {
                 if vk(x) != V_FUN { fail(ln, "SubSeq of a non-sequence"); }
                 let lo = eval(kid(n, 1), env);
                 let hi = eval(kid(n, 2), env);
                 if vk(lo) != V_INT || vk(hi) != V_INT { fail(ln, "SubSeq indices must be integers"); }
-                let m = vh[lo].off;
-                let h = vh[hi].off;
-                let mark = tmp.len;
-                var idx: i64 = 1;
-                var j = m;
-                while j <= h {
-                    let v = fun_at(x, mk_int(j));
-                    if v < 0 { fail(ln, "SubSeq index out of bounds"); }
-                    tmp.push(mk_int(idx));
-                    tmp.push(v);
-                    idx += 1;
-                    j += 1;
-                }
-                return mk_fun(mark);
+                let v = rt_seq_subseq(x, vh[lo].off, vh[hi].off);
+                if v < 0 { fail(ln, "SubSeq index out of bounds"); }
+                return v;
             }
             if nd.a == B_SELECTSEQ {
                 if vk(x) != V_FUN { fail(ln, "SelectSeq of a non-sequence"); }
@@ -681,37 +639,21 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             return best;
         },
         N_SUBSET => {
-            // every subset, the element ids in order so that mk_set has nothing to sort
-            let s = eval(nd.a, env);
-            if vk(s) != V_SET { fail(ln, "SUBSET of a non-set"); }
-            let c = vlen(s);
-            if c > 20 { fail(ln, "SUBSET of a set of more than 20 elements"); }
-            let mark = tmp.len;
-            for m in 0..(1 << c) {
-                let sm = tmp.len;
-                for j in 0..c { if (m >> j) & 1 == 1 { tmp.push(velem(s, j)); } }
-                let sub = mk_set(sm);
-                tmp.push(sub);
-            }
-            return mk_set(mark);
+            let r = rt_powerset(eval(nd.a, env));
+            if r == -1 { fail(ln, "SUBSET of a non-set"); }
+            if r == -2 { fail(ln, "SUBSET of a set of more than 20 elements"); }
+            return r;
         },
         N_UNION => {
-            let s = eval(nd.a, env);
-            if vk(s) != V_SET { fail(ln, "UNION of a non-set"); }
-            let mark = tmp.len;
-            for j in 0..vlen(s) {
-                let x = velem(s, j);
-                if vk(x) != V_SET { fail(ln, "UNION of a set of non-sets"); }
-                for i in 0..vlen(x) { tmp.push(velem(x, i)); }
-            }
-            return mk_set(mark);
+            let r = rt_union(eval(nd.a, env));
+            if r == -1 { fail(ln, "UNION of a non-set"); }
+            if r == -2 { fail(ln, "UNION of a set of non-sets"); }
+            return r;
         },
         N_DOMAIN => {
-            let f = eval(nd.a, env);
-            if vk(f) != V_FUN { fail(ln, "DOMAIN of a non-function"); }
-            let mark = tmp.len;
-            for j in 0..vlen(f) / 2 { tmp.push(velem(f, 2 * j)); }
-            return mk_set(mark);
+            let r = rt_domain(eval(nd.a, env));
+            if r < 0 { fail(ln, "DOMAIN of a non-function"); }
+            return r;
         },
         N_EQ, N_NEQ => {
             let a = eval(nd.a, env);
@@ -786,12 +728,7 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                     if r < -2147483648 || r > 2147483647 { fail(ln, "integer overflow (TLC's range is 32-bit)"); }
                     return mk_int(r);
                 },
-                _ => {
-                    let mark = tmp.len;
-                    var x = a;
-                    while x <= b { tmp.push(mk_int(x)); x += 1; }
-                    return mk_set(mark);
-                },
+                _ => { return rt_range(a, b); },
             }
         },
         N_BAGADD, N_BAGSUB => {
@@ -867,14 +804,7 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
         N_CIRC => {
             let a = eval(nd.a, env);
             let b = eval(nd.b, env);
-            if vk(a) == V_STR && vk(b) == V_STR {
-                let off = sbytes.len;
-                let ao = vh[a].off;
-                for j in ao..ao + vh[a].len { sbytes.push(sbytes[j]); }
-                let bo = vh[b].off;
-                for j in bo..bo + vh[b].len { sbytes.push(sbytes[j]); }
-                return intern(V_STR, off, sbytes.len - off);
-            }
+            if vk(a) == V_STR && vk(b) == V_STR { return rt_cat(a, b); }
             if vk(a) == V_FUN && vk(b) == V_FUN {
                 let na = vlen(a) / 2;
                 let nb = vlen(b) / 2;
@@ -1047,7 +977,7 @@ recursive fn unchanged_holds(u: i64, env: i64) -> bool {
     return true;
 }
 
-// ENABLED is the action walker's (act.goose); the compiler defines enabled_hook itself.
+// ENABLED is the action walker's (tlc.goose); the compiler defines enabled_hook itself.
 struct Cont { n: i64, env: i64 }
 // The variable an action assigns with `x' = e` or `x' ∈ S` (or `x = e` in
 // Init), following instance substitutions to a state variable, or -1.

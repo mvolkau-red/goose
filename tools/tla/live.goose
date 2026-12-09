@@ -23,7 +23,6 @@
 
 import std;
 import vals;
-import state;
 
 var live_checks: i64 = 0;        // property instances, at most 32
 var live_fair: i64 = 0;          // fairness action instances, at most 32

@@ -293,12 +293,19 @@ inline bool WriteFileMakingDirs(const string &path, const string &text) {
     return fclose(f) == 0 && whole;   // A full disk is a failure, not a short file.
 }
 
+inline string Hex64(uint64_t v) {
+    char buf[17];
+    snprintf(buf, sizeof buf, "%016llx", (unsigned long long)v);
+    return buf;
+}
+
+inline string RandomHex16() {
+    return Hex64((uint64_t)std::random_device{}() << 32 | std::random_device{}());
+}
+
 // Writes `text` to `path` whole or not at all through a random sibling temp + atomic rename.
 inline bool WriteFileAtomic(const string &path, const string &text) {
-    char tag[17];
-    snprintf(tag, sizeof tag, "%016llx",
-             (unsigned long long)std::random_device{}() << 32 | std::random_device{}());
-    auto tmp = cat(path, ".", tag, ".tmp");
+    auto tmp = cat(path, ".", RandomHex16(), ".tmp");
     if (WriteFileMakingDirs(tmp, text) && !RenamePath(tmp, path)) return true;
     std::error_code ec;
     filesystem::remove(filesystem::path(tmp), ec);

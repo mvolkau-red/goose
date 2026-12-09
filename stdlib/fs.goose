@@ -55,8 +55,12 @@ pure fn ext(path: const u8[:]) -> const u8[:] {
 // Slices the filename without its extension.
 pure fn stem(path: const u8[:]) -> const u8[:] {
     let b = base(path);
-    let e = ext(path);
-    return b[..b.len - e.len];
+    var i = b.len;
+    while i > 0 {
+        i -= 1;
+        if b[i] == '.' { return if i == 0 { b } else { b[..i] }; }
+    }
+    return b;
 }
 
 // Appends an absolute path (using `os::cwd` when `path` is relative).
@@ -154,26 +158,22 @@ fn remove_tree(path: const u8[:]) -> bool {
         cur_copy.append(text[off..off + n]);
         listing.clear();
         if !list_dir_kinds(cur_copy, listing) { return false; }
-        var pos: i64 = 0;
-        while pos < listing.len {
-            let nl = find_byte(listing[pos..], '\n');
-            let eol = if nl < 0 { listing.len } else { pos + nl };
-            if eol - pos >= 3 {
-                let kind = listing[pos];
-                let name = listing[pos + 2..eol];
+        var rm_ok = true;
+        each_split(listing, '\n') { line =>
+            if rm_ok && line.len >= 3 {
                 child.clear();
-                join(child, cur_copy, name);
-                if kind == 'd' {
+                join(child, cur_copy, line[2..]);
+                if line[0] == 'd' {
                     offs.push(text.len);
                     lens.push(child.len);
                     done.push(0);
                     text.append(child);
-                } else {
-                    if !delete_file(child) { return false; }
+                } else if !delete_file(child) {
+                    rm_ok = false;
                 }
             }
-            pos = if eol < listing.len { eol + 1 } else { eol };
-        }
+        };
+        if !rm_ok { return false; }
     }
     return true;
 }
@@ -200,16 +200,11 @@ fn walk_dir(root: const u8[:], out: u8[>..]&) -> bool {
         if !list_dir_kinds(cur, listing) { return false; }
         sub_offs.clear();
         sub_lens.clear();
-        var pos: i64 = 0;
-        while pos < listing.len {
-            let nl = find_byte(listing[pos..], '\n');
-            let eol = if nl < 0 { listing.len } else { pos + nl };
-            if eol - pos >= 3 {
-                let kind = listing[pos];
-                let name = listing[pos + 2..eol];
+        each_split(listing, '\n') { line =>
+            if line.len >= 3 {
                 child.clear();
-                join(child, cur, name);
-                if kind == 'd' {
+                join(child, cur, line[2..]);
+                if line[0] == 'd' {
                     sub_offs.push(text.len);
                     sub_lens.push(child.len);
                     text.append(child);
@@ -218,8 +213,7 @@ fn walk_dir(root: const u8[:], out: u8[>..]&) -> bool {
                     out.push('\n');
                 }
             }
-            pos = if eol < listing.len { eol + 1 } else { eol };
-        }
+        };
         // Push subdirs in reverse so pop order visits lexicographically.
         var k = sub_offs.len;
         while k > 0 {
@@ -261,16 +255,11 @@ pure fn glob_match(pat: const u8[:], text: const u8[:]) -> bool {
 fn glob(root: const u8[:], pattern: const u8[:], out: u8[>..]&) -> bool {
     var all: u8[>..] = [];
     if !walk_dir(root, all) { return false; }
-    var pos: i64 = 0;
-    while pos < all.len {
-        let nl = find_byte(all[pos..], '\n');
-        let eol = if nl < 0 { all.len } else { pos + nl };
-        let line = all[pos..eol];
+    each_split(all, '\n') { line =>
         if line.len > 0 && glob_match(pattern, base(line)) {
             out.append(line);
             out.push('\n');
         }
-        pos = if eol < all.len { eol + 1 } else { eol };
-    }
+    };
     return true;
 }

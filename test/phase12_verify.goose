@@ -5,8 +5,8 @@
 //   4. Dictionary SwissTable match_byte16 / match_high_bit16 (JIT + AOT)
 import std;
 import os;
-import swar;
 import html;
+import http;
 import dictionary;
 import test;
 
@@ -82,25 +82,25 @@ fn test_par_pool(t: test::Suite&) {
 }
 
 fn test_swar_and_html(t: test::Suite&) {
-    // Boundary tests for swar::html_escape_scan
-    test::eq_i64(t, "html_scan_empty", swar::html_escape_scan(""), 0);
-    test::eq_i64(t, "html_scan_clean_short", swar::html_escape_scan("hello world"), 11);
-    test::eq_i64(t, "html_scan_clean_35", swar::html_escape_scan("0123456789abcdef0123456789abcdefXYZ"), 35);
-    test::eq_i64(t, "html_scan_at_0", swar::html_escape_scan("<script>"), 0);
-    test::eq_i64(t, "html_scan_at_15", swar::html_escape_scan("0123456789abcde&tail"), 15);
-    test::eq_i64(t, "html_scan_at_16", swar::html_escape_scan("0123456789abcdef\"tail"), 16);
+    // Boundary tests for html::escape_scan
+    test::eq_i64(t, "html_scan_empty", html::escape_scan(""), 0);
+    test::eq_i64(t, "html_scan_clean_short", html::escape_scan("hello world"), 11);
+    test::eq_i64(t, "html_scan_clean_35", html::escape_scan("0123456789abcdef0123456789abcdefXYZ"), 35);
+    test::eq_i64(t, "html_scan_at_0", html::escape_scan("<script>"), 0);
+    test::eq_i64(t, "html_scan_at_15", html::escape_scan("0123456789abcde&tail"), 15);
+    test::eq_i64(t, "html_scan_at_16", html::escape_scan("0123456789abcdef\"tail"), 16);
     let s17 = "<123456789abcdef'tail";
-    test::eq_i64(t, "html_scan_at_17_from_1", swar::html_escape_scan(s17[1..]), 15);
-    test::eq_i64(t, "html_scan_at_32", swar::html_escape_scan("0123456789abcdef0123456789abcdef>"), 32);
+    test::eq_i64(t, "html_scan_at_17_from_1", html::escape_scan(s17[1..]), 15);
+    test::eq_i64(t, "html_scan_at_32", html::escape_scan("0123456789abcdef0123456789abcdef>"), 32);
 
-    // Boundary tests for swar::http_find_crlf
-    test::eq_i64(t, "crlf_empty", swar::http_find_crlf(""), -1);
-    test::eq_i64(t, "crlf_lone_cr", swar::http_find_crlf("abc\r"), -1);
-    test::eq_i64(t, "crlf_at_0", swar::http_find_crlf("\r\nHost: x\r\n"), 0);
-    test::eq_i64(t, "crlf_cr_cr_lf", swar::http_find_crlf("abc\r\r\ndef"), 4);
+    // Boundary tests for http::find_crlf
+    test::eq_i64(t, "crlf_empty", http::find_crlf(""), -1);
+    test::eq_i64(t, "crlf_lone_cr", http::find_crlf("abc\r"), -1);
+    test::eq_i64(t, "crlf_at_0", http::find_crlf("\r\nHost: x\r\n"), 0);
+    test::eq_i64(t, "crlf_cr_cr_lf", http::find_crlf("abc\r\r\ndef"), 4);
     let req = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-    test::eq_i64(t, "crlf_second_header", swar::http_find_crlf(req[16..]), 17);
-    test::eq_i64(t, "crlf_none", swar::http_find_crlf("no line endings here\nonly lf"), -1);
+    test::eq_i64(t, "crlf_second_header", http::find_crlf(req[16..]), 17);
+    test::eq_i64(t, "crlf_none", http::find_crlf("no line endings here\nonly lf"), -1);
 
     // html::escape & direct append_hole overloads
     var buf: u8[>..] = [];

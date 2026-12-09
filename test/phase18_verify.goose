@@ -9,6 +9,8 @@ import os;
 import proc;
 import fs;
 import swar;
+import crypto;
+import html;
 import http;
 import test;
 
@@ -26,7 +28,7 @@ fn test_lut16(t: test::Suite&) {
 
     var hex: u8[>..] = [];
     let raw: u8[4] = [0xDE, 0xAD, 0xBE, 0xEF];
-    swar::hex_encode_lut16(raw[..], hex);
+    crypto::to_hex(raw[..], hex);
     test::eq_str(t, "hex_encode_lut16_exact", hex, "deadbeef");
 }
 
@@ -111,8 +113,8 @@ fn test_linear_ports_and_witnesses(t: test::Suite&, goose: const u8[:]) {
     test::check(t, "linear_stream_port_ok", test::contains(out, "text/event-stream") && test::contains(out, "0\r\n\r\n"));
 
     let _, u_ok = http::prove_utf8("hello goose");
-    let _, h_ok = http::prove_safe_html("hello goose");
-    let _, h_bad = http::prove_safe_html("<script>");
+    let _, h_ok = html::prove_safe_html("hello goose");
+    let _, h_bad = html::prove_safe_html("<script>");
     test::check(t, "sealed_witnesses_validate", u_ok && h_ok && !h_bad);
 
     var td: u8[>..] = []; let _ = temp_dir(td);
@@ -137,10 +139,10 @@ fn test_linear_ports_and_witnesses(t: test::Suite&, goose: const u8[:]) {
     test::check(t, "linear_port_rejects_double_reply", rc2 != 0, str("rc=", rc2, " err=", perr));
     let _ = delete_file(f2);
 
-    // Negative 3: forging sealed SafeHtmlWitness outside http is a compile error!
+    // Negative 3: forging sealed SafeHtmlWitness outside html is a compile error!
     var f3: u8[>..] = []; fs::join(f3, td, "phase18_forge_witness.goose");
     let _ = write_file(f3,
-        "import http;\nfn main() { let w = http::SafeHtmlWitness { ok: 1 }; print(w.ok); }\n");
+        "import html;\nfn main() { let w = html::SafeHtmlWitness { ok: 1 }; print(w.ok); }\n");
     pout.clear(); perr.clear();
     let f3s: const u8[:] = f3;
     let rc3 = proc::run_args([goose, "check", f3s], pout, perr);

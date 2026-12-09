@@ -62,15 +62,9 @@ pure fn is_safe_rel(p: const u8[:]) -> bool {
 
 // Attenuate an existing Fs capability into a stricter subdirectory / read-only capability.
 fn narrow_fs(parent: const Fs&, subdir: const u8[:], allow_write: bool, out: Fs&) {
-    assert(parent.token == CAP_TOKEN);
-    assert(is_safe_rel(subdir));
+    let ok = resolve_path(parent, subdir, out.root);
+    assert(ok);
     out.token = CAP_TOKEN;
-    out.root.clear();
-    out.root.append(parent.root);
-    if out.root.len > 0 && out.root[out.root.len - 1] != '/' && out.root[out.root.len - 1] != '\\' {
-        out.root.push('/');
-    }
-    out.root.append(subdir);
     out.allow_write = parent.allow_write && allow_write;
 }
 
@@ -81,9 +75,7 @@ fn sub_clock(r: const RootCap&, deterministic: bool) -> Clock {
 
 fn sub_rng(r: const RootCap&, seed: u64) -> Rng {
     assert(r.token == CAP_TOKEN);
-    var s = seed;
-    if s == 0 { s = 0x9e3779b97f4a7c15; }
-    return Rng { token: CAP_TOKEN, state: s };
+    return Rng { token: CAP_TOKEN, state: if seed == 0 { 0x9e3779b97f4a7c15 } else { seed } };
 }
 
 fn sub_net(r: const RootCap&, host_prefix: const u8[:], out: Net&) {
@@ -144,14 +136,10 @@ fn clock_advance_ms(c: Clock&, dt_ms: i64) {
     c.virtual_ms += dt_ms;
 }
 
-// SplitMix64 deterministic generator.
+// SplitMix64 deterministic generator (reuses `std::splitmix64_next`).
 fn rng_u64(r: Rng&) -> u64 {
     assert(r.token == CAP_TOKEN);
-    r.state += 0x9e3779b97f4a7c15;
-    var z = r.state;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
-    return z ^ (z >> 31);
+    return splitmix64_next(r.state);
 }
 
 fn net_allowed(n: Net&, host: const u8[:]) -> bool {

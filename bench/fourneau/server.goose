@@ -21,20 +21,50 @@
 import std;
 import os;
 import fs;
+import html;
 import http;
 import http_io;
-import datastar;
+import sse;
 import crypto;
 import json;
 import sqlite;
 import slot_pool;
 import dictionary;
-import views;
 
 const JWT_SECRET: const u8[:] = "goose-fourneau-dragrace-jwt-key";
 const RESP_PLAINTEXT_KA: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!";
 const RESP_PLAINTEXT_CL: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nHello, World!";
 const RESP_CHURN_CL: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+// ---- Compiled `#html"""..."""` streaming views ----
+
+struct CatalogItem {
+    id:    i64,
+    sku:   u8[],
+    title: u8[],
+    desc:  u8[],
+    price: i64,
+}
+
+struct ArticleRow {
+    id:    i64,
+    slug:  u8[],
+    title: u8[],
+    body:  u8[],
+}
+
+// 96-row ~23.7 KiB HTML catalog benchmark (Roux/Fourneau Templates variant).
+fn render_catalog(w: u8[>..]&, heading: const u8[:], items: const CatalogItem[:]) {
+    #html"""<!doctype html><html><head><meta charset="utf-8"><title>${heading}</title></head><body><main id="catalog"><h1>${heading}</h1><table><thead><tr><th>#</th><th>SKU</th><th>Title</th><th>Description</th><th>Price</th></tr></thead><tbody>@for it in items { <tr data-id="${it.id}"><td>${it.id}</td><td>${it.sku}</td><td><a href="/items/${it.sku}">${it.title}</a></td><td>${it.desc}</td><td>${it.price}</td></tr> }</tbody></table></main></body></html>""";
+}
+
+fn render_conduit_page(w: u8[>..]&, heading: const u8[:], rows: const ArticleRow[:]) {
+    #html"""<!doctype html><html><head><meta charset="utf-8"><title>${heading}</title></head><body><section id="articles"><h1>${heading}</h1><ul>@for r in rows { <li data-id="${r.id}"><a href="/articles/${r.slug}">${r.title}</a><p>${r.body}</p></li> }</ul></section></body></html>""";
+}
+
+fn render_sse_tick(w: u8[>..]&, seq: i64, msg: const u8[:]) {
+    #html"""<div id="tick-${seq}" class="tick"><span>#${seq}</span> <strong>${msg}</strong></div>""";
+}
 
 // Cache-dense connection slot (0 bytes copied for partial buffer or HPACK table on HTTP/1.1 fast path).
 struct ConnSlot {
@@ -54,12 +84,12 @@ struct RemBuf {
     buf: u8[8192] = [0; 8192],
 }
 
-fn build_catalog_items(out: views::CatalogItem[>..]&) {
+fn build_catalog_items(out: CatalogItem[>..]&) {
     for i in 1..97 {
         var sku: u8[>..] = []; format(sku, "SKU-", 1000 + i);
         var title: u8[>..] = []; format(title, "Fourneau Widget #", i, " <A&B>");
         var desc: u8[>..] = []; format(desc, "High-throughput mechanical-sympathy item #", i, " with SWAR HTML escaping & zero-alloc streaming.");
-        out.push(views::CatalogItem {
+        out.push(CatalogItem {
             id: i, sku: copy(sku), title: copy(title), desc: copy(desc), price: 100 + i * 7,
         });
     }
@@ -77,9 +107,9 @@ fn handle_echo(port: linear http::ResponsePort, w: u8[>..]&, body: const u8[:], 
 
 // Zero-copy streaming catalog render directly into `w` via linear `BodyPort` (eliminates 23.7 KB double-copy!).
 fn handle_templates(port: linear http::ResponsePort, w: u8[>..]&,
-                    items: const views::CatalogItem[:], keep_alive: bool) {
+                    items: const CatalogItem[:], keep_alive: bool) {
     let bp = http::begin_response(port, w, 200, "text/html; charset=utf-8", keep_alive);
-    views::render_catalog(w, "Fourneau 96-Item Catalog", items);
+    render_catalog(w, "Fourneau 96-Item Catalog", items);
     http::end_response(bp, w);
 }
 
@@ -90,9 +120,9 @@ fn handle_sse(port: linear http::ResponsePort, w: u8[>..]&, is_datastar: bool, s
         scratch.clear();
         if is_datastar {
             frag.clear();
-            views::render_sse_tick(frag, i, "fourneau-live");
-            datastar::patch_elements(scratch, frag, "#feed", "append");
-            if i == 10 { datastar::patch_signals(scratch, "{\"done\":true}"); }
+            render_sse_tick(frag, i, "fourneau-live");
+            sse::datastar_patch_elements(scratch, frag, "#feed", "append");
+            if i == 10 { sse::datastar_patch_signals(scratch, "{\"done\":true}"); }
         } else {
             format(scratch, "id: ", i, "\nevent: tick\ndata: {\"seq\":", i, ",\"msg\":\"fourneau\"}\n\n");
         }
@@ -136,7 +166,7 @@ fn handle_conduit_list_json(port: linear http::ResponsePort, w: u8[>..]&,
 fn handle_conduit_ssr(port: linear http::ResponsePort, w: u8[>..]&,
                       rdb: const sqlite::ReadCap&, keep_alive: bool) {
     let db = sqlite::read_handle(rdb);
-    var rows: views::ArticleRow[>..] = [];
+    var rows: ArticleRow[>..] = [];
     let st = sqlite::prepare(db, "SELECT id, slug, title, body FROM articles ORDER BY id DESC LIMIT 20");
     var slug: u8[>..] = [];
     var title: u8[>..] = [];
@@ -147,10 +177,10 @@ fn handle_conduit_ssr(port: linear http::ResponsePort, w: u8[>..]&,
         sqlite::col_text(st, 1, slug);
         sqlite::col_text(st, 2, title);
         sqlite::col_text(st, 3, body);
-        rows.push(views::ArticleRow { id: id, slug: copy(slug), title: copy(title), body: copy(body) });
+        rows.push(ArticleRow { id: id, slug: copy(slug), title: copy(title), body: copy(body) });
     }
     let bp = http::begin_response(port, w, 200, "text/html; charset=utf-8", keep_alive);
-    views::render_conduit_page(w, "Goose Fourneau Conduit", rows);
+    render_conduit_page(w, "Goose Fourneau Conduit", rows);
     http::end_response(bp, w);
 }
 
@@ -184,114 +214,6 @@ fn h2_reply(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[
     }
 }
 
-fn process_h2(conn: ConnSlot&, data: const u8[:], hpack: http::HpackTable&, items: const views::CatalogItem[:],
-              rdb: const sqlite::ReadCap&, wbuf: u8[>..]&, scratch: u8[>..]&, hblk: u8[>..]&,
-              hb: u8[>..]&, no: i64[>..]&, nl: i64[>..]&, vo: i64[>..]&, vl: i64[>..]&,
-              slug: u8[>..]&, title: u8[>..]&) -> i64 {
-    var pos: i64 = 0;
-    if !conn.h2_ready {
-        if data.len < 24 { return 0; }
-        if data[0..24] != http::H2_PREFACE { return -1; }
-        pos = 24;
-        conn.h2_ready = true;
-        // Server SETTINGS frame (empty)
-        http::h2_write_frame(wbuf, http::H2_SETTINGS, 0, 0, "");
-    }
-    var fh = http::H2FrameHeader { .. };
-    while pos + 9 <= data.len {
-        let total = http::h2_read_frame(data, pos, fh);
-        if total == 0 { break; }
-        if total < 0 { return -1; }
-        let payload = data[pos + 9..pos + total];
-        if fh.ftype == http::H2_SETTINGS && (fh.flags & http::H2_FLAG_ACK) == 0 {
-            http::h2_write_frame(wbuf, http::H2_SETTINGS, http::H2_FLAG_ACK, 0, "");
-        } else if fh.ftype == http::H2_PING && (fh.flags & http::H2_FLAG_ACK) == 0 {
-            if fh.stream_id != 0 || payload.len != 8 { return -1; }
-            http::h2_write_frame(wbuf, http::H2_PING, http::H2_FLAG_ACK, 0, payload);
-        } else if fh.ftype == http::H2_HEADERS {
-            if fh.stream_id == 0 || (fh.flags & http::H2_FLAG_END_HEADERS) == 0 { return -1; }
-            var hdr_off: i64 = 0;
-            var hdr_end: i64 = payload.len;
-            if (fh.flags & http::H2_FLAG_PADDED) != 0 {
-                if payload.len < 1 { return -1; }
-                let pad_len = payload[0] as! i64;
-                hdr_off += 1;
-                hdr_end -= pad_len;
-            }
-            if (fh.flags & http::H2_FLAG_PRIORITY) != 0 {
-                hdr_off += 5;
-            }
-            if hdr_off > hdr_end { return -1; }
-            hb.clear(); no.clear(); nl.clear(); vo.clear(); vl.clear();
-            let ok = http::hpack_decode_block(hpack, payload[hdr_off..hdr_end], hb, no, nl, vo, vl);
-            if !ok { return -1; }
-            var path_off: i64 = 0;
-            var path_len: i64 = 0;
-            for i in 0..no.len {
-                if hb[no[i]..no[i] + nl[i]] == ":path" {
-                    path_off = vo[i];
-                    path_len = vl[i];
-                }
-            }
-            let path = if path_len > 0 { hb[path_off..path_off + path_len] } else { "/" };
-            if path == "/plaintext" {
-                h2_reply(wbuf, hblk, fh.stream_id, 200, "text/plain", "Hello, World!");
-            } else if path == "/templates" {
-                scratch.clear();
-                views::render_catalog(scratch, "Fourneau 96-Item Catalog", items);
-                h2_reply(wbuf, hblk, fh.stream_id, 200, "text/html; charset=utf-8", scratch);
-            } else if path == "/api/articles" {
-                scratch.clear();
-                write_articles_json(scratch, rdb, slug, title);
-                h2_reply(wbuf, hblk, fh.stream_id, 200, "application/json", scratch);
-            } else if path == "/health" {
-                h2_reply(wbuf, hblk, fh.stream_id, 200, "text/plain", "ok");
-            } else {
-                h2_reply(wbuf, hblk, fh.stream_id, 404, "text/plain", "not found");
-            }
-        }
-        pos += total;
-    }
-    return pos;
-}
-
-fn close_conn(lp: i64, fd: i64, pool: bitmap_pool<ConnSlot>&, rem_pool: bitmap_pool<RemBuf>&,
-              hpack_pool: bitmap_pool<http::HpackTable>&, fd2slot: dictionary<i64, i64>&) {
-    let slot = fd2slot.get(fd);
-    if slot {
-        let idx = slot;
-        let ri = pool.items[idx].rem_idx;
-        if ri >= 0 {
-            rem_pool.items[ri].len = 0;
-            bp_free(rem_pool, ri);
-            pool.items[idx].rem_idx = -1;
-        }
-        let hi = pool.items[idx].h2_idx;
-        if hi >= 0 {
-            bp_free(hpack_pool, hi);
-            pool.items[idx].h2_idx = -1;
-        }
-        pool.items[idx].fd = -1;
-        bp_free(pool, idx);
-        let _ = fd2slot.remove(fd);
-    }
-    http_io::close(lp, fd);
-}
-
-fn stash_rem(conn: ConnSlot&, rem_pool: bitmap_pool<RemBuf>&, tail: const u8[:]) -> bool {
-    if tail.len == 0 { return true; }
-    if conn.rem_idx < 0 {
-        if tail.len > 8192 { return false; }
-        conn.rem_idx = bp_alloc(rem_pool, RemBuf { .. });
-    }
-    let ri = conn.rem_idx;
-    let cur = rem_pool.items[ri].len;
-    if cur + tail.len > 8192 { return false; }
-    for j in 0..tail.len { rem_pool.items[ri].buf[cur + j] = tail[j]; }
-    rem_pool.items[ri].len = cur + tail.len;
-    return true;
-}
-
 struct PendingWrite { fd: i64, gen: i64, keep_alive: bool }
 
 struct WorkerInit {
@@ -303,7 +225,7 @@ struct WorkerInit {
 
 fn serve_event_loop(wid: i64, reply_tid: i64, req_port: i64, writer: i64, db_path: const u8[:], allow_quit: bool) {
     let rdb = sqlite::open_read_cap(db_path);
-    var catalog: views::CatalogItem[>..] = [];
+    var catalog: CatalogItem[>..] = [];
     build_catalog_items(catalog);
 
     let lp = http_io::loop_new(4096);
@@ -333,6 +255,118 @@ fn serve_event_loop(wid: i64, reply_tid: i64, req_port: i64, writer: i64, db_pat
     var next_conn_gen: i64 = 1;
     var running = true;
 
+    fn close_conn(fd: i64) {
+        let slot = fd2slot.get(fd);
+        if slot {
+            let idx = slot;
+            let ri = pool.items[idx].rem_idx;
+            if ri >= 0 {
+                rem_pool.items[ri].len = 0;
+                bp_free(rem_pool, ri);
+                pool.items[idx].rem_idx = -1;
+            }
+            let hi = pool.items[idx].h2_idx;
+            if hi >= 0 {
+                bp_free(hpack_pool, hi);
+                pool.items[idx].h2_idx = -1;
+            }
+            pool.items[idx].fd = -1;
+            bp_free(pool, idx);
+            let _ = fd2slot.remove(fd);
+        }
+        http_io::close(lp, fd);
+    }
+
+    fn stash_rem(sidx: i64, tail: const u8[:]) -> bool {
+        if tail.len == 0 { return true; }
+        if pool.items[sidx].rem_idx < 0 {
+            if tail.len > 8192 { return false; }
+            pool.items[sidx].rem_idx = bp_alloc(rem_pool, RemBuf { .. });
+        }
+        let ri = pool.items[sidx].rem_idx;
+        let cur = rem_pool.items[ri].len;
+        if cur + tail.len > 8192 { return false; }
+        for j in 0..tail.len { rem_pool.items[ri].buf[cur + j] = tail[j]; }
+        rem_pool.items[ri].len = cur + tail.len;
+        return true;
+    }
+
+    fn take_rem(sidx: i64) {
+        let ri = pool.items[sidx].rem_idx;
+        if ri >= 0 {
+            let rl = rem_pool.items[ri].len;
+            if rl > 0 { rbuf.append(rem_pool.items[ri].buf[0..rl]); }
+            rem_pool.items[ri].len = 0;
+            bp_free(rem_pool, ri);
+            pool.items[sidx].rem_idx = -1;
+        }
+    }
+
+    fn process_h2(sidx: i64) -> i64 {
+        let hi = pool.items[sidx].h2_idx;
+        var pos: i64 = 0;
+        if !pool.items[sidx].h2_ready {
+            if rbuf.len < 24 { return 0; }
+            if rbuf[0..24] != http::H2_PREFACE { return -1; }
+            pos = 24;
+            pool.items[sidx].h2_ready = true;
+            http::h2_write_frame(wbuf, http::H2_SETTINGS, 0, 0, "");
+        }
+        var fh = http::H2FrameHeader { .. };
+        while pos + 9 <= rbuf.len {
+            let total = http::h2_read_frame(rbuf, pos, fh);
+            if total == 0 { break; }
+            if total < 0 { return -1; }
+            let payload = rbuf[pos + 9..pos + total];
+            if fh.ftype == http::H2_SETTINGS && (fh.flags & http::H2_FLAG_ACK) == 0 {
+                http::h2_write_frame(wbuf, http::H2_SETTINGS, http::H2_FLAG_ACK, 0, "");
+            } else if fh.ftype == http::H2_PING && (fh.flags & http::H2_FLAG_ACK) == 0 {
+                if fh.stream_id != 0 || payload.len != 8 { return -1; }
+                http::h2_write_frame(wbuf, http::H2_PING, http::H2_FLAG_ACK, 0, payload);
+            } else if fh.ftype == http::H2_HEADERS {
+                if fh.stream_id == 0 || (fh.flags & http::H2_FLAG_END_HEADERS) == 0 { return -1; }
+                var hdr_off: i64 = 0;
+                var hdr_end: i64 = payload.len;
+                if (fh.flags & http::H2_FLAG_PADDED) != 0 {
+                    if payload.len < 1 { return -1; }
+                    hdr_off += 1;
+                    hdr_end -= payload[0];
+                }
+                if (fh.flags & http::H2_FLAG_PRIORITY) != 0 { hdr_off += 5; }
+                if hdr_off > hdr_end { return -1; }
+                h2_hb.clear(); h2_no.clear(); h2_nl.clear(); h2_vo.clear(); h2_vl.clear();
+                if !http::hpack_decode_block(hpack_pool.items[hi], payload[hdr_off..hdr_end],
+                                             h2_hb, h2_no, h2_nl, h2_vo, h2_vl) { return -1; }
+                var path_off: i64 = 0;
+                var path_len: i64 = 0;
+                for i in 0..h2_no.len {
+                    if h2_hb[h2_no[i]..h2_no[i] + h2_nl[i]] == ":path" {
+                        path_off = h2_vo[i];
+                        path_len = h2_vl[i];
+                    }
+                }
+                let path = if path_len > 0 { h2_hb[path_off..path_off + path_len] } else { "/" };
+                if path == "/plaintext" {
+                    h2_reply(wbuf, h2_hblk, fh.stream_id, 200, "text/plain", "Hello, World!");
+                } else if path == "/templates" {
+                    scratch.clear();
+                    render_catalog(scratch, "Fourneau 96-Item Catalog", catalog);
+                    h2_reply(wbuf, h2_hblk, fh.stream_id, 200, "text/html; charset=utf-8", scratch);
+                } else if path == "/api/articles" {
+                    scratch.clear();
+                    write_articles_json(scratch, rdb, slug_tmp, title_tmp);
+                    h2_reply(wbuf, h2_hblk, fh.stream_id, 200, "application/json", scratch);
+                } else if path == "/health" {
+                    h2_reply(wbuf, h2_hblk, fh.stream_id, 200, "text/plain", "ok");
+                } else {
+                    h2_reply(wbuf, h2_hblk, fh.stream_id, 404, "text/plain", "not found");
+                }
+            }
+            pos += total;
+        }
+        return pos;
+    }
+
     // Processes buffered HTTP/1.1 requests on connection `(fd, sidx)`, pausing cleanly on async writes.
     fn process_h1(fd: i64, sidx: i64) {
         var off: i64 = 0;
@@ -347,25 +381,24 @@ fn serve_event_loop(wid: i64, reply_tid: i64, req_port: i64, writer: i64, db_pat
             let path = http::req_path(slice, req);
             let meth = http::req_method(slice, req);
             let port = http::open_response(fd);
+            var check_ka = true;
             if path == "/plaintext" {
                 handle_plaintext(port, wbuf, req.keep_alive);
-                if !req.keep_alive { should_close = true; }
             } else if path == "/echo" {
                 handle_echo(port, wbuf, http::req_body(slice, req), req.keep_alive);
-                if !req.keep_alive { should_close = true; }
             } else if path == "/templates" {
                 handle_templates(port, wbuf, catalog, req.keep_alive);
-                if !req.keep_alive { should_close = true; }
             } else if path == "/sse" {
                 handle_sse(port, wbuf, false, scratch);
+                check_ka = false;
             } else if path == "/sse/datastar" {
                 handle_sse(port, wbuf, true, scratch);
+                check_ka = false;
             } else if path == "/churn" {
                 handle_churn(port, wbuf);
                 should_close = true;
             } else if path == "/api/articles" && meth == "GET" {
                 handle_conduit_list_json(port, wbuf, rdb, slug_tmp, title_tmp, req.keep_alive);
-                if !req.keep_alive { should_close = true; }
             } else if path == "/api/articles" && meth == "POST" {
                 // Truly non-blocking async SQLite WAL group-commit dispatch!
                 next_art_seq += 1;
@@ -375,7 +408,7 @@ fn serve_event_loop(wid: i64, reply_tid: i64, req_port: i64, writer: i64, db_pat
                     reply_to: reply_tid, tag: tag, nparams: 3,
                     sql: "INSERT INTO articles(slug, title, body) VALUES (?1, ?2, ?3)",
                     p1_s: copy(sl), p2_s: "Benchmark Article", p3_s: "WAL group-commit write",
-                    p1_is_str: true, p2_is_str: true, p3_is_str: true, ..
+                    flags: sqlite::OP_P1_STR | sqlite::OP_P2_STR | sqlite::OP_P3_STR, ..
                 });
                 if sent {
                     pool.items[sidx].in_flight += 1;
@@ -384,37 +417,27 @@ fn serve_event_loop(wid: i64, reply_tid: i64, req_port: i64, writer: i64, db_pat
                     pause_pipeline = true;
                 } else {
                     http::send_response(port, wbuf, 503, "text/plain", "busy", req.keep_alive);
-                    if !req.keep_alive { should_close = true; }
                 }
             } else if path == "/articles" {
                 handle_conduit_ssr(port, wbuf, rdb, req.keep_alive);
-                if !req.keep_alive { should_close = true; }
             } else if path == "/api/users" && meth == "POST" {
                 handle_conduit_register(port, wbuf, req.keep_alive);
-                if !req.keep_alive { should_close = true; }
             } else if path == "/health" {
                 http::send_response(port, wbuf, 200, "text/plain", "ok", req.keep_alive);
-                if !req.keep_alive { should_close = true; }
             } else if allow_quit && path == "/quit" {
                 http::send_response(port, wbuf, 200, "text/plain", "bye", false);
                 should_close = true;
                 running = false;
             } else {
                 http::send_response(port, wbuf, 404, "text/plain", "not found", req.keep_alive);
-                if !req.keep_alive { should_close = true; }
             }
+            if check_ka && !pause_pipeline && !req.keep_alive { should_close = true; }
             off += consumed;
             if should_close || pause_pipeline { break; }
         }
-        if wbuf.len > 0 {
-            if !http_io::send_all(fd, wbuf) { should_close = true; }
-        }
-        if should_close {
-            close_conn(lp, fd, pool, rem_pool, hpack_pool, fd2slot);
-        } else if off < rbuf.len {
-            if !stash_rem(pool.items[sidx], rem_pool, rbuf[off..]) {
-                close_conn(lp, fd, pool, rem_pool, hpack_pool, fd2slot);
-            }
+        if wbuf.len > 0 && !http_io::send_all(fd, wbuf) { should_close = true; }
+        if should_close || (off < rbuf.len && !stash_rem(sidx, rbuf[off..])) {
+            close_conn(fd);
         }
     }
 
@@ -435,21 +458,14 @@ fn serve_event_loop(wid: i64, reply_tid: i64, req_port: i64, writer: i64, db_pat
                         let cidx = cs;
                         if pool.items[cidx].in_flight > 0 { pool.items[cidx].in_flight -= 1; }
                         wbuf.clear();
-                        let wport = http::open_response(target_fd);
-                        let bp = http::begin_response(wport, wbuf, 201, "application/json", ka);
+                        let bp = http::begin_response(http::open_response(target_fd), wbuf, 201, "application/json", ka);
                         format(wbuf, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
                         http::end_response(bp, wbuf);
                         if !http_io::send_all(target_fd, wbuf) || !ka {
-                            close_conn(lp, target_fd, pool, rem_pool, hpack_pool, fd2slot);
+                            close_conn(target_fd);
                         } else if pool.items[cidx].in_flight == 0 && pool.items[cidx].rem_idx >= 0 {
-                            // Drain any pipelined requests stashed behind the async write in strict FIFO order.
-                            let ri = pool.items[cidx].rem_idx;
                             rbuf.clear();
-                            let rl = rem_pool.items[ri].len;
-                            if rl > 0 { rbuf.append(rem_pool.items[ri].buf[0..rl]); }
-                            rem_pool.items[ri].len = 0;
-                            bp_free(rem_pool, ri);
-                            pool.items[cidx].rem_idx = -1;
+                            take_rem(cidx);
                             if rbuf.len > 0 { process_h1(target_fd, cidx); }
                         }
                     }
@@ -482,25 +498,18 @@ fn serve_event_loop(wid: i64, reply_tid: i64, req_port: i64, writer: i64, db_pat
                     rbuf.clear();
                     let nr = http_io::recv(fd, rbuf, 8192);
                     if nr <= 0 {
-                        if nr == 0 || nr == -2 { close_conn(lp, fd, pool, rem_pool, hpack_pool, fd2slot); }
-                    } else if !stash_rem(pool.items[sidx], rem_pool, rbuf) {
-                        close_conn(lp, fd, pool, rem_pool, hpack_pool, fd2slot);
+                        if nr == 0 || nr == -2 { close_conn(fd); }
+                    } else if !stash_rem(sidx, rbuf) {
+                        close_conn(fd);
                     }
                     continue;
                 }
                 rbuf.clear();
-                let ri0 = pool.items[sidx].rem_idx;
-                if ri0 >= 0 {
-                    let rl = rem_pool.items[ri0].len;
-                    if rl > 0 { rbuf.append(rem_pool.items[ri0].buf[0..rl]); }
-                    rem_pool.items[ri0].len = 0;
-                    bp_free(rem_pool, ri0);
-                    pool.items[sidx].rem_idx = -1;
-                }
+                take_rem(sidx);
                 let nr = http_io::recv(fd, rbuf, 8192);
                 if nr <= 0 {
-                    if nr == 0 || nr == -2 || (rbuf.len > 0 && !stash_rem(pool.items[sidx], rem_pool, rbuf)) {
-                        close_conn(lp, fd, pool, rem_pool, hpack_pool, fd2slot);
+                    if nr == 0 || nr == -2 || (rbuf.len > 0 && !stash_rem(sidx, rbuf)) {
+                        close_conn(fd);
                     }
                     continue;
                 }
@@ -513,22 +522,15 @@ fn serve_event_loop(wid: i64, reply_tid: i64, req_port: i64, writer: i64, db_pat
                 }
                 if pool.items[sidx].is_h2 {
                     wbuf.clear();
-                    let hi = pool.items[sidx].h2_idx;
-                    let h2_used = process_h2(pool.items[sidx], rbuf, hpack_pool.items[hi], catalog, rdb,
-                                             wbuf, scratch, h2_hblk, h2_hb, h2_no, h2_nl, h2_vo, h2_vl,
-                                             slug_tmp, title_tmp);
-                    if h2_used < 0 || !stash_rem(pool.items[sidx], rem_pool, rbuf[h2_used..]) {
-                        close_conn(lp, fd, pool, rem_pool, hpack_pool, fd2slot);
-                        continue;
-                    }
-                    if wbuf.len > 0 && !http_io::send_all(fd, wbuf) {
-                        close_conn(lp, fd, pool, rem_pool, hpack_pool, fd2slot);
+                    let h2_used = process_h2(sidx);
+                    if h2_used < 0 || !stash_rem(sidx, rbuf[h2_used..]) || (wbuf.len > 0 && !http_io::send_all(fd, wbuf)) {
+                        close_conn(fd);
                     }
                     continue;
                 }
                 process_h1(fd, sidx);
             } else if k == http_io::EV_CLOSE {
-                close_conn(lp, fd, pool, rem_pool, hpack_pool, fd2slot);
+                close_conn(fd);
             }
         }
     }
@@ -544,12 +546,8 @@ thread_fn server_worker(wid: i64) {
 
 fn cleanup_db_files(db_path: const u8[:]) {
     let _ = delete_file(db_path);
-    var side: u8[>..] = [];
-    format(side, db_path, "-wal");
-    let _ = delete_file(side);
-    side.clear();
-    format(side, db_path, "-shm");
-    let _ = delete_file(side);
+    let _ = delete_file(str(db_path, "-wal"));
+    let _ = delete_file(str(db_path, "-shm"));
 }
 
 fn main() {

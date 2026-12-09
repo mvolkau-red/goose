@@ -1,5 +1,5 @@
 // Fourneau-class HTTP/1.1 & HTTP/2 + HPACK codec in pure Goose.
-//   - HTTP/1.1 parser accelerated by SSE2 `swar::http_find_crlf` (zero per-header allocs)
+//   - HTTP/1.1 parser accelerated by SSE2 `http::find_crlf` (zero per-header allocs)
 //   - HTTP/2 binary framing (RFC 9113), stream & flow-control state machine
 //     (verified by `docs/design/http2_conn.tla`), and HPACK static + dynamic table (RFC 7541)
 //   - Zero-copy route pattern & percent-decoded query parameter extraction
@@ -7,6 +7,8 @@ import std;
 import swar;
 
 namespace http;
+
+pure extern fn find_crlf(s: const u8[:]) -> i64 = "gs_http_find_crlf";
 
 // ============================================================================
 // HTTP/1.1 Zero-Copy Request Parser & Response Writer
@@ -65,7 +67,7 @@ fn req_reset(r: Req&) {
 // Returns >0 (total bytes consumed including body), 0 if incomplete, -1 if malformed.
 fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     req_reset(r);
-    let eol0 = swar::http_find_crlf(raw);
+    let eol0 = find_crlf(raw);
     if eol0 < 0 { return 0; }
     // Fast 4-byte `load_le32` HTTP method dispatch ("GET ", "POST", "PUT ").
     var sp1: i64 = -1;
@@ -113,7 +115,7 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     var pos = eol0 + 2;
     loop {
         if pos >= raw.len { return 0; }
-        let rel = swar::http_find_crlf(raw[pos..]);
+        let rel = find_crlf(raw[pos..]);
         if rel < 0 { return 0; }
         if rel == 0 {
             pos += 2;
@@ -1093,16 +1095,10 @@ trusted fn abort_response(port: linear ResponsePort) {
     let _ = port.id;
 }
 
-// Sealed compile-time proof witnesses (unforgeable outside this module / trusted fns).
+// Sealed compile-time UTF-8 proof witness (unforgeable outside this module / trusted fns).
 struct ValidUtf8Witness { sealed ok: u8 }
-struct SafeHtmlWitness { sealed ok: u8 }
 
 trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
     if !valid_utf8(s) { return ValidUtf8Witness { ok: 0 }, false; }
     return ValidUtf8Witness { ok: 1 }, true;
-}
-
-trusted fn prove_safe_html(s: const u8[:]) -> SafeHtmlWitness, bool {
-    if swar::html_escape_scan(s) != s.len { return SafeHtmlWitness { ok: 0 }, false; }
-    return SafeHtmlWitness { ok: 1 }, true;
 }

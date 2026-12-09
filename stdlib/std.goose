@@ -362,13 +362,15 @@ fn hash_fields<T>(v: T) -> u64 {
 
 struct rng { s: u64 }
 
-fn rand_u64(r: rng&) -> u64 {
-    r.s = r.s + 11400714819323198485;
-    var z = r.s;
+fn splitmix64_next(s: u64&) -> u64 {
+    s = s + 11400714819323198485;
+    var z = s;
     z = (z ^ (z >> 30)) * 13787848793156543929;
     z = (z ^ (z >> 27)) * 10723151780598845931;
     return z ^ (z >> 31);
 }
+
+fn rand_u64(r: rng&) -> u64 { return splitmix64_next(r.s); }
 
 // Uniform in [0, n), n > 0. x % n alone favors the low results wherever n
 // does not divide 2^64; x is drawn again while it is below 2^64 % n, which
@@ -1800,7 +1802,7 @@ pure fn eq_ignore_ascii_case(a: const u8[:], b: const u8[:]) -> bool {
     return true;
 }
 
-fn is_space(c: u8) -> bool {
+pure fn is_space(c: u8) -> bool {
     c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0b' || c == '\x0c'
 }
 
@@ -1809,13 +1811,13 @@ fn is_space(c: u8) -> bool {
 // of their own, `ascii`, which keeps such common names out of the global
 // one. u8 arithmetic wraps, so each range test is one subtraction and one
 // compare, and `c | 32` folds an upper-case letter onto its lower case.
-fn ascii::is_digit(c: u8) -> bool { c - '0' < 10 }
-fn ascii::is_alpha(c: u8) -> bool { (c | 32) - 'a' < 26 }
-fn ascii::is_alnum(c: u8) -> bool { is_digit(c) || is_alpha(c) }
+pure fn ascii::is_digit(c: u8) -> bool { c - '0' < 10 }
+pure fn ascii::is_alpha(c: u8) -> bool { (c | 32) - 'a' < 26 }
+pure fn ascii::is_alnum(c: u8) -> bool { is_digit(c) || is_alpha(c) }
 
 // The value of a hexadecimal digit, either case: 0 to 15, -1 for any other
 // byte.
-fn ascii::hex_value(c: u8) -> i64 {
+pure fn ascii::hex_value(c: u8) -> i64 {
     if c - '0' < 10 { return c - '0'; }
     let lower = c | 32;
     if lower - 'a' < 6 { return lower - 'a' + 10; }
@@ -2774,41 +2776,41 @@ fn eytzinger_lower_bound(eyt: const i64[:], key: i64) -> i64 {
     return k >> shift;
 }
 
-// 8-bit 4-pass LSD Radix Sort for `u32[:]` (single-pass histogram + skips constant bytes).
-fn radix_sort_u32(a: u32[:]) {
+// Generic 8-bit LSD Radix Sort for unsigned integers (`u32`, `u64`):
+// single-pass multi-histogram + skips constant byte lanes.
+fn radix_sort_uint<T>(a: T[:], passes: i64) {
     let n = a.len;
     if n <= 1 { return; }
-    var hist:    i64[1024] = [0; 1024];
-    var or_all:  u32       = 0;
-    var and_all: u32       = 0xFFFFFFFF;
+    var hist:    i64[2048] = [0; 2048];
+    var or_all:  T         = 0;
+    var and_all: T         = ~0;
     for x in a {
         or_all |= x;
         and_all &= x;
-        hist[(x & 255) as i64] += 1;
-        hist[256 + ((x >> 8) & 255) as i64] += 1;
-        hist[512 + ((x >> 16) & 255) as i64] += 1;
-        hist[768 + ((x >> 24) & 255) as i64] += 1;
+        for pass in 0..passes {
+            hist[pass * 256 + ((x >> ((pass * 8) as! T)) & 255) as! i64] += 1;
+        }
     }
     let diff = or_all ^ and_all;
     if diff == 0 { return; }
-    var tmp: u32[>..] = [];
+    var tmp: T[>..] = [];
     tmp.resize(n, 0);
     var in_a = true;
-    for pass in 0..4 {
-        let shift = (pass * 8) as! u32;
+    for pass in 0..passes {
+        let shift = (pass * 8) as! T;
         if ((diff >> shift) & 255) != 0 {
             let base = pass * 256;
             var sum: i64 = 0;
             for b in 0..256 { let c = hist[base + b]; hist[base + b] = sum; sum += c; }
             if in_a {
                 for x in a {
-                    let b = base + ((x >> shift) & 255);
+                    let b = base + ((x >> shift) & 255) as! i64;
                     tmp[hist[b]] = x;
                     hist[b] += 1;
                 }
             } else {
                 for x in tmp {
-                    let b = base + ((x >> shift) & 255);
+                    let b = base + ((x >> shift) & 255) as! i64;
                     a[hist[b]] = x;
                     hist[b] += 1;
                 }
@@ -2819,51 +2821,5 @@ fn radix_sort_u32(a: u32[:]) {
     if !in_a { copy_from(a, tmp[..]); }
 }
 
-// 8-bit 8-pass LSD Radix Sort for `u64[:]` (single-pass histogram + skips constant bytes).
-fn radix_sort_u64(a: u64[:]) {
-    let n = a.len;
-    if n <= 1 { return; }
-    var hist:    i64[2048] = [0; 2048];
-    var or_all:  u64       = 0;
-    var and_all: u64       = ~0;
-    for x in a {
-        or_all |= x;
-        and_all &= x;
-        hist[(x & 255) as! i64] += 1;
-        hist[256 + ((x >> 8) & 255) as! i64] += 1;
-        hist[512 + ((x >> 16) & 255) as! i64] += 1;
-        hist[768 + ((x >> 24) & 255) as! i64] += 1;
-        hist[1024 + ((x >> 32) & 255) as! i64] += 1;
-        hist[1280 + ((x >> 40) & 255) as! i64] += 1;
-        hist[1536 + ((x >> 48) & 255) as! i64] += 1;
-        hist[1792 + ((x >> 56) & 255) as! i64] += 1;
-    }
-    let diff = or_all ^ and_all;
-    if diff == 0 { return; }
-    var tmp: u64[>..] = [];
-    tmp.resize(n, 0);
-    var in_a = true;
-    for pass in 0..8 {
-        let shift = (pass * 8) as! u64;
-        if ((diff >> shift) & 255) != 0 {
-            let base = pass * 256;
-            var sum: i64 = 0;
-            for b in 0..256 { let c = hist[base + b]; hist[base + b] = sum; sum += c; }
-            if in_a {
-                for x in a {
-                    let b = base + ((x >> shift) & 255) as! i64;
-                    tmp[hist[b]] = x;
-                    hist[b] += 1;
-                }
-            } else {
-                for x in tmp {
-                    let b = base + ((x >> shift) & 255) as! i64;
-                    a[hist[b]] = x;
-                    hist[b] += 1;
-                }
-            }
-            in_a = !in_a;
-        }
-    }
-    if !in_a { copy_from(a, tmp[..]); }
-}
+fn radix_sort_u32(a: u32[:]) { radix_sort_uint(a, 4); }
+fn radix_sort_u64(a: u64[:]) { radix_sort_uint(a, 8); }

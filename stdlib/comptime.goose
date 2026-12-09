@@ -131,51 +131,51 @@ fn ct_escape_field(s: const u8[:], out: u8[>..]&) {
     }
 }
 
-// Stage 2 `#check #run` structured diagnostic & contract injection emitters.
-fn check_error(file: const u8[:], line: i64, msg: const u8[:]) {
+// Escapes a byte slice as the interior of a Goose double-quoted string literal.
+fn ct_escape_quoted(s: const u8[:], out: u8[>..]&) {
+    for c in s {
+        if c == '"' { out.append("\\\""); }
+        else if c == '\\' { out.append("\\\\"); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else { out.push(c); }
+    }
+}
+
+fn emit_diag_cmd(kind: const u8[:], file: const u8[:], line: i64, msg: const u8[:]) {
     var b: u8[>..] = [];
-    format(b, "ERROR\t", file, "\t", line, "\t");
+    format(b, kind, "\t", file, "\t", line, "\t");
     ct_escape_field(msg, b);
-    b.push('\n');
-    emit(b);
-}
-fn check_warn(file: const u8[:], line: i64, msg: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "WARN\t", file, "\t", line, "\t");
-    ct_escape_field(msg, b);
-    b.push('\n');
-    emit(b);
-}
-fn check_note(file: const u8[:], line: i64, msg: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "NOTE\t", file, "\t", line, "\t");
-    ct_escape_field(msg, b);
-    b.push('\n');
-    emit(b);
-}
-fn ct_add_requires(fn_qname: const u8[:], expr: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "REQUIRES\t", fn_qname, "\t");
-    ct_escape_field(expr, b);
-    b.push('\n');
-    emit(b);
-}
-fn ct_add_ensures(fn_qname: const u8[:], expr: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "ENSURES\t", fn_qname, "\t");
-    ct_escape_field(expr, b);
     b.push('\n');
     emit(b);
 }
 
-// Stage 3 bounded pre-Optimizer instrumentation emitters (max 1 re-check before Optimizer).
-fn ct_insert_before(fn_qname: const u8[:], stmt_code: const u8[:]) {
+fn emit_fn_cmd(kind: const u8[:], fn_qname: const u8[:], payload: const u8[:]) {
     var b: u8[>..] = [];
-    format(b, "INSERT_BEFORE\t", fn_qname, "\t");
-    ct_escape_field(stmt_code, b);
+    format(b, kind, "\t", fn_qname, "\t");
+    ct_escape_field(payload, b);
     b.push('\n');
     emit(b);
 }
+
+fn emit_edit_cmd(kind: const u8[:], file: const u8[:], start: i64, end: i64, replacement: const u8[:]) {
+    var b: u8[>..] = [];
+    format(b, kind, "\t", file, "\t", start, "\t", end, "\t");
+    ct_escape_field(replacement, b);
+    b.push('\n');
+    emit(b);
+}
+
+// Stage 2 `#check #run` structured diagnostic & contract injection emitters.
+fn check_error(file: const u8[:], line: i64, msg: const u8[:]) { emit_diag_cmd("ERROR", file, line, msg); }
+fn check_warn(file: const u8[:], line: i64, msg: const u8[:]) { emit_diag_cmd("WARN", file, line, msg); }
+fn check_note(file: const u8[:], line: i64, msg: const u8[:]) { emit_diag_cmd("NOTE", file, line, msg); }
+fn ct_add_requires(fn_qname: const u8[:], expr: const u8[:]) { emit_fn_cmd("REQUIRES", fn_qname, expr); }
+fn ct_add_ensures(fn_qname: const u8[:], expr: const u8[:]) { emit_fn_cmd("ENSURES", fn_qname, expr); }
+
+// Stage 3 bounded pre-Optimizer instrumentation emitters (max 1 re-check before Optimizer).
+fn ct_insert_before(fn_qname: const u8[:], stmt_code: const u8[:]) { emit_fn_cmd("INSERT_BEFORE", fn_qname, stmt_code); }
 
 fn ct_wrap_fn(fn_qname: const u8[:], before_stmt: const u8[:], after_stmt: const u8[:]) {
     var b: u8[>..] = [];
@@ -199,17 +199,9 @@ fn ct_register_mutant(fn_qname: const u8[:], mutant_id: const u8[:], guard_expr:
 
 // `goose fix --codemod` SourceEdit emitters (validated non-overlapping & formatted via `goose format`).
 fn ct_edit_bytes(file: const u8[:], start_byte: i64, end_byte: i64, replacement: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "EDIT_BYTES\t", file, "\t", start_byte, "\t", end_byte, "\t");
-    ct_escape_field(replacement, b);
-    b.push('\n');
-    emit(b);
+    emit_edit_cmd("EDIT_BYTES", file, start_byte, end_byte, replacement);
 }
 
 fn ct_edit_lines(file: const u8[:], start_line: i64, end_line: i64, replacement: const u8[:]) {
-    var b: u8[>..] = [];
-    format(b, "EDIT_LINES\t", file, "\t", start_line, "\t", end_line, "\t");
-    ct_escape_field(replacement, b);
-    b.push('\n');
-    emit(b);
+    emit_edit_cmd("EDIT_LINES", file, start_line, end_line, replacement);
 }

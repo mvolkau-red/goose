@@ -286,21 +286,13 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
     }
 }
 
-inline string ComptimeDecls(const Ast &ast) {
-    ComptimeDecl d;
-    ComptimeDeclTables(ast, d);
-    return d.text;
-}
-
 inline uint64_t ComptimeHash(uint64_t h, string_view s) {
     for (auto c : s) h = (h ^ (uint8_t)c) * 1099511628211ull;
     return h;
 }
 
 inline string ComptimeHashHex(string_view text) {
-    char buf[17];
-    snprintf(buf, sizeof buf, "%016llx", (unsigned long long)ComptimeHash(14695981039346656037ull, text));
-    return buf;
+    return Hex64(ComptimeHash(14695981039346656037ull, text));
 }
 
 // A file's content hash as a cache entry records it, 16 characters; dashes for a file that is not there.
@@ -309,45 +301,158 @@ inline string ComptimeFileHash(const string &path) {
     return LoadFile(path, text) ? ComptimeHashHex(text) : "----------------";
 }
 
+struct ComptimeInputs {
+    string declared;
+    set<string> declaredpaths;
+    vector<string> alloweddirs;
+    vector<pair<string, string>> filehashes;
+};
+
+// Normalizes `#import_dir` and `#import_file` declarations for `#run` and `#check #run`.
+inline ComptimeInputs ResolveComptimeInputs(const Ast::ComptimeRequest &rq, const string &vpath,
+                                            bool require_files) {
+    ComptimeInputs out;
+    auto absolute = [](const string &p) {
+        std::error_code ec;
+        return filesystem::absolute(filesystem::path(p), ec).lexically_normal().generic_string();
+    };
+    for (auto &dpath : rq.dirs) {
+        auto resolved = absolute(EmbeddedShaderPath(vpath, dpath));
+        if (!resolved.empty() && resolved.back() != '/') resolved += '/';
+        out.alloweddirs.push_back(std::move(resolved));
+    }
+    for (auto &[fname, fpath] : rq.files) {
+        auto resolved = EmbeddedShaderPath(vpath, fpath);
+        string bytes;
+        if (LoadFile(resolved, bytes)) {
+            out.filehashes.emplace_back(resolved, ComptimeHashHex(bytes));
+        } else if (require_files) {
+            throw CompileError { cat("#import_file: cannot open ", resolved) };
+        }
+        out.declaredpaths.insert(absolute(resolved));
+        string lit;
+        for (auto c : fpath) { if (c == '"' || c == '\\') lit += '\\'; lit += c; }
+        Append(out.declared, "let ", fname, " = embed_file(\"", lit, "\");\n");
+    }
+    return out;
+}
+
+enum JitReadPolicy { JIT_READ_NONE, JIT_READ_TRACK, JIT_READ_STRICT_ONLY };
+
+// Compiles a typechecked comptime AST `sub` with TinyCC and runs it under `run` + RAII hooks.
+inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const string &exe,
+                          const string &dir, int64_t steps, JitReadPolicy read_policy,
+                          function<void(const string &)> on_pre_error = nullptr) {
+    RunOptimizer(sub, 0);
+    auto stackcfg = StackConfigOf({});
+    CodeGen cg(sub, RuntimeFileText("runtime_ext.h"), {}, false, false, false, stackcfg.maxstacks, false);
+    if (on_pre_error) {
+        if (!NativePackagesUsed(sub, cg.usedexterns).empty())
+            on_pre_error("a #run program cannot use a package with a native part yet");
+        if (cg.usesthreads && !cg.fromids.empty())
+            on_pre_error("a #run program cannot combine threads with long-distance `return ... from` on TinyCC");
+    }
+    auto program = AssembleC(cg, vpath, {}, true, true);
+    auto jit = CompileJit(program, JitLibPath(DirOf(exe)), {}, false);
+
+    run.start = clock();
+    GooseJitHooks hooks = {};
+    hooks.emit = [](const uint8_t *s, int64_t n) {
+        ComptimeRun::current->out.append((const char *)s, (size_t)n);
+    };
+    if (read_policy == JIT_READ_TRACK) {
+        hooks.readfile = [](const uint8_t *s, int64_t n) {
+            std::error_code ec;
+            auto path = filesystem::absolute(filesystem::path(string((const char *)s, (size_t)n)), ec)
+                            .lexically_normal().generic_string();
+            auto &r = *ComptimeRun::current;
+            r.reads.push_back(path);
+            if (!r.strict || r.declared.count(path)) return 1;
+            for (auto &d : r.allowed_dirs)
+                if (path.size() >= d.size() && path.compare(0, d.size(), d) == 0) return 1;
+            r.refused.push_back(path);
+            return 0;
+        };
+    } else if (read_policy == JIT_READ_STRICT_ONLY) {
+        hooks.readfile = [](const uint8_t *, int64_t) { return ComptimeRun::current->strict ? 0 : 1; };
+    }
+    hooks.decls = [](int64_t *n) -> const char * {
+        auto &r = *ComptimeRun::current;
+        if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
+        r.usedecls = true;
+        const auto &txt = r.shared_tables ? r.shared_tables->text : r.decls;
+        *n = (int64_t)txt.size();
+        return txt.data();
+    };
+    hooks.table = [](int64_t which, int64_t *n) -> const char * {
+        auto &r = *ComptimeRun::current;
+        if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
+        r.usedecls = true;
+        if (which < 0 || which >= DT_COUNT) return nullptr;
+        const auto &tbl = r.shared_tables ? *r.shared_tables : r.tables;
+        *n = (int64_t)tbl.tab[which].size();
+        return tbl.tab[which].data();
+    };
+    hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
+        auto &r = *ComptimeRun::current;
+        r.failedat = true;
+        r.failmsg.assign((const char *)msg, (size_t)n);
+        r.failfile.assign((const char *)file, (size_t)fn);
+        r.failline = line;
+    };
+    hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
+        auto &f = ComptimeRun::current->failure;
+        f.assign((const char *)msg, (size_t)n);
+        if (file) Append(f, " (", file, ":", line, ")");
+    };
+    if (steps > 0) {
+        hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
+    } else if (run.limit > 0) {
+        hooks.expired = []() {
+            auto &r = *ComptimeRun::current;
+            r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
+            return (int)r.expired;
+        };
+    }
+
+    struct Guard {
+        filesystem::path prev;
+        bool chdir_ok = false;
+        ~Guard() {
+            std::error_code ec;
+            if (chdir_ok) filesystem::current_path(prev, ec);
+            goose_jit_hooks(nullptr);
+            ComptimeRun::current = nullptr;
+        }
+    } guard;
+    std::error_code ec;
+    if (!dir.empty()) {
+        guard.prev = filesystem::current_path(ec);
+        if (!ec && filesystem::is_directory(dir, ec)) {
+            filesystem::current_path(filesystem::path(dir), ec);
+            guard.chdir_ok = !ec;
+        }
+    }
+    ComptimeRun::current = &run;
+    goose_jit_hooks(&hooks);
+    fflush(stdout);
+    return RunJit(jit, vpath, {});
+}
+
 // The text the #run `rq` emits, called by the parser with the file's name for it in
 // `name`, which a dump may change. Throws a CompileError with what went wrong.
 inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &env) {
     auto t0 = chrono::steady_clock::now();
     auto dir = DirOf(rq.origin);
     auto vpath = cat(dir, PathStem(rq.file), "#run", rq.nth, ".goose");
-    auto absolute = [](const string &p) {
-        std::error_code ec;
-        return filesystem::absolute(filesystem::path(p), ec).lexically_normal().generic_string();
-    };
-    // `#import_file`s: the program sees each as a global the compiler read, so that its
-    // content is in the key below and the file is declared where the program reads it too.
-    string declared;
-    set<string> declaredpaths;
-    vector<string> alloweddirs;
-    vector<pair<string, string>> filehashes;
-    for (auto &dpath : rq.dirs) {
-        auto resolved = absolute(EmbeddedShaderPath(vpath, dpath));
-        if (!resolved.empty() && resolved.back() != '/') resolved += '/';
-        alloweddirs.push_back(std::move(resolved));
-    }
+    auto inp = ResolveComptimeInputs(rq, vpath, true);
     auto in_allowed_dir = [&](const string &p) -> bool {
-        for (auto &d : alloweddirs)
+        for (auto &d : inp.alloweddirs)
             if (p.size() >= d.size() && p.compare(0, d.size(), d) == 0) return true;
         return false;
     };
-    for (auto &[fname, fpath] : rq.files) {
-        auto resolved = EmbeddedShaderPath(vpath, fpath);
-        string bytes;
-        if (!LoadFile(resolved, bytes))
-            throw CompileError { cat("#import_file: cannot open ", resolved) };
-        filehashes.emplace_back(resolved, ComptimeHashHex(bytes));
-        declaredpaths.insert(absolute(resolved));
-        string lit;
-        for (auto c : fpath) { if (c == '"' || c == '\\') lit += '\\'; lit += c; }
-        Append(declared, "let ", fname, " = embed_file(\"", lit, "\");\n");
-    }
     // A value's program hands its bytes over (B_CT_BAKE) where the text's emits its text.
-    auto vtext = cat(rq.imports, "\n", declared, "fn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
+    auto vtext = cat(rq.imports, "\n", inp.declared, "fn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
                      rq.value ? ")" : "", ";\n}\n");
     Ast sub;
     sub.cttick = true;
@@ -366,9 +471,8 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                                                        AbsolutePath(dir.empty() ? "." : dir)));
     if (env.steps > 0) h = ComptimeHash(h, cat("steps:", env.steps));
     for (auto &[file, text] : sub.sources) h = ComptimeHash(h, *text);
-    for (auto &[file, hash] : filehashes) h = ComptimeHash(h, cat(file, hash));
-    char key[17];
-    snprintf(key, sizeof key, "%016llx", (unsigned long long)h);
+    for (auto &[file, hash] : inp.filehashes) h = ComptimeHash(h, cat(file, hash));
+    auto key = Hex64(h);
     auto entry = cat(GooseHome(), "/comptime/", key, ".txt");
 
     string text;
@@ -388,9 +492,11 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             pos = eol + 1;
             if (line == "---") break;
             // `@decls <hash>`: the program read the declarations table.
-            if (line.compare(0, 7, "@decls ") == 0)
-                ok = line.substr(7) == ComptimeHashHex(ComptimeDecls(*env.outer));
-            else if (line == "@pure")
+            if (line.compare(0, 7, "@decls ") == 0) {
+                ComptimeDecl dt;
+                ComptimeDeclTables(*env.outer, dt);
+                ok = line.substr(7) == ComptimeHashHex(dt.text);
+            } else if (line == "@pure")
                 cachedpure = true;
             else if (line.compare(0, 7, "@value ") == 0)
                 rq.type = line.substr(7);   // A value's type, as the program that made it spells it.
@@ -441,97 +547,13 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             rq.type.clear();
             sub.baketype->Dump(rq.type);
         }
-        RunOptimizer(sub, 0);
-        string_view runtime_ext_text;
-        for (auto &rf : RuntimeFiles())
-            if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
-        auto stackcfg = StackConfigOf({});
-        CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
-        if (!NativePackagesUsed(sub, cg.usedexterns).empty())
-            fail("a #run program cannot use a package with a native part yet");
-        if (cg.usesthreads && !cg.fromids.empty())
-            fail("a #run program cannot combine threads with long-distance `return ... from` on TinyCC");
-        auto program = AssembleC(cg, vpath, {}, true, true);
-        auto jit = CompileJit(program, JitLibPath(DirOf(env.exe)), {}, false);
         ComptimeRun run;
         run.outer = env.outer;
         run.limit = env.limit;
-        run.declared = declaredpaths;
-        run.allowed_dirs = alloweddirs;
+        run.declared = inp.declaredpaths;
+        run.allowed_dirs = inp.alloweddirs;
         run.strict = env.strict;
-        run.start = clock();
-        ComptimeRun::current = &run;
-        GooseJitHooks hooks = {};
-        hooks.emit = [](const uint8_t *s, int64_t n) { ComptimeRun::current->out.append((const char *)s, (size_t)n); };
-        hooks.readfile = [](const uint8_t *s, int64_t n) {
-            std::error_code ec;
-            auto path = filesystem::absolute(filesystem::path(string((const char *)s, (size_t)n)), ec)
-                            .lexically_normal().generic_string();
-            auto &r = *ComptimeRun::current;
-            r.reads.push_back(path);
-            if (!r.strict || r.declared.count(path)) return 1;
-            for (auto &d : r.allowed_dirs)
-                if (path.size() >= d.size() && path.compare(0, d.size(), d) == 0) return 1;
-            r.refused.push_back(path);
-            return 0;
-        };
-        hooks.decls = [](int64_t *n) -> const char * {
-            auto &r = *ComptimeRun::current;
-            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
-            r.usedecls = true;
-            *n = (int64_t)r.decls.size();
-            return r.decls.data();
-        };
-        hooks.table = [](int64_t which, int64_t *n) -> const char * {
-            auto &r = *ComptimeRun::current;
-            if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
-            r.usedecls = true;
-            if (which < 0 || which >= DT_COUNT) return nullptr;
-            *n = (int64_t)r.tables.tab[which].size();
-            return r.tables.tab[which].data();
-        };
-        if (env.steps > 0) {
-            hooks.expired = []() {
-                ComptimeRun::current->expired = true;
-                return 1;
-            };
-        } else if (env.limit > 0) {
-            hooks.expired = []() {
-                auto &r = *ComptimeRun::current;
-                r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
-                return (int)r.expired;
-            };
-        }
-        hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
-            auto &r = *ComptimeRun::current;
-            r.failedat = true;
-            r.failmsg.assign((const char *)msg, (size_t)n);
-            r.failfile.assign((const char *)file, (size_t)fn);
-            r.failline = line;
-        };
-        hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
-            auto &f = ComptimeRun::current->failure;
-            f.assign((const char *)msg, (size_t)n);
-            if (file) Append(f, " (", file, ":", line, ")");
-        };
-        // The program's relative paths are the including file's.
-        std::error_code ec;
-        auto before = filesystem::current_path(ec);
-        if (!dir.empty()) filesystem::current_path(filesystem::path(dir), ec);
-        goose_jit_hooks(&hooks);
-        fflush(stdout);
-        auto code = 0;
-        try {
-            code = RunJit(jit, vpath, {});
-        } catch (...) {
-            goose_jit_hooks(nullptr);
-            ComptimeRun::current = nullptr;
-            filesystem::current_path(before, ec);
-            throw;
-        }
-        goose_jit_hooks(nullptr);
-        ComptimeRun::current = nullptr;
-        filesystem::current_path(before, ec);
+        auto code = RunComptimeJit(sub, run, vpath, env.exe, dir, env.steps, JIT_READ_TRACK, fail);
         if (!run.refused.empty())
             fail(cat("the #run reads ", run.refused[0], ", which no #import_file declares (--comptime-strict)"));
         if (run.failedat) {
@@ -572,30 +594,18 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     // a warning, since a result that depends on files nothing declares is not covered by
     // the declarations.
     for (auto &path : reads) {
-        if (declaredpaths.count(path) || in_allowed_dir(path)) continue;
+        if (inp.declaredpaths.count(path) || in_allowed_dir(path)) continue;
         auto what = cat("the #run reads ", path, ", which no #import_file declares");
         if (env.strict) throw CompileError { cat(what, " (--comptime-strict)") };
         if (!env.cacheonly) env.outer->Warn(LocOf(rq.line), cat(what, "; --comptime-strict makes it an error"));
     }
-    if (rq.value) {
-        if (env.stats) {
-            (cached ? env.stats->hits : env.stats->runs)++;
-            env.stats->pure += pureprog;
-            env.stats->ms += chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
-        }
-        return text;
-    }
-    // The text as compiled is a file beside the including file (or in --dump-comptime's
-    // directory), under the name diagnostics, run-time aborts and a debugger's #line give:
-    // a header that says where it came from, then what the program emitted. It is written
-    // at every compile, hit or not, unless it already says the same, so the folder is what
-    // was compiled. A file that cannot be written leaves the text a virtual file.
-    {
+    if (!rq.value) {
+        // The text as compiled is a file beside the including file (or in --dump-comptime's
+        // directory), under the name diagnostics, run-time aborts and a debugger's #line give.
         auto here = DirOf(rq.file);
-        // Text that holds a #run of its own is already in such a folder.
         auto nested = here.size() > 19 && here.compare(here.size() - 19, 19, "comptime-generated/") == 0;
-        auto dir = !env.dumpdir.empty() ? env.dumpdir : nested ? here.substr(0, here.size() - 1) : cat(here, "comptime-generated");
-        auto path = cat(dir, "/", PathStem(rq.file), ".run", rq.nth, ".goose");
+        auto ddir = !env.dumpdir.empty() ? env.dumpdir : nested ? here.substr(0, here.size() - 1) : cat(here, "comptime-generated");
+        auto path = cat(ddir, "/", PathStem(rq.file), ".run", rq.nth, ".goose");
         auto call = rq.call;
         for (auto &c : call) if (c == '\n' || c == '\r') c = ' ';
         auto content = cat("// Written by the compiler: the text of the #insert #run at ", rq.file, ":",
@@ -735,28 +745,19 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
                     auto rk = retkind(c->rettypes);
                     sites.push_back({ c->line, string(sf->qname), cat(sf->qname, "(", args, ")"), rk });
                 }
-            } else if (sf->name == "from_quote" && !c->args.empty() && Is<StrLit>(c->args[0])) {
-                for (auto csf : ast.functions) {
-                    if (csf->ns == sf->ns && csf->name == "check_quote" &&
-                        HasNote(csf->notes, "const_check") && csf->ispure && csf->params.size() == 1) {
-                        string arg;
-                        if (SerializeConstArg(c->args[0], arg)) {
-                            auto rk = retkind(csf->rets);
-                            sites.push_back({ c->line, string(csf->qname), cat(csf->qname, "(", arg, ")"), rk });
+            } else if (!c->args.empty()) {
+                string_view check_name;
+                if (sf->name == "from_quote" && Is<StrLit>(c->args[0])) check_name = "check_quote";
+                else if (sf->name == "from_interpolation" && isstrlitarr(c->args[0])) check_name = "check_segments";
+                if (!check_name.empty()) {
+                    for (auto csf : ast.functions) {
+                        if (csf->ns == sf->ns && csf->name == check_name &&
+                            HasNote(csf->notes, "const_check") && csf->ispure && csf->params.size() == 1) {
+                            string arg;
+                            if (SerializeConstArg(c->args[0], arg))
+                                sites.push_back({ c->line, string(csf->qname), cat(csf->qname, "(", arg, ")"), retkind(csf->rets) });
+                            break;
                         }
-                        break;
-                    }
-                }
-            } else if (sf->name == "from_interpolation" && !c->args.empty() && isstrlitarr(c->args[0])) {
-                for (auto csf : ast.functions) {
-                    if (csf->ns == sf->ns && csf->name == "check_segments" &&
-                        HasNote(csf->notes, "const_check") && csf->ispure && csf->params.size() == 1) {
-                        string segs;
-                        if (SerializeConstArg(c->args[0], segs)) {
-                            auto rk = retkind(csf->rets);
-                            sites.push_back({ c->line, string(csf->qname), cat(csf->qname, "(", segs, ")"), rk });
-                        }
-                        break;
                     }
                 }
             }
@@ -790,10 +791,7 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
     }
     vtext += "}\n";
 
-    auto h = ComptimeHash(14695981039346656037ull, cat("constcheck1\n", CompilerVersion(),
-                                                       RuntimeVersion(), steps, "\n", vtext));
-    char key[17];
-    snprintf(key, sizeof key, "%016llx", (unsigned long long)h);
+    auto key = ComptimeHashHex(cat("constcheck1\n", CompilerVersion(), RuntimeVersion(), steps, "\n", vtext));
     auto entry = cat(GooseHome(), "/constcheck/", key, ".ok");
     auto diag_entry = cat(GooseHome(), "/constcheck/", key, ".diag");
     if (FileExists(entry)) return;
@@ -837,52 +835,10 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
         report(sites[0].line, "@const_check program failed to compile");
         return;
     }
-    RunOptimizer(sub, 0);
-    string_view runtime_ext_text;
-    for (auto &rf : RuntimeFiles())
-        if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
-    auto stackcfg = StackConfigOf({});
-    CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
-    auto program = AssembleC(cg, vpath, {}, true, true);
-    auto jit = CompileJit(program, JitLibPath(DirOf(exe)), {}, false);
     ComptimeRun run;
     run.outer = &ast;
     run.limit = limit;
-    run.start = clock();
-    ComptimeRun::current = &run;
-    GooseJitHooks hooks = {};
-    hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
-        auto &r = *ComptimeRun::current;
-        r.failedat = true;
-        r.failmsg.assign((const char *)msg, (size_t)n);
-        r.failfile.assign((const char *)file, (size_t)fn);
-        r.failline = line;
-    };
-    hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
-        auto &f = ComptimeRun::current->failure;
-        f.assign((const char *)msg, (size_t)n);
-        if (file) Append(f, " (", file, ":", line, ")");
-    };
-    if (steps > 0) {
-        hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
-    } else if (limit > 0) {
-        hooks.expired = []() {
-            auto &r = *ComptimeRun::current;
-            r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
-            return (int)r.expired;
-        };
-    }
-    goose_jit_hooks(&hooks);
-    int code = 0;
-    try {
-        code = RunJit(jit, vpath, {});
-    } catch (...) {
-        goose_jit_hooks(nullptr);
-        ComptimeRun::current = nullptr;
-        throw;
-    }
-    goose_jit_hooks(nullptr);
-    ComptimeRun::current = nullptr;
+    int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE);
     if (run.failedat) {
         Diagnostic d;
         d.message = run.failmsg;
@@ -936,10 +892,7 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
     }
     vtext += "}\n";
 
-    auto h = ComptimeHash(14695981039346656037ull, cat("expects1\n", CompilerVersion(),
-                                                       RuntimeVersion(), steps, "\n", vtext));
-    char key[17];
-    snprintf(key, sizeof key, "%016llx", (unsigned long long)h);
+    auto key = ComptimeHashHex(cat("expects1\n", CompilerVersion(), RuntimeVersion(), steps, "\n", vtext));
     auto entry = cat(GooseHome(), "/expects/", key, ".ok");
     if (FileExists(entry)) return (int)expects.size();
 
@@ -958,45 +911,10 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
         ast.Report(d);
         return 0;
     }
-    RunOptimizer(sub, 0);
-    string_view runtime_ext_text;
-    for (auto &rf : RuntimeFiles())
-        if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
-    auto stackcfg = StackConfigOf({});
-    CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
-    auto program = AssembleC(cg, vpath, {}, true, true);
-    auto jit = CompileJit(program, JitLibPath(DirOf(exe)), {}, false);
     ComptimeRun run;
     run.outer = &ast;
     run.limit = limit;
-    run.start = clock();
-    ComptimeRun::current = &run;
-    GooseJitHooks hooks = {};
-    hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
-        auto &r = *ComptimeRun::current;
-        r.failedat = true;
-        r.failmsg.assign((const char *)msg, (size_t)n);
-        r.failfile.assign((const char *)file, (size_t)fn);
-        r.failline = line;
-    };
-    hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
-        auto &f = ComptimeRun::current->failure;
-        f.assign((const char *)msg, (size_t)n);
-        if (file) Append(f, " (", file, ":", line, ")");
-    };
-    if (steps > 0) hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
-    else if (limit > 0) hooks.expired = []() {
-        auto &r = *ComptimeRun::current;
-        r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
-        return (int)r.expired;
-    };
-    goose_jit_hooks(&hooks);
-    int code = 0;
-    try { code = RunJit(jit, vpath, {}); } catch (...) {
-        goose_jit_hooks(nullptr); ComptimeRun::current = nullptr; throw;
-    }
-    goose_jit_hooks(nullptr);
-    ComptimeRun::current = nullptr;
+    int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE);
     if (run.failedat) {
         Diagnostic d;
         d.message = run.failmsg;
@@ -1015,8 +933,6 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
     }
     return (int)expects.size();
 }
-
-bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code);
 
 inline string UnescapeDirectiveField(string_view s) {
     string out;
@@ -1049,10 +965,6 @@ inline string UnescapeDirectiveField(string_view s) {
 // Returns true if any contract or instrumentation AST edit was applied (max 1 bounded re-check).
 inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env) {
     bool need_recheck = false;
-    auto absolute = [](const string &p) {
-        std::error_code ec;
-        return filesystem::absolute(filesystem::path(p), ec).lexically_normal().generic_string();
-    };
     auto find_file_idx = [&](const string &f) -> int {
         for (size_t i = 0; i < ast.sources.size(); i++)
             if (ast.sources[i].first == f) return (int)i;
@@ -1065,25 +977,10 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
     for (auto &rq : ast.check_requests) {
         auto dir = DirOf(rq.origin);
         auto vpath = cat(dir, PathStem(rq.file), "#check", rq.nth, ".goose");
-        string declared;
-        set<string> declaredpaths;
-        vector<string> alloweddirs;
+        auto inp = ResolveComptimeInputs(rq, vpath, false);
         uint64_t files_hash = tables_hash;
-        for (auto &dpath : rq.dirs) {
-            auto resolved = absolute(EmbeddedShaderPath(vpath, dpath));
-            if (!resolved.empty() && resolved.back() != '/') resolved += '/';
-            alloweddirs.push_back(std::move(resolved));
-        }
-        for (auto &[fname, fpath] : rq.files) {
-            auto resolved = EmbeddedShaderPath(vpath, fpath);
-            declaredpaths.insert(absolute(resolved));
-            string fcontent;
-            if (LoadFile(resolved, fcontent)) files_hash = ComptimeHash(files_hash, fcontent);
-            string lit;
-            for (auto c : fpath) { if (c == '"' || c == '\\') lit += '\\'; lit += c; }
-            Append(declared, "let ", fname, " = embed_file(\"", lit, "\");\n");
-        }
-        auto vtext = cat(rq.imports, "\n", declared, "fn main() {\n    ", rq.call, ";\n}\n");
+        for (auto &[_, fh] : inp.filehashes) files_hash = ComptimeHash(files_hash, fh);
+        auto vtext = cat(rq.imports, "\n", inp.declared, "fn main() {\n    ", rq.call, ";\n}\n");
         Ast sub;
         sub.cttick = true;
         sub.ctsteps = env.steps;
@@ -1097,133 +994,68 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             ch = ComptimeHash(ch, sp);
             ch = ComptimeHash(ch, *textp);
         }
-        char ckey[17];
-        snprintf(ckey, sizeof ckey, "%016llx", (unsigned long long)ch);
-        auto centry = cat(GooseHome(), "/checkcache/", ckey, ".out");
+        auto centry = cat(GooseHome(), "/checkcache/", Hex64(ch), ".out");
         string check_out;
         bool have_cached = LoadFile(centry, check_out);
         if (env.cacheonly && !have_cached) continue;
         if (!have_cached) {
-        if (sub.errors.empty()) ResolveTypeNames(sub);
-        if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
-        if (!sub.errors.empty()) {
+            if (sub.errors.empty()) ResolveTypeNames(sub);
+            if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+            if (!sub.errors.empty()) {
+                Diagnostic d;
+                d.where = LocOf(rq.line);
+                d.message = d.text = cat("error: #check #run program failed to compile: ", rq.call);
+                ast.Report(d);
+                continue;
+            }
+            ComptimeRun run;
+            run.outer = &ast;
+            run.purity = &purity;
+            run.shared_tables = &snap_tables;
+            run.usedecls = true;
+            run.limit = env.limit;
+            run.declared = inp.declaredpaths;
+            run.allowed_dirs = inp.alloweddirs;
+            run.strict = env.strict;
+            int code = RunComptimeJit(sub, run, vpath, env.exe, dir, env.steps, JIT_READ_TRACK);
+            if (!run.refused.empty()) {
+                Diagnostic d;
+                d.where = LocOf(rq.line);
+                d.message = d.text = cat("error: #check #run reads ", run.refused[0],
+                                         ", which no #import_file declares (--comptime-strict)");
+                ast.Report(d);
+                continue;
+            }
+            if (run.failedat) {
+                Diagnostic d;
+                d.message = run.failmsg;
+                d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
+                ast.Report(d);
+                continue;
+            }
+            if (run.expired || code != 0) {
+                Diagnostic d;
+                d.where = LocOf(rq.line);
+                d.message = d.text = run.expired
+                    ? string("error: #check #run exceeded comptime limit")
+                    : run.failure.empty()
+                        ? cat("error: #check #run aborted with exit code ", code)
+                        : cat("error: #check #run failed: ", run.failure);
+                ast.Report(d);
+                continue;
+            }
+            check_out = std::move(run.out);
+            if (run.reads.empty()) WriteFileAtomic(centry, check_out);
+        }
+        auto find_target_fn = [&](const string &cmd, const string &fname) -> SFunction * {
+            for (auto sf : ast.functions)
+                if (sf->qname == fname) return sf;
             Diagnostic d;
             d.where = LocOf(rq.line);
-            d.message = d.text = cat("error: #check #run program failed to compile: ", rq.call);
+            d.message = d.text = cat("error: #check #run: unknown function for ", cmd, ": ", fname);
             ast.Report(d);
-            continue;
-        }
-        RunOptimizer(sub, 0);
-        string_view runtime_ext_text;
-        for (auto &rf : RuntimeFiles())
-            if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
-        auto stackcfg = StackConfigOf({});
-        CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
-        auto program = AssembleC(cg, vpath, {}, true, true);
-        auto jit = CompileJit(program, JitLibPath(DirOf(env.exe)), {}, false);
-        ComptimeRun run;
-        run.outer = &ast;
-        run.purity = &purity;
-        run.shared_tables = &snap_tables;
-        run.usedecls = true;
-        run.limit = env.limit;
-        run.declared = declaredpaths;
-        run.allowed_dirs = alloweddirs;
-        run.strict = env.strict;
-        run.start = clock();
-        ComptimeRun::current = &run;
-        GooseJitHooks hooks = {};
-        hooks.emit = [](const uint8_t *s, int64_t n) { ComptimeRun::current->out.append((const char *)s, (size_t)n); };
-        hooks.readfile = [](const uint8_t *s, int64_t n) {
-            std::error_code ec;
-            auto path = filesystem::absolute(filesystem::path(string((const char *)s, (size_t)n)), ec)
-                            .lexically_normal().generic_string();
-            auto &r = *ComptimeRun::current;
-            r.reads.push_back(path);
-            if (!r.strict || r.declared.count(path)) return 1;
-            for (auto &d : r.allowed_dirs)
-                if (path.size() >= d.size() && path.compare(0, d.size(), d) == 0) return 1;
-            r.refused.push_back(path);
-            return 0;
+            return nullptr;
         };
-        hooks.decls = [](int64_t *n) -> const char * {
-            auto &r = *ComptimeRun::current;
-            const auto &tbl = r.shared_tables ? *r.shared_tables : r.tables;
-            if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
-            r.usedecls = true;
-            const auto &txt = r.shared_tables ? tbl.text : r.decls;
-            *n = (int64_t)txt.size();
-            return txt.data();
-        };
-        hooks.table = [](int64_t which, int64_t *n) -> const char * {
-            auto &r = *ComptimeRun::current;
-            if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
-            r.usedecls = true;
-            if (which < 0 || which >= DT_COUNT) return nullptr;
-            const auto &tbl = r.shared_tables ? *r.shared_tables : r.tables;
-            *n = (int64_t)tbl.tab[which].size();
-            return tbl.tab[which].data();
-        };
-        hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
-            auto &r = *ComptimeRun::current;
-            r.failedat = true;
-            r.failmsg.assign((const char *)msg, (size_t)n);
-            r.failfile.assign((const char *)file, (size_t)fn);
-            r.failline = line;
-        };
-        hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
-            auto &f = ComptimeRun::current->failure;
-            f.assign((const char *)msg, (size_t)n);
-            if (file) Append(f, " (", file, ":", line, ")");
-        };
-        if (env.steps > 0) hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
-        else if (env.limit > 0) hooks.expired = []() {
-            auto &r = *ComptimeRun::current;
-            r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
-            return (int)r.expired;
-        };
-        goose_jit_hooks(&hooks);
-        std::error_code cwd_ec;
-        auto prev_cwd = filesystem::current_path(cwd_ec);
-        bool chdir_ok = !cwd_ec && !dir.empty() && filesystem::is_directory(dir, cwd_ec);
-        if (chdir_ok) filesystem::current_path(dir, cwd_ec);
-        int code = 0;
-        try { code = RunJit(jit, vpath, {}); } catch (...) {
-            if (chdir_ok) filesystem::current_path(prev_cwd, cwd_ec);
-            goose_jit_hooks(nullptr); ComptimeRun::current = nullptr; throw;
-        }
-        if (chdir_ok) filesystem::current_path(prev_cwd, cwd_ec);
-        goose_jit_hooks(nullptr);
-        ComptimeRun::current = nullptr;
-        if (!run.refused.empty()) {
-            Diagnostic d;
-            d.where = LocOf(rq.line);
-            d.message = d.text = cat("error: #check #run reads ", run.refused[0],
-                                     ", which no #import_file declares (--comptime-strict)");
-            ast.Report(d);
-            continue;
-        }
-        if (run.failedat) {
-            Diagnostic d;
-            d.message = run.failmsg;
-            d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
-            ast.Report(d);
-            continue;
-        }
-        if (run.expired || code != 0) {
-            Diagnostic d;
-            d.where = LocOf(rq.line);
-            d.message = d.text = run.expired
-                ? string("error: #check #run exceeded comptime limit")
-                : run.failure.empty()
-                    ? cat("error: #check #run aborted with exit code ", code)
-                    : cat("error: #check #run failed: ", run.failure);
-            ast.Report(d);
-            continue;
-        }
-        check_out = std::move(run.out);
-        if (run.reads.empty()) WriteFileAtomic(centry, check_out);
-        }
         // Process emitted check directives line by line.
         for (size_t pos = 0; pos < check_out.size(); ) {
             auto nl = check_out.find('\n', pos);
@@ -1265,16 +1097,8 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
                 if (t2 == string::npos) continue;
                 auto fname = line.substr(t1 + 1, t2 - t1 - 1);
                 auto expr = line.substr(t2 + 1);
-                SFunction *target = nullptr;
-                for (auto sf : ast.functions)
-                    if (sf->qname == fname) { target = sf; break; }
-                if (!target) {
-                    Diagnostic d;
-                    d.where = LocOf(rq.line);
-                    d.message = d.text = cat("error: #check #run: unknown function for ", cmd, ": ", fname);
-                    ast.Report(d);
-                    continue;
-                }
+                auto target = find_target_fn(cmd, fname);
+                if (!target) continue;
                 if (InjectContractClause(ast, target, cmd == "ENSURES", expr)) {
                     need_recheck = true;
                 } else {
@@ -1287,16 +1111,8 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
                 auto t2 = line.find('\t', t1 + 1);
                 if (t2 == string::npos) continue;
                 auto fname = line.substr(t1 + 1, t2 - t1 - 1);
-                SFunction *target = nullptr;
-                for (auto sf : ast.functions)
-                    if (sf->qname == fname) { target = sf; break; }
-                if (!target) {
-                    Diagnostic d;
-                    d.where = LocOf(rq.line);
-                    d.message = d.text = cat("error: #check #run: unknown function for ", cmd, ": ", fname);
-                    ast.Report(d);
-                    continue;
-                }
+                auto target = find_target_fn(cmd, fname);
+                if (!target) continue;
                 string before_code, after_code;
                 if (cmd == "INSERT_BEFORE") {
                     before_code = UnescapeDirectiveField(string_view(line).substr(t2 + 1));
@@ -1346,68 +1162,12 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
         fprintf(stderr, "error: codemod failed to compile: %s\n", codemod_path.c_str());
         return 1;
     }
-    RunOptimizer(sub, 0);
-    string_view runtime_ext_text;
-    for (auto &rf : RuntimeFiles())
-        if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
-    auto stackcfg = StackConfigOf({});
-    CodeGen cg(sub, runtime_ext_text, {}, false, false, false, stackcfg.maxstacks, false);
-    auto program = AssembleC(cg, codemod_path, {}, true, true);
-    auto jit = CompileJit(program, JitLibPath(DirOf(env.exe)), {}, false);
-
     ComptimeRun run;
     run.outer = &ast;
     run.purity = &purity;
     run.limit = env.limit;
     run.strict = env.strict;
-    run.start = clock();
-    ComptimeRun::current = &run;
-    GooseJitHooks hooks = {};
-    hooks.emit = [](const uint8_t *s, int64_t n) { ComptimeRun::current->out.append((const char *)s, (size_t)n); };
-    hooks.readfile = [](const uint8_t *s, int64_t n) {
-        (void)s; (void)n;
-        return ComptimeRun::current->strict ? 0 : 1;
-    };
-    hooks.decls = [](int64_t *n) -> const char * {
-        auto &r = *ComptimeRun::current;
-        if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
-        r.usedecls = true;
-        *n = (int64_t)r.decls.size();
-        return r.decls.data();
-    };
-    hooks.table = [](int64_t which, int64_t *n) -> const char * {
-        auto &r = *ComptimeRun::current;
-        if (!r.usedecls) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
-        r.usedecls = true;
-        if (which < 0 || which >= DT_COUNT) return nullptr;
-        *n = (int64_t)r.tables.tab[which].size();
-        return r.tables.tab[which].data();
-    };
-    hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
-        auto &r = *ComptimeRun::current;
-        r.failedat = true;
-        r.failmsg.assign((const char *)msg, (size_t)n);
-        r.failfile.assign((const char *)file, (size_t)fn);
-        r.failline = line;
-    };
-    hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
-        auto &f = ComptimeRun::current->failure;
-        f.assign((const char *)msg, (size_t)n);
-        if (file) Append(f, " (", file, ":", line, ")");
-    };
-    if (env.steps > 0) hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
-    else if (env.limit > 0) hooks.expired = []() {
-        auto &r = *ComptimeRun::current;
-        r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
-        return (int)r.expired;
-    };
-    goose_jit_hooks(&hooks);
-    int code = 0;
-    try { code = RunJit(jit, codemod_path, {}); } catch (...) {
-        goose_jit_hooks(nullptr); ComptimeRun::current = nullptr; throw;
-    }
-    goose_jit_hooks(nullptr);
-    ComptimeRun::current = nullptr;
+    int code = RunComptimeJit(sub, run, codemod_path, env.exe, "", env.steps, JIT_READ_STRICT_ONLY);
     if (run.failedat) {
         fprintf(stderr, "%s:%lld: error: %s\n", run.failfile.c_str(), (long long)run.failline, run.failmsg.c_str());
         return 1;
