@@ -147,6 +147,51 @@ Rules, chosen so that nothing existing changes meaning:
 Locals instead of globals are also the faster choice: they live on the stack frame of the entry,
 and BCE and the inliner treat them as any function's locals.
 
+### Errors with a value: `? Variant` and `? { e => ... }` (Roc's error mapping)
+
+Roc's `x ? Tag` and `x ? |e| ...` remap an error while propagating it. Goose cannot do that today:
+`?` and `??` (spec 6.7) work only on a call returning `-> T, bool`, so a failure carries no value
+to map. Proposed (Phase 23), on Goose's own convention that the error is a function's last result,
+with nominal enums instead of Roc's open, inferred tag unions (rejected in research_roc_0_1.md 1.9):
+
+- **A third failure shape: `-> T, E`** where `E` is an enum with a variant named `Ok`. The call
+  failed when its last result is not `E.Ok`: one tag compare, as Roc's single check. No `Result`
+  type is added, the value result stays a plain result (so a `u8[>..]` is still built in place by
+  NRVO), and `-> T, bool` keeps working unchanged.
+- **`e?`** on that shape returns the same error unchanged (the enclosing function returns
+  `default<R>()` for its other results and that `E` value), so the enclosing function must have the
+  same `E` last.
+- **`e ? Variant`** maps: the enclosing function returns `Outer.Variant`. When the variant has one
+  field of the inner error's type, the inner error goes into it (Roc's `? Tag` wrapping), else it is
+  dropped (and from a `-> T, bool` call there is nothing to keep).
+- **`e ? { err => expr }`** maps with a block, Goose's trailing-block syntax for Roc's `|e| ...`:
+  `expr` is the outer error. It may also `return`, as any block in a function body.
+- **`??` is unchanged**: a value, never an exit (`?? return x` is the separate proposal above).
+- As today, it is parser sugar: `{ let v, err = e; if err != E.Ok { return default<R>()..., map(err); } v }`,
+  with no run-time cost beyond the compare. As for trailing blocks, an `if` condition needs
+  parentheses around a `? { ... }`.
+
+```goose
+enum LoadErr { Ok, Missing, BadPort { cause: ParseErr }, BadLine { line: i64 } }
+
+fn load(path: const u8[:]) -> Config, LoadErr {
+    let text = read_file(path) ? LoadErr.Missing;                 // -> T, bool: nothing to keep
+    let port = parse_port(field(text, "port")) ? LoadErr.BadPort;  // -> T, ParseErr: wrapped as cause
+    let host = field_at(text, 2) ? { e => LoadErr.BadLine { line: 2 } };
+    return Config { port: port, host: host }, LoadErr.Ok;
+}
+```
+
+**At top level**, the outer "error type" is the exit code, which makes the rule uniform:
+- `load(p)?` prints `error: <file>:<line>: <the error, by format>` on stderr and ends with 1;
+- `load(p) ? { e => eprint("cannot load ${p}: ${e}"); 66 }` ends with 66 (the block's value is the
+  code);
+- `load(p) ? 66` is the short form;
+- `?? value` goes on, as everywhere.
+
+A platform may print differently through its `entry` hook (the `web` platform answers 500 with the
+error in dev builds, the `test` platform fails the test and shows it).
+
 ## 4. Interpolation in ordinary string literals
 
 `"text ${expr} text"`, in any single-line string literal, holds an expression. `$${` writes `${`.

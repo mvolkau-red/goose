@@ -157,6 +157,12 @@ flowchart LR
      `const` stays global, `return n` sets the exit code, `?` exits 1; ~150 LOC);
    - **`?? return x` / `?? break` / `?? continue`**: a diverging right side of `??` (Kotlin's
      `?: return`); `?? exit(66)` works today, `?? return 66` is a parse error (~20 LOC);
+   - **Roc-style error mapping** ([platforms.md](platforms.md) section 3, "Errors with a value"):
+     a `-> T, E` failure shape (`E` an enum with an `Ok` variant), `e ? Variant` (wraps the inner
+     error into a one-field variant), `e ? { err => expr }`; at top level the outer error is the exit
+     code (`? 66`, `? { e => ...; 66 }`, plain `?` prints the error and exits 1). Proposed in
+     research_meta_roc_roadmap.md M1(a), never built; nominal enums, not Roc's open tag unions
+     (~120 LOC parser + typecheck);
    - tree-sitter + TextMate for all three.
 3. **`#platform name(params);`** (~180 LOC): `prelude`/`entry`/`check`/`entry_test`/`entry_sim` hooks
    desugared to `#insert #run` at the directive, `#insert #run` at the end of the root file and
@@ -252,5 +258,8 @@ flowchart LR
 3. **Top-level `return n` sets the exit code**; `return;` and the end are 0, a failed `?` is 1;
    `?? 66` stays a value (the script goes on); ending with a code is `?? return 66` (proposed) or
    `?? exit(66)` (works today) (platforms.md section 3).
-4. **Platforms live in a `platform/` subdirectory**: the program's own `platform/`, then a declared
+4. **Error mapping as in Roc** (`? Variant`, `? { e => ... }`) on a `-> T, E` shape with `E.Ok`,
+   no `Result` type, no open tag unions; at top level the mapped error is the exit code
+   (platforms.md section 3).
+5. **Platforms live in a `platform/` subdirectory**: the program's own `platform/`, then a declared
    package, then `stdlib/platform/` (platforms.md section 2).
