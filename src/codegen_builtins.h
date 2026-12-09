@@ -87,7 +87,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                 return {};
             }
             auto x = GenTruth(an[0]);
-            L("if (!(", x, ")) gs_abort(GS_E_ASSERT, ", LocArgs(ln), ");");
+            L("if (GS_UNLIKELY(!(", x, "))) gs_abort(GS_E_ASSERT, ", LocArgs(ln), ");");
             return {};
         }
         case B_ABORT: {

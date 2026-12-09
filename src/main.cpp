@@ -778,6 +778,9 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --contracts-test      Verify // contract:proved|kept annotations (at -O1).
   --contracts-mutate    Flip each operator of a contract's function; report mutants
                         no check kills.
+  --verdict             Emit a machine-auditable verification verdict (contracts,
+                        algebraic laws, BCE bounds, extern/trusted/as! escapes)
+                        and exit 0 on PASS or 1 on FAIL.
   --z3-bounds           Try Z3 on every bounds check BCE kept, not only in
                         functions with contracts (slower to compile).
   --specs               Print the specializations of each function.
@@ -1639,7 +1642,7 @@ int Main(int argc, char **argv) {
     auto roundtrip = false, multitest = false;
     auto nobce = false, bcetest = false, bcelines = false, norfcheck = false;
     auto noz3 = false, contractsreport = false, contractstest = false, contractsmutate = false, z3bounds = false;
-    auto contracts_require_proved = false, contracts_off = false;
+    auto contracts_require_proved = false, contracts_off = false, verdict = false;
     auto noelide = false;
     auto stacks = false;
     auto stats = false;
@@ -1697,6 +1700,7 @@ int Main(int argc, char **argv) {
         else if (arg == "--filter" && i + 1 < argc) propopts.filters.push_back(argv[++i]);
         else if (arg == "--specs") specs = true;
         else if (arg == "--audit") audit = true;
+        else if (arg == "--verdict") { verdict = true; nocgen = true; }
         else if (arg == "--audit-policy" && i + 1 < argc) auditpolicy = argv[++i];
         else if (arg == "--expects") runexpects = true;
         else if (arg == "--steps" && i + 1 < argc) simsteps = strtoll(argv[++i], nullptr, 10);
@@ -2105,7 +2109,7 @@ int Main(int argc, char **argv) {
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
         if (!noz3 || contracts_off) {
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
-                               contracts_require_proved, contracts_off, msgs };
+                               contracts_require_proved, contracts_off, verdict, msgs };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
         }
         // Per-line outcomes, for comparing two builds of the pass.

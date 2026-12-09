@@ -1045,7 +1045,7 @@ GOOSE_IMPL void CodeGen::EmitGlobalInit() {
 GOOSE_IMPL string CodeGen::IndexTypeCheck(const string &x, TypeExpr *t, Line ln) {
     auto n = GlobalLenLv(t->ix->arr);
     if (!t->ix->upto) return cat("GS_IDX(", x, ", ", n, ", ", LocArgs(ln), ")");
-    return cat("((uint64_t)(", x, ") <= (uint64_t)(", n, ") ? (", x, ") : (gs_idxfail((int64_t)(",
+    return cat("(GS_LIKELY((uint64_t)(", x, ") <= (uint64_t)(", n, ")) ? (", x, ") : (gs_idxfail((int64_t)(",
                x, "), (", n, "), ", LocArgs(ln), "), (int64_t)0))");
 }
 

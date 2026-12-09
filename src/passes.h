@@ -69,6 +69,7 @@ struct Z3RunConfig {
     bool stats = false;
     bool require_proved = false;
     bool elide_all = false;
+    bool verdict = false;
     FILE *msgs = nullptr;
 };
 

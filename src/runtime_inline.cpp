@@ -162,9 +162,18 @@ R"GSRT(/* Configuration; all overridable from the compile command line. */
 R"GSRT(#ifdef _MSC_VER
 #define GS_NORETURN __declspec(noreturn)
 #define GS_NOINLINE __declspec(noinline)
+#define GS_LIKELY(x) (x)
+#define GS_UNLIKELY(x) (x)
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#define GS_NORETURN __attribute__((noreturn, cold, noinline))
+#define GS_NOINLINE __attribute__((noinline))
+#define GS_LIKELY(x) __builtin_expect(!!(x), 1)
+#define GS_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define GS_NORETURN __attribute__((noreturn))
 #define GS_NOINLINE __attribute__((noinline))
+#define GS_LIKELY(x) (x)
+#define GS_UNLIKELY(x) (x)
 #endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
@@ -285,8 +294,8 @@ R"GSRT(/* Bounds check as one unsigned compare; the index operand must be side-e
    one the C compiler knows does not return, also where gs_idxfail is in the
    runtime object. */
 #define GS_IDX(i, n, f, l) \
-    ((uint64_t)(i) < (uint64_t)(n) ? (i) \
-                                   : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
+    (GS_LIKELY((uint64_t)(i) < (uint64_t)(n)) ? (i) \
+                                              : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
 
 )GSRT"
 R"GSRT(/* Statically unreachable spots (e.g. an ADT tag no variant matches): checked
@@ -621,11 +630,11 @@ R"GSRT(/* Division and modulo, both builds: the zero check is not optional, `%` 
    narrow signed division, which also checks that the quotient fits (-128 /
    -1 in i8), is a function. */
 #define GS_DIVU(T, a, b, f, l) \
-    ((T)(b) ? (T)((T)(a) / (T)(b)) : (gs_divfail((f), (l)), (T)0))
+    (GS_LIKELY((T)(b) != 0) ? (T)((T)(a) / (T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_MODU(T, a, b, f, l) \
-    ((T)(b) ? (T)((T)(a) % (T)(b)) : (gs_divfail((f), (l)), (T)0))
+    (GS_LIKELY((T)(b) != 0) ? (T)((T)(a) % (T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_DIVS(T, a, b, f, l) \
-    ((T)(b) ? (T)((int64_t)(T)(a) / (int64_t)(T)(b)) : (gs_divfail((f), (l)), (T)0))
+    (GS_LIKELY((T)(b) != 0) ? (T)((int64_t)(T)(a) / (int64_t)(T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_MODS(T, t, a, b, f, l) \
     ((T)(b) == 0 ? (gs_divfail((f), (l)), (T)0) \
      : (T)(((t) = (int64_t)(T)(a) % (int64_t)(T)(b)) < 0 \

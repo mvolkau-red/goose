@@ -44,11 +44,11 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
         return 0;
     }
 #ifdef GOOSE_Z3
-    auto anycontract = false;
+    auto anycontract = ContractProver::HasAlgebraicNotes(ast);
     for (auto sp : ast.fnspecs)
         anycontract = anycontract ||
                       (sp->live && sp->body && ContractProver::HasContract(sp->body, cfg.z3bounds));
-    if (!sess && !anycontract) return 0;
+    if (!sess && !anycontract && !cfg.verdict) return 0;
     if (!sess) {
         sess.reset(new Z3Session());
         sess->prover = make_unique<ContractProver>(ast, 2000000, cfg.report, cfg.msgs);
@@ -63,6 +63,9 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
         fprintf(cfg.msgs, "contracts: %d check(s), %d proved by z3 (%d vacuously), %d not proved, "
                 "%d unknown, %d function(s) over budget\n", prover->total, prover->proven,
                 prover->vacuous, prover->refuted, prover->unknown, prover->overbudget);
+    if (cfg.stats && prover->lawtotal)
+        fprintf(cfg.msgs, "laws: %d of %d algebraic law(s) proved by z3 (%d failed)\n",
+                prover->lawproven, prover->lawtotal, prover->lawfailed);
     if (cfg.stats && prover->sitetotal)
         fprintf(cfg.msgs, "calls: %d of %d requires judged at a call that is not inlined proved\n",
                 prover->siteproven, prover->sitetotal);
@@ -79,6 +82,46 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
                 (int)prover->mutants.size(), killed, (int)prover->mutants.size() - killed,
                 prover->Unbroken(), (int)prover->breaks.size());
     }
+    if (cfg.verdict) {
+        int ext_cnt = 0, trusted_cnt = 0, narrow_cnt = 0;
+        set<SFunction *> seen_fn;
+        function<void(Node *)> count_narrows = [&](Node *n) {
+            if (!n) return;
+            if (auto ac = Is<AsCast>(n); ac && ac->unchecked && !ac->implicit) narrow_cnt++;
+            n->Children(count_narrows);
+        };
+        for (auto sp : ast.fnspecs) {
+            if (!sp->live || !sp->sf) continue;
+            if (ast.StdlibFile(sp->sf->line.fileidx)) continue;
+            if (seen_fn.insert(sp->sf).second) {
+                if (sp->sf->isextern) ext_cnt++;
+                if (sp->sf->trusted) trusted_cnt++;
+            }
+            if (sp->body) count_narrows(sp->body);
+        }
+        int kept = prover->total - prover->proven;
+        int mut_total = (int)prover->mutants.size(), mut_killed = 0;
+        for (auto &m : prover->mutants) mut_killed += m.killed;
+        int mut_survived = mut_total - mut_killed;
+        bool pass = (kept == 0 && prover->vacuous == 0 && prover->unknown == 0 &&
+                     prover->overbudget == 0 && prover->lawfailed == 0 &&
+                     (!cfg.mutate || mut_survived == 0));
+        fprintf(cfg.msgs, "verdict: %s\n", pass ? "PASS" : "FAIL");
+        fprintf(cfg.msgs, "  contracts: %d/%d proved (%d vacuous, %d kept, %d unknown)\n",
+                prover->proven, prover->total, prover->vacuous, kept, prover->unknown);
+        fprintf(cfg.msgs, "  laws:      %d/%d proved (%d failed)\n",
+                prover->lawproven, prover->lawtotal, prover->lawfailed);
+        if (bce)
+            fprintf(cfg.msgs, "  bounds:    %d/%d index, %d/%d slice elided\n",
+                    bce->idxelided, bce->idxtotal, bce->slelided, bce->sltotal);
+        fprintf(cfg.msgs, "  escapes:   %d extern, %d trusted, %d narrowing as! (non-stdlib)\n",
+                ext_cnt, trusted_cnt, narrow_cnt);
+        if (cfg.mutate)
+            fprintf(cfg.msgs, "  mutants:   %d/%d killed (%d survived)\n",
+                    mut_killed, mut_total, mut_survived);
+        if (!pass) return 1;
+    }
+    if (prover->lawfailed > 0) return 1;
     if (cfg.test) {
         if (auto fails = prover->VerifyAnnotations()) {
             fprintf(stderr, "contracts-test: %d annotation failure(s)\n", fails);
@@ -94,8 +137,8 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     return 0;
 #else
     (void)ast; (void)sess; (void)purity; (void)bce; (void)cfg;
-    if (cfg.require_proved) {
-        fprintf(stderr, "contracts=prove: built without Z3 support\n");
+    if (cfg.require_proved || cfg.verdict) {
+        fprintf(stderr, "error: built without Z3 support\n");
         return 1;
     }
     return 0;

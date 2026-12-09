@@ -1,19 +1,27 @@
 // The Goose standard library: `bits` (docs/stdlib.md).
 // A bit array: bit i is bit i % 64, from the least significant, of word i / 64. The
 // bits at and above `len` in the last word are always 0, so `count` and `each_set`
-// read whole words, and `and`, `or`, `andnot` and `xor` keep that without looking
-// (there is no `not`: it would set the tail). Both fields are sealed, so only this
-// file writes them, and `tail_clear` is what every reader asserts.
+// read whole words, and `and`, `or`, `andnot`, `xor`, and `not` keep that invariant.
+// Both fields are sealed, so only this file writes them, and `tail_clear` is what
+// every reader asserts.
 
 namespace bits;
 
 import std;
+import swar;
 
 struct mask { sealed len: i64 = 0, sealed words: u64[>..] = [] }
 
 // The invariant: the bits at and above len in the last word are 0.
 fn tail_clear(m: const mask&) -> bool {
     return m.len % 64 == 0 || m.words[m.words.len - 1] >> (m.len % 64) == 0;
+}
+
+fn mask_tail_bits(m: mask&) {
+    let rem = m.len % 64;
+    if rem != 0 && m.words.len > 0 {
+        m.words[m.words.len - 1] &= ((1 as u64) << (rem as! u64)) - 1;
+    }
 }
 
 // Bit i of the result is F(xs[i]), the mask of a comparison: one word per 64 elements,
@@ -77,6 +85,66 @@ fn each_set<F>(m: const mask&) {
     }
 }
 
+// APL/BQN `where` (⍸): appends 0-based indices of all set bits into `out` using
+// 4-way unrolled tzcnt/blsr extraction (zero pre-clear memset, single pass).
+fn where(m: const mask&, out: u32[>..]&) {
+    assert(tail_clear(m));
+    for wi in m.words.len {
+        var w = m.words[wi];
+        let base = (wi * 64) as! u32;
+        while w != 0 {
+            out.push(base + (ctz(w) as! u32)); w &= w - 1;
+            if w == 0 { break; }
+            out.push(base + (ctz(w) as! u32)); w &= w - 1;
+            if w == 0 { break; }
+            out.push(base + (ctz(w) as! u32)); w &= w - 1;
+            if w == 0 { break; }
+            out.push(base + (ctz(w) as! u32)); w &= w - 1;
+        }
+    }
+}
+
+// APL/BQN `compress` (/): appends elements `src[i]` where bit `i` of `m` is 1.
+fn compress<T>(m: const mask&, src: const T[:], dst: T[>..]&) {
+    assert(tail_clear(m));
+    assert(m.len == src.len);
+    for wi in m.words.len {
+        var w = m.words[wi];
+        let base = wi * 64;
+        while w != 0 {
+            dst.push(copy(src[base + ctz(w)]));
+            w &= w - 1;
+        }
+    }
+}
+
+// APL/BQN inclusive prefix-XOR (`≠\`): bit i becomes XOR of bits 0..=i.
+fn prefix_xor(m: mask&) {
+    assert(tail_clear(m));
+    var carry: u64 = 0;
+    for wi in m.words.len {
+        let px = swar::prefix_xor64(m.words[wi]) ^ carry;
+        m.words[wi] = px;
+        carry = ((px as! i64) >> 63) as! u64;
+    }
+    mask_tail_bits(m);
+}
+
+// Returns the 0-based index of the k-th set bit in `m`, or -1 if fewer than k+1 bits are set.
+fn select_kth(m: const mask&, k: i64) -> i64 {
+    assert(tail_clear(m));
+    if k < 0 { return -1; }
+    var rem = k;
+    for wi in m.words.len {
+        let c = popcount(m.words[wi]);
+        if rem < c {
+            return wi * 64 + (swar::select64(m.words[wi], rem as! u64) as! i64);
+        }
+        rem -= c;
+    }
+    return -1;
+}
+
 // a = a OP b, word by word; the two have the same length.
 fn zip_words<F>(a: mask&, b: const mask&) {
     assert(a.len == b.len);
@@ -87,3 +155,10 @@ fn and(a: mask&, b: const mask&) { zip_words(a, b) { x, y => x & y } }
 fn or(a: mask&, b: const mask&) { zip_words(a, b) { x, y => x | y } }
 fn xor(a: mask&, b: const mask&) { zip_words(a, b) { x, y => x ^ y } }
 fn andnot(a: mask&, b: const mask&) { zip_words(a, b) { x, y => x & ~y } }
+
+// Tail-safe bitwise NOT (preserves `tail_clear(a)`).
+fn not(a: mask&) {
+    assert(tail_clear(a));
+    for i in a.words.len { a.words[i] = ~a.words[i]; }
+    mask_tail_bits(a);
+}

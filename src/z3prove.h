@@ -42,6 +42,7 @@ struct ContractProver {
     bool report;
     FILE *out;
     int total = 0, proven = 0, refuted = 0, unknown = 0, vacuous = 0;
+    int lawtotal = 0, lawproven = 0, lawfailed = 0;
     const BceSummary *bce = nullptr;   // effect summaries and call-site counts, set before Run
     int sitetotal = 0, siteproven = 0;   // requires judged at calls that are not inlined
     // Per clause line: copies proved for any values, copies proved unreachable, copies proved
@@ -568,6 +569,157 @@ struct ContractProver {
         entries.clear();
     }
 
+    static bool HasAlgebraicNotes(const Ast &ast) {
+        for (auto sp : ast.fnspecs) {
+            if (!sp->body || !sp->sf) continue;
+            if (HasNote(sp->sf->notes, "associative") || HasNote(sp->sf->notes, "commutative") ||
+                HasNote(sp->sf->notes, "monoid"))
+                return true;
+        }
+        return false;
+    }
+
+    int pure_inline_depth = 0;
+
+    Z3_ast EvalPureBlock(Block *blk) {
+        if (!blk) return nullptr;
+        for (auto s : blk->stmts) {
+            if (auto r = Is<Return>(s)) {
+                return r->vals.size() == 1 ? E(r->vals[0]) : nullptr;
+            }
+            if (auto ife = Is<IfExpr>(s); ife && ife->elseb && !ife->contract) {
+                auto cond = E(ife->cond);
+                if (!IsBool(cond)) return nullptr;
+                auto saved = st;
+                auto tv = EvalPureBlock(ife->thenb);
+                st = saved;
+                Z3_ast fv = nullptr;
+                if (auto eb = Is<Block>(ife->elseb)) fv = EvalPureBlock(eb);
+                else fv = E(ife->elseb);
+                st = saved;
+                if (tv && fv && Z3_get_sort(c, tv) == Z3_get_sort(c, fv))
+                    return Z3_mk_ite(c, cond, tv, fv);
+                return nullptr;
+            }
+            if (!Exec(s)) return nullptr;
+        }
+        return blk->tail ? E(blk->tail) : nullptr;
+    }
+
+    Z3_ast EvalPureCall(FnSpec *sp, const vector<Z3_ast> &args) {
+        if (!sp || !sp->body || sp->params.size() != args.size() || pure_inline_depth >= 6) return nullptr;
+        for (auto a : args) if (!a) return nullptr;
+        auto saved_st = st;
+        auto saved_dry = dry;
+        set<IfExpr *> sink;
+        dry = &sink;
+        st = State {};
+        for (size_t i = 0; i < args.size(); i++) st.vals[sp->params[i]] = args[i];
+        pure_inline_depth++;
+        Z3_ast res = nullptr;
+        try {
+            res = EvalPureBlock(sp->body);
+        } catch (OutOfBudget &) {
+            res = nullptr;
+        }
+        pure_inline_depth--;
+        dry = saved_dry;
+        st = std::move(saved_st);
+        return res;
+    }
+
+    Z3_ast EvalPureBinary(FnSpec *sp, Z3_ast lhs, Z3_ast rhs) {
+        return EvalPureCall(sp, { lhs, rhs });
+    }
+
+    void VerifyAlgebraicNotes() {
+        set<FnSpec *> checked_specs;
+        for (auto sp : ast.fnspecs) {
+            if (!sp->body || !sp->sf || !checked_specs.insert(sp).second) continue;
+            auto is_assoc = HasNote(sp->sf->notes, "associative");
+            auto is_comm = HasNote(sp->sf->notes, "commutative");
+            const struct Note *monoid_note = nullptr;
+            for (auto &n : sp->sf->notes)
+                if (n.name == "monoid") { monoid_note = &n; is_assoc = true; break; }
+            if (!is_assoc && !is_comm && !monoid_note) continue;
+            auto fail_law = [&](const string &msg) {
+                lawfailed++;
+                Diagnostic d;
+                d.where = { sp->sf->line.fileidx, sp->sf->line.line, sp->sf->line.col,
+                            sp->sf->line.line, sp->sf->line.col };
+                d.message = msg;
+                if (sp->sf->line.fileidx >= 0 && sp->sf->line.fileidx < (int)ast.sources.size())
+                    d.text = RenderDiagnostic(d, ast.sources[sp->sf->line.fileidx].first,
+                                              *ast.sources[sp->sf->line.fileidx].second);
+                else d.text = msg;
+                ast.Report(d);
+            };
+            if (sp->params.size() != 2 || sp->rets.size() != 1 ||
+                !SortOf(sp->params[0]->type) || !SortOf(sp->params[1]->type) || !SortOf(sp->rets[0]) ||
+                SortOf(sp->params[0]->type) != SortOf(sp->params[1]->type) ||
+                SortOf(sp->params[0]->type) != SortOf(sp->rets[0])) {
+                lawtotal++;
+                fail_law(cat("algebraic law note on `", sp->sf->qname, "` requires pure binary fn (T, T) -> T over scalar bitvector/bool"));
+                continue;
+            }
+            auto pt = sp->params[0]->type;
+            auto check_eq = [&](const char *kind, Z3_ast lhs, Z3_ast rhs) {
+                lawtotal++;
+                if (!lhs || !rhs || Z3_get_sort(c, lhs) != Z3_get_sort(c, rhs)) {
+                    fail_law(cat("@", kind, " on `", sp->sf->qname, "` could not be symbolically evaluated by Z3"));
+                    return;
+                }
+                st = State {};
+                string model;
+                auto r = Query(Z3_mk_eq(c, lhs, rhs), &model);
+                if (r == 0) {
+                    lawproven++;
+                    if (report) fprintf(out, "law %s: @%s proved\n", string(sp->sf->qname).c_str(), kind);
+                } else {
+                    for (auto &ch : model) if (ch == '\n') ch = ' ';
+                    fail_law(cat("@", kind, " law failed for `", sp->sf->qname, "`",
+                                 model.empty() ? "" : cat(" (counterexample: ", model, ")")));
+                }
+            };
+            auto a = Fresh(pt, "law_a"), b = Fresh(pt, "law_b"), cv = Fresh(pt, "law_c");
+            if (is_assoc) {
+                auto ab = EvalPureBinary(sp, a, b);
+                auto bc = EvalPureBinary(sp, b, cv);
+                check_eq("associative", EvalPureBinary(sp, ab, cv), EvalPureBinary(sp, a, bc));
+            }
+            if (is_comm) {
+                check_eq("commutative", EvalPureBinary(sp, a, b), EvalPureBinary(sp, b, a));
+            }
+            if (monoid_note) {
+                string arg = monoid_note->args;
+                while (!arg.empty() && (arg.front() == ' ' || arg.front() == '(')) arg.erase(arg.begin());
+                while (!arg.empty() && (arg.back() == ' ' || arg.back() == ')')) arg.pop_back();
+                Z3_ast id_ast = nullptr;
+                auto srt = SortOf(pt);
+                if (pt->kind == TY_BOOL) {
+                    if (arg == "true") id_ast = Z3_mk_true(c);
+                    else if (arg == "false") id_ast = Z3_mk_false(c);
+                } else if (!arg.empty()) {
+                    char *end = nullptr;
+                    if (arg[0] == '-') {
+                        auto iv = strtoll(arg.c_str(), &end, 0);
+                        if (end && *end == 0) id_ast = Z3_mk_int64(c, iv, srt);
+                    } else {
+                        auto uv = strtoull(arg.c_str(), &end, 0);
+                        if (end && *end == 0) id_ast = Z3_mk_unsigned_int64(c, uv, srt);
+                    }
+                }
+                if (!id_ast) {
+                    lawtotal++;
+                    fail_law(cat("@monoid on `", sp->sf->qname, "` requires a scalar literal identity, got `", monoid_note->args, "`"));
+                } else {
+                    check_eq("monoid-left-id", EvalPureBinary(sp, id_ast, a), a);
+                    check_eq("monoid-right-id", EvalPureBinary(sp, a, id_ast), a);
+                }
+            }
+        }
+    }
+
     void Run() {
         for (auto sp : ast.fnspecs) {
             if (!sp->live || !sp->body || !HasContract(sp->body, allbounds)) continue;
@@ -584,6 +736,7 @@ struct ContractProver {
         }
         cur = nullptr;
         Finish();
+        VerifyAlgebraicNotes();
     }
 
     // Only bodies with a contract check (their own, or an inlined callee's) or a bounds check
@@ -782,6 +935,10 @@ struct ContractProver {
                     vector<Z3_sort> dom;
                     for (auto a : av) { ok = ok && a; if (a) dom.push_back(Z3_get_sort(c, a)); }
                     if (ok) {
+                        if (!snapping && call->spec->body && call->spec != cur &&
+                            (pure_inline_depth > 0 || call->spec->body->stmts.size() <= 8)) {
+                            if (auto inl_res = EvalPureCall(call->spec, av)) return inl_res;
+                        }
                         auto &f = ufs[call->spec];
                         if (!f) f = Z3_mk_func_decl(c, Z3_mk_string_symbol(c, string(call->spec->sf->name).c_str()),
                                                     (unsigned)dom.size(), dom.data(), rs);
