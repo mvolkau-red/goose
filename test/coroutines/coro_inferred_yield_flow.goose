@@ -1,5 +1,6 @@
-// Inferred yield type checks the first yield expression once without leaking
-// flow state (linear moves, definite assignment) into the recheck.
+// runtime-debug: inferring a coroutine's yield type from its first yield
+// rewinds flow before rechecking the expression against the inferred type, so
+// linear consumption and definite assignment inside it are checked once.
 struct Buf { n: i64 }
 var bufs: Buf[>..] = [];
 trusted fn buf_take(n: i64) -> linear Buf& { return bufs.push(Buf { n: n }); }

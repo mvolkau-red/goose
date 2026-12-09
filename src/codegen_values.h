@@ -177,8 +177,9 @@ GOOSE_IMPL void CodeGen::DerefLoc(Loc &lv) {
 // Resolves a location reached through a reference that can be rebound
 // (Loc::viaref) to the addresses it names now, for code that runs before its
 // later uses and may rebind that reference. A resizable is its header's
-// address; a stack whose top this body caches keeps its name, being named by
-// a binding nothing rebinds.
+// address, or, where it has no header of its own, its elements' address and
+// its count's; a stack whose top this body caches keeps its name, being named
+// by a binding nothing rebinds.
 GOOSE_IMPL void CodeGen::PinLoc(Loc &lv) {
     if (lv.val) {
         auto p = T();
@@ -188,8 +189,21 @@ GOOSE_IMPL void CodeGen::PinLoc(Loc &lv) {
         auto p = T();
         L("uint8_t *", p, " = ", lv.s, ";");
         lv.s = p;
+    } else if (lv.hdr.empty()) {
+        // A resizable laid out in its holder's run, after fields of fixed or
+        // variable size (a tail, or a struct ending in one), has no header of
+        // its own: its elements start at lv.s, and its count is the holder's
+        // header's.
+        if (lv.lenlv.empty())
+            Fail(Line {}, cat("internal: a resizable ", Mangle(lv.t),
+                              " reached through a reference has neither a header nor a count"));
+        auto p = T();
+        L("uint8_t *", p, " = ", lv.s, ";");
+        lv.s = p;
+        auto n = T();
+        L("int64_t *", n, " = &(", lv.lenlv, ");");
+        lv.lenlv = cat("(*", n, ")");
     } else {
-        assert(!lv.hdr.empty());
         auto h = T();
         L("gs_rhdr *", h, " = &(", lv.hdr, ");");
         lv.hdr = cat("(*", h, ")");
@@ -809,8 +823,17 @@ GOOSE_IMPL CodeGen::Loc CodeGen::GenLoc(Node *n) {
     // note on data-stack top caching).
     if (auto u = Is<Unary>(n); u && u->op == T_BITAND &&
         (Is<Ident>(u->child) || Is<Dot>(u->child) || Is<Index>(u->child)) &&
-        u->child->exprtype && u->child->exprtype->kind != TY_REF)
-        return GenLoc(u->child);
+        u->child->exprtype) {
+        if (u->child->exprtype->kind != TY_REF) return GenLoc(u->child);
+        // `&r` of a reference to a resizable is the referent, reached as a
+        // field or element through r is. A temporary would construct the
+        // value from this same node's location, without end.
+        if (IsResz(n->exprtype)) {
+            auto lv = GenLoc(u->child);
+            DerefLoc(lv);
+            return lv;
+        }
+    }
     // Any other expression: an addressed temporary (TC's LValueBase).
     Loc l;
     l.t = n->exprtype;
