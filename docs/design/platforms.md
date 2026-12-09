@@ -164,6 +164,13 @@ today: a name, a literal, `(`, `{`, `return`, `break` or `continue` right after 
 negative code needs parentheses (`? (-1)`), since `? - 1` is subtraction. Inside an `if` or `while`
 condition, a `? { ... }` needs parentheses, as a trailing block does.
 
+Whitespace means nothing here, as everywhere in Goose outside a tag touching its string:
+`f(1)? 66` and `f(1) ? 66` are the same. `goose format` writes plain propagation tight (`f(1)?`)
+and every continuing form spaced (`f(1) ? 66`, `f(1) ? return x`), so the two read differently. One
+side effect: a forgotten `;` after `let x = f(1)?` makes the next line the mapped value instead of a
+syntax error; it still fails to typecheck, and that error should say "missing `;` after the `?` on
+the line before?" when the operand starts on a new line.
+
 ### Errors with a value: `? Variant` and `? { e => ... }` (Roc's error mapping)
 
 Roc's `x ? Tag` and `x ? |e| ...` remap an error while propagating it. Goose cannot do that today:
