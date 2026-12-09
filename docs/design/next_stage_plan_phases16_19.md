@@ -1,9 +1,11 @@
-# Next Stage Plan (Phases 16–19): Verified Mechanical Sympathy
+# Next Stage Plan (Phases 16–21): Verified Mechanical Sympathy, TLA+ Parity & Fourneau Dragrace
 
-> **Status:** Planned continuation after **Phases 11–15** ([next_horizon_plan.md](next_horizon_plan.md), completed on `fork` at `0ef4b5ce`, synced with upstream `aardappel/goose` `052dc6ff`).
+> **Status:** Active plan after **Phases 11–15** ([next_horizon_plan.md](next_horizon_plan.md), completed on `fork` at `0ef4b5ce`, synced with upstream `aardappel/goose` `fb318d84` at `1d20afdf`).
 > **Inputs Evaluated:**
 > 1. [research_mechanical_sympathy_simd_swar_apl.md](research_mechanical_sympathy_simd_swar_apl.md) — *Mechanical Sympathy in Goose: APL/BQN, SIMD, SWAR & Flat/Intrusive Synergies* (`nietras/Sep`, Lemire/Muła/Langdale/Eisel, Lochbaum/BQN/Singeli, Madrid/SWAR, Godbolt, VLDB coroutine MLP, Khuong/Morin Eytzinger).
 > 2. [research_bend2_interaction_nets_laws.md](research_bend2_interaction_nets_laws.md) — *Principled Ideas from Bend2, Interaction Nets & Algebraic Laws — An 80/20 Lens for Goose* (relational `fast == spec` laws, `goose --verdict`, `#run` `{==}` finite reflection, erased sealed witnesses, Lafont monoid confluence, linear dual-port protocols, flat-arena e-graphs).
+> 3. **TLA+ Gap Audit (`tools/tla/` vs. `mattzcarey/everystate` & `tlaplus/Examples`)** — live codebase audit closing syntax, standard-module, `.cfg`, symmetry, and simulation gaps.
+> 4. **Roux / Fourneau Dragrace Parity Audit** — full 6-benchmark suite (`Plaintext`, `Echo`, `Templates`, `SSE`, `Churn`, `Conduit`) + submission instructions + local comparative benchmarks (Goose Fourneau vs. Node.js, Python, and native C).
 > **Hard Constraints:** **0 new reserved keywords**, Ponytails discipline (smallest complete change, zero bloat), measurable native Clang/GCC benchmarks (`-O2`), and machine-checked verification (Z3 / `#run` `{==}` / TLA+ / `--verdict`) on every phase.
 
 ---
@@ -48,6 +50,8 @@ The two papers form a single closed loop rather than two separate tracks:
 | **Phase 17** | **Fourneau & Stdlib Mechanical-Sympathy Turbo** | `http.goose` SWAR + `soa Header` + `#run` `{==}`-verified 4-bit HPACK Huffman DFA; `nietras/Sep` `csv.goose`; SWAR `json.goose`; 2-level bitmap `slot_pool.goose`; SwissTable `string_dictionary` & `ordered_dictionary`; `regex.goose` SIMD skip + `html.goose` pre-reserve | 10–25× CSV, 2–4× JSON & HTTP/1.1 parse, `curl --http2` Huffman interop green, 37% smaller dict index, 64× smaller pool free metadata, all codec round-trip laws pass `--contracts-prop` |
 | **Phase 18** | **Coroutine MLP, `gs_lut16` & Zero-Cost Linear/Sealed Protocols** | `coro fn` + `prefetch_read` 16-wide MLP ring in `tools/tla/engine.goose` `fps_add` (+ optional Madrid 95%-load SWAR Robin Hood); single `gs_lut16` (`pshufb`/`vqtbl1q_u8`/SWAR) unlocking `simdutf` UTF-8 + `vpshufb` Base64 + `bits::compress`; 0-byte `sealed` witnesses & `linear ResponsePort` in `http.goose`; Eytzinger search & `soa` LSD Radix Sort | 2.5–4× DRAM-bound TLA+ `fps_add` throughput; 2–4× Base64 & multibyte UTF-8; 0-byte runtime proof erasure verified via `sizeof`/disassembly; forgotten HTTP reply is a compile error |
 | **Phase 19** | **Flat-Arena E-Graphs & Linux Fourneau Dragrace** | Pure-Goose `stdlib/egraph.goose` (`soa struct` + `u32` IDs + Z3-verified rewrite rules) applied to `tools/tla/` next-state simplification & columnar query fusion; full Linux 5.10+ / WSL2 verification & 6-benchmark Fourneau dragrace (`io_uring` + `SO_REUSEPORT` + `SOL_TLS` kTLS + HTTP/2 Huffman + Conduit) | E-graph rules 100% Z3-verified, measurable TLA+ state-expansion speedup; Linux `io_uring`+`kTLS` + all 6 Fourneau benchmarks passing under `goose --verdict` |
+| **Phase 20** | **TLA+ Completeness & EveryState Parity** | `SYMMETRY` + `TLC!Permutations(S)`, `CHECK_DEADLOCK`, `ALIAS`, `\div`, `^`, parameterized `LET f(x) == ...`, standard `Bags` module, `FiniteSets!IsFiniteSet`, `TLC!{SortSeq,Print,PrintT,Assert,RandomElement}`, `--simulate` random trace exploration, and `tlaplus/Examples` conformance + dogfood suite | Classic `tlaplus/Examples` corpus (DieHard, TwoPhase, MissionariesAndCannibals, EWD840, Peterson, Bakery, DiningPhilosophers, Paxos/Voting) passes with exact TLC state counts; `SYMMETRY` yields exact $n!$ state reduction on Goose's own specs |
+| **Phase 21** | **Full Roux/Fourneau Dragrace Parity & Comparative Benchmarks** | All 6 dragrace server benchmarks & variants (`Plaintext`, `Echo`, `Templates` 96-row, `SSE` Datastar 10-event, `Churn` non-keepalive, `Conduit` CRUD+SQLite+JWT+SSR), unified HTTP server + multi-client load harness, race submission guide (`bench/fourneau/README.md`), and local apples-to-apples benchmarks (Goose Fourneau vs. Node.js vs. Python vs. C) | All 6 dragrace endpoints + variants pass functional & stress checks; reproducible comparative numbers published in `bench/fourneau/README.md`, `docs/design/`, and PR #1 |
 
 ---
 
@@ -127,8 +131,45 @@ The two papers form a single closed loop rather than two separate tracks:
      2. Compile-time `#run` SWAR kernel cost-guided synthesis (discovering minimal branchless bitvector expressions under hardware cost weights).
      3. Columnar `soa` / SQLite query predicate fusion (`filter` + `map` pushdown).
 2. **Full Linux 5.10+ / WSL2 Fourneau Validation & 6-Benchmark Dragrace**
-   - Build and stress-test `packages/http_io`'s Linux-native `io_uring` + `SO_REUSEPORT` + `epoll` + `SOL_TLS` kTLS 1.3 paths.
-   - Run real `curl --http2` (exercising Phase 17's HPACK Huffman DFA) and `wrk`/`h2load` against all 6 Fourneau benchmarks (`Plaintext`, `Echo`, `Templates`, `SSE`, `Churn`, `Conduit`) with `<30 MiB` RSS and `goose --verdict` green across every module.
+   - Build and stress-test `packages/http_io`'s Linux-native `io_uring` + `SO_REUSEPORT` + `epoll` + `SOL_TLS` kTLS 1.3 paths (where Linux kernel 5.10+/WSL2 is available; compile-verified and Windows-native verified otherwise).
+
+### Phase 20 — TLA+ Completeness, EveryState Parity & `tlaplus/Examples` Conformance
+
+Live audit of `tools/tla/` (`front.goose`, `interp.goose`, `engine.goose`, `tla2goose.goose`, `tlc.goose`) against `mattzcarey/everystate` and `tlaplus/Examples` identified exact, surgical gaps whose closure lifts Goose's TLA+ checker from "TLC subset" to broad real-world TLA+ parity while keeping our 61–250× Tier-2 compiled speedup:
+
+1. **`.cfg` Directives & State-Space Reduction**:
+   - **`SYMMETRY <Def>` + `TLC!Permutations(S)`**: canonicalize states across symmetry permutations (min-fingerprint canonical representative) in `tlc.goose` and `tla2goose.goose` — cuts distributed protocol state spaces by $n!$ (6×–120×) and dogfoods directly on `addressed_queues.tla`, `http2_conn.tla`, and `sqlite_wal_actor.tla`!
+   - **`CHECK_DEADLOCK FALSE | TRUE`** in `.cfg` + `--no-deadlock` CLI flag (unblocks terminating specs like DieHard, Hanoi, TwoPhase).
+   - **`ALIAS <Def>`** in `.cfg` for custom readable counterexample traces (matching TLC & EveryState).
+2. **Operators, Syntax & Standard Modules**:
+   - **`\div` (TLA+ floor integer division)** and **`^` (integer exponentiation)** in lexer, parser, `interp.goose`, and `tla2goose.goose`.
+   - **Parameterized `LET f(x, ...) == body IN expr`** (closing `front.goose:821`'s 0-arg `LET` limitation).
+   - **Standard module `Bags`** (`IsABag`, `BagToSet`, `SetToBag`, `BagIn`, `EmptyBag`, `CopiesIn`, `BagUnion`, `BagCardinality`, `SubBag`, `(+)`, `(-)`).
+   - **`FiniteSets!IsFiniteSet(S)`** and **`TLC!{Permutations, SortSeq, Print, PrintT, Assert, RandomElement}`**.
+3. **Random Simulation Mode (`--simulate [--seed N] [--depth D] [--traces T]`)**:
+   - EveryState/TLC-style random trace exploration using SplitMix64 (same RNG as `stdlib/sim.goose`), checking invariants, `ACTION_CONSTRAINT`, and `\* @sometimes` reachability on huge state spaces that exceed BFS memory.
+4. **Dogfooding & `tlaplus/Examples` Conformance Suite (`test/tla_examples_verify.goose`)**:
+   - Verify classic `tlaplus/Examples` specs (DieHard, TwoPhase, MissionariesAndCannibals, EWD840, Peterson, Bakery, DiningPhilosophers, Voting/Paxos) against exact known TLC distinct-state counts, plus `SYMMETRY` verification on Goose's own specs in `test/tla_ci.goose`.
+
+### Phase 21 — Full Roux / Fourneau Dragrace Parity, Submission Kit & Comparative Benchmarks
+
+1. **Complete 6-Benchmark Fourneau Server & All Variants (`bench/fourneau/server.goose`)**:
+   - Single runnable Goose HTTP/1.1 + HTTP/2 (with Phase 17 HPACK Huffman!) + SQLite WAL server supporting every dragrace benchmark & variant on configurable `--port` / `--workers`:
+     1. **`Plaintext`** (`GET /plaintext`): `200 OK`, `text/plain`, `"Hello, World!"` (keep-alive + HTTP/2 variants).
+     2. **`Echo`** (`POST /echo`): echoes arbitrary 4 KiB request body zero-copy.
+     3. **`Templates`** (`GET /templates`): compiled streaming `#html"""..."""` 96-row (~17 KB) catalog with HTML escaping & `@for`/`@if`/`@else`.
+     4. **`SSE`** (`GET /sse` + `/sse/datastar`): 10-event Datastar/dmax SSE stream (`text/event-stream`).
+     5. **`Churn`** (`GET /churn`, `Connection: close`): rapid accept/serve/close connection churn exercising `slot_pool` bitmap recycling.
+     6. **`Conduit`** (`/api/users`, `/api/articles`, `/articles` SSR + Datastar): RealWorld Conduit full-stack SQLite WAL `ReadCap` + group-commit `writer_actor` + HS256 JWT + compiled `#html` views.
+2. **Apples-to-Apples Local Comparative Benchmarks (`bench/fourneau/compare.goose` + reference servers)**:
+   - Run the **exact same** Goose load driver across **all 6 benchmarks** against identical minimal reference servers running on the **same machine**:
+     - **Goose Fourneau** (AOT `-O2`, single static binary)
+     - **Node.js** (`node:http`, native V8)
+     - **Python** (`http.server` / `sqlite3`)
+     - **C baseline** (`clang -O2` Winsock2 keep-alive reference)
+   - Measure throughput (req/s), latency (p50/p99 µs), RSS (MiB), and binary size; publish reproducible tables in `bench/fourneau/README.md`, `docs/design/`, and PR #1.
+3. **Dragrace Entry & Submission Guide (`bench/fourneau/README.md`)**:
+   - Exact build commands (Linux `-O2` with `io_uring` + `SO_REUSEPORT` + `SOL_TLS` kTLS, and Windows native `WSAPoll`), route contracts, `wrk`/`h2load`/`oha` invocations, and checklist for submitting Goose Fourneau to the Roux/Fourneau dragrace.
 
 ---
 
