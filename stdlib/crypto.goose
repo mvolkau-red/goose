@@ -5,6 +5,7 @@
 //   - Salted iterated SHA-256 password hashing
 //   - HTTP ETag & ACME JWS envelope builder
 import std;
+import os;
 import swar;
 import base64;
 
@@ -86,6 +87,47 @@ pure fn sha256_finish(h0: u32[8], msg: const u8[:], total_len: i64) -> u8[32] {
 // Computes raw 32-byte SHA-256 digest of `msg`.
 pure fn sha256(msg: const u8[:]) -> u8[32] {
     return sha256_finish(SHA256_IV, msg, msg.len);
+}
+
+// Streaming SHA-256 hasher (zero heap allocations).
+struct Sha256 {
+    h:         u32[8],
+    buf:       u8[64],
+    buf_len:   i64,
+    total_len: i64,
+}
+
+pure fn sha256_init() -> Sha256 {
+    return Sha256 { h: SHA256_IV, buf: [0; 64], buf_len: 0, total_len: 0 };
+}
+
+fn sha256_update(st: Sha256&, data: const u8[:]) {
+    var off: i64 = 0;
+    let n = data.len;
+    st.total_len += n;
+    if st.buf_len > 0 {
+        let take = min(64 - st.buf_len, n);
+        st.buf[st.buf_len..st.buf_len + take].copy_from(data[0..take]);
+        st.buf_len += take;
+        off += take;
+        if st.buf_len == 64 {
+            st.h = sha256_block(st.h, st.buf[..], 0);
+            st.buf_len = 0;
+        }
+    }
+    while off + 64 <= n {
+        st.h = sha256_block(st.h, data, off);
+        off += 64;
+    }
+    if off < n {
+        let rem = n - off;
+        st.buf[st.buf_len..st.buf_len + rem].copy_from(data[off..n]);
+        st.buf_len += rem;
+    }
+}
+
+fn sha256_final(st: const Sha256&) -> u8[32] {
+    return sha256_finish(st.h, st.buf[0..st.buf_len], st.total_len);
 }
 
 // Fast hex encoder powered by `swar::lut16` (`pshufb` 16 bytes -> 32 hex chars directly into `out`).
@@ -246,4 +288,304 @@ fn acme_jws_envelope(protected_json: const u8[:], payload_json: const u8[:],
     var sig_b64: u8[>..] = [];
     base64::encode_url(sig_b64, mac[..]);
     format(out, "{\"protected\":\"", sign_in[0..prot_end], "\",\"payload\":\"", sign_in[pay_start..], "\",\"signature\":\"", sig_b64, "\"}");
+}
+
+// ---- RFC 5869 HKDF-SHA256 ----
+
+fn hkdf_extract(salt: const u8[:], ikm: const u8[:]) -> u8[32] {
+    if salt.len == 0 {
+        let zero: u8[32] = [0; 32];
+        return hmac_sha256(zero[..], ikm);
+    }
+    return hmac_sha256(salt, ikm);
+}
+
+fn hkdf_expand(prk: const u8[:], info: const u8[:], out_len: i64, out: u8[>..]&) -> bool {
+    if out_len < 0 || out_len > 255 * 32 { return false; }
+    var prev:     u8[32] = [0; 32];
+    var prev_len: i64    = 0;
+    var rem = out_len;
+    var ctr: u8      = 1;
+    var msg: u8[>..] = [];
+    while rem > 0 {
+        msg.clear();
+        if prev_len > 0 { msg.append(prev[0..prev_len]); }
+        msg.append(info);
+        msg.push(ctr);
+        prev = hmac_sha256(prk, msg);
+        prev_len = 32;
+        let take = min(rem, 32);
+        out.append(prev[0..take]);
+        rem -= take;
+        ctr += 1;
+    }
+    return true;
+}
+
+fn hkdf_sha256(salt: const u8[:], ikm: const u8[:], info: const u8[:], out_len: i64, out: u8[>..]&) -> bool {
+    let prk = hkdf_extract(salt, ikm);
+    return hkdf_expand(prk[..], info, out_len, out);
+}
+
+// ---- RFC 9562 UUID v4 (random) & UUID v7 (Unix ms timestamp + random) ----
+
+fn format_uuid_bytes(b: const u8[:], out: u8[>..]&) {
+    to_hex(b[0..4], out);
+    out.push('-');
+    to_hex(b[4..6], out);
+    out.push('-');
+    to_hex(b[6..8], out);
+    out.push('-');
+    to_hex(b[8..10], out);
+    out.push('-');
+    to_hex(b[10..16], out);
+}
+
+fn uuid_v4(out: u8[>..]&) -> bool {
+    var b: u8[16] = [0; 16];
+    if !random_bytes(b[..]) { return false; }
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    format_uuid_bytes(b[..], out);
+    return true;
+}
+
+fn uuid_v7(unix_ms: i64, out: u8[>..]&) -> bool {
+    var b: u8[16] = [0; 16];
+    if !random_bytes(b[..]) { return false; }
+    let ms = unix_ms as! u64;
+    b[0] = ((ms >> 40) & 255) as! u8;
+    b[1] = ((ms >> 32) & 255) as! u8;
+    b[2] = ((ms >> 24) & 255) as! u8;
+    b[3] = ((ms >> 16) & 255) as! u8;
+    b[4] = ((ms >> 8) & 255) as! u8;
+    b[5] = (ms & 255) as! u8;
+    b[6] = (b[6] & 0x0F) | 0x70;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    format_uuid_bytes(b[..], out);
+    return true;
+}
+
+// ---- RFC 8439 Constant-Time ChaCha20-Poly1305 AEAD ----
+
+fn chacha_qr(s: u32[16]&, a: i64, b: i64, c: i64, d: i64) {
+    s[a] += s[b]; s[d] = rotl(s[d] ^ s[a], 16);
+    s[c] += s[d]; s[b] = rotl(s[b] ^ s[c], 12);
+    s[a] += s[b]; s[d] = rotl(s[d] ^ s[a], 8);
+    s[c] += s[d]; s[b] = rotl(s[b] ^ s[c], 7);
+}
+
+fn chacha20_block(key: const u8[:], counter: u32, nonce: const u8[:]) -> u8[64] {
+    var init: u32[16] = [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        load_le32(key, 0) as! u32, load_le32(key, 4) as! u32,
+        load_le32(key, 8) as! u32, load_le32(key, 12) as! u32,
+        load_le32(key, 16) as! u32, load_le32(key, 20) as! u32,
+        load_le32(key, 24) as! u32, load_le32(key, 28) as! u32,
+        counter,
+        load_le32(nonce, 0) as! u32, load_le32(nonce, 4) as! u32, load_le32(nonce, 8) as! u32,
+    ];
+    var x = init;
+    for _ in 0..10 {
+        chacha_qr(x, 0, 4, 8, 12);  chacha_qr(x, 1, 5, 9, 13);
+        chacha_qr(x, 2, 6, 10, 14); chacha_qr(x, 3, 7, 11, 15);
+        chacha_qr(x, 0, 5, 10, 15); chacha_qr(x, 1, 6, 11, 12);
+        chacha_qr(x, 2, 7, 8, 13);  chacha_qr(x, 3, 4, 9, 14);
+    }
+    var out: u8[64] = [0; 64];
+    for i in 0..16 {
+        let v = x[i] + init[i];
+        out[i * 4] = (v & 255) as! u8;
+        out[i * 4 + 1] = ((v >> 8) & 255) as! u8;
+        out[i * 4 + 2] = ((v >> 16) & 255) as! u8;
+        out[i * 4 + 3] = ((v >> 24) & 255) as! u8;
+    }
+    return out;
+}
+
+const CHACHA20_MAX_LEN: i64 = 274877906880; // RFC 8439: (2^32 - 1) * 64 B
+
+fn chacha20_xor(key: const u8[:], counter0: u32, nonce: const u8[:], src: const u8[:], dst: u8[:]) {
+    assert(key.len == 32 && nonce.len == 12 && dst.len >= src.len);
+    var ctr = counter0;
+    var off: i64 = 0;
+    while off < src.len {
+        let ks = chacha20_block(key, ctr, nonce);
+        ctr += 1;
+        let chunk = min(64, src.len - off);
+        var i: i64 = 0;
+        while i + 8 <= chunk {
+            let w = load_le64(src, off + i) ^ load_le64(ks[..], i);
+            dst[off + i] = (w & 255) as! u8;
+            dst[off + i + 1] = ((w >> 8) & 255) as! u8;
+            dst[off + i + 2] = ((w >> 16) & 255) as! u8;
+            dst[off + i + 3] = ((w >> 24) & 255) as! u8;
+            dst[off + i + 4] = ((w >> 32) & 255) as! u8;
+            dst[off + i + 5] = ((w >> 40) & 255) as! u8;
+            dst[off + i + 6] = ((w >> 48) & 255) as! u8;
+            dst[off + i + 7] = ((w >> 56) & 255) as! u8;
+            i += 8;
+        }
+        while i < chunk {
+            dst[off + i] = src[off + i] ^ ks[i];
+            i += 1;
+        }
+        off += chunk;
+    }
+}
+
+// Poly1305 (5x26-bit limbs mod 2^130 - 5, Donna/RFC 8439 constant-time).
+struct Poly1305 {
+    r: u32[5],
+    h: u32[5],
+    s: u32[4],
+}
+
+pure fn poly1305_init(key32: const u8[:]) -> Poly1305 {
+    let t0 = load_le32(key32, 0) as! u32;
+    let t1 = load_le32(key32, 4) as! u32;
+    let t2 = load_le32(key32, 8) as! u32;
+    let t3 = load_le32(key32, 12) as! u32;
+    let r0 = t0 & 0x03FFFFFF;
+    let r1 = ((t0 >> 26) | (t1 << 6)) & 0x03FFFF03;
+    let r2 = ((t1 >> 20) | (t2 << 12)) & 0x03FFC0FF;
+    let r3 = ((t2 >> 14) | (t3 << 18)) & 0x03F03FFF;
+    let r4 = (t3 >> 8) & 0x000FFFFF;
+    return Poly1305 {
+        r: [r0, r1, r2, r3, r4],
+        h: [0; 5],
+        s: [
+            load_le32(key32, 16) as! u32, load_le32(key32, 20) as! u32,
+            load_le32(key32, 24) as! u32, load_le32(key32, 28) as! u32,
+        ],
+    };
+}
+
+fn poly1305_block(st: Poly1305&, blk: const u8[:]) {
+    let t0 = load_le32(blk, 0) as! u32;
+    let t1 = load_le32(blk, 4) as! u32;
+    let t2 = load_le32(blk, 8) as! u32;
+    let t3 = load_le32(blk, 12) as! u32;
+
+    var h0 = st.h[0] + (t0 & 0x03FFFFFF);
+    var h1 = st.h[1] + (((t0 >> 26) | (t1 << 6)) & 0x03FFFFFF);
+    var h2 = st.h[2] + (((t1 >> 20) | (t2 << 12)) & 0x03FFFFFF);
+    var h3 = st.h[3] + (((t2 >> 14) | (t3 << 18)) & 0x03FFFFFF);
+    var h4 = st.h[4] + (t3 >> 8) + (1 << 24);
+
+    let r0 = st.r[0] as u64; let r1 = st.r[1] as u64; let r2 = st.r[2] as u64;
+    let r3 = st.r[3] as u64; let r4 = st.r[4] as u64;
+    let s1 = r1 * 5; let s2 = r2 * 5; let s3 = r3 * 5; let s4 = r4 * 5;
+
+    let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+    var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+    var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+    var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+    var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+    var c = (d0 >> 26) as! u32; h0 = (d0 as! u32) & 0x03FFFFFF;
+    d1 += c; c = (d1 >> 26) as! u32; h1 = (d1 as! u32) & 0x03FFFFFF;
+    d2 += c; c = (d2 >> 26) as! u32; h2 = (d2 as! u32) & 0x03FFFFFF;
+    d3 += c; c = (d3 >> 26) as! u32; h3 = (d3 as! u32) & 0x03FFFFFF;
+    d4 += c; c = (d4 >> 26) as! u32; h4 = (d4 as! u32) & 0x03FFFFFF;
+    h0 += c * 5; c = h0 >> 26; h0 &= 0x03FFFFFF;
+    h1 += c;
+    st.h = [h0, h1, h2, h3, h4];
+}
+
+fn poly1305_update_padded(st: Poly1305&, data: const u8[:]) {
+    var off: i64 = 0;
+    while off + 16 <= data.len {
+        poly1305_block(st, data[off..off + 16]);
+        off += 16;
+    }
+    if off < data.len {
+        var pad16: u8[16] = [0; 16];
+        let rem = data.len - off;
+        pad16[0..rem].copy_from(data[off..data.len]);
+        poly1305_block(st, pad16[..]);
+    }
+}
+
+fn poly1305_finish(st: const Poly1305&) -> u8[16] {
+    var h0 = st.h[0]; var h1 = st.h[1]; var h2 = st.h[2]; var h3 = st.h[3]; var h4 = st.h[4];
+    var c = h1 >> 26; h1 &= 0x03FFFFFF;
+    h2 += c; c = h2 >> 26; h2 &= 0x03FFFFFF;
+    h3 += c; c = h3 >> 26; h3 &= 0x03FFFFFF;
+    h4 += c; c = h4 >> 26; h4 &= 0x03FFFFFF;
+    h0 += c * 5; c = h0 >> 26; h0 &= 0x03FFFFFF;
+    h1 += c;
+
+    var g0 = h0 + 5; c = g0 >> 26; g0 &= 0x03FFFFFF;
+    var g1 = h1 + c; c = g1 >> 26; g1 &= 0x03FFFFFF;
+    var g2 = h2 + c; c = g2 >> 26; g2 &= 0x03FFFFFF;
+    var g3 = h3 + c; c = g3 >> 26; g3 &= 0x03FFFFFF;
+    let g4 = h4 + c - (1 << 26);
+
+    let mask = (g4 >> 31) - 1;
+    let nmask = ~mask;
+    h0 = (h0 & nmask) | (g0 & mask);
+    h1 = (h1 & nmask) | (g1 & mask);
+    h2 = (h2 & nmask) | (g2 & mask);
+    h3 = (h3 & nmask) | (g3 & mask);
+    h4 = (h4 & nmask) | (g4 & mask);
+
+    let f0: u64 = (h0 | (h1 << 26)) + (st.s[0] as u64);
+    let f1: u64 = ((h1 >> 6) | (h2 << 20)) + (st.s[1] as u64) + (f0 >> 32);
+    let f2: u64 = ((h2 >> 12) | (h3 << 14)) + (st.s[2] as u64) + (f1 >> 32);
+    let f3: u64 = ((h3 >> 18) | (h4 << 8)) + (st.s[3] as u64) + (f2 >> 32);
+
+    let ws: u32[4] = [f0 as! u32, f1 as! u32, f2 as! u32, f3 as! u32];
+    var tag: u8[16] = [0; 16];
+    for i in 0..4 {
+        tag[i * 4] = (ws[i] & 255) as! u8;
+        tag[i * 4 + 1] = ((ws[i] >> 8) & 255) as! u8;
+        tag[i * 4 + 2] = ((ws[i] >> 16) & 255) as! u8;
+        tag[i * 4 + 3] = ((ws[i] >> 24) & 255) as! u8;
+    }
+    return tag;
+}
+
+fn aead_poly_tag(key: const u8[:], nonce: const u8[:], aad: const u8[:], ct: const u8[:]) -> u8[16] {
+    let otk = chacha20_block(key, 0, nonce);
+    var poly = poly1305_init(otk[0..32]);
+    poly1305_update_padded(poly, aad);
+    poly1305_update_padded(poly, ct);
+    var lens: u8[16] = [0; 16];
+    let al = aad.len as! u64;
+    let cl = ct.len as! u64;
+    for i in 0..8 {
+        lens[i] = ((al >> ((i * 8) as! u64)) & 255) as! u8;
+        lens[8 + i] = ((cl >> ((i * 8) as! u64)) & 255) as! u8;
+    }
+    poly1305_block(poly, lens[..]);
+    return poly1305_finish(poly);
+}
+
+// Seals `plaintext` + `aad` under 32-byte `key` & 12-byte `nonce`, appending `ciphertext || tag16` to `out`.
+fn chacha20_poly1305_seal(key: const u8[:], nonce: const u8[:], aad: const u8[:],
+                          plaintext: const u8[:], out: u8[>..]&) -> bool {
+    if key.len != 32 || nonce.len != 12 || plaintext.len > CHACHA20_MAX_LEN { return false; }
+    let start = out.len;
+    out.resize(start + plaintext.len + 16, 0);
+    chacha20_xor(key, 1, nonce, plaintext, out[start..start + plaintext.len]);
+    let tag = aead_poly_tag(key, nonce, aad, out[start..start + plaintext.len]);
+    for i in 0..16 { out[start + plaintext.len + i] = tag[i]; }
+    return true;
+}
+
+// Verifies tag in constant time and decrypts `ciphertext_and_tag` into `out`; rolls back on auth failure.
+fn chacha20_poly1305_open(key: const u8[:], nonce: const u8[:], aad: const u8[:],
+                          ct_and_tag: const u8[:], out: u8[>..]&) -> bool {
+    if key.len != 32 || nonce.len != 12 || ct_and_tag.len < 16 { return false; }
+    let ct_len = ct_and_tag.len - 16;
+    if ct_len > CHACHA20_MAX_LEN { return false; }
+    let ct = ct_and_tag[0..ct_len];
+    let tag = ct_and_tag[ct_len..];
+    let expected = aead_poly_tag(key, nonce, aad, ct);
+    if !ct_eq(tag, expected[..]) { return false; }
+    let start = out.len;
+    out.resize(start + ct_len, 0);
+    chacha20_xor(key, 1, nonce, ct, out[start..start + ct_len]);
+    return true;
 }

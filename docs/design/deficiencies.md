@@ -12,7 +12,7 @@ What is still missing, wrong, or weak in what was built on the `fork` branch (pr
 6. **TinyCC does not optimize or vectorize**, so a generator cannot benchmark generated kernels to pick one.
 7. **Non-pure `#run` sandboxing:** `#import_file` / `#import_dir` track file inputs and `--comptime-pure` restricts `#run` to `pure fn` + compiler hooks (cached with `@pure`), while non-pure runs do not sandbox `extern` C calls, clock, or env vars.
 8. **CPU limit counts loop ticks only:** infinite recursion without a loop ends at the stack limit.
-9. **Globals in emitted text initialize after the including file's**, and a `main` emitted into an imported file is ignored.
+9. **A `main` emitted into an imported file is ignored** (note: `#insert #run` globals already initialize at the directive's position in `src/main.cpp`, verified by `test/phase11_verify.goose`).
 10. **LSP `#run` visibility:** the language server sees `#run`-generated names only from a cached run until `goose check` re-runs after an input changes.
 
 ## Contracts and Z3

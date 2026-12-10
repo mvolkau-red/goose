@@ -621,9 +621,8 @@ pure fn rfind_byte(xs: const u8[:], b: u8) -> i64 {
     return -1;
 }
 
-// Concrete byte-slice overloads: dispatch to SIMD `find_bytes` / `rfind_byte`.
-pure fn find(xs: const u8[:], sub: const u8[:]) -> i64 { return find_bytes(xs, sub); }
-pure fn rfind(xs: const u8[:], sub: const u8[:]) -> i64 {
+// Backward byte-slice substring search using 16-byte SIMD `rfind_byte` + last-byte filter.
+pure fn rfind_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
     if sub.len == 0 { return xs.len; }
     if sub.len > xs.len { return -1; }
     let first = sub[0];
@@ -640,8 +639,11 @@ pure fn rfind(xs: const u8[:], sub: const u8[:]) -> i64 {
     return -1;
 }
 
-// The first / last occurrence of a subsequence, -1 if none.
-fn find<T>(xs: T[:], sub: T[:]) -> i64 {
+// The first / last occurrence of a subsequence, -1 if none (dispatches bytes to SIMD).
+pure fn find<T>(xs: T[:], sub: T[:]) -> i64 {
+    const if same<T, u8> || same<T, const u8> {
+        return find_bytes(xs, sub);
+    }
     if sub.len == 0 { return 0; }
     var i = 0;
     while i + sub.len <= xs.len {
@@ -650,7 +652,10 @@ fn find<T>(xs: T[:], sub: T[:]) -> i64 {
     }
     return -1;
 }
-fn rfind<T>(xs: T[:], sub: T[:]) -> i64 {
+pure fn rfind<T>(xs: T[:], sub: T[:]) -> i64 {
+    const if same<T, u8> || same<T, const u8> {
+        return rfind_bytes(xs, sub);
+    }
     if sub.len == 0 { return xs.len; }
     if sub.len > xs.len { return -1; }
     var i = xs.len - sub.len;
@@ -1984,6 +1989,22 @@ fn each_split<F>(s: u8[:], sep: u8[:]) {
         start += hit + sep.len;
     }
     F(s[start..]);
+}
+
+// Yields each line of `s` (splitting on LF or CRLF, omitting a trailing empty line after a final LF).
+fn each_line<F>(s: const u8[:]) {
+    var start: i64 = 0;
+    while start < s.len {
+        let i = find_byte(s[start..], '\n');
+        if i < 0 {
+            F(s[start..]);
+            return;
+        }
+        var end = start + i;
+        if end > start && s[end - 1] == '\r' { end -= 1; }
+        F(s[start..end]);
+        start += i + 1;
+    }
 }
 
 // The parts before and after the first sep, as slices into s, and true; or

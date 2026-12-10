@@ -9,8 +9,8 @@ template<typename F> void TypeCheck::ForOperands(Node *n, F f) {
         auto builtin = c->builtin >= 0;
         auto member = builtin && (BuiltinByKind(c->builtin).flags & BF_MEMBER);
         auto repl = builtin && c->builtin == B_REPLACE;
-        auto render = builtin && (c->builtin == B_PRINT || c->builtin == B_STR ||
-                                  c->builtin == B_FORMAT);
+        auto render = builtin && (c->builtin == B_PRINT || c->builtin == B_EPRINT ||
+                                  c->builtin == B_STR || c->builtin == B_FORMAT);
         auto first = true;
         auto kind = [&]() {
             auto k = first && member ? HK_RECEIVER

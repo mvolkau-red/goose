@@ -1105,3 +1105,148 @@ trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
     if !valid_utf8(s) { return ValidUtf8Witness { ok: 0 }, false; }
     return ValidUtf8Witness { ok: 1 }, true;
 }
+
+// ---- HTTP/1.1 Client, Cookie & MIME Helpers ----
+
+fn write_request(out: u8[>..]&, method: const u8[:], path: const u8[:], host: const u8[:],
+                 body: const u8[:] = "", content_type: const u8[:] = "",
+                 extra_headers: const u8[:] = "", keep_alive: bool = true) {
+    assert(find_byte(method, '\r') < 0 && find_byte(method, '\n') < 0 &&
+           find_byte(path, '\r') < 0 && find_byte(path, '\n') < 0 &&
+           find_byte(host, '\r') < 0 && find_byte(host, '\n') < 0 &&
+           find_byte(content_type, '\r') < 0 && find_byte(content_type, '\n') < 0);
+    format(out, method, " ", path, " HTTP/1.1\r\nHost: ", host, "\r\n");
+    if content_type.len > 0 { format(out, "Content-Type: ", content_type, "\r\n"); }
+    if body.len > 0 { format(out, "Content-Length: ", body.len, "\r\n"); }
+    if extra_headers.len > 0 { out.append(extra_headers); }
+    out.append(if keep_alive { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" });
+    if body.len > 0 { out.append(body); }
+}
+
+root struct Response {
+    status:   i64            = 0,
+    headers:  ReqHeader[>..] = [],
+    body_off: i64            = 0,
+    body_len: i64            = 0,
+}
+
+pure fn resp_body(raw: const u8[:], resp: const Response&) -> const u8[:] {
+    return raw[resp.body_off..resp.body_off + resp.body_len];
+}
+
+pure fn resp_header(raw: const u8[:], resp: const Response&, name: const u8[:]) -> const u8[:], bool {
+    for i in 0..resp.headers.len {
+        let no = resp.headers[i].name_off as i64;
+        let nl = resp.headers[i].name_len as i64;
+        if nl == name.len && eq_ignore_ascii_case(raw[no..no + nl], name) {
+            let vo = resp.headers[i].val_off as i64;
+            let vl = resp.headers[i].val_len as i64;
+            return raw[vo..vo + vl], true;
+        }
+    }
+    return raw[0..0], false;
+}
+
+// Parses an HTTP/1.1 response from `buf`. Returns total bytes consumed, 0 if incomplete, -1 if malformed.
+fn parse_response(buf: const u8[:], resp: Response&) -> i64 {
+    resp.status = 0;
+    resp.headers.clear();
+    resp.body_off = 0;
+    resp.body_len = 0;
+    let first_end = find_crlf(buf);
+    if first_end < 0 { return if buf.len > 8192 { -1 } else { 0 }; }
+    let line = buf[..first_end];
+    if line.len < 12 || line[0..7] != "HTTP/1." || (line[7] != '0' && line[7] != '1') || line[8] != ' ' {
+        return -1;
+    }
+    if line.len > 12 && line[12] != ' ' { return -1; }
+    let st, sok = parse_dec_i64(line[9..12]);
+    if !sok || st < 100 || st > 599 { return -1; }
+    resp.status = st;
+
+    var pos = first_end + 2;
+    var cl: i64 = 0;
+    var saw_cl = false;
+    loop {
+        let rel = find_crlf(buf[pos..]);
+        if rel < 0 { return if buf.len - pos > 32768 { -1 } else { 0 }; }
+        if rel == 0 {
+            pos += 2;
+            break;
+        }
+        if pos > 65536 { return -1; }
+        let hline = buf[pos..pos + rel];
+        let colon = find_byte(hline, ':');
+        if colon <= 0 || colon > 65535 { return -1; }
+        var vs = colon + 1;
+        while vs < hline.len && (hline[vs] == ' ' || hline[vs] == '\t') { vs += 1; }
+        var ve = hline.len;
+        while ve > vs && (hline[ve - 1] == ' ' || hline[ve - 1] == '\t') { ve -= 1; }
+        if ve - vs > 65535 { return -1; }
+        let name = hline[..colon];
+        let val = hline[vs..ve];
+        resp.headers.push(ReqHeader {
+            name_off: pos as! u32,
+            name_len: colon as! u16,
+            val_off:  (pos + vs) as! u32,
+            val_len:  (ve - vs) as! u16,
+        });
+        if eq_ignore_ascii_case(name, "content-length") {
+            if saw_cl { return -1; } // RFC 9112 §6.3 reject duplicate Content-Length
+            let v, ok = parse_dec_i64(val);
+            if !ok || v < 0 { return -1; }
+            cl = v;
+            saw_cl = true;
+        } else if eq_ignore_ascii_case(name, "transfer-encoding") {
+            return -1; // chunked responses not framed by fixed Content-Length parser
+        }
+        pos += rel + 2;
+    }
+    if cl > buf.len - pos { return 0; }
+    resp.body_off = pos;
+    resp.body_len = cl;
+    return pos + cl;
+}
+
+// Extracts the value of cookie `name` from a `Cookie:` header (`a=1; b=2`).
+pure fn parse_cookie(header: const u8[:], name: const u8[:]) -> const u8[:], bool {
+    var pos: i64 = 0;
+    while pos < header.len {
+        while pos < header.len && (header[pos] == ' ' || header[pos] == '\t' || header[pos] == ';') { pos += 1; }
+        if pos >= header.len { break; }
+        let semi = find_byte(header[pos..], ';');
+        let end = if semi < 0 { header.len } else { pos + semi };
+        let pair = header[pos..end];
+        let eq = find_byte(pair, '=');
+        if eq > 0 {
+            var ke = eq;
+            while ke > 0 && (pair[ke - 1] == ' ' || pair[ke - 1] == '\t') { ke -= 1; }
+            if pair[..ke] == name {
+                var vs = eq + 1;
+                var ve = pair.len;
+                while vs < ve && (pair[vs] == ' ' || pair[vs] == '\t') { vs += 1; }
+                while ve > vs && (pair[ve - 1] == ' ' || pair[ve - 1] == '\t') { ve -= 1; }
+                return pair[vs..ve], true;
+            }
+        }
+        pos = end + 1;
+    }
+    return header[0..0], false;
+}
+
+// Maps common file extensions (with or without leading '.') to MIME types.
+pure fn mime_for_ext(ext0: const u8[:]) -> const u8[:] {
+    let ext = if ext0.len > 0 && ext0[0] == '.' { ext0[1..] } else { ext0 };
+    if eq_ignore_ascii_case(ext, "html") || eq_ignore_ascii_case(ext, "htm") { return "text/html; charset=utf-8"; }
+    if eq_ignore_ascii_case(ext, "css") { return "text/css; charset=utf-8"; }
+    if eq_ignore_ascii_case(ext, "js") || eq_ignore_ascii_case(ext, "mjs") { return "application/javascript; charset=utf-8"; }
+    if eq_ignore_ascii_case(ext, "json") { return "application/json; charset=utf-8"; }
+    if eq_ignore_ascii_case(ext, "txt") { return "text/plain; charset=utf-8"; }
+    if eq_ignore_ascii_case(ext, "svg") { return "image/svg+xml"; }
+    if eq_ignore_ascii_case(ext, "png") { return "image/png"; }
+    if eq_ignore_ascii_case(ext, "jpg") || eq_ignore_ascii_case(ext, "jpeg") { return "image/jpeg"; }
+    if eq_ignore_ascii_case(ext, "webp") { return "image/webp"; }
+    if eq_ignore_ascii_case(ext, "wasm") { return "application/wasm"; }
+    if eq_ignore_ascii_case(ext, "ico") { return "image/x-icon"; }
+    return "application/octet-stream";
+}

@@ -356,13 +356,22 @@ struct Workspace {
                 if (!ast.errors.empty()) return 0;
                 Purity purity(ast);
                 purity.Run();
+                for (auto &[sp, _] : purity.impure)
+                    if (sp && sp->sf) an->impure_fns.insert(sp->sf);
+                for (auto f : ast.functions)
+                    if (f->isextern && !f->ispure) an->impure_fns.insert(f);
                 if (!ast.errors.empty()) return 0;
                 RunEditorChecks(ast, purity, stdlibdirs, exe);
                 if (!ast.errors.empty()) return 0;
-                // At the level a run or build defaults to (DEFAULTOPTLEVEL),
-                // so that the checkfree verdicts here are theirs.
-                RunOptimizer(ast, DEFAULTOPTLEVEL);
-                RunBcePass(ast, false);
+                // Only run Optimizer + BCE in the editor when a `checkfree` function exists,
+                // because BCE only emits diagnostics for `checkfree` verdicts (~3x faster edits).
+                bool has_checkfree = false;
+                for (auto f : ast.functions)
+                    if (f->checkfree) { has_checkfree = true; break; }
+                if (has_checkfree) {
+                    RunOptimizer(ast, DEFAULTOPTLEVEL);
+                    RunBcePass(ast, false);
+                }
                 return 0;
             });
         } catch (CompileError &e) {

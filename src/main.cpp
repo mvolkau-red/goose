@@ -1506,16 +1506,68 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
     auto scan_stamp = [&]() -> uint64_t {
         struct Entry { string name; uint64_t mt, sz; };
         vector<Entry> entries;
+        set<string> extra_dirs, extra_files;
         std::error_code ec;
-        auto dir = filesystem::path(target).parent_path();
-        if (dir.empty()) dir = ".";
-        for (auto &ent : filesystem::directory_iterator(dir, ec)) {
-            if (!ent.is_regular_file(ec) || ent.path().extension() != ".goose") continue;
+        auto root_dir = filesystem::path(target).parent_path();
+        if (root_dir.empty()) root_dir = ".";
+        auto add_file = [&](const filesystem::path &p) {
+            std::error_code fec;
+            if (!filesystem::is_regular_file(p, fec) || fec) return;
+            auto wt = filesystem::last_write_time(p, fec);
+            if (fec) return;
+            auto sz = filesystem::file_size(p, fec);
+            if (fec) return;
             entries.push_back({
-                ent.path().filename().string(),
-                (uint64_t)ent.last_write_time(ec).time_since_epoch().count(),
-                (uint64_t)ent.file_size(ec),
+                p.generic_string(),
+                (uint64_t)wt.time_since_epoch().count(),
+                (uint64_t)sz,
             });
+        };
+        auto scan_imports = [&](const filesystem::path &gp) {
+            string txt;
+            if (!LoadFile(gp.string(), txt)) return;
+            auto base = gp.parent_path();
+            for (const char *kw : { "#import_file", "#import_dir" }) {
+                size_t pos = 0, kwlen = strlen(kw);
+                bool isdir = kw[8] == 'd';
+                while ((pos = txt.find(kw, pos)) != string::npos) {
+                    auto nl = txt.find('\n', pos + kwlen);
+                    auto q1 = txt.find('"', pos + kwlen);
+                    if (q1 == string::npos || (nl != string::npos && q1 > nl)) { pos += kwlen; continue; }
+                    auto q2 = txt.find('"', q1 + 1);
+                    if (q2 == string::npos || (nl != string::npos && q2 > nl)) { pos = q1 + 1; continue; }
+                    auto ref = (base / txt.substr(q1 + 1, q2 - q1 - 1)).lexically_normal();
+                    if (isdir) extra_dirs.insert(ref.generic_string());
+                    else extra_files.insert(ref.generic_string());
+                    pos = q2 + 1;
+                }
+            }
+        };
+        for (auto it = filesystem::recursive_directory_iterator(
+                 root_dir, filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            auto p = it->path();
+            auto fn = p.filename().string();
+            std::error_code fec;
+            if (it->is_directory(fec) && !fec && (fn == ".git" || fn.rfind("build", 0) == 0)) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            fec.clear();
+            if (it->is_regular_file(fec) && !fec && p.extension() == ".goose") {
+                add_file(p);
+                scan_imports(p);
+            }
+        }
+        for (auto &f : extra_files) add_file(f);
+        for (auto &d : extra_dirs) {
+            ec.clear();
+            for (auto it = filesystem::recursive_directory_iterator(
+                     d, filesystem::directory_options::skip_permission_denied, ec);
+                 !ec && it != filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                std::error_code fec;
+                if (it->is_regular_file(fec) && !fec) add_file(it->path());
+            }
         }
         sort(entries.begin(), entries.end(), [](const Entry &x, const Entry &y) { return x.name < y.name; });
         uint64_t h = 14695981039346656037ULL;
@@ -1526,25 +1578,54 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         }
         return h;
     };
-    auto run_once = [&]() -> int {
+    if (once) {
         vector<string> cmd = { exe, "run", "--no-cache", target };
         if (!dev_args.empty()) {
             cmd.push_back("--");
             cmd.insert(cmd.end(), dev_args.begin(), dev_args.end());
         }
+        fprintf(stderr, "goose dev: running %s (TinyCC hot-reload)\n", target.c_str());
         return RunPassthrough(cmd);
+    }
+    auto dev_dir = cat(GooseHome(), "/dev");
+    std::error_code mkec;
+    filesystem::create_directories(dev_dir, mkec);
+    auto bin_path = cat(dev_dir, "/", PathStem(target), "_",
+                        ComptimeHashHex(AbsolutePath(target)).substr(0, 12),
+                        #ifdef _WIN32
+                            ".exe"
+                        #else
+                            ""
+                        #endif
+                        );
+    intptr_t child = 0;
+    auto rebuild_and_spawn = [&]() {
+        auto t0 = chrono::steady_clock::now();
+        StopChild(child);
+        child = 0;
+        vector<string> bcmd = { exe, "build", "--fast", "-o", bin_path, target };
+        int brc = RunPassthrough(bcmd);
+        if (brc != 0) {
+            fprintf(stderr, "goose dev: build failed (exit %d), waiting for next edit...\n", brc);
+            return;
+        }
+        vector<string> rcmd = { bin_path };
+        rcmd.insert(rcmd.end(), dev_args.begin(), dev_args.end());
+        child = SpawnPassthrough(rcmd);
+        auto ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count();
+        if (!child) fprintf(stderr, "goose dev: failed to launch %s\n", bin_path.c_str());
+        else fprintf(stderr, "goose dev: restarted %s in %lld ms\n", target.c_str(), (long long)ms);
     };
     auto stamp = scan_stamp();
-    fprintf(stderr, "goose dev: running %s (TinyCC hot-reload)\n", target.c_str());
-    int rc = run_once();
-    if (once) return rc;
+    fprintf(stderr, "goose dev: watching %s (Tier 1 sharded --fast reload)\n", target.c_str());
+    rebuild_and_spawn();
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
         auto ns = scan_stamp();
         if (ns != stamp) {
             stamp = ns;
             fprintf(stderr, "goose dev: change detected, reloading %s...\n", target.c_str());
-            run_once();
+            rebuild_and_spawn();
         }
     }
 }
@@ -1883,6 +1964,7 @@ int Main(int argc, char **argv) {
         }
         if (shared) standalone = true;
         if (fastbuild && optlevel < 0) optlevel = 0;
+        if (fastbuild && !bcetest && !bcelines) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards, outname };
         outname.clear();
     }

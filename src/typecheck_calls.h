@@ -2395,6 +2395,7 @@ GOOSE_IMPL void TypeCheck::NoteTemp(Node *n, const Val &v, int cyclecalls) {
     const char *where = nullptr;
     if (auto c = Is<Call>(n)) {
         if (c->builtin == B_PRINT) where = "the arguments of print(...), whose text";
+        else if (c->builtin == B_EPRINT) where = "the arguments of eprint(...), whose text";
         else if (c->builtin == B_STR) where = "the arguments of str(...), whose text";
     } else if (nonfixed && Is<ArrayLit>(n)) {
         where = "a non-fixed-size array literal, which";

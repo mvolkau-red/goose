@@ -243,8 +243,9 @@ fn lex(from: i64) {
             continue;
         }
         if ascii::is_digit(c) {
-            var v: i64 = 0;
-            while i < src.len && ascii::is_digit(src[i]) { v = v * 10 + (src[i] - '0'); i += 1; }
+            let start = i;
+            while i < src.len && ascii::is_digit(src[i]) { i += 1; }
+            let v, _ = parse_int(src[start..i]);
             toks.push(Tok { k: T_NUM, line: line, col: col, a: v, b: 0 });
             continue;
         }

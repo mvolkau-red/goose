@@ -18,18 +18,8 @@
 //   ./build_win/fourneau_server.exe [--port 8080] [--db path.sqlite] [--allow-quit]
 #import checks;
 #check #run checks::forbid_blocking_in_handlers("handle_");
-import std;
-import os;
-import fs;
-import html;
-import http;
-import http_io;
-import sse;
-import crypto;
-import json;
-import sqlite;
-import slot_pool;
-import dictionary;
+#check #run checks::must_use();
+import std, os, fs, html, http, http_io, sse, crypto, json, sqlite, slot_pool, dictionary;
 
 const JWT_SECRET: const u8[:] = "goose-fourneau-dragrace-jwt-key";
 const RESP_PLAINTEXT_KA: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!";

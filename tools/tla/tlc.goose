@@ -12,14 +12,10 @@
 // Successors come from a continuation stack walked by `act` (TLC's
 // getNextStates with an explicit list of pending conjuncts).
 
-import std;
-import os;
-import json;
-
-import vals;
-import front;
-import interp;
-import engine;
+#import checks;
+#check #run checks::must_use();
+import std, os, json;
+import vals, front, interp, engine;
 
 // ---------------------------------------------------------------- actions
 // Successors from a continuation stack (TLC's getNextStates with pending conjuncts).

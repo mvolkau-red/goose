@@ -16,12 +16,17 @@
 #endif
 
 #ifdef _WIN32
-    #define WIN32_LEAN_AND_MEAN
-    #define NOMINMAX
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
     #include <windows.h>
     #include <io.h>
     #include <process.h>
 #else
+    #include <signal.h>
     #include <unistd.h>
     #include <dlfcn.h>
     #include <fcntl.h>
@@ -89,30 +94,36 @@ ProcessResult RunProcess(const vector<string> &argv, const string &cwd, bool ech
     return r;
 }
 
+#ifdef _WIN32
+static vector<string> WinQuoteArgv(const vector<string> &argv) {
+    // Windows CRT _spawnv joins argv with spaces without quoting, so any
+    // argument containing spaces splits into multiple argv slots unless quoted.
+    vector<string> quoted;
+    quoted.reserve(argv.size());
+    for (auto &a : argv) {
+        bool need = a.empty() || a.find_first_of(" \t\"") != string::npos;
+        if (!need) { quoted.push_back(a); continue; }
+        string q = "\"";
+        size_t bs = 0;
+        for (char c : a) {
+            if (c == '\\') { bs++; }
+            else if (c == '"') { q.append(bs * 2 + 1, '\\'); q += '"'; bs = 0; }
+            else { q.append(bs, '\\'); q += c; bs = 0; }
+        }
+        q.append(bs * 2, '\\');
+        q += '"';
+        quoted.push_back(std::move(q));
+    }
+    return quoted;
+}
+#endif
+
 int RunPassthrough(const vector<string> &argv) {
     if (argv.empty()) return -1;
     fflush(stdout);
     fflush(stderr);
     #ifdef _WIN32
-        // Windows CRT _spawnv joins argv with spaces without quoting, so any
-        // argument containing spaces (such as C:/Users/First Last/.goose/...)
-        // splits into multiple argv slots in the child unless quoted here.
-        vector<string> quoted;
-        quoted.reserve(argv.size());
-        for (auto &a : argv) {
-            bool need = a.empty() || a.find_first_of(" \t\"") != string::npos;
-            if (!need) { quoted.push_back(a); continue; }
-            string q = "\"";
-            size_t bs = 0;
-            for (char c : a) {
-                if (c == '\\') { bs++; }
-                else if (c == '"') { q.append(bs * 2 + 1, '\\'); q += '"'; bs = 0; }
-                else { q.append(bs, '\\'); q += c; bs = 0; }
-            }
-            q.append(bs * 2, '\\');
-            q += '"';
-            quoted.push_back(std::move(q));
-        }
+        auto quoted = WinQuoteArgv(argv);
         vector<const char *> wargs;
         for (auto &q : quoted) wargs.push_back(q.c_str());
         wargs.push_back(nullptr);
@@ -135,6 +146,53 @@ int RunPassthrough(const vector<string> &argv) {
         if (WIFEXITED(status)) return WEXITSTATUS(status);
         if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
         return 1;
+    #endif
+}
+
+intptr_t SpawnPassthrough(const vector<string> &argv) {
+    if (argv.empty()) return 0;
+    fflush(stdout);
+    fflush(stderr);
+    #ifdef _WIN32
+        auto quoted = WinQuoteArgv(argv);
+        vector<const char *> wargs;
+        for (auto &q : quoted) wargs.push_back(q.c_str());
+        wargs.push_back(nullptr);
+        intptr_t h = _spawnv(_P_NOWAIT, argv[0].c_str(), wargs.data());
+        return h == -1 ? 0 : h;
+    #else
+        vector<char *> args;
+        args.reserve(argv.size() + 1);
+        for (auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));
+        args.push_back(nullptr);
+        pid_t pid = fork();
+        if (pid < 0) return 0;
+        if (pid == 0) {
+            execv(argv[0].c_str(), args.data());
+            _exit(127);
+        }
+        return (intptr_t)pid;
+    #endif
+}
+
+void StopChild(intptr_t child) {
+    if (!child) return;
+    #ifdef _WIN32
+        HANDLE h = (HANDLE)child;
+        TerminateProcess(h, 1);
+        WaitForSingleObject(h, 2000);
+        CloseHandle(h);
+    #else
+        pid_t pid = (pid_t)child;
+        kill(pid, SIGTERM);
+        int status = 0;
+        for (int i = 0; i < 40; i++) {
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r > 0 || (r < 0 && errno != EINTR)) return;
+            usleep(10000);
+        }
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     #endif
 }
 

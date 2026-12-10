@@ -3087,6 +3087,33 @@ struct Ast {
         return !p.cachekey.empty() || p.builtin >= 0;
     }
 
+    // 64 KiB slab bump arena for Ast nodes, TypeExprs, and TypeDetails.
+    // Declared before ownership vectors so ~Ast() runs destructors before slabs free.
+    struct BumpArena {
+        vector<uint8_t *> slabs;
+        uint8_t *cur = nullptr;
+        uint8_t *end = nullptr;
+        BumpArena() = default;
+        BumpArena(const BumpArena &) = delete;
+        BumpArena &operator=(const BumpArena &) = delete;
+        ~BumpArena() {
+            for (auto *m : slabs) ::operator delete(m);
+        }
+        void *Alloc(size_t sz, size_t align) {
+            uintptr_t p = ((uintptr_t)cur + (align - 1)) & ~(uintptr_t)(align - 1);
+            if (!cur || p + sz > (uintptr_t)end) {
+                size_t cap = max<size_t>(65536, sz + align);
+                auto *m = (uint8_t *)::operator new(cap);
+                slabs.push_back(m);
+                cur = m;
+                end = m + cap;
+                p = ((uintptr_t)cur + (align - 1)) & ~(uintptr_t)(align - 1);
+            }
+            cur = (uint8_t *)(p + sz);
+            return (void *)p;
+        }
+    } arena;
+
     vector<Node *> allnodes;
     vector<TypeExpr *> alltypes;
     vector<TypeDetail *> typedetails;
@@ -3157,9 +3184,9 @@ struct Ast {
     }
 
     ~Ast() {
-        for (auto n : allnodes) delete n;
-        for (auto t : alltypes) delete t;
-        for (auto d : typedetails) delete d;
+        static_assert(std::is_trivially_destructible_v<TypeExpr>, "TypeExpr must stay POD for arena");
+        for (auto n : allnodes) n->~Node();
+        for (auto d : typedetails) d->~TypeDetail();
         for (auto f : functions) delete f;
         for (auto s : structs) delete s;
         for (auto s : unknowntypes) delete s;
@@ -3176,7 +3203,7 @@ struct Ast {
     }
 
     TypeExpr *NewType(TypeKind kind, Line line) {
-        auto t = new TypeExpr(kind, line);
+        auto t = new (arena.Alloc(sizeof(TypeExpr), alignof(TypeExpr))) TypeExpr(kind, line);
         alltypes.push_back(t);
         return t;
     }
@@ -3199,7 +3226,6 @@ struct Ast {
     // leaves the namespace too; the other declarations register at their
     // end, which a dropped one never reached. The nodes stay owned here.
     void DropSince(const DeclMark &m) {
-        for (auto i = m.types; i < alltypes.size(); i++) delete alltypes[i];
         alltypes.resize(m.types);
         for (auto i = m.functions; i < functions.size(); i++) delete functions[i];
         functions.resize(m.functions);
@@ -3260,7 +3286,7 @@ struct Ast {
     }
 
     template<typename T> T *NewDetail() {
-        auto d = new T();
+        auto d = new (arena.Alloc(sizeof(T), alignof(T))) T();
         typedetails.push_back(d);
         return d;
     }
@@ -3345,7 +3371,7 @@ struct Ast {
     }
 
     template<typename T, typename... Args> T *New(Args &&...args) {
-        auto n = new T(std::forward<Args>(args)...);
+        auto n = new (arena.Alloc(sizeof(T), alignof(T))) T(std::forward<Args>(args)...);
         allnodes.push_back(n);
         return n;
     }

@@ -131,68 +131,42 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
    - `stdlib/bits.goose`: pre-resized direct-write `where` + `u8` specialization of `compress`.
    - `stdlib/html.goose` (8-byte SWAR for 8..15B spans in `escape`), `stdlib/binary.goose` (single-`append` stack-batched `write_u16/u32/u64{le,be}`), `stdlib/sse.goose` (flat 64-bit `live_bits` `ctz` `Hub`), `stdlib/sql.goose` (`find_byte` in `has_semicolon_injection` & `next_tok`).
 
-### Phase 22 — Upstream harvest, returning APIs, quick DX wins
+### Phase 22 — Upstream harvest, returning APIs, quick DX wins, WSL2 `fourneau-zig` baseline ✅ DONE (3-round `/ponytails` CONVERGED)
 
-1. **Upstream & community harvest** (synced with upstream `origin/master` `53f6ea2a` on 2026-12-10;
-   already landed via upstream merge: `#481` LSP document highlight/type definition/prepare rename/code actions/range & on-type formatting, `#443` const hover, `#444` package C header depfile rebuilds, `#492`/`#493`/`#497`/`#516`/`defer_shrink_exits` soundness fixes, `#511` JIT includes, `#512` tinycc `-ar`, `#515` CMake install, `#475`/`#476`/`#478`/`#505`/`coro_namespaces`):
-   - remaining upstream `rfc-par-for` (unmerged branch): `distinct` (call-site-verified `__restrict`), `chunk`/`chunk_at`, by-value
-     `par for` captures, force-inline `simd for`, `pure extern fn`, tree-shaped float/`min`/`max` reductions;
-   - remaining open soundness & perf PRs: `Christian-SC26` (`#495`), `DanielHesslow` (`#426`
-     big struct copy aliasing), `peterkmg` (`#510` no LTO on generated `goose_symbols` tables),
-     `Adiuk24` (`read-file-direct` zero-copy `read_file` + `#501` `native-find-bytes`),
-     `haydenflinner` (`#347` `find_all` + ARM64 NEON).
-2. **Returning and iterating forms of `os`/`fs`/`proc`** (replaces the script SDK; NRVO, so no copy):
-   `read_file(p) -> u8[>..], bool`, `fs::join(a, b) -> u8[>..]`, `os::temp_dir() -> u8[>..]`,
-   `fs::each_file(root, pattern) { p => ... }` over `fs::glob`, `each_line(text) { l => ... }`,
-   `proc::run(argv) -> proc::Out { code, out, err }`; the out-parameter forms stay for hot paths.
-   **`proc::spawn(argv) -> linear Child`** (`read_line`, `write`, `wait`, `kill`) and the **`eprint`**
-   builtin. ~350 Goose + ~150 C.
-3. **Stdlib production gaps**:
-   - `stdlib/ring_buffer.goose` (from `bsandham/goose:feat/circular-buffer`): power-of-2 ring + two-slice
-     `readable_slices` for `http_io`, SSE and BFS queues;
-   - `stdlib/time.goose` (on PR `#416`, "UTC timestamp formatting in `os`", + Howard Hinnant's branchless
-     calendar): `format_iso8601`,
-     `parse_iso8601`, `format_http_date`, `Duration`;
-   - `stdlib/os.goose` + `src/runtime/runtime_os.h`: `stat(path) -> FileInfo, bool`, `on_signal`
-     (`SIGINT`/`SIGTERM` graceful shutdown), `is_tty`, `pid`, `linear File` (`open`/`read`/`write`/
-     `close`), `mmap_ro`;
-   - `stdlib/crypto.goose`: streaming `Sha256` (`init`/`update`/`finish`, removing the `O(msg.len)`
-     temporary in `hmac_sha256`), `uuid_v4`/`uuid_v7`, `hkdf_sha256`, constant-time `chacha20_poly1305`;
-   - `stdlib/crc32.goose` (slice-by-8 SWAR) + pure-Goose `lz4` block codec + `gzip`/`deflate`
-     (`Content-Encoding: gzip` for Fourneau);
-   - `stdlib/url.goose` + HTTP client (`http::write_request`/`parse_response`, `parse_cookie`,
-     `mime_for_ext`) + `stdlib/ws.goose` (RFC 6455, SWAR 8-byte XOR mask) + `stdlib/log.goose`
-     (`src_file()`/`src_line()`).
-4. **Ponytails consolidation**:
-   - `stdlib/str_pool.goose` and `stdlib/set.goose` (count the arenas it replaces first: `tools/tla`'s
-     `sbytes` is one; the earlier "5 in `tla`/`build`/`sim`/`http`" was not verified);
-   - `std::parse_int` used instead of remaining hand-rolled decimal loops (`x * 10 + d` in
-     `tools/tla/vals.goose` and other non-hot-path files);
-   - `checks::must_use()` on in `bench/fourneau/` and `tools/tla/`.
-5. **Quick DX wins** (no design needed):
-   - **comma imports** `import std, os, fs;` (~15 LOC, `ParseImport`);
-   - **`goose dev` Tier 1**: spawn and kill the child instead of waiting on it, watch the program's
-     files and `#import_file`/`#import_dir` inputs recursively, rebuild with the shard cache (~80 LOC,
-     `src/main.cpp`);
-   - **LSP stdlib AST cache** across edits (~200 LOC, `src/lsp.h`); measure the edit-check baseline
-     first (the DX report's 150–400 ms is an estimate);
-   - **LSP effect modifier**: a semantic-token modifier on calls that reach `extern`/global writes/
-     threads, from `src/purity.h` (~40 LOC; the `!` look without syntax);
-   - **`#insert #run` globals initialize at the directive's position**, not after the file's globals
-     (deficiencies Comptime 9);
-   - **pragmatic compiler feedback-loop shortcuts** ([research_soa_parser_direct_backend.md](research_soa_parser_direct_backend.md) §6.1, ~150 LOC total, zero AST redesign — speeds up every build/test/LSP loop across Phases 22–26):
-     - default `nobce = true` under `--fast` (`src/main.cpp:1882`, immediate **-200 ms** on 100k-LOC `--fast` builds);
-     - `src/lexer.h` fast-path: length-switched keyword lookup (dropping `unordered_map` hash probes on every identifier), direct `uint64_t` integer parsing (skipping `numbuf`/`strtoull`), and zero-copy `PeekTok()` (no `std::string sval`/`numbuf` copies);
-     - `src/ast.h` pooled bump arena for `Ast::New<T>`, `NewType`, and `NewDetail` (eliminating per-node `new`/`delete` churn across CLI & LSP).
-6. **Apples-to-apples WSL2 benchmark against actual `fourneau-zig` (`https://fourneau.y2kbugger.com/?class=premium-4&protocol=tls`)**:
-   - The public dragrace site compares against `fourneau-zig` / `roux` (not our synthetic `ref_c.c`), so add a reproducible WSL2 Linux harness (`bench/fourneau/run_fourneau_zig_wsl.sh` + `bench/fourneau/README.md`) that clones & builds actual `fourneau-zig` (`https://github.com/Eldhus/fourneau`) alongside Goose Fourneau on WSL Ubuntu 26.04 and runs the exact official dragrace setup (`h2load` / `wrk` / `oha`, pinned to 4 cores via `taskset -c 0-3` to mirror `premium-4`):
-     - **Plaintext**: `GET /plaintext`, H2 `32×8`
-     - **Echo 4 KiB**: `POST /echo`, H2 `128×2`
-     - **Templates (~8.7 KB)**: `GET /catalog` (96 rows × 9 fields), H2 `128×2`
-     - **SSE (Datastar)**: `GET /sse` (10 events), H2 `128×2`
-     - **Connection churn**: `GET /plaintext`, H1.1 `64` one-shot (`Connection: close`)
-     - **RealWorld (Conduit)**: SQLite WAL reads + writes, H2 `128×2`
-   - Measure req/s, p50/p99 latency, and RSS (MiB) head-to-head on WSL2 over `h2c` / HTTP/1.1 first (the honest Phase 22 `epoll` vs. `fourneau-zig` `io_uring` baseline, plus noting any route/TLS gaps), and keep the exact same harness ready to switch to `protocol=tls` (H2+TLS & H1.1+TLS) as the Phase 24 exit gate once `io_uring` + TLS 1.3→kTLS land.
+1. **✅ Upstream & community harvest**:
+   - Merged 20 upstream commits (`fb318d84..53f6ea2a`, commit `a6e80d87`): `#481` LSP editing/formatting, `#443` const hover, `#444` package C header depfiles, `#492`/`#493`/`#497`/`#516`/`defer_shrink_exits` soundness fixes, `#511` JIT includes (dropped redundant fork workaround), `#512` TinyCC `-ar`, `#515` CMake install, `#475`/`#476`/`#478`/`#505`/`coro_namespaces`.
+   - Adopted `#510` (`-fno-lto` on `goose_symbols.c` in `src/native.h`), `read-file-direct` zero-copy `gs_os_read_stream` (`src/runtime/runtime_os.h`), and `#501` SIMD `find_bytes`/`rfind_bytes` dispatch via `const if same<T, u8>` inside `pure fn find<T>`/`rfind<T>`.
+   - Remaining unmerged upstream PRs (`rfc-par-for`, `#495`, `#426`, `#347`): tracked for future upstream syncs.
+2. **✅ Returning and iterating forms of `os`/`fs`/`proc` + `eprint` + `linear proc::Child`**:
+   - Shipped `eprint` builtin (`B_EPRINT` across `builtins.h`, `typecheck_*`, `purity.h`, `codegen_frames.h`, `codegen_builtins.h`, `gs_err_bytes`).
+   - Shipped returning `read_file(p) -> u8[>..], bool`, `temp_dir() -> u8[>..]`, `cwd() -> u8[>..]`, `fs::join(a, b) -> u8[>..]`, `fs::each_file<F>(root, pattern)`, `each_line<F>(s)`, `proc::run(av) -> proc::Out { code, out, err }`, and `linear proc::Child` (`spawn`, `write`, `close_stdin`, `read_line` w/ 4 KiB buffered `memchr`, `wait`, `kill`, async-signal-safe POSIX `gs_posix_build_envp` + `FD_CLOEXEC`).
+3. **✅ Stdlib production gaps** (`test/phase22_verify.goose`: **40/40 PASS** JIT & AOT `-O2` on Windows + WSL2, plus Python dynamic-Huffman `gzip` interop):
+   - `stdlib/ring_buffer.goose` (`Ring<T>`, wrap-around `readable_slices`, `write_bytes`/`read_bytes`);
+   - `stdlib/time.goose` (Howard Hinnant branchless civil calendar w/ pre-1970 Euclidean floor, `format_iso8601`, `parse_iso8601` w/ Gregorian leap-year & `i64` ns overflow validation, RFC 9110 `format_http_date`, `Duration`);
+   - `stdlib/os.goose` + `src/runtime/runtime_os.h`: `stat(path) -> FileInfo, bool`, `on_signal`/`signal_fired`, `is_tty`, `pid`, `linear File`, `linear Mmap` (`mmap_ro`/`mmap_read`/`munmap`);
+   - `stdlib/crypto.goose`: streaming `Sha256`, RFC 5869 `hkdf_sha256`, RFC 9562 `uuid_v4`/`uuid_v7`, constant-time RFC 8439 `chacha20_poly1305_seal`/`open` (8-byte XOR + direct `load_le32` Poly1305 + 32-bit block-counter cap);
+   - `stdlib/crc32.goose` (slice-by-8 IEEE CRC-32 + Adler-32), `stdlib/lz4.goose` (8-byte XOR+ctz + doubling RLE copy), `stdlib/gzip.goose` (RFC 1951 DEFLATE stored/fixed/dynamic Huffman w/ bulk BitReader refill + RFC 1952 GZIP CRC-32/ISIZE, byte-exact interop with Python `gzip -9`);
+   - `stdlib/url.goose` (zero-alloc RFC 3986 parser + percent codec reusing `ascii::hex_value`), `stdlib/http.goose` (`write_request`, hardened `parse_response` + `resp_header`/`resp_body`, `parse_cookie`, `mime_for_ext`), `stdlib/ws.goose` (RFC 6455 SHA-1/Base64 `accept_key`, validated `parse_frame`, 8-byte SWAR XOR `mask_payload`), `stdlib/log.goose` (ISO-8601 `eprint` structured logger w/ `src_file()`/`src_line()`).
+4. **✅ Ponytails consolidation**:
+   - Shipped `stdlib/str_pool.goose` & `stdlib/set.goose` (direct 5 B/slot SwissTable `soa struct`s);
+   - Replaced hand-rolled decimal loops in `tools/tla/vals.goose` & `tools/tla/front.goose` with `parse_int`;
+   - Enabled `#check #run checks::must_use()` + comma imports in `bench/fourneau/server.goose` & `tools/tla/tlc.goose`, and returning `read_file`/`each_line` in `stdlib/build.goose`.
+5. **✅ Quick DX wins & compiler feedback-loop shortcuts**:
+   - **comma imports** `import std, os, fs;` + `import .a, .b;` (`src/parser.h` + `tree-sitter/grammar.js`, 41/41 corpus);
+   - **`goose dev` Tier 1**: recursive `.goose` + `#import_file`/`#import_dir` watch, fast sharded build (`goose build --fast`), non-blocking `SpawnPassthrough` + `StopChild` (`src/process.{h,cpp}`, `src/main.cpp`);
+   - **LSP edit-check speedup + effect modifier**: gated `RunOptimizer + RunBcePass` in `Workspace::Analyze` on `has_checkfree` (**817 ms → 232 ms**, **3.5× faster** on `bench/fourneau/server.goose`, **6.3×** excluding `#run` startup) and added `"modification"` (`SM_MODIFICATION`) semantic-token modifier for impure calls (`src/lsp_features.h`, `src/lsp_workspace.h`, `src/lsp_analysis.h`);
+   - **pragmatic compiler feedback-loop shortcuts**: `--fast` implies `nobce = true`, `constexpr` length-switched `LookupKeyword` (`static_assert`-checked against `TOKENS_KEYWORDS`), direct `uint64_t` decimal/hex lexer parsing, zero-copy `PeekTok()`, and 64 KiB slab `BumpArena` in `src/ast.h`;
+   - confirmed `#insert #run` globals init order already fixed in Phase 11 (updated `docs/design/deficiencies.md`).
+6. **✅ Apples-to-apples WSL2 head-to-head baseline vs actual `fourneau-zig`** (`bench/fourneau/run_fourneau_zig_wsl.sh`, `bench/fourneau/README.md`):
+   - Server pinned to 4 cores (`taskset -c 0-3`) vs `oha 1.16.0` loader on 8 cores (`taskset -c 4-11`) on WSL2 Ubuntu 26.04 (Linux 6.18.58), 100.0% HTTP 200 across all runs.
+   - **Even before Phase 24's `io_uring` + kTLS, Goose Fourneau (`epoll`, 4w, 1.6 MiB, 5.4 MiB RSS) already beats `fourneau-zig` (`io_uring`, 4 shards, `zig build` `ReleaseSafe` `x86-64-v3`, 18 MiB, 20.2 MiB RSS) on 5 of 6 workloads**:
+     - Plaintext H1 (`256c`): **316,324** vs 276,298 req/s (**1.14×**, p99 1,521 vs 3,269 µs)
+     - Plaintext h2c (`32c × 8s`): **508,144** vs 428,856 req/s (**1.18×**, p99 866 vs 1,346 µs)
+     - Echo 4 KiB H1 (`256c`): **257,715** vs 213,576 req/s (**1.21×**, p99 1,990 vs 3,233 µs)
+     - Templates H1 (`256c`): **85,624** (23.7 KiB `/templates`) vs 73,612 req/s (8.7 KiB `/catalog`, **1.16×** while rendering 2.7× more HTML; Phase 24 aligns byte-for-byte with `workloads/templates.html`)
+     - SSE Datastar H1 (`128c`): 147,939 vs **154,905** req/s (0.96×, p99 **1,288** vs 1,335 µs)
+     - Churn close H1 (`64c`): **49,760** vs 48,673 req/s (**1.02×**)
+     - Post-bench RSS: **5.4 MiB** vs 20.2 MiB (**3.74× less RAM**).
 
 ### Phase 23 — Comptime 80/20, language surface, `#platform`, `build` + `zig cc`
 
@@ -353,8 +327,8 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
    sections, Volar `SpanMap` in LSP, whole-file `goose desugar`), with TLA+ kept as a formal proof
    compiler and Gherkin/BDD deferred to its own separate track
    ([research_pluggable_syntax_hooks.md](research_pluggable_syntax_hooks.md)).
-7. **Fast-build progression — Phase 22 (in flight) → Phase 23 V steals → Phase 27+ Next Big Stage (1M LOC/sec)**:
-   Phase 22 lands the ~150 LOC frontend shortcuts (`--fast` → `--no-bce`, `Lexer` fast-path, `Ast` bump arena);
+7. **Fast-build progression — Phase 22 (done) → Phase 23 V steals → Phase 27+ Next Big Stage (1M LOC/sec)**:
+   Phase 22 landed the ~150 LOC frontend shortcuts (`--fast` → `--no-bce`, `Lexer` fast-path, `Ast` bump arena);
    Phase 23 lands the ~250 LOC V-compiler backend steals inside the `build` toolchain (single-TU `TCC_OUTPUT_EXE`
    cold `--fast` + in-process TCC link, parallel per-file shard C CodeGen, CLI leak-on-exit → 96k-LOC cold
    `--fast` ≤ 750 ms); the full flat-token SWAR lexer, 16-byte SoA AST + packed 32-bit interned `TypeId` +

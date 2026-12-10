@@ -775,30 +775,40 @@ struct Parser {
         }
     }
 
-    // `import a.b;` (or `#import a.b;`, which only a #run's program has: the module is not
-    // part of this program, so what a generator defines, and what it pulls in, stays out of it).
+    // `import a.b;`, `import std, os, fs;`, or `#import a.b;` (only a #run's program has it).
     void ParseImport(Line line, bool comptimeonly) {
-        Import imp;
-        imp.line = line;
         lex.Next();
-        imp.relative = IsNext(T_DOT);
-        imp.path = ExpectIdent("import");
-        while (IsNext(T_DOT)) Append(imp.path, "/", ExpectIdent("import"));
-        // `from` is an identifier here, as in `return x from f`.
-        if (lex.tok == T_IDENT && lex.attr == "from") {
-            if (imp.relative || imp.path.find('/') != string::npos)
-                Error("a sourced import names one package: import name from \"source\";");
-            lex.Next();
-            if (lex.tok != T_STRLIT) Error("expected the package's source, a string, after from");
-            imp.source = lex.sval;
-            lex.Next();
-        }
+        bool multi = false;
+        do {
+            Import imp;
+            imp.line = multi ? CurLine() : line;
+            imp.relative = IsNext(T_DOT);
+            imp.path = ExpectIdent("import");
+            while (IsNext(T_DOT)) Append(imp.path, "/", ExpectIdent("import"));
+            // `from` is an identifier here, as in `return x from f`.
+            if (lex.tok == T_IDENT && lex.attr == "from") {
+                if (multi) Error("a sourced import cannot be combined with a comma-separated import list");
+                if (imp.relative || imp.path.find('/') != string::npos)
+                    Error("a sourced import names one package: import name from \"source\";");
+                lex.Next();
+                if (lex.tok != T_STRLIT) Error("expected the package's source, a string, after from");
+                imp.source = lex.sval;
+                lex.Next();
+                imp.end = PrevEnd();
+                imp.comptimeonly = comptimeonly;
+                imports.push_back(imp);
+                break;
+            }
+            imp.end = PrevEnd();
+            imp.comptimeonly = comptimeonly;
+            imports.push_back(imp);
+            if (!IsNext(T_COMMA)) break;
+            multi = true;
+        } while (true);
         Expect(T_SEMI, "import");
-        imp.end = PrevEnd();
         // Not a topdecl: the driver inlines the imported file's decls,
         // which keeps a dump of the program self-contained.
-        imp.comptimeonly = comptimeonly;
-        imports.push_back(imp);
+        if (!multi) imports.back().end = PrevEnd();
     }
 
     // The file this one's text is part of: itself, or for text a #run emitted, the file

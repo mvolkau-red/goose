@@ -658,7 +658,9 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
             throw CompileError { cat("cannot write ", symsrc) };
         // Warnings off: a C library's function declared `void f(void)` here
         // is what the compiler knows as a builtin with another shape.
+        // Disable LTO on the generated symbol table so linkers never strip stubs (#510).
         vector<string> symflags = { msvc ? "/w" : "-w" };
+        if (!msvc) symflags.push_back("-fno-lto");
         #ifndef _WIN32
             if (!msvc) symflags.push_back("-fPIC");
         #endif

@@ -93,7 +93,7 @@ struct Purity {
     // to their receiver (CallWhy), and the rest read nothing outside their arguments.
     static bool BuiltinOk(int b) {
         switch (b) {
-            case B_PRINT: case B_EXIT: case B_HARDWARE_THREADS: case B_THREAD_SPAWN:
+            case B_PRINT: case B_EPRINT: case B_EXIT: case B_HARDWARE_THREADS: case B_THREAD_SPAWN:
             case B_THREAD_SPAWN_CONTAINED: case B_THREAD_WAIT: case B_QPUT: case B_QGET:
             case B_QPOLL: case B_QLIMIT: case B_MPUT: case B_MPUT_ALL: case B_MGET:
             case B_MPOLL: case B_CT_BAKE:

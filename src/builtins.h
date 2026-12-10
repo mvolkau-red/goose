@@ -81,6 +81,7 @@ inline int RecvKindOf(TypeExpr *t) {
 //        enum            name                min max  args  rets recv            grows          flags
 #define BUILTINS \
     F(B_PRINT,            "print",            0, 99,   "",   "",  0,              "",            0) \
+    F(B_EPRINT,           "eprint",           0, 99,   "",   "",  0,              "",            0) \
     F(B_STR,              "str",              0, 99,   "",   "",  0,              "",            0) \
     F(B_FORMAT,           "format",           1, 99,   "",   "",  BR_GROWABLE,    "format into", BF_MEMBER | BF_WRITE) \
     F(B_ASSERT,           "assert",           1,  1,   "",   "",  0,              "",            0) \
@@ -185,6 +186,7 @@ struct BuiltinDoc {
 
 inline constexpr BuiltinDoc builtindocs[] = {
     { B_PRINT, "print(values...)", "Writes the arguments' text and a newline to standard output as a single write." },
+    { B_EPRINT, "eprint(values...)", "Writes the arguments' text and a newline to standard error as a single write." },
     { B_STR, "str(values...) -> u8[>..]", "Returns the arguments' text as a fresh `u8[>..]`, built at its destination." },
     { B_FORMAT, "format(out, values...)", "Appends the arguments' text to `out`, any growable `u8` array." },
     { B_ASSERT, "assert(c)", "Aborts unless `c` holds (`bool` or an optional, which it narrows afterwards)." },

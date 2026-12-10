@@ -439,11 +439,10 @@ fn shape_escape(what: const u8[:]) {
 
 fn rt_num(d: const u8[:], at: i64) -> i64, i64 {
     var i = at;
-    var neg = false;
-    if i < d.len && d[i] == '-' { neg = true; i += 1; }
-    var x: i64 = 0;
-    while i < d.len && d[i] >= '0' && d[i] <= '9' { x = x * 10 + ((d[i] as i64) - 48); i += 1; }
-    return if neg { -x } else { x }, i;
+    if i < d.len && d[i] == '-' { i += 1; }
+    while i < d.len && d[i] >= '0' && d[i] <= '9' { i += 1; }
+    let x, _ = parse_int(d[at..i]);
+    return x, i;
 }
 
 // Interns constant values of a generated checker from a compact data table (`I`, `S`, `M`, `E`, `F`).

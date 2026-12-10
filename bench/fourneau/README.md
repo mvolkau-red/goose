@@ -90,6 +90,24 @@ Profiling and auditing the server uncovered concrete bottlenecks fixed using exi
 - **Async SQLite WAL Group-Commit (`Conduit Write 8c`)**: Goose's non-blocking `mput`/`mpoll` + `writer_actor` hits **29,904 durable HTTP writes/s (33 µs)** (**6.11× C**, **5.88× Node.js v24**, **21.34× Python 3.12**).
 - **Windows vs. Linux note**: On Windows loopback, `Churn` is capped near ~500–800 req/s by Winsock TCP handshake/`TIME_WAIT` overhead across Goose, C, and Node.js alike, and single-loop `WSAPoll` caps raw plaintext near ~43K req/s. On Linux, `packages/http_io` uses `epoll` + `SO_REUSEPORT` thread-per-core (`--workers $(nproc)`) + `SOL_TLS` kTLS offload helper (with a dedicated `io_uring` provided-buffer ring + TLS 1.3 handshake planned for Phase 24).
 
+### Linux Head-to-Head Baseline: Goose Fourneau vs `fourneau-zig` (WSL2 Ubuntu 26.04)
+
+**Environment**: WSL2 Linux `6.18.58` (Ubuntu 26.04, 12 cores), exact dragrace loader (`oha 1.16.0`), strict CPU pinning via `bench/fourneau/run_fourneau_zig_wsl.sh` (server pinned to 4 cores `taskset -c 0-3`, loader pinned to 8 cores `taskset -c 4-11`, 2s warmup + 5s measured per workload, 100.0% HTTP 200 across all runs). Both servers run with safety checks enabled: `fourneau-zig` built via its official dragrace `zig build` (`ReleaseSafe`, `x86-64-v3+aes+pclmul`, `io_uring`, 4 shards via `sched_getaffinity`), Goose Fourneau built via `goose build -O2` (GCC 15.2.0 default target, bounds-checked + BCE, `epoll` + `SO_REUSEPORT`, `--workers 4`).
+
+| Workload (`oha 1.16.0`) | **Goose Fourneau** (`epoll`, 4w) | **`fourneau-zig`** (`io_uring`, 4 shards) | Ratio (Goose / Zig) | Goose p50 / p99 | Zig p50 / p99 |
+|---|---:|---:|---:|---:|---:|
+| **Plaintext H1** (`256c`) | **316,324 req/s** | 276,298 req/s | **1.14×** | **812 / 1,521 µs** | 816 / 3,269 µs |
+| **Plaintext h2c** (`32c × 8s`) | **508,144 req/s** | 428,856 req/s | **1.18×** | **481 / 866 µs** | 575 / 1,346 µs |
+| **Echo 4 KiB H1** (`256c`) | **257,715 req/s** | 213,576 req/s | **1.21×** | **966 / 1,990 µs** | 1,117 / 3,233 µs |
+| **Templates H1** (`256c`)* | **85,624 req/s** | 73,612 req/s | **1.16×** | **2,883 / 6,152 µs** | 3,263 / 6,107 µs |
+| **SSE Datastar H1** (`128c`)** | 147,939 req/s | **154,905 req/s** | 0.96× | 904 / **1,288 µs** | **857** / 1,335 µs |
+| **Churn close H1** (`64c`) | **49,760 req/s** | 48,673 req/s | **1.02×** | **1,313 / 2,102 µs** | 1,331 / 2,218 µs |
+| **Post-bench RSS** | **5.4 MiB** | 20.2 MiB | **3.74× less RAM** | — | — |
+| **Binary size (unstripped)** | **1.6 MiB** | 18 MiB | **11× smaller** | — | — |
+
+*\*Templates honesty note: Goose Fourneau renders its 96-row **23.7 KiB** `/templates` page, while `fourneau-zig` renders the dragrace **8.7 KiB** `/catalog` page (Phase 24 aligns Goose Fourneau byte-for-byte with `workloads/templates.html`).*
+*\*\*SSE honesty note: `fourneau-zig` parses `?datastar={"count":41}` query JSON and streams 10 chunked Datastar events; Goose Fourneau streams 10 chunked Datastar events on `/sse/datastar` (Phase 24 adds exact `?datastar=` query-param parsing + `io_uring` + TLS 1.3→kTLS for full `?class=premium-4&protocol=tls` dragrace parity).*
+
 ---
 
 ## 4. Submitting Goose Fourneau to the Roux / Fourneau Dragrace

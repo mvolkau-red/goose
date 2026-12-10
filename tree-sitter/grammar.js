@@ -183,13 +183,14 @@ module.exports = grammar({
     // `namespace g = image;`: `g::x` reads as `image::x` in this file.
     namespace_alias: $ => seq('namespace', field('name', $.identifier), '=', field('target', $.identifier), ';'),
 
-    // `import a.b;`, `import .a.b;` (relative), `import name from "source";`.
+    // `import a.b;`, `import std, os, fs;`, `import .a.b;` (relative), `import name from "source";`.
     // `#import a.b;` is for the programs of `#run`s alone.
     import_declaration: $ => seq(
       choice('import', seq('#', 'import')),
-      optional('.'),
-      field('path', $.import_path),
-      optional(seq('from', field('source', $.string_literal))),
+      choice(
+        seq(field('path', $.import_path), 'from', field('source', $.string_literal)),
+        sep1(seq(optional('.'), field('path', $.import_path)), ','),
+      ),
       ';',
     ),
 

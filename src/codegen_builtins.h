@@ -61,14 +61,15 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         default: break;
     }
     switch ((BuiltinKind)c->builtin) {
-        case B_PRINT: {
+        case B_PRINT:
+        case B_EPRINT: {
             // The whole line, newline included, is rendered before any of
             // it is written, so an argument that prints on its own (a call)
             // cannot interleave with it, and it goes out as one write (§3.7).
             auto b = TempBuilder();
             for (auto a : an) EmitFormatInto(b, a, ln, c);
             RenderLit(b, "\n");
-            L("gs_out_bytes(", b.hdr, ".base, ", b.hdr, ".len);");
+            L(c->builtin == B_EPRINT ? "gs_err_bytes(" : "gs_out_bytes(", b.hdr, ".base, ", b.hdr, ".len);");
             return {};
         }
         case B_STR: return EmitStr(c, an, d0, ln);

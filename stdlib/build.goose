@@ -4,8 +4,7 @@
 // command label/signature. FNV-1a hashes of input contents + command + deps
 // are cached in a manifest file so up-to-date targets are skipped cleanly.
 
-import std;
-import os;
+import std, os;
 
 namespace build;
 
@@ -82,9 +81,9 @@ fn load_manifest(d: Dag&, path: const u8[:]) {
     d.cache_name_off.clear();
     d.cache_name_len.clear();
     d.cache_hash.clear();
-    var text: u8[>..] = [];
-    if !read_file(path, text) { return; }
-    each_split(text, '\n') { line =>
+    let text, ok = read_file(path);
+    if !ok { return; }
+    each_line(text) { line =>
         let tab = find_byte(line, '\t');
         if tab >= 0 {
             let noff, nlen = push_str(d, line[..tab]);

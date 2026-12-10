@@ -50,6 +50,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
     // The fully custom builtins first.
     switch (d.kind) {
         case B_PRINT:
+        case B_EPRINT:
             for (size_t i = 0; i < args.size(); i++) CheckPrintable(c, d.name, args, i);
             return VoidVal();
         case B_STR: {

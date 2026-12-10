@@ -1305,8 +1305,12 @@ enum SemanticType {
     ST_NAMESPACE, ST_TYPE, ST_STRUCT, ST_ENUM, ST_ENUMMEMBER, ST_TYPEPARAMETER, ST_PARAMETER,
     ST_VARIABLE, ST_PROPERTY, ST_FUNCTION, ST_METHOD
 };
-inline const char *const SEMANTIC_MODIFIERS[] = { "declaration", "readonly", "defaultLibrary" };
-enum SemanticModifier { SM_DECLARATION = 1, SM_READONLY = 2, SM_DEFAULTLIBRARY = 4 };
+inline const char *const SEMANTIC_MODIFIERS[] = {
+    "declaration", "readonly", "defaultLibrary", "modification"
+};
+enum SemanticModifier {
+    SM_DECLARATION = 1, SM_READONLY = 2, SM_DEFAULTLIBRARY = 4, SM_MODIFICATION = 8
+};
 
 // The token an occurrence is, or -1 for none.
 inline int SemanticTokenOf(const Located &loc, const Occurrence &occ, int &modifiers) {
@@ -1350,8 +1354,14 @@ inline int SemanticTokenOf(const Located &loc, const Occurrence &occ, int &modif
                 auto b = LookupBuiltin(GlobalLeaf(id->name));
                 if ((call && call->builtin >= 0) ||
                     (!call && LocalFnsAt(an, *loc.fi, occ.start, id->name).empty() &&
-                     ast.LookupFunctions(id->name, id->ns).empty() && b && !(b->flags & BF_PROPERTY)))
+                     ast.LookupFunctions(id->name, id->ns).empty() && b && !(b->flags & BF_PROPERTY))) {
                     modifiers = SM_DEFAULTLIBRARY;
+                    auto bk = call && call->builtin >= 0 ? call->builtin : (int)b->kind;
+                    if (!Purity::BuiltinOk(bk)) modifiers |= SM_MODIFICATION;
+                } else if (call && call->spec && call->spec->sf &&
+                           an.impure_fns.count(call->spec->sf)) {
+                    modifiers |= SM_MODIFICATION;
+                }
                 return ST_FUNCTION;
             }
             if (ast.LookupEnum(id->name, id->ns)) return ST_ENUM;
@@ -1370,8 +1380,15 @@ inline int SemanticTokenOf(const Located &loc, const Occurrence &occ, int &modif
             }
             if (occ.callee) {
                 auto call = ResolvedCall(loc, occ);
-                if ((call && call->builtin >= 0) || (!call && ResolveUfcs(loc, occ.start, d).builtin))
+                auto ub = (!call || call->builtin < 0) ? ResolveUfcs(loc, occ.start, d).builtin : nullptr;
+                if ((call && call->builtin >= 0) || ub) {
                     modifiers = SM_DEFAULTLIBRARY;
+                    auto bk = call && call->builtin >= 0 ? call->builtin : (int)ub->kind;
+                    if (!Purity::BuiltinOk(bk)) modifiers |= SM_MODIFICATION;
+                } else if (call && call->spec && call->spec->sf &&
+                           an.impure_fns.count(call->spec->sf)) {
+                    modifiers |= SM_MODIFICATION;
+                }
                 return ST_METHOD;
             }
             if (ResolveDotProperty(an, d))

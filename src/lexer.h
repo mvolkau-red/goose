@@ -153,10 +153,117 @@ struct Lexer {
     // recovering parse is (Parser::SkipBody).
     int DepthBefore() const { return curlies - (tok == T_LCURLY) + (tok == T_RCURLY); }
 
+    // Length-switched keyword lookup: zero hash probes or heap state.
+    static constexpr TType LookupKeyword(string_view s) {
+        switch (s.size()) {
+            case 2:
+                if (s == "fn") return T_FN;
+                if (s == "if") return T_IF;
+                if (s == "in") return T_IN;
+                if (s == "as") return T_AS;
+                if (s == "i8") return T_TI8;
+                if (s == "u8") return T_TU8;
+                return T_IDENT;
+            case 3:
+                switch (s[0]) {
+                    case 'l': if (s == "let") return T_LET; break;
+                    case 'v': if (s == "var") return T_VAR; break;
+                    case 'f':
+                        if (s == "for") return T_FOR;
+                        if (s == "f32") return T_TF32;
+                        if (s == "f64") return T_TF64;
+                        break;
+                    case 'i':
+                        if (s == "i16") return T_TI16;
+                        if (s == "i32") return T_TI32;
+                        if (s == "i64") return T_TI64;
+                        break;
+                    case 'u':
+                        if (s == "u16") return T_TU16;
+                        if (s == "u32") return T_TU32;
+                        if (s == "u64") return T_TU64;
+                        break;
+                    case 'p': if (s == "pad") return T_PAD; break;
+                }
+                return T_IDENT;
+            case 4:
+                switch (s[0]) {
+                    case 'e':
+                        if (s == "else") return T_ELSE;
+                        if (s == "enum") return T_ENUM;
+                        break;
+                    case 't':
+                        if (s == "true") return T_TRUE;
+                        if (s == "type") return T_TYPE;
+                        break;
+                    case 'n': if (s == "null") return T_NULLLIT; break;
+                    case 's':
+                        if (s == "self") return T_SELF;
+                        if (s == "simd") return T_SIMD;
+                        break;
+                    case 'b': if (s == "bool") return T_TBOOL; break;
+                    case 'l': if (s == "loop") return T_LOOP; break;
+                }
+                return T_IDENT;
+            case 5:
+                switch (s[0]) {
+                    case 'c': if (s == "const") return T_CONST; break;
+                    case 'f': if (s == "false") return T_FALSE; break;
+                    case 'w': if (s == "while") return T_WHILE; break;
+                    case 'm': if (s == "match") return T_MATCH; break;
+                    case 'b':
+                        if (s == "break") return T_BREAK;
+                        if (s == "block") return T_BLOCK;
+                        break;
+                    case 'g': if (s == "guard") return T_GUARD; break;
+                    case 'd': if (s == "defer") return T_DEFER; break;
+                }
+                return T_IDENT;
+            case 6:
+                switch (s[0]) {
+                    case 'r': if (s == "return") return T_RETURN; break;
+                    case 's': if (s == "struct") return T_STRUCT; break;
+                    case 'i': if (s == "import") return T_IMPORT; break;
+                    case 'e':
+                        if (s == "extern") return T_EXTERN;
+                        if (s == "export") return T_EXPORT;
+                        break;
+                    case 'v': if (s == "varint") return T_TVARINT; break;
+                }
+                return T_IDENT;
+            case 8:
+                if (s == "continue") return T_CONTINUE;
+                if (s == "reusable") return T_REUSABLE;
+                return T_IDENT;
+            case 9:
+                if (s == "namespace") return T_NAMESPACE;
+                if (s == "thread_fn") return T_THREADFN;
+                if (s == "recursive") return T_RECURSIVE;
+                return T_IDENT;
+            default:
+                return T_IDENT;
+        }
+    }
+
+    static constexpr bool VerifyKeywordTable() {
+        #define F(name, str) if (LookupKeyword(str) != name) return false;
+        TOKENS_KEYWORDS
+        #undef F
+        return true;
+    }
+
+    // Lightweight private constructor for PeekTok(): skips copying sval/numbuf.
+    struct PeekTag {};
+    Lexer(const Lexer &o, PeekTag)
+        : p(o.p), linestart(o.linestart), line(o.line), filename(o.filename), source(o.source),
+          end(o.end), fileidx(o.fileidx), prevend(o.prevend), prevendlinestart(o.prevendlinestart),
+          prevendline(o.prevendline), tok(o.tok), tokline(o.tokline), toklinestart(o.toklinestart),
+          curlies(o.curlies) {}
+
     // The token after the current one, without moving. One the lexer
     // rejects reads as the end: the scan that reaches it raises the error.
     TType PeekTok() const {
-        auto copy = *this;
+        Lexer copy(*this, PeekTag {});
         try {
             copy.Next();
         } catch (CompileError &) {
@@ -414,83 +521,109 @@ struct Lexer {
 
             default: {
                 if (isdigit((uint8_t)c)) {
-                    numbuf.clear();
-                    auto ScanDigits = [&](bool ishex) {
+                    auto ScanDigitsBuf = [&](bool ishex) {
                         auto isdig = [ishex](uint8_t ch) { return ishex ? (bool)isxdigit(ch) : (bool)isdigit(ch); };
                         while (isdig((uint8_t)*p) || *p == '_') {
                             if (*p == '_') {
                                 if (!isdig((uint8_t)p[-1]) || !isdig((uint8_t)p[1]))
                                     Error("invalid numeric separator");
                             } else {
-                                  numbuf += *p;
+                                numbuf += *p;
                             }
                             p++;
                         }
                     };
                     if (c == '0' && (*p == 'x' || *p == 'X')) {
                         p++;
-                        numbuf += "0x";
                         auto numstart = p;
-                        ScanDigits(true);
+                        uint64_t uv = 0;
+                        bool ovf = false;
+                        while (isxdigit((uint8_t)*p) || *p == '_') {
+                            if (*p == '_') {
+                                if (!isxdigit((uint8_t)p[-1]) || !isxdigit((uint8_t)p[1]))
+                                    Error("invalid numeric separator");
+                            } else {
+                                uint8_t ch = (uint8_t)*p;
+                                uint64_t d = ch <= '9' ? (uint64_t)(ch - '0')
+                                                       : (uint64_t)((ch | 0x20) - 'a' + 10);
+                                if (uv >> 60) ovf = true;
+                                else uv = (uv << 4) | d;
+                            }
+                            p++;
+                        }
                         if (p == numstart) Error("hex digits expected after 0x");
                         // C99-style hex floats: 0x1.8p3 (binary exponent required).
-                        auto ishexfloat = false;
-                        if (*p == '.' && isxdigit((uint8_t)p[1])) {
-                            ishexfloat = true;
-                            numbuf += '.';
-                            p++;
-                            ScanDigits(true);
-                        }
-                        if (*p == 'p' || *p == 'P') {
-                            ishexfloat = true;
-                            numbuf += 'p';
-                            p++;
-                            if (*p == '+' || *p == '-') { numbuf += *p; p++;}
-                            if (!isdigit((uint8_t)*p)) Error("exponent digits expected in hex float");
-                            ScanDigits(false);
-                        } else if (ishexfloat) {
-                            Error("hex float requires a p exponent");
-                        }
-                        if (ishexfloat) {
+                        if ((*p == '.' && isxdigit((uint8_t)p[1])) || *p == 'p' || *p == 'P') {
+                            numbuf.clear();
+                            numbuf += "0x";
+                            for (auto q = numstart; q < p; q++) if (*q != '_') numbuf += *q;
+                            if (*p == '.' && isxdigit((uint8_t)p[1])) {
+                                numbuf += '.';
+                                p++;
+                                ScanDigitsBuf(true);
+                            }
+                            if (*p == 'p' || *p == 'P') {
+                                numbuf += 'p';
+                                p++;
+                                if (*p == '+' || *p == '-') { numbuf += *p; p++; }
+                                if (!isdigit((uint8_t)*p)) Error("exponent digits expected in hex float");
+                                ScanDigitsBuf(false);
+                            } else {
+                                Error("hex float requires a p exponent");
+                            }
                             fval = strtod(numbuf.c_str(), nullptr);
                             Set(T_FLTLIT);
                             return;
                         }
-                        errno = 0;
-                        ival = (int64_t)strtoull(numbuf.c_str(), nullptr, 16);
-                        if (errno) Error("hex literal too large for 64 bits");
+                        if (ovf) Error("hex literal too large for 64 bits");
+                        ival = (int64_t)uv;
                         iuns = ival < 0;
                         Set(T_INTLIT);
                         return;
                     }
-                    numbuf += c;
-                    ScanDigits(false);
+                    uint64_t uv = (uint64_t)(c - '0');
+                    bool ovf = false;
+                    while (isdigit((uint8_t)*p) || *p == '_') {
+                        if (*p == '_') {
+                            if (!isdigit((uint8_t)p[-1]) || !isdigit((uint8_t)p[1]))
+                                Error("invalid numeric separator");
+                        } else {
+                            uint64_t d = (uint64_t)(*p - '0');
+                            if (uv > (UINT64_MAX - d) / 10) ovf = true;
+                            else uv = uv * 10 + d;
+                        }
+                        p++;
+                    }
                     // A '.' only makes this a float if a digit follows; "1..2" must
                     // lex as int, "..", int.
-                    auto isfloat = *p == '.' && isdigit((uint8_t)p[1]);
-                    if (isfloat) {
-                        numbuf += '.';
-                        p++;
-                        ScanDigits(false);
-                    }
-                    if ((*p == 'e' || *p == 'E') &&
-                        (isdigit((uint8_t)p[1]) ||
-                         ((p[1] == '+' || p[1] == '-') && isdigit((uint8_t)p[2])))) {
-                        isfloat = true;
-                        numbuf += 'e';
-                        p ++;
-                        if (*p == '+' || *p == '-') { numbuf += *p; p++; }
-                        ScanDigits(false);
-                    }
-                    if (isfloat) {
+                    auto hasdot = *p == '.' && isdigit((uint8_t)p[1]);
+                    auto hasexp = (*p == 'e' || *p == 'E') &&
+                                  (isdigit((uint8_t)p[1]) ||
+                                   ((p[1] == '+' || p[1] == '-') && isdigit((uint8_t)p[2])));
+                    if (hasdot || hasexp) {
+                        numbuf.clear();
+                        for (auto q = start; q < p; q++) if (*q != '_') numbuf += *q;
+                        if (hasdot) {
+                            numbuf += '.';
+                            p++;
+                            ScanDigitsBuf(false);
+                        }
+                        if ((*p == 'e' || *p == 'E') &&
+                            (isdigit((uint8_t)p[1]) ||
+                             ((p[1] == '+' || p[1] == '-') && isdigit((uint8_t)p[2])))) {
+                            numbuf += 'e';
+                            p++;
+                            if (*p == '+' || *p == '-') { numbuf += *p; p++; }
+                            ScanDigitsBuf(false);
+                        }
                         fval = strtod(numbuf.c_str(), nullptr);
                         Set(T_FLTLIT);
                     } else {
                         // Decimal literals cover the full u64 range; a value
                         // above i64.max is a u64 constant (§2).
-                        errno = 0;
-                        ival = (int64_t)strtoull(numbuf.c_str(), nullptr, 10);
-                        if (errno) Error(cat("integer literal too large for 64 bits: ", numbuf));
+                        if (ovf) Error(cat("integer literal too large for 64 bits: ",
+                                           string_view(start, (size_t)(p - start))));
+                        ival = (int64_t)uv;
                         iuns = ival < 0;
                         Set(T_INTLIT);
                     }
@@ -499,14 +632,9 @@ struct Lexer {
                 if (IsIdentStart(c)) {
                     while (IsIdentCont(*p)) p++;
                     Set(T_IDENT);
-                    static const unordered_map<string_view, TType> keywords = {
-                        #define F(t, s) { s, t },
-                        TOKENS_KEYWORDS
-                        #undef F
-                    };
-                    auto it = keywords.find(attr);
-                    if (it != keywords.end()) {
-                        tok = it->second;
+                    auto kw = LookupKeyword(attr);
+                    if (kw != T_IDENT) {
+                        tok = kw;
                         return;
                     }
                     if (p[0] == '"' && p[1] == '"' && p[2] == '"') {
@@ -608,5 +736,7 @@ struct Lexer {
         return (uint8_t)c;
     }
 };
+
+static_assert(Lexer::VerifyKeywordTable(), "LookupKeyword out of sync with TOKENS_KEYWORDS");
 
 }  // namespace goose

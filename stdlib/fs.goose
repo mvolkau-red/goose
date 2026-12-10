@@ -19,6 +19,13 @@ fn join(out: u8[>..]&, a: const u8[:], b: const u8[:]) {
     out.append(b[bstart..]);
 }
 
+// Returning overload (NRVO): returns `a` and `b` joined with `/`.
+fn join(a: const u8[:], b: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    join(out, a, b);
+    return out;
+}
+
 // Slices the final path component (file or dir name).
 pure fn base(path: const u8[:]) -> const u8[:] {
     var end = path.len;
@@ -260,6 +267,16 @@ fn glob(root: const u8[:], pattern: const u8[:], out: u8[>..]&) -> bool {
             out.append(line);
             out.push('\n');
         }
+    };
+    return true;
+}
+
+// Yields every file path under `root` whose basename matches `pattern`.
+fn each_file<F>(root: const u8[:], pattern: const u8[:] = "*") -> bool {
+    var matched: u8[>..] = [];
+    if !glob(root, pattern, matched) { return false; }
+    each_line(matched) { p =>
+        if p.len > 0 { F(p); }
     };
     return true;
 }
