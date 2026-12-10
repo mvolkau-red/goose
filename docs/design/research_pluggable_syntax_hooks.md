@@ -19,7 +19,7 @@ Prior art (**Racket `#lang`**, **OCaml Camlp4/PPX**, **Lean 4 `syntax`/`macro`**
 | **1** | **The Upstream-Merge Paradox** | Keeping `#syntax` out of `src/parser.h` makes *upstream -> fork* merges trivial, **but** any `stdlib/*.goose` written in `#syntax jai` still cannot merge *fork -> upstream* directly because upstream has no `#syntax` hook. | Keep core `stdlib/` in canonical Goose; use `#syntax` in apps, examples, and personal packages. Add `goose desugar <file>` to emit clean, formatted canonical Goose for upstream export. |
 | **2** | **Line-Only `//#line` Breaks LSP** | Goose's existing `ReadLineMap` (`src/ast.h:2975`) tracks lines only. In `#syntax jai`, columns shift on every line — breaking hover, go-to-def, rename, and exact squigglies (the OCaml PPX failure mode). | Have `#syntax` return a flat SoA **`SpanMap`** (`orig_off/len <-> gen_off/len`, Volar-style) so `goose lsp` projects cursor & diagnostic positions bi-directionally. |
 | **3** | **Static Highlighters Go Blind** | Tree-sitter and TextMate cannot execute arbitrary Goose `#syntax` modules per keystroke (the Racket `#lang` external-LSP failure mode). | Allow every `#syntax` provider to export an optional pure `semantic_tokens(src)` wired directly into `goose lsp` (`textDocument/semanticTokens/full`). |
-| **4** | **Monolithic Parser Duplication** | Re-implementing a full 3,000-line parser per dialect is unmaintainable. | Provide a composable **`stdlib/syntax/` SDK** (trivia-preserving lexer, Roc-style layout/semi passes, Honu/Rhombus token-tree rewriter, auto-`SpanMap` emitter) so `#syntax jai` is ~280 LOC. |
+| **4** | **Monolithic Parser Duplication** | Re-implementing a full 3,000-line parser per dialect is unmaintainable. | Provide a composable **`stdlib/syntax/` SDK** (trivia-preserving lexer, indent-to-braces + semi passes, Honu/Rhombus token-tree rewriter, auto-`SpanMap` emitter) so `#syntax jai` is ~280 LOC. |
 | **5** | **Per-File TinyCC Cost & Supply-Chain Risk** | Recompiling a translator per file kills `<30 ms` LSP latency; ambient I/O in `#syntax` creates supply-chain backdoors and breaks caching. | Enforce **100% `--comptime-pure`** + `--comptime-steps` + audit/platform policy (`allow-syntax`/`deny-syntax`), keep each translator's `TCCState` **resident per build/LSP session** (reusing Phase 23 batched JIT), and cache per-section output under `GOOSE_HOME/syntaxcache/`. |
 
 ---
@@ -78,7 +78,7 @@ Instead of monolithic parsers, `stdlib/syntax/` provides small, pure-Goose build
 
 1. **Layer 1 — Lexer, Layout & Span Emitter (~350 LOC):**
    - `syntax::lex(src)` — trivia-preserving Goose-superset tokenizer keeping comments, newlines, indent columns, raw/tagged strings, and exact byte spans.
-   - `syntax::layout_indent(tokens, opts)` — Roc-like off-side indentation pass converting indentation under `=`, `then`, `do`, `=>`, `->` into virtual `{` `}` tokens (rejecting mixed tabs/spaces).
+   - `syntax::layout_indent(tokens, opts)` — off-side indentation pass converting indentation under a trailing `:` into virtual `{` `}` tokens (rejecting mixed tabs/spaces; inline `:` on single-line decls like `Point struct: A: f32, B: u32` or `add(a, b): a + b` is handled by Pass 5).
    - `syntax::insert_semis(tokens)` — Go/Swift/Jai automatic semicolon insertion at newlines (continuing inside `()`/`[]`, after infix/prefix continuations, or before leading `.`/`|>`).
    - `syntax::Emitter` — `copy(tok)` (1:1 span map), `emit_mapped(orig_span, text)`, `emit_synthetic(text)`, `copy_trivia(tok)` (preserves comments for clean `goose desugar` output).
 2. **Layer 2 — Token-Tree ("Shrubbery") Enforestation (~200 LOC):**
@@ -86,38 +86,50 @@ Instead of monolithic parsers, `stdlib/syntax/` provides small, pure-Goose build
 
 ---
 
-## 5. First Flagship Preset: `#syntax jai` (`braces` vs. Roc-like `indent`)
+## 5. First Flagship Preset: `#syntax jai` (`braces` vs. `indent`)
 
-### 5.1 Honest Semantic Mapping (Jai/Odin Bindings onto Goose)
+Rather than cloning Jai verbatim, `#syntax jai` takes Jai/Odin's best ideas and makes every declaration **name-first at column 0** with a single block introducer (`:` in `indent` mode, `{}` in `braces` mode) and explicit `|...|` on all trailing-block HOF calls.
 
-| Jai Surface Syntax | Canonical Goose Output | Verification / Notes |
-|---|---|---|
-| `x :: expr` *(compile-time OR runtime immutable)* | `const x = expr;` | **Verified in `src/typecheck_flow.h:3303`:** Goose defines `const x: T` as `let x: const T`, so `::` -> `const` works cleanly for **both** compile-time literals (`MAX :: 100`) **and** runtime immutable values (`n :: xs.len`), giving deep immutability by default. *(Nuance: `s :: buf[0..10]` yields `const u8[:]`; use `s := buf[0..10]` when mutating elements through a slice/ref.)* |
-| `x := expr` *(mutable)* | `var x = expr;` | Exact Jai/Odin semantics; zero mutability guessing in Stage -1. |
-| `foo :: (a: i64, b: i64) -> i64 { ... }` | `fn foo(a: i64, b: i64) -> i64 { ... }` | Same pattern for `pure`, `struct`, `soa struct`, `enum`. |
-| `Point :: struct { x: f32; y: f32; }` | `struct Point { x: f32, y: f32 }` | Normalizes `;`/newlines to `,` inside struct/enum bodies. |
-| `for xs { print(it); }` | `for it, it_index in xs { print(it); }` | Only when no explicit binder (`for x, i in xs`) is written. |
-| `ifx c then a else b` | `if c { a } else { b }` | Goose `if` is already an expression. |
-| Optional `;` | Inserted via `layout::insert_semis` | Always enabled in `#syntax jai`. |
-| `*T`, `<<p`, `using`, `#no_abc`, `#expand`, `context` | **Explicitly NOT emulated** | Goose has flat values, `&` refs, `checkfree`, Z3 proofs, and explicit capabilities; never fake unsafe or type-dependent illusions in Stage -1. |
+### 5.1 Complete Side-by-Side Mapping (`#syntax jai` -> Canonical Goose)
 
-### 5.2 Parameterized Layout: `#syntax jai(braces)` vs. `#syntax jai(indent)`
+| Construct | `#syntax jai(braces)` | `#syntax jai(indent)` | Canonical Goose | Notes |
+|---|---|---|---|---|
+| **Immutable / const** | `MAX :: 100`<br>`n : i64 : xs.len` | `MAX :: 100`<br>`n : i64 : xs.len` | `const MAX = 100;`<br>`const n: i64 = xs.len;` | Verified in `src/typecheck_flow.h:3303`: Goose `const x: T` = `let x: const T`, covering both compile-time & runtime immutable values (`::` is exclusively value binding). |
+| **Mutable var** | `x := 0`<br>`x : i64 = 0`<br>`buf : u8[>..]` | `x := 0`<br>`x : i64 = 0`<br>`buf : u8[>..]` | `var x = 0;`<br>`var x: i64 = 0;`<br>`var buf: u8[>..];` | Zero mutability guessing in Stage -1; use `:=` for mutable slice views (`s := buf[0..10]`). |
+| **Reference binding / rebind** | `cur := ref pool[0]`<br>`cur :: ref pool[0]`<br>`cur :: const ref p[0]`<br>`cur = ref pool[1]` | `cur := ref pool[0]`<br>`cur :: ref pool[0]`<br>`cur :: const ref p[0]`<br>`cur = ref pool[1]` | `var cur .= pool[0];`<br>`let cur .= pool[0];`<br>`const cur .= p[0];`<br>`cur .= pool[1];` | Contextual `ref` replaces `.=` (`cur = 5` writes pointee; `cur = ref pool[1]` rebinds). |
+| **Assignment / discard** | `x = 1`, `x += 1`, `x++`<br>`_ = write_file(p, d)` | `x = 1`, `x += 1`, `x++`<br>`_ = write_file(p, d)` | `x = 1;`, `x += 1;`, `x++;`<br>`let _ = write_file(p, d);` | Optional `;` via `layout::insert_semis`; `_ = ...` satisfies Phase 23 dropped-failure checks. |
+| **Function (typed / generic / void)** | `add(a: i64, b: i64) -> i64 { a + b }`<br>`add(a, b) { a + b }`<br>`log(msg) { print(msg) }`<br>`main() { ... }` | `add(a: i64, b: i64) -> i64: a + b`<br>`add(a, b): a + b`<br>`log(msg): print(msg)`<br>`main():`<br>&nbsp;&nbsp;&nbsp;&nbsp;`...` | `fn add(a: i64, b: i64) -> i64 { a + b }`<br>`fn add(a, b) { a + b }`<br>`fn log(msg) { print(msg); }`<br>`fn main() { ... }` | No `fn` and no `::`! Untyped generic params & inferred return types already work in Goose today (`docs/goose_spec.md` §7.1). Unambiguous in **both** modes because every HOF call carries `\|...\|`. |
+| **Function modifiers / contracts** | `sq(x: i64) -> i64 pure { x * x }`<br>`patrol() coro { yield }`<br>`div(a: i64, b: i64) -> i64 requires b != 0 { a / b }` | `sq(x: i64) -> i64 pure: x * x`<br>`patrol() coro:`<br>&nbsp;&nbsp;&nbsp;&nbsp;`yield`<br>`div(a: i64, b: i64) -> i64 requires b != 0: a / b` | `pure fn sq(x: i64) -> i64 { x * x }`<br>`coro fn patrol() { yield; }`<br>`fn div(a: i64, b: i64) -> i64 requires b != 0 { a / b }` | Postfix modifiers keep the function name at column 0 (same rule as `struct soa`). |
+| **HOF trailing block** | `lock(m) \|\| { work() }`<br>`fs::each_file(".", "*.goose") \|p\| { print(p) }` | `lock(m) \|\|:`<br>&nbsp;&nbsp;&nbsp;&nbsp;`work()`<br>`fs::each_file(".", "*.goose") \|p\|:`<br>&nbsp;&nbsp;&nbsp;&nbsp;`print(p)` | `lock(m) { work(); }`<br>`fs::each_file(".", "*.goose") { p => print(p); }` | Always uses `\|...\| {}` or `\|...\|:` (even 0-arg `\|\|`). Note: in braces mode, boolean OR before a block expression uses parens `a \|\| ({ ... })`. |
+| **Struct / enum / type** | `Point struct soa { A: f32, B: u32 }`<br>`Mode enum { Fast, Safe }`<br>`Id type: MyId` | `Point struct: A: f32, B: u32`<br>`Point struct soa:`<br>&nbsp;&nbsp;&nbsp;&nbsp;`A: f32`<br>&nbsp;&nbsp;&nbsp;&nbsp;`B: u32`<br>`Mode enum: Fast, Safe`<br>`Bytes type: u8[>..]` | `soa struct Point { A: f32, B: u32 }`<br>`enum Mode { Fast, Safe }`<br>`type Id = MyId;`<br>`type Bytes = u8[>..];` | Name-first, postfix modifiers (`soa`, `sealed`, `root`), commas on one line or newline-separated multi-line. `enum` omits backing type (Goose picks minimal 0/1/2-byte tag automatically; `src/parser.h:1393`). `Name type: Target` eliminates type-alias vs. const-value ambiguity. |
+| **Control flow** | `if c { a } else { b }`<br>`for xs { print(it) }`<br>`while i < n { i += 1 }` | `if c:` / `else:`<br>`for xs:`<br>`while i < n:` | `if c { a } else { b }`<br>`for it, it_index in xs { print(it); }`<br>`while i < n { i += 1; }` | `for xs` binds `it`/`it_index` only when no explicit `in` binder is given. |
+| **`match`** | `match m { Fast: run(), Safe: check() }` | `match m:`<br>&nbsp;&nbsp;&nbsp;&nbsp;`Fast: run()`<br>&nbsp;&nbsp;&nbsp;&nbsp;`Safe:`<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`check()` | `match m { Fast => run(), Safe => { check(); } }` | Universal `:` replaces `=>` inside `match` arms too. |
+| **Explicitly NOT emulated** | `*T`, `<<p`, `using`, `#no_abc`, `#expand`, `context`, mutable fn ptrs (`log := { ... }`) | *(same)* | *(rejected)* | Goose has flat values, `&` refs, `checkfree`, Z3 proofs, and compile-time-only fn values (`docs/goose_spec.md` §7.6). |
 
-One preset with a layout parameter controls curly braces vs. Roc-like space indentation (keeping `:` exclusively for types and `::` / `:=`):
+### 5.2 Complete Multi-Section Example (`#syntax jai(indent)` + `#syntax default`)
 
 ```text
 #syntax jai(indent)
 #platform script
 
-fib :: (n: i64) -> i64 =
-    if n <= 1 then
+Point struct soa: A: f32, B: u32
+Mode  enum: Fast, Safe
+
+fib(n: i64) -> i64 pure:
+    if n <= 1:
         return n
     fib(n - 1) + fib(n - 2)
 
-fs::each_file("samples", "*.goose") |p| =>
-    r :: sh"goose check ${p}".run()
-    if r.code != 0 then
-        eprint("FAIL ${p}: ${r.err}")
+add(a, b): a + b
+
+cur := ref pool[0]
+cur = ref pool[1]
+
+lock(m) ||:
+    fs::each_file("samples", "*.goose") |p|:
+        r :: sh"goose check ${p}".run()
+        if r.code != 0:
+            eprint("FAIL ${p}: ${r.err}")
 
 #syntax default
 
@@ -125,8 +137,8 @@ fs::each_file("samples", "*.goose") |p| =>
 fn helper(x: i64) -> i64 { return x + 1; }
 ```
 
-- **Block introducers (Roc-like):** `=`, `then`, `do`, `=>`, `->` (zero collision with `:` types or `::` / `:=`).
-- **Trailing-block HOFs:** `|p| =>` indented on the next line; `{ x: 1, y: 2 }` remains exclusively for struct/data literals.
+- **Every defined symbol sits at column 0** (`Point`, `Mode`, `fib`, `add`, `cur`) — zero `fn`/`::` prefix clutter on declarations, zero `then`/`do`/`=>` noise.
+- **Universal block rule:** `:` (at end of line) opens an indented block in `indent` mode; `{ ... }` opens a block in `braces` mode; trailing-block HOF calls always carry `|...|:` or `|...| {}`.
 - **Native Goose Phase 23 features work inside `#syntax jai` for free:** `"FAIL ${p}"` interpolation, `sh"..."` single-line tags, `? Variant` / `? { e => }` / `??` error mapping, bare enum variants, top-level statements, and `#platform script`/`web`/`test`/`build`!
 
 ---
@@ -155,7 +167,7 @@ fn helper(x: i64) -> i64 { return x + 1; }
 ### Locked-In Scope (Post-Platforms Experimental Track)
 1. **Sequencing:** Ship **Goose Platforms first** (Phases 23–24: `#platform`, batched `#run`, string interpolation, `sh"..."`, `?`/`??` error mapping, `web`/`script`/`test`/`build` platforms, `zig cc`), then layer `#syntax` on top of the exact same resident TinyCC JIT and platform check hooks.
 2. **Scope boundary:** `#syntax` stays **outside core `stdlib/`** (apps, examples, personal packages) so `stdlib/` stays 100% canonical and upstream-mergeable.
-3. **One focused preset first (`#syntax jai`):** Jai/Odin bindings (`::` -> `const`, `:=` -> `var`), optional `;`, layout parameter (`#syntax jai(braces)` vs. Roc-like `#syntax jai(indent)`), plus `#syntax default` section reset. No separate Odin/Roc presets for now.
+3. **One focused preset first (`#syntax jai`):** Name-first declarations (`Point struct soa:`, `Mode enum: Fast, Safe`, `Id type: MyId`, `add(a, b): a + b`, `sq(x: i64) -> i64 pure:`), `::` -> `const`, `:=` -> `var`, contextual `ref` -> `.=`, optional `;`, layout parameter (`#syntax jai(braces)` vs. universal-`:` `#syntax jai(indent)`), explicit `|...| {}` / `|...|:` for all trailing-block HOF calls, plus `#syntax default` section reset. No separate Odin/Roc presets for now.
 4. **Simple `goose desugar`:** Desugars the entire file cleanly to formatted canonical Goose (no section-filtering flags).
 
 ### Explicitly Deferred / Separate Tracks
@@ -169,5 +181,5 @@ fn helper(x: i64) -> i64 { return x + 1; }
 |---|---|---|---|
 | **S1 — Stage -1 Kernel & `SpanMap`** | Col-0 `#syntax` / `#syntax default` section splitter in `src/main.cpp`, resident TinyCC session, per-section `GOOSE_HOME/syntaxcache/`, `SpanMap` in `src/ast.h`, `--audit` syntax policy, `goose desugar` CLI | ~220 C++ | 0 lines in `src/parser.h`; reuses Phase 23 batched TinyCC JIT & `PlaceOf` debug `#line`. |
 | **S2 — LSP Projection & Semantic Tokens** | Bi-directional `OrigToGen`/`GenToOrig` projection in `src/lsp_features.h` + merged `textDocument/semanticTokens/full` + safe rename guard | ~140 C++ | Full hover, go-to-def, Z3/effect inlays & highlighting across sections. |
-| **S3 — `stdlib/syntax/` Builder SDK** | `lex.goose`, `layout.goose` (Roc-like indent + optional `;`), `tree.goose`, `emit.goose` (auto-`SpanMap`) | ~550 Goose | Pure Goose, dogfoods `swar`/`find_byte`/`str_pool`. |
-| **S4 — `#syntax jai(braces\|indent)`** | Single focused Jai preset with braces vs. Roc-like indent parameter + `#syntax default` reset + `goose desugar` round-trip tests | ~280 Goose | Proves Stage -1 + LSP + canonical upstream export end-to-end. |
+| **S3 — `stdlib/syntax/` Builder SDK** | `lex.goose`, `layout.goose` (universal-`:` indent + optional `;`), `tree.goose`, `emit.goose` (auto-`SpanMap`) | ~550 Goose | Pure Goose, dogfoods `swar`/`find_byte`/`str_pool`. |
+| **S4 — `#syntax jai(braces\|indent)`** | Single focused name-first Jai preset with braces vs. indent parameter, `ref`, `\|...\|` HOF blocks, `#syntax default` reset + `goose desugar` round-trip tests | ~280 Goose | Proves Stage -1 + LSP + canonical upstream export end-to-end. |
