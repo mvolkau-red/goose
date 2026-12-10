@@ -10,6 +10,7 @@
 4. [DX, hot reload, effects, dragrace compactness & scripting](research_dx_usability_hotreload_effects_scripting.md) (reviewed 2026-12-09, see its header)
 5. [Platforms](platforms.md): the design this plan is built around (`#platform`, top-level statements, interpolation, `sh"..."`)
 6. [Pluggable compile-time syntax (`#syntax`)](research_pluggable_syntax_hooks.md): Stage -1 `#syntax jai(braces|indent)` + `#syntax default` sections, Volar `SpanMap` LSP & `goose desugar` (deferred to post-platforms experimental track after Phases 23–24)
+7. [SoA Parser/AST, Direct Native Backend & 1M LOC/sec Target](research_soa_parser_direct_backend.md): pragmatic compiler speedups in Phase 22 (`--fast` skips BCE, `Lexer` fast-path, `Ast` bump arena); full SoA frontend, parallel body typecheck & SoA MIR → TPDE / direct native backend deferred to the **Next Big Stage (Post-Phase-26 / Phase 27+)** while staying in C++20
 
 ---
 
@@ -37,6 +38,7 @@
 | 4. DX report | `goose run --cache` (4 ms warm, measured), `goose dev` (blocking), `purity.h`, `fs::glob`, `cli::parse<T>` | `goose dev` Tier 1, LSP AST cache, LSP effect modifier, `#run` init order (Phase 22); Fourneau loop as `web` platform, hot swap (Phase 24) | script SDK and `--script` (→ platforms); `#fmt` tag (→ plain interpolation); `#import`+`import` "paper-cut" (not one: delete the line); `Str` aliases; `=>`/`!` syntax |
 | 5. Platforms | — | `#platform` + `script`/`test`/`build` (Phase 23), `web` (Phase 24), `entry_sim` (Phase 26) | `#script`, `#out"..."`/`#err"..."`, `#import,file` respelling (platforms.md 9) |
 | 6. Pluggable `#syntax` | `ReadLineMap` (`//#line`), Stage 0 `#run`, `tag"""..."""` | Post-platforms experimental track (after 23–24): Stage -1 col-0 `#syntax` / `#syntax default`, `SpanMap` + LSP semantic tokens, `goose desugar`, `stdlib/syntax/` SDK + `#syntax jai(braces\|indent)` (outside core `stdlib/`) | Modifying `src/parser.h`, mid-expression syntax switching, `#syntax` in core `stdlib/`, TLA+-as-syntax, extension-mapped imports (deferred), Gherkin BDD (separate track) |
+| 7. SoA Parser & Direct Backend | vendored `libtcc` (`--fast` 15.9 ms/shard), `tc.ldflag` (`lld`/`mold`), 100k-LOC benchmark | **Phase 22 pragmatic shortcuts (~150 LOC):** `--fast` implies `--no-bce` (-200 ms/100k LOC), `Lexer` switch keywords / zero-copy `PeekTok` / direct int parse, `Ast` bump arena. **Next Big Stage (Phase 27+):** flat-token SWAR lexer, 16B SoA AST + pass side tables, parallel body typecheck, SoA MIR → TPDE / direct x86-64 & ARM64 backend (1M LOC/s cold debug) | Rewriting the Goose compiler out of C++20 into Zig/Rust |
 
 ### Profiling findings that set priorities (from Phase 21)
 
@@ -66,10 +68,12 @@ flowchart LR
     P24["Phase 24: web platform<br/>Fourneau loop as platform, routes by @note,<br/>goose dev host + hot swap, io_uring, TLS, H2"]
     P25["Phase 25: TLA+<br/>auto driver as a script program, tier 2,<br/>PlusCal, wasm"]
     P26["Phase 26: verification & tooling<br/>Spacer, SARIF, sealed witnesses,<br/>entry_sim, AVX2 gs_lut32"]
+    P27["Next Big Stage (Phase 27+):<br/>SoA parser/AST, parallel typecheck,<br/>SoA MIR + direct native backend (1M LOC/s)"]
     P0 --> P22 --> P23 --> P24
     P23 --> P25
     P24 --> P26
     P23 --> P26
+    P26 -.-> P27
 ```
 
 | Phase | Theme | Exit gate (measured) | Dogfood gate |
@@ -176,7 +180,11 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
    - **LSP effect modifier**: a semantic-token modifier on calls that reach `extern`/global writes/
      threads, from `src/purity.h` (~40 LOC; the `!` look without syntax);
    - **`#insert #run` globals initialize at the directive's position**, not after the file's globals
-     (deficiencies Comptime 9).
+     (deficiencies Comptime 9);
+   - **pragmatic compiler feedback-loop shortcuts** ([research_soa_parser_direct_backend.md](research_soa_parser_direct_backend.md) §6.1, ~150 LOC total, zero AST redesign — speeds up every build/test/LSP loop across Phases 22–26):
+     - default `nobce = true` under `--fast` (`src/main.cpp:1882`, immediate **-200 ms** on 100k-LOC `--fast` builds);
+     - `src/lexer.h` fast-path: length-switched keyword lookup (dropping `unordered_map` hash probes on every identifier), direct `uint64_t` integer parsing (skipping `numbuf`/`strtoull`), and zero-copy `PeekTok()` (no `std::string sval`/`numbuf` copies);
+     - `src/ast.h` pooled bump arena for `Ast::New<T>`, `NewType`, and `NewDetail` (eliminating per-node `new`/`delete` churn across CLI & LSP).
 6. **Apples-to-apples WSL2 benchmark against actual `fourneau-zig` (`https://fourneau.y2kbugger.com/?class=premium-4&protocol=tls`)**:
    - The public dragrace site compares against `fourneau-zig` / `roux` (not our synthetic `ref_c.c`), so add a reproducible WSL2 Linux harness (`bench/fourneau/run_fourneau_zig_wsl.sh` + `bench/fourneau/README.md`) that clones & builds actual `fourneau-zig` (`https://github.com/Eldhus/fourneau`) alongside Goose Fourneau on WSL Ubuntu 26.04 and runs the exact official dragrace setup (`h2load` / `wrk` / `oha`, pinned to 4 cores via `taskset -c 0-3` to mirror `premium-4`):
      - **Plaintext**: `GET /plaintext`, H2 `32×8`
@@ -342,3 +350,9 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
    sections, Volar `SpanMap` in LSP, whole-file `goose desugar`), with TLA+ kept as a formal proof
    compiler and Gherkin/BDD deferred to its own separate track
    ([research_pluggable_syntax_hooks.md](research_pluggable_syntax_hooks.md)).
+7. **SoA Parser/AST & 1M LOC/sec Direct Native Backend is the Next Big Stage (Phase 27+, after Phase 26)**:
+   only the ~150 LOC zero-redesign shortcuts (`--fast` → `--no-bce`, `Lexer` fast-path, `Ast` bump arena)
+   land early in Phase 22 to shorten feedback loops for Phases 22–26; the full flat-token SWAR lexer,
+   16-byte SoA AST + pass side tables, parallel two-phase body typechecker, and SoA MIR → direct native
+   backend (TPDE or single-pass x86-64/ARM64 emitter, staying in C++20) wait until the language surface
+   stabilizes after Phase 26 ([research_soa_parser_direct_backend.md](research_soa_parser_direct_backend.md)).
