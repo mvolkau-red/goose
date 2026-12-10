@@ -469,6 +469,8 @@ struct TypeCheck {
         // (BodyState::renderwalks): not the path to a resizable, which a
         // shrink leaves in place, but its parts as the walk read them.
         bool inplace = false;
+        // `node` is the place a `replace` writes, not an assignment's.
+        bool replaced = false;
     };
     template<typename F> void HoldAs(Node *n, const Val &v, HoldKind kind, Node *parent,
                                      const char *render, F f);
@@ -1306,7 +1308,7 @@ struct TypeCheck {
     SFunction *TextFn();
     bool IsFlat(TypeExpr *t);
     bool Reaches(TypeExpr *t, const function<bool(TypeExpr *)> &pred);
-    bool HoldsIndexT(TypeExpr *t);
+    bool HoldsIndexT(TypeExpr *t, bool growonly = false);
     bool HoldsPlainRef(TypeExpr *t);
     bool HasDefault(TypeExpr *t, string &why);
 
@@ -2628,6 +2630,19 @@ struct TypeCheck {
     // outside it (NoteDeferMention), for CheckDefers.
     int deferbodies = 0;
     unordered_map<Defer *, vector<VarDef *>> defermentions;
+    // The arrays each body shrinks (NoteDeferShrink), for the exits that run
+    // it after their value is complete (DeferShrinksAtExit).
+    struct DeferShrink {
+        VarDef *root;
+        TypeExpr *bound;
+        bool growonly;
+        bool operator==(const DeferShrink &o) const {
+            return root == o.root && bound == o.bound && growonly == o.growonly;
+        }
+    };
+    unordered_map<Defer *, vector<DeferShrink>> defershrinks;
+    void NoteDeferShrink(VarDef *root, TypeExpr *bound, bool growonly);
+    void DeferShrinksAtExit(Node *at, const Val &v, TypeExpr *t, int from, const char *exit);
     void CheckDefer(Defer *d);
     bool InDeferBody();
 
@@ -2742,6 +2757,7 @@ struct TypeCheck {
     void CheckCycleInit(VarDef *d, int fi, int calls);
     void AssignableClassCheck(TypeExpr *t, Node *at);
     void CheckAssign(Assign *a);
+    void RecordLocation(Node *lval, const LVal &held, bool throughref, Line at);
     Val CheckAssignedValue(Assign *a, TypeExpr *target, TypeExpr *arr, const Roots &built,
                            Dest dest);
     void CheckRebind(Assign *a, LVal &lv);

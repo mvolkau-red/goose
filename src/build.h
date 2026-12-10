@@ -121,16 +121,35 @@ struct Builder {
         return tc.style == "msvc" ? cat(lib, ".lib") : cat("-l", lib);
     }
 
+    // Whether CompileObject's `depfile` is MSVC's JSON (/sourceDependencies),
+    // not make's rule: cl's, where clang-cl writes make's through /clang:.
+    bool DepFileIsJson() const { return tc.style == "msvc" && tc.name != "clang-cl"; }
+
     // Compiles the C file `src` to the object `obj`, with `extra` flags
-    // (a package's includes and defines) after the usual ones.
-    // When `use_progress` is false, skips constructing ProgressStep so multiple
-    // worker threads can invoke it concurrently without racing on the spinner.
+    // (a package's includes and defines) after the usual ones. With a
+    // `depfile`, the compiler writes there the files it read besides `src`
+    // (its headers, and any file it #includes): make's rule, or MSVC's JSON
+    // as DepFileIsJson says. When `use_progress` is false, skips constructing
+    // ProgressStep so worker threads can invoke it concurrently without racing.
     bool CompileObject(const string &src, const string &obj, const string &what,
                        const string &logfile, const vector<string> &extra = {},
-                       bool use_progress = true) const {
+                       const string &depfile = "", bool use_progress = true) const {
         vector<string> argv = { tc.cc };
         for (auto &f : CFlags()) argv.push_back(f);
         for (auto &f : extra) argv.push_back(f);
+        if (!depfile.empty()) {
+            if (DepFileIsJson()) {
+                argv.push_back("/sourceDependencies");
+                argv.push_back(depfile);
+            } else if (tc.style == "msvc") {
+                argv.push_back("/clang:-MMD");
+                argv.push_back(cat("/clang:-MF", depfile));
+            } else {
+                argv.push_back("-MMD");
+                argv.push_back("-MF");
+                argv.push_back(depfile);
+            }
+        }
         if (tc.style == "msvc") {
             argv.push_back("/c");
             argv.push_back(src);
@@ -202,6 +221,14 @@ struct Builder {
                     argv.push_back("-fPIC");
                 #endif
                 argv.push_back("-shared");
+                #ifdef __linux__
+                    // A host linked by path must record the library's name,
+                    // not its build directory. -Xlinker keeps commas in it.
+                    argv.push_back("-Xlinker");
+                    argv.push_back("-soname");
+                    argv.push_back("-Xlinker");
+                    argv.push_back(filesystem::path(exe).filename().string());
+                #endif
                 // ld64 otherwise takes the library's install name from -o
                 // as written, often a relative path, which a host linked
                 // against it records and dyld then reads against the
@@ -448,7 +475,8 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                             if (!WriteFileAtomic(cpath, csrc)) { failed = true; break; }
                             auto tmp = cat(j.objpath, ".", nonce, ".", t, ".tmp.", objext);
                             auto log = cat(builddir, "/", j.stem, ".log");
-                            if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, {}, false)) {
+                            if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, {},
+                                                 "", false)) {
                                 filesystem::remove(filesystem::path(tmp), tec);
                                 failed = true;
                                 break;

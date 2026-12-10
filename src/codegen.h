@@ -1924,7 +1924,7 @@ struct CodeGen {
     }
 
     ShardedProgram EmitSharded(const string &filename, const string &preamble,
-                               const string &runtime_ext_text) const {
+                               const string &runtime_ext_text, const string &incsec) const {
         ShardedProgram sp;
         string ext_pdata, def_pdata, ext_data, def_data;
         SplitDataDecls(pdata, ext_pdata, def_pdata);
@@ -1933,8 +1933,7 @@ struct CodeGen {
                preamble,
                "\n/* ---- types ---- */\n#pragma pack(push, 1)\n", tdecls, ext_pdata,
                "#pragma pack(pop)\n\n/* ---- data decls ---- */\n", ext_data,
-               "\n", runtime_ext_text,
-               "\n/* ---- includes ---- */\n", includes_text,
+               "\n", runtime_ext_text, incsec,
                "\n/* ---- extern prototypes ---- */\n", extern_protos_text,
                "\n/* ---- prototypes ---- */\n", protos);
 
@@ -1976,7 +1975,6 @@ struct CodeGen {
         return sp;
     }
 
-    string includes_text;
     string extern_protos_text;
     string dl_tables_text;
 
@@ -1987,13 +1985,29 @@ struct CodeGen {
     // runtime's extern support (runtime_ext.h), which is written against
     // the types in the first.
     string head;     // Types and data.
-    string result;   // Includes, prototypes and code.
+    string result;   // Extern prototypes, prototypes and code.
     string ExportHeader();
 
-    // Extern-support C and user headers are inputs to this emission, not
-    // process state that the driver must install before constructing us.
-    // A function the extern support declares gets no prototype here.
-    CodeGen(Ast &_ast, string_view runtime_ext_text, const vector<string> &headers,
+    // Formats the #include directives emitted between runtime_ext.h and
+    // extern prototypes. Kept outside the constructor so a run with both -o
+    // and --jit can write paths relative to the .c file while feeding the
+    // unrewritten paths to TinyCC's in-memory compile.
+    static string IncludeSection(const vector<string> &headers) {
+        string out = "\n/* ---- includes ---- */\n";
+        for (auto inc : headers) {
+            // Forward slashes even for a Windows path: a backslash inside a
+            // header name is undefined, and every C compiler on Windows takes
+            // the slash form.
+            for (auto &c : inc) if (c == '\\') c = '/';
+            Append(out, "#include \"", inc, "\"\n");
+        }
+        return out;
+    }
+
+    // Extern-support C is an input to this emission, not process state that
+    // the driver must install before constructing us. A function the extern
+    // support declares gets no prototype here.
+    CodeGen(Ast &_ast, string_view runtime_ext_text,
             bool _norfcheck = false, bool _library = false, bool _sharedlibrary = false,
             int64_t _maxstacks = 0, bool _noelide = false, bool _linedirs = false,
             bool _multitu = false)
@@ -2086,21 +2100,11 @@ struct CodeGen {
             (void)n;
             dltables += "};\n";
         }
-        string includes;
-        for (auto inc : headers) {
-            // Forward slashes even for a Windows path: a backslash inside a
-            // header name is undefined, and every C compiler on Windows takes
-            // the slash form.
-            for (auto &c : inc) if (c == '\\') c = '/';
-            Append(includes, "#include \"", inc, "\"\n");
-        }
-        includes_text = includes;
         extern_protos_text = externs;
         dl_tables_text = dltables;
         Append(head, "\n/* ---- types ---- */\n#pragma pack(push, 1)\n", tdecls, pdata,
                "#pragma pack(pop)\n\n/* ---- data ---- */\n", data);
-        Append(result, "\n/* ---- includes ---- */\n", includes,
-               "\n/* ---- extern prototypes ---- */\n", externs, dltables,
+        Append(result, "\n/* ---- extern prototypes ---- */\n", externs, dltables,
                "\n/* ---- prototypes ---- */\n", protos, "\n/* ---- code ---- */\n", code);
     }
 };

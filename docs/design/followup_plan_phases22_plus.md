@@ -1,7 +1,7 @@
 # Follow-Up Roadmap (Phase 0 + Phases 22–26): Compiler Fixes, Fast-Path Defaults, Shared Foundations & Platforms
 
 **Date**: 2026-12-10 (added Phase 0 from semantic-compression discoveries & Lemire/mechanical-sympathy audit; deduplicated Phases 22–26).
-**Branch**: `fork` (Phases 11–21 + 3-round semantic compression complete; synced with upstream `origin/master` `fb318d84`).
+**Branch**: `fork` (Phase 0 + Phases 11–21 + 3-round semantic compression complete; synced with upstream `origin/master` `53f6ea2a`).
 **Predecessors**: [Phases 11–15](next_horizon_plan.md) | [Phases 16–21](next_stage_plan_phases16_19.md) | [Fourneau dragrace](../../bench/fourneau/README.md)
 **Sources evaluated here**:
 1. [Remaining Jai comptime features](research_jai_remaining_comptime.md)
@@ -34,7 +34,7 @@
 | --- | --- | --- | --- |
 | 1. Jai comptime | `checks::must_use` (`stdlib/checks.goose`, on `CallEdgeRow.discarded`), `const for`/`const if` in statements, `@note`, `#run` values | `@note`/`Ty`/`sizeof` in `const for`; `const` value params; batched `#run`; file/struct `const if` + `TARGET_*`; `decl_layouts` (Phase 23) | `#expand` backtick macros, mutable `#code`/`Code_Node*` AST loops, ambient thread-local `context.allocator`, always-on `_type_table`, unsafe `#no_abc` |
 | 2. Jai/Zig build | `stdlib/build.goose` content-addressed DAG; Stage 1–3 hooks | `--target` + `zig cc`; `TARGET_*`/`HOST_*`; `build.goose` v2 + `goose do` **as the `build` platform** (Phase 23); optional `wasm32`/`wasm64-wasi` target (`tlc.wasm`, Phase 25) | rebuilding LLVM/musl in Goose; SAT package resolution |
-| 3. Stdlib gaps | upstream `master` (`fb318d84`: `#433`, `#467`, `#468`, `#473`, `#491`, `#499`, `cute_spirv v1.15`) and `#479` merged at `1d20afdf` | `rfc-par-for`, soundness PRs, stdlib gaps (incl. `Fasky05` `#416` time, `bsandham` circular buffer), dedup (Phase 22) | `dispatch-enum` until evaluated against `const for <N, V> in variants<E>` |
+| 3. Stdlib gaps | upstream `master` (`53f6ea2a`: `#433`, `#443`, `#444`, `#467`, `#468`, `#473`, `#475`, `#476`, `#478`, `#479`, `#481`, `#491`, `#492`, `#493`, `#497`, `#499`, `#505`, `#511`, `#512`, `#515`, `#516`, `defer_shrink_exits`, `coro_namespaces`, `cute_spirv v1.15`) | `rfc-par-for`, remaining soundness/perf PRs (`#495`, `#426`, `#510`, `read-file-direct`, `#501`, `#347`), stdlib gaps (`Fasky05` `#416` time, `bsandham` circular buffer), dedup (Phase 22) | `dispatch-enum` until evaluated against `const for <N, V> in variants<E>` |
 | 4. DX report | `goose run --cache` (4 ms warm, measured), `goose dev` (blocking), `purity.h`, `fs::glob`, `cli::parse<T>` | `goose dev` Tier 1, LSP AST cache, LSP effect modifier, `#run` init order (Phase 22); Fourneau loop as `web` platform, hot swap (Phase 24) | script SDK and `--script` (→ platforms); `#fmt` tag (→ plain interpolation); `#import`+`import` "paper-cut" (not one: delete the line); `Str` aliases; `=>`/`!` syntax |
 | 5. Platforms | — | `#platform` + `script`/`test`/`build` (Phase 23), `web` (Phase 24), `entry_sim` (Phase 26) | `#script`, `#out"..."`/`#err"..."`, `#import,file` respelling (platforms.md 9) |
 | 6. Pluggable `#syntax` | `ReadLineMap` (`//#line`), Stage 0 `#run`, `tag"""..."""` | Post-platforms experimental track (after 23–24): Stage -1 col-0 `#syntax` / `#syntax default`, `SpanMap` + LSP semantic tokens, `goose desugar`, `stdlib/syntax/` SDK + `#syntax jai(braces\|indent)` (outside core `stdlib/`) | Modifying `src/parser.h`, mid-expression syntax switching, `#syntax` in core `stdlib/`, TLA+-as-syntax, extension-mapped imports (deferred), Gherkin BDD (separate track) |
@@ -131,17 +131,14 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
 
 ### Phase 22 — Upstream harvest, returning APIs, quick DX wins
 
-1. **Upstream & community harvest** (checked 2026-12-09: every PR below is still **open** upstream, and
-   `rfc-par-for` is 14 unmerged commits, last 2026-12-08; take each when upstream merges it, or carry it
-   as a fork patch with a note to drop on merge):
-   - sync upstream `master` first: `077df1a1` (`#481`, LSP document highlight, type definition, prepare
-     rename, code actions, range/on-type formatting) is not on `fork` yet and touches the LSP work of item 5;
-   - upstream `rfc-par-for`: `distinct` (call-site-verified `__restrict`), `chunk`/`chunk_at`, by-value
+1. **Upstream & community harvest** (synced with upstream `origin/master` `53f6ea2a` on 2026-12-10;
+   already landed via upstream merge: `#481` LSP document highlight/type definition/prepare rename/code actions/range & on-type formatting, `#443` const hover, `#444` package C header depfile rebuilds, `#492`/`#493`/`#497`/`#516`/`defer_shrink_exits` soundness fixes, `#511` JIT includes, `#512` tinycc `-ar`, `#515` CMake install, `#475`/`#476`/`#478`/`#505`/`coro_namespaces`):
+   - remaining upstream `rfc-par-for` (unmerged branch): `distinct` (call-site-verified `__restrict`), `chunk`/`chunk_at`, by-value
      `par for` captures, force-inline `simd for`, `pure extern fn`, tree-shaped float/`min`/`max` reductions;
-   - soundness & perf fixes: `Christian-SC26` (`#492`, `#493`, `#495`, `#497`), `DanielHesslow` (`#426`
-     big struct copy aliasing), `aguspiza` (`#444` rebuild package C on `.h` changes), `peterkmg` (`#510` no LTO
-     on generated `goose_symbols` tables, `#512` tinycc `-ar` temporary file name), `Adiuk24` (`read-file-direct` zero-copy `read_file` +
-     `#501` `native-find-bytes`), `haydenflinner` (`#347` `find_all` + ARM64 NEON).
+   - remaining open soundness & perf PRs: `Christian-SC26` (`#495`), `DanielHesslow` (`#426`
+     big struct copy aliasing), `peterkmg` (`#510` no LTO on generated `goose_symbols` tables),
+     `Adiuk24` (`read-file-direct` zero-copy `read_file` + `#501` `native-find-bytes`),
+     `haydenflinner` (`#347` `find_all` + ARM64 NEON).
 2. **Returning and iterating forms of `os`/`fs`/`proc`** (replaces the script SDK; NRVO, so no copy):
    `read_file(p) -> u8[>..], bool`, `fs::join(a, b) -> u8[>..]`, `os::temp_dir() -> u8[>..]`,
    `fs::each_file(root, pattern) { p => ... }` over `fs::glob`, `each_line(text) { l => ... }`,

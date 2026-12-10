@@ -1889,6 +1889,8 @@ GOOSE_IMPL Val TypeCheck::CheckStructUpdate(StructUpdate *su, TypeExpr *expected
 
         ConstNamesIn(su->type);
         auto t = Subst(su->type);
+        if (t->kind == TY_GENERIC && !t->named->opaque)
+            Error(su, cat("unknown type: ", t->named->name));
         if (t->kind == TY_STRUCT && t->struc->args.empty() && !t->struc->st->generics.empty() &&
             bt->kind == TY_STRUCT && bt->struc->st == t->struc->st) {
             t = bt;
@@ -1978,7 +1980,12 @@ GOOSE_IMPL Val TypeCheck::CheckBlockBody(Block *b, TypeExpr *expected, bool want
                                      bool onjoin) {
     BlockScope bs(*this, b);
     CheckStmts(b);
-    return b->tail ? CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin) : VoidVal();
+    if (!b->tail) return VoidVal();
+    auto v = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+    if (wantvalue)
+        DeferShrinksAtExit(b->tail, v, expected ? expected : v.type, blockpos.back().scopeidx,
+                           "end a block with");
+    return v;
 }
 
 GOOSE_IMPL Val TypeCheck::CheckBlockVal(Block *b, TypeExpr *expected, bool wantvalue) {
@@ -2932,6 +2939,7 @@ GOOSE_IMPL void TypeCheck::CheckBreak(Break *b) {
             DestScope ds(*this, unstored ? Dest {} : scopes[si].breakdest);
             v = CheckValue(b->val, expected, false, CopiesBranch(be));
         }
+        DeferShrinksAtExit(b->val, v, expected ? expected : v.type, si, "break with");
         // The construct's value is a new one: the break's type and what its
         // references point at, never the operand's storage or literal form,
         // but for a number's: an integer constant, or a float of literals,
@@ -3044,6 +3052,9 @@ GOOSE_IMPL void TypeCheck::CheckDefer(Defer *d) {
     if (frames.back().isdefault || !real.sf || !real.spec)
         Error(d, "defer outside of a function: a global initializer has no scope exit (§6.6)");
     real.spec->hasdefer = true;
+    // What another specialization's check of this body recorded names that
+    // check's variables.
+    defershrinks.erase(d);
     auto saved = SaveFlow();
     for (auto &e : saved.locals)
         if (e.var->isvar) e.var->narrowed = nullptr;
@@ -3119,6 +3130,61 @@ GOOSE_IMPL void TypeCheck::NoteDeferMention(VarDef *v) {
             if (scopes[i].kind != SK_DEFER) continue;
             auto &m = defermentions[(Defer *)scopes[i].node];
             if (find(m.begin(), m.end(), v) == m.end()) m.push_back(v);
+        }
+    }
+}
+
+// A shrink in the code being checked, for each defer body it is lexically
+// in, as NoteDeferMention finds them: the body runs at an exit of its
+// block, after the value that exit carries out is complete.
+GOOSE_IMPL void TypeCheck::NoteDeferShrink(VarDef *root, TypeExpr *bound, bool growonly) {
+    if (!root) return;
+    for (auto fi = (int)frames.size() - 1; fi >= 0; fi = frames[fi].lexframe) {
+        auto hi = fi + 1 < (int)frames.size() ? frames[fi + 1].scopebase : (int)scopes.size();
+        for (auto i = hi - 1; i >= frames[fi].scopebase; i--) {
+            if (scopes[i].kind != SK_DEFER) continue;
+            auto &v = defershrinks[(Defer *)scopes[i].node];
+            DeferShrink s { root, bound, growonly };
+            if (find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+        }
+    }
+}
+
+// A value an exit carries out of the scopes from `from` on, a return's, a
+// block's tail or a break's, is complete before the defer bodies registered
+// in the blocks it leaves run (§6.6). Of type t, a reference or slice in it
+// may not point into an array one of those bodies shrinks (§5.1, §5.2), as
+// a variable used after the shrink may not.
+GOOSE_IMPL void TypeCheck::DeferShrinksAtExit(Node *at, const Val &v, TypeExpr *t, int from,
+                                          const char *exit) {
+    if (defershrinks.empty() || !t) return;
+    auto isrs = IsRefOrSlice(t);
+    if (!isrs && !HoldsPlainRef(t)) return;
+    auto roots = isrs ? v.AsRoots() : ContentsOf(v);
+    auto pointee = isrs ? PointeeOf(t) : nullptr;
+    for (auto &bp : blockpos) {
+        if (bp.scopeidx < from) continue;
+        auto &stmts = bp.block->stmts;
+        for (size_t j = 0; j < bp.idx && j < stmts.size(); j++) {
+            auto d = Is<Defer>(stmts[j]);
+            if (!d) continue;
+            auto it = defershrinks.find(d);
+            if (it == defershrinks.end()) continue;
+            for (auto &s : it->second) {
+                if (!ShrinkMayFree(s.root, s.bound, s.growonly, pointee, v.byteview)) continue;
+                auto into = roots.Any([&](const RootAlt &a) {
+                    // An exact null root is static data, an inexact one
+                    // the globals' depth.
+                    if (!a.root) return !a.exact && Depth(s.root) <= 0;
+                    if (DifferentComponents(a.root, a.exact || a.projected, s.root, !s.bound))
+                        return false;
+                    return a.root == s.root || (!a.exact && Depth(a.root) >= Depth(s.root));
+                });
+                if (into)
+                    Error(at, cat("cannot ", exit, " a value that may point into ", s.root->name,
+                                  ": the defer at ", Where(d->line), " shrinks it once the value "
+                                  "is complete (§5.1, §6.6)"));
+            }
         }
     }
 }
@@ -3529,6 +3595,8 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
         d->constuns = v.uns;
         d->constflt = v.ck == CK_FLT;
         d->constfval = v.fval;
+        d->constknown = !vd->isvar && !vd->byref && (v.ck != CK_NONE || v.notconst);
+        d->constsrc = v.constfrom;
         d->constfrom = d->constlit ? v.constfrom : nullptr;
         Finish(d, ann ? ann : v.type, &v, vd->inits[i]);
         if (auto y = Is<Yield>(vd->inits[i]); y && !vd->isvar && y->accepts.size() > 1)
@@ -3646,6 +3714,36 @@ GOOSE_IMPL Val TypeCheck::CheckAssignedValue(Assign *a, TypeExpr *target, TypeEx
     return v;
 }
 
+GOOSE_IMPL void TypeCheck::RecordLocation(Node *lval, const LVal &held, bool throughref, Line at) {
+    // A shrink only frees element storage. A field path from a variable, or
+    // from a reference to a resizable value, stays in that value's own
+    // storage (a frame object's prefix included). A path through an element,
+    // a slice or another reference stays live, and so does the pointee that
+    // `=` writes through a path ending in a reference.
+    auto owns = [&](TypeExpr *t) {
+        return t && t->kind != TY_SLICE &&
+               (t->kind != TY_REF || ClassOf(t->ref->sub) == SC_RESIZABLE);
+    };
+    auto infields = [&](Node *n) {
+        while (auto d = Is<Dot>(n)) {
+            n = d->obj;
+            if (!Is<Ident>(n) && !owns(n->exprtype)) return false;
+        }
+        auto id = Is<Ident>(n);
+        return id && id->vdef && owns(id->vdef->type);
+    };
+    // The location, evaluated before the right-hand side (HeldOperands): a
+    // reference to the slot itself, not a read-back of what it holds.
+    if (throughref || !infields(lval)) {
+        Val loc;
+        loc.type = ast.RefTo(held.type, at);
+        loc.SetProv(held);
+        nodevals[lval] = loc;
+    } else {
+        nodevals.erase(lval);
+    }
+}
+
 GOOSE_IMPL void TypeCheck::CheckAssign(Assign *a) {
     // A result of `a, b = f();` stands for the call's value, which a target
     // takes as `a = f()` would take it: a non-fixed one is constructed there,
@@ -3683,33 +3781,7 @@ GOOSE_IMPL void TypeCheck::CheckAssign(Assign *a) {
     auto held = lv;
     auto throughref = a->op != T_DOTASSIGN && IsPlainRef(held.type);
     if (throughref) DerefLValue(held, a->lval);
-    // A shrink only frees element storage. A field path from a variable, or
-    // from a reference to a resizable value, stays in that value's own
-    // storage (a frame object's prefix included). A path through an element,
-    // a slice or another reference stays live, and so does the pointee that
-    // `=` writes through a path ending in a reference.
-    auto owns = [&](TypeExpr *t) {
-        return t && t->kind != TY_SLICE &&
-               (t->kind != TY_REF || ClassOf(t->ref->sub) == SC_RESIZABLE);
-    };
-    auto infields = [&](Node *n) {
-        while (auto d = Is<Dot>(n)) {
-            n = d->obj;
-            if (!Is<Ident>(n) && !owns(n->exprtype)) return false;
-        }
-        auto id = Is<Ident>(n);
-        return id && id->vdef && owns(id->vdef->type);
-    };
-    // The location, evaluated before the right-hand side (HeldOperands): a
-    // reference to the slot itself, not a read-back of what it holds.
-    if (throughref || !infields(a->lval)) {
-        Val loc;
-        loc.type = ast.RefTo(held.type, a->line);
-        loc.SetProv(held);
-        nodevals[a->lval] = loc;
-    } else {
-        nodevals.erase(a->lval);
-    }
+    RecordLocation(a->lval, held, throughref, a->line);
     if (a->op == T_DOTASSIGN) { CheckRebind(a, lv); return; }
     if (lv.isvarint)
         Error(a, "varint fields are written only at construction (§3.6)");

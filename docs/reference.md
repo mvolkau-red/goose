@@ -2756,6 +2756,12 @@ only through two builtins:
 * `take(place)` returns the value a place holds and leaves the place empty;
 * `replace(place, v)` stores `v` and returns what was there, to be consumed.
 
+`replace` finds its place before it computes `v`, as an assignment does, so
+`v` may not shrink the array that place lies in: the swap-remove
+`replace(xs[i], xs.pop())` is an error, like `xs[i] = xs.pop()`
+([section 13](#13-growing-shrinking-and-assigning-whole-arrays)). Pop into a
+variable first, and replace with that.
+
 Assigning over a linear field would drop what it holds, so it is an error
 unless the code has just emptied the field, as `grow` above does. What the
 checker has seen emptied through a variable it forgets at any other store of
@@ -3164,7 +3170,7 @@ block done
 
 The body is checked where it is written, so it names only what is declared
 before it, and a `var` optional narrowed before it is not narrowed inside
-it, since an assignment before an exit may undo that. Three things it may
+it, since an assignment before an exit may undo that. Four things it may
 not do, each a compile error:
 
 * **Leave.** No `return`, `break` or `continue` in it may target anything
@@ -3176,6 +3182,9 @@ not do, each a compile error:
 * **Name the function's named result.** A local that the function returns
   by name is built where the caller receives it ([section 17](#results)),
   and is complete when the body runs.
+* **Shrink what an exit carries out.** A `return`'s, a `break`'s or a
+  block's value is complete before the bodies its exit runs, so a reference
+  or slice in it may not point into an array one of them shrinks.
 
 A `defer` belongs in a function: a global initializer has no scope exit.
 Nothing runs a defer where no exit happens: `abort`, a failed `assert` or

@@ -381,7 +381,7 @@ GOOSE_IMPL string CodeGen::Sanitize(string_view name) {
 // replace.
 GOOSE_IMPL string CodeGen::Sanitize(string_view ns, string_view name) {
     if (ns.empty()) return Sanitize(name);
-    return cat(ns, "_", name, "_g", ns.size());
+    return cat(ns, "_", Sanitize(name), ns.size());
 }
 
 GOOSE_IMPL string CodeGen::Unique(string base) {

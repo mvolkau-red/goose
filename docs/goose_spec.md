@@ -1196,10 +1196,11 @@ var edges: NodeId[>..] = [];
 ```
 
 * `uN` is `u8`, `u16`, `u32` or `u64`. `a` names a global `var` (or
-  `reusable var`) of a grow-only type `T[>..]` with fixed-size elements,
-  resolved where the type is written, as a pool's name is (§3.9). Anything
-  else is a compile error: a local or parameter has no name where a type
-  is declared, any other array kind can shrink, and a sequential array
+  `reusable var`) of a grow-only type `T[>..]` with fixed-size elements, or a
+  fixed-size global array `T[N]` (`const`, `let` or `var`) with fixed-size
+  elements, resolved where the type is written, as a pool's name is (§3.9).
+  Anything else is a compile error: a local or parameter has no name where a
+  type is declared, any other array kind can shrink, and a sequential array
   cannot be indexed.
   A mutable direct array field of a global `var` root is also allowed, as in
   `u32 in graph.nodes` or `u32 upto graph.edges`, using the same component-name
@@ -1221,8 +1222,11 @@ var edges: NodeId[>..] = [];
   index or bound type. Converting to a wider width of the same array's type
   is implicit (`u16 in a` to `u32 in a`), and so is converting an index
   type to the bound type of its array; the other directions take an `as`,
-  which checks. A constant is never of an index type and never adapts to
-  one, since nothing about `a.len` is known at compile time.
+  which checks. For a fixed-size array `a`, converting an out-of-range
+  compile-time integer constant (or one that does not fit `uN`) is a compile
+  error, and valid constant conversions can initialize `const` globals
+  statically. A constant is never of an index type and never adapts to one
+  implicitly.
 * **Loops.** `for i in lo..hi` whose bounds are both of index or bound types
   of one array `a` gives `i` the index type of `a` at their joined width,
   since `lo <= i < hi <= a.len`. A count loop `for i in n` with n of an
@@ -1245,18 +1249,20 @@ var edges: NodeId[>..] = [];
   literal's `..`, a field default and a global without an initializer all
   need one, and an empty array has no index at all.
 * **Never shrunk.** An array an index or bound type names is never shrunk:
-  `pop`, `pop_n`, `resize`, `clear` and a whole assignment of it are errors
-  anywhere, directly or through a reference parameter, as is a shrink
-  through a reference that may only bound such an array's storage (§9.5).
-  Its length only grows, so a value once in range stays in range.
+  `pop`, `pop_n`, `resize`, `clear` and a whole assignment of a resizable
+  one are errors anywhere, directly or through a reference parameter, as is
+  a shrink through a reference that may only bound such an array's storage
+  (§9.5). Its length only grows, and a fixed-size array's never changes, so
+  a value once in range stays in range.
 * **What stays out.** `format` and `to_bytes(a, out)` do not write into an
   array of `u8 in x`, which is not a byte array. When `from_bytes` verifies
   an image, it checks each index in the image against its array's length,
   and rejects the image if any index is out of range. The arguments of
   `qput`, `qget`, `qpoll`, `qlimit` and `thread_spawn` take no type holding
-  an index type: each thread program's copy of the array grows on its own
-  (§11.2). An `extern fn` or `export fn` signature holds none either, since
-  C code is not checked against the array.
+  an index type of a grow-only array: each thread program's copy of a
+  grow-only array grows on its own (§11.2), whereas a fixed-size array has
+  the same length in every thread. An `extern fn` or `export fn` signature
+  holds none either, since C code is not checked against the array.
 
 ---
 
@@ -1897,7 +1903,13 @@ whole cycle has been checked.
   so no struct, variant or array literal holds such a reference, even where
   the literal itself is passed down or returned. `f(S { a[..] })` is an
   error, as `let s = S { a[..] };` is. So is binding a global reference or
-  slice variable to one, since a global is storage as well.
+  slice variable to one, since a global is storage as well. Nor does a
+  grow-shrink array receive a result of another nonfixed array kind whose
+  elements hold self-relative references: built in place (§3.9, §7.3), it
+  may hold links its function stored between those elements, which a shrink
+  would leave naming freed ones. A function declared to return the
+  grow-shrink type builds its result under this rule, so that result can
+  be received.
   What counts is where a reference *may* point, whatever its root says. A
   value that may be any of several (§9.2) is stored only where each of them
   could be. A parameter given a value that may point into the array is not
@@ -2835,6 +2847,11 @@ Restrictions, all checked statically:
   holding one, directly or in a function it calls. What counts is anything
   those may point at anywhere in the function, so that, like a name, such a
   use is an error in any defer of the function, whichever exit runs it.
+* The value an exit carries out (a `return`'s, a `break`'s, a block's tail
+  value) is complete before the bodies the exit runs, so no reference or
+  slice in it may point into an array one of those bodies shrinks, directly
+  or in a function it calls (§5.1, §5.2). A variable read in a body is
+  likewise still used at any shrink written after the `defer`.
 * The body is checked where it is written: it names what is declared
   before it, and a `var` optional narrowed before it is not narrowed in it,
   since an assignment before an exit may have undone that. What the body
@@ -5138,8 +5155,10 @@ relative of the Linda tuple-space / coordination style.
   (runtime-internal allocation is permitted here). `qput` uses the queue of
   its argument's type: a variant literal has its variant type (§3.5) and an
   integer literal is an `i64`, so `qput(Shape.Circle { r: 1.0 })` does not
-  feed `qget<Shape>()`. A `qget` or `qpoll` of a type that no `qput` in the
-  program sends is a warning, since it can receive nothing.
+  feed `qget<Shape>()`. Const qualification does not distinguish queues,
+  including inside arrays and generic arguments. A `qget` or `qpoll` of a
+  type that no `qput` in the program sends is a warning, since it can receive
+  nothing.
 * **Bounded queues**: `qput` never blocks. It returns `true` once the value
   is queued, and returns `false` immediately, queueing nothing, when the
   queue holds its limit of messages. A call statement drops the result

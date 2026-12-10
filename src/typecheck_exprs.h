@@ -1100,6 +1100,18 @@ GOOSE_IMPL bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
                               fitnode ? fitnode->line : Line {});
         }
     }
+    // A nonfixed result of another array kind may hold links its callee
+    // stored between its elements, which a shrink of a grow-shrink array
+    // would leave naming freed elements (§5.2). A grow-shrink result never
+    // does, since the store rule kept them out of it.
+    if (dt->kind == TY_ARRAY && dt->arr->akind == A_GROWSHRINK && t->kind == TY_ARRAY &&
+        t->arr->akind != A_GROWSHRINK && t->arr->akind != A_FIXED &&
+        HasRelRefT(dt->arr->sub)) {
+        fitfail = cat(TypeStr(t), " cannot be received as ", TypeStr(dt),
+                      ": a link stored between its elements would name one a shrink frees "
+                      "(§5.2); build it as ", TypeStr(dt), ", or receive another kind of array");
+        return false;
+    }
     // A value other than a reference or slice is stored whole, so whether
     // its contents are read-only is for the slot's type to say (§9.5):
     // `const` is added implicitly, and a copy of a const value is a fresh
@@ -2007,7 +2019,7 @@ GOOSE_IMPL Val TypeCheck::NumericBinary(Binary *b, Val lv, Val rv, TypeExpr *&ct
                     case T_PLUS:  v.fval = x + y; break;
                     case T_MINUS: v.fval = x - y; break;
                     case T_MUL:   v.fval = x * y; break;
-                    default:      v.fval = y != 0 ? x / y : 0; break;
+                    default:      v.fval = x / y; break;
                 }
                 if (IsF32(ct)) v.fval = (double)(float)v.fval;
             }
@@ -3387,8 +3399,11 @@ GOOSE_IMPL bool TypeCheck::UsedAfter(VarDef *v) {
 
 GOOSE_IMPL void TypeCheck::CheckStmt(Node *n) {
     // A statement's start is where a body's check can begin: the frames met
-    // since the last are laid out here, before any question about them.
-    if (globalsdone && !pendingframes.empty()) SettlePending();
+    // since the last are laid out here, before any question about them. Not
+    // inside a layout check, which lays out only the frames its own body
+    // asks about: another coroutine's, begun there, would find the frame
+    // being laid out unfinished, and a call of it would read as a cycle.
+    if (globalsdone && !layoutdepth && !pendingframes.empty()) SettlePending();
     DestScope ds(*this, Dest {});
     ast.CheckCancel();
     // A statement inside a returned value's block is no part of that value:

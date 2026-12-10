@@ -30,6 +30,13 @@ inline string JitLibPath(const string &exedir) {
         fclose(f);
         return beside;
     }
+    #ifdef GOOSE_INSTALL_TCC_LIB_PATH
+        auto installed = (filesystem::path(exedir) / GOOSE_INSTALL_TCC_LIB_PATH).generic_string();
+        if (auto f = fopen(cat(installed, "/include/tccdefs.h").c_str(), "rb")) {
+            fclose(f);
+            return installed;
+        }
+    #endif
     return staged;
 }
 
@@ -112,8 +119,7 @@ inline int JitFrame(void *, void *, const char *file, int line, const char *func
 // line tables for the C's #line directives and the backtrace JitFrame prints
 // on a crash or an abort.
 inline TCCState *CompileJit(const string &csrc, const string &libpath,
-                            const vector<pair<string, const void *>> &symbols, bool debug,
-                            const string &incdir = "") {
+                            const vector<pair<string, const void *>> &symbols, bool debug) {
     string diags;
     auto s = tcc_new();
     if (!s) throw CompileError { "libtcc: out of memory" };
@@ -131,8 +137,6 @@ inline TCCState *CompileJit(const string &csrc, const string &libpath,
     }
     tcc_add_sysinclude_path(s, cat(libpath, "/goose/include").c_str());
     tcc_add_sysinclude_path(s, cat(libpath, "/include").c_str());
-    // Headers written relative to a C file the run also wrote (-o) resolve from its directory.
-    if (!incdir.empty()) tcc_add_include_path(s, incdir.c_str());
     auto fail = [&](const char *what) {
         auto msg = cat("libtcc: ", what, "\n", diags);
         tcc_delete(s);

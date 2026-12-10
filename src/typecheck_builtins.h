@@ -118,7 +118,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             {
                 DestScope ds(*this, Dest {});
                 for (size_t i = 0; i < spec->argtypes.size(); i++) {
-                    if (HoldsIndexT(spec->argtypes[i])) ThreadIndexError(c, spec->argtypes[i]);
+                    if (HoldsIndexT(spec->argtypes[i], true)) ThreadIndexError(c, spec->argtypes[i]);
                     CheckArg(args[1 + i], spec->argtypes[i]);
                 }
             }
@@ -144,7 +144,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             NoUntypedEmptyArray(av, args[vi], d.name);
             if (av.type->kind == TY_VOID || av.type->kind == TY_FN || !IsFlat(av.type))
                 Error(c, cat("queue elements must be flat (§11.2), not ", TypeStr(av.type)));
-            if (HoldsIndexT(av.type)) ThreadIndexError(c, av.type);
+            if (HoldsIndexT(av.type, true)) ThreadIndexError(c, av.type);
             NoteQueue(true, av.type, c);
             // false when the queue is full (§11.2); a call statement drops it.
             Val ok;
@@ -160,7 +160,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             ValidateType(t, c->line, VT_LOCAL);
             if (!IsFlat(t))
                 Error(c, cat("queue elements must be flat (§11.2), not ", TypeStr(t)));
-            if (HoldsIndexT(t)) ThreadIndexError(c, t);
+            if (HoldsIndexT(t, true)) ThreadIndexError(c, t);
             // A limit, or a wait's milliseconds.
             if (!args.empty()) CheckArg(args[0], ast.inttypes[IS_I64]);
             if (d.kind == B_QLIMIT) {
@@ -836,6 +836,23 @@ GOOSE_IMPL bool TypeCheck::SameQueue(TypeExpr *a, TypeExpr *b) {
                    args(a->enu->args, b->enu->args);
         case TY_VARIANT:
             return a->var->variant == b->var->variant && SameQueue(a->var->adt, b->var->adt);
+        case TY_ARRAY: {
+            auto &x = *a->arr, &y = *b->arr;
+            if (x.akind != y.akind || !SameQueue(x.sub, y.sub)) return false;
+            switch (x.akind) {
+                case A_FIXED: return ArraySize(a->arr) == ArraySize(b->arr);
+                case A_LIMITED: {
+                    auto xs = x.sizeexpr ? ArraySize(a->arr) : -1;
+                    auto ys = y.sizeexpr ? ArraySize(b->arr) : -1;
+                    return xs == ys;
+                }
+                case A_VAR: {
+                    auto ls = [](int s) { return s < 0 ? IS_U32 : (IntStorage)s; };
+                    return ls(x.lenstorage) == ls(y.lenstorage);
+                }
+                default: return true;
+            }
+        }
         default: return TopConstEq(a, b);
     }
 }
@@ -1407,7 +1424,7 @@ GOOSE_IMPL bool TypeCheck::ShrinkMayMove(VarDef *root, TypeExpr *bound, TypeExpr
 GOOSE_IMPL void TypeCheck::CheckHeldShrinks(Node *at, const string &op, VarDef *root,
                                         const string &what, bool growonly, TypeExpr *bound) {
     HeldOperands([&](const Held &h) {
-        auto &[node, v, location, render, elems, loop, reread, inplace] = h;
+        auto &[node, v, location, render, elems, loop, reread, inplace, replaced] = h;
         // A variable of the loop's body is made after its sequence and gone
         // before it, so neither the sequence nor what it holds can lie in
         // or refer into that variable's storage (§9.2).
@@ -1475,7 +1492,8 @@ GOOSE_IMPL void TypeCheck::CheckHeldShrinks(Node *at, const string &op, VarDef *
         if (node->line.line != at->line.line || node->line.fileidx != at->line.fileidx)
             expr = cat(expr, " (at ", Where(node->line), ")");
         if (location)
-            Error(at, cat(shrink, expr, ", which the assignment writes after it, may be in ",
+            Error(at, cat(shrink, expr, replaced ? ", which replace writes after it, may be in "
+                                                 : ", which the assignment writes after it, may be in ",
                           what, sec));
         if (elems)
             Error(at, cat(shrink, "the elements of ", expr, ", which the statement reads after it, ",
@@ -1671,6 +1689,7 @@ GOOSE_IMPL void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *v
     }
     if (!frames.back().spec)
         Error(c, cat("cannot ", op, " ", what, " in a global initializer (§5.1)"));
+    if (deferbodies) NoteDeferShrink(vd, bound, true);
     if (vd->reusable)
         Error(c, cat("cannot ", op, " reusable pool ", what,
                      ": its slots stay live for the freelist (§5.4)"));
@@ -2796,6 +2815,9 @@ GOOSE_IMPL bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeE
         if (StoredLater(i)) continue;
         auto hit = false;
         if (e.src && e.src->isglobal) {
+            // A global's contents outlive it, so they cannot point into a
+            // concrete local array. A parameter class may still name a global.
+            if (arr->type && !WithinDepth(arr, e.src)) continue;
             // A global's stores may come from functions not checked yet, so
             // its type decides: any reference it can hold to something the
             // array can contain.
@@ -2803,6 +2825,7 @@ GOOSE_IMPL bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeE
             if (e.src->type) RefPointees(e.src->type, ps);
             for (auto pt : ps)
                 hit |= (IsU8(pt) && (!arrtype || Viewable(arrtype))) || contains(pt);
+            if (hit) *where = e.at;  // The copy's location, not a store in the global.
         } else if (e.src && !e.src->type && e.classread) {
             // Out of the storage of a parameter's class alone: what the
             // activation stored there, from its first event on, the stores
@@ -3136,6 +3159,7 @@ GOOSE_IMPL void TypeCheck::ShrinkGrowShrink(Node *at, const string &op, VarDef *
                                         const string &what, TypeExpr *bound,
                                         ShrinkBalance balance) {
     if (!root) return;
+    if (deferbodies) NoteDeferShrink(root, bound, false);
     CheckShrinkHolders(at, op, root, what, bound);
     NoteLiveViews(at, cat("cannot ", op), root, what, false, bound);
     NoteShrink(root, bound, balance);

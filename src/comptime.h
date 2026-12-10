@@ -345,14 +345,14 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
                           function<void(const string &)> on_pre_error = nullptr) {
     RunOptimizer(sub, 0);
     auto stackcfg = StackConfigOf({});
-    CodeGen cg(sub, RuntimeFileText("runtime_ext.h"), {}, false, false, false, stackcfg.maxstacks, false);
+    CodeGen cg(sub, RuntimeFileText("runtime_ext.h"), false, false, false, stackcfg.maxstacks, false);
     if (on_pre_error) {
         if (!NativePackagesUsed(sub, cg.usedexterns).empty())
             on_pre_error("a #run program cannot use a package with a native part yet");
         if (cg.usesthreads && !cg.fromids.empty())
             on_pre_error("a #run program cannot combine threads with long-distance `return ... from` on TinyCC");
     }
-    auto program = AssembleC(cg, vpath, {}, true, true);
+    auto program = AssembleC(cg, vpath, {}, {}, true, true);
     auto jit = CompileJit(program, JitLibPath(DirOf(exe)), {}, false);
 
     run.start = clock();

@@ -272,7 +272,7 @@ fn shuffle<T>(xs: T[:], r: rng&)         // Fisher-Yates
 ```
 
 ```goose
-var r = rng { os.random_seed() };   // or any fixed seed
+var r = rng { random_seed() };     // or any fixed seed
 let d = r.rand_range(6);            // 0 to 5
 let roll = r.rand_range(1, 6);      // a die: 1 to 6
 let height = 170.0 + 7.5 * r.rand_gaussian();
@@ -520,7 +520,8 @@ fn ascii::hex_value(c: u8) -> i64                          // 0-15 for 0-9, a-f,
 The builtins `format`/`str`/`print` do the plain rendering of scalars and
 strings; the functions here add control over the output, and parsing. In
 base 10, `format_int` and `format_uint` write the same text as `format`
-(after any padding) and run as fast. `format_int` and `format_uint` abort
+(after any padding) and run as fast. A nonpositive `width` adds no padding.
+`format_int` and `format_uint` abort
 when `base` is outside 2..36; `parse_int` and `parse_uint` return `false`
 for such a base. `parse_flt` gives the double nearest to the decimal, as C's
 `strtod` does, so a float's text from `print` or `format` reads back as the
@@ -1083,7 +1084,7 @@ metadata nodes. It retains initialized values, backing storage and existing
 views; the next allocation starts at index zero.
 
 `trim` returns the physical memory of a `u8` pool's free runs to the OS (and
-on Windows their commit charge), as `os::trim_memory` does above stack tops:
+on Windows their commit charge), as `trim_memory` does above stack tops:
 it discards the complete pages inside every free span, and they read back as
 zeros, the value `alloc_slice` gives them anyway. Free spans have merged with
 their neighbors, so only a page that also holds a live element is kept. Live

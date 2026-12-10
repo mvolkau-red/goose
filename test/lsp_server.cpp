@@ -7,6 +7,7 @@
 #include "../src/lsp_analysis.h"
 #include "../src/lsp_workspace.h"
 #include "../src/lsp_features.h"
+#include "../src/lsp_editing.h"
 #include "../src/lsp.h"
 #endif
 
