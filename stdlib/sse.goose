@@ -98,38 +98,50 @@ fn dmax_trigger(out: u8[>..]&, event_name: const u8[:], detail_json: const u8[:]
 }
 
 // ---- Multi-tab Pub/Sub Hub with Bounded Queue Backpressure & Slow-Client Eviction ----
+// Uses a flat 64-bit live bitmap (`live_bits` words) for O(N/64) lowest-slot reuse and
+// 64-slots/cycle `ctz` live-subscriber sweeps during broadcast.
 root struct Hub {
-    max_pending_bytes: i64       = 65536,
-    sub_id:            i64[>..]  = [],
-    sub_active:        bool[>..] = [],
-    sub_pending:       i64[>..]  = [],
-    active_count:      i64       = 0,
-    evicted:           i64       = 0,
-    published:         i64       = 0,
-    delivered:         i64       = 0,
+    max_pending_bytes: i64      = 65536,
+    sub_id:            i64[>..] = [],
+    sub_pending:       i64[>..] = [],
+    live_bits:         u64[>..] = [],
+    active_count:      i64      = 0,
+    evicted:           i64      = 0,
+    published:         i64      = 0,
+    delivered:         i64      = 0,
 }
 
 fn hub_subscribe(h: Hub&, client_id: i64) -> i64 {
-    for i in 0..h.sub_active.len {
-        if !h.sub_active[i] {
-            h.sub_id[i] = client_id;
-            h.sub_active[i] = true;
-            h.sub_pending[i] = 0;
-            h.active_count += 1;
-            return i;
+    for wi in 0..h.live_bits.len {
+        let free = ~h.live_bits[wi];
+        if free != 0 {
+            let bit = ctz(free);
+            let slot = wi * 64 + bit;
+            if slot < h.sub_id.len {
+                h.live_bits[wi] |= (1 as u64) << (bit as! u64);
+                h.sub_id[slot] = client_id;
+                h.sub_pending[slot] = 0;
+                h.active_count += 1;
+                return slot;
+            }
         }
     }
     let slot = h.sub_id.len;
+    let wi = slot >> 6;
+    if wi >= h.live_bits.len { h.live_bits.push(0); }
+    h.live_bits[wi] |= (1 as u64) << ((slot & 63) as! u64);
     h.sub_id.push(client_id);
-    h.sub_active.push(true);
     h.sub_pending.push(0);
     h.active_count += 1;
     return slot;
 }
 
 fn hub_unsubscribe(h: Hub&, slot: i64) {
-    if slot >= 0 && slot < h.sub_active.len && h.sub_active[slot] {
-        h.sub_active[slot] = false;
+    if slot < 0 || slot >= h.sub_id.len { return; }
+    let wi = slot >> 6;
+    let bit = (1 as u64) << ((slot & 63) as! u64);
+    if (h.live_bits[wi] & bit) != 0 {
+        h.live_bits[wi] &= ~bit;
         h.sub_pending[slot] = 0;
         h.active_count -= 1;
     }
@@ -142,24 +154,29 @@ fn hub_ack_flushed(h: Hub&, slot: i64, bytes: i64) {
     }
 }
 
-// Broadcasts an SSE payload of `payload_bytes` to all active subscribers.
-// Any subscriber whose pending queue would exceed `max_pending_bytes` is evicted
-// immediately (preventing unbounded RSS growth from stalled tabs).
+// Broadcasts an SSE payload of `payload_bytes` to all active subscribers (64-slots/cycle `ctz`).
+// Any subscriber whose pending queue would exceed `max_pending_bytes` is evicted immediately.
 fn hub_publish(h: Hub&, payload_bytes: i64) -> i64 {
     if payload_bytes < 0 { return 0; }
     h.published += 1;
     var ok_cnt: i64 = 0;
-    for i in 0..h.sub_active.len {
-        if !h.sub_active[i] { continue; }
-        if payload_bytes > h.max_pending_bytes - h.sub_pending[i] {
-            h.sub_active[i] = false;
-            h.sub_pending[i] = 0;
-            h.active_count -= 1;
-            h.evicted += 1;
-        } else {
-            h.sub_pending[i] += payload_bytes;
-            h.delivered += 1;
-            ok_cnt += 1;
+    for wi in 0..h.live_bits.len {
+        var m = h.live_bits[wi];
+        let base = wi * 64;
+        while m != 0 {
+            let bit = ctz(m);
+            let i = base + bit;
+            if payload_bytes > h.max_pending_bytes - h.sub_pending[i] {
+                h.live_bits[wi] &= ~((1 as u64) << (bit as! u64));
+                h.sub_pending[i] = 0;
+                h.active_count -= 1;
+                h.evicted += 1;
+            } else {
+                h.sub_pending[i] += payload_bytes;
+                h.delivered += 1;
+                ok_cnt += 1;
+            }
+            m &= m - 1;
         }
     }
     return ok_cnt;

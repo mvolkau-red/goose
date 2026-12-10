@@ -19,6 +19,7 @@
 namespace dust;
 
 import std;
+import swar;
 import json;
 import derive;
 
@@ -48,9 +49,24 @@ pure fn has_newline(text: u8[:], from: i64, to: i64) -> bool {
     return find_byte(text[from..to], '\n') >= 0;
 }
 
-// The end of the bare word that starts at pos.
+// 8-byte SWAR mask of bare-word delimiter lanes (<= ' ', '{', '}', '[', ']', '"').
+pure fn delim_mask8(w: u64) -> u64 {
+    return swar::lt8(w, swar::broadcast8(33))
+         | swar::eq8(w, swar::broadcast8('{'))
+         | swar::eq8(w, swar::broadcast8('}'))
+         | swar::eq8(w, swar::broadcast8('['))
+         | swar::eq8(w, swar::broadcast8(']'))
+         | swar::eq8(w, swar::broadcast8('"'));
+}
+
+// The end of the bare word that starts at pos (8-byte SWAR scan).
 fn word_end(text: u8[:], at: i64) -> i64 {
     var pos = at;
+    while pos + 8 <= text.len {
+        let m = delim_mask8(load_le64(text, pos));
+        if m != 0 { return pos + swar::first_lane8(m); }
+        pos += 8;
+    }
     while pos < text.len && !delimiter(text[pos]) { pos++; }
     return pos;
 }
@@ -60,9 +76,16 @@ enum Kind { Text, Null, Bool, Number }
 // What the bare word text[at..end] is: a number when JSON reads all of it as one.
 fn kind_of(text: u8[:], at: i64, end: i64) -> Kind {
     let w = text[at..end];
-    if w == "null" { return Kind.Null; }
-    if w == "true" || w == "false" { return Kind.Bool; }
-    if json::scan_number(text, at).end == end { return Kind.Number; }
+    if w.len == 4 {
+        if w == "null" { return Kind.Null; }
+        if w == "true" { return Kind.Bool; }
+    } else if w.len == 5 && w == "false" {
+        return Kind.Bool;
+    }
+    if at < end {
+        let c = text[at];
+        if (c == '-' || ascii::is_digit(c)) && json::scan_number(text, at).end == end { return Kind.Number; }
+    }
     return Kind.Text;
 }
 
@@ -73,9 +96,17 @@ fn bare_text(s: u8[:]) -> bool {
     return kind_of(s, 0, s.len) == Kind.Text;
 }
 
-// Whether s has nothing in it that ends a bare word.
+// Whether s has nothing in it that ends a bare word (8-byte SWAR).
 fn bare_word(s: u8[:]) -> bool {
-    for c in s { if delimiter(c) { return false; } }
+    var i: i64 = 0;
+    while i + 8 <= s.len {
+        if delim_mask8(load_le64(s, i)) != 0 { return false; }
+        i += 8;
+    }
+    while i < s.len {
+        if delimiter(s[i]) { return false; }
+        i += 1;
+    }
     return true;
 }
 
@@ -181,14 +212,23 @@ fn parse(text: u8[:], doc: json::Node[>..]&, decoded: u8[>..]&) -> json::Node?, 
         else {
             let end = word_end(text, pos);
             guard end > pos else { return parse_error("expected a value", pos); }
-            let k = kind_of(text, pos, end);
-            if k == Kind.Null { val = json::Value.Null; }
-            else if k == Kind.Bool { val = json::Value.Bool { v: text[pos] == 't' }; }
-            else if k == Kind.Number {
+            let w = text[pos..end];
+            if w.len == 4 && w == "null" {
+                val = json::Value.Null;
+            } else if w.len == 4 && w == "true" {
+                val = json::Value.Bool { v: true };
+            } else if w.len == 5 && w == "false" {
+                val = json::Value.Bool { v: false };
+            } else if c == '-' || ascii::is_digit(c) {
                 let n = json::scan_number(text, pos);
-                val = if n.is_int { json::Value.Int { v: n.int } } else { json::Value.Num { v: n.value } };
+                if n.end == end {
+                    val = if n.is_int { json::Value.Int { v: n.int } } else { json::Value.Num { v: n.value } };
+                } else {
+                    val = json::Value.Str { s: w };
+                }
+            } else {
+                val = json::Value.Str { s: w };
             }
-            else { val = json::Value.Str { s: text[pos..end] }; }
             pos = end;
         }
         let node .= doc.push(json::Node { next: null, first: null, key: key, val: val });

@@ -135,19 +135,9 @@ pure fn ascii_lower8(w: u64) -> u64 {
     return w | (is_upper >> 2);
 }
 
-// Eisel-Lemire SWAR 8-digit ASCII decimal validator & parser (0 branches).
-pure fn is_eight_digits(w: u64) -> bool {
-    return ((w & 0xF0F0F0F0F0F0F0F0)
-            | (((w + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4))
-           == 0x3333333333333333;
-}
-
-pure fn parse_eight_digits(w: u64) -> u64 {
-    var v = w - 0x3030303030303030;
-    v = (v * 10 + (v >> 8)) & 0x00FF00FF00FF00FF;
-    v = (v * 100 + (v >> 16)) & 0x0000FFFF0000FFFF;
-    return (v * 10000 + (v >> 32)) & 0x00000000FFFFFFFF;
-}
+// Eisel-Lemire SWAR 8-digit ASCII decimal validator & parser (0 branches; single source in `std`).
+pure fn is_eight_digits(w: u64) -> bool { std_is_eight_digits(w) }
+pure fn parse_eight_digits(w: u64) -> u64 { std_parse_eight_digits(w) }
 
 // Inclusive prefix-XOR across 64 bits (6 shifts + 6 XORs, 0 branches).
 // Bit i of result is XOR of bits 0..=i of w (quote-region mask for CSV/JSON).
@@ -200,6 +190,14 @@ pure fn select64(w: u64, k: u64) -> u64 {
     let lo1 = b & 1;
     if rem >= lo1 { bit += 1; }
     return (byte_idx as! u64) * 8 + bit;
+}
+
+// 64-byte single-byte equality bitmask via 4x inlined `match_byte16` (SSE2/NEON).
+inline fn mask64_byte(text: const u8[:], off: i64, ch: u8) -> u64 {
+    return match_byte16(text, off, ch)
+         | ((match_byte16(text, off + 16, ch) as u64) << 16)
+         | ((match_byte16(text, off + 32, ch) as u64) << 32)
+         | ((match_byte16(text, off + 48, ch) as u64) << 48);
 }
 
 // Universal 16-byte SIMD LUT shuffle (SSSE3 pshufb / NEON vqtbl1q / portable fallback).

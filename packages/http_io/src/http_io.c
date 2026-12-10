@@ -403,7 +403,7 @@ int64_t goose_hio_poll(int64_t h, gs_rref out_fds, gs_rref out_kinds, int64_t ti
 /* Enables Linux kernel TLS 1.3 AES-128-GCM TX/RX offload (`SOL_TLS`) after a TLS handshake.
    Returns 1 on success, 0 if unsupported on this OS/kernel. */
 uint8_t goose_hio_enable_ktls(int64_t fd, uint8_t is_tx, hio_bytes key, hio_bytes iv, hio_bytes salt, hio_bytes rec_seq) {
-#if defined(__linux__) && defined(HIO_HAS_KTLS) && defined(TLS_CIPHER_AES_GCM_128)
+#if defined(__linux__) && defined(HIO_HAS_KTLS) && defined(TLS_CIPHER_AES_GCM_128) && defined(SOL_TLS) && defined(TCP_ULP) && defined(TLS_1_3_VERSION)
     if (key.len != 16 || iv.len != 8 || salt.len != 4 || rec_seq.len != 8) return 0;
     if (setsockopt((int)fd, SOL_TCP, TCP_ULP, "tls", sizeof("tls")) != 0 && errno != EEXIST) return 0;
     struct tls12_crypto_info_aes_gcm_128 ci;

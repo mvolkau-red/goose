@@ -5529,6 +5529,7 @@ GS_API uint32_t gs_jit_match_high_bit16(sl_u8 s, int64_t i);
 GS_API int64_t gs_html_escape_scan(sl_u8 s);
 GS_API int64_t gs_http_find_crlf(sl_u8 s);
 GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out);
+GS_API uint8_t gs_valid_utf8(sl_u8 s);
 
 )GSRT"
 R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
@@ -6981,6 +6982,135 @@ GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out) {
         uint8_t b = idx.data[i];
         out.data[i] = (b & 0x80u) ? 0u : lut.data[b & 15u];
     }
+}
+
+)GSRT"
+R"GSRT(/* Keiser-Lemire 3-table SIMD UTF-8 validator (Unicode Table 3-7, `simdutf`):
+   16-byte ASCII fast path + SSSE3 `pshufb` / NEON `vqtbl1q_u8` + scalar fallback (<16B / non-SIMD). */
+#ifdef GS_SCAN_SSE2
+static GS_SSSE3 uint8_t gs_valid_utf8_ssse3(const uint8_t *p, int64_t n) {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i b1h = _mm_setr_epi8(
+        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+        (char)0x80, (char)0x80, (char)0x80, (char)0x80,
+        0x21, 0x01, 0x15, 0x49);
+    const __m128i b1l = _mm_setr_epi8(
+        (char)0xE7, (char)0xA3, (char)0x83, (char)0x83,
+        (char)0x8B, (char)0xCB, (char)0xCB, (char)0xCB,
+        (char)0xCB, (char)0xCB, (char)0xCB, (char)0xCB,
+        (char)0xCB, (char)0xDB, (char)0xCB, (char)0xCB);
+    const __m128i b2h = _mm_setr_epi8(
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        (char)0xE6, (char)0xAE, (char)0xBA, (char)0xBA,
+        0x01, 0x01, 0x01, 0x01);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i mask80 = _mm_set1_epi8((char)0x80);
+    const __m128i th_e0 = _mm_set1_epi8((char)0xDF);
+    const __m128i th_f0 = _mm_set1_epi8((char)0xEF);
+    const __m128i max_end = _mm_setr_epi8(
+        (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF,
+        (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF,
+        (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF,
+        (char)0xFF, (char)0xEF, (char)0xDF, (char)0xBF);
+    __m128i prev = zero, err = zero, prev_inc = zero;
+    for (int64_t i = 0; i < n; i += 16) {
+        __m128i cur;
+        if (GS_LIKELY(i + 16 <= n)) {
+            cur = _mm_loadu_si128((const __m128i *)(p + i));
+        } else {
+            uint8_t tail[16];
+            memset(tail, 0, 16);
+            memcpy(tail, p + i, (size_t)(n - i));
+            cur = _mm_loadu_si128((const __m128i *)tail);
+        }
+        if (_mm_movemask_epi8(cur) == 0) {
+            err = _mm_or_si128(err, prev_inc);
+        } else {
+            __m128i prev1 = _mm_alignr_epi8(cur, prev, 15);
+            __m128i prev2 = _mm_alignr_epi8(cur, prev, 14);
+            __m128i prev3 = _mm_alignr_epi8(cur, prev, 13);
+            __m128i sc = _mm_and_si128(
+                _mm_and_si128(
+                    _mm_shuffle_epi8(b1h, _mm_and_si128(_mm_srli_epi16(prev1, 4), mask0f)),
+                    _mm_shuffle_epi8(b1l, _mm_and_si128(prev1, mask0f))),
+                _mm_shuffle_epi8(b2h, _mm_and_si128(_mm_srli_epi16(cur, 4), mask0f)));
+            __m128i is_23 = _mm_or_si128(_mm_subs_epu8(prev2, th_e0), _mm_subs_epu8(prev3, th_f0));
+            __m128i must23 = _mm_and_si128(_mm_cmpgt_epi8(is_23, zero), mask80);
+            err = _mm_or_si128(err, _mm_xor_si128(sc, must23));
+            prev_inc = _mm_subs_epu8(cur, max_end);
+        }
+        prev = cur;
+    }
+    err = _mm_or_si128(err, prev_inc);
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(err, zero)) == 0xFFFF ? 1 : 0;
+}
+#endif
+GS_API uint8_t gs_valid_utf8(sl_u8 s) {
+    const uint8_t *p = s.data;
+    int64_t n = s.len;
+#ifdef GS_SCAN_SSE2
+    if (n >= 16 && gs_cpu_ssse3) return gs_valid_utf8_ssse3(p, n);
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+    if (n >= 16) {
+        static const uint8_t t1h[16] = { 0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x80,0x80,0x80,0x80,0x21,0x01,0x15,0x49 };
+        static const uint8_t t1l[16] = { 0xE7,0xA3,0x83,0x83,0x8B,0xCB,0xCB,0xCB,0xCB,0xCB,0xCB,0xCB,0xCB,0xDB,0xCB,0xCB };
+        static const uint8_t t2h[16] = { 0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0xE6,0xAE,0xBA,0xBA,0x01,0x01,0x01,0x01 };
+        static const uint8_t tend[16] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xEF,0xDF,0xBF };
+        const uint8x16_t b1h = vld1q_u8(t1h), b1l = vld1q_u8(t1l), b2h = vld1q_u8(t2h), max_end = vld1q_u8(tend);
+        const uint8x16_t m0f = vdupq_n_u8(0x0F), m80 = vdupq_n_u8(0x80), th_e0 = vdupq_n_u8(0xDF), th_f0 = vdupq_n_u8(0xEF);
+        uint8x16_t prev = vdupq_n_u8(0), err = vdupq_n_u8(0), prev_inc = vdupq_n_u8(0);
+        for (int64_t i = 0; i < n; i += 16) {
+            uint8x16_t cur;
+            if (GS_LIKELY(i + 16 <= n)) {
+                cur = vld1q_u8(p + i);
+            } else {
+                uint8_t tail[16];
+                memset(tail, 0, 16);
+                memcpy(tail, p + i, (size_t)(n - i));
+                cur = vld1q_u8(tail);
+            }
+            if (vmaxvq_u8(cur) < 0x80) {
+                err = vorrq_u8(err, prev_inc);
+            } else {
+                uint8x16_t prev1 = vextq_u8(prev, cur, 15), prev2 = vextq_u8(prev, cur, 14), prev3 = vextq_u8(prev, cur, 13);
+                uint8x16_t sc = vandq_u8(vandq_u8(vqtbl1q_u8(b1h, vshrq_n_u8(prev1, 4)),
+                                                  vqtbl1q_u8(b1l, vandq_u8(prev1, m0f))),
+                                         vqtbl1q_u8(b2h, vshrq_n_u8(cur, 4)));
+                uint8x16_t is_23 = vorrq_u8(vqsubq_u8(prev2, th_e0), vqsubq_u8(prev3, th_f0));
+                uint8x16_t must23 = vandq_u8(vtstq_u8(is_23, is_23), m80);
+                err = vorrq_u8(err, veorq_u8(sc, must23));
+                prev_inc = vqsubq_u8(cur, max_end);
+            }
+            prev = cur;
+        }
+        err = vorrq_u8(err, prev_inc);
+        return vmaxvq_u8(err) == 0 ? 1 : 0;
+    }
+#endif
+    int64_t i = 0;
+    while (i < n) {
+        while (i + 16 <= n) {
+            uint64_t a, b;
+            memcpy(&a, p + i, 8);
+            memcpy(&b, p + i + 8, 8);
+            if (((a | b) & 0x8080808080808080ULL) != 0) break;
+            i += 16;
+        }
+        if (i >= n) return 1;
+        uint8_t c = p[i];
+        if (c < 0x80) { i++; continue; }
+        int64_t k = 0;
+        uint8_t lo = 0x80, hi = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) k = 2;
+        else if (c >= 0xE0 && c <= 0xEF) { k = 3; if (c == 0xE0) lo = 0xA0; else if (c == 0xED) hi = 0x9F; }
+        else if (c >= 0xF0 && c <= 0xF4) { k = 4; if (c == 0xF0) lo = 0x90; else if (c == 0xF4) hi = 0x8F; }
+        else return 0;
+        if (i + k > n) return 0;
+        if (p[i + 1] < lo || p[i + 1] > hi) return 0;
+        for (int64_t j = 2; j < k; j++) if (p[i + j] < 0x80 || p[i + j] > 0xBF) return 0;
+        i += k;
+    }
+    return 1;
 }
 
 )GSRT"

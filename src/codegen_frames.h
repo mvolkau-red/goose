@@ -1276,6 +1276,7 @@ GOOSE_IMPL string CodeGen::Unique2(const string &base) {
         while (fnused.count(name) || used.count(name));
     }
     fnused.insert(name);
+    allfnused.insert(name);
     return name;
 }
 

@@ -521,6 +521,10 @@ struct CodeGen {
     string ColsWatermark(TypeExpr *t, const string &base, const string &stk);
     void EmitColsCopy(TypeExpr *arr, const string &hdr, const string &stk, const string &srcbase,
                       const string &srclen);
+    void EmitColsPack(TypeExpr *arr, const string &srcbase, const string &srclen, const string &stk);
+    void EmitColsUnpack(string &out, const string &pad, TypeExpr *arr, const string &hdr,
+                        const string &cnt, const string &at, const string &srcptr,
+                        const string &cntexpr);
     vector<string> EmitColsOp(Call *c, vector<Node *> &an, Line ln);
     bool GenColsConstruct(Node *n, const string &stk, TypeExpr *t, const string &lenlv);
     // A struct with no bytes of its own (spec §3.4): C gives the value one
@@ -755,7 +759,8 @@ struct CodeGen {
     int tmpn = 0;
     int stknext = 0, stkmax = 0;
     string spexpr;                       // "gs_sp" inside functions, "0" at global init.
-    set<string> fnused;                  // Local C identifiers.
+    set<string> fnused;                  // Local C identifiers in current function.
+    set<string> allfnused;               // All local C identifiers ever bound (guards lazy typedefs).
     unordered_map<string, int> fnnextsuffix;
     unordered_map<const VarDef *, string> vnames;
     unordered_map<const VarDef *, string> vstk;    // Stack expr per nonfixed local.
@@ -2006,6 +2011,18 @@ struct CodeGen {
         // state every propagating function's ordinary exit leaves behind.
         if (!fromids.empty()) data += "#ifndef gs_rf\nstatic GS_TLS int32_t gs_rf;\n#endif\n";
         EmitGlobalDecls();
+        // Reserve C-ABI struct/enum names of declared extern fns before any
+        // function body binds locals, so a local never bumps an extern typedef.
+        for (auto sp : ast.fnspecs) {
+            if (!sp->sf->isextern) continue;
+            for (auto t : sp->argtypes) {
+                CT(t);
+                // CT only forward-declares a struct behind a pointer; an
+                // adapter needs its fields too. Builders use gs_rref instead.
+                if (t->kind == TY_REF && !IsResz(t->ref->sub)) CT(t->ref->sub);
+            }
+            for (auto t : sp->rets) CT(t);
+        }
         // Prototypes for every live specialization, then their bodies.
         for (auto sp : livespecs) {
             auto ret = SigRet(sp), params = SigParams(sp, false);
@@ -2032,18 +2049,6 @@ struct CodeGen {
         // Extern fns: the runtime's own C follows the types it is written
         // against, then user headers, then prototypes for whatever neither
         // declares.
-        // A header can implement any declared extern, even one no call
-        // reaches. Emit their types without making the functions live.
-        for (auto sp : ast.fnspecs) {
-            if (!sp->sf->isextern) continue;
-            for (auto t : sp->argtypes) {
-                CT(t);
-                // CT only forward-declares a struct behind a pointer; an
-                // adapter needs its fields too. Builders use gs_rref instead.
-                if (t->kind == TY_REF && !IsResz(t->ref->sub)) CT(t->ref->sub);
-            }
-            for (auto t : sp->rets) CT(t);
-        }
         string externs, dltables;
         if (!usedexterns.empty() || !runtime_ext_text.empty()) {
             EmitCoreTypes();

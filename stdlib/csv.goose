@@ -25,7 +25,9 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
     // Build ByteSet once for {sep, '\n', '"'}: 64 bytes/call via SSSE3 pshufb.
     var special_chars: u8[3] = [sep, '\n', '"'];
     let special_set = byte_set(special_chars[..]);
-    var pos: i64 = 0;
+    var pos:      i64 = 0;
+    var blk_off:  i64 = -64;
+    var blk_mask: u64 = 0;
     while pos < text.len {
         fields.clear();
         loop {
@@ -43,13 +45,24 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
                 pos++;
                 if pos + 1 < text.len && text[pos] == '\r' && text[pos + 1] == '\n' { pos++; }
                 guard pos >= text.len || text[pos] == sep || text[pos] == '\n' else { return false; }
+                blk_off = -64;
             } else {
                 let start = pos;
-                // 64-byte SIMD unquoted field scan via `byte_mask64` (nietras/Sep fast path).
-                while pos < text.len {
-                    let m = byte_mask64(text[pos..], special_set);
-                    if m != 0 { pos += ctz(m); break; }
-                    pos = min(pos + 64, text.len);
+                // Persistent 64-byte SIMD block mask across unquoted fields (1 `byte_mask64` per 64B).
+                loop {
+                    let rel = pos - blk_off;
+                    if rel < 0 || rel >= 64 {
+                        if pos >= text.len { break; }
+                        blk_off = pos;
+                        blk_mask = byte_mask64(text[pos..], special_set);
+                    }
+                    let shifted = blk_mask >> ((pos - blk_off) as! u64);
+                    if shifted != 0 {
+                        pos += ctz(shifted);
+                        break;
+                    }
+                    pos = min(blk_off + 64, text.len);
+                    blk_off = -64;
                 }
                 guard pos >= text.len || text[pos] != '"' else { return false; }
                 let crlf = pos > start && pos < text.len && text[pos] == '\n' && text[pos - 1] == '\r';
@@ -66,26 +79,20 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
 }
 
 // High-throughput flat-tape CSV scanner (`nietras/Sep` architecture):
-// Scans 64 bytes per `byte_mask64` call and emits flat `u32` field end offsets
-// (with bit 31 set for row-ending fields) without per-field slice allocations.
-// Uses branchless `swar::prefix_xor64` quote masks on blocks containing quotes.
+// Scans 64 bytes/iter with inlined 4x `match_byte16`, pre-reserves `popcount(d)`
+// slots per block for direct writes, and uses branchless `swar::prefix_xor64` on quoted blocks.
 fn scan_tape(text: const u8[:], sep: u8, col_ends: u32[>..]&) {
     assert(sep != '"' && sep != '\n' && sep != '\r');
     assert(text.len < 2147483648);
-    var sep_ch: u8[1] = [sep];
-    let sep_set = byte_set(sep_ch[..]);
-    let nl_set = byte_set("\n");
-    let qt_set = byte_set("\"");
     var in_quote_carry: u64 = 0;
     var off:            i64 = 0;
-    while off < text.len {
-        let qm = byte_mask64(text[off..], qt_set);
-        let sm = byte_mask64(text[off..], sep_set);
-        let nm = byte_mask64(text[off..], nl_set);
+    while off + 64 <= text.len {
+        let qm = swar::mask64_byte(text, off, '"');
+        let sm = swar::mask64_byte(text, off, sep);
+        let nm = swar::mask64_byte(text, off, '\n');
         var real_sep: u64 = 0;
         var real_nl:  u64 = 0;
         if (qm | in_quote_carry) == 0 {
-            // Unquoted fast path (95%+ of real CSVs): zero quote state machine!
             real_sep = sm;
             real_nl = nm;
         } else {
@@ -95,15 +102,32 @@ fn scan_tape(text: const u8[:], sep: u8, col_ends: u32[>..]&) {
             real_nl = nm & ~in_q;
         }
         var d = real_sep | real_nl;
-        let base = off as! u32;
-        while d != 0 {
-            let bit = ctz(d);
-            let is_nl = ((real_nl >> (bit as! u64)) & 1) != 0;
-            let end_pos = base + (bit as! u32);
-            col_ends.push(if is_nl { end_pos | 0x80000000 } else { end_pos });
-            d &= d - 1;
+        if d != 0 {
+            let cnt = popcount(d);
+            var w = col_ends.len;
+            col_ends.resize(w + cnt, 0);
+            let base = off as! u32;
+            while d != 0 {
+                let bit = ctz(d);
+                let is_nl = ((real_nl >> (bit as! u64)) & 1) != 0;
+                let end_pos = base + (bit as! u32);
+                col_ends[w] = if is_nl { end_pos | 0x80000000 } else { end_pos };
+                w += 1;
+                d &= d - 1;
+            }
         }
         off += 64;
+    }
+    var in_q_b = in_quote_carry != 0;
+    while off < text.len {
+        let c = text[off];
+        if c == '"' {
+            in_q_b = !in_q_b;
+        } else if !in_q_b {
+            if c == sep { col_ends.push(off as! u32); }
+            else if c == '\n' { col_ends.push((off as! u32) | 0x80000000); }
+        }
+        off += 1;
     }
     if text.len > 0 && text[text.len - 1] != '\n' {
         col_ends.push((text.len as! u32) | 0x80000000);
@@ -136,6 +160,14 @@ fn format_field(out: u8[>..]&, s: u8[:], sep: u8 = ',') {
     }
     if plain { out.append(s); return; }
     out.push('"');
-    format_replaced(out, s, "\"", "\"\"");
+    var start: i64 = 0;
+    loop {
+        let hit = find_byte(s[start..], '"');
+        if hit < 0 { break; }
+        out.append(s[start..start + hit]);
+        out.append("\"\"");
+        start += hit + 1;
+    }
+    out.append(s[start..]);
     out.push('"');
 }

@@ -3,6 +3,7 @@
 // interpolated values are HTML-escaped unless already wrapped in `html::Html`.
 namespace html;
 import std;
+import swar;
 import comptime;
 
 // Host SSE2/NEON scanner returning the clean prefix length before `& < > " '`.
@@ -37,7 +38,8 @@ pure fn check_segments(parts: (const u8[:])[:]) -> const u8[:] {
 
 // Hybrid SIMD/SWAR HTML escaping:
 //   - Spans >= 16 bytes use SSE2/NEON `escape_scan` (800+ MB/s on long clean runs)
-//   - Short spans (< 16 bytes) scan inline in pure Goose (0 FFI call overhead!)
+//   - Spans 8..15 bytes use inline 8-byte SWAR (0 FFI overhead)
+//   - Tail < 8 bytes scans inline
 fn escape(out: u8[>..]&, s: const u8[:]) {
     var pos: i64 = 0;
     let n = s.len;
@@ -47,6 +49,15 @@ fn escape(out: u8[>..]&, s: const u8[:]) {
             clean = escape_scan(s[pos..]);
         } else {
             var p = pos;
+            if p + 8 <= n {
+                let w = load_le64(s, p);
+                let bad = swar::eq8(w, swar::broadcast8(38))
+                        | swar::eq8(w, swar::broadcast8(60))
+                        | swar::eq8(w, swar::broadcast8(62))
+                        | swar::eq8(w, swar::broadcast8(34))
+                        | swar::eq8(w, swar::broadcast8(39));
+                p += if bad != 0 { swar::first_lane8(bad) } else { 8 };
+            }
             while p < n {
                 let c = s[p];
                 if c == 38 || c == 60 || c == 62 || c == 34 || c == 39 { break; }

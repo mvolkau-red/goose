@@ -18,16 +18,11 @@ import comptime;
 namespace sql;
 
 pure fn has_semicolon_injection(s: const u8[:]) -> bool {
-    var i: i64 = 0;
-    while i < s.len {
-        if s[i] == ';' {
-            var j = i + 1;
-            while j < s.len && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') { j += 1; }
-            if j < s.len { return true; }
-        }
-        i += 1;
-    }
-    return false;
+    let hit = find_byte(s, ';');
+    if hit < 0 { return false; }
+    var j = hit + 1;
+    while j < s.len && is_space(s[j]) { j += 1; }
+    return j < s.len;
 }
 
 @const_check
@@ -95,12 +90,11 @@ fn next_tok(s: const u8[:], p: i64&) -> i64, i64 {
     if s[p] == '\'' {
         p += 1;
         while p < s.len {
-            if s[p] == '\'' {
-                p += 1;
-                if p < s.len && s[p] == '\'' { p += 1; continue; }
-                break;
-            }
-            p += 1;
+            let hit = find_byte(s[p..], '\'');
+            if hit < 0 { p = s.len; break; }
+            p += hit + 1;
+            if p < s.len && s[p] == '\'' { p += 1; continue; }
+            break;
         }
         return a, p;
     }

@@ -286,11 +286,77 @@ fn put8(out: u8[:], at: i64, v: u64) {
 // settles nearly every byte.
 fn is_space(c: u8) -> bool { c <= ' ' && (c == ' ' || c == '\n' || c == '\r' || c == '\t') }
 
-// The first position at or after pos that is not white space.
+// The first position at or after pos that is not white space (fast path + 8-byte SWAR).
 fn skip_space(text: u8[:], pos: i64) -> i64 {
     var p = pos;
+    if p < text.len && text[p] > ' ' { return p; }
+    let sp = swar::broadcast8(' ');
+    let lf = swar::broadcast8('\n');
+    let cr = swar::broadcast8('\r');
+    let tb = swar::broadcast8('\t');
+    while p + 8 <= text.len {
+        let w = load_le64(text, p);
+        let ws = swar::eq8(w, sp) | swar::eq8(w, lf) | swar::eq8(w, cr) | swar::eq8(w, tb);
+        let non_ws = ~ws & swar::H8;
+        if non_ws != 0 { return p + swar::first_lane8(non_ws); }
+        p += 8;
+    }
     while p < text.len && is_space(text[p]) { p++; }
     return p;
+}
+
+// Stage-1 simdjson-style 64-byte structural scanner: emits byte offsets of unquoted
+// JSON structural characters (`{ } [ ] : ,`) using `swar::odd_backslash_mask` and
+// `swar::prefix_xor64`.
+fn scan_structural(text: const u8[:], out: u32[>..]&) {
+    assert(text.len < 2147483648);
+    let struct_set = byte_set("{}[]:,");
+    var prev_escaped: u64 = 0;
+    var prev_in_str:  u64 = 0;
+    var off:          i64 = 0;
+    while off + 64 <= text.len {
+        let bs = swar::mask64_byte(text, off, '\\');
+        let qt = swar::mask64_byte(text, off, '"');
+        var escaped: u64 = prev_escaped;
+        if bs != 0 {
+            let em, next_e = swar::odd_backslash_mask(bs, prev_escaped);
+            escaped = em;
+            prev_escaped = next_e;
+        } else {
+            prev_escaped = 0;
+        }
+        let unescaped_qt = qt & ~escaped;
+        let in_str = swar::prefix_xor64(unescaped_qt) ^ prev_in_str;
+        prev_in_str = ((in_str as! i64) >> 63) as! u64;
+        var st = byte_mask64(text[off..off + 64], struct_set) & ~in_str;
+        if st != 0 {
+            let cnt = popcount(st);
+            var w = out.len;
+            out.resize(w + cnt, 0);
+            let base = off as! u32;
+            while st != 0 {
+                out[w] = base + (ctz(st) as! u32);
+                w += 1;
+                st &= st - 1;
+            }
+        }
+        off += 64;
+    }
+    var in_s = prev_in_str != 0;
+    var esc = prev_escaped != 0 && in_s;
+    while off < text.len {
+        let c = text[off];
+        if esc {
+            esc = false;
+        } else if c == '\\' && in_s {
+            esc = true;
+        } else if c == '"' {
+            in_s = !in_s;
+        } else if !in_s && (c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',') {
+            out.push(off as! u32);
+        }
+        off += 1;
+    }
 }
 
 // The string whose opening quote is at text[at - 1], from its first byte:
@@ -429,10 +495,17 @@ fn scan_number(text: u8[:], at: i64) -> Number {
     }
     let int_end = pos;
     let whole = mant;
+    let int_digits = int_end - int_start;
     var frac_digits = 0;
     if pos < text.len && text[pos] == '.' {
         pos++;
         let frac_start = pos;
+        while pos + 8 <= text.len && int_digits + (pos - frac_start) <= 11 {
+            let w = load_le64(text, pos);
+            if !swar::is_eight_digits(w) { break; }
+            mant = mant * 100000000 + swar::parse_eight_digits(w);
+            pos += 8;
+        }
         while pos < text.len && ascii::is_digit(text[pos]) {
             mant = mant * 10 + (text[pos] - '0');
             pos++;
@@ -440,7 +513,6 @@ fn scan_number(text: u8[:], at: i64) -> Number {
         frac_digits = pos - frac_start;
         guard frac_digits > 0 else { return scan_number_general(text, at); }
     }
-    let int_digits = int_end - int_start;
     guard int_digits > 0 && (int_digits == 1 || text[int_start] != '0')
           && int_digits + frac_digits <= 19 else {
         return scan_number_general(text, at);
@@ -589,20 +661,27 @@ fn parse(text: u8[:], doc: Node[>..]&, decoded: u8[>..]&) -> Node?, u8[>..] {
         return k;
     }
 
-    fn word(w: u8[:]) {
-        guard pos + w.len <= text.len && text[pos..pos + w.len] == w else { return parse_error("expected a value", pos) from parse; }
-        pos += w.len;
-    }
-
     // The value at pos, c its first byte; a container's count is filled in
     // when it closes.
     fn value(c: u8) -> Value {
         if c == '{' { return Value.Obj { count: 0 }; }
         if c == '[' { return Value.Arr { count: 0 }; }
         if c == '"' { return Value.Str { s: string() }; }
-        if c == 't' { word("true"); return Value.Bool { v: true }; }
-        if c == 'f' { word("false"); return Value.Bool { v: false }; }
-        if c == 'n' { word("null"); return Value.Null; }
+        if c == 't' {
+            guard pos + 4 <= text.len && load_le32(text, pos) == 0x65757274 else { return parse_error("expected a value", pos) from parse; }
+            pos += 4;
+            return Value.Bool { v: true };
+        }
+        if c == 'f' {
+            guard pos + 5 <= text.len && load_le32(text, pos + 1) == 0x65736C61 else { return parse_error("expected a value", pos) from parse; }
+            pos += 5;
+            return Value.Bool { v: false };
+        }
+        if c == 'n' {
+            guard pos + 4 <= text.len && load_le32(text, pos) == 0x6C6C756E else { return parse_error("expected a value", pos) from parse; }
+            pos += 4;
+            return Value.Null;
+        }
         let n = scan_number(text, pos);
         guard n.end > pos else {
             let what = if c == '-' || ascii::is_digit(c) { "bad number" } else { "expected a value" };
@@ -890,11 +969,14 @@ fn skip_value(r: Reader&) {
             if end < 0 || (escaped && !valid_escapes(r.text, r.pos + 1, end)) { fail(r, "bad string"); return; }
             r.pos = end + 1;
         } else if c == 't' {
-            word(r, "true");
+            if r.pos + 4 <= r.text.len && load_le32(r.text, r.pos) == 0x65757274 { r.pos += 4; }
+            else { fail(r, "expected a value"); }
         } else if c == 'f' {
-            word(r, "false");
+            if r.pos + 5 <= r.text.len && load_le32(r.text, r.pos + 1) == 0x65736C61 { r.pos += 5; }
+            else { fail(r, "expected a value"); }
         } else if c == 'n' {
-            word(r, "null");
+            if r.pos + 4 <= r.text.len && load_le32(r.text, r.pos) == 0x6C6C756E { r.pos += 4; }
+            else { fail(r, "expected a value"); }
         } else if c == '-' || ascii::is_digit(c) {
             read_number(r);
         } else {

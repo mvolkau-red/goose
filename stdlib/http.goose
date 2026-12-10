@@ -296,9 +296,11 @@ fn match_route(pattern: const u8[:], path: const u8[:], param_out: u8[>..]&) -> 
             if si == cap_start { return false; }
             param_out.append(path[cap_start..si]);
         } else {
-            if pattern[pi] != path[si] { return false; }
-            pi += 1;
-            si += 1;
+            let brace = find_byte(pattern[pi..], '{');
+            let seg_len = if brace < 0 { pattern.len - pi } else { brace };
+            if si + seg_len > path.len || pattern[pi..pi + seg_len] != path[si..si + seg_len] { return false; }
+            pi += seg_len;
+            si += seg_len;
         }
     }
     return pi == pattern.len && si == path.len;
@@ -335,19 +337,17 @@ struct H2FrameHeader {
     flags:     u8  = 0,
 }
 
-// Parses one HTTP/2 frame header at `buf[off..]`.
+// Parses one HTTP/2 frame header at `buf[off..]` using 2x `load_le32` + `byte_swap`.
 // Returns total frame bytes (9 + length) if complete, 0 if incomplete, -1 if invalid.
 fn h2_read_frame(buf: const u8[:], off: i64, hdr: H2FrameHeader&) -> i64 {
     if off < 0 || off + 9 > buf.len { return 0; }
-    let len: i64 = ((buf[off] as i64) << 16) | ((buf[off + 1] as i64) << 8) | buf[off + 2];
+    let w0 = byte_swap(load_le32(buf, off) as! u32);
+    let len = (w0 >> 8) as i64;
     if off + 9 + len > buf.len { return 0; }
     hdr.length = len;
-    hdr.ftype = buf[off + 3];
+    hdr.ftype = (w0 & 255) as! u8;
     hdr.flags = buf[off + 4];
-    hdr.stream_id = (((buf[off + 5] & 127) as u32) << 24)
-                  | ((buf[off + 6] as u32) << 16)
-                  | ((buf[off + 7] as u32) << 8)
-                  | buf[off + 8];
+    hdr.stream_id = byte_swap(load_le32(buf, off + 5) as! u32) & 2147483647;
     return 9 + len;
 }
 
@@ -524,10 +524,8 @@ fn hpack_huffman_encode(src: const u8[:], out: u8[>..]&) {
     }
 }
 
-// Decodes RFC 7541 Appendix B HPACK Huffman bytes into `out` (8-bit fast LUT + canonical fallback).
-// Enforces RFC 7541 §5.2 strict EOS padding (<= 7 trailing bits, all 1s).
-fn hpack_huffman_decode(src: const u8[:], out: u8[>..]&) -> bool {
-    out.clear();
+// Decodes RFC 7541 Appendix B HPACK Huffman bytes appending directly into `out`.
+fn hpack_huffman_decode_append(src: const u8[:], out: u8[>..]&) -> bool {
     var acc:  u64 = 0;
     var bits: i64 = 0;
     var i:    i64 = 0;
@@ -578,6 +576,11 @@ fn hpack_huffman_decode(src: const u8[:], out: u8[>..]&) -> bool {
     }
 }
 
+fn hpack_huffman_decode(src: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    return hpack_huffman_decode_append(src, out);
+}
+
 fn hpack_encode_str(out: u8[>..]&, s: const u8[:]) {
     hpack_encode_int(out, s.len, 7, 0);
     out.append(s);
@@ -590,17 +593,21 @@ fn hpack_encode_str_huffman(out: u8[>..]&, s: const u8[:]) {
     out.append(enc);
 }
 
-fn hpack_decode_str(buf: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
+fn hpack_decode_str_append(buf: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
     if pos >= buf.len { return false; }
     let huffman = (buf[pos] & 128) != 0;
     let n, ok = hpack_decode_int(buf, pos, 7);
     if !ok || pos + n > buf.len { return false; }
     let slice = buf[pos..pos + n];
     pos += n;
-    if huffman { return hpack_huffman_decode(slice, out); }
-    out.clear();
+    if huffman { return hpack_huffman_decode_append(slice, out); }
     out.append(slice);
     return true;
+}
+
+fn hpack_decode_str(buf: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
+    out.clear();
+    return hpack_decode_str_append(buf, pos, out);
 }
 
 // Complete RFC 7541 Appendix A Static Table (all 61 entries).
@@ -762,10 +769,10 @@ fn hpack_dyn_add(t: HpackTable&, name: const u8[:], val: const u8[:]) {
         hpack_compact(t);
     }
     let no = t.buf_len;
-    for k in 0..name.len { t.buf[no + k] = name[k]; }
+    if name.len > 0 { copy_from(t.buf[no..no + name.len], name); }
     t.buf_len = no + name.len;
     let vo = t.buf_len;
-    for k in 0..val.len { t.buf[vo + k] = val[k]; }
+    if val.len > 0 { copy_from(t.buf[vo..vo + val.len], val); }
     t.buf_len = vo + val.len;
     let slot = t.count;
     t.n_off[slot] = no as! u16;
@@ -776,61 +783,53 @@ fn hpack_dyn_add(t: HpackTable&, name: const u8[:], val: const u8[:]) {
     t.cur_size += esz;
 }
 
-fn hpack_lookup(t: const HpackTable&, idx: i64, name_out: u8[>..]&, val_out: u8[>..]&) -> bool {
-    name_out.clear();
-    val_out.clear();
-    if idx <= 0 { return false; }
+fn hpack_append_entry(t: const HpackTable&, idx: i64, out: u8[>..]&, with_val: bool) -> i64, i64, i64, i64, bool {
+    if idx <= 0 { return 0, 0, 0, 0, false; }
     if idx <= 61 {
         let n, v = hpack_static_entry(idx);
-        if n.len == 0 { return false; }
-        name_out.append(n);
-        val_out.append(v);
-        return true;
+        if n.len == 0 { return 0, 0, 0, 0, false; }
+        let no = out.len; out.append(n);
+        let vo = out.len; if with_val { out.append(v); }
+        return no, n.len, vo, if with_val { v.len } else { 0 }, true;
     }
     let dyn_i = idx - 62;
-    if dyn_i >= t.count { return false; }
-    // Dynamic table is indexed newest-first (RFC 7541 §2.3.3).
+    if dyn_i >= t.count { return 0, 0, 0, 0, false; }
     let slot = t.count - 1 - dyn_i;
-    let no: i64 = t.n_off[slot];
-    let nl: i64 = t.n_len[slot];
-    let vo: i64 = t.v_off[slot];
-    let vl: i64 = t.v_len[slot];
-    name_out.append(t.buf[no..no + nl]);
-    val_out.append(t.buf[vo..vo + vl]);
-    return true;
+    let sno: i64 = t.n_off[slot];
+    let snl: i64 = t.n_len[slot];
+    let svo: i64 = t.v_off[slot];
+    let svl: i64 = t.v_len[slot];
+    let no = out.len; out.append(t.buf[sno..sno + snl]);
+    let vo = out.len; if with_val { out.append(t.buf[svo..svo + svl]); }
+    return no, snl, vo, if with_val { svl } else { 0 }, true;
 }
 
-fn hpack_lookup_name(t: const HpackTable&, idx: i64, name_out: u8[>..]&) -> bool {
-    name_out.clear();
-    if idx <= 0 { return false; }
-    if idx <= 61 {
-        let n, _ = hpack_static_entry(idx);
-        if n.len == 0 { return false; }
-        name_out.append(n);
-        return true;
-    }
-    let dyn_i = idx - 62;
-    if dyn_i >= t.count { return false; }
-    let slot = t.count - 1 - dyn_i;
-    let no: i64 = t.n_off[slot];
-    let nl: i64 = t.n_len[slot];
-    name_out.append(t.buf[no..no + nl]);
-    return true;
-}
-
-// Formats a non-negative integer into a stack `u8[24]` and emits an HPACK string (0 heap allocs).
+// Formats a non-negative integer into a stack `u8[24]` (2 digits/div via pairs LUT, 0 heap allocs).
 fn hpack_encode_dec_str(out: u8[>..]&, v: i64) {
+    assert(v >= 0);
+    let pairs = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
     var digits: u8[24] = [0; 24];
     var p:      i64    = 24;
     var x = v;
-    if x <= 0 {
+    if x == 0 {
         p = 23;
         digits[23] = '0';
     } else {
-        while x > 0 {
+        while x >= 100 {
+            let rem = (x % 100) * 2;
+            x /= 100;
+            p -= 2;
+            digits[p] = pairs[rem];
+            digits[p + 1] = pairs[rem + 1];
+        }
+        if x >= 10 {
+            let rem = x * 2;
+            p -= 2;
+            digits[p] = pairs[rem];
+            digits[p + 1] = pairs[rem + 1];
+        } else {
             p -= 1;
-            digits[p] = ('0' + ((x % 10) as! u8));
-            x /= 10;
+            digits[p] = ('0' + (x as! u8));
         }
     }
     hpack_encode_str(out, digits[p..24]);
@@ -870,31 +869,25 @@ fn hpack_encode_request(out: u8[>..]&, method: const u8[:], path: const u8[:]) {
     out.push(0x86); // :scheme http
 }
 
-// Decodes an HPACK header block into parallel `(names, vals)` byte buffers with offsets.
+// Decodes an HPACK header block directly into `out_buf` (0 temp allocs, 0 double copies).
 fn hpack_decode_block(t: HpackTable&, blk: const u8[:],
                       out_buf: u8[>..]&, n_off: i64[>..]&, n_len: i64[>..]&,
                       v_off: i64[>..]&, v_len: i64[>..]&) -> bool {
-    var pos:  i64     = 0;
-    var name: u8[>..] = [];
-    var val:  u8[>..] = [];
+    var pos: i64 = 0;
     while pos < blk.len {
         let b = blk[pos];
+        var no: i64 = 0;
+        var nl: i64 = 0;
+        var vo: i64 = 0;
+        var vl: i64 = 0;
         if (b & 128) != 0 {
             // Indexed Header Field (RFC 7541 §6.1)
             let idx, ok = hpack_decode_int(blk, pos, 7);
-            if !ok || !hpack_lookup(t, idx, name, val) { return false; }
-        } else if (b & 64) != 0 {
-            // Literal Header Field with Incremental Indexing (§6.2.1)
-            let idx, ok = hpack_decode_int(blk, pos, 6);
             if !ok { return false; }
-            if idx > 0 {
-                if !hpack_lookup_name(t, idx, name) { return false; }
-            } else {
-                if !hpack_decode_str(blk, pos, name) { return false; }
-            }
-            if !hpack_decode_str(blk, pos, val) { return false; }
-            hpack_dyn_add(t, name, val);
-        } else if (b & 32) != 0 {
+            let n0, nl0, v0, vl0, ok2 = hpack_append_entry(t, idx, out_buf, true);
+            if !ok2 { return false; }
+            no = n0; nl = nl0; vo = v0; vl = vl0;
+        } else if (b & 64) == 0 && (b & 32) != 0 {
             // Dynamic Table Size Update (§6.3): update limit (<= 4096) and immediately evict excess.
             let ns, ok = hpack_decode_int(blk, pos, 5);
             if !ok || ns > HPACK_MAX_CAP { return false; }
@@ -902,20 +895,26 @@ fn hpack_decode_block(t: HpackTable&, blk: const u8[:],
             hpack_evict_to(t, ns);
             continue;
         } else {
-            // Literal without / never indexing (§6.2.2 / §6.2.3)
-            let idx, ok = hpack_decode_int(blk, pos, 4);
+            // Literal Header Field (§6.2.1 incremental indexing when bit 6 set, else §6.2.2/§6.2.3).
+            let inc = (b & 64) != 0;
+            let idx, ok = hpack_decode_int(blk, pos, if inc { 6 } else { 4 });
             if !ok { return false; }
             if idx > 0 {
-                if !hpack_lookup_name(t, idx, name) { return false; }
+                let n0, nl0, _, _, ok2 = hpack_append_entry(t, idx, out_buf, false);
+                if !ok2 { return false; }
+                no = n0; nl = nl0;
             } else {
-                if !hpack_decode_str(blk, pos, name) { return false; }
+                no = out_buf.len;
+                if !hpack_decode_str_append(blk, pos, out_buf) { return false; }
+                nl = out_buf.len - no;
             }
-            if !hpack_decode_str(blk, pos, val) { return false; }
+            vo = out_buf.len;
+            if !hpack_decode_str_append(blk, pos, out_buf) { return false; }
+            vl = out_buf.len - vo;
+            if inc { hpack_dyn_add(t, out_buf[no..no + nl], out_buf[vo..vo + vl]); }
         }
-        let no = out_buf.len; out_buf.append(name);
-        let vo = out_buf.len; out_buf.append(val);
-        n_off.push(no); n_len.push(name.len);
-        v_off.push(vo); v_len.push(val.len);
+        n_off.push(no); n_len.push(nl);
+        v_off.push(vo); v_len.push(vl);
     }
     return true;
 }
@@ -927,23 +926,27 @@ const H2S_OPEN:        u8 = 1;
 const H2S_HALF_CLOSED: u8 = 2;
 const H2S_CLOSED:      u8 = 3;
 
-root struct H2Conn {
-    conn_win:     i64      = 65535,
-    closed_count: i64      = 0,
-    last_id:      u32      = 0,
-    goaway:       bool     = false,
-    s_id:         u32[>..] = [],
-    s_state:      u8[>..]  = [],
-    s_win:        i32[>..] = [],
+soa struct H2Stream {
+    id:    u32,
+    state: u8,
+    win:   i32,
 }
 
-// O(log N) binary search (`s_id` is strictly increasing by `h2_open_stream`).
+root struct H2Conn {
+    conn_win:     i64           = 65535,
+    closed_count: i64           = 0,
+    last_id:      u32           = 0,
+    goaway:       bool          = false,
+    streams:      H2Stream[>..] = [],
+}
+
+// O(log N) binary search (`streams.id` is strictly increasing by `h2_open_stream`).
 fn h2_find_stream(c: const H2Conn&, sid: u32) -> i64 {
     var lo: i64 = 0;
-    var hi: i64 = c.s_id.len;
+    var hi: i64 = c.streams.len;
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1);
-        let cur = c.s_id[mid];
+        let cur = c.streams.id[mid];
         if cur < sid { lo = mid + 1; }
         else if cur > sid { hi = mid; }
         else { return mid; }
@@ -955,9 +958,11 @@ fn h2_find_stream(c: const H2Conn&, sid: u32) -> i64 {
 fn h2_open_stream(c: H2Conn&, sid: u32, end_stream: bool) -> bool {
     if c.goaway || sid == 0 || (sid & 1) == 0 || sid <= c.last_id { return false; }
     c.last_id = sid;
-    c.s_id.push(sid);
-    c.s_state.push(if end_stream { H2S_HALF_CLOSED } else { H2S_OPEN });
-    c.s_win.push(H2_INIT_WIN as! i32);
+    c.streams.push(H2Stream {
+        id:    sid,
+        state: if end_stream { H2S_HALF_CLOSED } else { H2S_OPEN },
+        win:   H2_INIT_WIN as! i32,
+    });
     return true;
 }
 
@@ -965,12 +970,12 @@ fn h2_consume_send_window(c: H2Conn&, sid: u32, bytes: i64) -> bool {
     if bytes < 0 || c.conn_win < bytes { return false; }
     let idx = h2_find_stream(c, sid);
     if idx < 0 { return false; }
-    let st = c.s_state[idx];
+    let st = c.streams.state[idx];
     if st != H2S_OPEN && st != H2S_HALF_CLOSED { return false; }
-    let cur_win: i64 = c.s_win[idx];
+    let cur_win: i64 = c.streams.win[idx];
     if cur_win < bytes { return false; }
     c.conn_win -= bytes;
-    c.s_win[idx] = (cur_win - bytes) as! i32;
+    c.streams.win[idx] = (cur_win - bytes) as! i32;
     return true;
 }
 
@@ -982,36 +987,34 @@ fn h2_apply_window_update(c: H2Conn&, sid: u32, inc: i64) -> bool {
         return true;
     }
     let idx = h2_find_stream(c, sid);
-    if idx < 0 || c.s_state[idx] == H2S_CLOSED { return false; }
-    let cur: i64 = c.s_win[idx];
+    if idx < 0 || c.streams.state[idx] == H2S_CLOSED { return false; }
+    let cur: i64 = c.streams.win[idx];
     if inc > H2_MAX_WIN - cur { return false; }
-    c.s_win[idx] = (cur + inc) as! i32;
+    c.streams.win[idx] = (cur + inc) as! i32;
     return true;
 }
 
 fn h2_close_stream(c: H2Conn&, sid: u32) {
     let idx = h2_find_stream(c, sid);
-    if idx >= 0 && c.s_state[idx] != H2S_CLOSED {
-        c.s_state[idx] = H2S_CLOSED;
+    if idx >= 0 && c.streams.state[idx] != H2S_CLOSED {
+        c.streams.state[idx] = H2S_CLOSED;
         c.closed_count += 1;
     }
     // Compact closed entries in amortized O(1) once enough closed slots accumulate.
     if c.closed_count >= 128 {
         var keep: i64 = 0;
-        for i in 0..c.s_id.len {
-            if c.s_state[i] != H2S_CLOSED {
+        for i in 0..c.streams.len {
+            if c.streams.state[i] != H2S_CLOSED {
                 if keep != i {
-                    c.s_id[keep] = c.s_id[i];
-                    c.s_state[keep] = c.s_state[i];
-                    c.s_win[keep] = c.s_win[i];
+                    c.streams.id[keep] = c.streams.id[i];
+                    c.streams.state[keep] = c.streams.state[i];
+                    c.streams.win[keep] = c.streams.win[i];
                 }
                 keep += 1;
             }
         }
-        if keep < c.s_id.len {
-            c.s_id.resize(keep, 0);
-            c.s_state.resize(keep, H2S_IDLE);
-            c.s_win.resize(keep, 0);
+        if keep < c.streams.len {
+            c.streams.resize(keep, H2Stream { id: 0, state: H2S_IDLE, win: 0 });
         }
         c.closed_count = 0;
     }

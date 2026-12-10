@@ -78,7 +78,7 @@ flowchart LR
 
 | Phase | Theme | Exit gate (measured) | Dogfood gate |
 | --- | --- | --- | --- |
-| **0** | Discovered compiler bugs, unity/WSL2 confirmations & fast-path parsing defaults | Struct-typedef shadowing & `soa struct`/`dictionary` cross-thread/mailbox bugs fixed + tested; `-DGOOSE_UNITY_BUILD=ON` & WSL2 Linux `epoll`/`http_io`/Fourneau confirmed; measured before/after speedups on `eisel_lemire`, `parse_uint`/`parse_int`/`parse_flt`, `valid_utf8`, `base64::*_url`, `csv::{each_record,scan_tape}`, `ordered_dictionary` SwissTable, `json`/`dust`, `http`/`crypto`/`bits`/`html`/`binary`/`sse`; 0 regressions | `tools/tla/engine.goose`, `stdlib/cap.goose`, `bench/fourneau/`, and `stdlib/` tests exercise every fixed path & fast default |
+| **0 (DONE)** | Discovered compiler bugs, unity/WSL2 confirmations & fast-path parsing defaults | Struct-typedef shadowing & `soa struct`/`dictionary` cross-thread/mailbox bugs fixed (`phase0_verify` 28/28 JIT+AOT on Windows & WSL2); `-DGOOSE_UNITY_BUILD=ON` & WSL2 Ubuntu 26.04 Linux `epoll+ktls`/Fourneau/`tla_ci` confirmed; measured speedups: `valid_utf8` 7.0x (6.6 GB/s), `base64_url` 3.55x (0 temp allocs), `parse_uint` 2.53x, `csv_scan_tape` 2.07x (3.1 GB/s), `ordered_dictionary` 5B/slot SwissTable; 0 regressions | `tools/tla/engine.goose`, `stdlib/cap.goose`, `bench/fourneau/`, and `stdlib/` tests exercise every fixed path & fast default |
 | **22** | Upstream harvest, returning APIs, quick DX wins & real `fourneau-zig` WSL2 baseline | `distinct`, `chunk`, `read-file-direct`, `ring_buffer`, `time`, `os::stat`/`linear File`/`signal`, streaming `Sha256`, `str_pool` land with 0 regressions; LSP edit-check < 30 ms on `bench/fourneau` (baseline to measure; estimated 150–400 ms); `goose dev` restarts a server in < 150 ms; reproducible WSL2 comparison against actual `fourneau-zig` (`Eldhus/fourneau`, 4-core `taskset` matching `premium-4` workloads) published in `bench/fourneau/README.md` | `tools/tla`, `stdlib/build.goose` and tests use the returning forms; `bench/fourneau/run_compare.py` ported (needs only `spawn`) and drives real `fourneau-zig` |
 | **23** | Comptime 80/20, language surface, `#platform` (`script`, `test`, `build`), `zig cc` | static `x86_64-linux-musl` + `aarch64-linux-musl` + Windows builds from one `build.goose`; 5–10x faster multi-`#run` builds; `const assert sizeof<ConnSlot> <= 64` enforced; cold script ≤ 60 ms, warm ≤ 5 ms; `print("a ${x}")` = same C as `print("a ", x)`; an unused interpolated literal with pure holes emits no C, and a type error in its hole is still reported | 5 Python scripts ported, each ≤ 1.2x the Python's lines; packages' C built by the `build` platform |
 | **24** | `web` platform, Fourneau, dev loop, Linux engine | `io_uring` provided-buffer ring + TLS 1.3→kTLS + H2 `DATA`/SSE + `gzip` + `Containerfile`; full `?class=premium-4&protocol=tls` WSL2/Linux run against actual `fourneau-zig`/`roux` (H2+TLS & H1.1+TLS) beating them with < 30 MiB RSS; `server.goose` ≤ 150 lines at ≥ today's req/s; reload without dropping SSE clients | Fourneau and `samples/conduit` on the `web` platform |
@@ -89,45 +89,45 @@ flowchart LR
 
 ## 3. Phases
 
-### Phase 0 — Discovered Compiler Fixes, Build/WSL2 Confirmations & Fast-Path Parsing Defaults
+### Phase 0 — Discovered Compiler Fixes, Build/WSL2 Confirmations & Fast-Path Parsing Defaults (DONE)
 
 Immediate hardening and mechanical-sympathy pass covering every bug, deferred confirmation, and sub-par parser/hot-path found during the semantic-compression audit and research review (`docs/design/research_mechanical_sympathy_simd_swar_apl.md`):
 
 #### 0A. Discovered Compiler Bugs & Build/Platform Confirmations
 1. **C struct typedef vs. local-variable shadowing (`src/codegen.h`, `src/codegen_frames.h`, `src/codegen_types.h`)**:
    - *Root cause:* `NameCT` allocates global typedef names via `Unique(m)` checking only `used`, while `Unique2` records locals only in per-function `fnused`; lazy first-use of an un-namespaced struct (`struct rng` -> `typedef struct rng_g rng_g;`) after a local `var rng` (or self-typed `var rng = rng { ... }`) collides in C.
-   - *Fix:* Track `allfnused` across functions, check `!used.count(s) && !allfnused.count(s)` in `Unique`, and emit extern C-ABI types right after `EmitGlobalDecls()` so extern struct names (`Input_g`, `Result_g`) stay un-suffixed. Add regression test.
-2. **`soa struct` / `dictionary` across `thread_fn` globals, thread args & mailboxes (`src/codegen_soa.h`, `src/codegen_builtins.h`)**:
+   - *Fix:* Track `allfnused` across functions, check `!used.count(s) && !allfnused.count(s)` in `Unique`, and emit extern C-ABI types right after `EmitGlobalDecls()` so extern struct names (`Input_g`, `Result_g`) stay un-suffixed (`test/phase0_verify.goose`, `test/extern_types.py`).
+2. **`soa struct` / `dictionary` across `thread_fn` globals, thread args & mailboxes (`src/codegen.h`, `src/codegen_soa.h`, `src/codegen_builtins.h`)**:
    - *Root cause:* `EmitRzImage`, `EmitThreadSpawn`, `EmitThreadThunk`, and `B_QGET`/`B_QPOLL`/`B_MGET`/`B_MPOLL` flat-copied `col[0]` without calling `gs_cols_place` or packing/unpacking per-column bytes — causing worker access to `ColPtr(base, 1)` to read 8 bytes below the virtual region (`tools/tla/engine.goose` `xlat` hang).
-   - *Fix:* Add `EmitColsPack` / `EmitColsUnpack` column-major wire serialization and wire them into all 4 paths; add regression test for global, argument, and `mput`/`mget` `dictionary` & SoA arrays.
+   - *Fix:* Added `EmitColsPack` / `EmitColsUnpack` column-major wire serialization (including `reusable` freelist & direct-return `hdr.empty()` paths) and wired them into all 4 paths; verified with global, arg, `mput`/`mget`, and `mpoll` SoA + `dictionary` regression tests.
 3. **Unity build, header hygiene, cold abort outlining & WSL2 Linux confirmation**:
-   - Change `MakeSnippetParser` / `WrapFnExits` (`src/parser.h`) from `static` -> `inline` and verify `-DGOOSE_UNITY_BUILD=ON` builds and passes tests cleanly.
-   - Add `GS_COLD` (`__attribute__((cold))`) to `gs_abort` (`src/runtime/runtime.h`) and `GS_UNLIKELY` on capacity-abort checks (`src/codegen_nodes.h`).
-   - Add `defined(SOL_TLS) && defined(TCP_ULP) && defined(TLS_1_3_VERSION)` guard in `packages/http_io/src/http_io.c:406`, then compile and smoke-test Linux `epoll` `http_io` + `fourneau_server` + `tla_ci` on **WSL Ubuntu 26.04**.
+   - Changed `MakeSnippetParser` / `WrapFnExits` (`src/parser.h`) from `static` -> `inline`, guarded `#ifdef _WIN32` retry variable in `src/utils.h`, and verified `-DGOOSE_UNITY_BUILD=ON` builds with zero C++ warnings and passes tests on WSL Ubuntu 26.04.
+   - Wrapped capacity-abort check (`src/codegen_nodes.h`) in `GS_UNLIKELY(...)` (`GS_NORETURN` in `src/runtime/runtime.h` already attaches `cold, noinline` to `gs_abort`).
+   - Added `defined(SOL_TLS) && defined(TCP_ULP) && defined(TLS_1_3_VERSION)` guard in `packages/http_io/src/http_io.c` and confirmed Linux `epoll+ktls` (`phase14_verify` 39/39), `fourneau_server`, `goose_lsp_test`, and `tla_ci` (17/17) on **WSL Ubuntu 26.04**.
 
 #### 0B. Replace Sub-Par Parsers & Hot Paths with Fastest Available Defaults
 1. **Numbers & Float Parsing (`stdlib/std.goose`, `stdlib/json.goose`)**:
-   - `float_text::eisel_lemire`: replace `libm` `ldexp` call with `gs_f64_from_bits` bit assembly (**1.5–3x**).
-   - `std::parse_uint` (currently divides by 10 on every digit!) & `std::parse_int` & `std::parse_flt` & `json::scan_number` fractional loop: use `swar::is_eight_digits` + `swar::parse_eight_digits` fast paths (**5–15x** `parse_uint`, **1.5–3x** `parse_int`/`parse_flt`/float JSON).
-   - `std::format_uint` base-16 (hit on every HTTP/SSE chunk header): bitmask/shift + LUT fast path instead of hardware `% 16`/`/ 16` (**3–5x**).
+   - `float_text::eisel_lemire`: replaced `libm` `ldexp` call with `gs_f64_from_bits` bit assembly.
+   - `std::parse_uint` / `std::parse_int` (shared `parse_dec_u64`), `std::parse_flt`, and `json::scan_number` fractional loop: SWAR 8-digit fast paths (`parse_uint` **81 -> 32 ms, 2.53x**; `parse_int` **9 -> 7 ms**; `parse_flt` **11 -> 9 ms**).
+   - `std::format_uint` base-16 (hit on every HTTP/SSE chunk header): bitmask/shift + hex LUT fast path.
 2. **Single-Pass Zero-Alloc Base64URL (`stdlib/base64.goose`)**:
-   - Replace 2-pass `encode_url` and temp-allocating `decode_url` with single-pass `simd fn encode_url` / `simd fn decode_url` preserving RFC 4648 §3.5 canonical trailing-bit validation (**2.5–4x**, 0 temp allocs).
-3. **CSV (`nietras/Sep` full fast path, `stdlib/csv.goose`)**:
-   - `each_record`: maintain a persistent 64B `byte_mask64` block window across short unquoted fields instead of re-calling `byte_mask64` per field (**4–10x**).
-   - `scan_tape`: single 64B fast-skip pass + pre-reserve `popcount(d)` + direct writes + CRLF `\r` handling (**2–3x**); replace `format_field` `format_replaced` with `find_byte` loop.
+   - Replaced 2-pass `encode_url` and temp-allocating `decode_url` with single-pass `simd fn encode_url` / `simd fn decode_url` with RFC 4648 §3.5 canonical trailing-bit validation (**71 -> 20 ms, 3.55x**, 0 temp allocs).
+3. **CSV (`nietras/Sep` fast paths, `stdlib/csv.goose`, `stdlib/swar.goose`)**:
+   - `each_record`: persistent 64B `byte_mask64` block window across short unquoted fields (**3 -> 1–2 ms**).
+   - `scan_tape`: shared inline `swar::mask64_byte` (4x `match_byte16`) + pre-reserve `popcount(d)` + direct writes (**1,498 -> 3,095 MB/s, 2.07x**); `format_field` uses `find_byte` loop.
 4. **JSON & DUST (`stdlib/json.goose`, `stdlib/dust.goose`)**:
-   - `json::skip_space`: `text[p] > ' '` fast path + 8-byte SWAR whitespace skip; `load_le32` literal checks (`true`/`null`/`alse`); wire unused `swar::odd_backslash_mask` + `swar::prefix_xor64` into a 64B Stage-1 structural index for large docs (`>= 256 B`).
-   - `dust`: eliminate double `json::scan_number` parse per number (guard with `'-'`/`'0'..'9'`, parse once) and add 8-byte SWAR delimiter scanning in `word_end`/`bare_word` (**2.5–5x**).
-5. **UTF-8 Validation, Byte Search, Case Conversion & Radix Sort (`stdlib/std.goose`)**:
-   - `valid_utf8`: keep 16B ASCII skip and upgrade non-ASCII tail to Keiser–Lemire `gs_lut16` (`pshufb`/`vqtbl1q_u8`) validation (**5–15x** on non-ASCII UTF-8).
-   - `find(u8[:], u8[:])` -> SIMD `find_bytes` + `find_pair` first/last filter; add `rfind_byte` / `rfind` `u8[:]` 16B `match_byte16` backward scan (**5–20x**).
-   - `to_lower` / `to_upper`: 8-byte SWAR (`ascii_lower8` / `ascii_upper8`, **4–8x**); `radix_sort`: add signed `i32`/`i64` (sign-bit XOR) + `u32` histogram counts for `n < 2^32`.
+   - `json::skip_space`: `text[p] > ' '` fast path + 8-byte SWAR whitespace skip; `load_le32` literal checks (`true`/`null`/`alse`); added 64B Stage-1 `json::scan_structural` wiring `swar::odd_backslash_mask` + `swar::prefix_xor64` + `swar::mask64_byte`.
+   - `dust`: guarded single `json::scan_number` parse per bare number + 8-byte SWAR delimiter scanning in `word_end`/`bare_word` (**11 -> 9 ms**).
+5. **UTF-8 Validation, Byte Search, Case Conversion & Radix Sort (`src/runtime/runtime_os.h`, `stdlib/std.goose`)**:
+   - `valid_utf8`: C runtime Keiser–Lemire 3-table SIMD (`gs_valid_utf8`, SSSE3 `pshufb` / NEON `vqtbl1q_u8` + 16B ASCII skip + scalar fallback) (**943 -> 6,597 MB/s, 7.0x** on mixed CJK/emoji/UTF-8).
+   - `find(const u8[:], const u8[:])` -> SIMD `find_bytes` with last-byte filter; added 16B SIMD `rfind_byte` / `rfind(const u8[:], const u8[:])`.
+   - `to_lower` / `to_upper`: upgraded to `simd fn`; `radix_sort`: `u32[2048]` histogram counts + signed `radix_sort_i32` / `radix_sort_i64`.
 6. **Collections & Web/Crypto/Bit Hot Paths**:
-   - `stdlib/ordered_dictionary.goose`: upgrade from 8 B/slot AoS scalar linear probe (66.7% load) to 5 B/slot `soa struct { tag: u8, idx: u32 }` SwissTable with 16-wide `match_byte16` at 87.5% load (matching `string_dictionary.goose`).
-   - `stdlib/http.goose`: 2× `load_le32` + `byte_swap` in `h2_read_frame`, zero-alloc `hpack_decode_block` directly into caller buffer + `ReqHeader` + `H2Stream` SoA, `copy_from` in `hpack_compact`/`hpack_dyn_add`, `DIGIT_PAIRS` decimal formatting, slice-compare `match_route`, and reuse `std::eq_ignore_ascii_case` (dropping duplicate `eq_ci` in `http`/`sql`).
-   - `stdlib/crypto.goose`: 8-byte SWAR constant-time `ct_eq`, single-pass direct-write `to_hex`, fixed stack buffer for 43B JWT signature verification.
-   - `stdlib/bits.goose`: pre-resized direct-write `where` + `gs_lut16` dense byte `compress`.
-   - `stdlib/html.goose` (8-byte SWAR for 8..15B spans + pre-reserve in `from_interpolation`), `stdlib/binary.goose` (single-`append` batched `u32`/`u64` writes), `stdlib/sse.goose` (`bitmap_pool`-backed `Hub`), `stdlib/sql.goose` (`find_byte` scans).
+   - `stdlib/ordered_dictionary.goose`: upgraded from 8 B/slot AoS scalar linear probe (66.7% load) to 5 B/slot `soa struct od_meta { tag: u8, idx: u32 }` SwissTable with 16-wide `match_byte16` at 87.5% load + lazy `hashes` for `get_or_insert_hashed`.
+   - `stdlib/http.goose`: `load_le32` + `byte_swap` in `h2_read_frame`, zero-alloc direct-into-`out_buf` `hpack_decode_block`, `copy_from` in `hpack_dyn_add`, 2-digit `pairs` LUT in `hpack_encode_dec_str`, slice-compare `match_route`, and `soa struct H2Stream` in `H2Conn`.
+   - `stdlib/crypto.goose`: 8-byte SWAR constant-time `ct_eq`, direct-write `to_hex`, 43B fast length check in `jwt_verify_hs256`.
+   - `stdlib/bits.goose`: pre-resized direct-write `where` + `u8` specialization of `compress`.
+   - `stdlib/html.goose` (8-byte SWAR for 8..15B spans in `escape`), `stdlib/binary.goose` (single-`append` stack-batched `write_u16/u32/u64{le,be}`), `stdlib/sse.goose` (flat 64-bit `live_bits` `ctz` `Hub`), `stdlib/sql.goose` (`find_byte` in `has_semicolon_injection` & `next_tok`).
 
 ### Phase 22 — Upstream harvest, returning APIs, quick DX wins
 

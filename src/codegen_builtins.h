@@ -312,7 +312,11 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                     lenlv = RzLenLv(t, hv);
                 }
                 auto fo = IsFrameObj(t);
+                TypeExpr *ca = IsColsArr(t) ? t : (fo && IsColsArr(FoTailArr(t))) ? FoTailArr(t) : nullptr;
                 auto cnt = fo ? cat(FoTailHdr(t, lenlv), ".len") : lenlv;
+                auto hdr = fo ? FoTailHdr(t, lenlv)
+                              : (lenlv.size() >= 4 && lenlv.compare(lenlv.size() - 4, 4, ".len") == 0
+                                     ? lenlv.substr(0, lenlv.size() - 4) : string());
                 auto image = cat("(uint8_t *)(", nn, " + 1) + 8");
                 auto n = cat("(", nn, "->size - 8)");
                 if (fo) {
@@ -320,8 +324,19 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                     // leaves it), with the tail header at the top, where
                     // the elements land.
                     L("GS_MEMZERO(&", lenlv, ", sizeof(", lenlv, "));");
-                    L(FoTailHdr(t, lenlv), ".base = ", Top(stk), ";");
+                    if (ca) {
+                        if (poll) EmitColsPlace(ca, hdr, Top(stk), true);
+                    } else {
+                        L(hdr, ".base = ", Top(stk), ";");
+                    }
                 } else if (poll) {
+                    if (ca) {
+                        if (!hdr.empty()) EmitColsPlace(ca, hdr, Top(stk), true);
+                        else {
+                            auto &ci = Cols(ca->arr->sub);
+                            L("(void)gs_cols_place(", Top(stk), ", ", ci.fld.size(), ", ", ci.szname, ", 1);");
+                        }
+                    }
                     L(lenlv, " = 0;");
                 }
                 L(poll ? cat("if (", nn, ") {") : string("{"));
@@ -332,9 +347,14 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                     image = cat(image, " + ", pre);
                     n = cat("(", nn, "->size - 8 - ", pre, ")");
                 }
-                L(cnt, " = *(gs_i64 *)(", nn, " + 1);");
-                L("GS_MEMCPY(", Top(stk), ", ", image, ", (size_t)", n, ");");
-                Bump(stk, n);
+                if (ca) {
+                    EmitColsUnpack(body, string(ind * 4, ' '), ca, hdr, cnt, Top(stk), image,
+                                   cat("*(gs_i64 *)(", nn, " + 1)"));
+                } else {
+                    L(cnt, " = *(gs_i64 *)(", nn, " + 1);");
+                    L("GS_MEMCPY(", Top(stk), ", ", image, ", (size_t)", n, ");");
+                    Bump(stk, n);
+                }
                 L("free(", nn, ");");
                 ind--;
                 L("}");
@@ -1206,7 +1226,15 @@ GOOSE_IMPL void CodeGen::EmitRzImage(Loc src, TypeExpr *t, const string &stk, Li
         auto pre = FoPrefixSize(t);
         L("GS_MEMCPY(", Top(stk), ", &", src.s, ", ", pre, ");");
         Bump(stk, pre);
-        EmitCopyElems(stk, FoTailArr(t)->arr->sub, cat(th, ".base"), cat(th, ".len"));
+        auto ta = FoTailArr(t);
+        if (IsColsArr(ta)) EmitColsPack(ta, cat(th, ".base"), cat(th, ".len"), stk);
+        else EmitCopyElems(stk, ta->arr->sub, cat(th, ".base"), cat(th, ".len"));
+        return;
+    }
+    if (IsColsArr(t)) {
+        auto v = ArrayView(src);
+        EmitValStore(stk, ast.inttypes[IS_I64], v.len);
+        EmitColsPack(t, cat("(uint8_t *)(", v.elems, ")"), v.len, stk);
         return;
     }
     auto cntp = T();
@@ -1272,6 +1300,13 @@ GOOSE_IMPL vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) 
         auto szp = T();
         L("gs_i64 *", szp, " = (gs_i64 *)", Top(stk), ";");
         Bump(stk, "8");
+        if (IsColsArr(pt) || (IsFrameObj(pt) && IsColsArr(FoTailArr(pt)))) {
+            auto src = GenLoc(an[1 + i]);
+            if (src.t->kind == TY_REF) DerefLoc(src);
+            EmitRzImage(src, pt, stk, c->line);
+            L("*", szp, " = ", Top(stk), " - (uint8_t *)(", szp, " + 1);");
+            continue;
+        }
         auto cntp = T();
         L("gs_i64 *", cntp, " = (gs_i64 *)", Top(stk), ";");
         EmitValStore(stk, ast.inttypes[IS_I64], "0");
@@ -1361,11 +1396,18 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
             auto hdr = IsFrameObj(pt) ? FoTailHdr(pt, a) : a;
             if (IsFrameObj(pt))
                 Append(b, "        GS_MEMCPY(&", a, ", p + 8, ", pre, ");\n");
-            Append(b, "        ", hdr, ".base = ", stk, ".top;\n",
-                   "        ", hdr, ".len = *(gs_i64 *)p;\n",
-                   "        GS_MEMCPY(", stk, ".top, p + 8 + ", pre,
-                   ", (size_t)(sz - 8 - ", pre, "));\n",
-                   "        ", stk, ".top += sz - 8 - ", pre, "; p += sz;\n    }\n");
+            TypeExpr *ca = IsColsArr(pt) ? pt : (IsFrameObj(pt) && IsColsArr(FoTailArr(pt))) ? FoTailArr(pt) : nullptr;
+            if (ca) {
+                EmitColsUnpack(b, "        ", ca, hdr, cat(hdr, ".len"), cat(stk, ".top"),
+                               cat("p + 8 + ", pre), "*(gs_i64 *)p");
+                Append(b, "        p += sz;\n    }\n");
+            } else {
+                Append(b, "        ", hdr, ".base = ", stk, ".top;\n",
+                       "        ", hdr, ".len = *(gs_i64 *)p;\n",
+                       "        GS_MEMCPY(", stk, ".top, p + 8 + ", pre,
+                       ", (size_t)(sz - 8 - ", pre, "));\n",
+                       "        ", stk, ".top += sz - 8 - ", pre, "; p += sz;\n    }\n");
+            }
             args.push_back(a);
             args.push_back(cat("&", stk));
         } else if (IsBytesT(pt)) {
@@ -1406,30 +1448,45 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
             if (IsFrameObj(d->type)) {
                 auto th = FoTailHdr(d->type, gn);
                 auto pre = FoPrefixSize(d->type);
-                Append(b, "        GS_MEMCPY(&", gn, ", img + 8, ", pre, ");\n",
-                       "        ", th, ".base = ", stk, "->top;\n",
-                       "        ", th, ".len = *(gs_i64 *)img;\n",
-                       "        GS_MEMCPY(", stk, "->top, img + 8 + ", pre, ", (size_t)(sz - 8 - ",
-                       pre, "));\n",
-                       "        ", stk, "->top += sz - 8 - ", pre, ";\n");
-            } else if (d->reusable) {
-                // [count][elements][freelist count][entries]: fixed-size
-                // elements, so the element bytes are the count's.
-                auto &p = gpools[d];
-                auto esz = FixedSize(d->type->arr->sub);
-                auto flsz = FlEntrySize(d);
-                regions++;
-                Append(b, "        int64_t cnt = *(gs_i64 *)img, ebytes = cnt * ", esz, ";\n",
-                       "        ", gn, ".base = ", stk, "->top;\n",
-                       "        ", gn, ".len = cnt;\n",
-                       "        GS_MEMCPY(", stk, "->top, img + 8, (size_t)ebytes);\n",
-                       "        ", stk, "->top += ebytes;\n",
-                       "        gs_stack_init(", p.second, ");\n",
-                       "        ", p.first, ".base = ", p.second, "->top;\n",
-                       "        ", p.first, ".len = *(gs_i64 *)(img + 8 + ebytes);\n",
-                       "        GS_MEMCPY(", p.second, "->top, img + 16 + ebytes, (size_t)(",
-                       p.first, ".len * ", flsz, "));\n",
-                       "        ", p.second, "->top += ", p.first, ".len * ", flsz, ";\n");
+                Append(b, "        GS_MEMCPY(&", gn, ", img + 8, ", pre, ");\n");
+                if (IsColsArr(FoTailArr(d->type))) {
+                    EmitColsUnpack(b, "        ", FoTailArr(d->type), th, cat(th, ".len"),
+                                   cat(stk, "->top"), cat("img + 8 + ", pre), "*(gs_i64 *)img");
+                } else {
+                    Append(b, "        ", th, ".base = ", stk, "->top;\n",
+                           "        ", th, ".len = *(gs_i64 *)img;\n",
+                           "        GS_MEMCPY(", stk, "->top, img + 8 + ", pre, ", (size_t)(sz - 8 - ",
+                           pre, "));\n",
+                           "        ", stk, "->top += sz - 8 - ", pre, ";\n");
+                }
+            } else if (IsColsArr(d->type) || d->reusable) {
+                int64_t esz = 0;
+                if (IsColsArr(d->type)) {
+                    EmitColsUnpack(b, "        ", d->type, gn, cat(gn, ".len"), cat(stk, "->top"),
+                                   "img + 8", "*(gs_i64 *)img");
+                    for (auto s : Cols(d->type->arr->sub).sz) esz += s;
+                } else {
+                    // [count][elements][freelist count][entries]: fixed-size
+                    // elements, so the element bytes are the count's.
+                    esz = FixedSize(d->type->arr->sub);
+                    Append(b, "        ", gn, ".base = ", stk, "->top;\n",
+                           "        ", gn, ".len = *(gs_i64 *)img;\n",
+                           "        GS_MEMCPY(", stk, "->top, img + 8, (size_t)(", gn, ".len * ",
+                           esz, "));\n",
+                           "        ", stk, "->top += ", gn, ".len * ", esz, ";\n");
+                }
+                if (d->reusable) {
+                    auto &p = gpools[d];
+                    auto flsz = FlEntrySize(d);
+                    regions++;
+                    Append(b, "        int64_t ebytes = ", gn, ".len * ", esz, ";\n",
+                           "        gs_stack_init(", p.second, ");\n",
+                           "        ", p.first, ".base = ", p.second, "->top;\n",
+                           "        ", p.first, ".len = *(gs_i64 *)(img + 8 + ebytes);\n",
+                           "        GS_MEMCPY(", p.second, "->top, img + 16 + ebytes, (size_t)(",
+                           p.first, ".len * ", flsz, "));\n",
+                           "        ", p.second, "->top += ", p.first, ".len * ", flsz, ";\n");
+                }
             } else {
                 Append(b, "        ", gn, ".base = ", stk, "->top;\n",
                        "        ", gn, ".len = *(gs_i64 *)img;\n",

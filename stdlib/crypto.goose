@@ -88,11 +88,12 @@ pure fn sha256(msg: const u8[:]) -> u8[32] {
     return sha256_finish(SHA256_IV, msg, msg.len);
 }
 
-// Fast hex encoder powered by `swar::lut16` (`pshufb` 16 bytes -> 32 hex chars per call).
+// Fast hex encoder powered by `swar::lut16` (`pshufb` 16 bytes -> 32 hex chars directly into `out`).
 fn to_hex(bytes: const u8[:], out: u8[>..]&) {
     let hex_lut = "0123456789abcdef";
+    let start = out.len;
+    out.resize(start + bytes.len * 2, 0);
     var nibs: u8[64] = [0; 64];
-    var enc:  u8[64] = [0; 64];
     var i:    i64    = 0;
     while i < bytes.len {
         let chunk = min(32, bytes.len - i);
@@ -101,8 +102,8 @@ fn to_hex(bytes: const u8[:], out: u8[>..]&) {
             nibs[k * 2] = b >> 4;
             nibs[k * 2 + 1] = b & 15;
         }
-        swar::lut16(hex_lut, nibs[..chunk * 2], enc[..chunk * 2]);
-        out.append(enc[..chunk * 2]);
+        let dst = start + i * 2;
+        swar::lut16(hex_lut, nibs[..chunk * 2], out[dst..dst + chunk * 2]);
         i += chunk;
     }
 }
@@ -112,12 +113,21 @@ fn sha256_hex(msg: const u8[:], out: u8[>..]&) {
     to_hex(d[..], out);
 }
 
-// Constant-time byte-slice equality (resistant to timing side channels on MAC/JWT verify).
+// Constant-time byte-slice equality (8-byte SWAR XOR accumulation, timing-side-channel safe).
 pure fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
     if a.len != b.len { return false; }
-    var diff: u8 = 0;
-    for i in 0..a.len { diff |= a[i] ^ b[i]; }
-    return diff == 0;
+    var diff64: u64 = 0;
+    var i:      i64 = 0;
+    while i + 8 <= a.len {
+        diff64 |= load_le64(a, i) ^ load_le64(b, i);
+        i += 8;
+    }
+    var diff8: u8 = 0;
+    while i < a.len {
+        diff8 |= a[i] ^ b[i];
+        i += 1;
+    }
+    return (diff64 | diff8) == 0;
 }
 
 // RFC 2104 HMAC-SHA256 (zero heap allocations).
@@ -179,7 +189,7 @@ fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], payload_out: u8[>..
     let d2_rel = find_byte(token[dot1 + 1..], '.');
     if d2_rel <= 0 { return false; }
     let dot2 = dot1 + 1 + d2_rel;
-    if dot2 + 1 >= token.len || find_byte(token[dot2 + 1..], '.') >= 0 { return false; }
+    if token.len - (dot2 + 1) != 43 || find_byte(token[dot2 + 1..], '.') >= 0 { return false; }
     var hdr: u8[>..] = [];
     if !base64::decode_url(hdr, token[..dot1]) { return false; }
     if !jwt_hdr_is_hs256(hdr) { return false; }

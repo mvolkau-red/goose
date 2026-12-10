@@ -269,18 +269,21 @@ inline bool LoadSource(const string &path, string &dest) {
 // hold a file just written, so access/sharing errors are retried.
 inline std::error_code RenamePath(const string &from, const string &to) {
     std::error_code ec;
-    for (int wait = 1;; wait *= 2) {
-        filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
-        #ifdef _WIN32
+    #ifdef _WIN32
+        for (int wait = 1;; wait *= 2) {
+            filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
             auto held = ec.category() == std::system_category() &&
                         (ec.value() == 5 || ec.value() == 32);
             if (held && wait <= 1024) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(wait));
                 continue;
             }
-        #endif
+            return ec;
+        }
+    #else
+        filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
         return ec;
-    }
+    #endif
 }
 
 // Writes `text` to `path`, creating parent directories as needed. False on failure.

@@ -1373,7 +1373,7 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
         auto src = cg.GenPtr(rhs, &srcstk);
         auto nn = cg.T();
         cg.L("int64_t ", nn, " = (int64_t)*(gs_u32 *)(", src, " + 4);");
-        cg.L("if (", nn, " > ", cg.LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
+        cg.L("if (GS_UNLIKELY(", nn, " > ", cg.LimitedCap(lv), ")) gs_abort(GS_E_CAPACITY, ",
              cg.LocArgs(line), ");");
         cg.L("*(gs_u32 *)((", lv.s, ") + 4) = (uint32_t)", nn, ";");
         cg.L("GS_MEMCPY((", lv.s, ") + 8, ", src, " + 8, (size_t)(", nn, " * ",

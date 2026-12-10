@@ -3564,7 +3564,7 @@ struct Parser {
 };
 
 // Creates a synthetic source entry and Parser configured for parsing snippets inside `sf`.
-static Parser MakeSnippetParser(Ast &ast, SFunction *sf, string tag, string code) {
+inline Parser MakeSnippetParser(Ast &ast, SFunction *sf, string tag, string code) {
     auto saved = std::make_unique<string>(std::move(code));
     int fidx = (int)ast.sources.size();
     ast.sources.emplace_back(cat("<", tag, ":", sf->qname, ">"), std::move(saved));
@@ -3578,7 +3578,7 @@ static Parser MakeSnippetParser(Ast &ast, SFunction *sf, string tag, string code
 // Wraps every exit of `sf->body` (returns, match-arm returns, tail expression, and void
 // fallthrough) with statements produced by `emit_stmts(out)`. Skips nested functions/lambdas.
 template<typename EmitStmts, typename MakeTmpName>
-static bool WrapFnExits(Ast &ast, SFunction *sf, EmitStmts &&emit_stmts, MakeTmpName &&make_tmp,
+inline bool WrapFnExits(Ast &ast, SFunction *sf, EmitStmts &&emit_stmts, MakeTmpName &&make_tmp,
                         bool skip_trailing_ret_fallthrough) {
     bool ok = true;
     auto wrap_val = [&](Node *val) -> Node * {

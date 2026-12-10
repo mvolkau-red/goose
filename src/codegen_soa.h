@@ -115,6 +115,45 @@ GOOSE_IMPL void CodeGen::EmitColsCopy(TypeExpr *arr, const string &hdr, const st
           ", (size_t)((", srclen, ") * ", ci.sz[k], "));");
 }
 
+// Serializes an soa array's columns contiguously onto `stk` (column-major) for
+// thread spawn packets and queue/mailbox messages.
+GOOSE_IMPL void CodeGen::EmitColsPack(TypeExpr *arr, const string &srcbase,
+                                      const string &srclen, const string &stk) {
+    auto &ci = Cols(arr->arr->sub);
+    auto b = T(), n = T();
+    L("uint8_t *", b, " = (uint8_t *)(", srcbase, ");");
+    L("int64_t ", n, " = ", srclen, ";");
+    for (size_t k = 0; k < ci.fld.size(); k++) {
+        L("if (", n, ") { GS_MEMCPY(", Top(stk), ", ", ColPtr(b, (int)k),
+          ", (size_t)(", n, " * ", ci.sz[k], ")); }");
+        Bump(stk, cat("(", n, " * ", ci.sz[k], ")"));
+    }
+}
+
+// Places an soa array's columns at `at` and unpacks `cntexpr` column-major rows
+// from `srcptr` without advancing the stack's top (columns copied last-to-first
+// for guard-page fault symmetry). `hdr` may be empty when returning directly.
+GOOSE_IMPL void CodeGen::EmitColsUnpack(string &out, const string &pad, TypeExpr *arr,
+                                        const string &hdr, const string &cnt, const string &at,
+                                        const string &srcptr, const string &cntexpr) {
+    auto &ci = Cols(arr->arr->sub);
+    Append(out, pad, "uint8_t *gs_cb = gs_cols_place(", at, ", ", ci.fld.size(), ", ",
+           ci.szname, ", 1);\n");
+    if (!hdr.empty()) Append(out, pad, hdr, ".base = gs_cb;\n");
+    Append(out, pad, "int64_t gs_cn = ", cntexpr, ";\n",
+           pad, cnt, " = gs_cn;\n",
+           pad, "if (gs_cn) {\n",
+           pad, "    const uint8_t *gs_cp = ", srcptr, ";\n");
+    int64_t off_sum = 0;
+    vector<int64_t> col_off(ci.fld.size(), 0);
+    for (size_t k = 0; k < ci.fld.size(); k++) { col_off[k] = off_sum; off_sum += ci.sz[k]; }
+    for (auto k = (int)ci.fld.size() - 1; k >= 0; k--) {
+        Append(out, pad, "    GS_MEMCPY(", ColPtr("gs_cb", k),
+               ", gs_cp + gs_cn * ", col_off[k], ", (size_t)(gs_cn * ", ci.sz[k], "));\n");
+    }
+    Append(out, pad, "}\n");
+}
+
 // What a scope that declares the value of type t, whose header's base is
 // `base` and which starts at the top of `stk`, restores the stack to: the top
 // as it is now, where the value's columns are placed higher up than that.

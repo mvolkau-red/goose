@@ -385,10 +385,10 @@ GOOSE_IMPL string CodeGen::Sanitize(string_view ns, string_view name) {
 }
 
 GOOSE_IMPL string CodeGen::Unique(string base) {
-    if (!used.count(base)) { used.insert(base); return base; }
+    if (!used.count(base) && !allfnused.count(base)) { used.insert(base); return base; }
     for (auto n = 2;; n++) {
         auto s = cat(base, "_", n);
-        if (!used.count(s)) { used.insert(s); return s; }
+        if (!used.count(s) && !allfnused.count(s)) { used.insert(s); return s; }
     }
 }
 

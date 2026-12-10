@@ -586,19 +586,56 @@ fn binary_search<T, F>(xs: T[:], v: T) -> i64, bool {
     return lo, lo < xs.len && !F(v, xs[lo]);
 }
 
-// Byte-slice substring search using hardware SIMD `find_byte` (`memchr`) for first-byte jumps.
+// Byte-slice substring search using hardware SIMD `find_byte` (`memchr`) + last-byte filter.
 pure fn find_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
     if sub.len == 0 { return 0; }
     if sub.len > xs.len { return -1; }
-    let limit = xs.len - sub.len + 1;
     let first = sub[0];
+    if sub.len == 1 { return find_byte(xs, first); }
+    let limit = xs.len - sub.len + 1;
+    let last_idx = sub.len - 1;
+    let last = sub[last_idx];
     var i: i64 = 0;
     while i < limit {
         let hit = find_byte(xs[i..limit], first);
         if hit < 0 { return -1; }
         i += hit;
-        if xs[i..i + sub.len] == sub { return i; }
+        if xs[i + last_idx] == last && xs[i..i + sub.len] == sub { return i; }
         i += 1;
+    }
+    return -1;
+}
+
+// Last occurrence of byte `b` in `xs`, -1 if none (16-byte SIMD backward scan).
+pure fn rfind_byte(xs: const u8[:], b: u8) -> i64 {
+    var i = xs.len;
+    while i >= 16 {
+        i -= 16;
+        let m = match_byte16(xs, i, b);
+        if m != 0 { return i + (63 - clz(m)); }
+    }
+    while i > 0 {
+        i -= 1;
+        if xs[i] == b { return i; }
+    }
+    return -1;
+}
+
+// Concrete byte-slice overloads: dispatch to SIMD `find_bytes` / `rfind_byte`.
+pure fn find(xs: const u8[:], sub: const u8[:]) -> i64 { return find_bytes(xs, sub); }
+pure fn rfind(xs: const u8[:], sub: const u8[:]) -> i64 {
+    if sub.len == 0 { return xs.len; }
+    if sub.len > xs.len { return -1; }
+    let first = sub[0];
+    if sub.len == 1 { return rfind_byte(xs, first); }
+    let last_idx = sub.len - 1;
+    let last = sub[last_idx];
+    var end = xs.len - sub.len + 1;
+    while end > 0 {
+        let hit = rfind_byte(xs[..end], first);
+        if hit < 0 { return -1; }
+        if xs[hit + last_idx] == last && xs[hit..hit + sub.len] == sub { return hit; }
+        end = hit;
     }
     return -1;
 }
@@ -775,17 +812,19 @@ fn reverse<T>(xs: T[:]) {
     }
 }
 
-// ASCII, in place.
-fn to_lower(s: u8[:]) {
-    for &c in s {
+// ASCII, in place (auto-vectorized via `simd fn`).
+simd fn to_lower(s: u8[:]) {
+    for i in 0..s.len {
+        let c = s[i];
         let mask: u8 = if c >= 'A' && c <= 'Z' { 32 } else { 0 };
-        c |= mask;
+        s[i] = c | mask;
     }
 }
-fn to_upper(s: u8[:]) {
-    for &c in s {
+simd fn to_upper(s: u8[:]) {
+    for i in 0..s.len {
+        let c = s[i];
         let mask: u8 = if c >= 'a' && c <= 'z' { 32 } else { 0 };
-        c ^= mask;
+        s[i] = c ^ mask;
     }
 }
 
@@ -1378,14 +1417,23 @@ fn format_uint<B>(out: B&, v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' 
     }
     var digits: u8[..64] = [];
     var x = v;
-    if x == 0 { digits.push('0'); }
-    let b = base as u64;
-    while x > 0 {
-        let d = (x % b) as i64;
-        var c: u8 = 0;
-        if d < 10 { c = ('0' + d) as u8; } else { c = ('a' + d - 10) as u8; }
-        digits.push(c);
-        x = x / b;
+    if x == 0 {
+        digits.push('0');
+    } else if base == 16 {
+        let hex = "0123456789abcdef";
+        while x > 0 {
+            digits.push(hex[(x & 15) as! i64]);
+            x >>= 4;
+        }
+    } else {
+        let b = base as u64;
+        while x > 0 {
+            let d = (x % b) as i64;
+            var c: u8 = 0;
+            if d < 10 { c = ('0' + d) as u8; } else { c = ('a' + d - 10) as u8; }
+            digits.push(c);
+            x = x / b;
+        }
     }
     var padn = width - digits.len;
     while padn > 0 {
@@ -1590,6 +1638,36 @@ fn parse_digit(c: u8, base: i64) -> i64 {
     return d;
 }
 
+pure fn std_is_eight_digits(w: u64) -> bool {
+    return ((w & 0xF0F0F0F0F0F0F0F0)
+            | (((w + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4))
+           == 0x3333333333333333;
+}
+pure fn std_parse_eight_digits(w: u64) -> u64 {
+    var v = w - 0x3030303030303030;
+    v = (v * 10 + (v >> 8)) & 0x00FF00FF00FF00FF;
+    v = (v * 100 + (v >> 16)) & 0x0000FFFF0000FFFF;
+    return (v * 10000 + (v >> 32)) & 0x00000000FFFFFFFF;
+}
+
+inline fn parse_dec_u64(s: const u8[:], i0: i64) -> u64, bool {
+    var i = i0;
+    var u: u64 = 0;
+    while i + 8 <= s.len {
+        let w = load_le64(s, i);
+        if !std_is_eight_digits(w) { return 0, false; }
+        u = u * 100000000 + std_parse_eight_digits(w);
+        i += 8;
+    }
+    while i < s.len {
+        let d = (s[i] - '0') as u64;
+        if d > 9 { return 0, false; }
+        u = u * 10 + d;
+        i += 1;
+    }
+    return u, true;
+}
+
 // An optionally signed whole-string integer; false on anything else,
 // including a value outside i64 or a base outside 2..36.
 fn parse_int(s: u8[:], base: i64 = 10) -> i64, bool {
@@ -1601,16 +1679,12 @@ fn parse_int(s: u8[:], base: i64 = 10) -> i64, bool {
         i = 1;
     }
     if i >= s.len { return 0, false; }
-    // Up to 18 decimal digits cannot overflow, so they need no test per digit.
+    // Up to 18 decimal digits cannot overflow, so they need no test per digit (SWAR 8-digit chunks).
     if base == 10 && s.len - i <= 18 {
-        var u = 0;
-        while i < s.len {
-            let d = s[i] as i64 - '0';
-            if (d as! u64) > 9 { return 0, false; }
-            u = u * 10 + d;
-            i += 1;
-        }
-        return if neg { -u } else { u }, true;
+        let u, ok = parse_dec_u64(s, i);
+        if !ok { return 0, false; }
+        let ui = u as! i64;
+        return if neg { -ui } else { ui }, true;
     }
     // The magnitude accumulates as a negative number: -2^63 has no positive
     // counterpart, while every other magnitude has a negative one. `d < base`
@@ -1639,6 +1713,10 @@ fn parse_uint(s: u8[:], base: i64 = 10) -> u64, bool {
     var i = 0;
     if s.len > 0 && s[0] == '+' { i = 1; }
     if i >= s.len { return 0, false; }
+    // Up to 19 decimal digits cannot overflow u64 (10^19 - 1 < 2^64 - 1): zero division!
+    if base == 10 && s.len - i <= 19 {
+        return parse_dec_u64(s, i);
+    }
     let max: u64 = 18446744073709551615;
     var v: u64 = 0;
     while i < s.len {
@@ -1675,10 +1753,15 @@ fn parse_flt(s: u8[:]) -> f64, bool {
     }
     // The significant digits as one integer, with the decimal exponent
     // adjusted for the digits after the point, so the value is
-    // mant * 10^exp10. One test per digit (the u8 subtraction wraps below
-    // '0'), and the digits are counted from positions.
+    // mant * 10^exp10. SWAR 8-digit chunks while within 19 digits.
     let start = i;
     var mant: u64 = 0;
+    while i + 8 <= s.len && i - start <= 11 {
+        let w = load_le64(s, i);
+        if !std_is_eight_digits(w) { break; }
+        mant = mant * 100000000 + std_parse_eight_digits(w);
+        i += 8;
+    }
     while i < s.len {
         let d = s[i] - '0';
         if d >= 10 { break; }
@@ -1691,6 +1774,12 @@ fn parse_flt(s: u8[:]) -> f64, bool {
     if i < s.len && s[i] == '.' {
         i += 1;
         let fstart = i;
+        while i + 8 <= s.len && digits + (i - fstart) <= 11 {
+            let w = load_le64(s, i);
+            if !std_is_eight_digits(w) { break; }
+            mant = mant * 100000000 + std_parse_eight_digits(w);
+            i += 8;
+        }
         while i < s.len {
             let d = s[i] - '0';
             if d >= 10 { break; }
@@ -1961,31 +2050,9 @@ fn format_replaced(out: u8[>..]&, s: u8[:], old: u8[:], with: u8[:]) {
     out.append(s[start..]);
 }
 
-// Whether s is valid UTF-8 (Unicode Table 3-7, as each_utf8 decodes it: no
-// overlong forms, surrogates or values above U+10FFFF). ASCII is passed 16
-// bytes at a time by word tests; the rest one sequence at a time.
-fn valid_utf8(s: u8[:]) -> bool {
-    var i = 0;
-    loop {
-        while i <= s.len - 16 && (load_le64(s, i) | load_le64(s, i + 8)) & 0x8080808080808080 == 0 {
-            i += 16;
-        }
-        if i >= s.len { return true; }
-        let c = s[i];
-        if c < 0x80 { i += 1; continue; }
-        var k = 0;
-        var lo: u8 = 0x80;
-        var hi: u8 = 0xBF;
-        if c >= 0xC2 && c <= 0xDF { k = 2; }
-        else if c >= 0xE0 && c <= 0xEF { k = 3; if c == 0xE0 { lo = 0xA0; } else if c == 0xED { hi = 0x9F; } }
-        else if c >= 0xF0 && c <= 0xF4 { k = 4; if c == 0xF0 { lo = 0x90; } else if c == 0xF4 { hi = 0x8F; } }
-        else { return false; }
-        if i + k > s.len { return false; }
-        if s[i + 1] < lo || s[i + 1] > hi { return false; }
-        for j in 2..k { if s[i + j] < 0x80 || s[i + j] > 0xBF { return false; } }
-        i += k;
-    }
-}
+// Whether s is valid UTF-8 (Unicode Table 3-7: no overlong forms, surrogates
+// or values above U+10FFFF). Backed by Keiser-Lemire 3-table SIMD `gs_valid_utf8`.
+pure extern fn valid_utf8(s: const u8[:]) -> bool = "gs_valid_utf8";
 
 // F(codepoint) for each UTF-8 sequence. Malformed bytes yield 0xFFFD, one
 // for each maximal subpart, as Unicode (§3.9) and the WHATWG decoder count
@@ -2212,15 +2279,16 @@ fn float_text::eisel_lemire(mant: u64, exp10: i64) -> f64, bool {
         exp2++;
     }
     guard exp2 >= 1 && exp2 < 0x7FF else { return 0.0, false; }
-    return ldexp(r, (exp2 - 1075) as! i32), true;
+    return f64_from_bits(((exp2 as! u64) << 52) | (r & 0x000FFFFFFFFFFFFF)), true;
 }
 
 // -- exact rounding
 
 // The C library's split of a double into a fraction in [0.5, 1) and a power
-// of two, and its inverse.
+// of two, its inverse, and bit-level IEEE-754 assembly.
 extern fn float_text::frexp(x: f64, e: i32&) -> f64;
 extern fn float_text::ldexp(x: f64, e: i32) -> f64;
+pure extern fn float_text::f64_from_bits(bits: u64) -> f64 = "gs_f64_from_bits";
 
 // The digits of the shortest form of x, finite and not zero, by magnitude:
 // the runtime's own, what print writes, into out, which holds at least 17.
@@ -2777,11 +2845,12 @@ fn eytzinger_lower_bound(eyt: const i64[:], key: i64) -> i64 {
 }
 
 // Generic 8-bit LSD Radix Sort for unsigned integers (`u32`, `u64`):
-// single-pass multi-histogram + skips constant byte lanes.
+// single-pass multi-histogram (`u32` bins halve L1d stack) + skips constant byte lanes.
 fn radix_sort_uint<T>(a: T[:], passes: i64) {
     let n = a.len;
     if n <= 1 { return; }
-    var hist:    i64[2048] = [0; 2048];
+    assert(n < 2147483648);
+    var hist:    u32[2048] = [0; 2048];
     var or_all:  T         = 0;
     var and_all: T         = ~0;
     for x in a {
@@ -2800,19 +2869,21 @@ fn radix_sort_uint<T>(a: T[:], passes: i64) {
         let shift = (pass * 8) as! T;
         if ((diff >> shift) & 255) != 0 {
             let base = pass * 256;
-            var sum: i64 = 0;
+            var sum: u32 = 0;
             for b in 0..256 { let c = hist[base + b]; hist[base + b] = sum; sum += c; }
             if in_a {
                 for x in a {
                     let b = base + ((x >> shift) & 255) as! i64;
-                    tmp[hist[b]] = x;
-                    hist[b] += 1;
+                    let dst = hist[b] as i64;
+                    tmp[dst] = x;
+                    hist[b] = (dst + 1) as! u32;
                 }
             } else {
                 for x in tmp {
                     let b = base + ((x >> shift) & 255) as! i64;
-                    a[hist[b]] = x;
-                    hist[b] += 1;
+                    let dst = hist[b] as i64;
+                    a[dst] = x;
+                    hist[b] = (dst + 1) as! u32;
                 }
             }
             in_a = !in_a;
@@ -2823,3 +2894,16 @@ fn radix_sort_uint<T>(a: T[:], passes: i64) {
 
 fn radix_sort_u32(a: u32[:]) { radix_sort_uint(a, 4); }
 fn radix_sort_u64(a: u64[:]) { radix_sort_uint(a, 8); }
+
+fn radix_sort_signed<S, U>(a: S[:], passes: i64, sign_bit: U) {
+    let n = a.len;
+    if n <= 1 { return; }
+    var keys: U[>..] = [];
+    keys.resize(n, 0);
+    for i in 0..n { keys[i] = (a[i] as! U) ^ sign_bit; }
+    radix_sort_uint(keys[..], passes);
+    for i in 0..n { a[i] = (keys[i] ^ sign_bit) as! S; }
+}
+
+fn radix_sort_i32(a: i32[:]) { radix_sort_signed<i32, u32>(a, 4, 0x80000000); }
+fn radix_sort_i64(a: i64[:]) { radix_sort_signed<i64, u64>(a, 8, 0x8000000000000000); }

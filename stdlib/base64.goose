@@ -112,34 +112,98 @@ simd fn decode(out: u8[>..]&, src: const u8[:]) -> bool {
     return valid;
 }
 
-// RFC 4648 §5 Base64URL without '=' padding (reuses SIMD `encode`).
-fn encode_url(out: u8[>..]&, src: const u8[:]) {
+fn symbol_url(b: u8) -> u8 {
+    var d: u8 = 'A';
+    if b >= 26 { d = 'a' - 26; }
+    if b >= 52 { d = 252; }             // '0' - 52
+    if b == 62 { d = 239; }             // '-' - 62
+    if b == 63 { d = 32; }              // '_' - 63
+    return b + d;
+}
+
+fn value_url(c: u8) -> u8 {
+    var v = INVALID;
+    if c - 'A' < 26 { v = c - 'A'; }
+    if c - 'a' < 26 { v = c - 'a' + 26; }
+    if c - '0' < 10 { v = c - '0' + 52; }
+    if c == '-' { v = 62; }
+    if c == '_' { v = 63; }
+    return v;
+}
+
+// Single-pass zero-alloc RFC 4648 §5 Base64URL without '=' padding (SIMD auto-vectorized).
+simd fn encode_url(out: u8[>..]&, src: const u8[:]) {
+    let rem = src.len % 3;
+    let out_add = (src.len / 3) * 4 + (if rem == 0 { 0 } else { rem + 1 });
     let start = out.len;
-    encode(out, src);
-    while out.len > start && out[out.len - 1] == '=' { out.resize(out.len - 1); }
-    for i in start..out.len {
-        if out[i] == '+' { out[i] = '-'; }
-        else if out[i] == '/' { out[i] = '_'; }
+    out.resize(start + out_add, 0);
+    let dst = out[start..];
+    var s = src;
+    var d = dst;
+    while s.len >= 3 && d.len >= 4 {
+        d[0] = symbol_url(s[0] >> 2);
+        d[1] = symbol_url((s[0] & 3) << 4 | s[1] >> 4);
+        d[2] = symbol_url((s[1] & 15) << 2 | s[2] >> 6);
+        d[3] = symbol_url(s[2] & 63);
+        s = s[3..];
+        d = d[4..];
+    }
+    if s.len == 1 && d.len >= 2 {
+        d[0] = symbol_url(s[0] >> 2);
+        d[1] = symbol_url((s[0] & 3) << 4);
+    } else if s.len == 2 && d.len >= 3 {
+        d[0] = symbol_url(s[0] >> 2);
+        d[1] = symbol_url((s[0] & 3) << 4 | s[1] >> 4);
+        d[2] = symbol_url((s[1] & 15) << 2);
     }
 }
 
-// RFC 4648 §5 Base64URL without '=' padding, enforcing §3.5 canonical trailing zero bits.
-fn decode_url(out: u8[>..]&, src: const u8[:]) -> bool {
+// Single-pass zero-alloc RFC 4648 §5 Base64URL decode without '=' padding,
+// enforcing §3.5 canonical trailing zero bits (SIMD auto-vectorized).
+simd fn decode_url(out: u8[>..]&, src: const u8[:]) -> bool {
     let rem = src.len % 4;
     if rem == 1 { return false; }
-    var tmp: u8[>..] = [];
-    tmp.resize(src.len + (if rem > 0 { 4 - rem } else { 0 }), '=');
-    for i in 0..src.len {
-        let c = src[i];
-        if c == '+' || c == '/' || c == '=' { return false; }
-        tmp[i] = if c == '-' { '+' } else if c == '_' { '/' } else { c };
+    let full = src.len - rem;
+    let extra = if rem == 0 { 0 } else { rem - 1 };
+    let start = out.len;
+    out.resize(start + (full / 4) * 3 + extra, 0);
+    let dst = out[start..];
+    var s = src[..full];
+    var o = dst;
+    var seen: u8 = 0;
+    while s.len >= 4 && o.len >= 3 {
+        let a = value_url(s[0]);
+        let b = value_url(s[1]);
+        let c = value_url(s[2]);
+        let d = value_url(s[3]);
+        seen |= a | b | c | d;
+        o[0] = a << 2 | b >> 4;
+        o[1] = b << 4 | c >> 2;
+        o[2] = c << 6 | d;
+        s = s[4..];
+        o = o[3..];
     }
-    if rem == 2 {
-        let b = value(tmp[src.len - 1]);
-        if b == INVALID || (b & 15) != 0 { return false; }
-    } else if rem == 3 {
-        let c = value(tmp[src.len - 1]);
-        if c == INVALID || (c & 3) != 0 { return false; }
+    var valid = seen != INVALID;
+    if valid && rem > 0 {
+        let tail = src[full..];
+        let a = value_url(tail[0]);
+        let b = value_url(tail[1]);
+        if rem == 2 {
+            if (a | b) == INVALID || (b & 15) != 0 {
+                valid = false;
+            } else if o.len >= 1 {
+                o[0] = a << 2 | b >> 4;
+            }
+        } else {
+            let c = value_url(tail[2]);
+            if (a | b | c) == INVALID || (c & 3) != 0 {
+                valid = false;
+            } else if o.len >= 2 {
+                o[0] = a << 2 | b >> 4;
+                o[1] = b << 4 | c >> 2;
+            }
+        }
     }
-    return decode(out, tmp);
+    if !valid { out.resize(start); }
+    return valid;
 }

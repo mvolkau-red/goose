@@ -87,22 +87,43 @@ fn each_set<F>(m: const mask&) {
     }
 }
 
-// APL/BQN `where` (⍸): appends 0-based indices of all set bits into `out` using
-// 4-way unrolled tzcnt/blsr extraction (zero pre-clear memset, single pass).
+// APL/BQN `where` (⍸): pre-resizes `out` once by `count(m)` and writes 0-based
+// set-bit indices directly with 4-way unrolled tzcnt/blsr (zero per-bit cap checks).
 fn where(m: const mask&, out: u32[>..]&) {
     assert(tail_clear(m));
     assert(m.len <= 4294967295);
+    let total = count(m);
+    if total == 0 { return; }
+    var p = out.len;
+    out.resize(p + total, 0);
     for wi in m.words.len {
         var w = m.words[wi];
         let base = (wi * 64) as! u32;
         while w != 0 {
-            out.push(base + (ctz(w) as! u32)); w &= w - 1;
+            out[p] = base + (ctz(w) as! u32); p += 1; w &= w - 1;
             if w == 0 { break; }
-            out.push(base + (ctz(w) as! u32)); w &= w - 1;
+            out[p] = base + (ctz(w) as! u32); p += 1; w &= w - 1;
             if w == 0 { break; }
-            out.push(base + (ctz(w) as! u32)); w &= w - 1;
+            out[p] = base + (ctz(w) as! u32); p += 1; w &= w - 1;
             if w == 0 { break; }
-            out.push(base + (ctz(w) as! u32)); w &= w - 1;
+            out[p] = base + (ctz(w) as! u32); p += 1; w &= w - 1;
+        }
+    }
+}
+
+// Fast byte specialization of APL/BQN `compress` (/): single pre-resize + direct stores.
+fn compress(m: const mask&, src: const u8[:], dst: u8[>..]&) {
+    assert(tail_clear(m));
+    assert(m.len == src.len);
+    let total = count(m);
+    if total == 0 { return; }
+    var p = dst.len;
+    dst.resize(p + total, 0);
+    for wi in m.words.len {
+        var w = m.words[wi];
+        let base = wi * 64;
+        while w != 0 {
+            dst[p] = src[base + ctz(w)]; p += 1; w &= w - 1;
         }
     }
 }

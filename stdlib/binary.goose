@@ -222,35 +222,41 @@ fn subreader(r: Reader&, size: i64) -> Reader, bool {
 fn write_u8(out: u8[>..]&, v: u8) { out.push(v); }
 fn write_i8(out: u8[>..]&, v: i8) { out.push(v as! u8); }
 fn write_u16le(out: u8[>..]&, v: u16) {
-    out.push(v as! u8);
-    out.push((v >> 8) as! u8);
+    var b: u8[2] = [v as! u8, (v >> 8) as! u8];
+    out.append(b[..]);
 }
 fn write_i16le(out: u8[>..]&, v: i16) { write_u16le(out, v as! u16); }
 fn write_u32le(out: u8[>..]&, v: u32) {
-    write_u16le(out, v as! u16);
-    write_u16le(out, (v >> 16) as! u16);
+    var b: u8[4] = [v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8];
+    out.append(b[..]);
 }
 fn write_i32le(out: u8[>..]&, v: i32) { write_u32le(out, v as! u32); }
 fn write_u64le(out: u8[>..]&, v: u64) {
-    write_u32le(out, v as! u32);
-    write_u32le(out, (v >> 32) as! u32);
+    var b: u8[8] = [
+        v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8,
+        (v >> 32) as! u8, (v >> 40) as! u8, (v >> 48) as! u8, (v >> 56) as! u8,
+    ];
+    out.append(b[..]);
 }
 fn write_i64le(out: u8[>..]&, v: i64) { write_u64le(out, v as! u64); }
 fn write_f32le(out: u8[>..]&, v: f32) { write_u32le(out, bits_of_f32(v)); }
 fn write_f64le(out: u8[>..]&, v: f64) { write_u64le(out, bits_of_f64(v)); }
 fn write_u16be(out: u8[>..]&, v: u16) {
-    out.push((v >> 8) as! u8);
-    out.push(v as! u8);
+    var b: u8[2] = [(v >> 8) as! u8, v as! u8];
+    out.append(b[..]);
 }
 fn write_i16be(out: u8[>..]&, v: i16) { write_u16be(out, v as! u16); }
 fn write_u32be(out: u8[>..]&, v: u32) {
-    write_u16be(out, (v >> 16) as! u16);
-    write_u16be(out, v as! u16);
+    var b: u8[4] = [(v >> 24) as! u8, (v >> 16) as! u8, (v >> 8) as! u8, v as! u8];
+    out.append(b[..]);
 }
 fn write_i32be(out: u8[>..]&, v: i32) { write_u32be(out, v as! u32); }
 fn write_u64be(out: u8[>..]&, v: u64) {
-    write_u32be(out, (v >> 32) as! u32);
-    write_u32be(out, v as! u32);
+    var b: u8[8] = [
+        (v >> 56) as! u8, (v >> 48) as! u8, (v >> 40) as! u8, (v >> 32) as! u8,
+        (v >> 24) as! u8, (v >> 16) as! u8, (v >> 8) as! u8, v as! u8,
+    ];
+    out.append(b[..]);
 }
 fn write_i64be(out: u8[>..]&, v: i64) { write_u64be(out, v as! u64); }
 fn write_f32be(out: u8[>..]&, v: f32) { write_u32be(out, bits_of_f32(v)); }
