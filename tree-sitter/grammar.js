@@ -176,7 +176,7 @@ module.exports = grammar({
     const_if_top: $ => seq(
       $._const_if_head,
       '{', repeat($._top_level_item), '}',
-      repeat(seq('else', $._const_if_head, '{', repeat($._top_level_item), '}')),
+      repeat(seq('else', $._const_else_if_head, '{', repeat($._top_level_item), '}')),
       optional(seq('else', '{', repeat($._top_level_item), '}')),
     ),
 
@@ -257,7 +257,7 @@ module.exports = grammar({
     ),
 
     const_requires_clause: $ => seq(
-      'const',
+      choice('const', '#'),
       'requires',
       field('condition', $._const_condition),
       optional(seq(',', field('message', $.string_literal))),
@@ -276,7 +276,7 @@ module.exports = grammar({
     const_if_fields: $ => seq(
       $._const_if_head,
       field('consequence', $.field_declaration_list),
-      repeat(seq('else', $._const_if_head, field('consequence', $.field_declaration_list))),
+      repeat(seq('else', $._const_else_if_head, field('consequence', $.field_declaration_list))),
       optional(seq('else', field('alternative', $.field_declaration_list))),
     ),
 
@@ -582,7 +582,7 @@ module.exports = grammar({
     const_for_statement: $ => seq($._const_for_head, field('body', $.block)),
 
     _const_for_head: $ => seq(
-      'const',
+      choice('const', '#'),
       'for',
       '<',
       commaSep1(field('name', $.identifier)),
@@ -605,20 +605,20 @@ module.exports = grammar({
     const_if_statement: $ => seq(
       $._const_if_head,
       field('consequence', $.block),
-      repeat(seq('else', $._const_if_head, field('consequence', $.block))),
+      repeat(seq('else', $._const_else_if_head, field('consequence', $.block))),
       optional(seq('else', field('alternative', $.block))),
     ),
 
-    _const_if_head: $ => seq('const', 'if', field('condition', $._const_condition)),
+    _const_if_head: $ => seq(choice('const', '#'), 'if', field('condition', $._const_condition)),
+    _const_else_if_head: $ => seq(optional(choice('const', '#')), 'if', field('condition', $._const_condition)),
 
     // A condition that holds in every specialization, or the compile fails
-    // with the message: `const assert c, "message";`.
+    // with the message: `const assert c, "message";` or `#assert c [, "message"];`.
     const_assert_statement: $ => seq(
-      'const',
+      choice('const', '#'),
       'assert',
       field('condition', $._const_condition),
-      ',',
-      field('message', $.string_literal),
+      optional(seq(',', field('message', $.string_literal))),
       ';',
     ),
 
@@ -896,7 +896,7 @@ module.exports = grammar({
     const_if_initializer: $ => seq(
       $._const_if_head,
       field('consequence', $.initializer_list),
-      repeat(seq('else', $._const_if_head, field('consequence', $.initializer_list))),
+      repeat(seq('else', $._const_else_if_head, field('consequence', $.initializer_list))),
       optional(seq('else', field('alternative', $.initializer_list))),
     ),
 
@@ -924,7 +924,7 @@ module.exports = grammar({
     const_if_arms: $ => seq(
       $._const_if_head,
       $._arm_list,
-      repeat(seq('else', $._const_if_head, $._arm_list)),
+      repeat(seq('else', $._const_else_if_head, $._arm_list)),
       optional(seq('else', $._arm_list)),
     ),
 

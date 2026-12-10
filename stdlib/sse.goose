@@ -77,6 +77,110 @@ fn datastar_query_signals(query: const u8[:], out: u8[>..]&) -> bool {
     return http::query_param(query, "datastar", out);
 }
 
+// Zero-alloc parser for Datastar's `datastar={"count":N}` query parameter (dragrace contract):
+// accepts optional whitespace, extra JSON keys, and uint32 count values (0..4294967295).
+fn datastar_parse_count(query: const u8[:], scratch: u8[>..]&) -> i64, bool {
+    if query.len == 0 || query.len > 1024 { return 0, false; }
+    scratch.clear();
+    if !http::query_param(query, "datastar", scratch) { return 0, false; }
+    let s = scratch[..];
+    var pos: i64 = 0;
+    while pos < s.len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n') { pos += 1; }
+    if pos >= s.len || s[pos] != '{' { return 0, false; }
+    pos += 1;
+    var found = false;
+    var val: i64 = 0;
+    while pos < s.len {
+        while pos < s.len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n' || s[pos] == ',') { pos += 1; }
+        if pos >= s.len || s[pos] == '}' { break; }
+        if s[pos] != '"' { return 0, false; }
+        let ks = pos + 1;
+        pos = ks;
+        while pos < s.len && s[pos] != '"' {
+            if s[pos] == '\\' { pos += 1; }
+            pos += 1;
+        }
+        if pos >= s.len { return 0, false; }
+        let key = s[ks..pos];
+        pos += 1;
+        while pos < s.len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n') { pos += 1; }
+        if pos >= s.len || s[pos] != ':' { return 0, false; }
+        pos += 1;
+        while pos < s.len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n') { pos += 1; }
+        if pos >= s.len { return 0, false; }
+        if key == "count" {
+            let quoted = s[pos] == '"';
+            if quoted { pos += 1; }
+            let vs = pos;
+            while pos < s.len && s[pos] >= '0' && s[pos] <= '9' { pos += 1; }
+            if pos == vs { return 0, false; }
+            let n, ok = parse_uint(s[vs..pos]);
+            if !ok || n > 4294967295 { return 0, false; }
+            if quoted {
+                if pos >= s.len || s[pos] != '"' { return 0, false; }
+                pos += 1;
+            } else if pos < s.len && (s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E') {
+                return 0, false;
+            }
+            val = n as! i64;
+            found = true;
+        } else {
+            // Skip other JSON scalar/string/nested value.
+            if s[pos] == '"' {
+                pos += 1;
+                while pos < s.len && s[pos] != '"' {
+                    if s[pos] == '\\' { pos += 1; }
+                    pos += 1;
+                }
+                if pos >= s.len { return 0, false; }
+                pos += 1;
+            } else if s[pos] == '{' || s[pos] == '[' {
+                var dep: i64 = 1;
+                var in_str = false;
+                pos += 1;
+                while pos < s.len && dep > 0 {
+                    let c = s[pos];
+                    if in_str {
+                        if c == '\\' { pos += 2; continue; }
+                        if c == '"' { in_str = false; }
+                    } else {
+                        if c == '"' { in_str = true; }
+                        else if c == '{' || c == '[' { dep += 1; }
+                        else if c == '}' || c == ']' { dep -= 1; }
+                    }
+                    pos += 1;
+                }
+                if dep != 0 || in_str { return 0, false; }
+            } else {
+                while pos < s.len && s[pos] != ',' && s[pos] != '}' && s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n' { pos += 1; }
+            }
+        }
+    }
+    if pos >= s.len || s[pos] != '}' { return 0, false; }
+    return val, found;
+}
+
+// Single-pass zero-copy dragrace Datastar SSE response (byte-identical to `workloads/sse.txt`):
+// writes all 10 events directly into `out` via `ChunkPort` (when `chunked == true`, HTTP/1.1)
+// or raw SSE body (for HTTP/2 DATA frames), with ZERO intermediate fragment/scratch copies!
+const DATASTAR_LOG_EVENTS: const u8[:] = "event: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 1 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 2 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 3 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 4 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 5 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 6 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 7 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 8 of 8</li>\n\n";
+// Pre-framed single HTTP/1.1 chunk for the 8 static log events (8 * 107 = 856 = 0x358 bytes).
+const DATASTAR_LOG_EVENTS_CHUNKED: const u8[:] = "358\r\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 1 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 2 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 3 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 4 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 5 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 6 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 7 of 8</li>\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Event 8 of 8</li>\n\n\r\n";
+
+fn datastar_write_dragrace_stream(out: u8[>..]&, next_count: i64, chunked: bool) {
+    if chunked {
+        let c0 = http::begin_chunk(out);
+        format(out, "event: datastar-patch-signals\ndata: signals {\"count\":", next_count, "}\n\n",
+               "event: datastar-patch-elements\ndata: elements <span id=\"count\">", next_count, "</span>\n\n");
+        http::end_chunk(c0, out);
+        out.append(DATASTAR_LOG_EVENTS_CHUNKED);
+    } else {
+        format(out, "event: datastar-patch-signals\ndata: signals {\"count\":", next_count, "}\n\n",
+               "event: datastar-patch-elements\ndata: elements <span id=\"count\">", next_count, "</span>\n\n");
+        out.append(DATASTAR_LOG_EVENTS);
+    }
+}
+
 fn dmax_swap(out: u8[>..]&, target: const u8[:], fragment_html: const u8[:], mode: const u8[:] = "morph") {
     assert(find_byte(target, '\r') < 0 && find_byte(target, '\n') < 0);
     assert(find_byte(mode, '\r') < 0 && find_byte(mode, '\n') < 0);

@@ -14,6 +14,37 @@ pure extern fn find_crlf(s: const u8[:]) -> i64 = "gs_http_find_crlf";
 // HTTP/1.1 Zero-Copy Request Parser & Response Writer
 // ============================================================================
 
+// Known standard HTTP/1.1 headers stored in fixed O(1) bitmask + offset slots (Kestrel pattern:
+// zero dynamic `r.hdrs.push()` calls on standard requests, 1-instruction `req_has_header` checks).
+const KH_HOST:            i64 = 0;
+const KH_CONNECTION:      i64 = 1;
+const KH_CONTENT_LENGTH:  i64 = 2;
+const KH_CONTENT_TYPE:    i64 = 3;
+const KH_ACCEPT_ENCODING: i64 = 4;
+const KH_COOKIE:          i64 = 5;
+const KH_AUTHORIZATION:   i64 = 6;
+const KH_IF_NONE_MATCH:   i64 = 7;
+const KH_UPGRADE:         i64 = 8;
+const KH_SEC_WS_KEY:      i64 = 9;
+const KH_COUNT:           i64 = 10;
+
+pure fn match_known_header(name: const u8[:]) -> i64 {
+    return match name.len {
+        4  => if eq_ignore_ascii_case(name, "host") { KH_HOST } else { -1 },
+        6  => if eq_ignore_ascii_case(name, "cookie") { KH_COOKIE } else { -1 },
+        7  => if eq_ignore_ascii_case(name, "upgrade") { KH_UPGRADE } else { -1 },
+        10 => if eq_ignore_ascii_case(name, "connection") { KH_CONNECTION } else { -1 },
+        12 => if eq_ignore_ascii_case(name, "content-type") { KH_CONTENT_TYPE } else { -1 },
+        13 => if eq_ignore_ascii_case(name, "authorization") { KH_AUTHORIZATION }
+              else if eq_ignore_ascii_case(name, "if-none-match") { KH_IF_NONE_MATCH }
+              else { -1 },
+        14 => if eq_ignore_ascii_case(name, "content-length") { KH_CONTENT_LENGTH } else { -1 },
+        15 => if eq_ignore_ascii_case(name, "accept-encoding") { KH_ACCEPT_ENCODING } else { -1 },
+        17 => if eq_ignore_ascii_case(name, "sec-websocket-key") { KH_SEC_WS_KEY } else { -1 },
+        _  => -1,
+    };
+}
+
 soa struct ReqHeader {
     name_off: u32,
     name_len: u16,
@@ -28,28 +59,19 @@ root struct Req {
     query_off:   i64            = 0, query_len: i64 = 0,
     body_off:    i64            = 0, body_len: i64 = 0,
     content_len: i64            = 0,
+    kh_mask:     u32            = 0,
+    kh_off:      u32[10]        = [0; 10],
+    kh_len:      u16[10]        = [0; 10],
     keep_alive:  bool           = true,
     hdrs:        ReqHeader[>..] = [],
 }
 
-// SWAR 8-digit decimal parser + scalar tail.
+// Non-negative decimal parser delegating to `std::parse_uint` (SWAR 8-digit fast path).
 pure fn parse_dec_i64(s: const u8[:]) -> i64, bool {
     if s.len == 0 || s.len > 18 { return 0, false; }
-    var acc: i64 = 0;
-    var i:   i64 = 0;
-    while i + 8 <= s.len {
-        let w = load_le64(s, i);
-        if !swar::is_eight_digits(w) { return 0, false; }
-        acc = acc * 100000000 + (swar::parse_eight_digits(w) as! i64);
-        i += 8;
-    }
-    while i < s.len {
-        let c = s[i];
-        if c < '0' || c > '9' { return 0, false; }
-        acc = acc * 10 + (c - '0');
-        i += 1;
-    }
-    return acc, true;
+    let v, ok = parse_uint(s);
+    if !ok || v > 9223372036854775807 { return 0, false; }
+    return v as! i64, true;
 }
 
 fn req_reset(r: Req&) {
@@ -59,8 +81,9 @@ fn req_reset(r: Req&) {
     r.query_off = 0;  r.query_len = 0;
     r.body_off = 0;   r.body_len = 0;
     r.content_len = 0;
+    r.kh_mask = 0;
     r.keep_alive = true;
-    r.hdrs.clear();
+    if r.hdrs.len > 0 { r.hdrs.clear(); }
 }
 
 // Parses one HTTP/1.1 request from `raw`.
@@ -133,25 +156,33 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         while vend > voff && (raw[vend - 1] == ' ' || raw[vend - 1] == '\t') { vend -= 1; }
         let vlen = vend - voff;
         if nlen > 65535 || vlen > 65535 { return -1; }
-        r.hdrs.push(ReqHeader {
-            name_off: noff as! u32,
-            name_len: nlen as! u16,
-            val_off:  voff as! u32,
-            val_len:  vlen as! u16,
-        });
         let hname = raw[noff..noff + nlen];
         let hval = raw[voff..voff + vlen];
-        if nlen == 14 && eq_ignore_ascii_case(hname, "content-length") {
-            if saw_cl { return -1; }   // reject duplicate CL smuggling (RFC 9112 §6.3)
-            saw_cl = true;
-            let cl, ok = parse_dec_i64(hval);
-            if !ok || cl < 0 || cl > 67108864 { return -1; }
-            r.content_len = cl;
-        } else if nlen == 17 && eq_ignore_ascii_case(hname, "transfer-encoding") {
-            return -1;                 // chunked request decoding is unsupported; reject to prevent RFC 9112 §6.3 smuggling
-        } else if nlen == 10 && eq_ignore_ascii_case(hname, "connection") {
-            if eq_ignore_ascii_case(hval, "close") { r.keep_alive = false; }
-            else if eq_ignore_ascii_case(hval, "keep-alive") { r.keep_alive = true; }
+        let kh = match_known_header(hname);
+        if kh >= 0 {
+            r.kh_mask |= (1 as u32) << (kh as! u32);
+            r.kh_off[kh] = voff as! u32;
+            r.kh_len[kh] = vlen as! u16;
+            if kh == KH_CONTENT_LENGTH {
+                if saw_cl { return -1; }   // reject duplicate CL smuggling (RFC 9112 §6.3)
+                saw_cl = true;
+                let cl, ok = parse_dec_i64(hval);
+                if !ok || cl < 0 || cl > 67108864 { return -1; }
+                r.content_len = cl;
+            } else if kh == KH_CONNECTION {
+                if eq_ignore_ascii_case(hval, "close") { r.keep_alive = false; }
+                else if eq_ignore_ascii_case(hval, "keep-alive") { r.keep_alive = true; }
+            }
+        } else {
+            if nlen == 17 && eq_ignore_ascii_case(hname, "transfer-encoding") {
+                return -1; // chunked request decoding is unsupported; reject to prevent RFC 9112 §6.3 smuggling
+            }
+            r.hdrs.push(ReqHeader {
+                name_off: noff as! u32,
+                name_len: nlen as! u16,
+                val_off:  voff as! u32,
+                val_len:  vlen as! u16,
+            });
         }
         pos = line_end + 2;
     }
@@ -166,7 +197,26 @@ pure fn req_path(raw: const u8[:], r: const Req&) -> const u8[:] { raw[r.path_of
 pure fn req_query(raw: const u8[:], r: const Req&) -> const u8[:] { raw[r.query_off..r.query_off + r.query_len] }
 pure fn req_body(raw: const u8[:], r: const Req&) -> const u8[:] { raw[r.body_off..r.body_off + r.body_len] }
 
+pure fn req_has_header(r: const Req&, kh: i64) -> bool {
+    return kh >= 0 && kh < KH_COUNT && (r.kh_mask & ((1 as u32) << (kh as! u32))) != 0;
+}
+
+pure fn req_known_header(raw: const u8[:], r: const Req&, kh: i64) -> const u8[:] {
+    if !req_has_header(r, kh) { return ""; }
+    let vo = r.kh_off[kh] as i64;
+    let vl = r.kh_len[kh] as i64;
+    return raw[vo..vo + vl];
+}
+
+pure fn accepts_gzip(raw: const u8[:], r: const Req&) -> bool {
+    if !req_has_header(r, KH_ACCEPT_ENCODING) { return false; }
+    let ae = req_known_header(raw, r, KH_ACCEPT_ENCODING);
+    return find(ae, "gzip") >= 0 || find(ae, "GZIP") >= 0;
+}
+
 pure fn req_header(raw: const u8[:], r: const Req&, name: const u8[:]) -> const u8[:] {
+    let kh = match_known_header(name);
+    if kh >= 0 { return req_known_header(raw, r, kh); }
     for i in 0..r.hdrs.len {
         let nl = r.hdrs.name_len[i] as i64;
         if nl != name.len { continue; }
@@ -804,53 +854,154 @@ fn hpack_append_entry(t: const HpackTable&, idx: i64, out: u8[>..]&, with_val: b
     return no, snl, vo, if with_val { svl } else { 0 }, true;
 }
 
-// Formats a non-negative integer into a stack `u8[24]` (2 digits/div via pairs LUT, 0 heap allocs).
+// Encodes a non-negative integer as an HPACK string using a stack `u8[20]` buffer (zero alloc).
 fn hpack_encode_dec_str(out: u8[>..]&, v: i64) {
     assert(v >= 0);
-    let pairs = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-    var digits: u8[24] = [0; 24];
-    var p:      i64    = 24;
-    var x = v;
+    var dig: u8[20] = [0; 20];
+    var n: i64 = 0;
+    var x = v as! u64;
     if x == 0 {
-        p = 23;
-        digits[23] = '0';
+        dig[19] = '0';
+        n = 1;
     } else {
-        while x >= 100 {
-            let rem = (x % 100) * 2;
-            x /= 100;
-            p -= 2;
-            digits[p] = pairs[rem];
-            digits[p + 1] = pairs[rem + 1];
-        }
-        if x >= 10 {
-            let rem = x * 2;
-            p -= 2;
-            digits[p] = pairs[rem];
-            digits[p + 1] = pairs[rem + 1];
-        } else {
-            p -= 1;
-            digits[p] = ('0' + (x as! u8));
+        while x > 0 {
+            n += 1;
+            dig[20 - n] = ('0' + (x % 10)) as! u8;
+            x /= 10;
         }
     }
-    hpack_encode_str(out, digits[p..24]);
+    hpack_encode_str(out, dig[20 - n..20]);
 }
 
-// Encodes a minimal HTTP/2 response header block (`:status`, `content-type`, `content-length`).
+// Pre-baked static HPACK response header prefixes (`:status 200` + common `content-type`).
+const HPACK_200_TEXT: const u8[14] = [0x88, 0x0f, 0x10, 10, 't','e','x','t','/','p','l','a','i','n'];
+const HPACK_200_JSON: const u8[20] = [0x88, 0x0f, 0x10, 16, 'a','p','p','l','i','c','a','t','i','o','n','/','j','s','o','n'];
+const HPACK_200_HTML: const u8[28] = [0x88, 0x0f, 0x10, 24, 't','e','x','t','/','h','t','m','l',';',' ','c','h','a','r','s','e','t','=','u','t','f','-','8'];
+const HPACK_200_SSE:  const u8[21] = [0x88, 0x0f, 0x10, 17, 't','e','x','t','/','e','v','e','n','t','-','s','t','r','e','a','m'];
+const HPACK_CL_NAME:  const u8[2]  = [0x0f, 0x0d]; // literal without indexing, static idx 28 (`content-length`)
+
+// Encodes a minimal HTTP/2 response header block (`:status`, `content-type`, optional `content-length`).
+// Pass `content_len < 0` to omit `content-length` (e.g. HTTP/2 streaming SSE).
 fn hpack_encode_response(out: u8[>..]&, status: i64, content_type: const u8[:], content_len: i64) {
-    if status == 200 { out.push(0x88); }        // indexed :status 200 (idx 8)
-    else if status == 204 { out.push(0x89); }   // indexed :status 204 (idx 9)
-    else if status == 404 { out.push(0x8d); }   // indexed :status 404 (idx 13)
-    else if status == 500 { out.push(0x8e); }   // indexed :status 500 (idx 14)
-    else {
-        hpack_encode_int(out, 8, 4, 0);         // literal without indexing, name idx 8 (:status)
-        hpack_encode_dec_str(out, status);
+    if status == 200 {
+        if content_type == "text/plain" { out.append(HPACK_200_TEXT[..]); }
+        else if content_type == "application/json" { out.append(HPACK_200_JSON[..]); }
+        else if content_type == "text/html; charset=utf-8" { out.append(HPACK_200_HTML[..]); }
+        else if content_type == "text/event-stream" { out.append(HPACK_200_SSE[..]); }
+        else {
+            out.push(0x88);
+            hpack_encode_int(out, 31, 4, 0);
+            hpack_encode_str(out, content_type);
+        }
+    } else {
+        if status == 204 { out.push(0x89); }
+        else if status == 404 { out.push(0x8d); }
+        else if status == 500 { out.push(0x8e); }
+        else {
+            hpack_encode_int(out, 8, 4, 0);
+            hpack_encode_dec_str(out, status);
+        }
+        hpack_encode_int(out, 31, 4, 0);
+        hpack_encode_str(out, content_type);
     }
-    // content-type (static idx 31)
-    hpack_encode_int(out, 31, 4, 0);
-    hpack_encode_str(out, content_type);
-    // content-length (static idx 28)
-    hpack_encode_int(out, 28, 4, 0);
-    hpack_encode_dec_str(out, content_len);
+    if content_len >= 0 {
+        out.append(HPACK_CL_NAME[..]);
+        hpack_encode_dec_str(out, content_len);
+    }
+}
+
+// Shared RFC 7541 field decoder: returns (no, nl, vo, vl, status) where status = 1 (header),
+// 0 (table-size update, skip), -1 (decode error).
+fn hpack_decode_field(t: HpackTable&, blk: const u8[:], pos: i64&, out_buf: u8[>..]&) -> i64, i64, i64, i64, i64 {
+    if pos < 0 || pos >= blk.len { return 0, 0, 0, 0, -1; }
+    let b = blk[pos];
+    if (b & 128) != 0 {
+        // Indexed Header Field (RFC 7541 §6.1)
+        let idx, ok = hpack_decode_int(blk, pos, 7);
+        if !ok { return 0, 0, 0, 0, -1; }
+        let n0, nl0, v0, vl0, ok2 = hpack_append_entry(t, idx, out_buf, true);
+        if !ok2 { return 0, 0, 0, 0, -1; }
+        return n0, nl0, v0, vl0, 1;
+    }
+    if (b & 64) == 0 && (b & 32) != 0 {
+        // Dynamic Table Size Update (§6.3): update limit (<= 4096) and immediately evict excess.
+        let ns, ok = hpack_decode_int(blk, pos, 5);
+        if !ok || ns > HPACK_MAX_CAP { return 0, 0, 0, 0, -1; }
+        t.max_size = ns;
+        hpack_evict_to(t, ns);
+        return 0, 0, 0, 0, 0;
+    }
+    // Literal Header Field (§6.2.1 incremental indexing when bit 6 set, else §6.2.2/§6.2.3).
+    let inc = (b & 64) != 0;
+    let idx, ok = hpack_decode_int(blk, pos, if inc { 6 } else { 4 });
+    if !ok { return 0, 0, 0, 0, -1; }
+    var no: i64 = 0; var nl: i64 = 0;
+    if idx > 0 {
+        let n0, nl0, _, _, ok2 = hpack_append_entry(t, idx, out_buf, false);
+        if !ok2 { return 0, 0, 0, 0, -1; }
+        no = n0; nl = nl0;
+    } else {
+        no = out_buf.len;
+        if !hpack_decode_str_append(blk, pos, out_buf) { return 0, 0, 0, 0, -1; }
+        nl = out_buf.len - no;
+    }
+    let vo = out_buf.len;
+    if !hpack_decode_str_append(blk, pos, out_buf) { return 0, 0, 0, 0, -1; }
+    let vl = out_buf.len - vo;
+    if inc { hpack_dyn_add(t, out_buf[no..no + nl], out_buf[vo..vo + vl]); }
+    return no, nl, vo, vl, 1;
+}
+
+// Compact single-pass HTTP/2 decoded request (replaces 5 per-worker header offset arrays).
+struct H2Req {
+    method_off: i64     = 0, method_len: i64 = 0,
+    path_off:   i64     = 0, path_len:   i64 = 0,
+    query_off:  i64     = 0, query_len:  i64 = 0,
+    accept_gz:  bool    = false,
+    buf:        u8[>..] = [],
+}
+
+pure fn h2_req_method(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.method_off..r.method_off + r.method_len];
+}
+pure fn h2_req_path(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.path_off..r.path_off + r.path_len];
+}
+pure fn h2_req_query(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.query_off..r.query_off + r.query_len];
+}
+
+// Single-pass HPACK decoder extracting required `:method` & `:path` (split into path + query) and `accept-encoding`.
+fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
+    r.buf.clear();
+    r.method_off = 0; r.method_len = 0;
+    r.path_off = 0;   r.path_len = 0;
+    r.query_off = 0;  r.query_len = 0;
+    r.accept_gz = false;
+    var pos: i64 = 0;
+    while pos < blk.len {
+        let no, nl, vo, vl, st = hpack_decode_field(t, blk, pos, r.buf);
+        if st < 0 { return false; }
+        if st == 0 { continue; }
+        let nm = r.buf[no..no + nl];
+        if nl == 5 && nm == ":path" {
+            let pv = r.buf[vo..vo + vl];
+            let qrel = find_byte(pv, '?');
+            if qrel >= 0 {
+                r.path_off = vo; r.path_len = qrel;
+                r.query_off = vo + qrel + 1; r.query_len = vl - (qrel + 1);
+            } else {
+                r.path_off = vo; r.path_len = vl;
+                r.query_off = 0; r.query_len = 0;
+            }
+        } else if nl == 7 && nm == ":method" {
+            r.method_off = vo; r.method_len = vl;
+        } else if nl == 15 && eq_ignore_ascii_case(nm, "accept-encoding") {
+            let av = r.buf[vo..vo + vl];
+            if find(av, "gzip") >= 0 || find(av, "GZIP") >= 0 { r.accept_gz = true; }
+        }
+    }
+    return r.method_len > 0 && r.path_len > 0;
 }
 
 // Encodes a minimal HTTP/2 request header block (`:method`, `:path`, `:scheme http`).
@@ -875,44 +1026,9 @@ fn hpack_decode_block(t: HpackTable&, blk: const u8[:],
                       v_off: i64[>..]&, v_len: i64[>..]&) -> bool {
     var pos: i64 = 0;
     while pos < blk.len {
-        let b = blk[pos];
-        var no: i64 = 0;
-        var nl: i64 = 0;
-        var vo: i64 = 0;
-        var vl: i64 = 0;
-        if (b & 128) != 0 {
-            // Indexed Header Field (RFC 7541 §6.1)
-            let idx, ok = hpack_decode_int(blk, pos, 7);
-            if !ok { return false; }
-            let n0, nl0, v0, vl0, ok2 = hpack_append_entry(t, idx, out_buf, true);
-            if !ok2 { return false; }
-            no = n0; nl = nl0; vo = v0; vl = vl0;
-        } else if (b & 64) == 0 && (b & 32) != 0 {
-            // Dynamic Table Size Update (§6.3): update limit (<= 4096) and immediately evict excess.
-            let ns, ok = hpack_decode_int(blk, pos, 5);
-            if !ok || ns > HPACK_MAX_CAP { return false; }
-            t.max_size = ns;
-            hpack_evict_to(t, ns);
-            continue;
-        } else {
-            // Literal Header Field (§6.2.1 incremental indexing when bit 6 set, else §6.2.2/§6.2.3).
-            let inc = (b & 64) != 0;
-            let idx, ok = hpack_decode_int(blk, pos, if inc { 6 } else { 4 });
-            if !ok { return false; }
-            if idx > 0 {
-                let n0, nl0, _, _, ok2 = hpack_append_entry(t, idx, out_buf, false);
-                if !ok2 { return false; }
-                no = n0; nl = nl0;
-            } else {
-                no = out_buf.len;
-                if !hpack_decode_str_append(blk, pos, out_buf) { return false; }
-                nl = out_buf.len - no;
-            }
-            vo = out_buf.len;
-            if !hpack_decode_str_append(blk, pos, out_buf) { return false; }
-            vl = out_buf.len - vo;
-            if inc { hpack_dyn_add(t, out_buf[no..no + nl], out_buf[vo..vo + vl]); }
-        }
+        let no, nl, vo, vl, st = hpack_decode_field(t, blk, pos, out_buf);
+        if st < 0 { return false; }
+        if st == 0 { continue; }
         n_off.push(no); n_len.push(nl);
         v_off.push(vo); v_len.push(vl);
     }
@@ -1055,14 +1171,29 @@ trusted fn send_response_raw(port: linear ResponsePort, out: u8[>..]&, raw_resp:
 // so callers render directly into `out`, then `end_response` patches the exact length in-place!
 struct BodyPort { sealed cl_pos: i64, sealed body_start: i64 }
 
+const DEC_PAIRS: const u8[:] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+const HEX_DIGITS: const u8[:] = "0123456789abcdef";
+
+const HDR_200_HTML_PREFIX: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ";
+const HDR_200_JSON_PREFIX: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ";
+const HDR_200_TEXT_PREFIX: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ";
+
 trusted fn begin_response(port: linear ResponsePort, out: u8[>..]&,
                           status: i64, content_type: const u8[:],
                           keep_alive: bool = true) -> linear BodyPort {
     let _ = port.id;
-    assert(find_byte(content_type, '\r') < 0 && find_byte(content_type, '\n') < 0);
-    format(out, "HTTP/1.1 ", status, " ", status_reason(status),
-           "\r\nContent-Type: ", content_type,
-           "\r\nContent-Length: ");
+    if status == 200 && content_type == "text/html; charset=utf-8" {
+        out.append(HDR_200_HTML_PREFIX);
+    } else if status == 200 && content_type == "application/json" {
+        out.append(HDR_200_JSON_PREFIX);
+    } else if status == 200 && content_type == "text/plain" {
+        out.append(HDR_200_TEXT_PREFIX);
+    } else {
+        assert(find_byte(content_type, '\r') < 0 && find_byte(content_type, '\n') < 0);
+        format(out, "HTTP/1.1 ", status, " ", status_reason(status),
+               "\r\nContent-Type: ", content_type,
+               "\r\nContent-Length: ");
+    }
     let cl_pos = out.len;
     out.append("          ");
     out.append(if keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
@@ -1077,11 +1208,47 @@ trusted fn end_response(port: linear BodyPort, out: u8[>..]&) {
         out[p] = '0';
         return;
     }
-    while v > 0 && p >= port.cl_pos {
-        out[p] = ('0' + ((v % 10) as! u8));
-        v /= 10;
-        p -= 1;
+    while v >= 100 {
+        let rem = (v % 100) * 2;
+        v /= 100;
+        out[p - 1] = DEC_PAIRS[rem];
+        out[p] = DEC_PAIRS[rem + 1];
+        p -= 2;
     }
+    if v >= 10 {
+        let rem = v * 2;
+        out[p - 1] = DEC_PAIRS[rem];
+        out[p] = DEC_PAIRS[rem + 1];
+    } else {
+        out[p] = ('0' + (v as! u8));
+    }
+}
+
+// Single-pass zero-copy HTTP/1.1 chunked framing (mirrors `BodyPort`):
+// reserves an 8-hex-digit size prefix (leading zeros are RFC 9112 §7.1 compliant), lets callers
+// write directly into `out`, and `end_chunk` patches the exact hex length + `\r\n` in-place!
+struct ChunkPort { sealed len_pos: i64, sealed data_start: i64 }
+
+trusted fn begin_chunk(out: u8[>..]&) -> linear ChunkPort {
+    let lp = out.len;
+    out.append("00000000\r\n");
+    return ChunkPort { len_pos: lp, data_start: out.len };
+}
+
+trusted fn end_chunk(port: linear ChunkPort, out: u8[>..]&) {
+    let n = out.len - port.data_start;
+    if n <= 0 {
+        // Empty chunk: rewind the 10-byte placeholder so we never emit a premature terminator!
+        out.resize(port.len_pos, 0);
+        return;
+    }
+    assert(n <= 0xFFFFFFFF);
+    var v = n as! u64;
+    for k in 0..8 {
+        out[port.len_pos + 7 - k] = HEX_DIGITS[(v & 15) as i64];
+        v >>= 4;
+    }
+    out.append("\r\n");
 }
 
 trusted fn start_sse_response(port: linear ResponsePort, out: u8[>..]&) -> linear StreamPort {
@@ -1136,11 +1303,12 @@ pure fn resp_body(raw: const u8[:], resp: const Response&) -> const u8[:] {
 
 pure fn resp_header(raw: const u8[:], resp: const Response&, name: const u8[:]) -> const u8[:], bool {
     for i in 0..resp.headers.len {
-        let no = resp.headers[i].name_off as i64;
-        let nl = resp.headers[i].name_len as i64;
-        if nl == name.len && eq_ignore_ascii_case(raw[no..no + nl], name) {
-            let vo = resp.headers[i].val_off as i64;
-            let vl = resp.headers[i].val_len as i64;
+        let nl = resp.headers.name_len[i] as i64;
+        if nl != name.len { continue; }
+        let no = resp.headers.name_off[i] as i64;
+        if eq_ignore_ascii_case(raw[no..no + nl], name) {
+            let vo = resp.headers.val_off[i] as i64;
+            let vl = resp.headers.val_len[i] as i64;
             return raw[vo..vo + vl], true;
         }
     }

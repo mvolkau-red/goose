@@ -1,0 +1,103 @@
+// `stdlib/search.goose` — Comptime-generated 2x16B `pshufb` nibble-LUT byte-class scanners
+// (.NET 8-11 Kestrel SearchValues + Lemire/Oku picohttpparser).
+//
+// Each `NibbleLut` encodes a byte set into two 16-byte tables (`lo[b & 15]` and `hi[b >> 4]`)
+// such that byte `b` is in the set iff `(lo[b & 15] & hi[b >> 4]) != 0`. Hardware SSSE3
+// `pshufb` / NEON `vqtbl1q_u8` checks 16 bytes per iteration at ~0.5 cycles/vec via `gs_nibble_find16`.
+import std;
+
+namespace search;
+
+pure extern fn nibble_find16_raw(lo: const u8[:], hi: const u8[:], s: const u8[:]) -> i64 = "gs_nibble_find16";
+
+struct NibbleLut {
+    lo: u8[16],
+    hi: u8[16],
+}
+
+// Builds an exact 2x16B nibble-LUT from a byte list via `build_nibble_lut_mask`
+// (deduplicates high-nibble rows sharing identical low-nibble masks).
+pure fn build_nibble_lut(chars: const u8[:]) -> NibbleLut {
+    var m: u64[4] = [0; 4];
+    for b in chars {
+        let bi = b as i64;
+        m[bi >> 6] |= (1 as u64) << ((bi & 63) as! u64);
+    }
+    return build_nibble_lut_mask(m);
+}
+
+// Builds an exact 2x16B nibble-LUT for a 256-entry boolean predicate bitmask (`u64[4]`).
+// Groups high-nibble rows with identical 16-bit low masks so classes like JSON (`< 0x20 | '"' | '\\'`)
+// or HTTP CTLs (`< 0x20 | 0x7F | ':'`) fit in <= 8 bit-planes with zero false positives.
+pure fn build_nibble_lut_mask(mask: const u64[4]&) -> NibbleLut {
+    var lo: u8[16] = [0; 16];
+    var hi: u8[16] = [0; 16];
+    var row_masks: u16[16] = [0; 16];
+    for h in 0..16 {
+        var rm: u16 = 0;
+        for l in 0..16 {
+            let b = h * 16 + l;
+            if ((mask[b >> 6] >> ((b & 63) as! u64)) & 1) != 0 {
+                rm |= (1 as u16) << (l as! u16);
+            }
+        }
+        row_masks[h] = rm;
+    }
+    var uniq: u16[8] = [0; 8];
+    var n_uniq: i64 = 0;
+    for h in 0..16 {
+        let rm = row_masks[h];
+        if rm == 0 { continue; }
+        var idx: i64 = -1;
+        for k in 0..n_uniq {
+            if uniq[k] == rm { idx = k; break; }
+        }
+        if idx < 0 {
+            assert(n_uniq < 8);
+            idx = n_uniq;
+            uniq[n_uniq] = rm;
+            n_uniq += 1;
+            let bit = (1 as u8) << (idx as! u8);
+            for l in 0..16 {
+                if ((rm >> (l as! u16)) & 1) != 0 { lo[l] |= bit; }
+            }
+        }
+        hi[h] = (1 as u8) << (idx as! u8);
+    }
+    return NibbleLut { lo: lo, hi: hi };
+}
+
+pure fn lut_has(lut: const NibbleLut&, b: u8) -> bool {
+    return (lut.lo[(b & 15) as i64] & lut.hi[(b >> 4) as i64]) != 0;
+}
+
+pure fn find_any(lut: const NibbleLut&, s: const u8[:]) -> i64 {
+    return nibble_find16_raw(lut.lo[..], lut.hi[..], s);
+}
+
+// Pre-baked standard byte-class LUTs (compile-time pure-const baked via Phase 23).
+pure fn make_html_lut() -> NibbleLut { return build_nibble_lut("&<>\"'"); }
+pure fn make_csv_lut() -> NibbleLut { return build_nibble_lut(",\r\n\""); }
+pure fn make_http_delim_lut() -> NibbleLut { return build_nibble_lut("\r\n:"); }
+
+pure fn make_json_escape_lut() -> NibbleLut {
+    var m: u64[4] = [0; 4];
+    for b in 0..32 { m[0] |= (1 as u64) << (b as! u64); }
+    m[0] |= (1 as u64) << '"';
+    m[1] |= (1 as u64) << ('\\' - 64);
+    return build_nibble_lut_mask(m);
+}
+
+pure fn make_http_ctl_delim_lut() -> NibbleLut {
+    var m: u64[4] = [0; 4];
+    for b in 0..32 { m[0] |= (1 as u64) << (b as! u64); }
+    m[0] |= (1 as u64) << ':';
+    m[1] |= (1 as u64) << (127 - 64);
+    return build_nibble_lut_mask(m);
+}
+
+const LUT_HTML:       NibbleLut = search::make_html_lut();
+const LUT_CSV:        NibbleLut = search::make_csv_lut();
+const LUT_HTTP_DELIM: NibbleLut = search::make_http_delim_lut();
+const LUT_JSON_ESC:   NibbleLut = search::make_json_escape_lut();
+const LUT_HTTP_CTL:   NibbleLut = search::make_http_ctl_delim_lut();

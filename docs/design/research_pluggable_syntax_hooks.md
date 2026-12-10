@@ -147,7 +147,7 @@ fn helper(x: i64) -> i64 { return x + 1; }
 
 ### 6.1 Stage -1 Translatable vs. Core-Only Boundary
 - **Cleanly translatable in Stage -1 (pure surface sugar, if ever added later):** Odin `or_return`/`or_else`/`or_break`/`in a..=b`/`when`; Roc `|>` pipes, `dbg expr`, `{ ..rec, x: 1 }` -> `Point { x: 1, ..rec }`.
-- **Must stay in Core Goose (never fake in Stage -1):** type-dependent features (`using`, bare `.Variant` — already planned in core Phase 23 in [platforms.md](platforms.md) §3!), nominal `distinct` types, open tag unions, and purity-driven `!` effect checking (already planned as an LSP semantic modifier in Phase 22!).
+- **Must stay in Core Goose (never fake in Stage -1):** type-dependent features (`using`, bare `.Variant` — already planned in core Phase 23 in [platforms.md](platforms.md) §3!), nominal `distinct` types, open tag unions, purity-driven `!` effect checking (already planned as an LSP semantic modifier in Phase 22!), and unified `#` comptime control flow (`#if` / `else [if | #if]`, `#for`, `#assert`, `#requires` — planned in core Phase 24.0 so `stdlib/`, `platform/`, and `#syntax jai` share one comptime syntax; see [research_hash_comptime_syntax.md](research_hash_comptime_syntax.md)).
 
 ### 6.2 Multi-Syntax Sections & Volar LSP Support
 - A col-0 `#syntax <name>` / `#syntax default` splitter partitions a file into contiguous top-level sections sharing **one file scope** (imports, namespace, private symbols), cached **per section**.

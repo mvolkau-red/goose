@@ -188,18 +188,38 @@ pure fn base_name(s: const u8[:]) -> const u8[:] {
 }
 
 // 6. Event-loop handler non-blocking lint: rejects blocking I/O / sleep calls inside
-//    functions whose unqualified name starts with `handler_prefix` (e.g. "handle_").
-fn forbid_blocking_in_handlers(handler_prefix: const u8[:]) {
+//    functions whose unqualified name starts with `handler_prefix` (e.g. "handle_")
+//    or that carry `@<note_name>` (e.g. "route"), checked once in O(fns + edges).
+fn forbid_blocking_in_handlers(handler_prefix: const u8[:], note_name: const u8[:] = "") {
     let pool = decl_pool();
     let locs = decl_fn_locs();
     let fns = decl_fns();
+    var is_handler: bool[>..] = [];
+    is_handler.resize(fns.len, false);
+    if handler_prefix.len > 0 {
+        for i in 0..fns.len {
+            if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+            if starts_with(base_name(decl_str(pool, fns[i].name)), handler_prefix) {
+                is_handler[i] = true;
+            }
+        }
+    }
+    if note_name.len > 0 {
+        for n in decl_notes() {
+            if decl_str(pool, n.name) != note_name { continue; }
+            let owner = decl_str(pool, n.owner);
+            for i in 0..fns.len {
+                if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+                let full = decl_str(pool, fns[i].name);
+                if full == owner || base_name(full) == owner { is_handler[i] = true; }
+            }
+        }
+    }
     let edges = decl_call_edges();
     for e in edges {
-        if e.caller < 0 || e.caller >= locs.len || e.caller >= fns.len { continue; }
-        if (locs[e.caller].flags & FN_LOC_STDLIB) != 0 { continue; }
-        let caller_full = decl_str(pool, fns[e.caller].name);
-        if !starts_with(base_name(caller_full), handler_prefix) { continue; }
+        if e.caller < 0 || e.caller >= is_handler.len || !is_handler[e.caller] { continue; }
         if e.callee < 0 || e.callee >= fns.len { continue; }
+        let caller_full = decl_str(pool, fns[e.caller].name);
         let callee = base_name(decl_str(pool, fns[e.callee].name));
         if callee == "sleep_ms" || callee == "exec_raw" || callee == "read_file"
            || callee == "write_file" || callee == "thread_wait" {

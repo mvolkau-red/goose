@@ -3446,6 +3446,12 @@ struct TypeCheck {
         // may name any global.
         globalsdone = true;
         CheckRoot([&] { SettlePending(); });
+        for (auto ca : ast.top_const_asserts) {
+            CheckRoot([&] {
+                Saved<const char *> what(constcondition, "#assert condition");
+                if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
+            });
+        }
         ValidateNamedComponents();
         // Concrete ones only; a pointee still spelled with a type parameter
         // gets here again once a specialization substitutes it.

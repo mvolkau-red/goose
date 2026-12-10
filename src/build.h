@@ -78,6 +78,7 @@ struct Builder {
                 if (!hasarch) f.push_back("-march=x86-64-v2");
             }
         }
+        if (opts.shared && tc.style != "msvc" && TargetOs() != "windows") f.push_back("-fPIC");
         for (auto &c : tc.cflags) f.push_back(c);
         return f;
     }
@@ -214,7 +215,6 @@ struct Builder {
             if (!tc.ldflag.empty()) argv.push_back(tc.ldflag);
             if (TargetOs() == "linux" && opts.fast) argv.push_back("-Wl,--no-eh-frame-hdr");
             if (opts.shared) {
-                if (TargetOs() != "windows") argv.push_back("-fPIC");
                 argv.push_back("-shared");
                 if (TargetOs() == "linux") {
                     argv.push_back("-Xlinker");
@@ -268,7 +268,7 @@ struct Builder {
 // built, after the builder said why.
 inline string RuntimeObject(const Builder &b) {
     auto dir = cat(GooseHome(), "/build/runtime/", RuntimeVersion(), "/", b.tc.id, "-",
-                   b.opts.debug ? "debug" : "release");
+                   b.opts.debug ? "debug" : "release", b.opts.shared ? "-pic" : "");
     auto obj = cat(dir, "/goose_runtime.", b.tc.style == "msvc" ? "obj" : "o");
     if (PathExists(obj) && !b.opts.dryrun) return obj;
     auto src = cat(dir, "/goose_runtime.c");
@@ -342,13 +342,14 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     // TinyCC's TCC_OUTPUT_OBJ emits ELF objects, so use in-process libtcc object emission on
     // native ELF (Linux) hosts; on Windows/macOS/cross targets `--fast` uses -O0 + parallel shards.
     #if defined(__linux__)
-        bool use_tcc_obj = opts.fast && !opts.target.is_cross && opts.target.os == "linux";
+        bool use_tcc_obj = opts.fast && !opts.shared && !opts.target.is_cross && opts.target.os == "linux";
     #else
         bool use_tcc_obj = false;
     #endif
     string cfgtag = use_tcc_obj
         ? cat("tcc-", opts.debug ? "debug" : "fast")
-        : cat(tc.id, "-", opts.debug ? "debug" : (opts.fast ? "fast" : "release"));
+        : cat(tc.id, "-", opts.debug ? "debug" : (opts.fast ? "fast" : "release"),
+              opts.shared ? "-pic" : "");
     auto cachebase = cat(GooseHome(), "/build/obj/", cfgtag);
     auto common_hash = Hex16(sp.common_h, cfgtag);
 

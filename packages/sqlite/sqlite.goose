@@ -12,6 +12,9 @@ extern fn prepare(db: i64, sql: const u8[:]) -> i64 = "goose_sql_prepare";
 extern fn bind_i64(st: i64, idx: i64, v: i64) -> bool = "goose_sql_bind_i64";
 extern fn bind_f64(st: i64, idx: i64, v: f64) -> bool = "goose_sql_bind_f64";
 extern fn bind_text(st: i64, idx: i64, v: const u8[:]) -> bool = "goose_sql_bind_text";
+extern fn bind_text_static(st: i64, idx: i64, v: const u8[:]) -> bool = "goose_sql_bind_text_static";
+extern fn stmt_reset(st: i64) = "goose_sql_stmt_reset";
+extern fn wake_fd(fd: i64) = "goose_sql_wake_fd";
 extern fn step(st: i64) -> i64 = "goose_sql_step";
 extern fn col_i64(st: i64, col: i64) -> i64 = "goose_sql_col_i64";
 extern fn col_f64(st: i64, col: i64) -> f64 = "goose_sql_col_f64";
@@ -31,6 +34,31 @@ fn open_write_cap(path: const u8[:]) -> WriteCap { return WriteCap { handle: ope
 fn read_handle(cap: const ReadCap&) -> i64 { return cap.handle; }
 fn write_handle(cap: const WriteCap&) -> i64 { return cap.handle; }
 
+// Typed row materializer powered by Phase 23/24 `#for <N, A, Ty> in fields<T>`:
+// steps `st` once and fills each struct field in column order (0-copy scalars, in-place `u8[>..]` reuse).
+fn query_into<T>(st: i64, out: T&) -> bool
+    #requires is_struct<T>, "sqlite::query_into requires a struct type"
+{
+    if step(st) != 1 { return false; }
+    var col: i64 = 0;
+    #for <N, A, Ty> in fields<T> {
+        #if is_int<Ty> {
+            out.A = col_i64(st, col) as! Ty;
+        } else if is_float<Ty> {
+            out.A = col_f64(st, col) as! Ty;
+        } else if is_bool<Ty> {
+            out.A = col_i64(st, col) != 0;
+        } else if is_array<Ty> {
+            out.A.clear();
+            col_text(st, col, out.A);
+        } else {
+            #assert false, "sqlite::query_into: unsupported field type (expected int, float, bool, or u8[>..])";
+        }
+        col += 1;
+    }
+    return true;
+}
+
 // ---- Group-commit writer `thread_fn` actor (matches `docs/design/sqlite_wal_actor.tla`) ----
 // Multiple HTTP worker threads submit write requests via `mput(writer_id, WriteOp { ... })`;
 // the single writer drains up to `MAX_BATCH` pending ops into ONE `BEGIN IMMEDIATE ... COMMIT`
@@ -44,6 +72,7 @@ const OP_P3_STR: u8 = 8;
 
 struct WriteOp {
     reply_to: i64 = -1,   // sender worker id (-1 for main)
+    wake_evfd: i64 = -1,  // optional Linux eventfd to wake worker event loop on ack
     tag:      i64 = 0,    // caller correlation id
     nparams:  i64 = 0,    // 0..3 bound parameters
     p1_i:     i64 = 0,
@@ -67,46 +96,62 @@ fn run_one_write(db: i64, op: const WriteOp&) -> bool, i64 {
     let st = prepare(db, op.sql);
     if st == 0 { return false, 0; }
     if op.nparams >= 1 {
-        let ok1 = if (op.flags & OP_P1_STR) != 0 { bind_text(st, 1, op.p1_s) } else { bind_i64(st, 1, op.p1_i) };
-        if !ok1 { return false, 0; }
+        let ok1 = if (op.flags & OP_P1_STR) != 0 { bind_text_static(st, 1, op.p1_s) } else { bind_i64(st, 1, op.p1_i) };
+        if !ok1 { stmt_reset(st); return false, 0; }
     }
     if op.nparams >= 2 {
-        let ok2 = if (op.flags & OP_P2_STR) != 0 { bind_text(st, 2, op.p2_s) } else { bind_i64(st, 2, op.p2_i) };
-        if !ok2 { return false, 0; }
+        let ok2 = if (op.flags & OP_P2_STR) != 0 { bind_text_static(st, 2, op.p2_s) } else { bind_i64(st, 2, op.p2_i) };
+        if !ok2 { stmt_reset(st); return false, 0; }
     }
     if op.nparams >= 3 {
-        let ok3 = if (op.flags & OP_P3_STR) != 0 { bind_text(st, 3, op.p3_s) } else { bind_i64(st, 3, op.p3_i) };
-        if !ok3 { return false, 0; }
+        let ok3 = if (op.flags & OP_P3_STR) != 0 { bind_text_static(st, 3, op.p3_s) } else { bind_i64(st, 3, op.p3_i) };
+        if !ok3 { stmt_reset(st); return false, 0; }
     }
-    if step(st) < 0 { return false, 0; }
-    return true, last_insert_rowid(db);
+    let ok = step(st) >= 0;
+    let rid = if ok { last_insert_rowid(db) } else { 0 };
+    stmt_reset(st); // release SQLITE_STATIC slice pointers before caller's WriteOp drops
+    return ok, rid;
 }
 
 struct WriterInit { path: u8[] }
+
+fn run_tx_stmt(db: i64, sql: const u8[:]) -> bool {
+    let st = prepare(db, sql);
+    if st == 0 { return false; }
+    let ok = step(st) >= 0;
+    stmt_reset(st);
+    return ok;
+}
 
 thread_fn writer_actor() {
     let init = mget<WriterInit>();
     let db = open(init.path);
     if db == 0 { return; }
     var batch_reply: i64[>..] = [];
+    var batch_wake: i64[>..] = [];
     var batch_tag: i64[>..] = [];
     var batch_ok: bool[>..] = [];
     var batch_rowid: i64[>..] = [];
+    var unique_wakes: i64[>..] = [];
 
     loop {
         let first = mget<WriteOp>();
         if (first.flags & OP_STOP) != 0 { break; }
         batch_reply.clear();
+        batch_wake.clear();
         batch_tag.clear();
         batch_ok.clear();
         batch_rowid.clear();
+        unique_wakes.clear();
 
-        if !exec(db, "BEGIN IMMEDIATE") {
+        if !run_tx_stmt(db, "BEGIN IMMEDIATE") {
             let _ = mput(first.reply_to, WriteAck { tag: first.tag, rowid: 0, batch_size: 1, ok: false });
+            if first.wake_evfd >= 0 { wake_fd(first.wake_evfd); }
             continue;
         }
         let ok0, rid0 = run_one_write(db, first);
         batch_reply.push(first.reply_to);
+        batch_wake.push(first.wake_evfd);
         batch_tag.push(first.tag);
         batch_ok.push(ok0);
         batch_rowid.push(rid0);
@@ -118,13 +163,16 @@ thread_fn writer_actor() {
             if (nxt.flags & OP_STOP) != 0 { want_stop = true; break; }
             let oki, ridi = run_one_write(db, nxt);
             batch_reply.push(nxt.reply_to);
+            batch_wake.push(nxt.wake_evfd);
             batch_tag.push(nxt.tag);
             batch_ok.push(oki);
             batch_rowid.push(ridi);
         }
 
-        let committed = exec(db, "COMMIT");
-        if !committed { let _ = exec(db, "ROLLBACK"); }
+        let committed = run_tx_stmt(db, "COMMIT");
+        if !committed {
+            let _ = run_tx_stmt(db, "ROLLBACK");
+        }
         let bsz = batch_tag.len;
         for i in 0..bsz {
             let _ = mput(batch_reply[i], WriteAck {
@@ -133,7 +181,14 @@ thread_fn writer_actor() {
                 batch_size: bsz,
                 ok: committed && batch_ok[i],
             });
+            let wfd = batch_wake[i];
+            if wfd >= 0 {
+                var seen = false;
+                for u in unique_wakes { if u == wfd { seen = true; break; } }
+                if !seen { unique_wakes.push(wfd); }
+            }
         }
+        for u in unique_wakes { wake_fd(u); }
         if want_stop { break; }
     }
     close(db);

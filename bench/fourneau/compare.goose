@@ -135,7 +135,7 @@ fn verify_goose_extras(port: i64) {
     assert(ok2);
     let _ = tcp::send(c2, "GET /templates HTTP/1.1\r\nHost: localhost\r\n\r\n");
     let _ = recv_http_resp(c2, resp);
-    assert(find_bytes(resp, "Fourneau 96-Item Catalog") >= 0 && find_bytes(resp, "&lt;A&amp;B&gt;") >= 0 && resp.len > 20000);
+    assert(find_bytes(resp, "Catalog &lt;&amp;&gt;") >= 0 && find_bytes(resp, "96 rows") >= 0 && resp.len >= 8700);
 
     let _ = tcp::send(c2, "GET /articles HTTP/1.1\r\nHost: localhost\r\n\r\n");
     let _ = recv_http_resp(c2, resp);
@@ -191,7 +191,7 @@ fn verify_goose_extras(port: i64) {
     }
     assert(s1_body == "Hello, World!");
     assert(find_bytes(s3_body, "\"slug\":\"article-20\"") >= 0);
-    assert(s5_frames >= 2 && s5_body.len > 20000 && find_bytes(s5_body, "Fourneau 96-Item Catalog") >= 0 && find_bytes(s5_body, "&lt;A&amp;B&gt;") >= 0);
+    assert(s5_frames >= 1 && s5_body.len == 8700 && find_bytes(s5_body, "Catalog &lt;&amp;&gt;") >= 0 && find_bytes(s5_body, "&lt;b&gt;Stew&lt;/b&gt;") >= 0);
     let _ = tcp::close(c3);
 
     // 4. Pipelined HTTP/1.1 async POST /api/articles + GET /plaintext in one TCP write (strict FIFO, no hang!)

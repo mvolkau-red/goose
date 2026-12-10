@@ -1641,6 +1641,58 @@ GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out) {
     }
 }
 
+/* 2x16-byte nibble-LUT byte-class scanner (`pshufb` / `vqtbl1q_u8` / scalar fallback).
+   Returns index of first byte `b` in `s` where `(lo[b & 15] & hi[b >> 4]) != 0`, or -1. */
+#ifdef GS_SCAN_SSE2
+static GS_SSSE3 int64_t gs_nibble_find16_ssse3(const uint8_t *lo, const uint8_t *hi,
+                                               const uint8_t *p, int64_t n, int64_t *pos_out) {
+    __m128i vlo = _mm_loadu_si128((const __m128i *)lo);
+    __m128i vhi = _mm_loadu_si128((const __m128i *)hi);
+    __m128i v0f = _mm_set1_epi8(0x0F);
+    __m128i vzero = _mm_setzero_si128();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        __m128i ml = _mm_shuffle_epi8(vlo, _mm_and_si128(v, v0f));
+        __m128i mh = _mm_shuffle_epi8(vhi, _mm_and_si128(_mm_srli_epi16(v, 4), v0f));
+        __m128i hit = _mm_and_si128(ml, mh);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(hit, vzero)) ^ 0xFFFFu;
+        if (mask) return i + gs_ctz((uint64_t)mask);
+    }
+    *pos_out = i;
+    return -1;
+}
+#endif
+GS_API int64_t gs_nibble_find16(sl_u8 lo, sl_u8 hi, sl_u8 s) {
+    if (lo.len < 16 || hi.len < 16) return -1;
+    int64_t i = 0;
+#ifdef GS_SCAN_SSE2
+    if (s.len >= 16 && gs_cpu_ssse3) {
+        int64_t r = gs_nibble_find16_ssse3(lo.data, hi.data, s.data, s.len, &i);
+        if (r >= 0) return r;
+    }
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+    if (s.len >= 16) {
+        uint8x16_t vlo = vld1q_u8(lo.data);
+        uint8x16_t vhi = vld1q_u8(hi.data);
+        uint8x16_t v0f = vdupq_n_u8(0x0F);
+        uint8x16_t vzero = vdupq_n_u8(0);
+        for (; i + 16 <= s.len; i += 16) {
+            uint8x16_t v = vld1q_u8(s.data + i);
+            uint8x16_t hit = vandq_u8(vqtbl1q_u8(vlo, vandq_u8(v, v0f)),
+                                      vqtbl1q_u8(vhi, vshrq_n_u8(v, 4)));
+            uint32_t mask = (uint32_t)gs_neon_pack16(vmvnq_u8(vceqq_u8(hit, vzero)));
+            if (mask) return i + gs_ctz((uint64_t)mask);
+        }
+    }
+#endif
+    for (; i < s.len; i++) {
+        uint8_t b = s.data[i];
+        if (lo.data[b & 15u] & hi.data[b >> 4]) return i;
+    }
+    return -1;
+}
+
 /* Keiser-Lemire 3-table SIMD UTF-8 validator (Unicode Table 3-7, `simdutf`):
    16-byte ASCII fast path + SSSE3 `pshufb` / NEON `vqtbl1q_u8` + scalar fallback (<16B / non-SIMD). */
 #ifdef GS_SCAN_SSE2

@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <errno.h>
+#include <unistd.h>
+#endif
 
 #pragma pack(push, 1)
 typedef struct { const uint8_t *data; int64_t len; } sql_bytes;
@@ -150,9 +154,35 @@ uint8_t goose_sql_bind_f64(int64_t st, int64_t idx, double v) {
     return st && sqlite3_bind_double((sqlite3_stmt *)(uintptr_t)st, (int)idx, v) == SQLITE_OK ? 1 : 0;
 }
 
-uint8_t goose_sql_bind_text(int64_t st, int64_t idx, sql_bytes v) {
+static uint8_t goose_sql_bind_text_impl(int64_t st, int64_t idx, sql_bytes v, sqlite3_destructor_type dtor) {
     if (!st || v.len < 0 || v.len > 2147483647) return 0;
-    return sqlite3_bind_text((sqlite3_stmt *)(uintptr_t)st, (int)idx, (const char *)v.data, (int)v.len, SQLITE_TRANSIENT) == SQLITE_OK ? 1 : 0;
+    const char *p = v.data ? (const char *)v.data : "";
+    return sqlite3_bind_text((sqlite3_stmt *)(uintptr_t)st, (int)idx, p, (int)v.len, dtor) == SQLITE_OK ? 1 : 0;
+}
+
+uint8_t goose_sql_bind_text(int64_t st, int64_t idx, sql_bytes v) {
+    return goose_sql_bind_text_impl(st, idx, v, SQLITE_TRANSIENT);
+}
+
+uint8_t goose_sql_bind_text_static(int64_t st, int64_t idx, sql_bytes v) {
+    return goose_sql_bind_text_impl(st, idx, v, SQLITE_STATIC);
+}
+
+void goose_sql_stmt_reset(int64_t st) {
+    if (!st) return;
+    sqlite3_reset((sqlite3_stmt *)(uintptr_t)st);
+    sqlite3_clear_bindings((sqlite3_stmt *)(uintptr_t)st);
+}
+
+void goose_sql_wake_fd(int64_t fd) {
+#ifdef __linux__
+    if (fd >= 0) {
+        uint64_t one = 1;
+        while (write((int)fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    }
+#else
+    (void)fd;
+#endif
 }
 
 int64_t goose_sql_step(int64_t st) {

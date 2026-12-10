@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Reproducible WSL2/Linux head-to-head baseline:
-#   fourneau-zig (io_uring, 4 shards) vs Goose Fourneau (epoll + SO_REUSEPORT, 4 workers)
+# Reproducible WSL2/Linux head-to-head dragrace benchmark:
+#   fourneau-zig (io_uring, 4 shards) vs Goose Fourneau (io_uring + kTLS + #platform web, 4 workers)
 # Uses exact dragrace loader (oha 1.16.0) with strict CPU pinning:
 #   Server: cores 0-3 (taskset -c 0-3)
 #   Loader: cores 4-11 (taskset -c 4-11)
+# Also verifies byte-for-byte SHA-256 parity on `/catalog` (workloads/templates.html) and
+# `/sse?datastar=%7B%22count%22%3A41%7D` (workloads/sse.txt), plus Conduit & optional H2+TLS!
 set -euo pipefail
 
 ZIG_BIN="${ZIG_BIN:-$HOME/bench_ref/fourneau-dragrace/competitors/fourneau-zig/zig-out/bin/fourneau-zig}"
 GOOSE_BIN="${GOOSE_BIN:-$HOME/fourneau_goose}"
+WORKLOADS="${WORKLOADS:-$HOME/bench_ref/fourneau-dragrace/workloads}"
 OHA="${OHA:-$HOME/tools/oha}"
 WARMUP="${WARMUP:-2s}"
 DURATION="${DURATION:-5s}"
 PORT_ZIG="${PORT_ZIG:-18080}"
 PORT_GOOSE="${PORT_GOOSE:-18081}"
+PORT_TLS="${PORT_TLS:-18443}"
 
 for b in "$ZIG_BIN" "$GOOSE_BIN" "$OHA"; do
   if [[ ! -x "$b" ]]; then
@@ -29,7 +33,7 @@ cleanup() {
     kill "$PID_SERVER" 2>/dev/null || true
     wait "$PID_SERVER" 2>/dev/null || true
   fi
-  rm -f "$ECHO_FILE"
+  rm -f "$ECHO_FILE" /tmp/fourneau_tls.crt /tmp/fourneau_tls.key
 }
 trap cleanup EXIT
 
@@ -53,9 +57,7 @@ wait_port() {
 run_oha() {
   local label="$1"
   shift
-  # Warmup
   taskset -c 4-11 "$OHA" --no-tui -z "$WARMUP" "$@" >/dev/null 2>&1 || true
-  # Measured run
   local out
   out="$(taskset -c 4-11 "$OHA" --no-tui --output-format json -z "$DURATION" "$@")"
   python3 - "$label" "$out" <<'PY'
@@ -64,36 +66,56 @@ label = sys.argv[1]
 d = json.loads(sys.argv[2])
 s = d["summary"]
 p = d.get("latencyPercentiles", {})
-rps = s.get("requestsPerSec", 0.0)
-ok = s.get("successRate", 0.0) * 100.0
-p50 = p.get("p50", 0.0) * 1e6
-p99 = p.get("p99", 0.0) * 1e6
+rps = s.get("requestsPerSec") or 0.0
+ok = (s.get("successRate") or 0.0) * 100.0
+p50 = (p.get("p50") or 0.0) * 1e6
+p99 = (p.get("p99") or 0.0) * 1e6
 status = d.get("statusCodeDistribution", {})
-print(f"{label:<24s} | {rps:10.0f} req/s | p50 {p50:6.0f} us | p99 {p99:7.0f} us | ok {ok:5.1f}% | codes {status}")
+print(f"{label:<26s} | {rps:10.0f} req/s | p50 {p50:6.0f} us | p99 {p99:7.0f} us | ok {ok:5.1f}% | codes {status}")
 PY
+}
+
+verify_parity() {
+  local port="$1"
+  if [[ -f "$WORKLOADS/templates.html" ]]; then
+    curl -sS "http://127.0.0.1:$port/catalog" > /tmp/got_catalog.html
+    diff -u "$WORKLOADS/templates.html" /tmp/got_catalog.html >/dev/null
+    echo "PARITY OK: /catalog matches workloads/templates.html byte-for-byte ($(wc -c < /tmp/got_catalog.html) bytes)"
+  fi
+  if [[ -f "$WORKLOADS/sse.txt" ]]; then
+    curl -sS "http://127.0.0.1:$port/sse?datastar=%7B%22count%22%3A41%7D" > /tmp/got_sse.txt
+    diff -u "$WORKLOADS/sse.txt" /tmp/got_sse.txt >/dev/null
+    echo "PARITY OK: /sse?datastar matches workloads/sse.txt byte-for-byte ($(wc -c < /tmp/got_sse.txt) bytes)"
+  fi
 }
 
 bench_server() {
   local name="$1"
   local port="$2"
-  local tpl_path="$3"
-  local sse_path="$4"
-  shift 4
+  local do_conduit="$3"
+  shift 3
 
   echo ""
   echo "=== $name (pinned cores 0-3, loader cores 4-11, warmup=$WARMUP, dur=$DURATION) ==="
   taskset -c 0-3 "$@" >/tmp/bench_srv.log 2>&1 &
   PID_SERVER=$!
   wait_port "$port"
+  head -n 3 /tmp/bench_srv.log
+  verify_parity "$port"
   local rss0
   rss0="$(rss_mib "$PID_SERVER")"
 
-  run_oha "Plaintext H1 (256c)"      -c 256 "http://127.0.0.1:$port/plaintext"
-  run_oha "Plaintext h2c (32c x 8s)" --http2 -c 32 -p 8 "http://127.0.0.1:$port/plaintext"
-  run_oha "Echo 4KiB H1 (256c)"      -c 256 -m POST -T application/octet-stream -D "$ECHO_FILE" "http://127.0.0.1:$port/echo"
-  run_oha "Templates H1 (256c)"      -c 256 "http://127.0.0.1:$port$tpl_path"
-  run_oha "SSE Datastar H1 (128c)"   -c 128 "http://127.0.0.1:$port$sse_path"
-  run_oha "Churn close H1 (64c)"     -c 64 --disable-keepalive "http://127.0.0.1:$port/plaintext"
+  run_oha "Plaintext H1 (256c)"        -c 256 "http://127.0.0.1:$port/plaintext"
+  run_oha "Plaintext h2c (32c x 8s)"   --http2 -c 32 -p 8 "http://127.0.0.1:$port/plaintext"
+  run_oha "Echo 4KiB H1 (256c)"        -c 256 -m POST -T application/octet-stream -D "$ECHO_FILE" "http://127.0.0.1:$port/echo"
+  run_oha "Catalog H1 (256c, 8.7KB)"   -c 256 "http://127.0.0.1:$port/catalog"
+  run_oha "SSE Datastar H1 (128c)"     -c 128 "http://127.0.0.1:$port/sse?datastar=%7B%22count%22%3A41%7D"
+  run_oha "Churn close H1 (64c)"       -c 64 --disable-keepalive "http://127.0.0.1:$port/plaintext"
+  if [[ "$do_conduit" == "1" ]]; then
+    run_oha "Conduit JSON H1 (128c)"   -c 128 "http://127.0.0.1:$port/api/articles"
+    run_oha "Conduit SSR H1 (128c)"    -c 128 "http://127.0.0.1:$port/articles"
+    run_oha "Conduit Auth H1 (64c)"    -c 64 -m POST "http://127.0.0.1:$port/api/users"
+  fi
 
   local rss1
   rss1="$(rss_mib "$PID_SERVER")"
@@ -107,8 +129,26 @@ bench_server() {
 echo "Kernel: $(uname -r) | CPU: $(nproc) cores | oha: $($OHA --version)"
 echo "Binary sizes: fourneau-zig=$(du -h "$ZIG_BIN" | cut -f1), Goose Fourneau=$(du -h "$GOOSE_BIN" | cut -f1)"
 
-bench_server "fourneau-zig (io_uring, 4 shards)" "$PORT_ZIG" "/catalog" "/sse?datastar=%7B%22count%22%3A41%7D" \
+bench_server "fourneau-zig (io_uring, 4 shards)" "$PORT_ZIG" 0 \
   env ROUX_ADDRESS=127.0.0.1 ROUX_PORT="$PORT_ZIG" "$ZIG_BIN"
 
-bench_server "Goose Fourneau (epoll, 4 workers)" "$PORT_GOOSE" "/templates" "/sse/datastar" \
+bench_server "Goose Fourneau (io_uring + #platform web, 4 workers)" "$PORT_GOOSE" 1 \
   "$GOOSE_BIN" --port "$PORT_GOOSE" --workers 4
+
+# Optional TLS 1.3 + ALPN h2 + kTLS benchmark when openssl CLI is available.
+if command -v openssl >/dev/null 2>&1; then
+  openssl req -x509 -newkey rsa:2048 -keyout /tmp/fourneau_tls.key -out /tmp/fourneau_tls.crt \
+    -days 1 -nodes -subj "/CN=127.0.0.1" >/dev/null 2>&1
+  echo ""
+  echo "=== Goose Fourneau TLS 1.3 + kTLS (4 workers) ==="
+  taskset -c 0-3 "$GOOSE_BIN" --port "$PORT_TLS" --workers 4 \
+    --tls-cert /tmp/fourneau_tls.crt --tls-key /tmp/fourneau_tls.key >/tmp/bench_srv.log 2>&1 &
+  PID_SERVER=$!
+  wait_port "$PORT_TLS"
+  head -n 3 /tmp/bench_srv.log
+  run_oha "Plaintext H2+TLS (32c x 8s)" --insecure --http2 -c 32 -p 8 "https://127.0.0.1:$PORT_TLS/plaintext"
+  run_oha "Catalog H2+TLS (32c x 8s)"   --insecure --http2 -c 32 -p 8 "https://127.0.0.1:$PORT_TLS/catalog"
+  kill "$PID_SERVER" 2>/dev/null || true
+  wait "$PID_SERVER" 2>/dev/null || true
+  PID_SERVER=""
+fi

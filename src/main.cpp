@@ -16,6 +16,13 @@
 #include "build.h"
 #include "packages.h"
 #include "native.h"
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #ifdef GOOSE_UNITY
 #include "tu_ast.cpp"
 #include "tu_parser.cpp"
@@ -1622,7 +1629,9 @@ static string ManPage() {
 static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
     string target;
     bool once = false;
+    bool hot_shared = false;
     int interval_ms = 200;
+    [[maybe_unused]] int handoff_port = -1;
     vector<string> dev_args;
     for (int i = firstarg; i < argc; i++) {
         string a = argv[i];
@@ -1631,6 +1640,8 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
             break;
         }
         if (a == "--once") once = true;
+        else if (a == "--hot") hot_shared = true;
+        else if (a == "--handoff-port" && i + 1 < argc) handoff_port = atoi(argv[++i]);
         else if (a == "--interval-ms" && i + 1 < argc) interval_ms = max(25, atoi(argv[++i]));
         else if (!a.empty() && a[0] == '-') {
             fprintf(stderr, "error: unknown option for goose dev: %s\n", a.c_str());
@@ -1639,7 +1650,7 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         else if (target.empty()) target = a;
     }
     if (target.empty()) {
-        fprintf(stderr, "usage: goose dev [--once] [--interval-ms N] <file.goose> [-- args...]\n");
+        fprintf(stderr, "usage: goose dev [--once] [--hot] [--handoff-port N] [--interval-ms N] <file.goose> [-- args...]\n");
         return 1;
     }
     std::error_code tec;
@@ -1722,7 +1733,25 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         }
         return h;
     };
+    auto dev_dir = cat(GooseHome(), "/dev");
+    std::error_code mkec;
+    filesystem::create_directories(dev_dir, mkec);
+    auto bin_path = cat(dev_dir, "/", PathStem(target), "_",
+                        ComptimeHashHex(AbsolutePath(target)).substr(0, 12),
+                        #ifdef _WIN32
+                            hot_shared ? ".dll" : ".exe"
+                        #elif defined(__APPLE__)
+                            hot_shared ? ".dylib" : ""
+                        #else
+                            hot_shared ? ".so" : ""
+                        #endif
+                        );
     if (once) {
+        if (hot_shared) {
+            vector<string> bcmd = { exe, "build", "--shared", "--fast", "-o", bin_path, target };
+            fprintf(stderr, "goose dev: building Tier 2 hot-swap library %s\n", bin_path.c_str());
+            return RunPassthrough(bcmd);
+        }
         vector<string> cmd = { exe, "run", "--no-cache", target };
         if (!dev_args.empty()) {
             cmd.push_back("--");
@@ -1731,37 +1760,78 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         fprintf(stderr, "goose dev: running %s (TinyCC hot-reload)\n", target.c_str());
         return RunPassthrough(cmd);
     }
-    auto dev_dir = cat(GooseHome(), "/dev");
-    std::error_code mkec;
-    filesystem::create_directories(dev_dir, mkec);
-    auto bin_path = cat(dev_dir, "/", PathStem(target), "_",
-                        ComptimeHashHex(AbsolutePath(target)).substr(0, 12),
-                        #ifdef _WIN32
-                            ".exe"
-                        #else
-                            ""
-                        #endif
-                        );
+    // Tier-1 zero-downtime listening socket handoff on POSIX when `--handoff-port N` (or `--port N`) is given.
+#ifndef _WIN32
+    if (!hot_shared) {
+        if (handoff_port < 0) {
+            for (size_t di = 0; di + 1 < dev_args.size(); di++)
+                if (dev_args[di] == "--port") { handoff_port = atoi(dev_args[di + 1].c_str()); break; }
+        }
+        if (handoff_port > 0 && handoff_port <= 65535) {
+            int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (listen_fd >= 0) {
+                int one = 1;
+                setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+                setsockopt(listen_fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+                struct sockaddr_in addr {};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons((uint16_t)handoff_port);
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(listen_fd, 4096) == 0) {
+                    int fl = fcntl(listen_fd, F_GETFD, 0);
+                    if (fl >= 0) fcntl(listen_fd, F_SETFD, fl & ~FD_CLOEXEC);
+                    auto fd_str = to_string(listen_fd);
+                    setenv("GOOSE_DEV_LISTEN_FD", fd_str.c_str(), 1);
+                    fprintf(stderr, "goose dev: holding listening socket fd=%d on 127.0.0.1:%d (zero-downtime handoff)\n",
+                            listen_fd, handoff_port);
+                } else {
+                    close(listen_fd);
+                }
+            }
+        }
+    }
+#endif
     intptr_t child = 0;
     auto rebuild_and_spawn = [&]() {
         auto t0 = chrono::steady_clock::now();
-        StopChild(child);
-        child = 0;
-        vector<string> bcmd = { exe, "build", "--fast", "-o", bin_path, target };
+        // Build to a sibling temp path first so syntax errors keep the previous server running
+        // and `--hot` shared libraries are never overwritten in-place while mmap'd.
+        auto tmp_path = cat(bin_path, ".tmp");
+        vector<string> bcmd = { exe, "build", "--fast", "-o", tmp_path, target };
+        if (hot_shared) bcmd.insert(bcmd.begin() + 2, "--shared");
         int brc = RunPassthrough(bcmd);
         if (brc != 0) {
-            fprintf(stderr, "goose dev: build failed (exit %d), waiting for next edit...\n", brc);
+            std::error_code rmec;
+            filesystem::remove(tmp_path, rmec);
+            fprintf(stderr, "goose dev: build failed (exit %d), keeping previous build and waiting...\n", brc);
+            return;
+        }
+        auto ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count();
+        if (hot_shared) {
+            if (auto ec = RenamePath(tmp_path, bin_path)) {
+                fprintf(stderr, "goose dev: failed to publish %s: %s\n", bin_path.c_str(), ec.message().c_str());
+                return;
+            }
+            fprintf(stderr, "goose dev: rebuilt Tier 2 hot-swap library %s in %lld ms\n",
+                    bin_path.c_str(), (long long)ms);
+            return;
+        }
+        StopChild(child); child = 0;
+        if (auto ec = RenamePath(tmp_path, bin_path)) {
+            fprintf(stderr, "goose dev: failed to publish %s: %s\n", bin_path.c_str(), ec.message().c_str());
             return;
         }
         vector<string> rcmd = { bin_path };
         rcmd.insert(rcmd.end(), dev_args.begin(), dev_args.end());
         child = SpawnPassthrough(rcmd);
-        auto ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count();
         if (!child) fprintf(stderr, "goose dev: failed to launch %s\n", bin_path.c_str());
         else fprintf(stderr, "goose dev: restarted %s in %lld ms\n", target.c_str(), (long long)ms);
     };
     auto stamp = scan_stamp();
-    fprintf(stderr, "goose dev: watching %s (Tier 1 sharded --fast reload)\n", target.c_str());
+    fprintf(stderr, "goose dev: watching %s (%s)\n", target.c_str(),
+            hot_shared ? "Tier 2 --shared --fast hot-swap" : "Tier 1 sharded --fast reload");
     rebuild_and_spawn();
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));

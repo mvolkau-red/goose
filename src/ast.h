@@ -2997,6 +2997,7 @@ struct Ast {
     // Batched single-JIT execution for multiple `#run` value directives in one file.
     function<void(vector<BatchBakeItem> &)> comptime_batch;
     vector<ComptimeRequest> check_requests;  // Stage 2 `#check #run` directives (run post-Purity).
+    vector<ConstAssert *> top_const_asserts; // File-scope `#assert cond [, "msg"];` checks.
     // A `#run` value's bytes, in `shaders` under "bake", a newline and its number (B_BAKED), and the
     // type of the value the program of a `#run` gave (B_CT_BAKE), which the driver reads.
     int nbakes = 0;

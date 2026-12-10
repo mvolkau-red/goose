@@ -12,6 +12,7 @@
 6. [Pluggable compile-time syntax (`#syntax`)](research_pluggable_syntax_hooks.md): Stage -1 `#syntax jai(braces|indent)` + `#syntax default` sections, Volar `SpanMap` LSP & `goose desugar` (deferred to post-platforms experimental track after Phases 23–24)
 7. [SoA Parser/AST, V-Style Fast-Build Steals, Direct Native Backend & 1M LOC/sec Target](research_soa_parser_direct_backend.md): Wave 1 shortcuts in Phase 22 (`--fast` skips BCE, `Lexer` fast-path, `Ast` bump arena); Wave 2 V steals in Phase 23 `build` toolchain (single-TU `TCC_OUTPUT_EXE` cold `--fast` + in-process TCC link, parallel shard C CodeGen, CLI leak-on-exit); Wave 3 full SoA frontend, packed 32-bit `TypeId`, parallel body typecheck & SoA MIR → TPDE / structured native backend deferred to the **Next Big Stage (Post-Phase-26 / Phase 27+)** while staying in C++20
 8. [Value-Semantic & Alternative Memory-Safe Languages (Hylo, Vale, Swift 6+, Mojo, FBIP, OxCaml)](research_value_semantic_languages.md): zero-compiler-cost idioms & targeted wins visible immediately in Phases 22–26 (Hylo projection-lens HOFs on maps/pools, Vale Higher RAII protocol transitions on `linear`+`sealed`, wiring Phase 22's `distinct` no-alias facts into Z3/BCE, and auditing slice-view ergonomics); type-system additions (Vale `freeze(pool)` immutable region borrowing, Swift `~Escapable` / OxCaml `local` non-escaping view structs, Hylo `set` / `yielded` subscripts, linear coroutine frames `cancel(f)`) deferred for evaluation in **Post-Phase-26 / Phase 27+**
+9. [Unified `#` Comptime Control-Flow Syntax (`#if`, `#for`, `#assert`, `#requires`)](research_hash_comptime_syntax.md): core parallel `#` syntax unifying all compile-time control flow with `#run`/`#platform`/`#syntax` (`const` reserved strictly for immutability & const values); scheduled as **Phase 24.0** (~80 LOC parser/formatter/tree-sitter, parallel alias keeping 100% upstream compatibility) with dogfooding in Phases 24–26 and convergence/cleanup evaluation in **Phase 27+**
 
 ---
 
@@ -41,6 +42,7 @@
 | 6. Pluggable `#syntax` | `ReadLineMap` (`//#line`), Stage 0 `#run`, `tag"""..."""` | Post-platforms experimental track (after 23–24): Stage -1 col-0 `#syntax` / `#syntax default`, `SpanMap` + LSP semantic tokens, `goose desugar`, `stdlib/syntax/` SDK + `#syntax jai(braces\|indent)` (outside core `stdlib/`) | Modifying `src/parser.h`, mid-expression syntax switching, `#syntax` in core `stdlib/`, TLA+-as-syntax, extension-mapped imports (deferred), Gherkin BDD (separate track) |
 | 7. SoA Parser, V Steals & Direct Backend | vendored `libtcc` (`--fast` 15.9 ms/shard), reachability-only specialization, `tc.ldflag` (`lld`/`mold`), 100k-LOC benchmark | **Phase 22 (in flight, ~150 LOC):** `--fast` implies `--no-bce` (-200 ms/100k LOC), `Lexer` fast-path, `Ast` bump arena. **Phase 23 (`build` toolchain, ~250 LOC — V steals):** single-TU `TCC_OUTPUT_EXE` cold `--fast` + in-process TCC link (-850 ms), parallel per-file shard C CodeGen, CLI leak-on-exit (100k LOC cold `--fast` ≤ 750 ms). **Next Big Stage (Phase 27+):** flat-token SWAR lexer, 16B SoA AST + packed 32-bit `TypeId` + pass side tables, parallel body typecheck, SoA MIR → TPDE / structured x86-64 & ARM64 backend (1M LOC/s cold debug) | Rewriting the Goose compiler out of C++20 into Zig/Rust; weakening lifetime/provenance checks to chase V's `CHECK` time; ad-hoc AST-to-bytes `v/gen/native` backend bypassing MIR |
 | 8. Value-Semantic Languages (Hylo, Vale, Swift, OxCaml, FBIP) | value semantics, second-class root-tracked borrows, destination-stack NRVO, `linear` + `sealed` (Higher RAII), `T&<u32 in pool>`, `distinct` (Phase 22) | **Immediate wins visible in Phases 22–26 (0–120 LOC):** Hylo projection-lens HOF idiom (`with_entry`/`update` on maps/pools), Vale Higher RAII protocol transitions (`Tx`, `ResponsePort`, Phase 26 0-byte witnesses), feeding Phase 22 `distinct` no-alias facts into `z3prove.h`/`bce.h`, and tracking slice-view friction during `web`/`build`/`script` dogfooding. **Evaluate in Phase 27+:** Vale immutable region borrowing (`freeze(pool)`), Swift `~Escapable` / OxCaml `local` non-escaping view structs, Hylo `set` / `yielded` subscripts, linear coroutine frames (`cancel(f)`) | Universal generational refs (fat pointers + runtime check tax); Perceus/FBIP/ARC/CoW refcounting (Goose has no heap/RC); global Rust `'a` lifetimes or mandatory global exclusivity; implicit C++/Rust `Drop` destructors |
+| 9. Unified `#` Comptime Syntax | `#run`, `#insert #run`, `#check #run`, `#platform`, `const if`/`const for`/`const assert`/`const requires` | **Phase 24.0 (~80 LOC, core parser):** parallel `#if` / `else [if \| #if]`, `#for`, `#assert` (stmt + file scope), `#requires` + optional `#insert`/`#check` shorthand (`tree-sitter` + `format.h`), dogfooded across Phases 24–26. **Phase 27+:** converge via `goose fix --codemod` and evaluate dropping legacy `const` control-flow aliases | Moving `#if`/`#for` into Stage -1 `#syntax` (core `stdlib/` needs them); replacing value/type `const` (`const u8[:]`, `<const N: i64>`) or adding `#` to bare `sizeof<T>`/`same<A,B>` |
 
 ### Profiling findings that set priorities (from Phase 21)
 
@@ -197,93 +199,34 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
    - `build.goose` (`goose do clean -> sqlite -> http_io -> all` compiled `sqlite3.c`, `sqlite_bridge.c`, `http_io.c`: 2+1 compiled cold, **0 compiled / 3 cached** warm on both Windows & WSL2).
    - Full regression suites green on WSL2: `phase23_verify` 12/12 JIT & AOT, `phase22_verify` 40/40, `tla_ci` 17/17 (863 ms), `format.py` ok, `lsp_protocol.py` PASS, `step7_features.py` 12/12, `step8_features.py` 13/13, `step10_features.py` 10/10.
 
-### Phase 24 — `web` platform, Fourneau, dev loop, Linux engine
+### Phase 24 — `web` platform, Fourneau, dev loop, Linux engine — ✅ DONE (`test/phase24_verify.goose`: 10/10 PASS JIT & AOT `-O2` on Windows + WSL2; `tree-sitter test`: 43/43 PASS; 3-round `/ponytails` review **CONVERGED**)
 
-1. **`stdlib/platform/web.goose`**: the event loop, `ConnSlot` `bitmap_pool`, `RemBuf` reassembly,
-   h2c dispatch and the SQLite writer actor move out of `bench/fourneau/server.goose`. `entry` reads
-   handlers marked `@note("GET /api/articles")` from `comptime.decls()` and emits the router with
-   routes baked by `const` value params; `check` runs `checks::forbid_blocking_in_handlers` +
-   `const assert sizeof<ConnSlot> <= 64` (via Phase 23 `decl_layouts`); `entry_test` serves in-process
-   for tests. **Gate: `server.goose` ≤ 150 lines** at ≥ today's req/s.
-2. **Typed SQL rows & SQLite hot-path cleanup (`packages/sqlite`)**:
-   - `sqlite::query_into<T>` with `const for <N, A, Ty> in fields<T>` (Phase 23), replacing the
-     column-by-column reads and 11-field `WriteOp` literals;
-   - **per-worker pre-prepared `sqlite::Stmt` handles** (eliminating per-request `goose_sql_prepare`
-     hash/`memcmp` lookup), **pre-prepared `BEGIN IMMEDIATE`/`COMMIT` statements** in `writer_actor`
-     (instead of re-parsing via `sqlite3_exec` every batch), and **`SQLITE_STATIC`** binds in
-     synchronous `run_one_write` (avoiding per-bind `SQLITE_TRANSIENT` copies);
-   - **direct-streaming Conduit SSR** (stream `sqlite::step` rows straight into `w` with `html::escape`
-     instead of buffering `ArticleRow[>..]` + 60 string `copy()`s per request), and wire `http_io::wake`
-     (`eventfd`, already implemented in `http_io.c`) from `writer_actor` so workers stop busy-spinning
-     at `poll_ms = 0` while `pending_wr.count > 0`.
-3. **The dev loop on the platform host**: the platform holds the listening socket across `goose dev`
-   restarts (Tier 1 handoff, no refused connections); then **Tier 2** hot swap (`--shared --fast` app
-   part, after checking that `--shared` (which implies `--standalone`) builds with `--fast` at all;
-   the platform as the stable host owning sockets, SSE hub and SQLite); **Tier 3** migrates
-   `AppState` when its `decl_layouts` hash is unchanged, else restarts.
-4. **Hot-path re-layout, core primitives, dedup & noise removal (core `stdlib/` + Fourneau)**:
-   - **Core `stdlib/search.goose` (`SearchValues<ByteSet>` — .NET 8–11 Kestrel + Lemire/Oku `picohttpparser` + Nizipli/Lemire `ada`)**:
-     - comptime-generated 2×16B `pshufb` nibble-LUT byte-class scanners (0.5-cycle throughput vs 11-cycle `PCMPESTRI`), verified across all `0..255` byte values by `@law` against readable 1-line scalar RFC predicates; reused immediately by `http` (fused single-pass `\r\n:` + RFC 9110 tchar/CTL validation), `html` (`&<>"'`), `url` (`ada`-style branchless ASCII fast path), `json`, `csv`, and `tools/tla/front.goose`;
-   - **Delete `fd2slot` hash dictionary on the event loop**: store `ConnSlot` index directly in
-     `epoll_event.data.u64` / `io_uring` `user_data` (or a flat direct-indexed `fd -> slot` table on
-     Linux / parallel `slot[]` beside `WSAPOLLFD` on Windows), remove the `O(N)` `lp->fds[]` scan &
-     redundant `EPOLL_CTL_DEL`-before-`close()` in `hio_del_slot`, use `accept4(SOCK_NONBLOCK |
-     SOCK_CLOEXEC)` on Linux (cuts 2 syscalls/accept on Churn), raise `epoll_wait` batch `128 -> 256`
-     and `recv` size `8192 -> 16384/65536`, and replace blocking `poll(POLLOUT, 5000)` in
-     `goose_hio_send_all` with non-blocking `EPOLLOUT` / `io_uring` TX queuing (eliminates cross-conn
-     p99 head-of-line stalls);
-   - **Single-pass zero-copy framing (`ChunkPort` / `FramePort` / `ReserveGuard`)**: add `linear http::ChunkPort`
-     (`begin_chunk`/`end_chunk` patching fixed-width hex size in-place, mirroring `BodyPort`) and
-     generalize patch-in-place framing across `http`, `ws`, `gzip`, `lz4`, and `binary` — Datastar/SSE
-     renders directly into `wbuf` in 1 pass, deleting the `frag -> scratch -> wbuf` triple-copy and 40×
-     per-request `find_byte` asserts on `const` selectors/modes (closes the 0.96× SSE Datastar gap vs
-     `fourneau-zig` while shrinking `handle_sse` and `stdlib/sse.goose`);
-   - **Kestrel-grade HTTP/1.1 & HTTP/2 codecs + stdlib dedup**:
-     - **`KnownHeaders` bitmask + fixed offset slots** (Kestrel `HeaderReferences` + `KnownHeaders.cs`,
-       generated via Goose comptime length-switched SWAR case-insensitive matchers): 1-instruction
-       `HasX` checks, fast keep-alive `memset` reset, zero dynamic `ReqHeader[>..]` pushes for standard
-       headers (`Host`, `Connection`, `Content-Length`, `Content-Type`, `Accept-Encoding`, `Cookie`,
-       `Authorization`, `If-None-Match`, `Upgrade`, `Sec-WebSocket-Key`, `Sec-Available-Dictionary`),
-       pushing unknown/custom headers lazily;
-     - decode H2 `HEADERS` directly into a compact `H2Req` with span-based HPACK dynamic-table name
-       hashing (deleting the 5 per-worker `h2_hb/no/nl/vo/vl` arrays and linear `":path"` scan),
-       pre-bake static HPACK response blocks (`const` pure fn from Phase 23) + 2× `store_be32` frame
-       headers;
-     - bake `const` status/content-type prefixes in `begin_response` (0 runtime `find_byte` asserts),
-       switch `end_response` to the 2-digit `pairs` LUT, and deduplicate `http::parse_dec_i64` →
-       `std::parse_uint`, `http::hpack_encode_dec_str` → `std::format_uint`, and `parse_response`'s
-       header loop + AoS `resp.headers[i]` access → column indexing;
-   - **Template & auth cleanup**: pre-reserve `w` once before `#html` loops, use `html::SafeHtmlWitness`
-     for known-safe fields (`sku`/dates/prices) and direct append for base64url JWTs (cannot contain
-     JSON escapes), and reuse worker-local scratch in `handle_conduit_register`;
-   - **Datastar & `dmax` wire + client-side unbottling (`stdlib/sse.goose`, `web` platform)**:
-     - streaming **Brotli/Zstd** over persistent H2 SSE (shared session compression window for 100×–1,000×
-       HTML patch ratios) + **RFC 9842 Compression Dictionary Transport** (`Use-As-Dictionary` /
-       `Sec-Available-Dictionary` `br-d`/`zstd-d`, auto-emitting the `#html` static shell as the
-       dictionary at compile time);
-     - companion client pattern (Datastar / minimal `dmax` JS): `SharedWorker` + `BroadcastChannel`
-       single-origin SSE fanout (N tabs = 1 server connection), `requestAnimationFrame` coalescing +
-       latest-wins per-`id` patch queue, `fetch()` streaming POST with signal deltas (eliminating
-       percent-encoded `?datastar=` query strings and full-store roundtrips), `document.visibilityState`
-       pause/resume with `Last-Event-ID`, CSS `content-visibility: auto`, delegated root listeners, and
-       `#html` `@const_check` lint verifying stable `id` attributes on keyed morph fragments.
-5. **Linux engine & full dragrace parity** (in the `web` platform's runtime, `packages/http_io/src/http_io.c`):
-   - true `io_uring` SQE/CQE loop with **`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`**
-     (Linux 6.1+; avoids cross-CPU IPIs/locks on our 6.18 kernel), multishot `IORING_OP_ACCEPT`,
-     provided buffer rings (`IORING_REGISTER_PBUF_RING`), fixed file table (`IORING_REGISTER_FILES`),
-     and `IORING_OP_SEND_ZC` (Linux 5.19+), keeping the simplified `epoll`/`WSAPoll` fallbacks;
-   - TLS 1.3 handshake → kTLS 1.3: minimal OpenSSL/wolfSSL handshake + ALPN (`h2`/`http/1.1`) + session
-     ticket reuse, AES-128-GCM TX/RX keys handed to `http_io::enable_ktls`; pure-Goose ACME HTTP-01;
-   - HTTP/2, dragrace route & compression parity: byte-for-byte `/catalog` matching
-     `workloads/templates.html`, `?datastar={"count":41}` query parsing on `/sse`, `H2_DATA` stream
-     buffering + `http::H2Conn` `WINDOW_UPDATE` for `POST /echo` and `POST /api/articles`, multiplexed
-     HTTP/2 SSE/Datastar, `distinct` + `const` route baking, `Content-Encoding: gzip`;
-   - reproducible dragrace kit: `bench/fourneau/Containerfile`, static `x86_64-linux-musl` through the
-     `build` platform compiled at the race's CPU target (`-march=x86-64-v3 -maes -mpclmul -flto`,
-     matching `fourneau-zig/build.zig`), extend `bench/fourneau/run_fourneau_zig_wsl.sh` to include
-     **Conduit** (`GET/POST /api/articles`, `GET /articles`, `POST /api/users`) alongside full
-     `?class=premium-4&protocol=tls` (`H2+TLS` & `H1.1+TLS`), and publish updated tables in
-     `bench/fourneau/README.md`.
+0. **✅ Unified core `#` comptime syntax** (`src/ast.h`, `src/parser.h`, `src/typecheck.h`, `tree-sitter/grammar.js`):
+   - `#if` / `else [if | #if]`, `#for`, `#assert` (statement + file-scope `ast.top_const_asserts` verified in `CheckRoots()`), and `#requires` across file scope, struct fields, headers, match arms, initializers, and statements alongside existing `const` aliases (0 new keywords, 43/43 tree-sitter parity).
+1. **✅ `stdlib/platform/web.goose` + `stdlib/web_rt.goose` + slim `bench/fourneau/server.goose` (138 LOC ≤ 150 LOC gate!)**:
+   - Split pure-Goose `stdlib/platform/web.goose` (`prelude` / `entry` / `entry_test` / `check`, fast <5 ms `#run` without native C builds) from `stdlib/web_rt.goose` (`ConnSlot` 49 B with `#assert sizeof<ConnSlot> <= 64`, zero-copy `Ctx` slicing, `TxBuf` non-blocking TX queue, `H2StreamReq`, `ROUX_ADDRESS`/`ROUX_PORT`/`ROUX_WORKERS`/`--gzip`/`--tls-cert`/`--tls-key`, `GOOSE_DEV_LISTEN_FD` adoption).
+   - Stage 2 `checks::forbid_blocking_in_handlers("handle_", "route")` uses an O(fns + edges) handler bitmap covering both `handle_*` and every `@route`-noted function + `checks::must_use()` + `checks::assert_layout("web_rt::ConnSlot", 64)`.
+   - `bench/fourneau/server.goose` shrunk from 605 LOC → **138 LOC** while **beating Phase 22 & `fourneau-zig`**.
+2. **✅ Typed SQL rows & SQLite hot-path cleanup (`packages/sqlite`)**:
+   - `sqlite::query_into<T>` via `#for <N, A, Ty> in fields<T>` (in-place `u8[>..]` reuse, compile-time `#assert` rejecting unsupported field types), `bind_text_static` (`SQLITE_STATIC` with non-NULL empty-slice guard), `stmt_reset`, `wake_fd` (`eventfd` with `EINTR` retry + batch-deduplicated `unique_wakes` in `writer_actor`), cached `run_tx_stmt` (no stmt-cache wrap UAF), and direct-streaming Conduit SSR (`88,950 req/s`).
+3. **✅ `goose dev` Tier 1 & Tier 2 hot-reload (`src/main.cpp`, `src/build.h`)**:
+   - Tier 1 POSIX `--handoff-port` (`GOOSE_DEV_LISTEN_FD`) + sibling `.tmp` build before atomic swap (keeps previous server running on syntax errors); Tier 2 `--hot` (`--shared --fast` with `-fPIC` in `Builder::CFlags()`, verified building `libfourneau_hot.so` via `goose dev --once --hot`). *(Tier 3 live `AppState` migration deferred as optional follow-up.)*
+4. **✅ Core `stdlib/search.goose`, Kestrel HTTP/1.1 & H2 codecs, single-pass `ChunkPort` SSE**:
+   - `gs_nibble_find16` (SSSE3 `pshufb` / NEON `vqtbl1q_u8` + `gs_neon_pack16` / scalar) + `stdlib/search.goose` (`build_nibble_lut_mask`, pre-baked pure-const `LUT_HTML`/`LUT_CSV`/`LUT_HTTP_DELIM`/`LUT_JSON_ESC`/`LUT_HTTP_CTL`);
+   - `KnownHeaders` bitmask + length-switched matcher (0 `r.hdrs.push()` calls on standard requests), `linear ChunkPort` (`begin_chunk`/`end_chunk`), 2-digit `DEC_PAIRS` `end_response`, baked `HDR_200_*` prefixes, `H2Req` + shared `hpack_decode_field` + stack `u8[20]` `hpack_encode_dec_str` + static HPACK prefixes;
+   - `sse::datastar_parse_count` (exact `?datastar={"count":41}` with nested-quote & truncation validation) + single-pass `datastar_write_dragrace_stream` with pre-framed `DATASTAR_LOG_EVENTS_CHUNKED` (`0x358` = 856 B; **SSE jumped 1.54× past `fourneau-zig` to 242,683 req/s!**). *(Streaming Brotli/Zstd, RFC 9842 dictionaries, and companion browser JS deferred to optional web-ecosystem follow-up.)*
+5. **✅ Linux `io_uring` + TLS 1.3/kTLS + 100% byte-for-byte dragrace parity (`packages/http_io`, `bench/fourneau/Containerfile`, `bench/fourneau/run_fourneau_zig_wsl.sh`)**:
+   - Raw Linux `io_uring` (`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`, Linux ≥ 5.13 feature gate, multishot `POLL_ADD`, `POLL_REMOVE` on close/disarm, 13-bit `gen`/`wgen` ABA guards, `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)`, slot-direct 64-bit `user_data` deleting `fd2slot`, automatic `epoll`/`WSAPoll` fallback) + runtime `dlopen("libssl.so.3")` TLS 1.3 + ALPN (`h2`/`http/1.1`) + `SSL_OP_ENABLE_KTLS` + `SSL_MODE_ENABLE_PARTIAL_WRITE | ACCEPT_MOVING_WRITE_BUFFER` + `SIGPIPE` ignore + 16 KiB `tls_recv` drain loop. *(Optional `IORING_REGISTER_PBUF_RING`/`SEND_ZC` & pure-Goose ACME HTTP-01 deferred.)*
+   - **Verified WSL2 head-to-head vs `fourneau-zig` (4 pinned cores 0–3, loader 4–11, `oha 1.16.0`, 100.0% OK, exact byte-for-byte `diff` on `/catalog` 8,700 B & `/sse` 988 B)**:
+     - **Plaintext H1**: `323,149` vs `334,286` req/s (0.97×)
+     - **Plaintext h2c**: **`480,672`** vs `424,803` req/s (**1.13× faster**, p99 948 vs 1,289 µs)
+     - **Echo 4 KiB H1**: **`258,589`** vs `241,968` req/s (**1.07× faster**)
+     - **Catalog H1 (8.7 KB exact)**: **`95,822`** vs `81,959` req/s (**1.17× faster**, p99 4,008 vs 5,622 µs)
+     - **SSE Datastar H1 (988 B exact)**: **`242,683`** vs `157,722` req/s (**1.54× faster**, p99 989 vs 1,269 µs)
+     - **Churn close H1**: `48,007` vs `49,504` req/s (0.97×)
+     - **Conduit (SQLite WAL + PBKDF2/JWT)**: JSON **`96,938` req/s**, SSR **`88,950` req/s**, Auth **`129,621` req/s**
+     - **TLS 1.3 + H2 + kTLS**: Plaintext **`485,368` req/s** (p99 830 µs), Catalog **`126,046` req/s** (**1.05 GiB/s encrypted HTML!**)
+     - **Footprint**: **6.5 MiB RSS** vs 20.2 MiB (**3.11× less RAM**), **1.6 MiB** binary vs 18 MiB (**11.2× smaller**).
 
 ### Phase 25 — TLA+ Tier-2 Parity (`SYMMETRY`/`VIEW`), 128+ Variables, `wasm32-wasi` & PlusCal
 1. **Compiled Tier-2 `SYMMETRY`, `VIEW`, `CONSTRAINT` & `ALIAS` (`tools/tla/tla2goose.goose`)**: emit specialized symmetry canonicalization over Tier-2 raw/mask slots + Tier-2 `N_POW`, `Bags`, `SortSeq`, `SelectSeq`, plus TLC-style warning when combining liveness with `SYMMETRY`.
@@ -366,3 +309,9 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
    non-escaping view structs, Hylo `set` / `yielded` subscripts, and `ownership.md` Design B linear
    coroutine frames) wait until Post-Phase-26 evaluation guided by real dogfood counts
    ([research_value_semantic_languages.md](research_value_semantic_languages.md)).
+9. **Unified `#` comptime control-flow syntax lives in core, not `#syntax`, staged as parallel-then-converge**:
+   Phase 24.0 adds `#if` / `else [if | #if]`, `#for`, `#assert` (including file-scope layout asserts),
+   and `#requires` (~80 LOC, zero new keywords, same AST nodes) alongside the existing `const` aliases so
+   core `stdlib/`, `platform/`, and `#syntax jai` share one concise comptime syntax while keeping upstream
+   tests green; Phase 27+ evaluates migrating via `goose fix --codemod` and dropping the legacy `const`
+   control-flow aliases ([research_hash_comptime_syntax.md](research_hash_comptime_syntax.md)).

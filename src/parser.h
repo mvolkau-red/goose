@@ -412,10 +412,11 @@ struct Parser {
         if (depth != 0) Error(cat("unterminated ", ctx));
     }
 
-    // Parses `const if cond { ... } else const if ... { ... } else { ... }` at file or struct scope.
-    void ParseStaticConstIf(const char *ctx, const function<void()> &parse_body) {
+    // Parses `const if`/`#if` chains at file or struct scope.
+    void ParseStaticConstIf(const char *ctx, const function<void()> &parse_body,
+                            bool hash_form = false, bool pre_consumed = false) {
         bool taken = false;
-        Expect(T_CONST, ctx);
+        if (!pre_consumed) Expect(hash_form ? T_HASH : T_CONST, ctx);
         bool conditional = true;
         for (;;) {
             bool cond_ok = true;
@@ -439,19 +440,30 @@ struct Parser {
                 SkipBalancedBraces(ctx);
             }
             if (!conditional || !IsNext(T_ELSE)) break;
-            conditional = IsNext(T_CONST);
+            if (hash_form) {
+                if (IsNext(T_HASH) || IsNext(T_CONST)) conditional = true;
+                else conditional = (lex.tok == T_IF);
+            } else {
+                conditional = IsNext(T_CONST);
+            }
         }
     }
 
     bool AtConstRequires() {
-        return lex.tok == T_CONST && lex.PeekTok() == T_IDENT;
+        if ((lex.tok == T_CONST || lex.tok == T_HASH) && lex.PeekTok() == T_IDENT) {
+            Lexer ahead = lex;
+            ahead.Next();
+            return ahead.attr == "requires";
+        }
+        return false;
     }
 
     ConstAssert *ParseConstRequiresClause() {
         auto line = CurLine();
-        Expect(T_CONST, "const requires");
+        bool is_hash = lex.tok == T_HASH;
+        Expect(is_hash ? T_HASH : T_CONST, is_hash ? "#requires" : "const requires");
         if (lex.tok != T_IDENT || lex.attr != "requires")
-            Error("expected 'requires' after 'const' in declaration clause");
+            Error(is_hash ? "expected 'requires' after '#'" : "expected 'requires' after 'const' in declaration clause");
         lex.Next();
         Node *cond = nullptr;
         {
@@ -472,12 +484,7 @@ struct Parser {
 
     bool AtClause() {
         if (lex.tok == T_IDENT && (lex.attr == "requires" || lex.attr == "ensures")) return true;
-        if (lex.tok == T_CONST && lex.PeekTok() == T_IDENT) {
-            Lexer ahead = lex;
-            ahead.Next();
-            return ahead.attr == "requires";
-        }
-        return false;
+        return AtConstRequires();
     }
 
     // The checks a contract lowers to, one per clause, at the clause's line:
@@ -1570,6 +1577,16 @@ struct Parser {
     void ParseRunDirective(Line line) {
         lex.Next();
         if (lex.tok == T_IMPORT) return ParseImport(line, true);
+        if (lex.tok == T_IF) {
+            ParseStaticConstIf("file #if", [&]() {
+                while (lex.tok != T_RCURLY && lex.tok != T_EOF) ParseTopDecl();
+            }, true, true);
+            return;
+        }
+        if (AtWord("assert")) {
+            ast.top_const_asserts.push_back(static_cast<ConstAssert *>(ParseConstAssert(true, true)));
+            return;
+        }
         if (AtWord("import_file")) return ParseImportFile();
         if (AtWord("import_dir")) return ParseImportDir();
         if (AtWord("platform")) return ParsePlatformDirective(line);
@@ -1910,9 +1927,6 @@ struct Parser {
         ParseMembers(st->broken, depth, startp, [&](Ast::DeclMark &kept) {
             ParseGenerics(st->generics, &kept);
             while (AtConstRequires()) {
-                Lexer ahead = lex;
-                ahead.Next();
-                if (ahead.attr != "requires") break;
                 st->const_requires.push_back(ParseConstRequiresClause());
                 KeepMember(&kept);
             }
@@ -1931,10 +1945,10 @@ struct Parser {
     void ParseFieldList(vector<Field> &fields, const char *context,
                         Ast::DeclMark *kept = nullptr) {
         while (lex.tok != T_RCURLY) {
-            if (lex.tok == T_CONST && lex.PeekTok() == T_IF) {
+            if ((lex.tok == T_CONST || lex.tok == T_HASH) && lex.PeekTok() == T_IF) {
                 ParseStaticConstIf("struct const if", [&]() {
                     ParseFieldList(fields, context, kept);
-                });
+                }, lex.tok == T_HASH);
                 IsNext(T_COMMA);
                 continue;
             }
@@ -2277,7 +2291,7 @@ struct Parser {
                     Error("a coro fn's yield type is written before its resume type");
             }
             while (AtClause()) {
-                if (lex.tok == T_CONST) {
+                if (lex.tok == T_CONST || lex.tok == T_HASH) {
                     sf->const_requires.push_back(ParseConstRequiresClause());
                     continue;
                 }
@@ -3195,9 +3209,9 @@ struct Parser {
         YieldValue yv(*this, false);
         while (lex.tok != T_RCURLY) {
             MatchArm arm;
-            if (lex.tok == T_CONST && lex.PeekTok() == T_FOR) {
+            if ((lex.tok == T_CONST || lex.tok == T_HASH) && lex.PeekTok() == T_FOR) {
                 arm.expansion = ParseConstFor(false, true);
-            } else if (lex.tok == T_CONST && lex.PeekTok() == T_IF) {
+            } else if ((lex.tok == T_CONST || lex.tok == T_HASH) && lex.PeekTok() == T_IF) {
                 arm.expansion = ParseConstIf(false, true);
             } else {
                 arm.pat = ParsePattern();
@@ -3743,8 +3757,9 @@ struct Parser {
 
     ConstFor *ParseConstFor(bool initializers, bool arms = false) {
         auto cf = New<ConstFor>(CurLine());
-        Expect(T_CONST, "const for");
-        Expect(T_FOR, "const for");
+        bool is_hash = lex.tok == T_HASH;
+        Expect(is_hash ? T_HASH : T_CONST, is_hash ? "#for" : "const for");
+        Expect(T_FOR, is_hash ? "#for" : "const for");
         if (lex.tok == T_LT) Role(R_ANGLE_OPEN);
         Expect(T_LT, "const for bindings");
         do {
@@ -3882,39 +3897,44 @@ struct Parser {
         return after != T_ASSIGN && after != T_COLON;
     }
 
-    // `const assert c, "message";` (const_for.md §11.7): c is a condition as
-    // a `const if` takes one.
-    Node *ParseConstAssert() {
+    // `const assert c, "message";` or `#assert c [, "message"];`
+    Node *ParseConstAssert(bool hash_form = false, bool pre_consumed = false) {
         auto line = CurLine();
-        Expect(T_CONST, "const assert");
+        if (!pre_consumed) Expect(hash_form ? T_HASH : T_CONST, hash_form ? "#assert" : "const assert");
         lex.Next();
         Node *cond;
         {
             CondScope cs(*this);
             cond = ParseExpr();
         }
-        Expect(T_COMMA, "const assert, which takes a message after its condition");
-        if (lex.tok != T_STRLIT)
-            Error(cat("const assert takes a string literal as its message, found '", TokStr(),
-                      "'"));
-        auto msg = New<StrLit>(CurLine(), lex.sval, lex.smultiline);
-        lex.Next();
-        Finish(msg);
-        Expect(T_SEMI, "const assert");
+        StrLit *msg = nullptr;
+        if (IsNext(T_COMMA)) {
+            if (lex.tok != T_STRLIT)
+                Error(cat(hash_form ? "#assert" : "const assert",
+                          " takes a string literal as its message, found '", TokStr(), "'"));
+            msg = New<StrLit>(CurLine(), lex.sval, lex.smultiline);
+            lex.Next();
+            Finish(msg);
+        } else if (hash_form) {
+            msg = New<StrLit>(line, "#assert failed", false);
+        } else {
+            Expect(T_COMMA, "const assert, which takes a message after its condition");
+        }
+        Expect(T_SEMI, hash_form ? "#assert" : "const assert");
         return Finish(New<ConstAssert>(line, cond, msg));
     }
 
-    // `const if c { ... } else const if d { ... } else { ... }`, each branch
-    // holding fragments of the enclosing list's category (const_for.md §11).
+    // `const if c { ... } else const if d { ... } else { ... }` or `#if c { ... } else if d { ... } else { ... }`.
     ConstIf *ParseConstIf(bool initializers, bool arms = false) {
         auto ci = New<ConstIf>(CurLine());
         ci->armfragments = arms;
-        Expect(T_CONST, "const if");
+        bool hash_form = lex.tok == T_HASH;
+        Expect(hash_form ? T_HASH : T_CONST, hash_form ? "#if" : "const if");
         auto conditional = true;
         for (;;) {
             ConstIfBranch br;
             if (conditional) {
-                Expect(T_IF, "const if");
+                Expect(T_IF, hash_form ? "#if" : "const if");
                 CondScope cs(*this);
                 br.cond = ParseScrutinee();
             }
@@ -3932,12 +3952,17 @@ struct Parser {
             }
             ci->branches.push_back(br);
             if (!conditional || !IsNext(T_ELSE)) break;
-            // Whether an `else if` is compile-time or runtime would be invisible
-            // at the keyword: a chain repeats `const`.
-            if (lex.tok == T_IF)
-                Error("else if after const if: write else const if for a compile-time "
-                      "condition, or else { if ... } for a runtime one");
-            conditional = IsNext(T_CONST);
+            if (hash_form) {
+                if (IsNext(T_HASH) || IsNext(T_CONST)) conditional = true;
+                else conditional = (lex.tok == T_IF);
+            } else {
+                // Whether an `else if` is compile-time or runtime would be invisible
+                // at the keyword: a chain repeats `const`.
+                if (lex.tok == T_IF)
+                    Error("else if after const if: write else const if for a compile-time "
+                          "condition, or else { if ... } for a runtime one");
+                conditional = IsNext(T_CONST);
+            }
         }
         return Finish(ci);
     }
@@ -3963,7 +3988,7 @@ struct Parser {
                 break;
             }
             FieldInit fi;
-            if (lex.tok == T_CONST && (lex.PeekTok() == T_FOR || lex.PeekTok() == T_IF)) {
+            if ((lex.tok == T_CONST || lex.tok == T_HASH) && (lex.PeekTok() == T_FOR || lex.PeekTok() == T_IF)) {
                 fi.val = lex.PeekTok() == T_FOR ? (Node *)ParseConstFor(true) : ParseConstIf(true);
                 inits.push_back(fi);
                 if (!IsNext(T_COMMA)) break;
@@ -4122,6 +4147,22 @@ struct Parser {
             goto nestedfndecl;
         switch (lex.tok) {
             case T_HASH:
+                if (lex.PeekTok() == T_FOR) {
+                    b->stmts.push_back(ParseConstFor(false));
+                    return true;
+                }
+                if (lex.PeekTok() == T_IF) {
+                    b->stmts.push_back(ParseConstIf(false));
+                    return true;
+                }
+                if (lex.PeekTok() == T_IDENT) {
+                    Lexer ah = lex;
+                    ah.Next();
+                    if (ah.attr == "assert") {
+                        b->stmts.push_back(ParseConstAssert(true));
+                        return true;
+                    }
+                }
                 if (!AtHashInsert() && !AtHashTag()) break;   // `#run f(x)...` is an expression.
                 ParseInsertStatements(b);
                 return true;
