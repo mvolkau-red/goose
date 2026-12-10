@@ -11,7 +11,7 @@ namespace goose {
 // (format.h): a `<` or `>` of a generic list rather than a comparison, a
 // unary operator rather than a binary one, and a bracket whose list may end
 // in a comma. Recorded only where Parser::roles is set.
-enum TokenRole : uint8_t {
+enum TokenRole : uint16_t {
     R_ANGLE_OPEN = 1,     // `<` opening a generic parameter or argument list.
     R_ANGLE_CLOSE = 2,    // `>` closing one; recorded twice for a `>>` closing two.
     R_GLUE = 4,           // `>`, `..` and `<` inside an array type's `[>..<]`.
@@ -20,6 +20,7 @@ enum TokenRole : uint8_t {
     R_GLUE_LEFT = 32,     // The `!` of `as!`.
     R_LIST = 64,          // A `(`, `[` or `{` whose list may end in a comma.
     R_FUNVAL = 128,       // The `{` of a trailing block, a function value.
+    R_TRY_CONT = 256,     // `?` followed by a continuing form (`? 66`, `? return x`, `? { ... }`).
 };
 
 struct Parser {
@@ -39,9 +40,9 @@ struct Parser {
     // The roles of the tokens parsed (TokenRole), by where each starts in
     // the source, for the formatter; null, and nothing recorded, in a
     // compile. A backtrack drops those of what it backtracks over.
-    vector<pair<const char *, uint8_t>> *roles = nullptr;
-    void Role(uint8_t r) { if (roles) roles->push_back({ lex.attr.data(), r }); }
-    void RoleAt(const char *at, uint8_t r) { if (roles) roles->push_back({ at, r }); }
+    vector<pair<const char *, uint16_t>> *roles = nullptr;
+    void Role(uint16_t r) { if (roles) roles->push_back({ lex.attr.data(), r }); }
+    void RoleAt(const char *at, uint16_t r) { if (roles) roles->push_back({ at, r }); }
     size_t RoleMark() const { return roles ? roles->size() : 0; }
     void DropRoles(size_t mark) { if (roles) roles->resize(mark); }
 
@@ -105,6 +106,13 @@ struct Parser {
     // the blocks still open there end silently, rather than each report
     // the end once more.
     bool eoferror = false;
+
+    // Top-level statements in the root file (no `fn main`): collected into
+    // `top_block` and synthesized into `fn __top() -> i64, bool` at EOF.
+    bool allow_top_stmts = false;
+    bool is_sub_parser = false;
+    bool has_top_exec_stmt = false;
+    Block *top_block = nullptr;
 
     Parser(Ast &_ast, string_view filename, const string &source, int _fileidx)
         : ast(_ast), lex(filename, source.c_str(), _fileidx, source.c_str() + source.size()),
@@ -311,8 +319,165 @@ struct Parser {
 
     // `requires` and `ensures` are keywords only after a function's signature: names
     // everywhere else (docs/design/contracts_smt_comptime.md).
+    // Parse-time constant condition evaluator for file-scope and struct-field `const if`.
+    struct ParseConstVal {
+        enum Kind { NONE, BOOL, INT, STR } kind = NONE;
+        bool b = false;
+        int64_t i = 0;
+        bool uns = false;
+        string s;
+    };
+    ParseConstVal EvalParseConstNode(Node *n, int depth = 0) {
+        if (!n || depth > 32) return {};
+        if (auto b = Is<BoolLit>(n)) return { ParseConstVal::BOOL, b->val, 0, false, {} };
+        if (auto i = Is<IntLit>(n)) return { ParseConstVal::INT, false, i->val, i->uns, {} };
+        if (auto s = Is<StrLit>(n)) return { ParseConstVal::STR, false, 0, false, s->val };
+        if (auto id = Is<Ident>(n)) {
+            if (id->name == "TARGET_OS") return { ParseConstVal::STR, false, 0, false, ast.target.os };
+            if (id->name == "TARGET_ARCH") return { ParseConstVal::STR, false, 0, false, ast.target.arch };
+            if (id->name == "TARGET_PTR_BITS") return { ParseConstVal::INT, false, ast.target.ptr_bits, false, {} };
+            if (id->name == "HOST_OS") return { ParseConstVal::STR, false, 0, false, ast.target.host_os };
+            if (id->name == "HOST_ARCH") return { ParseConstVal::STR, false, 0, false, ast.target.host_arch };
+            if (id->name == "BUILD_DEBUG") return { ParseConstVal::BOOL, ast.target.debug, 0, false, {} };
+            if (auto g = ast.LookupGlobal(id->name, id->ns); g && !g->isvar && g->inits.size() == 1)
+                return EvalParseConstNode(g->inits[0], depth + 1);
+            return {};
+        }
+        if (auto u = Is<Unary>(n)) {
+            auto c = EvalParseConstNode(u->child, depth + 1);
+            if (u->op == T_NOT && c.kind == ParseConstVal::BOOL) return { ParseConstVal::BOOL, !c.b, 0, false, {} };
+            if (u->op == T_MINUS && c.kind == ParseConstVal::INT && !c.uns && c.i != INT64_MIN)
+                return { ParseConstVal::INT, false, -c.i, false, {} };
+            return {};
+        }
+        if (auto b = Is<Binary>(n)) {
+            auto l = EvalParseConstNode(b->left, depth + 1);
+            if (b->op == T_ANDAND && l.kind == ParseConstVal::BOOL) {
+                if (!l.b) return { ParseConstVal::BOOL, false, 0, false, {} };
+                auto r = EvalParseConstNode(b->right, depth + 1);
+                if (r.kind == ParseConstVal::BOOL) return { ParseConstVal::BOOL, r.b, 0, false, {} };
+                return {};
+            }
+            if (b->op == T_OROR && l.kind == ParseConstVal::BOOL) {
+                if (l.b) return { ParseConstVal::BOOL, true, 0, false, {} };
+                auto r = EvalParseConstNode(b->right, depth + 1);
+                if (r.kind == ParseConstVal::BOOL) return { ParseConstVal::BOOL, r.b, 0, false, {} };
+                return {};
+            }
+            auto r = EvalParseConstNode(b->right, depth + 1);
+            if (l.kind == ParseConstVal::INT && r.kind == ParseConstVal::INT) {
+                auto eq = [&]() { return l.uns == r.uns ? l.i == r.i : false; };
+                auto lt = [&]() {
+                    if (l.uns && r.uns) return (uint64_t)l.i < (uint64_t)r.i;
+                    if (!l.uns && !r.uns) return l.i < r.i;
+                    return !l.uns; // signed < u64-above-INT64_MAX
+                };
+                switch (b->op) {
+                    case T_EQ:   return { ParseConstVal::BOOL, eq(), 0, false, {} };
+                    case T_NEQ:  return { ParseConstVal::BOOL, !eq(), 0, false, {} };
+                    case T_LT:   return { ParseConstVal::BOOL, lt(), 0, false, {} };
+                    case T_LTEQ: return { ParseConstVal::BOOL, lt() || eq(), 0, false, {} };
+                    case T_GT:   return { ParseConstVal::BOOL, !lt() && !eq(), 0, false, {} };
+                    case T_GTEQ: return { ParseConstVal::BOOL, !lt(), 0, false, {} };
+                    default: break;
+                }
+            }
+            if (l.kind == ParseConstVal::STR && r.kind == ParseConstVal::STR) {
+                if (b->op == T_EQ) return { ParseConstVal::BOOL, l.s == r.s, 0, false, {} };
+                if (b->op == T_NEQ) return { ParseConstVal::BOOL, l.s != r.s, 0, false, {} };
+            }
+            if (l.kind == ParseConstVal::BOOL && r.kind == ParseConstVal::BOOL) {
+                if (b->op == T_EQ) return { ParseConstVal::BOOL, l.b == r.b, 0, false, {} };
+                if (b->op == T_NEQ) return { ParseConstVal::BOOL, l.b != r.b, 0, false, {} };
+            }
+        }
+        return {};
+    }
+
+    bool EvalParseConstCond(Node *cond) {
+        auto v = EvalParseConstNode(cond);
+        if (v.kind != ParseConstVal::BOOL)
+            Error("file/struct const if condition must evaluate to a bool constant (TARGET_OS, TARGET_ARCH, TARGET_PTR_BITS, HOST_*, BUILD_DEBUG, or file consts)");
+        return v.b;
+    }
+
+    void SkipBalancedBraces(const char *ctx) {
+        Expect(T_LCURLY, ctx);
+        int depth = 1;
+        while (depth > 0 && lex.tok != T_EOF) {
+            if (lex.tok == T_LCURLY) depth++;
+            else if (lex.tok == T_RCURLY) depth--;
+            lex.Next();
+        }
+        if (depth != 0) Error(cat("unterminated ", ctx));
+    }
+
+    // Parses `const if cond { ... } else const if ... { ... } else { ... }` at file or struct scope.
+    void ParseStaticConstIf(const char *ctx, const function<void()> &parse_body) {
+        bool taken = false;
+        Expect(T_CONST, ctx);
+        bool conditional = true;
+        for (;;) {
+            bool cond_ok = true;
+            if (conditional) {
+                Expect(T_IF, ctx);
+                Node *cond = nullptr;
+                {
+                    CondScope cs(*this);
+                    cond = ParseScrutinee();
+                }
+                cond_ok = !taken && EvalParseConstCond(cond);
+            } else {
+                cond_ok = !taken;
+            }
+            if (cond_ok) {
+                taken = true;
+                Expect(T_LCURLY, ctx);
+                parse_body();
+                Expect(T_RCURLY, ctx);
+            } else {
+                SkipBalancedBraces(ctx);
+            }
+            if (!conditional || !IsNext(T_ELSE)) break;
+            conditional = IsNext(T_CONST);
+        }
+    }
+
+    bool AtConstRequires() {
+        return lex.tok == T_CONST && lex.PeekTok() == T_IDENT;
+    }
+
+    ConstAssert *ParseConstRequiresClause() {
+        auto line = CurLine();
+        Expect(T_CONST, "const requires");
+        if (lex.tok != T_IDENT || lex.attr != "requires")
+            Error("expected 'requires' after 'const' in declaration clause");
+        lex.Next();
+        Node *cond = nullptr;
+        {
+            CondScope cs(*this);
+            cond = ParseScrutinee();
+        }
+        StrLit *msg = nullptr;
+        if (IsNext(T_COMMA)) {
+            if (lex.tok != T_STRLIT) Error("const requires message must be a string literal");
+            msg = New<StrLit>(CurLine(), lex.sval, lex.smultiline);
+            lex.Next();
+            Finish(msg);
+        } else {
+            msg = New<StrLit>(line, "const requires constraint not satisfied", false);
+        }
+        return Finish(New<ConstAssert>(line, cond, msg));
+    }
+
     bool AtClause() {
-        return lex.tok == T_IDENT && (lex.attr == "requires" || lex.attr == "ensures");
+        if (lex.tok == T_IDENT && (lex.attr == "requires" || lex.attr == "ensures")) return true;
+        if (lex.tok == T_CONST && lex.PeekTok() == T_IDENT) {
+            Lexer ahead = lex;
+            ahead.Next();
+            return ahead.attr == "requires";
+        }
+        return false;
     }
 
     // The checks a contract lowers to, one per clause, at the clause's line:
@@ -368,26 +533,21 @@ struct Parser {
         return Finish(r);
     }
 
-    // `e?`: e is a `(T, bool)` call, an optional `T?`, or a 2-variant Ok/Err or
-    // Some/None enum. Lowered during typecheck once `e`'s type is known.
+    // `e?`, `e ? X`, `e ? { e => ... }`, `e ? return/break/continue`:
+    // lowered during typecheck once `e`'s type is known.
     int ntries = 0;
     int npars = 0;
 
-    Node *TryOp(Node *e, Line line) {
-        auto need = "`?` needs a function that returns a bool as its last result, or an optional: that is its failure";
-        if (!curfn || curfn->rets.empty()) Error(need);
-        auto last = curfn->rets.back();
-        if (last && last->kind != TY_BOOL && !(last->kind == TY_REF && last->ref && last->ref->optional) &&
-            last->kind != TY_UNRESOLVED && last->kind != TY_GENERIC && last->kind != TY_ENUM)
-            Error(need);
-        auto te = New<TryExpr>(line, e, nullptr);
+    Node *TryOp(Node *e, Line line, Node *dflt = nullptr, TryKind kind = TRY_PROP, bool nl = false) {
+        auto te = New<TryExpr>(line, e, dflt, kind);
+        te->mapped_newline = nl;
         te->ns = curns;
         return Finish(te);
     }
 
     // `a ?? d`: a's value where it is good, else d (evaluated only then).
     Node *CoalesceOp(Node *e, Node *dflt, Line line) {
-        auto te = New<TryExpr>(line, e, dflt);
+        auto te = New<TryExpr>(line, e, dflt, TRY_COALESCE);
         te->ns = curns;
         return Finish(te);
     }
@@ -591,8 +751,197 @@ struct Parser {
     // ------------------------------------------------------------------
     // Top level.
 
+    struct PendingBake {
+        Ast::BatchBakeItem item;
+        Call *baked_call = nullptr;
+        VarDecl *auto_const_vd = nullptr;
+        string_view curns, filens;
+        unordered_map<string_view, string_view> nsaliases;
+    };
+    vector<PendingBake> pending_bakes;
+    bool in_type_size = false;
+
+    void FlushPendingBakes() {
+        if (pending_bakes.empty() || !ast.comptime_batch) { pending_bakes.clear(); return; }
+        vector<Ast::BatchBakeItem> batch;
+        batch.reserve(pending_bakes.size());
+        for (auto &pb : pending_bakes) batch.push_back(std::move(pb.item));
+        try {
+            ast.comptime_batch(batch);
+        } catch (CompileError &e) {
+            pending_bakes.clear();
+            Report(e);
+            return;
+        }
+        for (size_t i = 0; i < pending_bakes.size(); i++) {
+            auto &pb = pending_bakes[i];
+            auto &res = batch[i];
+            if (!res.ok || res.rq.type.empty()) continue;
+            auto id = ++ast.nbakes;
+            ast.shaders[cat("bake\n", id)] = std::move(res.bytes);
+            auto tidx = addsource
+                ? addsource(cat(lex.filename, "#run", res.rq.nth, ".type"), res.rq.type, res.rq.line)
+                : (ast.sources.emplace_back(cat(lex.filename, "#run", res.rq.nth, ".type"),
+                                            make_unique<string>(res.rq.type)),
+                   (int)ast.sources.size() - 1);
+            Parser sub(ast, ast.sources[tidx].first, *ast.sources[tidx].second, tidx);
+            sub.curns = pb.curns;
+            sub.filens = pb.filens;
+            sub.nsaliases = pb.nsaliases;
+            auto ty = sub.ParseType();
+            if (pb.auto_const_vd) {
+                auto ln = pb.auto_const_vd->inits[0]->line;
+                auto c = New<Call>(ln, New<Ident>(ln, "__baked", pb.curns));
+                c->args.push_back(New<IntLit>(ln, id));
+                c->tyargs.push_back(ty);
+                pb.auto_const_vd->inits[0] = c;
+            } else if (pb.baked_call) {
+                pb.baked_call->args[0] = New<IntLit>(pb.baked_call->line, id);
+                pb.baked_call->tyargs.clear();
+                pb.baked_call->tyargs.push_back(ty);
+            }
+        }
+        pending_bakes.clear();
+    }
+
+    void PromoteTopVarsToGlobals() {
+        if (!top_block) return;
+        for (auto n : top_block->stmts) {
+            auto vd = Is<VarDecl>(n);
+            if (!vd) continue;
+            if (vd->inits.empty() && !vd->isvar)
+                Error("let and const global declarations require an initializer");
+            if (vd->names.size() != 1) Error("global declarations declare a single name");
+            vd->isglobal = true;
+            auto name = vd->names[0];
+            auto &ns = ast.NS(vd->ns);
+            if (ns.globalmap.count(name))
+                Error(cat("global name already declared: ", QualifiedStr(vd->ns, name)));
+            ns.globalmap[name] = vd;
+            // Insert in source line order among root-file globals so `const` initializers see earlier `let`s.
+            auto it = ast.globals.end();
+            for (auto p = ast.globals.begin(); p != ast.globals.end(); ++p) {
+                if ((*p)->line.fileidx == vd->line.fileidx && (*p)->line.line > vd->line.line) {
+                    it = p;
+                    break;
+                }
+            }
+            ast.globals.insert(it, vd);
+            ast.topdecls.push_back(vd);
+        }
+        top_block->stmts.clear();
+    }
+
+    // Rewrites `return;` -> `return 0, true;` and `return e;` -> `return e, true;` inside `__top()`,
+    // skipping nested functions and function values.
+    void RewriteTopReturns(Node *n) {
+        if (!n || Is<FnDecl>(n) || Is<FunVal>(n)) return;
+        if (auto r = Is<Return>(n)) {
+            if (!r->from.empty()) return;
+            if (r->vals.empty()) {
+                r->vals.push_back(New<IntLit>(r->line, 0));
+                r->vals.push_back(New<BoolLit>(r->line, true));
+            } else if (r->vals.size() == 1) {
+                r->vals.push_back(New<BoolLit>(r->line, true));
+            } else {
+                Error("top-level `return` takes at most one exit code");
+            }
+            return;
+        }
+        if (auto te = Is<TryExpr>(n)) {
+            RewriteTopReturns(te->expr);
+            if (te->dflt) {
+                if (te->kind == TRY_BLOCK) {
+                    if (auto fv = Is<FunVal>(te->dflt)) RewriteTopReturns(fv->body);
+                } else {
+                    RewriteTopReturns(te->dflt);
+                }
+            }
+            return;
+        }
+        n->Children([&](Node *ch) { RewriteTopReturns(ch); });
+    }
+
+    void FinishTopStmts() {
+        if (is_sub_parser || fileidx != 0 || !top_block || top_block->stmts.empty()) return;
+        auto has_main = ast.NS(filens).functionmap.count("main") != 0;
+        if (has_main) {
+            if (has_top_exec_stmt)
+                Error("a file cannot have both `fn main` and top-level statements");
+            PromoteTopVarsToGlobals();
+            return;
+        }
+        if (!has_top_exec_stmt) {
+            // Standalone library or non-`__top` platform (e.g. `#platform test;`) with only
+            // top-level `let`/`var` globals and no top-level executable statements.
+            PromoteTopVarsToGlobals();
+            return;
+        }
+        for (auto s : top_block->stmts) {
+            if (auto vd = Is<VarDecl>(s))
+                for (auto nm : vd->names) ast.top_locals.insert(nm);
+        }
+        RewriteTopReturns(top_block);
+        auto line = top_block->stmts.front()->line;
+        auto trail = New<Return>(line);
+        trail->vals.push_back(New<IntLit>(line, 0));
+        trail->vals.push_back(New<BoolLit>(line, true));
+        top_block->stmts.push_back(trail);
+
+        auto topfn = new SFunction();
+        ast.functions.push_back(topfn);
+        topfn->name = "__top";
+        topfn->ns = filens;
+        topfn->qname = ast.QualifiedName(filens, "__top");
+        topfn->line = line;
+        topfn->end = top_block->stmts.back()->end;
+        topfn->is_top = true;
+        topfn->has_rets = true;
+        topfn->rets.push_back(ast.inttypes[IS_I64]);
+        topfn->rets.push_back(ast.booltype);
+        topfn->body = top_block;
+        ast.NS(filens).functionmap["__top"].push_back(topfn);
+        ast.topdecls.push_back(Finish(New<FnDecl>(line, topfn)));
+
+        if (!ast.has_platform) {
+            // Default entry: calls `__top()` and exits with its exit code (or 1 on unhandled `?` failure).
+            auto mfn = new SFunction();
+            ast.functions.push_back(mfn);
+            mfn->name = "main";
+            mfn->ns = filens;
+            mfn->qname = ast.QualifiedName(filens, "main");
+            mfn->line = line;
+            mfn->end = topfn->end;
+            auto mb = New<Block>(line);
+            auto vd = New<VarDecl>(line, false);
+            vd->names = { "__top_code", "__top_ok" };
+            vd->ns = filens;
+            vd->inits.push_back(New<Call>(line, New<Ident>(line, "__top", filens)));
+            mb->stmts.push_back(vd);
+            auto failb = New<Block>(line);
+            auto code_nz = New<Binary>(line, T_NEQ, New<Ident>(line, "__top_code", filens), New<IntLit>(line, 0));
+            auto tb1 = New<Block>(line); tb1->tail = New<Ident>(line, "__top_code", filens);
+            auto eb1 = New<Block>(line); eb1->tail = New<IntLit>(line, 1);
+            auto ex1 = New<Call>(line, New<Ident>(line, "::exit", filens));
+            ex1->args.push_back(New<IfExpr>(line, code_nz, tb1, eb1));
+            failb->stmts.push_back(ex1);
+            mb->stmts.push_back(New<IfExpr>(line, New<Unary>(line, T_NOT, New<Ident>(line, "__top_ok", filens)), failb, nullptr));
+            auto nzb = New<Block>(line);
+            auto ex2 = New<Call>(line, New<Ident>(line, "::exit", filens));
+            ex2->args.push_back(New<Ident>(line, "__top_code", filens));
+            nzb->stmts.push_back(ex2);
+            mb->stmts.push_back(New<IfExpr>(line, New<Binary>(line, T_NEQ, New<Ident>(line, "__top_code", filens), New<IntLit>(line, 0)), nzb, nullptr));
+            mfn->body = mb;
+            ast.NS(filens).functionmap["main"].push_back(mfn);
+            ast.topdecls.push_back(Finish(New<FnDecl>(line, mfn)));
+        }
+    }
+
     void ParseTop() {
+        if (!is_sub_parser && fileidx == 0) allow_top_stmts = true;
         while (lex.tok != T_EOF) ParseTopDecl();
+        FinishTopStmts();
+        FlushPendingBakes();
     }
 
     // A declaration an error is raised in is reported and dropped, whatever
@@ -620,6 +969,8 @@ struct Parser {
     }
 
     void ParseTopDeclInner() {
+        stmt_level = false;
+        stmt_ended = false;
         auto line = CurLine();
         auto doc = lex.doc;
         curns = filens;
@@ -758,19 +1109,86 @@ struct Parser {
             }
             case T_RECURSIVE: case T_FN: case T_THREADFN: case T_EXPORT:
             case T_SIMD: fndecl: {
+                if (allow_top_stmts && notes.empty() && lex.tok == T_SIMD && lex.PeekTok() == T_FOR) {
+                    if (!top_block) top_block = New<Block>(line);
+                    ParseExprStatement(top_block, false);
+                    has_top_exec_stmt = true;
+                    return;
+                }
                 auto fd = ParseFnDecl(false, nullptr, std::move(notes), notedoc);
                 ast.topdecls.push_back(fd);
                 return;
             }
             case T_REUSABLE: case T_LET: case T_VAR: case T_CONST: {
+                if (lex.tok == T_CONST && lex.PeekTok() == T_IF) {
+                    if (!notes.empty()) Error("cannot attach @note to const if");
+                    ParseStaticConstIf("file const if", [&]() {
+                        while (lex.tok != T_RCURLY && lex.tok != T_EOF) ParseTopDecl();
+                    });
+                    return;
+                }
+                // In the root file, non-const `let`/`var`/`reusable` without `@note` or `ns::`
+                // are staged in `top_block` (locals of `__top()` if no `fn main`, else promoted
+                // to globals at EOF). `const` always stays global.
+                if (allow_top_stmts && lex.tok != T_CONST && notes.empty()) {
+                    bool qualified = false;
+                    {
+                        Lexer ahead = lex;
+                        if (ahead.tok == T_REUSABLE) {
+                            ahead.Next();
+                            if (ahead.tok == T_LBRACKET) { ahead.Next(); if (ahead.tok == T_RBRACKET) ahead.Next(); }
+                        }
+                        if (ahead.tok == T_LET || ahead.tok == T_VAR) ahead.Next();
+                        if (ahead.tok == T_COLONCOLON) qualified = true;
+                        else if (ahead.tok == T_IDENT && ahead.PeekTok() == T_COLONCOLON) qualified = true;
+                    }
+                    if (!qualified) {
+                        if (!top_block) top_block = New<Block>(line);
+                        auto vd = ParseVarDecl(false);
+                        vd->ns = curns;
+                        Expect(T_SEMI, "variable declaration");
+                        top_block->stmts.push_back(vd);
+                        return;
+                    }
+                }
                 auto vd = ParseVarDecl(true);
                 vd->notes = std::move(notes);
                 if (vd->doc.empty()) vd->doc = notedoc;
                 Expect(T_SEMI, "global declaration");
+                // Automatic pure-const baking (`const X = ns::pure_fn(...)`) for imported qualified calls.
+                if (vd->isconst && !vd->isvar && vd->inits.size() == 1 && ast.comptime_batch) {
+                    if (auto call = Is<Call>(vd->inits[0])) {
+                        if (auto id = Is<Ident>(call->callee); id &&
+                            id->name.find("::") != string_view::npos) {
+                            string call_txt;
+                            call->Dump(call_txt, 0);
+                            if (!call_txt.empty()) {
+                                auto rq = MakeRequest(call->line, call_txt.data(), call_txt.data() + call_txt.size());
+                                PopulateRequest(rq);
+                                rq.value = true;
+                                rq.auto_pure = true;
+                                pending_bakes.push_back({ { std::move(rq), {}, false }, nullptr, vd,
+                                                          curns, filens, nsaliases });
+                            }
+                        }
+                    }
+                }
                 ast.topdecls.push_back(vd);
                 return;
             }
             default:
+                if (allow_top_stmts && notes.empty()) {
+                    if (!top_block) top_block = New<Block>(line);
+                    if (lex.tok == T_DEFER) {
+                        top_block->stmts.push_back(ParseDefer());
+                    } else if (lex.tok == T_IDENT && AtParFor()) {
+                        ParseParFor(top_block);
+                    } else {
+                        ParseExprStatement(top_block, false);
+                    }
+                    has_top_exec_stmt = true;
+                    return;
+                }
                 Error(cat("top-level declaration expected, found \'", TokStr(), "\'"));
         }
     }
@@ -925,8 +1343,61 @@ struct Parser {
             : (ast.sources.emplace_back(cat("<interp", arity, ">"), make_unique<string>(std::move(code))),
                (int)ast.sources.size() - 1);
         Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
+        sub.is_sub_parser = true;
         sub.addsource = addsource;
         sub.ParseTop();
+    }
+
+    // Lazily emits `struct __GsStrInterpN<T0,...>` and `fn format<T0,...>` once per arity
+    // for lazy ordinary string interpolation (`let s = "a ${x}"; print(s);`).
+    void EnsureStrInterpHelper(size_t arity, Line line) {
+        auto sname = ast.Intern(cat("__GsStrInterp", arity));
+        if (ast.NS("").structmap.count(sname)) return;
+        string code;
+        Append(code, "struct __GsStrInterp", arity, "<");
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "T", i);
+        Append(code, "> { segs: (const u8[:])[", arity + 1, "]");
+        for (size_t i = 0; i < arity; i++) Append(code, ", _", i, ": T", i);
+        Append(code, " }\nfn format<");
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "T", i);
+        Append(code, ">(out: u8[>..]&, v: const __GsStrInterp", arity, "<");
+        for (size_t i = 0; i < arity; i++) Append(code, i ? ", " : "", "T", i);
+        code += ">&) {\n";
+        for (size_t i = 0; i < arity; i++) {
+            Append(code, "    if v.segs[", i, "].len > 0 { out.append(v.segs[", i, "]); }\n");
+            Append(code, "    format(out, v._", i, ");\n");
+        }
+        Append(code, "    if v.segs[", arity, "].len > 0 { out.append(v.segs[", arity, "]); }\n}\n");
+        auto idx = addsource
+            ? addsource(cat("<strinterp", arity, ">"), std::move(code), line)
+            : (ast.sources.emplace_back(cat("<strinterp", arity, ">"), make_unique<string>(std::move(code))),
+               (int)ast.sources.size() - 1);
+        Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
+        sub.is_sub_parser = true;
+        sub.addsource = addsource;
+        sub.ParseTop();
+    }
+
+    Node *ParseInterpHole(const string &curfile, Line line, size_t i, string &&hole_src) {
+        auto hname = cat(curfile, ":", line.line, "#${", i, "}");
+        auto idx = addsource
+            ? addsource(hname, std::move(hole_src), line)
+            : (ast.sources.emplace_back(hname, make_unique<string>(std::move(hole_src))),
+               (int)ast.sources.size() - 1);
+        Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
+        sub.is_sub_parser = true;
+        sub.curns = curns;
+        sub.filens = filens;
+        sub.nsaliases = nsaliases;
+        sub.curfn = curfn;
+        sub.addsource = addsource;
+        sub.imports = imports;
+        sub.inputs = inputs;
+        sub.dirinputs = dirinputs;
+        auto expr = sub.ParseExpr();
+        if (sub.lex.tok != T_EOF) sub.Error("unexpected tokens after expression in ${...}");
+        for (auto &pb : sub.pending_bakes) pending_bakes.push_back(std::move(pb));
+        return expr;
     }
 
     // `tag"""s0 ${e0} s1"""` -> `tag::from_quote(s0)` (0 holes) or
@@ -950,22 +1421,8 @@ struct Parser {
         auto arr = New<ArrayLit>(line);
         for (auto &s : segs) arr->elems.push_back(Finish(New<StrLit>(line, std::move(s), false), end));
         auto icall = New<Call>(line, Finish(New<Ident>(line, ast.Intern(cat("::__gs_interp_", holes.size())), curns), end));
-        for (size_t i = 0; i < holes.size(); i++) {
-            auto hname = cat(curfile, ":", line.line, "#${", i, "}");
-            auto idx = addsource
-                ? addsource(hname, std::move(holes[i]), line)
-                : (ast.sources.emplace_back(hname, make_unique<string>(std::move(holes[i]))),
-                   (int)ast.sources.size() - 1);
-            Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
-            sub.curns = curns;
-            sub.filens = filens;
-            sub.nsaliases = nsaliases;
-            sub.curfn = curfn;
-            sub.addsource = addsource;
-            auto expr = sub.ParseExpr();
-            if (sub.lex.tok != T_EOF) sub.Error("unexpected tokens after expression in ${...}");
-            icall->args.push_back(expr);
-        }
+        for (size_t i = 0; i < holes.size(); i++)
+            icall->args.push_back(ParseInterpHole(curfile, line, i, std::move(holes[i])));
         if (fileidx >= 0 && fileidx < (int)ast.sources.size()) lex.filename = ast.sources[fileidx].first;
         auto fn = Finish(New<Ident>(line, ast.Intern(cat(tag, "::from_interpolation")), curns), end);
         auto c = New<Call>(line, fn);
@@ -1055,18 +1512,22 @@ struct Parser {
     // Runs the program of `rq` and gives its result (text, or a value's bytes with its type
     // in rq.type), or false where nothing ran: no compiler runs it (the formatter), or it
     // failed, which is reported.
-    bool RunProgram(Ast::ComptimeRequest &rq, Line line, string &name, string &result) {
-        if (!ast.comptime || !addsource) return false;
-        if (tentative) Error("#run in a place the parser tries before it knows what it is");
+    void PopulateRequest(Ast::ComptimeRequest &rq) {
         rq.files = inputs;
         rq.dirs = dirinputs;
         if (rq.imports.empty()) {
             for (auto &imp : imports) AppendImport(rq.imports, imp);
         }
+        rq.origin = ast.sources[OriginFile()].first;
+    }
+
+    bool RunProgram(Ast::ComptimeRequest &rq, Line line, string &name, string &result) {
+        if (!ast.comptime || !addsource) return false;
+        if (tentative) Error("#run in a place the parser tries before it knows what it is");
+        PopulateRequest(rq);
         auto depth = 0;
         for (auto f = fileidx; ast.runsites.count(f); f = ast.runsites[f].fileidx) depth++;
         if (depth >= 8) Error("#run nests too deep: its text emits a #run, which emits one again");
-        rq.origin = ast.sources[OriginFile()].first;
         name = cat(rq.file, "#run", rq.nth);
         try {
             result = ast.comptime(rq, name);
@@ -1111,6 +1572,7 @@ struct Parser {
         if (lex.tok == T_IMPORT) return ParseImport(line, true);
         if (AtWord("import_file")) return ParseImportFile();
         if (AtWord("import_dir")) return ParseImportDir();
+        if (AtWord("platform")) return ParsePlatformDirective(line);
         if (AtWord("check")) {
             lex.Next();
             Ast::ComptimeRequest rq;
@@ -1155,14 +1617,103 @@ struct Parser {
         if (!RunProgram(rq, line, name, text)) return;
         auto idx = addsource(name, std::move(text), line);
         Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
+        sub.is_sub_parser = true;
+        sub.allow_top_stmts = allow_top_stmts;
+        sub.top_block = top_block;
+        sub.has_top_exec_stmt = has_top_exec_stmt;
         sub.filens = filens;
         sub.nsaliases = nsaliases;
         sub.declseen = true;
         sub.addsource = addsource;
         sub.ParseTop();
+        top_block = sub.top_block;
+        has_top_exec_stmt = sub.has_top_exec_stmt;
         imports.insert(imports.end(), sub.imports.begin(), sub.imports.end());
         inputs.insert(inputs.end(), sub.inputs.begin(), sub.inputs.end());
         dirinputs.insert(dirinputs.end(), sub.dirinputs.begin(), sub.dirinputs.end());
+    }
+
+    // `#platform name;` or `#platform name(field = val, ...);` in the root file.
+    // Desugars to: immediate `prelude(Params)` (#insert #run), deferred post-import `entry`/`entry_test`/
+    // `entry_sim(Params)` (#insert #run), and post-typecheck `check(Params)` (#check #run).
+    void ParsePlatformDirective(Line line) {
+        if (OriginFile() != 0) Error("`#platform` may only appear in the root file");
+        if (ast.platform.active) Error("only one `#platform` directive may appear per program");
+        if (declseen) Error("`#platform` must precede all declarations");
+        lex.Next();
+        auto pname = ExpectIdent("#platform");
+        string params_fields;
+        if (IsNext(T_LPAREN)) {
+            bool first = true;
+            while (lex.tok != T_RPAREN && lex.tok != T_EOF) {
+                auto k = ExpectIdent("#platform parameter");
+                Expect(T_ASSIGN, "#platform parameter");
+                auto vbegin = lex.attr.data();
+                int depth = 0;
+                while (lex.tok != T_EOF && (depth > 0 || (lex.tok != T_COMMA && lex.tok != T_RPAREN))) {
+                    if (lex.tok == T_LPAREN || lex.tok == T_LBRACKET || lex.tok == T_LCURLY) depth++;
+                    else if ((lex.tok == T_RPAREN || lex.tok == T_RBRACKET || lex.tok == T_RCURLY) && depth > 0) depth--;
+                    lex.Next();
+                }
+                auto vend = lex.prevend;
+                if (vend <= vbegin) Error("expected value in #platform parameter");
+                if (!first) params_fields += ", ";
+                first = false;
+                Append(params_fields, k, ": ", string_view(vbegin, (size_t)(vend - vbegin)));
+                if (!IsNext(T_COMMA)) break;
+            }
+            Expect(T_RPAREN, "#platform parameters");
+        }
+        Expect(T_SEMI, "#platform");
+        auto end = PrevEnd();
+
+        auto pmod = cat("platform/", pname);
+        auto params_src = cat(pname, "::Params { ", params_fields, " }");
+        Import pimp;
+        pimp.path = pmod;
+        pimp.line = line;
+        pimp.end = end;
+        pimp.is_platform = true;
+        imports.push_back(pimp);
+
+        ast.has_platform = true;
+        ast.platform.name = string(pname);
+        ast.platform.import_path = pmod;
+        ast.platform.params_src = params_src;
+        ast.platform.imports_src = cat("import platform.", pname, ";\n");
+        ast.platform.line = line;
+        ast.platform.active = true;
+
+        // Run `prelude` hook immediately if the platform module defines it.
+        if (ast.platform_has_hook && ast.platform_has_hook(pname, "prelude")) {
+            Ast::ComptimeRequest rq;
+            rq.file = string(lex.filename);
+            rq.line = line;
+            rq.imports = ast.platform.imports_src;
+            rq.call = cat(pname, "::prelude(", params_src, ")");
+            rq.nth = ++runs;
+            rq.origin = ast.sources[OriginFile()].first;
+            string name, text;
+            if (RunProgram(rq, line, name, text) && !text.empty()) {
+                auto idx = addsource(name, std::move(text), line);
+                Parser sub(ast, ast.sources[idx].first, *ast.sources[idx].second, idx);
+                sub.is_sub_parser = true;
+                sub.allow_top_stmts = allow_top_stmts;
+                sub.top_block = top_block;
+                sub.has_top_exec_stmt = has_top_exec_stmt;
+                sub.filens = filens;
+                sub.nsaliases = nsaliases;
+                sub.declseen = false;
+                sub.addsource = addsource;
+                sub.ParseTop();
+                top_block = sub.top_block;
+                has_top_exec_stmt = sub.has_top_exec_stmt || (sub.top_block && !sub.top_block->stmts.empty());
+                nsaliases = std::move(sub.nsaliases);
+                imports.insert(imports.end(), sub.imports.begin(), sub.imports.end());
+                inputs.insert(inputs.end(), sub.inputs.begin(), sub.inputs.end());
+                dirinputs.insert(dirinputs.end(), sub.dirinputs.begin(), sub.dirinputs.end());
+            }
+        }
     }
 
     // `#import_dir "path";`: grants Tier-2 `#run` read capability to files inside `path`.
@@ -1248,6 +1799,15 @@ struct Parser {
         auto rq = MakeRequest(line, begin, lex.prevend);
         rq.value = !insert;
         auto end = PrevEnd();
+        if (!insert && !in_type_size && ast.comptime_batch && !tentative) {
+            PopulateRequest(rq);
+            auto c = New<Call>(line, Finish(New<Ident>(line, "__baked", curns), end));
+            c->args.push_back(Finish(New<IntLit>(line, 0), end));
+            c->tyargs.push_back(ast.inttypes[IS_I64]);
+            Finish(c, end);
+            pending_bakes.push_back({ { std::move(rq), {}, false }, c, nullptr, curns, filens, nsaliases });
+            return c;
+        }
         string name, result;
         auto ran = RunProgram(rq, line, name, result);
         if (insert) {
@@ -1294,10 +1854,17 @@ struct Parser {
         for (;;) {
             GenericParam g;
             g.line = CurLine();
-            g.name = ExpectIdent("generic parameter list");
+            if (IsNext(T_CONST)) {
+                g.isconst = true;
+                g.name = ExpectIdent("const generic parameter");
+                Expect(T_COLON, "const generic parameter type");
+                g.bound = ParseType();
+            } else {
+                g.name = ExpectIdent("generic parameter list");
+                if (IsNext(T_COLON)) g.bound = ParseType();
+            }
             for (auto &prev : generics)
-                if (prev.name == g.name) Error(cat("duplicate type parameter name: ", g.name));
-            if (IsNext(T_COLON)) g.bound = ParseType();
+                if (prev.name == g.name) Error(cat("duplicate generic parameter name: ", g.name));
             generics.push_back(g);
             KeepMember(kept);
             if (!IsNext(T_COMMA)) break;
@@ -1316,7 +1883,7 @@ struct Parser {
             auto t = ast.alltypes[i];
             if (t->kind != TY_UNRESOLVED) continue;
             for (auto &g : generics)
-                if (t->named->name == g.name) { t->kind = TY_GENERIC; break; }
+                if (!g.isconst && t->named->name == g.name) { t->kind = TY_GENERIC; break; }
         }
     }
 
@@ -1342,6 +1909,13 @@ struct Parser {
         CheckFreshTypeName(st->ns, st->name);
         ParseMembers(st->broken, depth, startp, [&](Ast::DeclMark &kept) {
             ParseGenerics(st->generics, &kept);
+            while (AtConstRequires()) {
+                Lexer ahead = lex;
+                ahead.Next();
+                if (ahead.attr != "requires") break;
+                st->const_requires.push_back(ParseConstRequiresClause());
+                KeepMember(&kept);
+            }
             if (lex.tok == T_LCURLY) Role(R_LIST);
             Expect(T_LCURLY, "struct declaration");
             ParseFieldList(st->fields, "struct body", &kept);
@@ -1357,6 +1931,13 @@ struct Parser {
     void ParseFieldList(vector<Field> &fields, const char *context,
                         Ast::DeclMark *kept = nullptr) {
         while (lex.tok != T_RCURLY) {
+            if (lex.tok == T_CONST && lex.PeekTok() == T_IF) {
+                ParseStaticConstIf("struct const if", [&]() {
+                    ParseFieldList(fields, context, kept);
+                });
+                IsNext(T_COMMA);
+                continue;
+            }
             Field f;
             f.line = CurLine();
             f.doc = lex.doc;
@@ -1696,6 +2277,10 @@ struct Parser {
                     Error("a coro fn's yield type is written before its resume type");
             }
             while (AtClause()) {
+                if (lex.tok == T_CONST) {
+                    sf->const_requires.push_back(ParseConstRequiresClause());
+                    continue;
+                }
                 auto req = lex.attr == "requires";
                 lex.Next();
                 auto from = lex.attr.data();
@@ -2091,7 +2676,42 @@ struct Parser {
     // A constant expression in type position: T[k] sizes, T[..k] capacities.
     Node *ParseTypeSizeExpr() {
         auto sub = Sub();
-        return ParseExpr();
+        auto saved_ts = in_type_size;
+        in_type_size = true;
+        auto r = ParseExpr();
+        in_type_size = saved_ts;
+        return r;
+    }
+
+    TypeExpr *ParseGenericArg() {
+        auto al = CurLine();
+        if (lex.tok == T_INTLIT) {
+            auto lit = New<IntLit>(al, lex.ival, lex.attr, lex.iuns);
+            lex.Next();
+            Finish(lit);
+            return ast.NewConstValType(lit, nullptr, al);
+        }
+        if (lex.tok == T_MINUS && lex.PeekTok() == T_INTLIT) {
+            lex.Next();
+            auto lit = New<IntLit>(al, lex.ival, lex.attr, lex.iuns);
+            lex.Next();
+            Finish(lit);
+            auto u = Finish(New<Unary>(al, T_MINUS, lit));
+            return ast.NewConstValType(u, nullptr, al);
+        }
+        if (lex.tok == T_TRUE || lex.tok == T_FALSE) {
+            auto lit = New<BoolLit>(al, lex.tok == T_TRUE);
+            lex.Next();
+            Finish(lit);
+            return ast.NewConstValType(lit, nullptr, al);
+        }
+        if (lex.tok == T_STRLIT) {
+            auto lit = New<StrLit>(al, lex.sval, lex.smultiline);
+            lex.Next();
+            Finish(lit);
+            return ast.NewConstValType(lit, nullptr, al);
+        }
+        return ParseType();
     }
 
     TypeExpr *ParseTypePrimary() {
@@ -2131,7 +2751,7 @@ struct Parser {
                 if (lex.tok == T_LT) Role(R_ANGLE_OPEN);
                 if (IsNext(T_LT)) {
                     for (;;) {
-                        t->named->args.push_back(ParseType());
+                        t->named->args.push_back(ParseGenericArg());
                         if (!IsNext(T_COMMA)) break;
                         if (lex.tok == T_GT || lex.tok == T_SHR) break;
                     }
@@ -2808,10 +3428,69 @@ struct Parser {
                     }
                     continue;
                 }
-                case T_QUESTION:
+                case T_QUESTION: {
+                    auto qline = lex.tokline;
+                    auto qptr = lex.attr.data();
                     lex.Next();
-                    e = TryOp(e, line);
+                    auto nl = lex.tokline > qline;
+                    if (lex.tok == T_RETURN) {
+                        RoleAt(qptr, R_TRY_CONT);
+                        auto rline = CurLine();
+                        lex.Next();
+                        auto sub = Sub(no_struct_lit);
+                        auto r = New<Return>(rline);
+                        if (lex.tok != T_SEMI && lex.tok != T_RCURLY && lex.tok != T_RPAREN &&
+                            lex.tok != T_RBRACKET && lex.tok != T_COMMA && !AtReturnFrom()) {
+                            for (;;) {
+                                r->vals.push_back(ParseExpr());
+                                if (!IsNext(T_COMMA)) break;
+                            }
+                        }
+                        if (AtReturnFrom()) {
+                            lex.Next();
+                            r->from = ParseQualifiedName("return from");
+                            r->ns = curns;
+                        }
+                        Node *rn = (curfn && !curfn->ensures_.empty()) ? EnsureReturn(r, rline) : Finish(r);
+                        e = TryOp(e, line, rn, TRY_RETURN, nl);
+                        continue;
+                    }
+                    if (lex.tok == T_BREAK) {
+                        RoleAt(qptr, R_TRY_CONT);
+                        auto bline = CurLine();
+                        lex.Next();
+                        auto sub = Sub(no_struct_lit);
+                        Node *val = (lex.tok != T_SEMI && lex.tok != T_RCURLY && lex.tok != T_RPAREN &&
+                                     lex.tok != T_RBRACKET && lex.tok != T_COMMA) ? ParseExpr() : nullptr;
+                        e = TryOp(e, line, Finish(New<Break>(bline, val)), TRY_BREAK, nl);
+                        continue;
+                    }
+                    if (lex.tok == T_CONTINUE) {
+                        RoleAt(qptr, R_TRY_CONT);
+                        auto cline = CurLine();
+                        lex.Next();
+                        e = TryOp(e, line, Finish(New<Continue>(cline)), TRY_CONTINUE, nl);
+                        continue;
+                    }
+                    if (lex.tok == T_LCURLY && !no_struct_lit) {
+                        RoleAt(qptr, R_TRY_CONT);
+                        auto fv = ParseFunVal();
+                        e = TryOp(e, line, fv, TRY_BLOCK, nl);
+                        continue;
+                    }
+                    if (lex.tok == T_IDENT || lex.tok == T_COLONCOLON || lex.tok == T_INTLIT ||
+                        lex.tok == T_FLTLIT || lex.tok == T_STRLIT || lex.tok == T_TAGSTR ||
+                        lex.tok == T_TRUE || lex.tok == T_FALSE || lex.tok == T_NULLLIT ||
+                        lex.tok == T_LPAREN) {
+                        RoleAt(qptr, R_TRY_CONT);
+                        auto sub = Sub(no_struct_lit);
+                        auto mapped = ParsePostfix();
+                        e = TryOp(e, line, mapped, TRY_MAP, nl);
+                        continue;
+                    }
+                    e = TryOp(e, line, nullptr, TRY_PROP, false);
                     continue;
+                }
                 case T_AS: {
                     if (yieldvalue) return e;   // The yield's own (ParseYield).
                     lex.Next();
@@ -2894,9 +3573,29 @@ struct Parser {
                 return Finish(n);
             }
             case T_STRLIT: {
-                auto n = New<StrLit>(line, lex.sval, lex.smultiline);
+                auto raw = lex.sval;
+                auto multi = lex.smultiline;
+                auto is_raw_triple = lex.attr.size() >= 3 && lex.attr[0] == '"' && lex.attr[1] == '"' && lex.attr[2] == '"';
                 lex.Next();
-                return Finish(n);
+                auto end = PrevEnd();
+                // Single-line ordinary strings support `"a ${expr} b"` interpolation (`$${` escapes `${`).
+                // Raw `"""..."""` strings stay raw.
+                if (!is_raw_triple && raw.find("${") != string::npos) {
+                    vector<string> segs, holes;
+                    SplitTaggedString(raw, segs, holes);
+                    if (holes.empty()) {
+                        return Finish(New<StrLit>(line, std::move(segs[0]), false), end);
+                    }
+                    string curfile(lex.filename);
+                    EnsureStrInterpHelper(holes.size(), line);
+                    vector<Node *> hnodes;
+                    hnodes.reserve(holes.size());
+                    for (size_t i = 0; i < holes.size(); i++)
+                        hnodes.push_back(ParseInterpHole(curfile, line, i, std::move(holes[i])));
+                    if (fileidx >= 0 && fileidx < (int)ast.sources.size()) lex.filename = ast.sources[fileidx].first;
+                    return Finish(New<StrInterp>(line, std::move(segs), std::move(hnodes), curns), end);
+                }
+                return Finish(New<StrLit>(line, std::move(raw), multi), end);
             }
             case T_TAGSTR: return ParseTaggedExpr(line);
             case T_TRUE:  lex.Next(); return Finish(New<BoolLit>(line, true));
@@ -2924,8 +3623,7 @@ struct Parser {
                     oldsink->push_back(e);
                     return Finish(New<Ident>(line, ast.Intern(cat("__old", oldsink->size() - 1)), curns));
                 }
-                if (constcond && lex.tok == T_IDENT && lex.PeekTok() == T_LT &&
-                    (lex.attr == "has_default" || lex.attr == "same" || lex.attr == "holds_linear"))
+                if (lex.tok == T_IDENT && lex.PeekTok() == T_LT && IsConstQueryName(lex.attr))
                     return ParseConstQuery(line);
                 if (AtYield())
                     Error("a yield inside a larger expression is written in parentheses: "
@@ -2990,7 +3688,7 @@ struct Parser {
         lex.Next();  // The '<'.
         try {
             for (;;) {
-                tyargs.push_back(ParseType());
+                tyargs.push_back(ParseGenericArg());
                 if (!IsNext(T_COMMA)) break;
                 if (lex.tok == T_GT || lex.tok == T_SHR) break;
             }
@@ -3084,9 +3782,14 @@ struct Parser {
             if (cf->source == ES_VARIANTS && cf->types.size() != 1)
                 Error("variants requires exactly one type");
         }
-        auto arity = cf->source == ES_FIELDS || cf->source == ES_VARIANTS ? 2u : 1u;
-        if (cf->names.size() != arity)
-            Error(cat("const for source requires exactly ", arity, " binding(s)"));
+        if (cf->source == ES_FIELDS) {
+            if (cf->names.size() != 2 && cf->names.size() != 3)
+                Error("const for over fields<T> requires 2 (<N, A>) or 3 (<N, A, Ty>) bindings");
+        } else {
+            auto arity = cf->source == ES_VARIANTS ? 2u : 1u;
+            if (cf->names.size() != arity)
+                Error(cat("const for source requires exactly ", arity, " binding(s)"));
+        }
         if (initializers) {
             bool defaults = false;
             ParseInitList(cf->inits, defaults, true);
@@ -3107,25 +3810,64 @@ struct Parser {
     // of an accessor binding, `same<T1, T2>` of two types, or `holds_linear<T>`
     // of one. Not a call: the angle brackets hold what is known during
     // specialization.
+    static bool IsConstQueryName(string_view s) {
+        return s == "has_default" || s == "same" || s == "holds_linear" ||
+               s == "has_note" || s == "note_arg" ||
+               s == "sizeof" || s == "alignof" || s == "offsetof" ||
+               s == "is_int" || s == "is_signed" || s == "is_float" || s == "is_bool" ||
+               s == "is_struct" || s == "is_enum" || s == "is_slice" || s == "is_array";
+    }
+
     Node *ParseConstQuery(Line line) {
-        auto kind = lex.attr == "same" ? Q_SAME
-                  : lex.attr == "holds_linear" ? Q_HOLDS_LINEAR : Q_HAS_DEFAULT;
+        auto s = lex.attr;
+        auto kind = s == "same" ? Q_SAME
+                  : s == "holds_linear" ? Q_HOLDS_LINEAR
+                  : s == "has_default" ? Q_HAS_DEFAULT
+                  : s == "has_note" ? Q_HAS_NOTE
+                  : s == "note_arg" ? Q_NOTE_ARG
+                  : s == "sizeof" ? Q_SIZEOF
+                  : s == "alignof" ? Q_ALIGNOF
+                  : s == "offsetof" ? Q_OFFSETOF
+                  : s == "is_int" ? Q_IS_INT
+                  : s == "is_signed" ? Q_IS_SIGNED
+                  : s == "is_float" ? Q_IS_FLOAT
+                  : s == "is_bool" ? Q_IS_BOOL
+                  : s == "is_struct" ? Q_IS_STRUCT
+                  : s == "is_enum" ? Q_IS_ENUM
+                  : s == "is_slice" ? Q_IS_SLICE : Q_IS_ARRAY;
         lex.Next();
         auto q = New<ConstQuery>(line, kind, string_view {});
         Role(R_ANGLE_OPEN);
-        Expect(T_LT, "const if query");
+        Expect(T_LT, "const query");
         if (kind == Q_HAS_DEFAULT) {
             q->name = ExpectIdent("has_default");
-        } else if (kind == Q_HOLDS_LINEAR) {
+        } else if (kind == Q_HAS_NOTE || kind == Q_NOTE_ARG) {
+            // `has_note<A, "skip">` (accessor binding) or `has_note<MyStruct, "note">` (type).
+            // Record both identifier name and type so ExpansionBinder binds accessors while type fallback works too.
+            if (lex.tok == T_IDENT && lex.PeekTok() == T_COMMA) {
+                q->name = lex.attr;
+                q->types.push_back(ParseType());
+            } else {
+                q->types.push_back(ParseType());
+            }
+            Expect(T_COMMA, "has_note/note_arg takes (target, \"note_name\")");
+            if (lex.tok != T_STRLIT) Error("has_note/note_arg note name must be a string literal");
+            q->arg = lex.sval;
+            lex.Next();
+        } else if (kind == Q_OFFSETOF) {
             q->types.push_back(ParseType());
-            if (lex.tok == T_COMMA) Error("holds_linear takes exactly one type");
-        } else {
+            Expect(T_COMMA, "offsetof takes <Type, field_or_accessor>");
+            q->name = ExpectIdent("offsetof field");
+        } else if (kind == Q_SAME) {
             q->types.push_back(ParseType());
             Expect(T_COMMA, "same, which takes two types");
             q->types.push_back(ParseType());
             if (lex.tok == T_COMMA) Error("same takes exactly two types");
+        } else {
+            q->types.push_back(ParseType());
+            if (lex.tok == T_COMMA) Error(cat(s, " takes exactly one type"));
         }
-        ExpectClosingAngle("const if query");
+        ExpectClosingAngle("const query");
         return Finish(q);
     }
 

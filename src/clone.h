@@ -190,7 +190,8 @@ GOOSE_IMPL Node *IfExpr::Clone1(Ast &ast) const {
 }
 
 GOOSE_IMPL Node *TryExpr::Clone1(Ast &ast) const {
-    auto c = ast.New<TryExpr>(line, expr->Clone(ast), CloneOrNull(ast, dflt));
+    auto c = ast.New<TryExpr>(line, expr->Clone(ast), CloneOrNull(ast, dflt), kind);
+    c->mapped_newline = mapped_newline;
     c->ns = ns;
     return c;
 }
@@ -352,10 +353,21 @@ GOOSE_IMPL Node *ConstFor::Clone1(Ast &ast) const {
 
 GOOSE_IMPL Node *ConstQuery::Clone1(Ast &ast) const {
     auto q = ast.New<ConstQuery>(line, query, name);
+    q->arg = arg;
     for (auto t : types) q->types.push_back(ast.CloneExpansionType(t));
     q->owner = owner;
     q->field = field;
+    q->resolved = CloneOrNull(ast, resolved);
     return q;
+}
+
+GOOSE_IMPL Node *StrInterp::Clone1(Ast &ast) const {
+    vector<Node *> ch;
+    ch.reserve(holes.size());
+    for (auto h : holes) ch.push_back(h->Clone(ast));
+    auto si = ast.New<StrInterp>(line, segs, std::move(ch), ns);
+    si->lowered = CloneOrNull(ast, lowered);
+    return si;
 }
 
 GOOSE_IMPL Node *ConstAssert::Clone1(Ast &ast) const {
@@ -416,7 +428,7 @@ GOOSE_IMPL TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
     }
     switch (t->kind) {
         case TY_GENERIC: case TY_UNRESOLVED: case TY_STRUCT: case TY_ENUM:
-        case TY_ARRAY: case TY_SLICE: case TY_REF: case TY_VARIANT: case TY_FN:
+        case TY_ARRAY: case TY_SLICE: case TY_REF: case TY_VARIANT: case TY_FN: case TY_CONSTVAL:
             break;
         default: return t;
     }
@@ -454,6 +466,11 @@ GOOSE_IMPL TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
         case TY_FN:
             n->fn = NewDetail<TypeFn>(); *n->fn = *t->fn;
             args(n->fn->args); args(n->fn->rets); break;
+        case TY_CONSTVAL:
+            n->cval = NewDetail<TypeConstVal>();
+            n->cval->val = CloneOrNull(*this, t->cval ? t->cval->val : nullptr);
+            n->cval->valtype = CloneExpansionType(t->cval ? t->cval->valtype : nullptr);
+            break;
         default: break;
     }
     return n;
@@ -488,7 +505,12 @@ GOOSE_IMPL void ConstFor::Children(const function<void(Node *)> &f) const {
     ArmChildren(arms, f);
 }
 
-GOOSE_IMPL void ConstQuery::Children(const function<void(Node *)> &) const {}
+GOOSE_IMPL void ConstQuery::Children(const function<void(Node *)> &f) const { CH(resolved); }
+
+GOOSE_IMPL void StrInterp::Children(const function<void(Node *)> &f) const {
+    if (lowered) { f(lowered); return; }
+    for (auto h : holes) f(h);
+}
 
 GOOSE_IMPL void ConstAssert::Children(const function<void(Node *)> &f) const { f(cond); }
 
@@ -507,7 +529,7 @@ GOOSE_IMPL void BoolLit::Children(const function<void(Node *)> &) const {}
 GOOSE_IMPL void NullLit::Children(const function<void(Node *)> &) const {}
 GOOSE_IMPL void SelfRef::Children(const function<void(Node *)> &) const {}
 GOOSE_IMPL void StrLit::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void Ident::Children(const function<void(Node *)> &) const {}
+GOOSE_IMPL void Ident::Children(const function<void(Node *)> &f) const { CH(constresolved); }
 GOOSE_IMPL void Continue::Children(const function<void(Node *)> &) const {}
 GOOSE_IMPL void Defer::Children(const function<void(Node *)> &f) const { f(body); }
 GOOSE_IMPL void FnDecl::Children(const function<void(Node *)> &) const {}

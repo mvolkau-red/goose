@@ -13,9 +13,9 @@ GOOSE_IMPL void Indent(string &s, int ind) {
 }
 GOOSE_IMPL void NL(string &s, int ind) { s += '\n'; Indent(s, ind); }
 
-GOOSE_IMPL void EscapeString(string &s, string_view v, char quote) {
-    s += quote;
-    for (auto c : v) {
+GOOSE_IMPL void EscapeStringBody(string &s, string_view v, char quote) {
+    for (size_t i = 0; i < v.size(); i++) {
+        auto c = v[i];
         switch (c) {
             case '\n': s += "\\n"; break;
             case '\t': s += "\\t"; break;
@@ -24,6 +24,10 @@ GOOSE_IMPL void EscapeString(string &s, string_view v, char quote) {
             case '\\': s += "\\\\"; break;
             case '"':  s += "\\\""; break;
             case '\'': s += "\\\'"; break;
+            case '$':
+                if (quote == '"' && i + 1 < v.size() && v[i + 1] == '{') s += "$$";
+                else s += '$';
+                break;
             default:
                 // Other control bytes as \xNN so dumps stay lexable; high bytes
                 // (e.g. UTF-8) pass through raw.
@@ -36,6 +40,11 @@ GOOSE_IMPL void EscapeString(string &s, string_view v, char quote) {
                 }
         }
     }
+}
+
+GOOSE_IMPL void EscapeString(string &s, string_view v, char quote) {
+    s += quote;
+    EscapeStringBody(s, v, quote);
     s += quote;
 }
 
@@ -44,6 +53,7 @@ GOOSE_IMPL void DumpGenerics(string &s, const vector<GenericParam> &generics) {
     s += "<";
     for (size_t i = 0; i < generics.size(); i++) {
         if (i) s += ", ";
+        if (generics[i].isconst) s += "const ";
         s += generics[i].name;
         if (generics[i].bound) { s += ": "; generics[i].bound->Dump(s); }
     }
@@ -167,6 +177,10 @@ GOOSE_IMPL void TypeExpr::Dump(string &s, size_t limit) const {
             s += var->name;
             break;
         case TY_VOID: s += "void"; break;
+        case TY_CONSTVAL:
+            if (cval && cval->val) cval->val->Dump(s, 0);
+            else s += "<const>";
+            break;
     }
 }
 
@@ -404,17 +418,57 @@ GOOSE_IMPL void ConstAssert::Dump(string &s, int ind) const {
     msg->Dump(s, ind);
 }
 
+GOOSE_IMPL void StrInterp::Dump(string &s, int ind) const {
+    s += '"';
+    for (size_t i = 0; i < segs.size(); i++) {
+        EscapeStringBody(s, segs[i], '"');
+        if (i < holes.size()) {
+            s += "${";
+            holes[i]->Dump(s, ind);
+            s += '}';
+        }
+    }
+    s += '"';
+}
+
 GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
-    if (query == Q_SAME) {
-        s += "same<";
-        types[0]->Dump(s);
+    auto qname = [&]() -> const char * {
+        switch (query) {
+            case Q_SAME: return "same";
+            case Q_HOLDS_LINEAR: return "holds_linear";
+            case Q_HAS_DEFAULT: return "has_default";
+            case Q_HAS_NOTE: return "has_note";
+            case Q_NOTE_ARG: return "note_arg";
+            case Q_SIZEOF: return "sizeof";
+            case Q_ALIGNOF: return "alignof";
+            case Q_OFFSETOF: return "offsetof";
+            case Q_IS_INT: return "is_int";
+            case Q_IS_SIGNED: return "is_signed";
+            case Q_IS_FLOAT: return "is_float";
+            case Q_IS_BOOL: return "is_bool";
+            case Q_IS_STRUCT: return "is_struct";
+            case Q_IS_ENUM: return "is_enum";
+            case Q_IS_SLICE: return "is_slice";
+            case Q_IS_ARRAY: return "is_array";
+        }
+        return "query";
+    };
+    Append(s, qname(), "<");
+    if (query == Q_HAS_DEFAULT) {
+        s += name;
+    } else if (query == Q_HAS_NOTE || query == Q_NOTE_ARG) {
+        if (!types.empty()) types[0]->Dump(s);
+        else s += name;
         s += ", ";
-        types[1]->Dump(s);
-    } else if (query == Q_HOLDS_LINEAR) {
-        s += "holds_linear<";
+        EscapeString(s, arg, '"');
+    } else if (query == Q_OFFSETOF) {
         types[0]->Dump(s);
+        Append(s, ", ", name);
     } else {
-        Append(s, "has_default<", name);
+        for (size_t i = 0; i < types.size(); i++) {
+            if (i) s += ", ";
+            types[i]->Dump(s);
+        }
     }
     s += ">";
 }
@@ -540,15 +594,21 @@ GOOSE_IMPL void IfExpr::Dump(string &s, int ind) const {
 }
 
 GOOSE_IMPL void TryExpr::Dump(string &s, int ind) const {
-    if (dflt) {
+    if (kind == TRY_COALESCE) {
         s += "(";
         DumpOperand(s, expr, ind);
         s += " ?? ";
         DumpOperand(s, dflt, ind);
         s += ")";
-    } else {
+    } else if (kind == TRY_PROP || !dflt) {
         DumpOperand(s, expr, ind, true);
         s += "?";
+    } else {
+        s += "(";
+        DumpOperand(s, expr, ind, true);
+        s += " ? ";
+        dflt->Dump(s, ind);
+        s += ")";
     }
 }
 
@@ -839,6 +899,12 @@ GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
         s += " resume ";
         sf->resumetype->Dump(s);
     }
+    for (auto ca : sf->const_requires) {
+        s += " const requires ";
+        DumpOperand(s, ca->cond, ind);
+        s += ", ";
+        ca->msg->Dump(s, ind);
+    }
     if (sf->isextern) {
         if (sf->cname != sf->name) { s += " = "; EscapeString(s, sf->cname, '"'); }
         s += ";";
@@ -854,6 +920,12 @@ GOOSE_IMPL void StructDecl::Dump(string &s, int ind) const {
     if (st->issoa) s += "soa ";
     Append(s, "struct ", st->qname);
     DumpGenerics(s, st->generics);
+    for (auto ca : st->const_requires) {
+        s += " const requires ";
+        DumpOperand(s, ca->cond, ind);
+        s += ", ";
+        ca->msg->Dump(s, ind);
+    }
     s += " {";
     DumpFields(s, st->fields, ind);
     NL(s, ind);

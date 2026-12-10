@@ -113,6 +113,14 @@ GOOSE_IMPL Val TypeCheck::CheckNamedCall(Call *c, Ident *id, TypeExpr *expected)
     auto bd = LookupBuiltin(GlobalLeaf(id->name));
     if (!cands.empty()) {
         Node *nopre = nullptr;
+        // Direct interpolated string arguments in `format(out, "a ${x}")` flatten directly into
+        // builtin `format(out, "a ", x)` instead of constructing a lazy struct for a user overload.
+        if (bd && bd->kind == B_FORMAT && c->args.size() >= 2) {
+            bool has_si = false;
+            for (size_t i = 1; i < c->args.size(); i++)
+                if (Is<StrInterp>(c->args[i])) { has_si = true; break; }
+            if (has_si) return CheckBuiltin(c, *bd, c->args, nullptr);
+        }
         // A user function set sharing a builtin's name (a `format`
         // overload, §3.7) takes the calls it matches; the builtin the rest,
         // which checks the arguments from where the call began.
@@ -391,12 +399,41 @@ GOOSE_IMPL Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpe
     }
     {
         Discovering discovering(*this, c);
+        auto param_hint = [&](size_t pos, Node *a) -> TypeExpr * {
+            bool want_str = Is<StrInterp>(a) != nullptr;
+            bool want_enum = Is<Ident>(a) != nullptr || Is<StructLit>(a) != nullptr;
+            if (!want_str && !want_enum) return nullptr;
+            size_t total_args = (prenode ? 1 : 0) + c->args.size();
+            TypeExpr *found = nullptr;
+            for (auto sf : cands) {
+                if (sf->brokensig) continue;
+                size_t req = 0;
+                for (auto &p : sf->params) if (!p.defaultval) req++;
+                if (total_args < req || total_args > sf->params.size() || pos >= sf->params.size())
+                    continue;
+                auto raw = sf->params[pos].type;
+                if (!raw || HasGenerics(raw)) return nullptr;
+                auto pt = Subst(raw);
+                auto lt = LoadType(pt);
+                if (want_str && ((lt->kind == TY_SLICE && IsU8(lt->sub)) ||
+                                 (lt->kind == TY_ARRAY && IsU8(lt->arr->sub)))) {
+                    if (!found) found = pt;
+                    else if (!TypeEq(LoadType(found), lt)) return nullptr;
+                } else if (want_enum && lt->kind == TY_ENUM) {
+                    if (!found) found = lt;
+                    else if (!TypeEq(found, lt)) return nullptr;
+                } else {
+                    return nullptr;
+                }
+            }
+            return found;
+        };
         for (auto &a : c->args) {
             if (IsBranchConstruct(a)) premarks.push_back({ argnodes.size(), MarkFlow() });
             Val v;
             {
                 PathScope ps(*this, a);
-                v = CheckV(a, nullptr);
+                v = CheckV(a, param_hint(argnodes.size(), a));
             }
             // A pending array (`var out = []`) is completed by the builtin
             // sharing this name (push, append, alloc_index, alloc_ref,
@@ -877,7 +914,16 @@ GOOSE_IMPL bool TypeCheck::TryMatch(SFunction *sf, Call *c, vector<Val> &argvals
         return false;
     }
     for (size_t i = 0; i < c->tyargs.size(); i++) {
+        if (sf->generics[i].isconst) {
+            auto cv = EvalConstArg(c->tyargs[i], sf->generics[i].bound, c->line);
+            mi.bindings.push_back({ sf->generics[i].name, cv });
+            continue;
+        }
         auto t = Subst(c->tyargs[i]);
+        if (t->kind == TY_CONSTVAL) {
+            why = cat("type parameter ", sf->generics[i].name, " expects a type, got constant value");
+            return false;
+        }
         ValidateType(t, c->line, VT_LOCAL);
         mi.bindings.push_back({ sf->generics[i].name, t });
     }
@@ -3288,6 +3334,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
     FlagScope rs(inreturn, false);
     reachable = true;
     PushScope(SK_FN);
+    if (!sf->const_requires.empty()) CheckConstRequires(sf->const_requires);
     // Parameters. For reference/slice parameters, a synthetic root
     // VarDef per call-site root class carries the caller-side depth; a
     // cycle's rounds keep them (FnSpec::classroots).

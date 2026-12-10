@@ -81,9 +81,21 @@ GOOSE_IMPL Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
     return v;
 }
 
-GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
     if (!expansionerror.empty()) tc.Error(this, string(expansionerror));
+    constresolved = nullptr;
+    // Bare enum variant name where the expected type is an enum (`return cfg, Ok`, `state = Idle`,
+    // `set_mode(Fast)`). Ambiguity with a name in scope is an error asking for `Enum.Variant`.
+    auto exp = expected ? tc.LoadType(expected) : nullptr;
+    SVariant *expvar = nullptr;
+    if (exp && exp->kind == TY_ENUM && name.find("::") == string_view::npos) {
+        for (auto &v : exp->enu->en->variants)
+            if (v.name == name) { expvar = &v; break; }
+    }
     if (auto vd = bound ? bound : tc.LookupVar(name, ns, this)) {
+        if (expvar)
+            tc.Error(this, cat("'", name, "' is both a variant of ", exp->enu->en->name,
+                               " and a variable in scope; write ", exp->enu->en->name, ".", name));
         vdef = vd;
         linearmove = false;
         if (tc.deferbodies) tc.NoteDeferMention(vd);
@@ -145,12 +157,21 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *) {
         }
         return v;
     }
-    // A type parameter bound to a function value, or a named function: a
-    // compile-time function value (§7.6). One bound to a type is no value.
+    // A type parameter bound to a function value, const value, or a named function.
     const FnValBind *fb;
-    if (auto t = tc.LookupTypeParam(name, fb))
+    if (auto t = tc.LookupTypeParam(name, fb)) {
+        if (t->kind == TY_CONSTVAL && t->cval && t->cval->val) {
+            constresolved = t->cval->val->Clone(tc.ast);
+            constresolved->line = line;
+            if (auto il = Is<IntLit>(constresolved); il && t->cval->valtype && t->cval->valtype->kind == TY_INT)
+                il->fixedtype = tc.ast.PlainOf(t->cval->valtype);
+            auto v = constresolved->Check(tc, expected);
+            constresolved->exprtype = v.type;
+            return v;
+        }
         tc.Error(this, cat("type parameter ", name, " is bound to the type ", tc.TypeStr(t),
                            ", not a value"));
+    }
     if (fb) {
         Val v;
         v.type = tc.fntype;
@@ -177,6 +198,23 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *) {
         if (cands.size() > 1) v.fnv.set = &cands;
         return v;
     }
+    if (auto tgt = tc.LookupTargetConst(name, line)) {
+        constresolved = tgt;
+        auto v = constresolved->Check(tc, expected);
+        constresolved->exprtype = v.type;
+        return v;
+    }
+    if (expvar) {
+        auto d = tc.ast.New<Dot>(line, tc.ast.New<Ident>(line, exp->enu->en->qname, ns), name, ns);
+        d->enumtype = exp;
+        constresolved = d;
+        auto v = d->Check(tc, expected);
+        d->exprtype = v.type;
+        return v;
+    }
+    if (tc.ast.top_locals.count(name))
+        tc.Error(this, cat("`", name, "` is a local of the top-level statements: pass it as a "
+                           "parameter, or declare the function inside a block"));
     tc.Error(this, cat("unknown identifier: ", name));
 }
 
@@ -322,7 +360,26 @@ GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     einst = nullptr;
     variant = nullptr;
     if (!implicit) tc.ConstNamesIn(type);
-    auto t = tc.Subst(type);
+    TypeExpr *t = nullptr;
+    // Bare payload variant literal (`BadLine { line: 2 }`) when the expected type is an enum.
+    if ((type->kind == TY_UNRESOLVED || (type->kind == TY_GENERIC && type->named && !type->named->opaque)) &&
+        type->named && type->named->name.find("::") == string_view::npos && expected) {
+        auto exp = tc.LoadType(expected);
+        if (exp && exp->kind == TY_ENUM) {
+            SVariant *expvar = nullptr;
+            for (auto &v : exp->enu->en->variants)
+                if (v.name == type->named->name) { expvar = &v; break; }
+            if (expvar) {
+                auto nm = type->named->name;
+                auto tns = type->named->ns;
+                if (tc.ast.LookupStruct(nm, tns) || tc.ast.LookupEnum(nm, tns) || tc.ast.LookupAlias(nm, tns))
+                    tc.Error(this, cat("'", nm, "' is both a variant of ", exp->enu->en->name,
+                                       " and a type in scope; write ", exp->enu->en->name, ".", nm));
+                t = tc.ast.VariantTypeOf(exp, expvar, line);
+            }
+        }
+    }
+    if (!t) t = tc.Subst(type);
     // A name that names nothing is no type to build here: say unknown type,
     // as a declaration's does. Subst leaves an unbound generic as it is for
     // ValidateType to report, and a literal's type is none ValidateType sees;
@@ -481,8 +538,35 @@ GOOSE_IMPL Val Binary::Check(TypeCheck &tc, TypeExpr *) {
     auto marked = (op == T_EQ || op == T_NEQ) &&
                   (TypeCheck::MayAffectFlow(left) || TypeCheck::MayAffectFlow(right));
     if (marked) entry = tc.MarkFlow();
-    auto lv = tc.Operand(left);
-    auto rv = tc.Operand(right);
+    Val lv, rv;
+    if (op == T_EQ || op == T_NEQ) {
+        // Propagate enum or u8-string type across `==`/`!=` so `err == Missing`,
+        // `Missing == err`, `s == "SKU-${i}"`, and `"SKU-${i}" == s` work seamlessly.
+        auto is_bare_cand = [&](Node *n) -> bool {
+            if (Is<StrInterp>(n)) return true;
+            auto id = Is<Ident>(n);
+            if (!id || id->bound || id->name.find("::") != string_view::npos) return false;
+            const FnValBind *fb = nullptr;
+            return !tc.LookupVar(id->name, id->ns) && !tc.LookupTypeParam(id->name, fb) && !fb &&
+                   !tc.LookupTargetConst(id->name, id->line);
+        };
+        auto prop_type = [](TypeExpr *t) -> TypeExpr * {
+            if (!t) return nullptr;
+            if (t->kind == TY_ENUM) return t;
+            if ((t->kind == TY_SLICE && IsU8(t->sub)) || (t->kind == TY_ARRAY && IsU8(t->arr->sub))) return t;
+            return nullptr;
+        };
+        if (is_bare_cand(left) && !is_bare_cand(right)) {
+            rv = tc.Operand(right);
+            lv = tc.Operand(left, prop_type(rv.type));
+        } else {
+            lv = tc.Operand(left);
+            rv = tc.Operand(right, prop_type(lv.type));
+        }
+    } else {
+        lv = tc.Operand(left);
+        rv = tc.Operand(right);
+    }
     return tc.CheckBinaryResult(this, lv, rv, marked ? &entry : nullptr);
 }
 
@@ -666,10 +750,44 @@ GOOSE_IMPL Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const assert is only valid as a statement");
 }
 
-GOOSE_IMPL Val ConstQuery::Check(TypeCheck &tc, TypeExpr *) {
-    tc.Error(this, cat(query == Q_SAME ? "same" : query == Q_HOLDS_LINEAR ? "holds_linear"
-                                                                       : "has_default",
-                       " is only valid in a const if or const assert condition"));
+GOOSE_IMPL Val ConstQuery::Check(TypeCheck &tc, TypeExpr *expected) {
+    resolved = tc.EvalConstQueryNode(this);
+    auto v = resolved->Check(tc, expected);
+    resolved->exprtype = v.type;
+    return v;
+}
+
+GOOSE_IMPL Val StrInterp::Check(TypeCheck &tc, TypeExpr *expected) {
+    auto exp = expected ? tc.LoadType(expected) : nullptr;
+    auto wants_str = exp && ((exp->kind == TY_SLICE && IsU8(exp->sub)) ||
+                             (exp->kind == TY_ARRAY && IsU8(exp->arr->sub)));
+    if (wants_str) {
+        auto c = tc.ast.New<Call>(line, tc.ast.New<Ident>(line, "str", ns));
+        for (size_t i = 0; i < holes.size(); i++) {
+            if (!segs[i].empty()) c->args.push_back(tc.ast.New<StrLit>(line, segs[i], false));
+            c->args.push_back(holes[i]->Clone(tc.ast));
+        }
+        if (!segs.back().empty()) c->args.push_back(tc.ast.New<StrLit>(line, segs.back(), false));
+        Node *n = (exp->kind == TY_SLICE) ? (Node *)tc.ast.New<SliceExpr>(line, c) : (Node *)c;
+        lowered = n;
+        auto v = n->Check(tc, expected);
+        n->exprtype = v.type;
+        return v;
+    }
+    // Lazy interpolation value: constructs `::__GsStrInterpN { segs: [...], _0: h0, ... }`
+    // without allocating or formatting until a consumer (`print`/`str`/`format`) renders it.
+    auto st = tc.ast.LookupStruct(tc.ast.Intern(cat("__GsStrInterp", holes.size())), "");
+    if (!st) tc.Error(this, "internal: missing __GsStrInterp helper struct");
+    auto sl = tc.ast.New<StructLit>(line, tc.ast.StructOf(st, {}, line));
+    auto arr = tc.ast.New<ArrayLit>(line);
+    for (auto &s : segs) arr->elems.push_back(tc.ast.New<StrLit>(line, s, false));
+    sl->inits.push_back({ "segs", arr });
+    for (size_t i = 0; i < holes.size(); i++)
+        sl->inits.push_back({ tc.ast.Intern(cat("_", i)), holes[i]->Clone(tc.ast) });
+    lowered = sl;
+    auto v = sl->Check(tc, expected);
+    sl->exprtype = v.type;
+    return v;
 }
 
 GOOSE_IMPL Val Block::Check(TypeCheck &tc, TypeExpr *expected) {

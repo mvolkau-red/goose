@@ -16,6 +16,7 @@ struct Import {
     Line line;                       // Of `import`.
     Line end;                        // One past its `;`.
     bool comptimeonly = false;       // `#import`: for the programs of `#run`s alone.
+    bool is_platform = false;        // `#platform name;`: resolves root/platform -> pkg -> stdlib/platform.
 };
 
 struct ShardedProgram {

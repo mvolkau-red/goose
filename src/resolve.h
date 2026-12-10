@@ -79,7 +79,7 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
             t->kind = TY_ENUM;
             t->enu = d;
         } else if (!ast.LookupAlias(nm->name, nm->ns)) {
-            if (SplitName(nm->name, nm->ns).qualified) {
+            if (SplitName(nm->name, nm->ns).qualified && !ast.LookupGlobal(nm->name, nm->ns)) {
                 ErrorAt(t, nm, cat("unknown type: ", nm->name), nm->written.empty() ? nm->name : nm->written);
                 MakeUnknown(t, nm, nm->name);
             } else {
@@ -116,8 +116,18 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
                 case TY_REF: unknownin(t->ref->sub, generics); break;
                 case TY_SLICE: unknownin(t->sub, generics); break;
                 case TY_VARIANT: unknownin(t->var->adt, generics); break;
-                case TY_STRUCT: each(t->struc->args); break;
-                case TY_ENUM: each(t->enu->args); break;
+                case TY_STRUCT: {
+                    auto &gs = t->struc->st->generics;
+                    for (size_t i = 0; i < t->struc->args.size(); i++)
+                        if (i >= gs.size() || !gs[i].isconst) unknownin(t->struc->args[i], generics);
+                    break;
+                }
+                case TY_ENUM: {
+                    auto &gs = t->enu->en->generics;
+                    for (size_t i = 0; i < t->enu->args.size(); i++)
+                        if (i >= gs.size() || !gs[i].isconst) unknownin(t->enu->args[i], generics);
+                    break;
+                }
                 case TY_UNRESOLVED: each(t->named->args); break;
                 case TY_FN: each(t->fn->args); each(t->fn->rets); break;
                 default: break;

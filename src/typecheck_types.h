@@ -27,8 +27,17 @@ GOOSE_IMPL void TypeCheck::BindGenerics(vector<GenericParam> &generics, vector<T
     if (args.size() != generics.size())
         Error(l, cat(what, " ", name, " takes ", (int64_t)generics.size(),
                      " type argument(s), ", (int64_t)args.size(), " given"));
-    for (size_t i = 0; i < generics.size(); i++)
-        out.push_back({ generics[i].name, args[i] });
+    for (size_t i = 0; i < generics.size(); i++) {
+        if (generics[i].isconst) {
+            auto cv = EvalConstArg(args[i], generics[i].bound, l);
+            args[i] = cv;
+            out.push_back({ generics[i].name, cv });
+        } else {
+            if (args[i]->kind == TY_CONSTVAL)
+                Error(l, cat("type parameter ", generics[i].name, " expects a type, got constant value"));
+            out.push_back({ generics[i].name, args[i] });
+        }
+    }
 }
 
 // A generic type must reach finitely many instantiations (§3.2), but fields
@@ -69,6 +78,11 @@ GOOSE_IMPL StructInst *TypeCheck::GetStructInst(TypeExpr *t) {
     // What a coroutine's state holds is asked for: its frame is laid out.
     if (st->stateof) SettleFrame(st->stateof, t->line);
     if (t->struc->inst) return Reused(t->struc->inst);
+    if (t->struc->args.size() == st->generics.size()) {
+        for (size_t i = 0; i < st->generics.size(); i++)
+            if (st->generics[i].isconst)
+                t->struc->args[i] = EvalConstArg(t->struc->args[i], st->generics[i].bound, t->line);
+    }
     for (auto inst : st->insts)
         if (TypeArgsEq(inst->args, t->struc->args)) return Reused(t->struc->inst = inst);
     LimitNestedInsts(t);
@@ -88,6 +102,7 @@ GOOSE_IMPL StructInst *TypeCheck::GetStructInst(TypeExpr *t) {
     vector<pair<string_view, TypeExpr *>> bindings;
     BindGenerics(st->generics, inst->args, "struct", st->name, t->line, bindings);
     WithBindings(bindings, [&]() {
+        if (!st->const_requires.empty()) CheckConstRequires(st->const_requires);
         for (auto &f : st->fields)
             inst->ftypes.push_back(f.ispad ? nullptr : Subst(f.type));
     });
@@ -185,6 +200,11 @@ GOOSE_IMPL StructInst *TypeCheck::GetStructInst(TypeExpr *t) {
 GOOSE_IMPL EnumInst *TypeCheck::GetEnumInst(TypeExpr *t) {
     auto en = t->enu->en;
     if (t->enu->inst) return Reused(t->enu->inst);
+    if (t->enu->args.size() == en->generics.size()) {
+        for (size_t i = 0; i < en->generics.size(); i++)
+            if (en->generics[i].isconst)
+                t->enu->args[i] = EvalConstArg(t->enu->args[i], en->generics[i].bound, t->line);
+    }
     for (auto inst : en->insts)
         if (TypeArgsEq(inst->args, t->enu->args)) return Reused(t->enu->inst = inst);
     LimitNestedInsts(t);
@@ -769,6 +789,8 @@ GOOSE_IMPL void TypeCheck::ValidateType(TypeExpr *t, Line l, int pos) {
         }
         case TY_FLT: return;
         case TY_BOOL: return;
+        case TY_CONSTVAL:
+            Error(l, "constant value cannot be used as a type");
         case TY_VOID:
             Error(l, "expression has no value here");
         case TY_FN:

@@ -1671,12 +1671,197 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
             return pair_ok(v0, v1) || pair_ok(v1, v0);
         };
 
+        auto is_diverging_call = [](Node *x) -> bool {
+            auto c = Is<Call>(x);
+            auto id = c ? Is<Ident>(c->callee) : nullptr;
+            return id && (id->name == "exit" || id->name == "::exit" ||
+                          id->name == "abort" || id->name == "::abort");
+        };
+        function<bool(Node *)> is_diverging_expr = [&](Node *x) -> bool {
+            if (!x) return false;
+            if (Is<Return>(x) || Is<Break>(x) || Is<Continue>(x) || is_diverging_call(x)) return true;
+            if (auto blk = Is<Block>(x)) {
+                if (blk->tail && is_diverging_expr(blk->tail)) return true;
+                for (auto s : blk->stmts) if (is_diverging_expr(s)) return true;
+            }
+            return false;
+        };
+
+        auto is_coalesce = te->kind == TRY_COALESCE;
+        if (is_coalesce && is_diverging_expr(te->dflt)) {
+            Warn(te, "`??` only supplies a fallback value; its right side never returns — write `? ...` instead");
+        }
+
+        // Returns the `Ok` variant if `t` is an enum carrying an `Ok` variant (`-> T, E`).
+        auto ok_variant_of = [](TypeExpr *t) -> SVariant * {
+            if (!t) return nullptr;
+            auto et = t->kind == TY_REF && t->ref->sub->kind == TY_ENUM ? t->ref->sub : t;
+            if (et->kind != TY_ENUM || !et->enu) return nullptr;
+            for (auto &v : et->enu->en->variants)
+                if (v.name == "Ok") return &v;
+            return nullptr;
+        };
+
+        // Builds `return default<R0>(), ..., err_val;` (wrapped with `ensures`).
+        auto make_error_return = [&](FnSpec *tspec, Node *err_val) -> Node * {
+            auto r = ast.New<Return>(line);
+            auto nrets = tspec->rets.size();
+            for (size_t i = 0; i < nrets; i++) {
+                if (i + 1 == nrets) {
+                    r->vals.push_back(err_val);
+                } else {
+                    auto t = tspec->rets[i];
+                    if ((t->kind == TY_ARRAY && t->arr->akind != A_FIXED) || t->kind == TY_SLICE)
+                        r->vals.push_back(ast.New<ArrayLit>(line));
+                    else if (t->kind == TY_REF && t->ref->optional)
+                        r->vals.push_back(ast.New<NullLit>(line));
+                    else {
+                        auto c = ast.New<Call>(line, ast.New<Ident>(line, "default", te->ns));
+                        c->tyargs.push_back(t);
+                        r->vals.push_back(c);
+                    }
+                }
+            }
+            return wrap_ensures(r, tspec->sf);
+        };
+
+        // Builds the failure handler block for any `?` form (TRY_PROP, TRY_MAP, TRY_BLOCK,
+        // TRY_RETURN, TRY_BREAK, TRY_CONTINUE), both in functions and at top level (`__top`).
+        auto build_fail_block = [&](TypeExpr *inner_err_ty, Node *inner_err_node,
+                                    SVariant *srcerr, string_view errbinder) -> Block * {
+            auto fail = ast.New<Block>(line);
+            if (te->kind == TRY_RETURN || te->kind == TRY_BREAK || te->kind == TRY_CONTINUE) {
+                fail->stmts.push_back(te->dflt->Clone(ast));
+                return fail;
+            }
+            if (te->kind == TRY_MAP && is_diverging_call(te->dflt)) {
+                fail->stmts.push_back(te->dflt->Clone(ast));
+                return fail;
+            }
+            auto tspec = find_target_spec();
+            auto sf = tspec->sf;
+            if (te->kind == TRY_BLOCK) {
+                auto fv = Is<FunVal>(te->dflt);
+                if (!fv) Error(te, "internal: expected block in `? { ... }`");
+                if (fv->params.size() > 1) Error(te, "`? { ... }` takes at most one error parameter");
+                if (fv->params.size() == 1) {
+                    auto bvd = ast.New<VarDecl>(line, false);
+                    bvd->names.push_back(fv->params[0].name);
+                    bvd->ns = te->ns;
+                    Node *init = inner_err_node ? inner_err_node->Clone(ast)
+                                                : (Node *)ast.New<BoolLit>(line, false);
+                    bvd->inits.push_back(init);
+                    fail->stmts.push_back(bvd);
+                }
+                for (auto s : fv->body->stmts) fail->stmts.push_back(s->Clone(ast));
+                if (fv->body->tail) {
+                    auto tl = fv->body->tail->Clone(ast);
+                    if (is_diverging_expr(tl)) {
+                        fail->stmts.push_back(tl);
+                    } else if (sf->is_top) {
+                        auto r = ast.New<Return>(line);
+                        r->vals.push_back(tl);
+                        r->vals.push_back(ast.New<BoolLit>(line, false));
+                        fail->stmts.push_back(r);
+                    } else {
+                        if (!tspec->retsknown || tspec->rets.empty())
+                            Error(te, "`? { ... }` needs a function with a return type, or a diverging block");
+                        fail->stmts.push_back(make_error_return(tspec, tl));
+                    }
+                } else if (sf->is_top) {
+                    auto r = ast.New<Return>(line);
+                    r->vals.push_back(ast.New<IntLit>(line, 1));
+                    r->vals.push_back(ast.New<BoolLit>(line, false));
+                    fail->stmts.push_back(r);
+                } else {
+                    fail->must_diverge = true;
+                }
+                return fail;
+            }
+            if (te->kind == TRY_MAP) {
+                if (sf->is_top) {
+                    auto r = ast.New<Return>(line);
+                    r->vals.push_back(te->dflt->Clone(ast));
+                    r->vals.push_back(ast.New<BoolLit>(line, false));
+                    fail->stmts.push_back(r);
+                    return fail;
+                }
+                if (!tspec->retsknown || tspec->rets.empty())
+                    Error(te, "`? X` needs a function with a return type (or a diverging expression like `? exit(1)`)");
+                auto outer_err = tspec->rets.back();
+                Node *mapped = te->dflt->Clone(ast);
+                // Roc-style `? Variant` wrapping: when `X` is a bare variant name of `outer_err`
+                // with 1 payload field, wrap `inner_err_node` into it automatically.
+                if (auto xid = Is<Ident>(mapped); xid && xid->name.find("::") == string_view::npos &&
+                    outer_err && outer_err->kind == TY_ENUM && outer_err->enu) {
+                    SVariant *ov = nullptr;
+                    for (auto &v : outer_err->enu->en->variants)
+                        if (v.name == xid->name) { ov = &v; break; }
+                    if (ov && ov->has_payload) {
+                        auto ofs = nonpad_fields(ov);
+                        if (ofs.size() == 1 && inner_err_node) {
+                            auto vt = ast.VariantTypeOf(outer_err, ov, line);
+                            auto sl = ast.New<StructLit>(line, vt);
+                            sl->inits.push_back({ ofs[0]->name, inner_err_node->Clone(ast) });
+                            mapped = sl;
+                        }
+                    }
+                }
+                fail->stmts.push_back(make_error_return(tspec, mapped));
+                return fail;
+            }
+            // TRY_PROP (plain `e?`):
+            if (sf->is_top) {
+                auto ep = ast.New<Call>(line, ast.New<Ident>(line, "::eprint", te->ns));
+                auto fname = (line.fileidx >= 0 && line.fileidx < (int)ast.sources.size())
+                                 ? ast.sources[line.fileidx].first : string("<top>");
+                ep->args.push_back(ast.New<StrLit>(line, cat("error: ", fname, ":", line.line, ": "), false));
+                if (inner_err_node) ep->args.push_back(inner_err_node->Clone(ast));
+                else ep->args.push_back(ast.New<StrLit>(line, "operation failed", false));
+                fail->stmts.push_back(ep);
+                auto r = ast.New<Return>(line);
+                r->vals.push_back(ast.New<IntLit>(line, 1));
+                r->vals.push_back(ast.New<BoolLit>(line, false));
+                fail->stmts.push_back(r);
+                return fail;
+            }
+            if (!srcerr && inner_err_ty && inner_err_ty->kind == TY_ENUM && inner_err_node &&
+                tspec->retsknown && !tspec->rets.empty() && TypeEq(tspec->rets.back(), inner_err_ty)) {
+                fail->stmts.push_back(make_error_return(tspec, inner_err_node->Clone(ast)));
+                return fail;
+            }
+            fail->stmts.push_back(build_failure_return(srcerr, errbinder));
+            return fail;
+        };
+
+        auto check_with_nl_hint = [&](auto fn) {
+            try {
+                return fn();
+            } catch (CompileError &ce) {
+                if (te->mapped_newline) {
+                    Error(te, cat(ce.msg, "\n  hint: missing `;` after the `?` on the line before?"));
+                }
+                throw;
+            }
+        };
+
+        auto try_val_expr = [&](VarDef *d) -> Node * {
+            Node *id = ast.New<Ident>(line, d->name, te->ns);
+            if (d->type && ClassOf(d->type) != SC_FIXED && !IsRefOrSlice(d->type) && !HoldsLinear(d->type)) {
+                auto cp = ast.New<Call>(line, ast.New<Ident>(line, "copy", te->ns));
+                cp->args.push_back(id);
+                return cp;
+            }
+            return id;
+        };
+
         auto call = Is<Call>(te->expr);
         TypeExpr *et = nullptr;
         SVariant *okv = nullptr, *errv = nullptr;
+        SVariant *call_enum_ok = (call && call->rettypes.size() == 2) ? ok_variant_of(call->rettypes[1]) : nullptr;
 
-        if (call && call->rettypes.size() == 2 && call->rettypes[1]->kind == TY_BOOL) {
-            // Case 1: `(T, bool)` multi-value call.
+        if (call && call->rettypes.size() == 2 && (call->rettypes[1]->kind == TY_BOOL || call_enum_ok)) {
+            // Case 1: `(T, bool)` or `(T, E)` (where `E` has variant `Ok`) multi-value call.
             auto rets = lastcallrets;
             vd->names = { vname, okname };
             vd->defs = { d0, d1 };
@@ -1692,18 +1877,47 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
             cur.linearfresh.erase(remove(cur.linearfresh.begin(), cur.linearfresh.end(), te->expr),
                                   cur.linearfresh.end());
             b->stmts.push_back(vd);
-            if (!te->dflt) {
-                auto fail = ast.New<Block>(line);
-                fail->stmts.push_back(build_failure_return(nullptr, {}));
-                auto guard = ast.New<IfExpr>(line, ast.New<Unary>(line, T_NOT, ast.New<Ident>(line, okname, te->ns)),
-                                             fail, nullptr);
-                b->stmts.push_back(guard);
-                CheckStmt(guard);
-                b->tail = ast.New<Ident>(line, vname, te->ns);
+            if (!is_coalesce) {
+                auto inner_err_ty = call_enum_ok ? d1->type : nullptr;
+                Node *inner_err_node = call_enum_ok ? (Node *)ast.New<Ident>(line, okname, te->ns) : nullptr;
+                auto fail = build_fail_block(inner_err_ty, inner_err_node, nullptr, {});
+                if (call_enum_ok) {
+                    auto m = ast.New<MatchExpr>(line, ast.New<Ident>(line, okname, te->ns));
+                    MatchArm okarm;
+                    okarm.pat.kind = P_LIST;
+                    okarm.pat.items.push_back({ ast.New<Ident>(line, "Ok", te->ns), nullptr, false, nullptr });
+                    okarm.body = ast.New<Block>(line);
+                    MatchArm errarm;
+                    errarm.pat.kind = P_WILDCARD;
+                    errarm.body = fail;
+                    m->arms.push_back(okarm);
+                    m->arms.push_back(errarm);
+                    b->stmts.push_back(m);
+                    check_with_nl_hint([&]() { CheckStmt(m); return 0; });
+                } else {
+                    auto guard = ast.New<IfExpr>(line, ast.New<Unary>(line, T_NOT, ast.New<Ident>(line, okname, te->ns)),
+                                                 fail, nullptr);
+                    b->stmts.push_back(guard);
+                    check_with_nl_hint([&]() { CheckStmt(guard); return 0; });
+                }
+                b->tail = try_val_expr(d0);
+                res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+            } else if (call_enum_ok) {
+                auto m = ast.New<MatchExpr>(line, ast.New<Ident>(line, okname, te->ns));
+                MatchArm okarm;
+                okarm.pat.kind = P_LIST;
+                okarm.pat.items.push_back({ ast.New<Ident>(line, "Ok", te->ns), nullptr, false, nullptr });
+                okarm.body = try_val_expr(d0);
+                MatchArm errarm;
+                errarm.pat.kind = P_WILDCARD;
+                errarm.body = te->dflt;
+                m->arms.push_back(okarm);
+                m->arms.push_back(errarm);
+                b->tail = m;
                 res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
             } else {
                 auto good = ast.New<Block>(line);
-                good->tail = ast.New<Ident>(line, vname, te->ns);
+                good->tail = try_val_expr(d0);
                 auto bad = ast.New<Block>(line);
                 bad->tail = te->dflt;
                 auto ife = ast.New<IfExpr>(line, ast.New<Ident>(line, okname, te->ns), good, bad);
@@ -1717,13 +1931,12 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
             CheckBindingRoot(d0, ev, te->expr);
             finish_local(d0, ev.type, &ev, te->expr);
             b->stmts.push_back(vd);
-            if (!te->dflt) {
-                auto fail = ast.New<Block>(line);
-                fail->stmts.push_back(build_failure_return(nullptr, {}));
+            if (!is_coalesce) {
+                auto fail = build_fail_block(nullptr, nullptr, nullptr, {});
                 auto cmp = ast.New<Binary>(line, T_EQ, ast.New<Ident>(line, vname, te->ns), ast.New<NullLit>(line));
                 auto guard = ast.New<IfExpr>(line, cmp, fail, nullptr);
                 b->stmts.push_back(guard);
-                CheckStmt(guard);
+                check_with_nl_hint([&]() { CheckStmt(guard); return 0; });
                 b->tail = ast.New<Ident>(line, vname, te->ns);
                 if (!wantvalue) {
                     CheckStmtExpr(b->tail);
@@ -1815,30 +2028,53 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
             MatchArm errarm;
             errarm.pat.kind = P_LIST;
             errarm.pat.items.push_back({ ast.New<Ident>(line, errv->name, te->ns), nullptr, false, nullptr });
-            if (te->dflt) {
+            if (is_coalesce) {
                 errarm.body = te->dflt;
             } else {
                 auto errname = ast.Intern(cat("__try", n, "err"));
+                Node *inner_node = ast.New<Ident>(line, vname, te->ns);
                 if (errv->has_payload) {
                     errarm.pat.binder = errname;
                     errarm.pat.byref = et->enu->varmode;
+                    auto sfs = nonpad_fields(errv);
+                    if (sfs.size() == 1)
+                        inner_node = ast.New<Dot>(line, ast.New<Ident>(line, errname, te->ns), sfs[0]->name, te->ns);
                 }
-                auto fail = ast.New<Block>(line);
-                fail->stmts.push_back(build_failure_return(errv, errname));
-                errarm.body = fail;
+                errarm.body = build_fail_block(et, inner_node, errv, errname);
             }
             m->arms.push_back(errarm);
             b->tail = m;
-            res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+            res = check_with_nl_hint([&]() { return CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin); });
+        } else if (!is_coalesce && ok_variant_of(ev.type)) {
+            // Case 4: single enum `-> E` with an `Ok` variant (statement-level `?` failure check).
+            vd->names = { vname };
+            vd->defs = { d0 };
+            auto rv = DecayRef(ev);
+            CheckBindingRoot(d0, rv, te->expr);
+            finish_local(d0, rv.type, &rv, te->expr);
+            b->stmts.push_back(vd);
+            auto m = ast.New<MatchExpr>(line, ast.New<Ident>(line, vname, te->ns));
+            MatchArm okarm;
+            okarm.pat.kind = P_LIST;
+            okarm.pat.items.push_back({ ast.New<Ident>(line, "Ok", te->ns), nullptr, false, nullptr });
+            okarm.body = ast.New<Block>(line);
+            MatchArm errarm;
+            errarm.pat.kind = P_WILDCARD;
+            errarm.body = build_fail_block(d0->type, ast.New<Ident>(line, vname, te->ns), nullptr, {});
+            m->arms.push_back(okarm);
+            m->arms.push_back(errarm);
+            b->stmts.push_back(m);
+            check_with_nl_hint([&]() { CheckStmt(m); return 0; });
+            res = VoidVal();
         } else {
-            auto op = te->dflt ? "??" : "?";
-            Error(te, cat("`", op, "` expects a `(T, bool)` call, an optional `T?`, or an `Ok`/`Err` or `Some`/`None` enum, got ",
+            auto op = is_coalesce ? "??" : "?";
+            Error(te, cat("`", op, "` expects a `(T, bool)` or `(T, E)` call, an optional `T?`, or an `Ok`/`Err` or `Some`/`None` enum, got ",
                           ev.type ? TypeStr(ev.type) : string("void")));
         }
     }
     if (!reachable) Bottom(res);
     PopScope();
-    CheckBranchRoot(res, CurDepth(), b->tail, te->dflt ? "??" : "?");
+    CheckBranchRoot(res, CurDepth(), b->tail, te->kind == TRY_COALESCE ? "??" : "?");
     b->exprtype = res.type ? res.type : ast.voidtype;
     te->lowered = b;
     te->exprtype = b->exprtype;
@@ -1993,6 +2229,8 @@ GOOSE_IMPL Val TypeCheck::CheckBlockVal(Block *b, TypeExpr *expected, bool wantv
     auto onjoin = joinpath == b;
     PushScope(b->expansionboundary ? SK_EXPANSION : SK_PLAIN);
     auto v = CheckBlockBody(b, expected, wantvalue, onpath, onjoin);
+    if (b->must_diverge && reachable)
+        Error(b, "`? { ... }` handler must diverge or end with an error value");
     if (!b->tail && wantvalue && reachable && expected && expected->kind != TY_VOID)
         Error(b, "block used as a value must end in an expression");
     if (!reachable) Bottom(v);  // The block never produces.
@@ -3346,6 +3584,40 @@ GOOSE_IMPL void TypeCheck::CheckStmtExpr(Node *n) {
     NodeScope ns(*this, n);
     if (auto x = Is<IfExpr>(n)) { CheckIf(x, nullptr, false); n->exprtype = ast.voidtype; return; }
     if (auto x = Is<TryExpr>(n)) { CheckTryExpr(x, nullptr, false); n->exprtype = ast.voidtype; return; }
+    if (auto si = Is<StrInterp>(n)) {
+        // Unused interpolated string statement: check every hole so errors are reported,
+        // and omit pure side-effect-free holes so no rendering or dead C code is emitted.
+        auto blk = ast.New<Block>(si->line);
+        function<bool(Node *)> is_trivially_pure = [&](Node *x) -> bool {
+            if (!x) return true;
+            if (Is<IntLit>(x) || Is<FltLit>(x) || Is<BoolLit>(x) || Is<StrLit>(x) ||
+                Is<NullLit>(x) || Is<Ident>(x)) return true;
+            if (auto u = Is<Unary>(x)) return is_trivially_pure(u->child);
+            if (auto b = Is<Binary>(x))
+                return b->op != T_DIV && b->op != T_MOD && is_trivially_pure(b->left) && is_trivially_pure(b->right);
+            if (auto d = Is<Dot>(x)) return is_trivially_pure(d->obj);
+            if (auto a = Is<AsCast>(x)) return is_trivially_pure(a->child);
+            if (auto c = Is<Call>(x)) {
+                if (c->spec && c->spec->sf && c->spec->sf->ispure) {
+                    if (auto d = Is<Dot>(c->callee); d && !is_trivially_pure(d->obj)) return false;
+                    for (auto a : c->args) if (!is_trivially_pure(a)) return false;
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (auto h : si->holes) {
+            auto hc = h->Clone(ast);
+            auto fresh = cur.linearfresh.size();
+            NoUntypedEmptyArray(CheckValue(hc, nullptr), hc, "string interpolation");
+            NoLinearDropped(fresh);
+            if (!is_trivially_pure(hc)) blk->stmts.push_back(hc);
+        }
+        blk->exprtype = ast.voidtype;
+        si->lowered = blk;
+        si->exprtype = ast.voidtype;
+        return;
+    }
     if (auto x = Is<Block>(n)) {
         CheckBlockVal(x, nullptr, false);
         n->exprtype = ast.voidtype;
@@ -3358,6 +3630,18 @@ GOOSE_IMPL void TypeCheck::CheckStmtExpr(Node *n) {
     auto fresh = cur.linearfresh.size();
     NoUntypedEmptyArray(CheckValue(n, nullptr), n, "a statement");
     NoLinearDropped(fresh);
+    // A failure result (`-> T, bool` or `-> T, E` with `E.Ok`) is never dropped silently.
+    if (auto c = Is<Call>(n); c && c->rettypes.size() >= 2) {
+        auto last = c->rettypes.back();
+        auto has_ok = false;
+        if (last && last->kind == TY_ENUM && last->enu) {
+            for (auto &v : last->enu->en->variants) if (v.name == "Ok") { has_ok = true; break; }
+        }
+        if ((last && last->kind == TY_BOOL) || has_ok) {
+            Warn(c, cat("failure result of `", ExprStr(c->callee),
+                        "` is discarded: propagate with `?` or discard explicitly with `let _ = ...`"));
+        }
+    }
 }
 
 GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {

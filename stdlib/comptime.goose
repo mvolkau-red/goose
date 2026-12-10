@@ -120,6 +120,13 @@ fn decl_effects() -> EffectRow[>..] { return decl_rows<EffectRow>(13); }
 fn decl_fn_locs() -> FnLocRow[>..] { return decl_rows<FnLocRow>(14); }
 fn decl_body_nodes() -> BodyNodeRow[>..] { return decl_rows<BodyNodeRow>(15); }
 
+// Stage 1 resolved type & field byte layouts (exact `#pragma pack(1)` + `pad` ABI).
+struct DeclLayoutRow { owner: DeclStr, size: i64, align: i64, is_soa: i64 }
+struct FieldLayoutRow { owner: DeclStr, name: DeclStr, byte_offset: i64, size: i64, align: i64 }
+
+fn decl_layouts() -> DeclLayoutRow[>..] { return decl_rows<DeclLayoutRow>(16); }
+fn decl_field_layouts() -> FieldLayoutRow[>..] { return decl_rows<FieldLayoutRow>(17); }
+
 // Escapes tabs, newlines, CRs and backslashes for single-line directive transport.
 fn ct_escape_field(s: const u8[:], out: u8[>..]&) {
     for c in s {
@@ -133,12 +140,15 @@ fn ct_escape_field(s: const u8[:], out: u8[>..]&) {
 
 // Escapes a byte slice as the interior of a Goose double-quoted string literal.
 fn ct_escape_quoted(s: const u8[:], out: u8[>..]&) {
-    for c in s {
+    for i in 0..s.len {
+        let c = s[i];
         if c == '"' { out.append("\\\""); }
         else if c == '\\' { out.append("\\\\"); }
         else if c == '\n' { out.append("\\n"); }
         else if c == '\r' { out.append("\\r"); }
         else if c == '\t' { out.append("\\t"); }
+        else if c == 0 { out.append("\\0"); }
+        else if c == '$' && i + 1 < s.len && s[i + 1] == '{' { out.append("$$"); }
         else { out.push(c); }
     }
 }

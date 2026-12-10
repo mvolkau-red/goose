@@ -28,7 +28,8 @@ struct ComptimeEnv {
 
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
                  DT_PARAM, DT_RET, DT_CLAUSE, DT_NOTE,
-                 DT_CALL_EDGE, DT_EFFECT, DT_FN_LOC, DT_BODY_NODE, DT_COUNT };
+                 DT_CALL_EDGE, DT_EFFECT, DT_FN_LOC, DT_BODY_NODE,
+                 DT_LAYOUT, DT_FIELD_LAYOUT, DT_COUNT };
 
 struct ComptimeDecl {
     string text, tab[DT_COUNT];
@@ -40,6 +41,8 @@ struct ComptimeDecl {
 // runtime's own state is (jit_runtime.c).
 struct ComptimeRun {
     string out, failure;
+    bool batch_mode = false;
+    vector<string> slots;        // Per-item emit payloads when `batch_mode` is true.
     vector<string> reads;        // Absolute paths of the files the program opened.
     set<string> declared;        // Those its #import_files name.
     vector<string> allowed_dirs; // Normalized absolute prefixes from #import_dir.
@@ -284,6 +287,42 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
         };
         walk(root);
     }
+    // Stage 1 resolved struct & field layout tables (`decl_layouts`, `decl_field_layouts`).
+    int ptr_bytes = ast.target.ptr_bits / 8;
+    for (auto st : ast.structs) {
+        if (st->unknown || st->coro || st->stateof) continue;
+        for (auto inst : st->insts) {
+            if (!inst->validated || inst->failed) continue;
+            string qname(st->qname);
+            if (!inst->args.empty()) {
+                qname += "<";
+                for (size_t ai = 0; ai < inst->args.size(); ai++) {
+                    if (ai) qname += ", ";
+                    inst->args[ai]->Dump(qname);
+                }
+                qname += ">";
+            }
+            int64_t total = 0;
+            auto offs = FieldByteOffsets(st->fields, inst->ftypes, total, ptr_bytes);
+            int64_t st_sz = total ? total : 1;
+            int64_t st_align = 1;
+            for (size_t i = 0; i < st->fields.size() && i < inst->ftypes.size(); i++) {
+                if (st->fields[i].ispad || st->fields[i].hidden) continue;
+                auto fa = TypeAlignOf(inst->ftypes[i], ptr_bytes);
+                if (fa > st_align) st_align = fa;
+                auto fsz = TypeByteSize(inst->ftypes[i], ptr_bytes);
+                out.S(DT_FIELD_LAYOUT, qname);
+                out.S(DT_FIELD_LAYOUT, st->fields[i].name);
+                out.I(DT_FIELD_LAYOUT, offs[i]);
+                out.I(DT_FIELD_LAYOUT, fsz);
+                out.I(DT_FIELD_LAYOUT, fa);
+            }
+            out.S(DT_LAYOUT, qname);
+            out.I(DT_LAYOUT, st_sz);
+            out.I(DT_LAYOUT, st_align);
+            out.I(DT_LAYOUT, st->issoa ? 1 : 0);
+        }
+    }
 }
 
 inline uint64_t ComptimeHash(uint64_t h, string_view s) {
@@ -358,7 +397,9 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     run.start = clock();
     GooseJitHooks hooks = {};
     hooks.emit = [](const uint8_t *s, int64_t n) {
-        ComptimeRun::current->out.append((const char *)s, (size_t)n);
+        auto &r = *ComptimeRun::current;
+        if (r.batch_mode) r.slots.emplace_back((const char *)s, (size_t)n);
+        else r.out.append((const char *)s, (size_t)n);
     };
     if (read_policy == JIT_READ_TRACK) {
         hooks.readfile = [](const uint8_t *s, int64_t n) {
@@ -457,6 +498,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     Ast sub;
     sub.cttick = true;
     sub.ctsteps = env.steps;
+    sub.target = env.outer->target;
     if (!env.cacheonly) sub.sink = env.outer->sink;
     sub.comptime = env.outer->comptime;
     auto fail = [&](const string &what) {
@@ -466,9 +508,11 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                  [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
     if (!sub.errors.empty()) fail("the program this #run runs has errors");
 
-    // The key: everything the program is made of, where it runs, and the compiler.
+    // The key: everything the program is made of, where it runs, target config, and the compiler.
     auto h = ComptimeHash(14695981039346656037ull, cat(CompilerVersion(), RuntimeVersion(),
-                                                       AbsolutePath(dir.empty() ? "." : dir)));
+                                                       AbsolutePath(dir.empty() ? "." : dir), '\0',
+                                                       sub.target.os, '\0', sub.target.arch, '\0',
+                                                       sub.target.ptr_bits, '\0', sub.target.debug ? "1" : "0"));
     if (env.steps > 0) h = ComptimeHash(h, cat("steps:", env.steps));
     for (auto &[file, text] : sub.sources) h = ComptimeHash(h, *text);
     for (auto &[file, hash] : inp.filehashes) h = ComptimeHash(h, cat(file, hash));
@@ -495,7 +539,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
             if (line.compare(0, 7, "@decls ") == 0) {
                 ComptimeDecl dt;
                 ComptimeDeclTables(*env.outer, dt);
-                ok = line.substr(7) == ComptimeHashHex(dt.text);
+                ok = line.substr(7) == ComptimeHashHex(cat(dt.text, '\0', dt.tab[DT_NOTE]));
             } else if (line == "@pure")
                 cachedpure = true;
             else if (line.compare(0, 7, "@value ") == 0)
@@ -583,7 +627,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         run.reads.erase(std::unique(run.reads.begin(), run.reads.end()), run.reads.end());
         reads = run.reads;
         for (auto &path : run.reads) Append(saved, ComptimeFileHash(path), " ", path, "\n");
-        if (run.usedecls) Append(saved, "@decls ", ComptimeHashHex(run.decls), "\n");
+        if (run.usedecls) Append(saved, "@decls ", ComptimeHashHex(cat(run.decls, '\0', run.tables.tab[DT_NOTE])), "\n");
         if (pureprog) Append(saved, "@pure\n");
         if (rq.value) Append(saved, "@value ", rq.type, "\n");
         Append(saved, "@size ", text.size(), "\n---\n", text);
@@ -628,6 +672,197 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
 // The language server's directives: a result the compiler kept is spliced in, so the
 // names it declares are known to the editor; one that was never run, or whose files
 // changed, declares nothing. The editor runs no program.
+// Batched single-JIT execution for `#run` value expressions (and automatic pure-const baking)
+// sharing the same file/import context: 1 parse + 1 typecheck + 1 TinyCC compile instead of K.
+inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env) {
+    if (items.empty()) return;
+    vector<ComptimeInputs> resolved(items.size());
+    vector<string> cache_entries(items.size());
+    map<string, vector<size_t>> all_groups;
+    for (size_t i = 0; i < items.size(); i++) {
+        auto &it = items[i];
+        auto dir = DirOf(it.rq.origin);
+        auto vpath = cat(dir, PathStem(it.rq.file), "#run", it.rq.nth, ".goose");
+        resolved[i] = ResolveComptimeInputs(it.rq, vpath, !it.rq.auto_pure);
+        string dirs_key;
+        for (auto &ad : resolved[i].alloweddirs) Append(dirs_key, ad, '\x1e');
+        auto gkey = cat(dir, "\x1f", it.rq.imports, "\x1f", resolved[i].declared, "\x1f",
+                        dirs_key, "\x1f", it.rq.auto_pure ? "1" : "0");
+        all_groups[gkey].push_back(i);
+    }
+
+    for (auto &[gkey, all_grp] : all_groups) {
+        bool is_auto = items[all_grp[0]].rq.auto_pure;
+        auto &first = items[all_grp[0]];
+        auto dir = DirOf(first.rq.origin);
+        auto probe_path = cat(dir, PathStem(first.rq.file), "#probe", first.rq.nth, ".goose");
+        auto probe_text = cat(first.rq.imports, "\n", resolved[all_grp[0]].declared, "fn main() {}\n");
+        Ast probe;
+        probe.target = env.outer->target;
+        probe.sink = [](const Diagnostic &) {};
+        ParseProgram(probe, probe_path, env.stdlibdirs, DirOf(env.exe),
+                     [&](const string &p) -> const string * { return p == probe_path ? &probe_text : nullptr; });
+        if (!probe.errors.empty()) {
+            if (is_auto) continue;
+            for (auto idx : all_grp) {
+                string nm;
+                items[idx].bytes = RunComptime(items[idx].rq, nm, env);
+                items[idx].ok = true;
+            }
+            continue;
+        }
+        auto &tgt = env.outer->target;
+        auto base_h = ComptimeHash(14695981039346656037ull, cat(CompilerVersion(), RuntimeVersion(),
+                                                                AbsolutePath(dir.empty() ? "." : dir), '\0',
+                                                                tgt.os, '\0', tgt.arch, '\0',
+                                                                tgt.ptr_bits, '\0', tgt.debug ? "1" : "0"));
+        if (env.steps > 0) base_h = ComptimeHash(base_h, cat("steps:", env.steps));
+
+        vector<size_t> grp;
+        for (auto idx : all_grp) {
+            auto &it = items[idx];
+            auto vtext_i = cat(it.rq.imports, "\n", resolved[idx].declared,
+                               "fn main() {\n    __ct_bake(", it.rq.call, ");\n}\n");
+            auto h = ComptimeHash(base_h, vtext_i);
+            for (size_t si = 1; si < probe.sources.size(); si++)
+                h = ComptimeHash(h, *probe.sources[si].second);
+            for (auto &[file, hash] : resolved[idx].filehashes) h = ComptimeHash(h, cat(file, hash));
+            cache_entries[idx] = cat(GooseHome(), "/comptime/", Hex64(h), ".txt");
+            if (string saved; LoadFile(cache_entries[idx], saved)) {
+                auto pos = saved.find('\n');
+                bool ok = pos != string::npos && saved.compare(0, pos, "goose-comptime 2") == 0;
+                bool sized = false, cachedpure = false;
+                size_t sz = 0;
+                string ty;
+                for (++pos; ok;) {
+                    auto eol = saved.find('\n', pos);
+                    if (eol == string::npos) { ok = false; break; }
+                    auto line = saved.substr(pos, eol - pos);
+                    pos = eol + 1;
+                    if (line == "---") break;
+                    if (line.compare(0, 7, "@decls ") == 0) {
+                        ComptimeDecl dt;
+                        ComptimeDeclTables(*env.outer, dt);
+                        ok = line.substr(7) == ComptimeHashHex(cat(dt.text, '\0', dt.tab[DT_NOTE]));
+                    } else if (line == "@pure") cachedpure = true;
+                    else if (line.compare(0, 7, "@value ") == 0) ty = line.substr(7);
+                    else if (line.compare(0, 6, "@size ") == 0) sized = true, sz = strtoull(line.c_str() + 6, nullptr, 10);
+                    else ok = line.size() > 17 && ComptimeFileHash(line.substr(17)) == line.substr(0, 16);
+                }
+                if (ok && sized && !ty.empty() && saved.size() - pos == sz &&
+                    (cachedpure || (!env.pureonly && !it.rq.auto_pure))) {
+                    it.rq.type = ty;
+                    it.bytes = saved.substr(pos);
+                    it.ok = true;
+                    if (env.stats) { env.stats->hits++; if (cachedpure) env.stats->pure++; }
+                    continue;
+                }
+            }
+            if (!env.cacheonly) grp.push_back(idx);
+        }
+        if (grp.empty()) continue;
+        if (grp.size() == 1 && !is_auto) {
+            auto idx = grp[0];
+            string nm;
+            items[idx].bytes = RunComptime(items[idx].rq, nm, env);
+            items[idx].ok = true;
+            continue;
+        }
+        auto t0 = chrono::steady_clock::now();
+        auto &g0 = items[grp[0]];
+        auto vpath = cat(dir, PathStem(g0.rq.file), "#batch", g0.rq.nth, ".goose");
+        string vtext = cat(g0.rq.imports, "\n", resolved[grp[0]].declared, "fn main() {\n");
+        for (auto idx : grp) Append(vtext, "    __ct_bake(", items[idx].rq.call, ");\n");
+        vtext += "}\n";
+        Ast sub;
+        sub.cttick = true;
+        sub.ctsteps = env.steps;
+        sub.target = env.outer->target;
+        if (is_auto || grp.size() > 1) sub.sink = [](const Diagnostic &) {};
+        else if (!env.cacheonly) sub.sink = env.outer->sink;
+        sub.comptime = env.outer->comptime;
+        ParseProgram(sub, vpath, env.stdlibdirs, DirOf(env.exe),
+                     [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
+        if (sub.errors.empty()) ResolveTypeNames(sub);
+        if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+        Purity pu(sub);
+        bool pureprog = false;
+        if (sub.errors.empty()) {
+            pu.comptimeok = true;
+            pu.Run();
+            pureprog = sub.errors.empty();
+            for (auto sp : sub.fnspecs) {
+                if (!sp->body || sp->sf->qname != "main") continue;
+                function<void(Node *)> walk = [&](Node *n) {
+                    if (!n) return;
+                    if (auto c = Is<Call>(n); c && c->builtin < 0 && c->spec && !pu.IsPure(c->spec))
+                        pureprog = false;
+                    RunChildren(n, walk);
+                };
+                walk(sp->body);
+            }
+        }
+        auto retry_each = [&]() {
+            if (is_auto) {
+                if (grp.size() > 1) {
+                    for (auto idx : grp) {
+                        vector<Ast::BatchBakeItem> one;
+                        one.push_back(items[idx]);
+                        RunComptimeBatch(one, env);
+                        items[idx] = std::move(one[0]);
+                    }
+                }
+                return;
+            }
+            for (auto idx : grp) {
+                string nm;
+                items[idx].bytes = RunComptime(items[idx].rq, nm, env);
+                items[idx].ok = true;
+            }
+        };
+        if (!sub.errors.empty() || sub.baketypes.size() != grp.size() ||
+            ((env.pureonly || is_auto) && !pureprog)) {
+            retry_each();
+            continue;
+        }
+        ComptimeRun run;
+        run.batch_mode = true;
+        run.outer = env.outer;
+        run.limit = env.limit;
+        run.declared = resolved[grp[0]].declaredpaths;
+        run.allowed_dirs = resolved[grp[0]].alloweddirs;
+        run.strict = env.strict;
+        auto code = RunComptimeJit(sub, run, vpath, env.exe, dir, env.steps, JIT_READ_TRACK);
+        if (code != 0 || run.expired || run.failedat || !run.refused.empty() ||
+            run.slots.size() != grp.size() || (pureprog && !run.reads.empty())) {
+            retry_each();
+            continue;
+        }
+        std::sort(run.reads.begin(), run.reads.end());
+        run.reads.erase(std::unique(run.reads.begin(), run.reads.end()), run.reads.end());
+        for (size_t k = 0; k < grp.size(); k++) {
+            auto idx = grp[k];
+            auto &it = items[idx];
+            it.rq.type.clear();
+            sub.baketypes[k]->Dump(it.rq.type);
+            it.bytes = std::move(run.slots[k]);
+            it.ok = true;
+            string saved = "goose-comptime 2\n";
+            for (auto &path : run.reads) Append(saved, ComptimeFileHash(path), " ", path, "\n");
+            if (run.usedecls)
+                Append(saved, "@decls ", ComptimeHashHex(cat(run.decls, '\0', run.tables.tab[DT_NOTE])), "\n");
+            if (pureprog) Append(saved, "@pure\n");
+            Append(saved, "@value ", it.rq.type, "\n@size ", it.bytes.size(), "\n---\n", it.bytes);
+            if (!cache_entries[idx].empty()) WriteFileAtomic(cache_entries[idx], saved);
+        }
+        if (env.stats) {
+            env.stats->runs++;
+            if (pureprog) env.stats->pure += (int)grp.size();
+            env.stats->ms += chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
+        }
+    }
+}
+
 void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe) {
     auto env = make_shared<ComptimeEnv>();
     env->stdlibdirs = stdlibdirs;
@@ -635,6 +870,7 @@ void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const str
     env->cacheonly = true;
     env->outer = &ast;
     ast.comptime = [env](Ast::ComptimeRequest &rq, string &name) { return RunComptime(rq, name, *env); };
+    ast.comptime_batch = [env](vector<Ast::BatchBakeItem> &items) { RunComptimeBatch(items, *env); };
 }
 
 // Serializes a compile-time constant argument expression for `@const_check` execution.
@@ -676,7 +912,7 @@ inline string DumpPureDeclsForJit(const Ast &ast) {
         } else if (Is<StructDecl>(d) || Is<EnumDecl>(d) || Is<AliasDecl>(d)) {
             d->Dump(vtext, 0);
             vtext += "\n";
-        } else if (auto vd = Is<VarDecl>(d); vd && vd->isconst) {
+        } else if (auto vd = Is<VarDecl>(d); vd && !vd->isvar) {
             d->Dump(vtext, 0);
             vtext += ";\n";
         }
@@ -791,7 +1027,9 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
     }
     vtext += "}\n";
 
-    auto key = ComptimeHashHex(cat("constcheck1\n", CompilerVersion(), RuntimeVersion(), steps, "\n", vtext));
+    auto key = ComptimeHashHex(cat("constcheck1\n", CompilerVersion(), RuntimeVersion(), steps, '\0',
+                                   ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
+                                   ast.target.debug ? "1" : "0", "\n", vtext));
     auto entry = cat(GooseHome(), "/constcheck/", key, ".ok");
     auto diag_entry = cat(GooseHome(), "/constcheck/", key, ".diag");
     if (FileExists(entry)) return;
@@ -825,7 +1063,11 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
     Ast sub;
     sub.cttick = true;
     sub.ctsteps = steps;
+    sub.target = ast.target;
     sub.sink = ast.sink;
+    sub.shaders = ast.shaders;
+    sub.baketypes = ast.baketypes;
+    sub.nbakes = ast.nbakes;
     string vpath = "<const_check>";
     ParseProgram(sub, vpath, stdlibdirs, DirOf(exe),
                  [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
@@ -892,14 +1134,20 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
     }
     vtext += "}\n";
 
-    auto key = ComptimeHashHex(cat("expects1\n", CompilerVersion(), RuntimeVersion(), steps, "\n", vtext));
+    auto key = ComptimeHashHex(cat("expects1\n", CompilerVersion(), RuntimeVersion(), steps, '\0',
+                                   ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
+                                   ast.target.debug ? "1" : "0", "\n", vtext));
     auto entry = cat(GooseHome(), "/expects/", key, ".ok");
     if (FileExists(entry)) return (int)expects.size();
 
     Ast sub;
     sub.cttick = true;
     sub.ctsteps = steps;
+    sub.target = ast.target;
     sub.sink = ast.sink;
+    sub.shaders = ast.shaders;
+    sub.baketypes = ast.baketypes;
+    sub.nbakes = ast.nbakes;
     string vpath = "<expects>";
     ParseProgram(sub, vpath, stdlibdirs, DirOf(exe),
                  [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
@@ -984,6 +1232,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         Ast sub;
         sub.cttick = true;
         sub.ctsteps = env.steps;
+        sub.target = env.outer->target;
         sub.sink = ast.sink;
         ParseProgram(sub, vpath, env.stdlibdirs, DirOf(env.exe),
                      [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });

@@ -3,7 +3,7 @@ namespace crc32;
 
 import std;
 
-fn build_tables() -> u32[2048] {
+pure fn build_tables() -> u32[2048] {
     var tbl: u32[2048] = [0; 2048];
     for i in 0..256 {
         var c = i as! u32;
@@ -23,7 +23,7 @@ fn build_tables() -> u32[2048] {
     return tbl;
 }
 
-let CRC_TBL: u32[2048] = build_tables();
+let CRC_TBL: u32[2048] = crc32::build_tables();
 
 // Updates a running IEEE CRC-32 checksum (pass `0` initially) using slice-by-8 SWAR.
 pure fn update(init_crc: u32, data: const u8[:]) -> u32 {

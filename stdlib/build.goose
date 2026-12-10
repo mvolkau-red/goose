@@ -4,7 +4,7 @@
 // command label/signature. FNV-1a hashes of input contents + command + deps
 // are cached in a manifest file so up-to-date targets are skipped cleanly.
 
-import std, os;
+import std, os, proc;
 
 namespace build;
 
@@ -100,6 +100,15 @@ fn save_manifest(d: Dag&, path: const u8[:]) -> bool {
     for i in 0..d.name_off.len {
         format(out, target_name(d, i), "\t", d.key_hash[i], "\n");
     }
+    // Preserve cached hashes for targets not scheduled in this run (e.g. `goose do sqlite` vs `http_io`).
+    for ci in 0..d.cache_name_off.len {
+        let cname = d.buf[d.cache_name_off[ci]..d.cache_name_off[ci] + d.cache_name_len[ci]];
+        var present = false;
+        for i in 0..d.name_off.len {
+            if target_name(d, i) == cname { present = true; break; }
+        }
+        if !present { format(out, cname, "\t", d.cache_hash[ci], "\n"); }
+    }
     return write_file(path, out);
 }
 
@@ -152,7 +161,7 @@ fn compute_key(d: Dag&, t: i64) -> u64 {
         if read_file(p, bytes) {
             h = hash_combine(h, hash_combine(hash(bytes.len), hash(bytes)));
         } else {
-            h = hash_combine(h, 0xDEAD0001 as u64);
+            h = hash_combine(h, 0xDEAD0001);
         }
     }
     return h;
@@ -194,4 +203,123 @@ fn target_name(d: Dag&, t: i64) -> const u8[:] {
 
 fn target_cmd(d: Dag&, t: i64) -> const u8[:] {
     return d.buf[d.cmd_off[t]..d.cmd_off[t] + d.cmd_len[t]];
+}
+
+// --- build.goose v2 helpers (LazyPath, CompileC, CompileGoose, runners) -----
+
+// Deferred path produced by a build step (output artifact path + producer target id).
+struct LazyPath {
+    path:   u8[],
+    target: i64 = -1,
+}
+
+fn lazy_path(p: const u8[:], tgt: i64 = -1) -> LazyPath {
+    return LazyPath { path: p, target: tgt };
+}
+
+struct CompileC {
+    cc:       u8[],
+    src:      u8[],
+    out_obj:  u8[],
+    target:   u8[],
+    flags:    u8[], // space-separated flags, e.g. "-O2 -DSQLITE_THREADSAFE=1 -Ipackages/sqlite"
+    shared:   bool = false,
+}
+
+fn push_flags(argv: u8[>..]&, fl: const u8[:]) {
+    var i: i64 = 0;
+    while i < fl.len {
+        while i < fl.len && (fl[i] == 32 || fl[i] == 9) { i += 1; }
+        let s = i;
+        while i < fl.len && fl[i] != 32 && fl[i] != 9 { i += 1; }
+        if i > s { proc::sh_push_arg(argv, fl[s..i]); }
+    }
+}
+
+fn exec_argv(argv: const u8[:]) -> proc::Out {
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let code = exec_raw(argv, "", "", 0, out, err);
+    return proc::Out { code: code, out: out[..], err: err[..] };
+}
+
+fn compile_c(d: Dag&, name: const u8[:], spec: const CompileC&,
+             extra_headers: const (const u8[:])[:] = []) -> LazyPath {
+    let cc_cmd = if spec.cc.len > 0 { spec.cc[..] } else { "zig cc" };
+    let mode = if spec.shared { "shared" } else { "obj" };
+    let sig = str("compile_c:", cc_cmd, ":", mode, ":", spec.target[..], ":", spec.flags[..], ":", spec.out_obj[..]);
+    let id = add_target(d, name, sig[..]);
+    add_input(d, id, spec.src[..]);
+    for h in extra_headers { add_input(d, id, h); }
+    add_output(d, id, spec.out_obj[..]);
+    return lazy_path(spec.out_obj[..], id);
+}
+
+fn run_compile_c(spec: const CompileC&) -> proc::Out {
+    var argv: u8[>..] = [];
+    if spec.cc.len == 0 || spec.cc[..] == "zig cc" {
+        proc::sh_push_arg(argv, "zig");
+        proc::sh_push_arg(argv, "cc");
+    } else {
+        proc::sh_push_arg(argv, spec.cc[..]);
+    }
+    if spec.target.len > 0 {
+        proc::sh_push_arg(argv, "-target");
+        proc::sh_push_arg(argv, spec.target[..]);
+    }
+    push_flags(argv, spec.flags[..]);
+    if spec.shared { proc::sh_push_arg(argv, "-shared"); }
+    else { proc::sh_push_arg(argv, "-c"); }
+    proc::sh_push_arg(argv, spec.src[..]);
+    proc::sh_push_arg(argv, "-o");
+    proc::sh_push_arg(argv, spec.out_obj[..]);
+    return exec_argv(argv[..]);
+}
+
+struct CompileGoose {
+    goose_exe: u8[],
+    root:      u8[],
+    out_exe:   u8[],
+    target:    u8[],
+    cc:        u8[],
+    fast:      bool = false,
+    opt_flag:  u8[], // e.g. "-O2"
+    extra:     u8[], // space-separated extra goose flags
+}
+
+fn run_compile_goose(spec: const CompileGoose&) -> proc::Out {
+    var argv: u8[>..] = [];
+    proc::sh_push_arg(argv, if spec.goose_exe.len > 0 { spec.goose_exe[..] } else { "goose" });
+    proc::sh_push_arg(argv, "build");
+    if spec.fast { proc::sh_push_arg(argv, "--fast"); }
+    if spec.opt_flag.len > 0 { proc::sh_push_arg(argv, spec.opt_flag[..]); }
+    if spec.target.len > 0 {
+        proc::sh_push_arg(argv, "--target");
+        proc::sh_push_arg(argv, spec.target[..]);
+    }
+    if spec.cc.len > 0 {
+        proc::sh_push_arg(argv, "--cc");
+        proc::sh_push_arg(argv, spec.cc[..]);
+    }
+    push_flags(argv, spec.extra[..]);
+    proc::sh_push_arg(argv, spec.root[..]);
+    if spec.out_exe.len > 0 {
+        proc::sh_push_arg(argv, "-o");
+        proc::sh_push_arg(argv, spec.out_exe[..]);
+    }
+    return exec_argv(argv[..]);
+}
+
+// External environment runners (`Wsl`, `Podman`, `Wasmtime`) for cross-OS steps.
+fn run_wsl(distro: const u8[:], bash_cmd: const u8[:]) -> proc::Out {
+    if distro.len == 0 { return sh"wsl -- bash -lc ${bash_cmd}".run(); }
+    return sh"wsl -d ${distro} -- bash -lc ${bash_cmd}".run();
+}
+
+fn run_podman(image: const u8[:], workdir: const u8[:], cmd: const u8[:]) -> proc::Out {
+    return sh"podman run --rm -v ${workdir}:/work -w /work ${image} sh -c ${cmd}".run();
+}
+
+fn run_wasmtime(wasm_path: const u8[:], extra_args: const (const u8[:])[:] = []) -> proc::Out {
+    return sh"wasmtime ${wasm_path} ${extra_args}".run();
 }

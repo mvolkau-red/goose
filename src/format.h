@@ -43,7 +43,7 @@ struct Item {
     enum Kind { TOKEN, LINE_COMMENT, BLOCK_COMMENT } kind = TOKEN;
     TType tok = T_EOF;
     string_view text;
-    uint8_t roles = 0;           // TokenRole bits.
+    uint16_t roles = 0;           // TokenRole bits.
     int closes = 0;              // The generic lists a `>` or `>>` closes.
     int nl = 0;                  // Line breaks between it and the item before.
     bool space = false;          // Whitespace before it on its line.
@@ -83,8 +83,10 @@ inline bool OperandEnd(const Item &t) {
         case T_IDENT: case T_INTLIT: case T_FLTLIT: case T_STRLIT: case T_TAGSTR:
         case T_TRUE: case T_FALSE: case T_NULLLIT: case T_SELF:
         case T_RPAREN: case T_RBRACKET: case T_RCURLY:
-        case T_INC: case T_DEC: case T_QUESTION:
+        case T_INC: case T_DEC:
             return true;
+        case T_QUESTION:
+            return !(t.roles & R_TRY_CONT);
         default:
             return IsPrimTypeToken(t.tok) || (t.roles & (R_ANGLE_CLOSE | R_TYPE_POSTFIX));
     }
@@ -97,8 +99,10 @@ inline int Space(const Item &a, const Item &b) {
     auto rangeb = (b.tok == T_DOTDOT || b.tok == T_DOTDOTEQ) && !(b.roles & (R_TYPE_POSTFIX | R_GLUE));
     switch (b.tok) {
         case T_COMMA: case T_SEMI: case T_RPAREN: case T_RBRACKET:
-        case T_INC: case T_DEC: case T_QUESTION:
+        case T_INC: case T_DEC:
             return 0;
+        case T_QUESTION:
+            return (b.roles & R_TRY_CONT) ? 1 : 0;
         default: break;
     }
     if (b.roles & (R_TYPE_POSTFIX | R_ANGLE_CLOSE | R_GLUE_LEFT | R_GLUE)) return 0;
@@ -143,8 +147,8 @@ inline bool Glues(string_view a, string_view b, string_view tail = {}) {
 
 // The tokens and comments of `src`, with the roles the parse gave them. A
 // comment's text is its own, less trailing whitespace on a line comment.
-inline vector<Item> Collect(const string &src, const vector<pair<const char *, uint8_t>> &roles) {
-    unordered_map<const char *, pair<uint8_t, int>> rolemap;
+inline vector<Item> Collect(const string &src, const vector<pair<const char *, uint16_t>> &roles) {
+    unordered_map<const char *, pair<uint16_t, int>> rolemap;
     for (auto &[at, r] : roles) {
         auto &e = rolemap[at];
         e.first |= r;
@@ -567,7 +571,7 @@ inline vector<OutLine> Lines(const vector<Item> &items, const unordered_map<int,
 }
 
 // The formatted text of `src`, whose tokens carry `roles`.
-inline string Layout(const string &src, const vector<pair<const char *, uint8_t>> &roles) {
+inline string Layout(const string &src, const vector<pair<const char *, uint16_t>> &roles) {
     auto items = Collect(src, roles);
     auto out = Lines(items, {});
     // Tables, as gofmt lines them up: a run of consecutive lines that declare
@@ -788,7 +792,7 @@ GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool v
     ast.sink = [](const Diagnostic &) {};
     ast.sources.emplace_back(filename, make_unique<string>(src));
     auto &text = *ast.sources[0].second;
-    vector<pair<const char *, uint8_t>> roles;
+    vector<pair<const char *, uint16_t>> roles;
     try {
         Parser p(ast, ast.sources[0].first, text, 0);
         p.roles = &roles;

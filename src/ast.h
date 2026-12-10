@@ -66,6 +66,7 @@ enum TypeKind {
     TY_REF,         // T& / T&<w> / T&<w in pool> (relative offset) / optional T?.
     TY_VARIANT,     // T.Name — variant type of an ADT.
     TY_VOID,        // Typecheck-created: the "type" of statements and valueless blocks.
+    TY_CONSTVAL,    // Compile-time constant value argument (`fn f<const N: i64>`).
 };
 
 enum ArrayKind {
@@ -304,6 +305,11 @@ struct TypeIndex : TypeDetail {
     bool upto = false;
 };
 
+struct TypeConstVal : TypeDetail {
+    Node *val = nullptr;         // Evaluated literal (IntLit, BoolLit, StrLit).
+    TypeExpr *valtype = nullptr; // Declared const parameter type (optional until bound).
+};
+
 struct TypeExpr {
     TypeKind kind;
     Line line;
@@ -335,6 +341,7 @@ struct TypeExpr {
         TypeArray *arr;              //   TY_ARRAY
         TypeRef *ref;                //   TY_REF
         TypeVariant *var;            //   TY_VARIANT
+        TypeConstVal *cval;          //   TY_CONSTVAL
     };                               // (TY_BOOL uses none.)
 
     TypeExpr(TypeKind _kind, Line _line) : kind(_kind), line(_line) { named = nullptr; }
@@ -390,7 +397,8 @@ inline bool IsPrimTypeToken(TType t) { return t >= T_TBOOL && t <= T_TF64; }
 struct GenericParam {
     string_view name;
     Line line;
-    TypeExpr *bound = nullptr;  // Optional ": fn(...)" style documentation bound.
+    TypeExpr *bound = nullptr;  // Optional ": fn(...)" bound, or type of `const N: T` param.
+    bool isconst = false;       // `const N: T` compile-time value parameter.
 };
 
 struct Param {
@@ -887,6 +895,7 @@ enum NodeKind : uint8_t {
     NK_ConstIf,
     NK_ConstQuery,
     NK_ConstAssert,
+    NK_StrInterp,
     NK_Return,
     NK_Break,
     NK_Continue,
@@ -1035,6 +1044,27 @@ NODE(StrLit)
         : Node(l, NKind), val(std::move(_val)), multiline(_multiline) {}
 NODE_END
 
+inline bool ConstValEq(const TypeExpr *a, const TypeExpr *b) {
+    if (!a || !b || a->kind != TY_CONSTVAL || b->kind != TY_CONSTVAL) return false;
+    auto na = a->cval ? a->cval->val : nullptr;
+    auto nb = b->cval ? b->cval->val : nullptr;
+    if (na == nb) return true;
+    if (!na || !nb) return false;
+    if (auto ia = Is<IntLit>(na)) {
+        auto ib = Is<IntLit>(nb);
+        return ib && ia->val == ib->val && ia->uns == ib->uns;
+    }
+    if (auto ba = Is<BoolLit>(na)) {
+        auto bb = Is<BoolLit>(nb);
+        return bb && ba->val == bb->val;
+    }
+    if (auto sa = Is<StrLit>(na)) {
+        auto sb = Is<StrLit>(nb);
+        return sb && sa->val == sb->val;
+    }
+    return false;
+}
+
 NODE(Ident)
     string_view expansionerror;
     BCE_MARK
@@ -1053,6 +1083,8 @@ NODE(Ident)
     // In a node the checker made: the variable it names, whatever a lookup
     // of the name would find (a local of the same name declared since).
     VarDef *bound = nullptr;
+    // Resolved compile-time constant (`TARGET_*`, `BUILD_DEBUG`, or `const` generic param).
+    Node *constresolved = nullptr;
     Ident(Line l, string_view _name, string_view _ns = {}) : Node(l, NKind), name(_name), ns(_ns) {}
 NODE_END
 
@@ -1247,7 +1279,12 @@ NODE(Call)
         args[i] = n;
     }
     void SetArgNodes(const vector<Node *> &an) {
-        for (size_t i = 0; i < an.size(); i++) SetArgNode(i, an[i]);
+        if (Is<Dot>(callee)) {
+            if (!an.empty()) static_cast<Dot *>(callee)->obj = an[0];
+            args.assign(an.size() > 1 ? an.begin() + 1 : an.end(), an.end());
+        } else {
+            args = an;
+        }
     }
     // Whether args[i] is one of those defaults.
     bool IsDefaultArg(size_t i) const {
@@ -1317,6 +1354,7 @@ NODE(Block)
     vector<Node *> stmts;
     Node *tail = nullptr;
     bool expansionboundary = false;
+    bool must_diverge = false;
     // Where the parser lost a statement to an error it reported (-1 for
     // none): the statements before it are what the block had up to the
     // error, those from it on what parsed after. The checker checks the
@@ -1344,14 +1382,26 @@ NODE(IfExpr)
         : Node(l, NKind), cond(_cond), thenb(_thenb), elseb(_elseb) {}
 NODE_END
 
-NODE(TryExpr)                   // `e?` (dflt == null) or `e ?? dflt`
+enum TryKind {
+    TRY_PROP,      // e?
+    TRY_COALESCE,  // e ?? dflt
+    TRY_MAP,       // e ? X (variant / expr / exit code / exit(y) / abort(msg))
+    TRY_BLOCK,     // e ? { err => expr }
+    TRY_RETURN,    // e ? return [vals...]
+    TRY_BREAK,     // e ? break
+    TRY_CONTINUE,  // e ? continue
+};
+
+NODE(TryExpr)                   // `e?`, `e ?? dflt`, `e ? X`, `e ? { e => ... }`, `e ? return/break/continue`
     BCE_WALK
     Node *expr;
     Node *dflt = nullptr;
+    TryKind kind = TRY_PROP;
+    bool mapped_newline = false; // Operand after `?` started on a new line (missing `;` hint).
     string_view ns;             // Namespace at parse site (for default<T> / ensures).
     Block *lowered = nullptr;   // Filled by typecheck: Block implementing the try/coalesce.
-    TryExpr(Line l, Node *_expr, Node *_dflt = nullptr)
-        : Node(l, NKind), expr(_expr), dflt(_dflt) {}
+    TryExpr(Line l, Node *_expr, Node *_dflt = nullptr, TryKind _kind = TRY_PROP)
+        : Node(l, NKind), expr(_expr), dflt(_dflt), kind(_kind) {}
 NODE_END
 
 NODE(StructUpdate)              // `T { f: v, ..base }`
@@ -1498,21 +1548,37 @@ NODE(ConstFor)
     ConstFor(Line l) : Node(l, NKind) {}
 NODE_END
 
-// A compile-time query, valid in the condition of a `const if` or a
-// `const assert` only (const_for.md §11.3): `has_default<A>` of a fields<T>
-// accessor binding, `same<T1, T2>` of two types, or `holds_linear<T>` of one.
-enum QueryKind { Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_LINEAR };
+// A compile-time query (`const if`, `const assert`, and value queries like `sizeof<T>`).
+enum QueryKind {
+    Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_LINEAR,
+    Q_HAS_NOTE, Q_NOTE_ARG,
+    Q_SIZEOF, Q_ALIGNOF, Q_OFFSETOF,
+    Q_IS_INT, Q_IS_SIGNED, Q_IS_FLOAT, Q_IS_BOOL, Q_IS_STRUCT, Q_IS_ENUM, Q_IS_SLICE, Q_IS_ARRAY
+};
 
 NODE(ConstQuery)
     QueryKind query;
-    string_view name;               // has_default: the accessor binding, as written.
-    vector<TypeExpr *> types;       // same: the two types. holds_linear: the one.
+    string_view name;               // has_default / has_note / note_arg / offsetof: accessor or field name.
+    string arg;                     // has_note / note_arg: note name literal.
+    vector<TypeExpr *> types;       // Type operands.
     // Filled by cloning under an expansion, as a Dot's accessor is: the
     // field the binding stands for, in its owning struct or variant type.
     TypeExpr *owner = nullptr;
     string_view field;
+    // Resolved literal when used as a value expression (`sizeof<T>`, `note_arg<...>`, etc.).
+    Node *resolved = nullptr;
     ConstQuery(Line l, QueryKind _query, string_view _name)
         : Node(l, NKind), query(_query), name(_name) {}
+NODE_END
+
+NODE(StrInterp)                 // `"text ${expr} text"`: lazy interpolation value
+    BCE_WALK
+    vector<string> segs;        // segs.size() == holes.size() + 1
+    vector<Node *> holes;
+    string_view ns;
+    Node *lowered = nullptr;    // Filled by typecheck: str(...) or __GsStrInterpN { ... } or Block.
+    StrInterp(Line l, vector<string> _segs, vector<Node *> _holes, string_view _ns)
+        : Node(l, NKind), segs(std::move(_segs)), holes(std::move(_holes)), ns(_ns) {}
 NODE_END
 
 // One branch of a `const if`: its condition, null for the final else, and
@@ -1751,6 +1817,7 @@ struct SFunction {
     // takes the frame by reference and the resume value, and whose body
     // this function's is.
     bool iscoro = false;
+    bool is_top = false;            // Synthesized `__top()` from root-file top-level statements.
     TypeExpr *yieldtype = nullptr;
     TypeExpr *resumetype = nullptr;
     SStruct *frame = nullptr;
@@ -1796,6 +1863,7 @@ struct SFunction {
     // against (TypeCheck::ResolveCall).
     bool brokensig = false;
     vector<FnSpec *> specs;     // Specializations (typecheck), owned by Ast.
+    vector<ConstAssert *> const_requires; // Signature-level `const requires cond, "msg"`.
 
     // Checked once per distinct argument types (§7.7): a function with type
     // parameters or an untyped parameter.
@@ -1825,6 +1893,7 @@ struct SStruct {
     CoroInst *stateof = nullptr;
     vector<GenericParam> generics;
     vector<Field> fields;
+    vector<ConstAssert *> const_requires; // Signature-level `const requires cond, "msg"`.
     vector<StructInst *> insts;  // Instantiations (typecheck), owned by Ast.
     // The declaration lost a field to a parse error (Parser::ParseMembers):
     // its fields are those parsed before the error, and a name it lacks is
@@ -2913,17 +2982,26 @@ struct Ast {
         // `#run f(args)` as a value rather than `#insert #run`: the hook gives back the value's
         // bytes, and `type` is the type it had, as the program that made it spells it.
         bool value = false;
+        bool auto_pure = false; // Automatic `const X = pure_fn(...)` baking (silently falls back if impure/unbakeable).
         string type;
         vector<pair<string, string>> files;   // `#import_file`s above it: (name, path as written).
         vector<string> dirs;                  // `#import_dir`s above it: directory paths as written.
     };
+    struct BatchBakeItem {
+        ComptimeRequest rq;
+        string bytes;
+        bool ok = false;
+    };
     // `name` is how the text's file is called in diagnostics; the hook may change it.
     function<string(ComptimeRequest &, string &name)> comptime;
+    // Batched single-JIT execution for multiple `#run` value directives in one file.
+    function<void(vector<BatchBakeItem> &)> comptime_batch;
     vector<ComptimeRequest> check_requests;  // Stage 2 `#check #run` directives (run post-Purity).
     // A `#run` value's bytes, in `shaders` under "bake", a newline and its number (B_BAKED), and the
     // type of the value the program of a `#run` gave (B_CT_BAKE), which the driver reads.
     int nbakes = 0;
     TypeExpr *baketype = nullptr;
+    vector<TypeExpr *> baketypes;
     // Set for the program a `#run` runs: every loop and function entry counts ticks
     // (GS_CT_TICK); when ctsteps > 0, aborts deterministically after ctsteps ticks.
     bool cttick = false;
@@ -3145,6 +3223,19 @@ struct Ast {
 
     vector<Node *> topdecls;                        // In source/import order.
     vector<VarDecl *> globals;                      // Initialization order.
+    unordered_set<string_view> top_locals;          // Names of root-file top-level `let`/`var` locals.
+    bool has_platform = false;                      // Root file declared `#platform ...;` (defers `fn main`).
+    struct PlatformSpec {
+        string name;            // e.g. "script", "test", "build", "web"
+        string import_path;     // e.g. "platform/script"
+        string params_src;      // e.g. "script::Params { }"
+        string imports_src;     // imports visible at `#platform` (for deferred `entry`/`check`)
+        Line line;
+        bool active = false;
+    };
+    PlatformSpec platform;
+    string platform_mode;                           // "", "test", "sim" (selects entry / entry_test / entry_sim)
+    function<bool(string_view, string_view)> platform_has_hook; // (platform_name, hook_name) -> exists
 
     // embed_shader's compiled blobs, compiled once by the checker and emitted
     // by codegen: a shader file's by its path as resolved from the file
@@ -3509,6 +3600,39 @@ struct Ast {
         for (auto &[name, n] : namespaces)
             if (n.functionmap.count("main")) return true;
         return false;
+    }
+
+    // Target & host platform configuration for `TARGET_*`, `HOST_*`, `BUILD_DEBUG`, and `--target`.
+    struct TargetConfig {
+        string os =
+            #ifdef _WIN32
+                "windows"
+            #elif defined(__APPLE__)
+                "macos"
+            #else
+                "linux"
+            #endif
+            ;
+        string arch =
+            #if defined(__aarch64__) || defined(_M_ARM64)
+                "aarch64"
+            #else
+                "x86_64"
+            #endif
+            ;
+        int ptr_bits = (int)(sizeof(void *) * 8);
+        string host_os = os;
+        string host_arch = arch;
+        bool debug = false;
+    } target;
+
+    TypeExpr *NewConstValType(Node *val, TypeExpr *valtype, Line l) {
+        auto t = NewType(TY_CONSTVAL, l);
+        auto d = NewDetail<TypeConstVal>();
+        d->val = val;
+        d->valtype = valtype;
+        t->cval = d;
+        return t;
     }
 
     void Dump(string &s) const;  // In dump.h.

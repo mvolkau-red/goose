@@ -1940,37 +1940,43 @@ struct CodeGen {
         // Partition spectexts by declaring source file so editing one .goose file
         // only invalidates that file's shard. Non-spec code stays in main_shard.c.
         string main_code;
-        map<int, string> by_file;
+        vector<string> by_file(ast.sources.size() + 1);
+        vector<int> active_files;
         size_t pos = 0;
         for (auto &st : spectexts) {
             if (st.thunk_begin > pos) main_code.append(code, pos, st.thunk_begin - pos);
             int fidx = st.sp->sf->line.fileidx;
-            by_file[fidx].append(code, st.thunk_begin, st.end - st.thunk_begin);
+            size_t slot = (fidx >= 0 && (size_t)fidx < ast.sources.size()) ? (size_t)fidx : ast.sources.size();
+            if (by_file[slot].empty()) active_files.push_back((int)slot);
+            by_file[slot].append(code, st.thunk_begin, st.end - st.thunk_begin);
             pos = st.end;
         }
         if (pos < code.size()) main_code.append(code, pos, code.size() - pos);
+        sort(active_files.begin(), active_files.end());
 
+        sp.main_c.reserve(def_pdata.size() + def_data.size() + dl_tables_text.size() + main_code.size() + 256);
         Append(sp.main_c, "#define GS_MAIN_TU 1\n#include \"gs_shard_common.h\"\n",
                "\n/* ---- data defs ---- */\n#pragma pack(push, 1)\n", def_pdata,
                "#pragma pack(pop)\n", def_data,
                "\n/* ---- dynamic extern tables ---- */\n", dl_tables_text,
                "\n/* ---- runtime entry & helpers ---- */\n", main_code);
 
-        for (auto &[fidx, body] : by_file) {
+        sp.shards.reserve(active_files.size());
+        for (int slot : active_files) {
             string stem;
-            if (fidx >= 0 && fidx < (int)ast.sources.size()) {
-                auto &fn = ast.sources[fidx].first;
+            if (slot >= 0 && slot < (int)ast.sources.size()) {
+                auto &fn = ast.sources[slot].first;
                 auto sl = fn.find_last_of("/\\");
                 auto base = sl == string::npos ? fn : fn.substr(sl + 1);
                 auto dot = base.rfind('.');
                 if (dot != string::npos) base = base.substr(0, dot);
-                stem = cat("shard_", fidx, "_", base);
+                stem = cat("shard_", slot, "_", base);
             } else {
-                stem = cat("shard_", fidx);
+                stem = "shard_other";
             }
             for (auto &c : stem)
                 if (!isalnum((unsigned char)c) && c != '_') c = '_';
-            sp.shards.emplace_back(std::move(stem), std::move(body));
+            sp.shards.emplace_back(std::move(stem), std::move(by_file[slot]));
         }
         return sp;
     }
@@ -2038,6 +2044,8 @@ struct CodeGen {
             for (auto t : sp->rets) CT(t);
         }
         // Prototypes for every live specialization, then their bodies.
+        protos.reserve(livespecs.size() * 96);
+        code.reserve(livespecs.size() * 512);
         for (auto sp : livespecs) {
             auto ret = SigRet(sp), params = SigParams(sp, false);
             Append(protos, FnLink(), FnAttrs(sp), ret, " ", sinfo[sp].cname, "(", params, ");\n");

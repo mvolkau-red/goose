@@ -21,6 +21,7 @@ struct BuildOptions {
     bool fast = false;        // --fast: compile shards in-process with vendored TinyCC
     bool noshards = false;    // --no-shards: emit and compile one single C translation unit
     string exe;               // -o: the executable/library; "" puts it beside the root source
+    TargetSpec target = HostTargetSpec();
 };
 
 inline string AbsolutePath(const string &path) {
@@ -46,6 +47,14 @@ struct Builder {
     const BuildOptions &opts;
     FILE *msgs;
 
+    vector<string> CcPrefix() const {
+        if (!tc.cc_argv.empty()) return tc.cc_argv;
+        return { tc.cc };
+    }
+
+    const string &TargetOs() const { return opts.target.os; }
+    const string &TargetArch() const { return opts.target.arch; }
+
     // The compile flags of both styles: optimization, or debug information
     // and none of it, then the toolchain's own cflags. Defines go into the C
     // itself (main.cpp), never here.
@@ -54,38 +63,32 @@ struct Builder {
         if (tc.style == "msvc") {
             f = { "/nologo" };
             if (opts.debug) f.push_back("/Od"), f.push_back("/Zi");
+            else if (opts.fast) f.push_back("/Od");
             else f.push_back("/O2");
         } else if (opts.debug) {
             f = { "-O0", "-g" };
+        } else if (opts.fast) {
+            f = { "-O0" };
         } else {
             f = { "-O2" };
-            #if defined(__x86_64__) || defined(_M_X64)
+            if (TargetArch() == "x86_64" && tc.name != "zig") {
                 bool hasarch = false;
                 for (auto &c : tc.cflags)
                     if (c.rfind("-march=", 0) == 0 || c.rfind("-mcpu=", 0) == 0) hasarch = true;
                 if (!hasarch) f.push_back("-march=x86-64-v2");
-            #endif
+            }
         }
         for (auto &c : tc.cflags) f.push_back(c);
         return f;
     }
 
     // The system libraries a program links beyond the C library, in the cc
-    // style: none on Windows, where they live in the C runtime.
+    // style: decoupled from host `#ifdef _WIN32` via TargetOs().
     vector<string> SystemLibs() const {
-        #ifdef _WIN32
-            return {};
-        #else
-            if (tc.style == "msvc") return {};
-            vector<string> libs = { "-lm", "-pthread" };
-            #ifdef __linux__
-                // dlopen, for the runtime's dynamic externs: in libdl before
-                // glibc 2.34, and in libc since, where the archive left
-                // behind is empty.
-                libs.push_back("-ldl");
-            #endif
-            return libs;
-        #endif
+        if (tc.style == "msvc" || TargetOs() == "windows" || TargetOs() == "wasi") return {};
+        vector<string> libs = { "-lm", "-pthread" };
+        if (TargetOs() == "linux" && opts.target.abi != "musl") libs.push_back("-ldl");
+        return libs;
     }
 
     // Runs `argv`, `what` being what it does ("compiling the runtime"), with
@@ -134,7 +137,7 @@ struct Builder {
     bool CompileObject(const string &src, const string &obj, const string &what,
                        const string &logfile, const vector<string> &extra = {},
                        const string &depfile = "", bool use_progress = true) const {
-        vector<string> argv = { tc.cc };
+        vector<string> argv = CcPrefix();
         for (auto &f : CFlags()) argv.push_back(f);
         for (auto &f : extra) argv.push_back(f);
         if (!depfile.empty()) {
@@ -169,7 +172,7 @@ struct Builder {
     // intermediates: a package's JIT library.
     bool LinkShared(const vector<string> &objects, const vector<string> &libs, const string &out,
                     const string &builddir, const string &logfile, const string &what) const {
-        vector<string> argv = { tc.cc };
+        vector<string> argv = CcPrefix();
         if (tc.style == "msvc") {
             argv.push_back("/nologo");
             argv.push_back("/LD");
@@ -196,7 +199,7 @@ struct Builder {
     // position independent already (native.h).
     bool Link(const string &src, const vector<string> &objects, const vector<string> &rsps,
               const string &exe, const string &builddir, const string &logfile) const {
-        vector<string> argv = { tc.cc };
+        vector<string> argv = CcPrefix();
         for (auto &f : CFlags()) argv.push_back(f);
         if (tc.style == "msvc") {
             if (opts.shared) argv.push_back("/LD");
@@ -209,42 +212,36 @@ struct Builder {
             for (auto &r : rsps) argv.push_back(cat("@", r));
         } else {
             if (!tc.ldflag.empty()) argv.push_back(tc.ldflag);
-            #if !defined(_WIN32) && !defined(__APPLE__)
-                // TinyCC emits minimal unwind stubs whose FDEs can overlap
-                // across shards under GNU ld.bfd's .eh_frame_hdr builder.
-                if (opts.fast) argv.push_back("-Wl,--no-eh-frame-hdr");
-            #endif
+            if (TargetOs() == "linux" && opts.fast) argv.push_back("-Wl,--no-eh-frame-hdr");
             if (opts.shared) {
-                // Not on Windows, where clang rejects the flag for its
-                // target (the code is position independent regardless).
-                #ifndef _WIN32
-                    argv.push_back("-fPIC");
-                #endif
+                if (TargetOs() != "windows") argv.push_back("-fPIC");
                 argv.push_back("-shared");
-                #ifdef __linux__
-                    // A host linked by path must record the library's name,
-                    // not its build directory. -Xlinker keeps commas in it.
+                if (TargetOs() == "linux") {
                     argv.push_back("-Xlinker");
                     argv.push_back("-soname");
                     argv.push_back("-Xlinker");
                     argv.push_back(filesystem::path(exe).filename().string());
-                #endif
-                // ld64 otherwise takes the library's install name from -o
-                // as written, often a relative path, which a host linked
-                // against it records and dyld then reads against the
-                // current folder. @rpath lets the host say where to look.
-                #ifdef __APPLE__
+                }
+                if (TargetOs() == "macos") {
                     argv.push_back(cat("-Wl,-install_name,@rpath/", BaseName(exe)));
-                #endif
+                }
             } else {
-                #ifdef _WIN32
-                    auto r = opts.dryrun ? ProcessResult {} : RunProcess({ tc.cc, "-dumpmachine" });
-                    argv.push_back(r.output.find("msvc") != string::npos
-                                       ? "-Wl,/STACK:67108864"
-                                       : "-Wl,--stack,67108864");
-                #elif defined(__APPLE__)
+                if (TargetOs() == "windows") {
+                    if (tc.name == "zig" || opts.target.is_cross) {
+                        argv.push_back(opts.target.abi == "msvc"
+                                           ? "-Wl,/STACK:67108864"
+                                           : "-Wl,--stack,67108864");
+                    } else {
+                        auto probe = CcPrefix();
+                        probe.push_back("-dumpmachine");
+                        auto r = opts.dryrun ? ProcessResult {} : RunProcess(probe);
+                        argv.push_back(r.output.find("msvc") != string::npos
+                                           ? "-Wl,/STACK:67108864"
+                                           : "-Wl,--stack,67108864");
+                    }
+                } else if (TargetOs() == "macos") {
                     argv.push_back("-Wl,-stack_size,0x4000000");
-                #endif
+                }
             }
             if (!src.empty()) argv.push_back(src);
             if (objects.size() > 32 && !opts.dryrun) {
@@ -307,19 +304,18 @@ inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, c
     auto exe = opts.exe;
     if (exe.empty()) {
         auto stem = output.empty() ? PathStem(rootfile) : output;
+        auto tos = opts.target.os;
         if (opts.shared) {
-            #ifdef _WIN32
-                exe = cat(DirOf(rootfile), stem, ".dll");
-            #elif defined(__APPLE__)
-                exe = cat(DirOf(rootfile), "lib", stem, ".dylib");
-            #else
-                exe = cat(DirOf(rootfile), "lib", stem, ".so");
-            #endif
+            if (tos == "windows") exe = cat(DirOf(rootfile), stem, ".dll");
+            else if (tos == "macos") exe = cat(DirOf(rootfile), "lib", stem, ".dylib");
+            else exe = cat(DirOf(rootfile), "lib", stem, ".so");
         } else {
             exe = cat(DirOf(rootfile), stem);
-            #ifdef _WIN32
+            if (tos == "windows") {
                 if (exe.size() < 4 || exe.compare(exe.size() - 4, 4, ".exe") != 0) exe += ".exe";
-            #endif
+            } else if (tos == "wasi") {
+                if (exe.size() < 5 || exe.compare(exe.size() - 5, 5, ".wasm") != 0) exe += ".wasm";
+            }
         }
     }
     return exe;
@@ -343,9 +339,16 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     if (rtobj.empty()) return 1;
 
     auto objext = tc.style == "msvc" ? "obj" : "o";
-    string cfgtag = opts.fast
+    // TinyCC's TCC_OUTPUT_OBJ emits ELF objects, so use in-process libtcc object emission on
+    // native ELF (Linux) hosts; on Windows/macOS/cross targets `--fast` uses -O0 + parallel shards.
+    #if defined(__linux__)
+        bool use_tcc_obj = opts.fast && !opts.target.is_cross && opts.target.os == "linux";
+    #else
+        bool use_tcc_obj = false;
+    #endif
+    string cfgtag = use_tcc_obj
         ? cat("tcc-", opts.debug ? "debug" : "fast")
-        : cat(tc.id, "-", opts.debug ? "debug" : "release");
+        : cat(tc.id, "-", opts.debug ? "debug" : (opts.fast ? "fast" : "release"));
     auto cachebase = cat(GooseHome(), "/build/obj/", cfgtag);
     auto common_hash = Hex16(sp.common_h, cfgtag);
 
@@ -353,7 +356,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     // and never collides with a user header named common.h).
     auto common_path = cat(builddir, "/gs_shard_common.h");
     auto common_hash_path = cat(builddir, "/gs_shard_common.hash");
-    if (!opts.fast) {
+    if (!use_tcc_obj) {
         string prev;
         if (!LoadFile(common_hash_path, prev) || prev != common_hash) {
             if (!WriteFileAtomic(common_path, sp.common_h))
@@ -406,7 +409,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     if (opts.verbose)
         fprintf(msgs, "shards: %zu total, %zu cached, %zu to compile (%s)\n",
                 jobs.size(), jobs.size() - missing.size(), missing.size(),
-                opts.fast ? "libtcc" : tc.name.c_str());
+                use_tcc_obj ? "libtcc" : tc.name.c_str());
 
     // Unique per-invocation nonce so concurrent `goose build` processes never
     // clobber each other's temporary .tmp.o files under GOOSE_HOME/build/obj/.
@@ -419,11 +422,58 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
         return PathExists(dst);   // Another concurrent builder already published identical content.
     };
 
+    string fast_bundle_obj;
     if (!missing.empty()) {
         std::error_code ec;
         filesystem::create_directories(filesystem::path(cachebase), ec);
-        if (opts.fast) {
-            // In-process TinyCC object emission: ~2-5ms per shard, zero subprocess spawns.
+        if (use_tcc_obj && missing.size() > 8 && !opts.shared && !opts.dryrun) {
+            // V-compiler cold --fast steal: bundle all missing shards into ONE single
+            // libtcc compile (parses sp.common_h once instead of N times and links 1 obj).
+            ProgressStep step(cat("compiling ", missing.size(), " shards as 1 TU (libtcc)"));
+            bool has_main = false;
+            size_t total_bytes = sp.common_h.size() + 64;
+            for (auto idx : missing) {
+                if (jobs[idx].is_main) has_main = true;
+                total_bytes += jobs[idx].body.size() + 2;
+            }
+            string csrc;
+            csrc.reserve(total_bytes);
+            if (has_main) csrc += "#define GS_MAIN_TU 1\n";
+            csrc += sp.common_h;
+            csrc += "\n";
+            const string inc = "#include \"gs_shard_common.h\"\n";
+            const string maindef = "#define GS_MAIN_TU 1\n";
+            for (auto idx : missing) {
+                auto body = jobs[idx].body;
+                if (jobs[idx].is_main) {
+                    if (body.rfind(maindef, 0) == 0) body.remove_prefix(maindef.size());
+                    auto p = body.find(inc);
+                    if (p != string_view::npos) {
+                        csrc.append(body.data(), p);
+                        csrc.append(body.data() + p + inc.size(), body.size() - p - inc.size());
+                    } else {
+                        csrc.append(body.data(), body.size());
+                    }
+                } else {
+                    csrc.append(body.data(), body.size());
+                }
+                csrc += "\n";
+            }
+            filesystem::create_directories(filesystem::path(builddir), ec);
+            fast_bundle_obj = cat(builddir, "/fast_bundle.", objext);
+            auto tmp = cat(fast_bundle_obj, ".", nonce, ".tmp.", objext);
+            string err;
+            if (!CompileJitObject(csrc, tcc_libpath, tmp, opts.debug, builddir, err)) {
+                filesystem::remove(filesystem::path(tmp), ec);
+                ProgressPrint(cat("compiling fast bundle failed:\n", err));
+                return 1;
+            }
+            if (!publish_obj(tmp, fast_bundle_obj)) {
+                ProgressPrint(cat("publishing ", fast_bundle_obj, " failed"));
+                return 1;
+            }
+        } else if (use_tcc_obj) {
+            // Warm incremental --fast: compile only the <= 8 changed shards in-process via libtcc.
             ProgressStep step(cat("compiling ", missing.size(), " shards (libtcc)"));
             for (size_t m = 0; m < missing.size(); m++) {
                 auto &j = jobs[missing[m]];
@@ -497,10 +547,17 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     }
 
     vector<string> objects;
-    objects.reserve(jobs.size() + 2);
-    for (auto &j : jobs) objects.push_back(j.objpath);
+    if (!fast_bundle_obj.empty()) {
+        objects.reserve(jobs.size() - missing.size() + 3);
+        objects.push_back(fast_bundle_obj);
+        for (size_t i = 0; i < jobs.size(); i++)
+            if (hit[i]) objects.push_back(jobs[i].objpath);
+    } else {
+        objects.reserve(jobs.size() + 2);
+        for (auto &j : jobs) objects.push_back(j.objpath);
+    }
     objects.push_back(rtobj);
-    if (opts.fast && tc.style != "msvc") {
+    if (use_tcc_obj && tc.style != "msvc") {
         #ifdef _WIN32
             auto support = cat(tcc_libpath, "/lib/libtcc1.a");
             if (!PathExists(support)) support = cat(tcc_libpath, "/libtcc1.a");

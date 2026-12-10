@@ -35,6 +35,7 @@ GOOSE_IMPL bool CodeGen::TEq(TypeExpr *a, TypeExpr *b) {
                    a->ref->lenstorage == b->ref->lenstorage && a->ref->pool == b->ref->pool;
         case TY_VARIANT:
             return a->var->variant == b->var->variant && TEq(a->var->adt, b->var->adt);
+        case TY_CONSTVAL: return ConstValEq(a, b);
         default: assert(false); return false;
     }
 }
@@ -513,6 +514,20 @@ GOOSE_IMPL string CodeGen::RawMangle(TypeExpr *t) {
             }
             Append(s, "_", Mangle(r.sub));
             return s;
+        }
+        case TY_CONSTVAL: {
+            auto n = t->cval ? t->cval->val : nullptr;
+            if (auto i = Is<IntLit>(n)) {
+                if (i->uns) return cat("cu", (uint64_t)i->val);
+                return i->val < 0 ? cat("cm", -(uint64_t)i->val) : cat("c", (uint64_t)i->val);
+            }
+            if (auto b = Is<BoolLit>(n)) return b->val ? "ct" : "cf";
+            if (auto s = Is<StrLit>(n)) {
+                uint64_t h = 14695981039346656037ULL;
+                for (auto ch : s->val) h = (h ^ (uint8_t)ch) * 1099511628211ULL;
+                return cat("cs", h);
+            }
+            return "c0";
         }
         default: assert(false); return "void";
     }

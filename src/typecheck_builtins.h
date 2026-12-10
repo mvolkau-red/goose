@@ -47,15 +47,39 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
         Error(c, cat(d.name, " takes ", (int64_t)d.minargs,
                      d.minargs == d.maxargs ? string() : cat("-", (int64_t)d.maxargs),
                      " argument(s), ", (int64_t)args.size(), " given"));
+    // Flatten direct `StrInterp` arguments (`print("x = ${x}")`) into `(seg0, hole0, ...)`
+    // so `print("a ${x}")` compiles to the exact same C as `print("a ", x)`.
+    auto flatten_interp = [&](size_t start) {
+        bool has = false;
+        for (size_t i = start; i < args.size(); i++) if (Is<StrInterp>(args[i])) { has = true; break; }
+        if (!has) return;
+        vector<Node *> flat;
+        flat.reserve(args.size() + 4);
+        for (size_t i = 0; i < start; i++) flat.push_back(args[i]);
+        for (size_t i = start; i < args.size(); i++) {
+            if (auto si = Is<StrInterp>(args[i])) {
+                for (size_t k = 0; k < si->holes.size(); k++) {
+                    if (!si->segs[k].empty()) flat.push_back(ast.New<StrLit>(si->line, si->segs[k], false));
+                    flat.push_back(si->holes[k]);
+                }
+                if (!si->segs.back().empty()) flat.push_back(ast.New<StrLit>(si->line, si->segs.back(), false));
+            } else {
+                flat.push_back(args[i]);
+            }
+        }
+        args = std::move(flat);
+    };
     // The fully custom builtins first.
     switch (d.kind) {
         case B_PRINT:
         case B_EPRINT:
+            flatten_interp(0);
             for (size_t i = 0; i < args.size(); i++) CheckPrintable(c, d.name, args, i);
             return VoidVal();
         case B_STR: {
             // str(a, b, ...): a fresh u8[>..] holding the arguments' text,
             // built at the destination like any resizable result (§7.3).
+            flatten_interp(0);
             for (size_t i = 0; i < args.size(); i++) CheckPrintable(c, d.name, args, i);
             auto t = GrowU8Array(c->line);
             c->rettypes.push_back(t);
@@ -228,6 +252,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             if (!ImageSafe(elem ? elem : t, why))
                 Error(args[0], cat("a #run's value cannot be baked: ", why));
             ast.baketype = t;
+            ast.baketypes.push_back(t);
             return VoidVal();
         }
         case B_BAKED: {
@@ -547,6 +572,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
     if (d.kind == B_FORMAT) {
         if (!IsU8(elem))
             Error(c, cat(".format appends text to u8 arrays, not ", TypeStr(rv.type)));
+        flatten_interp(1);
         for (size_t i = 1; i < args.size(); i++) CheckPrintable(c, d.name, args, i, &rv);
         return VoidVal();
     }

@@ -180,6 +180,7 @@ struct Optimizer {
                        (!a->ix || (a->ix->arr == b->ix->arr && a->ix->upto == b->ix->upto));
             case TY_FLT:  return a->fltstorage == b->fltstorage;
             case TY_BOOL: case TY_VOID: return true;
+            case TY_CONSTVAL: return ConstValEq(a, b);
             default: return false;
         }
     }
@@ -1000,8 +1001,33 @@ GOOSE_IMPL Node *ConstIf::Cp1(Inliner &) const { assert(false); return nullptr; 
 GOOSE_IMPL Node *ConstIf::Opt(Optimizer &) { assert(false); return nullptr; }
 GOOSE_IMPL Node *ConstAssert::Cp1(Inliner &) const { assert(false); return nullptr; }
 GOOSE_IMPL Node *ConstAssert::Opt(Optimizer &) { assert(false); return nullptr; }
-GOOSE_IMPL Node *ConstQuery::Cp1(Inliner &) const { assert(false); return nullptr; }
-GOOSE_IMPL Node *ConstQuery::Opt(Optimizer &) { assert(false); return nullptr; }
+GOOSE_IMPL Node *ConstQuery::Cp1(Inliner &inl) const {
+    if (resolved) return inl.Cp(resolved);
+    assert(false);
+    return nullptr;
+}
+GOOSE_IMPL Node *ConstQuery::Opt(Optimizer &o) {
+    if (resolved) {
+        resolved = o.Opt(resolved);
+        return resolved;
+    }
+    assert(false);
+    return nullptr;
+}
+GOOSE_IMPL Node *StrInterp::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
+    vector<Node *> ch;
+    ch.reserve(holes.size());
+    for (auto h : holes) ch.push_back(inl.Cp(h));
+    return inl.ast.New<StrInterp>(line, segs, std::move(ch), ns);
+}
+GOOSE_IMPL Node *StrInterp::Opt(Optimizer &o) {
+    if (lowered) {
+        lowered = o.Opt(lowered);
+        return lowered;
+    }
+    return this;
+}
 GOOSE_IMPL Node *BoolLit::Cp1(Inliner &inl) const { return inl.ast.New<BoolLit>(line, val); }
 GOOSE_IMPL Node *StrLit::Cp1(Inliner &inl) const {
     return inl.ast.New<StrLit>(line, val, multiline);
@@ -1026,6 +1052,7 @@ GOOSE_IMPL Node *Yield::Cp1(Inliner &inl) const {
 }
 
 GOOSE_IMPL Node *Ident::Cp1(Inliner &inl) const {
+    if (constresolved) return inl.Cp(constresolved);
     if (vdef) {
         // A parameter bound to a constant argument substitutes right here.
         auto it = inl.subst.find(vdef);
@@ -1152,7 +1179,8 @@ GOOSE_IMPL Node *IfExpr::Cp1(Inliner &inl) const {
 
 GOOSE_IMPL Node *TryExpr::Cp1(Inliner &inl) const {
     if (lowered) return inl.CpBlock(lowered);
-    auto c = inl.ast.New<TryExpr>(line, inl.Cp(expr), dflt ? inl.Cp(dflt) : nullptr);
+    auto c = inl.ast.New<TryExpr>(line, inl.Cp(expr), dflt ? inl.Cp(dflt) : nullptr, kind);
+    c->mapped_newline = mapped_newline;
     c->ns = ns;
     return c;
 }
@@ -1297,6 +1325,10 @@ GOOSE_IMPL Node *Defer::Opt(Optimizer &o) {
 GOOSE_IMPL Node *FnDecl::Opt(Optimizer &) { return this; }   // Inert statement.
 
 GOOSE_IMPL Node *Ident::Opt(Optimizer &o) {
+    if (constresolved) {
+        constresolved = o.Opt(constresolved);
+        return constresolved;
+    }
     if (vdef) {
         auto it = o.consts.find(vdef);
         if (it != o.consts.end()) {

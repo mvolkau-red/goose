@@ -642,6 +642,14 @@ struct Lexer {
                         p += 3;
                         LexRawString();
                         Set(T_TAGSTR);
+                    } else if (p[0] == '"') {
+                        stag = attr;
+                        p++;
+                        sval.clear();
+                        smultiline = false;
+                        while (*p != '"') sval += (char)LexEscapedChar('"');
+                        p++;
+                        Set(T_TAGSTR);
                     }
                     return;
                 }

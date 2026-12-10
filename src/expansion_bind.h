@@ -84,6 +84,7 @@ struct ExpansionBinder {
         fndepth++;
         for (auto &p : sf->params) { Type(p.type); Walk(p.defaultval); }
         for (auto t : sf->rets) Type(t);
+        for (auto cr : sf->const_requires) Walk(cr);
         Walk(sf->body);
         fndepth--;
     }
@@ -115,11 +116,12 @@ struct ExpansionBinder {
             return;
         }
         if (auto q = Is<ConstQuery>(n)) {
-            // has_default<A> names an accessor binding; any other name stays
-            // unbound, which the check diagnoses.
-            if (q->query == Q_HAS_DEFAULT) {
-                auto b = Find(q->name);
-                if (b.accessor) n->expansionbinding = b.id;
+            if (q->query == Q_HAS_DEFAULT || q->query == Q_HAS_NOTE ||
+                q->query == Q_NOTE_ARG || q->query == Q_OFFSETOF) {
+                if (!q->name.empty()) {
+                    auto b = Find(q->name);
+                    if (b.accessor) n->expansionbinding = b.id;
+                }
             }
             for (auto t : q->types) Type(t);
             return;

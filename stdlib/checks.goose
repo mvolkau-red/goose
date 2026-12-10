@@ -260,3 +260,20 @@ fn domain_mutant(fn_name: const u8[:], mutant_id: const u8[:], guard_expr: const
     }
     ct_register_mutant(fn_name, mutant_id, guard_expr, mutant_stmt);
 }
+
+// 10. Stage 1 `decl_layouts()` check: verifies a struct's exact packed byte size and alignment.
+fn assert_layout(struct_name: const u8[:], max_size: i64, want_align: i64 = 0) {
+    let pool = decl_pool();
+    for l in decl_layouts() {
+        if decl_str(pool, l.owner) == struct_name {
+            if l.size > max_size {
+                check_error("<checks>", 1, str("struct `", struct_name, "` size ", l.size, " exceeds limit ", max_size));
+            }
+            if want_align > 0 && l.align != want_align {
+                check_error("<checks>", 1, str("struct `", struct_name, "` align ", l.align, " != ", want_align));
+            }
+            return;
+        }
+    }
+    check_error("<checks>", 1, str("struct `", struct_name, "` not found in decl_layouts()"));
+}

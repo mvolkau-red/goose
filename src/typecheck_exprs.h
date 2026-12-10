@@ -879,9 +879,9 @@ GOOSE_IMPL Val TypeCheck::CheckValueAt(Node *&n, TypeExpr *expected, Dest d, boo
 }
 
 // An operand of an operator: always the pointee.
-GOOSE_IMPL Val TypeCheck::Operand(Node *n) {
+GOOSE_IMPL Val TypeCheck::Operand(Node *n, TypeExpr *expected) {
     DestScope ds(*this, Dest {});
-    auto v = DecayRef(CheckV(n, nullptr));
+    auto v = DecayRef(CheckV(n, expected));
     // An operator reads a linear value, which borrows it.
     if (v.type && v.type->lq) v.type = ast.BorrowedOf(v.type);
     n->exprtype = v.type;
@@ -2574,7 +2574,7 @@ GOOSE_IMPL void TypeCheck::SignatureNames(const vector<Param> &params,
 GOOSE_IMPL void TypeCheck::TypeParamSizes(TypeExpr *t, const vector<GenericParam> &generics) {
     SizeNames(t, [&](Ident *id, const char *what) {
         for (auto &g : generics)
-            if (g.name == id->name)
+            if (!g.isconst && g.name == id->name)
                 Error(id, cat(what, " ", id->name, " names a type parameter, not a constant"));
     });
 }
@@ -2594,6 +2594,13 @@ GOOSE_IMPL int64_t TypeCheck::FillCount(Node *n) {
 // the name is an error (ConstName).
 GOOSE_IMPL bool TypeCheck::ConstIntValue(Node *n, Val &v, bool &literal,
                                      set<VarDecl *> &visiting, ConstUse *use) {
+    if (auto q = Is<ConstQuery>(n)) {
+        if (q->query == Q_SIZEOF || q->query == Q_ALIGNOF || q->query == Q_OFFSETOF) {
+            auto r = EvalConstQueryNode(q);
+            return ConstIntValue(r, v, literal, visiting, use);
+        }
+        return false;
+    }
     if (auto i = Is<IntLit>(n)) {
         v.type = i->fixedtype ? i->fixedtype : ast.inttypes[i->uns ? IS_U64 : IS_I64];
         v.ck = CK_INT;
@@ -2603,8 +2610,18 @@ GOOSE_IMPL bool TypeCheck::ConstIntValue(Node *n, Val &v, bool &literal,
         return true;
     }
     if (auto id = Is<Ident>(n)) {
+        if (auto cp = LookupConstParam(id->name, n->line)) {
+            if (auto il = Is<IntLit>(cp)) return ConstIntValue(il, v, literal, visiting, use);
+            return false;
+        }
         auto g = ast.LookupGlobal(id->name, id->ns);
-        if (!g || g->isvar || g->inits.size() != 1) return false;
+        if (!g) {
+            if (auto tc = LookupTargetConst(id->name, n->line)) {
+                if (auto il = Is<IntLit>(tc)) return ConstIntValue(il, v, literal, visiting, use);
+            }
+            return false;
+        }
+        if (g->isvar || g->inits.size() != 1) return false;
         if (!visiting.insert(g).second)
             Error(n, cat("cycle in constant initializer: ", id->name));
         if (use) {

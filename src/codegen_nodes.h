@@ -17,9 +17,30 @@ GOOSE_IMPL void ConstIf::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpand
 GOOSE_IMPL string ConstAssert::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
 GOOSE_IMPL void ConstAssert::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const assert"); }
 GOOSE_IMPL void ConstAssert::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
-GOOSE_IMPL string ConstQuery::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
-GOOSE_IMPL void ConstQuery::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if query"); }
-GOOSE_IMPL void ConstQuery::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
+GOOSE_IMPL string ConstQuery::CgX(CodeGen &cg) {
+    if (resolved) return resolved->CgX(cg);
+    cg.Fail(line, "internal: unexpanded const if query");
+}
+GOOSE_IMPL void ConstQuery::CgAny(CodeGen &cg, const Dst &d) {
+    if (resolved) { resolved->CgAny(cg, d); return; }
+    cg.Fail(line, "internal: unexpanded const if query");
+}
+GOOSE_IMPL void ConstQuery::CgStmt(CodeGen &cg) {
+    if (resolved) { resolved->CgStmt(cg); return; }
+    cg.Fail(line, "internal: unexpanded const if query");
+}
+GOOSE_IMPL string StrInterp::CgX(CodeGen &cg) {
+    if (lowered) return lowered->CgX(cg);
+    cg.Fail(line, "internal: unlowered string interpolation");
+}
+GOOSE_IMPL void StrInterp::CgAny(CodeGen &cg, const Dst &d) {
+    if (lowered) { lowered->CgAny(cg, d); return; }
+    cg.Fail(line, "internal: unlowered string interpolation");
+}
+GOOSE_IMPL void StrInterp::CgStmt(CodeGen &cg) {
+    if (lowered) { lowered->CgStmt(cg); return; }
+    cg.Fail(line, "internal: unlowered string interpolation");
+}
 
 // ---- CgX ------------------------------------------------------------------
 
@@ -64,6 +85,7 @@ GOOSE_IMPL string StrLit::CgX(CodeGen &cg) {
 }
 
 GOOSE_IMPL string Ident::CgX(CodeGen &cg) {
+    if (constresolved) return constresolved->CgX(cg);
     assert(vdef);   // Named-function values never reach runtime.
     auto x = cg.LoadLoc(cg.VarLoc(vdef), exprtype, line);
     // A struct moved out of its variable leaves the linear values there empty
@@ -1153,7 +1175,10 @@ GOOSE_IMPL void FltLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); 
 GOOSE_IMPL void BoolLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
 GOOSE_IMPL void StrLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
 GOOSE_IMPL void NullLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-GOOSE_IMPL void Ident::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void Ident::CgAny(CodeGen &cg, const Dst &d) {
+    if (constresolved) { constresolved->CgAny(cg, d); return; }
+    cg.LeafAny(this, d);
+}
 GOOSE_IMPL void ArrayLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
 GOOSE_IMPL void StructLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
 GOOSE_IMPL void Unary::CgAny(CodeGen &cg, const Dst &d) {

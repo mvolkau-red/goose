@@ -1032,6 +1032,8 @@ struct TypeCheck {
             case TY_GENERIC:
                 if (a->named->opaque || b->named->opaque) return a->named == b->named;
                 return a->named->name == b->named->name;
+            case TY_CONSTVAL:
+                return ConstValEq(a, b);
             default: assert(false); return false;
         }
     }
@@ -1139,11 +1141,29 @@ struct TypeCheck {
             }
             case TY_ARRAY: {
                 auto sub = Subst(t->arr->sub);
-                if (sub == t->arr->sub) return t;
+                bool has_bindings = false;
+                if (t->arr->sizeexpr && !Is<IntLit>(t->arr->sizeexpr)) {
+                    if (extrabindings && !extrabindings->empty()) has_bindings = true;
+                    if (!has_bindings && !bindonly) {
+                        for (auto it = frames.rbegin(); it != frames.rend() && !has_bindings; ++it) {
+                            if (it->spec && !it->spec->bindings.empty()) { has_bindings = true; break; }
+                        }
+                    }
+                }
+                if (sub == t->arr->sub && !has_bindings) return t;
                 auto n = ast.NewType(TY_ARRAY, t->line);
                 n->arr = ast.NewDetail<TypeArray>();
                 *n->arr = *t->arr;
                 n->arr->sub = sub;
+                if (has_bindings) {
+                    n->arr->size = -1;
+                    int64_t cv = 0;
+                    if (ConstInt(n->arr->sizeexpr, cv)) {
+                        if (cv < 0) Error(n->arr->sizeexpr, "array size cannot be negative");
+                        n->arr->size = cv;
+                        n->arr->sizeexpr = ast.New<IntLit>(t->line, cv);
+                    }
+                }
                 return n;
             }
             case TY_SLICE: {
@@ -1238,6 +1258,11 @@ struct TypeCheck {
     const vector<GenericParam> *ownexclude = nullptr;
 
     TypeExpr *LookupBindingOuter(string_view name);
+    Node *LookupTargetConst(string_view name, Line l);
+    Node *LookupConstParam(string_view name, Line l);
+    TypeExpr *EvalConstArg(TypeExpr *arg, TypeExpr *expected_ty, Line l);
+    Node *EvalConstQueryNode(ConstQuery *q);
+    void CheckConstRequires(const vector<ConstAssert *> &reqs);
     void BindGenerics(vector<GenericParam> &generics, vector<TypeExpr *> &args, string_view what,
                       string_view name, Line l, vector<pair<string_view, TypeExpr *>> &out);
 
@@ -2184,7 +2209,7 @@ struct TypeCheck {
     }
 
     Val CheckValueAt(Node *&n, TypeExpr *expected, Dest d, bool callsite = false);
-    Val Operand(Node *n);
+    Val Operand(Node *n, TypeExpr *expected = nullptr);
 
     string fitfail;  // A specific reason from the last failing FitsAt, if any.
 

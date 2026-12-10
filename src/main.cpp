@@ -1,6 +1,7 @@
 // Goose compiler — driver. Includes establish the project-wide header order.
 
 #include "tu_common.h"
+#include "type_queries.h"
 #include "purity.h"
 #include "propgen.h"
 #include "codegen.h"
@@ -184,7 +185,8 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     // package the first time a module in it is reached.
     auto rootdir = DirOf(rootpath);
     ast.packages.push_back(Package { PathStem(rootpath), rootdir, false });
-    LoadSidecar(ast.packages[0], true);
+    LoadSidecar(ast.packages[0], true, ast.target.os);
+
     auto stdlibpkg = [&](const string &dir) {
         for (size_t i = 0; i < ast.packages.size(); i++)
             if (ast.packages[i].stdlib && ast.packages[i].root == dir) return (int)i;
@@ -192,6 +194,69 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         return (int)ast.packages.size() - 1;
     };
     map<string, DeclaredPackage> declared;
+    // Probe `#platform` hook existence via Lexer (ignoring comments/strings/nested blocks)
+    // in `<rootdir>/platform/<name>.goose`, a declared package `<name>`, or `<stdlibdir>/platform/<name>.goose`.
+    map<string, set<string>> platform_hooks_cache;
+    struct ClearPlatformProbe {
+        Ast &a;
+        ~ClearPlatformProbe() { a.platform_has_hook = nullptr; }
+    } clear_platform_probe { ast };
+    ast.platform_has_hook = [&](string_view pname, string_view hook) -> bool {
+        string key(pname);
+        auto it = platform_hooks_cache.find(key);
+        if (it == platform_hooks_cache.end()) {
+            string body;
+            auto load_if = [&](const string &cand) -> bool {
+                if (!available(cand)) return false;
+                if (auto text = sources ? sources(cand) : nullptr) body = *text;
+                else LoadSource(cand, body);
+                return !body.empty();
+            };
+            if (!load_if(cat(rootdir, "platform/", pname, ".goose"))) {
+                bool found = false;
+                if (auto dit = declared.find(key); dit != declared.end())
+                    found = load_if(cat(ast.packages[dit->second.pkg].root, pname, ".goose"));
+                if (!found) {
+                    for (auto &dir : stdlibdirs)
+                        if (load_if(cat(dir, "platform/", pname, ".goose"))) break;
+                }
+            }
+            set<string> hooks;
+            if (!body.empty()) {
+                try {
+                    Lexer lx(key, body.c_str(), 0, body.c_str() + body.size());
+                    int depth = 0;
+                    while (lx.tok != T_EOF) {
+                        if (lx.tok == T_LCURLY) { depth++; lx.Next(); continue; }
+                        if (lx.tok == T_RCURLY) { if (depth > 0) depth--; lx.Next(); continue; }
+                        if (depth == 0 && lx.tok == T_FN) {
+                            lx.Next();
+                            if (lx.tok == T_IDENT) {
+                                string first_id(lx.attr);
+                                lx.Next();
+                                if (lx.tok == T_COLONCOLON) {
+                                    lx.Next();
+                                    if (lx.tok == T_IDENT && first_id == pname) {
+                                        string hname(lx.attr);
+                                        lx.Next();
+                                        if (lx.tok == T_LPAREN) hooks.insert(std::move(hname));
+                                    }
+                                } else if (lx.tok == T_LPAREN) {
+                                    hooks.insert(std::move(first_id));
+                                }
+                            }
+                            continue;
+                        }
+                        lx.Next();
+                    }
+                } catch (...) {}
+                it = platform_hooks_cache.emplace(key, std::move(hooks)).first;
+                return it->second.count(string(hook)) != 0;
+            }
+            return false;
+        }
+        return it->second.count(string(hook)) != 0;
+    };
     // A package is its directory: every .goose file under its root is its
     // own, and its native part is built in a directory named by that root.
     // Two packages cannot share one; the program can share its root with one.
@@ -241,7 +306,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         auto &p = ast.packages.back();
         if (!src.ispath) p.cachekey = GitCacheKey(src);
         if (builtin && root == builtindir) p.builtin = BuiltinIndex(builtin);
-        LoadSidecar(p, false);
+        LoadSidecar(p, false, ast.target.os);
         declared.emplace(be.package, DeclaredPackage { src, (int)ast.packages.size() - 1, 0 });
         return (int)ast.packages.size() - 1;
     };
@@ -254,38 +319,8 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     // The packages whose declaration, or blessed load, failed: what imports
     // them again was reported at that import.
     set<string> failedpkgs;
-    while (!queue.empty()) {
-        auto [path, pkg] = queue.back();
-        queue.pop_back();
-        auto contents = make_unique<string>();
-        if (auto text = sources ? sources(path) : nullptr) {
-            *contents = *text;
-            StripBom(*contents);
-        } else if (!LoadSource(path, *contents)) {
-            auto it = importedat.find(path);
-            if (it == importedat.end()) throw CompileError { cat("cannot open file: ", path) };
-            ast.Report(ImportDiagnostic(it->second.first, it->second.second,
-                                        cat("cannot open file: ", path)));
-            continue;
-        }
-        auto fileidx = (int)ast.sources.size();
-        ast.sources.emplace_back(path, std::move(contents));
-        ast.filepkg.push_back(pkg);
-        fileof[path] = fileidx;
-        importsof.emplace_back();
-        auto &[filename, source] = ast.sources.back();
-        // The text a `#insert #run` makes is a file of this package, which
-        // nothing imports and which imports nothing of its own.
-        auto imports = ParseFileTop(ast, filename, *source, fileidx,
-            [&, pkg](const string &name, string text, Line site) {
-                auto idx = (int)ast.sources.size();
-                ast.sources.emplace_back(name, make_unique<string>(std::move(text)));
-                ast.filepkg.push_back(pkg);
-                importsof.emplace_back();
-                ast.runsites[idx] = site;
-                ast.ReadLineMap(idx);
-                return idx;
-            });
+    auto enqueue_imports = [&](const string &filename, const string &path, int fileidx, int pkg,
+                               const vector<Import> &imports) {
         for (auto &imp : imports) {
             // `#import`: the module belongs to the #run programs' side (Parser::ParseImport).
             if (imp.comptimeonly) continue;
@@ -318,7 +353,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                         }
                         ast.packages.push_back(Package { imp.path, root, false });
                         if (!src.ispath) ast.packages.back().cachekey = GitCacheKey(src);
-                        LoadSidecar(ast.packages.back(), false);
+                        LoadSidecar(ast.packages.back(), false, ast.target.os);
                         auto dp = DeclaredPackage { src, (int)ast.packages.size() - 1,
                                                     imp.line.line };
                         it = declared.emplace(imp.path, dp).first;
@@ -366,11 +401,14 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                     // root declared (`import pkg;` is its entry, `import pkg.sub;`
                     // its sub.goose); a blessed name, its package loaded as if
                     // the root had declared it (§4.5); the standard library.
+                    // `#platform name;` checks `<rootdir>/platform/<name>.goose`, then a declared
+                    // package `<name>`, then `<stdlibdir>/platform/<name>.goose`.
+                    auto first = imp.is_platform ? ast.platform.name : imp.path.substr(0, imp.path.find('/'));
+                    auto rest = imp.is_platform ? ast.platform.name
+                                                : (imp.path.size() > first.size() ? imp.path.substr(first.size() + 1)
+                                                                                  : first);
                     auto local = cat(ast.packages[pkg].root, imp.path, ".goose");
-                    auto first = imp.path.substr(0, imp.path.find('/'));
-                    auto rest = imp.path.size() > first.size() ? imp.path.substr(first.size() + 1)
-                                                               : first;
-                    auto it = declared.find(first);
+                    auto it = (imp.is_platform && available(local)) ? declared.end() : declared.find(first);
                     // A package's own name, from inside it, is its own file.
                     if (it != declared.end() && it->second.pkg == pkg) it = declared.end();
                     if (it == declared.end() && failedpkgs.count(first)) continue;
@@ -392,8 +430,12 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                         }
                         imppath = cat(ast.packages[imppkg].root, rest, ".goose");
                     } else {
+                        // A root file importing a stdlib module with its own stem (e.g. `./build.goose`
+                        // with `#platform build;` emitting `import build;`) must not resolve to itself.
+                        bool self_import = ((fileidx == 0 || ast.runsites.count(fileidx)) && pkg == 0 && !imp.relative &&
+                                            ForwardSlashes(AbsolutePath(local)) == ForwardSlashes(AbsolutePath(rootpath)));
                         imppath = local;
-                        if (!available(local)) {
+                        if (self_import || !available(local)) {
                             for (auto &dir : stdlibdirs) {
                                 auto cand = cat(dir, imp.path, ".goose");
                                 if (available(cand)) {
@@ -439,6 +481,108 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 for (auto &d : e.diags) ast.Report(d);
                 if (!pkgname.empty() && !declared.count(pkgname)) failedpkgs.insert(pkgname);
             }
+        }
+    };
+    // Deferred `#platform` hooks: run `entry`/`entry_test`/`entry_sim` AFTER all imported modules
+    // have been parsed (so `comptime::decls()` / `decl_fns()` / `decl_notes()` see the whole
+    // program), and enqueue any imports emitted by `entry` back into the worklist.
+    bool ran_platform_entry = false;
+    auto drain_queue = [&]() {
+        while (!queue.empty()) {
+            auto [path, pkg] = queue.back();
+            queue.pop_back();
+            auto contents = make_unique<string>();
+            if (auto text = sources ? sources(path) : nullptr) {
+                *contents = *text;
+                StripBom(*contents);
+            } else if (!LoadSource(path, *contents)) {
+                auto it = importedat.find(path);
+                if (it == importedat.end()) throw CompileError { cat("cannot open file: ", path) };
+                ast.Report(ImportDiagnostic(it->second.first, it->second.second,
+                                            cat("cannot open file: ", path)));
+                continue;
+            }
+            auto fileidx = (int)ast.sources.size();
+            ast.sources.emplace_back(path, std::move(contents));
+            ast.filepkg.push_back(pkg);
+            fileof[path] = fileidx;
+            importsof.emplace_back();
+            auto &[filename, source] = ast.sources.back();
+            // The text a `#insert #run` makes is a file of this package, which
+            // nothing imports and which imports nothing of its own.
+            auto imports = ParseFileTop(ast, filename, *source, fileidx,
+                [&, pkg](const string &name, string text, Line site) {
+                    auto idx = (int)ast.sources.size();
+                    ast.sources.emplace_back(name, make_unique<string>(std::move(text)));
+                    ast.filepkg.push_back(pkg);
+                    importsof.emplace_back();
+                    ast.runsites[idx] = site;
+                    ast.ReadLineMap(idx);
+                    return idx;
+                });
+            enqueue_imports(filename, path, fileidx, pkg, imports);
+        }
+    };
+    drain_queue();
+    if (!ran_platform_entry && ast.platform.active && ast.errors.empty() && ast.comptime) {
+        ran_platform_entry = true;
+        const auto &pname = ast.platform.name;
+        string hook;
+        if (ast.platform_mode == "test" && ast.platform_has_hook(pname, "entry_test"))
+            hook = "entry_test";
+        else if (ast.platform_mode == "sim" && ast.platform_has_hook(pname, "entry_sim"))
+            hook = "entry_sim";
+        else if (ast.platform_has_hook(pname, "entry"))
+            hook = "entry";
+        if (!hook.empty()) {
+            Ast::ComptimeRequest rq;
+            rq.file = rootpath;
+            rq.origin = rootpath;
+            rq.line = ast.platform.line;
+            rq.imports = ast.platform.imports_src;
+            rq.call = cat(pname, "::", hook, "(", ast.platform.params_src, ")");
+            rq.nth = 9001;
+            string emname;
+            string text;
+            try {
+                text = ast.comptime(rq, emname);
+            } catch (CompileError &e) {
+                Diagnostic d;
+                d.where = LocOf(ast.platform.line);
+                d.message = e.msg;
+                d.text = e.msg;
+                ast.Report(d);
+            }
+            if (!text.empty() && ast.errors.empty()) {
+                auto idx = (int)ast.sources.size();
+                ast.sources.emplace_back(emname, make_unique<string>(std::move(text)));
+                ast.filepkg.push_back(0);
+                importsof.emplace_back();
+                ast.runsites[idx] = ast.platform.line;
+                ast.ReadLineMap(idx);
+                auto emimps = ParseFileTop(ast, ast.sources[idx].first, *ast.sources[idx].second, idx,
+                    [&](const string &name, string subtext, Line site) {
+                        auto sidx = (int)ast.sources.size();
+                        ast.sources.emplace_back(name, make_unique<string>(std::move(subtext)));
+                        ast.filepkg.push_back(0);
+                        importsof.emplace_back();
+                        ast.runsites[sidx] = site;
+                        ast.ReadLineMap(sidx);
+                        return sidx;
+                    });
+                enqueue_imports(ast.sources[idx].first, rootpath, idx, 0, emimps);
+                drain_queue();
+            }
+        }
+        if (ast.platform_has_hook(pname, "check")) {
+            Ast::ComptimeRequest crq;
+            crq.file = rootpath;
+            crq.origin = rootpath;
+            crq.line = ast.platform.line;
+            crq.imports = ast.platform.imports_src;
+            crq.call = cat(pname, "::check(", ast.platform.params_src, ")");
+            crq.nth = 9002;
+            ast.check_requests.push_back(std::move(crq));
         }
     }
     // A namespace alias's target must be a namespace some file declares,
@@ -1232,7 +1376,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #include "comptime.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "check", "dev", "sim", "fix", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "check", "test", "do", "dev", "sim", "fix", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // The edit distance between two words, for the command a mistyped one meant.
@@ -1731,7 +1875,7 @@ int Main(int argc, char **argv) {
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
     auto jsondiag = false;
-    string ccrequest;
+    string ccrequest, targettriple;
     // The inlining at its highest: what a run or build defaults to
     // (DEFAULTOPTLEVEL, optimize.h). The C compiler optimizes whatever the
     // level, unless --debug (Builder::CFlags).
@@ -1877,6 +2021,7 @@ int Main(int argc, char **argv) {
         else if (arg == "--include" && i + 1 < argc) includenames.push_back(argv[++i]);
         else if (arg == "--stdlib" && i + 1 < argc) stdlibdir = argv[++i];
         else if (arg == "--cc" && i + 1 < argc) ccrequest = argv[++i];
+        else if (arg == "--target" && i + 1 < argc) targettriple = argv[++i];
         else if (arg == "--json") json = true;
         else if (arg == "--refresh") refresh = true;
         else if (arg == "--debug" || arg == "-g" || arg == "--debug-info") {
@@ -1909,6 +2054,28 @@ int Main(int argc, char **argv) {
         else files.push_back(arg);
     }
     if (verbose || dryrun) ProgressPlain();
+    // `goose do [step] [args...]`: runs `./build.goose` (or `-f <file.goose>`) cached with step args.
+    if (verb == "do") {
+        string buildfile = "build.goose";
+        vector<string> stepargs;
+        for (size_t fi = 0; fi < files.size(); fi++) stepargs.push_back(files[fi]);
+        for (auto &a : progargs) stepargs.push_back(a);
+        if (!FileExists(buildfile)) {
+            fprintf(stderr, "error: `goose do` expects build.goose in the current directory\n");
+            return 1;
+        }
+        verb = "run";
+        scriptcache = true;
+        files = { buildfile };
+        progargs = std::move(stepargs);
+    }
+    TargetSpec targetspec;
+    try {
+        targetspec = ParseTargetSpec(targettriple);
+    } catch (CompileError &e) {
+        PrintDiagnosticText(e.msg);
+        return 1;
+    }
     if (verb == "toolchain") {
         try {
             auto tools = FindTools(ccrequest, refresh);
@@ -1931,14 +2098,16 @@ int Main(int argc, char **argv) {
     // What `goose build` builds with; its -o names the executable or shared
     // library, and the C goes to the program's build directory (build.h).
     BuildOptions buildopts;
+    buildopts.target = targetspec;
     string builddir;
-    if (verb == "run" || verb == "sim") {
+    if (verb == "run" || verb == "sim" || verb == "test") {
         if (!outname.empty()) {
             fprintf(stderr, "goose %s takes no -o: it compiles and runs the program in this "
                             "process\n", verb.c_str());
             return 1;
         }
         forcejit = true;
+        if (verb == "test") runexpects = true;
         if (verb == "sim") {
             runexpects = true;
             simseed = propopts.seed;
@@ -1965,7 +2134,7 @@ int Main(int argc, char **argv) {
         if (shared) standalone = true;
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && !bcetest && !bcelines) nobce = true;
-        buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards, outname };
+        buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards, outname, targetspec };
         outname.clear();
     }
     if (files.size() > 1 && !multitest) {
@@ -2040,8 +2209,17 @@ int Main(int argc, char **argv) {
         ctenv.steps = comptimesteps;
         ctenv.strict = comptimestrict;
         ctenv.pureonly = comptimepure;
+        ast.target.os = targetspec.os;
+        ast.target.arch = targetspec.arch;
+        ast.target.ptr_bits = targetspec.ptr_bits;
+        ast.target.debug = debug;
+        if (verb == "test") ast.platform_mode = "test";
+        else if (verb == "sim") ast.platform_mode = "sim";
         ast.comptime = [&](Ast::ComptimeRequest &rq, string &name) {
             return RunComptime(rq, name, ctenv);
+        };
+        ast.comptime_batch = [&](vector<Ast::BatchBakeItem> &items) {
+            RunComptimeBatch(items, ctenv);
         };
         SourceProvider propsrc;
         string proptext;
@@ -2269,7 +2447,12 @@ int Main(int argc, char **argv) {
             return out;
         };
         if (useshards) {
-            auto pre = AssembleShardedPreamble(cg, cdefines, buildopts.fast);
+            #if defined(__linux__)
+                bool use_tcc_obj = buildopts.fast && !buildopts.target.is_cross && buildopts.target.os == "linux";
+            #else
+                bool use_tcc_obj = false;
+            #endif
+            auto pre = AssembleShardedPreamble(cg, cdefines, use_tcc_obj);
             auto ext = RuntimeSections({ "runtime_ext.h" });
             sharded = cg.EmitSharded(filename, pre, ext, CodeGen::IncludeSection(file_includes));
         } else if (!outfile.empty() && !nocgen) {
@@ -2310,7 +2493,7 @@ int Main(int argc, char **argv) {
     string tcwhy;
     bool tclooked = false, havetc = false;
     auto findtc = [&] {
-        if (!tclooked) havetc = FindToolchain(ccrequest, tc, tcwhy);
+        if (!tclooked) havetc = FindToolchain(ccrequest, tc, tcwhy, false, &targetspec);
         tclooked = true;
         if (!havetc) fprintf(stderr, "%s\n", tcwhy.c_str());
         return havetc;
@@ -2583,7 +2766,12 @@ int Main(int argc, char **argv) {
         if (jsondiag) fputs(DiagnosticsJson(found, astp.get()).c_str(), stdout);
         return code;
     };
-    if (!multitest) return run(files[0]);
+    if (!multitest) {
+        auto rc = run(files[0]);
+        // CLI leak-on-exit: OS reclaims the arena & AST slabs instantly; skip per-node teardown.
+        (void)astp.release();
+        return rc;
+    }
     // Each file has an Ast and a compile thread of its own, which is all the
     // state a compile has. The mark goes after a line break of its own, so a
     // reader drops the one before it and gets what the file printed exactly.

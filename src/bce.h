@@ -1278,7 +1278,7 @@ struct BCE {
             return Term { true, Zero(), i->val };
         }
         if (auto id = Is<Ident>(n)) {
-            if (!IntBaseVar(id->vdef)) return {};
+            if (!id->vdef || !IntBaseVar(id->vdef)) return {};
             return Term { true, VarBase(id->vdef), 0 };
         }
         if (auto d = Is<Dot>(n); d && d->member == B_LEN) return LenTermOf(d->obj);
@@ -4633,6 +4633,10 @@ GOOSE_IMPL bool IfExpr::BceWalk(BCE &b) {
 }
 
 GOOSE_IMPL bool TryExpr::BceWalk(BCE &b) {
+    return lowered ? b.Walk(lowered) : true;
+}
+
+GOOSE_IMPL bool StrInterp::BceWalk(BCE &b) {
     return lowered ? b.Walk(lowered) : true;
 }
 
