@@ -11,6 +11,7 @@
 5. [Platforms](platforms.md): the design this plan is built around (`#platform`, top-level statements, interpolation, `sh"..."`)
 6. [Pluggable compile-time syntax (`#syntax`)](research_pluggable_syntax_hooks.md): Stage -1 `#syntax jai(braces|indent)` + `#syntax default` sections, Volar `SpanMap` LSP & `goose desugar` (deferred to post-platforms experimental track after Phases 23–24)
 7. [SoA Parser/AST, V-Style Fast-Build Steals, Direct Native Backend & 1M LOC/sec Target](research_soa_parser_direct_backend.md): Wave 1 shortcuts in Phase 22 (`--fast` skips BCE, `Lexer` fast-path, `Ast` bump arena); Wave 2 V steals in Phase 23 `build` toolchain (single-TU `TCC_OUTPUT_EXE` cold `--fast` + in-process TCC link, parallel shard C CodeGen, CLI leak-on-exit); Wave 3 full SoA frontend, packed 32-bit `TypeId`, parallel body typecheck & SoA MIR → TPDE / structured native backend deferred to the **Next Big Stage (Post-Phase-26 / Phase 27+)** while staying in C++20
+8. [Value-Semantic & Alternative Memory-Safe Languages (Hylo, Vale, Swift 6+, Mojo, FBIP, OxCaml)](research_value_semantic_languages.md): zero-compiler-cost idioms & targeted wins visible immediately in Phases 22–26 (Hylo projection-lens HOFs on maps/pools, Vale Higher RAII protocol transitions on `linear`+`sealed`, wiring Phase 22's `distinct` no-alias facts into Z3/BCE, and auditing slice-view ergonomics); type-system additions (Vale `freeze(pool)` immutable region borrowing, Swift `~Escapable` / OxCaml `local` non-escaping view structs, Hylo `set` / `yielded` subscripts, linear coroutine frames `cancel(f)`) deferred for evaluation in **Post-Phase-26 / Phase 27+**
 
 ---
 
@@ -39,6 +40,7 @@
 | 5. Platforms | — | `#platform` + `script`/`test`/`build` (Phase 23), `web` (Phase 24), `entry_sim` (Phase 26) | `#script`, `#out"..."`/`#err"..."`, `#import,file` respelling (platforms.md 9) |
 | 6. Pluggable `#syntax` | `ReadLineMap` (`//#line`), Stage 0 `#run`, `tag"""..."""` | Post-platforms experimental track (after 23–24): Stage -1 col-0 `#syntax` / `#syntax default`, `SpanMap` + LSP semantic tokens, `goose desugar`, `stdlib/syntax/` SDK + `#syntax jai(braces\|indent)` (outside core `stdlib/`) | Modifying `src/parser.h`, mid-expression syntax switching, `#syntax` in core `stdlib/`, TLA+-as-syntax, extension-mapped imports (deferred), Gherkin BDD (separate track) |
 | 7. SoA Parser, V Steals & Direct Backend | vendored `libtcc` (`--fast` 15.9 ms/shard), reachability-only specialization, `tc.ldflag` (`lld`/`mold`), 100k-LOC benchmark | **Phase 22 (in flight, ~150 LOC):** `--fast` implies `--no-bce` (-200 ms/100k LOC), `Lexer` fast-path, `Ast` bump arena. **Phase 23 (`build` toolchain, ~250 LOC — V steals):** single-TU `TCC_OUTPUT_EXE` cold `--fast` + in-process TCC link (-850 ms), parallel per-file shard C CodeGen, CLI leak-on-exit (100k LOC cold `--fast` ≤ 750 ms). **Next Big Stage (Phase 27+):** flat-token SWAR lexer, 16B SoA AST + packed 32-bit `TypeId` + pass side tables, parallel body typecheck, SoA MIR → TPDE / structured x86-64 & ARM64 backend (1M LOC/s cold debug) | Rewriting the Goose compiler out of C++20 into Zig/Rust; weakening lifetime/provenance checks to chase V's `CHECK` time; ad-hoc AST-to-bytes `v/gen/native` backend bypassing MIR |
+| 8. Value-Semantic Languages (Hylo, Vale, Swift, OxCaml, FBIP) | value semantics, second-class root-tracked borrows, destination-stack NRVO, `linear` + `sealed` (Higher RAII), `T&<u32 in pool>`, `distinct` (Phase 22) | **Immediate wins visible in Phases 22–26 (0–120 LOC):** Hylo projection-lens HOF idiom (`with_entry`/`update` on maps/pools), Vale Higher RAII protocol transitions (`Tx`, `ResponsePort`, Phase 26 0-byte witnesses), feeding Phase 22 `distinct` no-alias facts into `z3prove.h`/`bce.h`, and tracking slice-view friction during `web`/`build`/`script` dogfooding. **Evaluate in Phase 27+:** Vale immutable region borrowing (`freeze(pool)`), Swift `~Escapable` / OxCaml `local` non-escaping view structs, Hylo `set` / `yielded` subscripts, linear coroutine frames (`cancel(f)`) | Universal generational refs (fat pointers + runtime check tax); Perceus/FBIP/ARC/CoW refcounting (Goose has no heap/RC); global Rust `'a` lifetimes or mandatory global exclusivity; implicit C++/Rust `Drop` destructors |
 
 ### Profiling findings that set priorities (from Phase 21)
 
@@ -68,7 +70,7 @@ flowchart LR
     P24["Phase 24: web platform<br/>Fourneau loop as platform, routes by @note,<br/>goose dev host + hot swap, io_uring, TLS, H2"]
     P25["Phase 25: TLA+<br/>auto driver as a script program, tier 2,<br/>PlusCal, wasm"]
     P26["Phase 26: verification & tooling<br/>Spacer, SARIF, sealed witnesses,<br/>entry_sim, AVX2 gs_lut32"]
-    P27["Next Big Stage (Phase 27+):<br/>SoA parser/AST, parallel typecheck,<br/>SoA MIR + direct native backend (1M LOC/s)"]
+    P27["Next Big Stage (Phase 27+):<br/>SoA parser/AST, parallel typecheck,<br/>SoA MIR + direct native backend (1M LOC/s);<br/>evaluate Vale freeze(pool), local views, Hylo set/yielded, linear coro"]
     P0 --> P22 --> P23 --> P24
     P23 --> P25
     P24 --> P26
@@ -303,7 +305,7 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
 6. **Interpreter predicate `Init` and memory with workers**: an induction check enumerates its 1.38M initial states 13x slower interpreted than compiled, on one thread; with 8 workers memory reaches 2.0-2.6 GB against 0.5-0.6 GB on one (cause not looked into yet).
 
 ### Phase 26 — Spacer k-Induction, SARIF `--verdict` + LSP Inlays, 0-Byte `sealed` Witnesses & AVX2 `gs_lut32`
-1. **Z3 Spacer CHC / k-Induction (`src/z3prove.h`, `tools/tla/tla2goose.goose`)**: prove k-inductive loop invariants and non-1-inductive TLA+ transition invariants automatically (informed by `achavasse/goose`).
+1. **Z3 Spacer CHC / k-Induction (`src/z3prove.h`, `tools/tla/tla2goose.goose`)**: prove k-inductive loop invariants and non-1-inductive TLA+ transition invariants automatically (informed by `achavasse/goose`), and wire Phase 22's `distinct` no-alias facts into `z3prove.h`/`bce.h` so disjoint writes do not havoc unrelated invariants ([research_value_semantic_languages.md](research_value_semantic_languages.md) §3.2 I3).
 2. **Machine-Readable `--verdict --format=json|sarif` & LSP Live Verdict Hints (`src/main.cpp`, `src/lsp_features.h`)**: SARIF 2.1.0 CI output + cached Z3 contract/law inlay badges (`✓ proved`, `✓ monoid`, `⚠ kept`) in `goose lsp` (<5 ms via Z3 VC disk cache).
 3. **Zero-Byte `sealed` Proof Witnesses (`src/codegen_types.h`)**: a struct with no fields but `sealed` construction (Goose has no `empty` type to spell `sealed _p: empty`) erases to **0 bytes / 0 instructions** in emitted C.
 4. **`--contracts-prop` Counterexample Shrinking + Compiler E-Graph Pass**: delta-shrink failing property inputs in `src/propgen.h` (aligned with PR `#455` `goose test`), and wire Z3-verified `stdlib/egraph.goose` into `@optimize_egraph` pure bitvector kernels & `tla2goose` guards.
@@ -359,3 +361,11 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
    pass side tables, parallel two-phase body typechecker, and SoA MIR → TPDE / structured direct native backend
    (staying in C++20; explicitly rejecting V's weak semantic checks and ad-hoc AST-to-bytes `v/gen/native`)
    wait as the Next Big Stage after Phase 26 ([research_soa_parser_direct_backend.md](research_soa_parser_direct_backend.md)).
+8. **Value-semantic & alternative memory-safety ideas (Hylo, Vale, Swift 6+, OxCaml, FBIP) are evaluated in Phase 27+, with immediate wins kept visible during Phases 22–26**:
+   zero-compiler-cost patterns (Hylo projection-lens HOFs on maps/pools, Vale Higher RAII protocol state
+   machines on `linear`+`sealed`) and the small `distinct` → Z3/BCE no-alias hook (~60–120 LOC) can be
+   picked up opportunistically whenever they give an immediate win in Phases 22–26; larger type-system
+   additions (Vale `freeze(pool)` immutable region borrowing, Swift `~Escapable` / OxCaml `local`
+   non-escaping view structs, Hylo `set` / `yielded` subscripts, and `ownership.md` Design B linear
+   coroutine frames) wait until Post-Phase-26 evaluation guided by real dogfood counts
+   ([research_value_semantic_languages.md](research_value_semantic_languages.md)).
