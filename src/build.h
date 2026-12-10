@@ -202,6 +202,25 @@ struct Builder {
               const string &exe, const string &builddir, const string &logfile) const {
         vector<string> argv = CcPrefix();
         for (auto &f : CFlags()) argv.push_back(f);
+        auto append_objects = [&] {
+            if (objects.size() > 32 && !opts.dryrun) {
+                auto rsp = cat(builddir, "/objs.rsp");
+                string list;
+                for (auto &o : objects) {
+                    list.push_back('"');
+                    for (char ch : o) {
+                        if (tc.style != "msvc" && (ch == '\\' || ch == '"')) list.push_back('\\');
+                        list.push_back(ch);
+                    }
+                    list.append("\"\n");
+                }
+                if (!WriteFileMakingDirs(rsp, list))
+                    throw CompileError { cat("cannot write ", rsp) };
+                argv.push_back(cat("@", rsp));
+            } else {
+                for (auto &o : objects) argv.push_back(o);
+            }
+        };
         if (tc.style == "msvc") {
             if (opts.shared) argv.push_back("/LD");
             else argv.push_back("/F67108864");
@@ -209,7 +228,7 @@ struct Builder {
             argv.push_back(cat("/Fo:", builddir, "/"));
             if (opts.debug) argv.push_back(cat("/Fd:", builddir, "/", PathStem(exe), ".pdb"));
             if (!src.empty()) argv.push_back(src);
-            for (auto &o : objects) argv.push_back(o);
+            append_objects();
             for (auto &r : rsps) argv.push_back(cat("@", r));
         } else {
             if (!tc.ldflag.empty()) argv.push_back(tc.ldflag);
@@ -244,15 +263,7 @@ struct Builder {
                 }
             }
             if (!src.empty()) argv.push_back(src);
-            if (objects.size() > 32 && !opts.dryrun) {
-                auto rsp = cat(builddir, "/objs.rsp");
-                string list;
-                for (auto &o : objects) Append(list, "\"", o, "\"\n");
-                WriteFileMakingDirs(rsp, list);
-                argv.push_back(cat("@", rsp));
-            } else {
-                for (auto &o : objects) argv.push_back(o);
-            }
+            append_objects();
             argv.push_back("-o");
             argv.push_back(exe);
             for (auto &r : rsps) argv.push_back(cat("@", r));

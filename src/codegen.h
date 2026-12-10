@@ -1938,17 +1938,25 @@ struct CodeGen {
                "\n/* ---- prototypes ---- */\n", protos);
 
         // Partition spectexts by declaring source file so editing one .goose file
-        // only invalidates that file's shard. Non-spec code stays in main_shard.c.
+        // only invalidates that file's shard. Sub-split oversized single-file shards
+        // (e.g. generated TLA+ checkers) into ~128 KiB parallel action-group C shards.
+        static constexpr size_t kMaxShardBytes = 128 * 1024;
         string main_code;
-        vector<string> by_file(ast.sources.size() + 1);
+        vector<vector<string>> by_file(ast.sources.size() + 1);
         vector<int> active_files;
         size_t pos = 0;
         for (auto &st : spectexts) {
             if (st.thunk_begin > pos) main_code.append(code, pos, st.thunk_begin - pos);
             int fidx = st.sp->sf->line.fileidx;
             size_t slot = (fidx >= 0 && (size_t)fidx < ast.sources.size()) ? (size_t)fidx : ast.sources.size();
-            if (by_file[slot].empty()) active_files.push_back((int)slot);
-            by_file[slot].append(code, st.thunk_begin, st.end - st.thunk_begin);
+            auto &parts = by_file[slot];
+            if (parts.empty()) {
+                active_files.push_back((int)slot);
+                parts.emplace_back();
+            } else if (parts.back().size() >= kMaxShardBytes) {
+                parts.emplace_back();
+            }
+            parts.back().append(code, st.thunk_begin, st.end - st.thunk_begin);
             pos = st.end;
         }
         if (pos < code.size()) main_code.append(code, pos, code.size() - pos);
@@ -1976,7 +1984,13 @@ struct CodeGen {
             }
             for (auto &c : stem)
                 if (!isalnum((unsigned char)c) && c != '_') c = '_';
-            sp.shards.emplace_back(std::move(stem), std::move(by_file[slot]));
+            auto &parts = by_file[slot];
+            if (parts.size() == 1) {
+                sp.shards.emplace_back(std::move(stem), std::move(parts[0]));
+            } else {
+                for (size_t pi = 0; pi < parts.size(); pi++)
+                    sp.shards.emplace_back(cat(stem, "_", pi), std::move(parts[pi]));
+            }
         }
         return sp;
     }

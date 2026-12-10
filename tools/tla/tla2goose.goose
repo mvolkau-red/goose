@@ -135,7 +135,8 @@ recursive fn sinfo(n: i64) -> u64 {
     if k == N_NUM || k == N_CONSTV || k == N_NAT || k == N_INTSET || k == N_STRSET { m = 0; }
     else if k == N_BOUND || k == N_AT { m = if nd.b >= 63 { DYN } else { (1 as u64) << (nd.b as! u64) }; }
     else if k == N_VAR || k == N_PRIME || k == N_ENABLED || k == N_UNCHANGED || k == N_BOXACT || k == N_TEMPORAL
-        || k == N_NAME || k == N_INSTREF { m = DYN; }
+        || k == N_NAME || k == N_INSTREF
+        || (k == N_BUILTIN && (nd.a == B_PRINT || nd.a == B_PRINTT || nd.a == B_ASSERT || nd.a == B_RANDOMELEM)) { m = DYN; }
     else if k == N_SUBST { m = sinfo(nd.a) & DYN; }
     else if k == N_DEF { m = sinfo(defs[nd.a].body) & DYN; }
     else if k == N_APPLY {
@@ -162,6 +163,7 @@ recursive fn sinfo(n: i64) -> u64 {
             m |= shr(sinfo(nodes[ex].b), 1);
         }
     }
+    else if k == N_LAMBDA { m = shr(sinfo(nd.a), nd.n); }
     else {
         for i in 0..nd.n { m |= sinfo(kid(n, i)); }
         if a_ref(n) { m |= sinfo(nd.a); }
@@ -427,7 +429,7 @@ fn outline_ok(n: i64) -> bool {
     let body = if nodes[n].k == N_SUBST { nodes[n].a } else { defs[nodes[n].a].body };
     // an expression that reads nxt (primed, or with ' inside) is only kept in a property, on a complete step:
     // nxt_ver moves only at emit
-    if (primed || prime_mask(body) != 0) && (!g_in_prop || g_assigned != g_all) { return false; }
+    if (primed || vm_any(prime_mask(body))) && (!g_in_prop || !vm_eq(g_assigned, g_all)) { return false; }
     var t = body;
     loop {
         let k = nodes[t].k;
@@ -463,7 +465,7 @@ var noa: i64 = 0;
 fn apply_ok(n: i64) -> bool {
     if g_ehit >= 0 || initmode || nodes[n].n > 3 || nodes[n].n < 1 { return false; }
     let body = defs[nodes[n].a].body;
-    if (primed || prime_mask(body) != 0) && (!g_in_prop || g_assigned != g_all) { return false; }
+    if (primed || vm_any(prime_mask(body))) && (!g_in_prop || !vm_eq(g_assigned, g_all)) { return false; }
     return has_loop(body);
 }
 
@@ -484,7 +486,7 @@ recursive fn goutline_apply(n: i64, env: i64) -> i64, i64 {
         oa_key.push(key);
         oa_fn.push(f);
         oa_state.push(1);
-        let ver = if primed || prime_mask(d.body) != 0 { "nxt_ver" } else { curv() };
+        let ver = if primed || vm_any(prime_mask(d.body)) { "nxt_ver" } else { curv() };
         format(prog, "\nvar apv", f, ": i64[>..<] = [];\nvar apk", f, ": i64[>..<] = [];\nvar apr", f, ": i64[>..<] = [];\n");
         g_suspend();
         let save = cenv.len;
@@ -538,7 +540,7 @@ recursive fn goutline(n: i64) -> i64, i64 {
         nol += 1;
         ol_key.push(key);
         ol_fn.push(f);
-        let ver = if primed || prime_mask(body) != 0 { "nxt_ver" } else { curv() };
+        let ver = if primed || vm_any(prime_mask(body)) { "nxt_ver" } else { curv() };
         format(prog, "\nvar sxv", f, ": i64 = -1;\nvar sxr", f, ": i64 = 0;\n");
         g_suspend();
         format(g, "if sxv", f, " == ", ver, " { return sxr", f, "; }\n");
@@ -613,7 +615,7 @@ recursive fn gxl(n: i64, env: i64) -> i64, i64 {
             let v = nodes[n].a;
             var src: i64 = if g_cur == 3 { 3 } else { 0 };
             if initmode || primed {
-                if (g_assigned >> (v as! u64)) & 1 == 0 { wfail(n, "variable read before it is assigned"); return K_CONST, v_false; }
+                if !vm_has(g_assigned, v) { wfail(n, "variable read before it is assigned"); return K_CONST, v_false; }
                 src = 1;
             }
             return K_LOC, new_loc(v, vinfo[v].shape, 0, 0, src);
@@ -623,7 +625,7 @@ recursive fn gxl(n: i64, env: i64) -> i64, i64 {
             while nodes[t].k == N_SUBST { t = nodes[t].a; }
             if nodes[t].k == N_VAR && shapes[vinfo[nodes[t].a].shape].kind != SH_ATOM {
                 let v = nodes[t].a;
-                if (g_assigned >> (v as! u64)) & 1 == 0 { wfail(n, "primed variable read before it is assigned"); return K_CONST, v_false; }
+                if !vm_has(g_assigned, v) { wfail(n, "primed variable read before it is assigned"); return K_CONST, v_false; }
                 return K_LOC, new_loc(v, vinfo[v].shape, 0, 0, 1);
             }
         }
@@ -671,7 +673,7 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
     }
     if k == N_VAR {
         if initmode || primed {
-            if (g_assigned >> (nd.a as! u64)) & 1 == 0 { wfail(n, "variable read before it is assigned"); return K_CONST, v_false; }
+            if !vm_has(g_assigned, nd.a) { wfail(n, "variable read before it is assigned"); return K_CONST, v_false; }
             let t = begin_id();
             format(g, "nxt[", vinfo[nd.a].slot, "]");
             end_stmt();
@@ -688,7 +690,7 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         while nodes[t].k == N_SUBST { t = nodes[t].a; e2 = -1; }
         if nodes[t].k == N_VAR {
             let v = nodes[t].a;
-            if (g_assigned >> (v as! u64)) & 1 == 0 { wfail(n, "primed variable read before it is assigned"); return K_CONST, v_false; }
+            if !vm_has(g_assigned, v) { wfail(n, "primed variable read before it is assigned"); return K_CONST, v_false; }
             let r = begin_id();
             format(g, "nxt[", vinfo[v].slot, "]");
             end_stmt();
@@ -945,9 +947,24 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         g.append("}\n");
         return K_ID, t;
     }
-    if k == N_LT || k == N_GT || k == N_LE || k == N_GE || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD {
+    if k == N_LT || k == N_GT || k == N_LE || k == N_GE || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD || k == N_POW {
         let ak, ax = gint(nd.a, env, ln);
         let bk, bx = gint(nd.b, env, ln);
+        if k == N_POW {
+            let r = tmpn();
+            let e = tmpn();
+            format(g, "let n", r, ", e", e, " = rt_pow(");
+            wint(ak, ax);
+            g.append(", ");
+            wint(bk, bx);
+            g.append(");\n");
+            format(g, "if e", e, " == -1 { ");
+            wfail(n, "negative exponent in ^");
+            format(g, "} else if e", e, " == -2 { ");
+            wfail(n, "integer overflow in ^");
+            g.append("}\n");
+            return K_INT, r;
+        }
         if k == N_LT || k == N_GT || k == N_LE || k == N_GE {
             let b = begin_bool();
             wint(ak, ax);
@@ -1024,14 +1041,71 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         let ak, ax = gx(nd.a, env);
         let bk, bx = gx(nd.b, env);
         let t = begin_id();
-        g.append("rt_cat(");
+        g.append("rt_circ(");
         wref(ak, ax);
         g.append(", ");
         wref(bk, bx);
         g.append(")");
         end_stmt();
         format(g, "if t", t, " < 0 { ");
-        wfail(n, "\\o: only strings");
+        wfail(n, "\\o: requires two strings or two sequences");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if k == N_BAGADD || k == N_BAGSUB {
+        let ak, ax = gx(nd.a, env);
+        let bk, bx = gx(nd.b, env);
+        let t = begin_id();
+        g.append("rt_bag_op(");
+        wref(ak, ax);
+        g.append(", ");
+        wref(bk, bx);
+        g.append(if k == N_BAGADD { ", true)" } else { ", false)" });
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "bag operator requires bags");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if k == N_SQSUBEQ {
+        let ak, ax = gx(nd.a, env);
+        let bk, bx = gx(nd.b, env);
+        let t = begin_id();
+        g.append("rt_bag_sqsubseteq(");
+        wref(ak, ax);
+        g.append(", ");
+        wref(bk, bx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "\\sqsubseteq requires bags");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if k == N_COLONGT {
+        let ak, ax = gx(nd.a, env);
+        let bk, bx = gx(nd.b, env);
+        let t = begin_id();
+        g.append("rt_colongt(");
+        wref(ak, ax);
+        g.append(", ");
+        wref(bk, bx);
+        g.append(")");
+        end_stmt();
+        return K_ID, t;
+    }
+    if k == N_ATAT {
+        let ak, ax = gx(nd.a, env);
+        let bk, bx = gx(nd.b, env);
+        let t = begin_id();
+        g.append("rt_atat(");
+        wref(ak, ax);
+        g.append(", ");
+        wref(bk, bx);
+        g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "@@ requires functions");
         g.append("}\n");
         return K_ID, t;
     }
@@ -1170,7 +1244,7 @@ recursive fn gcmp_var(n: i64, env: i64) -> i64, i64 {
     if nodes[lt].k != N_PRIME { return -1, 0; }
     lt = nodes[lt].a;
     let v = var_of(lt);
-    if v < 0 || shapes[vinfo[v].shape].kind == SH_ATOM || (g_assigned >> (v as! u64)) & 1 == 0 || initmode { return -1, 0; }
+    if v < 0 || shapes[vinfo[v].shape].kind == SH_ATOM || !vm_has(g_assigned, v) || initmode { return -1, 0; }
     if !cmp_ok(v, nd.b) { return -1, 0; }
     let r = tmpn();
     format(g, "var b", r, ": bool = false;\n");
@@ -1474,12 +1548,139 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
     if nd.a == B_ISFINITESET {
         return K_CONST, mk_bool(!infinite_set(kid(n, 0)));
     }
+    if nd.a == B_SELECTSEQ || nd.a == B_SORTSEQ {
+        let sk, sx = gx(kid(n, 0), env);
+        let pn = kid(n, 1);
+        let pnd .= nodes[pn];
+        var is_lam = pnd.k == N_LAMBDA;
+        var is_def = pnd.k == N_DEF;
+        var want_np = if nd.a == B_SELECTSEQ { 1 } else { 2 };
+        if is_lam && pnd.n != want_np { fail(nd.line, "SelectSeq/SortSeq lambda arity mismatch"); return K_CONST, v_false; }
+        if is_def && defs[pnd.a].np != want_np { fail(nd.line, "SelectSeq/SortSeq operator arity mismatch"); return K_CONST, v_false; }
+        if !is_lam && !is_def { fail(nd.line, "compiler: SelectSeq/SortSeq expects a LAMBDA or operator name"); return K_CONST, v_false; }
+        let pbody = if is_lam { pnd.a } else { defs[pnd.a].body };
+        let penv_base = if is_lam { env } else { -1 };
+        let s_id = begin_id();
+        wref(sk, sx);
+        end_stmt();
+        format(g, "if vk(t", s_id, ") != V_FUN { ");
+        wfail(n, if nd.a == B_SELECTSEQ { "SelectSeq of a non-sequence" } else { "SortSeq of a non-sequence" });
+        g.append("}\n");
+        if nd.a == B_SELECTSEQ {
+            let p0_nm = if is_lam { kid(pn, 0) } else { params[defs[pnd.a].p0] };
+            let r = tmpn();
+            let mk = tmpn();
+            let idx = tmpn();
+            let j = tmpn();
+            let el = tmpn();
+            format(g, "var el", r, ": i64[>..] = [];\nfor j", j, " in 1..vlen(t", s_id, ") / 2 + 1 {\n");
+            format(g, "let t", el, ": i64 = fun_at(t", s_id, ", mk_int(j", j, "));\nif t", el, " < 0 { ");
+            wfail(n, "SelectSeq of a non-sequence");
+            g.append("}\n");
+            let save = cenv.len;
+            let e1 = cpush(p0_nm, K_ID, el, penv_base);
+            let bk, bx = gx(pbody, e1);
+            cenv.resize(save);
+            g.append("if ");
+            wbool(bk, bx);
+            format(g, " { el", r, ".push(t", el, "); }\n}\n");
+            format(g, "let m", mk, " = tmp.len;\nfor j", idx, " in 0..el", r, ".len { tmp.push(mk_int(j", idx, " + 1)); tmp.push(el", r, "[j", idx, "]); }\n");
+            let out_t = begin_id();
+            format(g, "mk_fun(m", mk, ")");
+            end_stmt();
+            return K_ID, out_t;
+        }
+        // B_SORTSEQ: stable insertion sort using inline-compiled comparator `cmp(a, b)`.
+        let p0_nm = if is_lam { kid(pn, 0) } else { params[defs[pnd.a].p0] };
+        let p1_nm = if is_lam { kid(pn, 1) } else { params[defs[pnd.a].p0 + 1] };
+        let r = tmpn();
+        let j = tmpn();
+        let ev = tmpn();
+        let ii = tmpn();
+        let kk = tmpn();
+        let key_t = tmpn();
+        let cur_t = tmpn();
+        let mk = tmpn();
+        let idx = tmpn();
+        format(g, "var sa", r, ": i64[>..] = [];\nfor j", j, " in 1..vlen(t", s_id, ") / 2 + 1 {\n");
+        format(g, "let t", ev, ": i64 = fun_at(t", s_id, ", mk_int(j", j, "));\nif t", ev, " < 0 { ");
+        wfail(n, "SortSeq of a non-sequence");
+        format(g, "}\nsa", r, ".push(t", ev, ");\n}\n");
+        format(g, "for i", ii, " in 1..sa", r, ".len {\nlet t", key_t, ": i64 = sa", r, "[i", ii, "];\nvar k", kk, ": i64 = i", ii, " - 1;\nwhile k", kk, " >= 0 {\nlet t", cur_t, ": i64 = sa", r, "[k", kk, "];\n");
+        let save = cenv.len;
+        let e1 = cpush(p0_nm, K_ID, key_t, penv_base);
+        let e2 = cpush(p1_nm, K_ID, cur_t, e1);
+        let bk, bx = gx(pbody, e2);
+        cenv.resize(save);
+        g.append("if ");
+        wbool(bk, bx);
+        format(g, " { sa", r, "[k", kk, " + 1] = t", cur_t, "; k", kk, " -= 1; } else { break; }\n}\nsa", r, "[k", kk, " + 1] = t", key_t, ";\n}\n");
+        format(g, "let m", mk, " = tmp.len;\nfor j", idx, " in 0..sa", r, ".len { tmp.push(mk_int(j", idx, " + 1)); tmp.push(sa", r, "[j", idx, "]); }\n");
+        let out_t = begin_id();
+        format(g, "mk_fun(m", mk, ")");
+        end_stmt();
+        return K_ID, out_t;
+    }
+    if nd.a == B_PRINT || nd.a == B_PRINTT {
+        let ak, ax = gx(kid(n, 0), env);
+        if nd.a == B_PRINT {
+            let bk, bx = gx(kid(n, 1), env);
+            g.append("outb.clear(); fmt("); wref(ak, ax); g.append("); outb.append(\"  \"); fmt(");
+            wref(bk, bx); g.append("); print(outb);\n");
+            return bk, bx;
+        }
+        g.append("outb.clear(); fmt("); wref(ak, ax); g.append("); print(outb);\n");
+        return K_CONST, v_true;
+    }
+    if nd.a == B_ASSERT {
+        let ck, cx = gx(kid(n, 0), env);
+        if ck == K_CONST && cx == v_true { return K_CONST, v_true; }
+        g.append("if !"); wbool(ck, cx); g.append(" {\n");
+        let mk, mx = gx(kid(n, 1), env);
+        g.append("outb.clear(); fmt("); wref(mk, mx);
+        g.append("); fail(0, str(\"Assert failed: \", outb));\n}\n");
+        return K_CONST, v_true;
+    }
     if nd.a != B_CARD && nd.a != B_LEN && nd.a != B_TOSTRING && nd.a != B_HEAD
-        && nd.a != B_TAIL && nd.a != B_SUBSEQ && nd.a != B_APPEND {
+        && nd.a != B_TAIL && nd.a != B_SUBSEQ && nd.a != B_APPEND
+        && nd.a != B_ISABAG && nd.a != B_BAGTOS && nd.a != B_STOBAG
+        && nd.a != B_BAGIN && nd.a != B_COPIESIN && nd.a != B_BAGCARD
+        && nd.a != B_BAGUNION && nd.a != B_SUBBAG {
         fail(nd.line, "compiler: unsupported builtin (run with interpreted `tlc` instead)");
         return K_CONST, v_false;
     }
     let xk, xx = gx(kid(n, 0), env);
+    if nd.a == B_ISABAG {
+        let t = begin_id();
+        g.append("rt_is_a_bag("); wref(xk, xx); g.append(")");
+        end_stmt();
+        return K_ID, t;
+    }
+    if nd.a == B_BAGTOS || nd.a == B_STOBAG || nd.a == B_BAGCARD || nd.a == B_BAGUNION || nd.a == B_SUBBAG {
+        let fn_nm = if nd.a == B_BAGTOS { "rt_bag_to_set(" }
+                    else if nd.a == B_STOBAG { "rt_set_to_bag(" }
+                    else if nd.a == B_BAGCARD { "rt_bag_card(" }
+                    else if nd.a == B_BAGUNION { "rt_bag_union(" }
+                    else { "rt_subbag(" };
+        let t = begin_id();
+        g.append(fn_nm); wref(xk, xx); g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "invalid bag builtin argument");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if nd.a == B_BAGIN || nd.a == B_COPIESIN {
+        let bk, bx = gx(kid(n, 1), env);
+        let t = begin_id();
+        g.append(if nd.a == B_BAGIN { "rt_bag_in(" } else { "rt_copies_in(" });
+        wref(xk, xx); g.append(", "); wref(bk, bx); g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "BagIn/CopiesIn of a non-bag");
+        g.append("}\n");
+        return K_ID, t;
+    }
     if nd.a == B_CARD || nd.a == B_LEN {
         let i = begin_int();
         g.append(if nd.a == B_CARD { "rt_card(" } else { "rt_len(" });
@@ -2009,13 +2210,13 @@ recursive fn gsame(e: i64, e_env: i64) -> i64 {
 // u: the unchanged_info of an UNCHANGED node or a [A]_v subscript. In value mode: do the
 // state variables and the expressions keep their value from cur to nxt?
 recursive fn gunchanged(u: i64, env: i64, at: i64) -> i64, i64 {
-    let m = ulist[u] as! u64;
+    let m = umasks[ulist[u]];
     let r = tmpn();
     format(g, "var b", r, ": bool = false;\n");
     var opened: i64 = 0;
     for v in 0..nv {
-        if (m >> (v as! u64)) & 1 == 0 { continue; }
-        if (g_assigned >> (v as! u64)) & 1 == 0 { wfail(at, "UNCHANGED of an unassigned variable"); continue; }
+        if !vm_has(m, v) { continue; }
+        if !vm_has(g_assigned, v) { wfail(at, "UNCHANGED of an unassigned variable"); continue; }
         for s in vinfo[v].slot..vinfo[v].slot + shapes[vinfo[v].shape].size {
             format(g, "if nxt[", s, "] == ", curn(), "[", s, "] {\n");
             opened += 1;
@@ -2180,8 +2381,8 @@ recursive fn gassign(v: i64, rhs: i64, env: i64) {
 // ---------------------------------------------------------------- action mode
 // todo: @optimize an ∃ with several binders runs the inner loops before a guard that needs only the outer
 // binder; emit the loops lazily, at the first conjunct that names the binder.
-var g_assigned: u64 = 0;       // variables assigned in the successor, at this point of the code
-var g_all: u64 = 0;
+var g_assigned = vm_zero();       // variables assigned in the successor, at this point of the code
+var g_all = vm_zero();
 var g_ehit: i64 = -1;          // inside ENABLED: the hit flag's number; else -1
 var gk: Cont[>..<] = [];
 var gkbase: i64 = 0;
@@ -2196,9 +2397,9 @@ recursive fn gcont() {
 
 fn gleaf() {
     if g_ehit >= 0 { format(g, "eh", g_ehit, " = true;\n"); return; }
-    if g_assigned != g_all {
+    if !vm_eq(g_assigned, g_all) {
         var v: i64 = 0;
-        while (g_assigned >> (v as! u64)) & 1 == 1 { v += 1; }
+        while vm_has(g_assigned, v) { v += 1; }
         g.append("fail(0, \"successor leaves ");
         wesc(name_text(var_names[v]));
         g.append(" unassigned\");\n");
@@ -2229,7 +2430,7 @@ recursive fn genabled_body(a: i64, env: i64) -> i64 {
     let save_base = gkbase;
     let save_unroll = g_unroll;
     g_unroll = vunroll;
-    g_assigned = 0;
+    g_assigned = vm_zero();
     g_ehit = h;
     gkbase = gk.len;
     ga(a, env);
@@ -2304,7 +2505,7 @@ recursive fn ga(n: i64, env: i64) {
         g.append("}\n");
         return;
     }
-    if initmode && g_ehit < 0 && k == N_DEF && prime_mask(n) == 0 && (read_mask(n) & ~g_assigned & g_all) == 0 {
+    if initmode && g_ehit < 0 && k == N_DEF && !vm_any(prime_mask(n)) && !vm_any(vm_and(vm_andnot(read_mask(n), g_assigned), g_all)) {
         // a named state predicate of Init whose variables are all assigned (an inductive Init's ∧ Inv):
         // written once, as an invariant is (reading chk, outlining on), and called on a copy of nxt.
         // Inlined in Init, where nothing is outlined, one Inv grew to 14k lines that gcc took minutes on.
@@ -2330,12 +2531,11 @@ recursive fn ga(n: i64, env: i64) {
     if k == N_EQ {
         let v = assign_target(nd.a);
         if v >= 0 {
-            let bit = (1 as u64) << (v as! u64);
-            if g_assigned & bit == 0 {
+            if !vm_has(g_assigned, v) {
                 gassign(v, nd.b, env);
-                g_assigned |= bit;
+                vm_set(g_assigned, v);
                 gcont();
-                g_assigned &= ~bit;
+                vm_clr(g_assigned, v);
             } else {
                 // already assigned: a test of the value
                 let xk, xx = gx(nd.b, env);
@@ -2353,12 +2553,11 @@ recursive fn ga(n: i64, env: i64) {
     }
     if k == N_IN {
         let v = assign_target(nd.a);
-        let bit = if v >= 0 { (1 as u64) << (v as! u64) } else { 0 };
-        if v >= 0 && g_assigned & bit == 0 {
+        if v >= 0 && !vm_has(g_assigned, v) {
             let sk, sx = gx(nd.b, env);
             if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(n, "x' in S over a non-set"); g.append("}\n"); }
             if sk == K_CONST && vk(sx) != V_SET { wfail(n, "x' in S over a non-set"); return; }
-            g_assigned |= bit;
+            vm_set(g_assigned, v);
             let vs = vinfo[v].slot;
             let vsh = vinfo[v].shape;
             if sk == K_CONST && vlen(sx) <= g_unroll {
@@ -2379,19 +2578,18 @@ recursive fn ga(n: i64, env: i64) {
                 gcont();
                 g.append("}\n");
             }
-            g_assigned &= ~bit;
+            vm_clr(g_assigned, v);
             return;
         }
     }
     if k == N_UNCHANGED {
         let u = unchanged_info(n);
-        let m = ulist[u] as! u64;
+        let m = umasks[ulist[u]];
         var opened: i64 = 0;
-        var newly: u64 = 0;
+        var newly = vm_zero();
         for v in 0..nv {
-            if (m >> (v as! u64)) & 1 == 0 { continue; }
-            let bit = (1 as u64) << (v as! u64);
-            if g_assigned & bit != 0 {
+            if !vm_has(m, v) { continue; }
+            if vm_has(g_assigned, v) {
                 for s in vinfo[v].slot..vinfo[v].slot + shapes[vinfo[v].shape].size {
                     format(g, "if nxt[", s, "] == ", curn(), "[", s, "] {\n");
                     opened += 1;
@@ -2399,29 +2597,28 @@ recursive fn ga(n: i64, env: i64) {
             }
         }
         for v in 0..nv {
-            if (m >> (v as! u64)) & 1 == 0 { continue; }
-            let bit = (1 as u64) << (v as! u64);
-            if g_assigned & bit == 0 {
+            if !vm_has(m, v) { continue; }
+            if !vm_has(g_assigned, v) {
                 for s in vinfo[v].slot..vinfo[v].slot + shapes[vinfo[v].shape].size { format(g, "nxt[", s, "] = ", curn(), "[", s, "];\n"); }
-                newly |= bit;
+                vm_set(newly, v);
             }
         }
-        g_assigned |= newly;
+        g_assigned = vm_or(g_assigned, newly);
         for i in 0..ulist[u + 1] {
             let x = ulist[u + 2 + i];
             let e = if x < 0 { -x - 1 } else { x };
             let e_env = if x < 0 { -1 } else { env };
-            if g_ehit >= 0 && (read_mask(e) & ~g_assigned) != 0 { continue; }
+            if g_ehit >= 0 && vm_any(vm_andnot(read_mask(e), g_assigned)) { continue; }
             opened += gsame(e, e_env);
         }
         gcont();
         for j in 0..opened { g.append("}\n"); }
-        g_assigned &= ~newly;
+        g_assigned = vm_andnot(g_assigned, newly);
         return;
     }
     // under ENABLED, a conjunct that reads a primed variable nothing has assigned yet is
     // taken as satisfiable (see the interpreter)
-    if g_ehit >= 0 && (prime_mask(n) & ~g_assigned & g_all) != 0 { gcont(); return; }
+    if g_ehit >= 0 && vm_any(vm_and(vm_andnot(prime_mask(n), g_assigned), g_all)) { gcont(); return; }
     let bk, bx = gx(n, env);
     if bk == K_CONST {
         if bx == v_true { gcont(); }
@@ -2447,7 +2644,7 @@ recursive fn ginit_pred(n: i64) -> i64 {
     let save_cur = g_cur;
     let save_assigned = g_assigned;
     g_cur = 3;
-    g_assigned = 0;
+    g_assigned = vm_zero();
     initmode = false;
     let bk, bx = gx(n, -1);
     g.append("return ");
@@ -2536,10 +2733,10 @@ let LEAVES_MAX = 512;
 recursive fn choice_free(n: i64) -> bool {
     var d = n;
     while nodes[d].k == N_DEF { d = defs[nodes[d].a].body; }
-    if prime_mask(d) == 0 { return true; }
+    if !vm_any(prime_mask(d)) { return true; }
     let k = nodes[d].k;
     if k == N_UNCHANGED { return true; }
-    if k == N_EQ && nodes[nodes[d].a].k == N_PRIME && prime_mask(nodes[d].b) == 0 { return true; }
+    if k == N_EQ && nodes[nodes[d].a].k == N_PRIME && !vm_any(prime_mask(nodes[d].b)) { return true; }
     if k == N_AND {
         for i in 0..nodes[d].n { if !choice_free(kid(d, i)) { return false; } }
         return true;
@@ -2749,9 +2946,9 @@ recursive fn split_action(n: i64, guards: i64[>..]&, next_expr: i64[>..]&) {
     if k == N_UNCHANGED {
         let u = unchanged_info(n);
         if ulist[u + 1] > 0 { fail(nodes[n].line, "--contracts: non-variable UNCHANGED expression not supported"); }
-        let m = ulist[u] as! u64;
+        let m = umasks[ulist[u]];
         for v in 0..nv {
-            if ((m >> (v as! u64)) & 1) != 0 {
+            if vm_has(m, v) {
                 if next_expr[v] != -1 { fail(nodes[n].line, "--contracts: duplicate or conflicting assignment to variable"); }
                 next_expr[v] = -2;
             }
@@ -2902,14 +3099,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     v_empty = mk_set(tmp.len);
     libs_text.append(libs);
     load_model(spec, cfg);
-    if constraints.len > 0 || view_def >= 0 {
-        fail(0, "tla2goose does not yet compile CONSTRAINT/VIEW (use `tlc` directly)");
-    }
     if symmetry_def >= 0 {
-        // shortcut: the symmetry hash (engine's sym_fp) reads value ids, which tier 2's masks and
-        // spread functions are not, so a spec with SYMMETRY compiles to tier 1; upgrade by
-        // permuting tier-2 slots directly when a symmetric spec needs tier 2's speed.
-        tier = 1;
         sym_ps = eval(defs[symmetry_def].body, -1);
         if vk(sym_ps) != V_SET { fail(nodes[defs[symmetry_def].body].line, "SYMMETRY must evaluate to a set of permutations"); }
         for i in 0..vlen(sym_ps) {
@@ -2918,9 +3108,12 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         use_id(sym_ps);
     }
     load_temporal();   // before the invariants and step properties are written: it adds those of a refinement property
+    if symmetry_def >= 0 && lps.len > 0 {
+        eprint("Warning: SYMMETRY reduction is unsound under temporal liveness properties (PROPERTIES); results may be incomplete.\n");
+    }
     layout_vars();
     g_unroll = unroll;
-    g_all = (((1 as u64) << (nv as! u64)) - 1);
+    g_all = vm_all(nv);
     use_id(v_false);
     use_id(v_true);
     use_id(v_empty);
@@ -2928,7 +3121,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     // Init
     begin_fn("gen_init", "", init_n);
     initmode = true;
-    g_assigned = 0;
+    g_assigned = vm_zero();
     ga(init_n, -1);
     initmode = false;
     end_fn();
@@ -2947,7 +3140,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         let a0 = leaf_off[i];
         let a1 = leaf_off[i + 1];
         begin_fn(str("gen_next", i), "", leaf_n[a0]);
-        g_assigned = 0;
+        g_assigned = vm_zero();
         gk.clear();
         gkbase = 0;
         // the conjuncts after the first wait on the continuation stack, as in ga's ∧
@@ -2978,7 +3171,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
 
     fn emit_state_pred(name: const u8[:], body: i64, env: i64) {
         begin_fn(name, " -> bool", body);
-        g_assigned = 0;
+        g_assigned = vm_zero();
         g_cur = 3;
         let bk, bx = gx(body, env);
         g.append("return ");
@@ -3017,6 +3210,79 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         }
     }
     prog.append("return b;\n}\n");
+    for i in 0..constraints.len {
+        emit_state_pred(str("gen_con", i), defs[constraints[i]].body, -1);
+    }
+    prog.append("\nfn hook_constraint() -> bool {\n");
+    if constraints.len > 0 {
+        prog.append("for v in 0..nv { chk[v] = nxt[v]; }\nchk_ver += 1;\n");
+        for i in 0..constraints.len { format(prog, "if !gen_con", i, "() { return false; }\n"); }
+    }
+    prog.append("return true;\n}\n");
+    if view_def >= 0 {
+        begin_fn("gen_view", " -> i64", defs[view_def].body);
+        g_assigned = vm_zero();
+        g_cur = 3;
+        let vk0, vx0 = gx(defs[view_def].body, -1);
+        g.append("return ");
+        wref(vk0, vx0);
+        g.append(";\n");
+        end_fn();
+        g_cur = 0;
+        prog.append("\nfn hook_view() -> u64 {\nfor v in 0..nv { chk[v] = nxt[v]; }\nchk_ver += 1;\nreturn struct_hash(gen_view()) | 1;\n}\n");
+    } else {
+        prog.append("\nfn hook_view() -> u64 { return 0; }\n");
+    }
+    if alias_def >= 0 {
+        begin_fn("gen_alias", " -> i64", defs[alias_def].body);
+        g_assigned = vm_zero();
+        g_cur = 3;
+        let ak0, ax0 = gx(defs[alias_def].body, -1);
+        g.append("return ");
+        wref(ak0, ax0);
+        g.append(";\n");
+        end_fn();
+        g_cur = 0;
+        prog.append("\nfn hook_alias(row: i64[:]) -> bool {\nfor v in 0..nv { chk[v] = row[v]; }\nchk_ver += 1;\nprint_alias_val(gen_alias());\nreturn true;\n}\n");
+    } else {
+        prog.append("\nfn hook_alias(row: i64[:]) -> bool { let _ = row; return false; }\n");
+    }
+    // Tier-2 direct-slot SYMMETRY canonicalizer: hashes SH_ATOM / SH_MASK / SH_ARR slots directly
+    // under every permutation without reconstructing V_SET / V_FUN values (exact match to engine's sym_fp).
+    if sym_ps >= 0 && tier >= 2 {
+        var sym_fn_cnt: i64 = 0;
+        recursive fn emit_sym_shape(out: u8[>..<]&, sh: i64, slot: i64, cnt: i64&) -> i64 {
+            let s = shapes[sh];
+            let rid = cnt; cnt += 1;
+            if s.kind == SH_ATOM {
+                format(out, "let sh", rid, ": u64 = perm_val_hash(st[", slot, "], pi);\n");
+                return rid;
+            }
+            if s.kind == SH_MASK {
+                use_id(s.dom);
+                format(out, "var sa", rid, ": u64 = 0;\nvar sb", rid, ": u64 = st[", slot, "] as! u64;\nwhile sb", rid, " != 0 { let bi", rid, " = ctz(sb", rid, "); sa", rid, " += hash_mix(perm_val_hash(velem(c", s.dom, ", bi", rid, "), pi)); sb", rid, " &= sb", rid, " - 1; }\nlet sh", rid, ": u64 = hash_mix(hash_mix((V_SET as! u64) + 101) ^ sa", rid, ") | 1;\n");
+                return rid;
+            }
+            let cs = shapes[s.child].size;
+            format(out, "var fa", rid, ": u64 = 0;\n");
+            for di in 0..vlen(s.dom) {
+                let dk = velem(s.dom, di);
+                use_id(dk);
+                let cid = emit_sym_shape(out, s.child, slot + di * cs, cnt);
+                format(out, "fa", rid, " += hash_mix(perm_val_hash(c", dk, ", pi) * 31 ^ sh", cid, ");\n");
+            }
+            format(out, "let sh", rid, ": u64 = hash_mix(hash_mix((V_FUN as! u64) + 101) ^ fa", rid, ") | 1;\n");
+            return rid;
+        }
+        prog.append("\nfn hook_sym_fp(st: i64[:]) -> u64 {\nif sym_perms.len == 0 { return 0; }\nvar best: u64 = 0;\nfor pi in -1..sym_perms.len {\nvar h: u64 = 17;\n");
+        for v in 0..nv {
+            let rid = emit_sym_shape(prog, vinfo[v].shape, vinfo[v].slot, sym_fn_cnt);
+            format(prog, "h = hash_mix(h ^ sh", rid, ");\n");
+        }
+        prog.append("let fp = h | 1;\nif pi < 0 || fp < best { best = fp; }\n}\nreturn hash_mix(best) | 1;\n}\n");
+    } else {
+        prog.append("\nfn hook_sym_fp(st: i64[:]) -> u64 { return sym_fp(st); }\n");
+    }
     for i in 0..action_constraints.len {
         begin_fn(str("gen_ac", i), " -> bool", defs[action_constraints[i]].body);
         g_assigned = g_all;
@@ -3033,7 +3299,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     prog.append("return true;\n}\n");
     if postcondition_def >= 0 {
         begin_fn("gen_post", " -> bool", defs[postcondition_def].body);
-        g_assigned = 0;
+        g_assigned = vm_zero();
         let pk, px = gx(defs[postcondition_def].body, -1);
         g.append("return ");
         wbool(pk, px);
@@ -3192,7 +3458,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     }
     format(head, "\");\nrt_setup_table(d, ", first, ");\n");
     head.append("}\n");
-    head.append("\nfn hook_constraint() -> bool { return true; }\nfn hook_view() -> u64 { return 0; }\nfn hook_sym_fp(st: i64[:]) -> u64 { return sym_fp(st); }\nfn hook_alias(row: i64[:]) -> bool { return false; }\nfn checker_main() {\n");
+    head.append("\nfn checker_main() {\n");
     if !check_deadlock { head.append("check_deadlock = false;\n"); }
     head.append("let av = args();\nv_false = intern(V_BOOL, 0, 0);\nv_true = intern(V_BOOL, 1, 0);\nv_empty = mk_set(tmp.len);\nsetup_values();\n");
     if sym_ps >= 0 { format(head, "let sym_err = sym_load(c", sym_ps, ");\nif sym_err.len > 0 { print(sym_err); exit(2); }\n"); }
@@ -3207,7 +3473,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         format(head, if lfs[i].kind == 0 { "live_wf" } else if lfs[i].kind == 1 { "live_sf" } else { "live_forbid" }, " |= ", 1 << i, ";\n");
     }
     head.append("inv_direct = true;\ntrust_assigned = true;\nfor v in 0..nv { chk.push(-1); }\n");
-    head.append("var workers: i64 = 0;\nif av.len > 2 && av[1] == \"--workers\" { let w, ok = parse_int(av[2]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n");
+    head.append("var workers: i64 = 0;\nvar ai: i64 = 1;\nwhile ai < av.len {\n    if (av[ai] == \"--workers\" || av[ai] == \"-workers\" || av[ai] == \"-w\") && ai + 1 < av.len {\n        if av[ai + 1] == \"auto\" { workers = 4; } else { let w, ok = parse_int(av[ai + 1]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n        ai += 2; continue;\n    }\n    if av[ai] == \"--no-deadlock\" { check_deadlock = false; ai += 1; continue; }\n    ai += 1;\n}\n");
     head.append("let t0 = clock();\nsearch(workers);\nprint(\"values interned: \", vh.len);\nprint(\"search \", ((t_end - t0) * 1000.0) as! i64, \" ms\");\n}\n");
     emit(head);
     emit(prog);

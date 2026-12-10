@@ -2,18 +2,21 @@
    and std's slice_pool's span tree, as runtime_ext.h declares them, which
    this follows. */
 
+#include <limits.h>
 #include <time.h>
 #ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if !defined(__wasi__) && !defined(__wasm__)
 #include <dlfcn.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -293,10 +296,12 @@ GS_API uint8_t gs_os_write_file_atomic(sl_u8 path, sl_u8 data) {
             if (errno == EEXIST) continue;
             return 0;
         }
+#if !defined(__wasi__) && !defined(__wasm__)
         /* The permissions of the file it replaces, which write_file leaves
            as they are, rather than the umask's. */
         struct stat st;
         if (stat(p, &st) == 0) ok = fchmod(fd, st.st_mode & 0777) == 0;
+#endif
         while (ok && left > 0) {
             ssize_t w = write(fd, d, left > (1 << 30) ? (size_t)1 << 30 : (size_t)left);
             if (w < 0 && errno == EINTR) continue;
@@ -615,7 +620,7 @@ static wchar_t *gs_win_build_env(sl_u8 env_nul) {
    optional NUL-separated `KEY=VAL` `env_nul`, optional `timeout_ms` (> 0).
    Appends captured stdout/stderr into `out_stdout`/`out_stderr`.
    Returns child exit code (>= 0), -1 on spawn error, -2 on timeout. */
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__)
 extern char **environ;
 static char **gs_posix_build_envp(sl_u8 env_nul, char **owned_buf_out);
 #endif
@@ -724,6 +729,10 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
     CloseHandle(err_r);
     CloseHandle(pi.hProcess);
     return timed_out ? -2 : (int64_t)code;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)argv_nul; (void)cwd; (void)env_nul; (void)timeout_ms;
+    (void)out_stdout; (void)out_stderr;
+    return -1;
 #else
     /* Build NULL-terminated argv array. */
     size_t argc = 0, acap = 16;
@@ -886,12 +895,14 @@ GS_API uint8_t gs_os_stat(sl_u8 path, int64_t *size_out, int64_t *mtime_ns_out, 
 GS_API int64_t gs_os_pid(void) {
 #ifdef _WIN32
     return (int64_t)GetCurrentProcessId();
+#elif defined(__wasi__) || defined(__wasm__)
+    return 1;
 #else
     return (int64_t)getpid();
 #endif
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__)
 /* Build a merged NULL-terminated envp in the parent BEFORE fork() so the child
    never calls malloc()/setenv() after fork() (async-signal-safe in MT programs). */
 static char **gs_posix_build_envp(sl_u8 env_nul, char **owned_buf_out) {
@@ -958,6 +969,8 @@ static BOOL WINAPI gs_win_ctrl_handler(DWORD type) {
     if (type == CTRL_CLOSE_EVENT || type == CTRL_SHUTDOWN_EVENT) { InterlockedExchange(&gs_sig_caught, 15); return TRUE; }
     return FALSE;
 }
+#elif defined(__wasi__) || defined(__wasm__)
+static volatile int gs_sig_caught = 0;
 #else
 static volatile sig_atomic_t gs_sig_caught = 0;
 static void gs_posix_sig_handler(int sig) { gs_sig_caught = sig; }
@@ -968,6 +981,8 @@ GS_API void gs_os_signal_init(void) {
     InterlockedExchange(&gs_sig_caught, 0);
     if (InterlockedCompareExchange(&gs_sig_installed, 1, 0) == 0)
         SetConsoleCtrlHandler(gs_win_ctrl_handler, TRUE);
+#elif defined(__wasi__) || defined(__wasm__)
+    gs_sig_caught = 0;
 #else
     gs_sig_caught = 0;
     struct sigaction sa;
@@ -1053,6 +1068,9 @@ GS_API uint64_t gs_os_mmap_open(sl_u8 path, int64_t *len_out) {
     if (!view) return 0;
     if (len_out) *len_out = (int64_t)li.QuadPart;
     return (uint64_t)(uintptr_t)view;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)len_out;
+    return 0;
 #else
     int fd = open(p, O_RDONLY);
     if (fd < 0) return 0;
@@ -1075,6 +1093,8 @@ GS_API void gs_os_mmap_close(uint64_t base, int64_t len) {
     if (!base || len <= 0 || base == (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel) return;
 #ifdef _WIN32
     UnmapViewOfFile((LPCVOID)(uintptr_t)base);
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)base; (void)len;
 #else
     munmap((void *)(uintptr_t)base, (size_t)len);
 #endif
@@ -1161,6 +1181,10 @@ GS_API int64_t gs_os_spawn(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul) {
     ch->in_w = in_w;
     ch->out_r = out_r;
     return (int64_t)(uintptr_t)ch;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)cwd; (void)env_nul;
+    free(ch);
+    return 0;
 #else
     signal(SIGPIPE, SIG_IGN);
     char *abuf = (char *)malloc((size_t)argv_nul.len + 1);
@@ -1324,6 +1348,10 @@ static int64_t gs_os_child_finish(int64_t h, int do_kill) {
     CloseHandle(ch->proc);
     free(ch);
     return (int64_t)code;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)do_kill;
+    free(ch);
+    return -1;
 #else
     if (ch->in_w >= 0) close(ch->in_w);
     if (ch->out_r >= 0) close(ch->out_r);
@@ -1420,6 +1448,10 @@ GS_API void gs_ct_emit(sl_u8 s) {
 #define gs_os_lock_stdin() _lock_file(stdin)
 #define gs_os_unlock_stdin() _unlock_file(stdin)
 #define gs_os_getc_stdin() _getc_nolock(stdin)
+#elif defined(__wasi__) || defined(__wasm__)
+#define gs_os_lock_stdin() ((void)0)
+#define gs_os_unlock_stdin() ((void)0)
+#define gs_os_getc_stdin() getc(stdin)
 #else
 #define gs_os_lock_stdin() flockfile(stdin)
 #define gs_os_unlock_stdin() funlockfile(stdin)
@@ -1920,6 +1952,10 @@ GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbind *bin
                      spelling, (unsigned)GetLastError());
             gs_panic(msg);
         }
+#elif defined(__wasi__) || defined(__wasm__)
+        (void)binds; (void)nbinds;
+        snprintf(msg, sizeof msg, "cannot load %s: dynamic loading is unsupported on WASI", libs[l].name);
+        gs_panic(msg);
 #else
         void *h = dlopen(spelling, RTLD_NOW | RTLD_LOCAL);
         if (!h) {
@@ -1929,6 +1965,7 @@ GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbind *bin
             gs_panic(msg);
         }
 #endif
+#if !defined(__wasi__) && !defined(__wasm__)
         for (int64_t b = 0; b < nbinds; b++) {
             if (binds[b].lib != l) continue;
 #ifdef _WIN32
@@ -1943,6 +1980,7 @@ GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbind *bin
             }
             *binds[b].slot = f;
         }
+#endif
     }
 }
 

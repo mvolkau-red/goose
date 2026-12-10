@@ -343,8 +343,8 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                 return v_true;
             }
             if nd.a == B_ASSERT {
-                let msg = eval(kid(n, 1), env);
                 if !bool_of(x, ln) {
+                    let msg = eval(kid(n, 1), env);
                     let om = outb.len;
                     fmt(msg);
                     let err_txt = str("Assertion failed: ", outb[om..]);
@@ -442,103 +442,18 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                 tmp.resize(base);
                 return res;
             }
-            if nd.a == B_ISABAG {
-                if vk(x) != V_FUN { return v_false; }
-                for j in 0..vlen(x) / 2 {
-                    let v = velem(x, 2 * j + 1);
-                    if vk(v) != V_INT || vh[v].off <= 0 { return v_false; }
-                }
-                return v_true;
-            }
-            if nd.a == B_BAGTOS {
-                if vk(x) != V_FUN { fail(ln, "BagToSet of a non-bag"); }
-                let mark = tmp.len;
-                for j in 0..vlen(x) / 2 { tmp.push(velem(x, 2 * j)); }
-                return mk_set(mark);
-            }
-            if nd.a == B_STOBAG {
-                if vk(x) != V_SET { fail(ln, "SetToBag of a non-set"); }
-                let one = mk_int(1);
-                let mark = tmp.len;
-                for j in 0..vlen(x) {
-                    tmp.push(velem(x, j));
-                    tmp.push(one);
-                }
-                return mk_fun(mark);
-            }
-            if nd.a == B_BAGIN {
-                let b = eval(kid(n, 1), env);
-                if vk(b) != V_FUN { fail(ln, "BagIn of a non-bag"); }
-                return mk_bool(fun_at(b, x) >= 0);
-            }
-            if nd.a == B_COPIESIN {
-                let b = eval(kid(n, 1), env);
-                if vk(b) != V_FUN { fail(ln, "CopiesIn of a non-bag"); }
-                let v = fun_at(b, x);
-                return if v < 0 { mk_int(0) } else { v };
-            }
-            if nd.a == B_BAGCARD {
-                if vk(x) != V_FUN { fail(ln, "BagCardinality of a non-bag"); }
-                var sum: i64 = 0;
-                for j in 0..vlen(x) / 2 { sum += int_of(velem(x, 2 * j + 1), ln); }
-                return mk_int(sum);
-            }
-            if nd.a == B_BAGUNION {
-                if vk(x) != V_SET { fail(ln, "BagUnion of a non-set"); }
-                var ks: i64[>..] = [];
-                var cs: i64[>..] = [];
-                for j in 0..vlen(x) {
-                    let b = velem(x, j);
-                    if vk(b) != V_FUN { fail(ln, "BagUnion element is not a bag"); }
-                    for i in 0..vlen(b) / 2 {
-                        let k0 = velem(b, 2 * i);
-                        let c0 = int_of(velem(b, 2 * i + 1), ln);
-                        var found = false;
-                        for q in 0..ks.len {
-                            if ks[q] == k0 { cs[q] += c0; found = true; break; }
-                        }
-                        if !found { ks.push(k0); cs.push(c0); }
-                    }
-                }
-                let mark = tmp.len;
-                for q in 0..ks.len {
-                    if cs[q] > 0 { tmp.push(ks[q]); tmp.push(mk_int(cs[q])); }
-                }
-                return mk_fun(mark);
-            }
+            if nd.a == B_ISABAG { return rt_is_a_bag(x); }
+            if nd.a == B_BAGTOS { let r = rt_bag_to_set(x); if r < 0 { fail(ln, "BagToSet of a non-bag"); } return r; }
+            if nd.a == B_STOBAG { let r = rt_set_to_bag(x); if r < 0 { fail(ln, "SetToBag of a non-set"); } return r; }
+            if nd.a == B_BAGIN { let r = rt_bag_in(x, eval(kid(n, 1), env)); if r < 0 { fail(ln, "BagIn of a non-bag"); } return r; }
+            if nd.a == B_COPIESIN { let r = rt_copies_in(x, eval(kid(n, 1), env)); if r < 0 { fail(ln, "CopiesIn of a non-bag"); } return r; }
+            if nd.a == B_BAGCARD { let r = rt_bag_card(x); if r < 0 { fail(ln, "BagCardinality of a non-bag"); } return r; }
+            if nd.a == B_BAGUNION { let r = rt_bag_union(x); if r < 0 { fail(ln, "BagUnion of a non-set/non-bag"); } return r; }
             if nd.a == B_SUBBAG {
-                if vk(x) != V_FUN { fail(ln, "SubBag of a non-bag"); }
-                let nb = vlen(x) / 2;
-                var lim: i64[>..] = [];
-                var cnt: i64[>..] = [];
-                var total: i64 = 1;
-                for j in 0..nb {
-                    let c0 = int_of(velem(x, 2 * j + 1), ln);
-                    if c0 < 0 { fail(ln, "SubBag of a non-bag"); }
-                    lim.push(c0);
-                    cnt.push(0);
-                    total *= (c0 + 1);
-                    if total > 1000000 { fail(ln, "SubBag too large to enumerate"); }
-                }
-                var out: i64[>..] = [];
-                loop {
-                    let fm = tmp.len;
-                    for j in 0..nb {
-                        if cnt[j] > 0 { tmp.push(velem(x, 2 * j)); tmp.push(mk_int(cnt[j])); }
-                    }
-                    out.push(mk_fun(fm));
-                    var i = nb - 1;
-                    while i >= 0 {
-                        cnt[i] += 1;
-                        if cnt[i] <= lim[i] { break; }
-                        cnt[i] = 0;
-                        i -= 1;
-                    }
-                    if i < 0 { break; }
-                }
-                let mark = tmp.len;
-                for b in out { tmp.push(b); }
-                return mk_set(mark);
+                let r = rt_subbag(x);
+                if r == -2 { fail(ln, "SubBag too large to enumerate"); }
+                if r < 0 { fail(ln, "SubBag of a non-bag"); }
+                return r;
             }
             if nd.a == B_APPEND {
                 if vk(x) != V_FUN { fail(ln, "Append to a non-sequence"); }
@@ -706,21 +621,9 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                     return mk_int(q);
                 },
                 N_POW => {
-                    if b < 0 { fail(ln, "negative exponent in ^"); }
-                    var res: i64 = 1;
-                    var base = a;
-                    var exp = b;
-                    while exp > 0 {
-                        if (exp & 1) != 0 {
-                            res *= base;
-                            if res < -2147483648 || res > 2147483647 { fail(ln, "integer overflow in ^"); }
-                        }
-                        exp >>= 1;
-                        if exp > 0 {
-                            base *= base;
-                            if base < -2147483648 || base > 2147483647 { fail(ln, "integer overflow in ^"); }
-                        }
-                    }
+                    let res, err = rt_pow(a, b);
+                    if err == -1 { fail(ln, "negative exponent in ^"); }
+                    if err == -2 { fail(ln, "integer overflow in ^"); }
                     return mk_int(res);
                 },
                 N_PLUS, N_MINUS, N_STAR => {
@@ -732,99 +635,25 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             }
         },
         N_BAGADD, N_BAGSUB => {
-            let a = eval(nd.a, env);
-            let b = eval(nd.b, env);
-            if vk(a) != V_FUN || vk(b) != V_FUN { fail(ln, "bag operator requires bags"); }
-            let na = vlen(a) / 2;
-            let nb = vlen(b) / 2;
-            let mark = tmp.len;
-            var i: i64 = 0;
-            var j: i64 = 0;
-            while i < na || j < nb {
-                let ka = if i < na { velem(a, 2 * i) } else { 9223372036854775807 };
-                let kb = if j < nb { velem(b, 2 * j) } else { 9223372036854775807 };
-                if ka == kb {
-                    let ca = int_of(velem(a, 2 * i + 1), ln);
-                    let cb = int_of(velem(b, 2 * j + 1), ln);
-                    let c = if k == N_BAGADD { ca + cb } else { ca - cb };
-                    if c > 0 { tmp.push(ka); tmp.push(mk_int(c)); }
-                    i += 1; j += 1;
-                } else if ka < kb {
-                    tmp.push(ka);
-                    tmp.push(velem(a, 2 * i + 1));
-                    i += 1;
-                } else {
-                    if k == N_BAGADD {
-                        tmp.push(kb);
-                        tmp.push(velem(b, 2 * j + 1));
-                    }
-                    j += 1;
-                }
-            }
-            return mk_fun(mark);
+            let r = rt_bag_op(eval(nd.a, env), eval(nd.b, env), k == N_BAGADD);
+            if r < 0 { fail(ln, "bag operator requires bags"); }
+            return r;
         },
         N_SQSUBEQ => {
-            let a = eval(nd.a, env);
-            let b = eval(nd.b, env);
-            if vk(a) != V_FUN || vk(b) != V_FUN { fail(ln, "\\sqsubseteq requires bags"); }
-            for i in 0..vlen(a) / 2 {
-                let ka = velem(a, 2 * i);
-                let ca = int_of(velem(a, 2 * i + 1), ln);
-                let vb = fun_at(b, ka);
-                if vb < 0 || ca > int_of(vb, ln) { return v_false; }
-            }
-            return v_true;
+            let r = rt_bag_sqsubseteq(eval(nd.a, env), eval(nd.b, env));
+            if r < 0 { fail(ln, "\\sqsubseteq requires bags"); }
+            return r;
         },
-        N_COLONGT => {
-            let k = eval(nd.a, env);
-            let v = eval(nd.b, env);
-            let mark = tmp.len;
-            tmp.push(k);
-            tmp.push(v);
-            return mk_fun(mark);
-        },
+        N_COLONGT => { return rt_colongt(eval(nd.a, env), eval(nd.b, env)); },
         N_ATAT => {
-            let a = eval(nd.a, env);
-            let b = eval(nd.b, env);
-            if vk(a) != V_FUN || vk(b) != V_FUN { fail(ln, "@@ requires functions"); }
-            let mark = tmp.len;
-            for j in 0..vlen(a) / 2 {
-                tmp.push(velem(a, 2 * j));
-                tmp.push(velem(a, 2 * j + 1));
-            }
-            for j in 0..vlen(b) / 2 {
-                let k = velem(b, 2 * j);
-                if fun_at(a, k) < 0 {
-                    tmp.push(k);
-                    tmp.push(velem(b, 2 * j + 1));
-                }
-            }
-            return mk_fun(mark);
+            let r = rt_atat(eval(nd.a, env), eval(nd.b, env));
+            if r < 0 { fail(ln, "@@ requires functions"); }
+            return r;
         },
         N_CIRC => {
-            let a = eval(nd.a, env);
-            let b = eval(nd.b, env);
-            if vk(a) == V_STR && vk(b) == V_STR { return rt_cat(a, b); }
-            if vk(a) == V_FUN && vk(b) == V_FUN {
-                let na = vlen(a) / 2;
-                let nb = vlen(b) / 2;
-                let mark = tmp.len;
-                for j in 1..na + 1 {
-                    let v = fun_at(a, mk_int(j));
-                    if v < 0 { fail(ln, "\\o: non-sequence left operand"); }
-                    tmp.push(mk_int(j));
-                    tmp.push(v);
-                }
-                for j in 1..nb + 1 {
-                    let v = fun_at(b, mk_int(j));
-                    if v < 0 { fail(ln, "\\o: non-sequence right operand"); }
-                    tmp.push(mk_int(na + j));
-                    tmp.push(v);
-                }
-                return mk_fun(mark);
-            }
-            fail(ln, "\\o: requires two strings or two sequences");
-            return v_false;
+            let r = rt_circ(eval(nd.a, env), eval(nd.b, env));
+            if r < 0 { fail(ln, "\\o: requires two strings or two sequences"); }
+            return r;
         },
         N_IF => { return if eval_bool(nd.a, env) { eval(nd.b, env) } else { eval(nd.c, env) }; },
         N_SETENUM => {
@@ -928,18 +757,17 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
     }
 }
 
-// An UNCHANGED argument (or a [A]_v subscript), split once into a mask of
-// state variables and a list of expressions (instance substitutions such as
-// [k ∈ K ↦ Attempt(k)]): ulist[u] = mask, ulist[u+1] = count, then the nodes.
-// Constant expressions are dropped: they never change.
+// An UNCHANGED argument (or a [A]_v subscript), split once into a 256-bit VMask index
+// (`umasks[ulist[u]]`) and a list of expressions: ulist[u] = mask idx, ulist[u+1] = count, then nodes.
 var ulist: i64[>..] = [];
-var umask: u64 = 0;
+var umasks: VMask[>..] = [];
+var umask = vm_zero();
 // Through definitions and substitutions the parts are closed (no bound names):
 // such an expression is stored as -(node + 1) and evaluated with env -1.
 recursive fn unchanged_walk(n: i64, closed: bool) {
     let k = nodes[n].k;
     if nodes[n].isk == 1 { return; }
-    if k == N_VAR { umask |= 1 << (nodes[n].a as! u64); return; }
+    if k == N_VAR { vm_set(umask, nodes[n].a); return; }
     if k == N_TUPLE { for i in 0..nodes[n].n { unchanged_walk(kid(n, i), closed); } return; }
     if k == N_SUBST { unchanged_walk(nodes[n].a, true); return; }
     if k == N_DEF { unchanged_walk(defs[nodes[n].a].body, true); return; }
@@ -949,11 +777,13 @@ recursive fn unchanged_walk(n: i64, closed: bool) {
 fn unchanged_info(n: i64) -> i64 {
     if nodes[n].cache < 0 {
         let sub = if nodes[n].k == N_BOXACT { nodes[n].b } else { nodes[n].a };
-        umask = 0;
+        umask = vm_zero();
         let mark = tmp.len;
         unchanged_walk(sub, false);
+        let midx = umasks.len;
+        umasks.push(umask);
         nodes[n].cache = ulist.len;
-        ulist.push(umask as! i64);
+        ulist.push(midx);
         ulist.push(tmp.len - mark);
         for i in mark..tmp.len { ulist.push(tmp[i]); }
         tmp.resize(mark);
@@ -962,9 +792,9 @@ fn unchanged_info(n: i64) -> i64 {
 }
 // With every variable assigned: does the step leave the argument unchanged?
 recursive fn unchanged_holds(u: i64, env: i64) -> bool {
-    let m = ulist[u] as! u64;
+    let m = umasks[ulist[u]];
     for v in 0..nv {
-        if (m >> (v as! u64)) & 1 == 0 { continue; }
+        if !vm_has(m, v) { continue; }
         if nxt[v] < 0 { fail(0, "UNCHANGED of an unassigned variable"); }
         if nxt[v] != cur[v] { return false; }
     }

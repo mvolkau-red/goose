@@ -563,3 +563,301 @@ fn rt_seq_subseq(x: i64, lo: i64, hi: i64) -> i64 {
     }
     return mk_fun(mark);
 }
+
+
+// ---- Fixed 256-variable zero-alloc bitmask (lifts the 63-variable u64 limit) ----
+const MAX_TLA_VARS: i64 = 256;
+
+struct VMask {
+    w: u64[4] = [0; 4],
+}
+
+pure fn vm_zero() -> VMask { return VMask { w: [0; 4] }; }
+
+pure fn vm_all(n: i64) -> VMask {
+    var m = VMask { w: [0; 4] };
+    for v in 0..n { m.w[v >> 6] |= (1 as u64) << ((v & 63) as! u64); }
+    return m;
+}
+
+pure fn vm_has(m: VMask, v: i64) -> bool {
+    return ((m.w[v >> 6] >> ((v & 63) as! u64)) & 1) != 0;
+}
+
+fn vm_set(m: VMask&, v: i64) {
+    m.w[v >> 6] |= (1 as u64) << ((v & 63) as! u64);
+}
+
+fn vm_clr(m: VMask&, v: i64) {
+    m.w[v >> 6] &= ~((1 as u64) << ((v & 63) as! u64));
+}
+
+pure fn vm_or(a: VMask, b: VMask) -> VMask {
+    return VMask { w: [a.w[0] | b.w[0], a.w[1] | b.w[1], a.w[2] | b.w[2], a.w[3] | b.w[3]] };
+}
+
+pure fn vm_and(a: VMask, b: VMask) -> VMask {
+    return VMask { w: [a.w[0] & b.w[0], a.w[1] & b.w[1], a.w[2] & b.w[2], a.w[3] & b.w[3]] };
+}
+
+pure fn vm_andnot(a: VMask, b: VMask) -> VMask {
+    return VMask { w: [a.w[0] & ~b.w[0], a.w[1] & ~b.w[1], a.w[2] & ~b.w[2], a.w[3] & ~b.w[3]] };
+}
+
+pure fn vm_any(m: VMask) -> bool {
+    return (m.w[0] | m.w[1] | m.w[2] | m.w[3]) != 0;
+}
+
+pure fn vm_eq(a: VMask, b: VMask) -> bool {
+    return a.w[0] == b.w[0] && a.w[1] == b.w[1] && a.w[2] == b.w[2] && a.w[3] == b.w[3];
+}
+
+// ---- Shared runtime helpers for interpreter & compiled Tier-1/Tier-2 checkers ----
+
+// Returns (value, err) where err == 0 ok, -1 negative exponent, -2 32-bit overflow.
+pure fn rt_pow(a: i64, b: i64) -> i64, i64 {
+    if b < 0 { return 0, -1; }
+    var res: i64 = 1;
+    var base = a;
+    var exp = b;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            res *= base;
+            if res < -2147483648 || res > 2147483647 { return 0, -2; }
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base *= base;
+            if base < -2147483648 || base > 2147483647 { return 0, -2; }
+        }
+    }
+    return res, 0;
+}
+
+fn rt_colongt(k: i64, v: i64) -> i64 {
+    let mark = tmp.len;
+    tmp.push(k);
+    tmp.push(v);
+    return mk_fun(mark);
+}
+
+fn rt_atat(a: i64, b: i64) -> i64 {
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    let mark = tmp.len;
+    for j in 0..vlen(a) / 2 {
+        tmp.push(velem(a, 2 * j));
+        tmp.push(velem(a, 2 * j + 1));
+    }
+    for j in 0..vlen(b) / 2 {
+        let k = velem(b, 2 * j);
+        if fun_at(a, k) < 0 {
+            tmp.push(k);
+            tmp.push(velem(b, 2 * j + 1));
+        }
+    }
+    return mk_fun(mark);
+}
+
+fn rt_circ(a: i64, b: i64) -> i64 {
+    if vk(a) == V_STR && vk(b) == V_STR { return rt_cat(a, b); }
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    let na = vlen(a) / 2;
+    let nb = vlen(b) / 2;
+    let mark = tmp.len;
+    for j in 1..na + 1 {
+        let v = fun_at(a, mk_int(j));
+        if v < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(j));
+        tmp.push(v);
+    }
+    for j in 1..nb + 1 {
+        let v = fun_at(b, mk_int(j));
+        if v < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(na + j));
+        tmp.push(v);
+    }
+    return mk_fun(mark);
+}
+
+fn rt_is_a_bag(x: i64) -> i64 {
+    if vk(x) != V_FUN { return v_false; }
+    for j in 0..vlen(x) / 2 {
+        let v = velem(x, 2 * j + 1);
+        if vk(v) != V_INT || vh[v].off <= 0 { return v_false; }
+    }
+    return v_true;
+}
+
+fn rt_bag_to_set(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let mark = tmp.len;
+    for j in 0..vlen(x) / 2 { tmp.push(velem(x, 2 * j)); }
+    return mk_set(mark);
+}
+
+fn rt_set_to_bag(x: i64) -> i64 {
+    if vk(x) != V_SET { return -1; }
+    let one = mk_int(1);
+    let mark = tmp.len;
+    for j in 0..vlen(x) {
+        tmp.push(velem(x, j));
+        tmp.push(one);
+    }
+    return mk_fun(mark);
+}
+
+fn rt_bag_in(e: i64, b: i64) -> i64 {
+    if vk(b) != V_FUN { return -1; }
+    return mk_bool(fun_at(b, e) >= 0);
+}
+
+fn rt_copies_in(e: i64, b: i64) -> i64 {
+    if vk(b) != V_FUN { return -1; }
+    let v = fun_at(b, e);
+    return if v < 0 { mk_int(0) } else { v };
+}
+
+fn rt_bag_card(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    var sum: i64 = 0;
+    for j in 0..vlen(x) / 2 {
+        let v = velem(x, 2 * j + 1);
+        if vk(v) != V_INT { return -1; }
+        sum += vh[v].off;
+    }
+    return mk_int(sum);
+}
+
+fn rt_bag_op(a: i64, b: i64, is_add: bool) -> i64 {
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    let na = vlen(a) / 2;
+    let nb = vlen(b) / 2;
+    let mark = tmp.len;
+    var i: i64 = 0;
+    var j: i64 = 0;
+    while i < na || j < nb {
+        let ka = if i < na { velem(a, 2 * i) } else { 9223372036854775807 };
+        let kb = if j < nb { velem(b, 2 * j) } else { 9223372036854775807 };
+        if ka == kb {
+            let va = velem(a, 2 * i + 1);
+            let vb = velem(b, 2 * j + 1);
+            if vk(va) != V_INT || vk(vb) != V_INT { tmp.resize(mark); return -1; }
+            let c = if is_add { vh[va].off + vh[vb].off } else { vh[va].off - vh[vb].off };
+            if c > 0 { tmp.push(ka); tmp.push(mk_int(c)); }
+            i += 1; j += 1;
+        } else if ka < kb {
+            tmp.push(ka);
+            tmp.push(velem(a, 2 * i + 1));
+            i += 1;
+        } else {
+            if is_add {
+                tmp.push(kb);
+                tmp.push(velem(b, 2 * j + 1));
+            }
+            j += 1;
+        }
+    }
+    return mk_fun(mark);
+}
+
+fn rt_bag_sqsubseteq(a: i64, b: i64) -> i64 {
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    for i in 0..vlen(a) / 2 {
+        let ka = velem(a, 2 * i);
+        let va = velem(a, 2 * i + 1);
+        let vb = fun_at(b, ka);
+        if vk(va) != V_INT { return -1; }
+        if vb < 0 { return v_false; }
+        if vk(vb) != V_INT { return -1; }
+        if vh[va].off > vh[vb].off { return v_false; }
+    }
+    return v_true;
+}
+
+fn rt_bag_union(x: i64) -> i64 {
+    if vk(x) != V_SET { return -1; }
+    var ks: i64[>..] = [];
+    var cs: i64[>..] = [];
+    for j in 0..vlen(x) {
+        let b = velem(x, j);
+        if vk(b) != V_FUN { return -1; }
+        for i in 0..vlen(b) / 2 {
+            let k0 = velem(b, 2 * i);
+            let v0 = velem(b, 2 * i + 1);
+            if vk(v0) != V_INT { return -1; }
+            let c0 = vh[v0].off;
+            var found = false;
+            for q in 0..ks.len {
+                if ks[q] == k0 { cs[q] += c0; found = true; break; }
+            }
+            if !found { ks.push(k0); cs.push(c0); }
+        }
+    }
+    let mark = tmp.len;
+    for q in 0..ks.len {
+        if cs[q] > 0 { tmp.push(ks[q]); tmp.push(mk_int(cs[q])); }
+    }
+    return mk_fun(mark);
+}
+
+fn rt_subbag(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let nb = vlen(x) / 2;
+    var lim: i64[>..] = [];
+    var cnt: i64[>..] = [];
+    var total: i64 = 1;
+    for j in 0..nb {
+        let v0 = velem(x, 2 * j + 1);
+        if vk(v0) != V_INT || vh[v0].off < 0 { return -1; }
+        let c0 = vh[v0].off;
+        lim.push(c0);
+        cnt.push(0);
+        total *= (c0 + 1);
+        if total > 1000000 { return -2; }
+    }
+    var out: i64[>..] = [];
+    loop {
+        let fm = tmp.len;
+        for j in 0..nb {
+            if cnt[j] > 0 { tmp.push(velem(x, 2 * j)); tmp.push(mk_int(cnt[j])); }
+        }
+        out.push(mk_fun(fm));
+        var i = nb - 1;
+        while i >= 0 {
+            cnt[i] += 1;
+            if cnt[i] <= lim[i] { break; }
+            cnt[i] = 0;
+            i -= 1;
+        }
+        if i < 0 { break; }
+    }
+    let mark = tmp.len;
+    for b in out { tmp.push(b); }
+    return mk_set(mark);
+}
+
+// Prints a TLC ALIAS value (record fields or plain value) identically for interpreter & compiled checkers.
+fn print_alias_val(av: i64) {
+    if vk(av) == V_FUN {
+        for j in 0..vlen(av) / 2 {
+            let kf = velem(av, 2 * j);
+            let vf = velem(av, 2 * j + 1);
+            outb.clear();
+            fmt(vf);
+            if vk(kf) == V_STR {
+                print("/\\ ", sbytes[vh[kf].off..vh[kf].off + vh[kf].len], " = ", outb);
+            } else {
+                var kb: u8[>..] = [];
+                let om = outb.len;
+                fmt(kf);
+                kb.append(outb[om..]);
+                outb.resize(om);
+                print("/\\ ", kb, " = ", outb);
+            }
+        }
+    } else {
+        outb.clear();
+        fmt(av);
+        print("/\\ ALIAS = ", outb);
+    }
+}

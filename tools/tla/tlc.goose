@@ -19,9 +19,9 @@ import vals, front, interp, engine;
 
 // ---------------------------------------------------------------- actions
 // Successors from a continuation stack (TLC's getNextStates with pending conjuncts).
-fn unassigned_mask() -> u64 {
-    var m: u64 = 0;
-    for v in 0..nv { if nxt[v] < 0 { m |= 1 << (v as! u64); } }
+fn unassigned_mask() -> VMask {
+    var m = vm_zero();
+    for v in 0..nv { if nxt[v] < 0 { vm_set(m, v); } }
     return m;
 }
 
@@ -124,28 +124,28 @@ recursive fn act(n: i64, env: i64) {
     }
     if k == N_UNCHANGED {
         let u = unchanged_info(n);
-        let m = ulist[u] as! u64;
+        let m = umasks[ulist[u]];
         for v in 0..nv {
-            if (m >> (v as! u64)) & 1 == 1 && nxt[v] >= 0 && nxt[v] != cur[v] { return; }
+            if vm_has(m, v) && nxt[v] >= 0 && nxt[v] != cur[v] { return; }
         }
-        var set: u64 = 0;
+        var set = vm_zero();
         for v in 0..nv {
-            if (m >> (v as! u64)) & 1 == 1 && nxt[v] < 0 { nxt[v] = cur[v]; set |= 1 << (v as! u64); }
+            if vm_has(m, v) && nxt[v] < 0 { nxt[v] = cur[v]; vm_set(set, v); }
         }
         var ok = true;
         for i in 0..ulist[u + 1] {
             let x = ulist[u + 2 + i];
             let e = if x < 0 { -x - 1 } else { x };
             let e_env = if x < 0 { -1 } else { env };
-            if enabled_mode && (read_mask(e) & unassigned_mask()) != 0 { continue; }
+            if enabled_mode && vm_any(vm_and(read_mask(e), unassigned_mask())) { continue; }
             if eval(e, e_env) != eval_primed(e, e_env) { ok = false; break; }
         }
         if ok { cont(); }
-        for v in 0..nv { if (set >> (v as! u64)) & 1 == 1 { nxt[v] = -1; } }
+        for v in 0..nv { if vm_has(set, v) { nxt[v] = -1; } }
         return;
     }
     // shortcut: under ENABLED, a conjunct reading an unassigned primed variable is taken as satisfiable (matches TLC).
-    if enabled_mode && (prime_mask(n) & unassigned_mask()) != 0 { cont(); return; }
+    if enabled_mode && vm_any(vm_and(prime_mask(n), unassigned_mask())) { cont(); return; }
     if eval_bool(n, env) { cont(); }
 }
 
@@ -329,28 +329,7 @@ recursive fn hook_alias(row: i64[:]) -> bool {
     initmode = save_init;
     for v in 0..nv { cur[v] = sv[v]; }
     cur_ver += 1;
-    if vk(av) == V_FUN {
-        for j in 0..vlen(av) / 2 {
-            let kf = velem(av, 2 * j);
-            let vf = velem(av, 2 * j + 1);
-            outb.clear();
-            fmt(vf);
-            if vk(kf) == V_STR {
-                print("/\\ ", sbytes[vh[kf].off..vh[kf].off + vh[kf].len], " = ", outb);
-            } else {
-                var kb: u8[>..] = [];
-                let om = outb.len;
-                fmt(kf);
-                kb.append(outb[om..]);
-                outb.resize(om);
-                print("/\\ ", kb, " = ", outb);
-            }
-        }
-    } else {
-        outb.clear();
-        fmt(av);
-        print("/\\ ALIAS = ", outb);
-    }
+    print_alias_val(av);
     return true;
 }
 
@@ -633,7 +612,7 @@ fn main() {
     load_temporal();
     live_checks = lps.len;
     if symmetry_def >= 0 && live_checks > 0 {
-        fail(0, "SYMMETRY reduction is unsound under temporal liveness properties (PROPERTIES); check safety and liveness separately");
+        eprint("Warning: SYMMETRY reduction is unsound under temporal liveness properties (PROPERTIES); results may be incomplete.\n");
     }
     live_fair = lfs.len;
     sometimes_count = sometimes_defs.len;

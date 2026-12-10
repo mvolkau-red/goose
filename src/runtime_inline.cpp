@@ -135,10 +135,18 @@ R"GSRT(/* Configuration; all overridable from the compile command line. */
 #define GS_MAX_STACKS 1024
 #endif
 #ifndef GS_STACK_RESERVE
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_RESERVE (4ull << 20)     /* Fixed partition per stack on WASI (wasm32). */
+#else
 #define GS_STACK_RESERVE (2048ull << 20)  /* Address space reserved per stack. */
 #endif
+#endif
 #ifndef GS_STACK_GAP
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_GAP 0ull
+#else
 #define GS_STACK_GAP (1ull << 20)   /* Unmapped tail so runaway growth aborts. */
+#endif
 #endif
 /* The address space the program means to spend on data stack regions over
    every thread program at once, which is what caps hardware_threads()
@@ -146,7 +154,11 @@ R"GSRT(/* Configuration; all overridable from the compile command line. */
    worker's. Not enforced at reservation; what the platform refuses is
    retried smaller (gs_reserve_region). */
 #ifndef GS_STACK_BUDGET
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_BUDGET (1024ull << 20)
+#else
 #define GS_STACK_BUDGET (32ull << 40)
+#endif
 #endif
 #ifndef GS_STACK_STATS
 #define GS_STACK_STATS 0    /* 1: each thread program reports its stack use as it ends. */
@@ -186,7 +198,7 @@ R"GSRT(#ifdef _MSC_VER
 #endif
 
 )GSRT"
-R"GSRT(#if GS_NEED_THREADS
+R"GSRT(#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 #ifdef _MSC_VER
 #define GS_TLS __declspec(thread)
 #else
@@ -1320,7 +1332,7 @@ static void gs_rt_stats(void) {
 }
 
 )GSRT"
-R"GSRT(#if GS_NEED_THREADS
+R"GSRT(#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 /* A worker's thread program: its entry thunk opens the stack block, whose
    count the compiler knows, and allocates the globals instance. */
 static void gs_thread_run(void (*entry)(uint8_t *), uint8_t *args) {
@@ -1606,8 +1618,9 @@ R"GSRT(/* Ends the process with `code`, its streams flushed: exit() and every
 static GS_NORETURN void gs_end(int code);
 
 )GSRT"
-R"GSRT(#include <setjmp.h>
-#include <stdarg.h>
+R"GSRT(#include <stdarg.h>
+#if !defined(__wasi__) && !defined(__wasm__)
+#include <setjmp.h>
 /* No abort is raised in a signal handler, so the jump leaves the signal
    state alone. */
 #ifdef _WIN32
@@ -1616,6 +1629,7 @@ R"GSRT(#include <setjmp.h>
 #else
 #define gs_setjmp(b)  _setjmp(b)
 #define gs_longjmp    _longjmp
+#endif
 #endif
 
 )GSRT"
@@ -1627,12 +1641,14 @@ R"GSRT(GS_API GS_NORETURN void gs_panic(const char *msg) {
 )GSRT"
 R"GSRT(/* Where an abort in a contained worker returns to (gs_run_contained), and
    the message it leaves there for thread_wait; NULL on every other thread. */
+#if !defined(__wasi__) && !defined(__wasm__)
 typedef struct {
     jmp_buf jump;
     uint8_t *msg;
     int64_t len;
 } gs_contained;
 static GS_TLS gs_contained *gs_contain;
+#endif
 
 )GSRT"
 R"GSRT(/* The end of a failed check or abort(msg) (§9.3), whose message is `len`
@@ -1655,7 +1671,9 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
     int64_t loc = file ? snprintf(NULL, 0, " (%s:%d)\n", file, line) : 1;
     uint8_t *text = (uint8_t *)malloc((size_t)(pre + len + loc + 1));
     if (!text) {
+#if !defined(__wasi__) && !defined(__wasm__)
         if (gs_contain) gs_panic("out of memory recording an aborted thread");
+#endif
         fputs(lead, stderr);
         fwrite(msg, 1, (size_t)len, stderr);
         if (file) fprintf(stderr, " (%s:%d)\n", file, line);
@@ -1666,12 +1684,14 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
     if (len) memcpy(text + pre, msg, (size_t)len);
     if (file) snprintf((char *)text + pre + len, (size_t)loc + 1, " (%s:%d)\n", file, line);
     else memcpy(text + pre + len, "\n", 2);
+#if !defined(__wasi__) && !defined(__wasm__)
     if (gs_contain) {
         memmove(text, text + pre, (size_t)(len + loc - 1));
         gs_contain->msg = text;
         gs_contain->len = len + loc - 1;
         gs_longjmp(gs_contain->jump, 1);
     }
+#endif
     fwrite(text, 1, (size_t)(pre + len + loc), stderr);
     free(text);
 #ifdef GS_HOSTED_JIT
@@ -2066,6 +2086,43 @@ static GS_NORETURN void gs_park(void) {
 }
 
 )GSRT"
+R"GSRT(#elif defined(__wasi__) || defined(__wasm__)
+
+)GSRT"
+R"GSRT(static size_t gs_page_size = 65536;
+
+)GSRT"
+R"GSRT(static size_t gs_os_page_size(void) { return 65536; }
+static void gs_regions_init(void) { gs_page_size = 65536; }
+static void gs_native_stack_init(void) {}
+static void gs_native_stack_free(void) {}
+static void gs_fault_uninstall(void) {}
+
+)GSRT"
+R"GSRT(static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+    (void)usable;
+    return (uint8_t *)calloc(1, size);
+}
+
+)GSRT"
+R"GSRT(static void gs_release_region(const gs_region *r) {
+    free(r->base);
+}
+
+)GSRT"
+R"GSRT(static int gs_end_first(void) {
+    static int ended;
+    if (ended) return 0;
+    ended = 1;
+    return 1;
+}
+
+)GSRT"
+R"GSRT(static GS_NORETURN void gs_park(void) {
+    _Exit(1);
+}
+
+)GSRT"
 R"GSRT(#else  /* posix */
 
 )GSRT"
@@ -2415,6 +2472,10 @@ R"GSRT(/* Returns the pages [start, start + len) of one region to the OS, which
 static int gs_discard_pages(uintptr_t start, size_t len) {
 #ifdef _WIN32
     return VirtualFree((void *)start, len, MEM_DECOMMIT) != 0;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)start;
+    (void)len;
+    return 1;
 #elif defined(__APPLE__)
     return mmap((void *)start, len, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
@@ -4067,6 +4128,8 @@ static int64_t gs_os_threads(void) {
     GetSystemInfo(&si);
     return (int64_t)si.dwNumberOfProcessors;
 }
+#elif defined(__wasi__) || defined(__wasm__)
+static int64_t gs_os_threads(void) { return 1; }
 #else
 #include <unistd.h>
 #ifdef __linux__
@@ -4119,7 +4182,7 @@ R"GSRT(GS_API void gs_stack_stats(int64_t stacks) {
 }
 
 )GSRT"
-R"GSRT(#if GS_NEED_THREADS
+R"GSRT(#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 
 )GSRT"
 R"GSRT(#ifdef _WIN32
@@ -5161,7 +5224,7 @@ R"GSRT(/* The records of the thread programs that aborted go with the program
    gets ids and thread_wait answers of its own; then main's part
    (gs_rt_release). */
 GS_API void gs_rt_stop(void) {
-#if GS_NEED_THREADS
+#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
     gs_mutex_lock(&gs_threads_mutex);
     if (gs_threads) {
         gs_mutex_unlock(&gs_threads_mutex);
@@ -5820,18 +5883,21 @@ R"GSRT(/* Goose runtime: the OS primitives behind stdlib/os.goose (spec §7.10),
    this follows. */
 
 )GSRT"
-R"GSRT(#include <time.h>
+R"GSRT(#include <limits.h>
+#include <time.h>
 #ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if !defined(__wasi__) && !defined(__wasm__)
 #include <dlfcn.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -6129,10 +6195,12 @@ GS_API uint8_t gs_os_write_file_atomic(sl_u8 path, sl_u8 data) {
             if (errno == EEXIST) continue;
             return 0;
         }
+#if !defined(__wasi__) && !defined(__wasm__)
         /* The permissions of the file it replaces, which write_file leaves
            as they are, rather than the umask's. */
         struct stat st;
         if (stat(p, &st) == 0) ok = fchmod(fd, st.st_mode & 0777) == 0;
+#endif
         while (ok && left > 0) {
             ssize_t w = write(fd, d, left > (1 << 30) ? (size_t)1 << 30 : (size_t)left);
             if (w < 0 && errno == EINTR) continue;
@@ -6465,7 +6533,7 @@ R"GSRT(/* Spawns a child process from NUL-separated `argv_nul`, optional `cwd`,
    optional NUL-separated `KEY=VAL` `env_nul`, optional `timeout_ms` (> 0).
    Appends captured stdout/stderr into `out_stdout`/`out_stderr`.
    Returns child exit code (>= 0), -1 on spawn error, -2 on timeout. */
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__)
 extern char **environ;
 static char **gs_posix_build_envp(sl_u8 env_nul, char **owned_buf_out);
 #endif
@@ -6574,6 +6642,10 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
     CloseHandle(err_r);
     CloseHandle(pi.hProcess);
     return timed_out ? -2 : (int64_t)code;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)argv_nul; (void)cwd; (void)env_nul; (void)timeout_ms;
+    (void)out_stdout; (void)out_stderr;
+    return -1;
 #else
     /* Build NULL-terminated argv array. */
     size_t argc = 0, acap = 16;
@@ -6657,12 +6729,12 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
     for (size_t i = 0; i < argc; i++) free(argv[i]);
     free(argv);
     fcntl(outp[0], F_SETFL, fcntl(outp[0], F_GETFL) | O_NONBLOCK);
-    fcntl(errp[0], F_SETFL, fcntl(errp[0], F_GETFL) | O_NONBLOCK);
+)GSRT"
+R"GSRT(    fcntl(errp[0], F_SETFL, fcntl(errp[0], F_GETFL) | O_NONBLOCK);
     struct timespec ts0;
     clock_gettime(CLOCK_MONOTONIC, &ts0);
     int64_t start_ms = (int64_t)ts0.tv_sec * 1000 + ts0.tv_nsec / 1000000;
-)GSRT"
-R"GSRT(    int open_out = 1, open_err = 1, timed_out = 0;
+    int open_out = 1, open_err = 1, timed_out = 0;
     uint8_t buf[8192];
     while (open_out || open_err) {
         struct pollfd pfds[2];
@@ -6740,13 +6812,15 @@ R"GSRT(GS_API uint8_t gs_os_stat(sl_u8 path, int64_t *size_out, int64_t *mtime_n
 R"GSRT(GS_API int64_t gs_os_pid(void) {
 #ifdef _WIN32
     return (int64_t)GetCurrentProcessId();
+#elif defined(__wasi__) || defined(__wasm__)
+    return 1;
 #else
     return (int64_t)getpid();
 #endif
 }
 
 )GSRT"
-R"GSRT(#ifndef _WIN32
+R"GSRT(#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__)
 /* Build a merged NULL-terminated envp in the parent BEFORE fork() so the child
    never calls malloc()/setenv() after fork() (async-signal-safe in MT programs). */
 static char **gs_posix_build_envp(sl_u8 env_nul, char **owned_buf_out) {
@@ -6815,6 +6889,8 @@ static BOOL WINAPI gs_win_ctrl_handler(DWORD type) {
     if (type == CTRL_CLOSE_EVENT || type == CTRL_SHUTDOWN_EVENT) { InterlockedExchange(&gs_sig_caught, 15); return TRUE; }
     return FALSE;
 }
+#elif defined(__wasi__) || defined(__wasm__)
+static volatile int gs_sig_caught = 0;
 #else
 static volatile sig_atomic_t gs_sig_caught = 0;
 static void gs_posix_sig_handler(int sig) { gs_sig_caught = sig; }
@@ -6826,6 +6902,8 @@ R"GSRT(GS_API void gs_os_signal_init(void) {
     InterlockedExchange(&gs_sig_caught, 0);
     if (InterlockedCompareExchange(&gs_sig_installed, 1, 0) == 0)
         SetConsoleCtrlHandler(gs_win_ctrl_handler, TRUE);
+#elif defined(__wasi__) || defined(__wasm__)
+    gs_sig_caught = 0;
 #else
     gs_sig_caught = 0;
     struct sigaction sa;
@@ -6919,6 +6997,9 @@ R"GSRT(GS_API uint64_t gs_os_mmap_open(sl_u8 path, int64_t *len_out) {
     if (!view) return 0;
     if (len_out) *len_out = (int64_t)li.QuadPart;
     return (uint64_t)(uintptr_t)view;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)len_out;
+    return 0;
 #else
     int fd = open(p, O_RDONLY);
     if (fd < 0) return 0;
@@ -6942,6 +7023,8 @@ R"GSRT(GS_API void gs_os_mmap_close(uint64_t base, int64_t len) {
     if (!base || len <= 0 || base == (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel) return;
 #ifdef _WIN32
     UnmapViewOfFile((LPCVOID)(uintptr_t)base);
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)base; (void)len;
 #else
     munmap((void *)(uintptr_t)base, (size_t)len);
 #endif
@@ -7031,6 +7114,10 @@ R"GSRT(GS_API int64_t gs_os_spawn(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul) {
     ch->in_w = in_w;
     ch->out_r = out_r;
     return (int64_t)(uintptr_t)ch;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)cwd; (void)env_nul;
+    free(ch);
+    return 0;
 #else
     signal(SIGPIPE, SIG_IGN);
     char *abuf = (char *)malloc((size_t)argv_nul.len + 1);
@@ -7198,6 +7285,10 @@ R"GSRT(static int64_t gs_os_child_finish(int64_t h, int do_kill) {
     CloseHandle(ch->proc);
     free(ch);
     return (int64_t)code;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)do_kill;
+    free(ch);
+    return -1;
 #else
     if (ch->in_w >= 0) close(ch->in_w);
     if (ch->out_r >= 0) close(ch->out_r);
@@ -7304,6 +7395,10 @@ R"GSRT(/* fgetc takes the stream's lock for every byte; read_line takes it once
 #define gs_os_lock_stdin() _lock_file(stdin)
 #define gs_os_unlock_stdin() _unlock_file(stdin)
 #define gs_os_getc_stdin() _getc_nolock(stdin)
+#elif defined(__wasi__) || defined(__wasm__)
+#define gs_os_lock_stdin() ((void)0)
+#define gs_os_unlock_stdin() ((void)0)
+#define gs_os_getc_stdin() getc(stdin)
 #else
 #define gs_os_lock_stdin() flockfile(stdin)
 #define gs_os_unlock_stdin() funlockfile(stdin)
@@ -7821,6 +7916,10 @@ R"GSRT(GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbi
                      spelling, (unsigned)GetLastError());
             gs_panic(msg);
         }
+#elif defined(__wasi__) || defined(__wasm__)
+        (void)binds; (void)nbinds;
+        snprintf(msg, sizeof msg, "cannot load %s: dynamic loading is unsupported on WASI", libs[l].name);
+        gs_panic(msg);
 #else
         void *h = dlopen(spelling, RTLD_NOW | RTLD_LOCAL);
         if (!h) {
@@ -7830,6 +7929,7 @@ R"GSRT(GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbi
             gs_panic(msg);
         }
 #endif
+#if !defined(__wasi__) && !defined(__wasm__)
         for (int64_t b = 0; b < nbinds; b++) {
             if (binds[b].lib != l) continue;
 #ifdef _WIN32
@@ -7844,6 +7944,7 @@ R"GSRT(GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbi
             }
             *binds[b].slot = f;
         }
+#endif
     }
 }
 

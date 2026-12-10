@@ -28,6 +28,8 @@ static int64_t gs_os_threads(void) {
     GetSystemInfo(&si);
     return (int64_t)si.dwNumberOfProcessors;
 }
+#elif defined(__wasi__) || defined(__wasm__)
+static int64_t gs_os_threads(void) { return 1; }
 #else
 #include <unistd.h>
 #ifdef __linux__
@@ -77,7 +79,7 @@ GS_API void gs_stack_stats(int64_t stacks) {
             cap);
 }
 
-#if GS_NEED_THREADS
+#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 
 #ifdef _WIN32
 
@@ -1053,7 +1055,7 @@ GS_API int64_t gs_worker_id(void) { return gs_current_thread_id; }
    gets ids and thread_wait answers of its own; then main's part
    (gs_rt_release). */
 GS_API void gs_rt_stop(void) {
-#if GS_NEED_THREADS
+#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
     gs_mutex_lock(&gs_threads_mutex);
     if (gs_threads) {
         gs_mutex_unlock(&gs_threads_mutex);

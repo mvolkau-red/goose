@@ -40,8 +40,9 @@ static const char *gs_errmsgs[] = {
    instead. */
 static GS_NORETURN void gs_end(int code);
 
-#include <setjmp.h>
 #include <stdarg.h>
+#if !defined(__wasi__) && !defined(__wasm__)
+#include <setjmp.h>
 /* No abort is raised in a signal handler, so the jump leaves the signal
    state alone. */
 #ifdef _WIN32
@@ -51,6 +52,7 @@ static GS_NORETURN void gs_end(int code);
 #define gs_setjmp(b)  _setjmp(b)
 #define gs_longjmp    _longjmp
 #endif
+#endif
 
 GS_API GS_NORETURN void gs_panic(const char *msg) {
     fprintf(stderr, "goose runtime error: %s\n", msg);
@@ -59,12 +61,14 @@ GS_API GS_NORETURN void gs_panic(const char *msg) {
 
 /* Where an abort in a contained worker returns to (gs_run_contained), and
    the message it leaves there for thread_wait; NULL on every other thread. */
+#if !defined(__wasi__) && !defined(__wasm__)
 typedef struct {
     jmp_buf jump;
     uint8_t *msg;
     int64_t len;
 } gs_contained;
 static GS_TLS gs_contained *gs_contain;
+#endif
 
 /* The end of a failed check or abort(msg) (§9.3), whose message is `len`
    bytes at `msg` and the location after it. A contained worker's keeps the
@@ -86,7 +90,9 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
     int64_t loc = file ? snprintf(NULL, 0, " (%s:%d)\n", file, line) : 1;
     uint8_t *text = (uint8_t *)malloc((size_t)(pre + len + loc + 1));
     if (!text) {
+#if !defined(__wasi__) && !defined(__wasm__)
         if (gs_contain) gs_panic("out of memory recording an aborted thread");
+#endif
         fputs(lead, stderr);
         fwrite(msg, 1, (size_t)len, stderr);
         if (file) fprintf(stderr, " (%s:%d)\n", file, line);
@@ -97,12 +103,14 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
     if (len) memcpy(text + pre, msg, (size_t)len);
     if (file) snprintf((char *)text + pre + len, (size_t)loc + 1, " (%s:%d)\n", file, line);
     else memcpy(text + pre + len, "\n", 2);
+#if !defined(__wasi__) && !defined(__wasm__)
     if (gs_contain) {
         memmove(text, text + pre, (size_t)(len + loc - 1));
         gs_contain->msg = text;
         gs_contain->len = len + loc - 1;
         gs_longjmp(gs_contain->jump, 1);
     }
+#endif
     fwrite(text, 1, (size_t)(pre + len + loc), stderr);
     free(text);
 #ifdef GS_HOSTED_JIT
@@ -461,6 +469,36 @@ static GS_NORETURN void gs_park(void) {
     for (;;) Sleep(INFINITE);
 }
 
+#elif defined(__wasi__) || defined(__wasm__)
+
+static size_t gs_page_size = 65536;
+
+static size_t gs_os_page_size(void) { return 65536; }
+static void gs_regions_init(void) { gs_page_size = 65536; }
+static void gs_native_stack_init(void) {}
+static void gs_native_stack_free(void) {}
+static void gs_fault_uninstall(void) {}
+
+static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+    (void)usable;
+    return (uint8_t *)calloc(1, size);
+}
+
+static void gs_release_region(const gs_region *r) {
+    free(r->base);
+}
+
+static int gs_end_first(void) {
+    static int ended;
+    if (ended) return 0;
+    ended = 1;
+    return 1;
+}
+
+static GS_NORETURN void gs_park(void) {
+    _Exit(1);
+}
+
 #else  /* posix */
 
 #include <sys/mman.h>
@@ -788,6 +826,10 @@ GS_API void gs_cols_release(int mark) { gs_ncolnotes = mark; }
 static int gs_discard_pages(uintptr_t start, size_t len) {
 #ifdef _WIN32
     return VirtualFree((void *)start, len, MEM_DECOMMIT) != 0;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)start;
+    (void)len;
+    return 1;
 #elif defined(__APPLE__)
     return mmap((void *)start, len, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;

@@ -337,7 +337,7 @@ fn sym_load(ps: i64) -> const u8[:] {
     return "";
 }
 
-fn state_fp(s: i64[:]) -> u64 {
+recursive fn state_fp(s: i64[:]) -> u64 {
     let vh_fp = hook_view();
     if vh_fp != 0 { return vh_fp | 1; }
     let sf_fp = hook_sym_fp(s);
@@ -436,15 +436,19 @@ struct ShardReport { wid: i64, kind: i64, gen: i64, distinct: i64, max_depth: i6
                      sent: i64, recv: i64, some_hit: u64, vio_kind: i64, vio_rule: i64, vstate: u32[] }
 
 fn shard_flush_peer(ow: i64) {
-    let cnt = shard_out_cnt[ow];
-    if cnt == 0 { return; }
-    let stride = 3 + nv;
-    let base = ow * SHARD_BATCH * stride;
-    let _ = mput(shard_peers[ow], ShardMsg {
-        kind: 0, count: cnt, words: shard_out_buf[base..base + cnt * stride]
-    });
-    shard_sent += cnt;
-    shard_out_cnt[ow] = 0;
+    #if TARGET_OS != "wasi" {
+        let cnt = shard_out_cnt[ow];
+        if cnt == 0 { return; }
+        let stride = 3 + nv;
+        let base = ow * SHARD_BATCH * stride;
+        let _ = mput(shard_peers[ow], ShardMsg {
+            kind: 0, count: cnt, words: shard_out_buf[base..base + cnt * stride]
+        });
+        shard_sent += cnt;
+        shard_out_cnt[ow] = 0;
+    } else {
+        let _ = ow;
+    }
 }
 
 fn shard_route(ow: i64, fp: u64, d: i64) {
@@ -580,6 +584,7 @@ fn encode_values(from: i64, out: u32[>..]&) {
     }
 }
 
+#if TARGET_OS != "wasi" {
 thread_fn worker(wid: i64) {
     let base = vh.len;   // the snapshot: ids below it are main's ids too
     var sent = base;
@@ -627,6 +632,7 @@ thread_fn worker(wid: i64) {
                      vio_rule: vio_rule, vals: copy(vals), succ: copy(wout), vstate: copy(vs) });
         vio_kind = 0;   // reported; this worker carries on with later jobs across all BFS levels
     }
+}
 }
 
 // ---- main side
@@ -808,10 +814,12 @@ fn trace_and_exit(last: i64, what: const u8[:], st: i64[:]) {
 }
 
 fn stop_workers() {
-    for id in worker_ids {
-        let _ = mput(id, Job { first: 0, n: -1, has_pack: 0, has_delta: 0, rows: [] });
+    #if TARGET_OS != "wasi" {
+        for id in worker_ids {
+            let _ = mput(id, Job { first: 0, n: -1, has_pack: 0, has_delta: 0, rows: [] });
+        }
+        for id in worker_ids { thread_wait(id); }
     }
-    for id in worker_ids { thread_wait(id); }
     worker_ids.clear();
     worker_vh_sent.clear();
     worker_pack_ver.clear();
@@ -853,51 +861,53 @@ fn run_level(from: i64, to: i64, max_workers: i64) {
         }
         return;
     }
-    let chunk = max(8, min(65536, n / (workers * 4) + 1));
-    var jobs: i64 = 0;
-    var s = from;
-    while s < to {
-        let c = min(chunk, to - s);
-        let w = jobs % workers;
-        let has_pack = if pack_ver > worker_pack_ver[w] { 1 } else { 0 };
-        let has_delta = if vh.len > worker_vh_sent[w] { 1 } else { 0 };
-        let _ = mput(worker_ids[w], Job { first: s, n: c, has_pack: has_pack, has_delta: has_delta, rows: sts[s * row_words..(s + c) * row_words] });
-        if has_pack != 0 {
-            var pbits: u32[>..] = [];
-            for b in slot_bits { pbits.push(b as! u32); }
-            let _ = mput(worker_ids[w], PackSpec { bits: copy(pbits) });
-            worker_pack_ver[w] = pack_ver;
+    #if TARGET_OS != "wasi" {
+        let chunk = max(8, min(65536, n / (workers * 4) + 1));
+        var jobs: i64 = 0;
+        var s = from;
+        while s < to {
+            let c = min(chunk, to - s);
+            let w = jobs % workers;
+            let has_pack = if pack_ver > worker_pack_ver[w] { 1 } else { 0 };
+            let has_delta = if vh.len > worker_vh_sent[w] { 1 } else { 0 };
+            let _ = mput(worker_ids[w], Job { first: s, n: c, has_pack: has_pack, has_delta: has_delta, rows: sts[s * row_words..(s + c) * row_words] });
+            if has_pack != 0 {
+                var pbits: u32[>..] = [];
+                for b in slot_bits { pbits.push(b as! u32); }
+                let _ = mput(worker_ids[w], PackSpec { bits: copy(pbits) });
+                worker_pack_ver[w] = pack_ver;
+            }
+            if has_delta != 0 {
+                var dvals: u32[>..] = [];
+                encode_values(worker_vh_sent[w], dvals);
+                let _ = mput(worker_ids[w], ValDelta { vstart: worker_vh_sent[w], vals: copy(dvals) });
+                worker_vh_sent[w] = vh.len;
+            }
+            jobs += 1;
+            s += c;
         }
-        if has_delta != 0 {
-            var dvals: u32[>..] = [];
-            encode_values(worker_vh_sent[w], dvals);
-            let _ = mput(worker_ids[w], ValDelta { vstart: worker_vh_sent[w], vals: copy(dvals) });
-            worker_vh_sent[w] = vh.len;
-        }
-        jobs += 1;
-        s += c;
-    }
-    staged.clear();
-    stage_words.clear();
-    for j in 0..jobs { staged.push(Staged { here: false, wid: 0, vbase: 0, off: 0, len: 0 }); }
-    var next_job: i64 = 0;
-    for j in 0..jobs {
-        let b = mget<Batch>();
-        decode_values(xlat, b.wid, b.vbase, b.vfrom, b.vals);
-        generated += b.gen;
-        sometimes_hit |= b.some_hit;
-        if b.vio_kind != 0 {
-            var st: i64[>..] = [];
-            for sv in 0..b.vstate.len { st.push(slot_gid(b.wid, b.vbase, sv, b.vstate[sv])); }
-            offer_violation(b.vio_kind, b.vio_parent, b.vio_ord, b.vio_rule, st);
-        }
-        let jb = (b.first - from) / chunk;
-        staged[jb] = Staged { here: true, wid: b.wid, vbase: b.vbase, off: stage_words.len, len: b.succ.len };
-        stage_words.append(b.succ);
-        while next_job < jobs && staged[next_job].here {
-            let st = staged[next_job];
-            drain(stage_words[st.off..st.off + st.len], st.wid, st.vbase);
-            next_job += 1;
+        staged.clear();
+        stage_words.clear();
+        for j in 0..jobs { staged.push(Staged { here: false, wid: 0, vbase: 0, off: 0, len: 0 }); }
+        var next_job: i64 = 0;
+        for j in 0..jobs {
+            let b = mget<Batch>();
+            decode_values(xlat, b.wid, b.vbase, b.vfrom, b.vals);
+            generated += b.gen;
+            sometimes_hit |= b.some_hit;
+            if b.vio_kind != 0 {
+                var st: i64[>..] = [];
+                for sv in 0..b.vstate.len { st.push(slot_gid(b.wid, b.vbase, sv, b.vstate[sv])); }
+                offer_violation(b.vio_kind, b.vio_parent, b.vio_ord, b.vio_rule, st);
+            }
+            let jb = (b.first - from) / chunk;
+            staged[jb] = Staged { here: true, wid: b.wid, vbase: b.vbase, off: stage_words.len, len: b.succ.len };
+            stage_words.append(b.succ);
+            while next_job < jobs && staged[next_job].here {
+                let st = staged[next_job];
+                drain(stage_words[st.off..st.off + st.len], st.wid, st.vbase);
+                next_job += 1;
+            }
         }
     }
 }
@@ -929,6 +939,7 @@ fn shard_ingest(msg: ShardMsg&) {
     }
 }
 
+#if TARGET_OS != "wasi" {
 fn shard_send_report(kind: i64) {
     var vs: u32[>..] = [];
     for x in vio_state { vs.push(x as! u32); }
@@ -1039,6 +1050,7 @@ thread_fn shard_worker(wid: i64) {
         if handle_shard_msg(wmsg) != 0 { return; }
     }
 }
+}
 
 fn check_post_search() {
     for i in 0..sometimes_count {
@@ -1053,27 +1065,50 @@ fn check_post_search() {
     }
 }
 
+#if TARGET_OS != "wasi" {
 fn search_sharded(workers: i64, init_gen: i64) {
+    // Save unpacked initial states & clear large global tables before spawning workers
+    // so workers do not inherit 8x copies of main's `sts`, `parent`, `stab`, `wout`.
+    var init_u: u32[>..] = [];
+    unpack_into(0, nstates, init_u);
+    let n_init_local = nstates;
+    sts.clear(); parent.clear(); stab.clear(); stab_n = 0; wout.clear(); wseen.clear(); wseen_n = 0;
     var peers: i64[>..] = [];
     for w in 0..workers { peers.push(thread_spawn(shard_worker, w)); }
     for w in 0..workers {
         let _ = mput(peers[w], ShardInit { nw: workers, peers: copy(peers) });
     }
-    // Route initial states to their owning shards.
-    var init_u: u32[>..] = [];
-    unpack_into(0, nstates, init_u);
+    // Batch initial states per owning shard (`SHARD_BATCH`) instead of N individual 1-state messages.
+    let stride = 3 + nv;
+    var b_cnt: i64[>..] = [];
+    b_cnt.resize(workers, 0);
+    var b_buf: u32[>..] = [];
+    b_buf.resize(workers * SHARD_BATCH * stride, 0);
     var init_sent: i64 = 0;
-    for i in 0..nstates {
+    for i in 0..n_init_local {
         for v in 0..nv { nxt[v] = init_u[i * nv + v]; }
         let fp = state_fp(nxt);
         let ow = ((fp >> 33) as! i64) % workers;
-        var msg_w: u32[>..] = [];
-        msg_w.push((fp & 4294967295) as! u32);
-        msg_w.push((fp >> 32) as! u32);
-        msg_w.push(0);
-        for v in 0..nv { msg_w.push(nxt[v] as! u32); }
-        let _ = mput(peers[ow], ShardMsg { kind: 0, count: 1, words: copy(msg_w) });
+        let c = b_cnt[ow];
+        let base = (ow * SHARD_BATCH + c) * stride;
+        b_buf[base] = (fp & 4294967295) as! u32;
+        b_buf[base + 1] = (fp >> 32) as! u32;
+        b_buf[base + 2] = 0;
+        for v in 0..nv { b_buf[base + 3 + v] = nxt[v] as! u32; }
+        b_cnt[ow] = c + 1;
+        if c + 1 >= SHARD_BATCH {
+            let p0 = ow * SHARD_BATCH * stride;
+            let _ = mput(peers[ow], ShardMsg { kind: 0, count: SHARD_BATCH, words: b_buf[p0..p0 + SHARD_BATCH * stride] });
+            b_cnt[ow] = 0;
+        }
         init_sent += 1;
+    }
+    for ow in 0..workers {
+        if b_cnt[ow] > 0 {
+            let p0 = ow * SHARD_BATCH * stride;
+            let _ = mput(peers[ow], ShardMsg { kind: 0, count: b_cnt[ow], words: b_buf[p0..p0 + b_cnt[ow] * stride] });
+            b_cnt[ow] = 0;
+        }
     }
     var w_idle: bool[>..] = [];
     var w_sent: i64[>..] = [];
@@ -1169,13 +1204,36 @@ fn search_sharded(workers: i64, init_gen: i64) {
     print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");
     print("The depth of the complete state graph search is ", depth + 1, ".");
 }
+}
 
 // Initial states, then breadth first one level at a time (persistent mput/mget workers
 // live across all levels); prints TLC's summary lines.
 fn search(workers_asked: i64) {
-    let workers = if live_checks > 0 { 0 } else { workers_asked };
+    let workers = if live_checks > 0 || TARGET_OS == "wasi" { 0 } else { workers_asked };
     if workers > 0 { wseen_all = false; }
     pack_init();
+    var all_raw = raw_slot.len >= nv && nv > 0;
+    for s in 0..nv { if all_raw && !raw_slot[s] { all_raw = false; } }
+    let use_sharded = workers > 1 && live_checks == 0 && !trace_mode && emit_test_path.len == 0 && all_raw;
+    // Spawn persistent level-BFS workers BEFORE `hook_init()` populates `sts`/`parent`/`stab`/`wout`
+    // so workers do not inherit 8x deep copies of 1M+ initial states (post-spawn values sync via ValDelta).
+    worker_ids.clear();
+    worker_vh_sent.clear();
+    worker_pack_ver.clear();
+    xlat.clear();
+    #if TARGET_OS != "wasi" {
+        if workers > 0 && !use_sharded {
+            wseen.clear();
+            wseen_n = 0;
+            wseen_all = false;
+            worker_base = vh.len;
+            for w in 0..workers {
+                worker_ids.push(thread_spawn(worker, w));
+                worker_vh_sent.push(worker_base);
+                worker_pack_ver.push(pack_ver);
+            }
+        }
+    }
     initmode = true;
     cur_index = -1;
     hook_init();
@@ -1184,29 +1242,14 @@ fn search(workers_asked: i64) {
     offer_violation(vio_kind, vio_parent, vio_ord, vio_rule, vio_state);
     report_violation();
     drain(wout, 0, 9223372036854775807);
+    wout.clear();
     t_init = clock();
     n_init = nstates;
     print("Finished computing initial states: ", nstates, " distinct state(s) generated.");
-    var all_raw = raw_slot.len >= nv && nv > 0;
-    for s in 0..nv { if all_raw && !raw_slot[s] { all_raw = false; } }
-    if workers > 1 && live_checks == 0 && !trace_mode && emit_test_path.len == 0 && all_raw {
-        search_sharded(workers, generated);
-        return;
-    }
-    // Spawn persistent sharded workers ONCE for the whole BFS search.
-    worker_ids.clear();
-    worker_vh_sent.clear();
-    worker_pack_ver.clear();
-    xlat.clear();
-    if workers > 0 {
-        wseen.clear();
-        wseen_n = 0;
-        wseen_all = false;
-        worker_base = vh.len;
-        for w in 0..workers {
-            worker_ids.push(thread_spawn(worker, w));
-            worker_vh_sent.push(worker_base);
-            worker_pack_ver.push(pack_ver);
+    #if TARGET_OS != "wasi" {
+        if use_sharded {
+            search_sharded(workers, generated);
+            return;
         }
     }
     var depth: i64 = 0;

@@ -116,10 +116,18 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_MAX_STACKS 1024
 #endif
 #ifndef GS_STACK_RESERVE
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_RESERVE (4ull << 20)     /* Fixed partition per stack on WASI (wasm32). */
+#else
 #define GS_STACK_RESERVE (2048ull << 20)  /* Address space reserved per stack. */
 #endif
+#endif
 #ifndef GS_STACK_GAP
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_GAP 0ull
+#else
 #define GS_STACK_GAP (1ull << 20)   /* Unmapped tail so runaway growth aborts. */
+#endif
 #endif
 /* The address space the program means to spend on data stack regions over
    every thread program at once, which is what caps hardware_threads()
@@ -127,7 +135,11 @@ typedef double gs_f64 GS_ALIGN1;
    worker's. Not enforced at reservation; what the platform refuses is
    retried smaller (gs_reserve_region). */
 #ifndef GS_STACK_BUDGET
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_BUDGET (1024ull << 20)
+#else
 #define GS_STACK_BUDGET (32ull << 40)
+#endif
 #endif
 #ifndef GS_STACK_STATS
 #define GS_STACK_STATS 0    /* 1: each thread program reports its stack use as it ends. */
@@ -165,7 +177,7 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_INLINE inline
 #endif
 
-#if GS_NEED_THREADS
+#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 #ifdef _MSC_VER
 #define GS_TLS __declspec(thread)
 #else
@@ -1216,7 +1228,7 @@ static void gs_rt_stats(void) {
 #endif
 }
 
-#if GS_NEED_THREADS
+#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 /* A worker's thread program: its entry thunk opens the stack block, whose
    count the compiler knows, and allocates the globals instance. */
 static void gs_thread_run(void (*entry)(uint8_t *), uint8_t *args) {
