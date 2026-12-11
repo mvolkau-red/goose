@@ -1,6 +1,6 @@
-# Known deficiencies of the fork, 2026-12-09
+# Known deficiencies of the fork, 2026-12-11
 
-What is still missing, wrong, or weak in what was built on the `fork` branch (pruned of items shipped in Phases 11–21). Each line says where it showed up. Ordered by area; within an area, the most limiting first.
+What is still missing, wrong, or weak in what was built on the `fork` branch (pruned of items shipped in Phases 11–25). Each line says where it showed up. Ordered by area; within an area, the most limiting first.
 
 ## Comptime
 
@@ -18,12 +18,12 @@ What is still missing, wrong, or weak in what was built on the `fork` branch (pr
 ## Contracts and Z3
 
 1. **Calls are modular only where the callee has clauses.** Such a call judges the callee's `requires`, assumes its `ensures` (with `old(e)`), and forgets what its BCE effect summary names; a callee without clauses forgets every global and length (unless `pure fn`, which is modeled as an uninterpreted function).
-2. **Array contents and quantifiers are not modeled** (struct fields are not tracked symbolically either): clauses about contents (sortedness, membership) remain runtime checks and are tested via `--contracts-prop` / `--contracts-mutate`.
-3. **Loops are proved by one havocked pass.** Facts not stated as an `invariant` are lost; the prover infers no invariants.
+2. **Quantifiers are not modeled** (struct scalar fields and QF_ABV arrays are tracked symbolically in `src/z3prove.h`, but quantified clauses over contents such as sortedness remain runtime checks tested via `--contracts-prop` / `--contracts-mutate`).
+3. **Loops are proved by one havocked pass.** Facts not stated as an `invariant` are lost; bounded k-induction / Z3 Spacer CHC is scheduled for Phase 29A.
 4. **Overflow freedom is a goal only for `+`, `-`, `*`, `+=`, `-=`, `*=`, `++` and `--` on signed integers.** Unary minus and elementwise forms on structs and arrays keep their debug check.
 5. **Requires are judged per inlined copy.** A function's entry check is dropped when every call site proves the clause, except for external/thread entries or unmodeled call expressions.
-6. **Struct and type invariants are missing.** Sealed fields exist, but invariants are not automatically checked at every declaring-file exit.
-7. **Bounds proofs are opt-in outside contract functions (`--z3-bounds`)**, because of front-end time cost on large uncontracted programs.
+6. **Struct and type invariants are missing.** Sealed fields exist (`sealed struct` lands in Phase 26); automatic `invariant` preservation at declaring-file exits is scheduled for Phase 29A.
+7. **Bounds proofs are opt-in outside contract functions (`--z3-bounds`)**, because of front-end time cost on large uncontracted programs (Phase 26 adds `--bce-hot` + `--z3-bounds=hot` to focus Z3 strictly on hot loops).
 
 ## Ownership and sealed fields
 
@@ -37,8 +37,8 @@ What is still missing, wrong, or weak in what was built on the `fork` branch (pr
 1. **No chunk builtin and no proven-disjoint 2D indexing**, so `dst[y*W+x]` in `par for` is rejected (1D disjoint slices and `reduce(...)` with Z3-verified `@monoid`/`@associative`/`@commutative` work).
 2. **Nested `par for` is an error**, rather than degrading sequentially.
 3. **No growable locals inside a `par for` body**, and the loop variable is always `i64`.
-4. **No explicit portable vector types (`v4f32`/`v8i32`), SPMD, `par simd for`, or `target_clones`** (Phase 23+).
-5. **No GPU compute path:** GLSL kernel emission remains proposal-only.
+4. **No explicit portable vector types (`v4f32`/`v8i32`), SPMD, or `par simd for`** (`simd fn` already multi-versions AVX2/AVX-512 via `GS_SIMD_TARGET1`/`gs_cpuid`).
+5. **GPU compute path** (`packages/cuda_rt/` `dlopen` PTX + `stdlib/gpu.goose` + proven `abortfree` `@gpu_kernel` → PTX/GLSL) is scheduled for Phase 28.
 
 ## Stdlib and runtime
 
@@ -46,33 +46,20 @@ What is still missing, wrong, or weak in what was built on the `fork` branch (pr
 2. **`ordered_dictionary` and `string_dictionary` are `root struct`s** (cannot be nested inside containers or returned by value; no `remove_hashed` or arena compaction).
 3. **`stable_sort` allocates `n` elements.**
 4. **No dedicated hash for small integer keys** beyond default hash / SwissTable probes.
-5. **SIMD UTF-8 transcoding** is not yet implemented (`swar`, `bits`, `csv`, `json`, `http`, `eytzinger`, `radix_sort` are shipped).
-6. **True Linux `io_uring` ring + TLS 1.3 handshake** in `packages/http_io` remain planned for Phase 24 (`epoll` + `SO_REUSEPORT` + `kTLS` socket offload helper are shipped).
+5. **SIMD UTF-8 transcoding** is not yet implemented (`valid_utf8` Keiser–Lemire SIMD, `swar`, `bits`, `csv`, `json`, `http`, `eytzinger`, `radix_sort`, Linux `io_uring`, and TLS 1.3+kTLS are all shipped).
 
 ## External TLA+ checker
 
 1. **Tier 2** shows mixed gains over tier 1 on small models and high worker counts.
 2. **Liveness:** `□P ⇒ ◇□Q`, `P ~> Q`, `◇P` and `◇□[¬A]_v` under weak and strong fairness run on
    one thread with per-edge memory, without checking that a fairness action is part of `Next`;
-   symmetry with liveness is refused (as in TLC).
-3. **No proof cross-features:** the checker does not yet use Z3-proved inductive invariants to
-   skip BFS, and generated code carries no contracts.
-4. **Refused `qput` return value** can be silently dropped when `qlimit` is set
-   (see `research_linear_capability_types.md`); motivates a `@must_use` check.
-5. **Interpreter or compiled is a choice the user makes.** On an external corpus (94 cfgs), the
-   interpreter is best below about a million transitions (77 of 93 under a second; a gcc build costs
-   1.5-3 s, up to 15 s) and the compiled checker 3-35x faster above it; `--fast` (TinyCC) checkers
-   run 6-9x slower than gcc's. Interpreting first and compiling past a budget would take the corpus
-   from 390 s to 105-122 s; not built (followup_plan Phase 25 item 4).
-6. **Induction checks interpreted:** a predicate `Init` with 1.38M initial states is enumerated 13x
-   slower than compiled and on one thread; with 8 workers memory reaches 2.0-2.6 GB.
-7. **The parity numbers came from another copy.** Until 2026-12-09 the docs gave parity figures
-   measured with a copy of the checker kept beside the external specs, which had diverged from
-   `tools/tla`; `tools/tla` itself then gave TLC's results on 82 (interpreted) and 70 (compiled) of
-   94, and gives them on 93 of 94 now. Run the corpus on `tools/tla` itself before quoting a figure.
-8. **`SYMMETRY` limits:** a spec with `SYMMETRY` compiles to tier 1, since the orbit hash reads value
-   ids and not tier-2 masks and slots; permutation sets over overlapping domains are refused (unions
-   of `Permutations` over disjoint sets are the supported, common case).
+   combining liveness with `SYMMETRY` emits a TLC-style warning.
+3. **No proof cross-features yet:** the checker does not yet use Z3 Spacer inductive invariants to
+   skip BFS (scheduled for Phase 29A).
+4. **Overlapping `SYMMETRY` domains:** permutation sets over overlapping domains are refused (disjoint
+   unions of `Permutations(...)` are supported at both Tier 1 and Tier 2).
+5. **Interpreter predicate `Init`:** a predicate `Init` with 1.38M initial states is enumerated slower
+   interpreted than compiled; `tools/tla/auto.goose` handles interpret-then-compile caching automatically.
 
 ## Process and infrastructure
 

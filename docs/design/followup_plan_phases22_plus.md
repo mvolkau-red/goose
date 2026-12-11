@@ -1,19 +1,19 @@
-# Follow-Up Roadmap (Phase 0 + Phases 22–26): Compiler Fixes, Fast-Path Defaults, Shared Foundations & Platforms
+# Follow-Up Roadmap (Phase 0 + Phases 22–29): Foundations, Platforms, TLA+, Verification, Compiler Speed & GPU Compute
 
-**Date**: 2026-12-10 (added Phase 0 from semantic-compression discoveries & Lemire/mechanical-sympathy audit; deduplicated Phases 22–26).
-**Branch**: `fork` (Phase 0 + Phases 11–21 + 3-round semantic compression complete; synced with upstream `origin/master` `53f6ea2a`).
+**Date**: 2026-12-11 (materialized, deduplicated & re-ordered Phases 26–29 from all linked research reports after Phase 25 completion).
+**Branch**: `fork` (Phase 0 + Phases 11–25 complete and pushed at `df3c751a`; synced with upstream `origin/master`).
 **Predecessors**: [Phases 11–15](next_horizon_plan.md) | [Phases 16–21](next_stage_plan_phases16_19.md) | [Fourneau dragrace](../../bench/fourneau/README.md)
 **Sources evaluated here**:
-1. [Remaining Jai comptime features](research_jai_remaining_comptime.md)
-2. [Jai metaprogram build + Zig cross-build](research_jai_zig_metaprogram_build.md)
-3. [Stdlib gaps & upstream forks](research_stdlib_gaps_and_upstream_forks.md)
-4. [DX, hot reload, effects, dragrace compactness & scripting](research_dx_usability_hotreload_effects_scripting.md) (reviewed 2026-12-09, see its header)
-5. [Platforms](platforms.md): the design this plan is built around (`#platform`, top-level statements, interpolation, `sh"..."`)
-6. [Pluggable compile-time syntax (`#syntax`)](research_pluggable_syntax_hooks.md): Stage -1 `#syntax jai(braces|indent)` + `#syntax default` sections, Volar `SpanMap` LSP & `goose desugar` (deferred to post-platforms experimental track after Phases 23–24)
-7. [SoA Parser/AST, V-Style Fast-Build Steals, Direct Native Backend & 1M LOC/sec Target](research_soa_parser_direct_backend.md): Wave 1 shortcuts in Phase 22 (`--fast` skips BCE, `Lexer` fast-path, `Ast` bump arena); Wave 2 V steals in Phase 23 `build` toolchain (single-TU `TCC_OUTPUT_EXE` cold `--fast` + in-process TCC link, parallel shard C CodeGen, CLI leak-on-exit); Wave 3 full SoA frontend, packed 32-bit `TypeId`, parallel body typecheck & SoA MIR → TPDE / structured native backend deferred to the **Next Big Stage (Post-Phase-26 / Phase 27+)** while staying in C++20
-8. [Value-Semantic & Alternative Memory-Safe Languages (Hylo, Vale, Swift 6+, Mojo, FBIP, OxCaml)](research_value_semantic_languages.md): zero-compiler-cost idioms & targeted wins visible immediately in Phases 22–26 (Hylo projection-lens HOFs on maps/pools, Vale Higher RAII protocol transitions on `linear`+`sealed`, wiring Phase 22's `distinct` no-alias facts into Z3/BCE, and auditing slice-view ergonomics); type-system additions (Vale `freeze(pool)` immutable region borrowing, Swift `~Escapable` / OxCaml `local` non-escaping view structs, Hylo `set` / `yielded` subscripts, linear coroutine frames `cancel(f)`) deferred for evaluation in **Post-Phase-26 / Phase 27+**
-9. [Unified `#` Comptime Control-Flow Syntax (`#if`, `#for`, `#assert`, `#requires`)](research_hash_comptime_syntax.md): core parallel `#` syntax unifying all compile-time control flow with `#run`/`#platform`/`#syntax` (`const` reserved strictly for immutability & const values); scheduled as **Phase 24.0** (~80 LOC parser/formatter/tree-sitter, parallel alias keeping 100% upstream compatibility) with dogfooding in Phases 24–26 and convergence/cleanup evaluation in **Phase 27+**
-10. [GPU Compute & Heterogeneous Formalization (Vx, Bend2, Mojo & Goose)](research_gpu_vx_bend2_mojo.md): comparative synthesis of Vx (typed memory placement, capacity admission, seam contracts), Bend2 (`BendRT` C/CUDA/Metal pivot, `LAWS`, monoid confluence, 0-byte erased proofs, `--verdict`), and Mojo (`DeviceContext`, `TileTensor`, comptime specialization) mapped onto Goose's `soa struct`, `u32 in a`, `par for` + `abortfree` Z3 bounds proofs, `linear` DMA seam tokens, `gfx` (`embed_shader` / `cute_spirv`), and zero-SDK `dlopen` PTX (`nvcuda.dll` / `libcuda.so.1`, verified live on local GTX 1050 Ti `sm_61` on Windows & WSL2); sequenced as the **Post-Phase-26 (Phase 27+) GPU Track (Stages G1–G3)**
+1. [Remaining Jai comptime features](research_jai_remaining_comptime.md) — **DONE (Phase 23)**
+2. [Jai metaprogram build + Zig cross-build](research_jai_zig_metaprogram_build.md) — **DONE (Phases 23 & 25)**
+3. [Stdlib gaps & upstream forks](research_stdlib_gaps_and_upstream_forks.md) — **DONE (Phase 22)**
+4. [DX, hot reload, effects, dragrace compactness & scripting](research_dx_usability_hotreload_effects_scripting.md) — **DONE (Phases 22–24)**
+5. [Platforms](platforms.md) — **DONE (Phases 23–24; `web::entry_sim` in Phase 26)**
+6. [Unified `#` Comptime Control-Flow Syntax (`#if`, `#for`, `#assert`, `#requires`)](research_hash_comptime_syntax.md) — **DONE (Phase 24.0)**; legacy `const if`/`const for` parser aliases kept (~15 LOC) for conflict-free upstream merges
+7. [Value-Semantic & Alternative Memory-Safe Languages (Hylo, Vale, Swift 6+, Mojo, FBIP, OxCaml)](research_value_semantic_languages.md) — immediate micro-wins materialized in **Phase 26** (`with_entry` HOF on maps, `linear sqlite::Tx`, 0-byte `sealed struct` witnesses, existing root-class disjointness → Z3/`__restrict`); L1 (`freeze(pool)`), L2 (`local` views), L4 (linear coros) deferred until profiled; L3 (`set`/`yielded`) cut
+8. [SoA Parser/AST, V-Style Fast-Build Steals, Direct Native Backend & 1M LOC/sec Target](research_soa_parser_direct_backend.md) — Wave 1 & partial Wave 2 shipped (Phases 22–23); high-ROI incremental speedup materialized as **Phase 27** (`TCC_OUTPUT_EXE`, parallel shard C CodeGen, canonical `TypeExpr *` interning, flat 5B/token SWAR lexer, sparse cold `Node` side maps, 100k-LOC telemetry); full 16B SoA AST + MIR→TPDE gated as **Phase 29B**
+9. [GPU Compute & Heterogeneous Formalization (Vx, Bend2, Mojo & Goose)](research_gpu_vx_bend2_mojo.md) — materialized as **Phase 28 (Stages 28A/28B/28C)** on live local GTX 1050 Ti (`sm_61`, `nvcuda.dll` + `/usr/lib/wsl/lib/libcuda.so.1` + `vulkan-1.dll` / `libvulkan.so.1`)
+10. [Pluggable compile-time syntax (`#syntax`)](research_pluggable_syntax_hooks.md) — **PARKED off critical path** (~1,200 LOC cosmetic syntax + Volar LSP `SpanMap` tax after Phases 23–24 already solved the real syntax friction in core)
 
 ---
 
@@ -40,11 +40,11 @@
 | 3. Stdlib gaps | upstream `master` (`53f6ea2a`: `#433`, `#443`, `#444`, `#467`, `#468`, `#473`, `#475`, `#476`, `#478`, `#479`, `#481`, `#491`, `#492`, `#493`, `#497`, `#499`, `#505`, `#511`, `#512`, `#515`, `#516`, `defer_shrink_exits`, `coro_namespaces`, `cute_spirv v1.15`) | `rfc-par-for`, remaining soundness/perf PRs (`#495`, `#426`, `#510`, `read-file-direct`, `#501`, `#347`), stdlib gaps (`Fasky05` `#416` time, `bsandham` circular buffer), dedup (Phase 22) | `dispatch-enum` until evaluated against `const for <N, V> in variants<E>` |
 | 4. DX report | `goose run --cache` (4 ms warm, measured), `goose dev` (blocking), `purity.h`, `fs::glob`, `cli::parse<T>` | `goose dev` Tier 1, LSP AST cache, LSP effect modifier, `#run` init order (Phase 22); Fourneau loop as `web` platform, hot swap (Phase 24) | script SDK and `--script` (→ platforms); `#fmt` tag (→ plain interpolation); `#import`+`import` "paper-cut" (not one: delete the line); `Str` aliases; `=>`/`!` syntax |
 | 5. Platforms | — | `#platform` + `script`/`test`/`build` (Phase 23), `web` (Phase 24), `entry_sim` (Phase 26) | `#script`, `#out"..."`/`#err"..."`, `#import,file` respelling (platforms.md 9) |
-| 6. Pluggable `#syntax` | `ReadLineMap` (`//#line`), Stage 0 `#run`, `tag"""..."""` | Post-platforms experimental track (after 23–24): Stage -1 col-0 `#syntax` / `#syntax default`, `SpanMap` + LSP semantic tokens, `goose desugar`, `stdlib/syntax/` SDK + `#syntax jai(braces\|indent)` (outside core `stdlib/`) | Modifying `src/parser.h`, mid-expression syntax switching, `#syntax` in core `stdlib/`, TLA+-as-syntax, extension-mapped imports (deferred), Gherkin BDD (separate track) |
-| 7. SoA Parser, V Steals & Direct Backend | vendored `libtcc` (`--fast` 15.9 ms/shard), reachability-only specialization, `tc.ldflag` (`lld`/`mold`), 100k-LOC benchmark | **Phase 22 (in flight, ~150 LOC):** `--fast` implies `--no-bce` (-200 ms/100k LOC), `Lexer` fast-path, `Ast` bump arena. **Phase 23 (`build` toolchain, ~250 LOC — V steals):** single-TU `TCC_OUTPUT_EXE` cold `--fast` + in-process TCC link (-850 ms), parallel per-file shard C CodeGen, CLI leak-on-exit (100k LOC cold `--fast` ≤ 750 ms). **Next Big Stage (Phase 27+):** flat-token SWAR lexer, 16B SoA AST + packed 32-bit `TypeId` + pass side tables, parallel body typecheck, SoA MIR → TPDE / structured x86-64 & ARM64 backend (1M LOC/s cold debug) | Rewriting the Goose compiler out of C++20 into Zig/Rust; weakening lifetime/provenance checks to chase V's `CHECK` time; ad-hoc AST-to-bytes `v/gen/native` backend bypassing MIR |
-| 8. Value-Semantic Languages (Hylo, Vale, Swift, OxCaml, FBIP) | value semantics, second-class root-tracked borrows, destination-stack NRVO, `linear` + `sealed` (Higher RAII), `T&<u32 in pool>`, `distinct` (Phase 22) | **Immediate wins visible in Phases 22–26 (0–120 LOC):** Hylo projection-lens HOF idiom (`with_entry`/`update` on maps/pools), Vale Higher RAII protocol transitions (`Tx`, `ResponsePort`, Phase 26 0-byte witnesses), feeding Phase 22 `distinct` no-alias facts into `z3prove.h`/`bce.h`, and tracking slice-view friction during `web`/`build`/`script` dogfooding. **Evaluate in Phase 27+:** Vale immutable region borrowing (`freeze(pool)`), Swift `~Escapable` / OxCaml `local` non-escaping view structs, Hylo `set` / `yielded` subscripts, linear coroutine frames (`cancel(f)`) | Universal generational refs (fat pointers + runtime check tax); Perceus/FBIP/ARC/CoW refcounting (Goose has no heap/RC); global Rust `'a` lifetimes or mandatory global exclusivity; implicit C++/Rust `Drop` destructors |
-| 9. Unified `#` Comptime Syntax | `#run`, `#insert #run`, `#check #run`, `#platform`, `const if`/`const for`/`const assert`/`const requires` | **Phase 24.0 (~80 LOC, core parser):** parallel `#if` / `else [if \| #if]`, `#for`, `#assert` (stmt + file scope), `#requires` + optional `#insert`/`#check` shorthand (`tree-sitter` + `format.h`), dogfooded across Phases 24–26. **Phase 27+:** converge via `goose fix --codemod` and evaluate dropping legacy `const` control-flow aliases | Moving `#if`/`#for` into Stage -1 `#syntax` (core `stdlib/` needs them); replacing value/type `const` (`const u8[:]`, `<const N: i64>`) or adding `#` to bare `sizeof<T>`/`same<A,B>` |
-| 10. GPU Compute (Vx, Bend2, Mojo) | `gfx` SDL3 compute + `embed_shader` (`cute_spirv`), `par for`/`distinct`/`reduce`, `soa struct`, `u32 in a`, `linear`+`sealed`, Z3 prover, `tools/tla/`, local GTX 1050 Ti (`sm_61`, CUDA 12.0 + Vulkan 1.3 + WSL2 Clang 21 PTX verified) | **Post-Phase-26 / Phase 27+ GPU Track (Stages G1–G3):** G1 `stdlib/gpu.goose` (`DeviceContext`, `linear GpuBuf`/`PendingCopy` seam tokens, `TileView`, `gfx` Vulkan + zero-SDK `dlopen` `libcuda` PTX + `gpu_stream.tla`); G2 proven `abortfree` `par for`/`@gpu_kernel` → GLSL/PTX over `soa struct` + `u32 in a` + CPU/GPU differential twins; G3 `SharedTile<T, N>` (`#assert` SMEM admission) + `workgroup_barrier()` + Z3 monoid-confluent `gpu reduce` + `tools/tla/` GPU frontier hashing | MLIR/LLVM 22 dependency; dynamic HVM interaction nets; Vx `fleet/` topology solver & custom SMT solver; disabling runtime bounds by default; dependent-type proof scripts |
+| 6. Pluggable `#syntax` | `ReadLineMap` (`//#line`), Stage 0 `#run`, `tag"""..."""` | **Parked off critical path** (optional experimental branch after Phase 28 if ever needed) | Modifying `src/parser.h`, mid-expression syntax switching, `#syntax` in core `stdlib/`, Volar LSP `SpanMap` tax while core `#if`/`#for`/`"${x}"`/`?` already solved real syntax friction |
+| 7. SoA Parser, V Steals & Direct Backend | `--fast` skips BCE, `constexpr` `Lexer`, `Ast` 64 KiB bump arena, `fast_bundle.o` `libtcc` (Phase 22–23), 128 KiB parallel action-group C sub-sharding (Phase 25) | **Phase 27 (~1.1k LOC):** finish Wave 2 (`TCC_OUTPUT_EXE` Linux cold `--fast` + parallel shard C CodeGen), canonical `TypeExpr *` interning (O(1) pointer equality), flat 5B/token SWAR lexer, sparse cold `Node` side maps + template `Children`, 100k-LOC stage telemetry. **Phase 29B (conditional):** full 16B SoA AST + parallel TC + SoA MIR → TPDE | Rewriting out of C++20; weakening lifetime/provenance checks; ad-hoc AST-to-bytes backend bypassing MIR |
+| 8. Value-Semantic Languages (Hylo, Vale, Swift, OxCaml, FBIP) | value semantics, root-tracked borrows, `SliceRestrict` auto-`__restrict`, NRVO, `linear` + `sealed`, `T&<u32 in pool>` *(Note: `distinct`/`chunk` were NOT merged in Phase 22)* | **Phase 26 (~200 LOC):** Hylo `with_entry` projection HOF on maps, `linear sqlite::Tx`, true 0-byte `sealed struct Foo {}` erasure (`ResponsePort`/`StreamPort`/`ValidUtf8Witness`), feeding existing root-class disjointness into `z3prove.h`. **Deferred until profiled:** `freeze(pool)`, `local` view structs, linear coro `cancel(f)` | Universal generational refs; refcounting/ARC/CoW; Rust `'a` lifetimes; implicit destructors; `set`/`yielded` subscripts (L3); adding `distinct` syntax where `SliceRestrict` already works |
+| 9. Unified `#` Comptime Syntax | **DONE (Phase 24.0):** `#if`/`else [if \| #if]`, `#for`, `#assert` (stmt + file scope), `#requires`, 43/43 tree-sitter parity | Keep ~15-LOC legacy `const if`/`const for` parser aliases indefinitely for conflict-free upstream merges | Deleting legacy `const` aliases (causes merge churn); `#insert f()` shorthand; moving `#if`/`#for` into `#syntax` |
+| 10. GPU Compute (Vx, Bend2, Mojo) | vendored `cute_spirv` (`src/gfx.h`), `par for` + `ParCheck`, `soa struct`, `u32 in a`, `linear`+`sealed`, Z3 `@monoid`, `tools/tla/`, live GTX 1050 Ti (`sm_61`, `nvcuda.dll` + `/usr/lib/wsl/lib/libcuda.so.1`) | **Phase 28 (28A/28B/28C):** 28A zero-SDK `dlopen` `packages/cuda_rt/` + `stdlib/gpu.goose` (`linear GpuBuf`/`PendingCopy`/`ComputePass`, `TileView`, 0-byte witnesses) + `gpu_stream.tla`; 28B proven `abortfree` `@gpu_kernel` over `soa struct` + `u32 in a` → direct PTX + GLSL (`cute_spirv`) + `--verdict` GPU section + CPU/GPU differential twins; 28C `SharedTile<T, N>` (`#assert` SMEM) + uniform `workgroup_barrier()` + Z3 `@monoid` 2-level `gpu reduce` | MLIR/LLVM 22; dynamic HVM nets; raw 1,200-LOC Vulkan boilerplate (use `gfx` as optional adapter); premature GPU TLA+ hashing before PCIe break-even proof; dependent-type proof scripts |
 
 ### Profiling findings that set priorities (from Phase 21)
 
@@ -68,28 +68,31 @@ Write 8c **29,904 req/s = 6.11x C / 5.88x Node.js / 21.3x Python**). What it exp
 
 ```mermaid
 flowchart LR
-    P0["Phase 0: compiler fixes, unity/WSL2 checks &<br/>fast-path defaults (Lemire/Sep/SwissTable/SWAR)"]
-    P22["Phase 22: shared foundations<br/>returning os/fs/proc APIs, proc::spawn, eprint,<br/>comma imports, goose dev Tier 1, LSP cache,<br/>WSL2 fourneau-zig baseline"]
-    P23["Phase 23: comptime + language surface<br/>batched #35;run, const for Ty/@note, const if, TARGET_*<br/>interpolation, tag#quot;...#quot;, sh#quot;...#quot;, top-level statements,<br/>? forms and error mapping, #35;platform: script, test, build (+ zig cc)"]
-    P24["Phase 24: web platform<br/>Fourneau loop as platform, routes by @note,<br/>goose dev host + hot swap, io_uring, TLS, H2"]
-    P25["Phase 25: TLA+<br/>auto driver as a script program, tier 2,<br/>PlusCal, wasm"]
-    P26["Phase 26: verification & tooling<br/>Spacer, SARIF, sealed witnesses,<br/>entry_sim, AVX2 gs_lut32"]
-    P27["Next Big Stage (Phase 27+):<br/>SoA parser/AST, parallel typecheck,<br/>SoA MIR + direct native backend (1M LOC/s);<br/>GPU Track G1-G3 (stdlib/gpu, abortfree GLSL/PTX, SharedTile + Z3 reduce);<br/>evaluate Vale freeze(pool), local views, Hylo set/yielded, linear coro"]
-    P0 --> P22 --> P23 --> P24
-    P23 --> P25
-    P24 --> P26
-    P23 --> P26
-    P26 -.-> P27
+    P0["Phase 0 (DONE):<br/>compiler fixes & fast parsers"]
+    P22["Phase 22 (DONE):<br/>os/fs/proc, LSP cache, WSL2 baseline"]
+    P23["Phase 23 (DONE):<br/>comptime, interpolation, #35;platform, zig cc"]
+    P24["Phase 24 (DONE):<br/>#35;if/#35;for, web platform, io_uring, TLS 1.3"]
+    P25["Phase 25 (DONE):<br/>TLA+ Tier-2, 256 vars, PlusCal, tlc.wasm, auto"]
+    P26["Phase 26: Verification & Hot-Path<br/>extern ensures, Z3 Slice/Pop/assert nobc,<br/>SARIF + LSP inlays + --bce-hot, 0-B sealed,<br/>wired AVX2 search.goose, web::entry_sim"]
+    P27["Phase 27: Incremental Compiler Speed<br/>TCC_OUTPUT_EXE, parallel shard CodeGen,<br/>canonical TypeExpr* interning, flat SWAR lexer,<br/>sparse Node side maps, 100k-LOC telemetry"]
+    P28["Phase 28: Verified GPU Track (G1-G3)<br/>cuda_rt dlopen + stdlib/gpu + gpu_stream.tla,<br/>abortfree @gpu_kernel PTX/GLSL + twins,<br/>SharedTile + barrier + Z3 @monoid reduce"]
+    P29["Phase 29: Deep Formal v3 & Optional SoA/MIR<br/>29A: k-induction/Spacer CHC, sealed struct invariant<br/>29B (conditional): 16B SoA AST + MIR -> TPDE"]
+    P0 --> P22 --> P23 --> P24 --> P26
+    P23 --> P25 --> P26
+    P26 --> P27 --> P28 --> P29
 ```
 
 | Phase | Theme | Exit gate (measured) | Dogfood gate |
 | --- | --- | --- | --- |
-| **0 (DONE)** | Discovered compiler bugs, unity/WSL2 confirmations & fast-path parsing defaults | Struct-typedef shadowing & `soa struct`/`dictionary` cross-thread/mailbox bugs fixed (`phase0_verify` 28/28 JIT+AOT on Windows & WSL2); `-DGOOSE_UNITY_BUILD=ON` & WSL2 Ubuntu 26.04 Linux `epoll+ktls`/Fourneau/`tla_ci` confirmed; measured speedups: `valid_utf8` 7.0x (6.6 GB/s), `base64_url` 3.55x (0 temp allocs), `parse_uint` 2.53x, `csv_scan_tape` 2.07x (3.1 GB/s), `ordered_dictionary` 5B/slot SwissTable; 0 regressions | `tools/tla/engine.goose`, `stdlib/cap.goose`, `bench/fourneau/`, and `stdlib/` tests exercise every fixed path & fast default |
-| **22** | Upstream harvest, returning APIs, quick DX wins & real `fourneau-zig` WSL2 baseline | `distinct`, `chunk`, `read-file-direct`, `ring_buffer`, `time`, `os::stat`/`linear File`/`signal`, streaming `Sha256`, `str_pool` land with 0 regressions; LSP edit-check < 30 ms on `bench/fourneau` (baseline to measure; estimated 150–400 ms); `goose dev` restarts a server in < 150 ms; reproducible WSL2 comparison against actual `fourneau-zig` (`Eldhus/fourneau`, 4-core `taskset` matching `premium-4` workloads) published in `bench/fourneau/README.md` | `tools/tla`, `stdlib/build.goose` and tests use the returning forms; `bench/fourneau/run_compare.py` ported (needs only `spawn`) and drives real `fourneau-zig` |
-| **23** | Comptime 80/20, language surface, `#platform` (`script`, `test`, `build`), `zig cc` & V `--fast` steals | static `x86_64-linux-musl` + `aarch64-linux-musl` + Windows builds from one `build.goose`; 5–10x faster multi-`#run` builds; `const assert sizeof<ConnSlot> <= 64` enforced; cold script ≤ 60 ms, warm ≤ 5 ms; 96k-LOC cold `--fast` ≤ 750 ms (vs 1,919 ms baseline); `print("a ${x}")` = same C as `print("a ", x)`; an unused interpolated literal with pure holes emits no C, and a type error in its hole is still reported | 5 Python scripts ported, each ≤ 1.2x the Python's lines; packages' C built by the `build` platform |
-| **24** | `web` platform, Fourneau, dev loop, Linux engine | `io_uring` provided-buffer ring + TLS 1.3→kTLS + H2 `DATA`/SSE + `gzip` + `Containerfile`; full `?class=premium-4&protocol=tls` WSL2/Linux run against actual `fourneau-zig`/`roux` (H2+TLS & H1.1+TLS) beating them with < 30 MiB RSS; `server.goose` ≤ 150 lines at ≥ today's req/s; reload without dropping SSE clients | Fourneau and `samples/conduit` on the `web` platform |
-| **25** | TLA+ tier-2 parity, 128+ variables, `wasm32-wasi`, PlusCal, `auto` | compiled tier-2 `TwoPhase` (4 RMs + `SYMMETRY`) > 5x faster than the interpreter; an 80-variable spec passes; `tlc.wasm` runs under `wasmtime`/browser; PlusCal corpus specs pass; external corpus 94/94 | auto driver written as a `script` program |
-| **26** | Spacer, SARIF + LSP inlays, 0-byte `sealed` witnesses, AVX2 `gs_lut32`, `entry_sim` | Spacer proves a non-1-inductive loop/TLA+ spec; `--verdict --format=sarif` + LSP inlays; `sizeof(ValidUtf8Witness) == 0`; AVX2 32-byte `gs_lut32`/`byte_mask64` pushes `csv::scan_tape` > 4 GB/s & JSON > 8 GB/s; `checks::max_coro_frame(64)`; a failing `web` seed replays byte for byte | `--verdict --format=sarif` in this repo's CI |
+| **0 (DONE)** | Compiler fixes, unity/WSL2 & fast parsers | `phase0_verify` **28/28**; `valid_utf8` 7.0× (6.6 GB/s), `base64_url` 3.55×, `parse_uint` 2.53×, `csv_scan_tape` 2.07× (3.1 GB/s), `ordered_dictionary` 5B/slot | `tools/tla`, `stdlib/cap`, `bench/fourneau` |
+| **22 (DONE)** | Returning APIs, DX wins & WSL2 `fourneau-zig` baseline | `phase22_verify` **40/40**; LSP warm edit **15.8 ms**; `fourneau-zig` baseline measured on WSL2 (5.4 MiB RSS vs 20.2 MiB) | `tools/tla`, `stdlib/build.goose`, `bench/fourneau` |
+| **23 (DONE)** | Comptime 80/20, `"${x}"`, `sh"..."`, `#platform`, `zig cc` | `phase23_verify` **12/12** + cross-compiled PE32+ & ARM64 musl; `--fast` `libtcc` `fast_bundle.o` **539–697 ms**; 42/42 tree-sitter | 5 Python scripts ported (<1.0× LOC); `build.goose` C DAG |
+| **24 (DONE)** | `#if`/`#for`, `web` platform, `io_uring`, TLS 1.3/kTLS | `phase24_verify` **10/10**; `server.goose` **138 LOC**; beats `fourneau-zig` on h2c **1.13×** (481k), Catalog **1.17×** (96k), SSE **1.54×** (243k), TLS+H2 **485k**; **6.5 MiB RSS**; 43/43 tree-sitter | `bench/fourneau/server.goose` on `#platform web;` |
+| **25 (DONE)** | TLA+ Tier-2, 256 vars, PlusCal, `tlc.wasm`, `auto`, C shards | `phase25_verify` **10/10**; `tla_ci` **17/17** (3.0 s WSL2); `tlc.wasm` **3.0 MiB** (20 ms on Node WASI); 8w RSS **31.7 MiB** (102 ms, 1.92×); cold sharded build **2.25× faster** (`6.28 s` vs `14.15 s`) | `tools/tla/auto.goose` (`#platform script;`), extended `fourneau_conn.tla` |
+| **26** | Verification closure, 0-B `sealed`, AVX2 `search.goose` & `web::entry_sim` | `extern fn ensures` + Z3 `Slice`/`Pop`/field-`Dot`/`assert` `nobc`; `--verdict --format=json\|sarif` + `<5 ms` cached LSP inlays + `--bce-hot`; `sizeof<ResponsePort>() == 0`; `--contracts-prop` shrinks failing input; wired AVX2 `search.goose` pushes `csv::scan_tape` **> 4 GB/s** & JSON **> 8 GB/s**; `checks::max_coro_frame(64)`; `goose sim` replays failing `web` seed byte-for-byte | `html`/`csv`/`json`/`http` use `search.goose`; `http::ResponsePort`/`StreamPort` 0-byte; `linear sqlite::Tx`; `with_entry` on maps; `web::entry_sim` on Fourneau |
+| **27** | Incremental compiler speedup (Wave 2 finish + interned types + flat SWAR lexer) | 96k-LOC cold `--fast` **≤ 450 ms** (≥ 200k LOC/s); Lex+Parse **≥ 3× faster**; AST peak RSS **-30–40%**; 100% byte-identical C output on golden corpus; 0 ASan/LSP leaks | `bench/compile_cost.goose` automated stage telemetry across `tlc`, `fourneau`, `goose_in_goose`, 96k-LOC synthetic |
+| **28** | Verified GPU Compute Track (28A G1 → 28B G2 → 28C G3) on GTX 1050 Ti | `gpu_stream.tla` in `tla_ci`; compile-fail tests for unawaited `PendingCopy`, leaked `GpuBuf`, unproven OOB kernel, non-uniform barrier, non-monoid `gpu reduce`; CPU vs GTX 1050 Ti bit-exact / ≤ 1 ULP twins on Win + WSL2; published PCIe break-even & GB/s table | `stdlib/gpu.goose` + `packages/cuda_rt/` (`dlopen`) + `test/gpu_twins_verify.goose` + `bench/gpu/` (`saxpy`, `blur`, `mandelbrot`, columnar scan, `reduce`) |
+| **29** | Deep Formal v3 (29A) & Conditional SoA/MIR Backend (29B) | **29A:** k-induction / Z3 Spacer CHC proves non-1-inductive loops & `tla2goose`/`auto.goose` safety pre-checks within bounded `rlimit`; `sealed struct invariant` proved once per mutator with 0 caller re-checks. **29B (conditional):** triggered only if Phase 27 cold build hits a real ceiling (target ≥ 1M LOC/s) | Spacer pre-check integrated in `tools/tla/auto.goose`; `sealed struct invariant` on `Ring<T>`, `ConnSlot`, `H2Conn` |
 
 ---
 
@@ -251,89 +254,69 @@ Immediate hardening and mechanical-sympathy pass covering every bug, deferred co
 7. **✅ Extended Formal Model of Phase 24 `web_rt` (`docs/design/fourneau_conn.{tla,cfg}`)**:
    - Models non-blocking `EV_WRITE` `TxBuf` backpressure (`has_tx`, `close_tx`, `pollout_gen` ABA guard), `eventfd` wakeup from `writer_actor` (`evfd_sig`, `ack_q`, `NoLostEventfdWakeup`), and `H2Conn` send window transitions (`h2_win`, `H2WindowValid`) alongside `NoStaleDelivery`, `NoResourceLeak`, `TxInvariant`, `DistinctActiveGens`, and 5 `@sometimes` reachability checks — verified in both `tla_ci.goose` (17/17 in `3.0 s` WSL2) and compiled Tier-2 (`102 ms` on 8 workers).
 
-### Phase 26 — Spacer k-Induction, Z3→BCE Elision, SARIF `--verdict`, 0-Byte `sealed` Witnesses & AVX2 `gs_lut32`
-1. **Z3 Spacer CHC / k-Induction + Z3→BCE Feedback & `extern fn` Postconditions (`src/z3prove.h`, `src/bce.h`, `tools/tla/tla2goose.goose`)**:
-   - prove k-inductive loop invariants and non-1-inductive TLA+ transition invariants automatically (informed by `achavasse/goose`), and wire `distinct` no-alias facts into `z3prove.h`, `bce.h`, and C `__restrict` emission so disjoint writes (`wbuf`/`rbuf`/`items` in `render_catalog`, `parse_request`, `html::escape`, `hpack_decode_block`) preserve invariants and unlock auto-vectorization ([research_value_semantic_languages.md](research_value_semantic_languages.md) §3.2 I3);
-   - **close the one-way `BCE → Z3` gap**: let `z3prove.h` mark remaining proven `Index::nobc`, `SliceExpr::nobc`, `Call::nobc`, and `assert` checks as elided (eliminating bitmask/`ctz`/post-`ensures`/non-linear bounds checks that difference-constraint BCE cannot discharge), and support **`extern fn ... ensures ...`** postcondition axioms (`find_crlf`, `find_byte`, `escape_scan`, `ctz`, `recv`) fed to both `bce.h` and `z3prove.h`;
-   - **struct `invariant` on `sealed` structs** (`ConnSlot`, `RemBuf`, `HpackTable`, `Ring<T>`, `H2Conn`, `OrderedDict`): prove preservation once inside `trusted fn`s and grant the invariant automatically to every caller with 0 runtime re-checks.
-2. **Machine-Readable `--verdict --format=json|sarif`, LSP Live Verdict Hints & Check-Heatmap (`src/main.cpp`, `src/lsp_features.h`, `src/bce.h`)**:
-   - SARIF 2.1.0 CI output + cached Z3 contract/law inlay badges (`✓ proved`, `✓ monoid`, `⚠ kept`) in `goose lsp` (<5 ms via Z3 VC disk cache);
-   - **`goose check --bce-hot` (static loop-depth + optional PGO check heatmap)**: rank kept `Index`/`Slice`/contract/`assert` checks inside hot loops so verification directly drives hot-path runtime checks in Fourneau, TLA+, and stdlib parsers toward 0.
-3. **Zero-Byte `sealed` Proof Witnesses (`src/codegen_types.h`)**: a struct with no fields but `sealed` construction (Goose has no `empty` type to spell `sealed _p: empty`) erases to **0 bytes / 0 instructions** in emitted C — directly zeroing the register/stack footprint of `ResponsePort`, `StreamPort`, `ChunkPort`, `ValidUtf8Witness`, and `SafeHtmlWitness` on Fourneau's hot path.
-4. **`--contracts-prop` Counterexample Shrinking + Compiler E-Graph Pass + Z3 SIMD-vs-Scalar `@law`**: delta-shrink failing property inputs in `src/propgen.h` (aligned with PR `#455` `goose test`), wire Z3-verified `stdlib/egraph.goose` into `@optimize_egraph` pure bitvector kernels & `tla2goose` guards, and extend `@law` to prove 256-byte equivalence of comptime `SearchValues` `pshufb` nibble-LUTs against scalar RFC predicates.
-5. **Hardware Mechanical Sympathy v2**: add runtime-dispatched AVX2 32-byte `gs_lut32`/`byte_mask64` + .NET 9–10 **Teddy** vectorized multi-needle search in `stdlib/search.goose` (**>4 GB/s CSV**, **>8 GB/s JSON**, **>4 GB/s HTML escape**, **32 B/cycle `http::find_crlf` & `json::format_escaped`**), capacity-proved `out.reserve(n)` / unchecked-append fast path + `#html` static-run batching, and Stage-1 `checks::max_coro_frame(64)` L1-cache-line coroutine frame budget lint. *(Keiser–Lemire `gs_lut16` UTF-8 validation and single-pass SIMD Base64URL moved to Phase 0.)*
-6. **`entry_sim` for the `web` platform**: the same handlers under `goose sim` with `cap.goose`'s virtual clock, seeded RNG and fault-injecting fs/net, replaying a failing seed byte for byte (the Roc-platform boundary, used for deterministic simulation instead of a host split).
+### Phase 26 — Verification Closure, Zero-Byte `sealed` Witnesses, Wired AVX2 `search.goose` & `web::entry_sim`
+1. **Z3→BCE Closure, `extern fn ... ensures` & Root-Class No-Alias (`src/parser.h`, `src/z3prove.h`, `src/bce.h`)**:
+   - Allow `ensures` postcondition axioms on `extern fn` (no body check; assumed in `z3prove.h` + range/len facts in `bce.h`) and annotate `find_crlf`, `find_byte`, `gs_nibble_find16/32`, `ctz`, `recv`;
+   - Close the remaining Z3→BCE elision gaps beyond already-shipped `Index::nobc`: mark proven `SliceExpr::nobc`, `Call::nobc` (`B_POP`/`B_POP_N`), field-rooted `s.arr[i]` (`Dot` base), and proven `assert(cond)` calls as elided (gated to contracted bodies + `--z3-bounds` / `--z3-bounds=hot` so default compile time stays fast);
+   - Feed Goose's existing per-specialization parameter root-class disjointness (`src/bce.h:78,444`, `src/codegen_frames.h:511`) into `z3prove.h` (0 new syntax; no `distinct` keyword needed).
+2. **Unified CI Quality Pipeline: SARIF `--verdict`, `<5 ms` Cached LSP Inlays, `--bce-hot` & Prop Shrinking (`src/z3prove.h`, `src/bce.h`, `src/lsp_features.h`, `src/propgen.h`, `src/main.cpp`)**:
+   - Add `--verdict --format=json|sarif` (SARIF 2.1.0 combining contracts, `@law`, BCE, Stage-2 `#check #run`, and extern/trusted/`as!` escapes);
+   - Expose `<5 ms` cached Z3 verdict inlay hints (`✓ proved`, `✓ monoid`, `⚠ kept`) in `goose lsp` reading `GOOSE_HOME/build/z3cache` directly (zero latency regression on normal edits);
+   - Add `--bce-hot` static loop-depth heatmap ranking kept checks inside loops (depth ≥ 1) + `--z3-bounds=hot` scoping Z3 bounds proofs strictly to hot loops;
+   - Add binary/delta counterexample shrinking to `--contracts-prop` (`src/propgen.h`).
+3. **Zero-Byte `sealed struct` Witnesses, Coro Layout Check & Value-Semantic Micro-Wins (`src/parser.h`, `src/codegen_types.h`, `src/codegen_calls.h`, `src/codegen_frames.h`, `src/comptime.h`, `stdlib/`)**:
+   - Support `sealed struct Foo {}` and omit `ZeroField(t)` params/locals/returns (`sizeof<ZeroField>() == 0`); drop dummy `id`/`ok` fields from `http::ResponsePort`, `http::StreamPort`, and `ValidUtf8Witness` *(keeping live byte offsets on `BodyPort`/`ChunkPort`)*;
+   - Add `linear sqlite::Tx` (`commit`/`rollback` Higher RAII) and Hylo-style `with_entry` projection-lens HOF on `dictionary`/`ordered_dictionary` (eliminates double hash probes, 0 compiler LOC);
+   - Expose `st->coro` in `decl_layouts()` (`src/comptime.h`) + `checks::max_coro_frame(64)` in `stdlib/checks.goose`.
+4. **Wired AVX2 `stdlib/search.goose` + Exhaustive LUT Proof (`src/runtime/runtime_os.h`, `stdlib/search.goose`, `stdlib/{html,csv,json,http}.goose`)**:
+   - Wire `stdlib/search.goose` (currently 0 callers!) into `html.goose`, `csv.goose`, `json.goose`, and `http.goose`;
+   - Add runtime-dispatched AVX2 32-byte `gs_nibble_find32` / `gs_byte_mask64` (reusing `GS_SIMD_TARGET1` + `gs_cpu_avx2`) + exhaustive 0..256 nibble-LUT equivalence `#assert`/test across all 5 stdlib LUTs (`LUT_HTML`, `LUT_CSV`, `LUT_HTTP_DELIM`, `LUT_JSON_ESC`, `LUT_HTTP_CTL`) → target **>4 GB/s CSV/HTML, >8 GB/s JSON**.
+5. **Closed-Loop `web::entry_sim` × `fourneau_conn.tla` (`stdlib/platform/web.goose`)**:
+   - Implement `web::entry_sim` reusing `emit_router()` to drive `__web_dispatch` directly in-memory under `stdlib/sim.goose` (seeded synthetic H1/H2 requests, fault-injected query/body fuzzing, optional SQLite `:memory:`, deterministic byte-for-byte replay of failing seeds, and `--tla` trace verification via existing `goose sim --tla`).
+
+### Phase 27 — Incremental Compiler Speedup (Wave 2 Finish, Canonical Interned Types & Flat SWAR Lexer)
+1. **Finish Wave 2 Fast-Build Steals (`src/jit.h`, `src/build.h`, `src/codegen.h`)**:
+   - In-process `TCC_OUTPUT_EXE` linking for Linux ELF cold `--fast` (eliminating external linker fork where compatible, falling back cleanly to `lld`/`mold` for external native libs);
+   - Parallel per-shard C CodeGen (pre-assign `SpecName` + `CT`, emit function bodies into per-thread shard buffers before linking).
+2. **Canonical `TypeExpr *` Interning (`src/ast.h`)**:
+   - Intern `ConstOf`/`PlainOf`/`LinearOf`/`RefTo`/`SliceOf`/`ArrayOf` in a flat hash table on `Ast` returning canonical `TypeExpr *` pointers — delivers O(1) pointer equality `a == b` in `TypeEq`/`TEq` and eliminates qualifier allocation churn without a 35-header `TypeId` rewrite.
+3. **Flat 5-Byte/Token SWAR Lexer & Slimmed Hot AST Nodes (`src/lexer.h`, `src/parser.h`, `src/ast.h`)**:
+   - Pre-lex each file into parallel `uint8_t tag[]` + `uint32_t byte_off[]` with SWAR whitespace/ident skip (O(1) `tags[pos + k]` lookahead, parallel per-file lexing, eliminates tentative-parse re-scanning);
+   - Move cold vectors on `Call`/`Binary` (`rightkills`, `dispatch`, `fmtspecs`, `fmtcontexts`, `fvparams`, `fvremap`) into sparse `Ast` side maps and replace `std::function` in `Node::Children` with a template visitor.
+4. **Automated 100k-LOC Stage Telemetry (`bench/compile_cost.goose`)**:
+   - Stage-by-stage ms + peak RSS benchmark (Lex, Parse, Typecheck, BCE, CodeGen, TCC, Link) across `tlc`, `fourneau`, `goose_in_goose`, and 96k-LOC synthetic — target: **96k-LOC cold `--fast` ≤ 450 ms (≥ 200k LOC/s), Lex+Parse ≥ 3× faster, AST peak RSS -30–40%**.
+
+### Phase 28 — Verified GPU Compute Track (Stages 28A → 28C on Live GTX 1050 Ti `sm_61` Win + WSL2)
+1. **Stage 28A (G1 — Safe GPU Host Runtime + Zero-SDK CUDA Driver, ~300 LOC, 0 compiler changes)**:
+   - Zero-SDK `dlopen` `packages/cuda_rt/` (`nvcuda.dll` on Windows / `libcuda.so.1` on Linux/WSL2, matching Phase 24's `libssl.so.3` pattern) + optional `gfx` Vulkan adapter;
+   - `stdlib/gpu.goose`: `DeviceContext`, `linear GpuBuf<T>`, `linear PendingCopy<T>` (structural seam token), `linear ComputePass`, `TileView<T>`, and Phase 26 0-byte `sealed` witnesses (`Synced`, `CoalescedLayout`);
+   - Formal model `docs/design/gpu_stream.tla` verified in `tla_ci.goose` (double-buffered async DMA ring + fence/generation ABA guards);
+   - Verified on live GTX 1050 Ti (`saxpy`, `blur`, `mandelbrot` matching CPU `par for` bit-exact / ≤ 1 ULP, plus compile-fail linear resource tests).
+2. **Stage 28B (G2 — Proven `abortfree` `@gpu_kernel` Lowering, ~600 LOC)**:
+   - Reuse `ParCheck` write-disjointness + `bce`/`z3prove` `nobc` (`abortfree`) over `soa struct` + `u32 in a` (plus 2D tiled indexing support);
+   - Direct PTX emitter for the narrow `u32`/`i32`/`f32` `soa` kernel subset (zero external Clang/LLVM needed on Windows or Linux) + GLSL 450 emitter piped into vendored `cute_spirv` (`src/gfx.h`) for portable SPIR-V/MSL/HLSL;
+   - Wire GPU kernel proof counts into Phase 26's `--verdict --format=sarif` + `test/gpu_twins_verify.goose` (CPU `par for` vs GTX 1050 Ti differential twins) + published PCIe break-even & GB/s table in `bench/gpu/`.
+3. **Stage 28C (G3 — `SharedTile<T, N>`, Uniform Barriers & Z3 `@monoid` `gpu reduce`, ~350 LOC)**:
+   - `SharedTile<T, N>` with `#assert sizeof<SharedTile<T, N>> <= GPU_SMEM_BYTES` (48 KiB on `sm_61`), structurally uniform `workgroup_barrier()` check in `ParCheck`, and two-level workgroup tree reduction (`gpu reduce`) requiring Z3-proved `@monoid(id)`. *(GPU TLA+ frontier hashing gated on G2 PCIe break-even data.)*
+
+### Phase 29 — Deep Formal v3 (29A) & Conditional SoA/MIR Native Backend (29B)
+1. **Stage 29A — Bounded k-Induction / Z3 Spacer CHC & `sealed struct invariant`**:
+   - Bounded loop k-induction (`k=2..4`) + `Z3_mk_fixedpoint` Spacer CHC for non-1-inductive loop invariants and `tla2goose`/`auto.goose` safety pre-checks (skipping multi-million-state BFS when Spacer proves safety within a fixed `rlimit`);
+   - `sealed struct ... invariant P` proved once at every declaring-file mutator exit and granted automatically to all callers with 0 runtime re-checks (`Ring<T>`, `ConnSlot`, `H2Conn`).
+2. **Stage 29B (Conditional — gated on Phase 27 100k-LOC telemetry)**:
+   - Full 16B `uint32_t NodeIdx` SoA AST + parallel two-phase body typecheck + SoA MIR → TPDE direct x86-64/ARM64 native backend (staying in C++20, targeting ≥ 1M LOC/s) **only if** Phase 27 cold builds hit a real ceiling; evaluate `freeze(pool)`, `local` view structs, and linear coro frames (`cancel(f)`) once dogfood counts justify them.
 
 ---
 
-## 4. Simplification log (what this revision removed or merged)
+## 4. Simplification & Cut Log (Why Superficial / Redundant Items Were Removed)
 
-| Was (in a source report or the previous plan) | Now | Why |
+| Was (in earlier plan or research doc) | Now | Why |
 | --- | --- | --- |
-| `stdlib/script.goose` SDK (aliases, `read`/`join`/`sh` wrappers) | returning overloads in `os`/`fs`/`proc` (22) + `#platform script` (23) | one API for scripts and programs; the platform is 40 lines |
-| `--script` / `#prelude script;` | `#platform script;` | the same mechanism serves `web`, `test`, `build`, `sim` |
-| `#fmt"""..."""` tag | `"...${x}..."` in ordinary literals | no tag to remember; zero-cost in `print` |
-| `#out"..."` / `#err"..."` (asked) | `print("...${x}")` / `eprint(...)` | `#` means compile time; a value tag would be a second `print` |
-| "`#import foo;` should imply `import foo;`" | delete the redundant line | verified: `#run` programs already see `import`s |
-| `Str`/`StrBuf` aliases in std | not done | the size class is the type's point; inference and interpolation remove most spellings |
-| `=>`/`!` effect syntax or lint | LSP effect modifier (22) | purity inference already knows; no syntax churn |
-| hot reload as its own track | part of the `web` platform (24) | the platform is the stable host Tier 2 needs |
-| `--audit-policy` files for app boundaries | a platform's `check` hook | the policy travels with the platform |
-| LSP stdlib AST cache (DX report, unscheduled) | Phase 22 | everyday latency; no dependency |
-| upstream PR `#455` `goose test` (watched only) | `test` platform aligned with it | one runner, not two |
-| `#import,file` / `#import,dir` respelling (Jai comma convention) | not done | two spellings for shipped directives; keep the comma for a new variant |
-
-## 5. Decisions taken before Phase 23 (2026-12-09)
-
-1. **Interpolated literals are lazy**: checked and compiled at compile time, rendered only by their
-   consumer at run time, nothing emitted when unused; hole values are captured at the literal so
-   evaluation order stays visible ([platforms.md](platforms.md) section 4).
-2. **`sh` words and quoting**: a hole is always one argument, never re-parsed; in the typed text,
-   `'...'` groups one word literally; a hole touching text joins that word (`-DV=${v}`); no `$VAR`,
-   globs, pipes or redirection syntax (platforms.md "Words and quoting").
-3. **Top-level `return n` sets the exit code**; `return;` and the end are 0, a failed `?` is 1;
-   one rule: `??` is a value only (the script goes on), every way of leaving is a `?` form
-   (`? 66`, `? return 66`, `? break`, `? exit(66)`); `exit` is upstream's builtin, a call that never
-   returns (platforms.md section 3).
-4. **Error mapping as in Roc** (`? Variant`, `? { e => ... }`) on a `-> T, E` shape with `E.Ok`,
-   no `Result` type, no open tag unions; at top level the mapped error is the exit code
-   (platforms.md section 3).
-5. **Platforms live in a `platform/` subdirectory**: the program's own `platform/`, then a declared
-   package, then `stdlib/platform/` (platforms.md section 2).
-6. **Pluggable surface syntax (`#syntax`) is sequenced after Platforms (Phases 23–24)**: kept outside
-   core `stdlib/` via Stage -1 pure translation (`#syntax jai(braces|indent)` + `#syntax default`
-   sections, Volar `SpanMap` in LSP, whole-file `goose desugar`), with TLA+ kept as a formal proof
-   compiler and Gherkin/BDD deferred to its own separate track
-   ([research_pluggable_syntax_hooks.md](research_pluggable_syntax_hooks.md)).
-7. **Fast-build progression — Phase 22 (done) → Phase 23 V steals → Phase 27+ Next Big Stage (1M LOC/sec)**:
-   Phase 22 landed the ~150 LOC frontend shortcuts (`--fast` → `--no-bce`, `Lexer` fast-path, `Ast` bump arena);
-   Phase 23 lands the ~250 LOC V-compiler backend steals inside the `build` toolchain (single-TU `TCC_OUTPUT_EXE`
-   cold `--fast` + in-process TCC link, parallel per-file shard C CodeGen, CLI leak-on-exit → 96k-LOC cold
-   `--fast` ≤ 750 ms); the full flat-token SWAR lexer, 16-byte SoA AST + packed 32-bit interned `TypeId` +
-   pass side tables, parallel two-phase body typechecker, and SoA MIR → TPDE / structured direct native backend
-   (staying in C++20; explicitly rejecting V's weak semantic checks and ad-hoc AST-to-bytes `v/gen/native`)
-   wait as the Next Big Stage after Phase 26 ([research_soa_parser_direct_backend.md](research_soa_parser_direct_backend.md)).
-8. **Value-semantic & alternative memory-safety ideas (Hylo, Vale, Swift 6+, OxCaml, FBIP) are evaluated in Phase 27+, with immediate wins kept visible during Phases 22–26**:
-   zero-compiler-cost patterns (Hylo projection-lens HOFs on maps/pools, Vale Higher RAII protocol state
-   machines on `linear`+`sealed`) and the small `distinct` → Z3/BCE no-alias hook (~60–120 LOC) can be
-   picked up opportunistically whenever they give an immediate win in Phases 22–26; larger type-system
-   additions (Vale `freeze(pool)` immutable region borrowing, Swift `~Escapable` / OxCaml `local`
-   non-escaping view structs, Hylo `set` / `yielded` subscripts, and `ownership.md` Design B linear
-   coroutine frames) wait until Post-Phase-26 evaluation guided by real dogfood counts
-   ([research_value_semantic_languages.md](research_value_semantic_languages.md)).
-9. **Unified `#` comptime control-flow syntax lives in core, not `#syntax`, staged as parallel-then-converge**:
-   Phase 24.0 adds `#if` / `else [if | #if]`, `#for`, `#assert` (including file-scope layout asserts),
-   and `#requires` (~80 LOC, zero new keywords, same AST nodes) alongside the existing `const` aliases so
-   core `stdlib/`, `platform/`, and `#syntax jai` share one concise comptime syntax while keeping upstream
-   tests green; Phase 27+ evaluates migrating via `goose fix --codemod` and dropping the legacy `const`
-   control-flow aliases ([research_hash_comptime_syntax.md](research_hash_comptime_syntax.md)).
-10. **GPU compute & heterogeneous formalization is sequenced as a Post-Phase-26 (Phase 27+) 3-stage track (G1–G3), built directly on Phases 22–26 primitives with 0 new keywords**:
-    rather than importing MLIR/LLVM 22 (Vx/Mojo) or dynamic interaction nets (Bend1), Goose reuses its own
-    `soa struct` (coalesced memory + `std430` immunity), `u32 in a` index types, `par for` + `abortfree` Z3
-    bounds/monoid-confluence proofs, `linear` DMA seam tokens (`PendingCopy<T>`), 0-byte `sealed` witnesses,
-    `#assert` SMEM capacity admission, `tools/tla/` async DMA/barrier specs, and existing `gfx` (`embed_shader`
-    / `cute_spirv`) + zero-SDK `dlopen` CUDA Driver PTX (`nvcuda.dll` / `libcuda.so.1`) — all testable locally
-    on the GTX 1050 Ti (`sm_61`) across Windows and WSL2 ([research_gpu_vx_bend2_mojo.md](research_gpu_vx_bend2_mojo.md)):
-    - **Stage G1**: `stdlib/gpu.goose` host runtime (`DeviceContext`, `linear GpuBuf<T>`, `linear PendingCopy<T>`, `TileView`, Vulkan `gfx` + `libcuda` PTX backends) + `docs/design/gpu_stream.tla`.
-    - **Stage G2**: Proven `abortfree` `par for` / `@gpu_kernel` lowering to GLSL (`embed_shader`) and/or PTX over `soa struct` + `u32 in a` + CPU-vs-GPU differential twins (`test/gpu_twins_verify.goose`).
-    - **Stage G3**: `SharedTile<T, N>` (`#assert` SMEM admission) + `workgroup_barrier()` + Z3 monoid-confluent two-level `gpu reduce` + `tools/tla/` GPU frontier hashing dogfood.
+| `stdlib/script.goose` SDK / `--script` / `#fmt` / `#out` / `Str` aliases | Returning `os`/`fs`/`proc` + `#platform` + `"${x}"` (Phases 22–23) | One general mechanism per need |
+| `distinct` syntax → Z3/BCE/`__restrict` | Existing specialization root-class disjointness (`SliceRestrict` + `z3prove.h`, Phase 26) | `distinct` was never merged; `SliceRestrict` already emits `__restrict` with 0 new syntax |
+| Compiler `@optimize_egraph` C++ pass | Cut (keep `stdlib/egraph.goose` as a library) | GCC/Clang `-O2` already optimizes bitvector kernels better than a C++ AST↔Goose bridge |
+| Z3 `@law` for 256-byte `pshufb` nibble LUT | 10-LOC exhaustive `0..256` `#assert`/test (Phase 26) | Exhaustive check over 256 bytes is instant (<0.1 ms) and 100% sound with 0 C++ Z3 code |
+| Teddy multi-needle search / PGO in `--bce-hot` / `#html` batching | Cut; keep AVX2 `gs_nibble_find32` + static loop-depth `--bce-hot` | All hot Goose workloads are single-byte char classes; Catalog already beats `fourneau-zig` 1.17× |
+| `#syntax jai` (`research_pluggable_syntax_hooks.md`) | Parked off critical path | ~1,200 LOC cosmetic syntax + Volar LSP `SpanMap` tax after core `#if`/`#for`/`"${x}"`/`?` solved real friction |
+| Delete legacy `const if`/`const for` parser aliases | Keep ~15-LOC parser alias indefinitely | Zero maintenance cost and keeps upstream `aardappel/goose` merges conflict-free |
+| Full 16B SoA AST + TPDE native backend immediately | Split: Phase 27 incremental speedup (~1.1k LOC) first; Phase 29B gated on telemetry | Captures 70–80% of the speed win without freezing AST evolution during Phases 26 & 28 |
