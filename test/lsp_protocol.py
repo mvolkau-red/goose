@@ -44,8 +44,8 @@ def uri_of(path):
 
 
 class Client:
-    def __init__(self, exe, cwd):
-        self.p = subprocess.Popen([exe, "lsp"], cwd=cwd, stdin=subprocess.PIPE,
+    def __init__(self, exe, cwd, env=None):
+        self.p = subprocess.Popen([exe, "lsp"], cwd=cwd, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.seq = 0
         self.pending = []    # Notifications read while waiting for a reply.
@@ -160,6 +160,9 @@ def check_builtin_docs_sync(repo):
         if m:
             kind, name, flags = m.groups()
             defs[kind] = (name, flags.strip())
+    # The `__` builtins are the compiler's own (what a #run becomes), not the language's: no reference.
+    internal = {k for k, (n, _) in defs.items() if n.startswith("__")}
+    defs = {k: v for k, v in defs.items() if k not in internal}
 
     m_docs = re.search(r"builtindocs\[\]\s*=\s*\{\n(.*?)\n\};", builtins_text, re.S)
     if not m_docs:
@@ -230,6 +233,8 @@ def check_builtin_docs_sync(repo):
         if not m:
             continue
         kind, forms_raw, doc_raw = m.groups()
+        if kind in internal:
+            continue
         name, flags = defs[kind]
         forms_str = parse_cpp_str(forms_raw)
         cpp_text_docs[name] = parse_cpp_str(doc_raw)
@@ -302,6 +307,7 @@ def check_builtin_docs_sync(repo):
     for tbl in (ref_members, ref_pools, ref_threads, ref_serial):
         canonical.update(tbl)
     for name in ("print", "str", "format", "assert", "abort", "exit", "copy", "default",
+                 "prefetch_read", "prefetch_write",
                  "take", "replace", "resume", "result", "embed_file", "embed_shader", "src_file",
                  "src_line"):
         if name not in ref_sec25:

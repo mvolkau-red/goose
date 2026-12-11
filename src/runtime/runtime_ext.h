@@ -97,12 +97,8 @@ static uint64_t gs_f64_to_bits(double x) {
 static inline double gs_mul_add_separate(double x, double y, double z) { return x * y + z; }
 static inline float gs_mul_addf_separate(float x, float y, float z) { return x * y + z; }
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
-static inline __attribute__((always_inline)) double gs_mul_add_fused(double x, double y, double z) {
-    return __builtin_fma(x, y, z);
-}
-static inline __attribute__((always_inline)) float gs_mul_addf_fused(float x, float y, float z) {
-    return __builtin_fmaf(x, y, z);
-}
+#define gs_mul_add_fused(x, y, z) __builtin_fma((x), (y), (z))
+#define gs_mul_addf_fused(x, y, z) __builtin_fmaf((x), (y), (z))
 #else
 static inline double gs_mul_add_fused(double x, double y, double z) { return fma(x, y, z); }
 static inline float gs_mul_addf_fused(float x, float y, float z) { return fmaf(x, y, z); }
@@ -170,6 +166,41 @@ GS_LIBM double gs_atan(double x) GS_LIBM1(atan)
 GS_LIBM double gs_atan2(double x, double y) GS_LIBM2(atan2)
 GS_LIBM double gs_exp(double x) GS_LIBM1(exp)
 GS_LIBM double gs_log(double x) GS_LIBM1(log)
+#if defined(__TINYC__) && defined(_WIN32)
+GS_LIBM double gs_log2(double x) {
+    if (!(x > 0.0) || !(x < INFINITY)) return log(x);
+    int e = 0;
+    double m = frexp(x, &e);
+    return (double)(e - 1) + log(m * 2.0) * 1.44269504088896340736;
+}
+GS_LIBM double gs_log10(double x) GS_LIBM1(log10)
+GS_LIBM double gs_pow(double x, double y) GS_LIBM_POW(pow)
+GS_LIBM double gs_hypot(double x, double y) {
+    x = fabs(x); y = fabs(y);
+    if (x == INFINITY || y == INFINITY) return INFINITY;
+    if (x != x || y != y) return x + y;
+    if (x < y) { double t = x; x = y; y = t; }
+    if (x == 0.0) return 0.0;
+    double r = y / x;
+    return x * sqrt(1.0 + r * r);
+}
+GS_LIBM double gs_cbrt(double x)  { return x < 0.0 ? -pow(-x, 1.0 / 3.0) : (x > 0.0 ? pow(x, 1.0 / 3.0) : x); }
+GS_LIBM double gs_exp2(double x)  { return pow(2.0, x); }
+GS_LIBM double gs_expm1(double x) {
+    if (!(x > -0.5 && x < 0.5)) return exp(x) - 1.0;
+    if (x == 0.0) return x;
+    double u = exp(x);
+    if (u == 1.0) return x;
+    return (u - 1.0) * x / log(u);
+}
+GS_LIBM double gs_log1p(double x) {
+    if (!(x > -0.5 && x < 0.5)) return log(1.0 + x);
+    if (x == 0.0) return x;
+    double u = 1.0 + x;
+    if (u == 1.0) return x;
+    return log(u) * (x / (u - 1.0));
+}
+#else
 GS_LIBM double gs_log2(double x) GS_LIBM1(log2)
 GS_LIBM double gs_log10(double x) GS_LIBM1(log10)
 GS_LIBM double gs_pow(double x, double y) GS_LIBM_POW(pow)
@@ -178,6 +209,7 @@ GS_LIBM double gs_cbrt(double x) GS_LIBM1(cbrt)
 GS_LIBM double gs_exp2(double x) GS_LIBM1(exp2)
 GS_LIBM double gs_expm1(double x) GS_LIBM1(expm1)
 GS_LIBM double gs_log1p(double x) GS_LIBM1(log1p)
+#endif
 GS_LIBM double gs_sinh(double x) GS_LIBM1(sinh)
 GS_LIBM double gs_cosh(double x) GS_LIBM1(cosh)
 GS_LIBM double gs_tanh(double x) GS_LIBM1(tanh)
@@ -190,6 +222,16 @@ GS_LIBM float gs_atanf(float x) GS_LIBM1(atanf)
 GS_LIBM float gs_atan2f(float x, float y) GS_LIBM2(atan2f)
 GS_LIBM float gs_expf(float x) GS_LIBM1(expf)
 GS_LIBM float gs_logf(float x) GS_LIBM1(logf)
+#if defined(__TINYC__) && defined(_WIN32)
+GS_LIBM float gs_log2f(float x)  { return (float)gs_log2((double)x); }
+GS_LIBM float gs_log10f(float x) GS_LIBM1(log10f)
+GS_LIBM float gs_powf(float x, float y) GS_LIBM_POW(powf)
+GS_LIBM float gs_hypotf(float x, float y) { return (float)gs_hypot((double)x, (double)y); }
+GS_LIBM float gs_cbrtf(float x)  { return (float)gs_cbrt((double)x); }
+GS_LIBM float gs_exp2f(float x)  { return (float)gs_exp2((double)x); }
+GS_LIBM float gs_expm1f(float x) { return (float)gs_expm1((double)x); }
+GS_LIBM float gs_log1pf(float x) { return (float)gs_log1p((double)x); }
+#else
 GS_LIBM float gs_log2f(float x) GS_LIBM1(log2f)
 GS_LIBM float gs_log10f(float x) GS_LIBM1(log10f)
 GS_LIBM float gs_powf(float x, float y) GS_LIBM_POW(powf)
@@ -198,6 +240,7 @@ GS_LIBM float gs_cbrtf(float x) GS_LIBM1(cbrtf)
 GS_LIBM float gs_exp2f(float x) GS_LIBM1(exp2f)
 GS_LIBM float gs_expm1f(float x) GS_LIBM1(expm1f)
 GS_LIBM float gs_log1pf(float x) GS_LIBM1(log1pf)
+#endif
 GS_LIBM float gs_sinhf(float x) GS_LIBM1(sinhf)
 GS_LIBM float gs_coshf(float x) GS_LIBM1(coshf)
 GS_LIBM float gs_tanhf(float x) GS_LIBM1(tanhf)
@@ -205,8 +248,16 @@ GS_LIBM float gs_tanhf(float x) GS_LIBM1(tanhf)
 /* std's find_any and find_pair over a slice (gs_scan_any, gs_scan_pair); a
    set is a pointer to std's ByteSet. */
 static int64_t gs_find_any(sl_u8 s, const void *set) { return gs_scan_any(s.data, s.len, set); }
+/* std's find_byte: the first b by memchr, which libc runs 16 or more bytes at a time. */
+static int64_t gs_find_byte(sl_u8 s, uint8_t b) {
+    const uint8_t *q = s.len > 0 ? (const uint8_t *)memchr(s.data, b, (size_t)s.len) : NULL;
+    return q ? q - s.data : -1;
+}
 static int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
     return gs_scan_pair(s.data, s.len, a, d, b);
+}
+static uint64_t gs_byte_mask64(sl_u8 s, const void *set) {
+    return gs_scan_mask64(s.data, s.len, set);
 }
 
 /* std's popcount, clz and ctz (64 for zero): the instruction where the C
@@ -221,12 +272,11 @@ static int64_t gs_popcount(uint64_t x) {
 #elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX__)
     return (int64_t)__popcnt64(x);
 #else
-    int64_t n = 0;
-    while (x) {
-        x &= x - 1;
-        n++;
-    }
-    return n;
+    /* Branchless 64-bit SWAR popcount (O(1) on TinyCC & MSVC without /arch:AVX). */
+    x -= (x >> 1) & 0x5555555555555555ULL;
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (int64_t)((x * 0x0101010101010101ULL) >> 56);
 #endif
 }
 static int64_t gs_clz(uint64_t x) {
@@ -297,6 +347,102 @@ static uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
     return gs_mul_hi(a, b);
 #endif
 }
+
+/* std's load_le64 and load_le32: the bytes at s.data + i as one little-endian
+   word, one unaligned load (memcpy, which C compilers fold). The caller has
+   checked that they lie inside the slice. */
+static uint64_t gs_load_le64(sl_u8 s, int64_t i) {
+    uint64_t v;
+    memcpy(&v, s.data + i, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return v;
+}
+static uint64_t gs_load_le32(sl_u8 s, int64_t i) {
+    uint32_t v;
+    memcpy(&v, s.data + i, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+}
+
+/* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
+   extraction into a 16-bit mask (bit k = lane k). The caller has checked
+   0 <= i <= s.len - 16. SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere. */
+/* Host-compiled SIMD kernels exposed for TinyCC JIT + web-stack byte scanners. */
+GS_API uint32_t gs_jit_match_byte16(sl_u8 s, int64_t i, uint8_t b);
+GS_API uint32_t gs_jit_match_high_bit16(sl_u8 s, int64_t i);
+GS_API int64_t gs_html_escape_scan(sl_u8 s);
+GS_API int64_t gs_http_find_crlf(sl_u8 s);
+GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out);
+GS_API int64_t gs_nibble_find16(sl_u8 lo, sl_u8 hi, sl_u8 s);
+GS_API uint8_t gs_valid_utf8(sl_u8 s);
+
+#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
+#include <emmintrin.h>
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+    __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
+    return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)b)));
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+    __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
+    return (uint32_t)_mm_movemask_epi8(g);
+}
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+#include <arm_neon.h>
+static uint32_t gs_neon_pack16(uint8x16_t mask) {
+    static const uint8_t w[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t m = vandq_u8(mask, vld1q_u8(w));
+    return (uint32_t)vaddv_u8(vget_low_u8(m)) | ((uint32_t)vaddv_u8(vget_high_u8(m)) << 8);
+}
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+    return gs_neon_pack16(vceqq_u8(vld1q_u8(s.data + i), vdupq_n_u8(b)));
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+    return gs_neon_pack16(vcltzq_s8(vld1q_s8((const int8_t *)(s.data + i))));
+}
+#elif defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME)
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) { return gs_jit_match_byte16(s, i, b); }
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) { return gs_jit_match_high_bit16(s, i); }
+#else
+static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t r = 0;
+    for (int k = 0; k < 16; k++)
+        if (s.data[i + k] == b) r |= 1u << k;
+    return r;
+#else
+    uint64_t w0, w1;
+    memcpy(&w0, s.data + i, 8);
+    memcpy(&w1, s.data + i + 8, 8);
+    const uint64_t L = 0x0101010101010101ULL, H = 0x8080808080808080ULL;
+    uint64_t needle = L * b;
+    uint64_t d0 = w0 ^ needle, m0 = H & ~(d0 | ((d0 | H) - L));
+    uint64_t d1 = w1 ^ needle, m1 = H & ~(d1 | ((d1 | H) - L));
+    uint32_t r0 = (uint32_t)(((m0 >> 7) * 0x0102040810204080ULL) >> 56);
+    uint32_t r1 = (uint32_t)(((m1 >> 7) * 0x0102040810204080ULL) >> 56);
+    return r0 | (r1 << 8);
+#endif
+}
+static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t r = 0;
+    for (int k = 0; k < 16; k++)
+        if (s.data[i + k] & 0x80) r |= 1u << k;
+    return r;
+#else
+    uint64_t w0, w1;
+    memcpy(&w0, s.data + i, 8);
+    memcpy(&w1, s.data + i + 8, 8);
+    const uint64_t H = 0x8080808080808080ULL;
+    uint32_t r0 = (uint32_t)((((w0 & H) >> 7) * 0x0102040810204080ULL) >> 56);
+    uint32_t r1 = (uint32_t)((((w1 & H) >> 7) * 0x0102040810204080ULL) >> 56);
+    return r0 | (r1 << 8);
+#endif
+}
+#endif
 
 /* std's add_carry and sub_borrow: a + b + c with its carry out through k,
    and a - b - c with its borrow out, where any nonzero c counts as 1. c is
@@ -435,9 +581,38 @@ GS_API uint8_t gs_os_make_dir(sl_u8 path);
 GS_API uint8_t gs_os_is_dir(sl_u8 path);
 GS_API uint8_t gs_os_remove_dir(sl_u8 path);
 GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out);
+GS_API uint8_t gs_os_list_dir_kinds(sl_u8 path, gs_rref out);
+GS_API uint8_t gs_os_temp_dir(gs_rref out);
+GS_API uint8_t gs_os_cwd(gs_rref out);
+GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t timeout_ms,
+                          gs_rref out_stdout, gs_rref out_stderr);
+GS_API uint8_t gs_os_stat(sl_u8 path, int64_t *size_out, int64_t *mtime_ns_out, uint8_t *kind_out);
+GS_API int64_t gs_os_pid(void);
+GS_API uint8_t gs_os_is_tty(int64_t fd);
+GS_API void gs_os_signal_init(void);
+GS_API int64_t gs_os_signal_fired(void);
+GS_API int64_t gs_os_file_open(sl_u8 path, int64_t mode);
+GS_API int64_t gs_os_file_read(int64_t h, gs_rref out, int64_t max);
+GS_API int64_t gs_os_file_write(int64_t h, sl_u8 data);
+GS_API uint8_t gs_os_file_flush(int64_t h);
+GS_API uint8_t gs_os_file_close(int64_t h);
+GS_API uint64_t gs_os_mmap_open(sl_u8 path, int64_t *len_out);
+GS_API void gs_os_mmap_close(uint64_t base, int64_t len);
+GS_API int64_t gs_os_mmap_read(uint64_t base, int64_t size, int64_t off, int64_t max, gs_rref out);
+GS_API int64_t gs_os_spawn(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul);
+GS_API int64_t gs_os_child_write(int64_t h, sl_u8 data);
+GS_API void gs_os_child_close_stdin(int64_t h);
+GS_API uint8_t gs_os_child_read_line(int64_t h, gs_rref out);
+GS_API int64_t gs_os_child_wait(int64_t h);
+GS_API int64_t gs_os_child_kill(int64_t h);
 GS_API void gs_os_write_stdout(sl_u8 s);
 GS_API void gs_os_write_stderr(sl_u8 s);
 GS_API void gs_os_flush_stdout(void);
+GS_API void gs_ct_emit(sl_u8 s);
+GS_API void gs_ct_decls(gs_rref out);
+GS_API void gs_ct_table(int64_t which, gs_rref out);
+GS_API void gs_ct_check(void);
+GS_API void gs_ct_fail(sl_u8 msg, sl_u8 file, int64_t line);
 GS_API uint8_t gs_os_read_line(gs_rref out);
 GS_API void gs_os_read_stdin(gs_rref out);
 GS_API uint8_t gs_os_read_stdin_max(gs_rref out, int64_t max);

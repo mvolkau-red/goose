@@ -37,7 +37,7 @@ namespace goose {
 // The state of a new frame instance: a struct of its own, whose fields
 // follow from the body (SettleFrame). `bindings` are the instance's type
 // arguments by name.
-inline void TypeCheck::BeginFrameInst(StructInst *inst, Line at,
+GOOSE_IMPL void TypeCheck::BeginFrameInst(StructInst *inst, Line at,
                                       vector<pair<string_view, TypeExpr *>> &bindings) {
     auto st = inst->st;
     auto ci = new CoroInst();
@@ -71,7 +71,7 @@ inline void TypeCheck::BeginFrameInst(StructInst *inst, Line at,
     pendingframes.push_back(ci);
 }
 
-inline int TypeCheck::AddStateField(CoroInst *ci, string_view name, TypeExpr *t) {
+GOOSE_IMPL int TypeCheck::AddStateField(CoroInst *ci, string_view name, TypeExpr *t) {
     Field f;
     f.name = name;
     f.line = ci->sf->line;
@@ -82,7 +82,7 @@ inline int TypeCheck::AddStateField(CoroInst *ci, string_view name, TypeExpr *t)
 }
 
 // Whether a value of type t holds a coroutine's frame by value.
-inline bool TypeCheck::HoldsFrame(TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::HoldsFrame(TypeExpr *t) {
     switch (t->kind) {
         case TY_STRUCT: return GetStructInst(t)->hasframe;
         case TY_ENUM: return GetEnumInst(t)->hasframe;
@@ -94,7 +94,7 @@ inline bool TypeCheck::HoldsFrame(TypeExpr *t) {
 
 // Whether a struct holding frames is flat: where its own fields are, and
 // each frame's state is, which its layout check says.
-inline bool TypeCheck::FlatWithFrames(StructInst *si) {
+GOOSE_IMPL bool TypeCheck::FlatWithFrames(StructInst *si) {
     if (!si->flat) return false;
     if (si->coro) {
         SettleFrame(si->coro, si->st->line);
@@ -108,7 +108,7 @@ inline bool TypeCheck::FlatWithFrames(StructInst *si) {
 
 // The types a coroutine's header names, as this instance has them: fixed-
 // size values, as its parameters are, since a frame is one (4.1).
-inline void TypeCheck::CoroSignature(CoroInst *ci) {
+GOOSE_IMPL void TypeCheck::CoroSignature(CoroInst *ci) {
     if (ci->sigknown) return;
     auto sf = ci->sf;
     WithBindings(ci->bindings, [&] {
@@ -195,7 +195,7 @@ struct TypeCheck::LayoutRoot {
     }
 };
 
-inline void TypeCheck::SettleFrame(CoroInst *ci, Line at) {
+GOOSE_IMPL void TypeCheck::SettleFrame(CoroInst *ci, Line at) {
     if (ci->layout == CoroInst::SETTLED || ci->layout == CoroInst::SETTLING) return;
     if (ci->layout == CoroInst::FAILED) throw Abandoned {};
     ci->layout = CoroInst::SETTLING;
@@ -249,7 +249,7 @@ inline void TypeCheck::SettleFrame(CoroInst *ci, Line at) {
 // done where a check can begin (a statement's start, once the globals are
 // initialized, whose order a body's check would otherwise depend on), so
 // that no query about a type has to do it on the way.
-inline void TypeCheck::SettlePending() {
+GOOSE_IMPL void TypeCheck::SettlePending() {
     while (!pendingframes.empty()) {
         auto ci = pendingframes.back();
         pendingframes.pop_back();
@@ -260,7 +260,7 @@ inline void TypeCheck::SettlePending() {
 // Once every root is checked: the frames nothing asked about, and whether
 // each type holding one is flat, which the later passes read as they do
 // any struct's.
-inline void TypeCheck::FinishFrames() {
+GOOSE_IMPL void TypeCheck::FinishFrames() {
     for (size_t i = 0; i < ast.coroinsts.size(); i++) {
         auto ci = ast.coroinsts[i];
         if (ci->layout == CoroInst::PENDING) CheckRoot([&] { SettleFrame(ci, Line {}); });
@@ -288,7 +288,7 @@ inline void TypeCheck::FinishFrames() {
 // The frame instance a coroutine's body is being checked for, by the frame
 // checking it; null in any other body. A block's body is no part of one
 // (CheckYield).
-inline CoroInst *TypeCheck::CurCoro() {
+GOOSE_IMPL CoroInst *TypeCheck::CurCoro() {
     auto &fr = frames.back();
     return fr.spec && fr.sf && fr.sf->coro && !fr.isfunval && !fr.isdefault ? fr.spec->coro
                                                                             : nullptr;
@@ -298,7 +298,7 @@ inline CoroInst *TypeCheck::CurCoro() {
 // it runs, and what it returns to a resume, the yielded value and whether
 // the coroutine yielded. A layout check of a coroutine that declares no
 // yield type learns it from the first yield.
-inline void TypeCheck::BeginCoroSpec(FnSpec *spec, Line callline) {
+GOOSE_IMPL void TypeCheck::BeginCoroSpec(FnSpec *spec, Line callline) {
     auto ft = spec->argtypes[0]->ref->sub;
     auto ci = GetStructInst(ft)->coro;
     spec->coro = ci;
@@ -321,7 +321,7 @@ inline void TypeCheck::BeginCoroSpec(FnSpec *spec, Line callline) {
 // variable read out of the frame as a resume begins, a `var` one a `var`,
 // then the body, then the return that finishes the frame where the body's
 // text ends. A value the body ends in is its result, as a return of it.
-inline void TypeCheck::CoroPrologue(FnSpec *spec) {
+GOOSE_IMPL void TypeCheck::CoroPrologue(FnSpec *spec) {
     auto sf = spec->sf->coro;
     auto body = spec->body;
     auto line = sf->line;
@@ -356,7 +356,7 @@ inline void TypeCheck::CoroPrologue(FnSpec *spec) {
 
 
 // `frame#.coro#.<field>`: a field of the state of the frame being run.
-inline Node *TypeCheck::StateField(Line line, VarDef *frame, string_view field) {
+GOOSE_IMPL Node *TypeCheck::StateField(Line line, VarDef *frame, string_view field) {
     auto id = ast.New<Ident>(line, "frame#");
     id->bound = frame;
     return ast.New<Dot>(line, ast.New<Dot>(line, id, "coro#"), field);
@@ -366,14 +366,14 @@ inline Node *TypeCheck::StateField(Line line, VarDef *frame, string_view field) 
 // constness an inferred type takes from where its value came (§9.5), which
 // one check of the body may give it and another not. A slot of a reference
 // or slice holds a read-only one as well.
-inline TypeExpr *TypeCheck::SlotType(TypeExpr *t) {
+GOOSE_IMPL TypeExpr *TypeCheck::SlotType(TypeExpr *t) {
     return IsRefOrSlice(t) ? ast.ConstOf(t) : ast.PlainOf(t);
 }
 
 // The slot of local v, which lives across a yield: the next one the layout
 // check gives, or, in a later check, the one it gave the local met at this
 // point, which has this type.
-inline int TypeCheck::CoroSlot(FnSpec *spec, VarDef *v, Node *at) {
+GOOSE_IMPL int TypeCheck::CoroSlot(FnSpec *spec, VarDef *v, Node *at) {
     if (v->coroslot >= 0) return v->coroslot;
     auto ci = spec->coro;
     auto st = SlotType(v->type);
@@ -400,7 +400,7 @@ inline int TypeCheck::CoroSlot(FnSpec *spec, VarDef *v, Node *at) {
 // checking the body (R1, R2, R5, R8), and of the locals in scope: each one
 // named again after this point (R3, UsedAfter) is kept in its slot of the
 // frame, stored before the suspension and loaded after it.
-inline void TypeCheck::CheckSuspension(Yield *y) {
+GOOSE_IMPL void TypeCheck::CheckSuspension(Yield *y) {
     auto fi = (int)frames.size() - 1;
     auto &fr = frames[fi];
     auto spec = fr.spec;
@@ -454,7 +454,7 @@ inline void TypeCheck::CheckSuspension(Yield *y) {
         }
         // R2: a temporary a construct's head left, or an earlier operand.
         Node *t = nullptr;
-        if (auto ie = Is<IfExpr>(n)) {
+        if (auto ie = Is<IfExpr>(n); ie && !ie->lowered) {
             if (next != ie->cond) t = FindTemp(ie->cond);
         } else if (auto m = Is<MatchExpr>(n)) {
             if (next != m->scrutinee) t = FindTemp(m->scrutinee);
@@ -606,20 +606,20 @@ inline void TypeCheck::CheckSuspension(Yield *y) {
     ClearLinearEmpties();
 }
 
-inline Node *TypeCheck::FrameIdent(Line line, VarDef *frame) {
+GOOSE_IMPL Node *TypeCheck::FrameIdent(Line line, VarDef *frame) {
     auto id = ast.New<Ident>(line, "frame#");
     id->bound = frame;
     return id;
 }
 
-inline string_view TypeCheck::SlotName(FnSpec *spec, VarDef *v) {
+GOOSE_IMPL string_view TypeCheck::SlotName(FnSpec *spec, VarDef *v) {
     return spec->coro->state->fields[(size_t)v->coroslot].name;
 }
 
 // A `for` whose body yields (R8): the loop's own state is kept in variables
 // of the loop (CheckFor), so a sequence is walked by index where it lies,
 // and has to be one the loop can find again after a resume.
-inline void TypeCheck::CoroForLoop(ForLoop *fl, Yield *y) {
+GOOSE_IMPL void TypeCheck::CoroForLoop(ForLoop *fl, Yield *y) {
     fl->suspends = true;
     if (fl->iterkind != IK_ARRAY && fl->iterkind != IK_SLICE) return;
     auto n = fl->iter;
@@ -650,7 +650,7 @@ inline void TypeCheck::CoroForLoop(ForLoop *fl, Yield *y) {
 // loop's scope beside its binders: what a yield in the body keeps of the
 // loop (CheckSuspension). `ctr` and `end` are the types of the counter and
 // the end, null for none.
-inline void TypeCheck::CoroForVars(ForLoop *fl, TypeExpr *ctr, TypeExpr *end) {
+GOOSE_IMPL void TypeCheck::CoroForVars(ForLoop *fl, TypeExpr *ctr, TypeExpr *end) {
     if (!CurCoro()) return;
     auto mk = [&](VarDef *&slot, string_view name, TypeExpr *t) {
         if (!t) return;
@@ -664,7 +664,7 @@ inline void TypeCheck::CoroForVars(ForLoop *fl, TypeExpr *ctr, TypeExpr *end) {
 // ------------------------------------------------------------------
 // yield.
 
-inline Val TypeCheck::CheckYield(Yield *y) {
+GOOSE_IMPL Val TypeCheck::CheckYield(Yield *y) {
     auto &fr = frames.back();
     if (fr.isdefault)
         Error(y, "a default value cannot yield: it has no frame to suspend (coroutines.md R7)");
@@ -702,6 +702,8 @@ inline Val TypeCheck::CheckYield(Yield *y) {
             SlotScope ss(*this, false);
             if (!ci->yieldtype) {
                 // The layout check's first yield: its type is the coroutine's.
+                // Rewind flow before rechecking against the inferred yield type so
+                // linear moves and definite assignments inside y->val check once.
                 auto entry = MarkFlow();
                 v = CheckValue(y->val, nullptr);
                 NoUntypedEmptyArray(v, y->val, "a yield");
@@ -823,7 +825,7 @@ inline Val TypeCheck::CheckYield(Yield *y) {
 // A return finishing the coroutine whose body frame tf checks: its values
 // are the coroutine's results, each stored into the frame, where result()
 // reads it once the resume that ran this has said the coroutine is done.
-inline void TypeCheck::CheckCoroReturn(Return *r, int tf) {
+GOOSE_IMPL void TypeCheck::CheckCoroReturn(Return *r, int tf) {
     auto spec = frames[tf].spec;
     auto ci = spec->coro;
     auto name = ci->sf->name;
@@ -873,7 +875,7 @@ inline void TypeCheck::CheckCoroReturn(Return *r, int tf) {
 // ------------------------------------------------------------------
 // resume(f) and resume(f, x): a call of the frame type's resume function.
 
-inline Val TypeCheck::CheckResume(Call *c, vector<Node *> &args, Val *precv, TypeExpr *expected) {
+GOOSE_IMPL Val TypeCheck::CheckResume(Call *c, vector<Node *> &args, Val *precv, TypeExpr *expected) {
     auto entry = MarkFlow();
     Val fv;
     if (precv) fv = *precv;
@@ -910,7 +912,7 @@ inline Val TypeCheck::CheckResume(Call *c, vector<Node *> &args, Val *precv, Typ
     // A literal variant no yield of the coroutine accepts (4.3).
     if (args.size() == 2 && ci->resumetype->kind == TY_ENUM && !ci->acceptsall) {
         SVariant *lit = nullptr;
-        if (auto sl = Is<StructLit>(args[1]); sl && sl->type->kind == TY_VARIANT)
+        if (auto sl = Is<StructLit>(args[1]); sl && sl->type && sl->type->kind == TY_VARIANT)
             lit = sl->type->var->variant;
         if (auto d = Is<Dot>(args[1])) {
             auto id = Is<Ident>(d->obj);
@@ -951,7 +953,7 @@ inline Val TypeCheck::CheckResume(Call *c, vector<Node *> &args, Val *precv, Typ
 
 // result(f): a call of the function the coroutine declares for it, which
 // reads the results out of a finished frame.
-inline Val TypeCheck::CheckResult(Call *c, vector<Node *> &args, Val *precv, TypeExpr *expected) {
+GOOSE_IMPL Val TypeCheck::CheckResult(Call *c, vector<Node *> &args, Val *precv, TypeExpr *expected) {
     auto entry = MarkFlow();
     Val fv;
     if (precv) fv = *precv;
@@ -998,7 +1000,7 @@ inline Val TypeCheck::CheckResult(Call *c, vector<Node *> &args, Val *precv, Typ
 // yield, kept in the caller's frame like any other, and the callee's yields
 // are the caller's. `args` are the arguments, a receiver first; the block
 // takes clones of them, and the call keeps them as written.
-inline Val TypeCheck::CheckCoroCall(Call *c, SFunction *sf, vector<Node *> args,
+GOOSE_IMPL Val TypeCheck::CheckCoroCall(Call *c, SFunction *sf, vector<Node *> args,
                                     TypeExpr *expected) {
     if (!CurCoro())
         Error(c, cat(sf->name, " is a coro fn, which only another coro fn's body calls: start "
@@ -1027,7 +1029,7 @@ inline Val TypeCheck::CheckCoroCall(Call *c, SFunction *sf, vector<Node *> args,
     return CheckLoweredCall(c, sf, expected);
 }
 
-inline Val TypeCheck::CheckLoweredCall(Call *c, SFunction *sf, TypeExpr *expected) {
+GOOSE_IMPL Val TypeCheck::CheckLoweredCall(Call *c, SFunction *sf, TypeExpr *expected) {
     auto b = c->lowered;
     auto line = c->line;
     c->spec = nullptr;

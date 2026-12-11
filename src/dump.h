@@ -8,14 +8,14 @@ namespace goose {
 // a dump of deeply nested source otherwise writes O(depth^2) spaces, and the
 // formatter's self-check dumps both its input and its output.
 constexpr int DUMPINDENTMAX = 256 / 4;
-inline void Indent(string &s, int ind) {
+GOOSE_IMPL void Indent(string &s, int ind) {
     s.append((size_t)min(ind, DUMPINDENTMAX) * 4, ' ');
 }
-inline void NL(string &s, int ind) { s += '\n'; Indent(s, ind); }
+GOOSE_IMPL void NL(string &s, int ind) { s += '\n'; Indent(s, ind); }
 
-inline void EscapeString(string &s, string_view v, char quote) {
-    s += quote;
-    for (auto c : v) {
+GOOSE_IMPL void EscapeStringBody(string &s, string_view v, char quote) {
+    for (size_t i = 0; i < v.size(); i++) {
+        auto c = v[i];
         switch (c) {
             case '\n': s += "\\n"; break;
             case '\t': s += "\\t"; break;
@@ -24,6 +24,10 @@ inline void EscapeString(string &s, string_view v, char quote) {
             case '\\': s += "\\\\"; break;
             case '"':  s += "\\\""; break;
             case '\'': s += "\\\'"; break;
+            case '$':
+                if (quote == '"' && i + 1 < v.size() && v[i + 1] == '{') s += "$$";
+                else s += '$';
+                break;
             default:
                 // Other control bytes as \xNN so dumps stay lexable; high bytes
                 // (e.g. UTF-8) pass through raw.
@@ -36,21 +40,27 @@ inline void EscapeString(string &s, string_view v, char quote) {
                 }
         }
     }
+}
+
+GOOSE_IMPL void EscapeString(string &s, string_view v, char quote) {
+    s += quote;
+    EscapeStringBody(s, v, quote);
     s += quote;
 }
 
-inline void DumpGenerics(string &s, const vector<GenericParam> &generics) {
+GOOSE_IMPL void DumpGenerics(string &s, const vector<GenericParam> &generics) {
     if (generics.empty()) return;
     s += "<";
     for (size_t i = 0; i < generics.size(); i++) {
         if (i) s += ", ";
+        if (generics[i].isconst) s += "const ";
         s += generics[i].name;
         if (generics[i].bound) { s += ": "; generics[i].bound->Dump(s); }
     }
     s += ">";
 }
 
-inline void TypeExpr::Dump(string &s, size_t limit) const {
+GOOSE_IMPL void TypeExpr::Dump(string &s, size_t limit) const {
     // A type shares its parts, so its text can be exponentially longer than
     // the type itself: each round of a runaway polymorphic recursion (§7.8)
     // may double it.
@@ -92,7 +102,20 @@ inline void TypeExpr::Dump(string &s, size_t limit) const {
             break;
         case TY_FLT:  s += FltStorageName(fltstorage); break;
         case TY_BOOL: s += "bool"; break;
-        case TY_STRUCT: s += struc->st->qname; ArgsDump(struc->args); break;
+        case TY_STRUCT:
+            if (struc->st->isanon) {
+                s += "struct { ";
+                for (size_t i = 0; i < struc->st->fields.size(); i++) {
+                    if (i) s += ", ";
+                    Append(s, struc->st->fields[i].name, ": ");
+                    struc->st->fields[i].type->Dump(s, limit);
+                }
+                s += " }";
+            } else {
+                s += struc->st->qname;
+                ArgsDump(struc->args);
+            }
+            break;
         case TY_ENUM:
             s += enu->en->qname;
             ArgsDump(enu->args);
@@ -100,6 +123,7 @@ inline void TypeExpr::Dump(string &s, size_t limit) const {
             break;
         case TY_GENERIC:
         case TY_UNRESOLVED:
+            if (named->barevariant) s += ".";
             s += named->name;
             ArgsDump(named->args);
             if (named->varmode) s += "..";
@@ -167,6 +191,10 @@ inline void TypeExpr::Dump(string &s, size_t limit) const {
             s += var->name;
             break;
         case TY_VOID: s += "void"; break;
+        case TY_CONSTVAL:
+            if (cval && cval->val) cval->val->Dump(s, 0);
+            else s += "<const>";
+            break;
     }
 }
 
@@ -174,7 +202,7 @@ inline void TypeExpr::Dump(string &s, size_t limit) const {
 // The block `a, b = f();` parses to (Parser::ParseMultiAssign), while it
 // still has that shape: the results' declaration, then one assignment of
 // each.
-inline const VarDecl *MultiAssignOf(const Block *b) {
+GOOSE_IMPL const VarDecl *MultiAssignOf(const Block *b) {
     auto vd = b->stmts.empty() ? nullptr : Is<VarDecl>(b->stmts[0]);
     if (!vd || !vd->results || b->tail || vd->inits.size() != 1 ||
         b->stmts.size() != vd->names.size() + 1)
@@ -186,7 +214,7 @@ inline const VarDecl *MultiAssignOf(const Block *b) {
     return vd;
 }
 
-inline bool EndsInBlock(const Node *n) {
+GOOSE_IMPL bool EndsInBlock(const Node *n) {
     if (auto b = Is<Block>(n); b && MultiAssignOf(b)) return false;
     if (Is<IfExpr>(n) || Is<MatchExpr>(n) || Is<EarlyBlock>(n) || Is<While>(n) ||
         Is<LoopExpr>(n) || Is<ForLoop>(n) || Is<FnDecl>(n) || Is<Block>(n) ||
@@ -202,11 +230,11 @@ inline bool EndsInBlock(const Node *n) {
 // reads as the user wrote it: an lvalue the checker bound by reference (§4.1)
 // prints without the `&` it inserted, an integer it converted to a float
 // (§6.3) without the conversion. --dump and --specs print every node.
-inline thread_local bool dumpwritten = false;
+// dumpwritten is declared in ast_ops.h.
 
 // The node that prints for n, which is also the one an operand is grouped by:
 // a receiver bound by reference prints as c.f(), not (c).f().
-inline const Node *Written(const Node *n) {
+GOOSE_IMPL const Node *Written(const Node *n) {
     if (!dumpwritten) return n;
     if (auto a = Is<AsCast>(n); a && a->implicit) return Written(a->child);
     auto u = Is<Unary>(n);
@@ -219,11 +247,12 @@ inline const Node *Written(const Node *n) {
 // keeps its meaning, and literals: 0x10.double() lexes as a malformed hex
 // float, and a constant the optimizer folds for --specs can be negative.
 // Struct literals need grouping in scrutinee contexts.
-inline void DumpOperand(string &s, const Node *n, int ind, bool postfix = false) {
+GOOSE_IMPL void DumpOperand(string &s, const Node *n, int ind, bool postfix = false) {
     n = Written(n);
-    auto parens = EndsInBlock(n) || Is<StructLit>(n) ||
+    auto parens = EndsInBlock(n) || Is<StructLit>(n) || Is<StructUpdate>(n) ||
                   Is<Return>(n) || Is<Break>(n) || Is<Continue>(n) || Is<Yield>(n) ||
-                  (postfix && (Is<Unary>(n) || Is<IntLit>(n) || Is<FltLit>(n)));
+                  (postfix && (Is<Unary>(n) || Is<Binary>(n) || Is<IntLit>(n) || Is<FltLit>(n) ||
+                               (Is<TryExpr>(n) && static_cast<const TryExpr *>(n)->dflt)));
     if (parens) s += "(";
     n->Dump(s, ind);
     if (parens) s += ")";
@@ -231,7 +260,7 @@ inline void DumpOperand(string &s, const Node *n, int ind, bool postfix = false)
 
 // The statements and tail of a block, one per line, through the closing
 // brace; Block and FunVal share the shape.
-inline void DumpBlockBody(string &s, const Block *b, int ind) {
+GOOSE_IMPL void DumpBlockBody(string &s, const Block *b, int ind) {
     for (auto st : b->stmts) {
         NL(s, ind + 1);
         st->Dump(s, ind + 1);
@@ -245,7 +274,7 @@ inline void DumpBlockBody(string &s, const Block *b, int ind) {
     s += "}";
 }
 
-inline void Block::Dump(string &s, int ind) const {
+GOOSE_IMPL void Block::Dump(string &s, int ind) const {
     if (auto vd = MultiAssignOf(this)) {
         for (size_t i = 1; i < stmts.size(); i++) {
             if (i > 1) s += ", ";
@@ -259,25 +288,28 @@ inline void Block::Dump(string &s, int ind) const {
     DumpBlockBody(s, this, ind);
 }
 
-inline void IntLit::Dump(string &s, int) const {
+GOOSE_IMPL void IntLit::Dump(string &s, int) const {
     if (!text.empty()) s += text;
     else if (uns) Append(s, (uint64_t)val);
     else Append(s, val);
 }
 
-inline void FltLit::Dump(string &s, int) const {
+GOOSE_IMPL void FltLit::Dump(string &s, int) const {
     if (!text.empty()) { s += text; return; }
     CatOne(s, val);
 }
 
-inline void BoolLit::Dump(string &s, int) const { s += val ? "true" : "false"; }
-inline void StrLit::Dump(string &s, int) const { EscapeString(s, val, '"'); }
-inline void Ident::Dump(string &s, int) const { s += name; }
+GOOSE_IMPL void BoolLit::Dump(string &s, int) const { s += val ? "true" : "false"; }
+GOOSE_IMPL void StrLit::Dump(string &s, int) const { EscapeString(s, val, '"'); }
+GOOSE_IMPL void Ident::Dump(string &s, int) const {
+    if (barevariant) s += ".";
+    s += name;
+}
 
 // Dumps an expression immediately followed by `,` (a match arm, or a non-final
 // list element): `return` would read the comma as another return value, and a
 // valueless `break` or `return` gets a block.
-inline void DumpBeforeComma(const Node *n, string &s, int ind) {
+GOOSE_IMPL void DumpBeforeComma(const Node *n, string &s, int ind) {
     auto brk = Is<Break>(n);
     auto ret = Is<Return>(n);
     if ((brk && !brk->val) || (ret && ret->vals.empty() && ret->from.empty())) {
@@ -296,7 +328,7 @@ inline void DumpBeforeComma(const Node *n, string &s, int ind) {
     }
 }
 
-inline void ArrayLit::Dump(string &s, int ind) const {
+GOOSE_IMPL void ArrayLit::Dump(string &s, int ind) const {
     s += "[";
     if (capexpr) {
         s += "..";
@@ -318,9 +350,8 @@ inline void ArrayLit::Dump(string &s, int ind) const {
     s += "]";
 }
 
-inline void StructLit::Dump(string &s, int ind) const {
-    type->Dump(s);
-    s += " { ";
+GOOSE_IMPL void StructLit::Dump(string &s, int ind) const {
+    if (type) { type->Dump(s); s += " { "; } else { s += ".{ "; }
     for (size_t i = 0; i < inits.size(); i++) {
         if (i) s += ", ";
         if (!inits[i].name.empty()) Append(s, inits[i].name, ": ");
@@ -331,11 +362,43 @@ inline void StructLit::Dump(string &s, int ind) const {
     s += inits.empty() && !defaultall ? "}" : " }";
 }
 
-inline void DumpArms(string &s, const vector<MatchArm> &arms, int ind);
-inline void DumpFragments(string &s, int ind, const Block *body, bool armfragments,
+GOOSE_IMPL void StructUpdate::Dump(string &s, int ind) const {
+    if (type) { type->Dump(s); s += " { "; } else { s += ".{ "; }
+    for (size_t i = 0; i < inits.size(); i++) {
+        if (i) s += ", ";
+        if (!inits[i].name.empty()) Append(s, inits[i].name, ": ");
+        DumpBeforeComma(inits[i].val, s, ind);
+    }
+    s += inits.empty() ? ".." : ", ..";
+    base->Dump(s, ind);
+    s += " }";
+}
+
+GOOSE_IMPL void IsExpr::Dump(string &s, int ind) const {
+    s += "(";
+    expr->Dump(s, ind);
+    s += " is ";
+    if (pat.kind == P_WILDCARD) {
+        s += "_";
+    } else {
+        for (size_t i = 0; i < pat.items.size(); i++) {
+            if (i) s += ", ";
+            pat.items[i].lo->Dump(s, ind);
+            if (pat.items[i].hi) {
+                s += pat.items[i].inclusive ? "..=" : "..";
+                pat.items[i].hi->Dump(s, ind);
+            }
+        }
+        if (!pat.binder.empty()) Append(s, " ", pat.byref ? "&" : "", pat.binder);
+    }
+    s += ")";
+}
+
+GOOSE_IMPL void DumpArms(string &s, const vector<MatchArm> &arms, int ind);
+GOOSE_IMPL void DumpFragments(string &s, int ind, const Block *body, bool armfragments,
                           const vector<MatchArm> &arms, const vector<FieldInit> &inits);
 
-inline void ConstFor::Dump(string &s, int ind) const {
+GOOSE_IMPL void ConstFor::Dump(string &s, int ind) const {
     s += "const for <";
     for (size_t i = 0; i < names.size(); i++) {
         if (i) s += ", ";
@@ -363,7 +426,7 @@ inline void ConstFor::Dump(string &s, int ind) const {
 
 // An expansion's fragments: a statement block, or a brace-delimited list of
 // arms or of initializer entries.
-inline void DumpFragments(string &s, int ind, const Block *body, bool armfragments,
+GOOSE_IMPL void DumpFragments(string &s, int ind, const Block *body, bool armfragments,
                           const vector<MatchArm> &arms, const vector<FieldInit> &inits) {
     if (body) body->Dump(s, ind);
     else if (armfragments) {
@@ -383,29 +446,70 @@ inline void DumpFragments(string &s, int ind, const Block *body, bool armfragmen
     }
 }
 
-inline void ConstAssert::Dump(string &s, int ind) const {
+GOOSE_IMPL void ConstAssert::Dump(string &s, int ind) const {
     s += "const assert ";
     DumpOperand(s, cond, ind);
     s += ", ";
     msg->Dump(s, ind);
 }
 
-inline void ConstQuery::Dump(string &s, int) const {
-    if (query == Q_SAME) {
-        s += "same<";
-        types[0]->Dump(s);
+GOOSE_IMPL void StrInterp::Dump(string &s, int ind) const {
+    s += '"';
+    for (size_t i = 0; i < segs.size(); i++) {
+        EscapeStringBody(s, segs[i], '"');
+        if (i < holes.size()) {
+            s += "${";
+            holes[i]->Dump(s, ind);
+            s += '}';
+        }
+    }
+    s += '"';
+}
+
+GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
+    auto qname = [&]() -> const char * {
+        switch (query) {
+            case Q_SAME: return "same";
+            case Q_HOLDS_LINEAR: return "holds_linear";
+            case Q_HAS_DEFAULT: return "has_default";
+            case Q_HAS_NOTE: return "has_note";
+            case Q_NOTE_ARG: return "note_arg";
+            case Q_SIZEOF: return "sizeof";
+            case Q_ALIGNOF: return "alignof";
+            case Q_OFFSETOF: return "offsetof";
+            case Q_TYPENAME: return "typename";
+            case Q_IS_INT: return "is_int";
+            case Q_IS_SIGNED: return "is_signed";
+            case Q_IS_FLOAT: return "is_float";
+            case Q_IS_BOOL: return "is_bool";
+            case Q_IS_STRUCT: return "is_struct";
+            case Q_IS_ENUM: return "is_enum";
+            case Q_IS_SLICE: return "is_slice";
+            case Q_IS_ARRAY: return "is_array";
+        }
+        return "query";
+    };
+    Append(s, qname(), "<");
+    if (query == Q_HAS_DEFAULT) {
+        s += name;
+    } else if (query == Q_HAS_NOTE || query == Q_NOTE_ARG) {
+        if (!types.empty()) types[0]->Dump(s);
+        else s += name;
         s += ", ";
-        types[1]->Dump(s);
-    } else if (query == Q_HOLDS_LINEAR) {
-        s += "holds_linear<";
+        EscapeString(s, arg, '"');
+    } else if (query == Q_OFFSETOF) {
         types[0]->Dump(s);
+        Append(s, ", ", name);
     } else {
-        Append(s, "has_default<", name);
+        for (size_t i = 0; i < types.size(); i++) {
+            if (i) s += ", ";
+            types[i]->Dump(s);
+        }
     }
     s += ">";
 }
 
-inline void ConstIf::Dump(string &s, int ind) const {
+GOOSE_IMPL void ConstIf::Dump(string &s, int ind) const {
     for (auto &br : branches) {
         if (&br != &branches[0]) s += " else ";
         if (br.cond) {
@@ -417,7 +521,7 @@ inline void ConstIf::Dump(string &s, int ind) const {
     }
 }
 
-inline void Unary::Dump(string &s, int ind) const {
+GOOSE_IMPL void Unary::Dump(string &s, int ind) const {
     if (Written(this) != this) {
         child->Dump(s, ind);
         return;
@@ -427,7 +531,7 @@ inline void Unary::Dump(string &s, int ind) const {
     DumpOperand(s, child, ind, true);
 }
 
-inline void Binary::Dump(string &s, int ind) const {
+GOOSE_IMPL void Binary::Dump(string &s, int ind) const {
     // Fully parenthesized: dumps double as a precedence test.
     s += "(";
     DumpOperand(s, left, ind);
@@ -436,13 +540,13 @@ inline void Binary::Dump(string &s, int ind) const {
     s += ")";
 }
 
-inline void Dot::Dump(string &s, int ind) const {
+GOOSE_IMPL void Dot::Dump(string &s, int ind) const {
     if (enumtype) enumtype->Dump(s);
     else DumpOperand(s, obj, ind, true);
     Append(s, ".", name);
 }
 
-inline void Call::Dump(string &s, int ind) const {
+GOOSE_IMPL void Call::Dump(string &s, int ind) const {
     DumpOperand(s, callee, ind, true);
     if (!tyargs.empty()) {
         s += "<";
@@ -470,14 +574,14 @@ inline void Call::Dump(string &s, int ind) const {
     }
 }
 
-inline void Index::Dump(string &s, int ind) const {
+GOOSE_IMPL void Index::Dump(string &s, int ind) const {
     DumpOperand(s, obj, ind, true);
     s += "[";
     idx->Dump(s, ind);
     s += "]";
 }
 
-inline void SliceExpr::Dump(string &s, int ind) const {
+GOOSE_IMPL void SliceExpr::Dump(string &s, int ind) const {
     DumpOperand(s, obj, ind, true);
     s += "[";
     if (lo) {
@@ -492,7 +596,7 @@ inline void SliceExpr::Dump(string &s, int ind) const {
     s += "]";
 }
 
-inline void AsCast::Dump(string &s, int ind) const {
+GOOSE_IMPL void AsCast::Dump(string &s, int ind) const {
     if (Written(this) != this) {
         child->Dump(s, ind);
         return;
@@ -504,17 +608,17 @@ inline void AsCast::Dump(string &s, int ind) const {
     s += ")";
 }
 
-inline void NullLit::Dump(string &s, int) const { s += "null"; }
+GOOSE_IMPL void NullLit::Dump(string &s, int) const { s += "null"; }
 
-inline void SelfRef::Dump(string &s, int) const { s += "self"; }
+GOOSE_IMPL void SelfRef::Dump(string &s, int) const { s += "self"; }
 
-inline void RangeExpr::Dump(string &s, int ind) const {
+GOOSE_IMPL void RangeExpr::Dump(string &s, int ind) const {
     DumpOperand(s, lo, ind);
     s += "..";
     DumpOperand(s, hi, ind);
 }
 
-inline void IfExpr::Dump(string &s, int ind) const {
+GOOSE_IMPL void IfExpr::Dump(string &s, int ind) const {
     s += "if ";
     DumpOperand(s, cond, ind);
     s += " ";
@@ -525,10 +629,29 @@ inline void IfExpr::Dump(string &s, int ind) const {
     }
 }
 
+GOOSE_IMPL void TryExpr::Dump(string &s, int ind) const {
+    if (kind == TRY_COALESCE) {
+        s += "(";
+        DumpOperand(s, expr, ind);
+        s += " ?? ";
+        DumpOperand(s, dflt, ind);
+        s += ")";
+    } else if (kind == TRY_PROP || !dflt) {
+        DumpOperand(s, expr, ind, true);
+        s += "?";
+    } else {
+        s += "(";
+        DumpOperand(s, expr, ind, true);
+        s += " ? ";
+        dflt->Dump(s, ind);
+        s += ")";
+    }
+}
+
 // A match's arms, each on a line of its own at ind + 1, then the closing
 // brace's line at ind: `pattern => expr,`, or a `const for` or `const if`
 // of arms.
-inline void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
+GOOSE_IMPL void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
     for (auto &arm : arms) {
         NL(s, ind + 1);
         if (arm.expansion) {
@@ -541,11 +664,12 @@ inline void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
             if (&pi != &arm.pat.items[0]) s += ", ";
             pi.lo->Dump(s, ind);
             if (pi.hi) {
-                s += "..";
+                s += pi.inclusive ? "..=" : "..";
                 pi.hi->Dump(s, ind);
             }
         }
         if (!arm.pat.binder.empty()) Append(s, arm.pat.byref ? " &" : " ", arm.pat.binder);
+        if (arm.guard) { s += " if "; DumpOperand(s, arm.guard, ind + 1); }
         s += " => ";
         DumpBeforeComma(arm.body, s, ind + 1);
         s += ",";
@@ -553,7 +677,7 @@ inline void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
     NL(s, ind);
 }
 
-inline void MatchExpr::Dump(string &s, int ind) const {
+GOOSE_IMPL void MatchExpr::Dump(string &s, int ind) const {
     s += "match ";
     DumpOperand(s, scrutinee, ind);
     s += " {";
@@ -561,24 +685,25 @@ inline void MatchExpr::Dump(string &s, int ind) const {
     s += "}";
 }
 
-inline void EarlyBlock::Dump(string &s, int ind) const {
+GOOSE_IMPL void EarlyBlock::Dump(string &s, int ind) const {
     s += "block ";
     body->Dump(s, ind);
 }
 
-inline void While::Dump(string &s, int ind) const {
+GOOSE_IMPL void While::Dump(string &s, int ind) const {
     s += "while ";
     DumpOperand(s, cond, ind);
     s += " ";
     body->Dump(s, ind);
 }
 
-inline void LoopExpr::Dump(string &s, int ind) const {
+GOOSE_IMPL void LoopExpr::Dump(string &s, int ind) const {
     s += "loop ";
     body->Dump(s, ind);
 }
 
-inline void ForLoop::Dump(string &s, int ind) const {
+GOOSE_IMPL void ForLoop::Dump(string &s, int ind) const {
+    if (simd) s += "simd ";
     s += "for ";
     if (byref) s += "&";
     s += var;
@@ -595,11 +720,12 @@ inline void ForLoop::Dump(string &s, int ind) const {
     if (idxtype) binder(idxtype);
     s += " in ";
     DumpOperand(s, iter, ind);
+    if (reduce != RED_NONE) Append(s, " reduce(", ReduceOpName(reduce), ")");
     s += " ";
     body->Dump(s, ind);
 }
 
-inline void Return::Dump(string &s, int ind) const {
+GOOSE_IMPL void Return::Dump(string &s, int ind) const {
     s += "return";
     for (size_t i = 0; i < vals.size(); i++) {
         s += i ? ", " : " ";
@@ -608,7 +734,7 @@ inline void Return::Dump(string &s, int ind) const {
     if (!from.empty()) Append(s, " from ", from);
 }
 
-inline void Break::Dump(string &s, int ind) const {
+GOOSE_IMPL void Break::Dump(string &s, int ind) const {
     s += "break";
     if (val) {
         s += " ";
@@ -622,7 +748,7 @@ inline void Break::Dump(string &s, int ind) const {
     }
 }
 
-inline void Continue::Dump(string &s, int) const { s += "continue"; }
+GOOSE_IMPL void Continue::Dump(string &s, int) const { s += "continue"; }
 
 // Whether a conversion stands in a yield's value outside every bracket of it,
 // where it would read back as the yield's own `as` (Parser::ParseYield).
@@ -657,7 +783,7 @@ inline void Yield::Dump(string &s, int ind) const {
 // The statement form where the body is one statement (a block of its own
 // stays the block form), the block form otherwise; both parse back to the
 // same body.
-inline void Defer::Dump(string &s, int ind) const {
+GOOSE_IMPL void Defer::Dump(string &s, int ind) const {
     s += "defer ";
     if (body->stmts.size() == 1 && !body->tail && !Is<Block>(body->stmts[0])) {
         body->stmts[0]->Dump(s, ind);
@@ -667,12 +793,12 @@ inline void Defer::Dump(string &s, int ind) const {
 }
 
 // Optimizer output only (--specs); this form does not reparse.
-inline void InlineBlock::Dump(string &s, int ind) const {
+GOOSE_IMPL void InlineBlock::Dump(string &s, int ind) const {
     Append(s, "inline ", sf->qname, "#", spec->id, " ");
     body->Dump(s, ind);
 }
 
-inline void FunVal::Dump(string &s, int ind) const {
+GOOSE_IMPL void FunVal::Dump(string &s, int ind) const {
     s += "{";
     if (explicit_params) {
         for (size_t i = 0; i < params.size(); i++) {
@@ -686,7 +812,52 @@ inline void FunVal::Dump(string &s, int ind) const {
     DumpBlockBody(s, body, ind);
 }
 
-inline void VarDecl::Dump(string &s, int ind) const {
+inline void DumpCanonicalNoteSrc(string &s, const string &raw) {
+    try {
+        Lexer lx("", raw.c_str());
+        TType prev = T_EOF;
+        while (lx.tok != T_EOF) {
+            if (lx.tok == T_COMMA) {
+                auto nt = lx.PeekTok();
+                if (nt == T_RCURLY || nt == T_RPAREN || nt == T_RBRACKET) { lx.Next(); continue; }
+            }
+            if (prev != T_EOF) {
+                bool no_sp = prev == T_DOT || prev == T_COLONCOLON || prev == T_LPAREN ||
+                             prev == T_LBRACKET || prev == T_HASH || prev == T_AT || prev == T_NOT ||
+                             lx.tok == T_DOT || lx.tok == T_COLONCOLON || lx.tok == T_LPAREN ||
+                             lx.tok == T_RPAREN || lx.tok == T_LBRACKET || lx.tok == T_RBRACKET ||
+                             lx.tok == T_COMMA || lx.tok == T_COLON ||
+                             (prev == T_LCURLY && lx.tok == T_RCURLY);
+                if (!no_sp) s += ' ';
+            }
+            s += lx.attr;
+            prev = lx.tok;
+            lx.Next();
+        }
+    } catch (CompileError &) {
+        s += raw;
+    }
+}
+
+GOOSE_IMPL void DumpNotes(string &s, const vector<Note> &notes, int ind) {
+    for (auto &n : notes) {
+        s += n.standalone ? "@!" : "@";
+        if (!n.expr_src.empty()) {
+            DumpCanonicalNoteSrc(s, n.expr_src);
+        } else {
+            s += n.name;
+            if (!n.args.empty()) {
+                s += "(";
+                DumpCanonicalNoteSrc(s, n.args);
+                s += ")";
+            }
+        }
+        NL(s, ind);
+    }
+}
+
+GOOSE_IMPL void VarDecl::Dump(string &s, int ind) const {
+    if (!notes.empty()) DumpNotes(s, notes, ind);
     if (reusable) s += reusable == RU_SLICES ? "reusable[] " : "reusable ";
     s += isconst ? "const " : isvar ? "var " : "let ";
     // A namespaced global dumps with its qualifier: the dump merges every
@@ -703,26 +874,28 @@ inline void VarDecl::Dump(string &s, int ind) const {
     }
 }
 
-inline void Assign::Dump(string &s, int ind) const {
+GOOSE_IMPL void Assign::Dump(string &s, int ind) const {
     lval->Dump(s, ind);
     Append(s, " ", TName(op), " ");
     rhs->Dump(s, ind);
 }
 
-inline void IncDec::Dump(string &s, int ind) const {
+GOOSE_IMPL void IncDec::Dump(string &s, int ind) const {
     lval->Dump(s, ind);
     s += TName(op);
 }
 
-inline void DumpFields(string &s, const vector<Field> &fields, int ind) {
+GOOSE_IMPL void DumpFields(string &s, const vector<Field> &fields, int ind) {
     for (auto &f : fields) {
         NL(s, ind + 1);
+        DumpNotes(s, f.notes, ind + 1);
         if (f.ispad) {
             s += "pad";
             if (f.padsize >= 0) Append(s, " ", f.padsize);
         } else {
             // `let f: const T` is written back as its sugar, `const f: T`.
             auto sugar = f.isconst && f.type->cq;
+            if (f.sealed) s += "sealed ";
             if (f.isconst) s += sugar ? "const " : "let ";
             Append(s, f.name, ": ");
             if (sugar) {
@@ -741,7 +914,8 @@ inline void DumpFields(string &s, const vector<Field> &fields, int ind) {
     }
 }
 
-inline void FnDecl::Dump(string &s, int ind) const {
+GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
+    DumpNotes(s, sf->notes, ind);
     if (sf->isdeprecated) {
         s += "deprecated ";
         if (!sf->deprecatemsg.empty()) {
@@ -759,6 +933,7 @@ inline void FnDecl::Dump(string &s, int ind) const {
         if (sf->dylib.empty()) s += "extern ";
     }
     if (sf->trusted) s += "trusted ";
+    if (sf->ispure) s += "pure ";
     // A nested function takes its enclosing function's checkfree.
     if (sf->checkfree && !(sf->isnested && sf->outer && sf->outer->checkfree))
         s += "checkfree ";
@@ -796,6 +971,12 @@ inline void FnDecl::Dump(string &s, int ind) const {
         s += " resume ";
         sf->resumetype->Dump(s);
     }
+    for (auto ca : sf->const_requires) {
+        s += " const requires ";
+        DumpOperand(s, ca->cond, ind);
+        s += ", ";
+        ca->msg->Dump(s, ind);
+    }
     if (sf->isextern) {
         if (sf->cname != sf->name) { s += " = "; EscapeString(s, sf->cname, '"'); }
         s += ";";
@@ -805,17 +986,36 @@ inline void FnDecl::Dump(string &s, int ind) const {
     sf->body->Dump(s, ind);
 }
 
-inline void StructDecl::Dump(string &s, int ind) const {
+GOOSE_IMPL void StructDecl::Dump(string &s, int ind) const {
+    DumpNotes(s, st->notes, ind);
+    if (st->issealed) s += "sealed ";
     if (st->isroot) s += "root ";
+    if (st->issoa) s += "soa ";
     Append(s, "struct ", st->qname);
     DumpGenerics(s, st->generics);
+    for (auto ca : st->const_requires) {
+        s += " const requires ";
+        DumpOperand(s, ca->cond, ind);
+        s += ", ";
+        ca->msg->Dump(s, ind);
+    }
+    if (st->istuple) {
+        s += "(";
+        for (size_t i = 0; i < st->fields.size(); i++) {
+            if (i) s += ", ";
+            st->fields[i].type->Dump(s);
+        }
+        s += ");";
+        return;
+    }
     s += " {";
     DumpFields(s, st->fields, ind);
     NL(s, ind);
     s += "}";
 }
 
-inline void EnumDecl::Dump(string &s, int ind) const {
+GOOSE_IMPL void EnumDecl::Dump(string &s, int ind) const {
+    DumpNotes(s, en->notes, ind);
     Append(s, "enum ", en->qname);
     DumpGenerics(s, en->generics);
     s += " {";
@@ -834,13 +1034,15 @@ inline void EnumDecl::Dump(string &s, int ind) const {
     s += "}";
 }
 
-inline void AliasDecl::Dump(string &s, int) const {
+GOOSE_IMPL void AliasDecl::Dump(string &s, int ind) const {
+    DumpNotes(s, al->notes, ind);
     Append(s, "type ", al->qname, " = ");
     al->type->Dump(s);
     s += ";";
 }
 
-inline void Ast::Dump(string &s) const {
+GOOSE_IMPL void Ast::Dump(string &s) const {
+    if (!standalone_notes.empty()) DumpNotes(s, standalone_notes, 0);
     // The members of an extern block (§7.10) are consecutive declarations
     // with its library, printed back inside the block; two blocks of one
     // library in a row print as one, which declares the same.
@@ -871,7 +1073,7 @@ inline void Ast::Dump(string &s) const {
 // variants: a line naming each one that has one (`fn add`, `field
 // Point.x`, `variant Shape.Circle`), then the comment's lines, each less
 // its indentation and indented by four spaces.
-inline void DumpDocs(Ast &ast, string &s) {
+GOOSE_IMPL void DumpDocs(Ast &ast, string &s) {
     auto doc = [&](const string &head, string_view text) {
         if (text.empty()) return;
         Append(s, head, "\n");

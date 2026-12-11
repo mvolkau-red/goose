@@ -1,0 +1,4 @@
+// Fourneau thread-per-core async HTTP I/O package (Linux epoll + kTLS, Windows WSAPoll, macOS/BSD poll).
+c_sources = ["src/http_io.c"];
+c_libs_windows = ["ws2_32"];
+c_libs_linux = ["pthread"];

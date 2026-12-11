@@ -7,39 +7,39 @@
 // set errno are libm's under the runtime's names, which tell the C compiler
 // they depend on their arguments alone (Goose has no errno).
 
-extern fn sqrt(x: f64) -> f64 = "gs_sqrt";            extern fn sqrt(x: f32) -> f32 = "gs_sqrtf";
-extern fn sin(x: f64) -> f64 = "gs_sin";              extern fn sin(x: f32) -> f32 = "gs_sinf";
-extern fn cos(x: f64) -> f64 = "gs_cos";              extern fn cos(x: f32) -> f32 = "gs_cosf";
-extern fn tan(x: f64) -> f64 = "gs_tan";              extern fn tan(x: f32) -> f32 = "gs_tanf";
-extern fn asin(x: f64) -> f64 = "gs_asin";            extern fn asin(x: f32) -> f32 = "gs_asinf";
-extern fn acos(x: f64) -> f64 = "gs_acos";            extern fn acos(x: f32) -> f32 = "gs_acosf";
-extern fn atan(x: f64) -> f64 = "gs_atan";            extern fn atan(x: f32) -> f32 = "gs_atanf";
-extern fn atan2(y: f64, x: f64) -> f64 = "gs_atan2";  extern fn atan2(y: f32, x: f32) -> f32 = "gs_atan2f";
-extern fn exp(x: f64) -> f64 = "gs_exp";              extern fn exp(x: f32) -> f32 = "gs_expf";
-extern fn log(x: f64) -> f64 = "gs_log";              extern fn log(x: f32) -> f32 = "gs_logf";
-extern fn log2(x: f64) -> f64 = "gs_log2";            extern fn log2(x: f32) -> f32 = "gs_log2f";
-extern fn log10(x: f64) -> f64 = "gs_log10";          extern fn log10(x: f32) -> f32 = "gs_log10f";
-extern fn pow(x: f64, y: f64) -> f64 = "gs_pow";      extern fn pow(x: f32, y: f32) -> f32 = "gs_powf";
-extern fn hypot(x: f64, y: f64) -> f64 = "gs_hypot";  extern fn hypot(x: f32, y: f32) -> f32 = "gs_hypotf";
-extern fn cbrt(x: f64) -> f64 = "gs_cbrt";            extern fn cbrt(x: f32) -> f32 = "gs_cbrtf";
-extern fn exp2(x: f64) -> f64 = "gs_exp2";            extern fn exp2(x: f32) -> f32 = "gs_exp2f";
-extern fn expm1(x: f64) -> f64 = "gs_expm1";          extern fn expm1(x: f32) -> f32 = "gs_expm1f";
-extern fn log1p(x: f64) -> f64 = "gs_log1p";          extern fn log1p(x: f32) -> f32 = "gs_log1pf";
-extern fn sinh(x: f64) -> f64 = "gs_sinh";            extern fn sinh(x: f32) -> f32 = "gs_sinhf";
-extern fn cosh(x: f64) -> f64 = "gs_cosh";            extern fn cosh(x: f32) -> f32 = "gs_coshf";
-extern fn tanh(x: f64) -> f64 = "gs_tanh";            extern fn tanh(x: f32) -> f32 = "gs_tanhf";
+pure extern fn sqrt(x: f64) -> f64 = "gs_sqrt";            pure extern fn sqrt(x: f32) -> f32 = "gs_sqrtf";
+pure extern fn sin(x: f64) -> f64 = "gs_sin";              pure extern fn sin(x: f32) -> f32 = "gs_sinf";
+pure extern fn cos(x: f64) -> f64 = "gs_cos";              pure extern fn cos(x: f32) -> f32 = "gs_cosf";
+pure extern fn tan(x: f64) -> f64 = "gs_tan";              pure extern fn tan(x: f32) -> f32 = "gs_tanf";
+pure extern fn asin(x: f64) -> f64 = "gs_asin";            pure extern fn asin(x: f32) -> f32 = "gs_asinf";
+pure extern fn acos(x: f64) -> f64 = "gs_acos";            pure extern fn acos(x: f32) -> f32 = "gs_acosf";
+pure extern fn atan(x: f64) -> f64 = "gs_atan";            pure extern fn atan(x: f32) -> f32 = "gs_atanf";
+pure extern fn atan2(y: f64, x: f64) -> f64 = "gs_atan2";  pure extern fn atan2(y: f32, x: f32) -> f32 = "gs_atan2f";
+pure extern fn exp(x: f64) -> f64 = "gs_exp";              pure extern fn exp(x: f32) -> f32 = "gs_expf";
+pure extern fn log(x: f64) -> f64 = "gs_log";              pure extern fn log(x: f32) -> f32 = "gs_logf";
+pure extern fn log2(x: f64) -> f64 = "gs_log2";            pure extern fn log2(x: f32) -> f32 = "gs_log2f";
+pure extern fn log10(x: f64) -> f64 = "gs_log10";          pure extern fn log10(x: f32) -> f32 = "gs_log10f";
+pure extern fn pow(x: f64, y: f64) -> f64 = "gs_pow";      pure extern fn pow(x: f32, y: f32) -> f32 = "gs_powf";
+pure extern fn hypot(x: f64, y: f64) -> f64 = "gs_hypot";  pure extern fn hypot(x: f32, y: f32) -> f32 = "gs_hypotf";
+pure extern fn cbrt(x: f64) -> f64 = "gs_cbrt";            pure extern fn cbrt(x: f32) -> f32 = "gs_cbrtf";
+pure extern fn exp2(x: f64) -> f64 = "gs_exp2";            pure extern fn exp2(x: f32) -> f32 = "gs_exp2f";
+pure extern fn expm1(x: f64) -> f64 = "gs_expm1";          pure extern fn expm1(x: f32) -> f32 = "gs_expm1f";
+pure extern fn log1p(x: f64) -> f64 = "gs_log1p";          pure extern fn log1p(x: f32) -> f32 = "gs_log1pf";
+pure extern fn sinh(x: f64) -> f64 = "gs_sinh";            pure extern fn sinh(x: f32) -> f32 = "gs_sinhf";
+pure extern fn cosh(x: f64) -> f64 = "gs_cosh";            pure extern fn cosh(x: f32) -> f32 = "gs_coshf";
+pure extern fn tanh(x: f64) -> f64 = "gs_tanh";            pure extern fn tanh(x: f32) -> f32 = "gs_tanhf";
 // x * y + z, rounded once where the code is built for FMA and twice where it
 // is not: which is the implementation's, so results may differ between
 // machines (§7.12). A simd fn's versions past the baseline round once.
-extern fn mul_add(x: f64, y: f64, z: f64) -> f64 = "gs_mul_add";
-extern fn mul_add(x: f32, y: f32, z: f32) -> f32 = "gs_mul_addf";
-extern fn floor(x: f64) -> f64;                       extern fn floor(x: f32) -> f32 = "floorf";
-extern fn ceil(x: f64) -> f64;                        extern fn ceil(x: f32) -> f32 = "ceilf";
-extern fn round(x: f64) -> f64;                       extern fn round(x: f32) -> f32 = "roundf";
-extern fn trunc(x: f64) -> f64;                       extern fn trunc(x: f32) -> f32 = "truncf";
+pure extern fn mul_add(x: f64, y: f64, z: f64) -> f64 = "gs_mul_add";
+pure extern fn mul_add(x: f32, y: f32, z: f32) -> f32 = "gs_mul_addf";
+pure extern fn floor(x: f64) -> f64;                       pure extern fn floor(x: f32) -> f32 = "floorf";
+pure extern fn ceil(x: f64) -> f64;                        pure extern fn ceil(x: f32) -> f32 = "ceilf";
+pure extern fn round(x: f64) -> f64;                       pure extern fn round(x: f32) -> f32 = "roundf";
+pure extern fn trunc(x: f64) -> f64;                       pure extern fn trunc(x: f32) -> f32 = "truncf";
 // x's magnitude with y's sign, -0.0 and NaN's sign included: the sign bit,
 // which no comparison can read.
-extern fn copysign(x: f64, y: f64) -> f64;            extern fn copysign(x: f32, y: f32) -> f32 = "copysignf";
+pure extern fn copysign(x: f64, y: f64) -> f64;            pure extern fn copysign(x: f32, y: f32) -> f32 = "copysignf";
 
 let PI = 3.141592653589793;
 let TAU = 6.283185307179586;

@@ -42,3 +42,12 @@
 namespace goose {
 using namespace std;
 }  // namespace goose
+
+// Companion headers hold out-of-line member definitions. In multi-TU builds
+// (the default) each companion is compiled in one tu_*.cpp so symbols get
+// external linkage; in single-TU unity builds (-DGOOSE_UNITY) they stay inline.
+#ifdef GOOSE_UNITY
+#define GOOSE_IMPL inline
+#else
+#define GOOSE_IMPL
+#endif

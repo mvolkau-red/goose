@@ -118,6 +118,7 @@ struct Analysis {
     vector<FileIndex> files;        // Per source.
     unordered_map<const Node *, const FunVal *> funvals;  // A block's body -> the block.
     unordered_map<const Node *, vector<Node *>> clones;   // Source node -> its clones.
+    unordered_set<const SFunction *> impure_fns;          // Functions with side effects (from Purity).
     // The clones an exemplar check made (FnSpec::exemplar), which follow
     // the real ones in `clones`.
     unordered_set<const Node *> exemplarclones;
@@ -425,6 +426,13 @@ struct Analysis {
                         o.isvar = arm.pat.byref;
                         view(o, fileidx, arm.pat.binder);
                     }
+                }
+            } else if (auto ise = Is<IsExpr>(n)) {
+                if (!ise->pat.binder.empty()) {
+                    auto o = decl(Occurrence::BINDER);
+                    o.node = n;
+                    o.isvar = ise->pat.byref;
+                    view(o, fileidx, ise->pat.binder);
                 }
             } else if (auto fv = Is<FunVal>(n)) {
                 funvals[fv->body] = fv;

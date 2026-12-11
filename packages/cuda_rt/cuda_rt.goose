@@ -1,0 +1,46 @@
+// Zero-SDK CUDA Driver API bindings (runtime LoadLibrary/dlopen of nvcuda.dll / libcuda.so.1).
+namespace cuda_rt;
+
+const ATTR_MAX_THREADS_PER_BLOCK: i32 = 1;
+const ATTR_MAX_SMEM_PER_BLOCK: i32 = 8;
+const ATTR_MULTIPROCESSOR_COUNT: i32 = 16;
+const ATTR_CC_MAJOR: i32 = 75;
+const ATTR_CC_MINOR: i32 = 76;
+
+extern fn available() -> i64 = "goose_cuda_available";
+extern fn last_error(out: u8[>..]&) = "goose_cuda_last_error";
+extern fn device_name(dev_idx: i32, out: u8[>..]&) -> i64 = "goose_cuda_device_name";
+extern fn device_attr(dev_idx: i32, attr: i32) -> i32 = "goose_cuda_device_attr";
+
+extern fn ctx_open(dev_idx: i32) -> u64 = "goose_cuda_ctx_open";
+extern fn ctx_close(dev_idx: i32, ctx: u64) = "goose_cuda_ctx_close";
+
+extern fn stream_create() -> u64 = "goose_cuda_stream_create";
+extern fn stream_sync(stream: u64) -> i32 = "goose_cuda_stream_sync";
+extern fn stream_destroy(stream: u64) = "goose_cuda_stream_destroy";
+
+extern fn event_create() -> u64 = "goose_cuda_event_create";
+extern fn event_record(ev: u64, stream: u64) -> i32 = "goose_cuda_event_record";
+extern fn event_sync(ev: u64) -> i32 = "goose_cuda_event_sync";
+extern fn event_elapsed(start_ev: u64, end_ev: u64) -> f32 = "goose_cuda_event_elapsed";
+extern fn event_destroy(ev: u64) = "goose_cuda_event_destroy";
+
+extern fn alloc(nbytes: i64) -> u64 = "goose_cuda_alloc";
+extern fn free(dptr: u64) = "goose_cuda_free";
+
+extern fn htod_async_staged(dptr: u64, src: const u8[:], stream: u64) -> u64 = "goose_cuda_htod_async_staged";
+extern fn dtoh_async_staged(dptr: u64, nbytes: i64, stream: u64) -> u64 = "goose_cuda_dtoh_async_staged";
+extern fn staging_free(stage: u64) = "goose_cuda_staging_free";
+extern fn staging_finish_image(stage: u64, nbytes: i64, out: u8[>..]&) = "goose_cuda_staging_finish_image";
+extern fn staging_finish_f32(stage: u64, nbytes: i64, dst: f32[:]) -> i32 = "goose_cuda_staging_finish_f32";
+extern fn staging_finish_u32(stage: u64, nbytes: i64, dst: u32[:]) -> i32 = "goose_cuda_staging_finish_u32";
+extern fn staging_finish_i32(stage: u64, nbytes: i64, dst: i32[:]) -> i32 = "goose_cuda_staging_finish_i32";
+
+extern fn module_load_ptx(ptx: const u8[:]) -> u64 = "goose_cuda_module_load_ptx";
+extern fn module_unload(mod_h: u64) = "goose_cuda_module_unload";
+extern fn module_get_fn(mod_h: u64, name: const u8[:]) -> u64 = "goose_cuda_module_get_fn";
+extern fn launch(fn_h: u64,
+                 gx: u32, gy: u32, gz: u32,
+                 bx: u32, by: u32, bz: u32,
+                 smem_bytes: u32, stream: u64,
+                 args: const u64[:]) -> i32 = "goose_cuda_launch";

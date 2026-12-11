@@ -7,7 +7,7 @@
 
 namespace goose {
 
-inline Val IntLit::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val IntLit::Check(TypeCheck &tc, TypeExpr *) {
     Val v;
     v.type = tc.ast.inttypes[uns ? IS_U64 : IS_I64];
     if (fixedtype) { v.type = fixedtype; v.nonneg = uns || val >= 0; return v; }
@@ -18,7 +18,7 @@ inline Val IntLit::Check(TypeCheck &tc, TypeExpr *) {
     return v;
 }
 
-inline Val FltLit::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val FltLit::Check(TypeCheck &tc, TypeExpr *) {
     Val v;
     v.type = tc.ast.flttypes[FS_F64];
     if (fixedtype) { v.type = fixedtype; return v; }
@@ -27,13 +27,13 @@ inline Val FltLit::Check(TypeCheck &tc, TypeExpr *) {
     return v;
 }
 
-inline Val BoolLit::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val BoolLit::Check(TypeCheck &tc, TypeExpr *) {
     Val v;
     v.type = tc.ast.booltype;
     return v;
 }
 
-inline Val NullLit::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val NullLit::Check(TypeCheck &tc, TypeExpr *expected) {
     Val v;
     v.isnull = true;
     v.writable = true;   // Nothing to write: fits a writable slot or parameter.
@@ -45,14 +45,14 @@ inline Val NullLit::Check(TypeCheck &tc, TypeExpr *expected) {
 
 // `self` is consumed by CheckInits in the only position that gives it a
 // meaning, so reaching the general expression path means it is misplaced.
-inline Val SelfRef::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val SelfRef::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "self is only valid as the initializer of a non-optional "
                    "relative-reference field of the literal containing it (§3.9)");
 }
 
 // A string literal is a `const u8[:]` into static data (§3.7), copyable
 // into any u8 array type.
-inline Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
     Val v;
     v.strlit = true;
     v.Set(nullptr, true);   // Static data owns what it holds.
@@ -81,9 +81,34 @@ inline Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
     return v;
 }
 
-inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
     if (!expansionerror.empty()) tc.Error(this, string(expansionerror));
+    constresolved = nullptr;
+    // Bare enum variant name where the expected type is an enum (`return cfg, Ok`, `state = Idle`,
+    // `set_mode(Fast)`). Ambiguity with a name in scope is an error asking for `Enum.Variant`.
+    auto exp = expected ? tc.LoadType(expected) : nullptr;
+    SVariant *expvar = nullptr;
+    if (exp && exp->kind == TY_ENUM && name.find("::") == string_view::npos) {
+        for (auto &v : exp->enu->en->variants)
+            if (v.name == name) { expvar = &v; break; }
+    }
+    if (barevariant) {
+        if (!expvar) {
+            if (exp && exp->kind == TY_ENUM)
+                tc.Error(this, cat("enum ", exp->enu->en->name, " has no variant '", name, "'"));
+            tc.Error(this, cat("bare variant '.", name, "' requires an expected enum type"));
+        }
+        auto d = tc.ast.New<Dot>(line, tc.ast.New<Ident>(line, exp->enu->en->qname, ns), name, ns);
+        d->enumtype = exp;
+        constresolved = d;
+        auto v = d->Check(tc, expected);
+        d->exprtype = v.type;
+        return v;
+    }
     if (auto vd = bound ? bound : tc.LookupVar(name, ns, this)) {
+        if (expvar)
+            tc.Error(this, cat("'", name, "' is both a variant of ", exp->enu->en->name,
+                               " and a variable in scope; write ", exp->enu->en->name, ".", name));
         vdef = vd;
         linearmove = false;
         if (tc.deferbodies) tc.NoteDeferMention(vd);
@@ -145,12 +170,21 @@ inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
         }
         return v;
     }
-    // A type parameter bound to a function value, or a named function: a
-    // compile-time function value (§7.6). One bound to a type is no value.
+    // A type parameter bound to a function value, const value, or a named function.
     const FnValBind *fb;
-    if (auto t = tc.LookupTypeParam(name, fb))
+    if (auto t = tc.LookupTypeParam(name, fb)) {
+        if (t->kind == TY_CONSTVAL && t->cval && t->cval->val) {
+            constresolved = t->cval->val->Clone(tc.ast);
+            constresolved->line = line;
+            if (auto il = Is<IntLit>(constresolved); il && t->cval->valtype && t->cval->valtype->kind == TY_INT)
+                il->fixedtype = tc.ast.PlainOf(t->cval->valtype);
+            auto v = constresolved->Check(tc, expected);
+            constresolved->exprtype = v.type;
+            return v;
+        }
         tc.Error(this, cat("type parameter ", name, " is bound to the type ", tc.TypeStr(t),
                            ", not a value"));
+    }
     if (fb) {
         Val v;
         v.type = tc.fntype;
@@ -177,10 +211,27 @@ inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
         if (cands.size() > 1) v.fnv.set = &cands;
         return v;
     }
+    if (auto tgt = tc.LookupTargetConst(name, line)) {
+        constresolved = tgt;
+        auto v = constresolved->Check(tc, expected);
+        constresolved->exprtype = v.type;
+        return v;
+    }
+    if (expvar) {
+        auto d = tc.ast.New<Dot>(line, tc.ast.New<Ident>(line, exp->enu->en->qname, ns), name, ns);
+        d->enumtype = exp;
+        constresolved = d;
+        auto v = d->Check(tc, expected);
+        d->exprtype = v.type;
+        return v;
+    }
+    if (tc.ast.top_locals.count(name))
+        tc.Error(this, cat("`", name, "` is a local of the top-level statements: pass it as a "
+                           "parameter, or declare the function inside a block"));
     tc.Error(this, cat("unknown identifier: ", name));
 }
 
-inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
     Val v;
     TypeCheck::LitDeep deep;
     if (capexpr) {
@@ -311,7 +362,7 @@ inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
     return v;
 }
 
-inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     tc.ExpandInitializers(inits);
     auto expandednamed = !inits.empty() && !inits[0].name.empty();
     for (auto &fi : inits)
@@ -321,8 +372,60 @@ inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     sinst = nullptr;
     einst = nullptr;
     variant = nullptr;
-    if (!implicit) tc.ConstNamesIn(type);
-    auto t = tc.Subst(type);
+    TypeExpr *t = nullptr;
+    if (!type) {
+        // Phase 27C P1: `.{ ... }` target-typed nominal OR canonical anonymous structural record.
+        if (expected) {
+            auto exp = tc.LoadType(expected);
+            if (exp && exp->kind == TY_STRUCT) t = exp;
+        }
+        if (!t) {
+            if (!inits.empty() && !expandednamed)
+                tc.Error(this, "anonymous structural record `.{ ... }` requires named or punned fields");
+            vector<pair<string_view, TypeExpr *>> fspecs;
+            fspecs.reserve(inits.size());
+            unordered_set<string_view> seen;
+            for (auto &fi : inits) {
+                if (!seen.insert(fi.name).second)
+                    tc.Error(fi.val, cat("duplicate field '", fi.name, "' in `.{ ... }`"));
+                auto pv = tc.Probe(fi.val);
+                tc.NoUntypedEmptyArray(pv, fi.val, "anonymous structural record `.{ ... }`");
+                if (!pv.type || pv.type->kind == TY_VOID)
+                    tc.Error(fi.val, cat("cannot infer type for field '", fi.name, "' in `.{ ... }`"));
+                auto ft = pv.type;
+                if (ft->kind != TY_SLICE && ft->kind != TY_REF) ft = tc.ast.WithQuals(ft, false, ft->lq);
+                fspecs.push_back({ fi.name, ft });
+            }
+            auto st = tc.ast.InternAnonStruct(fspecs, line);
+            t = tc.ast.StructOf(st, {}, line);
+        }
+    } else {
+        if (!implicit) tc.ConstNamesIn(type);
+        // Bare payload variant literal (`BadLine { line: 2 }` or `.BadLine { line: 2 }`) when expected type is an enum.
+        if ((type->kind == TY_UNRESOLVED || (type->kind == TY_GENERIC && type->named && !type->named->opaque)) &&
+            type->named && type->named->name.find("::") == string_view::npos) {
+            auto exp = expected ? tc.LoadType(expected) : nullptr;
+            if (exp && exp->kind == TY_ENUM) {
+                SVariant *expvar = nullptr;
+                for (auto &v : exp->enu->en->variants)
+                    if (v.name == type->named->name) { expvar = &v; break; }
+                if (expvar) {
+                    auto nm = type->named->name;
+                    auto tns = type->named->ns;
+                    if (!type->named->barevariant &&
+                        (tc.ast.LookupStruct(nm, tns) || tc.ast.LookupEnum(nm, tns) || tc.ast.LookupAlias(nm, tns)))
+                        tc.Error(this, cat("'", nm, "' is both a variant of ", exp->enu->en->name,
+                                           " and a type in scope; write ", exp->enu->en->name, ".", nm));
+                    t = tc.ast.VariantTypeOf(exp, expvar, line);
+                } else if (type->named->barevariant) {
+                    tc.Error(this, cat("enum ", exp->enu->en->name, " has no variant '", type->named->name, "'"));
+                }
+            } else if (type->named->barevariant) {
+                tc.Error(this, cat("bare variant '.", type->named->name, " { ... }' requires an expected enum type"));
+            }
+        }
+        if (!t) t = tc.Subst(type);
+    }
     // A name that names nothing is no type to build here: say unknown type,
     // as a declaration's does. Subst leaves an unbound generic as it is for
     // ValidateType to report, and a literal's type is none ValidateType sees;
@@ -352,6 +455,24 @@ inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     }
     if (t->kind == TY_STRUCT) {
         auto st = t->struc->st;
+        if (!tc.MayWriteFields(st, this)) {
+            if (st->issealed)
+                tc.Error(this, cat("struct ", st->name,
+                                   " is sealed: it can only be constructed by functions declared "
+                                   "with it (in its file) or by trusted fn; sealed at ",
+                                   tc.Where(st->line)));
+            auto pos = 0;
+            for (auto &fi : inits) {
+                while (fi.name.empty() && pos < (int)st->fields.size() && st->fields[pos].ispad) pos++;
+                for (auto i = 0; i < (int)st->fields.size(); i++)
+                    if (st->fields[i].sealed && (fi.name.empty() ? i == pos : st->fields[i].name == fi.name))
+                        tc.Error(fi.val, cat("field ", st->fields[i].name, " of ", st->name,
+                                             " is sealed: it is given a value only by the functions "
+                                             "declared with it (in its file) and by trusted fn; "
+                                             "sealed at ", tc.Where(st->fields[i].line)));
+                pos++;
+            }
+        }
         if (t->struc->args.empty() && !st->generics.empty()) {
             // Infer the struct's generics from the field initializers as
             // written, in the order written: the first to bind a parameter
@@ -429,7 +550,7 @@ inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     tc.Error(this, cat("cannot construct a value of type ", tc.TypeStr(t), " with a literal"));
 }
 
-inline Val Unary::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Unary::Check(TypeCheck &tc, TypeExpr *) {
     litfloat = false;
     flexint = false;
     tc.ForgetCastAlt(this);
@@ -456,7 +577,7 @@ inline Val Unary::Check(TypeCheck &tc, TypeExpr *) {
 
 // Keep operator-specific temporaries in helpers: this frame stays on the
 // native stack while an operand checks a whole chain of callees.
-inline Val Binary::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Binary::Check(TypeCheck &tc, TypeExpr *) {
     litfloat = false;
     flexint = false;
     tc.ForgetCastAlt(this);
@@ -468,12 +589,39 @@ inline Val Binary::Check(TypeCheck &tc, TypeExpr *) {
     auto marked = (op == T_EQ || op == T_NEQ) &&
                   (TypeCheck::MayAffectFlow(left) || TypeCheck::MayAffectFlow(right));
     if (marked) entry = tc.MarkFlow();
-    auto lv = tc.Operand(left);
-    auto rv = tc.Operand(right);
+    Val lv, rv;
+    if (op == T_EQ || op == T_NEQ) {
+        // Propagate enum or u8-string type across `==`/`!=` so `err == Missing`,
+        // `Missing == err`, `s == "SKU-${i}"`, and `"SKU-${i}" == s` work seamlessly.
+        auto is_bare_cand = [&](Node *n) -> bool {
+            if (Is<StrInterp>(n)) return true;
+            auto id = Is<Ident>(n);
+            if (!id || id->bound || id->name.find("::") != string_view::npos) return false;
+            const FnValBind *fb = nullptr;
+            return !tc.LookupVar(id->name, id->ns) && !tc.LookupTypeParam(id->name, fb) && !fb &&
+                   !tc.LookupTargetConst(id->name, id->line);
+        };
+        auto prop_type = [](TypeExpr *t) -> TypeExpr * {
+            if (!t) return nullptr;
+            if (t->kind == TY_ENUM) return t;
+            if ((t->kind == TY_SLICE && IsU8(t->sub)) || (t->kind == TY_ARRAY && IsU8(t->arr->sub))) return t;
+            return nullptr;
+        };
+        if (is_bare_cand(left) && !is_bare_cand(right)) {
+            rv = tc.Operand(right);
+            lv = tc.Operand(left, prop_type(rv.type));
+        } else {
+            lv = tc.Operand(left);
+            rv = tc.Operand(right, prop_type(lv.type));
+        }
+    } else {
+        lv = tc.Operand(left);
+        rv = tc.Operand(right);
+    }
     return tc.CheckBinaryResult(this, lv, rv, marked ? &entry : nullptr);
 }
 
-inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Dot::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     if (incomplete) tc.IncompleteDot(this);
     // EnumName.Variant, or EnumName<T>.Variant of a generic enum: a
@@ -516,6 +664,17 @@ inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
         if (t->kind == TY_ARRAY || t->kind == TY_SLICE)
             tc.Error(this, cat(".", name, " is not available on ", tc.TypeStr(t)));
     }
+    if (IsColsArr(t)) {
+        auto w = ov.writable && !t->cq;
+        if (auto st = tc.ColumnSlice(this, t, w)) {
+            Val v;
+            v.type = st;
+            v.SetProv(ov);
+            v.writable = w;
+            v.reusable = false;
+            return v;
+        }
+    }
     TypeCheck::LVal lv;
     lv.type = t;
     lv.SetProv(ov);
@@ -525,22 +684,26 @@ inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
     return tc.ContainerRead(lv);
 }
 
-inline Val Call::Check(TypeCheck &tc, TypeExpr *expected) { return tc.CheckCall(this, expected); }
+GOOSE_IMPL Val Call::Check(TypeCheck &tc, TypeExpr *expected) { return tc.CheckCall(this, expected); }
 
-inline Val Index::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Index::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     return tc.ContainerRead(tc.CheckLValue(this));
 }
 
-inline Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     auto lv = tc.LValueBase(obj, cmpview);
     tc.DerefLValue(lv, obj);
     tc.SliceProvenance(lv, obj);
     TypeExpr *elem;
     if (lv.type->kind == TY_SLICE) elem = lv.type->sub;
-    else if (lv.type->kind == TY_ARRAY) elem = lv.type->arr->sub;
-    else tc.Error(this, cat("cannot slice a value of type ", tc.TypeStr(lv.type)));
+    else if (lv.type->kind == TY_ARRAY) {
+        if (IsColsArr(lv.type))
+            tc.Error(this, cat("cannot slice ", tc.TypeStr(lv.type), ": its rows are scattered over "
+                               "its columns; slice a column (", tc.ExprStr(obj), ".name[a..b])"));
+        elem = lv.type->arr->sub;
+    } else tc.Error(this, cat("cannot slice a value of type ", tc.TypeStr(lv.type)));
     if (lv.intemp) tc.NoRelRefTempRead(obj, lv.type, elem);
     if (lo) tc.CheckIntAny(lo);
     if (hi) tc.CheckIntAny(hi);
@@ -550,11 +713,11 @@ inline Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
     v.SetProv(lv);
     v.reusable = false;   // A view of a pool is not the pool.
     if (lv.type->cq) v.writable = false;   // A const field's or element's, as a variable's.
-    v.type->cq = !v.writable;   // A slice of read-only storage is a `const T[:]` (§9.5).
+    if (!v.writable) v.type = tc.ast.ConstOf(v.type);   // A slice of read-only storage is a `const T[:]` (§9.5).
     return v;
 }
 
-inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     // A conversion the checker inserted is checked again as the integer it
     // converts, which its destination or operator converts again
@@ -574,8 +737,8 @@ inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
         totype = ov.type = tc.Subst(type);
         return ov;
     }
-    if (!IsIntT(st) && st->kind != TY_FLT)
-        tc.Error(this, cat("as requires a numeric source, got ", tc.TypeStr(st)));
+    if (!IsIntT(st) && st->kind != TY_FLT && st->kind != TY_BOOL)
+        tc.Error(this, cat("as requires a numeric or bool source, got ", tc.TypeStr(st)));
     auto tt = tc.Subst(type);
     if (IsOpaque(tt)) {
         totype = ov.type = tt;
@@ -585,6 +748,9 @@ inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
         tc.Error(this, "cannot cast to varint (varints are written at construction only)");
     if (tt->kind != TY_INT && tt->kind != TY_FLT)
         tc.Error(this, cat("as can only convert between numeric types, not to ", tc.TypeStr(tt)));
+    // A bool is 0 or 1: it converts to an integer (the mask idiom), never to a float.
+    if (st->kind == TY_BOOL && tt->kind != TY_INT)
+        tc.Error(this, cat("a bool converts only to an integer, not to ", tc.TypeStr(tt)));
     Val v;
     totype = v.type = tt;
     // Into an index or bound type the conversion is a bounds check, made in
@@ -619,120 +785,185 @@ inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
     return v;
 }
 
-inline Val RangeExpr::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val RangeExpr::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "range expressions are only valid in for headers");
 }
 
-inline Val ConstFor::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val ConstFor::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const for is only valid in statement, constructor initializer or match arm lists");
 }
 
-inline Val ConstIf::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val ConstIf::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const if is only valid in statement, constructor initializer or match arm lists");
 }
 
-inline Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const assert is only valid as a statement");
 }
 
-inline Val ConstQuery::Check(TypeCheck &tc, TypeExpr *) {
-    tc.Error(this, cat(query == Q_SAME ? "same" : query == Q_HOLDS_LINEAR ? "holds_linear"
-                                                                       : "has_default",
-                       " is only valid in a const if or const assert condition"));
+GOOSE_IMPL Val ConstQuery::Check(TypeCheck &tc, TypeExpr *expected) {
+    resolved = tc.EvalConstQueryNode(this);
+    auto v = resolved->Check(tc, expected);
+    resolved->exprtype = v.type;
+    return v;
 }
 
-inline Val Block::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val StrInterp::Check(TypeCheck &tc, TypeExpr *expected) {
+    auto exp = expected ? tc.LoadType(expected) : nullptr;
+    auto wants_str = exp && ((exp->kind == TY_SLICE && IsU8(exp->sub)) ||
+                             (exp->kind == TY_ARRAY && IsU8(exp->arr->sub)));
+    if (wants_str) {
+        auto c = tc.ast.New<Call>(line, tc.ast.New<Ident>(line, "str", ns));
+        for (size_t i = 0; i < holes.size(); i++) {
+            if (!segs[i].empty()) c->args.push_back(tc.ast.New<StrLit>(line, segs[i], false));
+            c->args.push_back(holes[i]->Clone(tc.ast));
+        }
+        if (!segs.back().empty()) c->args.push_back(tc.ast.New<StrLit>(line, segs.back(), false));
+        Node *n = (exp->kind == TY_SLICE) ? (Node *)tc.ast.New<SliceExpr>(line, c) : (Node *)c;
+        lowered = n;
+        auto v = n->Check(tc, expected);
+        n->exprtype = v.type;
+        return v;
+    }
+    // Lazy interpolation value: constructs `::__GsStrInterpN { segs: [...], _0: h0, ... }`
+    // without allocating or formatting until a consumer (`print`/`str`/`format`) renders it.
+    auto st = tc.ast.LookupStruct(tc.ast.Intern(cat("__GsStrInterp", holes.size())), "");
+    if (!st) tc.Error(this, "internal: missing __GsStrInterp helper struct");
+    auto sl = tc.ast.New<StructLit>(line, tc.ast.StructOf(st, {}, line));
+    auto arr = tc.ast.New<ArrayLit>(line);
+    for (auto &s : segs) arr->elems.push_back(tc.ast.New<StrLit>(line, s, false));
+    sl->inits.push_back({ "segs", arr });
+    for (size_t i = 0; i < holes.size(); i++)
+        sl->inits.push_back({ tc.ast.Intern(cat("_", i)), holes[i]->Clone(tc.ast) });
+    lowered = sl;
+    auto v = sl->Check(tc, expected);
+    sl->exprtype = v.type;
+    return v;
+}
+
+GOOSE_IMPL Val Block::Check(TypeCheck &tc, TypeExpr *expected) {
     // On joinpath the construct that started it makes the copy (CheckJoin).
     auto onjoin = tc.joinpath == this;
     auto v = tc.CheckBlockVal(this, expected, true);
     return tc.VoidIfBottom(onjoin ? v : tc.TempCopy(v));
 }
 
-inline Val IfExpr::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val IfExpr::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckIf(this, e, true); }));
 }
 
-inline Val MatchExpr::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val TryExpr::Check(TypeCheck &tc, TypeExpr *expected) {
+    return tc.VoidIfBottom(
+        tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckTryExpr(this, e, true); }));
+}
+
+GOOSE_IMPL Val StructUpdate::Check(TypeCheck &tc, TypeExpr *expected) {
+    return tc.VoidIfBottom(
+        tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckStructUpdate(this, e, true); }));
+}
+
+GOOSE_IMPL Val IsExpr::Check(TypeCheck &tc, TypeExpr *) {
+    if (!pat.binder.empty())
+        tc.Error(this, "pattern binding in 'is' is only allowed in an 'if' condition");
+    auto m = tc.ast.New<MatchExpr>(line, expr);
+    MatchArm okarm;
+    okarm.pat = pat;
+    okarm.body = tc.ast.New<BoolLit>(line, true);
+    m->arms.push_back(std::move(okarm));
+    if (pat.kind != P_WILDCARD) {
+        MatchArm noarm;
+        noarm.pat.kind = P_WILDCARD;
+        noarm.generated = true;
+        noarm.body = tc.ast.New<BoolLit>(line, false);
+        m->arms.push_back(std::move(noarm));
+    }
+    lowered = m;
+    TypeCheck::NodeScope mns(tc, m);
+    auto v = tc.CheckMatch(m, tc.ast.booltype, true);
+    m->exprtype = tc.ast.booltype;
+    return v;
+}
+
+GOOSE_IMPL Val MatchExpr::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckMatch(this, e, true); }));
 }
 
-inline Val EarlyBlock::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val EarlyBlock::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(tc.CheckJoin(
         this, expected, [&](TypeExpr *e) { return tc.CheckEarlyBlock(this, e, true); }));
 }
 
-inline Val While::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val While::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckWhile(this);
     return tc.VoidVal();
 }
 
-inline Val LoopExpr::Check(TypeCheck &tc, TypeExpr *expected) {
+GOOSE_IMPL Val LoopExpr::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckLoop(this, e, true); }));
 }
 
-inline Val ForLoop::Check(TypeCheck &tc, TypeExpr *) {
-    tc.CheckFor(this);
-    return tc.VoidVal();
+GOOSE_IMPL Val ForLoop::Check(TypeCheck &tc, TypeExpr *expected) {
+    return tc.CheckFor(this, expected);
 }
 
-inline Val Return::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Return::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckReturn(this);
     return tc.VoidVal();
 }
 
-inline Val Break::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Break::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckBreak(this);
     return tc.VoidVal();
 }
 
-inline Val Continue::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Continue::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckContinue(this);
     return tc.VoidVal();
 }
 
-inline Val Defer::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Defer::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckDefer(this);
     return tc.VoidVal();
 }
 
-inline Val Yield::Check(TypeCheck &tc, TypeExpr *) { return tc.CheckYield(this); }
+GOOSE_IMPL Val Yield::Check(TypeCheck &tc, TypeExpr *) { return tc.CheckYield(this); }
 
-inline Val FunVal::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val FunVal::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "function values can only be passed to calls (§7.6)");
 }
 
-inline Val VarDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val VarDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val Assign::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val Assign::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "an assignment is a statement, not a value");
 }
 
-inline Val IncDec::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val IncDec::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "an increment is a statement, not a value");
 }
 
-inline Val FnDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val FnDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val StructDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val StructDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val EnumDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val EnumDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val AliasDecl::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val AliasDecl::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "a declaration is a statement, not a value");
 }
 
-inline Val InlineBlock::Check(TypeCheck &tc, TypeExpr *) {
+GOOSE_IMPL Val InlineBlock::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "internal: optimizer node reached the typechecker");
 }
 

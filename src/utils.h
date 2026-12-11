@@ -1,6 +1,9 @@
 // Goose compiler — project-wide utilities.
 #pragma once
 
+#include <random>
+#include <stdexcept>
+
 namespace goose {
 
 // String building: small variadic append/cat helpers, no iostreams.
@@ -265,6 +268,137 @@ inline bool LoadSource(const string &path, string &dest) {
 // Where a file's text comes from before the disk: the text for the path, or
 // null for the disk's. The dump `--roundtrip` parses again is served this
 // way, as an editor's unsaved buffers would be.
+// Renames `from` to `to`. On Windows an antivirus or indexing pass can briefly
+// hold a file just written, so access/sharing errors are retried.
+inline std::error_code RenamePath(const string &from, const string &to) {
+    std::error_code ec;
+    #ifdef _WIN32
+        for (int wait = 1;; wait *= 2) {
+            filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
+            auto held = ec.category() == std::system_category() &&
+                        (ec.value() == 5 || ec.value() == 32);
+            if (held && wait <= 1024) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+                continue;
+            }
+            return ec;
+        }
+    #else
+        filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
+        return ec;
+    #endif
+}
+
+// Writes `text` to `path`, creating parent directories as needed. False on failure.
+inline bool WriteFileMakingDirs(const string &path, const string &text) {
+    std::error_code ec;
+    filesystem::create_directories(filesystem::path(path).parent_path(), ec);
+    auto f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto whole = fwrite(text.data(), 1, text.size(), f) == text.size();
+    return fclose(f) == 0 && whole;   // A full disk is a failure, not a short file.
+}
+
+inline string Hex64(uint64_t v) {
+    char buf[17];
+    snprintf(buf, sizeof buf, "%016llx", (unsigned long long)v);
+    return buf;
+}
+
+inline string RandomHex16() {
+    return Hex64((uint64_t)std::random_device{}() << 32 | std::random_device{}());
+}
+
+// Writes `text` to `path` whole or not at all through a random sibling temp + atomic rename.
+inline bool WriteFileAtomic(const string &path, const string &text) {
+    auto tmp = cat(path, ".", RandomHex16(), ".tmp");
+    if (WriteFileMakingDirs(tmp, text) && !RenamePath(tmp, path)) return true;
+    std::error_code ec;
+    filesystem::remove(filesystem::path(tmp), ec);
+    return false;
+}
+
+// 128-bit FNV-1a-style content hash (two independent 64-bit lanes) for cache keys.
+inline string Hex16(string_view a, string_view b = "", string_view c = "") {
+    auto mix = [](uint64_t h, string_view s) {
+        for (auto ch : s) h = (h ^ (uint8_t)ch) * 1099511628211ull;
+        return (h ^ 0xFFull) * 1099511628211ull;
+    };
+    uint64_t h1 = mix(mix(mix(14695981039346656037ull, a), b), c);
+    uint64_t h2 = mix(mix(mix(1099511628211ull ^ 0x9e3779b97f4a7c15ull, c), a), b);
+    char buf[33];
+    snprintf(buf, sizeof buf, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+    return buf;
+}
+
+// Shared Z3 cache root directory (`GOOSE_HOME/build/z3cache`, `~/.goose/build/z3cache`).
+inline string Z3CacheBaseDir() {
+    if (auto no = getenv("GOOSE_NO_Z3_CACHE"); no && *no && string_view(no) != "0") return "";
+    if (auto h = getenv("GOOSE_HOME"); h && *h) return cat(h, "/build/z3cache");
+    if (auto h = getenv("HOME"); h && *h) return cat(h, "/.goose/build/z3cache");
+    if (auto h = getenv("USERPROFILE"); h && *h) return cat(h, "/.goose/build/z3cache");
+    return "";
+}
+
+// Per-source-file cached verdict badge path shared between z3prove.h (writer) and lsp_features.h (reader).
+inline string Z3VerdictCachePath(const string &filepath) {
+    auto base = Z3CacheBaseDir();
+    if (base.empty() || filepath.empty()) return "";
+    std::error_code ec;
+    auto norm = filesystem::weakly_canonical(filesystem::path(filepath), ec).generic_string();
+    if (ec || norm.empty()) norm = filesystem::path(filepath).lexically_normal().generic_string();
+#ifdef _WIN32
+    for (auto &ch : norm) ch = (char)tolower((unsigned char)ch);
+#endif
+    return cat(base, "/verdicts/", Hex16(norm), ".txt");
+}
+
 using SourceProvider = function<const string *(const string &path)>;
+
+// 8-byte lazily-allocated vector for cold AST fields (saves 16B/field vs std::vector).
+template<typename T> struct LazyVec {
+    vector<T> *p = nullptr;
+    LazyVec() = default;
+    ~LazyVec() { delete p; }
+    LazyVec(const LazyVec &o) : p(o.p && !o.p->empty() ? new vector<T>(*o.p) : nullptr) {}
+    LazyVec &operator=(const LazyVec &o) {
+        if (this == &o) return *this;
+        if (!o.p || o.p->empty()) { delete p; p = nullptr; }
+        else if (p) *p = *o.p;
+        else p = new vector<T>(*o.p);
+        return *this;
+    }
+    LazyVec(LazyVec &&o) noexcept : p(o.p) { o.p = nullptr; }
+    LazyVec &operator=(LazyVec &&o) noexcept { std::swap(p, o.p); return *this; }
+    LazyVec &operator=(vector<T> &&o) {
+        if (&o == p) return *this;
+        if (o.empty()) { delete p; p = nullptr; }
+        else if (p) *p = std::move(o);
+        else p = new vector<T>(std::move(o));
+        return *this;
+    }
+    LazyVec &operator=(const vector<T> &o) {
+        if (&o == p) return *this;
+        if (o.empty()) { delete p; p = nullptr; }
+        else if (p) *p = o;
+        else p = new vector<T>(o);
+        return *this;
+    }
+    bool empty() const { return !p || p->empty(); }
+    size_t size() const { return p ? p->size() : 0; }
+    void clear() { if (p) p->clear(); }
+    void push_back(const T &v) { if (!p) p = new vector<T>(); p->push_back(v); }
+    void push_back(T &&v) { if (!p) p = new vector<T>(); p->push_back(std::move(v)); }
+    const T *begin() const { return p ? p->data() : nullptr; }
+    const T *end() const { return p ? p->data() + p->size() : nullptr; }
+    T *begin() { return p ? p->data() : nullptr; }
+    T *end() { return p ? p->data() + p->size() : nullptr; }
+    const T &operator[](size_t i) const { return (*p)[i]; }
+    T &operator[](size_t i) { return (*p)[i]; }
+    const T &at(size_t i) const { if (!p) throw std::out_of_range("LazyVec::at"); return p->at(i); }
+    T &at(size_t i) { if (!p) throw std::out_of_range("LazyVec::at"); return p->at(i); }
+    static const vector<T> &EmptyVec() { static const vector<T> e; return e; }
+    operator const vector<T> &() const { return p ? *p : EmptyVec(); }
+};
 
 }  // namespace goose

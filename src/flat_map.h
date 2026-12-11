@@ -64,6 +64,14 @@ template<typename K, typename V> class flat_map {
     }
     size_t size() const { return count; }
     bool empty() const { return !count; }
+    void clear() {
+        if (!count && chunks.empty()) return;
+        std::fill(slots.begin(), slots.end(), Slot {});
+        chunks.clear();
+        freecells.clear();
+        count = 0;
+        used = 0;
+    }
 
     V *find(const K &k) {
         assert(k != K {});

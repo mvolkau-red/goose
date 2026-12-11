@@ -37,7 +37,7 @@ namespace goose {
 // body (FrameOfSpec); another copy of that function between them would have
 // to run the body, so be keyed on it, and write a body of its own to key the
 // next copy on, without end, which MAXNESTEDSPECS refuses (§7.8).
-inline void CodeGen::MergeSpecs() {
+GOOSE_IMPL void CodeGen::MergeSpecs() {
     auto n = (int)spectexts.size();
     // Each function (and its element-run twins apart), and how many copies
     // of it were written: the candidates are the copies of one written more
@@ -230,10 +230,24 @@ inline void CodeGen::MergeSpecs() {
     };
     string merged;
     merged.reserve(code.size());
+    vector<SpecText> keptspecs;
+    keptspecs.reserve(n);
     size_t p = 0;
     for (int u = 0; u < n; u++) {
-        rewrite(string_view(code).substr(p, spectexts[u].begin - p), merged);
-        if (keep(u)) rewrite(text(u), merged);
+        auto tb_in = spectexts[u].thunk_begin;
+        rewrite(string_view(code).substr(p, tb_in - p), merged);
+        auto tb_out = merged.size();
+        if (keep(u)) {
+            if (spectexts[u].begin > tb_in)
+                rewrite(string_view(code).substr(tb_in, spectexts[u].begin - tb_in), merged);
+            auto nb_out = merged.size();
+            rewrite(text(u), merged);
+            auto st = spectexts[u];
+            st.thunk_begin = tb_out;
+            st.begin = nb_out;
+            st.end = merged.size();
+            keptspecs.push_back(std::move(st));
+        }
         p = spectexts[u].end;
     }
     rewrite(string_view(code).substr(p), merged);
@@ -263,6 +277,7 @@ inline void CodeGen::MergeSpecs() {
             if (!keep(u)) gone.insert(spectexts[u].names.begin(), spectexts[u].names.end());
         erase_if(mapfns, [&](auto &f) { return gone.count(f.first) > 0; });
     }
+    spectexts = std::move(keptspecs);
 }
 
 }  // namespace goose

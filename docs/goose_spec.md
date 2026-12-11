@@ -55,7 +55,9 @@ Every type belongs to exactly one *size class*:
 
 An ordinary compound type's class is the max over its parts (fixed < variable <
 resizable), subject to the placement rules in §3.4. Root structs retain their
-class regardless of their fields; references to them are fixed-size.
+class regardless of their fields; references to them are fixed-size. A
+`soa struct` is an ordinary fixed struct: only its arrays are columnar
+(§3.4).
 
 Additionally, a type is **flat** if it contains no references, slices, or
 relative references at any depth and is not a root struct. Only flat values may
@@ -498,6 +500,14 @@ references cannot be copied (§3.9). Empty slices, including defaults, are valid
   no empty arrays or structs, so the C backend gives each zero-size value an
   element slot or a byte (Appendix C.2). Inside another value, that slot or
   byte would take bytes that the value's layout does not count.
+* **empty structs**, `struct E {}` or a struct whose fields are all empty
+  structs, have no bytes of their own either, but may be a struct field, a
+  variant's payload field or a column (§3.4). There the field takes 0 bytes: a
+  load yields the value, a store through the field or a reference to it
+  changes nothing, and `to_bytes` and `==` skip it, so a `dictionary<u64, E>`
+  slot is its key's 8 bytes. As a value of its own or an array element, an
+  empty struct is the one byte C gives it. A variant all of whose fields are
+  empty structs is a variant with no fields.
 
 An ordinary struct owns at most one resizable, on its tail. A **root struct**
 groups multiple independent components:
@@ -543,6 +553,55 @@ Eligible components can be serialized or viewed separately. Root owners and
 their references cannot cross worker/queue boundaries; workers may create local
 owners but cannot directly or transitively use root globals (§11.2). Unused root
 globals do not restrict a worker. See Appendix C.2 for the private representation.
+
+An **soa struct** is an ordinary fixed struct whose arrays keep each field
+in a column of its own, one array's worth of parallel runs in one region:
+
+```goose
+soa struct Row { sealed tag: u32, key: u64, val: f64 }
+struct Table { count: i64 = 0, rows: Row[>..<] = [] }   // an ordinary struct: a field, a result
+```
+
+`soa` is contextual immediately before `struct`, as `root` is. The struct
+itself is a fixed struct like any other (a row value `Row { 0, k, v }` is a
+local, a parameter, a result), with fixed-size fields that hold no relative
+reference and no `own` value, none named like an array member (`len`, `push`,
+`resize`, ...). Only its arrays are columnar, and only the growable kinds
+`Row[>..]` and `Row[>..<]`, which are resizable and placed as any other
+(§3.4: a variable, a parameter, a result, the final field of an ordinary
+struct). Such an array takes a literal of rows (`[r1, r2]`, `[r; n]`), `copy`,
+printing like any array, and a loop over its rows by value. Each field is one
+column, and all columns have one length.
+
+* **Placement.** The array owns the rest of its data stack's region, which
+  its construction divides into one run of the same number of rows per
+  column, the most it holds, so the limit is the one an array of the rows
+  would have. The last column ends where the region does, the others lie
+  below it with their starts a multiple of 4096 / n apart in their low 12
+  address bits, so a loop that stores to one column and loads from another
+  does not run into 4K aliasing. Growth never moves a column (§1.2): a push
+  stores each column's element, last column first, so a row past the end of
+  the region faults in the guard gap, as any growth does, before it can
+  overwrite another column.
+* **Columns.** `xs.col` is the slice of the column, as long as the array and
+  as writable as it is; every rule of slices (§3.10, §5.2) applies, and a
+  variable holding one is a view that a shrink of `xs` counts. A column of
+  no bytes (an empty struct, §3.4) has no slice. `xs.col[i]` and
+  `&xs.col[i]` are the element and a reference to it, `xs.col.len` is
+  `xs.len`, and a column cannot grow on its own: `xs.col.push` does not exist.
+* **Rows.** `xs.push(r)`, `xs.pop()`, `xs.pop_n(n)`, `xs.resize(n, r)`,
+  `xs.resize(n)`, `xs.clear()` and `xs.append(ys)` (`ys` a literal of rows, or
+  another array of the same soa struct, stored) act on every column, and
+  `xs.push` gives no reference. `xs[i]` reads a row by value, `xs[i] = r`
+  writes one, `for r, i in xs` binds each row by value, and `xs[i].col` is
+  `xs.col[i]`. A row has no address, so `&xs[i]`, a binder `.= xs[i]`, a row
+  passed to a reference parameter, a slice of rows and `for &r in xs` are
+  errors, and so is a slice parameter given the array.
+* **sealed.** `sealed` on a column seals that column (§3.2): `xs.col` is
+  read-only outside its file, and every row operation, which writes the
+  column too, is for the file alone.
+* **Bounds.** One length means one check: after `xs.a[i]` is checked, so are
+  `xs.b[i]` and `xs[i]`, and the bounds-check pass (§10.5) elides them.
 
 No type contains itself by value, either directly or through what it
 contains (fields, payloads in either ADT mode, variant types, array
@@ -2171,6 +2230,9 @@ The operators follow C and Rust:
 
 * `++`/`--` as statements on integer lvalues, with no expression form.
 
+* `e?` and `a ?? d`: the failure of a call's last `bool` result, as an early
+  return or as a default (§6.7).
+
 Precedence follows Rust (Appendix D). Bitwise operators bind tighter than
 comparisons, so `x & mask != 0` means `(x & mask) != 0`. Shifts bind tighter
 than `&`. Range expressions `a..b` appear only in slicing brackets, `for`
@@ -2387,6 +2449,8 @@ mantissa rounds as every float result does.
   anything signed into any unsigned type (a negative value can hide in any
   signed operand, so `u32→i64` is silent but `i32→u64` is not); `u64` into
   any signed type; `f64 → f32`; and float → int.
+* `b as T` — a `bool` converts to any integer type, `false` as 0 and `true` as
+  1, the same in `as!`, and to no float or index type.
 * `x as T` — explicit conversion between any two numeric types,
   **range-checked in debug** (abort on value change), truncates/wraps/
   rounds-toward-zero silently in release. A conversion to a float is never
@@ -2680,6 +2744,73 @@ constructor the chosen entries join the initializer list, and in a `match`
 the chosen arms join the arm list, before the checks of §4.2 and §8.1. The
 design is section 11 of [the `const for` design](design/const_for.md).
 
+**`par for`: iterations on a pool of threads.**
+
+```goose
+par for i in lo..hi { body }       // also `par for i in n`
+par for &x, i in arr { body }      // x is arr[i]; i is its index in the whole array
+```
+
+A `par for` computes what the same loop written as `for` computes: its
+iterations may run in any order, on any number of threads of the program
+(its chunks on a pool of native threads that the first such loop makes, as
+many as `GOOSE_THREADS` says, else `hardware_threads()`), or one after the
+other on the calling thread, which is what a build without threads (TinyCC,
+`goose run`) and `GOOSE_THREADS=1` do. The range is cut into one contiguous
+chunk per thread, each starting at a multiple of the iterations that fill
+whole 64-byte cache lines of the arrays the body stores to, so that no two
+chunks write one line. The statement ends when every iteration has. The
+loop variable is an `i64`, as the range is; the range is evaluated once,
+before any iteration, and may be empty. The binding of `&x` is the only one
+a `par for` takes besides `i`: `par for x in arr` is not accepted (write
+`arr[i]`).
+
+A `par for` is accepted when running its iterations in any order cannot be
+told from running them in turn. The compiler checks that, after the
+optimizer, and rejects the loop with the line it found the problem at:
+
+* **What the body stores.** Only to locals of its own (a variable or fixed
+  array declared in the body, or a parameter of a function it inlines) and to
+  `a[i]`, with any fields of the element after it, where `a` is a variable
+  of the enclosing function or a global array and `i` is the loop's own
+  index; and, for `&x`, through `x`. Every other variable of the enclosing
+  function, every global and everything reached through a reference or
+  slice is read-only in the body: no assignment, no `push`, no `.=`.
+  Totals are not accepted: keep one partial result per iteration in an
+  array element and add them after the loop.
+* **What the body reads.** Anything that it does not store to, and an array
+  that it does store to only as `a[i]` at its own index. An array stored to
+  and any array read must be different arrays: variables that own their
+  elements, or parameters whose call sites keep their storage apart (the root
+  classes of §9.2); two parameters of a function called
+  as `f(x, x)` are not, and the loop in `f` is rejected. A struct that holds
+  references is not followed, and is rejected.
+* **What the body calls.** Functions whose own stores go to their own locals
+  and that call only such functions, the math functions of `std`, and
+  `assert`, `abort`, `len`, `cap`, `default`, `copy`, `hardware_threads`,
+  `src_file` and `src_line`. `print`, `str`, `format`, queues, workers and
+  every other `extern` are rejected, as is a `par for` inside the body.
+* **No exit.** A `return`, or a `break` that is not of a loop in the body, is
+  rejected; `continue` ends the iteration. A local that grows (a `T[>..]` or a `T[]`) is rejected, since no data stack
+  stands behind a pool thread: the body, and what it calls, use native stack
+  only.
+
+An abort in a body (a failed check or `assert`, `abort(msg)`, a division by
+zero) ends the program with that message, as it does in the plain loop; where
+several iterations abort, which one is reported is unspecified. In a
+contained worker (§11.2) it ends that worker. A loop reached while another
+runs, from another worker or from a chunk, runs on its own thread only.
+
+**`simd for`.** `simd for` takes every form of `for` and makes the same claim
+as `par for` without leaving the calling thread: its iterations are
+independent, which the compiler checks by the same rules (what the body
+stores and reads, what it calls, no exit; the enclosing function's variables are
+read-only in it, and its parameters tell its arrays apart), and which it then
+tells the C compiler (clang's `vectorize(assume_safety)`, gcc's `ivdep`), so that
+the loop need not be proven independent or guarded against aliasing before it
+runs in vector registers. It computes what `for` computes; where the C compiler
+cannot vectorize it, as for a kept bounds check, it is the plain loop.
+
 ### 6.6 `defer`
 
 ```goose
@@ -2735,6 +2866,40 @@ workers still running when `main` returns. The process or the worker's end
 reclaims what the body would have released.
 
 ---
+
+### 6.7 `?` and `??`: the failure of a call that returns a value and a bool
+
+By convention the error is the last of a function's several results (§7.9),
+and a bool says whether the value is good: `parse_int(s) -> i64, bool`.
+Two operators on such a call remove the boilerplate:
+
+```goose
+fn sum_pair(a: u8[:], b: u8[:]) -> i64, bool {
+    let x = parse_int(a)?;       // or: return 0, false
+    let y = parse_int(b)?;
+    return x + y, true;
+}
+
+let n = parse_int(text) ?? 10;   // 10 where the text is not a number
+```
+
+* `e?` is the call's first result where its last is `true`. Where it is
+  `false`, the enclosing function returns its failure: `default<R>()` for
+  each result before the last (an empty array for a growable or slice
+  result), and for the last, `false` for a `bool` or `null` for an optional.
+  The function must therefore declare results whose last is a `bool` or an
+  optional, or `?` is an error. A function with `ensures` checks them on that
+  return too. `e` has exactly two results, a value and the bool; for a call with
+  more values, or none, write `let a, b, ok = f(); guard ok else { return ...; }`.
+* `a ?? d` is the same first result, or `d` where the bool is `false`. `d` is
+  evaluated only then. `??` binds looser than `||`, and `a ?? b ?? c` is
+  `(a ?? b) ?? c`.
+* Both are written out by the parser as `{ let __try1v, __try1ok = e; ... }` and
+  nothing after it knows them: the types, the specializations and the code are
+  those of that block, and a `return` it makes is an ordinary `return` of the
+  function it is written in (from inside a function value's block, of the
+  block). The optional form (`opt?` on a `T?`) and a `Result`-like ADT are not
+  covered: narrowing (§3.8) and `match` (§8.1) already do their jobs.
 
 ## 7. Functions
 
@@ -3883,7 +4048,69 @@ stop calling. It changes nothing about what the program computes.
 * `deprecated` is a keyword only in that position, so it stays usable as a
   name. It applies to nested functions and to `extern fn` the same way.
 
-### 7.16 `coro fn`: coroutines (experimental)
+### 7.16 `pure fn`: no effects
+
+```goose
+pure fn dist2(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    (ax - bx) * (ax - bx) + (ay - by) * (ay - by)
+}
+pure extern fn sqrt(x: f64) -> f64 = "gs_sqrt";
+```
+
+`pure` asks the compiler to reject the program unless the function's result
+depends on its arguments alone and running it changes nothing a caller can
+see. The compiler checks, in each specialization and before optimization, the
+smallest set of rules that makes this sound:
+
+* **Stores** only to variables the function declares itself, a by-value
+  parameter included. A store to a global, to a variable of an enclosing
+  function, or through a reference or slice (a `&` parameter, a `for &x`
+  binding, a `.=` alias) is an effect. Growing and shrinking its own arrays is
+  a store to them. A contract check (§ contracts) is not part of what the
+  function does.
+* **Reads** no `var` global. A mutable global is an input the arguments do not
+  name; a `let` or `const` global is fine.
+* **Calls** only what is pure: a `pure fn`, a function the compiler finds pure
+  (below), and an `extern fn` declared `pure`. Of the builtins, `print`,
+  `exit`, `hardware_threads`, the thread builtins and the queues are not; the
+  rest are (`assert` and `abort` end the program, which is not a value).
+  Through a function value or a case function's dispatch, every target counts.
+* A `pure extern fn` is the declaration's word, as every `extern fn` is (§7.10)
+  for what C does: it must have no effect and no reference parameter, and a
+  reference parameter is an error.
+
+The error names the first impure operation and the calls down to it:
+`pure fn outer is not pure: calls middle (f.goose:9), which calls bump
+(f.goose:7), which writes the global total (f.goose:6)`.
+
+**Inference.** A function not declared `pure` gets the same verdict: each
+body is scanned once and impurity spreads to its callers until nothing
+changes, so recursion needs no special case. `--stats` prints how many
+function bodies are pure and how many were declared so. A function that was
+not declared `pure` is called by a `pure fn` all the same when it is
+inferred pure, so the standard library need not be annotated; the math
+functions, `abs`, bit counts, rotations, byte swaps, loads and `find_byte` are.
+
+**What it is used for.**
+* A call in a contract clause must be pure (an error otherwise): a clause is an
+  assumption about the program, and running it, proving it or turning it
+  off must not change the program. The Z3 tier takes a call of a pure
+  function for an uninterpreted function of its arguments, the same value
+  for the same arguments, and forgets no global and no length across it.
+* A `#run` whose generator is pure reads no file, so its cache key is complete
+  and no file permission applies to it. `--comptime-pure` makes that a rule:
+  a `#run` may then call only pure functions and the compiler's hooks
+  (`comptime.emit`, `decls` and `fail`).
+* A `par for` body may call a `pure extern fn`, as it may the math functions.
+
+`pure` is a keyword only before `fn`, `recursive`, `simd`, `extern`, `inline`,
+`checkfree` or `trusted`, directly in front of the declaration's other
+qualifiers. A nested function that writes a variable of the function it is in
+is not pure, and so makes that function not pure. Not covered: a `par for`
+inside a pure function (its chunk function stores to the enclosing one's
+arrays), and effects that only the C compiler sees.
+
+### 7.17 `coro fn`: coroutines (experimental)
 
 ```goose
 coro fn serve(c: Conn&, var budget: i64 = 8) -> i64 yield Wait resume Event { ... }
@@ -4939,6 +5166,29 @@ relative of the Linda tuple-space / coordination style.
   `qlimit<T>(n)` gives it one of `n` messages; lowering a limit below what
   the queue holds keeps the messages queued, and puts fail until fewer than
   `n` remain. A limit of zero or less aborts with a runtime diagnostic.
+* **Known pitfall: a queue has no addressee.** A message goes to whichever
+  receiver of its type asks first, not to the one it is for. With two clients
+  that each `qput(Req)` and then `qget<Reply>()`, client A can receive the
+  reply to client B's request (`test/threads/queue_crossed_replies.goose`
+  shows it). Use mailboxes (below) when a message must reach a specific
+  worker, or give each receiver a reply type of its own.
+* **Mailboxes**: the typed queues have no address. Every worker, and main
+  (as worker `-1`), also has a *mailbox*, a queue of its own that holds
+  flat messages of any type (design: docs/design/addressed_queues.md).
+  `mput(worker, v) -> bool` copies `v` into worker `worker`'s mailbox, which
+  exists as soon as `thread_spawn` returns and goes with the worker's end.
+  It returns `false`, queueing nothing, when that worker is not running or
+  the mailbox already holds `qlimit<T>`'s limit of messages (all types
+  counted together). `mput_all(v) -> i64` does so for every running worker
+  but the caller, and returns how many mailboxes took a copy. `mget<T>()`,
+  `mget<T>(ms)` and `mpoll<T>()` are `qget` and `qpoll` on the caller's own
+  mailbox: they take the oldest `T` and leave messages of other types, so
+  messages of one type arrive in the order one sender put them. A mailbox
+  and a typed queue never see each other's messages. `os::worker_id()` is
+  the caller's id (`-1` in main), and `os::mail_fd()` a POSIX descriptor,
+  made on first use, that is readable while the caller's mailbox is not
+  empty (`-1` on Windows), for a loop that waits on sockets and messages
+  with `poll`.
 
 ### 11.3 Dynamic stacks (future)
 
@@ -4946,6 +5196,176 @@ This future feature is a resizable-of-resizables local in which each
 element owns its own dynamically created stack and is accessed through fat
 references. It is not in v1. (The thread mechanism of §11.2 already
 introduces the dynamic-stack-block machinery this needs.)
+
+### 11.4 Compile-time execution: `#insert #run`
+
+This fork has compile-time execution (design:
+[contracts_smt_comptime.md](design/contracts_smt_comptime.md) 2). `#insert #run` runs a
+program while the compiler parses, and splices in the text the program gives back; `#run` alone
+bakes the value it gives back as static data (below). The directive at file scope:
+
+```goose
+import std;
+import .gen;                                   // the module with the generator
+
+#insert #run make_table("PRIMES", "primes.txt");   // declarations, as if written here
+
+fn main() { print(PRIMES.len); }
+```
+
+`#insert #run f(args);` is one top-level declaration. Its expression is read as far as the `;`
+and becomes the body of a `main` in a program of its own, which has the `import` lines the file
+has above the directive and nothing else of the file: `f` comes from an imported module (the
+including file is still being parsed). That program is typechecked, built in memory and run
+as `goose run` would, before parsing goes on. What it passes to `emit(text)` of the
+standard library's `comptime` module (any number of calls; the pieces join in order) is parsed as
+declarations of the including file, in its namespace, at the place of the directive. The text may
+hold `import`s and further `#insert #run`s (eight deep). Several directives run one after
+another, each after the text of the one before it is in. `f`'s result is ignored. Run any other
+way, `emit` writes to standard output, so a generator written as an ordinary program
+(`goose gen.goose > spec.goose`) becomes a `#run` target by changing its prints to `emit` calls.
+
+The program is ordinary Goose with the whole standard library: `os` reads and writes files, and a
+relative path is relative to the including file's directory, not the compiler's working directory.
+Native code is not sandboxed: what a program does to the machine is its own business, and only
+what the cache below can see is determined. It has one thread (starting one is an error), and
+the runs of a compile are sequential. An `abort`, a failed check or a nonzero `exit` is an error at
+the directive, with the abort's message. A run has a budget of CPU seconds (`--comptime-limit S`,
+60 by default, 0 for none): every loop of the program counts its iterations and asks the clock every
+quarter million, so a program that loops ends with an error at the directive that names the limit
+(a program that never loops but recurses ends at the stack's limit, as any program does).
+
+*The generated text is a file.* At every compile, a cache hit included, each run's text is written to
+`comptime-generated/<including file's stem>.run<n>.goose`, in the including file's directory, after a
+three-line comment header that names the `#run` (file and line), its expression and the cache key.
+That file is what was compiled, line for line (the header counts); it is written at every compile
+unless it already says the same, so the folder always matches the last compile. Add
+`comptime-generated/` to `.gitignore`. (Beside the source rather than in the build's output directory because the
+including file's directory is where an editor and a debugger look; `--dump-comptime dir`
+puts the files in `dir` instead.) The compiler never reads the file back, so editing it does nothing: the
+generator is the source. An error in the text is reported at that file and line, so that a click in
+an editor opens the text that was compiled, followed by `in the text emitted by the #run at
+<file>:<line>`; so is a run-time abort in it (bounds, overflow, contract), and a debug build's
+(`-g`) C has `#line` directives for it, so a debugger steps through the generated code. A line `//#line N "file"` in the text (a comment to the parser) says that the line after it is
+line N of `file`, until the next such line: errors in the text then name that file and line
+(`Spec.tla:44: error: ...`) and still end with `in the text emitted by the #run at <file>:<line>
+(line <g> of <generated file>)`, the generated text's own line. A generator that makes code from
+a specification emits one directive per piece, pointing at the specification's line (errors,
+aborts and a debugger's lines then name the specification instead of the dumped file, and the
+note keeps the dumped file's line). Globals of the text initialize after those of the including file (they are in the order
+of the files). `--dump` shows the program after the splice, and `--roundtrip` checks that.
+
+*Cache.* A run's result is kept in `GOOSE_HOME/comptime/<key>.txt`, where the key hashes the text of
+every file the comptime program is made of (the standard library's included), the including
+file's directory and the compiler's version. The entry lists the files the program opened with
+`read_file` and their hashes (a file that was not there counts as one); it is used while each has
+the same hash, and a hit skips typechecking, TinyCC and the run. `--stats` prints the runs, hits and
+time. Files read in other ways, the environment and the clock are not tracked.
+
+*Declared inputs.* `#import_file "path" as name;` at file scope declares a file for the `#run`s
+below it in the file, as `#import` declares a module for them: the compiler reads the file
+(relative to the including file's directory, as `embed_file` does) and the program sees it as a
+global `let name: const u8[:]` of its bytes, which an argument of the `#run` can name:
+
+```goose
+#import_file "spec.json" as spec;
+#insert #run make_checker(spec);        // make_checker(text: u8[:]) parses it and emits code
+```
+
+The file's content is part of the key, so the key is complete before anything runs (an edit
+to the file makes a different entry, and a file that is not there is an error at the
+directive), and a program that reads only what it declares needs no tracking. The declared
+file is also the only one `os.read_file` and its kin may open from a `#run`: a read of any
+other path is a warning at the directive, `the #run reads <path>, which no #import_file
+declares`, and an error under `--comptime-strict`, where the read itself is refused as well
+(the program sees a file that cannot be opened). The check is made on the entry's list of
+files read, so a cache hit gives the same warning or error as a run. What it covers is what the
+cache tracks (the runtime's own file opens): native code is not sandboxed, so a program that
+calls C itself, lists a directory or reads the environment is outside it.
+
+*The generator and the program.* `#import a.b;` (or `#import .a.b;`) is `import` for the `#run` programs
+alone: the module is not part of the program being compiled, so neither its functions (which may
+share names with the program's own) nor what it imports reach the program or its binary. A
+`#run` program has all the imports of its file above the directive, `#import`s included. A
+generator in a namespace (`namespace gen;`, §11.1) is called as any function of one is:
+`#insert #run gen::make(args);`. The emitted text is part of its including file, so it
+may define the program's `main` there, if the file is the root: a `fn main` in text emitted into
+the root file is the entry, where one in an imported file is ignored (§11.1).
+`comptime.fail(msg, file, line)` ends the run with the error `file:line: error: msg` as the primary
+error, for a failure that belongs to a line of the generator's own input (a specification) and
+not to the generator, with `in the #insert #run at <file>:<line>` under it; run as an ordinary
+program it prints that line to standard error and exits with 1. The `#run`s of a program share
+no state: each is a program of its own, run after the text of the one before was spliced in,
+so one cannot set an option for the next except through a file it writes and the next reads
+(which the cache tracks for the reader), or through `comptime.decls`, which shows the declarations
+the earlier texts made.
+
+*`#run` as a value.* `#run f(args)` in an expression, in a global's initializer or anywhere in a
+function body, is the value `f` returns, computed while the compiler parses and written into the C
+as static data, where `#insert #run` would have printed it as source and had it parsed again:
+
+```goose
+import .gen;
+
+let PRIMES = #run primes(1000000);     // f returns u32[>..]: PRIMES is a const u32[:] of static data
+let ORIGIN = #run origin();            // f returns a Point: ORIGIN is one
+
+fn main() {
+    let half = #run table_size() / 2;  // `#run` takes a call and what follows it, as `-` does
+    print(PRIMES.len, " ", PRIMES[half], " ", ORIGIN.x);
+}
+```
+
+The expression after `#run` is a call with what follows it (`.`, `[]`, `as`), so `#run f(1) + 1`
+is `(#run f(1)) + 1`; parentheses make it anything else. It is the body of a program of its own,
+as for `#insert #run`, and the program serializes the result with the runtime's own image of an
+array (`bytes_of`, docs/design/serialization.md): the element region of an array or slice, the
+value's own bytes otherwise. The compiler keeps those bytes, with the value's type, and the
+program being compiled gets a call that copies them into the value (or, for an array, views
+them). Nothing is printed and nothing parsed. The value may be a number, a `bool`, a struct or
+a fixed array of such, which `#run` gives as itself; or a `T[>..]`, a `T[>..<]` or a slice of a
+flat, fixed-size `T`, strings included (`u8[>..]`), which it gives as a read-only `const T[:]`
+over the data, never copied and not growable. Any other result (a reference, a slice held in a
+struct, a limited or variable array, a resizable field, an `own`) is an error in the run's
+program, at the `#run`.
+
+The type is spelled as the run's program has it, in the including file: a builtin type, or one of
+a module the file imports, not one of a `#import`. The arguments are the run's own program, so they
+are literals, what the generator's modules define and the names of the `#import_file`s above it,
+not the including file's locals or constants. It has the cache, the limit, `--stats` and the errors of `#insert #run` (an abort or a
+failed check ends the compile at the `#run`), and what the program read is tracked the same way.
+A value leaves no file in `comptime-generated/`; the bytes are in the cache entry, and in the
+C as `static const uint8_t` data. The editor keeps no value: a `#run` it has no kept result for is an
+error there until `goose check` has run it.
+
+*In a function body.* `#insert #run f(args);` as a statement of a block parses the text `f`
+emits as statements, which are the block's own at that place: a `let` in it is visible after, and
+a nested function declaration is one of the body. The text may not end the block (a `guard`, or an
+expression without `;` that would be the block's value). `#insert #run f(args)` in an expression
+parses the text as one expression. Both have the cache, the limit, the generated file
+(`comptime-generated/<stem>.run<n>.goose`, whose line numbers errors and a debugger's `#line`
+name) and the `//#line` mapping of file-scope directives. The run's program sees nothing of the
+body it is in: the arguments are as for a value.
+
+*What the program sees of the file.* The comptime program sees none of the including file,
+except through `comptime.decls(out)`, which appends one
+row per declaration parsed before the directive (declarations of files the including file
+imports come after it, so are not in the table), columns separated by tabs: `struct`, name; `field`,
+owner, name, type; `enum`, name; `variant`, enum, name; `type`, name, target; `global`, kind, name,
+type; `fn`, name, params, returns, flags; `requires`, fn, clause text; `ensures`, fn, clause
+text; types as `--dump` writes them. The same table is available as flat structs:
+`decl_pool()` gives the bytes every string of it is a span of (`DeclStr { off, len }`, read with
+`decl_str(pool, s)`), and one array for each kind (`decl_structs()`, `decl_fields()`,
+`decl_enums()`, `decl_variants()`, `decl_aliases()`, `decl_globals()`, `decl_fns()`,
+`decl_params()`, `decl_rets()` and `decl_clauses()`) holds its rows as structs with named fields
+(`DeclField { owner, name, ty }`, `DeclFn { name, flags }` with the `DECL_*` bits, `DeclParam { fn_,
+name, ty, isvar }` where `fn_` is the index of a row of `decl_fns()`, and so on), so a generator
+reads a function's parameters and clauses without splitting text. Types are text in both, as
+written, since the table is made before names are resolved. A program that asked for either form
+runs again when a row changes. The formatter reads the directives and skips them. The language server
+splices in a result the compiler has kept, as a cache hit does, so the names it declares are known to
+the editor; for a directive never run, or whose files changed, it declares nothing until the next
+`goose check` runs it. The editor runs no program.
 
 ---
 
@@ -4961,12 +5381,14 @@ The language's own functions:
 | `assert(c)` | aborts unless `c`, a `bool` or an optional, which it narrows (§9.3, §3.8) |
 | `abort(msg: u8[:])`, `exit(code: i64)` | end the program; both diverge (§9.3) |
 | `copy(x) -> T` | a fresh copy of the stored value `x` names (§4.1) |
+| `prefetch_read(x)`, `prefetch_write(x)` | non-faulting cache-line prefetch hints for stored value or reference `x` |
 | `default<T>() -> T` | the value a fixed-size `T` has before anything is written to it (§4.2) |
 | `take(place) -> T`, `replace(place, v) -> T` | the linear value a place holds, which is left empty or holding `v` (§5.5) |
 | `resume(frame) -> Y, bool`, `resume(frame, x) -> Y, bool`, `result(frame) -> R` | run a coroutine's frame to its next yield or its end, giving the yielded value and whether it yielded; the results of a finished one (§7.16) |
 | `hardware_threads() -> i64`, `thread_spawn(worker, args…) -> i64`, `thread_spawn_contained(worker, args…) -> i64`, `thread_wait(id) -> bool`, `thread_wait(id, msg) -> bool` | workers (§11.2) |
 | `qput(v) -> bool`, `qget<T>() -> T`, `qget<T>(ms) -> T, bool`, `qpoll<T>() -> T, bool` | the typed queues (§11.2) |
 | `qlimit<T>(n)` | a queue's limit of messages (§11.2) |
+| `mput(worker, v) -> bool`, `mput_all(v) -> i64`, `mget<T>() -> T`, `mget<T>(ms) -> T, bool`, `mpoll<T>() -> T, bool` | worker mailboxes (§11.2) |
 | `to_bytes(a) -> u8[>..]`, `to_bytes(a, out)` | an array's image (a varint byte count, then its element region), either fresh or appended to a growable `u8` array (§3.9, `design/serialization.md`) |
 | `bytes_of(a) -> const u8[:]` | the element region alone, as a view: no copy, and never writable |
 | `from_bytes<T[>..]>(b: u8[:]) -> T[>..], bool` | a *verified* array from an untrusted image; empty and `false` if it is not one. Also builds `T[>..<]` and the `T[]` family |
@@ -5306,8 +5728,9 @@ scope entry. No other runtime state exists.
 * Ordinary fixed structs/arrays: packed concatenation in declaration order. A
   zero-length array (`T[0]`, or `T[..0]` after its length field) has one
   element slot holding no element, since C has no empty arrays (§3.4). A
-  struct with no bytes of its own (no fields, and no `pad n`) takes up one
-  byte, since C has no empty structs. A variant type with no bytes of its
+  struct with no bytes of its own (no fields, and no `pad n`, or only such
+  fields) takes up one byte as a value of its own, since C has no empty
+  structs, and none as a field, which has no C member (§3.4). A variant type with no bytes of its
   own takes that byte only as a value of its own, and takes no byte behind
   its ADT's tag (§3.4).
 * `T[]` family: length field (of the declared storage type) then elements.
@@ -5340,6 +5763,20 @@ The backend may cache component stack tops, lengths and array bases where alias
 and effect analysis permits, synchronizing them around calls. The descriptor is
 not a Goose fixed-size value or a foreign ABI. It supplies no byte view, packed
 offsets, whole-owner copy, or serialization format.
+
+**Arrays of an soa struct.** Their header is the ordinary `{ base, len }`
+with `base` the address of column 0; column k at least 1 is at the address in
+the word at `base - 8k`, below column 0 in the region the array owns. The
+runtime places the columns when the array is constructed (`gs_cols_place`).
+The data stack's top stays where it was: a push, pop, resize or clear writes
+the columns and the count alone, and nothing is built over a live array (it is
+topmost, §1.3), while a dead one is overwritten as any array is. The pages
+above the top are live, so `trim_memory` trims such a region column by column
+instead: every frame that holds an soa array notes its header before a call
+that can reach `trim_memory` (`gs_cols_note`), and each column keeps the pages
+of the rows it has. A
+column of no bytes has no run. Copying such an array, as a result that is not
+a named one, places a new set of columns and copies each run.
 
 **Resizable values.** A resizable's element region always tops its data
 stack (§1.3(2)). A resizable array is represented as a header in the owning
@@ -5440,7 +5877,10 @@ growth into a safe abort.
 program     := (namespace | nsalias | import)* topdecl*  // namespace at most once
 namespace   := "namespace" ident ";"
 nsalias     := "namespace" ident "=" ident ";"      // file-local
-topdecl     := import | struct | enum | typealias | fndecl | externblock | globaldecl
+topdecl     := import | struct | enum | typealias | fndecl | externblock | globaldecl | rundecl
+rundecl     := "#" "insert" "#" "run" expr ";" | "#" import   // §11.4: `insert` and `run` are contextual
+runexpr     := "#" "run" postfix | "#" "insert" "#" "run" postfix   // a primary expression, §11.4
+runstmt     := "#" "insert" "#" "run" expr ";"                     // a statement of a block, §11.4
 import      := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
 declname    := ident | ident "::" ident | "::" ident   // the namespace, else the file's
 qname       := ident | ident "::" ident | "::" ident   // a declaration reference
@@ -5448,7 +5888,7 @@ struct      := "root"? "struct" declname generics? "{" fieldlist "}"
 enum        := "enum" declname generics? "{" variant ("," variant)* ","? "}"
 variant     := ident ( "{" fieldlist "}" )?
 fieldlist   := field ("," field)* ","?
-field       := ("let" | "const")? ident ":" type ("=" expr)? | "pad" intlit?
+field       := "sealed"? ("let" | "const")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias   := "type" declname "=" type ";"
 generics    := "<" ident (":" type)? ("," ident (":" type)?)* ">"
 
@@ -5530,7 +5970,8 @@ binary      := (precedence climbing; tightest → loosest)
              | "as" "!"? type )*
    unary    := ("-" | "!" | "~" | "&") unary
    levels   := * / %  →  + -  →  << >>  →  &  →  ^  →  |
-             →  < <= > >=  →  == != .== .!=  →  &&  →  ||
+             →  < <= > >=  →  == != .== .!=  →  &&  →  ||  →  ??
+   postfixe also: ... | "?"      // `e?` (§6.7)
 primary     := literal | qname | "null" | "self" | "(" expr ")"
              | arraylit | structlit | genericcall | qname tyargs "." ident
 genericcall := qname tyargs "(" args ")" trailingblock?

@@ -114,6 +114,7 @@ struct LoopShaper {
     }
 
     void ShapeFor(ForLoop *f) {
+        if (f->reduce != RED_NONE) return;
         if (CountNodes(f->body) > MAXBODY) return;
         ShapeStrip(f);
         if (!f->stripk) ShapeSum(f);

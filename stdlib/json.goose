@@ -5,6 +5,9 @@
 namespace json;
 
 import std;
+import swar;
+import search;
+import derive;
 
 // --- writing --------------------------------------------------------------------
 
@@ -12,30 +15,42 @@ import std;
 // escaped. Most strings have none of those, and go out in one piece.
 fn format_string(out: u8[>..]&, s: u8[:]) {
     out.push('"');
-    if plain(s) { out.append(s); } else { format_escaped(out, s); }
+    format_escaped(out, s);
     out.push('"');
 }
 
 // An object key and its colon.
 fn format_key(out: u8[>..]&, key: u8[:]) {
     out.push('"');
-    if plain(key) { out.append(key); } else { format_escaped(out, key); }
+    format_escaped(out, key);
     out.append("\":");
 }
 
-// Whether s holds nothing a JSON string escapes.
-fn plain(s: u8[:]) -> bool {
-    for c in s {
-        if c < 0x20 || c == '"' || c == '\\' { return false; }
-    }
-    return true;
-}
-
-// s with its quotes, backslashes and control characters escaped.
+// s with its quotes, backslashes and control characters escaped (AVX2/SSSE3 nibble-LUT + SWAR).
 fn format_escaped(out: u8[>..]&, s: u8[:]) {
-    var start = 0;
-    for c, i in s {
-        if c >= 0x20 && c != '"' && c != '\\' { continue; }
+    var start: i64 = 0;
+    var i:     i64 = 0;
+    while i < s.len {
+        if s.len - i >= 16 {
+            let hit = search::find_any(search::LUT_JSON_ESC, s[i..]);
+            if hit < 0 { break; }
+            i += hit;
+        } else {
+            if i + 8 <= s.len {
+                let w = load_le64(s, i);
+                let bad = swar::lt8(w, swar::broadcast8(0x20))
+                        | swar::eq8(w, swar::broadcast8('"'))
+                        | swar::eq8(w, swar::broadcast8('\\'));
+                if bad != 0 { i += swar::first_lane8(bad); } else { i += 8; }
+            }
+            while i < s.len {
+                let c = s[i];
+                if c < 0x20 || c == '"' || c == '\\' { break; }
+                i += 1;
+            }
+            if i >= s.len { break; }
+        }
+        let c = s[i];
         out.append(s[start..i]);
         start = i + 1;
         if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
@@ -49,6 +64,7 @@ fn format_escaped(out: u8[>..]&, s: u8[:]) {
             out.push("0123456789abcdef"[c >> 4]);
             out.push("0123456789abcdef"[c & 15]);
         }
+        i += 1;
     }
     out.append(s[start..]);
 }
@@ -145,7 +161,7 @@ inline fn ryu_digits(x: f64, out: u8[:]) -> i64, i64 {
     let m = frac | 0x10000000000000;
     let even = (m & 1) == 0;
     let p = float_text::POW5[k];
-    let nh, nl = float_text::mul_wide(m, p);
+    let nh, nl = mul_wide(m, p);
     // 4x, and the upper and lower bounds.
     let xh = (nh << 2) | (nl >> 62);
     let xl = nl << 2;
@@ -275,11 +291,77 @@ fn put8(out: u8[:], at: i64, v: u64) {
 // settles nearly every byte.
 fn is_space(c: u8) -> bool { c <= ' ' && (c == ' ' || c == '\n' || c == '\r' || c == '\t') }
 
-// The first position at or after pos that is not white space.
+// The first position at or after pos that is not white space (fast path + 8-byte SWAR).
 fn skip_space(text: u8[:], pos: i64) -> i64 {
     var p = pos;
+    if p < text.len && text[p] > ' ' { return p; }
+    let sp = swar::broadcast8(' ');
+    let lf = swar::broadcast8('\n');
+    let cr = swar::broadcast8('\r');
+    let tb = swar::broadcast8('\t');
+    while p + 8 <= text.len {
+        let w = load_le64(text, p);
+        let ws = swar::eq8(w, sp) | swar::eq8(w, lf) | swar::eq8(w, cr) | swar::eq8(w, tb);
+        let non_ws = ~ws & swar::H8;
+        if non_ws != 0 { return p + swar::first_lane8(non_ws); }
+        p += 8;
+    }
     while p < text.len && is_space(text[p]) { p++; }
     return p;
+}
+
+// Stage-1 simdjson-style 64-byte structural scanner: emits byte offsets of unquoted
+// JSON structural characters (`{ } [ ] : ,`) using `swar::odd_backslash_mask` and
+// `swar::prefix_xor64`.
+fn scan_structural(text: const u8[:], out: u32[>..]&) {
+    assert(text.len < 2147483648);
+    let struct_set = byte_set("{}[]:,");
+    var prev_escaped: u64 = 0;
+    var prev_in_str:  u64 = 0;
+    var off:          i64 = 0;
+    while off + 64 <= text.len {
+        let bs = swar::mask64_byte(text, off, '\\');
+        let qt = swar::mask64_byte(text, off, '"');
+        var escaped: u64 = prev_escaped;
+        if bs != 0 {
+            let em, next_e = swar::odd_backslash_mask(bs, prev_escaped);
+            escaped = em;
+            prev_escaped = next_e;
+        } else {
+            prev_escaped = 0;
+        }
+        let unescaped_qt = qt & ~escaped;
+        let in_str = swar::prefix_xor64(unescaped_qt) ^ prev_in_str;
+        prev_in_str = ((in_str as! i64) >> 63) as! u64;
+        var st = byte_mask64(text[off..off + 64], struct_set) & ~in_str;
+        if st != 0 {
+            let cnt = popcount(st);
+            var w = out.len;
+            out.resize(w + cnt, 0);
+            let base = off as! u32;
+            while st != 0 {
+                out[w] = base + (ctz(st) as! u32);
+                w += 1;
+                st &= st - 1;
+            }
+        }
+        off += 64;
+    }
+    var in_s = prev_in_str != 0;
+    var esc = prev_escaped != 0 && in_s;
+    while off < text.len {
+        let c = text[off];
+        if esc {
+            esc = false;
+        } else if c == '\\' && in_s {
+            esc = true;
+        } else if c == '"' {
+            in_s = !in_s;
+        } else if !in_s && (c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',') {
+            out.push(off as! u32);
+        }
+        off += 1;
+    }
 }
 
 // The string whose opening quote is at text[at - 1], from its first byte:
@@ -291,21 +373,53 @@ fn scan_string(text: u8[:], at: i64) -> i64, bool {
     var pos = at;
     var escaped = false;
     while pos < text.len {
+        // Inline 8-byte SWAR fast path first so short JSON keys/values pay 0 FFI overhead;
+        // escalate to AVX2/SSSE3 32B nibble-LUT only when the string continues past 8 clean bytes.
+        if pos + 8 <= text.len {
+            let w = load_le64(text, pos);
+            let bad = swar::lt8(w, swar::broadcast8(0x20))
+                    | swar::eq8(w, swar::broadcast8('"'))
+                    | swar::eq8(w, swar::broadcast8('\\'));
+            if bad != 0 {
+                pos += swar::first_lane8(bad);
+            } else {
+                pos += 8;
+                if text.len - pos >= 16 {
+                    let hit = search::find_any(search::LUT_JSON_ESC, text[pos..]);
+                    if hit < 0 { return -1, false; }
+                    pos += hit;
+                } else {
+                    while pos < text.len {
+                        let c = text[pos];
+                        if c < 0x20 || c == '"' || c == '\\' { break; }
+                        pos += 1;
+                    }
+                }
+            }
+        } else {
+            while pos < text.len {
+                let c = text[pos];
+                if c < 0x20 || c == '"' || c == '\\' { break; }
+                pos += 1;
+            }
+        }
+        if pos >= text.len { break; }
         let c = text[pos];
         if c == '"' { return pos, escaped; }
         if c == '\\' { escaped = true; pos += 2; continue; }
-        if c < 0x20 { return -1, false; }
-        pos++;
+        return -1, false;
     }
     return -1, false;
 }
 
 // Whether every escape in text[from..to], the body of a string, is one of
-// \" \\ \/ \b \f \n \r \t \uXXXX.
+// \" \\ \/ \b \f \n \r \t \uXXXX (SIMD `find_byte` skip between escapes).
 fn valid_escapes(text: u8[:], from: i64, to: i64) -> bool {
     var pos = from;
     while pos < to {
-        if text[pos] != '\\' { pos++; continue; }
+        let hit = find_byte(text[pos..to], '\\');
+        if hit < 0 { return true; }
+        pos += hit;
         guard pos + 1 < to else { return false; }
         let e = text[pos + 1];
         if e == 'u' {
@@ -324,14 +438,22 @@ fn valid_escapes(text: u8[:], from: i64, to: i64) -> bool {
 }
 
 // The escaped string text[at..end] decoded onto the end of out, and false
-// if an escape is malformed.
+// if an escape is malformed (bulk-copies unescaped runs via `find_byte`).
 fn decode_string(text: u8[:], at: i64, end: i64, out: u8[>..]&) -> const u8[:], bool {
     let first = out.len;
     var pos = at;
     while pos < end {
-        let c = text[pos];
+        let hit = find_byte(text[pos..end], '\\');
+        if hit < 0 {
+            out.append(text[pos..end]);
+            break;
+        }
+        if hit > 0 {
+            out.append(text[pos..pos + hit]);
+            pos += hit;
+        }
         pos++;
-        if c != '\\' { out.push(c); continue; }
+        guard pos < end else { return out[first..], false; }
         let e = text[pos];
         pos++;
         if e == '"' || e == '\\' || e == '/' { out.push(e); }
@@ -386,16 +508,29 @@ fn scan_number(text: u8[:], at: i64) -> Number {
     if pos < text.len && text[pos] == '-' { neg = true; pos++; }
     let int_start = pos;
     var mant: u64 = 0;
+    while pos + 8 <= text.len && pos - int_start <= 11 {
+        let w = load_le64(text, pos);
+        if !swar::is_eight_digits(w) { break; }
+        mant = mant * 100000000 + swar::parse_eight_digits(w);
+        pos += 8;
+    }
     while pos < text.len && ascii::is_digit(text[pos]) {
         mant = mant * 10 + (text[pos] - '0');
         pos++;
     }
     let int_end = pos;
     let whole = mant;
+    let int_digits = int_end - int_start;
     var frac_digits = 0;
     if pos < text.len && text[pos] == '.' {
         pos++;
         let frac_start = pos;
+        while pos + 8 <= text.len && int_digits + (pos - frac_start) <= 11 {
+            let w = load_le64(text, pos);
+            if !swar::is_eight_digits(w) { break; }
+            mant = mant * 100000000 + swar::parse_eight_digits(w);
+            pos += 8;
+        }
         while pos < text.len && ascii::is_digit(text[pos]) {
             mant = mant * 10 + (text[pos] - '0');
             pos++;
@@ -403,7 +538,6 @@ fn scan_number(text: u8[:], at: i64) -> Number {
         frac_digits = pos - frac_start;
         guard frac_digits > 0 else { return scan_number_general(text, at); }
     }
-    let int_digits = int_end - int_start;
     guard int_digits > 0 && (int_digits == 1 || text[int_start] != '0')
           && int_digits + frac_digits <= 19 else {
         return scan_number_general(text, at);
@@ -552,20 +686,27 @@ fn parse(text: u8[:], doc: Node[>..]&, decoded: u8[>..]&) -> Node?, u8[>..] {
         return k;
     }
 
-    fn word(w: u8[:]) {
-        guard pos + w.len <= text.len && text[pos..pos + w.len] == w else { return parse_error("expected a value", pos) from parse; }
-        pos += w.len;
-    }
-
     // The value at pos, c its first byte; a container's count is filled in
     // when it closes.
     fn value(c: u8) -> Value {
         if c == '{' { return Value.Obj { count: 0 }; }
         if c == '[' { return Value.Arr { count: 0 }; }
         if c == '"' { return Value.Str { s: string() }; }
-        if c == 't' { word("true"); return Value.Bool { v: true }; }
-        if c == 'f' { word("false"); return Value.Bool { v: false }; }
-        if c == 'n' { word("null"); return Value.Null; }
+        if c == 't' {
+            guard pos + 4 <= text.len && load_le32(text, pos) == 0x65757274 else { return parse_error("expected a value", pos) from parse; }
+            pos += 4;
+            return Value.Bool { v: true };
+        }
+        if c == 'f' {
+            guard pos + 5 <= text.len && load_le32(text, pos + 1) == 0x65736C61 else { return parse_error("expected a value", pos) from parse; }
+            pos += 5;
+            return Value.Bool { v: false };
+        }
+        if c == 'n' {
+            guard pos + 4 <= text.len && load_le32(text, pos) == 0x6C6C756E else { return parse_error("expected a value", pos) from parse; }
+            pos += 4;
+            return Value.Null;
+        }
         let n = scan_number(text, pos);
         guard n.end > pos else {
             let what = if c == '-' || ascii::is_digit(c) { "bad number" } else { "expected a value" };
@@ -853,11 +994,14 @@ fn skip_value(r: Reader&) {
             if end < 0 || (escaped && !valid_escapes(r.text, r.pos + 1, end)) { fail(r, "bad string"); return; }
             r.pos = end + 1;
         } else if c == 't' {
-            word(r, "true");
+            if r.pos + 4 <= r.text.len && load_le32(r.text, r.pos) == 0x65757274 { r.pos += 4; }
+            else { fail(r, "expected a value"); }
         } else if c == 'f' {
-            word(r, "false");
+            if r.pos + 5 <= r.text.len && load_le32(r.text, r.pos + 1) == 0x65736C61 { r.pos += 5; }
+            else { fail(r, "expected a value"); }
         } else if c == 'n' {
-            word(r, "null");
+            if r.pos + 4 <= r.text.len && load_le32(r.text, r.pos) == 0x6C6C756E { r.pos += 4; }
+            else { fail(r, "expected a value"); }
         } else if c == '-' || ascii::is_digit(c) {
             read_number(r);
         } else {
@@ -885,3 +1029,148 @@ fn skip_value(r: Reader&) {
         }
     }
 }
+
+// --- derived reading and writing --------------------------------------------------
+//
+// `read<T>` and `write<T>` map JSON onto the caller's types with no code of
+// their own to write: the walks over `fields<T>` and `variants<E>` are
+// derive.goose's, shared with every other notation. JSON is two types, `Json`
+// for reading and `Out` for writing, and the primitives and the few things the
+// walks ask of a format (derive.goose lists them) are overloads on them.
+// These names are global (`fn ::`), like std's `hash`: the overloads a program
+// declares for its own types sit in the same set as the primitives, and a
+// derived function finds them there. A struct or an enum opts in with a line for
+// each direction, since two derived overloads that are generic over any type
+// would be ambiguous:
+//
+//     fn ::read_value<F>(f: F&, v: S&) { derive::read_struct(f, v); }
+//     fn ::write_value<F>(f: F&, v: S&) { derive::write_struct(f, v); }
+//
+// (`read_enum` and `write_enum` for an enum.) A struct is an object, in any key
+// order: a member that is not a field is skipped, and a field the text does not
+// mention keeps the value it had. An enum's variant with fields is
+// `{"name": {fields}}`, and one without is `"name"`. Growable arrays are JSON
+// arrays; a `u8[>..]` is a string (a final field, since a growable is) and any
+// byte slice is one when written; every integer type is a number that fits it.
+
+struct Json { r: Reader }
+struct Out { out: u8[>..]& }
+
+// Reads a T from the text into v, which keeps the value it had where the text
+// leaves a field out; true if the text was one JSON value of that shape, else
+// false and the message, which names the byte.
+fn read<T>(text: const u8[:], v: T&) -> bool, u8[>..] {
+    var f = Json { r: reader(text) };
+    read_value(f, v);
+    if !finish(f.r) { return false, message(f.r); }
+    return true, [];
+}
+
+// Appends v to out as JSON.
+fn write<T>(out: u8[>..]&, v: T&) {
+    var f = Out { out };
+    write_value(f, v);
+}
+
+// Zero-alloc JSON object serializer for any struct value (works on rvalues with zero boilerplate).
+fn write_obj<T>(out: u8[>..]&, v: T) #requires is_struct<T> {
+    var f = Out { out: out };
+    f.out.push('{');
+    var first = true;
+    const for <N, F> in fields<T> {
+        if !first { f.out.push(','); }
+        first = false;
+        format_key(f.out, N);
+        write_value(f, v.F);
+    }
+    f.out.push('}');
+}
+
+fn read_ranged(f: Json&, lo: i64, hi: i64) -> i64 {
+    let x = read_int(f.r);
+    if x < lo || x > hi { fail(f.r, "integer out of range"); return 0; }
+    return x;
+}
+
+fn ::read_value(f: json::Json&, v: i8&) { v = json::read_ranged(f, -128, 127) as! i8; }
+fn ::read_value(f: json::Json&, v: i16&) { v = json::read_ranged(f, -32768, 32767) as! i16; }
+fn ::read_value(f: json::Json&, v: i32&) { v = json::read_ranged(f, -2147483648, 2147483647) as! i32; }
+fn ::read_value(f: json::Json&, v: i64&) { v = f.r.read_int(); }
+fn ::read_value(f: json::Json&, v: u8&) { v = json::read_ranged(f, 0, 255) as! u8; }
+fn ::read_value(f: json::Json&, v: u16&) { v = json::read_ranged(f, 0, 65535) as! u16; }
+fn ::read_value(f: json::Json&, v: u32&) { v = json::read_ranged(f, 0, 4294967295) as! u32; }
+// shortcut: a u64 above the i64 range does not read, since read_int is an i64; upgrade with a u64 scanner.
+fn ::read_value(f: json::Json&, v: u64&) { v = json::read_ranged(f, 0, 9223372036854775807) as! u64; }
+fn ::read_value(f: json::Json&, v: f32&) {
+    let x = f.r.read_number();
+    if x < -3.4028234663852886e38 || x > 3.4028234663852886e38 {
+        json::fail(f.r, "f32 out of range");
+        v = 0.0;
+        return;
+    }
+    v = x as f32;
+}
+fn ::read_value(f: json::Json&, v: f64&) { v = f.r.read_number(); }
+fn ::read_value(f: json::Json&, v: bool&) { v = f.r.read_bool(); }
+
+fn ::read_value(f: json::Json&, v: u8[>..]&) {
+    v.clear();
+    let s = f.r.read_string(v);   // a string with escapes is decoded onto v itself
+    if v.len == 0 { v.append(s); }
+}
+
+fn ::visit_members<K>(f: json::Json&) { json::each_member(f.r) { key => K(key); }; }
+fn ::visit_elements<K>(f: json::Json&) { json::each_element(f.r) { K(); }; }
+fn ::unknown_member(f: json::Json&, key: const u8[:]) { json::skip(f.r); }
+fn ::enter_member(f: json::Json&, name: u8[:]) {}
+fn ::enter_element(f: json::Json&, i: i64) {}
+fn ::leave(f: json::Json&) {}
+fn ::read_error(f: json::Json&, what: const u8[:]) { json::fail(f.r, what); }
+fn ::spell<E>(f: json::Json&, e: E&, name: u8[:]) -> u8[:] { name }
+
+fn ::begin_variant(f: json::Json&, scratch: u8[>..]&) -> const u8[:], bool {
+    let unit = json::peek(f.r) == '"';
+    if !unit {
+        if json::peek(f.r) != '{' { json::fail(f.r, "expected a variant"); return "", false; }
+        f.r.pos++;
+    }
+    let name = json::read_string(f.r, scratch);
+    if !unit {
+        if json::peek(f.r) != ':' { json::fail(f.r, "expected ':'"); return "", false; }
+        f.r.pos++;
+    }
+    return name, unit;
+}
+
+fn ::end_variant(f: json::Json&, unit: bool) {
+    if json::peek(f.r) == '}' { f.r.pos++; } else { json::fail(f.r, "expected '}'"); }
+}
+
+fn ::write_value(f: json::Out&, v: i8) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: i16) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: i32) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: i64) { json::format_int(f.out, v); }
+fn ::write_value(f: json::Out&, v: u8) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: u16) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: u32) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: u64) { format(f.out, v); }
+fn ::write_value(f: json::Out&, v: f32) { json::format_number(f.out, v); }
+fn ::write_value(f: json::Out&, v: f64) { json::format_number(f.out, v); }
+fn ::write_value(f: json::Out&, v: bool) { json::format_bool(f.out, v); }
+fn ::write_value(f: json::Out&, v: u8[>..]&) { json::format_string(f.out, v); }
+fn ::write_value(f: json::Out&, v: const u8[>..]&) { json::format_string(f.out, v); }
+fn ::write_value(f: json::Out&, v: const u8[:]) { json::format_string(f.out, v); }
+
+fn ::spell<E>(f: json::Out&, e: E&, name: u8[:]) -> u8[:] { name }
+fn ::begin_object(f: json::Out&) { f.out.push('{'); }
+fn ::begin_member(f: json::Out&, name: u8[:], first: bool) {
+    if !first { f.out.push(','); }
+    json::format_key(f.out, name);
+}
+fn ::end_object(f: json::Out&) { f.out.push('}'); }
+fn ::begin_array(f: json::Out&) { f.out.push('['); }
+fn ::begin_element(f: json::Out&, first: bool) { if !first { f.out.push(','); } }
+fn ::end_array(f: json::Out&) { f.out.push(']'); }
+fn ::write_unit(f: json::Out&, tag: u8[:]) { json::format_string(f.out, tag); }
+fn ::begin_tagged(f: json::Out&, tag: u8[:]) { f.out.push('{'); json::format_key(f.out, tag); }
+fn ::end_tagged(f: json::Out&) { f.out.push('}'); }

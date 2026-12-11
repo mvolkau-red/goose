@@ -1,8 +1,15 @@
 // Run adjacent requests through the real handler, without a reader thread or
 // background analysis between them. Keep the compiler's normal include order.
-#define main goose_original_main
+#define GOOSE_NO_MAIN
 #include "../src/main.cpp"
-#undef main
+#ifndef GOOSE_UNITY
+#include "../src/lsp_rpc.h"
+#include "../src/lsp_analysis.h"
+#include "../src/lsp_workspace.h"
+#include "../src/lsp_features.h"
+#include "../src/lsp_editing.h"
+#include "../src/lsp.h"
+#endif
 
 using namespace goose;
 

@@ -8,36 +8,57 @@
 
 namespace goose {
 
-inline string ConstFor::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
-inline void ConstFor::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const for"); }
-inline void ConstFor::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
-inline string ConstIf::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
-inline void ConstIf::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if"); }
-inline void ConstIf::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
-inline string ConstAssert::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
-inline void ConstAssert::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const assert"); }
-inline void ConstAssert::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
-inline string ConstQuery::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
-inline void ConstQuery::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if query"); }
-inline void ConstQuery::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if query"); }
+GOOSE_IMPL string ConstFor::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
+GOOSE_IMPL void ConstFor::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const for"); }
+GOOSE_IMPL void ConstFor::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
+GOOSE_IMPL string ConstIf::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
+GOOSE_IMPL void ConstIf::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if"); }
+GOOSE_IMPL void ConstIf::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
+GOOSE_IMPL string ConstAssert::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
+GOOSE_IMPL void ConstAssert::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const assert"); }
+GOOSE_IMPL void ConstAssert::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
+GOOSE_IMPL string ConstQuery::CgX(CodeGen &cg) {
+    if (resolved) return resolved->CgX(cg);
+    cg.Fail(line, "internal: unexpanded const if query");
+}
+GOOSE_IMPL void ConstQuery::CgAny(CodeGen &cg, const Dst &d) {
+    if (resolved) { resolved->CgAny(cg, d); return; }
+    cg.Fail(line, "internal: unexpanded const if query");
+}
+GOOSE_IMPL void ConstQuery::CgStmt(CodeGen &cg) {
+    if (resolved) { resolved->CgStmt(cg); return; }
+    cg.Fail(line, "internal: unexpanded const if query");
+}
+GOOSE_IMPL string StrInterp::CgX(CodeGen &cg) {
+    if (lowered) return lowered->CgX(cg);
+    cg.Fail(line, "internal: unlowered string interpolation");
+}
+GOOSE_IMPL void StrInterp::CgAny(CodeGen &cg, const Dst &d) {
+    if (lowered) { lowered->CgAny(cg, d); return; }
+    cg.Fail(line, "internal: unlowered string interpolation");
+}
+GOOSE_IMPL void StrInterp::CgStmt(CodeGen &cg) {
+    if (lowered) { lowered->CgStmt(cg); return; }
+    cg.Fail(line, "internal: unlowered string interpolation");
+}
 
 // ---- CgX ------------------------------------------------------------------
 
-inline string IntLit::CgX(CodeGen &) {
+GOOSE_IMPL string IntLit::CgX(CodeGen &) {
     // A u64-typed value above i64.max has negative bits; emit it unsigned.
     if (val < 0 && exprtype && exprtype->kind == TY_INT && exprtype->intstorage == IS_U64)
         return cat((uint64_t)val, "ULL");
     return CodeGen::IntStr(val);
 }
 
-inline string FltLit::CgX(CodeGen &) {
+GOOSE_IMPL string FltLit::CgX(CodeGen &) {
     return CodeGen::FltStr(val, exprtype && exprtype->kind == TY_FLT &&
                                 exprtype->fltstorage == FS_F32);
 }
 
-inline string BoolLit::CgX(CodeGen &) { return val ? "1" : "0"; }
+GOOSE_IMPL string BoolLit::CgX(CodeGen &) { return val ? "1" : "0"; }
 
-inline string NullLit::CgX(CodeGen &cg) {
+GOOSE_IMPL string NullLit::CgX(CodeGen &cg) {
     if (exprtype && exprtype->kind == TY_REF && cg.IsResz(exprtype->ref->sub)) {
         auto t = cg.T();
         cg.L("gs_rref ", t, " = { 0, 0 };");
@@ -46,7 +67,7 @@ inline string NullLit::CgX(CodeGen &cg) {
     return "NULL";
 }
 
-inline string StrLit::CgX(CodeGen &cg) {
+GOOSE_IMPL string StrLit::CgX(CodeGen &cg) {
     auto et = exprtype;
     if (et->kind == TY_SLICE) {
         auto t = cg.T();
@@ -63,7 +84,8 @@ inline string StrLit::CgX(CodeGen &cg) {
     return t;
 }
 
-inline string Ident::CgX(CodeGen &cg) {
+GOOSE_IMPL string Ident::CgX(CodeGen &cg) {
+    if (constresolved) return constresolved->CgX(cg);
     assert(vdef);   // Named-function values never reach runtime.
     auto x = cg.LoadLoc(cg.VarLoc(vdef), exprtype, line);
     // A struct moved out of its variable leaves the linear values there empty
@@ -88,7 +110,7 @@ inline string Ident::CgX(CodeGen &cg) {
     return x;
 }
 
-inline string Unary::CgX(CodeGen &cg) {
+GOOSE_IMPL string Unary::CgX(CodeGen &cg) {
     if (op == T_BITAND) {
         // Where the checker decayed the reference (an operand, a value
         // destination, a rendered value, a construct's branch with no
@@ -129,7 +151,7 @@ inline string Unary::CgX(CodeGen &cg) {
     }
 }
 
-inline string Binary::CgX(CodeGen &cg) {
+GOOSE_IMPL string Binary::CgX(CodeGen &cg) {
     if (op == T_DOTEQ || op == T_DOTNEQ) {
         // Reference identity: the addresses (a fat reference's header
         // pointer); null is the null address. A relative reference variable
@@ -312,7 +334,7 @@ inline string Binary::CgX(CodeGen &cg) {
         case T_PLUS: case T_MINUS: case T_MUL: case T_DIV: case T_MOD: {
             // Elementwise math on identical struct/fixed-array types (§6.1).
             if (!isint && !isflt) return cg.GenElemwise(this, l, r);
-            auto x = [&] { return cg.ArithX(op, lt, l, r, line, nonneg); };
+            auto x = [&] { return cg.ArithX(op, lt, l, r, line, nonneg, "", "", nochk); };
             CodeGen::Division dv;
             return CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, l, x, line) : x();
         }
@@ -335,7 +357,8 @@ inline string Binary::CgX(CodeGen &cg) {
     }
 }
 
-inline string Dot::CgX(CodeGen &cg) {
+GOOSE_IMPL string Dot::CgX(CodeGen &cg) {
+    if (colidx >= 0) return cg.GenColumn(this);
     if (variantconst) {
         auto et = exprtype;
         auto ei = einst;
@@ -362,18 +385,19 @@ inline string Dot::CgX(CodeGen &cg) {
     return cg.LoadLoc(lv, exprtype, line);
 }
 
-inline string Index::CgX(CodeGen &cg) {
+GOOSE_IMPL string Index::CgX(CodeGen &cg) {
     auto lv = cg.GenLocNow(this);
     return cg.LoadLoc(lv, exprtype, line);
 }
 
-inline string SliceExpr::CgX(CodeGen &cg) {
+GOOSE_IMPL string SliceExpr::CgX(CodeGen &cg) {
     auto s = cg.GenSlice(this);
     if (!cg.IsStaticLimited(exprtype)) return s;
     // The range constructing a static-capacity limited array (§4.2).
     CodeGen::Loc slv;
     slv.val = true;
     slv.s = s;
+    cg.BailIfWorker();
     slv.t = cg.ast.SliceOf(exprtype->arr->sub, line);
     return cg.AdaptToFixed(slv, exprtype, line);
 }
@@ -383,7 +407,7 @@ inline string SliceExpr::CgX(CodeGen &cg) {
 // wraps or truncates (§6.3). A conversion to a float is never checked: it
 // rounds like float arithmetic does, and beyond f32's range it is an
 // infinity.
-inline string AsCast::CgX(CodeGen &cg) {
+GOOSE_IMPL string AsCast::CgX(CodeGen &cg) {
     // Into an index or bound type: the value converted is checked against
     // the array first, in every build (§3.11). A narrower width then
     // converts as any `as` does; what it wraps to is still in range.
@@ -398,6 +422,7 @@ inline string AsCast::CgX(CodeGen &cg) {
         auto is = tt->intstorage;
         auto tct = cg.IntCT(is);
         auto named = [&] { return cat("\"", IntStorageName(is), "\", ", cg.LocArgs(line)); };
+        if (st->kind == TY_BOOL) return cat("(", tct, ")(", x, ")");   // 0 or 1 fits every integer
         if (st->kind == TY_FLT) {
             if (unchecked) return cat("(", tct, ")gs_f2iwrap(", x, ")");
             auto f32 = IsF32(st) ? "1" : "0";
@@ -428,8 +453,9 @@ inline string AsCast::CgX(CodeGen &cg) {
     return cat("(double)(", x, ")");
 }
 
-inline string Call::CgX(CodeGen &cg) {
+GOOSE_IMPL string Call::CgX(CodeGen &cg) {
     if (lowered) return cg.GenX(lowered);
+    if (builtin == B_TUPLE_CTOR && defaultinit) return defaultinit->CgX(cg);
     // A result adapted to an ADT converts into a temporary (CgAny).
     if (cg.AdtFrom(this)) return cg.CtlValX(this);
     auto rets = cg.EmitCall(this, Dst {});
@@ -441,44 +467,50 @@ inline string Call::CgX(CodeGen &cg) {
 // copies from. Values containing relative references are built at their
 // destination instead (FixedLitAt), since offsets from a temporary would
 // not survive the copy.
-inline string StructLit::CgX(CodeGen &cg) {
+GOOSE_IMPL string StructLit::CgX(CodeGen &cg) {
     auto tv = cg.T();
     cg.FixedLocal(exprtype, tv, cg.HasUninitSlots(exprtype) ? "{0}" : "");
     cg.StructLitAt(this, tv, false);
     return tv;
 }
 
-inline string ArrayLit::CgX(CodeGen &cg) { return cg.GenFixedArrayLit(this); }
+GOOSE_IMPL string ArrayLit::CgX(CodeGen &cg) { return cg.GenFixedArrayLit(this); }
 
-inline string Block::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string IfExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string MatchExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string EarlyBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string LoopExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-inline string InlineBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string Block::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string IfExpr::CgX(CodeGen &cg) { return lowered ? lowered->CgX(cg) : cg.CtlValX(this); }
+GOOSE_IMPL string TryExpr::CgX(CodeGen &cg) { return lowered->CgX(cg); }
+GOOSE_IMPL string StructUpdate::CgX(CodeGen &cg) { return lowered->CgX(cg); }
+GOOSE_IMPL string IsExpr::CgX(CodeGen &cg) { return lowered->CgX(cg); }
+GOOSE_IMPL string MatchExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string EarlyBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string LoopExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string InlineBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 
 // Statements and compile-time-only nodes have no value expression.
-inline string While::CgX(CodeGen &cg) { cg.Fail(line, "internal: While as value"); }
-inline string ForLoop::CgX(CodeGen &cg) { cg.Fail(line, "internal: ForLoop as value"); }
-inline string Return::CgX(CodeGen &cg) { return cg.DivergeX(this); }
-inline string Break::CgX(CodeGen &cg) { return cg.DivergeX(this); }
-inline string Continue::CgX(CodeGen &cg) { return cg.DivergeX(this); }
-inline string Defer::CgX(CodeGen &cg) { cg.Fail(line, "internal: Defer as value"); }
-inline string Yield::CgX(CodeGen &cg) { return cg.GenYield(this); }
-inline string RangeExpr::CgX(CodeGen &cg) { cg.Fail(line, "internal: RangeExpr as value"); }
-inline string FunVal::CgX(CodeGen &cg) { cg.Fail(line, "internal: FunVal as value"); }
-inline string SelfRef::CgX(CodeGen &cg) { cg.Fail(line, "internal: self as value"); }
-inline string VarDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: VarDecl as value"); }
-inline string Assign::CgX(CodeGen &cg) { cg.Fail(line, "internal: Assign as value"); }
-inline string IncDec::CgX(CodeGen &cg) { cg.Fail(line, "internal: IncDec as value"); }
-inline string FnDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: FnDecl as value"); }
-inline string StructDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
-inline string EnumDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
-inline string AliasDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
+GOOSE_IMPL string While::CgX(CodeGen &cg) { cg.Fail(line, "internal: While as value"); }
+GOOSE_IMPL string ForLoop::CgX(CodeGen &cg) {
+    if (reduce != RED_NONE) return cg.CtlValX(this);
+    cg.Fail(line, "internal: ForLoop as value");
+}
+GOOSE_IMPL string Return::CgX(CodeGen &cg) { return cg.DivergeX(this); }
+GOOSE_IMPL string Break::CgX(CodeGen &cg) { return cg.DivergeX(this); }
+GOOSE_IMPL string Continue::CgX(CodeGen &cg) { return cg.DivergeX(this); }
+GOOSE_IMPL string Defer::CgX(CodeGen &cg) { cg.Fail(line, "internal: Defer as value"); }
+GOOSE_IMPL string Yield::CgX(CodeGen &cg) { return cg.GenYield(this); }
+GOOSE_IMPL string RangeExpr::CgX(CodeGen &cg) { cg.Fail(line, "internal: RangeExpr as value"); }
+GOOSE_IMPL string FunVal::CgX(CodeGen &cg) { cg.Fail(line, "internal: FunVal as value"); }
+GOOSE_IMPL string SelfRef::CgX(CodeGen &cg) { cg.Fail(line, "internal: self as value"); }
+GOOSE_IMPL string VarDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: VarDecl as value"); }
+GOOSE_IMPL string Assign::CgX(CodeGen &cg) { cg.Fail(line, "internal: Assign as value"); }
+GOOSE_IMPL string IncDec::CgX(CodeGen &cg) { cg.Fail(line, "internal: IncDec as value"); }
+GOOSE_IMPL string FnDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: FnDecl as value"); }
+GOOSE_IMPL string StructDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
+GOOSE_IMPL string EnumDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
+GOOSE_IMPL string AliasDecl::CgX(CodeGen &cg) { cg.Fail(line, "internal: decl as value"); }
 
 // ---- CgAny ----------------------------------------------------------------
 
-inline void Block::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void Block::CgAny(CodeGen &cg, const Dst &d) {
     // A self-call's arguments, bound in front of the base case inlined in
     // its place (optimize_basecase.h).
     auto first = cg.GenInlineArgs(this);
@@ -491,7 +523,8 @@ inline void Block::CgAny(CodeGen &cg, const Dst &d) {
     cg.L("}");
 }
 
-inline void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
+    if (lowered) { lowered->CgAny(cg, d); return; }
     // Both arms starting with the same bounds check (same array, same index,
     // nothing before it): one check ahead of the branch, after the
     // condition, reporting the line of the arm that is taken. The arms'
@@ -528,6 +561,7 @@ inline void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
         return;
     }
     if (hoist) {
+        cg.BailIfWorker();
         auto ct = cg.T();
         cg.L("uint8_t ", ct, " = (uint8_t)(", c, ");");
         c = ct;
@@ -572,7 +606,11 @@ inline void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
     if (hoist) ta->nobc = ea->nobc = false;
 }
 
-inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void TryExpr::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
+GOOSE_IMPL void StructUpdate::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
+GOOSE_IMPL void IsExpr::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
+
+GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     auto st = scrutinee->exprtype;
     TypeExpr *enumtype = nullptr;
     auto isref = false;
@@ -582,36 +620,234 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     } else if (st->kind == TY_ENUM) {
         enumtype = st;
     }
-    if (!enumtype) {   // Integer match: an if-chain in arm order.
+    auto hasguard = false;
+    for (auto &arm : arms) if (arm.guard) hasguard = true;
+
+    if (!enumtype && !IsIntT(st)) {   // Byte-slice / string match.
+        auto sd = cg.T(), slen = cg.T();
+        if (st->kind == TY_SLICE) {
+            auto sx = cg.GenPure(scrutinee);
+            cg.L("const uint8_t *", sd, " = (const uint8_t *)(", sx, ".data);");
+            cg.L("int64_t ", slen, " = ", sx, ".len;");
+        } else {
+            auto lv = cg.GenLoc(scrutinee);
+            if (lv.t->kind == TY_REF) cg.DerefLoc(lv);
+            auto v = cg.ArrayView(lv);
+            cg.L("const uint8_t *", sd, " = (const uint8_t *)(", v.elems, ");");
+            cg.L("int64_t ", slen, " = ", v.len, ";");
+        }
+        auto end_lbl = cg.Lbl();
+        for (size_t i = 0; i < arms.size(); i++) {
+            auto &arm = arms[i];
+            if (arm.pat.kind == P_WILDCARD && !arm.guard && i + 1 == arms.size()) {
+                cg.L("{");
+                cg.ind++;
+                cg.PushSc(CodeGen::SC_PLAIN);
+                cg.GenAt(arm.body, d);
+                cg.PopSc();
+                cg.ind--;
+                cg.L("}");
+                break;
+            }
+            auto take = cg.T();
+            cg.L("{");
+            cg.ind++;
+            cg.PushSc(CodeGen::SC_PLAIN);
+            cg.L("uint8_t ", take, " = 0;");
+            if (arm.pat.kind == P_WILDCARD) {
+                auto gx = cg.GenPure(arm.guard);
+                cg.L("if (", gx, ") {");
+                cg.ind++;
+                cg.L(take, " = 1;");
+                cg.GenAt(arm.body, d);
+                cg.ind--;
+                cg.L("}");
+            } else if (arm.strpats.size() == 1 && !arm.strpats[0].capnames.empty()) {
+                auto &sp = arm.strpats[0];
+                auto k = sp.capnames.size();
+                int64_t minlen = 0;
+                for (auto &l : sp.lits) minlen += (int64_t)l.size();
+                auto ok = cg.T(), endv = cg.T(), pos = cg.T();
+                cg.L("uint8_t ", ok, " = ", slen, " >= ", minlen, "LL;");
+                if (!sp.lits[0].empty())
+                    cg.L("if (", ok, ") ", ok, " = memcmp(", sd, ", ", cg.CStr(sp.lits[0]), ", ",
+                         sp.lits[0].size(), ") == 0;");
+                cg.L("int64_t ", endv, " = ", slen, " - ", sp.lits[k].size(), "LL;");
+                if (!sp.lits[k].empty())
+                    cg.L("if (", ok, ") ", ok, " = memcmp(", sd, " + ", endv, ", ",
+                         cg.CStr(sp.lits[k]), ", ", sp.lits[k].size(), ") == 0;");
+                cg.L("int64_t ", pos, " = ", sp.lits[0].size(), "LL;");
+                vector<string> cap_s(k), cap_l(k);
+                for (size_t j = 0; j + 1 < k; j++) {
+                    cap_s[j] = cg.T(); cap_l[j] = cg.T();
+                    auto &sep = sp.lits[j + 1];
+                    cg.L("int64_t ", cap_s[j], " = ", pos, ", ", cap_l[j], " = 0;");
+                    cg.L("if (", ok, ") {");
+                    cg.ind++;
+                    auto lim = cg.T(), fnd = cg.T(), q = cg.T();
+                    cg.L("int64_t ", lim, " = ", endv, " - ", sep.size(), "LL, ", fnd, " = -1;");
+                    cg.L("for (int64_t ", q, " = ", pos, "; ", q, " <= ", lim, "; ", q, "++) {");
+                    cg.ind++;
+                    if (sep.size() == 1)
+                        cg.L("if (", sd, "[", q, "] == (uint8_t)", (unsigned)(uint8_t)sep[0],
+                             ") { ", fnd, " = ", q, "; break; }");
+                    else
+                        cg.L("if (", sd, "[", q, "] == (uint8_t)", (unsigned)(uint8_t)sep[0],
+                             " && memcmp(", sd, " + ", q, ", ", cg.CStr(sep), ", ", sep.size(),
+                             ") == 0) { ", fnd, " = ", q, "; break; }");
+                    cg.ind--;
+                    cg.L("}");
+                    cg.L("if (", fnd, " < 0) ", ok, " = 0;");
+                    cg.L("else { ", cap_l[j], " = ", fnd, " - ", pos, "; ", pos, " = ", fnd,
+                         " + ", sep.size(), "LL; }");
+                    cg.ind--;
+                    cg.L("}");
+                }
+                cap_s[k - 1] = pos;
+                cap_l[k - 1] = cat("(", endv, " - ", pos, ")");
+                cg.L("if (", ok, ") {");
+                cg.ind++;
+                for (size_t j = 0; j < k; j++) {
+                    auto cap = arm.captures[j];
+                    auto bn = cg.LocalName(cap);
+                    cg.L(cg.CT(cap->type), " ", bn, " = { (uint8_t *)(", sd, " + ", cap_s[j],
+                         "), ", cap_l[j], " };");
+                    cg.vnames[cap] = bn;
+                }
+                if (arm.guard) {
+                    auto gx = cg.GenPure(arm.guard);
+                    cg.L("if (", gx, ") {");
+                    cg.ind++;
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                    cg.ind--;
+                    cg.L("}");
+                } else {
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                }
+                cg.ind--;
+                cg.L("}");
+            } else {
+                string c;
+                for (auto &sp : arm.strpats) {
+                    if (!c.empty()) c += " || ";
+                    auto &lit = sp.lits[0];
+                    if (lit.empty()) Append(c, "(", slen, " == 0)");
+                    else Append(c, "(", slen, " == ", lit.size(), "LL && memcmp(", sd, ", ",
+                                cg.CStr(lit), ", ", lit.size(), ") == 0)");
+                }
+                cg.L("if (", c, ") {");
+                cg.ind++;
+                if (arm.guard) {
+                    auto gx = cg.GenPure(arm.guard);
+                    cg.L("if (", gx, ") {");
+                    cg.ind++;
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                    cg.ind--;
+                    cg.L("}");
+                } else {
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                }
+                cg.ind--;
+                cg.L("}");
+            }
+            cg.PopSc();
+            cg.L("if (", take, ") goto ", end_lbl, ";");
+            cg.ind--;
+            cg.L("}");
+        }
+        cg.L(end_lbl, ":;");
+        cg.termjump = false;
+        return;
+    }
+
+    if (!enumtype) {   // Integer match.
         auto x = cg.GenPure(scrutinee);
         // Compare at the scrutinee's type (unsigned scrutinees compare
         // unsigned; pattern constants carry that type's value bits).
         auto sct = cg.CT(scrutinee->exprtype);
         auto k = [&](int64_t v) { return cat("(", sct, ")", cg.IntStr(v)); };
         auto xs = cat("(", sct, ")(", x, ")");
-        auto first = true;
-        for (auto &arm : arms) {
-            if (arm.pat.kind == P_WILDCARD) {
-                cg.L(first ? "{" : "} else {");
-            } else {
-                auto several = arm.ranges.size() > 1;
-                string c;
-                for (auto &r : arm.ranges) {
-                    if (!c.empty()) c += " || ";
-                    if (r.hi == r.lo) Append(c, xs, " == ", k(r.lo));
-                    else Append(c, several ? "(" : "", xs, " >= ", k(r.lo), " && ", xs, " <= ",
-                                k(r.hi), several ? ")" : "");
-                }
-                cg.L(first ? "" : "} else ", "if (", c, ") {");
+        auto range_cond = [&](const MatchArm &arm) {
+            auto several = arm.ranges.size() > 1;
+            string c;
+            for (auto &r : arm.ranges) {
+                if (!c.empty()) c += " || ";
+                if (r.hi == r.lo) Append(c, xs, " == ", k(r.lo));
+                else Append(c, several ? "(" : "", xs, " >= ", k(r.lo), " && ", xs, " <= ",
+                            k(r.hi), several ? ")" : "");
             }
-            first = false;
+            return c;
+        };
+        if (!hasguard) {
+            auto first = true;
+            for (size_t i = 0; i < arms.size(); i++) {
+                auto &arm = arms[i];
+                // CheckMatch proved the arms exhaustive, so the last arm needs no test
+                // (eliminating a redundant branch and -Wmaybe-uninitialized on value matches).
+                if (arm.pat.kind == P_WILDCARD || i + 1 == arms.size()) {
+                    cg.L(first ? "{" : "} else {");
+                } else {
+                    cg.L(first ? "" : "} else ", "if (", range_cond(arm), ") {");
+                }
+                first = false;
+                cg.ind++;
+                cg.PushSc(CodeGen::SC_PLAIN);
+                cg.GenAt(arm.body, d);
+                cg.PopSc();
+                cg.ind--;
+            }
+            cg.L("}");
+            cg.termjump = false;
+            return;
+        }
+        auto end_lbl = cg.Lbl();
+        for (size_t i = 0; i < arms.size(); i++) {
+            auto &arm = arms[i];
+            if (!arm.guard && i + 1 == arms.size()) {
+                cg.L("{");
+                cg.ind++;
+                cg.PushSc(CodeGen::SC_PLAIN);
+                cg.GenAt(arm.body, d);
+                cg.PopSc();
+                cg.ind--;
+                cg.L("}");
+                break;
+            }
+            auto take = cg.T();
+            cg.L("{");
             cg.ind++;
             cg.PushSc(CodeGen::SC_PLAIN);
-            cg.GenAt(arm.body, d);
+            cg.L("uint8_t ", take, " = 0;");
+            if (arm.pat.kind != P_WILDCARD) {
+                cg.L("if (", range_cond(arm), ") {");
+                cg.ind++;
+            }
+            if (arm.guard) {
+                auto gx = cg.GenPure(arm.guard);
+                cg.L("if (", gx, ") {");
+                cg.ind++;
+                cg.L(take, " = 1;");
+                cg.GenAt(arm.body, d);
+                cg.ind--;
+                cg.L("}");
+            } else {
+                cg.L(take, " = 1;");
+                cg.GenAt(arm.body, d);
+            }
+            if (arm.pat.kind != P_WILDCARD) {
+                cg.ind--;
+                cg.L("}");
+            }
             cg.PopSc();
+            cg.L("if (", take, ") goto ", end_lbl, ";");
             cg.ind--;
+            cg.L("}");
         }
-        cg.L("}");
+        cg.L(end_lbl, ":;");
         cg.termjump = false;
         return;
     }
@@ -639,65 +875,122 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
         if (!cg.IsCName(sv)) sv = cg.Snapshot(scrutinee->exprtype, sv);
         tag = cat(sv, ".tag");
     }
-    cg.L("switch (", tag, ") {");
-    auto haswild = false;
-    for (auto &arm : arms) {
-        if (arm.pat.kind == P_WILDCARD) {
-            haswild = true;
-            cg.L("default: {");
+    auto bind_enum = [&](MatchArm &arm) {
+        if (!arm.binder) return;
+        auto variant = arm.variants[0];     // A binder's arm matches one variant.
+        auto vi = ei->en->VariantIndex(variant);
+        auto vt = cg.VariantType(enumtype, vi);
+        auto bn = cg.LocalName(arm.binder);
+        string payload = varmode
+            ? cat("(", p, " + ", ts, ")")
+            : (isref ? cat("((uint8_t *)&((", cg.CT(enumtype), " *)", p, ")->u.v_",
+                           cg.Sanitize(variant->name), ")")
+                     : "");
+        if (arm.pat.byref) {
+            // Variable-mode payloads only (§8.1).
+            if (cg.IsBytesT(vt)) cg.L("uint8_t *", bn, " = ", payload, ";");
+            else cg.L(cg.CT(vt), " *", bn, " = (", cg.CT(vt), " *)(", payload, ");");
+        } else if (cg.IsBytesT(vt)) {
+            // By-value copy of a variable payload onto its own stack.
+            auto stk = cg.AllocStk(true);
+            cg.L("uint8_t *", bn, " = ", cg.Top(stk), ";");
+            cg.SaveBase(true, stk, bn);
+            cg.vstk[arm.binder] = stk;
+            auto sz = cg.T();
+            cg.L("int64_t ", sz, " = ", cg.SizeX(vt, payload), ";");
+            cg.L("GS_MEMCPY(", cg.Top(stk), ", ", payload, ", (size_t)", sz, ");");
+            cg.Bump(stk, sz);
+        } else if (cg.VariantEmpty(ei, vi)) {
+            cg.FixedLocal(vt, bn, "{0}");
+        } else if (!payload.empty()) {
+            cg.FixedLocal(vt, bn, cat("*(", cg.CT(vt), " *)(", payload, ")"), true);
         } else {
-            string cases;
-            for (auto v : arm.variants)
-                Append(cases, "case ", cg.TagConst(ei, ei->en->VariantIndex(v)), ": ");
-            cg.L(cases, "{");
+            cg.FixedLocal(vt, bn, cat(sv, ".u.v_", cg.Sanitize(variant->name)), true);
         }
+        cg.vnames[arm.binder] = bn;
+    };
+    if (!hasguard) {
+        cg.L("switch (", tag, ") {");
+        auto haswild = false;
+        for (auto &arm : arms) {
+            if (arm.pat.kind == P_WILDCARD) {
+                haswild = true;
+                cg.L("default: {");
+            } else {
+                string cases;
+                for (auto v : arm.variants)
+                    Append(cases, "case ", cg.TagConst(ei, ei->en->VariantIndex(v)), ": ");
+                cg.L(cases, "{");
+            }
+            cg.ind++;
+            cg.PushSc(CodeGen::SC_PLAIN);
+            bind_enum(arm);
+            cg.GenAt(arm.body, d);
+            cg.PopSc();
+            cg.ind--;
+            cg.L("} break;");
+        }
+        if (!haswild)
+            cg.L("default: GS_UNREACHABLE(", cg.LocArgs(line), ");");
+        cg.L("}");
+        cg.termjump = false;
+        return;
+    }
+    auto end_lbl = cg.Lbl();
+    for (size_t i = 0; i < arms.size(); i++) {
+        auto &arm = arms[i];
+        if (!arm.guard && i + 1 == arms.size()) {
+            cg.L("{");
+            cg.ind++;
+            cg.PushSc(CodeGen::SC_PLAIN);
+            bind_enum(arm);
+            cg.GenAt(arm.body, d);
+            cg.PopSc();
+            cg.ind--;
+            cg.L("}");
+            break;
+        }
+        auto take = cg.T();
+        cg.L("{");
         cg.ind++;
         cg.PushSc(CodeGen::SC_PLAIN);
-        if (arm.binder) {
-            auto variant = arm.variants[0];     // A binder's arm matches one variant.
-            auto vi = ei->en->VariantIndex(variant);
-            auto vt = cg.VariantType(enumtype, vi);
-            auto bn = cg.LocalName(arm.binder);
-            string payload = varmode
-                ? cat("(", p, " + ", ts, ")")
-                : (isref ? cat("((uint8_t *)&((", cg.CT(enumtype), " *)", p, ")->u.v_",
-                               cg.Sanitize(variant->name), ")")
-                         : "");
-            if (arm.pat.byref) {
-                // Variable-mode payloads only (§8.1).
-                if (cg.IsBytesT(vt)) cg.L("uint8_t *", bn, " = ", payload, ";");
-                else cg.L(cg.CT(vt), " *", bn, " = (", cg.CT(vt), " *)(", payload, ");");
-            } else if (cg.IsBytesT(vt)) {
-                // By-value copy of a variable payload onto its own stack.
-                auto stk = cg.AllocStk(true);
-                cg.L("uint8_t *", bn, " = ", cg.Top(stk), ";");
-                cg.SaveBase(true, stk, bn);
-                cg.vstk[arm.binder] = stk;
-                auto sz = cg.T();
-                cg.L("int64_t ", sz, " = ", cg.SizeX(vt, payload), ";");
-                cg.L("GS_MEMCPY(", cg.Top(stk), ", ", payload, ", (size_t)", sz, ");");
-                cg.Bump(stk, sz);
-            } else if (EmptyLayout(variant->fields)) {
-                cg.FixedLocal(vt, bn, "{0}");
-            } else if (!payload.empty()) {
-                cg.FixedLocal(vt, bn, cat("*(", cg.CT(vt), " *)(", payload, ")"), true);
-            } else {
-                cg.FixedLocal(vt, bn, cat(sv, ".u.v_", cg.Sanitize(variant->name)), true);
+        cg.L("uint8_t ", take, " = 0;");
+        if (arm.pat.kind != P_WILDCARD) {
+            string c;
+            for (auto v : arm.variants) {
+                if (!c.empty()) c += " || ";
+                Append(c, tag, " == ", cg.TagConst(ei, ei->en->VariantIndex(v)));
             }
-            cg.vnames[arm.binder] = bn;
+            cg.L("if (", c, ") {");
+            cg.ind++;
         }
-        cg.GenAt(arm.body, d);
+        bind_enum(arm);
+        if (arm.guard) {
+            auto gx = cg.GenPure(arm.guard);
+            cg.L("if (", gx, ") {");
+            cg.ind++;
+            cg.L(take, " = 1;");
+            cg.GenAt(arm.body, d);
+            cg.ind--;
+            cg.L("}");
+        } else {
+            cg.L(take, " = 1;");
+            cg.GenAt(arm.body, d);
+        }
+        if (arm.pat.kind != P_WILDCARD) {
+            cg.ind--;
+            cg.L("}");
+        }
         cg.PopSc();
+        cg.L("if (", take, ") goto ", end_lbl, ";");
         cg.ind--;
-        cg.L("} break;");
+        cg.L("}");
     }
-    if (!haswild)
-        cg.L("default: GS_UNREACHABLE(", cg.LocArgs(line), ");");
-    cg.L("}");
+    cg.L(end_lbl, ":;");
     cg.termjump = false;
 }
 
-inline void EarlyBlock::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void EarlyBlock::CgAny(CodeGen &cg, const Dst &d) {
     cg.PushSc(CodeGen::SC_BLOCK);
     auto si = (int)cg.cscopes.size() - 1;
     cg.cscopes[si].brklbl = cg.Lbl();
@@ -714,12 +1007,12 @@ inline void EarlyBlock::CgAny(CodeGen &cg, const Dst &d) {
     cg.termjump = false;
 }
 
-inline void LoopExpr::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void LoopExpr::CgAny(CodeGen &cg, const Dst &d) {
     CodeGen::ViewScope vs(cg, hoistrefs, hoistfields);
     cg.GenLoopBody({}, body, d);
 }
 
-inline void InlineBlock::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void InlineBlock::CgAny(CodeGen &cg, const Dst &d) {
     // The body delivers the callee's own result type; one the call site
     // adapted to an ADT converts on the way out.
     if (auto from = cg.AdtFrom(this)) {
@@ -794,7 +1087,7 @@ inline void InlineBlock::CgAny(CodeGen &cg, const Dst &d) {
     EmitBody(cg, d);
 }
 
-inline void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
     auto named = cg.OpenIbNrvo(this, d);
     auto fixednamed = named ? nullptr : cg.OpenIbFixed(this, d);
     // The named result's elements sit at d from its declaration on.
@@ -834,15 +1127,16 @@ inline void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
 // Whether a call of user code never resumes its caller (FnRecord::mayreturn):
 // its callee, or every case of a dispatch, aborts, loops forever or returns
 // from a function around the caller.
-inline bool CodeGen::NeverReturns(Call *c) {
+GOOSE_IMPL bool CodeGen::NeverReturns(Call *c) {
     if (c->builtin >= 0 || c->fvbody) return false;
     auto never = [](const FnSpec *s) { return s && !s->record.mayreturn; };
     if (!c->dispatch.empty()) return all_of(c->dispatch.begin(), c->dispatch.end(), never);
     return never(c->spec);
 }
 
-inline void Call::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void Call::CgAny(CodeGen &cg, const Dst &d) {
     if (lowered) return cg.GenAny(lowered, d);
+    if (builtin == B_TUPLE_CTOR) return cg.GenAny(defaultinit, d);
     // A call that does not return fits any destination, whatever result type
     // it declares (§7.3): its value never exists, so nothing is stored.
     if (d.k != DK_DISCARD && cg.NeverReturns(this)) {
@@ -883,15 +1177,18 @@ inline void Call::CgAny(CodeGen &cg, const Dst &d) {
     }
 }
 
-inline void IntLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void FltLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void BoolLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void StrLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void NullLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void Ident::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void ArrayLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void StructLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void Unary::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void IntLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void FltLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void BoolLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void StrLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void NullLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void Ident::CgAny(CodeGen &cg, const Dst &d) {
+    if (constresolved) { constresolved->CgAny(cg, d); return; }
+    cg.LeafAny(this, d);
+}
+GOOSE_IMPL void ArrayLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void StructLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void Unary::CgAny(CodeGen &cg, const Dst &d) {
     // An elementwise negation writes its members straight into a plain
     // destination, as Binary's does below.
     if (d.k == DK_LVALUE && op == T_MINUS && exprtype &&
@@ -901,7 +1198,7 @@ inline void Unary::CgAny(CodeGen &cg, const Dst &d) {
     }
     cg.LeafAny(this, d);
 }
-inline void Binary::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void Binary::CgAny(CodeGen &cg, const Dst &d) {
     // An elementwise result (struct/fixed-array typed, §6.1) writes its
     // members straight into a plain destination — including one that aliases
     // an operand (see GenElemwiseInto).
@@ -916,9 +1213,9 @@ inline void Binary::CgAny(CodeGen &cg, const Dst &d) {
     }
     cg.LeafAny(this, d);
 }
-inline void Dot::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void Index::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void SliceExpr::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void Dot::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void Index::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void SliceExpr::CgAny(CodeGen &cg, const Dst &d) {
     // A slice stored in a variable of its own type is built in the variable.
     if (d.k == DK_LVALUE && !d.pool && d.t && d.t->kind == TY_SLICE &&
         exprtype->kind == TY_SLICE) {
@@ -930,33 +1227,52 @@ inline void SliceExpr::CgAny(CodeGen &cg, const Dst &d) {
     }
     cg.LeafAny(this, d);
 }
-inline void AsCast::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
-inline void RangeExpr::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void AsCast::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
+GOOSE_IMPL void RangeExpr::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d); }
 
 // Statement nodes reached with a discard destination just emit themselves.
-inline void While::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void ForLoop::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Return::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Break::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Continue::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Defer::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Yield::CgAny(CodeGen &cg, const Dst &d) {
+GOOSE_IMPL void While::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void ForLoop::CgAny(CodeGen &cg, const Dst &d) {
+    if (reduce == RED_NONE) { cg.GenStmt2(this); return; }
+    auto acc = cg.T();
+    auto ct = cg.CT(exprtype);
+    cg.L(ct, " ", acc, " = ", cg.ReduceIdentity(reduce, exprtype), ";");
+    cg.nextredacc = acc;
+    cg.nextredop = reduce;
+    cg.nextredtype = exprtype;
+    cg.GenStmt2(this);
+    if (d.k == DK_LVALUE) {
+        auto dct = d.t ? cg.CT(d.t) : ct;
+        cg.L(d.s, " = (", dct, ")", acc, ";");
+    } else if (d.k == DK_STACK) {
+        auto dt = d.t ? d.t : exprtype;
+        auto dct = cg.CT(dt);
+        auto p = cg.T();
+        cg.L("uint8_t *", p, " = gs_stk_alloc(&", d.s, ", sizeof(", dct, "));");
+        cg.L("{ ", dct, " _rv = (", dct, ")", acc, "; memcpy(", p, ", &_rv, sizeof(", dct, ")); }");
+    }
+}
+GOOSE_IMPL void Return::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Break::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Continue::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Defer::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Yield::CgAny(CodeGen &cg, const Dst &d) {
     if (cg.IsVoidT(exprtype) || d.k == DK_DISCARD) cg.GenYield(this);
     else cg.LeafAny(this, d);
 }
-inline void FunVal::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: FunVal emitted"); }
-inline void SelfRef::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: self emitted"); }
-inline void VarDecl::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void Assign::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void IncDec::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void FnDecl::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
-inline void StructDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
-inline void EnumDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
-inline void AliasDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
+GOOSE_IMPL void FunVal::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: FunVal emitted"); }
+GOOSE_IMPL void SelfRef::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: self emitted"); }
+GOOSE_IMPL void VarDecl::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void Assign::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void IncDec::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void FnDecl::CgAny(CodeGen &cg, const Dst &) { cg.GenStmt2(this); }
+GOOSE_IMPL void StructDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
+GOOSE_IMPL void EnumDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
+GOOSE_IMPL void AliasDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: decl emitted"); }
 
 // ---- CgStmt ---------------------------------------------------------------
 
-inline void VarDecl::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void VarDecl::CgStmt(CodeGen &cg) {
     // Multi-name binding from one call: wire the call's channels straight
     // into the locals.
     if (names.size() > 1 && inits.size() == 1) {
@@ -980,12 +1296,20 @@ inline void VarDecl::CgStmt(CodeGen &cg) {
         cg.BindLocal(defs[i], i < inits.size() ? inits[i] : nullptr, !inline_arg);
 }
 
-inline void Assign::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
     // A plain store of a value that runs nothing (QuietValue) uses its
     // destination as soon as it is resolved.
     auto quiet = op == T_ASSIGN && !pointee && cg.QuietValue(rhs) && !cg.HasStmts(lval);
     auto lv = quiet || !cg.StableDest(lval) ? cg.GenLocNow(lval) : cg.GenLoc(lval);
     if (pointee) cg.DerefLoc(lv);
+    // A whole row of an soa array is stored to each of its columns.
+    if (!lv.colbase.empty()) {
+        if (op != T_ASSIGN) cg.Fail(line, "internal: compound assignment to a row of an soa array");
+        auto t = cg.T();
+        cg.FixedLocal(lv.t, t, cg.GenXD(rhs, lv.t));
+        cg.ColScatter(lv.t, lv.colbase, lv.colix, t);
+        return;
+    }
     // Resolve the destination before the RHS can rebind a reference or
     // change an index used by its C lvalue expression. A resizable one is
     // also its count and its stack, which a reference that can be rebound
@@ -1035,7 +1359,7 @@ inline void Assign::CgStmt(CodeGen &cg) {
         // widening. A `/=` or `%=` divides by the magic number of a divisor a
         // loop fixed, as `/` and `%` do.
         auto r = cg.GenX(rhs);
-        auto x = [&] { return cg.ArithX(op, lv.t, old, r, line, false, old, cat("(", r, ")")); };
+        auto x = [&] { return cg.ArithX(op, lv.t, old, r, line, false, old, cat("(", r, ")"), nochk); };
         CodeGen::Division dv;
         cg.L(lv.s, " = ", CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, old, x, line) : x(),
              ";");
@@ -1081,7 +1405,7 @@ inline void Assign::CgStmt(CodeGen &cg) {
         auto src = cg.GenPtr(rhs, &srcstk);
         auto nn = cg.T();
         cg.L("int64_t ", nn, " = (int64_t)*(gs_u32 *)(", src, " + 4);");
-        cg.L("if (", nn, " > ", cg.LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
+        cg.L("if (GS_UNLIKELY(", nn, " > ", cg.LimitedCap(lv), ")) gs_abort(GS_E_CAPACITY, ",
              cg.LocArgs(line), ");");
         cg.L("*(gs_u32 *)((", lv.s, ") + 4) = (uint32_t)", nn, ";");
         cg.L("GS_MEMCPY((", lv.s, ") + 8, ", src, " + 8, (size_t)(", nn, " * ",
@@ -1101,15 +1425,15 @@ inline void Assign::CgStmt(CodeGen &cg) {
     cg.GenAny(rhs, Dst { DK_LVALUE, lv.s, lv.t });
 }
 
-inline void IncDec::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void IncDec::CgStmt(CodeGen &cg) {
     auto lv = cg.GenLoc(lval);
     if (lv.t->kind == TY_REF) cg.DerefLoc(lv);
     assert(lv.val);
-    cg.L(lv.s, " = ", cg.ArithX(op == T_INC ? T_PLUS : T_MINUS, lv.t, lv.s, "1", line), ";");
+    cg.L(lv.s, " = ", cg.ArithX(op == T_INC ? T_PLUS : T_MINUS, lv.t, lv.s, "1", line, false, "", "", nochk), ";");
 }
 
-inline void FnDecl::CgStmt(CodeGen &) {}   // Nested declarations are separate specs.
-inline void While::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void FnDecl::CgStmt(CodeGen &) {}   // Nested declarations are separate specs.
+GOOSE_IMPL void While::CgStmt(CodeGen &cg) {
     Dst d;
     CodeGen::ViewScope vs(cg, hoistrefs, hoistfields);
     if (countdown) {
@@ -1138,9 +1462,9 @@ inline void While::CgStmt(CodeGen &cg) {
     }, body, d, "", cond);
 }
 
-inline void ForLoop::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
     if (suspends) return cg.GenCoroFor(this);
-    if (cg.BulkDefaultLoop(this)) return;
+    if (reduce == RED_NONE && cg.BulkDefaultLoop(this)) return;
     auto d = Dst {};
     CodeGen::ViewScope vs(cg, hoistrefs, hoistfields);
     auto iv = cg.LocalName(vdef);
@@ -1186,7 +1510,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
             }
         };
         auto step = cat(ctr, "++", gi.empty() ? "" : cat(", ", gi, "++"));
-        if (auto k = cg.BlockSize(this)) {
+        if (reduce == RED_NONE) if (auto k = cg.BlockSize(this)) {
             auto lit = r ? Is<IntLit>(r->lo) : nullptr;
             auto fromzero = !r || (lit && !lit->uns && lit->val == 0);
             auto hilit = Is<IntLit>(r ? r->hi : iter);
@@ -1196,6 +1520,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
                           cat(ctr, " < ", hiv), !whole);
             return;
         }
+        if (simd || cg.IterationsIndependent(this)) cg.loophint = "GS_IVDEP";
         cg.GenLoopBody(bind, body, d,
             cat("for (", ict, " ", ctr, " = ", lov, "; ", ctr, " < ", hiv, "; ", step, ") {"),
             nullptr, 0, { vdef, idxdef });
@@ -1274,6 +1599,20 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
         cg.L("if (", gi, " >= (", v.len, ")) goto ", cg.cscopes[si].brklbl, ";");
         cg.cscopes[si].usedbrk = true;
     };
+    if (IsColsArr(lv.t)) {
+        // The rows of an soa array, each gathered from its columns where the
+        // body binds it by value; the columns stay where they are.
+        auto cb = cg.T();
+        cg.L("uint8_t *", cb, " = (uint8_t *)(", v.elems, ");");
+        auto rowv = iv;
+        cg.GenLoopBody([&]() {
+            bindix();
+            cg.FixedLocal(et, rowv, cg.ColGather(v.elem, cb, gi), true);
+            cg.vnames[vdef] = rowv;
+        }, body, d, cat("for (int64_t ", gi, " = 0; ", gi, " < (", v.len, "); ", gi, "++) {"), nullptr, 0,
+           { vdef, idxdef });
+        return;
+    }
     if (!cg.IsFix(v.elem)) {
         // Sequential walk, &-binding only; the cursor advances in the
         // increment clause so `continue` behaves.
@@ -1400,6 +1739,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
         cg.L("}");
         return;
     }
+    if (!exitlen && (simd || cg.IterationsIndependent(this))) cg.loophint = "GS_IVDEP";
     cg.GenLoopBody([&]() {
         testlen();
         bind();
@@ -1407,7 +1747,7 @@ inline void ForLoop::CgStmt(CodeGen &cg) {
        nullptr, 0, { vdef, idxdef });
 }
 
-inline void Return::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void Return::CgStmt(CodeGen &cg) {
     if (finishes) return cg.GenCoroFinish(this);
     // Exiting an inlined body?
     for (auto i = (int)cg.cscopes.size() - 1; i >= 0; i--) {
@@ -1430,10 +1770,10 @@ inline void Return::CgStmt(CodeGen &cg) {
     cg.GenFromReturn(this);
 }
 
-inline void Break::CgStmt(CodeGen &cg) { cg.GenBreakPath(val); }
-inline void Defer::CgStmt(CodeGen &cg) { cg.RegisterDefer(this); }
-inline void Yield::CgStmt(CodeGen &cg) { cg.GenYield(this); }
-inline void Continue::CgStmt(CodeGen &cg) {
+GOOSE_IMPL void Break::CgStmt(CodeGen &cg) { cg.GenBreakPath(val); }
+GOOSE_IMPL void Defer::CgStmt(CodeGen &cg) { cg.RegisterDefer(this); }
+GOOSE_IMPL void Yield::CgStmt(CodeGen &cg) { cg.GenYield(this); }
+GOOSE_IMPL void Continue::CgStmt(CodeGen &cg) {
     auto si = -1;
     for (auto i = (int)cg.cscopes.size() - 1; i >= 0; i--) {
         if (cg.cscopes[i].kind == CodeGen::SC_LOOP) { si = i; break; }
@@ -1449,32 +1789,35 @@ inline void Continue::CgStmt(CodeGen &cg) {
 }
 
 // Everything else in statement position evaluates for effect.
-inline void IntLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void FltLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void BoolLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void StrLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void NullLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Ident::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void ArrayLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void StructLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Unary::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Binary::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Dot::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Index::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void SliceExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void AsCast::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void RangeExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Call::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void Block::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void IfExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void MatchExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void EarlyBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void LoopExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void InlineBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-inline void FunVal::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: FunVal statement"); }
-inline void SelfRef::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: self statement"); }
-inline void StructDecl::CgStmt(CodeGen &) {}
-inline void EnumDecl::CgStmt(CodeGen &) {}
-inline void AliasDecl::CgStmt(CodeGen &) {}
+GOOSE_IMPL void IntLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void FltLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void BoolLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void StrLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void NullLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Ident::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void ArrayLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void StructLit::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Unary::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Binary::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Dot::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Index::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void SliceExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void AsCast::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void RangeExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Call::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void Block::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void IfExpr::CgStmt(CodeGen &cg) { if (lowered) lowered->CgStmt(cg); else cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void TryExpr::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
+GOOSE_IMPL void StructUpdate::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
+GOOSE_IMPL void IsExpr::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
+GOOSE_IMPL void MatchExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void EarlyBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void LoopExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void InlineBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void FunVal::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: FunVal statement"); }
+GOOSE_IMPL void SelfRef::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: self statement"); }
+GOOSE_IMPL void StructDecl::CgStmt(CodeGen &) {}
+GOOSE_IMPL void EnumDecl::CgStmt(CodeGen &) {}
+GOOSE_IMPL void AliasDecl::CgStmt(CodeGen &) {}
 
 }  // namespace goose

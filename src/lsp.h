@@ -298,7 +298,7 @@ struct Server {
 };
 
 // `goose lsp [--stdlib dir]`, or `goose lsp --probe`.
-inline int RunLsp(const string &exe, const vector<string> &args) {
+GOOSE_IMPL int RunLsp(const string &exe, const vector<string> &args) {
     string stdlib;
     for (size_t i = 0; i < args.size(); i++) {
         if (args[i] == "--probe") {

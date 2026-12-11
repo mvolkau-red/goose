@@ -320,7 +320,7 @@ inline set<string> NamesLike(const Located &loc, const UnknownName &u, size_t of
                     for (auto &v : en->variants) add(v.name);
             break;
         case UnknownName::TYPE:
-            for (auto st : ast.structs) if (!st->unknown) add(st->qname);
+            for (auto st : ast.structs) if (!st->unknown && !st->isanon) add(st->qname);
             for (auto en : ast.enums) add(en->qname);
             for (auto al : ast.aliases) add(al->qname);
             for (auto p : { "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool" }) add(p);
@@ -339,7 +339,7 @@ inline set<string> NamesLike(const Located &loc, const UnknownName &u, size_t of
         case UnknownName::MEMBER:
             // Any function (a call through UFCS) or builtin, member or not.
             for (auto sf : ast.functions) add(sf->qname);
-            for (auto &b : builtindefs) add(b.name);
+            for (auto &b : builtindefs) if (!(b.flags & BF_INTERNAL)) add(b.name);
             break;
         default: {
             // A value or a function: the names in scope where it is, as

@@ -9,34 +9,12 @@
 
 namespace goose {
 
-struct ExpansionArg {
-    int binding = 0;
-    Node *value = nullptr;
-    TypeExpr *type = nullptr;
-    TypeExpr *owner = nullptr;
-    string_view field;
-    // A variants<E> binding: the variant's name, which a match pattern takes
-    // (the type is its variant type; the value, a payload-less one's).
-    string_view variant;
-};
-
-struct ExpansionClone {
-    static constexpr size_t MAXNODES = 100000;
-    vector<ExpansionArg> args;
-    map<SFunction *, SFunction *> functions;
-    string_view trace;
-    size_t *size = nullptr;
-    function<void(Line, const string &)> error;
-    const ExpansionArg *Find(int id) const {
-        for (auto &a : args) if (a.binding == id) return &a;
-        return nullptr;
-    }
-};
+// ExpansionArg and ExpansionClone are defined in ast_ops.h.
 
 // The annotation fields typecheck fills are freshly defaulted by the leaf
 // constructors below, so cloning an already-checked tree yields a clean one.
 
-inline Node *Node::Clone(Ast &ast) const {
+GOOSE_IMPL Node *Node::Clone(Ast &ast) const {
     auto ctx = ast.expansionclone;
     if (ctx) {
         if (++*ctx->size > ExpansionClone::MAXNODES)
@@ -93,32 +71,33 @@ template<typename T> T *CloneOrNull(Ast &ast, T *n) {
     return n ? (T *)n->Clone(ast) : nullptr;
 }
 
-inline void CloneNodes(Ast &ast, const vector<Node *> &src, vector<Node *> &dst) {
+GOOSE_IMPL void CloneNodes(Ast &ast, const vector<Node *> &src, vector<Node *> &dst) {
     dst.reserve(src.size());
     for (auto n : src) dst.push_back(n->Clone(ast));
 }
 
-inline Node *IntLit::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *IntLit::Clone1(Ast &ast) const {
     auto n = ast.New<IntLit>(line, val, text, uns);
     n->fixedtype = fixedtype;
     return n;
 }
-inline Node *FltLit::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *FltLit::Clone1(Ast &ast) const {
     auto n = ast.New<FltLit>(line, val, text);
     n->fixedtype = fixedtype;
     return n;
 }
-inline Node *BoolLit::Clone1(Ast &ast) const { return ast.New<BoolLit>(line, val); }
-inline Node *NullLit::Clone1(Ast &ast) const { return ast.New<NullLit>(line); }
-inline Node *SelfRef::Clone1(Ast &ast) const { return ast.New<SelfRef>(line); }
-inline Node *StrLit::Clone1(Ast &ast) const { return ast.New<StrLit>(line, val, multiline); }
-inline Node *Ident::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *BoolLit::Clone1(Ast &ast) const { return ast.New<BoolLit>(line, val); }
+GOOSE_IMPL Node *NullLit::Clone1(Ast &ast) const { return ast.New<NullLit>(line); }
+GOOSE_IMPL Node *SelfRef::Clone1(Ast &ast) const { return ast.New<SelfRef>(line); }
+GOOSE_IMPL Node *StrLit::Clone1(Ast &ast) const { return ast.New<StrLit>(line, val, multiline); }
+GOOSE_IMPL Node *Ident::Clone1(Ast &ast) const {
     auto n = ast.New<Ident>(line, name, ns);
     n->expansionerror = expansionerror;
+    n->barevariant = barevariant;
     return n;
 }
 
-inline Node *ArrayLit::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *ArrayLit::Clone1(Ast &ast) const {
     auto a = ast.New<ArrayLit>(line);
     CloneNodes(ast, elems, a->elems);
     a->fillval = CloneOrNull(ast, fillval);
@@ -127,8 +106,8 @@ inline Node *ArrayLit::Clone1(Ast &ast) const {
     return a;
 }
 
-inline Node *StructLit::Clone1(Ast &ast) const {
-    auto sl = ast.New<StructLit>(line, ast.CloneExpansionType(type));
+GOOSE_IMPL Node *StructLit::Clone1(Ast &ast) const {
+    auto sl = ast.New<StructLit>(line, type ? ast.CloneExpansionType(type) : nullptr);
     sl->defaultall = defaultall;
     sl->implicit = implicit;
     sl->sourcefieldindices = sourcefieldindices;
@@ -137,15 +116,38 @@ inline Node *StructLit::Clone1(Ast &ast) const {
     return sl;
 }
 
-inline Node *Unary::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *StructUpdate::Clone1(Ast &ast) const {
+    auto su = ast.New<StructUpdate>(line, type ? ast.CloneExpansionType(type) : nullptr, base->Clone(ast));
+    su->ns = ns;
+    su->inits.reserve(inits.size());
+    for (auto &fi : inits) su->inits.push_back(ast.CloneFieldInit(fi));
+    return su;
+}
+
+GOOSE_IMPL Node *IsExpr::Clone1(Ast &ast) const {
+    Pattern cp;
+    cp.kind = pat.kind;
+    cp.binder = pat.binder;
+    cp.byref = pat.byref;
+    for (auto &it : pat.items) {
+        PatItem pi;
+        pi.lo = CloneOrNull(ast, it.lo);
+        pi.hi = CloneOrNull(ast, it.hi);
+        pi.inclusive = it.inclusive;
+        cp.items.push_back(pi);
+    }
+    return ast.New<IsExpr>(line, expr->Clone(ast), std::move(cp), ns);
+}
+
+GOOSE_IMPL Node *Unary::Clone1(Ast &ast) const {
     return ast.New<Unary>(line, op, child->Clone(ast));
 }
 
-inline Node *Binary::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Binary::Clone1(Ast &ast) const {
     return ast.New<Binary>(line, op, left->Clone(ast), right->Clone(ast));
 }
 
-inline Node *Dot::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Dot::Clone1(Ast &ast) const {
     auto d = ast.New<Dot>(line, obj->Clone(ast), name, ns);
     if (enumtype) d->enumtype = ast.CloneExpansionType(enumtype);
     d->accessorowner = accessorowner;
@@ -153,7 +155,7 @@ inline Node *Dot::Clone1(Ast &ast) const {
     return d;
 }
 
-inline Node *Call::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Call::Clone1(Ast &ast) const {
     auto c = ast.New<Call>(line, callee->Clone(ast));
     for (auto t : tyargs) c->tyargs.push_back(ast.CloneExpansionType(t));
     c->implicit = implicit;
@@ -163,11 +165,11 @@ inline Node *Call::Clone1(Ast &ast) const {
     return c;
 }
 
-inline Node *Index::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Index::Clone1(Ast &ast) const {
     return ast.New<Index>(line, obj->Clone(ast), idx->Clone(ast));
 }
 
-inline Node *SliceExpr::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *SliceExpr::Clone1(Ast &ast) const {
     auto sl = ast.New<SliceExpr>(line, obj->Clone(ast));
     sl->lo = CloneOrNull(ast, lo);
     sl->hi = CloneOrNull(ast, hi);
@@ -177,17 +179,17 @@ inline Node *SliceExpr::Clone1(Ast &ast) const {
     return sl;
 }
 
-inline Node *AsCast::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *AsCast::Clone1(Ast &ast) const {
     auto c = ast.New<AsCast>(line, child->Clone(ast), ast.CloneExpansionType(type), unchecked);
     c->implicit = implicit;
     return c;
 }
 
-inline Node *RangeExpr::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *RangeExpr::Clone1(Ast &ast) const {
     return ast.New<RangeExpr>(line, lo->Clone(ast), hi->Clone(ast));
 }
 
-inline Node *Block::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Block::Clone1(Ast &ast) const {
     auto b = ast.New<Block>(line);
     b->expansionboundary = expansionboundary;
     b->brokenat = brokenat;
@@ -196,14 +198,22 @@ inline Node *Block::Clone1(Ast &ast) const {
     return b;
 }
 
-inline Node *IfExpr::Clone1(Ast &ast) const {
-    return ast.New<IfExpr>(line, cond->Clone(ast), (Block *)thenb->Clone(ast),
-                           CloneOrNull(ast, elseb));
+GOOSE_IMPL Node *IfExpr::Clone1(Ast &ast) const {
+    auto c = ast.New<IfExpr>(line, cond->Clone(ast), (Block *)thenb->Clone(ast),
+                             CloneOrNull(ast, elseb));
+    c->contract = contract;
+    return c;
+}
+
+GOOSE_IMPL Node *TryExpr::Clone1(Ast &ast) const {
+    auto c = ast.New<TryExpr>(line, expr->Clone(ast), CloneOrNull(ast, dflt), kind);
+    c->ns = ns;
+    return c;
 }
 
 // An arm as written: a variants<E> binding in its pattern becomes the
 // variant's name, which the match resolves as any other (§8.1).
-inline MatchArm CloneArm(Ast &ast, const MatchArm &arm) {
+GOOSE_IMPL MatchArm CloneArm(Ast &ast, const MatchArm &arm) {
     MatchArm a;
     a.pat = arm.pat;
     a.generated = arm.generated;
@@ -223,11 +233,12 @@ inline MatchArm CloneArm(Ast &ast, const MatchArm &arm) {
         }
         pi.hi = CloneOrNull(ast, pi.hi);
     }
+    a.guard = CloneOrNull(ast, arm.guard);
     a.body = CloneOrNull(ast, arm.body);
     return a;
 }
 
-inline Node *MatchExpr::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *MatchExpr::Clone1(Ast &ast) const {
     auto m = ast.New<MatchExpr>(line, scrutinee->Clone(ast));
     m->arms.reserve(arms.size());
     for (auto &arm : arms) {
@@ -237,27 +248,29 @@ inline Node *MatchExpr::Clone1(Ast &ast) const {
     return m;
 }
 
-inline Node *EarlyBlock::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *EarlyBlock::Clone1(Ast &ast) const {
     return ast.New<EarlyBlock>(line, (Block *)body->Clone(ast));
 }
 
-inline Node *While::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *While::Clone1(Ast &ast) const {
     return ast.New<While>(line, cond->Clone(ast), (Block *)body->Clone(ast));
 }
 
-inline Node *LoopExpr::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *LoopExpr::Clone1(Ast &ast) const {
     return ast.New<LoopExpr>(line, (Block *)body->Clone(ast));
 }
 
-inline Node *ForLoop::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *ForLoop::Clone1(Ast &ast) const {
     auto f = ast.New<ForLoop>(line, byref, var, idxvar, iter->Clone(ast),
                               (Block *)body->Clone(ast));
     f->vartype = ast.CloneExpansionType(vartype);
     f->idxtype = ast.CloneExpansionType(idxtype);
+    f->simd = simd;
+    f->reduce = reduce;
     return f;
 }
 
-inline Node *Return::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Return::Clone1(Ast &ast) const {
     auto r = ast.New<Return>(line);
     CloneNodes(ast, vals, r->vals);
     r->from = from;
@@ -265,29 +278,29 @@ inline Node *Return::Clone1(Ast &ast) const {
     return r;
 }
 
-inline Node *Break::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Break::Clone1(Ast &ast) const {
     return ast.New<Break>(line, CloneOrNull(ast, val));
 }
 
-inline Node *Continue::Clone1(Ast &ast) const { return ast.New<Continue>(line); }
-inline Node *Yield::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Continue::Clone1(Ast &ast) const { return ast.New<Continue>(line); }
+GOOSE_IMPL Node *Yield::Clone1(Ast &ast) const {
     auto y = ast.New<Yield>(line, CloneOrNull(ast, val));
     y->hasas = hasas;
     y->as = as;
     return y;
 }
-inline Node *Defer::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Defer::Clone1(Ast &ast) const {
     return ast.New<Defer>(line, (Block *)body->Clone(ast));
 }
 
 // InlineBlocks exist only after typecheck; the annotation-stripping Clone has
 // no meaning for them (the optimizer's copier in optimize.h preserves them).
-inline Node *InlineBlock::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *InlineBlock::Clone1(Ast &ast) const {
     assert(false);
     return ast.New<InlineBlock>(line, sf, spec, (Block *)body->Clone(ast));
 }
 
-inline Node *FunVal::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *FunVal::Clone1(Ast &ast) const {
     auto fv = ast.New<FunVal>(line, (Block *)body->Clone(ast));
     fv->params = params;
     for (auto &p : fv->params) p.type = ast.CloneExpansionType(p.type);
@@ -295,7 +308,7 @@ inline Node *FunVal::Clone1(Ast &ast) const {
     return fv;
 }
 
-inline Node *VarDecl::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *VarDecl::Clone1(Ast &ast) const {
     auto vd = ast.New<VarDecl>(line, isvar);
     vd->isconst = isconst;
     vd->reusable = reusable;
@@ -308,17 +321,17 @@ inline Node *VarDecl::Clone1(Ast &ast) const {
     return vd;
 }
 
-inline Node *Assign::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *Assign::Clone1(Ast &ast) const {
     return ast.New<Assign>(line, op, lval->Clone(ast), rhs->Clone(ast));
 }
 
-inline Node *IncDec::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *IncDec::Clone1(Ast &ast) const {
     return ast.New<IncDec>(line, op, lval->Clone(ast));
 }
 
 // Declarations share their symbol; a nested FnDecl's body is cloned lazily
 // per specialization when the function is called, not here.
-inline Node *FnDecl::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *FnDecl::Clone1(Ast &ast) const {
     auto ctx = ast.expansionclone;
     if (!ctx) return ast.New<FnDecl>(line, sf);
     // Each fragment owns the nested declarations it specializes. Their
@@ -339,7 +352,7 @@ inline Node *FnDecl::Clone1(Ast &ast) const {
     return ast.New<FnDecl>(line, copy);
 }
 
-inline Node *ConstFor::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *ConstFor::Clone1(Ast &ast) const {
     auto cf = ast.New<ConstFor>(line);
     cf->source = source;
     cf->names = names;
@@ -353,19 +366,30 @@ inline Node *ConstFor::Clone1(Ast &ast) const {
     return cf;
 }
 
-inline Node *ConstQuery::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *ConstQuery::Clone1(Ast &ast) const {
     auto q = ast.New<ConstQuery>(line, query, name);
+    q->arg = arg;
     for (auto t : types) q->types.push_back(ast.CloneExpansionType(t));
     q->owner = owner;
     q->field = field;
+    q->resolved = CloneOrNull(ast, resolved);
     return q;
 }
 
-inline Node *ConstAssert::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *StrInterp::Clone1(Ast &ast) const {
+    vector<Node *> ch;
+    ch.reserve(holes.size());
+    for (auto h : holes) ch.push_back(h->Clone(ast));
+    auto si = ast.New<StrInterp>(line, segs, std::move(ch), ns);
+    si->lowered = CloneOrNull(ast, lowered);
+    return si;
+}
+
+GOOSE_IMPL Node *ConstAssert::Clone1(Ast &ast) const {
     return ast.New<ConstAssert>(line, cond->Clone(ast), (StrLit *)msg->Clone(ast));
 }
 
-inline Node *ConstIf::Clone1(Ast &ast) const {
+GOOSE_IMPL Node *ConstIf::Clone1(Ast &ast) const {
     auto ci = ast.New<ConstIf>(line);
     ci->armfragments = armfragments;
     for (auto &br : branches) {
@@ -379,7 +403,7 @@ inline Node *ConstIf::Clone1(Ast &ast) const {
     return ci;
 }
 
-inline FieldInit Ast::CloneFieldInit(const FieldInit &fi) {
+GOOSE_IMPL FieldInit Ast::CloneFieldInit(const FieldInit &fi) {
     auto out = fi;
     out.val = fi.val->Clone(*this);
     if (expansionclone) if (auto a = expansionclone->Find(fi.expansionbinding)) {
@@ -390,7 +414,7 @@ inline FieldInit Ast::CloneFieldInit(const FieldInit &fi) {
     return out;
 }
 
-inline TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
+GOOSE_IMPL TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
     auto ctx = expansionclone;
     if (!t || !ctx) return t;
     if (t->kind == TY_GENERIC) {
@@ -407,18 +431,19 @@ inline TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
             if (!t->named->args.empty()) return invalid("const for type binding takes no type arguments");
             auto b = a->type;
             auto cq = t->cq || b->cq;
+            auto lq = t->lq || b->lq;
             if (t->named->varmode) {
                 if (b->kind != TY_ENUM) return invalid("variable mode requires an ADT type");
                 if (b->enu->varmode) return invalid("type is already variable-mode");
                 b = EnumOf(b->enu->en, b->enu->args, true, t->line);
             }
             if (cq) b = ConstOf(b);
-            return t->lq ? LinearOf(b) : b;
+            return lq ? LinearOf(b) : b;
         }
     }
     switch (t->kind) {
         case TY_GENERIC: case TY_UNRESOLVED: case TY_STRUCT: case TY_ENUM:
-        case TY_ARRAY: case TY_SLICE: case TY_REF: case TY_VARIANT: case TY_FN:
+        case TY_ARRAY: case TY_SLICE: case TY_REF: case TY_VARIANT: case TY_FN: case TY_CONSTVAL:
             break;
         default: return t;
     }
@@ -456,13 +481,18 @@ inline TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
         case TY_FN:
             n->fn = NewDetail<TypeFn>(); *n->fn = *t->fn;
             args(n->fn->args); args(n->fn->rets); break;
+        case TY_CONSTVAL:
+            n->cval = NewDetail<TypeConstVal>();
+            n->cval->val = CloneOrNull(*this, t->cval ? t->cval->val : nullptr);
+            n->cval->valtype = CloneExpansionType(t->cval ? t->cval->valtype : nullptr);
+            break;
         default: break;
     }
     return n;
 }
-inline Node *StructDecl::Clone1(Ast &ast) const { return ast.New<StructDecl>(line, st); }
-inline Node *EnumDecl::Clone1(Ast &ast) const { return ast.New<EnumDecl>(line, en); }
-inline Node *AliasDecl::Clone1(Ast &ast) const { return ast.New<AliasDecl>(line, al); }
+GOOSE_IMPL Node *StructDecl::Clone1(Ast &ast) const { return ast.New<StructDecl>(line, st); }
+GOOSE_IMPL Node *EnumDecl::Clone1(Ast &ast) const { return ast.New<EnumDecl>(line, en); }
+GOOSE_IMPL Node *AliasDecl::Clone1(Ast &ast) const { return ast.New<AliasDecl>(line, al); }
 
 // ---------------------------------------------------------------------------
 // Children: every direct child once, nulls skipped. A nested FnDecl's body is
@@ -471,29 +501,35 @@ inline Node *AliasDecl::Clone1(Ast &ast) const { return ast.New<AliasDecl>(line,
 
 #define CH(c) if (c) f(c)
 
-inline void ArmChildren(const vector<MatchArm> &arms, const function<void(Node *)> &f) {
+GOOSE_IMPL void ArmChildren(const vector<MatchArm> &arms, NodeVisitor f) {
     for (auto &arm : arms) {
         CH(arm.expansion);
         for (auto &pi : arm.pat.items) {
             f(pi.lo);
             CH(pi.hi);
         }
+        CH(arm.guard);
         CH(arm.body);
     }
 }
 
-inline void ConstFor::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void ConstFor::Children(NodeVisitor f) const {
     for (auto c : constants) f(c);
     CH(body);
     for (auto &fi : inits) f(fi.val);
     ArmChildren(arms, f);
 }
 
-inline void ConstQuery::Children(const function<void(Node *)> &) const {}
+GOOSE_IMPL void ConstQuery::Children(NodeVisitor f) const { CH(resolved); }
 
-inline void ConstAssert::Children(const function<void(Node *)> &f) const { f(cond); }
+GOOSE_IMPL void StrInterp::Children(NodeVisitor f) const {
+    if (lowered) { f(lowered); return; }
+    for (auto h : holes) f(h);
+}
 
-inline void ConstIf::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void ConstAssert::Children(NodeVisitor f) const { f(cond); }
+
+GOOSE_IMPL void ConstIf::Children(NodeVisitor f) const {
     for (auto &br : branches) {
         CH(br.cond);
         CH(br.body);
@@ -502,41 +538,53 @@ inline void ConstIf::Children(const function<void(Node *)> &f) const {
     }
 }
 
-inline void IntLit::Children(const function<void(Node *)> &) const {}
-inline void FltLit::Children(const function<void(Node *)> &) const {}
-inline void BoolLit::Children(const function<void(Node *)> &) const {}
-inline void NullLit::Children(const function<void(Node *)> &) const {}
-inline void SelfRef::Children(const function<void(Node *)> &) const {}
-inline void StrLit::Children(const function<void(Node *)> &) const {}
-inline void Ident::Children(const function<void(Node *)> &) const {}
-inline void Continue::Children(const function<void(Node *)> &) const {}
-inline void Defer::Children(const function<void(Node *)> &f) const { f(body); }
-inline void FnDecl::Children(const function<void(Node *)> &) const {}
-inline void StructDecl::Children(const function<void(Node *)> &) const {}
-inline void EnumDecl::Children(const function<void(Node *)> &) const {}
-inline void AliasDecl::Children(const function<void(Node *)> &) const {}
+GOOSE_IMPL void IntLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void FltLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void BoolLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void NullLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void SelfRef::Children(NodeVisitor) const {}
+GOOSE_IMPL void StrLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void Ident::Children(NodeVisitor f) const { CH(constresolved); }
+GOOSE_IMPL void Continue::Children(NodeVisitor) const {}
+GOOSE_IMPL void Defer::Children(NodeVisitor f) const { f(body); }
+GOOSE_IMPL void FnDecl::Children(NodeVisitor) const {}
+GOOSE_IMPL void StructDecl::Children(NodeVisitor) const {}
+GOOSE_IMPL void EnumDecl::Children(NodeVisitor) const {}
+GOOSE_IMPL void AliasDecl::Children(NodeVisitor) const {}
 
-inline void ArrayLit::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void ArrayLit::Children(NodeVisitor f) const {
     for (auto e : elems) f(e);
     CH(fillval);
     CH(fillcount);
     CH(capexpr);
 }
 
-inline void StructLit::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void StructLit::Children(NodeVisitor f) const {
     for (auto &fi : inits) f(fi.val);
 }
 
-inline void Unary::Children(const function<void(Node *)> &f) const { f(child); }
+GOOSE_IMPL void StructUpdate::Children(NodeVisitor f) const {
+    if (lowered) { f(lowered); return; }
+    for (auto &fi : inits) f(fi.val);
+    f(base);
+}
 
-inline void Binary::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void IsExpr::Children(NodeVisitor f) const {
+    if (lowered) { f(lowered); return; }
+    f(expr);
+    for (auto &it : pat.items) { CH(it.lo); CH(it.hi); }
+}
+
+GOOSE_IMPL void Unary::Children(NodeVisitor f) const { f(child); }
+
+GOOSE_IMPL void Binary::Children(NodeVisitor f) const {
     f(left);
     f(right);
 }
 
-inline void Dot::Children(const function<void(Node *)> &f) const { f(obj); }
+GOOSE_IMPL void Dot::Children(NodeVisitor f) const { f(obj); }
 
-inline void Call::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Call::Children(NodeVisitor f) const {
     if (lowered) {
         f(lowered);
         return;
@@ -546,59 +594,66 @@ inline void Call::Children(const function<void(Node *)> &f) const {
     CH((Node *)trailing);
 }
 
-inline void Index::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Index::Children(NodeVisitor f) const {
     f(obj);
     f(idx);
 }
 
-inline void SliceExpr::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void SliceExpr::Children(NodeVisitor f) const {
     f(obj);
     CH(lo);
     CH(hi);
 }
 
-inline void AsCast::Children(const function<void(Node *)> &f) const { f(child); }
+GOOSE_IMPL void AsCast::Children(NodeVisitor f) const { f(child); }
 
-inline void RangeExpr::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void RangeExpr::Children(NodeVisitor f) const {
     f(lo);
     f(hi);
 }
 
-inline void Block::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Block::Children(NodeVisitor f) const {
     for (auto st : stmts) f(st);
     CH(tail);
 }
 
-inline void IfExpr::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void IfExpr::Children(NodeVisitor f) const {
+    if (lowered) { f(lowered); return; }
     f(cond);
     f(thenb);
     CH(elseb);
 }
 
-inline void MatchExpr::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void TryExpr::Children(NodeVisitor f) const {
+    if (lowered) { f(lowered); return; }
+    f(expr);
+    CH(dflt);
+}
+
+GOOSE_IMPL void MatchExpr::Children(NodeVisitor f) const {
     f(scrutinee);
     ArmChildren(arms, f);
 }
 
-inline void EarlyBlock::Children(const function<void(Node *)> &f) const { f(body); }
+GOOSE_IMPL void EarlyBlock::Children(NodeVisitor f) const { f(body); }
 
-inline void InlineBlock::Children(const function<void(Node *)> &f) const { f(body); }
+GOOSE_IMPL void InlineBlock::Children(NodeVisitor f) const { f(body); }
 
-inline void While::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void While::Children(NodeVisitor f) const {
     f(cond);
     f(body);
 }
 
-inline void LoopExpr::Children(const function<void(Node *)> &f) const { f(body); }
+GOOSE_IMPL void LoopExpr::Children(NodeVisitor f) const { f(body); }
 
-inline void ForLoop::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void ForLoop::Children(NodeVisitor f) const {
     f(iter);
     f(body);
 }
 
 // A coroutine's return stores its values (TypeCheck::CheckCoroReturn):
 // each is then the right-hand side of one of `stores`.
-inline void Return::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Return::Children(NodeVisitor f) const {
     if (finishes) {
         for (auto s : stores) f(s);
         return;
@@ -606,12 +661,12 @@ inline void Return::Children(const function<void(Node *)> &f) const {
     for (auto v : vals) f(v);
 }
 
-inline void Break::Children(const function<void(Node *)> &f) const { CH(val); }
-inline void Yield::Children(const function<void(Node *)> &f) const { CH(val); }
+GOOSE_IMPL void Break::Children(NodeVisitor f) const { CH(val); }
+GOOSE_IMPL void Yield::Children(NodeVisitor f) const { CH(val); }
 
 // Whether the code under n has a yield: a suspension point, across which a
 // C local of the resume function keeps nothing.
-inline bool HasYield(const Node *n) {
+GOOSE_IMPL bool HasYield(const Node *n) {
     if (!n) return false;
     if (Is<Yield>(n)) return true;
     auto found = false;
@@ -619,18 +674,18 @@ inline bool HasYield(const Node *n) {
     return found;
 }
 
-inline void FunVal::Children(const function<void(Node *)> &f) const { f(body); }
+GOOSE_IMPL void FunVal::Children(NodeVisitor f) const { f(body); }
 
-inline void VarDecl::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void VarDecl::Children(NodeVisitor f) const {
     for (auto i : inits) f(i);
 }
 
-inline void Assign::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Assign::Children(NodeVisitor f) const {
     f(lval);
     f(rhs);
 }
 
-inline void IncDec::Children(const function<void(Node *)> &f) const { f(lval); }
+GOOSE_IMPL void IncDec::Children(NodeVisitor f) const { f(lval); }
 
 #undef CH
 
@@ -640,7 +695,7 @@ inline void IncDec::Children(const function<void(Node *)> &f) const { f(lval); }
 // the optimizer's, BCE's, codegen's -- takes this in place of Children. A
 // call of a coroutine from another's body runs as the block that stands for
 // it (Call::lowered), and as nothing else.
-inline void RunChildren(Node *n, const function<void(Node *)> &f) {
+GOOSE_IMPL void RunChildren(Node *n, NodeVisitor f) {
     if (auto c = Is<Call>(n)) {
         if (c->lowered) {
             f(c->lowered);
@@ -656,7 +711,7 @@ inline void RunChildren(Node *n, const function<void(Node *)> &f) {
 }
 
 // The nodes of a checked tree that run, itself included.
-inline int CountNodes(Node *n) {
+GOOSE_IMPL int CountNodes(Node *n) {
     if (!n) return 0;
     auto c = 1;
     RunChildren(n, [&](Node *ch) { c += CountNodes(ch); });
@@ -667,7 +722,7 @@ inline int CountNodes(Node *n) {
 // an InlineBlock for sf catches (ast.h). The optimizer asks before unwrapping
 // such a block into a plain expression, BCE before taking an inlined body to
 // have one exit.
-inline bool ReturnsTo(Node *n, SFunction *sf) {
+GOOSE_IMPL bool ReturnsTo(Node *n, SFunction *sf) {
     if (!n) return false;
     if (auto r = Is<Return>(n); r && r->target == sf) return true;
     auto found = false;
@@ -681,7 +736,7 @@ inline bool ReturnsTo(Node *n, SFunction *sf) {
 // cannot, as v is a local of this activation; nor can a variable whose
 // recorded provenance is complete and elsewhere. A captured v may be
 // reached by any call.
-inline bool MayReachLocal(Node *n, const VarDef *v) {
+GOOSE_IMPL bool MayReachLocal(Node *n, const VarDef *v) {
     if (v->captured) return true;
     auto reaches = [&](const Roots &r) {
         if (r.unknown) return true;
@@ -717,14 +772,10 @@ inline bool MayReachLocal(Node *n, const VarDef *v) {
 // as every exit's value is that finds part of a value at its destination.
 // Null when there is no such local; then `stop`, if given, names the local a
 // return hands back and says what stood in the way where there is one.
-struct NamedResultStop {
-    const VarDef *local = nullptr;
-    string why;
-    Node *at = nullptr;           // The value or return that stood in the way.
-};
-inline const VarDef *NamedResultOf(Block *fnbody, SFunction *target, size_t nrets,
-                                   size_t resultidx, NamedResultStop *ns = nullptr,
-                                   bool all_returns = false) {
+// NamedResultStop is defined in ast_ops.h.
+GOOSE_IMPL const VarDef *NamedResultOf(Block *fnbody, SFunction *target, size_t nrets,
+                                   size_t resultidx, NamedResultStop *ns,
+                                   bool all_returns) {
     // Only bindings BindLocal places: a multi-name receive wires a call's
     // channels into locals of its own, which are not at a return destination.
     set<const VarDef *> toplocals;
@@ -770,26 +821,6 @@ inline const VarDef *NamedResultOf(Block *fnbody, SFunction *target, size_t nret
     return nullptr;
 }
 
-// The variables one checked node names or binds: an identifier's, a
-// declaration's, a `for`'s bindings, a match arm's payload, a function
-// value's parameters. Walking the tree is the caller's business.
-template<typename F> void NodeVars(Node *n, F f) {
-    if (auto id = Is<Ident>(n)) f(id->vdef);
-    if (auto vd = Is<VarDecl>(n)) for (auto d : vd->defs) f(d);
-    if (auto fl = Is<ForLoop>(n)) { f(fl->vdef); f(fl->idxdef); }
-    if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) f(arm.binder);
-    if (auto c = Is<Call>(n)) for (auto p : c->fvparams) f(p);
-}
-
-template<typename F> void NodeNamedArrays(Node *n, set<TypeExpr *> &seen, F f) {
-    auto type = [&](TypeExpr *t) { NamedArraysIn(t, seen, f); };
-    type(n->exprtype);
-    NodeVars(n, [&](VarDef *v) { if (v) type(v->type); });
-    if (auto c = Is<Call>(n)) for (auto t : c->rettypes) type(t);
-    // A cast checks against its concrete target (AsCast::totype): in a
-    // generic body the written type is the parameter's name, and the slot
-    // the result lands in (exprtype) may be a wider plain integer.
-    if (auto c = Is<AsCast>(n)) type(c->totype ? c->totype : c->type);
-}
+// NodeVars and NodeNamedArrays are defined in ast_ops.h.
 
 }  // namespace goose

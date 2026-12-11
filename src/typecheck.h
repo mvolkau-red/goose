@@ -67,7 +67,7 @@
 
 namespace goose {
 
-enum IterKind { IK_RANGE, IK_COUNT, IK_ARRAY, IK_SLICE };
+// IterKind is defined in ast_ops.h.
 
 // Type validation positions: what may be declared where.
 enum ValidPos { VT_LOCAL, VT_GLOBAL, VT_PARAM, VT_RET, VT_FIELD, VT_ELEM, VT_POINTEE };
@@ -97,8 +97,8 @@ inline bool BreaksWithValue(Node *body) {
 
 // A control construct, whose value is what one of its branches gives (§6.4).
 inline bool IsBranchConstruct(const Node *n) {
-    return Is<IfExpr>(n) || Is<MatchExpr>(n) || Is<Block>(n) || Is<EarlyBlock>(n) ||
-           Is<LoopExpr>(n);
+    return Is<IfExpr>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<IsExpr>(n) || Is<MatchExpr>(n) ||
+           Is<Block>(n) || Is<EarlyBlock>(n) || Is<LoopExpr>(n);
 }
 
 struct TypeCheck {
@@ -436,7 +436,11 @@ struct TypeCheck {
     // The checked value of every expression that points somewhere, by node.
     flat_map<Node *, Val> nodevals;
     void RecordVal(Node *n, const Val &v) {
-        if (!v.None() || v.holderset) nodevals[n] = v;
+        if (!v.None() || v.holderset) {
+            auto before = nodevals.size();
+            nodevals[n] = v;
+            if (nodevals.size() != before) cur.recorded_nodevals.push_back(n);
+        }
     }
     // How a parent consumes an operand after its later operands ran: as its
     // value (a reference or slice, a holder's references), as a view of an
@@ -577,7 +581,8 @@ struct TypeCheck {
 
     string Where(Line l) {
         if (l.fileidx < 0 || l.fileidx >= (int)ast.sources.size()) return "?";
-        return cat(ast.sources[l.fileidx].first, ":", l.line);
+        auto [file, line] = ast.PlaceOf(l.fileidx, l.line);
+        return cat(file, ":", line);
     }
 
     // Whether declared type t names type variable `name` where Subst replaces
@@ -587,6 +592,8 @@ struct TypeCheck {
             case TY_GENERIC: return t->named->name == name;
             case TY_STRUCT:
                 for (auto a : t->struc->args) if (NamesGeneric(a, name)) return true;
+                if (t->struc->st->isanon)
+                    for (auto &f : t->struc->st->fields) if (f.type && NamesGeneric(f.type, name)) return true;
                 return false;
             case TY_ENUM:
                 for (auto a : t->enu->args) if (NamesGeneric(a, name)) return true;
@@ -978,7 +985,11 @@ struct TypeCheck {
                 return;
             case TY_SLICE: SizeNames(t->sub, f); return;
             case TY_REF: SizeNames(t->ref->sub, f); return;
-            case TY_STRUCT: for (auto a : t->struc->args) SizeNames(a, f); return;
+            case TY_STRUCT:
+                for (auto a : t->struc->args) SizeNames(a, f);
+                if (t->struc->st->isanon)
+                    for (auto &fl : t->struc->st->fields) if (fl.type) SizeNames(fl.type, f);
+                return;
             case TY_ENUM: for (auto a : t->enu->args) SizeNames(a, f); return;
             case TY_VARIANT: SizeNames(t->var->adt, f); return;
             default: return;
@@ -1031,6 +1042,8 @@ struct TypeCheck {
             case TY_GENERIC:
                 if (a->named->opaque || b->named->opaque) return a->named == b->named;
                 return a->named->name == b->named->name;
+            case TY_CONSTVAL:
+                return ConstValEq(a, b);
             default: assert(false); return false;
         }
     }
@@ -1127,6 +1140,14 @@ struct TypeCheck {
                 return b;
             }
             case TY_STRUCT: {
+                if (t->struc->st->isanon) {
+                    vector<pair<string_view, TypeExpr *>> fs;
+                    fs.reserve(t->struc->st->fields.size());
+                    for (auto &f : t->struc->st->fields) fs.push_back({ f.name, Subst(f.type) });
+                    auto canon = ast.InternAnonStruct(fs, t->line);
+                    if (canon == t->struc->st) return t;
+                    return ast.WithQuals(ast.StructOf(canon, {}, t->line), t->cq, t->lq);
+                }
                 auto args = SubstArgs(t->struc->args);
                 if (!args) return t;
                 return ast.StructOf(t->struc->st, std::move(*args), t->line);
@@ -1138,29 +1159,46 @@ struct TypeCheck {
             }
             case TY_ARRAY: {
                 auto sub = Subst(t->arr->sub);
-                if (sub == t->arr->sub) return t;
+                bool has_bindings = false;
+                if (t->arr->sizeexpr && !Is<IntLit>(t->arr->sizeexpr)) {
+                    if (extrabindings && !extrabindings->empty()) has_bindings = true;
+                    if (!has_bindings && !bindonly) {
+                        for (auto it = frames.rbegin(); it != frames.rend() && !has_bindings; ++it) {
+                            if (it->spec && !it->spec->bindings.empty()) { has_bindings = true; break; }
+                        }
+                    }
+                }
+                if (sub == t->arr->sub && !has_bindings) return t;
                 auto n = ast.NewType(TY_ARRAY, t->line);
                 n->arr = ast.NewDetail<TypeArray>();
                 *n->arr = *t->arr;
                 n->arr->sub = sub;
+                if (has_bindings) {
+                    n->arr->size = -1;
+                    int64_t cv = 0;
+                    if (ConstInt(n->arr->sizeexpr, cv)) {
+                        if (cv < 0) Error(n->arr->sizeexpr, "array size cannot be negative");
+                        n->arr->size = cv;
+                        n->arr->sizeexpr = ast.New<IntLit>(t->line, cv);
+                    }
+                }
                 return n;
             }
             case TY_SLICE: {
                 auto sub = Subst(t->sub);
                 if (sub == t->sub) return t;
-                auto n = ast.SliceOf(sub, t->line);
-                n->cq = t->cq;
-                n->lq = t->lq;
-                return n;
+                return ast.WithQuals(ast.SliceOf(sub, t->line), t->cq, t->lq);
             }
             case TY_REF: {
                 auto sub = Subst(t->ref->sub);
-                if (sub == t->ref->sub && sub->kind != TY_REF) return t;
+                auto linref = sub->kind == TY_REF && sub->lq && !t->ref->optional;
+                if (sub == t->ref->sub && (sub->kind != TY_REF || linref)) return t;
                 // There are no references to references (§3.8): `T?` of a
                 // reference makes that reference nullable, as `X&?` does,
                 // and `T&` is the reference itself, as `&` of a location
                 // holding one gives the stored one, loaded if relative.
-                if (sub->kind == TY_REF && t->ref->lenstorage < 0) {
+                // Keep `(linear T?)&` uncollapsed so ValidatePointee diagnoses it.
+                if (sub->kind == TY_REF && !linref && t->ref->lenstorage < 0) {
                     if (!t->ref->optional) return LoadType(sub);
                     if (sub->ref->optional) return sub;
                     auto n = ast.NewType(TY_REF, t->line);
@@ -1235,6 +1273,11 @@ struct TypeCheck {
     const vector<GenericParam> *ownexclude = nullptr;
 
     TypeExpr *LookupBindingOuter(string_view name);
+    Node *LookupTargetConst(string_view name, Line l);
+    Node *LookupConstParam(string_view name, Line l);
+    TypeExpr *EvalConstArg(TypeExpr *arg, TypeExpr *expected_ty, Line l);
+    Node *EvalConstQueryNode(ConstQuery *q);
+    void CheckConstRequires(const vector<ConstAssert *> &reqs);
     void BindGenerics(vector<GenericParam> &generics, vector<TypeExpr *> &args, string_view what,
                       string_view name, Line l, vector<pair<string_view, TypeExpr *>> &out);
 
@@ -1302,11 +1345,12 @@ struct TypeCheck {
     Call *DefaultCall(TypeExpr *t, Line line);
     Node *DefaultValue(TypeExpr *t, Line line);
     SizeClass ClassOf(TypeExpr *t);
+    SFunction *TextFn();
     bool IsFlat(TypeExpr *t);
     bool Reaches(TypeExpr *t, const function<bool(TypeExpr *)> &pred);
     bool HoldsIndexT(TypeExpr *t, bool growonly = false);
     bool HoldsPlainRef(TypeExpr *t);
-    bool HasDefault(TypeExpr *t, string &why);
+    bool HasDefault(TypeExpr *t, string &why, const Node *at = nullptr);
 
     // Linear values (docs/design/ownership.md). A type holds an obligation
     // where it is `linear` or holds a `linear` value by value; a slot of such a
@@ -1923,6 +1967,9 @@ struct TypeCheck {
     Val ContainerRead(LVal lv);
     void CheckAccessorOwner(Node *at, TypeExpr *owner, TypeExpr *t, StructLit *lit = nullptr);
     void ResolveMemberLValue(LVal &lv, Dot *d);
+    TypeExpr *ColumnSlice(Dot *d, TypeExpr *arr, bool &writable);
+    void NoRowAddress(Node *n);
+    void SealedRowWrite(Node *at, TypeExpr *arr, string_view what);
     // Where a holder value's references point: what was derived for it, else
     // for a reference or slice its own roots, and for a by-value holder what
     // they bound (a temporary's outlive nothing). A value whose own type
@@ -2055,7 +2102,11 @@ struct TypeCheck {
             return false;
         };
         switch (t->kind) {
-            case TY_STRUCT: return t->struc->st->unknown || any(t->struc->args);
+            case TY_STRUCT:
+                if (t->struc->st->unknown || any(t->struc->args)) return true;
+                if (t->struc->st->isanon)
+                    for (auto &f : t->struc->st->fields) if (f.type && MentionsUnknown(f.type)) return true;
+                return false;
             case TY_ENUM: return any(t->enu->args);
             case TY_ARRAY: return MentionsUnknown(t->arr->sub);
             case TY_SLICE: return MentionsUnknown(t->sub);
@@ -2177,7 +2228,7 @@ struct TypeCheck {
     }
 
     Val CheckValueAt(Node *&n, TypeExpr *expected, Dest d, bool callsite = false);
-    Val Operand(Node *n);
+    Val Operand(Node *n, TypeExpr *expected = nullptr);
 
     string fitfail;  // A specific reason from the last failing FitsAt, if any.
 
@@ -2365,7 +2416,10 @@ struct TypeCheck {
     void CheckBranchRoot(const Val &v, int depth, Node *at, const char *construct);
     Val TempCopy(Val v);
     Node *WholeSlice(Node *n);
+    int ntries = 0;
     Val CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue);
+    Val CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wantvalue);
+    Val CheckStructUpdate(StructUpdate *su, TypeExpr *expected, bool wantvalue);
     Val CheckBranchBody(Node *&body, TypeExpr *expected, bool wantvalue, bool onpath, bool onjoin);
     Val CheckBlockBody(Block *b, TypeExpr *expected, bool wantvalue, bool onpath, bool onjoin);
     Val CheckBlockVal(Block *b, TypeExpr *expected, bool wantvalue);
@@ -2375,7 +2429,7 @@ struct TypeCheck {
     Scope CheckLoopPasses(Node *x, FlowState &head, const function<void()> &pass);
     Val CheckLoop(LoopExpr *x, TypeExpr *expected, bool wantvalue);
     void CheckWhile(While *x);
-    void CheckFor(ForLoop *x);
+    Val CheckFor(ForLoop *x, TypeExpr *expected = nullptr);
     int RealFrameIndex();
     Frame &CurRealFrame() { return frames[RealFrameIndex()]; }
     int FindBreakScope(bool forcontinue);
@@ -2592,6 +2646,7 @@ struct TypeCheck {
     void ReturnThroughCalls(Val &v, int tf, Return *r);
     void CheckReturn(Return *r);
     FnSpec *EnsureThreadSpec(SFunction *sf, Line l);
+    FnSpec *EnsureGpuSpec(SFunction *sf, Line l, bool is_reduce);
 
     // ------------------------------------------------------------------
     // Struct and variant literals (§4.2). The per-node entry is
@@ -2773,6 +2828,8 @@ struct TypeCheck {
     void NoLetReassign(Node *at, const VarDef *vd, const char *verb, const char *done);
     void NoCopyWrite(Node *at, const LVal &lv);
     bool WholeWritable(const LVal &lv);
+    bool MayWriteFields(const SStruct *st, const Node *at);
+    void NotWritable(Node *at, Node *path, const string &generic);
     void CheckIncDec(IncDec *x);
     [[noreturn]] void NoIndexUpdate(Node *at, const char *op, TypeExpr *st);
 
@@ -3088,6 +3145,8 @@ struct TypeCheck {
     struct BodyState {
         // The node being checked and every node it is nested in (PathEntry).
         vector<PathEntry> nodepath;
+        // Nodes this body inserted into nodevals, recycled when BodyScope exits.
+        vector<Node *> recorded_nodevals;
         // The argument print, str or format is rendering, and as which
         // builtin: its views stay live while its parts' format overloads run,
         // and so does where it lies (`renderwhere`) unless an overload takes
@@ -3151,6 +3210,7 @@ struct TypeCheck {
             tc.outerbodies.push_back(&saved);
         }
         ~BodyScope() {
+            for (auto n : tc.cur.recorded_nodevals) tc.nodevals.erase(n);
             tc.outerbodies.pop_back();
             std::swap(tc.cur, saved);
         }
@@ -3340,8 +3400,8 @@ struct TypeCheck {
     TypeCheck(Ast &_ast, bool _library = false, bool _nomain = false) : ast(_ast), library(_library), nomain(_nomain) {
         // A checked program records values for about two thirds as many
         // nodes as it parsed to, clones included, so this is the size the
-        // table grows to anyway.
-        nodevals.reserve(ast.allnodes.size());
+        // Per-body entries are recycled on BodyScope exit, so nodevals stays L1-sized.
+        nodevals.reserve(256);
         temproot = ast.NewVarDef();
         temproot->name = "<temporary>";
         temproot->istemp = true;
@@ -3349,8 +3409,7 @@ struct TypeCheck {
         fntype = ast.NewType(TY_FN, Line {});
         fntype->fn = ast.NewDetail<TypeFn>();
         u8slice = ast.SliceOf(ast.inttypes[IS_U8], Line {});
-        cu8slice = ast.SliceOf(ast.inttypes[IS_U8], Line {});
-        cu8slice->cq = true;
+        cu8slice = ast.ConstOf(u8slice);
         nulltype = ast.RefTo(ast.voidtype, Line {}, true);
         Frame f;
         frames.push_back(f);
@@ -3374,15 +3433,16 @@ struct TypeCheck {
         // Validate all non-generic type declarations up front: clearer errors
         // than at first use, and unused decls get checked too.
         for (auto st : ast.structs)
-            if (st->generics.empty()) GetStructInst(ast.StructOf(st, {}, st->line));
+            if (!st->isanon && st->generics.empty()) GetStructInst(ast.StructOf(st, {}, st->line));
         for (auto en : ast.enums)
             if (en->generics.empty()) GetEnumInst(ast.EnumOf(en, {}, true, en->line));
         // And the sizes in every function's signature, for its parameters' and
         // type parameters' names, and in every generic type's fields.
         for (auto sf : ast.functions) SignatureNames(sf->params, sf->rets, sf->generics);
         for (auto st : ast.structs)
-            for (auto &fld : st->fields)
-                if (fld.type) TypeParamSizes(fld.type, st->generics);
+            if (!st->isanon)
+                for (auto &fld : st->fields)
+                    if (fld.type) TypeParamSizes(fld.type, st->generics);
         for (auto en : ast.enums)
             for (auto &v : en->variants)
                 for (auto &fld : v.fields)
@@ -3409,6 +3469,12 @@ struct TypeCheck {
         // may name any global.
         globalsdone = true;
         CheckRoot([&] { SettlePending(); });
+        for (auto ca : ast.top_const_asserts) {
+            CheckRoot([&] {
+                Saved<const char *> what(constcondition, "#assert condition");
+                if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
+            });
+        }
         ValidateNamedComponents();
         // Concrete ones only; a pointee still spelled with a type parameter
         // gets here again once a specialization substitutes it.
@@ -3797,8 +3863,9 @@ struct TypeCheck {
 // (TypeCheck::CheckRoot, Ast::errors); one before the roots, or in what the
 // driver asked for (a program without main, a header without an export),
 // throws CompileError.
-inline void TypeCheckProgram(Ast &ast, bool library = false, bool nomain = false) {
-    TypeCheck tc(ast, library, nomain);
-}
+void WarnDeprecatedFn(TypeCheck &tc, Node *at, SFunction *sf);
+void WarnDeprecatedValue(TypeCheck &tc, Node *at, const vector<SFunction *> &fns);
 
 }  // namespace goose
+
+#include "typecheck_templates.h"

@@ -77,7 +77,8 @@ without a line feed after it is an error.
 [Appendix A](#appendix-a-keywords-and-operators). A few words are keywords
 only in one position and names everywhere else: `from` after a `return`
 value, `upto` after an unsigned type in a type, `inline` and `checkfree`
-before `fn`, `deprecated` before the other function qualifiers, `fields`,
+before `fn`, `deprecated` and `trusted` before the other function qualifiers,
+`sealed` before a field name, `fields`,
 `variants` and `types` in a `const for` header, `has_default`, `same` and
 `holds_linear` in a `const if` or `const assert` condition, and `assert` after
 `const`. `in` is a keyword throughout.
@@ -485,6 +486,7 @@ becomes an integer only through a cast.
 | a literal or named constant into any type its value fits | implicit |
 | any integer but `u64` into a `varint` store | implicit |
 | narrowing, same-width signedness change, signed to unsigned, `u64` to signed, `f64 → f32`, float to integer | `x as T` or `x as! T` |
+| `bool` to any integer (`false` is 0, `true` is 1) | `b as T` (`as!` too); never to a float |
 
 `x as T` converts between any two numeric types. It is range-checked in a
 debug build, which aborts if the value changes, and truncates, wraps or
@@ -857,7 +859,9 @@ time. Spec §3.3.
   or an enum payload, or passed or returned by value. References to roots
   follow the ordinary reference rules.
 * **Zero-size** values (`T[0]`, `T[..0]`, a variant with no fields) exist
-  only as values of their own, never as a field or an element.
+  only as values of their own, never as a field or an element. An empty
+  struct (`struct E {}`) may be a field and takes no bytes there, so a
+  `dictionary<u64, E>` slot is its key alone.
 
 No type contains itself by value, directly or through other types. It may
 refer to itself through a reference or a slice, which are fixed-size
@@ -1412,6 +1416,49 @@ main [7] 1
 
 Spec §3.4, Appendix C.2.
 
+### Soa structs
+
+A `soa struct` is an ordinary struct whose arrays store each field in a
+column of its own, which is the layout that loops over one field, and lookups
+that read a tag before a key, want. The struct is a value as any other; the
+columns are the arrays `T[>..]` and `T[>..<]` of it, which are as usable as an
+array of any struct (a variable, a reference parameter, a result, the tail of a
+struct) and share one length:
+
+```goose
+soa struct Particle { x: f32, y: f32, alive: bool }
+
+fn spawn(ps: Particle[>..<]&, n: i64) {
+    for i in n { ps.push(Particle { i, 0.0, i % 3 != 0 }); }
+}
+
+fn step(ps: Particle[>..<]&, dy: f32) {
+    for &y in ps.y { y += dy; }          // one column: the others are not touched
+}
+
+fn main() {
+    var ps: Particle[>..<] = [];
+    spawn(ps, 6);
+    step(ps, 0.5);
+    var live = 0;
+    for a in ps.alive { if a { live++; } }
+    ps[0] = Particle { 9.0, 9.0, true };  // a whole row
+    print(ps.len, " ", live, " ", ps.x[5], " ", ps[1].y, " ", ps[0]);
+}
+```
+
+```
+6 4 5.0 0.5 Particle { 9.0, 9.0, true }
+```
+
+`ps.y` is the slice of the column, so every slice function and loop takes it.
+`push`, `pop`, `resize`, `clear` and `append` act on every column, and
+`ps[i]` reads and writes a whole row by value; a row has no address, so there
+is no `&ps[i]`. `sealed` on a column keeps it, and the row operations that
+write it, to its file. A field of no bytes (`struct E {}`) has no column, so a
+`dictionary<K, E>` is a set whose slot is its tag and its key. Spec §3.4,
+Appendix C.2; [design](design/soa_structs.md).
+
 ### Root structs
 
 Like an ordinary struct, a `root struct` bundles related state behind named
@@ -1623,10 +1670,13 @@ big circle square true
   An arm of several statements is a block, `Rect &r => { … },`.
 
 **Over integers**, the arms are literals, named constants, half-open
-ranges, or a comma-separated list of those, and `_` is required. The first
-arm that matches is taken; an arm that an earlier arm covers entirely is an
-error. A name is a variant when the scrutinee is an enum and a constant
-when it is an integer.
+ranges, or a comma-separated list of those. `_` is required unless the
+earlier arms already cover the entire domain of the scrutinee's integer
+type (for example, `0..128` and `128..255, 255` over a `u8`); an
+unreachable `_` arm after full coverage emits a warning in non-generic
+functions. The first arm that matches is taken; an arm that earlier arms
+cover entirely is an error. A name is a variant when the scrutinee is an
+enum and a constant when it is an integer.
 
 ```goose
 let GROUND = 0;
@@ -2790,6 +2840,16 @@ fn main() {
 window 7, open 1
 ```
 
+**Sealed fields.** The pool's free list is closed to code outside the pool:
+`free_slots` is a `sealed` field (so are the slice pool's `nodes` and `tree`).
+A sealed field is read by every function and written, down to its elements,
+only by code in the file that declares its struct and by `trusted fn`. A write
+anywhere else is an error naming the field and where it is sealed, whether it
+assigns the field, changes it (`pool.free_slots.push(0)`), writes an element,
+goes through a reference or a copy, or gives the field a value in a literal;
+`slot_pool<T> {}` is the empty pool, which anyone may make. `sealed` is
+written before the field's name: `struct Cap { sealed fd: i64 }`.
+
 **Limits.** A linear value does not cross a thread boundary, a queue or a
 serialized image. It may not be an enum's payload, an element of a fixed or
 frozen array, a field of a root struct, or a global that is not an optional,
@@ -3181,6 +3241,44 @@ fn main() {
 ```
 
 (`count` wrapped to 0 after 256 increments, as a `u8` does.) Spec §6.5.
+
+### `par for`: iterations on a pool of threads
+
+`par for` is `for` whose iterations the program says are independent, so that the
+chunks of the range may run on several threads of the program at once.
+
+```goose
+fn triple(out: i64[>..]&, xs: i64[>..]&) {
+    par for i in xs.len { out[i] = xs[i] * 3; }
+}
+
+fn bump(xs: i64[>..]&) {
+    par for &x, i in xs { x += i; }       // x is xs[i]; i is its index in the whole array
+}
+
+fn main() {
+    var xs: i64[>..] = [];
+    var out: i64[>..] = [];
+    for i in 1000 { xs.push(i); out.push(0); }
+    triple(out, xs);
+    bump(out);
+    print(out[10], " ", out[999]);
+}
+```
+
+```
+40 3996
+```
+
+The result is what the plain loop gives, however many threads run it
+(`GOOSE_THREADS`, `goose run` and the TinyCC backend run it on one). The
+compiler accepts a `par for` only where that is certain, and says which line
+is the problem where it is not: the body may store only to its own locals and
+to the elements `a[i]` at the loop's own index, read an array it stores to only
+there, call only functions that do no more than that, and may not `return`,
+`break` or grow anything. A running total is not accepted; keep one partial
+result per iteration in an array and add them after the loop. An abort in the
+body ends the program with its message, as it does in a plain loop. Spec §6.5.
 
 ### `const for`: expansion at specialization time
 
@@ -4407,6 +4505,9 @@ locks, atomics or memory orderings.
 | `qget<T>(ms) -> T, bool` | the same, waiting at most `ms` milliseconds; else `T`'s zero value and `false` |
 | `qpoll<T>() -> T, bool` | takes one if there is one; else `T`'s zero value and `false` |
 | `qlimit<T>(n)` | lets the queue for `T` hold at most `n` messages |
+| `mput(worker, v) -> bool` | puts `v` in the mailbox of one worker (`-1` is main); `false`, at once, if it is not running or its mailbox holds `qlimit<T>` messages |
+| `mput_all(v) -> i64` | puts a copy in the mailbox of every running worker but the caller; how many got one |
+| `mget<T>() -> T`, `mget<T>(ms) -> T, bool`, `mpoll<T>() -> T, bool` | `qget` and `qpoll` on the caller's own mailbox, which holds messages of any type |
 
 Values cross between programs through **typed queues**, one per type.
 Whatever crosses, including a worker's arguments, must be **flat**: it
@@ -4419,6 +4520,18 @@ The queue is the one for the type the value has: a variant literal such as
 `Shape.Circle { r: 1.0 }` has its variant's type, and `7` is an `i64`, so
 neither reaches a `qget<Shape>()` or a `qget<i32>()`. A `qget` or `qpoll`
 of a type that no `qput` in the program sends gives a warning.
+
+A queue has no address: any worker that asks takes the next message. To send to
+one worker, or to all of them, use **mailboxes** (design:
+[addressed_queues.md](design/addressed_queues.md)). Each worker, and main as
+worker `-1`, has one mailbox that holds messages of any flat type.
+`mput(worker, v)` copies `v` into it and says whether it fit (the worker is
+running, and the mailbox holds fewer than `qlimit<T>` messages);
+`mput_all(v)` does so for every running worker but the caller;
+`mget<T>()`, `mget<T>(ms)` and `mpoll<T>()` take the oldest `T` from the
+caller's own mailbox and leave the other types. `os::worker_id()` is the
+caller's id, and `os::mail_fd()` a descriptor that is readable while the mailbox
+is not empty, for a loop that waits on sockets and messages together.
 
 <!-- check-only -->
 ```goose
@@ -4768,11 +4881,13 @@ standard library, written in Goose under `stdlib/` and documented in
 | `assert(c)` | aborts unless `c`, a `bool` or an optional, which it narrows | [20](#stopping-the-program) |
 | `abort(msg)`, `exit(code)` | end the program; neither returns | [20](#stopping-the-program) |
 | `copy(x) -> T` | a fresh copy of the stored value `x` names | [4](#copies-are-visible) |
+| `prefetch_read(x)`, `prefetch_write(x)` | non-faulting cache-line prefetch hints for stored value or reference `x` | [25](#25-builtins) |
 | `default<T>() -> T` | the value a fixed-size `T` has before anything is written to it, declared defaults applied | [8](#field-defaults) |
 | `take(place) -> T`, `replace(place, v) -> T` | the linear value a place holds, leaving it empty or holding `v` | [14](#linear-handles) |
 | `resume(frame) -> Y, bool`, `resume(frame, x) -> Y, bool`, `result(frame) -> R` | run a coroutine to its next yield or its end; what a finished one returned | [17](#coroutines) |
 | `hardware_threads()`, `thread_spawn(worker, args…)`, `thread_spawn_contained(worker, args…)`, `thread_wait(id)`, `thread_wait(id, msg)` | workers | [22](#22-threads) |
 | `qput(v)`, `qget<T>()`, `qpoll<T>()`, `qlimit<T>(n)` | the typed queues | [22](#22-threads) |
+| `mput(worker, v)`, `mput_all(v)`, `mget<T>()`, `mpoll<T>()` | a worker's mailbox | [22](#22-threads) |
 | `to_bytes(a)`, `to_bytes(a, out)`, `bytes_of(a)`, `from_bytes<T[>..]>(b)` | serialization | [23](#23-serialization) |
 | `embed_file(path)`, `embed_shader(…)` | a file's bytes, or a compiled shader, read at compile time | [21](#embed_file) |
 | `src_file()`, `src_line()` | the call's file name and line; a default reports the call that omitted it | [21](#src_file-and-src_line) |
@@ -4796,7 +4911,7 @@ varint i8 i16 i32 i64 u8 u16 u32 u64 f32 f64`.
 **Contextual keywords**, which are ordinary names everywhere else: `from`
 (after a `return` value), `upto` (after an unsigned type in a type),
 `inline`, `checkfree` and `trusted` (before `fn`, `recursive`, `simd` or
-`thread_fn`), `deprecated` (before the other function qualifiers, optionally
+`thread_fn`), `sealed` (before a field name), `deprecated` (before the other function qualifiers, optionally
 followed by a string), `linear` (before a type), `fields`, `variants` and
 `types` (in a `const for` header),
 `has_default`, `same` and `holds_linear` (in a `const if` or `const assert`

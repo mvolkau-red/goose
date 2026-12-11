@@ -1,0 +1,131 @@
+// Goose compiler — thin pass entry declarations shared across translation
+// units so driver/LSP/pass TUs compile independently without pulling in
+// other passes' full implementations.
+#pragma once
+
+namespace goose {
+
+// An `import a.b.c;` (path a/b/c.goose relative to the importing file's
+// package root, §11.1), `import .a.b;` (relative to the importing file), or
+// `import name from "source";` (a package: declared by the root file,
+// required by any other, docs/design/packages.md §4).
+struct Import {
+    string path;                     // Slash-separated, no extension.
+    bool relative = false;           // Leading dot form.
+    string source;                   // The `from` string, "" for none.
+    Line line;                       // Of `import`.
+    Line end;                        // One past its `;`.
+    bool comptimeonly = false;       // `#import`: for the programs of `#run`s alone.
+    bool is_platform = false;        // `#platform name;`: resolves root/platform -> pkg -> stdlib/platform.
+};
+
+struct ShardedProgram {
+    string common_h;
+    string main_c;
+    vector<pair<string, string>> shards;
+};
+
+struct Purity;
+
+// Summarized effects of a specialization, produced by BCE and consumed by Z3.
+struct BceEffects {
+    set<int> params, intparams;
+    set<VarDef *> vars, intvars;
+    bool opaque = false, intopaque = false;
+    bool operator==(const BceEffects &o) const {
+        return params == o.params && intparams == o.intparams && vars == o.vars &&
+               intvars == o.intvars && opaque == o.opaque && intopaque == o.intopaque;
+    }
+    void Merge(const BceEffects &o) {
+        params.insert(o.params.begin(), o.params.end());
+        intparams.insert(o.intparams.begin(), o.intparams.end());
+        vars.insert(o.vars.begin(), o.vars.end());
+        intvars.insert(o.intvars.begin(), o.intvars.end());
+        opaque = opaque || o.opaque;
+        intopaque = intopaque || o.intopaque;
+    }
+};
+
+struct BceHotCheck {
+    int file = 0, line = 0, depth = 0;
+    const char *kind = "";
+};
+
+struct BceSummary {
+    map<FnSpec *, BceEffects> effects;
+    map<FnSpec *, int> nsites;
+    set<FnSpec *> opaquesites;
+    map<pair<int, int>, pair<int, int>> lineout;
+    vector<BceHotCheck> hotchecks;
+    set<const Node *> hotnodes;   // Kept Index/SliceExpr/Call nodes at loopdepth >= 1
+    int idxelided = 0, idxtotal = 0;
+    int slelided = 0, sltotal = 0;
+    int annotation_fails = 0;
+};
+
+constexpr int DEFAULTOPTLEVEL = 2;
+
+struct OptStats {
+    int inlined = 0, basecases = 0, folded = 0, propagated = 0, tailloops = 0, reassociated = 0;
+};
+
+struct Z3RunConfig {
+    int z3bounds = 0;   // 0: off, 1: all kept checks, 2: hot (loopdepth >= 1) only
+    bool report = false;
+    bool test = false;
+    bool mutate = false;
+    bool stats = false;
+    bool require_proved = false;
+    bool elide_all = false;
+    bool verdict = false;
+    string verdict_format = "text";   // "text", "json", "sarif"
+    FILE *msgs = nullptr;
+};
+
+struct FormatResult {
+    bool ok = false;
+    string text;
+    vector<Diagnostic> diags;
+    string internal;
+};
+
+struct TextChange {
+    size_t start, end;
+    string text;
+};
+
+// Frontend & formatter (tu_parser.cpp)
+vector<Import> ParseFileTop(Ast &ast, const string &filename, const string &source, int fileidx,
+                            function<int(const string &, string, Line)> addsource);
+bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string &expr);
+bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code);
+void ResolveTypeNames(Ast &ast);
+FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false);
+vector<TextChange> LineChanges(string_view from, string_view to, int limit = 2000);
+int RunFormat(const vector<string> &args);
+
+// Typechecker (tu_tc_types.cpp)
+void TypeCheckProgram(Ast &ast, bool library = false, bool nomain = false);
+void ResetTypeCheckState(Ast &ast);
+
+// Optimizer & static checks (tu_optimize.cpp)
+void RunParCheck(Ast &ast);
+void RunAuditReport(Ast &ast, FILE *msgs);
+void RunAuditPolicy(Ast &ast, const string &policy_path);
+OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool fast = false);
+
+// Bounds-check elimination (tu_bce.cpp)
+BceSummary RunBcePass(Ast &ast, bool verify_annotations);
+
+// Z3 contract prover (tu_z3.cpp)
+struct Z3Session;
+struct Z3SessionDeleter { void operator()(Z3Session *p) const; };
+using Z3SessionPtr = unique_ptr<Z3Session, Z3SessionDeleter>;
+Z3SessionPtr Z3SnapshotContracts(Ast &ast, Purity &purity, bool report, FILE *msgs);
+int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSummary *bce,
+                      const Z3RunConfig &cfg);
+
+// Language server (tu_lsp.cpp)
+int RunLsp(const string &exe, const vector<string> &args);
+
+}  // namespace goose

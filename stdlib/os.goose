@@ -13,6 +13,12 @@ extern fn trim_memory() -> bool = "gs_trim_memory";
 
 // Files. Paths are UTF-8 everywhere, Windows included.
 extern fn read_file(path: const u8[:], out: u8[>..]&) -> bool = "gs_os_read_file";    // appends the whole file
+// Returning overload (NRVO, zero copy): reads the whole file into a fresh u8[>..].
+fn read_file(path: const u8[:]) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = read_file(path, out);
+    return out, ok;
+}
 // Appends up to max bytes starting at a byte offset. Returns -1 on error.
 extern fn read_file(path: const u8[:], offset: i64, max: i64, out: u8[>..]&) -> i64 = "gs_os_read_file_range";
 extern fn write_file(path: const u8[:], data: const u8[:]) -> bool = "gs_os_write_file";
@@ -30,6 +36,99 @@ extern fn is_dir(path: const u8[:]) -> bool = "gs_os_is_dir";
 extern fn delete_dir(path: const u8[:]) -> bool = "gs_os_remove_dir";     // an empty one
 // Appends each entry's name and a '\n', sorted bytewise, "." and ".." left out.
 extern fn list_dir(path: const u8[:], out: u8[>..]&) -> bool = "gs_os_list_dir";
+// Same, with each line prefixed by "d " (directory) or "f " (non-directory).
+extern fn list_dir_kinds(path: const u8[:], out: u8[>..]&) -> bool = "gs_os_list_dir_kinds";
+extern fn temp_dir(out: u8[>..]&) -> bool = "gs_os_temp_dir";
+fn temp_dir() -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = temp_dir(out);
+    return out, ok;
+}
+extern fn cwd(out: u8[>..]&) -> bool = "gs_os_cwd";
+fn cwd() -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = cwd(out);
+    return out, ok;
+}
+
+// File metadata, process identity, TTY, signals, linear File & read-only Mmap.
+extern fn stat_raw(path: const u8[:], size: i64&, mtime_ns: i64&, kind: u8&) -> bool = "gs_os_stat";
+struct FileInfo {
+    size:     i64,
+    mtime_ns: i64,
+    is_file:  bool,
+    is_dir:   bool,
+}
+fn stat(path: const u8[:]) -> FileInfo, bool {
+    var sz: i64 = 0;
+    var mt: i64 = 0;
+    var k:  u8  = 0;
+    let ok = stat_raw(path, sz, mt, k);
+    return FileInfo { size: sz, mtime_ns: mt, is_file: k == 1, is_dir: k == 2 }, ok;
+}
+
+extern fn pid() -> i64 = "gs_os_pid";
+extern fn is_tty(fd: i64 = 1) -> bool = "gs_os_is_tty";
+extern fn on_signal() = "gs_os_signal_init";
+extern fn signal_fired() -> i64 = "gs_os_signal_fired";
+
+const FILE_READ:      i64 = 0;
+const FILE_WRITE:     i64 = 1;
+const FILE_APPEND:    i64 = 2;
+const FILE_READWRITE: i64 = 3;
+
+// Internal raw handle FFI (wrapped by `linear File`, `linear Mmap`, `linear proc::Child`).
+extern fn file_open_raw(path: const u8[:], mode: i64) -> i64 = "gs_os_file_open";
+extern fn file_read_raw(h: i64, out: u8[>..]&, max: i64) -> i64 = "gs_os_file_read";
+extern fn file_write_raw(h: i64, data: const u8[:]) -> i64 = "gs_os_file_write";
+extern fn file_flush_raw(h: i64) -> bool = "gs_os_file_flush";
+extern fn file_close_raw(h: i64) -> bool = "gs_os_file_close";
+
+extern fn mmap_open_raw(path: const u8[:], len: i64&) -> u64 = "gs_os_mmap_open";
+extern fn mmap_close_raw(base: u64, len: i64) = "gs_os_mmap_close";
+extern fn mmap_read_raw(base: u64, size: i64, off: i64, max: i64, out: u8[>..]&) -> i64 = "gs_os_mmap_read";
+
+extern fn spawn_raw(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:]) -> i64 = "gs_os_spawn";
+extern fn child_write_raw(h: i64, data: const u8[:]) -> i64 = "gs_os_child_write";
+extern fn child_close_stdin_raw(h: i64) = "gs_os_child_close_stdin";
+extern fn child_read_line_raw(h: i64, out: u8[>..]&) -> bool = "gs_os_child_read_line";
+extern fn child_wait_raw(h: i64) -> i64 = "gs_os_child_wait";
+extern fn child_kill_raw(h: i64) -> i64 = "gs_os_child_kill";
+
+struct File {
+    sealed handle: i64,
+}
+// On failure (`ok == false`), still pass the returned `linear File` to `close_file` (safe no-op).
+trusted fn open_file(path: const u8[:], mode: i64 = FILE_READ) -> linear File, bool {
+    let h = file_open_raw(path, mode);
+    return File { handle: h }, h != 0;
+}
+trusted fn file_read(f: File&, out: u8[>..]&, max: i64) -> i64 { file_read_raw(f.handle, out, max) }
+trusted fn file_write(f: File&, data: const u8[:]) -> i64 { file_write_raw(f.handle, data) }
+trusted fn file_flush(f: File&) -> bool { file_flush_raw(f.handle) }
+trusted fn close_file(f: linear File) -> bool { file_close_raw(f.handle) }
+
+struct Mmap {
+    sealed base: u64,
+    sealed size: i64,
+}
+// On failure (`ok == false`), still pass the returned `linear Mmap` to `munmap` (safe no-op).
+trusted fn mmap_ro(path: const u8[:]) -> linear Mmap, bool {
+    var sz: i64 = 0;
+    let b = mmap_open_raw(path, sz);
+    return Mmap { base: b, size: sz }, b != 0;
+}
+trusted fn mmap_len(m: const Mmap&) -> i64 { m.size }
+trusted fn mmap_ptr(m: const Mmap&) -> u64 { m.base }
+trusted fn mmap_read(m: const Mmap&, off: i64, max: i64, out: u8[>..]&) -> i64 {
+    return mmap_read_raw(m.base, m.size, off, max, out);
+}
+trusted fn munmap(m: linear Mmap) { mmap_close_raw(m.base, m.size); }
+
+// Subprocess spawn: NUL-separated argv, optional cwd, optional NUL-separated KEY=VAL env overrides,
+// optional timeout_ms (> 0). Appends stdout/stderr; returns exit code (>= 0), -1 spawn error, -2 timeout.
+extern fn exec_raw(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:],
+                   timeout_ms: i64, out_stdout: u8[>..]&, out_stderr: u8[>..]&) -> i64 = "gs_os_exec";
 
 // Standard streams.
 extern fn read_line(out: u8[>..]&) -> bool = "gs_os_read_line";  // one line of stdin, no newline; false at end
@@ -73,6 +172,12 @@ fn args() -> u8[:][>..] {
 extern fn time_ns() -> i64 = "gs_os_time_ns";    // wall clock, nanoseconds since the epoch
 extern fn clock_ns() -> i64 = "gs_os_clock_ns";  // monotonic, high resolution
 extern fn sleep_ms(ms: i64) = "gs_os_sleep_ms";
+
+// Mailboxes (spec 11.2): the caller's worker id, -1 in main; and a descriptor that is readable
+// while the caller's mailbox is not empty, for a loop that waits on sockets and messages with
+// poll (-1 on Windows). mput, mget and mpoll are builtins.
+extern fn worker_id() -> i64 = "gs_worker_id";
+extern fn mail_fd() -> i64 = "gs_mail_fd";
 
 // A nanosecond count past 2^53 rounds to the nearest f64. A sleep is whole
 // milliseconds, truncated: `as!`, since that drops the fraction on purpose.

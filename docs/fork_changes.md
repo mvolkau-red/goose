@@ -1,0 +1,288 @@
+# What this fork adds to Goose
+
+The fork tracks upstream `master` (aardappel/goose) and adds the work below on the branch `fork`.
+For the living **Feature Coherence & Keyword Minimization Matrix** across all current and planned
+features, see [docs/design/feature_coherence.md](design/feature_coherence.md). Design notes and
+research are in [docs/design/report_fork.md](design/report_fork.md); the known gaps are in
+[docs/design/deficiencies.md](design/deficiencies.md). Compile-time cost of each feature is
+measured with `bench/compile_cost.py`.
+
+## On `fork` now
+
+**Build performance & tooling** (details and benchmarks in [docs/design/build_performance.md](design/build_performance.md))
+- Compiler self-build split into 15 modular subsystem TUs (`src/tu_*.cpp`) + CMake PCH (`src/includes.h`)
+  + out-of-line `src/runtime_inline.cpp` (unity build preserved via `-DGOOSE_UNITY_BUILD=ON`):
+  clean Release build 2.2x faster (148s -> 67.9s), incremental edits 7–93x faster.
+- TinyCC JIT TLS lift (`gs_tls_state()`): `goose run` now runs `thread_fn` and `par for` programs
+  directly in-process (47/47 previously skipped threaded JIT tests + both threaded samples pass).
+- Odin-style sharded multi-TU C emission + parallel compilation + content-addressed `.o` cache
+  (`GOOSE_HOME/build/obj/`), plus `goose build --fast` (in-process TinyCC `TCC_OUTPUT_OBJ` shard
+  compilation) and `--no-shards` escape hatch: 100k-LOC incremental builds 12.8x faster (`-O2`)
+  and 20.8x faster (`--fast`, ~16 ms per changed shard).
+- Fast linker auto-detection (`mold` -> `wild` -> `ld.lld`, `GOOSE_LD` override), `(path, size,
+  mtime)` toolchain probe cache, and `goose toolchain` linker report/hint.
+- Z3 verification-condition disk cache (`GOOSE_HOME/build/z3cache/`, `GOOSE_NO_Z3_CACHE=1` opt-out),
+  `#!` shebang support on line 1 (`#!/usr/bin/env -S goose run`), and `GOOSE_HOME/scripts` compiled
+  script cache (`--cache` / `--no-cache`, automatic for `#!` scripts: ~3 ms warm startup with
+  automatic `.deps` invalidation).
+
+**Metaprogramming & Embedded DSLs (0 new reserved keywords)**
+- Unified `@note` / `@note(...)` metadata on top-level declarations and struct/variant fields,
+  exposed to `#run` via `comptime.decl_notes()` (`DT_NOTE`), and preserved by `--dump` / `--roundtrip`.
+- Batched, content-cached `@const_check` on `pure fn` (runs compile-time checks on constant calls
+  and `<ns>::check_segments` for `from_interpolation`), deterministic `--comptime-steps N` step
+  budget (loops + function entries), `comptime.gensym(prefix)`, and `#run` with threads/`par for`
+  enabled on TinyCC JIT.
+- Generalized tagged multi-line DSL literals: value-level `tag"""...${expr}..."""` (Roc-style
+  `from_quote` / `from_interpolation` static dispatch via lazy generic `__GsInterpN`) and explicit
+  comptime splice `#tag"""..."""` (`#insert #run tag::expand(...)` at top-level, statement, and
+  expression positions), with tree-sitter `injections.scm` (`#set! injection.combined`) and VS Code
+  TextMate highlighting for `tla`, `sql`, `html`, `regex`, `glsl`, and `wgsl`.
+- Dogfooded stdlib modules: `stdlib/html.goose` (XSS-safe HTML escaping + compile-time `<script>`
+  / `javascript:` rejection), `stdlib/regex.goose` (compile-time syntax validation + matcher),
+  `stdlib/cli.goose` (struct-derived `--flag` parsing & usage via `const for` + `fields<T>`),
+  `stdlib/sql.goose` (Roux-style compile-time `STRICT` SQLite schema checker + parameterized
+  `sql"""..."""`), `stdlib/build.goose` (content-addressed build DAG runner), and
+  `stdlib/tla.goose` (inline `#check #tla"""..."""` compile-time finite BFS + Z3 `REFINES`
+  per-handler proof injection).
+- Stage 1–3 whole-program reflection, static analysis, instrumentation & codemods: lazy post-Purity
+  flat SoA reflection tables (`DT_CALL_EDGE`, `DT_EFFECT`, `DT_FN_LOC`, `DT_BODY_NODE` over
+  `gs_ct_table`), `#check #run` / `#check #tag"""..."""` emitting diagnostics, synthetic
+  `requires`/`ensures` contracts (`ct_add_requires`, `ct_add_ensures`), or bounded pre-Optimizer
+  instrumentation (`ct_insert_before`, `ct_wrap_fn`, `ct_register_mutant` — max 1 clean re-check
+  via `ResetTypeCheckState` before Z3/Optimizer), built-in checks and Stage 3
+  instrumentation plugins in `stdlib/checks.goose` (`checks::must_use`,
+  `checks::forbid_effects`, `checks::api_diff`, `checks::fn_coverage`,
+  `checks::trace_noted`, `checks::domain_mutant`), and `goose fix --codemod <script.goose> [--check]` applying
+  validated non-overlapping `SourceEdit`s (`ct_edit_bytes`, `ct_edit_lines`) formatted with
+  `goose format`.
+- Deterministic simulation & internalized TLA+ toolchain: `--audit-policy <file>`, `stdlib/cap.goose`
+  sealed capability handles, `#import_dir`, contextual `expect` / `@expect pure fn` (`--expects`),
+  `goose sim` + `stdlib/sim.goose` (baton scheduler, virtual clock, SplitMix64 RNG, fault injection,
+  V4 check fire counters, `sim::sometimes`, P-style `monitor_expect`, `--verify-tla`),
+  `stdlib/linearizability.goose` (Wing–Gong / Porcupine checker), and `tools/tla/` (`tlc.goose` with
+  persistent `mput`/`mget` sharded parallel BFS, 16-state-ahead `prefetch_read` MLP in `drain()`,
+  `ModelValue`, `Sequences`, `Bags`, `FiniteSets!IsFiniteSet`, `TLC!{:>, @@, Permutations, SortSeq, Print, PrintT, Assert, RandomElement}`,
+  floor `\div`, Euclidean `%`, `^`, `Int`, parameterized `LET`, multi-binder functions, tuple destructuring,
+  `LOCAL`, `CONSTRAINT`/`ACTION_CONSTRAINT`/`POSTCONDITION`/`VIEW`/`CHECK_DEADLOCK`/`ALIAS`,
+  `SYMMETRY` by the group the listed permutations generate, as TLC (Burnside-exact 288 → 80 on 3-RM
+  TwoPhase, unions of `Permutations` sets), also compiled by `tla2goose` (tier 1), `\* @sometimes` reachability,
+  `--simulate`, `--trace`, `--emit-test` replay, plus `tla2goose.goose` Tier-2 compiler & `--contracts`
+  emitting `\* @type:`-typed pure Goose inductive invariants proved by Z3).
+
+**Verified Mechanical Sympathy, Algebraic Laws & Fourneau Web Stack (Phases 14–21)**
+- Single-command audit gate `goose check --verdict [--contracts-mutate]`, Z3 algebraic law proving
+  (`@associative`, `@commutative`, `@monoid(id)` + `EvalPureCall` + `const_globals` folding),
+  Godbolt `GS_LIKELY`/`GS_UNLIKELY` + `cold, noinline` abort outlining, and portable `gs_lut16`
+  (SSSE3 `_mm_shuffle_epi8` / NEON `vqtbl1q_u8` / scalar fallback) exported via `GS_API` to AOT & JIT.
+- Z3-verified `stdlib/swar.goose` (`ascii_lower8`, `is_eight_digits`, `parse_eight_digits` at ~5.3 GB/s,
+  `prefix_xor64`, exact Langdale–Lemire `odd_backslash_mask`, broadword `select64`, carry-free `add8_sat`),
+  APL/BQN `stdlib/bits.goose` (`where`, `compress`, `prefix_xor`, `select_kth`,
+  tail-safe `not`), `stdlib/std.goose` (`eytzinger_build`/`eytzinger_lower_bound`, `radix_sort_u32`/`u64`
+  with constant-byte pass skipping: **4.0× faster AOT / 6.3× faster JIT** than `std::sort`),
+  2-level 64-way `slot_pool::bitmap_pool<T>` (1.016 bits/slot), SwissTable `string_dictionary` (5 B/slot),
+  and flat-arena equality saturation `stdlib/egraph.goose` with Z3-verified bitvector/TLA+/SQL rulesets.
+- Complete Fourneau full-stack HTTP/1.1 + HTTP/2 + SQLite WAL engine (`packages/http_io`, `packages/sqlite`,
+  `stdlib/{http,html,sse,crypto}.goose`, `stdlib/{base64,csv,json}.goose` SIMD/SWAR):
+  SWAR `http::parse_request` (**5.40M req/s**), full RFC 7541 Appendix B Canonical HPACK Huffman,
+  zero-cost `linear` `http::ResponsePort`/`StreamPort` + `sealed` proof witnesses (`http::ValidUtf8Witness`,
+  `html::SafeHtmlWitness`), `nietras/Sep` `csv::scan_tape` (**2,465 MB/s**), SWAR `json` (**3.5–4.9 GB/s**),
+  compiled streaming `#html"""..."""` templates + hybrid SSE2 `html::escape` (**77.7K–136.9K renders/s**),
+  `stdlib/sse.goose` (standard SSE + Datastar/dmax hypermedia helpers), `stdlib/base64.goose` (SIMD
+  standard + URL-safe), `stdlib/crypto.goose` (`to_hex` via `gs_lut16`, SHA-256, HMAC, HS256 JWT),
+  `goose dev` hot-reload, `checks::forbid_blocking_in_handlers`, and the complete 6-benchmark Roux/Fourneau
+  dragrace server & profiled 4-way comparative suite in [bench/fourneau/README.md](../bench/fourneau/README.md)
+  (1.58 MiB binary; beats fair hand-written C on 4 of 8 workloads and ties on the other 4:
+  Plaintext **42,850 req/s** (~1.00× C), Templates 23.7 KiB **25,714 req/s = 2.41× fair C / 7.20× Node.js / 8.95× Python**,
+  SSE 10-ev **41,744 req/s = 1.16× C**, Conduit WAL Read **26,533 req/s = 1.17× C**, and async group-commit Conduit Write 8c
+  **29,904 req/s = 6.11× C / 5.88× Node.js / 21.3× Python**).
+
+**Contracts, proved by Z3 at compile time**
+- `requires`, `ensures` (with `result`) and loop `invariant`, lowered to checks with the clause text;
+  a Z3 tier (`src/z3prove.h`) proves what it can over the inlined code and keeps the rest as checks.
+- Bitvector integers (wraparound and shift masking modeled), array lengths through push/pop/resize,
+  value-ifs, `for` ranges, `while` conditions, invariants proved on entry and kept by one pass.
+- Every contract broken at least once: vacuous proofs reported (V1); `--contracts-mutate` flips
+  operators and moves literals and names which clause kills each mutant (V2, per clause).
+- Bounds checks BCE kept are proved from contract facts (`--z3-bounds` for all functions).
+- `--contracts-report`, `--contracts-test` (`// contract:proved|kept|vacuous`, `// z3:elide|keep`,
+  `// mutants:...` annotations), `--no-z3`. No cost for programs without contracts.
+
+**Compile-time execution (Jai style)**
+- `#insert #run f(args);` at file scope and in function bodies: the generator runs on the embedded
+  TinyCC and its emitted Goose text is spliced in.
+- `let T = #run f(args);` bakes a value (numbers, structs, arrays, strings) as static data, with no
+  re-parse: a 1M-entry table compiles in 0.3 s where printed literals took minutes.
+- `--audit` lists every `extern fn` and `trusted fn` the program reaches, by source file.
+- `#import_file "x" as name;` declares a `#run`'s file inputs (in the cache key by construction);
+  a `#run` reading an undeclared file warns, and `--comptime-strict` refuses it.
+- `#import` for generator-only modules, cache keyed by sources, files read and compiler version,
+  `--comptime-limit` (CPU seconds), `comptime.fail(msg, file, line)`, `//#line` source maps,
+  `comptime.decls`/`decl_*` declaration tables.
+- Every run's text is dumped to `comptime-generated/`; errors, aborts and `-g` point there.
+
+**Linear handles & `sealed` fields** (linear handles merged from upstream `fe4f36ad`)
+- Upstream `linear`, `take`, `replace`, `trusted fn`, linear `slot_pool`/`slice_pool`.
+- Fork addition: `sealed` fields, written only by the declaring file and `trusted fn`s.
+
+**Data parallelism**
+- `par for` over ranges, counts and arrays on a lazy pool, chunk edges on 64 bytes, abort-safe;
+  bodies writing anything but their own elements are compile errors. `simd for` and `par simd for`.
+- Deterministic `reduce(op)` (`+`, `*`, `&`, `|`, `^`, `min`, `max`) over machine integers on
+  `for`, `simd for`, `par for`, and `par simd for` (0 new reserved keywords): each chunk accumulates
+  into a local scalar and writes one partial at chunk exit, combined in fixed chunk order `0..n-1`
+  for bit-identical results across thread counts; floats are rejected for determinism.
+- Chunk-sound BCE fact propagation into `par for` thunks (meeting facts across call sites,
+  preserving caller-proven array-length/bound equalities without leaking range-endpoint bounds)
+  and BCE `i + K <= s.len` window invariant + proven `assert(...)` elision (eliminating runtime
+  range checks from `load_le64`, `load_le32`, `match_byte16`, `match_high_bit16`, and `valid_utf8`).
+- No-alias vectorize hints (`GS_IVDEP`) and `restrict` on slice parameters.
+
+**Standard library and runtime**
+- `stable_sort` from Odin's hodgepodge sort (fluxsort partition, branchless merge): 2.2-5x faster.
+- Float to text by Schubfach: 21x faster, digits identical to the old code.
+- `each_split` via memchr (2.6x), `parse_int` base 10 (1.6-1.8x), `valid_utf8` (new),
+  `load_le64/32`, dictionary lookups with a caller's hash and equality (`ordered_dictionary`),
+  `rand_range` overflow check (upstream `fe4f36ad` also brings `mul_hi`/`mul_wide`/`add_carry`/`sub_borrow` and `goose run -g` backtraces).
+- `bool as i64` (any integer, `as!` too) is 0 or 1; `filter` and `retain` write every element and advance
+  by the condition (no branch per element); `bits`: a bit array in `u64` words with compare-to-mask
+  `from`, `and/or/xor/andnot`, `count` and a ctz `each_set`.
+
+**Soa structs and zero-size fields**
+- `soa struct R { ... }` stores each top-level field as its own 64-byte cache-line-aligned column in
+  one growable region, with one length and one bounds check; rows iterate by value, row literals,
+  `copy`, per-column `trim_memory`.
+- Release x86-64 builds default to `-march=x86-64-v2` (respecting explicit `-march=`/`-mcpu=`),
+  giving hardware `popcnt`/`pshufb`/SSE4.2 (`bits::count` 3.45x faster); `simd fn` AVX2/AVX-512
+  dispatch now builds under both GCC and Clang, and `par for` pool counters are cache-line padded.
+- Portable hardware-backed primitives (`byte_mask64`, `bits::from_byte_set` — 6.4x faster on 10 MB
+  JSON structural scan, `match_byte16`, `match_high_bit16`, `prefetch_read`/`prefetch_write`,
+  `add_sat`/`sub_sat`), Z3-verified `stdlib/swar.goose` (11/11 kernels proved at `-O0`), and
+  SwissTable default `stdlib/dictionary.goose` (aligned 16-byte SIMD `sealed tag: u8` groups on
+  64 B-aligned `soa`, 87.5% load, 9 B/slot sets via `dictionary<K, empty>`, tombstone-free
+  `WasNeverFull` erase, in-place cycle-chasing rehash; up to 3.8x faster iteration, 1.6x faster
+  sets/misses, and up to 2.35x less RAM at high load; no duplicate `swiss_dictionary` module).
+- An empty struct takes 0 bytes as a field: `set` is `dictionary<K, empty>`, 9 B per u64 slot.
+- `ordered_dictionary` (dense insertion order, 4-10x faster iteration, and caller-hashed
+  `find_hashed`/`get_or_insert_hashed` interning tables) and `string_dictionary` (owns its text
+  keys in a byte arena).
+
+**More from the prover**
+- Modular calls: the callee's `requires` checked and `ensures` assumed at a call, only its
+  effects forgotten; `old(e)`; overflow freedom as a proof goal; statement-deletion mutants.
+- Checked `pure fn` (`src/purity.h`): no global/ref writes, no extern/I/O; pure calls stay
+  uninterpreted functions in Z3 instead of forgetting state, and `--comptime-pure` restricts `#run`
+  generators to `pure fn`s plus compiler hooks.
+- `--contracts-prop`: seeded property tests generated from `requires`/`ensures`/`invariant` clauses
+  (`src/propgen.h`, no Z3; measured against Z3 on 55 mutants in `bench/contracts_prop_vs_z3.py`:
+  14 Z3 kills vs 14 prop kills + 11 aborts, 6 Z3-only on loop invariants, 6 prop-only on array
+  contents).
+- Exact finite-domain integer `match` exhaustiveness (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`
+  interval-union coverage lets exhaustive matches omit `_` and emits `else {` for the final arm),
+  unreachable `_` warnings on fully covered non-generic integer and enum matches, `ensures`
+  literal-return coercion (`return 255;` in `-> u8`), Z3 `MatchExpr` modeling with Elixir/Castagna
+  first-match complement narrowing (for both integer and enum matches), implicit lossless integer
+  widening in Z3, and preserved tail values across `-O1` `InlineBlock`s; verified by
+  `test/contracts_match_laws.py` differential compiler-law tests.
+- Extended `?` and `??` sugar for `(T, bool)` fallible returns, optional references `T?` (preserving
+  `T&` lvalue references on `e?` and coalescing `T? ?? fallback`), and 2-variant `Ok`/`Err` and
+  `Some`/`None` result/option enums (`ensures` verified on `?` early failure).
+- `match` ergonomics (0 new reserved keywords): inclusive `..=` integer ranges, `if cond` arm
+  guards (with exhaustiveness soundness and Z3 complement narrowing), and zero-copy string literal
+  + `{capture}` slice patterns (`"GET {path} HTTP/{ver}"`) with compile-time provenance checking.
+- Struct update syntax (`Point { x: 1, ..base }`): single-evaluation base binding, `const`/mutable
+  reference borrowing without copying the whole struct, generic argument inference from `base`,
+  `sealed` field protection, and `linear` move compatibility.
+- Automatic `hash_fields<T>` fallback for struct keys in `hash(k)` (custom `fn hash` overloads
+  still take priority).
+
+**From Roc's playbook**
+- `hash_fields<T>`: a key type's hash derived over its fields; `json::read<T>`/`write<T>` derived
+  over fields and variants.
+- `dust`: the DUST notation (reader, compact/pretty/JSON writers, lossless to JSON) and typed
+  `dust::read<T>`/`write<T>` with no tree and no per-field allocation; errors name the path.
+  `derive` holds the field and variant walks both formats share.
+- `--audit` & `--audit-policy <file>`: reports reachable `extern`/`trusted` functions by file and
+  enforces first-match-wins allow/deny policy rules (`stdlib`, `package`, `*`, path substrings).
+- `stdlib/cap.goose`: sealed capability handles (`RootCap`, `Fs`, `Clock`, `Rng`, `Net`) with
+  directory-jail & attenuation helpers pairing with `--audit-policy`.
+- `#import_file "path" as name;` and `#import_dir "path";`: declare file and directory read
+  capabilities for `#run` under `--comptime-strict` with cache invalidation on edit.
+- Contextual top-level `expect <expr>;` & `@expect pure fn` (`--expects`), batched and content-cached
+  in `GOOSE_HOME/expects/`.
+- `goose sim [--seed N] [--steps N] [--trace out.jsonl] [--verify-tla Spec.tla]` + `stdlib/sim.goose`
+  (deterministic baton scheduler, virtual clock, SplitMix64 PRNG, fault injection, V4 check fire
+  counters `sim::verify_fired`, JSONL trace recorder) + internalized TLA+ model checker in
+  `tools/tla/` (`ModelValue`, `Sequences`, `TLC :>/@@`, `CONSTRAINT`/`VIEW`, `--trace` validation).
+- Shared `goose_core` CMake `OBJECT` library + PCH reuse across `goose` and `goose_lsp_test`
+  (2x faster header rebuilds).
+- Stage 1 lazy post-Purity flat SoA reflection tables (`CallEdgeRow`, `EffectRow`, `FnLocRow`,
+  `BodyNodeRow` over `gs_ct_table`) + Stage 2 `#check #run` (`check_error`/`check_warn`/`check_note`,
+  `ct_add_requires`/`ct_add_ensures` with bounded single re-check) + built-in `stdlib/checks.goose`
+  (`must_use`, `forbid_effects`, `api_diff`).
+- Roux-style compile-time `STRICT` SQLite checker (`stdlib/sql.goose`: parameterized `sql"""..."""`
+  with `@const_check` injection guard + `sql::define_query` schema validator emitting typed Goose row
+  structs) and `stdlib/build.goose` content-addressed DAG runner with cycle detection and manifest
+  caching.
+
+**Networking and worker mailboxes**
+- `packages/tcp` (upstream PR 383's blocking TCP package) plus `tcp::watch(fd)` for waking idle
+  `recv`/`accept` waits; fan-out benchmark (`bench/net/`, E1).
+- Per-worker mailboxes (`mput`, `mput_all`, `mget`, `mpoll`, `os::worker_id`, `os::mail_fd`),
+  modeled in TLA+ (`docs/design/addressed_queues.tla`) with 7 seeded faults killed.
+
+**Fixes and tools**
+- `goose format` on the compiler stack, JIT headers beside `-o`, the runtime I/O test on drives
+  without file modes, the package-fetch test on local storage.
+- Cross-platform: Windows JIT cleanup (aligned free) and Debug compiler stack, an ASan leak in
+  `par for`, the tree-sitter and VS Code grammars for the fork's syntax.
+- `bench/compile_cost.py` (compile-time cost per feature), `scripts/upstream_watch.py` (what
+  upstream changed since the last check).
+- Concurrency fixes: atomic `#run` cache publish with torn-entry rejection, git package update by
+  swapping in a fresh checkout, documented queue-addressee pitfall.
+- TLA+ checker (2026-12-09), found by checking external specs against TLC:
+  - `SYMMETRY Permutations(A) ∪ Permutations(B)` reduced by the listed permutations only, not by their
+    products as TLC does, so symmetric states stayed apart (8 distinct states where TLC finds 7). The
+    group is now built once (`sym_load` in `engine.goose`, shared by `tlc` and generated checkers).
+  - The orbit fingerprint was the least of n hashes, skewed small, and the seen set places a
+    fingerprint by its top bits: every state probed from the first slots. It is remixed now, and the
+    per-permutation value hashes are memoized. A symmetric 834k-state model: 550 s before, 17 s now
+    (TLC 57 s).
+  - `tla2goose` ignored `SYMMETRY` (a stub hook); it now compiles it through tier 1.
+  - Tier-2 code for a set kept as a bit mask called `shape_escape`, which no module defined, so such
+    checkers did not build; `rt2.goose` defines it (exit 4: rerun at tier 1).
+  - Tests: `tla_examples_verify` 2d (union symmetry, interpreter), 7b (tier-2 set), 7c (compiled
+    symmetry).
+- TLA+ checker, second pass (2026-12-09), an external corpus of 94 cfgs run in both modes against
+  TLC: 82 of 94 gave TLC's counts and verdict interpreted and 70 compiled; now 93 of 94 in both (the
+  94th is PlusCal that needs translating first, which TLC refuses as well). Fixed:
+  - `THEOREM`, `LEMMA`, `PROPOSITION`, `COROLLARY` (and their proofs) were refused; they are skipped.
+  - A constant of an instanced module that the cfg gives no value (`INSTANCE M WITH C <- e`, or the
+    same name in the instancing module) was refused; it is substituted as a variable is. Only the
+    constant modules a module `EXTENDS` get a shared instance (one that is only instanced gets its
+    `WITH`).
+  - A refinement property `Abs!Spec` was refused: its `Init` is now asked of the initial states and its
+    `[][Next]_v` of every step, worded as TLC words them (`Property CInit is violated by the initial
+    state`, `Action property line L ... of module M is violated`), interpreted and compiled.
+  - `ENABLED` inside a predicate `Init` (an induction check, `Init == TypeOK ∧ Inv`) read the state
+    before it was assigned; the values assigned so far are the state it is asked about.
+  - Compiled: a model value compared with a string failed ("comparing values of different kinds",
+    which TLC and the interpreter allow), and `SUBSET` of a state-dependent set was not compiled.
+  - Compile time of generated checkers, measured on the same corpus: every constant value was written
+    as statements (31k values, 250k lines), now a data table decoded at startup (`rt_setup_table`);
+    a predicate of `Init` such as `∧ Inv` and every `ENABLED A` were inlined at each use, now one
+    function each; a step `(∃ a ∈ S : ∨ A1 ∨ ... ∨ An) ∧ B` was one 16-20k-line function, now one leaf
+    per disjunct and per element of a small constant `S` when the conjuncts before it make no choice
+    (same successors in the same order). The largest program went from 293k lines and a 351 s gcc
+    build to 12k lines and 13 s; the largest build is 14 s.
+  - Tests: `tla_examples_verify` 8a-8f (35/35, each case interpreted and compiled, results pinned to
+    TLC).
+
+## Next
+
+Phases 11–21 are complete on `fork` (synced with upstream `origin/master` `fb318d84`, 0 new reserved keywords, **3,681/3,681** tree-sitter parity). See:
+- [Next Horizon Plan (Phases 11–15)](design/next_horizon_plan.md)
+- [Next Stage Plan (Phases 16–21)](design/next_stage_plan_phases16_19.md)
+- [Follow-Up Roadmap (Phases 22+)](design/followup_plan_phases22_plus.md), built around [platforms](design/platforms.md)
+- [Goose Fourneau Dragrace Suite & Comparative Benchmarks](../bench/fourneau/README.md)
+- [deficiencies.md](design/deficiencies.md) and [plans_for_thought.md](plans_for_thought.md).

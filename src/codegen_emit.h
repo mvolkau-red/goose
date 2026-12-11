@@ -15,7 +15,7 @@ namespace goose {
 // written where the value has to end up, and the `return` only completes
 // the receiving metadata. Applies where the local's raw elements are
 // exactly the ones the destination wants; returns the bound local, or null.
-inline const VarDef *CodeGen::OpenIbNrvo(InlineBlock *ib, const Dst &d) {
+GOOSE_IMPL const VarDef *CodeGen::OpenIbNrvo(InlineBlock *ib, const Dst &d) {
     if (d.k != DK_STACK || !ib->spec || ib->spec->rets.size() != 1) return nullptr;
     auto vd = NamedResult(ib->body, ib->sf, 1, 0);
     if (!vd || !IsBytesT(vd->type) || nrvo.count(vd)) return nullptr;
@@ -67,7 +67,7 @@ inline const VarDef *CodeGen::OpenIbNrvo(InlineBlock *ib, const Dst &d) {
 // parameter, an alias, and a captured reference that cannot be rebound hold
 // the same value as long as d is live; a resizable variable's header and
 // stack never move, nor do a root owner's descriptor slots.
-inline const VarDef *CodeGen::AliasTarget(VarDef *d, Node *init, Node *&path) {
+GOOSE_IMPL const VarDef *CodeGen::AliasTarget(VarDef *d, Node *init, Node *&path) {
     path = nullptr;
     auto cache_ref = [&](TypeExpr *t) {
         return IsFatRef(t) || (t->kind == TY_REF && IsRoot(t->ref->sub));
@@ -132,7 +132,7 @@ inline const VarDef *CodeGen::AliasTarget(VarDef *d, Node *init, Node *&path) {
 // handed on -- to a call, which syncs whatever it is handed a stack in, into
 // a value, which is passed to calls the same way or read back out of a field
 // (where it counts again), or to an alias, which stands for what it names.
-inline bool CodeGen::HandedRef(Node *n) {
+GOOSE_IMPL bool CodeGen::HandedRef(Node *n) {
     auto un = Is<Unary>(n);
     return un && un->op == T_BITAND && Is<Ident>(FieldChainRoot(un->child, false));
 }
@@ -142,7 +142,7 @@ inline bool CodeGen::HandedRef(Node *n) {
 // constant, or goes through a reference not held in a variable: a reference
 // field can be rebound, and leads to another stack anyway. With `typed`, an
 // object without a type gives null too.
-inline Node *CodeGen::FieldChainRoot(Node *n, bool typed) {
+GOOSE_IMPL Node *CodeGen::FieldChainRoot(Node *n, bool typed) {
     while (auto d = Is<Dot>(n)) {
         if (!d->IsField() || (typed && !d->obj->exprtype)) return nullptr;
         n = d->obj;
@@ -153,7 +153,7 @@ inline Node *CodeGen::FieldChainRoot(Node *n, bool typed) {
 
 // Every binding of the body that AliasTarget accepts, in source order, so
 // that an alias of an alias resolves to the first one's target.
-inline void CodeGen::FindRefAliases(FnSpec *sp) {
+GOOSE_IMPL void CodeGen::FindRefAliases(FnSpec *sp) {
     for (auto p : sp->params)
         if (auto it = knownrootparams.find(p); it != knownrootparams.end()) refalias[p] = it->second;
     auto bind = [&](VarDef *d, Node *init) {
@@ -203,9 +203,9 @@ inline void CodeGen::FindRefAliases(FnSpec *sp) {
 // Own stacks never meet another class: a caller's expressions cannot name
 // them. Of the rest, no two classes that could share a stack are cached
 // together.
-inline void CodeGen::PlanTopClasses(FnSpec *sp) {
+GOOSE_IMPL void CodeGen::PlanTopClasses(FnSpec *sp) {
     topown = topglob = topcap = topdst = reftops = false;
-    auto &fvs = sinfo[sp].freevars;
+    auto &fvs = SInfo(sp).freevars;
     auto isparam = [&](const VarDef *v) {
         return std::find(sp->params.begin(), sp->params.end(), v) != sp->params.end();
     };
@@ -288,7 +288,7 @@ inline void CodeGen::PlanTopClasses(FnSpec *sp) {
 //    return channel: neither this function's own nor the one a return here
 //    to a function further out constructs into (`farreturn`), a stack this
 //    body cannot place (§7.9).
-inline bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
+GOOSE_IMPL bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     auto rootref = [&](TypeExpr *t) { return t->kind == TY_REF && IsRoot(t->ref->sub); };
     auto hasroots = false, hasfat = false;
     for (auto pt : sp->argtypes) {
@@ -298,7 +298,7 @@ inline bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     // A separately passed component can alias its owner parameter. Keep the
     // shared top in that case; no runtime non-aliasing promise is introduced.
     if (hasroots && hasfat) return false;
-    for (auto fv : sinfo[sp].freevars)
+    for (auto fv : SInfo(sp).freevars)
         if (fv->type && (IsRoot(fv->type) ||
             (fv->type->kind == TY_REF && IsRoot(fv->type->ref->sub)))) return false;
     set<const VarDef *> fatparams, classes;
@@ -323,7 +323,7 @@ inline bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     for (auto pt : sp->argtypes) if (IsResz(pt)) return false;
     for (auto rt : sp->rets) if (IsBytesT(rt)) return false;
     if (fromids.count(sp) || farreturn) return false;
-    for (auto fv : sinfo[sp].freevars)
+    for (auto fv : SInfo(sp).freevars)
         if (fv->reusable || (fv->type && (IsResz(fv->type) || IsFatRef(fv->type))))
             return false;
     auto ok = true;
@@ -377,7 +377,7 @@ inline bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     return ok;
 }
 
-inline void CodeGen::ResetFnState() {
+GOOSE_IMPL void CodeGen::ResetFnState() {
     toporder.clear();
     lenslots.clear();
     growth.clear();
@@ -420,9 +420,10 @@ inline void CodeGen::ResetFnState() {
 // The element-run twin of a spec (C.3): same body compiled to emit raw
 // elements at the destination plus a count, instead of a [len][elems]
 // value. Returns its C name, or "" when the spec cannot have one.
-inline string CodeGen::EnsureEr(FnSpec *sp) {
+GOOSE_IMPL string CodeGen::EnsureEr(FnSpec *sp) {
     auto it = ernames.find(sp);
     if (it != ernames.end()) return it->second;
+    BailIfWorker();
     auto rt = sp->rets.size() == 1 ? sp->rets[0] : nullptr;
     auto ok = rt && rt->kind == TY_ARRAY && rt->arr->akind == A_VAR && sp->body &&
               !fromids.count(sp);
@@ -438,14 +439,14 @@ inline string CodeGen::EnsureEr(FnSpec *sp) {
     auto name = Unique(cat(sinfo[sp].cname, "_er"));
     ernames[sp] = name;
     auto ret = SigRet(sp), params = SigParams(sp, false, true);
-    Append(protos, "static ", FnAttrs(sp), ret, " ", name, "(", params, ");\n");
+    Append(protos, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ");\n");
     erqueue.push_back(sp);
     return name;
 }
 
 // The members of C type ct in order, where a brace initializer of the
 // generated code gives them all; none for any other type.
-inline vector<string> CodeGen::BraceFields(const string &ct) {
+GOOSE_IMPL vector<string> CodeGen::BraceFields(const string &ct) {
     if (ct == "gs_rref") return { "hdr", "stk" };
     if (ct == "gs_rhdr") return { "base", "len" };
     if (slicects.count(ct)) return { "data", "len" };
@@ -454,11 +455,11 @@ inline vector<string> CodeGen::BraceFields(const string &ct) {
 
 // The top-level elements of a brace initializer "{ a, b }", split at the
 // commas outside parentheses, brackets, braces and literals.
-inline vector<string> CodeGen::SplitBraceInit(const string &init) {
+GOOSE_IMPL vector<string> CodeGen::SplitBraceInit(string_view init) {
     vector<string> parts;
-    auto trim = [](string s) {
+    auto trim = [](string_view s) {
         auto b = s.find_first_not_of(' '), e = s.find_last_not_of(' ');
-        return b == string::npos ? string() : s.substr(b, e - b + 1);
+        return b == string_view::npos ? string() : string(s.substr(b, e - b + 1));
     };
     if (init.size() < 2 || init.front() != '{' || init.back() != '}') return parts;
     auto body = init.substr(1, init.size() - 2);
@@ -494,23 +495,31 @@ inline vector<string> CodeGen::SplitBraceInit(const string &init) {
 // a loop body, passed to an inlined callee, is exactly that shape. A local
 // declared at function scope is handled correctly, and every name is
 // unique within its function (Unique2), which is what makes the move safe.
-inline string CodeGen::HoistAggregateDecls(string &b) {
-    static const unordered_set<string> keep = {
+GOOSE_IMPL string CodeGen::HoistAggregateDecls(string &b) {
+    static const unordered_set<string_view> keep = {
         "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
         "uint64_t", "float", "double", "int", "char", "size_t", "void", "return", "goto",
         "break", "continue", "else", "do", "case", "default", "static", "const", "extern",
         "volatile", "register", "unsigned", "signed", "long", "short", "struct", "union",
         "enum", "typedef", "if", "for", "while", "switch",
     };
-    static const unordered_set<string> scalars = {
+    static const unordered_set<string_view> scalars = {
         "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
         "uint64_t", "float", "double", "int", "char", "size_t", "void",
     };
     auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
     string decls, out;
-    out.reserve(b.size());
+    bool modified = false;
     size_t pos = 0;
+    auto ensure_out = [&](size_t line_start) {
+        if (!modified) {
+            modified = true;
+            out.reserve(b.size());
+            out.append(b.data(), line_start);
+        }
+    };
     while (pos < b.size()) {
+        size_t line_start = pos;
         auto nl = b.find('\n', pos);
         if (nl == string::npos) nl = b.size();
         string_view line(b.data() + pos, nl - pos);
@@ -518,19 +527,18 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
         size_t i = 0;
         while (i < line.size() && line[i] == ' ') i++;
         auto indent = i;
-        // So is a loop counter declared in a for: the loop's body would be
-        // a block of its own.
         if (linedirs && line.substr(i, 5) == "for (") {
             auto ts = i + 5, j = ts;
             while (j < line.size() && isid(line[j])) j++;
-            string type(line.substr(ts, j - ts));
+            string_view type = line.substr(ts, j - ts);
             if (!type.empty() && (!keep.count(type) || scalars.count(type)) && j < line.size() &&
                 line[j] == ' ') {
                 auto ns = ++j;
                 while (j < line.size() && isid(line[j])) j++;
-                string name(line.substr(ns, j - ns));
+                string_view name = line.substr(ns, j - ns);
                 if (!name.empty() && !isdigit((unsigned char)name[0]) &&
                     line.substr(j, 3) == " = ") {
+                    ensure_out(line_start);
                     Append(decls, "    ", type, " ", name, ";\n");
                     out.append(line.substr(0, ts));
                     out.append(line.substr(ns));
@@ -541,37 +549,37 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
         }
         auto ts = i;
         while (i < line.size() && isid(line[i])) i++;
-        string type(line.substr(ts, i - ts));
+        string_view type = line.substr(ts, i - ts);
         bool hoist = false;
-        string name, init;
-        // Under -g scalars and pointers move too: a C block that
-        // declares a variable is a lexical block in the debug information,
-        // and a debugger puts a breakpoint location in each block a line's
-        // code passes through, so one Goose line would stop several times.
-        string stars;
+        string_view name, init, stars;
         auto scalar = linedirs && scalars.count(type);
         if (!type.empty() && !isdigit((unsigned char)type[0]) && (!keep.count(type) || scalar) &&
             i < line.size() && line[i] == ' ') {
             i++;
+            auto ss = i;
             if (linedirs)
-                while (i < line.size() && line[i] == '*') stars += '*', i++;
+                while (i < line.size() && line[i] == '*') i++;
+            stars = line.substr(ss, i - ss);
             auto ns = i;
             while (i < line.size() && isid(line[i])) i++;
-            name = string(line.substr(ns, i - ns));
+            name = line.substr(ns, i - ns);
             if (!name.empty() && !isdigit((unsigned char)name[0])) {
                 auto rest = line.substr(i);
                 if (rest == ";") hoist = true;
                 else if (rest.size() > 4 && rest.substr(0, 3) == " = " && rest.back() == ';') {
-                    init = string(rest.substr(3, rest.size() - 4));
+                    init = rest.substr(3, rest.size() - 4);
                     hoist = true;
                 }
             }
         }
         if (!hoist) {
-            out.append(line);
-            out += '\n';
+            if (modified) {
+                out.append(line);
+                out += '\n';
+            }
             continue;
         }
+        ensure_out(line_start);
         Append(decls, "    ", type, " ", stars, name, ";\n");
         if (!init.empty()) {
             out.append(indent, ' ');
@@ -579,13 +587,7 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
                 Append(out, name, " = ", init, ";\n");
                 continue;
             }
-            // A brace initializer of a slice or core reference type gives
-            // every member, and becomes their assignments: TinyCC compiles
-            // a compound literal into a memset call that zeroes it, its
-            // stores, and a copy. The members' values never read the
-            // variable, whose declaration they initialized. Any other one
-            // becomes a compound literal (C99).
-            auto fs = BraceFields(type);
+            auto fs = BraceFields(string(type));
             auto vals = fs.empty() ? vector<string>() : SplitBraceInit(init);
             if (fs.empty() || vals.size() != fs.size()) {
                 Append(out, name, " = (", type, ")", init, ";\n");
@@ -596,7 +598,7 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
             out += '\n';
         }
     }
-    b = out;
+    if (modified) b = std::move(out);
     return decls;
 }
 
@@ -609,7 +611,7 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
 // same text, its integer semantics are spelled out, and runtime.h keeps the
 // C compiler from fusing a multiply and an add into one rounding in any of
 // them, which the wider instruction sets would otherwise let it do.
-inline void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const string &params,
+GOOSE_IMPL void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const string &params,
                                       const string &fnbody, vector<string> &names) {
     // The parameter list is `type name` declarations whose types are
     // typedef names or pointers to them; the names forward the call.
@@ -637,7 +639,7 @@ inline void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const stri
                " static ", ret, " ", versions[lv], "(", params, ") {\n", fnbody,
                "}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE GS_MUL_ADD_BASE\n#endif\n");
     }
-    Append(code, "static ", ret, " ", name, "(", params, ") {\n",
+    Append(code, FnLink(), ret, " ", name, "(", params, ") {\n",
            "#if GS_SIMD >= 1\n    switch (gs_simd_level()) {\n");
     for (int lv = SIMD_LEVELS; lv >= 1; lv--) {
         if (lv > 1) Append(code, "#if GS_SIMD >= ", lv, "\n");
@@ -649,9 +651,9 @@ inline void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const stri
     Append(code, "    }\n#endif\n", fnbody, "}\n\n");
 }
 
-inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
+GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     curspec = sp;
-    curinfo = &sinfo[sp];
+    curinfo = &SInfo(sp);
     emiter = er;
     ResetFnState();
     spexpr = curinfo->needssp ? "gs_sp" : "0";
@@ -712,6 +714,7 @@ inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
             fdstsaves.push_back(cat("gs_fdst_", tid, "_", i, " = ", sav, ";"));
         }
     }
+    if (ast.cttick) L("GS_CT_TICK();");
     // A coroutine's parameters are read out of the frame before the switch
     // that continues the body, by every resume.
     auto entered = !sp->sf->coro;
@@ -755,9 +758,16 @@ inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     // The element-run twin is the same body: the larger count of the two.
     stackown[sp] = std::max(stackown[sp], stkmax);
     // The regions and the markers resolve now that every stack this body
-    // grows, and where it grows it, is known.
-    auto plan = PlanTopCaches();
-    auto bodyout = ExpandTopMarkers(body, plan);
+    // grows, and where it grows it, is known. Fast-path functions with no
+    // stack-top markers to avoid redundant full-body scans/copies.
+    TopCachePlan plan;
+    string bodyout;
+    if (toporder.empty() && lenslots.empty() && body.find("@@gs") == string::npos) {
+        bodyout = std::move(body);
+    } else {
+        plan = PlanTopCaches();
+        bodyout = ExpandTopMarkers(body, plan);
+    }
     assert(bodyout.find("@@gs") == string::npos);
     auto decls = HoistAggregateDecls(bodyout);
     if (sp->sf->coro) {
@@ -781,16 +791,24 @@ inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
         Append(fnbody, "    uint8_t *", p.second, " = ", gnames[p.first], ".base;\n");
     fnbody += bodyout;
     auto name = er ? ernames[sp] : curinfo->cname;
+    // The thunks of the par fors in it go before it, between functions.
+    auto thunk_begin = code.size();
+    if (!parthunks.empty()) {
+        Append(code, parthunks);
+        parthunks.clear();
+    }
     // Where the function lies in the C, for MergeSpecs, taken once its
     // result type is: nothing emitted for that belongs to the function.
     // Under -g its #line directives lie within it, so a merged-away copy
     // takes its own along.
     auto ret = SigRet(sp);
     if (linedirs) MapFunction(sp, name);
-    SpecText st { sp, er, code.size(), 0, { name } };
+    SpecText st { sp, er, thunk_begin, code.size(), 0, { name } };
     LineDir(code, sp->sf->line);
-    if (sp->sf->issimd) EmitSimdVersions(sp, name, params, fnbody, st.names);
-    else Append(code, "static ", FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
+    if (sp->sf->issimd) {
+        BailIfWorker();
+        EmitSimdVersions(sp, name, params, fnbody, st.names);
+    } else Append(code, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
                 "}\n\n");
     if (linedirs) Append(code, LINE_RESET, "\n");
     st.end = code.size();
@@ -811,7 +829,7 @@ inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
 // relative references -- leaving the value to gs_init_globals. A global
 // that is static data itself stands for its initializer, spelled out
 // again, since a C initializer cannot read another object.
-inline bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out) {
+GOOSE_IMPL bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out) {
     if (!n || !t || !IsFix(t) || HasRelRef(t)) return false;
     if (auto id = Is<Ident>(n)) {
         auto it = id->vdef ? gstatic.find(id->vdef) : gstatic.end();
@@ -858,6 +876,7 @@ inline bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out) {
                 if (si->st->fields[fi].ispad) continue;   // Pads zero-fill.
                 string fx;
                 if (!StaticInitX(sl->InitFor((int)fi), si->ftypes[fi], fx)) return false;
+                if (ZeroField(si->ftypes[fi])) continue;   // No member to initialize.
                 Append(s, any ? ", " : "", ".", Sanitize(si->st->fields[fi].name),
                        " = ", fx);
                 any = true;
@@ -897,7 +916,7 @@ inline bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out) {
     }
 }
 
-inline void CodeGen::EmitGlobalDecls() {
+GOOSE_IMPL void CodeGen::EmitGlobalDecls() {
     for (auto g : ast.globals) {
         for (size_t di = 0; di < g->defs.size(); di++) {
             auto d = g->defs[di];
@@ -975,7 +994,7 @@ inline void CodeGen::EmitGlobalDecls() {
     }
 }
 
-inline void CodeGen::InitGlobalValue(VarDef *d, Node *init) {
+GOOSE_IMPL void CodeGen::InitGlobalValue(VarDef *d, Node *init) {
     if (IsRoot(d->type)) {
         auto sl = Is<StructLit>(init);
         assert(sl && sl->sinst->st->isroot);
@@ -1006,7 +1025,7 @@ inline void CodeGen::InitGlobalValue(VarDef *d, Node *init) {
     }
 }
 
-inline void CodeGen::EmitGlobalInit() {
+GOOSE_IMPL void CodeGen::EmitGlobalInit() {
     curspec = nullptr;
     curinfo = nullptr;
     ResetFnState();
@@ -1040,22 +1059,22 @@ inline void CodeGen::EmitGlobalInit() {
 
 // x, a pure expression, as a value of index or bound type t: checked below
 // (at most, for a bound) the length of the array t names (§3.11).
-inline string CodeGen::IndexTypeCheck(const string &x, TypeExpr *t, Line ln) {
+GOOSE_IMPL string CodeGen::IndexTypeCheck(const string &x, TypeExpr *t, Line ln) {
     auto n = GlobalLenLv(t->ix->arr);
     if (!t->ix->upto) return cat("GS_IDX(", x, ", ", n, ", ", LocArgs(ln), ")");
-    return cat("((uint64_t)(", x, ") <= (uint64_t)(", n, ") ? (", x, ") : (gs_idxfail((int64_t)(",
+    return cat("(GS_LIKELY((uint64_t)(", x, ") <= (uint64_t)(", n, ")) ? (", x, ") : (gs_idxfail((int64_t)(",
                x, "), (", n, "), ", LocArgs(ln), "), (int64_t)0))");
 }
 
 // A resizable global's receiving lvalue: its header's count, or the
 // whole frame object. For a fixed-size global array (index types), its
 // compile-time length constant.
-inline string CodeGen::GlobalLenLv(VarDef *d) {
+GOOSE_IMPL string CodeGen::GlobalLenLv(VarDef *d) {
     if (d->type && IsArrayKind(d->type, A_FIXED)) return IntStr(ArrSize(d->type->arr));
     return RzLenLv(d->type, gnames[d]);
 }
 
-inline void CodeGen::InitGlobalStack(VarDef *d) {
+GOOSE_IMPL void CodeGen::InitGlobalStack(VarDef *d) {
     auto stk = gstks[d];
     globalregions++;
     L("gs_stack_init(", stk, ");");
@@ -1076,14 +1095,14 @@ inline void CodeGen::InitGlobalStack(VarDef *d) {
     }
 }
 
-inline void CodeGen::EmitProgramInit() {
+GOOSE_IMPL void CodeGen::EmitProgramInit() {
     Append(data, "static int gs_program_initialized;\n");
     // What an export's wrapper admits a call on (§7.11): 0 on a thread other
     // than the one the program started on, 1 there while no Goose code runs,
     // 2 while Goose code runs on the thread. Only 1 does: the export enters
     // at gs_sp 0, over stacks whose tops running Goose code may hold in
     // locals, and on a worker's block it may not even have its stacks.
-    Append(data, "static GS_TLS int gs_entry_state;\n");
+    Append(data, "#ifndef gs_entry_state\nstatic GS_TLS int gs_entry_state;\n#endif\n");
     // Every function is emitted by now, so the counts are final: the main
     // program's stacks, and the most regions it and any one worker hold.
     // The worker thunks follow, each opening its program's block.
@@ -1145,14 +1164,14 @@ inline void CodeGen::EmitProgramInit() {
 }
 
 // The statement that runs fn main(), or nothing for a library without one.
-inline string CodeGen::MainCall() {
+GOOSE_IMPL string CodeGen::MainCall() {
     auto mainsf = ast.MainFunction();
     if (!mainsf || mainsf->specs.empty() || !sinfo.count(mainsf->specs[0])) return "";
     auto &mi = sinfo[mainsf->specs[0]];
     return cat("    ", mi.cname, "(", mi.needssp ? "0" : "", ");\n");
 }
 
-inline void CodeGen::EmitExports() {
+GOOSE_IMPL void CodeGen::EmitExports() {
     auto hostexport = sharedlibrary
         ? "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n" : "";
     auto refusal = false;
@@ -1230,7 +1249,7 @@ inline void CodeGen::EmitExports() {
     }
 }
 
-inline string CodeGen::ExportHeader() {
+GOOSE_IMPL string CodeGen::ExportHeader() {
     // The scalar aliases as the runtime defines them (runtime.h), which the
     // exported signatures and the type definitions spell their scalars by;
     // a host's unit that has them already may repeat them.
@@ -1258,7 +1277,7 @@ inline string CodeGen::ExportHeader() {
     return header;
 }
 
-inline void CodeGen::EmitMain() {
+GOOSE_IMPL void CodeGen::EmitMain() {
     // The raise is the runtime's, before gs_program_init records the stack
     // bounds. On Linux the generated main is what a built executable runs;
     // a JIT run of this same main does it again, after goose's own main.

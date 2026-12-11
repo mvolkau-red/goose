@@ -116,10 +116,18 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_MAX_STACKS 1024
 #endif
 #ifndef GS_STACK_RESERVE
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_RESERVE (4ull << 20)     /* Fixed partition per stack on WASI (wasm32). */
+#else
 #define GS_STACK_RESERVE (2048ull << 20)  /* Address space reserved per stack. */
 #endif
+#endif
 #ifndef GS_STACK_GAP
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_GAP 0ull
+#else
 #define GS_STACK_GAP (1ull << 20)   /* Unmapped tail so runaway growth aborts. */
+#endif
 #endif
 /* The address space the program means to spend on data stack regions over
    every thread program at once, which is what caps hardware_threads()
@@ -127,7 +135,11 @@ typedef double gs_f64 GS_ALIGN1;
    worker's. Not enforced at reservation; what the platform refuses is
    retried smaller (gs_reserve_region). */
 #ifndef GS_STACK_BUDGET
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_BUDGET (1024ull << 20)
+#else
 #define GS_STACK_BUDGET (32ull << 40)
+#endif
 #endif
 #ifndef GS_STACK_STATS
 #define GS_STACK_STATS 0    /* 1: each thread program reports its stack use as it ends. */
@@ -142,9 +154,18 @@ typedef double gs_f64 GS_ALIGN1;
 #ifdef _MSC_VER
 #define GS_NORETURN __declspec(noreturn)
 #define GS_NOINLINE __declspec(noinline)
+#define GS_LIKELY(x) (x)
+#define GS_UNLIKELY(x) (x)
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#define GS_NORETURN __attribute__((noreturn, cold, noinline))
+#define GS_NOINLINE __attribute__((noinline))
+#define GS_LIKELY(x) __builtin_expect(!!(x), 1)
+#define GS_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define GS_NORETURN __attribute__((noreturn))
 #define GS_NOINLINE __attribute__((noinline))
+#define GS_LIKELY(x) (x)
+#define GS_UNLIKELY(x) (x)
 #endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
@@ -156,7 +177,7 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_INLINE inline
 #endif
 
-#if GS_NEED_THREADS
+#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 #ifdef _MSC_VER
 #define GS_TLS __declspec(thread)
 #else
@@ -229,6 +250,12 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
 /* Growth from the data stack whose top is `at` that no region could hold,
    reported as the fault handler reports an overrun into the guard gap. */
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
+/* Where the columns of an array of an soa struct go (runtime_impl.h). */
+GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int write);
+/* The arrays a trim_memory below this call may find live (runtime_impl.h). */
+GS_API int gs_cols_mark(void);
+GS_API void gs_cols_note(const void *h);
+GS_API void gs_cols_release(int mark);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
 GS_API GS_NORETURN void gs_divfail(const char *file, int line);
 GS_API GS_NORETURN void gs_divovf(const char *file, int line);
@@ -250,8 +277,8 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
    one the C compiler knows does not return, also where gs_idxfail is in the
    runtime object. */
 #define GS_IDX(i, n, f, l) \
-    ((uint64_t)(i) < (uint64_t)(n) ? (i) \
-                                   : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
+    (GS_LIKELY((uint64_t)(i) < (uint64_t)(n)) ? (i) \
+                                              : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
 
 /* Statically unreachable spots (e.g. an ADT tag no variant matches): checked
    in debug builds, an optimizer hint in release. */
@@ -263,6 +290,19 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
 #define GS_UNREACHABLE(f, l) __builtin_unreachable()
 #else
 #define GS_UNREACHABLE(f, l) ((void)0)
+#endif
+
+/* The compiler's word on a loop (CodeGen::IterationsIndependent): no iteration
+   reads what another stores, so the C compiler need not check for it. Put on
+   the line before the `for`. */
+#if defined(__clang__)
+#define GS_IVDEP _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(_MSC_VER)
+#define GS_IVDEP __pragma(loop(ivdep))
+#elif defined(__GNUC__) && !defined(__TINYC__)
+#define GS_IVDEP _Pragma("GCC ivdep")
+#else
+#define GS_IVDEP
 #endif
 
 /* A coroutine's resume jumps into the middle of its function, where every C
@@ -286,7 +326,7 @@ static GS_NOINLINE void gs_coro_scribble(void) {
    highest level built: 0 just the baseline, 1 adds an AVX2 version (with
    FMA, BMI1, BMI2, LZCNT and POPCNT, which the check below asks for one by
    one), 2 an AVX-512 one as well (F, BW, CD, DQ and VL: x86-64-v4). The
-   versions are built by clang on x86-64, through its target attribute and
+   versions are built by clang and gcc on x86-64, through their target attribute and
    inline assembly for cpuid; the contraction pragma above keeps their float
    results the baseline's, though both have FMA: only math's mul_add uses
    it (GS_MUL_ADD_MODE, below). Elsewhere the versions are left out, and so
@@ -323,7 +363,7 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #define GS_VEC 0
 #endif
 
-#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
+#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
 #ifndef GS_SIMD
 #define GS_SIMD 2
 #endif
@@ -552,13 +592,13 @@ static int gs_memeq(const void *a, const void *b, size_t n) {
    narrow signed division, which also checks that the quotient fits (-128 /
    -1 in i8), is a function. */
 #define GS_DIVU(T, a, b, f, l) \
-    ((T)(b) ? (T)((T)(a) / (T)(b)) : (gs_divfail((f), (l)), (T)0))
+    (GS_LIKELY((T)(b) != 0) ? (T)((T)(a) / (T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_MODU(T, a, b, f, l) \
-    ((T)(b) ? (T)((T)(a) % (T)(b)) : (gs_divfail((f), (l)), (T)0))
+    (GS_LIKELY((T)(b) != 0) ? (T)((T)(a) % (T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_DIVS(T, a, b, f, l) \
-    ((T)(b) ? (T)((int64_t)(T)(a) / (int64_t)(T)(b)) : (gs_divfail((f), (l)), (T)0))
+    (GS_LIKELY((T)(b) != 0) ? (T)((int64_t)(T)(a) / (int64_t)(T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_MODS(T, t, a, b, f, l) \
-    ((T)(b) == 0 ? (gs_divfail((f), (l)), (T)0) \
+    (GS_UNLIKELY((T)(b) == 0) ? (gs_divfail((f), (l)), (T)0) \
      : (T)(((t) = (int64_t)(T)(a) % (int64_t)(T)(b)) < 0 \
                ? (t) + ((T)(b) < 0 ? -(int64_t)(T)(b) : (int64_t)(T)(b)) : (t)))
 
@@ -574,14 +614,14 @@ static int gs_memeq(const void *a, const void *b, size_t n) {
 #define gs_mod_i16(t, a, b, f, l) GS_MODS(int16_t, t, a, b, f, l)
 #define gs_mod_i32(t, a, b, f, l) GS_MODS(int32_t, t, a, b, f, l)
 #define gs_div_i64(a, b, f, l) \
-    ((int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
-     : (int64_t)(a) == INT64_MIN && (int64_t)(b) == -1 ? (gs_divovf((f), (l)), (int64_t)0) \
+    (GS_UNLIKELY((int64_t)(b) == 0) ? (gs_divfail((f), (l)), (int64_t)0) \
+     : GS_UNLIKELY((int64_t)(a) == INT64_MIN && (int64_t)(b) == -1) ? (gs_divovf((f), (l)), (int64_t)0) \
      : (int64_t)(a) / (int64_t)(b))
 /* i64.min % -1 would trap, and is exactly 0 as every x % -1 is; |b| is
    unsigned, so a divisor of i64.min (unrepresentable negated) works. */
 #define gs_mod_i64(t, a, b, f, l) \
-    ((int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
-     : (int64_t)(b) == -1 ? (int64_t)0 \
+    (GS_UNLIKELY((int64_t)(b) == 0) ? (gs_divfail((f), (l)), (int64_t)0) \
+     : GS_UNLIKELY((int64_t)(b) == -1) ? (int64_t)0 \
      : ((t) = (int64_t)(a) % (int64_t)(b)) < 0 \
          ? (int64_t)((uint64_t)(t) + ((int64_t)(b) < 0 ? 0u - (uint64_t)(int64_t)(b) \
                                                        : (uint64_t)(int64_t)(b))) \
@@ -857,7 +897,12 @@ static uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) {
    range take the wrap, out of line. */
 static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
     if (!(d > -INFINITY && d < INFINITY)) return 0;
+#if defined(__TINYC__) && defined(_WIN32)
+    double td = d >= 0.0 ? floor(d) : ceil(d);
+    d = fmod(td, 18446744073709551616.0);
+#else
     d = fmod(trunc(d), 18446744073709551616.0);
+#endif
     if (d < 0) d += 18446744073709551616.0;
     return (int64_t)(uint64_t)d;
 }
@@ -1002,6 +1047,24 @@ GS_API uint8_t gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len,
                                const char *file, int line);
 GS_API void gs_free_msg(uint8_t *msg);
 
+/* par for (runtime_threads.h): runs fn(env, a, b) over the chunks [a, b) of
+   [lo, hi) on the pool, a boundary a multiple of `grain` where it is not lo or
+   hi, and returns when every chunk is done. Where the pool has no thread
+   (GOOSE_THREADS=1) or the backend no threads (TinyCC, wasm), one call over
+   the whole range does it. */
+#if GS_NEED_THREADS && (!defined(__TINYC__) || defined(GS_SEPARATE_RUNTIME)) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t lo, int64_t hi,
+                       int64_t grain);
+GS_API int64_t gs_par_for_c(void (*fn)(void *, int64_t, int64_t, int64_t), void *env, int64_t lo,
+                            int64_t hi, int64_t grain);
+#define GS_PAR_FOR(fn, env, lo, hi, grain) gs_par_for((fn), (env), (lo), (hi), (grain))
+#define GS_PAR_FOR_C(fn, env, lo, hi, grain) gs_par_for_c((fn), (env), (lo), (hi), (grain))
+#else
+#define GS_PAR_FOR(fn, env, lo, hi, grain) (fn)((env), (lo), (hi))
+#define GS_PAR_FOR_C(fn, env, lo, hi, grain) \
+    ((lo) < (hi) ? ((fn)((env), 0, (lo), (hi)), (int64_t)1) : (int64_t)0)
+#endif
+
 /* One queue per flat element type the program uses (the compiler emits a
    gs_queue global per type, which main sets up before anything can use it).
    Values are contiguous byte images: gs_qget, gs_qwait and gs_qpoll return a
@@ -1011,6 +1074,7 @@ GS_API void gs_free_msg(uint8_t *msg);
 typedef struct gs_qnode {
     struct gs_qnode *next;
     int64_t size;
+    const void *tag;   /* a mailbox message's type: the address of its type's gs_queue; NULL in a queue */
     /* Value bytes follow the header. */
 } gs_qnode;
 
@@ -1027,11 +1091,57 @@ GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line);
    use it (goose_exit); gs_qinit makes it again. */
 GS_API void gs_qfree(gs_queue *q);
 
+/* Mailboxes (docs/design/addressed_queues.md): a queue of each worker, and of
+   main (worker -1), that holds messages of any type. `q` is the type's queue
+   variable, used for its address as the message's type and for its limit. A
+   get returns what gs_qget, gs_qwait and gs_qpoll do, from the caller's own
+   mailbox. gs_mput is 0, queueing nothing, when the worker is not running or
+   the mailbox holds the type's limit; gs_mput_all is the number of running
+   workers but the caller that got a copy. */
+GS_API uint8_t gs_mput(int64_t worker, gs_queue *q, const void *data, int64_t size);
+GS_API int64_t gs_mput_all(gs_queue *q, const void *data, int64_t size);
+GS_API gs_qnode *gs_mget(gs_queue *q);
+GS_API gs_qnode *gs_mwait(gs_queue *q, int64_t ms);
+GS_API gs_qnode *gs_mpoll(gs_queue *q);
+/* The caller's worker id, -1 in main; and a descriptor that is readable while
+   the caller's mailbox is not empty (-1 where there is none). */
+GS_API int64_t gs_worker_id(void);
+GS_API int64_t gs_mail_fd(void);
+
+/* Host-side TLS slot for backends without native ELF/COFF TLS sections
+   (TinyCC JIT and TinyCC object files linking the separate runtime). */
+typedef struct {
+    gs_stack *stks;
+    int64_t nstks;
+    void *gl;
+    int32_t rf;
+    int entry_state;
+} gs_prog_tls;
+
+GS_API gs_prog_tls *gs_tls_state(void);
+
 #ifndef GS_RUNTIME_OBJECT
 
 /* The current thread program's stack block: every stack the compiler
    counted for it, reserved as the program starts (gs_stack_block).
    gs_sp-relative indices resolve through it. */
+#if defined(__TINYC__) && GS_NEED_THREADS && defined(GS_SEPARATE_RUNTIME)
+#define gs_stks        (gs_tls_state()->stks)
+#define gs_nstks       (gs_tls_state()->nstks)
+#define gs_gl          (gs_tls_state()->gl)
+#define gs_rf          (gs_tls_state()->rf)
+#define gs_entry_state (gs_tls_state()->entry_state)
+#elif defined(GS_MULTI_TU)
+#ifdef GS_MAIN_TU
+GS_TLS gs_stack *gs_stks;
+GS_TLS int64_t gs_nstks;
+GS_TLS void *gs_gl;
+#else
+extern GS_TLS gs_stack *gs_stks;
+extern GS_TLS int64_t gs_nstks;
+extern GS_TLS void *gs_gl;
+#endif
+#else
 static GS_TLS gs_stack *gs_stks;
 static GS_TLS int64_t gs_nstks;
 
@@ -1041,6 +1151,7 @@ static GS_TLS int64_t gs_nstks;
    at spawn like the arguments (11.2). No global is shared between program
    instances; the only C statics a program shares are read-only ones. */
 static GS_TLS void *gs_gl;
+#endif
 
 /* The aligned allocators the chunks come from. Windows: the CRT's
    _aligned_malloc, whose base _aligned_free takes back -- msvcrt exports
@@ -1122,7 +1233,7 @@ static void gs_rt_stats(void) {
 #endif
 }
 
-#if GS_NEED_THREADS
+#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 /* A worker's thread program: its entry thunk opens the stack block, whose
    count the compiler knows, and allocates the globals instance. */
 static void gs_thread_run(void (*entry)(uint8_t *), uint8_t *args) {
@@ -1304,6 +1415,7 @@ GS_API int64_t gs_fmt_quoted(uint8_t *dst, const uint8_t *s, int64_t n);
 
 /* print(...) (§3.7): the whole line, rendered first, in one write. */
 GS_API void gs_out_bytes(const uint8_t *p, int64_t len);
+GS_API void gs_err_bytes(const uint8_t *p, int64_t len);
 
 /* Byte search behind std's find_any and find_pair (runtime_impl.h): the
    first i < n with p[i] in the set, or with p[i] in a and p[i + d] in b
@@ -1311,3 +1423,24 @@ GS_API void gs_out_bytes(const uint8_t *p, int64_t len);
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set);
 GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t d,
                             const void *b);
+GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set);
+
+/* Cache-line prefetch hints behind prefetch_read / prefetch_write. */
+static inline void gs_prefetch_read(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __builtin_prefetch(p, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}
+static inline void gs_prefetch_write(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __builtin_prefetch(p, 1, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}

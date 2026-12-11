@@ -185,11 +185,7 @@ inline string SymbolTableSource(const string &pkgname, const vector<string> &nam
 // the values an extern fn passes that it cannot spell itself, a builder's
 // gs_rref (spec §7.10). Every native part's C finds it in the part's build
 // directory, under include/.
-inline string GooseHeader() {
-    for (auto &rf : runtime_files)
-        if (string_view(rf.name) == "goose.h") return string(rf.text);
-    return {};
-}
+inline string GooseHeader() { return string(RuntimeFileText("goose.h")); }
 
 inline string NativeIncludeDir(const NativeBuild &out) { return cat(out.dir, "/include"); }
 
@@ -662,7 +658,9 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
             throw CompileError { cat("cannot write ", symsrc) };
         // Warnings off: a C library's function declared `void f(void)` here
         // is what the compiler knows as a builtin with another shape.
+        // Disable LTO on the generated symbol table so linkers never strip stubs (#510).
         vector<string> symflags = { msvc ? "/w" : "-w" };
+        if (!msvc) symflags.push_back("-fno-lto");
         #ifndef _WIN32
             if (!msvc) symflags.push_back("-fPIC");
         #endif

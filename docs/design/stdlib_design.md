@@ -460,7 +460,7 @@ fn reverse<T>(xs: T[:])
 fn sort<T>(xs: T[:])                             // by <
 fn sort<T, F>(xs: T[:])                          // by F(a, b); unstable, in place, no allocation
 fn stable_sort<T>(xs: T[:])
-fn stable_sort<T, F>(xs: T[:])                   // natural merge sort; one temporary of xs.len elements
+fn stable_sort<T, F>(xs: T[:])                   // stable partition and merge sort; one temporary of xs.len elements
 fn to_lower(s: u8[:])                            // ASCII, in place
 fn to_upper(s: u8[:])
 ```
@@ -498,24 +498,35 @@ exploit, and such input takes about two thirds of the time of random input.
 The old quicksort's well-predicted scans took half the new time on it (200k
 elements: 1.6 ms against 0.8 ms; random input 2.5 ms against 8.3 ms).
 
-`stable_sort` is a natural merge sort. One pass splits the input into runs
-that are in order: it reverses strictly descending runs and extends runs
-shorter than 16 by insertion sort. If the input is a single run, the sort
-ends there. The ends of the runs are stored in an `i64[>..]`. Each pass then
-merges neighboring pairs of runs between `xs` and a `T[>..]` temporary on a
-fresh data stack (a stack index, not an allocation). The passes alternate
-direction, so that no pass has to copy back.
+`stable_sort` partitions as fluxsort does, and merge sorts the small ranges
+that come out. A run check first ends the sort for input that is in order or
+strictly descending (reversed in place), and 20 or fewer elements are
+insertion sorted. Otherwise the whole input goes through a `T[>..]` temporary
+of `xs.len` elements on a fresh data stack (a stack index, not an allocation).
+A range longer than 96 is partitioned around a median pivot: every element
+is stored both to the next place on the front of the range and to the
+temporary, the count of the elements that do not go after the pivot says
+which store stays, and the temporary is copied behind the front ones. The
+partition does not branch on the comparisons. A pivot that is the greatest of its range takes
+a second partition that puts the elements equal to it aside, done, so that
+many equal keys cost linear passes. The smaller part is split on and the
+larger waits on a stack of ranges.
 
-A merge of two runs that are
-already in order just copies them. Otherwise each merge step either
-branches on the comparison or uses conditional moves to select the element
-and the side. A merge branches when the previous merge switched between its
-runs on fewer than one step in four. This is because a branch on random
-input mispredicts about every other step, while on structured input a
-predicted branch lets the comparisons overlap. That matters most for a
-comparator that loads what it compares (BWT's rank pairs: 3.7x between the
-two forms on its unsorted rounds, against 1.5x the other way on random
-integers).
+A range of 96 or fewer elements, and a range still being split 2 log2(n)
+rounds deep (so that the worst case stays O(n log n)), is merge sorted:
+blocks of 32 by insertion, then passes that merge neighboring blocks
+between the range and the temporary, so that no pass copies back. A merge
+fills its output from both ends at once, which gives two independent chains
+of comparisons, and selects each element by an index and a 0 or 1 where a
+branch would mispredict about every other step on random input. A merge of
+runs already in order just copies them, and 8 elements in a row from one
+side that go before or after all of the other side's are copied at once.
+Input with few descents among 256 evenly sampled adjacent pairs is mostly in
+order: it skips the partitions and takes the merge sort whole.
+
+The copy back from the temporary into `xs` moves elements from a local into
+a parameter's storage, which the lifetime check allows for slices that each
+may be either (§9.2), so `stable_sort` hands its sort two such slices.
 
 Both sorts leave a permutation of the input, whatever the comparator
 returns. Every index stays in range however the comparisons come out, so a

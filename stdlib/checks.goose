@@ -1,0 +1,323 @@
+// Built-in Stage 2 `#check #run` whole-program checks built purely on Stage 1
+// flat SoA reflection tables (`stdlib/comptime.goose`).
+//
+// Usage:
+//   #import checks;
+//   #check #run checks::must_use();
+//   #check #run checks::forbid_effects("domain/", EFFECT_IMPURE);
+//   #check #run checks::api_diff(baseline_snapshot);
+
+import std;
+import comptime;
+
+namespace checks;
+
+pure fn path_contains(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len == 0 { return true; }
+    if hay.len < needle.len { return false; }
+    var i: i64 = 0;
+    while i + needle.len <= hay.len {
+        var ok = true;
+        for j in 0..needle.len {
+            let a = if hay[i + j] == '\\' { '/' } else { hay[i + j] };
+            let b = if needle[j] == '\\' { '/' } else { needle[j] };
+            if a != b { ok = false; break; }
+        }
+        if ok { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// 1. `@must_use`: reports an error whenever a non-void call to a `@must_use`
+//    function discards its return value.
+fn must_use() {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+
+    var is_mu: bool[>..] = [];
+    is_mu.resize(fns.len, false);
+    for n in notes {
+        if decl_str(pool, n.name) == "must_use" {
+            let owner = decl_str(pool, n.owner);
+            for i in 0..fns.len {
+                if decl_str(pool, fns[i].name) == owner { is_mu[i] = true; }
+            }
+        }
+    }
+
+    for e in edges {
+        if e.discarded != 0 && e.callee >= 0 && e.callee < is_mu.len && is_mu[e.callee] {
+            check_error(decl_str(pool, e.file), e.line,
+                        str("@must_use return value of `", decl_str(pool, fns[e.callee].name), "` is discarded"));
+        }
+    }
+}
+
+// 2. Module effect `forbids`: rejects any function whose source path contains
+//    `file_substr` if it exhibits `forbidden_kind` (`EFFECT_IMPURE`,
+//    `EFFECT_EXTERN`, `EFFECT_TRUSTED`, `EFFECT_THREAD`).
+fn forbid_effects(file_substr: const u8[:], forbidden_kind: i64) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let effs = decl_effects();
+
+    for ef in effs {
+        if ef.kind != forbidden_kind { continue; }
+        if ef.fn_ < 0 || ef.fn_ >= locs.len { continue; }
+        let fn_file = decl_str(pool, locs[ef.fn_].file);
+        if (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if !path_contains(fn_file, file_substr) { continue; }
+        check_error(decl_str(pool, ef.file), ef.line,
+                    str("forbidden effect (", decl_str(pool, ef.detail), ") in `",
+                        decl_str(pool, fns[ef.fn_].name), "` under module filter `", file_substr, "`"));
+    }
+}
+
+// 3. Public API diff: formats a deterministic non-stdlib API signature snapshot
+//    and reports any baseline signature line that was removed or changed.
+fn format_api_snapshot(out: u8[>..]&) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let params = decl_params();
+    let rets = decl_rets();
+
+    for i in 0..fns.len {
+        if i >= locs.len { continue; }
+        if (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let nm = decl_str(pool, fns[i].name);
+        if nm == "main" || (nm.len >= 4 && nm[..4] == "__gs") { continue; }
+        format(out, "fn ", nm, "(");
+        var first = true;
+        for p in params {
+            if p.fn_ == i {
+                if !first { out.append(", "); }
+                first = false;
+                out.append(decl_str(pool, p.ty));
+            }
+        }
+        out.append(")");
+        var rfirst = true;
+        for r in rets {
+            if r.fn_ == i {
+                if rfirst { out.append(" -> "); rfirst = false; } else { out.append(", "); }
+                out.append(decl_str(pool, r.ty));
+            }
+        }
+        out.push('\n');
+    }
+}
+
+// 3b. Coroutine frame size budget: fails compilation if any `coro fn` frame exceeds `max_bytes`.
+fn max_coro_frame(max_bytes: i64) {
+    let pool = decl_pool();
+    let layouts = decl_layouts();
+    for row in layouts {
+        if (row.is_soa & LAYOUT_CORO) == 0 { continue; }
+        if row.size > max_bytes {
+            check_error("<checks>", 1,
+                        str("coro frame `", decl_str(pool, row.owner), "` is ", row.size,
+                            " bytes, exceeding max_coro_frame(", max_bytes, ")"));
+        }
+    }
+}
+
+fn api_diff(baseline: const u8[:]) {
+    var current: u8[>..] = [];
+    format_api_snapshot(current);
+    each_split(baseline, '\n') { raw_line =>
+        let line = if raw_line.len > 0 && raw_line[raw_line.len - 1] == '\r' { raw_line[..raw_line.len - 1] } else { raw_line };
+        if line.len > 0 {
+            var found = false;
+            each_split(current, '\n') { cur_line =>
+                if cur_line == line { found = true; }
+            };
+            if !found {
+                check_error("<api-diff>", 1, str("breaking API change: missing or modified signature `", line, "`"));
+            }
+        }
+    };
+}
+
+// 4. Bounded queue/mailbox `@must_use`: flags discarded `mput(...)` / `qput(...)`
+//    bool return values (which silently drop messages when bounded by `qlimit`).
+fn must_use_queues() {
+    let pool = decl_pool();
+    let locs = decl_fn_locs();
+    let nodes = decl_body_nodes();
+    for bn in nodes {
+        if bn.kind != 1 { continue; }
+        if bn.fn_ < 0 || bn.fn_ >= locs.len { continue; }
+        if (locs[bn.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let tgt = decl_str(pool, bn.target);
+        if (starts_with(tgt, "mput:") || starts_with(tgt, "qput:")) && ends_with(tgt, "!discard") {
+            let op = if starts_with(tgt, "mput:") { "mput" } else { "qput" };
+            check_error(decl_str(pool, locs[bn.fn_].file), bn.line,
+                        str("@must_use return value of bounded `", op, "` is discarded"));
+        }
+    }
+}
+
+// 5. Mailbox payload consistency: verifies every `mput` payload type `T` has a
+//    matching `mget<T>` or `mpoll<T>` receiver in some function of the program.
+fn mailbox_types() {
+    let pool = decl_pool();
+    let locs = decl_fn_locs();
+    let nodes = decl_body_nodes();
+    for bn in nodes {
+        if bn.kind != 1 { continue; }
+        if bn.fn_ < 0 || bn.fn_ >= locs.len { continue; }
+        if (locs[bn.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let tgt = decl_str(pool, bn.target);
+        if !starts_with(tgt, "mput:") { continue; }
+        var ty = tgt[5..];
+        if ends_with(ty, "!discard") { ty = ty[..ty.len - 8]; }
+        if ty.len == 0 { continue; }
+        var matched = false;
+        for r in nodes {
+            if r.kind != 1 { continue; }
+            let rt = decl_str(pool, r.target);
+            if starts_with(rt, "mget:") && rt[5..] == ty { matched = true; break; }
+            if starts_with(rt, "mpoll:") && rt[6..] == ty { matched = true; break; }
+        }
+        if !matched {
+            check_error(decl_str(pool, locs[bn.fn_].file), bn.line,
+                        str("mput sends `", ty, "` which no function receives via mget<", ty, "> or mpoll<", ty, ">"));
+        }
+    }
+}
+
+pure fn base_name(s: const u8[:]) -> const u8[:] {
+    var start: i64 = 0;
+    var i:     i64 = 0;
+    while i + 1 < s.len {
+        if s[i] == ':' && s[i + 1] == ':' { start = i + 2; i += 2; continue; }
+        i += 1;
+    }
+    return s[start..];
+}
+
+// 6. Event-loop handler non-blocking lint: rejects blocking I/O / sleep calls inside
+//    functions whose unqualified name starts with `handler_prefix` (e.g. "handle_")
+//    or that carry `@<note_name>` / typed note `<note_name>` (e.g. "web::Route"), in O(fns + edges).
+fn forbid_blocking_in_handlers(handler_prefix: const u8[:], note_name: const u8[:] = "") {
+    let pool = decl_pool();
+    let locs = decl_fn_locs();
+    let fns = decl_fns();
+    var is_handler: bool[>..] = [];
+    is_handler.resize(fns.len, false);
+    if handler_prefix.len > 0 {
+        for i in 0..fns.len {
+            if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+            if starts_with(base_name(decl_str(pool, fns[i].name)), handler_prefix) {
+                is_handler[i] = true;
+            }
+        }
+    }
+    if note_name.len > 0 {
+        var owners: (const u8[:])[>..] = [];
+        for n in decl_notes() {
+            if decl_str(pool, n.name) == note_name {
+                let ow = decl_str(pool, n.owner);
+                if ow.len > 0 { owners.push(ow); }
+            }
+        }
+        for nv in decl_note_vals() {
+            if decl_str(pool, nv.type_name) == note_name {
+                let ow = decl_str(pool, nv.owner);
+                if ow.len > 0 { owners.push(ow); }
+            }
+        }
+        for owner in owners {
+            for i in 0..fns.len {
+                if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+                if decl_str(pool, fns[i].name) == owner { is_handler[i] = true; }
+            }
+        }
+    }
+    let edges = decl_call_edges();
+    for e in edges {
+        if e.caller < 0 || e.caller >= is_handler.len || !is_handler[e.caller] { continue; }
+        if e.callee < 0 || e.callee >= fns.len { continue; }
+        let caller_full = decl_str(pool, fns[e.caller].name);
+        let callee = base_name(decl_str(pool, fns[e.callee].name));
+        if callee == "sleep_ms" || callee == "exec_raw" || callee == "read_file"
+           || callee == "write_file" || callee == "thread_wait" {
+            check_error(decl_str(pool, e.file), e.line,
+                        str("non-blocking handler `", caller_full, "` must not call blocking `", callee, "`"));
+        }
+    }
+}
+
+// ---- Stage 3 Pre-Optimizer Instrumentation Plugins ----
+
+// 7. Wraps every non-stdlib, instrumentable function carrying `@<note_name>` with entry/exit trace logging.
+fn trace_noted(note_name: const u8[:]) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    for n in decl_notes() {
+        if decl_str(pool, n.name) != note_name { continue; }
+        let owner = decl_str(pool, n.owner);
+        var ok = false;
+        for f in fns {
+            if decl_str(pool, f.name) == owner {
+                ok = (f.flags & (DECL_EXTERN | DECL_PURE | DECL_GENERIC | DECL_THREAD)) == 0;
+                break;
+            }
+        }
+        if !ok { continue; }
+        ct_wrap_fn(owner,
+                   str("print(\"[trace] enter ", owner, "\");"),
+                   str("print(\"[trace] exit ", owner, "\");"));
+    }
+}
+
+// 8. Instruments every non-stdlib, non-extern, non-`main` function with `<counter_var> += 1;`.
+fn fn_coverage(counter_var: const u8[:]) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    for loc in decl_fn_locs() {
+        if (loc.flags & (FN_LOC_STDLIB | FN_LOC_EXTERN)) != 0 { continue; }
+        if loc.fn_ < 0 || loc.fn_ >= fns.len { continue; }
+        let fn_row = fns[loc.fn_];
+        if (fn_row.flags & (DECL_EXTERN | DECL_PURE | DECL_GENERIC | DECL_THREAD)) != 0 { continue; }
+        let nm = decl_str(pool, fn_row.name);
+        if nm == "main" { continue; }
+        ct_insert_before(nm, str(counter_var, " += 1;"));
+    }
+}
+
+// 9. Injects a guarded V2-V4 domain mutant branch at the entry of `fn_name`.
+fn domain_mutant(fn_name: const u8[:], mutant_id: const u8[:], guard_expr: const u8[:], mutant_stmt: const u8[:]) {
+    let pool = decl_pool();
+    var found = false;
+    for f in decl_fns() {
+        if decl_str(pool, f.name) == fn_name { found = true; break; }
+    }
+    if !found {
+        check_error("<checks>", 1, str("checks::domain_mutant: unknown function `", fn_name, "`"));
+        return;
+    }
+    ct_register_mutant(fn_name, mutant_id, guard_expr, mutant_stmt);
+}
+
+// 10. Stage 1 `decl_layouts()` check: verifies a struct's exact packed byte size and alignment.
+fn assert_layout(struct_name: const u8[:], max_size: i64, want_align: i64 = 0) {
+    let pool = decl_pool();
+    for l in decl_layouts() {
+        if decl_str(pool, l.owner) == struct_name {
+            if l.size > max_size {
+                check_error("<checks>", 1, str("struct `", struct_name, "` size ", l.size, " exceeds limit ", max_size));
+            }
+            if want_align > 0 && l.align != want_align {
+                check_error("<checks>", 1, str("struct `", struct_name, "` align ", l.align, " != ", want_align));
+            }
+            return;
+        }
+    }
+    check_error("<checks>", 1, str("struct `", struct_name, "` not found in decl_layouts()"));
+}

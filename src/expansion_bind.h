@@ -71,7 +71,7 @@ struct ExpansionBinder {
             if (a.expansion) { Walk(a.expansion); continue; }
             for (auto &p : a.pat.items) { Walk(p.lo); Walk(p.hi); }
             Scope scope(*this);
-            Hide(a.pat.binder); Walk(a.body);
+            Hide(a.pat.binder); Walk(a.guard); Walk(a.body);
         }
     }
     void Function(SFunction *sf) {
@@ -84,6 +84,7 @@ struct ExpansionBinder {
         fndepth++;
         for (auto &p : sf->params) { Type(p.type); Walk(p.defaultval); }
         for (auto t : sf->rets) Type(t);
+        for (auto cr : sf->const_requires) Walk(cr);
         Walk(sf->body);
         fndepth--;
     }
@@ -115,11 +116,12 @@ struct ExpansionBinder {
             return;
         }
         if (auto q = Is<ConstQuery>(n)) {
-            // has_default<A> names an accessor binding; any other name stays
-            // unbound, which the check diagnoses.
-            if (q->query == Q_HAS_DEFAULT) {
-                auto b = Find(q->name);
-                if (b.accessor) n->expansionbinding = b.id;
+            if (q->query == Q_HAS_DEFAULT || q->query == Q_HAS_NOTE ||
+                q->query == Q_NOTE_ARG || q->query == Q_OFFSETOF) {
+                if (!q->name.empty()) {
+                    auto b = Find(q->name);
+                    if (b.accessor) n->expansionbinding = b.id;
+                }
             }
             for (auto t : q->types) Type(t);
             return;
@@ -174,7 +176,9 @@ struct ExpansionBinder {
             auto b = Find(d->name);
             if (b.accessor) n->expansionbinding = b.id;
         }
-        if (auto sl = Is<StructLit>(n)) { Type(sl->type); Inits(sl->inits); return; }
+        if (auto sl = Is<StructLit>(n)) { if (sl->type) Type(sl->type); Inits(sl->inits); return; }
+        if (auto su = Is<StructUpdate>(n)) { if (su->type) Type(su->type); Inits(su->inits); Walk(su->base); return; }
+        if (auto ie = Is<IsExpr>(n)) { Walk(ie->expr); for (auto &it : ie->pat.items) { Walk(it.lo); Walk(it.hi); } return; }
         if (auto vd = Is<VarDecl>(n)) Type(vd->type);
         if (auto c = Is<Call>(n)) for (auto t : c->tyargs) Type(t);
         if (auto c = Is<AsCast>(n)) Type(c->type);

@@ -16,7 +16,7 @@ namespace goose {
 // The C return value is the first small fixed return, else void; a `return ...
 // from` discriminant travels in the thread-local gs_rf, not the signature.
 
-inline bool CodeGen::IsPoolParam(FnSpec *sp, size_t i) {
+GOOSE_IMPL bool CodeGen::IsPoolParam(FnSpec *sp, size_t i) {
     return sp->roots[i].reusable && CarriesPool(sp->argtypes[i]);
 }
 
@@ -25,7 +25,7 @@ inline bool CodeGen::IsPoolParam(FnSpec *sp, size_t i) {
 // of a variable or of a frame object's tail in one, or the one a parameter,
 // an alias or a captured reference holds, none of them rebindable. The
 // stacks it carries, or "" where the expression does not say.
-inline string CodeGen::HandedStacks(Node *n) {
+GOOSE_IMPL string CodeGen::HandedStacks(Node *n) {
     auto c = n;
     Dot *component = nullptr;
     if (auto un = Is<Unary>(n); un && un->op == T_BITAND) c = un->child;
@@ -52,10 +52,10 @@ inline string CodeGen::HandedStacks(Node *n) {
 // What a call to `callee` with these arguments can reach: the argument text
 // (a stack handed over appears in it verbatim), the stacks the reference
 // arguments carry, and the callee's globals.
-inline string CodeGen::SyncReach(FnSpec *callee, const vector<string> &args,
+GOOSE_IMPL string CodeGen::SyncReach(FnSpec *callee, const vector<string> &args,
                                  const vector<Node *> &an) {
-    if (!cachetops || sinfo[callee].readsalltops) return "*";
-    for (auto fv : sinfo[callee].freevars)
+    if (!cachetops || SInfo(callee).readsalltops) return "*";
+    for (auto fv : SInfo(callee).freevars)
         if (fv->reusable || (fv->type && HoldsFatRef(fv->type))) return "*";
     string handed;
     for (size_t i = 0; i < callee->argtypes.size(); i++) {
@@ -77,12 +77,12 @@ inline string CodeGen::SyncReach(FnSpec *callee, const vector<string> &args,
     // value in (§7.9). A callee with no other way to a stack than its
     // arguments (a pool or a captured reference it holds counts as passing
     // one, above) reaches none of them.
-    auto &ki = sinfo[callee];
+    auto &ki = SInfo(callee);
     if ((reftops || topdst || topcap) && ki.hasrf) return "*";
     if ((reftops || topdst) && !ki.globals.empty()) return "*";
     auto s = handed;
     for (auto &a : args) { s += a; s += '\x01'; }
-    for (auto d : sinfo[callee].globals) {
+    for (auto d : ki.globals) {
         // A fat reference held in a global reaches whichever stack it was
         // bound to, which no name in the callee says.
         if (HoldsFatRef(d->type)) return "*";
@@ -100,7 +100,7 @@ inline string CodeGen::SyncReach(FnSpec *callee, const vector<string> &args,
 // unseen, one global owner, and unknown/multiple owners. Starting recursive
 // edges unseen lets an entry call supply an identity; a different back edge
 // weakens the whole cycle before any body is emitted.
-inline void CodeGen::FindKnownRootParams() {
+GOOSE_IMPL void CodeGen::FindKnownRootParams() {
     struct Root {
         VarDef *owner = nullptr;
         bool unknown = false;
@@ -128,6 +128,7 @@ inline void CodeGen::FindKnownRootParams() {
         for (auto p : sp->params) admit(p);
         if (sp->sf->isexport || sp->sf->isthread) opaque(sp);
     }
+    if (roots.empty()) return;
     auto scan = [&](Node *body, FnSpec *caller) {
         function<void(Node *)> walk = [&](Node *n) {
             if (!n) return;
@@ -208,7 +209,7 @@ inline void CodeGen::FindKnownRootParams() {
 // descriptor's address, as does every parameter it is forwarded to from such
 // a one. A parameter FindKnownRootParams resolved to a global is not read at
 // all, and keeps the one pointer.
-inline void CodeGen::FindSplitRootParams() {
+GOOSE_IMPL void CodeGen::FindSplitRootParams() {
     auto rootref = [&](const VarDef *v) {
         return v && v->type && v->type->kind == TY_REF && !v->type->ref->optional &&
                IsRoot(v->type->ref->sub) && !v->isvar && !v->isglobal && !v->captured &&
@@ -220,6 +221,7 @@ inline void CodeGen::FindSplitRootParams() {
     for (auto sp : livespecs)
         for (auto p : sp->params)
             if (rootref(p) && !knownrootparams.count(p)) standsfor[p] = p;
+    if (standsfor.empty()) return;
     auto opaque = [&](FnSpec *k) {
         if (k) for (auto p : k->params) fixed.insert(p);
     };
@@ -284,7 +286,7 @@ inline void CodeGen::FindSplitRootParams() {
 
 // The descriptor that v, a root reference, points at, where v is the address
 // of a variable's own (`&x`, `(&x)`, `&GS_GL->x`); otherwise "".
-inline string CodeGen::NamedRootDesc(const string &v) {
+GOOSE_IMPL string CodeGen::NamedRootDesc(const string &v) {
     string inner;
     if (v.size() > 3 && v.compare(0, 2, "(&") == 0 && v.back() == ')')
         inner = v.substr(2, v.size() - 3);
@@ -296,7 +298,7 @@ inline string CodeGen::NamedRootDesc(const string &v) {
 
 // The members of the root descriptor that v, a reference to it, points at,
 // in the order SigParams takes a split root parameter's (FindSplitRootParams).
-inline void CodeGen::PushRootMembers(vector<string> &args, TypeExpr *t, string v) {
+GOOSE_IMPL void CodeGen::PushRootMembers(vector<string> &args, TypeExpr *t, string v) {
     auto desc = NamedRootDesc(v);
     if (desc.empty()) {
         if (!IsCName(v)) {
@@ -310,13 +312,14 @@ inline void CodeGen::PushRootMembers(vector<string> &args, TypeExpr *t, string v
     for (size_t f = 0; f < si->ftypes.size(); f++) {
         if (!si->ftypes[f]) continue;
         auto m = cat(desc, ".", Sanitize(si->st->fields[f].name));
+        BailIfWorker();
         auto fs = ParamFields(ast.RefTo(si->ftypes[f], t->line), false);
         if (fs.empty()) args.push_back(m);
         for (auto &fm : fs) args.push_back(cat(m, ".", fm.second));
     }
 }
 
-inline void CodeGen::CollectSpecs() {
+GOOSE_IMPL void CodeGen::CollectSpecs() {
     for (auto sp : ast.fnspecs)
         if (sp->live && sp->body) livespecs.push_back(sp);
     // Names: suffix whenever the goose name maps to more than one live
@@ -339,109 +342,228 @@ inline void CodeGen::CollectSpecs() {
         for (auto t : sp->needs)
             if (!fromids.count(t)) fromids[t] = (int)fromids.size() + 1;
     }
-    // Scan each finished body once. The call edges are local to this
-    // analysis; only the summaries needed by emission survive it. Preserve
-    // first-appearance order for captures, which fixes the C parameter order.
-    // A body needs gs_sp wherever codegen puts anything on an indexed stack
-    // (AllocStk): without it those indices count from 0, the outermost
-    // callers' stacks, whose arrays may be growing meanwhile or have their
-    // tops cached in locals. A node's type is the slot type the checker
-    // fitted it to (FitsAt), so a value built as another type is found
-    // where it is made.
-    // A call whose free-variable arguments the optimizer replaced
-    // (Call::fvremap) is an edge of its own: the callee's free variables
-    // reach the caller as what that call passes for them.
-    unordered_map<FnSpec *, vector<pair<FnSpec *, const Call *>>> callees;
-    for (auto sp : livespecs) {
-        auto &si = sinfo[sp];
-        auto &calls = callees[sp];
-        set<const VarDef *> seen;
+    // Pre-resolve cached TypeExpr->inst pointers and fixed struct/variant layouts
+    // serially so SI/EIOf/NeedsStack/FixedSize are 100% read-only during parallel scans.
+    for (auto t : ast.alltypes) {
+        if (t->kind == TY_STRUCT && t->struc && t->struc->st && !t->struc->inst &&
+            !t->struc->st->insts.empty()) {
+            bool concrete = true;
+            for (auto a : t->struc->args)
+                if (!a || a->kind == TY_GENERIC || a->kind == TY_UNRESOLVED) { concrete = false; break; }
+            if (concrete) {
+                for (auto inst : t->struc->st->insts) {
+                    if (inst->args.size() != t->struc->args.size()) continue;
+                    bool ok = true;
+                    for (size_t k = 0; k < inst->args.size(); k++)
+                        ok &= SameMangle(inst->args[k], t->struc->args[k]);
+                    if (ok) { t->struc->inst = inst; break; }
+                }
+            }
+        } else if (t->kind == TY_ENUM && t->enu && t->enu->en && !t->enu->inst &&
+                   !t->enu->en->insts.empty()) {
+            bool concrete = true;
+            for (auto a : t->enu->args)
+                if (!a || a->kind == TY_GENERIC || a->kind == TY_UNRESOLVED) { concrete = false; break; }
+            if (concrete) {
+                for (auto inst : t->enu->en->insts) {
+                    if (inst->args.size() != t->enu->args.size()) continue;
+                    bool ok = true;
+                    for (size_t k = 0; k < inst->args.size(); k++)
+                        ok &= SameMangle(inst->args[k], t->enu->args[k]);
+                    if (ok) { t->enu->inst = inst; break; }
+                }
+            }
+        }
+    }
+    for (auto si : ast.structinsts)
+        if (si->sclass == SC_FIXED && !si->failed) StructLayout(si);
+    for (auto ei : ast.enuminsts) {
+        if (ei->failed) continue;
+        for (size_t vi = 0; vi < ei->en->variants.size(); vi++) {
+            bool vfix = ei->allfixed;
+            if (!vfix) {
+                vfix = true;
+                for (auto ft : ei->vftypes[vi])
+                    if (ft && !IsFix(ft)) { vfix = false; break; }
+            }
+            if (vfix) VariantLayout(ei, (int)vi);
+        }
+    }
+
+    // Scan each finished body once (parallelized across cores when >= 64 live specs).
+    // Also records types/files/strings/tags/caller-locs for PreWarmSpecs so we avoid
+    // a second full-AST pass over every specialization.
+    struct SpecScan {
+        vector<VarDef *> freevars;
+        set<const VarDef *> globals;
+        bool needssp = false;
+        bool readsalltops = false;
+        vector<pair<FnSpec *, const Call *>> calls;
+        vector<Line> files;
+        vector<TypeExpr *> types;
+        vector<StrLit *> strs;
+        vector<Line> callerlocs;
+        vector<EnumInst *> enums;
+    };
+    vector<SpecScan> scans(livespecs.size());
+    bool has_globals = !ast.globals.empty();
+    auto scan_one = [&](size_t idx) {
+        auto sp = livespecs[idx];
+        auto &sc = scans[idx];
+        auto &si = sinfo.at(sp);
+        unordered_set<const VarDef *> seen;
+        unordered_set<TypeExpr *> seentypes;
         set<TypeExpr *> namedtypes;
         set<pair<FnSpec *, const Call *>> seencalls;
-        for (auto pt : sp->argtypes) si.needssp |= NeedsStack(pt);
-        for (auto rt : sp->rets) si.needssp |= NeedsStack(rt);
-        function<void(Node *)> walk = [&](Node *n) {
+        int last_fidx = -1;
+        auto note_file = [&](Line l) {
+            if (l.fileidx < 0) return;
+            if (l.fileidx == last_fidx && (ast.linemaps.empty() || !ast.linemaps.count(l.fileidx)))
+                return;
+            sc.files.push_back(l);
+            last_fidx = l.fileidx;
+        };
+        auto note_type = [&](TypeExpr *t) {
+            if (t && seentypes.insert(t).second) sc.types.push_back(t);
+        };
+        note_file(sp->sf->line);
+        for (auto p : sp->params) if (p) note_type(p->type);
+        for (auto pt : sp->argtypes) sc.needssp |= NeedsStack(pt);
+        for (auto rt : sp->rets) sc.needssp |= NeedsStack(rt);
+        auto walk = [&](auto &&self, Node *n) -> void {
             if (!n) return;
-            NodeNamedArrays(n, namedtypes, [&](VarDef *a, bool length) {
-                if (length) si.globals.insert(a);
-            });
+            note_file(n->line);
+            if (n->exprtype) note_type(n->exprtype);
+            if (has_globals) {
+                NodeNamedArrays(n, namedtypes, [&](VarDef *a, bool length) {
+                    if (length) sc.globals.insert(a);
+                });
+            }
             if (auto id = Is<Ident>(n)) {
                 auto v = id->vdef;
-                // A global initializer's locals have no ownerspec: every spec
-                // naming one captures it, up to gs_init_globals, which declares it.
                 if (v && v->ownerspec != sp && !v->isglobal && seen.insert(v).second)
-                    si.freevars.push_back(v);
+                    sc.freevars.push_back(v);
                 if (v && v->isglobal && v->type &&
                     (IsBytesT(v->type) || HoldsFatRef(v->type)))
-                    si.globals.insert(v);
+                    sc.globals.insert(v);
             }
-            if (n->exprtype && n->exprtype->kind != TY_VOID && n->exprtype->kind != TY_FN &&
-                n->exprtype->kind != TY_GENERIC && NeedsStack(n->exprtype))
-                si.needssp = true;
-            // A declared variable is held on a data stack (BindLocal) even
-            // when no expression names it.
-            if (auto vd = Is<VarDecl>(n))
-                for (auto d : vd->defs)
-                    if (d->type && d->type->kind != TY_VOID && d->type->kind != TY_FN &&
+            auto parcap = sp->sf->ispar && Is<Ident>(n) && ((Ident *)n)->vdef &&
+                          ((Ident *)n)->vdef->ownerspec != sp;
+            if (!parcap && n->exprtype && n->exprtype->kind != TY_VOID &&
+                n->exprtype->kind != TY_FN && n->exprtype->kind != TY_GENERIC &&
+                NeedsStack(n->exprtype))
+                sc.needssp = true;
+            if (auto vd = Is<VarDecl>(n)) {
+                for (auto d : vd->defs) {
+                    if (d) note_type(d->type);
+                    if (d && d->type && d->type->kind != TY_VOID && d->type->kind != TY_FN &&
                         d->type->kind != TY_GENERIC)
-                        si.needssp |= NeedsStack(d->type);
-            // A slice literal still constructs a fixed array to point at.
-            if (auto al = Is<ArrayLit>(n); al && al->exprtype->kind == TY_SLICE &&
-                IsFix(al->exprtype->sub)) {
+                        sc.needssp |= NeedsStack(d->type);
+                }
+            } else if (auto fl = Is<ForLoop>(n)) {
+                if (fl->vdef) note_type(fl->vdef->type);
+                if (fl->idxdef) note_type(fl->idxdef->type);
+            } else if (auto al = Is<ArrayLit>(n); al && al->exprtype->kind == TY_SLICE &&
+                       IsFix(al->exprtype->sub)) {
                 auto count = LitCount(al);
-                si.needssp |= count > NATIVE_VALUE_LIMIT /
+                sc.needssp |= count > NATIVE_VALUE_LIMIT /
                     std::max<int64_t>(FixedSize(al->exprtype->sub), 1);
+            } else if (auto m = Is<MatchExpr>(n)) {
+                if (m->scrutinee && m->scrutinee->exprtype &&
+                    m->scrutinee->exprtype->kind == TY_ENUM && EIOf(m->scrutinee->exprtype))
+                    sc.enums.push_back(EIOf(m->scrutinee->exprtype));
+                for (auto &arm : m->arms) {
+                    if (arm.binder) {
+                        note_type(arm.binder->type);
+                        sc.needssp |= NeedsStack(arm.binder->type);
+                    }
+                    for (auto cap : arm.captures) if (cap) note_type(cap->type);
+                }
+            } else if (auto s = Is<StrLit>(n)) {
+                if (s->exprtype && s->exprtype->kind == TY_SLICE) sc.strs.push_back(s);
+            } else if (auto sl = Is<StructLit>(n)) {
+                if (sl->einst) sc.enums.push_back(sl->einst);
+            } else if (auto d = Is<Dot>(n)) {
+                if (d->obj && d->obj->exprtype && d->obj->exprtype->kind == TY_ENUM &&
+                    EIOf(d->obj->exprtype))
+                    sc.enums.push_back(EIOf(d->obj->exprtype));
             }
-            // A payload bound by value is copied onto a stack of its own.
-            if (auto m = Is<MatchExpr>(n))
-                for (auto &arm : m->arms) si.needssp |= arm.binder && NeedsStack(arm.binder->type);
-            // A value adapted to a fixed-mode ADT from a variable-mode one, a
-            // reference result's pointee included, is built as that first
-            // (GenAdtAdapted).
-            if (auto from = AdtFrom(n)) si.needssp |= NeedsStack(from);
+            if (auto from = AdtFrom(n)) sc.needssp |= NeedsStack(from);
             if (auto c = Is<Call>(n)) {
+                for (auto p : c->fvparams) if (p) note_type(p->type);
                 if (c->spec && c->spec->sf->isextern && c->spec->sf->readsalltops)
-                    si.readsalltops = true;
+                    sc.readsalltops = true;
+                if (c->spec) {
+                    auto it = sinfo.find(c->spec);
+                    if (it != sinfo.end() && it->second.located && !si.located)
+                        sc.callerlocs.push_back(c->line);
+                }
                 auto add = [&](FnSpec *k) {
                     pair<FnSpec *, const Call *> e { k, c->fvremap.empty() ? nullptr : c };
                     if (k && k != sp && sinfo.count(k) && seencalls.insert(e).second)
-                        calls.push_back(e);
+                        sc.calls.push_back(e);
                 };
                 if (c->builtin < 0) add(c->spec);
                 for (auto d : c->dispatch) add(d);
-                // Formatting a user type calls its format overload, and print
-                // and thread_spawn assemble their text or packet on a stack.
                 for (auto &fs : c->fmtspecs) add(fs.second);
-                if (c->builtin == B_PRINT || c->builtin == B_THREAD_SPAWN ||
-                    c->builtin == B_THREAD_SPAWN_CONTAINED)
-                    si.needssp = true;
-                // A result is built as the call's own type (str() passed as
-                // a slice or returned as a u8[..16], say) before it is fitted.
-                for (auto rt : c->rettypes) si.needssp |= NeedsStack(rt);
-                // A receiver that is not grow-only takes anything rendered
-                // structurally from a builder of its own (EmitFormatInto).
+                if (c->builtin == B_PRINT || c->builtin == B_EPRINT ||
+                    c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED)
+                    sc.needssp = true;
+                for (auto rt : c->rettypes) sc.needssp |= NeedsStack(rt);
                 if (c->builtin == B_FORMAT) {
                     auto an = c->ArgNodes();
                     auto recv = an[0]->exprtype;
                     if (recv->kind == TY_REF) recv = recv->ref->sub;
                     if (recv->kind == TY_ARRAY && recv->arr->akind != A_GROW)
                         for (size_t i = 1; i < an.size(); i++)
-                            si.needssp |= !SimpleText(FmtContext(c, an[i]), an[i]->exprtype);
+                            sc.needssp |= !SimpleText(FmtContext(c, an[i]), an[i]->exprtype);
                 }
-                // A variable-mode scrutinee is copied for the arms that take
-                // their variant by value, even when it arrives by reference
-                // (EmitDispatch).
                 if (!c->dispatch.empty()) {
                     auto pos = c->dispatcharg;
                     auto st = CallArgNodes(c, c->dispatch[0]->params.size())[pos]->exprtype;
                     if (st->kind == TY_REF) st = st->ref->sub;
                     if (st->kind == TY_ENUM && st->enu->varmode)
-                        for (auto d : c->dispatch) si.needssp |= d->argtypes[pos]->kind != TY_REF;
+                        for (auto d : c->dispatch) sc.needssp |= d->argtypes[pos]->kind != TY_REF;
                 }
             }
-            RunChildren(n, walk);
+            RunChildren(n, [&](Node *ch) { self(self, ch); });
         };
-        walk(sp->body);
+        walk(walk, sp->body);
+    };
+    if (livespecs.size() >= 64) {
+        unsigned nt = std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
+        atomic<size_t> next { 0 };
+        vector<std::thread> spool;
+        spool.reserve(nt);
+        for (unsigned t = 0; t < nt; t++) {
+            spool.emplace_back([&] {
+                for (;;) {
+                    size_t st = next.fetch_add(32, std::memory_order_relaxed);
+                    if (st >= livespecs.size()) break;
+                    size_t en = std::min(livespecs.size(), st + 32);
+                    for (size_t i = st; i < en; i++) scan_one(i);
+                }
+            });
+        }
+        for (auto &th : spool) th.join();
+    } else {
+        for (size_t i = 0; i < livespecs.size(); i++) scan_one(i);
+    }
+
+    unordered_map<FnSpec *, vector<pair<FnSpec *, const Call *>>> callees;
+    callees.reserve(livespecs.size());
+    prewarm_items.resize(livespecs.size());
+    for (size_t i = 0; i < livespecs.size(); i++) {
+        auto sp = livespecs[i];
+        auto &si = sinfo[sp];
+        auto &sc = scans[i];
+        si.freevars = std::move(sc.freevars);
+        si.globals = std::move(sc.globals);
+        si.needssp = sc.needssp;
+        si.readsalltops = sc.readsalltops;
+        callees[sp] = std::move(sc.calls);
+        prewarm_items[i] = { std::move(sc.files), std::move(sc.types), std::move(sc.strs),
+                             std::move(sc.callerlocs), std::move(sc.enums) };
     }
     // These summaries follow the same call edges. Iterate together to
     // handle recursion without repeatedly traversing the AST or retaining a
@@ -489,7 +611,7 @@ inline void CodeGen::CollectSpecs() {
 // convention puts in memory the body can alias, and reassembled at entry.
 // The members' C types are the struct's, but for a slice's elements, which
 // take `void *` whatever they are.
-inline vector<pair<string, string>> CodeGen::ParamFields(TypeExpr *t, bool pool) {
+GOOSE_IMPL vector<pair<string, string>> CodeGen::ParamFields(TypeExpr *t, bool pool) {
     if (pool)
         return { { "gs_rhdr *", "hdr" }, { "gs_stack *", "stk" }, { "gs_rhdr *", "fl" },
                  { "gs_stack *", "flstk" } };
@@ -498,9 +620,37 @@ inline vector<pair<string, string>> CodeGen::ParamFields(TypeExpr *t, bool pool)
     return {};
 }
 
+// Whether the elements of slice parameter i of sp are reached through it
+// alone while the call runs, so its data pointer may be `restrict` (C's
+// restrict is only honored on a parameter, which is why an array reference's
+// elements, loaded from its header, never get it). Its class is one root's
+// storage at every call (RootArg::exact), shared with no other parameter, and
+// not a global, which the body could name; the body names no variable of an
+// enclosing function; and no C caller can have aliased two arguments.
+GOOSE_IMPL bool CodeGen::SliceRestrict(FnSpec *sp, size_t i) {
+    auto one = [&](FnSpec *s) {
+        auto &ra = s->roots[i];
+        if (!ra.exact || ra.cls <= 0 || ra.depthkey == 0 || ra.unknown) return false;
+        if (s->sf->isextern || s->sf->isexport || !SInfo(s).freevars.empty()) return false;
+        for (size_t j = 0; j < s->roots.size(); j++)
+            if (j != i && (s->roots[j].cls == ra.cls || (j < s->views.size() && s->views[j].cls == ra.cls)))
+                return false;
+        return true;
+    };
+    // The specializations of one function whose C is the same but for the qualifier would no
+    // longer merge (MergeSpecs): it is on the parameter of all of them or of none.
+    if (!ro_specsof && specsof.empty())
+        for (auto s : livespecs) specsof[s->sf].push_back(s);
+    const auto &smap = ro_specsof ? *ro_specsof : specsof;
+    if (auto it = smap.find(sp->sf); it != smap.end())
+        for (auto s : it->second)
+            if (!one(s)) return false;
+    return true;
+}
+
 // An argument for a parameter of type t: its members where ParamFields
 // passes it so, read from a temporary unless it is a variable already.
-inline void CodeGen::PushArg(vector<string> &args, TypeExpr *t, bool pool, const string &v) {
+GOOSE_IMPL void CodeGen::PushArg(vector<string> &args, TypeExpr *t, bool pool, const string &v) {
     auto fs = ParamFields(t, pool);
     if (fs.empty()) {
         args.push_back(v);
@@ -518,8 +668,8 @@ inline void CodeGen::PushArg(vector<string> &args, TypeExpr *t, bool pool, const
 // registers the parameter VarDefs' names and stack expressions, and, in the
 // declaring form, collects in paramcopies the entry code reassembling the
 // parameters ParamFields passes as members.
-inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
-    auto &si = sinfo[sp];
+GOOSE_IMPL string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
+    auto &si = SInfo(sp);
     string s;
     auto add = [&](const string &d) {
         if (!s.empty()) s += ", ";
@@ -527,7 +677,8 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
     };
     if (decls) paramcopies.clear();
     // A by-value parameter of C type ct named pn, or its members.
-    auto addval = [&](TypeExpr *t, bool pool, const string &ct, const string &pn) {
+    auto addval = [&](TypeExpr *t, bool pool, const string &ct, const string &pn,
+                      bool restr = false) {
         auto fs = ParamFields(t, pool);
         if (fs.empty()) {
             add(cat(ct, " ", pn));
@@ -538,7 +689,7 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
         string sets;
         for (auto &f : fs) {
             auto m = decls ? Unique2(cat(pn, "_", f.second)) : cat(pn, "_", f.second);
-            add(cat(f.first, m));
+            add(cat(f.first, restr && f.second == "data" ? "__restrict " : "", m));
             Append(sets, " ", pn, ".", f.second, " = ", m, ";");
         }
         if (decls) Append(paramcopies, "    ", ct, " ", pn, ";", sets, "\n");
@@ -557,6 +708,7 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
             string sets;
             for (size_t f = 0; f < ri->ftypes.size(); f++) {
                 if (!ri->ftypes[f]) continue;
+                BailIfWorker();
                 auto rt = ast.RefTo(ri->ftypes[f], pt->line);
                 auto fn = Sanitize(ri->st->fields[f].name);
                 auto fs = ParamFields(rt, false);
@@ -589,7 +741,7 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
             add(cat(CT(pt), " *__restrict ", pn));
             if (decls) fvptr.insert(vd);
         } else {
-            addval(pt, false, CT(pt), pn);
+            addval(pt, false, CT(pt), pn, pt->kind == TY_SLICE && SliceRestrict(sp, i));
         }
     }
     auto fvn = 0;
@@ -609,6 +761,8 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
             }
         } else if (IsBytesT(ft)) {
             add(cat("uint8_t *", fn));
+        } else if (FvByValue(fv)) {
+            add(cat(VarCT(fv), " ", fn));
         } else {
             add(cat(VarCT(fv), " *", fn));
             if (decls) fvptr.insert(fv);
@@ -641,8 +795,8 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
     return s;
 }
 
-inline string CodeGen::SigRet(FnSpec *sp) {
-    auto &si = sinfo[sp];
+GOOSE_IMPL string CodeGen::SigRet(FnSpec *sp) {
+    auto &si = SInfo(sp);
     return si.cret >= 0 ? CT(sp->rets[si.cret]) : "void";
 }
 
@@ -650,7 +804,7 @@ inline string CodeGen::SigRet(FnSpec *sp) {
 // spelling then (see the note above toporder in codegen.h). A caller's stack
 // arriving as a plain `gs_stack *` parameter otherwise never does, and keeps
 // the memory form.
-inline bool CodeGen::CacheableStk(const string &stk) {
+GOOSE_IMPL bool CodeGen::CacheableStk(const string &stk) {
     if (!cachetops) return false;
     if (stk.compare(0, 3, "GS(") == 0) return topown;
     if (gstkexprs.count(stk)) return topglob;
@@ -665,14 +819,14 @@ inline bool CodeGen::CacheableStk(const string &stk) {
 }
 
 // A function owns a handful of stacks at most, so these stay linear scans.
-inline int CodeGen::TopIdx(const string &stk) {
+GOOSE_IMPL int CodeGen::TopIdx(const string &stk) {
     for (size_t i = 0; i < toporder.size(); i++) if (toporder[i] == stk) return (int)i;
     toporder.push_back(stk);
     return (int)toporder.size() - 1;
 }
 
 // Whether a construction region of stk is open here (MarkConsBegin).
-inline bool CodeGen::InConsOf(const string &stk) {
+GOOSE_IMPL bool CodeGen::InConsOf(const string &stk) {
     for (auto id : loopstack) if (loopcons[id] == stk) return true;
     return false;
 }
@@ -681,7 +835,7 @@ inline bool CodeGen::InConsOf(const string &stk) {
 // takes here depends on the regions, and those are only known once the
 // whole body is. A stack no class caches has one only inside a
 // construction at its top.
-inline string CodeGen::Top(const string &stk) {
+GOOSE_IMPL string CodeGen::Top(const string &stk) {
     if (!markers || (!CacheableStk(stk) && !InConsOf(stk))) return cat(stk, "->top");
     return cat(TOPMARK, TopIdx(stk), "@@");
 }
@@ -695,7 +849,7 @@ inline string CodeGen::Top(const string &stk) {
 // no local live, and synced at every call, through the rest of it); a
 // construction's counts against that construction where the stack is not
 // otherwise cached.
-inline string CodeGen::TopW(const string &stk) {
+GOOSE_IMPL string CodeGen::TopW(const string &stk) {
     if (CacheableStk(stk)) {
         auto loop = -1, block = -1;
         for (auto it = loopstack.rbegin(); it != loopstack.rend() && loop < 0; ++it) {
@@ -715,7 +869,7 @@ inline string CodeGen::TopW(const string &stk) {
 
 // Opens a region of the kind `cons` names (loopcons) inside the innermost
 // open one.
-inline int CodeGen::OpenRegion(const string &cons) {
+GOOSE_IMPL int CodeGen::OpenRegion(const string &cons) {
     auto id = (int)loopparent.size();
     loopparent.push_back(loopstack.empty() ? -1 : loopstack.back());
     loopcons.push_back(cons);
@@ -725,12 +879,12 @@ inline int CodeGen::OpenRegion(const string &cons) {
 }
 
 // A loop's edges, where the tops it grows are loaded and stored back.
-inline int CodeGen::MarkLoopBegin() { return markers ? OpenRegion("") : -1; }
+GOOSE_IMPL int CodeGen::MarkLoopBegin() { return markers ? OpenRegion("") : -1; }
 
 // A block's edges, likewise (GenBlockInner).
-inline int CodeGen::MarkBlockBegin() { return markers ? OpenRegion(BLOCKREGION) : -1; }
+GOOSE_IMPL int CodeGen::MarkBlockBegin() { return markers ? OpenRegion(BLOCKREGION) : -1; }
 
-inline void CodeGen::MarkLoopEnd(int id) {
+GOOSE_IMPL void CodeGen::MarkLoopEnd(int id) {
     if (id < 0) return;
     assert(loopstack.back() == id);
     loopstack.pop_back();
@@ -744,7 +898,7 @@ inline void CodeGen::MarkLoopEnd(int id) {
 // growth during construction), so no other spelling of it moves its top
 // meanwhile, and a call among the fields' initializers syncs it whatever
 // the call reaches.
-inline int CodeGen::MarkConsBegin(const string &stk) {
+GOOSE_IMPL int CodeGen::MarkConsBegin(const string &stk) {
     if (!markers || CacheableStk(stk) || InConsOf(stk)) return -1;
     return OpenRegion(stk);
 }
@@ -753,7 +907,7 @@ inline int CodeGen::MarkConsBegin(const string &stk) {
 // against -- the innermost loop around it, or block outside every loop, or
 // construction -- less any of those nested inside another. A growth at the
 // body's top level takes the whole body instead.
-inline CodeGen::TopCachePlan CodeGen::PlanTopCaches() {
+GOOSE_IMPL CodeGen::TopCachePlan CodeGen::PlanTopCaches() {
     TopCachePlan plan;
     plan.fnlocals.resize(toporder.size());
     vector<int> fnwide(toporder.size(), 0);
@@ -773,14 +927,14 @@ inline CodeGen::TopCachePlan CodeGen::PlanTopCaches() {
     return plan;
 }
 
-inline bool CodeGen::LineIs(string_view s, const char *pfx) {
+GOOSE_IMPL bool CodeGen::LineIs(string_view s, const char *pfx) {
     return s.compare(0, strlen(pfx), pfx) == 0;
 }
 
 // The label a jump on this line targets, or "" -- the conditional form
 // `if (!(c)) goto L;` counts, since a flush placed before it is harmless
 // on the path that does not take it.
-inline string_view CodeGen::GotoTarget(string_view line) {
+GOOSE_IMPL string_view CodeGen::GotoTarget(string_view line) {
     auto g = line.find("goto ");
     if (g == string_view::npos) return {};
     auto b = g + 5;
@@ -789,7 +943,7 @@ inline string_view CodeGen::GotoTarget(string_view line) {
 }
 
 // The label this line defines, or "".
-inline string_view CodeGen::LabelHere(string_view line) {
+GOOSE_IMPL string_view CodeGen::LabelHere(string_view line) {
     if (line.size() < 3 || line.compare(line.size() - 2, 2, ":;") != 0) return {};
     auto name = line.substr(0, line.size() - 2);
     for (auto c : name)
@@ -799,7 +953,7 @@ inline string_view CodeGen::LabelHere(string_view line) {
 
 // Line `i` of `b` without its indentation, whose width lands in `ind0`;
 // `i` moves on to the next line.
-inline string_view CodeGen::NextLine(const string &b, size_t &i, size_t &ind0) {
+GOOSE_IMPL string_view CodeGen::NextLine(const string &b, size_t &i, size_t &ind0) {
     auto eol = b.find('\n', i);
     if (eol == string::npos) eol = b.size();
     auto line = string_view(b).substr(i, eol - i);
@@ -811,7 +965,7 @@ inline string_view CodeGen::NextLine(const string &b, size_t &i, size_t &ind0) {
 
 // The count a growth site writes, for caching with the stack's top when its
 // header qualifies (LenSlot).
-inline void CodeGen::NoteLen(const string &stk, const string &lenlv, const string &component) {
+GOOSE_IMPL void CodeGen::NoteLen(const string &stk, const string &lenlv, const string &component) {
     // Under -g a count is written where it changes: a debugger reads the
     // header, in this frame and in every caller's, and a cached count would
     // show the array empty until the extent ends.
@@ -828,7 +982,7 @@ inline void CodeGen::NoteLen(const string &stk, const string &lenlv, const strin
 // captured one's `(*v).len` -- and the header's spelling, which any other
 // mention of it shares. A frame object's tail has others (the whole object
 // copied), and a local's header is the C compiler's to keep in registers.
-inline bool CodeGen::LenRoot(const string &lenlv, string &root) {
+GOOSE_IMPL bool CodeGen::LenRoot(const string &lenlv, string &root) {
     auto ident = [&](size_t b, size_t e) {
         if (b >= e || isdigit((unsigned char)lenlv[b])) return false;
         for (auto i = b; i < e; i++)
@@ -864,7 +1018,7 @@ inline bool CodeGen::LenRoot(const string &lenlv, string &root) {
 // call's flush and reload of the stack; each pass drops the slots it finds
 // mentioned otherwise, until one finds none. A body that cached nothing
 // still has its markers to remove.
-inline string CodeGen::ExpandTopMarkers(const string &b, TopCachePlan &plan) {
+GOOSE_IMPL string CodeGen::ExpandTopMarkers(const string &b, TopCachePlan &plan) {
     if (!markers) return b;
     vector<bool> lenok(lenslots.size(), true);
     for (;;) {
@@ -874,7 +1028,7 @@ inline string CodeGen::ExpandTopMarkers(const string &b, TopCachePlan &plan) {
     }
 }
 
-inline string CodeGen::ExpandTopMarkers1(const string &b, TopCachePlan &plan,
+GOOSE_IMPL string CodeGen::ExpandTopMarkers1(const string &b, TopCachePlan &plan,
                                          vector<bool> &lenok, bool &clean) {
     // A region is the text between its loop's two markers, so a jump stays
     // inside it exactly when the line its label sits on does.
@@ -1044,14 +1198,14 @@ inline string CodeGen::ExpandTopMarkers1(const string &b, TopCachePlan &plan,
     return out;
 }
 
-inline void CodeGen::PushSc(int kind) {
+GOOSE_IMPL void CodeGen::PushSc(int kind) {
     CScope s;
     s.kind = kind;
     s.stkbase = stknext;
     cscopes.push_back(s);
 }
 
-inline void CodeGen::EmitRestores(const CScope &s) {
+GOOSE_IMPL void CodeGen::EmitRestores(const CScope &s) {
     if (s.defers.empty()) {
         for (auto i = (int)s.saves.size() - 1; i >= 0; i--)
             L(Top(s.saves[i].first), " = ", s.saves[i].second, ";");
@@ -1073,7 +1227,7 @@ inline void CodeGen::EmitRestores(const CScope &s) {
 // A `defer` statement (§6.6): its body joins the exits of the block it is
 // in, which is the innermost scope that is not a statement's (as SaveBase
 // places a local's restore).
-inline void CodeGen::RegisterDefer(Defer *d) {
+GOOSE_IMPL void CodeGen::RegisterDefer(Defer *d) {
     for (auto i = (int)cscopes.size() - 1; i >= 0; i--) {
         if (cscopes[i].kind == SC_STMT) continue;
         cscopes[i].defers.push_back({ cscopes[i].saves.size(), d });
@@ -1090,7 +1244,7 @@ inline void CodeGen::RegisterDefer(Defer *d) {
 // time, as a blocked loop's body copies are (NameScope): the declarations
 // of aggregates are hoisted to one scope (HoistAggregateDecls), where one
 // name declared twice would not do.
-inline void CodeGen::EmitDeferBody(Defer *d) {
+GOOSE_IMPL void CodeGen::EmitDeferBody(Defer *d) {
     auto tj = termjump;
     NameScope ns(*this);
     PushSc(SC_PLAIN);
@@ -1104,14 +1258,14 @@ inline void CodeGen::EmitDeferBody(Defer *d) {
     termjump = tj;
 }
 
-inline void CodeGen::PopSc() {
+GOOSE_IMPL void CodeGen::PopSc() {
     EmitRestores(cscopes.back());
     stknext = cscopes.back().stkbase;
     cscopes.pop_back();
 }
 
 // Restores for exiting down to (and including) scope index `to`.
-inline void CodeGen::EmitExitRestores(int to) {
+GOOSE_IMPL void CodeGen::EmitExitRestores(int to) {
     // A defer body run below may take exits of its own.
     auto valstk = std::move(exitvalstk);
     exitvalstk.clear();
@@ -1133,7 +1287,7 @@ inline void CodeGen::EmitExitRestores(int to) {
 // propagation may be headed for. A reference's stack may be any of those,
 // and is told apart at run time; two of the function's own stacks are
 // distinct, and none is a destination.
-inline void CodeGen::EmitAbandons(const CScope &s, int to, const string &valstk, bool prop) {
+GOOSE_IMPL void CodeGen::EmitAbandons(const CScope &s, int to, const string &valstk, bool prop) {
     if (s.abandons.empty()) return;
     vector<string> held;
     if (!valstk.empty()) held.push_back(valstk);
@@ -1176,7 +1330,7 @@ inline void CodeGen::EmitAbandons(const CScope &s, int to, const string &valstk,
 // included, which a recursive cycle's scratch locals rely on (§7.8).
 // Returns the stack expression; the caller emits `uint8_t *base = X->top;`
 // and registers it via SaveBase.
-inline string CodeGen::AllocStk(bool forlocal) {
+GOOSE_IMPL string CodeGen::AllocStk(bool forlocal) {
     auto k = stknext++;
     stkmax = std::max(stkmax, stknext);
     if (forlocal)
@@ -1185,7 +1339,7 @@ inline string CodeGen::AllocStk(bool forlocal) {
     return SpIdx(k);
 }
 
-inline void CodeGen::SaveBase(bool forlocal, const string &stk, const string &basevar) {
+GOOSE_IMPL void CodeGen::SaveBase(bool forlocal, const string &stk, const string &basevar) {
     for (auto i = (int)cscopes.size() - 1; i >= 0; i--) {
         if (forlocal && cscopes[i].kind == SC_STMT) continue;
         cscopes[i].saves.push_back({ stk, basevar });
@@ -1194,7 +1348,7 @@ inline void CodeGen::SaveBase(bool forlocal, const string &stk, const string &ba
     assert(false);
 }
 
-inline string CodeGen::PoolBase(const VarDef *pool) {
+GOOSE_IMPL string CodeGen::PoolBase(const VarDef *pool) {
     // Global initializers run in declaration order, and a pool's base is
     // only set when its own initializer does: there is no point in the
     // function to hoist a load to, so read the header there.
@@ -1211,11 +1365,11 @@ inline string CodeGen::PoolBase(const VarDef *pool) {
 // A pool's element region is the same address its `in pool` offsets
 // measure from, so element access reads the local too rather than the
 // header a relative store may have made the C compiler reload.
-inline string CodeGen::PoolBaseOr(const VarDef *vd, const string &hdrbase) {
+GOOSE_IMPL string CodeGen::PoolBaseOr(const VarDef *vd, const string &hdrbase) {
     return poolglobals.count(vd) ? PoolBase(vd) : hdrbase;
 }
 
-inline string CodeGen::LocalName(VarDef *vd) {
+GOOSE_IMPL string CodeGen::LocalName(VarDef *vd) {
     assert(!vd->isglobal);
     auto it = vnames.find(vd);
     if (it != vnames.end()) return it->second;
@@ -1226,7 +1380,7 @@ inline string CodeGen::LocalName(VarDef *vd) {
     return vnames[vd] = Unique2(Sanitize(vd->name));
 }
 
-inline string CodeGen::VName(const VarDef *vd) {
+GOOSE_IMPL string CodeGen::VName(const VarDef *vd) {
     auto it = vnames.find(vd);
     if (it != vnames.end()) return it->second;
     auto git = gnames.find(vd);
@@ -1236,14 +1390,16 @@ inline string CodeGen::VName(const VarDef *vd) {
 
 // Used names only accumulate within a function. A suffix rejected earlier
 // remains occupied, including one reserved globally or by another base.
-inline string CodeGen::Unique2(const string &base) {
+GOOSE_IMPL string CodeGen::Unique2(const string &base) {
+    const auto &u = ro_used ? *ro_used : used;
     auto name = base;
-    if (fnused.count(name) || used.count(name)) {
+    if (fnused.count(name) || u.count(name)) {
         auto &next = fnnextsuffix.try_emplace(base, 2).first->second;
         do name = cat(base, "_", next++);
-        while (fnused.count(name) || used.count(name));
+        while (fnused.count(name) || u.count(name));
     }
     fnused.insert(name);
+    allfnused.insert(name);
     return name;
 }
 

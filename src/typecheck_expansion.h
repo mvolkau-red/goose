@@ -8,7 +8,7 @@ namespace goose {
 // supply a value. Arm fragments count only when their source is nonempty.
 // This reads source shapes without checking or expanding expressions: a
 // nested block's locals are not in scope yet, and its tail may be unreachable.
-inline bool TypeCheck::IsValuelessTail(const Node *n) {
+GOOSE_IMPL bool TypeCheck::IsValuelessTail(const Node *n) {
     size_t visited = 0;
     vector<pair<int, TypeExpr *>> bindings;
     function<TypeExpr *(TypeExpr *)> shape = [&](TypeExpr *t) -> TypeExpr * {
@@ -39,7 +39,8 @@ inline bool TypeCheck::IsValuelessTail(const Node *n) {
         // Normal expansion diagnoses an oversized reachable source. The
         // shape walk must stay bounded even for a tail never reached.
         if (++visited > ExpansionClone::MAXNODES) return false;
-        if (Is<While>(x) || Is<ForLoop>(x)) return true;
+        if (Is<While>(x)) return true;
+        if (auto fl = Is<ForLoop>(x)) return fl->reduce == RED_NONE;
         if (auto fi = Is<IfExpr>(x))
             return !fi->elseb || walk(fi->thenb) || walk(fi->elseb);
         if (auto m = Is<MatchExpr>(x)) return arms(m->arms);
@@ -86,7 +87,76 @@ inline bool TypeCheck::IsValuelessTail(const Node *n) {
 // The constant a `const for` source entry or a `const if` operand (`what`)
 // is, as a literal node: a typed or adaptable integer, a float, a bool or a
 // string (const_for.md §3.3, §11.2).
-inline Node *TypeCheck::ExpansionConstant(Node *n, set<VarDecl *> &visiting, const char *what) {
+GOOSE_IMPL Node *TypeCheck::LookupTargetConst(string_view name, Line l) {
+    if (name == "TARGET_OS") return ast.New<StrLit>(l, ast.target.os);
+    if (name == "TARGET_ARCH") return ast.New<StrLit>(l, ast.target.arch);
+    if (name == "TARGET_PTR_BITS") return ast.New<IntLit>(l, ast.target.ptr_bits);
+    if (name == "HOST_OS") return ast.New<StrLit>(l, ast.target.host_os);
+    if (name == "HOST_ARCH") return ast.New<StrLit>(l, ast.target.host_arch);
+    if (name == "BUILD_DEBUG") return ast.New<BoolLit>(l, ast.target.debug);
+    return nullptr;
+}
+
+GOOSE_IMPL Node *TypeCheck::LookupConstParam(string_view name, Line l) {
+    auto b = LookupBindingOuter(name);
+    if (b && b->kind == TY_CONSTVAL && b->cval && b->cval->val) {
+        auto c = b->cval->val->Clone(ast);
+        c->line = l;
+        if (auto i = Is<IntLit>(c); i && b->cval->valtype && b->cval->valtype->kind == TY_INT)
+            i->fixedtype = ast.PlainOf(b->cval->valtype);
+        return c;
+    }
+    return nullptr;
+}
+
+GOOSE_IMPL TypeExpr *TypeCheck::EvalConstArg(TypeExpr *arg, TypeExpr *expected_ty, Line l) {
+    Node *expr = nullptr;
+    if (arg->kind == TY_CONSTVAL && arg->cval) {
+        expr = arg->cval->val;
+    } else if (arg->kind == TY_GENERIC && arg->named) {
+        if (auto bound = LookupBindingOuter(arg->named->name); bound && bound->kind == TY_CONSTVAL && bound->cval)
+            expr = bound->cval->val;
+        else
+            expr = ast.New<Ident>(l, arg->named->name, arg->named->ns);
+    } else {
+        Error(l, cat("const generic parameter requires a constant value, got type ", TypeStr(arg)));
+    }
+    set<VarDecl *> visiting;
+    auto c = ExpansionConstant(expr, visiting, "const generic argument");
+    auto vt = expected_ty ? Subst(expected_ty) : nullptr;
+    if (vt && vt->kind == TY_INT) {
+        auto il = Is<IntLit>(c);
+        if (!il) Error(l, cat("const generic argument must be an integer for type ", TypeStr(vt)));
+        if (!FitsIntStorage(il->val, il->uns, vt->intstorage))
+            Error(l, cat("const generic argument does not fit ", TypeStr(vt)));
+        il->fixedtype = ast.PlainOf(vt);
+        il->uns = vt->intstorage == IS_U64 && il->val < 0;
+    } else if (vt && vt->kind == TY_BOOL) {
+        if (!Is<BoolLit>(c)) Error(l, "const generic argument must be a bool");
+    } else if (vt && vt->kind == TY_SLICE && IsU8(vt->sub)) {
+        if (!Is<StrLit>(c)) Error(l, "const generic argument must be a string literal");
+    } else if (vt) {
+        Error(l, cat("unsupported const generic parameter type ", TypeStr(vt),
+                     " (expected integer, bool, or u8[:])"));
+    }
+    return ast.NewConstValType(c, vt, l);
+}
+
+GOOSE_IMPL void TypeCheck::CheckConstRequires(const vector<ConstAssert *> &reqs) {
+    Saved<const char *> what(constcondition, "const requires condition");
+    for (auto ca : reqs) {
+        if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
+    }
+}
+
+GOOSE_IMPL Node *TypeCheck::ExpansionConstant(Node *n, set<VarDecl *> &visiting, const char *what) {
+    if (auto q = Is<ConstQuery>(n)) return EvalConstQueryNode(q);
+    if (auto id = Is<Ident>(n)) {
+        if (auto cp = LookupConstParam(id->name, n->line)) return cp;
+        if (!ast.LookupGlobal(id->name, id->ns)) {
+            if (auto tc = LookupTargetConst(id->name, n->line)) return tc;
+        }
+    }
     // Checking a named global may have inserted its ordinary integer-to-
     // float conversion. This is not permission for a source-level cast.
     if (auto a = Is<AsCast>(n); a && a->implicit) {
@@ -176,7 +246,7 @@ static bool CompareResult(TType op, int cmp) {
 // (const_for.md §11.2). Integers unify as constant arithmetic unifies them
 // (ConstIntValue's binary case); an integer beside a float converts (§6.3);
 // booleans and strings take `==` and `!=` only.
-inline bool TypeCheck::ConstComparison(Binary *b) {
+GOOSE_IMPL bool TypeCheck::ConstComparison(Binary *b) {
     auto what = constcondition;
     ConstNames(b->left, what);
     ConstNames(b->right, what);
@@ -204,9 +274,9 @@ inline bool TypeCheck::ConstComparison(Binary *b) {
             : (l.ival > r.ival) - (l.ival < r.ival);
         return CompareResult(b->op, cmp);
     }
-    // A query is a bool constant, as a named one is.
+    // A query evaluates to its constant literal (bool, int, or string).
     auto operand = [&](Node *n) -> Node * {
-        if (auto q = Is<ConstQuery>(n)) return ast.New<BoolLit>(n->line, ConstQueryValue(q));
+        if (auto q = Is<ConstQuery>(n)) return EvalConstQueryNode(q);
         return ExpansionConstant(n, visiting, what);
     };
     auto lc = operand(b->left), rc = operand(b->right);
@@ -236,41 +306,132 @@ inline bool TypeCheck::ConstComparison(Binary *b) {
     return equal == (b->op == T_EQ);
 }
 
-inline bool TypeCheck::ConstQueryValue(ConstQuery *q) {
-    if (q->query == Q_HAS_DEFAULT) {
-        if (!q->owner)
-            Error(q, cat("has_default<", q->name, "> requires ", q->name,
-                         " to be a fields<T> accessor binding in scope"));
-        // Only a written `= ...` counts, whatever the field's type defaults
-        // to on its own; the expression itself is not evaluated.
-        auto owner = ast.PlainOf(q->owner);
-        auto &fields = owner->kind == TY_VARIANT ? owner->var->variant->fields
-                                                 : GetStructInst(owner)->st->fields;
-        for (auto &f : fields) if (f.name == q->field) return f.defaultval != nullptr;
-        Error(q, cat("internal: has_default of unknown field ", q->field));
-    }
-    auto what = q->query == Q_SAME ? "same" : "holds_linear";
-    TypeExpr *ts[2];
-    for (size_t i = 0; i < q->types.size(); i++) {
-        auto raw = q->types[i];
+GOOSE_IMPL Node *TypeCheck::EvalConstQueryNode(ConstQuery *q) {
+    auto resolve_type = [&](TypeExpr *raw, const char *what) -> TypeExpr * {
         ConstNamesIn(raw);
         auto t = Subst(raw);
-        // Validation reports an unknown name before it could pass as a generic.
         if (t->kind != TY_FN) ValidateType(t, q->line, VT_POINTEE);
         if (HasGenerics(t)) Error(q, cat(what, " requires concrete types, got ", TypeStr(t)));
-        ts[i] = t;
+        return t;
+    };
+    auto find_notes = [&](const char *what) -> const vector<Note> * {
+        if (q->owner) {
+            auto owner = ast.PlainOf(q->owner);
+            auto &fields = owner->kind == TY_VARIANT ? owner->var->variant->fields
+                                                     : GetStructInst(owner)->st->fields;
+            for (auto &f : fields) if (f.name == q->field) return &f.notes;
+            Error(q, cat("internal: ", what, " of unknown field ", q->field));
+        }
+        if (!q->types.empty()) {
+            auto t = ast.PlainOf(resolve_type(q->types[0], what));
+            if (t->kind == TY_STRUCT) return &t->struc->st->notes;
+            if (t->kind == TY_ENUM) return &t->enu->en->notes;
+            Error(q, cat(what, " requires a fields<T> accessor, struct, or enum type, got ", TypeStr(t)));
+        }
+        Error(q, cat(what, " requires a fields<T> accessor or nominal type"));
+    };
+    int ptr_bytes = ast.target.ptr_bits / 8;
+    switch (q->query) {
+        case Q_SIZEOF: {
+            auto t = resolve_type(q->types[0], "sizeof");
+            return ast.New<IntLit>(q->line, TypeByteSize(t, ptr_bytes));
+        }
+        case Q_ALIGNOF: {
+            auto t = resolve_type(q->types[0], "alignof");
+            return ast.New<IntLit>(q->line, TypeAlignOf(t, ptr_bytes));
+        }
+        case Q_OFFSETOF: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "offsetof"));
+            if (t->kind != TY_STRUCT) Error(q, cat("offsetof requires a struct type, got ", TypeStr(t)));
+            auto inst = GetStructInst(t);
+            auto fname = q->owner ? q->field : q->name;
+            int64_t total = 0;
+            auto offs = FieldByteOffsets(inst->st->fields, inst->ftypes, total, ptr_bytes);
+            for (size_t i = 0; i < inst->st->fields.size(); i++) {
+                if (!inst->st->fields[i].ispad && inst->st->fields[i].name == fname)
+                    return ast.New<IntLit>(q->line, offs[i]);
+            }
+            Error(q, cat("struct ", TypeStr(t), " has no field named ", fname));
+        }
+        case Q_NOTE_ARG: {
+            auto notes = find_notes("note_arg");
+            for (auto &n : *notes)
+                if (n.name == q->arg) return ast.New<StrLit>(q->line, n.args);
+            return ast.New<StrLit>(q->line, "");
+        }
+        case Q_HAS_NOTE: {
+            auto notes = find_notes("has_note");
+            return ast.New<BoolLit>(q->line, HasNote(*notes, q->arg));
+        }
+        case Q_HAS_DEFAULT: {
+            if (!q->owner)
+                Error(q, cat("has_default<", q->name, "> requires ", q->name,
+                             " to be a fields<T> accessor binding in scope"));
+            auto owner = ast.PlainOf(q->owner);
+            auto &fields = owner->kind == TY_VARIANT ? owner->var->variant->fields
+                                                     : GetStructInst(owner)->st->fields;
+            for (auto &f : fields) if (f.name == q->field) return ast.New<BoolLit>(q->line, f.defaultval != nullptr);
+            Error(q, cat("internal: has_default of unknown field ", q->field));
+        }
+        case Q_SAME: {
+            auto t0 = resolve_type(q->types[0], "same");
+            auto t1 = resolve_type(q->types[1], "same");
+            return ast.New<BoolLit>(q->line, TypeEq(t0, t1));
+        }
+        case Q_HOLDS_LINEAR: {
+            auto t0 = resolve_type(q->types[0], "holds_linear");
+            return ast.New<BoolLit>(q->line, t0->kind != TY_FN && HoldsLinear(t0));
+        }
+        case Q_TYPENAME: {
+            auto t = resolve_type(q->types[0], "typename");
+            return ast.New<StrLit>(q->line, TypeStr(t));
+        }
+        case Q_IS_INT: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_int"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_INT);
+        }
+        case Q_IS_SIGNED: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_signed"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_INT && !IsUnsigned(t->intstorage));
+        }
+        case Q_IS_FLOAT: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_float"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_FLT);
+        }
+        case Q_IS_BOOL: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_bool"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_BOOL);
+        }
+        case Q_IS_STRUCT: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_struct"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_STRUCT);
+        }
+        case Q_IS_ENUM: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_enum"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_ENUM);
+        }
+        case Q_IS_SLICE: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_slice"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_SLICE);
+        }
+        case Q_IS_ARRAY: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_array"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_ARRAY);
+        }
     }
-    // Whether a value of the type carries an obligation, or has a part that
-    // does (docs/design/ownership.md 4.1): what a copy of it, or storage
-    // reused under it, would lose track of.
-    if (q->query == Q_HOLDS_LINEAR) return ts[0]->kind != TY_FN && HoldsLinear(ts[0]);
-    return TypeEq(ts[0], ts[1]);
+    Error(q, "internal: unknown const query");
+}
+
+GOOSE_IMPL bool TypeCheck::ConstQueryValue(ConstQuery *q) {
+    auto res = EvalConstQueryNode(q);
+    if (auto bl = Is<BoolLit>(res)) return bl->val;
+    Error(q, cat("const condition requires a bool, got ", AConstantKind(res)));
 }
 
 // A `const if` condition's value in this specialization (const_for.md
 // §11.2): boolean constants and queries, `!`, `&&`, `||`, and comparisons of
 // constant operands. Anything else is an error, never a runtime branch.
-inline bool TypeCheck::ConstCondition(Node *n) {
+GOOSE_IMPL bool TypeCheck::ConstCondition(Node *n) {
     if (auto b = Is<BoolLit>(n)) return b->val;
     if (auto q = Is<ConstQuery>(n)) return ConstQueryValue(q);
     if (auto u = Is<Unary>(n); u && u->op == T_NOT) return !ConstCondition(u->child);
@@ -299,7 +460,7 @@ inline bool TypeCheck::ConstCondition(Node *n) {
     Error(n, cat(what, " requires a constant: ", ExprStr(n), " is not one"));
 }
 
-inline ConstIfBranch *TypeCheck::SelectBranch(ConstIf *ci) {
+GOOSE_IMPL ConstIfBranch *TypeCheck::SelectBranch(ConstIf *ci) {
     for (auto &br : ci->branches)
         if (!br.cond || ConstCondition(br.cond)) return &br;
     return nullptr;
@@ -310,7 +471,7 @@ inline ConstIfBranch *TypeCheck::SelectBranch(ConstIf *ci) {
 // and empty where no branch is chosen. The block is a plain scope, not an
 // expansion boundary: `break` and `continue` leave it as they leave an
 // `if`'s branch. The branch not chosen is never checked.
-inline Block *TypeCheck::ExpandSelection(ConstIf *ci) {
+GOOSE_IMPL Block *TypeCheck::ExpandSelection(ConstIf *ci) {
     auto out = ast.New<Block>(ci->line);
     out->origin = ci->Origin();
     out->expansiontrace = ci->expansiontrace;
@@ -321,7 +482,7 @@ inline Block *TypeCheck::ExpandSelection(ConstIf *ci) {
 // A `const assert` in this specialization (const_for.md §11.7): nothing,
 // where its condition holds, and the error its message words where it does
 // not, which the instantiation trace takes to the call that made it so.
-inline Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {
+GOOSE_IMPL Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {
     Saved<const char *> what(constcondition, "const assert condition");
     if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
     auto out = ast.New<Block>(ca->line);
@@ -330,7 +491,7 @@ inline Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {
     return out;
 }
 
-inline void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(ExpansionClone &)> &emit) {
+GOOSE_IMPL void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(ExpansionClone &)> &emit) {
     // Resolve the complete source before creating any fragment instances.
     vector<vector<ExpansionArg>> entries;
     vector<string> descriptions;
@@ -360,11 +521,28 @@ inline void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(Expansio
             // A variant type's payload is a struct-like run of fields (§3.5),
             // reached as a struct's are, on a value of that variant type.
             auto t = ast.PlainOf(types[0]);
-            auto &fields = t->kind == TY_VARIANT ? t->var->variant->fields : GetStructInst(t)->st->fields;
-            for (auto &f : fields) {
+            const vector<Field> *fields = nullptr;
+            const vector<TypeExpr *> *ftypes = nullptr;
+            if (t->kind == TY_VARIANT) {
+                auto ei = GetEnumInst(t->var->adt);
+                auto vi = (size_t)ei->en->VariantIndex(t->var->variant);
+                fields = &t->var->variant->fields;
+                ftypes = &ei->vftypes[vi];
+            } else {
+                auto si = GetStructInst(t);
+                fields = &si->st->fields;
+                ftypes = &si->ftypes;
+            }
+            for (size_t fi = 0; fi < fields->size(); fi++) {
+                auto &f = (*fields)[fi];
                 if (f.ispad) continue;
-                entries.push_back({ { cf->bindings[0], ast.New<StrLit>(cf->line, string(f.name)) },
-                                    { cf->bindings[1], nullptr, nullptr, t, f.name } });
+                vector<ExpansionArg> row = {
+                    { cf->bindings[0], ast.New<StrLit>(cf->line, string(f.name)) },
+                    { cf->bindings[1], nullptr, nullptr, t, f.name },
+                };
+                if (cf->bindings.size() == 3)
+                    row.push_back({ cf->bindings[2], nullptr, (*ftypes)[fi] });
+                entries.push_back(std::move(row));
                 descriptions.push_back(cat("field ", TypeStr(t), ".", f.name));
             }
         } else if (cf->source == ES_VARIANTS) {
@@ -406,7 +584,7 @@ inline void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(Expansio
     }
 }
 
-inline Block *TypeCheck::ExpandStatements(ConstFor *cf) {
+GOOSE_IMPL Block *TypeCheck::ExpandStatements(ConstFor *cf) {
     auto out = ast.New<Block>(cf->line);
     out->origin = cf->Origin();
     out->expansiontrace = cf->expansiontrace;
@@ -421,7 +599,7 @@ inline Block *TypeCheck::ExpandStatements(ConstFor *cf) {
 // A match's arm list with each `const for` of arms replaced by its arms, one
 // set per entry, and each `const if` by its chosen branch's arms, in place:
 // the ordinary match checks then see every arm.
-inline void TypeCheck::ExpandArms(vector<MatchArm> &arms) {
+GOOSE_IMPL void TypeCheck::ExpandArms(vector<MatchArm> &arms) {
     if (none_of(arms.begin(), arms.end(), [](const MatchArm &a) { return a.expansion != nullptr; }))
         return;
     vector<MatchArm> flat;
@@ -451,7 +629,7 @@ inline void TypeCheck::ExpandArms(vector<MatchArm> &arms) {
     arms = std::move(flat);
 }
 
-inline void TypeCheck::ExpandInitializers(vector<FieldInit> &inits) {
+GOOSE_IMPL void TypeCheck::ExpandInitializers(vector<FieldInit> &inits) {
     auto expansion = [](const FieldInit &fi) { return Is<ConstFor>(fi.val) || Is<ConstIf>(fi.val); };
     if (none_of(inits.begin(), inits.end(), expansion)) return;
     vector<FieldInit> flat;

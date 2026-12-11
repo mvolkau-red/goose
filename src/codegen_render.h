@@ -12,20 +12,21 @@ namespace goose {
 // value renders structurally into a u8[>..] builder, or through a user
 // `format` overload recorded on the call for its type.
 
-inline TypeExpr *CodeGen::GrowU8() {
+GOOSE_IMPL TypeExpr *CodeGen::GrowU8() {
     if (growu8) return growu8;
+    BailIfWorker();
     growu8 = ast.ArrayOf(ast.inttypes[IS_U8], A_GROW, Line {});
     return growu8;
 }
 
 // A u8[>..] builder on a statement stack.
-inline CodeGen::Loc CodeGen::TempBuilder() {
+GOOSE_IMPL CodeGen::Loc CodeGen::TempBuilder() {
     string stk;
     auto h = RzTemp(GrowU8(), stk);
     return RzTempLoc(GrowU8(), h, stk);
 }
 
-inline Call *CodeGen::FmtContext(Call *c, Node *arg) {
+GOOSE_IMPL Call *CodeGen::FmtContext(Call *c, Node *arg) {
     if (!c || c->fmtcontexts.empty()) return c;
     auto args = c->ArgNodes();
     size_t start = c->builtin == B_FORMAT ? 1 : 0;
@@ -34,14 +35,14 @@ inline Call *CodeGen::FmtContext(Call *c, Node *arg) {
     return c;
 }
 
-inline FnSpec *CodeGen::FmtSpecFor(Call *c, TypeExpr *t) {
+GOOSE_IMPL FnSpec *CodeGen::FmtSpecFor(Call *c, TypeExpr *t) {
     if (!c) return nullptr;
     for (auto &fs : c->fmtspecs) if (SameMangle(fs.first, t)) return fs.second;
     return nullptr;
 }
 
 // The scalar, bool, u8-array cases EmitFormatInto/EmitStr handle directly.
-inline bool CodeGen::SimpleText(Call *c, TypeExpr *t) {
+GOOSE_IMPL bool CodeGen::SimpleText(Call *c, TypeExpr *t) {
     if (FmtSpecFor(c, t)) return false;
     if (t->kind == TY_INT || t->kind == TY_FLT || t->kind == TY_BOOL) return true;
     if (t->kind == TY_ARRAY) return IsU8(t->arr->sub);
@@ -49,21 +50,21 @@ inline bool CodeGen::SimpleText(Call *c, TypeExpr *t) {
     return false;
 }
 
-inline void CodeGen::RenderLit(Loc &out, const string &text) {
+GOOSE_IMPL void CodeGen::RenderLit(Loc &out, const string &text) {
     L("GS_MEMCPY(", Top(out.stk), ", ", StrRaw(text), ", ", text.size(), ");");
     Bump(out.stk, cat(text.size()));
     L(out.lenlv, " += ", text.size(), ";");
 }
 
 // nexpr writes at the builder's top and yields the byte count.
-inline void CodeGen::RenderN(Loc &out, const string &nexpr) {
+GOOSE_IMPL void CodeGen::RenderN(Loc &out, const string &nexpr) {
     auto n = T();
     L("int64_t ", n, " = ", nexpr, ";");
     Bump(out.stk, n);
     L(out.lenlv, " += ", n, ";");
 }
 
-inline void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, Call *c, Line ln) {
+GOOSE_IMPL void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, Call *c, Line ln) {
     // A reference location whose checked type already decayed (a narrowed
     // optional, a plain reference in value position): the pointee.
     if (lv.t->kind == TY_REF && t->kind != TY_REF) DerefLoc(lv);
@@ -174,7 +175,9 @@ inline void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, Call 
             ind--;
             L("}");
             Loc el;
-            if (v.typedelems) {
+            if (t->kind == TY_ARRAY && IsColsArr(t)) {
+                el = ColRowLoc(lv, elem, v.elems, i);   // A row, gathered from its columns.
+            } else if (v.typedelems) {
                 el.t = elem;
                 el.val = true;
                 el.s = cat(p, "[", i, "]");
@@ -228,7 +231,7 @@ inline void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, Call 
                 PushSc(SC_PLAIN);
                 auto vt = VariantType(t, (int)vi);
                 Loc pl;
-                if (!EmptyLayout(ei->en->variants[vi].fields)) {
+                if (!VariantEmpty(ei, vi)) {
                     if (lv.val) {
                         pl = lv;
                         pl.t = vt;
@@ -275,7 +278,7 @@ inline void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, Call 
 }
 
 // A variant's positional literal, its payload's parts rendered from lv.
-inline void CodeGen::RenderVariant(Loc &out, Loc lv, TypeExpr *t, Call *c, Line ln) {
+GOOSE_IMPL void CodeGen::RenderVariant(Loc &out, Loc lv, TypeExpr *t, Call *c, Line ln) {
     auto ei = EIVar(t);
     auto vi = ei->en->VariantIndex(t->var->variant);
     auto &v = ei->en->variants[vi];
@@ -297,7 +300,7 @@ inline void CodeGen::RenderVariant(Loc &out, Loc lv, TypeExpr *t, Call *c, Line 
 // A reference to the value at lv, of type sub, for a function taking one: a
 // resizable's header and stack, a bytes value's address, a fixed value's
 // typed address.
-inline string CodeGen::RefArg(const Loc &lv, TypeExpr *sub, Line ln) {
+GOOSE_IMPL string CodeGen::RefArg(const Loc &lv, TypeExpr *sub, Line ln) {
     if (IsResz(sub)) {
         if (lv.hdr.empty() || lv.stk.empty())
             Fail(ln, "a format overload by reference needs a resizable with its own header");
@@ -320,7 +323,7 @@ inline string CodeGen::RefArg(const Loc &lv, TypeExpr *sub, Line ln) {
 // A pool reference to the reusable pool at lv, for a parameter its
 // specialization takes one for (IsPoolParam), as a call's argument is
 // (EmitArg): the pool's header and stack, and its free list's.
-inline string CodeGen::PrefArg(const Loc &lv, Line ln) {
+GOOSE_IMPL string CodeGen::PrefArg(const Loc &lv, Line ln) {
     if (lv.hdr.empty() || lv.stk.empty() || lv.fl.empty() || lv.flstk.empty())
         Fail(ln, "internal: a pool reference to storage that is no pool");
     auto p = T();
@@ -329,12 +332,14 @@ inline string CodeGen::PrefArg(const Loc &lv, Line ln) {
 }
 
 // A user `format(out, v)` overload applied to the value at lv.
-inline void CodeGen::EmitUserFormat(Loc &out, Loc lv, FnSpec *sp, Line ln) {
+GOOSE_IMPL void CodeGen::EmitUserFormat(Loc &out, Loc lv, FnSpec *sp, Line ln) {
     assert(!out.hdr.empty() && !out.stk.empty());
     PushSc(SC_PLAIN);
     if (sp->sf->isextern) {
-        if (std::find(usedexterns.begin(), usedexterns.end(), sp) == usedexterns.end())
+        if (std::find(usedexterns.begin(), usedexterns.end(), sp) == usedexterns.end()) {
+            BailIfWorker();
             usedexterns.push_back(sp);
+        }
         auto r = T();
         L("gs_rref ", r, " = { (gs_rhdr *)&", out.hdr, ", ", out.stk, " };");
         auto pt = sp->argtypes[1];
@@ -363,7 +368,7 @@ inline void CodeGen::EmitUserFormat(Loc &out, Loc lv, FnSpec *sp, Line ln) {
                                     : LoadLoc(lv, pt, ln);
     if (PtrAbi(pt)) arg = cat("&", Snapshot(pt, arg));
     MarkFlush();
-    auto &ki = sinfo[sp];
+    auto &ki = SInfo(sp);
     // The callee's stacks start above everything live here, the builder's
     // and the value's included, like any other call's (SpTop). This is
     // always inside a function or a global initializer, whose stack
@@ -387,19 +392,19 @@ inline void CodeGen::EmitUserFormat(Loc &out, Loc lv, FnSpec *sp, Line ln) {
 // one per type. It is handed the builder and a reference to the value, as
 // an overload taking it by reference is, and its body is emitted after the
 // specializations' (EmitRenderFn).
-inline string CodeGen::RenderFn(TypeExpr *t, Line ln) {
+GOOSE_IMPL string CodeGen::RenderFn(TypeExpr *t, Line ln) {
     auto m = Mangle(t);
     if (auto it = renderfns.find(m); it != renderfns.end()) return it->second;
     auto name = Unique(cat("gs_render_", m));
     renderfns[m] = name;
     auto vt = IsResz(t) ? string("gs_rref") : IsBytesT(t) ? string("uint8_t *") : cat(CT(t), " *");
-    auto sig = cat("static void ", name, "(gs_rref gs_out, ", vt, " gs_v)");
+    auto sig = cat(FnLink(), "void ", name, "(gs_rref gs_out, ", vt, " gs_v)");
     Append(protos, sig, ";\n");
     renderqueue.push_back({ t, ln, sig });
     return name;
 }
 
-inline void CodeGen::EmitRenderCall(Loc &out, const Loc &lv, TypeExpr *t, Line ln) {
+GOOSE_IMPL void CodeGen::EmitRenderCall(Loc &out, const Loc &lv, TypeExpr *t, Line ln) {
     assert(!out.hdr.empty() && !out.stk.empty());
     auto fn = RenderFn(t, ln);
     MarkFlush();
@@ -422,7 +427,7 @@ inline void CodeGen::EmitRenderCall(Loc &out, const Loc &lv, TypeExpr *t, Line l
 // OverloadedPart), so the overloads of a print are all run at its first
 // level, by the function printing, above its live stacks. spexpr is "0"
 // only so that nothing below forms a stack expression by accident.
-inline void CodeGen::EmitRenderFn(RenderFnReq r) {
+GOOSE_IMPL void CodeGen::EmitRenderFn(RenderFnReq r) {
     curspec = nullptr;
     curinfo = nullptr;
     ResetFnState();
@@ -454,7 +459,7 @@ inline void CodeGen::EmitRenderFn(RenderFnReq r) {
 // what the reference names, which is where the checker binds it (§3.7,
 // DecayRef's slot), not a copy of it. A varint pointee is rendered as the
 // i64 it decodes to, a value no storage holds.
-inline CodeGen::Loc CodeGen::RenderedLoc(Node *a) {
+GOOSE_IMPL CodeGen::Loc CodeGen::RenderedLoc(Node *a) {
     auto c = Is<Call>(a);
     auto ib = Is<InlineBlock>(a);
     TypeExpr *rt = nullptr;
@@ -477,7 +482,7 @@ inline CodeGen::Loc CodeGen::RenderedLoc(Node *a) {
 }
 
 // A value rendered into a builder of its own: the print and str paths.
-inline CodeGen::Loc CodeGen::RenderToTemp(Node *a, Call *c) {
+GOOSE_IMPL CodeGen::Loc CodeGen::RenderToTemp(Node *a, Call *c) {
     auto b = TempBuilder();
     auto lv = RenderedLoc(a);
     RenderLoc(b, lv, a->exprtype, false, c, a->line);
@@ -485,7 +490,7 @@ inline CodeGen::Loc CodeGen::RenderToTemp(Node *a, Call *c) {
 }
 
 // The C expression formatting scalar `a` at `dst`, yielding the byte count.
-inline string CodeGen::FmtCall(Node *a, const string &dst) {
+GOOSE_IMPL string CodeGen::FmtCall(Node *a, const string &dst) {
     auto t = a->exprtype;
     if (t->kind == TY_INT) {
         if (t->intstorage == IS_U64) return cat("gs_fmt_u64(", dst, ", ", GenX(a), ")");
@@ -501,7 +506,7 @@ inline string CodeGen::FmtCall(Node *a, const string &dst) {
 // the bytes are written straight at its stack top (the reservation has
 // room for them); a limited array formats into a buffer first, so the
 // capacity check comes before anything lands in it.
-inline void CodeGen::EmitFormatInto(Loc lv, Node *a, Line ln, Call *c) {
+GOOSE_IMPL void CodeGen::EmitFormatInto(Loc lv, Node *a, Line ln, Call *c) {
     c = FmtContext(c, a);
     auto v = ArrayView(lv);
     auto limited = lv.t->arr->akind == A_LIMITED;
@@ -552,7 +557,7 @@ inline void CodeGen::EmitFormatInto(Loc lv, Node *a, Line ln, Call *c) {
 // the receiving header -- or into a length prefix reserved in front of the
 // elements when the destination is a value slot (a u8[] element or field),
 // exactly as a named result lands there (§7.3).
-inline vector<string> CodeGen::EmitStr(Call *c, vector<Node *> &an, Dst d0, Line ln) {
+GOOSE_IMPL vector<string> CodeGen::EmitStr(Call *c, vector<Node *> &an, Dst d0, Line ln) {
     auto rd = OpenRzDest(GrowU8(), d0, ln, "str");
     auto cnt = T();
     L("int64_t ", cnt, " = 0;");
@@ -586,7 +591,7 @@ inline vector<string> CodeGen::EmitStr(Call *c, vector<Node *> &an, Dst d0, Line
 // Structural named-result discovery on the final body (NamedResultOf). Both
 // real functions and inlined bodies use it, so rewrites need not maintain an
 // AST annotation.
-inline const VarDef *CodeGen::NamedResult(Block *fnbody, SFunction *target,
+GOOSE_IMPL const VarDef *CodeGen::NamedResult(Block *fnbody, SFunction *target,
                                          size_t nrets, size_t resultidx) {
     return NamedResultOf(fnbody, target, nrets, resultidx);
 }
@@ -595,7 +600,7 @@ inline const VarDef *CodeGen::NamedResult(Block *fnbody, SFunction *target,
 // nonfixed return position is allocated at that destination; a return of any
 // other value builds it behind the local and moves it down (BindLocal marks
 // the local open there).
-inline void CodeGen::DetectNrvo(FnSpec *sp, bool er) {
+GOOSE_IMPL void CodeGen::DetectNrvo(FnSpec *sp, bool er) {
     nrvo.clear();
     // A long-distance return into this function lands its value over the
     // named result at the catch (EmitRfCheck).

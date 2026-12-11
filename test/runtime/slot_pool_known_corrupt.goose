@@ -7,7 +7,9 @@ fn take(p: slot_pool<i64>&) -> i64, i64 {
 }
 fn main() {
     pool.items.push(1);
-    pool.free_slots.push(99);
+    corrupt(pool);
     take(pool);
     print("unreachable");
 }
+// The bookkeeping is sealed: trusted code is the way to damage it.
+trusted fn corrupt(p: slot_pool<i64>&) { p.free_slots.push(99); }

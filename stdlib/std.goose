@@ -7,18 +7,18 @@
 
 // ---- scalars and bits --------------------------------------------------
 
-fn min<T>(a: T, b: T) -> T { if b < a { return b; } return a; }
-fn max<T>(a: T, b: T) -> T { if a < b { return b; } return a; }
-fn clamp<T>(x: T, lo: T, hi: T) -> T {
+pure fn min<T>(a: T, b: T) -> T { if b < a { return b; } return a; }
+pure fn max<T>(a: T, b: T) -> T { if a < b { return b; } return a; }
+pure fn clamp<T>(x: T, lo: T, hi: T) -> T {
     if x < lo { return lo; }
     if hi < x { return hi; }
     return x;
 }
 
-fn abs<T>(x: T) -> T { if x < 0 { return -x; } return x; }
+pure fn abs<T>(x: T) -> T { if x < 0 { return -x; } return x; }
 // libm's, which clear the sign bit: abs(-0.0) is 0.0, as IEEE 754 has it.
-extern fn abs(x: f32) -> f32 = "fabsf";
-extern fn abs(x: f64) -> f64 = "fabs";
+pure extern fn abs(x: f32) -> f32 = "fabsf";
+pure extern fn abs(x: f64) -> f64 = "fabs";
 
 // Truncating remainder pairs with `/`. The product stays between a and
 // zero; divisor -1 has remainder zero even when its quotient cannot fit.
@@ -71,15 +71,15 @@ fn next_pow2(x: i64) -> i64 {
 
 // The bits set, and the leading / trailing zero bits, 64 for zero: the
 // runtime's (src/runtime/runtime_ext.h), one instruction where it can.
-extern fn popcount(x: u64) -> i64 = "gs_popcount";
-extern fn clz(x: u64) -> i64 = "gs_clz";
-extern fn ctz(x: u64) -> i64 = "gs_ctz";
+pure extern fn popcount(x: u64) -> i64 ensures result >= 0 && result <= 64 = "gs_popcount";
+pure extern fn clz(x: u64) -> i64 ensures result >= 0 && result <= 64 = "gs_clz";
+pure extern fn ctz(x: u64) -> i64 ensures result >= 0 && result <= 64 = "gs_ctz";
 
 // a * b in 128 bits: mul_hi is the high half (the runtime's, one
 // instruction where the C compiler has one), and mul_wide both halves from
 // one multiplication. Multi-precision arithmetic multiplies 64-bit limbs
 // with it.
-extern fn mul_hi(a: u64, b: u64) -> u64 = "gs_mul_hi";
+pure extern fn mul_hi(a: u64, b: u64) -> u64 = "gs_mul_hi";
 extern fn bits_detail::mul_wide(a: u64, b: u64, lo: u64&) -> u64 = "gs_mul_wide";
 fn mul_wide(a: u64, b: u64) -> u64, u64 {
     var lo: u64 = 0;
@@ -109,19 +109,19 @@ fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64 {
 // negative n turns the other way. Masking n first makes its conversion to
 // i64 exact at every count type. These and byte_swap are the runtime's, so
 // that each is one instruction where the C compiler has one.
-extern fn bits_detail::rotl32(x: u32, n: i64) -> u32 = "gs_rotl32";
-extern fn bits_detail::rotl64(x: u64, n: i64) -> u64 = "gs_rotl64";
-extern fn bits_detail::rotr32(x: u32, n: i64) -> u32 = "gs_rotr32";
-extern fn bits_detail::rotr64(x: u64, n: i64) -> u64 = "gs_rotr64";
+pure extern fn bits_detail::rotl32(x: u32, n: i64) -> u32 = "gs_rotl32";
+pure extern fn bits_detail::rotl64(x: u64, n: i64) -> u64 = "gs_rotl64";
+pure extern fn bits_detail::rotr32(x: u32, n: i64) -> u32 = "gs_rotr32";
+pure extern fn bits_detail::rotr64(x: u64, n: i64) -> u64 = "gs_rotr64";
 fn rotl<N>(x: u32, n: N) -> u32 { bits_detail::rotl32(x, (n & 31) as i64) }
 fn rotl<N>(x: u64, n: N) -> u64 { bits_detail::rotl64(x, (n & 63) as i64) }
 fn rotr<N>(x: u32, n: N) -> u32 { bits_detail::rotr32(x, (n & 31) as i64) }
 fn rotr<N>(x: u64, n: N) -> u64 { bits_detail::rotr64(x, (n & 63) as i64) }
 
 // x with its bytes in the opposite order.
-extern fn bits_detail::byte_swap16(x: u16) -> u16 = "gs_byte_swap16";
-extern fn bits_detail::byte_swap32(x: u32) -> u32 = "gs_byte_swap32";
-extern fn bits_detail::byte_swap64(x: u64) -> u64 = "gs_byte_swap64";
+pure extern fn bits_detail::byte_swap16(x: u16) -> u16 = "gs_byte_swap16";
+pure extern fn bits_detail::byte_swap32(x: u32) -> u32 = "gs_byte_swap32";
+pure extern fn bits_detail::byte_swap64(x: u64) -> u64 = "gs_byte_swap64";
 fn byte_swap(x: u16) -> u16 { bits_detail::byte_swap16(x) }
 fn byte_swap(x: u32) -> u32 { bits_detail::byte_swap32(x) }
 fn byte_swap(x: u64) -> u64 { bits_detail::byte_swap64(x) }
@@ -226,16 +226,63 @@ fn hash(x: f64) -> u64 {
     return hash_mix(b ^ (b >> 32));
 }
 
-// The 8 bytes of s from i, and the 4 bytes, little-endian; C compilers turn
-// each into one load.
-fn hash_le64(s: u8[:], i: i64) -> u64 {
-    let c = s[i..i + 8];
-    c[0] | (c[1] as u64) << 8 | (c[2] as u64) << 16 | (c[3] as u64) << 24 |
-        (c[4] as u64) << 32 | (c[5] as u64) << 40 | (c[6] as u64) << 48 | (c[7] as u64) << 56
+// The 8 bytes of s from i, and the 4 bytes, little-endian, each one
+// unaligned load after one range check: s[i..i + 8] must exist. Byte tricks
+// on words (hashing, SWAR scans) are built on these, since eight byte loads
+// with a check each are 6x slower than the word.
+pure extern fn load_detail::le64(s: const u8[:], i: i64) -> u64 = "gs_load_le64";
+pure extern fn load_detail::le32(s: const u8[:], i: i64) -> u64 = "gs_load_le32";
+pure fn load_le64(s: const u8[:], i: i64) -> u64 {
+    assert(i >= 0 && i <= s.len - 8);
+    return load_detail::le64(s, i);
 }
-fn hash_le32(s: u8[:], i: i64) -> u64 {
-    let c = s[i..i + 4];
-    c[0] | (c[1] as u64) << 8 | (c[2] as u64) << 16 | (c[3] as u64) << 24
+pure fn load_le32(s: const u8[:], i: i64) -> u64 {
+    assert(i >= 0 && i <= s.len - 4);
+    return load_detail::le32(s, i);
+}
+
+// 16-byte group compare and high-bit extraction into a 16-bit mask (bit k for
+// s[i + k]). SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere.
+pure extern fn load_detail::match_byte16(s: const u8[:], i: i64, b: u8) -> u32 = "gs_match_byte16";
+pure extern fn load_detail::match_high_bit16(s: const u8[:], i: i64) -> u32 = "gs_match_high_bit16";
+pure fn match_byte16(s: const u8[:], i: i64, b: u8) -> u32 {
+    assert(i >= 0 && i <= s.len - 16);
+    return load_detail::match_byte16(s, i, b);
+}
+pure fn match_high_bit16(s: const u8[:], i: i64) -> u32 {
+    assert(i >= 0 && i <= s.len - 16);
+    return load_detail::match_high_bit16(s, i);
+}
+
+// Saturating addition and subtraction: clamp at the type's bounds instead of
+// wrapping. Branchless idioms auto-vectorize to paddusb/psubusb/paddsw inside simd for.
+@associative @commutative @monoid(0) pure fn add_sat(a: u8, b: u8) -> u8 { let s = a + b; if s < a { return 255; } return s; }
+pure fn sub_sat(a: u8, b: u8) -> u8 { if a <= b { return 0; } return a - b; }
+@associative @commutative @monoid(0) pure fn add_sat(a: u16, b: u16) -> u16 { let s = a + b; if s < a { return 65535; } return s; }
+pure fn sub_sat(a: u16, b: u16) -> u16 { if a <= b { return 0; } return a - b; }
+@associative @commutative @monoid(0) pure fn add_sat(a: u32, b: u32) -> u32 { let s = a + b; if s < a { return 4294967295; } return s; }
+pure fn sub_sat(a: u32, b: u32) -> u32 { if a <= b { return 0; } return a - b; }
+@associative @commutative @monoid(0) pure fn add_sat(a: u64, b: u64) -> u64 { let s = a + b; if s < a { return 0xFFFFFFFFFFFFFFFF; } return s; }
+pure fn sub_sat(a: u64, b: u64) -> u64 { if a <= b { return 0; } return a - b; }
+pure fn add_sat(a: i8, b: i8) -> i8 { clamp((a as i64) + b, -128, 127) as! i8 }
+pure fn sub_sat(a: i8, b: i8) -> i8 { clamp((a as i64) - b, -128, 127) as! i8 }
+pure fn add_sat(a: i16, b: i16) -> i16 { clamp((a as i64) + b, -32768, 32767) as! i16 }
+pure fn sub_sat(a: i16, b: i16) -> i16 { clamp((a as i64) - b, -32768, 32767) as! i16 }
+pure fn add_sat(a: i32, b: i32) -> i32 { clamp((a as i64) + b, -2147483648, 2147483647) as! i32 }
+pure fn sub_sat(a: i32, b: i32) -> i32 { clamp((a as i64) - b, -2147483648, 2147483647) as! i32 }
+pure fn add_sat(a: i64, b: i64) -> i64 {
+    let s = ((a as! u64) + (b as! u64)) as! i64;
+    if ((a ^ s) & (b ^ s)) < 0 {
+        return if a < 0 { -9223372036854775807 - 1 } else { 9223372036854775807 };
+    }
+    return s;
+}
+pure fn sub_sat(a: i64, b: i64) -> i64 {
+    let d = ((a as! u64) - (b as! u64)) as! i64;
+    if ((a ^ b) & (a ^ d)) < 0 {
+        return if a < 0 { -9223372036854775807 - 1 } else { 9223372036854775807 };
+    }
+    return d;
 }
 
 // Bytes, 8 at a time: one multiply and a rotate per word but the last,
@@ -253,13 +300,13 @@ fn hash(s: u8[:]) -> u64 {
     if n > 8 {
         var i = 0;
         while i < n - 8 {
-            h = (h ^ hash_le64(s, i)) * 11400714819323198485;
+            h = (h ^ load_le64(s, i)) * 11400714819323198485;
             h = rotl(h, 29);
             i += 8;
         }
-        w = hash_le64(s, n - 8);
+        w = load_le64(s, n - 8);
     } else if n >= 4 {
-        w = hash_le32(s, 0) | hash_le32(s, n - 4) << 32;
+        w = load_le32(s, 0) | load_le32(s, n - 4) << 32;
     } else if n > 0 {
         w = s[0] | (s[n >> 1] as u64) << 8 | (s[n - 1] as u64) << 16;
     }
@@ -278,19 +325,19 @@ fn hash_lanes(s: u8[:]) -> u64 {
     var g = h ^ 0x9E3779B97F4A7C15;
     var i = 0;
     while i < n - 24 {
-        h = (h ^ hash_le64(s, i)) * 11400714819323198485;
+        h = (h ^ load_le64(s, i)) * 11400714819323198485;
         h = rotl(h, 29);
-        g = (g ^ hash_le64(s, i + 8)) * 11400714819323198485;
+        g = (g ^ load_le64(s, i + 8)) * 11400714819323198485;
         g = rotl(g, 29);
         i += 16;
     }
     h = h ^ rotl(g, 31);
     while i < n - 8 {
-        h = (h ^ hash_le64(s, i)) * 11400714819323198485;
+        h = (h ^ load_le64(s, i)) * 11400714819323198485;
         h = rotl(h, 29);
         i += 8;
     }
-    h = (h ^ hash_le64(s, n - 8)) * 11400714819323198485;
+    h = (h ^ load_le64(s, n - 8)) * 11400714819323198485;
     h = (h ^ (h >> 32)) * 15485907386658061715;
     return h ^ (h >> 32);
 }
@@ -299,18 +346,31 @@ fn hash_combine(seed: u64, h: u64) -> u64 {
     seed ^ (h + 11400714819323198485 + (seed << 6) + (seed >> 2))
 }
 
+// The hash of a struct (or variant payload) from its fields' hashes, in
+// declaration order: each field needs a `hash` overload of its own. A key type
+// opts in with a one-liner, `fn hash(k: key) -> u64 { hash_fields(k) }`, and
+// `dictionary` then takes it. Fields combine in order, so swapped fields hash
+// apart.
+fn hash_fields<T>(v: T) -> u64 {
+    var h: u64 = 0;
+    const for <N, A> in fields<T> { h = hash_combine(h, hash(v.A)); }
+    return h;
+}
+
 // ---- random numbers ---------------------------------------------------------
 // splitmix64: one word of state, which is also the seed.
 
 struct rng { s: u64 }
 
-fn rand_u64(r: rng&) -> u64 {
-    r.s = r.s + 11400714819323198485;
-    var z = r.s;
+fn splitmix64_next(s: u64&) -> u64 {
+    s = s + 11400714819323198485;
+    var z = s;
     z = (z ^ (z >> 30)) * 13787848793156543929;
     z = (z ^ (z >> 27)) * 10723151780598845931;
     return z ^ (z >> 31);
 }
+
+fn rand_u64(r: rng&) -> u64 { return splitmix64_next(r.s); }
 
 // Uniform in [0, n), n > 0. x % n alone favors the low results wherever n
 // does not divide 2^64; x is drawn again while it is below 2^64 % n, which
@@ -327,11 +387,13 @@ fn rand_int(r: rng&, n: i64) -> i64 {
     return (x % m) as i64;
 }
 
-// Uniform in [0, size), or [lo, lo + size), size > 0; the range has to fit
-// in i64. A size, not an end, so a range is never empty by an off-by-one.
+// Uniform in [0, size), or [lo, lo + size), size > 0; the last result,
+// lo + size - 1, has to fit in i64, or the call aborts. A size, not an end,
+// so a range is never empty by an off-by-one.
 fn rand_range(r: rng&, size: i64) -> i64 { rand_int(r, size) }
 fn rand_range(r: rng&, lo: i64, size: i64) -> i64 {
     assert(size > 0);
+    assert(lo <= 9223372036854775807 - (size - 1));
     return lo + rand_int(r, size);
 }
 
@@ -342,8 +404,8 @@ fn rand_f32(r: rng&) -> f32 { (rand_u64(r) >> 40) * (1.0 / 16777216.0) }
 
 // std imports nothing, so it names the two libm functions rand_gaussian needs
 // itself, in a namespace of their own, apart from math's sqrt and log.
-extern fn rand_detail::sqrt(x: f64) -> f64 = "gs_sqrt";
-extern fn rand_detail::log(x: f64) -> f64 = "gs_log";
+pure extern fn rand_detail::sqrt(x: f64) -> f64 = "gs_sqrt";
+pure extern fn rand_detail::log(x: f64) -> f64 = "gs_log";
 
 // Gaussian: the standard normal distribution (mean 0, variance 1), by
 // Marsaglia's polar method. A point
@@ -524,8 +586,64 @@ fn binary_search<T, F>(xs: T[:], v: T) -> i64, bool {
     return lo, lo < xs.len && !F(v, xs[lo]);
 }
 
-// The first / last occurrence of a subsequence, -1 if none.
-fn find<T>(xs: T[:], sub: T[:]) -> i64 {
+// Byte-slice substring search using hardware SIMD `find_byte` (`memchr`) + last-byte filter.
+pure fn find_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
+    if sub.len == 0 { return 0; }
+    if sub.len > xs.len { return -1; }
+    let first = sub[0];
+    if sub.len == 1 { return find_byte(xs, first); }
+    let limit = xs.len - sub.len + 1;
+    let last_idx = sub.len - 1;
+    let last = sub[last_idx];
+    var i: i64 = 0;
+    while i < limit {
+        let hit = find_byte(xs[i..limit], first);
+        if hit < 0 { return -1; }
+        i += hit;
+        if xs[i + last_idx] == last && xs[i..i + sub.len] == sub { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Last occurrence of byte `b` in `xs`, -1 if none (16-byte SIMD backward scan).
+pure fn rfind_byte(xs: const u8[:], b: u8) -> i64 {
+    var i = xs.len;
+    while i >= 16 {
+        i -= 16;
+        let m = match_byte16(xs, i, b);
+        if m != 0 { return i + (63 - clz(m)); }
+    }
+    while i > 0 {
+        i -= 1;
+        if xs[i] == b { return i; }
+    }
+    return -1;
+}
+
+// Backward byte-slice substring search using 16-byte SIMD `rfind_byte` + last-byte filter.
+pure fn rfind_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
+    if sub.len == 0 { return xs.len; }
+    if sub.len > xs.len { return -1; }
+    let first = sub[0];
+    if sub.len == 1 { return rfind_byte(xs, first); }
+    let last_idx = sub.len - 1;
+    let last = sub[last_idx];
+    var end = xs.len - sub.len + 1;
+    while end > 0 {
+        let hit = rfind_byte(xs[..end], first);
+        if hit < 0 { return -1; }
+        if xs[hit + last_idx] == last && xs[hit..hit + sub.len] == sub { return hit; }
+        end = hit;
+    }
+    return -1;
+}
+
+// The first / last occurrence of a subsequence, -1 if none (dispatches bytes to SIMD).
+pure fn find<T>(xs: T[:], sub: T[:]) -> i64 {
+    const if same<T, u8> || same<T, const u8> {
+        return find_bytes(xs, sub);
+    }
     if sub.len == 0 { return 0; }
     var i = 0;
     while i + sub.len <= xs.len {
@@ -534,7 +652,10 @@ fn find<T>(xs: T[:], sub: T[:]) -> i64 {
     }
     return -1;
 }
-fn rfind<T>(xs: T[:], sub: T[:]) -> i64 {
+pure fn rfind<T>(xs: T[:], sub: T[:]) -> i64 {
+    const if same<T, u8> || same<T, const u8> {
+        return rfind_bytes(xs, sub);
+    }
     if sub.len == 0 { return xs.len; }
     if sub.len > xs.len { return -1; }
     var i = xs.len - sub.len;
@@ -613,8 +734,16 @@ fn byte_set(bytes: u8[:]) -> ByteSet {
     return byte_set(members);
 }
 
+// The first i with s[i] == b, -1 if none: the C library's memchr, which is
+// several times faster than a loop over bytes from a few bytes up.
+pure extern fn find_byte(s: const u8[:], b: u8) -> i64 ensures result >= -1 && result < s.len = "gs_find_byte";
+
 // The first i with s[i] in the set, -1 if none.
-extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 = "gs_find_any";
+extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 ensures result >= -1 && result < s.len = "gs_find_any";
+
+// Bitmask of the first min(s.len, 64) bytes of s that belong to `set`
+// (bit k set iff s[k] in set; bits at and above s.len are 0).
+extern fn byte_mask64(s: const u8[:], set: const ByteSet&) -> u64 = "gs_byte_mask64";
 
 // find_pair, but for its check of d.
 extern fn byte_set_pair(s: const u8[:], a: const ByteSet&, d: i64,
@@ -688,17 +817,19 @@ fn reverse<T>(xs: T[:]) {
     }
 }
 
-// ASCII, in place.
-fn to_lower(s: u8[:]) {
-    for &c in s {
+// ASCII, in place (auto-vectorized via `simd fn`).
+simd fn to_lower(s: u8[:]) {
+    for i in 0..s.len {
+        let c = s[i];
         let mask: u8 = if c >= 'A' && c <= 'Z' { 32 } else { 0 };
-        c |= mask;
+        s[i] = c | mask;
     }
 }
-fn to_upper(s: u8[:]) {
-    for &c in s {
+simd fn to_upper(s: u8[:]) {
+    for i in 0..s.len {
+        let c = s[i];
         let mask: u8 = if c >= 'a' && c <= 'z' { 32 } else { 0 };
-        c ^= mask;
+        s[i] = c ^ mask;
     }
 }
 
@@ -763,12 +894,12 @@ fn sort_pivot<T, F>(v: T[:]) -> i64 {
     let a = 0;
     let b = n8 * 4;
     let c = n8 * 7;
-    if v.len < 128 { return sort_median3(v, a, b, c) { x, y => F(x, y) }; }
+    if v.len < 128 { return sort_median3(v, a, b, c, F); }
     let m8 = n8 / 8;
-    let ma = sort_median3(v, a, a + m8 * 4, a + m8 * 7) { x, y => F(x, y) };
-    let mb = sort_median3(v, b, b + m8 * 4, b + m8 * 7) { x, y => F(x, y) };
-    let mc = sort_median3(v, c, c + m8 * 4, c + m8 * 7) { x, y => F(x, y) };
-    return sort_median3(v, ma, mb, mc) { x, y => F(x, y) };
+    let ma = sort_median3(v, a, a + m8 * 4, a + m8 * 7, F);
+    let mb = sort_median3(v, b, b + m8 * 4, b + m8 * 7, F);
+    let mc = sort_median3(v, c, c + m8 * 4, c + m8 * 7, F);
+    return sort_median3(v, ma, mb, mc, F);
 }
 
 // Moves the elements x of v[1..] with F(x, v[0]) to the front of v[1..] and
@@ -821,10 +952,10 @@ fn sort<T>(xs: T[:]) { sort(xs) { a, b => a < b } }
 fn sort<T, F>(xs: T[:]) {
     let n = xs.len;
     if n <= 10 {
-        sort_insertion(xs) { a, b => F(a, b) };
+        sort_insertion(xs, F);
         return;
     }
-    let r = sort_run(xs) { a, b => F(a, b) };
+    let r = sort_run(xs, F);
     if r == n { return; }
     var limit = 2 * (63 - clz(n as u64));
     var st: i64[..144] = [];   // lo, hi, limit per deferred range
@@ -834,14 +965,14 @@ fn sort<T, F>(xs: T[:]) {
         let v = xs[lo..hi];
         if v.len > 10 && limit > 0 {
             limit -= 1;
-            swap_at(v, 0, sort_pivot(v) { a, b => F(a, b) });
+            swap_at(v, 0, sort_pivot(v, F));
             if lo > 0 && !F(xs[lo - 1], v[0]) {
                 let m = sort_partition(v) { a, b => !F(b, a) };
                 swap_at(v, 0, m);
                 lo += m + 1;
                 continue;
             }
-            let m = sort_partition(v) { a, b => F(a, b) };
+            let m = sort_partition(v, F);
             swap_at(v, 0, m);
             if m < v.len - 1 - m {
                 st.push(lo + m + 1);
@@ -857,9 +988,9 @@ fn sort<T, F>(xs: T[:]) {
             continue;
         }
         if v.len > 10 {
-            sort_heap(v) { a, b => F(a, b) };
+            sort_heap(v, F);
         } else {
-            sort_insertion(v) { a, b => F(a, b) };
+            sort_insertion(v, F);
         }
         if st.len == 0 { return; }
         limit = st.pop();
@@ -868,122 +999,234 @@ fn sort<T, F>(xs: T[:]) {
     }
 }
 
-// Merges the sorted runs l and r into d, as long as both; on ties l's
-// element comes first. Runs already in order are copied. Where the output
-// switches between the runs often, as on random input, a branch on each
-// comparison mispredicts about every other step, so the step selects its
-// element and side with conditional moves instead. Where it rarely
-// switches, a predicted branch runs ahead of the comparisons, which matters
-// most for comparators that load what they compare. `chaotic` chooses the
-// form, and the merge leaves its own verdict in it for the next one.
-fn sort_merge<T, F>(l: T[:], r: T[:], d: T[:], chaotic: bool&) {
-    if !F(r[0], l[l.len - 1]) {
-        copy_from(d[..l.len], l);
-        copy_from(d[l.len..], r);
+// stable_sort's merge, partition and ranges (down to sort_leaf) follow the
+// hodgepodge sort of the Odin language (core/slice/hodgepodge_sort.odin,
+// PR 8618, zlib license), whose blitsort, quadsort and fluxsort parts by Igor
+// van den Hoven are in the public domain (Unlicense): github.com/scandum.
+// Rewritten here, with no SIMD, and with a scratch of the whole input.
+
+// Merges the sorted f[..left] and f[left..], both non-empty, into d (as
+// long as both); on ties the left one's element comes first. The merge
+// fills d from both ends at once, 8 steps each, so that two independent
+// chains of comparisons run side by side (a cross merge, after quadsort).
+// Each step names the side it takes from by an index and a 0 or 1, never a
+// branch: on random input a branch on the comparison mispredicts about
+// every other step. Runs already in order, or one wholly before the other,
+// are copied, and so are 8 elements in a row from one side that go before
+// or after all of the other's. After the bulk the steps go on forward alone.
+fn sort_cross<T, F>(f: T[:], left: i64, d: T[:]) {
+    let n = f.len;
+    assert(d.len == n && left > 0 && left < n);
+    if !F(f[left], f[left - 1]) {
+        copy_from(d, f);
         return;
     }
-    var a = 0;
-    var b = 0;
-    var k = 0;
-    var switches = 0;
-    var last_r = false;
-    if chaotic {
-        while a < l.len && b < r.len {
-            let take_r = F(r[b], l[a]);
-            d[k] .= if take_r { r[b] } else { l[a] };
-            if take_r { b += 1; } else { a += 1; }
-            if take_r != last_r { switches += 1; }
-            last_r = take_r;
-            k += 1;
-        }
-    } else {
-        while a < l.len && b < r.len {
-            if F(r[b], l[a]) {
-                d[k] .= r[b];
-                b += 1;
-                if !last_r { switches += 1; }
-                last_r = true;
-            } else {
-                d[k] .= l[a];
-                a += 1;
-                if last_r { switches += 1; }
-                last_r = false;
+    if F(f[n - 1], f[0]) {
+        copy_from(d[..n - left], f[left..]);
+        copy_from(d[n - left..], f[..left]);
+        return;
+    }
+    var pl = 0;
+    var pr = left;
+    var pd = 0;
+    var tl = left - 1;
+    var tr = n - 1;
+    var td = n - 1;
+    while pl <= tl && pr <= tr {
+        // Eight in a row from one side, in front of or behind all of the
+        // other, are copied at once: input in long runs switches rarely.
+        if tl - pl > 8 {
+            if !F(f[pr], f[pl + 7]) {
+                copy_from(d[pd..pd + 8], f[pl..pl + 8]);
+                pd += 8;
+                pl += 8;
+                continue;
             }
-            k += 1;
+            if F(f[tr], f[tl - 7]) {
+                copy_from(d[td - 7..td + 1], f[tl - 7..tl + 1]);
+                td -= 8;
+                tl -= 8;
+                continue;
+            }
+        }
+        if tr - pr > 8 {
+            if F(f[pr + 7], f[pl]) {
+                copy_from(d[pd..pd + 8], f[pr..pr + 8]);
+                pd += 8;
+                pr += 8;
+                continue;
+            }
+            if !F(f[tr - 7], f[tl]) {
+                copy_from(d[td - 7..td + 1], f[tr - 7..tr + 1]);
+                td -= 8;
+                tr -= 8;
+                continue;
+            }
+        }
+        // 16 left on both sides: 8 steps from each end cannot meet.
+        if tl - pl < 15 || tr - pr < 15 { break; }
+        for j in 8 {
+            let take_r = F(f[pr], f[pl]);
+            let k = if take_r { pr } else { pl };
+            d[pd] .= f[k];
+            let s = if take_r { 1 } else { 0 };
+            pr += s;
+            pl += 1 - s;
+            pd += 1;
+            let take_l = F(f[tr], f[tl]);
+            let q = if take_l { tl } else { tr };
+            d[td] .= f[q];
+            let u = if take_l { 1 } else { 0 };
+            tl -= u;
+            tr -= 1 - u;
+            td -= 1;
         }
     }
-    chaotic = switches * 4 > k;
-    if a < l.len {
-        copy_from(d[k..], l[a..]);
-    } else {
-        copy_from(d[k..], r[b..]);
+    while pl <= tl && pr <= tr {
+        let take_r = F(f[pr], f[pl]);
+        let k = if take_r { pr } else { pl };
+        d[pd] .= f[k];
+        let s = if take_r { 1 } else { 0 };
+        pr += s;
+        pl += 1 - s;
+        pd += 1;
+    }
+    copy_from(d[pd..pd + tl + 1 - pl], f[pl..tl + 1]);
+    pd += tl + 1 - pl;
+    copy_from(d[pd..pd + tr + 1 - pr], f[pr..tr + 1]);
+}
+
+// Stable merge sort of v by s, a scratch of v.len or more: blocks of 32 by
+// insertion, then passes that merge neighboring blocks, doubling the width,
+// between v and s, so that no pass copies back. When the passes end in s
+// one copy brings the result home.
+fn sort_leaf<T, F>(v: T[:], s: T[:]) {
+    let n = v.len;
+    var lo = 0;
+    while lo < n {
+        sort_insertion(v[lo..min(lo + 32, n)], F);
+        lo += 32;
+    }
+    var w = 32;
+    var in_v = true;
+    while w < n {
+        let src: T[:] = if in_v { v } else { s };
+        let dst: T[:] = if in_v { s } else { v };
+        var i = 0;
+        while i < n {
+            let m = min(i + w, n);
+            let e = min(i + 2 * w, n);
+            if m == e {
+                copy_from(dst[i..e], src[i..e]);
+            } else {
+                sort_cross(src[i..e], m - i, dst[i..e], F);
+            }
+            i += 2 * w;
+        }
+        in_v = !in_v;
+        w *= 2;
+    }
+    if !in_v { copy_from(v, s[..n]); }
+}
+
+// Moves the elements x of v with F(x, p) to the front, keeping the order of
+// both parts, and returns how many there are (a stable partition, after
+// fluxsort). Every element is stored to both its places, the front one in
+// v and the other in the scratch s, and the count of front ones says which
+// store stays; the scratch is then copied behind the front ones.
+fn sort_stable_partition<T, F>(v: T[:], s: T[:], p: T) -> i64 {
+    let n = v.len;
+    assert(n <= s.len);
+    var lt = 0;
+    for k in n {
+        let x: T = v[k];
+        v[lt] .= x;
+        s[k - lt] .= x;
+        lt += if F(x, p) { 1 } else { 0 };
+    }
+    copy_from(v[lt..], s[..n - lt]);
+    return lt;
+}
+
+// Stable: fluxsort's partitioning down to ranges that merge sort quickly,
+// through a scratch s of xs.len or more. Each round splits a range around a
+// median pivot into the elements that do not go after it and the rest,
+// keeping the order within both, and the smaller part is split on while
+// the larger waits on a stack of ranges (at most log2(n) of them). A pivot
+// that is the greatest of its range takes a second partition that sets the
+// elements equal to it aside, done, so that many equal keys cost linear
+// passes. Ranges of 96 or fewer, and ranges still being split 2 log2(n)
+// rounds deep, merge sort: the latter's cost is O(n log n) whatever the
+// input, and the whole of an input that is mostly in order takes it at once.
+fn sort_flux<T, F>(xs: T[:], s: T[:]) {
+    let n = xs.len;
+    var limit = 2 * (63 - clz(n as u64));
+    if n >= 1024 {
+        // Few descents among 256 pairs sampled evenly: long runs, which the
+        // merges find and partitioning does not.
+        var descents = 0;
+        for i in 256 {
+            let j = i * (n - 1) / 256;
+            descents += if F(xs[j + 1], xs[j]) { 1 } else { 0 };
+        }
+        if descents <= 24 { limit = 0; }
+    }
+    var st: i64[..144] = [];   // lo, hi, limit per deferred range
+    var lo = 0;
+    var hi = n;
+    loop {
+        let v = xs[lo..hi];
+        if v.len > 96 && limit > 0 {
+            limit -= 1;
+            let p: T = v[sort_pivot(v, F)];
+            var m = sort_stable_partition(v, s, p) { x, q => !F(q, x) };
+            if m == v.len {
+                m = sort_stable_partition(v, s, p, F);
+                hi = lo + m;
+                continue;
+            }
+            if m < v.len - m {
+                st.push(lo + m);
+                st.push(hi);
+                st.push(limit);
+                hi = lo + m;
+            } else {
+                st.push(lo);
+                st.push(lo + m);
+                st.push(limit);
+                lo += m;
+            }
+            continue;
+        }
+        sort_leaf(v, s, F);
+        if st.len == 0 { return; }
+        limit = st.pop();
+        hi = st.pop();
+        lo = st.pop();
     }
 }
 
-// Stable: a natural merge sort. One pass finds the runs, elements in order
-// or in strictly descending order (reversed), extending each run shorter
-// than 16 by insertion sort; then passes merge neighboring runs in pairs,
-// alternating between xs and one temporary of xs.len elements on a fresh
-// stack, so that no pass copies back. The first pass merges out of the
-// temporary where the number of passes is odd, so that the last one lands
-// in xs. Input that is one run takes the first pass alone, and 20 or fewer
-// elements are insertion sorted; neither allocates.
+// Stable. An input in order, or in strictly descending order, takes one
+// pass, and 20 or fewer elements are insertion sorted; neither allocates.
+// Otherwise sort_flux works through a temporary of xs.len elements on a
+// fresh data stack.
 fn stable_sort<T>(xs: T[:]) { stable_sort(xs) { a, b => a < b } }
 fn stable_sort<T, F>(xs: T[:]) {
     let n = xs.len;
     if n <= 20 {
-        sort_insertion(xs) { a, b => F(a, b) };
+        sort_insertion(xs, F);
         return;
     }
-    var r = sort_run(xs) { a, b => F(a, b) };
+    let r = sort_run(xs, F);
     if r == n { return; }
-    // The end of every run, in order.
-    var ends: i64[>..] = [];
-    var lo = 0;
-    loop {
-        let v = xs[lo..];
-        if r < 16 && r < v.len {
-            r = min(16, v.len);
-            sort_insertion(v[..r]) { a, b => F(a, b) };
-        }
-        lo += r;
-        ends.push(lo);
-        if lo >= n { break; }
-        r = sort_run(xs[lo..]) { a, b => F(a, b) };
-    }
     var tmp: T[>..] = [];
     tmp.append(xs);
-    var passes = 0;
-    var runs = ends.len;
-    while runs > 1 {
-        runs = (runs + 1) / 2;
-        passes += 1;
-    }
-    var into_tmp = passes % 2 == 0;
-    var chaotic = true;
-    while ends.len > 1 {
-        let src: T[:] = if into_tmp { xs } else { tmp };
-        let dst: T[:] = if into_tmp { tmp } else { xs };
-        var start = 0;
-        var w = 0;
-        var i = 0;
-        while i < ends.len {
-            let mid = ends[i];
-            var end = mid;
-            if i + 1 < ends.len {
-                end = ends[i + 1];
-                sort_merge(src[start..mid], src[mid..end], dst[start..end], chaotic) { a, b => F(a, b) };
-            } else {
-                copy_from(dst[start..end], src[start..end]);
-            }
-            ends[w] = end;
-            w += 1;
-            start = end;
-            i += 2;
-        }
-        ends.resize(w);
-        into_tmp = !into_tmp;
-    }
+    // Either of xa and xb may be xs or tmp, as far as the lifetime check can
+    // tell, which lets elements move between them in both directions (§9.2).
+    let any = n > 0;
+    let xa: T[:] = if any { xs } else { tmp };
+    let xb: T[:] = if any { tmp } else { xs };
+    sort_flux(xa, xb, F);
 }
 
 // ---- arrays: changing the length -------------------------------------------------
@@ -1024,14 +1267,14 @@ fn swap_remove<A>(xs: A&, i: i64) {
     return v;
 }
 
-// Keeps the elements with F(x), in order.
+// Keeps the elements with F(x), in order. Write then advance: every element is stored at w
+// and w moves by the condition as 0 or 1, so a random condition costs no mispredicted branch.
 fn retain<A, F>(xs: A&) {
     var w = 0;
     for i in xs.len {
-        if F(xs[i]) {
-            xs[w] .= xs[i];
-            w += 1;
-        }
+        let keep = F(xs[i]) as i64;
+        xs[w] .= xs[i];
+        w += keep;
     }
     xs.resize(w);
 }
@@ -1179,14 +1422,23 @@ fn format_uint<B>(out: B&, v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' 
     }
     var digits: u8[..64] = [];
     var x = v;
-    if x == 0 { digits.push('0'); }
-    let b = base as u64;
-    while x > 0 {
-        let d = (x % b) as i64;
-        var c: u8 = 0;
-        if d < 10 { c = ('0' + d) as u8; } else { c = ('a' + d - 10) as u8; }
-        digits.push(c);
-        x = x / b;
+    if x == 0 {
+        digits.push('0');
+    } else if base == 16 {
+        let hex = "0123456789abcdef";
+        while x > 0 {
+            digits.push(hex[(x & 15) as! i64]);
+            x >>= 4;
+        }
+    } else {
+        let b = base as u64;
+        while x > 0 {
+            let d = (x % b) as i64;
+            var c: u8 = 0;
+            if d < 10 { c = ('0' + d) as u8; } else { c = ('a' + d - 10) as u8; }
+            digits.push(c);
+            x = x / b;
+        }
     }
     var padn = if width > digits.len { width - digits.len } else { 0 };
     while padn > 0 {
@@ -1391,6 +1643,36 @@ fn parse_digit(c: u8, base: i64) -> i64 {
     return d;
 }
 
+pure fn std_is_eight_digits(w: u64) -> bool {
+    return ((w & 0xF0F0F0F0F0F0F0F0)
+            | (((w + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4))
+           == 0x3333333333333333;
+}
+pure fn std_parse_eight_digits(w: u64) -> u64 {
+    var v = w - 0x3030303030303030;
+    v = (v * 10 + (v >> 8)) & 0x00FF00FF00FF00FF;
+    v = (v * 100 + (v >> 16)) & 0x0000FFFF0000FFFF;
+    return (v * 10000 + (v >> 32)) & 0x00000000FFFFFFFF;
+}
+
+inline fn parse_dec_u64(s: const u8[:], i0: i64) -> u64, bool {
+    var i = i0;
+    var u: u64 = 0;
+    while i + 8 <= s.len {
+        let w = load_le64(s, i);
+        if !std_is_eight_digits(w) { return 0, false; }
+        u = u * 100000000 + std_parse_eight_digits(w);
+        i += 8;
+    }
+    while i < s.len {
+        let d = (s[i] - '0') as u64;
+        if d > 9 { return 0, false; }
+        u = u * 10 + d;
+        i += 1;
+    }
+    return u, true;
+}
+
 // An optionally signed whole-string integer; false on anything else,
 // including a value outside i64 or a base outside 2..36.
 fn parse_int(s: u8[:], base: i64 = 10) -> i64, bool {
@@ -1402,6 +1684,13 @@ fn parse_int(s: u8[:], base: i64 = 10) -> i64, bool {
         i = 1;
     }
     if i >= s.len { return 0, false; }
+    // Up to 18 decimal digits cannot overflow, so they need no test per digit (SWAR 8-digit chunks).
+    if base == 10 && s.len - i <= 18 {
+        let u, ok = parse_dec_u64(s, i);
+        if !ok { return 0, false; }
+        let ui = u as! i64;
+        return if neg { -ui } else { ui }, true;
+    }
     // The magnitude accumulates as a negative number: -2^63 has no positive
     // counterpart, while every other magnitude has a negative one. `d < base`
     // is checked first, so `base` is positive in the overflow test; dividing
@@ -1429,6 +1718,10 @@ fn parse_uint(s: u8[:], base: i64 = 10) -> u64, bool {
     var i = 0;
     if s.len > 0 && s[0] == '+' { i = 1; }
     if i >= s.len { return 0, false; }
+    // Up to 19 decimal digits cannot overflow u64 (10^19 - 1 < 2^64 - 1): zero division!
+    if base == 10 && s.len - i <= 19 {
+        return parse_dec_u64(s, i);
+    }
     let max: u64 = 18446744073709551615;
     var v: u64 = 0;
     while i < s.len {
@@ -1445,7 +1738,7 @@ fn parse_uint(s: u8[:], base: i64 = 10) -> u64, bool {
 
 // A decimal float with optional sign, fraction and exponent, or the inf,
 // -inf and nan that print writes; correctly rounded, false otherwise.
-fn parse_flt(s: u8[:]) -> f64, bool {
+fn parse_flt(s: const u8[:]) -> f64, bool {
     var i = 0;
     var neg = false;
     if s.len > 0 && (s[0] == '-' || s[0] == '+') {
@@ -1465,10 +1758,15 @@ fn parse_flt(s: u8[:]) -> f64, bool {
     }
     // The significant digits as one integer, with the decimal exponent
     // adjusted for the digits after the point, so the value is
-    // mant * 10^exp10. One test per digit (the u8 subtraction wraps below
-    // '0'), and the digits are counted from positions.
+    // mant * 10^exp10. SWAR 8-digit chunks while within 19 digits.
     let start = i;
     var mant: u64 = 0;
+    while i + 8 <= s.len && i - start <= 11 {
+        let w = load_le64(s, i);
+        if !std_is_eight_digits(w) { break; }
+        mant = mant * 100000000 + std_parse_eight_digits(w);
+        i += 8;
+    }
     while i < s.len {
         let d = s[i] - '0';
         if d >= 10 { break; }
@@ -1481,6 +1779,12 @@ fn parse_flt(s: u8[:]) -> f64, bool {
     if i < s.len && s[i] == '.' {
         i += 1;
         let fstart = i;
+        while i + 8 <= s.len && digits + (i - fstart) <= 11 {
+            let w = load_le64(s, i);
+            if !std_is_eight_digits(w) { break; }
+            mant = mant * 100000000 + std_parse_eight_digits(w);
+            i += 8;
+        }
         while i < s.len {
             let d = s[i] - '0';
             if d >= 10 { break; }
@@ -1539,19 +1843,60 @@ fn parse_flt(s: u8[:]) -> f64, bool {
     return v, true;
 }
 
-// Bytewise lexicographic: -1, 0, 1.
+// Bytewise lexicographic: -1, 0, 1 (8-byte SWAR `load_le64` + `ctz` fast path).
 fn compare(a: u8[:], b: u8[:]) -> i64 {
     let n = min(a.len, b.len);
-    for i in n {
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let wa = load_le64(a, i);
+        let wb = load_le64(b, i);
+        let diff = wa ^ wb;
+        if diff != 0 {
+            let k = i + (ctz(diff) >> 3);
+            return if a[k] < b[k] { -1 } else { 1 };
+        }
+        i += 8;
+    }
+    while i < n {
         if a[i] < b[i] { return -1; }
         if b[i] < a[i] { return 1; }
+        i += 1;
     }
     if a.len < b.len { return -1; }
     if b.len < a.len { return 1; }
     return 0;
 }
 
-fn is_space(c: u8) -> bool {
+// Branchless 8-byte SWAR ASCII case-insensitive equality ('A'..'Z' == 'a'..'z').
+pure fn eq_ignore_ascii_case(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    let n = a.len;
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let wa = load_le64(a, i);
+        let wb = load_le64(b, i);
+        if wa != wb {
+            let h8: u64 = 0x8080808080808080;
+            let ma = wa & ~h8;
+            let mb = wb & ~h8;
+            let la = wa | ((~wa & (ma + 0x3F3F3F3F3F3F3F3F) & ~(ma + 0x2525252525252525) & h8) >> 2);
+            let lb = wb | ((~wb & (mb + 0x3F3F3F3F3F3F3F3F) & ~(mb + 0x2525252525252525) & h8) >> 2);
+            if la != lb { return false; }
+        }
+        i += 8;
+    }
+    while i < n {
+        var ca = a[i];
+        var cb = b[i];
+        if ca >= 'A' && ca <= 'Z' { ca += 32; }
+        if cb >= 'A' && cb <= 'Z' { cb += 32; }
+        if ca != cb { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pure fn is_space(c: u8) -> bool {
     c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0b' || c == '\x0c'
 }
 
@@ -1560,13 +1905,13 @@ fn is_space(c: u8) -> bool {
 // of their own, `ascii`, which keeps such common names out of the global
 // one. u8 arithmetic wraps, so each range test is one subtraction and one
 // compare, and `c | 32` folds an upper-case letter onto its lower case.
-fn ascii::is_digit(c: u8) -> bool { c - '0' < 10 }
-fn ascii::is_alpha(c: u8) -> bool { (c | 32) - 'a' < 26 }
-fn ascii::is_alnum(c: u8) -> bool { is_digit(c) || is_alpha(c) }
+pure fn ascii::is_digit(c: u8) -> bool { c - '0' < 10 }
+pure fn ascii::is_alpha(c: u8) -> bool { (c | 32) - 'a' < 26 }
+pure fn ascii::is_alnum(c: u8) -> bool { is_digit(c) || is_alpha(c) }
 
 // The value of a hexadecimal digit, either case: 0 to 15, -1 for any other
 // byte.
-fn ascii::hex_value(c: u8) -> i64 {
+pure fn ascii::hex_value(c: u8) -> i64 {
     if c - '0' < 10 { return c - '0'; }
     let lower = c | 32;
     if lower - 'a' < 6 { return lower - 'a' + 10; }
@@ -1592,11 +1937,11 @@ fn trim(s: u8[:]) -> u8[:] { trim_end(trim_start(s)) }
 fn split(s: u8[:], sep: u8) -> const u8[:][>..] {
     var out: const u8[:][>..] = [];
     var start = 0;
-    for c, i in s {
-        if c == sep {
-            out.push(s[start..i]);
-            start = i + 1;
-        }
+    loop {
+        let i = find_byte(s[start..], sep);
+        if i < 0 { break; }
+        out.push(s[start..start + i]);
+        start += i + 1;
     }
     out.push(s[start..]);
     return out;
@@ -1610,15 +1955,11 @@ fn split(s: u8[:], sep: u8[:]) -> const u8[:][>..] {
         return out;
     }
     var start = 0;
-    var i = 0;
-    while i + sep.len <= s.len {
-        if s[i..i + sep.len] == sep {
-            out.push(s[start..i]);
-            i += sep.len;
-            start = i;
-        } else {
-            i += 1;
-        }
+    loop {
+        let hit = find_bytes(s[start..], sep);
+        if hit < 0 { break; }
+        out.push(s[start..start + hit]);
+        start += hit + sep.len;
     }
     out.push(s[start..]);
     return out;
@@ -1627,11 +1968,11 @@ fn split(s: u8[:], sep: u8[:]) -> const u8[:][>..] {
 // F(part) for each part, without building the array.
 fn each_split<F>(s: u8[:], sep: u8) {
     var start = 0;
-    for c, i in s {
-        if c == sep {
-            F(s[start..i]);
-            start = i + 1;
-        }
+    loop {
+        let i = find_byte(s[start..], sep);
+        if i < 0 { break; }
+        F(s[start..start + i]);
+        start += i + 1;
     }
     F(s[start..]);
 }
@@ -1641,29 +1982,41 @@ fn each_split<F>(s: u8[:], sep: u8[:]) {
         return;
     }
     var start = 0;
-    var i = 0;
-    while i + sep.len <= s.len {
-        if s[i..i + sep.len] == sep {
-            F(s[start..i]);
-            i += sep.len;
-            start = i;
-        } else {
-            i += 1;
-        }
+    loop {
+        let hit = find_bytes(s[start..], sep);
+        if hit < 0 { break; }
+        F(s[start..start + hit]);
+        start += hit + sep.len;
     }
     F(s[start..]);
+}
+
+// Yields each line of `s` (splitting on LF or CRLF, omitting a trailing empty line after a final LF).
+fn each_line<F>(s: const u8[:]) {
+    var start: i64 = 0;
+    while start < s.len {
+        let i = find_byte(s[start..], '\n');
+        if i < 0 {
+            F(s[start..]);
+            return;
+        }
+        var end = start + i;
+        if end > start && s[end - 1] == '\r' { end -= 1; }
+        F(s[start..end]);
+        start += i + 1;
+    }
 }
 
 // The parts before and after the first sep, as slices into s, and true; or
 // s whole, an empty slice and false when sep is not in s. An empty sep is
 // never found, as split has it: s, "", false.
 fn split_once(s: u8[:], sep: u8) -> const u8[:], const u8[:], bool {
-    let i = position(s, sep);
+    let i = find_byte(s, sep);
     if i < 0 { return s, s[s.len..], false; }
     return s[..i], s[i + 1..], true;
 }
 fn split_once(s: u8[:], sep: u8[:]) -> const u8[:], const u8[:], bool {
-    let i = if sep.len == 0 { -1 } else { find(s, sep) };
+    let i = if sep.len == 0 { -1 } else { find_bytes(s, sep) };
     if i < 0 { return s, s[s.len..], false; }
     return s[..i], s[i + sep.len..], true;
 }
@@ -1708,19 +2061,19 @@ fn format_replaced(out: u8[>..]&, s: u8[:], old: u8[:], with: u8[:]) {
         return;
     }
     var start = 0;
-    var i = 0;
-    while i + old.len <= s.len {
-        if s[i..i + old.len] == old {
-            out.append(s[start..i]);
-            out.append(with);
-            i += old.len;
-            start = i;
-        } else {
-            i += 1;
-        }
+    loop {
+        let hit = find_bytes(s[start..], old);
+        if hit < 0 { break; }
+        out.append(s[start..start + hit]);
+        out.append(with);
+        start += hit + old.len;
     }
     out.append(s[start..]);
 }
+
+// Whether s is valid UTF-8 (Unicode Table 3-7: no overlong forms, surrogates
+// or values above U+10FFFF). Backed by Keiser-Lemire 3-table SIMD `gs_valid_utf8`.
+pure extern fn valid_utf8(s: const u8[:]) -> bool = "gs_valid_utf8";
 
 // F(codepoint) for each UTF-8 sequence. Malformed bytes yield 0xFFFD, one
 // for each maximal subpart, as Unicode (§3.9) and the WHATWG decoder count
@@ -1818,26 +2171,8 @@ const float_text::POW5: u64[28] = [1, 5, 25, 125, 625, 3125, 15625, 78125, 39062
                                    11920928955078125, 59604644775390625, 298023223876953125,
                                    1490116119384765625, 7450580596923828125];
 
-// The bits of a double.
-fn float_text::bits_of(x: f64) -> u64 {
-    let a: f64[1] = [x];
-    let b = bytes_of(a);
-    return b[0] | (b[1] as u64) << 8 | (b[2] as u64) << 16 | (b[3] as u64) << 24 |
-        (b[4] as u64) << 32 | (b[5] as u64) << 40 | (b[6] as u64) << 48 | (b[7] as u64) << 56;
-}
-
-// a * b in 128 bits: the high and the low half.
-fn float_text::mul_wide(a: u64, b: u64) -> u64, u64 {
-    let a0 = a & 0xFFFFFFFF;
-    let a1 = a >> 32;
-    let b0 = b & 0xFFFFFFFF;
-    let b1 = b >> 32;
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF);
-    return a1 * b1 + (p01 >> 32) + (p10 >> 32) + (mid >> 32), (mid << 32) | (p00 & 0xFFFFFFFF);
-}
+// The bits of a double (direct runtime intrinsic).
+pure extern fn float_text::bits_of(x: f64) -> u64 = "gs_f64_to_bits";
 
 // 2^53: the integers up to it are exact in binary64.
 let float_text::MAX_EXACT: u64 = 9007199254740992;
@@ -1965,15 +2300,16 @@ fn float_text::eisel_lemire(mant: u64, exp10: i64) -> f64, bool {
         exp2++;
     }
     guard exp2 >= 1 && exp2 < 0x7FF else { return 0.0, false; }
-    return ldexp(r, (exp2 - 1075) as! i32), true;
+    return f64_from_bits(((exp2 as! u64) << 52) | (r & 0x000FFFFFFFFFFFFF)), true;
 }
 
 // -- exact rounding
 
 // The C library's split of a double into a fraction in [0.5, 1) and a power
-// of two, and its inverse.
+// of two, its inverse, and bit-level IEEE-754 assembly.
 extern fn float_text::frexp(x: f64, e: i32&) -> f64;
 extern fn float_text::ldexp(x: f64, e: i32) -> f64;
+pure extern fn float_text::f64_from_bits(bits: u64) -> f64 = "gs_f64_from_bits";
 
 // The digits of the shortest form of x, finite and not zero, by magnitude:
 // the runtime's own, what print writes, into out, which holds at least 17.
@@ -2491,3 +2827,104 @@ const float_text::POW10_128: u64[1392] = [
     0xD6444E39C3DB9B09, 0x848CE34679ABB01C, 0x85EAB0E41A6940E5, 0xF2D80E0C0C0B4E11,   // 1e344, 1e345
     0xA7655D1D2103911F, 0x6F8E118F0F0E2195, 0xD13EB46469447567, 0x4B7195F2D2D1A9FB,   // 1e346, 1e347
 ];
+
+// ============================================================================
+// Eytzinger (BFS Implicit) Branchless Search & 8-Bit LSD Radix Sort
+// ============================================================================
+
+recursive fn eytzinger_place(sorted: const i64[:], out: i64[:], k: i64, idx: i64&) {
+    if k >= out.len { return; }
+    eytzinger_place(sorted, out, k * 2, idx);
+    out[k] = sorted[idx];
+    idx += 1;
+    eytzinger_place(sorted, out, k * 2 + 1, idx);
+}
+
+// Builds a 1-based Eytzinger (BFS implicit binary tree) layout of `sorted` into `out`.
+// `out[0]` is a sentinel; `out[1..=sorted.len]` holds the keys.
+fn eytzinger_build(sorted: const i64[:], out: i64[>..]&) {
+    out.clear();
+    out.resize(sorted.len + 1, 0);
+    var idx: i64 = 0;
+    eytzinger_place(sorted, out[..], 1, idx);
+}
+
+// Branchless Eytzinger lower_bound (Khuong & Morin): returns the 1-based index `k`
+// in `eyt` of the smallest element >= `key`, or `0` if every element is < `key`.
+// Prefetches 4 levels ahead (`k * 16`) to hide L2/L3 latency.
+fn eytzinger_lower_bound(eyt: const i64[:], key: i64) -> i64 {
+    let n = eyt.len - 1;
+    if n <= 0 { return 0; }
+    var k: i64 = 1;
+    while k <= n {
+        let pf = k * 16;
+        if pf <= n { prefetch_read(eyt[pf]); }
+        k = k * 2 + (if eyt[k] < key { 1 } else { 0 });
+    }
+    let shift = ctz(~(k as! u64)) + 1;
+    return k >> shift;
+}
+
+// Generic 8-bit LSD Radix Sort for unsigned integers (`u32`, `u64`):
+// single-pass multi-histogram (`u32` bins halve L1d stack) + skips constant byte lanes.
+fn radix_sort_uint<T>(a: T[:], passes: i64) {
+    let n = a.len;
+    if n <= 1 { return; }
+    assert(n < 2147483648);
+    var hist:    u32[2048] = [0; 2048];
+    var or_all:  T         = 0;
+    var and_all: T         = ~0;
+    for x in a {
+        or_all |= x;
+        and_all &= x;
+        for pass in 0..passes {
+            hist[pass * 256 + ((x >> ((pass * 8) as! T)) & 255) as! i64] += 1;
+        }
+    }
+    let diff = or_all ^ and_all;
+    if diff == 0 { return; }
+    var tmp: T[>..] = [];
+    tmp.resize(n, 0);
+    var in_a = true;
+    for pass in 0..passes {
+        let shift = (pass * 8) as! T;
+        if ((diff >> shift) & 255) != 0 {
+            let base = pass * 256;
+            var sum: u32 = 0;
+            for b in 0..256 { let c = hist[base + b]; hist[base + b] = sum; sum += c; }
+            if in_a {
+                for x in a {
+                    let b = base + ((x >> shift) & 255) as! i64;
+                    let dst = hist[b] as i64;
+                    tmp[dst] = x;
+                    hist[b] = (dst + 1) as! u32;
+                }
+            } else {
+                for x in tmp {
+                    let b = base + ((x >> shift) & 255) as! i64;
+                    let dst = hist[b] as i64;
+                    a[dst] = x;
+                    hist[b] = (dst + 1) as! u32;
+                }
+            }
+            in_a = !in_a;
+        }
+    }
+    if !in_a { copy_from(a, tmp[..]); }
+}
+
+fn radix_sort_u32(a: u32[:]) { radix_sort_uint(a, 4); }
+fn radix_sort_u64(a: u64[:]) { radix_sort_uint(a, 8); }
+
+fn radix_sort_signed<S, U>(a: S[:], passes: i64, sign_bit: U) {
+    let n = a.len;
+    if n <= 1 { return; }
+    var keys: U[>..] = [];
+    keys.resize(n, 0);
+    for i in 0..n { keys[i] = (a[i] as! U) ^ sign_bit; }
+    radix_sort_uint(keys[..], passes);
+    for i in 0..n { a[i] = (keys[i] ^ sign_bit) as! S; }
+}
+
+fn radix_sort_i32(a: i32[:]) { radix_sort_signed<i32, u32>(a, 4, 0x80000000); }
+fn radix_sort_i64(a: i64[:]) { radix_sort_signed<i64, u64>(a, 8, 0x8000000000000000); }

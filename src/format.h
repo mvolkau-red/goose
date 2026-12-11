@@ -16,12 +16,7 @@ namespace goose {
 // In main.cpp: stdin and stdout as byte streams.
 void SetBinaryStdio();
 
-struct FormatResult {
-    bool ok = false;
-    string text;                 // The formatted file, where ok.
-    vector<Diagnostic> diags;    // Why the file does not parse.
-    string internal;             // Why the result failed its check: a formatter bug.
-};
+// FormatResult and TextChange are defined in passes.h.
 
 namespace format {
 
@@ -48,7 +43,7 @@ struct Item {
     enum Kind { TOKEN, LINE_COMMENT, BLOCK_COMMENT } kind = TOKEN;
     TType tok = T_EOF;
     string_view text;
-    uint8_t roles = 0;           // TokenRole bits.
+    uint16_t roles = 0;           // TokenRole bits.
     int closes = 0;              // The generic lists a `>` or `>>` closes.
     int nl = 0;                  // Line breaks between it and the item before.
     bool space = false;          // Whitespace before it on its line.
@@ -85,11 +80,13 @@ inline bool PrefixWord(const Item &t) { return IsTok(t, T_IDENT) && (t.roles & R
 inline bool OperandEnd(const Item &t) {
     if (PrefixWord(t)) return false;
     switch (t.tok) {
-        case T_IDENT: case T_INTLIT: case T_FLTLIT: case T_STRLIT:
+        case T_IDENT: case T_INTLIT: case T_FLTLIT: case T_STRLIT: case T_TAGSTR:
         case T_TRUE: case T_FALSE: case T_NULLLIT: case T_SELF:
         case T_RPAREN: case T_RBRACKET: case T_RCURLY:
         case T_INC: case T_DEC:
             return true;
+        case T_QUESTION:
+            return !(t.roles & R_TRY_CONT);
         default:
             return IsPrimTypeToken(t.tok) || (t.roles & (R_ANGLE_CLOSE | R_TYPE_POSTFIX));
     }
@@ -98,18 +95,20 @@ inline bool OperandEnd(const Item &t) {
 // The spaces between two tokens on one line: 0 or 1. The first rule that
 // applies decides.
 inline int Space(const Item &a, const Item &b) {
-    auto rangea = a.tok == T_DOTDOT && !(a.roles & (R_TYPE_POSTFIX | R_GLUE));
-    auto rangeb = b.tok == T_DOTDOT && !(b.roles & (R_TYPE_POSTFIX | R_GLUE));
+    auto rangea = (a.tok == T_DOTDOT || a.tok == T_DOTDOTEQ) && !(a.roles & (R_TYPE_POSTFIX | R_GLUE));
+    auto rangeb = (b.tok == T_DOTDOT || b.tok == T_DOTDOTEQ) && !(b.roles & (R_TYPE_POSTFIX | R_GLUE));
     switch (b.tok) {
         case T_COMMA: case T_SEMI: case T_RPAREN: case T_RBRACKET:
-        case T_INC: case T_DEC: case T_QUESTION:
+        case T_INC: case T_DEC:
             return 0;
+        case T_QUESTION:
+            return (b.roles & R_TRY_CONT) ? 1 : 0;
         default: break;
     }
     if (b.roles & (R_TYPE_POSTFIX | R_ANGLE_CLOSE | R_GLUE_LEFT | R_GLUE)) return 0;
     if ((a.roles & (R_GLUE | R_ANGLE_OPEN | R_UNARY)) && !PrefixWord(a)) return 0;
     switch (a.tok) {
-        case T_LPAREN: case T_LBRACKET: case T_DOT: case T_COLONCOLON: return 0;
+        case T_LPAREN: case T_LBRACKET: case T_DOT: case T_COLONCOLON: case T_HASH: case T_AT: return 0;
         default: break;
     }
     if (b.tok == T_LCURLY) return 1;
@@ -148,8 +147,8 @@ inline bool Glues(string_view a, string_view b, string_view tail = {}) {
 
 // The tokens and comments of `src`, with the roles the parse gave them. A
 // comment's text is its own, less trailing whitespace on a line comment.
-inline vector<Item> Collect(const string &src, const vector<pair<const char *, uint8_t>> &roles) {
-    unordered_map<const char *, pair<uint8_t, int>> rolemap;
+inline vector<Item> Collect(const string &src, const vector<pair<const char *, uint16_t>> &roles) {
+    unordered_map<const char *, pair<uint16_t, int>> rolemap;
     for (auto &[at, r] : roles) {
         auto &e = rolemap[at];
         e.first |= r;
@@ -335,8 +334,8 @@ inline string Shift(string_view text, int delta, bool comment, int &applied) {
         try {
             auto before = string(text), after = s;
             Lexer a("", before.c_str()), b("", after.c_str());
-            if (a.tok != T_STRLIT || b.tok != T_STRLIT || a.sval != b.sval ||
-                a.smultiline != b.smultiline || b.attr.size() != after.size())
+            if ((a.tok != T_STRLIT && a.tok != T_TAGSTR) || a.tok != b.tok || a.sval != b.sval ||
+                a.stag != b.stag || a.smultiline != b.smultiline || b.attr.size() != after.size())
                 return verbatim;
         } catch (CompileError &) {
             return verbatim;
@@ -561,6 +560,7 @@ inline vector<OutLine> Lines(const vector<Item> &items, const unordered_map<int,
             auto comma = last.comma || IsTok(last, T_COMMA);
             havecode = true;
             ended = IsTok(last, T_SEMI) || IsTok(last, T_RCURLY) || IsOpener(last) ||
+                    (last.roles & R_ASI_END) ||
                     (comma && !inblock) || (IsTok(last, T_FATARROW) && inblock && !stack.empty());
             prevhang = IsOpener(last) && !stack.empty() && stack.back().item == (int)(k - 1) &&
                        stack.back().hanging;
@@ -572,7 +572,7 @@ inline vector<OutLine> Lines(const vector<Item> &items, const unordered_map<int,
 }
 
 // The formatted text of `src`, whose tokens carry `roles`.
-inline string Layout(const string &src, const vector<pair<const char *, uint8_t>> &roles) {
+inline string Layout(const string &src, const vector<pair<const char *, uint16_t>> &roles) {
     auto items = Collect(src, roles);
     auto out = Lines(items, {});
     // Tables, as gofmt lines them up: a run of consecutive lines that declare
@@ -693,8 +693,9 @@ inline void LexForCheck(const string &src, vector<CheckTok> &toks, vector<string
     for (;;) {
         scan(lex.prevend, lex.attr.data());
         if (lex.tok == T_EOF) break;
-        CheckTok t { lex.tok, lex.tok == T_STRLIT ? lex.sval : string(lex.attr),
-                     lex.tok == T_STRLIT && lex.smultiline, lex.tokline };
+        CheckTok t { lex.tok,
+                     lex.tok == T_STRLIT ? lex.sval : lex.tok == T_TAGSTR ? cat(lex.stag, "\n", lex.sval) : string(lex.attr),
+                     (lex.tok == T_STRLIT || lex.tok == T_TAGSTR) && lex.smultiline, lex.tokline };
         toks.push_back(t);
         lex.Next();
     }
@@ -776,7 +777,7 @@ inline string CheckSame(const string &in, const string &out, const string &filen
 // `src` formatted. A file that does not parse is not formatted: its
 // diagnostics say why. `verify_idempotent` checks as well that formatting
 // the result again changes nothing.
-inline FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false) {
+GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool verify_idempotent) {
     FormatResult r;
     string src(input);
     StripBom(src);
@@ -792,7 +793,7 @@ inline FormatResult Format(string_view input, const string &filename, bool verif
     ast.sink = [](const Diagnostic &) {};
     ast.sources.emplace_back(filename, make_unique<string>(src));
     auto &text = *ast.sources[0].second;
-    vector<pair<const char *, uint8_t>> roles;
+    vector<pair<const char *, uint16_t>> roles;
     try {
         Parser p(ast, ast.sources[0].first, text, 0);
         p.roles = &roles;
@@ -837,12 +838,7 @@ inline FormatResult Format(string_view input, const string &filename, bool verif
     return r;
 }
 
-// A change that turns one text into another: bytes [start, end) of the old
-// text replaced by `text`.
-struct TextChange {
-    size_t start, end;
-    string text;
-};
+// TextChange is defined in passes.h.
 
 // The changes that turn `from` into `to`, line by line, as few as a diff of
 // their lines finds (Myers' algorithm), each a run of changed lines: what
@@ -850,7 +846,7 @@ struct TextChange {
 // A line ending in \r\n is the same line ending in \n. Where the texts
 // differ in more lines than `limit`, one change covers everything between
 // the lines they begin and end with in common.
-inline vector<TextChange> LineChanges(string_view from, string_view to, int limit = 2000) {
+GOOSE_IMPL vector<TextChange> LineChanges(string_view from, string_view to, int limit) {
     auto split = [](string_view t, vector<string_view> &lines, vector<size_t> &starts) {
         for (size_t pos = 0; pos < t.size();) {
             auto e = t.find('\n', pos);
@@ -960,8 +956,9 @@ inline bool WriteFormatted(const string &path, const string &text) {
 }
 
 // The files `goose format dir` formats: the .goose files under it, sorted,
-// leaving out directories whose names start with a dot and build trees (a
-// directory holding a CMakeCache.txt), whose files are copies.
+// leaving out directories whose names start with a dot, build trees (a
+// directory holding a CMakeCache.txt), whose files are copies, and the
+// comptime-generated/ folders a `#insert #run` writes its text to.
 inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
     std::error_code ec;
     vector<string> found;
@@ -973,7 +970,7 @@ inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
         auto name = e.path().filename().string();
         std::error_code ec2;
         if (e.is_directory(ec2)) {
-            if ((!name.empty() && name[0] == '.') ||
+            if ((!name.empty() && name[0] == '.') || name == "comptime-generated" ||
                 filesystem::exists(e.path() / "CMakeCache.txt", ec2))
                 it.disable_recursion_pending();
             continue;
@@ -988,7 +985,7 @@ inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
 // `goose format [--check] [path...]`, or `goose format [-]` for standard
 // input. Exits with 0 where every file is formatted (or now is), 1 where
 // --check found one that is not, and 2 on any error, which wins.
-inline int RunFormat(const vector<string> &args) {
+GOOSE_IMPL int RunFormat(const vector<string> &args) {
     auto check = false, verify = false, usestdin = false;
     vector<string> paths;
     for (auto &a : args) {

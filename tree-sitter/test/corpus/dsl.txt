@@ -1,0 +1,462 @@
+==================
+Notes and tagged DSL strings
+==================
+
+@const_check
+@doc_tag("config")
+struct Cfg {
+    @flag("port")
+    port: i64,
+}
+
+#sql"""SELECT id FROM users WHERE id = ${id}"""
+
+fn main() {
+    let h = html"""<p>Hi ${name}!</p>""";
+    let r = regex"""^[a-z]+$""";
+}
+
+---
+
+(source_file
+  (note
+    name: (identifier))
+  (note
+    name: (identifier)
+    (string_literal
+      (string_content)))
+  (struct_declaration
+    name: (identifier)
+    body: (field_declaration_list
+      (field_declaration
+        (note
+          name: (identifier)
+          (string_literal
+            (string_content)))
+        name: (identifier)
+        type: (primitive_type))))
+  (tagged_directive
+    (tagged_string
+      tag: (identifier)
+      (tagged_string_content)
+      (tagged_interpolation
+        expression: (identifier))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (tagged_string
+          tag: (identifier)
+          (tagged_string_content)
+          (tagged_interpolation
+            expression: (identifier))
+          (tagged_string_content)))
+      (variable_declaration
+        name: (identifier)
+        value: (tagged_string
+          tag: (identifier)
+          (tagged_string_content)
+          (tagged_string_content))))))
+
+==================
+Phase 23 platform, const requires, interpolation, and try forms
+==================
+
+#platform script;
+
+struct Box<T> const requires is_int<T> {
+    v: T,
+}
+
+fn check_try(x: i64) -> i64 {
+    let s = "v=${x} $${y} $$${x}";
+    let c = sh"echo ${x}";
+    if f()? {
+        return g() ? { e => e };
+    }
+    return h() ? Missing;
+}
+
+---
+
+(source_file
+  (platform_directive
+    name: (identifier))
+  (struct_declaration
+    name: (identifier)
+    type_parameters: (type_parameters
+      (type_parameter
+        name: (identifier)))
+    (const_requires_clause
+      condition: (const_query
+        name: (identifier)
+        (named_type
+          name: (identifier))))
+    body: (field_declaration_list
+      (field_declaration
+        name: (identifier)
+        type: (named_type
+          name: (identifier)))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    result: (primitive_type)
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (string_literal
+          (string_content)
+          (identifier)
+          (string_content)
+          (escape_sequence)
+          (string_content)
+          (string_content)
+          (escape_sequence)
+          (string_content)))
+      (variable_declaration
+        name: (identifier)
+        value: (tagged_string
+          tag: (identifier)
+          (tagged_single_content)
+          (tagged_interpolation
+            expression: (identifier))))
+      (if_expression
+        condition: (try_expression
+          value: (call_expression
+            function: (identifier)
+            arguments: (argument_list)))
+        consequence: (block
+          (expression_statement
+            (return_expression
+              (try_expression
+                value: (call_expression
+                  function: (identifier)
+                  arguments: (argument_list))
+                handler: (function_value
+                  parameters: (function_value_parameters
+                    (function_value_parameter
+                      name: (identifier)))
+                  (identifier)))))))
+      (expression_statement
+        (return_expression
+          (try_expression
+            value: (call_expression
+              function: (identifier)
+              arguments: (argument_list))
+            handler: (identifier)))))))
+
+==================
+Phase 24 hash compile-time directives
+==================
+
+#assert 1 + 1 == 2, "math";
+
+#if is_int<i64> {
+    struct Small<T> #requires is_int<T> {
+        #if sizeof<T> == 8 {
+            v: T,
+        } else if sizeof<T> == 4 {
+            v: T,
+        } else {
+            v: i64,
+        }
+    }
+}
+
+fn hash_meta<T>(x: T) -> i64 #requires is_struct<T> {
+    #assert sizeof<T> > 0;
+    var n: i64 = 0;
+    #for <N, A, Ty> in fields<T> {
+        n += 1;
+    }
+    return n;
+}
+
+---
+
+(source_file
+  (const_assert_statement
+    condition: (binary_expression
+      left: (binary_expression
+        left: (int_literal)
+        right: (int_literal))
+      right: (int_literal))
+    message: (string_literal
+      (string_content)))
+  (const_if_top
+    condition: (const_query
+      name: (identifier)
+      (primitive_type))
+    (struct_declaration
+      name: (identifier)
+      type_parameters: (type_parameters
+        (type_parameter
+          name: (identifier)))
+      (const_requires_clause
+        condition: (const_query
+          name: (identifier)
+          (named_type
+            name: (identifier))))
+      body: (field_declaration_list
+        (const_if_fields
+          condition: (binary_expression
+            left: (const_query
+              name: (identifier)
+              (named_type
+                name: (identifier)))
+            right: (int_literal))
+          consequence: (field_declaration_list
+            (field_declaration
+              name: (identifier)
+              type: (named_type
+                name: (identifier))))
+          condition: (binary_expression
+            left: (const_query
+              name: (identifier)
+              (named_type
+                name: (identifier)))
+            right: (int_literal))
+          consequence: (field_declaration_list
+            (field_declaration
+              name: (identifier)
+              type: (named_type
+                name: (identifier))))
+          alternative: (field_declaration_list
+            (field_declaration
+              name: (identifier)
+              type: (primitive_type)))))))
+  (function_declaration
+    name: (identifier)
+    type_parameters: (type_parameters
+      (type_parameter
+        name: (identifier)))
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (named_type
+          name: (identifier))))
+    result: (primitive_type)
+    (const_requires_clause
+      condition: (const_query
+        name: (identifier)
+        (named_type
+          name: (identifier))))
+    body: (block
+      (const_assert_statement
+        condition: (binary_expression
+          left: (const_query
+            name: (identifier)
+            (named_type
+              name: (identifier)))
+          right: (int_literal)))
+      (variable_declaration
+        name: (identifier)
+        type: (primitive_type)
+        value: (int_literal))
+      (const_for_statement
+        name: (identifier)
+        name: (identifier)
+        name: (identifier)
+        source: (const_for_types
+          (named_type
+            name: (identifier)))
+        body: (block
+          (assignment_statement
+            left: (identifier)
+            right: (int_literal))))
+      (expression_statement
+        (return_expression
+          (identifier))))))
+
+==================
+Phase 27 Tier 2 optional semicolons, = fn, punning, bare discard
+==================
+
+#platform web(port = 8080)
+import std
+
+const NAME = "goose"
+
+struct Pt { x: i64, y: i64 }
+
+fn sq(x: i64) -> i64 = x * x
+
+fn run_demo() {
+    let x = 3
+    let y = 4
+    let p = Pt { x, y }
+    _ = sq(p.x)
+}
+
+---
+
+(source_file
+  (platform_directive
+    name: (identifier)
+    key: (identifier)
+    value: (int_literal))
+  (import_declaration
+    path: (import_path
+      (identifier)))
+  (variable_declaration
+    name: (identifier)
+    value: (string_literal
+      (string_content)))
+  (struct_declaration
+    name: (identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (identifier)
+        type: (primitive_type))
+      (field_declaration
+        name: (identifier)
+        type: (primitive_type))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    result: (primitive_type)
+    body: (binary_expression
+      left: (identifier)
+      right: (identifier)))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (int_literal))
+      (variable_declaration
+        name: (identifier)
+        value: (int_literal))
+      (variable_declaration
+        name: (identifier)
+        value: (struct_literal
+          name: (identifier)
+          body: (initializer_list
+            (identifier)
+            (identifier))))
+      (assignment_statement
+        left: (identifier)
+        right: (call_expression
+          function: (identifier)
+          arguments: (argument_list
+            (field_expression
+              value: (identifier)
+              field: (identifier))))))))
+
+================================================================================
+Phase 27C structural records, typed/standalone notes, newtypes, grouped params, is
+================================================================================
+
+@!web::static_text("/hi", "ok")
+@.{ cache_s: 30 }
+struct Kr(i64)
+
+pure fn sum(a, b: i64) -> i64 = a + b
+
+fn demo(r: struct { id: i64, name: const u8[:] }, opt: Opt) -> i64 {
+    let p = .{ id: r.id, tag: typename<Kr> }
+    if opt is .Some(v) && v > 0 { return Kr(v).0 + p.id }
+    return 0
+}
+
+---
+
+(source_file
+  (note
+    name: (scoped_identifier
+      namespace: (identifier)
+      name: (identifier))
+    (string_literal
+      (string_content))
+    (string_literal
+      (string_content)))
+  (note
+    body: (initializer_list
+      (field_initializer
+        name: (identifier)
+        value: (int_literal))))
+  (struct_declaration
+    name: (identifier)
+    (primitive_type))
+  (function_declaration
+    (function_modifier)
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    result: (primitive_type)
+    body: (binary_expression
+      left: (identifier)
+      right: (identifier)))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (struct_type
+          body: (field_declaration_list
+            (field_declaration
+              name: (identifier)
+              type: (primitive_type))
+            (field_declaration
+              name: (identifier)
+              type: (const_type
+                (slice_type
+                  element: (primitive_type)))))))
+      (parameter
+        name: (identifier)
+        type: (named_type
+          name: (identifier))))
+    result: (primitive_type)
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (anonymous_struct_literal
+          body: (initializer_list
+            (field_initializer
+              name: (identifier)
+              value: (field_expression
+                value: (identifier)
+                field: (identifier)))
+            (field_initializer
+              name: (identifier)
+              value: (const_query
+                name: (identifier)
+                (named_type
+                  name: (identifier)))))))
+      (if_expression
+        condition: (binary_expression
+          left: (is_expression
+            value: (identifier)
+            pattern: (variant_pattern
+              variant: (identifier)
+              binding: (identifier)))
+          right: (binary_expression
+            left: (identifier)
+            right: (int_literal)))
+        consequence: (block
+          (return_expression
+            (binary_expression
+              left: (field_expression
+                value: (call_expression
+                  function: (identifier)
+                  arguments: (argument_list
+                    (identifier)))
+                field: (int_literal))
+              right: (field_expression
+                value: (identifier)
+                field: (identifier))))))
+      (return_expression
+        (int_literal)))))

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <filesystem>
+#include <random>
 #include <thread>
 
 namespace goose {
@@ -29,16 +30,104 @@ inline string GooseHome() {
     return home;
 }
 
+// Cross-compilation target triple (`--target x86_64-linux-musl`, `aarch64-linux-gnu`,
+// `x86_64-windows-gnu`, `wasm32-wasi`, etc.; empty triple means host).
+struct TargetSpec {
+    string triple;      // "" for host; else normalized zig/LLVM triple
+    string os;          // "windows", "linux", "macos", "wasi"
+    string arch;        // "x86_64", "aarch64", "wasm32"
+    string abi;         // "gnu", "musl", "msvc", "wasi", ""
+    int ptr_bits = 64;
+    bool is_cross = false;
+};
+
+inline TargetSpec HostTargetSpec() {
+    TargetSpec t;
+    #if defined(_WIN32)
+        t.os = "windows";
+    #elif defined(__APPLE__)
+        t.os = "macos";
+    #else
+        t.os = "linux";
+    #endif
+    #if defined(__aarch64__) || defined(_M_ARM64)
+        t.arch = "aarch64";
+    #elif defined(__x86_64__) || defined(_M_X64)
+        t.arch = "x86_64";
+    #elif defined(__wasm32__)
+        t.arch = "wasm32";
+        t.ptr_bits = 32;
+    #else
+        t.arch = "unknown";
+    #endif
+    t.ptr_bits = (int)(sizeof(void *) * 8);
+    return t;
+}
+
+inline TargetSpec ParseTargetSpec(const string &raw) {
+    auto host = HostTargetSpec();
+    if (raw.empty() || raw == "native" || raw == "host") return host;
+    string s = raw;
+    for (auto &c : s) c = (char)tolower((unsigned char)c);
+    // Short aliases: linux-x64, linux-arm64, windows-x64, macos-arm64, wasm32-wasi
+    if (s == "linux-x64" || s == "linux-amd64") s = "x86_64-linux-gnu";
+    else if (s == "linux-musl" || s == "linux-x64-musl") s = "x86_64-linux-musl";
+    else if (s == "linux-arm64" || s == "linux-aarch64") s = "aarch64-linux-gnu";
+    else if (s == "windows-x64" || s == "win64") s = "x86_64-windows-gnu";
+    else if (s == "windows-arm64") s = "aarch64-windows-gnu";
+    else if (s == "macos-arm64" || s == "darwin-arm64") s = "aarch64-macos";
+    else if (s == "macos-x64" || s == "darwin-x64") s = "x86_64-macos";
+    else if (s == "wasi" || s == "wasm") s = "wasm32-wasi";
+
+    // Reject path traversal or shell-unsafe characters before `triple` enters cache paths or argv.
+    if (s.empty() || s[0] == '-' || s.find("..") != string::npos)
+        throw CompileError { cat("invalid --target triple: ", raw) };
+    for (char ch : s) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.'))
+            throw CompileError { cat("invalid character in --target triple: ", raw) };
+    }
+
+    TargetSpec t;
+    t.triple = s;
+    if (s.find("aarch64") != string::npos || s.find("arm64") != string::npos) {
+        t.arch = "aarch64"; t.ptr_bits = 64;
+    } else if (s.find("wasm32") != string::npos) {
+        t.arch = "wasm32"; t.ptr_bits = 32;
+    } else if (s.find("x86_64") != string::npos || s.find("amd64") != string::npos) {
+        t.arch = "x86_64"; t.ptr_bits = 64;
+    } else if (s.find("i386") != string::npos || s.find("i686") != string::npos || s.find("x86") != string::npos) {
+        t.arch = "x86"; t.ptr_bits = 32;
+    } else {
+        throw CompileError { cat("unsupported target architecture in --target ", raw) };
+    }
+    if (s.find("windows") != string::npos || s.find("mingw") != string::npos) t.os = "windows";
+    else if (s.find("linux") != string::npos) t.os = "linux";
+    else if (s.find("macos") != string::npos || s.find("darwin") != string::npos) t.os = "macos";
+    else if (s.find("wasi") != string::npos || s.find("wasm") != string::npos) t.os = "wasi";
+    else throw CompileError { cat("unsupported target OS in --target ", raw) };
+
+    if (s.find("musl") != string::npos) t.abi = "musl";
+    else if (s.find("msvc") != string::npos) t.abi = "msvc";
+    else if (s.find("gnu") != string::npos || s.find("mingw") != string::npos) t.abi = "gnu";
+    else if (s.find("wasi") != string::npos) t.abi = "wasi";
+
+    t.is_cross = (t.os != host.os || t.arch != host.arch || !t.abi.empty());
+    return t;
+}
+
 struct Toolchain {
-    string name;      // msvc, clang-cl, clang, gcc or cc.
+    string name;      // msvc, clang-cl, clang, gcc, zig, or cc.
     string style;     // msvc or cc: how flags and response files are spelled.
     string cc;        // The C driver's path.
+    vector<string> cc_argv; // Multi-token driver prefix (e.g. { "/path/zig", "cc", "-target", "x86_64-linux-musl" }).
     string cxx;       // The C++ driver's path, "" where there is none.
     string version;
     string desc;      // For people: "MSVC 19.44.35207 (toolset 14.44.35207)".
     vector<string> cflags;  // What every compile adds, to avoid a known miscompile of this version.
-    string id;        // For the cache: name-version-hash of the path, style and cflags.
+    string ldflag;          // Optional fast linker flag (e.g. -fuse-ld=mold / -fuse-ld=lld).
+    string id;        // For the cache: name-version[-target]-hash of the path, style and cflags.
     string how;       // Where it was found: on PATH, in Visual Studio, --cc, ...
+    TargetSpec target;
 };
 
 struct ToolInfo {
@@ -109,36 +198,7 @@ inline bool PathExists(const string &path) {
     return filesystem::exists(filesystem::path(path), ec);
 }
 
-// Renames `from` to `to`. On Windows a scanner (Defender, the indexer) may
-// briefly hold a file just written, and while it does, renaming that file or
-// a directory holding it is denied: those errors are retried, with doubling
-// waits of about two seconds in all.
-inline std::error_code RenamePath(const string &from, const string &to) {
-    std::error_code ec;
-    for (int wait = 1;; wait *= 2) {
-        filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
-        #ifdef _WIN32
-            // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
-            auto held = ec.category() == std::system_category() &&
-                        (ec.value() == 5 || ec.value() == 32);
-            if (held && wait <= 1024) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(wait));
-                continue;
-            }
-        #endif
-        return ec;
-    }
-}
-
-// A file whose directory may not exist yet. False when it cannot be written.
-inline bool WriteFileMakingDirs(const string &path, const string &text) {
-    std::error_code ec;
-    filesystem::create_directories(filesystem::path(path).parent_path(), ec);
-    auto f = fopen(path.c_str(), "wb");
-    if (!f) return false;
-    auto ok = fwrite(text.data(), 1, text.size(), f) == text.size();
-    return fclose(f) == 0 && ok;
-}
+// RenamePath, WriteFileMakingDirs, and WriteFileAtomic are defined in utils.h.
 
 // Writes `text` to `path` unless the file holds it already, so that its
 // modification time, which a build tool goes by, moves only with its
@@ -231,13 +291,16 @@ inline bool ImportVcvars(bool refresh) {
     } else {
         // Through a batch file of our own: cmd's own quoting would otherwise
         // have to agree with the runner's.
-        auto bat = cat(cachedir, "/vcvars64-probe.bat");
+        std::random_device rd;
+        auto bat = cat(cachedir, "/vcvars64-probe-", (unsigned)rd(), ".bat");
         if (!WriteFileMakingDirs(bat, cat("@echo off\r\ncall \"", vcvars, "\" >nul 2>&1\r\nset\r\n")))
             return false;
         auto r = RunProcess({ "cmd.exe", "/c", bat });
+        std::error_code rem_ec;
+        filesystem::remove(filesystem::path(bat), rem_ec);
         if (!r.started || r.code != 0) return false;
         env = r.output;
-        WriteFileMakingDirs(cachefile, cat(header, env));
+        WriteFileAtomic(cachefile, cat(header, env));
     }
     InheritedPath();   // Taken before the PATH below replaces it.
     for (size_t i = 0; i < env.size();) {
@@ -294,10 +357,48 @@ inline string NinjaPath() {
 
 // --- the C toolchain -----------------------------------------------------------
 
+// Caches `cc --version` probe results keyed by (path, size, mtime) so repeated
+// `goose build` invocations avoid spawning the C compiler just to ask its version.
+inline string CachedCcBanner(const string &cc, const vector<string> &args, bool refresh = false) {
+    std::error_code ec;
+    auto p = filesystem::path(cc);
+    auto sz = filesystem::file_size(p, ec);
+    auto mt = ec ? 0ll : filesystem::last_write_time(p, ec).time_since_epoch().count();
+    string cachepath;
+    if (!ec) {
+        string key = cat(cc, "|", (unsigned long long)sz, "|", (long long)mt);
+        for (auto &a : args) Append(key, "|", a);
+        cachepath = cat(GooseHome(), "/build/tc-", Hex8(key), ".txt");
+        if (!refresh) {
+            string cached;
+            if (LoadFile(cachepath, cached) && !cached.empty()) return cached;
+        }
+    }
+    vector<string> argv = { cc };
+    for (auto &a : args) argv.push_back(a);
+    auto r = RunProcess(argv);
+    if (!r.started) return "";
+    if (!cachepath.empty()) WriteFileAtomic(cachepath, r.output);
+    return r.output;
+}
+
+inline string VersionFromBanner(const string &banner) {
+    string first = banner.substr(0, banner.find('\n'));
+    // Same first-numeric-version extraction as ToolVersion.
+    for (size_t i = 0; i < first.size(); i++) {
+        if (!isdigit((unsigned char)first[i])) continue;
+        size_t j = i;
+        while (j < first.size() && (isdigit((unsigned char)first[j]) || first[j] == '.')) j++;
+        if (first.find('.', i) < j) return first.substr(i, j - i);
+        i = j;
+    }
+    return "";
+}
+
 // Fills in what the driver at `cc` says about itself: its version, the
 // description, the id.
 inline Toolchain DescribeToolchain(const string &name, const string &style, const string &cc,
-                                   const string &cxx, const string &how) {
+                                   const string &cxx, const string &how, bool refresh = false) {
     Toolchain t;
     t.name = name;
     t.style = style;
@@ -305,7 +406,7 @@ inline Toolchain DescribeToolchain(const string &name, const string &style, cons
     t.cxx = cxx;
     t.how = how;
     if (name == "msvc") {
-        t.version = ToolVersion(cc, {});
+        t.version = VersionFromBanner(CachedCcBanner(cc, {}, refresh));
         auto toolset = getenv("VCToolsVersion");
         t.desc = cat("MSVC ", t.version, toolset ? cat(" (toolset ", toolset, ")") : string());
         // 19.51 (toolset 14.51) compiles a copy out of memory that a loop just
@@ -316,7 +417,7 @@ inline Toolchain DescribeToolchain(const string &name, const string &style, cons
         // correctly. scripts/toolchain.py passes the same to the suite's cl.
         if (t.version.rfind("19.51.", 0) == 0) t.cflags.push_back("/d2ssa-patterns-intrinsic-");
     } else {
-        t.version = ToolVersion(cc, { "--version" });
+        t.version = VersionFromBanner(CachedCcBanner(cc, { "--version" }, refresh));
         t.desc = cat(name, " ", t.version);
     }
     auto key = cat(cc, "|", style);
@@ -327,10 +428,10 @@ inline Toolchain DescribeToolchain(const string &name, const string &style, cons
 
 // What the gcc-style driver at `path` is, by its banner: clang, gcc, or
 // just cc.
-inline string DriverKind(const string &path) {
-    auto r = RunProcess({ path, "--version" });
-    if (!r.started) return "cc";
-    string lower = r.output;
+inline string DriverKind(const string &path, bool refresh = false) {
+    auto banner = CachedCcBanner(path, { "--version" }, refresh);
+    if (banner.empty()) return "cc";
+    string lower = banner;
     for (auto &c : lower) c = (char)tolower((unsigned char)c);
     if (lower.find("clang") != string::npos) return "clang";
     if (lower.find("gcc") != string::npos || lower.find("free software foundation") != string::npos)
@@ -350,24 +451,88 @@ inline string CxxBeside(const string &kind, const string &cc) {
     return FindOnPath(plus, InheritedPath());
 }
 
-inline Toolchain GccStyle(const string &cc, const string &how, const string &kind = "") {
-    auto k = kind.empty() ? DriverKind(cc) : kind;
-    return DescribeToolchain(k, "cc", cc, CxxBeside(k, cc), how);
+inline string DetectFastLinker(const Toolchain &tc) {
+    if (tc.style != "cc") return "";
+    if (auto env = getenv("GOOSE_LD"); env && *env) {
+        if (string_view(env) == "none") return "";
+        return cat("-fuse-ld=", env);
+    }
+    #if defined(__linux__) || defined(__FreeBSD__)
+        if (!FindOnPath("mold", InheritedPath()).empty()) return "-fuse-ld=mold";
+        if (!FindOnPath("wild", InheritedPath()).empty()) return "-fuse-ld=wild";
+        if (!FindOnPath("ld.lld", InheritedPath()).empty()) return "-fuse-ld=lld";
+    #elif defined(_WIN32)
+        if (!FindOnPath("ld.lld.exe", InheritedPath()).empty() ||
+            !FindOnPath("ld.lld", InheritedPath()).empty())
+            return "-fuse-ld=lld";
+    #endif
+    return "";
 }
 
-inline Toolchain MsvcStyle(const string &name, const string &cc, const string &how) {
-    return DescribeToolchain(name, "msvc", cc, cc, how);
+inline Toolchain GccStyle(const string &cc, const string &how, const string &kind = "",
+                          bool refresh = false) {
+    auto k = kind.empty() ? DriverKind(cc, refresh) : kind;
+    auto tc = DescribeToolchain(k, "cc", cc, CxxBeside(k, cc), how, refresh);
+    tc.ldflag = DetectFastLinker(tc);
+    return tc;
+}
+
+inline Toolchain MsvcStyle(const string &name, const string &cc, const string &how,
+                           bool refresh = false) {
+    return DescribeToolchain(name, "msvc", cc, cc, how, refresh);
+}
+
+inline string FindZigPath() {
+    if (auto p = FindOnPath("zig", InheritedPath()); !p.empty()) return p;
+    #ifdef _WIN32
+        if (auto h = getenv("USERPROFILE"); h && *h) {
+            auto p = cat(h, "/tools/zig/zig.exe");
+            if (PathExists(p)) return p;
+        }
+    #else
+        if (auto h = getenv("HOME"); h && *h) {
+            auto p = cat(h, "/tools/zig/zig");
+            if (PathExists(p)) return p;
+        }
+    #endif
+    return "";
+}
+
+inline Toolchain ZigCcStyle(const string &zigpath, const string &how, const TargetSpec &target) {
+    Toolchain tc;
+    tc.name = "zig";
+    tc.style = "cc";
+    tc.cc = zigpath;
+    tc.cc_argv = { zigpath, "cc" };
+    if (!target.triple.empty()) {
+        tc.cc_argv.push_back("-target");
+        tc.cc_argv.push_back(target.triple);
+    }
+    tc.cxx = "";
+    tc.how = how;
+    tc.target = target;
+    auto r = RunProcess({ zigpath, "version" });
+    tc.version = r.started ? FirstLine(r.output) : "unknown";
+    tc.desc = target.triple.empty()
+        ? cat("zig cc ", tc.version)
+        : cat("zig cc ", tc.version, " (target ", target.triple, ")");
+    auto key = cat(zigpath, "|zig-cc|", target.triple);
+    tc.id = target.triple.empty()
+        ? cat("zig-", tc.version, "-", Hex8(key))
+        : cat("zig-", tc.version, "-", target.triple, "-", Hex8(key));
+    return tc;
 }
 
 // The C toolchain to build with: the one `request` asks for (a name: msvc,
-// clang-cl, clang, gcc, cc; or a path), else GOOSE_CC, else `cc` in
+// clang-cl, clang, gcc, zig, cc; or a path), else GOOSE_CC, else `cc` in
 // GOOSE_HOME/config, else the first found on this machine (the order in
-// docs/design/packages.md §6.1). False, with `why` saying what was looked
-// for, when there is none.
-inline bool FindToolchain(string request, Toolchain &out, string &why,
-                          [[maybe_unused]] bool refresh = false) {
+// docs/design/packages.md §6.1). When `target` is a cross target, auto-selects
+// `zig cc -target <triple>` unless another compiler was explicitly requested.
+inline bool FindToolchain(string request, Toolchain &out, string &why, bool refresh = false,
+                          const TargetSpec *target = nullptr) {
     // Visual Studio's environment takes a second or two to set up the first time.
     ProgressStep step("finding the C compiler");
+    TargetSpec eff = target ? *target : HostTargetSpec();
     string how = "--cc";
     if (request.empty()) {
         if (auto env = getenv("GOOSE_CC"); env && *env) {
@@ -384,6 +549,47 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
             how = "GOOSE_HOME/config";
         }
     }
+    // Handle `zig`, `zig cc`, `/path/to/zig cc`, or automatic `zig cc` for `--target` cross-compilation.
+    auto is_zig_req = false;
+    string zig_override;
+    {
+        auto req_lo = request;
+        for (auto &c : req_lo) c = (char)tolower((unsigned char)c);
+        if (req_lo == "zig" || req_lo == "zig cc") {
+            is_zig_req = true;
+        } else if (req_lo.size() > 3 && req_lo.compare(req_lo.size() - 3, 3, " cc") == 0) {
+            auto base = request.substr(0, request.size() - 3);
+            if (LowerNoExe(BaseName(base)) == "zig") {
+                is_zig_req = true;
+                zig_override = base;
+            }
+        } else if (LowerNoExe(BaseName(request)) == "zig") {
+            is_zig_req = true;
+            zig_override = request;
+        }
+    }
+    if (is_zig_req || (eff.is_cross && request.empty())) {
+        auto zp = !zig_override.empty() ? zig_override : FindZigPath();
+        if (!zp.empty() && PathExists(zp)) {
+            out = ZigCcStyle(zp, is_zig_req ? how : string("for --target"), eff);
+            return true;
+        }
+        if (is_zig_req || eff.is_cross) {
+            why = eff.is_cross
+                ? cat("cross-compiling for --target ", eff.triple,
+                      " requires `zig` on PATH (or pass --cc to a cross-compiler)")
+                : cat("cannot find `zig` (", how, ") on PATH");
+            return false;
+        }
+    }
+    auto finalize_target = [&]() {
+        out.target = eff;
+        if (out.cc_argv.empty() && !out.cc.empty()) out.cc_argv = { out.cc };
+        if (!eff.triple.empty() && out.style == "cc" && out.name != "zig") {
+            out.cc_argv.push_back(cat("--target=", eff.triple));
+            out.id = cat(out.id, "-", eff.triple);
+        }
+    };
     auto lowered = request;
     for (auto &c : lowered) c = (char)tolower((unsigned char)c);
     auto bypath = request.find_first_of("/\\") != string::npos ||
@@ -398,10 +604,11 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
             #ifdef _WIN32
                 if (base == "cl" && FindOnPath("cl").empty()) ImportVcvars(refresh);
             #endif
-            out = MsvcStyle(base == "cl" ? "msvc" : base, request, how);
+            out = MsvcStyle(base == "cl" ? "msvc" : base, request, how, refresh);
         } else {
-            out = GccStyle(request, how);
+            out = GccStyle(request, how, "", refresh);
         }
+        finalize_target();
         return true;
     }
     auto name = request;
@@ -410,34 +617,46 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
     #ifdef _WIN32
         if (wanted("msvc")) {
             if (auto cl = FindOnPath("cl", InheritedPath()); !cl.empty()) {
-                out = MsvcStyle("msvc", cl, "on PATH");
+                out = MsvcStyle("msvc", cl, "on PATH", refresh);
+                finalize_target();
                 return true;
             }
         }
         if (wanted("clang-cl")) {
             if (auto p = VsLlvmTool("clang-cl"); !p.empty()) {
-                out = MsvcStyle("clang-cl", p, "in Visual Studio");
+                out = MsvcStyle("clang-cl", p, "in Visual Studio", refresh);
+                finalize_target();
                 return true;
             }
-            if (auto p = FindOnPath("clang-cl", InheritedPath()); !p.empty()) {
-                out = MsvcStyle("clang-cl", p, "on PATH");
-                return true;
+            // Only auto-select clang-cl from PATH when an MSVC SDK environment exists;
+            // MinGW/WinLibs bundles clang-cl beside clang without MSVC headers/libs.
+            auto has_msvc_env = !name.empty() || !VsInstallDir().empty() ||
+                                (getenv("INCLUDE") && *getenv("INCLUDE"));
+            if (has_msvc_env) {
+                if (auto p = FindOnPath("clang-cl", InheritedPath()); !p.empty()) {
+                    out = MsvcStyle("clang-cl", p, "on PATH", refresh);
+                    finalize_target();
+                    return true;
+                }
             }
         }
         if (wanted("clang")) {
             if (auto p = FindOnPath("clang", InheritedPath()); !p.empty()) {
-                out = GccStyle(p, "on PATH", "clang");
+                out = GccStyle(p, "on PATH", "clang", refresh);
+                finalize_target();
                 return true;
             }
             if (auto p = VsLlvmTool("clang"); !p.empty()) {
-                out = GccStyle(p, "in Visual Studio", "clang");
+                out = GccStyle(p, "in Visual Studio", "clang", refresh);
+                finalize_target();
                 return true;
             }
             // Where the LLVM installer puts it, which it leaves off PATH unless asked to.
             if (auto pf = getenv("ProgramFiles")) {
                 auto p = cat(pf, "\\LLVM\\bin\\clang.exe");
                 if (PathExists(p)) {
-                    out = GccStyle(p, "in Program Files\\LLVM", "clang");
+                    out = GccStyle(p, "in Program Files\\LLVM", "clang", refresh);
+                    finalize_target();
                     return true;
                 }
             }
@@ -447,27 +666,30 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
             // and the libraries: the one path that takes a second to find.
             if (ImportVcvars(refresh)) {
                 if (auto cl = FindOnPath("cl"); !cl.empty()) {
-                    out = MsvcStyle("msvc", cl, "in Visual Studio (vcvars64)");
+                    out = MsvcStyle("msvc", cl, "in Visual Studio (vcvars64)", refresh);
+                    finalize_target();
                     return true;
                 }
             }
         }
         if (wanted("gcc")) {
             if (auto p = FindOnPath("gcc", InheritedPath()); !p.empty()) {
-                out = GccStyle(p, "on PATH", "gcc");
+                out = GccStyle(p, "on PATH", "gcc", refresh);
+                finalize_target();
                 return true;
             }
         }
         if (wanted("cc")) {
             if (auto p = FindOnPath("cc", InheritedPath()); !p.empty()) {
-                out = GccStyle(p, "on PATH");
+                out = GccStyle(p, "on PATH", "", refresh);
+                finalize_target();
                 return true;
             }
         }
         if (!name.empty() && name != "msvc" && name != "clang-cl" && name != "clang" &&
             name != "gcc" && name != "cc") {
             why = cat("unknown C compiler name ", request, " (", how,
-                      "): the names are msvc, clang-cl, clang, gcc and cc, or give a path");
+                      "): the names are msvc, clang-cl, clang, gcc, zig and cc, or give a path");
             return false;
         }
         why = name.empty()
@@ -482,13 +704,14 @@ inline bool FindToolchain(string request, Toolchain &out, string &why,
             if (auto p = FindOnPath(n); !p.empty()) {
                 // A `cc` is whatever it turns out to be; gcc and clang by
                 // name are what they say.
-                out = GccStyle(p, "on PATH", string(n) == "cc" ? "" : n);
+                out = GccStyle(p, "on PATH", string(n) == "cc" ? "" : n, refresh);
+                finalize_target();
                 return true;
             }
         }
         if (!name.empty() && name != "clang" && name != "gcc" && name != "cc") {
             why = cat("unknown C compiler name ", request, " (", how,
-                      "): the names are clang, gcc and cc, or give a path");
+                      "): the names are clang, gcc, zig and cc, or give a path");
             return false;
         }
         why = name.empty()
@@ -531,10 +754,11 @@ inline string ToolsReport(const Tools &t, bool json, const vector<string> &built
         s += "{\n";
         if (t.havecc) {
             auto &c = t.cc;
+            string ld = c.ldflag.rfind("-fuse-ld=", 0) == 0 ? c.ldflag.substr(9) : string("default");
             Append(s, "  \"cc\": {\"name\": ", q(c.name), ", \"style\": ", q(c.style),
                    ", \"path\": ", q(c.cc), ", \"cxx\": ", q(c.cxx),
                    ", \"version\": ", q(c.version), ", \"desc\": ", q(c.desc),
-                   ", \"id\": ", q(c.id), ", \"how\": ", q(c.how), "},\n");
+                   ", \"id\": ", q(c.id), ", \"linker\": ", q(ld), ", \"how\": ", q(c.how), "},\n");
         } else {
             Append(s, "  \"cc\": null,\n  \"cc_error\": ", q(t.ccwhy), ",\n");
         }
@@ -547,7 +771,17 @@ inline string ToolsReport(const Tools &t, bool json, const vector<string> &built
     if (t.havecc) {
         Append(s, "C compiler:   ", t.cc.desc, ", found ", t.cc.how, "\n              ", t.cc.cc, "\n");
         Append(s, "C++ compiler: ", t.cc.cxx.empty() ? "none" : t.cc.cxx, "\n");
+        string ld = t.cc.ldflag.rfind("-fuse-ld=", 0) == 0 ? t.cc.ldflag.substr(9) : string();
         Append(s, "style:        ", t.cc.style, "\nid:           ", t.cc.id, "\n");
+        if (t.cc.style == "cc") {
+            #if defined(__linux__) || defined(__FreeBSD__) || defined(_WIN32)
+                Append(s, "linker:       ",
+                       ld.empty() ? string("system default (install mold or lld for faster linking)")
+                                  : ld, "\n");
+            #else
+                if (!ld.empty()) Append(s, "linker:       ", ld, "\n");
+            #endif
+        }
     } else {
         Append(s, "C compiler:   ", t.ccwhy, "\n");
     }

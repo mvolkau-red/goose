@@ -96,6 +96,11 @@ struct RelFacts {
 
 struct CodeGen {
     Ast &ast;
+    struct WorkerBail {};
+    struct WorkerTag {};
+    bool is_worker = false;
+    vector<string> *used_log = nullptr;
+    void BailIfWorker() const { if (is_worker) throw WorkerBail {}; }
 
     // Output sections, concatenated by Run() in this order (after the
     // driver-prepended runtime): predefs go before the runtime paste.
@@ -178,8 +183,20 @@ struct CodeGen {
     string code;        // Function bodies, size/eq helpers, thunks, main.
     string exportprotos;
     bool usesthreads = false;
+    // The program has a par for: the runtime's thread pool is compiled in, and the
+    // thunks the pool calls its chunks through (EmitParCall) wait for the function
+    // being emitted to end, where they sit between functions.
+    bool usespar = false;
+    string parthunks;
+    int nparthunks = 0;
+    void EmitParCall(Call *c, FnSpec *sp, const vector<string> &args, string &retout,
+                     bool declret);
+    string ReduceIdentity(ReduceOp op, TypeExpr *t);
+    void EmitReduceStep(ReduceOp op, TypeExpr *t, const string &acc, const string &val);
     bool library = false;
     bool sharedlibrary = false;
+    bool multitu = false;
+    const char *FnLink() const { return multitu ? "" : "static "; }
     // Measurement only, and unsound: emit the whole `return ... from`
     // machinery but none of the post-call discriminant checks, so a program
     // that never takes a long-distance return still prints the right answer
@@ -202,7 +219,7 @@ struct CodeGen {
     // ResetLines repeats a #line before any line put in after L wrote it.
     bool linedirs = false;
     Line srcline;                        // The statement being emitted; line 0 = none.
-    map<int, string> linefiles;          // fileidx -> its #line file literal.
+    map<string, string> linefiles;       // file name -> its #line file literal.
     static constexpr const char *LINE_RESET = "#line @@gs_reset";
     // And a debug map beside the C (codegen_debugmap.h): what a debugger
     // cannot learn from the C's own debug information, the Goose names and
@@ -220,20 +237,25 @@ struct CodeGen {
     void MapType(TypeExpr *t);
     string DebugMap();
 
-    string SourcePath(int fileidx) {   // Absolute and normalized, with forward slashes.
-        string f = fileidx >= 0 && fileidx < (int)ast.sources.size()
-                       ? ast.sources[fileidx].first : string("?");
+    string AbsPath(const string &f) {   // Absolute and normalized, with forward slashes.
         std::error_code ec;
         auto abs = filesystem::absolute(filesystem::path(f), ec);
         return ec ? f : abs.lexically_normal().generic_string();
     }
-    string LineFile(int fileidx) {
-        auto it = linefiles.find(fileidx);
+    string SourcePath(int fileidx) {
+        return AbsPath(fileidx >= 0 && fileidx < (int)ast.sources.size() ? ast.sources[fileidx].first
+                                                                          : string("?"));
+    }
+    // The file of a line's #line: a spliced text's `//#line` names another (PlaceOf).
+    string LineFile(const string &file) {
+        auto it = linefiles.find(file);
         if (it != linefiles.end()) return it->second;
-        return linefiles.emplace(fileidx, CStr(SourcePath(fileidx))).first->second;
+        return linefiles.emplace(file, CStr(AbsPath(file))).first->second;
     }
     void LineDir(string &s, Line l) {
-        if (linedirs && l.line > 0) Append(s, "#line ", l.line, " ", LineFile(l.fileidx), "\n");
+        if (!linedirs || l.line <= 0) return;
+        auto [file, line] = PlaceOf(l);
+        Append(s, "#line ", line, " ", LineFile(file), "\n");
     }
     // The assembled C made exact. Inside a function every line of code
     // gets a #line of its own, the one before it repeated where the line
@@ -318,25 +340,48 @@ struct CodeGen {
     // passes it on to the library functions it calls (SpecInfo::located).
     // Library code inlined into the program's is anchored at the call
     // already (Inliner::AtCallSite).
-    map<int, string> filerefs;
+    map<string, string> filerefs;
+    vector<string> fileidx_refs; // O(1) fast cache indexed by fileidx when no #insert linemap exists
     map<pair<int, int>, string> locrefs;
 
-    string FileRef(Line l) {
-        auto it = filerefs.find(l.fileidx);
+    // Where line l is for a person: the file and line a `//#line` in the text a #run
+    // emitted gives it (Ast::PlaceOf), else its own.
+    pair<string, int> PlaceOf(Line l) {
+        if (l.fileidx < 0 || l.fileidx >= (int)ast.sources.size()) return { "?", l.line };
+        auto [f, ln] = ast.PlaceOf(l.fileidx, l.line);
+        return { string(f), ln };
+    }
+    const string &FileRef(Line l) {
+        bool fast = l.fileidx >= 0 && l.fileidx < (int)ast.sources.size() &&
+                    (ast.linemaps.empty() || !ast.linemaps.count(l.fileidx));
+        if (fast) {
+            if (fileidx_refs.size() <= (size_t)l.fileidx) fileidx_refs.resize(ast.sources.size());
+            if (!fileidx_refs[l.fileidx].empty()) return fileidx_refs[l.fileidx];
+        }
+        auto f = fast ? ast.sources[l.fileidx].first : PlaceOf(l).first;
+        auto it = filerefs.find(f);
         if (it == filerefs.end()) {
-            auto f = l.fileidx >= 0 && l.fileidx < (int)ast.sources.size()
-                         ? ast.sources[l.fileidx].first : string("?");
+            auto key = f;
             for (auto &c : f) if (c == '\\') c = '/';
             auto name = Unique(cat("gs_file", filerefs.size()));
             Append(data, "static const char ", name, "[] = ", CStr(f), ";\n");
-            it = filerefs.emplace(l.fileidx, name).first;
+            it = filerefs.emplace(key, name).first;
         }
+        if (fast) fileidx_refs[l.fileidx] = it->second;
         return it->second;
     }
     bool AtCaller(Line l) { return curinfo && curinfo->located && ast.StdlibFile(l.fileidx); }
     string LocFile(Line l) { return AtCaller(l) ? string("gs_at->file") : FileRef(l); }
-    string LocLine(Line l) { return AtCaller(l) ? string("gs_at->line") : cat(l.line); }
-    string LocArgs(Line l) { return cat(LocFile(l), ", ", LocLine(l)); }
+    int PlaceLine(Line l) {
+        if (l.fileidx < 0 || l.fileidx >= (int)ast.sources.size()) return l.line;
+        if (ast.linemaps.empty() || !ast.linemaps.count(l.fileidx)) return l.line;
+        return ast.PlaceOf(l.fileidx, l.line).second;
+    }
+    string LocLine(Line l) { return AtCaller(l) ? string("gs_at->line") : cat(PlaceLine(l)); }
+    string LocArgs(Line l) {
+        if (AtCaller(l)) return "gs_at->file, gs_at->line";
+        return cat(FileRef(l), ", ", PlaceLine(l));
+    }
     // What a call at l hands a callee that takes its caller's location.
     string CallerLoc(Line l) {
         if (AtCaller(l)) return "gs_at";
@@ -345,7 +390,7 @@ struct CodeGen {
         if (it == locrefs.end()) {
             auto file = FileRef(l);
             auto name = Unique(cat("gs_loc", locrefs.size()));
-            Append(data, "static const gs_loc ", name, " = { ", file, ", ", l.line, " };\n");
+            Append(data, "static const gs_loc ", name, " = { ", file, ", ", PlaceLine(l), " };\n");
             it = locrefs.emplace(key, name).first;
         }
         return cat("&", it->second);
@@ -474,11 +519,53 @@ struct CodeGen {
     const Layout &VariantLayout(EnumInst *ei, int vi);
     int64_t FixedSize(TypeExpr *t);
 
+    // Soa structs (codegen_soa.h).
+    struct ColInfo {
+        vector<int> idx;      // Per field: its column, or -1 (a pad, or no bytes).
+        vector<int> fld;      // Per column: its field.
+        vector<int64_t> sz;   // Per column: the element size.
+        string szname;        // The table of those sizes the runtime places by.
+    };
+    map<const StructInst *, ColInfo> colinfos;
+    bool colsnext = false;    // The construction GenColsConstruct began is at hand.
+    const ColInfo &Cols(TypeExpr *row);
+    string ColPtr(const string &base, int k);
+    string ColLv(TypeExpr *row, const string &base, const string &ix, int f);
+    string ColGather(TypeExpr *row, const string &base, const string &ix);
+    void ColScatter(TypeExpr *row, const string &base, const string &ix, const string &val);
+    void EmitColsPlace(TypeExpr *arr, const string &hdr, const string &at, bool write);
+    string GenColumn(Dot *d);
+    void SaveColsNote(bool forlocal, TypeExpr *t, const string &name);
+    string EmitColsNotes();
+    void ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base, const string &from);
+    string RowValue(Node *n, TypeExpr *row);
+    string ColsWatermark(TypeExpr *t, const string &base, const string &stk);
+    void EmitColsCopy(TypeExpr *arr, const string &hdr, const string &stk, const string &srcbase,
+                      const string &srclen);
+    void EmitColsPack(TypeExpr *arr, const string &srcbase, const string &srclen, const string &stk);
+    void EmitColsUnpack(string &out, const string &pad, TypeExpr *arr, const string &hdr,
+                        const string &cnt, const string &at, const string &srcptr,
+                        const string &cntexpr);
+    vector<string> EmitColsOp(Call *c, vector<Node *> &an, Line ln);
+    bool GenColsConstruct(Node *n, const string &stk, TypeExpr *t, const string &lenlv);
+    // A struct with no bytes of its own (spec §3.4): C gives the value one
+    // byte (FixedSize), but as a field it takes none and has no C member.
+    bool ZeroField(TypeExpr *t);
+    // A variant with no bytes of its own: no fields, or only zero-size ones.
+    bool VariantEmpty(EnumInst *ei, int vi);
+    int64_t FieldSize(TypeExpr *t) { return ZeroField(t) ? 0 : FixedSize(t); }
+    // Field i of the C struct at `obj`; a zero-size field has no member, so
+    // reads and stores through it go to its type's shared dummy, which no
+    // value of that type can tell from its own.
+    string FieldC(const string &obj, const vector<Field> &fields,
+                     const vector<TypeExpr *> &ftypes, size_t i);
+
     // ------------------------------------------------------------------
     // Naming: one global identifier space for types, functions, globals, and
     // static data; per-function spaces for locals seeded from it.
 
-    set<string> used;
+    unordered_set<string> used;
+    const unordered_set<string> *ro_used = nullptr;
 
     string Sanitize(string_view name);
     string Sanitize(string_view ns, string_view name);
@@ -515,6 +602,7 @@ struct CodeGen {
     set<EnumInst *> tagenums;
     unordered_map<EnumInst *, string> tagprefix;
     unordered_set<string> tagbases;   // The prefixes taken.
+    unordered_set<string> zerovars;   // The zero-size field dummies declared (FieldPath).
 
     void EnsureTagEnum(EnumInst *ei);
     string TagConst(EnumInst *ei, int vi);
@@ -603,6 +691,10 @@ struct CodeGen {
         int cret = -1;               // Ret index returned as the C value.
     };
     unordered_map<FnSpec *, SpecInfo> sinfo;
+    const unordered_map<FnSpec *, SpecInfo> *ro_sinfo = nullptr;
+    const SpecInfo &SInfo(FnSpec *sp) const {
+        return (ro_sinfo ? *ro_sinfo : sinfo).at(sp);
+    }
     vector<FnSpec *> livespecs;
 
     // Data stack accounting (codegen_stacks.h). What each emitted function
@@ -672,6 +764,9 @@ struct CodeGen {
     // pool is set) is passed as, each a (C type, member name); none where it
     // is passed whole.
     vector<pair<string, string>> ParamFields(TypeExpr *t, bool pool);
+    bool SliceRestrict(FnSpec *sp, size_t i);
+    unordered_map<SFunction *, vector<FnSpec *>> specsof;   // livespecs by function, for SliceRestrict.
+    const unordered_map<SFunction *, vector<FnSpec *>> *ro_specsof = nullptr;
     void PushArg(vector<string> &args, TypeExpr *t, bool pool, const string &v);
     // The entry code reassembling the parameters ParamFields passes as
     // members, which SigParams' declaring form collects for the function's
@@ -682,7 +777,7 @@ struct CodeGen {
     // Per-function generation state.
 
     FnSpec *curspec = nullptr;
-    SpecInfo *curinfo = nullptr;
+    const SpecInfo *curinfo = nullptr;
     bool emiter = false;                 // Emitting a spec's element-run twin.
     unordered_map<FnSpec *, string> ernames;   // "" = ineligible.
     vector<FnSpec *> erqueue;
@@ -691,7 +786,8 @@ struct CodeGen {
     int tmpn = 0;
     int stknext = 0, stkmax = 0;
     string spexpr;                       // "gs_sp" inside functions, "0" at global init.
-    set<string> fnused;                  // Local C identifiers.
+    unordered_set<string> fnused;        // Local C identifiers in current function.
+    unordered_set<string> allfnused;     // All local C identifiers ever bound (guards lazy typedefs).
     unordered_map<string, int> fnnextsuffix;
     unordered_map<const VarDef *, string> vnames;
     unordered_map<const VarDef *, string> vstk;    // Stack expr per nonfixed local.
@@ -741,6 +837,7 @@ struct CodeGen {
         int kind;
         int stkbase;
         vector<pair<string, string>> saves;   // (stack expr, base var) to restore.
+        vector<string> colhdrs;               // Headers of the soa arrays declared here.
         // The `defer` bodies registered in this scope (§6.6), each with how
         // many saves came before it: an exit runs them among the restores,
         // latest first, each before the release of the storage declared
@@ -764,8 +861,14 @@ struct CodeGen {
         // code (StraightCode), whose body's && and || may evaluate a right
         // operand unconditionally.
         bool straight = false;
+        string redacc;
+        ReduceOp redop = RED_NONE;
+        TypeExpr *redtype = nullptr;
     };
     vector<CScope> cscopes;
+    string nextredacc;
+    ReduceOp nextredop = RED_NONE;
+    TypeExpr *nextredtype = nullptr;
 
     // The emitting calls (CT and the other type namers, Gen*, LoadLoc, Top,
     // LocArgs, StrRaw, ...) append to the output or take names and numbers
@@ -953,7 +1056,7 @@ struct CodeGen {
     string ExpandTopMarkers1(const string &b, TopCachePlan &plan, vector<bool> &lenok, bool &clean);
     string HoistAggregateDecls(string &b);
     vector<string> BraceFields(const string &ct);
-    static vector<string> SplitBraceInit(const string &init);
+    static vector<string> SplitBraceInit(string_view init);
     void PushSc(int kind);
     void EmitRestores(const CScope &s);
     void PopSc();
@@ -1031,6 +1134,10 @@ struct CodeGen {
         const VarDef *aliasof = nullptr;
         Node *aliaspath = nullptr;
         VarDef *rootowner = nullptr; // Direct owner: project to its component's normal Loc.
+        // A row of an array of an soa struct (IsColsArr): column 0's address
+        // and the checked index it is at, both in C variables. s is then the
+        // row gathered from the columns, a value, which only ColScatter stores to.
+        string colbase, colix;
     };
 
     bool PrefVar(const VarDef *vd);
@@ -1159,11 +1266,12 @@ struct CodeGen {
     string GenPure(Node *n);
     string DivX(bool div, IntStorage s, const string &l, const string &r, Line line);
     string ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                  bool nonneg = false, string lx = "", string rx = "");
+                  bool nonneg = false, string lx = "", string rx = "", bool nochk = false);
     string IndexTypeCheck(const string &x, TypeExpr *t, Line ln);
     static string IntStr(int64_t v);
     static string FltStr(double v, bool f32);
     Loc IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc);
+    Loc ColRowLoc(const Loc &lv, TypeExpr *row, const string &base, const string &ix);
     Index *LeadingCheck(Node *arm);
     bool SamePath(Node *a, Node *b);
     bool SameCheck(Index *a, Index *b);
@@ -1421,6 +1529,9 @@ struct CodeGen {
                      const string &forhead = "", Node *cond = nullptr, size_t first = 0,
                      vector<const VarDef *> binders = {});
     static bool StraightCode(Node *n);
+    // A line for the next GenLoopBody to put before its `for` (GS_IVDEP).
+    string loophint;
+    bool IterationsIndependent(ForLoop *f);
     bool InStraightLoop();
     static bool CallsRecursive(Node *n);
 
@@ -1586,9 +1697,19 @@ struct CodeGen {
         d.fresh = !noelide;
         return d;
     }
+    // Read-only scalar `let` free variables travel by value instead of T *,
+    // avoiding address-taken stack spills in callers and pointer reloads in
+    // nested functions and `par for` thunks.
+    static bool FvByValue(const VarDef *fv) {
+        if (!fv || fv->isvar || fv->assigned_after || fv->addrtaken || fv->reusable || fv->refwrite || fv->isglobal || !fv->type)
+            return false;
+        auto k = fv->type->kind;
+        if (k == TY_INT) return fv->type->intstorage != IS_VARINT;
+        return k == TY_FLT || k == TY_BOOL;
+    }
     void EmitFvArg(const VarDef *fv, vector<string> &args);
     static string JoinArgs(const vector<string> &args);
-    void EmitSpecInvoke(FnSpec *sp, const string &callee, vector<string> &args,
+    void EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, vector<string> &args,
                         const vector<Node *> &an, Line ln, string &retout, bool declret);
     vector<string> EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<Dst> *alldst);
     bool NeedsReprefix(const Dst &d, TypeExpr *rt);
@@ -1702,8 +1823,12 @@ struct CodeGen {
 
     void DetectNrvo(FnSpec *sp, bool er);
     // What a specialization's C declaration says besides its signature.
-    static const char *FnAttrs(FnSpec *sp) {
-        return sp->outofline ? "GS_NOINLINE " : sp->cinline ? "GS_INLINE " : "";
+    // In multi-TU builds functions live in separate shards, so omit GS_INLINE
+    // (always_inline) on cross-TU prototypes/definitions.
+    const char *FnAttrs(FnSpec *sp) const {
+        if (sp->outofline) return "GS_NOINLINE ";
+        if (sp->cinline && !multitu) return "GS_INLINE ";
+        return "";
     }
     const VarDef *NamedResult(Block *fnbody, SFunction *target, size_t nrets, size_t resultidx);
     const VarDef *OpenIbNrvo(InlineBlock *ib, const Dst &d);
@@ -1760,11 +1885,274 @@ struct CodeGen {
     struct SpecText {
         FnSpec *sp;
         bool er;
-        size_t begin, end;
+        size_t thunk_begin, begin, end;
         vector<string> names;
     };
     vector<SpecText> spectexts;
     void MergeSpecs();
+
+    // Odin-style sharded multi-TU C emission (for `goose build`): one shared
+    // common.h, one main_shard.c (globals/init/exports/main), and per-source-file
+    // function shards so editing one Goose file recompiles only one tiny C shard.
+    static void SplitDataDecls(const string &raw, string &ext_decls, string &defs) {
+        size_t i = 0, n = raw.size();
+        while (i < n) {
+            if (raw[i] == '\n') { i++; continue; }
+            if (raw[i] == '#') {
+                auto e = raw.find('\n', i);
+                e = e == string::npos ? n : e + 1;
+                auto line = string_view(raw).substr(i, e - i);
+                ext_decls.append(line);
+                if (line.rfind("#if", 0) == 0 || line.rfind("#else", 0) == 0 ||
+                    line.rfind("#endif", 0) == 0)
+                    defs.append(line);
+                i = e;
+                continue;
+            }
+            // Find statement end `;\n` outside string literals and brace blocks.
+            auto start = i;
+            int depth = 0;
+            bool instr = false;
+            size_t eq_pos = string::npos;
+            while (i < n) {
+                char c = raw[i];
+                if (instr) {
+                    if (c == '\\' && i + 1 < n) i++;
+                    else if (c == '"') instr = false;
+                } else {
+                    if (c == '"') instr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}') depth--;
+                    else if (depth == 0 && c == '=' && eq_pos == string::npos &&
+                             i > start && raw[i - 1] == ' ' && i + 1 < n && raw[i + 1] == ' ')
+                        eq_pos = i - 1;
+                    else if (depth == 0 && c == ';') {
+                        i++;
+                        if (i < n && raw[i] == '\n') i++;
+                        break;
+                    }
+                }
+                i++;
+            }
+            auto stmt = string_view(raw).substr(start, i - start);
+            if (stmt.rfind("static ", 0) == 0) {
+                auto nostatic = stmt.substr(7);
+                defs.append(nostatic);
+                if (eq_pos != string::npos) {
+                    auto lhs_len = eq_pos - (start + 7);
+                    Append(ext_decls, "extern ", nostatic.substr(0, lhs_len), ";\n");
+                } else {
+                    Append(ext_decls, "extern ", nostatic);
+                }
+            } else {
+                ext_decls.append(stmt);
+            }
+        }
+    }
+
+    ShardedProgram EmitSharded(const string &filename, const string &preamble,
+                               const string &runtime_ext_text, const string &incsec,
+                               size_t max_shard_bytes = 256 * 1024) const {
+        ShardedProgram sp;
+        string ext_pdata, def_pdata, ext_data, def_data;
+        SplitDataDecls(pdata, ext_pdata, def_pdata);
+        SplitDataDecls(data, ext_data, def_data);
+
+        // Split `protos` into per-function prototype entries so `common_h` stays tiny
+        // (~55 KiB instead of ~550 KiB on 96k LOC) and editing a function signature in
+        // one module only invalidates shards that actually reference that function.
+        vector<string_view> proto_lines;
+        unordered_map<string_view, uint32_t> proto_idx;
+        string common_protos;
+        {
+            size_t p = 0, pn = protos.size();
+            proto_lines.reserve(livespecs.size() + 64);
+            proto_idx.reserve(livespecs.size() + 64);
+            while (p < pn) {
+                auto nl = protos.find('\n', p);
+                auto end = nl == string::npos ? pn : nl + 1;
+                string_view ln(protos.data() + p, end - p);
+                p = end;
+                auto lp = ln.find('(');
+                if (lp != string_view::npos && lp > 0) {
+                    size_t ne = lp;
+                    while (ne > 0 && ln[ne - 1] == ' ') ne--;
+                    size_t ns = ne;
+                    while (ns > 0 && (isalnum((unsigned char)ln[ns - 1]) || ln[ns - 1] == '_')) ns--;
+                    if (ns < ne) {
+                        auto cname = ln.substr(ns, ne - ns);
+                        if (proto_idx.emplace(cname, (uint32_t)proto_lines.size()).second) {
+                            proto_lines.push_back(ln);
+                            continue;
+                        }
+                    }
+                }
+                common_protos.append(ln);
+            }
+        }
+        vector<uint32_t> proto_seen(proto_lines.size(), 0);
+        uint32_t proto_stamp = 0;
+        vector<uint32_t> matched_protos;
+        auto collect_protos_with = [&](string_view body_text, vector<uint32_t> &seen,
+                                       uint32_t &stamp, vector<uint32_t> &matched, string &out) {
+            if (proto_lines.empty()) return;
+            stamp++;
+            matched.clear();
+            const char *s = body_text.data();
+            size_t i = 0, n = body_text.size();
+            while (i < n) {
+                unsigned char c = (unsigned char)s[i];
+                if (c == '"') {
+                    i++;
+                    while (i < n && s[i] != '"') {
+                        if (s[i] == '\\' && i + 1 < n) i++;
+                        i++;
+                    }
+                    if (i < n) i++;
+                    continue;
+                }
+                if (isalpha(c) || c == '_') {
+                    size_t st = i++;
+                    while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
+                    size_t len = i - st;
+                    // Every function in `protos` is either called (`cname(...)`) or a
+                    // `gs_*` helper/thunk referenced by name; skip plain C keywords & locals.
+                    if ((i < n && s[i] == '(') ||
+                        (len >= 3 && s[st] == 'g' && s[st + 1] == 's' && s[st + 2] == '_')) {
+                        auto it = proto_idx.find(string_view(s + st, len));
+                        if (it != proto_idx.end() && seen[it->second] != stamp) {
+                            seen[it->second] = stamp;
+                            matched.push_back(it->second);
+                        }
+                    }
+                } else {
+                    i++;
+                }
+            }
+            std::sort(matched.begin(), matched.end());
+            for (auto idx : matched) out.append(proto_lines[idx]);
+        };
+        auto collect_protos = [&](string_view body_text, string &out) {
+            collect_protos_with(body_text, proto_seen, proto_stamp, matched_protos, out);
+        };
+
+        Append(sp.common_h, "/* Generated by the Goose compiler from ", filename, " (common.h) */\n",
+               preamble,
+               "\n/* ---- types ---- */\n#pragma pack(push, 1)\n", tdecls, ext_pdata,
+               "#pragma pack(pop)\n\n/* ---- data decls ---- */\n", ext_data,
+               "\n", runtime_ext_text, incsec,
+               "\n/* ---- extern prototypes ---- */\n", extern_protos_text,
+               "\n/* ---- prototypes ---- */\n", common_protos);
+
+        // Partition spectexts by declaring source file so editing one .goose file
+        // only invalidates that file's shard. Sub-split oversized single-file shards
+        // (e.g. generated TLA+ checkers) into parallel C shards.
+        string main_code;
+        vector<vector<string>> by_file(ast.sources.size() + 1);
+        vector<int> active_files;
+        size_t pos = 0;
+        for (auto &st : spectexts) {
+            if (st.thunk_begin > pos) main_code.append(code, pos, st.thunk_begin - pos);
+            int fidx = st.sp->sf->line.fileidx;
+            size_t slot = (fidx >= 0 && (size_t)fidx < ast.sources.size()) ? (size_t)fidx : ast.sources.size();
+            auto &parts = by_file[slot];
+            if (parts.empty()) {
+                active_files.push_back((int)slot);
+                parts.emplace_back();
+            } else if (parts.back().size() >= max_shard_bytes) {
+                parts.emplace_back();
+            }
+            parts.back().append(code, st.thunk_begin, st.end - st.thunk_begin);
+            pos = st.end;
+        }
+        if (pos < code.size()) main_code.append(code, pos, code.size() - pos);
+        sort(active_files.begin(), active_files.end());
+
+        string main_protos;
+        collect_protos(main_code, main_protos);
+        sp.main_c.reserve(def_pdata.size() + def_data.size() + dl_tables_text.size() +
+                          main_protos.size() + main_code.size() + 256);
+        Append(sp.main_c, "#define GS_MAIN_TU 1\n#include \"gs_shard_common.h\"\n",
+               "\n/* ---- data defs ---- */\n#pragma pack(push, 1)\n", def_pdata,
+               "#pragma pack(pop)\n", def_data,
+               "\n/* ---- dynamic extern tables ---- */\n", dl_tables_text,
+               "\n/* ---- main prototypes ---- */\n", main_protos,
+               "\n/* ---- runtime entry & helpers ---- */\n", main_code);
+
+        // Parallelize per-shard prototype collection & assembly when >= 4 shards exist.
+        struct RawShard {
+            string name;
+            string body;
+        };
+        vector<RawShard> raw_shards;
+        raw_shards.reserve(active_files.size() * 2);
+        for (int slot : active_files) {
+            string stem;
+            if (slot >= 0 && slot < (int)ast.sources.size()) {
+                auto &fn = ast.sources[slot].first;
+                auto sl = fn.find_last_of("/\\");
+                auto base = sl == string::npos ? fn : fn.substr(sl + 1);
+                auto dot = base.rfind('.');
+                if (dot != string::npos) base = base.substr(0, dot);
+                stem = cat("shard_", slot, "_", base);
+            } else {
+                stem = "shard_other";
+            }
+            for (auto &c : stem)
+                if (!isalnum((unsigned char)c) && c != '_') c = '_';
+            auto &parts = by_file[slot];
+            if (parts.size() == 1) {
+                raw_shards.push_back({ std::move(stem), std::move(parts[0]) });
+            } else {
+                for (size_t pi = 0; pi < parts.size(); pi++)
+                    raw_shards.push_back({ cat(stem, "_", pi), std::move(parts[pi]) });
+            }
+        }
+        sp.shards.resize(raw_shards.size());
+        auto build_one_shard = [&](size_t idx, vector<uint32_t> &seen, uint32_t &stamp,
+                                   vector<uint32_t> &matched) {
+            auto &rs = raw_shards[idx];
+            string spr;
+            collect_protos_with(rs.body, seen, stamp, matched, spr);
+            if (!spr.empty()) {
+                string full;
+                full.reserve(spr.size() + rs.body.size() + 2);
+                full.append(spr);
+                full.push_back('\n');
+                full.append(rs.body);
+                sp.shards[idx] = { std::move(rs.name), std::move(full) };
+            } else {
+                sp.shards[idx] = { std::move(rs.name), std::move(rs.body) };
+            }
+        };
+        if (raw_shards.size() >= 4) {
+            unsigned nt = std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
+            nt = (unsigned)std::min<size_t>(nt, raw_shards.size());
+            atomic<size_t> si { 0 };
+            vector<std::thread> spool;
+            spool.reserve(nt);
+            for (unsigned t = 0; t < nt; t++) {
+                spool.emplace_back([&] {
+                    vector<uint32_t> seen(proto_lines.size(), 0);
+                    uint32_t stamp = 0;
+                    vector<uint32_t> matched;
+                    for (;;) {
+                        auto idx = si.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= raw_shards.size()) break;
+                        build_one_shard(idx, seen, stamp, matched);
+                    }
+                });
+            }
+            for (auto &th : spool) th.join();
+        } else {
+            for (size_t idx = 0; idx < raw_shards.size(); idx++)
+                build_one_shard(idx, proto_seen, proto_stamp, matched_protos);
+        }
+        return sp;
+    }
+
+    string extern_protos_text;
+    string dl_tables_text;
 
     // ------------------------------------------------------------------
     // Driver.
@@ -1792,54 +2180,209 @@ struct CodeGen {
         return out;
     }
 
+    // Lightweight worker clone for lock-free parallel EmitSpec: shares frozen large
+    // lookup tables (`used`, `sinfo`, `specsof`) by const pointer with zero copying
+    // and bails back to serial on any global table miss for 100% byte-identical C.
+    CodeGen(const CodeGen &m, WorkerTag)
+        : ast(m.ast), is_worker(true), usedexterns(m.usedexterns), usesthreads(m.usesthreads),
+          usespar(m.usespar), library(m.library), sharedlibrary(m.sharedlibrary), multitu(m.multitu),
+          norfcheck(m.norfcheck), noelide(m.noelide), linedirs(m.linedirs),
+          filerefs(m.filerefs), fileidx_refs(m.fileidx_refs), locrefs(m.locrefs),
+          layouts(m.layouts), colinfos(m.colinfos), ro_used(&m.used), ixmangles(m.ixmangles),
+          manglecache(m.manglecache), mangleowners(m.mangleowners), mangles(m.mangles),
+          ctypes(m.ctypes), corebuiltins(m.corebuiltins), cdefined(m.cdefined),
+          slicects(m.slicects), tagenums(m.tagenums), tagprefix(m.tagprefix), tagbases(m.tagbases),
+          zerovars(m.zerovars), varianttypes(m.varianttypes), sizefns(m.sizefns), eqfns(m.eqfns),
+          verifyfns(m.verifyfns), ro_sinfo(&m.sinfo), maxstacks(m.maxstacks), fromids(m.fromids),
+          fromemitted(m.fromemitted), ro_specsof(&m.specsof), ernames(m.ernames),
+          gstkexprs(m.gstkexprs), gnames(m.gnames), gstks(m.gstks), gpools(m.gpools),
+          poolglobals(m.poolglobals), capturedvars(m.capturedvars),
+          knownrootparams(m.knownrootparams), splitroots(m.splitroots), strdata(m.strdata),
+          strval(m.strval), blobdata(m.blobdata), splitrelroot(m.splitrelroot),
+          relrootmax(m.relrootmax), queues(m.queues), growu8(m.growu8), renderfns(m.renderfns),
+          thunks(m.thunks), gstatic(m.gstatic), gshared(m.gshared) {}
+
+    struct PreWarmItem {
+        vector<Line> files;
+        vector<TypeExpr *> types;
+        vector<StrLit *> strs;
+        vector<Line> callerlocs;
+        vector<EnumInst *> enums;
+    };
+    vector<PreWarmItem> prewarm_items;
+
+    // Deterministic serial pre-warm of types, file refs, strings, enum tags, and caller
+    // locations collected in parallel by CollectSpecs so parallel workers hit >99% cache.
+    void PreWarmSpecs() {
+        unordered_set<TypeExpr *> warmed_types;
+        warmed_types.reserve(256);
+        auto warm_type = [&](TypeExpr *t) {
+            if (!t || !warmed_types.insert(t).second) return;
+            if (t->kind == TY_VOID || t->kind == TY_FN || t->kind == TY_GENERIC ||
+                t->kind == TY_CONSTVAL || t->kind == TY_UNRESOLVED) return;
+            if (t->kind == TY_INT && t->intstorage == IS_VARINT) return;
+            if (t->kind == TY_REF && t->ref->lenstorage == IS_VARINT) return;
+            if (t->kind == TY_ENUM && EIOf(t)) EnsureTagEnum(EIOf(t));
+            if (IsFix(t) || IsFrameObj(t) || t->kind == TY_SLICE || t->kind == TY_REF) CT(t);
+        };
+        for (size_t i = 0; i < livespecs.size(); i++) {
+            auto sp = livespecs[i];
+            if (fromids.count(sp)) EnsureFromChannels(sp);
+            if (i >= prewarm_items.size()) continue;
+            auto &pw = prewarm_items[i];
+            for (auto l : pw.files) FileRef(l);
+            for (auto t : pw.types) warm_type(t);
+            for (auto s : pw.strs) StrRaw(s->val);
+            for (auto l : pw.callerlocs) CallerLoc(l);
+            for (auto ei : pw.enums) EnsureTagEnum(ei);
+        }
+        prewarm_items.clear();
+        prewarm_items.shrink_to_fit();
+    }
+
+    void EmitSpecsParallel() {
+        size_t n = livespecs.size();
+        struct SpecResult {
+            string text;
+            SpecText st {};
+            vector<StackCall> scalls;
+            int stkown = 0;
+            vector<string> locals;
+            bool bailed = true;
+        };
+        vector<SpecResult> results(n);
+        unsigned nthreads = std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
+        nthreads = (unsigned)std::min<size_t>(nthreads, (n + 15) / 16);
+        if (nthreads <= 1) {
+            for (auto sp : livespecs) EmitSpec(sp);
+            return;
+        }
+        // Pre-populate specsof once before launching workers so ro_specsof is complete.
+        if (specsof.empty())
+            for (auto s : livespecs) specsof[s->sf].push_back(s);
+        atomic<size_t> next { 0 };
+        atomic<size_t> nbail { 0 };
+        atomic<bool> fatal { false };
+        CompileError fatal_err { "" };
+        std::mutex err_mu;
+        auto t_par0 = chrono::steady_clock::now();
+        vector<std::thread> pool;
+        pool.reserve(nthreads);
+        for (unsigned t = 0; t < nthreads; t++) {
+            pool.emplace_back([&] {
+                CodeGen w(*this, WorkerTag {});
+                for (;;) {
+                    if (fatal.load(std::memory_order_relaxed)) break;
+                    size_t start = next.fetch_add(32, std::memory_order_relaxed);
+                    if (start >= n) break;
+                    size_t end = std::min(n, start + 32);
+                    for (size_t i = start; i < end; i++) {
+                        auto sp = livespecs[i];
+                        w.code.clear();
+                        w.spectexts.clear();
+                        w.stackcalls.clear();
+                        w.stackown.clear();
+                        try {
+                            w.EmitSpec(sp);
+                            auto &r = results[i];
+                            r.text = std::move(w.code);
+                            r.st = std::move(w.spectexts[0]);
+                            if (auto it = w.stackcalls.find(sp); it != w.stackcalls.end())
+                                r.scalls = std::move(it->second);
+                            if (auto it = w.stackown.find(sp); it != w.stackown.end())
+                                r.stkown = it->second;
+                            r.locals.reserve(w.fnused.size());
+                            for (auto &ln : w.fnused) r.locals.push_back(ln);
+                            r.bailed = false;
+                        } catch (const WorkerBail &) {
+                            results[i].bailed = true;
+                            nbail.fetch_add(1, std::memory_order_relaxed);
+                        } catch (const CompileError &e) {
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            if (!fatal.exchange(true)) fatal_err = e;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+        for (auto &th : pool) th.join();
+        if (fatal.load()) throw fatal_err;
+        auto t_merge0 = chrono::steady_clock::now();
+
+        // Pre-reserve exact total code size to avoid reallocations during merge.
+        size_t total_text = code.size();
+        for (auto &r : results) if (!r.bailed) total_text += r.text.size();
+        code.reserve(total_text);
+
+        // Deterministic serial merge in exact 0..N-1 order: insert each accepted
+        // spec's locals into `allfnused` in order before any later bailed spec runs
+        // `Unique`, guaranteeing 100% identical naming & byte-exact C output.
+        unordered_set<string> added_globals;
+        for (size_t i = 0; i < n; i++) {
+            auto sp = livespecs[i];
+            auto &r = results[i];
+            bool conflict = false;
+            if (!r.bailed && !added_globals.empty()) {
+                for (auto &ln : r.locals)
+                    if (added_globals.count(ln)) { conflict = true; break; }
+            }
+            if (r.bailed || conflict) {
+                vector<string> newly_added;
+                used_log = &newly_added;
+                EmitSpec(sp);
+                used_log = nullptr;
+                for (auto &u : newly_added) added_globals.insert(u);
+                continue;
+            }
+            size_t base = code.size();
+            code.append(r.text);
+            r.st.thunk_begin += base;
+            r.st.begin += base;
+            r.st.end += base;
+            spectexts.push_back(std::move(r.st));
+            if (!r.scalls.empty()) {
+                auto &dst = stackcalls[sp];
+                dst.insert(dst.end(), r.scalls.begin(), r.scalls.end());
+            }
+            if (r.stkown > 0) stackown[sp] = std::max(stackown[sp], r.stkown);
+            for (auto &ln : r.locals) allfnused.insert(ln);
+        }
+        if (getenv("GOOSE_CG_PROFILE")) {
+            auto t_end = chrono::steady_clock::now();
+            double par_ms = chrono::duration<double, milli>(t_merge0 - t_par0).count();
+            double mrg_ms = chrono::duration<double, milli>(t_end - t_merge0).count();
+            fprintf(stderr, "cg-par: n=%zu threads=%u bailed=%zu par=%.1fms merge=%.1fms\n",
+                    n, nthreads, nbail.load(), par_ms, mrg_ms);
+        }
+    }
+
     // Extern-support C is an input to this emission, not process state that
     // the driver must install before constructing us. A function the extern
     // support declares gets no prototype here.
     CodeGen(Ast &_ast, string_view runtime_ext_text,
             bool _norfcheck = false, bool _library = false, bool _sharedlibrary = false,
-            int64_t _maxstacks = 0, bool _noelide = false, bool _linedirs = false)
-        : ast(_ast), library(_library), sharedlibrary(_sharedlibrary),
+            int64_t _maxstacks = 0, bool _noelide = false, bool _linedirs = false,
+            bool _multitu = false)
+        : ast(_ast), library(_library), sharedlibrary(_sharedlibrary), multitu(_multitu),
           norfcheck(_norfcheck), noelide(_noelide), linedirs(_linedirs), maxstacks(_maxstacks) {
+        auto t_cg0 = chrono::steady_clock::now();
         for (auto t : ast.alltypes)
             if (t->kind == TY_REF && t->ref->pool) poolglobals.insert(t->ref->pool);
         ComputeRelRootMax();
         CollectSpecs();
+        auto t_cs = chrono::steady_clock::now();
         for (auto sp : livespecs)
             for (auto fv : sinfo[sp].freevars) capturedvars.insert(fv);
         FindKnownRootParams();
         FindSplitRootParams();
+        auto t_fr = chrono::steady_clock::now();
         // Zero means "no long-distance return in flight", which is also the
         // state every propagating function's ordinary exit leaves behind.
-        if (!fromids.empty()) data += "static GS_TLS int32_t gs_rf;\n";
+        if (!fromids.empty()) data += "#ifndef gs_rf\nstatic GS_TLS int32_t gs_rf;\n#endif\n";
         EmitGlobalDecls();
-        // Prototypes for every live specialization, then their bodies.
-        for (auto sp : livespecs) {
-            auto ret = SigRet(sp), params = SigParams(sp, false);
-            Append(protos, "static ", FnAttrs(sp), ret, " ", sinfo[sp].cname, "(", params, ");\n");
-        }
-        for (auto sp : livespecs) EmitSpec(sp);
-        EmitGlobalInit();
-        // Element-run twins requested by call sites, the globals'
-        // initializers included (may request more).
-        for (size_t i = 0; i < erqueue.size(); i++) EmitSpec(erqueue[i], true);
-        // The render functions any of those asked for (may ask for more).
-        for (size_t i = 0; i < renderqueue.size(); i++) EmitRenderFn(renderqueue[i]);
-        EmitProgramInit();
-        EmitExports();
-        if (!library) EmitMain();
-        MergeSpecs();
-        if (usesthreads) predefs = "#define GS_NEED_THREADS 1\n";
-        // The instance block: with workers each thread reaches its own
-        // through gs_gl; without them there is only main's.
-        Append(data, "typedef struct {\n", gblock.empty() ? "    uint8_t gs_none;\n" : gblock,
-               "} gs_globals_t;\nstatic gs_globals_t gs_globals_main;\n",
-               usesthreads ? "#define GS_GL ((gs_globals_t *)gs_gl)\n"
-                           : "#define GS_GL (&gs_globals_main)\n");
-        // Extern fns: the runtime's own C follows the types it is written
-        // against, then user headers, then prototypes for whatever neither
-        // declares.
-        // A header can implement any declared extern, even one no call
-        // reaches. Emit their types without making the functions live.
+        // Reserve C-ABI struct/enum names of declared extern fns before any
+        // function body binds locals, so a local never bumps an extern typedef.
         for (auto sp : ast.fnspecs) {
             if (!sp->sf->isextern) continue;
             for (auto t : sp->argtypes) {
@@ -1850,7 +2393,46 @@ struct CodeGen {
             }
             for (auto t : sp->rets) CT(t);
         }
-        string externs;
+        // Prototypes for every live specialization, then their bodies.
+        protos.reserve(livespecs.size() * 96);
+        code.reserve(livespecs.size() * 512);
+        for (auto sp : livespecs) {
+            auto ret = SigRet(sp), params = SigParams(sp, false);
+            Append(protos, FnLink(), FnAttrs(sp), ret, " ", sinfo[sp].cname, "(", params, ");\n");
+        }
+        auto t_pr = chrono::steady_clock::now();
+        bool can_parallel = !linedirs && livespecs.size() >= 64;
+        if (can_parallel) PreWarmSpecs();
+        auto t_pw = chrono::steady_clock::now();
+        if (can_parallel && !getenv("GOOSE_SERIAL_CG")) EmitSpecsParallel();
+        else for (auto sp : livespecs) EmitSpec(sp);
+        auto t_em = chrono::steady_clock::now();
+        if (getenv("GOOSE_CG_PROFILE")) {
+            auto ms = [](auto a, auto b) { return chrono::duration<double, milli>(b - a).count(); };
+            fprintf(stderr, "cg-prof: collect=%.1fms roots=%.1fms protos=%.1fms prewarm=%.1fms emit=%.1fms\n",
+                    ms(t_cg0, t_cs), ms(t_cs, t_fr), ms(t_fr, t_pr), ms(t_pr, t_pw), ms(t_pw, t_em));
+        }
+        EmitGlobalInit();
+        // Element-run twins requested by call sites, the globals'
+        // initializers included (may request more).
+        for (size_t i = 0; i < erqueue.size(); i++) EmitSpec(erqueue[i], true);
+        // The render functions any of those asked for (may ask for more).
+        for (size_t i = 0; i < renderqueue.size(); i++) EmitRenderFn(renderqueue[i]);
+        EmitProgramInit();
+        EmitExports();
+        if (!library) EmitMain();
+        MergeSpecs();
+        if (usesthreads || usespar) predefs = "#define GS_NEED_THREADS 1\n";
+        // The instance block: with workers each thread reaches its own
+        // through gs_gl; without them there is only main's.
+        Append(data, "typedef struct {\n", gblock.empty() ? "    uint8_t gs_none;\n" : gblock,
+               "} gs_globals_t;\nstatic gs_globals_t gs_globals_main;\n",
+               usesthreads ? "#define GS_GL ((gs_globals_t *)gs_gl)\n"
+                           : "#define GS_GL (&gs_globals_main)\n");
+        // Extern fns: the runtime's own C follows the types it is written
+        // against, then user headers, then prototypes for whatever neither
+        // declares.
+        string externs, dltables;
         if (!usedexterns.empty() || !runtime_ext_text.empty()) {
             EmitCoreTypes();
             CT(ast.SliceOf(ast.inttypes[IS_U8], Line {}));
@@ -1868,11 +2450,11 @@ struct CodeGen {
         auto dllibs = DlLibs();
         if (!dllibs.empty()) {
             auto spelling = [&](const string &s) { return s.empty() ? string("0") : CStr(s); };
-            externs += "static const gs_dllib gs_dllibs[] = {\n";
+            dltables += "static const gs_dllib gs_dllibs[] = {\n";
             for (auto &lib : dllibs)
-                Append(externs, "    { ", CStr(lib.name), ", ", spelling(lib.onwindows), ", ",
+                Append(dltables, "    { ", CStr(lib.name), ", ", spelling(lib.onwindows), ", ",
                        spelling(lib.onmacos), ", ", spelling(lib.onlinux), " },\n");
-            externs += "};\nstatic const gs_dlbind gs_dlbinds[] = {\n";
+            dltables += "};\nstatic const gs_dlbind gs_dlbinds[] = {\n";
             size_t n = 0;
             for (auto sp : usedexterns) {
                 if (sp->sf->dylib.empty()) continue;
@@ -1881,16 +2463,20 @@ struct CodeGen {
                 auto d = DlSpelling(sp);
                 auto lib = std::find_if(dllibs.begin(), dllibs.end(),
                                         [&](auto &l) { return SameDylib(l, d); }) - dllibs.begin();
-                Append(externs, "    { ", lib, ", ", CStr(sp->sf->cname), ", (void **)&",
+                Append(dltables, "    { ", lib, ", ", CStr(sp->sf->cname), ", (void **)&",
                        DlSlot(sp), " },\n");
             }
             (void)n;
-            externs += "};\n";
+            dltables += "};\n";
         }
-        Append(head, "\n/* ---- types ---- */\n#pragma pack(push, 1)\n", tdecls, pdata,
-               "#pragma pack(pop)\n\n/* ---- data ---- */\n", data);
-        Append(result, "\n/* ---- extern prototypes ---- */\n", externs,
-               "\n/* ---- prototypes ---- */\n", protos, "\n/* ---- code ---- */\n", code);
+        extern_protos_text = externs;
+        dl_tables_text = dltables;
+        if (!multitu) {
+            Append(head, "\n/* ---- types ---- */\n#pragma pack(push, 1)\n", tdecls, pdata,
+                   "#pragma pack(pop)\n\n/* ---- data ---- */\n", data);
+            Append(result, "\n/* ---- extern prototypes ---- */\n", externs, dltables,
+                   "\n/* ---- prototypes ---- */\n", protos, "\n/* ---- code ---- */\n", code);
+        }
     }
 };
 

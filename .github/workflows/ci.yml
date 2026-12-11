@@ -69,16 +69,19 @@ jobs:
           libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev
           libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libdbus-1-dev
           libibus-1.0-dev libudev-dev libthai-dev libpipewire-0.3-dev libwayland-dev
-          libdecor-0-dev liburing-dev mesa-vulkan-drivers libvulkan1
+          libdecor-0-dev mesa-vulkan-drivers libvulkan1 libz3-dev
 
       # CMAKE_BUILD_TYPE is what the single-config generators read and --config
       # is what the Visual Studio generator reads; passing both builds Debug
-      # (asserts on) everywhere.
+      # (asserts on) everywhere. Linux also enables Z3 so contract proofs run in CI.
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DGOOSE_BUILTIN_LIBS=all
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DGOOSE_BUILTIN_LIBS=all -DGOOSE_BUILD_LSP_TESTS=ON ${{ runner.os == 'Linux' && '-DGOOSE_Z3_DIR=/usr' || '' }}
 
       - name: Build
         run: cmake --build build --config Debug
+
+      - name: Run CTest (LSP unit tests)
+        run: ctest --test-dir build --output-on-failure -C Debug
 
       # The samples and the standard library are kept as goose format
       # writes them. On Linux only: a Windows checkout may have \r\n line
@@ -96,11 +99,27 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           build/goose --gen-runtime-header
-          git diff --exit-code -- src/runtime_inline.h \
-            || (echo "::error::src/runtime_inline.h drifted from src/runtime/. Run: goose --gen-runtime-header, then commit the header." && exit 1)
+          git diff --exit-code -- src/runtime_inline.h src/runtime_inline.cpp \
+            || (echo "::error::src/runtime_inline.{h,cpp} drifted from src/runtime/. Run: goose --gen-runtime-header, then commit." && exit 1)
 
       - name: Test
         run: python test/run_tests.py --exe build/${{ runner.os == 'Windows' && 'Debug/goose.exe' || 'goose' }} --profile baseline --cc native --require-clang
+
+      - name: Test fork verification suites (TLA+, Z3 contracts, phases 11-19)
+        if: runner.os == 'Linux'
+        run: |
+          for s in test/step6_features.py test/step7_features.py test/step8_features.py test/step9_features.py test/step10_features.py test/contracts_match_laws.py test/own_mutants.py; do
+            python "$s" --exe build/goose
+          done
+          for p in test/phase11_verify.goose test/phase12_verify.goose test/phase13_verify.goose test/phase14_verify.goose test/phase15_verify.goose test/phase16_verify.goose test/phase17_verify.goose test/phase18_verify.goose test/phase19_verify.goose test/compiler_laws_fuzz.goose samples/conduit/conduit.goose; do
+            build/goose build "$p" -o build/verify_bin && ./build/verify_bin
+          done
+          build/goose build -O2 tools/tla/tlc.goose -o build/tlc
+          build/goose build -O2 tools/tla/tla2goose.goose -o build/tla2goose
+          build/goose build test/tla_ci.goose -o build/tla_ci
+          build/goose build test/tla_examples_verify.goose -o build/tla_examples_verify
+          ./build/tla_ci ./build/tlc
+          ./build/tla_examples_verify ./build/tlc
 
       - uses: actions/setup-node@v4
         with:
@@ -140,15 +159,29 @@ jobs:
       # run the JIT, whose program is uninstrumented and outlives its own
       # allocations.
 
+      - name: Install Z3 for sanitizer run
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libz3-dev
+
       # Instrument the C++ compiler as well as the C it emits. -O1 keeps
       # useful sanitizer stacks and compiler build time modest.
       - name: Configure instrumented compiler
         run: >-
-          cmake -S . -B build-sanitize -DCMAKE_BUILD_TYPE=Debug
+          cmake -S . -B build-sanitize -DCMAKE_BUILD_TYPE=Debug -DGOOSE_Z3_DIR=/usr -DGOOSE_BUILD_LSP_TESTS=ON
           -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
 
       - name: Build instrumented compiler
         run: cmake --build build-sanitize --parallel 2
 
+      - name: Run CTest (LSP unit tests under ASan+UBSan)
+        run: ctest --test-dir build-sanitize --output-on-failure
+
       - name: Test compiler, generated C, runtime lifecycle and samples
         run: python test/run_tests.py --exe build-sanitize/goose --profile sanitize --cc clang
+
+      - name: Test fork Z3 contracts & comptime under ASan+UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+        run: |
+          for s in test/contracts_match_laws.py test/step6_features.py test/step8_features.py test/step10_features.py; do
+            python "$s" --exe build-sanitize/goose
+          done

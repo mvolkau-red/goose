@@ -37,12 +37,17 @@ enum BuiltinFlags {
     BF_SLICEPOOL = 1 << 6,  // Receiver must be a reusable[] pool of slices (§5.4).
     BF_OUTARG    = 1 << 7,  // Grows its second argument, an `out` array.
     BF_FIXELEM   = 1 << 8,  // Receiver must have fixed-size elements (§3.3).
+    BF_INTERNAL  = 1 << 9,  // Internal lowered form: unreachable from user calls/LSP.
 };
 
 // Receiver kind masks (members only): which array flavors have the member.
 enum BuiltinRecv {
     BR_FIXED = 1 << 0, BR_VAR = 1 << 1, BR_LIMITED = 1 << 2,
     BR_GROW = 1 << 3, BR_GROWSHRINK = 1 << 4, BR_SLICE = 1 << 5,
+    // A grow-only or grow-shrink array of a `soa struct` (IsColsArr): it
+    // has only the members that name BR_COLS, and no slice, reference or
+    // address of a row.
+    BR_COLS = 1 << 6,
     BR_ANY = BR_FIXED | BR_VAR | BR_LIMITED | BR_GROW | BR_GROWSHRINK | BR_SLICE,
     BR_GROWABLE = BR_LIMITED | BR_GROW | BR_GROWSHRINK,
     // Array kinds `index_of` accepts (§3.3): fixed strides once the element
@@ -55,9 +60,15 @@ enum BuiltinRecv {
 
 // The receiver kind of a (dereferenced) type: one BR_ bit for an array
 // or slice, nothing for any other type.
+inline bool IsColsArr(const TypeExpr *t) {
+    return t->kind == TY_ARRAY && (t->arr->akind == A_GROW || t->arr->akind == A_GROWSHRINK) &&
+           t->arr->sub->kind == TY_STRUCT && t->arr->sub->struc->st->issoa;
+}
+
 inline int RecvKindOf(TypeExpr *t) {
     if (t->kind == TY_SLICE) return BR_SLICE;
     if (t->kind != TY_ARRAY) return 0;
+    if (IsColsArr(t)) return BR_COLS;
     switch (t->arr->akind) {
         case A_FIXED:      return BR_FIXED;
         case A_VAR:        return BR_VAR;
@@ -71,6 +82,7 @@ inline int RecvKindOf(TypeExpr *t) {
 //        enum            name                min max  args  rets recv            grows          flags
 #define BUILTINS \
     F(B_PRINT,            "print",            0, 99,   "",   "",  0,              "",            0) \
+    F(B_EPRINT,           "eprint",           0, 99,   "",   "",  0,              "",            0) \
     F(B_STR,              "str",              0, 99,   "",   "",  0,              "",            0) \
     F(B_FORMAT,           "format",           1, 99,   "",   "",  BR_GROWABLE,    "format into", BF_MEMBER | BF_WRITE) \
     F(B_ASSERT,           "assert",           1,  1,   "",   "",  0,              "",            0) \
@@ -84,27 +96,40 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_QGET,             "qget",             0,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_QPOLL,            "qpoll",            0,  0,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_QLIMIT,           "qlimit",           1,  1,   "",   "",  0,              "",            BF_TYARGS) \
+    F(B_MPUT,             "mput",             2,  2,   "",   "",  0,              "",            0) \
+    F(B_MPUT_ALL,         "mput_all",         1,  1,   "",   "",  0,              "",            0) \
+    F(B_MGET,             "mget",             0,  1,   "",   "",  0,              "",            BF_TYARGS) \
+    F(B_MPOLL,            "mpoll",            0,  0,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_DEFAULT,          "default",          0,  0,   "",   "",  0,              "",            BF_TYARGS) \
+    F(B_TUPLE_CTOR,       "__tuple_ctor",     0, 99,   "",   "",  0,              "",            BF_INTERNAL) \
     F(B_COPY,             "copy",             1,  1,   "",   "",  0,              "",            0) \
+    F(B_PREFETCH_READ,    "prefetch_read",    1,  1,   "",   "",  0,              "",            0) \
+    F(B_PREFETCH_WRITE,   "prefetch_write",   1,  1,   "",   "",  0,              "",            0) \
     F(B_MOVE_FROM,        "move_from",        2,  2,   "",   "",  BR_SLICE,       "",            BF_MEMBER | BF_WRITE | BF_FIXELEM) \
     F(B_TO_BYTES,         "to_bytes",         1,  2,   "",   "",  BR_ANY,         "append to",   BF_MEMBER | BF_OUTARG) \
     F(B_BYTES_OF,         "bytes_of",         1,  1,   "",   "",  BR_ANY,         "",            BF_MEMBER) \
     F(B_FROM_BYTES,       "from_bytes",       1,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_EMBED_SHADER,     "embed_shader",     1, 99,   "",   "",  0,              "",            0) \
     F(B_EMBED_FILE,       "embed_file",       1,  1,   "",   "",  0,              "",            0) \
+    F(B_GPU_PTX,          "gpu_ptx",          1,  1,   "",   "",  0,              "",            0) \
+    F(B_GPU_GLSL,         "gpu_glsl",         1,  1,   "",   "",  0,              "",            0) \
+    F(B_GPU_SPIRV,        "gpu_spirv",        1,  1,   "",   "",  0,              "",            0) \
+    F(B_GPU_REDUCE_PTX,   "gpu_reduce_ptx",   1,  2,   "",   "",  0,              "",            0) \
+    F(B_CT_BAKE,          "__ct_bake",        1,  1,   "",   "",  0,              "",            0) \
+    F(B_BAKED,            "__baked",          1,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_FILE,             "src_file",         0,  0,   "",   "",  0,              "",            0) \
     F(B_LINE,             "src_line",         0,  0,   "",   "i", 0,              "",            0) \
-    F(B_LEN,              "len",              1,  1,   "",   "i", BR_ANY,         "",            BF_MEMBER | BF_PROPERTY) \
+    F(B_LEN,              "len",              1,  1,   "",   "i", BR_ANY | BR_COLS, "",          BF_MEMBER | BF_PROPERTY) \
     F(B_CAP,              "cap",              1,  1,   "",   "i", BR_LIMITED,     "",            BF_MEMBER | BF_PROPERTY) \
     F(B_INDEX_OF,         "index_of",         2,  3,   "",   "i", BR_INDEXABLE,   "",            BF_MEMBER | BF_FIXELEM) \
     F(B_RANGE_INDEX,      "range_index",      2,  3,   "",   "i", BR_INDEXABLE,   "",            BF_MEMBER | BF_FIXELEM) \
     F(B_CHECK_LENGTH,     "check_length",     2,  3,   "i",  "i", BR_GROW | BR_GROWSHRINK, "",     BF_MEMBER | BF_FIXELEM) \
-    F(B_PUSH,             "push",             2,  2,   "e",  "r", BR_GROWABLE,    "push into",   BF_MEMBER | BF_WRITE) \
-    F(B_APPEND,           "append",           2,  2,   "a",  "",  BR_GROWABLE,    "append to",   BF_MEMBER | BF_WRITE) \
-    F(B_POP,              "pop",              1,  1,   "",   "e", BR_SHRINKABLE,  "",            BF_MEMBER | BF_WRITE | BF_SHRINKS | BF_FIXELEM) \
-    F(B_POP_N,            "pop_n",            2,  2,   "i",  "",  BR_SHRINKABLE,  "",            BF_MEMBER | BF_WRITE | BF_SHRINKS | BF_FIXELEM) \
-    F(B_RESIZE,           "resize",           2,  3,   "",   "",  BR_SHRINKABLE,  "resize",      BF_MEMBER | BF_WRITE | BF_SHRINKS | BF_FIXELEM) \
-    F(B_CLEAR,            "clear",            1,  1,   "",   "",  BR_SHRINKABLE,  "",            BF_MEMBER | BF_WRITE | BF_SHRINKS) \
+    F(B_PUSH,             "push",             2,  2,   "e",  "r", BR_GROWABLE | BR_COLS, "push into",   BF_MEMBER | BF_WRITE) \
+    F(B_APPEND,           "append",           2,  2,   "a",  "",  BR_GROWABLE | BR_COLS, "append to",   BF_MEMBER | BF_WRITE) \
+    F(B_POP,              "pop",              1,  1,   "",   "e", BR_SHRINKABLE | BR_COLS, "",            BF_MEMBER | BF_WRITE | BF_SHRINKS | BF_FIXELEM) \
+    F(B_POP_N,            "pop_n",            2,  2,   "i",  "",  BR_SHRINKABLE | BR_COLS, "",            BF_MEMBER | BF_WRITE | BF_SHRINKS | BF_FIXELEM) \
+    F(B_RESIZE,           "resize",           2,  3,   "",   "",  BR_SHRINKABLE | BR_COLS, "resize",      BF_MEMBER | BF_WRITE | BF_SHRINKS | BF_FIXELEM) \
+    F(B_CLEAR,            "clear",            1,  1,   "",   "",  BR_SHRINKABLE | BR_COLS, "",            BF_MEMBER | BF_WRITE | BF_SHRINKS) \
     F(B_ALLOC_INDEX,      "alloc_index",      2,  2,   "e",  "i", BR_GROW,        "allocate in", BF_MEMBER | BF_WRITE | BF_REUSABLE) \
     F(B_ALLOC_REF,        "alloc_ref",        2,  2,   "e",  "r", BR_GROW,        "allocate in", BF_MEMBER | BF_WRITE | BF_REUSABLE) \
     F(B_FREE,             "free",             2,  2,   "i",  "",  BR_GROW,        "",            BF_MEMBER | BF_WRITE | BF_REUSABLE) \
@@ -144,7 +169,7 @@ inline constexpr BuiltinDef builtindefs[] = {
 inline const BuiltinDef *LookupBuiltin(string_view name) {
     static const auto byname = [] {
         unordered_map<string_view, const BuiltinDef *> m;
-        for (auto &d : builtindefs) m.emplace(d.name, &d);
+        for (auto &d : builtindefs) if (!(d.flags & BF_INTERNAL)) m.emplace(d.name, &d);
         return m;
     }();
     auto it = byname.find(name);
@@ -167,6 +192,7 @@ struct BuiltinDoc {
 
 inline constexpr BuiltinDoc builtindocs[] = {
     { B_PRINT, "print(values...)", "Writes the arguments' text and a newline to standard output as a single write." },
+    { B_EPRINT, "eprint(values...)", "Writes the arguments' text and a newline to standard error as a single write." },
     { B_STR, "str(values...) -> u8[>..]", "Returns the arguments' text as a fresh `u8[>..]`, built at its destination." },
     { B_FORMAT, "format(out, values...)", "Appends the arguments' text to `out`, any growable `u8` array." },
     { B_ASSERT, "assert(c)", "Aborts unless `c` holds (`bool` or an optional, which it narrows afterwards)." },
@@ -180,14 +206,27 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_QGET, "qget<T>() -> T\nqget<T>(ms: i64) -> T, bool", "Takes the next `T` from its typed queue, blocking or waiting at most `ms` milliseconds (returning `T`'s zero value and `false` on timeout)." },
     { B_QPOLL, "qpoll<T>() -> T, bool", "Takes one `T` from its typed queue if available, else returns `T`'s zero value and `false`." },
     { B_QLIMIT, "qlimit<T>(n: i64)", "Sets the typed queue for `T` to hold at most `n` messages (`n > 0`)." },
+    { B_MPUT, "mput(worker: i64, v: T) -> bool", "Puts flat `v` in the mailbox of worker `worker` (-1 is main); returns `false` at once without queueing when that worker is not running or its mailbox holds the limit of `qlimit<T>`." },
+    { B_MPUT_ALL, "mput_all(v: T) -> i64", "Puts a copy of flat `v` in the mailbox of every running worker except the caller; returns how many got one." },
+    { B_MGET, "mget<T>() -> T\nmget<T>(ms: i64) -> T, bool", "Takes the oldest `T` from the caller's own mailbox, blocking or waiting at most `ms` milliseconds (returning `T`'s zero value and `false` on timeout)." },
+    { B_MPOLL, "mpoll<T>() -> T, bool", "Takes one `T` from the caller's own mailbox if there is one, else returns `T`'s zero value and `false`." },
     { B_DEFAULT, "default<T>() -> T", "Returns the value a fixed-size `T` has before anything is written to it, declared field defaults applied." },
+    { B_TUPLE_CTOR, "__tuple_ctor(args...)", "Internal: lowered positional newtype/tuple struct constructor `T(args...)`." },
     { B_COPY, "copy(x: T) -> T", "Returns a fresh copy of the stored value or reference `x` names." },
+    { B_PREFETCH_READ, "prefetch_read(x)", "Hints the CPU to prefetch the cache line of stored value or reference `x` for reading." },
+    { B_PREFETCH_WRITE, "prefetch_write(x)", "Hints the CPU to prefetch the cache line of stored value or reference `x` for writing." },
     { B_MOVE_FROM, "move_from(dst: T[:], src: T[:])", "Copies fixed-size elements from `src` into equal-length slice `dst` with overlap-safe ordering." },
     { B_TO_BYTES, "to_bytes(a) -> u8[>..]\nto_bytes(a, out)", "Builds a framed image of array or slice `a` (a varint byte count then its element region), fresh as `u8[>..]` or appended to growable `u8` array `out`." },
     { B_BYTES_OF, "bytes_of(a) -> const u8[:]", "Returns the element region of array or slice `a` alone as a read-only `const u8[:]` view without copying." },
     { B_FROM_BYTES, "from_bytes<A>(b: u8[:]) -> A, bool", "Verifies untrusted image `b` and copies it into a fresh array `A` (`T[>..]`, `T[>..<]`, or `T[]`), or returns an empty array and `false`." },
     { B_EMBED_SHADER, "embed_shader(path: const u8[:]) -> const u8[:]\nembed_shader(stage: const u8[:], source: const u8[:]...) -> const u8[:]", "Compiles GLSL at compile time from file `path` or stage (`\"vert\"`, `\"frag\"`, `\"comp\"`) and `source` strings into a static `const u8[:]` shader blob." },
     { B_EMBED_FILE, "embed_file(path: const u8[:]) -> const u8[:]", "Reads file `path` (relative to the calling source file) at compile time into static `const u8[:]` data." },
+    { B_GPU_PTX, "gpu_ptx(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `@gpu::kernel` function directly to PTX 6.0 (`sm_61`) as static `const u8[:]`." },
+    { B_GPU_GLSL, "gpu_glsl(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `@gpu::kernel` function directly to GLSL 450 compute shader source as static `const u8[:]`." },
+    { B_GPU_SPIRV, "gpu_spirv(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `@gpu::kernel` function via GLSL 450 and vendored `cute_spirv` to a portable SPIR-V/MSL/HLSL shader blob." },
+    { B_GPU_REDUCE_PTX, "gpu_reduce_ptx(monoid_fn) -> const u8[:]\ngpu_reduce_ptx(monoid_fn, block_x: i64) -> const u8[:]", "Compiles a Z3-verified `@monoid(id)` pure binary combiner into a deterministic two-level shared-memory tree reduction PTX 6.0 kernel." },
+    { B_CT_BAKE, "__ct_bake(v)", "Internal: what a `#run` value's program does with the value: hands its bytes to the compiler (docs/goose_spec.md 11.4)." },
+    { B_BAKED, "__baked<T>(id: i64)", "Internal: what `#run f(args)` becomes in the program being compiled: the value the run gave, as static data (docs/goose_spec.md 11.4)." },
     { B_FILE, "src_file() -> const u8[:]", "Returns the base file name of the source file containing the call as `const u8[:]` (or of the caller when evaluated as an omitted default)." },
     { B_LINE, "src_line() -> i64", "Returns the 1-based line number of the call (or of the caller when evaluated as an omitted default)." },
     { B_LEN, "", "The element count of the array or slice." },

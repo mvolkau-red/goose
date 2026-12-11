@@ -1,0 +1,1140 @@
+// Goose compiler — what the body of a `par for` or a `simd for` may touch.
+//
+// `par for` is written out by the parser as a nested function over one chunk of
+// the range and a call of it (Parser::ParseParFor); the code generator runs
+// the chunks on a pool of threads of the same program. Running the iterations
+// in any order, on any number of threads, must give what the loop gives, which
+// holds when the body, and what it calls, has no effect but writes to places
+// no other iteration touches. This pass judges that on the checked bodies, before
+// the optimizer, which would inline the functions whose parameters' roots tell
+// the arrays apart (docs/design/child_threads.md 4.3):
+//
+// * Everything the body names from outside it is read-only: no assignment to a
+//   variable of the enclosing function or a global, no growing, no write
+//   through a reference or slice it holds.
+// * What the iteration owns is writable: the element `a[i]` of a named array at
+//   the loop's own index, with any fields of the element after it, and what
+//   `&x` binds in `par for &x, i in a`.
+// * An array the loop stores to is touched only at that index; every other
+//   array it reads is another array: an owner of its elements that is another
+//   variable, or a parameter of a root class the calls keep apart from it.
+// * What it calls has no effect of its own: it stores only to its own locals,
+//   calls nothing that does, and, of the runtime, only what has none (the
+//   math functions, assert, abort, len).
+// * No `return` or `break` leaves the loop, and no growable local is made, as
+//   no data stack stands behind a pool thread.
+#pragma once
+
+namespace goose {
+
+struct ParCheck {
+    Ast &ast;
+    explicit ParCheck(Ast &_ast) : ast(_ast) {}
+
+    FnSpec *sp = nullptr;          // The chunk function being judged, or the one holding a `simd for`.
+    FnSpec *env = nullptr;         // Whose parameters' roots tell arrays apart: the chunk's lexical parent.
+    ForLoop *loop = nullptr;       // Its loop over the chunk, or the `simd for`.
+    bool simdmode = false;
+    set<VarDef *> declared;        // In a `simd for`: what its header and body declare.
+    string what = "par for";
+    set<VarDef *> ctrs;            // The loop's own index: the range's variable, or the `i` of `&x, i`.
+    vector<VarDef *> written;      // Arrays whose element at the index the body stores to.
+    vector<TypeExpr *> elems;
+    bool bad = false;
+
+    void Error(Line at, const string &msg) {
+        Diagnostic d;
+        d.where = LocOf(at);
+        d.message = msg;
+        ast.Report(d);
+        bad = true;
+    }
+
+    // Whether v is the loop's own: in a par for, what its chunk function declares; in
+    // a simd for, what its header and body declare, the function's other variables being
+    // the enclosing function's.
+    bool InLoop(VarDef *v) { return simdmode ? declared.count(v) > 0 : VarInFn(sp, v); }
+
+    static bool Fixed(TypeExpr *t) {
+        if (!t) return true;
+        switch (t->kind) {
+            case TY_REF: case TY_SLICE: return false;
+            case TY_ARRAY: return t->arr->akind == A_FIXED || t->arr->akind == A_LIMITED;
+            default: return true;
+        }
+    }
+
+    // The array a `par for &x, i in a` walks: the object of the slice of the chunk
+    // the parser wrote (Parser::ParseParFor).
+    static Ident *IterArray(ForLoop *f) {
+        auto sl = Is<SliceExpr>(f->iter);
+        return sl ? Is<Ident>(sl->obj) : Is<Ident>(f->iter);
+    }
+
+    // A struct that may hold references, which this pass does not follow.
+    static bool HoldsRefs(TypeExpr *t) {
+        if (!t || t->kind != TY_STRUCT) return false;
+        if (t->struc->inst) return !t->struc->inst->flat;
+        // Not matched to its instance yet: any instance of the struct that is not flat.
+        for (auto i : t->struc->st->insts)
+            if (!i->flat) return true;
+        return false;
+    }
+
+    static bool IsArrayish(TypeExpr *t) {
+        return t && (t->kind == TY_ARRAY || t->kind == TY_SLICE || t->kind == TY_REF);
+    }
+
+    // The places a store may reach. Local: a value of the body's own frame.
+    // Owned: an element of a named array at the loop's index.
+    enum Kind { LOCAL, OWNED, BAD };
+    struct Place {
+        Kind kind = BAD;
+        VarDef *arr = nullptr;
+        TypeExpr *elem = nullptr;
+        string why;
+    };
+
+    Place Classify(FnSpec *fn, Node *lv, bool inbody) {
+        Place p;
+        auto Inside = [&](VarDef *v) { return inbody ? InLoop(v) : VarInFn(fn, v); };
+        // The value fields after the place are inside the element.
+        vector<Node *> path;
+        while (true) {
+            if (auto d = Is<Dot>(lv); d && d->IsField()) {
+                path.push_back(lv);
+                lv = d->obj;
+            } else if (auto ix = Is<Index>(lv)) {
+                auto base = Is<Ident>(ix->obj);
+                auto at = Is<Ident>(ix->idx);
+                auto v = base ? base->vdef : nullptr;
+                if (v && inbody && at && ctrs.count(at->vdef) && !Inside(v) && IsArrayish(v->type)) {
+                    for (auto n : path)
+                        if (!Fixed(n->exprtype)) { p.why = "through a reference or slice in the element"; return p; }
+                    p.kind = OWNED;
+                    p.arr = v;
+                    p.elem = ix->exprtype;
+                    return p;
+                }
+                if (v && Inside(v) && v->type->kind == TY_ARRAY && Fixed(v->type)) {
+                    p.kind = LOCAL;   // An element of a fixed array the body made.
+                    return p;
+                }
+                if (v && !Inside(v)) {
+                    p.why = cat("the element `", v->name, "[...]` is not at the loop's own index");
+                } else {
+                    p.why = "an element of an array the body does not own";
+                }
+                return p;
+            } else {
+                break;
+            }
+        }
+        auto id = Is<Ident>(lv);
+        auto v = id ? id->vdef : nullptr;
+        if (!v) { p.why = "a place the body cannot show is its own"; return p; }
+        if (inbody && loop && loop->byref && v == loop->vdef) {
+            for (auto n : path)
+                if (!Fixed(n->exprtype)) { p.why = "through a reference or slice in the element"; return p; }
+            p.kind = OWNED;
+            p.arr = IterArray(loop)->vdef;   // The array the chunk's slice, or the loop, is of.
+            p.elem = v->type->kind == TY_REF ? v->type->ref->sub : v->type;
+            return p;
+        }
+        if (Inside(v)) {
+            if (!Fixed(v->type)) {
+                p.why = cat("it writes through `", v->name, "`, a reference or slice");
+                return p;
+            }
+            for (auto n : path)
+                if (!Fixed(n->exprtype)) {
+                    p.why = cat("it writes through a reference or slice inside `", v->name, "`");
+                    return p;
+                }
+            p.kind = LOCAL;
+            return p;
+        }
+        p.why = cat("`", v->name, "` belongs to ", v->isglobal ? "the program, not the loop" :
+                    "the enclosing function, not the loop");
+        return p;
+    }
+
+    // What a call of a function may do, for a par body: the first thing it does
+    // that a pool thread may not. Memoized per specialization; a cycle is judged
+    // as it is entered, so the answer for its other members is the one found.
+    unordered_map<FnSpec *, string> effects;
+    set<FnSpec *> entered;
+    bool cycle_hit = false;
+
+    string Effect(FnSpec *fn) {
+        auto it = effects.find(fn);
+        if (it != effects.end()) return it->second;
+        if (entered.count(fn)) { cycle_hit = true; return ""; }
+        auto prev_cycle = cycle_hit;
+        cycle_hit = false;
+        entered.insert(fn);
+        string r;
+        if (fn->sf->isextern) {
+            if (!fn->sf->ispure) r = cat("it calls the C function ", fn->sf->name, ", which is not declared pure");
+        } else if (fn->body) {
+            function<void(Node *)> walk = [&](Node *n) {
+                if (!n || !r.empty()) return;
+                Scan(fn, n, r, walk);
+            };
+            walk(fn->body);
+        }
+        entered.erase(fn);
+        bool tainted = cycle_hit;
+        cycle_hit = prev_cycle || tainted;
+        if (!r.empty() || !tainted) effects[fn] = r;
+        return r;
+    }
+
+    // One node of the body of fn, where fn is a function the par body calls
+    // (not the par body itself): stores only to fn's own locals, calls only
+    // what has no effect.
+    void Scan(FnSpec *fn, Node *n, string &r, const function<void(Node *)> &walk) {
+        auto store = [&](Node *lv, Line at) {
+            auto p = Classify(fn, lv, false);
+            if (p.kind != LOCAL) r = cat("line ", at.line, " stores to a place that is not its own");
+        };
+        if (auto a = Is<Assign>(n)) {
+            if (a->op == T_DOTASSIGN) r = cat("line ", n->line.line, " rebinds a reference");
+            else store(a->lval, n->line);
+        }
+        if (auto a = Is<IncDec>(n)) store(a->lval, n->line);
+        if (auto vd = Is<VarDecl>(n)) {
+            if ((vd->byref && !vd->inline_arg) || vd->isglobal)
+                r = cat("line ", n->line.line, " binds a reference");
+            for (auto d : vd->defs)
+                if (!Fixed(d->type) && d->type->kind != TY_REF && d->type->kind != TY_SLICE)
+                    r = cat("line ", n->line.line, " makes a growable local");
+        }
+        if (auto c = Is<Call>(n)) {
+            auto e = CallEffect(c);
+            if (!e.empty()) r = e;
+        }
+        if (r.empty()) RunChildren(n, walk);
+    }
+
+    // The effect of a call node: empty where a pool thread may make it.
+    string CallEffect(Call *c) {
+        if (c->builtin >= 0) {
+            switch (c->builtin) {
+                case B_ASSERT: case B_ABORT: case B_LEN: case B_CAP: case B_DEFAULT: case B_TUPLE_CTOR: case B_COPY:
+                case B_INDEX_OF: case B_RANGE_INDEX: case B_BYTES_OF: case B_HARDWARE_THREADS:
+                case B_FILE: case B_LINE: case B_PREFETCH_READ: case B_PREFETCH_WRITE:
+                    return "";
+                default:
+                    return cat("it calls ", BuiltinByKind(c->builtin).name,
+                               ", which has effects of its own");
+            }
+        }
+        if (c->spec) {
+            if (c->spec->sf->ispar) return "it starts a par for inside a par for";
+            auto e = Effect(c->spec);
+            if (!e.empty()) return cat("it calls ", c->spec->sf->name, ", but ", e);
+        }
+        for (auto s : c->dispatch) {
+            auto e = Effect(s);
+            if (!e.empty()) return cat("it calls ", s->sf->name, ", but ", e);
+        }
+        if (!c->spec && c->dispatch.empty() && !c->fvbody)
+            return "it calls a function it cannot see";
+        return "";
+    }
+
+    // Storage that cannot be one another's, as the chunk function's lexical
+    // parent knows it: owners that are two variables, or an owner against a
+    // parameter whose root class is not a global, or two parameters of
+    // different exact classes (RootArg).
+    bool Apart(VarDef *a, VarDef *b) {
+        if (a == b) return false;
+        auto param = [&](VarDef *v) {
+            for (size_t i = 0; env && i < env->params.size(); i++)
+                if (env->params[i] == v) return (int)i;
+            return -1;
+        };
+        auto pa = param(a), pb = param(b);
+        auto owner = [&](VarDef *v, int p) { return p < 0 && v->type->kind == TY_ARRAY; };
+        auto notglobal = [&](int p) {
+            auto &r = env->roots[p];
+            return r.exact && r.cls > 0 && r.depthkey != 0;
+        };
+        if (pa >= 0 && pb >= 0) {
+            auto &ra = env->roots[pa], &rb = env->roots[pb];
+            return ra.exact && rb.exact && ra.cls > 0 && rb.cls > 0 && ra.cls != rb.cls;
+        }
+        if (owner(a, pa) && owner(b, pb)) return true;
+        if (owner(a, pa) && pb >= 0) return !a->isglobal || notglobal(pb);
+        if (owner(b, pb) && pa >= 0) return !b->isglobal || notglobal(pa);
+        return false;
+    }
+
+    // Judges one loop: the chunk loop of a par for chunk function (`fn`), or a `simd for` of
+    // the function `fn`.
+    void Judge(FnSpec *fn, ForLoop *l, bool simd) {
+        sp = fn;
+        loop = l;
+        simdmode = simd;
+        what = simd ? "simd for" : "par for";
+        env = simd ? fn : fn->lexparent;
+        ctrs.clear();
+        written.clear();
+        elems.clear();
+        declared.clear();
+        bad = false;
+        if (simd) {
+            // Everything the loop declares: its bindings, and in the body what declares a variable.
+            declared.insert(loop->vdef);
+            if (loop->idxdef) declared.insert(loop->idxdef);
+            function<void(Node *)> decl = [&](Node *n) {
+                if (!n) return;
+                if (auto vd = Is<VarDecl>(n)) for (auto d : vd->defs) declared.insert(d);
+                if (auto f = Is<ForLoop>(n)) { declared.insert(f->vdef); if (f->idxdef) declared.insert(f->idxdef); }
+                if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) {
+                    if (arm.binder) declared.insert(arm.binder);
+                    for (auto c : arm.captures) declared.insert(c);
+                }
+                if (auto c = Is<Call>(n)) for (auto p : c->fvparams) declared.insert(p);
+                RunChildren(n, decl);
+            };
+            decl(loop->body);
+            // The index: the range's variable, or the array loop's index binder.
+            if (loop->iterkind == IK_RANGE || loop->iterkind == IK_COUNT) ctrs.insert(loop->vdef);
+            else if (loop->idxdef) ctrs.insert(loop->idxdef);
+        } else if (!loop->byref) {
+            ctrs.insert(loop->vdef);
+        } else if (!loop->body->stmts.empty()) {
+            // The `i` the parser binds to __lo + __j.
+            if (auto vd = Is<VarDecl>(loop->body->stmts[0]); vd && vd->names.size() == 1 && !vd->defs.empty())
+                if (auto b = Is<Binary>(vd->inits.empty() ? nullptr : vd->inits[0]); b && b->op == T_PLUS)
+                    ctrs.insert(vd->defs[0]);
+        }
+        if (loop->byref && !IterArray(loop)) {
+            Error(loop->line, cat(what, " &x walks a named array"));
+            return;
+        }
+        auto body = [&] { return cat("a ", what, " body"); };
+        // The first walk finds the stores; the second judges what reads and calls.
+        function<void(Node *, int)> stores = [&](Node *n, int loops) {
+            if (!n || bad) return;
+            auto want = [&](Node *lv, Line at, const char *this_) {
+                auto p = Classify(sp, lv, true);
+                if (p.kind == BAD) {
+                    Error(at, cat(body(), " may store only to its own locals and to the element of an "
+                                  "array at the loop's own index, and ", this_, " stores elsewhere: ", p.why));
+                } else if (p.kind == OWNED) {
+                    if (find(written.begin(), written.end(), p.arr) == written.end()) {
+                        written.push_back(p.arr);
+                        elems.push_back(p.elem);
+                    }
+                }
+            };
+            if (auto a = Is<Assign>(n)) {
+                if (a->op == T_DOTASSIGN) Error(n->line, cat(body(), " cannot rebind a reference"));
+                else want(a->lval, n->line, "this assignment");
+            }
+            if (auto a = Is<IncDec>(n)) want(a->lval, n->line, "this update");
+            if (auto vd = Is<VarDecl>(n)) {
+                // An inlined call binds its reference arguments so; what it stores through them is judged as a store.
+                if (vd->byref && !vd->inline_arg)
+                    Error(n->line, cat(body(), " cannot bind a reference to a place with `.=`"));
+                for (auto d : vd->defs)
+                    if (d->type && d->type->kind == TY_ARRAY && !Fixed(d->type))
+                        Error(n->line, cat(body(), " cannot make the growable local `", d->name,
+                                           "`: no data stack stands behind a pool thread, and a lane has no stack"));
+            }
+            if (auto r = Is<Return>(n)) {
+                auto escapes = !r->target || r->target == sp->sf;
+                for (auto p = sp->lexparent; p && !escapes; p = p->lexparent)
+                    if (p->sf == r->target) escapes = true;
+                if (escapes)
+                    Error(n->line, cat("a return cannot leave a ", what, ": end the iteration with `continue`"));
+            }
+            if (Is<Break>(n) && loops == 0)
+                Error(n->line, cat("a break cannot leave a ", what, ": end the iteration with `continue`"));
+            if (auto c = Is<Call>(n)) {
+                auto e = CallEffect(c);
+                if (!e.empty()) Error(n->line, cat(body(), " may call only what has no effect, and ", e));
+            }
+            if (Is<ForLoop>(n) || Is<While>(n) || Is<LoopExpr>(n) || Is<EarlyBlock>(n)) loops++;
+            RunChildren(n, [&](Node *ch) { stores(ch, loops); });
+        };
+        stores(loop->body, 0);
+        if (loop->byref) {
+            auto v = IterArray(loop)->vdef;
+            if (find(written.begin(), written.end(), v) == written.end()) {
+                written.push_back(v);
+                elems.push_back(loop->vdef->type->kind == TY_REF ? loop->vdef->type->ref->sub : loop->vdef->type);
+            }
+        }
+        if (bad) return;
+        // Every use of an array the body names from outside: read-only unless it is one it
+        // stores to, and then only at the index.
+        vector<pair<VarDef *, Line>> arrays;
+        function<void(Node *)> uses = [&](Node *n) {
+            if (!n || bad) return;
+            if (auto ix = Is<Index>(n)) {
+                auto base = Is<Ident>(ix->obj);
+                if (base && base->vdef && !InLoop(base->vdef) && IsArrayish(base->vdef->type)) {
+                    auto at = Is<Ident>(ix->idx);
+                    auto w = find(written.begin(), written.end(), base->vdef) != written.end();
+                    if (w && !(at && ctrs.count(at->vdef))) {
+                        Error(n->line, cat("`", base->vdef->name, "` is stored to by the loop, so it may be read ",
+                                           "only at the loop's own index, not here"));
+                        return;
+                    }
+                    arrays.push_back({ base->vdef, n->line });
+                    uses(ix->idx);
+                    return;
+                }
+            }
+            if (auto id = Is<Ident>(n); id && id->vdef && !InLoop(id->vdef)) {
+                if (HoldsRefs(id->vdef->type)) {
+                    Error(n->line, cat(body(), " cannot use `", id->vdef->name, "`, a struct that holds references: "
+                                       "name the arrays it points at, as variables or parameters of their own"));
+                    return;
+                }
+                if (IsArrayish(id->vdef->type)) {
+                    if (find(written.begin(), written.end(), id->vdef) != written.end()) {
+                        Error(n->line, cat("`", id->vdef->name, "` is stored to by the loop, so it may be named only "
+                                           "as `", id->vdef->name, "[i]` at the loop's own index"));
+                        return;
+                    }
+                    arrays.push_back({ id->vdef, n->line });
+                }
+            }
+            // `.len` of a captured array reads its header, which nothing in the loop changes.
+            RunChildren(n, uses);
+        };
+        uses(loop->body);
+        if (bad) return;
+        for (auto w : written) {
+            for (auto &[r, at] : arrays) {
+                if (r == w) continue;
+                if (!Apart(w, r)) {
+                    Error(at, cat("cannot show that `", w->name, "`, which the loop stores to, and `", r->name,
+                                  "` are different arrays: pass them as parameters of different roots, "
+                                  "or make each a variable that owns its elements"));
+                    return;
+                }
+            }
+            for (auto w2 : written)
+                if (w != w2 && !Apart(w, w2)) {
+                    Error(loop->line, cat("cannot show that `", w->name, "` and `", w2->name,
+                                          "`, which the loop stores to, are different arrays"));
+                    return;
+                }
+        }
+        if (!simd) ast.parwrites[sp] = elems;
+    }
+
+    // Phase 28B/28C: GPU kernel admission — race-free disjoint writes, allowed scalar/SoA
+    // types, SharedTile<T, N> SMEM capacity admission, and structurally uniform
+    // `workgroup_barrier()` enforcement.
+    static bool IsGpuIntrinsic(const Call *c, const char *leaf) {
+        return c && c->spec && c->spec->sf && c->spec->sf->ns == "gpu" && c->spec->sf->name == leaf;
+    }
+
+    static bool IsGpuScalar(const TypeExpr *t) {
+        if (!t) return false;
+        if (t->kind == TY_BOOL) return true;
+        if (t->kind == TY_FLT) return t->fltstorage == FS_F32;
+        if (t->kind == TY_INT)
+            return t->intstorage == IS_U32 || t->intstorage == IS_I32 ||
+                   t->intstorage == IS_U8 || t->intstorage == IS_I8 ||
+                   t->intstorage == IS_U16 || t->intstorage == IS_I16;
+        return false;
+    }
+
+    static int64_t GpuScalarBytes(const TypeExpr *t) {
+        if (!t) return 0;
+        if (t->kind == TY_BOOL) return 1;
+        if (t->kind == TY_FLT) return t->fltstorage == FS_F32 ? 4 : 8;
+        if (t->kind == TY_INT) {
+            switch (t->intstorage) {
+                case IS_I8: case IS_U8: return 1;
+                case IS_I16: case IS_U16: return 2;
+                case IS_I32: case IS_U32: return 4;
+                default: return 8;
+            }
+        }
+        return 0;
+    }
+
+    static bool IsGpuParamType(const TypeExpr *t) {
+        if (!t) return false;
+        if (IsGpuScalar(t)) return true;
+        if (t->kind == TY_SLICE && t->sub) {
+            if (IsGpuScalar(t->sub)) return true;
+            if (t->sub->kind == TY_STRUCT && t->sub->struc && t->sub->struc->st &&
+                t->sub->struc->st->issoa && t->sub->struc->inst) {
+                for (auto ft : t->sub->struc->inst->ftypes)
+                    if (!IsGpuScalar(ft)) return false;
+                return !t->sub->struc->inst->ftypes.empty();
+            }
+        }
+        return false;
+    }
+
+    void JudgeGpuKernel(FnSpec *fn) {
+        sp = fn;
+        bad = false;
+        int bx = 256, by = 1, bz = 1;
+        int64_t smem_max = 49152;
+        bool fast_math = false;
+        ast.GpuKernelConfig(fn->sf, bx, by, bz, smem_max, fast_math);
+        if (bx <= 0 || by <= 0 || bz <= 0 || bx > 1024 || by > 1024 || bz > 64 ||
+            (int64_t)bx * by * bz > 1024 || smem_max < 0) {
+            Error(fn->sf->line, cat("@gpu::kernel `", fn->sf->qname,
+                                    "` has invalid block dimensions (", bx, ", ", by, ", ", bz, ") or smem_max"));
+            return;
+        }
+        bool is_1d = (by == 1 && bz == 1);
+
+        // 1. Validate parameter types (u32/i32/f32/u8/bool scalars, slices, or soa struct slices).
+        set<VarDef *> param_set;
+        for (size_t i = 0; i < fn->params.size(); i++) {
+            param_set.insert(fn->params[i]);
+            if (!IsGpuParamType(fn->params[i]->type)) {
+                Error(fn->sf->line, cat("@gpu::kernel `", fn->sf->qname, "` parameter `",
+                                        fn->params[i]->name, "` has unsupported GPU type (use u32/i32/f32/u8/bool, slices, or soa struct slices)"));
+                return;
+            }
+        }
+
+        // 2. Track thread-coordinate identities, SharedTile SMEM bytes, and varying vars.
+        enum IdxKind { IK_NONE = 0, IK_GID_X, IK_GID_Y, IK_TID_X, IK_TID_Y, IK_BID_X, IK_GID_2D };
+        map<VarDef *, IdxKind> idx_kind;
+        set<VarDef *> varying;
+        set<VarDef *> smem_vars;
+        int64_t total_smem = 0;
+
+        auto strip_cast = [](Node *n) -> Node * {
+            while (auto ca = Is<AsCast>(n)) {
+                auto ct = ca->totype ? ca->totype : ca->exprtype;
+                auto ft = ca->child ? ca->child->exprtype : nullptr;
+                if (auto cid = Is<Ident>(ca->child); cid && cid->vdef && cid->vdef->type) ft = cid->vdef->type;
+                if (!ct || !ft || ct->kind != TY_INT || ft->kind != TY_INT || IntBits(ct->intstorage) < 32)
+                    break;
+                n = ca->child;
+            }
+            return n;
+        };
+
+        function<bool(Node *)> is_varying = [&](Node *n) -> bool {
+            if (!n) return false;
+            if (auto c = Is<Call>(n)) {
+                if (IsGpuIntrinsic(c, "gid_x") || IsGpuIntrinsic(c, "gid_y") ||
+                    IsGpuIntrinsic(c, "tid_x") || IsGpuIntrinsic(c, "tid_y"))
+                    return true;
+                for (auto a : c->args) if (is_varying(a)) return true;
+                return false;
+            }
+            if (auto id = Is<Ident>(n)) return id->vdef && varying.count(id->vdef) > 0;
+            bool v = false;
+            RunChildren(n, [&](Node *ch) { if (!v && is_varying(ch)) v = true; });
+            return v;
+        };
+
+        auto classify_idx = [&](Node *n) -> IdxKind {
+            n = strip_cast(n);
+            if (auto c = Is<Call>(n)) {
+                if (IsGpuIntrinsic(c, "gid_x")) return IK_GID_X;
+                if (IsGpuIntrinsic(c, "gid_y")) return IK_GID_Y;
+                if (IsGpuIntrinsic(c, "tid_x")) return IK_TID_X;
+                if (IsGpuIntrinsic(c, "tid_y")) return IK_TID_Y;
+                if (IsGpuIntrinsic(c, "bid_x")) return IK_BID_X;
+                return IK_NONE;
+            }
+            if (auto id = Is<Ident>(n); id && id->vdef) {
+                auto it = idx_kind.find(id->vdef);
+                return it != idx_kind.end() ? it->second : IK_NONE;
+            }
+            if (auto b = Is<Binary>(n); b && b->op == T_PLUS) {
+                // shortcut: recognizes `gid_y * uniform + gid_x`; callers are responsible for `gid_x < width` guard.
+                auto is_ymul = [&](Node *e) {
+                    e = strip_cast(e);
+                    auto m = Is<Binary>(e);
+                    if (!m || m->op != T_MUL) return false;
+                    auto lk = is_varying(m->left), rk = is_varying(m->right);
+                    auto li = Is<Ident>(strip_cast(m->left)), ri = Is<Ident>(strip_cast(m->right));
+                    auto lkind = li && li->vdef && idx_kind.count(li->vdef) ? idx_kind[li->vdef] : IK_NONE;
+                    auto rkind = ri && ri->vdef && idx_kind.count(ri->vdef) ? idx_kind[ri->vdef] : IK_NONE;
+                    if (auto lc = Is<Call>(strip_cast(m->left)); IsGpuIntrinsic(lc, "gid_y")) lkind = IK_GID_Y;
+                    if (auto rc = Is<Call>(strip_cast(m->right)); IsGpuIntrinsic(rc, "gid_y")) rkind = IK_GID_Y;
+                    return (lkind == IK_GID_Y && !rk) || (rkind == IK_GID_Y && !lk);
+                };
+                auto is_gx = [&](Node *e) {
+                    e = strip_cast(e);
+                    if (auto c = Is<Call>(e); IsGpuIntrinsic(c, "gid_x")) return true;
+                    if (auto id = Is<Ident>(e); id && id->vdef && idx_kind.count(id->vdef))
+                        return idx_kind[id->vdef] == IK_GID_X;
+                    return false;
+                };
+                if ((is_ymul(b->left) && is_gx(b->right)) || (is_ymul(b->right) && is_gx(b->left)))
+                    return IK_GID_2D;
+            }
+            return IK_NONE;
+        };
+
+        // Helper validator: recursively check scalar-only non-recursive pure GPU helper callees.
+        set<FnSpec *> helper_done;
+        set<FnSpec *> helper_stack;
+        function<void(FnSpec *, Line)> check_helper = [&](FnSpec *h, Line call_line) {
+            if (!h || bad || helper_done.count(h)) return;
+            if (h == fn || helper_stack.count(h)) {
+                Error(call_line, cat("@gpu::kernel `", fn->sf->qname, "` cannot call recursive helper `", h->sf->qname, "`"));
+                return;
+            }
+            if (!h->body || h->rets.size() != 1 || !IsGpuScalar(h->rets[0])) {
+                Error(call_line, cat("@gpu::kernel `", fn->sf->qname, "` helper `", h->sf->qname, "` must return a single GPU scalar"));
+                return;
+            }
+            for (auto hp : h->params) {
+                if (!IsGpuScalar(hp->type)) {
+                    Error(call_line, cat("@gpu::kernel `", fn->sf->qname, "` helper `", h->sf->qname, "` parameters must be GPU scalars"));
+                    return;
+                }
+            }
+            helper_stack.insert(h);
+            function<void(Node *)> walk_h = [&](Node *x) {
+                if (!x || bad) return;
+                if (auto vd = Is<VarDecl>(x)) {
+                    for (auto d : vd->defs) {
+                        if (!IsGpuScalar(d->type)) {
+                            Error(vd->line, cat("@gpu::kernel helper `", h->sf->qname, "` local `", d->name, "` must be a GPU scalar"));
+                            return;
+                        }
+                    }
+                }
+                if (auto id = Is<Ident>(x); id && id->vdef && id->vdef->isglobal &&
+                    (id->vdef->isvar || !id->vdef->constknown || !IsGpuScalar(id->vdef->type))) {
+                    Error(x->line, cat("@gpu::kernel helper `", h->sf->qname, "` cannot access non-constant global `", id->vdef->name, "`"));
+                    return;
+                }
+                if (auto cl = Is<Call>(x); cl && cl->spec) {
+                    if (cl->spec->sf->ns == "gpu") {
+                        Error(cl->line, cat("@gpu::kernel helper `", h->sf->qname, "` cannot call GPU intrinsic `", cl->spec->sf->qname, "` (pass coordinates as parameters)"));
+                        return;
+                    }
+                    if (cl->spec->sf->ns == "math") { /* allowed intrinsic */ }
+                    else if (cl->spec->sf->isextern) {
+                        Error(cl->line, cat("@gpu::kernel helper `", h->sf->qname, "` cannot call extern `", cl->spec->sf->qname, "`"));
+                        return;
+                    } else {
+                        check_helper(cl->spec, cl->line);
+                    }
+                }
+                RunChildren(x, walk_h);
+            };
+            walk_h(h->body);
+            helper_stack.erase(h);
+            helper_done.insert(h);
+        };
+
+        // Pre-pass: collect SharedTile locals, enforce GPU scalar locals, and validate calls/globals.
+        function<void(Node *)> scan_decls = [&](Node *n) {
+            if (!n || bad) return;
+            if (auto vd = Is<VarDecl>(n)) {
+                for (size_t i = 0; i < vd->defs.size(); i++) {
+                    auto def = vd->defs[i];
+                    TypeExpr *elem = nullptr;
+                    int64_t cnt = 0;
+                    if (Ast::IsSharedTileType(def->type, &elem, &cnt)) {
+                        if (!IsGpuScalar(elem)) {
+                            Error(vd->line, cat("@gpu::kernel `", fn->sf->qname, "` SharedTile element must be a GPU scalar"));
+                            return;
+                        }
+                        int64_t eb = GpuScalarBytes(elem);
+                        if (cnt < 0 || (eb > 0 && cnt > (INT64_MAX - total_smem) / eb)) {
+                            Error(vd->line, cat("@gpu::kernel `", fn->sf->qname, "` SharedTile size overflows smem_max"));
+                            return;
+                        }
+                        smem_vars.insert(def);
+                        total_smem += cnt * eb;
+                    } else if (!IsGpuScalar(def->type)) {
+                        Error(vd->line, cat("@gpu::kernel `", fn->sf->qname, "` local `", def->name, "` must be a GPU scalar or SharedTile"));
+                        return;
+                    }
+                }
+            }
+            if (auto id = Is<Ident>(n); id && id->vdef && id->vdef->isglobal) {
+                if (id->vdef->isvar || !id->vdef->constknown || !IsGpuScalar(id->vdef->type)) {
+                    Error(n->line, cat("@gpu::kernel `", fn->sf->qname, "` cannot access non-constant global `", id->vdef->name, "`"));
+                    return;
+                }
+            }
+            if (auto c = Is<Call>(n); c && c->spec) {
+                if (c->spec == fn) {
+                    Error(n->line, cat("@gpu::kernel `", fn->sf->qname, "` cannot be recursive"));
+                    return;
+                }
+                if (c->spec->sf->ns == "gpu" || c->spec->sf->ns == "math") {
+                    // Built-in GPU / math intrinsic.
+                } else if (c->spec->sf->isextern) {
+                    Error(n->line, cat("@gpu::kernel `", fn->sf->qname, "` cannot call extern `", c->spec->sf->qname, "`"));
+                    return;
+                } else {
+                    check_helper(c->spec, c->line);
+                }
+            }
+            RunChildren(n, scan_decls);
+        };
+        scan_decls(fn->body);
+        if (bad) return;
+        if (total_smem > smem_max) {
+            Error(fn->sf->line, cat("@gpu::kernel `", fn->sf->qname, "` SharedTile usage (", total_smem,
+                                    " bytes) exceeds smem_max (", smem_max, " bytes)"));
+            return;
+        }
+        // Full fixpoint varying dataflow (tracks data + control + loop-exit dependence + IncDec).
+        bool changed = true;
+        int fix_iters = 0;
+        set<Node *> var_exit_loops;
+        while (changed && fix_iters++ < 64) {
+            changed = false;
+            int ctrl_var = 0;
+            Node *cur_loop = nullptr;
+            function<void(Node *)> prop = [&](Node *n) {
+                if (!n) return;
+                if (auto vd = Is<VarDecl>(n)) {
+                    for (size_t i = 0; i < vd->defs.size(); i++) {
+                        auto def = vd->defs[i];
+                        Node *init = i < vd->inits.size() ? vd->inits[i] : nullptr;
+                        if (ctrl_var > 0 || (init && is_varying(init))) {
+                            if (varying.insert(def).second) changed = true;
+                        }
+                        if (!def->isvar && init) {
+                            auto k = classify_idx(init);
+                            if (k != IK_NONE && (!idx_kind.count(def) || idx_kind[def] != k)) {
+                                idx_kind[def] = k;
+                                changed = true;
+                            }
+                        }
+                    }
+                    for (auto init : vd->inits) prop(init);
+                    return;
+                }
+                if (auto a = Is<Assign>(n)) {
+                    prop(a->rhs);
+                    if (auto id = Is<Ident>(a->lval); id && id->vdef) {
+                        if (idx_kind.erase(id->vdef) > 0) changed = true;
+                        if (ctrl_var > 0 || is_varying(a->rhs)) {
+                            if (varying.insert(id->vdef).second) changed = true;
+                        }
+                    }
+                    return;
+                }
+                if (auto inc = Is<IncDec>(n)) {
+                    if (auto id = Is<Ident>(inc->lval); id && id->vdef) {
+                        if (idx_kind.erase(id->vdef) > 0) changed = true;
+                        if (ctrl_var > 0) {
+                            if (varying.insert(id->vdef).second) changed = true;
+                        }
+                    }
+                    return;
+                }
+                if (Is<Break>(n) || Is<Continue>(n)) {
+                    if (ctrl_var > 0 && cur_loop && var_exit_loops.insert(cur_loop).second)
+                        changed = true;
+                    return;
+                }
+                if (auto ie = Is<IfExpr>(n)) {
+                    prop(ie->cond);
+                    bool vc = is_varying(ie->cond);
+                    if (vc) ctrl_var++;
+                    prop(ie->thenb);
+                    if (ie->elseb) prop(ie->elseb);
+                    if (vc) ctrl_var--;
+                    return;
+                }
+                if (auto w = Is<While>(n)) {
+                    prop(w->cond);
+                    bool vc = is_varying(w->cond) || var_exit_loops.count(w) > 0;
+                    auto prev_loop = cur_loop;
+                    cur_loop = w;
+                    if (vc) ctrl_var++;
+                    prop(w->body);
+                    if (vc) ctrl_var--;
+                    cur_loop = prev_loop;
+                    return;
+                }
+                if (auto fl = Is<ForLoop>(n)) {
+                    bool vc = ctrl_var > 0 || is_varying(fl->iter) || var_exit_loops.count(fl) > 0;
+                    if (fl->vdef && vc) {
+                        if (varying.insert(fl->vdef).second) changed = true;
+                    }
+                    auto prev_loop = cur_loop;
+                    cur_loop = fl;
+                    if (vc) ctrl_var++;
+                    prop(fl->body);
+                    if (vc) ctrl_var--;
+                    cur_loop = prev_loop;
+                    return;
+                }
+                RunChildren(n, prop);
+            };
+            prop(fn->body);
+        }
+
+        // 3. Walk CFG: verify write-disjointness, uniform workgroup_barrier(), and SMEM RAW/WAR barrier discipline.
+        map<VarDef *, IdxKind> written_param_kind;
+        set<VarDef *> smem_dirty;
+        set<VarDef *> smem_xread;
+        auto is_tid0_cond = [&](Node *cond) -> bool {
+            auto b = Is<Binary>(cond);
+            if (!b || b->op != T_EQ) return false;
+            auto is_t0 = [&](Node *a, Node *z) {
+                auto il = Is<IntLit>(strip_cast(z));
+                return il && il->val == 0 && classify_idx(a) == IK_TID_X;
+            };
+            return is_t0(b->left, b->right) || is_t0(b->right, b->left);
+        };
+        auto extract_store_target = [&](Node *lhs, VarDef *&base_out, Node *&idx_out, bool &is_smem_out) -> bool {
+            base_out = nullptr; idx_out = nullptr; is_smem_out = false;
+            if (auto d = Is<Dot>(lhs)) lhs = d->obj; // p[i].x = ...
+            auto ix = Is<Index>(lhs);
+            if (!ix) return false;
+            idx_out = ix->idx;
+            auto obj = ix->obj;
+            if (auto d = Is<Dot>(obj)) obj = d->obj; // p.x[i] = ... or tile.data[i] = ...
+            auto id = Is<Ident>(obj);
+            if (!id || !id->vdef) return false;
+            base_out = id->vdef;
+            is_smem_out = smem_vars.count(base_out) > 0;
+            return true;
+        };
+        int div_depth = 0;
+        int tid0_depth = 0;
+        bool saw_varying_return = false;
+        bool saw_varying_loop_jump = false;
+        auto check_store_lval = [&](Node *lval, Line ln) {
+            VarDef *base = nullptr;
+            Node *idx = nullptr;
+            bool is_smem = false;
+            if (!extract_store_target(lval, base, idx, is_smem)) return;
+            auto ik = classify_idx(idx);
+            if (is_smem) {
+                if (!is_1d || ik != IK_TID_X) {
+                    Error(ln, cat("@gpu::kernel `", fn->sf->qname,
+                                  "`: SharedTile `", base->name, "` may only be written at thread-local index `tid_x` in a 1D block"));
+                    return;
+                }
+                if (smem_xread.count(base)) {
+                    Error(ln, cat("@gpu::kernel `", fn->sf->qname,
+                                  "`: writing SharedTile `", base->name, "` after a cross-thread read requires an intervening workgroup_barrier()"));
+                    return;
+                }
+                smem_dirty.insert(base);
+            } else if (param_set.count(base)) {
+                bool ok_idx = (is_1d && (ik == IK_GID_X || (ik == IK_BID_X && tid0_depth > 0))) ||
+                              (bz == 1 && ik == IK_GID_2D);
+                if (!ok_idx) {
+                    Error(ln, cat("@gpu::kernel `", fn->sf->qname,
+                                  "`: store to output buffer `", base->name,
+                                  "` must use thread-unique index (`gid_x` in 1D, `gid_y * width + gid_x` in 2D, or `bid_x` under `tid_x == 0`)"));
+                    return;
+                }
+                auto it = written_param_kind.find(base);
+                if (it != written_param_kind.end() && it->second != ik) {
+                    Error(ln, cat("@gpu::kernel `", fn->sf->qname,
+                                  "`: output buffer `", base->name, "` cannot mix different thread index kinds"));
+                    return;
+                }
+                written_param_kind[base] = ik;
+            }
+        };
+        auto subtree_has_barrier = [&](Node *root) -> bool {
+            bool found = false;
+            function<void(Node *)> scan = [&](Node *x) {
+                if (!x || found) return;
+                if (auto c = Is<Call>(x); IsGpuIntrinsic(c, "workgroup_barrier")) { found = true; return; }
+                RunChildren(x, scan);
+            };
+            scan(root);
+            return found;
+        };
+        auto subtree_has_varying_loop_exit = [&](Node *root, int base_div) -> bool {
+            bool found = false;
+            int dd = base_div;
+            function<void(Node *)> scan = [&](Node *x) {
+                if (!x || found) return;
+                if (Is<Break>(x) || Is<Continue>(x) || Is<Return>(x)) {
+                    if (dd > 0) found = true;
+                    return;
+                }
+                if (auto ie = Is<IfExpr>(x)) {
+                    bool vc = is_varying(ie->cond);
+                    if (vc) dd++;
+                    scan(ie->thenb);
+                    if (ie->elseb) scan(ie->elseb);
+                    if (vc) dd--;
+                    return;
+                }
+                // Inner loops absorb their own break/continue, only Return escapes (tracking inner loop divergence).
+                if (Is<While>(x) || Is<ForLoop>(x)) {
+                    function<void(Node *)> scan_ret = [&](Node *y) {
+                        if (!y || found) return;
+                        if (Is<Return>(y) && dd > 0) { found = true; return; }
+                        if (auto ie2 = Is<IfExpr>(y)) {
+                            bool vc = is_varying(ie2->cond);
+                            if (vc) dd++;
+                            scan_ret(ie2->thenb);
+                            if (ie2->elseb) scan_ret(ie2->elseb);
+                            if (vc) dd--;
+                            return;
+                        }
+                        if (auto w2 = Is<While>(y)) {
+                            bool vc = is_varying(w2->cond) || var_exit_loops.count(w2) > 0;
+                            if (vc) dd++;
+                            scan_ret(w2->body);
+                            if (vc) dd--;
+                            return;
+                        }
+                        if (auto fl2 = Is<ForLoop>(y)) {
+                            bool vc = is_varying(fl2->iter) || var_exit_loops.count(fl2) > 0;
+                            if (vc) dd++;
+                            scan_ret(fl2->body);
+                            if (vc) dd--;
+                            return;
+                        }
+                        RunChildren(y, scan_ret);
+                    };
+                    scan_ret(x);
+                    return;
+                }
+                RunChildren(x, scan);
+            };
+            scan(root);
+            return found;
+        };
+
+        struct LoopSmem { set<VarDef *> brk_d, brk_x, cnt_d, cnt_x; };
+        vector<LoopSmem> loop_smem;
+
+        function<void(Node *)> walk_cfg = [&](Node *n) {
+            if (!n || bad) return;
+            if (auto c = Is<Call>(n); IsGpuIntrinsic(c, "workgroup_barrier")) {
+                if (div_depth > 0 || saw_varying_return || saw_varying_loop_jump) {
+                    Error(c->line, cat("@gpu::kernel `", fn->sf->qname,
+                                       "`: workgroup_barrier() must be structurally uniform (cannot appear inside or after thread-varying control flow)"));
+                    return;
+                }
+                smem_dirty.clear();
+                smem_xread.clear();
+                return;
+            }
+            if (auto b = Is<Block>(n)) {
+                for (auto st : b->stmts) walk_cfg(st);
+                if (b->tail) walk_cfg(b->tail);
+                return;
+            }
+            if (auto ie = Is<IfExpr>(n)) {
+                walk_cfg(ie->cond);
+                bool vcond = is_varying(ie->cond);
+                bool t0 = is_tid0_cond(ie->cond);
+                auto smem_before = smem_dirty;
+                auto xread_before = smem_xread;
+                if (vcond) div_depth++;
+                if (t0) tid0_depth++;
+                walk_cfg(ie->thenb);
+                if (t0) tid0_depth--;
+                auto smem_then = smem_dirty;
+                auto xread_then = smem_xread;
+                // Only uniform branches are mutually exclusive across the workgroup;
+                // divergent branches run concurrently so `elseb` sees `thenb`'s SMEM effects.
+                if (!vcond) {
+                    smem_dirty = smem_before;
+                    smem_xread = xread_before;
+                }
+                if (ie->elseb) walk_cfg(ie->elseb);
+                smem_dirty.insert(smem_then.begin(), smem_then.end());
+                smem_xread.insert(xread_then.begin(), xread_then.end());
+                if (vcond) div_depth--;
+                return;
+            }
+            if (auto w = Is<While>(n)) {
+                walk_cfg(w->cond);
+                bool vc = is_varying(w->cond) || var_exit_loops.count(w) > 0;
+                if (vc) div_depth++;
+                if (subtree_has_barrier(w->body) && subtree_has_varying_loop_exit(w->body, div_depth)) {
+                    Error(w->line, cat("@gpu::kernel `", fn->sf->qname,
+                                       "`: loop containing workgroup_barrier() cannot have thread-varying break/continue/return"));
+                    if (vc) div_depth--;
+                    return;
+                }
+                bool saved_lj = saw_varying_loop_jump;
+                auto sd0 = smem_dirty, sx0 = smem_xread;
+                loop_smem.emplace_back();
+                walk_cfg(w->body);
+                smem_dirty.insert(loop_smem.back().cnt_d.begin(), loop_smem.back().cnt_d.end());
+                smem_xread.insert(loop_smem.back().cnt_x.begin(), loop_smem.back().cnt_x.end());
+                if (!bad && (smem_dirty != sd0 || smem_xread != sx0)) {
+                    walk_cfg(w->cond);
+                    walk_cfg(w->body);
+                }
+                // Account for 0-iteration bypass and any `break` paths skipping a post-break barrier.
+                smem_dirty.insert(sd0.begin(), sd0.end());
+                smem_xread.insert(sx0.begin(), sx0.end());
+                smem_dirty.insert(loop_smem.back().brk_d.begin(), loop_smem.back().brk_d.end());
+                smem_xread.insert(loop_smem.back().brk_x.begin(), loop_smem.back().brk_x.end());
+                loop_smem.pop_back();
+                saw_varying_loop_jump = saved_lj;
+                if (vc) div_depth--;
+                return;
+            }
+            if (auto fl = Is<ForLoop>(n)) {
+                walk_cfg(fl->iter);
+                bool vc = is_varying(fl->iter) || var_exit_loops.count(fl) > 0;
+                if (vc) div_depth++;
+                if (subtree_has_barrier(fl->body) && subtree_has_varying_loop_exit(fl->body, div_depth)) {
+                    Error(fl->line, cat("@gpu::kernel `", fn->sf->qname,
+                                       "`: loop containing workgroup_barrier() cannot have thread-varying break/continue/return"));
+                    if (vc) div_depth--;
+                    return;
+                }
+                bool saved_lj = saw_varying_loop_jump;
+                auto sd0 = smem_dirty, sx0 = smem_xread;
+                loop_smem.emplace_back();
+                walk_cfg(fl->body);
+                smem_dirty.insert(loop_smem.back().cnt_d.begin(), loop_smem.back().cnt_d.end());
+                smem_xread.insert(loop_smem.back().cnt_x.begin(), loop_smem.back().cnt_x.end());
+                if (!bad && (smem_dirty != sd0 || smem_xread != sx0)) walk_cfg(fl->body);
+                smem_dirty.insert(sd0.begin(), sd0.end());
+                smem_xread.insert(sx0.begin(), sx0.end());
+                smem_dirty.insert(loop_smem.back().brk_d.begin(), loop_smem.back().brk_d.end());
+                smem_xread.insert(loop_smem.back().brk_x.begin(), loop_smem.back().brk_x.end());
+                loop_smem.pop_back();
+                saw_varying_loop_jump = saved_lj;
+                if (vc) div_depth--;
+                return;
+            }
+            if (Is<Return>(n)) {
+                if (div_depth > 0 || saw_varying_loop_jump) saw_varying_return = true;
+                return;
+            }
+            if (Is<Break>(n)) {
+                if (div_depth > 0) saw_varying_loop_jump = true;
+                if (!loop_smem.empty()) {
+                    loop_smem.back().brk_d.insert(smem_dirty.begin(), smem_dirty.end());
+                    loop_smem.back().brk_x.insert(smem_xread.begin(), smem_xread.end());
+                }
+                return;
+            }
+            if (Is<Continue>(n)) {
+                if (div_depth > 0) saw_varying_loop_jump = true;
+                if (!loop_smem.empty()) {
+                    loop_smem.back().cnt_d.insert(smem_dirty.begin(), smem_dirty.end());
+                    loop_smem.back().cnt_x.insert(smem_xread.begin(), smem_xread.end());
+                }
+                return;
+            }
+            if (auto a = Is<Assign>(n)) {
+                walk_cfg(a->rhs);
+                check_store_lval(a->lval, a->line);
+                return;
+            }
+            if (auto inc = Is<IncDec>(n)) {
+                check_store_lval(inc->lval, inc->line);
+                return;
+            }
+            if (auto ix = Is<Index>(n)) {
+                // Check for cross-thread SharedTile RAW read without an intervening workgroup_barrier(),
+                // and record cross-thread read to catch subsequent WAR overwrites without a barrier.
+                auto obj = ix->obj;
+                if (auto d = Is<Dot>(obj)) obj = d->obj;
+                if (auto id = Is<Ident>(obj); id && id->vdef && smem_vars.count(id->vdef)) {
+                    if (classify_idx(ix->idx) != IK_TID_X) {
+                        if (smem_dirty.count(id->vdef)) {
+                            Error(ix->line, cat("@gpu::kernel `", fn->sf->qname,
+                                                "`: reading SharedTile `", id->vdef->name,
+                                                "` at a cross-thread index requires an intervening workgroup_barrier()"));
+                            return;
+                        }
+                        smem_xread.insert(id->vdef);
+                    }
+                }
+                walk_cfg(ix->idx);
+                return;
+            }
+            RunChildren(n, walk_cfg);
+        };
+        walk_cfg(fn->body);
+        if (bad) return;
+
+        // 4. Verify no written output buffer is read at a non-self index (prevents RAW/WAR races).
+        int r_tid0 = 0;
+        function<void(Node *)> check_reads = [&](Node *n) {
+            if (!n || bad) return;
+            if (auto ie = Is<IfExpr>(n)) {
+                check_reads(ie->cond);
+                bool t0 = is_tid0_cond(ie->cond);
+                if (t0) r_tid0++;
+                check_reads(ie->thenb);
+                if (t0) r_tid0--;
+                if (ie->elseb) check_reads(ie->elseb);
+                return;
+            }
+            if (auto a = Is<Assign>(n)) {
+                Node *lv = a->lval;
+                if (auto d = Is<Dot>(lv)) lv = d->obj;
+                if (auto ix = Is<Index>(lv)) check_reads(ix->idx);
+                check_reads(a->rhs);
+                return;
+            }
+            if (auto inc = Is<IncDec>(n)) {
+                Node *lv = inc->lval;
+                if (auto d = Is<Dot>(lv)) lv = d->obj;
+                if (auto ix = Is<Index>(lv)) check_reads(ix->idx);
+                return;
+            }
+            if (auto ix = Is<Index>(n)) {
+                auto obj = ix->obj;
+                if (auto d = Is<Dot>(obj)) obj = d->obj;
+                if (auto id = Is<Ident>(obj); id && id->vdef) {
+                    auto it = written_param_kind.find(id->vdef);
+                    if (it != written_param_kind.end()) {
+                        auto rk = classify_idx(ix->idx);
+                        bool ok_read = (rk == it->second) && (it->second != IK_BID_X || r_tid0 > 0);
+                        if (!ok_read) {
+                            Error(ix->line, cat("@gpu::kernel `", fn->sf->qname,
+                                                "`: output buffer `", id->vdef->name,
+                                                "` is written by the kernel and may only be read at the thread's own index"));
+                            return;
+                        }
+                    }
+                }
+            }
+            RunChildren(n, check_reads);
+        };
+        check_reads(fn->body);
+    }
+
+    // The par for chunk functions, simd for loops, and @gpu::kernel bodies.
+    void Run() {
+        for (auto fn : ast.fnspecs) {
+            if (!fn->body) continue;
+            if (Ast::IsGpuKernel(fn->sf)) {
+                JudgeGpuKernel(fn);
+                continue;
+            }
+            ForLoop *parloop = nullptr;
+            if (fn->sf->ispar) {
+                for (auto st : fn->body->stmts)
+                    if (!parloop) parloop = Is<ForLoop>(st);
+                if (!parloop && fn->body->tail) parloop = Is<ForLoop>(fn->body->tail);
+                if (parloop) Judge(fn, parloop, false);
+            }
+            function<void(Node *)> find_simd = [&](Node *n) {
+                if (!n) return;
+                if (auto l = Is<ForLoop>(n); l && l->simd && l != parloop) Judge(fn, l, true);
+                RunChildren(n, find_simd);
+            };
+            find_simd(fn->body);
+        }
+    }
+};
+
+}  // namespace goose

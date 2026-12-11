@@ -1,0 +1,863 @@
+// The value & state layer shared by the interpreter, the compiler and the generated checkers:
+// every value is hash-consed into one table and is a u32 id, plus search state & runtime helpers.
+import std;
+import comptime;
+
+// The state the engine searches and the code that expands it reads and writes: nv slots, each a number.
+var nv: i64 = 0;
+var cur: i64[>..<] = [];     // the state being expanded
+var nxt: i64[>..<] = [];     // the successor being built, -1 = unassigned
+var initmode = false;        // unprimed variables are assigned (Init)
+var check_deadlock = true;   // false when CHECK_DEADLOCK FALSE or --no-deadlock
+var sim_rng = rng { s: 0x9e3779b97f4a7c15 };
+
+fn sim_next_u64() -> u64 { return rand_u64(sim_rng); }
+
+// A line number carries its file: file index << 20 | line in that file.
+var file_names: u8[>..] = [];
+var file_ends: i64[>..] = [];
+
+// Inside a #run (tla2goose_compile sets ct_fail) the error is the compiler's own, at the .tla line.
+var ct_fail: bool = false;
+
+fn fail(line: i64, what: const u8[:]) {
+    let f = line >> 20;
+    if line <= 0 || f >= file_ends.len { print("error: ", what); exit(2); }
+    let from = if f == 0 { 0 } else { file_ends[f - 1] };
+    if ct_fail { fail(what, file_names[from..file_ends[f]], line & 1048575); }
+    print("error: ", file_names[from..file_ends[f]], ":", line & 1048575, ": ", what);
+    exit(2);
+}
+
+// ---------------------------------------------------------------- values
+// A value is an index into vh. Payloads: a set is a sorted run of element ids
+// in words, a function (records and tuples too) a run of key, value pairs
+// sorted by key id, a string a run of bytes in sbytes.
+let V_BOOL = 0;
+let V_INT = 1;
+let V_STR = 2;
+let V_SET = 3;
+let V_FUN = 4;
+let V_MVAL = 5;
+// Rule INIT_PRED + i (hook_inv, hook_rule_name) is the i-th state predicate a property asks of the
+// initial states (the Init of a refinement), not an invariant.
+let INIT_PRED: i64 = 1048576;
+
+struct VH { off: i64, h: u64, k: u32, len: u32 }
+var vh: VH[>..] = [];
+var words: u32[>..<] = [];
+var sbytes: u8[>..<] = [];
+var vtab: i64[>..<] = [];      // open addressing: value id + 1, 0 = empty
+var tmp: i64[>..<] = [];       // scratch for building payloads (balanced use)
+
+fn vk(v: i64) -> i64 { vh[v].k }
+fn vlen(v: i64) -> i64 { vh[v].len }
+fn velem(v: i64, i: i64) -> i64 { words[vh[v].off + i] }
+
+fn same_payload(k: i64, off: i64, len: i64, h: u64, w: i64) -> bool {
+    let o = vh[w];
+    if o.k != k || o.len != len || o.h != h { return false; }
+    if k == V_BOOL || k == V_INT { return o.off == off; }
+    if k == V_STR || k == V_MVAL { return sbytes[o.off..o.off + len] == sbytes[off..off + len]; }
+    if len > 16 { return words[o.off..o.off + len] == words[off..off + len]; }
+    // most payloads are a few words: a loop beats a call to memcmp
+    for i in 0..len { if words[o.off + i] != words[off + i] { return false; } }
+    return true;
+}
+
+fn vtab_put(id: i64) {
+    let mask = vtab.len - 1;
+    var i = (vh[id].h & (mask as! u64)) as! i64;
+    while vtab[i] != 0 { i = (i + 1) & mask; }
+    vtab[i] = id + 1;
+}
+
+// Interns the payload just placed at the top of words or sbytes (or the
+// scalar in off) and returns its id; a duplicate payload is popped again.
+fn intern(k: i64, off: i64, len: i64) -> i64 {
+    var h = hash_mix((k as! u64) + 1);
+    if k == V_BOOL || k == V_INT { h = hash_mix(h ^ (off as! u64)); }
+    else if k == V_STR || k == V_MVAL { for j in off..off + len { h = hash_mix(h ^ sbytes[j]); } }
+    else { for j in off..off + len { h = hash_mix(h ^ words[j]); } }
+    if vtab.len == 0 { vtab.resize(1024, 0); }
+    let mask = vtab.len - 1;
+    var i = (h & (mask as! u64)) as! i64;
+    loop {
+        let e = vtab[i];
+        if e == 0 { break; }
+        if same_payload(k, off, len, h, e - 1) {
+            if k == V_STR || k == V_MVAL { sbytes.resize(off); } else if k == V_SET || k == V_FUN { words.resize(off); }
+            return e - 1;
+        }
+        i = (i + 1) & mask;
+    }
+    vh.push(VH { off: off, h: h, k: k as! u32, len: len as! u32 });
+    let id = vh.len - 1;
+    if vh.len * 2 > vtab.len {
+        let n = vtab.len * 2;
+        vtab.clear();
+        vtab.resize(n, 0);
+        for j in 0..vh.len { vtab_put(j); }
+    } else {
+        vtab[i] = id + 1;
+    }
+    return id;
+}
+
+fn mk_int(x: i64) -> i64 { intern(V_INT, x, 0) }
+var v_false: i64 = 0;
+var v_true: i64 = 0;
+var v_empty: i64 = 0;
+fn mk_bool(b: bool) -> i64 { if b { v_true } else { v_false } }
+fn mk_str(s: const u8[:]) -> i64 {
+    let off = sbytes.len;
+    sbytes.append(s);
+    return intern(V_STR, off, s.len);
+}
+fn mk_mval(s: const u8[:]) -> i64 {
+    let off = sbytes.len;
+    sbytes.append(s);
+    return intern(V_MVAL, off, s.len);
+}
+
+// The set of the ids in tmp[mark..]: sorted, deduplicated, tmp popped back.
+fn mk_set(mark: i64) -> i64 {
+    let n = tmp.len - mark;
+    if n > 32 {
+        sort(tmp[mark..]);
+    } else {
+        for i in 1..n {             // insertion sort for small sets
+            let x = tmp[mark + i];
+            var j = i - 1;
+            while j >= 0 && tmp[mark + j] > x { tmp[mark + j + 1] = tmp[mark + j]; j -= 1; }
+            tmp[mark + j + 1] = x;
+        }
+    }
+    let off = words.len;
+    var last: i64 = -1;
+    for i in 0..n {
+        let x = tmp[mark + i];
+        if x != last { words.push(x as! u32); last = x; }
+    }
+    tmp.resize(mark);
+    return intern(V_SET, off, words.len - off);
+}
+
+// The function of the key, value pairs in tmp[mark..]; keys are distinct.
+fn mk_fun(mark: i64) -> i64 {
+    let n = (tmp.len - mark) / 2;
+    for i in 1..n {
+        let k = tmp[mark + 2 * i];
+        let v = tmp[mark + 2 * i + 1];
+        var j = i - 1;
+        while j >= 0 && tmp[mark + 2 * j] > k {
+            tmp[mark + 2 * j + 2] = tmp[mark + 2 * j];
+            tmp[mark + 2 * j + 3] = tmp[mark + 2 * j + 1];
+            j -= 1;
+        }
+        tmp[mark + 2 * j + 2] = k;
+        tmp[mark + 2 * j + 3] = v;
+    }
+    let off = words.len;
+    for i in mark..tmp.len { words.push(tmp[i] as! u32); }
+    tmp.resize(mark);
+    return intern(V_FUN, off, words.len - off);
+}
+
+fn set_pos(s: i64, x: i64) -> i64 {
+    var lo: i64 = 0;
+    var hi = vlen(s);
+    let off = vh[s].off;
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        let y = words[off + m] as i64;
+        if y == x { return m; }
+        if y < x { lo = m + 1; } else { hi = m; }
+    }
+    return -1;
+}
+
+fn set_has(s: i64, x: i64) -> bool { return set_pos(s, x) >= 0; }
+
+// f[x] for a function value, -1 when x is not in the domain.
+fn fun_at(f: i64, x: i64) -> i64 {
+    var lo: i64 = 0;
+    var hi = vlen(f) / 2;
+    let off = vh[f].off;
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        let y = words[off + 2 * m] as i64;
+        if y == x { return words[off + 2 * m + 1]; }
+        if y < x { lo = m + 1; } else { hi = m; }
+    }
+    return -1;
+}
+
+// op 0 union, 1 intersection, 2 difference; direct merge of two sorted runs into `words`.
+fn set_op(a: i64, b: i64, op: i64) -> i64 {
+    let off = words.len;
+    var i: i64 = 0;
+    var j: i64 = 0;
+    let na = vlen(a);
+    let nb = vlen(b);
+    while i < na || j < nb {
+        let x = if i < na { velem(a, i) } else { 9223372036854775807 };
+        let y = if j < nb { velem(b, j) } else { 9223372036854775807 };
+        if x == y { if op != 2 { words.push(x as! u32); } i += 1; j += 1; }
+        else if x < y { if op != 1 { words.push(x as! u32); } i += 1; }
+        else { if op == 0 { words.push(y as! u32); } j += 1; }
+    }
+    return intern(V_SET, off, words.len - off);
+}
+
+// a with x added (add) or removed: one copy of the run, no singleton set, no merge.
+fn set_with(a: i64, x: i64, add: bool) -> i64 {
+    if set_has(a, x) == add { return a; }
+    let off = words.len;
+    var done = !add;
+    for i in 0..vlen(a) {
+        let y = velem(a, i);
+        if !done && y > x { words.push(x as! u32); done = true; }
+        if add || y != x { words.push(y as! u32); }
+    }
+    if !done { words.push(x as! u32); }
+    return intern(V_SET, off, words.len - off);
+}
+
+fn subseteq(a: i64, b: i64) -> bool {
+    // a few elements against a big set (opIntent ⊆ IntentRec): look each up, do not scan b
+    if vlen(a) * 8 < vlen(b) {
+        for i in 0..vlen(a) { if !set_has(b, velem(a, i)) { return false; } }
+        return true;
+    }
+    var j: i64 = 0;
+    let nb = vlen(b);
+    for i in 0..vlen(a) {
+        let x = velem(a, i);
+        while j < nb && velem(b, j) < x { j += 1; }
+        if j >= nb || velem(b, j) != x { return false; }
+        j += 1;
+    }
+    return true;
+}
+
+// A hash of a value's structure (kind, numbers, bytes; sets and functions
+// order-free), independent of value ids, so main and every worker agree.
+var shash: u64[>..] = [];
+recursive fn struct_hash(v: i64) -> u64 {
+    while shash.len <= v { shash.push(0); }
+    if shash[v] != 0 { return shash[v]; }
+    let k = vk(v);
+    var h = hash_mix((k as! u64) + 101);
+    if k == V_BOOL || k == V_INT { h = hash_mix(h ^ (vh[v].off as! u64)); }
+    else if k == V_STR || k == V_MVAL { for j in vh[v].off..vh[v].off + vh[v].len { h = hash_mix(h ^ sbytes[j]); } }
+    else if k == V_SET { var acc: u64 = 0; for i in 0..vlen(v) { acc += hash_mix(struct_hash(velem(v, i))); } h = hash_mix(h ^ acc); }
+    else {
+        var acc: u64 = 0;
+        for i in 0..vlen(v) / 2 { acc += hash_mix(struct_hash(velem(v, 2 * i)) * 31 ^ struct_hash(velem(v, 2 * i + 1))); }
+        h = hash_mix(h ^ acc);
+    }
+    shash[v] = h | 1;
+    return h | 1;
+}
+
+var outb: u8[>..<] = [];
+recursive fn fmt(v: i64) {
+    let k = vk(v);
+    if k == V_BOOL { outb.append(if v == v_true { "TRUE" } else { "FALSE" }); return; }
+    if k == V_INT { format(outb, vh[v].off); return; }
+    if k == V_STR { outb.push('"'); outb.append(sbytes[vh[v].off..vh[v].off + vh[v].len]); outb.push('"'); return; }
+    if k == V_MVAL { outb.append(sbytes[vh[v].off..vh[v].off + vh[v].len]); return; }
+    if k == V_SET {
+        outb.push('{');
+        for i in 0..vlen(v) { if i > 0 { outb.append(", "); } fmt(velem(v, i)); }
+        outb.push('}');
+        return;
+    }
+    outb.push('[');
+    for i in 0..vlen(v) / 2 {
+        if i > 0 { outb.append(", "); }
+        fmt(velem(v, 2 * i));
+        outb.append(" |-> ");
+        fmt(velem(v, 2 * i + 1));
+    }
+    outb.push(']');
+}
+
+// ---- helpers the generated code calls (the interpreter has its own inline versions)
+
+// f with the value at key replaced, or -1 when f is not a function or key is not in its domain.
+fn fun_with(f: i64, key: i64, val: i64) -> i64 {
+    if vk(f) != V_FUN { return -1; }
+    let n = vlen(f) / 2;
+    let foff = vh[f].off;
+    var lo: i64 = 0;
+    var hi = n;
+    var p: i64 = -1;
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        let k = words[foff + 2 * m] as i64;
+        if k == key { p = m; break; }
+        if k < key { lo = m + 1; } else { hi = m; }
+    }
+    if p < 0 { return -1; }
+    if words[foff + 2 * p + 1] == val { return f; }
+    let off = words.len;
+    for j in 0..2 * n { words.push(words[foff + j]); }
+    words[off + 2 * p + 1] = val as! u32;
+    return intern(V_FUN, off, 2 * n);
+}
+
+// a \o b for strings.
+fn str_cat(a: i64, b: i64) -> i64 {
+    let off = sbytes.len;
+    let ao = vh[a].off;
+    for j in ao..ao + vh[a].len { sbytes.push(sbytes[j]); }
+    let bo = vh[b].off;
+    for j in bo..bo + vh[b].len { sbytes.push(sbytes[j]); }
+    return intern(V_STR, off, sbytes.len - off);
+}
+
+// ToString of a value: a string as it is, a number in decimal, any other value as fmt prints it.
+var tostr_cache: i64[>..<] = [];
+fn to_string(x: i64) -> i64 {
+    if vk(x) == V_STR { return x; }
+    if vk(x) != V_INT {
+        let om = outb.len;
+        fmt(x);
+        let off0 = sbytes.len;
+        for j in om..outb.len { sbytes.push(outb[j]); }
+        outb.resize(om);
+        return intern(V_STR, off0, sbytes.len - off0);
+    }
+    if tostr_cache.len == 0 { tostr_cache.resize(2 * 256, 0); }
+    let s = (x & 255) * 2;
+    if tostr_cache[s] == x + 1 { return tostr_cache[s + 1]; }
+    let off = sbytes.len;
+    format(sbytes, vh[x].off);
+    let r = intern(V_STR, off, sbytes.len - off);
+    tostr_cache[s] = x + 1;
+    tostr_cache[s + 1] = r;
+    return r;
+}
+
+// Append(x, y) for a sequence x, or -1.
+fn seq_append(x: i64, y: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let mark = tmp.len;
+    for j in 0..vlen(x) { tmp.push(velem(x, j)); }
+    tmp.push(mk_int(vlen(x) / 2 + 1));
+    tmp.push(y);
+    return mk_fun(mark);
+}
+
+// Runtime checks the generated code uses: each returns -1 (or -2) where the interpreter fails.
+fn rt_apply(f: i64, x: i64) -> i64 {      // -1 not a function, -2 argument outside the domain
+    if vk(f) != V_FUN { return -1; }
+    let r = fun_at(f, x);
+    if r < 0 { return -2; }
+    return r;
+}
+fn rt_apply_fail(code: i64, loc: const u8[:]) {
+    fail(0, str(loc, if code == -1 { "application of a non-function" } else { "argument outside the domain" }));
+}
+fn rt_card(x: i64) -> i64 { if vk(x) != V_SET { return -1; } return vlen(x); }
+fn rt_len(x: i64) -> i64 {
+    if vk(x) == V_STR { return vlen(x); }
+    if vk(x) == V_FUN { return vlen(x) / 2; }
+    return -1;
+}
+fn rt_set_op(a: i64, b: i64, op: i64) -> i64 {
+    if vk(a) != V_SET || vk(b) != V_SET { return -1; }
+    return set_op(a, b, op);
+}
+fn rt_set_with(a: i64, x: i64, add: bool) -> i64 {
+    if vk(a) != V_SET { return -1; }
+    return set_with(a, x, add);
+}
+fn rt_subseteq(a: i64, b: i64) -> i64 {
+    if vk(a) != V_SET || vk(b) != V_SET { return -1; }
+    return if subseteq(a, b) { 1 } else { 0 };
+}
+fn rt_union(s: i64) -> i64 {              // -1 not a set, -2 a member is not a set
+    if vk(s) != V_SET { return -1; }
+    let mark = tmp.len;
+    for j in 0..vlen(s) {
+        let x = velem(s, j);
+        if vk(x) != V_SET { tmp.resize(mark); return -2; }
+        for i in 0..vlen(x) { tmp.push(velem(x, i)); }
+    }
+    return mk_set(mark);
+}
+fn rt_domain(f: i64) -> i64 {
+    if vk(f) != V_FUN { return -1; }
+    let mark = tmp.len;
+    for j in 0..vlen(f) / 2 { tmp.push(velem(f, 2 * j)); }
+    return mk_set(mark);
+}
+// The same few concatenations come back (AmbiguityFact), so the last results are kept: a direct-mapped
+// table by the two ids (ids of a thread never change meaning).
+var cat_cache: i64[>..<] = [];
+fn rt_cat(a: i64, b: i64) -> i64 {
+    if vk(a) != V_STR || vk(b) != V_STR { return -1; }
+    if cat_cache.len == 0 { cat_cache.resize(3 * 1024, 0); }
+    let s = ((a * 31 + b) & 1023) * 3;
+    if cat_cache[s] == a + 1 && cat_cache[s + 1] == b + 1 { return cat_cache[s + 2]; }
+    let r = str_cat(a, b);
+    cat_cache[s] = a + 1;
+    cat_cache[s + 1] = b + 1;
+    cat_cache[s + 2] = r;
+    return r;
+}
+// x is a sequence (a function on 1..n) whose values all lie in the set s.
+fn rt_in_seq(x: i64, s: i64) -> bool {
+    if vk(x) != V_FUN { return false; }
+    let n = vlen(x) / 2;
+    for i in 0..n {
+        let key = velem(x, 2 * i);
+        if vk(key) != V_INT || vh[key].off < 1 || vh[key].off > n { return false; }
+        if !set_has(s, velem(x, 2 * i + 1)) { return false; }
+    }
+    return true;
+}
+// The integers a..b as a set.
+fn rt_range(a: i64, b: i64) -> i64 {
+    let mark = tmp.len;
+    var x = a;
+    while x <= b { tmp.push(mk_int(x)); x += 1; }
+    return mk_set(mark);
+}
+
+// ---- Compiled checker & Tier-2 runtime helpers (also shared with the interpreter) ----
+
+// A value does not fit the shape tla2goose read off TypeOK (a key outside a function's domain, an
+// element outside a set's universe): stop with exit code 4 so caller can rerun at tier 1.
+fn shape_escape(what: const u8[:]) {
+    print("shape escape: ", what);
+    exit(4);
+}
+
+fn rt_num(d: const u8[:], at: i64) -> i64, i64 {
+    var i = at;
+    if i < d.len && d[i] == '-' { i += 1; }
+    while i < d.len && d[i] >= '0' && d[i] <= '9' { i += 1; }
+    let x, _ = parse_int(d[at..i]);
+    return x, i;
+}
+
+// Interns constant values of a generated checker from a compact data table (`I`, `S`, `M`, `E`, `F`).
+fn rt_setup_table(d: const u8[:], first: i64) {
+    var i: i64 = 0;
+    var want = first;
+    while i < d.len {
+        let k = d[i];
+        i += 1;
+        let n, j = rt_num(d, i);
+        var id: i64 = -1;
+        if k == 'I' {
+            i = j + 1;
+            id = mk_int(n);
+        } else if k == 'S' || k == 'M' {
+            let s = d[j + 1..j + 1 + n];
+            i = j + 1 + n;
+            id = if k == 'S' { mk_str(s) } else { mk_mval(s) };
+        } else {
+            i = j + 1;
+            let mark = tmp.len;
+            var q: i64 = 0;
+            while q < n {
+                let r, j2 = rt_num(d, i);
+                tmp.push(r);
+                i = j2 + 1;
+                q += 1;
+            }
+            id = if k == 'E' { mk_set(mark) } else { mk_fun(mark) };
+        }
+        if id != want { print("constant table: value ", want, " interned as ", id); exit(2); }
+        want += 1;
+    }
+}
+
+// SUBSET s (s a set of at most 20 elements): -1 if not a set, -2 if |s| > 20.
+fn rt_powerset(s: i64) -> i64 {
+    if vk(s) != V_SET { return -1; }
+    let c = vlen(s);
+    if c > 20 { return -2; }
+    let mark = tmp.len;
+    for m in 0..(1 << c) {
+        let sm = tmp.len;
+        for j in 0..c { if (m >> j) & 1 == 1 { tmp.push(velem(s, j)); } }
+        let sub = mk_set(sm);
+        tmp.push(sub);
+    }
+    return mk_set(mark);
+}
+
+fn rt_mask_to_set(m: u64, u: i64) -> i64 {
+    let mark = tmp.len;
+    var bits = m;
+    while bits != 0 {
+        let idx = ctz(bits);
+        tmp.push(velem(u, idx));
+        bits &= bits - 1;
+    }
+    return mk_set(mark);
+}
+
+fn rt_set_to_mask(s: i64, u: i64) -> i64 {
+    if vk(s) != V_SET { return -1; }
+    var m: i64 = 0;
+    let n = vlen(s);
+    for i in 0..n {
+        let p = set_pos(u, velem(s, i));
+        if p < 0 { return -1; }
+        m |= (1 << p);
+    }
+    return m;
+}
+
+fn rt_fun_dom_ok(f: i64, dom: i64) -> bool {
+    if vk(f) != V_FUN { return false; }
+    let n = vlen(dom);
+    if vlen(f) != n * 2 { return false; }
+    for i in 0..n {
+        if velem(f, 2 * i) != velem(dom, i) { return false; }
+    }
+    return true;
+}
+
+fn rt_seq_head(x: i64) -> i64 {
+    if vk(x) != V_FUN || vlen(x) == 0 { return -1; }
+    return fun_at(x, mk_int(1));
+}
+
+fn rt_seq_tail(x: i64) -> i64 {
+    if vk(x) != V_FUN || vlen(x) == 0 { return -1; }
+    let nlen = vlen(x) / 2;
+    let mark = tmp.len;
+    var i: i64 = 2;
+    while i <= nlen {
+        let v = fun_at(x, mk_int(i));
+        if v < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(i - 1));
+        tmp.push(v);
+        i += 1;
+    }
+    return mk_fun(mark);
+}
+
+fn rt_seq_subseq(x: i64, lo: i64, hi: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let nlen = vlen(x) / 2;
+    let mark = tmp.len;
+    var i = lo;
+    var k: i64 = 1;
+    while i <= hi {
+        if i < 1 || i > nlen { tmp.resize(mark); return -1; }
+        let v = fun_at(x, mk_int(i));
+        if v < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(k));
+        tmp.push(v);
+        i += 1;
+        k += 1;
+    }
+    return mk_fun(mark);
+}
+
+
+// ---- Fixed 256-variable zero-alloc bitmask (lifts the 63-variable u64 limit) ----
+const MAX_TLA_VARS: i64 = 256;
+
+struct VMask {
+    w: u64[4] = [0; 4],
+}
+
+pure fn vm_zero() -> VMask { return VMask { w: [0; 4] }; }
+
+pure fn vm_all(n: i64) -> VMask {
+    var m = VMask { w: [0; 4] };
+    for v in 0..n { m.w[v >> 6] |= (1 as u64) << ((v & 63) as! u64); }
+    return m;
+}
+
+pure fn vm_has(m: VMask, v: i64) -> bool {
+    return ((m.w[v >> 6] >> ((v & 63) as! u64)) & 1) != 0;
+}
+
+fn vm_set(m: VMask&, v: i64) {
+    m.w[v >> 6] |= (1 as u64) << ((v & 63) as! u64);
+}
+
+fn vm_clr(m: VMask&, v: i64) {
+    m.w[v >> 6] &= ~((1 as u64) << ((v & 63) as! u64));
+}
+
+pure fn vm_or(a: VMask, b: VMask) -> VMask {
+    return VMask { w: [a.w[0] | b.w[0], a.w[1] | b.w[1], a.w[2] | b.w[2], a.w[3] | b.w[3]] };
+}
+
+pure fn vm_and(a: VMask, b: VMask) -> VMask {
+    return VMask { w: [a.w[0] & b.w[0], a.w[1] & b.w[1], a.w[2] & b.w[2], a.w[3] & b.w[3]] };
+}
+
+pure fn vm_andnot(a: VMask, b: VMask) -> VMask {
+    return VMask { w: [a.w[0] & ~b.w[0], a.w[1] & ~b.w[1], a.w[2] & ~b.w[2], a.w[3] & ~b.w[3]] };
+}
+
+pure fn vm_any(m: VMask) -> bool {
+    return (m.w[0] | m.w[1] | m.w[2] | m.w[3]) != 0;
+}
+
+pure fn vm_eq(a: VMask, b: VMask) -> bool {
+    return a.w[0] == b.w[0] && a.w[1] == b.w[1] && a.w[2] == b.w[2] && a.w[3] == b.w[3];
+}
+
+// ---- Shared runtime helpers for interpreter & compiled Tier-1/Tier-2 checkers ----
+
+// Returns (value, err) where err == 0 ok, -1 negative exponent, -2 32-bit overflow.
+pure fn rt_pow(a: i64, b: i64) -> i64, i64 {
+    if b < 0 { return 0, -1; }
+    var res: i64 = 1;
+    var base = a;
+    var exp = b;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            res *= base;
+            if res < -2147483648 || res > 2147483647 { return 0, -2; }
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base *= base;
+            if base < -2147483648 || base > 2147483647 { return 0, -2; }
+        }
+    }
+    return res, 0;
+}
+
+fn rt_colongt(k: i64, v: i64) -> i64 {
+    let mark = tmp.len;
+    tmp.push(k);
+    tmp.push(v);
+    return mk_fun(mark);
+}
+
+fn rt_atat(a: i64, b: i64) -> i64 {
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    let mark = tmp.len;
+    for j in 0..vlen(a) / 2 {
+        tmp.push(velem(a, 2 * j));
+        tmp.push(velem(a, 2 * j + 1));
+    }
+    for j in 0..vlen(b) / 2 {
+        let k = velem(b, 2 * j);
+        if fun_at(a, k) < 0 {
+            tmp.push(k);
+            tmp.push(velem(b, 2 * j + 1));
+        }
+    }
+    return mk_fun(mark);
+}
+
+fn rt_circ(a: i64, b: i64) -> i64 {
+    if vk(a) == V_STR && vk(b) == V_STR { return rt_cat(a, b); }
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    let na = vlen(a) / 2;
+    let nb = vlen(b) / 2;
+    let mark = tmp.len;
+    for j in 1..na + 1 {
+        let v = fun_at(a, mk_int(j));
+        if v < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(j));
+        tmp.push(v);
+    }
+    for j in 1..nb + 1 {
+        let v = fun_at(b, mk_int(j));
+        if v < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(na + j));
+        tmp.push(v);
+    }
+    return mk_fun(mark);
+}
+
+fn rt_is_a_bag(x: i64) -> i64 {
+    if vk(x) != V_FUN { return v_false; }
+    for j in 0..vlen(x) / 2 {
+        let v = velem(x, 2 * j + 1);
+        if vk(v) != V_INT || vh[v].off <= 0 { return v_false; }
+    }
+    return v_true;
+}
+
+fn rt_bag_to_set(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let mark = tmp.len;
+    for j in 0..vlen(x) / 2 { tmp.push(velem(x, 2 * j)); }
+    return mk_set(mark);
+}
+
+fn rt_set_to_bag(x: i64) -> i64 {
+    if vk(x) != V_SET { return -1; }
+    let one = mk_int(1);
+    let mark = tmp.len;
+    for j in 0..vlen(x) {
+        tmp.push(velem(x, j));
+        tmp.push(one);
+    }
+    return mk_fun(mark);
+}
+
+fn rt_bag_in(e: i64, b: i64) -> i64 {
+    if vk(b) != V_FUN { return -1; }
+    return mk_bool(fun_at(b, e) >= 0);
+}
+
+fn rt_copies_in(e: i64, b: i64) -> i64 {
+    if vk(b) != V_FUN { return -1; }
+    let v = fun_at(b, e);
+    return if v < 0 { mk_int(0) } else { v };
+}
+
+fn rt_bag_card(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    var sum: i64 = 0;
+    for j in 0..vlen(x) / 2 {
+        let v = velem(x, 2 * j + 1);
+        if vk(v) != V_INT { return -1; }
+        sum += vh[v].off;
+    }
+    return mk_int(sum);
+}
+
+fn rt_bag_op(a: i64, b: i64, is_add: bool) -> i64 {
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    let na = vlen(a) / 2;
+    let nb = vlen(b) / 2;
+    let mark = tmp.len;
+    var i: i64 = 0;
+    var j: i64 = 0;
+    while i < na || j < nb {
+        let ka = if i < na { velem(a, 2 * i) } else { 9223372036854775807 };
+        let kb = if j < nb { velem(b, 2 * j) } else { 9223372036854775807 };
+        if ka == kb {
+            let va = velem(a, 2 * i + 1);
+            let vb = velem(b, 2 * j + 1);
+            if vk(va) != V_INT || vk(vb) != V_INT { tmp.resize(mark); return -1; }
+            let c = if is_add { vh[va].off + vh[vb].off } else { vh[va].off - vh[vb].off };
+            if c > 0 { tmp.push(ka); tmp.push(mk_int(c)); }
+            i += 1; j += 1;
+        } else if ka < kb {
+            tmp.push(ka);
+            tmp.push(velem(a, 2 * i + 1));
+            i += 1;
+        } else {
+            if is_add {
+                tmp.push(kb);
+                tmp.push(velem(b, 2 * j + 1));
+            }
+            j += 1;
+        }
+    }
+    return mk_fun(mark);
+}
+
+fn rt_bag_sqsubseteq(a: i64, b: i64) -> i64 {
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    for i in 0..vlen(a) / 2 {
+        let ka = velem(a, 2 * i);
+        let va = velem(a, 2 * i + 1);
+        let vb = fun_at(b, ka);
+        if vk(va) != V_INT { return -1; }
+        if vb < 0 { return v_false; }
+        if vk(vb) != V_INT { return -1; }
+        if vh[va].off > vh[vb].off { return v_false; }
+    }
+    return v_true;
+}
+
+fn rt_bag_union(x: i64) -> i64 {
+    if vk(x) != V_SET { return -1; }
+    var ks: i64[>..] = [];
+    var cs: i64[>..] = [];
+    for j in 0..vlen(x) {
+        let b = velem(x, j);
+        if vk(b) != V_FUN { return -1; }
+        for i in 0..vlen(b) / 2 {
+            let k0 = velem(b, 2 * i);
+            let v0 = velem(b, 2 * i + 1);
+            if vk(v0) != V_INT { return -1; }
+            let c0 = vh[v0].off;
+            var found = false;
+            for q in 0..ks.len {
+                if ks[q] == k0 { cs[q] += c0; found = true; break; }
+            }
+            if !found { ks.push(k0); cs.push(c0); }
+        }
+    }
+    let mark = tmp.len;
+    for q in 0..ks.len {
+        if cs[q] > 0 { tmp.push(ks[q]); tmp.push(mk_int(cs[q])); }
+    }
+    return mk_fun(mark);
+}
+
+fn rt_subbag(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let nb = vlen(x) / 2;
+    var lim: i64[>..] = [];
+    var cnt: i64[>..] = [];
+    var total: i64 = 1;
+    for j in 0..nb {
+        let v0 = velem(x, 2 * j + 1);
+        if vk(v0) != V_INT || vh[v0].off < 0 { return -1; }
+        let c0 = vh[v0].off;
+        lim.push(c0);
+        cnt.push(0);
+        total *= (c0 + 1);
+        if total > 1000000 { return -2; }
+    }
+    var out: i64[>..] = [];
+    loop {
+        let fm = tmp.len;
+        for j in 0..nb {
+            if cnt[j] > 0 { tmp.push(velem(x, 2 * j)); tmp.push(mk_int(cnt[j])); }
+        }
+        out.push(mk_fun(fm));
+        var i = nb - 1;
+        while i >= 0 {
+            cnt[i] += 1;
+            if cnt[i] <= lim[i] { break; }
+            cnt[i] = 0;
+            i -= 1;
+        }
+        if i < 0 { break; }
+    }
+    let mark = tmp.len;
+    for b in out { tmp.push(b); }
+    return mk_set(mark);
+}
+
+// Prints a TLC ALIAS value (record fields or plain value) identically for interpreter & compiled checkers.
+fn print_alias_val(av: i64) {
+    if vk(av) == V_FUN {
+        for j in 0..vlen(av) / 2 {
+            let kf = velem(av, 2 * j);
+            let vf = velem(av, 2 * j + 1);
+            outb.clear();
+            fmt(vf);
+            if vk(kf) == V_STR {
+                print("/\\ ", sbytes[vh[kf].off..vh[kf].off + vh[kf].len], " = ", outb);
+            } else {
+                var kb: u8[>..] = [];
+                let om = outb.len;
+                fmt(kf);
+                kb.append(outb[om..]);
+                outb.resize(om);
+                print("/\\ ", kb, " = ", outb);
+            }
+        }
+    } else {
+        outb.clear();
+        fmt(av);
+        print("/\\ ALIAS = ", outb);
+    }
+}
