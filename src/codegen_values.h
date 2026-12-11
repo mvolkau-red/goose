@@ -996,6 +996,7 @@ GOOSE_IMPL CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
             if (lv.rootowner) return VarLoc(lv.rootowner->components[fieldidx]);
             assert(lv.val);
             Loc r;
+            BailIfWorker();
             r.t = ast.RefTo(ft, lv.t->line);
             r.val = true;
             r.s = cat(lv.s, ".", Sanitize(si->st->fields[fieldidx].name));
@@ -1214,6 +1215,7 @@ GOOSE_IMPL bool CodeGen::GenIntoLimited(Node *n, TypeExpr *want, const string &d
     } else if (auto se = Is<SliceExpr>(n)) {
         lv.val = true;
         lv.s = GenSlice(se);
+        BailIfWorker();
         lv.t = ast.SliceOf(want->arr->sub, n->line);
     } else if (Is<Ident>(n) || Is<Index>(n) || (dot && !dot->variantconst && dot->member < 0)) {
         // What their GenX reads: the location, loaded at `want`.
@@ -1614,8 +1616,10 @@ GOOSE_IMPL string CodeGen::CtlValX(Node *n) {
     auto t = T();
     auto vt = n->exprtype;
     if (vt->kind == TY_INT && vt->intstorage == IS_VARINT) vt = ast.inttypes[IS_I64];
-    if (IsRelRef(vt))
+    if (IsRelRef(vt)) {
+        BailIfWorker();
         vt = ast.RefTo(vt->ref->sub, n->line, vt->ref->optional);
+    }
     FixedLocal(vt, t);
     // The type rides along: a spliced body may deliver a reference where
     // the checked value had already decayed (NeedsDeref).
@@ -1667,6 +1671,7 @@ GOOSE_IMPL string CodeGen::GenFixedArrayLit(ArrayLit *al) {
         // A literal in slice position: a temporary fixed array, sliced
         // whole (§3.10; rooted as a temporary by the checker).
         auto count = LitCount(al);
+        BailIfWorker();
         auto at = ast.ArrayOf(et->sub, A_FIXED, al->line, count);
         auto save = al->exprtype;
         al->exprtype = at;
@@ -2161,6 +2166,7 @@ GOOSE_IMPL string CodeGen::GenSlice(SliceExpr *se, const string &into) {
     // Adapted contexts (slice constructing an array) leave an array
     // exprtype on the node; the slice value's own type comes from the
     // source element.
+    if (se->exprtype->kind != TY_SLICE) BailIfWorker();
     auto et = se->exprtype->kind == TY_SLICE ? se->exprtype : ast.SliceOf(v.elem, se->line);
     string sdata, slen;
     if (IsFix(v.elem)) {

@@ -14,6 +14,7 @@ namespace goose {
 
 GOOSE_IMPL TypeExpr *CodeGen::GrowU8() {
     if (growu8) return growu8;
+    BailIfWorker();
     growu8 = ast.ArrayOf(ast.inttypes[IS_U8], A_GROW, Line {});
     return growu8;
 }
@@ -335,8 +336,10 @@ GOOSE_IMPL void CodeGen::EmitUserFormat(Loc &out, Loc lv, FnSpec *sp, Line ln) {
     assert(!out.hdr.empty() && !out.stk.empty());
     PushSc(SC_PLAIN);
     if (sp->sf->isextern) {
-        if (std::find(usedexterns.begin(), usedexterns.end(), sp) == usedexterns.end())
+        if (std::find(usedexterns.begin(), usedexterns.end(), sp) == usedexterns.end()) {
+            BailIfWorker();
             usedexterns.push_back(sp);
+        }
         auto r = T();
         L("gs_rref ", r, " = { (gs_rhdr *)&", out.hdr, ", ", out.stk, " };");
         auto pt = sp->argtypes[1];
@@ -365,7 +368,7 @@ GOOSE_IMPL void CodeGen::EmitUserFormat(Loc &out, Loc lv, FnSpec *sp, Line ln) {
                                     : LoadLoc(lv, pt, ln);
     if (PtrAbi(pt)) arg = cat("&", Snapshot(pt, arg));
     MarkFlush();
-    auto &ki = sinfo[sp];
+    auto &ki = SInfo(sp);
     // The callee's stacks start above everything live here, the builder's
     // and the value's included, like any other call's (SpTop). This is
     // always inside a function or a global initializer, whose stack

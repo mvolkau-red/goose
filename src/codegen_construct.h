@@ -594,6 +594,7 @@ GOOSE_IMPL void CodeGen::GenConstruct(Node *n, const string &stk, TypeExpr *want
         Loc slv;
         slv.val = true;
         slv.s = GenSlice(se);
+        BailIfWorker();
         slv.t = ast.SliceOf(et->arr->sub, n->line);
         GenArrayFromLoc(slv, et, stk, n->line, lenlv);
         return;
@@ -1048,8 +1049,10 @@ GOOSE_IMPL void CodeGen::FreezeFill(Node *n, TypeExpr *t, vector<Node *> &added)
         }
     }
     if (IsVarintT(t)) t = ast.inttypes[IS_I64];
-    if (IsRelRef(t))
+    if (IsRelRef(t)) {
+        BailIfWorker();
         t = ast.RefTo(t->ref->sub, n->line, t->ref->optional);
+    }
     Loc lv;
     lv.t = t;
     if (IsResz(t)) {

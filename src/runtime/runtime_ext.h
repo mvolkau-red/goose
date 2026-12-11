@@ -166,6 +166,41 @@ GS_LIBM double gs_atan(double x) GS_LIBM1(atan)
 GS_LIBM double gs_atan2(double x, double y) GS_LIBM2(atan2)
 GS_LIBM double gs_exp(double x) GS_LIBM1(exp)
 GS_LIBM double gs_log(double x) GS_LIBM1(log)
+#if defined(__TINYC__) && defined(_WIN32)
+GS_LIBM double gs_log2(double x) {
+    if (!(x > 0.0) || !(x < INFINITY)) return log(x);
+    int e = 0;
+    double m = frexp(x, &e);
+    return (double)(e - 1) + log(m * 2.0) * 1.44269504088896340736;
+}
+GS_LIBM double gs_log10(double x) GS_LIBM1(log10)
+GS_LIBM double gs_pow(double x, double y) GS_LIBM_POW(pow)
+GS_LIBM double gs_hypot(double x, double y) {
+    x = fabs(x); y = fabs(y);
+    if (x == INFINITY || y == INFINITY) return INFINITY;
+    if (x != x || y != y) return x + y;
+    if (x < y) { double t = x; x = y; y = t; }
+    if (x == 0.0) return 0.0;
+    double r = y / x;
+    return x * sqrt(1.0 + r * r);
+}
+GS_LIBM double gs_cbrt(double x)  { return x < 0.0 ? -pow(-x, 1.0 / 3.0) : (x > 0.0 ? pow(x, 1.0 / 3.0) : x); }
+GS_LIBM double gs_exp2(double x)  { return pow(2.0, x); }
+GS_LIBM double gs_expm1(double x) {
+    if (!(x > -0.5 && x < 0.5)) return exp(x) - 1.0;
+    if (x == 0.0) return x;
+    double u = exp(x);
+    if (u == 1.0) return x;
+    return (u - 1.0) * x / log(u);
+}
+GS_LIBM double gs_log1p(double x) {
+    if (!(x > -0.5 && x < 0.5)) return log(1.0 + x);
+    if (x == 0.0) return x;
+    double u = 1.0 + x;
+    if (u == 1.0) return x;
+    return log(u) * (x / (u - 1.0));
+}
+#else
 GS_LIBM double gs_log2(double x) GS_LIBM1(log2)
 GS_LIBM double gs_log10(double x) GS_LIBM1(log10)
 GS_LIBM double gs_pow(double x, double y) GS_LIBM_POW(pow)
@@ -174,6 +209,7 @@ GS_LIBM double gs_cbrt(double x) GS_LIBM1(cbrt)
 GS_LIBM double gs_exp2(double x) GS_LIBM1(exp2)
 GS_LIBM double gs_expm1(double x) GS_LIBM1(expm1)
 GS_LIBM double gs_log1p(double x) GS_LIBM1(log1p)
+#endif
 GS_LIBM double gs_sinh(double x) GS_LIBM1(sinh)
 GS_LIBM double gs_cosh(double x) GS_LIBM1(cosh)
 GS_LIBM double gs_tanh(double x) GS_LIBM1(tanh)
@@ -186,6 +222,16 @@ GS_LIBM float gs_atanf(float x) GS_LIBM1(atanf)
 GS_LIBM float gs_atan2f(float x, float y) GS_LIBM2(atan2f)
 GS_LIBM float gs_expf(float x) GS_LIBM1(expf)
 GS_LIBM float gs_logf(float x) GS_LIBM1(logf)
+#if defined(__TINYC__) && defined(_WIN32)
+GS_LIBM float gs_log2f(float x)  { return (float)gs_log2((double)x); }
+GS_LIBM float gs_log10f(float x) GS_LIBM1(log10f)
+GS_LIBM float gs_powf(float x, float y) GS_LIBM_POW(powf)
+GS_LIBM float gs_hypotf(float x, float y) { return (float)gs_hypot((double)x, (double)y); }
+GS_LIBM float gs_cbrtf(float x)  { return (float)gs_cbrt((double)x); }
+GS_LIBM float gs_exp2f(float x)  { return (float)gs_exp2((double)x); }
+GS_LIBM float gs_expm1f(float x) { return (float)gs_expm1((double)x); }
+GS_LIBM float gs_log1pf(float x) { return (float)gs_log1p((double)x); }
+#else
 GS_LIBM float gs_log2f(float x) GS_LIBM1(log2f)
 GS_LIBM float gs_log10f(float x) GS_LIBM1(log10f)
 GS_LIBM float gs_powf(float x, float y) GS_LIBM_POW(powf)
@@ -194,6 +240,7 @@ GS_LIBM float gs_cbrtf(float x) GS_LIBM1(cbrtf)
 GS_LIBM float gs_exp2f(float x) GS_LIBM1(exp2f)
 GS_LIBM float gs_expm1f(float x) GS_LIBM1(expm1f)
 GS_LIBM float gs_log1pf(float x) GS_LIBM1(log1pf)
+#endif
 GS_LIBM float gs_sinhf(float x) GS_LIBM1(sinhf)
 GS_LIBM float gs_coshf(float x) GS_LIBM1(coshf)
 GS_LIBM float gs_tanhf(float x) GS_LIBM1(tanhf)

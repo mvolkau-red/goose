@@ -94,8 +94,10 @@ GOOSE_IMPL void CodeGen::EmitCallInto(Call *c, vector<Dst> &dsts) {
 // point may take (SFunction::takesloc); a fixed result lands in a
 // temporary like any other C value.
 GOOSE_IMPL vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
-    if (std::find(usedexterns.begin(), usedexterns.end(), sp) == usedexterns.end())
+    if (std::find(usedexterns.begin(), usedexterns.end(), sp) == usedexterns.end()) {
+        BailIfWorker();
         usedexterns.push_back(sp);
+    }
     auto callee = sp->sf->dylib.empty() ? sp->sf->cname : DlCall(sp);
     auto an = CallArgNodes(c, sp->argtypes.size());
     string argstr;
@@ -634,6 +636,7 @@ GOOSE_IMPL string CodeGen::BytesResultBase(const Dst &dd, string &stk) {
 // the next; the rest is what any call of a nested function passes.
 GOOSE_IMPL void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &args, string &retout,
                                  bool declret) {
+    BailIfWorker();
     auto &ki = sinfo[sp];
     if (ki.needssp)
         Fail(c->line, "a par for body cannot make a growable value or call a function that does: "
@@ -733,7 +736,7 @@ GOOSE_IMPL string CodeGen::JoinArgs(const vector<string> &args) {
 GOOSE_IMPL void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, vector<string> &args,
                                     const vector<Node *> &an, Line ln, string &retout,
                                     bool declret) {
-    auto &ki = sinfo[sp];
+    auto &ki = SInfo(sp);
     if (ki.needssp) {
         NoStackAcrossCycleCall(sp, ln);
         NoteStackCall(sp, ln);
@@ -742,7 +745,7 @@ GOOSE_IMPL void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &calle
     if (ki.located) args.push_back(CallerLoc(ln));
     auto argstr = JoinArgs(args);
     auto reach = SyncReach(sp, args, an);
-    auto colsmark = sinfo[sp].readsalltops ? EmitColsNotes() : string();
+    auto colsmark = ki.readsalltops ? EmitColsNotes() : string();
     MarkFlush(reach);
     if (sp->sf->coro) L("GS_CORO_SCRIBBLE();");
     if (c && sp->sf->ispar) {
@@ -766,8 +769,9 @@ GOOSE_IMPL void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &calle
 }
 
 GOOSE_IMPL vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<Dst> *alldst) {
-    assert(sinfo.count(sp));
-    auto &ki = sinfo[sp];
+    const auto &sm = ro_sinfo ? *ro_sinfo : sinfo;
+    assert(sm.count(sp));
+    auto &ki = sm.at(sp);
     auto an = CallArgNodes(c, sp->params.size());
     string ername, slidebase;
     Dst slide;
@@ -1188,7 +1192,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
     L("switch (", tag, ") {");
     for (size_t vi = 0; vi < ei->en->variants.size(); vi++) {
         auto sp = c->dispatch[vi];
-        auto &ki = sinfo[sp];
+        auto &ki = SInfo(sp);
         L("case ", TagConst(ei, (int)vi), ": {");
         ind++;
         PushSc(SC_PLAIN);

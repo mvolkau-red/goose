@@ -112,7 +112,7 @@ void ResetTypeCheckState(Ast &ast);
 void RunParCheck(Ast &ast);
 void RunAuditReport(Ast &ast, FILE *msgs);
 void RunAuditPolicy(Ast &ast, const string &policy_path);
-OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr);
+OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool fast = false);
 
 // Bounds-check elimination (tu_bce.cpp)
 BceSummary RunBcePass(Ast &ast, bool verify_annotations);

@@ -494,8 +494,227 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     // have been parsed (so `comptime::decls()` / `decl_fns()` / `decl_notes()` see the whole
     // program), and enqueue any imports emitted by `entry` back into the worklist.
     bool ran_platform_entry = false;
+    auto has_word = [](string_view s, string_view w) -> bool {
+        auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+        for (size_t p = s.find(w); p != string_view::npos; p = s.find(w, p + 1)) {
+            bool l = p == 0 || !isid(s[p - 1]);
+            bool r = p + w.size() == s.size() || !isid(s[p + w.size()]);
+            if (l && r) return true;
+        }
+        return false;
+    };
+    auto has_non_type_const = [](string_view s) -> bool {
+        auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+        for (size_t p = s.find("const"); p != string_view::npos; p = s.find("const", p + 5)) {
+            bool l = p == 0 || !isid(s[p - 1]);
+            bool r = p + 5 == s.size() || !isid(s[p + 5]);
+            if (!l || !r) continue;
+            // Type-position `const` qualifiers (`: const T`, `-> const T`) never trigger
+            // top-level `const` comptime baking or `const if/for/run/insert/assert` directives.
+            size_t q = p;
+            while (q > 0 && (s[q - 1] == ' ' || s[q - 1] == '\t')) q--;
+            bool is_type_qual =
+                (q > 0 && s[q - 1] == ':') ||
+                (q >= 2 && s[q - 2] == '-' && s[q - 1] == '>');
+            if (!is_type_qual) return true;
+        }
+        return false;
+    };
+    auto can_parallel_parse = [&](string_view src) -> bool {
+        // Pure modules without #directives, raw #" strings, ${...} interpolation, `expect`,
+        // `extern` (FetchedOrBuiltinFile check), or non-type-qualifier `const` (top-level
+        // comptime baking / `const if/for/run/insert/assert`) parse cleanly in parallel.
+        if (src.find('#') != string_view::npos) return false;
+        if (src.find("${") != string_view::npos) return false;
+        if (has_word(src, "expect")) return false;
+        if (has_word(src, "extern")) return false;
+        if (has_non_type_const(src)) return false;
+        return true;
+    };
+    auto merge_sub_ast = [&](unique_ptr<Ast> &sub, bool warned) -> bool {
+        if (!sub || warned || !sub->errors.empty() || !sub->anon_structs.empty() ||
+            !sub->shaders.empty() || !sub->top_locals.empty() || sub->has_platform ||
+            sub->nbakes != 0 || !sub->sources.empty() || !sub->unknowntypes.empty() ||
+            !sub->corostates.empty() || !sub->vardefs.empty() ||
+            !sub->top_const_asserts.empty() || !sub->check_requests.empty())
+            return false;
+        // Inline `struct { ... }` types use Ast::structs.size() for `__anon_t<N>`; bail to serial.
+        for (auto st : sub->structs) if (st->isanon) return false;
+        // Pre-check all same-kind and cross-kind symbol collisions before mutating `ast`
+        // so any duplicate falls back to serial ParseFileTop with exact original diagnostics.
+        for (auto &[nsname, sns] : sub->namespaces) {
+            auto it = ast.namespaces.find(nsname);
+            if (it == ast.namespaces.end()) continue;
+            auto &dns = it->second;
+            auto type_exists = [&](const auto &ns, string_view k) {
+                return ns.structmap.count(k) || ns.enummap.count(k) || ns.aliasmap.count(k);
+            };
+            for (auto &[k, _] : sns.structmap)
+                if (type_exists(dns, k) || dns.functionmap.count(k)) return false;
+            for (auto &[k, _] : sns.enummap)
+                if (type_exists(dns, k) || dns.functionmap.count(k)) return false;
+            for (auto &[k, _] : sns.aliasmap)
+                if (type_exists(dns, k) || dns.functionmap.count(k)) return false;
+            for (auto &[k, _] : sns.globalmap)
+                if (dns.globalmap.count(k)) return false;
+            for (auto &[k, _] : sns.functionmap)
+                if (type_exists(dns, k)) return false;
+        }
+        // Commit: transfer ownership of decl lists and keep `sub` alive for arena/string_views.
+        ast.alltypes.insert(ast.alltypes.end(), sub->alltypes.begin(), sub->alltypes.end());
+        sub->alltypes.clear();
+        ast.functions.insert(ast.functions.end(), sub->functions.begin(), sub->functions.end());
+        sub->functions.clear();
+        ast.structs.insert(ast.structs.end(), sub->structs.begin(), sub->structs.end());
+        sub->structs.clear();
+        ast.enums.insert(ast.enums.end(), sub->enums.begin(), sub->enums.end());
+        sub->enums.clear();
+        ast.aliases.insert(ast.aliases.end(), sub->aliases.begin(), sub->aliases.end());
+        sub->aliases.clear();
+        ast.globals.insert(ast.globals.end(), sub->globals.begin(), sub->globals.end());
+        sub->globals.clear();
+        ast.topdecls.insert(ast.topdecls.end(), sub->topdecls.begin(), sub->topdecls.end());
+        sub->topdecls.clear();
+        ast.nsaliases.insert(ast.nsaliases.end(), sub->nsaliases.begin(), sub->nsaliases.end());
+        for (auto &n : sub->standalone_notes) ast.standalone_notes.push_back(std::move(n));
+        for (auto &[nsname, sns] : sub->namespaces) {
+            auto &dns = ast.NS(nsname);
+            for (auto &[k, v] : sns.structmap) dns.structmap[k] = v;
+            for (auto &[k, v] : sns.enummap) dns.enummap[k] = v;
+            for (auto &[k, v] : sns.aliasmap) dns.aliasmap[k] = v;
+            for (auto &[k, v] : sns.globalmap) dns.globalmap[k] = v;
+            for (auto &[k, v] : sns.functionmap) {
+                auto &df = dns.functionmap[k];
+                df.insert(df.end(), v.begin(), v.end());
+            }
+        }
+        ast.parsed_subs.push_back(std::move(sub));
+        return true;
+    };
     auto drain_queue = [&]() {
+        auto make_addsource = [&](int pkg) {
+            return [&, pkg](const string &name, string text, Line site) {
+                auto idx = (int)ast.sources.size();
+                ast.sources.emplace_back(name, make_unique<string>(std::move(text)));
+                ast.filepkg.push_back(pkg);
+                importsof.emplace_back();
+                ast.runsites[idx] = site;
+                ast.ReadLineMap(idx);
+                return idx;
+            };
+        };
         while (!queue.empty()) {
+            // Parallel per-file batch parse when >= 2 independent imported files are queued.
+            // shortcut: drains queued wave BFS-style rather than LIFO DFS; global init order is
+            // still topological via post-order rank sort below, so runtime semantics are identical.
+            if (queue.size() >= 2 && !sources && !getenv("GOOSE_SERIAL_PARSE")) {
+                struct BatchItem {
+                    string path;
+                    int pkg = 0;
+                    int fileidx = -1;
+                    unique_ptr<string> contents;
+                    bool loaded_ok = false;
+                    bool parallel_ok = false;
+                    bool warned = false;
+                    unique_ptr<Ast> sub;
+                    vector<Import> imports;
+                };
+                vector<BatchItem> batch;
+                batch.reserve(queue.size());
+                while (!queue.empty()) {
+                    auto [p, pk] = queue.back();
+                    queue.pop_back();
+                    BatchItem bi;
+                    bi.path = std::move(p);
+                    bi.pkg = pk;
+                    batch.push_back(std::move(bi));
+                }
+                // Load files from disk in parallel first.
+                auto load_one = [&](size_t i) {
+                    auto c = make_unique<string>();
+                    if (LoadSource(batch[i].path, *c)) {
+                        batch[i].loaded_ok = true;
+                        batch[i].parallel_ok = can_parallel_parse(*c);
+                        batch[i].contents = std::move(c);
+                    }
+                };
+                unsigned nthreads = std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
+                nthreads = (unsigned)std::min<size_t>(nthreads, batch.size());
+                if (nthreads > 1) {
+                    atomic<size_t> li { 0 };
+                    vector<std::thread> lpool;
+                    lpool.reserve(nthreads);
+                    for (unsigned t = 0; t < nthreads; t++)
+                        lpool.emplace_back([&] {
+                            for (;;) {
+                                auto i = li.fetch_add(1, std::memory_order_relaxed);
+                                if (i >= batch.size()) break;
+                                load_one(i);
+                            }
+                        });
+                    for (auto &th : lpool) th.join();
+                } else {
+                    for (size_t i = 0; i < batch.size(); i++) load_one(i);
+                }
+                // Assign deterministic fileidx in exact serial pop order before parsing.
+                size_t npar = 0;
+                for (auto &bi : batch) {
+                    if (!bi.loaded_ok) continue;
+                    bi.fileidx = (int)ast.sources.size();
+                    ast.sources.emplace_back(bi.path, std::move(bi.contents));
+                    ast.filepkg.push_back(bi.pkg);
+                    fileof[bi.path] = bi.fileidx;
+                    importsof.emplace_back();
+                    if (bi.parallel_ok && bi.fileidx > 0) npar++;
+                }
+                if (npar >= 2 && nthreads > 1) {
+                    atomic<size_t> pi { 0 };
+                    vector<std::thread> ppool;
+                    ppool.reserve(std::min<size_t>(nthreads, npar));
+                    for (unsigned t = 0; t < std::min<size_t>(nthreads, npar); t++)
+                        ppool.emplace_back([&] {
+                            for (;;) {
+                                auto i = pi.fetch_add(1, std::memory_order_relaxed);
+                                if (i >= batch.size()) break;
+                                auto &bi = batch[i];
+                                if (!bi.loaded_ok || !bi.parallel_ok || bi.fileidx <= 0) continue;
+                                auto sub = make_unique<Ast>(Ast::ParallelSubTag {}, ast);
+                                sub->sink = [&bi](const Diagnostic &) { bi.warned = true; };
+                                auto &[fn, src] = ast.sources[bi.fileidx];
+                                try {
+                                    bi.imports = ParseFileTop(*sub, fn, *src, bi.fileidx, {});
+                                    bi.sub = std::move(sub);
+                                } catch (...) {
+                                    bi.sub.reset();
+                                }
+                            }
+                        });
+                    for (auto &th : ppool) th.join();
+                }
+                // Serial deterministic commit & import enqueue.
+                for (auto &bi : batch) {
+                    if (!bi.loaded_ok) {
+                        auto it = importedat.find(bi.path);
+                        if (it == importedat.end()) throw CompileError { cat("cannot open file: ", bi.path) };
+                        ast.Report(ImportDiagnostic(it->second.first, it->second.second,
+                                                    cat("cannot open file: ", bi.path)));
+                        continue;
+                    }
+                    // Copy filename & bind heap-stable source ref before ParseFileTop so
+                    // `#insert #run` / `${...}` reallocating `ast.sources` never dangles.
+                    string filename = ast.sources[bi.fileidx].first;
+                    const string &source = *ast.sources[bi.fileidx].second;
+                    if (bi.sub && merge_sub_ast(bi.sub, bi.warned)) {
+                        enqueue_imports(filename, bi.path, bi.fileidx, bi.pkg, bi.imports);
+                    } else {
+                        bi.sub.reset();
+                        auto imports = ParseFileTop(ast, filename, source, bi.fileidx,
+                                                    make_addsource(bi.pkg));
+                        enqueue_imports(filename, bi.path, bi.fileidx, bi.pkg, imports);
+                    }
+                }
+                continue;
+            }
             auto [path, pkg] = queue.back();
             queue.pop_back();
             auto contents = make_unique<string>();
@@ -514,19 +733,11 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             ast.filepkg.push_back(pkg);
             fileof[path] = fileidx;
             importsof.emplace_back();
-            auto &[filename, source] = ast.sources.back();
+            string filename = ast.sources.back().first;
+            const string &source = *ast.sources.back().second;
             // The text a `#insert #run` makes is a file of this package, which
             // nothing imports and which imports nothing of its own.
-            auto imports = ParseFileTop(ast, filename, *source, fileidx,
-                [&, pkg](const string &name, string text, Line site) {
-                    auto idx = (int)ast.sources.size();
-                    ast.sources.emplace_back(name, make_unique<string>(std::move(text)));
-                    ast.filepkg.push_back(pkg);
-                    importsof.emplace_back();
-                    ast.runsites[idx] = site;
-                    ast.ReadLineMap(idx);
-                    return idx;
-                });
+            auto imports = ParseFileTop(ast, filename, source, fileidx, make_addsource(pkg));
             enqueue_imports(filename, path, fileidx, pkg, imports);
         }
     };
@@ -888,12 +1099,41 @@ static string AssembleC(CodeGen &cg, const string &filename, const vector<string
     return out;
 }
 
+static string StripBlockComments(string_view s) {
+    string out;
+    out.reserve(s.size());
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        if (s[i] == '"' || s[i] == '\'') {
+            char q = s[i];
+            out.push_back(s[i++]);
+            while (i < n && s[i] != q) {
+                if (s[i] == '\\' && i + 1 < n) out.push_back(s[i++]);
+                out.push_back(s[i++]);
+            }
+            if (i < n) out.push_back(s[i++]);
+        } else if (s[i] == '/' && i + 1 < n && s[i + 1] == '/') {
+            while (i < n && s[i] != '\n') out.push_back(s[i++]);
+        } else if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            i = (i + 1 < n) ? i + 2 : n;
+            out.push_back(' ');
+        } else {
+            out.push_back(s[i++]);
+        }
+    }
+    return out;
+}
+
 static string AssembleShardedPreamble(CodeGen &cg, const vector<string> &cdefines, bool fast_tcc) {
     string out = cat("#define GS_SEPARATE_RUNTIME 1\n#define GS_MULTI_TU 1\n"
                      "#define GS_RUNTIME_VERSION ", RuntimeVersion(), "\n", cg.predefs);
     AppendCDefines(out, cdefines);
-    if (fast_tcc) Append(out, "#define GS_EMBEDDED_JIT 1\n", RuntimeSections({ "jit_c.h" }));
-    Append(out, RuntimeSections({ "runtime.h" }));
+    if (fast_tcc) Append(out, "#ifdef __TINYC__\n#define GS_EMBEDDED_JIT 1\n",
+                         StripBlockComments(RuntimeSections({ "jit_c.h" })), "#endif\n");
+    auto rt = RuntimeSections({ "runtime.h" });
+    out += fast_tcc ? StripBlockComments(rt) : rt;
     return out;
 }
 
@@ -2279,7 +2519,7 @@ int Main(int argc, char **argv) {
     struct StageTimings {
         double parse_ms = 0, resolve_ms = 0, tc_ms = 0, purity_ms = 0;
         double opt_ms = 0, bce_ms = 0, z3_ms = 0, cg_ms = 0;
-        double cc_ms = 0, link_ms = 0;
+        double shard_ms = 0, hash_ms = 0, cc_ms = 0, link_ms = 0;
         chrono::steady_clock::time_point start = chrono::steady_clock::now();
     };
     StageTimings st;
@@ -2291,9 +2531,11 @@ int Main(int argc, char **argv) {
         double total = ms_since(st.start);
         double rss_mb = (double)ProcessPeakRssBytes() / (1024.0 * 1024.0);
         fprintf(msgs, "stages: parse=%.1fms resolve=%.1fms tc=%.1fms purity=%.1fms opt=%.1fms "
-                      "bce=%.1fms z3=%.1fms cg=%.1fms cc=%.1fms link=%.1fms total=%.1fms rss=%.1fMB\n",
+                      "bce=%.1fms z3=%.1fms cg=%.1fms shard=%.1fms hash=%.1fms cc=%.1fms link=%.1fms "
+                      "total=%.1fms rss=%.1fMB\n",
                 st.parse_ms, st.resolve_ms, st.tc_ms, st.purity_ms, st.opt_ms,
-                st.bce_ms, st.z3_ms, st.cg_ms, st.cc_ms, st.link_ms, total, rss_mb);
+                st.bce_ms, st.z3_ms, st.cg_ms, st.shard_ms, st.hash_ms,
+                st.cc_ms, st.link_ms, total, rss_mb);
     };
     auto compile = [&]() -> int {
         st = StageTimings {};
@@ -2463,7 +2705,8 @@ int Main(int argc, char **argv) {
         }
         string dumpspecs;
         auto t_opt = chrono::steady_clock::now();
-        auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr);
+        auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr,
+                                fastbuild && optlevel == 0 && nobce);
         st.opt_ms = ms_since(t_opt);
         if (specs) fputs(dumpspecs.c_str(), stdout);
         if (stats) fprintf(msgs, "typechecked ok: %d specialization(s), %d struct/%d enum instance(s); "
@@ -2586,15 +2829,16 @@ int Main(int argc, char **argv) {
             }
             return out;
         };
+        st.cg_ms = ms_since(t_cg);
         if (useshards) {
-            #if defined(__linux__)
-                bool use_tcc_obj = buildopts.fast && !buildopts.target.is_cross && buildopts.target.os == "linux";
-            #else
-                bool use_tcc_obj = false;
-            #endif
+            auto t_sh = chrono::steady_clock::now();
+            bool use_tcc_obj = CanUseTccObjects(buildopts, !nativepkgs.empty());
             auto pre = AssembleShardedPreamble(cg, cdefines, use_tcc_obj);
-            auto ext = RuntimeSections({ "runtime_ext.h" });
-            sharded = cg.EmitSharded(filename, pre, ext, CodeGen::IncludeSection(file_includes));
+            auto ext = (cg.usedexterns.empty() && file_includes.empty())
+                           ? string() : RuntimeSections({ "runtime_ext.h" });
+            sharded = cg.EmitSharded(filename, pre, ext, CodeGen::IncludeSection(file_includes),
+                                     use_tcc_obj ? 1024 * 1024 : 256 * 1024);
+            st.shard_ms = ms_since(t_sh);
         } else if (!outfile.empty() && !nocgen) {
             auto out = assemble(!standalone);
             if (!WriteFileMakingDirs(outfile, out))
@@ -2624,7 +2868,7 @@ int Main(int argc, char **argv) {
                                      "compile with -o and a C compiler instead" };
             program = assemble(true, true);
         }
-        st.cg_ms = ms_since(t_cg);
+        if (!useshards) st.cg_ms = ms_since(t_cg);
         if (verb != "build" || nocgen) print_stages();
         return 0;
     };
@@ -2820,16 +3064,19 @@ int Main(int argc, char **argv) {
             }
             if (verb == "build") {
                 if (nocgen) return 0;
-                if (!findtc()) return 1;
-                Builder b { tc, buildopts, msgs };
                 vector<string> rsps;
-                if (!collect_native_rsps(b, rsps)) return 1;
+                if (!nativepkgs.empty() || !sharded) {
+                    if (!findtc()) return 1;
+                    Builder b { tc, buildopts, msgs };
+                    if (!collect_native_rsps(b, rsps)) return 1;
+                }
                 BuildTimings bt;
                 int brc = 0;
                 if (sharded) {
-                    brc = BuildShardedExecutable(filename, *sharded, builddir, tc, buildopts,
-                                                 msgs, rsps, astp->packages[0].output,
+                    brc = BuildShardedExecutable(filename, *sharded, builddir, tc, findtc,
+                                                 buildopts, msgs, rsps, astp->packages[0].output,
                                                  JitLibPath(DirOf(exe)), &bt);
+                    st.hash_ms = bt.hash_ms;
                     st.cc_ms = bt.compile_ms;
                     st.link_ms = bt.link_ms;
                 } else {

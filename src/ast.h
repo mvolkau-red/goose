@@ -3278,6 +3278,10 @@ struct Ast {
         return !p.cachekey.empty() || p.builtin >= 0;
     }
 
+    // Parallel per-file parsing keeps sub-ASTs alive here so their arenas and interned
+    // strings outlive main Ast destructors (destroyed after ~Ast() body finishes).
+    vector<unique_ptr<Ast>> parsed_subs;
+
     // 64 KiB slab bump arena for Ast nodes, TypeExprs, and TypeDetails.
     // Declared before ownership vectors so ~Ast() runs destructors before slabs free.
     struct BumpArena {
@@ -3524,6 +3528,17 @@ struct Ast {
             qual_intern[QualKeyOf(flttypes[s], false, false)] = flttypes[s];
         qual_intern[QualKeyOf(booltype, false, false)] = booltype;
         qual_intern[QualKeyOf(voidtype, false, false)] = voidtype;
+    }
+
+    struct ParallelSubTag {};
+    Ast(ParallelSubTag, const Ast &parent) {
+        target = parent.target;
+        propmode = parent.propmode;
+        for (int s = IS_I8; s <= IS_VARINT; s++) inttypes[s] = parent.inttypes[s];
+        for (int s = FS_F32; s <= FS_F64; s++) flttypes[s] = parent.flttypes[s];
+        booltype = parent.booltype;
+        voidtype = parent.voidtype;
+        RegisterBaseQuals();
     }
 
     Ast() {

@@ -969,7 +969,12 @@ R"GSRT(/* `as!` float-to-int: truncate toward zero, wrap modulo 2^64 (§6.3). De
    range take the wrap, out of line. */
 static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
     if (!(d > -INFINITY && d < INFINITY)) return 0;
+#if defined(__TINYC__) && defined(_WIN32)
+    double td = d >= 0.0 ? floor(d) : ceil(d);
+    d = fmod(td, 18446744073709551616.0);
+#else
     d = fmod(trunc(d), 18446744073709551616.0);
+#endif
     if (d < 0) d += 18446744073709551616.0;
     return (int64_t)(uint64_t)d;
 }
@@ -4278,13 +4283,75 @@ R"GSRT(GS_API void gs_stack_stats(int64_t stacks) {
 }
 
 )GSRT"
+R"GSRT(#ifdef _WIN32
+static inline uint64_t gs_win_tick64(void) {
+#ifdef __TINYC__
+    static ULONGLONG (WINAPI *fn)(void);
+    static volatile LONG ready;
+    if (ready != 2) {
+        if (InterlockedCompareExchange(&ready, 1, 0) == 0) {
+            fn = (ULONGLONG (WINAPI *)(void))GetProcAddress(
+                GetModuleHandleA("kernel32.dll"), "GetTickCount64");
+            InterlockedExchange(&ready, 2);
+        } else {
+            while (ready != 2) Sleep(0);
+        }
+    }
+    return fn ? (uint64_t)fn() : (uint64_t)GetTickCount();
+#else
+    return (uint64_t)GetTickCount64();
+#endif
+}
+#endif
+
+)GSRT"
 R"GSRT(#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 
 )GSRT"
 R"GSRT(#ifdef _WIN32
 
 )GSRT"
-R"GSRT(typedef SRWLOCK gs_mutex;
+R"GSRT(#ifdef __TINYC__
+/* TinyCC's winapi headers and kernel32.def predate Vista's SRWLOCK /
+   CONDITION_VARIABLE APIs, so define the pointer-sized structs and
+   resolve the entry points once via GetProcAddress. */
+typedef struct { PVOID Ptr; } gs_mutex;
+typedef struct { PVOID Ptr; } gs_cond;
+#define GS_MUTEX_INIT { NULL }
+#define GS_COND_INIT  { NULL }
+static void (WINAPI *gs_srw_init)(gs_mutex *);
+static void (WINAPI *gs_srw_acq)(gs_mutex *);
+static void (WINAPI *gs_srw_rel)(gs_mutex *);
+static void (WINAPI *gs_cv_init)(gs_cond *);
+static BOOL (WINAPI *gs_cv_sleep)(gs_cond *, gs_mutex *, DWORD, ULONG);
+static void (WINAPI *gs_cv_wake)(gs_cond *);
+static void (WINAPI *gs_cv_wake_all)(gs_cond *);
+static volatile LONG gs_srw_ready;
+static void gs_srw_resolve(void) {
+    if (gs_srw_ready == 2) return;
+    if (InterlockedCompareExchange(&gs_srw_ready, 1, 0) == 0) {
+        HMODULE k = GetModuleHandleA("kernel32.dll");
+        gs_srw_init    = (void (WINAPI *)(gs_mutex *))GetProcAddress(k, "InitializeSRWLock");
+        gs_srw_acq     = (void (WINAPI *)(gs_mutex *))GetProcAddress(k, "AcquireSRWLockExclusive");
+        gs_srw_rel     = (void (WINAPI *)(gs_mutex *))GetProcAddress(k, "ReleaseSRWLockExclusive");
+        gs_cv_init     = (void (WINAPI *)(gs_cond *))GetProcAddress(k, "InitializeConditionVariable");
+        gs_cv_sleep    = (BOOL (WINAPI *)(gs_cond *, gs_mutex *, DWORD, ULONG))GetProcAddress(k, "SleepConditionVariableSRW");
+        gs_cv_wake     = (void (WINAPI *)(gs_cond *))GetProcAddress(k, "WakeConditionVariable");
+        gs_cv_wake_all = (void (WINAPI *)(gs_cond *))GetProcAddress(k, "WakeAllConditionVariable");
+        InterlockedExchange(&gs_srw_ready, 2);
+    } else {
+        while (gs_srw_ready != 2) Sleep(0);
+    }
+}
+static inline void gs_mutex_init(gs_mutex *m) { gs_srw_resolve(); gs_srw_init(m); }
+static inline void gs_cond_init(gs_cond *c)   { gs_srw_resolve(); gs_cv_init(c); }
+static inline void gs_mutex_lock(gs_mutex *m) { gs_srw_resolve(); gs_srw_acq(m); }
+static inline void gs_mutex_unlock(gs_mutex *m) { gs_srw_rel(m); }
+static inline void gs_cond_wait(gs_cond *c, gs_mutex *m) { gs_srw_resolve(); gs_cv_sleep(c, m, INFINITE, 0); }
+static inline void gs_cond_signal(gs_cond *c) { gs_srw_resolve(); gs_cv_wake(c); }
+static inline void gs_cond_broadcast(gs_cond *c) { gs_srw_resolve(); gs_cv_wake_all(c); }
+#else
+typedef SRWLOCK gs_mutex;
 typedef CONDITION_VARIABLE gs_cond;
 #define GS_MUTEX_INIT SRWLOCK_INIT
 #define GS_COND_INIT  CONDITION_VARIABLE_INIT
@@ -4295,6 +4362,7 @@ typedef CONDITION_VARIABLE gs_cond;
 #define gs_cond_wait(c, m) SleepConditionVariableSRW((c), (m), INFINITE, 0)
 #define gs_cond_signal(c)  WakeConditionVariable(c)
 #define gs_cond_broadcast(c) WakeAllConditionVariable(c)
+#endif
 
 )GSRT"
 R"GSRT(#else  /* posix */
@@ -4597,7 +4665,7 @@ R"GSRT(struct gs_qstate {
 R"GSRT(/* A monotonic clock in nanoseconds, for a wait's deadline. */
 static int64_t gs_qclock_ns(void) {
     #ifdef _WIN32
-        return (int64_t)GetTickCount64() * 1000000;
+        return (int64_t)gs_win_tick64() * 1000000;
     #else
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -4614,7 +4682,12 @@ static int gs_cond_wait_until(gs_cond *c, gs_mutex *m, int64_t deadline) {
     if (left <= 0) return 0;
     #ifdef _WIN32
         int64_t ms = (left + 999999) / 1000000;
-        SleepConditionVariableSRW(c, m, ms < INFINITE ? (DWORD)ms : INFINITE - 1, 0);
+        #ifdef __TINYC__
+            gs_srw_resolve();
+            gs_cv_sleep(c, m, ms < INFINITE ? (DWORD)ms : INFINITE - 1, 0);
+        #else
+            SleepConditionVariableSRW(c, m, ms < INFINITE ? (DWORD)ms : INFINITE - 1, 0);
+        #endif
     #elif defined(__APPLE__)
         struct timespec ts = { (time_t)(left / 1000000000), (long)(left % 1000000000) };
         pthread_cond_timedwait_relative_np(c, m, &ts);
@@ -5521,6 +5594,41 @@ GS_LIBM double gs_atan(double x) GS_LIBM1(atan)
 GS_LIBM double gs_atan2(double x, double y) GS_LIBM2(atan2)
 GS_LIBM double gs_exp(double x) GS_LIBM1(exp)
 GS_LIBM double gs_log(double x) GS_LIBM1(log)
+#if defined(__TINYC__) && defined(_WIN32)
+GS_LIBM double gs_log2(double x) {
+    if (!(x > 0.0) || !(x < INFINITY)) return log(x);
+    int e = 0;
+    double m = frexp(x, &e);
+    return (double)(e - 1) + log(m * 2.0) * 1.44269504088896340736;
+}
+GS_LIBM double gs_log10(double x) GS_LIBM1(log10)
+GS_LIBM double gs_pow(double x, double y) GS_LIBM_POW(pow)
+GS_LIBM double gs_hypot(double x, double y) {
+    x = fabs(x); y = fabs(y);
+    if (x == INFINITY || y == INFINITY) return INFINITY;
+    if (x != x || y != y) return x + y;
+    if (x < y) { double t = x; x = y; y = t; }
+    if (x == 0.0) return 0.0;
+    double r = y / x;
+    return x * sqrt(1.0 + r * r);
+}
+GS_LIBM double gs_cbrt(double x)  { return x < 0.0 ? -pow(-x, 1.0 / 3.0) : (x > 0.0 ? pow(x, 1.0 / 3.0) : x); }
+GS_LIBM double gs_exp2(double x)  { return pow(2.0, x); }
+GS_LIBM double gs_expm1(double x) {
+    if (!(x > -0.5 && x < 0.5)) return exp(x) - 1.0;
+    if (x == 0.0) return x;
+    double u = exp(x);
+    if (u == 1.0) return x;
+    return (u - 1.0) * x / log(u);
+}
+GS_LIBM double gs_log1p(double x) {
+    if (!(x > -0.5 && x < 0.5)) return log(1.0 + x);
+    if (x == 0.0) return x;
+    double u = 1.0 + x;
+    if (u == 1.0) return x;
+    return log(u) * (x / (u - 1.0));
+}
+#else
 GS_LIBM double gs_log2(double x) GS_LIBM1(log2)
 GS_LIBM double gs_log10(double x) GS_LIBM1(log10)
 GS_LIBM double gs_pow(double x, double y) GS_LIBM_POW(pow)
@@ -5529,6 +5637,7 @@ GS_LIBM double gs_cbrt(double x) GS_LIBM1(cbrt)
 GS_LIBM double gs_exp2(double x) GS_LIBM1(exp2)
 GS_LIBM double gs_expm1(double x) GS_LIBM1(expm1)
 GS_LIBM double gs_log1p(double x) GS_LIBM1(log1p)
+#endif
 GS_LIBM double gs_sinh(double x) GS_LIBM1(sinh)
 GS_LIBM double gs_cosh(double x) GS_LIBM1(cosh)
 GS_LIBM double gs_tanh(double x) GS_LIBM1(tanh)
@@ -5541,6 +5650,16 @@ GS_LIBM float gs_atanf(float x) GS_LIBM1(atanf)
 GS_LIBM float gs_atan2f(float x, float y) GS_LIBM2(atan2f)
 GS_LIBM float gs_expf(float x) GS_LIBM1(expf)
 GS_LIBM float gs_logf(float x) GS_LIBM1(logf)
+#if defined(__TINYC__) && defined(_WIN32)
+GS_LIBM float gs_log2f(float x)  { return (float)gs_log2((double)x); }
+GS_LIBM float gs_log10f(float x) GS_LIBM1(log10f)
+GS_LIBM float gs_powf(float x, float y) GS_LIBM_POW(powf)
+GS_LIBM float gs_hypotf(float x, float y) { return (float)gs_hypot((double)x, (double)y); }
+GS_LIBM float gs_cbrtf(float x)  { return (float)gs_cbrt((double)x); }
+GS_LIBM float gs_exp2f(float x)  { return (float)gs_exp2((double)x); }
+GS_LIBM float gs_expm1f(float x) { return (float)gs_expm1((double)x); }
+GS_LIBM float gs_log1pf(float x) { return (float)gs_log1p((double)x); }
+#else
 GS_LIBM float gs_log2f(float x) GS_LIBM1(log2f)
 GS_LIBM float gs_log10f(float x) GS_LIBM1(log10f)
 GS_LIBM float gs_powf(float x, float y) GS_LIBM_POW(powf)
@@ -5549,6 +5668,7 @@ GS_LIBM float gs_cbrtf(float x) GS_LIBM1(cbrtf)
 GS_LIBM float gs_exp2f(float x) GS_LIBM1(exp2f)
 GS_LIBM float gs_expm1f(float x) GS_LIBM1(expm1f)
 GS_LIBM float gs_log1pf(float x) GS_LIBM1(log1pf)
+#endif
 GS_LIBM float gs_sinhf(float x) GS_LIBM1(sinhf)
 GS_LIBM float gs_coshf(float x) GS_LIBM1(coshf)
 GS_LIBM float gs_tanhf(float x) GS_LIBM1(tanhf)
@@ -6685,7 +6805,7 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         return -1;
     }
     CloseHandle(pi.hThread);
-    uint64_t deadline = timeout_ms > 0 ? GetTickCount64() + (uint64_t)timeout_ms : 0;
+    uint64_t deadline = timeout_ms > 0 ? gs_win_tick64() + (uint64_t)timeout_ms : 0;
     int timed_out = 0;
     uint8_t buf[8192];
     for (;;) {
@@ -6705,7 +6825,7 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         }
         DWORD wr = WaitForSingleObject(pi.hProcess, any ? 0 : 2);
         if (wr == WAIT_OBJECT_0) break;
-        if (timeout_ms > 0 && GetTickCount64() >= deadline) {
+        if (timeout_ms > 0 && gs_win_tick64() >= deadline) {
             TerminateProcess(pi.hProcess, 1);
             WaitForSingleObject(pi.hProcess, 2000);
             timed_out = 1;
@@ -7079,7 +7199,14 @@ R"GSRT(GS_API uint64_t gs_os_mmap_open(sl_u8 path, int64_t *len_out) {
                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fh == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER li;
+#ifdef __TINYC__
+    DWORD fhi = 0, flo = GetFileSize(fh, &fhi);
+    if (flo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) { CloseHandle(fh); return 0; }
+    li.LowPart = flo;
+    li.HighPart = (LONG)fhi;
+#else
     if (!GetFileSizeEx(fh, &li)) { CloseHandle(fh); return 0; }
+#endif
     if (li.QuadPart == 0) {
         CloseHandle(fh);
         if (len_out) *len_out = 0;
@@ -7487,7 +7614,11 @@ R"GSRT(GS_API void gs_ct_emit(sl_u8 s) {
 )GSRT"
 R"GSRT(/* fgetc takes the stream's lock for every byte; read_line takes it once
    per line and reads the bytes without it. */
-#ifdef _WIN32
+#if defined(_WIN32) && defined(__TINYC__)
+#define gs_os_lock_stdin() ((void)0)
+#define gs_os_unlock_stdin() ((void)0)
+#define gs_os_getc_stdin() fgetc(stdin)
+#elif defined(_WIN32)
 #define gs_os_lock_stdin() _lock_file(stdin)
 #define gs_os_unlock_stdin() _unlock_file(stdin)
 #define gs_os_getc_stdin() _getc_nolock(stdin)

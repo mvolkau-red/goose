@@ -205,7 +205,7 @@ GOOSE_IMPL void CodeGen::FindRefAliases(FnSpec *sp) {
 // together.
 GOOSE_IMPL void CodeGen::PlanTopClasses(FnSpec *sp) {
     topown = topglob = topcap = topdst = reftops = false;
-    auto &fvs = sinfo[sp].freevars;
+    auto &fvs = SInfo(sp).freevars;
     auto isparam = [&](const VarDef *v) {
         return std::find(sp->params.begin(), sp->params.end(), v) != sp->params.end();
     };
@@ -298,7 +298,7 @@ GOOSE_IMPL bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     // A separately passed component can alias its owner parameter. Keep the
     // shared top in that case; no runtime non-aliasing promise is introduced.
     if (hasroots && hasfat) return false;
-    for (auto fv : sinfo[sp].freevars)
+    for (auto fv : SInfo(sp).freevars)
         if (fv->type && (IsRoot(fv->type) ||
             (fv->type->kind == TY_REF && IsRoot(fv->type->ref->sub)))) return false;
     set<const VarDef *> fatparams, classes;
@@ -323,7 +323,7 @@ GOOSE_IMPL bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     for (auto pt : sp->argtypes) if (IsResz(pt)) return false;
     for (auto rt : sp->rets) if (IsBytesT(rt)) return false;
     if (fromids.count(sp) || farreturn) return false;
-    for (auto fv : sinfo[sp].freevars)
+    for (auto fv : SInfo(sp).freevars)
         if (fv->reusable || (fv->type && (IsResz(fv->type) || IsFatRef(fv->type))))
             return false;
     auto ok = true;
@@ -423,6 +423,7 @@ GOOSE_IMPL void CodeGen::ResetFnState() {
 GOOSE_IMPL string CodeGen::EnsureEr(FnSpec *sp) {
     auto it = ernames.find(sp);
     if (it != ernames.end()) return it->second;
+    BailIfWorker();
     auto rt = sp->rets.size() == 1 ? sp->rets[0] : nullptr;
     auto ok = rt && rt->kind == TY_ARRAY && rt->arr->akind == A_VAR && sp->body &&
               !fromids.count(sp);
@@ -652,7 +653,7 @@ GOOSE_IMPL void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const 
 
 GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     curspec = sp;
-    curinfo = &sinfo[sp];
+    curinfo = &SInfo(sp);
     emiter = er;
     ResetFnState();
     spexpr = curinfo->needssp ? "gs_sp" : "0";
@@ -804,8 +805,10 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     if (linedirs) MapFunction(sp, name);
     SpecText st { sp, er, thunk_begin, code.size(), 0, { name } };
     LineDir(code, sp->sf->line);
-    if (sp->sf->issimd) EmitSimdVersions(sp, name, params, fnbody, st.names);
-    else Append(code, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
+    if (sp->sf->issimd) {
+        BailIfWorker();
+        EmitSimdVersions(sp, name, params, fnbody, st.names);
+    } else Append(code, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
                 "}\n\n");
     if (linedirs) Append(code, LINE_RESET, "\n");
     st.end = code.size();

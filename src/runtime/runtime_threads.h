@@ -79,10 +79,71 @@ GS_API void gs_stack_stats(int64_t stacks) {
             cap);
 }
 
+#ifdef _WIN32
+static inline uint64_t gs_win_tick64(void) {
+#ifdef __TINYC__
+    static ULONGLONG (WINAPI *fn)(void);
+    static volatile LONG ready;
+    if (ready != 2) {
+        if (InterlockedCompareExchange(&ready, 1, 0) == 0) {
+            fn = (ULONGLONG (WINAPI *)(void))GetProcAddress(
+                GetModuleHandleA("kernel32.dll"), "GetTickCount64");
+            InterlockedExchange(&ready, 2);
+        } else {
+            while (ready != 2) Sleep(0);
+        }
+    }
+    return fn ? (uint64_t)fn() : (uint64_t)GetTickCount();
+#else
+    return (uint64_t)GetTickCount64();
+#endif
+}
+#endif
+
 #if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 
 #ifdef _WIN32
 
+#ifdef __TINYC__
+/* TinyCC's winapi headers and kernel32.def predate Vista's SRWLOCK /
+   CONDITION_VARIABLE APIs, so define the pointer-sized structs and
+   resolve the entry points once via GetProcAddress. */
+typedef struct { PVOID Ptr; } gs_mutex;
+typedef struct { PVOID Ptr; } gs_cond;
+#define GS_MUTEX_INIT { NULL }
+#define GS_COND_INIT  { NULL }
+static void (WINAPI *gs_srw_init)(gs_mutex *);
+static void (WINAPI *gs_srw_acq)(gs_mutex *);
+static void (WINAPI *gs_srw_rel)(gs_mutex *);
+static void (WINAPI *gs_cv_init)(gs_cond *);
+static BOOL (WINAPI *gs_cv_sleep)(gs_cond *, gs_mutex *, DWORD, ULONG);
+static void (WINAPI *gs_cv_wake)(gs_cond *);
+static void (WINAPI *gs_cv_wake_all)(gs_cond *);
+static volatile LONG gs_srw_ready;
+static void gs_srw_resolve(void) {
+    if (gs_srw_ready == 2) return;
+    if (InterlockedCompareExchange(&gs_srw_ready, 1, 0) == 0) {
+        HMODULE k = GetModuleHandleA("kernel32.dll");
+        gs_srw_init    = (void (WINAPI *)(gs_mutex *))GetProcAddress(k, "InitializeSRWLock");
+        gs_srw_acq     = (void (WINAPI *)(gs_mutex *))GetProcAddress(k, "AcquireSRWLockExclusive");
+        gs_srw_rel     = (void (WINAPI *)(gs_mutex *))GetProcAddress(k, "ReleaseSRWLockExclusive");
+        gs_cv_init     = (void (WINAPI *)(gs_cond *))GetProcAddress(k, "InitializeConditionVariable");
+        gs_cv_sleep    = (BOOL (WINAPI *)(gs_cond *, gs_mutex *, DWORD, ULONG))GetProcAddress(k, "SleepConditionVariableSRW");
+        gs_cv_wake     = (void (WINAPI *)(gs_cond *))GetProcAddress(k, "WakeConditionVariable");
+        gs_cv_wake_all = (void (WINAPI *)(gs_cond *))GetProcAddress(k, "WakeAllConditionVariable");
+        InterlockedExchange(&gs_srw_ready, 2);
+    } else {
+        while (gs_srw_ready != 2) Sleep(0);
+    }
+}
+static inline void gs_mutex_init(gs_mutex *m) { gs_srw_resolve(); gs_srw_init(m); }
+static inline void gs_cond_init(gs_cond *c)   { gs_srw_resolve(); gs_cv_init(c); }
+static inline void gs_mutex_lock(gs_mutex *m) { gs_srw_resolve(); gs_srw_acq(m); }
+static inline void gs_mutex_unlock(gs_mutex *m) { gs_srw_rel(m); }
+static inline void gs_cond_wait(gs_cond *c, gs_mutex *m) { gs_srw_resolve(); gs_cv_sleep(c, m, INFINITE, 0); }
+static inline void gs_cond_signal(gs_cond *c) { gs_srw_resolve(); gs_cv_wake(c); }
+static inline void gs_cond_broadcast(gs_cond *c) { gs_srw_resolve(); gs_cv_wake_all(c); }
+#else
 typedef SRWLOCK gs_mutex;
 typedef CONDITION_VARIABLE gs_cond;
 #define GS_MUTEX_INIT SRWLOCK_INIT
@@ -94,6 +155,7 @@ typedef CONDITION_VARIABLE gs_cond;
 #define gs_cond_wait(c, m) SleepConditionVariableSRW((c), (m), INFINITE, 0)
 #define gs_cond_signal(c)  WakeConditionVariable(c)
 #define gs_cond_broadcast(c) WakeAllConditionVariable(c)
+#endif
 
 #else  /* posix */
 
@@ -376,7 +438,7 @@ struct gs_qstate {
 /* A monotonic clock in nanoseconds, for a wait's deadline. */
 static int64_t gs_qclock_ns(void) {
     #ifdef _WIN32
-        return (int64_t)GetTickCount64() * 1000000;
+        return (int64_t)gs_win_tick64() * 1000000;
     #else
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -392,7 +454,12 @@ static int gs_cond_wait_until(gs_cond *c, gs_mutex *m, int64_t deadline) {
     if (left <= 0) return 0;
     #ifdef _WIN32
         int64_t ms = (left + 999999) / 1000000;
-        SleepConditionVariableSRW(c, m, ms < INFINITE ? (DWORD)ms : INFINITE - 1, 0);
+        #ifdef __TINYC__
+            gs_srw_resolve();
+            gs_cv_sleep(c, m, ms < INFINITE ? (DWORD)ms : INFINITE - 1, 0);
+        #else
+            SleepConditionVariableSRW(c, m, ms < INFINITE ? (DWORD)ms : INFINITE - 1, 0);
+        #endif
     #elif defined(__APPLE__)
         struct timespec ts = { (time_t)(left / 1000000000), (long)(left % 1000000000) };
         pthread_cond_timedwait_relative_np(c, m, &ts);

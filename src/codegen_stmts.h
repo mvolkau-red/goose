@@ -1399,6 +1399,7 @@ GOOSE_IMPL void CodeGen::GenFromReturn(Return *r) {
 
 GOOSE_IMPL void CodeGen::EnsureFromChannels(FnSpec *t) {
     if (fromemitted.count(t)) return;
+    BailIfWorker();
     fromemitted.insert(t);
     data += FromChannels(t, cat(fromids[t]));
 }

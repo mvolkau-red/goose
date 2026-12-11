@@ -22,8 +22,8 @@ void RunAuditPolicy(Ast &ast, const string &policy_path) {
     AuditCheckPolicy(ast, policy_path);
 }
 
-OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs) {
-    Optimizer opt(ast, optlevel);
+OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs, bool fast) {
+    Optimizer opt(ast, optlevel, fast && !dumpspecs);
     if (dumpspecs) opt.DumpSpecs(*dumpspecs);
     return { opt.inlined, opt.basecases, opt.folded, opt.propagated,
              opt.tailloops, opt.reassociated };

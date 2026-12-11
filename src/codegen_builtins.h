@@ -6,6 +6,7 @@
 namespace goose {
 
 GOOSE_IMPL string CodeGen::QueueFor(TypeExpr *t) {
+    BailIfWorker();
     usesthreads = true;
     auto m = Mangle(t);
     auto it = queues.find(m);
@@ -117,6 +118,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             if (c->exprtype->kind != TY_SLICE)
                 return { LoadLoc(GenLoc(an[0]), c->exprtype, ln) };
             // A slice destination views the copy's temporary, not its source.
+            BailIfWorker();
             auto slice = c->exprtype;
             c->exprtype = c->rettypes[0];
             auto lv = GenLoc(c);
@@ -220,6 +222,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             return { tv };
         }
         case B_THREAD_WAIT: {
+            if (!usesthreads) BailIfWorker();
             usesthreads = true;
             // Emitted here, not returned as text: a discarded result would
             // drop the wait.
@@ -1076,6 +1079,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitSlicePool(Call *c, vector<Node *> &an, Li
         L("}");
     }
     auto r = T();
+    BailIfWorker();
     auto sct = CT(ast.SliceOf(elem, ln)), ect = CT(elem);
     L(sct, " ", r, " = { (", ect, " *)(", ElemAddr(v, i), "), ", n, " };");
     return { r };
@@ -1286,6 +1290,7 @@ GOOSE_IMPL vector<VarDef *> &CodeGen::ThreadGlobals(FnSpec *entry) {
 // this instance's, each as [int64 size][image] (§11.2); the thunk unpacks
 // them into the worker's fresh instance.
 GOOSE_IMPL vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) {
+    BailIfWorker();
     usesthreads = true;
     auto sp = c->spec;
     auto thunk = EnsureThreadThunk(sp);

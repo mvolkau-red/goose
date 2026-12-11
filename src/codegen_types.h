@@ -50,7 +50,10 @@ GOOSE_IMPL StructInst *CodeGen::SI(TypeExpr *t) {
         auto ok = true;
         for (size_t i = 0; i < inst->args.size(); i++)
             ok &= SameMangle(inst->args[i], t->struc->args[i]);
-        if (ok) return t->struc->inst = inst;
+        if (ok) {
+            if (!is_worker) t->struc->inst = inst;
+            return inst;
+        }
     }
     assert(false);
     return nullptr;
@@ -64,7 +67,10 @@ GOOSE_IMPL EnumInst *CodeGen::EIOf(TypeExpr *t) {
         auto ok = true;
         for (size_t i = 0; i < inst->args.size(); i++)
             ok &= SameMangle(inst->args[i], t->enu->args[i]);
-        if (ok) return t->enu->inst = inst;
+        if (ok) {
+            if (!is_worker) t->enu->inst = inst;
+            return inst;
+        }
     }
     assert(false);
     return nullptr;
@@ -347,7 +353,11 @@ GOOSE_IMPL string CodeGen::FieldC(const string &obj, const vector<Field> &fields
     auto ft = ftypes[i];
     if (!ZeroField(ft)) return cat(obj, ".", Sanitize(fields[i].name));
     auto name = cat("gs_zv_", Mangle(ft));
-    if (zerovars.insert(name).second) Append(data, "static ", CT(ft), " ", name, ";", "\n");
+    if (!zerovars.count(name)) {
+        BailIfWorker();
+        zerovars.insert(name);
+        Append(data, "static ", CT(ft), " ", name, ";", "\n");
+    }
     return name;
 }
 
@@ -386,10 +396,19 @@ GOOSE_IMPL string CodeGen::Sanitize(string_view ns, string_view name) {
 }
 
 GOOSE_IMPL string CodeGen::Unique(string base) {
-    if (!used.count(base) && !allfnused.count(base)) { used.insert(base); return base; }
+    BailIfWorker();
+    if (!used.count(base) && !allfnused.count(base)) {
+        used.insert(base);
+        if (used_log) used_log->push_back(base);
+        return base;
+    }
     for (auto n = 2;; n++) {
         auto s = cat(base, "_", n);
-        if (!used.count(s) && !allfnused.count(s)) { used.insert(s); return s; }
+        if (!used.count(s) && !allfnused.count(s)) {
+            used.insert(s);
+            if (used_log) used_log->push_back(s);
+            return s;
+        }
     }
 }
 
@@ -406,6 +425,7 @@ GOOSE_IMPL string CodeGen::Unique(string base) {
 // mangled here too, so a type built of told-apart ones is told apart too.
 GOOSE_IMPL string CodeGen::Mangle(TypeExpr *t) {
     if (auto it = manglecache.find(t); it != manglecache.end()) return it->second;
+    BailIfWorker();
     auto raw = RawMangle(t);
     auto &owners = mangleowners[raw];
     for (auto &[o, m] : owners)
@@ -535,6 +555,7 @@ GOOSE_IMPL string CodeGen::RawMangle(TypeExpr *t) {
 
 GOOSE_IMPL void CodeGen::EmitCoreTypes() {
     if (corebuiltins) return;
+    BailIfWorker();
     corebuiltins = true;
     // A resizable value is a frame header (C.2): the data pointer (element
     // region for arrays, struct start for resizable-tailed structs) plus
@@ -547,6 +568,11 @@ GOOSE_IMPL void CodeGen::EmitCoreTypes() {
     used.insert("gs_rhdr");
     used.insert("gs_rref");
     used.insert("gs_pref");
+    if (used_log) {
+        used_log->push_back("gs_rhdr");
+        used_log->push_back("gs_rref");
+        used_log->push_back("gs_pref");
+    }
 }
 
 // The C type of a fixed-class value (also refs/slices to anything). Emits
@@ -576,7 +602,10 @@ GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
                 return cat(IsBytesT(r.sub) ? string("uint8_t") :
                            StructLike(r.sub) ? NameCT(r.sub) : CT(r.sub), " *");
             auto name = NameCT(t);
-            if (cdefined.insert(Mangle(t)).second) {
+            auto m = Mangle(t);
+            if (!cdefined.count(m)) {
+                BailIfWorker();
+                cdefined.insert(m);
                 auto sub = IsBytesT(r.sub) ? string("uint8_t") :
                            StructLike(r.sub) ? NameCT(r.sub) : CT(r.sub);
                 Append(tdecls, "typedef ", sub, " *", name, " GS_ALIGN1;\n");
@@ -588,6 +617,7 @@ GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
     auto name = NameCT(t);
     auto m = Mangle(t);
     if (cdefined.count(m)) return name;
+    BailIfWorker();
     // A variant's struct is a member of its enum's union. Emitting the enum
     // emits each variant's body ahead of the enum's own, also where a payload
     // names the enum again (through a slice), so a variant starts there.
@@ -734,6 +764,7 @@ GOOSE_IMPL void CodeGen::EmitCFields(string &d, const vector<Field> &fields,
 
 GOOSE_IMPL void CodeGen::EnsureTagEnum(EnumInst *ei) {
     if (tagenums.count(ei)) return;
+    BailIfWorker();
     tagenums.insert(ei);
     // Use the base (mode-less) mangle as the constant prefix, told apart
     // from another instance's as a mangle is (Mangle).
@@ -760,6 +791,7 @@ GOOSE_IMPL TypeExpr *CodeGen::VariantType(TypeExpr *enumtype, int vi) {
     auto key = pair<EnumInst *, int>(ei, vi);
     auto it = varianttypes.find(key);
     if (it != varianttypes.end()) return it->second;
+    BailIfWorker();
     auto t = ast.VariantTypeOf(enumtype, &ei->en->variants[vi], enumtype->line);
     // The fixed-mode base made for a variable-mode enum names the same
     // instantiation.
@@ -782,6 +814,7 @@ GOOSE_IMPL string CodeGen::SizeFn(TypeExpr *t) {
     auto m = Mangle(t);
     auto name = cat("gs_size_", m);
     if (sizefns.count(m)) return name;
+    BailIfWorker();
     sizefns.insert(m);
     Append(protos, FnLink(), "int64_t ", name, "(const uint8_t *p);\n");
     string b;
@@ -953,6 +986,7 @@ GOOSE_IMPL string CodeGen::VerifyFn(TypeExpr *elem) {
     auto m = Mangle(elem);
     auto name = cat("gs_verify_", m);
     if (verifyfns.count(m)) return name;
+    BailIfWorker();
     verifyfns.insert(m);
     Append(protos, FnLink(), "int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm);\n");
     vtmpn = 0;
@@ -1403,6 +1437,7 @@ GOOSE_IMPL string CodeGen::EqFn(TypeExpr *t) {
     auto m = Mangle(t);
     auto name = cat("gs_eq_", m);
     if (eqfns.count(m)) return name;
+    BailIfWorker();
     eqfns.insert(m);
     auto bytes = IsBytesT(t);
     auto sig = bytes ? cat(FnLink(), "uint8_t ", name, "(const uint8_t *a, const uint8_t *b)")

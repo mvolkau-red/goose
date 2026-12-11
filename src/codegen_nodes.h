@@ -397,6 +397,7 @@ GOOSE_IMPL string SliceExpr::CgX(CodeGen &cg) {
     CodeGen::Loc slv;
     slv.val = true;
     slv.s = s;
+    cg.BailIfWorker();
     slv.t = cg.ast.SliceOf(exprtype->arr->sub, line);
     return cg.AdaptToFixed(slv, exprtype, line);
 }
@@ -560,6 +561,7 @@ GOOSE_IMPL void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
         return;
     }
     if (hoist) {
+        cg.BailIfWorker();
         auto ct = cg.T();
         cg.L("uint8_t ", ct, " = (uint8_t)(", c, ");");
         c = ct;

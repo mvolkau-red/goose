@@ -4,6 +4,10 @@
 // Intermediates live under GOOSE_HOME; the executable lands beside the root
 // source unless -o says otherwise.
 #pragma once
+#ifdef __linux__
+#include <unistd.h>
+#include <sys/wait.h>
+#endif
 
 namespace goose {
 
@@ -333,106 +337,126 @@ inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, c
 }
 
 // Declared in jit.h; compiles a C source string directly into a relocatable
-// object file or Linux ELF executable via vendored libtcc (used by `goose build --fast`).
+// object file or Linux ELF / Windows PE32+ executable via vendored libtcc (`goose build --fast`).
 bool CompileJitObject(const string &source, const string &libpath, const string &objpath,
-                      bool debuginfo, const string &incdir, string &err);
+                      bool debuginfo, const string &incdir, string &err,
+                      bool use_goose_inc);
 bool CompileJitExecutable(const string &source, const vector<string> &extra_objs,
                           const string &libpath, const string &exepath,
                           bool debuginfo, const string &incdir, string &err);
 
+// Compiles and caches goose_runtime.o using vendored libtcc (ELF .o readable by
+// TinyCC's own PE32+ linker on Windows without invoking an external C compiler).
+inline string TccRuntimeObject(const string &tcc_libpath, bool debug, string *err_out = nullptr) {
+    auto dir = cat(GooseHome(), "/build/runtime/", RuntimeVersion(), "/tcc-",
+                   debug ? "debug" : "release");
+    auto obj = cat(dir, "/goose_runtime.o");
+    if (PathExists(obj)) return obj;
+    std::error_code ec;
+    filesystem::create_directories(filesystem::path(dir), ec);
+    if (ec) {
+        if (err_out) *err_out = cat("cannot create ", dir, ": ", ec.message());
+        return "";
+    }
+    FileLock lock(cat(dir, "/build.lock"), "waiting for another goose compiling the runtime");
+    if (PathExists(obj)) return obj;
+    ProgressStep step("compiling the runtime for libtcc", true);
+    auto tmp = cat(dir, "/goose_runtime.tmp.o");
+    filesystem::remove(filesystem::path(tmp), ec);
+    string err;
+    if (!CompileJitObject(RuntimeObjectSource(), tcc_libpath, tmp, debug, "", err, false)) {
+        filesystem::remove(filesystem::path(tmp), ec);
+        if (err_out) *err_out = std::move(err);
+        return "";
+    }
+    ec = RenamePath(tmp, obj);
+    if (ec) {
+        std::error_code remec;
+        filesystem::remove(filesystem::path(tmp), remec);
+        if (!PathExists(obj)) {
+            if (err_out) *err_out = cat("cannot publish ", obj, ": ", ec.message());
+            return "";
+        }
+    }
+    return obj;
+}
+
+// Reuses any already-built native-host ELF runtime object for this Goose version
+// on Linux so `goose build --fast` avoids spawning `cc --version` when cached.
+inline string FindCachedLinuxRuntimeObject(bool debug) {
+    auto root = cat(GooseHome(), "/build/runtime/", RuntimeVersion());
+    std::error_code ec;
+    if (!filesystem::is_directory(filesystem::path(root), ec)) return "";
+    string suffix = debug ? "-debug" : "-release";
+#if defined(__x86_64__)
+    constexpr uint16_t kHostMachine = 62;   // EM_X86_64
+#elif defined(__aarch64__)
+    constexpr uint16_t kHostMachine = 183;  // EM_AARCH64
+#else
+    constexpr uint16_t kHostMachine = 0;
+#endif
+    auto is_native_elf = [&](const string &p) -> bool {
+        FILE *f = fopen(p.c_str(), "rb");
+        if (!f) return false;
+        unsigned char hdr[20] = {};
+        bool ok = fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
+                  hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
+                  hdr[4] == 2 && hdr[5] == 1;   // ELFCLASS64, ELFDATA2LSB
+        fclose(f);
+        if (!ok) return false;
+        uint16_t mach = (uint16_t)(hdr[18] | ((uint16_t)hdr[19] << 8));
+        return kHostMachine == 0 || mach == kHostMachine;
+    };
+    for (auto &ent : filesystem::directory_iterator(filesystem::path(root), ec)) {
+        if (!ent.is_directory(ec)) continue;
+        auto name = ent.path().filename().string();
+        if (name.size() > suffix.size() &&
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+            name.rfind("tcc-", 0) != 0) {
+            auto cand = cat(ent.path().string(), "/goose_runtime.o");
+            if (is_native_elf(cand)) return cand;
+        }
+    }
+    return "";
+}
+
 struct BuildTimings {
+    double hash_ms = 0;
     double compile_ms = 0;
     double link_ms = 0;
 };
 
-// Odin-style sharded multi-TU build: content-addressed object cache under
+// Single source of truth for whether `--fast` sharded builds compile shard `.o`
+// files via in-process TinyCC (`TCC_OUTPUT_OBJ`) and link directly via `TCC_OUTPUT_EXE`
+// (Linux & Windows) or system linker (Linux with native packages).
+inline bool CanUseTccObjects(const BuildOptions &opts, bool has_native) {
+    #if defined(__linux__)
+        (void)has_native;
+        return opts.fast && !opts.shared && !opts.dryrun &&
+               !opts.target.is_cross && opts.target.os == "linux";
+    #elif defined(_WIN32)
+        return opts.fast && !opts.shared && !opts.dryrun && !opts.target.is_cross &&
+               opts.target.os == "windows" && !has_native && !getenv("GOOSE_NO_TCC_EXE");
+    #else
+        (void)opts; (void)has_native;
+        return false;
+    #endif
+}
+
+// Per-file sharded build: content-addressed shard `.o` cache in
 // GOOSE_HOME/build/obj/ + parallel compilation of changed shards (or in-process
-// TinyCC TCC_OUTPUT_OBJ under --fast), followed by a single fast link.
+// TinyCC TCC_OUTPUT_OBJ + TCC_OUTPUT_EXE under --fast on Linux & Windows),
+// followed by a single fast link.
 inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &sp,
-                                  const string &builddir, const Toolchain &tc,
+                                  const string &builddir, Toolchain &tc,
+                                  const function<bool()> &ensure_tc,
                                   const BuildOptions &opts, FILE *msgs,
                                   const vector<string> &nativersps, const string &output,
                                   const string &tcc_libpath, BuildTimings *timings = nullptr) {
-    Builder b { tc, opts, msgs };
-    auto rtobj = RuntimeObject(b);
-    if (rtobj.empty()) return 1;
+    auto t_hash0 = chrono::steady_clock::now();
+    bool use_tcc_obj = CanUseTccObjects(opts, !nativersps.empty());
 
-    auto objext = tc.style == "msvc" ? "obj" : "o";
-    // TinyCC's TCC_OUTPUT_OBJ emits ELF objects, so use in-process libtcc object emission on
-    // native ELF (Linux) hosts; on Windows/macOS/cross targets `--fast` uses -O0 + parallel shards.
-    #if defined(__linux__)
-        bool use_tcc_obj = opts.fast && !opts.shared && !opts.target.is_cross && opts.target.os == "linux";
-    #else
-        bool use_tcc_obj = false;
-    #endif
-    string cfgtag = use_tcc_obj
-        ? cat("tcc-", opts.debug ? "debug" : "fast")
-        : cat(tc.id, "-", opts.debug ? "debug" : (opts.fast ? "fast" : "release"),
-              opts.shared ? "-pic" : "");
-    auto cachebase = cat(GooseHome(), "/build/obj/", cfgtag);
-    auto common_hash = Hex16(sp.common_h, cfgtag);
-
-    // Write gs_shard_common.h only when its content changes (avoids gratuitous mtime churn
-    // and never collides with a user header named common.h).
-    auto common_path = cat(builddir, "/gs_shard_common.h");
-    auto common_hash_path = cat(builddir, "/gs_shard_common.hash");
-    if (!use_tcc_obj) {
-        string prev;
-        if (!LoadFile(common_hash_path, prev) || prev != common_hash) {
-            if (!WriteFileAtomic(common_path, sp.common_h))
-                throw CompileError { cat("cannot write ", common_path) };
-            WriteFileAtomic(common_hash_path, common_hash);
-        }
-    }
-
-    struct ShardJob {
-        string stem;
-        string_view body;
-        bool is_main;
-        string objpath;
-    };
-    vector<ShardJob> jobs;
-    jobs.resize(sp.shards.size() + 1);
-    jobs[0] = { "main_shard", sp.main_c, true, "" };
-    for (size_t i = 0; i < sp.shards.size(); i++)
-        jobs[i + 1] = { sp.shards[i].first, sp.shards[i].second, false, "" };
-
-    vector<char> hit(jobs.size(), 0);
-    auto hash_one = [&](size_t i) {
-        auto key = Hex16(common_hash, jobs[i].body, jobs[i].is_main ? "M" : "S");
-        jobs[i].objpath = cat(cachebase, "/", key.substr(0, 2), "/", key, ".", objext);
-        hit[i] = PathExists(jobs[i].objpath) ? 1 : 0;
-    };
-    if (jobs.size() >= 8) {
-        atomic<size_t> hi { 0 };
-        unsigned nh = std::min<unsigned>(std::max(1u, std::thread::hardware_concurrency()),
-                                         (unsigned)jobs.size());
-        vector<std::thread> hpool;
-        hpool.reserve(nh);
-        for (unsigned t = 0; t < nh; t++)
-            hpool.emplace_back([&] {
-                for (;;) {
-                    auto i = hi.fetch_add(1);
-                    if (i >= jobs.size()) break;
-                    hash_one(i);
-                }
-            });
-        for (auto &th : hpool) th.join();
-    } else {
-        for (size_t i = 0; i < jobs.size(); i++) hash_one(i);
-    }
-
-    vector<size_t> missing;
-    for (size_t i = 0; i < jobs.size(); i++)
-        if (!hit[i]) missing.push_back(i);
-
-    if (opts.verbose)
-        fprintf(msgs, "shards: %zu total, %zu cached, %zu to compile (%s)\n",
-                jobs.size(), jobs.size() - missing.size(), missing.size(),
-                use_tcc_obj ? "libtcc" : tc.name.c_str());
-
-    // Unique per-invocation nonce so concurrent `goose build` processes never
-    // clobber each other's temporary .tmp.o files under GOOSE_HOME/build/obj/.
+    auto exe = ResolveExePath(rootfile, opts, output);
     auto nonce = ((unsigned long long)std::random_device{}() << 32) | std::random_device{}();
     auto publish_obj = [](const string &tmp, const string &dst) -> bool {
         auto rec = RenamePath(tmp, dst);
@@ -442,172 +466,314 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
         return PathExists(dst);   // Another concurrent builder already published identical content.
     };
 
-    string fast_bundle_obj;
-    auto exe = ResolveExePath(rootfile, opts, output);
+    struct ShardJob {
+        string stem;
+        string_view body;
+        bool is_main;
+        string objpath;
+    };
+    auto prepare_shards = [&](const string &cfgtag, const char *objext, string &cachebase,
+                              string &common_hash, vector<ShardJob> &jobs,
+                              vector<size_t> &missing) {
+        cachebase = cat(GooseHome(), "/build/obj/", cfgtag);
+        common_hash = Hex16(sp.common_h, cfgtag);
+        jobs.resize(sp.shards.size() + 1);
+        jobs[0] = { "main_shard", sp.main_c, true, "" };
+        for (size_t i = 0; i < sp.shards.size(); i++)
+            jobs[i + 1] = { sp.shards[i].first, sp.shards[i].second, false, "" };
+        vector<char> hit(jobs.size(), 0);
+        auto hash_one = [&](size_t i) {
+            auto key = Hex16(common_hash, jobs[i].body, jobs[i].is_main ? "M" : "S");
+            jobs[i].objpath = cat(cachebase, "/", key.substr(0, 2), "/", key, ".", objext);
+            hit[i] = PathExists(jobs[i].objpath) ? 1 : 0;
+        };
+        if (jobs.size() >= 8) {
+            atomic<size_t> hi { 0 };
+            unsigned nh = std::min<unsigned>(std::max(1u, std::thread::hardware_concurrency()),
+                                             (unsigned)jobs.size());
+            vector<std::thread> hpool;
+            hpool.reserve(nh);
+            for (unsigned t = 0; t < nh; t++)
+                hpool.emplace_back([&] {
+                    for (;;) {
+                        auto i = hi.fetch_add(1);
+                        if (i >= jobs.size()) break;
+                        hash_one(i);
+                    }
+                });
+            for (auto &th : hpool) th.join();
+        } else {
+            for (size_t i = 0; i < jobs.size(); i++) hash_one(i);
+        }
+        missing.clear();
+        for (size_t i = 0; i < jobs.size(); i++)
+            if (!hit[i]) missing.push_back(i);
+    };
+
+    // Fast in-process libtcc shard compile + cache + link path (Linux ELF & Windows PE32+).
+    if (use_tcc_obj) {
+        string rtobj, rt_err;
+        #ifdef _WIN32
+            rtobj = TccRuntimeObject(tcc_libpath, opts.debug, &rt_err);
+        #else
+            rtobj = FindCachedLinuxRuntimeObject(opts.debug);
+            if (rtobj.empty()) {
+                if (!ensure_tc()) return 1;
+                Builder b { tc, opts, msgs };
+                rtobj = RuntimeObject(b);
+            }
+        #endif
+        if (rtobj.empty() && opts.verbose && !rt_err.empty())
+            ProgressPrint(cat("libtcc runtime fallback: ", rt_err));
+        if (!rtobj.empty()) {
+            string cfgtag = cat("tcc-", opts.debug ? "debug" : "fast");
+            string cachebase, common_hash;
+            vector<ShardJob> jobs;
+            vector<size_t> missing;
+            prepare_shards(cfgtag, "o", cachebase, common_hash, jobs, missing);
+            if (timings)
+                timings->hash_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_hash0).count();
+
+            if (opts.verbose)
+                fprintf(msgs, "shards: %zu total, %zu cached, %zu to compile (libtcc)\n",
+                        jobs.size(), jobs.size() - missing.size(), missing.size());
+
+            auto t_comp0 = chrono::steady_clock::now();
+            bool tcc_ok = true;
+            string tcc_err;
+            if (!missing.empty()) {
+                std::error_code ec;
+                filesystem::create_directories(filesystem::path(cachebase), ec);
+                const string inc = "#include \"gs_shard_common.h\"\n";
+                auto compile_one_tcc = [&](size_t m, string &csrc, string &err_out) -> bool {
+                    auto &j = jobs[missing[m]];
+                    std::error_code lec;
+                    filesystem::create_directories(filesystem::path(j.objpath).parent_path(), lec);
+                    csrc.clear();
+                    csrc.reserve(sp.common_h.size() + j.body.size() + 4);
+                    if (j.is_main) {
+                        auto p = j.body.find(inc);
+                        if (p != string_view::npos) {
+                            csrc.append(j.body.data(), p);
+                            csrc.append(sp.common_h);
+                            csrc.push_back('\n');
+                            csrc.append(j.body.data() + p + inc.size(), j.body.size() - p - inc.size());
+                        } else {
+                            csrc.append(sp.common_h);
+                            csrc.push_back('\n');
+                            csrc.append(j.body.data(), j.body.size());
+                        }
+                    } else {
+                        csrc.append(sp.common_h);
+                        csrc.push_back('\n');
+                        csrc.append(j.body.data(), j.body.size());
+                    }
+                    auto tmp = cat(j.objpath, ".", nonce, ".", m, ".tmp.o");
+                    if (!CompileJitObject(csrc, tcc_libpath, tmp, opts.debug, builddir, err_out, true)) {
+                        filesystem::remove(filesystem::path(tmp), lec);
+                        return false;
+                    }
+                    if (!publish_obj(tmp, j.objpath)) {
+                        err_out = cat("publishing ", j.objpath, " failed");
+                        return false;
+                    }
+                    return true;
+                };
+#ifdef __linux__
+                // libtcc holds process-global state, so parallelize cold multi-shard
+                // builds across short-lived COW fork() workers. Keep ProgressStep out
+                // of scope here so no background ticker thread exists across fork().
+                unsigned nw = missing.size() >= 8
+                    ? (unsigned)std::min<size_t>(std::min<unsigned>(6u, std::max(1u, std::thread::hardware_concurrency())),
+                                                 missing.size() / 2)
+                    : 1u;
+                if (nw > 1) {
+                    fflush(nullptr);
+                    vector<pid_t> pids;
+                    pids.reserve(nw);
+                    bool fork_failed = false;
+                    for (unsigned w = 0; w < nw; w++) {
+                        pid_t pid = fork();
+                        if (pid == 0) {
+                            string csrc, werr;
+                            bool wok = true;
+                            for (size_t m = w; m < missing.size(); m += nw) {
+                                if (!compile_one_tcc(m, csrc, werr)) {
+                                    if (!werr.empty()) {
+                                        fwrite(werr.data(), 1, werr.size(), stderr);
+                                        if (werr.back() != '\n') fputc('\n', stderr);
+                                        fflush(stderr);
+                                    }
+                                    wok = false;
+                                    break;
+                                }
+                            }
+                            _exit(wok ? 0 : 1);
+                        } else if (pid > 0) {
+                            pids.push_back(pid);
+                        } else {
+                            fork_failed = true;
+                            break;
+                        }
+                    }
+                    if (!fork_failed) {
+                        for (pid_t pid : pids) {
+                            int status = 0;
+                            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) tcc_ok = false;
+                        }
+                        if (!tcc_ok) tcc_err = "libtcc parallel shard worker failed (see diagnostics above)";
+                    } else {
+                        for (pid_t pid : pids) {
+                            int status = 0;
+                            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                        }
+                        ProgressStep step(cat("compiling ", missing.size(), " shards (libtcc)"));
+                        string csrc;
+                        for (size_t m = 0; m < missing.size(); m++) {
+                            if (!PathExists(jobs[missing[m]].objpath) &&
+                                !compile_one_tcc(m, csrc, tcc_err)) {
+                                tcc_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    ProgressStep step(cat("compiling ", missing.size(), " shards (libtcc)"));
+                    string csrc;
+                    for (size_t m = 0; m < missing.size(); m++)
+                        if (!compile_one_tcc(m, csrc, tcc_err)) { tcc_ok = false; break; }
+                }
+            }
+            if (timings)
+                timings->compile_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_comp0).count();
+
+            if (tcc_ok) {
+                vector<string> objects;
+                objects.reserve(jobs.size() + 2);
+                for (auto &j : jobs) objects.push_back(j.objpath);
+                objects.push_back(rtobj);
+                std::error_code ec;
+                auto exedirpath = filesystem::path(exe).parent_path();
+                if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
+                auto t_link0 = chrono::steady_clock::now();
+                if (nativersps.empty() && !getenv("GOOSE_NO_TCC_EXE")) {
+                    string exe_err;
+                    if (CompileJitExecutable("", objects, tcc_libpath, exe, opts.debug, builddir, exe_err)) {
+                        if (timings)
+                            timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
+                        fprintf(msgs, "built %s\n", exe.c_str());
+                        return 0;
+                    }
+                    tcc_err = exe_err;
+                    if (opts.verbose)
+                        ProgressPrint(cat("libtcc direct link fallback (", exe_err, ")"));
+                }
+                #ifdef __linux__
+                    // On Linux, TinyCC ELF objects link cleanly via the system linker even
+                    // with native packages or GOOSE_NO_TCC_EXE.
+                    if (!ensure_tc()) return 1;
+                    Builder b { tc, opts, msgs };
+                    auto support = cat(tcc_libpath, "/libtcc1.a");
+                    if (PathExists(support)) objects.push_back(support);
+                    if (!b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+                    if (timings)
+                        timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
+                    fprintf(msgs, "built %s\n", exe.c_str());
+                    return 0;
+                #endif
+            }
+            if (opts.verbose && !tcc_err.empty())
+                ProgressPrint(cat("libtcc --fast fallback to system toolchain: ", tcc_err));
+            // Reset hash timer before falling through to system toolchain compilation.
+            t_hash0 = chrono::steady_clock::now();
+        }
+    }
+
+    if (!ensure_tc()) return 1;
+    Builder b { tc, opts, msgs };
+    auto rtobj = RuntimeObject(b);
+    if (rtobj.empty()) return 1;
+
+    auto objext = tc.style == "msvc" ? "obj" : "o";
+    string cfgtag = cat(tc.id, "-", opts.debug ? "debug" : (opts.fast ? "fast" : "release"),
+                        opts.shared ? "-pic" : "");
+    string cachebase, common_hash;
+    vector<ShardJob> jobs;
+    vector<size_t> missing;
+    prepare_shards(cfgtag, objext, cachebase, common_hash, jobs, missing);
+
+    // Write gs_shard_common.h only when its content changes (avoids gratuitous mtime churn
+    // and never collides with a user header named common.h).
+    auto common_path = cat(builddir, "/gs_shard_common.h");
+    auto common_hash_path = cat(builddir, "/gs_shard_common.hash");
+    {
+        string prev;
+        if (!LoadFile(common_hash_path, prev) || prev != common_hash) {
+            if (!WriteFileAtomic(common_path, sp.common_h))
+                throw CompileError { cat("cannot write ", common_path) };
+            WriteFileAtomic(common_hash_path, common_hash);
+        }
+    }
+    if (timings)
+        timings->hash_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_hash0).count();
+
+    if (opts.verbose)
+        fprintf(msgs, "shards: %zu total, %zu cached, %zu to compile (%s)\n",
+                jobs.size(), jobs.size() - missing.size(), missing.size(), tc.name.c_str());
+
     auto t_comp0 = chrono::steady_clock::now();
     if (!missing.empty()) {
         std::error_code ec;
         filesystem::create_directories(filesystem::path(cachebase), ec);
-        bool try_tcc_bundle = use_tcc_obj && !opts.shared && !opts.dryrun &&
-            (missing.size() > 8
-#ifdef __linux__
-             || (missing.size() == jobs.size() && nativersps.empty() && !getenv("GOOSE_NO_TCC_EXE"))
-#endif
-            );
-        if (try_tcc_bundle) {
-            // V-compiler cold --fast steal: bundle all missing shards into ONE single
-            // libtcc compile (parses sp.common_h once instead of N times).
-            // When no external native package archives are needed on Linux, try in-process
-            // TCC_OUTPUT_EXE directly (skips disk .o write and external linker fork!).
-            bool has_main = false;
-            size_t total_bytes = sp.common_h.size() + 64;
-            for (auto idx : missing) {
-                if (jobs[idx].is_main) has_main = true;
-                total_bytes += jobs[idx].body.size() + 2;
-            }
-            string csrc;
-            csrc.reserve(total_bytes);
-            if (has_main) csrc += "#define GS_MAIN_TU 1\n";
-            csrc += sp.common_h;
-            csrc += "\n";
-            const string inc = "#include \"gs_shard_common.h\"\n";
-            const string maindef = "#define GS_MAIN_TU 1\n";
-            for (auto idx : missing) {
-                auto body = jobs[idx].body;
-                if (jobs[idx].is_main) {
-                    if (body.rfind(maindef, 0) == 0) body.remove_prefix(maindef.size());
-                    auto p = body.find(inc);
-                    if (p != string_view::npos) {
-                        csrc.append(body.data(), p);
-                        csrc.append(body.data() + p + inc.size(), body.size() - p - inc.size());
-                    } else {
-                        csrc.append(body.data(), body.size());
-                    }
-                } else {
-                    csrc.append(body.data(), body.size());
-                }
-                csrc += "\n";
-            }
-            filesystem::create_directories(filesystem::path(builddir), ec);
-            if (nativersps.empty() && !getenv("GOOSE_NO_TCC_EXE")) {
-                auto exedirpath = filesystem::path(exe).parent_path();
-                if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
-                vector<string> extra_objs;
-                for (size_t i = 0; i < jobs.size(); i++)
-                    if (hit[i]) extra_objs.push_back(jobs[i].objpath);
-                extra_objs.push_back(rtobj);
-                string exe_err;
-                bool linked_exe = false;
-                {
-                    ProgressStep step(cat("compiling ", missing.size(), " shards as 1 TU (libtcc)"));
-                    linked_exe = CompileJitExecutable(csrc, extra_objs, tcc_libpath, exe, opts.debug, builddir, exe_err);
-                }
-                if (linked_exe) {
-                    if (timings) timings->compile_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_comp0).count();
-                    fprintf(msgs, "built %s\n", exe.c_str());
-                    return 0;
-                }
-                if (opts.verbose)
-                    ProgressPrint(cat("libtcc direct link fallback (", exe_err, "); using ", tc.name));
-            }
-            ProgressStep step(cat("compiling ", missing.size(), " shards as 1 TU (libtcc)"));
-            fast_bundle_obj = cat(builddir, "/fast_bundle.", objext);
-            auto tmp = cat(fast_bundle_obj, ".", nonce, ".tmp.", objext);
-            string err;
-            if (!CompileJitObject(csrc, tcc_libpath, tmp, opts.debug, builddir, err)) {
-                filesystem::remove(filesystem::path(tmp), ec);
-                ProgressPrint(cat("compiling fast bundle failed:\n", err));
-                return 1;
-            }
-            if (!publish_obj(tmp, fast_bundle_obj)) {
-                ProgressPrint(cat("publishing ", fast_bundle_obj, " failed"));
-                return 1;
-            }
-        } else if (use_tcc_obj) {
-            // Warm incremental --fast: compile only the <= 8 changed shards in-process via libtcc.
-            ProgressStep step(cat("compiling ", missing.size(), " shards (libtcc)"));
-            for (size_t m = 0; m < missing.size(); m++) {
-                auto &j = jobs[missing[m]];
-                filesystem::create_directories(filesystem::path(j.objpath).parent_path(), ec);
-                string csrc;
-                if (j.is_main) {
-                    auto inc = string("#include \"gs_shard_common.h\"\n");
-                    auto p = j.body.find(inc);
-                    if (p != string::npos)
-                        csrc = cat(j.body.substr(0, p), sp.common_h, "\n",
-                                   j.body.substr(p + inc.size()));
-                    else
-                        csrc = cat(sp.common_h, "\n", j.body);
-                } else {
-                    csrc = cat(sp.common_h, "\n", j.body);
-                }
-                auto tmp = cat(j.objpath, ".", nonce, ".", m, ".tmp.", objext);
-                string err;
-                if (!CompileJitObject(csrc, tcc_libpath, tmp, opts.debug, builddir, err)) {
-                    filesystem::remove(filesystem::path(tmp), ec);
-                    ProgressPrint(cat("compiling ", j.stem, " failed:\n", err));
-                    return 1;
-                }
-                if (!publish_obj(tmp, j.objpath)) {
-                    ProgressPrint(cat("publishing ", j.objpath, " failed"));
-                    return 1;
-                }
-            }
-        } else {
-            // Parallel compilation across CPU cores via the system C compiler.
-            ProgressStep step(cat("compiling ", missing.size(), " shards"));
-            atomic<size_t> next { 0 };
-            atomic<bool> failed { false };
-            unsigned nthreads = std::max(1u, std::thread::hardware_concurrency());
-            nthreads = (unsigned)std::min<size_t>(nthreads, missing.size());
-            vector<std::thread> pool;
-            pool.reserve(nthreads);
-            for (unsigned t = 0; t < nthreads; t++) {
-                pool.emplace_back([&, t] {
-                    try {
-                        for (;;) {
-                            auto k = next.fetch_add(1);
-                            if (k >= missing.size() || failed.load()) break;
-                            auto &j = jobs[missing[k]];
-                            std::error_code tec;
-                            filesystem::create_directories(filesystem::path(j.objpath).parent_path(), tec);
-                            auto cpath = cat(builddir, "/", j.stem, ".c");
-                            string csrc = j.is_main ? string(j.body) : cat("#include \"gs_shard_common.h\"\n", j.body);
-                            if (!WriteFileAtomic(cpath, csrc)) { failed = true; break; }
-                            auto tmp = cat(j.objpath, ".", nonce, ".", t, ".tmp.", objext);
-                            auto log = cat(builddir, "/", j.stem, ".log");
-                            if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, {},
-                                                 "", false)) {
-                                filesystem::remove(filesystem::path(tmp), tec);
-                                failed = true;
-                                break;
-                            }
-                            if (!publish_obj(tmp, j.objpath)) {
-                                failed = true;
-                                break;
-                            }
+        // Parallel compilation across CPU cores via the system C compiler.
+        ProgressStep step(cat("compiling ", missing.size(), " shards"));
+        atomic<size_t> next { 0 };
+        atomic<bool> failed { false };
+        unsigned nthreads = std::max(1u, std::thread::hardware_concurrency());
+        nthreads = (unsigned)std::min<size_t>(nthreads, missing.size());
+        vector<std::thread> pool;
+        pool.reserve(nthreads);
+        for (unsigned t = 0; t < nthreads; t++) {
+            pool.emplace_back([&, t] {
+                try {
+                    for (;;) {
+                        auto k = next.fetch_add(1);
+                        if (k >= missing.size() || failed.load()) break;
+                        auto &j = jobs[missing[k]];
+                        std::error_code tec;
+                        filesystem::create_directories(filesystem::path(j.objpath).parent_path(), tec);
+                        auto cpath = cat(builddir, "/", j.stem, ".c");
+                        string csrc = j.is_main ? string(j.body) : cat("#include \"gs_shard_common.h\"\n", j.body);
+                        if (!WriteFileAtomic(cpath, csrc)) { failed = true; break; }
+                        auto tmp = cat(j.objpath, ".", nonce, ".", t, ".tmp.", objext);
+                        auto log = cat(builddir, "/", j.stem, ".log");
+                        if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, {},
+                                             "", false)) {
+                            filesystem::remove(filesystem::path(tmp), tec);
+                            failed = true;
+                            break;
                         }
-                    } catch (...) {
-                        failed = true;
+                        if (!publish_obj(tmp, j.objpath)) {
+                            failed = true;
+                            break;
+                        }
                     }
-                });
-            }
-            for (auto &th : pool) th.join();
-            if (failed.load()) return 1;
+                } catch (...) {
+                    failed = true;
+                }
+            });
         }
+        for (auto &th : pool) th.join();
+        if (failed.load()) return 1;
     }
     if (timings) timings->compile_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_comp0).count();
 
     vector<string> objects;
-    if (!fast_bundle_obj.empty()) {
-        objects.reserve(jobs.size() - missing.size() + 3);
-        objects.push_back(fast_bundle_obj);
-        for (size_t i = 0; i < jobs.size(); i++)
-            if (hit[i]) objects.push_back(jobs[i].objpath);
-    } else {
-        objects.reserve(jobs.size() + 2);
-        for (auto &j : jobs) objects.push_back(j.objpath);
-    }
+    objects.reserve(jobs.size() + 2);
+    for (auto &j : jobs) objects.push_back(j.objpath);
     objects.push_back(rtobj);
 
     if (!opts.dryrun) {
@@ -616,28 +782,6 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
         if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
     }
     auto t_link0 = chrono::steady_clock::now();
-#ifdef __linux__
-    if (use_tcc_obj && fast_bundle_obj.empty() && !opts.shared && !opts.dryrun &&
-        nativersps.empty() && !getenv("GOOSE_NO_TCC_EXE")) {
-        string exe_err;
-        if (CompileJitExecutable("", objects, tcc_libpath, exe, opts.debug, builddir, exe_err)) {
-            if (timings) timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
-            fprintf(msgs, "built %s\n", exe.c_str());
-            return 0;
-        }
-        if (opts.verbose)
-            ProgressPrint(cat("libtcc warm link fallback (", exe_err, "); using ", tc.name));
-    }
-#endif
-    if (use_tcc_obj && tc.style != "msvc") {
-        #ifdef _WIN32
-            auto support = cat(tcc_libpath, "/lib/libtcc1.a");
-            if (!PathExists(support)) support = cat(tcc_libpath, "/libtcc1.a");
-        #else
-            auto support = cat(tcc_libpath, "/libtcc1.a");
-        #endif
-        if (PathExists(support)) objects.push_back(support);
-    }
     if (!b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
     if (timings) timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());

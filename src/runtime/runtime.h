@@ -897,7 +897,12 @@ static uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) {
    range take the wrap, out of line. */
 static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
     if (!(d > -INFINITY && d < INFINITY)) return 0;
+#if defined(__TINYC__) && defined(_WIN32)
+    double td = d >= 0.0 ? floor(d) : ceil(d);
+    d = fmod(td, 18446744073709551616.0);
+#else
     d = fmod(trunc(d), 18446744073709551616.0);
+#endif
     if (d < 0) d += 18446744073709551616.0;
     return (int64_t)(uint64_t)d;
 }

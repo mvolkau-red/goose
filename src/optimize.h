@@ -259,8 +259,24 @@ struct Optimizer {
         ast.ForEachRootTree([&](Node *n) { ReachTree(n); });
     }
 
+    bool prune_dead = false;
+
     void ReachTree(Node *n) {
         if (!n) return;
+        if (prune_dead) {
+            if (auto b = Is<Block>(n)) {
+                for (size_t i = 0; i < b->stmts.size(); i++) {
+                    if (Jumps(b->stmts[i])) {
+                        b->stmts.resize(i + 1);
+                        if (b->tail) {
+                            b->tail = nullptr;
+                            b->exprtype = ast.voidtype;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         if (auto c = Is<Call>(n)) {
             if (c->spec) {
                 if (c->builtin < 0) c->spec->uses++;  // thread_spawn is not a call site.
@@ -611,11 +627,19 @@ struct Optimizer {
     // ------------------------------------------------------------------
     // Driver: constructing the Optimizer runs the whole pass.
 
-    Optimizer(Ast &_ast, int level) : ast(_ast) {
+    Optimizer(Ast &_ast, int level, bool fast = false) : ast(_ast) {
         switch (level) {
             case 0:  nc = 0;  ncu = 0;  break;
             case 1:  nc = 8;  ncu = 48; break;
             default: nc = 16; ncu = 96; break;
+        }
+        // Under `--fast` (-O0, no --specs), CodeGen only needs live-spec discovery
+        // and dead-statement truncation after hard jumps (Jumps); skip Analyze,
+        // folding/propagation maps, Scan, second ReachRoots, and ShapeLoops.
+        if (fast && level == 0) {
+            prune_dead = true;
+            ReachRoots();
+            return;
         }
         // Reachability and use counts from the roots.
         ReachRoots();

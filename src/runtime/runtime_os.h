@@ -676,7 +676,7 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         return -1;
     }
     CloseHandle(pi.hThread);
-    uint64_t deadline = timeout_ms > 0 ? GetTickCount64() + (uint64_t)timeout_ms : 0;
+    uint64_t deadline = timeout_ms > 0 ? gs_win_tick64() + (uint64_t)timeout_ms : 0;
     int timed_out = 0;
     uint8_t buf[8192];
     for (;;) {
@@ -696,7 +696,7 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         }
         DWORD wr = WaitForSingleObject(pi.hProcess, any ? 0 : 2);
         if (wr == WAIT_OBJECT_0) break;
-        if (timeout_ms > 0 && GetTickCount64() >= deadline) {
+        if (timeout_ms > 0 && gs_win_tick64() >= deadline) {
             TerminateProcess(pi.hProcess, 1);
             WaitForSingleObject(pi.hProcess, 2000);
             timed_out = 1;
@@ -1054,7 +1054,14 @@ GS_API uint64_t gs_os_mmap_open(sl_u8 path, int64_t *len_out) {
                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fh == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER li;
+#ifdef __TINYC__
+    DWORD fhi = 0, flo = GetFileSize(fh, &fhi);
+    if (flo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) { CloseHandle(fh); return 0; }
+    li.LowPart = flo;
+    li.HighPart = (LONG)fhi;
+#else
     if (!GetFileSizeEx(fh, &li)) { CloseHandle(fh); return 0; }
+#endif
     if (li.QuadPart == 0) {
         CloseHandle(fh);
         if (len_out) *len_out = 0;
@@ -1444,7 +1451,11 @@ GS_API void gs_ct_emit(sl_u8 s) {
 
 /* fgetc takes the stream's lock for every byte; read_line takes it once
    per line and reads the bytes without it. */
-#ifdef _WIN32
+#if defined(_WIN32) && defined(__TINYC__)
+#define gs_os_lock_stdin() ((void)0)
+#define gs_os_unlock_stdin() ((void)0)
+#define gs_os_getc_stdin() fgetc(stdin)
+#elif defined(_WIN32)
 #define gs_os_lock_stdin() _lock_file(stdin)
 #define gs_os_unlock_stdin() _unlock_file(stdin)
 #define gs_os_getc_stdin() _getc_nolock(stdin)
