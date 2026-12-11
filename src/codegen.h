@@ -336,6 +336,7 @@ struct CodeGen {
     // Library code inlined into the program's is anchored at the call
     // already (Inliner::AtCallSite).
     map<string, string> filerefs;
+    vector<string> fileidx_refs; // O(1) fast cache indexed by fileidx when no #insert linemap exists
     map<pair<int, int>, string> locrefs;
 
     // Where line l is for a person: the file and line a `//#line` in the text a #run
@@ -345,8 +346,14 @@ struct CodeGen {
         auto [f, ln] = ast.PlaceOf(l.fileidx, l.line);
         return { string(f), ln };
     }
-    string FileRef(Line l) {
-        auto f = PlaceOf(l).first;
+    const string &FileRef(Line l) {
+        bool fast = l.fileidx >= 0 && l.fileidx < (int)ast.sources.size() &&
+                    (ast.linemaps.empty() || !ast.linemaps.count(l.fileidx));
+        if (fast) {
+            if (fileidx_refs.size() <= (size_t)l.fileidx) fileidx_refs.resize(ast.sources.size());
+            if (!fileidx_refs[l.fileidx].empty()) return fileidx_refs[l.fileidx];
+        }
+        auto f = fast ? ast.sources[l.fileidx].first : PlaceOf(l).first;
         auto it = filerefs.find(f);
         if (it == filerefs.end()) {
             auto key = f;
@@ -355,12 +362,21 @@ struct CodeGen {
             Append(data, "static const char ", name, "[] = ", CStr(f), ";\n");
             it = filerefs.emplace(key, name).first;
         }
+        if (fast) fileidx_refs[l.fileidx] = it->second;
         return it->second;
     }
     bool AtCaller(Line l) { return curinfo && curinfo->located && ast.StdlibFile(l.fileidx); }
     string LocFile(Line l) { return AtCaller(l) ? string("gs_at->file") : FileRef(l); }
-    string LocLine(Line l) { return AtCaller(l) ? string("gs_at->line") : cat(PlaceOf(l).second); }
-    string LocArgs(Line l) { return cat(LocFile(l), ", ", LocLine(l)); }
+    int PlaceLine(Line l) {
+        if (l.fileidx < 0 || l.fileidx >= (int)ast.sources.size()) return l.line;
+        if (ast.linemaps.empty() || !ast.linemaps.count(l.fileidx)) return l.line;
+        return ast.PlaceOf(l.fileidx, l.line).second;
+    }
+    string LocLine(Line l) { return AtCaller(l) ? string("gs_at->line") : cat(PlaceLine(l)); }
+    string LocArgs(Line l) {
+        if (AtCaller(l)) return "gs_at->file, gs_at->line";
+        return cat(FileRef(l), ", ", PlaceLine(l));
+    }
     // What a call at l hands a callee that takes its caller's location.
     string CallerLoc(Line l) {
         if (AtCaller(l)) return "gs_at";
@@ -369,7 +385,7 @@ struct CodeGen {
         if (it == locrefs.end()) {
             auto file = FileRef(l);
             auto name = Unique(cat("gs_loc", locrefs.size()));
-            Append(data, "static const gs_loc ", name, " = { ", file, ", ", PlaceOf(l).second, " };\n");
+            Append(data, "static const gs_loc ", name, " = { ", file, ", ", PlaceLine(l), " };\n");
             it = locrefs.emplace(key, name).first;
         }
         return cat("&", it->second);
@@ -1029,7 +1045,7 @@ struct CodeGen {
     string ExpandTopMarkers1(const string &b, TopCachePlan &plan, vector<bool> &lenok, bool &clean);
     string HoistAggregateDecls(string &b);
     vector<string> BraceFields(const string &ct);
-    static vector<string> SplitBraceInit(const string &init);
+    static vector<string> SplitBraceInit(string_view init);
     void PushSc(int kind);
     void EmitRestores(const CScope &s);
     void PopSc();
@@ -1674,7 +1690,7 @@ struct CodeGen {
     // avoiding address-taken stack spills in callers and pointer reloads in
     // nested functions and `par for` thunks.
     static bool FvByValue(const VarDef *fv) {
-        if (!fv || fv->isvar || fv->reusable || fv->refwrite || fv->isglobal || !fv->type)
+        if (!fv || fv->isvar || fv->assigned_after || fv->addrtaken || fv->reusable || fv->refwrite || fv->isglobal || !fv->type)
             return false;
         auto k = fv->type->kind;
         if (k == TY_INT) return fv->type->intstorage != IS_VARINT;

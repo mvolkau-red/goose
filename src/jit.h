@@ -181,6 +181,95 @@ inline bool CompileJitObject(const string &csrc, const string &libpath, const st
     return ok;
 }
 
+// Compiles `csrc` and links `extra_objs` directly into a native Linux ELF executable
+// in-process via vendored TinyCC (`TCC_OUTPUT_EXE`), avoiding an external linker fork.
+// Returns false on any link incompatibility so the caller can fall back cleanly to b.Link.
+inline bool CompileJitExecutable(const string &csrc, const vector<string> &extra_objs,
+                                 const string &libpath, const string &exepath,
+                                 bool debug, const string &incdir, string &err) {
+    #if !defined(__linux__)
+        (void)csrc; (void)extra_objs; (void)libpath; (void)exepath; (void)debug; (void)incdir;
+        err = "TCC_OUTPUT_EXE is only supported on Linux ELF hosts";
+        return false;
+    #else
+        static const char *crt_dirs[] = {
+            #if defined(__x86_64__)
+                "/usr/lib/x86_64-linux-gnu",
+            #elif defined(__aarch64__)
+                "/usr/lib/aarch64-linux-gnu",
+            #endif
+            "/usr/lib64",
+            "/usr/lib",
+        };
+        auto file_exists = [](const string &p) {
+            std::error_code ec;
+            return filesystem::exists(filesystem::path(p), ec);
+        };
+        string crtdir;
+        for (auto d : crt_dirs) {
+            if (file_exists(cat(d, "/crt1.o")) &&
+                file_exists(cat(d, "/crti.o")) &&
+                file_exists(cat(d, "/crtn.o"))) {
+                crtdir = d;
+                break;
+            }
+        }
+        if (crtdir.empty()) { err = "libtcc: cannot locate Linux CRT objects"; return false; }
+        string diags;
+        auto s = tcc_new();
+        if (!s) { err = "libtcc: out of memory"; return false; }
+        tcc_set_error_func(s, &diags, JitDiag);
+        tcc_set_lib_path(s, libpath.c_str());
+        tcc_set_options(s, "-nostdinc -nostdlib");
+        if (debug) tcc_set_options(s, "-g1dwarf");
+        tcc_add_sysinclude_path(s, cat(libpath, "/goose/include").c_str());
+        tcc_add_sysinclude_path(s, cat(libpath, "/include").c_str());
+        if (!incdir.empty()) tcc_add_include_path(s, incdir.c_str());
+        tcc_add_library_path(s, crtdir.c_str());
+        tcc_add_library_path(s, "/usr/lib");
+        tcc_add_library_path(s, "/lib");
+        auto support = cat(libpath, "/libtcc1.a");
+        bool ok = tcc_set_output_type(s, TCC_OUTPUT_EXE) == 0 &&
+                  tcc_add_file(s, cat(crtdir, "/crt1.o").c_str()) == 0 &&
+                  tcc_add_file(s, cat(crtdir, "/crti.o").c_str()) == 0;
+        if (ok && !csrc.empty()) ok = tcc_compile_string(s, csrc.c_str()) == 0;
+        if (ok) {
+            for (auto &obj : extra_objs) {
+                if (tcc_add_file(s, obj.c_str()) != 0) { ok = false; break; }
+            }
+        }
+        if (ok && file_exists(support)) ok = tcc_add_file(s, support.c_str()) == 0;
+        // GCC-compiled runtime.o may reference libgcc helpers (e.g. __popcountdi2).
+        if (ok) {
+            auto lgccs = cat(crtdir, "/libgcc_s.so.1");
+            if (!file_exists(lgccs) && crtdir.rfind("/usr/", 0) == 0)
+                lgccs = cat("/lib/", crtdir.substr(5), "/libgcc_s.so.1");
+            if (file_exists(lgccs)) ok = tcc_add_file(s, lgccs.c_str()) == 0;
+        }
+        if (ok) ok = tcc_add_library(s, "m") == 0 &&
+                     tcc_add_library(s, "pthread") == 0 &&
+                     tcc_add_library(s, "dl") == 0 &&
+                     tcc_add_library(s, "c") == 0 &&
+                     tcc_add_file(s, cat(crtdir, "/crtn.o").c_str()) == 0;
+        auto tmp = cat(exepath, ".tcc.", RandomHex16(), ".tmp");
+        if (ok) ok = tcc_output_file(s, tmp.c_str()) == 0;
+        tcc_delete(s);
+        if (ok) {
+            if (RenamePath(tmp, exepath)) {
+                std::error_code remec;
+                filesystem::remove(filesystem::path(tmp), remec);
+                ok = false;
+                if (diags.empty()) diags = "libtcc: failed to publish executable";
+            }
+        } else {
+            std::error_code remec;
+            filesystem::remove(filesystem::path(tmp), remec);
+        }
+        if (!ok) err = diags.empty() ? "libtcc: executable link failed" : diags;
+        return ok;
+    #endif
+}
+
 // Calls the main of a program CompileJit compiled, returning what it returned
 // or exited with, and frees it. `progargs` become the program's argv after
 // argv[0].

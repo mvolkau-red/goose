@@ -1180,7 +1180,6 @@ GOOSE_IMPL Node *IfExpr::Cp1(Inliner &inl) const {
 GOOSE_IMPL Node *TryExpr::Cp1(Inliner &inl) const {
     if (lowered) return inl.CpBlock(lowered);
     auto c = inl.ast.New<TryExpr>(line, inl.Cp(expr), dflt ? inl.Cp(dflt) : nullptr, kind);
-    c->mapped_newline = mapped_newline;
     c->ns = ns;
     return c;
 }

@@ -191,7 +191,6 @@ GOOSE_IMPL Node *IfExpr::Clone1(Ast &ast) const {
 
 GOOSE_IMPL Node *TryExpr::Clone1(Ast &ast) const {
     auto c = ast.New<TryExpr>(line, expr->Clone(ast), CloneOrNull(ast, dflt), kind);
-    c->mapped_newline = mapped_newline;
     c->ns = ns;
     return c;
 }
@@ -486,7 +485,7 @@ GOOSE_IMPL Node *AliasDecl::Clone1(Ast &ast) const { return ast.New<AliasDecl>(l
 
 #define CH(c) if (c) f(c)
 
-GOOSE_IMPL void ArmChildren(const vector<MatchArm> &arms, const function<void(Node *)> &f) {
+GOOSE_IMPL void ArmChildren(const vector<MatchArm> &arms, NodeVisitor f) {
     for (auto &arm : arms) {
         CH(arm.expansion);
         for (auto &pi : arm.pat.items) {
@@ -498,23 +497,23 @@ GOOSE_IMPL void ArmChildren(const vector<MatchArm> &arms, const function<void(No
     }
 }
 
-GOOSE_IMPL void ConstFor::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void ConstFor::Children(NodeVisitor f) const {
     for (auto c : constants) f(c);
     CH(body);
     for (auto &fi : inits) f(fi.val);
     ArmChildren(arms, f);
 }
 
-GOOSE_IMPL void ConstQuery::Children(const function<void(Node *)> &f) const { CH(resolved); }
+GOOSE_IMPL void ConstQuery::Children(NodeVisitor f) const { CH(resolved); }
 
-GOOSE_IMPL void StrInterp::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void StrInterp::Children(NodeVisitor f) const {
     if (lowered) { f(lowered); return; }
     for (auto h : holes) f(h);
 }
 
-GOOSE_IMPL void ConstAssert::Children(const function<void(Node *)> &f) const { f(cond); }
+GOOSE_IMPL void ConstAssert::Children(NodeVisitor f) const { f(cond); }
 
-GOOSE_IMPL void ConstIf::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void ConstIf::Children(NodeVisitor f) const {
     for (auto &br : branches) {
         CH(br.cond);
         CH(br.body);
@@ -523,47 +522,47 @@ GOOSE_IMPL void ConstIf::Children(const function<void(Node *)> &f) const {
     }
 }
 
-GOOSE_IMPL void IntLit::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void FltLit::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void BoolLit::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void NullLit::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void SelfRef::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void StrLit::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void Ident::Children(const function<void(Node *)> &f) const { CH(constresolved); }
-GOOSE_IMPL void Continue::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void Defer::Children(const function<void(Node *)> &f) const { f(body); }
-GOOSE_IMPL void FnDecl::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void StructDecl::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void EnumDecl::Children(const function<void(Node *)> &) const {}
-GOOSE_IMPL void AliasDecl::Children(const function<void(Node *)> &) const {}
+GOOSE_IMPL void IntLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void FltLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void BoolLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void NullLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void SelfRef::Children(NodeVisitor) const {}
+GOOSE_IMPL void StrLit::Children(NodeVisitor) const {}
+GOOSE_IMPL void Ident::Children(NodeVisitor f) const { CH(constresolved); }
+GOOSE_IMPL void Continue::Children(NodeVisitor) const {}
+GOOSE_IMPL void Defer::Children(NodeVisitor f) const { f(body); }
+GOOSE_IMPL void FnDecl::Children(NodeVisitor) const {}
+GOOSE_IMPL void StructDecl::Children(NodeVisitor) const {}
+GOOSE_IMPL void EnumDecl::Children(NodeVisitor) const {}
+GOOSE_IMPL void AliasDecl::Children(NodeVisitor) const {}
 
-GOOSE_IMPL void ArrayLit::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void ArrayLit::Children(NodeVisitor f) const {
     for (auto e : elems) f(e);
     CH(fillval);
     CH(fillcount);
     CH(capexpr);
 }
 
-GOOSE_IMPL void StructLit::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void StructLit::Children(NodeVisitor f) const {
     for (auto &fi : inits) f(fi.val);
 }
 
-GOOSE_IMPL void StructUpdate::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void StructUpdate::Children(NodeVisitor f) const {
     if (lowered) { f(lowered); return; }
     for (auto &fi : inits) f(fi.val);
     f(base);
 }
 
-GOOSE_IMPL void Unary::Children(const function<void(Node *)> &f) const { f(child); }
+GOOSE_IMPL void Unary::Children(NodeVisitor f) const { f(child); }
 
-GOOSE_IMPL void Binary::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Binary::Children(NodeVisitor f) const {
     f(left);
     f(right);
 }
 
-GOOSE_IMPL void Dot::Children(const function<void(Node *)> &f) const { f(obj); }
+GOOSE_IMPL void Dot::Children(NodeVisitor f) const { f(obj); }
 
-GOOSE_IMPL void Call::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Call::Children(NodeVisitor f) const {
     if (lowered) {
         f(lowered);
         return;
@@ -573,65 +572,65 @@ GOOSE_IMPL void Call::Children(const function<void(Node *)> &f) const {
     CH((Node *)trailing);
 }
 
-GOOSE_IMPL void Index::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Index::Children(NodeVisitor f) const {
     f(obj);
     f(idx);
 }
 
-GOOSE_IMPL void SliceExpr::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void SliceExpr::Children(NodeVisitor f) const {
     f(obj);
     CH(lo);
     CH(hi);
 }
 
-GOOSE_IMPL void AsCast::Children(const function<void(Node *)> &f) const { f(child); }
+GOOSE_IMPL void AsCast::Children(NodeVisitor f) const { f(child); }
 
-GOOSE_IMPL void RangeExpr::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void RangeExpr::Children(NodeVisitor f) const {
     f(lo);
     f(hi);
 }
 
-GOOSE_IMPL void Block::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Block::Children(NodeVisitor f) const {
     for (auto st : stmts) f(st);
     CH(tail);
 }
 
-GOOSE_IMPL void IfExpr::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void IfExpr::Children(NodeVisitor f) const {
     f(cond);
     f(thenb);
     CH(elseb);
 }
 
-GOOSE_IMPL void TryExpr::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void TryExpr::Children(NodeVisitor f) const {
     if (lowered) { f(lowered); return; }
     f(expr);
     CH(dflt);
 }
 
-GOOSE_IMPL void MatchExpr::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void MatchExpr::Children(NodeVisitor f) const {
     f(scrutinee);
     ArmChildren(arms, f);
 }
 
-GOOSE_IMPL void EarlyBlock::Children(const function<void(Node *)> &f) const { f(body); }
+GOOSE_IMPL void EarlyBlock::Children(NodeVisitor f) const { f(body); }
 
-GOOSE_IMPL void InlineBlock::Children(const function<void(Node *)> &f) const { f(body); }
+GOOSE_IMPL void InlineBlock::Children(NodeVisitor f) const { f(body); }
 
-GOOSE_IMPL void While::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void While::Children(NodeVisitor f) const {
     f(cond);
     f(body);
 }
 
-GOOSE_IMPL void LoopExpr::Children(const function<void(Node *)> &f) const { f(body); }
+GOOSE_IMPL void LoopExpr::Children(NodeVisitor f) const { f(body); }
 
-GOOSE_IMPL void ForLoop::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void ForLoop::Children(NodeVisitor f) const {
     f(iter);
     f(body);
 }
 
 // A coroutine's return stores its values (TypeCheck::CheckCoroReturn):
 // each is then the right-hand side of one of `stores`.
-GOOSE_IMPL void Return::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Return::Children(NodeVisitor f) const {
     if (finishes) {
         for (auto s : stores) f(s);
         return;
@@ -639,8 +638,8 @@ GOOSE_IMPL void Return::Children(const function<void(Node *)> &f) const {
     for (auto v : vals) f(v);
 }
 
-GOOSE_IMPL void Break::Children(const function<void(Node *)> &f) const { CH(val); }
-GOOSE_IMPL void Yield::Children(const function<void(Node *)> &f) const { CH(val); }
+GOOSE_IMPL void Break::Children(NodeVisitor f) const { CH(val); }
+GOOSE_IMPL void Yield::Children(NodeVisitor f) const { CH(val); }
 
 // Whether the code under n has a yield: a suspension point, across which a
 // C local of the resume function keeps nothing.
@@ -652,18 +651,18 @@ GOOSE_IMPL bool HasYield(const Node *n) {
     return found;
 }
 
-GOOSE_IMPL void FunVal::Children(const function<void(Node *)> &f) const { f(body); }
+GOOSE_IMPL void FunVal::Children(NodeVisitor f) const { f(body); }
 
-GOOSE_IMPL void VarDecl::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void VarDecl::Children(NodeVisitor f) const {
     for (auto i : inits) f(i);
 }
 
-GOOSE_IMPL void Assign::Children(const function<void(Node *)> &f) const {
+GOOSE_IMPL void Assign::Children(NodeVisitor f) const {
     f(lval);
     f(rhs);
 }
 
-GOOSE_IMPL void IncDec::Children(const function<void(Node *)> &f) const { f(lval); }
+GOOSE_IMPL void IncDec::Children(NodeVisitor f) const { f(lval); }
 
 #undef CH
 
@@ -673,7 +672,7 @@ GOOSE_IMPL void IncDec::Children(const function<void(Node *)> &f) const { f(lval
 // the optimizer's, BCE's, codegen's -- takes this in place of Children. A
 // call of a coroutine from another's body runs as the block that stands for
 // it (Call::lowered), and as nothing else.
-GOOSE_IMPL void RunChildren(Node *n, const function<void(Node *)> &f) {
+GOOSE_IMPL void RunChildren(Node *n, NodeVisitor f) {
     if (auto c = Is<Call>(n)) {
         if (c->lowered) {
             f(c->lowered);

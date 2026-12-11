@@ -436,7 +436,11 @@ struct TypeCheck {
     // The checked value of every expression that points somewhere, by node.
     flat_map<Node *, Val> nodevals;
     void RecordVal(Node *n, const Val &v) {
-        if (!v.None() || v.holderset) nodevals[n] = v;
+        if (!v.None() || v.holderset) {
+            auto before = nodevals.size();
+            nodevals[n] = v;
+            if (nodevals.size() != before) cur.recorded_nodevals.push_back(n);
+        }
     }
     // How a parent consumes an operand after its later operands ran: as its
     // value (a reference or slice, a holder's references), as a view of an
@@ -1169,10 +1173,7 @@ struct TypeCheck {
             case TY_SLICE: {
                 auto sub = Subst(t->sub);
                 if (sub == t->sub) return t;
-                auto n = ast.SliceOf(sub, t->line);
-                n->cq = t->cq;
-                n->lq = t->lq;
-                return n;
+                return ast.WithQuals(ast.SliceOf(sub, t->line), t->cq, t->lq);
             }
             case TY_REF: {
                 auto sub = Subst(t->ref->sub);
@@ -3125,6 +3126,8 @@ struct TypeCheck {
     struct BodyState {
         // The node being checked and every node it is nested in (PathEntry).
         vector<PathEntry> nodepath;
+        // Nodes this body inserted into nodevals, recycled when BodyScope exits.
+        vector<Node *> recorded_nodevals;
         // The argument print, str or format is rendering, and as which
         // builtin: its views stay live while its parts' format overloads run,
         // and so does where it lies (`renderwhere`) unless an overload takes
@@ -3188,6 +3191,7 @@ struct TypeCheck {
             tc.outerbodies.push_back(&saved);
         }
         ~BodyScope() {
+            for (auto n : tc.cur.recorded_nodevals) tc.nodevals.erase(n);
             tc.outerbodies.pop_back();
             std::swap(tc.cur, saved);
         }
@@ -3377,8 +3381,8 @@ struct TypeCheck {
     TypeCheck(Ast &_ast, bool _library = false, bool _nomain = false) : ast(_ast), library(_library), nomain(_nomain) {
         // A checked program records values for about two thirds as many
         // nodes as it parsed to, clones included, so this is the size the
-        // table grows to anyway.
-        nodevals.reserve(ast.allnodes.size());
+        // Per-body entries are recycled on BodyScope exit, so nodevals stays L1-sized.
+        nodevals.reserve(256);
         temproot = ast.NewVarDef();
         temproot->name = "<temporary>";
         temproot->istemp = true;
@@ -3386,8 +3390,7 @@ struct TypeCheck {
         fntype = ast.NewType(TY_FN, Line {});
         fntype->fn = ast.NewDetail<TypeFn>();
         u8slice = ast.SliceOf(ast.inttypes[IS_U8], Line {});
-        cu8slice = ast.SliceOf(ast.inttypes[IS_U8], Line {});
-        cu8slice->cq = true;
+        cu8slice = ast.ConstOf(u8slice);
         nulltype = ast.RefTo(ast.voidtype, Line {}, true);
         Frame f;
         frames.push_back(f);

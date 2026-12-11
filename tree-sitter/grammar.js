@@ -104,7 +104,7 @@ module.exports = grammar({
   // `return`, `from` is the keyword only where a name follows it, as the
   // compiler decides, which a regular token cannot look ahead for: there the
   // scanner reads it as one of these two.
-  externals: $ => [$.block_comment, $._return_from, $._from_name],
+  externals: $ => [$.block_comment, $._return_from, $._from_name, $._auto_semi, $._expr_semi],
 
   supertypes: $ => [$._expression, $._type],
 
@@ -163,14 +163,16 @@ module.exports = grammar({
       prec(1, alias($._trailing_call, $.call_expression)),
     ),
 
-    _top_expression_statement: $ => seq(choice($.binary_expression, $.unary_expression, $._postfix_expression, $._jump_expression), ';'),
+    _semi: $ => choice(';', $._auto_semi),
+
+    _top_expression_statement: $ => seq(choice($.binary_expression, $.unary_expression, $._postfix_expression, $._jump_expression), $._semi),
 
     platform_directive: $ => seq(
       '#',
       'platform',
       field('name', $.identifier),
       optional(seq('(', commaSep(seq(field('key', $.identifier), '=', field('value', $._expression))), ')')),
-      ';',
+      $._semi,
     ),
 
     const_if_top: $ => seq(
@@ -192,7 +194,7 @@ module.exports = grammar({
     expect_declaration: $ => seq(
       'expect',
       field('condition', $._expression),
-      ';',
+      $._semi,
     ),
 
     note: $ => prec.right(seq(
@@ -207,10 +209,10 @@ module.exports = grammar({
       optional(';'),
     )),
 
-    namespace_declaration: $ => seq('namespace', field('name', $.identifier), ';'),
+    namespace_declaration: $ => seq('namespace', field('name', $.identifier), $._semi),
 
     // `namespace g = image;`: `g::x` reads as `image::x` in this file.
-    namespace_alias: $ => seq('namespace', field('name', $.identifier), '=', field('target', $.identifier), ';'),
+    namespace_alias: $ => seq('namespace', field('name', $.identifier), '=', field('target', $.identifier), $._semi),
 
     // `import a.b;`, `import std, os, fs;`, `import .a.b;` (relative), `import name from "source";`.
     // `#import a.b;` is for the programs of `#run`s alone.
@@ -220,15 +222,15 @@ module.exports = grammar({
         seq(field('path', $.import_path), 'from', field('source', $.string_literal)),
         sep1(seq(optional('.'), field('path', $.import_path)), ','),
       ),
-      ';',
+      $._semi,
     ),
 
     import_path: $ => sep1($.identifier, '.'),
 
     // `#import_file "path" as name;` and `#import_dir "path" [as name];`.
     import_file_declaration: $ => choice(
-      seq('#', 'import_file', field('path', $.string_literal), 'as', field('name', $.identifier), ';'),
-      seq('#', 'import_dir', field('path', $.string_literal), optional(seq('as', field('name', $.identifier))), ';'),
+      seq('#', 'import_file', field('path', $.string_literal), 'as', field('name', $.identifier), $._semi),
+      seq('#', 'import_dir', field('path', $.string_literal), optional(seq('as', field('name', $.identifier))), $._semi),
     ),
 
     // `#insert #run f(args);` at file scope: the program f runs at compile
@@ -311,7 +313,7 @@ module.exports = grammar({
       field('name', $._qualified_name),
       '=',
       field('type', $._type),
-      ';',
+      $._semi,
     ),
 
     type_parameters: $ => seq('<', commaSep1($.type_parameter), '>'),
@@ -322,6 +324,7 @@ module.exports = grammar({
       optional(seq(':', field('bound', $._type))),
     ),
 
+    // Function body: block, single-expression `= expr`, or extern symbol/empty `;`.
     function_declaration: $ => seq(
       repeat($.function_modifier),
       choice('fn', 'thread_fn'),
@@ -333,8 +336,11 @@ module.exports = grammar({
       optional(seq('yield', field('yields', $._type))),
       optional(seq('resume', field('resumes', $._type))),
       repeat(choice($.contract_clause, $.const_requires_clause)),
-      // An extern's C symbol goes where its body would (contract clauses allowed either side).
-      choice(field('body', $.block), seq(optional(seq($._symbol, repeat($.contract_clause))), ';')),
+      choice(
+        field('body', $.block),
+        seq('=', field('body', $._expression), $._semi),
+        seq(optional(seq($._symbol, repeat($.contract_clause))), ';'),
+      ),
     ),
 
     // `requires` and `ensures` are keywords only after a signature.
@@ -361,11 +367,11 @@ module.exports = grammar({
       optional(seq('->', field('result', sep1($._type, ',')))),
       repeat($.contract_clause),
       optional(seq($._symbol, repeat($.contract_clause))),
-      ';',
+      $._semi,
     ),
 
     // `= "sym"` after an extern's signature: the C symbol it binds.
-    _symbol: $ => seq('=', field('symbol', $.string_literal)),
+    _symbol: $ => prec(1, seq('=', field('symbol', $.string_literal))),
 
     // `export` takes the C symbol's name, as `extern` did before the
     // symbol moved after the signature (still accepted, deprecated).
@@ -400,7 +406,7 @@ module.exports = grammar({
       sep1(field('name', choice($._qualified_name, alias('assert', $.identifier))), ','),
       optional(seq(':', field('type', $._type))),
       optional(seq(choice('=', '.='), sep1(field('value', $._expression), ','))),
-      ';',
+      $._semi,
     ),
 
     // --- Types ---
@@ -541,7 +547,16 @@ module.exports = grammar({
       $.empty_statement,
     ),
 
-    expression_statement: $ => seq(choice($._value_expression, $._jump_expression), ';'),
+    expression_statement: $ => choice(
+      seq(choice($._value_expression, $._jump_expression), ';'),
+      seq(choice(
+        $.binary_expression, $.unary_expression, $.run_expression,
+        $._primary_expression, $.call_expression, $.index_expression,
+        $.slice_expression, $.field_expression, $.cast_expression,
+        $.try_expression, alias($._try_map_expression, $.try_expression),
+        $._jump_expression,
+      ), $._expr_semi),
+    ),
 
     empty_statement: _ => ';',
 
@@ -550,20 +565,20 @@ module.exports = grammar({
       sep1(field('left', $._value_expression), ','),
       field('operator', choice(...ASSIGNMENT_OPERATORS)),
       field('right', $._expression),
-      ';',
+      $._semi,
     ),
 
     increment_statement: $ => seq(
       field('operand', $._value_expression),
       field('operator', choice('++', '--')),
-      ';',
+      $._semi,
     ),
 
     // Guards the rest of the block it is in.
     guard_statement: $ => seq(
       'guard',
       field('condition', $._expression),
-      choice(';', seq('else', field('alternative', $.block))),
+      choice($._semi, seq('else', field('alternative', $.block))),
     ),
 
     // Runs its body when the block it is in ends: a block, or one of the
@@ -573,10 +588,21 @@ module.exports = grammar({
       field('body', choice(
         $.assignment_statement,
         $.increment_statement,
-        $.expression_statement,
+        alias($._defer_expression_statement, $.expression_statement),
         $._block_ended_expression,
         prec(1, alias($._trailing_call, $.call_expression)),
       )),
+    ),
+
+    _defer_expression_statement: $ => choice(
+      seq(choice($._value_expression, $._jump_expression), ';'),
+      seq(choice(
+        $.binary_expression, $.unary_expression, $.run_expression,
+        $._primary_expression, $.call_expression, $.index_expression,
+        $.slice_expression, $.field_expression, $.cast_expression,
+        $.try_expression, alias($._try_map_expression, $.try_expression),
+        $._jump_expression,
+      ), $._auto_semi),
     ),
 
     // Compile-time expansion over fields, variants, types, or constants.
@@ -620,7 +646,7 @@ module.exports = grammar({
       'assert',
       field('condition', $._const_condition),
       optional(seq(',', field('message', $.string_literal))),
-      ';',
+      $._semi,
     ),
 
     // A condition is the expression grammar with the queries as primaries.

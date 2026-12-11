@@ -98,38 +98,12 @@ pure fn from_quote(s: const u8[:]) -> Html {
     return raw(s);
 }
 
-fn append_hole(out: u8[>..]&, v: const Html&) {
-    out.append(v.raw);
-}
-
-fn append_hole(out: u8[>..]&, v: const u8[:]) {
-    escape(out, v);
-}
-
-fn append_hole(out: u8[>..]&, v: const u8[>..]&) {
-    escape(out, v);
-}
-
-// Numeric and bool values contain no HTML metacharacters: format directly into `out`.
-fn append_hole(out: u8[>..]&, v: i64) { format(out, v); }
-fn append_hole(out: u8[>..]&, v: u64) { format(out, v); }
-fn append_hole(out: u8[>..]&, v: i32) { format(out, v); }
-fn append_hole(out: u8[>..]&, v: u32) { format(out, v); }
-fn append_hole(out: u8[>..]&, v: f64) { format(out, v); }
-fn append_hole(out: u8[>..]&, v: bool) { format(out, v); }
-
-fn append_hole<T>(out: u8[>..]&, v: const T&) {
-    var tmp: u8[>..] = [];
-    format(tmp, v);
-    escape(out, tmp);
-}
-
 // Streaming interpolation directly into an existing output buffer (zero intermediate allocation).
 fn render<A>(out: u8[>..]&, parts: (const u8[:])[:], args: A) {
     var idx: i64 = 0;
     if parts.len > 0 { out.append(parts[0]); }
     const for <N, F> in fields<A> {
-        append_hole(out, args.F);
+        ::html_append(out, args.F);
         idx += 1;
         if idx < parts.len { out.append(parts[idx]); }
     }
@@ -161,6 +135,28 @@ fn compile_html_seg(code: u8[>..]&, seg: const u8[:], depth: i64&, lit_braces: i
     var lit_start: i64 = 0;
     while i < seg.len {
         if seg[i] == '@' && (
+            (i + 5 <= seg.len && seg[i..i + 5] == "@let ") ||
+            (i + 5 <= seg.len && seg[i..i + 5] == "@var ")
+        ) {
+            // Trim indentation on the directive's own line (and a single leading newline
+            // right after `{` / another `@let` so `@let` lines emit zero HTML bytes).
+            var cut = i;
+            while cut > lit_start && (seg[cut - 1] == ' ' || seg[cut - 1] == '\t') { cut -= 1; }
+            if cut == lit_start + 1 && seg[lit_start] == '\n' { cut = lit_start; }
+            else if cut == lit_start + 2 && seg[lit_start] == '\r' && seg[lit_start + 1] == '\n' { cut = lit_start; }
+            emit_quoted_append(code, seg[lit_start..cut]);
+            var j = i + 1;
+            while j < seg.len && seg[j] != '\n' { j += 1; }
+            var stmt_end = j;
+            if stmt_end > i + 1 && seg[stmt_end - 1] == '\r' { stmt_end -= 1; }
+            while stmt_end > i + 1 && (seg[stmt_end - 1] == ' ' || seg[stmt_end - 1] == '\t') { stmt_end -= 1; }
+            code.append(seg[i + 1..stmt_end]);
+            if stmt_end > i + 1 && seg[stmt_end - 1] != ';' { code.push(';'); }
+            code.push('\n');
+            i = if j < seg.len { j + 1 } else { j };
+            lit_start = i;
+            continue;
+        } else if seg[i] == '@' && (
             (i + 5 <= seg.len && seg[i..i + 5] == "@for ") ||
             (i + 4 <= seg.len && seg[i..i + 4] == "@if ")
         ) {
@@ -226,7 +222,7 @@ fn expand(file: const u8[:], line: i64, segs: (const u8[:])[:], holes: (const u8
                 code.append(h[1..]);
                 code.append(");\n");
             } else {
-                code.append("html::append_hole(w, ");
+                code.append("html_append(w, ");
                 code.append(h);
                 code.append(");\n");
             }
@@ -236,4 +232,22 @@ fn expand(file: const u8[:], line: i64, segs: (const u8[:])[:], holes: (const u8
         fail("#html template has unclosed @for/@if block", file, line);
     }
     emit(code);
+}
+
+// Global extensible `#html` hole hook (matches `json::write_value`): user value-formatter
+// structs (e.g. `Kr`, `Day`, `TwoD`) can define `fn html_append(w: u8[>..]&, v: T)` for
+// zero-allocation direct rendering inside `#html"""..."""`.
+fn ::html_append(out: u8[>..]&, v: const html::Html&) { out.append(v.raw); }
+fn ::html_append(out: u8[>..]&, v: const u8[:]) { html::escape(out, v); }
+fn ::html_append(out: u8[>..]&, v: const u8[>..]&) { html::escape(out, v); }
+fn ::html_append(out: u8[>..]&, v: i64) { format(out, v); }
+fn ::html_append(out: u8[>..]&, v: u64) { format(out, v); }
+fn ::html_append(out: u8[>..]&, v: i32) { format(out, v); }
+fn ::html_append(out: u8[>..]&, v: u32) { format(out, v); }
+fn ::html_append(out: u8[>..]&, v: f64) { format(out, v); }
+fn ::html_append(out: u8[>..]&, v: bool) { format(out, v); }
+fn ::html_append<T>(out: u8[>..]&, v: const T&) {
+    var tmp: u8[>..] = [];
+    format(tmp, v);
+    html::escape(out, tmp);
 }

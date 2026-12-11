@@ -2275,7 +2275,27 @@ int Main(int argc, char **argv) {
     // The compile's diagnostics as data (--diagnostics json): the warnings
     // as they come, then the error's.
     vector<Diagnostic> found;
+    struct StageTimings {
+        double parse_ms = 0, resolve_ms = 0, tc_ms = 0, purity_ms = 0;
+        double opt_ms = 0, bce_ms = 0, z3_ms = 0, cg_ms = 0;
+        double cc_ms = 0, link_ms = 0;
+        chrono::steady_clock::time_point start = chrono::steady_clock::now();
+    };
+    StageTimings st;
+    auto ms_since = [](chrono::steady_clock::time_point t0) {
+        return chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
+    };
+    auto print_stages = [&] {
+        if (!stats) return;
+        double total = ms_since(st.start);
+        double rss_mb = (double)ProcessPeakRssBytes() / (1024.0 * 1024.0);
+        fprintf(msgs, "stages: parse=%.1fms resolve=%.1fms tc=%.1fms purity=%.1fms opt=%.1fms "
+                      "bce=%.1fms z3=%.1fms cg=%.1fms cc=%.1fms link=%.1fms total=%.1fms rss=%.1fMB\n",
+                st.parse_ms, st.resolve_ms, st.tc_ms, st.purity_ms, st.opt_ms,
+                st.bce_ms, st.z3_ms, st.cg_ms, st.cc_ms, st.link_ms, total, rss_mb);
+    };
     auto compile = [&]() -> int {
+        st = StageTimings {};
         if (tokens) {
             DumpTokens(filename);
             return 0;
@@ -2323,7 +2343,9 @@ int Main(int argc, char **argv) {
                 ast.propmode = true;
             }
         }
+        auto t_parse = chrono::steady_clock::now();
         ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
+        st.parse_ms = ms_since(t_parse);
         if (stats && ctstats.runs + ctstats.hits)
             fprintf(msgs, "comptime: %d run(s), %d cache hit(s), %.1f ms, %d with a pure generator\n",
                     ctstats.runs, ctstats.hits, ctstats.ms, ctstats.pure);
@@ -2354,7 +2376,9 @@ int Main(int argc, char **argv) {
             fwrite(dumped.data(), 1, dumped.size(), f);
             fclose(f);
         }
+        auto t_res = chrono::steady_clock::now();
         ResolveTypeNames(ast);
+        st.resolve_ms = ms_since(t_res);
         // As after the parse, which an unknown type name is part of.
         if (!ast.errors.empty()) return 1;
         // With --stats, printed by every run that gets this far, so that one
@@ -2369,8 +2393,10 @@ int Main(int argc, char **argv) {
                            stdlibdirs, DirOf(exe));
             if (stats) fprintf(msgs, "roundtrip ok: %d bytes of dump\n", (int)dumped.size());
         }
-        if (parseonly) return 0;
+        if (parseonly) { print_stages(); return 0; }
+        auto t_tc = chrono::steady_clock::now();
         TypeCheckProgram(ast, library, nocgen);
+        st.tc_ms = ms_since(t_tc);
         // The checker reported the errors it went on past, root by root.
         if (!ast.errors.empty()) return 1;
         if (optlevel < 0) optlevel = debuginfo ? 0 : DEFAULTOPTLEVEL;
@@ -2382,9 +2408,9 @@ int Main(int argc, char **argv) {
         auto purity = std::make_unique<Purity>(ast);
         auto puritystart = chrono::steady_clock::now();
         purity->Run();
+        st.purity_ms = ms_since(puritystart);
         if (stats) fprintf(msgs, "purity: %d of %d function body(ies) pure, %d declared, %.1f ms\n",
-                           purity->npure, purity->nbodies, purity->ndeclared,
-                           chrono::duration<double, milli>(chrono::steady_clock::now() - puritystart).count());
+                           purity->npure, purity->nbodies, purity->ndeclared, st.purity_ms);
         if (!ast.errors.empty()) return 1;
         if (verb == "fix") {
             if (codemodfile.empty()) {
@@ -2432,7 +2458,9 @@ int Main(int argc, char **argv) {
             if (!ast.errors.empty()) return 1;
         }
         string dumpspecs;
+        auto t_opt = chrono::steady_clock::now();
         auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr);
+        st.opt_ms = ms_since(t_opt);
         if (specs) fputs(dumpspecs.c_str(), stdout);
         if (stats) fprintf(msgs, "typechecked ok: %d specialization(s), %d struct/%d enum instance(s); "
                 "optimized -O%d: %d inlined, %d base case(s), %d folded, %d propagated, "
@@ -2442,7 +2470,9 @@ int Main(int argc, char **argv) {
                 opt.folded, opt.propagated, opt.tailloops, opt.reassociated);
         BceSummary bce;
         if (!nobce) {
+            auto t_bce = chrono::steady_clock::now();
             bce = RunBcePass(ast, bcetest);
+            st.bce_ms = ms_since(t_bce);
             if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
                     bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
         } else {
@@ -2456,9 +2486,11 @@ int Main(int argc, char **argv) {
         }
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
         if (!noz3 || contracts_off || verdict) {
+            auto t_z3 = chrono::steady_clock::now();
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
                                contracts_require_proved, contracts_off, verdict, verdict_format, msgs };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
+            st.z3_ms = ms_since(t_z3);
         }
         // Per-line outcomes, for comparing two builds of the pass.
         if (bcelines)
@@ -2497,7 +2529,8 @@ int Main(int argc, char **argv) {
         }
         // --stacks needs the generated program's bounds, so --check runs
         // the backend for them and writes nothing.
-        if (nocgen && !stacks) return 0;
+        if (nocgen && !stacks) { print_stages(); return 0; }
+        auto t_cg = chrono::steady_clock::now();
         // Sidecar headers share --include's position after generated types.
         // They belong to every loaded package, not just those with a native
         // part: a header-only adapter needs no separate compilation or loading.
@@ -2587,6 +2620,8 @@ int Main(int argc, char **argv) {
                                      "compile with -o and a C compiler instead" };
             program = assemble(true, true);
         }
+        st.cg_ms = ms_since(t_cg);
+        if (verb != "build" || nocgen) print_stages();
         return 0;
     };
     // The C toolchain everything this command builds is built with, found
@@ -2785,12 +2820,22 @@ int Main(int argc, char **argv) {
                 Builder b { tc, buildopts, msgs };
                 vector<string> rsps;
                 if (!collect_native_rsps(b, rsps)) return 1;
-                if (sharded)
-                    return BuildShardedExecutable(filename, *sharded, builddir, tc, buildopts,
-                                                  msgs, rsps, astp->packages[0].output,
-                                                  JitLibPath(DirOf(exe)));
-                return BuildExecutable(filename, outfile, builddir, tc, buildopts, msgs, rsps,
-                                       astp->packages[0].output);
+                BuildTimings bt;
+                int brc = 0;
+                if (sharded) {
+                    brc = BuildShardedExecutable(filename, *sharded, builddir, tc, buildopts,
+                                                 msgs, rsps, astp->packages[0].output,
+                                                 JitLibPath(DirOf(exe)), &bt);
+                    st.cc_ms = bt.compile_ms;
+                    st.link_ms = bt.link_ms;
+                } else {
+                    auto t_b = chrono::steady_clock::now();
+                    brc = BuildExecutable(filename, outfile, builddir, tc, buildopts, msgs, rsps,
+                                          astp->packages[0].output);
+                    st.cc_ms = ms_since(t_b);
+                }
+                if (brc == 0) print_stages();
+                return brc;
             }
             if (program.empty()) return code;
             // The native parts the program reaches hand the run their

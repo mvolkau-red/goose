@@ -272,3 +272,82 @@ fn hash_meta<T>(x: T) -> i64 #requires is_struct<T> {
       (expression_statement
         (return_expression
           (identifier))))))
+
+==================
+Phase 27 Tier 2 optional semicolons, = fn, punning, bare discard
+==================
+
+#platform web(port = 8080)
+import std
+
+const NAME = "goose"
+
+struct Pt { x: i64, y: i64 }
+
+fn sq(x: i64) -> i64 = x * x
+
+fn run_demo() {
+    let x = 3
+    let y = 4
+    let p = Pt { x, y }
+    _ = sq(p.x)
+}
+
+---
+
+(source_file
+  (platform_directive
+    name: (identifier)
+    key: (identifier)
+    value: (int_literal))
+  (import_declaration
+    path: (import_path
+      (identifier)))
+  (variable_declaration
+    name: (identifier)
+    value: (string_literal
+      (string_content)))
+  (struct_declaration
+    name: (identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (identifier)
+        type: (primitive_type))
+      (field_declaration
+        name: (identifier)
+        type: (primitive_type))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    result: (primitive_type)
+    body: (binary_expression
+      left: (identifier)
+      right: (identifier)))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (int_literal))
+      (variable_declaration
+        name: (identifier)
+        value: (int_literal))
+      (variable_declaration
+        name: (identifier)
+        value: (struct_literal
+          name: (identifier)
+          body: (initializer_list
+            (identifier)
+            (identifier))))
+      (assignment_statement
+        left: (identifier)
+        right: (call_expression
+          function: (identifier)
+          arguments: (argument_list
+            (field_expression
+              value: (identifier)
+              field: (identifier))))))))

@@ -574,6 +574,8 @@ GOOSE_IMPL VarDef *TypeCheck::ResetLocal(VarDef *previous) {
     // and the marks no pass may lose (a nested function checked once set
     // them for every pass).
     auto captured = previous->captured;
+    auto assigned_after = previous->assigned_after;
+    auto addrtaken = previous->addrtaken;
     auto nonneguse = previous->nonneguse, markuse = previous->markuse;
     auto refwrite = previous->refwrite;
     auto slotref = previous->slotref;
@@ -589,6 +591,8 @@ GOOSE_IMPL VarDef *TypeCheck::ResetLocal(VarDef *previous) {
     previous->coroslot = coroslot;
     previous->components = std::move(components);
     previous->captured = captured;
+    previous->assigned_after = assigned_after;
+    previous->addrtaken = addrtaken;
     previous->nonneguse = nonneguse;
     previous->markuse = markuse;
     previous->refwrite = refwrite;
@@ -1104,10 +1108,7 @@ GOOSE_IMPL void TypeCheck::NoteHolderBinding(VarDef *d, const Val &v, Node *at) 
 // What an optional reference type narrows to (§3.8): a plain reference to
 // the same pointee under the same qualifier.
 GOOSE_IMPL TypeExpr *TypeCheck::NarrowedRef(TypeExpr *t, Line l) {
-    auto r = ast.RefTo(t->ref->sub, l);
-    r->cq = t->cq;
-    r->lq = t->lq;
-    return r;
+    return ast.WithQuals(ast.RefTo(t->ref->sub, l), t->cq, t->lq);
 }
 
 // Merges the values of two branches (for roots: the deeper — i.e. more
@@ -1254,7 +1255,7 @@ GOOSE_IMPL Val TypeCheck::JoinBranches(const Val &a, bool areach, const Val &b, 
     auto readonly = [](const Val &x) {
         return x.type->kind == TY_SLICE ? x.type->cq : !x.writable;
     };
-    v.type->cq = readonly(a) || readonly(b);
+    if (readonly(a) || readonly(b)) v.type = ast.ConstOf(v.type);
     v.joinslice = true;
     v.joinhasslice = a.joinhasslice || b.joinhasslice || isslice(a) || isslice(b);
     if (a.joinslice || b.joinslice) {
@@ -1834,17 +1835,6 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
             return fail;
         };
 
-        auto check_with_nl_hint = [&](auto fn) {
-            try {
-                return fn();
-            } catch (CompileError &ce) {
-                if (te->mapped_newline) {
-                    Error(te, cat(ce.msg, "\n  hint: missing `;` after the `?` on the line before?"));
-                }
-                throw;
-            }
-        };
-
         auto try_val_expr = [&](VarDef *d) -> Node * {
             Node *id = ast.New<Ident>(line, d->name, te->ns);
             if (d->type && ClassOf(d->type) != SC_FIXED && !IsRefOrSlice(d->type) && !HoldsLinear(d->type)) {
@@ -1893,12 +1883,12 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
                     m->arms.push_back(okarm);
                     m->arms.push_back(errarm);
                     b->stmts.push_back(m);
-                    check_with_nl_hint([&]() { CheckStmt(m); return 0; });
+                    CheckStmt(m);
                 } else {
                     auto guard = ast.New<IfExpr>(line, ast.New<Unary>(line, T_NOT, ast.New<Ident>(line, okname, te->ns)),
                                                  fail, nullptr);
                     b->stmts.push_back(guard);
-                    check_with_nl_hint([&]() { CheckStmt(guard); return 0; });
+                    CheckStmt(guard);
                 }
                 b->tail = try_val_expr(d0);
                 res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
@@ -1936,7 +1926,7 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
                 auto cmp = ast.New<Binary>(line, T_EQ, ast.New<Ident>(line, vname, te->ns), ast.New<NullLit>(line));
                 auto guard = ast.New<IfExpr>(line, cmp, fail, nullptr);
                 b->stmts.push_back(guard);
-                check_with_nl_hint([&]() { CheckStmt(guard); return 0; });
+                CheckStmt(guard);
                 b->tail = ast.New<Ident>(line, vname, te->ns);
                 if (!wantvalue) {
                     CheckStmtExpr(b->tail);
@@ -2044,7 +2034,7 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
             }
             m->arms.push_back(errarm);
             b->tail = m;
-            res = check_with_nl_hint([&]() { return CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin); });
+            res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
         } else if (!is_coalesce && ok_variant_of(ev.type)) {
             // Case 4: single enum `-> E` with an `Ok` variant (statement-level `?` failure check).
             vd->names = { vname };
@@ -2064,7 +2054,7 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
             m->arms.push_back(okarm);
             m->arms.push_back(errarm);
             b->stmts.push_back(m);
-            check_with_nl_hint([&]() { CheckStmt(m); return 0; });
+            CheckStmt(m);
             res = VoidVal();
         } else {
             auto op = is_coalesce ? "??" : "?";
@@ -4022,7 +4012,7 @@ GOOSE_IMPL void TypeCheck::RecordLocation(Node *lval, const LVal &held, bool thr
         Val loc;
         loc.type = ast.RefTo(held.type, at);
         loc.SetProv(held);
-        nodevals[lval] = loc;
+        RecordVal(lval, loc);
     } else {
         nodevals.erase(lval);
     }
@@ -4133,6 +4123,7 @@ GOOSE_IMPL void TypeCheck::CheckAssign(Assign *a) {
             else CheckRefRebindRoot(a, lv.var, v);
         }
         lv.var->assigned = lv.var->maybeassigned = true;
+        if (!lv.var->isvar) lv.var->assigned_after = true;
         KillNarrow(lv.var);
         if (linearstore && lv.var->linear) {
             lv.var->lin = LinearFlow {};
@@ -4192,6 +4183,7 @@ GOOSE_IMPL void TypeCheck::CheckRebind(Assign *a, LVal &lv) {
         if (!lv.var->refrootknown || lv.var->ref.Unknown()) BindRefProvenance(lv.var, v);
         else if (!v.isnull) CheckRefRebindRoot(a, lv.var, v);
         lv.var->assigned = lv.var->maybeassigned = true;
+        if (!lv.var->isvar) lv.var->assigned_after = true;
         if (linearstore && lv.var->linear) {
             lv.var->lin = LinearFlow {};
             if (LinearEmptyable(lv.var->type) && HoldsNothing(a->rhs)) lv.var->lin.state = LS_EMPTY;

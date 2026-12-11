@@ -2,6 +2,7 @@
 #pragma once
 
 #include <random>
+#include <stdexcept>
 
 namespace goose {
 
@@ -353,5 +354,51 @@ inline string Z3VerdictCachePath(const string &filepath) {
 }
 
 using SourceProvider = function<const string *(const string &path)>;
+
+// 8-byte lazily-allocated vector for cold AST fields (saves 16B/field vs std::vector).
+template<typename T> struct LazyVec {
+    vector<T> *p = nullptr;
+    LazyVec() = default;
+    ~LazyVec() { delete p; }
+    LazyVec(const LazyVec &o) : p(o.p && !o.p->empty() ? new vector<T>(*o.p) : nullptr) {}
+    LazyVec &operator=(const LazyVec &o) {
+        if (this == &o) return *this;
+        if (!o.p || o.p->empty()) { delete p; p = nullptr; }
+        else if (p) *p = *o.p;
+        else p = new vector<T>(*o.p);
+        return *this;
+    }
+    LazyVec(LazyVec &&o) noexcept : p(o.p) { o.p = nullptr; }
+    LazyVec &operator=(LazyVec &&o) noexcept { std::swap(p, o.p); return *this; }
+    LazyVec &operator=(vector<T> &&o) {
+        if (&o == p) return *this;
+        if (o.empty()) { delete p; p = nullptr; }
+        else if (p) *p = std::move(o);
+        else p = new vector<T>(std::move(o));
+        return *this;
+    }
+    LazyVec &operator=(const vector<T> &o) {
+        if (&o == p) return *this;
+        if (o.empty()) { delete p; p = nullptr; }
+        else if (p) *p = o;
+        else p = new vector<T>(o);
+        return *this;
+    }
+    bool empty() const { return !p || p->empty(); }
+    size_t size() const { return p ? p->size() : 0; }
+    void clear() { if (p) p->clear(); }
+    void push_back(const T &v) { if (!p) p = new vector<T>(); p->push_back(v); }
+    void push_back(T &&v) { if (!p) p = new vector<T>(); p->push_back(std::move(v)); }
+    const T *begin() const { return p ? p->data() : nullptr; }
+    const T *end() const { return p ? p->data() + p->size() : nullptr; }
+    T *begin() { return p ? p->data() : nullptr; }
+    T *end() { return p ? p->data() + p->size() : nullptr; }
+    const T &operator[](size_t i) const { return (*p)[i]; }
+    T &operator[](size_t i) { return (*p)[i]; }
+    const T &at(size_t i) const { if (!p) throw std::out_of_range("LazyVec::at"); return p->at(i); }
+    T &at(size_t i) { if (!p) throw std::out_of_range("LazyVec::at"); return p->at(i); }
+    static const vector<T> &EmptyVec() { static const vector<T> e; return e; }
+    operator const vector<T> &() const { return p ? *p : EmptyVec(); }
+};
 
 }  // namespace goose

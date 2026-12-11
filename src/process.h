@@ -69,4 +69,7 @@ string MacSdkPath();
 // (-v, --dry-run): arguments with spaces or shell characters are quoted.
 string CommandLineText(const vector<string> &argv);
 
+// Peak resident set size of this process in bytes (0 if unavailable).
+size_t ProcessPeakRssBytes();
+
 }  // namespace goose

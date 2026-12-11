@@ -23,6 +23,8 @@
         #define NOMINMAX
     #endif
     #include <windows.h>
+    #define PSAPI_VERSION 2
+    #include <psapi.h>
     #include <io.h>
     #include <process.h>
 #else
@@ -31,6 +33,7 @@
     #include <dlfcn.h>
     #include <fcntl.h>
     #include <sys/file.h>
+    #include <sys/resource.h>
     #include <sys/stat.h>
     #include <sys/wait.h>
 #endif
@@ -384,6 +387,26 @@ string CommandLineText(const vector<string> &argv) {
         s += '"';
     }
     return s;
+}
+
+size_t ProcessPeakRssBytes() {
+    #ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS pmc = {};
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+            return (size_t)pmc.PeakWorkingSetSize;
+        return 0;
+    #else
+        struct rusage ru = {};
+        if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+            #ifdef __APPLE__
+                return (size_t)ru.ru_maxrss;
+            #else
+                return (size_t)ru.ru_maxrss * 1024ULL;
+            #endif
+        }
+        return 0;
+    #endif
 }
 
 }  // namespace goose

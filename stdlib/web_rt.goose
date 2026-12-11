@@ -6,7 +6,7 @@
 //   - HTTP/1.1 (`KnownHeaders`, `BodyPort`, `ChunkPort`, `gzip`) + HTTP/2 (`H2Req`, `H2_DATA` buffering,
 //     `WINDOW_UPDATE`, multiplexed H2 SSE) + optional TLS 1.3 ALPN/kTLS (`--tls-cert`/`--tls-key`)
 //   - Async SQLite WAL `writer_actor` with Linux `eventfd` wakeup (zero busy-spin) & Tier-1 `GOOSE_DEV_LISTEN_FD` handoff.
-import std, os, fs, http, http_io, sse, gzip, sqlite, slot_pool, dictionary;
+import std, os, fs, http, http_io, sse, crypto, gzip, sqlite, slot_pool, dictionary;
 
 namespace web_rt;
 
@@ -64,8 +64,6 @@ root struct Ctx {
     writer_tid:    i64 = -1,
     wake_evfd:     i64 = -1,
     rdb_handle:    i64 = 0,
-    st_list:       i64 = 0,
-    st_ssr:        i64 = 0,
     conn_fd:       i64 = -1,
     conn_sidx:     i64 = -1,
     conn_gen:      i64 = 0,
@@ -85,6 +83,7 @@ root struct Ctx {
     close_after:   bool = false,
     paused:        bool = false,
     rbuf:          u8[>..] = [],
+    wbuf:          u8[>..] = [],
     h2_req:        http::H2Req = http::H2Req { .. },
     h2_in_method:  u8[>..] = [],
     h2_in_path:    u8[>..] = [],
@@ -92,6 +91,7 @@ root struct Ctx {
     h2_in_body:    u8[>..] = [],
     scratch:       u8[>..] = [],
     scratch2:      u8[>..] = [],
+    scratch3:      u8[>..] = [],
     h2_hblk:       u8[>..] = [],
     h2_body:       u8[>..] = [],
     gz_buf:        u8[>..] = [],
@@ -243,6 +243,125 @@ fn submit_write3(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     return false;
 }
 
+// ============================================================================
+// Tier 1 Linear Response Handle (`linear web_rt::Ctx&` / `linear WebRes`)
+// ============================================================================
+// Single 8-byte linear reference to `root struct Ctx` (full per-field borrow
+// separation, 0 extra bytes for `ResponsePort`). Handlers receive `r: linear WebRes`
+// and MUST consume `r` exactly once via a terminal response method.
+trusted fn open_res(ctx: Ctx&, port: linear http::ResponsePort) -> linear Ctx& {
+    http::abort_response(port);
+    return ctx;
+}
+
+// Borrowing request/context accessors on `Ctx` (do not consume the linear obligation).
+fn method(c: const Ctx&) -> const u8[:] { return ctx_method(c); }
+fn path(c: const Ctx&) -> const u8[:] { return ctx_path(c); }
+fn query(c: const Ctx&) -> const u8[:] { return ctx_query(c); }
+fn body(c: const Ctx&) -> const u8[:] { return ctx_body(c); }
+
+fn datastar_count(c: Ctx&) -> i64, bool {
+    return sse::datastar_parse_count(ctx_query(c), c.scratch);
+}
+
+fn hash_password(c: Ctx&, pw: const u8[:], salt: const u8[:], iters: i64) -> const u8[:] {
+    c.scratch.clear();
+    crypto::password_hash(pw, salt, iters, c.scratch);
+    return c.scratch[..];
+}
+
+fn jwt_sign(c: Ctx&, payload: const u8[:], secret: const u8[:]) -> const u8[:] {
+    c.scratch2.clear();
+    crypto::jwt_sign_hs256(payload, secret, c.scratch2);
+    return c.scratch2[..];
+}
+
+struct Query { st: i64, b1: u8[>..]&, b2: u8[>..]&, b3: u8[>..]& }
+
+fn each_is2<F>(q: Query&) {
+    if q.st == 0 { return; }
+    var idx: i64 = 0;
+    while sqlite::step(q.st) == 1 {
+        let id = sqlite::col_i64(q.st, 0);
+        q.b1.clear(); sqlite::col_text(q.st, 1, q.b1);
+        q.b2.clear(); sqlite::col_text(q.st, 2, q.b2);
+        F(idx, id, q.b1[..], q.b2[..]);
+        idx += 1;
+    }
+}
+
+fn each_is3<F>(q: Query&) {
+    if q.st == 0 { return; }
+    var idx: i64 = 0;
+    while sqlite::step(q.st) == 1 {
+        let id = sqlite::col_i64(q.st, 0);
+        q.b1.clear(); sqlite::col_text(q.st, 1, q.b1);
+        q.b2.clear(); sqlite::col_text(q.st, 2, q.b2);
+        q.b3.clear(); sqlite::col_text(q.st, 3, q.b3);
+        F(idx, id, q.b1[..], q.b2[..], q.b3[..]);
+        idx += 1;
+    }
+}
+
+fn send_streamed_query<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
+                          status: i64, ctype: const u8[:], sql: const u8[:]) {
+    let st = sqlite::prepare(ctx.rdb_handle, sql);
+    defer if st != 0 { sqlite::stmt_reset(st); }
+    if ctx.is_h2 || (ctx.enable_gz && ctx.accept_gz) {
+        ctx.h2_body.clear();
+        {
+            var q = Query { st: st, b1: ctx.scratch, b2: ctx.scratch2, b3: ctx.scratch3 };
+            F(ctx.h2_body, q);
+        }
+        send_bytes(ctx, port, w, status, ctype, ctx.h2_body[..]);
+        return;
+    }
+    let bp = http::begin_response(port, w, status, ctype, ctx.keep_alive);
+    {
+        var q = Query { st: st, b1: ctx.scratch, b2: ctx.scratch2, b3: ctx.scratch3 };
+        F(w, q);
+    }
+    http::end_response(bp, w);
+}
+
+// Linear-consuming terminal response methods on `linear Ctx&` (`linear WebRes`).
+trusted fn bytes(r: linear Ctx&, status: i64, ctype: const u8[:], data: const u8[:]) {
+    let port = http::open_response(r.conn_fd);
+    send_bytes(r, port, r.wbuf, status, ctype, data);
+}
+trusted fn echo_body(r: linear Ctx&, status: i64 = 200, ctype: const u8[:] = "application/octet-stream") {
+    let port = http::open_response(r.conn_fd);
+    send_bytes(r, port, r.wbuf, status, ctype, ctx_body(r));
+}
+trusted fn text(r: linear Ctx&, status: i64, data: const u8[:]) {
+    let port = http::open_response(r.conn_fd);
+    send_bytes(r, port, r.wbuf, status, "text/plain", data);
+}
+trusted fn html<F>(r: linear Ctx&, status: i64 = 200) {
+    let port = http::open_response(r.conn_fd);
+    send_streamed(r, port, r.wbuf, status, "text/html; charset=utf-8") { out => F(out); };
+}
+trusted fn json<F>(r: linear Ctx&, status: i64 = 200) {
+    let port = http::open_response(r.conn_fd);
+    send_streamed(r, port, r.wbuf, status, "application/json") { out => F(out); };
+}
+trusted fn html_query<F>(r: linear Ctx&, sql: const u8[:], status: i64 = 200) {
+    let port = http::open_response(r.conn_fd);
+    send_streamed_query(r, port, r.wbuf, status, "text/html; charset=utf-8", sql) { out, q => F(out, q); };
+}
+trusted fn json_query<F>(r: linear Ctx&, sql: const u8[:], status: i64 = 200) {
+    let port = http::open_response(r.conn_fd);
+    send_streamed_query(r, port, r.wbuf, status, "application/json", sql) { out, q => F(out, q); };
+}
+trusted fn datastar(r: linear Ctx&, next_count: i64) {
+    let port = http::open_response(r.conn_fd);
+    send_datastar(r, port, r.wbuf, next_count);
+}
+trusted fn db_write(r: linear Ctx&, sql: const u8[:], p1: const u8[:], p2: const u8[:], p3: const u8[:]) {
+    let port = http::open_response(r.conn_fd);
+    let _ = submit_write3(r, port, r.wbuf, sql, p1, p2, p3);
+}
+
 struct ServerCfg {
     port:       i64 = 8080,
     workers:    i64 = 1,
@@ -364,7 +483,6 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
     var fds: i64[>..] = [];
     var slots: i64[>..] = [];
     var kinds: i64[>..] = [];
-    var wbuf: u8[>..] = [];
     var req = http::Req { .. };
     var next_conn_gen: i64 = 1;
     var running = true;
@@ -523,7 +641,7 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
         ctx.conn_gen = pool.items[sidx].gen;
         ctx.close_after = false;
         ctx.paused = false;
-        F(ctx, wbuf);
+        F(ctx);
         if ctx.paused { pool.items[sidx].in_flight += 1; }
         if ctx.quit_req { running = false; }
     }
@@ -544,7 +662,7 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
         ctx.h2_in_path.clear(); ctx.h2_in_path.append(path);
         ctx.h2_in_query.clear(); ctx.h2_in_query.append(query);
         ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
-        F(ctx, wbuf);
+        F(ctx);
         if ctx.paused { pool.items[sidx].in_flight += 1; }
         if ctx.quit_req { running = false; }
     }
@@ -557,7 +675,7 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
             if ctx.rbuf[0..24] != http::H2_PREFACE { return -1; }
             pos = 24;
             pool.items[sidx].h2_ready = true;
-            http::h2_write_frame(wbuf, http::H2_SETTINGS, 0, 0, "");
+            http::h2_write_frame(ctx.wbuf, http::H2_SETTINGS, 0, 0, "");
         }
         var fh = http::H2FrameHeader { .. };
         while pos + 9 <= ctx.rbuf.len {
@@ -566,10 +684,10 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
             if total < 0 { return -1; }
             let payload = ctx.rbuf[pos + 9..pos + total];
             if fh.ftype == http::H2_SETTINGS && (fh.flags & http::H2_FLAG_ACK) == 0 {
-                http::h2_write_frame(wbuf, http::H2_SETTINGS, http::H2_FLAG_ACK, 0, "");
+                http::h2_write_frame(ctx.wbuf, http::H2_SETTINGS, http::H2_FLAG_ACK, 0, "");
             } else if fh.ftype == http::H2_PING && (fh.flags & http::H2_FLAG_ACK) == 0 {
                 if fh.stream_id != 0 || payload.len != 8 { return -1; }
-                http::h2_write_frame(wbuf, http::H2_PING, http::H2_FLAG_ACK, 0, payload);
+                http::h2_write_frame(ctx.wbuf, http::H2_PING, http::H2_FLAG_ACK, 0, payload);
             } else if fh.ftype == http::H2_HEADERS {
                 if fh.stream_id == 0 || (fh.flags & http::H2_FLAG_END_HEADERS) == 0 { return -1; }
                 var hdr_off: i64 = 0;
@@ -626,9 +744,9 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
                 if payload.len > 0 {
                     // RFC 9113 §6.9.1: flow-control counts the full DATA payload including padding;
                     // skip stream WINDOW_UPDATE on END_STREAM or unknown/closed streams (§5.1).
-                    http::h2_write_window_update(wbuf, 0, payload.len as! u32);
+                    http::h2_write_window_update(ctx.wbuf, 0, payload.len as! u32);
                     if !end_stream && stream_known {
-                        http::h2_write_window_update(wbuf, fh.stream_id, payload.len as! u32);
+                        http::h2_write_window_update(ctx.wbuf, fh.stream_id, payload.len as! u32);
                     }
                 }
                 if stream_known {
@@ -661,7 +779,7 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
         var off: i64 = 0;
         var should_close = false;
         var pause_pipeline = false;
-        wbuf.clear();
+        ctx.wbuf.clear();
         while off < ctx.rbuf.len {
             let consumed = http::parse_request(ctx.rbuf[off..], req);
             if consumed == 0 { break; }
@@ -681,7 +799,7 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
             ctx.p_off = off + req.path_off;   ctx.p_len = req.path_len;
             ctx.q_off = off + req.query_off;  ctx.q_len = req.query_len;
             ctx.b_off = off + req.body_off;   ctx.b_len = req.body_len;
-            F(ctx, wbuf);
+            F(ctx);
             if ctx.paused {
                 pool.items[sidx].in_flight += 1;
                 pause_pipeline = true;
@@ -694,7 +812,7 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
         if !should_close && off < ctx.rbuf.len && !stash_rem(sidx, ctx.rbuf[off..]) {
             should_close = true;
         }
-        let _ = flush_or_queue(sidx, wbuf[..], should_close);
+        let _ = flush_or_queue(sidx, ctx.wbuf[..], should_close);
     }
 
     fn step_tls(sidx: i64, fd: i64) -> bool {
@@ -745,12 +863,12 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
             }
         }
         if pool.items[sidx].is_h2 {
-            wbuf.clear();
+            ctx.wbuf.clear();
             let h2_used = process_h2(sidx);
             if h2_used < 0 || !stash_rem(sidx, ctx.rbuf[h2_used..]) {
                 close_slot(sidx);
             } else {
-                let _ = flush_or_queue(sidx, wbuf[..], false);
+                let _ = flush_or_queue(sidx, ctx.wbuf[..], false);
             }
             return;
         }
@@ -775,18 +893,18 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
                     if cidx >= 0 && cidx < pool.items.len &&
                        pool.items[cidx].fd == target_fd && pool.items[cidx].gen == target_gen {
                         if pool.items[cidx].in_flight > 0 { pool.items[cidx].in_flight -= 1; }
-                        wbuf.clear();
+                        ctx.wbuf.clear();
                         let st_code: i64 = if ack.ok { 201 } else { 500 };
                         if is_h2 {
                             ctx.scratch.clear();
                             format(ctx.scratch, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
-                            h2_reply(wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch[..]);
-                            let _ = flush_or_queue(cidx, wbuf[..], false);
+                            h2_reply(ctx.wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch[..]);
+                            let _ = flush_or_queue(cidx, ctx.wbuf[..], false);
                         } else {
-                            let bp = http::begin_response(http::open_response(target_fd), wbuf, st_code, "application/json", ka);
-                            format(wbuf, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
-                            http::end_response(bp, wbuf);
-                            if flush_or_queue(cidx, wbuf[..], !ka) && ka &&
+                            let bp = http::begin_response(http::open_response(target_fd), ctx.wbuf, st_code, "application/json", ka);
+                            format(ctx.wbuf, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
+                            http::end_response(bp, ctx.wbuf);
+                            if flush_or_queue(cidx, ctx.wbuf[..], !ka) && ka &&
                                pool.items[cidx].in_flight == 0 && pool.items[cidx].rem_idx >= 0 {
                                 ctx.rbuf.clear();
                                 take_rem(cidx);

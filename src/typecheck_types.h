@@ -930,10 +930,7 @@ GOOSE_IMPL TypeExpr *TypeCheck::LoadType(TypeExpr *t) {
     // slice loads as itself, its qualifier being about the pointee.
     if (t->cq && !IsRefOrSlice(t)) return ast.PlainOf(t);
     if (IsRelRef(t)) {
-        auto r = ast.RefTo(t->ref->sub, t->line, t->ref->optional);
-        r->cq = t->cq;
-        r->lq = t->lq;
-        return r;
+        return ast.WithQuals(ast.RefTo(t->ref->sub, t->line, t->ref->optional), t->cq, t->lq);
     }
     return t;
 }

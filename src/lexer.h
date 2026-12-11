@@ -69,8 +69,21 @@ inline const char *TName(TType t) {
     return names[t];
 }
 
-inline bool IsIdentStart(char c) { return isalpha((uint8_t)c) || c == '_'; }
-inline bool IsIdentCont(char c)  { return isalnum((uint8_t)c) || c == '_'; }
+// 256-byte ASCII tables: locale-independent and branchless vs isalpha/isalnum.
+inline constexpr bool kIdentStart[256] = {
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,1,
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,
+};
+inline constexpr bool kIdentCont[256] = {
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,1,
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,
+};
+inline bool IsIdentStart(char c) { return kIdentStart[(uint8_t)c]; }
+inline bool IsIdentCont(char c)  { return kIdentCont[(uint8_t)c]; }
 
 // The UTF-8 sequence at p in 0-terminated text, where its bytes make one;
 // empty for a byte that is no character on its own, which a message must not
@@ -92,9 +105,7 @@ inline string QuotedCharAt(const char *p) {
     return s + buf;
 }
 
-// The lexer holds exactly one current token. The parser copies the whole Lexer
-// object where it needs to look ahead and backtrack, so it holds nothing
-// that is not that token's: the file name is a view of the driver's.
+// Single-pass SWAR lexer with 256-byte ASCII tables.
 struct Lexer {
     const char *p = nullptr;         // Scan position in the 0-terminated source.
     const char *linestart = nullptr;
@@ -107,9 +118,10 @@ struct Lexer {
     int fileidx = 0;                 // The file's index in Ast::sources, for diagnostics.
 
     // One past the previous token: where a construct that ended with it
-    // ends (Parser::PrevEnd).
+    // ends (Parser::PrevEnd), plus its start pointer for ASI role tagging.
     const char *prevend = nullptr;
     const char *prevendlinestart = nullptr;
+    const char *prevtokstart = nullptr;
     int prevendline = 1;
 
     // Current token.
@@ -120,7 +132,6 @@ struct Lexer {
     double fval = 0;                 // T_FLTLIT value.
     string sval;                     // T_STRLIT / T_TAGSTR decoded value.
     string_view stag;                // T_TAGSTR leading tag identifier.
-    string numbuf;                   // Scratch buffer for INTLIT/FLTLIT digits
     bool smultiline = false;         // T_STRLIT: a """ string spanning lines.
     int tokline = 1;
     const char *toklinestart = nullptr;
@@ -138,7 +149,8 @@ struct Lexer {
 
     Lexer(string_view _filename, const char *_source, int _fileidx = 0,
           const char *_end = nullptr)
-        : p(_source), filename(_filename), source(_source), end(_end), fileidx(_fileidx) {
+        : p(_source), filename(_filename), source(_source), end(_end), fileidx(_fileidx),
+          prevend(_source), prevendlinestart(_source), prevtokstart(_source) {
         linestart = p;
         // Skip a POSIX shebang (`#!/usr/bin/env -S goose run`) on line 1.
         if (p[0] == '#' && p[1] == '!') {
@@ -146,6 +158,9 @@ struct Lexer {
         }
         Next();
     }
+
+    // Whether a newline separated the previous token from the current token (Go/Swift ASI).
+    bool NewlineBefore() const { return tokline > prevendline; }
 
     [[noreturn]] void Error(const string &msg) { ErrorAt(msg, tokline, toklinestart); }
 
@@ -252,16 +267,14 @@ struct Lexer {
         return true;
     }
 
-    // Lightweight private constructor for PeekTok(): skips copying sval/numbuf.
+    // Lightweight private constructor for PeekTok(): skips copying sval.
     struct PeekTag {};
     Lexer(const Lexer &o, PeekTag)
         : p(o.p), linestart(o.linestart), line(o.line), filename(o.filename), source(o.source),
           end(o.end), fileidx(o.fileidx), prevend(o.prevend), prevendlinestart(o.prevendlinestart),
-          prevendline(o.prevendline), tok(o.tok), tokline(o.tokline), toklinestart(o.toklinestart),
-          curlies(o.curlies) {}
+          prevtokstart(o.prevtokstart), prevendline(o.prevendline), tok(o.tok),
+          tokline(o.tokline), toklinestart(o.toklinestart), curlies(o.curlies) {}
 
-    // The token after the current one, without moving. One the lexer
-    // rejects reads as the end: the scan that reaches it raises the error.
     TType PeekTok() const {
         Lexer copy(*this, PeekTag {});
         try {
@@ -344,6 +357,7 @@ struct Lexer {
         prevend = p;
         prevendline = line;
         prevendlinestart = linestart;
+        prevtokstart = attr.data() ? attr.data() : p;
         // The run of // comment lines on lines of their own, each directly
         // below the one before, that the scan has passed: the token's
         // documentation where it ends on the line above the token.
@@ -352,7 +366,18 @@ struct Lexer {
         again:
         for (;;) {
             auto c = *p;
-            if (c == ' ' || c == '\t') { p++; }
+            if (c == ' ') {
+                p++;
+                if (end) {
+                    while (end - p >= 8) {
+                        uint64_t w;
+                        memcpy(&w, p, 8);
+                        if (w != 0x2020202020202020ULL) break;
+                        p += 8;
+                    }
+                }
+            }
+            else if (c == '\t') { p++; }
             else if (c == '\r') {
                 if (p[1] != '\n') BareCarriageReturn(p);
                 p++;
@@ -472,6 +497,19 @@ struct Lexer {
                     for (auto q = linestart; q < start; q++) own = own && (*q == ' ' || *q == '\t');
                     if (own && (!docstart || docline + 1 != line)) docstart = start;
                     // A CR is left to the scan above, which takes CRLF.
+                    if (end) {
+                        while (end - p >= 8) {
+                            uint64_t w;
+                            memcpy(&w, p, 8);
+                            uint64_t z0 = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
+                            uint64_t x1 = w ^ 0x0A0A0A0A0A0A0A0AULL;
+                            uint64_t z1 = (x1 - 0x0101010101010101ULL) & ~x1 & 0x8080808080808080ULL;
+                            uint64_t x2 = w ^ 0x0D0D0D0D0D0D0D0DULL;
+                            uint64_t z2 = (x2 - 0x0101010101010101ULL) & ~x2 & 0x8080808080808080ULL;
+                            if (z0 | z1 | z2) break;
+                            p += 8;
+                        }
+                    }
                     while (*p && *p != '\n' && *p != '\r') p++;
                     if (own) {
                         docend = p;
@@ -521,6 +559,7 @@ struct Lexer {
 
             default: {
                 if (isdigit((uint8_t)c)) {
+                    string numbuf;
                     auto ScanDigitsBuf = [&](bool ishex) {
                         auto isdig = [ishex](uint8_t ch) { return ishex ? (bool)isxdigit(ch) : (bool)isdigit(ch); };
                         while (isdig((uint8_t)*p) || *p == '_') {

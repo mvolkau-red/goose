@@ -912,6 +912,19 @@ enum NodeKind : uint8_t {
     NK_AliasDecl,
 };
 
+// Zero-allocation non-owning function reference for Node::Children traversal (Phase 27A.2).
+struct NodeVisitor {
+    void *ctx;
+    void (*fn)(void *, Node *);
+    template<typename F, typename = std::enable_if_t<!std::is_same_v<std::decay_t<F>, NodeVisitor>>>
+    NodeVisitor(F &&f)
+        : ctx(const_cast<void *>(static_cast<const void *>(&f))),
+          fn([](void *c, Node *n) {
+              (*static_cast<std::remove_reference_t<F> *>(c))(n);
+          }) {}
+    void operator()(Node *n) const { fn(ctx, n); }
+};
+
 struct Node {
     Line line;                      // Where the node is anchored: its first token, or
                                     // its operator's for a binary, assignment, index,
@@ -942,7 +955,7 @@ struct Node {
     const Node *Origin() const { return origin ? origin : this; }
     // Calls f on every direct child; generic tree walks build on this
     // (implementations in clone.h alongside Clone).
-    virtual void Children(const function<void(Node *)> &f) const = 0;
+    virtual void Children(NodeVisitor f) const = 0;
     // The typecheck pass for this node as a value expression; statements are
     // dispatched separately by TypeCheck::CheckStmt. Implementations live
     // together in typecheck_nodes.h.
@@ -1005,7 +1018,7 @@ template<typename T> T *Is(Node *n) {
     static constexpr NodeKind NKind = NK_##name; \
     void Dump(string &s, int ind) const override; \
     Node *Clone1(Ast &ast) const override; \
-    void Children(const function<void(Node *)> &f) const override; \
+    void Children(NodeVisitor f) const override; \
     Val Check(TypeCheck &tc, TypeExpr *expected) override; \
     Node *Cp1(Inliner &inl) const override; \
     Node *Opt(Optimizer &opt) override; \
@@ -1109,8 +1122,8 @@ NODE(StructLit)
     StructInst *sinst = nullptr;    // Struct literals.
     EnumInst *einst = nullptr;      // Variant literals.
     SVariant *variant = nullptr;    //   "
-    vector<int> fieldindices;       // Per init, the target field index.
-    vector<int> sourcefieldindices; // Supplied fields before CheckInits sorts; retained on rechecks.
+    LazyVec<int> fieldindices;       // Per init, the target field index.
+    LazyVec<int> sourcefieldindices; // Supplied fields before CheckInits sorts; retained on rechecks.
     StructLit(Line l, TypeExpr *_type) : Node(l, NKind), type(_type) {}
     // The initializer of field `fieldidx` once the literal is checked
     // (TypeCheck::CheckInits): the one written, the field's declared
@@ -1140,7 +1153,7 @@ NODE(Binary)
     TType op;
     Node *left, *right;
     // Filled by typecheck for && and ||: optionals the right operand un-narrows.
-    vector<VarDef *> rightkills;
+    LazyVec<VarDef *> rightkills;
     // Filled by BCE for && and || (BCE::ProbeRight): 1 where every bounds
     // check in the right operand holds whatever the left operand gives, -1
     // where one may not, 0 where the pass did not look. Codegen evaluates a
@@ -1194,7 +1207,7 @@ NODE(Call)
     BCE_WALK
     BCE_MARK
     Node *callee;               // Ident, or Dot for UFCS; resolution is later.
-    vector<TypeExpr *> tyargs;  // Explicit <T> list, normally empty (inferred).
+    LazyVec<TypeExpr *> tyargs; // Explicit <T> list, normally empty (inferred).
     vector<Node *> args;
     FunVal *trailing = nullptr; // Trailing-block function value, if any.
     // A default<T>() the checker made (TypeCheck::DefaultCall), for a type
@@ -1203,22 +1216,22 @@ NODE(Call)
     bool implicit = false;
     // Filled by typecheck: exactly one resolution among these.
     FnSpec *spec = nullptr;             // A direct call to one specialization.
-    vector<FnSpec *> dispatch;          // Case-function tag dispatch, per variant.
+    LazyVec<FnSpec *> dispatch;         // Case-function tag dispatch, per variant.
     int dispatcharg = -1;               //   which argument dispatches.
     int builtin = -1;                   // BuiltinKind, builtins.h (members included).
     Block *fvbody = nullptr;            // Call of a function value: checked body instance.
     Node *defaultinit = nullptr;        // Per-use default construction, visible to every pass.
-    vector<VarDef *> fvparams;          //   its parameter bindings.
+    LazyVec<VarDef *> fvparams;         //   its parameter bindings.
     vector<TypeExpr *> rettypes;        // All return values (exprtype is rettypes[0] or void).
     // A call to a nested function that the optimizer copied out of the body
     // declaring it (Inliner): the variables the callee reaches as free
     // variables (§7.5) that the copy replaced, each with the copy the call
     // passes in its place.
-    vector<pair<VarDef *, VarDef *>> fvremap;
+    LazyVec<pair<VarDef *, VarDef *>> fvremap;
     // print/str/format: the user `format` overloads rendering the types that
     // occur in the arguments, by type (§3.7).
-    vector<pair<TypeExpr *, FnSpec *>> fmtspecs;
-    vector<Call *> fmtcontexts; // One immutable hook set per rendered argument.
+    LazyVec<pair<TypeExpr *, FnSpec *>> fmtspecs;
+    LazyVec<Call *> fmtcontexts; // One immutable hook set per rendered argument.
     // Typecheck: the defaults of the trailing parameters the call leaves out
     // (§7.1), `ndefaults` fresh clones in args from args[firstdefault] on,
     // where the arguments would be. A diagnostic prints the call without
@@ -1397,7 +1410,6 @@ NODE(TryExpr)                   // `e?`, `e ?? dflt`, `e ? X`, `e ? { e => ... }
     Node *expr;
     Node *dflt = nullptr;
     TryKind kind = TRY_PROP;
-    bool mapped_newline = false; // Operand after `?` started on a new line (missing `;` hint).
     string_view ns;             // Namespace at parse site (for default<T> / ensures).
     Block *lowered = nullptr;   // Filled by typecheck: Block implementing the try/coalesce.
     TryExpr(Line l, Node *_expr, Node *_dflt = nullptr, TryKind _kind = TRY_PROP)
@@ -1709,7 +1721,7 @@ NODE(VarDecl)
     bool inline_arg = false;    // Synthesized call argument: caller-scope storage.
     string_view ns;             // A global's namespace ("" = global; docs/design/namespaces.md).
     string_view doc;            // The comment lines above it (Lexer::doc).
-    vector<Note> notes;
+    LazyVec<Note> notes;
     vector<string_view> names;  // let a, b = f();
     // The results of `a, b = f();`, which the assignments after it in its
     // block take (Parser::ParseMultiAssign).
@@ -2181,6 +2193,8 @@ struct VarDef {
     // `lin.empty` says which of the fields the code here has seen emptied.
     bool linearborrow = false;
     bool captured = false;         // Accessed from a nested fn / function value.
+    bool assigned_after = false;   // Assigned after declaration (deferred-init `let`).
+    bool addrtaken = false;        // Address taken (`&x` or bound by ref); cannot pass by value as fv.
     // A local of a coroutine that lives across a yield (R3): the field of
     // the frame's state it is kept in, which is where codegen has it live;
     // or one of the coroutine's parameters, which is the frame's field of
@@ -2911,6 +2925,49 @@ inline string_view GlobalLeaf(string_view name) {
     return name.substr(0, 2) == "::" ? name.substr(2) : name;
 }
 
+// Canonical TypeExpr* intern keys & FlatHash overloads (Phase 27A.1).
+struct TypeQualKey {
+    uintptr_t payload = 0;
+    TypeIndex *ix = nullptr;
+    SAlias *aliasuse = nullptr;
+    uint32_t kind_quals = 0; // ((kind + 1) << 2) | (cq << 1) | lq; 0 = empty slot.
+    bool operator==(const TypeQualKey &o) const {
+        return payload == o.payload && ix == o.ix && aliasuse == o.aliasuse &&
+               kind_quals == o.kind_quals;
+    }
+    bool operator!=(const TypeQualKey &o) const { return !(*this == o); }
+};
+struct TypeRefKey {
+    TypeExpr *sub = nullptr;
+    uint8_t opt = 0;
+    bool operator==(const TypeRefKey &o) const { return sub == o.sub && opt == o.opt; }
+    bool operator!=(const TypeRefKey &o) const { return !(*this == o); }
+};
+struct TypeArrKey {
+    TypeExpr *sub = nullptr;
+    int64_t size = -1;
+    uint8_t akind = 0;
+    bool operator==(const TypeArrKey &o) const {
+        return sub == o.sub && size == o.size && akind == o.akind;
+    }
+    bool operator!=(const TypeArrKey &o) const { return !(*this == o); }
+};
+inline uint64_t FlatHash(const TypeQualKey &k) {
+    uint64_t h = (uint64_t)k.payload * 0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t)k.kind_quals * 0xBF58476D1CE4E5B9ull;
+    h ^= (uint64_t)(uintptr_t)k.ix * 0x94D049BB133111EBull;
+    h ^= (uint64_t)(uintptr_t)k.aliasuse * 0xC2B2AE3D27D4EB4Full;
+    return h ^ (h >> 31);
+}
+inline uint64_t FlatHash(const TypeRefKey &k) {
+    return FlatHash(k.sub) ^ ((uint64_t)k.opt * 0xBF58476D1CE4E5B9ull);
+}
+inline uint64_t FlatHash(const TypeArrKey &k) {
+    uint64_t h = FlatHash(k.sub) ^ ((uint64_t)k.size * 0x94D049BB133111EBull)
+               ^ ((uint64_t)k.akind * 0xBF58476D1CE4E5B9ull);
+    return h ^ (h >> 31);
+}
+
 // ---------------------------------------------------------------------------
 // Ast: owner of everything produced by parsing.
 
@@ -3260,11 +3317,54 @@ struct Ast {
     map<string_view, Namespace> namespaces;
     deque<string> interned;
 
+    // Canonical TypeExpr* intern tables (Phase 27A.1).
+    flat_map<TypeQualKey, TypeExpr *> qual_intern;
+    flat_map<TypeExpr *, TypeExpr *> slice_intern;
+    flat_map<TypeRefKey, TypeExpr *> ref_intern;
+    flat_map<TypeArrKey, TypeExpr *> arr_intern;
+
+    static TypeQualKey QualKeyOf(const TypeExpr *t, bool cq, bool lq) {
+        uintptr_t p = 0;
+        switch (t->kind) {
+            case TY_INT: p = (uintptr_t)t->intstorage; break;
+            case TY_FLT: p = (uintptr_t)t->fltstorage; break;
+            case TY_BOOL: case TY_VOID: p = 0; break;
+            case TY_UNRESOLVED: case TY_GENERIC: p = (uintptr_t)t->named; break;
+            case TY_SLICE: p = (uintptr_t)t->sub; break;
+            case TY_STRUCT: p = (uintptr_t)t->struc; break;
+            case TY_ENUM: p = (uintptr_t)t->enu; break;
+            case TY_FN: p = (uintptr_t)t->fn; break;
+            case TY_ARRAY: p = (uintptr_t)t->arr; break;
+            case TY_REF: p = (uintptr_t)t->ref; break;
+            case TY_VARIANT: p = (uintptr_t)t->var; break;
+            case TY_CONSTVAL: p = (uintptr_t)t->cval; break;
+        }
+        return { p, t->ix, t->aliasuse,
+                 (((uint32_t)t->kind + 1u) << 2) | ((uint32_t)cq << 1) | (uint32_t)lq };
+    }
+    static constexpr size_t kBaseQuals = (IS_VARINT + 1) + (FS_F64 + 1) + 2;
+    static bool CanInternQual(const TypeExpr *t) {
+        // Unresolved types are rewritten in place by ResolveTypeNames; pending empty arrays
+        // (`var a = []`) mutate arr->sub in CompletePending; never intern either.
+        if (t->kind == TY_UNRESOLVED) return false;
+        if (t->kind == TY_ARRAY && t->arr && t->arr->sub && t->arr->sub->kind == TY_VOID) return false;
+        return true;
+    }
+
     // Shared instances of the primitive types.
     TypeExpr *inttypes[IS_VARINT + 1];
     TypeExpr *flttypes[FS_F64 + 1];
     TypeExpr *booltype;
     TypeExpr *voidtype;
+
+    void RegisterBaseQuals() {
+        for (int s = IS_I8; s <= IS_VARINT; s++)
+            qual_intern[QualKeyOf(inttypes[s], false, false)] = inttypes[s];
+        for (int s = FS_F32; s <= FS_F64; s++)
+            qual_intern[QualKeyOf(flttypes[s], false, false)] = flttypes[s];
+        qual_intern[QualKeyOf(booltype, false, false)] = booltype;
+        qual_intern[QualKeyOf(voidtype, false, false)] = voidtype;
+    }
 
     Ast() {
         for (int s = IS_I8; s <= IS_VARINT; s++) {
@@ -3277,6 +3377,7 @@ struct Ast {
         }
         booltype = NewType(TY_BOOL, Line {});
         voidtype = NewType(TY_VOID, Line {});
+        RegisterBaseQuals();
     }
 
     ~Ast() {
@@ -3322,6 +3423,7 @@ struct Ast {
     // leaves the namespace too; the other declarations register at their
     // end, which a dropped one never reached. The nodes stay owned here.
     void DropSince(const DeclMark &m) {
+        bool dropped_types = m.types < alltypes.size();
         alltypes.resize(m.types);
         for (auto i = m.functions; i < functions.size(); i++) delete functions[i];
         functions.resize(m.functions);
@@ -3339,16 +3441,43 @@ struct Ast {
         }
         globals.resize(m.globals);
         topdecls.resize(m.topdecls);
+        if (dropped_types && (slice_intern.size() || ref_intern.size() || arr_intern.size() ||
+                              qual_intern.size() > kBaseQuals)) {
+            qual_intern.clear();
+            slice_intern.clear();
+            ref_intern.clear();
+            arr_intern.clear();
+            RegisterBaseQuals();
+        }
     }
 
-    // The same type with its contents read-only (§9.5): a fresh node, since
-    // a primitive type's node is shared.
-    TypeExpr *ConstOf(TypeExpr *t) {
-        if (t->cq) return t;
+    // Canonical qualified copy of t with (cq, lq). Interned so repeated qualifier
+    // flips yield the exact same TypeExpr* pointer (O(1) TypeEq/TEq fast path).
+    TypeExpr *WithQuals(TypeExpr *t, bool cq, bool lq) {
+        if (t->cq == cq && t->lq == lq) return t;
+        if (!CanInternQual(t)) {
+            auto n = NewType(t->kind, t->line);
+            *n = *t;
+            n->cq = cq;
+            n->lq = lq;
+            return n;
+        }
+        auto k = QualKeyOf(t, cq, lq);
+        if (auto p = qual_intern.find(k)) return *p;
+        // Also remember the source t so flipping back hits the same canonical pointer.
+        auto k0 = QualKeyOf(t, t->cq, t->lq);
+        if (!qual_intern.find(k0)) qual_intern[k0] = t;
         auto n = NewType(t->kind, t->line);
         *n = *t;
-        n->cq = true;
+        n->cq = cq;
+        n->lq = lq;
+        qual_intern[k] = n;
         return n;
+    }
+
+    // The same type with its contents read-only (§9.5).
+    TypeExpr *ConstOf(TypeExpr *t) {
+        return t->cq ? t : WithQuals(t, true, t->lq);
     }
 
     // The same type without its linear qualifiers: what a load of a const value
@@ -3358,27 +3487,16 @@ struct Ast {
     // qualifiers, which are about its own pointee.
     TypeExpr *PlainOf(TypeExpr *t) {
         if ((!t->cq && !t->lq) || t->kind == TY_REF || t->kind == TY_SLICE) return t;
-        auto n = NewType(t->kind, t->line);
-        *n = *t;
-        n->cq = n->lq = false;
-        return n;
+        return WithQuals(t, false, false);
     }
 
     // The same type carrying an obligation (`linear T`), and the same type
     // without one: what a borrow of a `linear` value reads it as.
     TypeExpr *LinearOf(TypeExpr *t) {
-        if (t->lq) return t;
-        auto n = NewType(t->kind, t->line);
-        *n = *t;
-        n->lq = true;
-        return n;
+        return t->lq ? t : WithQuals(t, t->cq, true);
     }
     TypeExpr *BorrowedOf(TypeExpr *t) {
-        if (!t->lq) return t;
-        auto n = NewType(t->kind, t->line);
-        *n = *t;
-        n->lq = false;
-        return n;
+        return !t->lq ? t : WithQuals(t, t->cq, false);
     }
 
     template<typename T> T *NewDetail() {
@@ -3403,17 +3521,33 @@ struct Ast {
         return t;
     }
 
-    // The type constructors every pass builds types with. Each gives a
-    // fresh node at `line`: a type's identity is structural
-    // (TypeCheck::TypeEq), and the line is the construction's own.
+    // Canonical type constructors: intern composite shapes so identical types
+    // share one TypeExpr* pointer. Callers must never mutate returned nodes.
     TypeExpr *SliceOf(TypeExpr *elem, Line line) {
+        if (elem) {
+            if (auto p = slice_intern.find(elem)) return *p;
+        }
         auto t = NewType(TY_SLICE, line);
         t->sub = elem;
+        if (elem) {
+            slice_intern[elem] = t;
+            qual_intern[QualKeyOf(t, false, false)] = t;
+        }
         return t;
     }
-    // A plain or optional reference; a relative one sets its width and
-    // pool on the detail afterwards.
+    // A plain or optional reference.
     TypeExpr *RefTo(TypeExpr *sub, Line line, bool optional = false) {
+        if (sub) {
+            TypeRefKey k { sub, (uint8_t)optional };
+            if (auto p = ref_intern.find(k)) return *p;
+            auto t = NewType(TY_REF, line);
+            t->ref = NewDetail<TypeRef>();
+            t->ref->sub = sub;
+            t->ref->optional = optional;
+            ref_intern[k] = t;
+            qual_intern[QualKeyOf(t, false, false)] = t;
+            return t;
+        }
         auto t = NewType(TY_REF, line);
         t->ref = NewDetail<TypeRef>();
         t->ref->sub = sub;
@@ -3422,8 +3556,20 @@ struct Ast {
     }
     // An array of `kind` over `elem`; `size` is a fixed array's length or
     // a limited one's capacity where the maker knows it (-1: not yet, or
-    // none, for `[..]`).
+    // none, for `[..]`). Pending arrays (`elem->kind == TY_VOID`) stay fresh.
     TypeExpr *ArrayOf(TypeExpr *elem, ArrayKind kind, Line line, int64_t size = -1) {
+        if (elem && elem->kind != TY_VOID) {
+            TypeArrKey k { elem, size, (uint8_t)kind };
+            if (auto p = arr_intern.find(k)) return *p;
+            auto t = NewType(TY_ARRAY, line);
+            t->arr = NewDetail<TypeArray>();
+            t->arr->sub = elem;
+            t->arr->akind = kind;
+            t->arr->size = size;
+            arr_intern[k] = t;
+            qual_intern[QualKeyOf(t, false, false)] = t;
+            return t;
+        }
         auto t = NewType(TY_ARRAY, line);
         t->arr = NewDetail<TypeArray>();
         t->arr->sub = elem;

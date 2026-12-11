@@ -21,6 +21,7 @@ enum TokenRole : uint16_t {
     R_LIST = 64,          // A `(`, `[` or `{` whose list may end in a comma.
     R_FUNVAL = 128,       // The `{` of a trailing block, a function value.
     R_TRY_CONT = 256,     // `?` followed by a continuing form (`? 66`, `? return x`, `? { ... }`).
+    R_ASI_END = 512,      // Last token of a statement ended by an implicit newline semicolon (Tier 2).
 };
 
 struct Parser {
@@ -309,6 +310,18 @@ struct Parser {
         return true;
     }
 
+    // Optional semicolon at newline (Go/Swift ASI rule, Phase 27B.2): explicit `;` is always
+    // accepted; otherwise a newline, `}`, or EOF ends the statement and tags the last token with
+    // R_ASI_END so `goose format` aligns the next line cleanly.
+    void ExpectSemi(const char *what) {
+        if (IsNext(T_SEMI)) return;
+        if (lex.NewlineBefore() || lex.tok == T_RCURLY || lex.tok == T_EOF) {
+            if (lex.prevtokstart) RoleAt(lex.prevtokstart, R_ASI_END);
+            return;
+        }
+        Error(cat("expected ';' in ", what, ", found '", TokStr(), "'"));
+    }
+
     // `inline` is a keyword only before a function declaration (§7.13): it
     // stays a name everywhere else.
     bool AtInline() {
@@ -545,9 +558,8 @@ struct Parser {
     int ntries = 0;
     int npars = 0;
 
-    Node *TryOp(Node *e, Line line, Node *dflt = nullptr, TryKind kind = TRY_PROP, bool nl = false) {
+    Node *TryOp(Node *e, Line line, Node *dflt = nullptr, TryKind kind = TRY_PROP) {
         auto te = New<TryExpr>(line, e, dflt, kind);
-        te->mapped_newline = nl;
         te->ns = curns;
         return Finish(te);
     }
@@ -834,7 +846,14 @@ struct Parser {
                 }
             }
             ast.globals.insert(it, vd);
-            ast.topdecls.push_back(vd);
+            auto dit = ast.topdecls.end();
+            for (auto p = ast.topdecls.begin(); p != ast.topdecls.end(); ++p) {
+                if ((*p)->line.fileidx == vd->line.fileidx && (*p)->line.line > vd->line.line) {
+                    dit = p;
+                    break;
+                }
+            }
+            ast.topdecls.insert(dit, vd);
         }
         top_block->stmts.clear();
     }
@@ -1009,7 +1028,7 @@ struct Parser {
                     }
                     auto targetline = CurLine();
                     auto target = ExpectIdent("namespace alias");
-                    Expect(T_SEMI, "namespace alias");
+                    ExpectSemi("namespace alias");
                     nsaliases[name] = target;
                     ast.nsaliases.push_back({ fileidx, name, target, targetline });
                     return;
@@ -1019,7 +1038,7 @@ struct Parser {
                 if (lex.tok == T_IDENT && nsaliases.count(lex.attr))
                     Error(cat("namespace ", lex.attr, " is an alias in this file"));
                 filens = ExpectIdent("namespace declaration");
-                Expect(T_SEMI, "namespace declaration");
+                ExpectSemi("namespace declaration");
                 // The namespace exists from here, declarations or not, so an
                 // alias in another file may name it.
                 ast.NS(filens);
@@ -1047,7 +1066,7 @@ struct Parser {
         if (lex.tok == T_IDENT && lex.attr == "expect" && notes.empty()) {
             lex.Next();
             auto cond = ParseExpr();
-            Expect(T_SEMI, "expect");
+            ExpectSemi("expect");
             auto sf = new SFunction();
             ast.functions.push_back(sf);
             sf->line = line;
@@ -1085,7 +1104,7 @@ struct Parser {
                 CheckFreshTypeName(al->ns, al->name);
                 Expect(T_ASSIGN, "type alias");
                 al->type = ParseType();
-                Expect(T_SEMI, "type alias");
+                ExpectSemi("type alias");
                 al->end = PrevEnd();
                 ast.NS(al->ns).aliasmap[al->name] = al;
                 ast.topdecls.push_back(Finish(New<AliasDecl>(line, al)));
@@ -1150,7 +1169,7 @@ struct Parser {
                         if (!top_block) top_block = New<Block>(line);
                         auto vd = ParseVarDecl(false);
                         vd->ns = curns;
-                        Expect(T_SEMI, "variable declaration");
+                        ExpectSemi("variable declaration");
                         top_block->stmts.push_back(vd);
                         return;
                     }
@@ -1158,7 +1177,7 @@ struct Parser {
                 auto vd = ParseVarDecl(true);
                 vd->notes = std::move(notes);
                 if (vd->doc.empty()) vd->doc = notedoc;
-                Expect(T_SEMI, "global declaration");
+                ExpectSemi("global declaration");
                 // Automatic pure-const baking (`const X = ns::pure_fn(...)`) for imported qualified calls.
                 if (vd->isconst && !vd->isvar && vd->inits.size() == 1 && ast.comptime_batch) {
                     if (auto call = Is<Call>(vd->inits[0])) {
@@ -1227,7 +1246,7 @@ struct Parser {
             if (!IsNext(T_COMMA)) break;
             multi = true;
         } while (true);
-        Expect(T_SEMI, "import");
+        ExpectSemi("import");
         // Not a topdecl: the driver inlines the imported file's decls,
         // which keeps a dump of the program self-contained.
         if (!multi) imports.back().end = PrevEnd();
@@ -1678,7 +1697,7 @@ struct Parser {
             }
             Expect(T_RPAREN, "#platform parameters");
         }
-        Expect(T_SEMI, "#platform");
+        ExpectSemi("#platform");
         auto end = PrevEnd();
 
         auto pmod = cat("platform/", pname);
@@ -1737,7 +1756,7 @@ struct Parser {
         auto path = string(lex.sval);
         lex.Next();
         if (IsNext(T_AS)) (void)ExpectIdent("#import_dir");
-        Expect(T_SEMI, "#import_dir");
+        ExpectSemi("#import_dir");
         dirinputs.push_back(std::move(path));
     }
 
@@ -1752,7 +1771,7 @@ struct Parser {
         auto name = string(ExpectIdent("#import_file"));
         for (auto &in : inputs)
             if (in.first == name) Error(cat("duplicate #import_file name: ", name));
-        Expect(T_SEMI, "#import_file");
+        ExpectSemi("#import_file");
         inputs.emplace_back(name, path);
     }
 
@@ -2342,15 +2361,13 @@ struct Parser {
                                sf->cname == "gs_slice_pool_free" ||
                                sf->cname == "gs_slice_pool_regrow" ||
                                sf->cname == "gs_slice_pool_trim";
-                Expect(T_SEMI, "extern declaration");
+                ExpectSemi("extern declaration");
             } else {
                 if (!sf->requires_.empty() || !sf->ensures_.empty()) {
                     if (!sf->ensures_.empty() && sf->rets.size() > 1)
                         Error("ensures on a function with several results is not supported yet");
                 }
-                if (lex.tok == T_ASSIGN) {
-                    Error("only an extern fn takes a symbol after its signature: = \"symbol\" (§7.10)");
-                } else if (kept && lex.tok != T_LCURLY) {
+                if (kept && lex.tok != T_LCURLY && lex.tok != T_ASSIGN) {
                     // A missing body is the header's error.
                     Expect(T_LCURLY, "function body");
                 }
@@ -2369,7 +2386,17 @@ struct Parser {
                 FnScope(Parser &_p, SFunction *sf) : p(_p), saved(_p.curfn) { p.curfn = sf; }
                 ~FnScope() { p.curfn = saved; }
             } fs(*this, sf);
-            sf->body = ParseBlockExpr("function body");
+            if (IsNext(T_ASSIGN)) {
+                // Single-expression function body (`fn f(x: i64) -> i64 = x * x` or void `fn g(r) = r.ok()`).
+                auto expr = ParseExpr();
+                ExpectSemi("function body");
+                auto b = New<Block>(expr->line);
+                if (!sf->rets.empty()) b->tail = expr;
+                else b->stmts.push_back(expr);
+                sf->body = Finish(b, expr->end);
+            } else {
+                sf->body = ParseBlockExpr("function body");
+            }
             // The contract as checks (C1): requires at entry, ensures at the end of the body
             // (each `return` is wrapped where it is parsed).
             if (!sf->requires_.empty()) {
@@ -2588,7 +2615,8 @@ struct Parser {
                     lex.Next();
                     if (IsNext(T_COLON)) {
                         Expect(T_RBRACKET, "slice type");
-                        auto sl = ast.SliceOf(t, line);
+                        auto sl = ast.NewType(TY_SLICE, line);
+                        sl->sub = t;
                         qualify(sl);
                         t = sl;
                         continue;
@@ -2621,7 +2649,9 @@ struct Parser {
                 case T_BITAND: {
                     Role(R_TYPE_POSTFIX);
                     lex.Next();
-                    auto r = ast.RefTo(t, line);
+                    auto r = ast.NewType(TY_REF, line);
+                    r->ref = ast.NewDetail<TypeRef>();
+                    r->ref->sub = t;
                     qualify(r);
                     if (lex.tok == T_LT) Role(R_ANGLE_OPEN);
                     if (IsNext(T_LT)) {
@@ -2645,7 +2675,10 @@ struct Parser {
                         if (t->ref->optional) Error("type is already optional");
                         t->ref->optional = true;
                     } else {
-                        auto o = ast.RefTo(t, line, true);
+                        auto o = ast.NewType(TY_REF, line);
+                        o->ref = ast.NewDetail<TypeRef>();
+                        o->ref->sub = t;
+                        o->ref->optional = true;
                         qualify(o);
                         t = o;
                     }
@@ -2863,12 +2896,14 @@ struct Parser {
         lex.Next();
         auto sub = Sub(no_struct_lit);
         Node *val = nullptr;
-        switch (lex.tok) {
-            case T_SEMI: case T_RCURLY: case T_RPAREN: case T_RBRACKET: case T_COMMA: case T_AS:
-                break;
-            default: {
-                YieldValue yv(*this, true);
-                val = ParseExpr();
+        if (!lex.NewlineBefore()) {
+            switch (lex.tok) {
+                case T_SEMI: case T_RCURLY: case T_RPAREN: case T_RBRACKET: case T_COMMA: case T_AS:
+                    break;
+                default: {
+                    YieldValue yv(*this, true);
+                    val = ParseExpr();
+                }
             }
         }
         auto y = New<Yield>(line, val);
@@ -2967,7 +3002,7 @@ struct Parser {
                 lex.Next();
                 auto sub = Sub(no_struct_lit);
                 auto r = New<Return>(line);
-                if (lex.tok != T_SEMI && lex.tok != T_RCURLY && !AtReturnFrom()) {
+                if (lex.tok != T_SEMI && lex.tok != T_RCURLY && !lex.NewlineBefore() && !AtReturnFrom()) {
                     for (;;) {
                         r->vals.push_back(ParseExpr());
                         if (!IsNext(T_COMMA)) break;
@@ -2984,7 +3019,8 @@ struct Parser {
             case T_BREAK: {
                 lex.Next();
                 auto sub = Sub(no_struct_lit);
-                auto val = lex.tok != T_SEMI && lex.tok != T_RCURLY ? ParseExpr() : nullptr;
+                auto val = (lex.tok != T_SEMI && lex.tok != T_RCURLY && !lex.NewlineBefore())
+                               ? ParseExpr() : nullptr;
                 return Finish(New<Break>(line, val));
             }
             case T_CONTINUE:
@@ -3393,12 +3429,14 @@ struct Parser {
             auto line = CurLine();
             switch (lex.tok) {
                 case T_LPAREN:
+                    if (lex.NewlineBefore()) return e;
                     // A call is anchored where its callee is.
                     Role(R_LIST);
                     lex.Next();
                     e = ParseCallRest(e, {}, e->line);
                     continue;
                 case T_LBRACKET:
+                    if (lex.NewlineBefore()) return e;
                     e = ParseIndexOrSlice(e, line);
                     continue;
                 case T_DOT: {
@@ -3456,14 +3494,21 @@ struct Parser {
                     auto qptr = lex.attr.data();
                     lex.Next();
                     auto nl = lex.tokline > qline;
+                    // Under optional semicolons, a newline after `?` ends the propagation expression
+                    // (`foo()?\nreturn 0` is two statements, not `TRY_RETURN`).
+                    if (nl) {
+                        e = TryOp(e, line, nullptr, TRY_PROP);
+                        continue;
+                    }
                     if (lex.tok == T_RETURN) {
                         RoleAt(qptr, R_TRY_CONT);
                         auto rline = CurLine();
                         lex.Next();
                         auto sub = Sub(no_struct_lit);
                         auto r = New<Return>(rline);
-                        if (lex.tok != T_SEMI && lex.tok != T_RCURLY && lex.tok != T_RPAREN &&
-                            lex.tok != T_RBRACKET && lex.tok != T_COMMA && !AtReturnFrom()) {
+                        if (!lex.NewlineBefore() && lex.tok != T_SEMI && lex.tok != T_RCURLY &&
+                            lex.tok != T_RPAREN && lex.tok != T_RBRACKET && lex.tok != T_COMMA &&
+                            !AtReturnFrom()) {
                             for (;;) {
                                 r->vals.push_back(ParseExpr());
                                 if (!IsNext(T_COMMA)) break;
@@ -3475,7 +3520,7 @@ struct Parser {
                             r->ns = curns;
                         }
                         Node *rn = (curfn && !curfn->ensures_.empty()) ? EnsureReturn(r, rline) : Finish(r);
-                        e = TryOp(e, line, rn, TRY_RETURN, nl);
+                        e = TryOp(e, line, rn, TRY_RETURN);
                         continue;
                     }
                     if (lex.tok == T_BREAK) {
@@ -3483,22 +3528,24 @@ struct Parser {
                         auto bline = CurLine();
                         lex.Next();
                         auto sub = Sub(no_struct_lit);
-                        Node *val = (lex.tok != T_SEMI && lex.tok != T_RCURLY && lex.tok != T_RPAREN &&
-                                     lex.tok != T_RBRACKET && lex.tok != T_COMMA) ? ParseExpr() : nullptr;
-                        e = TryOp(e, line, Finish(New<Break>(bline, val)), TRY_BREAK, nl);
+                        Node *val = (!lex.NewlineBefore() && lex.tok != T_SEMI && lex.tok != T_RCURLY &&
+                                     lex.tok != T_RPAREN && lex.tok != T_RBRACKET && lex.tok != T_COMMA)
+                                        ? ParseExpr()
+                                        : nullptr;
+                        e = TryOp(e, line, Finish(New<Break>(bline, val)), TRY_BREAK);
                         continue;
                     }
                     if (lex.tok == T_CONTINUE) {
                         RoleAt(qptr, R_TRY_CONT);
                         auto cline = CurLine();
                         lex.Next();
-                        e = TryOp(e, line, Finish(New<Continue>(cline)), TRY_CONTINUE, nl);
+                        e = TryOp(e, line, Finish(New<Continue>(cline)), TRY_CONTINUE);
                         continue;
                     }
                     if (lex.tok == T_LCURLY && !no_struct_lit) {
                         RoleAt(qptr, R_TRY_CONT);
                         auto fv = ParseFunVal();
-                        e = TryOp(e, line, fv, TRY_BLOCK, nl);
+                        e = TryOp(e, line, fv, TRY_BLOCK);
                         continue;
                     }
                     if (lex.tok == T_IDENT || lex.tok == T_COLONCOLON || lex.tok == T_INTLIT ||
@@ -3508,10 +3555,10 @@ struct Parser {
                         RoleAt(qptr, R_TRY_CONT);
                         auto sub = Sub(no_struct_lit);
                         auto mapped = ParsePostfix();
-                        e = TryOp(e, line, mapped, TRY_MAP, nl);
+                        e = TryOp(e, line, mapped, TRY_MAP);
                         continue;
                     }
-                    e = TryOp(e, line, nullptr, TRY_PROP, false);
+                    e = TryOp(e, line, nullptr, TRY_PROP);
                     continue;
                 }
                 case T_AS: {
@@ -3929,7 +3976,7 @@ struct Parser {
         } else {
             Expect(T_COMMA, "const assert, which takes a message after its condition");
         }
-        Expect(T_SEMI, hash_form ? "#assert" : "const assert");
+        ExpectSemi(hash_form ? "#assert" : "const assert");
         return Finish(New<ConstAssert>(line, cond, msg));
     }
 
@@ -4027,6 +4074,13 @@ struct Parser {
             su->inits = std::move(inits);
             su->ns = curns;
             Finish(su);
+            // Struct-literal field punning (`Point { x, ..base }` -> `Point { x: x, ..base }`).
+            for (auto &fi : su->inits) {
+                if (fi.name.empty()) {
+                    if (auto id = Is<Ident>(fi.val); id && id->name.find("::") == string_view::npos)
+                        fi.name = id->name;
+                }
+            }
             auto named = 0;
             for (auto &fi : su->inits) {
                 if (Is<ConstFor>(fi.val) || Is<ConstIf>(fi.val)) return su;
@@ -4045,6 +4099,26 @@ struct Parser {
             // Empty expansions may disappear; mixed-form checks follow flattening.
             if (Is<ConstFor>(fi.val) || Is<ConstIf>(fi.val)) return sl;
             named += !fi.name.empty();
+        }
+        // Field punning when mixed with named fields (`Point { x, y: 2 }`), or under `..`
+        // when every initializer is a punnable unqualified identifier (`Point { x, .. }`).
+        bool pun = named > 0;
+        if (!pun && defaultall && !sl->inits.empty()) {
+            pun = true;
+            for (auto &fi : sl->inits) {
+                auto id = Is<Ident>(fi.val);
+                if (!id || id->name.find("::") != string_view::npos) { pun = false; break; }
+            }
+        }
+        if (pun) {
+            named = 0;
+            for (auto &fi : sl->inits) {
+                if (fi.name.empty()) {
+                    if (auto id = Is<Ident>(fi.val); id && id->name.find("::") == string_view::npos)
+                        fi.name = id->name;
+                }
+                named += !fi.name.empty();
+            }
         }
         if (named && named != (int)sl->inits.size())
             Error("struct literal mixes named and positional initializers");
@@ -4189,7 +4263,7 @@ struct Parser {
                     return true;
                 }
                 auto vd = ParseVarDecl(false);
-                Expect(T_SEMI, "variable declaration");
+                ExpectSemi("variable declaration");
                 b->stmts.push_back(vd);
                 return true;
             }
@@ -4239,14 +4313,24 @@ struct Parser {
                     auto op = lex.tok;
                     lex.Next();
                     auto rhs = ParseExpr();
-                    Expect(T_SEMI, "assignment statement");
+                    ExpectSemi("assignment statement");
+                    // Bare `_ = expr` discard lowers to `let _ = expr;` (Tier 2).
+                    if (op == T_ASSIGN) {
+                        if (auto id = Is<Ident>(e); id && id->name == "_") {
+                            auto vd = New<VarDecl>(e->line, false);
+                            vd->names.push_back(id->name);
+                            vd->inits.push_back(rhs);
+                            b->stmts.push_back(Finish(vd, rhs->end));
+                            return true;
+                        }
+                    }
                     b->stmts.push_back(Finish(New<Assign>(line, op, e, rhs)));
                     return true;
                 }
                 case T_INC: case T_DEC: {
                     auto op = lex.tok;
                     lex.Next();
-                    Expect(T_SEMI, "increment statement");
+                    ExpectSemi("increment statement");
                     b->stmts.push_back(Finish(New<IncDec>(line, op, e)));
                     return true;
                 }
@@ -4266,6 +4350,12 @@ struct Parser {
         }
         // Block-ended constructs stand as statements without a semicolon.
         if (stmt_ended) {
+            b->stmts.push_back(e);
+            return true;
+        }
+        // Optional semicolon at newline (Go/Swift ASI rule, Tier 2).
+        if (lex.NewlineBefore() || (!tailok && (lex.tok == T_RCURLY || lex.tok == T_EOF))) {
+            if (lex.prevtokstart) RoleAt(lex.prevtokstart, R_ASI_END);
             b->stmts.push_back(e);
             return true;
         }
@@ -4327,7 +4417,7 @@ struct Parser {
                   " instead (§7.1)");
         lex.Next();
         auto rhs = ParseExpr();
-        Expect(T_SEMI, "assignment statement");
+        ExpectSemi("assignment statement");
         auto b = Finish(New<Block>(line));
         auto vd = Finish(New<VarDecl>(line, false));
         vd->results = true;
@@ -4355,7 +4445,7 @@ struct Parser {
             elseb = ParseBlockExpr("guard else");
             IsNext(T_SEMI);  // A redundant ';' after the block.
         } else {
-            Expect(T_SEMI, "guard");
+            ExpectSemi("guard");
         }
         auto rest = New<Block>(line);
         ParseBlockBody(rest);  // Through the '}' that ends b.

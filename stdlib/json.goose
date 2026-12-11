@@ -1072,6 +1072,20 @@ fn write<T>(out: u8[>..]&, v: T&) {
     write_value(f, v);
 }
 
+// Zero-alloc JSON object serializer for any struct value (works on rvalues with zero boilerplate).
+fn write_obj<T>(out: u8[>..]&, v: T) #requires is_struct<T> {
+    var f = Out { out: out };
+    f.out.push('{');
+    var first = true;
+    const for <N, F> in fields<T> {
+        if !first { f.out.push(','); }
+        first = false;
+        format_key(f.out, N);
+        write_value(f, v.F);
+    }
+    f.out.push('}');
+}
+
 fn read_ranged(f: Json&, lo: i64, hi: i64) -> i64 {
     let x = read_int(f.r);
     if x < lo || x > hi { fail(f.r, "integer out of range"); return 0; }
@@ -1144,7 +1158,8 @@ fn ::write_value(f: json::Out&, v: f32) { json::format_number(f.out, v); }
 fn ::write_value(f: json::Out&, v: f64) { json::format_number(f.out, v); }
 fn ::write_value(f: json::Out&, v: bool) { json::format_bool(f.out, v); }
 fn ::write_value(f: json::Out&, v: u8[>..]&) { json::format_string(f.out, v); }
-fn ::write_value(f: json::Out&, v: u8[:]) { json::format_string(f.out, v); }
+fn ::write_value(f: json::Out&, v: const u8[>..]&) { json::format_string(f.out, v); }
+fn ::write_value(f: json::Out&, v: const u8[:]) { json::format_string(f.out, v); }
 
 fn ::spell<E>(f: json::Out&, e: E&, name: u8[:]) -> u8[:] { name }
 fn ::begin_object(f: json::Out&) { f.out.push('{'); }

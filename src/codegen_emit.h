@@ -454,11 +454,11 @@ GOOSE_IMPL vector<string> CodeGen::BraceFields(const string &ct) {
 
 // The top-level elements of a brace initializer "{ a, b }", split at the
 // commas outside parentheses, brackets, braces and literals.
-GOOSE_IMPL vector<string> CodeGen::SplitBraceInit(const string &init) {
+GOOSE_IMPL vector<string> CodeGen::SplitBraceInit(string_view init) {
     vector<string> parts;
-    auto trim = [](string s) {
+    auto trim = [](string_view s) {
         auto b = s.find_first_not_of(' '), e = s.find_last_not_of(' ');
-        return b == string::npos ? string() : s.substr(b, e - b + 1);
+        return b == string_view::npos ? string() : string(s.substr(b, e - b + 1));
     };
     if (init.size() < 2 || init.front() != '{' || init.back() != '}') return parts;
     auto body = init.substr(1, init.size() - 2);
@@ -495,22 +495,30 @@ GOOSE_IMPL vector<string> CodeGen::SplitBraceInit(const string &init) {
 // declared at function scope is handled correctly, and every name is
 // unique within its function (Unique2), which is what makes the move safe.
 GOOSE_IMPL string CodeGen::HoistAggregateDecls(string &b) {
-    static const unordered_set<string> keep = {
+    static const unordered_set<string_view> keep = {
         "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
         "uint64_t", "float", "double", "int", "char", "size_t", "void", "return", "goto",
         "break", "continue", "else", "do", "case", "default", "static", "const", "extern",
         "volatile", "register", "unsigned", "signed", "long", "short", "struct", "union",
         "enum", "typedef", "if", "for", "while", "switch",
     };
-    static const unordered_set<string> scalars = {
+    static const unordered_set<string_view> scalars = {
         "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
         "uint64_t", "float", "double", "int", "char", "size_t", "void",
     };
     auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
     string decls, out;
-    out.reserve(b.size());
+    bool modified = false;
     size_t pos = 0;
+    auto ensure_out = [&](size_t line_start) {
+        if (!modified) {
+            modified = true;
+            out.reserve(b.size());
+            out.append(b.data(), line_start);
+        }
+    };
     while (pos < b.size()) {
+        size_t line_start = pos;
         auto nl = b.find('\n', pos);
         if (nl == string::npos) nl = b.size();
         string_view line(b.data() + pos, nl - pos);
@@ -518,19 +526,18 @@ GOOSE_IMPL string CodeGen::HoistAggregateDecls(string &b) {
         size_t i = 0;
         while (i < line.size() && line[i] == ' ') i++;
         auto indent = i;
-        // So is a loop counter declared in a for: the loop's body would be
-        // a block of its own.
         if (linedirs && line.substr(i, 5) == "for (") {
             auto ts = i + 5, j = ts;
             while (j < line.size() && isid(line[j])) j++;
-            string type(line.substr(ts, j - ts));
+            string_view type = line.substr(ts, j - ts);
             if (!type.empty() && (!keep.count(type) || scalars.count(type)) && j < line.size() &&
                 line[j] == ' ') {
                 auto ns = ++j;
                 while (j < line.size() && isid(line[j])) j++;
-                string name(line.substr(ns, j - ns));
+                string_view name = line.substr(ns, j - ns);
                 if (!name.empty() && !isdigit((unsigned char)name[0]) &&
                     line.substr(j, 3) == " = ") {
+                    ensure_out(line_start);
                     Append(decls, "    ", type, " ", name, ";\n");
                     out.append(line.substr(0, ts));
                     out.append(line.substr(ns));
@@ -541,37 +548,37 @@ GOOSE_IMPL string CodeGen::HoistAggregateDecls(string &b) {
         }
         auto ts = i;
         while (i < line.size() && isid(line[i])) i++;
-        string type(line.substr(ts, i - ts));
+        string_view type = line.substr(ts, i - ts);
         bool hoist = false;
-        string name, init;
-        // Under -g scalars and pointers move too: a C block that
-        // declares a variable is a lexical block in the debug information,
-        // and a debugger puts a breakpoint location in each block a line's
-        // code passes through, so one Goose line would stop several times.
-        string stars;
+        string_view name, init, stars;
         auto scalar = linedirs && scalars.count(type);
         if (!type.empty() && !isdigit((unsigned char)type[0]) && (!keep.count(type) || scalar) &&
             i < line.size() && line[i] == ' ') {
             i++;
+            auto ss = i;
             if (linedirs)
-                while (i < line.size() && line[i] == '*') stars += '*', i++;
+                while (i < line.size() && line[i] == '*') i++;
+            stars = line.substr(ss, i - ss);
             auto ns = i;
             while (i < line.size() && isid(line[i])) i++;
-            name = string(line.substr(ns, i - ns));
+            name = line.substr(ns, i - ns);
             if (!name.empty() && !isdigit((unsigned char)name[0])) {
                 auto rest = line.substr(i);
                 if (rest == ";") hoist = true;
                 else if (rest.size() > 4 && rest.substr(0, 3) == " = " && rest.back() == ';') {
-                    init = string(rest.substr(3, rest.size() - 4));
+                    init = rest.substr(3, rest.size() - 4);
                     hoist = true;
                 }
             }
         }
         if (!hoist) {
-            out.append(line);
-            out += '\n';
+            if (modified) {
+                out.append(line);
+                out += '\n';
+            }
             continue;
         }
+        ensure_out(line_start);
         Append(decls, "    ", type, " ", stars, name, ";\n");
         if (!init.empty()) {
             out.append(indent, ' ');
@@ -579,13 +586,7 @@ GOOSE_IMPL string CodeGen::HoistAggregateDecls(string &b) {
                 Append(out, name, " = ", init, ";\n");
                 continue;
             }
-            // A brace initializer of a slice or core reference type gives
-            // every member, and becomes their assignments: TinyCC compiles
-            // a compound literal into a memset call that zeroes it, its
-            // stores, and a copy. The members' values never read the
-            // variable, whose declaration they initialized. Any other one
-            // becomes a compound literal (C99).
-            auto fs = BraceFields(type);
+            auto fs = BraceFields(string(type));
             auto vals = fs.empty() ? vector<string>() : SplitBraceInit(init);
             if (fs.empty() || vals.size() != fs.size()) {
                 Append(out, name, " = (", type, ")", init, ";\n");
@@ -596,7 +597,7 @@ GOOSE_IMPL string CodeGen::HoistAggregateDecls(string &b) {
             out += '\n';
         }
     }
-    b = out;
+    if (modified) b = std::move(out);
     return decls;
 }
 
@@ -756,9 +757,16 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     // The element-run twin is the same body: the larger count of the two.
     stackown[sp] = std::max(stackown[sp], stkmax);
     // The regions and the markers resolve now that every stack this body
-    // grows, and where it grows it, is known.
-    auto plan = PlanTopCaches();
-    auto bodyout = ExpandTopMarkers(body, plan);
+    // grows, and where it grows it, is known. Fast-path functions with no
+    // stack-top markers to avoid redundant full-body scans/copies.
+    TopCachePlan plan;
+    string bodyout;
+    if (toporder.empty() && lenslots.empty() && body.find("@@gs") == string::npos) {
+        bodyout = std::move(body);
+    } else {
+        plan = PlanTopCaches();
+        bodyout = ExpandTopMarkers(body, plan);
+    }
     assert(bodyout.find("@@gs") == string::npos);
     auto decls = HoistAggregateDecls(bodyout);
     if (sp->sf->coro) {

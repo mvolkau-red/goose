@@ -443,7 +443,7 @@ GOOSE_IMPL TypeExpr *TypeCheck::ColumnSlice(Dot *d, TypeExpr *arr, bool &writabl
         d->colidx = i;
         if ((f.sealed || inst->st->issealed) && !MayWriteFields(inst->st, d)) writable = false;
         auto t = ast.SliceOf(inst->ftypes[i], d->line);
-        t->cq = !writable;
+        if (!writable) t = ast.ConstOf(t);
         return t;
     }
     return nullptr;
@@ -603,9 +603,10 @@ GOOSE_IMPL Node *TypeCheck::AutoRef(Node *n, Val &v, bool writes) {
     auto u = ast.New<Unary>(n->line, T_BITAND, n);
     u->synth = true;
     u->writes = writes;
+    for (auto &a : v.alts) if (a.root) a.root->addrtaken = true;
     SlotRoots(v);
     v.type = ast.RefTo(ast.PlainOf(StorageType(v)), n->line);
-    v.type->cq = !v.writable;   // The reference carries a const value's qualifier.
+    if (!v.writable) v.type = ast.ConstOf(v.type);   // The reference carries a const value's qualifier.
     v.lvalue = false;
     u->exprtype = v.type;
     return u;
@@ -973,9 +974,10 @@ GOOSE_IMPL bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
     // a `const T&` where the lvalue is read-only (§9.5).
     if (BindsRef(v, dt)) {
         if (fitnode) NoRowAddress(fitnode);
+        for (auto &a : v.alts) if (a.root) a.root->addrtaken = true;
         SlotRoots(v);
         t = v.type = ast.RefTo(ast.PlainOf(StorageType(v)), dt->line);
-        v.type->cq = !v.writable;
+        if (!v.writable) t = v.type = ast.ConstOf(t);
         v.lvalue = false;
     }
     // The null literal fits any optional (plain or relative).
@@ -993,7 +995,7 @@ GOOSE_IMPL bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
         if (at->kind == TY_ARRAY && !IsColsArr(at) && TypeEq(at->arr->sub, dt->sub)) {
             if (at != t) v.ClearReads();   // As DerefLValue.
             t = v.type = ast.SliceOf(at->arr->sub, dt->line);
-            t->cq = !v.writable;
+            if (!v.writable) t = v.type = ast.ConstOf(t);
             v.lvalue = false;
             v.reusable = 0;   // A view of a pool is not the pool, as a[..] is not.
         }
@@ -1395,7 +1397,8 @@ GOOSE_IMPL Val TypeCheck::CheckRefOf(Unary *x) {
     // when it is bound by reference (AutoRef), whatever its type says.
     if (lv.var && lv.type->kind == TY_SLICE)
         v.writable = v.writable && RefProvOf(lv.var).writable;
-    v.type->cq = !v.writable;   // `&x` of a const value is a `const T&` (§9.5).
+    if (!v.writable) v.type = ast.ConstOf(v.type);   // `&x` of a const value is a `const T&` (§9.5).
+    if (lv.var) lv.var->addrtaken = true;
     if (lv.var && v.writable && x->writes) NoteWritableRef(lv.var, x);
     if (auto sv = SliceVarOf(lv.var)) sv->slotref = true;
     return v;

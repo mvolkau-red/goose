@@ -79,9 +79,9 @@ struct NamedResultStop {
 
 void CloneNodes(Ast &ast, const vector<Node *> &src, vector<Node *> &dst);
 MatchArm CloneArm(Ast &ast, const MatchArm &arm);
-void ArmChildren(const vector<MatchArm> &arms, const function<void(Node *)> &f);
+void ArmChildren(const vector<MatchArm> &arms, NodeVisitor f);
 bool HasYield(const Node *n);
-void RunChildren(Node *n, const function<void(Node *)> &f);
+void RunChildren(Node *n, NodeVisitor f);
 int CountNodes(Node *n);
 bool ReturnsTo(Node *n, SFunction *sf);
 bool MayReachLocal(Node *n, const VarDef *v);

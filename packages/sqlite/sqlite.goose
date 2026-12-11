@@ -151,6 +151,18 @@ fn run_tx_stmt(db: i64, sql: const u8[:]) -> bool {
     return ok;
 }
 
+// Asserting one-shot SQL execution & scoped transaction helper (Tier 1 ergonomics).
+fn exec_ok(db: i64, sql: const u8[:]) { assert(exec(db, sql)); }
+
+fn tx<F>(db: i64) {
+    assert(run_tx_stmt(db, "BEGIN"));
+    var committed = false;
+    defer if !committed { let _ = run_tx_stmt(db, "ROLLBACK"); }
+    F();
+    assert(run_tx_stmt(db, "COMMIT"));
+    committed = true;
+}
+
 thread_fn writer_actor() {
     let init = mget<WriterInit>();
     let db = open(init.path);

@@ -560,6 +560,7 @@ inline vector<OutLine> Lines(const vector<Item> &items, const unordered_map<int,
             auto comma = last.comma || IsTok(last, T_COMMA);
             havecode = true;
             ended = IsTok(last, T_SEMI) || IsTok(last, T_RCURLY) || IsOpener(last) ||
+                    (last.roles & R_ASI_END) ||
                     (comma && !inblock) || (IsTok(last, T_FATARROW) && inblock && !stack.empty());
             prevhang = IsOpener(last) && !stack.empty() && stack.back().item == (int)(k - 1) &&
                        stack.back().hanging;

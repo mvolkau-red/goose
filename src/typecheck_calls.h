@@ -1601,9 +1601,10 @@ GOOSE_IMPL void TypeCheck::RefSliceArgs(vector<Val> &argvals, const vector<TypeE
         auto pt = ptypes[i];
         if (!IsPlainRef(pt) || pt->ref->sub->kind != TY_SLICE) continue;
         if (BindsRef(av, pt)) {
+            for (auto &a : av.alts) if (a.root) a.root->addrtaken = true;
             SlotRoots(av);
             av.type = ast.RefTo(ast.PlainOf(av.type), at);
-            av.type->cq = !av.writable;
+            if (!av.writable) av.type = ast.ConstOf(av.type);
             av.lvalue = false;
         }
         NoteHeld(av, pt->ref->sub);

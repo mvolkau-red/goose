@@ -333,9 +333,17 @@ inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, c
 }
 
 // Declared in jit.h; compiles a C source string directly into a relocatable
-// object file via vendored libtcc (used by `goose build --fast`).
+// object file or Linux ELF executable via vendored libtcc (used by `goose build --fast`).
 bool CompileJitObject(const string &source, const string &libpath, const string &objpath,
                       bool debuginfo, const string &incdir, string &err);
+bool CompileJitExecutable(const string &source, const vector<string> &extra_objs,
+                          const string &libpath, const string &exepath,
+                          bool debuginfo, const string &incdir, string &err);
+
+struct BuildTimings {
+    double compile_ms = 0;
+    double link_ms = 0;
+};
 
 // Odin-style sharded multi-TU build: content-addressed object cache under
 // GOOSE_HOME/build/obj/ + parallel compilation of changed shards (or in-process
@@ -344,7 +352,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                                   const string &builddir, const Toolchain &tc,
                                   const BuildOptions &opts, FILE *msgs,
                                   const vector<string> &nativersps, const string &output,
-                                  const string &tcc_libpath) {
+                                  const string &tcc_libpath, BuildTimings *timings = nullptr) {
     Builder b { tc, opts, msgs };
     auto rtobj = RuntimeObject(b);
     if (rtobj.empty()) return 1;
@@ -435,13 +443,22 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     };
 
     string fast_bundle_obj;
+    auto exe = ResolveExePath(rootfile, opts, output);
+    auto t_comp0 = chrono::steady_clock::now();
     if (!missing.empty()) {
         std::error_code ec;
         filesystem::create_directories(filesystem::path(cachebase), ec);
-        if (use_tcc_obj && missing.size() > 8 && !opts.shared && !opts.dryrun) {
+        bool try_tcc_bundle = use_tcc_obj && !opts.shared && !opts.dryrun &&
+            (missing.size() > 8
+#ifdef __linux__
+             || (missing.size() == jobs.size() && nativersps.empty() && !getenv("GOOSE_NO_TCC_EXE"))
+#endif
+            );
+        if (try_tcc_bundle) {
             // V-compiler cold --fast steal: bundle all missing shards into ONE single
-            // libtcc compile (parses sp.common_h once instead of N times and links 1 obj).
-            ProgressStep step(cat("compiling ", missing.size(), " shards as 1 TU (libtcc)"));
+            // libtcc compile (parses sp.common_h once instead of N times).
+            // When no external native package archives are needed on Linux, try in-process
+            // TCC_OUTPUT_EXE directly (skips disk .o write and external linker fork!).
             bool has_main = false;
             size_t total_bytes = sp.common_h.size() + 64;
             for (auto idx : missing) {
@@ -472,6 +489,28 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                 csrc += "\n";
             }
             filesystem::create_directories(filesystem::path(builddir), ec);
+            if (nativersps.empty() && !getenv("GOOSE_NO_TCC_EXE")) {
+                auto exedirpath = filesystem::path(exe).parent_path();
+                if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
+                vector<string> extra_objs;
+                for (size_t i = 0; i < jobs.size(); i++)
+                    if (hit[i]) extra_objs.push_back(jobs[i].objpath);
+                extra_objs.push_back(rtobj);
+                string exe_err;
+                bool linked_exe = false;
+                {
+                    ProgressStep step(cat("compiling ", missing.size(), " shards as 1 TU (libtcc)"));
+                    linked_exe = CompileJitExecutable(csrc, extra_objs, tcc_libpath, exe, opts.debug, builddir, exe_err);
+                }
+                if (linked_exe) {
+                    if (timings) timings->compile_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_comp0).count();
+                    fprintf(msgs, "built %s\n", exe.c_str());
+                    return 0;
+                }
+                if (opts.verbose)
+                    ProgressPrint(cat("libtcc direct link fallback (", exe_err, "); using ", tc.name));
+            }
+            ProgressStep step(cat("compiling ", missing.size(), " shards as 1 TU (libtcc)"));
             fast_bundle_obj = cat(builddir, "/fast_bundle.", objext);
             auto tmp = cat(fast_bundle_obj, ".", nonce, ".tmp.", objext);
             string err;
@@ -557,6 +596,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
             if (failed.load()) return 1;
         }
     }
+    if (timings) timings->compile_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_comp0).count();
 
     vector<string> objects;
     if (!fast_bundle_obj.empty()) {
@@ -569,6 +609,26 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
         for (auto &j : jobs) objects.push_back(j.objpath);
     }
     objects.push_back(rtobj);
+
+    if (!opts.dryrun) {
+        std::error_code ec;
+        auto exedirpath = filesystem::path(exe).parent_path();
+        if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
+    }
+    auto t_link0 = chrono::steady_clock::now();
+#ifdef __linux__
+    if (use_tcc_obj && fast_bundle_obj.empty() && !opts.shared && !opts.dryrun &&
+        nativersps.empty() && !getenv("GOOSE_NO_TCC_EXE")) {
+        string exe_err;
+        if (CompileJitExecutable("", objects, tcc_libpath, exe, opts.debug, builddir, exe_err)) {
+            if (timings) timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
+            fprintf(msgs, "built %s\n", exe.c_str());
+            return 0;
+        }
+        if (opts.verbose)
+            ProgressPrint(cat("libtcc warm link fallback (", exe_err, "); using ", tc.name));
+    }
+#endif
     if (use_tcc_obj && tc.style != "msvc") {
         #ifdef _WIN32
             auto support = cat(tcc_libpath, "/lib/libtcc1.a");
@@ -578,14 +638,8 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
         #endif
         if (PathExists(support)) objects.push_back(support);
     }
-
-    auto exe = ResolveExePath(rootfile, opts, output);
-    if (!opts.dryrun) {
-        std::error_code ec;
-        auto exedirpath = filesystem::path(exe).parent_path();
-        if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
-    }
     if (!b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+    if (timings) timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
     return 0;
 }

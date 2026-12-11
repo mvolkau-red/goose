@@ -108,13 +108,13 @@ fn test_swar_and_html(t: test::Suite&) {
     test::eq_str(t, "html_escape_exact", buf, "hello &lt;a href=&quot;x&quot;&gt;Tom &amp; &#39;Jerry&#39;&lt;/a&gt;!");
 
     var hbuf: u8[>..] = [];
-    html::append_hole(hbuf, 42);
+    html_append(hbuf, 42);
     hbuf.push(',');
-    html::append_hole(hbuf, -7 as i32);
+    html_append(hbuf, -7 as i32);
     hbuf.push(',');
-    html::append_hole(hbuf, true);
+    html_append(hbuf, true);
     hbuf.push(',');
-    html::append_hole(hbuf, "<ok>");
+    html_append(hbuf, "<ok>");
     test::eq_str(t, "html_append_hole_overloads", hbuf, "42,-7,true,&lt;ok&gt;");
 
     // Throughput benchmark for html::escape on realistic 8 KB template text

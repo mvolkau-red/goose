@@ -273,8 +273,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             auto view = t->kind == TY_SLICE || (t->kind == TY_ARRAY && t->arr->akind != A_FIXED);
             Val v;
             if (view) {
-                auto st = ast.SliceOf(t->kind == TY_SLICE ? t->sub : t->arr->sub, c->line);
-                st->cq = true;
+                auto st = ast.ConstOf(ast.SliceOf(t->kind == TY_SLICE ? t->sub : t->arr->sub, c->line));
                 c->rettypes.push_back(st);
                 v.type = st;
                 v.Set(nullptr, true);   // Static data owns what it holds.
@@ -1045,7 +1044,7 @@ GOOSE_IMPL void TypeCheck::CheckPrintable(Call *c, const char *what, vector<Node
                          ": give ", TypeStr(t), " a format overload of its own (§3.7)"));
     }
     c->fmtcontexts.push_back(context);
-    c->fmtspecs.insert(c->fmtspecs.end(), context->fmtspecs.begin(), context->fmtspecs.end());
+    for (auto &fs : context->fmtspecs) c->fmtspecs.push_back(fs);
 }
 
 // The first type rendering a value of type t meets that one of context c's
