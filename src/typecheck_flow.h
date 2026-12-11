@@ -1385,8 +1385,13 @@ GOOSE_IMPL void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
     } else if (auto l = Is<LoopExpr>(x)) {
         breaks(l->breaks);
     } else if (auto i = Is<IfExpr>(x)) {
-        block(i->thenb);
-        if (i->elseb) RetypeBranch(i->elseb, t);
+        if (i->lowered) {
+            i->lowered->exprtype = t;
+            RetypeBranches(i->lowered, t);
+        } else {
+            block(i->thenb);
+            if (i->elseb) RetypeBranch(i->elseb, t);
+        }
     } else if (auto m = Is<MatchExpr>(x)) {
         for (auto &arm : m->arms) RetypeBranch(arm.body, t);
     } else if (auto te = Is<TryExpr>(x); te && te->lowered) {
@@ -1436,6 +1441,45 @@ GOOSE_IMPL void TypeCheck::RetypeBranch(Node *&n, TypeExpr *t) {
 // CheckJoin moved to typecheck_templates.h.
 
 GOOSE_IMPL Val TypeCheck::CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue) {
+    // Phase 27C P3.3: `if expr is Pat(v) [&& g1 && g2 ...] { then } [else { alt }]` lowers directly to MatchExpr.
+    IsExpr *ise = nullptr;
+    Node *is_guard = nullptr;
+    {
+        vector<Node *> guards;
+        Node *cur = x->cond;
+        while (auto bin = Is<Binary>(cur)) {
+            if (bin->op != T_ANDAND) break;
+            guards.push_back(bin->right);
+            cur = bin->left;
+        }
+        if (auto found = Is<IsExpr>(cur)) {
+            ise = found;
+            for (auto it = guards.rbegin(); it != guards.rend(); ++it)
+                is_guard = is_guard ? ast.New<Binary>((*it)->line, T_ANDAND, is_guard, *it) : *it;
+        }
+    }
+    if (ise) {
+        if (wantvalue && !x->elseb)
+            Error(x, "an if used as a value requires an else branch");
+        auto m = ast.New<MatchExpr>(x->line, ise->expr);
+        MatchArm okarm;
+        okarm.pat = ise->pat;
+        okarm.guard = is_guard;
+        okarm.body = x->thenb;
+        m->arms.push_back(std::move(okarm));
+        if (ise->pat.kind != P_WILDCARD || is_guard) {
+            MatchArm elsearm;
+            elsearm.pat.kind = P_WILDCARD;
+            elsearm.generated = true;
+            elsearm.body = x->elseb ? x->elseb : ast.New<Block>(x->line);
+            m->arms.push_back(std::move(elsearm));
+        }
+        x->lowered = m;
+        NodeScope mns(*this, m);
+        auto v = CheckMatch(m, expected, wantvalue);
+        m->exprtype = v.type ? v.type : ast.voidtype;
+        return v;
+    }
     auto onpath = argpath == x;
     auto onjoin = joinpath == x;
     CheckCond(x->cond);
@@ -2113,8 +2157,13 @@ GOOSE_IMPL Val TypeCheck::CheckStructUpdate(StructUpdate *su, TypeExpr *expected
             Error(su->base, cat("..base cannot be an optional reference (", TypeStr(bv.type), ")"));
         auto bt = IsPlainRef(bv.type) ? bv.type->ref->sub : bv.type;
 
-        ConstNamesIn(su->type);
-        auto t = Subst(su->type);
+        TypeExpr *t = nullptr;
+        if (!su->type) {
+            t = bt;
+        } else {
+            ConstNamesIn(su->type);
+            t = Subst(su->type);
+        }
         if (t->kind == TY_GENERIC && !t->named->opaque)
             Error(su, cat("unknown type: ", t->named->name));
         if (t->kind == TY_STRUCT && t->struc->args.empty() && !t->struc->st->generics.empty() &&

@@ -203,7 +203,7 @@ pure fn base_name(s: const u8[:]) -> const u8[:] {
 
 // 6. Event-loop handler non-blocking lint: rejects blocking I/O / sleep calls inside
 //    functions whose unqualified name starts with `handler_prefix` (e.g. "handle_")
-//    or that carry `@<note_name>` (e.g. "route"), checked once in O(fns + edges).
+//    or that carry `@<note_name>` / typed note `<note_name>` (e.g. "web::Route"), in O(fns + edges).
 fn forbid_blocking_in_handlers(handler_prefix: const u8[:], note_name: const u8[:] = "") {
     let pool = decl_pool();
     let locs = decl_fn_locs();
@@ -219,13 +219,23 @@ fn forbid_blocking_in_handlers(handler_prefix: const u8[:], note_name: const u8[
         }
     }
     if note_name.len > 0 {
+        var owners: (const u8[:])[>..] = [];
         for n in decl_notes() {
-            if decl_str(pool, n.name) != note_name { continue; }
-            let owner = decl_str(pool, n.owner);
+            if decl_str(pool, n.name) == note_name {
+                let ow = decl_str(pool, n.owner);
+                if ow.len > 0 { owners.push(ow); }
+            }
+        }
+        for nv in decl_note_vals() {
+            if decl_str(pool, nv.type_name) == note_name {
+                let ow = decl_str(pool, nv.owner);
+                if ow.len > 0 { owners.push(ow); }
+            }
+        }
+        for owner in owners {
             for i in 0..fns.len {
                 if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
-                let full = decl_str(pool, fns[i].name);
-                if full == owner || base_name(full) == owner { is_handler[i] = true; }
+                if decl_str(pool, fns[i].name) == owner { is_handler[i] = true; }
             }
         }
     }

@@ -143,6 +143,24 @@ GOOSE_IMPL Val TypeCheck::CheckNamedCall(Call *c, Ident *id, TypeExpr *expected)
         return CheckBuiltin(c, *bd, c->args, nullptr);
     }
     if (!bd) {
+        // Phase 27C P3.2: Newtype / positional tuple struct constructor `Kr(total)` / `Pair<i64, u8>(1, 2)`.
+        if (auto st = ast.LookupStruct(id->name, id->ns); st && st->istuple) {
+            if (c->trailing) Error(c, cat("tuple struct constructor ", st->name, " takes no trailing block"));
+            auto ty = ast.NewType(TY_STRUCT, c->line);
+            ty->struc = ast.NewDetail<TypeStruct>();
+            ty->struc->st = st;
+            for (auto ta : c->tyargs) ty->struc->args.push_back(Subst(ta));
+            auto sl = ast.New<StructLit>(c->line, ty);
+            sl->inits.reserve(c->args.size());
+            for (auto a : c->args) sl->inits.push_back({ string_view {}, a });
+            c->defaultinit = sl;
+            c->builtin = B_TUPLE_CTOR;
+            auto v = sl->Check(*this, expected);
+            sl->exprtype = v.type;
+            c->rettypes.clear();
+            c->rettypes.push_back(v.type);
+            return v;
+        }
         if (LookupVar(id->name, id->ns))
             Error(c, cat(id->name, " is a variable, not a function"));
         Error(c, cat("unknown function: ", id->name));
@@ -1204,7 +1222,11 @@ GOOSE_IMPL TypeExpr *TypeCheck::LitElemsAt(const Val &av, TypeExpr *dt, bool &to
 GOOSE_IMPL bool TypeCheck::HasOpaque(TypeExpr *t) {
     switch (t->kind) {
         case TY_GENERIC: return t->named->opaque;
-        case TY_STRUCT: for (auto a : t->struc->args) if (HasOpaque(a)) return true; return false;
+        case TY_STRUCT:
+            for (auto a : t->struc->args) if (HasOpaque(a)) return true;
+            if (t->struc->st->isanon)
+                for (auto &f : t->struc->st->fields) if (f.type && HasOpaque(f.type)) return true;
+            return false;
         case TY_ENUM:   for (auto a : t->enu->args) if (HasOpaque(a)) return true; return false;
         case TY_ARRAY:  return HasOpaque(t->arr->sub);
         case TY_SLICE:  return HasOpaque(t->sub);
@@ -1217,7 +1239,11 @@ GOOSE_IMPL bool TypeCheck::HasOpaque(TypeExpr *t) {
 GOOSE_IMPL bool TypeCheck::HasGenerics(TypeExpr *t) {
     switch (t->kind) {
         case TY_GENERIC: return !t->named->opaque;
-        case TY_STRUCT: for (auto a : t->struc->args) if (HasGenerics(a)) return true; return false;
+        case TY_STRUCT:
+            for (auto a : t->struc->args) if (HasGenerics(a)) return true;
+            if (t->struc->st->isanon)
+                for (auto &f : t->struc->st->fields) if (f.type && HasGenerics(f.type)) return true;
+            return false;
         case TY_ENUM:   for (auto a : t->enu->args) if (HasGenerics(a)) return true; return false;
         case TY_ARRAY:  return HasGenerics(t->arr->sub);
         case TY_SLICE:  return HasGenerics(t->sub);
@@ -1252,7 +1278,17 @@ GOOSE_IMPL bool TypeCheck::BindTypes(TypeExpr *pt, TypeExpr *at,
             return true;
         }
         case TY_STRUCT:
-            if (at->kind != TY_STRUCT || at->struc->st != pt->struc->st ||
+            if (at->kind != TY_STRUCT) return false;
+            if (pt->struc->st->isanon) {
+                auto ps = pt->struc->st, as = at->struc->st;
+                if (!as->isanon || ps->fields.size() != as->fields.size()) return false;
+                for (size_t i = 0; i < ps->fields.size(); i++) {
+                    if (ps->fields[i].name != as->fields[i].name) return false;
+                    if (!BindTypes(ps->fields[i].type, as->fields[i].type, b)) return false;
+                }
+                return true;
+            }
+            if (at->struc->st != pt->struc->st ||
                 at->struc->args.size() != pt->struc->args.size()) return false;
             for (size_t i = 0; i < pt->struc->args.size(); i++)
                 if (!BindTypes(pt->struc->args[i], at->struc->args[i], b)) return false;
@@ -2467,7 +2503,7 @@ GOOSE_IMPL void TypeCheck::NoteTemp(Node *n, const Val &v, int cyclecalls) {
 GOOSE_IMPL Node *TypeCheck::FindTemp(Node *n, bool self) {
     if (!n) return nullptr;
     if (self && n->nftemp) return n;
-    if (auto ie = Is<IfExpr>(n)) return FindTemp(ie->cond);
+    if (auto ie = Is<IfExpr>(n)) return FindTemp(ie->lowered ? (Node *)ie->lowered : ie->cond);
     if (auto m = Is<MatchExpr>(n)) return FindTemp(m->scrutinee);
     if (Is<Block>(n) || Is<EarlyBlock>(n) || Is<LoopExpr>(n) || Is<While>(n) ||
         Is<ForLoop>(n) || Is<FunVal>(n) || Is<InlineBlock>(n))
@@ -2514,7 +2550,7 @@ GOOSE_IMPL void TypeCheck::CycleCallTemps(int fi, Node *callnode) {
         });
         if (!t && k + 1 < path.size()) {
             auto next = path[k + 1].node;
-            if (auto ie = Is<IfExpr>(n)) {
+            if (auto ie = Is<IfExpr>(n); ie && !ie->lowered) {
                 if (next != ie->cond) t = FindTemp(ie->cond);
             } else if (auto m = Is<MatchExpr>(n)) {
                 if (next != m->scrutinee) t = FindTemp(m->scrutinee);

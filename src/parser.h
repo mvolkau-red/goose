@@ -1050,6 +1050,13 @@ struct Parser {
             default: break;
         }
         declseen = true;
+        if (lex.tok == T_AT && lex.PeekTok() == T_NOT) {
+            Note n;
+            ParseSingleNote(n, true);
+            IsNext(T_SEMI);
+            ast.standalone_notes.push_back(std::move(n));
+            return;
+        }
         vector<Note> notes;
         string_view notedoc;
         if (lex.tok == T_AT) {
@@ -1075,7 +1082,7 @@ struct Parser {
             sf->name = ast.Intern(cat("__gs_expect_", ast.functions.size()));
             sf->ns = curns;
             sf->qname = ast.QualifiedName(sf->ns, sf->name);
-            sf->notes.push_back({ "expect", "", line });
+            sf->notes.push_back({ "expect", "", "", curns, line, false });
             sf->has_rets = true;
             sf->rets.push_back(ast.NewType(TY_BOOL, line));
             auto ret = New<Return>(line);
@@ -1237,11 +1244,13 @@ struct Parser {
                 lex.Next();
                 imp.end = PrevEnd();
                 imp.comptimeonly = comptimeonly;
+                if (fileidx == 0) AppendImport(ast.root_imports_src, imp);
                 imports.push_back(imp);
                 break;
             }
             imp.end = PrevEnd();
             imp.comptimeonly = comptimeonly;
+            if (fileidx == 0) AppendImport(ast.root_imports_src, imp);
             imports.push_back(imp);
             if (!IsNext(T_COMMA)) break;
             multi = true;
@@ -1268,26 +1277,99 @@ struct Parser {
     // as written, to be the main of a program of its own.
     bool AtWord(string_view word) { return lex.tok == T_IDENT && lex.attr == word; }
 
-    void ParseNotes(vector<Note> &out, string_view &doc) {
-        while (lex.tok == T_AT) {
-            if (doc.empty() && !lex.doc.empty()) doc = lex.doc;
-            Note n;
-            n.line = CurLine();
-            lex.Next();
-            n.name = ExpectIdent("@note");
-            if (lex.tok == T_LPAREN) {
-                lex.Next();
-                auto begin = lex.attr.data();
-                auto depth = 1;
-                while (depth > 0) {
-                    if (lex.tok == T_EOF) Error("unterminated @note(...) arguments");
-                    if (lex.tok == T_LPAREN) depth++;
-                    else if (lex.tok == T_RPAREN) { depth--; if (depth == 0) break; }
-                    lex.Next();
-                }
-                if (lex.prevend > begin) n.args.assign(begin, lex.prevend);
+    void ParseSingleNote(Note &n, bool standalone) {
+        n.line = CurLine();
+        n.ns = curns;
+        n.standalone = standalone;
+        lex.Next(); // consume '@'
+        if (standalone) { Role(R_UNARY); Expect(T_NOT, "standalone @!note"); }
+        auto expr_begin = lex.attr.data();
+        if (lex.tok == T_DOT && lex.PeekTok() == T_LCURLY) {
+            lex.Next(); // '.'
+            Role(R_LIST);
+            lex.Next(); // '{'
+            int depth = 1;
+            while (depth > 0) {
+                if (lex.tok == T_EOF) Error("unterminated @.{...} note");
+                if (lex.tok == T_LCURLY) { Role(R_LIST); depth++; }
+                else if (lex.tok == T_RCURLY) { depth--; if (depth == 0) break; }
                 lex.Next();
             }
+            lex.Next(); // consume '}'
+            if (lex.prevend > expr_begin) n.expr_src.assign(expr_begin, lex.prevend);
+            return;
+        }
+        if (lex.tok == T_HASH) {
+            lex.Next(); // '#'
+            if (lex.tok == T_TAGSTR) lex.Next();
+            else Error("expected tagged string literal after @#");
+            if (lex.prevend > expr_begin) n.expr_src.assign(expr_begin, lex.prevend);
+            return;
+        }
+        if (lex.tok == T_TAGSTR) {
+            lex.Next();
+            if (lex.prevend > expr_begin) n.expr_src.assign(expr_begin, lex.prevend);
+            return;
+        }
+        string qname;
+        bool qualified = false;
+        if (IsNext(T_COLONCOLON)) { qname = "::"; qualified = true; }
+        qname += ExpectIdent("@note");
+        while (IsNext(T_COLONCOLON)) {
+            qualified = true;
+            qname += "::";
+            qname += ExpectIdent("@note");
+        }
+        n.name = ast.Intern(qname);
+        bool structured = standalone || qualified;
+        if (lex.tok == T_LT) {
+            structured = true;
+            Role(R_ANGLE_OPEN);
+            lex.Next();
+            int depth = 1;
+            while (depth > 0) {
+                if (lex.tok == T_EOF) Error("unterminated generic arguments in @note");
+                if (lex.tok == T_LT) { Role(R_ANGLE_OPEN); depth++; }
+                else if (lex.tok == T_GT) { Role(R_ANGLE_CLOSE); depth--; if (depth == 0) break; }
+                else if (lex.tok == T_SHR) { Role(R_ANGLE_CLOSE); Role(R_ANGLE_CLOSE); depth -= 2; if (depth <= 0) break; }
+                lex.Next();
+            }
+            lex.Next();
+        }
+        if (lex.tok == T_LPAREN) {
+            lex.Next();
+            auto begin = lex.attr.data();
+            auto depth = 1;
+            while (depth > 0) {
+                if (lex.tok == T_EOF) Error("unterminated @note(...) arguments");
+                if (lex.tok == T_LPAREN) depth++;
+                else if (lex.tok == T_RPAREN) { depth--; if (depth == 0) break; }
+                else if (lex.tok == T_LCURLY) Role(R_LIST);
+                lex.Next();
+            }
+            if (lex.prevend > begin) n.args.assign(begin, lex.prevend);
+            lex.Next();
+        } else if (lex.tok == T_LCURLY) {
+            structured = true;
+            Role(R_LIST);
+            lex.Next();
+            auto depth = 1;
+            while (depth > 0) {
+                if (lex.tok == T_EOF) Error("unterminated @note {...} literal");
+                if (lex.tok == T_LCURLY) { Role(R_LIST); depth++; }
+                else if (lex.tok == T_RCURLY) { depth--; if (depth == 0) break; }
+                lex.Next();
+            }
+            lex.Next();
+        }
+        if (structured && lex.prevend > expr_begin) n.expr_src.assign(expr_begin, lex.prevend);
+    }
+
+    void ParseNotes(vector<Note> &out, string_view &doc) {
+        while (lex.tok == T_AT && lex.PeekTok() != T_NOT) {
+            if (doc.empty() && !lex.doc.empty()) doc = lex.doc;
+            Note n;
+            ParseSingleNote(n, false);
             out.push_back(std::move(n));
         }
     }
@@ -1552,6 +1634,7 @@ struct Parser {
         for (auto f = fileidx; ast.runsites.count(f); f = ast.runsites[f].fileidx) depth++;
         if (depth >= 8) Error("#run nests too deep: its text emits a #run, which emits one again");
         name = cat(rq.file, "#run", rq.nth);
+        if (ast.eval_notes_fn && !rq.value && !rq.internal) ast.eval_notes_fn(ast);
         try {
             result = ast.comptime(rq, name);
         } catch (CompileError &e) {
@@ -1947,6 +2030,25 @@ struct Parser {
                 st->const_requires.push_back(ParseConstRequiresClause());
                 KeepMember(&kept);
             }
+            if (lex.tok == T_LPAREN) {
+                // Newtype / positional tuple struct: `struct Kr(i64)` or `struct Pair<A, B>(A, B)` (Phase 27C P3.2).
+                st->istuple = true;
+                Role(R_LIST);
+                lex.Next();
+                int fi = 0;
+                while (lex.tok != T_RPAREN) {
+                    Field f;
+                    f.line = CurLine();
+                    f.name = ast.Intern(cat("_", fi++));
+                    f.type = ParseType();
+                    st->fields.push_back(std::move(f));
+                    KeepMember(&kept);
+                    if (!IsNext(T_COMMA)) break;
+                }
+                Expect(T_RPAREN, "tuple struct declaration");
+                IsNext(T_SEMI);
+                return;
+            }
             if (lex.tok == T_LCURLY) Role(R_LIST);
             Expect(T_LCURLY, "struct declaration");
             ParseFieldList(st->fields, "struct body", &kept);
@@ -2251,6 +2353,7 @@ struct Parser {
             ParseGenerics(sf->generics, kept);
             if (lex.tok == T_LPAREN) Role(R_LIST);
             Expect(T_LPAREN, "function declaration");
+            size_t group_start = 0;
             while (lex.tok != T_RPAREN) {
                 Param p;
                 p.isvar = IsNext(T_VAR);
@@ -2258,10 +2361,13 @@ struct Parser {
                 p.name = ExpectIdent("parameter list");
                 for (auto &prev : sf->params)
                     if (prev.name == p.name) Error(cat("duplicate parameter name: ", p.name));
-                if (IsNext(T_COLON)) p.type = ParseType();
-                if (sf->iscoro && !p.type)
-                    Error(cat("coro fn parameter ", p.name, " needs a type: the parameters are "
-                              "the fields of the coroutine's frame"));
+                if (IsNext(T_COLON)) {
+                    p.type = ParseType();
+                    // Grouped same-type parameters: `fn f(a, b, c: i64)` (Phase 27C P3.1).
+                    for (size_t gi = group_start; gi < sf->params.size(); gi++)
+                        if (!sf->params[gi].type) sf->params[gi].type = p.type;
+                    group_start = sf->params.size() + 1;
+                }
                 if (IsNext(T_ASSIGN)) {
                     // A default is a value of the parameter's type (§7.1), which
                     // an untyped parameter has only from an argument.
@@ -2272,6 +2378,7 @@ struct Parser {
                         Error(cat("thread_fn parameter ", p.name, " cannot have a default: "
                                   "thread_spawn passes every argument (§11.2)"));
                     p.defaultval = ParseExpr();
+                    group_start = sf->params.size() + 1;
                 } else if (!sf->params.empty() && sf->params.back().defaultval) {
                     Error(cat("parameter ", p.name, " needs a default: only trailing parameters "
                               "have defaults, and ", sf->params.back().name,
@@ -2280,6 +2387,12 @@ struct Parser {
                 sf->params.push_back(p);
                 KeepMember(kept);
                 if (!IsNext(T_COMMA)) break;
+            }
+            if (sf->iscoro) {
+                for (auto &p : sf->params)
+                    if (!p.type)
+                        Error(cat("coro fn parameter ", p.name, " needs a type: the parameters are "
+                                  "the fields of the coroutine's frame"));
             }
             Expect(T_RPAREN, "function declaration");
             if (IsNext(T_ARROW)) {
@@ -2815,6 +2928,26 @@ struct Parser {
                 }
                 return t;
             }
+            case T_STRUCT: {
+                // Inline anonymous structural record type: `struct { id: i64, name: const u8[:] }` (Phase 27C P1).
+                lex.Next();
+                auto st = new SStruct();
+                st->isanon = true;
+                st->ns = curns;
+                st->name = ast.Intern(cat("__anon_t", ast.structs.size()));
+                st->qname = st->name;
+                st->line = line;
+                ast.structs.push_back(st);
+                if (lex.tok == T_LCURLY) Role(R_LIST);
+                Expect(T_LCURLY, "structural record type");
+                ParseFieldList(st->fields, "structural record type", nullptr);
+                for (auto &f : st->fields) {
+                    if (f.ispad || f.isconst || f.defaultval || !f.notes.empty())
+                        Error("anonymous structural record type `struct { ... }` only allows plain `name: Type` fields");
+                }
+                Expect(T_RCURLY, "structural record type");
+                return ast.StructOf(st, {}, line);
+            }
             case T_FN: {
                 lex.Next();
                 auto t = ast.NewType(TY_FN, line);
@@ -3303,14 +3436,15 @@ struct Parser {
             auto &item = p.items.back();
             auto id = Is<Ident>(item.lo);
             if (id && !item.hi && id->name.find("::") == string_view::npos &&
-                (lex.tok == T_BITAND || lex.tok == T_IDENT)) {
+                (lex.tok == T_LPAREN || lex.tok == T_BITAND || lex.tok == T_IDENT)) {
                 auto inlist = "a list of patterns binds no payload: give the variant an arm "
                               "of its own";
                 if (p.items.size() > 1) Error(inlist);
-                // `Variant &b`: an explicit by-reference payload binding.
+                bool paren = IsNext(T_LPAREN);
                 if (lex.tok == T_BITAND) Role(R_UNARY);
                 p.byref = IsNext(T_BITAND);
                 p.binder = ExpectIdent("match binding");
+                if (paren) Expect(T_RPAREN, "match binding");
                 if (lex.tok == T_COMMA) Error(inlist);
                 return p;
             }
@@ -3342,6 +3476,12 @@ struct Parser {
             auto n = New<StrLit>(line, lex.sval, lex.smultiline);
             lex.Next();
             return Finish(n);
+        }
+        if (!neg && lex.tok == T_DOT) {
+            lex.Next();
+            auto vline = CurLine();
+            auto name = ExpectIdent("variant pattern");
+            return Finish(New<Ident>(vline, name, curns));
         }
         if (lex.tok == T_IDENT || lex.tok == T_COLONCOLON) {
             Node *n = Finish(New<Ident>(operandline, ParseQualifiedName("match pattern"), curns));
@@ -3389,10 +3529,44 @@ struct Parser {
         return isfrom;
     }
 
+    // Single pattern after `expr is ...` (Phase 27C P3.3): `.Variant`, `.Variant(v)`, `Variant v`, `42`, `"hi"`.
+    Pattern ParseIsPattern() {
+        Pattern p;
+        if (lex.tok == T_IDENT && lex.attr == "_") { lex.Next(); return p; }
+        p.kind = P_LIST;
+        p.items.push_back(ParsePatternItem());
+        auto &item = p.items.back();
+        auto id = Is<Ident>(item.lo);
+        if (id && !item.hi && id->name.find("::") == string_view::npos) {
+            if (!lex.NewlineBefore() && lex.tok == T_LPAREN) {
+                lex.Next();
+                if (lex.tok == T_BITAND) Role(R_UNARY);
+                p.byref = IsNext(T_BITAND);
+                p.binder = ExpectIdent("is pattern binding");
+                Expect(T_RPAREN, "is pattern binding");
+            } else if (!lex.NewlineBefore() &&
+                       (lex.tok == T_BITAND || (lex.tok == T_IDENT && lex.attr != "is"))) {
+                if (lex.tok == T_BITAND) Role(R_UNARY);
+                p.byref = IsNext(T_BITAND);
+                p.binder = ExpectIdent("is pattern binding");
+            }
+        }
+        return p;
+    }
+
     Node *ParseBinary(int minprec) {
         auto l = ParseUnary();
         for (;;) {
             if (stmt_ended) return l;  // A statement-ending trailing block: stop.
+            // Contextual infix `expr is Pat` at equality precedence (4) (Phase 27C P3.3).
+            if (minprec <= 4 && !lex.NewlineBefore() && lex.tok == T_IDENT && lex.attr == "is") {
+                auto line = CurLine();
+                Role(R_UNARY);
+                lex.Next();
+                auto pat = ParseIsPattern();
+                l = Finish(New<IsExpr>(line, l, std::move(pat), curns));
+                continue;
+            }
             auto prec = BinPrec(lex.tok);
             if (prec < minprec || !prec) return l;
             auto op = lex.tok;
@@ -3441,6 +3615,14 @@ struct Parser {
                     continue;
                 case T_DOT: {
                     lex.Next();
+                    // Positional tuple/newtype field access: `x.0`, `x.1` -> `x._0`, `x._1` (Phase 27C P3.2).
+                    if (lex.tok == T_INTLIT && !lex.attr.empty() &&
+                        lex.attr.find_first_not_of("0123456789") == string_view::npos) {
+                        auto fname = ast.Intern(cat("_", lex.attr));
+                        lex.Next();
+                        e = Finish(New<Dot>(line, e, fname, curns));
+                        continue;
+                    }
                     if (lex.tok != T_IDENT && !tentative) {
                         // A `.` with no name after it, as an editor asking
                         // for completion has one: reported, and kept as a
@@ -3682,6 +3864,22 @@ struct Parser {
             }
             case T_LBRACKET: return ParseArrayLit(line);
             case T_HASH: return ParseRunExpr(line);
+            case T_DOT: {
+                lex.Next();
+                if (lex.tok == T_LCURLY) return ParseStructLitBody(nullptr, line);
+                // Bare `.Variant` or `.Variant { ... }` enum shorthand (Phase 27C P1/P3).
+                auto vline = CurLine();
+                auto vname = ExpectIdent("variant or structural record literal");
+                auto end = PrevEnd();
+                if (lex.tok == T_LCURLY && !no_struct_lit) {
+                    auto t = NewUnresolvedType(vname, vline);
+                    t->named->barevariant = true;
+                    return ParseStructLitBody(t, line);
+                }
+                auto id = New<Ident>(vline, vname, curns);
+                id->barevariant = true;
+                return Finish(id, end);
+            }
             case T_IDENT: case T_COLONCOLON: {
                 // `old(e)` in an ensures: the value e had at entry, a local the body starts with.
                 if (oldsink && lex.tok == T_IDENT && lex.attr == "old" && lex.PeekTok() == T_LPAREN) {
@@ -3884,7 +4082,7 @@ struct Parser {
     static bool IsConstQueryName(string_view s) {
         return s == "has_default" || s == "same" || s == "holds_linear" ||
                s == "has_note" || s == "note_arg" ||
-               s == "sizeof" || s == "alignof" || s == "offsetof" ||
+               s == "sizeof" || s == "alignof" || s == "offsetof" || s == "typename" ||
                s == "is_int" || s == "is_signed" || s == "is_float" || s == "is_bool" ||
                s == "is_struct" || s == "is_enum" || s == "is_slice" || s == "is_array";
     }
@@ -3899,6 +4097,7 @@ struct Parser {
                   : s == "sizeof" ? Q_SIZEOF
                   : s == "alignof" ? Q_ALIGNOF
                   : s == "offsetof" ? Q_OFFSETOF
+                  : s == "typename" ? Q_TYPENAME
                   : s == "is_int" ? Q_IS_INT
                   : s == "is_signed" ? Q_IS_SIGNED
                   : s == "is_float" ? Q_IS_FLOAT
@@ -4077,7 +4276,7 @@ struct Parser {
             // Struct-literal field punning (`Point { x, ..base }` -> `Point { x: x, ..base }`).
             for (auto &fi : su->inits) {
                 if (fi.name.empty()) {
-                    if (auto id = Is<Ident>(fi.val); id && id->name.find("::") == string_view::npos)
+                    if (auto id = Is<Ident>(fi.val); id && !id->barevariant && id->name.find("::") == string_view::npos)
                         fi.name = id->name;
                 }
             }
@@ -4100,21 +4299,22 @@ struct Parser {
             if (Is<ConstFor>(fi.val) || Is<ConstIf>(fi.val)) return sl;
             named += !fi.name.empty();
         }
-        // Field punning when mixed with named fields (`Point { x, y: 2 }`), or under `..`
-        // when every initializer is a punnable unqualified identifier (`Point { x, .. }`).
+        // Field punning when mixed with named fields (`Point { x, y: 2 }`), under `.{ x, y }`
+        // (when all elements are punnable idents — allowing target-typed positional `.{ a, 3 }`),
+        // or under `..` when every initializer is a punnable unqualified identifier (`Point { x, .. }`).
         bool pun = named > 0;
-        if (!pun && defaultall && !sl->inits.empty()) {
+        if (!pun && (defaultall || !type) && !sl->inits.empty()) {
             pun = true;
             for (auto &fi : sl->inits) {
                 auto id = Is<Ident>(fi.val);
-                if (!id || id->name.find("::") != string_view::npos) { pun = false; break; }
+                if (!id || id->barevariant || id->name.find("::") != string_view::npos) { pun = false; break; }
             }
         }
         if (pun) {
             named = 0;
             for (auto &fi : sl->inits) {
                 if (fi.name.empty()) {
-                    if (auto id = Is<Ident>(fi.val); id && id->name.find("::") == string_view::npos)
+                    if (auto id = Is<Ident>(fi.val); id && !id->barevariant && id->name.find("::") == string_view::npos)
                         fi.name = id->name;
                 }
                 named += !fi.name.empty();
@@ -4153,7 +4353,11 @@ struct Parser {
                     for (auto &prev : params)
                         if (prev.name == p.name && !dup) dup = lex;
                     lex.Next();
-                    if (IsNext(T_COLON)) p.type = ParseType();
+                    if (IsNext(T_COLON)) {
+                        p.type = ParseType();
+                        for (auto it = params.rbegin(); it != params.rend() && !it->type; ++it)
+                            it->type = p.type;
+                    }
                     params.push_back(p);
                     if (!IsNext(T_COMMA)) break;
                 }

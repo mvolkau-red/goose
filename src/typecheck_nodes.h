@@ -92,6 +92,19 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
         for (auto &v : exp->enu->en->variants)
             if (v.name == name) { expvar = &v; break; }
     }
+    if (barevariant) {
+        if (!expvar) {
+            if (exp && exp->kind == TY_ENUM)
+                tc.Error(this, cat("enum ", exp->enu->en->name, " has no variant '", name, "'"));
+            tc.Error(this, cat("bare variant '.", name, "' requires an expected enum type"));
+        }
+        auto d = tc.ast.New<Dot>(line, tc.ast.New<Ident>(line, exp->enu->en->qname, ns), name, ns);
+        d->enumtype = exp;
+        constresolved = d;
+        auto v = d->Check(tc, expected);
+        d->exprtype = v.type;
+        return v;
+    }
     if (auto vd = bound ? bound : tc.LookupVar(name, ns, this)) {
         if (expvar)
             tc.Error(this, cat("'", name, "' is both a variant of ", exp->enu->en->name,
@@ -359,27 +372,60 @@ GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     sinst = nullptr;
     einst = nullptr;
     variant = nullptr;
-    if (!implicit) tc.ConstNamesIn(type);
     TypeExpr *t = nullptr;
-    // Bare payload variant literal (`BadLine { line: 2 }`) when the expected type is an enum.
-    if ((type->kind == TY_UNRESOLVED || (type->kind == TY_GENERIC && type->named && !type->named->opaque)) &&
-        type->named && type->named->name.find("::") == string_view::npos && expected) {
-        auto exp = tc.LoadType(expected);
-        if (exp && exp->kind == TY_ENUM) {
-            SVariant *expvar = nullptr;
-            for (auto &v : exp->enu->en->variants)
-                if (v.name == type->named->name) { expvar = &v; break; }
-            if (expvar) {
-                auto nm = type->named->name;
-                auto tns = type->named->ns;
-                if (tc.ast.LookupStruct(nm, tns) || tc.ast.LookupEnum(nm, tns) || tc.ast.LookupAlias(nm, tns))
-                    tc.Error(this, cat("'", nm, "' is both a variant of ", exp->enu->en->name,
-                                       " and a type in scope; write ", exp->enu->en->name, ".", nm));
-                t = tc.ast.VariantTypeOf(exp, expvar, line);
+    if (!type) {
+        // Phase 27C P1: `.{ ... }` target-typed nominal OR canonical anonymous structural record.
+        if (expected) {
+            auto exp = tc.LoadType(expected);
+            if (exp && exp->kind == TY_STRUCT) t = exp;
+        }
+        if (!t) {
+            if (!inits.empty() && !expandednamed)
+                tc.Error(this, "anonymous structural record `.{ ... }` requires named or punned fields");
+            vector<pair<string_view, TypeExpr *>> fspecs;
+            fspecs.reserve(inits.size());
+            unordered_set<string_view> seen;
+            for (auto &fi : inits) {
+                if (!seen.insert(fi.name).second)
+                    tc.Error(fi.val, cat("duplicate field '", fi.name, "' in `.{ ... }`"));
+                auto pv = tc.Probe(fi.val);
+                tc.NoUntypedEmptyArray(pv, fi.val, "anonymous structural record `.{ ... }`");
+                if (!pv.type || pv.type->kind == TY_VOID)
+                    tc.Error(fi.val, cat("cannot infer type for field '", fi.name, "' in `.{ ... }`"));
+                auto ft = pv.type;
+                if (ft->kind != TY_SLICE && ft->kind != TY_REF) ft = tc.ast.WithQuals(ft, false, ft->lq);
+                fspecs.push_back({ fi.name, ft });
+            }
+            auto st = tc.ast.InternAnonStruct(fspecs, line);
+            t = tc.ast.StructOf(st, {}, line);
+        }
+    } else {
+        if (!implicit) tc.ConstNamesIn(type);
+        // Bare payload variant literal (`BadLine { line: 2 }` or `.BadLine { line: 2 }`) when expected type is an enum.
+        if ((type->kind == TY_UNRESOLVED || (type->kind == TY_GENERIC && type->named && !type->named->opaque)) &&
+            type->named && type->named->name.find("::") == string_view::npos) {
+            auto exp = expected ? tc.LoadType(expected) : nullptr;
+            if (exp && exp->kind == TY_ENUM) {
+                SVariant *expvar = nullptr;
+                for (auto &v : exp->enu->en->variants)
+                    if (v.name == type->named->name) { expvar = &v; break; }
+                if (expvar) {
+                    auto nm = type->named->name;
+                    auto tns = type->named->ns;
+                    if (!type->named->barevariant &&
+                        (tc.ast.LookupStruct(nm, tns) || tc.ast.LookupEnum(nm, tns) || tc.ast.LookupAlias(nm, tns)))
+                        tc.Error(this, cat("'", nm, "' is both a variant of ", exp->enu->en->name,
+                                           " and a type in scope; write ", exp->enu->en->name, ".", nm));
+                    t = tc.ast.VariantTypeOf(exp, expvar, line);
+                } else if (type->named->barevariant) {
+                    tc.Error(this, cat("enum ", exp->enu->en->name, " has no variant '", type->named->name, "'"));
+                }
+            } else if (type->named->barevariant) {
+                tc.Error(this, cat("bare variant '.", type->named->name, " { ... }' requires an expected enum type"));
             }
         }
+        if (!t) t = tc.Subst(type);
     }
-    if (!t) t = tc.Subst(type);
     // A name that names nothing is no type to build here: say unknown type,
     // as a declaration's does. Subst leaves an unbound generic as it is for
     // ValidateType to report, and a literal's type is none ValidateType sees;
@@ -815,6 +861,28 @@ GOOSE_IMPL Val TryExpr::Check(TypeCheck &tc, TypeExpr *expected) {
 GOOSE_IMPL Val StructUpdate::Check(TypeCheck &tc, TypeExpr *expected) {
     return tc.VoidIfBottom(
         tc.CheckJoin(this, expected, [&](TypeExpr *e) { return tc.CheckStructUpdate(this, e, true); }));
+}
+
+GOOSE_IMPL Val IsExpr::Check(TypeCheck &tc, TypeExpr *) {
+    if (!pat.binder.empty())
+        tc.Error(this, "pattern binding in 'is' is only allowed in an 'if' condition");
+    auto m = tc.ast.New<MatchExpr>(line, expr);
+    MatchArm okarm;
+    okarm.pat = pat;
+    okarm.body = tc.ast.New<BoolLit>(line, true);
+    m->arms.push_back(std::move(okarm));
+    if (pat.kind != P_WILDCARD) {
+        MatchArm noarm;
+        noarm.pat.kind = P_WILDCARD;
+        noarm.generated = true;
+        noarm.body = tc.ast.New<BoolLit>(line, false);
+        m->arms.push_back(std::move(noarm));
+    }
+    lowered = m;
+    TypeCheck::NodeScope mns(tc, m);
+    auto v = tc.CheckMatch(m, tc.ast.booltype, true);
+    m->exprtype = tc.ast.booltype;
+    return v;
 }
 
 GOOSE_IMPL Val MatchExpr::Check(TypeCheck &tc, TypeExpr *expected) {

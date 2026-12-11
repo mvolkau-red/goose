@@ -454,6 +454,7 @@ GOOSE_IMPL string AsCast::CgX(CodeGen &cg) {
 
 GOOSE_IMPL string Call::CgX(CodeGen &cg) {
     if (lowered) return cg.GenX(lowered);
+    if (builtin == B_TUPLE_CTOR && defaultinit) return defaultinit->CgX(cg);
     // A result adapted to an ADT converts into a temporary (CgAny).
     if (cg.AdtFrom(this)) return cg.CtlValX(this);
     auto rets = cg.EmitCall(this, Dst {});
@@ -475,9 +476,10 @@ GOOSE_IMPL string StructLit::CgX(CodeGen &cg) {
 GOOSE_IMPL string ArrayLit::CgX(CodeGen &cg) { return cg.GenFixedArrayLit(this); }
 
 GOOSE_IMPL string Block::CgX(CodeGen &cg) { return cg.CtlValX(this); }
-GOOSE_IMPL string IfExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string IfExpr::CgX(CodeGen &cg) { return lowered ? lowered->CgX(cg) : cg.CtlValX(this); }
 GOOSE_IMPL string TryExpr::CgX(CodeGen &cg) { return lowered->CgX(cg); }
 GOOSE_IMPL string StructUpdate::CgX(CodeGen &cg) { return lowered->CgX(cg); }
+GOOSE_IMPL string IsExpr::CgX(CodeGen &cg) { return lowered->CgX(cg); }
 GOOSE_IMPL string MatchExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 GOOSE_IMPL string EarlyBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 GOOSE_IMPL string LoopExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
@@ -521,6 +523,7 @@ GOOSE_IMPL void Block::CgAny(CodeGen &cg, const Dst &d) {
 }
 
 GOOSE_IMPL void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
+    if (lowered) { lowered->CgAny(cg, d); return; }
     // Both arms starting with the same bounds check (same array, same index,
     // nothing before it): one check ahead of the branch, after the
     // condition, reporting the line of the arm that is taken. The arms'
@@ -603,6 +606,7 @@ GOOSE_IMPL void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
 
 GOOSE_IMPL void TryExpr::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
 GOOSE_IMPL void StructUpdate::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
+GOOSE_IMPL void IsExpr::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
 
 GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     auto st = scrutinee->exprtype;
@@ -1130,6 +1134,7 @@ GOOSE_IMPL bool CodeGen::NeverReturns(Call *c) {
 
 GOOSE_IMPL void Call::CgAny(CodeGen &cg, const Dst &d) {
     if (lowered) return cg.GenAny(lowered, d);
+    if (builtin == B_TUPLE_CTOR) return cg.GenAny(defaultinit, d);
     // A call that does not return fits any destination, whatever result type
     // it declares (§7.3): its value never exists, so nothing is stored.
     if (d.k != DK_DISCARD && cg.NeverReturns(this)) {
@@ -1799,9 +1804,10 @@ GOOSE_IMPL void AsCast::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 GOOSE_IMPL void RangeExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 GOOSE_IMPL void Call::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 GOOSE_IMPL void Block::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
-GOOSE_IMPL void IfExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void IfExpr::CgStmt(CodeGen &cg) { if (lowered) lowered->CgStmt(cg); else cg.GenAny(this, Dst {}); }
 GOOSE_IMPL void TryExpr::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
 GOOSE_IMPL void StructUpdate::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
+GOOSE_IMPL void IsExpr::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
 GOOSE_IMPL void MatchExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 GOOSE_IMPL void EarlyBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 GOOSE_IMPL void LoopExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }

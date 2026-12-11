@@ -930,7 +930,7 @@ GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
                 auto end = body->stmts.size() - (popret ? 1 : 0);
                 while (end > 0) {
                     auto fi = Is<IfExpr>(body->stmts[end - 1]);
-                    if (!fi || fi->elseb || fi->flat || fi->thenb->stmts.size() != 1 ||
+                    if (!fi || fi->elseb || fi->flat || fi->lowered || fi->thenb->stmts.size() != 1 ||
                         fi->thenb->tail)
                         break;
                     auto r1 = Is<Return>(fi->thenb->stmts[0]);
@@ -1109,6 +1109,7 @@ GOOSE_IMPL Node *Dot::Cp1(Inliner &inl) const {
 
 GOOSE_IMPL Node *Call::Cp1(Inliner &inl) const {
     if (lowered) return inl.Cp(lowered);
+    if (builtin == B_TUPLE_CTOR && defaultinit) return inl.Cp(defaultinit);
     auto c = inl.ast.New<Call>(line, inl.Cp(callee));
     c->tyargs = tyargs;
     for (auto a : args) c->args.push_back(inl.Cp(a));
@@ -1170,6 +1171,7 @@ GOOSE_IMPL Node *Block::Cp1(Inliner &inl) const {
 }
 
 GOOSE_IMPL Node *IfExpr::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
     auto c = inl.ast.New<IfExpr>(line, inl.Cp(cond), inl.CpBlock(thenb),
                                  elseb ? inl.Cp(elseb) : nullptr);
     c->flat = flat;
@@ -1194,6 +1196,22 @@ GOOSE_IMPL Node *StructUpdate::Cp1(Inliner &inl) const {
         c->inits.push_back(f);
     }
     return c;
+}
+
+GOOSE_IMPL Node *IsExpr::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
+    Pattern cp;
+    cp.kind = pat.kind;
+    cp.binder = pat.binder;
+    cp.byref = pat.byref;
+    for (auto &it : pat.items) {
+        PatItem pi;
+        pi.lo = it.lo ? inl.Cp(it.lo) : nullptr;
+        pi.hi = it.hi ? inl.Cp(it.hi) : nullptr;
+        pi.inclusive = it.inclusive;
+        cp.items.push_back(pi);
+    }
+    return inl.ast.New<IsExpr>(line, inl.Cp(expr), std::move(cp), ns);
 }
 
 GOOSE_IMPL Node *MatchExpr::Cp1(Inliner &inl) const {
@@ -1476,6 +1494,7 @@ GOOSE_IMPL Node *Dot::Opt(Optimizer &o) {
 GOOSE_IMPL Node *Call::Opt(Optimizer &o) {
     // A coroutine's call is the block the checker restated it as.
     if (lowered) return o.Opt(lowered);
+    if (builtin == B_TUPLE_CTOR && defaultinit) return o.Opt(defaultinit);
     // Before the arguments: a chain of min or max calls is still calls.
     if (auto r = o.TryReassoc(this)) return r;
     // A member builtin works on its receiver where it stands (bytes_of
@@ -1604,7 +1623,13 @@ GOOSE_IMPL Node *StructUpdate::Opt(Optimizer &o) {
     return this;
 }
 
+GOOSE_IMPL Node *IsExpr::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
+    return this;
+}
+
 GOOSE_IMPL Node *IfExpr::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
     cond = o.Opt(cond);
     auto b = Is<BoolLit>(cond);
     if (b) {

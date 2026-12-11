@@ -93,6 +93,7 @@ GOOSE_IMPL Node *StrLit::Clone1(Ast &ast) const { return ast.New<StrLit>(line, v
 GOOSE_IMPL Node *Ident::Clone1(Ast &ast) const {
     auto n = ast.New<Ident>(line, name, ns);
     n->expansionerror = expansionerror;
+    n->barevariant = barevariant;
     return n;
 }
 
@@ -106,7 +107,7 @@ GOOSE_IMPL Node *ArrayLit::Clone1(Ast &ast) const {
 }
 
 GOOSE_IMPL Node *StructLit::Clone1(Ast &ast) const {
-    auto sl = ast.New<StructLit>(line, ast.CloneExpansionType(type));
+    auto sl = ast.New<StructLit>(line, type ? ast.CloneExpansionType(type) : nullptr);
     sl->defaultall = defaultall;
     sl->implicit = implicit;
     sl->sourcefieldindices = sourcefieldindices;
@@ -116,11 +117,26 @@ GOOSE_IMPL Node *StructLit::Clone1(Ast &ast) const {
 }
 
 GOOSE_IMPL Node *StructUpdate::Clone1(Ast &ast) const {
-    auto su = ast.New<StructUpdate>(line, ast.CloneExpansionType(type), base->Clone(ast));
+    auto su = ast.New<StructUpdate>(line, type ? ast.CloneExpansionType(type) : nullptr, base->Clone(ast));
     su->ns = ns;
     su->inits.reserve(inits.size());
     for (auto &fi : inits) su->inits.push_back(ast.CloneFieldInit(fi));
     return su;
+}
+
+GOOSE_IMPL Node *IsExpr::Clone1(Ast &ast) const {
+    Pattern cp;
+    cp.kind = pat.kind;
+    cp.binder = pat.binder;
+    cp.byref = pat.byref;
+    for (auto &it : pat.items) {
+        PatItem pi;
+        pi.lo = CloneOrNull(ast, it.lo);
+        pi.hi = CloneOrNull(ast, it.hi);
+        pi.inclusive = it.inclusive;
+        cp.items.push_back(pi);
+    }
+    return ast.New<IsExpr>(line, expr->Clone(ast), std::move(cp), ns);
 }
 
 GOOSE_IMPL Node *Unary::Clone1(Ast &ast) const {
@@ -553,6 +569,12 @@ GOOSE_IMPL void StructUpdate::Children(NodeVisitor f) const {
     f(base);
 }
 
+GOOSE_IMPL void IsExpr::Children(NodeVisitor f) const {
+    if (lowered) { f(lowered); return; }
+    f(expr);
+    for (auto &it : pat.items) { CH(it.lo); CH(it.hi); }
+}
+
 GOOSE_IMPL void Unary::Children(NodeVisitor f) const { f(child); }
 
 GOOSE_IMPL void Binary::Children(NodeVisitor f) const {
@@ -596,6 +618,7 @@ GOOSE_IMPL void Block::Children(NodeVisitor f) const {
 }
 
 GOOSE_IMPL void IfExpr::Children(NodeVisitor f) const {
+    if (lowered) { f(lowered); return; }
     f(cond);
     f(thenb);
     CH(elseb);

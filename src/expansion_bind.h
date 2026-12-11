@@ -176,8 +176,9 @@ struct ExpansionBinder {
             auto b = Find(d->name);
             if (b.accessor) n->expansionbinding = b.id;
         }
-        if (auto sl = Is<StructLit>(n)) { Type(sl->type); Inits(sl->inits); return; }
-        if (auto su = Is<StructUpdate>(n)) { Type(su->type); Inits(su->inits); Walk(su->base); return; }
+        if (auto sl = Is<StructLit>(n)) { if (sl->type) Type(sl->type); Inits(sl->inits); return; }
+        if (auto su = Is<StructUpdate>(n)) { if (su->type) Type(su->type); Inits(su->inits); Walk(su->base); return; }
+        if (auto ie = Is<IsExpr>(n)) { Walk(ie->expr); for (auto &it : ie->pat.items) { Walk(it.lo); Walk(it.hi); } return; }
         if (auto vd = Is<VarDecl>(n)) Type(vd->type);
         if (auto c = Is<Call>(n)) for (auto t : c->tyargs) Type(t);
         if (auto c = Is<AsCast>(n)) Type(c->type);

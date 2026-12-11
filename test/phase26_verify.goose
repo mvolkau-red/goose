@@ -384,12 +384,12 @@ fn setup_db(db: i64) {
     assert(sqlite::exec(db, "INSERT INTO items VALUES (1, 'alpha')"));
 }
 
-@route("GET /health")
+@web::get("/health")
 fn handle_health(ctx: web_rt::Ctx&, port: linear http::ResponsePort, w: u8[>..]&) {
     web_rt::send_bytes(ctx, port, w, 200, "text/plain", "ok");
 }
 
-@route("GET /item")
+@web::get("/item")
 fn handle_item(ctx: web_rt::Ctx&, port: linear http::ResponsePort, w: u8[>..]&) {
     let st = sqlite::prepare(ctx.rdb_handle, "SELECT name FROM items WHERE id = 1");
     var name: u8[>..] = [];

@@ -797,7 +797,7 @@ struct ContractProver {
             if (auto r = Is<Return>(s)) {
                 return r->vals.size() == 1 ? E(r->vals[0]) : nullptr;
             }
-            if (auto ife = Is<IfExpr>(s); ife && ife->elseb && !ife->contract) {
+            if (auto ife = Is<IfExpr>(s); ife && ife->elseb && !ife->contract && !ife->lowered) {
                 auto cond = E(ife->cond);
                 if (!IsBool(cond)) return nullptr;
                 auto saved = st;
@@ -1318,8 +1318,9 @@ struct ContractProver {
                 return (goes && !hasret && rv) ? rv : Fresh(n->exprtype);
             }
             case NK_IfExpr: {
+                auto ie = static_cast<IfExpr *>(n);
                 auto goes = true;
-                auto v = IfValue(static_cast<IfExpr *>(n), goes);
+                auto v = ie->lowered ? MatchValue(ie->lowered, goes) : IfValue(ie, goes);
                 return v ? v : Fresh(n->exprtype);
             }
             case NK_TryExpr: {
@@ -1329,6 +1330,12 @@ struct ContractProver {
             case NK_StructUpdate: {
                 auto su = static_cast<StructUpdate *>(n);
                 return su->lowered ? E(su->lowered) : Fresh(n->exprtype);
+            }
+            case NK_IsExpr: {
+                auto is = static_cast<IsExpr *>(n);
+                auto goes = true;
+                auto v = is->lowered ? MatchValue(is->lowered, goes) : nullptr;
+                return v ? v : Fresh(n->exprtype);
             }
             case NK_MatchExpr: {
                 auto goes = true;
@@ -1858,7 +1865,13 @@ struct ContractProver {
                 } else if (v) EraseVar(Target(v));
                 return true;
             }
-            case NK_IfExpr: { auto goes = true; IfValue(static_cast<IfExpr *>(n), goes); return goes; }
+            case NK_IfExpr: {
+                auto ie = static_cast<IfExpr *>(n);
+                auto goes = true;
+                if (ie->lowered) MatchValue(ie->lowered, goes);
+                else IfValue(ie, goes);
+                return goes;
+            }
             case NK_TryExpr: {
                 auto te = static_cast<TryExpr *>(n);
                 return te->lowered ? Exec(te->lowered) : true;
@@ -1866,6 +1879,12 @@ struct ContractProver {
             case NK_StructUpdate: {
                 auto su = static_cast<StructUpdate *>(n);
                 return su->lowered ? Exec(su->lowered) : true;
+            }
+            case NK_IsExpr: {
+                auto is = static_cast<IsExpr *>(n);
+                auto goes = true;
+                if (is->lowered) MatchValue(is->lowered, goes);
+                return goes;
             }
             case NK_MatchExpr: {
                 auto goes = true;
@@ -2048,7 +2067,7 @@ struct ContractProver {
         }
         if (auto ei = Is<IfExpr>(b)) {
             auto goes = true;
-            v = IfValue(ei, goes);
+            v = ei->lowered ? MatchValue(ei->lowered, goes) : IfValue(ei, goes);
             return goes;
         }
         if (auto em = Is<MatchExpr>(b)) {

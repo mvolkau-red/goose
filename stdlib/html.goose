@@ -6,6 +6,7 @@ import std;
 import swar;
 import search;
 import comptime;
+import template;
 
 // Host SSE2/NEON scanner returning the clean prefix length before `& < > " '`.
 pure extern fn escape_scan(s: const u8[:]) -> i64 ensures result >= 0 && result <= s.len = "gs_html_escape_scan";
@@ -116,122 +117,17 @@ fn from_interpolation<A>(parts: (const u8[:])[:], args: A) -> Html {
 }
 
 // ============================================================================
-// Compiled Streaming `#html"""..."""` Templates (zero runtime VM overhead)
+// Compiled Streaming `#html"""..."""` Templates (backed by `stdlib/template.goose`)
 // ============================================================================
-// Compiles static HTML, `${expr}` escaped holes, `@for <pat> in <iter> {`,
-// `@if <cond> {`, `@else {`, and `}` directly into native Goose statements
-// appending into `w: u8[>..]&` (using AVX2/SSSE3 `search::LUT_HTML` and direct
-// numeric formatting). Static segments are XSS-checked at compile time.
-
-fn emit_quoted_append(code: u8[>..]&, s: const u8[:]) {
-    if s.len == 0 { return; }
-    code.append("w.append(\"");
-    ct_escape_quoted(s, code);
-    code.append("\");\n");
-}
-
-fn compile_html_seg(code: u8[>..]&, seg: const u8[:], depth: i64&, lit_braces: i64&) {
-    var i:         i64 = 0;
-    var lit_start: i64 = 0;
-    while i < seg.len {
-        if seg[i] == '@' && (
-            (i + 5 <= seg.len && seg[i..i + 5] == "@let ") ||
-            (i + 5 <= seg.len && seg[i..i + 5] == "@var ")
-        ) {
-            // Trim indentation on the directive's own line (and a single leading newline
-            // right after `{` / another `@let` so `@let` lines emit zero HTML bytes).
-            var cut = i;
-            while cut > lit_start && (seg[cut - 1] == ' ' || seg[cut - 1] == '\t') { cut -= 1; }
-            if cut == lit_start + 1 && seg[lit_start] == '\n' { cut = lit_start; }
-            else if cut == lit_start + 2 && seg[lit_start] == '\r' && seg[lit_start + 1] == '\n' { cut = lit_start; }
-            emit_quoted_append(code, seg[lit_start..cut]);
-            var j = i + 1;
-            while j < seg.len && seg[j] != '\n' { j += 1; }
-            var stmt_end = j;
-            if stmt_end > i + 1 && seg[stmt_end - 1] == '\r' { stmt_end -= 1; }
-            while stmt_end > i + 1 && (seg[stmt_end - 1] == ' ' || seg[stmt_end - 1] == '\t') { stmt_end -= 1; }
-            code.append(seg[i + 1..stmt_end]);
-            if stmt_end > i + 1 && seg[stmt_end - 1] != ';' { code.push(';'); }
-            code.push('\n');
-            i = if j < seg.len { j + 1 } else { j };
-            lit_start = i;
-            continue;
-        } else if seg[i] == '@' && (
-            (i + 5 <= seg.len && seg[i..i + 5] == "@for ") ||
-            (i + 4 <= seg.len && seg[i..i + 4] == "@if ")
-        ) {
-            emit_quoted_append(code, seg[lit_start..i]);
-            var j = i + 1;
-            while j < seg.len && seg[j] != '{' { j += 1; }
-            if j < seg.len {
-                code.append(seg[i + 1..j + 1]);
-                code.push('\n');
-                depth += 1;
-                i = j + 1;
-                lit_start = i;
-                continue;
-            }
-        } else if seg[i] == '{' && depth > 0 {
-            lit_braces += 1;
-        } else if seg[i] == '}' {
-            if lit_braces > 0 {
-                lit_braces -= 1;
-            } else if depth > 0 {
-                emit_quoted_append(code, seg[lit_start..i]);
-                var k = i + 1;
-                while k < seg.len && (seg[k] == ' ' || seg[k] == '\t' || seg[k] == '\r' || seg[k] == '\n') { k += 1; }
-                if k + 5 <= seg.len && seg[k..k + 5] == "@else" {
-                    var j = k + 5;
-                    while j < seg.len && seg[j] != '{' { j += 1; }
-                    if j < seg.len {
-                        code.append("} ");
-                        code.append(seg[k + 1..j + 1]);
-                        code.push('\n');
-                        i = j + 1;
-                        lit_start = i;
-                        continue;
-                    }
-                }
-                code.append("}\n");
-                depth -= 1;
-                i += 1;
-                lit_start = i;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if lit_start < seg.len {
-        emit_quoted_append(code, seg[lit_start..seg.len]);
-    }
-}
+// Compiles static HTML, `${expr}` escaped holes, `${@raw}` unescaped holes,
+// `@{ <any Goose statements> }` universal code escapes, and `@for`/`@if`/`@else`
+// directly into native Goose statements appending into `w: u8[>..]&`.
+// Static segments are XSS-checked at compile time.
 
 fn expand(file: const u8[:], line: i64, segs: (const u8[:])[:], holes: (const u8[:])[:]) {
     let err = check_segments(segs);
     if err.len > 0 { fail(err, file, line); }
-    var code:       u8[>..] = [];
-    var depth:      i64     = 0;
-    var lit_braces: i64     = 0;
-    for i in 0..segs.len {
-        compile_html_seg(code, segs[i], depth, lit_braces);
-        if i < holes.len {
-            let h = holes[i];
-            if h.len > 0 && h[0] == '@' {
-                // `${@raw_expr}` emits unescaped trusted HTML/fragment directly.
-                code.append("w.append(");
-                code.append(h[1..]);
-                code.append(");\n");
-            } else {
-                code.append("html_append(w, ");
-                code.append(h);
-                code.append(");\n");
-            }
-        }
-    }
-    if depth != 0 {
-        fail("#html template has unclosed @for/@if block", file, line);
-    }
-    emit(code);
+    template::compile_segments(file, line, segs, holes, "html_append", "#html");
 }
 
 // Global extensible `#html` hole hook (matches `json::write_value`): user value-formatter

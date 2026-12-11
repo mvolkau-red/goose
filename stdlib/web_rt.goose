@@ -56,7 +56,7 @@ struct H2StreamReq {
 
 struct PendingWrite { fd: i64, sidx: i64, gen: i64, keep_alive: bool, is_h2: bool, h2_sid: u32 }
 
-// Per-worker request context (passed by reference to every `@route` handler).
+// Per-worker request context (passed by reference to every `web::Route` handler).
 // Zero-copy request slicing: HTTP/1.1 slices directly into `rbuf`; HTTP/2 slices into `h2_req.buf` / `h2_in_body`.
 root struct Ctx {
     wid:           i64 = 0,
@@ -91,7 +91,6 @@ root struct Ctx {
     h2_in_body:    u8[>..] = [],
     scratch:       u8[>..] = [],
     scratch2:      u8[>..] = [],
-    scratch3:      u8[>..] = [],
     h2_hblk:       u8[>..] = [],
     h2_body:       u8[>..] = [],
     gz_buf:        u8[>..] = [],
@@ -276,29 +275,50 @@ fn jwt_sign(c: Ctx&, payload: const u8[:], secret: const u8[:]) -> const u8[:] {
     return c.scratch2[..];
 }
 
-struct Query { st: i64, b1: u8[>..]&, b2: u8[>..]&, b3: u8[>..]& }
+// Typed streaming SQLite row iterator over a single contiguous L1-hot `buf` (zero per-row heap allocs).
+struct Query { st: i64, buf: u8[>..]& }
 
-fn each_is2<F>(q: Query&) {
+fn each<T, F>(q: Query&) #requires is_struct<T>, "web_rt::each requires a struct type" {
     if q.st == 0 { return; }
-    var idx: i64 = 0;
-    while sqlite::step(q.st) == 1 {
-        let id = sqlite::col_i64(q.st, 0);
-        q.b1.clear(); sqlite::col_text(q.st, 1, q.b1);
-        q.b2.clear(); sqlite::col_text(q.st, 2, q.b2);
-        F(idx, id, q.b1[..], q.b2[..]);
-        idx += 1;
+    var ntext: i64 = 0;
+    const for <N, A, Ty> in fields<T> {
+        const if same<Ty, const u8[:]> { ntext += 1; }
     }
-}
-
-fn each_is3<F>(q: Query&) {
-    if q.st == 0 { return; }
+    assert(ntext <= 16); // shortcut: max 16 text columns per row, upgrade to dynamic offsets if needed
+    var ends: i64[16] = [0; 16];
     var idx: i64 = 0;
     while sqlite::step(q.st) == 1 {
-        let id = sqlite::col_i64(q.st, 0);
-        q.b1.clear(); sqlite::col_text(q.st, 1, q.b1);
-        q.b2.clear(); sqlite::col_text(q.st, 2, q.b2);
-        q.b3.clear(); sqlite::col_text(q.st, 3, q.b3);
-        F(idx, id, q.b1[..], q.b2[..], q.b3[..]);
+        q.buf.clear();
+        var col: i64 = 0;
+        var tcol: i64 = 0;
+        const for <N, A, Ty> in fields<T> {
+            const if same<Ty, const u8[:]> {
+                sqlite::col_text(q.st, col, q.buf);
+                ends[tcol] = q.buf.len;
+                tcol += 1;
+            }
+            col += 1;
+        }
+        var row = default<T>();
+        col = 0;
+        tcol = 0;
+        const for <N, A, Ty> in fields<T> {
+            const if is_int<Ty> {
+                row.A = sqlite::col_i64(q.st, col) as! Ty;
+            } else const if is_float<Ty> {
+                row.A = sqlite::col_f64(q.st, col) as! Ty;
+            } else const if same<Ty, bool> {
+                row.A = sqlite::col_i64(q.st, col) != 0;
+            } else const if same<Ty, const u8[:]> {
+                let lo = if tcol == 0 { 0 } else { ends[tcol - 1] };
+                row.A = q.buf[lo..ends[tcol]];
+                tcol += 1;
+            } else {
+                #assert false, "web_rt::each<T>: unsupported column field type";
+            }
+            col += 1;
+        }
+        F(idx, row);
         idx += 1;
     }
 }
@@ -310,7 +330,7 @@ fn send_streamed_query<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]
     if ctx.is_h2 || (ctx.enable_gz && ctx.accept_gz) {
         ctx.h2_body.clear();
         {
-            var q = Query { st: st, b1: ctx.scratch, b2: ctx.scratch2, b3: ctx.scratch3 };
+            var q = Query { st: st, buf: ctx.scratch };
             F(ctx.h2_body, q);
         }
         send_bytes(ctx, port, w, status, ctype, ctx.h2_body[..]);
@@ -318,7 +338,7 @@ fn send_streamed_query<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]
     }
     let bp = http::begin_response(port, w, status, ctype, ctx.keep_alive);
     {
-        var q = Query { st: st, b1: ctx.scratch, b2: ctx.scratch2, b3: ctx.scratch3 };
+        var q = Query { st: st, buf: ctx.scratch };
         F(w, q);
     }
     http::end_response(bp, w);

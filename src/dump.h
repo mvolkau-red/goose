@@ -102,7 +102,20 @@ GOOSE_IMPL void TypeExpr::Dump(string &s, size_t limit) const {
             break;
         case TY_FLT:  s += FltStorageName(fltstorage); break;
         case TY_BOOL: s += "bool"; break;
-        case TY_STRUCT: s += struc->st->qname; ArgsDump(struc->args); break;
+        case TY_STRUCT:
+            if (struc->st->isanon) {
+                s += "struct { ";
+                for (size_t i = 0; i < struc->st->fields.size(); i++) {
+                    if (i) s += ", ";
+                    Append(s, struc->st->fields[i].name, ": ");
+                    struc->st->fields[i].type->Dump(s, limit);
+                }
+                s += " }";
+            } else {
+                s += struc->st->qname;
+                ArgsDump(struc->args);
+            }
+            break;
         case TY_ENUM:
             s += enu->en->qname;
             ArgsDump(enu->args);
@@ -110,6 +123,7 @@ GOOSE_IMPL void TypeExpr::Dump(string &s, size_t limit) const {
             break;
         case TY_GENERIC:
         case TY_UNRESOLVED:
+            if (named->barevariant) s += ".";
             s += named->name;
             ArgsDump(named->args);
             if (named->varmode) s += "..";
@@ -287,7 +301,10 @@ GOOSE_IMPL void FltLit::Dump(string &s, int) const {
 
 GOOSE_IMPL void BoolLit::Dump(string &s, int) const { s += val ? "true" : "false"; }
 GOOSE_IMPL void StrLit::Dump(string &s, int) const { EscapeString(s, val, '"'); }
-GOOSE_IMPL void Ident::Dump(string &s, int) const { s += name; }
+GOOSE_IMPL void Ident::Dump(string &s, int) const {
+    if (barevariant) s += ".";
+    s += name;
+}
 
 // Dumps an expression immediately followed by `,` (a match arm, or a non-final
 // list element): `return` would read the comma as another return value, and a
@@ -334,8 +351,7 @@ GOOSE_IMPL void ArrayLit::Dump(string &s, int ind) const {
 }
 
 GOOSE_IMPL void StructLit::Dump(string &s, int ind) const {
-    type->Dump(s);
-    s += " { ";
+    if (type) { type->Dump(s); s += " { "; } else { s += ".{ "; }
     for (size_t i = 0; i < inits.size(); i++) {
         if (i) s += ", ";
         if (!inits[i].name.empty()) Append(s, inits[i].name, ": ");
@@ -347,8 +363,7 @@ GOOSE_IMPL void StructLit::Dump(string &s, int ind) const {
 }
 
 GOOSE_IMPL void StructUpdate::Dump(string &s, int ind) const {
-    type->Dump(s);
-    s += " { ";
+    if (type) { type->Dump(s); s += " { "; } else { s += ".{ "; }
     for (size_t i = 0; i < inits.size(); i++) {
         if (i) s += ", ";
         if (!inits[i].name.empty()) Append(s, inits[i].name, ": ");
@@ -357,6 +372,26 @@ GOOSE_IMPL void StructUpdate::Dump(string &s, int ind) const {
     s += inits.empty() ? ".." : ", ..";
     base->Dump(s, ind);
     s += " }";
+}
+
+GOOSE_IMPL void IsExpr::Dump(string &s, int ind) const {
+    s += "(";
+    expr->Dump(s, ind);
+    s += " is ";
+    if (pat.kind == P_WILDCARD) {
+        s += "_";
+    } else {
+        for (size_t i = 0; i < pat.items.size(); i++) {
+            if (i) s += ", ";
+            pat.items[i].lo->Dump(s, ind);
+            if (pat.items[i].hi) {
+                s += pat.items[i].inclusive ? "..=" : "..";
+                pat.items[i].hi->Dump(s, ind);
+            }
+        }
+        if (!pat.binder.empty()) Append(s, " ", pat.byref ? "&" : "", pat.binder);
+    }
+    s += ")";
 }
 
 GOOSE_IMPL void DumpArms(string &s, const vector<MatchArm> &arms, int ind);
@@ -442,6 +477,7 @@ GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
             case Q_SIZEOF: return "sizeof";
             case Q_ALIGNOF: return "alignof";
             case Q_OFFSETOF: return "offsetof";
+            case Q_TYPENAME: return "typename";
             case Q_IS_INT: return "is_int";
             case Q_IS_SIGNED: return "is_signed";
             case Q_IS_FLOAT: return "is_float";
@@ -776,10 +812,46 @@ GOOSE_IMPL void FunVal::Dump(string &s, int ind) const {
     DumpBlockBody(s, body, ind);
 }
 
+inline void DumpCanonicalNoteSrc(string &s, const string &raw) {
+    try {
+        Lexer lx("", raw.c_str());
+        TType prev = T_EOF;
+        while (lx.tok != T_EOF) {
+            if (lx.tok == T_COMMA) {
+                auto nt = lx.PeekTok();
+                if (nt == T_RCURLY || nt == T_RPAREN || nt == T_RBRACKET) { lx.Next(); continue; }
+            }
+            if (prev != T_EOF) {
+                bool no_sp = prev == T_DOT || prev == T_COLONCOLON || prev == T_LPAREN ||
+                             prev == T_LBRACKET || prev == T_HASH || prev == T_AT || prev == T_NOT ||
+                             lx.tok == T_DOT || lx.tok == T_COLONCOLON || lx.tok == T_LPAREN ||
+                             lx.tok == T_RPAREN || lx.tok == T_LBRACKET || lx.tok == T_RBRACKET ||
+                             lx.tok == T_COMMA || lx.tok == T_COLON ||
+                             (prev == T_LCURLY && lx.tok == T_RCURLY);
+                if (!no_sp) s += ' ';
+            }
+            s += lx.attr;
+            prev = lx.tok;
+            lx.Next();
+        }
+    } catch (CompileError &) {
+        s += raw;
+    }
+}
+
 GOOSE_IMPL void DumpNotes(string &s, const vector<Note> &notes, int ind) {
     for (auto &n : notes) {
-        Append(s, "@", n.name);
-        if (!n.args.empty()) Append(s, "(", n.args, ")");
+        s += n.standalone ? "@!" : "@";
+        if (!n.expr_src.empty()) {
+            DumpCanonicalNoteSrc(s, n.expr_src);
+        } else {
+            s += n.name;
+            if (!n.args.empty()) {
+                s += "(";
+                DumpCanonicalNoteSrc(s, n.args);
+                s += ")";
+            }
+        }
         NL(s, ind);
     }
 }
@@ -927,6 +999,15 @@ GOOSE_IMPL void StructDecl::Dump(string &s, int ind) const {
         s += ", ";
         ca->msg->Dump(s, ind);
     }
+    if (st->istuple) {
+        s += "(";
+        for (size_t i = 0; i < st->fields.size(); i++) {
+            if (i) s += ", ";
+            st->fields[i].type->Dump(s);
+        }
+        s += ");";
+        return;
+    }
     s += " {";
     DumpFields(s, st->fields, ind);
     NL(s, ind);
@@ -961,6 +1042,7 @@ GOOSE_IMPL void AliasDecl::Dump(string &s, int ind) const {
 }
 
 GOOSE_IMPL void Ast::Dump(string &s) const {
+    if (!standalone_notes.empty()) DumpNotes(s, standalone_notes, 0);
     // The members of an extern block (§7.10) are consecutive declarations
     // with its library, printed back inside the block; two blocks of one
     // library in a row print as one, which declares the same.

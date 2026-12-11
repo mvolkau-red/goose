@@ -37,6 +37,7 @@ enum BuiltinFlags {
     BF_SLICEPOOL = 1 << 6,  // Receiver must be a reusable[] pool of slices (§5.4).
     BF_OUTARG    = 1 << 7,  // Grows its second argument, an `out` array.
     BF_FIXELEM   = 1 << 8,  // Receiver must have fixed-size elements (§3.3).
+    BF_INTERNAL  = 1 << 9,  // Internal lowered form: unreachable from user calls/LSP.
 };
 
 // Receiver kind masks (members only): which array flavors have the member.
@@ -100,6 +101,7 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_MGET,             "mget",             0,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_MPOLL,            "mpoll",            0,  0,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_DEFAULT,          "default",          0,  0,   "",   "",  0,              "",            BF_TYARGS) \
+    F(B_TUPLE_CTOR,       "__tuple_ctor",     0, 99,   "",   "",  0,              "",            BF_INTERNAL) \
     F(B_COPY,             "copy",             1,  1,   "",   "",  0,              "",            0) \
     F(B_PREFETCH_READ,    "prefetch_read",    1,  1,   "",   "",  0,              "",            0) \
     F(B_PREFETCH_WRITE,   "prefetch_write",   1,  1,   "",   "",  0,              "",            0) \
@@ -163,7 +165,7 @@ inline constexpr BuiltinDef builtindefs[] = {
 inline const BuiltinDef *LookupBuiltin(string_view name) {
     static const auto byname = [] {
         unordered_map<string_view, const BuiltinDef *> m;
-        for (auto &d : builtindefs) m.emplace(d.name, &d);
+        for (auto &d : builtindefs) if (!(d.flags & BF_INTERNAL)) m.emplace(d.name, &d);
         return m;
     }();
     auto it = byname.find(name);
@@ -205,6 +207,7 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_MGET, "mget<T>() -> T\nmget<T>(ms: i64) -> T, bool", "Takes the oldest `T` from the caller's own mailbox, blocking or waiting at most `ms` milliseconds (returning `T`'s zero value and `false` on timeout)." },
     { B_MPOLL, "mpoll<T>() -> T, bool", "Takes one `T` from the caller's own mailbox if there is one, else returns `T`'s zero value and `false`." },
     { B_DEFAULT, "default<T>() -> T", "Returns the value a fixed-size `T` has before anything is written to it, declared field defaults applied." },
+    { B_TUPLE_CTOR, "__tuple_ctor(args...)", "Internal: lowered positional newtype/tuple struct constructor `T(args...)`." },
     { B_COPY, "copy(x: T) -> T", "Returns a fresh copy of the stored value or reference `x` names." },
     { B_PREFETCH_READ, "prefetch_read(x)", "Hints the CPU to prefetch the cache line of stored value or reference `x` for reading." },
     { B_PREFETCH_WRITE, "prefetch_write(x)", "Hints the CPU to prefetch the cache line of stored value or reference `x` for writing." },

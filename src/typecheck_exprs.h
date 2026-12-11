@@ -817,7 +817,7 @@ GOOSE_IMPL Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite
     if (!callsite) JudgeCastAt(orig, expected && expected->kind != TY_VOID ? expected : nullptr, v);
     // A nominal default is an ordinary construction at this destination,
     // including relative fields; do not turn it into a copied call result.
-    if (auto c = Is<Call>(n); c && c->builtin == B_DEFAULT &&
+    if (auto c = Is<Call>(n); c && (c->builtin == B_DEFAULT || c->builtin == B_TUPLE_CTOR) &&
         v.type->kind != TY_ARRAY && Is<StructLit>(c->defaultinit))
         n = c->defaultinit;
     // A linear value (docs/design/ownership.md) meets no destination type

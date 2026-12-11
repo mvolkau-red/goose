@@ -1,8 +1,8 @@
 #!/usr/bin/env -S goose run
 // Phase 27 end-to-end verification suite:
 //   27A: --stats stage timings + Peak RSS, canonical TypeExpr interning, Slim AST/LazyVec, Linux TCC_OUTPUT_EXE direct link
-//   27B.1: linear WebRes (8-byte 1-reg, leak/double-consume compile-fail), @static_route KA/close + H2,
-//          #html @let + html_append hooks, sqlite::exec_ok/tx, json::write_obj, Query::{each_is2,each_is3}
+//   27B.1: linear WebRes (8-byte 1-reg, leak/double-consume compile-fail), @!web::static_text/route KA/close + H2,
+//          #html @{ ... } + html_append hooks, sqlite::exec_ok/tx, json::write_obj, Query::each<T>
 //   27B.2: optional semicolons at newline (with multi-line continuations & newline-guarded (/[/return/break),
 //          single-expression `fn = expr` (value + void), const type inference, struct-literal punning, bare `_ = expr`,
 //          and `goose format --check` idempotency on semicolon-free code.
@@ -104,7 +104,7 @@ fn has_str(hay: const u8[:], needle: const u8[:]) -> bool {
 
 fn main() {
     var exe: u8[>..] = []
-    if arg_count() >= 2 { arg(1, exe) } else { exe.append("build_win/goose.exe") }
+    if arg_count() >= 2 { arg(1, exe) } else if !env("GOOSE_BIN", exe) { exe.append("build_win/goose.exe") }
     let exe_s: const u8[:] = exe[..]
 
     var r = test::begin(20261211)
@@ -134,12 +134,12 @@ fn main() {
                 ng == 46 && ceq == 12,
                 str("acc=", acc, " ng=", ng, " ceq=", ceq, " tv=", tv))
 
-    // 2. 27B.1: #html @let + extensible html_append hook + json::write_obj + sqlite::exec_ok/tx
+    // 2. 27B.1: #html @{ ... } + extensible html_append hook + json::write_obj + sqlite::exec_ok/tx
     var w: u8[>..] = []
     #html"""
 <div>
 @for i in 0..3 {
-    @let doubled = (i + 1) * 2
+    @{ let doubled = (i + 1) * 2 }
 <span>${TagVal { v: doubled }}</span>
 }</div>
 """
@@ -190,16 +190,16 @@ fn main() {
                 (has_str(o_fb, "link=") || has_str(e_fb, "link=")),
                 str("rc_fb=", rc_fb, " rc_run=", rc_run, " | ", o_fb, " | ", e_fb))
 
-    // 5. 27B.1: #platform web with linear WebRes + @static_route (sim pass + compile-fail leak & double-consume)
+    // 5. 27B.1: #platform web with linear WebRes + @!web::static_text (sim pass + compile-fail leak & double-consume)
     var p_web_ok: u8[>..] = []
     fs::join(p_web_ok, tmp, "web_tier1.goose")
     assert(write_file(p_web_ok, """
 #platform web(db = false)
-@static_route("GET /ping", "text/plain", "pong")
-@static_route("GET /ok", "application/json", "{\"ok\":true}")
-@static_route("GET /bye", "text/plain", "bye", close = true)
-@route("POST /echo") fn handle_echo(r: linear WebRes) = r.echo_body()
-@route("GET /hi") fn handle_hi(r: linear WebRes) = r.text(200, "hi")
+@!web::static_text("/ping", "pong")
+@!web::static_route("GET", "/ok", "application/json", "{\"ok\":true}")
+@!web::static_text("/bye", "bye", true)
+@web::post("/echo") fn handle_echo(r: linear WebRes) = r.echo_body()
+@web::get("/hi") fn handle_hi(r: linear WebRes) = r.text(200, "hi")
 """))
     var o_ws: u8[>..] = []
     var e_ws: u8[>..] = []
@@ -209,7 +209,7 @@ fn main() {
     fs::join(p_web_leak, tmp, "web_leak.goose")
     assert(write_file(p_web_leak, """
 #platform web(db = false)
-@route("GET /leak") fn handle_leak(r: linear WebRes) {
+@web::get("/leak") fn handle_leak(r: linear WebRes) {
     let _ = r.path()
 }
 """))
@@ -221,7 +221,7 @@ fn main() {
     fs::join(p_web_dbl, tmp, "web_dbl.goose")
     assert(write_file(p_web_dbl, """
 #platform web(db = false)
-@route("GET /dbl") fn handle_dbl(r: linear WebRes) {
+@web::get("/dbl") fn handle_dbl(r: linear WebRes) {
     r.text(200, "a")
     r.text(200, "b")
 }

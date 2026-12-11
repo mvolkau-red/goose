@@ -1011,7 +1011,7 @@ GOOSE_IMPL bool TypeCheck::BuiltWhereReceived(Node *n, size_t result, RelRefUse 
     if (!n || (n->exprtype && n->exprtype->kind == TY_VOID)) return true;
     auto built = [&](Node *branch) { return BuiltWhereReceived(branch, result, use, dest); };
     if (auto b = Is<Block>(n)) return built(b->tail);
-    if (auto x = Is<IfExpr>(n)) return built(x->thenb) && built(x->elseb);
+    if (auto x = Is<IfExpr>(n)) return x->lowered ? built(x->lowered) : (built(x->thenb) && built(x->elseb));
     if (auto m = Is<MatchExpr>(n))
         return all_of(m->arms.begin(), m->arms.end(), [&](const MatchArm &a) {
             return built(a.body);
@@ -1029,7 +1029,7 @@ GOOSE_IMPL bool TypeCheck::BuiltWhereReceived(Node *n, size_t result, RelRefUse 
     // A default value's relative references are nulls, an empty limited
     // array's none, and `self` where a field's default says so: offsets that
     // mean the same wherever the value sits.
-    if (c->builtin == B_DEFAULT) return true;
+    if (c->builtin == B_DEFAULT || c->builtin == B_TUPLE_CTOR) return true;
     // from_bytes verifies links within its first result's own element region (§12).
     // A read uses that region directly, and so does a destination of the
     // result's own type, which the region is built in. Another kind or layout

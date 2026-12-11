@@ -29,7 +29,7 @@ struct ComptimeEnv {
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
                  DT_PARAM, DT_RET, DT_CLAUSE, DT_NOTE,
                  DT_CALL_EDGE, DT_EFFECT, DT_FN_LOC, DT_BODY_NODE,
-                 DT_LAYOUT, DT_FIELD_LAYOUT, DT_COUNT };
+                 DT_LAYOUT, DT_FIELD_LAYOUT, DT_NOTE_VAL, DT_NOTE_FIELD, DT_COUNT };
 
 struct ComptimeDecl {
     string text, tab[DT_COUNT];
@@ -171,6 +171,41 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
             }
         }
     }
+    auto esc_row = [](string_view v) {
+        string r;
+        r.reserve(v.size());
+        for (char c : v) {
+            if (c == '\\') r += "\\\\";
+            else if (c == '\n') r += "\\n";
+            else if (c == '\r') r += "\\r";
+            else if (c == '\t') r += "\\t";
+            else r += c;
+        }
+        return r;
+    };
+    if (!ast.standalone_notes.empty()) emitnotes("", ast.standalone_notes);
+    for (auto &nv : ast.eval_notes) {
+        auto es = esc_row(nv.sval);
+        row({ "noteval", nv.owner, nv.name, nv.type_name, to_string(nv.kind), to_string(nv.ival),
+              es, to_string(nv.field_off), to_string(nv.field_len) });
+        out.S(DT_NOTE_VAL, nv.owner);
+        out.S(DT_NOTE_VAL, nv.name);
+        out.S(DT_NOTE_VAL, nv.type_name);
+        out.I(DT_NOTE_VAL, nv.kind);
+        out.I(DT_NOTE_VAL, nv.ival);
+        out.S(DT_NOTE_VAL, nv.sval);
+        out.I(DT_NOTE_VAL, nv.field_off);
+        out.I(DT_NOTE_VAL, nv.field_len);
+    }
+    for (auto &nf : ast.eval_note_fields) {
+        auto es = esc_row(nf.sval);
+        row({ "notefield", to_string(nf.note_idx), nf.name, to_string(nf.kind), to_string(nf.ival), es });
+        out.I(DT_NOTE_FIELD, nf.note_idx);
+        out.S(DT_NOTE_FIELD, nf.name);
+        out.I(DT_NOTE_FIELD, nf.kind);
+        out.I(DT_NOTE_FIELD, nf.ival);
+        out.S(DT_NOTE_FIELD, nf.sval);
+    }
     if (!purity) return;
     // Stage 1 lazy post-Purity flat SoA reflection tables.
     auto file_of = [&](const Line &ln) -> string_view {
@@ -290,7 +325,7 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
     // Stage 1 resolved struct & field layout tables (`decl_layouts`, `decl_field_layouts`).
     int ptr_bytes = ast.target.ptr_bits / 8;
     for (auto st : ast.structs) {
-        if (st->unknown || st->stateof) continue;
+        if (st->unknown || st->stateof || st->isanon) continue;
         for (auto inst : st->insts) {
             if (!inst->validated || inst->failed) continue;
             string qname(st->qname);
@@ -644,7 +679,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         if (env.strict) throw CompileError { cat(what, " (--comptime-strict)") };
         if (!env.cacheonly) env.outer->Warn(LocOf(rq.line), cat(what, "; --comptime-strict makes it an error"));
     }
-    if (!rq.value) {
+    if (!rq.value && !rq.internal) {
         // The text as compiled is a file beside the including file (or in --dump-comptime's
         // directory), under the name diagnostics, run-time aborts and a debugger's #line give.
         auto here = DirOf(rq.file);
@@ -864,6 +899,346 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
     }
 }
 
+// Evaluates all typed/structural/standalone Stage-0 `@expr` & `@!expr` notes in one cached
+// TinyCC batch run, populating `ast.eval_notes` and `ast.eval_note_fields` before `#platform entry`.
+inline void EvaluateComptimeNotes(Ast &ast, const ComptimeEnv &env) {
+    struct Cand {
+        string owner;
+        string name;
+        string expr;
+        Line line;
+    };
+    vector<Cand> cands;
+    auto has_top_eq = [](string_view a) -> bool {
+        int depth = 0;
+        bool in_str = false;
+        for (size_t i = 0; i < a.size(); i++) {
+            char c = a[i];
+            if (in_str) { if (c == '\\' && i + 1 < a.size()) i++; else if (c == '"') in_str = false; continue; }
+            if (c == '"') { in_str = true; continue; }
+            if (c == '(' || c == '{' || c == '[') depth++;
+            else if (c == ')' || c == '}' || c == ']') depth--;
+            else if (depth == 0 && c == '=' &&
+                     (i == 0 || (a[i - 1] != '=' && a[i - 1] != '!' && a[i - 1] != '<' && a[i - 1] != '>')) &&
+                     (i + 1 >= a.size() || a[i + 1] != '=')) return true;
+        }
+        return false;
+    };
+    auto is_declared_head = [&](string_view nm, string_view ns, const string &args) -> bool {
+        if (nm.empty()) return false;
+        if (args.empty()) {
+            if (auto g = ast.LookupGlobal(nm, ns); g && g->isconst && !ast.StdlibFile(g->line.fileidx)) return true;
+            return false;
+        }
+        if (has_top_eq(args)) return false;
+        for (auto sf : ast.LookupFunctions(nm, ns))
+            if (sf->ispure && !ast.StdlibFile(sf->line.fileidx)) return true;
+        if (auto st = ast.LookupStruct(nm, ns); st && st->istuple && !ast.StdlibFile(st->line.fileidx)) return true;
+        return false;
+    };
+    auto is_structural_or_computed_arg = [](string_view a) -> bool {
+        auto p = a.find_first_not_of(" \t\r\n");
+        if (p == string_view::npos) return false;
+        auto t = a.substr(p);
+        // Reject comma-separated multi-arg legacy notes like `@static_route("a", "b", close = true)`.
+        int depth = 0;
+        bool in_str = false;
+        for (size_t i = 0; i < t.size(); i++) {
+            char c = t[i];
+            if (in_str) { if (c == '\\' && i + 1 < t.size()) i++; else if (c == '"') in_str = false; continue; }
+            if (c == '"') { in_str = true; continue; }
+            if (c == '(' || c == '{' || c == '[') depth++;
+            else if (c == ')' || c == '}' || c == ']') depth--;
+            else if (depth == 0 && (c == ',' || c == '=')) return false;
+        }
+        if (t.size() >= 2 && t[0] == '.' && t[1] == '{') return true;
+        if (t[0] == '#') return true;
+        // Arithmetic / qualified const expression (e.g. `@limit(64 * 1024)`).
+        for (size_t i = 0; i < t.size(); i++) {
+            char c = t[i];
+            if (c == '"') break;
+            if (c == '+' || c == '*' || c == '/' || (c == ':' && i + 1 < t.size() && t[i + 1] == ':')) return true;
+        }
+        return false;
+    };
+    auto collect_one = [&](string_view owner, const Note &n) {
+        if (n.standalone) {
+            if (!n.expr_src.empty()) cands.push_back({ "", string(n.name), n.expr_src, n.line });
+            return;
+        }
+        if (!n.expr_src.empty()) {
+            cands.push_back({ string(owner), string(n.name), n.expr_src, n.line });
+            return;
+        }
+        if (!ast.StdlibFile(n.line.fileidx) && is_declared_head(n.name, n.ns, n.args)) {
+            string expr = n.args.empty() ? string(n.name) : cat(n.name, "(", n.args, ")");
+            cands.push_back({ string(owner), string(n.name), std::move(expr), n.line });
+            return;
+        }
+        if (!n.args.empty() && !ast.StdlibFile(n.line.fileidx) && is_structural_or_computed_arg(n.args)) {
+            cands.push_back({ string(owner), string(n.name), n.args, n.line });
+        }
+    };
+    for (auto &n : ast.standalone_notes) collect_one("", n);
+    auto collect_fields = [&](string_view owner, const vector<Field> &fs) {
+        for (auto &f : fs)
+            if (!f.ispad && !f.notes.empty()) {
+                auto fn = cat(owner, ".", f.name);
+                for (auto &n : f.notes) collect_one(fn, n);
+            }
+    };
+    for (auto d : ast.topdecls) {
+        if (auto fd = Is<FnDecl>(d)) {
+            for (auto &n : fd->sf->notes) collect_one(fd->sf->qname, n);
+        } else if (auto sd = Is<StructDecl>(d)) {
+            for (auto &n : sd->st->notes) collect_one(sd->st->qname, n);
+            collect_fields(sd->st->qname, sd->st->fields);
+        } else if (auto ed = Is<EnumDecl>(d)) {
+            for (auto &n : ed->en->notes) collect_one(ed->en->qname, n);
+            for (auto &v : ed->en->variants) collect_fields(cat(ed->en->qname, ".", v.name), v.fields);
+        } else if (auto ad = Is<AliasDecl>(d)) {
+            for (auto &n : ad->al->notes) collect_one(ad->al->qname, n);
+        } else if (auto vd = Is<VarDecl>(d)) {
+            for (auto nm : vd->names) {
+                auto qn = vd->ns.empty() ? string(nm) : cat(vd->ns, "::", nm);
+                for (auto &n : vd->notes) collect_one(qn, n);
+            }
+        }
+    }
+    if (cands.empty()) {
+        ast.eval_notes.clear();
+        ast.eval_note_fields.clear();
+        ast.eval_notes_sig.clear();
+        return;
+    }
+    string sig;
+    for (auto &c : cands) Append(sig, c.owner, '\x1f', c.name, '\x1f', c.expr, '\n');
+    if (sig == ast.eval_notes_sig) return;
+
+    // Collect only file-0 pure decls transitively referenced by candidate note expressions (lazy dump + worklist).
+    auto mentions = [](string_view hay, string_view ident) -> bool {
+        if (ident.empty()) return false;
+        auto isid = [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        };
+        for (size_t pos = 0; (pos = hay.find(ident, pos)) != string_view::npos; pos += ident.size()) {
+            bool left_ok = pos == 0 || !isid(hay[pos - 1]);
+            bool right_ok = pos + ident.size() == hay.size() || !isid(hay[pos + ident.size()]);
+            if (left_ok && right_ok) return true;
+        }
+        return false;
+    };
+    auto dump_decl = [](Node *d) {
+        string t;
+        if (auto fd = Is<FnDecl>(d)) {
+            auto saved = std::move(fd->sf->notes);
+            d->Dump(t, 0);
+            fd->sf->notes = std::move(saved);
+            t += "\n";
+        } else if (auto sd = Is<StructDecl>(d)) {
+            auto saved = std::move(sd->st->notes);
+            d->Dump(t, 0);
+            sd->st->notes = std::move(saved);
+            t += "\n";
+        } else if (auto ed = Is<EnumDecl>(d)) {
+            auto saved = std::move(ed->en->notes);
+            d->Dump(t, 0);
+            ed->en->notes = std::move(saved);
+            t += "\n";
+        } else if (auto ad = Is<AliasDecl>(d)) {
+            auto saved = std::move(ad->al->notes);
+            d->Dump(t, 0);
+            ad->al->notes = std::move(saved);
+            t += "\n";
+        } else if (auto vd = Is<VarDecl>(d)) {
+            auto saved = std::move(vd->notes);
+            d->Dump(t, 0);
+            vd->notes = std::move(saved);
+            t += ";\n";
+        }
+        return t;
+    };
+    struct RootDecl { Node *node; vector<string_view> names; string text; bool keep = false; };
+    vector<RootDecl> rdecls;
+    for (auto d : ast.topdecls) {
+        if (d->line.fileidx != 0) continue;
+        if (auto fd = Is<FnDecl>(d)) {
+            if (!fd->sf->ispure || !fd->sf->dylib.empty() || fd->sf->qname == "main") continue;
+            rdecls.push_back({ d, { fd->sf->name }, {}, false });
+        } else if (auto sd = Is<StructDecl>(d)) {
+            rdecls.push_back({ d, { sd->st->name }, {}, false });
+        } else if (auto ed = Is<EnumDecl>(d)) {
+            rdecls.push_back({ d, { ed->en->name }, {}, false });
+        } else if (auto ad = Is<AliasDecl>(d)) {
+            rdecls.push_back({ d, { ad->al->name }, {}, false });
+        } else if (auto vd = Is<VarDecl>(d); vd && vd->isconst && !vd->isvar && !vd->names.empty()) {
+            rdecls.push_back({ d, vd->names, {}, false });
+        }
+    }
+    vector<string> chunks;
+    string init_chunk;
+    for (auto &c : cands) { init_chunk += c.expr; init_chunk += '\n'; }
+    chunks.push_back(std::move(init_chunk));
+    for (size_t ci = 0; ci < chunks.size(); ci++) {
+        for (auto &rd : rdecls) {
+            if (rd.keep) continue;
+            bool hit = false;
+            for (auto nm : rd.names) if (mentions(chunks[ci], nm)) { hit = true; break; }
+            if (hit) {
+                rd.keep = true;
+                rd.text = dump_decl(rd.node);
+                chunks.push_back(rd.text);
+            }
+        }
+    }
+
+    string prog = "import std, comptime;\n";
+    if (ast.platform.active) prog += ast.platform.imports_src;
+    prog += ast.root_imports_src;
+    for (auto &al : ast.nsaliases)
+        if (al.fileidx == 0) Append(prog, "namespace ", al.name, " = ", al.target, ";\n");
+    for (auto &rd : rdecls)
+        if (rd.keep) prog += rd.text;
+
+    prog +=
+        "fn __ct_note_esc(s: const u8[:], out: u8[>..]&) {\n"
+        "    for c in s {\n"
+        "        if c == '\\\\' { out.append(\"\\\\\\\\\"); }\n"
+        "        else if c == '\\n' { out.append(\"\\\\n\"); }\n"
+        "        else if c == '\\r' { out.append(\"\\\\r\"); }\n"
+        "        else if c == '\\t' { out.append(\"\\\\t\"); }\n"
+        "        else { out.push(c); }\n"
+        "    }\n"
+        "}\n"
+        "fn __ct_note_emit_val<V>(tag: const u8[:], idx: i64, col: const u8[:], v: V) {\n"
+        "    var b: u8[>..] = [];\n"
+        "    const if same<V, const u8[:]> || same<V, u8[:]> {\n"
+        "        format(b, tag, \"\\t\", idx, \"\\t\", col, \"\\t4\\t0\\t\");\n"
+        "        __ct_note_esc(v, b); b.push('\\n');\n"
+        "    } else const if same<V, u8[]> || same<V, u8[>..]> {\n"
+        "        format(b, tag, \"\\t\", idx, \"\\t\", col, \"\\t4\\t0\\t\");\n"
+        "        __ct_note_esc(v[..], b); b.push('\\n');\n"
+        "    } else const if is_bool<V> {\n"
+        "        format(b, tag, \"\\t\", idx, \"\\t\", col, \"\\t3\\t\", if v { 1 } else { 0 }, \"\\t\\n\");\n"
+        "    } else const if is_int<V> {\n"
+        "        format(b, tag, \"\\t\", idx, \"\\t\", col, \"\\t1\\t\", v as! i64, \"\\t\\n\");\n"
+        "    } else const if is_float<V> {\n"
+        "        format(b, tag, \"\\t\", idx, \"\\t\", col, \"\\t2\\t0\\t\", v, \"\\n\");\n"
+        "    } else {\n"
+        "        format(b, tag, \"\\t\", idx, \"\\t\", col, \"\\t5\\t0\\t\");\n"
+        "        var tmp: u8[>..] = []; format(tmp, v); __ct_note_esc(tmp[..], b); b.push('\\n');\n"
+        "    }\n"
+        "    emit(b);\n"
+        "}\n"
+        "fn __ct_note_emit<T>(idx: i64, v: T) {\n"
+        "    const if is_struct<T> {\n"
+        "        var b: u8[>..] = [];\n"
+        "        format(b, \"N\\t\", idx, \"\\t\", typename<T>, \"\\t0\\t0\\t\\n\");\n"
+        "        emit(b);\n"
+        "        const for <FN, FA, FTy> in fields<T> {\n"
+        "            __ct_note_emit_val(\"F\", idx, FN, v.FA);\n"
+        "        }\n"
+        "    } else {\n"
+        "        __ct_note_emit_val(\"N\", idx, typename<T>, v);\n"
+        "    }\n"
+        "}\n"
+        "fn __ct_eval_notes() {\n";
+    for (size_t i = 0; i < cands.size(); i++)
+        Append(prog, "    __ct_note_emit(", i, ", ", cands[i].expr, ");\n");
+    prog += "}\n";
+
+    Ast::ComptimeRequest rq;
+    rq.file = ast.sources.empty() ? string("<notes>") : ast.sources[0].first;
+    rq.origin = rq.file;
+    rq.line = cands[0].line;
+    rq.imports = std::move(prog);
+    rq.call = "__ct_eval_notes()";
+    rq.nth = 9000;
+    rq.internal = true;
+    string emname;
+    string out;
+    try {
+        out = RunComptime(rq, emname, env);
+    } catch (CompileError &e) {
+        Diagnostic d;
+        d.where = LocOf(cands[0].line);
+        d.message = e.msg;
+        d.text = e.msg;
+        ast.Report(d);
+        return;
+    }
+    if (out.empty()) return;
+    ast.eval_notes_sig = std::move(sig);
+
+    auto unesc = [](string_view s) {
+        string r;
+        r.reserve(s.size());
+        for (size_t i = 0; i < s.size(); i++) {
+            if (s[i] == '\\' && i + 1 < s.size()) {
+                char c = s[++i];
+                if (c == 'n') r += '\n';
+                else if (c == 'r') r += '\r';
+                else if (c == 't') r += '\t';
+                else r += c;
+            } else {
+                r += s[i];
+            }
+        }
+        return r;
+    };
+    auto split_tabs = [](string_view line) {
+        vector<string_view> cols;
+        size_t p = 0;
+        while (true) {
+            auto t = line.find('\t', p);
+            if (t == string_view::npos) { cols.push_back(line.substr(p)); break; }
+            cols.push_back(line.substr(p, t - p));
+            p = t + 1;
+        }
+        return cols;
+    };
+
+    ast.eval_notes.clear();
+    ast.eval_note_fields.clear();
+    ast.eval_notes.resize(cands.size());
+    for (size_t i = 0; i < cands.size(); i++) {
+        ast.eval_notes[i].owner = cands[i].owner;
+        ast.eval_notes[i].name = cands[i].name;
+        ast.eval_notes[i].line = cands[i].line;
+    }
+    for (size_t pos = 0; pos < out.size(); ) {
+        auto nl = out.find('\n', pos);
+        if (nl == string::npos) nl = out.size();
+        auto line = string_view(out).substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        pos = nl + 1;
+        if (line.empty()) continue;
+        auto cols = split_tabs(line);
+        if (cols.size() >= 6 && cols[0] == "N") {
+            size_t idx = (size_t)strtoull(string(cols[1]).c_str(), nullptr, 10);
+            if (idx >= ast.eval_notes.size()) continue;
+            auto &nv = ast.eval_notes[idx];
+            nv.type_name = string(cols[2]);
+            nv.kind = strtoll(string(cols[3]).c_str(), nullptr, 10);
+            nv.ival = strtoll(string(cols[4]).c_str(), nullptr, 10);
+            nv.sval = unesc(cols[5]);
+            nv.field_off = (int64_t)ast.eval_note_fields.size();
+            nv.field_len = 0;
+        } else if (cols.size() >= 6 && cols[0] == "F") {
+            size_t idx = (size_t)strtoull(string(cols[1]).c_str(), nullptr, 10);
+            if (idx >= ast.eval_notes.size()) continue;
+            EvalNoteField nf;
+            nf.note_idx = (int64_t)idx;
+            nf.name = string(cols[2]);
+            nf.kind = strtoll(string(cols[3]).c_str(), nullptr, 10);
+            nf.ival = strtoll(string(cols[4]).c_str(), nullptr, 10);
+            nf.sval = unesc(cols[5]);
+            ast.eval_note_fields.push_back(std::move(nf));
+            ast.eval_notes[idx].field_len++;
+        }
+    }
+}
+
 void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe) {
     auto env = make_shared<ComptimeEnv>();
     env->stdlibdirs = stdlibdirs;
@@ -872,6 +1247,7 @@ void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const str
     env->outer = &ast;
     ast.comptime = [env](Ast::ComptimeRequest &rq, string &name) { return RunComptime(rq, name, *env); };
     ast.comptime_batch = [env](vector<Ast::BatchBakeItem> &items) { RunComptimeBatch(items, *env); };
+    ast.eval_notes_fn = [env](Ast &a) { EvaluateComptimeNotes(a, *env); };
 }
 
 // Serializes a compile-time constant argument expression for `@const_check` execution.

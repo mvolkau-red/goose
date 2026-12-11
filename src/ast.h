@@ -253,6 +253,7 @@ struct TypeName : TypeDetail {       // TY_UNRESOLVED and TY_GENERIC
                                      // namespace of the declaration it was written in
                                      // (docs/design/namespaces.md).
     vector<TypeExpr *> args;         // Args on a TY_GENERIC are an error (typecheck).
+    bool barevariant = false;        // Parsed from `.Variant { ... }`: resolve strictly as enum variant.
     bool varmode = false;            // T.. as written; resolution moves it to TypeEnum.
     // A TY_GENERIC an exemplar binds a type parameter to (TypeCheck::
     // CheckExemplar): a concrete type equal only to itself, by this detail,
@@ -409,11 +410,43 @@ struct Param {
     bool isvar = false;
 };
 
-// Lightweight declaration/field metadata: `@name` or `@name(args)`.
+// Lightweight declaration/field/standalone metadata: `@name`, `@name(args)`, `@expr`, or `@!expr`.
 struct Note {
     string_view name;
     string args;
+    string expr_src;
+    string_view ns;
     Line line;
+    bool standalone = false;
+};
+
+enum NoteValKind : int64_t {
+    NT_STRUCT = 0,
+    NT_I64    = 1,
+    NT_F64    = 2,
+    NT_BOOL   = 3,
+    NT_STR    = 4,
+    NT_OTHER  = 5,
+};
+
+struct EvalNote {
+    string owner;
+    string name;
+    string type_name;
+    int64_t kind = NT_OTHER;
+    int64_t ival = 0;
+    string sval;
+    int64_t field_off = 0;
+    int64_t field_len = 0;
+    Line line;
+};
+
+struct EvalNoteField {
+    int64_t note_idx = 0;
+    string name;
+    int64_t kind = NT_OTHER;
+    int64_t ival = 0;
+    string sval;
 };
 
 inline bool HasNote(const vector<Note> &notes, string_view name) {
@@ -873,6 +906,7 @@ enum NodeKind : uint8_t {
     NK_ArrayLit,
     NK_StructLit,
     NK_StructUpdate,
+    NK_IsExpr,
     NK_Unary,
     NK_Binary,
     NK_Dot,
@@ -1098,6 +1132,7 @@ NODE(Ident)
     VarDef *bound = nullptr;
     // Resolved compile-time constant (`TARGET_*`, `BUILD_DEBUG`, or `const` generic param).
     Node *constresolved = nullptr;
+    bool barevariant = false;       // Parsed from `.Variant`: resolve strictly as expected enum variant.
     Ident(Line l, string_view _name, string_view _ns = {}) : Node(l, NKind), name(_name), ns(_ns) {}
 NODE_END
 
@@ -1376,6 +1411,8 @@ NODE(Block)
     Block(Line l) : Node(l, NKind) {}
 NODE_END
 
+struct MatchExpr;
+
 NODE(IfExpr)
     BCE_WALK
     Node *cond;
@@ -1391,6 +1428,7 @@ NODE(IfExpr)
     bool flat = false;
     // A check the parser lowered from a `requires` (1) or `ensures` (2) clause (z3prove.h).
     int8_t contract = 0;
+    MatchExpr *lowered = nullptr; // Lowered `if e is Pat(v)` match (Phase 27C P3.3).
     IfExpr(Line l, Node *_cond, Block *_thenb, Node *_elseb)
         : Node(l, NKind), cond(_cond), thenb(_thenb), elseb(_elseb) {}
 NODE_END
@@ -1416,7 +1454,7 @@ NODE(TryExpr)                   // `e?`, `e ?? dflt`, `e ? X`, `e ? { e => ... }
         : Node(l, NKind), expr(_expr), dflt(_dflt), kind(_kind) {}
 NODE_END
 
-NODE(StructUpdate)              // `T { f: v, ..base }`
+NODE(StructUpdate)              // `T { f: v, ..base }` or `.{ f: v, ..base }`
     BCE_WALK
     TypeExpr *type;
     vector<FieldInit> inits;
@@ -1425,6 +1463,16 @@ NODE(StructUpdate)              // `T { f: v, ..base }`
     Block *lowered = nullptr;   // Filled by typecheck: Block implementing the update.
     StructUpdate(Line l, TypeExpr *_type, Node *_base)
         : Node(l, NKind), type(_type), base(_base) {}
+NODE_END
+
+NODE(IsExpr)                    // `expr is Pat` (Phase 27C P3.3)
+    BCE_WALK
+    Node *expr;
+    Pattern pat;
+    string_view ns;
+    MatchExpr *lowered = nullptr;
+    IsExpr(Line l, Node *_expr, Pattern _pat, string_view _ns)
+        : Node(l, NKind), expr(_expr), pat(std::move(_pat)), ns(_ns) {}
 NODE_END
 
 NODE(MatchExpr)
@@ -1564,7 +1612,7 @@ NODE_END
 enum QueryKind {
     Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_LINEAR,
     Q_HAS_NOTE, Q_NOTE_ARG,
-    Q_SIZEOF, Q_ALIGNOF, Q_OFFSETOF,
+    Q_SIZEOF, Q_ALIGNOF, Q_OFFSETOF, Q_TYPENAME,
     Q_IS_INT, Q_IS_SIGNED, Q_IS_FLOAT, Q_IS_BOOL, Q_IS_STRUCT, Q_IS_ENUM, Q_IS_SLICE, Q_IS_ARRAY
 };
 
@@ -1896,6 +1944,8 @@ struct SStruct {
     bool isroot = false;       // Explicit owning layout (docs/design/root_structs.md).
     bool issoa = false;    // `soa struct`: arrays of it store each field as a column (docs/design/soa_structs.md).
     bool issealed = false; // `sealed struct`: constructed and mutated only in its declaring file or `trusted fn`.
+    bool istuple = false;  // Newtype/positional struct `struct Kr(i64)` (Phase 27C P3.2).
+    bool isanon = false;   // Anonymous structural record `struct { ... }` / `.{ ... }` (Phase 27C P1).
     vector<Note> notes;
     // The frame of a `coro fn` (SFunction::frame): the coroutine. Its last
     // field, `coro#`, holds the coroutine's own state, of a type each
@@ -3044,6 +3094,7 @@ struct Ast {
         // bytes, and `type` is the type it had, as the program that made it spells it.
         bool value = false;
         bool auto_pure = false; // Automatic `const X = pure_fn(...)` baking (silently falls back if impure/unbakeable).
+        bool internal = false;  // Internal compiler comptime run (skip comptime-generated/ dump & header).
         string type;
         vector<pair<string, string>> files;   // `#import_file`s above it: (name, path as written).
         vector<string> dirs;                  // `#import_dir`s above it: directory paths as written.
@@ -3298,6 +3349,12 @@ struct Ast {
     PlatformSpec platform;
     string platform_mode;                           // "", "test", "sim" (selects entry / entry_test / entry_sim)
     function<bool(string_view, string_view)> platform_has_hook; // (platform_name, hook_name) -> exists
+    vector<Note> standalone_notes;                  // Top-level `@!expr` module notes (Phase 27C P2).
+    vector<EvalNote> eval_notes;                    // Stage-0 evaluated typed/structural notes.
+    vector<EvalNoteField> eval_note_fields;         // Flattened fields of evaluated struct notes.
+    string eval_notes_sig;                          // Memo signature for EvaluateComptimeNotes.
+    string root_imports_src;                        // Root-file `import ...;` lines for Stage-0 note eval.
+    function<void(Ast &)> eval_notes_fn;            // Stage-0 batch note evaluator hook.
 
     // embed_shader's compiled blobs, compiled once by the checker and emitted
     // by codegen: a shader file's by its path as resolved from the file
@@ -3322,6 +3379,109 @@ struct Ast {
     flat_map<TypeExpr *, TypeExpr *> slice_intern;
     flat_map<TypeRefKey, TypeExpr *> ref_intern;
     flat_map<TypeArrKey, TypeExpr *> arr_intern;
+    // Canonical anonymous structural records keyed by exact ordered `(name:type;...)` (Phase 27C P1).
+    unordered_map<string, SStruct *> anon_structs;
+    size_t next_anon_id = 0;
+
+    static void AppendCanonicalTypeKey(string &key, const TypeExpr *t) {
+        if (!t) { key += "?"; return; }
+        if (t->lq) key += "L!";
+        if (t->cq) key += "C!";
+        switch (t->kind) {
+            case TY_VOID: key += "V"; break;
+            case TY_BOOL: key += "B"; break;
+            case TY_INT:
+                Append(key, "I", (int)t->intstorage);
+                if (t->ix) Append(key, "@", t->ix->upto ? "u" : "i", t->ix->ns, "::", t->ix->name, "#", (uintptr_t)t->ix->arr);
+                break;
+            case TY_FLT: Append(key, "F", (int)t->fltstorage); break;
+            case TY_SLICE: key += "S("; AppendCanonicalTypeKey(key, t->sub); key += ")"; break;
+            case TY_REF:
+                Append(key, "R", t->ref->optional ? "?" : "", t->ref->lenstorage, "@", t->ref->poolns, "::", t->ref->poolname, "#", (uintptr_t)t->ref->pool, "(");
+                AppendCanonicalTypeKey(key, t->ref->sub);
+                key += ")";
+                break;
+            case TY_ARRAY:
+                Append(key, "A", (int)t->arr->akind, ":");
+                if (t->arr->size >= 0) Append(key, t->arr->size);
+                else if (auto il = Is<IntLit>(t->arr->sizeexpr)) Append(key, il->val);
+                else if (t->arr->sizeexpr) { key += "#"; t->arr->sizeexpr->Dump(key, 0); }
+                else key += "-1";
+                Append(key, ":", (int)t->arr->lenstorage, "(");
+                AppendCanonicalTypeKey(key, t->arr->sub);
+                key += ")";
+                break;
+            case TY_STRUCT:
+                if (t->struc->st->isanon) {
+                    key += "{";
+                    for (size_t i = 0; i < t->struc->st->fields.size(); i++) {
+                        if (i) key += ";";
+                        Append(key, t->struc->st->fields[i].name, ":");
+                        AppendCanonicalTypeKey(key, t->struc->st->fields[i].type);
+                    }
+                    key += "}";
+                } else {
+                    Append(key, "ST#", (uintptr_t)t->struc->st, "<");
+                    for (size_t i = 0; i < t->struc->args.size(); i++) {
+                        if (i) key += ",";
+                        AppendCanonicalTypeKey(key, t->struc->args[i]);
+                    }
+                    key += ">";
+                }
+                break;
+            case TY_ENUM:
+                Append(key, "EN#", (uintptr_t)t->enu->en, t->enu->varmode ? ".." : "", "<");
+                for (size_t i = 0; i < t->enu->args.size(); i++) {
+                    if (i) key += ",";
+                    AppendCanonicalTypeKey(key, t->enu->args[i]);
+                }
+                key += ">";
+                break;
+            case TY_VARIANT:
+                key += "VA("; AppendCanonicalTypeKey(key, t->var->adt); Append(key, ".", t->var->name, ")");
+                break;
+            case TY_FN:
+                Append(key, "FN", t->fn->has_sig ? "1(" : "0(");
+                for (size_t i = 0; i < t->fn->args.size(); i++) { if (i) key += ","; AppendCanonicalTypeKey(key, t->fn->args[i]); }
+                key += "->";
+                for (size_t i = 0; i < t->fn->rets.size(); i++) { if (i) key += ","; AppendCanonicalTypeKey(key, t->fn->rets[i]); }
+                key += ")";
+                break;
+            case TY_GENERIC:
+                if (t->named->opaque) Append(key, "OG#", (uintptr_t)t->named);
+                else Append(key, "G:", t->named->name, t->named->varmode ? ".." : "");
+                break;
+            default:
+                t->Dump(key);
+                break;
+        }
+    }
+
+    SStruct *InternAnonStruct(const vector<pair<string_view, TypeExpr *>> &fields, Line line) {
+        string key;
+        for (size_t i = 0; i < fields.size(); i++) {
+            if (i) key += ';';
+            key += fields[i].first;
+            key += ':';
+            AppendCanonicalTypeKey(key, fields[i].second);
+        }
+        if (auto it = anon_structs.find(key); it != anon_structs.end()) return it->second;
+        auto st = new SStruct();
+        st->isanon = true;
+        st->name = Intern(cat("__anon_", next_anon_id++));
+        st->qname = st->name;
+        st->line = line;
+        for (auto &[fn, ft] : fields) {
+            Field f;
+            f.name = fn;
+            f.type = ft;
+            f.line = line;
+            st->fields.push_back(std::move(f));
+        }
+        structs.push_back(st);
+        anon_structs[key] = st;
+        return st;
+    }
 
     static TypeQualKey QualKeyOf(const TypeExpr *t, bool cq, bool lq) {
         uintptr_t p = 0;
@@ -3427,7 +3587,15 @@ struct Ast {
         alltypes.resize(m.types);
         for (auto i = m.functions; i < functions.size(); i++) delete functions[i];
         functions.resize(m.functions);
-        for (auto i = m.structs; i < structs.size(); i++) delete structs[i];
+        unordered_set<SStruct *> dropped_anon;
+        for (auto i = m.structs; i < structs.size(); i++) {
+            if (structs[i]->isanon) dropped_anon.insert(structs[i]);
+            delete structs[i];
+        }
+        if (!dropped_anon.empty()) {
+            for (auto it = anon_structs.begin(); it != anon_structs.end(); )
+                it = dropped_anon.count(it->second) ? anon_structs.erase(it) : next(it);
+        }
         structs.resize(m.structs);
         for (auto i = m.enums; i < enums.size(); i++) delete enums[i];
         enums.resize(m.enums);

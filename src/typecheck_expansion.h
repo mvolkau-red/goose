@@ -382,6 +382,10 @@ GOOSE_IMPL Node *TypeCheck::EvalConstQueryNode(ConstQuery *q) {
             auto t0 = resolve_type(q->types[0], "holds_linear");
             return ast.New<BoolLit>(q->line, t0->kind != TY_FN && HoldsLinear(t0));
         }
+        case Q_TYPENAME: {
+            auto t = resolve_type(q->types[0], "typename");
+            return ast.New<StrLit>(q->line, TypeStr(t));
+        }
         case Q_IS_INT: {
             auto t = ast.PlainOf(resolve_type(q->types[0], "is_int"));
             return ast.New<BoolLit>(q->line, t->kind == TY_INT);

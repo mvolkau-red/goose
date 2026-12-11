@@ -130,6 +130,112 @@ struct FieldLayoutRow { owner: DeclStr, name: DeclStr, byte_offset: i64, size: i
 fn decl_layouts() -> DeclLayoutRow[>..] { return decl_rows<DeclLayoutRow>(16); }
 fn decl_field_layouts() -> FieldLayoutRow[>..] { return decl_rows<FieldLayoutRow>(17); }
 
+// Stage 0 evaluated typed/structural `@expr` & standalone `@!expr` note tables (Phase 27C P2).
+const NT_STRUCT: i64 = 0;
+const NT_I64:    i64 = 1;
+const NT_F64:    i64 = 2;
+const NT_BOOL:   i64 = 3;
+const NT_STR:    i64 = 4;
+const NT_OTHER:  i64 = 5;
+
+struct DeclNoteVal {
+    owner:     DeclStr,
+    name:      DeclStr,
+    type_name: DeclStr,
+    kind:      i64,
+    ival:      i64,
+    sval:      DeclStr,
+    field_off: i64,
+    field_len: i64,
+}
+
+struct DeclNoteField {
+    note_idx: i64,
+    name:     DeclStr,
+    kind:     i64,
+    ival:     i64,
+    sval:     DeclStr,
+}
+
+fn decl_note_vals() -> DeclNoteVal[>..] { return decl_rows<DeclNoteVal>(18); }
+fn decl_note_fields() -> DeclNoteField[>..] { return decl_rows<DeclNoteField>(19); }
+
+struct NoteEntry<T> {
+    owner: const u8[:],
+    name:  const u8[:],
+    val:   T,
+}
+
+fn note_field_str(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNoteVal, fname: const u8[:], fallback: const u8[:]) -> const u8[:] {
+    for i in n.field_off..n.field_off + n.field_len {
+        if fields[i].kind == NT_STR && decl_str(pool, fields[i].name) == fname { return decl_str(pool, fields[i].sval); }
+    }
+    return fallback;
+}
+
+fn note_field_i64(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNoteVal, fname: const u8[:], fallback: i64) -> i64 {
+    for i in n.field_off..n.field_off + n.field_len {
+        if fields[i].kind == NT_I64 && decl_str(pool, fields[i].name) == fname { return fields[i].ival; }
+    }
+    return fallback;
+}
+
+fn note_field_bool(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNoteVal, fname: const u8[:], fallback: bool) -> bool {
+    for i in n.field_off..n.field_off + n.field_len {
+        if fields[i].kind == NT_BOOL && decl_str(pool, fields[i].name) == fname { return fields[i].ival != 0; }
+    }
+    return fallback;
+}
+
+fn note_field_f64(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNoteVal, fname: const u8[:], fallback: f64) -> f64 {
+    for i in n.field_off..n.field_off + n.field_len {
+        if fields[i].kind == NT_F64 && decl_str(pool, fields[i].name) == fname {
+            let v, ok = parse_flt(decl_str(pool, fields[i].sval));
+            if ok { return v; }
+        }
+    }
+    return fallback;
+}
+
+fn notes<T>(pool: const u8[:]) -> NoteEntry<T>[>..] {
+    let vals = decl_note_vals();
+    let flds = decl_note_fields();
+    let want = typename<T>;
+    var out: NoteEntry<T>[>..] = [];
+    for nv in vals {
+        if decl_str(pool, nv.type_name) != want { continue; }
+        var v = default<T>();
+        const if is_struct<T> {
+            const for <FN, FA, FTy> in fields<T> {
+                const if same<FTy, const u8[:]> {
+                    v.FA = note_field_str(pool, flds, nv, FN, v.FA);
+                } else const if same<FTy, bool> {
+                    v.FA = note_field_bool(pool, flds, nv, FN, v.FA);
+                } else const if is_int<FTy> {
+                    v.FA = note_field_i64(pool, flds, nv, FN, v.FA as! i64) as! FTy;
+                } else const if is_float<FTy> {
+                    v.FA = note_field_f64(pool, flds, nv, FN, v.FA as f64) as FTy;
+                } else {
+                    #assert false, "comptime::notes<T>: unsupported struct field type";
+                }
+            }
+        } else const if same<T, const u8[:]> {
+            v = decl_str(pool, nv.sval);
+        } else const if same<T, bool> {
+            v = nv.ival != 0;
+        } else const if is_int<T> {
+            v = nv.ival as! T;
+        } else const if is_float<T> {
+            let fv, ok = parse_flt(decl_str(pool, nv.sval));
+            if ok { v = fv as T; }
+        } else {
+            #assert false, "comptime::notes<T>: unsupported note type";
+        }
+        out.push(NoteEntry<T> { owner: decl_str(pool, nv.owner), name: decl_str(pool, nv.name), val: v });
+    }
+    return out;
+}
+
 // Escapes tabs, newlines, CRs and backslashes for single-line directive transport.
 fn ct_escape_field(s: const u8[:], out: u8[>..]&) {
     for c in s {

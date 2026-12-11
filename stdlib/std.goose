@@ -1738,7 +1738,7 @@ fn parse_uint(s: u8[:], base: i64 = 10) -> u64, bool {
 
 // A decimal float with optional sign, fraction and exponent, or the inf,
 // -inf and nan that print writes; correctly rounded, false otherwise.
-fn parse_flt(s: u8[:]) -> f64, bool {
+fn parse_flt(s: const u8[:]) -> f64, bool {
     var i = 0;
     var neg = false;
     if s.len > 0 && (s[0] == '-' || s[0] == '+') {

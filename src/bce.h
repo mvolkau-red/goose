@@ -2818,11 +2818,13 @@ struct BCE {
         } else if (Is<While>(n) || Is<LoopExpr>(n) || Is<ForLoop>(n) || Is<FunVal>(n)) {
             return WritesVar(n, v) ? INF : 0;
         } else if (auto ie = Is<IfExpr>(n)) {
+            if (ie->lowered) return StepsOf(ie->lowered, v);
             return SatAdd(StepsOf(ie->cond, v),
                           std::max(StepsOf(ie->thenb, v), StepsOf(ie->elseb, v)));
         } else if (auto me = Is<MatchExpr>(n)) {
             int64_t arms = 0;
-            for (auto &arm : me->arms) arms = std::max(arms, StepsOf(arm.body, v));
+            for (auto &arm : me->arms)
+                arms = std::max(arms, SatAdd(StepsOf(arm.guard, v), StepsOf(arm.body, v)));
             return SatAdd(StepsOf(me->scrutinee, v), arms);
         }
         int64_t s = 0;
@@ -4525,7 +4527,7 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
         if (defaultinit) {
             // Array defaults and pool fills execute zero or many times.
             // Judge their code without entry facts, then retain only kills.
-            if (builtin != B_DEFAULT || rettypes[0]->kind == TY_ARRAY) {
+            if ((builtin != B_DEFAULT && builtin != B_TUPLE_CTOR) || rettypes[0]->kind == TY_ARRAY) {
                 if (b.mode != BCE::M_KILLS) {
                     auto saved = std::move(b.flow);
                     b.flow = BCE::Flow {};
@@ -4702,6 +4704,7 @@ GOOSE_IMPL bool Block::BceWalk(BCE &b) {
 }
 
 GOOSE_IMPL bool IfExpr::BceWalk(BCE &b) {
+    if (lowered) return b.Walk(lowered);
     b.Walk(cond);
     if (b.mode == BCE::M_KILLS) {
         b.Walk(thenb);
@@ -4754,6 +4757,10 @@ GOOSE_IMPL bool StrInterp::BceWalk(BCE &b) {
 }
 
 GOOSE_IMPL bool StructUpdate::BceWalk(BCE &b) {
+    return lowered ? b.Walk(lowered) : true;
+}
+
+GOOSE_IMPL bool IsExpr::BceWalk(BCE &b) {
     return lowered ? b.Walk(lowered) : true;
 }
 

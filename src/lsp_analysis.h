@@ -427,6 +427,13 @@ struct Analysis {
                         view(o, fileidx, arm.pat.binder);
                     }
                 }
+            } else if (auto ise = Is<IsExpr>(n)) {
+                if (!ise->pat.binder.empty()) {
+                    auto o = decl(Occurrence::BINDER);
+                    o.node = n;
+                    o.isvar = ise->pat.byref;
+                    view(o, fileidx, ise->pat.binder);
+                }
             } else if (auto fv = Is<FunVal>(n)) {
                 funvals[fv->body] = fv;
                 for (size_t i = 0; i < fv->params.size(); i++) {

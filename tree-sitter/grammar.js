@@ -127,6 +127,11 @@ module.exports = grammar({
     // `const if (a` against the parenthesized expression a condition's
     // operand may also be: both parse, and the condition's reading wins.
     [$._const_condition, $._value_expression],
+    // `x is Variant &v` / `x is .Variant &v` vs `x is .Variant` followed by `&`, `x is 1..10`, and `.Variant` vs `.Variant { ... }`.
+    [$._expression_name, $.variant_pattern],
+    [$._pattern_bound, $.variant_pattern],
+    [$._is_pattern, $.range_pattern],
+    [$.bare_variant, $.bare_variant_literal],
   ],
 
   rules: {
@@ -165,7 +170,7 @@ module.exports = grammar({
 
     _semi: $ => choice(';', $._auto_semi),
 
-    _top_expression_statement: $ => seq(choice($.binary_expression, $.unary_expression, $._postfix_expression, $._jump_expression), $._semi),
+    _top_expression_statement: $ => seq(choice($.binary_expression, $.is_expression, $.unary_expression, $._postfix_expression, $._jump_expression), $._semi),
 
     platform_directive: $ => seq(
       '#',
@@ -199,8 +204,21 @@ module.exports = grammar({
 
     note: $ => prec.right(seq(
       '@',
-      field('name', $.identifier),
-      optional(seq('(', commaSep($._expression), ')')),
+      optional('!'),
+      choice(
+        seq('.', field('body', $.initializer_list)),
+        seq('#', $.tagged_string),
+        $.tagged_string,
+        seq(
+          field('name', $._qualified_name),
+          optional(field('type_arguments', $.type_arguments)),
+          optional(choice(
+            seq('(', commaSep(choice($._expression, seq($.identifier, '=', $._expression))), ')'),
+            field('body', $.initializer_list),
+          )),
+        ),
+      ),
+      optional(';'),
     )),
 
     tagged_directive: $ => prec.right(seq(
@@ -254,8 +272,10 @@ module.exports = grammar({
       'struct',
       field('name', $._qualified_name),
       optional(field('type_parameters', $.type_parameters)),
-      repeat($.const_requires_clause),
-      field('body', $.field_declaration_list),
+      choice(
+        seq(repeat($.const_requires_clause), field('body', $.field_declaration_list)),
+        seq('(', commaSep($._type), ')', $._semi),
+      ),
     ),
 
     const_requires_clause: $ => seq(
@@ -430,6 +450,7 @@ module.exports = grammar({
     _postfix_type: $ => choice(
       $.primitive_type,
       $.named_type,
+      $.struct_type,
       $.function_type,
       $.parenthesized_type,
       $.array_type,
@@ -439,6 +460,8 @@ module.exports = grammar({
       $.variable_mode_type,
       $.variant_type,
     ),
+
+    struct_type: $ => seq('struct', field('body', $.field_declaration_list)),
 
     // Ends before an `in`, which in a for binder's type is the loop's.
     primitive_type: _ => prec(1, choice(...PRIMITIVE_TYPES)),
@@ -550,7 +573,7 @@ module.exports = grammar({
     expression_statement: $ => choice(
       seq(choice($._value_expression, $._jump_expression), ';'),
       seq(choice(
-        $.binary_expression, $.unary_expression, $.run_expression,
+        $.binary_expression, $.is_expression, $.unary_expression, $.run_expression,
         $._primary_expression, $.call_expression, $.index_expression,
         $.slice_expression, $.field_expression, $.cast_expression,
         $.try_expression, alias($._try_map_expression, $.try_expression),
@@ -597,7 +620,7 @@ module.exports = grammar({
     _defer_expression_statement: $ => choice(
       seq(choice($._value_expression, $._jump_expression), ';'),
       seq(choice(
-        $.binary_expression, $.unary_expression, $.run_expression,
+        $.binary_expression, $.is_expression, $.unary_expression, $.run_expression,
         $._primary_expression, $.call_expression, $.index_expression,
         $.slice_expression, $.field_expression, $.cast_expression,
         $.try_expression, alias($._try_map_expression, $.try_expression),
@@ -675,7 +698,7 @@ module.exports = grammar({
       field('name', alias(choice(
         'has_default', 'same', 'holds_linear',
         'has_note', 'note_arg',
-        'sizeof', 'alignof', 'offsetof',
+        'sizeof', 'alignof', 'offsetof', 'typename',
         'is_int', 'is_signed', 'is_float', 'is_bool', 'is_struct', 'is_enum', 'is_slice', 'is_array',
       ), $.identifier)),
       '<',
@@ -722,6 +745,7 @@ module.exports = grammar({
     // What an operand may be: no control construct without parentheses.
     _value_expression: $ => choice(
       $.binary_expression,
+      $.is_expression,
       $.unary_expression,
       $.run_expression,
       $._postfix_expression,
@@ -756,6 +780,9 @@ module.exports = grammar({
       $.parenthesized_expression,
       $.array_literal,
       $.struct_literal,
+      $.anonymous_struct_literal,
+      $.bare_variant,
+      $.bare_variant_literal,
       $.variant_constant,
       $.const_query,
     ),
@@ -763,6 +790,19 @@ module.exports = grammar({
     _expression_name: $ => choice($.identifier, alias('from', $.identifier), $.scoped_identifier),
 
     binary_expression: $ => binaryExpressions($._value_expression),
+
+    is_expression: $ => prec.left(PREC.COMPARE, seq(
+      field('value', $._value_expression),
+      'is',
+      field('pattern', $._is_pattern),
+    )),
+
+    _is_pattern: $ => choice(
+      $.wildcard_pattern,
+      $.variant_pattern,
+      $.range_pattern,
+      $._pattern_bound,
+    ),
 
     unary_expression: $ => prec(PREC.UNARY, seq(
       field('operator', choice('-', '!', '~', '&')),
@@ -866,7 +906,7 @@ module.exports = grammar({
     field_expression: $ => prec(PREC.POSTFIX, seq(
       field('value', $._postfix_expression),
       '.',
-      field('field', $.identifier),
+      field('field', choice($.identifier, $.int_literal)),
     )),
 
     parenthesized_expression: $ => seq('(', $._expression, ')'),
@@ -887,6 +927,18 @@ module.exports = grammar({
       field('name', $._expression_name),
       optional(field('type_arguments', $.type_arguments)),
       optional(seq('.', field('variant', $.identifier))),
+      field('body', $.initializer_list),
+    ),
+
+    // `.{ field: val, ..base }` anonymous or target-typed structural record literal (Phase 27C P1).
+    anonymous_struct_literal: $ => seq('.', field('body', $.initializer_list)),
+
+    // `.Variant` or `.Variant { ... }` bare target-typed enum variant.
+    bare_variant: $ => seq('.', field('variant', $.identifier)),
+
+    bare_variant_literal: $ => seq(
+      '.',
+      field('variant', $.identifier),
       field('body', $.initializer_list),
     ),
 
@@ -972,11 +1024,14 @@ module.exports = grammar({
 
     wildcard_pattern: _ => '_',
 
-    // A lone variant binding its payload: `Circle c`, `Circle &c`.
+    // A lone variant binding its payload: `Circle c`, `Circle &c`, `.Some(v)`, `.Some(&v)`.
     variant_pattern: $ => seq(
+      optional('.'),
       field('variant', $.identifier),
-      optional('&'),
-      field('binding', $.identifier),
+      choice(
+        seq(optional('&'), field('binding', $.identifier)),
+        seq('(', optional('&'), field('binding', $.identifier), ')'),
+      ),
     ),
 
     // Variants, constants, literals, and ranges: `A, B`, `1..9, -1`.
@@ -990,6 +1045,7 @@ module.exports = grammar({
 
     _pattern_bound: $ => choice(
       $._expression_name,
+      seq('.', $.identifier),
       $.int_literal,
       $.char_literal,
       $.string_literal,

@@ -97,7 +97,7 @@ inline bool BreaksWithValue(Node *body) {
 
 // A control construct, whose value is what one of its branches gives (§6.4).
 inline bool IsBranchConstruct(const Node *n) {
-    return Is<IfExpr>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<MatchExpr>(n) ||
+    return Is<IfExpr>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<IsExpr>(n) || Is<MatchExpr>(n) ||
            Is<Block>(n) || Is<EarlyBlock>(n) || Is<LoopExpr>(n);
 }
 
@@ -592,6 +592,8 @@ struct TypeCheck {
             case TY_GENERIC: return t->named->name == name;
             case TY_STRUCT:
                 for (auto a : t->struc->args) if (NamesGeneric(a, name)) return true;
+                if (t->struc->st->isanon)
+                    for (auto &f : t->struc->st->fields) if (f.type && NamesGeneric(f.type, name)) return true;
                 return false;
             case TY_ENUM:
                 for (auto a : t->enu->args) if (NamesGeneric(a, name)) return true;
@@ -983,7 +985,11 @@ struct TypeCheck {
                 return;
             case TY_SLICE: SizeNames(t->sub, f); return;
             case TY_REF: SizeNames(t->ref->sub, f); return;
-            case TY_STRUCT: for (auto a : t->struc->args) SizeNames(a, f); return;
+            case TY_STRUCT:
+                for (auto a : t->struc->args) SizeNames(a, f);
+                if (t->struc->st->isanon)
+                    for (auto &fl : t->struc->st->fields) if (fl.type) SizeNames(fl.type, f);
+                return;
             case TY_ENUM: for (auto a : t->enu->args) SizeNames(a, f); return;
             case TY_VARIANT: SizeNames(t->var->adt, f); return;
             default: return;
@@ -1134,6 +1140,14 @@ struct TypeCheck {
                 return b;
             }
             case TY_STRUCT: {
+                if (t->struc->st->isanon) {
+                    vector<pair<string_view, TypeExpr *>> fs;
+                    fs.reserve(t->struc->st->fields.size());
+                    for (auto &f : t->struc->st->fields) fs.push_back({ f.name, Subst(f.type) });
+                    auto canon = ast.InternAnonStruct(fs, t->line);
+                    if (canon == t->struc->st) return t;
+                    return ast.WithQuals(ast.StructOf(canon, {}, t->line), t->cq, t->lq);
+                }
                 auto args = SubstArgs(t->struc->args);
                 if (!args) return t;
                 return ast.StructOf(t->struc->st, std::move(*args), t->line);
@@ -2088,7 +2102,11 @@ struct TypeCheck {
             return false;
         };
         switch (t->kind) {
-            case TY_STRUCT: return t->struc->st->unknown || any(t->struc->args);
+            case TY_STRUCT:
+                if (t->struc->st->unknown || any(t->struc->args)) return true;
+                if (t->struc->st->isanon)
+                    for (auto &f : t->struc->st->fields) if (f.type && MentionsUnknown(f.type)) return true;
+                return false;
             case TY_ENUM: return any(t->enu->args);
             case TY_ARRAY: return MentionsUnknown(t->arr->sub);
             case TY_SLICE: return MentionsUnknown(t->sub);
@@ -3414,15 +3432,16 @@ struct TypeCheck {
         // Validate all non-generic type declarations up front: clearer errors
         // than at first use, and unused decls get checked too.
         for (auto st : ast.structs)
-            if (st->generics.empty()) GetStructInst(ast.StructOf(st, {}, st->line));
+            if (!st->isanon && st->generics.empty()) GetStructInst(ast.StructOf(st, {}, st->line));
         for (auto en : ast.enums)
             if (en->generics.empty()) GetEnumInst(ast.EnumOf(en, {}, true, en->line));
         // And the sizes in every function's signature, for its parameters' and
         // type parameters' names, and in every generic type's fields.
         for (auto sf : ast.functions) SignatureNames(sf->params, sf->rets, sf->generics);
         for (auto st : ast.structs)
-            for (auto &fld : st->fields)
-                if (fld.type) TypeParamSizes(fld.type, st->generics);
+            if (!st->isanon)
+                for (auto &fld : st->fields)
+                    if (fld.type) TypeParamSizes(fld.type, st->generics);
         for (auto en : ast.enums)
             for (auto &v : en->variants)
                 for (auto &fld : v.fields)

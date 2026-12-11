@@ -454,7 +454,7 @@ GOOSE_IMPL void TypeCheck::CheckSuspension(Yield *y) {
         }
         // R2: a temporary a construct's head left, or an earlier operand.
         Node *t = nullptr;
-        if (auto ie = Is<IfExpr>(n)) {
+        if (auto ie = Is<IfExpr>(n); ie && !ie->lowered) {
             if (next != ie->cond) t = FindTemp(ie->cond);
         } else if (auto m = Is<MatchExpr>(n)) {
             if (next != m->scrutinee) t = FindTemp(m->scrutinee);
@@ -912,7 +912,7 @@ GOOSE_IMPL Val TypeCheck::CheckResume(Call *c, vector<Node *> &args, Val *precv,
     // A literal variant no yield of the coroutine accepts (4.3).
     if (args.size() == 2 && ci->resumetype->kind == TY_ENUM && !ci->acceptsall) {
         SVariant *lit = nullptr;
-        if (auto sl = Is<StructLit>(args[1]); sl && sl->type->kind == TY_VARIANT)
+        if (auto sl = Is<StructLit>(args[1]); sl && sl->type && sl->type->kind == TY_VARIANT)
             lit = sl->type->var->variant;
         if (auto d = Is<Dot>(args[1])) {
             auto id = Is<Ident>(d->obj);

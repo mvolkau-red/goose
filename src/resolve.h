@@ -62,6 +62,7 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
     for (auto t : ast.alltypes) {
         if (t->kind != TY_UNRESOLVED) continue;
         auto nm = t->named;
+        if (nm->barevariant) continue; // `.Variant { ... }` resolves strictly as expected-enum variant.
         if (auto s = ast.LookupStruct(nm->name, nm->ns)) {
             if (nm->varmode)
                 ErrorAt(t, nm, cat("struct ", nm->name,
@@ -120,6 +121,8 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
                     auto &gs = t->struc->st->generics;
                     for (size_t i = 0; i < t->struc->args.size(); i++)
                         if (i >= gs.size() || !gs[i].isconst) unknownin(t->struc->args[i], generics);
+                    if (t->struc->st->isanon)
+                        for (auto &f : t->struc->st->fields) unknownin(f.type, generics);
                     break;
                 }
                 case TY_ENUM: {
@@ -134,7 +137,8 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
             }
         };
     for (auto st : ast.structs)
-        for (auto &f : st->fields) unknownin(f.type, &st->generics);
+        if (!st->isanon)
+            for (auto &f : st->fields) unknownin(f.type, &st->generics);
     for (auto en : ast.enums)
         for (auto &v : en->variants)
             for (auto &f : v.fields) unknownin(f.type, &en->generics);
@@ -171,7 +175,11 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
             case TY_REF: checkaliases(t->ref->sub); break;
             case TY_SLICE: checkaliases(t->sub); break;
             case TY_VARIANT: checkaliases(t->var->adt); break;
-            case TY_STRUCT: each(t->struc->args); break;
+            case TY_STRUCT:
+                each(t->struc->args);
+                if (t->struc->st->isanon)
+                    for (auto &f : t->struc->st->fields) if (f.type) checkaliases(f.type);
+                break;
             case TY_ENUM: each(t->enu->args); break;
             case TY_FN: each(t->fn->args); each(t->fn->rets); break;
             default: break;
@@ -184,7 +192,7 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
     // A `..` on the use gets a fresh detail with the flag set instead. Either
     // way the node is marked as an alias use (TypeExpr::aliasuse).
     for (auto t : ast.alltypes) {
-        if (t->kind != TY_UNRESOLVED) continue;
+        if (t->kind != TY_UNRESOLVED || t->named->barevariant) continue;
         auto use = t->named;
         // The use names the alias, whatever else it says wrongly.
         if (!use->args.empty())

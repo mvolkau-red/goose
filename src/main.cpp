@@ -531,6 +531,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         }
     };
     drain_queue();
+    if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
     if (!ran_platform_entry && ast.platform.active && ast.errors.empty() && ast.comptime) {
         ran_platform_entry = true;
         const auto &pname = ast.platform.name;
@@ -2321,6 +2322,9 @@ int Main(int argc, char **argv) {
         };
         ast.comptime_batch = [&](vector<Ast::BatchBakeItem> &items) {
             RunComptimeBatch(items, ctenv);
+        };
+        ast.eval_notes_fn = [&](Ast &a) {
+            EvaluateComptimeNotes(a, ctenv);
         };
         SourceProvider propsrc;
         string proptext;
