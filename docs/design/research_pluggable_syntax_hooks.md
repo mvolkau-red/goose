@@ -1,10 +1,14 @@
 # Pluggable Compile-Time Syntax (`#syntax`), Composable Syntax Builders & Platform Synergy
 
-Status: research & post-platforms design note (2026-12-09). Evaluated alongside
+Status: **PARKED off critical path** (originally drafted 2026-12-09; empirically re-evaluated 2026-12-11 in
+[research_syntax_jai_vs_platform_ergonomics.md](research_syntax_jai_vs_platform_ergonomics.md)). Evaluated alongside
 [platforms.md](platforms.md), [followup_plan_phases22_plus.md](followup_plan_phases22_plus.md),
 [research_jai_remaining_comptime.md](research_jai_remaining_comptime.md),
 [research_roc_0_1.md](research_roc_0_1.md), and
 [tla_and_embedded_dsls.md](tla_and_embedded_dsls.md).
+
+> **2026-12-11 Empirical Validation Update ([research_syntax_jai_vs_platform_ergonomics.md](research_syntax_jai_vs_platform_ergonomics.md)):**
+> Benchmarking `#syntax jai(indent)` on `bench/fourneau/server.goose` against `#platform web` ergonomics + `#html"""..."""` (Tier 1) and surgical low-noise core syntax (Tier 2: optional newline `;`, `fn = expr`, `const` string/array inference, struct field punning, `_ = expr`) showed that **72% of real-world noise was API/plumbing rather than braces/`fn`/`;`**, while auditing Goose's real 5,281-LOC LSP exposed 6 raw-text coupling points pushing realistic `#syntax jai(indent)` LSP cost from `~140 LOC` to **`~670–950 C++ LOC`** (**~2,300–3,100 LOC total**). Tier 1 + Tier 2 achieve **~76 clean LOC** vs. `#syntax jai(indent)`'s **~74 LOC** at **~1/7th the cost (~400 LOC total, ~35 LSP LOC)** with **one canonical dialect** — so **Tier 1 + Tier 2 were promoted to Phase 27B**, general-purpose `#syntax jai(indent)` remains parked, and any future revival of `#syntax` should be scoped strictly to **bounded DSL islands** (`#sql`, `#wire`, `#routes`) following `#html"""..."""`.
 
 ---
 

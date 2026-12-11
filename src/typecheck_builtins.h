@@ -394,7 +394,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             if (ClassOf(vt) != SC_FIXED)
                 Error(c, cat("default<T>() needs a fixed-size type, not ", TypeStr(t)));
             string why;
-            if (!HasDefault(t, why))
+            if (!HasDefault(t, why, c))
                 Error(c, cat("default<", TypeStr(t), ">() does not exist: ", why));
             c->rettypes.push_back(vt);
             if (!c->defaultinit) {
@@ -689,7 +689,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
         if (d.kind != B_FREE_SLICE) {
             CheckIntAny(args.back());
             string why;
-            if (!HasDefault(elem, why))
+            if (!HasDefault(elem, why, c))
                 Error(c, cat(".", d.name, " fills the elements it adds with default values, "
                              "and ", TypeStr(elem), " has none: ", why, " (§5.4)"));
             if (!c->defaultinit) c->defaultinit = DefaultCall(elem, c->line);

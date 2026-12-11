@@ -263,8 +263,9 @@ GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line 
             auto nn = GenPure(an[1]);
             auto ol = T();
             L("int64_t ", ol, " = ", v.len, ";");
-            L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") gs_abort(GS_E_POPN, ", LocArgs(ln),
-              ");");
+            if (!c->nobc)
+                L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") gs_abort(GS_E_POPN, ", LocArgs(ln),
+                  ");");
             L(v.lenlv, " = ", ol, " - (int64_t)(", nn, ");");
             return {};
         }

@@ -1934,9 +1934,11 @@ int Main(int argc, char **argv) {
     auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false, audit = false;
     auto nocgen = false;
     auto roundtrip = false, multitest = false;
-    auto nobce = false, bcetest = false, bcelines = false, norfcheck = false;
-    auto noz3 = false, contractsreport = false, contractstest = false, contractsmutate = false, z3bounds = false;
+    auto nobce = false, bcetest = false, bcelines = false, bcehot = false, norfcheck = false;
+    auto noz3 = false, contractsreport = false, contractstest = false, contractsmutate = false;
+    int z3bounds = 0;
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
+    string verdict_format = "text";
     auto noelide = false;
     auto stacks = false;
     auto stats = false;
@@ -1995,6 +1997,13 @@ int Main(int argc, char **argv) {
         else if (arg == "--specs") specs = true;
         else if (arg == "--audit") audit = true;
         else if (arg == "--verdict") { verdict = true; nocgen = true; }
+        else if (arg.rfind("--format=", 0) == 0 || (arg == "--format" && i + 1 < argc)) {
+            verdict_format = arg.rfind("--format=", 0) == 0 ? arg.substr(9) : string(argv[++i]);
+            if (verdict_format != "text" && verdict_format != "json" && verdict_format != "sarif") {
+                fprintf(stderr, "--format takes text, json, or sarif, not %s\n", verdict_format.c_str());
+                return 1;
+            }
+        }
         else if (arg == "--audit-policy" && i + 1 < argc) auditpolicy = argv[++i];
         else if (arg == "--expects") runexpects = true;
         else if (arg == "--steps" && i + 1 < argc) simsteps = strtoll(argv[++i], nullptr, 10);
@@ -2031,9 +2040,11 @@ int Main(int argc, char **argv) {
         else if (arg == "--contracts-report") contractsreport = true;
         else if (arg == "--contracts-test") contractstest = true;
         else if (arg == "--contracts-mutate") contractsmutate = true;
-        else if (arg == "--z3-bounds") z3bounds = true;
+        else if (arg == "--z3-bounds") z3bounds = 1;
+        else if (arg == "--z3-bounds=hot") z3bounds = 2;
         else if (arg == "--bce-test") bcetest = true;
         else if (arg == "--bce-lines") bcelines = true;
+        else if (arg == "--bce-hot") bcehot = true;
         // Unsound; a measurement aid only (see CodeGen::norfcheck).
         else if (arg == "--unsafe-no-rf-check") norfcheck = true;
         // A reference for testing (see CodeGen::noelide).
@@ -2203,7 +2214,7 @@ int Main(int argc, char **argv) {
         }
         if (shared) standalone = true;
         if (fastbuild && optlevel < 0) optlevel = 0;
-        if (fastbuild && !bcetest && !bcelines) nobce = true;
+        if (fastbuild && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards, outname, targetspec };
         outname.clear();
     }
@@ -2446,7 +2457,7 @@ int Main(int argc, char **argv) {
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
         if (!noz3 || contracts_off || verdict) {
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
-                               contracts_require_proved, contracts_off, verdict, msgs };
+                               contracts_require_proved, contracts_off, verdict, verdict_format, msgs };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
         }
         // Per-line outcomes, for comparing two builds of the pass.
@@ -2455,6 +2466,28 @@ int Main(int argc, char **argv) {
                 fprintf(msgs, "bce-line: %s:%d: %d elided, %d kept\n",
                         ast.sources[where.first].first.c_str(), where.second,
                         counts.first, counts.second);
+        if (bcehot) {
+            struct HotAgg { int file, line, maxdepth, count; const char *kind; };
+            map<tuple<int, int, string_view>, HotAgg> agg;
+            for (auto &hc : bce.hotchecks) {
+                auto key = make_tuple(hc.file, hc.line, string_view(hc.kind));
+                auto &a = agg[key];
+                if (a.count == 0) a = { hc.file, hc.line, hc.depth, 1, hc.kind };
+                else { a.count++; a.maxdepth = max(a.maxdepth, hc.depth); }
+            }
+            vector<HotAgg> ranked;
+            for (auto &[_, a] : agg) ranked.push_back(a);
+            sort(ranked.begin(), ranked.end(), [](const HotAgg &x, const HotAgg &y) {
+                if (x.maxdepth != y.maxdepth) return x.maxdepth > y.maxdepth;
+                if (x.count != y.count) return x.count > y.count;
+                return tie(x.file, x.line) < tie(y.file, y.line);
+            });
+            for (auto &a : ranked) {
+                auto fn = a.file >= 0 && a.file < (int)ast.sources.size() ? ast.sources[a.file].first.c_str() : "?";
+                fprintf(msgs, "bce-hot: depth=%d count=%d %s %s:%d\n",
+                        a.maxdepth, a.count, a.kind, fn, a.line);
+            }
+        }
         if (bcetest) {
             if (bce.annotation_fails) {
                 fprintf(stderr, "bce-test: %d annotation failure(s)\n", bce.annotation_fails);

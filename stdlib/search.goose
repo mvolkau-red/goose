@@ -8,7 +8,7 @@ import std;
 
 namespace search;
 
-pure extern fn nibble_find16_raw(lo: const u8[:], hi: const u8[:], s: const u8[:]) -> i64 = "gs_nibble_find16";
+pure extern fn nibble_find16_raw(lo: const u8[:], hi: const u8[:], s: const u8[:]) -> i64 ensures result >= -1 && result < s.len = "gs_nibble_find16";
 
 struct NibbleLut {
     lo: u8[16],
@@ -71,7 +71,9 @@ pure fn lut_has(lut: const NibbleLut&, b: u8) -> bool {
     return (lut.lo[(b & 15) as i64] & lut.hi[(b >> 4) as i64]) != 0;
 }
 
-pure fn find_any(lut: const NibbleLut&, s: const u8[:]) -> i64 {
+pure inline fn find_any(lut: const NibbleLut&, s: const u8[:]) -> i64
+    ensures result >= -1 && result < s.len
+{
     return nibble_find16_raw(lut.lo[..], lut.hi[..], s);
 }
 
@@ -101,3 +103,30 @@ const LUT_CSV:        NibbleLut = search::make_csv_lut();
 const LUT_HTTP_DELIM: NibbleLut = search::make_http_delim_lut();
 const LUT_JSON_ESC:   NibbleLut = search::make_json_escape_lut();
 const LUT_HTTP_CTL:   NibbleLut = search::make_http_ctl_delim_lut();
+const LUT_CRLF:       NibbleLut = search::build_nibble_lut("\r\n");
+
+// Exhaustive 0..256 equivalence check for all 6 standard nibble LUTs.
+// Verified at compile time via explicit `#run` in test suites (`assert(search::verify_all_luts())`).
+pure fn verify_all_luts() -> bool {
+    for b in 0..256 {
+        let c = b as! u8;
+        let want_html = c == '&' || c == '<' || c == '>' || c == '"' || c == '\'';
+        if lut_has(LUT_HTML, c) != want_html { return false; }
+        let want_csv = c == ',' || c == '\r' || c == '\n' || c == '"';
+        if lut_has(LUT_CSV, c) != want_csv { return false; }
+        let want_hdelim = c == '\r' || c == '\n' || c == ':';
+        if lut_has(LUT_HTTP_DELIM, c) != want_hdelim { return false; }
+        let want_json = c < 0x20 || c == '"' || c == '\\';
+        if lut_has(LUT_JSON_ESC, c) != want_json { return false; }
+        let want_hctl = c < 0x20 || c == ':' || c == 0x7F;
+        if lut_has(LUT_HTTP_CTL, c) != want_hctl { return false; }
+        let want_crlf = c == '\r' || c == '\n';
+        if lut_has(LUT_CRLF, c) != want_crlf { return false; }
+    }
+    return true;
+}
+
+pure fn assert_all_luts() -> u8 {
+    assert(verify_all_luts());
+    return 1;
+}

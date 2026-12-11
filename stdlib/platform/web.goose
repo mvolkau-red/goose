@@ -14,7 +14,7 @@ struct Params {
 }
 
 fn prelude(p: Params) {
-    emit("import std, os, fs, html, http, http_io, sse, crypto, json, gzip, web_rt");
+    emit("import std, os, fs, html, http, http_io, sse, crypto, json, gzip, sim, web_rt");
     if p.db { emit(", sqlite"); }
     emit(";\n");
 }
@@ -156,6 +156,103 @@ fn entry_test(p: Params) {
         }
     }
     emit("    print(\"web entry_test: \", __ran, \" passed\");\n}\n");
+}
+
+fn entry_sim(p: Params) {
+    emit_router();
+    let pool = decl_pool();
+    let notes = decl_notes();
+    var rcount: i64 = 0;
+    for n in notes {
+        if decl_str(pool, n.name) != "route" { continue; }
+        let spec = unquote(decl_str(pool, n.args));
+        let sp = find_byte(spec, ' ');
+        if sp > 0 && sp + 1 < spec.len { rcount += 1; }
+    }
+    emit("fn main() {\n");
+    emit("    var s = sim::Sim {};\n");
+    emit("    sim::init(s);\n");
+    emit("    sim::register_check(s, \"h1_parse\");\n");
+    emit("    sim::register_check(s, \"response_nonempty\");\n");
+    emit("    sim::register_check(s, \"h1_status_line\");\n");
+    if p.db {
+        emit("    let db = sqlite::open(\":memory:\");\n");
+        emit("    assert(db != 0);\n");
+        emit("    __web_init_db(db);\n");
+    }
+    emit("    var ctx = web_rt::Ctx {};\n");
+    emit("    ctx.writer_tid = -2;\n");   // invalid tid so async writer mput fails cleanly instead of hitting main mbox
+    if p.db { emit("    ctx.rdb_handle = db;\n"); }
+    emit("    ctx.enable_gz = true;\n");
+    emit("    var req = http::Req {};\n");
+    emit("    var w: u8[>..] = [];\n");
+    emit("    var tl: u8[>..] = [];\n");
+    emit("    var digest: u64 = 14695981039346656037;\n");
+    emit("    var ok_count: i64 = 0;\n");
+    emit("    let nsteps = if s.max_steps > 0 { s.max_steps } else { 100 };\n");
+    emit(str("    let nroutes: i64 = ", rcount, ";\n"));
+    emit("    for step in 0..nsteps {\n");
+    emit("        s.steps = step + 1;\n");
+    emit("        let choice = if nroutes > 0 { sim::next_range(s, 0, nroutes + 1) } else { 0 };\n");
+    emit("        var meth: const u8[:] = \"GET\";\n");
+    emit("        var path: const u8[:] = \"/__sim_404\";\n");
+    if rcount > 0 {
+        var idx: i64 = 0;
+        for n in notes {
+            if decl_str(pool, n.name) != "route" { continue; }
+            let spec = unquote(decl_str(pool, n.args));
+            let sp = find_byte(spec, ' ');
+            if sp <= 0 || sp + 1 >= spec.len { continue; }
+            let rmeth = spec[..sp];
+            let rpath = spec[sp + 1..];
+            var me: u8[>..] = [];
+            var pe: u8[>..] = [];
+            ct_escape_quoted(if rmeth == "*" { "GET" } else { rmeth }, me);
+            ct_escape_quoted(rpath, pe);
+            emit(if idx == 0 { "        if " } else { "        else if " });
+            emit(str("choice == ", idx, " { meth = \""));
+            emit(me[..]);
+            emit("\"; path = \"");
+            emit(pe[..]);
+            emit("\"; }\n");
+            idx += 1;
+        }
+    }
+    emit("        ctx.conn_fd = (step % 4) + 1;\n");
+    emit("        ctx.is_h2 = false;\n");
+    emit("        ctx.keep_alive = true;\n");
+    emit("        ctx.paused = false;\n");
+    emit("        ctx.close_after = false;\n");
+    emit("        ctx.quit_req = false;\n");
+    emit("        ctx.accept_gz = (sim::next_u64(s) & 3) == 0;\n");
+    emit("        ctx.rbuf.clear();\n");
+    emit("        http::write_request(ctx.rbuf, meth, path, \"sim.local\");\n");
+    emit("        let consumed = http::parse_request(ctx.rbuf[..], req);\n");
+    emit("        sim::check(s, \"h1_parse\", consumed > 0);\n");
+    emit("        ctx.m_off = req.method_off; ctx.m_len = req.method_len;\n");
+    emit("        ctx.p_off = req.path_off;   ctx.p_len = req.path_len;\n");
+    emit("        ctx.q_off = req.query_off;  ctx.q_len = req.query_len;\n");
+    emit("        ctx.b_off = req.body_off;   ctx.b_len = req.body_len;\n");
+    emit("        w.clear();\n");
+    emit("        __web_dispatch(ctx, w);\n");
+    emit("        sim::check(s, \"response_nonempty\", w.len > 0);\n");
+    emit("        sim::check(s, \"h1_status_line\", w.len >= 12 && w[0..9] == \"HTTP/1.1 \");\n");
+    emit("        if nroutes > 0 { sim::sometimes(s, \"route_dispatched\", choice < nroutes); }\n");
+    emit("        sim::sometimes(s, \"not_found_hit\", choice == nroutes);\n");
+    emit("        for b in w { digest = (digest ^ (b as u64)) * 1099511628211; }\n");
+    emit("        if s.trace_path.len > 0 {\n");
+    emit("            tl.clear();\n");
+    emit("            format(tl, \"{\\\"step\\\":\", s.steps, \",\\\"fd\\\":\", ctx.conn_fd, \",\\\"status_ok\\\":\", if w.len >= 12 { 1 } else { 0 }, \",\\\"bytes\\\":\", w.len, \"}\");\n");
+    emit("            sim::trace_record(s, tl[..]);\n");
+    emit("        }\n");
+    emit("        ok_count += 1;\n");
+    emit("    }\n");
+    if p.db { emit("    sqlite::close(db);\n"); }
+    emit("    assert(sim::verify_fired(s));\n");
+    emit("    if nroutes > 0 && nsteps >= 20 { assert(sim::verify_sometimes(s)); }\n");
+    emit("    if s.trace_path.len > 0 { assert(sim::trace_flush(s)); }\n");
+    emit("    print(\"web entry_sim: seed=\", s.seed, \" steps=\", ok_count, \" routes=\", nroutes, \" digest=\", digest);\n");
+    emit("}\n");
 }
 
 fn check(p: Params) {

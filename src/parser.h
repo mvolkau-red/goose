@@ -1038,14 +1038,11 @@ struct Parser {
             line = CurLine();
             doc = notedoc.empty() ? lex.doc : notedoc;
         }
-        // Contextual: a variable, field or function named root remains a name.
-        if (lex.tok == T_IDENT && lex.attr == "root" && lex.PeekTok() == T_STRUCT) {
-            ParseStructDecl(true, false, std::move(notes), notedoc);
-            return;
-        }
-        if (lex.tok == T_IDENT && lex.attr == "soa" && lex.PeekTok() == T_STRUCT) {
-            ParseStructDecl(false, true, std::move(notes), notedoc);
-            return;
+        // Contextual: `sealed`, `root`, `soa` before `struct`.
+        if (lex.tok == T_IDENT && lex.PeekTok() == T_STRUCT) {
+            if (lex.attr == "sealed") { ParseStructDecl(false, false, true, std::move(notes), notedoc); return; }
+            if (lex.attr == "root")   { ParseStructDecl(true, false, false, std::move(notes), notedoc); return; }
+            if (lex.attr == "soa")    { ParseStructDecl(false, true, false, std::move(notes), notedoc); return; }
         }
         if (lex.tok == T_IDENT && lex.attr == "expect" && notes.empty()) {
             lex.Next();
@@ -1073,7 +1070,7 @@ struct Parser {
         }
         if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtPure() || AtCoro()) goto fndecl;
         switch (lex.tok) {
-            case T_STRUCT: ParseStructDecl(false, false, std::move(notes), notedoc); return;
+            case T_STRUCT: ParseStructDecl(false, false, false, std::move(notes), notedoc); return;
             case T_ENUM:   ParseEnumDecl(std::move(notes), notedoc);   return;
             case T_TYPE: {
                 lex.Next();
@@ -1904,18 +1901,19 @@ struct Parser {
         }
     }
 
-    void ParseStructDecl(bool isroot = false, bool issoa = false,
+    void ParseStructDecl(bool isroot = false, bool issoa = false, bool issealed = false,
                          vector<Note> notes = {}, string_view notedoc = {}) {
         auto firsttype = ast.alltypes.size();
         auto line = CurLine();
         auto doc = notedoc.empty() ? lex.doc : notedoc;
         auto depth = lex.DepthBefore();
         auto startp = lex.attr.data();
-        if (isroot || issoa) lex.Next();
+        if (isroot || issoa || issealed) lex.Next();
         Expect(T_STRUCT, "struct declaration");
         auto st = new SStruct();
         st->isroot = isroot;
         st->issoa = issoa;
+        st->issealed = issealed;
         ast.structs.push_back(st);
         st->name = ParseDeclName("struct declaration");
         st->ns = curns;
@@ -2290,26 +2288,24 @@ struct Parser {
                 if (lex.tok == T_IDENT && lex.attr == "yield")
                     Error("a coro fn's yield type is written before its resume type");
             }
-            while (AtClause()) {
-                if (lex.tok == T_CONST || lex.tok == T_HASH) {
-                    sf->const_requires.push_back(ParseConstRequiresClause());
-                    continue;
+            auto parse_clauses = [&]() {
+                while (AtClause()) {
+                    if (lex.tok == T_CONST || lex.tok == T_HASH) {
+                        sf->const_requires.push_back(ParseConstRequiresClause());
+                        continue;
+                    }
+                    auto req = lex.attr == "requires";
+                    lex.Next();
+                    auto from = lex.attr.data();
+                    // the body's `{` follows the clause: no struct literal, as after `if`
+                    oldsink = req ? nullptr : &sf->olds;
+                    auto clause = ParseScrutinee();
+                    oldsink = nullptr;
+                    (req ? sf->requires_ : sf->ensures_).push_back(clause);
+                    (req ? sf->requires_src : sf->ensures_src).push_back(string_view(from, lex.prevend - from));
                 }
-                auto req = lex.attr == "requires";
-                lex.Next();
-                auto from = lex.attr.data();
-                // the body's `{` follows the clause: no struct literal, as after `if`
-                oldsink = req ? nullptr : &sf->olds;
-                auto clause = ParseScrutinee();
-                oldsink = nullptr;
-                (req ? sf->requires_ : sf->ensures_).push_back(clause);
-                (req ? sf->requires_src : sf->ensures_src).push_back(string_view(from, lex.prevend - from));
-            }
-            if (!sf->requires_.empty() || !sf->ensures_.empty()) {
-                if (sf->isextern) Error("an extern fn has no body to check its contract in");
-                if (!sf->ensures_.empty() && sf->rets.size() > 1)
-                    Error("ensures on a function with several results is not supported yet");
-            }
+            };
+            parse_clauses();
             if (sf->isextern && sf->ispure)
                 for (auto &p : sf->params)
                     if (p.type && p.type->kind == TY_REF)
@@ -2331,6 +2327,13 @@ struct Parser {
                                  "the signature, extern fn ", sf->name, "(...) = \"", sf->cname,
                                  "\"; (§7.10)"));
                 }
+                parse_clauses();
+                if (!sf->requires_.empty() || !sf->ensures_.empty()) {
+                    if (!sf->olds.empty())
+                        Error("old(...) is not supported in an extern fn contract");
+                    if (!sf->ensures_.empty() && sf->rets.size() > 1)
+                        Error("ensures on a function with several results is not supported yet");
+                }
                 if (sf->cname.empty()) sf->cname = string(sf->name);
                 // The runtime entry points that read every stack top through
                 // the registry rather than through their arguments.
@@ -2340,11 +2343,17 @@ struct Parser {
                                sf->cname == "gs_slice_pool_regrow" ||
                                sf->cname == "gs_slice_pool_trim";
                 Expect(T_SEMI, "extern declaration");
-            } else if (lex.tok == T_ASSIGN) {
-                Error("only an extern fn takes a symbol after its signature: = \"symbol\" (§7.10)");
-            } else if (kept && lex.tok != T_LCURLY) {
-                // A missing body is the header's error.
-                Expect(T_LCURLY, "function body");
+            } else {
+                if (!sf->requires_.empty() || !sf->ensures_.empty()) {
+                    if (!sf->ensures_.empty() && sf->rets.size() > 1)
+                        Error("ensures on a function with several results is not supported yet");
+                }
+                if (lex.tok == T_ASSIGN) {
+                    Error("only an extern fn takes a symbol after its signature: = \"symbol\" (§7.10)");
+                } else if (kept && lex.tok != T_LCURLY) {
+                    // A missing body is the header's error.
+                    Expect(T_LCURLY, "function body");
+                }
             }
         };
         // A block's member leaves its errors to the block (ParseExternBlock).

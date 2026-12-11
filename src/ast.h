@@ -1883,6 +1883,7 @@ struct SStruct {
     string_view doc;            // As SFunction::doc.
     bool isroot = false;       // Explicit owning layout (docs/design/root_structs.md).
     bool issoa = false;    // `soa struct`: arrays of it store each field as a column (docs/design/soa_structs.md).
+    bool issealed = false; // `sealed struct`: constructed and mutated only in its declaring file or `trusted fn`.
     vector<Note> notes;
     // The frame of a `coro fn` (SFunction::frame): the coroutine. Its last
     // field, `coro#`, holds the coroutine's own state, of a type each
@@ -2788,6 +2789,9 @@ struct FnSpec {
     vector<pair<string_view, FnValBind>> fnvals;  // Generic name -> bound function value.
     vector<pair<string_view, TypeExpr *>> bindings;  // Generic name -> concrete type.
     Block *body = nullptr;         // Cloned, annotated copy of sf->body.
+    vector<Node *> ext_requires;   // Typechecked requires clauses of an extern fn.
+    vector<Node *> ext_ensures;    // Typechecked ensures clauses of an extern fn.
+    VarDef *ext_result = nullptr;  // Synthetic `result` VarDef for ext_ensures.
     vector<VarDef *> params;
     vector<TypeExpr *> rets;       // TY_VOID-free: empty = no return values.
     bool retsknown = false;

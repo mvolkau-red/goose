@@ -46,11 +46,18 @@ struct BceEffects {
     }
 };
 
+struct BceHotCheck {
+    int file = 0, line = 0, depth = 0;
+    const char *kind = "";
+};
+
 struct BceSummary {
     map<FnSpec *, BceEffects> effects;
     map<FnSpec *, int> nsites;
     set<FnSpec *> opaquesites;
     map<pair<int, int>, pair<int, int>> lineout;
+    vector<BceHotCheck> hotchecks;
+    set<const Node *> hotnodes;   // Kept Index/SliceExpr/Call nodes at loopdepth >= 1
     int idxelided = 0, idxtotal = 0;
     int slelided = 0, sltotal = 0;
     int annotation_fails = 0;
@@ -63,7 +70,7 @@ struct OptStats {
 };
 
 struct Z3RunConfig {
-    bool z3bounds = false;
+    int z3bounds = 0;   // 0: off, 1: all kept checks, 2: hot (loopdepth >= 1) only
     bool report = false;
     bool test = false;
     bool mutate = false;
@@ -71,6 +78,7 @@ struct Z3RunConfig {
     bool require_proved = false;
     bool elide_all = false;
     bool verdict = false;
+    string verdict_format = "text";   // "text", "json", "sarif"
     FILE *msgs = nullptr;
 };
 

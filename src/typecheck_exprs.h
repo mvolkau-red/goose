@@ -441,7 +441,7 @@ GOOSE_IMPL TypeExpr *TypeCheck::ColumnSlice(Dot *d, TypeExpr *arr, bool &writabl
         auto &f = inst->st->fields[i];
         if (f.ispad || f.name != d->name) continue;
         d->colidx = i;
-        if (f.sealed && !MayWriteFields(inst->st, d)) writable = false;
+        if ((f.sealed || inst->st->issealed) && !MayWriteFields(inst->st, d)) writable = false;
         auto t = ast.SliceOf(inst->ftypes[i], d->line);
         t->cq = !writable;
         return t;
@@ -453,6 +453,10 @@ GOOSE_IMPL TypeExpr *TypeCheck::ColumnSlice(Dot *d, TypeExpr *arr, bool &writabl
 GOOSE_IMPL void TypeCheck::SealedRowWrite(Node *at, TypeExpr *arr, string_view what) {
     auto st = arr->arr->sub->struc->st;
     if (MayWriteFields(st, at)) return;
+    if (st->issealed)
+        Error(at, cat("cannot ", what, " ", TypeStr(arr), ": ", st->name,
+                      " is sealed, written only by the functions declared with it (in its file) "
+                      "and by trusted fn; sealed at ", Where(st->line)));
     for (auto &f : st->fields)
         if (f.sealed)
             Error(at, cat("cannot ", what, " ", TypeStr(arr), ": a row operation writes column ",
@@ -485,7 +489,7 @@ GOOSE_IMPL void TypeCheck::ResolveMemberLValue(LVal &lv, Dot *d) {
             if (f.ispad || f.name != d->name) continue;
             d->fieldidx = i;
             if (lv.type->cq) lv.writable = false;   // A field of a const value.
-            if (f.sealed && st && !MayWriteFields(st, d)) lv.writable = false;
+            if ((f.sealed || (st && st->issealed)) && st && !MayWriteFields(st, d)) lv.writable = false;
             lv.letbound = f.isconst;
             lv.letname = f.name;
             lv.type = ftypes[i];
@@ -3056,7 +3060,7 @@ GOOSE_IMPL TypeCheck::LitDeep TypeCheck::CheckInits(StructLit *sl, vector<Field>
             } else if (IsOptional(ftypes[i])) continue;
             else if (sl->defaultall) {
                 string why;
-                if (!HasDefault(ftypes[i], why))
+                if (!HasDefault(ftypes[i], why, sl))
                     Error(sl, cat("missing initializer for field ", fields[i].name, " of ", what,
                                   " (it has no declared default, and ", why, ")"));
                 fi.val = DefaultValue(ftypes[i], sl->line);

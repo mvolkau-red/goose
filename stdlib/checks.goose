@@ -112,6 +112,20 @@ fn format_api_snapshot(out: u8[>..]&) {
     }
 }
 
+// 3b. Coroutine frame size budget: fails compilation if any `coro fn` frame exceeds `max_bytes`.
+fn max_coro_frame(max_bytes: i64) {
+    let pool = decl_pool();
+    let layouts = decl_layouts();
+    for row in layouts {
+        if (row.is_soa & LAYOUT_CORO) == 0 { continue; }
+        if row.size > max_bytes {
+            check_error("<checks>", 1,
+                        str("coro frame `", decl_str(pool, row.owner), "` is ", row.size,
+                            " bytes, exceeding max_coro_frame(", max_bytes, ")"));
+        }
+    }
+}
+
 fn api_diff(baseline: const u8[:]) {
     var current: u8[>..] = [];
     format_api_snapshot(current);

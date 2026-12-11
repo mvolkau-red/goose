@@ -212,18 +212,33 @@ fn get_or_insert<K, V>(d: dictionary<K, V>&, key: K, v0: V) -> V& {
     return d.slots[i].kv.val;
 }
 
-// F(val&) on the value for key, inserted as v0 first if absent.
-fn update<K, V, F>(d: dictionary<K, V>&, key: K, v0: V) {
+// Single-probe projection lens (Hylo-style): inserts `v0` if absent, then invokes
+// `F(val&, was_new)` in place with zero double hashing or extra table probes.
+fn with_entry<K, V, F>(d: dictionary<K, V>&, key: K, v0: V) {
     dict_room(d);
     let h = key.hash();
     let i = dict_find_insert(d, key, h);
     let c = d.slots[i].tag;
-    if c >= 128 {
+    let was_new = c >= 128;
+    if was_new {
         if c == DICT_EMPTY { d.growth_left -= 1; }
         d.slots[i] = dictionary_slot<K, V> { dict_h2(h), dictionary_entry<K, V> { key, v0 } };
         d.count += 1;
     }
+    F(&d.slots[i].kv.val, was_new);
+}
+
+// F(val&) on the value for key, inserted as v0 first if absent.
+fn update<K, V, F>(d: dictionary<K, V>&, key: K, v0: V) {
+    with_entry(d, key, v0) { v, _ => F(v); };
+}
+
+// Single-probe in-place mutation of an existing entry; returns false if absent.
+fn with_existing<K, V, F>(d: dictionary<K, V>&, key: K) -> bool {
+    let i = dict_probe(d, key);
+    if i < 0 { return false; }
     F(&d.slots[i].kv.val);
+    return true;
 }
 
 // Removes key; true if it was there. Uses single-group WasNeverFull: if the

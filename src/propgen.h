@@ -53,14 +53,18 @@ struct PropHarness {
         return text_copy + text;
     }
 
+    enum ShrinkKind { SK_NONE, SK_INT, SK_ARR };
+
     // The statements that declare variable `name` of type t with a generated value, or "" and
     // a reason when the type is not generated.
-    string Declare(const string &name, TypeExpr *t, bool byref, string &why, set<string> &gens, string &arg) {
+    string Declare(const string &name, TypeExpr *t, bool byref, string &why, set<string> &gens,
+                   string &arg, ShrinkKind &sk) {
         arg = name;
+        sk = SK_NONE;
         if (t->lq) { why = "linear"; return ""; }
         if (t->kind == TY_REF && !t->ref->optional && t->ref->lenstorage < 0 && t->ref->poolname.empty() &&
             t->ref->sub->kind != TY_REF)
-            return Declare(name, t->ref->sub, true, why, gens, arg);
+            return Declare(name, t->ref->sub, true, why, gens, arg, sk);
         // The generator call for a scalar type (and the name of its type, ignoring const where asked).
         auto elem = [&](TypeExpr *e, bool constok = false) -> string {
             if ((e->cq && !constok) || e->lq) return "";
@@ -77,7 +81,10 @@ struct PropHarness {
         };
         string ty;
         t->Dump(ty);
-        if (auto g = elem(t); !g.empty()) return cat("var ", name, ": ", ty, " = ", g, ";\n");
+        if (auto g = elem(t); !g.empty()) {
+            if (t->kind == TY_INT) sk = SK_INT;
+            return cat("var ", name, ": ", ty, " = ", g, ";\n");
+        }
         if (t->kind == TY_SLICE) {
             // A growable array made here, passed where the slice goes.
             auto e = t->sub;
@@ -87,14 +94,19 @@ struct PropHarness {
             if (e->kind == TY_INT) et = IntStorageName(e->intstorage);
             else if (e->kind == TY_FLT) et = FltStorageName(e->fltstorage);
             else et = "bool";
+            sk = SK_ARR;
             return cat("var ", name, ": ", et, "[>..] = [];\nfor __i in (__next() % 8) as i64 { ", name, ".push(", g, "); }\n");
         }
         if (t->kind == TY_ARRAY) {
             auto g = elem(t->arr->sub);
             if (g.empty()) { why = "array of a type that is not generated"; return ""; }
             switch (t->arr->akind) {
-                case A_GROW: case A_GROWSHRINK:
+                case A_GROW:
                     if (!byref) arg = cat("copy(", name, ")");   // a by-value array is not copied implicitly (4.1)
+                    return cat("var ", name, ": ", ty, " = [];\nfor __i in (__next() % 8) as i64 { ", name, ".push(", g, "); }\n");
+                case A_GROWSHRINK:
+                    if (!byref) arg = cat("copy(", name, ")");
+                    sk = SK_ARR;
                     return cat("var ", name, ": ", ty, " = [];\nfor __i in (__next() % 8) as i64 { ", name, ".push(", g, "); }\n");
                 case A_FIXED:
                     return cat("var ", name, ": ", ty, " = default<", ty, ">();\nfor __i in ", name, ".len { ", name,
@@ -142,29 +154,123 @@ struct PropHarness {
             if (!sf->ns.empty()) { skip("in a namespace"); continue; }
             if (sf->IsGeneric()) { skip("generic"); continue; }
             if (sf->isthread || sf->isexport) { skip("thread_fn or export"); continue; }
-            string decls, call, show, why;
+            string decls, call, show, why, save_best, restore_best, shrink_steps;
+            struct PInfo { string name; ShrinkKind sk; };
+            vector<PInfo> pinfos;
+            bool can_shrink = true;
             for (auto &p : sf->params) {
                 string arg;
-                auto d = Declare(string(p.name), p.type, false, why, gens, arg);
+                ShrinkKind sk = SK_NONE;
+                auto d = Declare(string(p.name), p.type, false, why, gens, arg, sk);
                 if (d.empty()) { skip(cat("parameter ", p.name, ": ", why)); break; }
                 decls += d;
+                pinfos.push_back({ string(p.name), sk });
                 Append(call, call.empty() ? "" : ", ", arg);
                 Append(show, "format(__case, \"", show.empty() ? "" : ", ", p.name, " = \", ", p.name, ");\n");
+                auto pt = p.type && p.type->kind == TY_REF ? p.type->ref->sub : p.type;
+                if (pt && pt->kind == TY_ARRAY && pt->arr->akind == A_GROW) {
+                    // Grow-only arrays (`T[..]`) cannot be reassigned; skip shrinking for this fn.
+                    can_shrink = false;
+                } else if (sk == SK_ARR) {
+                    Append(save_best, "var __best_", p.name, " = copy(", p.name, ");\n");
+                    Append(restore_best, p.name, " = copy(__best_", p.name, ");\n");
+                } else {
+                    Append(save_best, "var __best_", p.name, " = ", p.name, ";\n");
+                    Append(restore_best, p.name, " = __best_", p.name, ";\n");
+                }
             }
             if (!why.empty()) continue;
             string req;
             for (auto s : sf->requires_src) Append(req, req.empty() ? "" : " && ", "(", s, ")");
+            auto reqexpr = req.empty() ? string("true") : req;
+            if (can_shrink) {
+                for (auto &pi : pinfos) {
+                    if (pi.sk == SK_INT) {
+                        Append(shrink_steps,
+                               "if __best_", pi.name, " != 0 {\n",
+                               "    var __tried = false;\n",
+                               "    for __pass in 3 {\n",
+                               "        if __tried { break; }\n",
+                               "        let __cand = if __pass == 0 { 0 } else if __pass == 1 { __best_", pi.name,
+                               " / 2 } else if __best_", pi.name, " > 0 { __best_", pi.name, " - 1 } else { __best_", pi.name, " + 1 };\n",
+                               "        if __cand != __best_", pi.name, " {\n",
+                               "            ", restore_best,
+                               "            ", pi.name, " = __cand;\n",
+                               "            if (", reqexpr, ") {\n",
+                               "                __failed = false;\n",
+                               "                ", sf->name, "(", call, ");\n",
+                               "                if __failed {\n",
+                               "                    __best_", pi.name, " = __cand;\n",
+                               "                    __best_msg = copy(__message);\n",
+                               "                    __shrunk += 1; __progress = true; __tried = true;\n",
+                               "                }\n",
+                               "            }\n",
+                               "        }\n",
+                               "    }\n",
+                               "}\n");
+                    } else if (pi.sk == SK_ARR) {
+                        Append(shrink_steps,
+                               "if __best_", pi.name, ".len > 0 {\n",
+                               "    var __tried = false;\n",
+                               "    for __pass in 2 {\n",
+                               "        if __tried { break; }\n",
+                               "        let __nlen = if __pass == 0 { __best_", pi.name, ".len / 2 } else { __best_", pi.name, ".len - 1 };\n",
+                               "        if __nlen < __best_", pi.name, ".len {\n",
+                               "            ", restore_best,
+                               "            ", pi.name, ".resize(__nlen);\n",
+                               "            if (", reqexpr, ") {\n",
+                               "                __failed = false;\n",
+                               "                ", sf->name, "(", call, ");\n",
+                               "                if __failed {\n",
+                               "                    __best_", pi.name, ".resize(__nlen);\n",
+                               "                    __best_msg = copy(__message);\n",
+                               "                    __shrunk += 1; __progress = true; __tried = true;\n",
+                               "                }\n",
+                               "            }\n",
+                               "        }\n",
+                               "    }\n",
+                               "}\n");
+                    }
+                }
+            }
             tested.push_back(string(sf->name));
-            Append(cases, "fn prop_", sf->name, "(seed: u64) -> bool {\n",
-                   "    __seed(seed, \"", sf->name, "\");\n",
-                   "    var accepted = 0;\n",
-                   "    for __c in ", o.cases, " {\n",
-                   "        __case.clear();\n", Indent(decls), Indent(show),
-                   "        if !(", req.empty() ? "true" : req, ") { continue; }\n",
-                   "        accepted += 1;\n",
-                   "        ", sf->name, "(", call, ");\n",
-                   "        if __failed { return false; }\n",
-                   "    }\n    __accepted += accepted;\n    return true;\n}\n");
+            if (shrink_steps.empty()) {
+                Append(cases, "fn prop_", sf->name, "(seed: u64) -> bool {\n",
+                       "    __seed(seed, \"", sf->name, "\");\n",
+                       "    var accepted = 0;\n",
+                       "    for __c in ", o.cases, " {\n",
+                       "        __case.clear();\n", Indent(decls), Indent(show),
+                       "        if !(", reqexpr, ") { continue; }\n",
+                       "        accepted += 1;\n",
+                       "        ", sf->name, "(", call, ");\n",
+                       "        if __failed { return false; }\n",
+                       "    }\n    __accepted += accepted;\n    return true;\n}\n");
+            } else {
+                Append(cases, "fn prop_", sf->name, "(seed: u64) -> bool {\n",
+                       "    __seed(seed, \"", sf->name, "\");\n",
+                       "    var accepted = 0;\n",
+                       "    for __c in ", o.cases, " {\n",
+                       "        __case.clear();\n", Indent(decls), Indent(save_best), Indent(show),
+                       "        if !(", reqexpr, ") { continue; }\n",
+                       "        accepted += 1;\n",
+                       "        ", sf->name, "(", call, ");\n",
+                       "        if __failed {\n",
+                       "            var __best_msg = copy(__message);\n",
+                       "            var __shrunk = 0;\n",
+                       "            var __progress = true;\n",
+                       "            while __progress && __shrunk < 96 {\n",
+                       "                __progress = false;\n",
+                       Indent(Indent(shrink_steps)),
+                       "            }\n",
+                       "            ", restore_best,
+                       "            __case.clear();\n", Indent(show),
+                       "            if __shrunk > 0 { format(__case, \" [shrunk in \", __shrunk, \" steps]\"); }\n",
+                       "            __message = copy(__best_msg);\n",
+                       "            __failed = true;\n",
+                       "            return false;\n",
+                       "        }\n",
+                       "    }\n    __accepted += accepted;\n    return true;\n}\n");
+            }
         }
         text = Prelude(gens);
         text += cases;

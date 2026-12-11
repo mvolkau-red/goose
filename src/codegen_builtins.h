@@ -508,8 +508,9 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L("int64_t ", ol, " = ", v.len, ";");
             // One unsigned compare rejects both a count past the length and
             // a negative one, which wraps to above any length.
-            L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") gs_abort(GS_E_POPN, ",
-              LocArgs(ln), ");");
+            if (!c->nobc)
+                L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") gs_abort(GS_E_POPN, ",
+                  LocArgs(ln), ");");
             L(v.lenlv, " = (", LenCast(lv), ")(", ol, " - (int64_t)(", nn, "));");
             if (ak == A_GROWSHRINK || ak == A_GROW)
                 L(TopW(lv.stk), " -= (int64_t)(", nn, ") * ", FixedSize(v.elem), ";");

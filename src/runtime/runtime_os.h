@@ -1579,11 +1579,39 @@ GS_API uint32_t gs_jit_match_high_bit16(sl_u8 s, int64_t i) {
     return gs_match_high_bit16(s, i);
 }
 
+#ifdef GS_SCAN_SSE2
+static GS_AVX2 int64_t gs_html_escape_scan_avx2(const uint8_t *p, int64_t n, int64_t *pos_out) {
+    __m256i vlt = _mm256_set1_epi8('<');
+    __m256i vgt = _mm256_set1_epi8('>');
+    __m256i vam = _mm256_set1_epi8('&');
+    __m256i vdq = _mm256_set1_epi8('"');
+    __m256i vsq = _mm256_set1_epi8('\'');
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i m = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vlt), _mm256_cmpeq_epi8(v, vgt)),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vam),
+                            _mm256_or_si256(_mm256_cmpeq_epi8(v, vdq), _mm256_cmpeq_epi8(v, vsq))));
+        uint32_t bits = (uint32_t)_mm256_movemask_epi8(m);
+        if (bits) return i + gs_ctz((uint64_t)bits);
+    }
+    *pos_out = i;
+    return -1;
+}
+#endif
+
 /* Returns the index of the first HTML-escapable byte (<, >, &, ", ') in `s`,
-   or `s.len` if the entire slice needs no escaping (16-byte SIMD fast path). */
+   or `s.len` if the entire slice needs no escaping (32B AVX2 / 16B SSE2/NEON). */
 GS_API int64_t gs_html_escape_scan(sl_u8 s) {
     const uint8_t *p = s.data;
     int64_t n = s.len, i = 0;
+#ifdef GS_SCAN_SSE2
+    if (n >= 32 && gs_cpu_avx2) {
+        int64_t r = gs_html_escape_scan_avx2(p, n, &i);
+        if (r >= 0) return r;
+    }
+#endif
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
     __m128i vlt = _mm_set1_epi8('<');
     __m128i vgt = _mm_set1_epi8('>');
@@ -1673,16 +1701,33 @@ GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out) {
     }
 }
 
-/* 2x16-byte nibble-LUT byte-class scanner (`pshufb` / `vqtbl1q_u8` / scalar fallback).
+/* 2x16-byte nibble-LUT byte-class scanner (32B AVX2 `vpshufb` / 16B SSSE3 `pshufb` / NEON / scalar).
    Returns index of first byte `b` in `s` where `(lo[b & 15] & hi[b >> 4]) != 0`, or -1. */
 #ifdef GS_SCAN_SSE2
+static GS_AVX2 int64_t gs_nibble_find32_avx2(const uint8_t *lo, const uint8_t *hi,
+                                             const uint8_t *p, int64_t n, int64_t *pos_out) {
+    __m256i vlo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lo));
+    __m256i vhi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)hi));
+    __m256i v0f = _mm256_set1_epi8(0x0F);
+    __m256i vzero = _mm256_setzero_si256();
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i ml = _mm256_shuffle_epi8(vlo, _mm256_and_si256(v, v0f));
+        __m256i mh = _mm256_shuffle_epi8(vhi, _mm256_and_si256(_mm256_srli_epi16(v, 4), v0f));
+        __m256i hit = _mm256_and_si256(ml, mh);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(hit, vzero)) ^ 0xFFFFFFFFu;
+        if (mask) return i + gs_ctz((uint64_t)mask);
+    }
+    *pos_out = i;
+    return -1;
+}
 static GS_SSSE3 int64_t gs_nibble_find16_ssse3(const uint8_t *lo, const uint8_t *hi,
-                                               const uint8_t *p, int64_t n, int64_t *pos_out) {
+                                               const uint8_t *p, int64_t n, int64_t i, int64_t *pos_out) {
     __m128i vlo = _mm_loadu_si128((const __m128i *)lo);
     __m128i vhi = _mm_loadu_si128((const __m128i *)hi);
     __m128i v0f = _mm_set1_epi8(0x0F);
     __m128i vzero = _mm_setzero_si128();
-    int64_t i = 0;
     for (; i + 16 <= n; i += 16) {
         __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
         __m128i ml = _mm_shuffle_epi8(vlo, _mm_and_si128(v, v0f));
@@ -1699,8 +1744,12 @@ GS_API int64_t gs_nibble_find16(sl_u8 lo, sl_u8 hi, sl_u8 s) {
     if (lo.len < 16 || hi.len < 16) return -1;
     int64_t i = 0;
 #ifdef GS_SCAN_SSE2
-    if (s.len >= 16 && gs_cpu_ssse3) {
-        int64_t r = gs_nibble_find16_ssse3(lo.data, hi.data, s.data, s.len, &i);
+    if (s.len >= 32 && gs_cpu_avx2) {
+        int64_t r = gs_nibble_find32_avx2(lo.data, hi.data, s.data, s.len, &i);
+        if (r >= 0) return r;
+    }
+    if (i + 16 <= s.len && gs_cpu_ssse3) {
+        int64_t r = gs_nibble_find16_ssse3(lo.data, hi.data, s.data, s.len, i, &i);
         if (r >= 0) return r;
     }
 #elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)

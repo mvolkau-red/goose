@@ -158,12 +158,27 @@ fn get_or_insert<K, V>(d: ordered_dictionary<K, V>&, key: K, v0: V) -> V& {
     return d.entries[d.meta.idx[slot] as i64].val;
 }
 
-fn update<K, V, F>(d: ordered_dictionary<K, V>&, key: K, v0: V) {
+// Single-probe projection lens (Hylo-style): inserts `v0` if absent, then invokes
+// `F(val&, was_new)` in place with zero double hashing or extra table probes.
+fn with_entry<K, V, F>(d: ordered_dictionary<K, V>&, key: K, v0: V) {
     od_room(d);
     let h = key.hash();
     let slot = od_find_insert(d, h) { k => k == key };
-    if (d.meta.tag[slot] & 128) != 0 { od_add(d, slot, h, key, v0); }
-    F(&d.entries[d.meta.idx[slot] as i64].val);
+    let was_new = (d.meta.tag[slot] & 128) != 0;
+    if was_new { od_add(d, slot, h, key, v0); }
+    F(&d.entries[d.meta.idx[slot] as i64].val, was_new);
+}
+
+fn update<K, V, F>(d: ordered_dictionary<K, V>&, key: K, v0: V) {
+    with_entry(d, key, v0) { v, _ => F(v); };
+}
+
+// Single-probe in-place mutation of an existing entry; returns false if absent.
+fn with_existing<K, V, F>(d: ordered_dictionary<K, V>&, key: K) -> bool {
+    let e = od_probe(d, key);
+    if e < 0 { return false; }
+    F(&d.entries[e].val);
+    return true;
 }
 
 // Caller-hashed interning lookups (`h` supplied by caller, equality by block `F`).

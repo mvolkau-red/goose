@@ -22,8 +22,8 @@ What is still missing, wrong, or weak in what was built on the `fork` branch (pr
 3. **Loops are proved by one havocked pass.** Facts not stated as an `invariant` are lost; bounded k-induction / Z3 Spacer CHC is scheduled for Phase 29A.
 4. **Overflow freedom is a goal only for `+`, `-`, `*`, `+=`, `-=`, `*=`, `++` and `--` on signed integers.** Unary minus and elementwise forms on structs and arrays keep their debug check.
 5. **Requires are judged per inlined copy.** A function's entry check is dropped when every call site proves the clause, except for external/thread entries or unmodeled call expressions.
-6. **Struct and type invariants are missing.** Sealed fields exist (`sealed struct` lands in Phase 26); automatic `invariant` preservation at declaring-file exits is scheduled for Phase 29A.
-7. **Bounds proofs are opt-in outside contract functions (`--z3-bounds`)**, because of front-end time cost on large uncontracted programs (Phase 26 adds `--bce-hot` + `--z3-bounds=hot` to focus Z3 strictly on hot loops).
+6. **Automatic struct `invariant` clauses are missing.** Sealed fields and 0-byte `sealed struct` witnesses are implemented; automatic `invariant` preservation at declaring-file exits is scheduled for Phase 29A.
+7. **Full-program `--z3-bounds` is opt-in outside contract functions**, because of front-end time cost on large uncontracted programs; `--bce-hot` and `--z3-bounds=hot` (Phase 26) focus Z3 strictly on kept bounds checks inside loops (`loopdepth >= 1`).
 
 ## Ownership and sealed fields
 

@@ -121,6 +121,9 @@ fn decl_fn_locs() -> FnLocRow[>..] { return decl_rows<FnLocRow>(14); }
 fn decl_body_nodes() -> BodyNodeRow[>..] { return decl_rows<BodyNodeRow>(15); }
 
 // Stage 1 resolved type & field byte layouts (exact `#pragma pack(1)` + `pad` ABI).
+// `is_soa` is a bitmask: bit 0 (`LAYOUT_SOA`) = `soa struct`, bit 1 (`LAYOUT_CORO`) = coroutine frame.
+const LAYOUT_SOA:  i64 = 1;
+const LAYOUT_CORO: i64 = 2;
 struct DeclLayoutRow { owner: DeclStr, size: i64, align: i64, is_soa: i64 }
 struct FieldLayoutRow { owner: DeclStr, name: DeclStr, byte_offset: i64, size: i64, align: i64 }
 

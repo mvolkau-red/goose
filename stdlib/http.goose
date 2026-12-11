@@ -5,10 +5,11 @@
 //   - Zero-copy route pattern & percent-decoded query parameter extraction
 import std;
 import swar;
+import search;
 
 namespace http;
 
-pure extern fn find_crlf(s: const u8[:]) -> i64 = "gs_http_find_crlf";
+pure extern fn find_crlf(s: const u8[:]) -> i64 ensures result >= -1 && result < s.len && (result < 0 || result + 1 < s.len) = "gs_http_find_crlf";
 
 // ============================================================================
 // HTTP/1.1 Zero-Copy Request Parser & Response Writer
@@ -145,8 +146,8 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
             break;
         }
         let line_end = pos + rel;
-        let crel = find_byte(raw[pos..line_end], ':');
-        if crel <= 0 { return -1; }
+        let crel = search::find_any(search::LUT_HTTP_CTL, raw[pos..line_end]);
+        if crel <= 0 || raw[pos + crel] != ':' { return -1; }
         let colon = pos + crel;
         let noff = pos;
         let nlen = colon - pos;
@@ -249,7 +250,7 @@ pure fn status_reason(code: i64) -> const u8[:] {
 }
 
 fn write_response(out: u8[>..]&, status: i64, content_type: const u8[:], body: const u8[:], keep_alive: bool = true) {
-    assert(find_byte(content_type, '\r') < 0 && find_byte(content_type, '\n') < 0);
+    assert(search::find_any(search::LUT_CRLF, content_type) < 0);
     format(out, "HTTP/1.1 ", status, " ", status_reason(status),
            "\r\nContent-Type: ", content_type,
            "\r\nContent-Length: ", body.len,
@@ -1145,25 +1146,26 @@ fn h2_send_goaway(c: H2Conn&) {
 // (0 new reserved keywords — uses Goose's existing `linear` + `sealed`!)
 // ============================================================================
 
-struct ResponsePort { sealed id: i64 }
-struct StreamPort { sealed id: i64 }
+sealed struct ResponsePort {}
+sealed struct StreamPort {}
 
-// Creates a linear HTTP response obligation: every handler path MUST consume it
+// Creates a zero-byte linear HTTP response obligation: every handler path MUST consume it
 // via exactly one terminal call (`send_response`, `start_sse_response`, or `abort_response`).
-trusted fn open_response(id: i64) -> linear ResponsePort {
-    return ResponsePort { id: id };
+trusted fn open_response(id: i64 = 0) -> linear ResponsePort {
+    let _ = id;
+    return ResponsePort {};
 }
 
 trusted fn send_response(port: linear ResponsePort, out: u8[>..]&,
                          status: i64, content_type: const u8[:], body: const u8[:],
                          keep_alive: bool = true) {
-    let _ = port.id;
+    let _ .= port;
     write_response(out, status, content_type, body, keep_alive);
 }
 
 // Consumes `ResponsePort` by appending a pre-baked complete HTTP/1.1 response verbatim (0 formatting).
 trusted fn send_response_raw(port: linear ResponsePort, out: u8[>..]&, raw_resp: const u8[:]) {
-    let _ = port.id;
+    let _ .= port;
     out.append(raw_resp);
 }
 
@@ -1181,7 +1183,7 @@ const HDR_200_TEXT_PREFIX: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/
 trusted fn begin_response(port: linear ResponsePort, out: u8[>..]&,
                           status: i64, content_type: const u8[:],
                           keep_alive: bool = true) -> linear BodyPort {
-    let _ = port.id;
+    let _ .= port;
     if status == 200 && content_type == "text/html; charset=utf-8" {
         out.append(HDR_200_HTML_PREFIX);
     } else if status == 200 && content_type == "application/json" {
@@ -1189,7 +1191,7 @@ trusted fn begin_response(port: linear ResponsePort, out: u8[>..]&,
     } else if status == 200 && content_type == "text/plain" {
         out.append(HDR_200_TEXT_PREFIX);
     } else {
-        assert(find_byte(content_type, '\r') < 0 && find_byte(content_type, '\n') < 0);
+        assert(search::find_any(search::LUT_CRLF, content_type) < 0);
         format(out, "HTTP/1.1 ", status, " ", status_reason(status),
                "\r\nContent-Type: ", content_type,
                "\r\nContent-Length: ");
@@ -1252,25 +1254,26 @@ trusted fn end_chunk(port: linear ChunkPort, out: u8[>..]&) {
 }
 
 trusted fn start_sse_response(port: linear ResponsePort, out: u8[>..]&) -> linear StreamPort {
+    let _ .= port;
     write_sse_headers(out);
-    return StreamPort { id: port.id };
+    return StreamPort {};
 }
 
 trusted fn finish_stream(port: linear StreamPort, out: u8[>..]&) {
-    let _ = port.id;
+    let _ .= port;
     write_chunk_end(out);
 }
 
 trusted fn abort_response(port: linear ResponsePort) {
-    let _ = port.id;
+    let _ .= port;
 }
 
-// Sealed compile-time UTF-8 proof witness (unforgeable outside this module / trusted fns).
-struct ValidUtf8Witness { sealed ok: u8 }
+// Zero-byte sealed compile-time UTF-8 proof witness (unforgeable outside this module / trusted fns).
+sealed struct ValidUtf8Witness {}
 
 trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
-    if !valid_utf8(s) { return ValidUtf8Witness { ok: 0 }, false; }
-    return ValidUtf8Witness { ok: 1 }, true;
+    if !valid_utf8(s) { return ValidUtf8Witness {}, false; }
+    return ValidUtf8Witness {}, true;
 }
 
 // ---- HTTP/1.1 Client, Cookie & MIME Helpers ----
@@ -1278,10 +1281,10 @@ trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
 fn write_request(out: u8[>..]&, method: const u8[:], path: const u8[:], host: const u8[:],
                  body: const u8[:] = "", content_type: const u8[:] = "",
                  extra_headers: const u8[:] = "", keep_alive: bool = true) {
-    assert(find_byte(method, '\r') < 0 && find_byte(method, '\n') < 0 &&
-           find_byte(path, '\r') < 0 && find_byte(path, '\n') < 0 &&
-           find_byte(host, '\r') < 0 && find_byte(host, '\n') < 0 &&
-           find_byte(content_type, '\r') < 0 && find_byte(content_type, '\n') < 0);
+    assert(search::find_any(search::LUT_CRLF, method) < 0 &&
+           search::find_any(search::LUT_CRLF, path) < 0 &&
+           search::find_any(search::LUT_CRLF, host) < 0 &&
+           (content_type.len == 0 || search::find_any(search::LUT_CRLF, content_type) < 0));
     format(out, method, " ", path, " HTTP/1.1\r\nHost: ", host, "\r\n");
     if content_type.len > 0 { format(out, "Content-Type: ", content_type, "\r\n"); }
     if body.len > 0 { format(out, "Content-Length: ", body.len, "\r\n"); }
@@ -1344,8 +1347,8 @@ fn parse_response(buf: const u8[:], resp: Response&) -> i64 {
         }
         if pos > 65536 { return -1; }
         let hline = buf[pos..pos + rel];
-        let colon = find_byte(hline, ':');
-        if colon <= 0 || colon > 65535 { return -1; }
+        let colon = search::find_any(search::LUT_HTTP_CTL, hline);
+        if colon <= 0 || colon > 65535 || hline[colon] != ':' { return -1; }
         var vs = colon + 1;
         while vs < hline.len && (hline[vs] == ' ' || hline[vs] == '\t') { vs += 1; }
         var ve = hline.len;

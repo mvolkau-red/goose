@@ -1335,7 +1335,7 @@ struct TypeCheck {
     bool Reaches(TypeExpr *t, const function<bool(TypeExpr *)> &pred);
     bool HoldsIndexT(TypeExpr *t, bool growonly = false);
     bool HoldsPlainRef(TypeExpr *t);
-    bool HasDefault(TypeExpr *t, string &why);
+    bool HasDefault(TypeExpr *t, string &why, const Node *at = nullptr);
 
     // Linear values (docs/design/ownership.md). A type holds an obligation
     // where it is `linear` or holds a `linear` value by value; a slot of such a

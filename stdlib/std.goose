@@ -71,9 +71,9 @@ fn next_pow2(x: i64) -> i64 {
 
 // The bits set, and the leading / trailing zero bits, 64 for zero: the
 // runtime's (src/runtime/runtime_ext.h), one instruction where it can.
-pure extern fn popcount(x: u64) -> i64 = "gs_popcount";
-pure extern fn clz(x: u64) -> i64 = "gs_clz";
-pure extern fn ctz(x: u64) -> i64 = "gs_ctz";
+pure extern fn popcount(x: u64) -> i64 ensures result >= 0 && result <= 64 = "gs_popcount";
+pure extern fn clz(x: u64) -> i64 ensures result >= 0 && result <= 64 = "gs_clz";
+pure extern fn ctz(x: u64) -> i64 ensures result >= 0 && result <= 64 = "gs_ctz";
 
 // a * b in 128 bits: mul_hi is the high half (the runtime's, one
 // instruction where the C compiler has one), and mul_wide both halves from
@@ -736,10 +736,10 @@ fn byte_set(bytes: u8[:]) -> ByteSet {
 
 // The first i with s[i] == b, -1 if none: the C library's memchr, which is
 // several times faster than a loop over bytes from a few bytes up.
-pure extern fn find_byte(s: const u8[:], b: u8) -> i64 = "gs_find_byte";
+pure extern fn find_byte(s: const u8[:], b: u8) -> i64 ensures result >= -1 && result < s.len = "gs_find_byte";
 
 // The first i with s[i] in the set, -1 if none.
-extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 = "gs_find_any";
+extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 ensures result >= -1 && result < s.len = "gs_find_any";
 
 // Bitmask of the first min(s.len, 64) bytes of s that belong to `set`
 // (bit k set iff s[k] in set; bits at and above s.len are 0).

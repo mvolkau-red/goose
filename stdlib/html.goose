@@ -4,21 +4,22 @@
 namespace html;
 import std;
 import swar;
+import search;
 import comptime;
 
 // Host SSE2/NEON scanner returning the clean prefix length before `& < > " '`.
-pure extern fn escape_scan(s: const u8[:]) -> i64 = "gs_html_escape_scan";
+pure extern fn escape_scan(s: const u8[:]) -> i64 ensures result >= 0 && result <= s.len = "gs_html_escape_scan";
 
 struct Html {
     raw: u8[>..],
 }
 
-// Sealed proof witness that a byte slice contains no unescaped HTML metacharacters.
-struct SafeHtmlWitness { sealed ok: u8 }
+// Zero-byte sealed proof witness that a byte slice contains no unescaped HTML metacharacters.
+sealed struct SafeHtmlWitness {}
 
 trusted fn prove_safe_html(s: const u8[:]) -> SafeHtmlWitness, bool {
-    if escape_scan(s) != s.len { return SafeHtmlWitness { ok: 0 }, false; }
-    return SafeHtmlWitness { ok: 1 }, true;
+    if escape_scan(s) != s.len { return SafeHtmlWitness {}, false; }
+    return SafeHtmlWitness {}, true;
 }
 
 @const_check
@@ -37,7 +38,7 @@ pure fn check_segments(parts: (const u8[:])[:]) -> const u8[:] {
 }
 
 // Hybrid SIMD/SWAR HTML escaping:
-//   - Spans >= 16 bytes use SSE2/NEON `escape_scan` (800+ MB/s on long clean runs)
+//   - Spans >= 16 bytes use AVX2/SSSE3/NEON `search::find_any(search::LUT_HTML, ...)`
 //   - Spans 8..15 bytes use inline 8-byte SWAR (0 FFI overhead)
 //   - Tail < 8 bytes scans inline
 fn escape(out: u8[>..]&, s: const u8[:]) {
@@ -46,7 +47,8 @@ fn escape(out: u8[>..]&, s: const u8[:]) {
     while pos < n {
         var clean: i64 = 0;
         if n - pos >= 16 {
-            clean = escape_scan(s[pos..]);
+            let hit = search::find_any(search::LUT_HTML, s[pos..]);
+            clean = if hit < 0 { n - pos } else { hit };
         } else {
             var p = pos;
             if p + 8 <= n {
@@ -144,7 +146,7 @@ fn from_interpolation<A>(parts: (const u8[:])[:], args: A) -> Html {
 // ============================================================================
 // Compiles static HTML, `${expr}` escaped holes, `@for <pat> in <iter> {`,
 // `@if <cond> {`, `@else {`, and `}` directly into native Goose statements
-// appending into `w: u8[>..]&` (using SSE2 `html::escape_scan` and direct
+// appending into `w: u8[>..]&` (using AVX2/SSSE3 `search::LUT_HTML` and direct
 // numeric formatting). Static segments are XSS-checked at compile time.
 
 fn emit_quoted_append(code: u8[>..]&, s: const u8[:]) {

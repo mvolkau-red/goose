@@ -290,7 +290,7 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
     // Stage 1 resolved struct & field layout tables (`decl_layouts`, `decl_field_layouts`).
     int ptr_bytes = ast.target.ptr_bits / 8;
     for (auto st : ast.structs) {
-        if (st->unknown || st->coro || st->stateof) continue;
+        if (st->unknown || st->stateof) continue;
         for (auto inst : st->insts) {
             if (!inst->validated || inst->failed) continue;
             string qname(st->qname);
@@ -304,12 +304,13 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
             }
             int64_t total = 0;
             auto offs = FieldByteOffsets(st->fields, inst->ftypes, total, ptr_bytes);
-            int64_t st_sz = total ? total : 1;
+            int64_t st_sz = total;
             int64_t st_align = 1;
             for (size_t i = 0; i < st->fields.size() && i < inst->ftypes.size(); i++) {
-                if (st->fields[i].ispad || st->fields[i].hidden) continue;
+                if (st->fields[i].ispad) continue;
                 auto fa = TypeAlignOf(inst->ftypes[i], ptr_bytes);
                 if (fa > st_align) st_align = fa;
+                if (st->fields[i].hidden) continue;
                 auto fsz = TypeByteSize(inst->ftypes[i], ptr_bytes);
                 out.S(DT_FIELD_LAYOUT, qname);
                 out.S(DT_FIELD_LAYOUT, st->fields[i].name);
@@ -320,7 +321,7 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
             out.S(DT_LAYOUT, qname);
             out.I(DT_LAYOUT, st_sz);
             out.I(DT_LAYOUT, st_align);
-            out.I(DT_LAYOUT, st->issoa ? 1 : 0);
+            out.I(DT_LAYOUT, (st->issoa ? 1 : 0) | (st->coro ? 2 : 0));
         }
     }
 }

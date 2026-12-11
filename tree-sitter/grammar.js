@@ -246,9 +246,9 @@ module.exports = grammar({
 
     // --- Declarations ---
 
-    // `root` and `soa` are keywords only before `struct`, at the top level.
+    // `sealed`, `root`, and `soa` are keywords only before `struct`, at the top level.
     struct_declaration: $ => seq(
-      optional(choice('root', 'soa')),
+      optional(choice('sealed', 'root', 'soa')),
       'struct',
       field('name', $._qualified_name),
       optional(field('type_parameters', $.type_parameters)),
@@ -333,8 +333,8 @@ module.exports = grammar({
       optional(seq('yield', field('yields', $._type))),
       optional(seq('resume', field('resumes', $._type))),
       repeat(choice($.contract_clause, $.const_requires_clause)),
-      // An extern's C symbol goes where its body would.
-      choice(field('body', $.block), seq(optional($._symbol), ';')),
+      // An extern's C symbol goes where its body would (contract clauses allowed either side).
+      choice(field('body', $.block), seq(optional(seq($._symbol, repeat($.contract_clause))), ';')),
     ),
 
     // `requires` and `ensures` are keywords only after a signature.
@@ -359,7 +359,8 @@ module.exports = grammar({
       optional(field('type_parameters', $.type_parameters)),
       field('parameters', $.parameters),
       optional(seq('->', field('result', sep1($._type, ',')))),
-      optional($._symbol),
+      repeat($.contract_clause),
+      optional(seq($._symbol, repeat($.contract_clause))),
       ';',
     ),
 

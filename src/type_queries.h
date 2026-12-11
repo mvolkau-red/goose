@@ -157,7 +157,7 @@ inline int64_t TypeByteSize(const TypeExpr *t, int ptr_bytes) {
             if (!inst) return 0;
             int64_t sz = 0;
             FieldByteOffsets(inst->st->fields, inst->ftypes, sz, ptr_bytes);
-            return sz ? sz : 1;
+            return sz;
         }
         case TY_ENUM: {
             auto inst = t->enu->inst;

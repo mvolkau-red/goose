@@ -410,6 +410,11 @@ GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     if (t->kind == TY_STRUCT) {
         auto st = t->struc->st;
         if (!tc.MayWriteFields(st, this)) {
+            if (st->issealed)
+                tc.Error(this, cat("struct ", st->name,
+                                   " is sealed: it can only be constructed by functions declared "
+                                   "with it (in its file) or by trusted fn; sealed at ",
+                                   tc.Where(st->line)));
             auto pos = 0;
             for (auto &fi : inits) {
                 while (fi.name.empty() && pos < (int)st->fields.size() && st->fields[pos].ispad) pos++;

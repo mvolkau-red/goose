@@ -8,6 +8,7 @@ namespace csv;
 
 import std;
 import swar;
+import search;
 
 // F(fields) for each record of `text`, in order: `fields` holds the
 // record's fields, each a slice into the text, so nothing is copied. A
@@ -137,25 +138,29 @@ fn scan_tape(text: const u8[:], sep: u8, col_ends: u32[>..]&) {
 // Appends `s` as a field: as it is, or quoted with its quotes doubled where
 // it holds the separator, a quote or a line break.
 fn format_field(out: u8[>..]&, s: u8[:], sep: u8 = ',') {
-    let sep8 = swar::broadcast8(sep);
-    let q8 = swar::broadcast8('"');
-    let lf8 = swar::broadcast8('\n');
-    let cr8 = swar::broadcast8('\r');
     var plain = true;
-    var i: i64 = 0;
-    while i + 8 <= s.len {
-        let w = load_le64(s, i);
-        if (swar::eq8(w, sep8) | swar::eq8(w, q8) | swar::eq8(w, lf8) | swar::eq8(w, cr8)) != 0 {
-            plain = false;
-            break;
+    if sep == ',' && s.len >= 16 {
+        plain = search::find_any(search::LUT_CSV, s) < 0;
+    } else {
+        let sep8 = swar::broadcast8(sep);
+        let q8 = swar::broadcast8('"');
+        let lf8 = swar::broadcast8('\n');
+        let cr8 = swar::broadcast8('\r');
+        var i: i64 = 0;
+        while i + 8 <= s.len {
+            let w = load_le64(s, i);
+            if (swar::eq8(w, sep8) | swar::eq8(w, q8) | swar::eq8(w, lf8) | swar::eq8(w, cr8)) != 0 {
+                plain = false;
+                break;
+            }
+            i += 8;
         }
-        i += 8;
-    }
-    if plain {
-        while i < s.len {
-            let c = s[i];
-            if c == sep || c == '"' || c == '\n' || c == '\r' { plain = false; break; }
-            i += 1;
+        if plain {
+            while i < s.len {
+                let c = s[i];
+                if c == sep || c == '"' || c == '\n' || c == '\r' { plain = false; break; }
+                i += 1;
+            }
         }
     }
     if plain { out.append(s); return; }

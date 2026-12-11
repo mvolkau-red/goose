@@ -3155,19 +3155,29 @@ static int64_t gs_scan_pair_bytes(const uint8_t *p, int64_t np, const gs_byteset
 )GSRT"
 R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #define GS_SCAN_SSE2 1
-#include <emmintrin.h>
-#include <tmmintrin.h>
+#include <immintrin.h>
 #ifdef _WIN32
 #include <intrin.h>
 #else
 #include <cpuid.h>
 #endif
 #if defined(__GNUC__) || defined(__clang__)
-/* clang and gcc compile pshufb only into a function that asks for it. */
+/* clang and gcc compile pshufb/vpshufb only into a function that asks for them. */
 #define GS_SSSE3 __attribute__((target("ssse3")))
+#define GS_AVX2  __attribute__((target("avx2")))
 #define gs_ctz32(x) __builtin_ctz(x)
+#elif defined(_MSC_VER)
+/* Prevent MSVC /O2 from inlining and hoisting SSSE3/AVX2 instructions above CPUID guards. */
+#define GS_SSSE3 __declspec(noinline)
+#define GS_AVX2  __declspec(noinline)
+static int gs_ctz32(unsigned x) {
+    unsigned long i;
+    _BitScanForward(&i, x);
+    return (int)i;
+}
 #else
 #define GS_SSSE3
+#define GS_AVX2
 static int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
@@ -3177,16 +3187,42 @@ static int gs_ctz32(unsigned x) {
 
 )GSRT"
 R"GSRT(static int gs_cpu_ssse3;
+static int gs_cpu_avx2;
 
 )GSRT"
 R"GSRT(static void gs_scan_init(void) {
 #ifdef _WIN32
-    int r[4];
+    int r[4], r7[4];
+    __cpuid(r, 0);
+    int maxleaf = r[0];
     __cpuid(r, 1);
     gs_cpu_ssse3 = (r[2] >> 9) & 1;
+    gs_cpu_avx2 = 0;
+    if (maxleaf >= 7 && (((unsigned)r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        uint32_t xlo = (uint32_t)_xgetbv(0);
+#else
+        uint32_t xlo, xhi;
+        __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        (void)xhi;
+#endif
+        if ((xlo & 6u) == 6u) {
+            __cpuidex(r7, 7, 0);
+            gs_cpu_avx2 = (r7[1] >> 5) & 1;
+        }
+    }
 #else
     unsigned a, b, c, d;
     gs_cpu_ssse3 = __get_cpuid(1, &a, &b, &c, &d) && ((c >> 9) & 1);
+    gs_cpu_avx2 = 0;
+    if (__get_cpuid_max(0, 0) >= 7 && __get_cpuid(1, &a, &b, &c, &d) &&
+        ((c & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
+        uint32_t xlo, xhi;
+        __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        (void)xhi;
+        if ((xlo & 6u) == 6u && __get_cpuid_count(7, 0, &a, &b, &c, &d))
+            gs_cpu_avx2 = (b >> 5) & 1;
+    }
 #endif
 }
 
@@ -3465,6 +3501,65 @@ R"GSRT(static GS_SSSE3 uint64_t gs_scan_mask64_tables(const uint8_t *p, const gs
 }
 
 )GSRT"
+R"GSRT(static GS_AVX2 uint64_t gs_scan_mask64_tables_avx2(const uint8_t *p, const gs_byteset *s) {
+    __m256i vlo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)s->lo));
+    __m256i vhi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)s->hi));
+    __m256i vbit = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128));
+    __m256i v80 = _mm256_set1_epi8(-128);
+    __m256i v07 = _mm256_set1_epi8(7);
+    __m256i x0 = _mm256_loadu_si256((const __m256i *)p);
+    __m256i x1 = _mm256_loadu_si256((const __m256i *)(p + 32));
+    __m256i r0, r1;
+    {
+        __m256i lo = _mm256_shuffle_epi8(vlo, x0);
+        __m256i hi = _mm256_shuffle_epi8(vhi, _mm256_xor_si256(x0, v80));
+        __m256i bit = _mm256_shuffle_epi8(vbit, _mm256_and_si256(_mm256_srli_epi16(x0, 4), v07));
+        r0 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_or_si256(lo, hi), bit), bit);
+    }
+    {
+        __m256i lo = _mm256_shuffle_epi8(vlo, x1);
+        __m256i hi = _mm256_shuffle_epi8(vhi, _mm256_xor_si256(x1, v80));
+        __m256i bit = _mm256_shuffle_epi8(vbit, _mm256_and_si256(_mm256_srli_epi16(x1, 4), v07));
+        r1 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_or_si256(lo, hi), bit), bit);
+    }
+    uint64_t m0 = (uint32_t)_mm256_movemask_epi8(r0);
+    uint64_t m1 = (uint32_t)_mm256_movemask_epi8(r1);
+    return m0 | (m1 << 32);
+}
+
+)GSRT"
+R"GSRT(static GS_AVX2 uint64_t gs_scan_mask64_blocks_avx2(const uint8_t *p, const gs_byteset *s) {
+    __m256i va = _mm256_set1_epi8((char)s->bytes[0]);
+    __m256i vb = _mm256_set1_epi8((char)s->bytes[1]);
+    __m256i vc = _mm256_set1_epi8((char)s->bytes[2]);
+    __m256i vflip = s->invert ? _mm256_set1_epi8(-1) : _mm256_setzero_si256();
+    __m256i x0 = _mm256_loadu_si256((const __m256i *)p);
+    __m256i x1 = _mm256_loadu_si256((const __m256i *)(p + 32));
+    __m256i r0, r1;
+    if (s->kind == 1) {
+        r0 = _mm256_cmpeq_epi8(x0, va);
+        r1 = _mm256_cmpeq_epi8(x1, va);
+    } else if (s->kind == 2) {
+        r0 = _mm256_or_si256(_mm256_cmpeq_epi8(x0, va), _mm256_cmpeq_epi8(x0, vb));
+        r1 = _mm256_or_si256(_mm256_cmpeq_epi8(x1, va), _mm256_cmpeq_epi8(x1, vb));
+    } else if (s->kind == 3) {
+        r0 = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(x0, va), _mm256_cmpeq_epi8(x0, vb)),
+                             _mm256_cmpeq_epi8(x0, vc));
+        r1 = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(x1, va), _mm256_cmpeq_epi8(x1, vb)),
+                             _mm256_cmpeq_epi8(x1, vc));
+    } else {
+        __m256i t0 = _mm256_sub_epi8(x0, va);
+        __m256i t1 = _mm256_sub_epi8(x1, va);
+        r0 = _mm256_cmpeq_epi8(_mm256_min_epu8(t0, vb), t0);
+        r1 = _mm256_cmpeq_epi8(_mm256_min_epu8(t1, vb), t1);
+    }
+    uint64_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_xor_si256(r0, vflip));
+    uint64_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_xor_si256(r1, vflip));
+    return m0 | (m1 << 32);
+}
+
+)GSRT"
 R"GSRT(static uint64_t gs_scan_mask64_blocks(const uint8_t *p, const gs_byteset *s) {
     switch (s->kind) {
         case 1: return gs_scan_mask64_k(p, s, 1);
@@ -3500,7 +3595,8 @@ R"GSRT(GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *s
     }
 #ifdef GS_SCAN_SSE2
     if (n == 64) {
-        if (s->kind != 5) return gs_scan_mask64_blocks(p, s);
+        if (s->kind != 5) return gs_cpu_avx2 ? gs_scan_mask64_blocks_avx2(p, s) : gs_scan_mask64_blocks(p, s);
+        if (gs_cpu_avx2) return gs_scan_mask64_tables_avx2(p, s);
         if (gs_cpu_ssse3) return gs_scan_mask64_tables(p, s);
     }
 #elif defined(GS_SCAN_NEON)
@@ -7535,11 +7631,40 @@ R"GSRT(GS_API uint32_t gs_jit_match_high_bit16(sl_u8 s, int64_t i) {
 }
 
 )GSRT"
+R"GSRT(#ifdef GS_SCAN_SSE2
+static GS_AVX2 int64_t gs_html_escape_scan_avx2(const uint8_t *p, int64_t n, int64_t *pos_out) {
+    __m256i vlt = _mm256_set1_epi8('<');
+    __m256i vgt = _mm256_set1_epi8('>');
+    __m256i vam = _mm256_set1_epi8('&');
+    __m256i vdq = _mm256_set1_epi8('"');
+    __m256i vsq = _mm256_set1_epi8('\'');
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i m = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vlt), _mm256_cmpeq_epi8(v, vgt)),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vam),
+                            _mm256_or_si256(_mm256_cmpeq_epi8(v, vdq), _mm256_cmpeq_epi8(v, vsq))));
+        uint32_t bits = (uint32_t)_mm256_movemask_epi8(m);
+        if (bits) return i + gs_ctz((uint64_t)bits);
+    }
+    *pos_out = i;
+    return -1;
+}
+#endif
+
+)GSRT"
 R"GSRT(/* Returns the index of the first HTML-escapable byte (<, >, &, ", ') in `s`,
-   or `s.len` if the entire slice needs no escaping (16-byte SIMD fast path). */
+   or `s.len` if the entire slice needs no escaping (32B AVX2 / 16B SSE2/NEON). */
 GS_API int64_t gs_html_escape_scan(sl_u8 s) {
     const uint8_t *p = s.data;
     int64_t n = s.len, i = 0;
+#ifdef GS_SCAN_SSE2
+    if (n >= 32 && gs_cpu_avx2) {
+        int64_t r = gs_html_escape_scan_avx2(p, n, &i);
+        if (r >= 0) return r;
+    }
+#endif
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
     __m128i vlt = _mm_set1_epi8('<');
     __m128i vgt = _mm_set1_epi8('>');
@@ -7632,16 +7757,33 @@ GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out) {
 }
 
 )GSRT"
-R"GSRT(/* 2x16-byte nibble-LUT byte-class scanner (`pshufb` / `vqtbl1q_u8` / scalar fallback).
+R"GSRT(/* 2x16-byte nibble-LUT byte-class scanner (32B AVX2 `vpshufb` / 16B SSSE3 `pshufb` / NEON / scalar).
    Returns index of first byte `b` in `s` where `(lo[b & 15] & hi[b >> 4]) != 0`, or -1. */
 #ifdef GS_SCAN_SSE2
+static GS_AVX2 int64_t gs_nibble_find32_avx2(const uint8_t *lo, const uint8_t *hi,
+                                             const uint8_t *p, int64_t n, int64_t *pos_out) {
+    __m256i vlo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lo));
+    __m256i vhi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)hi));
+    __m256i v0f = _mm256_set1_epi8(0x0F);
+    __m256i vzero = _mm256_setzero_si256();
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i ml = _mm256_shuffle_epi8(vlo, _mm256_and_si256(v, v0f));
+        __m256i mh = _mm256_shuffle_epi8(vhi, _mm256_and_si256(_mm256_srli_epi16(v, 4), v0f));
+        __m256i hit = _mm256_and_si256(ml, mh);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(hit, vzero)) ^ 0xFFFFFFFFu;
+        if (mask) return i + gs_ctz((uint64_t)mask);
+    }
+    *pos_out = i;
+    return -1;
+}
 static GS_SSSE3 int64_t gs_nibble_find16_ssse3(const uint8_t *lo, const uint8_t *hi,
-                                               const uint8_t *p, int64_t n, int64_t *pos_out) {
+                                               const uint8_t *p, int64_t n, int64_t i, int64_t *pos_out) {
     __m128i vlo = _mm_loadu_si128((const __m128i *)lo);
     __m128i vhi = _mm_loadu_si128((const __m128i *)hi);
     __m128i v0f = _mm_set1_epi8(0x0F);
     __m128i vzero = _mm_setzero_si128();
-    int64_t i = 0;
     for (; i + 16 <= n; i += 16) {
         __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
         __m128i ml = _mm_shuffle_epi8(vlo, _mm_and_si128(v, v0f));
@@ -7658,8 +7800,12 @@ GS_API int64_t gs_nibble_find16(sl_u8 lo, sl_u8 hi, sl_u8 s) {
     if (lo.len < 16 || hi.len < 16) return -1;
     int64_t i = 0;
 #ifdef GS_SCAN_SSE2
-    if (s.len >= 16 && gs_cpu_ssse3) {
-        int64_t r = gs_nibble_find16_ssse3(lo.data, hi.data, s.data, s.len, &i);
+    if (s.len >= 32 && gs_cpu_avx2) {
+        int64_t r = gs_nibble_find32_avx2(lo.data, hi.data, s.data, s.len, &i);
+        if (r >= 0) return r;
+    }
+    if (i + 16 <= s.len && gs_cpu_ssse3) {
+        int64_t r = gs_nibble_find16_ssse3(lo.data, hi.data, s.data, s.len, i, &i);
         if (r >= 0) return r;
     }
 #elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)

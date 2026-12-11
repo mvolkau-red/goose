@@ -6,6 +6,7 @@ namespace json;
 
 import std;
 import swar;
+import search;
 import derive;
 
 // --- writing --------------------------------------------------------------------
@@ -25,26 +26,30 @@ fn format_key(out: u8[>..]&, key: u8[:]) {
     out.append("\":");
 }
 
-// s with its quotes, backslashes and control characters escaped (8-byte SWAR clean-span skip).
+// s with its quotes, backslashes and control characters escaped (AVX2/SSSE3 nibble-LUT + SWAR).
 fn format_escaped(out: u8[>..]&, s: u8[:]) {
-    let ctl = swar::broadcast8(0x20);
-    let qt = swar::broadcast8('"');
-    let bs = swar::broadcast8('\\');
     var start: i64 = 0;
     var i:     i64 = 0;
     while i < s.len {
-        while i + 8 <= s.len {
-            let w = load_le64(s, i);
-            let bad = swar::lt8(w, ctl) | swar::eq8(w, qt) | swar::eq8(w, bs);
-            if bad != 0 { i += swar::first_lane8(bad); break; }
-            i += 8;
+        if s.len - i >= 16 {
+            let hit = search::find_any(search::LUT_JSON_ESC, s[i..]);
+            if hit < 0 { break; }
+            i += hit;
+        } else {
+            if i + 8 <= s.len {
+                let w = load_le64(s, i);
+                let bad = swar::lt8(w, swar::broadcast8(0x20))
+                        | swar::eq8(w, swar::broadcast8('"'))
+                        | swar::eq8(w, swar::broadcast8('\\'));
+                if bad != 0 { i += swar::first_lane8(bad); } else { i += 8; }
+            }
+            while i < s.len {
+                let c = s[i];
+                if c < 0x20 || c == '"' || c == '\\' { break; }
+                i += 1;
+            }
+            if i >= s.len { break; }
         }
-        while i < s.len {
-            let c = s[i];
-            if c < 0x20 || c == '"' || c == '\\' { break; }
-            i += 1;
-        }
-        if i >= s.len { break; }
         let c = s[i];
         out.append(s[start..i]);
         start = i + 1;
@@ -365,24 +370,44 @@ fn scan_structural(text: const u8[:], out: u32[>..]&) {
 // over unchecked: decode_string or valid_escapes checks them.
 fn scan_string(text: u8[:], at: i64) -> i64, bool {
     guard at >= 0 else { return -1, false; }
-    let ctl = swar::broadcast8(0x20);
-    let qt = swar::broadcast8('"');
-    let bs = swar::broadcast8('\\');
     var pos = at;
     var escaped = false;
     while pos < text.len {
-        while pos + 8 <= text.len {
+        // Inline 8-byte SWAR fast path first so short JSON keys/values pay 0 FFI overhead;
+        // escalate to AVX2/SSSE3 32B nibble-LUT only when the string continues past 8 clean bytes.
+        if pos + 8 <= text.len {
             let w = load_le64(text, pos);
-            let bad = swar::lt8(w, ctl) | swar::eq8(w, qt) | swar::eq8(w, bs);
-            if bad != 0 { pos += swar::first_lane8(bad); break; }
-            pos += 8;
+            let bad = swar::lt8(w, swar::broadcast8(0x20))
+                    | swar::eq8(w, swar::broadcast8('"'))
+                    | swar::eq8(w, swar::broadcast8('\\'));
+            if bad != 0 {
+                pos += swar::first_lane8(bad);
+            } else {
+                pos += 8;
+                if text.len - pos >= 16 {
+                    let hit = search::find_any(search::LUT_JSON_ESC, text[pos..]);
+                    if hit < 0 { return -1, false; }
+                    pos += hit;
+                } else {
+                    while pos < text.len {
+                        let c = text[pos];
+                        if c < 0x20 || c == '"' || c == '\\' { break; }
+                        pos += 1;
+                    }
+                }
+            }
+        } else {
+            while pos < text.len {
+                let c = text[pos];
+                if c < 0x20 || c == '"' || c == '\\' { break; }
+                pos += 1;
+            }
         }
         if pos >= text.len { break; }
         let c = text[pos];
         if c == '"' { return pos, escaped; }
         if c == '\\' { escaped = true; pos += 2; continue; }
-        if c < 0x20 { return -1, false; }
-        pos++;
+        return -1, false;
     }
     return -1, false;
 }

@@ -1,5 +1,6 @@
 // Goose compiler — Z3 contract prover translation unit.
 #include "tu_common.h"
+#include "json.h"
 #include "purity.h"
 #include "z3prove.h"
 
@@ -49,9 +50,10 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     }
 #ifdef GOOSE_Z3
     auto anycontract = ContractProver::HasAlgebraicNotes(ast);
+    auto hotset = (cfg.z3bounds == 2 && bce) ? &bce->hotnodes : nullptr;
     for (auto sp : ast.fnspecs)
         anycontract = anycontract ||
-                      (sp->live && sp->body && ContractProver::HasContract(sp->body, cfg.z3bounds));
+                      (sp->live && sp->body && ContractProver::HasContract(sp->body, cfg.z3bounds, hotset));
     if (!sess && !anycontract && !cfg.verdict) return 0;
     if (!sess) {
         sess.reset(new Z3Session());
@@ -59,7 +61,7 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     }
     auto &prover = sess->prover;
     prover->bce = bce;
-    prover->allbounds = cfg.z3bounds;
+    prover->bounds_mode = cfg.z3bounds;
     prover->pure = &purity;
     if (cfg.mutate) prover->Mutate();
     prover->Run();

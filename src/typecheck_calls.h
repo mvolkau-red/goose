@@ -3001,6 +3001,57 @@ GOOSE_IMPL void TypeCheck::CheckExternSpec(FnSpec *spec) {
         spec->rets.push_back(t);
     }
     spec->retsknown = true;
+    // Typecheck extern fn requires/ensures clauses as caller/Z3/BCE axioms.
+    if (!sf->requires_.empty() || !sf->ensures_.empty()) {
+        Frame f;
+        f.sf = sf;
+        f.spec = spec;
+        f.lexspec = spec;
+        f.lexframe = -1;
+        f.scopebase = (int)scopes.size();
+        f.varbase = (int)vars.size();
+        frames.push_back(f);
+        BodyScope bodyscope(*this);
+        auto savereach = reachable;
+        DestScope ds(*this, Dest {});
+        SlotScope ss(*this, false);
+        FlagScope rs(inreturn, false);
+        reachable = true;
+        PushScope(SK_FN);
+        for (auto vd : spec->params) {
+            vd->assigned = vd->maybeassigned = true;
+            vars.push_back(vd);
+        }
+        spec->ext_requires.clear();
+        for (auto q : sf->requires_) {
+            auto cq = q->Clone(ast);
+            auto v = CheckValue(cq, ast.booltype);
+            if (v.type->kind != TY_BOOL)
+                Error(cq, cat("extern fn ", sf->name, " requires clause must be bool"));
+            spec->ext_requires.push_back(cq);
+        }
+        spec->ext_ensures.clear();
+        spec->ext_result = nullptr;
+        if (!sf->ensures_.empty()) {
+            PushScope(SK_PLAIN);
+            if (!spec->rets.empty()) {
+                auto rv = NewVar("result", spec->rets[0], sf->line, false);
+                rv->assigned = rv->maybeassigned = true;
+                spec->ext_result = rv;
+            }
+            for (auto q : sf->ensures_) {
+                auto cq = q->Clone(ast);
+                auto v = CheckValue(cq, ast.booltype);
+                if (v.type->kind != TY_BOOL)
+                    Error(cq, cat("extern fn ", sf->name, " ensures clause must be bool"));
+                spec->ext_ensures.push_back(cq);
+            }
+            PopScope();
+        }
+        PopScope();
+        reachable = savereach;
+        frames.pop_back();
+    }
     spec->inprogress = false;
 }
 

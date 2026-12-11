@@ -916,6 +916,7 @@ GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
 
 GOOSE_IMPL void StructDecl::Dump(string &s, int ind) const {
     DumpNotes(s, st->notes, ind);
+    if (st->issealed) s += "sealed ";
     if (st->isroot) s += "root ";
     if (st->issoa) s += "soa ";
     Append(s, "struct ", st->qname);

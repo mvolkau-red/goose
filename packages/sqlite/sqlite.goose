@@ -27,12 +27,40 @@ extern fn errmsg(db: i64, out: u8[>..]&) = "goose_sql_errmsg";
 struct ReadCap  { sealed handle: i64 }
 struct WriteCap { sealed handle: i64 }
 
+// Linear transaction obligation: every code path after `begin_tx` MUST consume `Tx`
+// via either `commit(tx)` or `rollback(tx)` (compile-time error if leaked or double-closed).
+sealed struct Tx { db: i64 }
+
 fn open(path: const u8[:]) -> i64 { return open_raw(path, 0); }
 fn open_readonly(path: const u8[:]) -> i64 { return open_raw(path, 1); }
 fn open_read_cap(path: const u8[:]) -> ReadCap { return ReadCap { handle: open_raw(path, 1) }; }
 fn open_write_cap(path: const u8[:]) -> WriteCap { return WriteCap { handle: open_raw(path, 0) }; }
 fn read_handle(cap: const ReadCap&) -> i64 { return cap.handle; }
 fn write_handle(cap: const WriteCap&) -> i64 { return cap.handle; }
+
+trusted fn begin_tx(db: i64, immediate: bool = true) -> linear Tx, bool {
+    let ok = run_tx_stmt(db, if immediate { "BEGIN IMMEDIATE" } else { "BEGIN" });
+    return Tx { db: if ok { db } else { 0 } }, ok;
+}
+
+trusted fn begin_tx_cap(cap: const WriteCap&, immediate: bool = true) -> linear Tx, bool {
+    return begin_tx(cap.handle, immediate);
+}
+
+fn tx_db(tx: const Tx&) -> i64 { return tx.db; }
+
+trusted fn commit(tx: linear Tx) -> bool {
+    let db = tx.db;
+    if db == 0 { return false; }
+    if run_tx_stmt(db, "COMMIT") { return true; }
+    let _ = run_tx_stmt(db, "ROLLBACK");
+    return false;
+}
+
+trusted fn rollback(tx: linear Tx) {
+    let db = tx.db;
+    if db != 0 { let _ = run_tx_stmt(db, "ROLLBACK"); }
+}
 
 // Typed row materializer powered by Phase 23/24 `#for <N, A, Ty> in fields<T>`:
 // steps `st` once and fills each struct field in column order (0-copy scalars, in-place `u8[>..]` reuse).

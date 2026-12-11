@@ -3711,7 +3711,7 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
     // default value (§11.1), as if that were written as its initializer.
     if (global && vd->inits.empty() && ann) {
         string why;
-        if (!HasDefault(ann, why))
+        if (!HasDefault(ann, why, vd))
             Error(vd, cat("global ", vd->names[0], " needs an initializer, since ",
                           TypeStr(ann), " has no default value: ", why));
         vd->inits.push_back(DefaultValue(ann, vd->line));

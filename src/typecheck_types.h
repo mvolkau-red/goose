@@ -595,7 +595,7 @@ GOOSE_IMPL bool TypeCheck::HoldsRelRef(TypeExpr *t) {
 // variants, which has no value at all, and anything containing either
 // without a declared field default. default<T>() gives it for a fixed-size
 // T only; DefaultValue builds it for any.
-GOOSE_IMPL bool TypeCheck::HasDefault(TypeExpr *t, string &why) {
+GOOSE_IMPL bool TypeCheck::HasDefault(TypeExpr *t, string &why, const Node *at) {
     // A linear value's default is the one that holds nothing: a null, an
     // empty slice.
     if (t->lq && !LinearEmptyable(t)) {
@@ -618,6 +618,10 @@ GOOSE_IMPL bool TypeCheck::HasDefault(TypeExpr *t, string &why) {
             why = cat(TypeStr(t), " is a non-optional reference");
             return false;
         case TY_STRUCT: case TY_ENUM: case TY_VARIANT: {
+            if (t->kind == TY_STRUCT && t->struc->st->issealed && at && !MayWriteFields(t->struc->st, at)) {
+                why = cat("struct ", t->struc->st->name, " is sealed");
+                return false;
+            }
             auto runs = FieldRuns(t);
             if (t->kind == TY_ENUM) {
                 if (runs.empty()) {
@@ -630,7 +634,7 @@ GOOSE_IMPL bool TypeCheck::HasDefault(TypeExpr *t, string &why) {
                 for (size_t i = 0; i < run.fields->size(); i++) {
                     auto &f = (*run.fields)[i];
                     if (f.ispad || f.defaultval) continue;
-                    if (!HasDefault((*run.ftypes)[i], why)) {
+                    if (!HasDefault((*run.ftypes)[i], why, at)) {
                         why = cat("field ", f.name, " has no declared default and ", why);
                         return false;
                     }
@@ -640,7 +644,7 @@ GOOSE_IMPL bool TypeCheck::HasDefault(TypeExpr *t, string &why) {
         }
         case TY_ARRAY:
             if (t->arr->akind != A_FIXED) return true;   // Empty.
-            return HasDefault(t->arr->sub, why);
+            return HasDefault(t->arr->sub, why, at);
         default:
             why = cat(TypeStr(t), " has no default value");
             return false;

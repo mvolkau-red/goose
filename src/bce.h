@@ -132,9 +132,15 @@ namespace goose {
 struct BCE {
     Ast &ast;
 
-    // Reporting: totals plus per-source-line outcomes for --bce-test.
+    // Reporting: totals plus per-source-line outcomes for --bce-test and --bce-hot.
     int idxelided = 0, idxtotal = 0, slelided = 0, sltotal = 0, assertelided = 0;
     map<pair<int, int>, pair<int, int>> lineout;   // (file, line) -> (elided, kept).
+    vector<BceHotCheck> hotchecks;
+    set<const Node *> hotnodes;
+    void NoteKeptCheck(const Node *n, Line l, const char *kind) {
+        hotchecks.push_back({ l.fileidx, l.line, loopdepth, kind });
+        if (loopdepth >= 1 && n) hotnodes.insert(n);
+    }
 
     // checkfree (docs/design/index_types.md): no bounds check runs while a
     // checkfree function does. A check belongs to the text it was written in,
@@ -2602,6 +2608,80 @@ struct BCE {
         ShiftCore(v, c);
     }
 
+    // Extracts simple difference facts from an extern fn's `ensures` clauses
+    // (e.g. `result >= -1 && result < s.len`, `result >= 0 && result <= 64`)
+    // using argument terms captured BEFORE BumpVar(v) (prevents `x = ext(x)` self-aliasing).
+    void ApplyExternEnsures(VarDef *v, Call *cl, const vector<Term> &arg_terms, const vector<Term> &arg_lens) {
+        if (!v || !cl || !cl->spec || cl->spec->ext_ensures.empty() || !cl->spec->ext_result) return;
+        auto sp = cl->spec;
+        if (arg_terms.size() != sp->params.size()) return;
+        auto vb = VarBase(v);
+        auto param_idx = [&](VarDef *pv) -> int {
+            for (size_t j = 0; j < sp->params.size(); j++)
+                if (sp->params[j] == pv) return (int)j;
+            return -1;
+        };
+        function<Term(Node *)> map_term = [&](Node *x) -> Term {
+            if (!x) return {};
+            if (auto il = Is<IntLit>(x)) {
+                if ((il->uns && il->val < 0) || !SmallOff(il->val)) return {};
+                return { true, Zero(), il->val };
+            }
+            if (auto u = Is<Unary>(x); u && u->op == T_MINUS) {
+                if (auto il = Is<IntLit>(u->child); il && (!il->uns || il->val >= 0) &&
+                    il->val != INT64_MIN && SmallOff(-il->val))
+                    return { true, Zero(), -il->val };
+                return {};
+            }
+            if (auto id = Is<Ident>(x); id && id->vdef) {
+                if (id->vdef == sp->ext_result) return { true, vb, 0 };
+                auto j = param_idx(id->vdef);
+                return j >= 0 ? arg_terms[(size_t)j] : Term {};
+            }
+            if (auto d = Is<Dot>(x); d && d->member == B_LEN) {
+                if (auto id = Is<Ident>(d->obj); id && id->vdef) {
+                    auto j = param_idx(id->vdef);
+                    return j >= 0 ? arg_lens[(size_t)j] : Term {};
+                }
+                return {};
+            }
+            if (auto b = Is<Binary>(x); b && (b->op == T_PLUS || b->op == T_MINUS)) {
+                auto lt = map_term(b->left);
+                auto rt = map_term(b->right);
+                if (lt.ok && rt.ok && rt.b.kind == BK_ZERO && SmallOff(rt.off)) {
+                    auto off = b->op == T_PLUS ? SatAdd(lt.off, rt.off) : SatSub(lt.off, rt.off);
+                    Term shifted { true, lt.b, off };
+                    auto nowrap_ok = lt.b.kind == BK_LEN ||
+                                     (b->exprtype && IsIntT(b->exprtype) && NoWrap(shifted, b->exprtype->intstorage));
+                    if (SmallOff(off) && nowrap_ok) return shifted;
+                }
+            }
+            return {};
+        };
+        function<void(Node *)> add_conj = [&](Node *q) {
+            if (!q) return;
+            auto b = Is<Binary>(q);
+            if (!b) return;
+            if (b->op == T_ANDAND) { add_conj(b->left); add_conj(b->right); return; }
+            auto lt = map_term(b->left);
+            auto rt = map_term(b->right);
+            if (!lt.ok || !rt.ok) return;
+            auto add_le = [&](const Term &a, const Term &c, int64_t delta) {
+                auto off = SatAdd(SatSub(c.off, a.off), delta);
+                if (SmallOff(off)) AddFactB(a.b, c.b, off);
+            };
+            switch (b->op) {
+                case T_LT:   add_le(lt, rt, -1); break;
+                case T_LTEQ: add_le(lt, rt, 0); break;
+                case T_GT:   add_le(rt, lt, -1); break;
+                case T_GTEQ: add_le(rt, lt, 0); break;
+                case T_EQ:   add_le(lt, rt, 0); add_le(rt, lt, 0); break;
+                default: break;
+            }
+        };
+        for (auto q : sp->ext_ensures) add_conj(q);
+    }
+
     // A declaration starts the variable over, so only a plain assignment
     // bridges the generations of a monotone one.
     void SetWrite(VarDef *v, Node *rhs, bool isdecl) {
@@ -2614,12 +2694,33 @@ struct BCE {
         }
         if (mode == M_KILLS) { BumpVar(v, !isdecl); return; }
         if (t.ok && t.b == VarBase(v)) { ShiftCore(v, t.off); return; }
+        // Capture extern call argument terms BEFORE BumpVar(v) so `x = ext(x)` refers to old x.
+        // Only apply extern `ensures` in BCE when the extern has no unchecked `requires` clauses.
+        Call *extcl = Is<Call>(rhs);
+        bool has_ext = false;
+        vector<Term> ext_terms, ext_lens;
+        if (extcl && extcl->spec && extcl->spec->ext_requires.empty() &&
+            !extcl->spec->ext_ensures.empty() && extcl->spec->ext_result) {
+            auto an = extcl->ValueArgNodes();
+            if (an.size() == extcl->spec->params.size()) {
+                has_ext = true;
+                ext_terms.resize(an.size());
+                ext_lens.resize(an.size());
+                for (size_t j = 0; j < an.size(); j++) {
+                    if (!HasKillEffects(an[j])) {
+                        ext_terms[j] = TermOf(an[j]);
+                        ext_lens[j] = LenTermOf(an[j]);
+                    }
+                }
+            }
+        }
         BumpVar(v, !isdecl);
         if (NoWrap(t, v->type->intstorage)) {
             auto nb = VarBase(v);
             AddFactB(nb, t.b, t.off);
             AddFactB(t.b, nb, SatSub(0, t.off));
         }
+        if (has_ext) ApplyExternEnsures(v, extcl, ext_terms, ext_lens);
         if (mode == M_JUDGE) StateLeLen(v);
     }
 
@@ -2868,7 +2969,10 @@ struct BCE {
             auto ok = proven();
             if (ok) { ix->nobc = true; idxelided++; }
             RecordLine(ix->line, ok);
-            if (!ok) KeptInCheckfree(ix->line, KeptWhy(ix->idx, ix->obj, it, lent, -1));
+            if (!ok) {
+                NoteKeptCheck(ix, ix->line, "index");
+                KeptInCheckfree(ix->line, KeptWhy(ix->idx, ix->obj, it, lent, -1));
+            }
         }
         CheckedFacts(it, lent, -1);
     }
@@ -3081,6 +3185,7 @@ struct BCE {
         if (ok) { se->nobc = true; slelided++; }
         RecordLine(se->line, ok);
         if (!ok) {
+            NoteKeptCheck(se, se->line, "slice");
             string why;
             if (!lent.ok)
                 why = cat("the length of ", ExprText(se->obj),
@@ -4485,6 +4590,8 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                 if (b.mode == BCE::M_JUDGE && lt.ok &&
                     b.Query(BCE::Zero(), lt.b, BCE::SatSub(lt.off, 1)))
                     nobc = true;
+                else if (b.mode == BCE::M_JUDGE && !nobc)
+                    b.NoteKeptCheck(this, line, "pop");
                 b.GrowShrinkKill(rn, -1, -1);
                 if (lt.ok && lt.b.kind != BCE::BK_ZERO)
                     b.AddFactB(BCE::Zero(), lt.b, lt.off - 1);
@@ -4498,6 +4605,12 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                 auto fresh = b.mode != BCE::M_KILLS && rn && !recvmoved;
                 auto lt = fresh ? b.LenTermOf(rn) : BCE::Term {};
                 auto nt = fresh ? b.TermOf(arg0) : BCE::Term {};
+                if (b.mode == BCE::M_JUDGE && lt.ok && nt.ok &&
+                    b.Query(BCE::Zero(), nt.b, nt.off) &&
+                    b.Query(nt.b, lt.b, BCE::SatSub(lt.off, nt.off)))
+                    nobc = true;
+                else if (b.mode == BCE::M_JUDGE && !nobc)
+                    b.NoteKeptCheck(this, line, "pop_n");
                 auto k = nt.ok && nt.b.kind == BCE::BK_ZERO && nt.off >= 0 ? nt.off : -1;
                 b.GrowShrinkKill(rn, -1, k >= 0 ? -k : INT64_MIN);
                 b.CheckedFacts(nt, lt, 0);
