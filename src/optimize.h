@@ -880,6 +880,8 @@ GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
     auto K = c->spec;
     // A par for's chunk function is what the thread pool runs, never part of its caller.
     if (K->sf->ispar) return nullptr;
+    // Keep GPU thread-coordinate/barrier intrinsics intact for Z3 & PTX/GLSL lowering.
+    if (K->sf->ns == "gpu" && curspec && Ast::IsGpuKernel(curspec->sf)) return nullptr;
     auto &info = inlineinfo[K];
     if (!K->live || !K->body) return nullptr;
     auto ncuhere = loopdepth > 0 && !colddepth ? ncu * LOOPNCU : ncu;

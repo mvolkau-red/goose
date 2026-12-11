@@ -2,6 +2,7 @@
 //   - docs/design/par_pool.tla (spin-then-futex par for pool)
 //   - docs/design/tla_bfs_sharded.tla (owner-sharded distributed BFS)
 //   - docs/design/cache_and_lsp.tla (atomic cache publication & LSP cancellation + @sometimes)
+//   - docs/design/http2_conn.tla, sqlite_wal_actor.tla, fourneau_conn.tla, gpu_stream.tla
 //   - docs/design/addressed_queues.tla (Fault="none" + killing all 7 seeded faults!)
 //
 // Usage: goose run test/tla_ci.goose -- <tlc_exe_path>
@@ -35,7 +36,9 @@ fn check_seeded_fault(t: test::Suite&, tlc: const u8[:], tmp_dir: const u8[:], f
 fn main() {
     let av = args();
     var tlc: u8[>..] = [];
-    if av.len > 1 { tlc.append(av[1]); } else { tlc.append("build_win/tlc.exe"); }
+    if av.len > 1 { tlc.append(av[1]); }
+    else if TARGET_OS == "windows" { tlc.append("build_win/tlc.exe"); }
+    else { tlc.append("build/tlc"); }
 
     var t = test::begin();
 
@@ -51,6 +54,8 @@ fn main() {
                   "docs/design/sqlite_wal_actor.tla", "docs/design/sqlite_wal_actor.cfg");
     check_spec_ok(t, tlc, "fourneau_conn.tla verified (+ @sometimes ABA drop reachability)",
                   "docs/design/fourneau_conn.tla", "docs/design/fourneau_conn.cfg");
+    check_spec_ok(t, tlc, "gpu_stream.tla verified (+ @sometimes overlap & ABA drop reachability)",
+                  "docs/design/gpu_stream.tla", "docs/design/gpu_stream.cfg");
     check_spec_ok(t, tlc, "addressed_queues.tla (Fault=none) verified (0 errors)",
                   "docs/design/addressed_queues.tla", "docs/design/addressed_queues.cfg");
     // Negative liveness check: without fairness, addressed_queues_unfair.cfg MUST fail Termination.

@@ -2646,6 +2646,7 @@ struct TypeCheck {
     void ReturnThroughCalls(Val &v, int tf, Return *r);
     void CheckReturn(Return *r);
     FnSpec *EnsureThreadSpec(SFunction *sf, Line l);
+    FnSpec *EnsureGpuSpec(SFunction *sf, Line l, bool is_reduce);
 
     // ------------------------------------------------------------------
     // Struct and variant literals (§4.2). The per-node entry is

@@ -32,6 +32,11 @@ void ResetTypeCheckState(Ast &ast) {
     ast.exemplarspecs.clear();
     ast.fvenvs.clear();
     ast.parwrites.clear();
+    ast.gpu_reqs.clear();
+    ast.proved_monoids.clear();
+    ast.gpu_verdict_items.clear();
+    ast.gpu_verified = false;
+    ast.gpu_kernels_total = ast.gpu_kernels_proved = ast.gpu_kernels_failed = 0;
 }
 
 }  // namespace goose

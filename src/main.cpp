@@ -5,6 +5,7 @@
 #include "purity.h"
 #include "propgen.h"
 #include "codegen.h"
+#include "gpu_emit.h"
 #include "runtime_inline.h"
 #include "process.h"
 #include "jit.h"
@@ -2738,6 +2739,18 @@ int Main(int argc, char **argv) {
                                contracts_require_proved, contracts_off, verdict, verdict_format, msgs };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
             st.z3_ms = ms_since(t_z3);
+        }
+        // Phase 28B/28C: verify GPU kernels abortfree + emit PTX/GLSL/SPIR-V/reduce blobs.
+        bool has_gpu = !ast.gpu_reqs.empty();
+        if (!has_gpu) {
+            for (auto sp : ast.fnspecs)
+                if (sp->live && sp->body && Ast::IsGpuKernel(sp->sf)) { has_gpu = true; break; }
+        }
+        if (has_gpu) {
+            EmitGpuKernels(ast, [](const string &src, const string &path) {
+                return CompileShader(src, path, GS_GFX_STAGE_COMPUTE);
+            });
+            if (!ast.errors.empty()) return 1;
         }
         // Per-line outcomes, for comparing two builds of the pass.
         if (bcelines)

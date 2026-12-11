@@ -3366,6 +3366,96 @@ struct Ast {
     // And embed_file's bytes, by "file\n" and the path, read the same way.
     map<string, string> shaders;
 
+    // Phase 28B/28C: verified GPU kernel emission requests, Z3-proved @monoid
+    // combiners, and `--verdict` GPU proof summary.
+    struct GpuEmitReq {
+        enum Kind { PTX, GLSL, SPIRV, REDUCE_PTX } kind = PTX;
+        FnSpec *spec = nullptr;
+        string key;         // Pointer-stable key in `shaders`.
+        int block_x = 256, block_y = 1, block_z = 1;
+        int64_t smem_max = 49152;
+        bool fast_math = false;
+        Line call_line;
+    };
+    struct GpuVerdictItem {
+        int file = 0, line = 0, col = 0;
+        string rule, level, msg;
+    };
+    vector<GpuEmitReq> gpu_reqs;
+    map<FnSpec *, pair<int64_t, bool>> proved_monoids;  // (identity, z3_proved_commutative)
+    int gpu_kernels_total = 0, gpu_kernels_proved = 0, gpu_kernels_failed = 0;
+    bool gpu_verified = false;
+    vector<GpuVerdictItem> gpu_verdict_items;
+
+    static bool IsGpuKernel(const SFunction *sf) {
+        if (!sf) return false;
+        for (auto &n : sf->notes)
+            if (n.name == "gpu_kernel" || n.name == "gpu::kernel" ||
+                (n.ns == "gpu" && n.name == "kernel"))
+                return true;
+        return false;
+    }
+
+    static bool IsSharedTileType(const TypeExpr *t, TypeExpr **elem_out = nullptr, int64_t *n_out = nullptr) {
+        if (!t || t->kind != TY_STRUCT || !t->struc || !t->struc->st ||
+            t->struc->st->name != "SharedTile" || t->struc->st->ns != "gpu" || !t->struc->inst)
+            return false;
+        auto si = t->struc->inst;
+        if (si->ftypes.size() != 1 || !si->ftypes[0] || si->ftypes[0]->kind != TY_ARRAY ||
+            !si->ftypes[0]->arr || si->ftypes[0]->arr->akind != A_FIXED || si->ftypes[0]->arr->size < 0)
+            return false;
+        if (elem_out) *elem_out = si->ftypes[0]->arr->sub;
+        if (n_out) *n_out = si->ftypes[0]->arr->size;
+        return true;
+    }
+
+    void GpuKernelConfig(const SFunction *sf, int &bx, int &by, int &bz,
+                         int64_t &smem_max, bool &fast_math) const {
+        bx = 256; by = 1; bz = 1; smem_max = 49152; fast_math = false;
+        if (!sf) return;
+        // First check Stage-0 evaluated Phase 27C typed note fields (`@gpu::kernel(.{ ... })`).
+        for (auto &en : eval_notes) {
+            if (en.owner != sf->qname) continue;
+            if (en.type_name.find("KernelCfg") == string::npos &&
+                en.name.find("kernel") == string::npos)
+                continue;
+            for (int64_t i = 0; i < en.field_len; i++) {
+                int64_t idx = en.field_off + i;
+                if (idx < 0 || idx >= (int64_t)eval_note_fields.size()) break;
+                auto &f = eval_note_fields[idx];
+                if (f.name == "block_x") bx = (int)f.ival;
+                else if (f.name == "block_y") by = (int)f.ival;
+                else if (f.name == "block_z") bz = (int)f.ival;
+                else if (f.name == "smem_max") smem_max = f.ival;
+                else if (f.name == "fast_math") fast_math = f.ival != 0;
+            }
+            return;
+        }
+        // Fallback: parse positional integer args on `@gpu::kernel(256)` / `@gpu_kernel(16, 16)`.
+        for (auto &n : sf->notes) {
+            if (n.name != "gpu_kernel" && n.name != "gpu::kernel" &&
+                !(n.ns == "gpu" && n.name == "kernel"))
+                continue;
+            if (n.args.empty()) break;
+            vector<int> vals;
+            const char *p = n.args.c_str();
+            while (*p) {
+                while (*p && (*p == ' ' || *p == '\t' || *p == '(' || *p == ')' || *p == ',')) p++;
+                if (!*p) break;
+                if (*p == '-' || *p == '+' || isdigit((unsigned char)*p)) {
+                    char *end = nullptr;
+                    long v = strtol(p, &end, 10);
+                    if (end > p) { vals.push_back((int)v); p = end; continue; }
+                }
+                while (*p && *p != ',' && *p != ')') p++;
+            }
+            if (vals.size() >= 1) bx = vals[0];
+            if (vals.size() >= 2) by = vals[1];
+            if (vals.size() >= 3) bz = vals[2];
+            break;
+        }
+    }
+
     // Every checked tree that runs outside a function body: the global
     // initializers. `f` gets the slot, so a pass that rewrites trees can
     // put its result back.

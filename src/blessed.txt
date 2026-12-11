@@ -15,3 +15,4 @@ ui             gfx      github.com/aardappel/goose_gfx      v5
 tcp            tcp      ./packages/tcp                      local
 http_io        http_io  ./packages/http_io                  local
 sqlite         sqlite   ./packages/sqlite                   local
+cuda_rt        cuda_rt  ./packages/cuda_rt                  local

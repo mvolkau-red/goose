@@ -172,6 +172,10 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             return { t };
         }
         case B_LINE: return { cat((int64_t)c->line.line) };
+        case B_GPU_PTX:
+        case B_GPU_GLSL:
+        case B_GPU_SPIRV:
+        case B_GPU_REDUCE_PTX:
         case B_EMBED_SHADER:
         case B_EMBED_FILE: {
             auto &blob = *c->shaderblob;

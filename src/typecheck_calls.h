@@ -4290,6 +4290,75 @@ GOOSE_IMPL FnSpec *TypeCheck::EnsureThreadSpec(SFunction *sf, Line l) {
     return spec;
 }
 
+GOOSE_IMPL FnSpec *TypeCheck::EnsureGpuSpec(SFunction *sf, Line l, bool is_reduce) {
+    if (sf->brokensig) throw Abandoned {};
+    if (sf->isextern)
+        Error(l, cat(is_reduce ? "gpu_reduce_ptx combiner " : "@gpu::kernel ", sf->name, " cannot be extern"));
+    if (!sf->generics.empty())
+        Error(l, cat(is_reduce ? "gpu_reduce_ptx combiner " : "@gpu::kernel ", sf->name, " cannot be generic"));
+    if (!is_reduce && sf->has_rets)
+        Error(l, cat("@gpu::kernel ", sf->name, " cannot return values"));
+    if (is_reduce && (sf->params.size() != 2 || sf->rets.size() != 1))
+        Error(l, cat("gpu_reduce_ptx combiner ", sf->name, " must have signature (T, T) -> T"));
+    auto check_reduce_types = [&](FnSpec *sp) {
+        if (!is_reduce) return;
+        if (sp->argtypes.size() != 2 || sp->rets.size() != 1 ||
+            !TypeEq(sp->argtypes[0], sp->argtypes[1]) || !TypeEq(sp->argtypes[0], sp->rets[0]))
+            Error(l, cat("gpu_reduce_ptx combiner ", sf->name, " must have uniform signature (T, T) -> T"));
+        auto t = sp->argtypes[0];
+        if (!t || t->kind != TY_INT || (t->intstorage != IS_U32 && t->intstorage != IS_I32))
+            Error(l, cat("gpu_reduce_ptx combiner ", sf->name, " currently supports u32 and i32 scalars"));
+    };
+    auto make_distinct_roots = [&](FnSpec *spec) {
+        spec->roots.assign(spec->argtypes.size(), RootArg {});
+        for (size_t i = 0; i < spec->argtypes.size(); i++) {
+            auto k = spec->argtypes[i]->kind;
+            if (k == TY_SLICE || k == TY_REF) {
+                spec->roots[i].cls = (int)i + 1;
+                spec->roots[i].exact = true;
+            }
+        }
+    };
+    if (auto &made = SpecsOf(sf); !made.empty()) {
+        // Reuse an existing GPU-distinct spec (or create a fresh distinct-root GPU spec if CPU called it aliased).
+        for (auto *sp : made) {
+            if (sp->failed) throw Abandoned {};
+            bool ok_roots = true;
+            for (size_t i = 0; i < sp->argtypes.size(); i++) {
+                auto k = sp->argtypes[i]->kind;
+                if ((k == TY_SLICE || k == TY_REF) &&
+                    (i >= sp->roots.size() || !sp->roots[i].exact || sp->roots[i].cls != (int)i + 1)) {
+                    ok_roots = false;
+                    break;
+                }
+            }
+            if (ok_roots) {
+                check_reduce_types(sp);
+                return sp;
+            }
+        }
+    }
+    auto spec = ast.NewFnSpec();
+    spec->sf = sf;
+    for (auto &p : sf->params) {
+        if (!p.type)
+            Error(l, cat("GPU target ", sf->name, " needs fully typed parameters"));
+        auto t = Subst(p.type);
+        ValidateType(t, sf->line, VT_PARAM);
+        spec->argtypes.push_back(t);
+    }
+    // Every GPU buffer slice parameter occupies a distinct device allocation, so give
+    // each ref/slice parameter its own exact root class for ParCheck & Z3 MayAlias.
+    make_distinct_roots(spec);
+    RootArg noview;
+    noview.cls = -1;
+    spec->views.resize(spec->argtypes.size(), noview);
+    SpecsOf(sf).push_back(spec);
+    CheckSpecBody(spec, nullptr, l);
+    check_reduce_types(spec);
+    return spec;
+}
+
 // ------------------------------------------------------------------
 // Calling a function value F(a): the body is cloned and checked inline
 // in the lexical environment it was written in (§7.6).

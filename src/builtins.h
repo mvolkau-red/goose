@@ -111,6 +111,10 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_FROM_BYTES,       "from_bytes",       1,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_EMBED_SHADER,     "embed_shader",     1, 99,   "",   "",  0,              "",            0) \
     F(B_EMBED_FILE,       "embed_file",       1,  1,   "",   "",  0,              "",            0) \
+    F(B_GPU_PTX,          "gpu_ptx",          1,  1,   "",   "",  0,              "",            0) \
+    F(B_GPU_GLSL,         "gpu_glsl",         1,  1,   "",   "",  0,              "",            0) \
+    F(B_GPU_SPIRV,        "gpu_spirv",        1,  1,   "",   "",  0,              "",            0) \
+    F(B_GPU_REDUCE_PTX,   "gpu_reduce_ptx",   1,  2,   "",   "",  0,              "",            0) \
     F(B_CT_BAKE,          "__ct_bake",        1,  1,   "",   "",  0,              "",            0) \
     F(B_BAKED,            "__baked",          1,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_FILE,             "src_file",         0,  0,   "",   "",  0,              "",            0) \
@@ -217,6 +221,10 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_FROM_BYTES, "from_bytes<A>(b: u8[:]) -> A, bool", "Verifies untrusted image `b` and copies it into a fresh array `A` (`T[>..]`, `T[>..<]`, or `T[]`), or returns an empty array and `false`." },
     { B_EMBED_SHADER, "embed_shader(path: const u8[:]) -> const u8[:]\nembed_shader(stage: const u8[:], source: const u8[:]...) -> const u8[:]", "Compiles GLSL at compile time from file `path` or stage (`\"vert\"`, `\"frag\"`, `\"comp\"`) and `source` strings into a static `const u8[:]` shader blob." },
     { B_EMBED_FILE, "embed_file(path: const u8[:]) -> const u8[:]", "Reads file `path` (relative to the calling source file) at compile time into static `const u8[:]` data." },
+    { B_GPU_PTX, "gpu_ptx(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `@gpu::kernel` function directly to PTX 6.0 (`sm_61`) as static `const u8[:]`." },
+    { B_GPU_GLSL, "gpu_glsl(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `@gpu::kernel` function directly to GLSL 450 compute shader source as static `const u8[:]`." },
+    { B_GPU_SPIRV, "gpu_spirv(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `@gpu::kernel` function via GLSL 450 and vendored `cute_spirv` to a portable SPIR-V/MSL/HLSL shader blob." },
+    { B_GPU_REDUCE_PTX, "gpu_reduce_ptx(monoid_fn) -> const u8[:]\ngpu_reduce_ptx(monoid_fn, block_x: i64) -> const u8[:]", "Compiles a Z3-verified `@monoid(id)` pure binary combiner into a deterministic two-level shared-memory tree reduction PTX 6.0 kernel." },
     { B_CT_BAKE, "__ct_bake(v)", "Internal: what a `#run` value's program does with the value: hands its bytes to the compiler (docs/goose_spec.md 11.4)." },
     { B_BAKED, "__baked<T>(id: i64)", "Internal: what `#run f(args)` becomes in the program being compiled: the value the run gave, as static data (docs/goose_spec.md 11.4)." },
     { B_FILE, "src_file() -> const u8[:]", "Returns the base file name of the source file containing the call as `const u8[:]` (or of the caller when evaluated as an omitted default)." },

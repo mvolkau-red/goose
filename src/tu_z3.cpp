@@ -2,6 +2,7 @@
 #include "tu_common.h"
 #include "json.h"
 #include "purity.h"
+#include "gpu_emit.h"
 #include "z3prove.h"
 
 namespace goose {
@@ -49,11 +50,12 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
         return 0;
     }
 #ifdef GOOSE_Z3
-    auto anycontract = ContractProver::HasAlgebraicNotes(ast);
+    auto anycontract = ContractProver::HasAlgebraicNotes(ast) || !ast.gpu_reqs.empty();
     auto hotset = (cfg.z3bounds == 2 && bce) ? &bce->hotnodes : nullptr;
     for (auto sp : ast.fnspecs)
         anycontract = anycontract ||
-                      (sp->live && sp->body && ContractProver::HasContract(sp->body, cfg.z3bounds, hotset));
+                      (sp->live && sp->body &&
+                       (Ast::IsGpuKernel(sp->sf) || ContractProver::HasContract(sp->body, cfg.z3bounds, hotset)));
     if (!sess && !anycontract && !cfg.verdict) return 0;
     if (!sess) {
         sess.reset(new Z3Session());

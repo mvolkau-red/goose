@@ -232,6 +232,64 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             v.writable = false;
             return v;
         }
+        case B_GPU_PTX:
+        case B_GPU_GLSL:
+        case B_GPU_SPIRV:
+        case B_GPU_REDUCE_PTX: {
+            auto fid = Is<Ident>(args[0]);
+            if (!fid) Error(args[0], cat(d.name, " expects a function name as its first argument"));
+            bool is_reduce = c->builtin == B_GPU_REDUCE_PTX;
+            vector<SFunction *> matches;
+            for (auto sf : ast.LookupFunctions(fid->name, fid->ns)) {
+                if (is_reduce) {
+                    bool has_monoid = false;
+                    for (auto &n : sf->notes)
+                        if (n.name == "monoid") has_monoid = true;
+                    if (has_monoid) matches.push_back(sf);
+                } else if (Ast::IsGpuKernel(sf)) {
+                    matches.push_back(sf);
+                }
+            }
+            if (matches.empty())
+                Error(args[0], is_reduce
+                    ? cat(d.name, ": `", fid->name, "` is not a `@monoid(id)` function")
+                    : cat(d.name, ": `", fid->name, "` is not annotated with `@gpu::kernel` / `@gpu_kernel`"));
+            if (matches.size() > 1)
+                Error(args[0], cat(d.name, ": ambiguous overload for `", fid->name, "`"));
+            auto sf = matches[0];
+            auto sp = EnsureGpuSpec(sf, c->line, is_reduce);
+            c->spec = sp;
+            Ast::GpuEmitReq req;
+            req.spec = sp;
+            req.call_line = c->line;
+            if (c->builtin == B_GPU_PTX) req.kind = Ast::GpuEmitReq::PTX;
+            else if (c->builtin == B_GPU_GLSL) req.kind = Ast::GpuEmitReq::GLSL;
+            else if (c->builtin == B_GPU_SPIRV) req.kind = Ast::GpuEmitReq::SPIRV;
+            else req.kind = Ast::GpuEmitReq::REDUCE_PTX;
+            if (is_reduce) {
+                req.block_x = 256;
+                if (args.size() >= 2) {
+                    auto il = Is<IntLit>(args[1]);
+                    if (!il || il->val < 32 || il->val > 1024 || (il->val & (il->val - 1)) != 0)
+                        Error(args[1], "gpu_reduce_ptx block size must be a power-of-two integer literal in 32..1024");
+                    req.block_x = (int)il->val;
+                }
+            } else {
+                ast.GpuKernelConfig(sf, req.block_x, req.block_y, req.block_z, req.smem_max, req.fast_math);
+            }
+            req.key = cat("gpu:", (int)req.kind, ":", sf->qname, ":", req.block_x, "x", req.block_y, "x", req.block_z);
+            auto &slot = ast.shaders[req.key];
+            bool dup = false;
+            for (auto &ex : ast.gpu_reqs) if (ex.key == req.key) { dup = true; break; }
+            if (!dup) ast.gpu_reqs.push_back(std::move(req));
+            c->shaderblob = &slot;
+            c->rettypes.push_back(cu8slice);
+            Val v;
+            v.type = cu8slice;
+            v.Set(nullptr, true);
+            v.writable = false;
+            return v;
+        }
         case B_CT_BAKE: {
             // What the program of `#run f(args)` does with the value (docs/goose_spec.md 11.4):
             // codegen hands its bytes to the compiler, and the type goes with them. An array

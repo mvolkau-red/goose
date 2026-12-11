@@ -879,9 +879,11 @@ struct ContractProver {
                 continue;
             }
             auto pt = sp->params[0]->type;
+            bool monoid_ok = true;
             auto check_eq = [&](const char *kind, Z3_ast lhs, Z3_ast rhs) {
                 lawtotal++;
                 if (!lhs || !rhs || Z3_get_sort(c, lhs) != Z3_get_sort(c, rhs)) {
+                    monoid_ok = false;
                     fail_law(cat("@", kind, " on `", sp->sf->qname, "` could not be symbolically evaluated by Z3"));
                     return;
                 }
@@ -897,6 +899,7 @@ struct ContractProver {
                               monoid_note ? "✓ monoid" : cat("✓ @", kind));
                     if (report) fprintf(out, "law %s: @%s proved\n", string(sp->sf->qname).c_str(), kind);
                 } else {
+                    monoid_ok = false;
                     for (auto &ch : model) if (ch == '\n') ch = ' ';
                     auto msg = cat("@", kind, " law failed for `", sp->sf->qname, "`",
                                    model.empty() ? "" : cat(" (counterexample: ", model, ")"));
@@ -917,47 +920,73 @@ struct ContractProver {
                 while (!arg.empty() && (arg.front() == ' ' || arg.front() == '(')) arg.erase(arg.begin());
                 while (!arg.empty() && (arg.back() == ' ' || arg.back() == ')')) arg.pop_back();
                 Z3_ast id_ast = nullptr;
+                int64_t id_val = 0;
                 auto srt = SortOf(pt);
                 if (pt->kind == TY_BOOL) {
-                    if (arg == "true") id_ast = Z3_mk_true(c);
-                    else if (arg == "false") id_ast = Z3_mk_false(c);
+                    if (arg == "true") { id_ast = Z3_mk_true(c); id_val = 1; }
+                    else if (arg == "false") { id_ast = Z3_mk_false(c); id_val = 0; }
                 } else if (!arg.empty()) {
                     char *end = nullptr;
                     if (arg[0] == '-') {
                         auto iv = strtoll(arg.c_str(), &end, 0);
-                        if (end && *end == 0) id_ast = Z3_mk_int64(c, iv, srt);
+                        if (end && *end == 0) { id_ast = Z3_mk_int64(c, iv, srt); id_val = iv; }
                     } else {
                         auto uv = strtoull(arg.c_str(), &end, 0);
-                        if (end && *end == 0) id_ast = Z3_mk_unsigned_int64(c, uv, srt);
+                        if (end && *end == 0) { id_ast = Z3_mk_unsigned_int64(c, uv, srt); id_val = (int64_t)uv; }
                     }
                 }
                 if (!id_ast) {
+                    monoid_ok = false;
                     lawtotal++;
                     fail_law(cat("@monoid on `", sp->sf->qname, "` requires a scalar literal identity, got `", monoid_note->args, "`"));
                 } else {
                     check_eq("monoid-left-id", EvalPureBinary(sp, id_ast, a), a);
                     check_eq("monoid-right-id", EvalPureBinary(sp, a, id_ast), a);
+                    if (monoid_ok) {
+                        auto ab = EvalPureBinary(sp, a, b), ba = EvalPureBinary(sp, b, a);
+                        bool is_comm = ab && ba && Query(Z3_mk_eq(c, ab, ba), nullptr) == 0;
+                        ast.proved_monoids[sp] = { id_val, is_comm };
+                    }
                 }
             }
         }
     }
 
+    map<string, Z3_ast> gpu_coords;
     void Run() {
         auto hotset = (bounds_mode == 2 && bce) ? &bce->hotnodes : nullptr;
+        set<FnSpec *> gpu_req_specs;
+        for (auto &rq : ast.gpu_reqs)
+            if (rq.spec && rq.kind != Ast::GpuEmitReq::REDUCE_PTX) gpu_req_specs.insert(rq.spec);
         for (auto sp : ast.fnspecs) {
-            if (!sp->live || !sp->body || !HasContract(sp->body, bounds_mode, hotset)) continue;
+            bool is_gpu = Ast::IsGpuKernel(sp->sf) || gpu_req_specs.count(sp) > 0;
+            if ((!sp->live && !gpu_req_specs.count(sp)) || !sp->body) continue;
+            if (!is_gpu && !HasContract(sp->body, bounds_mode, hotset)) continue;
             st = State {};
+            gpu_coords.clear();
             steps = 0;
             cur = sp;
             inl = 0;
             ovfoff = 0;
+            int saved_bm = bounds_mode;
+            if (is_gpu && bounds_mode < 1) bounds_mode = 1;
+            // Pre-seed slice/array param lengths at entry so short-circuit `&&`/`||` merges
+            // never drop a parameter's lazy length symbol (e.g. `i < x.len && i < y.len`).
+            for (auto p : sp->params) {
+                if (!p || !p->type) continue;
+                auto pt = p->type;
+                if (pt->kind == TY_REF && pt->ref) pt = pt->ref->sub;
+                if (pt && (pt->kind == TY_SLICE || pt->kind == TY_ARRAY)) LenOf(p);
+            }
             try {
                 Exec(sp->body);
             } catch (OutOfBudget &) {
                 overbudget++;
             }
+            bounds_mode = saved_bm;
         }
         cur = nullptr;
+        gpu_coords.clear();
         Finish();
         VerifyAlgebraicNotes();
     }
@@ -969,7 +998,7 @@ struct ContractProver {
     // with contracts, whose facts make the proofs, have their kept bounds checks judged.
     static bool CanLenObj(Node *obj) {
         if (Is<Ident>(obj)) return true;
-        if (auto d = Is<Dot>(obj); d && d->IsField()) {
+        if (auto d = Is<Dot>(obj); d && (d->IsField() || d->colidx >= 0)) {
             auto id = Is<Ident>(StripRef(d->obj));
             return id && id->vdef != nullptr;
         }
@@ -1022,6 +1051,47 @@ struct ContractProver {
     bool IsBool(Z3_ast a) { return a && Z3_get_sort_kind(c, Z3_get_sort(c, a)) == Z3_BOOL_SORT; }
     unsigned Width(Z3_ast a) { return Z3_get_bv_sort_size(c, Z3_get_sort(c, a)); }
     bool Unsigned(Node *n) { return n->exprtype && IsIntT(n->exprtype) && IsUnsigned(n->exprtype->intstorage); }
+    // Pre-RetypeOperand source type: binary numeric unification overwrites `n->exprtype` to
+    // the common wider type (e.g. `i64`), while `ValOf`/`E` yields the narrower bitvector (`u32`).
+    TypeExpr *SourceType(Node *n) const {
+        if (!n) return nullptr;
+        if (auto id = Is<Ident>(n); id && id->vdef && id->vdef->type) {
+            auto t = id->vdef->type;
+            if (t->kind == TY_REF && t->ref) t = t->ref->sub;
+            return t;
+        }
+        if (auto d = Is<Dot>(n); d && d->IsField()) {
+            auto ot = d->obj ? d->obj->exprtype : nullptr;
+            if (ot && ot->kind == TY_REF && ot->ref) ot = ot->ref->sub;
+            if (ot && ot->kind == TY_STRUCT && ot->struc && ot->struc->inst &&
+                d->fieldidx >= 0 && d->fieldidx < (int)ot->struc->inst->ftypes.size())
+                return ot->struc->inst->ftypes[d->fieldidx];
+        }
+        if (auto cl = Is<Call>(n); cl && cl->builtin < 0 && cl->spec && cl->spec->rets.size() == 1)
+            return cl->spec->rets[0];
+        if (auto ix = Is<Index>(n); ix && ix->obj && ix->obj->exprtype) {
+            auto ot = ix->obj->exprtype;
+            if (ot->kind == TY_REF && ot->ref) ot = ot->ref->sub;
+            if (ot->kind == TY_SLICE && ot->sub) return ot->sub;
+            if (ot->kind == TY_ARRAY && ot->arr && ot->arr->sub) return ot->arr->sub;
+        }
+        if (auto u = Is<Unary>(n); u && (u->op == T_MINUS || u->op == T_BITNOT || u->op == T_BITAND))
+            return SourceType(u->child);
+        if (auto b = Is<Binary>(n); b && b->op != T_EQ && b->op != T_NEQ &&
+            b->op != T_LT && b->op != T_LTEQ && b->op != T_GT && b->op != T_GTEQ &&
+            b->op != T_ANDAND && b->op != T_OROR) {
+            auto lt = SourceType(b->left), rt = SourceType(b->right);
+            if (lt && IsIntT(lt) && rt && IsIntT(rt)) {
+                if (b->op == T_SHL || b->op == T_SHR) return lt;
+                return IntBits(lt->intstorage) >= IntBits(rt->intstorage) ? lt : rt;
+            }
+        }
+        return n->exprtype;
+    }
+    bool SourceUnsigned(Node *n) const {
+        auto t = SourceType(n);
+        return t && IsIntT(t) && IsUnsigned(t->intstorage);
+    }
     Z3_ast And(Z3_ast a, Z3_ast b) { Z3_ast v[2] = {a, b}; return Z3_mk_and(c, 2, v); }
     Z3_ast Or(Z3_ast a, Z3_ast b) { Z3_ast v[2] = {a, b}; return Z3_mk_or(c, 2, v); }
 
@@ -1113,7 +1183,13 @@ struct ContractProver {
         if (!obj) return nullptr;
         if (auto sl = Is<StrLit>(obj))
             return Z3_mk_int64(c, (int64_t)sl->val.size(), Z3_mk_bv_sort(c, 64));
+        if (auto ot = obj->exprtype) {
+            if (ot->kind == TY_REF && ot->ref) ot = ot->ref->sub;
+            if (ot && ot->kind == TY_ARRAY && ot->arr && ot->arr->akind == A_FIXED && ot->arr->size >= 0)
+                return Z3_mk_int64(c, ot->arr->size, Z3_mk_bv_sort(c, 64));
+        }
         if (auto id = Is<Ident>(StripRef(obj)); id && id->vdef) return LenOf(Target(id->vdef));
+        if (auto d = Is<Dot>(obj); d && d->colidx >= 0) return LenOfExpr(d->obj);
         if (auto d = Is<Dot>(obj); d && d->IsField()) {
             if (auto sid = Is<Ident>(StripRef(d->obj)); sid && sid->vdef)
                 return FieldLenOf(Target(sid->vdef), d->fieldidx);
@@ -1130,14 +1206,14 @@ struct ContractProver {
     }
     Z3_ast WidenTo(Z3_ast a, Node *from, TypeExpr *to) {
         if (!to || !IsIntT(to) || !IsBv(a)) return a;
-        return Widen(a, Unsigned(from), IntBits(to->intstorage));
+        return Widen(a, SourceUnsigned(from), IntBits(to->intstorage));
     }
     Z3_ast To64(Z3_ast a, Node *n) {
         if (!IsBv(a)) return nullptr;
         auto w = Width(a);
         if (w == 64) return a;
         if (w > 64) return Z3_mk_extract(c, 63, 0, a);
-        return Widen(a, Unsigned(n), 64);
+        return Widen(a, SourceUnsigned(n), 64);
     }
 
     Z3_ast LenOf(VarDef *v) {
@@ -1185,7 +1261,7 @@ struct ContractProver {
                 auto w = Width(a), tw = Z3_get_bv_sort_size(c, to);
                 if (tw == w) return a;
                 if (tw < w) return Z3_mk_extract(c, tw - 1, 0, a);
-                return Unsigned(ac->child) ? Z3_mk_zero_ext(c, tw - w, a) : Z3_mk_sign_ext(c, tw - w, a);
+                return SourceUnsigned(ac->child) ? Z3_mk_zero_ext(c, tw - w, a) : Z3_mk_sign_ext(c, tw - w, a);
             }
             case NK_Dot: {
                 auto d = static_cast<Dot *>(n);
@@ -1195,9 +1271,14 @@ struct ContractProver {
                         return w == 64 ? l : Z3_mk_extract(c, w - 1, 0, l);
                     }
                 }
-                if (d->IsField() && SortOf(n->exprtype)) {
+                if (d->IsField()) {
                     auto id = Is<Ident>(StripRef(d->obj));
-                    if (id && id->vdef) return FieldOf(Target(id->vdef), d->fieldidx, n->exprtype);
+                    if (id && id->vdef) {
+                        if (SortOf(n->exprtype)) return FieldOf(Target(id->vdef), d->fieldidx, n->exprtype);
+                        return nullptr;
+                    }
+                    // Evaluate compound receiver (e.g. `p[i].px` SoA field read) so IndexCheck runs.
+                    if (d->obj) E(d->obj);
                 }
                 return Fresh(n->exprtype);
             }
@@ -1208,6 +1289,45 @@ struct ContractProver {
             }
             case NK_Call: {
                 auto call = static_cast<Call *>(n);
+                // Phase 28B/28C: GPU thread-coordinate & barrier intrinsics inside @gpu::kernel
+                // (never inline their CPU stubs; supply exact block-dimension bounds to Z3).
+                if (!snapping && cur && Ast::IsGpuKernel(cur->sf) &&
+                    call->builtin < 0 && call->spec && call->spec->sf->ns == "gpu") {
+                    auto nm = call->spec->sf->name;
+                    int bx = 256, by = 1, bz = 1; int64_t sm = 49152; bool fm = false;
+                    ast.GpuKernelConfig(cur->sf, bx, by, bz, sm, fm);
+                    if (nm == "workgroup_barrier") {
+                        // Other threads may have written SharedTile memory before the barrier.
+                        for (auto it = st.farrs.begin(); it != st.farrs.end(); )
+                            it = (it->first.first && Ast::IsSharedTileType(it->first.first->type))
+                                     ? st.farrs.erase(it) : std::next(it);
+                        return nullptr;
+                    }
+                    auto srct = SourceType(n);
+                    if (nm == "tid_x" || nm == "tid_y") {
+                        string key(nm);
+                        auto it = gpu_coords.find(key);
+                        Z3_ast v = (it != gpu_coords.end()) ? it->second : Fresh(srct, nm == "tid_x" ? "gpu_tid_x" : "gpu_tid_y");
+                        if (v) {
+                            gpu_coords[key] = v;
+                            auto lim = Z3_mk_unsigned_int64(c, (uint64_t)(nm == "tid_x" ? bx : by), Z3_get_sort(c, v));
+                            st.pc.push_back(Z3_mk_bvult(c, v, lim));
+                        }
+                        return v;
+                    }
+                    if (nm == "bdim_x" || nm == "bdim_y") {
+                        auto s = SortOf(srct);
+                        return s ? Z3_mk_unsigned_int64(c, (uint64_t)(nm == "bdim_x" ? bx : by), s) : nullptr;
+                    }
+                    if (nm == "gid_x" || nm == "gid_y" || nm == "bid_x" || nm == "bid_y") {
+                        string key(nm);
+                        auto it = gpu_coords.find(key);
+                        if (it != gpu_coords.end()) return it->second;
+                        auto v = Fresh(srct, "gpu_coord");
+                        if (v) gpu_coords[key] = v;
+                        return v;
+                    }
+                }
                 Site site;
                 if (!snapping && SiteOf(call, site)) return ModularCall(call, site);
                 vector<Z3_ast> av;
@@ -1458,12 +1578,12 @@ struct ContractProver {
         auto u = Unsigned(b->left);
         if (IsBv(l) && IsBv(r) && Width(l) != Width(r)) {
             if (b->op == T_SHL || b->op == T_SHR) {
-                if (Width(r) < Width(l)) r = Widen(r, Unsigned(b->right), Width(l));
+                if (Width(r) < Width(l)) r = Widen(r, SourceUnsigned(b->right), Width(l));
             } else if (Width(l) < Width(r)) {
-                l = Widen(l, Unsigned(b->left), Width(r));
+                l = Widen(l, SourceUnsigned(b->left), Width(r));
                 u = Unsigned(b->right);
             } else {
-                r = Widen(r, Unsigned(b->right), Width(l));
+                r = Widen(r, SourceUnsigned(b->right), Width(l));
             }
         }
         Overflow(b->op, l, r, b->exprtype, b->nochk, b->line);
@@ -1800,7 +1920,7 @@ struct ContractProver {
                             auto bo = BaseAssignOp(a->op);
                             if (cur && bo != T_EOF) {
                                 if (IsBv(cur) && IsBv(rhs) && Width(rhs) < Width(cur))
-                                    rhs = Widen(rhs, Unsigned(a->rhs), Width(cur));
+                                    rhs = Widen(rhs, SourceUnsigned(a->rhs), Width(cur));
                                 Overflow(bo, cur, rhs, a->lval->exprtype, a->nochk, a->line);
                                 val = BinOp(bo, cur, rhs, Unsigned(a->lval));
                             }
@@ -1820,6 +1940,18 @@ struct ContractProver {
                         if (val) st.fields[key] = val; else st.fields.erase(key);
                         return true;
                     }
+                    // Compound element field store (e.g. `p[i].px = ...` on SoA/AoS slices):
+                    // prove the index check and invalidate element arrays without wiping slice length.
+                    if (auto ix = Is<Index>(dot->obj); ix && CanLenObj(ix->obj)) {
+                        IndexCheck(ix);
+                        auto tv = Target(v);
+                        EraseArrAliasing(tv);
+                        st.arrs.erase(tv);
+                        for (auto it = st.farrs.begin(); it != st.farrs.end(); )
+                            it = (it->first.first == tv) ? st.farrs.erase(it) : std::next(it);
+                        st.vals.erase(tv);
+                        return true;
+                    }
                 }
                 auto tv = Target(v);
                 if (!id || a->pointee) { EraseVar(tv); return true; }
@@ -1833,7 +1965,7 @@ struct ContractProver {
                     auto bo = BaseAssignOp(a->op);
                     if (cur && bo != T_EOF) {
                         if (IsBv(cur) && IsBv(rhs) && Width(rhs) < Width(cur))
-                            rhs = Widen(rhs, Unsigned(a->rhs), Width(cur));
+                            rhs = Widen(rhs, SourceUnsigned(a->rhs), Width(cur));
                         Overflow(bo, cur, rhs, a->lval->exprtype, a->nochk, a->line);
                         val = BinOp(bo, cur, rhs, Unsigned(a->lval));
                     }
@@ -1844,7 +1976,17 @@ struct ContractProver {
             case NK_IncDec: {
                 auto d = static_cast<IncDec *>(n);
                 auto v = RootVar(d->lval);
+                if (auto ix = Is<Index>(d->lval); ix && CanLenObj(ix->obj)) {
+                    IndexCheck(ix);
+                    if (v) { auto tv = Target(v); EraseArrAliasing(tv); st.arrs.erase(tv); }
+                    return true;
+                }
                 if (auto dot = Is<Dot>(d->lval); dot && dot->IsField()) {
+                    if (auto ix = Is<Index>(dot->obj); ix && CanLenObj(ix->obj)) {
+                        IndexCheck(ix);
+                        if (v) { auto tv = Target(v); EraseArrAliasing(tv); st.arrs.erase(tv); }
+                        return true;
+                    }
                     if (auto sid = Is<Ident>(StripRef(dot->obj)); sid && sid->vdef) {
                         auto tv = Target(sid->vdef);
                         auto cur = FieldOf(tv, dot->fieldidx, d->lval->exprtype);
@@ -2698,9 +2840,10 @@ struct ContractProver {
                 }
                 if (sp->body) count_narrows(sp->body);
             }
+            VerifyGpuAbortFree(ast, false);
             int kept = total - proven;
             bool pass = kept == 0 && vacuous == 0 && unknown == 0 && overbudget == 0 &&
-                        lawfailed == 0 && (!cfg.mutate || mut_survived == 0);
+                        lawfailed == 0 && ast.gpu_kernels_failed == 0 && (!cfg.mutate || mut_survived == 0);
             int b_ie = bce_sum ? bce_sum->idxelided + idxproved : idxproved;
             int b_it = bce_sum ? bce_sum->idxtotal : idxtotal;
             int b_se = bce_sum ? bce_sum->slelided + sliceproved : sliceproved;
@@ -2709,11 +2852,14 @@ struct ContractProver {
                 fprintf(cfg.msgs,
                         "{\"verdict\":\"%s\",\"contracts\":{\"proved\":%d,\"total\":%d,\"vacuous\":%d,\"kept\":%d,\"unknown\":%d,\"overbudget\":%d},"
                         "\"laws\":{\"proved\":%d,\"total\":%d,\"failed\":%d},"
+                        "\"gpu_kernels\":{\"proved\":%d,\"total\":%d,\"failed\":%d},"
                         "\"bounds\":{\"index_elided\":%d,\"index_total\":%d,\"pop_elided\":%d,\"pop_total\":%d,\"slice_elided\":%d,\"slice_total\":%d,\"assert_elided\":%d},"
                         "\"escapes\":{\"extern\":%d,\"trusted\":%d,\"narrowing\":%d},"
                         "\"mutants\":{\"killed\":%d,\"total\":%d,\"survived\":%d},\"items\":[",
                         pass ? "PASS" : "FAIL", proven, total, vacuous, kept, unknown, overbudget,
-                        lawproven, lawtotal, lawfailed, b_ie, b_it, popproved, poptotal, b_se, b_st, assertproved,
+                        lawproven, lawtotal, lawfailed,
+                        ast.gpu_kernels_proved, ast.gpu_kernels_total, ast.gpu_kernels_failed,
+                        b_ie, b_it, popproved, poptotal, b_se, b_st, assertproved,
                         ext_cnt, trusted_cnt, narrow_cnt, mut_killed, mut_total, mut_survived);
                 bool first = true;
                 auto emit_json_item = [&](const string &rule, const string &lvl, int fi, int ln, int col, const string &msg) {
@@ -2724,6 +2870,7 @@ struct ContractProver {
                     first = false;
                 };
                 for (auto &it : vitems) emit_json_item(it.rule_id, it.level, it.file, it.line, it.col, it.msg);
+                for (auto &gi : ast.gpu_verdict_items) emit_json_item(gi.rule, gi.level, gi.file, gi.line, gi.col, gi.msg);
                 for (auto &m : mutants)
                     if (!m.killed)
                         emit_json_item("goose/mutant/survived", "warning", m.file, m.line, 1, cat("mutant survived: ", m.what));
@@ -2734,12 +2881,15 @@ struct ContractProver {
                         "\"runs\":[{\"tool\":{\"driver\":{\"name\":\"goose\",\"informationUri\":\"https://github.com/mvolkau-red/goose\","
                         "\"rules\":[{\"id\":\"goose/contract/proved\"},{\"id\":\"goose/contract/kept\"},{\"id\":\"goose/contract/vacuous\"},"
                         "{\"id\":\"goose/contract/unknown\"},{\"id\":\"goose/law/associative\"},{\"id\":\"goose/law/commutative\"},"
-                        "{\"id\":\"goose/law/monoid-left-id\"},{\"id\":\"goose/law/monoid-right-id\"},{\"id\":\"goose/law/invalid\"},{\"id\":\"goose/mutant/survived\"}]}},"
+                        "{\"id\":\"goose/law/monoid-left-id\"},{\"id\":\"goose/law/monoid-right-id\"},{\"id\":\"goose/law/invalid\"},"
+                        "{\"id\":\"goose/gpu/proved\"},{\"id\":\"goose/gpu/failed\"},{\"id\":\"goose/mutant/survived\"}]}},"
                         "\"properties\":{\"verdict\":\"%s\",\"contractsProved\":%d,\"contractsTotal\":%d,\"overbudget\":%d,"
-                        "\"lawsProved\":%d,\"lawsTotal\":%d,\"indexElided\":%d,\"indexTotal\":%d,"
+                        "\"lawsProved\":%d,\"lawsTotal\":%d,\"gpuKernelsProved\":%d,\"gpuKernelsTotal\":%d,"
+                        "\"indexElided\":%d,\"indexTotal\":%d,"
                         "\"sliceElided\":%d,\"sliceTotal\":%d,\"externEscapes\":%d,\"trustedEscapes\":%d,\"narrowingEscapes\":%d},"
                         "\"results\":[",
                         pass ? "PASS" : "FAIL", proven, total, overbudget, lawproven, lawtotal,
+                        ast.gpu_kernels_proved, ast.gpu_kernels_total,
                         b_ie, b_it, b_se, b_st, ext_cnt, trusted_cnt, narrow_cnt);
                 bool first = true;
                 auto emit_res = [&](const string &rule, const string &lvl, int fi, int ln, int col, const string &msg) {
@@ -2753,6 +2903,7 @@ struct ContractProver {
                     first = false;
                 };
                 for (auto &it : vitems) emit_res(it.rule_id, it.level, it.file, it.line, it.col, it.msg);
+                for (auto &gi : ast.gpu_verdict_items) emit_res(gi.rule, gi.level, gi.file, gi.line, gi.col, gi.msg);
                 for (auto &m : mutants)
                     if (!m.killed)
                         emit_res("goose/mutant/survived", "warning", m.file, m.line, 1, cat("mutant survived: ", m.what));
@@ -2762,6 +2913,9 @@ struct ContractProver {
                 fprintf(cfg.msgs, "  contracts: %d/%d proved (%d vacuous, %d kept, %d unknown)\n",
                         proven, total, vacuous, kept, unknown);
                 fprintf(cfg.msgs, "  laws:      %d/%d proved (%d failed)\n", lawproven, lawtotal, lawfailed);
+                if (ast.gpu_kernels_total > 0)
+                    fprintf(cfg.msgs, "  gpu:       %d/%d kernels proved abortfree + race-free (%d failed)\n",
+                            ast.gpu_kernels_proved, ast.gpu_kernels_total, ast.gpu_kernels_failed);
                 if (bce_sum)
                     fprintf(cfg.msgs, "  bounds:    %d/%d index, %d/%d slice elided\n",
                             b_ie, b_it, b_se, b_st);
