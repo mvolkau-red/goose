@@ -2049,6 +2049,7 @@ struct CodeGen {
         // (e.g. generated TLA+ checkers) into parallel C shards.
         string main_code;
         vector<vector<string>> by_file(ast.sources.size() + 1);
+        vector<vector<vector<ShardSpecRange>>> ranges_by_file(ast.sources.size() + 1);
         vector<int> active_files;
         size_t pos = 0;
         for (auto &st : spectexts) {
@@ -2056,13 +2057,19 @@ struct CodeGen {
             int fidx = st.sp->sf->line.fileidx;
             size_t slot = (fidx >= 0 && (size_t)fidx < ast.sources.size()) ? (size_t)fidx : ast.sources.size();
             auto &parts = by_file[slot];
+            auto &rparts = ranges_by_file[slot];
             if (parts.empty()) {
                 active_files.push_back((int)slot);
                 parts.emplace_back();
+                rparts.emplace_back();
             } else if (parts.back().size() >= max_shard_bytes) {
                 parts.emplace_back();
+                rparts.emplace_back();
             }
-            parts.back().append(code, st.thunk_begin, st.end - st.thunk_begin);
+            size_t off = parts.back().size();
+            size_t len = st.end - st.thunk_begin;
+            parts.back().append(code, st.thunk_begin, len);
+            rparts.back().push_back({ st.sp, off, len });
             pos = st.end;
         }
         if (pos < code.size()) main_code.append(code, pos, code.size() - pos);
@@ -2083,6 +2090,8 @@ struct CodeGen {
         struct RawShard {
             string name;
             string body;
+            int fileidx = -1;
+            vector<ShardSpecRange> specs;
         };
         vector<RawShard> raw_shards;
         raw_shards.reserve(active_files.size() * 2);
@@ -2101,22 +2110,30 @@ struct CodeGen {
             for (auto &c : stem)
                 if (!isalnum((unsigned char)c) && c != '_') c = '_';
             auto &parts = by_file[slot];
+            auto &rparts = ranges_by_file[slot];
             if (parts.size() == 1) {
-                raw_shards.push_back({ std::move(stem), std::move(parts[0]) });
+                raw_shards.push_back({ std::move(stem), std::move(parts[0]), slot, std::move(rparts[0]) });
             } else {
                 for (size_t pi = 0; pi < parts.size(); pi++)
-                    raw_shards.push_back({ cat(stem, "_", pi), std::move(parts[pi]) });
+                    raw_shards.push_back({ cat(stem, "_", pi), std::move(parts[pi]), slot, std::move(rparts[pi]) });
             }
         }
         sp.shards.resize(raw_shards.size());
+        sp.shard_fileidx.resize(raw_shards.size());
+        sp.shard_specs.resize(raw_shards.size());
+        sp.proto_lines.reserve(proto_lines.size());
+        for (auto sv : proto_lines) sp.proto_lines.emplace_back(sv.data(), sv.size());
         auto build_one_shard = [&](size_t idx, vector<uint32_t> &seen, uint32_t &stamp,
                                    vector<uint32_t> &matched) {
             auto &rs = raw_shards[idx];
             string spr;
             collect_protos_with(rs.body, seen, stamp, matched, spr);
+            sp.shard_fileidx[idx] = rs.fileidx;
             if (!spr.empty()) {
+                size_t prefix_len = spr.size() + 1;
+                for (auto &sr : rs.specs) sr.off += prefix_len;
                 string full;
-                full.reserve(spr.size() + rs.body.size() + 2);
+                full.reserve(prefix_len + rs.body.size() + 1);
                 full.append(spr);
                 full.push_back('\n');
                 full.append(rs.body);
@@ -2124,6 +2141,7 @@ struct CodeGen {
             } else {
                 sp.shards[idx] = { std::move(rs.name), std::move(rs.body) };
             }
+            sp.shard_specs[idx] = std::move(rs.specs);
         };
         if (raw_shards.size() >= 4) {
             unsigned nt = std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
@@ -2149,6 +2167,171 @@ struct CodeGen {
                 build_one_shard(idx, proto_seen, proto_stamp, matched_protos);
         }
         return sp;
+    }
+
+    // Specs kept by MergeSpecs that stand in for >= 2 merged specializations:
+    // resident incremental mode must not edit them in place (would hijack merged siblings).
+    unordered_set<FnSpec *> merged_reps;
+
+    // Phase 29B: Re-emit one single rechecked FnSpec for resident incremental shard splice.
+    // Returns false if the edit violates frozen ABI/stack/sinfo invariants or introduces a
+    // new C type, extern, prototype, or cross-shard symbol requiring a clean full rebuild.
+    bool EmitSingleSpec(FnSpec *sp, string &fn_code, string &static_data) {
+        if (!sp || !sp->sf || sp->sf->issimd || sp->sf->coro || merged_reps.count(sp)) return false;
+        if (auto it = ernames.find(sp); it != ernames.end() && !it->second.empty()) return false;
+        auto si_it = sinfo.find(sp);
+        if (si_it == sinfo.end()) return false;
+        const auto &cur_si = si_it->second;
+
+        // Pre-validate body against frozen sinfo (ABI, stack depth, callee liveness, globals),
+        // mirroring codegen_frames.h's CollectSpecs scan over RunChildren.
+        bool abi_ok = true;
+        set<TypeExpr *> named_seen;
+        auto check_callee = [&](FnSpec *k) {
+            if (!k || !k->live) { abi_ok = false; return; }
+            auto cit = sinfo.find(k);
+            if (cit == sinfo.end()) { abi_ok = false; return; }
+            const auto &csi = cit->second;
+            if ((csi.needssp && !cur_si.needssp) ||
+                (csi.located && !cur_si.located) ||
+                (csi.readsalltops && !cur_si.readsalltops) ||
+                (csi.hasrf && !cur_si.hasrf)) {
+                abi_ok = false; return;
+            }
+            for (auto g : csi.globals)
+                if (!cur_si.globals.count(g)) { abi_ok = false; return; }
+        };
+        function<void(Node *)> check_abi = [&](Node *x) {
+            if (!abi_ok || !x) return;
+            if (!ast.globals.empty()) {
+                NodeNamedArrays(x, named_seen, [&](VarDef *a, bool length) {
+                    if (length && !cur_si.globals.count(a)) abi_ok = false;
+                });
+                if (!abi_ok) return;
+            }
+            if (x->exprtype && x->exprtype->kind != TY_VOID && x->exprtype->kind != TY_FN &&
+                x->exprtype->kind != TY_GENERIC && NeedsStack(x->exprtype) && !cur_si.needssp) {
+                abi_ok = false; return;
+            }
+            if (auto from = AdtFrom(x); from && NeedsStack(from) && !cur_si.needssp) {
+                abi_ok = false; return;
+            }
+            if (auto c = Is<Call>(x)) {
+                if (c->builtin < 0) check_callee(c->spec);
+                for (auto d : c->dispatch) check_callee(d);
+                for (auto &fs : c->fmtspecs) check_callee(fs.second);
+                if (!abi_ok) return;
+                if (c->spec && c->spec->sf->isextern && c->spec->sf->readsalltops && !cur_si.readsalltops) {
+                    abi_ok = false; return;
+                }
+                if ((c->builtin == B_PRINT || c->builtin == B_EPRINT ||
+                     c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED ||
+                     c->builtin == B_FORMAT) && !cur_si.needssp) {
+                    abi_ok = false; return;
+                }
+                for (auto rt : c->rettypes)
+                    if (NeedsStack(rt) && !cur_si.needssp) { abi_ok = false; return; }
+                if (!c->dispatch.empty() && !cur_si.needssp) {
+                    auto pos = c->dispatcharg;
+                    auto st = CallArgNodes(c, c->dispatch[0]->params.size())[pos]->exprtype;
+                    if (st->kind == TY_REF) st = st->ref->sub;
+                    if (st->kind == TY_ENUM && st->enu->varmode)
+                        for (auto d : c->dispatch)
+                            if (d->argtypes[pos]->kind != TY_REF) { abi_ok = false; return; }
+                }
+            } else if (auto vd = Is<VarDecl>(x)) {
+                for (auto d : vd->defs)
+                    if (d && d->type && d->type->kind != TY_VOID && d->type->kind != TY_FN &&
+                        d->type->kind != TY_GENERIC && NeedsStack(d->type) && !cur_si.needssp) {
+                        abi_ok = false; return;
+                    }
+            } else if (auto al = Is<ArrayLit>(x); al && al->exprtype && al->exprtype->kind == TY_SLICE &&
+                       IsFix(al->exprtype->sub) && !cur_si.needssp) {
+                auto count = LitCount(al);
+                if (count > NATIVE_VALUE_LIMIT / std::max<int64_t>(FixedSize(al->exprtype->sub), 1)) {
+                    abi_ok = false; return;
+                }
+            } else if (auto m = Is<MatchExpr>(x); m && !cur_si.needssp) {
+                for (auto &arm : m->arms)
+                    if (arm.binder && arm.binder->type && NeedsStack(arm.binder->type)) {
+                        abi_ok = false; return;
+                    }
+            } else if (auto id = Is<Ident>(x)) {
+                if (id->vdef && id->vdef->isglobal && id->vdef->type &&
+                    (NeedsStack(id->vdef->type) || IsBytesT(id->vdef->type) || HoldsFatRef(id->vdef->type)) &&
+                    !cur_si.globals.count(id->vdef)) {
+                    abi_ok = false; return;
+                }
+            } else if (auto ret = Is<Return>(x)) {
+                if (!ret->from.empty() && !cur_si.hasrf) { abi_ok = false; return; }
+            }
+            RunChildren(x, check_abi);
+        };
+        if (sp->body) check_abi(sp->body);
+        if (!abi_ok) return false;
+
+        fn_code.clear();
+        static_data.clear();
+        size_t prev_tdecls = tdecls.size();
+        size_t prev_protos = protos.size();
+        size_t prev_externs = usedexterns.size();
+        size_t prev_pdata = pdata.size();
+        size_t prev_data = data.size();
+        size_t prev_specs = spectexts.size();
+        size_t prev_erq = erqueue.size();
+        size_t prev_rq = renderqueue.size();
+        size_t prev_from = fromids.size();
+        auto prev_filerefs = filerefs;
+        auto prev_fileidx_refs = fileidx_refs;
+        auto prev_locrefs = locrefs;
+        string saved_code;
+        saved_code.swap(code);
+        bool emit_ok = true;
+        try {
+            EmitSpec(sp, false);
+        } catch (...) {
+            emit_ok = false;
+        }
+        fn_code.swap(code);
+        code.swap(saved_code);
+        spectexts.resize(prev_specs);
+        // Always roll back shard-local filerefs/locrefs maps so future edits in other shards
+        // never reference a `static` symbol that was only emitted into this shard.
+        filerefs = std::move(prev_filerefs);
+        fileidx_refs = std::move(prev_fileidx_refs);
+        locrefs = std::move(prev_locrefs);
+        if (!emit_ok || tdecls.size() != prev_tdecls || protos.size() != prev_protos ||
+            usedexterns.size() != prev_externs || pdata.size() != prev_pdata ||
+            erqueue.size() != prev_erq || renderqueue.size() != prev_rq ||
+            fromids.size() != prev_from) {
+            tdecls.resize(prev_tdecls);
+            protos.resize(prev_protos);
+            pdata.resize(prev_pdata);
+            data.resize(prev_data);
+            erqueue.resize(prev_erq);
+            renderqueue.resize(prev_rq);
+            return false;
+        }
+        if (data.size() > prev_data) {
+            // Only accept clean single-line `static ` data definitions (string/loc/file literals);
+            // fall back cleanly on any preprocessor directive or non-static global emission.
+            string_view delta(data.data() + prev_data, data.size() - prev_data);
+            size_t p = 0;
+            bool data_ok = true;
+            while (p < delta.size()) {
+                auto nl = delta.find('\n', p);
+                auto end = nl == string_view::npos ? delta.size() : nl + 1;
+                auto ln = delta.substr(p, end - p);
+                p = end;
+                if (ln.empty() || ln[0] == '\n' || ln[0] == '/') { static_data.append(ln); continue; }
+                if (ln.rfind("static ", 0) == 0) { static_data.append(ln); continue; }
+                data_ok = false;
+                break;
+            }
+            data.resize(prev_data);
+            if (!data_ok) return false;
+        }
+        return true;
     }
 
     string extern_protos_text;

@@ -447,12 +447,20 @@ inline bool CanUseTccObjects(const BuildOptions &opts, bool has_native) {
 // GOOSE_HOME/build/obj/ + parallel compilation of changed shards (or in-process
 // TinyCC TCC_OUTPUT_OBJ + TCC_OUTPUT_EXE under --fast on Linux & Windows),
 // followed by a single fast link.
+struct ResidentLinkInfo {
+    bool valid = false;
+    string runtime_obj;
+    string main_obj;
+    vector<string> shard_objs;
+};
+
 inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &sp,
                                   const string &builddir, Toolchain &tc,
                                   const function<bool()> &ensure_tc,
                                   const BuildOptions &opts, FILE *msgs,
                                   const vector<string> &nativersps, const string &output,
-                                  const string &tcc_libpath, BuildTimings *timings = nullptr) {
+                                  const string &tcc_libpath, BuildTimings *timings = nullptr,
+                                  ResidentLinkInfo *res_info = nullptr) {
     auto t_hash0 = chrono::steady_clock::now();
     bool use_tcc_obj = CanUseTccObjects(opts, !nativersps.empty());
 
@@ -664,6 +672,15 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                     if (CompileJitExecutable("", objects, tcc_libpath, exe, opts.debug, builddir, exe_err)) {
                         if (timings)
                             timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
+                        if (res_info) {
+                            res_info->valid = true;
+                            res_info->runtime_obj = rtobj;
+                            res_info->main_obj = jobs[0].objpath;
+                            res_info->shard_objs.clear();
+                            res_info->shard_objs.reserve(sp.shards.size());
+                            for (size_t si = 0; si < sp.shards.size(); si++)
+                                res_info->shard_objs.push_back(jobs[si + 1].objpath);
+                        }
                         fprintf(msgs, "built %s\n", exe.c_str());
                         return 0;
                     }

@@ -19,8 +19,8 @@
 
 namespace goose {
 
-GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
-    BindExpansionNames(ast);
+GOOSE_IMPL void ResolveTypeNames(Ast &ast, size_t start_type) {
+    if (start_type == 0) BindExpansionNames(ast);
     // Once per name as written, however many nodes share its detail (a
     // `const` copy, an alias's uses): `detail` is that detail. Reported in
     // the order of the source at the end, rather than of the steps below.
@@ -59,7 +59,8 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
     // Classify every parsed name that is not an alias use. A name's detail
     // may be shared with a `const` copy of its node (Ast::ConstOf), which is
     // classified on its own, so the arguments are copied out of it.
-    for (auto t : ast.alltypes) {
+    for (size_t ti = start_type; ti < ast.alltypes.size(); ti++) {
+        auto t = ast.alltypes[ti];
         if (t->kind != TY_UNRESOLVED) continue;
         auto nm = t->named;
         if (nm->barevariant) continue; // `.Variant { ... }` resolves strictly as expected-enum variant.
@@ -185,13 +186,14 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
             default: break;
         }
     };
-    for (auto a : ast.aliases) checkaliases(a->type);
+    if (start_type == 0) for (auto a : ast.aliases) checkaliases(a->type);
 
     // Substitute alias uses: the use-site node becomes a copy of the target
     // type (sharing its detail), keeping its own source line for diagnostics.
     // A `..` on the use gets a fresh detail with the flag set instead. Either
     // way the node is marked as an alias use (TypeExpr::aliasuse).
-    for (auto t : ast.alltypes) {
+    for (size_t ti = start_type; ti < ast.alltypes.size(); ti++) {
+        auto t = ast.alltypes[ti];
         if (t->kind != TY_UNRESOLVED || t->named->barevariant) continue;
         auto use = t->named;
         // The use names the alias, whatever else it says wrongly.
@@ -243,7 +245,8 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast) {
     }
 
     // Variant lookup runs last, when every ADT name is resolved.
-    for (auto t : ast.alltypes) {
+    for (size_t ti = start_type; ti < ast.alltypes.size(); ti++) {
+        auto t = ast.alltypes[ti];
         if (t->kind != TY_VARIANT) continue;
         auto adt = t->var->adt;
         if (adt->kind == TY_STRUCT && adt->struc->st->unknown) {

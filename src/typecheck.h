@@ -112,6 +112,7 @@ struct TypeCheck {
     TypePairCache cancontain, reachesthrough;
     bool library = false;   // Built for a C host (--header): fn main() is optional.
     bool nomain = false;    // Checking only: a file without fn main() is checked on its own.
+    bool skip_unreached = false; // Internal #run/comptime sub-compiles skip unused stdlib checks.
 
     // (Val, the checked value of an expression, lives in ast.h: node Check
     // overrides return it.)
@@ -3397,9 +3398,157 @@ struct TypeCheck {
     // (RequireAssigned).
     set<VarDef *> failedglobals;
 
-    TypeCheck(Ast &_ast, bool _library = false, bool _nomain = false) : ast(_ast), library(_library), nomain(_nomain) {
-        // A checked program records values for about two thirds as many
-        // nodes as it parsed to, clones included, so this is the size the
+    bool recheck_single = false;
+    bool recheck_mutated_callee = false;
+
+    struct SingleSpecTag {};
+    TypeCheck(SingleSpecTag, Ast &_ast) : ast(_ast), recheck_single(true) {
+        nodevals.reserve(256);
+        temproot = ast.NewVarDef();
+        temproot->name = "<temporary>";
+        temproot->istemp = true;
+        temproot->depth = INT32_MAX;
+        fntype = ast.NewType(TY_FN, Line {});
+        fntype->fn = ast.NewDetail<TypeFn>();
+        u8slice = ast.SliceOf(ast.inttypes[IS_U8], Line {});
+        cu8slice = ast.ConstOf(u8slice);
+        nulltype = ast.RefTo(ast.voidtype, Line {}, true);
+        Frame f;
+        frames.push_back(f);
+        globalsdone = true;
+    }
+
+    // Phase 29B: Re-typecheck a single non-generic, single-spec function body in place
+    // against its existing specialization signature & roots, verifying its caller-visible
+    // FnRecord summary and global instantiation counts are unchanged.
+    RecheckStatus RecheckSingleSpec(FnSpec *sp, Block *new_body) {
+        if (!sp || !sp->sf || !new_body || sp->inprogress || sp->incycle || sp->failed ||
+            sp->hasdefer || sp->sf->ispure || !sp->litparams.empty() ||
+            !sp->envreads.empty() || !sp->envexits.empty() || !sp->outerexits.empty())
+            return RECHECK_FALLBACK;
+        // Reject bodies introducing nested fns, closures, comptime, defer, or parallel/simd loops.
+        bool complex = false;
+        function<void(Node *)> check_simple = [&](Node *x) {
+            if (complex || !x) return;
+            switch (x->nkind) {
+                case NK_FnDecl: case NK_FunVal: case NK_ConstFor: case NK_ConstIf:
+                case NK_ConstAssert: case NK_StructDecl: case NK_EnumDecl:
+                case NK_Yield: case NK_Defer:
+                    complex = true; return;
+                case NK_ForLoop: {
+                    auto fl = static_cast<ForLoop *>(x);
+                    if (fl->simd) { complex = true; return; }
+                    break;
+                }
+                default: break;
+            }
+            x->Children(check_simple);
+        };
+        check_simple(new_body);
+        if (complex) return RECHECK_FALLBACK;
+
+        // Snapshot existing spec summary & AST instantiation counts.
+        auto old_body = sp->body;
+        auto old_params = sp->params;
+        auto old_rets = sp->rets;
+        auto old_retsknown = sp->retsknown;
+        auto old_record = sp->record;
+        auto old_needs = sp->needs;
+        auto old_hasdefer = sp->hasdefer;
+        auto old_fillslinear = sp->fillslinear;
+        auto old_storesout = sp->storesout;
+        auto old_relnamedresult = sp->relnamedresult;
+        auto old_envreads = sp->envreads;
+        auto old_envexits = sp->envexits;
+        auto old_outerexits = sp->outerexits;
+        auto old_classroots = sp->classroots;
+        auto prev_fnspecs = ast.fnspecs.size();
+        auto prev_structinsts = ast.structinsts.size();
+        auto prev_enuminsts = ast.enuminsts.size();
+        auto prev_errs = ast.errors.size();
+
+        auto restore = [&]() {
+            sp->body = old_body;
+            sp->params = std::move(old_params);
+            sp->rets = std::move(old_rets);
+            sp->retsknown = old_retsknown;
+            sp->record = std::move(old_record);
+            sp->needs = std::move(old_needs);
+            sp->hasdefer = old_hasdefer;
+            sp->fillslinear = old_fillslinear;
+            sp->storesout = old_storesout;
+            sp->relnamedresult = old_relnamedresult;
+            sp->envreads = std::move(old_envreads);
+            sp->envexits = std::move(old_envexits);
+            sp->outerexits = std::move(old_outerexits);
+            sp->classroots = std::move(old_classroots);
+            sp->inprogress = false;
+            sp->failed = false;
+            sp->stale = false;
+        };
+
+        sp->body = new_body;
+        sp->params.clear();
+        sp->record = FnRecord {};
+        sp->needs.clear();
+        sp->hasdefer = false;
+        sp->fillslinear = false;
+        sp->storesout = false;
+        sp->relnamedresult = false;
+        sp->envreads.clear();
+        sp->envexits.clear();
+        sp->outerexits.clear();
+        sp->classroots.clear();
+
+        bool ok = CheckRoot([&] { CheckSpecBodyOnce(sp, nullptr, sp->sf->line, nullptr); });
+        bool same_insts = ast.fnspecs.size() == prev_fnspecs &&
+                          ast.structinsts.size() == prev_structinsts &&
+                          ast.enuminsts.size() == prev_enuminsts;
+        if (!ok || ast.errors.size() > prev_errs) {
+            restore();
+            // If partial checking mutated global instantiation tables, force a clean full rebuild
+            // rather than retaining polluted specs in the resident AST.
+            return same_insts ? RECHECK_ERROR : RECHECK_FALLBACK;
+        }
+        // Soundness gates: no new specializations/types instantiated and identical caller-visible summary.
+        auto same_shrinks = [&]() {
+            if (sp->record.shrinkorders.size() != old_record.shrinkorders.size()) return false;
+            for (size_t i = 0; i < sp->record.shrinkorders.size(); i++) {
+                auto &a = sp->record.shrinkorders[i], &b = old_record.shrinkorders[i];
+                if (a.param != b.param || a.external != b.external || a.before != b.before ||
+                    a.kills != b.kills || ((a.bound != nullptr) != (b.bound != nullptr)) ||
+                    (a.bound && !TypeEq(a.bound, b.bound))) return false;
+            }
+            return true;
+        };
+        auto same_bev = [&]() {
+            if (sp->record.bodyevents.size() != old_record.bodyevents.size()) return false;
+            for (size_t i = 0; i < sp->record.bodyevents.size(); i++) {
+                auto &a = sp->record.bodyevents[i], &b = old_record.bodyevents[i];
+                if (a.container != b.container || a.root != b.root || a.src != b.src ||
+                    a.exact != b.exact || a.classread != b.classread) return false;
+            }
+            return true;
+        };
+        bool same_rets = TypeArgsEq(sp->rets, old_rets);
+        bool same_rec = same_rets && SameRecord(sp->record, old_record, sp) &&
+                        same_shrinks() && same_bev() &&
+                        !recheck_mutated_callee && growconflicts.empty() && litchecks.empty() &&
+                        sp->needs == old_needs &&
+                        sp->hasdefer == old_hasdefer &&
+                        sp->fillslinear == old_fillslinear &&
+                        sp->storesout == old_storesout &&
+                        sp->relnamedresult == old_relnamedresult &&
+                        sp->envreads.empty() && sp->envexits.empty() && sp->outerexits.empty();
+        if (!same_insts || !same_rec) {
+            restore();
+            return RECHECK_FALLBACK;
+        }
+        return RECHECK_OK;
+    }
+
+    TypeCheck(Ast &_ast, bool _library = false, bool _nomain = false, bool _skip_unreached = false)
+        : ast(_ast), library(_library), nomain(_nomain), skip_unreached(_skip_unreached) {
         // Per-body entries are recycled on BodyScope exit, so nodevals stays L1-sized.
         nodevals.reserve(256);
         temproot = ast.NewVarDef();
@@ -3447,6 +3596,7 @@ struct TypeCheck {
             for (auto &v : en->variants)
                 for (auto &fld : v.fields)
                     if (fld.type) TypeParamSizes(fld.type, en->generics);
+        if (!ast.keep_parsed_bodies && !ast.exemplars) MarkSingleRefFunctions();
         CheckRoots();
     }
 
@@ -3511,9 +3661,16 @@ struct TypeCheck {
         // reusable where it could be).
         // Errors these produce are real; a lack of errors is weaker than for
         // reached code, since no call-site facts were available.
-        for (size_t i = 0; i < ast.functions.size(); i++) {
-            auto sf = ast.functions[i];
-            CheckRoot([&] { CheckUnreached(sf); });
+        if (!skip_unreached) {
+            for (size_t i = 0; i < ast.functions.size(); i++) {
+                auto sf = ast.functions[i];
+                if (sf->isthread || sf->isnested || sf->brokensig || sf->isextern) continue;
+                bool checked = false;
+                for (auto sp : sf->specs) if (!sp->layoutcheck) { checked = true; break; }
+                if (checked) continue;
+                if (ast.StdlibFile(sf->line.fileidx) || ast.FetchedOrBuiltinFile(sf->line.fileidx)) continue;
+                CheckRoot([&] { CheckUnreached(sf); });
+            }
         }
         auto exportcount = 0;
         for (auto sf : ast.functions) {
@@ -3530,6 +3687,7 @@ struct TypeCheck {
                     if (!sp->failed) CheckRoot([&] { CheckThreadGlobals(sp); });
         if (library && !exportcount)
             throw CompileError { "--header and --shared require at least one export fn" };
+        CheckStructInvariants();
         FinishFrames();
         CheckRoot([&] { CheckGlobalShrinks(); });
         CheckRoot([&] { CheckLinkReuse(); });
@@ -3540,6 +3698,231 @@ struct TypeCheck {
         CheckRoot([&] { ReportUnsentQueues(); });
         CheckRoot([&] { CheckDefers(); });
         if (ast.exemplars) CheckExemplars();
+    }
+
+    // Phase 29B: Provably single-specialization functions (BFS rooted at `main()` over unique-name,
+    // non-generic, non-recursive, non-exported, non-coro functions referenced at most once outside
+    // `const for`, globals, struct defaults/invariants, and top-level asserts) may borrow `sf->body`
+    // directly for their sole specialization without cloning.
+    void MarkSingleRefFunctions() {
+        if (ast.functions.size() < 4) return;
+        unordered_map<string_view, int> name_count;
+        unordered_map<string_view, SFunction *> unique_fn;
+        name_count.reserve(ast.functions.size() * 2);
+        unique_fn.reserve(ast.functions.size() * 2);
+        for (auto sf : ast.functions) {
+            if (!sf) continue;
+            int &c = name_count[sf->name];
+            c++;
+            if (c == 1) unique_fn[sf->name] = sf;
+            else unique_fn.erase(sf->name);
+        }
+        // For each unique-name function: count references across the whole program and record its sole caller.
+        unordered_map<string_view, uint8_t> refs;
+        unordered_map<string_view, SFunction *> sole_caller;
+        refs.reserve(unique_fn.size() * 2);
+        for (auto &[nm, sf] : unique_fn)
+            if (!sf->isextern) refs.emplace(nm, 0);
+
+        int in_cfor = 0;
+        SFunction *cur_owner = nullptr; // nullptr = non-function context (globals, struct defaults, etc.)
+        auto note_ref = [&](string_view nm, bool direct_call) {
+            auto it = refs.find(nm);
+            if (it == refs.end() || it->second >= 2) return;
+            if (!direct_call || in_cfor || !cur_owner) {
+                it->second = 2;
+                sole_caller.erase(nm);
+            } else {
+                it->second = (uint8_t)min(2, (int)it->second + 1);
+                if (it->second == 1) sole_caller[nm] = cur_owner;
+                else sole_caller.erase(nm);
+            }
+        };
+        function<void(Node *)> scan = [&](Node *x) {
+            if (!x) return;
+            switch (x->nkind) {
+                case NK_Call: {
+                    auto c = static_cast<Call *>(x);
+                    if (auto id = Is<Ident>(c->callee)) {
+                        note_ref(id->name, true);
+                    } else if (auto d = Is<Dot>(c->callee)) {
+                        note_ref(d->name, true);
+                        scan(d->obj);
+                    } else {
+                        scan(c->callee);
+                    }
+                    for (auto a : c->args) scan(a);
+                    return;
+                }
+                case NK_Ident: note_ref(static_cast<Ident *>(x)->name, false); return;
+                case NK_Dot: {
+                    auto d = static_cast<Dot *>(x);
+                    note_ref(d->name, false);
+                    scan(d->obj);
+                    return;
+                }
+                case NK_ConstFor:
+                case NK_FunVal:
+                case NK_FnDecl:
+                case NK_While:
+                case NK_ForLoop:
+                case NK_LoopExpr:
+                    in_cfor++;
+                    x->Children(scan);
+                    in_cfor--;
+                    return;
+                default:
+                    x->Children(scan);
+                    return;
+            }
+        };
+        for (auto g : ast.globals)
+            for (auto init : g->inits) scan(init);
+        for (auto ca : ast.top_const_asserts) if (ca) scan(ca->cond);
+        for (auto st : ast.structs) {
+            if (!st) continue;
+            for (auto &fld : st->fields) if (fld.defaultval) scan(fld.defaultval);
+            for (auto cr : st->const_requires) scan(cr);
+            for (auto inv : st->invariants) scan(inv);
+        }
+        for (auto sf : ast.functions) {
+            if (!sf) continue;
+            cur_owner = nullptr;
+            for (auto &p : sf->params) if (p.defaultval) scan(p.defaultval);
+            for (auto cr : sf->const_requires) scan(cr);
+            for (auto rq : sf->requires_) scan(rq);
+            for (auto eq : sf->ensures_) scan(eq);
+            if (!sf->body) continue;
+            cur_owner = sf;
+            scan(sf->body);
+        }
+        auto eligible = [&](SFunction *sf) -> bool {
+            return sf && !sf->isextern && !sf->isexport && !sf->isrec && !sf->isthread &&
+                   !sf->iscoro && !sf->coro && !sf->isnested && !sf->IsGeneric() && sf->body &&
+                   sf->name != "format" && unique_fn.count(sf->name) > 0;
+        };
+        // Unreferenced eligible functions can only ever be checked once (by CheckUnreached).
+        unordered_map<SFunction *, vector<SFunction *>> tree_children;
+        for (auto &[nm, sf] : unique_fn) {
+            if (!eligible(sf)) continue;
+            auto rit = refs.find(nm);
+            if (rit == refs.end()) continue;
+            if (rit->second == 0) sf->single_ref_safe = true;
+            else if (rit->second == 1) {
+                auto cit = sole_caller.find(nm);
+                if (cit != sole_caller.end() && cit->second && cit->second != sf)
+                    tree_children[cit->second].push_back(sf);
+            }
+        }
+        // BFS from `main()` (guaranteed single specialization): every unique-name eligible function
+        // whose sole syntactic reference lives inside a provably single-spec caller is provably single-spec.
+        auto mainsf = ast.MainFunction();
+        if (mainsf && eligible(mainsf)) {
+            vector<SFunction *> q = { mainsf };
+            mainsf->single_ref_safe = true;
+            for (size_t qi = 0; qi < q.size(); qi++) {
+                auto it = tree_children.find(q[qi]);
+                if (it == tree_children.end()) continue;
+                for (auto ch : it->second) {
+                    if (!ch->single_ref_safe) {
+                        ch->single_ref_safe = true;
+                        q.push_back(ch);
+                    }
+                }
+            }
+        }
+    }
+
+    // Typecheck `sealed struct ... invariant P` clauses once per concrete instantiation
+    // against an implicit read-only `self: const S&` parameter (Phase 29A).
+    void CheckStructInvariants() {
+        for (size_t idx = 0; idx < ast.structinsts.size(); idx++) {
+            auto inst = ast.structinsts[idx];
+            auto st = inst->st;
+            if (!st || st->invariants.empty() || inst->failed || !inst->invariants.empty()) continue;
+            CheckRoot([&] {
+                auto self_t = ast.StructOf(st, inst->args, st->line);
+                self_t->struc->inst = inst;
+                self_t->cq = true;
+                auto self_ref = ast.RefTo(self_t, st->line, false);
+                vector<pair<string_view, TypeExpr *>> bindings;
+                BindGenerics(st->generics, inst->args, "struct", st->name, st->line, bindings);
+                PushScope(SK_BLOCK);
+                auto vd = ast.NewVarDef();
+                vd->name = ast.Intern("self");
+                vd->line = st->line;
+                vd->type = self_ref;
+                vd->isparam = true;
+                vd->assigned = true;
+                vd->depth = CurDepth();
+                vars.push_back(vd);
+                inst->inv_self = vd;
+                WithBindings(bindings, [&]() {
+                    // Rewrite `self` (`NK_SelfLit`) inside struct invariants to `Ident("self")`
+                    // referencing `inst->inv_self` so normal Dot/TypeCheck/Z3 handle it uniformly.
+                    function<Node *(Node *)> fix_self = [&](Node *x) -> Node * {
+                        if (!x) return nullptr;
+                        if (x->nkind == NK_SelfRef) return ast.New<Ident>(x->line, ast.Intern("self"));
+                        if (auto d = Is<Dot>(x)) d->obj = fix_self(d->obj);
+                        else if (auto b = Is<Binary>(x)) { b->left = fix_self(b->left); b->right = fix_self(b->right); }
+                        else if (auto u = Is<Unary>(x)) u->child = fix_self(u->child);
+                        else if (auto ac = Is<AsCast>(x)) ac->child = fix_self(ac->child);
+                        else if (auto ix = Is<Index>(x)) { ix->obj = fix_self(ix->obj); ix->idx = fix_self(ix->idx); }
+                        else if (auto ie = Is<IfExpr>(x)) {
+                            ie->cond = fix_self(ie->cond);
+                            ie->thenb = static_cast<Block *>(fix_self(ie->thenb));
+                            if (ie->elseb) ie->elseb = fix_self(ie->elseb);
+                        } else if (auto cl = Is<Call>(x)) {
+                            cl->callee = fix_self(cl->callee);
+                            for (auto &a : cl->args) a = fix_self(a);
+                        } else if (auto bl = Is<Block>(x)) {
+                            for (auto &s : bl->stmts) s = fix_self(s);
+                            if (bl->tail) bl->tail = fix_self(bl->tail);
+                        } else if (auto sl = Is<SliceExpr>(x)) {
+                            sl->obj = fix_self(sl->obj);
+                            if (sl->lo) sl->lo = fix_self(sl->lo);
+                            if (sl->hi) sl->hi = fix_self(sl->hi);
+                        } else if (auto al = Is<ArrayLit>(x)) {
+                            for (auto &el : al->elems) el = fix_self(el);
+                            if (al->fillval) al->fillval = fix_self(al->fillval);
+                            if (al->fillcount) al->fillcount = fix_self(al->fillcount);
+                        } else if (auto st = Is<StructLit>(x)) {
+                            for (auto &fi : st->inits) fi.val = fix_self(fi.val);
+                        } else if (auto is = Is<IsExpr>(x)) {
+                            is->expr = fix_self(is->expr);
+                        } else if (auto me = Is<MatchExpr>(x)) {
+                            me->scrutinee = fix_self(me->scrutinee);
+                            for (auto &arm : me->arms) {
+                                if (arm.guard) arm.guard = fix_self(arm.guard);
+                                arm.body = fix_self(arm.body);
+                            }
+                        } else if (auto vd = Is<VarDecl>(x)) {
+                            for (auto &in : vd->inits) in = fix_self(in);
+                        } else if (auto re = Is<RangeExpr>(x)) {
+                            re->lo = fix_self(re->lo);
+                            re->hi = fix_self(re->hi);
+                        } else if (auto su = Is<StructUpdate>(x)) {
+                            su->base = fix_self(su->base);
+                            for (auto &fi : su->inits) fi.val = fix_self(fi.val);
+                        } else if (auto te = Is<TryExpr>(x)) {
+                            te->expr = fix_self(te->expr);
+                            if (te->dflt) te->dflt = fix_self(te->dflt);
+                        } else if (auto si = Is<StrInterp>(x)) {
+                            for (auto &h : si->holes) h = fix_self(h);
+                        }
+                        return x;
+                    };
+                    for (auto raw : st->invariants) {
+                        auto cl = fix_self(raw->Clone(ast));
+                        auto v = CheckValue(cl, ast.booltype);
+                        if (!v.type || v.type->kind != TY_BOOL)
+                            Error(cl->line, "struct invariant must be bool");
+                        inst->invariants.push_back(cl);
+                    }
+                });
+                PopScope();
+            });
+        }
     }
 
     // Two parameter classes of one activation are one array where some

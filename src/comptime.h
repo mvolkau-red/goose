@@ -598,7 +598,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     if (!cached && env.cacheonly) return "";   // Not run yet: no declarations from it, no error.
     if (!cached) {
         ResolveTypeNames(sub);
-        if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+        if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
         if (!sub.errors.empty()) fail("the program this #run runs has errors");
         // Pure when everything main calls is: the generator can read no file, so the files
         // in the entry are none and the key is complete.
@@ -820,7 +820,7 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
         ParseProgram(sub, vpath, env.stdlibdirs, DirOf(env.exe),
                      [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
         if (sub.errors.empty()) ResolveTypeNames(sub);
-        if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+        if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
         Purity pu(sub);
         bool pureprog = false;
         if (sub.errors.empty()) {
@@ -1449,7 +1449,7 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
     ParseProgram(sub, vpath, stdlibdirs, DirOf(exe),
                  [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
     if (sub.errors.empty()) ResolveTypeNames(sub);
-    if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+    if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
     if (!sub.errors.empty()) {
         report(sites[0].line, "@const_check program failed to compile");
         return;
@@ -1529,7 +1529,7 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
     ParseProgram(sub, vpath, stdlibdirs, DirOf(exe),
                  [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
     if (sub.errors.empty()) ResolveTypeNames(sub);
-    if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+    if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
     if (!sub.errors.empty()) {
         Diagnostic d;
         d.message = d.text = "error: expect test harness failed to compile";
@@ -1626,7 +1626,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         if (env.cacheonly && !have_cached) continue;
         if (!have_cached) {
             if (sub.errors.empty()) ResolveTypeNames(sub);
-            if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+            if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
             if (!sub.errors.empty()) {
                 Diagnostic d;
                 d.where = LocOf(rq.line);
@@ -1783,7 +1783,7 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
     sub.sink = ast.sink;
     ParseProgram(sub, codemod_path, env.stdlibdirs, DirOf(env.exe));
     if (sub.errors.empty()) ResolveTypeNames(sub);
-    if (sub.errors.empty()) TypeCheckProgram(sub, false, false);
+    if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
     if (!sub.errors.empty()) {
         fprintf(stderr, "error: codemod failed to compile: %s\n", codemod_path.c_str());
         return 1;

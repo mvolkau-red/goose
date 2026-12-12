@@ -277,6 +277,19 @@ GOOSE_IMPL void CodeGen::MergeSpecs() {
             if (!keep(u)) gone.insert(spectexts[u].names.begin(), spectexts[u].names.end());
         erase_if(mapfns, [&](auto &f) { return gone.count(f.first) > 0; });
     }
+    // Keep sinfo/ernames aligned with merged-away specs so incremental single-spec
+    // re-emission calls the surviving kept function rather than a dropped duplicate,
+    // and mark kept representatives so resident dev mode never edits them in place.
+    for (auto u : cands) {
+        if (keep(u)) continue;
+        auto &st = spectexts[u];
+        auto &kv = spectexts[kept[group[u]]];
+        merged_reps.insert(kv.sp);
+        if (!kv.names.empty()) {
+            if (!st.er) sinfo[st.sp].cname = kv.names[0];
+            else ernames[st.sp] = kv.names[0];
+        }
+    }
     spectexts = std::move(keptspecs);
 }
 

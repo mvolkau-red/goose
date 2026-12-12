@@ -6,8 +6,13 @@
 
 namespace goose {
 
-void TypeCheckProgram(Ast &ast, bool library, bool nomain) {
-    TypeCheck tc(ast, library, nomain);
+void TypeCheckProgram(Ast &ast, bool library, bool nomain, bool skip_unreached) {
+    TypeCheck tc(ast, library, nomain, skip_unreached);
+}
+
+RecheckStatus RecheckSingleFnSpec(Ast &ast, FnSpec *sp, Block *new_body) {
+    TypeCheck tc(TypeCheck::SingleSpecTag {}, ast);
+    return tc.RecheckSingleSpec(sp, new_body);
 }
 
 void ResetTypeCheckState(Ast &ast) {
@@ -18,7 +23,11 @@ void ResetTypeCheckState(Ast &ast) {
         if (t->ix) t->ix->arr = nullptr;
     }
     for (auto g : ast.globals) g->defs.clear();
-    for (auto sf : ast.functions) sf->specs.clear();
+    for (auto sf : ast.functions) {
+        sf->specs.clear();
+        sf->single_ref_safe = false;
+        sf->body_borrowed = false;
+    }
     for (auto st : ast.structs) st->insts.clear();
     for (auto en : ast.enums) en->insts.clear();
     for (auto i : ast.structinsts) delete i;

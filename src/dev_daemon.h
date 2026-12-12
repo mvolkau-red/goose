@@ -1,0 +1,407 @@
+// Phase 29B: Resident Incremental Dev Compiler (`goose dev`).
+// Keeps the compiled Ast, CodeGen, ShardedProgram, and cached libtcc object paths
+// in RAM inside `goose dev`. On a 1-file body-only edit (identical lexical interface
+// hash and identical callee FnRecord effect summary), re-parses, re-typechecks,
+// re-emits, and libtcc-compiles ONLY the edited function/shard (~15-30 ms on 96k LOC),
+// falling back cleanly to a full in-process rebuild on any interface or summary change.
+#pragma once
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace goose {
+
+struct ResidentDevCapture {
+    bool active = false;
+    bool valid = false;
+    unique_ptr<Ast> ast;
+    unique_ptr<CodeGen> cg;
+    ShardedProgram sharded;
+    ResidentLinkInfo link_info;
+    string builddir;
+    string tcc_libpath;
+    bool has_native_pkgs = false;
+
+    void CleanupResObjs() {
+        for (auto &o : link_info.shard_objs) {
+            if (o.find("/res_shard_") != string::npos) {
+                std::error_code rmec;
+                filesystem::remove(filesystem::path(o), rmec);
+            }
+        }
+    }
+
+    ~ResidentDevCapture() { CleanupResObjs(); }
+
+    void Clear() {
+        CleanupResObjs();
+        valid = false;
+        cg.reset();
+        ast.reset();
+        sharded = ShardedProgram {};
+        link_info = ResidentLinkInfo {};
+        builddir.clear();
+        tcc_libpath.clear();
+        has_native_pkgs = false;
+    }
+};
+
+static thread_local ResidentDevCapture *g_resident_capture = nullptr;
+
+struct ResidentDevSession {
+    string exe;
+    string target;
+    bool hot_shared = false;
+    ResidentDevCapture cap;
+
+    struct TrackedFile {
+        int fileidx = -1;
+        string path;
+        string abs_path;
+        string norm_path;
+        uint64_t mtime = 0;
+        uint64_t fsize = 0;
+        string source;
+        uint64_t iface_hash = 0;
+        vector<FnBodySpan> spans;
+    };
+
+    static string NormPath(const string &p) {
+        auto s = ForwardSlashes(AbsolutePath(p));
+        #ifdef _WIN32
+            for (auto &ch : s) ch = (char)tolower((unsigned char)ch);
+        #endif
+        return s;
+    }
+
+    static bool FileStamp(const string &p, uint64_t &mt, uint64_t &sz) {
+        std::error_code ec;
+        auto wt = filesystem::last_write_time(p, ec);
+        if (ec) return false;
+        auto fsz = filesystem::file_size(p, ec);
+        if (ec) return false;
+        mt = (uint64_t)wt.time_since_epoch().count();
+        sz = (uint64_t)fsz;
+        return true;
+    }
+    vector<TrackedFile> files;
+    deque<unique_ptr<string>> pinned_sources; // Keeps edited source buffers alive for AST string_views.
+    unordered_map<string, string> proto_by_cname;
+    uint64_t edit_seq = 0;
+
+    static string ExtractCNameFromProto(string_view ln) {
+        auto lp = ln.find('(');
+        if (lp == string_view::npos || lp == 0) return {};
+        size_t ne = lp;
+        while (ne > 0 && ln[ne - 1] == ' ') ne--;
+        size_t ns = ne;
+        while (ns > 0 && (isalnum((unsigned char)ln[ns - 1]) || ln[ns - 1] == '_')) ns--;
+        return ns < ne ? string(ln.substr(ns, ne - ns)) : string();
+    }
+
+    void IndexSession() {
+        files.clear();
+        proto_by_cname.clear();
+        if (!cap.valid || !cap.ast || !cap.cg) return;
+        for (size_t fi = 0; fi < cap.ast->sources.size(); fi++) {
+            auto &src_entry = cap.ast->sources[fi];
+            if (src_entry.first.empty() || src_entry.first[0] == '<' || !src_entry.second) continue;
+            TrackedFile tf;
+            tf.fileidx = (int)fi;
+            tf.path = src_entry.first;
+            tf.abs_path = AbsolutePath(src_entry.first);
+            tf.norm_path = NormPath(src_entry.first);
+            FileStamp(tf.abs_path, tf.mtime, tf.fsize);
+            tf.source = *src_entry.second;
+            tf.iface_hash = ScanFileInterface(tf.source, tf.path, tf.spans);
+            files.push_back(std::move(tf));
+        }
+        for (auto &ln : cap.sharded.proto_lines) {
+            auto cn = ExtractCNameFromProto(ln);
+            if (!cn.empty()) proto_by_cname.emplace(std::move(cn), ln);
+        }
+    }
+
+    // Run a full in-process `--fast --no-z3` build, capturing Ast/CodeGen/ShardedProgram.
+    int FullBuild(const string &out_bin, int (*run_main)(int, char **)) {
+        cap.Clear();
+        cap.active = !hot_shared;
+        vector<string> sargs = { exe, "build", "--fast", "--no-z3", "-O0" };
+        if (hot_shared) sargs.push_back("--shared");
+        sargs.push_back("-o");
+        sargs.push_back(out_bin);
+        sargs.push_back(target);
+        vector<char *> argv;
+        argv.reserve(sargs.size());
+        for (auto &s : sargs) argv.push_back(s.data());
+
+        ResidentDevCapture *prev = g_resident_capture;
+        g_resident_capture = cap.active ? &cap : nullptr;
+        int rc = run_main((int)argv.size(), argv.data());
+        g_resident_capture = prev;
+        cap.active = false;
+        if (rc == 0 && cap.valid) IndexSession();
+        return rc;
+    }
+
+    // Collect any missing function prototypes referenced by `new_code` that aren't yet in `shard_body`.
+    void CollectMissingProtos(string_view new_code, string_view shard_body, string &extra_protos) const {
+        if (proto_by_cname.empty()) return;
+        set<string> added;
+        const char *s = new_code.data();
+        size_t i = 0, n = new_code.size();
+        while (i < n) {
+            unsigned char c = (unsigned char)s[i];
+            if (c == '"') {
+                i++;
+                while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+                if (i < n) i++;
+                continue;
+            }
+            if (isalpha(c) || c == '_') {
+                size_t st = i++;
+                while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
+                size_t len = i - st;
+                if ((i < n && s[i] == '(') ||
+                    (len >= 3 && s[st] == 'g' && s[st + 1] == 's' && s[st + 2] == '_')) {
+                    string name(s + st, len);
+                    auto it = proto_by_cname.find(name);
+                    if (it != proto_by_cname.end() && !added.count(name) &&
+                        shard_body.find(it->second) == string_view::npos) {
+                        added.insert(name);
+                        extra_protos.append(it->second);
+                    }
+                }
+            } else i++;
+        }
+    }
+
+    double last_scan_ms = 0, last_ptc_ms = 0, last_cg_ms = 0, last_cc_ms = 0, last_link_ms = 0;
+
+    // Result: 0 = ok, 1 = syntax/type error (keep old exe), -1 = need full rebuild.
+    int TryIncrementalRebuild(const string &out_bin, const string &changed_hint = {}) {
+        last_scan_ms = last_ptc_ms = last_cg_ms = last_cc_ms = last_link_ms = 0;
+        auto t_start = chrono::steady_clock::now();
+        auto ms_since = [](auto t0) {
+            return chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
+        };
+        if (hot_shared || !cap.valid || !cap.ast || !cap.cg || !cap.link_info.valid ||
+            cap.has_native_pkgs || !cap.ast->gpu_reqs.empty())
+            return -1;
+
+        // Detect which tracked file(s) changed on disk (fast-path single hinted file when known,
+        // otherwise stat() first so unchanged files are never read from disk).
+        int changed_idx = -1;
+        string new_src;
+        if (!changed_hint.empty()) {
+            auto hnorm = NormPath(changed_hint);
+            for (size_t i = 0; i < files.size(); i++) {
+                if (files[i].norm_path == hnorm) {
+                    if (!LoadFile(files[i].abs_path, new_src)) return -1;
+                    if (new_src == files[i].source) return 0;
+                    changed_idx = (int)i;
+                    break;
+                }
+            }
+        }
+        if (changed_idx < 0) {
+            for (size_t i = 0; i < files.size(); i++) {
+                uint64_t mt = 0, sz = 0;
+                if (FileStamp(files[i].abs_path, mt, sz) &&
+                    mt == files[i].mtime && sz == files[i].fsize)
+                    continue;
+                string cur;
+                if (!LoadFile(files[i].abs_path, cur)) return -1;
+                if (cur != files[i].source) {
+                    if (changed_idx >= 0) return -1;  // >1 file changed -> full rebuild.
+                    changed_idx = (int)i;
+                    new_src = std::move(cur);
+                } else {
+                    files[i].mtime = mt;
+                    files[i].fsize = sz;
+                }
+            }
+        }
+        if (changed_idx < 0) return 0;  // No file content changed.
+
+        auto &tf = files[changed_idx];
+        vector<FnBodySpan> new_spans;
+        uint64_t new_iface = ScanFileInterface(new_src, tf.path, new_spans);
+        if (new_iface == 0 || new_iface != tf.iface_hash || new_spans.size() != tf.spans.size()) return -1;
+
+        // Match changed spans against top-level non-extern functions in `tf.fileidx` by unique name.
+        unordered_map<string, vector<SFunction *>> fns_by_name;
+        for (auto sf : cap.ast->functions)
+            if (sf && !sf->isextern && !sf->isnested && sf->body && sf->line.fileidx == tf.fileidx)
+                fns_by_name[string(sf->name)].push_back(sf);
+
+        // Find which functions changed body text.
+        vector<pair<size_t, SFunction *>> changed_fns;
+        for (size_t i = 0; i < new_spans.size(); i++) {
+            auto &os = tf.spans[i];
+            auto &ns = new_spans[i];
+            string_view ob(tf.source.data() + os.open_off, os.close_off - os.open_off + 1);
+            string_view nb(new_src.data() + ns.open_off, ns.close_off - ns.open_off + 1);
+            if (ob != nb) {
+                auto it = fns_by_name.find(ns.name);
+                if (it == fns_by_name.end() || it->second.size() != 1) return -1;
+                changed_fns.push_back({ i, it->second[0] });
+            }
+        }
+        if (changed_fns.empty()) {
+            // Comment or whitespace-only edit!
+            tf.source = std::move(new_src);
+            tf.spans = std::move(new_spans);
+            FileStamp(tf.abs_path, tf.mtime, tf.fsize);
+            last_scan_ms = ms_since(t_start);
+            return 0;
+        }
+
+        // Only incrementally patch single-function body edits (multi-function edits fall back cleanly
+        // to full rebuild, avoiding partial multi-spec rollback complexity).
+        if (changed_fns.size() != 1) return -1;
+        auto [edit_fi, sf] = changed_fns[0];
+        if (sf->IsGeneric() || sf->isnested || sf->iscoro || sf->coro || sf->isthread ||
+            sf->issimd || sf->isextern || sf->ispure || sf->specs.size() != 1 ||
+            !sf->requires_.empty() || !sf->ensures_.empty() || !sf->olds.empty() ||
+            Ast::IsGpuKernel(sf))
+            return -1;
+        auto sp = sf->specs[0];
+        if (!sp || !sp->live || sp->inprogress || sp->incycle || sp->failed ||
+            cap.cg->merged_reps.count(sp))
+            return -1;
+        size_t found_s = (size_t)-1, found_p = (size_t)-1;
+        for (size_t si = 0; si < cap.sharded.shard_specs.size() && found_s == (size_t)-1; si++) {
+            if (cap.sharded.shard_fileidx[si] != tf.fileidx) continue;
+            for (size_t pi = 0; pi < cap.sharded.shard_specs[si].size(); pi++) {
+                if (cap.sharded.shard_specs[si][pi].sp == sp) {
+                    found_s = si; found_p = pi; break;
+                }
+            }
+        }
+        if (found_s == (size_t)-1) return -1;
+
+        last_scan_ms = ms_since(t_start);
+        auto t_ptc = chrono::steady_clock::now();
+        auto err_before = cap.ast->errors.size();
+        auto &ns = new_spans[edit_fi];
+        int start_line = 1;
+        for (size_t ci = 0; ci < ns.open_off; ci++) if (new_src[ci] == '\n') start_line++;
+        pinned_sources.push_back(make_unique<string>(new_src.substr(ns.open_off, ns.close_off - ns.open_off + 1)));
+        Block *new_body = ParseFnBodyAt(*cap.ast, tf.path, *pinned_sources.back(), tf.fileidx, start_line, sf);
+        if (!new_body) {
+            cap.ast->errors.resize(err_before);
+            return 1;
+        }
+
+        // Re-typecheck the edited spec in place; rollback on error or summary change.
+        Block *old_body = sp->body;
+        auto old_params = sp->params;
+        auto st = RecheckSingleFnSpec(*cap.ast, sp, new_body);
+        if (st != RECHECK_OK) {
+            cap.ast->errors.resize(err_before);
+            return st == RECHECK_ERROR ? 1 : -1;
+        }
+
+        last_ptc_ms = ms_since(t_ptc);
+        auto t_cg = chrono::steady_clock::now();
+        // Re-emit the edited spec & splice into its shard body.
+        string fn_c, static_data;
+        if (!cap.cg->EmitSingleSpec(sp, fn_c, static_data)) {
+            sp->body = old_body;
+            sp->params = std::move(old_params);
+            return -1;
+        }
+        auto &sbody = cap.sharded.shards[found_s].second;
+        auto &sranges = cap.sharded.shard_specs[found_s];
+        auto &sr = sranges[found_p];
+        string prefix;
+        CollectMissingProtos(fn_c, sbody, prefix);
+        if (!static_data.empty()) prefix.append(static_data);
+        int64_t delta = (int64_t)fn_c.size() - (int64_t)sr.len;
+        sbody.replace(sr.off, sr.len, fn_c);
+        sr.len = fn_c.size();
+        for (size_t pi = found_p + 1; pi < sranges.size(); pi++)
+            sranges[pi].off = (size_t)((int64_t)sranges[pi].off + delta);
+        if (!prefix.empty()) {
+            sbody.insert(0, prefix);
+            for (auto &r : sranges) r.off += prefix.size();
+        }
+
+        last_cg_ms = ms_since(t_cg);
+        auto t_cc = chrono::steady_clock::now();
+        // Recompile ONLY the dirty shard via in-process libtcc and link directly into `out_bin`.
+        edit_seq++;
+        string csrc;
+        csrc.reserve(cap.sharded.common_h.size() + sbody.size() + 4);
+        csrc.append(cap.sharded.common_h);
+        csrc.push_back('\n');
+        csrc.append(sbody);
+        #ifdef _WIN32
+            unsigned long dev_pid = (unsigned long)_getpid();
+        #else
+            unsigned long dev_pid = (unsigned long)getpid();
+        #endif
+        string obj_path = cat(cap.builddir, "/res_shard_", dev_pid, "_", found_s, "_", edit_seq, ".o");
+        string err;
+        if (!CompileJitObject(csrc, cap.tcc_libpath, obj_path, false, cap.builddir, err, true)) {
+            std::error_code rmec;
+            filesystem::remove(filesystem::path(obj_path), rmec);
+            fprintf(stderr, "goose dev: incremental libtcc compile failed (%s), falling back to full rebuild\n",
+                    err.c_str());
+            return -1;
+        }
+        auto &old_obj = cap.link_info.shard_objs[found_s];
+        if (old_obj.find("/res_shard_") != string::npos) {
+            std::error_code rmec;
+            filesystem::remove(filesystem::path(old_obj), rmec);
+        }
+        old_obj = std::move(obj_path);
+
+        last_cc_ms = ms_since(t_cc);
+        auto t_link = chrono::steady_clock::now();
+        vector<string> objects;
+        objects.reserve(cap.link_info.shard_objs.size() + 2);
+        objects.push_back(cap.link_info.main_obj);
+        for (auto &o : cap.link_info.shard_objs) objects.push_back(o);
+        objects.push_back(cap.link_info.runtime_obj);
+
+        string link_err;
+        if (!CompileJitExecutable("", objects, cap.tcc_libpath, out_bin, false, cap.builddir, link_err)) {
+            fprintf(stderr, "goose dev: incremental libtcc link failed (%s), falling back to full rebuild\n",
+                    link_err.c_str());
+            return -1;
+        }
+        last_link_ms = ms_since(t_link);
+
+        tf.source = std::move(new_src);
+        tf.spans = std::move(new_spans);
+        FileStamp(tf.abs_path, tf.mtime, tf.fsize);
+        return 0;
+    }
+
+    int Rebuild(const string &out_bin, int (*run_main)(int, char **), bool &was_incremental, double &ms_out,
+                const string &changed_hint = {}) {
+        auto t0 = chrono::steady_clock::now();
+        was_incremental = false;
+        if (cap.valid) {
+            int irc = TryIncrementalRebuild(out_bin, changed_hint);
+            if (irc == 0) {
+                was_incremental = true;
+                ms_out = chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
+                return 0;
+            }
+            if (irc == 1) {
+                ms_out = chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
+                return 1;
+            }
+        }
+        int rc = FullBuild(out_bin, run_main);
+        ms_out = chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
+        return rc;
+    }
+};
+
+}  // namespace goose

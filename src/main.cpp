@@ -17,6 +17,7 @@
 #include "build.h"
 #include "packages.h"
 #include "native.h"
+#include "dev_daemon.h"
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -1868,8 +1869,11 @@ static string ManPage() {
     return s;
 }
 
+int Main(int argc, char **argv);
+
 static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
     string target;
+    string bench_edit_file;
     bool once = false;
     bool hot_shared = false;
     int interval_ms = 200;
@@ -1883,6 +1887,7 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         }
         if (a == "--once") once = true;
         else if (a == "--hot") hot_shared = true;
+        else if (a == "--bench-edit" && i + 1 < argc) bench_edit_file = argv[++i];
         else if (a == "--handoff-port" && i + 1 < argc) handoff_port = atoi(argv[++i]);
         else if (a == "--interval-ms" && i + 1 < argc) interval_ms = max(25, atoi(argv[++i]));
         else if (!a.empty() && a[0] == '-') {
@@ -1892,7 +1897,7 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         else if (target.empty()) target = a;
     }
     if (target.empty()) {
-        fprintf(stderr, "usage: goose dev [--once] [--hot] [--handoff-port N] [--interval-ms N] <file.goose> [-- args...]\n");
+        fprintf(stderr, "usage: goose dev [--once] [--hot] [--bench-edit <file>] [--handoff-port N] [--interval-ms N] <file.goose> [-- args...]\n");
         return 1;
     }
     std::error_code tec;
@@ -2035,29 +2040,91 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         }
     }
 #endif
+    if (!bench_edit_file.empty()) {
+        // Deterministic resident dev-daemon benchmark:
+        //   1. Cold full in-process build -> captures Ast/CodeGen/ShardedProgram in RAM
+        //   2. Body-only 1-file edit -> incremental single-shard re-check/emit/compile/link
+        //   3. Signature edit -> verifies automatic sound fallback to full rebuild
+        ResidentDevSession sess { exe, target, hot_shared };
+        bool inc1 = false, inc2 = false, inc3 = false;
+        double cold_ms = 0, warm_body_ms = 0, sig_fb_ms = 0;
+        auto tmp_path = cat(bin_path, ".bench");
+        if (sess.Rebuild(tmp_path, Main, inc1, cold_ms) != 0) return 1;
+        string orig;
+        if (!LoadFile(bench_edit_file, orig)) {
+            fprintf(stderr, "error: --bench-edit cannot read %s\n", bench_edit_file.c_str());
+            return 2;
+        }
+        auto restore_file = [&]() { WriteFileMakingDirs(bench_edit_file, orig); };
+        // Find first live, single-spec, non-generic top-level function span in `bench_edit_file`.
+        vector<FnBodySpan> spans;
+        ScanFileInterface(orig, bench_edit_file, spans);
+        if (spans.empty()) {
+            fprintf(stderr, "error: --bench-edit found no top-level function in %s\n", bench_edit_file.c_str());
+            return 2;
+        }
+        size_t pick = 0;
+        if (sess.cap.valid && sess.cap.ast) {
+            for (size_t si = 0; si < spans.size(); si++) {
+                bool ok = false;
+                for (auto sf : sess.cap.ast->functions) {
+                    if (sf && sf->name == spans[si].name && sf->generics.empty() && !sf->isnested &&
+                        !sf->iscoro && !sf->isthread && !sf->isextern && sf->specs.size() == 1 &&
+                        sf->specs[0]->live && !sf->specs[0]->incycle) {
+                        ok = true; break;
+                    }
+                }
+                if (ok) { pick = si; break; }
+            }
+        }
+        size_t bo = spans[pick].open_off, bc = spans[pick].close_off;
+        string body_edited = orig;
+        auto p_plus1 = body_edited.find("+ 1", bo);
+        if (p_plus1 != string::npos && p_plus1 < bc) {
+            body_edited.replace(p_plus1, 3, "+ 2");
+        } else {
+            body_edited.insert(bo + 1, " let _dev_noop: i64 = 1; ");
+        }
+        WriteFileMakingDirs(bench_edit_file, body_edited);
+        int rc2 = sess.Rebuild(tmp_path, Main, inc2, warm_body_ms, bench_edit_file);
+        double scan_ms = sess.last_scan_ms, ptc_ms = sess.last_ptc_ms, cg_ms = sess.last_cg_ms,
+               cc_ms = sess.last_cc_ms, link_ms = sess.last_link_ms;
+        // Verify signature-change fallback (append a dummy unused function).
+        string sig_edited = orig + "\nfn __dev_sig_probe() -> i64 { return 0; }\n";
+        WriteFileMakingDirs(bench_edit_file, sig_edited);
+        int rc3 = sess.Rebuild(tmp_path, Main, inc3, sig_fb_ms, bench_edit_file);
+        restore_file();
+        std::error_code rmec;
+        filesystem::remove(tmp_path, rmec);
+        double speedup = warm_body_ms > 0.01 ? cold_ms / warm_body_ms : 0.0;
+        printf("dev-resident: cold=%.1fms warm_body=%.1fms (incremental=%s, %.2fx; scan=%.1f ptc=%.1f cg=%.1f cc=%.1f link=%.1f) sig_fallback=%.1fms (incremental=%s)\n",
+               cold_ms, warm_body_ms, inc2 ? "yes" : "no", speedup,
+               scan_ms, ptc_ms, cg_ms, cc_ms, link_ms,
+               sig_fb_ms, inc3 ? "yes" : "no");
+        return (rc2 == 0 && rc3 == 0 && inc2 && !inc3) ? 0 : 1;
+    }
     intptr_t child = 0;
+    ResidentDevSession sess { exe, target, hot_shared };
     auto rebuild_and_spawn = [&]() {
-        auto t0 = chrono::steady_clock::now();
         // Build to a sibling temp path first so syntax errors keep the previous server running
         // and `--hot` shared libraries are never overwritten in-place while mmap'd.
         auto tmp_path = cat(bin_path, ".tmp");
-        vector<string> bcmd = { exe, "build", "--fast", "-o", tmp_path, target };
-        if (hot_shared) bcmd.insert(bcmd.begin() + 2, "--shared");
-        int brc = RunPassthrough(bcmd);
+        bool was_inc = false;
+        double ms = 0;
+        int brc = sess.Rebuild(tmp_path, Main, was_inc, ms);
         if (brc != 0) {
             std::error_code rmec;
             filesystem::remove(tmp_path, rmec);
             fprintf(stderr, "goose dev: build failed (exit %d), keeping previous build and waiting...\n", brc);
             return;
         }
-        auto ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count();
         if (hot_shared) {
             if (auto ec = RenamePath(tmp_path, bin_path)) {
                 fprintf(stderr, "goose dev: failed to publish %s: %s\n", bin_path.c_str(), ec.message().c_str());
                 return;
             }
-            fprintf(stderr, "goose dev: rebuilt Tier 2 hot-swap library %s in %lld ms\n",
-                    bin_path.c_str(), (long long)ms);
+            fprintf(stderr, "goose dev: rebuilt Tier 2 hot-swap library %s in %.1f ms (%s)\n",
+                    bin_path.c_str(), ms, was_inc ? "incremental" : "full");
             return;
         }
         StopChild(child); child = 0;
@@ -2069,7 +2136,8 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         rcmd.insert(rcmd.end(), dev_args.begin(), dev_args.end());
         child = SpawnPassthrough(rcmd);
         if (!child) fprintf(stderr, "goose dev: failed to launch %s\n", bin_path.c_str());
-        else fprintf(stderr, "goose dev: restarted %s in %lld ms\n", target.c_str(), (long long)ms);
+        else fprintf(stderr, "goose dev: restarted %s in %.1f ms (%s)\n",
+                     target.c_str(), ms, was_inc ? "incremental" : "full");
     };
     auto stamp = scan_stamp();
     fprintf(stderr, "goose dev: watching %s (%s)\n", target.c_str(),
@@ -2181,6 +2249,8 @@ int Main(int argc, char **argv) {
     int z3bounds = 0;
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
     string verdict_format = "text";
+    string tla_spacer_file;
+    unsigned tla_spacer_rlimit = 2000000;
     auto noelide = false;
     auto stacks = false;
     auto stats = false;
@@ -2282,6 +2352,8 @@ int Main(int argc, char **argv) {
         else if (arg == "--contracts-report") contractsreport = true;
         else if (arg == "--contracts-test") contractstest = true;
         else if (arg == "--contracts-mutate") contractsmutate = true;
+        else if (arg == "--tla-spacer" && i + 1 < argc) tla_spacer_file = argv[++i];
+        else if (arg == "--rlimit" && i + 1 < argc) tla_spacer_rlimit = (unsigned)strtoul(argv[++i], nullptr, 10);
         else if (arg == "--z3-bounds") z3bounds = 1;
         else if (arg == "--z3-bounds=hot") z3bounds = 2;
         else if (arg == "--bce-test") bcetest = true;
@@ -2376,6 +2448,8 @@ int Main(int argc, char **argv) {
         }
         else files.push_back(arg);
     }
+    if (!tla_spacer_file.empty())
+        return Z3CheckChcFile(tla_spacer_file.c_str(), tla_spacer_rlimit, stdout);
     if (verbose || dryrun) ProgressPlain();
     // `goose do [step] [args...]`: runs `./build.goose` (or `-f <file.goose>`) cached with step args.
     if (verb == "do") {
@@ -2513,6 +2587,7 @@ int Main(int argc, char **argv) {
     // The program's Ast outlives the compile: a build and a JIT run read
     // its packages, for the native parts the program needs (native.h).
     unique_ptr<Ast> astp;
+    unique_ptr<CodeGen> cgp;
     vector<int> nativepkgs;
     // The compile's diagnostics as data (--diagnostics json): the warnings
     // as they come, then the error's.
@@ -2641,6 +2716,9 @@ int Main(int argc, char **argv) {
             if (stats) fprintf(msgs, "roundtrip ok: %d bytes of dump\n", (int)dumped.size());
         }
         if (parseonly) { print_stages(); return 0; }
+        // Preserve parsed function bodies when `#check` directives or resident dev daemon need them.
+        if (!ast.check_requests.empty() || (g_resident_capture && g_resident_capture->active))
+            ast.keep_parsed_bodies = true;
         auto t_tc = chrono::steady_clock::now();
         TypeCheckProgram(ast, library, nocgen);
         st.tc_ms = ms_since(t_tc);
@@ -2815,8 +2893,9 @@ int Main(int argc, char **argv) {
         bool useshards = verb == "build" && !nocgen && !buildopts.standalone && !buildopts.shared
                          && !buildopts.noshards && !buildopts.dryrun && !debuginfo
                          && (buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
-        CodeGen cg(ast, runtime_ext_text, norfcheck, library, shared,
-                   stackcfg.maxstacks, noelide, debuginfo, useshards);
+        cgp = make_unique<CodeGen>(ast, runtime_ext_text, norfcheck, library, shared,
+                                   stackcfg.maxstacks, noelide, debuginfo, useshards);
+        auto &cg = *cgp;
         if (stacks) cg.StackReport(msgs, stackcfg);
         // The packages whose native parts the program needs, which a JIT
         // run takes functions from and a build links: its own, when it has
@@ -3010,6 +3089,7 @@ int Main(int argc, char **argv) {
         }
         program.clear();
         sharded.reset();
+        cgp.reset();
         astp.reset();
         nativepkgs.clear();
         found.clear();
@@ -3086,12 +3166,24 @@ int Main(int argc, char **argv) {
                 BuildTimings bt;
                 int brc = 0;
                 if (sharded) {
+                    auto *res_info = (g_resident_capture && g_resident_capture->active)
+                                         ? &g_resident_capture->link_info : nullptr;
+                    auto tcc_lp = JitLibPath(DirOf(exe));
                     brc = BuildShardedExecutable(filename, *sharded, builddir, tc, findtc,
                                                  buildopts, msgs, rsps, astp->packages[0].output,
-                                                 JitLibPath(DirOf(exe)), &bt);
+                                                 tcc_lp, &bt, res_info);
                     st.hash_ms = bt.hash_ms;
                     st.cc_ms = bt.compile_ms;
                     st.link_ms = bt.link_ms;
+                    if (brc == 0 && g_resident_capture && g_resident_capture->active && res_info && res_info->valid) {
+                        g_resident_capture->ast = std::move(astp);
+                        g_resident_capture->cg = std::move(cgp);
+                        g_resident_capture->sharded = std::move(*sharded);
+                        g_resident_capture->builddir = builddir;
+                        g_resident_capture->tcc_libpath = std::move(tcc_lp);
+                        g_resident_capture->has_native_pkgs = !nativepkgs.empty();
+                        g_resident_capture->valid = true;
+                    }
                 } else {
                     auto t_b = chrono::steady_clock::now();
                     brc = BuildExecutable(filename, outfile, builddir, tc, buildopts, msgs, rsps,

@@ -1877,6 +1877,8 @@ struct SFunction {
     // takes the frame by reference and the resume value, and whose body
     // this function's is.
     bool iscoro = false;
+    bool body_borrowed = false;    // Phase 29B: spec #1 borrowed parsed `body` directly without Clone().
+    bool single_ref_safe = false;  // Phase 29B: at most 1 non-const-for reference in AST (cannot re-specialize).
     bool is_top = false;            // Synthesized `__top()` from root-file top-level statements.
     TypeExpr *yieldtype = nullptr;
     TypeExpr *resumetype = nullptr;
@@ -1957,6 +1959,7 @@ struct SStruct {
     vector<GenericParam> generics;
     vector<Field> fields;
     vector<ConstAssert *> const_requires; // Signature-level `const requires cond, "msg"`.
+    vector<Node *> invariants;            // `sealed struct ... invariant P` (Phase 29A).
     vector<StructInst *> insts;  // Instantiations (typecheck), owned by Ast.
     // The declaration lost a field to a parse error (Parser::ParseMembers):
     // its fields are those parsed before the error, and a name it lacks is
@@ -2338,6 +2341,8 @@ struct StructInst {
     // waits for the frames' layouts, which their bodies' checks give
     // (TypeCheck::IsFlat, FinishFrames).
     bool hasframe = false;
+    VarDef *inv_self = nullptr;     // Implicit `self: const S&` bound for `invariants` (Phase 29A).
+    vector<Node *> invariants;      // Typechecked `sealed struct invariant` expressions per inst.
 };
 
 // What a frame's tag holds (CoroInst::state's first field): a frame that has
@@ -3145,6 +3150,7 @@ struct Ast {
     // Set by the language server: the checker gives each generic function
     // nothing instantiated an exemplar check (TypeCheck::CheckExemplars).
     bool exemplars = false;
+    bool keep_parsed_bodies = false; // Phase 29B: preserve parsed bodies when ResetTypeCheckState or resident dev needs them.
     // --contracts-prop (propgen.h): a failed contract check calls __contract_fail, not abort.
     bool propmode = false;
 

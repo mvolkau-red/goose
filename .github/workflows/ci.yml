@@ -105,15 +105,20 @@ jobs:
       - name: Test
         run: python test/run_tests.py --exe build/${{ runner.os == 'Windows' && 'Debug/goose.exe' || 'goose' }} --profile baseline --cc native --require-clang
 
-      - name: Test fork verification suites (TLA+, Z3 contracts, phases 11-19)
+      - name: Test fork verification suites (TLA+, Z3 contracts, phases 11-29)
         if: runner.os == 'Linux'
         run: |
-          for s in test/step6_features.py test/step7_features.py test/step8_features.py test/step9_features.py test/step10_features.py test/contracts_match_laws.py test/own_mutants.py; do
+          for s in test/step6_features.goose test/step7_features.goose test/step8_features.goose test/step9_features.goose test/step10_features.goose test/phase29a_verify.goose test/phase29b_verify.goose; do
+            build/goose run "$s" -- --exe build/goose
+          done
+          for s in test/contracts_match_laws.py test/own_mutants.py; do
             python "$s" --exe build/goose
           done
-          for p in test/phase11_verify.goose test/phase12_verify.goose test/phase13_verify.goose test/phase14_verify.goose test/phase15_verify.goose test/phase16_verify.goose test/phase17_verify.goose test/phase18_verify.goose test/phase19_verify.goose test/compiler_laws_fuzz.goose samples/conduit/conduit.goose; do
-            build/goose build "$p" -o build/verify_bin && ./build/verify_bin
+          for p in test/phase11_verify.goose test/phase12_verify.goose test/phase13_verify.goose test/phase14_verify.goose test/phase15_verify.goose test/phase16_verify.goose test/phase17_verify.goose test/phase18_verify.goose test/phase19_verify.goose test/phase26_verify.goose test/phase27_verify.goose test/phase27c_verify.goose test/phase27d_verify.goose test/compiler_laws_fuzz.goose samples/conduit/conduit.goose; do
+            build/goose build "$p" -o build/verify_bin && ./build/verify_bin build/goose
           done
+          build/goose check test/phase28a_verify.goose
+          build/goose check test/gpu_twins_verify.goose
           build/goose build -O2 tools/tla/tlc.goose -o build/tlc
           build/goose build -O2 tools/tla/tla2goose.goose -o build/tla2goose
           build/goose build test/tla_ci.goose -o build/tla_ci
@@ -182,6 +187,7 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
         run: |
-          for s in test/contracts_match_laws.py test/step6_features.py test/step8_features.py test/step10_features.py; do
-            python "$s" --exe build-sanitize/goose
+          python test/contracts_match_laws.py --exe build-sanitize/goose
+          for s in test/step6_features.goose test/step8_features.goose test/step10_features.goose; do
+            build-sanitize/goose run "$s" -- --exe build-sanitize/goose
           done

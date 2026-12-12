@@ -50,7 +50,8 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
         return 0;
     }
 #ifdef GOOSE_Z3
-    auto anycontract = ContractProver::HasAlgebraicNotes(ast) || !ast.gpu_reqs.empty();
+    auto anycontract = ContractProver::HasAlgebraicNotes(ast) || !ast.gpu_reqs.empty() ||
+                       ContractProver::HasSealedInvariants(ast);
     auto hotset = (cfg.z3bounds == 2 && bce) ? &bce->hotnodes : nullptr;
     for (auto sp : ast.fnspecs)
         anycontract = anycontract ||
@@ -75,6 +76,70 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
         return 1;
     }
     return 0;
+#endif
+}
+
+int Z3CheckChcFile(const char *path, unsigned rlimit, FILE *out) {
+#ifdef GOOSE_Z3
+    if (!path || !*path) {
+        fprintf(stderr, "error: --tla-spacer requires a CHC/SMT2 file path\n");
+        return 2;
+    }
+    auto cfg = Z3_mk_config();
+    if (rlimit > 0) {
+        auto rls = to_string(rlimit);
+        Z3_set_param_value(cfg, "rlimit", rls.c_str());
+    }
+    auto ctx = Z3_mk_context(cfg);
+    Z3_del_config(cfg);
+    Z3_set_error_handler(ctx, [](Z3_context, Z3_error_code) {});
+    auto fp = Z3_mk_fixedpoint(ctx);
+    Z3_fixedpoint_inc_ref(ctx, fp);
+    auto params = Z3_mk_params(ctx);
+    Z3_params_inc_ref(ctx, params);
+    Z3_params_set_symbol(ctx, params, Z3_mk_string_symbol(ctx, "engine"), Z3_mk_string_symbol(ctx, "spacer"));
+    Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, "spacer.global"), true);
+    Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, "timeout"), 5000);
+    Z3_fixedpoint_set_params(ctx, fp, params);
+    if (Z3_get_error_code(ctx) != Z3_OK) {
+        fprintf(stderr, "spacer: param error: %s\n", Z3_get_error_msg(ctx, Z3_get_error_code(ctx)));
+    }
+    auto queries = Z3_fixedpoint_from_file(ctx, fp, path);
+    int exit_code = 2;
+    if (Z3_get_error_code(ctx) != Z3_OK || !queries) {
+        fprintf(stderr, "spacer: parse error: %s\n", Z3_get_error_msg(ctx, Z3_get_error_code(ctx)));
+    } else {
+        Z3_ast_vector_inc_ref(ctx, queries);
+        unsigned n = Z3_ast_vector_size(ctx, queries);
+        unsigned ok = 0, bad = 0, unk = 0;
+        uint64_t mask = 0;
+        for (unsigned i = 0; i < n; i++) {
+            auto q = Z3_ast_vector_get(ctx, queries, i);
+            auto r = Z3_fixedpoint_query(ctx, fp, q);
+            if (r == Z3_L_FALSE) {
+                ok++;
+                if (i < 64) mask |= (1ull << i);
+            } else if (r == Z3_L_TRUE) {
+                bad++;
+            } else {
+                unk++;
+                auto why = Z3_fixedpoint_get_reason_unknown(ctx, fp);
+                if (why && *why) fprintf(stderr, "spacer: query %u unknown: %s\n", i, why);
+            }
+        }
+        fprintf(out ? out : stdout, "spacer: safe=%u/%u mask=%llu unsafe=%u unknown=%u\n",
+                ok, n, (unsigned long long)mask, bad, unk);
+        exit_code = (n > 0 && ok == n) ? 0 : (bad > 0 ? 1 : 2);
+        Z3_ast_vector_dec_ref(ctx, queries);
+    }
+    Z3_params_dec_ref(ctx, params);
+    Z3_fixedpoint_dec_ref(ctx, fp);
+    Z3_del_context(ctx);
+    return exit_code;
+#else
+    (void)path; (void)rlimit; (void)out;
+    fprintf(stderr, "error: built without Z3 support\n");
+    return 2;
 #endif
 }
 

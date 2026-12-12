@@ -999,6 +999,10 @@ GOOSE_IMPL void StructDecl::Dump(string &s, int ind) const {
         s += ", ";
         ca->msg->Dump(s, ind);
     }
+    for (auto inv : st->invariants) {
+        s += " invariant ";
+        DumpOperand(s, inv, ind);
+    }
     if (st->istuple) {
         s += "(";
         for (size_t i = 0; i < st->fields.size(); i++) {

@@ -45,7 +45,7 @@ goose build -O2 bench/fourneau/compare.goose -o build_win/fourneau_compare.exe
 clang -O2 -I packages/sqlite/src bench/fourneau/ref_c.c packages/sqlite/src/sqlite3.c -lws2_32 -o build_win/fourneau_ref_c.exe
 
 # Run all 4 servers on identical routes/payloads/WAL schema
-python bench/fourneau/run_compare.py 2
+goose run bench/fourneau/run_compare.goose -- 2
 ```
 
 ---

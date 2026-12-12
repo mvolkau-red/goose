@@ -2832,9 +2832,15 @@ fn main() {
     let av = args();
     var a0: i64 = 1;
     var contracts_mode = false;
+    var chc_mode = false;
     loop {
         if av.len > a0 && av[a0] == "--contracts" {
             contracts_mode = true;
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 && av[a0] == "--chc" {
+            chc_mode = true;
             a0 += 1;
             continue;
         }
@@ -2874,6 +2880,10 @@ fn main() {
     cmd_mode = true;   // an error goes to standard output with exit 2 (cgtlc.sh and tests.py read it), not to a compiler
     if contracts_mode {
         tla2goose_emit_contracts(av[a0], av[a0 + 1], libs);
+        return;
+    }
+    if chc_mode {
+        tla2goose_emit_chc(av[a0], av[a0 + 1], libs);
         return;
     }
     tla2goose_compile(av[a0], av[a0 + 1], libs);
@@ -3077,6 +3087,217 @@ fn tla2goose_emit_contracts(spec: const u8[:], cfg: const u8[:], libs: const u8[
     }
     cbuf.append("    }\n}\n");
 
+    emit(cbuf);
+}
+
+// ---------------------------------------------------------------- --chc (Z3 Spacer HORN mode, Phase 29A)
+recursive fn uses_prime_var(n: i64, v: i64) -> bool {
+    if n < 0 { return false; }
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_PRIME && nodes[nd.a].k == N_VAR && nodes[nd.a].a == v { return true; }
+    if k == N_DEF { return uses_prime_var(defs[nd.a].body, v); }
+    if k == N_AND || k == N_OR || k == N_SETENUM {
+        for i in 0..nd.n { if uses_prime_var(kid(n, i), v) { return true; } }
+        return false;
+    }
+    if k == N_NOT || k == N_PRIME { return uses_prime_var(nd.a, v); }
+    if k == N_IF { return uses_prime_var(nd.a, v) || uses_prime_var(nd.b, v) || uses_prime_var(nd.c, v); }
+    if k == N_IMPLIES || k == N_EQUIV || k == N_EQ || k == N_NEQ || k == N_IN || k == N_NOTIN
+        || k == N_LT || k == N_GT || k == N_LE || k == N_GE || k == N_PLUS || k == N_MINUS
+        || k == N_STAR || k == N_DIV || k == N_MOD || k == N_DOTDOT {
+        return uses_prime_var(nd.a, v) || uses_prime_var(nd.b, v);
+    }
+    return false;
+}
+
+recursive fn sexpr(n: i64) {
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_NUM {
+        let v = vh[nd.a].off;
+        if v < 0 { format(cbuf, "(- ", -v, ")"); } else { format(cbuf, v); }
+        return;
+    }
+    if k == N_CONSTV {
+        if vk(nd.a) == V_BOOL { cbuf.append(if nd.a == v_true { "true" } else { "false" }); return; }
+        if vk(nd.a) == V_INT {
+            let v = vh[nd.a].off;
+            if v < 0 { format(cbuf, "(- ", -v, ")"); } else { format(cbuf, v); }
+            return;
+        }
+        fail(nd.line, "--chc: unsupported constant value");
+    }
+    if k == N_VAR {
+        cbuf.append("v_");
+        cbuf.append(name_text(var_names[nd.a]));
+        return;
+    }
+    if k == N_PRIME && nodes[nd.a].k == N_VAR {
+        cbuf.append("next_");
+        cbuf.append(name_text(var_names[nodes[nd.a].a]));
+        return;
+    }
+    if k == N_DEF { sexpr(defs[nd.a].body); return; }
+    if k == N_NOT { cbuf.append("(not "); sexpr(nd.a); cbuf.push(')'); return; }
+    if k == N_AND {
+        if nd.n == 0 { cbuf.append("true"); return; }
+        if nd.n == 1 { sexpr(kid(n, 0)); return; }
+        cbuf.append("(and");
+        for i in 0..nd.n { cbuf.push(' '); sexpr(kid(n, i)); }
+        cbuf.push(')');
+        return;
+    }
+    if k == N_OR {
+        if nd.n == 0 { cbuf.append("false"); return; }
+        if nd.n == 1 { sexpr(kid(n, 0)); return; }
+        cbuf.append("(or");
+        for i in 0..nd.n { cbuf.push(' '); sexpr(kid(n, i)); }
+        cbuf.push(')');
+        return;
+    }
+    if k == N_IMPLIES { cbuf.append("(=> "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(')'); return; }
+    if k == N_EQUIV { cbuf.append("(= "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(')'); return; }
+    if k == N_IF { cbuf.append("(ite "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(' '); sexpr(nd.c); cbuf.push(')'); return; }
+    if k == N_NEQ { cbuf.append("(not (= "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.append("))"); return; }
+    if k == N_IN || k == N_NOTIN {
+        let rk = nodes[nd.b].k;
+        if k == N_NOTIN { cbuf.append("(not "); }
+        if rk == N_DOTDOT {
+            cbuf.append("(and (<= "); sexpr(nodes[nd.b].a); cbuf.push(' '); sexpr(nd.a);
+            cbuf.append(") (<= "); sexpr(nd.a); cbuf.push(' '); sexpr(nodes[nd.b].b); cbuf.append("))");
+        } else if rk == N_NAT {
+            cbuf.append("(>= "); sexpr(nd.a); cbuf.append(" 0)");
+        } else if rk == N_INTSET {
+            cbuf.append("(or (>= "); sexpr(nd.a); cbuf.append(" 0) (< "); sexpr(nd.a); cbuf.append(" 0))");
+        } else if rk == N_SETENUM {
+            let en = nodes[nd.b].n;
+            if en == 0 { cbuf.append("false"); }
+            else if en == 1 { cbuf.append("(= "); sexpr(nd.a); cbuf.push(' '); sexpr(kid(nd.b, 0)); cbuf.push(')'); }
+            else {
+                cbuf.append("(or");
+                for i in 0..en { cbuf.append(" (= "); sexpr(nd.a); cbuf.push(' '); sexpr(kid(nd.b, i)); cbuf.push(')'); }
+                cbuf.push(')');
+            }
+        } else {
+            fail(nd.line, "--chc: unsupported set membership");
+        }
+        if k == N_NOTIN { cbuf.push(')'); }
+        return;
+    }
+    if k == N_EQ || k == N_LT || k == N_LE || k == N_GT || k == N_GE
+        || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD {
+        if k == N_DIV || k == N_MOD {
+            // TLA+ `\div` is floor division (errors at 0) and `%` requires b > 0;
+            // SMT-LIB `div`/`mod` are Euclidean. They coincide iff divisor is a positive constant.
+            let bk = nodes[nd.b].k;
+            let pos_const = (bk == N_NUM && vh[nodes[nd.b].a].off > 0) ||
+                            (bk == N_CONSTV && vk(nodes[nd.b].a) == V_INT && vh[nodes[nd.b].a].off > 0);
+            if !pos_const {
+                fail(nd.line, "--chc: div/mod requires a positive constant divisor");
+            }
+        }
+        let op = match k {
+            N_EQ => "=", N_LT => "<", N_LE => "<=", N_GT => ">", N_GE => ">=",
+            N_PLUS => "+", N_MINUS => "-", N_STAR => "*", N_DIV => "div", _ => "mod",
+        };
+        cbuf.push('('); cbuf.append(op); cbuf.push(' '); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(')');
+        return;
+    }
+    fail(nd.line, "--chc: unsupported TLA+ expression");
+}
+
+fn tla2goose_emit_chc(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
+    ct_fail = !cmd_mode;
+    v_false = intern(V_BOOL, 0, 0);
+    v_true = intern(V_BOOL, 1, 0);
+    v_empty = mk_set(tmp.len);
+    libs_text.append(libs);
+    load_model(spec, cfg);
+    if invariants.len == 0 { fail(0, "--chc: spec has no invariants"); }
+
+    let extra_props = props.len + tprops.len + sometimes_defs.len + (if postcondition_def >= 0 { 1 } else { 0 });
+    let dlock_flag: i64 = if check_deadlock { 1 } else { 0 };
+    cbuf.clear();
+    format(cbuf, "; tla2goose-chc invariants=", invariants.len, " props=", extra_props, " deadlock=", dlock_flag, "\n");
+    cbuf.append("(declare-rel Inv (");
+    for v in 0..nv {
+        if v > 0 { cbuf.push(' '); }
+        let ty = var_type_for(var_names[v]);
+        if ty.len > 0 && ty != "bool" && ty != "i64" && ty != "i32" && ty != "int" {
+            fail(0, "--chc: unsupported variable type (only bool/int scalar variables supported)");
+        }
+        cbuf.append(if ty == "bool" { "Bool" } else { "Int" });
+    }
+    cbuf.append("))\n");
+    for i in 0..invariants.len {
+        format(cbuf, "(declare-rel bad_", i, " ())\n");
+    }
+    for v in 0..nv {
+        let nm = name_text(var_names[v]);
+        let st = if var_type_for(var_names[v]) == "bool" { "Bool" } else { "Int" };
+        format(cbuf, "(declare-var v_", nm, " ", st, ")\n");
+        format(cbuf, "(declare-var next_", nm, " ", st, ")\n");
+    }
+
+    var inv_cur: u8[>..] = [];
+    var inv_nxt: u8[>..] = [];
+    inv_cur.append("(Inv");
+    inv_nxt.append("(Inv");
+    for v in 0..nv {
+        let nm = name_text(var_names[v]);
+        format(inv_cur, " v_", nm);
+        format(inv_nxt, " next_", nm);
+    }
+    inv_cur.push(')');
+    inv_nxt.push(')');
+
+    // Init => Inv(v_...)
+    cbuf.append("(rule (=> ");
+    sexpr(init_n);
+    format(cbuf, " ", inv_cur, "))\n");
+
+    // Next disjuncts: (Inv(v_...) /\ guards /\ next_v = rhs ...) => Inv(next_...)
+    var acts: i64[>..] = [];
+    collect_disjuncts(next_n, acts);
+    for ai in 0..acts.len {
+        var guards: i64[>..] = [];
+        var next_expr: i64[>..] = [];
+        next_expr.resize(nv, -1);
+        split_action(acts[ai], guards, next_expr);
+        cbuf.append("(rule (=> (and ");
+        cbuf.append(inv_cur);
+        for gi in 0..guards.len {
+            cbuf.push(' ');
+            sexpr(guards[gi]);
+        }
+        for v in 0..nv {
+            let nm = name_text(var_names[v]);
+            if next_expr[v] >= 0 {
+                format(cbuf, " (= next_", nm, " ");
+                sexpr(next_expr[v]);
+                cbuf.push(')');
+            } else if next_expr[v] == -2 {
+                format(cbuf, " (= next_", nm, " v_", nm, ")");
+            } else {
+                var constrained = false;
+                for gi in 0..guards.len {
+                    if uses_prime_var(guards[gi], v) { constrained = true; break; }
+                }
+                if !constrained {
+                    fail(nodes[acts[ai]].line, "--chc: action leaves variable unassigned");
+                }
+            }
+        }
+        format(cbuf, ") ", inv_nxt, "))\n");
+    }
+
+    for i in 0..invariants.len {
+        format(cbuf, "(rule (=> (and ", inv_cur, " (not ");
+        sexpr(defs[invariants[i]].body);
+        format(cbuf, ")) bad_", i, "))\n");
+        format(cbuf, "(query bad_", i, ")\n");
+    }
     emit(cbuf);
 }
 

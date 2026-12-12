@@ -91,7 +91,7 @@ sealed struct ComputePass {
 }
 
 // Sealed 2D tiled view metadata (zero runtime allocation; constructed only via `tile_view`).
-sealed struct TileView<T> {
+sealed struct TileView<T> invariant self.width <= self.stride {
     dptr: u64,
     width: u32,
     height: u32,

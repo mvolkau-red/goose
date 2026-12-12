@@ -550,3 +550,50 @@ coro fn serve<T>(c: T&, var n: i64 = 2) -> i64 yield Wait resume Event {
           (field_expression
             (identifier)
             (identifier)))))))
+
+
+========================================
+Sealed struct invariant
+========================================
+
+sealed struct Ring<T>
+    invariant self.len >= 0 && self.len <= self.cap
+{
+    len: i64,
+    cap: i64,
+    tag: T,
+}
+
+---
+
+(source_file
+  (struct_declaration
+    (identifier)
+    (type_parameters
+      (type_parameter
+        (identifier)))
+    (invariant_clause
+      (binary_expression
+        (binary_expression
+          (field_expression
+            (self)
+            (identifier))
+          (int_literal))
+        (binary_expression
+          (field_expression
+            (self)
+            (identifier))
+          (field_expression
+            (self)
+            (identifier)))))
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (primitive_type))
+      (field_declaration
+        (identifier)
+        (primitive_type))
+      (field_declaration
+        (identifier)
+        (named_type
+          (identifier))))))

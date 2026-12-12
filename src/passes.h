@@ -19,11 +19,30 @@ struct Import {
     bool is_platform = false;        // `#platform name;`: resolves root/platform -> pkg -> stdlib/platform.
 };
 
+struct FnSpec;
+
+struct ShardSpecRange {
+    FnSpec *sp = nullptr;
+    size_t off = 0;
+    size_t len = 0;
+};
+
 struct ShardedProgram {
     string common_h;
     string main_c;
     vector<pair<string, string>> shards;
+    vector<int> shard_fileidx;
+    vector<vector<ShardSpecRange>> shard_specs;
+    vector<string> proto_lines;
 };
+
+struct FnBodySpan {
+    string name;
+    size_t open_off = 0;
+    size_t close_off = 0;
+};
+
+enum RecheckStatus { RECHECK_OK = 0, RECHECK_ERROR = 1, RECHECK_FALLBACK = 2 };
 
 struct Purity;
 
@@ -97,15 +116,19 @@ struct TextChange {
 // Frontend & formatter (tu_parser.cpp)
 vector<Import> ParseFileTop(Ast &ast, const string &filename, const string &source, int fileidx,
                             function<int(const string &, string, Line)> addsource);
+uint64_t ScanFileInterface(const string &source, const string &filename, vector<FnBodySpan> &spans);
+Block *ParseFnBodyAt(Ast &ast, const string &filename, const string &sub_src, int fileidx,
+                     int start_line, SFunction *sf);
 bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string &expr);
 bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code);
-void ResolveTypeNames(Ast &ast);
+void ResolveTypeNames(Ast &ast, size_t start_type = 0);
 FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false);
 vector<TextChange> LineChanges(string_view from, string_view to, int limit = 2000);
 int RunFormat(const vector<string> &args);
 
 // Typechecker (tu_tc_types.cpp)
-void TypeCheckProgram(Ast &ast, bool library = false, bool nomain = false);
+void TypeCheckProgram(Ast &ast, bool library = false, bool nomain = false, bool skip_unreached = false);
+RecheckStatus RecheckSingleFnSpec(Ast &ast, FnSpec *sp, Block *new_body);
 void ResetTypeCheckState(Ast &ast);
 
 // Optimizer & static checks (tu_optimize.cpp)
@@ -124,6 +147,7 @@ using Z3SessionPtr = unique_ptr<Z3Session, Z3SessionDeleter>;
 Z3SessionPtr Z3SnapshotContracts(Ast &ast, Purity &purity, bool report, FILE *msgs);
 int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSummary *bce,
                       const Z3RunConfig &cfg);
+int Z3CheckChcFile(const char *path, unsigned rlimit, FILE *out);
 
 // Language server (tu_lsp.cpp)
 int RunLsp(const string &exe, const vector<string> &args);

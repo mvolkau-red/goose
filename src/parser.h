@@ -2026,9 +2026,17 @@ struct Parser {
         CheckFreshTypeName(st->ns, st->name);
         ParseMembers(st->broken, depth, startp, [&](Ast::DeclMark &kept) {
             ParseGenerics(st->generics, &kept);
-            while (AtConstRequires()) {
-                st->const_requires.push_back(ParseConstRequiresClause());
-                KeepMember(&kept);
+            while (AtConstRequires() || (lex.tok == T_IDENT && lex.attr == "invariant")) {
+                if (AtConstRequires()) {
+                    st->const_requires.push_back(ParseConstRequiresClause());
+                    KeepMember(&kept);
+                } else {
+                    if (!st->issealed)
+                        Error("struct `invariant` requires `sealed struct`");
+                    lex.Next();
+                    st->invariants.push_back(ParseScrutinee());
+                    KeepMember(&kept);
+                }
             }
             if (lex.tok == T_LPAREN) {
                 // Newtype / positional tuple struct: `struct Kr(i64)` or `struct Pair<A, B>(A, B)` (Phase 27C P3.2).

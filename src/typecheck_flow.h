@@ -950,6 +950,7 @@ GOOSE_IMPL small_vector<int, 8> TypeCheck::NamedFrames(int fi, FnSpec *spec) {
 
 GOOSE_IMPL TypeCheck::FlowState TypeCheck::SaveFlow() {
     FlowState f;
+    if (!frames.empty()) f.locals.reserve(vars.size() - frames.back().varbase);
     EachNamedVar((int)frames.size() - 1, CurRealFrame().spec, [&](int i) {
         auto v = vars[i];
         f.locals.push_back({ i, v, { v->assigned, v->maybeassigned, v->narrowed } });

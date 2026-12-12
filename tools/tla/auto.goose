@@ -49,10 +49,34 @@ fn push_arg(buf: u8[>..]&, s: const u8[:]) {
     buf.push(0);
 }
 
+fn find_sub(hay: const u8[:], needle: const u8[:]) -> i64 {
+    if needle.len == 0 || needle.len > hay.len { return -1; }
+    for i in 0..(hay.len - needle.len + 1) {
+        if hay[i..i + needle.len] == needle { return i; }
+    }
+    return -1;
+}
+
+fn parse_u64_after(s: const u8[:], key: const u8[:]) -> i64, bool {
+    let p = find_sub(s, key);
+    if p < 0 { return 0, false; }
+    var i = p + key.len;
+    var val: i64 = 0;
+    var any = false;
+    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+        val = val * 10 + (s[i] - '0');
+        any = true;
+        i += 1;
+    }
+    return val, any;
+}
+
 fn run_main(av: u8[:][:]) -> i64 {
     var budget_ms: i64 = 2000;
     var force_compile = false;
     var no_deadlock = false;
+    var use_spacer = true;
+    var spacer_rlimit: i64 = 500000;
     var workers_s: u8[>..] = [];
     var lib_dir: u8[>..] = [];
     var tlc_arg: u8[>..] = [];
@@ -66,6 +90,14 @@ fn run_main(av: u8[:][:]) -> i64 {
         let a = av[i];
         if a == "--compile" { force_compile = true; i += 1; continue; }
         if a == "--no-deadlock" { no_deadlock = true; i += 1; continue; }
+        if a == "--spacer" { use_spacer = true; i += 1; continue; }
+        if a == "--no-spacer" { use_spacer = false; i += 1; continue; }
+        if a == "--rlimit" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if ok && v > 0 { spacer_rlimit = v; }
+            i += 2;
+            continue;
+        }
         if a == "--budget" && i + 1 < av.len {
             let v, ok = parse_int(av[i + 1]);
             if ok && v >= 0 { budget_ms = v; }
@@ -85,7 +117,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     }
 
     if spec_path.len == 0 {
-        eprint("usage: auto.goose [--budget <ms>] [--compile] [--workers N] [--no-deadlock] Spec.tla [Spec.cfg]");
+        eprint("usage: auto.goose [--budget <ms>] [--compile] [--workers N] [--no-deadlock] [--spacer|--no-spacer] [--rlimit N] Spec.tla [Spec.cfg]");
         return 2;
     }
 
@@ -115,6 +147,57 @@ fn run_main(av: u8[:][:]) -> i64 {
         pick_bin(tlc_arg, "build/tlc", "tools/tla/tlc", "tlc", tlc_bin);
         pick_bin(t2g_arg, "build/tla2goose", "tools/tla/tla2goose", "tla2goose", t2g_bin);
         pick_bin(goose_arg, "build/goose", "goose", "goose", goose_bin);
+    }
+
+    // Phase 0 (29A): Fast Z3 Spacer CHC safety pre-check. Skips BFS entirely when all
+    // invariants are proved safe (and spec has no temporal PROPERTIES), or passes
+    // `--skip-inv <mask>` to compiled BFS on partial proofs.
+    var skip_inv_mask: i64 = 0;
+    if use_spacer {
+        var ccmd: u8[>..] = [];
+        push_arg(ccmd, t2g_bin);
+        push_arg(ccmd, "--chc");
+        push_arg(ccmd, spec_path);
+        push_arg(ccmd, cfg_path);
+        if lib_dir.len > 0 { push_arg(ccmd, lib_dir); }
+        var cout: u8[>..] = [];
+        var cerr: u8[>..] = [];
+        let ccode = exec_raw(ccmd, "", "", 5000, cout, cerr);
+        if ccode == 0 && cout.len > 0 {
+            let nprops, okp = parse_u64_after(cout, "props=");
+            let dlock, okd = parse_u64_after(cout, "deadlock=");
+            var td: u8[>..] = [];
+            if !env("GOOSE_HOME", td) || td.len == 0 { td.append(".work/goose_home"); }
+            var cdir: u8[>..] = [];
+            fs::join(cdir, td, "tla_cache");
+            let _ = fs::make_dirs(cdir);
+            var chc_path: u8[>..] = [];
+            fs::join(chc_path, cdir, str("chc_", pid(), ".smt2"));
+            if write_file(chc_path, cout) {
+                var scmd: u8[>..] = [];
+                push_arg(scmd, goose_bin);
+                push_arg(scmd, "--tla-spacer");
+                push_arg(scmd, chc_path);
+                push_arg(scmd, "--rlimit");
+                push_arg(scmd, str(spacer_rlimit));
+                var sout: u8[>..] = [];
+                var serr: u8[>..] = [];
+                let scode = exec_raw(scmd, "", "", 15000, sout, serr);
+                let _ = delete_file(chc_path);
+                let mask_v, okm = parse_u64_after(sout, "mask=");
+                let safe_v, oks = parse_u64_after(sout, "safe=");
+                let dlock_ok = no_deadlock || (okd && dlock == 0);
+                if scode == 0 && okp && nprops == 0 && dlock_ok && oks && safe_v > 0 {
+                    print("Model checking completed (Z3 Spacer CHC). No error has been found.");
+                    print("  ", safe_v, " invariant(s) proved safe for all reachable states (BFS skipped).");
+                    return 0;
+                }
+                if scode >= 0 && okm && mask_v > 0 {
+                    skip_inv_mask = mask_v;
+                    eprint("[tla-auto] Z3 Spacer proved invariant mask=", skip_inv_mask, "; skipping in compiled BFS");
+                }
+            }
+        }
     }
 
     // Phase 1: Try interpreted `tlc` within budget unless `--compile` is forced.
@@ -160,6 +243,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     h = fnv1a_update(h, cfg_bytes);
     h = fnv1a_update(h, "\0LIB\0");
     h = fnv1a_update(h, lib_dir);
+    h = fnv1a_update(h, str("\0SKIP\0", skip_inv_mask));
     h = hash_file_stat(h, t2g_bin);
     h = hash_file_stat(h, goose_bin);
     h = hash_file_stat(h, "tools/tla/vals.goose");
@@ -225,6 +309,10 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
         var gcmd: u8[>..] = [];
         push_arg(gcmd, t2g_bin);
+        if skip_inv_mask > 0 {
+            push_arg(gcmd, "--skip-inv");
+            push_arg(gcmd, str(skip_inv_mask));
+        }
         push_arg(gcmd, spec_path);
         push_arg(gcmd, cfg_path);
         if lib_dir.len > 0 { push_arg(gcmd, lib_dir); }

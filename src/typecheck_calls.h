@@ -553,16 +553,18 @@ GOOSE_IMPL Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpe
     // again: as the one match that ranks best, or as the one that converts
     // an integer to a float, where neither tag dispatch (an ADT argument)
     // nor a builtin of the name comes first.
-    JudgeCallCasts(cands, best, argnodes, argvals, [&](vector<Val> &trial) {
-        vector<MatchInfo> ties, conv;
-        MatchCandidates(c, cands, env, trial, ties, conv, nullptr, name);
-        if (ties.size() == 1) return SameMatch(ties[0], best);
-        auto adt = any_of(trial.begin(), trial.end(), [](const Val &av) {
-            auto t = IsPlainRef(av.type) ? av.type->ref->sub : av.type;
-            return t && t->kind == TY_ENUM;
+    if (!casttyped.empty()) {
+        JudgeCallCasts(cands, best, argnodes, argvals, [&](vector<Val> &trial) {
+            vector<MatchInfo> ties, conv;
+            MatchCandidates(c, cands, env, trial, ties, conv, nullptr, name);
+            if (ties.size() == 1) return SameMatch(ties[0], best);
+            auto adt = any_of(trial.begin(), trial.end(), [](const Val &av) {
+                auto t = IsPlainRef(av.type) ? av.type->ref->sub : av.type;
+                return t && t->kind == TY_ENUM;
+            });
+            return ties.empty() && conv.size() == 1 && !nomatch && !adt && SameMatch(conv[0], best);
         });
-        return ties.empty() && conv.size() == 1 && !nomatch && !adt && SameMatch(conv[0], best);
-    });
+    }
     ContextualFloatCall(c, cands, env, argnodes, argvals, best, expected, name);
     FnSpec *denv = nullptr;
     if (best.nwritten < best.paramtypes.size()) {
@@ -2015,11 +2017,22 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
         // arrays the key's classes do not describe.
         for (size_t i = 0; i < roots.size() && i < spec->roots.size(); i++) {
             auto &sr = spec->roots[i];
-            sr.exact = sr.exact && roots[i].exact;
-            sr.concrete = sr.concrete && roots[i].concrete && rootsok;
-            for (auto &v : roots[i].via)
-                if (find(sr.via.begin(), sr.via.end(), v) == sr.via.end()) sr.via.push_back(v);
-            if (rootsok) spec->views[i].exact = spec->views[i].exact && views[i].exact;
+            if (recheck_single) {
+                if ((sr.exact && !roots[i].exact) ||
+                    (sr.concrete && !(roots[i].concrete && rootsok)) ||
+                    (rootsok && spec->views[i].exact && !views[i].exact)) {
+                    recheck_mutated_callee = true;
+                }
+                for (auto &v : roots[i].via)
+                    if (find(sr.via.begin(), sr.via.end(), v) == sr.via.end())
+                        recheck_mutated_callee = true;
+            } else {
+                sr.exact = sr.exact && roots[i].exact;
+                sr.concrete = sr.concrete && roots[i].concrete && rootsok;
+                for (auto &v : roots[i].via)
+                    if (find(sr.via.begin(), sr.via.end(), v) == sr.via.end()) sr.via.push_back(v);
+                if (rootsok) spec->views[i].exact = spec->views[i].exact && views[i].exact;
+            }
         }
         if (spec->inprogress) {
             for (auto v : spec->narrowedenv)
@@ -2035,9 +2048,12 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
             JoinCycle(spec, callnode);
             ValidateThreadArgs(spec, argvals, callnode);
         }
-        vector<pair<SFunction *, FnSpec *>> path;
-        for (auto &f : frames) path.push_back({ f.isfunval ? nullptr : f.sf, f.spec });
-        spec->neededges.push_back({ callnode, std::move(path) });
+        if (spec->inprogress || spec->stale || CycleHead(spec)->inprogress) {
+            vector<pair<SFunction *, FnSpec *>> path;
+            path.reserve(frames.size());
+            for (auto &f : frames) path.push_back({ f.isfunval ? nullptr : f.sf, f.spec });
+            spec->neededges.push_back({ callnode, std::move(path) });
+        }
         ValidateNeeds(spec, callnode);
         NoteLitArgs(spec, argvals, callnode);
         // A member of a cycle whose next round has yet to check it again.
@@ -2084,6 +2100,7 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
 // Only the callee's lexical environment is shared; ordinary caller locals
 // are separate from a non-nested function. Globals are always shared.
 GOOSE_IMPL vector<VarDef *> TypeCheck::NarrowedOptionals(const MatchInfo &mi) {
+    if (narrowedglobals.empty() && !mi.env && mi.fnvals.empty()) return {};
     vector<VarDef *> out;
     set<VarDef *> seenvars;
     set<FnSpec *> seenenvs;
@@ -3669,7 +3686,13 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
     // values written in it keep their identity, which specialization keys
     // carry (FnValBind).
     if (!spec->body) {
-        spec->body = (Block *)sf->body->Clone(ast);
+        if (sf->single_ref_safe && !sf->body_borrowed && !ast.keep_parsed_bodies && !ast.exemplars) {
+            spec->body = sf->body;
+            sf->body_borrowed = true;
+        } else {
+            assert(!sf->body_borrowed && "single_ref_safe function unexpectedly got 2nd specialization");
+            spec->body = (Block *)sf->body->Clone(ast);
+        }
         if (sf->coro) CoroPrologue(spec);
     }
     // A body the parser lost a statement of, or that holds an incomplete
