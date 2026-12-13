@@ -6,11 +6,13 @@
 
 # The Goose Programming Language
 
-> **This is a fork** of [aardappel/goose](https://github.com/aardappel/goose), tracking its
-> `master`. It adds contracts proved by Z3, compile-time execution (`#run`), ownership with
-> sealed fields, `par for`, soa structs and a faster standard library: see
-> [docs/fork_changes.md](docs/fork_changes.md), the report
-> [docs/design/report_fork.md](docs/design/report_fork.md) and what is still weak,
+> **Gfork** — the official fork of [aardappel/goose](https://github.com/aardappel/goose),
+> tracking upstream `master` on branch `fork`. It adds Z3 contracts & Spacer CHC, compile-time
+> execution (`#run`, `#platform`, `@!expr` notes), resident incremental `goose dev`, verified GPU
+> compute (`@gpu::kernel`), completion `io_ring` (`io_uring`/IOCP), an internalized TLA+ model
+> checker, and a SIMD/SWAR standard library: see [docs/fork_changes.md](docs/fork_changes.md),
+> [HANDOVER.md](HANDOVER.md), the [gfork skill](.agents/skills/gfork/SKILL.md),
+> [docs/design/report_fork.md](docs/design/report_fork.md), and
 > [docs/design/deficiencies.md](docs/design/deficiencies.md).
 
 A memory-safe systems language with no heap allocator, garbage collector, or

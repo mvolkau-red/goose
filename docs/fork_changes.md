@@ -1,11 +1,15 @@
-# What this fork adds to Goose
+# Gfork — What this fork adds to Goose
 
-The fork tracks upstream `master` (aardappel/goose) and adds the work below on the branch `fork`.
+**Gfork** is the official name of this Goose fork. It tracks upstream `master` (`aardappel/goose`)
+and develops on branch `fork` ([PR #1](https://github.com/mvolkau-red/goose/pull/1)).
+For the current state, benchmark baselines, and agent handover, see [HANDOVER.md](../HANDOVER.md)
+and the [gfork skill](../.agents/skills/gfork/SKILL.md).
 For the living **Feature Coherence & Keyword Minimization Matrix** across all current and planned
-features, see [docs/design/feature_coherence.md](design/feature_coherence.md). Design notes and
-research are in [docs/design/report_fork.md](design/report_fork.md); the known gaps are in
-[docs/design/deficiencies.md](design/deficiencies.md). Compile-time cost of each feature is
-measured with `bench/compile_cost.py`.
+features, see [docs/design/feature_coherence.md](design/feature_coherence.md). Complete phase
+roadmaps live in [docs/design/followup_plan_phases22_plus.md](design/followup_plan_phases22_plus.md);
+earlier design notes and known gaps are in [docs/design/report_fork.md](design/report_fork.md) and
+[docs/design/deficiencies.md](design/deficiencies.md). Compile-time cost is measured with
+`bench/compile_cost.goose`.
 
 ## On `fork` now
 
