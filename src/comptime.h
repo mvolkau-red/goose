@@ -6,10 +6,75 @@
 // everything the program is made of, so that an unchanged one is not run again.
 #pragma once
 
+struct ComptimeTraceEntry {
+    string label;
+    double ms = 0.0;
+    int64_t rss_mb = 0;
+    const char *mode = "jit";   // "jit", "native", "cached"
+    int rc = 0;
+};
+
 struct ComptimeStats {
     int runs = 0, hits = 0, pure = 0;   // pure: runs and hits whose generator is a pure fn (purity.h)
     double ms = 0;
+    vector<ComptimeTraceEntry> trace_entries;
 };
+
+inline void RecordComptimeTrace(ComptimeStats *st, bool trace, const string &label, double ms,
+                                const char *mode, int rc = 0, int64_t rss_mb_override = -1) {
+    if (!trace || !st) return;
+    int64_t rss_mb = rss_mb_override >= 0 ? rss_mb_override
+                                          : (int64_t)(ProcessCurrentRssBytes() / (1024ULL * 1024ULL));
+    st->trace_entries.push_back({ label, ms, rss_mb, mode, rc });
+}
+
+inline string SanitizeComptimeLabel(const string &raw) {
+    string out;
+    out.reserve(std::min<size_t>(raw.size(), 96));
+    bool prev_ws = false;
+    for (char c : raw) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!out.empty() && !prev_ws) out += ' ';
+            prev_ws = true;
+        } else {
+            out += c;
+            prev_ws = false;
+        }
+        if (out.size() >= 93) {
+            out += "...";
+            break;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+inline void PrintComptimeTraceSummary(const ComptimeStats &st) {
+    if (st.trace_entries.empty()) return;
+    auto sorted = st.trace_entries;
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const ComptimeTraceEntry &a, const ComptimeTraceEntry &b) { return a.ms > b.ms; });
+    double total_ms = 0.0;
+    int64_t peak_rss = (int64_t)(ProcessPeakRssBytes() / (1024ULL * 1024ULL));
+    for (auto &e : sorted) {
+        total_ms += e.ms;
+        if (e.rss_mb > peak_rss) peak_rss = e.rss_mb;
+    }
+    fprintf(stderr, "[comptime] summary (%d block(s), total %.1f ms, peak RSS %lld MiB):\n",
+            (int)sorted.size(), total_ms, (long long)peak_rss);
+    size_t top = std::min<size_t>(sorted.size(), 10);
+    for (size_t i = 0; i < top; i++) {
+        auto &e = sorted[i];
+        auto lbl = SanitizeComptimeLabel(e.label);
+        if (e.rc != 0)
+            fprintf(stderr, "  %2zu. %8.1f ms | %4lld MiB | %-6s | %s (rc=%d)\n",
+                    i + 1, e.ms, (long long)e.rss_mb, e.mode, lbl.c_str(), e.rc);
+        else
+            fprintf(stderr, "  %2zu. %8.1f ms | %4lld MiB | %-6s | %s\n",
+                    i + 1, e.ms, (long long)e.rss_mb, e.mode, lbl.c_str());
+    }
+    fflush(stderr);
+}
 
 struct ComptimeEnv {
     vector<string> stdlibdirs;
@@ -64,6 +129,7 @@ struct ComptimeRun {
     double limit = 0;
     int64_t mem_limit_mb = 0;    // 0 = unlimited
     bool trace = false;
+    ComptimeStats *stats = nullptr;
     string label;                // Human-readable directive label for stderr heartbeats.
     clock_t start = 0;
     chrono::steady_clock::time_point wall_start;
@@ -733,8 +799,9 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     goose_jit_hooks(&hooks);
     fflush(stdout);
     int rc = RunJit(jit, vpath, {});
+    double ms = chrono::duration<double, milli>(chrono::steady_clock::now() - run.wall_start).count();
+    RecordComptimeTrace(run.stats, run.trace, run.label, ms, "jit", rc);
     if (run.trace || run.printed_heartbeat) {
-        double ms = chrono::duration<double, milli>(chrono::steady_clock::now() - run.wall_start).count();
         fprintf(stderr, "[comptime] done: %s in %.1f ms (rc=%d)\n", run.label.c_str(), ms, rc);
         fflush(stderr);
     }
@@ -857,7 +924,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         run.outer = env.outer;
         run.limit = env.limit;
         run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
-        run.trace = env.trace;
+        run.trace = env.trace; run.stats = env.stats;
         run.label = rq.call;
         run.declared = inp.declaredpaths;
         run.allowed_dirs = inp.alloweddirs;
@@ -933,6 +1000,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         (cached ? env.stats->hits : env.stats->runs)++;
         env.stats->pure += pureprog;
         env.stats->ms += chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
+        if (cached) RecordComptimeTrace(env.stats, env.trace, rq.call, 0.0, "cached");
     }
     return text;
 }
@@ -1022,7 +1090,11 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
                     it.rq.type = ty;
                     it.bytes = saved.substr(pos);
                     it.ok = true;
-                    if (env.stats) { env.stats->hits++; if (cachedpure) env.stats->pure++; }
+                    if (env.stats) {
+                        env.stats->hits++;
+                        if (cachedpure) env.stats->pure++;
+                        RecordComptimeTrace(env.stats, env.trace, it.rq.call, 0.0, "cached");
+                    }
                     continue;
                 }
             }
@@ -1099,7 +1171,7 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
         run.outer = env.outer;
         run.limit = env.limit;
         run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
-        run.trace = env.trace;
+        run.trace = env.trace; run.stats = env.stats;
         run.label = vpath;
         run.declared = resolved[grp[0]].declaredpaths;
         run.allowed_dirs = resolved[grp[0]].alloweddirs;
@@ -1713,7 +1785,10 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
                                    ast.target.debug ? "1" : "0", "\n", vtext));
     auto entry = cat(GooseHome(), "/constcheck/", key, ".ok");
     auto diag_entry = cat(GooseHome(), "/constcheck/", key, ".diag");
-    if (FileExists(entry)) return;
+    if (FileExists(entry)) {
+        RecordComptimeTrace(env.stats, env.trace, cat("#const_check (", sites.size(), ")"), 0.0, "cached");
+        return;
+    }
     if (cacheonly) {
         string cached;
         if (LoadFile(diag_entry, cached) && !cached.empty()) {
@@ -1763,7 +1838,7 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
     run.outer = &ast;
     run.limit = limit;
     run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
-    run.trace = env.trace;
+    run.trace = env.trace; run.stats = env.stats;
     run.label = "#const_check";
     int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE);
     if (run.failedat) {
@@ -1828,7 +1903,10 @@ inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
                                    ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
                                    ast.target.debug ? "1" : "0", "\n", vtext));
     auto entry = cat(GooseHome(), "/expects/", key, ".ok");
-    if (FileExists(entry)) return (int)expects.size();
+    if (FileExists(entry)) {
+        RecordComptimeTrace(env.stats, env.trace, cat("@expect (", expects.size(), ")"), 0.0, "cached");
+        return (int)expects.size();
+    }
 
     Ast sub;
     sub.cttick = true;
@@ -1854,7 +1932,7 @@ inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
     run.outer = &ast;
     run.limit = limit;
     run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
-    run.trace = env.trace;
+    run.trace = env.trace; run.stats = env.stats;
     run.label = "@expect";
     int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE);
     if (run.failedat) {
@@ -1972,6 +2050,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         auto centry = cat(home_abs, "/checkcache/", ch_hex, ".out");
         string check_out;
         bool have_cached = LoadFile(centry, check_out);
+        if (have_cached) RecordComptimeTrace(env.stats, env.trace, rq.call, 0.0, "cached");
         if (env.cacheonly && !have_cached) continue;
         if (!have_cached && want_native) {
             if (env.strict || env.pureonly) {
@@ -2088,9 +2167,12 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             }
             bool timed_out = false, mem_exceeded = false;
             int64_t eff_mem = ResolveComptimeMemLimitMB(req_mem_mb);
-            int nrc = RunPassthroughBounded({ bin_path }, req_limit, eff_mem, timed_out, mem_exceeded);
+            int64_t child_peak_mb = 0;
+            int nrc = RunPassthroughBounded({ bin_path }, req_limit, eff_mem, timed_out, mem_exceeded,
+                                            env.trace ? &child_peak_mb : nullptr);
             if (env.trace) {
                 double ms = chrono::duration<double, milli>(chrono::steady_clock::now() - nt0).count();
+                RecordComptimeTrace(env.stats, env.trace, rq.call, ms, "native", nrc, child_peak_mb);
                 fprintf(stderr, "[comptime] done native: %s in %.1f ms (rc=%d)\n", rq.call.c_str(), ms, nrc);
                 fflush(stderr);
             }
@@ -2157,7 +2239,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             run.usedecls = true;
             run.limit = req_limit;
             run.mem_limit_mb = ResolveComptimeMemLimitMB(req_mem_mb);
-            run.trace = env.trace;
+            run.trace = env.trace; run.stats = env.stats;
             run.label = rq.call;
             run.declared = inp.declaredpaths;
             run.allowed_dirs = inp.alloweddirs;
@@ -2358,7 +2440,7 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
     run.purity = &purity;
     run.limit = env.limit;
     run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
-    run.trace = env.trace;
+    run.trace = env.trace; run.stats = env.stats;
     run.label = codemod_path;
     run.strict = env.strict;
     int code = RunComptimeJit(sub, run, codemod_path, env.exe, "", env.steps, JIT_READ_STRICT_ONLY);

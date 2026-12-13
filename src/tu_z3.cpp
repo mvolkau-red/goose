@@ -678,7 +678,6 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
         else { st = "UNKNOWN"; rule = r.has_cti ? "tla/prove/cti" : "tla/prove/unknown"; lvl = "warning"; }
     };
     FILE *dst = out ? out : stdout;
-    auto JsonQ = [](string_view s) { string o; JsonQuote(o, s); return o; };
     string spec_q = JsonQ(spec_name);
     bool pass = (ok == results.size() && bad == 0 && unk == 0);
     if (format == "json") {

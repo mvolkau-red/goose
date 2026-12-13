@@ -14,8 +14,8 @@ void RunParCheck(Ast &ast) {
     ParCheck(ast).Run();
 }
 
-void RunAuditReport(Ast &ast, FILE *msgs) {
-    AuditReport(ast, msgs);
+void RunAuditReport(Ast &ast, FILE *msgs, const string &format) {
+    AuditReport(ast, msgs, format);
 }
 
 void RunAuditPolicy(Ast &ast, const string &policy_path) {

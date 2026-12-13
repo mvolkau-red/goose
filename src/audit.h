@@ -6,6 +6,7 @@
 // without a check (docs/design/ownership.md).
 
 #pragma once
+#include "json.h"
 
 namespace goose {
 
@@ -33,7 +34,7 @@ inline void AuditCollect(Ast &ast, set<SFunction *> &found) {
     ast.ForEachRootTree([&](Node *n) { walk(n); });
 }
 
-inline void AuditReport(Ast &ast, FILE *out) {
+inline void AuditReport(Ast &ast, FILE *out, const string &format = "text") {
     set<SFunction *> found;
     AuditCollect(ast, found);
 
@@ -42,6 +43,96 @@ inline void AuditReport(Ast &ast, FILE *out) {
     for (auto sf : found) {
         (sf->isextern ? externs : trusteds)++;
         bymodule[ast.sources[sf->line.fileidx].first].push_back(sf);
+    }
+    if (format == "json") {
+        fprintf(out, "{\"extern_count\":%d,\"trusted_count\":%d,\"files\":[", externs, trusteds);
+        bool first_file = true;
+        for (auto &[file, fns] : bymodule) {
+            std::sort(fns.begin(), fns.end(), [](SFunction *a, SFunction *b) { return a->line.line < b->line.line; });
+            auto fileidx = fns[0]->line.fileidx;
+            const char *scope = ast.StdlibFile(fileidx) ? "stdlib" : ast.FetchedOrBuiltinFile(fileidx) ? "package" : "program";
+            fprintf(out, "%s{\"file\":%s,\"scope\":\"%s\",\"entries\":[",
+                    first_file ? "" : ",", JsonQ(file).c_str(), scope);
+            first_file = false;
+            for (size_t i = 0; i < fns.size(); i++) {
+                auto sf = fns[i];
+                fprintf(out, "%s{\"kind\":\"%s\",\"line\":%d,\"name\":%s",
+                        i ? "," : "", sf->isextern ? "extern" : "trusted", sf->line.line, JsonQ(sf->qname).c_str());
+                if (sf->isextern) {
+                    fprintf(out, ",\"cname\":%s", JsonQ(sf->cname).c_str());
+                    if (!sf->dylib.empty()) fprintf(out, ",\"dylib\":%s", JsonQ(sf->dylib).c_str());
+                }
+                fputc('}', out);
+            }
+            fprintf(out, "]}");
+        }
+        // Only list native packages actually reached by the program (matching NativePackagesUsed).
+        set<int> used_pkgs;
+        if (!ast.packages.empty() && ast.packages[0].HasNative()) used_pkgs.insert(0);
+        for (auto sf : found) {
+            if (!sf->isextern || !sf->dylib.empty()) continue;
+            if (sf->line.fileidx < 0 || sf->line.fileidx >= (int)ast.filepkg.size()) continue;
+            auto pidx = ast.filepkg[sf->line.fileidx];
+            if (pidx >= 0 && pidx < (int)ast.packages.size() && ast.packages[pidx].HasNative())
+                used_pkgs.insert(pidx);
+        }
+        vector<int> q(used_pkgs.begin(), used_pkgs.end());
+        for (size_t qi = 0; qi < q.size(); qi++) {
+            for (auto req : ast.packages[q[qi]].required) {
+                if (req >= 0 && req < (int)ast.packages.size() && ast.packages[req].HasNative() &&
+                    used_pkgs.insert(req).second)
+                    q.push_back(req);
+            }
+        }
+        auto rel_norm = [](const string &root, const string &p) {
+            std::error_code ec;
+            auto abs_r = filesystem::absolute(filesystem::path(root.empty() ? "." : root), ec);
+            string r = ec ? root : abs_r.lexically_normal().generic_string();
+            string s = p;
+            for (auto &c : r) if (c == '\\') c = '/';
+            for (auto &c : s) if (c == '\\') c = '/';
+            while (!r.empty() && r.back() == '/') r.pop_back();
+            if (!r.empty() && s.size() > r.size() + 1 && s.compare(0, r.size(), r) == 0 && s[r.size()] == '/')
+                return s.substr(r.size() + 1);
+            return s;
+        };
+        auto hash_file_list = [&](const string &root, const vector<string> &paths, string &hash_in,
+                                  vector<string> *out_rel) {
+            vector<pair<string, string>> items;
+            items.reserve(paths.size());
+            for (auto &p : paths) items.push_back({ rel_norm(root, p), p });
+            std::sort(items.begin(), items.end());
+            for (auto &[rel, full] : items) {
+                if (out_rel) out_rel->push_back(rel);
+                Append(hash_in, rel, "\n");
+                string body;
+                if (LoadFile(full, body)) {
+                    for (char c : body) if (c != '\r') hash_in += c;
+                    hash_in += '\n';
+                }
+            }
+        };
+        fprintf(out, "],\"native_packages\":[");
+        bool first_pkg = true;
+        for (int pidx : used_pkgs) {
+            auto &pkg = ast.packages[pidx];
+            vector<string> rel_cs, rel_ch;
+            string hash_in = cat(pkg.name, "\n", pkg.cmake_target, "\n");
+            hash_file_list(pkg.root, pkg.csources, hash_in, &rel_cs);
+            hash_file_list(pkg.root, pkg.cheaders, hash_in, &rel_ch);
+            fprintf(out, "%s{\"name\":%s,\"root\":%s,\"cache_key\":%s,\"cmake_target\":%s,\"c_hash\":\"%s\",\"c_sources\":[",
+                    first_pkg ? "" : ",", JsonQ(pkg.name).c_str(), JsonQ(pkg.root).c_str(),
+                    JsonQ(pkg.cachekey).c_str(), JsonQ(pkg.cmake_target).c_str(), Hex16(hash_in).c_str());
+            first_pkg = false;
+            for (size_t i = 0; i < rel_cs.size(); i++)
+                fprintf(out, "%s%s", i ? "," : "", JsonQ(rel_cs[i]).c_str());
+            fprintf(out, "],\"c_headers\":[");
+            for (size_t i = 0; i < rel_ch.size(); i++)
+                fprintf(out, "%s%s", i ? "," : "", JsonQ(rel_ch[i]).c_str());
+            fprintf(out, "]}");
+        }
+        fprintf(out, "]}\n");
+        return;
     }
     fprintf(out, "audit: %d extern fn, %d trusted fn reached, in %d file(s)\n", externs, trusteds,
             (int)bymodule.size());

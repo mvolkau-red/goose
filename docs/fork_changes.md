@@ -282,15 +282,16 @@ earlier design notes and known gaps are in [docs/design/report_fork.md](design/r
   - Tests: `tla_examples_verify` 8a-8f (35/35, each case interpreted and compiled, results pinned to
     TLC).
 
-**Phase 31A–31C — Strict `#`/`@`/`$` Sigils, Observable Unbounded Comptime, Beyond-Spock Engine, Native `@spec` & Verified GPU Exact BFS**
+**Phase 31 (Stages 31A–31D ✅ COMPLETE) — Strict `#`/`@`/`$` Sigils, Observable Unbounded Comptime, Beyond-Spock Engine, Native `@spec`, Verified GPU Exact BFS & 90/10 CLI Unification**
 - Strict 4-sigil split (`#`/`#!` comptime/codegen, `@`/`@!` formal verification ONLY, `$` string/template control flow `$for`/`$if`/`$else`/`$do`/`${=raw}`, `const` immutability), full `lsp_protocol.py` / `format.py` / `tree-sitter` (47/47) parity, unbounded observable `#check` with stderr heartbeats + recursion/RSS guards + cached native `#comptime(native)`.
 - `--exact` 0-collision BFS, Z3 Arrays/Sets/Records + Houdini k-ind + CTI + BMC + Spacer `tla2goose --prove`/`goose --tla-prove`, CTL/Büchi LTL/`@history`/`@deadline`/DTMC/POR/`--check-coverage`, compiled `--trace` v2, unified text/JSON/SARIF 2.1.0 verdicts.
 - Native Goose `@spec` (`stdlib/spec.goose` sharing host `sealed struct invariant`, exact structural BFS, CTL/LeadsTo, zero-alloc in-memory `TraceMonitor<M>`, Stage 2/3 Z3 refinement injection & live `goose lsp` `inlayHint` badges), `tla2goose --lift` (`docs/design/io_ring.tla` 716k exact states in **965 ms = 12.3×** vs `tlc --exact`, bit-exact), thin `#check #run tla::check_file/check_inline`, and **Verified GPU-Resident Exact Frontier BFS** (`stdlib/gpu_bfs.goose`, PTX 6.0 64-bit atomics proved abortfree/race-free, exact out-of-core frontier-overflow-safe disk spill): **16.78M exact states in 176.8 ms kernel (`94.90 Mstates/s` = 50.5× CPU Win) / 179.6 ms (`93.42 Mstates/s` = 61.9× CPU WSL2)** on GTX 1050 Ti.
+- **Stage 31D (90/10 CLI Unification & Agent Onboarding)**: `--audit --format=json` (reachable native C `c_sources`/`c_headers` + deterministic cross-OS `c_hash`), `--verdict` `surviving_traps` JSON/SARIF/text breakdown (`bounds`/`div`/`overflow`/`assert`/`abort` matching codegen 1:1), `--comptime-trace` RAII sorted duration + child/host peak RSS summary footer (`jit`/`native`/`cached`), `--profile <fast|default|checked|release>` (`checked` = `-O3` + `GS_DEBUG=1` + runtime contracts ON: **23.0× faster** than `--debug` on 200M signed-overflow loop), `stdlib/prof.goose` RFC 8259 JSON baseline save/compare + `--max-regress` CLI parser, `docs/agents.md`, `docs/llms.txt`, and living docs (`docs/gfork_cli_flags.md`, `docs/gfork_comptime.md`, `docs/gfork_verification_and_formal.md`) synced.
 
 ## Next
 
-Phases 11–30 and Phase 31 Stages 31A–31C are complete on `fork` (synced with upstream `origin/master` `a8de9df3`, 0 new reserved keywords, **47/47** tree-sitter parity). See:
-- [Follow-Up Roadmap (Phases 31–36)](design/followup_plan_phases31_plus.md) (next: Stage 31D → Phase 32)
+Phases 11–31 are complete on `fork` (synced with upstream `origin/master` `a8de9df3`, 0 new reserved keywords, **47/47** tree-sitter parity). See:
+- [Follow-Up Roadmap (Phases 31–36)](design/followup_plan_phases31_plus.md) (next: Phase 32 — Pure-Goose Agent CLI Suite & Parallel Multi-Assign)
 - [Next Horizon Plan (Phases 11–15)](design/next_horizon_plan.md)
 - [Next Stage Plan (Phases 16–21)](design/next_stage_plan_phases16_19.md)
 - [Follow-Up Roadmap (Phases 22–30, COMPLETE)](design/followup_plan_phases22_plus.md), built around [platforms](design/platforms.md)

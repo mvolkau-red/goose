@@ -26,8 +26,9 @@ ProcessResult RunProcess(const vector<string> &argv, const string &cwd = "", boo
 int RunPassthrough(const vector<string> &argv);
 
 // Runs argv inheriting stdio with optional wall-clock (`limit_sec > 0`) and RSS (`mem_mb > 0`) caps.
+// If `peak_rss_mb` is non-null, writes the child process's peak RSS in MiB (0 if unavailable).
 int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t mem_mb,
-                          bool &timed_out, bool &mem_exceeded);
+                          bool &timed_out, bool &mem_exceeded, int64_t *peak_rss_mb = nullptr);
 
 // Spawns argv inheriting stdin/stdout/stderr without waiting; returns a non-zero child handle or 0 on failure.
 intptr_t SpawnPassthrough(const vector<string> &argv);

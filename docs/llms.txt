@@ -1,0 +1,24 @@
+# Gfork (Goose Fork) — Documentation Index for AI Agents & Tools
+
+> Gfork tracks upstream `aardappel/goose` (`master`) on branch `fork`.
+> Zero new reserved keywords; strict 4-sigil split (`#` comptime/codegen, `@` formal verification ONLY, `$` templates/strings, `const` immutability).
+
+## Start Here (90% Everyday Reference)
+- [docs/agents.md](agents.md): Concise guide to writing Goose/Gfork from Rust/Go/Zig priors, ownership/root-struct rules, 90/10 CLI cheat sheet, and common pitfalls.
+- [docs/gfork_cli_flags.md](gfork_cli_flags.md): Authoritative CLI verbs, build profiles (`--fast`, `--profile checked`, `--release`), `--verdict`, `--audit --format=json`, `--comptime-trace`, TLA+ tools, and `GOOSE_*` env vars.
+- [docs/gfork_comptime.md](gfork_comptime.md): Strict `#`/`@`/`$` sigils, 17 `ConstQuery` ops, `#run`/`#insert #run`/`#check #run`, `#comptime(native)`, `#budget(...)`, 20 flat SoA reflection tables, and `#html`/`#template`.
+- [docs/gfork_verification_and_formal.md](gfork_verification_and_formal.md): `linear`/`sealed struct invariant`, Z3 SMT + k-induction + Spacer CHC, `--verdict` `surviving_traps`, native Goose `@spec` (`stdlib/spec.goose`) + live LSP badges, `tla2goose --lift`, embedded TLA+/PlusCal suite (`tools/tla/`), and verified GPU compute + GPU-resident exact BFS (`stdlib/gpu_bfs.goose`).
+
+## Core Language & Architecture
+- [docs/reference.md](reference.md): Upstream + Gfork language & builtin reference.
+- [docs/goose_spec.md](goose_spec.md): Formal Goose language specification.
+- [docs/fork_changes.md](fork_changes.md): Chronological summary of all Gfork additions vs upstream Goose.
+- [HANDOVER.md](../HANDOVER.md): Current machine paths, verified benchmark baselines, and roadmap status.
+
+## Design Blueprints & Benchmarks
+- [docs/design/followup_plan_phases31_plus.md](design/followup_plan_phases31_plus.md): Active Phases 31–36 roadmap.
+- [docs/design/research_beyond_spock_native_specs_and_unbounded_comptime.md](design/research_beyond_spock_native_specs_and_unbounded_comptime.md): Native `@spec`, `#`/`@`/`$` sigils, unbounded comptime & GPU Exact BFS design.
+- [docs/design/research_mk_lang_synergies.md](design/research_mk_lang_synergies.md): 90/10 CLI pruning & agent-DX audit.
+- [docs/design/research_gforkdb_verified_storage_and_jepsen_at_home.md](design/research_gforkdb_verified_storage_and_jepsen_at_home.md): VOPR, Jepsen-at-Home, `GforkCore`/`KV`/`Records`/`Columns`.
+- [bench/fourneau/README.md](../bench/fourneau/README.md): HTTP/1.1 + H2 + Conduit dragrace benchmarks.
+- [bench/gpu/README.md](../bench/gpu/README.md): Live GTX 1050 Ti verified GPU compute & 94.9 Mstates/s Exact BFS benchmarks.

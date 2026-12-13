@@ -4,7 +4,7 @@
 
 > **Start here for the next agent:**
 > 1. Load and follow **[`.agents/skills/gfork/SKILL.md`](.agents/skills/gfork/SKILL.md)** and **[`.agents/skills/ponytails/SKILL.md`](.agents/skills/ponytails/SKILL.md)** before editing code.
-> 2. **Continue implementation at [`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) (Phases 31–36), starting with Phase 31 / Stage 31D** (90/10 CLI Unification, `--profile checked`, `docs/agents.md`, `docs/llms.txt` & 31C/31D Living Doc-Sync — **Stages 31A, 31B & 31C ✅ COMPLETE**).
+> 2. **Continue implementation at [`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) (Phases 31–36), starting with Phase 32 / Stage 32A** (Parallel Multi-Assign `a, b = x, y`, `stdlib/regex.goose`, `stdlib/zstd.goose`, fast parallel `fs` — **Phase 31 Stages 31A–31D ✅ COMPLETE**).
 
 ---
 
@@ -12,8 +12,8 @@
 
 ### Active Next Roadmap (START HERE)
 - **[`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) — Phases 31–36 (IN PROGRESS)**:
-  - **Phase 31**: **Stage 31A ✅ DONE** (Sigil Hygiene + LSP 100% + Unbounded Comptime + `#comptime(native)`) → **Stage 31B ✅ DONE** (`--exact` 0-collision BFS, Z3 `prove` Arrays/Sets/Records + Houdini k-ind + CTI + BMC + Spacer, CTL/Büchi LTL/`@history`/`@deadline`/DTMC/POR/`--coverage`, compiled `--trace` v2, unified JSON/SARIF) → **Stage 31C ✅ DONE** (Native Goose `@spec` in `stdlib/spec.goose` + live LSP inlay badges + `tla2goose --lift` **12.3×** vs `tlc --exact` on 716k-state `io_ring.tla` + Verified GPU-Resident Exact Frontier BFS **94.9 Mstates/s** kernel / **82.8 Mstates/s** E2E = **50.5–61.9×** vs CPU on GTX 1050 Ti) → **Stage 31D (NEXT)**: 90/10 CLI unification (`--audit --format=json`, `--verdict` `surviving_traps`, `--comptime-trace` footer, `--profile checked`, `prof --baseline`), `docs/agents.md`, `docs/llms.txt`, and living doc-sync.
-  - **Phase 32**: Pure-Goose Agent CLI Suite (`ggrep`, `gfd`, `gdu`, `gjq`, `gawk` + `stdlib/regex.goose`, `stdlib/zstd.goose`).
+  - **Phase 31 (✅ COMPLETE)**: **Stage 31A ✅ DONE** (Sigil Hygiene + LSP 100% + Unbounded Comptime + `#comptime(native)`) → **Stage 31B ✅ DONE** (`--exact` 0-collision BFS, Z3 `prove` Arrays/Sets/Records + Houdini k-ind + CTI + BMC + Spacer, CTL/Büchi LTL/`@history`/`@deadline`/DTMC/POR/`--coverage`, compiled `--trace` v2, unified JSON/SARIF) → **Stage 31C ✅ DONE** (Native Goose `@spec` in `stdlib/spec.goose` + live LSP inlay badges + `tla2goose --lift` **12.3×** vs `tlc --exact` on 716k-state `io_ring.tla` + Verified GPU-Resident Exact Frontier BFS **94.9 Mstates/s** kernel / **82.8 Mstates/s** E2E = **50.5–61.9×** vs CPU on GTX 1050 Ti) → **Stage 31D ✅ DONE** (`--audit --format=json` + reachable native C `c_sources`/`c_headers`/`c_hash`, `--verdict` `surviving_traps`, `--comptime-trace` RAII summary + child peak RSS, `--profile checked` **23.0×** faster than `--debug`, `prof.goose` RFC 8259 JSON baseline + `--max-regress`, `docs/agents.md`, `docs/llms.txt`, living docs 100% synced).
+  - **Phase 32 (NEXT)**: Parallel multi-assign (`a, b = x, y`) + Pure-Goose Agent CLI Suite (`stdlib/regex.goose`, `stdlib/zstd.goose`, fast parallel `d_type` `fs`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk`).
   - **Phase 33**: General "Jepsen-at-Home" & TigerBeetle VOPR Framework (`BlockIo`/`SimBlockDev`, `linearize.goose`, `elle.goose`, V4 `--check-coverage`/swarm/shrink/GPU VOPR).
   - **Phase 34**: Spec-first `GforkCore` (Durability + HA + DR) + `GforkKV` (real Podman/WSL2 Jepsen & cluster-wipe PITR drills) + Zero-SQL `GforkRecords` & official Conduit showdown.
   - **Phase 35**: Zero-SQL `GforkColumns` (DuckDB + verified GPU `@monoid` analytics) + async WAL→Columnar CDC + Phase 30 carry-over polish (`io_ring` `CQE_SKIP`/`SEND_ZC`, `dispatch` in `http`/`cli`).

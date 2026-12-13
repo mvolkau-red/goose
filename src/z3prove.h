@@ -3804,12 +3804,6 @@ struct ContractProver {
         fprintf(out, "\n");
     }
 
-    static string JsonQ(string_view s) {
-        string o;
-        JsonQuote(o, s);
-        return o;
-    }
-
     void SaveVerdictBadges() {
         for (size_t fi = 0; fi < ast.sources.size(); fi++) {
             if (ast.StdlibFile((int)fi) || !ast.sources[fi].second) continue;
@@ -3853,11 +3847,88 @@ struct ContractProver {
         }
         if (cfg.verdict) {
             int ext_cnt = 0, trusted_cnt = 0, narrow_cnt = 0;
+            struct TrapSite { int kind_id; const char *kind; int file, line, col; };
+            vector<TrapSite> trap_sites;
+            set<tuple<int, int, int, int>> trap_seen;
+            int trap_counts[5] = { 0, 0, 0, 0, 0 }; // 0=bounds, 1=div, 2=overflow, 3=assert, 4=abort
+            auto add_trap = [&](int kid, const char *kname, const Line &ln) {
+                if (ln.fileidx < 0 || ln.fileidx >= (int)ast.sources.size() || ast.StdlibFile(ln.fileidx)) return;
+                if (trap_seen.insert({ kid, ln.fileidx, ln.line, ln.col }).second) {
+                    trap_counts[kid]++;
+                    trap_sites.push_back({ kid, kname, ln.fileidx, ln.line, ln.col });
+                }
+            };
+            auto check_arith = [&](TypeExpr *t, bool is_div_mod, bool nonneg, Node *rhs, bool nochk, const Line &ln) {
+                if (!t || t->kind != TY_INT) return;
+                bool is_u = IsUnsigned(t->intstorage);
+                if (is_div_mod && !nonneg) {
+                    auto ri = Is<IntLit>(rhs);
+                    bool safe_lit = ri && ri->val != 0 && (is_u || ri->val != -1);
+                    if (!safe_lit) add_trap(1, "div", ln);
+                } else if (!is_div_mod && !is_u && t->intstorage != IS_VARINT && !nochk) {
+                    add_trap(2, "overflow", ln);
+                }
+            };
             set<SFunction *> seen_fn;
-            function<void(Node *)> count_narrows = [&](Node *n) {
+            function<void(Node *)> scan_body = [&](Node *n) {
                 if (!n) return;
-                if (auto ac = Is<AsCast>(n); ac && ac->unchecked && !ac->implicit) narrow_cnt++;
-                n->Children(count_narrows);
+                if (auto ac = Is<AsCast>(n)) {
+                    if (ac->unchecked && !ac->implicit) narrow_cnt++;
+                    if (ac->totype && ac->totype->ix && !ac->nobc) add_trap(0, "bounds", ac->line);
+                    if (!ac->unchecked && ac->totype && ac->totype->kind == TY_INT &&
+                        ac->totype->intstorage != IS_VARINT && ac->child && ac->child->exprtype) {
+                        auto st = ac->child->exprtype;
+                        auto is = ac->totype->intstorage;
+                        if (st->kind == TY_FLT) {
+                            add_trap(2, "overflow", ac->line);
+                        } else if (st->kind == TY_INT && st->intstorage != IS_VARINT && st->intstorage != is) {
+                            bool traps = st->intstorage == IS_U64;
+                            if (!traps) {
+                                auto [slo, shi] = IntRange(st->intstorage);
+                                auto [lo, hi] = IntRange(is);
+                                traps = (slo < lo || shi > hi);
+                            }
+                            if (traps) add_trap(2, "overflow", ac->line);
+                        }
+                    }
+                } else if (auto ix = Is<Index>(n)) {
+                    if (!ix->nobc) add_trap(0, "bounds", ix->line);
+                } else if (auto se = Is<SliceExpr>(n)) {
+                    if (!se->nobc) add_trap(0, "bounds", se->line);
+                } else if (auto cl = Is<Call>(n)) {
+                    if ((cl->builtin == B_POP || cl->builtin == B_POP_N) && !cl->nobc)
+                        add_trap(0, "bounds", cl->line);
+                    else if (cl->builtin < 0 && cl->spec && Ast::IsGpuAtomic(cl->spec->sf) && !cl->nobc)
+                        add_trap(0, "bounds", cl->line);
+                    else if (cl->builtin == B_ASSERT && !cl->nobc)
+                        add_trap(3, "assert", cl->line);
+                    else if (cl->builtin == B_ABORT)
+                        add_trap(4, "abort", cl->line);
+                } else if (auto u = Is<Unary>(n)) {
+                    if (u->op == T_MINUS && u->exprtype && u->exprtype->kind == TY_INT &&
+                        !IsUnsigned(u->exprtype->intstorage) && u->exprtype->intstorage != IS_VARINT) {
+                        auto il = Is<IntLit>(u->child);
+                        auto lo = IntRange(u->exprtype->intstorage).first;
+                        if (!il || il->val == lo) add_trap(2, "overflow", u->line);
+                    }
+                } else if (auto b = Is<Binary>(n)) {
+                    if (b->op == T_DIV || b->op == T_MOD)
+                        check_arith(b->exprtype, true, b->nonneg, b->right, false, b->line);
+                    else if (b->op == T_PLUS || b->op == T_MINUS || b->op == T_MUL)
+                        check_arith(b->exprtype, false, false, nullptr, b->nochk, b->line);
+                } else if (auto a = Is<Assign>(n)) {
+                    auto t = a->lval ? a->lval->exprtype : nullptr;
+                    if (t && t->kind == TY_REF && t->ref) t = t->ref->sub;
+                    if (a->op == T_DIVEQ || a->op == T_MODEQ)
+                        check_arith(t, true, false, a->rhs, false, a->line);
+                    else if (a->op == T_PLUSEQ || a->op == T_MINUSEQ || a->op == T_MULEQ)
+                        check_arith(t, false, false, nullptr, a->nochk, a->line);
+                } else if (auto id = Is<IncDec>(n)) {
+                    auto t = id->lval ? id->lval->exprtype : nullptr;
+                    if (t && t->kind == TY_REF && t->ref) t = t->ref->sub;
+                    check_arith(t, false, false, nullptr, id->nochk, id->line);
+                }
+                n->Children(scan_body);
             };
             for (auto sp : ast.fnspecs) {
                 if (!sp->live || !sp->sf || ast.StdlibFile(sp->sf->line.fileidx)) continue;
@@ -3865,8 +3936,12 @@ struct ContractProver {
                     ext_cnt += sp->sf->isextern;
                     trusted_cnt += sp->sf->trusted;
                 }
-                if (sp->body) count_narrows(sp->body);
+                if (sp->body) scan_body(sp->body);
             }
+            std::sort(trap_sites.begin(), trap_sites.end(), [](const TrapSite &a, const TrapSite &b) {
+                return tie(a.file, a.line, a.col, a.kind_id) < tie(b.file, b.line, b.col, b.kind_id);
+            });
+            int trap_total = trap_counts[0] + trap_counts[1] + trap_counts[2] + trap_counts[3] + trap_counts[4];
             VerifyGpuAbortFree(ast, false);
             int kept = total - proven;
             bool pass = kept == 0 && vacuous == 0 && unknown == 0 && overbudget == 0 &&
@@ -3881,12 +3956,20 @@ struct ContractProver {
                         "\"laws\":{\"proved\":%d,\"total\":%d,\"failed\":%d},"
                         "\"gpu_kernels\":{\"proved\":%d,\"total\":%d,\"failed\":%d},"
                         "\"bounds\":{\"index_elided\":%d,\"index_total\":%d,\"pop_elided\":%d,\"pop_total\":%d,\"slice_elided\":%d,\"slice_total\":%d,\"assert_elided\":%d},"
-                        "\"escapes\":{\"extern\":%d,\"trusted\":%d,\"narrowing\":%d},"
-                        "\"mutants\":{\"killed\":%d,\"total\":%d,\"survived\":%d},\"items\":[",
+                        "\"surviving_traps\":{\"total\":%d,\"bounds\":%d,\"div\":%d,\"overflow\":%d,\"assert\":%d,\"abort\":%d,\"sites\":[",
                         pass ? "PASS" : "FAIL", proven, total, vacuous, kept, unknown, overbudget,
                         lawproven, lawtotal, lawfailed,
                         ast.gpu_kernels_proved, ast.gpu_kernels_total, ast.gpu_kernels_failed,
                         b_ie, b_it, popproved, poptotal, b_se, b_st, assertproved,
+                        trap_total, trap_counts[0], trap_counts[1], trap_counts[2], trap_counts[3], trap_counts[4]);
+                for (size_t ti = 0; ti < trap_sites.size(); ti++) {
+                    auto &ts = trap_sites[ti];
+                    fprintf(cfg.msgs, "%s{\"kind\":\"%s\",\"file\":%s,\"line\":%d,\"col\":%d}",
+                            ti ? "," : "", ts.kind, JsonQ(ast.sources[ts.file].first).c_str(), max(1, ts.line), max(1, ts.col));
+                }
+                fprintf(cfg.msgs,
+                        "]},\"escapes\":{\"extern\":%d,\"trusted\":%d,\"narrowing\":%d},"
+                        "\"mutants\":{\"killed\":%d,\"total\":%d,\"survived\":%d},\"items\":[",
                         ext_cnt, trusted_cnt, narrow_cnt, mut_killed, mut_total, mut_survived);
                 bool first = true;
                 auto emit_json_item = [&](const string &rule, const string &lvl, int fi, int ln, int col, const string &msg) {
@@ -3909,15 +3992,22 @@ struct ContractProver {
                         "\"rules\":[{\"id\":\"goose/contract/proved\"},{\"id\":\"goose/contract/kept\"},{\"id\":\"goose/contract/vacuous\"},"
                         "{\"id\":\"goose/contract/unknown\"},{\"id\":\"goose/law/associative\"},{\"id\":\"goose/law/commutative\"},"
                         "{\"id\":\"goose/law/monoid-left-id\"},{\"id\":\"goose/law/monoid-right-id\"},{\"id\":\"goose/law/invalid\"},"
-                        "{\"id\":\"goose/gpu/proved\"},{\"id\":\"goose/gpu/failed\"},{\"id\":\"goose/mutant/survived\"}]}},"
+                        "{\"id\":\"goose/gpu/proved\"},{\"id\":\"goose/gpu/failed\"},{\"id\":\"goose/mutant/survived\"},"
+                        "{\"id\":\"goose/trap/bounds\"},{\"id\":\"goose/trap/div\"},{\"id\":\"goose/trap/overflow\"},"
+                        "{\"id\":\"goose/trap/assert\"},{\"id\":\"goose/trap/abort\"}]}},"
                         "\"properties\":{\"verdict\":\"%s\",\"contractsProved\":%d,\"contractsTotal\":%d,\"overbudget\":%d,"
                         "\"lawsProved\":%d,\"lawsTotal\":%d,\"gpuKernelsProved\":%d,\"gpuKernelsTotal\":%d,"
                         "\"indexElided\":%d,\"indexTotal\":%d,"
-                        "\"sliceElided\":%d,\"sliceTotal\":%d,\"externEscapes\":%d,\"trustedEscapes\":%d,\"narrowingEscapes\":%d},"
+                        "\"sliceElided\":%d,\"sliceTotal\":%d,\"survivingTrapsTotal\":%d,"
+                        "\"survivingTrapsBounds\":%d,\"survivingTrapsDiv\":%d,\"survivingTrapsOverflow\":%d,"
+                        "\"survivingTrapsAssert\":%d,\"survivingTrapsAbort\":%d,"
+                        "\"externEscapes\":%d,\"trustedEscapes\":%d,\"narrowingEscapes\":%d},"
                         "\"results\":[",
                         pass ? "PASS" : "FAIL", proven, total, overbudget, lawproven, lawtotal,
                         ast.gpu_kernels_proved, ast.gpu_kernels_total,
-                        b_ie, b_it, b_se, b_st, ext_cnt, trusted_cnt, narrow_cnt);
+                        b_ie, b_it, b_se, b_st, trap_total,
+                        trap_counts[0], trap_counts[1], trap_counts[2], trap_counts[3], trap_counts[4],
+                        ext_cnt, trusted_cnt, narrow_cnt);
                 bool first = true;
                 auto emit_res = [&](const string &rule, const string &lvl, int fi, int ln, int col, const string &msg) {
                     auto file = fi >= 0 && fi < (int)ast.sources.size() ? ast.sources[fi].first : "?";
@@ -3934,6 +4024,9 @@ struct ContractProver {
                 for (auto &m : mutants)
                     if (!m.killed)
                         emit_res("goose/mutant/survived", "warning", m.file, m.line, 1, cat("mutant survived: ", m.what));
+                for (auto &ts : trap_sites)
+                    emit_res(cat("goose/trap/", ts.kind), "note", ts.file, ts.line, ts.col,
+                             cat("surviving runtime ", ts.kind, " trap"));
                 fprintf(cfg.msgs, "]}]}\n");
             } else {
                 fprintf(cfg.msgs, "verdict: %s\n", pass ? "PASS" : "FAIL");
@@ -3946,6 +4039,8 @@ struct ContractProver {
                 if (bce_sum)
                     fprintf(cfg.msgs, "  bounds:    %d/%d index, %d/%d slice elided\n",
                             b_ie, b_it, b_se, b_st);
+                fprintf(cfg.msgs, "  traps:     %d surviving (%d bounds, %d div, %d overflow, %d assert, %d abort)\n",
+                        trap_total, trap_counts[0], trap_counts[1], trap_counts[2], trap_counts[3], trap_counts[4]);
                 fprintf(cfg.msgs, "  escapes:   %d extern, %d trusted, %d narrowing as! (non-stdlib)\n",
                         ext_cnt, trusted_cnt, narrow_cnt);
                 if (cfg.mutate)

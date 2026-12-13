@@ -182,19 +182,28 @@ intptr_t SpawnPassthrough(const vector<string> &argv) {
 }
 
 int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t mem_mb,
-                          bool &timed_out, bool &mem_exceeded) {
+                          bool &timed_out, bool &mem_exceeded, int64_t *peak_rss_mb) {
     timed_out = false;
     mem_exceeded = false;
-    if (limit_sec <= 0 && mem_mb <= 0) return RunPassthrough(argv);
+    if (peak_rss_mb) *peak_rss_mb = 0;
+    if (limit_sec <= 0 && mem_mb <= 0 && !peak_rss_mb) return RunPassthrough(argv);
     auto child = SpawnPassthrough(argv);
     if (!child) return -1;
     auto t0 = chrono::steady_clock::now();
     auto last_rss = t0;
     #ifdef _WIN32
         HANDLE h = (HANDLE)child;
+        auto capture_peak = [&]() {
+            if (!peak_rss_mb) return;
+            PROCESS_MEMORY_COUNTERS pmc = {};
+            pmc.cb = sizeof(pmc);
+            if (K32GetProcessMemoryInfo(h, &pmc, sizeof(pmc)))
+                *peak_rss_mb = (int64_t)((uint64_t)pmc.PeakWorkingSetSize / (1024ULL * 1024ULL));
+        };
         for (;;) {
             DWORD w = WaitForSingleObject(h, 25);
             if (w == WAIT_OBJECT_0) {
+                capture_peak();
                 DWORD code = 0;
                 GetExitCodeProcess(h, &code);
                 CloseHandle(h);
@@ -202,6 +211,7 @@ int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t 
             }
             auto now = chrono::steady_clock::now();
             if (limit_sec > 0 && chrono::duration<double>(now - t0).count() > limit_sec) {
+                capture_peak();
                 timed_out = true;
                 StopChild(child);
                 return 1;
@@ -213,6 +223,8 @@ int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t 
                 if (K32GetProcessMemoryInfo(h, &pmc, sizeof(pmc))) {
                     int64_t rss_mb = (int64_t)((uint64_t)pmc.WorkingSetSize / (1024ULL * 1024ULL));
                     if (rss_mb > mem_mb) {
+                        if (peak_rss_mb)
+                            *peak_rss_mb = (int64_t)((uint64_t)pmc.PeakWorkingSetSize / (1024ULL * 1024ULL));
                         mem_exceeded = true;
                         StopChild(child);
                         return 1;
@@ -223,9 +235,18 @@ int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t 
     #else
         pid_t pid = (pid_t)child;
         int status = 0;
+        struct rusage ru = {};
         for (;;) {
-            pid_t r = waitpid(pid, &status, WNOHANG);
+            pid_t r = wait4(pid, &status, WNOHANG, &ru);
             if (r > 0) {
+                if (peak_rss_mb && ru.ru_maxrss > 0) {
+                    #ifdef __APPLE__
+                        int64_t m = (int64_t)((uint64_t)ru.ru_maxrss / (1024ULL * 1024ULL));
+                    #else
+                        int64_t m = (int64_t)((uint64_t)ru.ru_maxrss / 1024ULL);
+                    #endif
+                    if (m > *peak_rss_mb) *peak_rss_mb = m;
+                }
                 if (WIFEXITED(status)) return WEXITSTATUS(status);
                 if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
                 return 1;
@@ -249,6 +270,7 @@ int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t 
                         static const long ps = sysconf(_SC_PAGESIZE);
                         if (n == 2 && ps > 0) {
                             int64_t rss_mb = (int64_t)(((uint64_t)rssp * (uint64_t)ps) / (1024ULL * 1024ULL));
+                            if (peak_rss_mb && rss_mb > *peak_rss_mb) *peak_rss_mb = rss_mb;
                             if (rss_mb > mem_mb) {
                                 mem_exceeded = true;
                                 StopChild(child);

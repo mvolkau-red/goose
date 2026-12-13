@@ -29,6 +29,7 @@ struct BuildOptions {
     string exe;               // -o: the executable/library; "" puts it beside the root source
     TargetSpec target = HostTargetSpec();
     bool release = false;     // --release: -O3 (MSVC /O2 /Ob3) release codegen
+    bool checked = false;     // --profile checked: -O3 codegen with GS_DEBUG=1 + runtime contracts ON
     string cpu;               // --cpu=<arch|native>: target microarchitecture (-march/-mcpu)
     string lto;               // --lto[=thin|full]: cross-TU LTO (-flto=thin|auto / MSVC /GL+/LTCG)
     string pgo_gen;           // --pgo-gen[=dir]: PGO instrumentation directory
@@ -36,7 +37,7 @@ struct BuildOptions {
     string pgo_use_hash;      // Content/stat hash of pgo_use so regenerated profiles bust cache
 
     bool HasCustomProfile() const {
-        return release || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty();
+        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty();
     }
 };
 
@@ -107,7 +108,7 @@ struct Builder {
     bool IsClangCl() const { return tc.style == "msvc" && tc.name == "clang-cl"; }
 
     string ProfileTag(bool include_pic = true) const {
-        string tag = opts.debug ? "debug" : (opts.fast ? "fast" : (opts.release ? "O3" : "release"));
+        string tag = opts.debug ? "debug" : (opts.fast ? "fast" : (opts.checked ? "checked" : (opts.release ? "O3" : "release")));
         if (!opts.debug && !opts.fast) {
             if (!opts.cpu.empty()) Append(tag, "-cpu_", opts.cpu);
             if (!opts.lto.empty()) Append(tag, "-lto_", opts.lto);
@@ -133,7 +134,7 @@ struct Builder {
             f = { "/nologo" };
             if (opts.debug) f.push_back("/Od"), f.push_back("/Zi");
             else if (opts.fast) f.push_back("/Od");
-            else if (opts.release) { f.push_back("/O2"); f.push_back("/Ob3"); }
+            else if (opts.release || opts.checked) { f.push_back("/O2"); f.push_back("/Ob3"); }
             else f.push_back("/O2");
             if (!opts.debug && !opts.fast) {
                 if (IsClangCl()) {
@@ -156,7 +157,7 @@ struct Builder {
         } else if (opts.fast) {
             f = { "-O0" };
         } else {
-            f = { opts.release ? "-O3" : "-O2" };
+            f = { (opts.release || opts.checked) ? "-O3" : "-O2" };
             if (!opts.cpu.empty()) {
                 f.push_back(cat(TargetArch() == "aarch64" ? "-mcpu=" : "-march=", opts.cpu));
             } else if (TargetArch() == "x86_64" && tc.name != "zig") {

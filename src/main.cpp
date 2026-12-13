@@ -1180,13 +1180,16 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --contracts-mutate    Flip each operator of a contract's function; report mutants
                         no check kills.
   --verdict             Emit a machine-auditable verification verdict (contracts,
-                        algebraic laws, BCE bounds, extern/trusted/as! escapes)
+                        algebraic laws, BCE bounds, surviving_traps, escapes)
                         and exit 0 on PASS or 1 on FAIL.
+  --format=F            Output format for --verdict (text|json|sarif) or
+                        --audit (text|json).
   --z3-bounds           Try Z3 on every bounds check BCE kept, not only in
                         functions with contracts (slower to compile).
   --specs               Print the specializations of each function.
   --audit               List the extern and trusted functions the program
-                        reaches, by file.
+                        reaches, by file (supports --format=json with native
+                        C package sources and deterministic c_hash).
   --audit-policy file   Enforce allow/deny policy rules for extern and trusted
                         functions (stdlib, package, *, or path substrings).
   --expects             Run top-level `expect <expr>;` and `@expect pure fn`
@@ -1323,6 +1326,8 @@ R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
                         TinyCC backend (implies -O0 unless -O is given) and
                         link with the system toolchain for rapid iteration.
   --release             Build with C -O3 (MSVC /O2 /Ob3) release codegen.
+  --profile <name>      Build profile: fast, default, checked (-O3 + GS_DEBUG +
+                        runtime contracts ON for chaos/VOPR), or release.
   --cpu=<arch|native>   Target microarchitecture (-march=<arch> / -mcpu=<arch>).
   --lto[=thin|full]     Enable cross-TU LTO across shards, runtime and C packages.
   --pgo-gen[=dir]       Build an instrumented binary writing PGO profiles to dir.
@@ -1485,7 +1490,8 @@ Options:
                         (counts loop iterations and function entries; 0 for none).
   --comptime-mem MB     RSS memory cap in MiB for `#run`/`#check` (default 80% RAM; 0 = none).
   --comptime-stack-depth N  Call-depth infinite-recursion guard for `#run`/`#check` (default 4096; 0 = none).
-  --comptime-trace      Print start, live progress, and done lines for `#run`/`#check` to stderr.
+  --comptime-trace      Print start, live progress, done lines, and sorted
+                        duration + peak RSS summary footer to stderr.
   --comptime-opt        Compile `#check #run` programs to cached native `--release` binaries.
   --comptime-strict     Make it an error for a `#run` to read a file that no
                         `#import_file` above it declares (a warning without).
@@ -2276,7 +2282,8 @@ int Main(int argc, char **argv) {
     auto stacks = false;
     auto stats = false;
     auto forcejit = false, standalone = false, shared = false;
-    auto fastbuild = false, noshards = false, releasebuild = false;
+    auto fastbuild = false, noshards = false, releasebuild = false, checkedbuild = false;
+    string profilename;
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
     auto jsondiag = false;
@@ -2425,6 +2432,18 @@ int Main(int argc, char **argv) {
         else if (arg == "--shared") shared = true;
         else if (arg == "--fast") fastbuild = true;
         else if (arg == "--release") releasebuild = true;
+        else if (arg.rfind("--profile=", 0) == 0 || (arg == "--profile" && i + 1 < argc)) {
+            string prof = arg.rfind("--profile=", 0) == 0 ? arg.substr(10) : string(argv[++i]);
+            if (prof != "fast" && prof != "default" && prof != "checked" && prof != "release") {
+                fprintf(stderr, "--profile takes fast, default, checked, or release, not %s\n", prof.c_str());
+                return 1;
+            }
+            if (!profilename.empty() && profilename != prof) {
+                fprintf(stderr, "conflicting --profile values: %s and %s\n", profilename.c_str(), prof.c_str());
+                return 1;
+            }
+            profilename = prof;
+        }
         else if (arg == "--cpu" && i + 1 < argc) cpuarch = argv[++i];
         else if (arg.rfind("--cpu=", 0) == 0) {
             cpuarch = arg.substr(6);
@@ -2499,7 +2518,6 @@ int Main(int argc, char **argv) {
         else if (arg == "--refresh") refresh = true;
         else if (arg == "--debug" || arg == "-g" || arg == "--debug-info") {
             if (arg != "--debug") debuginfo = true;
-            if (!debug) cdefines.push_back("GS_DEBUG=1");
             debug = true;
         }
         else if (arg == "-v") verbose = true;
@@ -2578,8 +2596,33 @@ int Main(int argc, char **argv) {
     BuildOptions buildopts;
     buildopts.target = targetspec;
     string builddir;
-    if (verb != "build" && (releasebuild || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty())) {
-        fprintf(stderr, "--release/--cpu/--lto/--pgo-* are only supported with `goose build`\n");
+    if (profilename == "fast") fastbuild = true;
+    else if (profilename == "release") releasebuild = true;
+    else if (profilename == "checked") { checkedbuild = true; releasebuild = true; }
+    if (debug || checkedbuild) {
+        bool has_gs_debug = false;
+        for (auto &d : cdefines) {
+            if (d == "GS_DEBUG" || d.rfind("GS_DEBUG=", 0) == 0) {
+                if (checkedbuild && d == "GS_DEBUG=0") {
+                    fprintf(stderr, "--profile checked cannot be combined with -DGS_DEBUG=0\n");
+                    return 1;
+                }
+                has_gs_debug = true;
+            }
+        }
+        if (!has_gs_debug) cdefines.push_back("GS_DEBUG=1");
+    }
+    if (audit && !verdict && verdict_format == "sarif") {
+        fprintf(stderr, "--audit supports --format=text or json, not sarif\n");
+        return 1;
+    }
+    if (audit && verdict && verdict_format != "text") {
+        fprintf(stderr, "--audit and --verdict cannot both emit structured --format=%s; run them separately\n",
+                verdict_format.c_str());
+        return 1;
+    }
+    if (verb != "build" && (!profilename.empty() || releasebuild || checkedbuild || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty())) {
+        fprintf(stderr, "--release/--profile/--cpu/--lto/--pgo-* are only supported with `goose build`\n");
         return 1;
     }
     if (verb == "run" || verb == "sim" || verb == "test") {
@@ -2625,9 +2668,13 @@ int Main(int argc, char **argv) {
             fprintf(stderr, "--pgo-gen and --pgo-use cannot be used together\n");
             return 1;
         }
-        if ((releasebuild || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty()) &&
+        if (checkedbuild && contracts_off) {
+            fprintf(stderr, "--profile checked cannot be combined with --contracts=off\n");
+            return 1;
+        }
+        if ((releasebuild || checkedbuild || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty()) &&
             (debug || fastbuild)) {
-            fprintf(stderr, "--release/--cpu/--lto/--pgo cannot be combined with --debug or --fast\n");
+            fprintf(stderr, "--release/--profile checked/--cpu/--lto/--pgo cannot be combined with --debug or --fast\n");
             return 1;
         }
         string pgou_hash;
@@ -2644,7 +2691,7 @@ int Main(int argc, char **argv) {
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
-                                   outname, targetspec, releasebuild, cpuarch, ltomode, pgogen, pgouse, pgou_hash };
+                                   outname, targetspec, releasebuild, checkedbuild, cpuarch, ltomode, pgogen, pgouse, pgou_hash };
         outname.clear();
     }
     if (files.size() > 1 && !multitest) {
@@ -2737,6 +2784,11 @@ int Main(int argc, char **argv) {
         if (jsondiag) ast.sink = [&](const Diagnostic &d) { found.push_back(d); };
         auto stdlibdirs = StdlibDirs(stdlibdir, exe);
         ComptimeStats ctstats;
+        struct ComptimeTraceGuard {
+            bool on;
+            const ComptimeStats &st;
+            ~ComptimeTraceGuard() { if (on) PrintComptimeTraceSummary(st); }
+        } ct_trace_guard { comptimetrace, ctstats };
         auto make_ctenv = [&](ComptimeStats *s) {
             return ComptimeEnv { stdlibdirs, exe, dumpcomptime, s, &ast,
                                  comptimelimit, comptimesteps, false, comptimestrict, comptimepure,
@@ -2746,7 +2798,7 @@ int Main(int argc, char **argv) {
         ast.target.os = targetspec.os;
         ast.target.arch = targetspec.arch;
         ast.target.ptr_bits = targetspec.ptr_bits;
-        ast.target.debug = debug;
+        ast.target.debug = debug || checkedbuild;
         if (verb == "test") ast.platform_mode = "test";
         else if (verb == "sim") ast.platform_mode = "sim";
         ast.comptime = [&](Ast::ComptimeRequest &rq, string &name) {
@@ -2856,18 +2908,18 @@ int Main(int argc, char **argv) {
                 fprintf(stderr, "error: goose fix requires --codemod <script.goose>\n");
                 return 1;
             }
-            auto cenv = make_ctenv(nullptr);
+            auto cenv = make_ctenv(&ctstats);
             return RunCodemod(ast, *purity, codemodfile, cenv, nocgen, msgs);
         }
-        RunConstChecks(ast, make_ctenv(nullptr));
+        RunConstChecks(ast, make_ctenv(&ctstats));
         if (!ast.errors.empty()) return 1;
         if (runexpects) {
-            auto nexp = RunExpects(ast, make_ctenv(nullptr));
+            auto nexp = RunExpects(ast, make_ctenv(&ctstats));
             if (!ast.errors.empty()) return 1;
             if (stats && nexp) fprintf(msgs, "expects: %d passed\n", nexp);
         }
         if (!ast.check_requests.empty()) {
-            auto cenv = make_ctenv(nullptr);
+            auto cenv = make_ctenv(&ctstats);
             if (RunCheckDirectives(ast, *purity, cenv)) {
                 if (!ast.errors.empty()) return 1;
                 ResetTypeCheckState(ast);
@@ -2889,7 +2941,7 @@ int Main(int argc, char **argv) {
         }
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs);
-        if (audit) RunAuditReport(ast, msgs);
+        if (audit) RunAuditReport(ast, msgs, verdict_format);
         if (!auditpolicy.empty()) {
             RunAuditPolicy(ast, auditpolicy);
             if (!ast.errors.empty()) return 1;

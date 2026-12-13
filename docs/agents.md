@@ -1,0 +1,67 @@
+# Writing Goose / Gfork from Rust, Go & Zig Priors (Agent Guide)
+
+> **Purpose**: Token-budgeted, zero-hallucination cheat sheet for AI coding agents and systems developers writing **Gfork** (Goose fork). Read this once before editing any `.goose` file.
+> **Full References**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal Methods](gfork_verification_and_formal.md) · [Language Spec](reference.md) · [llms.txt](llms.txt)
+
+---
+
+## 1. Strict 4-Sigil Rule (Zero Exceptions)
+
+| Sigil | Exclusive Domain | Examples | Never Do |
+| --- | --- | --- | --- |
+| **`#` / `#!`** | **Compile-time, codegen, layout, routing, GPU** | `#if`, `#for`, `#assert`, `#requires`, `#run`, `#insert #run`, `#check #run`, `#comptime(native)`, `#budget(...)`, `#import_file`, `#platform web`, `#hot`, `#cold`, `#inline`, `#gpu::kernel`, `#web::get(...)`, `#!web::static_text(...)` | Never write `@gpu::kernel`, `@hot`, `@web::get`, or `@inline` (rejected by compiler!). |
+| **`@` / `@!`** | **Formal verification, proofs & specs ONLY** | `@monoid(0)`, `@associative`, `@commutative`, `@must_use`, `@expect`, `@sometimes`, `@spec::model`, `@spec::action`, `@spec::invariant`, `@spec::sometimes`, `@spec::temporal`, `@spec::refines` | Zero runtime codegen side effects. Never use `@` for template loops or attributes. |
+| **`$`** | **String interpolation & `#html`/`#template` flow** | `"hi ${x}"`, `${=raw}`, `$for x in xs { ... }`, `$if cond { ... } $else { ... }`, `$do { stmt; }`, `$$` literal | Never use `@for`/`@if` inside templates. |
+| **`const`** | **Immutability & compile-time value generics** | `const N: i64 = 64;`, `const u8[:]`, `fn f<const GZ: bool>()` | Prefer `#if`/`#for`/`#assert` over legacy `const if`/`const for`. |
+
+---
+
+## 2. Core Syntax & Ownership Differences vs Rust / Go / Zig
+
+1. **References & borrowing (no lifetimes, no borrow-checker annotations)**:
+   - Mutable ref param: `fn bump(x: i64&)`. Const ref param: `fn read(s: const MyStruct&)`.
+   - Dynamic arrays `T[>..]` and `root struct`s pass **by reference automatically** — do **not** write `&x` at call sites (`warning: redundant &`).
+   - Slice views: `arr[..]` (mutable slice `T[:]`), `const u8[:]` (immutable string/byte slice — Goose strings are UTF-8 byte slices, NOT `String`!).
+   - Build dynamic strings/buffers with `var buf: u8[>..] = [];` + `buf.append("...")` / `format(buf, "x=", x)` / `str("a", 1)[..]`.
+2. **Root structs vs value structs (critical!)**:
+   - Any struct owning a dynamic vector (`T[>..]`) MUST be declared **`root struct`** (`root struct Report { err: u8[>..] = [] }`).
+   - **No nested `root struct`s**: a `root struct` cannot contain another `root struct` as a field; pass reusable scratch `root struct`s (like `spec::Emitter<M>&`) as parameters instead!
+   - Plain `struct` (fixed-size scalars, fixed arrays `T[N]`, slices `const u8[:]`) is copied by value, can be stored in `T[>..]`, and can be passed by value or `const T&`.
+3. **Linear resources & 0-byte sealed witnesses**:
+   - `linear` values (`File`, `Mmap`, `proc::Child`, `gpu::DeviceContext`, `gpu::GpuBuf<T>`, `http::ResponsePort`, `io_ring::RxLease`) MUST be consumed along **every** control-flow path (including early returns).
+   - `sealed struct Foo invariant self.a <= self.b { ... }` enforces its invariant via Z3 on construction and every mutating method; 0-byte `sealed struct Synced {}` witnesses compile to 0 bytes.
+4. **Control flow & expressions**:
+   - `let x = 1;` (immutable), `var x: i64 = 0;` (mutable). Optional semicolons on block-ended statements.
+   - `if cond { a } else { b }` and `match x { 0 => a, _ => b }` are expressions.
+   - Multi-return: `fn f() -> i64, bool { return 42, true; }` called via `let v, ok = f();`. Discard with `let _ = expr;`.
+   - Integer casts: `x as u32` (widening/checked), `x as! u64` (explicit narrowing/unchecked escape, tracked by `--verdict`).
+   - **No function-value fields/arrays**: Goose functions are not first-class storable pointers; use generic `<F>` parameters or ADL overloads (`::spec_step(cur, em)`).
+   - **Recursion hygiene (§7.8)**: Mark recursive functions `recursive fn`; never leave a non-fixed local (`u8[>..]`, `i64[>..]`) live across a recursive call (end its `{ ... }` scope first or use a global/caller-owned scratch buffer).
+   - **Implicit `std` / `os` imports**: Import modules explicitly: `import std, os, fs, proc;`. Qualified calls use `::` (`fs::join`, `proc::run`, `spec::verify_exact`, `gpu_bfs::run_exact_bfs`).
+
+---
+
+## 3. 90/10 Everyday CLI Cheat Sheet
+
+| Goal | Command |
+| --- | --- |
+| Fast edit-run / script | `goose run file.goose` or `goose dev file.goose` |
+| Fast dev binary (TinyCC shards) | `goose build --fast file.goose -o app` |
+| Checked chaos / VOPR binary (`-O3` + `GS_DEBUG` + contracts ON) | `goose build --profile checked file.goose -o app_chk` |
+| Peak release binary | `goose build --release --cpu=native --lto=thin file.goose -o app` |
+| Run `@expect` / `expect` tests | `goose test file.goose` |
+| Full CI verification gate (incl. `surviving_traps`) | `goose check --verdict --format=json file.goose` (or `--format=sarif`) |
+| FFI / `trusted` supply-chain perimeter | `goose check --audit --format=json --audit-policy policy.txt file.goose` |
+| Profile slow `#run` / `#check` blocks | `goose check --comptime-trace file.goose` |
+| Prove TLA+ spec unbounded (Z3) or lift to native `@spec` | `goose --tla-prove Spec.smt2` / `tla2goose --lift Spec.tla Spec.cfg` |
+| Canonical formatting gate | `goose format --verify file.goose` |
+
+---
+
+## 4. Common Pitfalls & Exact Fixes
+
+- **Passing `&` to a `root struct` / `T[>..]` / `linear` param** → remove `&` at the call site; Goose passes non-fixed values by reference automatically.
+- **Using `proc::run(av, stdin, env)`** → `proc::run`'s 2nd arg is **`cwd`**, NOT `stdin`! For interactive stdin/stdout pipes use `proc::spawn` + `proc::write` + `proc::close_stdin` + `proc::read_line` + `proc::wait`.
+- **Putting user-defined functions inside `#check #run`** → `#check #run` compiles in a standalone comptime program importing only the file's `import`s; put reusable check logic in an imported module (`stdlib/checks.goose`, `stdlib/spec.goose`, or a local helper module).
+- **Mixing `#` and `@` notes** → codegen/routing/GPU/hints ALWAYS use `#`; verification/contracts/specs ALWAYS use `@`.
+- **Forgetting `--release` when benchmarking** → `goose run` uses TinyCC JIT (`-O0` speed); always benchmark `goose build --release` (or `--profile checked` for chaos tests).
