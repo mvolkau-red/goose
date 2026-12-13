@@ -2169,8 +2169,9 @@ scope exit, apart from the one length check below.
   `linear` parameter, the value returned for a `linear` result, the initializer
   of a linear field or of a pushed element, the initializer of a declaration
   whose annotation holds a linear value, the new value of `replace`. A `defer`
-  whose body consumes a variable declared outside it claims the variable for
-  every exit of the block the `defer` is in. Any other use reads the value
+  whose body consumes, takes or replaces a variable declared outside it claims
+  the variable for every exit of the block the `defer` is in, and leaves it
+  holding nothing at the body's end. Any other use reads the value
   as its plain type and consumes nothing. Where paths join, a variable's
   states agree; a loop body does not consume a variable declared outside it
   without giving it a value again.
@@ -2853,10 +2854,14 @@ Restrictions, all checked statically:
   or in a function it calls (§5.1, §5.2). A variable read in a body is
   likewise still used at any shrink written after the `defer`.
 * The body is checked where it is written: it names what is declared
-  before it, and a `var` optional narrowed before it is not narrowed in it,
-  since an assignment before an exit may have undone that. What the body
+  before it, and a `var` optional, or a linear `let` or parameter of
+  optional type, narrowed before it is not narrowed in it, since an
+  assignment, `take` or `replace` before an exit may have undone that: such a
+  body tests the value again (`defer { if b { release(b); } }`). What the body
   assigns is not assigned after the statement, since the body runs at the
-  exits.
+  exits. The code that runs after an exit does follow the body: after the
+  block, after the loop a `break` leaves, and in the next iteration, an
+  optional the body may assign, rebind, `take` or `replace` is not narrowed.
 * A `defer` is a statement of a function's body, or of a block in one; a
   global initializer has no scope exit.
 

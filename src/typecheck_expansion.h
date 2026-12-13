@@ -62,7 +62,7 @@ GOOSE_IMPL bool TypeCheck::IsValuelessTail(const Node *n) {
                 auto fields = t->kind == TY_STRUCT ? &t->struc->st->fields
                             : t->kind == TY_VARIANT ? &t->var->variant->fields : nullptr;
                 return fields && any_of(fields->begin(), fields->end(),
-                                        [](const Field &f) { return !f.ispad; }) && entry();
+                                        [](const Field &f) { return !f.ispad && !f.hidden; }) && entry();
             }
             if (t->kind == TY_ENUM) {
                 for (auto &v : t->enu->en->variants)
@@ -535,7 +535,7 @@ GOOSE_IMPL void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(Expa
             }
             for (size_t fi = 0; fi < fields->size(); fi++) {
                 auto &f = (*fields)[fi];
-                if (f.ispad) continue;
+                if (f.ispad || f.hidden) continue;
                 vector<ExpansionArg> row = {
                     { cf->bindings[0], ast.New<StrLit>(cf->line, string(f.name)) },
                     { cf->bindings[1], nullptr, nullptr, t, f.name },

@@ -45,6 +45,7 @@ set(goose_headers
     src/lsp_workspace.h
     src/lsp_features.h
     src/lsp_editing.h
+    src/lsp_hover_builtin.h
     src/lsp.h
     src/format.h
     src/builtin.h

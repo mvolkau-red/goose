@@ -327,6 +327,13 @@ inline bool BuildCMakePart(const Ast &ast, int pkg, const Builder &b, bool wantj
         "endif()\n"
         "# The JIT library: the symbol table pulls what it names out of the target.\n"
         "add_library(", jitname, " SHARED \"", symsrc, "\")\n"
+        "if(MSVC)\n"
+        "    set_source_files_properties(\"", symsrc, "\" PROPERTIES COMPILE_OPTIONS \"/w\")\n"
+        "elseif(CMAKE_C_COMPILER_ID MATCHES \"GNU|Clang\")\n"
+        "    set_source_files_properties(\"", symsrc, "\" PROPERTIES COMPILE_OPTIONS \"-w;-fno-lto\")\n"
+        "else()\n"
+        "    set_source_files_properties(\"", symsrc, "\" PROPERTIES COMPILE_OPTIONS \"-w\")\n"
+        "endif()\n"
         "target_link_libraries(", jitname, " PRIVATE ", p.cmake_target, ")\n"
         "set_target_properties(", jitname, " PROPERTIES PREFIX \"\" OUTPUT_NAME \"", jitname, "\"\n"
         "    LIBRARY_OUTPUT_DIRECTORY \"", out.dir, "\" RUNTIME_OUTPUT_DIRECTORY \"", out.dir, "\"\n"
@@ -368,6 +375,10 @@ inline bool BuildCMakePart(const Ast &ast, int pkg, const Builder &b, bool wantj
             argv.push_back(cat("-DCMAKE_CXX_COMPILER=", b.tc.cxx.empty() ? b.tc.cc : b.tc.cxx));
         #endif
     }
+    // The compiler running this build, for a package whose project runs
+    // `goose` itself (a generated source, say), so that it is not whichever
+    // one PATH finds first.
+    argv.push_back(cat("-DGOOSE_EXECUTABLE=", ForwardSlashes(ExePath("goose"))));
     for (auto &o : p.cmake_options) argv.push_back(cat("-D", o));
     // The configure command that last succeeded. Another one starts from a
     // fresh cache, as `cmake --fresh` would, so that an option taken out of
