@@ -7,6 +7,7 @@ import os;
 import vals;
 import live;
 import dictionary;
+import json;
 
 // ---------------------------------------------------------------- search
 // One code path, inline or on worker threads. Expanding a chunk of states
@@ -47,10 +48,33 @@ var raw_slot: bool[>..] = [];
 var sometimes_count: i64 = 0;    // number of `\* @sometimes` reachability predicates (<= 64)
 var sometimes_hit: u64 = 0;      // bit i set once sometimes predicate i held in any visited state
 var trace_mode = false;
-var trace_target: i64[>..] = [];
-var trace_matched = false;
+var trace_collect: i64[>..] = [];      // collected successor slot rows during trace v2
+var trace_collect_act: i64[>..] = [];  // action id for each collected successor
+var trace_max_stutter: i64 = 1;        // max hidden/stutter transitions allowed between JSONL observations
 var sim_mode = false;
 var sim_succs: i64[>..] = [];
+
+// Stage 31B modes: exact state comparison, static POR, action coverage, and unified JSON/SARIF verdicts.
+var exact_mode = false;                // --exact: 0-collision state comparison against packed `sts`
+var use_exact = false;                 // active exact mode (false when VIEW/SYMMETRY intentionally collapses states)
+var exact_collisions: i64 = 0;         // count of 32-bit hash-prefix collisions resolved via exact compare
+var exact_last_idx: i64 = -1;          // state index matched or inserted by exact_probe_or_add
+var is_worker = false;                 // true inside persistent level-BFS worker threads
+var por_mode = false;                  // --por: static read/write-set ample-set POR with C3 cycle proviso
+var por_saw_old = false;
+var por_reduced_states: i64 = 0;
+var coverage_mode = false;             // --coverage: per-action attempt/firing/distinct counters
+var check_coverage = false;            // --check-coverage: fail with exit 12 if any action has 0 firings
+var cur_action_id: i64 = -1;
+var cur_action_weight: f64 = 1.0;
+var act_attempts: i64[>..] = [];
+var act_firings: i64[>..] = [];
+var act_distinct: i64[>..] = [];
+var output_format: i64 = 0;            // 0 = text, 1 = json, 2 = sarif
+var tool_name_buf: u8[>..] = [];
+var spec_label_buf: u8[>..] = [];
+var final_depth: i64 = 0;
+var final_dead_actions: i64 = 0;
 
 // The states found, packed: slot v takes slot_bits[v] bits (32 when none is given), a state is row_words
 // words, state i is sts[i*row_words ..]; also the BFS queue. A generated program says how many bits a
@@ -114,7 +138,17 @@ fn unpack_rows(src: u32[:], n: i64, out: u32[>..]&) {
     }
 }
 
-fn pack_push_unchecked(s: i64[:]) {
+var exact_cand: u32[>..] = [];
+
+fn pack_fits(s: i64[:]) -> bool {
+    for v in 0..nv {
+        let w = pk_w[v];
+        if w < 32 && ((s[v] as! u64) >> w) != 0 { return false; }
+    }
+    return true;
+}
+
+fn pack_state_to(s: i64[:], out: u32[>..]&) {
     if pack64_fast {
         var acc: u64 = 0;
         var nb: u64 = 0;
@@ -122,8 +156,8 @@ fn pack_push_unchecked(s: i64[:]) {
             acc |= (s[v] as! u64) << nb;
             nb += pk_w[v];
         }
-        sts.push((acc & 4294967295) as! u32);
-        if row_words == 2 { sts.push((acc >> 32) as! u32); }
+        out.push((acc & 4294967295) as! u32);
+        if row_words == 2 { out.push((acc >> 32) as! u32); }
         return;
     }
     var acc: u64 = 0;
@@ -134,12 +168,16 @@ fn pack_push_unchecked(s: i64[:]) {
         acc |= x << nb;
         nb += w;
         if nb >= 32 {
-            sts.push((acc & 4294967295) as! u32);
+            out.push((acc & 4294967295) as! u32);
             acc >>= 32;
             nb -= 32;
         }
     }
-    if nb > 0 { sts.push(acc as! u32); }
+    if nb > 0 { out.push(acc as! u32); }
+}
+
+fn pack_push_unchecked(s: i64[:]) {
+    pack_state_to(s, sts);
 }
 
 // Dynamically widens overflowing slot bit widths in-place (repacking existing states)
@@ -345,6 +383,72 @@ recursive fn state_fp(s: i64[:]) -> u64 {
     return state_hash(s) | 1;
 }
 
+fn fps_has(t: u64[:], fp: u64) -> bool {
+    if t.len == 0 { return false; }
+    let n = t.len;
+    var i = ((((fp >> 32) * (n as! u64)) >> 32)) as! i64;
+    loop {
+        let e = t[i];
+        if e == fp { return true; }
+        if e == 0 { return false; }
+        i += 1;
+        if i == n { i = 0; }
+    }
+}
+
+// Exact 0-collision seen-set table storing `(fp_top32 << 32) | (state_idx + 1)` in `t`,
+// comparing packed `row_words` in `sts` on every top-32 hash match.
+// When `new_idx < 0`, performs a read-only membership probe.
+fn exact_probe_or_add(t: u64[>..<]&, count: i64&, fp: u64, s: i64[:], new_idx: i64) -> bool {
+    if new_idx >= 0 && (count + 1) * 4 > t.len * 3 {
+        var old: u64[>..] = [];
+        for x in t { if x != 0 { old.push(x); } }
+        let n = if t.len == 0 { 1024 } else { t.len * 3 / 2 };
+        t.clear();
+        t.resize(n, 0);
+        for x in old {
+            var i = ((((x >> 32) * (n as! u64)) >> 32)) as! i64;
+            while t[i] != 0 { i += 1; if i == n { i = 0; } }
+            t[i] = x;
+        }
+    }
+    exact_last_idx = -1;
+    let n = t.len;
+    if n == 0 { return false; }
+    let fits = pack_fits(s);
+    if fits {
+        exact_cand.clear();
+        pack_state_to(s, exact_cand);
+    }
+    let hi = fp >> 32;
+    let hi_shifted = hi << 32;
+    var i = (((hi * (n as! u64)) >> 32)) as! i64;
+    loop {
+        let e = t[i];
+        if e == 0 {
+            if new_idx >= 0 {
+                assert(new_idx < 4294967294);
+                t[i] = hi_shifted | ((new_idx + 1) as! u64);
+                count += 1;
+                exact_last_idx = new_idx;
+            }
+            return false;
+        }
+        if fits && (e >> 32) == hi {
+            let idx = ((e & 4294967295) - 1) as! i64;
+            let base = idx * row_words;
+            var eq = true;
+            for w in 0..row_words {
+                if sts[base + w] != exact_cand[w] { eq = false; break; }
+            }
+            if eq { exact_last_idx = idx; return true; }
+            exact_collisions += 1;
+        }
+        i += 1;
+        if i == n { i = 0; }
+    }
+}
+
 // True if fingerprint fp (never 0) was in the table; otherwise it is added.
 // The table doubles at half load, rebuilt from its own slots.
 fn fps_add(t: u64[>..<]&, count: i64&, fp: u64) -> bool {
@@ -383,6 +487,22 @@ fn record_violation(kind: i64, rule: i64, with_nxt: bool) {
 }
 
 // Evaluates the invariants with nxt as the current state; the first that fails, or -1.
+recursive fn eval_state_bits() {
+    if sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
+    if live_checks > 0 {
+        last_sbits = hook_sbits();
+        if live_words > 1 {
+            last_sbits_ext.resize(live_words, 0);
+            last_sbits_ext[0] = last_sbits;
+            for w in 1..live_words { let sb = hook_sbits_word(w); last_sbits_ext[w] = sb; }
+        }
+    }
+    if live_ap_words > 0 {
+        last_apbits.resize(live_ap_words, 0);
+        for w in 0..live_ap_words { let ap = hook_apbits_word(w); last_apbits[w] = ap; }
+    }
+}
+
 recursive fn failing_invariant() -> i64 {
     if inv_direct {
         for v in 0..nv { chk[v] = nxt[v]; }
@@ -390,10 +510,7 @@ recursive fn failing_invariant() -> i64 {
         let save_init = initmode;
         initmode = false;
         let bad = hook_inv();
-        if bad < 0 {
-            if sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
-            if live_checks > 0 { last_sbits = hook_sbits(); }
-        }
+        if bad < 0 { eval_state_bits(); }
         initmode = save_init;
         return bad;
     }
@@ -403,10 +520,7 @@ recursive fn failing_invariant() -> i64 {
     let save_init = initmode;
     initmode = false;
     let bad = hook_inv();
-    if bad < 0 {
-        if sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
-        if live_checks > 0 { last_sbits = hook_sbits(); }
-    }
+    if bad < 0 { eval_state_bits(); }
     initmode = save_init;
     for v in 0..nv { nxt[v] = cur[v]; cur[v] = sav[v]; }
     cur_ver += 1;
@@ -465,16 +579,17 @@ fn shard_route(ow: i64, fp: u64, d: i64) {
 
 recursive fn emit() {
     if !trust_assigned { for v in 0..nv { if nxt[v] < 0 { fail(0, str("successor leaves ", hook_var_name(v), " unassigned")); } } }
-    if trace_mode {
-        if trace_matched { return; }
-        var same = true;
-        for v in 0..nv { if nxt[v] != trace_target[v] { same = false; break; } }
-        if same { trace_matched = true; }
-        return;
-    }
     nxt_ver += 1;
     if !hook_constraint() { return; }
     if !initmode && !hook_action_constraint() { return; }
+    if trace_mode {
+        for v in 0..nv { trace_collect.push(nxt[v]); }
+        trace_collect_act.push(cur_action_id);
+        return;
+    }
+    if coverage_mode && !initmode && cur_action_id >= 0 && cur_action_id < act_firings.len {
+        act_firings[cur_action_id] += 1;
+    }
     if sim_mode {
         wgen += 1;
         nsucc += 1;
@@ -489,10 +604,13 @@ recursive fn emit() {
         let ow = ((fp >> 33) as! i64) % shard_nw;
         let nd = shard_cur_depth + 1;
         var is_new = false;
-        if ow == shard_wid && !fps_add(wseen, wseen_n, fp) {
-            let d = failing_invariant();
-            if d >= 0 { record_violation(1, d, true); return; }
-            is_new = true;
+        if ow == shard_wid {
+            let seen = if use_exact { exact_probe_or_add(wseen, wseen_n, fp, nxt, nstates) } else { fps_add(wseen, wseen_n, fp) };
+            if !seen {
+                let d = failing_invariant();
+                if d >= 0 { record_violation(1, d, true); return; }
+                is_new = true;
+            }
         }
         if !initmode {
             let dp = hook_prop();
@@ -505,7 +623,56 @@ recursive fn emit() {
         }
         return;
     }
-    let new_here = !fps_add(wseen, wseen_n, fp);
+    let rec_graph = live_need_graph();
+    if rec_graph && use_exact {
+        // Exact graph mode (single-threaded): resolve/insert immediately so e_dst holds exact state indices (0 collisions).
+        let seen = exact_probe_or_add(stab, stab_n, fp, nxt, -1);
+        var dst_idx = exact_last_idx;
+        if !seen {
+            let d = failing_invariant();
+            if d >= 0 { record_violation(1, d, true); return; }
+        }
+        if !initmode {
+            let d = hook_prop();
+            if d >= 0 { record_violation(2, d, true); return; }
+        }
+        if !seen {
+            let _ = exact_probe_or_add(stab, stab_n, fp, nxt, nstates);
+            dst_idx = nstates;
+            if coverage_mode && cur_action_id >= 0 && cur_action_id < act_distinct.len { act_distinct[cur_action_id] += 1; }
+            s_fp.push(fp);
+            if live_checks > 0 {
+                if live_words == 1 { s_bits.push(last_sbits); }
+                else { for w in 0..live_words { s_bits.push(last_sbits_ext[w]); } }
+            }
+            for w in 0..live_ap_words { s_ap_bits.push(last_apbits[w]); }
+            pack_push(nxt);
+            parent.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
+            nstates += 1;
+        }
+        if cur_index >= 0 {
+            e_src.push(cur_index as! u32);
+            e_dst.push(dst_idx as! u64);
+            var changed = false;
+            for v in 0..nv { if nxt[v] != cur[v] { changed = true; } }
+            e_bits.push(if changed && live_fair > 0 { hook_ebits() as! u32 } else { 0 });
+            if live_probs.len > 0 { e_weight.push(cur_action_weight); }
+        }
+        return;
+    }
+    var new_here = false;
+    if use_exact {
+        if !is_worker {
+            new_here = !exact_probe_or_add(stab, stab_n, fp, nxt, -1);
+        } else {
+            new_here = true;   // main thread performs exact deduplication in drain()
+        }
+    } else {
+        new_here = !fps_add(wseen, wseen_n, fp);
+    }
+    if por_mode && !initmode && !new_here {
+        por_saw_old = true;
+    }
     if new_here {
         let d = failing_invariant();
         if d >= 0 { record_violation(1, d, true); return; }
@@ -514,27 +681,105 @@ recursive fn emit() {
         let d = hook_prop();
         if d >= 0 { record_violation(2, d, true); return; }
     }
-    if live_checks > 0 && cur_index >= 0 {
+    if rec_graph && cur_index >= 0 {
         e_src.push(cur_index as! u32);
         e_dst.push(fp);
         var changed = false;
         for v in 0..nv { if nxt[v] != cur[v] { changed = true; } }
-        e_bits.push(if changed { hook_ebits() as! u32 } else { 0 });
+        e_bits.push(if changed && live_fair > 0 { hook_ebits() as! u32 } else { 0 });
+        if live_probs.len > 0 { e_weight.push(cur_action_weight); }
     }
     if new_here {
         wout.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
         wout.push((fp & 4294967295) as! u32);
         wout.push((fp >> 32) as! u32);
         for v in 0..nv { wout.push(nxt[v] as! u32); }
-        if live_checks > 0 { wout.push((last_sbits & 4294967295) as! u32); wout.push((last_sbits >> 32) as! u32); }
+        if coverage_mode { wout.push((if cur_action_id < 0 { 4294967295 } else { cur_action_id as! u32 })); }
+        if rec_graph {
+            if live_checks > 0 {
+                if live_words == 1 {
+                    wout.push((last_sbits & 4294967295) as! u32);
+                    wout.push((last_sbits >> 32) as! u32);
+                } else {
+                    for w in 0..live_words {
+                        let word = last_sbits_ext[w];
+                        wout.push((word & 4294967295) as! u32);
+                        wout.push((word >> 32) as! u32);
+                    }
+                }
+            }
+            for w in 0..live_ap_words {
+                let word = last_apbits[w];
+                wout.push((word & 4294967295) as! u32);
+                wout.push((word >> 32) as! u32);
+            }
+        }
     }
+}
+
+recursive fn run_action_step(a: i64) {
+    cur_action_id = a;
+    cur_action_weight = hook_action_weight(a);
+    if coverage_mode && a >= 0 && a < act_attempts.len { act_attempts[a] += 1; }
+    hook_next_action(a);
+}
+
+recursive fn expand_cur_state() {
+    let na = hook_nactions();
+    if por_mode && hook_ncomps() > 1 && na > 1 {
+        let nc = hook_ncomps();
+        for cid in 0..nc {
+            if !hook_comp_ample(cid) { continue; }
+            let before = nsucc;
+            por_saw_old = false;
+            for a in 0..na {
+                if hook_action_comp(a) == cid {
+                    run_action_step(a);
+                    if vio_kind != 0 { return; }
+                }
+            }
+            if nsucc > before {
+                if !por_saw_old {
+                    por_reduced_states += 1;
+                    return;   // Ample set satisfies C0 + C1 + C2 + C3!
+                }
+                // C3 proviso triggered: expand all remaining components (skip earlier disabled ample components).
+                for a in 0..na {
+                    let ac = hook_action_comp(a);
+                    if ac != cid && !(ac < cid && hook_comp_ample(ac)) {
+                        run_action_step(a);
+                        if vio_kind != 0 { return; }
+                    }
+                }
+                return;
+            }
+        }
+        // All ample-eligible components were disabled: expand only non-ample components (avoid double attempts).
+        for a in 0..na {
+            if !hook_comp_ample(hook_action_comp(a)) {
+                run_action_step(a);
+                if vio_kind != 0 { return; }
+            }
+        }
+        return;
+    }
+    if (coverage_mode || live_probs.len > 0) && na > 0 {
+        for a in 0..na {
+            run_action_step(a);
+            if vio_kind != 0 { return; }
+        }
+        return;
+    }
+    cur_action_id = -1;
+    cur_action_weight = 1.0;
+    hook_next();
 }
 
 // Expands n states (ids holds them, nv ids each) whose global indices start at first.
 recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
     // the states expanded here were checked when found: a step back to one is old (when wseen
     // has seen every level, as it does while all of them run inline, it holds them already)
-    if !wseen_all {
+    if !wseen_all && !use_exact {
         for i in 0..n {
             for v in 0..nv { nxt[v] = ids[i * nv + v]; }
             fps_add(wseen, wseen_n, state_fp(nxt));
@@ -547,7 +792,7 @@ recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
         cur_ver += 1;
         nsucc = 0;
         ord = 0;
-        hook_next();
+        expand_cur_state();
         if vio_kind != 0 { return; }
         if check_deadlock && nsucc == 0 { record_violation(3, -1, false); return; }
     }
@@ -586,6 +831,7 @@ fn encode_values(from: i64, out: u32[>..]&) {
 
 #if TARGET_OS != "wasi" {
 thread_fn worker(wid: i64) {
+    is_worker = true;
     let base = vh.len;   // the snapshot: ids below it are main's ids too
     var sent = base;
     var m2w = dictionary<u64, i64> {};
@@ -694,10 +940,14 @@ fn offer_violation(kind: i64, par: i64, o: i64, rule: i64, st: i64[:]) {
     for x in st { best_state.push(x); }
 }
 
-// Successors (parent, fp_lo, fp_hi, nv ids) into the seen set and the queue.
+// Successors (parent, fp_lo, fp_hi, nv ids, [act_id], [sbits words], [apbits words]) into seen set & queue.
 // Uses 16-state-ahead `prefetch_read` MLP into `stab` to overlap DRAM misses.
 fn drain(succ: u32[:], wid: i64, vbase: i64) {
-    let stride = 3 + nv + (if live_checks > 0 { 2 } else { 0 });
+    let rec_graph = live_need_graph();
+    let extra_sb = if rec_graph && live_checks > 0 { 2 * live_words } else { 0 };
+    let extra_ap = if rec_graph { 2 * live_ap_words } else { 0 };
+    let extra_cov = if coverage_mode { 1 } else { 0 };
+    let stride = 3 + nv + extra_cov + extra_sb + extra_ap;
     var i: i64 = 0;
     while i < succ.len {
         let ahead = i + 16 * stride;
@@ -718,17 +968,36 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
             nxt[v] = g;
         }
         i += nv;
-        var sb: u64 = 0;
-        if live_checks > 0 { sb = succ[i] | ((succ[i + 1] as u64) << 32); i += 2; }
-        let fp = if !remapped {
-            fp_lo | (fp_hi << 32)
-        } else {
-            state_fp(nxt)
-        };
-        if !(wseen_all && !remapped) {
+        var act_id: i64 = -1;
+        if coverage_mode {
+            let ra = succ[i] as i64;
+            if ra != 4294967295 { act_id = ra; }
+            i += 1;
+        }
+        let sb_off = i;
+        i += extra_sb;
+        let ap_off = i;
+        i += extra_ap;
+        let fp = if !remapped { fp_lo | (fp_hi << 32) } else { state_fp(nxt) };
+        if use_exact {
+            if exact_probe_or_add(stab, stab_n, fp, nxt, nstates) { continue; }
+        } else if !(wseen_all && !remapped && !por_mode) {
             if fps_add(stab, stab_n, fp) { continue; }
         }
-        if live_checks > 0 { s_fp.push(fp); s_bits.push(sb); }
+        if coverage_mode && act_id >= 0 && act_id < act_distinct.len { act_distinct[act_id] += 1; }
+        if rec_graph {
+            s_fp.push(fp);
+            if live_checks > 0 {
+                for w in 0..live_words {
+                    let word = succ[sb_off + 2 * w] | ((succ[sb_off + 2 * w + 1] as u64) << 32);
+                    s_bits.push(word);
+                }
+            }
+            for w in 0..live_ap_words {
+                let word = succ[ap_off + 2 * w] | ((succ[ap_off + 2 * w + 1] as u64) << 32);
+                s_ap_bits.push(word);
+            }
+        }
         pack_push(nxt);
         parent.push(par);
         nstates += 1;
@@ -758,10 +1027,80 @@ fn print_state(i: i64) {
     print_vars(row);
 }
 
+fn json_escape_into(out: u8[>..]&, s: const u8[:]) {
+    let hex = "0123456789abcdef";
+    out.push('"');
+    for c in s {
+        if c == '"' { out.append("\\\""); }
+        else if c == '\\' { out.append("\\\\"); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c < 32 {
+            out.append("\\u00");
+            out.push(hex[(c >> 4) as i64]);
+            out.push(hex[(c & 15) as i64]);
+        }
+        else { out.push(c); }
+    }
+    out.push('"');
+}
+
+fn emit_verdict_and_exit(pass: bool, rule: const u8[:], msg: const u8[:], code: i64) {
+    if output_format == 1 {
+        var j: u8[>..] = [];
+        let tool = if tool_name_buf.len > 0 { tool_name_buf[..] } else { "tlc" };
+        let spec = if spec_label_buf.len > 0 { spec_label_buf[..] } else { "" };
+        format(j, "{\"verdict\":\"", if pass { "PASS" } else { "FAIL" }, "\",\"tool\":");
+        json_escape_into(j, tool);
+        j.append(",\"spec\":");
+        json_escape_into(j, spec);
+        format(j, ",\"exact\":", if use_exact { "true" } else { "false" },
+               ",\"por\":", if por_mode { "true" } else { "false" },
+               ",\"states_generated\":", generated,
+               ",\"states_distinct\":", nstates,
+               ",\"depth\":", final_depth,
+               ",\"dead_actions\":", final_dead_actions,
+               ",\"items\":[");
+        if !pass && rule.len > 0 {
+            j.append("{\"rule\":");
+            json_escape_into(j, rule);
+            j.append(",\"level\":\"error\",\"file\":");
+            json_escape_into(j, spec);
+            j.append(",\"line\":1,\"col\":1,\"message\":");
+            json_escape_into(j, msg);
+            j.append("}");
+        }
+        j.append("]}");
+        print(j);
+    } else if output_format == 2 {
+        var j: u8[>..] = [];
+        let tool = if tool_name_buf.len > 0 { tool_name_buf[..] } else { "tlc" };
+        let spec = if spec_label_buf.len > 0 { spec_label_buf[..] } else { "spec.tla" };
+        j.append("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":");
+        json_escape_into(j, tool);
+        j.append(",\"informationUri\":\"https://github.com/mvolkau-red/goose\",\"rules\":[{\"id\":\"tla/invariant/violated\"},{\"id\":\"tla/property/violated\"},{\"id\":\"tla/deadlock\"},{\"id\":\"tla/liveness/violated\"},{\"id\":\"tla/ctl/violated\"},{\"id\":\"tla/ltl/violated\"},{\"id\":\"tla/prob/violated\"},{\"id\":\"tla/sometimes/unreached\"},{\"id\":\"tla/coverage/dead-action\"},{\"id\":\"tla/trace/violated\"}]}},\"properties\":{\"verdict\":\"");
+        format(j, if pass { "PASS" } else { "FAIL" }, "\",\"exact\":", if use_exact { "true" } else { "false" },
+               ",\"statesGenerated\":", generated, ",\"statesDistinct\":", nstates,
+               ",\"depth\":", final_depth, ",\"deadActions\":", final_dead_actions, "},\"results\":[");
+        if !pass && rule.len > 0 {
+            j.append("{\"ruleId\":");
+            json_escape_into(j, rule);
+            j.append(",\"level\":\"error\",\"message\":{\"text\":");
+            json_escape_into(j, msg);
+            j.append("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":");
+            json_escape_into(j, spec);
+            j.append("},\"region\":{\"startLine\":1,\"startColumn\":1}}}]}");
+        }
+        j.append("]}]}");
+        print(j);
+    }
+    if code != 0 { exit(code); }
+}
+
 // The path from an initial state to `last` (or nothing for -1); st, when
 // given, is the successor the violation is about.
-fn trace_and_exit(last: i64, what: const u8[:], st: i64[:]) {
-    print("Error: ", what);
+fn trace_and_exit(last: i64, rule_id: const u8[:], what: const u8[:], st: i64[:]) {
     var chain: i64[>..] = [];
     var s = last;
     while s >= 0 {
@@ -770,12 +1109,15 @@ fn trace_and_exit(last: i64, what: const u8[:], st: i64[:]) {
         s = if p == 4294967295 { -1 } else { p };
     }
     let total = chain.len + (if st.len > 0 { 1 } else { 0 });
-    print("The behavior up to this point is (", total, " states):");
-    var i = chain.len - 1;
-    while i >= 0 { print("State ", chain.len - i, ":"); print_state(chain[i]); i -= 1; }
-    if st.len > 0 {
-        print("State ", total, ":");
-        print_vars(st);
+    if output_format == 0 {
+        print("Error: ", what);
+        print("The behavior up to this point is (", total, " states):");
+        var i = chain.len - 1;
+        while i >= 0 { print("State ", chain.len - i, ":"); print_state(chain[i]); i -= 1; }
+        if st.len > 0 {
+            print("State ", total, ":");
+            print_vars(st);
+        }
     }
     if emit_test_path.len > 0 {
         var replay: u8[>..] = [];
@@ -806,11 +1148,11 @@ fn trace_and_exit(last: i64, what: const u8[:], st: i64[:]) {
         if st.len > 0 { emit_replay_row("Violating state", "violating state", step_no, st); }
         replay.append("    sim::check(s, \"tla_counterexample\", false);\n}\n");
         let _ = write_file(emit_test_path, replay);
-        print("wrote counterexample replay test: ", emit_test_path);
+        if output_format == 0 { print("wrote counterexample replay test: ", emit_test_path); }
     }
     stop_workers();
-    print(generated, " states generated, ", nstates, " distinct states found.");
-    exit(12);
+    if output_format == 0 { print(generated, " states generated, ", nstates, " distinct states found."); }
+    emit_verdict_and_exit(false, rule_id, what, 12);
 }
 
 fn stop_workers() {
@@ -827,16 +1169,20 @@ fn stop_workers() {
 
 fn report_violation() {
     if best_kind == 0 { return; }
-    if best_kind == 3 { trace_and_exit(best_parent, "Deadlock reached.", best_state); }
+    if best_kind == 3 { trace_and_exit(best_parent, "tla/deadlock", "Deadlock reached.", best_state); }
     if best_kind == 1 && best_rule >= INIT_PRED {   // a state predicate a property asks of the initial states
-        print("Error: Property ", hook_rule_name(1, best_rule), " is violated by the initial state:");
-        print_vars(best_state);
+        let msg = str("Property ", hook_rule_name(1, best_rule), " is violated by the initial state.");
+        if output_format == 0 {
+            print("Error: Property ", hook_rule_name(1, best_rule), " is violated by the initial state:");
+            print_vars(best_state);
+            print(generated, " states generated, ", nstates, " distinct states found.");
+        }
         stop_workers();
-        print(generated, " states generated, ", nstates, " distinct states found.");
-        exit(12);
+        emit_verdict_and_exit(false, "tla/property/violated", msg, 12);
     }
     let what = if best_kind == 1 { "Invariant " } else { "Action property " };
-    trace_and_exit(best_parent, str(what, hook_rule_name(best_kind, best_rule), " is violated."), best_state);
+    let rule_id = if best_kind == 1 { "tla/invariant/violated" } else { "tla/property/violated" };
+    trace_and_exit(best_parent, rule_id, str(what, hook_rule_name(best_kind, best_rule), " is violated."), best_state);
 }
 
 // One BFS level, states [from, to): inline, or dispatched over persistent mput/mget workers.
@@ -844,7 +1190,7 @@ fn run_level(from: i64, to: i64, max_workers: i64) {
     let n = to - from;
     let workers = if worker_ids.len == 0 || n < max(16, max_workers * 4) { 0 } else { min(max_workers, worker_ids.len) };
     if workers == 0 {
-        let chunk: i64 = 4096;
+        let chunk: i64 = if por_mode { 1 } else { 4096 };
         var s = from;
         while s < to {
             let c = min(chunk, to - s);
@@ -929,7 +1275,8 @@ fn shard_ingest(msg: ShardMsg&) {
         let fp: u64 = msg.words[base] | ((msg.words[base + 1] as u64) << 32);
         let d = msg.words[base + 2];
         for v in 0..nv { nxt[v] = msg.words[base + 3 + v]; }
-        if !fps_add(wseen, wseen_n, fp) {
+        let seen = if use_exact { exact_probe_or_add(wseen, wseen_n, fp, nxt, nstates) } else { fps_add(wseen, wseen_n, fp) };
+        if !seen {
             let bad = failing_invariant();
             if bad >= 0 { record_violation(1, bad, true); return; }
             pack_push(nxt);
@@ -1055,13 +1402,36 @@ thread_fn shard_worker(wid: i64) {
 fn check_post_search() {
     for i in 0..sometimes_count {
         if i < 64 && ((sometimes_hit >> (i as! u64)) & 1) == 0 {
-            print("Error: Sometimes property ", hook_rule_name(3, i), " was never reached.");
-            exit(12);
+            let msg = str("Sometimes property ", hook_rule_name(3, i), " was never reached.");
+            if output_format == 0 { print("Error: ", msg); }
+            emit_verdict_and_exit(false, "tla/sometimes/unreached", msg, 12);
         }
     }
     if !hook_postcondition() {
-        print("Error: Postcondition is violated.");
-        exit(12);
+        if output_format == 0 { print("Error: Postcondition is violated."); }
+        emit_verdict_and_exit(false, "tla/property/violated", "Postcondition is violated.", 12);
+    }
+    final_dead_actions = 0;
+    if coverage_mode {
+        let na = hook_nactions();
+        if output_format == 0 { print("Action coverage (", na, " action(s)):"); }
+        var first_dead: u8[>..] = [];
+        for a in 0..na {
+            let nm = hook_action_name(a);
+            let fir = act_firings[a];
+            let dst = act_distinct[a];
+            if fir == 0 {
+                final_dead_actions += 1;
+                if first_dead.len == 0 { first_dead.append(nm); }
+                if output_format == 0 { print("  DEAD ACTION: ", nm, " (0 firings, ", act_attempts[a], " attempts)"); }
+            } else if output_format == 0 {
+                print("  ", nm, ": ", fir, " firings (", dst, " distinct, ", act_attempts[a], " attempts)");
+            }
+        }
+        if check_coverage && final_dead_actions > 0 {
+            emit_verdict_and_exit(false, "tla/coverage/dead-action",
+                str("DEAD ACTION: ", first_dead, " (0 firings; ", final_dead_actions, " dead action(s) total)"), 12);
+        }
     }
 }
 
@@ -1133,13 +1503,19 @@ fn search_sharded(workers: i64, init_gen: i64) {
             var st: i64[>..] = [];
             for x in rep.vstate { st.push(x); }
             if rep.vio_kind == 3 {
-                print("Error: Deadlock reached.");
+                if output_format == 0 { print("Error: Deadlock reached."); }
+                if st.len > 0 && output_format == 0 { print("Violating state:"); print_vars(st); }
+                emit_verdict_and_exit(false, "tla/deadlock", "Deadlock reached.", 12);
             } else {
                 let what = if rep.vio_kind == 1 { "Invariant " } else { "Action property " };
-                print("Error: ", what, hook_rule_name(rep.vio_kind, rep.vio_rule), " is violated.");
+                let rule_id = if rep.vio_kind == 1 { "tla/invariant/violated" } else { "tla/property/violated" };
+                let msg = str(what, hook_rule_name(rep.vio_kind, rep.vio_rule), " is violated.");
+                if output_format == 0 {
+                    print("Error: ", msg);
+                    if st.len > 0 { print("Violating state:"); print_vars(st); }
+                }
+                emit_verdict_and_exit(false, rule_id, msg, 12);
             }
-            if st.len > 0 { print("Violating state:"); print_vars(st); }
-            exit(12);
         }
         w_sent[rep.wid] = rep.sent;
         w_recv[rep.wid] = rep.recv;
@@ -1190,7 +1566,6 @@ fn search_sharded(workers: i64, init_gen: i64) {
     }
     for p in peers { let _ = mput(p, ShardMsg { kind: 2, count: 0, words: [] }); }
     for p in peers { thread_wait(p); }
-    check_post_search();
     generated = init_gen;
     nstates = 0;
     var depth: i64 = 0;
@@ -1199,22 +1574,47 @@ fn search_sharded(workers: i64, init_gen: i64) {
         nstates += w_dist[w];
         if w_depth[w] > depth { depth = w_depth[w]; }
     }
+    final_depth = depth + 1;
+    check_post_search();
     t_end = clock();
-    print("Model checking completed. No error has been found.");
-    print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");
-    print("The depth of the complete state graph search is ", depth + 1, ".");
+    if output_format == 0 {
+        print("Model checking completed. No error has been found.");
+        print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");
+        print("The depth of the complete state graph search is ", depth + 1, ".");
+        if use_exact { print("Exact state comparison: enabled (sharded 0-collision mode)."); }
+    } else {
+        emit_verdict_and_exit(true, "", "", 0);
+    }
 }
 }
 
 // Initial states, then breadth first one level at a time (persistent mput/mget workers
 // live across all levels); prints TLC's summary lines.
 fn search(workers_asked: i64) {
-    let workers = if live_checks > 0 || TARGET_OS == "wasi" { 0 } else { workers_asked };
-    if workers > 0 { wseen_all = false; }
+    let rec_graph = live_need_graph();
+    use_exact = exact_mode && !hook_has_view_or_sym();
+    live_dst_is_idx = rec_graph && use_exact;
+    if exact_mode && !use_exact && output_format == 0 {
+        eprint("Note: --exact disabled automatically because VIEW/SYMMETRY collapses distinct states.\n");
+    }
+    if por_mode && rec_graph {
+        por_mode = false;
+        if output_format == 0 {
+            eprint("Note: --por disabled automatically under temporal/CTL/DTMC properties.\n");
+        }
+    }
+    if coverage_mode {
+        let na = hook_nactions();
+        act_attempts.clear(); act_attempts.resize(na, 0);
+        act_firings.clear(); act_firings.resize(na, 0);
+        act_distinct.clear(); act_distinct.resize(na, 0);
+    }
+    let workers = if rec_graph || por_mode || coverage_mode || TARGET_OS == "wasi" { 0 } else { workers_asked };
+    if workers > 0 || use_exact || por_mode { wseen_all = false; }
     pack_init();
     var all_raw = raw_slot.len >= nv && nv > 0;
     for s in 0..nv { if all_raw && !raw_slot[s] { all_raw = false; } }
-    let use_sharded = workers > 1 && live_checks == 0 && !trace_mode && emit_test_path.len == 0 && all_raw;
+    let use_sharded = workers > 1 && !rec_graph && !por_mode && !coverage_mode && !trace_mode && emit_test_path.len == 0 && all_raw;
     // Spawn persistent level-BFS workers BEFORE `hook_init()` populates `sts`/`parent`/`stab`/`wout`
     // so workers do not inherit 8x deep copies of 1M+ initial states (post-spawn values sync via ValDelta).
     worker_ids.clear();
@@ -1245,7 +1645,9 @@ fn search(workers_asked: i64) {
     wout.clear();
     t_init = clock();
     n_init = nstates;
-    print("Finished computing initial states: ", nstates, " distinct state(s) generated.");
+    if output_format == 0 {
+        print("Finished computing initial states: ", nstates, " distinct state(s) generated.");
+    }
     #if TARGET_OS != "wasi" {
         if use_sharded {
             search_sharded(workers, generated);
@@ -1260,18 +1662,313 @@ fn search(workers_asked: i64) {
         run_level(from, to, workers);
         report_violation();
         from = to;
-        if nstates > 1000000 {
+        if nstates > 1000000 && output_format == 0 {
             print("Progress: ", generated, " states generated, ", nstates, " distinct states found, ",
                   nstates - from, " states left on queue, depth ", depth, ", ", ((clock() - t_init) as! i64), " s");
         }
     }
+    final_depth = depth;
     stop_workers();
-    if live_checks > 0 { live_check(); }
+    if rec_graph { live_check(); }
     check_post_search();
     t_end = clock();
-    print("Model checking completed. No error has been found.");
-    print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");
-    print("The depth of the complete state graph search is ", depth, ".");
+    if output_format == 0 {
+        print("Model checking completed. No error has been found.");
+        print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");
+        print("The depth of the complete state graph search is ", depth, ".");
+        if use_exact { print("Exact state comparison: enabled (0 hash collisions missed, ", exact_collisions, " prefix collisions resolved)."); }
+        if por_mode { print("Partial-order reduction: ", por_reduced_states, " state(s) reduced via ample sets."); }
+    } else {
+        emit_verdict_and_exit(true, "", "", 0);
+    }
+}
+
+// ---------------------------------------------------------------- Production JSONL Trace Validator v2
+// Works identically in both interpreted `tlc` and compiled Tier-2 `tla2goose` checkers!
+// Supports partial state observations, `"_action"` labels, multi-step stuttering/hidden transitions,
+// and field-level diff against the closest enabled `Next` transition.
+recursive fn jread_val(r: json::Reader&, scratch: u8[>..]&) -> i64 {
+    let c = json::peek(r);
+    if c == '"' {
+        scratch.clear();
+        return mk_str(json::read_string(r, scratch));
+    }
+    if c == 't' || c == 'f' { return mk_bool(json::read_bool(r)); }
+    if c == '-' || (c >= '0' && c <= '9') { return mk_int(json::read_int(r)); }
+    if c == '[' {
+        let mark = tmp.len;
+        var idx: i64 = 1;
+        json::each_element(r) {
+            let v = jread_val(r, scratch);
+            tmp.push(mk_int(idx));
+            tmp.push(v);
+            idx += 1;
+        };
+        return mk_fun(mark);
+    }
+    if c == '{' {
+        let mark = tmp.len;
+        var special: i64 = -1;
+        var count: i64 = 0;
+        json::each_member(r) { key =>
+            if count == 0 && key == "$mval" {
+                scratch.clear();
+                special = mk_mval(json::read_string(r, scratch));
+            } else if count == 0 && key == "$set" {
+                let smark = tmp.len;
+                json::each_element(r) { tmp.push(jread_val(r, scratch)); };
+                special = mk_set(smark);
+            } else {
+                let kk = mk_str(key);
+                let v = jread_val(r, scratch);
+                tmp.push(kk);
+                tmp.push(v);
+            }
+            count += 1;
+        };
+        if special >= 0 {
+            if count != 1 { json::fail(r, "extra field in $mval/$set"); }
+            return special;
+        }
+        return mk_fun(mark);
+    }
+    json::fail(r, "unexpected token");
+    return v_false;
+}
+
+fn trace_state_matches(st: i64[:], obs: i64[:]) -> bool {
+    let nuv = hook_user_nvars();
+    for v in 0..nuv {
+        if obs[v] >= 0 && hook_var_value(v, st) != obs[v] { return false; }
+    }
+    return true;
+}
+
+fn trace_push_unique(cands: i64[>..]&, hashes: u64[>..]&, st: i64[:]) {
+    let n = hashes.len;
+    if n >= 4096 { return; }
+    let h = state_hash(st);
+    for i in 0..n {
+        if hashes[i] != h { continue; }
+        var eq = true;
+        for s in 0..nv { if cands[i * nv + s] != st[s] { eq = false; break; } }
+        if eq { return; }
+    }
+    hashes.push(h);
+    for s in 0..nv { cands.push(st[s]); }
+}
+
+fn trace_fail(msg: const u8[:]) {
+    if output_format == 0 { print(msg); }
+    emit_verdict_and_exit(false, "tla/trace/violated", msg, 1);
+}
+
+fn validate_trace_v2(trace_path: const u8[:]) {
+    var content: u8[>..] = [];
+    if !read_file(trace_path, content) {
+        trace_fail(str("trace error: cannot read ", trace_path));
+    }
+    trace_mode = true;
+    let nuv = hook_user_nvars();
+    let na = hook_nactions();
+    var obs: i64[>..] = [];
+    obs.resize(nuv, -1);
+    var cands: i64[>..] = [];
+    var cands_h: u64[>..] = [];
+    var next_cands: i64[>..] = [];
+    var next_cands_h: u64[>..] = [];
+    var row: i64[>..] = [];
+    row.resize(nv, 0);
+    var scratch: u8[>..] = [];
+    var step: i64 = 0;
+    var pos0: i64 = 0;
+
+    while pos0 < content.len {
+        let rel = find_byte(content[pos0..], '\n');
+        let eol = if rel < 0 { content.len } else { pos0 + rel };
+        let line = content[pos0..eol];
+        pos0 = if eol < content.len { eol + 1 } else { eol };
+        var r = json::reader(line);
+        if json::peek(r) == 0 { continue; }
+        let rec = jread_val(r, scratch);
+        if !json::finish(r) { trace_fail(str("trace error at step ", step, ": ", json::message(r))); }
+        if vk(rec) != V_FUN { trace_fail(str("trace error at step ", step, ": each line must be a JSON object")); }
+
+        var act_filter: i64 = -1;
+        var act_filter_name: u8[>..] = [];
+        let av = fun_at(rec, mk_str("_action"));
+        if av >= 0 {
+            if vk(av) != V_STR { trace_fail(str("trace error at step ", step, ": _action must be a string")); }
+            act_filter_name.append(sbytes[vh[av].off..vh[av].off + vh[av].len]);
+            for a in 0..na {
+                if hook_action_name(a) == act_filter_name { act_filter = a; break; }
+            }
+            if act_filter < 0 {
+                var avail: u8[>..] = [];
+                for a in 0..na { if a > 0 { avail.append(", "); } avail.append(hook_action_name(a)); }
+                trace_fail(str("trace error at step ", step, ": unknown _action '", act_filter_name, "' (available: ", avail, ")"));
+            }
+        }
+        for v in 0..nuv {
+            obs[v] = fun_at(rec, mk_str(hook_var_name(v)));
+        }
+
+        next_cands.clear();
+        next_cands_h.clear();
+        cur_index = if step == 0 { -1 } else { step };
+        if step == 0 {
+            trace_collect.clear();
+            trace_collect_act.clear();
+            for s in 0..nv { cur[s] = -1; nxt[s] = -1; }
+            initmode = true;
+            cur_action_id = -1;
+            hook_init();
+            initmode = false;
+            let nc = trace_collect.len / nv;
+            for i in 0..nc {
+                for s in 0..nv { row[s] = trace_collect[i * nv + s]; }
+                if !trace_state_matches(row, obs) { continue; }
+                for s in 0..nv { nxt[s] = row[s]; }
+                let bad_inv = failing_invariant();
+                if bad_inv >= 0 {
+                    trace_fail(str("trace violation at step 0: invariant ", hook_rule_name(1, bad_inv), " failed"));
+                }
+                trace_push_unique(next_cands, next_cands_h, row);
+            }
+            if next_cands.len == 0 {
+                trace_fail("trace violation at step 0: initial observation does not match any Init state");
+            }
+        } else {
+            let nprev = cands_h.len;
+            // 0-step stutter when no explicit _action was specified
+            if act_filter < 0 {
+                for pi in 0..nprev {
+                    for s in 0..nv { row[s] = cands[pi * nv + s]; }
+                    if trace_state_matches(row, obs) { trace_push_unique(next_cands, next_cands_h, row); }
+                }
+            }
+            // 1..trace_max_stutter steps through Next (narrowed by _action on final step if given)
+            var frontier: i64[>..] = [];
+            frontier.append(cands);
+            let max_d = if act_filter >= 0 { 1 } else { max(1, trace_max_stutter) };
+            for d in 0..max_d {
+                var next_front: i64[>..] = [];
+                var next_front_h: u64[>..] = [];
+                let nf = frontier.len / nv;
+                for fi in 0..nf {
+                    for s in 0..nv { cur[s] = frontier[fi * nv + s]; nxt[s] = -1; }
+                    cur_ver += 1;
+                    trace_collect.clear();
+                    trace_collect_act.clear();
+                    initmode = false;
+                    if act_filter >= 0 {
+                        cur_action_id = act_filter;
+                        hook_next_action(act_filter);
+                    } else if na > 0 {
+                        for a in 0..na { cur_action_id = a; hook_next_action(a); }
+                    } else {
+                        cur_action_id = -1;
+                        hook_next();
+                    }
+                    let ns = trace_collect.len / nv;
+                    for si in 0..ns {
+                        for s in 0..nv { row[s] = trace_collect[si * nv + s]; nxt[s] = row[s]; }
+                        if trace_state_matches(row, obs) {
+                            let bad_inv = failing_invariant();
+                            if bad_inv >= 0 {
+                                trace_fail(str("trace violation at step ", step, ": invariant ", hook_rule_name(1, bad_inv), " failed"));
+                            }
+                            trace_push_unique(next_cands, next_cands_h, row);
+                        } else if d + 1 < max_d && failing_invariant() < 0 {
+                            trace_push_unique(next_front, next_front_h, row);
+                        }
+                    }
+                }
+                if next_cands.len > 0 { break; }
+                frontier.clear();
+                frontier.append(next_front);
+                if frontier.len == 0 { break; }
+            }
+            if next_cands.len == 0 {
+                // Compute closest enabled Next transition across candidate frontier for actionable field-level diff!
+                var best_score: i64 = -1;
+                var best_act: i64 = -1;
+                var best_row: i64[>..] = [];
+                var any_enabled = false;
+                let max_inspect = min(nprev, 64);
+                for ci in 0..max_inspect {
+                    for s in 0..nv { cur[s] = cands[ci * nv + s]; nxt[s] = -1; }
+                    cur_ver += 1;
+                    trace_collect.clear();
+                    trace_collect_act.clear();
+                    initmode = false;
+                    if act_filter >= 0 {
+                        cur_action_id = act_filter;
+                        hook_next_action(act_filter);
+                    } else if na > 0 {
+                        for a in 0..na { cur_action_id = a; hook_next_action(a); }
+                    } else {
+                        cur_action_id = -1;
+                        hook_next();
+                    }
+                    let ns = trace_collect.len / nv;
+                    for si in 0..ns {
+                        any_enabled = true;
+                        for s in 0..nv { row[s] = trace_collect[si * nv + s]; }
+                        var sc: i64 = 0;
+                        for v in 0..nuv { if obs[v] >= 0 && hook_var_value(v, row) == obs[v] { sc += 1; } }
+                        if sc > best_score {
+                            best_score = sc;
+                            best_act = trace_collect_act[si];
+                            best_row.clear();
+                            best_row.append(row);
+                        }
+                    }
+                }
+                var diag: u8[>..] = [];
+                format(diag, "trace violation at step ", step);
+                if act_filter >= 0 { format(diag, " (action ", act_filter_name, ")"); }
+                diag.append(": transition not allowed by Next");
+                if !any_enabled {
+                    if act_filter >= 0 {
+                        format(diag, "; action ", act_filter_name, " was not enabled (guard false)");
+                    } else {
+                        diag.append("; no Next transition enabled (deadlock)");
+                    }
+                } else {
+                    diag.append("\n  closest enabled transition");
+                    if best_act >= 0 && best_act < na { format(diag, " (", hook_action_name(best_act), ")"); }
+                    diag.append(":");
+                    for v in 0..nuv {
+                        if obs[v] < 0 { continue; }
+                        let exp_v = hook_var_value(v, best_row);
+                        if exp_v != obs[v] {
+                            outb.clear(); fmt(exp_v);
+                            var es: u8[>..] = []; es.append(outb);
+                            outb.clear(); fmt(obs[v]);
+                            format(diag, "\n    ", hook_var_name(v), ": expected ", es, ", observed ", outb);
+                        }
+                    }
+                }
+                trace_fail(diag);
+            }
+        }
+        cands.clear();
+        cands.append(next_cands);
+        cands_h.clear();
+        cands_h.append(next_cands_h);
+        step += 1;
+    }
+    trace_mode = false;
+    if step == 0 { trace_fail(str("trace error: empty trace file ", trace_path)); }
+    generated = step;
+    nstates = cands_h.len;
+    final_depth = step;
+    if output_format == 0 {
+        print("trace ok: ", step, " states validated (", nstates, " consistent end state(s))");
+    } else {
+        emit_verdict_and_exit(true, "", "", 0);
+    }
 }
 
 fn sim_trace_exit(hist: i64[:], nlen: i64, what: const u8[:], extra: i64[:]) {

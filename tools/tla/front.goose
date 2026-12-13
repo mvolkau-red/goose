@@ -147,36 +147,213 @@ fn ascii_kind(i: i64) -> i64, i64 {
     return k, 1;
 }
 
-// Optional `\* @type: var : type` and `\* @sometimes PredName` annotations.
+// Optional comment annotations:
+//   \* @type: var : type
+//   \* @sometimes PredName
+//   \* @ctl EF|AF|AGEF|AG|EG|EU|AU|possible|inevitable|resettable P [Q]
+//   \* @ltl <formula>
+//   \* @deadline K TriggerPred => TargetPred
+//   \* @history ever|prev|since GhostName Arg1 [Arg2]
+//   \* @weight ActionName Weight
+//   \* @prob K|steady TargetPred <|<=|>|>= Bound
 var var_type_names: i64[>..] = [];
 var var_type_buf: u8[>..] = [];
 var var_type_off: i64[>..] = [];
 var var_type_len: i64[>..] = [];
 var sometimes_names: i64[>..] = [];
 
+let CTL_EF = 0;
+let CTL_AF = 1;
+let CTL_AGEF = 2;
+let CTL_AG = 3;
+let CTL_EG = 4;
+let CTL_EU = 5;
+let CTL_AU = 6;
+struct CtlSpec { kind: i64, p_name: i64, q_name: i64, p_def: i64, q_def: i64 }
+var ctl_specs: CtlSpec[>..] = [];
+
+struct LtlTextSpec { off: i64, len: i64 }
+var ltl_text_buf: u8[>..] = [];
+var ltl_text_specs: LtlTextSpec[>..] = [];
+
+struct DeadlineSpec { bound: i64, trig_name: i64, targ_name: i64, ghost_name: i64, ghost_var: i64 }
+var deadline_specs: DeadlineSpec[>..] = [];
+
+let HIST_EVER = 0;
+let HIST_PREV = 1;
+let HIST_SINCE = 2;
+struct HistorySpec { kind: i64, ghost_name: i64, arg1_name: i64, arg2_name: i64, ghost_var: i64 }
+var history_specs: HistorySpec[>..] = [];
+
+struct WeightSpec { act_name: i64, weight: f64 }
+var weight_specs: WeightSpec[>..] = [];
+
+struct ProbSpec { bound_steps: i64, targ_name: i64, targ_def: i64, op: i64, threshold: f64 }
+var prob_specs: ProbSpec[>..] = [];
+
+var user_nv: i64 = 0;   // number of user-declared VARIABLES (excluding synthetic @history/@deadline ghosts)
+
+fn skip_ws_span(p: i64, ce: i64) -> i64 {
+    var q = p;
+    while q < ce && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r') { q += 1; }
+    return q;
+}
+
+fn read_word_span(p: i64, ce: i64) -> i64, i64 {
+    let s = skip_ws_span(p, ce);
+    var e = s;
+    while e < ce && (is_id_char(src[e]) || src[e] == '.' || src[e] == '-' || src[e] == '+') { e += 1; }
+    return s, e;
+}
+
+fn has_ann_tag(p: i64, ce: i64, tag: const u8[:]) -> bool {
+    if !starts_with(src[p..ce], tag) { return false; }
+    let e = p + tag.len;
+    return e == ce || src[e] == ' ' || src[e] == '\t' || src[e] == ':' || src[e] == '\r';
+}
+
+fn name_id_str(s: const u8[:]) -> i64 {
+    let a = src.len;
+    src.append(s);
+    return name_id(a, src.len);
+}
+
 fn record_var_type(cs: i64, ce: i64) {
-    var p = cs;
-    while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
-    if starts_with(src[p..ce], "@sometimes") {
+    var p = skip_ws_span(cs, ce);
+    if has_ann_tag(p, ce, "@sometimes") {
         p += 10;
         if p < ce && src[p] == ':' { p += 1; }
-        while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+        p = skip_ws_span(p, ce);
         let sa = p;
         while p < ce && is_id_char(src[p]) { p += 1; }
         if p > sa { sometimes_names.push(name_id(sa, p)); }
         return;
     }
+    if has_ann_tag(p, ce, "@ctl") {
+        p += 4;
+        if p < ce && src[p] == ':' { p += 1; }
+        let k0, k1 = read_word_span(p, ce);
+        if k1 <= k0 { return; }
+        let kw = src[k0..k1];
+        let kind: i64 = if kw == "EF" || kw == "possible" { CTL_EF }
+            else if kw == "AF" || kw == "inevitable" { CTL_AF }
+            else if kw == "AGEF" || kw == "resettable" { CTL_AGEF }
+            else if kw == "AG" { CTL_AG }
+            else if kw == "EG" { CTL_EG }
+            else if kw == "EU" { CTL_EU }
+            else if kw == "AU" { CTL_AU }
+            else { -1 };
+        if kind < 0 { return; }
+        let p0, p1 = read_word_span(k1, ce);
+        if p1 <= p0 { return; }
+        var qn: i64 = -1;
+        if kind == CTL_EU || kind == CTL_AU {
+            let q0, q1 = read_word_span(p1, ce);
+            if q1 <= q0 { return; }
+            qn = name_id(q0, q1);
+        }
+        ctl_specs.push(CtlSpec { kind: kind, p_name: name_id(p0, p1), q_name: qn, p_def: -1, q_def: -1 });
+        return;
+    }
+    if has_ann_tag(p, ce, "@ltl") {
+        p += 4;
+        if p < ce && src[p] == ':' { p += 1; }
+        p = skip_ws_span(p, ce);
+        var te = ce;
+        while te > p && (src[te - 1] == ' ' || src[te - 1] == '\t' || src[te - 1] == '\r') { te -= 1; }
+        if te > p {
+            let off = ltl_text_buf.len;
+            ltl_text_buf.append(src[p..te]);
+            ltl_text_specs.push(LtlTextSpec { off: off, len: te - p });
+        }
+        return;
+    }
+    if has_ann_tag(p, ce, "@deadline") {
+        p += 9;
+        if p < ce && src[p] == ':' { p += 1; }
+        let k0, k1 = read_word_span(p, ce);
+        let kval, kok = parse_int(src[k0..k1]);
+        if !kok || kval < 0 { return; }
+        let t0, t1 = read_word_span(k1, ce);
+        if t1 <= t0 { return; }
+        var q = skip_ws_span(t1, ce);
+        if q + 1 < ce && src[q] == '=' && src[q + 1] == '>' { q += 2; }
+        let g0, g1 = read_word_span(q, ce);
+        if g1 <= g0 { return; }
+        let idx = deadline_specs.len;
+        deadline_specs.push(DeadlineSpec {
+            bound: kval, trig_name: name_id(t0, t1), targ_name: name_id(g0, g1),
+            ghost_name: name_id_str(str("__dl_", idx)), ghost_var: -1,
+        });
+        return;
+    }
+    if has_ann_tag(p, ce, "@history") {
+        p += 8;
+        if p < ce && src[p] == ':' { p += 1; }
+        let k0, k1 = read_word_span(p, ce);
+        let kw = src[k0..k1];
+        let kind: i64 = if kw == "ever" { HIST_EVER } else if kw == "prev" { HIST_PREV } else if kw == "since" { HIST_SINCE } else { -1 };
+        if kind < 0 { return; }
+        let g0, g1 = read_word_span(k1, ce);
+        let a0, a1 = read_word_span(g1, ce);
+        if g1 <= g0 || a1 <= a0 { return; }
+        var a2: i64 = -1;
+        if kind == HIST_SINCE {
+            let b0, b1 = read_word_span(a1, ce);
+            if b1 <= b0 { return; }
+            a2 = name_id(b0, b1);
+        }
+        history_specs.push(HistorySpec { kind: kind, ghost_name: name_id(g0, g1), arg1_name: name_id(a0, a1), arg2_name: a2, ghost_var: -1 });
+        return;
+    }
+    if has_ann_tag(p, ce, "@weight") {
+        p += 7;
+        if p < ce && src[p] == ':' { p += 1; }
+        let a0, a1 = read_word_span(p, ce);
+        let w0, w1 = read_word_span(a1, ce);
+        if a1 <= a0 || w1 <= w0 { return; }
+        let wv, wok = parse_flt(src[w0..w1]);
+        if !wok || !(wv > 0.0) || !(wv < 1e300) { return; }
+        weight_specs.push(WeightSpec { act_name: name_id(a0, a1), weight: wv });
+        return;
+    }
+    if has_ann_tag(p, ce, "@prob") {
+        p += 5;
+        if p < ce && src[p] == ':' { p += 1; }
+        let k0, k1 = read_word_span(p, ce);
+        if k1 <= k0 { return; }
+        var steps: i64 = -1;
+        if src[k0..k1] != "steady" {
+            let sv, sok = parse_int(src[k0..k1]);
+            if !sok || sv < 0 { return; }
+            steps = sv;
+        }
+        let t0, t1 = read_word_span(k1, ce);
+        if t1 <= t0 { return; }
+        var q = skip_ws_span(t1, ce);
+        var op: i64 = -1;
+        if q + 1 < ce && src[q] == '<' && src[q + 1] == '=' { op = 1; q += 2; }
+        else if q + 1 < ce && src[q] == '>' && src[q + 1] == '=' { op = 3; q += 2; }
+        else if q < ce && src[q] == '<' { op = 0; q += 1; }
+        else if q < ce && src[q] == '>' { op = 2; q += 1; }
+        if op < 0 { return; }
+        let b0, b1 = read_word_span(q, ce);
+        let bv, bok = parse_flt(src[b0..b1]);
+        if !bok || !(bv >= 0.0 && bv <= 1.0) { return; }
+        prob_specs.push(ProbSpec { bound_steps: steps, targ_name: name_id(t0, t1), targ_def: -1, op: op, threshold: bv });
+        return;
+    }
     if !starts_with(src[p..ce], "@type:") { return; }
     p += 6;
-    while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+    p = skip_ws_span(p, ce);
     let va = p;
     while p < ce && is_id_char(src[p]) { p += 1; }
     let vb = p;
     if va == vb { return; }
-    while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+    p = skip_ws_span(p, ce);
     if p >= ce || src[p] != ':' { return; }
     p += 1;
-    while p < ce && (src[p] == ' ' || src[p] == '\t') { p += 1; }
+    p = skip_ws_span(p, ce);
     var te = ce;
     while te > p && (src[te - 1] == ' ' || src[te - 1] == '\t' || src[te - 1] == '\r') { te -= 1; }
     if p >= te { return; }
@@ -1862,6 +2039,15 @@ fn build_all(root_mod: i64) {
         }
     }
     collect_vars(root_mod);
+    user_nv = var_names.len;
+    for i in 0..history_specs.len {
+        history_specs[i].ghost_var = var_names.len;
+        var_names.push(history_specs[i].ghost_name);
+    }
+    for i in 0..deadline_specs.len {
+        deadline_specs[i].ghost_var = var_names.len;
+        var_names.push(deadline_specs[i].ghost_name);
+    }
     root_inst = insts.len;   // the index build_instance is about to use
     build_instance(root_mod, -1, 0, 0);
 }
@@ -2305,5 +2491,341 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
         let d = def_in(root_inst, sn);
         if d < 0 { fail(0, str("@sometimes: undefined operator ", name_text(sn))); }
         sometimes_defs.push(d);
+    }
+    for i in 0..ctl_specs.len {
+        let pd = def_in(root_inst, ctl_specs[i].p_name);
+        if pd < 0 || defs[pd].np != 0 { fail(0, str("@ctl: undefined or parameterized predicate ", name_text(ctl_specs[i].p_name))); }
+        ctl_specs[i].p_def = pd;
+        if ctl_specs[i].q_name >= 0 {
+            let qd = def_in(root_inst, ctl_specs[i].q_name);
+            if qd < 0 || defs[qd].np != 0 { fail(0, str("@ctl: undefined or parameterized predicate ", name_text(ctl_specs[i].q_name))); }
+            ctl_specs[i].q_def = qd;
+        }
+    }
+    for i in 0..prob_specs.len {
+        let td = def_in(root_inst, prob_specs[i].targ_name);
+        if td < 0 || defs[td].np != 0 { fail(0, str("@prob: undefined or parameterized predicate ", name_text(prob_specs[i].targ_name))); }
+        prob_specs[i].targ_def = td;
+    }
+    augment_ghosts();
+    actions_init();
+}
+
+// Synthesizes Init/Next/Invariant AST nodes for `@history` and `@deadline` ghost variables.
+var ghost_next_nodes: i64[>..] = [];
+var raw_next_n: i64 = -1;
+
+fn mk_and2(a: i64, b: i64) -> i64 {
+    let m = pstk.len;
+    pstk.push(a);
+    pstk.push(b);
+    return node_kids(N_AND, 0, m, 0);
+}
+fn mk_or2(a: i64, b: i64) -> i64 {
+    let m = pstk.len;
+    pstk.push(a);
+    pstk.push(b);
+    return node_kids(N_OR, 0, m, 0);
+}
+fn mk_if3(c: i64, t: i64, e: i64) -> i64 {
+    let n = node(N_IF, c, t, 0);
+    nodes[n].c = e;
+    return n;
+}
+
+fn augment_ghosts() {
+    raw_next_n = next_n;
+    ghost_next_nodes.clear();
+    if history_specs.len == 0 && deadline_specs.len == 0 { return; }
+    for h in history_specs {
+        let gv = node(N_VAR, h.ghost_var, 0, 0);
+        let gvp = node(N_PRIME, gv, 0, 0);
+        if h.kind == HIST_EVER {
+            let pd = def_in(root_inst, h.arg1_name);
+            if pd < 0 || defs[pd].np != 0 { fail(0, str("@history ever: undefined or parameterized predicate ", name_text(h.arg1_name))); }
+            let pnode = node(N_DEF, pd, 0, 0);
+            let pp = node(N_PRIME, pnode, 0, 0);
+            init_n = mk_and2(init_n, node(N_EQ, gv, pnode, 0));
+            let gn = node(N_EQ, gvp, mk_or2(gv, pp), 0);
+            ghost_next_nodes.push(gn);
+            next_n = mk_and2(next_n, gn);
+        } else if h.kind == HIST_PREV {
+            var sv: i64 = -1;
+            for v in 0..user_nv { if var_names[v] == h.arg1_name { sv = v; break; } }
+            if sv < 0 { fail(0, str("@history prev: undefined variable ", name_text(h.arg1_name))); }
+            let vn = node(N_VAR, sv, 0, 0);
+            init_n = mk_and2(init_n, node(N_EQ, gv, vn, 0));
+            let gn = node(N_EQ, gvp, vn, 0);
+            ghost_next_nodes.push(gn);
+            next_n = mk_and2(next_n, gn);
+        } else {
+            let pd = def_in(root_inst, h.arg1_name);
+            let qd = def_in(root_inst, h.arg2_name);
+            if pd < 0 || qd < 0 || defs[pd].np != 0 || defs[qd].np != 0 { fail(0, "@history since: undefined or parameterized predicate"); }
+            let pnode = node(N_DEF, pd, 0, 0);
+            let qnode = node(N_DEF, qd, 0, 0);
+            let pp = node(N_PRIME, pnode, 0, 0);
+            let qp = node(N_PRIME, qnode, 0, 0);
+            init_n = mk_and2(init_n, node(N_EQ, gv, qnode, 0));
+            let gn = node(N_EQ, gvp, mk_or2(qp, mk_and2(pp, gv)), 0);
+            ghost_next_nodes.push(gn);
+            next_n = mk_and2(next_n, gn);
+        }
+    }
+    for i in 0..deadline_specs.len {
+        let dl = deadline_specs[i];
+        let td = def_in(root_inst, dl.trig_name);
+        let gd = def_in(root_inst, dl.targ_name);
+        if td < 0 || gd < 0 || defs[td].np != 0 || defs[gd].np != 0 { fail(0, "@deadline: undefined or parameterized predicate"); }
+        let gv = node(N_VAR, dl.ghost_var, 0, 0);
+        let gvp = node(N_PRIME, gv, 0, 0);
+        let tn = node(N_DEF, td, 0, 0);
+        let gn = node(N_DEF, gd, 0, 0);
+        let tp = node(N_PRIME, tn, 0, 0);
+        let gp = node(N_PRIME, gn, 0, 0);
+        let n0 = node(N_NUM, mk_int(0), 0, 0);
+        let n1 = node(N_NUM, mk_int(1), 0, 0);
+        let nk = node(N_NUM, mk_int(dl.bound), 0, 0);
+        let nfail = node(N_NUM, mk_int(dl.bound + 1), 0, 0);
+        let start_val = if dl.bound == 0 { nfail } else { nk };
+        let init_rhs = mk_if3(mk_and2(tn, node(N_NOT, gn, 0, 0)), start_val, n0);
+        init_n = mk_and2(init_n, node(N_EQ, gv, init_rhs, 0));
+        let dec_rhs = mk_if3(node(N_EQ, gv, n1, 0), nfail, node(N_MINUS, gv, n1, 0));
+        let active_rhs = mk_if3(gp, n0, dec_rhs);
+        let idle_rhs = mk_if3(mk_and2(tp, node(N_NOT, gp, 0, 0)), start_val, n0);
+        let step_rhs = mk_if3(node(N_GT, gv, n0, 0), active_rhs, idle_rhs);
+        let next_eq = node(N_EQ, gvp, step_rhs, 0);
+        ghost_next_nodes.push(next_eq);
+        next_n = mk_and2(next_n, next_eq);
+        let inv_body = node(N_LE, gv, nk, 0);
+        let inv_nm = name_id_str(str("Deadline_", name_text(dl.trig_name), "_to_", name_text(dl.targ_name), "_le_", dl.bound));
+        defs.push(Def { name: inv_nm, p0: 0, np: 0, body: inv_body, sf: 2 });
+        invariants.push(defs.len - 1);
+    }
+}
+
+// ---------------------------------------------------------------- action decomposition & static POR
+var act_nodes: i64[>..] = [];
+var act_name_ids: i64[>..] = [];
+var act_reads: VMask[>..] = [];
+var act_writes: VMask[>..] = [];
+var act_weights: f64[>..] = [];
+var act_comp: i64[>..] = [];       // connected component id in action dependence graph
+var comp_ample: bool[>..] = [];    // true if component satisfies Peled C1+C2 static POR eligibility
+var num_act_comps: i64 = 0;
+
+recursive fn collect_top_actions(n: i64, def_hint: i64) {
+    let k = nodes[n].k;
+    if k == N_DEF {
+        var cur_d = n;
+        var last_dn = defs[nodes[n].a].name;
+        var hops: i64 = 0;
+        while nodes[cur_d].k == N_DEF && hops < 32 {
+            last_dn = defs[nodes[cur_d].a].name;
+            cur_d = defs[nodes[cur_d].a].body;
+            hops += 1;
+        }
+        if nodes[cur_d].k == N_OR {
+            collect_top_actions(cur_d, -1);
+        } else {
+            act_nodes.push(n);
+            act_name_ids.push(last_dn);
+        }
+        return;
+    }
+    if k == N_OR {
+        for i in 0..nodes[n].n { collect_top_actions(kid(n, i), -1); }
+        return;
+    }
+    var nm = def_hint;
+    if nm < 0 {
+        if k == N_APPLY { nm = defs[nodes[n].a].name; }
+        else if k == N_EXISTS {
+            let b = nodes[n].a;
+            if nodes[b].k == N_DEF || nodes[b].k == N_APPLY { nm = defs[nodes[b].a].name; }
+        }
+    }
+    if nm < 0 { nm = name_id_str(str("action_", act_nodes.len)); }
+    act_nodes.push(n);
+    act_name_ids.push(nm);
+}
+
+recursive fn is_pure_var_unchanged(n: i64, depth: i64) -> bool {
+    if depth <= 0 { return false; }
+    let k = nodes[n].k;
+    if k == N_VAR { return true; }
+    if k == N_DEF { return is_pure_var_unchanged(defs[nodes[n].a].body, depth - 1); }
+    if k == N_TUPLE {
+        for i in 0..nodes[n].n { if !is_pure_var_unchanged(kid(n, i), depth - 1) { return false; } }
+        return true;
+    }
+    return false;
+}
+
+// Static read/write masks of an action, excluding pure `UNCHANGED vars` from both read and write sets.
+recursive fn act_rw_walk(n: i64, rmask: VMask&, wmask: VMask&, depth: i64) {
+    if depth <= 0 || n < 0 { rmask = vm_all(nv); wmask = vm_all(nv); return; }
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_UNCHANGED {
+        if is_pure_var_unchanged(nd.a, 16) { return; }
+        let m = read_mask(nd.a);
+        rmask = vm_or(rmask, m);
+        wmask = vm_or(wmask, m);
+        return;
+    }
+    if k == N_ENABLED {
+        rmask = vm_all(nv);
+        wmask = vm_all(nv);
+        return;
+    }
+    if k == N_EQ && nodes[nd.a].k == N_PRIME && nodes[nodes[nd.a].a].k == N_VAR {
+        let v = nodes[nodes[nd.a].a].a;
+        if nodes[nd.b].k == N_VAR && nodes[nd.b].a == v { return; }   // v' = v
+        vm_set(wmask, v);
+        rmask = vm_or(rmask, read_mask(nd.b));
+        wmask = vm_or(wmask, prime_mask(nd.b));
+        return;
+    }
+    if k == N_IN && nodes[nd.a].k == N_PRIME && nodes[nodes[nd.a].a].k == N_VAR {
+        let v = nodes[nodes[nd.a].a].a;
+        vm_set(wmask, v);
+        rmask = vm_or(rmask, read_mask(nd.b));
+        wmask = vm_or(wmask, prime_mask(nd.b));
+        return;
+    }
+    if k == N_PRIME {
+        let m = read_mask(nd.a);
+        rmask = vm_or(rmask, m);
+        wmask = vm_or(wmask, m);
+        return;
+    }
+    if k == N_DEF { act_rw_walk(defs[nd.a].body, rmask, wmask, depth - 1); return; }
+    if k == N_APPLY {
+        for i in 0..nd.n {
+            let kn = kid(n, i);
+            rmask = vm_or(rmask, read_mask(kn));
+            wmask = vm_or(wmask, prime_mask(kn));
+        }
+        act_rw_walk(defs[nd.a].body, rmask, wmask, depth - 1);
+        return;
+    }
+    if k == N_AND || k == N_OR {
+        for i in 0..nd.n { act_rw_walk(kid(n, i), rmask, wmask, depth - 1); }
+        return;
+    }
+    if k == N_EXISTS {
+        for i in 0..nd.n {
+            let bn = nodes[kid(n, i)].b;
+            rmask = vm_or(rmask, read_mask(bn));
+            wmask = vm_or(wmask, prime_mask(bn));
+        }
+        act_rw_walk(nd.a, rmask, wmask, depth - 1);
+        return;
+    }
+    if k == N_IF {
+        rmask = vm_or(rmask, read_mask(nd.a));
+        wmask = vm_or(wmask, prime_mask(nd.a));
+        act_rw_walk(nd.b, rmask, wmask, depth - 1);
+        act_rw_walk(nd.c, rmask, wmask, depth - 1);
+        return;
+    }
+    rmask = vm_or(rmask, read_mask(n));
+    wmask = vm_or(wmask, prime_mask(n));
+}
+
+recursive fn collect_inv_conjuncts(n: i64, out: i64[>..]&, depth: i64) {
+    if depth <= 0 || n < 0 { return; }
+    let k = nodes[n].k;
+    if k == N_DEF { collect_inv_conjuncts(defs[nodes[n].a].body, out, depth - 1); return; }
+    if k == N_AND {
+        for i in 0..nodes[n].n { collect_inv_conjuncts(kid(n, i), out, depth - 1); }
+        return;
+    }
+    out.push(n);
+}
+
+fn actions_init() {
+    act_nodes.clear();
+    act_name_ids.clear();
+    act_reads.clear();
+    act_writes.clear();
+    act_weights.clear();
+    act_comp.clear();
+    comp_ample.clear();
+    num_act_comps = 0;
+    if raw_next_n < 0 { return; }
+    collect_top_actions(raw_next_n, -1);
+    let na = act_nodes.len;
+    for i in 0..na {
+        var rm = vm_zero();
+        var wm = vm_zero();
+        act_rw_walk(act_nodes[i], rm, wm, 64);
+        act_reads.push(rm);
+        act_writes.push(wm);
+        var w = 1.0;
+        for ws in weight_specs {
+            if ws.act_name == act_name_ids[i] { w = ws.weight; }
+        }
+        act_weights.push(w);
+        act_comp.push(-1);
+    }
+    // Connected components of action dependence graph (actions i, j dependent iff write conflicts with read/write).
+    for i in 0..na {
+        if act_comp[i] >= 0 { continue; }
+        let cid = num_act_comps;
+        num_act_comps += 1;
+        var q: i64[>..] = [];
+        q.push(i);
+        act_comp[i] = cid;
+        var h: i64 = 0;
+        while h < q.len {
+            let u = q[h];
+            h += 1;
+            for v in 0..na {
+                if act_comp[v] >= 0 { continue; }
+                let dep = vm_any(vm_and(act_writes[u], vm_or(act_reads[v], act_writes[v])))
+                       || vm_any(vm_and(act_writes[v], act_reads[u]));
+                if dep { act_comp[v] = cid; q.push(v); }
+            }
+        }
+    }
+    // Compute write mask per component.
+    var c_writes: VMask[>..] = [];
+    for _ in 0..num_act_comps { c_writes.push(vm_zero()); }
+    for i in 0..na { c_writes[act_comp[i]] = vm_or(c_writes[act_comp[i]], act_writes[i]); }
+
+    // Visibility (Peled C2): variables read by any cross-component invariant conjunct, or any
+    // constraint/action-constraint/property/sometimes/ctl/prob/ghost formula.
+    var vis = vm_zero();
+    var inv_c: i64[>..] = [];
+    for d in invariants { collect_inv_conjuncts(defs[d].body, inv_c, 32); }
+    for c in inv_c {
+        let cm = read_mask(c);
+        var touched: i64 = 0;
+        for cid in 0..num_act_comps {
+            if vm_any(vm_and(cm, c_writes[cid])) { touched += 1; }
+        }
+        if touched > 1 { vis = vm_or(vis, cm); }
+    }
+    for d in constraints { vis = vm_or(vis, read_mask(defs[d].body)); }
+    for d in action_constraints { vis = vm_or(vis, vm_or(read_mask(defs[d].body), prime_mask(defs[d].body))); }
+    for d in props { vis = vm_or(vis, vm_or(read_mask(defs[d].body), prime_mask(defs[d].body))); }
+    for d in tprops { vis = vm_or(vis, read_mask(defs[d].body)); }
+    for d in sometimes_defs { vis = vm_or(vis, read_mask(defs[d].body)); }
+    for cs in ctl_specs {
+        if cs.p_def >= 0 { vis = vm_or(vis, read_mask(defs[cs.p_def].body)); }
+        if cs.q_def >= 0 { vis = vm_or(vis, read_mask(defs[cs.q_def].body)); }
+    }
+    for ps in prob_specs {
+        if ps.targ_def >= 0 { vis = vm_or(vis, read_mask(defs[ps.targ_def].body)); }
+    }
+    if ghost_next_nodes.len > 0 || tprops.len > 0 || ctl_specs.len > 0 || prob_specs.len > 0
+        || ltl_text_specs.len > 0 || view_def >= 0 || symmetry_def >= 0 {
+        vis = vm_all(nv);
+    }
+    for cid in 0..num_act_comps {
+        let eligible = num_act_comps > 1 && !vm_any(vm_and(c_writes[cid], vis));
+        comp_ample.push(eligible);
     }
 }

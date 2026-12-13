@@ -12,8 +12,20 @@ import front;
 struct LProp { kind: i64, pn: i64, qn: i64, env: i64, def: i64 }
 // One fairness conjunct instance: 0 is WF_v(A), 1 is SF_v(A), 2 is ◇□[¬A]_v (a step of A is not in the cycle).
 struct LFair { kind: i64, an: i64, env: i64 }
+// Atomic state propositions for CTL, general LTL Büchi tableau, and DTMC probabilistic queries.
+struct APred { node: i64, env: i64 }
+struct ILtlNode { k: i64, a: i64, b: i64 }   // k: 0=TRUE,1=FALSE,2=AP,3=NAP,4=AND,5=OR,6=X,7=U,8=R
+struct ILtlProp { root: i64, has_next: bool, label_off: i64, label_len: i64 }
+struct ICtlProp { kind: i64, p_ap: i64, q_ap: i64, label_off: i64, label_len: i64 }
+struct IProbProp { bound_steps: i64, targ_ap: i64, op: i64, threshold: f64, label_off: i64, label_len: i64 }
 var lps: LProp[>..] = [];
 var lfs: LFair[>..] = [];
+var ap_preds: APred[>..] = [];
+var il_nodes: ILtlNode[>..] = [];
+var il_props: ILtlProp[>..] = [];
+var ic_props: ICtlProp[>..] = [];
+var ip_props: IProbProp[>..] = [];
+var il_labels: u8[>..] = [];
 
 // ---------------------------------------------------------------- evaluation
 struct EnvE { name: i64, val: i64, up: i64 }
@@ -886,17 +898,164 @@ recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
     let l = nodes[n].a;
     let r = nodes[n].b;
     if k == N_IMPLIES && nodes[l].k == N_TEMPORAL && nodes[l].c == 1 && nodes[r].k == N_TEMPORAL && nodes[r].c == 2
-        && nodes[nodes[r].a].k == N_TEMPORAL && nodes[nodes[r].a].c == 1 {
+        && nodes[nodes[r].a].k == N_TEMPORAL && nodes[nodes[r].a].c == 1
+        && !has_temporal(nodes[l].a) && !has_temporal(nodes[nodes[r].a].a) {
         lps.push(LProp { kind: 0, pn: nodes[l].a, qn: nodes[nodes[r].a].a, env: env, def: d });
         return;
     }
-    if k == N_LEADSTO { lps.push(LProp { kind: 1, pn: l, qn: r, env: env, def: d }); return; }
-    if k == N_TEMPORAL && nodes[n].c == 1 && nodes[l].k == N_IMPLIES && nodes[nodes[l].b].k == N_TEMPORAL && nodes[nodes[l].b].c == 2 {
+    if k == N_LEADSTO && !has_temporal(l) && !has_temporal(r) { lps.push(LProp { kind: 1, pn: l, qn: r, env: env, def: d }); return; }
+    if k == N_TEMPORAL && nodes[n].c == 1 && nodes[l].k == N_IMPLIES && nodes[nodes[l].b].k == N_TEMPORAL && nodes[nodes[l].b].c == 2
+        && !has_temporal(nodes[l].a) && !has_temporal(nodes[nodes[l].b].a) {
         lps.push(LProp { kind: 1, pn: nodes[l].a, qn: nodes[nodes[l].b].a, env: env, def: d });
         return;
     }
-    if k == N_TEMPORAL && nodes[n].c == 2 { lps.push(LProp { kind: 2, pn: -1, qn: l, env: env, def: d }); return; }
-    fail(ln, str("only [][A]_v, []P => <>[]Q, P ~> Q, []<>... as []<>(P => <>Q), <>Q properties (and a forall over constant sets of them): ", name_text(defs[d].name)));
+    if k == N_TEMPORAL && nodes[n].c == 2 && !has_temporal(l) { lps.push(LProp { kind: 2, pn: -1, qn: l, env: env, def: d }); return; }
+    // General LTL formula: compile directly into GPVW Büchi tableau NNF AST!
+    let root = compile_tla_ltl(n, env, ln);
+    let loff = il_labels.len;
+    let dnm = name_text(defs[d].name);
+    il_labels.append(dnm);
+    il_props.push(ILtlProp { root: root, has_next: il_uses_next(root), label_off: loff, label_len: dnm.len });
+}
+
+fn ap_add(node: i64, env: i64) -> i64 {
+    for i in 0..ap_preds.len {
+        if ap_preds[i].node == node && ap_preds[i].env == env { return i; }
+    }
+    ap_preds.push(APred { node: node, env: env });
+    return ap_preds.len - 1;
+}
+
+fn il_mk(k: i64, a: i64, b: i64) -> i64 {
+    for i in 0..il_nodes.len {
+        let nd = il_nodes[i];
+        if nd.k == k && nd.a == a && nd.b == b { return i; }
+    }
+    il_nodes.push(ILtlNode { k: k, a: a, b: b });
+    return il_nodes.len - 1;
+}
+
+recursive fn il_neg(id: i64) -> i64 {
+    let nd = il_nodes[id];
+    return match nd.k {
+        0 => il_mk(1, 0, 0),
+        1 => il_mk(0, 0, 0),
+        2 => il_mk(3, nd.a, 0),
+        3 => il_mk(2, nd.a, 0),
+        4 => il_mk(5, il_neg(nd.a), il_neg(nd.b)),
+        5 => il_mk(4, il_neg(nd.a), il_neg(nd.b)),
+        6 => il_mk(6, il_neg(nd.a), 0),
+        7 => il_mk(8, il_neg(nd.a), il_neg(nd.b)),
+        _ => il_mk(7, il_neg(nd.a), il_neg(nd.b)),
+    };
+}
+
+fn il_dia(a: i64) -> i64 { return il_mk(7, il_mk(0, 0, 0), a); }
+fn il_box(a: i64) -> i64 { return il_mk(8, il_mk(1, 0, 0), a); }
+fn il_weak_u(a: i64, b: i64) -> i64 { return il_mk(8, b, il_mk(5, a, b)); }
+
+recursive fn il_uses_next(id: i64) -> bool {
+    let nd = il_nodes[id];
+    if nd.k == 6 { return true; }
+    if nd.k == 4 || nd.k == 5 || nd.k == 7 || nd.k == 8 { return il_uses_next(nd.a) || il_uses_next(nd.b); }
+    return false;
+}
+
+recursive fn compile_tla_ltl(n: i64, env: i64, ln: i64) -> i64 {
+    if !has_temporal(n) { return il_mk(2, ap_add(n, env), 0); }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_DEF { return compile_tla_ltl(defs[nd.a].body, -1, ln); }
+    if k == N_NOT { return il_neg(compile_tla_ltl(nd.a, env, ln)); }
+    if k == N_AND {
+        var acc = compile_tla_ltl(kid(n, 0), env, ln);
+        for i in 1..nd.n { acc = il_mk(4, acc, compile_tla_ltl(kid(n, i), env, ln)); }
+        return acc;
+    }
+    if k == N_OR {
+        var acc = compile_tla_ltl(kid(n, 0), env, ln);
+        for i in 1..nd.n { acc = il_mk(5, acc, compile_tla_ltl(kid(n, i), env, ln)); }
+        return acc;
+    }
+    if k == N_IMPLIES {
+        return il_mk(5, il_neg(compile_tla_ltl(nd.a, env, ln)), compile_tla_ltl(nd.b, env, ln));
+    }
+    if k == N_EQUIV {
+        let a = compile_tla_ltl(nd.a, env, ln);
+        let b = compile_tla_ltl(nd.b, env, ln);
+        return il_mk(4, il_mk(5, il_neg(a), b), il_mk(5, il_neg(b), a));
+    }
+    if k == N_LEADSTO {
+        let a = compile_tla_ltl(nd.a, env, ln);
+        let b = compile_tla_ltl(nd.b, env, ln);
+        return il_box(il_mk(5, il_neg(a), il_dia(b)));
+    }
+    if k == N_TEMPORAL && nd.c == 1 { return il_box(compile_tla_ltl(nd.a, env, ln)); }
+    if k == N_TEMPORAL && nd.c == 2 { return il_dia(compile_tla_ltl(nd.a, env, ln)); }
+    fail(ln, "unsupported temporal operator in LTL formula");
+    return il_mk(0, 0, 0);
+}
+
+// Recursive-descent parser for `\* @ltl <formula>` supporting G/[], F/<>, X, U, W, R, ~>, =>, /\, \/, !/~, ( ), and TLA+ predicate names.
+var ltl_p: i64 = 0;
+var ltl_s: u8[>..] = [];
+
+fn ltl_ws() {
+    while ltl_p < ltl_s.len && (ltl_s[ltl_p] == ' ' || ltl_s[ltl_p] == '\t' || ltl_s[ltl_p] == '\r') { ltl_p += 1; }
+}
+fn ltl_eat(tok: const u8[:]) -> bool {
+    ltl_ws();
+    if ltl_p + tok.len > ltl_s.len { return false; }
+    if ltl_s[ltl_p..ltl_p + tok.len] != tok { return false; }
+    // Ensure word operators don't match identifier prefixes
+    if is_id_char(tok[tok.len - 1]) && ltl_p + tok.len < ltl_s.len && is_id_char(ltl_s[ltl_p + tok.len]) { return false; }
+    ltl_p += tok.len;
+    return true;
+}
+
+recursive fn ltl_parse_impl() -> i64 {
+    let a = ltl_parse_or();
+    if ltl_eat("~>") { let b = ltl_parse_impl(); return il_box(il_mk(5, il_neg(a), il_dia(b))); }
+    if ltl_eat("=>") { let b = ltl_parse_impl(); return il_mk(5, il_neg(a), b); }
+    return a;
+}
+recursive fn ltl_parse_or() -> i64 {
+    var a = ltl_parse_and();
+    while ltl_eat("\\/") || ltl_eat("||") { a = il_mk(5, a, ltl_parse_and()); }
+    return a;
+}
+recursive fn ltl_parse_and() -> i64 {
+    var a = ltl_parse_until();
+    while ltl_eat("/\\") || ltl_eat("&&") { a = il_mk(4, a, ltl_parse_until()); }
+    return a;
+}
+recursive fn ltl_parse_until() -> i64 {
+    let a = ltl_parse_unary();
+    if ltl_eat("U") { return il_mk(7, a, ltl_parse_until()); }
+    if ltl_eat("W") { return il_weak_u(a, ltl_parse_until()); }
+    if ltl_eat("R") { return il_mk(8, a, ltl_parse_until()); }
+    return a;
+}
+recursive fn ltl_parse_unary() -> i64 {
+    if ltl_eat("[]") || ltl_eat("G") { return il_box(ltl_parse_unary()); }
+    if ltl_eat("<>") || ltl_eat("F") { return il_dia(ltl_parse_unary()); }
+    if ltl_eat("X") { return il_mk(6, ltl_parse_unary(), 0); }
+    if ltl_eat("~") || ltl_eat("!") { return il_neg(ltl_parse_unary()); }
+    if ltl_eat("(") {
+        let e = ltl_parse_impl();
+        if !ltl_eat(")") { fail(0, "@ltl: missing ')'"); }
+        return e;
+    }
+    if ltl_eat("TRUE") || ltl_eat("true") { return il_mk(0, 0, 0); }
+    if ltl_eat("FALSE") || ltl_eat("false") { return il_mk(1, 0, 0); }
+    ltl_ws();
+    let st = ltl_p;
+    while ltl_p < ltl_s.len && is_id_char(ltl_s[ltl_p]) { ltl_p += 1; }
+    if ltl_p == st { fail(0, str("@ltl: unexpected token at: ", ltl_s[st..])); }
+    let nm = name_id_str(ltl_s[st..ltl_p]);
+    let d = def_in(root_inst, nm);
+    if d < 0 || defs[d].np != 0 { fail(0, str("@ltl: undefined or parameterized predicate ", ltl_s[st..ltl_p])); }
+    return il_mk(2, ap_add(defs[d].body, -1), 0);
 }
 
 // Does the formula contain a temporal operator (through definitions, to a depth that a RECURSIVE
@@ -923,8 +1082,47 @@ fn load_temporal() {
     lps.clear();
     lfs.clear();
     init_preds.clear();
+    ap_preds.clear();
+    il_nodes.clear();
+    il_props.clear();
+    ic_props.clear();
+    ip_props.clear();
+    il_labels.clear();
     if spec_def >= 0 { expand_temporal(defs[spec_def].body, -1, 0, -1); }
     for d in tprops { expand_temporal(defs[d].body, -1, 1, d); }
     if lfs.len > 32 { fail(0, "more than 32 fairness instances"); }
-    if lps.len > 32 { fail(0, "more than 32 temporal property instances"); }
+    // Register @ctl queries
+    for cs in ctl_specs {
+        let pap = ap_add(defs[cs.p_def].body, -1);
+        let qap = if cs.q_def >= 0 { ap_add(defs[cs.q_def].body, -1) } else { -1 };
+        let kw = match cs.kind {
+            0 => "EF", 1 => "AF", 2 => "AGEF", 3 => "AG", 4 => "EG", 5 => "EU", _ => "AU",
+        };
+        let loff = il_labels.len;
+        if cs.q_def >= 0 { format(il_labels, kw, "(", name_text(cs.p_name), ", ", name_text(cs.q_name), ")"); }
+        else { format(il_labels, kw, "(", name_text(cs.p_name), ")"); }
+        ic_props.push(ICtlProp { kind: cs.kind, p_ap: pap, q_ap: qap, label_off: loff, label_len: il_labels.len - loff });
+    }
+    // Register @ltl formulas
+    for ls in ltl_text_specs {
+        let txt = ltl_text_buf[ls.off..ls.off + ls.len];
+        ltl_s.clear();
+        ltl_s.append(txt);
+        ltl_p = 0;
+        let root = ltl_parse_impl();
+        ltl_ws();
+        if ltl_p != ltl_s.len { fail(0, str("@ltl: trailing tokens: ", ltl_s[ltl_p..])); }
+        let loff = il_labels.len;
+        il_labels.append(txt);
+        il_props.push(ILtlProp { root: root, has_next: il_uses_next(root), label_off: loff, label_len: txt.len });
+    }
+    // Register @prob queries
+    for ps in prob_specs {
+        let tap = ap_add(defs[ps.targ_def].body, -1);
+        let op_s = match ps.op { 0 => "<", 1 => "<=", 2 => ">", _ => ">=" };
+        let loff = il_labels.len;
+        if ps.bound_steps < 0 { format(il_labels, "P(<> ", name_text(ps.targ_name), ") ", op_s, " ", ps.threshold); }
+        else { format(il_labels, "P(<> <= ", ps.bound_steps, " ", name_text(ps.targ_name), ") ", op_s, " ", ps.threshold); }
+        ip_props.push(IProbProp { bound_steps: ps.bound_steps, targ_ap: tap, op: ps.op, threshold: ps.threshold, label_off: loff, label_len: il_labels.len - loff });
+    }
 }

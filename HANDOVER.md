@@ -4,19 +4,20 @@
 
 > **Start here for the next agent:**
 > 1. Load and follow **[`.agents/skills/gfork/SKILL.md`](.agents/skills/gfork/SKILL.md)** and **[`.agents/skills/ponytails/SKILL.md`](.agents/skills/ponytails/SKILL.md)** before editing code.
-> 2. **Continue implementation at [`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) (Phases 31–36), starting with Phase 31 / Stage 31B** (`--exact` BFS, Z3 Arrays + CTI + BMC, CTL/LTL/deadlines/history/POR/coverage, compiled `--trace` v2, unified JSON/SARIF — **Stage 31A ✅ COMPLETE**).
+> 2. **Continue implementation at [`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) (Phases 31–36), starting with Phase 31 / Stage 31C** (`stdlib/spec.goose` native `@spec`, `tla2goose --lift`, Verified GPU-Resident Exact Frontier BFS — **Stages 31A & 31B ✅ COMPLETE**).
 
 ---
 
-## 1. Roadmap Status — Start Here (Phases 31–35)
+## 1. Roadmap Status — Start Here (Phases 31–36)
 
 ### Active Next Roadmap (START HERE)
-- **[`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) — Phases 31–35 (NEXT)**:
-  - **Phase 31**: **Stage 31A ✅ DONE** (Strict `#`/`@`/`$` Sigil Hygiene + `lsp_protocol.py` 100% green + `tree-sitter` 47/47 + Observable Unbounded Comptime + `#comptime(native)` tier) → **Stage 31B (NEXT)**: Beyond-Spock `--exact`/Z3 Arrays+CTI+BMC/CTL/LTL/POR/`--trace` v2 → **Stage 31C**: Native Goose `@spec`, `tla2goose --lift` & Verified GPU-Resident Exact BFS.
-  - **Phase 32**: General "Jepsen-at-Home" & TigerBeetle VOPR Framework (`BlockIo`/`SimBlockDev`, `linearize.goose`, `elle.goose`, V4 `--check-coverage`/swarm/shrink/GPU VOPR).
-  - **Phase 33**: Spec-first `GforkCore` (Durability + HA + DR) + `GforkKV` (real Podman/WSL2 Jepsen & cluster-wipe PITR drills) + Zero-SQL `GforkRecords` & official Conduit showdown.
-  - **Phase 34**: Zero-SQL `GforkColumns` (DuckDB + verified GPU `@monoid` analytics) + async WAL→Columnar CDC + Phase 30 carry-over polish (`io_ring` `CQE_SKIP`/`SEND_ZC`, `dispatch` in `http`/`cli`).
-  - **Phase 35**: Blood/Unison BLAKE3-256 content-addressed codebase/proof store in `GforkKV` + `effects<F>()` hash-addressed distributed compute.
+- **[`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) — Phases 31–36 (IN PROGRESS)**:
+  - **Phase 31**: **Stage 31A ✅ DONE** (Sigil Hygiene + LSP 100% + Unbounded Comptime + `#comptime(native)`) → **Stage 31B ✅ DONE** (`--exact` 0-collision BFS, Z3 `prove` Arrays/Sets/Records + Houdini k-ind + CTI + BMC + Spacer, CTL/Büchi LTL/`@history`/`@deadline`/DTMC/POR/`--coverage`, compiled `--trace` v2, unified JSON/SARIF, `phase31b_verify` 33/33 Win+WSL2) → **Stage 31C (NEXT)**: Native Goose `@spec`, `tla2goose --lift` & Verified GPU-Resident Exact BFS.
+  - **Phase 32**: Pure-Goose Agent CLI Suite (`ggrep`, `gfd`, `gdu`, `gjq`, `gawk` + `stdlib/regex.goose`, `stdlib/zstd.goose`).
+  - **Phase 33**: General "Jepsen-at-Home" & TigerBeetle VOPR Framework (`BlockIo`/`SimBlockDev`, `linearize.goose`, `elle.goose`, V4 `--check-coverage`/swarm/shrink/GPU VOPR).
+  - **Phase 34**: Spec-first `GforkCore` (Durability + HA + DR) + `GforkKV` (real Podman/WSL2 Jepsen & cluster-wipe PITR drills) + Zero-SQL `GforkRecords` & official Conduit showdown.
+  - **Phase 35**: Zero-SQL `GforkColumns` (DuckDB + verified GPU `@monoid` analytics) + async WAL→Columnar CDC + Phase 30 carry-over polish (`io_ring` `CQE_SKIP`/`SEND_ZC`, `dispatch` in `http`/`cli`).
+  - **Phase 36**: Blood/Unison BLAKE3-256 content-addressed codebase/proof store in `GforkKV` + `effects<F>()` hash-addressed distributed compute.
   - Primary research blueprints: [`research_beyond_spock_native_specs_and_unbounded_comptime.md`](docs/design/research_beyond_spock_native_specs_and_unbounded_comptime.md), [`research_gforkdb_verified_storage_and_jepsen_at_home.md`](docs/design/research_gforkdb_verified_storage_and_jepsen_at_home.md), [`research_blood_language.md`](docs/design/research_blood_language.md).
 
 ### Completed Roadmaps (All Verified Win + WSL2 + WASI, `/ponytails` Converged)

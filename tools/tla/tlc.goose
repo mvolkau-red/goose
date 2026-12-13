@@ -14,8 +14,8 @@
 
 #import checks;
 #check #run checks::must_use();
-import std, os, json;
-import vals, front, interp, engine;
+import std, os;
+import vals, front, interp, engine, live;
 
 // ---------------------------------------------------------------- actions
 // Successors from a continuation stack (TLC's getNextStates with pending conjuncts).
@@ -229,20 +229,54 @@ recursive fn dump(n: i64, depth: i64) {
 // ---------------------------------------------------------------- the engine's hooks
 fn hook_init() { act(init_n, -1); }
 fn hook_next() { act(next_n, -1); }
+fn hook_next_action(a: i64) {
+    if a < 0 || a >= act_nodes.len { act(next_n, -1); return; }
+    if ghost_next_nodes.len == 0 { act(act_nodes[a], -1); return; }
+    let mark = kst.len;
+    var i = ghost_next_nodes.len - 1;
+    while i >= 0 { kst.push(Cont { n: ghost_next_nodes[i], env: -1 }); i -= 1; }
+    act(act_nodes[a], -1);
+    kst.resize(mark);
+}
 fn hook_var_name(v: i64) -> const u8[:] { name_text(var_names[v]) }
 fn hook_nvars() -> i64 { nv }
+fn hook_user_nvars() -> i64 { user_nv }
+fn hook_has_view_or_sym() -> bool { return view_def >= 0 || sym_perms.len > 0; }
+fn hook_nactions() -> i64 { return act_nodes.len; }
+fn hook_action_name(a: i64) -> const u8[:] { return name_text(act_name_ids[a]); }
+fn hook_action_weight(a: i64) -> f64 { return if a >= 0 && a < act_weights.len { act_weights[a] } else { 1.0 }; }
+fn hook_action_comp(a: i64) -> i64 { return if a >= 0 && a < act_comp.len { act_comp[a] } else { 0 }; }
+fn hook_comp_ample(cid: i64) -> bool { return cid >= 0 && cid < comp_ample.len && comp_ample[cid]; }
+fn hook_ncomps() -> i64 { return num_act_comps; }
+
 // Temporal properties (live.goose): bits 2c and 2c+1 of property instance c, on the state in cur: "sub" and "mark".
-recursive fn hook_sbits() -> u64 {
+recursive fn hook_sbits_word(w: i64) -> u64 {
     var b: u64 = 0;
-    for c in 0..lps.len {
+    let c0 = w * 32;
+    let c1 = min(lps.len, c0 + 32);
+    for c in c0..c1 {
         let p = lps[c];
         var sub = false;
         var mark = false;
         if p.kind == 0 { sub = eval_bool(p.pn, p.env); mark = !eval_bool(p.qn, p.env); }
         else if p.kind == 1 { sub = !eval_bool(p.qn, p.env); mark = sub && eval_bool(p.pn, p.env); }
         else { sub = !eval_bool(p.qn, p.env); }
-        if sub { b |= (1 as u64) << ((2 * c) as! u64); }
-        if mark { b |= (1 as u64) << ((2 * c + 1) as! u64); }
+        let lo = (c - c0) * 2;
+        if sub { b |= (1 as u64) << (lo as! u64); }
+        if mark { b |= (1 as u64) << ((lo + 1) as! u64); }
+    }
+    return b;
+}
+recursive fn hook_sbits() -> u64 { return hook_sbits_word(0); }
+
+recursive fn hook_apbits_word(w: i64) -> u64 {
+    var b: u64 = 0;
+    let a0 = w * 64;
+    let a1 = min(ap_preds.len, a0 + 64);
+    for i in a0..a1 {
+        if eval_bool(ap_preds[i].node, ap_preds[i].env) {
+            b |= (1 as u64) << ((i - a0) as! u64);
+        }
     }
     return b;
 }
@@ -333,136 +367,6 @@ recursive fn hook_alias(row: i64[:]) -> bool {
     return true;
 }
 
-// ---------------------------------------------------------------- JSONL trace validator
-// Converts one JSON value via `stdlib/json` into an interned TLA+ value id
-// (supports `{"$mval":"A"}`, `{"$set":[...]}`, arrays -> 1-indexed sequences, objects -> records).
-recursive fn jread_val(r: json::Reader&, scratch: u8[>..]&) -> i64 {
-    let c = json::peek(r);
-    if c == '"' {
-        scratch.clear();
-        return mk_str(json::read_string(r, scratch));
-    }
-    if c == 't' || c == 'f' { return mk_bool(json::read_bool(r)); }
-    if c == '-' || (c >= '0' && c <= '9') { return mk_int(json::read_int(r)); }
-    if c == '[' {
-        let mark = tmp.len;
-        var idx: i64 = 1;
-        json::each_element(r) {
-            let v = jread_val(r, scratch);
-            tmp.push(mk_int(idx));
-            tmp.push(v);
-            idx += 1;
-        };
-        return mk_fun(mark);
-    }
-    if c == '{' {
-        let mark = tmp.len;
-        var special: i64 = -1;
-        var count: i64 = 0;
-        json::each_member(r) { key =>
-            if count == 0 && key == "$mval" {
-                scratch.clear();
-                special = mk_mval(json::read_string(r, scratch));
-            } else if count == 0 && key == "$set" {
-                let smark = tmp.len;
-                json::each_element(r) { tmp.push(jread_val(r, scratch)); };
-                special = mk_set(smark);
-            } else {
-                let kk = mk_str(key);
-                let v = jread_val(r, scratch);
-                tmp.push(kk);
-                tmp.push(v);
-            }
-            count += 1;
-        };
-        if special >= 0 {
-            if count != 1 { json::fail(r, "extra field in $mval/$set"); }
-            return special;
-        }
-        return mk_fun(mark);
-    }
-    json::fail(r, "unexpected token");
-    return v_false;
-}
-
-fn validate_trace(trace_path: const u8[:]) {
-    var content: u8[>..] = [];
-    if !read_file(trace_path, content) {
-        print("trace error: cannot read ", trace_path);
-        exit(1);
-    }
-    trace_mode = true;
-    trace_target.resize(nv, -1);
-    var prev: i64[>..] = [];
-    prev.resize(nv, -1);
-    var scratch: u8[>..] = [];
-    var step: i64 = 0;
-    var pos0: i64 = 0;
-    while pos0 < content.len {
-        let rel = find_byte(content[pos0..], '\n');
-        let eol = if rel < 0 { content.len } else { pos0 + rel };
-        let line = content[pos0..eol];
-        pos0 = if eol < content.len { eol + 1 } else { eol };
-        var r = json::reader(line);
-        if json::peek(r) == 0 { continue; }
-        let rec = jread_val(r, scratch);
-        if !json::finish(r) { fail(0, str("trace ", json::message(r))); }
-        if vk(rec) != V_FUN {
-            print("trace error at step ", step, ": each line must be a JSON object");
-            exit(1);
-        }
-        for v in 0..nv {
-            let val = fun_at(rec, mk_str(name_text(var_names[v])));
-            if val < 0 {
-                print("trace error at step ", step, ": missing variable ", name_text(var_names[v]));
-                exit(1);
-            }
-            trace_target[v] = val;
-        }
-        // Check invariants on this state
-        for v in 0..nv { cur[v] = trace_target[v]; nxt[v] = -1; }
-        cur_ver += 1;
-        initmode = false;
-        let bad_inv = hook_inv();
-        if bad_inv >= 0 {
-            print("trace violation at step ", step, ": invariant ", name_text(defs[bad_inv].name), " failed");
-            exit(1);
-        }
-        if step == 0 {
-            for v in 0..nv { cur[v] = -1; nxt[v] = -1; }
-            trace_matched = false;
-            initmode = true;
-            hook_init();
-            initmode = false;
-            if !trace_matched {
-                print("trace violation at step 0: initial state does not satisfy Init");
-                exit(1);
-            }
-        } else {
-            var stutter = true;
-            for v in 0..nv { if prev[v] != trace_target[v] { stutter = false; break; } }
-            if !stutter {
-                for v in 0..nv { cur[v] = prev[v]; nxt[v] = -1; }
-                cur_ver += 1;
-                trace_matched = false;
-                initmode = false;
-                hook_next();
-                if !trace_matched {
-                    print("trace violation at step ", step, ": transition not allowed by Next");
-                    exit(1);
-                }
-            }
-        }
-        for v in 0..nv { prev[v] = trace_target[v]; }
-        step += 1;
-    }
-    if step == 0 {
-        print("trace error: empty trace file ", trace_path);
-        exit(1);
-    }
-    print("trace ok: ", step, " states validated");
-}
-
 recursive fn hook_prop() -> i64 {
     for d in props {
         let bn = defs[d].body;
@@ -512,11 +416,77 @@ fn selftest() {
     tmp.push(elems[3]); tmp.push(mk_int(1));
     assert(f == mk_fun(mark));
     assert(fun_at(f, elems[3]) == mk_int(1) && fun_at(f, elems[0]) == -1);
-    print("selftest ok: ", vh.len, " values");
+    // Exact seen-set collision immunity: two distinct states forced onto identical 64-bit fp must NOT merge!
+    nv = 2;
+    slot_bits.clear();
+    slot_bits.push(16);
+    slot_bits.push(16);
+    pack_init();
+    sts.clear();
+    stab.clear();
+    stab_n = 0;
+    nstates = 0;
+    exact_collisions = 0;
+    let s1: i64[] = [1, 2];
+    let s2: i64[] = [1, 3];
+    let forced_fp: u64 = 0xdeadbeef12345679;
+    assert(!exact_probe_or_add(stab, stab_n, forced_fp, s1, nstates));
+    pack_push(s1); nstates += 1;
+    assert(exact_probe_or_add(stab, stab_n, forced_fp, s1, nstates));       // same state -> hit
+    assert(!exact_probe_or_add(stab, stab_n, forced_fp, s2, nstates));      // colliding fp, distinct state -> distinct!
+    pack_push(s2); nstates += 1;
+    assert(exact_probe_or_add(stab, stab_n, forced_fp, s2, nstates));
+    assert(nstates == 2 && exact_collisions >= 1);
+    print("selftest ok: ", vh.len, " values, exact collision check passed");
+}
+
+fn wire_live_tables() {
+    live_checks = lps.len;
+    live_words = max(1, (2 * live_checks + 63) / 64);
+    live_fair = lfs.len;
+    live_naps = ap_preds.len;
+    live_ap_words = (live_naps + 63) / 64;
+    sometimes_count = sometimes_defs.len;
+    sometimes_hit = 0;
+    live_kind.clear();
+    for p in lps { live_kind.push(p.kind); }
+    live_wf = 0; live_sf = 0; live_forbid = 0;
+    for i in 0..lfs.len {
+        let bit = (1 as u32) << (i as! u32);
+        if lfs[i].kind == 0 { live_wf |= bit; } else if lfs[i].kind == 1 { live_sf |= bit; } else { live_forbid |= bit; }
+    }
+    ltl_nodes.clear();
+    for nd in il_nodes { ltl_nodes.push(LtlNode { k: nd.k, a: nd.a, b: nd.b }); }
+    live_ctls.clear();
+    for c in ic_props {
+        let lo, ll = live_add_label(il_labels[c.label_off..c.label_off + c.label_len]);
+        live_ctls.push(LiveCtl { kind: c.kind, p_ap: c.p_ap, q_ap: c.q_ap, label_off: lo, label_len: ll });
+    }
+    live_ltls.clear();
+    for l in il_props {
+        let lo, ll = live_add_label(il_labels[l.label_off..l.label_off + l.label_len]);
+        live_ltls.push(LiveLtl { root: l.root, has_next: l.has_next, label_off: lo, label_len: ll });
+    }
+    live_probs.clear();
+    for pr in ip_props {
+        let lo, ll = live_add_label(il_labels[pr.label_off..pr.label_off + pr.label_len]);
+        live_probs.push(LiveProb { bound_steps: pr.bound_steps, targ_ap: pr.targ_ap, op: pr.op, threshold: pr.threshold, label_off: lo, label_len: ll });
+    }
+}
+
+fn parse_format_arg(s: const u8[:]) -> i64 {
+    if s == "json" { return 1; }
+    if s == "sarif" { return 2; }
+    if s == "text" { return 0; }
+    print("--format must be text, json, or sarif");
+    exit(2);
+    return 0;
 }
 
 fn main() {
     let av = args();
+    tool_name_buf.clear();
+    tool_name_buf.append("tlc");
     v_false = intern(V_BOOL, 0, 0);
     v_true = intern(V_BOOL, 1, 0);
     v_empty = mk_set(tmp.len);
@@ -534,8 +504,21 @@ fn main() {
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
         if av.len > a0 + 1 && av[a0] == "--trace" { trace_arg = a0 + 1; a0 += 2; continue; }
+        if av.len > a0 + 1 && av[a0] == "--trace-max-stutter" {
+            let ms, ok = parse_int(av[a0 + 1]);
+            if !ok || ms < 1 { print("--trace-max-stutter takes a positive integer"); exit(2); }
+            trace_max_stutter = ms;
+            a0 += 2;
+            continue;
+        }
         if av.len > a0 + 1 && av[a0] == "--emit-test" { emit_test_path.clear(); emit_test_path.append(av[a0 + 1]); a0 += 2; continue; }
         if av.len > a0 && (av[a0] == "--no-deadlock" || av[a0] == "-deadlock") { cli_no_deadlock = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--exact" { exact_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--por" { por_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--coverage" { coverage_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--check-coverage" { coverage_mode = true; check_coverage = true; a0 += 1; continue; }
+        if av.len > a0 + 1 && av[a0] == "--format" { output_format = parse_format_arg(av[a0 + 1]); a0 += 2; continue; }
+        if av.len > a0 && starts_with(av[a0], "--format=") { output_format = parse_format_arg(av[a0][9..]); a0 += 1; continue; }
         if av.len > a0 && (av[a0] == "--simulate" || av[a0] == "-simulate") { do_sim = true; a0 += 1; continue; }
         if av.len > a0 + 1 && (av[a0] == "--seed" || av[a0] == "-seed") {
             let sd, ok = parse_int(av[a0 + 1]);
@@ -573,6 +556,7 @@ fn main() {
     }
     if trace_arg > 0 {
         if av.len < a0 + 1 { print("usage: tlc --trace file.jsonl Spec.tla [Spec.cfg] [libdir ...]"); exit(2); }
+        spec_label_buf.clear(); spec_label_buf.append(av[a0]);
         var cfg_path: u8[>..] = [];
         var lib_from = a0 + 1;
         if av.len >= a0 + 2 && av[a0 + 1].len >= 4 && av[a0 + 1][av[a0 + 1].len - 4..] == ".cfg" {
@@ -590,10 +574,11 @@ fn main() {
         }
         for i in lib_from..av.len { libs_text.append(av[i]); libs_text.push(' '); }
         load_model(av[a0], cfg_path);
-        validate_trace(av[trace_arg]);
+        validate_trace_v2(av[trace_arg]);
         return;
     }
-    if av.len < a0 + 2 { print("usage: tlc [--ast Name] [--workers N] [--trace file.jsonl] Spec.tla [Spec.cfg] [libdir ...] | tlc --selftest"); exit(2); }
+    if av.len < a0 + 2 { print("usage: tlc [--exact] [--por] [--coverage] [--format=text|json|sarif] [--ast Name] [--workers N] [--trace file.jsonl] Spec.tla [Spec.cfg] [libdir ...] | tlc --selftest"); exit(2); }
+    spec_label_buf.clear(); spec_label_buf.append(av[a0]);
     let t_start = clock();
     for i in a0 + 2..av.len { libs_text.append(av[i]); libs_text.push(' '); }
     load_model(av[a0], av[a0 + 1]);
@@ -610,17 +595,9 @@ fn main() {
         if err.len > 0 { fail(nodes[defs[symmetry_def].body].line, err); }
     }
     load_temporal();
-    live_checks = lps.len;
-    if symmetry_def >= 0 && live_checks > 0 {
-        eprint("Warning: SYMMETRY reduction is unsound under temporal liveness properties (PROPERTIES); results may be incomplete.\n");
-    }
-    live_fair = lfs.len;
-    sometimes_count = sometimes_defs.len;
-    sometimes_hit = 0;
-    for p in lps { live_kind.push(p.kind); }
-    for i in 0..lfs.len {
-        let bit = (1 as u32) << (i as! u32);
-        if lfs[i].kind == 0 { live_wf |= bit; } else if lfs[i].kind == 1 { live_sf |= bit; } else { live_forbid |= bit; }
+    wire_live_tables();
+    if symmetry_def >= 0 && live_need_graph() && output_format == 0 {
+        eprint("Warning: SYMMETRY reduction is unsound under temporal/CTL/prob properties; results may be incomplete.\n");
     }
     if ast_arg > 0 { let d = def_named(av[ast_arg]); dump(defs[d].body, 0); }
     t_parse = clock();   // the end of loading; the search takes it from here
@@ -629,10 +606,12 @@ fn main() {
     } else {
         search(workers);
     }
-    print("values interned: ", vh.len, ", nodes: ", nodes.len, ", tokens: ", toks.len, ", source bytes: ", src.len);
-    fn us(a: f64, b: f64) -> i64 { ((b - a) * 1000000.0) as! i64 }
-    print("spans us: read+lex ", us(t_start, t_lex), ", parse ", us(t_lex, t_parsed), ", resolve ", us(t_parsed, t_resolved),
-          ", constants ", us(t_resolved, t_marked), ", assume ", us(t_marked, t_assumed), ", cfg ", us(t_assumed, t_parse),
-          ", init ", us(t_parse, t_init), ", search ", us(t_init, t_end));
-    print("parse ", ((t_parse - t_start) * 1000.0) as! i64, " ms, search ", ((t_end - t_parse) * 1000.0) as! i64, " ms");
+    if output_format == 0 {
+        print("values interned: ", vh.len, ", nodes: ", nodes.len, ", tokens: ", toks.len, ", source bytes: ", src.len);
+        fn us(a: f64, b: f64) -> i64 { ((b - a) * 1000000.0) as! i64 }
+        print("spans us: read+lex ", us(t_start, t_lex), ", parse ", us(t_lex, t_parsed), ", resolve ", us(t_parsed, t_resolved),
+              ", constants ", us(t_resolved, t_marked), ", assume ", us(t_marked, t_assumed), ", cfg ", us(t_assumed, t_parse),
+              ", init ", us(t_parse, t_init), ", search ", us(t_init, t_end));
+        print("parse ", ((t_parse - t_start) * 1000.0) as! i64, " ms, search ", ((t_end - t_parse) * 1000.0) as! i64, " ms");
+    }
 }

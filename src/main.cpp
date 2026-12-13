@@ -2268,7 +2268,10 @@ int Main(int argc, char **argv) {
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
     string verdict_format = "text";
     string tla_spacer_file;
+    string tla_prove_file;
     unsigned tla_spacer_rlimit = 2000000;
+    unsigned tla_prove_k = 4;
+    unsigned tla_prove_bmc = 16;
     auto noelide = false;
     auto stacks = false;
     auto stats = false;
@@ -2393,7 +2396,21 @@ int Main(int argc, char **argv) {
         else if (arg == "--contracts-test") contractstest = true;
         else if (arg == "--contracts-mutate") contractsmutate = true;
         else if (arg == "--tla-spacer" && i + 1 < argc) tla_spacer_file = argv[++i];
-        else if (arg == "--rlimit" && i + 1 < argc) tla_spacer_rlimit = (unsigned)strtoul(argv[++i], nullptr, 10);
+        else if (arg == "--tla-prove" && i + 1 < argc) tla_prove_file = argv[++i];
+        else if ((arg == "--k" || arg == "--bmc" || arg == "--rlimit") && i + 1 < argc) {
+            char *end = nullptr;
+            const char *val = argv[++i];
+            errno = 0;
+            long long v = strtoll(val, &end, 10);
+            if (!end || end == val || *end || errno == ERANGE || v < 0 || v > UINT_MAX || (arg == "--k" && v == 0)) {
+                fprintf(stderr, "%s takes a %s integer: %s\n", arg.c_str(),
+                        arg == "--k" ? "positive" : "non-negative", val);
+                return 1;
+            }
+            if (arg == "--k") tla_prove_k = (unsigned)v;
+            else if (arg == "--bmc") tla_prove_bmc = (unsigned)v;
+            else tla_spacer_rlimit = (unsigned)v;
+        }
         else if (arg == "--z3-bounds") z3bounds = 1;
         else if (arg == "--z3-bounds=hot") z3bounds = 2;
         else if (arg == "--bce-test") bcetest = true;
@@ -2511,6 +2528,9 @@ int Main(int argc, char **argv) {
     }
     if (!tla_spacer_file.empty())
         return Z3CheckChcFile(tla_spacer_file.c_str(), tla_spacer_rlimit, stdout);
+    if (!tla_prove_file.empty())
+        return Z3ProveTlaFile(tla_prove_file.c_str(), tla_prove_k, tla_prove_bmc, tla_spacer_rlimit,
+                              verdict_format, stdout);
     if (verbose || dryrun) ProgressPlain();
     // `goose do [step] [args...]`: runs `./build.goose` (or `-f <file.goose>`) cached with step args.
     if (verb == "do") {

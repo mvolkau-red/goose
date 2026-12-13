@@ -2833,6 +2833,7 @@ fn main() {
     var a0: i64 = 1;
     var contracts_mode = false;
     var chc_mode = false;
+    var prove_mode = false;
     loop {
         if av.len > a0 && av[a0] == "--contracts" {
             contracts_mode = true;
@@ -2841,6 +2842,11 @@ fn main() {
         }
         if av.len > a0 && av[a0] == "--chc" {
             chc_mode = true;
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 && av[a0] == "--prove" {
+            prove_mode = true;
             a0 += 1;
             continue;
         }
@@ -2874,7 +2880,7 @@ fn main() {
         }
         break;
     }
-    if av.len < a0 + 2 { print("usage: tla2goose [--contracts] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
+    if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
     var libs: u8[>..] = [];
     for i in a0 + 2..av.len { libs.append(av[i]); libs.push(' '); }
     cmd_mode = true;   // an error goes to standard output with exit 2 (cgtlc.sh and tests.py read it), not to a compiler
@@ -2884,6 +2890,10 @@ fn main() {
     }
     if chc_mode {
         tla2goose_emit_chc(av[a0], av[a0 + 1], libs);
+        return;
+    }
+    if prove_mode {
+        tla2goose_emit_prove(av[a0], av[a0 + 1], libs);
         return;
     }
     tla2goose_compile(av[a0], av[a0 + 1], libs);
@@ -3025,12 +3035,13 @@ fn tla2goose_emit_contracts(spec: const u8[:], cfg: const u8[:], libs: const u8[
 
     // Inductive step: for each disjunct of Next, Inv /\ Guard => Inv'
     var acts: i64[>..] = [];
-    collect_disjuncts(next_n, acts);
+    collect_disjuncts(raw_next_n, acts);
     for ai in 0..acts.len {
         var guards: i64[>..] = [];
         var next_expr: i64[>..] = [];
         next_expr.resize(nv, -1);
         split_action(acts[ai], guards, next_expr);
+        for gn in ghost_next_nodes { split_action(gn, guards, next_expr); }
         format(cbuf, "pure fn step_", ai, "_preserves(", sig, ") -> bool\n    requires ");
         emit_inv_expr();
         for gi in 0..guards.len {
@@ -3076,6 +3087,7 @@ fn tla2goose_emit_contracts(spec: const u8[:], cfg: const u8[:], libs: const u8[
         var next_expr: i64[>..] = [];
         next_expr.resize(nv, -1);
         split_action(acts[ai], guards, next_expr);
+        for gn in ghost_next_nodes { split_action(gn, guards, next_expr); }
         cbuf.append("        if ");
         emit_inv_expr();
         for gi in 0..guards.len {
@@ -3090,25 +3102,391 @@ fn tla2goose_emit_contracts(spec: const u8[:], cfg: const u8[:], libs: const u8[
     emit(cbuf);
 }
 
-// ---------------------------------------------------------------- --chc (Z3 Spacer HORN mode, Phase 29A)
+// ---------------------------------------------------------------- --chc / --prove (Z3 Arrays/Sets/Records + 1/k-Ind + CTI + BMC + Spacer)
+let SMT_INT = 0;
+let SMT_BOOL = 1;
+let SMT_ARR_INT = 2;    // (Array Int Int)
+let SMT_ARR_BOOL = 3;   // (Array Int Bool) — also used for Set(Int)
+let SMT_REC = 4;        // flattened record: fields stored in smt_rec_f*
+
+struct SmtRecField { v: i64, fname: i64, sort: i64 }
+var smt_var_sort: i64[>..] = [];
+var smt_rec_fields: SmtRecField[>..] = [];
+var smt_atoms: i64[>..] = [];
+var smt_primed: bool = false;
+var smt_bnames: i64[>..] = [];
+var smt_bvals: i64[>..] = [];      // >= 0: constant val id; -1: symbolic SMT text at smt_bsym
+var smt_bsym_off: i64[>..] = [];
+var smt_bsym_len: i64[>..] = [];
+var smt_bsym_buf: u8[>..] = [];
+var smt_qctr: i64 = 0;
+
+fn smt_field_text(fnm: i64) -> const u8[:] {
+    return if vk(fnm) == V_STR { sbytes[vh[fnm].off..vh[fnm].off + vh[fnm].len] } else { name_text(fnm) };
+}
+
+fn smt_validate_field_name(fnm: i64) {
+    let fs = smt_field_text(fnm);
+    if fs.len == 0 { fail(0, "--prove/--chc: empty record field name"); }
+    for ch in fs {
+        if !is_id_char(ch) { fail(0, str("--prove/--chc: unsupported non-identifier record field name: ", fs)); }
+    }
+}
+
+fn smt_sort_text(sk: i64) -> const u8[:] {
+    return match sk {
+        1 => "Bool",
+        2 => "(Array Int Int)",
+        3 => "(Array Int Bool)",
+        _ => "Int",
+    };
+}
+
+fn smt_atom_id(val: i64) -> i64 {
+    for i in 0..smt_atoms.len { if smt_atoms[i] == val { return 100000 + i; } }
+    smt_atoms.push(val);
+    return 100000 + smt_atoms.len - 1;
+}
+
+fn smt_rec_add_field(v: i64, fnm: i64, sk: i64) {
+    smt_validate_field_name(fnm);
+    for i in 0..smt_rec_fields.len {
+        if smt_rec_fields[i].v == v && smt_rec_fields[i].fname == fnm {
+            if sk != SMT_INT { smt_rec_fields[i].sort = sk; }
+            return;
+        }
+    }
+    smt_rec_fields.push(SmtRecField { v: v, fname: fnm, sort: sk });
+}
+
+fn smt_fun_is_rec(val: i64) -> bool {
+    if vk(val) != V_FUN || vlen(val) == 0 { return false; }
+    for i in 0..vlen(val) / 2 {
+        if vk(velem(val, 2 * i)) != V_STR { return false; }
+    }
+    return true;
+}
+
+recursive fn smt_guess_expr_sort(n: i64, depth: i64) -> i64 {
+    if depth <= 0 || n < 0 { return SMT_INT; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_DEF { return smt_guess_expr_sort(defs[nd.a].body, depth - 1); }
+    if k == N_CONSTV {
+        let cvk = vk(nd.a);
+        if cvk == V_BOOL { return SMT_BOOL; }
+        if cvk == V_SET { return SMT_ARR_BOOL; }
+        if cvk == V_FUN {
+            if smt_fun_is_rec(nd.a) { return SMT_REC; }
+            if vlen(nd.a) >= 2 && vk(velem(nd.a, 1)) == V_BOOL { return SMT_ARR_BOOL; }
+            return SMT_ARR_INT;
+        }
+        return SMT_INT;
+    }
+    if k == N_VAR && nd.a >= 0 && nd.a < smt_var_sort.len { return smt_var_sort[nd.a]; }
+    if k == N_NUM { return SMT_INT; }
+    if k == N_NOT || k == N_AND || k == N_OR || k == N_IMPLIES || k == N_EQUIV || k == N_EQ || k == N_NEQ
+        || k == N_LT || k == N_LE || k == N_GT || k == N_GE || k == N_IN || k == N_NOTIN || k == N_SUBEQ {
+        return SMT_BOOL;
+    }
+    if k == N_SETENUM || k == N_CUP || k == N_CAP || k == N_SETMINUS { return SMT_ARR_BOOL; }
+    if k == N_FUNC {
+        let bs = smt_guess_expr_sort(nd.a, depth - 1);
+        return if bs == SMT_BOOL { SMT_ARR_BOOL } else { SMT_ARR_INT };
+    }
+    if k == N_REC { return SMT_REC; }
+    if k == N_IF { return smt_guess_expr_sort(nd.b, depth - 1); }
+    return SMT_INT;
+}
+
+recursive fn smt_infer_walk(n: i64, depth: i64) {
+    if depth <= 0 || n < 0 { return; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_DEF { smt_infer_walk(defs[nd.a].body, depth - 1); return; }
+    if k == N_AND || k == N_OR {
+        for i in 0..nd.n { smt_infer_walk(kid(n, i), depth - 1); }
+        return;
+    }
+    if k == N_EXISTS { smt_infer_walk(nd.a, depth - 1); return; }
+    if k == N_IF { smt_infer_walk(nd.a, depth - 1); smt_infer_walk(nd.b, depth - 1); smt_infer_walk(nd.c, depth - 1); return; }
+    if k == N_EQ {
+        var v: i64 = -1;
+        if nodes[nd.a].k == N_VAR { v = nodes[nd.a].a; }
+        else if nodes[nd.a].k == N_PRIME && nodes[nodes[nd.a].a].k == N_VAR { v = nodes[nodes[nd.a].a].a; }
+        if v >= 0 {
+            let rhs = nd.b;
+            if nodes[rhs].k == N_REC {
+                smt_var_sort[v] = SMT_REC;
+                for fi in 0..nodes[rhs].n {
+                    let f = kid(rhs, fi);
+                    let fnm = nodes[f].a;
+                    let fs = smt_guess_expr_sort(nodes[f].b, 8);
+                    smt_rec_add_field(v, fnm, fs);
+                }
+            } else if nodes[rhs].k == N_CONSTV && smt_fun_is_rec(nodes[rhs].a) {
+                smt_var_sort[v] = SMT_REC;
+                let fv = nodes[rhs].a;
+                for fi in 0..vlen(fv) / 2 {
+                    let fnm = velem(fv, 2 * fi);
+                    let fval = velem(fv, 2 * fi + 1);
+                    let fs = if vk(fval) == V_BOOL { SMT_BOOL } else { SMT_INT };
+                    smt_rec_add_field(v, fnm, fs);
+                }
+            } else if smt_var_sort[v] == SMT_INT {
+                let gs = smt_guess_expr_sort(rhs, 8);
+                if gs != SMT_INT { smt_var_sort[v] = gs; }
+            }
+        }
+    }
+    if k == N_IN {
+        if nodes[nd.a].k == N_VAR {
+            let v = nodes[nd.a].a;
+            if nodes[nd.b].k == N_SETENUM && nodes[nd.b].n > 0 && smt_guess_expr_sort(kid(nd.b, 0), 4) == SMT_BOOL {
+                smt_var_sort[v] = SMT_BOOL;
+            }
+        }
+        if nodes[nd.b].k == N_VAR {
+            let v = nodes[nd.b].a;
+            if smt_var_sort[v] == SMT_INT { smt_var_sort[v] = SMT_ARR_BOOL; }
+        }
+    }
+    if k == N_INDEX && nodes[nd.a].k == N_VAR {
+        let v = nodes[nd.a].a;
+        if smt_var_sort[v] == SMT_INT { smt_var_sort[v] = SMT_ARR_INT; }
+    }
+}
+
+fn smt_init_types() {
+    smt_var_sort.clear();
+    smt_rec_fields.clear();
+    smt_atoms.clear();
+    smt_bnames.clear();
+    smt_bvals.clear();
+    smt_bsym_off.clear();
+    smt_bsym_len.clear();
+    smt_bsym_buf.clear();
+    smt_qctr = 0;
+    for v in 0..nv {
+        var sk: i64 = SMT_INT;
+        for ti in 0..var_type_names.len {
+            if var_type_names[ti] == var_names[v] {
+                let ty = var_type_buf[var_type_off[ti]..var_type_off[ti] + var_type_len[ti]];
+                if ty == "bool" || ty == "Bool" { sk = SMT_BOOL; }
+                else if ty == "i64" || ty == "i32" || ty == "int" || ty == "Int" { sk = SMT_INT; }
+                else if ty == "[Int -> Int]" || ty == "Array(Int,Int)" || ty == "Array(Int, Int)" { sk = SMT_ARR_INT; }
+                else if ty == "[Int -> Bool]" || ty == "Set(Int)" || ty == "Array(Int,Bool)" || ty == "Array(Int, Bool)" { sk = SMT_ARR_BOOL; }
+                else { fail(0, str("--prove/--chc: unsupported @type annotation: ", ty)); }
+            }
+        }
+        smt_var_sort.push(sk);
+    }
+    // Check @history ever/since ghost booleans
+    for h in history_specs {
+        if h.kind == HIST_EVER || h.kind == HIST_SINCE { smt_var_sort[h.ghost_var] = SMT_BOOL; }
+    }
+    smt_infer_walk(init_n, 32);
+    smt_infer_walk(next_n, 32);
+    for d in invariants { smt_infer_walk(defs[d].body, 16); }
+    // Second pass so `@history prev` ghosts inherit inferred non-Int sort & record fields from their source var
+    for h in history_specs {
+        if h.kind == HIST_PREV {
+            for sv in 0..user_nv {
+                if var_names[sv] == h.arg1_name {
+                    smt_var_sort[h.ghost_var] = smt_var_sort[sv];
+                    if smt_var_sort[sv] == SMT_REC {
+                        let nf = smt_rec_fields.len;
+                        for fi in 0..nf {
+                            if smt_rec_fields[fi].v == sv {
+                                smt_rec_add_field(h.ghost_var, smt_rec_fields[fi].fname, smt_rec_fields[fi].sort);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
 recursive fn uses_prime_var(n: i64, v: i64) -> bool {
     if n < 0 { return false; }
     let nd .= nodes[n];
     let k = nd.k;
     if k == N_PRIME && nodes[nd.a].k == N_VAR && nodes[nd.a].a == v { return true; }
     if k == N_DEF { return uses_prime_var(defs[nd.a].body, v); }
-    if k == N_AND || k == N_OR || k == N_SETENUM {
+    if k == N_AND || k == N_OR || k == N_SETENUM || k == N_REC || k == N_EXCEPT {
         for i in 0..nd.n { if uses_prime_var(kid(n, i), v) { return true; } }
+        if k == N_EXCEPT { return uses_prime_var(nd.a, v); }
         return false;
     }
-    if k == N_NOT || k == N_PRIME { return uses_prime_var(nd.a, v); }
+    if k == N_EXISTS || k == N_FORALL || k == N_FUNC { return uses_prime_var(nd.a, v); }
+    if k == N_NOT || k == N_PRIME || k == N_DOTF { return uses_prime_var(nd.a, v); }
     if k == N_IF { return uses_prime_var(nd.a, v) || uses_prime_var(nd.b, v) || uses_prime_var(nd.c, v); }
-    if k == N_IMPLIES || k == N_EQUIV || k == N_EQ || k == N_NEQ || k == N_IN || k == N_NOTIN
+    if k == N_IMPLIES || k == N_EQUIV || k == N_EQ || k == N_NEQ || k == N_IN || k == N_NOTIN || k == N_SUBEQ
+        || k == N_CUP || k == N_CAP || k == N_SETMINUS || k == N_INDEX
         || k == N_LT || k == N_GT || k == N_LE || k == N_GE || k == N_PLUS || k == N_MINUS
         || k == N_STAR || k == N_DIV || k == N_MOD || k == N_DOTDOT {
         return uses_prime_var(nd.a, v) || uses_prime_var(nd.b, v);
     }
     return false;
+}
+
+recursive fn smt_emit_val_id(val: i64) {
+    let k = vk(val);
+    if k == V_BOOL { cbuf.append(if val == v_true { "true" } else { "false" }); return; }
+    if k == V_INT {
+        let iv = vh[val].off;
+        if iv < 0 { format(cbuf, "(- ", -iv, ")"); } else { format(cbuf, iv); }
+        return;
+    }
+    if k == V_STR || k == V_MVAL {
+        format(cbuf, smt_atom_id(val));
+        return;
+    }
+    if k == V_SET {
+        let len = vlen(val);
+        for _ in 0..len { cbuf.append("(store "); }
+        cbuf.append("((as const (Array Int Bool)) false)");
+        for i in 0..len {
+            cbuf.push(' ');
+            smt_emit_val_id(velem(val, i));
+            cbuf.append(" true)");
+        }
+        return;
+    }
+    if k == V_FUN {
+        let np = vlen(val) / 2;
+        let is_b = np > 0 && vk(velem(val, 1)) == V_BOOL;
+        // Check if all values are identical (common `[k \in S |-> 0]`) -> compact const array!
+        var all_same = np > 0;
+        for i in 1..np { if velem(val, 2 * i + 1) != velem(val, 1) { all_same = false; break; } }
+        if all_same {
+            format(cbuf, "((as const (Array Int ", if is_b { "Bool" } else { "Int" }, ")) ");
+            smt_emit_val_id(velem(val, 1));
+            cbuf.push(')');
+            return;
+        }
+        for _ in 0..np { cbuf.append("(store "); }
+        format(cbuf, "((as const (Array Int ", if is_b { "Bool" } else { "Int" }, ")) ", if is_b { "false" } else { "0" }, ")");
+        for i in 0..np {
+            cbuf.push(' ');
+            smt_emit_val_id(velem(val, 2 * i));
+            cbuf.push(' ');
+            smt_emit_val_id(velem(val, 2 * i + 1));
+            cbuf.push(')');
+        }
+        return;
+    }
+    fail(0, "--prove/--chc: unsupported constant value");
+}
+
+fn smt_var_ref(v: i64, primed_v: bool) {
+    cbuf.append(if primed_v { "next_" } else { "v_" });
+    cbuf.append(name_text(var_names[v]));
+}
+
+fn smt_rec_field_ref(v: i64, fnm: i64, primed_v: bool) {
+    cbuf.append(if primed_v { "next_" } else { "v_" });
+    cbuf.append(name_text(var_names[v]));
+    cbuf.append("__");
+    cbuf.append(smt_field_text(fnm));
+}
+
+fn smt_push_sym(bname: i64, sym: const u8[:]) {
+    smt_bnames.push(bname);
+    smt_bvals.push(-1);
+    let off = smt_bsym_buf.len;
+    smt_bsym_buf.append(sym);
+    smt_bsym_off.push(off);
+    smt_bsym_len.push(sym.len);
+}
+fn smt_push_val(bname: i64, val: i64) {
+    smt_bnames.push(bname);
+    smt_bvals.push(val);
+    smt_bsym_off.push(0);
+    smt_bsym_len.push(0);
+}
+fn smt_pop_bind() {
+    smt_bnames.pop();
+    smt_bvals.pop();
+    smt_bsym_off.pop();
+    smt_bsym_len.pop();
+}
+
+recursive fn smt_uses_bound(n: i64, target_depth: i64) -> bool {
+    if n < 0 { return false; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_BOUND || k == N_AT { return nd.b == target_depth; }
+    if k == N_DEF { return false; }
+    if k == N_FORALL || k == N_EXISTS || k == N_FUNC {
+        for i in 0..nd.n { if smt_uses_bound(nodes[kid(n, i)].b, target_depth + i) { return true; } }
+        return smt_uses_bound(nd.a, target_depth + nd.n);
+    }
+    if k == N_EXCEPT {
+        if smt_uses_bound(nd.a, target_depth) { return true; }
+        for i in 0..nd.n {
+            let ex = kid(n, i);
+            for j in 0..nodes[ex].n { if smt_uses_bound(kid(ex, j), target_depth) { return true; } }
+            if smt_uses_bound(nodes[ex].b, target_depth + 1) { return true; }
+        }
+        return false;
+    }
+    if k == N_AND || k == N_OR || k == N_SETENUM || k == N_REC || k == N_TUPLE {
+        for i in 0..nd.n { if smt_uses_bound(kid(n, i), target_depth) { return true; } }
+        return false;
+    }
+    if k == N_NOT || k == N_PRIME || k == N_DOTF { return smt_uses_bound(nd.a, target_depth); }
+    if k == N_IF { return smt_uses_bound(nd.a, target_depth) || smt_uses_bound(nd.b, target_depth) || smt_uses_bound(nd.c, target_depth); }
+    if k == N_FIELD { return smt_uses_bound(nd.b, target_depth); }
+    if a_ref(n) && smt_uses_bound(nd.a, target_depth) { return true; }
+    if b_ref(k) && smt_uses_bound(nd.b, target_depth) { return true; }
+    return false;
+}
+
+recursive fn smt_emit_dom_guard(dom: i64, sym_pfx: const u8[:], qid: i64) {
+    if nodes[dom].k == N_DOTDOT {
+        cbuf.append("(and (<= "); sexpr(nodes[dom].a); format(cbuf, " ", sym_pfx, qid, ") (<= ", sym_pfx, qid, " "); sexpr(nodes[dom].b); cbuf.append("))");
+    } else if nodes[dom].k == N_NAT {
+        format(cbuf, "(>= ", sym_pfx, qid, " 0)");
+    } else if nodes[dom].k == N_INTSET {
+        cbuf.append("true");
+    } else {
+        cbuf.append("(select "); sexpr(dom); format(cbuf, " ", sym_pfx, qid, ")");
+    }
+}
+
+recursive fn smt_emit_quant_chain(n: i64, bi: i64, is_all: bool) {
+    let nd = nodes[n];
+    if bi >= nd.n { sexpr(nd.a); return; }
+    let b = kid(n, bi);
+    if nodes[b].c == 1 { fail(nodes[b].line, "--prove/--chc: tuple binders not supported"); }
+    let dom = nodes[b].b;
+    if nodes[dom].isk == 1 {
+        let sv = eval(dom, -1);
+        if vk(sv) == V_SET && vlen(sv) <= 16 {
+            let len = vlen(sv);
+            if len == 0 { cbuf.append(if is_all { "true" } else { "false" }); return; }
+            if len > 1 { cbuf.append(if is_all { "(and" } else { "(or" }); }
+            for j in 0..len {
+                if len > 1 { cbuf.push(' '); }
+                smt_push_val(nodes[b].a, velem(sv, j));
+                smt_emit_quant_chain(n, bi + 1, is_all);
+                smt_pop_bind();
+            }
+            if len > 1 { cbuf.push(')'); }
+            return;
+        }
+    }
+    let qid = smt_qctr; smt_qctr += 1;
+    format(cbuf, if is_all { "(forall ((_q" } else { "(exists ((_q" }, qid, " Int)) ", if is_all { "(=> " } else { "(and " });
+    smt_emit_dom_guard(dom, "_q", qid);
+    { smt_push_sym(nodes[b].a, str("_q", qid)); }
+    cbuf.push(' ');
+    smt_emit_quant_chain(n, bi + 1, is_all);
+    smt_pop_bind();
+    cbuf.append("))");
 }
 
 recursive fn sexpr(n: i64) {
@@ -3119,26 +3497,157 @@ recursive fn sexpr(n: i64) {
         if v < 0 { format(cbuf, "(- ", -v, ")"); } else { format(cbuf, v); }
         return;
     }
-    if k == N_CONSTV {
-        if vk(nd.a) == V_BOOL { cbuf.append(if nd.a == v_true { "true" } else { "false" }); return; }
-        if vk(nd.a) == V_INT {
-            let v = vh[nd.a].off;
-            if v < 0 { format(cbuf, "(- ", -v, ")"); } else { format(cbuf, v); }
-            return;
-        }
-        fail(nd.line, "--chc: unsupported constant value");
-    }
-    if k == N_VAR {
-        cbuf.append("v_");
-        cbuf.append(name_text(var_names[nd.a]));
+    if k == N_CONSTV { smt_emit_val_id(nd.a); return; }
+    if k == N_VAR { smt_var_ref(nd.a, smt_primed); return; }
+    if k == N_BOUND || k == N_AT {
+        let idx = smt_bnames.len - 1 - nd.b;
+        if idx < 0 || idx >= smt_bnames.len { fail(nd.line, "--prove/--chc: unbound variable or @"); }
+        if smt_bvals[idx] >= 0 { smt_emit_val_id(smt_bvals[idx]); }
+        else { cbuf.append(smt_bsym_buf[smt_bsym_off[idx]..smt_bsym_off[idx] + smt_bsym_len[idx]]); }
         return;
     }
-    if k == N_PRIME && nodes[nd.a].k == N_VAR {
-        cbuf.append("next_");
-        cbuf.append(name_text(var_names[nodes[nd.a].a]));
+    if k == N_PRIME {
+        let save = smt_primed;
+        smt_primed = true;
+        sexpr(nd.a);
+        smt_primed = save;
         return;
     }
     if k == N_DEF { sexpr(defs[nd.a].body); return; }
+    if k == N_DOTF {
+        // Record field read: r.field or r'.field
+        var rv: i64 = -1;
+        var rp = smt_primed;
+        var base = nd.a;
+        if nodes[base].k == N_PRIME { rp = true; base = nodes[base].a; }
+        if nodes[base].k == N_VAR && smt_var_sort[nodes[base].a] == SMT_REC {
+            rv = nodes[base].a;
+            smt_rec_field_ref(rv, nd.b, rp);
+            return;
+        }
+        fail(nd.line, "--prove/--chc: field access on non-record variable");
+    }
+    if k == N_INDEX {
+        cbuf.append("(select ");
+        sexpr(nd.a);
+        cbuf.push(' ');
+        sexpr(nd.b);
+        cbuf.push(')');
+        return;
+    }
+    if k == N_EXCEPT {
+        // [f EXCEPT ![k1] = v1, ![k2] = v2] -> nested (store ...); pushes AT_NAME onto smt_bnames for @ and outer De Bruijn indices!
+        for i in 0..nd.n {
+            if nodes[kid(n, i)].n != 1 { fail(nd.line, "--prove/--chc: multi-key EXCEPT path not supported"); }
+        }
+        for _ in 0..nd.n { cbuf.append("(store "); }
+        var cur_s = cbuf.len;
+        sexpr(nd.a);
+        var cur_e = cbuf.len;
+        for i in 0..nd.n {
+            let ex = kid(n, i);
+            let key_n = kid(ex, 0);
+            cbuf.push(' ');
+            let key_start = cbuf.len;
+            sexpr(key_n);
+            let key_end = cbuf.len;
+            cbuf.push(' ');
+            {
+                var at_s: u8[>..] = [];
+                at_s.append("(select ");
+                at_s.append(cbuf[cur_s..cur_e]);
+                at_s.push(' ');
+                at_s.append(cbuf[key_start..key_end]);
+                at_s.push(')');
+                smt_push_sym(AT_NAME, at_s);
+            }
+            sexpr(nodes[ex].b);
+            smt_pop_bind();
+            cbuf.push(')');
+            cur_s -= 7;   // include preceding "(store " for sequential EXCEPT @ semantics
+            cur_e = cbuf.len;
+        }
+        return;
+    }
+    if k == N_FUNC {
+        if nd.n != 1 { fail(nd.line, "--prove/--chc: multi-binder function literal not supported"); }
+        let b = kid(n, 0);
+        if nodes[b].c == 1 { fail(nodes[b].line, "--prove/--chc: tuple binder function literal not supported"); }
+        let dom = nodes[b].b;
+        let elem_sort = smt_guess_expr_sort(nd.a, 8);
+        let es_txt = if elem_sort == SMT_BOOL { "Bool" } else { "Int" };
+        if !smt_uses_bound(nd.a, 0) {
+            format(cbuf, "((as const (Array Int ", es_txt, ")) ");
+            smt_push_sym(nodes[b].a, "0");
+            sexpr(nd.a);
+            smt_pop_bind();
+            cbuf.push(')');
+            return;
+        }
+        if nodes[dom].isk == 1 {
+            let sv = eval(dom, -1);
+            if vk(sv) == V_SET && vlen(sv) <= 32 {
+                for _ in 0..vlen(sv) { cbuf.append("(store "); }
+                format(cbuf, "((as const (Array Int ", es_txt, ")) ", if elem_sort == SMT_BOOL { "false" } else { "0" }, ")");
+                for j in 0..vlen(sv) {
+                    let elem = velem(sv, j);
+                    cbuf.push(' ');
+                    smt_emit_val_id(elem);
+                    cbuf.push(' ');
+                    smt_push_val(nodes[b].a, elem);
+                    sexpr(nd.a);
+                    smt_pop_bind();
+                    cbuf.push(')');
+                }
+                return;
+            }
+        }
+        fail(nd.line, "--prove/--chc: non-constant function body over large/dynamic domain not supported");
+        return;
+    }
+    if k == N_SETENUM {
+        for _ in 0..nd.n { cbuf.append("(store "); }
+        cbuf.append("((as const (Array Int Bool)) false)");
+        for i in 0..nd.n {
+            cbuf.push(' ');
+            sexpr(kid(n, i));
+            cbuf.append(" true)");
+        }
+        return;
+    }
+    if k == N_CUP {
+        if nodes[nd.b].k == N_SETENUM && nodes[nd.b].n == 1 {
+            cbuf.append("(store "); sexpr(nd.a); cbuf.push(' '); sexpr(kid(nd.b, 0)); cbuf.append(" true)");
+            return;
+        }
+        cbuf.append("((_ map or) "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(')');
+        return;
+    }
+    if k == N_CAP {
+        cbuf.append("((_ map and) "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(')');
+        return;
+    }
+    if k == N_SETMINUS {
+        if nodes[nd.b].k == N_SETENUM && nodes[nd.b].n == 1 {
+            cbuf.append("(store "); sexpr(nd.a); cbuf.push(' '); sexpr(kid(nd.b, 0)); cbuf.append(" false)");
+            return;
+        }
+        cbuf.append("((_ map and) "); sexpr(nd.a); cbuf.append(" ((_ map not) "); sexpr(nd.b); cbuf.append("))");
+        return;
+    }
+    if k == N_SUBEQ {
+        let qid = smt_qctr; smt_qctr += 1;
+        format(cbuf, "(forall ((_e", qid, " Int)) (=> (select ");
+        sexpr(nd.a);
+        format(cbuf, " _e", qid, ") (select ");
+        sexpr(nd.b);
+        format(cbuf, " _e", qid, ")))");
+        return;
+    }
+    if k == N_FORALL || k == N_EXISTS {
+        smt_emit_quant_chain(n, 0, k == N_FORALL);
+        return;
+    }
     if k == N_NOT { cbuf.append("(not "); sexpr(nd.a); cbuf.push(')'); return; }
     if k == N_AND {
         if nd.n == 0 { cbuf.append("true"); return; }
@@ -3179,22 +3688,68 @@ recursive fn sexpr(n: i64) {
                 for i in 0..en { cbuf.append(" (= "); sexpr(nd.a); cbuf.push(' '); sexpr(kid(nd.b, i)); cbuf.push(')'); }
                 cbuf.push(')');
             }
+        } else if rk == N_VAR || rk == N_PRIME || rk == N_CUP || rk == N_CAP || rk == N_SETMINUS || rk == N_CONSTV || rk == N_DEF {
+            if rk == N_CONSTV && vk(nodes[nd.b].a) == V_SET {
+                let sv = nodes[nd.b].a;
+                let en = vlen(sv);
+                if en == 0 { cbuf.append("false"); }
+                else if en == 1 { cbuf.append("(= "); sexpr(nd.a); cbuf.push(' '); smt_emit_val_id(velem(sv, 0)); cbuf.push(')'); }
+                else {
+                    cbuf.append("(or");
+                    for i in 0..en { cbuf.append(" (= "); sexpr(nd.a); cbuf.push(' '); smt_emit_val_id(velem(sv, i)); cbuf.push(')'); }
+                    cbuf.push(')');
+                }
+            } else {
+                cbuf.append("(select "); sexpr(nd.b); cbuf.push(' '); sexpr(nd.a); cbuf.push(')');
+            }
         } else {
-            fail(nd.line, "--chc: unsupported set membership");
+            fail(nd.line, "--prove/--chc: unsupported set membership");
         }
         if k == N_NOTIN { cbuf.push(')'); }
         return;
     }
+    if k == N_EQ && nodes[nd.a].k == N_VAR && smt_var_sort[nodes[nd.a].a] == SMT_REC {
+        let rv = nodes[nd.a].a;
+        if nodes[nd.b].k == N_REC {
+            cbuf.append("(and");
+            for fi in 0..nodes[nd.b].n {
+                let f = kid(nd.b, fi);
+                cbuf.append(" (= "); smt_rec_field_ref(rv, nodes[f].a, smt_primed); cbuf.push(' '); sexpr(nodes[f].b); cbuf.push(')');
+            }
+            cbuf.push(')');
+            return;
+        }
+        if nodes[nd.b].k == N_CONSTV && smt_fun_is_rec(nodes[nd.b].a) {
+            let fv = nodes[nd.b].a;
+            cbuf.append("(and");
+            for fi in 0..vlen(fv) / 2 {
+                cbuf.append(" (= "); smt_rec_field_ref(rv, velem(fv, 2 * fi), smt_primed); cbuf.push(' ');
+                smt_emit_val_id(velem(fv, 2 * fi + 1)); cbuf.push(')');
+            }
+            cbuf.push(')');
+            return;
+        }
+        if nodes[nd.b].k == N_VAR && smt_var_sort[nodes[nd.b].a] == SMT_REC {
+            let rv2 = nodes[nd.b].a;
+            cbuf.append("(and true");
+            for rf in smt_rec_fields {
+                if rf.v != rv { continue; }
+                cbuf.append(" (= "); smt_rec_field_ref(rv, rf.fname, smt_primed); cbuf.push(' ');
+                smt_rec_field_ref(rv2, rf.fname, smt_primed); cbuf.push(')');
+            }
+            cbuf.push(')');
+            return;
+        }
+        fail(nd.line, "--prove/--chc: unsupported record equality");
+    }
     if k == N_EQ || k == N_LT || k == N_LE || k == N_GT || k == N_GE
         || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD {
         if k == N_DIV || k == N_MOD {
-            // TLA+ `\div` is floor division (errors at 0) and `%` requires b > 0;
-            // SMT-LIB `div`/`mod` are Euclidean. They coincide iff divisor is a positive constant.
             let bk = nodes[nd.b].k;
             let pos_const = (bk == N_NUM && vh[nodes[nd.b].a].off > 0) ||
                             (bk == N_CONSTV && vk(nodes[nd.b].a) == V_INT && vh[nodes[nd.b].a].off > 0);
             if !pos_const {
-                fail(nd.line, "--chc: div/mod requires a positive constant divisor");
+                fail(nd.line, "--prove/--chc: div/mod requires a positive constant divisor");
             }
         }
         let op = match k {
@@ -3204,7 +3759,222 @@ recursive fn sexpr(n: i64) {
         cbuf.push('('); cbuf.append(op); cbuf.push(' '); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(')');
         return;
     }
-    fail(nd.line, "--chc: unsupported TLA+ expression");
+    fail(nd.line, "--prove/--chc: unsupported TLA+ expression");
+}
+
+fn smt_emit_var_eq_rhs(v: i64, rhs: i64) {
+    if smt_var_sort[v] != SMT_REC {
+        cbuf.append(" (= "); smt_var_ref(v, true); cbuf.push(' '); sexpr(rhs); cbuf.push(')');
+        return;
+    }
+    // Flattened record assignment: r' = [a |-> ..., b |-> ...] or r' = [r EXCEPT !.a = ...]
+    if nodes[rhs].k == N_REC {
+        for fi in 0..nodes[rhs].n {
+            let f = kid(rhs, fi);
+            cbuf.append(" (= "); smt_rec_field_ref(v, nodes[f].a, true); cbuf.push(' '); sexpr(nodes[f].b); cbuf.push(')');
+        }
+        return;
+    }
+    if nodes[rhs].k == N_CONSTV && smt_fun_is_rec(nodes[rhs].a) {
+        let fv = nodes[rhs].a;
+        for fi in 0..vlen(fv) / 2 {
+            cbuf.append(" (= "); smt_rec_field_ref(v, velem(fv, 2 * fi), true); cbuf.push(' ');
+            smt_emit_val_id(velem(fv, 2 * fi + 1)); cbuf.push(')');
+        }
+        return;
+    }
+    if nodes[rhs].k == N_VAR && smt_var_sort[nodes[rhs].a] == SMT_REC {
+        let src_v = nodes[rhs].a;
+        for rf in smt_rec_fields {
+            if rf.v != v { continue; }
+            cbuf.append(" (= "); smt_rec_field_ref(v, rf.fname, true); cbuf.push(' ');
+            smt_rec_field_ref(src_v, rf.fname, false); cbuf.push(')');
+        }
+        return;
+    }
+    if nodes[rhs].k == N_EXCEPT {
+        var src_v = v;
+        var src_p = false;
+        var base = nodes[rhs].a;
+        if nodes[base].k == N_PRIME { src_p = true; base = nodes[base].a; }
+        if nodes[base].k != N_VAR || smt_var_sort[nodes[base].a] != SMT_REC {
+            fail(nodes[rhs].line, "--prove/--chc: record EXCEPT base must be a record variable");
+        }
+        src_v = nodes[base].a;
+        for ei in 0..nodes[rhs].n {
+            let ex = kid(rhs, ei);
+            if nodes[ex].n != 1 { fail(nodes[rhs].line, "--prove/--chc: multi-key record EXCEPT not supported"); }
+            let key_n = kid(ex, 0);
+            if nodes[key_n].k != N_CONSTV { fail(nodes[rhs].line, "--prove/--chc: dynamic key in record EXCEPT not supported"); }
+            let kf = nodes[key_n].a;
+            var matched_field = false;
+            for rf in smt_rec_fields { if rf.v == v && rf.fname == kf { matched_field = true; break; } }
+            if !matched_field { fail(nodes[rhs].line, "--prove/--chc: unknown field in record EXCEPT"); }
+            for ej in 0..ei {
+                let prev_k = kid(kid(rhs, ej), 0);
+                if nodes[prev_k].a == kf { fail(nodes[rhs].line, "--prove/--chc: duplicate field update in record EXCEPT"); }
+            }
+        }
+        for rf in smt_rec_fields {
+            if rf.v != v { continue; }
+            var found_rhs: i64 = -1;
+            for ei in 0..nodes[rhs].n {
+                let ex = kid(rhs, ei);
+                let key_n = kid(ex, 0);
+                if nodes[key_n].k == N_CONSTV && nodes[key_n].a == rf.fname {
+                    found_rhs = nodes[ex].b;
+                }
+            }
+            cbuf.append(" (= "); smt_rec_field_ref(v, rf.fname, true); cbuf.push(' ');
+            if found_rhs >= 0 {
+                {
+                    var at_s: u8[>..] = [];
+                    at_s.append(if src_p { "next_" } else { "v_" });
+                    at_s.append(name_text(var_names[src_v]));
+                    at_s.append("__");
+                    at_s.append(smt_field_text(rf.fname));
+                    smt_push_sym(AT_NAME, at_s);
+                }
+                sexpr(found_rhs);
+                smt_pop_bind();
+            } else {
+                smt_rec_field_ref(src_v, rf.fname, src_p);
+            }
+            cbuf.push(')');
+        }
+        return;
+    }
+    fail(nodes[rhs].line, "--prove/--chc: unsupported record assignment");
+}
+
+fn smt_emit_var_unchanged(v: i64) {
+    if smt_var_sort[v] != SMT_REC {
+        cbuf.append(" (= "); smt_var_ref(v, true); cbuf.push(' '); smt_var_ref(v, false); cbuf.push(')');
+        return;
+    }
+    for rf in smt_rec_fields {
+        if rf.v != v { continue; }
+        cbuf.append(" (= "); smt_rec_field_ref(v, rf.fname, true); cbuf.push(' '); smt_rec_field_ref(v, rf.fname, false); cbuf.push(')');
+    }
+}
+
+recursive fn smt_emit_act_exists(n: i64, bi: i64) {
+    let nd = nodes[n];
+    if bi >= nd.n { smt_emit_action_conjuncts(nd.a); return; }
+    let b = kid(n, bi);
+    if nodes[b].c == 1 { fail(nodes[b].line, "--prove/--chc: tuple binders in existential action not supported"); }
+    let dom = nodes[b].b;
+    let qid = smt_qctr; smt_qctr += 1;
+    format(cbuf, "(exists ((_ax", qid, " Int)) (and ");
+    smt_emit_dom_guard(dom, "_ax", qid);
+    { smt_push_sym(nodes[b].a, str("_ax", qid)); }
+    cbuf.push(' ');
+    smt_emit_act_exists(n, bi + 1);
+    smt_pop_bind();
+    cbuf.append("))");
+}
+
+recursive fn smt_emit_action_conjuncts(act_node: i64) {
+    // Handle existential wrapper `\E x \in S, y \in T : Body` directly!
+    if nodes[act_node].k == N_EXISTS {
+        smt_emit_act_exists(act_node, 0);
+        return;
+    }
+    var guards: i64[>..] = [];
+    var next_expr: i64[>..] = [];
+    next_expr.resize(nv, -1);
+    split_action(act_node, guards, next_expr);
+    for gn in ghost_next_nodes { split_action(gn, guards, next_expr); }
+    cbuf.append("(and true");
+    for gi in 0..guards.len { cbuf.push(' '); sexpr(guards[gi]); }
+    for v in 0..nv {
+        if next_expr[v] >= 0 { smt_emit_var_eq_rhs(v, next_expr[v]); }
+        else if next_expr[v] == -2 { smt_emit_var_unchanged(v); }
+        else {
+            var constrained = false;
+            for gi in 0..guards.len { if uses_prime_var(guards[gi], v) { constrained = true; break; } }
+            if !constrained { fail(nodes[act_node].line, "--prove/--chc: action leaves variable unassigned"); }
+        }
+    }
+    cbuf.push(')');
+}
+
+fn tla2goose_emit_prove(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
+    ct_fail = !cmd_mode;
+    v_false = intern(V_BOOL, 0, 0);
+    v_true = intern(V_BOOL, 1, 0);
+    v_empty = mk_set(tmp.len);
+    libs_text.append(libs);
+    load_model(spec, cfg);
+    if invariants.len == 0 { fail(0, "--prove: spec has no invariants"); }
+    smt_init_types();
+
+    let extra_props = props.len + tprops.len + sometimes_defs.len + ctl_specs.len + ltl_text_specs.len + prob_specs.len
+                    + (if postcondition_def >= 0 { 1 } else { 0 });
+    let dlock_flag: i64 = if check_deadlock { 1 } else { 0 };
+    var total_smt_vars: i64 = 0;
+    for v in 0..nv {
+        if smt_var_sort[v] == SMT_REC {
+            for rf in smt_rec_fields { if rf.v == v { total_smt_vars += 1; } }
+        } else { total_smt_vars += 1; }
+    }
+    cbuf.clear();
+    format(cbuf, "; tla2goose-prove vars=", total_smt_vars, " invariants=", invariants.len,
+           " props=", extra_props, " deadlock=", dlock_flag, " spec=", spec, "\n");
+    for v in 0..nv {
+        let nm = name_text(var_names[v]);
+        if smt_var_sort[v] == SMT_REC {
+            for rf in smt_rec_fields {
+                if rf.v != v { continue; }
+                let fnm = smt_field_text(rf.fname);
+                format(cbuf, "; var ", nm, "__", fnm, " ", smt_sort_text(rf.sort), "\n");
+            }
+        } else {
+            format(cbuf, "; var ", nm, " ", smt_sort_text(smt_var_sort[v]), "\n");
+        }
+    }
+    for i in 0..invariants.len {
+        format(cbuf, "; inv ", i, " ", name_text(defs[invariants[i]].name), "\n");
+    }
+
+    var params_v: u8[>..] = [];
+    var params_n: u8[>..] = [];
+    for v in 0..nv {
+        let nm = name_text(var_names[v]);
+        if smt_var_sort[v] == SMT_REC {
+            for rf in smt_rec_fields {
+                if rf.v != v { continue; }
+                let fnm = smt_field_text(rf.fname);
+                let st = smt_sort_text(rf.sort);
+                format(params_v, "(v_", nm, "__", fnm, " ", st, ") ");
+                format(params_n, "(next_", nm, "__", fnm, " ", st, ") ");
+            }
+        } else {
+            let st = smt_sort_text(smt_var_sort[v]);
+            format(params_v, "(v_", nm, " ", st, ") ");
+            format(params_n, "(next_", nm, " ", st, ") ");
+        }
+    }
+
+    format(cbuf, "(define-fun __init (", params_v, ") Bool ");
+    sexpr(init_n);
+    cbuf.append(")\n");
+
+    var acts: i64[>..] = [];
+    collect_disjuncts(raw_next_n, acts);
+    format(cbuf, "(define-fun __next (", params_v, params_n, ") Bool (or");
+    for ai in 0..acts.len {
+        cbuf.push(' ');
+        smt_emit_action_conjuncts(acts[ai]);
+    }
+    cbuf.append("))\n");
+
+    for i in 0..invariants.len {
+        format(cbuf, "(define-fun __inv_", i, " (", params_v, ") Bool ");
+        sexpr(defs[invariants[i]].body);
+        cbuf.append(")\n");
+    }
+    emit(cbuf);
 }
 
 fn tla2goose_emit_chc(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
@@ -3215,29 +3985,46 @@ fn tla2goose_emit_chc(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     libs_text.append(libs);
     load_model(spec, cfg);
     if invariants.len == 0 { fail(0, "--chc: spec has no invariants"); }
+    smt_init_types();
 
-    let extra_props = props.len + tprops.len + sometimes_defs.len + (if postcondition_def >= 0 { 1 } else { 0 });
+    let extra_props = props.len + tprops.len + sometimes_defs.len + ctl_specs.len + ltl_text_specs.len + prob_specs.len
+                    + (if postcondition_def >= 0 { 1 } else { 0 });
     let dlock_flag: i64 = if check_deadlock { 1 } else { 0 };
     cbuf.clear();
     format(cbuf, "; tla2goose-chc invariants=", invariants.len, " props=", extra_props, " deadlock=", dlock_flag, "\n");
     cbuf.append("(declare-rel Inv (");
+    var first_s = true;
     for v in 0..nv {
-        if v > 0 { cbuf.push(' '); }
-        let ty = var_type_for(var_names[v]);
-        if ty.len > 0 && ty != "bool" && ty != "i64" && ty != "i32" && ty != "int" {
-            fail(0, "--chc: unsupported variable type (only bool/int scalar variables supported)");
+        if smt_var_sort[v] == SMT_REC {
+            for rf in smt_rec_fields {
+                if rf.v != v { continue; }
+                if !first_s { cbuf.push(' '); }
+                cbuf.append(smt_sort_text(rf.sort));
+                first_s = false;
+            }
+        } else {
+            if !first_s { cbuf.push(' '); }
+            cbuf.append(smt_sort_text(smt_var_sort[v]));
+            first_s = false;
         }
-        cbuf.append(if ty == "bool" { "Bool" } else { "Int" });
     }
     cbuf.append("))\n");
-    for i in 0..invariants.len {
-        format(cbuf, "(declare-rel bad_", i, " ())\n");
-    }
+    for i in 0..invariants.len { format(cbuf, "(declare-rel bad_", i, " ())\n"); }
     for v in 0..nv {
         let nm = name_text(var_names[v]);
-        let st = if var_type_for(var_names[v]) == "bool" { "Bool" } else { "Int" };
-        format(cbuf, "(declare-var v_", nm, " ", st, ")\n");
-        format(cbuf, "(declare-var next_", nm, " ", st, ")\n");
+        if smt_var_sort[v] == SMT_REC {
+            for rf in smt_rec_fields {
+                if rf.v != v { continue; }
+                let fnm = smt_field_text(rf.fname);
+                let st = smt_sort_text(rf.sort);
+                format(cbuf, "(declare-var v_", nm, "__", fnm, " ", st, ")\n");
+                format(cbuf, "(declare-var next_", nm, "__", fnm, " ", st, ")\n");
+            }
+        } else {
+            let st = smt_sort_text(smt_var_sort[v]);
+            format(cbuf, "(declare-var v_", nm, " ", st, ")\n");
+            format(cbuf, "(declare-var next_", nm, " ", st, ")\n");
+        }
     }
 
     var inv_cur: u8[>..] = [];
@@ -3246,49 +4033,32 @@ fn tla2goose_emit_chc(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     inv_nxt.append("(Inv");
     for v in 0..nv {
         let nm = name_text(var_names[v]);
-        format(inv_cur, " v_", nm);
-        format(inv_nxt, " next_", nm);
+        if smt_var_sort[v] == SMT_REC {
+            for rf in smt_rec_fields {
+                if rf.v != v { continue; }
+                let fnm = smt_field_text(rf.fname);
+                format(inv_cur, " v_", nm, "__", fnm);
+                format(inv_nxt, " next_", nm, "__", fnm);
+            }
+        } else {
+            format(inv_cur, " v_", nm);
+            format(inv_nxt, " next_", nm);
+        }
     }
     inv_cur.push(')');
     inv_nxt.push(')');
 
-    // Init => Inv(v_...)
     cbuf.append("(rule (=> ");
     sexpr(init_n);
     format(cbuf, " ", inv_cur, "))\n");
 
-    // Next disjuncts: (Inv(v_...) /\ guards /\ next_v = rhs ...) => Inv(next_...)
     var acts: i64[>..] = [];
-    collect_disjuncts(next_n, acts);
+    collect_disjuncts(raw_next_n, acts);
     for ai in 0..acts.len {
-        var guards: i64[>..] = [];
-        var next_expr: i64[>..] = [];
-        next_expr.resize(nv, -1);
-        split_action(acts[ai], guards, next_expr);
         cbuf.append("(rule (=> (and ");
         cbuf.append(inv_cur);
-        for gi in 0..guards.len {
-            cbuf.push(' ');
-            sexpr(guards[gi]);
-        }
-        for v in 0..nv {
-            let nm = name_text(var_names[v]);
-            if next_expr[v] >= 0 {
-                format(cbuf, " (= next_", nm, " ");
-                sexpr(next_expr[v]);
-                cbuf.push(')');
-            } else if next_expr[v] == -2 {
-                format(cbuf, " (= next_", nm, " v_", nm, ")");
-            } else {
-                var constrained = false;
-                for gi in 0..guards.len {
-                    if uses_prime_var(guards[gi], v) { constrained = true; break; }
-                }
-                if !constrained {
-                    fail(nodes[acts[ai]].line, "--chc: action leaves variable unassigned");
-                }
-            }
-        }
+        cbuf.push(' ');
+        smt_emit_action_conjuncts(acts[ai]);
         format(cbuf, ") ", inv_nxt, "))\n");
     }
 
@@ -3329,8 +4099,8 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         use_id(sym_ps);
     }
     load_temporal();   // before the invariants and step properties are written: it adds those of a refinement property
-    if symmetry_def >= 0 && lps.len > 0 {
-        eprint("Warning: SYMMETRY reduction is unsound under temporal liveness properties (PROPERTIES); results may be incomplete.\n");
+    if symmetry_def >= 0 && (lps.len > 0 || ic_props.len > 0 || il_props.len > 0 || ip_props.len > 0) {
+        eprint("Warning: SYMMETRY reduction is unsound under temporal/CTL/prob properties; results may be incomplete.\n");
     }
     layout_vars();
     g_unroll = unroll;
@@ -3347,15 +4117,30 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     initmode = false;
     end_fn();
 
-    // Next, one function per leaf disjunct
+    // Next, partitioned by top-level action disjunct (enables --por, --coverage, --trace _action, DTMC in compiled checkers!)
     leaf_n.clear();
     leaf_env.clear();
     leaf_off.clear();
     leaf_off.push(0);
-    lstk.clear();
-    lstk.push(next_n);
-    lstk.push(-1);
-    top_leaves(0, 2);
+    var act_leaf_lo: i64[>..] = [];
+    var act_leaf_hi: i64[>..] = [];
+    let na_top = act_nodes.len;
+    if na_top > 0 {
+        for ai in 0..na_top {
+            act_leaf_lo.push(leaf_off.len - 1);
+            lstk.clear();
+            lstk.push(act_nodes[ai]);
+            lstk.push(-1);
+            for gn in ghost_next_nodes { lstk.push(gn); lstk.push(-1); }
+            top_leaves(0, lstk.len);
+            act_leaf_hi.push(leaf_off.len - 1);
+        }
+    } else {
+        lstk.clear();
+        lstk.push(next_n);
+        lstk.push(-1);
+        top_leaves(0, 2);
+    }
     let nleaves = leaf_off.len - 1;
     for i in 0..nleaves {
         let a0 = leaf_off[i];
@@ -3374,6 +4159,31 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     prog.append("\nfn hook_next() {\n");
     for i in 0..nleaves { format(prog, "gen_next", i, "();\nif vio_kind != 0 { return; }\n"); }
     prog.append("}\n");
+    prog.append("\nfn hook_next_action(a: i64) {\nmatch a {\n");
+    for ai in 0..na_top {
+        format(prog, ai, " => {\n");
+        for li in act_leaf_lo[ai]..act_leaf_hi[ai] {
+            format(prog, "    gen_next", li, "();\n    if vio_kind != 0 { return; }\n");
+        }
+        prog.append("},\n");
+    }
+    prog.append("_ => { hook_next(); },\n}\n}\n");
+    format(prog, "\nfn hook_nactions() -> i64 { return ", na_top, "; }\n");
+    prog.append("fn hook_action_name(a: i64) -> const u8[:] {\nmatch a {\n");
+    for ai in 0..na_top { format(prog, ai, " => \"", name_text(act_name_ids[ai]), "\",\n"); }
+    prog.append("_ => \"\",\n}\n}\n");
+    prog.append("fn hook_action_weight(a: i64) -> f64 {\nmatch a {\n");
+    for ai in 0..na_top { format(prog, ai, " => ", act_weights[ai], ",\n"); }
+    prog.append("_ => 1.0,\n}\n}\n");
+    prog.append("fn hook_action_comp(a: i64) -> i64 {\nmatch a {\n");
+    for ai in 0..na_top { format(prog, ai, " => ", act_comp[ai], ",\n"); }
+    prog.append("_ => 0,\n}\n}\n");
+    format(prog, "fn hook_ncomps() -> i64 { return ", num_act_comps, "; }\n");
+    prog.append("fn hook_comp_ample(cid: i64) -> bool {\nmatch cid {\n");
+    for ci in 0..num_act_comps { format(prog, ci, " => ", if comp_ample[ci] { "true" } else { "false" }, ",\n"); }
+    prog.append("_ => false,\n}\n}\n");
+    format(prog, "fn hook_user_nvars() -> i64 { return ", user_nv, "; }\n");
+    format(prog, "fn hook_has_view_or_sym() -> bool { return ", if view_def >= 0 || symmetry_def >= 0 { "true" } else { "false" }, "; }\n");
     prog.append("\nfn hook_init() { gen_init(); }\n");
     format(prog, "\nfn hook_nvars() -> i64 { return ", nv, "; }\n");
     prog.append("\nfn hook_var_value(v: i64, st: i64[:]) -> i64 {\nmatch v {\n");
@@ -3571,20 +4381,45 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
             emit_state_pred(str("gen_live", c, "_", k), node, ge);
         }
     }
-    prog.append("\nfn hook_sbits() -> u64 {\nvar b: u64 = 0;\n");
-    for c in 0..lps.len {
-        let lo: u64 = (1 as u64) << ((2 * c) as! u64);
-        let hi: u64 = (1 as u64) << ((2 * c + 1) as! u64);
-        if lps[c].kind == 0 {
-            format(prog, "if gen_live", c, "_0() { b |= ", lo, "; }\n");
-            format(prog, "if !gen_live", c, "_1() { b |= ", hi, "; }\n");
-        } else if lps[c].kind == 1 {
-            format(prog, "if !gen_live", c, "_1() { b |= ", lo, "; if gen_live", c, "_0() { b |= ", hi, "; } }\n");
-        } else {
-            format(prog, "if !gen_live", c, "_1() { b |= ", lo, "; }\n");
+    prog.append("\nfn hook_sbits_word(w: i64) -> u64 {\nvar b: u64 = 0;\n");
+    let n_swords = max(1, (2 * lps.len + 63) / 64);
+    for w in 0..n_swords {
+        let c0 = w * 32;
+        let c1 = min(lps.len, c0 + 32);
+        format(prog, "if w == ", w, " {\n");
+        for c in c0..c1 {
+            let lo: u64 = (1 as u64) << ((2 * (c - c0)) as! u64);
+            let hi: u64 = (1 as u64) << ((2 * (c - c0) + 1) as! u64);
+            if lps[c].kind == 0 {
+                format(prog, "if gen_live", c, "_0() { b |= ", lo, "; }\n");
+                format(prog, "if !gen_live", c, "_1() { b |= ", hi, "; }\n");
+            } else if lps[c].kind == 1 {
+                format(prog, "if !gen_live", c, "_1() { b |= ", lo, "; if gen_live", c, "_0() { b |= ", hi, "; } }\n");
+            } else {
+                format(prog, "if !gen_live", c, "_1() { b |= ", lo, "; }\n");
+            }
         }
+        prog.append("return b;\n}\n");
     }
-    prog.append("return b;\n}\n");
+    prog.append("return 0;\n}\nfn hook_sbits() -> u64 { return hook_sbits_word(0); }\n");
+
+    // Atomic proposition hooks for CTL / General LTL / DTMC
+    for i in 0..ap_preds.len {
+        emit_state_pred(str("gen_ap", i), ap_preds[i].node, genv_of(ap_preds[i].env));
+    }
+    prog.append("\nfn hook_apbits_word(w: i64) -> u64 {\nvar b: u64 = 0;\n");
+    let n_apwords = (ap_preds.len + 63) / 64;
+    for w in 0..n_apwords {
+        let a0 = w * 64;
+        let a1 = min(ap_preds.len, a0 + 64);
+        format(prog, "if w == ", w, " {\n");
+        for i in a0..a1 {
+            let bit: u64 = (1 as u64) << ((i - a0) as! u64);
+            format(prog, "if gen_ap", i, "() { b |= ", bit, "; }\n");
+        }
+        prog.append("return b;\n}\n");
+    }
+    prog.append("return 0;\n}\n");
     for i in 0..lfs.len {
         begin_fn(str("gen_fair", i), " -> bool", lfs[i].an);
         g_assigned = g_all;
@@ -3617,7 +4452,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     var head: u8[>..<] = [];
     head.append("// Generated by tla2goose from ");
     head.append(spec);
-    head.append(". Do not edit.\n\nimport std;\nimport os;\nimport vals;\nimport engine;\n\n");
+    head.append(". Do not edit.\n\nimport std;\nimport os;\nimport vals;\nimport engine;\nimport live;\n\n");
     var rank: i64 = 0;
     var rank_of: i64[>..] = [];
     for v in 0..used.len {
@@ -3688,14 +4523,49 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     for v in 0..nv { mark_raw(vinfo[v].shape, vinfo[v].slot); }
     for s in 0..ns { if raw_slot_mark[s] { head.append("raw_slot.push(true);\n"); } else { head.append("raw_slot.push(false);\n"); } }
     for s in 0..ns { format(head, "slot_bits.push(", slot_w[s], ");\n"); }
-    format(head, "live_checks = ", lps.len, ";\nlive_fair = ", lfs.len, ";\nsometimes_count = ", sometimes_defs.len, ";\nsometimes_hit = 0;\n");
+    format(head, "live_checks = ", lps.len, ";\nlive_words = ", max(1, (2 * lps.len + 63) / 64),
+           ";\nlive_fair = ", lfs.len, ";\nlive_naps = ", ap_preds.len, ";\nlive_ap_words = ", (ap_preds.len + 63) / 64,
+           ";\nsometimes_count = ", sometimes_defs.len, ";\nsometimes_hit = 0;\n");
     for c in 0..lps.len { format(head, "live_kind.push(", lps[c].kind, ");\n"); }
     for i in 0..lfs.len {
         format(head, if lfs[i].kind == 0 { "live_wf" } else if lfs[i].kind == 1 { "live_sf" } else { "live_forbid" }, " |= ", 1 << i, ";\n");
     }
+    for nd in il_nodes { format(head, "ltl_nodes.push(LtlNode { k: ", nd.k, ", a: ", nd.a, ", b: ", nd.b, " });\n"); }
+    fn append_escaped_str(dst: u8[>..<]&, s: const u8[:]) {
+        for ch in s {
+            if ch == '\\' || ch == '"' { dst.push('\\'); dst.push(ch); }
+            else if ch == '\n' { dst.append("\\n"); }
+            else if ch == '\r' { dst.append("\\r"); }
+            else if ch == '\t' { dst.append("\\t"); }
+            else { dst.push(ch); }
+        }
+    }
+    for c in ic_props {
+        let lbl = il_labels[c.label_off..c.label_off + c.label_len];
+        head.append("{ let lo, ll = live_add_label(\"");
+        append_escaped_str(head, lbl);
+        format(head, "\"); live_ctls.push(LiveCtl { kind: ", c.kind, ", p_ap: ", c.p_ap, ", q_ap: ", c.q_ap, ", label_off: lo, label_len: ll }); }\n");
+    }
+    for l in il_props {
+        let lbl = il_labels[l.label_off..l.label_off + l.label_len];
+        head.append("{ let lo, ll = live_add_label(\"");
+        append_escaped_str(head, lbl);
+        format(head, "\"); live_ltls.push(LiveLtl { root: ", l.root, ", has_next: ", if l.has_next { "true" } else { "false" }, ", label_off: lo, label_len: ll }); }\n");
+    }
+    for pr in ip_props {
+        let lbl = il_labels[pr.label_off..pr.label_off + pr.label_len];
+        head.append("{ let lo, ll = live_add_label(\"");
+        append_escaped_str(head, lbl);
+        format(head, "\"); live_probs.push(LiveProb { bound_steps: ", pr.bound_steps, ", targ_ap: ", pr.targ_ap, ", op: ", pr.op, ", threshold: ", pr.threshold, ", label_off: lo, label_len: ll }); }\n");
+    }
+    head.append("tool_name_buf.clear(); tool_name_buf.append(\"tla2goose\");\n");
+    head.append("spec_label_buf.clear(); spec_label_buf.append(\"");
+    append_escaped_str(head, spec);
+    head.append("\");\n");
     head.append("inv_direct = true;\ntrust_assigned = true;\nfor v in 0..nv { chk.push(-1); }\n");
-    head.append("var workers: i64 = 0;\nvar ai: i64 = 1;\nwhile ai < av.len {\n    if (av[ai] == \"--workers\" || av[ai] == \"-workers\" || av[ai] == \"-w\") && ai + 1 < av.len {\n        if av[ai + 1] == \"auto\" { workers = 4; } else { let w, ok = parse_int(av[ai + 1]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n        ai += 2; continue;\n    }\n    if av[ai] == \"--no-deadlock\" { check_deadlock = false; ai += 1; continue; }\n    ai += 1;\n}\n");
-    head.append("let t0 = clock();\nsearch(workers);\nprint(\"values interned: \", vh.len);\nprint(\"search \", ((t_end - t0) * 1000.0) as! i64, \" ms\");\n}\n");
+    head.append("var workers: i64 = 0;\nvar trace_arg: i64 = -1;\nvar ai: i64 = 1;\nwhile ai < av.len {\n    if (av[ai] == \"--workers\" || av[ai] == \"-workers\" || av[ai] == \"-w\") && ai + 1 < av.len {\n        if av[ai + 1] == \"auto\" { workers = 4; } else { let w, ok = parse_int(av[ai + 1]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n        ai += 2; continue;\n    }\n    if av[ai] == \"--no-deadlock\" { check_deadlock = false; ai += 1; continue; }\n    if av[ai] == \"--exact\" { exact_mode = true; ai += 1; continue; }\n    if av[ai] == \"--por\" { por_mode = true; ai += 1; continue; }\n    if av[ai] == \"--coverage\" { coverage_mode = true; ai += 1; continue; }\n    if av[ai] == \"--check-coverage\" { coverage_mode = true; check_coverage = true; ai += 1; continue; }\n    if av[ai] == \"--trace\" && ai + 1 < av.len { trace_arg = ai + 1; ai += 2; continue; }\n    if av[ai] == \"--trace-max-stutter\" && ai + 1 < av.len { let ms, ok = parse_int(av[ai + 1]); if !ok || ms < 1 { print(\"--trace-max-stutter takes a positive integer\"); exit(2); } trace_max_stutter = ms; ai += 2; continue; }\n    if av[ai] == \"--format\" && ai + 1 < av.len {\n        let f = av[ai + 1]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 2; continue;\n    }\n    if av[ai].len >= 9 && av[ai][..9] == \"--format=\" {\n        let f = av[ai][9..]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 1; continue;\n    }\n    ai += 1;\n}\n");
+    head.append("if trace_arg > 0 { validate_trace_v2(av[trace_arg]); return; }\n");
+    head.append("let t0 = clock();\nsearch(workers);\nif output_format == 0 {\n    print(\"values interned: \", vh.len);\n    print(\"search \", ((t_end - t0) * 1000.0) as! i64, \" ms\");\n}\n}\n");
     emit(head);
     emit(prog);
     emit("\nfn main() { checker_main(); }\n");   // the root file's text defines the entry

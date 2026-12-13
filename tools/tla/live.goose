@@ -1,51 +1,140 @@
-// Liveness for the engine: temporal properties under the fairness of the specification, checked after the
-// search on the graph the search stored (research_liveness.md). No tableau: every property is one of
-//   kind 0   □P ⇒ ◇□Q          violated by a lasso inside the states of P with a ¬Q state on its cycle
-//   kind 1   P ~> Q            violated by a lasso inside the states of ¬Q that starts at a state of P ∧ ¬Q
-//   kind 2   ◇Q                violated by a lasso inside the states of ¬Q that starts at an initial state
-// (□(P ⇒ ◇Q) is kind 1; a ∀ over a constant set is one property per element.) Not the whole of TLC's liveness: no
-// tableau, so no formula that nests ◇ and □ deeper, and it runs on one thread (the successors' fingerprints must be
-// the main thread's).
+// Liveness, CTL, General LTL Büchi Tableau, and DTMC Probabilistic checking for the TLA+ engine.
 //
-// What the search records (engine.goose, when live_checks > 0):
-//   per state: s_fp, its fingerprint, and s_bits, 2 bits per property from hook_sbits: "sub" (the state may be on the
-//              lasso) and "mark" (kind 0: a ¬Q state; kind 1: a P ∧ ¬Q state, where the lasso may start)
-//   per edge:  e_src (the state it leaves), e_dst (the fingerprint it reaches), e_bits (bit i: the step takes
-//              fairness action i with a change of the variables; hook_ebits), in the order they were generated
-//
-// A fair cycle lies in a strongly connected component of the subgraph (the sub states, the edges that no ◇□[¬A]_v
-// forbids) and needs, for every fairness action: WF_v(A): a step of A inside it, or a state where A is not enabled;
-// SF_v(A): a step of A inside it, or no state where A is enabled. When SF is not met and A is enabled somewhere, the
-// states where it is enabled cannot be on the cycle: they are left out and the component is split again (Latvala and
-// Heljanko's refinement). Every state may also stutter (an edge with no bits), so a single state can be a lasso.
-// ENABLED A_v at a state is "an edge leaves it with the bit": A is taken to be an action of Next (shortcut: not
-// checked), as TLC's WF and SF are for these specs.
+// Runs post-BFS over the CSR state graph (`g_off`, `g_dst`, `rg_off`, `rg_dst`):
+//   1. Fast 3-pattern TLA+ liveness (`kind 0: []P => <>[]Q`, `kind 1: P ~> Q`, `kind 2: <>Q`)
+//      with unbounded property count (multi-word `s_bits`), Tarjan SCC, and Latvala-Heljanko WF/SF.
+//   2. CTL branching-time checking (`EF`/`possible`, `AF`/`inevitable`, `AGEF`/`resettable`,
+//      `AG`, `EG`, `EU`, `AU`) in O(V + E) over reverse CSR `rg_off`/`rg_dst`.
+//   3. General LTL Büchi tableau (GPVW on-the-fly NNF tableau -> GBA product graph S x B ->
+//      Tarjan SCC + WF/SF fairness refinement + lasso counterexample).
+//   4. DTMC probabilistic reachability (`P(<> <= K Target)` backward DP & unbounded Gauss-Seidel).
 
 import std;
 import vals;
 
-var live_checks: i64 = 0;        // property instances, at most 32
+// ---------------------------------------------------------------- shared graph & property state
+var live_checks: i64 = 0;        // fast-path temporal property instances (unbounded via live_words)
+var live_words: i64 = 1;         // u64 words per state in s_bits: max(1, (2*live_checks + 63)/64)
 var live_fair: i64 = 0;          // fairness action instances, at most 32
-var live_kind: i64[>..] = [];    // the kind of each property
-var live_wf: u32 = 0;            // the bits of the weakly fair actions, the strongly fair, those whose steps leave the cycle
-var live_sf: u32 = 0;
-var live_forbid: u32 = 0;
-var last_sbits: u64 = 0;         // the bits of the state whose invariants were just evaluated
+var live_kind: i64[>..] = [];    // kind of each fast-path property (0, 1, 2)
+var live_wf: u32 = 0;            // weakly fair action bits
+var live_sf: u32 = 0;            // strongly fair action bits
+var live_forbid: u32 = 0;        // []<>~A / <>[][~A]_v forbidden-edge bits
+var last_sbits: u64 = 0;         // fast-path bits (word 0) of state just checked
+var last_sbits_ext: u64[>..] = []; // words 0..live_words-1 when live_checks > 32
 var n_init: i64 = 0;
+
+// Atomic propositions for CTL / General LTL / DTMC (arbitrary count via ap_words)
+var live_naps: i64 = 0;
+var live_ap_words: i64 = 0;
+var last_apbits: u64[>..] = [];
+var s_ap_bits: u64[>..] = [];    // state s, word w -> s_ap_bits[s * live_ap_words + w]
+
 var e_src: u32[>..] = [];
 var e_dst: u64[>..] = [];
 var e_bits: u32[>..] = [];
+var e_weight: f64[>..] = [];     // populated only when live_probs.len > 0
 var s_fp: u64[>..] = [];
-var s_bits: u64[>..] = [];
+var s_bits: u64[>..] = [];       // state s, word w -> s_bits[s * live_words + w]
+var live_dst_is_idx = false;     // true under --exact: e_dst holds exact state indices (0 collision risk)
 
-// the graph after the search: CSR by state id
+// Forward and reverse CSR by state id
 var g_off: i64[>..] = [];
 var g_dst: u32[>..] = [];
-var g_enab: u32[>..] = [];       // the bits of the edges that leave a state, or-ed
+var g_enab: u32[>..] = [];       // fairness bits of edges leaving a state, or-ed
+var rg_off: i64[>..] = [];
+var rg_dst: u32[>..] = [];
+
+// CTL queries (kinds match front.goose: 0=EF, 1=AF, 2=AGEF, 3=AG, 4=EG, 5=EU, 6=AU)
+struct LiveCtl { kind: i64, p_ap: i64, q_ap: i64, label_off: i64, label_len: i64 }
+var live_ctls: LiveCtl[>..] = [];
+var live_labels: u8[>..] = [];
+
+// General LTL Büchi queries (NNF AST stored in ltl_nodes)
+let LTL_TRUE = 0;
+let LTL_FALSE = 1;
+let LTL_AP = 2;
+let LTL_NAP = 3;
+let LTL_AND = 4;
+let LTL_OR = 5;
+let LTL_X = 6;
+let LTL_U = 7;
+let LTL_R = 8;
+struct LtlNode { k: i64, a: i64, b: i64 }
+var ltl_nodes: LtlNode[>..] = [];
+struct LiveLtl { root: i64, has_next: bool, label_off: i64, label_len: i64 }
+var live_ltls: LiveLtl[>..] = [];
+
+// DTMC probabilistic queries (op: 0=<, 1=<=, 2=>, 3=>=; bound_steps < 0 for unbounded/steady)
+struct LiveProb { bound_steps: i64, targ_ap: i64, op: i64, threshold: f64, label_off: i64, label_len: i64 }
+var live_probs: LiveProb[>..] = [];
+
+fn live_need_graph() -> bool {
+    return live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0 || live_probs.len > 0;
+}
+
+fn live_add_label(s: const u8[:]) -> i64, i64 {
+    let off = live_labels.len;
+    live_labels.append(s);
+    return off, s.len;
+}
+
+fn live_label(off: i64, len: i64) -> const u8[:] {
+    return live_labels[off..off + len];
+}
+
+fn ltl_mk(k: i64, a: i64, b: i64) -> i64 {
+    for i in 0..ltl_nodes.len {
+        let nd = ltl_nodes[i];
+        if nd.k == k && nd.a == a && nd.b == b { return i; }
+    }
+    ltl_nodes.push(LtlNode { k: k, a: a, b: b });
+    return ltl_nodes.len - 1;
+}
+
+recursive fn ltl_neg(id: i64) -> i64 {
+    let nd = ltl_nodes[id];
+    return match nd.k {
+        0 => ltl_mk(LTL_FALSE, 0, 0),
+        1 => ltl_mk(LTL_TRUE, 0, 0),
+        2 => ltl_mk(LTL_NAP, nd.a, 0),
+        3 => ltl_mk(LTL_AP, nd.a, 0),
+        4 => ltl_mk(LTL_OR, ltl_neg(nd.a), ltl_neg(nd.b)),
+        5 => ltl_mk(LTL_AND, ltl_neg(nd.a), ltl_neg(nd.b)),
+        6 => ltl_mk(LTL_X, ltl_neg(nd.a), 0),
+        7 => ltl_mk(LTL_R, ltl_neg(nd.a), ltl_neg(nd.b)),
+        _ => ltl_mk(LTL_U, ltl_neg(nd.a), ltl_neg(nd.b)),
+    };
+}
+
+fn ap_holds(s: i64, ap: i64) -> bool {
+    let w = ap / 64;
+    let b = (ap % 64) as! u64;
+    return ((s_ap_bits[s * live_ap_words + w] >> b) & 1) == 1;
+}
 
 fn live_build() {
     let n = s_fp.len;
     let m = e_src.len;
+    g_off.clear();
+    g_dst.clear();
+    g_enab.clear();
+    if live_dst_is_idx {
+        var ptr: i64 = 0;
+        for s in 0..n {
+            g_off.push(ptr);
+            var en: u32 = 0;
+            while ptr < m && e_src[ptr] == s {
+                g_dst.push(e_dst[ptr] as! u32);
+                en |= e_bits[ptr] & ~live_forbid;
+                ptr += 1;
+            }
+            g_enab.push(en);
+        }
+        g_off.push(ptr);
+        assert(ptr == m);
+        return;
+    }
     var size: i64 = 1024;
     while size < n * 2 { size *= 2; }
     var tk: u64[>..] = [];
@@ -59,9 +148,6 @@ fn live_build() {
         tk[j] = s_fp[i];
         tv[j] = i as! u32;
     }
-    g_off.clear();
-    g_dst.clear();
-    g_enab.clear();
     var ptr: i64 = 0;
     for s in 0..n {
         g_off.push(ptr);
@@ -77,24 +163,45 @@ fn live_build() {
         g_enab.push(en);
     }
     g_off.push(ptr);
-    assert(ptr == m);   // the edges come in the order of their source states
+    assert(ptr == m);
 }
 
-fn keep(s: i64, c: i64) -> bool { return (s_bits[s] >> ((2 * c) as! u64)) & 1 == 1; }
-fn marked(s: i64, c: i64) -> bool { return (s_bits[s] >> ((2 * c + 1) as! u64)) & 1 == 1; }
-// an edge the cycle may use: no ◇□[¬A]_v is broken by it
-fn usable(e: i64) -> bool { return e_bits[e] & live_forbid == 0; }
+fn live_build_reverse() {
+    let n = s_fp.len;
+    let m = g_dst.len;
+    rg_off.clear();
+    rg_off.resize(n + 1, 0);
+    for e in 0..m { rg_off[(g_dst[e] as i64) + 1] += 1; }
+    for s in 0..n { rg_off[s + 1] += rg_off[s]; }
+    rg_dst.clear();
+    rg_dst.resize(m, 0);
+    var fill: i64[>..] = [];
+    for s in 0..n { fill.push(rg_off[s]); }
+    for s in 0..n {
+        for e in g_off[s]..g_off[s + 1] {
+            let w = g_dst[e] as i64;
+            rg_dst[fill[w]] = s as! u32;
+            fill[w] += 1;
+        }
+    }
+}
 
-var comp_id: i64[>..] = [];      // the component of a state (while one is looked at), FINAL for the one that is printed
-var reg: i64[>..] = [];          // the region a state is in: the states a restricted search may visit
+fn keep(s: i64, c: i64) -> bool {
+    let bit = 2 * c;
+    return ((s_bits[s * live_words + bit / 64] >> ((bit % 64) as! u64)) & 1) == 1;
+}
+fn marked(s: i64, c: i64) -> bool {
+    let bit = 2 * c + 1;
+    return ((s_bits[s * live_words + bit / 64] >> ((bit % 64) as! u64)) & 1) == 1;
+}
+fn usable(e: i64) -> bool { return (e_bits[e] & live_forbid) == 0; }
+
+// ---------------------------------------------------------------- fast 3-pattern LTL (SCC + WF/SF)
+var comp_id: i64[>..] = [];
+var reg: i64[>..] = [];
 let FINAL: i64 = 1 << 40;
-
-// the components found, one after the other: wl_nodes[wl_off[i]..wl_off[i + 1]]
 var wl_nodes: i64[>..] = [];
 var wl_off: i64[>..] = [];
-
-// Tarjan's search over the states of region r that are sub states of property c, by the usable edges, from the seeds;
-// every component is appended to the worklist.
 var t_idx: i64[>..] = [];
 var t_low: i64[>..] = [];
 var t_stamp: i64[>..] = [];
@@ -145,8 +252,6 @@ fn tarjan_run(c: i64, r: i64, seeds: i64[:]) {
     }
 }
 
-// The nodes of a shortest path from a to b over the usable edges inside the component FINAL, without a, with b;
-// appended to out.
 fn leg(a: i64, b: i64, out: i64[>..]&) {
     if a == b { return; }
     let n = s_fp.len;
@@ -174,15 +279,10 @@ fn leg(a: i64, b: i64, out: i64[>..]&) {
     while i >= 0 { out.push(rev[i]); i -= 1; }
 }
 
-// Prints the lasso of property c for the fair component mem: a path from an initial state to the component
-// (kind 1: through any states to a P ∧ ¬Q state, then inside ¬Q), then a cycle in it that reaches a ¬Q state (kind 0)
-// and, for every fairness action, a step that takes it or a state that does not enable it; as TLC prints it (the
-// cycle's end is "Back to state k", or "Stuttering").
 fn live_print(mem: i64[:], c: i64) {
     let n = s_fp.len;
     let kind = live_kind[c];
     for s in mem { comp_id[s] = FINAL; }
-    // the prefix: breadth first over (state, phase 1 = inside the sub states), node = state * 2 + phase
     var par: i64[>..] = [];
     par.resize(n * 2, -2);
     var q: i64[>..] = [];
@@ -216,10 +316,9 @@ fn live_print(mem: i64[:], c: i64) {
     var trace: i64[>..] = [];
     var i = rev.len - 1;
     while i >= 0 {
-        if trace.len == 0 || trace[trace.len - 1] != rev[i] { trace.push(rev[i]); }   // the switch to phase 1 repeats a state
+        if trace.len == 0 || trace[trace.len - 1] != rev[i] { trace.push(rev[i]); }
         i -= 1;
     }
-    // the cycle: a witness for ¬Q (kind 0) and for each fairness action, then back to the entry
     var cyc: i64[>..] = [];
     var cur = entry;
     if kind == 0 {
@@ -243,108 +342,865 @@ fn live_print(mem: i64[:], c: i64) {
         for s in mem { if (g_enab[s] & bit) == 0 { leg(cur, s, cyc); cur = s; break; } }
     }
     leg(cur, entry, cyc);
-    let back = trace.len;   // the cycle's states after the entry, the last one is the entry again
+    let back = trace.len;
     var j: i64 = 0;
     while j + 1 < cyc.len { trace.push(cyc[j]); j += 1; }
-    print("Error: Temporal properties were violated.");
-    print("");
-    print("Error: The following behavior constitutes a counter-example:");
-    print("");
-    for t in 0..trace.len {
-        print("State ", t + 1, ":");
-        print_state(trace[t]);
+    if output_format == 0 {
+        print("Error: Temporal properties were violated.");
+        print("");
+        print("Error: The following behavior constitutes a counter-example:");
+        print("");
+        for t in 0..trace.len {
+            print("State ", t + 1, ":");
+            print_state(trace[t]);
+        }
+        if cyc.len == 0 { print("State ", trace.len + 1, ": Stuttering"); }
+        else { print("Back to state ", back, ":"); }
+        print(generated, " states generated, ", nstates, " distinct states found.");
     }
-    if cyc.len == 0 { print("State ", trace.len + 1, ": Stuttering"); }
-    else { print("Back to state ", back, ":"); }
-    print(generated, " states generated, ", nstates, " distinct states found.");
-    exit(12);
+    emit_verdict_and_exit(false, "tla/liveness/violated", "Temporal properties were violated.", 12);
 }
 
-// Checks every property; prints a lasso and exits 12 for the first that fails.
+// ---------------------------------------------------------------- O(V+E) CTL over CSR
+fn ctl_eval_ef(p: bool[:], out: bool[>..]&) {
+    let n = s_fp.len;
+    out.clear();
+    out.resize(n, false);
+    var q: i64[>..] = [];
+    for s in 0..n { if p[s] { out[s] = true; q.push(s); } }
+    var h: i64 = 0;
+    while h < q.len {
+        let v = q[h];
+        h += 1;
+        for e in rg_off[v]..rg_off[v + 1] {
+            let u = rg_dst[e] as i64;
+            if !out[u] { out[u] = true; q.push(u); }
+        }
+    }
+}
+
+fn ctl_eval_eu(p: bool[:], qset: bool[:], out: bool[>..]&) {
+    let n = s_fp.len;
+    out.clear();
+    out.resize(n, false);
+    var q: i64[>..] = [];
+    for s in 0..n { if qset[s] { out[s] = true; q.push(s); } }
+    var h: i64 = 0;
+    while h < q.len {
+        let v = q[h];
+        h += 1;
+        for e in rg_off[v]..rg_off[v + 1] {
+            let u = rg_dst[e] as i64;
+            if p[u] && !out[u] { out[u] = true; q.push(u); }
+        }
+    }
+}
+
+fn ctl_eval_af(p: bool[:], out: bool[>..]&) {
+    let n = s_fp.len;
+    out.clear();
+    out.resize(n, false);
+    var rem: i64[>..] = [];
+    rem.resize(n, 0);
+    var q: i64[>..] = [];
+    for s in 0..n {
+        rem[s] = g_off[s + 1] - g_off[s];
+        if p[s] { out[s] = true; q.push(s); }
+    }
+    var h: i64 = 0;
+    while h < q.len {
+        let v = q[h];
+        h += 1;
+        for e in rg_off[v]..rg_off[v + 1] {
+            let u = rg_dst[e] as i64;
+            if out[u] { continue; }
+            rem[u] -= 1;
+            if rem[u] == 0 { out[u] = true; q.push(u); }
+        }
+    }
+}
+
+fn ctl_eval_au(p: bool[:], qset: bool[:], out: bool[>..]&) {
+    let n = s_fp.len;
+    out.clear();
+    out.resize(n, false);
+    var rem: i64[>..] = [];
+    rem.resize(n, 0);
+    var q: i64[>..] = [];
+    for s in 0..n {
+        rem[s] = g_off[s + 1] - g_off[s];
+        if qset[s] { out[s] = true; q.push(s); }
+    }
+    var h: i64 = 0;
+    while h < q.len {
+        let v = q[h];
+        h += 1;
+        for e in rg_off[v]..rg_off[v + 1] {
+            let u = rg_dst[e] as i64;
+            if out[u] || !p[u] { continue; }
+            rem[u] -= 1;
+            if rem[u] == 0 { out[u] = true; q.push(u); }
+        }
+    }
+}
+
+fn ctl_eval_eg(p: bool[:], out: bool[>..]&) {
+    let n = s_fp.len;
+    out.clear();
+    out.resize(n, false);
+    var alive: i64[>..] = [];
+    alive.resize(n, 0);
+    var q: i64[>..] = [];
+    for s in 0..n {
+        if !p[s] { continue; }
+        out[s] = true;
+        let deg = g_off[s + 1] - g_off[s];
+        if deg == 0 {
+            alive[s] = 1;   // deadlock/stuttering sink stays in p forever
+        } else {
+            var c: i64 = 0;
+            for e in g_off[s]..g_off[s + 1] { if p[g_dst[e] as i64] { c += 1; } }
+            alive[s] = c;
+            if c == 0 { out[s] = false; q.push(s); }
+        }
+    }
+    var h: i64 = 0;
+    while h < q.len {
+        let v = q[h];
+        h += 1;
+        for e in rg_off[v]..rg_off[v + 1] {
+            let u = rg_dst[e] as i64;
+            if !out[u] { continue; }
+            alive[u] -= 1;
+            if alive[u] == 0 { out[u] = false; q.push(u); }
+        }
+    }
+}
+
+fn ctl_eval_ag(p: bool[:], out: bool[>..]&) {
+    let n = s_fp.len;
+    var np: bool[>..] = [];
+    np.resize(n, false);
+    for s in 0..n { np[s] = !p[s]; }
+    var efnp: bool[>..] = [];
+    ctl_eval_ef(np, efnp);
+    out.clear();
+    out.resize(n, false);
+    for s in 0..n { out[s] = !efnp[s]; }
+}
+
+fn ctl_shortest_to(start: i64, target_set: bool[:], path: i64[>..]&) {
+    path.clear();
+    let n = s_fp.len;
+    var par: i64[>..] = [];
+    par.resize(n, -2);
+    var q: i64[>..] = [];
+    q.push(start);
+    par[start] = -1;
+    var h: i64 = 0;
+    var hit: i64 = -1;
+    while h < q.len && hit < 0 {
+        let v = q[h];
+        h += 1;
+        if target_set[v] { hit = v; break; }
+        for e in g_off[v]..g_off[v + 1] {
+            let w = g_dst[e] as i64;
+            if par[w] == -2 { par[w] = v; q.push(w); }
+        }
+    }
+    if hit < 0 { path.push(start); return; }
+    var rev: i64[>..] = [];
+    var x = hit;
+    while x >= 0 { rev.push(x); x = par[x]; }
+    var i = rev.len - 1;
+    while i >= 0 { path.push(rev[i]); i -= 1; }
+}
+
+fn live_check_ctl() {
+    if live_ctls.len == 0 { return; }
+    let n = s_fp.len;
+    var p: bool[>..] = [];
+    var qset: bool[>..] = [];
+    var res: bool[>..] = [];
+    var mid: bool[>..] = [];
+    for q in live_ctls {
+        p.clear(); p.resize(n, false);
+        for s in 0..n { p[s] = ap_holds(s, q.p_ap); }
+        if q.q_ap >= 0 {
+            qset.clear(); qset.resize(n, false);
+            for s in 0..n { qset[s] = ap_holds(s, q.q_ap); }
+        }
+        if q.kind == 0 { ctl_eval_ef(p, res); }
+        else if q.kind == 1 { ctl_eval_af(p, res); }
+        else if q.kind == 2 { ctl_eval_ef(p, mid); ctl_eval_ag(mid, res); }
+        else if q.kind == 3 { ctl_eval_ag(p, res); }
+        else if q.kind == 4 { ctl_eval_eg(p, res); }
+        else if q.kind == 5 { ctl_eval_eu(p, qset, res); }
+        else { ctl_eval_au(p, qset, res); }
+        for s0 in 0..n_init {
+            if !res[s0] {
+                let lbl = live_label(q.label_off, q.label_len);
+                if output_format == 0 {
+                    print("Error: CTL property ", lbl, " was violated.");
+                    var wit: i64[>..] = [];
+                    if q.kind == 3 {
+                        var bad: bool[>..] = []; bad.resize(n, false);
+                        for s in 0..n { bad[s] = !p[s]; }
+                        ctl_shortest_to(s0, bad, wit);
+                    } else if q.kind == 2 {
+                        var bad: bool[>..] = []; bad.resize(n, false);
+                        for s in 0..n { bad[s] = !mid[s]; }
+                        ctl_shortest_to(s0, bad, wit);
+                    } else {
+                        wit.push(s0);
+                    }
+                    print("Counterexample witness (", wit.len, " state(s)):");
+                    for t in 0..wit.len { print("State ", t + 1, ":"); print_state(wit[t]); }
+                    print(generated, " states generated, ", nstates, " distinct states found.");
+                }
+                emit_verdict_and_exit(false, "tla/ctl/violated", str("CTL property ", lbl, " was violated."), 12);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- General LTL GPVW Büchi Tableau
+root struct Buchi {
+    nb: i64 = 0,
+    ap_w: i64 = 1,
+    pos_ap: u64[>..] = [],
+    neg_ap: u64[>..] = [],
+    init_st: bool[>..] = [],
+    tr_off: i64[>..] = [],
+    tr_dst: i64[>..] = [],
+    n_acc: i64 = 0,
+    acc_bits: u64[>..] = [],   // bit a set iff GBA state q satisfies acceptance set a
+}
+
+recursive fn ltl_collect_sub(id: i64, subs: i64[>..]&) {
+    for x in subs { if x == id { return; } }
+    subs.push(id);
+    let nd = ltl_nodes[id];
+    if nd.k == LTL_X { ltl_collect_sub(nd.a, subs); }
+    else if nd.k == LTL_AND || nd.k == LTL_OR || nd.k == LTL_U || nd.k == LTL_R {
+        ltl_collect_sub(nd.a, subs);
+        ltl_collect_sub(nd.b, subs);
+    }
+}
+
+fn ltl_sub_idx(subs: i64[:], id: i64) -> i64 {
+    for i in 0..subs.len { if subs[i] == id { return i; } }
+    return -1;
+}
+
+// Builds a Generalized Büchi Automaton for the negated NNF formula `neg_root` (up to 64 subformulas).
+fn buchi_build(neg_root: i64, out: Buchi&) {
+    var subs: i64[>..] = [];
+    ltl_collect_sub(neg_root, subs);
+    assert(subs.len <= 64);
+    var u_idx: i64[>..] = [];
+    var u_rhs: i64[>..] = [];
+    for i in 0..subs.len {
+        if ltl_nodes[subs[i]].k == LTL_U {
+            u_idx.push(i);
+            u_rhs.push(ltl_sub_idx(subs, ltl_nodes[subs[i]].b));
+        }
+    }
+    var g_old: u64[>..] = [];
+    var g_nxt: u64[>..] = [];
+    var g_inc_off: i64[>..] = [];
+    var g_inc_src: i64[>..] = [];   // -1 = init, >= 0 = predecessor GBA state
+
+    // Explicit expansion stack: (inc_id, new_m, old_m, nxt_m)
+    var st_inc: i64[>..] = [];
+    var st_new: u64[>..] = [];
+    var st_old: u64[>..] = [];
+    var st_nxt: u64[>..] = [];
+    let root_bit: u64 = (1 as u64) << (ltl_sub_idx(subs, neg_root) as! u64);
+    st_inc.push(-1); st_new.push(root_bit); st_old.push(0); st_nxt.push(0);
+
+    while st_inc.len > 0 {
+        let inc = st_inc.pop();
+        let nm = st_new.pop();
+        let om = st_old.pop();
+        let xm = st_nxt.pop();
+        if nm == 0 {
+            var found: i64 = -1;
+            for i in 0..g_old.len {
+                if g_old[i] == om && g_nxt[i] == xm { found = i; break; }
+            }
+            if found >= 0 {
+                g_inc_off.push(found);
+                g_inc_src.push(inc);
+            } else {
+                let qid = g_old.len;
+                g_old.push(om);
+                g_nxt.push(xm);
+                g_inc_off.push(qid);
+                g_inc_src.push(inc);
+                st_inc.push(qid); st_new.push(xm); st_old.push(0); st_nxt.push(0);
+            }
+            continue;
+        }
+        // Pick lowest set bit in nm
+        var si: i64 = 0;
+        while ((nm >> (si as! u64)) & 1) == 0 { si += 1; }
+        let bit: u64 = (1 as u64) << (si as! u64);
+        let rest = nm & ~bit;
+        let nd = ltl_nodes[subs[si]];
+        if nd.k == LTL_FALSE { continue; }
+        if nd.k == LTL_TRUE {
+            st_inc.push(inc); st_new.push(rest); st_old.push(om | bit); st_nxt.push(xm);
+            continue;
+        }
+        if nd.k == LTL_AP || nd.k == LTL_NAP {
+            var clash = false;
+            for j in 0..subs.len {
+                if ((om >> (j as! u64)) & 1) == 0 { continue; }
+                let oj = ltl_nodes[subs[j]];
+                if nd.k == LTL_AP && oj.k == LTL_NAP && oj.a == nd.a { clash = true; break; }
+                if nd.k == LTL_NAP && oj.k == LTL_AP && oj.a == nd.a { clash = true; break; }
+            }
+            if !clash { st_inc.push(inc); st_new.push(rest); st_old.push(om | bit); st_nxt.push(xm); }
+            continue;
+        }
+        let om2 = om | bit;
+        if nd.k == LTL_AND {
+            let ba: u64 = (1 as u64) << (ltl_sub_idx(subs, nd.a) as! u64);
+            let bb: u64 = (1 as u64) << (ltl_sub_idx(subs, nd.b) as! u64);
+            st_inc.push(inc); st_new.push(rest | ((ba | bb) & ~om2)); st_old.push(om2); st_nxt.push(xm);
+            continue;
+        }
+        if nd.k == LTL_OR {
+            let ba: u64 = (1 as u64) << (ltl_sub_idx(subs, nd.a) as! u64);
+            let bb: u64 = (1 as u64) << (ltl_sub_idx(subs, nd.b) as! u64);
+            st_inc.push(inc); st_new.push(rest | (ba & ~om2)); st_old.push(om2); st_nxt.push(xm);
+            st_inc.push(inc); st_new.push(rest | (bb & ~om2)); st_old.push(om2); st_nxt.push(xm);
+            continue;
+        }
+        if nd.k == LTL_X {
+            let ba: u64 = (1 as u64) << (ltl_sub_idx(subs, nd.a) as! u64);
+            st_inc.push(inc); st_new.push(rest); st_old.push(om2); st_nxt.push(xm | ba);
+            continue;
+        }
+        if nd.k == LTL_U {
+            let ba: u64 = (1 as u64) << (ltl_sub_idx(subs, nd.a) as! u64);
+            let bb: u64 = (1 as u64) << (ltl_sub_idx(subs, nd.b) as! u64);
+            // Branch 1: b holds now
+            st_inc.push(inc); st_new.push(rest | (bb & ~om2)); st_old.push(om2); st_nxt.push(xm);
+            // Branch 2: a holds now and (a U b) holds next
+            st_inc.push(inc); st_new.push(rest | (ba & ~om2)); st_old.push(om2); st_nxt.push(xm | bit);
+            continue;
+        }
+        if nd.k == LTL_R {
+            let ba: u64 = (1 as u64) << (ltl_sub_idx(subs, nd.a) as! u64);
+            let bb: u64 = (1 as u64) << (ltl_sub_idx(subs, nd.b) as! u64);
+            // Branch 1: a and b hold now
+            st_inc.push(inc); st_new.push(rest | ((ba | bb) & ~om2)); st_old.push(om2); st_nxt.push(xm);
+            // Branch 2: b holds now and (a R b) holds next
+            st_inc.push(inc); st_new.push(rest | (bb & ~om2)); st_old.push(om2); st_nxt.push(xm | bit);
+            continue;
+        }
+    }
+
+    let nb = g_old.len;
+    let ap_w = max(1, live_ap_words);
+    var pos_ap: u64[>..] = []; pos_ap.resize(nb * ap_w, 0);
+    var neg_ap: u64[>..] = []; neg_ap.resize(nb * ap_w, 0);
+    var init_st: bool[>..] = []; init_st.resize(nb, false);
+    var acc_bits: u64[>..] = []; acc_bits.resize(nb, 0);
+    for q in 0..nb {
+        let om = g_old[q];
+        for i in 0..subs.len {
+            if ((om >> (i as! u64)) & 1) == 0 { continue; }
+            let nd = ltl_nodes[subs[i]];
+            if nd.k == LTL_AP {
+                let w = nd.a / 64;
+                if w < ap_w { pos_ap[q * ap_w + w] |= (1 as u64) << ((nd.a % 64) as! u64); }
+            }
+            if nd.k == LTL_NAP {
+                let w = nd.a / 64;
+                if w < ap_w { neg_ap[q * ap_w + w] |= (1 as u64) << ((nd.a % 64) as! u64); }
+            }
+        }
+        var ab: u64 = 0;
+        for a in 0..u_idx.len {
+            let has_u = ((om >> (u_idx[a] as! u64)) & 1) != 0;
+            let has_b = ((om >> (u_rhs[a] as! u64)) & 1) != 0;
+            if !has_u || has_b { ab |= (1 as u64) << (a as! u64); }
+        }
+        acc_bits[q] = ab;
+    }
+    var tr_off: i64[>..] = []; tr_off.resize(nb + 1, 0);
+    for k in 0..g_inc_src.len {
+        let src_q = g_inc_src[k];
+        if src_q < 0 { init_st[g_inc_off[k]] = true; }
+        else { tr_off[src_q + 1] += 1; }
+    }
+    for q in 0..nb { tr_off[q + 1] += tr_off[q]; }
+    var tr_dst: i64[>..] = []; tr_dst.resize(tr_off[nb], 0);
+    var fill: i64[>..] = [];
+    for q in 0..nb { fill.push(tr_off[q]); }
+    for k in 0..g_inc_src.len {
+        let src_q = g_inc_src[k];
+        if src_q >= 0 {
+            let dst_q = g_inc_off[k];
+            // Dedup parallel edges from src_q to dst_q
+            var dup = false;
+            for p in tr_off[src_q]..fill[src_q] { if tr_dst[p] == dst_q { dup = true; break; } }
+            if !dup { tr_dst[fill[src_q]] = dst_q; fill[src_q] += 1; }
+        }
+    }
+    // Compact tr_dst after dedup
+    var ctr_off: i64[>..] = [];
+    var ctr_dst: i64[>..] = [];
+    for q in 0..nb {
+        ctr_off.push(ctr_dst.len);
+        for p in tr_off[q]..fill[q] { ctr_dst.push(tr_dst[p]); }
+    }
+    ctr_off.push(ctr_dst.len);
+    out.nb = nb;
+    out.ap_w = ap_w;
+    out.pos_ap.clear(); out.pos_ap.append(pos_ap);
+    out.neg_ap.clear(); out.neg_ap.append(neg_ap);
+    out.init_st.clear(); out.init_st.append(init_st);
+    out.tr_off.clear(); out.tr_off.append(ctr_off);
+    out.tr_dst.clear(); out.tr_dst.append(ctr_dst);
+    out.n_acc = u_idx.len;
+    out.acc_bits.clear(); out.acc_bits.append(acc_bits);
+}
+
+fn live_check_ltl_one(ltl: LiveLtl) {
+    let n = s_fp.len;
+    let neg = ltl_neg(ltl.root);
+    var b = Buchi { .. };
+    buchi_build(neg, b);
+    if b.nb == 0 { return; }
+    // Build reachable product graph P = S x Q. Node id = compact index 0..np-1.
+    let total_pairs = n * b.nb;
+    var pair_id: i64[>..] = [];
+    pair_id.resize(total_pairs, -1);
+    var p_state: i64[>..] = [];
+    var p_buchi: i64[>..] = [];
+    var p_par: i64[>..] = [];
+    var qbfs: i64[>..] = [];
+
+    fn state_ok(s: i64, q: i64) -> bool {
+        let sb = s * live_ap_words;
+        let qb = q * b.ap_w;
+        for w in 0..live_ap_words {
+            let bits = s_ap_bits[sb + w];
+            if (bits & b.pos_ap[qb + w]) != b.pos_ap[qb + w] || (bits & b.neg_ap[qb + w]) != 0 { return false; }
+        }
+        return true;
+    }
+
+    for s0 in 0..n_init {
+        for q0 in 0..b.nb {
+            if !b.init_st[q0] || !state_ok(s0, q0) { continue; }
+            let k = s0 * b.nb + q0;
+            if pair_id[k] < 0 {
+                let pid = p_state.len;
+                pair_id[k] = pid;
+                p_state.push(s0);
+                p_buchi.push(q0);
+                p_par.push(-1);
+                qbfs.push(pid);
+            }
+        }
+    }
+    if p_state.len == 0 { return; }
+
+    var pe_off: i64[>..] = [];
+    var pe_dst: i64[>..] = [];
+    var pe_ebits: u32[>..] = [];
+    var h: i64 = 0;
+    while h < qbfs.len {
+        let u = qbfs[h];
+        h += 1;
+        let s = p_state[u];
+        let bq = p_buchi[u];
+        pe_off.push(pe_dst.len);
+        let deg = g_off[s + 1] - g_off[s];
+        // Model transitions
+        for e in g_off[s]..g_off[s + 1] {
+            if !usable(e) { continue; }
+            let w = g_dst[e] as i64;
+            let eb = e_bits[e];
+            for bi in b.tr_off[bq]..b.tr_off[bq + 1] {
+                let bq2 = b.tr_dst[bi];
+                if !state_ok(w, bq2) { continue; }
+                let k = w * b.nb + bq2;
+                var v = pair_id[k];
+                if v < 0 {
+                    v = p_state.len;
+                    pair_id[k] = v;
+                    p_state.push(w);
+                    p_buchi.push(bq2);
+                    p_par.push(u);
+                    qbfs.push(v);
+                }
+                pe_dst.push(v);
+                pe_ebits.push(eb);
+            }
+        }
+        // Stuttering self-loop on s -> s (always allowed in TLA+ stutter-free formulas or deadlock sinks)
+        if !ltl.has_next || deg == 0 {
+            for bi in b.tr_off[bq]..b.tr_off[bq + 1] {
+                let bq2 = b.tr_dst[bi];
+                if !state_ok(s, bq2) { continue; }
+                let k = s * b.nb + bq2;
+                var v = pair_id[k];
+                if v < 0 {
+                    v = p_state.len;
+                    pair_id[k] = v;
+                    p_state.push(s);
+                    p_buchi.push(bq2);
+                    p_par.push(u);
+                    qbfs.push(v);
+                }
+                pe_dst.push(v);
+                pe_ebits.push(0);
+            }
+        }
+    }
+    pe_off.push(pe_dst.len);
+
+    // Iterative Tarjan SCC + WF/SF refinement over product graph
+    let np = p_state.len;
+    var p_reg: i64[>..] = []; p_reg.resize(np, 0);
+    var p_cid: i64[>..] = []; p_cid.resize(np, -1);
+    var pi_idx: i64[>..] = []; pi_idx.resize(np, 0);
+    var pi_low: i64[>..] = []; pi_low.resize(np, 0);
+    var pi_st: i64[>..] = []; pi_st.resize(np, 0);
+    var pi_on: bool[>..] = []; pi_on.resize(np, false);
+    var run_id: i64 = 0;
+    var pwl_n: i64[>..] = [];
+    var pwl_o: i64[>..] = [];
+    pwl_o.push(0);
+
+    fn p_tarjan(r: i64, seeds: i64[:]) {
+        run_id += 1;
+        var ctr: i64 = 0;
+        var st: i64[>..] = [];
+        var cn: i64[>..] = [];
+        var ce: i64[>..] = [];
+        for sd in seeds {
+            if p_reg[sd] != r || pi_st[sd] == run_id { continue; }
+            pi_st[sd] = run_id; pi_idx[sd] = ctr; pi_low[sd] = ctr; ctr += 1;
+            st.push(sd); pi_on[sd] = true;
+            cn.push(sd); ce.push(pe_off[sd]);
+            while cn.len > 0 {
+                let top = cn.len - 1;
+                let v = cn[top];
+                let e = ce[top];
+                if e < pe_off[v + 1] {
+                    ce[top] = e + 1;
+                    let w = pe_dst[e];
+                    if p_reg[w] != r { continue; }
+                    if pi_st[w] != run_id {
+                        pi_st[w] = run_id; pi_idx[w] = ctr; pi_low[w] = ctr; ctr += 1;
+                        st.push(w); pi_on[w] = true;
+                        cn.push(w); ce.push(pe_off[w]);
+                    } else if pi_on[w] && pi_idx[w] < pi_low[v] { pi_low[v] = pi_idx[w]; }
+                } else {
+                    if pi_low[v] == pi_idx[v] {
+                        var fr = st.len - 1;
+                        while st[fr] != v { fr -= 1; }
+                        for k in fr..st.len { pwl_n.push(st[k]); pi_on[st[k]] = false; }
+                        pwl_o.push(pwl_n.len);
+                        st.resize(fr);
+                    }
+                    cn.pop(); ce.pop();
+                    if cn.len > 0 {
+                        let u = cn[cn.len - 1];
+                        if pi_low[v] < pi_low[u] { pi_low[u] = pi_low[v]; }
+                    }
+                }
+            }
+        }
+    }
+
+    var all_seeds: i64[>..] = [];
+    for u in 0..np { all_seeds.push(u); }
+    p_tarjan(0, all_seeds);
+    let full_acc: u64 = if b.n_acc == 0 { 0 } else if b.n_acc == 64 { ~0 as u64 } else { ((1 as u64) << (b.n_acc as! u64)) - 1 };
+    var next_reg: i64 = 1;
+    var next_cid: i64 = 1;
+    var bad_scc: i64[>..] = [];
+
+    while pwl_o.len > 1 {
+        let hi = pwl_o[pwl_o.len - 1];
+        let lo = pwl_o[pwl_o.len - 2];
+        var mem: i64[>..] = [];
+        for k in lo..hi { mem.push(pwl_n[k]); }
+        pwl_n.resize(lo);
+        pwl_o.pop();
+        let cid = next_cid;
+        next_cid += 1;
+        for u in mem { p_cid[u] = cid; }
+
+        // Check non-triviality (at least one internal edge) & all Büchi acceptance sets
+        var has_edge = false;
+        var seen_acc: u64 = 0;
+        var taken_m: u32 = 0;
+        var any_en: u32 = 0;
+        var all_en: u32 = ~live_forbid;
+        for u in mem {
+            seen_acc |= b.acc_bits[p_buchi[u]];
+            let ms = p_state[u];
+            any_en |= g_enab[ms];
+            all_en &= g_enab[ms];
+            for e in pe_off[u]..pe_off[u + 1] {
+                if p_cid[pe_dst[e]] == cid {
+                    has_edge = true;
+                    taken_m |= pe_ebits[e];
+                }
+            }
+        }
+        var ok = has_edge && (seen_acc & full_acc) == full_acc;
+        var refined = false;
+        if ok && live_fair > 0 {
+            for i in 0..live_fair {
+                if !ok || refined { break; }
+                let bit = (1 as u32) << (i as! u32);
+                if (live_forbid & bit) != 0 || (taken_m & bit) != 0 { continue; }
+                if (live_wf & bit) != 0 {
+                    if (all_en & bit) != 0 { ok = false; }
+                } else if (any_en & bit) != 0 {
+                    let r = next_reg;
+                    next_reg += 1;
+                    var rest: i64[>..] = [];
+                    for u in mem {
+                        if (g_enab[p_state[u]] & bit) == 0 { p_reg[u] = r; rest.push(u); } else { p_reg[u] = -1; }
+                    }
+                    p_tarjan(r, rest);
+                    refined = true;
+                }
+            }
+        }
+        if ok && !refined {
+            bad_scc.clear();
+            bad_scc.append(mem);
+            break;
+        }
+        for u in mem { p_cid[u] = -1; }
+    }
+
+    if bad_scc.len > 0 {
+        let lbl = live_label(ltl.label_off, ltl.label_len);
+        // Extract prefix to entry + cycle inside bad_scc
+        let entry = bad_scc[0];
+        var rev: i64[>..] = [];
+        var x = entry;
+        while x >= 0 { rev.push(p_state[x]); x = p_par[x]; }
+        var trace: i64[>..] = [];
+        var ri = rev.len - 1;
+        while ri >= 0 { trace.push(rev[ri]); ri -= 1; }
+        let back = trace.len;
+        // Append one loop step from entry back to entry inside bad_scc
+        for u in bad_scc { p_cid[u] = FINAL; }
+        var par2: i64[>..] = []; par2.resize(np, -2);
+        var q2: i64[>..] = [];
+        var cyc_end: i64 = -1;
+        for e in pe_off[entry]..pe_off[entry + 1] {
+            let w = pe_dst[e];
+            if p_cid[w] != FINAL { continue; }
+            if w == entry { cyc_end = entry; break; }
+            if par2[w] == -2 { par2[w] = entry; q2.push(w); }
+        }
+        var h2: i64 = 0;
+        while cyc_end < 0 && h2 < q2.len {
+            let u = q2[h2]; h2 += 1;
+            for e in pe_off[u]..pe_off[u + 1] {
+                let w = pe_dst[e];
+                if p_cid[w] != FINAL { continue; }
+                if w == entry { cyc_end = u; break; }
+                if par2[w] == -2 { par2[w] = u; q2.push(w); }
+            }
+        }
+        if cyc_end >= 0 && cyc_end != entry {
+            var crev: i64[>..] = [];
+            var cx = cyc_end;
+            while cx != entry { crev.push(p_state[cx]); cx = par2[cx]; }
+            var ci = crev.len - 1;
+            while ci >= 0 { trace.push(crev[ci]); ci -= 1; }
+        }
+        if output_format == 0 {
+            print("Error: LTL property ", lbl, " was violated.");
+            print("Error: The following behavior constitutes a counter-example:");
+            for t in 0..trace.len { print("State ", t + 1, ":"); print_state(trace[t]); }
+            print("Back to state ", back, ":");
+            print(generated, " states generated, ", nstates, " distinct states found.");
+        }
+        emit_verdict_and_exit(false, "tla/ltl/violated", str("LTL property ", lbl, " was violated."), 12);
+    }
+}
+
+fn live_check_ltl() {
+    for ltl in live_ltls { live_check_ltl_one(ltl); }
+}
+
+// ---------------------------------------------------------------- DTMC Probabilistic Checking
+fn live_check_prob() {
+    if live_probs.len == 0 { return; }
+    let n = s_fp.len;
+    if n == 0 || n_init == 0 { return; }
+    let m = g_dst.len;
+    // Normalize outgoing edge weights into transition probabilities
+    var e_prob: f64[>..] = [];
+    e_prob.resize(m, 0.0);
+    for s in 0..n {
+        var sum: f64 = 0.0;
+        for e in g_off[s]..g_off[s + 1] { sum += e_weight[e]; }
+        if sum > 0.0 {
+            for e in g_off[s]..g_off[s + 1] { e_prob[e] = e_weight[e] / sum; }
+        }
+    }
+    var cur_p: f64[>..] = [];
+    var nxt_p: f64[>..] = [];
+    var targ: bool[>..] = [];
+    var can_reach: bool[>..] = [];
+    for pq in live_probs {
+        targ.clear(); targ.resize(n, false);
+        for s in 0..n { targ[s] = ap_holds(s, pq.targ_ap); }
+        cur_p.clear(); cur_p.resize(n, 0.0);
+        for s in 0..n { if targ[s] { cur_p[s] = 1.0; } }
+        if pq.bound_steps >= 0 {
+            nxt_p.clear(); nxt_p.resize(n, 0.0);
+            for _ in 0..pq.bound_steps {
+                for s in 0..n {
+                    if targ[s] { nxt_p[s] = 1.0; continue; }
+                    var acc: f64 = 0.0;
+                    for e in g_off[s]..g_off[s + 1] { acc += e_prob[e] * cur_p[g_dst[e] as i64]; }
+                    nxt_p[s] = acc;
+                }
+                for s in 0..n { cur_p[s] = nxt_p[s]; }
+            }
+        } else {
+            // Unbounded reachability: Gauss-Seidel over states that can reach target
+            ctl_eval_ef(targ, can_reach);
+            for _ in 0..10000 {
+                var diff: f64 = 0.0;
+                for s in 0..n {
+                    if targ[s] || !can_reach[s] { continue; }
+                    var acc: f64 = 0.0;
+                    for e in g_off[s]..g_off[s + 1] { acc += e_prob[e] * cur_p[g_dst[e] as i64]; }
+                    let d = if acc > cur_p[s] { acc - cur_p[s] } else { cur_p[s] - acc };
+                    if d > diff { diff = d; }
+                    cur_p[s] = acc;
+                }
+                if diff < 1e-10 { break; }
+            }
+        }
+        var p_init = cur_p[0];
+        for s0 in 1..n_init {
+            if pq.op <= 1 { if cur_p[s0] > p_init { p_init = cur_p[s0]; } }
+            else { if cur_p[s0] < p_init { p_init = cur_p[s0]; } }
+        }
+        let ok = match pq.op {
+            0 => p_init < pq.threshold,
+            1 => p_init <= pq.threshold,
+            2 => p_init > pq.threshold,
+            _ => p_init >= pq.threshold,
+        };
+        let lbl = live_label(pq.label_off, pq.label_len);
+        if output_format == 0 {
+            print("Probabilistic check ", lbl, ": P = ", p_init, if ok { " (PASS)" } else { " (FAIL)" });
+        }
+        if !ok {
+            emit_verdict_and_exit(false, "tla/prob/violated", str("Probabilistic bound violated: ", lbl, " (computed P=", p_init, ")"), 12);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- master entry point
 fn live_check() {
-    assert(live_fair <= 32 && live_checks <= 32);
+    assert(live_fair <= 32);
     for i in 0..live_fair {
         let bit = (1 as u32) << (i as! u32);
         assert(((live_wf | live_sf | live_forbid) & bit) != 0);
     }
     live_build();
+    if live_ctls.len > 0 || live_probs.len > 0 { live_build_reverse(); }
     let n = s_fp.len;
-    comp_id.resize(n, -1);
-    reg.resize(n, 0);
-    t_idx.resize(n, 0);
-    t_low.resize(n, 0);
-    t_stamp.resize(n, 0);
-    t_on.resize(n, false);
-    for c in 0..live_checks {
-        let kind = live_kind[c];
-        for s in 0..n { reg[s] = 0; comp_id[s] = -1; }
-        var seeds: i64[>..] = [];
-        if kind == 1 { for s in 0..n { if marked(s, c) { seeds.push(s); } } }
-        else { for s in 0..n_init { seeds.push(s); } }
-        wl_nodes.clear();
-        wl_off.clear();
-        wl_off.push(0);
-        tarjan_run(c, 0, seeds);
-        var next_region: i64 = 1;
-        var next_comp: i64 = 1;
-        // the fair component whose smallest state is the earliest found: a short lasso
-        var best: i64[>..] = [];
-        var best_min: i64 = n;
-        while wl_off.len > 1 {
-            // the last component found
-            let hi = wl_off[wl_off.len - 1];
-            let lo = wl_off[wl_off.len - 2];
-            var mem: i64[>..] = [];
-            for k in lo..hi { mem.push(wl_nodes[k]); }
-            wl_nodes.resize(lo);
-            wl_off.pop();
-            let cid = next_comp;
-            next_comp += 1;
-            for s in mem { comp_id[s] = cid; }
-            var ok = true;
-            if kind == 0 {
-                ok = false;
-                for s in mem { if marked(s, c) { ok = true; } }
-            }
-            var refined = false;
-            if ok && live_fair > 0 {
-                // Single pass over the SCC accumulates taken/enabled bitmasks for all fairness actions.
-                var taken_m: u32 = 0;
-                var any_en: u32 = 0;
-                var all_en: u32 = ~live_forbid;
-                for s in mem {
-                    any_en |= g_enab[s];
-                    all_en &= g_enab[s];
-                    for e in g_off[s]..g_off[s + 1] {
-                        if comp_id[g_dst[e] as i64] == cid && usable(e) { taken_m |= e_bits[e]; }
-                    }
+    if live_checks > 0 {
+        comp_id.resize(n, -1);
+        reg.resize(n, 0);
+        t_idx.resize(n, 0);
+        t_low.resize(n, 0);
+        t_stamp.resize(n, 0);
+        t_on.resize(n, false);
+        for c in 0..live_checks {
+            let kind = live_kind[c];
+            for s in 0..n { reg[s] = 0; comp_id[s] = -1; }
+            var seeds: i64[>..] = [];
+            if kind == 1 { for s in 0..n { if marked(s, c) { seeds.push(s); } } }
+            else { for s in 0..n_init { seeds.push(s); } }
+            wl_nodes.clear();
+            wl_off.clear();
+            wl_off.push(0);
+            tarjan_run(c, 0, seeds);
+            var next_region: i64 = 1;
+            var next_comp: i64 = 1;
+            var best: i64[>..] = [];
+            var best_min: i64 = n;
+            while wl_off.len > 1 {
+                let hi = wl_off[wl_off.len - 1];
+                let lo = wl_off[wl_off.len - 2];
+                var mem: i64[>..] = [];
+                for k in lo..hi { mem.push(wl_nodes[k]); }
+                wl_nodes.resize(lo);
+                wl_off.pop();
+                let cid = next_comp;
+                next_comp += 1;
+                for s in mem { comp_id[s] = cid; }
+                var ok = true;
+                if kind == 0 {
+                    ok = false;
+                    for s in mem { if marked(s, c) { ok = true; } }
                 }
-                for i in 0..live_fair {
-                    if !ok || refined { break; }
-                    let bit = (1 as u32) << (i as! u32);
-                    if (live_forbid & bit) != 0 || (taken_m & bit) != 0 { continue; }
-                    if (live_wf & bit) != 0 {
-                        if (all_en & bit) != 0 { ok = false; }
-                    } else if (any_en & bit) != 0 {
-                        // SF: the states that enable the action are not on the cycle; look at what is left of the component
-                        let r = next_region;
-                        next_region += 1;
-                        var rest: i64[>..] = [];
-                        for s in mem {
-                            if (g_enab[s] & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
+                var refined = false;
+                if ok && live_fair > 0 {
+                    var taken_m: u32 = 0;
+                    var any_en: u32 = 0;
+                    var all_en: u32 = ~live_forbid;
+                    for s in mem {
+                        any_en |= g_enab[s];
+                        all_en &= g_enab[s];
+                        for e in g_off[s]..g_off[s + 1] {
+                            if comp_id[g_dst[e] as i64] == cid && usable(e) { taken_m |= e_bits[e]; }
                         }
-                        tarjan_run(c, r, rest);
-                        refined = true;
+                    }
+                    for i in 0..live_fair {
+                        if !ok || refined { break; }
+                        let bit = (1 as u32) << (i as! u32);
+                        if (live_forbid & bit) != 0 || (taken_m & bit) != 0 { continue; }
+                        if (live_wf & bit) != 0 {
+                            if (all_en & bit) != 0 { ok = false; }
+                        } else if (any_en & bit) != 0 {
+                            let r = next_region;
+                            next_region += 1;
+                            var rest: i64[>..] = [];
+                            for s in mem {
+                                if (g_enab[s] & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
+                            }
+                            tarjan_run(c, r, rest);
+                            refined = true;
+                        }
                     }
                 }
+                if ok && !refined {
+                    var lowest = n;
+                    for s in mem { if s < lowest { lowest = s; } }
+                    if lowest < best_min { best_min = lowest; best.clear(); best.append(mem); }
+                }
+                for s in mem { comp_id[s] = -1; }
             }
-            if ok && !refined {
-                var lowest = n;
-                for s in mem { if s < lowest { lowest = s; } }
-                if lowest < best_min { best_min = lowest; best.clear(); best.append(mem); }
-            }
-            for s in mem { comp_id[s] = -1; }
+            if best.len > 0 { live_print(best, c); }
         }
-        if best.len > 0 { live_print(best, c); }
     }
+    live_check_ctl();
+    live_check_ltl();
+    live_check_prob();
 }

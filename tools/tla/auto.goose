@@ -49,6 +49,25 @@ fn push_arg(buf: u8[>..]&, s: const u8[:]) {
     buf.push(0);
 }
 
+fn json_escape_into(out: u8[>..]&, s: const u8[:]) {
+    let hex = "0123456789abcdef";
+    out.push('"');
+    for c in s {
+        if c == '"' { out.append("\\\""); }
+        else if c == '\\' { out.append("\\\\"); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c < 32 {
+            out.append("\\u00");
+            out.push(hex[(c >> 4) as i64]);
+            out.push(hex[(c & 15) as i64]);
+        }
+        else { out.push(c); }
+    }
+    out.push('"');
+}
+
 fn find_sub(hay: const u8[:], needle: const u8[:]) -> i64 {
     if needle.len == 0 || needle.len > hay.len { return -1; }
     for i in 0..(hay.len - needle.len + 1) {
@@ -75,8 +94,15 @@ fn run_main(av: u8[:][:]) -> i64 {
     var budget_ms: i64 = 2000;
     var force_compile = false;
     var no_deadlock = false;
+    var exact_mode = false;
+    var por_mode = false;
+    var coverage_mode = false;
+    var check_coverage = false;
     var use_spacer = true;
     var spacer_rlimit: i64 = 500000;
+    var format_s: u8[>..] = [];
+    var trace_path: u8[>..] = [];
+    var trace_stutter_s: u8[>..] = [];
     var workers_s: u8[>..] = [];
     var lib_dir: u8[>..] = [];
     var tlc_arg: u8[>..] = [];
@@ -90,8 +116,16 @@ fn run_main(av: u8[:][:]) -> i64 {
         let a = av[i];
         if a == "--compile" { force_compile = true; i += 1; continue; }
         if a == "--no-deadlock" { no_deadlock = true; i += 1; continue; }
+        if a == "--exact" { exact_mode = true; i += 1; continue; }
+        if a == "--por" { por_mode = true; i += 1; continue; }
+        if a == "--coverage" { coverage_mode = true; i += 1; continue; }
+        if a == "--check-coverage" { coverage_mode = true; check_coverage = true; i += 1; continue; }
         if a == "--spacer" { use_spacer = true; i += 1; continue; }
         if a == "--no-spacer" { use_spacer = false; i += 1; continue; }
+        if a == "--format" && i + 1 < av.len { format_s.clear(); format_s.append(av[i + 1]); i += 2; continue; }
+        if a.len >= 9 && a[..9] == "--format=" { format_s.clear(); format_s.append(a[9..]); i += 1; continue; }
+        if a == "--trace" && i + 1 < av.len { trace_path.clear(); trace_path.append(av[i + 1]); i += 2; continue; }
+        if a == "--trace-max-stutter" && i + 1 < av.len { trace_stutter_s.clear(); trace_stutter_s.append(av[i + 1]); i += 2; continue; }
         if a == "--rlimit" && i + 1 < av.len {
             let v, ok = parse_int(av[i + 1]);
             if ok && v > 0 { spacer_rlimit = v; }
@@ -149,14 +183,25 @@ fn run_main(av: u8[:][:]) -> i64 {
         pick_bin(goose_arg, "build/goose", "goose", "goose", goose_bin);
     }
 
-    // Phase 0 (29A): Fast Z3 Spacer CHC safety pre-check. Skips BFS entirely when all
-    // invariants are proved safe (and spec has no temporal PROPERTIES), or passes
-    // `--skip-inv <mask>` to compiled BFS on partial proofs.
+    fn push_checker_flags(cmd: u8[>..]&) {
+        if workers_s.len > 0 { push_arg(cmd, "--workers"); push_arg(cmd, workers_s); }
+        if no_deadlock { push_arg(cmd, "--no-deadlock"); }
+        if exact_mode { push_arg(cmd, "--exact"); }
+        if por_mode { push_arg(cmd, "--por"); }
+        if check_coverage { push_arg(cmd, "--check-coverage"); } else if coverage_mode { push_arg(cmd, "--coverage"); }
+        if trace_path.len > 0 { push_arg(cmd, "--trace"); push_arg(cmd, trace_path); }
+        if trace_stutter_s.len > 0 { push_arg(cmd, "--trace-max-stutter"); push_arg(cmd, trace_stutter_s); }
+        if format_s.len > 0 { push_arg(cmd, "--format"); push_arg(cmd, format_s); }
+    }
+
+    // Phase 0 (29A + 31B): Fast Z3 prove (1/k-induction + CTI/BMC + Spacer CHC) pre-check.
+    // Skips BFS entirely when all invariants are proved safe (and spec has no temporal/CTL/prob/coverage),
+    // or passes `--skip-inv <mask>` to compiled BFS on partial proofs.
     var skip_inv_mask: i64 = 0;
-    if use_spacer {
+    if use_spacer && trace_path.len == 0 && !coverage_mode {
         var ccmd: u8[>..] = [];
         push_arg(ccmd, t2g_bin);
-        push_arg(ccmd, "--chc");
+        push_arg(ccmd, "--prove");
         push_arg(ccmd, spec_path);
         push_arg(ccmd, cfg_path);
         if lib_dir.len > 0 { push_arg(ccmd, lib_dir); }
@@ -171,30 +216,42 @@ fn run_main(av: u8[:][:]) -> i64 {
             var cdir: u8[>..] = [];
             fs::join(cdir, td, "tla_cache");
             let _ = fs::make_dirs(cdir);
-            var chc_path: u8[>..] = [];
-            fs::join(chc_path, cdir, str("chc_", pid(), ".smt2"));
-            if write_file(chc_path, cout) {
+            var prove_path: u8[>..] = [];
+            fs::join(prove_path, cdir, str("prove_", pid(), ".smt2"));
+            if write_file(prove_path, cout) {
                 var scmd: u8[>..] = [];
                 push_arg(scmd, goose_bin);
-                push_arg(scmd, "--tla-spacer");
-                push_arg(scmd, chc_path);
+                push_arg(scmd, "--tla-prove");
+                push_arg(scmd, prove_path);
                 push_arg(scmd, "--rlimit");
                 push_arg(scmd, str(spacer_rlimit));
                 var sout: u8[>..] = [];
                 var serr: u8[>..] = [];
                 let scode = exec_raw(scmd, "", "", 15000, sout, serr);
-                let _ = delete_file(chc_path);
+                let _ = delete_file(prove_path);
                 let mask_v, okm = parse_u64_after(sout, "mask=");
                 let safe_v, oks = parse_u64_after(sout, "safe=");
                 let dlock_ok = no_deadlock || (okd && dlock == 0);
                 if scode == 0 && okp && nprops == 0 && dlock_ok && oks && safe_v > 0 {
-                    print("Model checking completed (Z3 Spacer CHC). No error has been found.");
-                    print("  ", safe_v, " invariant(s) proved safe for all reachable states (BFS skipped).");
+                    if format_s == "json" {
+                        var j: u8[>..] = [];
+                        j.append("{\"verdict\":\"PASS\",\"tool\":\"tla-auto\",\"spec\":");
+                        json_escape_into(j, spec_path);
+                        format(j, ",\"method\":\"z3-prove\",\"proved\":", safe_v, ",\"items\":[]}");
+                        print(j);
+                    } else if format_s == "sarif" {
+                        print("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"tla-auto\",\"informationUri\":\"https://github.com/mvolkau-red/goose\",\"rules\":[]}},\"properties\":{\"verdict\":\"PASS\",\"method\":\"z3-prove\",\"proved\":", safe_v, "},\"results\":[]}]}");
+                    } else {
+                        print("Model checking completed (Z3 prove: 1/k-ind + Spacer CHC). No error has been found.");
+                        print("  ", safe_v, " invariant(s) proved safe for all reachable states (BFS skipped).");
+                    }
                     return 0;
                 }
                 if scode >= 0 && okm && mask_v > 0 {
                     skip_inv_mask = mask_v;
-                    eprint("[tla-auto] Z3 Spacer proved invariant mask=", skip_inv_mask, "; skipping in compiled BFS");
+                    if format_s.len == 0 || format_s == "text" {
+                        eprint("[tla-auto] Z3 proved invariant mask=", skip_inv_mask, "; skipping in compiled BFS");
+                    }
                 }
             }
         }
@@ -204,8 +261,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     if !force_compile && budget_ms > 0 {
         var cmd: u8[>..] = [];
         push_arg(cmd, tlc_bin);
-        if workers_s.len > 0 { push_arg(cmd, "--workers"); push_arg(cmd, workers_s); }
-        if no_deadlock { push_arg(cmd, "--no-deadlock"); }
+        push_checker_flags(cmd);
         push_arg(cmd, spec_path);
         push_arg(cmd, cfg_path);
         if lib_dir.len > 0 { push_arg(cmd, lib_dir); }
@@ -355,8 +411,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     // Phase 3: Run the compiled checker
     var rcmd: u8[>..] = [];
     push_arg(rcmd, bin_path);
-    if workers_s.len > 0 { push_arg(rcmd, "--workers"); push_arg(rcmd, workers_s); }
-    if no_deadlock { push_arg(rcmd, "--no-deadlock"); }
+    push_checker_flags(rcmd);
     var rout: u8[>..] = [];
     var rerr: u8[>..] = [];
     let rcode = exec_raw(rcmd, "", "", 0, rout, rerr);

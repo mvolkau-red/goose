@@ -148,6 +148,8 @@ Z3SessionPtr Z3SnapshotContracts(Ast &ast, Purity &purity, bool report, FILE *ms
 int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSummary *bce,
                       const Z3RunConfig &cfg);
 int Z3CheckChcFile(const char *path, unsigned rlimit, FILE *out);
+int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigned rlimit,
+                   const string &format, FILE *out);
 
 // Language server (tu_lsp.cpp)
 int RunLsp(const string &exe, const vector<string> &args);
