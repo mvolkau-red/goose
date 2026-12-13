@@ -1203,7 +1203,19 @@ inline void EvaluateComptimeNotes(Ast &ast, const ComptimeEnv &env) {
             return;
         }
         if (!n.expr_src.empty()) {
-            cands.push_back({ string(owner), string(n.name), n.expr_src, n.line });
+            string expr = n.expr_src;
+            // Allow bare qualified pure-fn notes with all-default params (e.g. `@spec::model`,
+            // `@spec::invariant`, `@spec::action`, `#gpu::kernel`) without requiring empty `()`.
+            if (n.args.empty() && expr.find('{') == string::npos && expr.find('(') == string::npos &&
+                expr.find('"') == string::npos && !ast.LookupGlobal(n.name, n.ns)) {
+                for (auto sf : ast.LookupFunctions(n.name, n.ns)) {
+                    if (!sf->ispure) continue;
+                    bool all_def = true;
+                    for (auto &p : sf->params) if (!p.defaultval) { all_def = false; break; }
+                    if (all_def) { expr += "()"; break; }
+                }
+            }
+            cands.push_back({ string(owner), string(n.name), std::move(expr), n.line });
             return;
         }
         if (!ast.StdlibFile(n.line.fileidx) && is_declared_head(n.name, n.ns, n.args)) {
@@ -2233,6 +2245,43 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
                 } else {
                     fprintf(stderr, "%s:%d: note: %s\n", f.c_str(), ln, msg.c_str());
                 }
+            } else if (cmd == "BADGE") {
+                auto t2 = line.find('\t', t1 + 1);
+                auto t3 = t2 == string::npos ? string::npos : line.find('\t', t2 + 1);
+                if (t2 == string::npos || t3 == string::npos) continue;
+                auto f = line.substr(t1 + 1, t2 - t1 - 1);
+                int ln = (int)strtol(line.substr(t2 + 1, t3 - t2 - 1).c_str(), nullptr, 10);
+                auto msg = UnescapeDirectiveField(string_view(line).substr(t3 + 1));
+                int fidx = find_file_idx(f);
+                if (fidx >= 0 && ln >= 1) MergeVerdictBadge(ast.spec_badges[fidx], ln, msg);
+            } else if (cmd == "BADGE_SYM") {
+                auto t2 = line.find('\t', t1 + 1);
+                if (t2 == string::npos) continue;
+                auto sym = line.substr(t1 + 1, t2 - t1 - 1);
+                auto msg = UnescapeDirectiveField(string_view(line).substr(t2 + 1));
+                Line loc {};
+                bool found_sym = false;
+                // Prefer exact qname match across structs/functions before non-stdlib leaf-name fallback.
+                for (auto st : ast.structs) {
+                    if (st->qname == sym) { loc = st->line; found_sym = true; break; }
+                }
+                if (!found_sym) {
+                    for (auto sf : ast.functions) {
+                        if (sf->qname == sym) { loc = sf->line; found_sym = true; break; }
+                    }
+                }
+                if (!found_sym) {
+                    for (auto st : ast.structs) {
+                        if (st->name == sym && !ast.StdlibFile(st->line.fileidx)) { loc = st->line; found_sym = true; break; }
+                    }
+                }
+                if (!found_sym) {
+                    for (auto sf : ast.functions) {
+                        if (sf->name == sym && !ast.StdlibFile(sf->line.fileidx)) { loc = sf->line; found_sym = true; break; }
+                    }
+                }
+                if (found_sym && loc.fileidx >= 0 && loc.line >= 1)
+                    MergeVerdictBadge(ast.spec_badges[loc.fileidx], loc.line, msg);
             } else if (cmd == "REQUIRES" || cmd == "ENSURES") {
                 auto t2 = line.find('\t', t1 + 1);
                 if (t2 == string::npos) continue;

@@ -43,6 +43,30 @@ pure fn bdim_x() -> u32 = 1
 pure fn bdim_y() -> u32 = 1
 fn workgroup_barrier() {}
 
+// Race-free, Z3/BCE bounds-checked GPU global atomic intrinsics (PTX 6.0 `atom.global.*` / `ld.global.cg.u64`;
+// CPU fallback implementations for single-threaded twin verification).
+fn atomic_cas_u64(buf: u64[:], idx: u32, expected: u64, desired: u64) -> u64 {
+    let old = buf[idx]
+    if old == expected { buf[idx] = desired }
+    return old
+}
+fn atomic_cas_u32(buf: u32[:], idx: u32, expected: u32, desired: u32) -> u32 {
+    let old = buf[idx]
+    if old == expected { buf[idx] = desired }
+    return old
+}
+fn atomic_add_u32(buf: u32[:], idx: u32, val: u32) -> u32 {
+    let old = buf[idx]
+    buf[idx] = old + val
+    return old
+}
+fn atomic_or_u32(buf: u32[:], idx: u32, val: u32) -> u32 {
+    let old = buf[idx]
+    buf[idx] = old | val
+    return old
+}
+fn atomic_load_u64(buf: const u64[:], idx: u32) -> u64 = buf[idx]
+
 // Linear GPU handles (enforced statically at compile time: no VRAM leaks, no unawaited DMA).
 sealed struct DeviceContext {
     dev:         i32,
@@ -286,6 +310,57 @@ trusted fn await_download_i32(p: linear PendingDownload<i32>, dst: i32[:]) -> li
     let buf = GpuBuf<i32> { dptr: p.dptr, len: p.len, bytes: p.bytes }
     let _ .= p
     return buf, Synced {}
+}
+
+trusted fn await_download_u64(p: linear PendingDownload<u64>, dst: u64[:]) -> linear GpuBuf<u64>, Synced {
+    let rc = cuda_rt::event_sync(p.event)
+    cuda_rt::event_destroy(p.event)
+    if rc != 0 {
+        cuda_rt::staging_free(p.staging)
+        assert(false)
+    }
+    let fc = cuda_rt::staging_finish_u64(p.staging, p.bytes, dst)
+    assert(fc == 0)
+    let buf = GpuBuf<u64> { dptr: p.dptr, len: p.len, bytes: p.bytes }
+    let _ .= p
+    return buf, Synced {}
+}
+
+// Fast GPU-resident buffer zero/fill & borrowed small-slice transfers (keeps `linear GpuBuf` resident in VRAM).
+trusted fn memset_u32<T>(ctx: const DeviceContext&, buf: const GpuBuf<T>&, val: u32) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && (buf.bytes % 4) == 0)
+    assert(cuda_rt::memset_u32(buf.dptr, val, buf.bytes / 4, ctx.stream) == 0)
+}
+
+trusted fn upload_slice<T>(ctx: const DeviceContext&, buf: const GpuBuf<T>&, src: const T[:]) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && src.len <= buf.len)
+    if src.len == 0 { return }
+    let stg = cuda_rt::htod_async_staged(buf.dptr, bytes_of(src), ctx.stream)
+    assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
+    cuda_rt::staging_free(stg)
+}
+
+trusted fn readback_u32s(ctx: const DeviceContext&, buf: const GpuBuf<u32>&, dst: u32[:]) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && dst.len <= buf.len)
+    if dst.len == 0 { return }
+    assert(cuda_rt::dtoh_sync_u32(buf.dptr, dst, ctx.stream) == 0)
+}
+
+trusted fn readback_u64s(ctx: const DeviceContext&, buf: const GpuBuf<u64>&, dst: u64[:]) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && dst.len <= buf.len)
+    if dst.len == 0 { return }
+    let nb = dst.len * 8
+    let stg = cuda_rt::dtoh_async_staged(buf.dptr, nb, ctx.stream)
+    assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
+    assert(cuda_rt::staging_finish_u64(stg, nb, dst) == 0)
+}
+
+trusted fn write_u64_at(ctx: const DeviceContext&, buf: const GpuBuf<u64>&, idx: i64, val: u64) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && idx >= 0 && idx < buf.len)
+    let one: u64[1] = [val]
+    let stg = cuda_rt::htod_async_staged(buf.dptr + ((idx * 8) as u64), bytes_of(one[..]), ctx.stream)
+    assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
+    cuda_rt::staging_free(stg)
 }
 
 trusted fn load_ptx(ctx: const DeviceContext&, ptx: const u8[:], entry: const u8[:]) -> linear Kernel, bool {

@@ -2929,6 +2929,8 @@ int Main(int argc, char **argv) {
                                contracts_require_proved, contracts_off, verdict, verdict_format, msgs };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
             st.z3_ms = ms_since(t_z3);
+        } else if (!ast.spec_badges.empty()) {
+            ast.SaveSpecBadges();
         }
         // Phase 28B/28C: verify GPU kernels abortfree + emit PTX/GLSL/SPIR-V/reduce blobs.
         bool has_gpu = !ast.gpu_reqs.empty();

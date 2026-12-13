@@ -1346,7 +1346,9 @@ struct ContractProver {
                 auto want = [&](const Node *nd) { return bounds == 1 || (hot && hot->count(nd)); };
                 if (auto ix = Is<Index>(x); ix && !ix->nobc && CanLenObj(ix->obj) && want(ix)) { found = true; return; }
                 if (auto se = Is<SliceExpr>(x); se && !se->nobc && CanLenObj(se->obj) && want(se)) { found = true; return; }
-                if (auto cl = Is<Call>(x); cl && !cl->nobc && (cl->builtin == B_POP || cl->builtin == B_POP_N) && want(cl)) {
+                if (auto cl = Is<Call>(x); cl && !cl->nobc &&
+                    ((cl->builtin == B_POP || cl->builtin == B_POP_N) ||
+                     (cl->builtin < 0 && cl->spec && Ast::IsGpuAtomic(cl->spec->sf))) && want(cl)) {
                     found = true;
                     return;
                 }
@@ -1650,6 +1652,21 @@ struct ContractProver {
                         auto v = Fresh(srct, "gpu_coord");
                         if (v) gpu_coords[key] = v;
                         return v;
+                    }
+                    if (Ast::IsGpuAtomic(call->spec->sf) && call->args.size() >= 2) {
+                        vector<Z3_ast> aav;
+                        for (auto a : call->args) aav.push_back(E(a));
+                        if (!call->nobc) {
+                            auto len = LenOfExpr(call->args[0]);
+                            auto idx = To64(aav[1], call->args[1]);
+                            if (len && IsBv(idx)) {
+                                auto in = And(Z3_mk_bvsge(c, idx, Z3_mk_int64(c, 0, Z3_get_sort(c, idx))),
+                                              Z3_mk_bvslt(c, idx, len));
+                                ProveBound(call, call->nobc, in, idxtotal, idxproved);
+                                st.pc.push_back(in);
+                            }
+                        }
+                        return Fresh(srct, "gpu_atom");
                     }
                 }
                 Site site;
@@ -3796,17 +3813,12 @@ struct ContractProver {
     void SaveVerdictBadges() {
         for (size_t fi = 0; fi < ast.sources.size(); fi++) {
             if (ast.StdlibFile((int)fi) || !ast.sources[fi].second) continue;
-            auto path = Z3VerdictCachePath(ast.sources[fi].first);
-            if (path.empty()) continue;
-            auto it = file_badges.find((int)fi);
-            if (it == file_badges.end() || it->second.empty()) {
-                std::error_code ec;
-                filesystem::remove(filesystem::path(path), ec);
-                continue;
+            map<int, string> merged;
+            if (auto it = file_badges.find((int)fi); it != file_badges.end()) merged = it->second;
+            if (auto sit = ast.spec_badges.find((int)fi); sit != ast.spec_badges.end()) {
+                for (auto &[ln, badge] : sit->second) MergeVerdictBadge(merged, ln, badge);
             }
-            string body = cat("#hash ", Hex16(*ast.sources[fi].second), "\n");
-            for (auto &[ln, badge] : it->second) Append(body, ln, "\t", badge, "\n");
-            WriteFileAtomic(path, body);
+            WriteVerdictBadgeFile(ast.sources[fi].first, *ast.sources[fi].second, merged);
         }
     }
 

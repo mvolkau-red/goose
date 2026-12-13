@@ -15,6 +15,7 @@ namespace goose {
 // constructors below, so cloning an already-checked tree yields a clean one.
 
 GOOSE_IMPL Node *Node::Clone(Ast &ast) const {
+    if (auto u = Is<Unary>(this); u && u->synth) return u->child->Clone(ast);
     auto ctx = ast.expansionclone;
     if (ctx) {
         if (++*ctx->size > ExpansionClone::MAXNODES)

@@ -353,6 +353,35 @@ inline string Z3VerdictCachePath(const string &filepath) {
     return cat(base, "/verdicts/", Hex16(norm), ".txt");
 }
 
+// Sanitizes a badge label (no control bytes / tabs / newlines / DEL) and appends it deduplicated.
+inline void MergeVerdictBadge(map<int, string> &lines, int ln, string_view raw) {
+    string clean;
+    clean.reserve(raw.size());
+    for (unsigned char c : raw) clean.push_back((c < 0x20 || c == 0x7F) ? ' ' : (char)c);
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    size_t lead = 0;
+    while (lead < clean.size() && clean[lead] == ' ') lead++;
+    if (lead > 0) clean.erase(0, lead);
+    if (clean.empty()) return;
+    auto &slot = lines[ln];
+    if (slot.empty()) slot = std::move(clean);
+    else if (slot.find(clean) == string::npos) Append(slot, " · ", clean);
+}
+
+inline void WriteVerdictBadgeFile(const string &src_path, const string &src_text,
+                                  const map<int, string> &lines) {
+    auto path = Z3VerdictCachePath(src_path);
+    if (path.empty()) return;
+    if (lines.empty()) {
+        std::error_code ec;
+        filesystem::remove(filesystem::path(path), ec);
+        return;
+    }
+    string body = cat("#hash ", Hex16(src_text), "\n");
+    for (auto &[ln, badge] : lines) Append(body, ln, "\t", badge, "\n");
+    WriteFileAtomic(path, body);
+}
+
 using SourceProvider = function<const string *(const string &path)>;
 
 // 8-byte lazily-allocated vector for cold AST fields (saves 16B/field vs std::vector).

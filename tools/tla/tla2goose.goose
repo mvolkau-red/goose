@@ -2834,6 +2834,7 @@ fn main() {
     var contracts_mode = false;
     var chc_mode = false;
     var prove_mode = false;
+    var lift_mode = false;
     loop {
         if av.len > a0 && av[a0] == "--contracts" {
             contracts_mode = true;
@@ -2847,6 +2848,11 @@ fn main() {
         }
         if av.len > a0 && av[a0] == "--prove" {
             prove_mode = true;
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 && av[a0] == "--lift" {
+            lift_mode = true;
             a0 += 1;
             continue;
         }
@@ -2880,7 +2886,7 @@ fn main() {
         }
         break;
     }
-    if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
+    if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove|--lift] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
     var libs: u8[>..] = [];
     for i in a0 + 2..av.len { libs.append(av[i]); libs.push(' '); }
     cmd_mode = true;   // an error goes to standard output with exit 2 (cgtlc.sh and tests.py read it), not to a compiler
@@ -2894,6 +2900,10 @@ fn main() {
     }
     if prove_mode {
         tla2goose_emit_prove(av[a0], av[a0 + 1], libs);
+        return;
+    }
+    if lift_mode {
+        tla2goose_emit_lift(av[a0], av[a0 + 1], libs);
         return;
     }
     tla2goose_compile(av[a0], av[a0 + 1], libs);
@@ -4069,6 +4079,1308 @@ fn tla2goose_emit_chc(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         format(cbuf, "(query bad_", i, ")\n");
     }
     emit(cbuf);
+}
+
+// ---------------------------------------------------------------- --lift (TLA+ / PlusCal -> Native Goose `@spec`)
+let LV_BOOL     = 0;
+let LV_INT      = 1;
+let LV_ARR_BOOL = 2;
+let LV_ARR_INT  = 3;
+let LV_MASK     = 4;
+
+struct LiftEnv {
+    up:   i64,
+    off:  i64,
+    len:  i64,
+    kind: i64, // 0 = scalar/int, 1 = bool, 2 = tuple binder
+}
+
+var l_vk:       i64[>..]     = [];  // per-var LV_* kind
+var l_vdom:     i64[>..]     = [];  // per-var domain V_SET id (for LV_ARR_*)
+var l_vt_off:   i64[>..]     = [];  // per-var start offset in l_vt_doms (for LV_MASK tuple/scalar universe)
+var l_vt_len:   i64[>..]     = [];  // per-var arity in l_vt_doms (1 for scalar set, k for k-tuple set)
+var l_vt_doms:  i64[>..]     = [];  // component V_SET value ids for bitmask universes
+var l_strs:     i64[>..]     = [];  // deduplicated V_STR / V_MVAL value ids
+var l_envs:     LiftEnv[>..] = [];  // parent-linked lexical binder environments
+var l_bnames:   u8[>..]      = [];  // binder Goose expression names
+var l_assigned: bool[>..]    = [];  // per-var assignment tracking in lift_emit_act_seq
+var l_vis_defs: bool[>..]    = [];
+var l_tmp:      i64          = 0;
+var l_primed:   bool         = false;
+
+fn lift_tmp() -> i64 { l_tmp += 1; return l_tmp; }
+
+fn lift_push_env(up: i64, nm: const u8[:], kd: i64) -> i64 {
+    let id = l_envs.len;
+    l_envs.push(LiftEnv { up: up, off: l_bnames.len, len: nm.len, kind: kd });
+    l_bnames.append(nm);
+    return id;
+}
+
+fn lift_env_at(env: i64, hops: i64) -> i64 {
+    var e = env;
+    var h = hops;
+    while h > 0 && e >= 0 {
+        e = l_envs[e].up;
+        h -= 1;
+    }
+    return e;
+}
+
+fn lift_binder_name(env: i64, hops: i64) -> const u8[:] {
+    let e = lift_env_at(env, hops);
+    assert(e >= 0);
+    return l_bnames[l_envs[e].off..l_envs[e].off + l_envs[e].len];
+}
+
+fn lift_same_mask_univ(a: i64, b: i64) -> bool {
+    if a < 0 || a >= nv || b < 0 || b >= nv { return false; }
+    if l_vk[a] != LV_MASK || l_vk[b] != LV_MASK { return false; }
+    if l_vt_len[a] <= 0 || l_vt_len[a] != l_vt_len[b] { return false; }
+    for i in 0..l_vt_len[a] {
+        if l_vt_doms[l_vt_off[a] + i] != l_vt_doms[l_vt_off[b] + i] { return false; }
+    }
+    return true;
+}
+
+// Computes the bitmask of `u` elements inside 1D mask universe `univ`.
+fn lift_mask_allowed_bits(u: i64, univ: i64) -> u64 {
+    var mask: u64 = 0;
+    for ui in 0..vlen(univ) {
+        let ev = velem(univ, ui);
+        for ji in 0..vlen(u) {
+            if velem(u, ji) == ev {
+                mask |= (1 as u64) << (ui as! u64);
+                break;
+            }
+        }
+    }
+    return mask;
+}
+
+fn lift_str_id(v: i64) -> i64 {
+    for i in 0..l_strs.len { if l_strs[i] == v { return i; } }
+    l_strs.push(v);
+    return l_strs.len - 1;
+}
+
+fn lift_append_san_ident(out: u8[>..]&, s: const u8[:]) {
+    if s.len == 0 { out.append("X"); return; }
+    for i in 0..s.len {
+        let ch = s[i];
+        if is_id_char(ch) { out.push(ch); } else { out.push('_'); }
+    }
+}
+
+fn lift_append_str_const(out: u8[>..]&, v: i64) {
+    let sid = lift_str_id(v);
+    out.append("S_");
+    let raw = sbytes[vh[v].off..vh[v].off + vh[v].len];
+    lift_append_san_ident(out, raw);
+    format(out, "_", sid);
+}
+
+// Checks if `dom` (a V_SET) is a contiguous integer range `lo..lo+n-1`; returns `(is_contig, lo)`.
+fn lift_dom_contig(dom: i64) -> bool, i64 {
+    let n = vlen(dom);
+    if n <= 0 { return false, 0; }
+    if vk(velem(dom, 0)) != V_INT { return false, 0; }
+    let lo = vh[velem(dom, 0)].off;
+    for i in 1..n {
+        let e = velem(dom, i);
+        if vk(e) != V_INT || vh[e].off != lo + i { return false, 0; }
+    }
+    return true, lo;
+}
+
+fn lift_set_is_bool(s: i64) -> bool {
+    if vk(s) != V_SET || vlen(s) == 0 { return false; }
+    for i in 0..vlen(s) { if vk(velem(s, i)) != V_BOOL { return false; } }
+    return true;
+}
+
+fn lift_emit_val_const(out: u8[>..]&, v: i64) {
+    let kd = vk(v);
+    if kd == V_BOOL { out.append(if v == v_true { "true" } else { "false" }); return; }
+    if kd == V_INT {
+        if vh[v].off < 0 { format(out, "(", vh[v].off, ")"); }
+        else { format(out, vh[v].off); }
+        return;
+    }
+    if kd == V_STR || kd == V_MVAL { lift_append_str_const(out, v); return; }
+    if kd == V_SET && vlen(v) == 0 { out.append("0"); return; }
+    fail(0, "--lift: unsupported constant value");
+}
+
+// Emits an index expression `0..vlen(dom)-1` mapping Goose `i64` expression `kexpr` into `dom`.
+fn lift_emit_dom_index_str(out: u8[>..]&, dom: i64, kexpr: const u8[:]) {
+    let contig, lo = lift_dom_contig(dom);
+    if contig {
+        if lo == 0 { format(out, "(", kexpr, ")"); }
+        else { format(out, "((", kexpr, ") - ", lo, ")"); }
+        return;
+    }
+    out.append("(match ");
+    out.append(kexpr);
+    out.append(" { ");
+    for i in 0..vlen(dom) {
+        lift_emit_val_const(out, velem(dom, i));
+        format(out, " => ", i, ", ");
+    }
+    out.append("_ => -1 })");
+}
+
+fn lift_strip(n: i64) -> i64 {
+    var t = n;
+    loop {
+        if nodes[t].k == N_SUBST { t = nodes[t].a; }
+        else if nodes[t].k == N_DEF { t = defs[nodes[t].a].body; }
+        else { break; }
+    }
+    return t;
+}
+
+// Scans `Init` and `TypeOK` / `invariants` to infer concrete Goose types for every variable.
+recursive fn lift_scan_init(n: i64) {
+    let t = lift_strip(n);
+    let nd = nodes[t];
+    if nd.k == N_AND || nd.k == N_OR { for i in 0..nd.n { lift_scan_init(kid(t, i)); } return; }
+    if nd.k == N_EXISTS { lift_scan_init(nd.a); return; }
+    if nd.k == N_EQ || nd.k == N_IN {
+        let v = var_of(nd.a);
+        if v < 0 || v >= nv { return; }
+        let rhs = lift_strip(nd.b);
+        if nd.k == N_EQ && (nodes[rhs].k == N_CONSTV || nodes[rhs].k == N_NUM) {
+            let cv = nodes[rhs].a;
+            if vk(cv) == V_BOOL { l_vk[v] = LV_BOOL; }
+            else if vk(cv) == V_INT || vk(cv) == V_STR || vk(cv) == V_MVAL { l_vk[v] = LV_INT; }
+            else if vk(cv) == V_SET && vlen(cv) == 0 { l_vk[v] = LV_MASK; }
+            else if vk(cv) == V_FUN && vlen(cv) > 0 {
+                let mark = tmp.len;
+                let npairs = vlen(cv) / 2;
+                var all_bool = true;
+                for i in 0..npairs {
+                    tmp.push(velem(cv, 2 * i));
+                    if vk(velem(cv, 2 * i + 1)) != V_BOOL { all_bool = false; }
+                }
+                let dset = mk_set(mark);
+                l_vk[v] = if all_bool { LV_ARR_BOOL } else { LV_ARR_INT };
+                l_vdom[v] = dset;
+            }
+        } else if nd.k == N_EQ && nodes[rhs].k == N_FUNC && nodes[rhs].n == 1 {
+            let b = kid(rhs, 0);
+            if is_static(nodes[b].b, -1) && !infinite_set(nodes[b].b) {
+                let dset = fold(nodes[b].b, -1);
+                if vk(dset) == V_SET && vlen(dset) > 0 {
+                    let body = lift_strip(nodes[rhs].a);
+                    let is_b = (nodes[body].k == N_CONSTV || nodes[body].k == N_NUM) && vk(nodes[body].a) == V_BOOL;
+                    l_vk[v] = if is_b { LV_ARR_BOOL } else { LV_ARR_INT };
+                    l_vdom[v] = dset;
+                }
+            }
+        } else if nd.k == N_EQ && nodes[rhs].k == N_SETENUM && nodes[rhs].n == 0 {
+            l_vk[v] = LV_MASK;
+        } else if nd.k == N_IN && is_static(rhs, -1) && !infinite_set(rhs) {
+            let sv = fold(rhs, -1);
+            if lift_set_is_bool(sv) { l_vk[v] = LV_BOOL; }
+        }
+    }
+}
+
+recursive fn lift_scan_type_inv(n: i64) {
+    let t = lift_strip(n);
+    let nd = nodes[t];
+    if nd.k == N_AND { for i in 0..nd.n { lift_scan_type_inv(kid(t, i)); } return; }
+    if nd.k == N_IN {
+        let v = var_of(nd.a);
+        if v >= 0 && v < nv {
+            let rhs = lift_strip(nd.b);
+            if nodes[rhs].k == N_FUNCSET && l_vdom[v] < 0 && is_static(nodes[rhs].a, -1) && !infinite_set(nodes[rhs].a) {
+                let dset = fold(nodes[rhs].a, -1);
+                if vk(dset) == V_SET && vlen(dset) > 0 {
+                    var is_b = false;
+                    if is_static(nodes[rhs].b, -1) && !infinite_set(nodes[rhs].b) {
+                        let rset = fold(nodes[rhs].b, -1);
+                        is_b = lift_set_is_bool(rset);
+                    }
+                    l_vk[v] = if is_b { LV_ARR_BOOL } else { LV_ARR_INT };
+                    l_vdom[v] = dset;
+                }
+            } else if nodes[rhs].k == N_SUBSET && l_vt_len[v] == 0 && is_static(nodes[rhs].a, -1) && !infinite_set(nodes[rhs].a) {
+                let u = fold(nodes[rhs].a, -1);
+                if vk(u) == V_SET && vlen(u) > 0 && vlen(u) <= 64 {
+                    l_vk[v] = LV_MASK;
+                    l_vt_off[v] = l_vt_doms.len;
+                    l_vt_len[v] = 1;
+                    l_vt_doms.push(u);
+                }
+            } else if l_vk[v] == LV_INT && l_vdom[v] < 0 && l_vt_len[v] == 0 && is_static(rhs, -1) && !infinite_set(rhs) {
+                let sv = fold(rhs, -1);
+                if lift_set_is_bool(sv) { l_vk[v] = LV_BOOL; }
+            }
+        }
+        return;
+    }
+    if nd.k == N_SUBEQ {
+        let v = var_of(nd.a);
+        if v >= 0 && v < nv && l_vt_len[v] == 0 && is_static(nd.b, -1) && !infinite_set(nd.b) {
+            let u = fold(nd.b, -1);
+            if vk(u) == V_SET && vlen(u) > 0 && vlen(u) <= 64 {
+                l_vk[v] = LV_MASK;
+                l_vt_off[v] = l_vt_doms.len;
+                l_vt_len[v] = 1;
+                l_vt_doms.push(u);
+            }
+        }
+        return;
+    }
+    // `\A ev \in s : ev[1] \in D1 /\ ev[2] \in D2 /\ ...` infers tuple bitmask universe!
+    if nd.k == N_FORALL && nd.n == 1 {
+        let b = kid(t, 0);
+        if nodes[b].c != 0 { return; }
+        let v = var_of(nodes[b].b);
+        if v >= 0 && v < nv && l_vk[v] == LV_MASK && l_vt_len[v] == 0 {
+            var comps: i64[>..] = [];
+            comps.resize(8, -1);
+            var max_c: i64 = 0;
+            let body = lift_strip(nd.a);
+            if nodes[body].k == N_AND {
+                for ci in 0..nodes[body].n {
+                    let cj = lift_strip(kid(body, ci));
+                    if nodes[cj].k == N_IN {
+                        let lhs = lift_strip(nodes[cj].a);
+                        if nodes[lhs].k == N_INDEX && nodes[lift_strip(nodes[lhs].a)].k == N_BOUND &&
+                           nodes[lift_strip(nodes[lhs].a)].b == 0 && (nodes[lift_strip(nodes[lhs].b)].k == N_CONSTV || nodes[lift_strip(nodes[lhs].b)].k == N_NUM) {
+                            let kv = nodes[lift_strip(nodes[lhs].b)].a;
+                            if vk(kv) == V_INT {
+                                let idx = vh[kv].off;
+                                if idx >= 1 && idx <= 8 && is_static(nodes[cj].b, -1) && !infinite_set(nodes[cj].b) {
+                                    let dset = fold(nodes[cj].b, -1);
+                                    if vk(dset) == V_SET && vlen(dset) > 0 {
+                                        comps[idx - 1] = dset;
+                                        if idx > max_c { max_c = idx; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if max_c > 0 {
+                var prod: i64 = 1;
+                var all_ok = true;
+                for ci in 0..max_c {
+                    if comps[ci] < 0 { all_ok = false; break; }
+                    prod *= vlen(comps[ci]);
+                }
+                if all_ok && prod <= 64 {
+                    l_vt_off[v] = l_vt_doms.len;
+                    l_vt_len[v] = max_c;
+                    for ci in 0..max_c { l_vt_doms.push(comps[ci]); }
+                }
+            }
+        }
+    }
+}
+
+// Pre-scans the entire AST to register all string constants so they can be emitted at top of file.
+recursive fn lift_collect_strs(n: i64) {
+    if n < 0 || n >= nodes.len { return; }
+    let nd = nodes[n];
+    if nd.k == N_CONSTV || nd.k == N_NUM {
+        let cv = nd.a;
+        let kd = vk(cv);
+        if kd == V_STR || kd == V_MVAL { let _ = lift_str_id(cv); }
+        else if kd == V_SET || kd == V_FUN {
+            for i in 0..vlen(cv) {
+                let e = velem(cv, i);
+                if vk(e) == V_STR || vk(e) == V_MVAL { let _ = lift_str_id(e); }
+            }
+        }
+        return;
+    }
+    if nd.k == N_SUBST { lift_collect_strs(nd.a); return; }
+    if nd.k == N_DEF {
+        if nd.a >= 0 && nd.a < l_vis_defs.len && !l_vis_defs[nd.a] {
+            l_vis_defs[nd.a] = true;
+            lift_collect_strs(defs[nd.a].body);
+        }
+        return;
+    }
+    if nd.k == N_APPLY {
+        for i in 0..nd.n { lift_collect_strs(kid(n, i)); }
+        if nd.a >= 0 && nd.a < l_vis_defs.len && !l_vis_defs[nd.a] {
+            l_vis_defs[nd.a] = true;
+            lift_collect_strs(defs[nd.a].body);
+        }
+        return;
+    }
+    if nd.k != N_LAMBDA && nd.k != N_LETDEF && !(nd.k == N_BINDER && nd.c == 1) {
+        for i in 0..nd.n { lift_collect_strs(kid(n, i)); }
+    }
+    if a_ref(n) { lift_collect_strs(nd.a); }
+    if b_ref(nd.k) { lift_collect_strs(nd.b); }
+    if nd.k == N_IF { lift_collect_strs(nd.c); }
+}
+
+// Emits `bit_<var>(c0, ...)` call for a tuple/scalar element of mask variable `v`.
+recursive fn lift_emit_mask_bit(out: u8[>..]&, v: i64, elem_n: i64, env: i64) {
+    let t = lift_strip(elem_n);
+    let nd = nodes[t];
+    let arity = l_vt_len[v];
+    format(out, "bit_", name_text(var_names[v]), "(");
+    if arity > 1 && nd.k == N_TUPLE && nd.n == arity {
+        for i in 0..arity {
+            if i > 0 { out.append(", "); }
+            lift_emit_expr(out, kid(t, i), env);
+        }
+    } else if arity == 1 {
+        lift_emit_expr(out, t, env);
+    } else {
+        fail(nd.line, "--lift: mask element does not match bitmask arity");
+    }
+    out.push(')');
+}
+
+fn lift_emit_for_dom(out: u8[>..]&, bvar: const u8[:], dom: i64) {
+    if vlen(dom) == 0 {
+        format(out, "for ", bvar, " in 0..0 {\n");
+        return;
+    }
+    let contig, lo = lift_dom_contig(dom);
+    if contig {
+        format(out, "for ", bvar, " in ", lo, "..", lo + vlen(dom), " {\n");
+        return;
+    }
+    let arr_t = lift_tmp();
+    let ety = if lift_set_is_bool(dom) { "bool" } else { "i64" };
+    format(out, "let _d", arr_t, ": ", ety, "[", vlen(dom), "] = [");
+    for i in 0..vlen(dom) {
+        if i > 0 { out.append(", "); }
+        lift_emit_val_const(out, velem(dom, i));
+    }
+    format(out, "];\nfor ", bvar, " in _d", arr_t, " {\n");
+}
+
+// Emits a multi-binder quantifier (`\A` or `\E`) as a block expression returning `bool`.
+recursive fn lift_emit_quant(out: u8[>..]&, qn: i64, is_all: bool, env: i64) {
+    let nd = nodes[qn];
+    let rv = lift_tmp();
+    format(out, "(if true { var _q", rv, " = ", if is_all { "true" } else { "false" }, ";\n");
+    var is_loop: bool[32] = [false; 32];
+    var n_closes: i64 = 0;
+    var cur_env = env;
+    for i in 0..nd.n {
+        let b = kid(qn, i);
+        if nodes[b].c == 1 { fail(nodes[b].line, "--lift: tuple binders not supported"); }
+        let dom_n = lift_strip(nodes[b].b);
+        let mv = var_of(dom_n);
+        if mv >= 0 && mv < nv && l_vk[mv] == LV_MASK && l_vt_len[mv] > 0 {
+            let arity = l_vt_len[mv];
+            let pfx_id = lift_tmp();
+            for ci in 0..arity {
+                {
+                    let cname = str("_b", pfx_id, "_", ci);
+                    lift_emit_for_dom(out, cname[..], l_vt_doms[l_vt_off[mv] + ci]);
+                }
+                if n_closes < 32 { is_loop[n_closes] = true; }
+                n_closes += 1;
+            }
+            let bt = lift_tmp();
+            format(out, "let _bt", bt, " = bit_", name_text(var_names[mv]), "(");
+            for ci in 0..arity {
+                if ci > 0 { out.append(", "); }
+                format(out, "_b", pfx_id, "_", ci);
+            }
+            format(out, ");\nif _bt", bt, " < 64 && (((", if l_primed { "nxt." } else { "cur." },
+                   name_text(var_names[mv]), " >> _bt", bt, ") & 1) != 0) {\n");
+            if n_closes < 32 { is_loop[n_closes] = false; }
+            n_closes += 1;
+            if arity == 1 {
+                let b0 = str("_b", pfx_id, "_0");
+                cur_env = lift_push_env(cur_env, b0[..], if lift_set_is_bool(l_vt_doms[l_vt_off[mv]]) { 1 } else { 0 });
+            } else {
+                let pfx = str("_b", pfx_id);
+                cur_env = lift_push_env(cur_env, pfx[..], 2);
+            }
+        } else if is_static(dom_n, -1) && !infinite_set(dom_n) {
+            let dset = fold(dom_n, -1);
+            if vk(dset) != V_SET { fail(nodes[b].line, "--lift: quantifier domain must be a set"); }
+            let bid = lift_tmp();
+            {
+                let bn = str("_b", bid);
+                lift_emit_for_dom(out, bn[..], dset);
+                cur_env = lift_push_env(cur_env, bn[..], if lift_set_is_bool(dset) { 1 } else { 0 });
+            }
+            if n_closes < 32 { is_loop[n_closes] = true; }
+            n_closes += 1;
+        } else {
+            fail(nodes[b].line, "--lift: unsupported dynamic quantifier domain");
+        }
+    }
+    if is_all {
+        out.append("if !(");
+        lift_emit_expr(out, nd.a, cur_env);
+        format(out, ") { _q", rv, " = false; break; }\n");
+    } else {
+        out.append("if (");
+        lift_emit_expr(out, nd.a, cur_env);
+        format(out, ") { _q", rv, " = true; break; }\n");
+    }
+    var ci = n_closes - 1;
+    while ci >= 0 {
+        out.append("}\n");
+        if ci > 0 && ci - 1 < 32 && is_loop[ci - 1] {
+            if is_all { format(out, "if !_q", rv, " { break; }\n"); }
+            else { format(out, "if _q", rv, " { break; }\n"); }
+        }
+        ci -= 1;
+    }
+    format(out, "_q", rv, " } else { false })");
+}
+
+recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
+    let t = lift_strip(n);
+    let nd = nodes[t];
+    if nd.k == N_CONSTV || nd.k == N_NUM { lift_emit_val_const(out, nd.a); return; }
+    if nd.k == N_VAR {
+        format(out, if l_primed { "nxt." } else { "cur." }, name_text(var_names[nd.a]));
+        return;
+    }
+    if nd.k == N_PRIME {
+        let saved = l_primed;
+        l_primed = true;
+        lift_emit_expr(out, nd.a, env);
+        l_primed = saved;
+        return;
+    }
+    if nd.k == N_BOUND || nd.k == N_AT {
+        out.append(lift_binder_name(env, nd.b));
+        return;
+    }
+    if nd.k == N_NOT { out.append("!("); lift_emit_expr(out, nd.a, env); out.push(')'); return; }
+    if nd.k == N_AND {
+        out.push('(');
+        for i in 0..nd.n {
+            if i > 0 { out.append(" && "); }
+            lift_emit_expr(out, kid(t, i), env);
+        }
+        out.push(')');
+        return;
+    }
+    if nd.k == N_OR {
+        out.push('(');
+        for i in 0..nd.n {
+            if i > 0 { out.append(" || "); }
+            lift_emit_expr(out, kid(t, i), env);
+        }
+        out.push(')');
+        return;
+    }
+    if nd.k == N_IMPLIES {
+        out.append("(!(");
+        lift_emit_expr(out, nd.a, env);
+        out.append(") || (");
+        lift_emit_expr(out, nd.b, env);
+        out.append("))");
+        return;
+    }
+    if nd.k == N_EQUIV {
+        out.append("((");
+        lift_emit_expr(out, nd.a, env);
+        out.append(") == (");
+        lift_emit_expr(out, nd.b, env);
+        out.append("))");
+        return;
+    }
+    if nd.k == N_EQ || nd.k == N_NEQ || nd.k == N_LT || nd.k == N_LE || nd.k == N_GT || nd.k == N_GE ||
+       nd.k == N_PLUS || nd.k == N_MINUS || nd.k == N_STAR {
+        let op = if nd.k == N_EQ { " == " } else if nd.k == N_NEQ { " != " }
+                 else if nd.k == N_LT { " < " } else if nd.k == N_LE { " <= " }
+                 else if nd.k == N_GT { " > " } else if nd.k == N_GE { " >= " }
+                 else if nd.k == N_PLUS { " + " } else if nd.k == N_MINUS { " - " } else { " * " };
+        out.append("((");
+        lift_emit_expr(out, nd.a, env);
+        out.append(")");
+        out.append(op);
+        out.append("(");
+        lift_emit_expr(out, nd.b, env);
+        out.append("))");
+        return;
+    }
+    if nd.k == N_DIV || nd.k == N_MOD {
+        out.append(if nd.k == N_DIV { "tla_div(" } else { "tla_mod(" });
+        lift_emit_expr(out, nd.a, env);
+        out.append(", ");
+        lift_emit_expr(out, nd.b, env);
+        out.push(')');
+        return;
+    }
+    if nd.k == N_IF {
+        out.append("(if ");
+        lift_emit_expr(out, nd.a, env);
+        out.append(" { ");
+        lift_emit_expr(out, nd.b, env);
+        out.append(" } else { ");
+        lift_emit_expr(out, nd.c, env);
+        out.append(" })");
+        return;
+    }
+    if nd.k == N_CASE {
+        var n_open: i64 = 0;
+        var has_other = false;
+        for i in 0..nd.n {
+            let arm = kid(t, i);
+            if nodes[arm].a < 0 {
+                has_other = true;
+                lift_emit_expr(out, nodes[arm].b, env);
+                break;
+            }
+            out.append("(if ");
+            lift_emit_expr(out, nodes[arm].a, env);
+            out.append(" { ");
+            lift_emit_expr(out, nodes[arm].b, env);
+            out.append(" } else { ");
+            n_open += 1;
+        }
+        if !has_other {
+            if nd.n == 0 { fail(nd.line, "--lift: empty CASE expression"); }
+            out.append("assert(false); ");
+            lift_emit_expr(out, nodes[kid(t, 0)].b, env);
+        }
+        for _ in 0..n_open { out.append(" })"); }
+        return;
+    }
+    if nd.k == N_INDEX {
+        let base = lift_strip(nd.a);
+        if nodes[base].k == N_BOUND {
+            let e = lift_env_at(env, nodes[base].b);
+            if e >= 0 && l_envs[e].kind == 2 && (nodes[lift_strip(nd.b)].k == N_CONSTV || nodes[lift_strip(nd.b)].k == N_NUM) {
+                let kv = nodes[lift_strip(nd.b)].a;
+                if vk(kv) == V_INT {
+                    format(out, lift_binder_name(env, nodes[base].b), "_", vh[kv].off - 1);
+                    return;
+                }
+            }
+        }
+        let v = var_of(base);
+        if v >= 0 && v < nv && (l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT) {
+            format(out, if l_primed { "nxt." } else { "cur." }, name_text(var_names[v]), "[");
+            lift_emit_dom_index_node(out, l_vdom[v], nd.b, env);
+            out.push(']');
+            return;
+        }
+        fail(nd.line, "--lift: unsupported index base");
+    }
+    if nd.k == N_SUBEQ {
+        let lv = var_of(lift_strip(nd.a));
+        let rhs = lift_strip(nd.b);
+        if lv >= 0 && lv < nv && l_vk[lv] == LV_MASK && l_vt_len[lv] == 1 && is_static(rhs, -1) && !infinite_set(rhs) {
+            let u = fold(rhs, -1);
+            let univ = l_vt_doms[l_vt_off[lv]];
+            if u == univ {
+                out.append("true");
+                return;
+            }
+            let allowed = lift_mask_allowed_bits(u, univ);
+            out.append("((");
+            lift_emit_expr(out, nd.a, env);
+            format(out, " & ~(", allowed, " as u64)) == 0)");
+            return;
+        }
+        let rv = var_of(rhs);
+        if lift_same_mask_univ(lv, rv) {
+            out.append("((");
+            lift_emit_expr(out, nd.a, env);
+            out.append(" & ~(");
+            lift_emit_expr(out, nd.b, env);
+            out.append(")) == 0)");
+            return;
+        }
+        fail(nd.line, "--lift: unsupported \\subseteq expression");
+    }
+    if nd.k == N_IN || nd.k == N_NOTIN {
+        let neg = nd.k == N_NOTIN;
+        let rhs = lift_strip(nd.b);
+        if neg { out.append("!("); }
+        let mv = var_of(rhs);
+        if mv >= 0 && mv < nv && l_vk[mv] == LV_MASK && l_vt_len[mv] > 0 {
+            let bt = lift_tmp();
+            format(out, "(if true { let _bt", bt, " = ");
+            lift_emit_mask_bit(out, mv, nd.a, env);
+            format(out, "; _bt", bt, " < 64 && (((", if l_primed { "nxt." } else { "cur." },
+                   name_text(var_names[mv]), " >> _bt", bt, ") & 1) != 0) } else { false })");
+        } else if nodes[rhs].k == N_SUBSET {
+            let lv = var_of(lift_strip(nd.a));
+            if lv >= 0 && lv < nv && l_vk[lv] == LV_MASK && l_vt_len[lv] == 1 &&
+               is_static(nodes[rhs].a, -1) && !infinite_set(nodes[rhs].a) {
+                let u = fold(nodes[rhs].a, -1);
+                let univ = l_vt_doms[l_vt_off[lv]];
+                if u == univ {
+                    out.append("true");
+                } else {
+                    let allowed = lift_mask_allowed_bits(u, univ);
+                    out.append("((");
+                    lift_emit_expr(out, nd.a, env);
+                    format(out, " & ~(", allowed, " as u64)) == 0)");
+                }
+            } else {
+                fail(nd.line, "--lift: unsupported SUBSET membership expression");
+            }
+        } else if nodes[rhs].k == N_NAT {
+            out.append("((");
+            lift_emit_expr(out, nd.a, env);
+            out.append(") >= 0)");
+        } else if nodes[rhs].k == N_INTSET {
+            out.append("true");
+        } else if nodes[rhs].k == N_FUNCSET && is_static(nodes[rhs].a, -1) && !infinite_set(nodes[rhs].a) {
+            let av = var_of(nd.a);
+            let fdom = fold(nodes[rhs].a, -1);
+            if av < 0 || av >= nv || (l_vk[av] != LV_ARR_BOOL && l_vk[av] != LV_ARR_INT) || fdom != l_vdom[av] {
+                fail(nd.line, "--lift: unsupported function-set membership");
+            }
+            let rnode = lift_strip(nodes[rhs].b);
+            let dlen = vlen(l_vdom[av]);
+            if nodes[rnode].k == N_NAT && l_vk[av] == LV_ARR_INT {
+                let rv = lift_tmp();
+                format(out, "(if true { var _ok", rv, " = true; for _i", rv, " in 0..", dlen, " { if ",
+                       if l_primed { "nxt." } else { "cur." }, name_text(var_names[av]), "[_i", rv,
+                       "] < 0 { _ok", rv, " = false; break; } } _ok", rv, " } else { false })");
+            } else if nodes[rnode].k == N_INTSET && l_vk[av] == LV_ARR_INT {
+                out.append("true");
+            } else if is_static(rnode, -1) && !infinite_set(rnode) {
+                let rset = fold(rnode, -1);
+                if vk(rset) != V_SET { fail(nd.line, "--lift: function-set codomain must be a set"); }
+                if lift_set_is_bool(rset) && vlen(rset) == 2 && l_vk[av] == LV_ARR_BOOL {
+                    out.append("true");
+                } else if vlen(rset) == 0 {
+                    out.append(if dlen == 0 { "true" } else { "false" });
+                } else {
+                    let rv = lift_tmp();
+                    let contig, lo = lift_dom_contig(rset);
+                    format(out, "(if true { var _ok", rv, " = true; for _i", rv, " in 0..", dlen, " { let _v", rv,
+                           " = ", if l_primed { "nxt." } else { "cur." }, name_text(var_names[av]), "[_i", rv, "]; ");
+                    if contig {
+                        format(out, "if _v", rv, " < ", lo, " || _v", rv, " >= ", lo + vlen(rset), " { _ok", rv, " = false; break; } ");
+                    } else {
+                        out.append("if !(");
+                        for ri in 0..vlen(rset) {
+                            if ri > 0 { out.append(" || "); }
+                            format(out, "_v", rv, " == ");
+                            lift_emit_val_const(out, velem(rset, ri));
+                        }
+                        format(out, ") { _ok", rv, " = false; break; } ");
+                    }
+                    format(out, "} _ok", rv, " } else { false })");
+                }
+            } else {
+                fail(nd.line, "--lift: unsupported function-set codomain");
+            }
+        } else if nodes[rhs].k == N_DOTDOT {
+            let rv = lift_tmp();
+            format(out, "(if true { let _x", rv, " = ");
+            lift_emit_expr(out, nd.a, env);
+            format(out, "; _x", rv, " >= (");
+            lift_emit_expr(out, nodes[rhs].a, env);
+            format(out, ") && _x", rv, " <= (");
+            lift_emit_expr(out, nodes[rhs].b, env);
+            out.append(") } else { false })");
+        } else if is_static(rhs, -1) && !infinite_set(rhs) {
+            let sv = fold(rhs, -1);
+            if vk(sv) != V_SET { fail(nd.line, "--lift: RHS of \\in must be a set"); }
+            if lift_set_is_bool(sv) && vlen(sv) == 2 {
+                out.append("true");
+            } else if vlen(sv) == 0 {
+                out.append("false");
+            } else {
+                let contig, lo = lift_dom_contig(sv);
+                let rv = lift_tmp();
+                format(out, "(if true { let _x", rv, " = ");
+                lift_emit_expr(out, nd.a, env);
+                out.append("; ");
+                if contig {
+                    format(out, "_x", rv, " >= ", lo, " && _x", rv, " < ", lo + vlen(sv));
+                } else {
+                    for si in 0..vlen(sv) {
+                        if si > 0 { out.append(" || "); }
+                        format(out, "_x", rv, " == ");
+                        lift_emit_val_const(out, velem(sv, si));
+                    }
+                }
+                out.append(" } else { false })");
+            }
+        } else {
+            fail(nd.line, "--lift: unsupported set membership expression");
+        }
+        if neg { out.push(')'); }
+        return;
+    }
+    if nd.k == N_FORALL { lift_emit_quant(out, t, true, env); return; }
+    if nd.k == N_EXISTS { lift_emit_quant(out, t, false, env); return; }
+    if nd.k == N_CUP || nd.k == N_SETMINUS {
+        let mv = var_of(lift_strip(nd.a));
+        let rhs = lift_strip(nd.b);
+        if mv >= 0 && mv < nv && l_vk[mv] == LV_MASK && l_vt_len[mv] > 0 && nodes[rhs].k == N_SETENUM {
+            let mr = lift_tmp();
+            format(out, "(if true { var _m", mr, ": u64 = ");
+            lift_emit_expr(out, nd.a, env);
+            out.append("; ");
+            for ei in 0..nodes[rhs].n {
+                let bt = lift_tmp();
+                format(out, "{ let _bt", bt, " = ");
+                lift_emit_mask_bit(out, mv, kid(rhs, ei), env);
+                if nd.k == N_CUP {
+                    format(out, "; assert(_bt", bt, " < 64); _m", mr, " |= (1 as u64) << _bt", bt, "; } ");
+                } else {
+                    format(out, "; if _bt", bt, " < 64 { _m", mr, " &= ~((1 as u64) << _bt", bt, "); } } ");
+                }
+            }
+            format(out, "_m", mr, " } else { 0 })");
+            return;
+        }
+        let rv = var_of(rhs);
+        if !lift_same_mask_univ(mv, rv) {
+            fail(nd.line, "--lift: set union/difference requires matching bitmask universes");
+        }
+        if nd.k == N_CUP {
+            out.push('('); lift_emit_expr(out, nd.a, env); out.append(" | "); lift_emit_expr(out, nd.b, env); out.push(')');
+        } else {
+            out.push('('); lift_emit_expr(out, nd.a, env); out.append(" & ~("); lift_emit_expr(out, nd.b, env); out.append("))");
+        }
+        return;
+    }
+    if nd.k == N_APPLY {
+        let d = defs[nd.a];
+        let np = nd.n;
+        let base_id = lift_tmp();
+        l_tmp += np;
+        out.append("(match 0 { _ => { ");
+        for i in 0..np {
+            format(out, "let _ap", base_id + i, " = ");
+            lift_emit_expr(out, kid(t, i), env);
+            out.append("; ");
+        }
+        var call_env: i64 = -1;
+        for i in 0..np {
+            let nm = str("_ap", base_id + i);
+            call_env = lift_push_env(call_env, nm[..], 0);
+        }
+        lift_emit_expr(out, d.body, call_env);
+        out.append(" } })");
+        return;
+    }
+    if nd.k == N_SETENUM && nd.n == 0 { out.append("0"); return; }
+    fail(nd.line, "--lift: unsupported TLA+ expression");
+}
+
+// Emits an index expression `0..vlen(dom)-1` mapping AST node `key_n` into `dom` (zero-alloc, §7.8-safe).
+recursive fn lift_emit_dom_index_node(out: u8[>..]&, dom: i64, key_n: i64, env: i64) {
+    let contig, lo = lift_dom_contig(dom);
+    if contig {
+        out.push('(');
+        lift_emit_expr(out, key_n, env);
+        if lo != 0 { format(out, ") - ", lo); } else { out.push(')'); }
+        return;
+    }
+    out.append("(match ");
+    lift_emit_expr(out, key_n, env);
+    out.append(" { ");
+    for i in 0..vlen(dom) {
+        lift_emit_val_const(out, velem(dom, i));
+        format(out, " => ", i, ", ");
+    }
+    out.append("_ => -1 })");
+}
+
+// Emits a single state variable assignment (`nxt.v = rhs` or `nxt.v[idx] = ...`).
+recursive fn lift_emit_assign(out: u8[>..]&, v: i64, rhs_n: i64, env: i64) {
+    let rhs = lift_strip(rhs_n);
+    let nd = nodes[rhs];
+    let vnm = name_text(var_names[v]);
+    if l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT {
+        if nd.k == N_EXCEPT {
+            if var_of(lift_strip(nd.a)) != v {
+                lift_emit_assign(out, v, nd.a, env);
+            }
+            for i in 0..nd.n {
+                let ex = kid(rhs, i);
+                if nodes[ex].n != 1 { fail(nd.line, "--lift: multi-key EXCEPT not supported"); }
+                let rv = lift_tmp();
+                let dom = l_vdom[v];
+                format(out, "{ let _ek", rv, " = ");
+                lift_emit_expr(out, kid(ex, 0), env);
+                format(out, "; let _ix", rv, " = ");
+                {
+                    let ekn = str("_ek", rv);
+                    lift_emit_dom_index_str(out, dom, ekn[..]);
+                }
+                var at_env = env;
+                {
+                    let at_nm = str("nxt.", vnm, "[_ix", rv, "]");
+                    at_env = lift_push_env(env, at_nm[..], if l_vk[v] == LV_ARR_BOOL { 1 } else { 0 });
+                }
+                format(out, "; let _nv", rv, " = ");
+                lift_emit_expr(out, nodes[ex].b, at_env);
+                format(out, "; nxt.", vnm, "[_ix", rv, "] = _nv", rv, "; }\n");
+            }
+            return;
+        }
+        if nd.k == N_CONSTV && vk(nd.a) == V_FUN {
+            let cv = nd.a;
+            let dset = l_vdom[v];
+            for di in 0..vlen(dset) {
+                let dk = velem(dset, di);
+                var found = false;
+                for pi in 0..vlen(cv) / 2 {
+                    if velem(cv, 2 * pi) == dk {
+                        format(out, "nxt.", vnm, "[", di, "] = ");
+                        lift_emit_val_const(out, velem(cv, 2 * pi + 1));
+                        out.append(";\n");
+                        found = true;
+                        break;
+                    }
+                }
+                if !found { fail(nd.line, "--lift: missing key in folded function assignment"); }
+            }
+            return;
+        }
+        if nd.k == N_FUNC && nd.n == 1 {
+            let b = kid(rhs, 0);
+            let dset = l_vdom[v];
+            if nodes[b].c == 1 || !is_static(nodes[b].b, -1) || infinite_set(nodes[b].b) || fold(nodes[b].b, -1) != dset {
+                fail(nd.line, "--lift: function assignment domain mismatch or tuple binder");
+            }
+            let bid = lift_tmp();
+            let ixv = lift_tmp();
+            format(out, "{ var _ai", ixv, ": i64 = 0;\n");
+            var f_env = env;
+            {
+                let bn = str("_b", bid);
+                lift_emit_for_dom(out, bn[..], dset);
+                f_env = lift_push_env(env, bn[..], if lift_set_is_bool(dset) { 1 } else { 0 });
+            }
+            format(out, "nxt.", vnm, "[_ai", ixv, "] = ");
+            lift_emit_expr(out, nd.a, f_env);
+            format(out, "; _ai", ixv, " += 1;\n}\n}\n");
+            return;
+        }
+        format(out, "nxt.", vnm, " = ");
+        lift_emit_expr(out, rhs, env);
+        out.append(";\n");
+        return;
+    }
+    if l_vk[v] == LV_MASK && nd.k == N_CONSTV && vk(nd.a) == V_SET && vlen(nd.a) == 0 {
+        format(out, "nxt.", vnm, " = 0;\n");
+        return;
+    }
+    format(out, "nxt.", vnm, " = ");
+    lift_emit_expr(out, rhs, env);
+    out.append(";\n");
+}
+
+// Continuation-passing lifter for `Init` (`is_init = true`) and `Next` action bodies (`is_init = false`).
+// Uses flat global stacks `l_seq` + `l_seq_env` to preserve lexical environments & obey §7.8 recursion hygiene.
+var l_seq:     i64[>..] = [];
+var l_seq_env: i64[>..] = [];
+
+recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, is_init: bool) {
+    if base >= end {
+        if is_init { out.append("out.push(nxt);\n"); }
+        else { format(out, "spec::emit(em, ", act_id, ", nxt);\n"); }
+        return;
+    }
+    let t = lift_strip(l_seq[base]);
+    let env = l_seq_env[base];
+    let nd = nodes[t];
+    if nd.k == N_UNCHANGED {
+        if is_init { fail(nd.line, "--lift: UNCHANGED not valid in Init"); }
+        let u = unchanged_info(t);
+        if ulist[u + 1] > 0 { fail(nd.line, "--lift: UNCHANGED of complex expression not supported"); }
+        let m = umasks[ulist[u]];
+        var newly = vm_zero();
+        var opened: i64 = 0;
+        for v in 0..nv {
+            if !vm_has(m, v) { continue; }
+            if l_assigned[v] {
+                let vnm = name_text(var_names[v]);
+                format(out, "if nxt.", vnm, " == cur.", vnm, " {\n");
+                opened += 1;
+            } else {
+                l_assigned[v] = true;
+                vm_set(newly, v);
+            }
+        }
+        lift_emit_act_seq(out, base + 1, end, act_id, is_init);
+        for v in 0..nv { if vm_has(newly, v) { l_assigned[v] = false; } }
+        for _ in 0..opened { out.append("}\n"); }
+        return;
+    }
+    if nd.k == N_AND {
+        let nb = l_seq.len;
+        for i in 0..nd.n { l_seq.push(kid(t, i)); l_seq_env.push(env); }
+        for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
+        let ne = l_seq.len;
+        lift_emit_act_seq(out, nb, ne, act_id, is_init);
+        l_seq.resize(nb, 0);
+        l_seq_env.resize(nb, -1);
+        return;
+    }
+    if nd.k == N_OR {
+        let sv = lift_tmp();
+        format(out, "{ let _save", sv, " = nxt;\n");
+        for i in 0..nd.n {
+            format(out, "nxt = _save", sv, ";\n");
+            let nb = l_seq.len;
+            l_seq.push(kid(t, i)); l_seq_env.push(env);
+            for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
+            let ne = l_seq.len;
+            lift_emit_act_seq(out, nb, ne, act_id, is_init);
+            l_seq.resize(nb, 0);
+            l_seq_env.resize(nb, -1);
+        }
+        format(out, "nxt = _save", sv, "; }\n");
+        return;
+    }
+    if nd.k == N_IF {
+        let sv = lift_tmp();
+        format(out, "{ let _save", sv, " = nxt;\nif ");
+        lift_emit_expr(out, nd.a, env);
+        out.append(" {\n");
+        let nb1 = l_seq.len;
+        l_seq.push(nd.b); l_seq_env.push(env);
+        for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
+        let ne1 = l_seq.len;
+        lift_emit_act_seq(out, nb1, ne1, act_id, is_init);
+        l_seq.resize(nb1, 0);
+        l_seq_env.resize(nb1, -1);
+        format(out, "} else {\nnxt = _save", sv, ";\n");
+        let nb2 = l_seq.len;
+        l_seq.push(nd.c); l_seq_env.push(env);
+        for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
+        let ne2 = l_seq.len;
+        lift_emit_act_seq(out, nb2, ne2, act_id, is_init);
+        l_seq.resize(nb2, 0);
+        l_seq_env.resize(nb2, -1);
+        format(out, "}\nnxt = _save", sv, "; }\n");
+        return;
+    }
+    if nd.k == N_EXISTS {
+        let sv = lift_tmp();
+        format(out, "{ let _save", sv, " = nxt;\n");
+        var n_closes: i64 = 0;
+        var inner_env = env;
+        for i in 0..nd.n {
+            let b = kid(t, i);
+            if nodes[b].c == 1 { fail(nodes[b].line, "--lift: tuple binders not supported"); }
+            let dom_n = lift_strip(nodes[b].b);
+            if !is_static(dom_n, -1) || infinite_set(dom_n) {
+                fail(nodes[b].line, "--lift: existential action binder requires finite constant domain");
+            }
+            let dset = fold(dom_n, -1);
+            let bid = lift_tmp();
+            {
+                let bn = str("_b", bid);
+                lift_emit_for_dom(out, bn[..], dset);
+                inner_env = lift_push_env(inner_env, bn[..], if lift_set_is_bool(dset) { 1 } else { 0 });
+            }
+            n_closes += 1;
+        }
+        format(out, "nxt = _save", sv, ";\n");
+        let nb = l_seq.len;
+        l_seq.push(nd.a); l_seq_env.push(inner_env);
+        for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
+        let ne = l_seq.len;
+        lift_emit_act_seq(out, nb, ne, act_id, is_init);
+        l_seq.resize(nb, 0);
+        l_seq_env.resize(nb, -1);
+        for ci in 0..n_closes { out.append("}\n"); }
+        format(out, "nxt = _save", sv, "; }\n");
+        return;
+    }
+    if nd.k == N_EQ {
+        let lhs = lift_strip(nd.a);
+        let v = if is_init { var_of(lhs) }
+                else if nodes[lhs].k == N_PRIME { var_of(nodes[lhs].a) } else { -1 };
+        if v >= 0 && v < nv && !l_assigned[v] {
+            l_assigned[v] = true;
+            lift_emit_assign(out, v, nd.b, env);
+            lift_emit_act_seq(out, base + 1, end, act_id, is_init);
+            l_assigned[v] = false;
+            return;
+        }
+    }
+    if nd.k == N_IN {
+        let lhs = lift_strip(nd.a);
+        let target_v = if is_init { var_of(lhs) }
+                       else if nodes[lhs].k == N_PRIME { var_of(nodes[lhs].a) } else { -1 };
+        if target_v >= 0 && target_v < nv && !l_assigned[target_v] {
+            let rhs = lift_strip(nd.b);
+            if is_static(rhs, -1) && !infinite_set(rhs) {
+                let dset = fold(rhs, -1);
+                let sv = lift_tmp();
+                let cid = lift_tmp();
+                format(out, "{ let _save", sv, " = nxt;\n");
+                {
+                    let bn = str("_ch", cid);
+                    lift_emit_for_dom(out, bn[..], dset);
+                }
+                format(out, "nxt = _save", sv, ";\nnxt.", name_text(var_names[target_v]), " = _ch", cid, ";\n");
+                l_assigned[target_v] = true;
+                lift_emit_act_seq(out, base + 1, end, act_id, is_init);
+                l_assigned[target_v] = false;
+                format(out, "}\nnxt = _save", sv, "; }\n");
+                return;
+            }
+        }
+    }
+    if nd.k == N_APPLY {
+        let d = defs[nd.a];
+        let np = nd.n;
+        let base_id = lift_tmp();
+        l_tmp += np;
+        out.append("{\n");
+        for i in 0..np {
+            format(out, "let _ap", base_id + i, " = ");
+            lift_emit_expr(out, kid(t, i), env);
+            out.append(";\n");
+        }
+        var call_env: i64 = -1;
+        for i in 0..np {
+            let nm = str("_ap", base_id + i);
+            call_env = lift_push_env(call_env, nm[..], 0);
+        }
+        let nb = l_seq.len;
+        l_seq.push(d.body); l_seq_env.push(call_env);
+        for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
+        let ne = l_seq.len;
+        lift_emit_act_seq(out, nb, ne, act_id, is_init);
+        l_seq.resize(nb, 0);
+        l_seq_env.resize(nb, -1);
+        out.append("}\n");
+        return;
+    }
+    // Plain guard predicate.
+    out.append("if ");
+    lift_emit_expr(out, t, env);
+    out.append(" {\n");
+    lift_emit_act_seq(out, base + 1, end, act_id, is_init);
+    out.append("}\n");
+}
+
+fn lift_mod_stem(path: const u8[:]) -> const u8[:] {
+    var s: i64 = 0;
+    for i in 0..path.len {
+        if path[i] == '/' || path[i] == '\\' { s = i + 1; }
+    }
+    var e = path.len;
+    for i in s..path.len {
+        if path[i] == '.' { e = i; break; }
+    }
+    return path[s..e];
+}
+
+fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
+    ct_fail = !cmd_mode;
+    v_false = intern(V_BOOL, 0, 0);
+    v_true = intern(V_BOOL, 1, 0);
+    v_empty = mk_set(tmp.len);
+    libs_text.append(libs);
+    load_model(spec, cfg);
+    load_temporal();
+    if props.len + lps.len + tprops.len + ic_props.len + il_props.len + ip_props.len +
+       constraints.len + action_constraints.len > 0 || symmetry_def >= 0 || view_def >= 0 || postcondition_def >= 0 {
+        fail(0, "--lift: .cfg uses PROPERTIES/CONSTRAINTS/ACTION_CONSTRAINTS/POSTCONDITION/SYMMETRY/VIEW not yet supported by --lift (use `tla2goose` or `tlc` instead)");
+    }
+
+    l_vk.clear(); l_vdom.clear(); l_vt_off.clear(); l_vt_len.clear(); l_vt_doms.clear();
+    l_strs.clear(); l_envs.clear(); l_bnames.clear();
+    l_assigned.clear(); l_assigned.resize(nv, false);
+    l_vis_defs.clear(); l_vis_defs.resize(defs.len, false);
+    l_seq.clear(); l_seq_env.clear();
+    l_tmp = 0; l_primed = false;
+    for v in 0..nv {
+        l_vk.push(LV_INT);
+        l_vdom.push(-1);
+        l_vt_off.push(0);
+        l_vt_len.push(0);
+    }
+    lift_scan_init(init_n);
+    for i in 0..invariants.len { lift_scan_type_inv(defs[invariants[i]].body); }
+
+    // Pre-collect all string constants across Init, Next, invariants, and sometimes defs.
+    lift_collect_strs(init_n);
+    lift_collect_strs(next_n);
+    for i in 0..invariants.len { lift_collect_strs(defs[invariants[i]].body); }
+    for i in 0..sometimes_defs.len { lift_collect_strs(defs[sometimes_defs[i]].body); }
+    for d in l_vt_doms {
+        for i in 0..vlen(d) {
+            let e = velem(d, i);
+            if vk(e) == V_STR || vk(e) == V_MVAL { let _ = lift_str_id(e); }
+        }
+    }
+
+    var mod_nm: u8[>..] = [];
+    lift_append_san_ident(mod_nm, lift_mod_stem(spec));
+    var model_ty: u8[>..] = [];
+    format(model_ty, mod_nm[..], "_Model");
+
+    var out: u8[>..] = [];
+    format(out, "// Auto-lifted from ", spec, " via `tla2goose --lift` (native Goose `@spec`)\n");
+    out.append("import std, os, spec;\n\n");
+    out.append("pure fn tla_div(a: i64, b: i64) -> i64 { assert(b != 0); let q = a / b; let r = a % b; return if r != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }; }\n");
+    out.append("pure fn tla_mod(a: i64, b: i64) -> i64 { assert(b > 0); let r = a % b; return if r < 0 { r + b } else { r }; }\n\n");
+
+    // String/model-value enum constants.
+    for i in 0..l_strs.len {
+        out.append("const ");
+        lift_append_str_const(out, l_strs[i]);
+        format(out, ": i64 = ", i, ";\n");
+    }
+    if l_strs.len > 0 { out.push('\n'); }
+
+    // Bitmask index helpers for LV_MASK variables (returns 64 on out-of-domain key; zero shift UB).
+    for v in 0..nv {
+        if l_vk[v] != LV_MASK || l_vt_len[v] == 0 { continue; }
+        let arity = l_vt_len[v];
+        format(out, "pure fn bit_", name_text(var_names[v]), "(");
+        for ci in 0..arity {
+            if ci > 0 { out.append(", "); }
+            let d = l_vt_doms[l_vt_off[v] + ci];
+            format(out, "c", ci, if lift_set_is_bool(d) { ": bool" } else { ": i64" });
+        }
+        out.append(") -> u64 {\n");
+        var stride: i64 = 1;
+        for ci in 0..arity {
+            let d = l_vt_doms[l_vt_off[v] + ci];
+            var cs: u8[>..] = [];
+            format(cs, "c", ci);
+            format(out, "    let d", ci, ": i64 = ");
+            lift_emit_dom_index_str(out, d, cs[..]);
+            format(out, ";\n    if d", ci, " < 0 || d", ci, " >= ", vlen(d), " { return 64; }\n");
+        }
+        out.append("    let b: i64 = ");
+        for ci in 0..arity {
+            if ci > 0 { out.append(" + "); }
+            format(out, "d", ci, " * ", stride);
+            stride *= vlen(l_vt_doms[l_vt_off[v] + ci]);
+        }
+        out.append(";\n    return b as! u64;\n}\n\n");
+    }
+
+    // Typed `@spec::model` struct!
+    format(out, "@spec::model(\"", mod_nm[..], "\")\nstruct ", model_ty[..], " {\n");
+    for v in 0..nv {
+        let vnm = name_text(var_names[v]);
+        if l_vk[v] == LV_BOOL { format(out, "    ", vnm, ": bool = false,\n"); }
+        else if l_vk[v] == LV_INT { format(out, "    ", vnm, ": i64 = 0,\n"); }
+        else if l_vk[v] == LV_MASK { format(out, "    ", vnm, ": u64 = 0,\n"); }
+        else if l_vk[v] == LV_ARR_BOOL {
+            let n = vlen(l_vdom[v]);
+            format(out, "    ", vnm, ": bool[", n, "] = [false; ", n, "],\n");
+        } else {
+            let n = vlen(l_vdom[v]);
+            format(out, "    ", vnm, ": i64[", n, "] = [0; ", n, "],\n");
+        }
+    }
+    out.append("}\n\n");
+
+    // Init collector (`l_primed = true` so `Init` guards/RHS reference `nxt.<var>`, not undeclared `cur`).
+    format(out, "fn init_states(out: ", model_ty[..], "[>..]&) {\n    var nxt = ", model_ty[..], " {};\n");
+    l_seq.clear(); l_seq_env.clear();
+    for v in 0..nv { l_assigned[v] = false; }
+    l_seq.push(init_n); l_seq_env.push(-1);
+    l_primed = true;
+    lift_emit_act_seq(out, 0, 1, 0, true);
+    l_primed = false;
+    out.append("}\n\n");
+
+    // Invariants (`@spec::invariant`).
+    for i in 0..invariants.len {
+        let inm = name_text(defs[invariants[i]].name);
+        format(out, "@spec::invariant(\"", inm, "\")\npure fn inv_", inm, "(cur: const ", model_ty[..], "&) -> bool {\n    return ");
+        lift_emit_expr(out, defs[invariants[i]].body, -1);
+        out.append(";\n}\n\n");
+    }
+
+    // `@sometimes` witnesses (`@spec::sometimes`).
+    for i in 0..sometimes_defs.len {
+        let wnm = name_text(defs[sometimes_defs[i]].name);
+        format(out, "@spec::sometimes(\"", wnm, "\")\npure fn wit_", wnm, "(cur: const ", model_ty[..], "&) -> bool {\n    return ");
+        lift_emit_expr(out, defs[sometimes_defs[i]].body, -1);
+        out.append(";\n}\n\n");
+    }
+
+    // Actions (`@spec::action`).
+    let na = if act_nodes.len > 0 { act_nodes.len } else { 1 };
+    for ai in 0..na {
+        let anm = if act_nodes.len > 0 { name_text(act_name_ids[ai]) } else { "Next" };
+        let anode = if act_nodes.len > 0 { act_nodes[ai] } else { next_n };
+        format(out, "@spec::action\nfn act_", ai, "_", anm, "(cur: const ", model_ty[..], "&, em: spec::Emitter<", model_ty[..], ">&) {\n");
+        out.append("    var nxt = cur;\n");
+        l_seq.clear(); l_seq_env.clear();
+        for v in 0..nv { l_assigned[v] = false; }
+        l_seq.push(anode); l_seq_env.push(-1);
+        lift_emit_act_seq(out, 0, 1, ai, false);
+        out.append("}\n\n");
+    }
+
+    // Unified ADL model hooks (`spec_step`, `spec_inv`, `spec_wit`, `spec_temp`).
+    format(out, "fn spec_step(cur: const ", model_ty[..], "&, em: spec::Emitter<", model_ty[..], ">&) {\n");
+    for ai in 0..na {
+        let anm = if act_nodes.len > 0 { name_text(act_name_ids[ai]) } else { "Next" };
+        format(out, "    act_", ai, "_", anm, "(cur, em);\n");
+    }
+    out.append("}\n\n");
+    format(out, "pure fn spec_inv(cur: const ", model_ty[..], "&, idx: i64) -> bool {\n    return match idx {\n");
+    for i in 0..invariants.len {
+        let inm = name_text(defs[invariants[i]].name);
+        format(out, "        ", i, " => inv_", inm, "(cur),\n");
+    }
+    out.append("        _ => true,\n    };\n}\n\n");
+    format(out, "pure fn spec_wit(cur: const ", model_ty[..], "&, idx: i64) -> bool {\n    return match idx {\n");
+    for i in 0..sometimes_defs.len {
+        let wnm = name_text(defs[sometimes_defs[i]].name);
+        format(out, "        ", i, " => wit_", wnm, "(cur),\n");
+    }
+    out.append("        _ => false,\n    };\n}\n\n");
+    format(out, "pure fn spec_temp(cur: const ", model_ty[..], "&, idx: i64, is_q: bool) -> bool = false\n\n");
+
+    // Main verification driver using `spec::verify_exact`.
+    out.append("fn main() {\n");
+    out.append("    var fmt: const u8[:] = \"text\";\n    var check_cov = false;\n");
+    out.append("    let av = args();\n    var ai: i64 = 1;\n    while ai < av.len {\n");
+    out.append("        if av[ai] == \"--format=json\" { fmt = \"json\"; }\n");
+    out.append("        else if av[ai] == \"--format=sarif\" { fmt = \"sarif\"; }\n");
+    out.append("        else if av[ai] == \"--check-coverage\" { check_cov = true; }\n");
+    out.append("        ai += 1;\n    }\n");
+    format(out, "    var inits: ", model_ty[..], "[>..] = [];\n    init_states(inits);\n");
+    format(out, "    let act_names: (const u8[:])[", na, "] = [");
+    for ai in 0..na {
+        if ai > 0 { out.append(", "); }
+        let anm = if act_nodes.len > 0 { name_text(act_name_ids[ai]) } else { "Next" };
+        format(out, "\"", anm, "\"");
+    }
+    out.append("];\n");
+    format(out, "    let inv_names: (const u8[:])[", invariants.len, "] = [");
+    for i in 0..invariants.len {
+        if i > 0 { out.append(", "); }
+        format(out, "\"", name_text(defs[invariants[i]].name), "\"");
+    }
+    out.append("];\n");
+    format(out, "    let wit_names: (const u8[:])[", sometimes_defs.len, "] = [");
+    for i in 0..sometimes_defs.len {
+        if i > 0 { out.append(", "); }
+        format(out, "\"", name_text(defs[sometimes_defs[i]].name), "\"");
+    }
+    out.append("];\n");
+    out.append("    let temps: spec::TemporalDesc[0] = [];\n");
+    format(out, "    let opts = spec::VerifyOpts { check_deadlock: ", if check_deadlock { "true" } else { "false" },
+           ", check_coverage: check_cov, progress_every: if fmt == \"text\" { 262144 } else { 0 }, .. };\n");
+    out.append("    var rep = spec::VerifyReport {};\n");
+    out.append("    spec::verify_exact(inits[..], act_names[..], inv_names[..], wit_names[..], temps[..], opts, rep);\n");
+    format(out, "    var vout: u8[>..] = [];\n    spec::format_verdict(vout, \"", mod_nm[..], "\", rep, fmt);\n");
+    out.append("    print(vout[..]);\n    if !rep.ok { exit(1); }\n}\n");
+    emit(out);
 }
 
 var cmd_mode: bool = false;

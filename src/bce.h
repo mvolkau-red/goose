@@ -4678,6 +4678,19 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
         b.StripKills(fvbody);
         return true;
     }
+    if (b.mode == BCE::M_JUDGE && !recv && spec && Ast::IsGpuAtomic(spec->sf) && args.size() >= 2) {
+        auto lent = (!moved && !slens.empty()) ? b.ArgLenTerm(args[0], slens[0]) : BCE::Term {};
+        auto it = !moved ? b.TermOf(args[1]) : BCE::Term {};
+        bool ok = lent.ok && it.ok && b.Query(BCE::Zero(), it.b, it.off) &&
+                  b.Query(it.b, lent.b, BCE::SatSub(BCE::SatSub(lent.off, it.off), 1));
+        if (b.probing) {
+            if (!ok) b.probefail = true;
+        } else {
+            b.idxtotal++;
+            if (ok) { nobc = true; b.idxelided++; }
+            else b.NoteKeptCheck(this, line, "index");
+        }
+    }
     if (site) b.RecordSite(this, ArgNodes(), ints, slens, moved);
     b.CallKills(this);
     return true;

@@ -26,6 +26,7 @@ typedef struct { const uint64_t *data; int64_t len; } cuda_u64s;
 typedef struct { float *data; int64_t len; } cuda_mut_f32s;
 typedef struct { uint32_t *data; int64_t len; } cuda_mut_u32s;
 typedef struct { int32_t *data; int64_t len; } cuda_mut_i32s;
+typedef struct { uint64_t *data; int64_t len; } cuda_mut_u64s;
 #pragma pack(pop)
 
 typedef int CUresult;
@@ -63,6 +64,8 @@ typedef CUresult (CUDAAPI *pfn_cuMemAllocHost_v2)(void **, size_t);
 typedef CUresult (CUDAAPI *pfn_cuMemFreeHost)(void *);
 typedef CUresult (CUDAAPI *pfn_cuMemcpyHtoDAsync_v2)(CUdeviceptr, const void *, size_t, CUstream);
 typedef CUresult (CUDAAPI *pfn_cuMemcpyDtoHAsync_v2)(void *, CUdeviceptr, size_t, CUstream);
+typedef CUresult (CUDAAPI *pfn_cuMemcpyDtoH_v2)(void *, CUdeviceptr, size_t);
+typedef CUresult (CUDAAPI *pfn_cuMemsetD32Async)(CUdeviceptr, unsigned int, size_t, CUstream);
 typedef CUresult (CUDAAPI *pfn_cuStreamCreate)(CUstream *, unsigned int);
 typedef CUresult (CUDAAPI *pfn_cuStreamSynchronize)(CUstream);
 typedef CUresult (CUDAAPI *pfn_cuStreamDestroy_v2)(CUstream);
@@ -95,6 +98,8 @@ static struct {
     pfn_cuMemFreeHost cuMemFreeHost;
     pfn_cuMemcpyHtoDAsync_v2 cuMemcpyHtoDAsync_v2;
     pfn_cuMemcpyDtoHAsync_v2 cuMemcpyDtoHAsync_v2;
+    pfn_cuMemcpyDtoH_v2 cuMemcpyDtoH_v2;
+    pfn_cuMemsetD32Async cuMemsetD32Async;
     pfn_cuStreamCreate cuStreamCreate;
     pfn_cuStreamSynchronize cuStreamSynchronize;
     pfn_cuStreamDestroy_v2 cuStreamDestroy_v2;
@@ -195,6 +200,8 @@ static int ensure_cuda_loaded(void) {
     LOAD_SYM(cuMemFreeHost, "cuMemFreeHost");
     LOAD_SYM(cuMemcpyHtoDAsync_v2, "cuMemcpyHtoDAsync_v2");
     LOAD_SYM(cuMemcpyDtoHAsync_v2, "cuMemcpyDtoHAsync_v2");
+    LOAD_SYM(cuMemcpyDtoH_v2, "cuMemcpyDtoH_v2");
+    LOAD_SYM(cuMemsetD32Async, "cuMemsetD32Async");
     LOAD_SYM(cuStreamCreate, "cuStreamCreate");
     LOAD_SYM(cuStreamSynchronize, "cuStreamSynchronize");
     LOAD_SYM(cuStreamDestroy_v2, "cuStreamDestroy_v2");
@@ -362,6 +369,16 @@ void goose_cuda_free(uint64_t dptr) {
     g_cu.cuMemFree_v2((CUdeviceptr)dptr);
 }
 
+int32_t goose_cuda_memset_u32(uint64_t dptr, uint32_t val, int64_t count, uint64_t stream_h) {
+    if (!ensure_cuda_loaded() || !dptr || count < 0 ||
+        (uint64_t)count > (uint64_t)(SIZE_MAX / sizeof(uint32_t))) return -1;
+    if (count == 0) return 0;
+    CUresult rc = g_cu.cuMemsetD32Async((CUdeviceptr)dptr, (unsigned int)val, (size_t)count,
+                                        (CUstream)(uintptr_t)stream_h);
+    if (rc != CU_SUCCESS_CODE) set_errf("cuMemsetD32Async failed (rc=%d)", rc);
+    return (int32_t)rc;
+}
+
 /* Allocates pinned host staging, copies `src` into it, and issues async H2D DMA.
    Returns the pinned staging handle (to free once the associated event completes). */
 uint64_t goose_cuda_htod_async_staged(uint64_t dptr, cuda_bytes src, uint64_t stream_h) {
@@ -439,6 +456,23 @@ int32_t goose_cuda_staging_finish_u32(uint64_t stage_h, int64_t nbytes, cuda_mut
 
 int32_t goose_cuda_staging_finish_i32(uint64_t stage_h, int64_t nbytes, cuda_mut_i32s dst) {
     return staging_finish_copy(stage_h, nbytes, dst.data, dst.len, (int64_t)sizeof(int32_t));
+}
+
+int32_t goose_cuda_staging_finish_u64(uint64_t stage_h, int64_t nbytes, cuda_mut_u64s dst) {
+    return staging_finish_copy(stage_h, nbytes, dst.data, dst.len, (int64_t)sizeof(uint64_t));
+}
+
+/* Zero-allocation small synchronous readback (e.g. 16-byte GPU BFS level status). */
+int32_t goose_cuda_dtoh_sync_u32(uint64_t dptr, cuda_mut_u32s dst, uint64_t stream_h) {
+    if (!ensure_cuda_loaded() || !dptr || dst.len < 0 ||
+        (uint64_t)dst.len > (uint64_t)(SIZE_MAX / sizeof(uint32_t)) ||
+        (dst.len > 0 && !dst.data)) return -1;
+    if (dst.len == 0) return 0;
+    CUresult rc = g_cu.cuStreamSynchronize((CUstream)(uintptr_t)stream_h);
+    if (rc != CU_SUCCESS_CODE) { set_errf("cuStreamSynchronize failed (rc=%d)", rc); return (int32_t)rc; }
+    rc = g_cu.cuMemcpyDtoH_v2(dst.data, (CUdeviceptr)dptr, (size_t)dst.len * sizeof(uint32_t));
+    if (rc != CU_SUCCESS_CODE) set_errf("cuMemcpyDtoH_v2 failed (rc=%d)", rc);
+    return (int32_t)rc;
 }
 
 uint64_t goose_cuda_module_load_ptx(cuda_bytes ptx) {

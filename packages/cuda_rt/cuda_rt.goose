@@ -27,6 +27,7 @@ extern fn event_destroy(ev: u64) = "goose_cuda_event_destroy";
 
 extern fn alloc(nbytes: i64) -> u64 = "goose_cuda_alloc";
 extern fn free(dptr: u64) = "goose_cuda_free";
+extern fn memset_u32(dptr: u64, val: u32, count: i64, stream: u64) -> i32 = "goose_cuda_memset_u32";
 
 extern fn htod_async_staged(dptr: u64, src: const u8[:], stream: u64) -> u64 = "goose_cuda_htod_async_staged";
 extern fn dtoh_async_staged(dptr: u64, nbytes: i64, stream: u64) -> u64 = "goose_cuda_dtoh_async_staged";
@@ -35,6 +36,8 @@ extern fn staging_finish_image(stage: u64, nbytes: i64, out: u8[>..]&) = "goose_
 extern fn staging_finish_f32(stage: u64, nbytes: i64, dst: f32[:]) -> i32 = "goose_cuda_staging_finish_f32";
 extern fn staging_finish_u32(stage: u64, nbytes: i64, dst: u32[:]) -> i32 = "goose_cuda_staging_finish_u32";
 extern fn staging_finish_i32(stage: u64, nbytes: i64, dst: i32[:]) -> i32 = "goose_cuda_staging_finish_i32";
+extern fn staging_finish_u64(stage: u64, nbytes: i64, dst: u64[:]) -> i32 = "goose_cuda_staging_finish_u64";
+extern fn dtoh_sync_u32(dptr: u64, dst: u32[:], stream: u64) -> i32 = "goose_cuda_dtoh_sync_u32";
 
 extern fn module_load_ptx(ptx: const u8[:]) -> u64 = "goose_cuda_module_load_ptx";
 extern fn module_unload(mod_h: u64) = "goose_cuda_module_unload";

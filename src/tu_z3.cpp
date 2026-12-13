@@ -47,6 +47,7 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
         };
         for (auto sp : ast.fnspecs)
             if (sp->live && sp->body) drop(sp->body);
+        ast.SaveSpecBadges();
         return 0;
     }
 #ifdef GOOSE_Z3
@@ -57,7 +58,10 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
         anycontract = anycontract ||
                       (sp->live && sp->body &&
                        (Ast::IsGpuKernel(sp->sf) || ContractProver::HasContract(sp->body, cfg.z3bounds, hotset)));
-    if (!sess && !anycontract && !cfg.verdict) return 0;
+    if (!sess && !anycontract && !cfg.verdict) {
+        ast.SaveSpecBadges();
+        return 0;
+    }
     if (!sess) {
         sess.reset(new Z3Session());
         sess->prover = make_unique<ContractProver>(ast, 2000000, cfg.report, cfg.msgs);
@@ -70,11 +74,12 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     prover->Run();
     return prover->FinishAndReport(bce, cfg);
 #else
-    (void)ast; (void)sess; (void)purity; (void)bce; (void)cfg;
+    (void)sess; (void)purity; (void)bce; (void)cfg;
     if (cfg.require_proved || cfg.verdict) {
         fprintf(stderr, "error: built without Z3 support\n");
         return 1;
     }
+    ast.SaveSpecBadges();
     return 0;
 #endif
 }

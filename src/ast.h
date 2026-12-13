@@ -3446,6 +3446,15 @@ struct Ast {
     int gpu_kernels_total = 0, gpu_kernels_proved = 0, gpu_kernels_failed = 0;
     bool gpu_verified = false;
     vector<GpuVerdictItem> gpu_verdict_items;
+    map<int, map<int, string>> spec_badges;  // fileidx -> line -> inline `@spec` LSP inlay badge
+
+    void SaveSpecBadges() const {
+        for (auto &[fi, lines] : spec_badges) {
+            if (fi < 0 || fi >= (int)sources.size() || StdlibFile(fi) || !sources[fi].second || lines.empty())
+                continue;
+            WriteVerdictBadgeFile(sources[fi].first, *sources[fi].second, lines);
+        }
+    }
 
     static bool IsGpuKernel(const SFunction *sf) {
         if (!sf) return false;
@@ -3454,6 +3463,13 @@ struct Ast {
                 (n.ns == "gpu" && n.name == "kernel"))
                 return true;
         return false;
+    }
+
+    static bool IsGpuAtomic(const SFunction *sf) {
+        if (!sf || sf->ns != "gpu") return false;
+        return sf->name == "atomic_cas_u64" || sf->name == "atomic_cas_u32" ||
+               sf->name == "atomic_add_u32" || sf->name == "atomic_or_u32" ||
+               sf->name == "atomic_load_u64";
     }
 
     static bool IsSharedTileType(const TypeExpr *t, TypeExpr **elem_out = nullptr, int64_t *n_out = nullptr) {

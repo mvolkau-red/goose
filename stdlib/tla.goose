@@ -19,6 +19,9 @@
 import std;
 import comptime;
 import dictionary;
+import os;
+import fs;
+import proc;
 
 namespace tla;
 
@@ -340,4 +343,107 @@ fn expand(file: const u8[:], line: i64, segs: (const u8[:])[:], holes: (const u8
         }
     }
     check_inline_spec(sp, file, line);
+}
+
+// ---- Thin verbatim `.tla` / `.cfg` `#check #run tla::check(...)` interop (Phase 31C) ----
+// Runs `tlc` (resolved via `GOOSE_TLC_BIN` or `goose run tools/tla/tlc.goose`) with `--exact --format=json`,
+// reports `check_error` on any invariant/liveness/deadlock failure, and optionally emits an inline LSP badge.
+struct ConstBind {
+    name: const u8[:],
+    val:  const u8[:],
+}
+
+pure fn bind_const(name: const u8[:], val: const u8[:]) -> ConstBind = ConstBind { name, val }
+
+fn resolve_tlc_cmd(tlc_bin: u8[>..]&, goose_bin: u8[>..]&) -> bool {
+    tlc_bin.clear();
+    goose_bin.clear();
+    if env("GOOSE_TLC_BIN", tlc_bin) && tlc_bin.len > 0 && file_exists(tlc_bin[..]) {
+        return true;
+    }
+    if env("GOOSE_BIN", goose_bin) && goose_bin.len > 0 { return false; }
+    goose_bin.append("goose");
+    return false;
+}
+
+fn check_file(spec_path: const u8[:], cfg_path: const u8[:] = "",
+              badge_sym: const u8[:] = "", exact: bool = true) {
+    var tlc_bin: u8[>..] = [];
+    var goose_bin: u8[>..] = [];
+    let has_tlc = resolve_tlc_cmd(tlc_bin, goose_bin);
+    var av: (const u8[:])[>..] = [];
+    if has_tlc {
+        av.push(tlc_bin[..]);
+    } else {
+        av.push(goose_bin[..]);
+        av.push("run");
+        av.push("tools/tla/tlc.goose");
+        av.push("--");
+    }
+    if exact { av.push("--exact"); }
+    av.push("--format=json");
+    av.push(spec_path);
+    if cfg_path.len > 0 { av.push(cfg_path); }
+    let res = proc::run(av[..]);
+    if res.code != 0 || find_bytes(res.out[..], "\"verdict\":\"PASS\"") < 0 {
+        let combined = str(res.out[..], res.err[..]);
+        check_error(spec_path, 1, str("tla::check_file failed for ", spec_path, ": ", trim(combined[..])));
+        return;
+    }
+    if badge_sym.len > 0 {
+        ct_badge_sym(badge_sym, str("✓ TLA+ exact OK (", spec_path, ")")[..]);
+    }
+}
+
+var tla_inline_seq: i64 = 0;
+
+pure fn valid_mod_name(s: const u8[:]) -> bool {
+    if s.len == 0 || s.len > 64 { return false; }
+    for c in s {
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+fn check_inline(mod_name: const u8[:], tla_src: const u8[:], cfg_src: const u8[:],
+                binds: const ConstBind[:] = [], badge_sym: const u8[:] = "") {
+    if !valid_mod_name(mod_name) {
+        check_error("<tla::check_inline>", 1, str("invalid TLA+ module name `", mod_name, "` (use [A-Za-z0-9_])"));
+        return;
+    }
+    let td, ok_td = temp_dir();
+    if !ok_td {
+        check_error("<tla::check_inline>", 1, "cannot locate temp_dir()");
+        return;
+    }
+    let seq = tla_inline_seq;
+    tla_inline_seq += 1;
+    var dir: u8[>..] = [];
+    fs::join(dir, td[..], str("goose_tlacheck_", pid(), "_", seq, "_", mod_name)[..]);
+    let _ = fs::remove_tree(dir[..]);
+    if !fs::make_dirs(dir[..]) {
+        check_error("<tla::check_inline>", 1, str("cannot create temp dir: ", dir[..]));
+        return;
+    }
+    var spath: u8[>..] = [];
+    fs::join(spath, dir[..], str(mod_name, ".tla")[..]);
+    var cpath: u8[>..] = [];
+    fs::join(cpath, dir[..], str(mod_name, ".cfg")[..]);
+    var full_cfg: u8[>..] = [];
+    full_cfg.append(cfg_src);
+    if binds.len > 0 {
+        if full_cfg.len > 0 && full_cfg[full_cfg.len - 1] != '\n' { full_cfg.push('\n'); }
+        full_cfg.append("CONSTANTS\n");
+        for b in binds {
+            format(full_cfg, "    ", b.name, " = ", b.val, "\n");
+        }
+    }
+    if !write_file(spath[..], tla_src) || !write_file(cpath[..], full_cfg[..]) {
+        let _ = fs::remove_tree(dir[..]);
+        check_error("<tla::check_inline>", 1, str("failed to write temporary TLA+ spec in ", dir[..]));
+        return;
+    }
+    check_file(spath[..], cpath[..], badge_sym, true);
+    let _ = fs::remove_tree(dir[..]);
 }

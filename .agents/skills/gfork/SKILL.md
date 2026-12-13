@@ -19,7 +19,7 @@ Always pair this skill with [ponytails](../ponytails/SKILL.md) (read it before c
 ## Core Design Invariants (Never Violate)
 
 1. **One general mechanism per need.** Never add benchmark-only flags, HTTP-specific C bypasses, or one-off DSL hacks. Every optimization or abstraction must generalize across Goose workloads (web, TLA+, CLI, parsers, DB, GPU).
-2. **0 new reserved keywords.** Directives use `#` (`#platform`, `#if`, `#for`, `#assert`, `#requires`); metadata uses `@expr` / `@!expr`; contextual words (`is`, `invariant`, `from`) must keep identifier compatibility.
+2. **0 new reserved keywords & strict 4-sigil discipline.** `#`/`#!` = compile-time & codegen (`#if`, `#for`, `#assert`, `#requires`, `#run`, `#insert`, `#check`, `#platform`, `#gpu::kernel`, `#hot`, `#web::*`, `#comptime(native)`); `@`/`@!` = formal verification & proofs ONLY (`@monoid`, `@must_use`, `@expect`, `@spec::*`, `@vopr::*`); `$` = string/template interpolation & control flow (`$for`/`$if`/`$else`/`$do`/`${=raw}`); `const` = immutability & upstream compat. Contextual words (`is`, `invariant`, `from`) keep identifier compatibility.
 3. **Use the fastest fork defaults everywhere.** If a fast primitive exists in Gfork (`stdlib/search.goose` AVX2 + `< 16 B` inline SWAR, `stdlib/dispatch.goose`, `stdlib/io_ring.goose`, `sqlite::reg_stmt` persistent statements, `linear`/`sealed` zero-byte witnesses, `soa struct`, `bitmap_pool`, `swar.goose`), every semantically similar path must use it.
 4. **Dogfood formalization & verification.** Cover state machines with TLA+ specs (`docs/design/*.tla`, wired into `test/tla_ci.goose` with non-vacuous `\* @sometimes` checks), prove algebraic/bounds/invariant properties with Z3 (`requires`/`ensures`/`sealed struct invariant`/`@monoid`), and enforce protocols statically with `linear` + `sealed`.
 5. **No stale back-compat layers.** Gfork has no public version lock yet — drop obsolete wrappers, dead code, and indirect adapters cleanly.
@@ -74,7 +74,7 @@ Run read-only `research` subagents (never trust self-review alone) until **`CONV
 ### 6. Full Cross-Platform Verification Gate
 All of the following must pass before committing:
 - **0 C++ compiler warnings** on Windows (`cmake --build build_win --config Release -j 8`) and WSL2 (`cmake --build /home/dadhi/goose_wsl_unity -j 8`).
-- **Windows**: `phase30_verify`, `phase29a_verify`, `phase29b_verify`, `phase27c_verify`, `phase27d_verify` (plus any phase-specific suites), `goose format --verify` on all touched `.goose` files, and `cd tree-sitter && npx tree-sitter test` (**46/46 = 100%**).
+- **Windows**: `phase30_verify`, `phase29a_verify`, `phase29b_verify`, `phase27c_verify`, `phase27d_verify` (plus any phase-specific suites), `goose format --verify` on all touched `.goose` files, and `cd tree-sitter && npx tree-sitter test` (**47/47 = 100%**).
 - **WSL2**: `phase30_verify`, `tla_ci` (**19/19** using `/home/dadhi/tlc_27c`), `phase29a_verify`, `phase29b_verify`, and `PYTHONPATH=scripts:test python3 test/format.py /home/dadhi/goose_wsl_unity/goose`.
 
 ### 7. Docs, PR #1, Clean, Commit & Push
@@ -87,6 +87,7 @@ All of the following must pass before committing:
 
 ## Operational & Platform Hygiene
 
+- **Strict Time-Boxing (Mandatory)**: ALWAYS set `NotificationTimeoutSeconds` on EVERY non-daemon `run_command` (e.g., `60`–`90`s for single tests/incremental builds, `120`–`180`s for full builds/suites/benchmarks), and pass explicit process timeouts / step bounds inside tests and loops so a hang or runaway spill/search NEVER stalls silently without an immediate wakeup and kill/diagnose.
 - **Windows PowerShell 5.1**: Never use `&&`/`||` chaining or POSIX flags; set `$env:GOOSE_HOME = 'e:\Dev\goose\.work\goose_home_win'` for isolated Windows test builds.
 - **WSL2 invocations**: Never embed `$VAR`, `|`, or unescaped `(` inside `wsl.exe -- bash -lc '...'` from PowerShell; write a small `.sh` script (e.g., under scratch) and invoke `wsl.exe -- bash /mnt/.../script.sh`.
 - **Linux `<linux/io_uring.h>` gotchas**:

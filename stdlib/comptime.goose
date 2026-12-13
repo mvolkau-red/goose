@@ -303,6 +303,8 @@ fn emit_edit_cmd(kind: const u8[:], file: const u8[:], start: i64, end: i64, rep
 fn check_error(file: const u8[:], line: i64, msg: const u8[:]) { emit_diag_cmd("ERROR", file, line, msg); }
 fn check_warn(file: const u8[:], line: i64, msg: const u8[:]) { emit_diag_cmd("WARN", file, line, msg); }
 fn check_note(file: const u8[:], line: i64, msg: const u8[:]) { emit_diag_cmd("NOTE", file, line, msg); }
+fn ct_badge(file: const u8[:], line: i64, text: const u8[:]) { emit_diag_cmd("BADGE", file, line, text); }
+fn ct_badge_sym(sym_qname: const u8[:], text: const u8[:]) { emit_fn_cmd("BADGE_SYM", sym_qname, text); }
 fn ct_add_requires(fn_qname: const u8[:], expr: const u8[:]) { emit_fn_cmd("REQUIRES", fn_qname, expr); }
 fn ct_add_ensures(fn_qname: const u8[:], expr: const u8[:]) { emit_fn_cmd("ENSURES", fn_qname, expr); }
 

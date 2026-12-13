@@ -74,6 +74,12 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                     report_fail(cl->line, cat(label, " `", root_sp->sf->qname,
                                               "` is not abortfree: reachable runtime ",
                                               cl->builtin == B_ABORT ? "abort()" : "assert()"));
+                } else if (cl->builtin < 0 && cl->spec && Ast::IsGpuAtomic(cl->spec->sf)) {
+                    if (!cl->nobc) {
+                        errs++;
+                        report_fail(cl->line, cat(label, " `", root_sp->sf->qname,
+                                                  "` is not abortfree: unproven bounds check on GPU atomic access"));
+                    }
                 } else if (cl->builtin < 0 && cl->spec && cl->spec->body && !cl->spec->sf->isextern &&
                            cl->spec->sf->ns != "gpu" && cl->spec->sf->ns != "math") {
                     if (visited_helpers.insert(cl->spec).second) {
@@ -160,6 +166,7 @@ inline bool IsMathCall(const Call *c, const char *leaf) {
 }
 
 inline bool IsFloat32(const TypeExpr *t) { return t && t->kind == TY_FLT; }
+inline bool IsF64(const TypeExpr *t) { return t && t->kind == TY_FLT && t->fltstorage == FS_F64; }
 inline bool IsWide64(const TypeExpr *t) {
     if (!t) return false;
     if (t->kind == TY_FLT) return t->fltstorage == FS_F64;
@@ -171,6 +178,7 @@ inline int ElemBytes(const TypeExpr *t) {
     if (t->kind == TY_BOOL) return 1;
     if (t->kind == TY_INT && (t->intstorage == IS_U8 || t->intstorage == IS_I8)) return 1;
     if (t->kind == TY_INT && (t->intstorage == IS_U16 || t->intstorage == IS_I16)) return 2;
+    if (t->kind == TY_INT && (t->intstorage == IS_U64 || t->intstorage == IS_I64)) return 8;
     return 4;
 }
 inline string HexF32(double v) {
@@ -194,8 +202,13 @@ struct PtxEmitter {
     string smem_decls;
     string body;
 
-    enum RegKind { RK_U32, RK_S32, RK_F32, RK_PRED };
+    enum RegKind { RK_U32, RK_S32, RK_U64, RK_S64, RK_F32, RK_PRED };
     struct ValReg { string reg; RegKind kind = RK_U32; };
+    static bool Is64(RegKind k) { return k == RK_U64 || k == RK_S64; }
+    static bool IsSigned(RegKind k) { return k == RK_S32 || k == RK_S64; }
+    static const char *IntTy(RegKind k) {
+        return Is64(k) ? (k == RK_S64 ? "s64" : "u64") : (k == RK_S32 ? "s32" : "u32");
+    }
 
     struct SliceParam {
         string ptr_reg;     // %rd holding device base pointer (non-SoA)
@@ -237,20 +250,29 @@ struct PtxEmitter {
     string AllocP() { return cat("%p", np++); }
     string NewLbl(const char *pfx = "L") { return cat(pfx, "_", nlbl++); }
     void Emit(const string &s) { Append(body, "    ", s, "\n"); }
-    static const char *MovTy(RegKind k) { return k == RK_F32 ? "f32" : k == RK_PRED ? "pred" : "b32"; }
+    static const char *MovTy(RegKind k) {
+        if (k == RK_F32) return "f32";
+        if (k == RK_PRED) return "pred";
+        if (Is64(k)) return "b64";
+        return "b32";
+    }
 
     static RegKind KindOf(const TypeExpr *t) {
         if (!t) return RK_U32;
         if (t->kind == TY_FLT) return RK_F32;
         if (t->kind == TY_BOOL) return RK_PRED;
-        if (t->kind == TY_INT && (t->intstorage == IS_I32 || t->intstorage == IS_I64 || t->intstorage == IS_I8 || t->intstorage == IS_I16))
-            return RK_S32;
+        if (t->kind == TY_INT) {
+            if (t->intstorage == IS_U64) return RK_U64;
+            if (t->intstorage == IS_I64) return RK_S64;
+            if (t->intstorage == IS_I32 || t->intstorage == IS_I8 || t->intstorage == IS_I16) return RK_S32;
+        }
         return RK_U32;
     }
 
     string AllocFor(RegKind k) {
         if (k == RK_F32) return AllocF();
         if (k == RK_PRED) return AllocP();
+        if (Is64(k)) return AllocRD();
         return AllocR();
     }
 
@@ -263,7 +285,9 @@ struct PtxEmitter {
             if (t->intstorage == IS_I8) return "s8";
             if (t->intstorage == IS_U16) return "u16";
             if (t->intstorage == IS_I16) return "s16";
-            if (t->intstorage == IS_I32 || t->intstorage == IS_I64) return "s32";
+            if (t->intstorage == IS_I32) return "s32";
+            if (t->intstorage == IS_U64) return "u64";
+            if (t->intstorage == IS_I64) return "s64";
         }
         return "u32";
     }
@@ -272,14 +296,41 @@ struct PtxEmitter {
         if (v.kind == want) return v;
         if ((v.kind == RK_U32 && want == RK_S32) || (v.kind == RK_S32 && want == RK_U32))
             return { v.reg, want };
+        if ((v.kind == RK_U64 && want == RK_S64) || (v.kind == RK_S64 && want == RK_U64))
+            return { v.reg, want };
+        if (v.kind == RK_U32 && Is64(want)) {
+            auto rd = AllocRD();
+            Emit(cat("cvt.u64.u32 ", rd, ", ", v.reg, ";"));
+            return { rd, want };
+        }
+        if (v.kind == RK_S32 && Is64(want)) {
+            auto rd = AllocRD();
+            Emit(cat("cvt.s64.s32 ", rd, ", ", v.reg, ";"));
+            return { rd, want };
+        }
+        if (Is64(v.kind) && (want == RK_U32 || want == RK_S32)) {
+            auto r = AllocR();
+            Emit(cat("cvt.u32.u64 ", r, ", ", v.reg, ";"));
+            return { r, want };
+        }
         if (v.kind == RK_PRED && (want == RK_U32 || want == RK_S32)) {
             auto r = AllocR();
             Emit(cat("selp.u32 ", r, ", 1, 0, ", v.reg, ";"));
             return { r, want };
         }
+        if (v.kind == RK_PRED && Is64(want)) {
+            auto rd = AllocRD();
+            Emit(cat("selp.u64 ", rd, ", 1, 0, ", v.reg, ";"));
+            return { rd, want };
+        }
         if ((v.kind == RK_U32 || v.kind == RK_S32) && want == RK_PRED) {
             auto p = AllocP();
             Emit(cat("setp.ne.u32 ", p, ", ", v.reg, ", 0;"));
+            return { p, RK_PRED };
+        }
+        if (Is64(v.kind) && want == RK_PRED) {
+            auto p = AllocP();
+            Emit(cat("setp.ne.u64 ", p, ", ", v.reg, ", 0;"));
             return { p, RK_PRED };
         }
         if (v.kind == RK_U32 && want == RK_F32) {
@@ -292,6 +343,16 @@ struct PtxEmitter {
             Emit(cat("cvt.rn.f32.s32 ", f, ", ", v.reg, ";"));
             return { f, RK_F32 };
         }
+        if (v.kind == RK_U64 && want == RK_F32) {
+            auto f = AllocF();
+            Emit(cat("cvt.rn.f32.u64 ", f, ", ", v.reg, ";"));
+            return { f, RK_F32 };
+        }
+        if (v.kind == RK_S64 && want == RK_F32) {
+            auto f = AllocF();
+            Emit(cat("cvt.rn.f32.s64 ", f, ", ", v.reg, ";"));
+            return { f, RK_F32 };
+        }
         if (v.kind == RK_F32 && want == RK_U32) {
             auto r = AllocR();
             Emit(cat("cvt.rzi.u32.f32 ", r, ", ", v.reg, ";"));
@@ -301,6 +362,16 @@ struct PtxEmitter {
             auto r = AllocR();
             Emit(cat("cvt.rzi.s32.f32 ", r, ", ", v.reg, ";"));
             return { r, RK_S32 };
+        }
+        if (v.kind == RK_F32 && want == RK_U64) {
+            auto rd = AllocRD();
+            Emit(cat("cvt.rzi.u64.f32 ", rd, ", ", v.reg, ";"));
+            return { rd, RK_U64 };
+        }
+        if (v.kind == RK_F32 && want == RK_S64) {
+            auto rd = AllocRD();
+            Emit(cat("cvt.rzi.s64.f32 ", rd, ", ", v.reg, ";"));
+            return { rd, RK_S64 };
         }
         if (v.kind == RK_PRED && want == RK_F32) return ToReg(ToReg(v, RK_U32), RK_F32);
         if (v.kind == RK_F32 && want == RK_PRED) {
@@ -405,22 +476,26 @@ struct PtxEmitter {
         return true;
     }
 
-    // Emit masked shift count (`rhs & 31`) matching Goose spec §3 and Z3 model.
-    string MaskShift(const string &r) {
+    // Emit masked shift count (`rhs & 31` or `rhs & 63`) matching Goose spec §3 and Z3 model.
+    string MaskShift(const string &r, int mask = 31) {
         auto m = AllocR();
-        Emit(cat("and.b32 ", m, ", ", r, ", 31;"));
+        Emit(cat("and.b32 ", m, ", ", r, ", ", mask, ";"));
         return m;
     }
 
     // Emit Euclidean signed modulo (`[0, |r|)`) matching Goose spec & Z3 `bvsmod`.
-    string EmitEuclidModS32(const string &lv, const string &rv) {
-        auto rem = AllocR(), absr = AllocR(), dst = AllocR();
+    string EmitEuclidMod(const string &lv, const string &rv, bool w64) {
+        auto rem = w64 ? AllocRD() : AllocR();
+        auto absr = w64 ? AllocRD() : AllocR();
+        auto dst = w64 ? AllocRD() : AllocR();
         auto pneg = AllocP();
-        Emit(cat("rem.s32 ", rem, ", ", lv, ", ", rv, ";"));
-        Emit(cat("abs.s32 ", absr, ", ", rv, ";"));
-        Emit(cat("setp.lt.s32 ", pneg, ", ", rem, ", 0;"));
-        Emit(cat("mov.b32 ", dst, ", ", rem, ";"));
-        Emit(cat("@", pneg, " add.s32 ", dst, ", ", rem, ", ", absr, ";"));
+        const char *sty = w64 ? "s64" : "s32";
+        const char *bty = w64 ? "b64" : "b32";
+        Emit(cat("rem.", sty, " ", rem, ", ", lv, ", ", rv, ";"));
+        Emit(cat("abs.", sty, " ", absr, ", ", rv, ";"));
+        Emit(cat("setp.lt.", sty, " ", pneg, ", ", rem, ", 0;"));
+        Emit(cat("mov.", bty, " ", dst, ", ", rem, ";"));
+        Emit(cat("@", pneg, " add.", sty, " ", dst, ", ", rem, ", ", absr, ";"));
         return dst;
     }
 
@@ -433,25 +508,37 @@ struct PtxEmitter {
             Emit(cat(ins, " ", dst, ", ", a, ", ", b, ";"));
             return true;
         }
-        bool u = (k == RK_U32);
-        const char *ity = u ? "u32" : "s32";
+        bool w64 = Is64(k);
+        bool u = (k == RK_U32 || k == RK_U64);
+        const char *ity = IntTy(k);
+        const char *bty = w64 ? "b64" : "b32";
         switch (op) {
             case T_PLUSEQ: Emit(cat("add.", ity, " ", dst, ", ", a, ", ", b, ";")); return true;
             case T_MINUSEQ: Emit(cat("sub.", ity, " ", dst, ", ", a, ", ", b, ";")); return true;
             case T_MULEQ: Emit(cat("mul.lo.", ity, " ", dst, ", ", a, ", ", b, ";")); return true;
             case T_DIVEQ: Emit(cat("div.", ity, " ", dst, ", ", a, ", ", b, ";")); return true;
             case T_MODEQ:
-                if (u) Emit(cat("rem.u32 ", dst, ", ", a, ", ", b, ";"));
+                if (u) Emit(cat("rem.", ity, " ", dst, ", ", a, ", ", b, ";"));
                 else {
-                    auto em = EmitEuclidModS32(a, b);
-                    Emit(cat("mov.b32 ", dst, ", ", em, ";"));
+                    auto em = EmitEuclidMod(a, b, w64);
+                    Emit(cat("mov.", bty, " ", dst, ", ", em, ";"));
                 }
                 return true;
-            case T_ANDEQ: Emit(cat("and.b32 ", dst, ", ", a, ", ", b, ";")); return true;
-            case T_OREQ: Emit(cat("or.b32 ", dst, ", ", a, ", ", b, ";")); return true;
-            case T_XOREQ: Emit(cat("xor.b32 ", dst, ", ", a, ", ", b, ";")); return true;
-            case T_SHLEQ: { auto s = MaskShift(b); Emit(cat("shl.b32 ", dst, ", ", a, ", ", s, ";")); return true; }
-            case T_SHREQ: { auto s = MaskShift(b); Emit(cat("shr.", ity, " ", dst, ", ", a, ", ", s, ";")); return true; }
+            case T_ANDEQ: Emit(cat("and.", bty, " ", dst, ", ", a, ", ", b, ";")); return true;
+            case T_OREQ: Emit(cat("or.", bty, " ", dst, ", ", a, ", ", b, ";")); return true;
+            case T_XOREQ: Emit(cat("xor.", bty, " ", dst, ", ", a, ", ", b, ";")); return true;
+            case T_SHLEQ: {
+                auto b32 = w64 ? ToReg({ b, k }, RK_U32).reg : b;
+                auto s = MaskShift(b32, w64 ? 63 : 31);
+                Emit(cat("shl.", bty, " ", dst, ", ", a, ", ", s, ";"));
+                return true;
+            }
+            case T_SHREQ: {
+                auto b32 = w64 ? ToReg({ b, k }, RK_U32).reg : b;
+                auto s = MaskShift(b32, w64 ? 63 : 31);
+                Emit(cat("shr.", ity, " ", dst, ", ", a, ", ", s, ";"));
+                return true;
+            }
             default: Fail(ln, "gpu_ptx: unsupported compound assignment"); return false;
         }
     }
@@ -460,6 +547,12 @@ struct PtxEmitter {
         if (!n || bad) return { "%r0", RK_U32 };
         if (auto il = Is<IntLit>(n)) {
             auto k = KindOf(il->exprtype);
+            if (Is64(k)) {
+                auto rd = AllocRD();
+                if (k == RK_S64 && !il->uns) Emit(cat("mov.s64 ", rd, ", ", (int64_t)il->val, ";"));
+                else Emit(cat("mov.u64 ", rd, ", ", (uint64_t)il->val, ";"));
+                return { rd, k };
+            }
             bool bad_rng = il->uns || (k == RK_S32 ? (il->val < INT32_MIN || il->val > INT32_MAX)
                                                    : (il->val < 0 || il->val > (int64_t)UINT32_MAX));
             if (bad_rng) {
@@ -485,8 +578,8 @@ struct PtxEmitter {
             if (id->vdef) {
                 if (auto it = vregs.find(id->vdef); it != vregs.end()) return it->second;
                 if (id->vdef->isglobal && id->vdef->constknown) {
-                    if (IsWide64(id->vdef->type)) {
-                        Fail(n->line, cat("gpu_ptx: 64-bit constant global `", id->name, "` is not supported in GPU kernels"));
+                    if (IsF64(id->vdef->type)) {
+                        Fail(n->line, cat("gpu_ptx: f64 constant global `", id->name, "` is not supported in GPU kernels"));
                         return { "%r0", RK_U32 };
                     }
                     auto k = KindOf(id->vdef->type);
@@ -494,6 +587,12 @@ struct PtxEmitter {
                         auto f = AllocF();
                         Emit(cat("mov.f32 ", f, ", ", HexF32(id->vdef->constfval), ";"));
                         return { f, RK_F32 };
+                    }
+                    if (Is64(k)) {
+                        auto rd = AllocRD();
+                        if (k == RK_S64 && !id->vdef->constuns) Emit(cat("mov.s64 ", rd, ", ", (int64_t)id->vdef->constval, ";"));
+                        else Emit(cat("mov.u64 ", rd, ", ", (uint64_t)id->vdef->constval, ";"));
+                        return { rd, k };
                     }
                     bool bad_g = id->vdef->constuns ||
                                  (k == RK_S32 ? (id->vdef->constval < INT32_MIN || id->vdef->constval > INT32_MAX)
@@ -513,8 +612,8 @@ struct PtxEmitter {
         }
         if (auto ca = Is<AsCast>(n)) {
             auto ct = ca->totype ? ca->totype : ca->exprtype;
-            if (!ca->implicit && IsWide64(ct)) {
-                Fail(ca->line, "gpu_ptx: explicit 64-bit casts (i64/u64/f64) are not supported in GPU kernels");
+            if (!ca->implicit && IsF64(ct)) {
+                Fail(ca->line, "gpu_ptx: explicit f64 casts are not supported in GPU kernels");
                 return { "%r0", RK_U32 };
             }
             auto v = ToReg(EmitExpr(ca->child), KindOf(ct));
@@ -553,7 +652,8 @@ struct PtxEmitter {
             auto v = EmitExpr(u->child);
             if (u->op == T_MINUS) {
                 auto dst = AllocFor(v.kind);
-                Emit(cat("neg.", v.kind == RK_F32 ? "f32 " : "s32 ", dst, ", ", v.reg, ";"));
+                const char *nt = v.kind == RK_F32 ? "f32 " : Is64(v.kind) ? "s64 " : "s32 ";
+                Emit(cat("neg.", nt, dst, ", ", v.reg, ";"));
                 return { dst, v.kind };
             }
             if (u->op == T_NOT) {
@@ -563,8 +663,8 @@ struct PtxEmitter {
                 return { dst, RK_PRED };
             }
             if (u->op == T_BITNOT) {
-                auto dst = AllocR();
-                Emit(cat("not.b32 ", dst, ", ", v.reg, ";"));
+                auto dst = AllocFor(v.kind);
+                Emit(cat("not.", Is64(v.kind) ? "b64 " : "b32 ", dst, ", ", v.reg, ";"));
                 return { dst, v.kind };
             }
             Fail(n->line, "gpu_ptx: unsupported unary operator");
@@ -585,22 +685,26 @@ struct PtxEmitter {
             auto lv = EmitExpr(b->left);
             auto rv = EmitExpr(b->right);
             if (b->op == T_SHL || b->op == T_SHR) {
-                bool is_u = (lv.kind == RK_U32);
-                auto cnt = MaskShift(ToReg(rv, RK_U32).reg);
-                auto dst = AllocR();
-                if (b->op == T_SHL) Emit(cat("shl.b32 ", dst, ", ", lv.reg, ", ", cnt, ";"));
-                else Emit(cat("shr.", is_u ? "u32 " : "s32 ", dst, ", ", lv.reg, ", ", cnt, ";"));
+                bool w64 = Is64(lv.kind);
+                auto cnt = MaskShift(ToReg(rv, RK_U32).reg, w64 ? 63 : 31);
+                auto dst = AllocFor(lv.kind);
+                if (b->op == T_SHL) Emit(cat("shl.", w64 ? "b64 " : "b32 ", dst, ", ", lv.reg, ", ", cnt, ";"));
+                else Emit(cat("shr.", IntTy(lv.kind), " ", dst, ", ", lv.reg, ", ", cnt, ";"));
                 return { dst, lv.kind };
             }
             bool is_f = lv.kind == RK_F32 || rv.kind == RK_F32 || IsFloat32(b->exprtype);
             bool is_cmp = (b->op == T_EQ || b->op == T_NEQ || b->op == T_LT || b->op == T_LTEQ || b->op == T_GT || b->op == T_GTEQ);
+            bool is_w64 = !is_f && (Is64(lv.kind) || Is64(rv.kind) ||
+                                    (!is_cmp && b->exprtype && b->exprtype->kind == TY_INT && Is64(KindOf(b->exprtype))));
             bool is_u = false;
             if (!is_f) {
-                if (is_cmp) is_u = (lv.kind == RK_U32 && rv.kind == RK_U32);
-                else if (b->exprtype && b->exprtype->kind == TY_INT) is_u = (KindOf(b->exprtype) == RK_U32);
-                else is_u = (lv.kind == RK_U32 && rv.kind == RK_U32);
+                bool lu = (lv.kind == RK_U32 || lv.kind == RK_U64);
+                bool ru = (rv.kind == RK_U32 || rv.kind == RK_U64);
+                if (is_cmp) is_u = (lu && ru);
+                else if (b->exprtype && b->exprtype->kind == TY_INT) is_u = !IsSigned(KindOf(b->exprtype));
+                else is_u = (lu && ru);
             }
-            RegKind opk = is_f ? RK_F32 : (is_u ? RK_U32 : RK_S32);
+            RegKind opk = is_f ? RK_F32 : (is_w64 ? (is_u ? RK_U64 : RK_S64) : (is_u ? RK_U32 : RK_S32));
             if (is_cmp) {
                 if (lv.kind == RK_PRED && rv.kind == RK_PRED && (b->op == T_EQ || b->op == T_NEQ)) {
                     auto dst = AllocP();
@@ -617,7 +721,7 @@ struct PtxEmitter {
                 const char *cmp = b->op == T_EQ ? "eq" : b->op == T_NEQ ? "ne" :
                                   b->op == T_LT ? "lt" : b->op == T_LTEQ ? "le" :
                                   b->op == T_GT ? "gt" : "ge";
-                const char *ty = is_f ? "f32" : (is_u ? "u32" : "s32");
+                const char *ty = is_f ? "f32" : IntTy(opk);
                 auto dst = AllocP();
                 Emit(cat("setp.", cmp, ".", ty, " ", dst, ", ", lv.reg, ", ", rv.reg, ";"));
                 return { dst, RK_PRED };
@@ -633,19 +737,20 @@ struct PtxEmitter {
                 Emit(cat(op, " ", dst, ", ", lv.reg, ", ", rv.reg, ";"));
                 return { dst, RK_F32 };
             }
-            const char *ity = is_u ? "u32" : "s32";
+            const char *ity = IntTy(opk);
+            const char *bty = is_w64 ? "b64" : "b32";
             switch (b->op) {
                 case T_PLUS: Emit(cat("add.", ity, " ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
                 case T_MINUS: Emit(cat("sub.", ity, " ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
                 case T_MUL: Emit(cat("mul.lo.", ity, " ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
                 case T_DIV: Emit(cat("div.", ity, " ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
                 case T_MOD:
-                    if (is_u) Emit(cat("rem.u32 ", dst, ", ", lv.reg, ", ", rv.reg, ";"));
-                    else return { EmitEuclidModS32(lv.reg, rv.reg), RK_S32 };
+                    if (is_u) Emit(cat("rem.", ity, " ", dst, ", ", lv.reg, ", ", rv.reg, ";"));
+                    else return { EmitEuclidMod(lv.reg, rv.reg, is_w64), is_w64 ? RK_S64 : RK_S32 };
                     break;
-                case T_BITAND: Emit(cat("and.b32 ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
-                case T_BITOR: Emit(cat("or.b32 ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
-                case T_XOR: Emit(cat("xor.b32 ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
+                case T_BITAND: Emit(cat("and.", bty, " ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
+                case T_BITOR: Emit(cat("or.", bty, " ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
+                case T_XOR: Emit(cat("xor.", bty, " ", dst, ", ", lv.reg, ", ", rv.reg, ";")); break;
                 default: Fail(n->line, "gpu_ptx: unsupported integer binary op"); break;
             }
             return { dst, opk };
@@ -705,6 +810,50 @@ struct PtxEmitter {
             if (IsGpuCall(c, "bdim_x")) { auto r = AllocR(); Emit(cat("mov.u32 ", r, ", %ntid.x;")); return { r, RK_U32 }; }
             if (IsGpuCall(c, "bdim_y")) { auto r = AllocR(); Emit(cat("mov.u32 ", r, ", %ntid.y;")); return { r, RK_U32 }; }
             if (IsGpuCall(c, "workgroup_barrier")) { Emit("bar.sync 0;"); return { "%r0", RK_U32 }; }
+            auto resolve_atomic_addr = [&](int eb) -> string {
+                auto bid = Is<Ident>(c->args[0]);
+                if (!bid || !bid->vdef || !slices.count(bid->vdef) || slices[bid->vdef].is_soa) {
+                    Fail(c->line, "gpu_ptx: atomic target must be a flat slice parameter");
+                    return "%rd0";
+                }
+                return AddrOf(slices[bid->vdef].ptr_reg, EmitExpr(c->args[1]), eb);
+            };
+            if (IsGpuCall(c, "atomic_cas_u64") && c->args.size() == 4) {
+                auto addr = resolve_atomic_addr(8);
+                auto ev = ToReg(EmitExpr(c->args[2]), RK_U64);
+                auto dv = ToReg(EmitExpr(c->args[3]), RK_U64);
+                auto dst = AllocRD();
+                Emit(cat("atom.global.cas.b64 ", dst, ", [", addr, "], ", ev.reg, ", ", dv.reg, ";"));
+                return { dst, RK_U64 };
+            }
+            if (IsGpuCall(c, "atomic_cas_u32") && c->args.size() == 4) {
+                auto addr = resolve_atomic_addr(4);
+                auto ev = ToReg(EmitExpr(c->args[2]), RK_U32);
+                auto dv = ToReg(EmitExpr(c->args[3]), RK_U32);
+                auto dst = AllocR();
+                Emit(cat("atom.global.cas.b32 ", dst, ", [", addr, "], ", ev.reg, ", ", dv.reg, ";"));
+                return { dst, RK_U32 };
+            }
+            if (IsGpuCall(c, "atomic_add_u32") && c->args.size() == 3) {
+                auto addr = resolve_atomic_addr(4);
+                auto vv = ToReg(EmitExpr(c->args[2]), RK_U32);
+                auto dst = AllocR();
+                Emit(cat("atom.global.add.u32 ", dst, ", [", addr, "], ", vv.reg, ";"));
+                return { dst, RK_U32 };
+            }
+            if (IsGpuCall(c, "atomic_or_u32") && c->args.size() == 3) {
+                auto addr = resolve_atomic_addr(4);
+                auto vv = ToReg(EmitExpr(c->args[2]), RK_U32);
+                auto dst = AllocR();
+                Emit(cat("atom.global.or.b32 ", dst, ", [", addr, "], ", vv.reg, ";"));
+                return { dst, RK_U32 };
+            }
+            if (IsGpuCall(c, "atomic_load_u64") && c->args.size() == 2) {
+                auto addr = resolve_atomic_addr(8);
+                auto dst = AllocRD();
+                Emit(cat("ld.global.cg.u64 ", dst, ", [", addr, "];"));
+                return { dst, RK_U64 };
+            }
             if (IsMathCall(c, "sqrt") && c->args.size() == 1) {
                 auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
                 auto d = AllocF();
@@ -779,8 +928,8 @@ struct PtxEmitter {
                     smem[def] = { sym, elem, cnt };
                     continue;
                 }
-                if (IsWide64(def->type)) {
-                    Fail(vd->line, cat("gpu_ptx: 64-bit local `", def->name, "` is not supported in GPU kernels"));
+                if (IsF64(def->type)) {
+                    Fail(vd->line, cat("gpu_ptx: f64 local `", def->name, "` is not supported in GPU kernels"));
                     return;
                 }
                 auto k = KindOf(def->type);
@@ -791,6 +940,7 @@ struct PtxEmitter {
                 } else {
                     if (k == RK_F32) Emit(cat("mov.f32 ", dst, ", 0f00000000;"));
                     else if (k == RK_PRED) Emit(cat("setp.ne.u32 ", dst, ", 0, 0;"));
+                    else if (Is64(k)) Emit(cat("mov.u64 ", dst, ", 0;"));
                     else Emit(cat("mov.u32 ", dst, ", 0;"));
                 }
                 vregs[def] = { dst, k };
@@ -828,7 +978,7 @@ struct PtxEmitter {
         if (auto inc = Is<IncDec>(st)) {
             if (auto id = Is<Ident>(inc->lval); id && id->vdef && vregs.count(id->vdef)) {
                 auto dst = vregs[id->vdef];
-                Emit(cat(inc->op == T_INC ? "add." : "sub.", dst.kind == RK_S32 ? "s32 " : "u32 ", dst.reg, ", ", dst.reg, ", 1;"));
+                Emit(cat(inc->op == T_INC ? "add." : "sub.", IntTy(dst.kind), " ", dst.reg, ", ", dst.reg, ", 1;"));
                 return;
             }
             bool sh = false; string base; TypeExpr *ety = nullptr; Node *idxn = nullptr;
@@ -838,7 +988,7 @@ struct PtxEmitter {
                 auto ek = KindOf(ety);
                 auto cur = AllocFor(ek);
                 Emit(cat("ld.", sh ? "shared." : "global.", PtxElemTy(ety), " ", cur, ", [", addr, "];"));
-                Emit(cat(inc->op == T_INC ? "add." : "sub.", ek == RK_S32 ? "s32 " : "u32 ", cur, ", ", cur, ", 1;"));
+                Emit(cat(inc->op == T_INC ? "add." : "sub.", IntTy(ek), " ", cur, ", ", cur, ", 1;"));
                 Emit(cat("st.", sh ? "shared." : "global.", PtxElemTy(ety), " [", addr, "], ", cur, ";"));
                 return;
             }
@@ -865,23 +1015,24 @@ struct PtxEmitter {
                 return;
             }
             auto k = KindOf(fl->vdef->type);
-            auto iv = AllocR();
+            auto iv = AllocFor(k);
             auto sv = ToReg(EmitExpr(rng->lo), k);
             auto ev = ToReg(EmitExpr(rng->hi), k);
-            Emit(cat("mov.b32 ", iv, ", ", sv.reg, ";"));
+            const char *ity = IntTy(k);
+            Emit(cat("mov.", MovTy(k), " ", iv, ", ", sv.reg, ";"));
             vregs[fl->vdef] = { iv, k };
             auto l_top = NewLbl("F_TOP");
             auto l_step = NewLbl("F_STEP");
             auto l_end = NewLbl("F_END");
             Emit(cat(l_top, ":"));
             auto p = AllocP();
-            Emit(cat("setp.ge.", k == RK_S32 ? "s32 " : "u32 ", p, ", ", iv, ", ", ev.reg, ";"));
+            Emit(cat("setp.ge.", ity, " ", p, ", ", iv, ", ", ev.reg, ";"));
             Emit(cat("@", p, " bra ", l_end, ";"));
             loop_labels.push_back({ l_step, l_end });
             EmitBlock(fl->body);
             loop_labels.pop_back();
             Emit(cat(l_step, ":"));
-            Emit(cat("add.", k == RK_S32 ? "s32 " : "u32 ", iv, ", ", iv, ", 1;"));
+            Emit(cat("add.", ity, " ", iv, ", ", iv, ", 1;"));
             Emit(cat("bra ", l_top, ";"));
             Emit(cat(l_end, ":"));
             return;
@@ -1413,6 +1564,10 @@ struct GlslEmitter {
             for (size_t i = 0; i < vd->defs.size(); i++) {
                 auto def = vd->defs[i];
                 if (smem_info.count(def)) continue; // Declared at file scope as `shared`.
+                if (IsWide64(def->type)) {
+                    Fail(vd->line, cat("gpu_glsl: 64-bit local `", def->name, "` is not supported in GLSL/SPIR-V kernels"));
+                    return;
+                }
                 Indent();
                 auto dt = GlslTy(def->type);
                 Append(out, dt, " ", GlslId(def->name));

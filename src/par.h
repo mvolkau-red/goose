@@ -437,12 +437,17 @@ struct ParCheck {
         return c && c->spec && c->spec->sf && c->spec->sf->ns == "gpu" && c->spec->sf->name == leaf;
     }
 
+    static bool IsGpuAtomicIntrinsic(const Call *c) {
+        return c && c->spec && Ast::IsGpuAtomic(c->spec->sf);
+    }
+
     static bool IsGpuScalar(const TypeExpr *t) {
         if (!t) return false;
         if (t->kind == TY_BOOL) return true;
         if (t->kind == TY_FLT) return t->fltstorage == FS_F32;
         if (t->kind == TY_INT)
             return t->intstorage == IS_U32 || t->intstorage == IS_I32 ||
+                   t->intstorage == IS_U64 || t->intstorage == IS_I64 ||
                    t->intstorage == IS_U8 || t->intstorage == IS_I8 ||
                    t->intstorage == IS_U16 || t->intstorage == IS_I16;
         return false;
@@ -505,8 +510,12 @@ struct ParCheck {
         }
 
         // 2. Track thread-coordinate identities, SharedTile SMEM bytes, and varying vars.
-        enum IdxKind { IK_NONE = 0, IK_GID_X, IK_GID_Y, IK_TID_X, IK_TID_Y, IK_BID_X, IK_GID_2D };
+        enum IdxKind { IK_NONE = 0, IK_GID_X, IK_GID_Y, IK_TID_X, IK_TID_Y, IK_BID_X, IK_GID_2D, IK_ATOMIC_SLOT };
         map<VarDef *, IdxKind> idx_kind;
+        map<VarDef *, pair<VarDef *, int64_t>> atomic_slot_src; // let pos = atomic_add_u32(buf, const_k, 1)
+        set<VarDef *> atomic_params;                            // global slice params accessed via gpu::atomic_*
+        set<pair<VarDef *, int64_t>> tainted_atomic_slots;      // (buf, const_k) mutated by non-add-1 atomic
+        set<VarDef *> tainted_atomic_bufs;                      // buf mutated by non-const-index atomic
         set<VarDef *> varying;
         set<VarDef *> smem_vars;
         int64_t total_smem = 0;
@@ -527,7 +536,8 @@ struct ParCheck {
             if (!n) return false;
             if (auto c = Is<Call>(n)) {
                 if (IsGpuIntrinsic(c, "gid_x") || IsGpuIntrinsic(c, "gid_y") ||
-                    IsGpuIntrinsic(c, "tid_x") || IsGpuIntrinsic(c, "tid_y"))
+                    IsGpuIntrinsic(c, "tid_x") || IsGpuIntrinsic(c, "tid_y") ||
+                    IsGpuAtomicIntrinsic(c))
                     return true;
                 for (auto a : c->args) if (is_varying(a)) return true;
                 return false;
@@ -538,6 +548,28 @@ struct ParCheck {
             return v;
         };
 
+        auto extract_atomic_slot_src = [&](Node *n, pair<VarDef *, int64_t> &out_src) -> bool {
+            n = strip_cast(n);
+            if (auto c = Is<Call>(n); IsGpuIntrinsic(c, "atomic_add_u32") && c->args.size() == 3) {
+                auto bid = Is<Ident>(c->args[0]);
+                auto ki = Is<IntLit>(strip_cast(c->args[1]));
+                auto di = Is<IntLit>(strip_cast(c->args[2]));
+                if (bid && bid->vdef && param_set.count(bid->vdef) &&
+                    ki && !ki->uns && ki->val >= 0 && ki->val <= (int64_t)UINT32_MAX &&
+                    di && !di->uns && di->val == 1) {
+                    out_src = { bid->vdef, ki->val };
+                    return true;
+                }
+            }
+            if (auto id = Is<Ident>(n); id && id->vdef) {
+                if (auto it = atomic_slot_src.find(id->vdef); it != atomic_slot_src.end()) {
+                    out_src = it->second;
+                    return true;
+                }
+            }
+            return false;
+        };
+
         auto classify_idx = [&](Node *n) -> IdxKind {
             n = strip_cast(n);
             if (auto c = Is<Call>(n)) {
@@ -546,6 +578,8 @@ struct ParCheck {
                 if (IsGpuIntrinsic(c, "tid_x")) return IK_TID_X;
                 if (IsGpuIntrinsic(c, "tid_y")) return IK_TID_Y;
                 if (IsGpuIntrinsic(c, "bid_x")) return IK_BID_X;
+                pair<VarDef *, int64_t> asrc;
+                if (extract_atomic_slot_src(c, asrc)) return IK_ATOMIC_SLOT;
                 return IK_NONE;
             }
             if (auto id = Is<Ident>(n); id && id->vdef) {
@@ -672,7 +706,27 @@ struct ParCheck {
                     return;
                 }
                 if (c->spec->sf->ns == "gpu" || c->spec->sf->ns == "math") {
-                    // Built-in GPU / math intrinsic.
+                    if (IsGpuAtomicIntrinsic(c)) {
+                        auto aid = c->args.size() >= 1 ? Is<Ident>(c->args[0]) : nullptr;
+                        if (!aid || !aid->vdef || !param_set.count(aid->vdef) ||
+                            !aid->vdef->type || aid->vdef->type->kind != TY_SLICE) {
+                            Error(c->line, cat("#gpu::kernel `", fn->sf->qname,
+                                               "`: GPU atomic intrinsic target must be a slice parameter"));
+                            return;
+                        }
+                        atomic_params.insert(aid->vdef);
+                        // Any mutating atomic other than `atomic_add_u32(buf, const_k >= 0, 1)` taints that slot/buffer
+                        // so it cannot be trusted as a monotonic unique slot allocator for `IK_ATOMIC_SLOT`.
+                        if (!IsGpuIntrinsic(c, "atomic_load_u64")) {
+                            pair<VarDef *, int64_t> ok_add1;
+                            if (!extract_atomic_slot_src(c, ok_add1)) {
+                                auto ki = c->args.size() >= 2 ? Is<IntLit>(strip_cast(c->args[1])) : nullptr;
+                                if (ki && !ki->uns && ki->val >= 0 && ki->val <= (int64_t)UINT32_MAX)
+                                    tainted_atomic_slots.insert({ aid->vdef, ki->val });
+                                else tainted_atomic_bufs.insert(aid->vdef);
+                            }
+                        }
+                    }
                 } else if (c->spec->sf->isextern) {
                     Error(n->line, cat("#gpu::kernel `", fn->sf->qname, "` cannot call extern `", c->spec->sf->qname, "`"));
                     return;
@@ -710,6 +764,11 @@ struct ParCheck {
                             auto k = classify_idx(init);
                             if (k != IK_NONE && (!idx_kind.count(def) || idx_kind[def] != k)) {
                                 idx_kind[def] = k;
+                                if (k == IK_ATOMIC_SLOT) {
+                                    pair<VarDef *, int64_t> asrc;
+                                    if (extract_atomic_slot_src(init, asrc))
+                                        atomic_slot_src[def] = asrc;
+                                }
                                 changed = true;
                             }
                         }
@@ -781,6 +840,7 @@ struct ParCheck {
 
         // 3. Walk CFG: verify write-disjointness, uniform workgroup_barrier(), and SMEM RAW/WAR barrier discipline.
         map<VarDef *, IdxKind> written_param_kind;
+        map<VarDef *, pair<VarDef *, int64_t>> written_atomic_src;
         set<VarDef *> smem_dirty;
         set<VarDef *> smem_xread;
         auto is_tid0_cond = [&](Node *cond) -> bool {
@@ -829,12 +889,32 @@ struct ParCheck {
                 }
                 smem_dirty.insert(base);
             } else if (param_set.count(base)) {
+                if (atomic_params.count(base)) {
+                    Error(ln, cat("#gpu::kernel `", fn->sf->qname,
+                                  "`: cannot mix non-atomic store with GPU atomic ops on buffer `", base->name, "`"));
+                    return;
+                }
+                bool slot_ok = false;
+                pair<VarDef *, int64_t> asrc { nullptr, -1 };
+                if (ik == IK_ATOMIC_SLOT && extract_atomic_slot_src(idx, asrc)) {
+                    bool tainted = tainted_atomic_bufs.count(asrc.first) > 0 ||
+                                   tainted_atomic_slots.count(asrc) > 0;
+                    if (!tainted) {
+                        auto ait = written_atomic_src.find(base);
+                        if (ait == written_atomic_src.end()) {
+                            written_atomic_src[base] = asrc;
+                            slot_ok = true;
+                        } else if (ait->second == asrc) {
+                            slot_ok = true;
+                        }
+                    }
+                }
                 bool ok_idx = (is_1d && (ik == IK_GID_X || (ik == IK_BID_X && tid0_depth > 0))) ||
-                              (bz == 1 && ik == IK_GID_2D);
+                              (bz == 1 && ik == IK_GID_2D) || slot_ok;
                 if (!ok_idx) {
                     Error(ln, cat("#gpu::kernel `", fn->sf->qname,
                                   "`: store to output buffer `", base->name,
-                                  "` must use thread-unique index (`gid_x` in 1D, `gid_y * width + gid_x` in 2D, or `bid_x` under `tid_x == 0`)"));
+                                  "` must use thread-unique index (`gid_x` in 1D, `gid_y * width + gid_x` in 2D, `bid_x` under `tid_x == 0`, or a single clean `atomic_add_u32(counter, const_slot, 1)` allocator)"));
                     return;
                 }
                 auto it = written_param_kind.find(base);
@@ -1094,10 +1174,17 @@ struct ParCheck {
                 auto obj = ix->obj;
                 if (auto d = Is<Dot>(obj)) obj = d->obj;
                 if (auto id = Is<Ident>(obj); id && id->vdef) {
+                    if (atomic_params.count(id->vdef)) {
+                        Error(ix->line, cat("#gpu::kernel `", fn->sf->qname,
+                                            "`: buffer `", id->vdef->name,
+                                            "` uses GPU atomics; read it via `gpu::atomic_load_u64` / atomic intrinsics"));
+                        return;
+                    }
                     auto it = written_param_kind.find(id->vdef);
                     if (it != written_param_kind.end()) {
                         auto rk = classify_idx(ix->idx);
-                        bool ok_read = (rk == it->second) && (it->second != IK_BID_X || r_tid0 > 0);
+                        bool ok_read = (it->second != IK_ATOMIC_SLOT) && (rk == it->second) &&
+                                       (it->second != IK_BID_X || r_tid0 > 0);
                         if (!ok_read) {
                             Error(ix->line, cat("#gpu::kernel `", fn->sf->qname,
                                                 "`: output buffer `", id->vdef->name,
