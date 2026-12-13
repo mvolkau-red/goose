@@ -1393,20 +1393,136 @@ GS_API void gs_os_flush_stdout(void) { fflush(stdout); }
 GS_API void gs_ct_check(void) {
 #ifdef GS_HOSTED_JIT
     if (gs_jit_hooks.expired && gs_jit_hooks.expired())
-        gs_failf(NULL, 0, "the compile-time run is over its time limit");
+        gs_failf(NULL, 0, "the compile-time run exceeded its budget");
 #endif
 }
 
-/* comptime.fail: ends the program with an error at a place of the generator's input. */
-GS_API void gs_ct_fail(sl_u8 msg, sl_u8 file, int64_t line) {
+GS_API void gs_ct_depth_fail(void) {
+    gs_failf(NULL, 0, "infinite comptime recursion detected (call depth limit exceeded)");
+}
+
+GS_API void gs_ct_progress(sl_u8 label, int64_t done, int64_t total) {
+    const char *lbl = (label.data && label.len > 0) ? (const char *)label.data : "";
+    int llen = (label.data && label.len > 0) ? (int)label.len : 0;
 #ifdef GS_HOSTED_JIT
-    if (gs_jit_hooks.failat) {
-        gs_jit_hooks.failat(msg.data, msg.len, file.data, file.len, line);
-        gs_end(1);
+    if (gs_jit_hooks.progress) {
+        gs_jit_hooks.progress((const uint8_t *)lbl, (int64_t)llen, done, total);
+        return;
     }
 #endif
-    fprintf(stderr, "%.*s:%lld: error: %.*s\n", (int)file.len, (const char *)file.data, (long long)line,
-            (int)msg.len, (const char *)msg.data);
+    if (total > 0)
+        fprintf(stderr, "[comptime] %.*s: %lld/%lld\n", llen, lbl, (long long)done, (long long)total);
+    else
+        fprintf(stderr, "[comptime] %.*s: %lld\n", llen, lbl, (long long)done);
+    fflush(stderr);
+}
+
+#ifndef GS_HOSTED_JIT
+/* Native `#comptime(native)` check transport via GOOSE_CT_TABLES_FILE / OUT_FILE / FAIL_FILE. */
+#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
+static gs_mutex gs_ct_io_mu = GS_MUTEX_INIT;
+#define GS_CT_IO_LOCK()   gs_mutex_lock(&gs_ct_io_mu)
+#define GS_CT_IO_UNLOCK() gs_mutex_unlock(&gs_ct_io_mu)
+#else
+#define GS_CT_IO_LOCK()   ((void)0)
+#define GS_CT_IO_UNLOCK() ((void)0)
+#endif
+static uint8_t *gs_ct_tbl_buf = NULL;
+static size_t gs_ct_tbl_len = 0;
+static int gs_ct_tbl_loaded = 0;
+static const uint8_t *gs_ct_tbl_decls_ptr = NULL;
+static int64_t gs_ct_tbl_decls_len = 0;
+static const uint8_t *gs_ct_tbl_ptrs[64];
+static int64_t gs_ct_tbl_lens[64];
+static int64_t gs_ct_tbl_count = 0;
+static FILE *gs_ct_out_fp = NULL;
+static int gs_ct_out_init = 0;
+
+static void gs_ct_close_out(void) {
+    if (gs_ct_out_fp) {
+        fflush(gs_ct_out_fp);
+        fclose(gs_ct_out_fp);
+        gs_ct_out_fp = NULL;
+    }
+}
+
+static uint64_t gs_ct_rd_u64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i]) << (8 * i);
+    return v;
+}
+
+static void gs_ct_native_load_tables(void) {
+    GS_CT_IO_LOCK();
+    if (gs_ct_tbl_loaded) { GS_CT_IO_UNLOCK(); return; }
+    const char *path = getenv("GOOSE_CT_TABLES_FILE");
+    if (!path || !*path) { gs_ct_tbl_loaded = 1; GS_CT_IO_UNLOCK(); return; }
+    FILE *f = fopen(path, "rb");
+    if (!f) { gs_ct_tbl_loaded = 1; GS_CT_IO_UNLOCK(); return; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); gs_ct_tbl_loaded = 1; GS_CT_IO_UNLOCK(); return; }
+    long sz = ftell(f);
+    if (sz < 16 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); gs_ct_tbl_loaded = 1; GS_CT_IO_UNLOCK(); return; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); gs_ct_tbl_loaded = 1; GS_CT_IO_UNLOCK(); return; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); gs_ct_tbl_loaded = 1; GS_CT_IO_UNLOCK(); return;
+    }
+    fclose(f);
+    gs_ct_tbl_buf = buf;
+    gs_ct_tbl_len = (size_t)sz;
+    size_t pos = 0;
+    uint64_t tlen = gs_ct_rd_u64(buf + pos); pos += 8;
+    if (tlen > gs_ct_tbl_len - pos || gs_ct_tbl_len - pos - (size_t)tlen < 8) {
+        gs_ct_tbl_loaded = 1; GS_CT_IO_UNLOCK(); return;
+    }
+    gs_ct_tbl_decls_ptr = buf + pos;
+    gs_ct_tbl_decls_len = (int64_t)tlen;
+    pos += (size_t)tlen;
+    uint64_t cnt = gs_ct_rd_u64(buf + pos); pos += 8;
+    if (cnt > 64) cnt = 64;
+    for (uint64_t i = 0; i < cnt; i++) {
+        if (gs_ct_tbl_len - pos < 8) break;
+        uint64_t n = gs_ct_rd_u64(buf + pos); pos += 8;
+        if (n > gs_ct_tbl_len - pos) break;
+        gs_ct_tbl_ptrs[i] = buf + pos;
+        gs_ct_tbl_lens[i] = (int64_t)n;
+        gs_ct_tbl_count = (int64_t)(i + 1);
+        pos += (size_t)n;
+    }
+    gs_ct_tbl_loaded = 1;
+    GS_CT_IO_UNLOCK();
+}
+#endif
+
+/* comptime.fail: ends the program with an error at a place of the generator's input. */
+GS_API void gs_ct_fail(sl_u8 msg, sl_u8 file, int64_t line) {
+    const char *mptr = (msg.data && msg.len > 0) ? (const char *)msg.data : "";
+    int mlen = (msg.data && msg.len > 0) ? (int)msg.len : 0;
+    const char *fptr = (file.data && file.len > 0) ? (const char *)file.data : "";
+    int flen = (file.data && file.len > 0) ? (int)file.len : 0;
+#ifdef GS_HOSTED_JIT
+    if (gs_jit_hooks.failat) {
+        gs_jit_hooks.failat(mptr, (int64_t)mlen, fptr, (int64_t)flen, line);
+        gs_end(1);
+    }
+#else
+    {
+        GS_CT_IO_LOCK();
+        gs_ct_close_out();
+        const char *fpath = getenv("GOOSE_CT_FAIL_FILE");
+        if (fpath && *fpath) {
+            FILE *ff = fopen(fpath, "wb");
+            if (ff) {
+                fprintf(ff, "%.*s\t%lld\t%.*s\n", flen, fptr, (long long)line, mlen, mptr);
+                fclose(ff);
+            }
+            GS_CT_IO_UNLOCK();
+            gs_end(1);
+        }
+        GS_CT_IO_UNLOCK();
+    }
+#endif
+    fprintf(stderr, "%.*s:%lld: error: %.*s\n", flen, fptr, (long long)line, mlen, mptr);
     gs_end(1);
 }
 
@@ -1416,7 +1532,9 @@ GS_API void gs_ct_decls(gs_rref out) {
     const char *text = gs_jit_hooks.decls ? gs_jit_hooks.decls(&n) : NULL;
     if (text && n > 0) gs_bld_append(out, text, n);
 #else
-    (void)out;
+    gs_ct_native_load_tables();
+    if (gs_ct_tbl_decls_ptr && gs_ct_tbl_decls_len > 0)
+        gs_bld_append(out, gs_ct_tbl_decls_ptr, gs_ct_tbl_decls_len);
 #endif
 }
 
@@ -1434,8 +1552,14 @@ GS_API void gs_ct_table(int64_t which, gs_rref out) {
         if (n > 0) gs_bld_append(out, bytes, n);
     }
 #else
-    (void)which;
-    (void)out;
+    gs_ct_native_load_tables();
+    if (which >= 0 && which < gs_ct_tbl_count) {
+        int64_t n = gs_ct_tbl_lens[which];
+        uint8_t prefix[10];
+        int64_t pn = gs_uleb_write(prefix, (uint64_t)n);
+        gs_bld_append(out, prefix, pn);
+        if (n > 0) gs_bld_append(out, gs_ct_tbl_ptrs[which], n);
+    }
 #endif
 }
 
@@ -1444,6 +1568,24 @@ GS_API void gs_ct_emit(sl_u8 s) {
     if (gs_jit_hooks.emit) {
         gs_jit_hooks.emit(s.data, s.len);
         return;
+    }
+#else
+    {
+        GS_CT_IO_LOCK();
+        if (!gs_ct_out_init) {
+            gs_ct_out_init = 1;
+            const char *opath = getenv("GOOSE_CT_OUT_FILE");
+            if (opath && *opath) gs_ct_out_fp = fopen(opath, "ab");
+        }
+        if (gs_ct_out_fp) {
+            if (s.data && s.len > 0) {
+                fwrite(s.data, 1, (size_t)s.len, gs_ct_out_fp);
+                fflush(gs_ct_out_fp);
+            }
+            GS_CT_IO_UNLOCK();
+            return;
+        }
+        GS_CT_IO_UNLOCK();
     }
 #endif
     gs_os_write_stdout(s);

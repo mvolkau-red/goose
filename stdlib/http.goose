@@ -13,7 +13,7 @@ pure extern fn find_crlf_raw(s: const u8[:]) -> i64 ensures result >= -1 && resu
 
 // Zero-FFI inline fast path for short HTTP lines (< 32 B) and empty header-terminator `\r\n`,
 // delegating longer lines to SSE2 `gs_http_find_crlf`.
-@inline(always)
+#inline(always)
 pure inline fn find_crlf(s: const u8[:]) -> i64
     ensures result >= -1 && result < s.len && (result < 0 || result + 1 < s.len)
 {
@@ -49,13 +49,13 @@ const KH_COUNT:           i64 = 10;
 
 // O(1) length-switched SWAR word-compare matcher for known HTTP/1.1 headers
 // (uses `| 0x20` ASCII lowercase mask for letter words; 0 per-byte loops on hot headers).
-@inline(always)
+#inline(always)
 pure inline fn match_known_header(name: const u8[:]) -> i64 {
     return match name.len {
-        4  => if (load_le32(name, 0) | 0x20202020) == 0x74736f68 { KH_HOST } else { -1 },
-        6  => if (load_le32(name, 0) | 0x20202020) == 0x6b6f6f63 &&
+        4 => if (load_le32(name, 0) | 0x20202020) == 0x74736f68 { KH_HOST } else { -1 },
+        6 => if (load_le32(name, 0) | 0x20202020) == 0x6b6f6f63 &&
                  ((name[4] | 0x20) == 'i') && ((name[5] | 0x20) == 'e') { KH_COOKIE } else { -1 },
-        7  => if (load_le32(name, 0) | 0x20202020) == 0x72677075 &&
+        7 => if (load_le32(name, 0) | 0x20202020) == 0x72677075 &&
                  ((name[4] | 0x20) == 'a') && ((name[5] | 0x20) == 'd') && ((name[6] | 0x20) == 'e') { KH_UPGRADE } else { -1 },
         10 => if (load_le64(name, 0) | 0x2020202020202020) == 0x697463656e6e6f63 &&
                  ((name[8] | 0x20) == 'o') && ((name[9] | 0x20) == 'n') { KH_CONNECTION } else { -1 },
@@ -71,7 +71,7 @@ pure inline fn match_known_header(name: const u8[:]) -> i64 {
         15 => if (load_le64(name, 0) | 0x2000202020202020) == 0x652d747065636361 &&
                  (load_le64(name, 7) | 0x2020202020202020) == 0x676e69646f636e65 { KH_ACCEPT_ENCODING } else { -1 },
         17 => if eq_ignore_ascii_case(name, "sec-websocket-key") { KH_SEC_WS_KEY } else { -1 },
-        _  => -1,
+        _ => -1,
     };
 }
 
@@ -118,7 +118,7 @@ fn req_reset(r: Req&) {
 
 // Parses one HTTP/1.1 request from `raw`.
 // Returns >0 (total bytes consumed including body), 0 if incomplete, -1 if malformed.
-@hot
+#hot
 fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     req_reset(r);
     let eol0 = find_crlf(raw);
@@ -910,7 +910,7 @@ fn hpack_append_entry(t: const HpackTable&, idx: i64, out: u8[>..]&, with_val: b
 fn hpack_encode_dec_str(out: u8[>..]&, v: i64) {
     assert(v >= 0);
     var dig: u8[20] = [0; 20];
-    var n: i64 = 0;
+    var n:   i64    = 0;
     var x = v as! u64;
     if x == 0 {
         dig[19] = '0';
@@ -926,10 +926,10 @@ fn hpack_encode_dec_str(out: u8[>..]&, v: i64) {
 }
 
 // Pre-baked static HPACK response header prefixes (`:status 200` + common `content-type`).
-const HPACK_200_TEXT: const u8[14] = [0x88, 0x0f, 0x10, 10, 't','e','x','t','/','p','l','a','i','n'];
-const HPACK_200_JSON: const u8[20] = [0x88, 0x0f, 0x10, 16, 'a','p','p','l','i','c','a','t','i','o','n','/','j','s','o','n'];
-const HPACK_200_HTML: const u8[28] = [0x88, 0x0f, 0x10, 24, 't','e','x','t','/','h','t','m','l',';',' ','c','h','a','r','s','e','t','=','u','t','f','-','8'];
-const HPACK_200_SSE:  const u8[21] = [0x88, 0x0f, 0x10, 17, 't','e','x','t','/','e','v','e','n','t','-','s','t','r','e','a','m'];
+const HPACK_200_TEXT: const u8[14] = [0x88, 0x0f, 0x10, 10, 't', 'e', 'x', 't', '/', 'p', 'l', 'a', 'i', 'n'];
+const HPACK_200_JSON: const u8[20] = [0x88, 0x0f, 0x10, 16, 'a', 'p', 'p', 'l', 'i', 'c', 'a', 't', 'i', 'o', 'n', '/', 'j', 's', 'o', 'n'];
+const HPACK_200_HTML: const u8[28] = [0x88, 0x0f, 0x10, 24, 't', 'e', 'x', 't', '/', 'h', 't', 'm', 'l', ';', ' ', 'c', 'h', 'a', 'r', 's', 'e', 't', '=', 'u', 't', 'f', '-', '8'];
+const HPACK_200_SSE:  const u8[21] = [0x88, 0x0f, 0x10, 17, 't', 'e', 'x', 't', '/', 'e', 'v', 'e', 'n', 't', '-', 's', 't', 'r', 'e', 'a', 'm'];
 const HPACK_CL_NAME:  const u8[2]  = [0x0f, 0x0d]; // literal without indexing, static idx 28 (`content-length`)
 
 // Encodes a minimal HTTP/2 response header block (`:status`, `content-type`, optional `content-length`).
@@ -1007,9 +1007,9 @@ fn hpack_decode_field(t: HpackTable&, blk: const u8[:], pos: i64&, out_buf: u8[>
 // Compact single-pass HTTP/2 decoded request (replaces 5 per-worker header offset arrays).
 struct H2Req {
     method_off: i64     = 0, method_len: i64 = 0,
-    path_off:   i64     = 0, path_len:   i64 = 0,
-    query_off:  i64     = 0, query_len:  i64 = 0,
-    auth_off:   i64     = 0, auth_len:   i64 = 0,
+    path_off:   i64     = 0, path_len: i64 = 0,
+    query_off:  i64     = 0, query_len: i64 = 0,
+    auth_off:   i64     = 0, auth_len: i64 = 0,
     accept_gz:  bool    = false,
     buf:        u8[>..] = [],
 }
@@ -1232,7 +1232,7 @@ trusted fn send_response_raw(port: linear ResponsePort, out: u8[>..]&, raw_resp:
 // so callers render directly into `out`, then `end_response` patches the exact length in-place!
 struct BodyPort { sealed cl_pos: i64, sealed body_start: i64 }
 
-const DEC_PAIRS: const u8[:] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+const DEC_PAIRS:  const u8[:] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 const HEX_DIGITS: const u8[:] = "0123456789abcdef";
 
 const HDR_200_HTML_PREFIX: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ";

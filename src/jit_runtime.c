@@ -213,6 +213,7 @@ int goose_jit_run(int (*entry)(int, char **), void (*cleanup)(void),
     gs_jit_walk = (int (*)(gs_jit_frame *, const char *, va_list))walk;
     gs_thread_cap = INT64_MAX;
     gs_jit_status = 0;
+    gs_tls_state()->ct_depth = 0;
     if (!setjmp(gs_jit_jump)) gs_jit_status = entry(argc, argv);
     fflush(NULL);
     /* Give finishing detached workers a brief grace window to complete teardown

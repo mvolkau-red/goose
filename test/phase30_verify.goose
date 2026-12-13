@@ -13,16 +13,16 @@ fn has_str(hay: const u8[:], needle: const u8[:]) -> bool {
     return false;
 }
 
-@hot
+#hot
 fn hot_add(a: i64, b: i64) -> i64 = a + b;
 
-@cold
+#cold
 fn cold_err(x: i64) -> i64 = x * -1;
 
-@inline(always)
+#inline(always)
 fn inl_mul(a: i64, b: i64) -> i64 = a * b;
 
-@inline(never)
+#inline(never)
 fn noinl_sub(a: i64, b: i64) -> i64 = a - b;
 
 // TCP client helper using raw `net`? No — use `goose` or tiny server/client in-process via `io_ring` + `proc` / `http`!
@@ -32,7 +32,7 @@ fn noinl_sub(a: i64, b: i64) -> i64 = a - b;
 fn main() {
     let av = args();
     var exe: u8[>..] = [];
-    var ai: i64 = 1;
+    var ai:  i64     = 1;
     while ai < av.len {
         if av[ai] == "--exe" && ai + 1 < av.len { exe.clear(); exe.append(av[ai + 1]); ai += 2; }
         else if exe.len == 0 { exe.append(av[ai]); ai += 1; }
@@ -52,15 +52,15 @@ fn main() {
     var r = test::begin();
 
     // -------------------------------------------------------------------------
-    // Test 1: Stage 30A — `--release`, `--cpu`, `--lto`, `@hot`/`@cold`/`@inline`, flag guards
+    // Test 1: Stage 30A — `--release`, `--cpu`, `--lto`, `#hot`/`#cold`/`#inline`, flag guards
     // -------------------------------------------------------------------------
     let p1_src = fs::join(wdir[..], "t1_hints.goose");
     let _ = write_file(p1_src[..], """
 import std;
-@hot fn f_hot(x: i64) -> i64 = x + 1;
-@cold fn f_cold(x: i64) -> i64 = x - 1;
-@inline(always) fn f_inl(x: i64) -> i64 = x * 2;
-@inline(never) fn f_noinl(x: i64) -> i64 = x + 7;
+#hot fn f_hot(x: i64) -> i64 = x + 1;
+#cold fn f_cold(x: i64) -> i64 = x - 1;
+#inline(always) fn f_inl(x: i64) -> i64 = x * 2;
+#inline(never) fn f_noinl(x: i64) -> i64 = x + 7;
 fn main() {
     let v = f_hot(10) + f_cold(5) + f_inl(3) + f_noinl(1);
     print(v);

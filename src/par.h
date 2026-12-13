@@ -487,7 +487,7 @@ struct ParCheck {
         ast.GpuKernelConfig(fn->sf, bx, by, bz, smem_max, fast_math);
         if (bx <= 0 || by <= 0 || bz <= 0 || bx > 1024 || by > 1024 || bz > 64 ||
             (int64_t)bx * by * bz > 1024 || smem_max < 0) {
-            Error(fn->sf->line, cat("@gpu::kernel `", fn->sf->qname,
+            Error(fn->sf->line, cat("#gpu::kernel `", fn->sf->qname,
                                     "` has invalid block dimensions (", bx, ", ", by, ", ", bz, ") or smem_max"));
             return;
         }
@@ -498,7 +498,7 @@ struct ParCheck {
         for (size_t i = 0; i < fn->params.size(); i++) {
             param_set.insert(fn->params[i]);
             if (!IsGpuParamType(fn->params[i]->type)) {
-                Error(fn->sf->line, cat("@gpu::kernel `", fn->sf->qname, "` parameter `",
+                Error(fn->sf->line, cat("#gpu::kernel `", fn->sf->qname, "` parameter `",
                                         fn->params[i]->name, "` has unsupported GPU type (use u32/i32/f32/u8/bool, slices, or soa struct slices)"));
                 return;
             }
@@ -585,16 +585,16 @@ struct ParCheck {
         function<void(FnSpec *, Line)> check_helper = [&](FnSpec *h, Line call_line) {
             if (!h || bad || helper_done.count(h)) return;
             if (h == fn || helper_stack.count(h)) {
-                Error(call_line, cat("@gpu::kernel `", fn->sf->qname, "` cannot call recursive helper `", h->sf->qname, "`"));
+                Error(call_line, cat("#gpu::kernel `", fn->sf->qname, "` cannot call recursive helper `", h->sf->qname, "`"));
                 return;
             }
             if (!h->body || h->rets.size() != 1 || !IsGpuScalar(h->rets[0])) {
-                Error(call_line, cat("@gpu::kernel `", fn->sf->qname, "` helper `", h->sf->qname, "` must return a single GPU scalar"));
+                Error(call_line, cat("#gpu::kernel `", fn->sf->qname, "` helper `", h->sf->qname, "` must return a single GPU scalar"));
                 return;
             }
             for (auto hp : h->params) {
                 if (!IsGpuScalar(hp->type)) {
-                    Error(call_line, cat("@gpu::kernel `", fn->sf->qname, "` helper `", h->sf->qname, "` parameters must be GPU scalars"));
+                    Error(call_line, cat("#gpu::kernel `", fn->sf->qname, "` helper `", h->sf->qname, "` parameters must be GPU scalars"));
                     return;
                 }
             }
@@ -604,24 +604,24 @@ struct ParCheck {
                 if (auto vd = Is<VarDecl>(x)) {
                     for (auto d : vd->defs) {
                         if (!IsGpuScalar(d->type)) {
-                            Error(vd->line, cat("@gpu::kernel helper `", h->sf->qname, "` local `", d->name, "` must be a GPU scalar"));
+                            Error(vd->line, cat("#gpu::kernel helper `", h->sf->qname, "` local `", d->name, "` must be a GPU scalar"));
                             return;
                         }
                     }
                 }
                 if (auto id = Is<Ident>(x); id && id->vdef && id->vdef->isglobal &&
                     (id->vdef->isvar || !id->vdef->constknown || !IsGpuScalar(id->vdef->type))) {
-                    Error(x->line, cat("@gpu::kernel helper `", h->sf->qname, "` cannot access non-constant global `", id->vdef->name, "`"));
+                    Error(x->line, cat("#gpu::kernel helper `", h->sf->qname, "` cannot access non-constant global `", id->vdef->name, "`"));
                     return;
                 }
                 if (auto cl = Is<Call>(x); cl && cl->spec) {
                     if (cl->spec->sf->ns == "gpu") {
-                        Error(cl->line, cat("@gpu::kernel helper `", h->sf->qname, "` cannot call GPU intrinsic `", cl->spec->sf->qname, "` (pass coordinates as parameters)"));
+                        Error(cl->line, cat("#gpu::kernel helper `", h->sf->qname, "` cannot call GPU intrinsic `", cl->spec->sf->qname, "` (pass coordinates as parameters)"));
                         return;
                     }
                     if (cl->spec->sf->ns == "math") { /* allowed intrinsic */ }
                     else if (cl->spec->sf->isextern) {
-                        Error(cl->line, cat("@gpu::kernel helper `", h->sf->qname, "` cannot call extern `", cl->spec->sf->qname, "`"));
+                        Error(cl->line, cat("#gpu::kernel helper `", h->sf->qname, "` cannot call extern `", cl->spec->sf->qname, "`"));
                         return;
                     } else {
                         check_helper(cl->spec, cl->line);
@@ -644,37 +644,37 @@ struct ParCheck {
                     int64_t cnt = 0;
                     if (Ast::IsSharedTileType(def->type, &elem, &cnt)) {
                         if (!IsGpuScalar(elem)) {
-                            Error(vd->line, cat("@gpu::kernel `", fn->sf->qname, "` SharedTile element must be a GPU scalar"));
+                            Error(vd->line, cat("#gpu::kernel `", fn->sf->qname, "` SharedTile element must be a GPU scalar"));
                             return;
                         }
                         int64_t eb = GpuScalarBytes(elem);
                         if (cnt < 0 || (eb > 0 && cnt > (INT64_MAX - total_smem) / eb)) {
-                            Error(vd->line, cat("@gpu::kernel `", fn->sf->qname, "` SharedTile size overflows smem_max"));
+                            Error(vd->line, cat("#gpu::kernel `", fn->sf->qname, "` SharedTile size overflows smem_max"));
                             return;
                         }
                         smem_vars.insert(def);
                         total_smem += cnt * eb;
                     } else if (!IsGpuScalar(def->type)) {
-                        Error(vd->line, cat("@gpu::kernel `", fn->sf->qname, "` local `", def->name, "` must be a GPU scalar or SharedTile"));
+                        Error(vd->line, cat("#gpu::kernel `", fn->sf->qname, "` local `", def->name, "` must be a GPU scalar or SharedTile"));
                         return;
                     }
                 }
             }
             if (auto id = Is<Ident>(n); id && id->vdef && id->vdef->isglobal) {
                 if (id->vdef->isvar || !id->vdef->constknown || !IsGpuScalar(id->vdef->type)) {
-                    Error(n->line, cat("@gpu::kernel `", fn->sf->qname, "` cannot access non-constant global `", id->vdef->name, "`"));
+                    Error(n->line, cat("#gpu::kernel `", fn->sf->qname, "` cannot access non-constant global `", id->vdef->name, "`"));
                     return;
                 }
             }
             if (auto c = Is<Call>(n); c && c->spec) {
                 if (c->spec == fn) {
-                    Error(n->line, cat("@gpu::kernel `", fn->sf->qname, "` cannot be recursive"));
+                    Error(n->line, cat("#gpu::kernel `", fn->sf->qname, "` cannot be recursive"));
                     return;
                 }
                 if (c->spec->sf->ns == "gpu" || c->spec->sf->ns == "math") {
                     // Built-in GPU / math intrinsic.
                 } else if (c->spec->sf->isextern) {
-                    Error(n->line, cat("@gpu::kernel `", fn->sf->qname, "` cannot call extern `", c->spec->sf->qname, "`"));
+                    Error(n->line, cat("#gpu::kernel `", fn->sf->qname, "` cannot call extern `", c->spec->sf->qname, "`"));
                     return;
                 } else {
                     check_helper(c->spec, c->line);
@@ -685,7 +685,7 @@ struct ParCheck {
         scan_decls(fn->body);
         if (bad) return;
         if (total_smem > smem_max) {
-            Error(fn->sf->line, cat("@gpu::kernel `", fn->sf->qname, "` SharedTile usage (", total_smem,
+            Error(fn->sf->line, cat("#gpu::kernel `", fn->sf->qname, "` SharedTile usage (", total_smem,
                                     " bytes) exceeds smem_max (", smem_max, " bytes)"));
             return;
         }
@@ -818,12 +818,12 @@ struct ParCheck {
             auto ik = classify_idx(idx);
             if (is_smem) {
                 if (!is_1d || ik != IK_TID_X) {
-                    Error(ln, cat("@gpu::kernel `", fn->sf->qname,
+                    Error(ln, cat("#gpu::kernel `", fn->sf->qname,
                                   "`: SharedTile `", base->name, "` may only be written at thread-local index `tid_x` in a 1D block"));
                     return;
                 }
                 if (smem_xread.count(base)) {
-                    Error(ln, cat("@gpu::kernel `", fn->sf->qname,
+                    Error(ln, cat("#gpu::kernel `", fn->sf->qname,
                                   "`: writing SharedTile `", base->name, "` after a cross-thread read requires an intervening workgroup_barrier()"));
                     return;
                 }
@@ -832,14 +832,14 @@ struct ParCheck {
                 bool ok_idx = (is_1d && (ik == IK_GID_X || (ik == IK_BID_X && tid0_depth > 0))) ||
                               (bz == 1 && ik == IK_GID_2D);
                 if (!ok_idx) {
-                    Error(ln, cat("@gpu::kernel `", fn->sf->qname,
+                    Error(ln, cat("#gpu::kernel `", fn->sf->qname,
                                   "`: store to output buffer `", base->name,
                                   "` must use thread-unique index (`gid_x` in 1D, `gid_y * width + gid_x` in 2D, or `bid_x` under `tid_x == 0`)"));
                     return;
                 }
                 auto it = written_param_kind.find(base);
                 if (it != written_param_kind.end() && it->second != ik) {
-                    Error(ln, cat("@gpu::kernel `", fn->sf->qname,
+                    Error(ln, cat("#gpu::kernel `", fn->sf->qname,
                                   "`: output buffer `", base->name, "` cannot mix different thread index kinds"));
                     return;
                 }
@@ -918,7 +918,7 @@ struct ParCheck {
             if (!n || bad) return;
             if (auto c = Is<Call>(n); IsGpuIntrinsic(c, "workgroup_barrier")) {
                 if (div_depth > 0 || saw_varying_return || saw_varying_loop_jump) {
-                    Error(c->line, cat("@gpu::kernel `", fn->sf->qname,
+                    Error(c->line, cat("#gpu::kernel `", fn->sf->qname,
                                        "`: workgroup_barrier() must be structurally uniform (cannot appear inside or after thread-varying control flow)"));
                     return;
                 }
@@ -960,7 +960,7 @@ struct ParCheck {
                 bool vc = is_varying(w->cond) || var_exit_loops.count(w) > 0;
                 if (vc) div_depth++;
                 if (subtree_has_barrier(w->body) && subtree_has_varying_loop_exit(w->body, div_depth)) {
-                    Error(w->line, cat("@gpu::kernel `", fn->sf->qname,
+                    Error(w->line, cat("#gpu::kernel `", fn->sf->qname,
                                        "`: loop containing workgroup_barrier() cannot have thread-varying break/continue/return"));
                     if (vc) div_depth--;
                     return;
@@ -990,7 +990,7 @@ struct ParCheck {
                 bool vc = is_varying(fl->iter) || var_exit_loops.count(fl) > 0;
                 if (vc) div_depth++;
                 if (subtree_has_barrier(fl->body) && subtree_has_varying_loop_exit(fl->body, div_depth)) {
-                    Error(fl->line, cat("@gpu::kernel `", fn->sf->qname,
+                    Error(fl->line, cat("#gpu::kernel `", fn->sf->qname,
                                        "`: loop containing workgroup_barrier() cannot have thread-varying break/continue/return"));
                     if (vc) div_depth--;
                     return;
@@ -1048,7 +1048,7 @@ struct ParCheck {
                 if (auto id = Is<Ident>(obj); id && id->vdef && smem_vars.count(id->vdef)) {
                     if (classify_idx(ix->idx) != IK_TID_X) {
                         if (smem_dirty.count(id->vdef)) {
-                            Error(ix->line, cat("@gpu::kernel `", fn->sf->qname,
+                            Error(ix->line, cat("#gpu::kernel `", fn->sf->qname,
                                                 "`: reading SharedTile `", id->vdef->name,
                                                 "` at a cross-thread index requires an intervening workgroup_barrier()"));
                             return;
@@ -1099,7 +1099,7 @@ struct ParCheck {
                         auto rk = classify_idx(ix->idx);
                         bool ok_read = (rk == it->second) && (it->second != IK_BID_X || r_tid0 > 0);
                         if (!ok_read) {
-                            Error(ix->line, cat("@gpu::kernel `", fn->sf->qname,
+                            Error(ix->line, cat("#gpu::kernel `", fn->sf->qname,
                                                 "`: output buffer `", id->vdef->name,
                                                 "` is written by the kernel and may only be read at the thread's own index"));
                             return;
@@ -1112,7 +1112,7 @@ struct ParCheck {
         check_reads(fn->body);
     }
 
-    // The par for chunk functions, simd for loops, and @gpu::kernel bodies.
+    // The par for chunk functions, simd for loops, and #gpu::kernel bodies.
     void Run() {
         for (auto fn : ast.fnspecs) {
             if (!fn->body) continue;

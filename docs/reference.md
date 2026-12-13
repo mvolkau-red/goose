@@ -4850,6 +4850,7 @@ standard library, written in Goose under `stdlib/` and documented in
 | Builtin | Meaning | Section |
 |---|---|---|
 | `print(a, b, …)` | the arguments' text and a newline, as one write | [6](#rendering-text) |
+| `eprint(a, b, …)` | the arguments' text and a newline to standard error, as one write | [6](#rendering-text) |
 | `str(a, b, …) -> u8[>..]` | the text as a fresh string, built at its destination | [6](#rendering-text) |
 | `format(out, a, b, …)` | the text appended to `out`, any growable `u8` array | [6](#rendering-text) |
 | `assert(c)` | aborts unless `c`, a `bool` or an optional, which it narrows | [20](#stopping-the-program) |
@@ -4864,6 +4865,8 @@ standard library, written in Goose under `stdlib/` and documented in
 | `mput(worker, v)`, `mput_all(v)`, `mget<T>()`, `mpoll<T>()` | a worker's mailbox | [22](#22-threads) |
 | `to_bytes(a)`, `to_bytes(a, out)`, `bytes_of(a)`, `from_bytes<T[>..]>(b)` | serialization | [23](#23-serialization) |
 | `embed_file(path)`, `embed_shader(…)` | a file's bytes, or a compiled shader, read at compile time | [21](#embed_file) |
+| `gpu_ptx(kernel_fn) -> const u8[:]`, `gpu_glsl(kernel_fn) -> const u8[:]`, `gpu_spirv(kernel_fn) -> const u8[:]` | compile-time PTX 6.0 / GLSL 450 / SPIR-V emission for a proven `abortfree` `#gpu::kernel` | [25](#25-builtins) |
+| `gpu_reduce_ptx(monoid_fn) -> const u8[:]`, `gpu_reduce_ptx(monoid_fn, block_x: i64) -> const u8[:]` | compile-time PTX 6.0 workgroup tree reduction for a Z3-verified `@monoid(id)` combiner | [25](#25-builtins) |
 | `src_file()`, `src_line()` | the call's file name and line; a default reports the call that omitted it | [21](#src_file-and-src_line) |
 
 The array members, `.len`, `.cap`, `.push`, `.append`, `.pop`, `.pop_n`,

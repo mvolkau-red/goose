@@ -4316,11 +4316,11 @@ GOOSE_IMPL FnSpec *TypeCheck::EnsureThreadSpec(SFunction *sf, Line l) {
 GOOSE_IMPL FnSpec *TypeCheck::EnsureGpuSpec(SFunction *sf, Line l, bool is_reduce) {
     if (sf->brokensig) throw Abandoned {};
     if (sf->isextern)
-        Error(l, cat(is_reduce ? "gpu_reduce_ptx combiner " : "@gpu::kernel ", sf->name, " cannot be extern"));
+        Error(l, cat(is_reduce ? "gpu_reduce_ptx combiner " : "#gpu::kernel ", sf->name, " cannot be extern"));
     if (!sf->generics.empty())
-        Error(l, cat(is_reduce ? "gpu_reduce_ptx combiner " : "@gpu::kernel ", sf->name, " cannot be generic"));
+        Error(l, cat(is_reduce ? "gpu_reduce_ptx combiner " : "#gpu::kernel ", sf->name, " cannot be generic"));
     if (!is_reduce && sf->has_rets)
-        Error(l, cat("@gpu::kernel ", sf->name, " cannot return values"));
+        Error(l, cat("#gpu::kernel ", sf->name, " cannot return values"));
     if (is_reduce && (sf->params.size() != 2 || sf->rets.size() != 1))
         Error(l, cat("gpu_reduce_ptx combiner ", sf->name, " must have signature (T, T) -> T"));
     auto check_reduce_types = [&](FnSpec *sp) {

@@ -1166,7 +1166,7 @@ fn format_replaced<F>(out: u8[>..]&, re: Regex&, text: u8[:]) {
 }
 
 // Compile-time syntax validation for `regex"""..."""` tagged literals.
-@const_check
+#const_check
 pure fn check_quote(pat: const u8[:]) -> const u8[:] {
     var in_class = false;
     var class_len: i64 = 0;

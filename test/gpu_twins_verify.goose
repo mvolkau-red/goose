@@ -1,10 +1,10 @@
-// Phase 28B + 28C Verification Suite — Proven `abortfree` `@gpu::kernel` (PTX + GLSL/SPIR-V),
+// Phase 28B + 28C Verification Suite — Proven `abortfree` `#gpu::kernel` (PTX + GLSL/SPIR-V),
 // `soa struct` columns, `SharedTile<T, N>` + Uniform `workgroup_barrier()`, Z3 `@monoid`
 // two-level workgroup tree `gpu reduce`, `--verdict --format=sarif`, & negative compile-fail guards.
 import std, os, fs, proc, test, gpu;
 
-// ---- Stage 28B Kernel 1: SAXPY via Phase 27C typed `@gpu::kernel(256)` ----
-@gpu::kernel(256)
+// ---- Stage 28B Kernel 1: SAXPY via Phase 27C typed `#gpu::kernel(256)` ----
+#gpu::kernel(256)
 fn k_saxpy(a: f32, x: const f32[:], y: f32[:]) {
     let i = gpu::gid_x()
     if i < x.len && i < y.len {
@@ -20,7 +20,7 @@ soa struct Particle {
     vy: f32,
 }
 
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_step_particles(dt: f32, p: Particle[:]) {
     let i = gpu::gid_x()
     if i < p.len {
@@ -30,7 +30,7 @@ fn k_step_particles(dt: f32, p: Particle[:]) {
 }
 
 // ---- Stage 28B Kernel 3: 2D Mandelbrot (`u32` exact integer parity) ----
-@gpu::kernel(16, 16)
+#gpu::kernel(16, 16)
 fn k_mandelbrot(w: u32, h: u32, max_iter: u32, out: u32[:]) {
     let x = gpu::gid_x()
     let y = gpu::gid_y()
@@ -60,7 +60,7 @@ fn k_mandelbrot(w: u32, h: u32, max_iter: u32, out: u32[:]) {
 // ---- Stage 28C Kernel 4: `SharedTile<f32, 256>` + structurally uniform `workgroup_barrier()` ----
 #assert sizeof<gpu::SharedTile<f32, 256>> <= gpu::GPU_SMEM_BYTES, "tile must fit in 48 KiB SMEM";
 
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_block_reverse(src: const f32[:], dst: f32[:]) {
     var tile: gpu::SharedTile<f32, 256>
     let tid = gpu::tid_x()
@@ -105,12 +105,12 @@ fn main() {
     let ctx, ok_ctx = gpu::open(0)
     if !ok_ctx { eprint("gpu::open(0) failed: ", gpu::last_error()[..]); gpu::close(ctx); exit(1) }
 
-    // ---- Test 1: `@gpu::kernel` SAXPY PTX + GLSL + SPIR-V (cute_spirv) + live GTX 1050 Ti ----
+    // ---- Test 1: `#gpu::kernel` SAXPY PTX + GLSL + SPIR-V (cute_spirv) + live GTX 1050 Ti ----
     let sax_ptx = gpu_ptx(k_saxpy)
     let sax_glsl = gpu_glsl(k_saxpy)
     let sax_spirv = gpu_spirv(k_saxpy)
     let n: i64 = 65536
-    var hx: f32[>..] = []
+    var hx:     f32[>..] = []
     var hy_cpu: f32[>..] = []
     var hy_gpu: f32[>..] = []
     hx.resize(n, 0.0)
@@ -212,7 +212,7 @@ fn main() {
     test::check(r, "2_soa_struct_gpu_kernel_live_and_spirv",
                 soa_spirv.len > 64 && soa_err <= 1e-5, str("err=", soa_err, " spirv=", soa_spirv.len))
 
-    // ---- Test 3: 2D Mandelbrot compiled from Goose `@gpu::kernel` (exact integer parity + SPIR-V w/ `out` param) ----
+    // ---- Test 3: 2D Mandelbrot compiled from Goose `#gpu::kernel` (exact integer parity + SPIR-V w/ `out` param) ----
     let man_ptx = gpu_ptx(k_mandelbrot)
     let man_spirv = gpu_spirv(k_mandelbrot)
     let mw: i64 = 128
@@ -371,7 +371,7 @@ fn main() {
     let ok_src = fs::join(wdir[..], "verdict_gpu_ok.goose")
     let _ = write_file(ok_src[..], """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_inc(y: u32[:]) {
     let i = gpu::gid_x()
     if i < y.len { y[i] = y[i] + 1 }
@@ -395,7 +395,7 @@ fn main() {
     // 7a: Unproven OOB index -> must reject as not abortfree
     let fail_oob = check_compile_fail(exe[..], wdir[..], "neg_oob", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_oob(y: u32[:]) {
     let i = gpu::gid_x()
     y[i] = 1
@@ -406,7 +406,7 @@ fn main() { let _ = gpu_ptx(k_oob) }
     // 7b: Write race (`y[i + 1]`) -> must reject in ParCheck
     let fail_race = check_compile_fail(exe[..], wdir[..], "neg_race", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_race(y: u32[:]) {
     let i = gpu::gid_x()
     if i + 1 < y.len { y[i + 1] = 1 }
@@ -417,7 +417,7 @@ fn main() { let _ = gpu_ptx(k_race) }
     // 7c: Non-uniform `workgroup_barrier()` inside varying `if` -> must reject in ParCheck
     let fail_div_bar = check_compile_fail(exe[..], wdir[..], "neg_div_bar", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_div(y: u32[:]) {
     let tid = gpu::tid_x()
     if tid < 128 { gpu::workgroup_barrier() }
@@ -430,7 +430,7 @@ fn main() { let _ = gpu_ptx(k_div) }
     // 7d: SharedTile exceeding 48 KiB SMEM limit -> must reject in ParCheck
     let fail_smem = check_compile_fail(exe[..], wdir[..], "neg_smem", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_big_smem(y: u32[:]) {
     var tile: gpu::SharedTile<f32, 16384>
     let tid = gpu::tid_x()
@@ -452,7 +452,7 @@ fn main() { let _ = gpu_reduce_ptx(bad_sub, 256) }
     // 7f: Reassigned `var i = gid_x(); i = 0; y[i] = 1` -> must reject in ParCheck
     let fail_mut_idx = check_compile_fail(exe[..], wdir[..], "neg_mut_idx", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_mut_idx(y: u32[:]) {
     var i = gpu::gid_x()
     i = 0
@@ -464,7 +464,7 @@ fn main() { let _ = gpu_ptx(k_mut_idx) }
     // 7g: Cross-thread SharedTile read without intervening `workgroup_barrier()` -> must reject
     let fail_smem_raw = check_compile_fail(exe[..], wdir[..], "neg_smem_raw", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_smem_raw(y: f32[:]) {
     var tile: gpu::SharedTile<f32, 256>
     let tid = gpu::tid_x()
@@ -478,7 +478,7 @@ fn main() { let _ = gpu_ptx(k_smem_raw) }
     // 7h: `workgroup_barrier()` after varying `return` inside inner block -> must reject
     let fail_bar_ret = check_compile_fail(exe[..], wdir[..], "neg_bar_ret", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_bar_ret(y: u32[:]) {
     let tid = gpu::tid_x()
     if y.len > 0 { if tid < 128 { return } }
@@ -492,7 +492,7 @@ fn main() { let _ = gpu_ptx(k_bar_ret) }
     // 7i: Unproven integer division by zero -> must reject as not abortfree
     let fail_div0 = check_compile_fail(exe[..], wdir[..], "neg_div0", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_div0(d: u32, y: u32[:]) {
     let i = gpu::gid_x()
     if i < y.len { y[i] = i / d }
@@ -503,7 +503,7 @@ fn main() { let _ = gpu_ptx(k_div0) }
     // 7j: RAW read of written output buffer at non-self index `y[i + 1]` -> must reject
     let fail_raw = check_compile_fail(exe[..], wdir[..], "neg_raw", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_raw(y: u32[:]) {
     let i = gpu::gid_x()
     if i + 1 < y.len { y[i] = y[i + 1] }
@@ -522,7 +522,7 @@ fn main() { let _ = gpu_reduce_ptx(bad_id, 256) }
     // 7l: Divergent `if` SharedTile RAW race across then/else branches -> must reject
     let fail_div_smem = check_compile_fail(exe[..], wdir[..], "neg_div_smem", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_div_smem(y: f32[:]) {
     var tile: gpu::SharedTile<f32, 256>
     let tid = gpu::tid_x()
@@ -536,7 +536,7 @@ fn main() { let _ = gpu_ptx(k_div_smem) }
     // 7m: 0-iteration loop barrier bypass before cross-thread SharedTile read -> must reject
     let fail_zero_bar = check_compile_fail(exe[..], wdir[..], "neg_zero_bar", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_zero_bar(n: u32, y: f32[:]) {
     var tile: gpu::SharedTile<f32, 256>
     let tid = gpu::tid_x()
@@ -551,7 +551,7 @@ fn main() { let _ = gpu_ptx(k_zero_bar) }
     // 7n: Inner varying loop early return inside outer barrier loop -> must reject
     let fail_inner_ret = check_compile_fail(exe[..], wdir[..], "neg_inner_ret", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_inner_ret(y: u32[:]) {
     let tid = gpu::tid_x()
     for _ in 0..2 {
@@ -567,7 +567,7 @@ fn main() { let _ = gpu_ptx(k_inner_ret) }
     // 7o: Narrowing `gid_x() as u8` store index wraps mod 256 (write race) -> must reject
     let fail_narrow_idx = check_compile_fail(exe[..], wdir[..], "neg_narrow_idx", """
 import gpu;
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn k_narrow_idx(y: u32[:]) {
     let i = gpu::gid_x() as u8
     if i < y.len { y[i] = 1 }

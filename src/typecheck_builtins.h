@@ -253,7 +253,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             if (matches.empty())
                 Error(args[0], is_reduce
                     ? cat(d.name, ": `", fid->name, "` is not a `@monoid(id)` function")
-                    : cat(d.name, ": `", fid->name, "` is not annotated with `@gpu::kernel` / `@gpu_kernel`"));
+                    : cat(d.name, ": `", fid->name, "` is not annotated with `#gpu::kernel` / `#gpu_kernel`"));
             if (matches.size() > 1)
                 Error(args[0], cat(d.name, ": ambiguous overload for `", fid->name, "`"));
             auto sf = matches[0];

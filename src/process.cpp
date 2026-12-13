@@ -36,6 +36,9 @@
     #include <sys/resource.h>
     #include <sys/stat.h>
     #include <sys/wait.h>
+    #ifdef __APPLE__
+        #include <sys/sysctl.h>
+    #endif
 #endif
 
 namespace goose {
@@ -178,6 +181,88 @@ intptr_t SpawnPassthrough(const vector<string> &argv) {
     #endif
 }
 
+int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t mem_mb,
+                          bool &timed_out, bool &mem_exceeded) {
+    timed_out = false;
+    mem_exceeded = false;
+    if (limit_sec <= 0 && mem_mb <= 0) return RunPassthrough(argv);
+    auto child = SpawnPassthrough(argv);
+    if (!child) return -1;
+    auto t0 = chrono::steady_clock::now();
+    auto last_rss = t0;
+    #ifdef _WIN32
+        HANDLE h = (HANDLE)child;
+        for (;;) {
+            DWORD w = WaitForSingleObject(h, 25);
+            if (w == WAIT_OBJECT_0) {
+                DWORD code = 0;
+                GetExitCodeProcess(h, &code);
+                CloseHandle(h);
+                return (int)code;
+            }
+            auto now = chrono::steady_clock::now();
+            if (limit_sec > 0 && chrono::duration<double>(now - t0).count() > limit_sec) {
+                timed_out = true;
+                StopChild(child);
+                return 1;
+            }
+            if (mem_mb > 0 && chrono::duration<double>(now - last_rss).count() >= 0.25) {
+                last_rss = now;
+                PROCESS_MEMORY_COUNTERS pmc = {};
+                pmc.cb = sizeof(pmc);
+                if (K32GetProcessMemoryInfo(h, &pmc, sizeof(pmc))) {
+                    int64_t rss_mb = (int64_t)((uint64_t)pmc.WorkingSetSize / (1024ULL * 1024ULL));
+                    if (rss_mb > mem_mb) {
+                        mem_exceeded = true;
+                        StopChild(child);
+                        return 1;
+                    }
+                }
+            }
+        }
+    #else
+        pid_t pid = (pid_t)child;
+        int status = 0;
+        for (;;) {
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r > 0) {
+                if (WIFEXITED(status)) return WEXITSTATUS(status);
+                if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+                return 1;
+            }
+            if (r < 0 && errno != EINTR) return -1;
+            auto now = chrono::steady_clock::now();
+            if (limit_sec > 0 && chrono::duration<double>(now - t0).count() > limit_sec) {
+                timed_out = true;
+                StopChild(child);
+                return 1;
+            }
+            #ifdef __linux__
+                if (mem_mb > 0 && chrono::duration<double>(now - last_rss).count() >= 0.25) {
+                    last_rss = now;
+                    char pbuf[64];
+                    snprintf(pbuf, sizeof(pbuf), "/proc/%ld/statm", (long)pid);
+                    if (FILE *f = fopen(pbuf, "rb")) {
+                        unsigned long long szp = 0, rssp = 0;
+                        int n = fscanf(f, "%llu %llu", &szp, &rssp);
+                        fclose(f);
+                        static const long ps = sysconf(_SC_PAGESIZE);
+                        if (n == 2 && ps > 0) {
+                            int64_t rss_mb = (int64_t)(((uint64_t)rssp * (uint64_t)ps) / (1024ULL * 1024ULL));
+                            if (rss_mb > mem_mb) {
+                                mem_exceeded = true;
+                                StopChild(child);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            #endif
+            usleep(25000);
+        }
+    #endif
+}
+
 void StopChild(intptr_t child) {
     if (!child) return;
     #ifdef _WIN32
@@ -261,6 +346,15 @@ void SetEnvVar(const string &name, const string &value) {
         SetEnvironmentVariableA(name.c_str(), value.c_str());
     #else
         setenv(name.c_str(), value.c_str(), 1);
+    #endif
+}
+
+void UnsetEnvVar(const string &name) {
+    #ifdef _WIN32
+        _putenv_s(name.c_str(), "");
+        SetEnvironmentVariableA(name.c_str(), nullptr);
+    #else
+        unsetenv(name.c_str());
     #endif
 }
 
@@ -405,6 +499,56 @@ size_t ProcessPeakRssBytes() {
                 return (size_t)ru.ru_maxrss * 1024ULL;
             #endif
         }
+        return 0;
+    #endif
+}
+
+size_t ProcessCurrentRssBytes() {
+    #ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS pmc = {};
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+            return (size_t)pmc.WorkingSetSize;
+        return 0;
+    #elif defined(__linux__)
+        if (FILE *f = fopen("/proc/self/statm", "rb")) {
+            unsigned long long size_pages = 0, rss_pages = 0;
+            int n = fscanf(f, "%llu %llu", &size_pages, &rss_pages);
+            fclose(f);
+            static const long ps = sysconf(_SC_PAGESIZE);
+            if (n == 2 && ps > 0) return (size_t)((uint64_t)rss_pages * (uint64_t)ps);
+        }
+        return ProcessPeakRssBytes();
+    #else
+        return ProcessPeakRssBytes();
+    #endif
+}
+
+size_t HostTotalRamBytes() {
+    #ifdef _WIN32
+        MEMORYSTATUSEX ms = {};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            uint64_t tot = (uint64_t)ms.ullTotalPhys;
+            return tot > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)tot;
+        }
+        return 0;
+    #elif defined(__APPLE__)
+        uint64_t mem = 0;
+        size_t len = sizeof(mem);
+        int mib[2] = { CTL_HW, HW_MEMSIZE };
+        if (sysctl(mib, 2, &mem, &len, nullptr, 0) == 0 && mem > 0)
+            return mem > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)mem;
+        return 0;
+    #elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long ps = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && ps > 0) {
+            uint64_t tot = (uint64_t)pages * (uint64_t)ps;
+            return tot > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)tot;
+        }
+        return 0;
+    #else
         return 0;
     #endif
 }

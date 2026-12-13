@@ -4,7 +4,7 @@
 // Tier 1 (value-level):
 //   let q = sql"""SELECT id, name FROM users WHERE id = ${uid}""";
 //   Builds a parameterized SqlQuery (`SELECT ... WHERE id = ?1`) with static
-//   `@const_check` rejecting raw string-concatenation/multi-statement injection.
+//   `#const_check` rejecting raw string-concatenation/multi-statement injection.
 //
 // Tier 2 (comptime `#insert #run sql::define_query(...)` or `#sql"""..."""`):
 //   Parses `CREATE TABLE ... (...) STRICT;` from `#import_file "schema.sql" as schema;`,
@@ -25,12 +25,12 @@ pure fn has_semicolon_injection(s: const u8[:]) -> bool {
     return j < s.len;
 }
 
-@const_check
+#const_check
 pure fn check_quote(s: const u8[:]) -> bool {
     return s.len > 0 && !has_semicolon_injection(s);
 }
 
-@const_check
+#const_check
 pure fn check_segments(segs: (const u8[:])[:]) -> bool {
     for seg in segs {
         if has_semicolon_injection(seg) { return false; }

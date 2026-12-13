@@ -46,7 +46,7 @@ def uri_of(path):
 
 
 class Client:
-    def __init__(self, exe, cwd, env=None, args=()):
+    def __init__(self, exe, cwd, args=(), env=None):
         self.p = subprocess.Popen([exe, "lsp", *args], cwd=cwd, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.seq = 0
@@ -308,10 +308,11 @@ def check_builtin_docs_sync(repo):
     canonical = {}
     for tbl in (ref_members, ref_pools, ref_threads, ref_serial):
         canonical.update(tbl)
-    for name in ("print", "str", "format", "assert", "abort", "exit", "copy", "default",
+    for name in ("print", "eprint", "str", "format", "assert", "abort", "exit", "copy", "default",
                  "prefetch_read", "prefetch_write",
-                 "take", "replace", "resume", "result", "embed_file", "embed_shader", "src_file",
-                 "src_line"):
+                 "take", "replace", "resume", "result", "embed_file", "embed_shader",
+                 "gpu_ptx", "gpu_glsl", "gpu_spirv", "gpu_reduce_ptx",
+                 "src_file", "src_line"):
         if name not in ref_sec25:
             raise RuntimeError(f"reference.md §25 missing {name}")
         canonical[name] = ref_sec25[name]
@@ -326,7 +327,8 @@ def check_builtin_docs_sync(repo):
 
     # Parameters whose runtime acceptance is polymorphic / CheckByteOut and must stay untyped.
     must_be_untyped = {
-        ("print", 0), ("str", 0), ("format", 0), ("format", 1), ("assert", 0),
+        ("print", 0), ("eprint", 0), ("str", 0), ("format", 0), ("format", 1), ("assert", 0),
+        ("gpu_ptx", 0), ("gpu_glsl", 0), ("gpu_spirv", 0), ("gpu_reduce_ptx", 0),
         ("thread_spawn", 0), ("thread_spawn", 1), ("thread_spawn_contained", 0), ("thread_spawn_contained", 1),
         ("thread_wait", 1), ("to_bytes", 0), ("to_bytes", 1), ("bytes_of", 0), ("append", 1),
     } | {(n, 0) for n, fl in defs.values() if "BF_MEMBER" in fl and "BF_PROPERTY" not in fl and n != "move_from"}

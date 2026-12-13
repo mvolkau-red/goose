@@ -35,7 +35,7 @@ test::check(tr, "step6_toolchain_linker", r_tc.code == 0 && find(r_tc.out[..], "
 let r_tcj = sh"${exe} toolchain --json".run();
 test::check(tr, "step6_toolchain_json_linker", r_tcj.code == 0 && find(r_tcj.out[..], "\"linker\"") >= 0);
 
-// 2. stdlib html, regex, cli + @note + @const_check + tag"""..."""
+// 2. stdlib html, regex, cli + #note + #const_check + tag"""..."""
 let r_dsl = sh"${exe} run test/comptime/step6_dsl_stdlib.goose".run();
 test::check(tr, "step6_dsl_stdlib_run",
             r_dsl.code == 0 &&
@@ -49,7 +49,7 @@ test::check(tr, "step6_dsl_stdlib_run",
 let r_rt = sh"${exe} check --roundtrip test/comptime/step6_dsl_stdlib.goose".run();
 test::check(tr, "step6_dsl_stdlib_roundtrip", r_rt.code == 0);
 
-// 3. @const_check rejections
+// 3. #const_check rejections
 fn check_reject(tr: test::Suite&, exe: const u8[:], tmp: const u8[:], home: const u8[:],
                 name: const u8[:], src: const u8[:], needle: const u8[:]) {
     let p = fs::join(tmp, "${name}.goose");
@@ -68,9 +68,9 @@ check_reject(tr, exe[..], tmp[..], home[..], "step6_reject_regex_unclosed",
 check_reject(tr, exe[..], tmp[..], home[..], "step6_reject_regex_quant",
              "import regex;\nfn main() { let _ = regex\"\"\"*abc\"\"\"; }\n", "quantifier");
 check_reject(tr, exe[..], tmp[..], home[..], "step6_reject_const_check_impure",
-             "@const_check\nfn f(x: i64) -> bool { print(x); return true; }\nfn main() { let _ = f(1); }\n", "requires a pure fn");
+             "#const_check\nfn f(x: i64) -> bool { print(x); return true; }\nfn main() { let _ = f(1); }\n", "requires a pure fn");
 check_reject(tr, exe[..], tmp[..], home[..], "step6_reject_const_check_bool_fail",
-             "@const_check\npure fn pos(x: i64) -> bool { return x > 0; }\nfn main() { let _ = pos(-3); }\n", "@const_check failed");
+             "#const_check\npure fn pos(x: i64) -> bool { return x > 0; }\nfn main() { let _ = pos(-3); }\n", "#const_check failed");
 
 // 4. #tag"""...""" (top-level, stmt, expr) + decl_notes() + gensym()
 let dsl_f = fs::join(tmp[..], "dsl.goose");
@@ -103,7 +103,7 @@ let _ = write_file(dsl_f[..], """
     """);
 let use_dsl = fs::join(tmp[..], "use_dsl.goose");
 let _ = write_file(use_dsl[..], str(
-    "#import .dsl;\n@tag(\"alpha\")\nstruct Item {\n    @col(\"pk\")\n    id: i64,\n}\n#dsl\"\"\"top\"\"\"\nfn main() {\n    var total: i64 = 0;\n    #dsl\"\"\"stmt $", "{10 + 5}\"\"\"\n    #dsl\"\"\"stmt $", "{2}\"\"\"\n    let e = #dsl\"\"\"expr $", "{total}\"\"\";\n    print(NOTE_COUNT, \" \", total, \" \", e, \"\\n\");\n}\n")[..]);
+    "#import .dsl;\n#tag(\"alpha\")\nstruct Item {\n    #col(\"pk\")\n    id: i64,\n}\n#dsl\"\"\"top\"\"\"\nfn main() {\n    var total: i64 = 0;\n    #dsl\"\"\"stmt $", "{10 + 5}\"\"\"\n    #dsl\"\"\"stmt $", "{2}\"\"\"\n    let e = #dsl\"\"\"expr $", "{total}\"\"\";\n    print(NOTE_COUNT, \" \", total, \" \", e, \"\\n\");\n}\n")[..]);
 let r_udsl = sh"${exe} run ${use_dsl}".env("GOOSE_HOME", home[..]).run();
 test::check(tr, "step6_hash_tag_dsl_notes_gensym", r_udsl.code == 0 && trim(r_udsl.out[..]) == "2 17 170");
 

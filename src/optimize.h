@@ -887,7 +887,7 @@ GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
     auto hints = ParseFnHintNotes(K->sf->notes);
     if (hints.noinl) { K->outofline = true; return nullptr; }
     auto ncuhere = loopdepth > 0 && !colddepth ? ncu * LOOPNCU : ncu;
-    // An `inline fn` or `@inline` / `@inline(always)` passes the size rules wherever inlining is on.
+    // An `inline fn` or `#inline` / `#inline(always)` passes the size rules wherever inlining is on.
     auto small = ((K->sf->isinline || hints.inl) && nc > 0) || info.nodecount < nc || info.nodecount * K->uses < ncuhere;
     if (info.noinline) {
         // Goose would inline it here but cannot: let the C compiler do it.

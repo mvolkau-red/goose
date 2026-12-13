@@ -25,6 +25,10 @@ ProcessResult RunProcess(const vector<string> &argv, const string &cwd = "", boo
 // Runs argv inheriting this process's stdin/stdout/stderr and returns its exit code (-1 on launch failure).
 int RunPassthrough(const vector<string> &argv);
 
+// Runs argv inheriting stdio with optional wall-clock (`limit_sec > 0`) and RSS (`mem_mb > 0`) caps.
+int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t mem_mb,
+                          bool &timed_out, bool &mem_exceeded);
+
 // Spawns argv inheriting stdin/stdout/stderr without waiting; returns a non-zero child handle or 0 on failure.
 intptr_t SpawnPassthrough(const vector<string> &argv);
 
@@ -38,9 +42,10 @@ void StopChild(intptr_t child);
 // exists.
 string FindOnPath(const string &name, const char *path = nullptr);
 
-// Sets a variable in this process's environment, where getenv and every
+// Sets or unsets a variable in this process's environment, where getenv and every
 // process started from here see it.
 void SetEnvVar(const string &name, const string &value);
+void UnsetEnvVar(const string &name);
 
 // An exclusive cross-process lock on a persistent file. The OS releases it
 // when this object (or the process) exits; children do not inherit it. The
@@ -69,7 +74,9 @@ string MacSdkPath();
 // (-v, --dry-run): arguments with spaces or shell characters are quoted.
 string CommandLineText(const vector<string> &argv);
 
-// Peak resident set size of this process in bytes (0 if unavailable).
+// Peak and current resident set size of this process, and host physical RAM, in bytes (0 if unavailable).
 size_t ProcessPeakRssBytes();
+size_t ProcessCurrentRssBytes();
+size_t HostTotalRamBytes();
 
 }  // namespace goose

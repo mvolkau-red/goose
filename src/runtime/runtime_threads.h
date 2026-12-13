@@ -264,13 +264,16 @@ static void gs_aborted_add(int64_t id, uint8_t *msg, int64_t len) {
 /* Runs a contained worker's thread program, to which an abort in it
    (gs_fail) returns: whether it aborted, its message then in `c`. */
 static int gs_run_contained(gs_thread *t, gs_contained *c) {
+    int64_t saved_ct_depth = gs_tls_state()->ct_depth;
     if (gs_setjmp(c->jump)) {
         gs_contain = NULL;
+        gs_tls_state()->ct_depth = saved_ct_depth;
         return 1;
     }
     gs_contain = c;
     t->run(t->entry, t->args);
     gs_contain = NULL;
+    gs_tls_state()->ct_depth = saved_ct_depth;
     return 0;
 }
 
@@ -285,6 +288,7 @@ static void *gs_thread_main(void *p)
     gs_native_stack_init();
     gs_current_thread_id = t->id;
     gs_mine = t->mbox;
+    gs_tls_state()->ct_depth = 0;
     int aborted = 0;
     gs_contained contain = { 0 };
     if (t->contained) aborted = gs_run_contained(t, &contain);
@@ -868,10 +872,12 @@ static int64_t gs_par_edge(int64_t c, int64_t p) {
 static void gs_par_chunk(int64_t cid, int64_t a, int64_t b) {
     gs_contained c;
     gs_contained *outer = gs_contain;
+    int64_t saved_ct_depth = gs_tls_state()->ct_depth;
     c.msg = NULL;
     c.len = 0;
     if (gs_setjmp(c.jump)) {
         gs_contain = outer;
+        gs_tls_state()->ct_depth = saved_ct_depth;
         gs_mutex_lock(&gs_par.mu);
         if (!gs_par.msg) {
             gs_par.msg = c.msg;

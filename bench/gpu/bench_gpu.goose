@@ -6,7 +6,7 @@
 //   3. Z3 `@monoid(0)` two-level workgroup tree `gpu reduce` (1M & 8M u32)
 import std, os, gpu;
 
-@gpu::kernel(256)
+#gpu::kernel(256)
 fn bench_saxpy(a: f32, x: const f32[:], y: f32[:]) {
     let i = gpu::gid_x()
     if i < x.len && i < y.len {
@@ -14,7 +14,7 @@ fn bench_saxpy(a: f32, x: const f32[:], y: f32[:]) {
     }
 }
 
-@gpu::kernel(16, 16)
+#gpu::kernel(16, 16)
 fn bench_mandel(w: u32, h: u32, max_iter: u32, out: u32[:]) {
     let x = gpu::gid_x()
     let y = gpu::gid_y()
@@ -61,7 +61,7 @@ fn main() {
     // ---- 1. SAXPY PCIe Break-Even & Memory Bandwidth (12 bytes/elem: read x + read y + write y) ----
     print("\n=== SAXPY (CPU par for vs GTX 1050 Ti: Kernel-Only & E2E w/ PCIe) ===")
     let sax_sizes: i64[5] = [65536, 262144, 1048576, 4194304, 8388608]
-    let a: f32 = 2.5
+    let a:         f32    = 2.5
     for si in 0..5 {
         let n = sax_sizes[si]
         var hx: f32[>..] = []
@@ -129,7 +129,7 @@ fn main() {
     // ---- 2. Mandelbrot 2D Compute-Bound (512x512 & 1024x1024, 256 iters) ----
     print("\n=== Mandelbrot 256-iter (CPU par for vs GTX 1050 Ti) ===")
     let m_dims: i64[2] = [512, 1024]
-    let max_it: u32 = 256
+    let max_it: u32    = 256
     for di in 0..2 {
         let dim = m_dims[di]
         let mn = dim * dim
@@ -165,7 +165,7 @@ fn main() {
         gpu::dispatch(pw, kman, gpu::grid_1d(dim as u32, 16), gpu::grid_1d(dim as u32, 16), 1,
                       16, 16, 1, 0, wa[..])
         let _, _ = gpu::end_compute(pw)
-        var best_kms: f32 = 1e9
+        var best_kms:    f32 = 1e9
         var best_e2e_ns: i64 = 1000000000000
         for _ in 0..3 {
             let t0 = clock_ns()
@@ -202,7 +202,7 @@ fn main() {
         hu.resize(n, 0)
         for i in 0..n { hu[i] = ((i * 2654435761) & 0xFFFF) as u32 }
         var cpu_ns: i64 = 1000000000000
-        var cpu_s: u32 = 0
+        var cpu_s:  u32 = 0
         for iter in 0..5 {
             let seed = iter as u32
             let t0 = clock_ns()
@@ -217,7 +217,7 @@ fn main() {
         var partials: u32[>..] = []
         partials.resize(nchunks, 0)
         var par_ns: i64 = 1000000000000
-        var par_s: u32 = 0
+        var par_s:  u32 = 0
         for _ in 0..5 {
             let t0 = clock_ns()
             par for c in 0..nchunks {
@@ -243,9 +243,9 @@ fn main() {
         assert(okta && oktb)
         // Warmup
         let _, _, _ = gpu::reduce_u32_timed(ctx, kred, du1, ta, tb, 0, 256)
-        var best_kms: f32 = 1e9
+        var best_kms:     f32 = 1e9
         var best_wall_ns: i64 = 1000000000000
-        var gs: u32 = 0
+        var gs:           u32 = 0
         for _ in 0..5 {
             let t0 = clock_ns()
             let v, kms, _ = gpu::reduce_u32_timed(ctx, kred, du1, ta, tb, 0, 256)

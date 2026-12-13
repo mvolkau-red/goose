@@ -2,10 +2,10 @@
 Notes and tagged DSL strings
 ==================
 
-@const_check
-@doc_tag("config")
+#const_check
+#doc_tag("config")
 struct Cfg {
-    @flag("port")
+    #flag("port")
     port: i64,
 }
 
@@ -353,11 +353,12 @@ fn run_demo() {
               field: (identifier))))))))
 
 ================================================================================
-Phase 27C structural records, typed/standalone notes, newtypes, grouped params, is
+Phase 27C structural records, typed/standalone notes, newtypes, untyped polymorphic params, is
 ================================================================================
 
-@!web::static_text("/hi", "ok")
-@.{ cache_s: 30 }
+#!web::static_text("/hi", "ok")
+#.{ cache_s: 30 }
+@monoid(0)
 struct Kr(i64)
 
 pure fn sum(a, b: i64) -> i64 = a + b
@@ -384,6 +385,9 @@ fn demo(r: struct { id: i64, name: const u8[:] }, opt: Opt) -> i64 {
       (field_initializer
         name: (identifier)
         value: (int_literal))))
+  (note
+    name: (identifier)
+    (int_literal))
   (struct_declaration
     name: (identifier)
     (primitive_type))
@@ -460,3 +464,69 @@ fn demo(r: struct { id: i64, name: const u8[:] }, opt: Opt) -> i64 {
                 field: (identifier))))))
       (return_expression
         (int_literal)))))
+
+================================================================================
+Phase 31A strict #/@/$ sigils, raw ${=expr} interpolation, and shebang vs #!note
+================================================================================
+
+#!/usr/bin/env -S goose run
+#hot
+#comptime(native)
+#budget(unlimited)
+#check #run verify();
+#if is_int<i64> {
+    const OK: i64 = 1;
+}
+
+fn render(raw: const u8[:]) {
+    let s = sh"echo ${raw}";
+    #html"""<p>${=raw}</p>"""
+}
+
+---
+
+(source_file
+  (shebang)
+  (note
+    name: (identifier))
+  (note
+    name: (identifier)
+    (identifier))
+  (note
+    name: (identifier)
+    (identifier))
+  (check_directive
+    call: (call_expression
+      function: (identifier)
+      arguments: (argument_list)))
+  (const_if_top
+    condition: (const_query
+      name: (identifier)
+      (primitive_type))
+    (variable_declaration
+      name: (identifier)
+      type: (primitive_type)
+      value: (int_literal)))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (const_type
+          (slice_type
+            element: (primitive_type)))))
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (tagged_string
+          tag: (identifier)
+          (tagged_single_content)
+          (tagged_interpolation
+            expression: (identifier))))
+      (tagged_directive
+        (tagged_string
+          tag: (identifier)
+          (tagged_string_content)
+          (tagged_interpolation
+            expression: (identifier))
+          (tagged_string_content))))))

@@ -23,6 +23,19 @@ extern fn decls(out: u8[>..]&) = "gs_ct_decls";
 // compiler runs the program, it prints that line to standard error and exits with 1.
 extern fn fail(msg: const u8[:], file: const u8[:], line: i64) = "gs_ct_fail";
 
+// Reports structured live progress during a `#run` / `#check #run` directive (stderr heartbeat).
+extern fn progress(label: const u8[:], done: i64, total: i64) = "gs_ct_progress";
+fn progress(label: const u8[:], done: i64) { progress(label, done, 0); }
+
+extern fn ct_getenv(name: const u8[:], out: u8[>..]&) -> bool = "gs_os_getenv";
+
+// Returns the persistent checkpoint directory assigned to a `#comptime(native)` check (or empty).
+fn checkpoint_dir() -> u8[>..] {
+    var out: u8[>..] = [];
+    let _ = ct_getenv("GOOSE_CT_CKPT_DIR", out);
+    return out;
+}
+
 // The same declarations as flat structs, one array per kind (docs/goose_spec.md 11.4), for
 // a generator that would rather read fields than split rows. A string is a span of the pool
 // that `decl_pool()` gives, which `decl_str` reads; an `owner` or `fn` field is the index of
@@ -44,7 +57,7 @@ struct DeclParam { fn_: i64, name: DeclStr, ty: DeclStr, isvar: i64 }
 struct DeclRet { fn_: i64, ty: DeclStr }
 // `ensures`: 0 for a `requires` clause, 1 for an `ensures` clause.
 struct DeclClause { fn_: i64, ensures: i64, text: DeclStr }
-// Declaration/field `@note` metadata (`owner` is `qname` or `Struct.field`).
+// Declaration/field `#note` / `@note` metadata (`owner` is `qname` or `Struct.field`).
 struct DeclNote { owner: DeclStr, name: DeclStr, args: DeclStr }
 
 // Deterministic unique identifier generator per compile-time run (`__gs_<prefix>_<n>`).
@@ -130,7 +143,7 @@ struct FieldLayoutRow { owner: DeclStr, name: DeclStr, byte_offset: i64, size: i
 fn decl_layouts() -> DeclLayoutRow[>..] { return decl_rows<DeclLayoutRow>(16); }
 fn decl_field_layouts() -> FieldLayoutRow[>..] { return decl_rows<FieldLayoutRow>(17); }
 
-// Stage 0 evaluated typed/structural `@expr` & standalone `@!expr` note tables (Phase 27C P2).
+// Stage 0 evaluated typed/structural `#expr`/`@expr` & standalone `#!expr`/`@!expr` note tables (Phase 27C P2).
 const NT_STRUCT: i64 = 0;
 const NT_I64:    i64 = 1;
 const NT_F64:    i64 = 2;

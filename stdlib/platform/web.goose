@@ -1,6 +1,6 @@
 // Goose standard platform: `#platform web(port = 8080, workers = 1, db = false, allow_quit = false);`
-// Collects typed `web::Route` notes (`@web::get`/`@web::post`/`@!web::static_text`/user `pure fn` partials)
-// via `comptime::notes<web::Route>()` and optional `@init_db` hooks, emits a zero-vtable compiled router +
+// Collects typed `web::Route` notes (`#web::get`/`#web::post`/`#!web::static_text`/user `pure fn` partials)
+// via `comptime::notes<web::Route>()` and optional `#init_db` hooks, emits a zero-vtable compiled router +
 // thread-per-core worker `main()` backed by `stdlib/web_rt.goose`, and runs Stage 2 checks.
 namespace web;
 
@@ -73,20 +73,20 @@ fn emit_router() {
         }
     }
 
-    emit("@hot\nfn __web_dispatch(ctx: web_rt::Ctx&) {\n");
+    emit("#hot\nfn __web_dispatch(ctx: web_rt::Ctx&) {\n");
     emit("    let port = http::open_response(ctx.conn_fd);\n");
     emit("    let path = web_rt::ctx_path(ctx);\n");
     emit("    let meth = web_rt::ctx_method(ctx);\n");
     var rspecs: dispatch::RouteSpec[>..] = [];
-    var rcount: i64 = 0;
-    var cur_sr: i64 = 0;
+    var rcount: i64                      = 0;
+    var cur_sr: i64                      = 0;
     for rn in rnotes {
         let rt = rn.val;
         if rt.method.len == 0 || rt.path.len == 0 || has_bad_header_byte(rt.method) || has_bad_header_byte(rt.path) {
             abort(str("web platform: malformed web::Route on ", rn.owner));
         }
         if rn.owner.len > 0 && (rt.mime.len > 0 || rt.body.len > 0 || rt.close) {
-            abort(str("web platform: static route note attached to ", rn.owner, "; use standalone @!web::static_text / @!web::static_route"));
+            abort(str("web platform: static route note attached to ", rn.owner, "; use standalone #!web::static_text / #!web::static_route"));
         }
         var bcode: u8[>..] = [];
         if rn.owner.len == 0 {
@@ -256,10 +256,10 @@ fn entry_sim(p: Params) {
     if rcount > 0 {
         for idx in 0..rnotes.len {
             let rt = rnotes[idx].val;
-            var me: u8[>..] = [];
-            var pe: u8[>..] = [];
+            var me:       u8[>..] = [];
+            var pe:       u8[>..] = [];
             var sim_path: u8[>..] = [];
-            var pi: i64 = 0;
+            var pi:       i64     = 0;
             while pi < rt.path.len {
                 if rt.path[pi] == ':' {
                     sim_path.append("article-1");

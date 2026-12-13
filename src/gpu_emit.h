@@ -4,7 +4,7 @@
 
 namespace goose {
 
-// Verifies that every live `@gpu::kernel` is 100% `abortfree` (0 unproven bounds/slice
+// Verifies that every live `#gpu::kernel` is 100% `abortfree` (0 unproven bounds/slice
 // checks after BCE + Z3, 0 reachable abort/assert, 0 unproven integer div/mod by 0)
 // and that every `gpu_reduce_ptx` target has a Z3-proved `@monoid(id)` law.
 // Populates `ast.gpu_kernels_{total,proved,failed}` & `ast.gpu_verdict_items` for `--verdict`.
@@ -119,12 +119,12 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
         }
         if (!seen.insert(sp).second) continue;
         ast.gpu_kernels_total++;
-        int errs = check_body_abortfree(sp, "@gpu::kernel");
+        int errs = check_body_abortfree(sp, "#gpu::kernel");
         if (errs == 0) {
             ast.gpu_kernels_proved++;
             ast.gpu_verdict_items.push_back({ sp->sf->line.fileidx, sp->sf->line.line, sp->sf->line.col,
                                               "goose/gpu/proved", "note",
-                                              cat("@gpu::kernel `", sp->sf->qname, "` proved abortfree + race-free") });
+                                              cat("#gpu::kernel `", sp->sf->qname, "` proved abortfree + race-free") });
         } else {
             ast.gpu_kernels_failed++;
         }

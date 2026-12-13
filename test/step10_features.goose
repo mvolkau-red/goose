@@ -15,7 +15,7 @@ while ai < args.len {
 
 fn count_occ(hay: const u8[:], needle: const u8[:]) -> i64 {
     if needle.len == 0 { return 0; }
-    var c: i64 = 0;
+    var c:   i64 = 0;
     var pos: i64 = 0;
     while pos + needle.len <= hay.len {
         let idx = find(hay[pos..], needle);
@@ -53,12 +53,12 @@ test::check(tr, "step10_fn_coverage", r1.code == 0 && find(r1.out[..], "hits=3")
 let trace_f = fs::join(tmp[..], "trace_test.goose");
 let _ = write_file(trace_f[..], """
     #import checks;
-    @trace
+    #trace
     fn compute(x: i64) -> i64 {
         if x < 0 { return -x; }
         return x * 10;
     }
-    @trace
+    #trace
     fn ping() {
         print("inside-ping");
     }
@@ -92,24 +92,24 @@ test::check(tr, "step10_domain_mutant_killed", r3b.code != 0);
 // 4. `goose fix --codemod`: Stage 1 reflection -> SourceEdit -> `goose format`
 let target_f = fs::join(tmp[..], "migrate_me.goose");
 let _ = write_file(target_f[..],
-    "@legacy\nfn old_add(a:i64,b:i64)->i64{\nreturn a+b;\n}\nfn main() {\n    print(old_add(2, 3));\n}\n");
+    "#legacy\nfn old_add(a:i64,b:i64)->i64{\nreturn a+b;\n}\nfn main() {\n    print(old_add(2, 3));\n}\n");
 let codemod_f = fs::join(tmp[..], "codemod.goose");
 let _ = write_file(codemod_f[..],
-    "import comptime;\nfn main() {\n    let pool = decl_pool();\n    let notes = decl_notes();\n    let fns = decl_fns();\n    let locs = decl_fn_locs();\n    for n in notes {\n        if decl_str(pool, n.name) != \"legacy\" { continue; }\n        let owner = decl_str(pool, n.owner);\n        for loc in locs {\n            if loc.fn_ >= 0 && loc.fn_ < fns.len && decl_str(pool, fns[loc.fn_].name) == owner {\n                if loc.line > 1 {\n                    ct_edit_lines(decl_str(pool, loc.file), loc.line - 1, loc.line - 1, \"// migrated from @legacy\\n\");\n                }\n            }\n        }\n    }\n}\n");
+    "import comptime;\nfn main() {\n    let pool = decl_pool();\n    let notes = decl_notes();\n    let fns = decl_fns();\n    let locs = decl_fn_locs();\n    for n in notes {\n        if decl_str(pool, n.name) != \"legacy\" { continue; }\n        let owner = decl_str(pool, n.owner);\n        for loc in locs {\n            if loc.fn_ >= 0 && loc.fn_ < fns.len && decl_str(pool, fns[loc.fn_].name) == owner {\n                if loc.line > 1 {\n                    ct_edit_lines(decl_str(pool, loc.file), loc.line - 1, loc.line - 1, \"// migrated from #legacy\\n\");\n                }\n            }\n        }\n    }\n}\n");
 
 let r4a = sh"${exe} fix --check --codemod ${codemod_f} ${target_f}".run();
 let orig_txt, _ = read_file(target_f[..]);
 test::check(tr, "step10_fix_check_pending",
             r4a.code == 1 && find(str(r4a.out[..], r4a.err[..])[..], "would be modified") >= 0 &&
-            find(orig_txt[..], "@legacy") >= 0);
+            find(orig_txt[..], "#legacy") >= 0);
 
 let r4b = sh"${exe} fix --codemod ${codemod_f} ${target_f}".run();
 let mig_txt, _ = read_file(target_f[..]);
 test::check(tr, "step10_fix_apply_and_format",
             r4b.code == 0 &&
-            find(mig_txt[..], "// migrated from @legacy") >= 0 &&
-            !(mig_txt.len >= 7 && mig_txt[..7] == "@legacy") &&
-            find(mig_txt[..], "\n@legacy\n") < 0 &&
+            find(mig_txt[..], "// migrated from #legacy") >= 0 &&
+            !(mig_txt.len >= 7 && mig_txt[..7] == "#legacy") &&
+            find(mig_txt[..], "\n#legacy\n") < 0 &&
             find(mig_txt[..], "fn old_add(a: i64, b: i64) -> i64") >= 0);
 
 let r4c = sh"${exe} fix --check --codemod ${codemod_f} ${target_f}".run();

@@ -29,30 +29,30 @@ struct ConnSlot {
 #assert sizeof<ConnSlot> <= 64, "ConnSlot must fit inside one 64-byte L1 cache line";
 
 struct RemBuf {
-    len: i64 = 0,
+    len: i64       = 0,
     buf: u8[16384] = [0; 16384],
 }
 
 // Allocated from `tx_pool` ONLY when a non-blocking send returns partial / EAGAIN.
 struct TxBuf {
-    off: i64 = 0,
-    len: i64 = 0,
+    off: i64       = 0,
+    len: i64       = 0,
     buf: u8[32768] = [0; 32768],
 }
 
 // Allocated from `h2_data_pool` ONLY for HTTP/2 requests carrying DATA frames (`POST /echo`, `POST /api/...`).
 struct H2StreamReq {
-    sid:        u32 = 0,
-    method_len: u16 = 0,
-    path_len:   u16 = 0,
-    query_len:  u16 = 0,
-    auth_len:   u16 = 0,
-    body_len:   i32 = 0,
-    accept_gz:  bool = false,
-    method:     u8[16]   = [0; 16],
-    path:       u8[256]  = [0; 256],
-    query:      u8[1024] = [0; 1024],
-    auth:       u8[512]  = [0; 512],
+    sid:        u32       = 0,
+    method_len: u16       = 0,
+    path_len:   u16       = 0,
+    query_len:  u16       = 0,
+    auth_len:   u16       = 0,
+    body_len:   i32       = 0,
+    accept_gz:  bool      = false,
+    method:     u8[16]    = [0; 16],
+    path:       u8[256]   = [0; 256],
+    query:      u8[1024]  = [0; 1024],
+    auth:       u8[512]   = [0; 512],
     body:       u8[16384] = [0; 16384],
 }
 
@@ -61,46 +61,46 @@ struct PendingWrite { fd: i64, sidx: i64, gen: i64, keep_alive: bool, is_h2: boo
 // Per-worker request context (passed by reference to every `web::Route` handler).
 // Zero-copy request slicing: HTTP/1.1 slices directly into `rbuf`; HTTP/2 slices into `h2_req.buf` / `h2_in_body`.
 root struct Ctx {
-    wid:           i64 = 0,
-    reply_tid:     i64 = -1,
-    writer_tid:    i64 = -1,
-    wake_evfd:     i64 = -1,
-    rdb_handle:    i64 = 0,
-    wdb_handle:    i64 = 0,
-    conn_fd:       i64 = -1,
-    conn_sidx:     i64 = -1,
-    conn_gen:      i64 = 0,
-    h2_sid:        u32 = 0,
-    next_seq:      i64 = 1000,
-    m_off:         i64 = 0, m_len: i64 = 0,
-    p_off:         i64 = 0, p_len: i64 = 0,
-    q_off:         i64 = 0, q_len: i64 = 0,
-    b_off:         i64 = 0, b_len: i64 = 0,
-    auth_off:      i64 = 0, auth_len: i64 = 0,
-    is_h2:         bool = false,
-    h2_from_buf:   bool = false,
-    keep_alive:    bool = true,
-    accept_gz:     bool = false,
-    enable_gz:     bool = false,
-    allow_quit:    bool = false,
-    quit_req:      bool = false,
-    close_after:   bool = false,
-    paused:        bool = false,
-    rbuf:          u8[>..] = [],
-    wbuf:          u8[>..] = [],
-    param0:        u8[>..] = [],
-    h2_req:        http::H2Req = http::H2Req { .. },
-    h2_in_method:  u8[>..] = [],
-    h2_in_path:    u8[>..] = [],
-    h2_in_query:   u8[>..] = [],
-    h2_in_auth:    u8[>..] = [],
-    h2_in_body:    u8[>..] = [],
-    scratch:       u8[>..] = [],
-    scratch2:      u8[>..] = [],
-    h2_hblk:       u8[>..] = [],
-    h2_body:       u8[>..] = [],
-    gz_buf:        u8[>..] = [],
-    pending_wr:    dictionary<i64, PendingWrite> = dictionary<i64, PendingWrite> {},
+    wid:          i64                           = 0,
+    reply_tid:    i64                           = -1,
+    writer_tid:   i64                           = -1,
+    wake_evfd:    i64                           = -1,
+    rdb_handle:   i64                           = 0,
+    wdb_handle:   i64                           = 0,
+    conn_fd:      i64                           = -1,
+    conn_sidx:    i64                           = -1,
+    conn_gen:     i64                           = 0,
+    h2_sid:       u32                           = 0,
+    next_seq:     i64                           = 1000,
+    m_off:        i64                           = 0, m_len: i64 = 0,
+    p_off:        i64                           = 0, p_len: i64 = 0,
+    q_off:        i64                           = 0, q_len: i64 = 0,
+    b_off:        i64                           = 0, b_len: i64 = 0,
+    auth_off:     i64                           = 0, auth_len: i64 = 0,
+    is_h2:        bool                          = false,
+    h2_from_buf:  bool                          = false,
+    keep_alive:   bool                          = true,
+    accept_gz:    bool                          = false,
+    enable_gz:    bool                          = false,
+    allow_quit:   bool                          = false,
+    quit_req:     bool                          = false,
+    close_after:  bool                          = false,
+    paused:       bool                          = false,
+    rbuf:         u8[>..]                       = [],
+    wbuf:         u8[>..]                       = [],
+    param0:       u8[>..]                       = [],
+    h2_req:       http::H2Req                   = http::H2Req { .. },
+    h2_in_method: u8[>..]                       = [],
+    h2_in_path:   u8[>..]                       = [],
+    h2_in_query:  u8[>..]                       = [],
+    h2_in_auth:   u8[>..]                       = [],
+    h2_in_body:   u8[>..]                       = [],
+    scratch:      u8[>..]                       = [],
+    scratch2:     u8[>..]                       = [],
+    h2_hblk:      u8[>..]                       = [],
+    h2_body:      u8[>..]                       = [],
+    gz_buf:       u8[>..]                       = [],
+    pending_wr:   dictionary<i64, PendingWrite> = dictionary<i64, PendingWrite> {},
 }
 
 pure fn ctx_method(c: const Ctx&) -> const u8[:] {
@@ -227,17 +227,17 @@ fn submit_write3(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     ctx.next_seq += 1;
     let tag = ctx.next_seq;
     let sent = mput(ctx.writer_tid, sqlite::WriteOp {
-        reply_to: ctx.reply_tid,
+        reply_to:  ctx.reply_tid,
         wake_evfd: ctx.wake_evfd,
-        tag: tag,
-        nparams: 3,
-        sql: sql,
-        p1_s: p1, p2_s: p2, p3_s: p3,
-        flags: sqlite::OP_P1_STR | sqlite::OP_P2_STR | sqlite::OP_P3_STR, ..
+        tag:       tag,
+        nparams:   3,
+        sql:       sql,
+        p1_s:      p1, p2_s: p2, p3_s: p3,
+        flags:     sqlite::OP_P1_STR | sqlite::OP_P2_STR | sqlite::OP_P3_STR, ..
     });
     if sent {
         ctx.pending_wr.insert(tag, PendingWrite {
-            fd: ctx.conn_fd, sidx: ctx.conn_sidx, gen: ctx.conn_gen,
+            fd:         ctx.conn_fd, sidx: ctx.conn_sidx, gen: ctx.conn_gen,
             keep_alive: ctx.keep_alive, is_h2: ctx.is_h2, h2_sid: ctx.h2_sid,
         });
         http::abort_response(port);
@@ -309,10 +309,10 @@ fn each<T, F>(q: Query&) #requires is_struct<T>, "web_rt::each requires a struct
     }
     assert(ntext <= 16); // shortcut: max 16 text columns per row, upgrade to dynamic offsets if needed
     var ends: i64[16] = [0; 16];
-    var idx: i64 = 0;
+    var idx:  i64     = 0;
     while sqlite::step(q.st) == 1 {
         q.buf.clear();
-        var col: i64 = 0;
+        var col:  i64 = 0;
         var tcol: i64 = 0;
         const for <N, A, Ty> in fields<T> {
             const if same<Ty, const u8[:]> {
@@ -406,8 +406,8 @@ trusted fn db_write(r: linear Ctx&, sql: const u8[:], p1: const u8[:], p2: const
 }
 
 struct ServerCfg {
-    port:       i64 = 8080,
-    workers:    i64 = 1,
+    port:       i64  = 8080,
+    workers:    i64  = 1,
     allow_quit: bool = false,
     use_db:     bool = false,
     enable_gz:  bool = false,
@@ -431,9 +431,9 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
     var enable_gz = false;
     var host: u8[>..] = [];
     host.append("127.0.0.1");
-    var db_path: u8[>..] = [];
+    var db_path:  u8[>..] = [];
     var tls_cert: u8[>..] = [];
-    var tls_key: u8[>..] = [];
+    var tls_key:  u8[>..] = [];
     // Support ROUX_ADDRESS / ROUX_PORT / ROUX_WORKERS / ROUX_DATABASE env vars for dragrace & container harness parity.
     var ev: u8[>..] = [];
     if env("ROUX_ADDRESS", ev) && ev.len > 0 { host.clear(); host.append(ev[..]); }
@@ -495,12 +495,12 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
 //   - Linux: registered direct files + `ACCEPT_DIRECT` + `PBUF_RING` + linked `SEND->RECV` / `SEND->CLOSE`
 //   - Windows: multi-worker IOCP (`AcceptEx` round-robin + `WSARecv`/`WSASend` + `GetQueuedCompletionStatusEx`)
 //   - Compile-time `const GZ: bool` removes gzip branches from plain HTTP hot loops; 0 TLS branches.
-@hot
+#hot
 fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i64,
                                             writer_tid: i64, db_path: const u8[:], use_db: bool,
                                             allow_quit: bool) {
     var ctx = Ctx {
-        wid: wid, reply_tid: reply_tid, writer_tid: writer_tid,
+        wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid,
         next_seq: 1000 + wid * 1000000, enable_gz: GZ, allow_quit: allow_quit, ..
     };
     if use_db && db_path.len > 0 {
@@ -516,7 +516,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     assert(ring > 0);
     ctx.wake_evfd = io_ring::wake_fd(ring);
 
-    var lfd: i64 = -1;
+    var lfd:     i64     = -1;
     var env_lfd: u8[>..] = [];
     if wid == 0 && env("GOOSE_DEV_LISTEN_FD", env_lfd) {
         let fd_v, ok_v = parse_int(env_lfd[..]);
@@ -537,9 +537,9 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     var h2d_pool = bitmap_pool<H2StreamReq> {};
     var ev_kinds: i64[>..] = [];
     var ev_slots: i64[>..] = [];
-    var ev_gens: i64[>..] = [];
-    var ev_aux: i64[>..] = [];
-    var ev_lens: i64[>..] = [];
+    var ev_gens:  i64[>..] = [];
+    var ev_aux:   i64[>..] = [];
+    var ev_lens:  i64[>..] = [];
     var req = http::Req { .. };
     var running = true;
 
@@ -939,12 +939,12 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
 }
 
 // Legacy readiness-based event loop (used for TLS 1.3 / ALPN / kTLS and `GOOSE_WEB_LEGACY_IO=1` A/B baseline).
-@cold
+#cold
 fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i64, writer_tid: i64,
                        db_path: const u8[:], use_db: bool, allow_quit: bool, enable_gz: bool,
                        tls_ctx: i64) {
     var ctx = Ctx {
-        wid: wid, reply_tid: reply_tid, writer_tid: writer_tid,
+        wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid,
         next_seq: 1000 + wid * 1000000, enable_gz: enable_gz, allow_quit: allow_quit, ..
     };
     if use_db && db_path.len > 0 {
@@ -957,7 +957,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     ctx.wake_evfd = http_io::wake_fd(lp);
 
     // Tier-1 `goose dev` zero-downtime listening socket handoff via `GOOSE_DEV_LISTEN_FD`.
-    var lfd: i64 = -1;
+    var lfd:     i64     = -1;
     var env_lfd: u8[>..] = [];
     if wid == 0 && env("GOOSE_DEV_LISTEN_FD", env_lfd) {
         let fd_v, ok_v = parse_int(env_lfd[..]);
@@ -978,7 +978,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     var tx_pool = bitmap_pool<TxBuf> {};
     var hpack_pool = bitmap_pool<http::HpackTable> {};
     var h2d_pool = bitmap_pool<H2StreamReq> {};
-    var fds: i64[>..] = [];
+    var fds:   i64[>..] = [];
     var slots: i64[>..] = [];
     var kinds: i64[>..] = [];
     var req = http::Req { .. };

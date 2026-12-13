@@ -716,7 +716,22 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
             fdstsaves.push_back(cat("gs_fdst_", tid, "_", i, " = ", sav, ";"));
         }
     }
-    if (ast.cttick) L("GS_CT_TICK();");
+    if (ast.cttick) {
+        L("GS_CT_TICK();");
+        if (ast.ctstackdepth > 0 && !sp->sf->coro) {
+            bool can_call = false;
+            function<void(Node *)> scan_calls = [&](Node *x) {
+                if (!x || can_call) return;
+                if (auto cl = Is<Call>(x); cl && cl->builtin < 0) { can_call = true; return; }
+                RunChildren(x, scan_calls);
+            };
+            scan_calls(sp->body);
+            if (can_call) {
+                L("GS_CT_ENTER();");
+                fdstsaves.push_back("GS_CT_LEAVE();");
+            }
+        }
+    }
     // A coroutine's parameters are read out of the frame before the switch
     // that continues the body, by every resume.
     auto entered = !sp->sf->coro;

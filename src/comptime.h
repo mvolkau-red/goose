@@ -17,13 +17,17 @@ struct ComptimeEnv {
     string dumpdir;              // --dump-comptime: where each run's text is written, else beside the file.
     ComptimeStats *stats = nullptr;
     Ast *outer = nullptr;        // The program being parsed: where errors, warnings and nested runs go.
-    double limit = 60;           // CPU seconds a run may use; 0 for no limit.
+    double limit = 0;            // CPU seconds a run may use; 0 for unlimited (CLI default).
     int64_t steps = 0;           // --comptime-steps: deterministic tick limit (0 = wall-clock only).
     bool cacheonly = false;      // The editor's: use a result that is kept, run nothing.
     bool strict = false;         // --comptime-strict: a read of a file no #import_file declares is an error.
     // --comptime-pure: a generator may call only pure functions and the compiler's hooks
     // (comptime.emit, decls, fail). It reads no file and the clock, so the cache key is complete.
     bool pureonly = false;
+    int64_t mem_mb = -1;         // --comptime-mem: RSS cap in MiB (-1 = auto 80% host RAM, 0 = unlimited).
+    int64_t stack_depth = 4096;  // --comptime-stack-depth: call-depth infinite-recursion cap (0 = unlimited).
+    bool trace = false;          // --comptime-trace: print start/progress/done lines to stderr.
+    bool native_opt = false;     // --comptime-opt: run #check #run as cached native --release binary.
 };
 
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
@@ -53,15 +57,140 @@ struct ComptimeRun {
     const ComptimeDecl *shared_tables = nullptr; // Precomputed snapshot (avoids deep copy in #check #run).
     bool usedecls = false;
     bool expired = false;
+    bool mem_exceeded = false;
     bool failedat = false;       // comptime.fail: the error is at a place of the generator's input.
     string failmsg, failfile;
     int64_t failline = 0;
     double limit = 0;
+    int64_t mem_limit_mb = 0;    // 0 = unlimited
+    bool trace = false;
+    string label;                // Human-readable directive label for stderr heartbeats.
     clock_t start = 0;
+    chrono::steady_clock::time_point wall_start;
+    chrono::steady_clock::time_point last_heartbeat;
+    chrono::steady_clock::time_point last_rss_check;
+    int64_t progress_updates = 0;
+    string progress_label;
+    int64_t progress_done = 0, progress_total = 0;
+    bool warned_stall = false;
+    bool printed_heartbeat = false;
     const Ast *outer = nullptr;
     const Purity *purity = nullptr;
+    mutex mu;
     static inline ComptimeRun *current = nullptr;
 };
+
+inline int64_t ResolveComptimeMemLimitMB(int64_t requested_mb) {
+    if (requested_mb == 0) return 0;
+    if (requested_mb > 0) return requested_mb;
+    uint64_t host = (uint64_t)HostTotalRamBytes();
+    if (host == 0) return 0;
+    return (int64_t)((host / (1024ULL * 1024ULL)) * 4ULL / 5ULL);
+}
+
+inline void ParseCheckBudgetNotes(const vector<Note> &notes, bool &want_native,
+                                  double &req_limit, int64_t &req_mem_mb,
+                                  const function<void(Line, const string &)> &on_err) {
+    auto trim = [](string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+            s.remove_prefix(1);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+            s.remove_suffix(1);
+        return s;
+    };
+    auto lower = [](string_view s) {
+        string r;
+        r.reserve(s.size());
+        for (char c : s) r.push_back((char)tolower((unsigned char)c));
+        return r;
+    };
+    for (auto &n : notes) {
+        if (n.name == "comptime") {
+            auto a = trim(n.args);
+            if (a == "native") want_native = true;
+            else if (a == "jit") want_native = false;
+            else on_err(n.line, cat("unknown #comptime mode `", a, "` (expected `native` or `jit`)"));
+        } else if (n.name == "budget") {
+            string_view rest = n.args;
+            bool any = false;
+            while (!rest.empty()) {
+                auto comma = rest.find(',');
+                auto part = trim(comma == string_view::npos ? rest : rest.substr(0, comma));
+                rest = comma == string_view::npos ? string_view() : rest.substr(comma + 1);
+                if (part.empty()) continue;
+                any = true;
+                if (part == "unlimited") {
+                    req_limit = 0;
+                    req_mem_mb = 0;
+                    continue;
+                }
+                auto eq = part.find('=');
+                if (eq == string_view::npos) {
+                    on_err(n.line, cat("invalid #budget clause `", part, "` (expected `unlimited`, `time = ...`, or `mem = ...`)"));
+                    continue;
+                }
+                auto k = trim(part.substr(0, eq));
+                auto v = trim(part.substr(eq + 1));
+                if (k == "time") {
+                    if (v == "unlimited") { req_limit = 0; continue; }
+                    double scale = 1.0;
+                    auto vl = lower(v);
+                    if (vl.size() >= 2 && vl.substr(vl.size() - 2) == "ms") { scale = 0.001; v.remove_suffix(2); }
+                    else if (!vl.empty() && vl.back() == 's') { scale = 1.0; v.remove_suffix(1); }
+                    else if (!vl.empty() && vl.back() == 'm') { scale = 60.0; v.remove_suffix(1); }
+                    v = trim(v);
+                    string vs(v);
+                    char *end = nullptr;
+                    errno = 0;
+                    double num = strtod(vs.c_str(), &end);
+                    double scaled = num * scale;
+                    if (vs.empty() || !end || *end || errno == ERANGE ||
+                        !std::isfinite(num) || num < 0 || !std::isfinite(scaled))
+                        on_err(n.line, cat("invalid #budget time value `", part, "`"));
+                    else
+                        req_limit = scaled;
+                } else if (k == "mem") {
+                    if (v == "unlimited") { req_mem_mb = 0; continue; }
+                    int64_t mult = 1;
+                    auto vl = lower(v);
+                    if (vl.size() >= 3 && vl.substr(vl.size() - 3) == "gib") { mult = 1024; v.remove_suffix(3); }
+                    else if (vl.size() >= 2 && vl.substr(vl.size() - 2) == "gb") { mult = 1024; v.remove_suffix(2); }
+                    else if (vl.size() >= 3 && vl.substr(vl.size() - 3) == "mib") { v.remove_suffix(3); }
+                    else if (vl.size() >= 2 && vl.substr(vl.size() - 2) == "mb") { v.remove_suffix(2); }
+                    v = trim(v);
+                    string vs(v);
+                    char *end = nullptr;
+                    errno = 0;
+                    long long num = strtoll(vs.c_str(), &end, 10);
+                    if (vs.empty() || !end || *end || errno == ERANGE || num < 0 || num > INT64_MAX / mult)
+                        on_err(n.line, cat("invalid #budget mem value `", part, "`"));
+                    else
+                        req_mem_mb = (int64_t)num * mult;
+                } else {
+                    on_err(n.line, cat("unknown #budget key `", k, "` (expected `time` or `mem`)"));
+                }
+            }
+            if (!any) on_err(n.line, "#budget requires `unlimited`, `time = ...`, or `mem = ...`");
+        } else {
+            on_err(n.line, cat("unsupported attribute `#", n.name, "` on `#check #run` (expected `#comptime(...)` or `#budget(...)`)"));
+        }
+    }
+}
+
+inline bool WriteComptimeTablesFile(const string &path, const ComptimeDecl &tbl) {
+    string buf;
+    auto put64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; i++) buf.push_back((char)((v >> (8 * i)) & 0xFF));
+    };
+    put64((uint64_t)tbl.text.size());
+    buf.append(tbl.text);
+    put64((uint64_t)DT_COUNT);
+    for (int i = 0; i < DT_COUNT; i++) {
+        put64((uint64_t)tbl.tab[i].size());
+        buf.append(tbl.tab[i]);
+    }
+    return WriteFileAtomic(path, buf);
+}
 
 // The declarations parsed so far, as comptime.decls gives them (docs/goose_spec.md 11.4), built
 // from the Ast as it is before resolution, so types are as written: `text` is a flat table of
@@ -414,6 +543,29 @@ inline ComptimeInputs ResolveComptimeInputs(const Ast::ComptimeRequest &rq, cons
 
 enum JitReadPolicy { JIT_READ_NONE, JIT_READ_TRACK, JIT_READ_STRICT_ONLY };
 
+inline void EmitComptimeHeartbeat(const ComptimeRun &r, double elapsed, int64_t rss_mb, bool with_rss) {
+    const char *lbl = r.progress_label.empty() ? r.label.c_str() : r.progress_label.c_str();
+    if (!r.progress_label.empty() && r.progress_total > 0) {
+        if (with_rss)
+            fprintf(stderr, "[comptime] ... %.1fs | %s: %lld/%lld | RAM %lld MiB (Ctrl-C to cancel)\n",
+                    elapsed, lbl, (long long)r.progress_done, (long long)r.progress_total, (long long)rss_mb);
+        else
+            fprintf(stderr, "[comptime] ... %.1fs | %s: %lld/%lld\n",
+                    elapsed, lbl, (long long)r.progress_done, (long long)r.progress_total);
+    } else if (!r.progress_label.empty() || !with_rss) {
+        if (with_rss)
+            fprintf(stderr, "[comptime] ... %.1fs | %s: %lld | RAM %lld MiB (Ctrl-C to cancel)\n",
+                    elapsed, lbl, (long long)r.progress_done, (long long)rss_mb);
+        else
+            fprintf(stderr, "[comptime] ... %.1fs | %s: %lld\n",
+                    elapsed, lbl, (long long)r.progress_done);
+    } else {
+        fprintf(stderr, "[comptime] ... %.1fs | %s | RAM %lld MiB (Ctrl-C to cancel)\n",
+                elapsed, lbl, (long long)rss_mb);
+    }
+    fflush(stderr);
+}
+
 // Compiles a typechecked comptime AST `sub` with TinyCC and runs it under `run` + RAII hooks.
 inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const string &exe,
                           const string &dir, int64_t steps, JitReadPolicy read_policy,
@@ -431,18 +583,31 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     auto jit = CompileJit(program, JitLibPath(DirOf(exe)), {}, false);
 
     run.start = clock();
+    run.wall_start = chrono::steady_clock::now();
+    run.last_heartbeat = run.wall_start;
+    run.last_rss_check = run.wall_start;
+    if (run.label.empty()) run.label = vpath;
+    if (run.trace) {
+        fprintf(stderr, "[comptime] start: %s\n", run.label.c_str());
+        fflush(stderr);
+    }
     GooseJitHooks hooks = {};
     hooks.emit = [](const uint8_t *s, int64_t n) {
         auto &r = *ComptimeRun::current;
-        if (r.batch_mode) r.slots.emplace_back((const char *)s, (size_t)n);
-        else r.out.append((const char *)s, (size_t)n);
+        lock_guard<mutex> lk(r.mu);
+        const char *p = (s && n > 0) ? (const char *)s : "";
+        size_t len = (s && n > 0) ? (size_t)n : 0;
+        if (r.batch_mode) r.slots.emplace_back(p, len);
+        else r.out.append(p, len);
     };
     if (read_policy == JIT_READ_TRACK) {
         hooks.readfile = [](const uint8_t *s, int64_t n) {
             std::error_code ec;
-            auto path = filesystem::absolute(filesystem::path(string((const char *)s, (size_t)n)), ec)
+            string raw = (s && n > 0) ? string((const char *)s, (size_t)n) : string();
+            auto path = filesystem::absolute(filesystem::path(raw), ec)
                             .lexically_normal().generic_string();
             auto &r = *ComptimeRun::current;
+            lock_guard<mutex> lk(r.mu);
             r.reads.push_back(path);
             if (!r.strict || r.declared.count(path)) return 1;
             for (auto &d : r.allowed_dirs)
@@ -455,6 +620,7 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     }
     hooks.decls = [](int64_t *n) -> const char * {
         auto &r = *ComptimeRun::current;
+        lock_guard<mutex> lk(r.mu);
         if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
         r.usedecls = true;
         const auto &txt = r.shared_tables ? r.shared_tables->text : r.decls;
@@ -463,6 +629,7 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     };
     hooks.table = [](int64_t which, int64_t *n) -> const char * {
         auto &r = *ComptimeRun::current;
+        lock_guard<mutex> lk(r.mu);
         if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
         r.usedecls = true;
         if (which < 0 || which >= DT_COUNT) return nullptr;
@@ -472,23 +639,75 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     };
     hooks.failat = [](const void *msg, int64_t n, const void *file, int64_t fn, int64_t line) {
         auto &r = *ComptimeRun::current;
+        lock_guard<mutex> lk(r.mu);
         r.failedat = true;
-        r.failmsg.assign((const char *)msg, (size_t)n);
-        r.failfile.assign((const char *)file, (size_t)fn);
+        r.failmsg.assign((msg && n > 0) ? (const char *)msg : "", (msg && n > 0) ? (size_t)n : 0);
+        r.failfile.assign((file && fn > 0) ? (const char *)file : "", (file && fn > 0) ? (size_t)fn : 0);
         r.failline = line;
     };
     hooks.fail = [](const void *msg, int64_t n, const char *file, int line) {
-        auto &f = ComptimeRun::current->failure;
-        f.assign((const char *)msg, (size_t)n);
-        if (file) Append(f, " (", file, ":", line, ")");
+        auto &r = *ComptimeRun::current;
+        lock_guard<mutex> lk(r.mu);
+        r.failure.assign((msg && n > 0) ? (const char *)msg : "", (msg && n > 0) ? (size_t)n : 0);
+        if (file) Append(r.failure, " (", file, ":", line, ")");
+    };
+    hooks.progress = [](const uint8_t *label, int64_t len, int64_t done, int64_t total) {
+        auto &r = *ComptimeRun::current;
+        lock_guard<mutex> lk(r.mu);
+        r.progress_updates++;
+        r.progress_label.assign((label && len > 0) ? (const char *)label : "",
+                                (label && len > 0) ? (size_t)len : 0);
+        r.progress_done = done;
+        r.progress_total = total;
+        auto now = chrono::steady_clock::now();
+        double elapsed = chrono::duration<double>(now - r.wall_start).count();
+        double since = chrono::duration<double>(now - r.last_heartbeat).count();
+        if (r.trace || (elapsed >= 1.5 && since >= 0.5)) {
+            r.last_heartbeat = now;
+            r.printed_heartbeat = true;
+            EmitComptimeHeartbeat(r, elapsed, 0, false);
+        }
     };
     if (steps > 0) {
-        hooks.expired = []() { ComptimeRun::current->expired = true; return 1; };
-    } else if (run.limit > 0) {
         hooks.expired = []() {
             auto &r = *ComptimeRun::current;
-            r.expired = (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit;
-            return (int)r.expired;
+            lock_guard<mutex> lk(r.mu);
+            r.expired = true;
+            return 1;
+        };
+    } else {
+        hooks.expired = []() {
+            auto &r = *ComptimeRun::current;
+            lock_guard<mutex> lk(r.mu);
+            if (r.limit > 0 && (double)(clock() - r.start) / CLOCKS_PER_SEC > r.limit) {
+                r.expired = true;
+                return 1;
+            }
+            auto now = chrono::steady_clock::now();
+            double elapsed = chrono::duration<double>(now - r.wall_start).count();
+            int64_t rss_mb = -1;
+            if (r.mem_limit_mb > 0 && chrono::duration<double>(now - r.last_rss_check).count() >= 1.0) {
+                r.last_rss_check = now;
+                rss_mb = (int64_t)(ProcessCurrentRssBytes() / (1024ULL * 1024ULL));
+                if (rss_mb > r.mem_limit_mb) {
+                    r.mem_exceeded = true;
+                    r.expired = true;
+                    return 1;
+                }
+            }
+            if (elapsed >= 1.5 && chrono::duration<double>(now - r.last_heartbeat).count() >= 1.5) {
+                r.last_heartbeat = now;
+                r.printed_heartbeat = true;
+                if (rss_mb < 0) rss_mb = (int64_t)(ProcessCurrentRssBytes() / (1024ULL * 1024ULL));
+                EmitComptimeHeartbeat(r, elapsed, rss_mb, true);
+            }
+            if (r.limit == 0 && elapsed >= 30.0 && r.progress_updates == 0 && !r.warned_stall) {
+                r.warned_stall = true;
+                fprintf(stderr, "warning: comptime directive `%s` has run %.0fs with no progress — pass --comptime-limit N to bound or call comptime::progress()\n",
+                        r.label.c_str(), elapsed);
+                fflush(stderr);
+            }
+            return 0;
         };
     }
 
@@ -513,7 +732,13 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     ComptimeRun::current = &run;
     goose_jit_hooks(&hooks);
     fflush(stdout);
-    return RunJit(jit, vpath, {});
+    int rc = RunJit(jit, vpath, {});
+    if (run.trace || run.printed_heartbeat) {
+        double ms = chrono::duration<double, milli>(chrono::steady_clock::now() - run.wall_start).count();
+        fprintf(stderr, "[comptime] done: %s in %.1f ms (rc=%d)\n", run.label.c_str(), ms, rc);
+        fflush(stderr);
+    }
+    return rc;
 }
 
 // The text the #run `rq` emits, called by the parser with the file's name for it in
@@ -534,6 +759,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     Ast sub;
     sub.cttick = true;
     sub.ctsteps = env.steps;
+    sub.ctstackdepth = env.stack_depth;
     sub.target = env.outer->target;
     if (!env.cacheonly) sub.sink = env.outer->sink;
     sub.comptime = env.outer->comptime;
@@ -630,6 +856,9 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         ComptimeRun run;
         run.outer = env.outer;
         run.limit = env.limit;
+        run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
+        run.trace = env.trace;
+        run.label = rq.call;
         run.declared = inp.declaredpaths;
         run.allowed_dirs = inp.alloweddirs;
         run.strict = env.strict;
@@ -644,6 +873,9 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                          "\n  in the #insert #run at ", rq.file, ":", rq.line.line, " (", rq.call, ")");
             throw CompileError { d.text, { d } };
         }
+        if (run.mem_exceeded)
+            fail(cat("the #run's program exceeded its memory cap of ", run.mem_limit_mb,
+                     " MiB (--comptime-mem)"));
         if (run.expired) {
             if (env.steps > 0)
                 fail(cat("the #run's program exceeded its deterministic step budget of ", env.steps,
@@ -813,6 +1045,7 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
         Ast sub;
         sub.cttick = true;
         sub.ctsteps = env.steps;
+        sub.ctstackdepth = env.stack_depth;
         sub.target = env.outer->target;
         if (is_auto || grp.size() > 1) sub.sink = [](const Diagnostic &) {};
         else if (!env.cacheonly) sub.sink = env.outer->sink;
@@ -865,6 +1098,9 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
         run.batch_mode = true;
         run.outer = env.outer;
         run.limit = env.limit;
+        run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
+        run.trace = env.trace;
+        run.label = vpath;
         run.declared = resolved[grp[0]].declaredpaths;
         run.allowed_dirs = resolved[grp[0]].alloweddirs;
         run.strict = env.strict;
@@ -1294,6 +1530,7 @@ void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const str
     auto env = make_shared<ComptimeEnv>();
     env->stdlibdirs = stdlibdirs;
     env->exe = exe;
+    env->limit = 2.0;
     env->cacheonly = true;
     env->outer = &ast;
     ast.comptime = [env](Ast::ComptimeRequest &rq, string &name) { return RunComptime(rq, name, *env); };
@@ -1301,7 +1538,7 @@ void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const str
     ast.eval_notes_fn = [env](Ast &a) { EvaluateComptimeNotes(a, *env); };
 }
 
-// Serializes a compile-time constant argument expression for `@const_check` execution.
+// Serializes a compile-time constant argument expression for `#const_check` execution.
 inline bool SerializeConstArg(Node *n, string &out) {
     if (!n) return false;
     if (auto s = Is<StrLit>(n)) { EscapeString(out, s->val, '"'); return true; }
@@ -1348,10 +1585,14 @@ inline string DumpPureDeclsForJit(const Ast &ast) {
     return vtext;
 }
 
-// Runs all `@const_check pure fn` call sites (and `<ns>::check_segments` for
+// Runs all `#const_check pure fn` call sites (and `<ns>::check_segments` for
 // `<ns>::from_interpolation`) in one batched, content-cached TinyCC JIT pass.
-inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
-                           double limit, int64_t steps, bool cacheonly = false) {
+inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
+    const auto &stdlibdirs = env.stdlibdirs;
+    const auto &exe = env.exe;
+    double limit = env.limit;
+    int64_t steps = env.steps;
+    bool cacheonly = env.cacheonly;
     auto report = [&](Line l, const string &msg) {
         Diagnostic d;
         d.message = msg;
@@ -1366,7 +1607,7 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
         if (!HasNote(sf->notes, "const_check")) continue;
         anyfn = true;
         if (!sf->ispure)
-            report(sf->line, "@const_check requires a pure fn");
+            report(sf->line, "#const_check requires a pure fn");
     }
     if (!anyfn || !ast.errors.empty()) return;
 
@@ -1447,7 +1688,7 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
             Append(vtext, "    let __cc", i, " = ", s.callexpr, ";\n",
                    "    if __cc", i, ".len > 0 { ::__gs_cc_fail(__cc", i, ", ", fesc, ", ", s.line.line, "); }\n");
         } else if (s.rkind == CC_BOOL) {
-            Append(vtext, "    if !(", s.callexpr, ") { ::__gs_cc_fail(\"@const_check failed: ",
+            Append(vtext, "    if !(", s.callexpr, ") { ::__gs_cc_fail(\"#const_check failed: ",
                    s.fnname, "\", ", fesc, ", ", s.line.line, "); }\n");
         } else {
             Append(vtext, "    let _ = ", s.callexpr, ";\n");
@@ -1491,6 +1732,7 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
     Ast sub;
     sub.cttick = true;
     sub.ctsteps = steps;
+    sub.ctstackdepth = env.stack_depth;
     sub.target = ast.target;
     sub.sink = ast.sink;
     sub.shaders = ast.shaders;
@@ -1502,12 +1744,15 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
     if (sub.errors.empty()) ResolveTypeNames(sub);
     if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
     if (!sub.errors.empty()) {
-        report(sites[0].line, "@const_check program failed to compile");
+        report(sites[0].line, "#const_check program failed to compile");
         return;
     }
     ComptimeRun run;
     run.outer = &ast;
     run.limit = limit;
+    run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
+    run.trace = env.trace;
+    run.label = "#const_check";
     int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE);
     if (run.failedat) {
         Diagnostic d;
@@ -1515,14 +1760,16 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
         d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
         ast.Report(d);
         WriteFileAtomic(diag_entry, cat(run.failfile, "\t", run.failline, "\t", run.failmsg, "\n"));
+    } else if (run.mem_exceeded) {
+        report(sites[0].line, cat("#const_check exceeded memory cap of ", run.mem_limit_mb, " MiB (--comptime-mem)"));
     } else if (run.expired) {
         report(sites[0].line, steps > 0
-            ? cat("@const_check exceeded deterministic step budget of ", steps, " steps (--comptime-steps)")
-            : cat("@const_check exceeded CPU time limit of ", limit, " s (--comptime-limit)"));
+            ? cat("#const_check exceeded deterministic step budget of ", steps, " steps (--comptime-steps)")
+            : cat("#const_check exceeded CPU time limit of ", limit, " s (--comptime-limit)"));
     } else if (code != 0) {
         report(sites[0].line, run.failure.empty()
-            ? cat("@const_check aborted with exit code ", code)
-            : cat("@const_check failed: ", run.failure));
+            ? cat("#const_check aborted with exit code ", code)
+            : cat("#const_check failed: ", run.failure));
     } else {
         WriteFileAtomic(entry, "ok\n");
     }
@@ -1530,8 +1777,11 @@ inline void RunConstChecks(Ast &ast, const vector<string> &stdlibdirs, const str
 
 // Runs all top-level `expect <expr>;` and `@expect pure fn` checks in one batched,
 // content-cached TinyCC JIT pass.
-inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
-                      double limit, int64_t steps) {
+inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
+    const auto &stdlibdirs = env.stdlibdirs;
+    const auto &exe = env.exe;
+    double limit = env.limit;
+    int64_t steps = env.steps;
     vector<SFunction *> expects;
     for (auto sf : ast.functions) {
         if (!HasNote(sf->notes, "expect")) continue;
@@ -1571,6 +1821,7 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
     Ast sub;
     sub.cttick = true;
     sub.ctsteps = steps;
+    sub.ctstackdepth = env.stack_depth;
     sub.target = ast.target;
     sub.sink = ast.sink;
     sub.shaders = ast.shaders;
@@ -1590,11 +1841,18 @@ inline int RunExpects(Ast &ast, const vector<string> &stdlibdirs, const string &
     ComptimeRun run;
     run.outer = &ast;
     run.limit = limit;
+    run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
+    run.trace = env.trace;
+    run.label = "@expect";
     int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE);
     if (run.failedat) {
         Diagnostic d;
         d.message = run.failmsg;
         d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
+        ast.Report(d);
+    } else if (run.mem_exceeded) {
+        Diagnostic d;
+        d.message = d.text = cat("error: expect exceeded memory cap of ", run.mem_limit_mb, " MiB (--comptime-mem)");
         ast.Report(d);
     } else if (run.expired || code != 0) {
         Diagnostic d;
@@ -1657,24 +1915,219 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         uint64_t files_hash = tables_hash;
         for (auto &[_, fh] : inp.filehashes) files_hash = ComptimeHash(files_hash, fh);
         auto vtext = cat(rq.imports, "\n", inp.declared, "fn main() {\n    ", rq.call, ";\n}\n");
+        bool want_native = env.native_opt;
+        double req_limit = env.limit;
+        int64_t req_mem_mb = env.mem_mb;
+        bool bad_note = false;
+        ParseCheckBudgetNotes(rq.notes, want_native, req_limit, req_mem_mb, [&](Line nl, const string &msg) {
+            bad_note = true;
+            Diagnostic d;
+            d.where = LocOf(nl);
+            d.message = d.text = cat("error: ", msg);
+            ast.Report(d);
+        });
+        if (bad_note) continue;
         Ast sub;
         sub.cttick = true;
         sub.ctsteps = env.steps;
+        sub.ctstackdepth = env.stack_depth;
         sub.target = env.outer->target;
         sub.sink = ast.sink;
         ParseProgram(sub, vpath, env.stdlibdirs, DirOf(env.exe),
                      [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
+        string target_sig = cat(sub.target.os, '\0', sub.target.arch, '\0',
+                                sub.target.ptr_bits, '\0', sub.target.debug ? "1" : "0");
+        // Binary hash depends ONLY on the checker code & compiler/target — NOT `tables_hash`,
+        // so editing the checked program reuses the cached `--release` native checker binary!
+        uint64_t bin_h = ComptimeHash(14695981039346656037ull,
+                                      cat("checkbin1\n", CompilerVersion(), RuntimeVersion(),
+                                          target_sig, "\n", vtext));
+        for (auto &[sp, textp] : sub.sources) {
+            bin_h = ComptimeHash(bin_h, sp);
+            bin_h = ComptimeHash(bin_h, *textp);
+        }
         uint64_t ch = ComptimeHash(files_hash,
-                                   cat("check2\n", CompilerVersion(), RuntimeVersion(),
-                                       env.steps, "\n", vtext));
+                                   cat(want_native ? "check2-native\n" : "check2\n",
+                                       CompilerVersion(), RuntimeVersion(),
+                                       target_sig, '\0', env.steps, '\0', env.stack_depth, "\n", vtext));
         for (auto &[sp, textp] : sub.sources) {
             ch = ComptimeHash(ch, sp);
             ch = ComptimeHash(ch, *textp);
         }
-        auto centry = cat(GooseHome(), "/checkcache/", Hex64(ch), ".out");
+        auto ch_hex = Hex64(ch);
+        auto bin_hex = Hex64(bin_h);
+        auto home_abs = AbsolutePath(GooseHome());
+        auto centry = cat(home_abs, "/checkcache/", ch_hex, ".out");
         string check_out;
         bool have_cached = LoadFile(centry, check_out);
         if (env.cacheonly && !have_cached) continue;
+        if (!have_cached && want_native) {
+            if (env.strict || env.pureonly) {
+                Diagnostic d;
+                d.where = LocOf(rq.line);
+                d.message = d.text = "error: #comptime(native) cannot be combined with --comptime-strict or --comptime-pure";
+                ast.Report(d);
+                continue;
+            }
+            // Tier Native (`#comptime(native)` / `--comptime-opt`): compile once with `--release`
+            // into `$GOOSE_HOME/checkbin/<bin_hash>` (full `par for`, `cuda_rt`, `io_ring`, `sqlite`),
+            // stream live stderr progress, enforce time/RAM caps, and cache verdict output.
+            auto checkbin_dir = cat(home_abs, "/checkbin");
+            auto ckpt_dir = cat(home_abs, "/checkckpt/", ch_hex);
+            std::error_code ec;
+            filesystem::create_directories(checkbin_dir, ec);
+            filesystem::create_directories(ckpt_dir, ec);
+            auto uniq = RandomHex16();
+            #ifdef _WIN32
+                auto bin_path = cat(checkbin_dir, "/", bin_hex, ".exe");
+                auto bin_tmp = cat(checkbin_dir, "/", bin_hex, ".", uniq, ".tmp.exe");
+            #else
+                auto bin_path = cat(checkbin_dir, "/", bin_hex);
+                auto bin_tmp = cat(checkbin_dir, "/", bin_hex, ".", uniq, ".tmp");
+            #endif
+            auto tbl_path = cat(checkbin_dir, "/", ch_hex, ".", uniq, ".tables");
+            auto out_path = cat(checkbin_dir, "/", ch_hex, ".", uniq, ".out.tmp");
+            auto fail_path = cat(checkbin_dir, "/", ch_hex, ".", uniq, ".fail.tmp");
+            struct TempFilesGuard {
+                vector<string> paths;
+                ~TempFilesGuard() {
+                    std::error_code e;
+                    for (auto &p : paths) if (!p.empty()) filesystem::remove(p, e);
+                }
+            } tmp_guard;
+            tmp_guard.paths = { tbl_path, out_path, fail_path };
+            if (!FileExists(bin_path)) {
+                FileLock lock(cat(checkbin_dir, "/", bin_hex, ".lock"), "building native #check");
+                if (!FileExists(bin_path)) {
+                    auto vsrc_dir = dir.empty() ? checkbin_dir : AbsolutePath(dir);
+                    auto vsrc = cat(vsrc_dir, "/.goose_ct_", bin_hex, "_", uniq, ".goose");
+                    tmp_guard.paths.push_back(vsrc);
+                    tmp_guard.paths.push_back(bin_tmp);
+                    if (!WriteFileAtomic(vsrc, vtext)) {
+                        // Fall back to checkbin_dir if source directory is read-only.
+                        vsrc = cat(checkbin_dir, "/.goose_ct_", bin_hex, "_", uniq, ".goose");
+                        tmp_guard.paths.push_back(vsrc);
+                        if (!WriteFileAtomic(vsrc, vtext)) {
+                            Diagnostic d;
+                            d.where = LocOf(rq.line);
+                            d.message = d.text = cat("error: #comptime(native) cannot write temporary source: ", vsrc);
+                            ast.Report(d);
+                            continue;
+                        }
+                    }
+                    if (env.trace) {
+                        fprintf(stderr, "[comptime] build native #check: %s\n", rq.call.c_str());
+                        fflush(stderr);
+                    }
+                    vector<string> bargv = { env.exe, "build", "--release", vsrc, "-o", bin_tmp };
+                    for (auto &sd : env.stdlibdirs) {
+                        bargv.push_back("--stdlib");
+                        bargv.push_back(sd);
+                    }
+                    auto bres = RunProcess(bargv, "", false);
+                    if (!bres.started || bres.code != 0) {
+                        Diagnostic d;
+                        d.where = LocOf(rq.line);
+                        d.message = d.text = cat("error: #comptime(native) #check #run failed to build: ",
+                                                 rq.call, "\n", bres.output);
+                        ast.Report(d);
+                        continue;
+                    }
+                    ec = RenamePath(bin_tmp, bin_path);
+                    if (ec) {
+                        Diagnostic d;
+                        d.where = LocOf(rq.line);
+                        d.message = d.text = cat("error: #comptime(native) failed to install binary: ", bin_path);
+                        ast.Report(d);
+                        continue;
+                    }
+                }
+            }
+            if (!WriteComptimeTablesFile(tbl_path, snap_tables)) {
+                Diagnostic d;
+                d.where = LocOf(rq.line);
+                d.message = d.text = cat("error: #comptime(native) cannot write reflection tables: ", tbl_path);
+                ast.Report(d);
+                continue;
+            }
+            struct NativeEnvGuard {
+                struct Saved { string k, v; bool had = false; };
+                vector<Saved> saved;
+                void Set(const char *k, const string &v) {
+                    const char *prev = getenv(k);
+                    saved.push_back({ k, prev ? string(prev) : string(), prev != nullptr });
+                    SetEnvVar(k, v);
+                }
+                ~NativeEnvGuard() {
+                    for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+                        if (it->had) SetEnvVar(it->k, it->v);
+                        else UnsetEnvVar(it->k);
+                    }
+                }
+            } env_guard;
+            env_guard.Set("GOOSE_CT_TABLES_FILE", tbl_path);
+            env_guard.Set("GOOSE_CT_OUT_FILE", out_path);
+            env_guard.Set("GOOSE_CT_FAIL_FILE", fail_path);
+            env_guard.Set("GOOSE_CT_CKPT_DIR", ckpt_dir);
+            auto nt0 = chrono::steady_clock::now();
+            if (env.trace) {
+                fprintf(stderr, "[comptime] start native: %s\n", rq.call.c_str());
+                fflush(stderr);
+            }
+            bool timed_out = false, mem_exceeded = false;
+            int64_t eff_mem = ResolveComptimeMemLimitMB(req_mem_mb);
+            int nrc = RunPassthroughBounded({ bin_path }, req_limit, eff_mem, timed_out, mem_exceeded);
+            if (env.trace) {
+                double ms = chrono::duration<double, milli>(chrono::steady_clock::now() - nt0).count();
+                fprintf(stderr, "[comptime] done native: %s in %.1f ms (rc=%d)\n", rq.call.c_str(), ms, nrc);
+                fflush(stderr);
+            }
+            if (mem_exceeded) {
+                Diagnostic d;
+                d.where = LocOf(rq.line);
+                d.message = d.text = cat("error: #comptime(native) #check #run exceeded memory cap of ",
+                                         eff_mem, " MiB (--comptime-mem)");
+                ast.Report(d);
+                continue;
+            }
+            if (timed_out) {
+                Diagnostic d;
+                d.where = LocOf(rq.line);
+                d.message = d.text = cat("error: #comptime(native) #check #run exceeded time limit of ",
+                                         req_limit, " s");
+                ast.Report(d);
+                continue;
+            }
+            string fail_line;
+            if (LoadFile(fail_path, fail_line) && !fail_line.empty()) {
+                while (!fail_line.empty() && (fail_line.back() == '\n' || fail_line.back() == '\r'))
+                    fail_line.pop_back();
+                auto t1 = fail_line.find('\t');
+                auto t2 = t1 == string::npos ? string::npos : fail_line.find('\t', t1 + 1);
+                Diagnostic d;
+                if (t1 != string::npos && t2 != string::npos) {
+                    auto ff = fail_line.substr(0, t1);
+                    auto fl = fail_line.substr(t1 + 1, t2 - t1 - 1);
+                    d.message = fail_line.substr(t2 + 1);
+                    d.text = cat(ff, ":", fl, ": error: ", d.message);
+                } else {
+                    d.where = LocOf(rq.line);
+                    d.message = d.text = cat("error: #comptime(native) #check #run failed: ", fail_line);
+                }
+                ast.Report(d);
+                continue;
+            }
+            if (nrc != 0) {
+                Diagnostic d;
+                d.where = LocOf(rq.line);
+                d.message = d.text = cat("error: #comptime(native) #check #run aborted with exit code ", nrc);
+                ast.Report(d);
+                continue;
+            }
+            LoadFile(out_path, check_out);
+            WriteFileAtomic(centry, check_out);
+            have_cached = true;
+        }
         if (!have_cached) {
             if (sub.errors.empty()) ResolveTypeNames(sub);
             if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
@@ -1690,7 +2143,10 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             run.purity = &purity;
             run.shared_tables = &snap_tables;
             run.usedecls = true;
-            run.limit = env.limit;
+            run.limit = req_limit;
+            run.mem_limit_mb = ResolveComptimeMemLimitMB(req_mem_mb);
+            run.trace = env.trace;
+            run.label = rq.call;
             run.declared = inp.declaredpaths;
             run.allowed_dirs = inp.alloweddirs;
             run.strict = env.strict;
@@ -1707,6 +2163,14 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
                 Diagnostic d;
                 d.message = run.failmsg;
                 d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
+                ast.Report(d);
+                continue;
+            }
+            if (run.mem_exceeded) {
+                Diagnostic d;
+                d.where = LocOf(rq.line);
+                d.message = d.text = cat("error: #check #run exceeded memory cap of ", run.mem_limit_mb,
+                                         " MiB (--comptime-mem)");
                 ast.Report(d);
                 continue;
             }
@@ -1831,6 +2295,7 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
     Ast sub;
     sub.cttick = true;
     sub.ctsteps = env.steps;
+    sub.ctstackdepth = env.stack_depth;
     sub.sink = ast.sink;
     ParseProgram(sub, codemod_path, env.stdlibdirs, DirOf(env.exe));
     if (sub.errors.empty()) ResolveTypeNames(sub);
@@ -1843,10 +2308,18 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
     run.outer = &ast;
     run.purity = &purity;
     run.limit = env.limit;
+    run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
+    run.trace = env.trace;
+    run.label = codemod_path;
     run.strict = env.strict;
     int code = RunComptimeJit(sub, run, codemod_path, env.exe, "", env.steps, JIT_READ_STRICT_ONLY);
     if (run.failedat) {
         fprintf(stderr, "%s:%lld: error: %s\n", run.failfile.c_str(), (long long)run.failline, run.failmsg.c_str());
+        return 1;
+    }
+    if (run.mem_exceeded) {
+        fprintf(stderr, "error: codemod exceeded memory cap of %lld MiB (--comptime-mem)\n",
+                (long long)run.mem_limit_mb);
         return 1;
     }
     if (run.expired || code != 0) {
@@ -1962,12 +2435,10 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
     return 0;
 }
 
-// Replays cached `@const_check` and `#check #run` diagnostics for `goose lsp`
-// without executing user code in the editor process.
+// Replays cached `#const_check` and `#check #run` diagnostics for `goose lsp`
+// without executing user code in the editor process (2s interactive bound, cache-only).
 void RunEditorChecks(Ast &ast, const Purity &purity, const vector<string> &stdlibdirs, const string &exe) {
-    RunConstChecks(ast, stdlibdirs, exe, 0.0, 0, true);
-    if (!ast.check_requests.empty()) {
-        ComptimeEnv cenv { stdlibdirs, exe, "", nullptr, &ast, 0.0, 0, true, false, false };
-        RunCheckDirectives(ast, purity, cenv);
-    }
+    ComptimeEnv cenv { stdlibdirs, exe, "", nullptr, &ast, 2.0, 0, true, false, false };
+    RunConstChecks(ast, cenv);
+    if (!ast.check_requests.empty()) RunCheckDirectives(ast, purity, cenv);
 }

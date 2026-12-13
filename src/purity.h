@@ -170,7 +170,8 @@ struct Purity {
                 // An extern's body is C's: pure only where its declaration says so (or a comptime hook).
                 auto cn = sp->sf->cname;
                 auto ct_hook = comptimeok && (cn == "gs_ct_emit" || cn == "gs_ct_decls" ||
-                                              cn == "gs_ct_table" || cn == "gs_ct_fail");
+                                              cn == "gs_ct_table" || cn == "gs_ct_fail" ||
+                                              cn == "gs_ct_progress");
                 if (!sp->sf->isextern || (!sp->sf->ispure && !ct_hook)) {
                     impure[sp] = { sp->sf->line, sp->sf->isextern ? cat("is the extern fn ", sp->sf->name,
                                    ", not declared pure") : "has no body", nullptr };

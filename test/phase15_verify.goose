@@ -1,5 +1,5 @@
 // Phase 15 verification & benchmark suite (Full Stack, Hypermedia, Crypto, DX & Sim Replay):
-//   1. Compiled streaming `#html"""..."""` templates (@for, @if/@else, XSS escaping,
+//   1. Compiled streaming `#html"""..."""` templates ($for, $if/$else, XSS escaping,
 //      compile-time <script> rejection, + 96-row 8.7 KB catalog benchmark!)
 //   2. SSE + Datastar + dmax frame writers + 10-event SSE throughput + Hub slow-client eviction
 //   3. Crypto (NIST SHA-256, RFC 4231 HMAC-SHA256, Base64URL, HS256 JWT, password hash, ETag, ACME JWS)
@@ -31,18 +31,18 @@ struct CatalogItem {
 }
 
 fn handle_render_catalog(w: u8[>..]&, title: const u8[:], items: const CatalogItem[:]) {
-    #html"""<section id="catalog"><h1>${title}</h1><table>@for it in items { <tr><td>${it.id}</td><td>${it.sku}</td><td>${it.name}</td><td>${it.desc}</td><td>${it.price}</td>@if it.in_stock { <td class="ok" style="a{color:green}">In Stock</td> }@else if it.price > 2500 { <td class="hi">Backorder</td> }@else { <td class="out">Out</td> }</tr> }</table></section>""";
+    #html"""<section id="catalog"><h1>${title}</h1><table>$for it in items { <tr><td>${it.id}</td><td>${it.sku}</td><td>${it.name}</td><td>${it.desc}</td><td>${it.price}</td>$if it.in_stock { <td class="ok" style="a{color:green}">In Stock</td> }$else if it.price > 2500 { <td class="hi">Backorder</td> }$else { <td class="out">Out</td> }</tr> }</table></section>""";
 }
 
 fn test_compiled_html_templates(t: test::Suite&, goose: const u8[:]) {
     var items: CatalogItem[>..] = [];
     for i in 0..96 {
         items.push(CatalogItem {
-            id: i + 1,
-            sku: str("SKU-", 1000 + i),
-            name: str("Widget #", i, " <A&B>"),
-            desc: str("Fast compiled Goose template item ", i),
-            price: 1999 + i * 10,
+            id:       i + 1,
+            sku:      str("SKU-", 1000 + i),
+            name:     str("Widget #", i, " <A&B>"),
+            desc:     str("Fast compiled Goose template item ", i),
+            price:    1999 + i * 10,
             in_stock: (i % 3) != 0,
         });
     }
@@ -68,7 +68,7 @@ fn test_compiled_html_templates(t: test::Suite&, goose: const u8[:]) {
     test::check(t, "compiled_html_bench_size", w.len > 8000);
 
     // Verify compile-time XSS rejection on `<script>` inside `#html"""..."""`
-    var td: u8[>..] = []; let _ = temp_dir(td);
+    var td:  u8[>..] = []; let _ = temp_dir(td);
     var bad: u8[>..] = []; fs::join(bad, td, "phase15_bad_html.goose");
     let _ = write_file(bad, "#import html;\nimport html;\nfn f(w: u8[>..]&) {\n    #html\"\"\"<div><script>alert(1)</script></div>\"\"\";\n}\nfn main() { var b: u8[>..] = []; f(b); }\n");
     var out: u8[>..] = []; var err: u8[>..] = [];

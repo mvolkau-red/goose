@@ -1046,11 +1046,13 @@ struct Parser {
                 return;
             }
             case T_IMPORT: ParseImport(line, false); return;
-            case T_HASH: ParseRunDirective(line); return;
+            case T_HASH:
+                if (!IsNoteStart(true)) { ParseRunDirective(line, {}); return; }
+                break;
             default: break;
         }
         declseen = true;
-        if (lex.tok == T_AT && lex.PeekTok() == T_NOT) {
+        if ((lex.tok == T_AT || lex.tok == T_HASH) && lex.PeekTok() == T_NOT) {
             Note n;
             ParseSingleNote(n, true);
             IsNext(T_SEMI);
@@ -1059,10 +1061,14 @@ struct Parser {
         }
         vector<Note> notes;
         string_view notedoc;
-        if (lex.tok == T_AT) {
+        if (IsNoteStart(false)) {
             ParseNotes(notes, notedoc);
             line = CurLine();
             doc = notedoc.empty() ? lex.doc : notedoc;
+        }
+        if (lex.tok == T_HASH) {
+            ParseRunDirective(line, std::move(notes));
+            return;
         }
         // Contextual: `sealed`, `root`, `soa` before `struct`.
         if (lex.tok == T_IDENT && lex.PeekTok() == T_STRUCT) {
@@ -1082,7 +1088,7 @@ struct Parser {
             sf->name = ast.Intern(cat("__gs_expect_", ast.functions.size()));
             sf->ns = curns;
             sf->qname = ast.QualifiedName(sf->ns, sf->name);
-            sf->notes.push_back({ "expect", "", "", curns, line, false });
+            sf->notes.push_back({ "expect", "", "", curns, line, false, NK_VERIFY });
             sf->has_rets = true;
             sf->rets.push_back(ast.NewType(TY_BOOL, line));
             auto ret = New<Return>(line);
@@ -1151,7 +1157,7 @@ struct Parser {
             }
             case T_REUSABLE: case T_LET: case T_VAR: case T_CONST: {
                 if (lex.tok == T_CONST && lex.PeekTok() == T_IF) {
-                    if (!notes.empty()) Error("cannot attach @note to const if");
+                    if (!notes.empty()) Error("cannot attach note to const if");
                     ParseStaticConstIf("file const if", [&]() {
                         while (lex.tok != T_RCURLY && lex.tok != T_EOF) ParseTopDecl();
                     });
@@ -1277,12 +1283,30 @@ struct Parser {
     // as written, to be the main of a program of its own.
     bool AtWord(string_view word) { return lex.tok == T_IDENT && lex.attr == word; }
 
+    bool IsNoteStart(bool allow_standalone = false) const {
+        if (lex.tok == T_AT) return allow_standalone || lex.PeekTok() != T_NOT;
+        if (lex.tok != T_HASH) return false;
+        auto [nt, nattr] = lex.PeekTokAttr();
+        if (nt == T_NOT) return allow_standalone;
+        if (nt == T_DOT || nt == T_COLONCOLON) return true;
+        if (nt == T_IF || nt == T_FOR || nt == T_IMPORT || nt == T_TAGSTR) return false;
+        if (nt == T_IDENT) {
+            if (nattr == "assert" || nattr == "requires" || nattr == "run" || nattr == "insert" ||
+                nattr == "check" || nattr == "platform" || nattr == "import_file" || nattr == "import_dir")
+                return false;
+            return true;
+        }
+        return false;
+    }
+
     void ParseSingleNote(Note &n, bool standalone) {
         n.line = CurLine();
         n.ns = curns;
         n.standalone = standalone;
-        lex.Next(); // consume '@'
-        if (standalone) { Role(R_UNARY); Expect(T_NOT, "standalone @!note"); }
+        n.kind = (lex.tok == T_HASH) ? NK_COMPTIME : NK_VERIFY;
+        const char *sigil = n.kind == NK_COMPTIME ? "#" : "@";
+        lex.Next(); // consume '#' or '@'
+        if (standalone) { Role(R_UNARY); Expect(T_NOT, n.kind == NK_COMPTIME ? "standalone #!note" : "standalone @!note"); }
         auto expr_begin = lex.attr.data();
         if (lex.tok == T_DOT && lex.PeekTok() == T_LCURLY) {
             lex.Next(); // '.'
@@ -1290,7 +1314,7 @@ struct Parser {
             lex.Next(); // '{'
             int depth = 1;
             while (depth > 0) {
-                if (lex.tok == T_EOF) Error("unterminated @.{...} note");
+                if (lex.tok == T_EOF) Error(cat("unterminated ", sigil, ".{...} note"));
                 if (lex.tok == T_LCURLY) { Role(R_LIST); depth++; }
                 else if (lex.tok == T_RCURLY) { depth--; if (depth == 0) break; }
                 lex.Next();
@@ -1302,7 +1326,7 @@ struct Parser {
         if (lex.tok == T_HASH) {
             lex.Next(); // '#'
             if (lex.tok == T_TAGSTR) lex.Next();
-            else Error("expected tagged string literal after @#");
+            else Error(cat("expected tagged string literal after ", sigil, "#"));
             if (lex.prevend > expr_begin) n.expr_src.assign(expr_begin, lex.prevend);
             return;
         }
@@ -1314,13 +1338,17 @@ struct Parser {
         string qname;
         bool qualified = false;
         if (IsNext(T_COLONCOLON)) { qname = "::"; qualified = true; }
-        qname += ExpectIdent("@note");
+        qname += ExpectIdent(n.kind == NK_COMPTIME ? "#note" : "@note");
         while (IsNext(T_COLONCOLON)) {
             qualified = true;
             qname += "::";
-            qname += ExpectIdent("@note");
+            qname += ExpectIdent(n.kind == NK_COMPTIME ? "#note" : "@note");
         }
         n.name = ast.Intern(qname);
+        if (n.kind == NK_VERIFY && IsComptimeReservedNote(n.name))
+            Error(cat("comptime/codegen attribute `", n.name, "` must use `#` sigil, not `@`"));
+        if (n.kind == NK_COMPTIME && IsVerifyReservedNote(n.name))
+            Error(cat("verification attribute `", n.name, "` must use `@` sigil, not `#`"));
         bool structured = standalone || qualified;
         if (lex.tok == T_LT) {
             structured = true;
@@ -1328,7 +1356,7 @@ struct Parser {
             lex.Next();
             int depth = 1;
             while (depth > 0) {
-                if (lex.tok == T_EOF) Error("unterminated generic arguments in @note");
+                if (lex.tok == T_EOF) Error(cat("unterminated generic arguments in ", sigil, "note"));
                 if (lex.tok == T_LT) { Role(R_ANGLE_OPEN); depth++; }
                 else if (lex.tok == T_GT) { Role(R_ANGLE_CLOSE); depth--; if (depth == 0) break; }
                 else if (lex.tok == T_SHR) { Role(R_ANGLE_CLOSE); Role(R_ANGLE_CLOSE); depth -= 2; if (depth <= 0) break; }
@@ -1341,7 +1369,7 @@ struct Parser {
             auto begin = lex.attr.data();
             auto depth = 1;
             while (depth > 0) {
-                if (lex.tok == T_EOF) Error("unterminated @note(...) arguments");
+                if (lex.tok == T_EOF) Error(cat("unterminated ", sigil, "note(...) arguments"));
                 if (lex.tok == T_LPAREN) depth++;
                 else if (lex.tok == T_RPAREN) { depth--; if (depth == 0) break; }
                 else if (lex.tok == T_LCURLY) Role(R_LIST);
@@ -1355,7 +1383,7 @@ struct Parser {
             lex.Next();
             auto depth = 1;
             while (depth > 0) {
-                if (lex.tok == T_EOF) Error("unterminated @note {...} literal");
+                if (lex.tok == T_EOF) Error(cat("unterminated ", sigil, "note {...} literal"));
                 if (lex.tok == T_LCURLY) { Role(R_LIST); depth++; }
                 else if (lex.tok == T_RCURLY) { depth--; if (depth == 0) break; }
                 lex.Next();
@@ -1366,7 +1394,7 @@ struct Parser {
     }
 
     void ParseNotes(vector<Note> &out, string_view &doc) {
-        while (lex.tok == T_AT && lex.PeekTok() != T_NOT) {
+        while (IsNoteStart(false)) {
             if (doc.empty() && !lex.doc.empty()) doc = lex.doc;
             Note n;
             ParseSingleNote(n, false);
@@ -1673,22 +1701,36 @@ struct Parser {
     }
 
     // `#insert #run f(args);`, `#check #run f(args);`, or `#tag"""..."""` at file scope.
-    void ParseRunDirective(Line line) {
+    void ParseRunDirective(Line line, vector<Note> notes) {
         lex.Next();
-        if (lex.tok == T_IMPORT) return ParseImport(line, true);
+        if (lex.tok == T_IMPORT) {
+            if (!notes.empty()) Error("cannot attach notes to #import");
+            return ParseImport(line, true);
+        }
         if (lex.tok == T_IF) {
+            if (!notes.empty()) Error("cannot attach notes to #if");
             ParseStaticConstIf("file #if", [&]() {
                 while (lex.tok != T_RCURLY && lex.tok != T_EOF) ParseTopDecl();
             }, true, true);
             return;
         }
         if (AtWord("assert")) {
+            if (!notes.empty()) Error("cannot attach notes to #assert");
             ast.top_const_asserts.push_back(static_cast<ConstAssert *>(ParseConstAssert(true, true)));
             return;
         }
-        if (AtWord("import_file")) return ParseImportFile();
-        if (AtWord("import_dir")) return ParseImportDir();
-        if (AtWord("platform")) return ParsePlatformDirective(line);
+        if (AtWord("import_file")) {
+            if (!notes.empty()) Error("cannot attach notes to #import_file");
+            return ParseImportFile();
+        }
+        if (AtWord("import_dir")) {
+            if (!notes.empty()) Error("cannot attach notes to #import_dir");
+            return ParseImportDir();
+        }
+        if (AtWord("platform")) {
+            if (!notes.empty()) Error("cannot attach notes to #platform");
+            return ParsePlatformDirective(line);
+        }
         if (AtWord("check")) {
             lex.Next();
             Ast::ComptimeRequest rq;
@@ -1717,9 +1759,11 @@ struct Parser {
             rq.files = inputs;
             rq.dirs = dirinputs;
             rq.origin = ast.sources[OriginFile()].first;
+            rq.notes = std::move(notes);
             ast.check_requests.push_back(std::move(rq));
             return;
         }
+        if (!notes.empty()) Error("cannot attach notes to #insert / tagged directive");
         Ast::ComptimeRequest rq;
         if (lex.tok == T_TAGSTR) {
             rq = MakeTaggedRequest(line, lex.stag, lex.sval);
@@ -2082,13 +2126,13 @@ struct Parser {
             Field f;
             f.line = CurLine();
             f.doc = lex.doc;
-            if (lex.tok == T_AT) {
+            if (IsNoteStart(false)) {
                 ParseNotes(f.notes, f.doc);
                 f.line = CurLine();
                 if (f.doc.empty()) f.doc = lex.doc;
             }
             if (IsNext(T_PAD)) {
-                if (!f.notes.empty()) Error("cannot attach @note to pad");
+                if (!f.notes.empty()) Error("cannot attach note to pad");
                 f.ispad = true;
                 if (lex.tok == T_INTLIT) {
                     f.padsize = lex.ival;
@@ -2361,7 +2405,6 @@ struct Parser {
             ParseGenerics(sf->generics, kept);
             if (lex.tok == T_LPAREN) Role(R_LIST);
             Expect(T_LPAREN, "function declaration");
-            size_t group_start = 0;
             while (lex.tok != T_RPAREN) {
                 Param p;
                 p.isvar = IsNext(T_VAR);
@@ -2371,10 +2414,6 @@ struct Parser {
                     if (prev.name == p.name) Error(cat("duplicate parameter name: ", p.name));
                 if (IsNext(T_COLON)) {
                     p.type = ParseType();
-                    // Grouped same-type parameters: `fn f(a, b, c: i64)` (Phase 27C P3.1).
-                    for (size_t gi = group_start; gi < sf->params.size(); gi++)
-                        if (!sf->params[gi].type) sf->params[gi].type = p.type;
-                    group_start = sf->params.size() + 1;
                 }
                 if (IsNext(T_ASSIGN)) {
                     // A default is a value of the parameter's type (§7.1), which
@@ -2386,7 +2425,6 @@ struct Parser {
                         Error(cat("thread_fn parameter ", p.name, " cannot have a default: "
                                   "thread_spawn passes every argument (§11.2)"));
                     p.defaultval = ParseExpr();
-                    group_start = sf->params.size() + 1;
                 } else if (!sf->params.empty() && sf->params.back().defaultval) {
                     Error(cat("parameter ", p.name, " needs a default: only trailing parameters "
                               "have defaults, and ", sf->params.back().name,

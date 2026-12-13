@@ -10,15 +10,15 @@ const if TARGET_OS == "windows" {
     const PLATFORM_TAG: const u8[:] = "other";
 }
 
-// 2. Struct-field `const if` + `@note` metadata + `const requires`
+// 2. Struct-field `const if` + `#note` metadata + `const requires`
 struct WireHdr {
-    @pk tag: u8,
-    @json("payload_len") len_u16: u16,
-    @skip pad_byte: u8,
+    #pk tag: u8,
+    #json("payload_len") len_u16: u16,
+    #skip pad_byte: u8,
     seq: u32,
     const if TARGET_PTR_BITS == 64 {
         hi64: u64,
-    }
+    },
 }
 
 struct NumericBox<T>

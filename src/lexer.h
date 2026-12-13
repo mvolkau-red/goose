@@ -152,9 +152,14 @@ struct Lexer {
         : p(_source), filename(_filename), source(_source), end(_end), fileidx(_fileidx),
           prevend(_source), prevendlinestart(_source), prevtokstart(_source) {
         linestart = p;
-        // Skip a POSIX shebang (`#!/usr/bin/env -S goose run`) on line 1.
+        // Skip a POSIX shebang (`#!/usr/bin/env -S goose run`) on line 1, without
+        // colliding with a standalone `#!note` attribute on line 1.
         if (p[0] == '#' && p[1] == '!') {
-            while (*p && *p != '\n') p++;
+            const char *q = p + 2;
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == '/') {
+                while (*p && *p != '\n') p++;
+            }
         }
         Next();
     }
@@ -283,6 +288,16 @@ struct Lexer {
             return T_EOF;
         }
         return copy.tok;
+    }
+
+    pair<TType, string_view> PeekTokAttr() const {
+        Lexer copy(*this, PeekTag {});
+        try {
+            copy.Next();
+        } catch (CompileError &) {
+            return { T_EOF, {} };
+        }
+        return { copy.tok, copy.attr };
     }
 
     // An error on a line of the source, which its text echoes, with a caret

@@ -30,8 +30,8 @@ pure fn build_nibble_lut(chars: const u8[:]) -> NibbleLut {
 // Groups high-nibble rows with identical 16-bit low masks so classes like JSON (`< 0x20 | '"' | '\\'`)
 // or HTTP CTLs (`< 0x20 | 0x7F | ':'`) fit in <= 8 bit-planes with zero false positives.
 pure fn build_nibble_lut_mask(mask: const u64[4]&) -> NibbleLut {
-    var lo: u8[16] = [0; 16];
-    var hi: u8[16] = [0; 16];
+    var lo:        u8[16]  = [0; 16];
+    var hi:        u8[16]  = [0; 16];
     var row_masks: u16[16] = [0; 16];
     for h in 0..16 {
         var rm: u16 = 0;
@@ -43,8 +43,8 @@ pure fn build_nibble_lut_mask(mask: const u64[4]&) -> NibbleLut {
         }
         row_masks[h] = rm;
     }
-    var uniq: u16[8] = [0; 8];
-    var n_uniq: i64 = 0;
+    var uniq:   u16[8] = [0; 8];
+    var n_uniq: i64    = 0;
     for h in 0..16 {
         let rm = row_masks[h];
         if rm == 0 { continue; }
@@ -71,7 +71,7 @@ pure fn lut_has(lut: const NibbleLut&, b: u8) -> bool {
     return (lut.lo[(b & 15) as i64] & lut.hi[(b >> 4) as i64]) != 0;
 }
 
-@inline(always)
+#inline(always)
 pure inline fn find_any(lut: const NibbleLut&, s: const u8[:]) -> i64
     ensures result >= -1 && result < s.len
 {

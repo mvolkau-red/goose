@@ -1122,6 +1122,7 @@ typedef struct {
     void *gl;
     int32_t rf;
     int entry_state;
+    int64_t ct_depth;
 } gs_prog_tls;
 
 GS_API gs_prog_tls *gs_tls_state(void);

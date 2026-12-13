@@ -1,6 +1,6 @@
 // Safe linear GPU host runtime & compile-time kernel descriptors (Phase 28).
 // Zero new keywords: uses Goose's `linear` resource handles, 0-byte `sealed` proof
-// witnesses, `const` generics, and Phase 27C typed `@gpu::kernel(...)` notes.
+// witnesses, `const` generics, and Phase 27C typed `#gpu::kernel(...)` notes.
 namespace gpu;
 
 import std, binary, cuda_rt;
@@ -14,12 +14,12 @@ sealed struct CoalescedLayout {}
 #assert sizeof<Synced> == 0, "Synced witness must be 0 bytes";
 #assert sizeof<CoalescedLayout> == 0, "CoalescedLayout witness must be 0 bytes";
 
-// Compile-time kernel metadata for Phase 28B `@gpu::kernel(.{ block_x: 256 })`.
+// Compile-time kernel metadata for Phase 28B `#gpu::kernel(.{ block_x: 256 })`.
 struct KernelCfg {
-    block_x: i64 = 256,
-    block_y: i64 = 1,
-    block_z: i64 = 1,
-    smem_max: i64 = GPU_SMEM_BYTES,
+    block_x:   i64  = 256,
+    block_y:   i64  = 1,
+    block_z:   i64  = 1,
+    smem_max:  i64  = GPU_SMEM_BYTES,
     fast_math: bool = false,
 }
 
@@ -45,55 +45,55 @@ fn workgroup_barrier() {}
 
 // Linear GPU handles (enforced statically at compile time: no VRAM leaks, no unawaited DMA).
 sealed struct DeviceContext {
-    dev: i32,
-    ctx: u64,
-    stream: u64,
-    sm_major: i32,
-    sm_minor: i32,
-    smem_bytes: i64,
+    dev:         i32,
+    ctx:         u64,
+    stream:      u64,
+    sm_major:    i32,
+    sm_minor:    i32,
+    smem_bytes:  i64,
     max_threads: i32,
-    sm_count: i32,
+    sm_count:    i32,
 }
 
 sealed struct GpuBuf<T> {
-    dptr: u64,
-    len: i64,
+    dptr:  u64,
+    len:   i64,
     bytes: i64,
 }
 
 // Structural seam tokens: split by direction (`PendingUpload<T>` vs `PendingDownload<T>`)
 // so awaiting an upload as a download (or vice versa) is rejected at compile time.
 sealed struct PendingUpload<T> {
-    dptr: u64,
-    len: i64,
-    bytes: i64,
+    dptr:    u64,
+    len:     i64,
+    bytes:   i64,
     staging: u64,
-    event: u64,
+    event:   u64,
 }
 
 sealed struct PendingDownload<T> {
-    dptr: u64,
-    len: i64,
-    bytes: i64,
+    dptr:    u64,
+    len:     i64,
+    bytes:   i64,
     staging: u64,
-    event: u64,
+    event:   u64,
 }
 
 sealed struct Kernel {
     mod_h: u64,
-    fn_h: u64,
+    fn_h:  u64,
 }
 
 sealed struct ComputePass {
-    stream: u64,
+    stream:   u64,
     start_ev: u64,
-    end_ev: u64,
+    end_ev:   u64,
 }
 
 // Sealed 2D tiled view metadata (zero runtime allocation; constructed only via `tile_view`).
 sealed struct TileView<T> invariant self.width <= self.stride {
-    dptr: u64,
-    width: u32,
+    dptr:   u64,
+    width:  u32,
     height: u32,
     stride: u32,
 }
@@ -123,7 +123,7 @@ trusted fn open(dev_idx: i32 = 0) -> linear DeviceContext, bool {
     let ctx = cuda_rt::ctx_open(dev_idx)
     if ctx == 0 {
         return DeviceContext {
-            dev: dev_idx, ctx: 0, stream: 0,
+            dev:      dev_idx, ctx: 0, stream: 0,
             sm_major: 0, sm_minor: 0, smem_bytes: 0, max_threads: 0, sm_count: 0,
         }, false
     }
@@ -131,7 +131,7 @@ trusted fn open(dev_idx: i32 = 0) -> linear DeviceContext, bool {
     if st == 0 {
         cuda_rt::ctx_close(dev_idx, ctx)
         return DeviceContext {
-            dev: dev_idx, ctx: 0, stream: 0,
+            dev:      dev_idx, ctx: 0, stream: 0,
             sm_major: 0, sm_minor: 0, smem_bytes: 0, max_threads: 0, sm_count: 0,
         }, false
     }
@@ -141,7 +141,7 @@ trusted fn open(dev_idx: i32 = 0) -> linear DeviceContext, bool {
     let mthr = cuda_rt::device_attr(dev_idx, cuda_rt::ATTR_MAX_THREADS_PER_BLOCK)
     let smc = cuda_rt::device_attr(dev_idx, cuda_rt::ATTR_MULTIPROCESSOR_COUNT)
     return DeviceContext {
-        dev: dev_idx, ctx: ctx, stream: st,
+        dev:      dev_idx, ctx: ctx, stream: st,
         sm_major: maj, sm_minor: min, smem_bytes: smem, max_threads: mthr, sm_count: smc,
     }, true
 }
@@ -199,7 +199,7 @@ trusted fn upload_async<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>,
     let ev = cuda_rt::event_create()
     assert(ev != 0 && cuda_rt::event_record(ev, ctx.stream) == 0)
     let p = PendingUpload<T> {
-        dptr: buf.dptr, len: buf.len, bytes: buf.bytes,
+        dptr:    buf.dptr, len: buf.len, bytes: buf.bytes,
         staging: stg, event: ev,
     }
     let _ .= buf
@@ -213,7 +213,7 @@ trusted fn download_async<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>) -
     let ev = cuda_rt::event_create()
     assert(ev != 0 && cuda_rt::event_record(ev, ctx.stream) == 0)
     let p = PendingDownload<T> {
-        dptr: buf.dptr, len: buf.len, bytes: buf.bytes,
+        dptr:    buf.dptr, len: buf.len, bytes: buf.bytes,
         staging: stg, event: ev,
     }
     let _ .= buf
@@ -352,7 +352,7 @@ trusted fn reduce_passes(ctx: const DeviceContext&, k: const Kernel&,
                          src_ptr: u64, n: i64, tmp_a_ptr: u64, tmp_b_ptr: u64,
                          block_x: u32) -> u64, f32 {
     assert(n > 0 && n <= 0xffffffff && block_x >= 1 && block_x <= 1024 && (block_x & (block_x - 1)) == 0)
-    var cur_n: u32 = n as u32
+    var cur_n:   u32 = n as u32
     var cur_ptr: u64 = src_ptr
     var nb = reduce_blocks(n, block_x)
     var use_a = true
@@ -384,7 +384,7 @@ trusted fn readback_u32_scalar(ctx: const DeviceContext&, dptr: u64, fallback: u
 // Two-level deterministic workgroup tree reduction host drivers for `gpu_reduce_ptx` (Stage 28C).
 // Runs Pass 1 (N -> <=block_x partials) and Pass 2 (<=block_x -> 1) on the in-order stream.
 trusted fn reduce_u32_timed(ctx: const DeviceContext&, k: const Kernel&,
-                            buf: const GpuBuf<u32>&, tmp_a: const GpuBuf<u32>&,
+                            buf:   const GpuBuf<u32>&, tmp_a: const GpuBuf<u32>&,
                             tmp_b: const GpuBuf<u32>&, identity: u32,
                             block_x: u32 = 256) -> u32, f32, Synced {
     assert(ctx.ctx != 0 && ctx.stream != 0)

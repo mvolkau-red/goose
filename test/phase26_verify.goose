@@ -1,4 +1,3 @@
-#!/usr/bin/env -S goose run
 // Phase 26 end-to-end verification suite:
 //   26.1: `extern fn` requires/ensures in BCE + Z3, Z3->BCE closure (Dot/Slice/Pop/PopN/Assert), root-class disjointness
 //   26.2: `--verdict --format=sarif|json`, cached LSP verdict badges, `--bce-hot`, `--z3-bounds=hot`, `--contracts-prop` shrinking
@@ -141,10 +140,10 @@ fn main() { let _ = add_m(clamp_pos(-3), 1); }
     let no_z3 = has_str(e_sarif, "built without Z3 support");
     test::check(r, "26.2a_verdict_sarif_and_json",
                 no_z3 || (rc_sarif == 0 && rc_json == 0 &&
-                has_str(e_sarif, "\"version\":\"2.1.0\"") &&
-                has_str(e_sarif, "\"verdict\":\"PASS\"") &&
-                has_str(e_sarif, "goose/law/associative") &&
-                has_str(e_json, "\"verdict\":\"PASS\"")),
+                    has_str(e_sarif, "\"version\":\"2.1.0\"") &&
+                    has_str(e_sarif, "\"verdict\":\"PASS\"") &&
+                    has_str(e_sarif, "goose/law/associative") &&
+                    has_str(e_json, "\"verdict\":\"PASS\"")),
                 str(o_sarif, " | ", e_sarif));
 
     // 4. 26.2b: --bce-hot loop-depth ranking + --z3-bounds=hot
@@ -338,7 +337,7 @@ fn main() {
     var html_out: u8[>..] = [];
     html::escape(html_out, long_clean[..]);
     var csv_out: u8[>..] = [];
-    var csv_in: u8[>..] = [];
+    var csv_in:  u8[>..] = [];
     for _ in 0..70 { csv_in.push('x'); }
     csv::format_field(csv_out, csv_in[..]);
     csv_in.push(',');
@@ -347,7 +346,7 @@ fn main() {
     var csv_semi: u8[>..] = [];
     csv::format_field(csv_semi, "hello;world", ';');
     var json_out: u8[>..] = [];
-    var json_in: u8[>..] = [];
+    var json_in:  u8[>..] = [];
     for _ in 0..70 { json_in.push('k'); }
     json_in.push('"');
     json_in.push(0xC3); json_in.push(0xA9); // UTF-8 high-bit bytes >= 0x80
@@ -378,18 +377,18 @@ fn main() {
     assert(write_file(p_web, """
 #platform web(db = true);
 
-@init_db
+#init_db
 fn setup_db(db: i64) {
     assert(sqlite::exec(db, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"));
     assert(sqlite::exec(db, "INSERT INTO items VALUES (1, 'alpha')"));
 }
 
-@web::get("/health")
+#web::get("/health")
 fn handle_health(ctx: web_rt::Ctx&, port: linear http::ResponsePort, w: u8[>..]&) {
     web_rt::send_bytes(ctx, port, w, 200, "text/plain", "ok");
 }
 
-@web::get("/item")
+#web::get("/item")
 fn handle_item(ctx: web_rt::Ctx&, port: linear http::ResponsePort, w: u8[>..]&) {
     let st = sqlite::prepare(ctx.rdb_handle, "SELECT name FROM items WHERE id = 1");
     var name: u8[>..] = [];

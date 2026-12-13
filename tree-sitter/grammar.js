@@ -137,7 +137,7 @@ module.exports = grammar({
   rules: {
     source_file: $ => seq(optional($.shebang), repeat($._top_level_item)),
 
-    shebang: _ => token(seq('#!', /[^\n]*/)),
+    shebang: _ => token(seq('#!', /[ \t]*\/[^\n]*/)),
 
     _top_level_item: $ => choice(
       $.namespace_declaration,
@@ -202,26 +202,38 @@ module.exports = grammar({
       $._semi,
     ),
 
-    note: $ => prec.right(seq(
-      '@',
-      optional('!'),
-      choice(
-        seq('.', field('body', $.initializer_list)),
-        seq('#', $.tagged_string),
-        $.tagged_string,
-        seq(
-          field('name', $._qualified_name),
-          optional(field('type_arguments', $.type_arguments)),
-          optional(choice(
-            seq('(', commaSep(choice($._expression, seq($.identifier, '=', $._expression))), ')'),
-            field('body', $.initializer_list),
-          )),
-        ),
+    _note_payload: $ => prec.right(choice(
+      seq('.', field('body', $.initializer_list)),
+      seq(
+        field('name', $._qualified_name),
+        optional(field('type_arguments', $.type_arguments)),
+        optional(choice(
+          seq('(', commaSep(choice($._expression, seq($.identifier, '=', $._expression))), ')'),
+          field('body', $.initializer_list),
+        )),
       ),
-      optional(';'),
     )),
 
-    tagged_directive: $ => prec.right(seq(
+    note: $ => prec.right(choice(
+      seq(
+        '@',
+        optional('!'),
+        choice(
+          seq('#', $.tagged_string),
+          $.tagged_string,
+          $._note_payload,
+        ),
+        optional(';'),
+      ),
+      seq(
+        '#',
+        optional('!'),
+        $._note_payload,
+        optional(';'),
+      ),
+    )),
+
+    tagged_directive: $ => prec.right(2, seq(
       '#',
       $.tagged_string,
       optional(';'),
@@ -1181,7 +1193,7 @@ module.exports = grammar({
     tagged_string: $ => choice(
       seq(
         field('tag', $.identifier),
-        token.immediate('"""'),
+        token.immediate(prec(2, '"""')),
         repeat(choice(
           $.tagged_string_content,
           $.tagged_interpolation,
@@ -1190,7 +1202,7 @@ module.exports = grammar({
       ),
       seq(
         field('tag', $.identifier),
-        token.immediate('"'),
+        token.immediate(prec(2, '"')),
         repeat(choice(
           $.tagged_single_content,
           $.escape_sequence,
@@ -1222,6 +1234,7 @@ module.exports = grammar({
 
     tagged_interpolation: $ => seq(
       token.immediate(prec(2, '${')),
+      optional('='),
       field('expression', $._expression),
       '}',
     ),

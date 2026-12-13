@@ -2,15 +2,15 @@ import html;
 import regex;
 import cli;
 
-@doc_tag("config")
+#doc_tag("config")
 root struct AppCfg {
-    @flag_desc("listen host")
+    #flag_desc("listen host")
     host: u8[>..] = "localhost",
-    port: i64 = 8080,
+    port:    i64  = 8080,
     verbose: bool = false,
 }
 
-@const_check
+#const_check
 pure fn positive(n: i64) -> bool {
     return n > 0;
 }

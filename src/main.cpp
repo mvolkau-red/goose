@@ -1080,21 +1080,26 @@ static string AssembleC(CodeGen &cg, const string &filename, const vector<string
     if (embedded)
         Append(out, "#define GS_EMBEDDED_JIT 1\n",
                RuntimeSections({ "jit_c.h" }));
+    string ctdefs;
     if (cg.ast.cttick) {
         if (cg.ast.ctsteps > 0)
-            Append(out, "static uint64_t gs_ct_n;\n"
+            Append(ctdefs, "static uint64_t gs_ct_n;\n"
                    "#define GS_CT_TICK() do { if (++gs_ct_n > ", cg.ast.ctsteps, "ULL) gs_ct_check(); } while (0)\n");
         else
-            out += "static int64_t gs_ct_n;\n"
-                   "#define GS_CT_TICK() do { if (!(++gs_ct_n & 0x3FFFF)) gs_ct_check(); } while (0)\n";
+            ctdefs += "static uint64_t gs_ct_n;\n"
+                      "#define GS_CT_TICK() do { if (!(++gs_ct_n & 0x3FFFFULL)) gs_ct_check(); } while (0)\n";
+        if (cg.ast.ctstackdepth > 0)
+            Append(ctdefs, "#define GS_CT_ENTER() do { if (++(gs_tls_state()->ct_depth) > ",
+                   cg.ast.ctstackdepth, "LL) gs_ct_depth_fail(); } while (0)\n"
+                   "#define GS_CT_LEAVE() (--(gs_tls_state()->ct_depth))\n");
     }
     auto incsec = CodeGen::IncludeSection(inc_headers);
     if (separate)
-        Append(out, RuntimeSections({ "runtime.h" }), cg.head,
+        Append(out, RuntimeSections({ "runtime.h" }), ctdefs, cg.head,
                RuntimeSections({ "runtime_ext.h" }), incsec, cg.result);
     else
         Append(out, RuntimeSections({ "runtime.h", "runtime_impl.h", "runtime_threads.h" }),
-               cg.head, RuntimeSections({ "runtime_ext.h", "runtime_os.h" }), incsec, cg.result);
+               ctdefs, cg.head, RuntimeSections({ "runtime_ext.h", "runtime_os.h" }), incsec, cg.result);
     if (embedded)
         Append(out, "\nvoid gs_jit_cleanup(void) { gs_aligned_free(gs_stks); gs_stks = NULL; "
                     "gs_nstks = 0; }\n");
@@ -1474,10 +1479,14 @@ Options:
   --dump-file out       Write that dump to a file, and go on.
   --dump-comptime dir   Write the text each `#insert #run` splices in to files of dir
                         instead of comptime-generated/ beside the including file.
-  --comptime-limit S    End a `#insert #run` program that has used S seconds of CPU
-                        time (default 60; 0 for no limit) with an error at the directive.
-  --comptime-steps N    Deterministic step budget for `#run` / `@const_check`
+  --comptime-limit S    End a `#run`/`#check` program that has used S seconds of CPU
+                        time (default 0 = unlimited; LSP uses a 2s cache-only bound).
+  --comptime-steps N    Deterministic step budget for `#run` / `#const_check`
                         (counts loop iterations and function entries; 0 for none).
+  --comptime-mem MB     RSS memory cap in MiB for `#run`/`#check` (default 80% RAM; 0 = none).
+  --comptime-stack-depth N  Call-depth infinite-recursion guard for `#run`/`#check` (default 4096; 0 = none).
+  --comptime-trace      Print start, live progress, and done lines for `#run`/`#check` to stderr.
+  --comptime-opt        Compile `#check #run` programs to cached native `--release` binaries.
   --comptime-strict     Make it an error for a `#run` to read a file that no
                         `#import_file` above it declares (a warning without).
   --contracts-prop      Run the file's contracts as property tests: generate arguments,
@@ -2239,8 +2248,12 @@ int Main(int argc, char **argv) {
     bool simtrace_auto = false;
     uint64_t simseed = 1;
     int64_t simsteps = 1000;
-    double comptimelimit = 60;
+    double comptimelimit = 0;
     int64_t comptimesteps = 0;
+    int64_t comptimemem = -1;
+    int64_t comptimestackdepth = 4096;
+    auto comptimetrace = false;
+    auto comptimeopt = false;
     auto comptimestrict = false;
     auto comptimepure = false;
     auto scriptcache = false, noscriptcache = false, runexpects = false;
@@ -2288,20 +2301,42 @@ int Main(int argc, char **argv) {
         else if (arg == "--comptime-strict") comptimestrict = true;
         else if (arg == "--comptime-limit" && i + 1 < argc) {
             char *end = nullptr;
-            comptimelimit = strtod(argv[++i], &end);
-            if (!end || *end || !(comptimelimit >= 0)) {
-                fprintf(stderr, "--comptime-limit takes a number of CPU seconds, 0 for none: %s\n", argv[i]);
+            const char *val = argv[++i];
+            comptimelimit = strtod(val, &end);
+            if (!end || end == val || *end || !std::isfinite(comptimelimit) || !(comptimelimit >= 0)) {
+                fprintf(stderr, "--comptime-limit takes a number of CPU seconds, 0 for none: %s\n", val);
                 return 1;
             }
         }
         else if (arg == "--comptime-steps" && i + 1 < argc) {
             char *end = nullptr;
-            comptimesteps = strtoll(argv[++i], &end, 10);
-            if (!end || *end || comptimesteps < 0) {
-                fprintf(stderr, "--comptime-steps takes a non-negative integer step budget (0 for none): %s\n", argv[i]);
+            const char *val = argv[++i];
+            comptimesteps = strtoll(val, &end, 10);
+            if (!end || end == val || *end || comptimesteps < 0) {
+                fprintf(stderr, "--comptime-steps takes a non-negative integer step budget (0 for none): %s\n", val);
                 return 1;
             }
         }
+        else if (arg == "--comptime-mem" && i + 1 < argc) {
+            char *end = nullptr;
+            const char *val = argv[++i];
+            comptimemem = strtoll(val, &end, 10);
+            if (!end || end == val || *end || comptimemem < 0) {
+                fprintf(stderr, "--comptime-mem takes a non-negative MiB cap (0 for unlimited): %s\n", val);
+                return 1;
+            }
+        }
+        else if (arg == "--comptime-stack-depth" && i + 1 < argc) {
+            char *end = nullptr;
+            const char *val = argv[++i];
+            comptimestackdepth = strtoll(val, &end, 10);
+            if (!end || end == val || *end || comptimestackdepth < 0) {
+                fprintf(stderr, "--comptime-stack-depth takes a non-negative call depth (0 for unlimited): %s\n", val);
+                return 1;
+            }
+        }
+        else if (arg == "--comptime-trace") comptimetrace = true;
+        else if (arg == "--comptime-opt") comptimeopt = true;
         else if (arg == "--comptime-pure") comptimepure = true;
         else if (arg == "--cache") scriptcache = true;
         else if (arg == "--no-cache") noscriptcache = true;
@@ -2682,11 +2717,12 @@ int Main(int argc, char **argv) {
         if (jsondiag) ast.sink = [&](const Diagnostic &d) { found.push_back(d); };
         auto stdlibdirs = StdlibDirs(stdlibdir, exe);
         ComptimeStats ctstats;
-        ComptimeEnv ctenv { stdlibdirs, exe, dumpcomptime, &ctstats, &ast };
-        ctenv.limit = comptimelimit;
-        ctenv.steps = comptimesteps;
-        ctenv.strict = comptimestrict;
-        ctenv.pureonly = comptimepure;
+        auto make_ctenv = [&](ComptimeStats *s) {
+            return ComptimeEnv { stdlibdirs, exe, dumpcomptime, s, &ast,
+                                 comptimelimit, comptimesteps, false, comptimestrict, comptimepure,
+                                 comptimemem, comptimestackdepth, comptimetrace, comptimeopt };
+        };
+        auto ctenv = make_ctenv(&ctstats);
         ast.target.os = targetspec.os;
         ast.target.arch = targetspec.arch;
         ast.target.ptr_bits = targetspec.ptr_bits;
@@ -2800,20 +2836,18 @@ int Main(int argc, char **argv) {
                 fprintf(stderr, "error: goose fix requires --codemod <script.goose>\n");
                 return 1;
             }
-            ComptimeEnv cenv { stdlibdirs, exe, dumpcomptime, nullptr, &ast,
-                               comptimelimit, comptimesteps, false, comptimestrict, comptimepure };
+            auto cenv = make_ctenv(nullptr);
             return RunCodemod(ast, *purity, codemodfile, cenv, nocgen, msgs);
         }
-        RunConstChecks(ast, stdlibdirs, exe, comptimelimit, comptimesteps);
+        RunConstChecks(ast, make_ctenv(nullptr));
         if (!ast.errors.empty()) return 1;
         if (runexpects) {
-            auto nexp = RunExpects(ast, stdlibdirs, exe, comptimelimit, comptimesteps);
+            auto nexp = RunExpects(ast, make_ctenv(nullptr));
             if (!ast.errors.empty()) return 1;
             if (stats && nexp) fprintf(msgs, "expects: %d passed\n", nexp);
         }
         if (!ast.check_requests.empty()) {
-            ComptimeEnv cenv { stdlibdirs, exe, dumpcomptime, nullptr, &ast,
-                               comptimelimit, comptimesteps, false, comptimestrict, comptimepure };
+            auto cenv = make_ctenv(nullptr);
             if (RunCheckDirectives(ast, *purity, cenv)) {
                 if (!ast.errors.empty()) return 1;
                 ResetTypeCheckState(ast);

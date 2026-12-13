@@ -410,7 +410,15 @@ struct Param {
     bool isvar = false;
 };
 
-// Lightweight declaration/field/standalone metadata: `@name`, `@name(args)`, `@expr`, or `@!expr`.
+// Strict 2-kind metadata sigil discipline (Phase 31A):
+//   `#` / `#!` = Compile-time execution, codegen & reflection metadata.
+//   `@` / `@!` = Formal methods, specifications, proofs & verification ONLY.
+enum NoteKind : uint8_t {
+    NK_COMPTIME = 0,
+    NK_VERIFY   = 1,
+};
+
+// Lightweight declaration/field/standalone metadata: `#name`/`@name`, `#!expr`/`@!expr`.
 struct Note {
     string_view name;
     string args;
@@ -418,7 +426,28 @@ struct Note {
     string_view ns;
     Line line;
     bool standalone = false;
+    NoteKind kind = NK_VERIFY;
 };
+
+inline bool IsComptimeReservedNote(string_view name) {
+    if (name.size() >= 2 && name[0] == ':' && name[1] == ':') name.remove_prefix(2);
+    if (name == "hot" || name == "cold" || name == "inline" || name == "const_check" ||
+        name == "gpu::kernel" || name == "gpu_kernel" || name == "comptime" || name == "budget" ||
+        name == "init_db" || name == "json" || name == "record" || name == "reducer" ||
+        name == "pk" || name == "unique" || name == "index" || name == "skip")
+        return true;
+    return name.size() >= 5 && name.substr(0, 5) == "web::";
+}
+
+inline bool IsVerifyReservedNote(string_view name) {
+    if (name.size() >= 2 && name[0] == ':' && name[1] == ':') name.remove_prefix(2);
+    if (name == "monoid" || name == "associative" || name == "commutative" ||
+        name == "must_use" || name == "expect" || name == "sometimes")
+        return true;
+    if (name.size() >= 6 && name.substr(0, 6) == "spec::") return true;
+    if (name.size() >= 6 && name.substr(0, 6) == "vopr::") return true;
+    return false;
+}
 
 enum NoteValKind : int64_t {
     NT_STRUCT = 0,
@@ -3126,6 +3155,7 @@ struct Ast {
         string type;
         vector<pair<string, string>> files;   // `#import_file`s above it: (name, path as written).
         vector<string> dirs;                  // `#import_dir`s above it: directory paths as written.
+        vector<Note> notes;                   // Attached `#comptime(...)` / `#budget(...)` notes on `#check #run`.
     };
     struct BatchBakeItem {
         ComptimeRequest rq;
@@ -3147,6 +3177,7 @@ struct Ast {
     // (GS_CT_TICK); when ctsteps > 0, aborts deterministically after ctsteps ticks.
     bool cttick = false;
     int64_t ctsteps = 0;
+    int64_t ctstackdepth = 4096; // Call-depth infinite-recursion guard (0 = unlimited).
     map<int, Line> runsites;   // A spliced file's index in `sources` -> its `#insert`.
     // A spliced file's `//#line N "file"` directives: from generated line `gen` on, the
     // text is line `line` of `file`, until the next.

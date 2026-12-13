@@ -1,5 +1,5 @@
 // Safe HTML tagged-literal DSL (`html"""<p>Hello, ${user}!</p>"""`).
-// Static template segments are validated at compile time via `@const_check`;
+// Static template segments are validated at compile time via `#const_check`;
 // interpolated values are HTML-escaped unless already wrapped in `html::Html`.
 namespace html;
 import std;
@@ -23,7 +23,7 @@ trusted fn prove_safe_html(s: const u8[:]) -> SafeHtmlWitness, bool {
     return SafeHtmlWitness {}, true;
 }
 
-@const_check
+#const_check
 pure fn check_segments(parts: (const u8[:])[:]) -> const u8[:] {
     for p in parts {
         for i in 0..p.len {
@@ -92,7 +92,7 @@ pure fn raw(s: const u8[:]) -> Html {
     return Html { raw: out };
 }
 
-@const_check
+#const_check
 pure fn from_quote(s: const u8[:]) -> Html {
     let err = check_segments([s]);
     if err.len > 0 { abort(err); }
@@ -119,8 +119,8 @@ fn from_interpolation<A>(parts: (const u8[:])[:], args: A) -> Html {
 // ============================================================================
 // Compiled Streaming `#html"""..."""` Templates (backed by `stdlib/template.goose`)
 // ============================================================================
-// Compiles static HTML, `${expr}` escaped holes, `${@raw}` unescaped holes,
-// `@{ <any Goose statements> }` universal code escapes, and `@for`/`@if`/`@else`
+// Compiles static HTML, `${expr}` escaped holes, `${=raw}` unescaped holes,
+// `$do { <any Goose statements> }` universal code escapes, and `$for`/`$if`/`$else`
 // directly into native Goose statements appending into `w: u8[>..]&`.
 // Static segments are XSS-checked at compile time.
 

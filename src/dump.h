@@ -841,7 +841,8 @@ inline void DumpCanonicalNoteSrc(string &s, const string &raw) {
 
 GOOSE_IMPL void DumpNotes(string &s, const vector<Note> &notes, int ind) {
     for (auto &n : notes) {
-        s += n.standalone ? "@!" : "@";
+        if (n.kind == NK_COMPTIME) s += n.standalone ? "#!" : "#";
+        else s += n.standalone ? "@!" : "@";
         if (!n.expr_src.empty()) {
             DumpCanonicalNoteSrc(s, n.expr_src);
         } else {
