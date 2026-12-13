@@ -63,6 +63,26 @@ Write formal specs **in Goose itself**, using a tiny, ultra-clean set of declara
 
 ---
 
+## 2.5 Strict Sigil Discipline: `#` (Comptime & CodeGen) vs `@` (Formal Verification & Proofs) vs `const` (Values & Upstream)
+
+### The Inconsistency Today (Audited Across `src/parser.h`, `stdlib/`, `test/`)
+Phase 24 moved comptime control flow onto `#` (`#if`, `#for`, `#assert`, `#requires`), while notes inherited Jai's `@` prefix indiscriminately — creating a muddy mix where `@` is used for **both** comptime/codegen attributes (`@web::get`, `@!web::static_text`, `@gpu::kernel`, `@hot`, `@cold`, `@inline`, `@init_db`, `@json`, `@pk`, `@skip`, `@const_check`) **and** formal verification (`@monoid`, `@associative`, `@commutative`, `@must_use`, `@expect`, `@sometimes`).
+
+### The Cleanest, 100% Grep-Friendly Split Going Forward
+
+| Sigil / Keyword | Single Unambiguous Responsibility | Exact Inventory | Grep Guarantee |
+| --- | --- | --- | --- |
+| **`#` / `#!`** | **Compile-Time Execution, CodeGen & Build Metadata** (anything that *runs before/during compilation*, *generates code*, *attaches reflection/platform metadata*, or *steers codegen/optimization*) | • Control flow & constraints: `#if`, `#for`, `#assert`, `#requires`<br>• Directives: `#run`, `#insert`, `#check`, `#import`, `#import_file`, `#import_dir`, `#platform`<br>• Compile-time templates/DSL strings: `#html"""..."""`, `#template"""..."""`<br>• **Compile-time & codegen attributes (migrated from `@`!)**: `#web::get(...)`, `#!web::static_text(...)`, `#init_db`, `#gpu::kernel(...)`, `#hot`, `#cold`, `#inline`, `#inline(always)`, `#inline(never)`, `#json(...)`, `#pk`, `#skip`, `#const_check`, `#comptime(native)`, `#budget(...)` | `grep '#'` finds **every compile-time metaprogram, codegen directive, and build/reflection attribute** |
+| **`@` / `@!`** | **Formal Methods, Specifications, Proofs & Verification** (anything that *proves*, *models*, *constrains*, or *verifies correctness* — Z3, TLA+/Spec, DST/VOPR, static usage obligations; **zero** runtime codegen side effects!) | • Algebraic Z3 laws: `@monoid(id)`, `@associative`, `@commutative`<br>• Static & test verification: `@must_use`, `@expect`<br>• Formal specs & refinement: `@spec::model`, `@spec::action`, `@spec::invariant`, `@spec::sometimes`, `@spec::temporal`, `@spec::refines`, `@spec::view`, `@spec::fault`<br>• DST / VOPR probes: `@vopr::check`, `@vopr::sometimes`, `@vopr::fault` | `grep '@'` finds **every formal specification, algebraic law, proof target, and verification contract** in the codebase! |
+| **`const`** | **Immutability & Compile-Time Values** (kept intact for upstream `aardappel/goose` compatibility!) | • `const X = 42`, `const u8[:]`, `<const N: i64>`<br>• (~15-LOC legacy `const if`/`const for` parser alias preserved solely for upstream merge hygiene; all fork code uses `#if`/`#for`) | Unchanged from upstream Goose |
+
+### Grammar & Edge-Case Verification
+1. **Zero LL(1) / `tree-sitter` Ambiguity**: At declaration, struct-field, and standalone top-level positions, `#!` is always a standalone comptime attribute, the 11 built-in `#`-keywords (`#if`, `#for`, `#assert`, `#requires`, `#run`, `#insert`, `#check`, `#platform`, `#import`, `#import_file`, `#import_dir`) and `T_TAGSTR` (`#html"""..."""`) take priority, and any other `#ident` / `#ns::expr` / `#.{...}` parses into the **exact same `Note` AST struct** with a 1-bit `NoteKind::Comptime` (`#`) vs `NoteKind::Verify` (`@`) tag!
+2. **Compiler-Enforced Separation**: Compiler-recognized codegen/platform notes (`hot`, `cold`, `inline`, `gpu::kernel`, `const_check`, `web::*`) require `#`/`#!`; compiler-recognized verification notes (`monoid`, `associative`, `commutative`, `must_use`, `expect`, `spec::*`, `vopr::*`) require `@`/`@!`. Because `gfork` has no external versioning yet, we migrate all existing stdlib/test/bench files cleanly in one pass (zero legacy dual-sigil clutter!).
+3. **Template-Internal `@for`/`@if`/`@{...}` inside `#html"""..."""`**: Stays `@` *strictly inside* HTML/text template string bodies (because `#` is ubiquitous in CSS hex colors `#fff` and URL anchors `href="#top"`), while the template invocation itself is `#html"""..."""` / `#template"""..."""`.
+
+---
+
 ## 3. Collapsing the Locality Gap: Data ↔ Action Spec ↔ Implementation in ONE File
 
 The deepest unsolved usability problem in formal methods (Spock, TLA+, Quint, P, and TigerBeetle alike) is the **Tri-Split Locality Gap**:
@@ -149,12 +169,13 @@ fn commit_batch(eng: WalEngine&, ring: io_ring::Ring&) -> u64
 }
 
 // 4. SELECTIVE OR FULL COMPTIME CHECK RIGHT IN THE FILE (Cached by content hash!)
+#comptime(native)
+#budget(unlimited)
 #check #run spec::verify(WalModel, .{
     mode:     .Portfolio,           // Spacer CHC -> Exact CPU/GPU BFS -> Liveness
     select:   .All,                 // or .Only(["durability", "monotonic_wal"])
     exact:    true,                 // 0 hash-collision exact state storage
     gpu:      .Auto,                // offload to GTX/CUDA/Vulkan if state-space > 50k
-    budget:   .Unlimited,           // explicit! progress heartbeat every 2s, never silent kill
 });
 ```
 
@@ -201,7 +222,7 @@ Upgrade [tools/tla/live.goose](file:///e:/Dev/goose/tools/tla/live.goose) (which
   - Why Phase 28 parked *naive* GPU hashing: copying states over PCIe every BFS level kills speedup (SAXPY E2E was 52 ms vs 1.0 ms kernel!).
   - **The Winning Architecture (GPU-Resident Frontier + Packed ≤128-bit States)**:
     1. **Keep the entire seen-set hash table (`GpuBuf<u64>` / `GpuBuf<u128>`, 2–3 GB on a 4 GB GTX 1050 Ti = 150M–300M exact packed states!) and both double-buffered frontier queues (`FrontierA`, `FrontierB`) strictly resident in VRAM** — ZERO per-level PCIe transfers! Host reads back only a 16-byte status struct `(next_frontier_len, violation_flag, violation_idx)` per level!
-    2. **Compile `@spec` `Init` / `Next` / `Inv` directly through Phase 28's `@gpu::kernel` PTX 6.0 / SPIR-V emitter**:
+    2. **Compile `@spec` `Init` / `Next` / `Inv` directly through Phase 28's `#gpu::kernel` PTX 6.0 / SPIR-V emitter**:
        - Each GPU thread pops 1 packed state from `FrontierA`, runs the compiled branchless/unrolled action expander, evaluates all invariants (aborting immediately into `violation_buf` on first hit), hashes exact packed state into the VRAM open-addressed table via `atom.global.cas.b64` (linear probing, exact state key comparison!), and warp-aggregates (`__ballot`/atomic counter in `SharedTile<u32, 256>`) new states into `FrontierB`!
     3. **Out-of-Core / Trillion-State Tiered Spill**: When VRAM fills (>75% load factor), spill frozen seen-table partitions to pinned host RAM / NVMe via `io_ring` (`O_DIRECT` bloom-filter + partitioned disk merge, Stern–Dill / TLC-disk style), enabling **multi-billion to trillion-state** exploration overnight!
     4. **Uniquely Goose**: Because the GPU BFS kernel itself goes through `ParCheck::JudgeGpuKernel` + `VerifyGpuAbortFree` + Z3 bounds, **the model checker's own GPU kernel is statically proven OOB-free and race-free!**
@@ -230,10 +251,10 @@ Today, `gfork` imposes three artificial ceilings that turn heavy compile-time ve
 
 | Concern | Old Behavior | New Design (Explicit, Trackable, Non-Blocking) |
 | --- | --- | --- |
-| **Default Time Limit** | Hard kill at 60s (`--comptime-limit 60`) | **CLI builds (`goose build`/`check`/`test`)**: `limit = 0` (**unlimited**) by default! **`goose lsp` interactive background checks**: short non-blocking timeout (`2s`, cache-only for heavy checks, shows *"click/run `goose check` to run 10M-state GPU check"* code lens). Explicit per-directive `@budget(time = ..., mem = ..., states = ...)` or `--comptime-limit=<sec>` always respected. |
+| **Default Time Limit** | Hard kill at 60s (`--comptime-limit 60`) | **CLI builds (`goose build`/`check`/`test`)**: `limit = 0` (**unlimited**) by default! **`goose lsp` interactive background checks**: short non-blocking timeout (`2s`, cache-only for heavy checks, shows *"click/run `goose check` to run 10M-state GPU check"* code lens). Explicit per-directive `#budget(time = ..., mem = ..., states = ...)` or `--comptime-limit=<sec>` always respected. |
 | **Live Progress & Tracing** | Silent until exit/crash | Automatic **stderr heartbeat** once any comptime directive exceeds `1.5s` (or immediately under `--comptime-trace`):<br>`[comptime 1/3] start: WalModel::verify (mode=Portfolio, backend=GPU)`<br>`[comptime 1/3] ... 42.1s | 184,200,000 exact states | depth 29 | GPU 96% | RAM 1.4 GiB (Ctrl-C to cancel)`<br>`[comptime 1/3] done:  WalModel::verify OK in 51.3s (cached: sha256:9f3a...)`<br>New runtime builtin `comptime::progress(label, done, total)` lets *any* user `#run`/`#check` report structured progress! |
 | **Pathological Bug Detection (Smart, Not Arbitrary Kills)** | Blind wall-clock kill | 1. **Infinite recursion detector**: track call-depth watermark (default `4096`, configurable via `--comptime-stack-depth`) + optional cycle detector on repeated pure calls (`(fn_id, arg_hash)` repeat → immediate diagnostic `infinite comptime recursion detected` with cycle trace!).<br>2. **Memory safety guardrail**: soft warning at 50% host RAM, configurable hard cap `--comptime-mem=<GB>` (default 80% available RAM, `0` = unlimited) so a runaway loop cannot OOM-freeze the OS.<br>3. **Zero-progress watchdog**: if a comptime loop runs `>30s` with **zero** `comptime::progress()` updates and **zero** I/O/state-count advance, print a loud non-fatal warning (`warning: #run at foo.goose:14 has run 30s with no progress — pass --comptime-limit=N to bound or emit comptime::progress()`) — **warn, never kill**! |
-| **Heavy `#check` Native + GPU Engine (`#check(native)` / `--comptime-opt`)** | Forced `-O0` TinyCC, no native packages, no GPU | Two execution tiers for `#check #run`:<br>- **Tier Fast (default for <100ms lints)**: existing in-process TinyCC JIT (5–20 ms startup).<br>- **Tier Native (`@comptime(native)` or automatic for `spec::verify` / `sim::campaign`)**: compiles the check program once into `$GOOSE_HOME/checkbin/<content_hash>` using `--release --cpu=native` (with full `par for`, `cuda_rt` GPU kernels, `z3`, `io_ring`!), executes it with live stderr progress streaming & `SIGINT` clean shutdown, and caches its verdict + coverage artifact in `$GOOSE_HOME/checkcache/<content_hash>.json`! |
+| **Heavy `#check` Native + GPU Engine (`#comptime(native)` / `--comptime-opt`)** | Forced `-O0` TinyCC, no native packages, no GPU | Two execution tiers for `#check #run`:<br>- **Tier Fast (default for <100ms lints)**: existing in-process TinyCC JIT (5–20 ms startup).<br>- **Tier Native (`#comptime(native)` or automatic for `spec::verify` / `sim::campaign`)**: compiles the check program once into `$GOOSE_HOME/checkbin/<content_hash>` using `--release --cpu=native` (with full `par for`, `cuda_rt` GPU kernels, `z3`, `io_ring`!), executes it with live stderr progress streaming & `SIGINT` clean shutdown, and caches its verdict + coverage artifact in `$GOOSE_HOME/checkcache/<content_hash>.json`! |
 | **Checkpointing & Resumability** | Lost on Ctrl-C | For multi-hour / trillion-state GPU/disk BFS checks, periodic frontier checkpoints under `$GOOSE_HOME/checkckpt/<hash>/` allow `Ctrl-C` and seamless resume on the next build! |
 
 ```mermaid
@@ -260,7 +281,7 @@ flowchart LR
 | --- | --- | --- |
 | Spec language & real code | Separate DSL + external JSONL | **Same language, same types, same file**, Z3 refinement + zero-JSON trace bridge |
 | TLA+ compatibility | Translation table + oracle | **Native full TLC-parity `.tla` + PlusCal engine** AND `tla2goose --lift` → Goose `@spec` |
-| GPU checker safety | Hand-written CUDA/Metal | **Compiler-emitted `@gpu::kernel` statically proven race-free & OOB-free by Z3** |
+| GPU checker safety | Hand-written CUDA/Metal | **Compiler-emitted `#gpu::kernel` statically proven race-free & OOB-free by Z3** |
 | Comptime scale | Separate CLI invocation | **Unbounded, observable, resumable native+GPU `#check`** right inside builds + instant cache hits |
 | Closed-loop DST & Storage | External test runners | **Built-in TigerBeetle-class VOPR + Jepsen/Elle/Porcupine** ([Report 2](research_gforkdb_verified_storage_and_jepsen_at_home.md)) |
 

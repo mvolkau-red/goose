@@ -1,8 +1,9 @@
-# Follow-Up Roadmap (Phase 0 + Phases 22–30): Foundations, Platforms, TLA+, Verification, Compiler Speed, GPU Compute & Release Performance
+# Follow-Up Roadmap (Phase 0 + Phases 22–30) — ✅ COMPLETE
 
-**Date**: 2026-12-11 (materialized, deduplicated & re-ordered Phases 26–29 from all linked research reports after Phase 25 completion).
-**Branch**: `fork` (Phase 0 + Phases 11–25 complete and pushed at `df3c751a`; synced with upstream `origin/master`).
-**Predecessors**: [Phases 11–15](next_horizon_plan.md) | [Phases 16–21](next_stage_plan_phases16_19.md) | [Fourneau dragrace](../../bench/fourneau/README.md)
+**Status**: **ALL PHASES COMPLETE (Phase 0 + Phases 22–30 ✅ DONE, pushed at `53397031`)**. Every open opportunity, parked item, and next-horizon initiative (Beyond-Spock native `@spec` + `#`/`@` sigil hygiene + unbounded comptime, Jepsen-at-home VOPR, and `GforkCore` / `GforkKV` / `GforkRecords` / `GforkColumns`) has been audited and carried cleanly into **[followup_plan_phases31_plus.md](followup_plan_phases31_plus.md)**.  
+**Date**: 2026-12-13 (closed after Phase 30 completion).  
+**Branch**: `fork` (synced with upstream `origin/master` `53f6ea2a`).  
+**Predecessors**: [Phases 11–15](next_horizon_plan.md) | [Phases 16–21](next_stage_plan_phases16_19.md) | **Successor**: [Phases 31+](followup_plan_phases31_plus.md) | [Fourneau dragrace](../../bench/fourneau/README.md)
 **Sources evaluated here**:
 1. [Remaining Jai comptime features](research_jai_remaining_comptime.md) — **DONE (Phase 23)**
 2. [Jai metaprogram build + Zig cross-build](research_jai_zig_metaprogram_build.md) — **DONE (Phases 23 & 25)**
@@ -403,23 +404,7 @@ Grounded in [research_dragrace_profiling_and_general_perf.md](research_dragrace_
      - **Official Conduit Head-to-Head (`workloads/conduit/schema.sql`, 6,873 B exact match)**: `GET /api/articles/:slug` **`97,950`** vs `47,200` (**`2.08×`**, p99 **`1,383`** vs `3,036 µs`); `POST /:slug/favorite` **`24,516`** vs `12,633` (**`1.94×`**, p99 **`8,532`** vs `19,241 µs`); `POST /:slug/comments` **`16,979`** vs `10,206` (**`1.66×`**, p99 **`18,729`** vs `33,897 µs`); `GET /api/articles` **`26,614`** vs `27,315` (`0.97×`, p99 `5,437` vs `5,472 µs`);
    - **Measured Quiet Windows 11 (4-worker `windows-iocp` vs legacy 1w `WSAPoll`, `compare.goose --scale 2 --full-verify`)**: Plaintext **`75,953`** vs `35,423` (**`2.14×`**), Echo 4 KiB **`70,428`** vs `32,274` (**`2.18×`**), Templates **`61,932`** vs `23,392` (**`2.65×`**), SSE **`55,036`** vs `34,755` (**`1.58×`**), Churn **`774`** vs `424` (**`1.83×`**), Conduit Read **`19,281`** vs `6,152` (**`3.13×`**), Conduit Write 1c/8c **`6,707 / 13,194`** vs `4,186 / 10,614` (**`1.60× / 1.24×`**).
 
-### Phase 31 — Beyond Spock: Goose-Native `@spec`, GPU Exact BFS & Unbounded Observable Comptime
-Grounded in [research_beyond_spock_native_specs_and_unbounded_comptime.md](research_beyond_spock_native_specs_and_unbounded_comptime.md):
-1. **Stage 31A — Explicit, Observable, Unbounded Comptime**: Lift hard 60s CLI kill (`--comptime-limit=0` default for CLI builds; keep fast 2s cache-only bound in `goose lsp`), live stderr progress streaming + `comptime::progress()`, smart pathological-bug guards (recursion depth/cycle detection + configurable `--comptime-mem` + zero-progress warning), and cached native `-O3` + GPU `#check` execution tier with checkpoint/resume.
-2. **Stage 31B — Full Spock Parity + Beyond Engine**: `--exact` zero-collision storage in `tools/tla/engine.goose`, Z3 Arrays/Sets/Records + 1/k-induction **CTI** + **SMT BMC** triage in `tla2goose --chc`/`prove`, CTL (`possible`/`inevitable`) + full LTL tableau + history + deadlines + DTMC probability + per-action coverage in `live.goose`, partial-observation & action-labeled compiled `--trace` v2, static read/write-set POR, and unified `--format=json|sarif` verdicts.
-3. **Stage 31C — Native Goose `@spec` Locality, `tla2goose --lift` & Verified GPU Exact BFS**: `stdlib/spec.goose` (`@spec::model`/`action`/`invariant`/`sometimes`/`temporal`/`refines` sharing host `sealed struct invariant` types + Z3 refinement + zero-JSON trace hooks), `tla2goose --lift` (`.tla` → typed Goose `@spec` migrator + thin `#check #run tla::check` interop), and verified `@gpu::kernel` VRAM-resident exact frontier BFS (`>50M states/s` on GTX 1050 Ti) with out-of-core disk spill.
-
-### Phase 32 — General "Jepsen-at-Home" & TigerBeetle VOPR Storage Verification Framework
-Grounded in [research_gforkdb_verified_storage_and_jepsen_at_home.md](research_gforkdb_verified_storage_and_jepsen_at_home.md) (Part I):
-1. **Stage 32A (`stdlib/storage_sim.goose`)**: Unified `BlockIo` over `io_ring` `O_DIRECT` + `SimBlockDev` (write-cache reordering across fsync barriers, 512 B sector-granular torn writes, silent bit-flips, LSE, misdirected/stale reads, gray slowness, asymmetric partitions, and exhaustive crash-at-every-write-boundary replay).
-2. **Stage 32B (`stdlib/linearize.goose` & `stdlib/elle.goose`)**: Built-in Porcupine-class linearizability checker (reusing pure `@spec` sequential models) + Adya DSG transactional anomaly detector (G0, G1a/b/c, G-single, G2-item, G2, strict serializability, read-your-writes, crash durability).
-3. **Stage 32C (VOPR Upgrade & GPU Multi-Seed Fuzzing)**: Runtime V4 `--check-coverage` fire counters, swarm fault masks, automatic failing-seed delta shrinking, `sim::fault` (BUGGIFY), double-run determinism self-check, and `@gpu::kernel` parallel multi-seed VOPR campaigns (`1,024+` seeds simultaneously on GPU).
-
-### Phase 33 — `GforkDB` (Hybrid OLTP + Columnar/GPU Engine) & Conduit Showdown
-Grounded in [research_gforkdb_verified_storage_and_jepsen_at_home.md](research_gforkdb_verified_storage_and_jepsen_at_home.md) (Part II):
-1. **Stage 33A (Spec-First Storage Core)**: Double-buffered superblock + hash-chained CRC32C `io_ring` group-commit WAL + lock-free MVCC epoch reclamation — proved before/during/after with `@spec`, Spacer CHC, exact CPU/GPU BFS, VOPR crash-at-every-write, and Elle.
-2. **Stage 33B (Conduit OLTP Engine & Shadow Parity)**: `soa struct` tables + SwissTable indexes + bitmap favorites + zero-copy MVCC snapshots; `--db-engine=shadow` asserting 100% byte-for-byte JSON parity vs SQLite; full head-to-head `Conduit+GforkDB` vs `Conduit+SQLite` vs `fourneau-zig` benchmarks (`GET /api/articles` ≥ 4×, writes ≥ 2.5×).
-3. **Stage 33C (DuckDB-Class Columnar + GPU Analytics & Version-Aware Replication)**: 2048-row `soa` morsels, zone maps, AVX2 dict/FOR/RLE scans, VRAM-resident `@gpu::kernel` `@monoid` reductions (`≥ 50 GB/s`), and version-aware VSR-lite replication log verified under mixed-version & asymmetric-partition VOPR + Elle.
+> **Continuation**: All phases in this document (Phase 0 + Phases 22–30) are complete. Remaining parked/deferred items and new next-horizon tracks continue in **[followup_plan_phases31_plus.md](followup_plan_phases31_plus.md)**.
 
 ---
 
