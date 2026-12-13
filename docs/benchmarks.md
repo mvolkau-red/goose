@@ -14,7 +14,10 @@
 
 ---
 
-## 1. Core Language Benchmark Suite vs C++ & Safe Rust (`bench/summary.md`)
+## 1. Core Language Benchmark Suite vs C++ & Safe Rust (`bench/summary.md`) — *Upstream `master` Baseline (Not Yet Re-Run on Gfork)*
+
+> [!NOTE]
+> **Upstream baseline only (`dbd15648`, Oct 16 2026)**: `bench/run_bench.py` has **not yet been re-run on `fork`**. Scheduled for a single clean Gfork refresh (default `-O2` regression check + `--release --cpu=native --lto=thin` comparison) in **Stage 35C** once core compiler/stdlib/SIMD work has settled.
 
 16-benchmark whole-process suite (large sizes, geometric mean across `bintrees`, `blur`, `calc`, `graph`, `interp`, `lru`, `particles`, `push`, `records`, `respond`, `scene`, `sexp`, `strlist`, `sum`, `tree`, `words` — see [bench/summary.md](../bench/summary.md) & [bench/results.md](../bench/results.md)):
 
