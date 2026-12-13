@@ -120,8 +120,7 @@ fn article_fav_count(f: const Favorite&) -> i64 = 1;
 // 2. Datastar CQRS Command (POST) -> commits WAL, returns X-Gfork-LSN
 #web::post("/articles/:slug/favorite")
 fn post_fav(c: linear WebRes, db: ConduitDB&, slug: const u8[:]) {
-    let lsn, ok = db.exec(add_favorite, c.user_id(), slug); // commits WAL + wakes watchers
-    if !ok { c.status(404); return; }
+    let lsn = db.exec(add_favorite, c.user_id(), slug) ? { c.status(404); return; }; // commits WAL + wakes watchers
     c.header_lsn("X-Gfork-LSN", lsn);
     c.status(204);
 }
@@ -156,3 +155,19 @@ fn stream_articles(port: linear ChunkPort, db: ConduitDB&, last_lsn: u64, min_ls
 | **Causal `X-Gfork-LSN`, Shared-View 1-Render Fan-Out & Opt-In Streaming Zstd/Deflate on `linear ChunkPort`** | **34C** | **90%** (fan-out) / **10%** (stream Zstd opt-in) | First-class Datastar CQRS fat-morph (`100:1–200:1` wire compression), zero stale-RYW races, 1 render serving 10k+ SSE tabs over `io_ring`. | ~200 LOC in `stdlib/sse.goose` + `stdlib/zstd.goose` encoder window (~32–64 KiB/conn only when `compress = .ZstdWindow` is opted into; 0 RAM when off). |
 | **Non-Voting WAL Learner Nodes & DBSP-Lite `@monoid` `#view`** | **35B** | **10%** | Linear horizontal SSE/read scaling without expanding consensus quorum + $O(|\Delta|)$ Z3-proved live views feeding both web/TUI and `GforkColumns` CDC. | Learner tail client (~180 LOC reusing VSR-lite WAL stream); `#view` initially scoped to Z3-proved `@monoid` / $\mathbb{Z}$-set combiners (no sprawling general SQL optimizer). |
 | **In-Process `GforkKV` Watch for `goose lsp` & `ResidentDevSession`** | **36A** | **90%** (compiler dogfood) | Turns `GforkKV` into a crash-safe, multi-process Salsa incremental engine notifying LSP/dev daemon immediately on semantic AST/proof changes. | Reuses Phase 34A `watch_from` directly (~50 LOC wiring in `dev_daemon.h`/`lsp.h`). |
+
+---
+
+## 9. Flagship Showcase Deliverables (3 End-to-End Demos, Zero NATS / Zero SQLite)
+
+To prove and demonstrate every layer of this architecture on real workloads (both web and non-web), Phases 34–35 ship **three concrete showcase binaries**:
+
+1. **`examples/live_auction.goose` — Live Real-Time Auction & Orderbook (~130 LOC, Phase 34C → upgraded with DBSP `#view` in 35B)**:
+   - **What it showcases**: `sealed struct Lot invariant self.high_bid >= self.reserve`, strictly serializable `#reducer` (`place_bid`) proved via `@spec::refines` + Elle/VOPR, Z3-proved `@monoid` DBSP `#view` (`lot_bid_count`, total volume), causal `X-Gfork-LSN` RYW via 1-line `let lsn = db.exec(...) ? { c.status(409); return; }`, Noria-lite shared-view fat-morph SSE with `.ZstdWindow(32768)` (~80–150 B/frame), zero-dual-write `_cursors/settlement` outbox, live `kill -9` VSR-lite failover + `Last-Event-ID` seamless resume, **and** in-process non-web `--tui` + `--watch-jsonl` subscribers on the exact same WAL stream.
+   - **Wins / Cost**: Single ~130-line showcase uniting ACID, DR, Z3 proofs, Datastar CQRS, and non-web consumers; ~0 compiler overhead (pure app code over Phase 34/35 stdlib).
+2. **`examples/live_grid.goose` — 10,000-User Multiplayer Pixel / Conway Arena (~90 LOC, Phase 34C → optional `#gpu::kernel` tick in 35B)**:
+   - **What it showcases**: Direct head-to-head stress test against Datastar's signature Go + NATS JetStream fat-morph demos — `150:1–200:1` sliding-window Zstd compression on full-grid HTML morphs at 30–60 FPS, `10,000+` concurrent `io_ring` SSE connections in one <3 MiB binary with flat RSS and `sealed struct SubRing` slow-client eviction, plus an optional Z3-verified `#gpu::kernel` Conway/fluid simulation tick committing directly into `GforkCore` → SSE fan-out.
+   - **Wins / Cost**: Concrete, shareable throughput/bandwidth/RAM benchmark vs Go+NATS JetStream; ~90 LOC app + load-test script.
+3. **`tools/gfork_dash.goose` — Self-Hosted Interactive `GforkCore` VOPR / Jepsen Chaos Mission Control (Phase 34B → 35B)**:
+   - **What it showcases**: Ultimate self-hosting dogfood — a live Datastar CQRS control panel backed by `GforkCore` itself where users trigger **"Kill Leader (`SIGKILL`)"**, **"Partition Node"**, **"Inject Bit-Flip / LSE"**, and **"Wipe All Disks & Run PITR DR"** right from the browser, watching real-time LSN commits, VSR-lite view changes, `Last-Event-ID` zero-drop SSE recovery, and live Elle/Porcupine verdicts update via fat morph without page reloads.
+   - **Wins / Cost**: Turns our VOPR/Podman Jepsen harness into an immediately visual, reproducible live demo and debugging console; ~250 LOC pure Goose reusing `stdlib/sse.goose` + `stdlib/elle.goose`.
