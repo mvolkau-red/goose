@@ -6,6 +6,7 @@
 **Primary Research Blueprints**:
 1. [Beyond Spock: Native Goose `@spec`, `#`/`@`/`$` Sigil Hygiene, GPU Exact BFS & Unbounded Observable Comptime](research_beyond_spock_native_specs_and_unbounded_comptime.md)
 2. [`GforkCore` + Focused Verified Storage Engines (`GforkKV`, `GforkRecords`, `GforkColumns`), Zero-SQL, DR, Jepsen-at-Home & Blood/Unison Codebase Synergy](research_gforkdb_verified_storage_and_jepsen_at_home.md)
+3. [Blood Programming Language — Architecture, Speed & Benchmarks](research_blood_language.md)
 
 ---
 
@@ -99,7 +100,7 @@ Grounded in [research_gforkdb_verified_storage_and_jepsen_at_home.md](research_g
 3. **Stage 34C — Carry-Over Perf & Ergonomics Closure**: Wire `stdlib/dispatch.goose` into `stdlib/http.goose` (`mime_for_ext`) & `stdlib/cli.goose`; enable `MSG_WAITALL` + `IOSQE_CQE_SKIP_SUCCESS` (and optional `SEND_ZC`) in `io_ring` to push Plaintext/Echo/Churn H1 strictly **> 1.0×** `fourneau-zig`; re-evaluate parked backlog (`freeze`/`local`, upstream PRs) with fresh benchmark data.
 
 ### Phase 35 — Blood/Unison Content-Addressed Codebase (`GforkKV` Dogfood) & Distributed Compute Path
-Grounded in [research_beyond_spock_native_specs_and_unbounded_comptime.md](research_beyond_spock_native_specs_and_unbounded_comptime.md) (§5.3) & [research_gforkdb_verified_storage_and_jepsen_at_home.md](research_gforkdb_verified_storage_and_jepsen_at_home.md) (§5.5):
+Grounded in [research_blood_language.md](research_blood_language.md), [research_beyond_spock_native_specs_and_unbounded_comptime.md](research_beyond_spock_native_specs_and_unbounded_comptime.md) (§5.3) & [research_gforkdb_verified_storage_and_jepsen_at_home.md](research_gforkdb_verified_storage_and_jepsen_at_home.md) (§5.5):
 1. **Stage 35A — Semantic BLAKE3-256 Codebase & Proof Store in `GforkKV`**: Normalize & alpha-rename Goose AST definitions, hash by BLAKE3-256 (including dependency hashes), and store ASTs, compiled shard `.o`/PTX artifacts, Z3 proofs, and `@spec` verdicts in one crash-safe MVCC `GforkKV` database — replacing 6 ad-hoc filesystem cache directories (`obj/`, `checkcache/`, `z3cache/`, `tla_cache/`, `dev/`, `checkckpt/`) while keeping normal `.goose` files in git. Rename/reformat/move = **0 recompiles & 0 re-proofs**!
 2. **Stage 35B — Compile-Time Effect Queries (`effects<F>()`) & Hash-Addressed Remote Execution**: Expose `src/purity.h` effect bits (`IO`, `Fs`, `Net`, `Thread`, `Ffi`) to `#requires`; ship pure/effect-checked Goose closures across worker nodes by **32-byte BLAKE3 hash + typed args** (on-demand transitive dep fetch from `GforkKV`, cached native/PTX/WASI execution).
 3. **Stage 35C — Distributed Compute Dogfood**: Run distributed `GforkColumns` analytical queries (pushing fused filter/agg hashes directly to storage nodes holding target 64 KiB BLAKE3 columnar chunks) AND distributed multi-node GPU/CPU BFS & VOPR verification campaigns!
