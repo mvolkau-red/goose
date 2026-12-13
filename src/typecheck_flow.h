@@ -3845,10 +3845,61 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
         return;
     }
     if (vd->inits.size() != vd->names.size())
-        Error(vd, cat((int64_t)vd->names.size(), " name(s) with ",
-                      (int64_t)vd->inits.size(), " initializer(s)"));
+        Error(vd, cat((int64_t)vd->names.size(), vd->results ? " targets with " : " name(s) with ",
+                      (int64_t)vd->inits.size(), vd->results ? " value(s)" : " initializer(s)"));
     for (size_t i = 0; i < vd->names.size(); i++) {
         auto d = MakeDef(i);
+        // For parallel multi-assign `a, b = x, y`, peek a simple non-linear fixed-size target's
+        // type without side effects so flexible literals (`a, b = 1, 2` on u8/u32/fields/slices) fit cleanly.
+        TypeExpr *hint = ann;
+        if (!hint && vd->results && !blockpos.empty()) {
+            auto blk = blockpos.back().block;
+            if (blk && i + 1 < blk->stmts.size()) {
+                if (auto asg = Is<Assign>(blk->stmts[i + 1])) {
+                    std::function<TypeExpr *(Node *)> peek_target = [&](Node *n) -> TypeExpr * {
+                        if (auto tid = Is<Ident>(n)) {
+                            auto tv = LookupVar(tid->name, tid->ns);
+                            if (!tv || !tv->type) return nullptr;
+                            auto tt = tv->narrowed ? tv->narrowed : tv->type;
+                            if (tt->lq || HoldsLinear(tt)) return nullptr;
+                            return IsPlainRef(tt) ? tt->ref->sub : tt;
+                        }
+                        if (auto dot = Is<Dot>(n)) {
+                            auto base = peek_target(dot->obj);
+                            if (!base) return nullptr;
+                            if (IsPlainRef(base)) base = base->ref->sub;
+                            if (base->kind != TY_STRUCT || !base->struc || !base->struc->st) return nullptr;
+                            auto st = base->struc->st;
+                            auto inst = base->struc->inst;
+                            for (size_t fi = 0; fi < st->fields.size(); fi++) {
+                                if (st->fields[fi].name != dot->name) continue;
+                                if (inst && fi < inst->ftypes.size()) return inst->ftypes[fi];
+                                if (!st->generics.empty()) return nullptr;
+                                return st->fields[fi].type;
+                            }
+                            return nullptr;
+                        }
+                        if (auto idx = Is<Index>(n)) {
+                            auto base = peek_target(idx->obj);
+                            if (!base) return nullptr;
+                            if (IsPlainRef(base)) base = base->ref->sub;
+                            if (base->kind == TY_ARRAY && base->arr) return base->arr->sub;
+                            if (base->kind == TY_SLICE) return base->sub;
+                            return nullptr;
+                        }
+                        return nullptr;
+                    };
+                    if (auto tt = peek_target(asg->lval)) {
+                        if (!tt->lq && !HoldsLinear(tt)) {
+                            tt = ast.PlainOf(tt);
+                            if (tt->kind != TY_GENERIC && !IsPendingArray(tt) &&
+                                !IsRefOrSlice(tt) && ClassOf(tt) == SC_FIXED)
+                                hint = tt;
+                        }
+                    }
+                }
+            }
+        }
         Val v;
         calls = frames[fi].cyclecalls;
         {
@@ -3887,7 +3938,7 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
                     Warn(vd->inits[i], cat("redundant &: ", ExprStr(refinit->child),
                                            " binds by reference without it (§4.1)"));
             } else {
-                v = CheckValue(vd->inits[i], ann, false, false, !ann);
+                v = CheckValue(vd->inits[i], hint, false, false, !hint);
                 // An un-annotated binding of a non-fixed lvalue is a
                 // reference to it (§4.1), like an untyped parameter's, and
                 // one of a reference to such a value is that reference,
@@ -4110,7 +4161,7 @@ GOOSE_IMPL void TypeCheck::CheckAssign(Assign *a) {
         if (r && r->resulttemp && r->type) {
             auto t = r->type;
             if (IsPlainRef(t) && ClassOf(t->ref->sub) != SC_FIXED)
-                Error(a, cat("result ", id->name.substr(id->name.find('#') + 1), " of the call is a "
+                Error(a, cat("value ", id->name.substr(id->name.find('#') + 1), " is a "
                              "reference to a value that is not fixed-size, which is not copied "
                              "implicitly (§4.1): bind it with `let`, and assign a copy(...) of it"));
             if (!IsRefOrSlice(t) && ClassOf(t) != SC_FIXED) {

@@ -639,3 +639,38 @@ fn main() {
                 (identifier)
                 (argument_list
                   (int_literal))))))))))
+
+========================================
+Parallel multi-assign
+========================================
+
+fn swap_and_set(a: i64&, b: i64&) {
+    a, b = b, a;
+    a, b = 1, 2
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (reference_type
+          (primitive_type)))
+      (parameter
+        (identifier)
+        (reference_type
+          (primitive_type))))
+    (block
+      (assignment_statement
+        (identifier)
+        (identifier)
+        (identifier)
+        (identifier))
+      (assignment_statement
+        (identifier)
+        (identifier)
+        (int_literal)
+        (int_literal)))))

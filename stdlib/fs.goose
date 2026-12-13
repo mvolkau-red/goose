@@ -280,3 +280,475 @@ fn each_file<F>(root: const u8[:], pattern: const u8[:] = "*") -> bool {
     };
     return true;
 }
+
+// ---- `.gitignore` Hierarchical Matcher & Parallel `d_type`-Aware Directory Walker ----
+
+// Matches a single path segment (no '/') against a glob supporting `*`, `?`, `[abc]`, `[!a-z]`.
+pure fn seg_glob_match(pat: const u8[:], text: const u8[:]) -> bool {
+    var pi:     i64 = 0;
+    var ti:     i64 = 0;
+    var star_p: i64 = -1;
+    var star_t: i64 = 0;
+    while ti < text.len {
+        if pi < pat.len && pat[pi] == '?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len && pat[pi] == '*' {
+            star_p = pi;
+            star_t = ti;
+            pi += 1;
+        } else if pi < pat.len && pat[pi] == '[' {
+            // Character class `[...]` / `[!...]`.
+            var q = pi + 1;
+            var neg = false;
+            if q < pat.len && (pat[q] == '!' || pat[q] == '^') {
+                neg = true;
+                q += 1;
+            }
+            var matched = false;
+            let ch = text[ti];
+            var first = true;
+            var closed = false;
+            while q < pat.len {
+                if pat[q] == ']' && !first {
+                    q += 1;
+                    closed = true;
+                    break;
+                }
+                first = false;
+                let lo = pat[q];
+                if q + 2 < pat.len && pat[q + 1] == '-' && pat[q + 2] != ']' {
+                    let hi = pat[q + 2];
+                    if ch >= lo && ch <= hi { matched = true; }
+                    q += 3;
+                } else {
+                    if ch == lo { matched = true; }
+                    q += 1;
+                }
+            }
+            if !closed {
+                // Malformed `[`: treat literally.
+                if ch == '[' {
+                    pi += 1;
+                    ti += 1;
+                } else if star_p >= 0 {
+                    pi = star_p + 1;
+                    star_t += 1;
+                    ti = star_t;
+                } else {
+                    return false;
+                }
+            } else {
+                let ok = if neg { !matched } else { matched };
+                if ok {
+                    pi = q;
+                    ti += 1;
+                } else if star_p >= 0 {
+                    pi = star_p + 1;
+                    star_t += 1;
+                    ti = star_t;
+                } else {
+                    return false;
+                }
+            }
+        } else if pi < pat.len && pat[pi] == '\\' && pi + 1 < pat.len {
+            if pat[pi + 1] == text[ti] {
+                pi += 2;
+                ti += 1;
+            } else if star_p >= 0 {
+                pi = star_p + 1;
+                star_t += 1;
+                ti = star_t;
+            } else {
+                return false;
+            }
+        } else if pi < pat.len && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if star_p >= 0 {
+            pi = star_p + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len && pat[pi] == '*' { pi += 1; }
+    return pi == pat.len;
+}
+
+// Path-aware glob matcher supporting `**/` (zero or more segments), `/**`, `*` (within segment),
+// `?`, and `[...]` classes.
+pure recursive fn path_glob_match(pat: const u8[:], path: const u8[:]) -> bool {
+    var pi: i64 = 0;
+    var ti: i64 = 0;
+    while pi < pat.len && ti < path.len {
+        // Check for a whole `**` path segment (`**` at end or `**/`).
+        if pat[pi] == '*' && pi + 1 < pat.len && pat[pi + 1] == '*' &&
+           (pi + 2 == pat.len || pat[pi + 2] == '/') {
+            var pnext = pi + 2;
+            while pnext < pat.len && pat[pnext] == '/' {
+                pnext += 1;
+                // Collapse consecutive `**/` segments to prevent exponential backtracking.
+                if pnext + 1 < pat.len && pat[pnext] == '*' && pat[pnext + 1] == '*' &&
+                   (pnext + 2 == pat.len || pat[pnext + 2] == '/') {
+                    pnext += 2;
+                } else {
+                    break;
+                }
+            }
+            if pnext >= pat.len { return true; }
+            // Try matching remainder at current position or after any `/` in `path`.
+            if path_glob_match(pat[pnext..], path[ti..]) { return true; }
+            var k = ti;
+            while k < path.len {
+                if path[k] == '/' {
+                    if path_glob_match(pat[pnext..], path[k + 1..]) { return true; }
+                }
+                k += 1;
+            }
+            return false;
+        }
+        // Extract one segment of `pat` and one segment of `path`.
+        var pe = pi;
+        while pe < pat.len && pat[pe] != '/' { pe += 1; }
+        var te = ti;
+        while te < path.len && path[te] != '/' { te += 1; }
+        if !seg_glob_match(pat[pi..pe], path[ti..te]) { return false; }
+        pi = if pe < pat.len { pe + 1 } else { pe };
+        ti = if te < path.len { te + 1 } else { te };
+        if (pe < pat.len) != (te < path.len) { return false; }
+    }
+    while pi < pat.len && pat[pi] == '*' && pi + 1 < pat.len && pat[pi + 1] == '*' &&
+          (pi + 2 == pat.len || pat[pi + 2] == '/') {
+        pi += 2;
+        if pi < pat.len && pat[pi] == '/' { pi += 1; }
+    }
+    return pi == pat.len && ti == path.len;
+}
+
+struct IgnoreRule {
+    pat_off:   i32  = 0,
+    pat_len:   i32  = 0,
+    dir_off:   i32  = 0,
+    dir_len:   i32  = 0,
+    neg:       bool = false,
+    dir_only:  bool = false,
+    has_slash: bool = false,
+}
+
+root struct GitIgnore {
+    text:  u8[>..],
+    rules: IgnoreRule[>..],
+}
+
+// Parses `.gitignore` / `.ignore` content scoped to `base_dir` (normalized with `/`, no trailing `/`).
+fn ignore_add_content(gi: GitIgnore&, base_dir: const u8[:], content: const u8[:]) {
+    var norm_dir_off: i32 = 0;
+    var norm_dir_len: i32 = 0;
+    var s = base_dir;
+    while s.len > 0 && is_sep(s[s.len - 1]) { s = s[..s.len - 1]; }
+    if s.len >= 2 && s[0] == '.' && is_sep(s[1]) { s = s[2..]; }
+    if s.len > 0 && s != "." {
+        norm_dir_off = gi.text.len as! i32;
+        for b in s { gi.text.push(if b == '\\' { '/' } else { b }); }
+        norm_dir_len = (gi.text.len as! i32) - norm_dir_off;
+    }
+
+    var lp: i64 = 0;
+    while lp < content.len {
+        var le = lp;
+        while le < content.len && content[le] != '\n' { le += 1; }
+        var line = content[lp..le];
+        lp = if le < content.len { le + 1 } else { le };
+        if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1]; }
+        // Trim unescaped trailing spaces.
+        while line.len > 0 && (line[line.len - 1] == ' ' || line[line.len - 1] == '\t') {
+            if line.len >= 2 && line[line.len - 2] == '\\' { break; }
+            line = line[..line.len - 1];
+        }
+        if line.len == 0 || line[0] == '#' { continue; }
+
+        var neg = false;
+        if line[0] == '!' {
+            neg = true;
+            line = line[1..];
+        } else if line.len >= 2 && line[0] == '\\' && (line[1] == '#' || line[1] == '!') {
+            line = line[1..];
+        }
+        if line.len == 0 { continue; }
+
+        var dir_only = false;
+        if line[line.len - 1] == '/' {
+            dir_only = true;
+            line = line[..line.len - 1];
+        }
+        if line.len == 0 { continue; }
+
+        var has_slash = false;
+        if line[0] == '/' {
+            has_slash = true;
+            line = line[1..];
+        }
+        if line.len == 0 { continue; }
+        for b in line {
+            if b == '/' { has_slash = true; break; }
+        }
+
+        let pat_off = gi.text.len as! i32;
+        gi.text.append(line);
+        gi.rules.push(IgnoreRule {
+            pat_off:   pat_off,
+            pat_len:   line.len as! i32,
+            dir_off:   norm_dir_off,
+            dir_len:   norm_dir_len,
+            neg:       neg,
+            dir_only:  dir_only,
+            has_slash: has_slash,
+        });
+    }
+}
+
+fn ignore_load_dir(gi: GitIgnore&, rel_dir: const u8[:], full_dir: const u8[:],
+                   scratch: u8[>..]&) {
+    var p: u8[>..] = [];
+    join(p, full_dir, ".gitignore");
+    scratch.clear();
+    if read_file(p[..], scratch) { ignore_add_content(gi, rel_dir, scratch[..]); }
+    p.clear();
+    join(p, full_dir, ".ignore");
+    scratch.clear();
+    if read_file(p[..], scratch) { ignore_add_content(gi, rel_dir, scratch[..]); }
+}
+
+pure fn is_ignored_norm(gi: const GitIgnore&, rel_path: const u8[:], is_dir: bool) -> bool {
+    let rel = if rel_path.len >= 2 && rel_path[0] == '.' && rel_path[1] == '/' { rel_path[2..] } else { rel_path };
+    let bn = base(rel);
+    var ignored = false;
+    for i in 0..gi.rules.len {
+        let r = gi.rules[i];
+        if r.dir_only && !is_dir { continue; }
+        let d = gi.text[r.dir_off..r.dir_off + r.dir_len];
+        if r.dir_len > 0 && (rel.len <= d.len || rel[..d.len] != d || rel[d.len] != '/') { continue; }
+        let sub = if r.dir_len > 0 { rel[d.len + 1..] } else { rel };
+        let pat = gi.text[r.pat_off..r.pat_off + r.pat_len];
+        let hit = if r.has_slash { path_glob_match(pat, sub) } else { seg_glob_match(pat, bn) };
+        if hit { ignored = !r.neg; }
+    }
+    return ignored;
+}
+
+// Evaluates hierarchical `.gitignore` rules on `rel_path` (normalizes `\` -> `/` on Windows).
+fn is_ignored(gi: const GitIgnore&, rel_path: const u8[:], is_dir: bool) -> bool {
+    if find_byte(rel_path, '\\') < 0 { return is_ignored_norm(gi, rel_path, is_dir); }
+    var norm: u8[>..] = [];
+    for b in rel_path { norm.push(if b == '\\' { '/' } else { b }); }
+    return is_ignored_norm(gi, norm[..], is_dir);
+}
+
+struct WalkOpts {
+    respect_gitignore: bool = true,
+    include_hidden:    bool = false,
+    include_dirs:      bool = false,
+    include_files:     bool = true,
+    include_symlinks:  bool = false,
+    max_depth:         i64  = -1, // -1 = unlimited
+}
+
+// Flat compact path arena (zero per-path heap allocations).
+root struct PathArena {
+    text:  u8[>..],
+    offs:  i64[>..],
+    lens:  i32[>..],
+    kinds: u8[>..],
+}
+
+pure fn arena_path(a: const PathArena&, i: i64) -> const u8[:] {
+    let off = a.offs[i];
+    return a.text[off..off + a.lens[i]];
+}
+
+fn arena_push(a: PathArena&, kind: u8, path: const u8[:]) {
+    a.offs.push(a.text.len);
+    a.lens.push(path.len as! i32);
+    a.kinds.push(kind);
+    a.text.append(path);
+}
+
+struct DirTask {
+    full_off: i32,
+    full_len: i32,
+    rel_off:  i32,
+    rel_len:  i32,
+    depth:    i32,
+    rule_end: i32, // marker >= 0 means exit frame (pop rules to `rule_end`)
+}
+
+// Decodes the next non-filtered `<kind><name>\0` entry from `read_dir_fast` output `raw`.
+// Updates `pos`; returns `kind, name_start, name_end` (`kind == 0` at EOF).
+fn next_fast_entry(raw: const u8[:], pos: i64&, opts: WalkOpts) -> u8, i64, i64 {
+    while pos < raw.len {
+        let kind = raw[pos];
+        pos += 1;
+        let ns = pos;
+        while pos < raw.len && raw[pos] != 0 { pos += 1; }
+        let ne = pos;
+        if pos < raw.len { pos += 1; }
+        if ne <= ns { continue; }
+        let name = raw[ns..ne];
+        if !opts.include_hidden && name[0] == '.' { continue; }
+        if opts.respect_gitignore && kind == 'd' && name == ".git" { continue; }
+        return kind, ns, ne;
+    }
+    return 0, 0, 0;
+}
+
+// Fast iterative DFS subtree walk appending `<kind><path>\0` records into `out`.
+// Returns `false` only if the initial root `read_dir_fast` call fails.
+fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
+                    base_gi: const GitIgnore&, opts: WalkOpts, out: u8[>..]&) -> bool {
+    var gi = GitIgnore { .. };
+    if opts.respect_gitignore {
+        gi.text.append(base_gi.text[..]);
+        for i in 0..base_gi.rules.len { gi.rules.push(base_gi.rules[i]); }
+    }
+
+    var pbuf:  u8[>..]      = [];
+    var stack: DirTask[>..] = [];
+    let foff = pbuf.len as! i32;
+    pbuf.append(root_full);
+    let roff = pbuf.len as! i32;
+    pbuf.append(root_rel);
+    stack.push(DirTask {
+        full_off: foff,
+        full_len: root_full.len as! i32,
+        rel_off:  roff,
+        rel_len:  root_rel.len as! i32,
+        depth:    start_depth as! i32,
+        rule_end: -1,
+    });
+
+    var cur_full: u8[>..] = [];
+    var cur_rel:  u8[>..] = [];
+    var raw:      u8[>..] = [];
+    var scratch:  u8[>..] = [];
+    var child_f:  u8[>..] = [];
+    var child_r:  u8[>..] = [];
+
+    var first_dir = true;
+    while stack.len > 0 {
+        let task = stack.pop();
+        if task.rule_end >= 0 {
+            gi.rules.resize(task.rule_end, IgnoreRule { .. });
+            gi.text.resize(task.full_off, 0);
+            continue;
+        }
+        let is_root_dir = first_dir;
+        first_dir = false;
+        cur_full.clear();
+        cur_full.append(pbuf[task.full_off..task.full_off + task.full_len]);
+        cur_rel.clear();
+        cur_rel.append(pbuf[task.rel_off..task.rel_off + task.rel_len]);
+        // Reclaim popped path text immediately so `pbuf` stays O(depth), never O(total_dirs).
+        pbuf.resize(task.full_off, 0);
+
+        let saved_rules = gi.rules.len as! i32;
+        let saved_text = gi.text.len as! i32;
+        if opts.respect_gitignore {
+            ignore_load_dir(gi, cur_rel[..], cur_full[..], scratch);
+            if gi.rules.len > saved_rules {
+                stack.push(DirTask {
+                    full_off: saved_text,
+                    full_len: 0,
+                    rel_off:  0,
+                    rel_len:  0,
+                    depth:    0,
+                    rule_end: saved_rules,
+                });
+            } else if gi.text.len > saved_text {
+                gi.text.resize(saved_text, 0);
+            }
+        }
+
+        raw.clear();
+        if !read_dir_fast(cur_full[..], raw) {
+            if is_root_dir { return false; }
+            continue;
+        }
+        let next_depth = task.depth + 1;
+        var pos: i64 = 0;
+        loop {
+            let kind, ns, ne = next_fast_entry(raw[..], pos, opts);
+            if kind == 0 { break; }
+            let name = raw[ns..ne];
+
+            child_f.clear();
+            join(child_f, cur_full[..], name);
+            child_r.clear();
+            if cur_rel.len == 0 { child_r.append(name); }
+            else { join(child_r, cur_rel[..], name); }
+
+            let is_d = kind == 'd';
+            if opts.respect_gitignore && is_ignored(gi, child_r[..], is_d) { continue; }
+
+            if is_d {
+                if opts.include_dirs {
+                    out.push('d');
+                    out.append(child_f[..]);
+                    out.push(0);
+                }
+                if opts.max_depth < 0 || next_depth < opts.max_depth {
+                    let cf_off = pbuf.len as! i32;
+                    pbuf.append(child_f[..]);
+                    let cr_off = pbuf.len as! i32;
+                    pbuf.append(child_r[..]);
+                    stack.push(DirTask {
+                        full_off: cf_off,
+                        full_len: child_f.len as! i32,
+                        rel_off:  cr_off,
+                        rel_len:  child_r.len as! i32,
+                        depth:    next_depth,
+                        rule_end: -1,
+                    });
+                }
+            } else if kind == 'f' {
+                if opts.include_files {
+                    out.push('f');
+                    out.append(child_f[..]);
+                    out.push(0);
+                }
+            } else if kind == 'l' {
+                if opts.include_symlinks {
+                    out.push('l');
+                    out.append(child_f[..]);
+                    out.push(0);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn append_packed_entries(buf: const u8[:], out: PathArena&) {
+    var bp: i64 = 0;
+    while bp < buf.len {
+        let k = buf[bp];
+        bp += 1;
+        let s = bp;
+        while bp < buf.len && buf[bp] != 0 { bp += 1; }
+        if bp > s { arena_push(out, k, buf[s..bp]); }
+        if bp < buf.len { bp += 1; }
+    }
+}
+
+// Single-threaded fast `d_type`-aware directory walker (zero `thread_fn` overhead;
+// for multi-threaded walking over large trees, use `fs_par::walk_parallel`).
+fn walk_fast(root: const u8[:], opts: WalkOpts, out: PathArena&) -> bool {
+    if !is_dir(root) { return false; }
+    if opts.max_depth == 0 { return true; }
+    var root_gi = GitIgnore { .. };
+    var local_out: u8[>..] = [];
+    if !walk_subtree_dfs(root, "", 0, root_gi, opts, local_out) { return false; }
+    append_packed_entries(local_out[..], out);
+    return true;
+}

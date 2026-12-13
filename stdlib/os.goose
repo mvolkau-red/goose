@@ -38,6 +38,13 @@ extern fn delete_dir(path: const u8[:]) -> bool = "gs_os_remove_dir";     // an 
 extern fn list_dir(path: const u8[:], out: u8[>..]&) -> bool = "gs_os_list_dir";
 // Same, with each line prefixed by "d " (directory) or "f " (non-directory).
 extern fn list_dir_kinds(path: const u8[:], out: u8[>..]&) -> bool = "gs_os_list_dir_kinds";
+// Unsorted zero-alloc directory scan: appends `<kind><name>\0` (`d`/`f`/`l`/`o`) using
+// `getdents64` (Linux) / `FindFirstFileExW(FindExInfoBasic)` (Windows).
+extern fn read_dir_fast(path: const u8[:], out: u8[>..]&) -> bool = "gs_os_read_dir_fast";
+// Single-directory disk-usage scan: appends child dir names (`name\0`), aggregates regular-file
+// apparent/disk bytes & count, and appends 32B `(u64 dev, u64 ino, i64 bytes, i64 disk)` hardlink records.
+extern fn read_dir_du(path: const u8[:], dirs_out: u8[>..]&, bytes_out: i64&, disk_out: i64&,
+                      files_out: i64&, hardlinks_out: u8[>..]&) -> bool = "gs_os_read_dir_du";
 extern fn temp_dir(out: u8[>..]&) -> bool = "gs_os_temp_dir";
 fn temp_dir() -> u8[>..], bool {
     var out: u8[>..] = [];

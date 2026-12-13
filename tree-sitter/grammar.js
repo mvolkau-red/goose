@@ -595,11 +595,11 @@ module.exports = grammar({
 
     empty_statement: _ => ';',
 
-    // `a, b = f();` takes a call's results.
+    // `a, b = f();` takes a call's results; `a, b = x, y;` parallel multi-assign.
     assignment_statement: $ => seq(
       sep1(field('left', $._value_expression), ','),
       field('operator', choice(...ASSIGNMENT_OPERATORS)),
-      field('right', $._expression),
+      sep1(field('right', $._expression), ','),
       $._semi,
     ),
 

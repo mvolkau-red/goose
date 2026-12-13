@@ -4645,35 +4645,36 @@ struct Parser {
         return Finish(New<Defer>(line, body));
     }
 
-    // `a, b = f();` assigns a call's results to places that exist (§7.1),
-    // as `{ let r1, r2 = f(); a = r1; b = r2; }` does: the call runs first,
-    // then each target is assigned in order. The results' names cannot be
-    // written, so nothing else sees them, and the dump writes the statement
-    // back as it was (Block::Dump). `first` is the first target, followed
-    // by the comma.
+    // `a, b = f();` or `a, b = x, y;` assigns a call's results or comma-separated
+    // expressions to places that exist (§7.1), as `{ let r1, r2 = ...; a = r1; b = r2; }`
+    // does: all RHS expressions run first into temps, then each target is assigned in order
+    // (so `a, b = b, a` swaps cleanly). The results' names cannot be written, so nothing else
+    // sees them, and the dump writes the statement back as it was (Block::Dump). `first` is
+    // the first target, followed by the comma.
     Node *ParseMultiAssign(Node *first, Line line) {
         vector<Node *> targets = { first };
         while (IsNext(T_COMMA)) targets.push_back(ParseExpr());
         switch (lex.tok) {
             case T_DOTASSIGN: case T_PLUSEQ: case T_MINUSEQ: case T_MULEQ: case T_DIVEQ:
             case T_MODEQ: case T_ANDEQ: case T_OREQ: case T_XOREQ: case T_SHLEQ: case T_SHREQ:
-                Error(cat("several targets take a call's results with `=` alone, not `",
+                Error(cat("several targets take values with `=` alone, not `",
                           TokStr(), "` (§7.1)"));
             default: break;
         }
         if (lex.tok != T_ASSIGN)
-            Error("several values exist only in `return a, b;` and in a call's results,"
-                  " so a block or branch cannot end in `a, b`: return from each branch"
+            Error("several values exist only in `return a, b;`, `a, b = x, y;`, and in a call's"
+                  " results, so a block or branch cannot end in `a, b`: return from each branch"
                   " instead (§7.1)");
         lex.Next();
-        auto rhs = ParseExpr();
+        vector<Node *> rhss = { ParseExpr() };
+        while (IsNext(T_COMMA)) rhss.push_back(ParseExpr());
         ExpectSemi("assignment statement");
         auto b = Finish(New<Block>(line));
         auto vd = Finish(New<VarDecl>(line, false));
         vd->results = true;
         for (size_t i = 0; i < targets.size(); i++)
             vd->names.push_back(ast.Intern(cat("result#", i + 1)));
-        vd->inits.push_back(rhs);
+        vd->inits = std::move(rhss);
         b->stmts.push_back(vd);
         for (size_t i = 0; i < targets.size(); i++)
             b->stmts.push_back(Finish(New<Assign>(line, T_ASSIGN, targets[i],

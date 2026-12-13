@@ -33,7 +33,7 @@
 4. **Control flow & expressions**:
    - `let x = 1;` (immutable), `var x: i64 = 0;` (mutable). Optional semicolons on block-ended statements.
    - `if cond { a } else { b }` and `match x { 0 => a, _ => b }` are expressions.
-   - Multi-return: `fn f() -> i64, bool { return 42, true; }` called via `let v, ok = f();`. Discard with `let _ = expr;`.
+   - Multi-return & parallel multi-assign: `fn f() -> i64, bool { return 42, true; }` called via `let v, ok = f();`; parallel swap/assign `a, b = b, a;` / `lot.bid, lot.uid = amt, uid;` evaluates all RHS before assigning targets. Discard with `let _ = expr;`.
    - Integer casts: `x as u32` (widening/checked), `x as! u64` (explicit narrowing/unchecked escape, tracked by `--verdict`).
    - **No function-value fields/arrays**: Goose functions are not first-class storable pointers; use generic `<F>` parameters or ADL overloads (`::spec_step(cur, em)`).
    - **Recursion hygiene (§7.8)**: Mark recursive functions `recursive fn`; never leave a non-fixed local (`u8[>..]`, `i64[>..]`) live across a recursive call (end its `{ ... }` scope first or use a global/caller-owned scratch buffer).

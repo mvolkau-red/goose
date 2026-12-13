@@ -3582,7 +3582,9 @@ fn main() {
 A function declares its results after `->`, several of them separated by
 commas. Several results are a calling convention, not a tuple type: a
 call in a single-value context yields the first, `let a, b = f();`
-binds them all, `x, xs[i] = f();` assigns them to places that exist, and
+binds them all, `x, xs[i] = f();` assigns them to places that exist,
+`a, b = x, y;` evaluates every right-hand expression before assigning each
+target in order (so `a, b = b, a;` swaps without a temporary), and
 `return f()` forwards all of them. By convention, a trailing `bool` or error
 value indicates whether the other results are valid.
 

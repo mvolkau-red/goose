@@ -6042,6 +6042,9 @@ GS_API uint8_t gs_os_is_dir(sl_u8 path);
 GS_API uint8_t gs_os_remove_dir(sl_u8 path);
 GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out);
 GS_API uint8_t gs_os_list_dir_kinds(sl_u8 path, gs_rref out);
+GS_API uint8_t gs_os_read_dir_fast(sl_u8 path, gs_rref out);
+GS_API uint8_t gs_os_read_dir_du(sl_u8 path, gs_rref dirs_out, int64_t *bytes_out,
+                                 int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
 GS_API uint8_t gs_os_temp_dir(gs_rref out);
 GS_API uint8_t gs_os_cwd(gs_rref out);
 GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t timeout_ms,
@@ -6143,6 +6146,9 @@ R"GSRT(#include <limits.h>
 #endif
 #if defined(__APPLE__) || defined(__linux__)
 #include <sys/random.h>
+#endif
+#ifdef __linux__
+#include <sys/syscall.h>
 #endif
 #endif
 
@@ -6544,6 +6550,31 @@ static int gs_os_names_put(gs_os_names *ns, gs_rref out) {
 }
 
 )GSRT"
+R"GSRT(#ifdef _WIN32
+/* Opens a Windows directory wildcard scan (`FindFirstFileExW(FindExInfoBasic)` when available).
+   Sets `*empty_dir = 1` when the directory exists and is simply empty (`ERROR_FILE_NOT_FOUND`). */
+static HANDLE gs_os_win_find_first(gs_os_char *p, int n, WIN32_FIND_DATAW *e, int *empty_dir) {
+    *empty_dir = 0;
+    int dirlen = n;
+    if (p[n - 1] != '/' && p[n - 1] != '\\' && p[n - 1] != ':') p[n++] = '\\';
+    p[n++] = '*';
+    p[n] = 0;
+    #if defined(FIND_FIRST_EX_LARGE_FETCH)
+        HANDLE h = FindFirstFileExW(p, FindExInfoBasic, e, FindExSearchNameMatch, NULL,
+                                    FIND_FIRST_EX_LARGE_FETCH);
+    #else
+        HANDLE h = FindFirstFileW(p, e);
+    #endif
+    if (h == INVALID_HANDLE_VALUE) {
+        int empty = GetLastError() == ERROR_FILE_NOT_FOUND;
+        p[dirlen] = 0;
+        if (empty && gs_os_kind(p) == 2) *empty_dir = 1;
+    }
+    return h;
+}
+#endif
+
+)GSRT"
 R"GSRT(/* Appends the name of every entry of a directory but "." and "..", sorted
    so that a listing does not depend on the file system; when `with_kinds` is
    set, each line is prefixed with "d " (directory) or "f " (non-directory). */
@@ -6554,17 +6585,10 @@ static uint8_t gs_os_list_dir_impl(sl_u8 path, gs_rref out, int with_kinds) {
     gs_os_names ns = { 0 };
     int ok = 1;
 #ifdef _WIN32
-    int dirlen = n;
-    if (p[n - 1] != '/' && p[n - 1] != '\\' && p[n - 1] != ':') p[n++] = '\\';
-    p[n++] = '*';
-    p[n] = 0;
     WIN32_FIND_DATAW e;
-    HANDLE h = FindFirstFileW(p, &e);
-    if (h == INVALID_HANDLE_VALUE) {
-        int empty = GetLastError() == ERROR_FILE_NOT_FOUND;
-        p[dirlen] = 0;
-        return empty && gs_os_kind(p) == 2;
-    }
+    int empty_dir = 0;
+    HANDLE h = gs_os_win_find_first(p, n, &e, &empty_dir);
+    if (h == INVALID_HANDLE_VALUE) return (uint8_t)empty_dir;
     do {
         const wchar_t *w = e.cFileName;
         if (w[0] == '.' && (!w[1] || (w[1] == '.' && !w[2]))) continue;
@@ -6631,6 +6655,249 @@ static uint8_t gs_os_list_dir_impl(sl_u8 path, gs_rref out, int with_kinds) {
 )GSRT"
 R"GSRT(GS_API uint8_t gs_os_list_dir(sl_u8 path, gs_rref out) { return gs_os_list_dir_impl(path, out, 0); }
 GS_API uint8_t gs_os_list_dir_kinds(sl_u8 path, gs_rref out) { return gs_os_list_dir_impl(path, out, 1); }
+
+)GSRT"
+R"GSRT(/* Unsorted zero-alloc directory scan appending `<kind><name>\0` directly into `out`.
+   `<kind>` is `'d'` (directory), `'f'` (regular file), `'l'` (symlink/reparse), or `'o'` (other).
+   Uses raw Linux `getdents64` (32 KiB stack buf) and Windows `FindFirstFileExW(FindExInfoBasic)`. */
+GS_API uint8_t gs_os_read_dir_fast(sl_u8 path, gs_rref out) {
+    gs_os_char p[GS_OS_PATH_MAX + 2];
+    int n = gs_os_native(path, p);
+    if (n <= 0) return 0;
+#ifdef _WIN32
+    WIN32_FIND_DATAW e;
+    int empty_dir = 0;
+    HANDLE h = gs_os_win_find_first(p, n, &e, &empty_dir);
+    if (h == INVALID_HANDLE_VALUE) return (uint8_t)empty_dir;
+    do {
+        const wchar_t *w = e.cFileName;
+        if (w[0] == '.' && (!w[1] || (w[1] == '.' && !w[2]))) continue;
+        char rec[1028];
+        DWORD attr = e.dwFileAttributes;
+        rec[0] = (attr & FILE_ATTRIBUTE_REPARSE_POINT) ? 'l'
+               : (attr & FILE_ATTRIBUTE_DIRECTORY)     ? 'd' : 'f';
+        int k = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, rec + 1,
+                                    (int)(sizeof rec - 1), NULL, NULL);
+        if (k > 1) gs_bld_append(out, rec, k + 1); /* includes kind byte + trailing NUL */
+    } while (FindNextFileW(h, &e));
+    int ok = GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(h);
+    return (uint8_t)(ok ? 1 : 0);
+#elif defined(__linux__) && defined(SYS_getdents64)
+    int fd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[32768];
+    int ok = 1;
+    for (;;) {
+        long nr = syscall(SYS_getdents64, fd, buf, (size_t)sizeof buf);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (nr == 0) break;
+        for (long off = 0; off + 20 <= nr; ) {
+            uint16_t reclen = 0;
+            memcpy(&reclen, buf + off + 16, sizeof reclen);
+            if (reclen < 20 || off + (long)reclen > nr) { ok = 0; break; }
+            uint8_t d_type = (uint8_t)buf[off + 18];
+            const char *w = buf + off + 19;
+            size_t max_w = (size_t)(reclen - 19);
+            size_t wl = strnlen(w, max_w);
+            off += (long)reclen;
+            if (wl == 0 || wl >= max_w) continue;
+            if (w[0] == '.' && (wl == 1 || (wl == 2 && w[1] == '.'))) continue;
+            char kind = 'o';
+            if (d_type == DT_REG) kind = 'f';
+            else if (d_type == DT_DIR) kind = 'd';
+            else if (d_type == DT_LNK) kind = 'l';
+            else if (d_type == DT_UNKNOWN) {
+                struct stat st;
+                if (fstatat(fd, w, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    if (S_ISREG(st.st_mode)) kind = 'f';
+                    else if (S_ISDIR(st.st_mode)) kind = 'd';
+                    else if (S_ISLNK(st.st_mode)) kind = 'l';
+                }
+            }
+            gs_bld_append(out, &kind, 1);
+            gs_bld_append(out, w, (int64_t)(wl + 1)); /* includes trailing NUL */
+        }
+        if (!ok) break;
+    }
+    close(fd);
+    return (uint8_t)ok;
+#else
+    DIR *d = opendir(p);
+    if (!d) return 0;
+    int ok = 1;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) { ok = errno == 0; break; }
+        const char *w = e->d_name;
+        if (w[0] == '.' && (!w[1] || (w[1] == '.' && !w[2]))) continue;
+        char kind = 'o';
+        int need_stat = 1;
+        #ifdef DT_DIR
+            if (e->d_type == DT_REG) { kind = 'f'; need_stat = 0; }
+            else if (e->d_type == DT_DIR) { kind = 'd'; need_stat = 0; }
+            else if (e->d_type == DT_LNK) { kind = 'l'; need_stat = 0; }
+            else if (e->d_type != DT_UNKNOWN) { need_stat = 0; }
+        #endif
+        if (need_stat) {
+            char full[GS_OS_PATH_MAX];
+            int m = snprintf(full, sizeof full, "%s/%s", p, w);
+            struct stat st;
+            if (m > 0 && m < (int)sizeof full && lstat(full, &st) == 0) {
+                if (S_ISREG(st.st_mode)) kind = 'f';
+                else if (S_ISDIR(st.st_mode)) kind = 'd';
+                else if (S_ISLNK(st.st_mode)) kind = 'l';
+            }
+        }
+        size_t wl = strlen(w);
+        gs_bld_append(out, &kind, 1);
+        gs_bld_append(out, w, (int64_t)(wl + 1));
+    }
+    closedir(d);
+    return (uint8_t)ok;
+#endif
+}
+
+)GSRT"
+R"GSRT(/* Single-directory disk-usage scan: appends child directory names (`name\0`) to `dirs_out`,
+   accumulates non-hardlinked regular file bytes/disk-bytes/count, and appends exact 32-byte
+   records (`u64 dev, u64 ino, i64 bytes, i64 disk`) to `hardlinks_out` for `st_nlink > 1`. */
+#ifndef _WIN32
+static void gs_os_du_account_reg(const struct stat *st, int64_t *tot_b, int64_t *tot_d,
+                                 int64_t *tot_f, gs_rref hardlinks_out) {
+    int64_t sz = st->st_size > 0 ? (int64_t)st->st_size : 0;
+    int64_t dk = st->st_blocks > 0 ? (int64_t)st->st_blocks * 512 : 0;
+    if (st->st_nlink > 1) {
+        uint64_t rec[4];
+        rec[0] = (uint64_t)st->st_dev;
+        rec[1] = (uint64_t)st->st_ino;
+        rec[2] = (uint64_t)sz;
+        rec[3] = (uint64_t)dk;
+        gs_bld_append(hardlinks_out, (const char *)rec, (int64_t)sizeof rec);
+    } else {
+        *tot_b += sz;
+        *tot_d += dk;
+        *tot_f += 1;
+    }
+}
+#endif
+GS_API uint8_t gs_os_read_dir_du(sl_u8 path, gs_rref dirs_out, int64_t *bytes_out,
+                                 int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out) {
+    *bytes_out = 0;
+    *disk_out = 0;
+    *files_out = 0;
+    gs_os_char p[GS_OS_PATH_MAX + 2];
+    int n = gs_os_native(path, p);
+    if (n <= 0) return 0;
+#ifdef _WIN32
+    (void)hardlinks_out;
+    WIN32_FIND_DATAW e;
+    int empty_dir = 0;
+    HANDLE h = gs_os_win_find_first(p, n, &e, &empty_dir);
+    if (h == INVALID_HANDLE_VALUE) return (uint8_t)empty_dir;
+    int64_t tot_b = 0, tot_d = 0, tot_f = 0;
+    do {
+        const wchar_t *w = e.cFileName;
+        if (w[0] == '.' && (!w[1] || (w[1] == '.' && !w[2]))) continue;
+        DWORD attr = e.dwFileAttributes;
+        if (attr & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+            char name[1028];
+            int k = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, name,
+                                        (int)sizeof name, NULL, NULL);
+            if (k > 1) gs_bld_append(dirs_out, name, k); /* includes NUL */
+        } else {
+            uint64_t usz = ((uint64_t)e.nFileSizeHigh << 32) | (uint64_t)e.nFileSizeLow;
+            uint64_t udk = (usz > UINT64_MAX - 4095) ? usz : ((usz + 4095) & ~(uint64_t)4095);
+            tot_b += (int64_t)usz;
+            tot_d += (int64_t)udk;
+            tot_f += 1;
+        }
+    } while (FindNextFileW(h, &e));
+    int ok = GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(h);
+    *bytes_out = tot_b;
+    *disk_out = tot_d;
+    *files_out = tot_f;
+    return (uint8_t)(ok ? 1 : 0);
+#elif defined(__linux__) && defined(SYS_getdents64)
+    int fd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[32768];
+    int64_t tot_b = 0, tot_d = 0, tot_f = 0;
+    int ok = 1;
+    for (;;) {
+        long nr = syscall(SYS_getdents64, fd, buf, (size_t)sizeof buf);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (nr == 0) break;
+        for (long off = 0; off + 20 <= nr; ) {
+            uint16_t reclen = 0;
+            memcpy(&reclen, buf + off + 16, sizeof reclen);
+            if (reclen < 20 || off + (long)reclen > nr) { ok = 0; break; }
+            uint8_t d_type = (uint8_t)buf[off + 18];
+            const char *w = buf + off + 19;
+            size_t max_w = (size_t)(reclen - 19);
+            size_t wl = strnlen(w, max_w);
+            off += (long)reclen;
+            if (wl == 0 || wl >= max_w) continue;
+            if (w[0] == '.' && (wl == 1 || (wl == 2 && w[1] == '.'))) continue;
+            if (d_type == DT_DIR) {
+                gs_bld_append(dirs_out, w, (int64_t)(wl + 1));
+                continue;
+            }
+            if (d_type != DT_REG && d_type != DT_UNKNOWN) continue;
+            struct stat st;
+            if (fstatat(fd, w, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                gs_bld_append(dirs_out, w, (int64_t)(wl + 1));
+            } else if (S_ISREG(st.st_mode)) {
+                gs_os_du_account_reg(&st, &tot_b, &tot_d, &tot_f, hardlinks_out);
+            }
+        }
+        if (!ok) break;
+    }
+    close(fd);
+    *bytes_out = tot_b;
+    *disk_out = tot_d;
+    *files_out = tot_f;
+    return (uint8_t)ok;
+#else
+    DIR *d = opendir(p);
+    if (!d) return 0;
+    int64_t tot_b = 0, tot_d = 0, tot_f = 0;
+    int ok = 1;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) { ok = errno == 0; break; }
+        const char *w = e->d_name;
+        if (w[0] == '.' && (!w[1] || (w[1] == '.' && !w[2]))) continue;
+        char full[GS_OS_PATH_MAX];
+        int m = snprintf(full, sizeof full, "%s/%s", p, w);
+        struct stat st;
+        if (m <= 0 || m >= (int)sizeof full || lstat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            gs_bld_append(dirs_out, w, (int64_t)(strlen(w) + 1));
+        } else if (S_ISREG(st.st_mode)) {
+            gs_os_du_account_reg(&st, &tot_b, &tot_d, &tot_f, hardlinks_out);
+        }
+    }
+    closedir(d);
+    *bytes_out = tot_b;
+    *disk_out = tot_d;
+    *files_out = tot_f;
+    return (uint8_t)ok;
+#endif
+}
 
 )GSRT"
 R"GSRT(GS_API uint8_t gs_os_temp_dir(gs_rref out) {

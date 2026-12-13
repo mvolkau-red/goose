@@ -1,0 +1,160 @@
+# Gfork Performance & Benchmark Ledger
+
+> **Status**: Authoritative cross-subsystem performance tracker through **Phase 31D** (`HEAD` synced with upstream `aardappel/goose` `a8de9df3`).
+> **Standing Maintenance Rule**: Whenever a phase affects runtime speed, throughput, latency, memory (RSS), binary size, or compile/verification speed, this document **and** PR #1 **must** be updated in the same commit with **both absolute measurements AND exact win/loss factors (`×` / `%`)** on quiet, uncontended runs.
+> **Companion Guides**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Phases 31–36 Roadmap](design/followup_plan_phases31_plus.md)
+
+---
+
+## 0. Measurement Standards & Test Hardware
+
+- **Host Environment**: Windows 11 (Clang + Z3 4.15+, `nvcuda.dll`) & WSL2 Ubuntu 26.04 Linux `6.18.58` (12 cores, GCC 15.2 / Clang 21 / Z3 4.13.3 / Zig 0.17.1, `/usr/lib/wsl/lib/libcuda.so.1`, `oha 1.16.0`).
+- **GPU**: NVIDIA GeForce GTX 1050 Ti Max-Q (`sm_61`, 6 SMs, 49,152 B SMEM/block, 112 GB/s theoretical GDDR5 peak), zero CUDA SDK installed.
+- **Methodology**: Idle CPU, pinned cores for network load tests (`taskset -c 0-3` server / `4-11` loader), warm medians / best-of-3 after warmup, byte-exact parity assertions verified on every suite, and `stdlib/prof.goose --baseline` JSON regression tracking.
+
+---
+
+## 1. Core Language Benchmark Suite vs C++ & Safe Rust (`bench/summary.md`)
+
+16-benchmark whole-process suite (large sizes, geometric mean across `bintrees`, `blur`, `calc`, `graph`, `interp`, `lru`, `particles`, `push`, `records`, `respond`, `scene`, `sexp`, `strlist`, `sum`, `tree`, `words` — see [bench/summary.md](../bench/summary.md) & [bench/results.md](../bench/results.md)):
+
+| Comparison Tier (16 Benchmarks, Geo-Mean) | Goose Speedup (MSVC / Clang) | Goose Peak-RAM Advantage | Highlight Wins & Honest Near-Ties |
+| --- | ---: | ---: | --- |
+| **vs Idiomatic C++** | **3.51× / 3.54× faster** | **1.95× less RAM** | Compact variable-mode inline storage (`sexp` **5.04×** less RAM; `bintrees` 204 vs 407 ms) |
+| **vs Expert C++** | **1.24× / 1.26× faster** | **1.32× less RAM** | `checkfree fn bfs` CSR graph: 617 ms vs C++ 761 ms (**1.23×**) |
+| **vs Best Safe Rust** | **1.13× / 1.19× faster** | **1.25× less RAM** | `records` **2.02–2.26×** faster on **3.98×** less RAM; `interp` **1.29–1.41×** on **2.04×** less RAM; `graph` CSR **1.16–1.32×**; `respond` DTO 491 vs 1,338 ms (**2.73×**). Honest near-ties/losses: `calc` 481–491 vs 436 ms, `lru` loses MSVC / wins Clang (`2,068` vs `2,249` ms). |
+
+---
+
+## 2. HTTP Dragrace & RealWorld Conduit (`bench/fourneau/README.md`)
+
+### 2.1 WSL2 Linux — Goose Fourneau Phase 30 (4w `io_ring`) vs `fourneau-zig` (4 shards `io_uring`)
+Built with `goose build --release --cpu=x86-64-v3 --lto=thin` (bounds-checked + BCE) vs `fourneau-zig` (`ReleaseSafe x86-64-v3`), 2s warmup + 5s measured, **100.0% HTTP 200/201**, byte-exact parity (`/catalog` 8,700 B, `/sse` 988 B, official Conduit `GET /api/articles` **6,873 B**).
+
+| Workload / Metric | **Goose Fourneau P30** | **`fourneau-zig`** | Goose / Zig (Δ) | p50 / p99 (Goose vs Zig) | Why |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Plaintext h2c** (`32c × 8s`) | **532,180 req/s** *(1.12× vs P26A)* | 420,167 req/s | **1.27×** (+26.7%) | **468 / 803** vs 574 / 1,523 µs *(p99 **1.90×** lower)* | Completion `io_ring` + `PBUF_RING` + single-pass `H2Req` + Huffman + `--release --lto=thin` |
+| **Catalog H1** (`256c`, 8.7 KB) | **145,937 req/s** *(1.14× vs P26A)* | 82,239 req/s | **1.77×** (+77.5%) | **1,683 / 3,090** vs 2,917 / 5,780 µs *(p99 **1.87×** lower)* | Compiled `#html` + AVX2 `LUT_HTML` + `--release --cpu=x86-64-v3 --lto=thin` + linked `SEND→RECV` |
+| **SSE Datastar H1** (`128c`, 988 B) | **239,499 req/s** *(1.14× vs P26A)* | 149,264 req/s | **1.60×** (+60.5%) | **541 / 1,156** vs 871 / 1,598 µs *(p99 **1.38×** lower)* | Single-pass `linear ChunkPort` + `dispatch.goose` O(1) word-switch + `SEND→RECV` |
+| **Plaintext H1** (`256c`) | 303,929 req/s *(1.09× vs P26A)* | **310,949 req/s** | 0.98× (-2.3%) | 800 / **1,788** vs **761** / 2,226 µs *(p99 **1.24×** lower)* | Inline SWAR `find_crlf`/`parse_request`, `const`-specialized worker *(P35C `CQE_SKIP`/`SEND_ZC` target >1.0×)* |
+| **Echo 4 KiB H1** (`256c`) | 236,669 req/s *(1.20× vs P26A)* | **242,689 req/s** | 0.98× (-2.5%) | 1,032 / 2,596 vs **1,013 / 2,586 µs** | 8 KiB `PBUF_RING` single-RECV + single-FFI `ior_rx_consume` + `SEND→RECV` |
+| **Churn close H1** (`64c`) | 47,341 req/s *(1.24× vs P26A)* | **48,908 req/s** | 0.97× (-3.2%) | 1,370 / 2,137 vs **1,337 / 2,033 µs** | Multishot `ACCEPT_DIRECT` + linked `SEND→CLOSE` direct-slot teardown |
+| **Conduit `GET /api/articles/:slug`** (`64c`) | **97,950 req/s** | 47,200 req/s | **2.08×** (+107.5%) | **619 / 1,383** vs 1,259 / 3,036 µs *(p99 **2.20×** lower)* | O(1) `SQLITE_PREPARE_PERSISTENT` `reg_stmt`, zero-alloc `lookup_uid`, zero-copy `r.json(200)` |
+| **Conduit `POST /:slug/favorite`** (`16c`) | **24,516 req/s** | 12,633 req/s | **1.94×** (+94.1%) | **180 / 8,532** vs 344 / 19,241 µs *(p99 **2.26×** lower)* | Persistent `BEGIN IMMEDIATE`/`COMMIT` + `5000ms busy_timeout` + zero-alloc auth |
+| **Conduit `POST /:slug/comments`** (`16c`) | **16,979 req/s** | 10,206 req/s | **1.66×** (+66.4%) | **257 / 18,729** vs 454 / 33,897 µs *(p99 **1.81×** lower)* | Streaming `json::reader` + `RETURNING id, created_at` + zero-copy `r.json(200)` |
+| **Conduit `GET /api/articles`** (`64c`, 20 rows) | 26,614 req/s *(auth: 25,056)* | **27,315 req/s** *(auth: 27,722)* | 0.97× (-2.6%) | 2,249 / **5,437** vs **2,116** / 5,472 µs | Single-query `EXISTS` (0 N+1), byte-exact 6,873 B *(90%+ inside SQLite → P34C `GforkRecords` target 5–8×)* |
+| **TLS 1.3 + H2 + kTLS** (Plain / Catalog) | **455,209** / **123,486 req/s** | — | **1.08× vs Zig h2c / 1.50× vs Zig H1** | 550 / 988 µs · 1,972 / 3,879 µs | Runtime `dlopen("libssl.so.3")` + ALPN `h2` + `SSL_OP_ENABLE_KTLS` |
+| **Binary size / App LOC** (`server.goose`) | **2.2 MiB** / **78 LOC** (15 routes) | 18 MiB / — | **8.18× smaller** / **7.76×** vs pre-P24 | — | `#platform web`, `dispatch.goose`, `linear WebRes`, `#!web::*`, `.{...}`, `$for`/`$do` |
+
+### 2.2 Windows 11 — 4-Worker IOCP vs Legacy 1-Worker `WSAPoll` (`compare.goose --scale 2 --full-verify`)
+
+| Workload | Legacy `WSAPoll` (1w) | **`windows-iocp` (4w)** | Win Factor |
+| --- | ---: | ---: | ---: |
+| **Plaintext H1** | 35,423 req/s | **75,953 req/s** | **2.14×** |
+| **Echo 4 KiB** | 32,274 req/s | **70,428 req/s** | **2.18×** |
+| **Templates (`/catalog`)** | 23,392 req/s | **61,932 req/s** | **2.65×** |
+| **SSE Datastar** | 34,755 req/s | **55,036 req/s** | **1.58×** |
+| **Churn Close** | 424 req/s | **774 req/s** | **1.83×** |
+| **Conduit Read** | 6,152 req/s | **19,281 req/s** | **3.13×** |
+| **Conduit Write (1c / 8c)** | 4,186 / 10,614 req/s | **6,707 / 13,194 req/s** | **1.60× / 1.24×** |
+
+---
+
+## 3. Compiler Speed, Resident Dev & Build Profiles (`bench/compile_cost.goose`)
+
+| Benchmark | Prior / Baseline | Current Measured | Win Factor | Why |
+| --- | ---: | ---: | ---: | --- |
+| **96k-LOC Resident Dev 1-fn Edit (WSL2 ext4)** | 27A: 1,603 ms · 27D 1-edit: 718.1 ms | **45.3 ms** *(scan=1.6, **ptc=0.3, cg=0.3**, cc=20.2, link=22.9)* | **21.03×** vs cold (**15.85×** vs 27D, **35.4×** vs 27A) | `ResidentDevSession` interface-hash + single-spec recheck/emit + 1-shard `libtcc` link |
+| **96k-LOC Resident Dev 1-fn Edit (Windows)** | 27A: 2,064 ms · 27D 1-edit: 746.3 ms | **77.1 ms** *(scan=33.7, **ptc=0.1, cg=0.2**, cc=19.5, link=23.1)* | **12.83×** vs cold (**9.68×** vs 27D, **26.8×** vs 27A) | Same single-spec incremental frontend + native Windows PE32+ `libtcc` shard re-link |
+| **`tools/tla/tlc.goose` Resident Dev 1-fn Edit** | Cold: 550.1 ms WSL2 / 311.9 ms Win | **32.9 ms** WSL2 · **34.2 ms** Win | **16.73×** WSL2 / **9.11×** Win | Unchanged-interface fast path skips whole-program parse/tc/opt/cg |
+| **96k-LOC warm `--fast --no-z3` (WSL2 / Win)** | Pre-27A: 2,042 ms · 27A: 1,603 / 2,064 ms | **633.1 ms** WSL2 (`152k LOC/s`) · **651.6 ms** Win (`147k LOC/s`) | **2.53–3.17×** vs 27A (**3.23×** vs Pre-27A) | Parallel parse/CodeGen + zero-copy single-ref `sf->body` borrow + warm `libtcc` shard cache |
+| **96k-LOC Peak RSS (`--fast --no-z3`)** | Pre-27A: 426.4 MB · 27D: 339.9 / 321.9 MB | **264.4 MB** WSL2 · **237.4 MB** Win | **1.61–1.80× less RAM** vs Pre-27A (**1.29–1.36×** vs 27D) | Zero-copy single-ref AST borrow + 8 B `LazyVec` + canonical `TypeExpr *` interning |
+| **`tools/tla/tlc.goose` warm `--fast`** | 27A: 809 ms WSL2 | **501.4 ms** WSL2 (`59.6 MB`) · **315.1 ms** Win (`58.7 MB`) | **1.61×** WSL2 vs 27A | Direct `TCC_OUTPUT_EXE` (`0.0 ms` link) + warm shard cache |
+| **`goose_in_goose` (14 files) `--fast`** | `-O2 --no-shards`: 4,606 ms · 27A: 422 ms | **179.3 ms** WSL2 (`48.5 MB`) · **177.6 ms** Win (`46.4 MB`) | **2.35×** vs 27A (**25.7×** vs `-O2 --no-shards`) | Direct `TCC_OUTPUT_EXE` + parallel parse/codegen |
+| **`tla2goose.goose` cold `-O2` (WSL2 GCC 15.2)** | `--no-shards`: 14.15 s | **6.28 s** (18 shards) | **2.25× faster** (-55.6%) | Auto action-group sub-sharding + parallel GCC + `@objs.rsp` |
+| **Compiler self-build (`-O3`, GCC 15.2)** | 1 TU: 148.0 s clean / 145.0 s edit | **67.9 s** clean / **1.55–19.7 s** edit | **2.18×** clean · **7.4–93.5×** incremental | 15 modular `tu_*.cpp` + CMake PCH + out-of-line `runtime_inline.cpp` |
+| **Phase 31D `--profile checked` Runtime** | `--debug` (`-O0` + `GS_DEBUG`) | **`--profile checked`** (`-O3` + `GS_DEBUG` + contracts ON) | **23.0× faster** than `--debug` | Keeps full runtime overflow/bounds/contract traps at `-O3` speed for VOPR/Jepsen chaos |
+
+---
+
+## 4. TLA+ Model Checker, Native `@spec` & Z3 Verification (`tools/tla/`)
+
+| Benchmark / Suite | Baseline / Reference | Goose Result | Factor (`×` / Δ) | Why |
+| --- | ---: | ---: | ---: | --- |
+| **External TLC Parity Corpus (94 cfgs, 1w)** | Java TLC: **74 min** (`4,440 s`) | **93/94 exact** *(94th = PlusCal via `pcal.goose`)* · Interp **390 s** · Compiled **38 s** *(cold 330 s; `auto` 105–122 s)* | **11.4×** interp · **116.8×** compiled · **36–42×** `auto` vs TLC | Tier-2 flat-slot codegen (`SH_ATOM`/`SH_MASK`/`SH_ARR`), `rt_setup_table` (**27.0×** faster build) |
+| **Large Tier-2 Specs (Refinement / Sym / Induct)** | TLC 1w: 27m 7s / 5m 41s / 5m 56s | Compiled 1w/8w: **6.2 / 2.0 s** · **5.2 / 1.6 s** · **6.2 / 5.7 s** | **262–814×** (Refin) · **65.6–213×** (Sym) · **57.4×** (Induct) vs TLC | Direct-slot `hook_sym_fp` + orbit remix (**32.4×**) + compiled `Init` |
+| **Phase 31C `tla2goose --lift` (`io_ring.tla`, 716k states)** | `tlc --exact` interpreter | **965 ms** (bit-exact 716,086 states) | **12.3× faster** vs `tlc --exact` | Native Goose `@spec` compiled directly via `--release` |
+| **`fourneau_conn.tla` (163,965 distinct / 814k gen)** | 1 worker: 196 ms / 25.4 MiB | 8 workers: **102 ms** / **31.7 MiB** | **1.92× faster** · **1.25× RSS** (+6.3 MiB for +7w) | Owner-sharded BFS + `SHARD_BATCH=64` + workers spawned before `hook_init()` |
+| **Internal Specs (`addressed_queues` · 65k bitmask)** | `tlc.exe`: 649 ms · 239 ms | Tier-2: **159 ms** · **71 ms** (1w) → **29 ms** (4w) | **4.08×** · **3.37× (1w) / 8.24× (4w)** *(36M trans/s)* | 64-bit `pack64_fast` + owner-sharded BFS |
+| **Phase 29A / 31B Z3 `--tla-prove` (Spacer CHC + k-ind)** | Unbounded / millions-state BFS | **Proved safe in milliseconds** (BFS skipped) | **∞×** on unbounded safety specs | Single-`Z3_context` Arrays/Sets/Records + Houdini k-ind + CTI + BMC + Spacer |
+| **`tlc.wasm` (`wasm32-wasi`, Node v24 WASI)** | `par_pool.tla` (335 distinct states) | **20 ms** (`parse 12 + search 8 ms`), **3.0 MiB** `.wasm` | Zero-install browser/WASI checker | `zig cc 0.17.1` cross-compile + `#if TARGET_OS != "wasi"` |
+| **`test/tla_ci.goose` Suite** | — | **19/19 PASS** (incl. 716k `io_ring.tla`, 20k `gpu_stream.tla`, 7 seeded faults) | 100% pass | Continuous formal CI gate on Win + WSL2 |
+
+---
+
+## 5. Verified GPU Compute — Live GTX 1050 Ti `sm_61` (`bench/gpu/README.md`)
+
+All kernels written in pure Goose (`#gpu::kernel` / Z3 `@monoid`), statically proven abortfree + race-free, lowered directly to PTX 6.0 (`sm_61`, 112 GB/s theoretical GDDR5 peak) via zero-SDK `nvcuda.dll` / `libcuda.so.1`.
+
+| Workload | CPU Baseline (Win / WSL2) | GPU Kernel-Only (Win / WSL2) | GPU Kernel vs CPU | GPU E2E w/ PCIe (Win / WSL2) | GPU E2E vs CPU | Why |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **Phase 31C GPU Exact BFS** (`16.78M` states, 253 lvls, 0 coll.) | Exact CPU: `1.88` / `1.51 Mstates/s` | **`94.90` / `93.42 Mstates/s`** *(176.8 / 179.6 ms)* | **50.5× / 61.9×** | **`82.84` / `70.79 Mstates/s`** *(202.5 / 237.0 ms)* | **44.1× / 46.9×** | VRAM-resident 256 MiB `u64` exact seen-table + double-buffered frontiers (0 per-level PCIe state copies) |
+| **SAXPY 8M `f32`** (12 B/elem) | `par`: 4.011 / 3.966 ms | **1.020 / 1.018 ms** (**`98.7–98.9 GB/s`**) | **3.93× / 3.90×** | 52.86 / 82.27 ms | 0.076× / 0.048× *(PCIe)* | Reaches **88.3% peak GDDR5**; single-pass 12 B/elem is PCIe-bound |
+| **Mandelbrot 1024×1024** (256-iter, 0 err) | `par`: 53.09 / 49.16 ms | **1.132 / 1.109 ms** | **46.92× / 44.34×** | **4.265 / 5.344 ms** | **12.45× / 9.20×** | High ALU intensity amortizes PCIe D2H completely; 0 pixel mismatches |
+| **Z3 `@monoid(0)` Reduce 8M `u32`** | `par`: 1.893 / 1.396 ms *(1T: 2.170 / 3.337)* | **0.406 / 0.403 ms** (**`82.6–83.2 GB/s`**) | **4.66× / 3.46×** *(1T: **5.34× / 8.27×**)* | **1.226** / 2.666 ms *(+4B D2H)* | **1.54×** Win / 0.52× WSL2 | Z3 commutativity proof enables coalesced grid-stride + sequential SMEM tree (**4.45×** vs naive) |
+
+---
+
+## 6. SIMD / SWAR Runtime & Stdlib Kernels
+
+| Kernel | Scalar / Prior Baseline | Optimized Result | Factor (`×` / Δ) | Why |
+| --- | ---: | ---: | ---: | --- |
+| **`valid_utf8` (`gs_valid_utf8`)** | 943 MB/s | **6,597 MB/s (6.60 GB/s)** | **7.00×** (+600%) | Keiser–Lemire 3-table SIMD (`pshufb` / `vqtbl1q_u8`) + 16 B ASCII skip |
+| **AVX2 `search.goose` — HTML (`LUT_HTML`, 16 MiB)** | P12 SSE2: 781–829 MB/s | Win Clang: **12.0 GB/s** · WSL2 GCC: **9.55 GB/s** | **14.5–15.4×** vs SSE2 | Runtime-CPUID 32 B AVX2 `gs_html_escape_scan_avx2` + exhaustive 0..256 LUT proof |
+| **AVX2 `search.goose` — JSON (`LUT_JSON_ESC`, 16 MiB)** | P14–21 SWAR: 3.5–4.9 GB/s | Win Clang: **16.0 GB/s** · WSL2 GCC: **7.79 GB/s** | **3.3–4.6×** vs SWAR | 32 B AVX2 nibble LUT + inline 8 B SWAR short-key fast path |
+| **AVX2 `search.goose` — CSV (`LUT_CSV`, 16 MiB)** | P0 `scan_tape`: 3.10 GB/s *(pre-P0: 1.50)* | Win Clang: **13.5 GB/s** · WSL2 GCC: **7.93 GB/s** | **4.36×** vs P0 (**9.01×** vs pre-P0) | 32 B AVX2 `gs_scan_mask64_tables_avx2` wired into `stdlib/csv.goose` |
+| **`base64::{encode,decode}_url`** | 71 ms *(2-pass + temp allocs)* | **20 ms** *(0 temp allocs)* | **3.55×** (-71.8%) | Single-pass `simd fn` with RFC 4648 §3.5 canonical trailing-bit check |
+| **`std::parse_uint`** *(+ `parse_int` / `parse_flt`)* | 81 ms *(9 / 11 ms)* | **32 ms** *(7 / 9 ms; raw ~5.3 GB/s)* | **2.53×** *(1.29× / 1.22×)* | Shared SWAR 8-digit `parse_dec_u64` + Eisel–Lemire `gs_f64_from_bits` |
+| **`byte_mask64` / `from_byte_set` / `bits::count`** | Scalar / non-POPCNT | **3.95 GB/s** · **~10.8 GB/s** | **6.43×** (`from_byte_set`) · **3.45×** (`bits::count`) | `-march=x86-64-v2` hardware `popcnt`/`pshufb` + AVX2 block masks |
+| **Core Stdlib Benchmarks** | Prior stdlib / `std::sort` | `http::parse_request` **5.40M req/s** · `radix_sort` **4.0× AOT / 6.3× JIT** · `stable_sort` **2.2–5×** · Schubfach **21×** · SwissTable `dictionary` **1.6–3.8×** / **2.35× less RAM** | See column | SWAR parser, constant-byte-skipping LSD radix, fluxsort, Schubfach, 5–9 B/slot `soa` SwissTable |
+
+---
+
+## 7. Phase 32 Pure-Goose Agent CLI Suite vs Fastest Rust / C / Blood-Class Competitors *(ACTIVE — Stage 32C Closing Gate)*
+
+All 5 tools are **100% pure Goose** (`--release --cpu=x86-64-v3 --lto=thin`, 0 C deps, 0 `unsafe`, Z3/BCE-verified inner loops). Stage 32C runs head-to-head WSL2 + Windows benchmarks (`bench/cli/` via `stdlib/prof.goose --baseline`) against the **fastest state-of-the-art Rust, C/C++, and published Blood reference tools**, fills the measured numbers below, and publishes the comparative table to PR #1:
+
+| Gfork Tool | Fastest Competitors (Installed Live + Blood Reference) | Target Exit Gates (Speed · RSS · Stripped Size) | Measured WSL2 (ms / `×` / RSS / Size) | Measured Win11 (ms / `×` / RSS / Size) |
+| --- | --- | --- | --- | --- |
+| **`ggrep`** | **`ripgrep` (`rg`, Rust)**, **`ugrep` (C++ SIMD + native `.zst`/`.gz`)**, Blood `bgrep` *(ref: 1.15–1.99× vs `rg`, 3.26× `-z` `.zst`, 2.45 MB)* | **≥ 1.15×** `rg` literal · **≥ 2.5×** `rg -z` (`.zst`/`.gz` in-proc) · competitive w/ `ugrep` · smaller stripped binary than `rg` | *Pending Stage 32C* | *Pending Stage 32C* |
+| **`gfd`** | **`fd` (Rust)**, **`bfs` (C async BFS)**, Blood `bfd` *(ref: 1.55–2.40× vs `fd`, 3.58× less RAM, 1.66 MiB)* | **≥ 1.5×** `fd` · competitive w/ `bfs` · **≥ 2.5× less RAM** than `fd` · <2 MiB stripped | *Pending Stage 32C* | *Pending Stage 32C* |
+| **`gdu`** | **`dua` (Rust rayon)**, **`dust` (Rust)**, GNU **`du`**, Blood `bdu` *(ref: 7.16× vs `du`, 1.12× vs `dua`, 12.6× less RAM vs `dust`)* | **≥ 5×** `du` · **≥ 1.1×** `dua` · **≥ 10× less RAM** than `dust` | *Pending Stage 32C* | *Pending Stage 32C* |
+| **`gjq`** | **`jaq` (Rust)**, **`jq` (C)**, **`gojq`**, Blood `bjq` *(ref: 7.28–14.96× vs `jaq`, 13.3–30.0× vs `jq` on 22.7 MB NDJSON)* | **≥ 12×** `jq` · **≥ 5×** `jaq` on 20+ MB NDJSON via zero-DOM AVX2 `16 GB/s` JSON scanner | *Pending Stage 32C* | *Pending Stage 32C* |
+| **`gawk`** | **`frawk` (Rust/LLVM)**, **`mawk` (C bytecode)**, **`gawk`**, **`goawk`**, Blood `bawk` *(ref: 3.04× vs fastest traditional awk)* | **≥ 2.5×** `gawk`/`mawk` · competitive w/ `frawk` on field/regex workloads | *Pending Stage 32C* | *Pending Stage 32C* |
+
+---
+
+## 8. Upcoming Storage, Reactive CQRS & OLAP Targets *(Phases 34–35)*
+
+| Workload | Baseline | Projected Gfork Target | Primary Mechanical Driver |
+| --- | ---: | ---: | --- |
+| **Conduit `GET /api/articles`** (6,873 B) | Goose+SQLite 26.6k / Zig 27.3k req/s | **150k – 220k req/s** (**5.6 – 8.3×**) | `GforkRecords` lock-free MVCC `soa` + O(1) `fav_count` + zero SQL/FFI |
+| **Conduit `GET /:slug`** | Goose+SQLite 98.0k / Zig 47.2k req/s | **195k – 260k req/s** (**2.0–2.7×** SQLite / **4.1–5.5×** Zig) | 1-probe SwissTable + zero-copy arena → `json::format_string` |
+| **Conduit `POST /favorite` & `/comments`** | Goose+SQLite 24.5k / 17.0k req/s | **70k–115k** / **55k–90k req/s** (**2.9–5.3×**) | `GforkCore` `io_ring` `O_DIRECT` group-commit WAL |
+| **Datastar Fat-Morph SSE (`live_grid` / `live_auction`)** | Uncompressed HTML / Go+NATS JetStream | **100:1–200:1** wire compression · **10k+** SSE tabs in <3 MiB binary | `GforkCore` WAL watch + Noria-lite 1-render fan-out + sliding-window Zstd |
+| **10M-Row Filter + GroupBy OLAP (`GforkColumns`)** | SQLite ~850 ms | CPU `par for` **~18 ms** (**47×**) · GPU VRAM **~1.8 ms** (**470×**) | 2,048-row `soa` morsels + zone maps + AVX2 + VRAM `#gpu::kernel` `@monoid` |
+
+---
+
+## 9. Reproducibility Index (All Benchmark Harnesses in `bench/`)
+
+| Harness Path | Subsystem | Quick Command |
+| --- | --- | --- |
+| `bench/run_bench.py` (`bench/summary.md`) | 16-benchmark C++ & Safe Rust language suite | `python3 bench/run_bench.py` |
+| `bench/fourneau/run_fourneau_zig_wsl.sh` | WSL2 HTTP Dragrace + Conduit vs `fourneau-zig` | `GOOSE_BIN=/home/dadhi/fourneau_goose30 WARMUP=2s DURATION=5s bash bench/fourneau/run_fourneau_zig_wsl.sh` |
+| `bench/fourneau/compare.goose` | Windows 11 4w IOCP vs legacy `WSAPoll` | `goose run bench/fourneau/compare.goose -- --scale 2 --full-verify` |
+| `bench/compile_cost.goose` | Cold/warm compiler throughput & Peak RSS | `goose run bench/compile_cost.goose -- --telemetry` |
+| `goose dev --bench-edit <file>` | Resident Dev single-function edit latency | `goose dev --bench-edit tools/tla/tlc.goose` |
+| `bench/gpu/bench_gpu.goose` & `gpu_bfs_bench.goose` | Live GTX 1050 Ti SAXPY, Mandelbrot, `@monoid` Reduce & GPU Exact BFS | `goose build --release bench/gpu/gpu_bfs_bench.goose -o gpu_bfs_bench && ./gpu_bfs_bench` |
+| `bench/cli/` *(Stage 32C)* | Pure-Goose `ggrep`/`gfd`/`gdu`/`gjq`/`gawk` vs fastest Rust/C/Blood rivals | `goose run bench/cli/compare.goose` |
+| `bench/plb/`, `bench/plb2/`, `bench/bddicken/`, `bench/kostya*` | Upstream cross-language microbenchmarks | See individual directory `README.md` |
