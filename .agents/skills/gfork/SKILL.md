@@ -24,6 +24,7 @@ Always pair this skill with [ponytails](../ponytails/SKILL.md) (read it before c
 4. **Dogfood formalization & verification.** Cover state machines with TLA+ specs (`docs/design/*.tla`, wired into `test/tla_ci.goose` with non-vacuous `\* @sometimes` checks), prove algebraic/bounds/invariant properties with Z3 (`requires`/`ensures`/`sealed struct invariant`/`@monoid`), and enforce protocols statically with `linear` + `sealed`.
 5. **No stale back-compat layers.** Gfork has no public version lock yet — drop obsolete wrappers, dead code, and indirect adapters cleanly.
 6. **Runtime header sync.** Any edit to `src/runtime/*.h` MUST immediately run `.\build_win\goose.exe --gen-runtime-header` (or WSL2 `goose --gen-runtime-header`) so `src/runtime_inline.cpp` stays bit-for-bit in sync before rebuilding.
+7. **Write idiomatic, compact Gfork — use what the language gives you.** Avoid Go/C ceremony: prefer `?` / `? { ... }` / `? return` / `??` over `let v, ok = ...; if !ok { ... }`, optional semicolons at newline, `fn f() = expr`, `.{ ... }` structural records, bare `.Variant`, `x is .Some(v)`, `const` type inference, `let a, b = x, y` (and parallel `a, b = x, y` multi-assign once landed), `#for`/`#if`/`#assert`/`#requires`, and `$for`/`$if`/`$do` templates. Never artificially cram multiple statements onto one line with `;` (e.g. `a = 1; b = 2;`) — give each statement its own line or use multi-target assignment (`a, b = 1, 2`).
 
 ---
 
@@ -78,7 +79,7 @@ All of the following must pass before committing:
 - **WSL2**: `phase30_verify`, `tla_ci` (**19/19** using `/home/dadhi/tlc_27c`), `phase29a_verify`, `phase29b_verify`, and `PYTHONPATH=scripts:test python3 test/format.py /home/dadhi/goose_wsl_unity/goose`.
 
 ### 7. Docs, PR #1, Clean, Commit & Push
-- Update active roadmap doc ([docs/design/followup_plan_phases31_plus.md](../../../docs/design/followup_plan_phases31_plus.md)), [docs/fork_changes.md](../../../docs/fork_changes.md), subsystem READMEs ([bench/fourneau/README.md](../../../bench/fourneau/README.md), [bench/gpu/README.md](../../../bench/gpu/README.md)), and [HANDOVER.md](../../../HANDOVER.md) with measured numbers and `×` factors.
+- Update active roadmap doc ([docs/design/followup_plan_phases31_plus.md](../../../docs/design/followup_plan_phases31_plus.md)), living coverage references ([docs/gfork_cli_flags.md](../../../docs/gfork_cli_flags.md), [docs/gfork_comptime.md](../../../docs/gfork_comptime.md), [docs/gfork_verification_and_formal.md](../../../docs/gfork_verification_and_formal.md) whenever CLI/comptime/verification changes), [docs/fork_changes.md](../../../docs/fork_changes.md), subsystem READMEs ([bench/fourneau/README.md](../../../bench/fourneau/README.md), [bench/gpu/README.md](../../../bench/gpu/README.md)), and [HANDOVER.md](../../../HANDOVER.md) with measured numbers and `×` factors.
 - Update **PR #1** description (`gh pr edit 1 --body-file ...`) — verify **0 corrupted UTF-8 bytes** (`BAD_CHARS=0`, no U+FFFD or C1 controls `0x80..0x9F`) before editing!
 - Delete all temporary `.work/` and `comptime-generated/` directories before committing; verify spotless `git status --short`.
 - Commit cleanly on `fork` and push `git push origin fork`.
