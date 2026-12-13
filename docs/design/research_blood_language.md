@@ -3,7 +3,7 @@
 **Date**: 2026-12-12  
 **Subject**: Blood (`blood-lang.org` · `github.com/anomalyco/blood` · `github.com/jkindrix/blood`)  
 **License**: MIT  
-**Related Roadmap**: [Follow-Up Roadmap (Phases 31–35 — Phase 35)](followup_plan_phases31_plus.md)
+**Related Roadmap**: [Follow-Up Roadmap (Phases 31–36 — Phases 32 & 36)](followup_plan_phases31_plus.md)
 
 > [!IMPORTANT]
 > Blood is a pre-release, research-driven safe systems language. All published application benchmarks below come from **first-party author benchmarks** on `blood-lang.org` (primarily Apple M5 Max, 18 cores, warm medians). Independent third-party suites (e.g., Computer Language Benchmarks Game, TechEmpower) do not yet include Blood.
@@ -129,12 +129,12 @@ Blood's primary public performance evidence is its dogfooded CLI replacement sui
 | **Memory Safety** | MVS + escape analysis + 128-bit generational refs (Tier 0–3) | Value semantics + `linear` types + Z3/BCE proofs + `sealed` witnesses | Affine borrow checker + lifetimes + `unsafe` | Generational refs + regions | Manual (safety checks in Debug/ReleaseSafe) |
 | **Pointer Size (Heap Ref)** | 128-bit (Tier 3) / 64-bit (Tier 0 stack) | 64-bit / value slices (`ptr+len`) | 64-bit (128-bit for slices/trait objs) | 128-bit generational | 64-bit |
 | **`unsafe` Escape Hatch** | None (0 `unsafe`) | Explicit `extern fn` (with Z3 contracts) | Yes (`unsafe {}`) | Explicit `unsafe` FFI | Unchecked by default |
-| **Side-Effect Tracking** | Algebraic effects (`perform`/`resume`, `needs`/`fails`) | `pure fn`, `coro fn`, linear ports (Phase 35B `effects<F>()`) | None (traits / `async`) | None | Explicit allocators / Io interfaces |
+| **Side-Effect Tracking** | Algebraic effects (`perform`/`resume`, `needs`/`fails`) | `pure fn`, `coro fn`, linear ports (Phase 36B `effects<F>()`) | None (traits / `async`) | None | Explicit allocators / Io interfaces |
 | **Compile-Time Verification** | Refinement types | Z3 SMT + Spacer CHC + k-induction + TLA+ model checker | Type/borrow checker | Region/gen checks | `comptime` asserts |
 | **Backend** | LLVM 18+ (native & Wasm) | C transpiler (`--release`/`--lto`/`--pgo`) + vendored `libtcc` (`--fast`) + direct PTX/SPIR-V | LLVM / Cranelift | LLVM | Self-hosted + LLVM |
-| **Incremental Dev Speed** | Content-addressed BLAKE3/SQLite store (ms rechecks) | Resident dev compiler (`33–45 ms` warm 1-fn edit on `tlc`/96k LOC) + Phase 35A `GforkKV` BLAKE3 AST/proof store | Incremental crate/CGU cache (seconds) | LLVM per-module | Incremental self-hosted backend |
+| **Incremental Dev Speed** | Content-addressed BLAKE3/SQLite store (ms rechecks) | Resident dev compiler (`33–45 ms` warm 1-fn edit on `tlc`/96k LOC) + Phase 36A `GforkKV` BLAKE3 AST/proof store | Incremental crate/CGU cache (seconds) | LLVM per-module | Incremental self-hosted backend |
 
-### Key Takeaways Worth Watching (and Direct Synergies with Phase 35)
-1. **Content-addressed definition hashing (BLAKE3 + DB) for incremental checking/testing:** Blood's strongest developer-experience innovation is caching typecheck and test verdicts *per definition hash*, not per file. Gfork's Phase 29B resident dev compiler already achieves `33–45 ms` single-function edits; **Phase 35A** (`GforkKV` BLAKE3-256 semantic AST/proof/object store) directly captures this win without abandoning plain `.goose` files in git.
-2. **In-process decompression & streaming zero-DOM pipelines beat incumbent Rust/C tools even in 100% safe code:** `bgrep` and `bjq` prove that avoiding subprocess spawns, C FFI transitions, and DOM materialization outweighs any minor safety-check tax by an order of magnitude — directly validating Gfork's Phase 26–30 strategy (pure-Goose AVX2/SWAR `search.goose`, zero-copy streaming `json`/`csv`/`http`, and eliminating short-span FFI calls).
+### Key Takeaways Worth Watching (and Direct Synergies with Phases 32 & 36)
+1. **Content-addressed definition hashing (BLAKE3 + DB) for incremental checking/testing:** Blood's strongest developer-experience innovation is caching typecheck and test verdicts *per definition hash*, not per file. Gfork's Phase 29B resident dev compiler already achieves `33–45 ms` single-function edits; **Phase 36A** (`GforkKV` BLAKE3-256 semantic AST/proof/object store) directly captures this win without abandoning plain `.goose` files in git.
+2. **In-process decompression & streaming zero-DOM pipelines beat incumbent Rust/C tools even in 100% safe code:** `bgrep` and `bjq` prove that avoiding subprocess spawns, C FFI transitions, and DOM materialization outweighs any minor safety-check tax by an order of magnitude — directly materialized in **Phase 32** (`tools/cli/{ggrep,gfd,gdu,gjq,gawk}.goose` + `stdlib/regex.goose` + `stdlib/zstd.goose`) so coding agents immediately benefit from faster search/file/JSON/text CLI tooling while dogfooding Gfork's AVX2/SWAR stdlib end-to-end.
 3. **128-bit generational pointers vs. value semantics + `linear` / `slot_pool`:** Blood's Tier 3 generational pointers cost 2× pointer RAM and 1–2 cycles/deref (15–20 cycles for atomic 128-bit ops) on pointer-heavy graphs — whereas value semantics + explicit `slot_pool` with generational handles (as Gfork uses in `ConnSlot` and `web_rt`) keeps pointers 64-bit/32-bit-indexed and cache-line-dense (`49 B` per connection) without paying 128-bit fat-pointer overhead globally.
