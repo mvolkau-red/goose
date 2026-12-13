@@ -1073,14 +1073,21 @@ fn write<T>(out: u8[>..]&, v: T&) {
 }
 
 // Zero-alloc JSON object serializer for any struct value (works on rvalues with zero boilerplate).
+// Struct field identifiers `N` are valid ASCII identifiers (`[A-Za-z0-9_]+`) known at compile time,
+// so keys append directly with zero runtime escape-scanning or `format_key` overhead.
 fn write_obj<T>(out: u8[>..]&, v: T) #requires is_struct<T> {
     var f = Out { out: out };
     f.out.push('{');
     var first = true;
     const for <N, F> in fields<T> {
-        if !first { f.out.push(','); }
-        first = false;
-        format_key(f.out, N);
+        if first {
+            f.out.push('"');
+            first = false;
+        } else {
+            f.out.append(",\"");
+        }
+        f.out.append(N);
+        f.out.append("\":");
         write_value(f, v.F);
     }
     f.out.push('}');

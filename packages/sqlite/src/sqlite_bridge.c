@@ -14,6 +14,7 @@ typedef struct { const uint8_t *data; int64_t len; } sql_bytes;
 #pragma pack(pop)
 
 #define SQL_STMT_CACHE 64
+#define SQL_REG_SLOTS  64
 
 typedef struct {
     uint64_t hash;
@@ -25,6 +26,7 @@ typedef struct {
 typedef struct {
     sqlite3 *db;
     sql_cached_stmt cache[SQL_STMT_CACHE];
+    sqlite3_stmt *reg[SQL_REG_SLOTS];
     int cache_used;
     int cache_next;
     int last_hit;
@@ -87,6 +89,9 @@ void goose_sql_close(int64_t h) {
         if (c->cache[i].stmt) sqlite3_finalize(c->cache[i].stmt);
         free(c->cache[i].sql);
     }
+    for (int i = 0; i < SQL_REG_SLOTS; i++) {
+        if (c->reg[i]) sqlite3_finalize(c->reg[i]);
+    }
     sqlite3_close_v2(c->db);
     free(c);
 }
@@ -112,7 +117,7 @@ static int64_t sql_reuse_stmt(sql_conn *c, int idx) {
 
 int64_t goose_sql_prepare(int64_t h, sql_bytes sql) {
     sql_conn *c = (sql_conn *)(uintptr_t)h;
-    if (!c || sql.len <= 0 || sql.len > 2147483647) return 0;
+    if (!c || !sql.data || sql.len <= 0 || sql.len > 2147483647) return 0;
     /* MRU fast-path: skip FNV-1a hash on repeated hot query (verified by exact memcmp). */
     int lh = c->last_hit;
     if (lh >= 0 && lh < c->cache_used && c->cache[lh].stmt &&
@@ -128,7 +133,7 @@ int64_t goose_sql_prepare(int64_t h, sql_bytes sql) {
         }
     }
     sqlite3_stmt *st = NULL;
-    int rc = sqlite3_prepare_v2(c->db, (const char *)sql.data, (int)sql.len, &st, NULL);
+    int rc = sqlite3_prepare_v3(c->db, (const char *)sql.data, (int)sql.len, SQLITE_PREPARE_PERSISTENT, &st, NULL);
     if (rc != SQLITE_OK || !st) return 0;
     char *dup = sql_cstr(sql);
     if (!dup) { sqlite3_finalize(st); return 0; }
@@ -218,6 +223,32 @@ int64_t goose_sql_last_insert_rowid(int64_t h) {
 int64_t goose_sql_changes(int64_t h) {
     sql_conn *c = (sql_conn *)(uintptr_t)h;
     return c ? (int64_t)sqlite3_changes(c->db) : 0;
+}
+
+/* O(1) persistent statement registry (`SQLITE_PREPARE_PERSISTENT`): zero hash/memcmp per query. */
+uint8_t goose_sql_reg_stmt(int64_t h, int64_t slot, sql_bytes sql) {
+    sql_conn *c = (sql_conn *)(uintptr_t)h;
+    if (!c || !sql.data || slot < 0 || slot >= SQL_REG_SLOTS || sql.len <= 0 || sql.len > 2147483647) return 0;
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v3(c->db, (const char *)sql.data, (int)sql.len, SQLITE_PREPARE_PERSISTENT, &st, NULL);
+    if (rc != SQLITE_OK || !st) return 0;
+    if (c->reg[slot]) sqlite3_finalize(c->reg[slot]);
+    c->reg[slot] = st;
+    return 1;
+}
+
+int64_t goose_sql_get_stmt(int64_t h, int64_t slot) {
+    sql_conn *c = (sql_conn *)(uintptr_t)h;
+    if (!c || slot < 0 || slot >= SQL_REG_SLOTS || !c->reg[slot]) return 0;
+    sqlite3_stmt *st = c->reg[slot];
+    sqlite3_reset(st);
+    sqlite3_clear_bindings(st);
+    return (int64_t)(uintptr_t)st;
+}
+
+uint8_t goose_sql_col_is_null(int64_t st, int64_t col) {
+    if (!st) return 1;
+    return sqlite3_column_type((sqlite3_stmt *)(uintptr_t)st, (int)col) == SQLITE_NULL ? 1 : 0;
 }
 
 void goose_sql_errmsg(int64_t h, gs_rref out) {

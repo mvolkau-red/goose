@@ -1825,10 +1825,18 @@ struct CodeGen {
     // What a specialization's C declaration says besides its signature.
     // In multi-TU builds functions live in separate shards, so omit GS_INLINE
     // (always_inline) on cross-TU prototypes/definitions.
-    const char *FnAttrs(FnSpec *sp) const {
-        if (sp->outofline) return "GS_NOINLINE ";
-        if (sp->cinline && !multitu) return "GS_INLINE ";
-        return "";
+    string FnAttrs(FnSpec *sp) const {
+        string a;
+        auto h = sp->sf ? ParseFnHintNotes(sp->sf->notes) : FnHintFlags {};
+        bool can_force_inline = sp->sf && !sp->sf->isrec && !sp->incycle && !sp->sf->coro &&
+                                !sp->sf->issimd && !sp->sf->isexport && !sp->sf->isthread;
+        bool want_noinline = sp->outofline || h.noinl;
+        bool want_inline = sp->cinline || (h.inl && can_force_inline);
+        if (h.hot && !h.cold) a += "GS_HOT ";
+        if (h.cold) a += "GS_COLD ";
+        if (want_noinline) a += "GS_NOINLINE ";
+        else if (want_inline && !multitu) a += "GS_INLINE ";
+        return a;
     }
     const VarDef *NamedResult(Block *fnbody, SFunction *target, size_t nrets, size_t resultidx);
     const VarDef *OpenIbNrvo(InlineBlock *ib, const Dst &d);

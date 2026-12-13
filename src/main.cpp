@@ -1317,6 +1317,11 @@ R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
   --fast                Compile per-file shards in-process with the embedded
                         TinyCC backend (implies -O0 unless -O is given) and
                         link with the system toolchain for rapid iteration.
+  --release             Build with C -O3 (MSVC /O2 /Ob3) release codegen.
+  --cpu=<arch|native>   Target microarchitecture (-march=<arch> / -mcpu=<arch>).
+  --lto[=thin|full]     Enable cross-TU LTO across shards, runtime and C packages.
+  --pgo-gen[=dir]       Build an instrumented binary writing PGO profiles to dir.
+  --pgo-use=<path>      Optimize using a collected PGO profile path/directory.
   --no-shards           Emit and compile a single C translation unit instead of
                         parallel content-cached per-file shards.
   --standalone          Compile the runtime into the program rather than link
@@ -2255,11 +2260,11 @@ int Main(int argc, char **argv) {
     auto stacks = false;
     auto stats = false;
     auto forcejit = false, standalone = false, shared = false;
-    auto fastbuild = false, noshards = false;
+    auto fastbuild = false, noshards = false, releasebuild = false;
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
     auto jsondiag = false;
-    string ccrequest, targettriple;
+    string ccrequest, targettriple, cpuarch, ltomode, pgogen, pgouse;
     // The inlining at its highest: what a run or build defaults to
     // (DEFAULTOPTLEVEL, optimize.h). The C compiler optimizes whatever the
     // level, unless --debug (Builder::CFlags).
@@ -2367,6 +2372,27 @@ int Main(int argc, char **argv) {
         else if (arg == "--standalone") standalone = true;
         else if (arg == "--shared") shared = true;
         else if (arg == "--fast") fastbuild = true;
+        else if (arg == "--release") releasebuild = true;
+        else if (arg == "--cpu" && i + 1 < argc) cpuarch = argv[++i];
+        else if (arg.rfind("--cpu=", 0) == 0) {
+            cpuarch = arg.substr(6);
+            if (cpuarch.empty()) { fprintf(stderr, "--cpu= requires a target architecture\n"); return 1; }
+        }
+        else if (arg == "--lto") ltomode = "thin";
+        else if (arg.rfind("--lto=", 0) == 0) {
+            ltomode = arg.substr(6);
+            if (ltomode.empty()) { fprintf(stderr, "--lto= requires thin or full\n"); return 1; }
+        }
+        else if (arg == "--pgo-gen") pgogen = "pgo-data";
+        else if (arg.rfind("--pgo-gen=", 0) == 0) {
+            pgogen = arg.substr(10);
+            if (pgogen.empty()) { fprintf(stderr, "--pgo-gen= requires a directory path\n"); return 1; }
+        }
+        else if (arg == "--pgo-use" && i + 1 < argc) pgouse = argv[++i];
+        else if (arg.rfind("--pgo-use=", 0) == 0) {
+            pgouse = arg.substr(10);
+            if (pgouse.empty()) { fprintf(stderr, "--pgo-use= requires a profile path\n"); return 1; }
+        }
         else if (arg == "--no-shards") noshards = true;
         else if (arg == "--multi-test") multitest = true;
         else if (arg == "--gen-runtime-header") {
@@ -2497,6 +2523,10 @@ int Main(int argc, char **argv) {
     BuildOptions buildopts;
     buildopts.target = targetspec;
     string builddir;
+    if (verb != "build" && (releasebuild || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty())) {
+        fprintf(stderr, "--release/--cpu/--lto/--pgo-* are only supported with `goose build`\n");
+        return 1;
+    }
     if (verb == "run" || verb == "sim" || verb == "test") {
         if (!outname.empty()) {
             fprintf(stderr, "goose %s takes no -o: it compiles and runs the program in this "
@@ -2528,10 +2558,38 @@ int Main(int argc, char **argv) {
                             "the flag form (-o out.c) writes the C for a C host\n");
             return 1;
         }
+        if (!cpuarch.empty() && !IsValidCpuArch(cpuarch)) {
+            fprintf(stderr, "invalid --cpu architecture: %s\n", cpuarch.c_str());
+            return 1;
+        }
+        if (!ltomode.empty() && ltomode != "thin" && ltomode != "full") {
+            fprintf(stderr, "--lto takes thin or full, not %s\n", ltomode.c_str());
+            return 1;
+        }
+        if (!pgogen.empty() && !pgouse.empty()) {
+            fprintf(stderr, "--pgo-gen and --pgo-use cannot be used together\n");
+            return 1;
+        }
+        if ((releasebuild || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty()) &&
+            (debug || fastbuild)) {
+            fprintf(stderr, "--release/--cpu/--lto/--pgo cannot be combined with --debug or --fast\n");
+            return 1;
+        }
+        string pgou_hash;
+        if (!pgogen.empty()) {
+            pgogen = ForwardSlashes(AbsolutePath(pgogen));
+            noshards = true; // Deterministic single-TU paths keep GCC .gcda and Clang profiles consistent.
+        }
+        if (!pgouse.empty()) {
+            pgouse = ForwardSlashes(AbsolutePath(pgouse));
+            pgou_hash = HashPgoProfile(pgouse);
+            noshards = true;
+        }
         if (shared) standalone = true;
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && !bcetest && !bcelines && !bcehot) nobce = true;
-        buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards, outname, targetspec };
+        buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
+                                   outname, targetspec, releasebuild, cpuarch, ltomode, pgogen, pgouse, pgou_hash };
         outname.clear();
     }
     if (files.size() > 1 && !multitest) {

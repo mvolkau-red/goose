@@ -26,7 +26,49 @@ struct BuildOptions {
     bool noshards = false;    // --no-shards: emit and compile one single C translation unit
     string exe;               // -o: the executable/library; "" puts it beside the root source
     TargetSpec target = HostTargetSpec();
+    bool release = false;     // --release: -O3 (MSVC /O2 /Ob3) release codegen
+    string cpu;               // --cpu=<arch|native>: target microarchitecture (-march/-mcpu)
+    string lto;               // --lto[=thin|full]: cross-TU LTO (-flto=thin|auto / MSVC /GL+/LTCG)
+    string pgo_gen;           // --pgo-gen[=dir]: PGO instrumentation directory
+    string pgo_use;           // --pgo-use=<path>: PGO profile path/directory
+    string pgo_use_hash;      // Content/stat hash of pgo_use so regenerated profiles bust cache
+
+    bool HasCustomProfile() const {
+        return release || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty();
+    }
 };
+
+inline string HashPgoProfile(const string &path) {
+    std::error_code ec;
+    filesystem::path p(path);
+    string sig = path;
+    if (filesystem::is_regular_file(p, ec)) {
+        string bytes;
+        if (LoadFile(path, bytes)) return Hex8(cat(path, "|", Hex8(bytes)));
+        auto sz = filesystem::file_size(p, ec);
+        auto mt = filesystem::last_write_time(p, ec).time_since_epoch().count();
+        Append(sig, "|", (long long)sz, "|", (long long)mt);
+    } else if (filesystem::is_directory(p, ec)) {
+        vector<string> ents;
+        for (auto &de : filesystem::directory_iterator(p, ec)) {
+            if (!de.is_regular_file(ec)) continue;
+            auto sz = de.file_size(ec);
+            auto mt = de.last_write_time(ec).time_since_epoch().count();
+            ents.push_back(cat(de.path().filename().string(), ":", (long long)sz, ":", (long long)mt));
+        }
+        std::sort(ents.begin(), ents.end());
+        for (auto &e : ents) Append(sig, "\n", e);
+    }
+    return Hex8(sig);
+}
+
+inline bool IsValidCpuArch(const string &s) {
+    if (s.empty() || s.size() > 64 || s.find("..") != string::npos) return false;
+    for (unsigned char c : s) {
+        if (!(isalnum(c) || c == '-' || c == '_' || c == '.' || c == '+')) return false;
+    }
+    return s[0] != '-';
+}
 
 inline string AbsolutePath(const string &path) {
     std::error_code ec;
@@ -59,6 +101,27 @@ struct Builder {
     const string &TargetOs() const { return opts.target.os; }
     const string &TargetArch() const { return opts.target.arch; }
 
+    bool IsGcc() const { return tc.style != "msvc" && (tc.name == "gcc" || tc.name == "cc"); }
+    bool IsClangCl() const { return tc.style == "msvc" && tc.name == "clang-cl"; }
+
+    string ProfileTag(bool include_pic = true) const {
+        string tag = opts.debug ? "debug" : (opts.fast ? "fast" : (opts.release ? "O3" : "release"));
+        if (!opts.debug && !opts.fast) {
+            if (!opts.cpu.empty()) Append(tag, "-cpu_", opts.cpu);
+            if (!opts.lto.empty()) Append(tag, "-lto_", opts.lto);
+            if (!opts.pgo_gen.empty()) Append(tag, "-pgog_", Hex8(opts.pgo_gen));
+            if (!opts.pgo_use.empty())
+                Append(tag, "-pgou_", opts.pgo_use_hash.empty() ? Hex8(opts.pgo_use) : opts.pgo_use_hash);
+        }
+        if (include_pic && opts.shared) tag += "-pic";
+        return tag;
+    }
+
+    string NativeProfileSuffix() const {
+        if (!opts.HasCustomProfile()) return "";
+        return cat("-", ProfileTag(false));
+    }
+
     // The compile flags of both styles: optimization, or debug information
     // and none of it, then the toolchain's own cflags. Defines go into the C
     // itself (main.cpp), never here.
@@ -68,18 +131,53 @@ struct Builder {
             f = { "/nologo" };
             if (opts.debug) f.push_back("/Od"), f.push_back("/Zi");
             else if (opts.fast) f.push_back("/Od");
+            else if (opts.release) { f.push_back("/O2"); f.push_back("/Ob3"); }
             else f.push_back("/O2");
+            if (!opts.debug && !opts.fast) {
+                if (IsClangCl()) {
+                    if (!opts.cpu.empty())
+                        f.push_back(cat(TargetArch() == "aarch64" ? "/clang:-mcpu=" : "/clang:-march=", opts.cpu));
+                    if (!opts.lto.empty())
+                        f.push_back(opts.lto == "thin" ? "-flto=thin" : "-flto");
+                    if (!opts.pgo_gen.empty())
+                        f.push_back(cat("-fprofile-instr-generate=", opts.pgo_gen, "/goose_%p.profraw"));
+                    else if (!opts.pgo_use.empty())
+                        f.push_back(cat("-fprofile-instr-use=", opts.pgo_use));
+                } else {
+                    if (!opts.cpu.empty() || !opts.pgo_gen.empty() || !opts.pgo_use.empty())
+                        throw CompileError { "--cpu, --pgo-gen, and --pgo-use are not supported with MSVC cl.exe; use --cc clang-cl or --cc clang" };
+                    if (!opts.lto.empty()) f.push_back("/GL");
+                }
+            }
         } else if (opts.debug) {
             f = { "-O0", "-g" };
         } else if (opts.fast) {
             f = { "-O0" };
         } else {
-            f = { "-O2" };
-            if (TargetArch() == "x86_64" && tc.name != "zig") {
+            f = { opts.release ? "-O3" : "-O2" };
+            if (!opts.cpu.empty()) {
+                f.push_back(cat(TargetArch() == "aarch64" ? "-mcpu=" : "-march=", opts.cpu));
+            } else if (TargetArch() == "x86_64" && tc.name != "zig") {
                 bool hasarch = false;
                 for (auto &c : tc.cflags)
                     if (c.rfind("-march=", 0) == 0 || c.rfind("-mcpu=", 0) == 0) hasarch = true;
                 if (!hasarch) f.push_back("-march=x86-64-v2");
+            }
+            if (!opts.lto.empty()) {
+                if (opts.lto == "thin") f.push_back(IsGcc() ? "-flto=auto" : "-flto=thin");
+                else f.push_back(IsGcc() ? "-flto=auto" : "-flto");
+            }
+            if (!opts.pgo_gen.empty()) {
+                bool is_clang = tc.name.find("clang") != string::npos || tc.name == "zig";
+                if (is_clang) f.push_back(cat("-fprofile-instr-generate=", opts.pgo_gen, "/goose_%p.profraw"));
+                else f.push_back(cat("-fprofile-generate=", opts.pgo_gen));
+            } else if (!opts.pgo_use.empty()) {
+                bool is_clang = tc.name.find("clang") != string::npos || tc.name == "zig";
+                if (is_clang) f.push_back(cat("-fprofile-instr-use=", opts.pgo_use));
+                else {
+                    f.push_back(cat("-fprofile-use=", opts.pgo_use));
+                    f.push_back("-fprofile-correction");
+                }
             }
         }
         if (opts.shared && tc.style != "msvc" && TargetOs() != "windows") f.push_back("-fPIC");
@@ -234,8 +332,18 @@ struct Builder {
             if (!src.empty()) argv.push_back(src);
             append_objects();
             for (auto &r : rsps) argv.push_back(cat("@", r));
+            if (!opts.debug && !opts.fast && !opts.lto.empty()) {
+                if (IsClangCl()) {
+                    argv.push_back("-fuse-ld=lld");
+                } else {
+                    argv.push_back("/link");
+                    argv.push_back("/LTCG");
+                }
+            }
         } else {
-            if (!tc.ldflag.empty()) argv.push_back(tc.ldflag);
+            // GCC GIMPLE LTO and wild do not support cross-linker LTO bitcode; fall back to default linker.
+            if (!tc.ldflag.empty() && !(!opts.lto.empty() && (IsGcc() || tc.ldflag == "-fuse-ld=wild")))
+                argv.push_back(tc.ldflag);
             if (TargetOs() == "linux" && opts.fast) argv.push_back("-Wl,--no-eh-frame-hdr");
             if (opts.shared) {
                 argv.push_back("-shared");
@@ -282,8 +390,7 @@ struct Builder {
 // hash>/<toolchain id>-<config>/goose_runtime.o. "" when it could not be
 // built, after the builder said why.
 inline string RuntimeObject(const Builder &b) {
-    auto dir = cat(GooseHome(), "/build/runtime/", RuntimeVersion(), "/", b.tc.id, "-",
-                   b.opts.debug ? "debug" : "release", b.opts.shared ? "-pic" : "");
+    auto dir = cat(GooseHome(), "/build/runtime/", RuntimeVersion(), "/", b.tc.id, "-", b.ProfileTag());
     auto obj = cat(dir, "/goose_runtime.", b.tc.style == "msvc" ? "obj" : "o");
     if (PathExists(obj) && !b.opts.dryrun) return obj;
     auto src = cat(dir, "/goose_runtime.c");
@@ -715,8 +822,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     if (rtobj.empty()) return 1;
 
     auto objext = tc.style == "msvc" ? "obj" : "o";
-    string cfgtag = cat(tc.id, "-", opts.debug ? "debug" : (opts.fast ? "fast" : "release"),
-                        opts.shared ? "-pic" : "");
+    string cfgtag = cat(tc.id, "-", b.ProfileTag());
     string cachebase, common_hash;
     vector<ShardJob> jobs;
     vector<size_t> missing;

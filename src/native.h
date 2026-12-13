@@ -51,9 +51,11 @@ struct NativeBuild {
 inline string NativeBuildDir(const Ast &ast, int pkg, const string &rootfile, const Builder &b) {
     auto &p = ast.packages[pkg];
     if (pkg == 0)
-        return cat(ProgramBuildDir(rootfile), "/native/", b.tc.id, b.opts.debug ? "-debug" : "");
-    if (!p.cachekey.empty()) return cat(GooseHome(), "/build/pkg/", p.cachekey, "/", b.tc.id);
-    return cat(GooseHome(), "/build/pkg/local/", Hex8(p.root), "/", b.tc.id);
+        return cat(ProgramBuildDir(rootfile), "/native/", b.tc.id,
+                   b.opts.debug ? "-debug" : (b.opts.fast ? "-fast" : b.NativeProfileSuffix()));
+    auto suf = b.NativeProfileSuffix();
+    if (!p.cachekey.empty()) return cat(GooseHome(), "/build/pkg/", p.cachekey, "/", b.tc.id, suf);
+    return cat(GooseHome(), "/build/pkg/local/", Hex8(p.root), "/", b.tc.id, suf);
 }
 
 // The C symbols a file's extern fns name: `extern fn f(...) = "sym"` (or the
@@ -509,6 +511,8 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
     // sources follow --debug, built apart.
     auto opts = program.opts;
     opts.debug = opts.debug && pkg == 0 && p.cmake_target.empty();
+    if (pkg > 0) opts.fast = false;
+    if (wantjit) { opts.lto.clear(); opts.pgo_gen.clear(); opts.pgo_use.clear(); }
     Builder b { program.tc, opts, program.msgs };
     auto dir = NativeBuildDir(ast, pkg, rootfile, b);
     out.dir = dir;
@@ -545,7 +549,7 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
     vector<string> listed;
     string listedhash, aotstamp, jitstamp;
     auto stamps = [&](const string &depshash) {
-        auto made = cat(b.tc.id, "\n", inputshash, "\n", depshash, "\n",
+        auto made = cat(b.tc.id, "\n", b.ProfileTag(false), "\n", inputshash, "\n", depshash, "\n",
                         Hex8(sidecartext), "\n", Hex8(externtext), "\n", Hex8(GooseHeader()), "\n");
         aotstamp = cat(made, "aot\n");
         jitstamp = cat(made, "jit\n");

@@ -9,7 +9,25 @@ import search;
 
 namespace http;
 
-pure extern fn find_crlf(s: const u8[:]) -> i64 ensures result >= -1 && result < s.len && (result < 0 || result + 1 < s.len) = "gs_http_find_crlf";
+pure extern fn find_crlf_raw(s: const u8[:]) -> i64 ensures result >= -1 && result < s.len && (result < 0 || result + 1 < s.len) = "gs_http_find_crlf";
+
+// Zero-FFI inline fast path for short HTTP lines (< 32 B) and empty header-terminator `\r\n`,
+// delegating longer lines to SSE2 `gs_http_find_crlf`.
+@inline(always)
+pure inline fn find_crlf(s: const u8[:]) -> i64
+    ensures result >= -1 && result < s.len && (result < 0 || result + 1 < s.len)
+{
+    if s.len < 2 { return -1; }
+    if s[0] == '\r' && s[1] == '\n' { return 0; }
+    let lim = if s.len - 1 < 32 { s.len - 1 } else { 32 };
+    for i in 1..lim {
+        if s[i] == '\r' && s[i + 1] == '\n' { return i; }
+    }
+    if lim >= s.len - 1 { return -1; }
+    let r = find_crlf_raw(s[lim..]);
+    if r < 0 { return -1; }
+    return lim + r;
+}
 
 // ============================================================================
 // HTTP/1.1 Zero-Copy Request Parser & Response Writer
@@ -29,18 +47,29 @@ const KH_UPGRADE:         i64 = 8;
 const KH_SEC_WS_KEY:      i64 = 9;
 const KH_COUNT:           i64 = 10;
 
-pure fn match_known_header(name: const u8[:]) -> i64 {
+// O(1) length-switched SWAR word-compare matcher for known HTTP/1.1 headers
+// (uses `| 0x20` ASCII lowercase mask for letter words; 0 per-byte loops on hot headers).
+@inline(always)
+pure inline fn match_known_header(name: const u8[:]) -> i64 {
     return match name.len {
-        4  => if eq_ignore_ascii_case(name, "host") { KH_HOST } else { -1 },
-        6  => if eq_ignore_ascii_case(name, "cookie") { KH_COOKIE } else { -1 },
-        7  => if eq_ignore_ascii_case(name, "upgrade") { KH_UPGRADE } else { -1 },
-        10 => if eq_ignore_ascii_case(name, "connection") { KH_CONNECTION } else { -1 },
-        12 => if eq_ignore_ascii_case(name, "content-type") { KH_CONTENT_TYPE } else { -1 },
-        13 => if eq_ignore_ascii_case(name, "authorization") { KH_AUTHORIZATION }
+        4  => if (load_le32(name, 0) | 0x20202020) == 0x74736f68 { KH_HOST } else { -1 },
+        6  => if (load_le32(name, 0) | 0x20202020) == 0x6b6f6f63 &&
+                 ((name[4] | 0x20) == 'i') && ((name[5] | 0x20) == 'e') { KH_COOKIE } else { -1 },
+        7  => if (load_le32(name, 0) | 0x20202020) == 0x72677075 &&
+                 ((name[4] | 0x20) == 'a') && ((name[5] | 0x20) == 'd') && ((name[6] | 0x20) == 'e') { KH_UPGRADE } else { -1 },
+        10 => if (load_le64(name, 0) | 0x2020202020202020) == 0x697463656e6e6f63 &&
+                 ((name[8] | 0x20) == 'o') && ((name[9] | 0x20) == 'n') { KH_CONNECTION } else { -1 },
+        12 => if (load_le64(name, 0) | 0x0020202020202020) == 0x2d746e65746e6f63 &&
+                 (load_le32(name, 8) | 0x20202020) == 0x65707974 { KH_CONTENT_TYPE } else { -1 },
+        13 => if (load_le64(name, 0) | 0x2020202020202020) == 0x7a69726f68747561 &&
+                 (load_le32(name, 8) | 0x20202020) == 0x6f697461 && ((name[12] | 0x20) == 'n') { KH_AUTHORIZATION }
               else if eq_ignore_ascii_case(name, "if-none-match") { KH_IF_NONE_MATCH }
               else { -1 },
-        14 => if eq_ignore_ascii_case(name, "content-length") { KH_CONTENT_LENGTH } else { -1 },
-        15 => if eq_ignore_ascii_case(name, "accept-encoding") { KH_ACCEPT_ENCODING } else { -1 },
+        14 => if (load_le64(name, 0) | 0x0020202020202020) == 0x2d746e65746e6f63 &&
+                 (load_le32(name, 8) | 0x20202020) == 0x676e656c &&
+                 ((name[12] | 0x20) == 't') && ((name[13] | 0x20) == 'h') { KH_CONTENT_LENGTH } else { -1 },
+        15 => if (load_le64(name, 0) | 0x2000202020202020) == 0x652d747065636361 &&
+                 (load_le64(name, 7) | 0x2020202020202020) == 0x676e69646f636e65 { KH_ACCEPT_ENCODING } else { -1 },
         17 => if eq_ignore_ascii_case(name, "sec-websocket-key") { KH_SEC_WS_KEY } else { -1 },
         _  => -1,
     };
@@ -89,6 +118,7 @@ fn req_reset(r: Req&) {
 
 // Parses one HTTP/1.1 request from `raw`.
 // Returns >0 (total bytes consumed including body), 0 if incomplete, -1 if malformed.
+@hot
 fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     req_reset(r);
     let eol0 = find_crlf(raw);
@@ -105,23 +135,30 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         let r1 = find_byte(raw[0..eol0], ' ');
         if r1 >= 0 { sp1 = r1; }
     }
+    // Single-pass inline target scan finding both `' '` (end of target) and `'?'` (query start)
+    // with zero FFI calls on all standard HTTP request lines.
+    var qpos: i64 = -1;
     if sp1 >= 0 && sp1 + 1 < eol0 {
-        let r2 = find_byte(raw[sp1 + 1..eol0], ' ');
-        if r2 >= 0 { sp2 = sp1 + 1 + r2; }
+        var ti = sp1 + 1;
+        while ti < eol0 {
+            let b = raw[ti];
+            if b == ' ' { sp2 = ti; break; }
+            if b == '?' && qpos < 0 { qpos = ti; }
+            ti += 1;
+        }
     }
-    if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 8 > eol0 { return -1; }
+    if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 9 != eol0 { return -1; }
     r.method_off = 0;
     r.method_len = sp1;
     r.target_off = sp1 + 1;
     r.target_len = sp2 - (sp1 + 1);
 
     // Split target into path and optional ?query
-    let qrel = find_byte(raw[r.target_off..r.target_off + r.target_len], '?');
-    if qrel >= 0 {
+    if qpos >= 0 {
         r.path_off = r.target_off;
-        r.path_len = qrel;
-        r.query_off = r.target_off + qrel + 1;
-        r.query_len = r.target_len - (qrel + 1);
+        r.path_len = qpos - r.target_off;
+        r.query_off = qpos + 1;
+        r.query_len = sp2 - (qpos + 1);
     } else {
         r.path_off = r.target_off;
         r.path_len = r.target_len;
@@ -129,10 +166,10 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         r.query_len = 0;
     }
 
-    // Strict RFC 9112 HTTP version validation: only HTTP/1.1 or HTTP/1.0.
-    let ver = raw[sp2 + 1..eol0];
-    if ver == "HTTP/1.1" { r.keep_alive = true; }
-    else if ver == "HTTP/1.0" { r.keep_alive = false; }
+    // Strict RFC 9112 HTTP version validation via single 8-byte LE64 compare ("HTTP/1.1" / "HTTP/1.0").
+    let v8 = load_le64(raw, sp2 + 1);
+    if v8 == 0x312e312f50545448 { r.keep_alive = true; }
+    else if v8 == 0x302e312f50545448 { r.keep_alive = false; }
     else { return -1; }
 
     var saw_cl = false;
@@ -146,7 +183,21 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
             break;
         }
         let line_end = pos + rel;
-        let crel = search::find_any(search::LUT_HTTP_CTL, raw[pos..line_end]);
+        // Zero-FFI inline colon/CTL/space scan for standard header names (<= 24 bytes); SIMD fallback beyond.
+        // Rejecting `' '` (0x20) inside header names enforces RFC 9112 §5.1 (no whitespace before ':').
+        var crel: i64 = -1;
+        let scan_lim = if rel < 24 { rel } else { 24 };
+        for ci in 0..scan_lim {
+            let b = raw[pos + ci];
+            if b == ':' || b <= 0x20 || b == 0x7F { crel = ci; break; }
+        }
+        if crel < 0 && scan_lim < rel {
+            let r2 = search::find_any(search::LUT_HTTP_CTL, raw[pos + scan_lim..line_end]);
+            if r2 >= 0 {
+                crel = scan_lim + r2;
+                if find_byte(raw[pos + scan_lim..pos + crel], ' ') >= 0 { return -1; }
+            }
+        }
         if crel <= 0 || raw[pos + crel] != ':' { return -1; }
         let colon = pos + crel;
         let noff = pos;
@@ -958,6 +1009,7 @@ struct H2Req {
     method_off: i64     = 0, method_len: i64 = 0,
     path_off:   i64     = 0, path_len:   i64 = 0,
     query_off:  i64     = 0, query_len:  i64 = 0,
+    auth_off:   i64     = 0, auth_len:   i64 = 0,
     accept_gz:  bool    = false,
     buf:        u8[>..] = [],
 }
@@ -971,13 +1023,18 @@ pure fn h2_req_path(r: const H2Req&) -> const u8[:] {
 pure fn h2_req_query(r: const H2Req&) -> const u8[:] {
     return r.buf[r.query_off..r.query_off + r.query_len];
 }
+pure fn h2_req_auth(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.auth_off..r.auth_off + r.auth_len];
+}
 
-// Single-pass HPACK decoder extracting required `:method` & `:path` (split into path + query) and `accept-encoding`.
+// Single-pass HPACK decoder extracting required `:method` & `:path` (split into path + query),
+// `accept-encoding`, and `authorization`.
 fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
     r.buf.clear();
     r.method_off = 0; r.method_len = 0;
     r.path_off = 0;   r.path_len = 0;
     r.query_off = 0;  r.query_len = 0;
+    r.auth_off = 0;   r.auth_len = 0;
     r.accept_gz = false;
     var pos: i64 = 0;
     while pos < blk.len {
@@ -997,6 +1054,8 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
             }
         } else if nl == 7 && nm == ":method" {
             r.method_off = vo; r.method_len = vl;
+        } else if nl == 13 && eq_ignore_ascii_case(nm, "authorization") {
+            r.auth_off = vo; r.auth_len = vl;
         } else if nl == 15 && eq_ignore_ascii_case(nm, "accept-encoding") {
             let av = r.buf[vo..vo + vl];
             if find(av, "gzip") >= 0 || find(av, "GZIP") >= 0 { r.accept_gz = true; }

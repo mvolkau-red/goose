@@ -151,19 +151,25 @@ typedef double gs_f64 GS_ALIGN1;
 #error "GS_STACK_RESERVE exceeds the 2^48 limit (goose_spec.md 10.4)"
 #endif
 
-#ifdef _MSC_VER
-#define GS_NORETURN __declspec(noreturn)
-#define GS_NOINLINE __declspec(noinline)
-#define GS_LIKELY(x) (x)
-#define GS_UNLIKELY(x) (x)
-#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 #define GS_NORETURN __attribute__((noreturn, cold, noinline))
 #define GS_NOINLINE __attribute__((noinline))
+#define GS_HOT __attribute__((hot))
+#define GS_COLD __attribute__((cold))
 #define GS_LIKELY(x) __builtin_expect(!!(x), 1)
 #define GS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#elif defined(_MSC_VER)
+#define GS_NORETURN __declspec(noreturn)
+#define GS_NOINLINE __declspec(noinline)
+#define GS_HOT
+#define GS_COLD
+#define GS_LIKELY(x) (x)
+#define GS_UNLIKELY(x) (x)
 #else
 #define GS_NORETURN __attribute__((noreturn))
 #define GS_NOINLINE __attribute__((noinline))
+#define GS_HOT
+#define GS_COLD
 #define GS_LIKELY(x) (x)
 #define GS_UNLIKELY(x) (x)
 #endif

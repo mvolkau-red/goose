@@ -1,0 +1,2591 @@
+/* General completion-based proactor I/O engine (`stdlib/io_ring.goose`):
+   - Linux: true completion `io_uring` (`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`,
+     `IORING_REGISTER_FILES` direct file table, multishot `IORING_OP_ACCEPT` with
+     `IORING_FILE_INDEX_ALLOC`, `IORING_REGISTER_PBUF_RING` provided buffer ring, linked
+     `IOSQE_IO_LINK` `SEND->RECV` & `SEND->CLOSE` chains, `IORING_OP_READ`, `IORING_OP_TIMEOUT`,
+     `eventfd` wakeup), with automatic `epoll` fallback on older kernels or `GOOSE_IOR_FALLBACK=1`.
+   - Windows: multi-worker IOCP (`CreateIoCompletionPort` + `AcceptEx` round-robin handoff +
+     `WSARecv` / `WSASend` + batched `GetQueuedCompletionStatusEx` + `PostQueuedCompletionStatus`).
+   - macOS / BSD / POSIX: `poll` + non-blocking self-pipe proactor fallback. */
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mswsock.h>
+#include <windows.h>
+#include <io.h>
+#else
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <stdatomic.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#ifdef __has_include
+#if __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(__NR_io_uring_register) && \
+    defined(IORING_FILE_INDEX_ALLOC) && defined(IOSQE_FIXED_FILE) && defined(IOSQE_IO_LINK) && \
+    defined(IORING_ACCEPT_MULTISHOT) && defined(IORING_CQE_F_BUFFER)
+#define IOR_HAS_URING_PROACTOR 1
+#endif
+#endif
+#endif
+#endif
+#endif
+
+#include "goose.h"
+#include <limits.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#pragma pack(push, 1)
+typedef struct { const uint8_t *data; int64_t len; } ior_bytes;
+#pragma pack(pop)
+
+/* Event kinds delivered to Goose `io_ring::wait`. */
+#define IOR_EV_ACCEPT    1
+#define IOR_EV_RECV      2
+#define IOR_EV_SEND_DONE 3
+#define IOR_EV_CLOSE     4
+#define IOR_EV_WAKE      5
+#define IOR_EV_FILE_READ 6
+#define IOR_EV_TIMEOUT   7
+
+/* Backend IDs reported by `goose_ior_backend`. */
+#define IOR_BE_URING   1
+#define IOR_BE_IOCP    2
+#define IOR_BE_EPOLL   3
+#define IOR_BE_POLL    4
+
+/* Post-send continuation state. */
+#define IOR_AFTER_NONE  0
+#define IOR_AFTER_RECV  1
+#define IOR_AFTER_CLOSE 2
+
+#define IOR_SLOT_FREE    0
+#define IOR_SLOT_ACTIVE  1
+#define IOR_SLOT_CLOSING 2
+
+#define IOR_MAX_RINGS    64
+#define IOR_MAX_TIMERS   64
+#define IOR_MAX_FILEOPS  64
+#define IOR_TX_MAX_BYTES (64 * 1024 * 1024)
+
+typedef struct { int64_t k, s, g, a, l; } ior_ev_item;
+
+static void ior_evq_push(ior_ev_item **q, int32_t *cnt, int32_t *cap,
+                         int64_t k, int64_t s, int64_t g, int64_t a, int64_t l) {
+    if (*cnt >= *cap) {
+        int32_t ncap = *cap ? (*cap * 2) : 64;
+        ior_ev_item *nq = (ior_ev_item *)realloc(*q, (size_t)ncap * sizeof(ior_ev_item));
+        if (!nq) return;
+        *q = nq;
+        *cap = ncap;
+    }
+    ior_ev_item *it = &(*q)[(*cnt)++];
+    it->k = k; it->s = s; it->g = g; it->a = a; it->l = l;
+}
+
+static inline void ior_push_i64(gs_rref b, int64_t v) {
+    memcpy(b.stk->top, &v, sizeof(int64_t));
+    b.stk->top += sizeof(int64_t);
+    b.hdr->len += 1;
+}
+
+static uint64_t ior_now_ms(void) {
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+static int ior_buf_append(uint8_t **buf, int32_t *cap, int32_t *len, const uint8_t *src, int64_t n) {
+    if (n <= 0) return 1;
+    if (n > IOR_TX_MAX_BYTES || *len > IOR_TX_MAX_BYTES - (int32_t)n) return 0;
+    int32_t need = *len + (int32_t)n;
+    if (need > *cap) {
+        int32_t ncap = *cap ? *cap : 512;
+        while (ncap < need && ncap < IOR_TX_MAX_BYTES) ncap = ncap <= IOR_TX_MAX_BYTES / 2 ? ncap * 2 : IOR_TX_MAX_BYTES;
+        if (ncap < need) return 0;
+        uint8_t *nb = (uint8_t *)realloc(*buf, (size_t)ncap);
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, (size_t)n);
+    *len = need;
+    return 1;
+}
+
+/* ============================================================================
+   WINDOWS MULTI-WORKER IOCP PROACTOR
+   ============================================================================ */
+#ifdef _WIN32
+
+#define IOR_WIN_OP_RECV    2
+#define IOR_WIN_OP_SEND    3
+
+#define IOR_WIN_KEY_SOCKET   1
+#define IOR_WIN_KEY_ACCEPT   2
+#define IOR_WIN_KEY_HANDOFF  3
+#define IOR_WIN_KEY_WAKE     4
+#define IOR_WIN_KEY_FILE     5
+
+#define IOR_WIN_ACCEPT_POOL  64
+#define IOR_WIN_ADDR_SZ      (sizeof(struct sockaddr_in) + 16)
+
+typedef struct ior_ring_s ior_ring;
+
+typedef struct {
+    OVERLAPPED ov;
+    int        op;
+    int32_t    slot;
+    uint32_t   gen;
+    int32_t    buf_id;
+} ior_win_ov;
+
+typedef struct {
+    OVERLAPPED ov;
+    SOCKET     accept_sock;
+    uint8_t    in_flight;
+    uint8_t    addr_buf[IOR_WIN_ADDR_SZ * 2];
+} ior_win_accept_ctx;
+
+typedef struct {
+    SOCKET   sock;
+    uint8_t  state;
+    uint8_t  rx_in_flight;
+    uint8_t  tx_in_flight;
+    uint8_t  tx_after;
+    uint8_t  tx_q_after;
+    uint8_t  tx_q_has_after;
+    uint32_t gen;
+    uint8_t *tx_buf;
+    int32_t  tx_cap;
+    int32_t  tx_len;
+    int32_t  tx_off;
+    uint8_t *tx_q;
+    int32_t  tx_q_cap;
+    int32_t  tx_q_len;
+    ior_win_ov rx_ov;
+    ior_win_ov tx_ov;
+} ior_win_slot;
+
+typedef struct {
+    int64_t  tag;
+    uint64_t deadline_ms;
+    uint8_t  active;
+} ior_timer;
+
+typedef struct {
+    int64_t tag;
+    int32_t buf_id;
+    int32_t res;
+} ior_win_file_res;
+
+typedef struct {
+    SOCKET         listen_sock;
+    uint32_t       host_ip;
+    uint16_t       port;
+    LPFN_ACCEPTEX  fn_acceptex;
+    ior_ring      *owner;
+    ior_ring      *workers[IOR_MAX_RINGS];
+    LONG           n_workers;
+    volatile LONG  rr;
+    ior_win_accept_ctx accepts[IOR_WIN_ACCEPT_POOL];
+    int            active;
+} ior_win_listener;
+
+struct ior_ring_s {
+    HANDLE            iocp;
+    int32_t           max_slots;
+    int32_t           rx_bufs;
+    int32_t           rx_buf_size;
+    uint8_t          *rx_slab;
+    int32_t          *rx_free;
+    int32_t           rx_free_top;
+    ior_win_slot     *slots;
+    int32_t          *slot_free;
+    int32_t           slot_free_top;
+    uint32_t          next_gen;
+    ior_win_listener *listener;
+    int               owns_listener;
+    ior_timer         timers[IOR_MAX_TIMERS];
+    ior_ev_item      *q;
+    int32_t           q_count;
+    int32_t           q_cap;
+};
+
+static SRWLOCK ior_mu = SRWLOCK_INIT;
+static int ior_wsa_ready = 0;
+static ior_ring *ior_rings[IOR_MAX_RINGS];
+static ior_win_listener ior_win_listeners[16];
+
+static void ior_win_q_push(ior_ring *r, int64_t k, int64_t s, int64_t g, int64_t a, int64_t l) {
+    ior_evq_push(&r->q, &r->q_count, &r->q_cap, k, s, g, a, l);
+}
+
+static void ior_win_init_wsa(void) {
+    if (!ior_wsa_ready) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) ior_wsa_ready = 1;
+    }
+}
+
+static int32_t ior_win_rx_alloc(ior_ring *r) {
+    if (r->rx_free_top <= 0) return -1;
+    return r->rx_free[--r->rx_free_top];
+}
+
+static void ior_win_rx_free(ior_ring *r, int32_t bid) {
+    if (bid < 0 || bid >= r->rx_bufs || r->rx_free_top >= r->rx_bufs) return;
+    r->rx_free[r->rx_free_top++] = bid;
+}
+
+static int32_t ior_win_slot_alloc(ior_ring *r) {
+    if (r->slot_free_top <= 0) return -1;
+    return r->slot_free[--r->slot_free_top];
+}
+
+static void ior_win_slot_free(ior_ring *r, int32_t s) {
+    if (s < 0 || s >= r->max_slots || r->slot_free_top >= r->max_slots) return;
+    ior_win_slot *sl = &r->slots[s];
+    sl->state = IOR_SLOT_FREE;
+    sl->sock = INVALID_SOCKET;
+    sl->rx_in_flight = 0;
+    sl->tx_in_flight = 0;
+    sl->tx_after = IOR_AFTER_NONE;
+    sl->tx_q_len = 0;
+    sl->tx_q_after = IOR_AFTER_NONE;
+    sl->tx_q_has_after = 0;
+    r->slot_free[r->slot_free_top++] = s;
+}
+
+static int ior_win_post_accept(ior_win_listener *lst, ior_win_accept_ctx *ac) {
+    if (ac->in_flight || lst->listen_sock == INVALID_SOCKET) return 0;
+    SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET) return 0;
+    memset(&ac->ov, 0, sizeof(ac->ov));
+    ac->accept_sock = s;
+    DWORD bytes = 0;
+    BOOL ok = lst->fn_acceptex(lst->listen_sock, s, ac->addr_buf, 0,
+                               IOR_WIN_ADDR_SZ, IOR_WIN_ADDR_SZ, &bytes, &ac->ov);
+    if (!ok && WSAGetLastError() != ERROR_IO_PENDING) {
+        closesocket(s);
+        ac->accept_sock = INVALID_SOCKET;
+        return 0;
+    }
+    ac->in_flight = 1;
+    return 1;
+}
+
+static int ior_win_post_recv(ior_ring *r, int32_t sidx) {
+    ior_win_slot *sl = &r->slots[sidx];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->rx_in_flight) return 0;
+    int32_t bid = ior_win_rx_alloc(r);
+    if (bid < 0) return 0;
+    memset(&sl->rx_ov.ov, 0, sizeof(OVERLAPPED));
+    sl->rx_ov.op = IOR_WIN_OP_RECV;
+    sl->rx_ov.slot = sidx;
+    sl->rx_ov.gen = sl->gen;
+    sl->rx_ov.buf_id = bid;
+    WSABUF wb;
+    wb.buf = (CHAR *)(r->rx_slab + (size_t)bid * (size_t)r->rx_buf_size);
+    wb.len = (ULONG)r->rx_buf_size;
+    DWORD flags = 0;
+    int rc = WSARecv(sl->sock, &wb, 1, NULL, &flags, &sl->rx_ov.ov, NULL);
+    if (rc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
+        ior_win_rx_free(r, bid);
+        return 0;
+    }
+    sl->rx_in_flight = 1;
+    return 1;
+}
+
+static int ior_win_post_send(ior_ring *r, int32_t sidx) {
+    ior_win_slot *sl = &r->slots[sidx];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->tx_in_flight) return 0;
+    memset(&sl->tx_ov.ov, 0, sizeof(OVERLAPPED));
+    sl->tx_ov.op = IOR_WIN_OP_SEND;
+    sl->tx_ov.slot = sidx;
+    sl->tx_ov.gen = sl->gen;
+    sl->tx_ov.buf_id = -1;
+    WSABUF wb;
+    wb.buf = (CHAR *)(sl->tx_buf + sl->tx_off);
+    wb.len = (ULONG)(sl->tx_len - sl->tx_off);
+    int rc = WSASend(sl->sock, &wb, 1, NULL, 0, &sl->tx_ov.ov, NULL);
+    if (rc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) return 0;
+    sl->tx_in_flight = 1;
+    return 1;
+}
+
+static void ior_win_begin_close(ior_ring *r, int32_t sidx) {
+    ior_win_slot *sl = &r->slots[sidx];
+    if (sl->state == IOR_SLOT_FREE) return;
+    sl->tx_q_len = 0;
+    sl->tx_q_has_after = 0;
+    if (sl->sock != INVALID_SOCKET) {
+        CancelIoEx((HANDLE)sl->sock, NULL);
+        closesocket(sl->sock);
+        sl->sock = INVALID_SOCKET;
+    }
+    sl->state = IOR_SLOT_CLOSING;
+    if (!sl->rx_in_flight && !sl->tx_in_flight) {
+        ior_win_slot_free(r, sidx);
+    }
+}
+
+static ior_ring *ior_get(int64_t h) {
+    if (h < 1 || h > IOR_MAX_RINGS) return NULL;
+    return ior_rings[h - 1];
+}
+
+int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size) {
+    AcquireSRWLockExclusive(&ior_mu);
+    ior_win_init_wsa();
+    int ridx = -1;
+    for (int i = 0; i < IOR_MAX_RINGS; i++) if (!ior_rings[i]) { ridx = i; break; }
+    if (ridx < 0) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
+    if (max_slots < 16) max_slots = 16;
+    if (max_slots > 32768) max_slots = 32768;
+    if (rx_bufs < 32) rx_bufs = 32;
+    if (rx_bufs > 32768) rx_bufs = 32768;
+    if (rx_buf_size < 1024) rx_buf_size = 1024;
+    if (rx_buf_size > 65536) rx_buf_size = 65536;
+    ior_ring *r = (ior_ring *)calloc(1, sizeof(ior_ring));
+    if (!r) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
+    r->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    r->max_slots = (int32_t)max_slots;
+    r->rx_bufs = (int32_t)rx_bufs;
+    r->rx_buf_size = (int32_t)rx_buf_size;
+    r->rx_slab = (uint8_t *)malloc((size_t)rx_bufs * (size_t)rx_buf_size);
+    r->rx_free = (int32_t *)malloc((size_t)rx_bufs * sizeof(int32_t));
+    r->slots = (ior_win_slot *)calloc((size_t)max_slots, sizeof(ior_win_slot));
+    r->slot_free = (int32_t *)malloc((size_t)max_slots * sizeof(int32_t));
+    if (!r->iocp || !r->rx_slab || !r->rx_free || !r->slots || !r->slot_free) {
+        if (r->iocp) CloseHandle(r->iocp);
+        free(r->rx_slab); free(r->rx_free); free(r->slots); free(r->slot_free); free(r);
+        ReleaseSRWLockExclusive(&ior_mu);
+        return -1;
+    }
+    for (int32_t i = 0; i < r->rx_bufs; i++) r->rx_free[i] = r->rx_bufs - 1 - i;
+    r->rx_free_top = r->rx_bufs;
+    for (int32_t i = 0; i < r->max_slots; i++) {
+        r->slots[i].sock = INVALID_SOCKET;
+        r->slot_free[i] = r->max_slots - 1 - i;
+    }
+    r->slot_free_top = r->max_slots;
+    r->next_gen = 1;
+    ior_rings[ridx] = r;
+    ReleaseSRWLockExclusive(&ior_mu);
+    return (int64_t)(ridx + 1);
+}
+
+static int ior_win_has_pending_io(ior_ring *r, ior_win_listener *owned_lst) {
+    for (int32_t i = 0; i < r->max_slots; i++) {
+        if (r->slots[i].rx_in_flight || r->slots[i].tx_in_flight) return 1;
+    }
+    if (owned_lst) {
+        for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+            if (owned_lst->accepts[i].in_flight) return 1;
+        }
+    }
+    return 0;
+}
+
+void goose_ior_ring_free(int64_t h) {
+    ior_win_listener *owned_lst = NULL;
+    AcquireSRWLockExclusive(&ior_mu);
+    ior_ring *r = ior_get(h);
+    if (!r) { ReleaseSRWLockExclusive(&ior_mu); return; }
+    ior_rings[h - 1] = NULL;
+    if (r->listener) {
+        ior_win_listener *lst = r->listener;
+        if (r->owns_listener) {
+            owned_lst = lst;
+            for (LONG i = 0; i < lst->n_workers; i++) {
+                if (lst->workers[i]) lst->workers[i]->listener = NULL;
+            }
+            lst->n_workers = 0;
+            if (lst->listen_sock != INVALID_SOCKET) {
+                CancelIoEx((HANDLE)lst->listen_sock, NULL);
+                closesocket(lst->listen_sock);
+                lst->listen_sock = INVALID_SOCKET;
+            }
+        } else {
+            for (LONG i = 0; i < lst->n_workers; i++) {
+                if (lst->workers[i] == r) {
+                    lst->workers[i] = lst->workers[--lst->n_workers];
+                    break;
+                }
+            }
+            r->listener = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&ior_mu);
+
+    /* Cancel and close all active sockets, then drain all in-flight OVERLAPPEDs before freeing memory. */
+    for (int32_t i = 0; i < r->max_slots; i++) {
+        if (r->slots[i].sock != INVALID_SOCKET) {
+            CancelIoEx((HANDLE)r->slots[i].sock, NULL);
+            closesocket(r->slots[i].sock);
+            r->slots[i].sock = INVALID_SOCKET;
+        }
+    }
+    for (int attempt = 0; attempt < 256; attempt++) {
+        int pending = ior_win_has_pending_io(r, owned_lst);
+        OVERLAPPED_ENTRY entries[64];
+        ULONG removed = 0;
+        BOOL ok = GetQueuedCompletionStatusEx(r->iocp, entries, 64, &removed, pending ? 20 : 0, FALSE);
+        if (!ok || removed == 0) {
+            if (!pending) break;
+            continue;
+        }
+        for (ULONG i = 0; i < removed; i++) {
+            ULONG_PTR key = entries[i].lpCompletionKey;
+            LPOVERLAPPED ov = entries[i].lpOverlapped;
+            if (key == IOR_WIN_KEY_HANDOFF) {
+                SOCKET cfd = (SOCKET)(uintptr_t)ov;
+                if (cfd != INVALID_SOCKET) closesocket(cfd);
+            } else if (key == IOR_WIN_KEY_FILE && ov) {
+                free((ior_win_file_res *)ov);
+            } else if (key == IOR_WIN_KEY_ACCEPT && ov && owned_lst) {
+                ior_win_accept_ctx *ac = (ior_win_accept_ctx *)ov;
+                ac->in_flight = 0;
+                if (ac->accept_sock != INVALID_SOCKET) {
+                    closesocket(ac->accept_sock);
+                    ac->accept_sock = INVALID_SOCKET;
+                }
+            } else if (key == IOR_WIN_KEY_SOCKET && ov) {
+                ior_win_ov *wov = (ior_win_ov *)ov;
+                if (wov->slot >= 0 && wov->slot < r->max_slots) {
+                    if (wov->op == IOR_WIN_OP_RECV) r->slots[wov->slot].rx_in_flight = 0;
+                    else if (wov->op == IOR_WIN_OP_SEND) r->slots[wov->slot].tx_in_flight = 0;
+                }
+            }
+        }
+    }
+    if (owned_lst) {
+        AcquireSRWLockExclusive(&ior_mu);
+        for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+            if (owned_lst->accepts[i].accept_sock != INVALID_SOCKET) {
+                closesocket(owned_lst->accepts[i].accept_sock);
+                owned_lst->accepts[i].accept_sock = INVALID_SOCKET;
+            }
+        }
+        owned_lst->active = 0;
+        ReleaseSRWLockExclusive(&ior_mu);
+    }
+    for (int32_t i = 0; i < r->max_slots; i++) {
+        free(r->slots[i].tx_buf);
+        free(r->slots[i].tx_q);
+    }
+    if (r->iocp) CloseHandle(r->iocp);
+    free(r->q);
+    free(r->rx_slab);
+    free(r->rx_free);
+    free(r->slots);
+    free(r->slot_free);
+    free(r);
+}
+
+int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    ior_ring *r = ior_get(h);
+    if (!r || r->listener || port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (host.len > 0) {
+        char hbuf[64];
+        memcpy(hbuf, host.data, (size_t)host.len);
+        hbuf[host.len] = 0;
+        if (inet_pton(AF_INET, hbuf, &addr.sin_addr) != 1) return -1;
+    } else {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    AcquireSRWLockExclusive(&ior_mu);
+    if (reuseport && port > 0) {
+        for (int i = 0; i < 16; i++) {
+            ior_win_listener *lst = &ior_win_listeners[i];
+            if (lst->active && lst->listen_sock != INVALID_SOCKET &&
+                lst->port == (uint16_t)port && lst->host_ip == addr.sin_addr.s_addr) {
+                if (lst->n_workers >= IOR_MAX_RINGS) {
+                    ReleaseSRWLockExclusive(&ior_mu);
+                    return -1;
+                }
+                lst->workers[lst->n_workers++] = r;
+                r->listener = lst;
+                r->owns_listener = 0;
+                SOCKET ls = lst->listen_sock;
+                ReleaseSRWLockExclusive(&ior_mu);
+                return (int64_t)ls;
+            }
+        }
+    }
+    int lslot = -1;
+    for (int i = 0; i < 16; i++) if (!ior_win_listeners[i].active) { lslot = i; break; }
+    if (lslot < 0) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
+    SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, SOMAXCONN) != 0) {
+        closesocket(s);
+        ReleaseSRWLockExclusive(&ior_mu);
+        return -1;
+    }
+    GUID guid_acceptex = WSAID_ACCEPTEX;
+    LPFN_ACCEPTEX fn_acceptex = NULL;
+    DWORD bytes = 0;
+    if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid_acceptex, sizeof(guid_acceptex),
+                 &fn_acceptex, sizeof(fn_acceptex), &bytes, NULL, NULL) != 0 || !fn_acceptex) {
+        closesocket(s);
+        ReleaseSRWLockExclusive(&ior_mu);
+        return -1;
+    }
+    if (!CreateIoCompletionPort((HANDLE)s, r->iocp, (ULONG_PTR)IOR_WIN_KEY_ACCEPT, 0)) {
+        closesocket(s);
+        ReleaseSRWLockExclusive(&ior_mu);
+        return -1;
+    }
+    struct sockaddr_in bound;
+    int blen = (int)sizeof(bound);
+    uint16_t bound_port = (uint16_t)port;
+    if (getsockname(s, (struct sockaddr *)&bound, &blen) == 0) bound_port = ntohs(bound.sin_port);
+
+    ior_win_listener *lst = &ior_win_listeners[lslot];
+    memset(lst, 0, sizeof(*lst));
+    lst->listen_sock = s;
+    lst->host_ip = addr.sin_addr.s_addr;
+    lst->port = bound_port;
+    lst->fn_acceptex = fn_acceptex;
+    lst->owner = r;
+    lst->workers[0] = r;
+    lst->n_workers = 1;
+    lst->active = 1;
+    for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+        lst->accepts[i].accept_sock = INVALID_SOCKET;
+        ior_win_post_accept(lst, &lst->accepts[i]);
+    }
+    r->listener = lst;
+    r->owns_listener = 1;
+    ReleaseSRWLockExclusive(&ior_mu);
+    return (int64_t)s;
+}
+
+uint8_t goose_ior_adopt_listen(int64_t h, int64_t listen_fd) {
+    (void)h; (void)listen_fd;
+    return 0;
+}
+
+int64_t goose_ior_local_port(int64_t h) {
+    AcquireSRWLockShared(&ior_mu);
+    ior_ring *r = ior_get(h);
+    int64_t port = (r && r->listener) ? (int64_t)r->listener->port : -1;
+    ReleaseSRWLockShared(&ior_mu);
+    return port;
+}
+
+int64_t goose_ior_rx_into(int64_t h, int64_t buf_id, int64_t len, gs_rref out) {
+    ior_ring *r = ior_get(h);
+    if (!r || buf_id < 0 || buf_id >= r->rx_bufs || len <= 0) return 0;
+    if (len > r->rx_buf_size) len = r->rx_buf_size;
+    uint8_t *dst = (uint8_t *)out.stk->top;
+    for (int64_t p = 0; p < len; p += 4096) ((volatile uint8_t *)dst)[p] = 0;
+    ((volatile uint8_t *)dst)[len - 1] = 0;
+    memcpy(dst, r->rx_slab + (size_t)buf_id * (size_t)r->rx_buf_size, (size_t)len);
+    out.stk->top += len;
+    out.hdr->len += len;
+    return len;
+}
+
+void goose_ior_rx_release(int64_t h, int64_t buf_id) {
+    ior_ring *r = ior_get(h);
+    if (r) ior_win_rx_free(r, (int32_t)buf_id);
+}
+
+int64_t goose_ior_rx_consume(int64_t h, int64_t buf_id, int64_t len, gs_rref out) {
+    ior_ring *r = ior_get(h);
+    if (!r || buf_id < 0 || buf_id >= r->rx_bufs) return 0;
+    int64_t copied = 0;
+    if (len > 0) {
+        if (len > r->rx_buf_size) len = r->rx_buf_size;
+        uint8_t *dst = (uint8_t *)out.stk->top;
+        for (int64_t p = 0; p < len; p += 4096) ((volatile uint8_t *)dst)[p] = 0;
+        ((volatile uint8_t *)dst)[len - 1] = 0;
+        memcpy(dst, r->rx_slab + (size_t)buf_id * (size_t)r->rx_buf_size, (size_t)len);
+        out.stk->top += len;
+        out.hdr->len += len;
+        copied = len;
+    }
+    ior_win_rx_free(r, (int32_t)buf_id);
+    return copied;
+}
+
+uint8_t goose_ior_submit_recv(int64_t h, int64_t slot, int64_t gen) {
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots) return 0;
+    ior_win_slot *sl = &r->slots[slot];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen) return 0;
+    if (sl->rx_in_flight) return 1;
+    return ior_win_post_recv(r, (int32_t)slot) ? 1 : 0;
+}
+
+static uint8_t ior_win_submit_send_common(int64_t h, int64_t slot, int64_t gen, ior_bytes data, uint8_t after) {
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots || data.len < 0 || data.len > IOR_TX_MAX_BYTES || (data.len > 0 && !data.data)) return 0;
+    ior_win_slot *sl = &r->slots[slot];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen) return 0;
+    if (sl->tx_in_flight) {
+        if (data.len > 0 && !ior_buf_append(&sl->tx_q, &sl->tx_q_cap, &sl->tx_q_len, data.data, data.len)) {
+            uint32_t g = sl->gen;
+            ior_win_begin_close(r, (int32_t)slot);
+            ior_win_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+            return 0;
+        }
+        if (!sl->tx_q_has_after || after >= sl->tx_q_after) {
+            sl->tx_q_after = after;
+            sl->tx_q_has_after = 1;
+        }
+        return 1;
+    }
+    if (data.len == 0) {
+        if (after == IOR_AFTER_CLOSE) {
+            uint32_t g = sl->gen;
+            ior_win_begin_close(r, (int32_t)slot);
+            ior_win_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+        } else if (after == IOR_AFTER_RECV) {
+            if (!sl->rx_in_flight && !ior_win_post_recv(r, (int32_t)slot)) {
+                uint32_t g = sl->gen;
+                ior_win_begin_close(r, (int32_t)slot);
+                ior_win_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+                return 0;
+            }
+        } else {
+            ior_win_q_push(r, IOR_EV_SEND_DONE, slot, sl->gen, 0, 0);
+        }
+        return 1;
+    }
+    sl->tx_len = 0;
+    if (!ior_buf_append(&sl->tx_buf, &sl->tx_cap, &sl->tx_len, data.data, data.len)) {
+        uint32_t g = sl->gen;
+        ior_win_begin_close(r, (int32_t)slot);
+        ior_win_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+        return 0;
+    }
+    sl->tx_off = 0;
+    sl->tx_after = after;
+    if (!ior_win_post_send(r, (int32_t)slot)) {
+        uint32_t g = sl->gen;
+        ior_win_begin_close(r, (int32_t)slot);
+        ior_win_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+        return 0;
+    }
+    return 1;
+}
+
+uint8_t goose_ior_submit_send(int64_t h, int64_t slot, int64_t gen, ior_bytes data) {
+    return ior_win_submit_send_common(h, slot, gen, data, IOR_AFTER_NONE);
+}
+
+uint8_t goose_ior_submit_send_recv(int64_t h, int64_t slot, int64_t gen, ior_bytes data) {
+    return ior_win_submit_send_common(h, slot, gen, data, IOR_AFTER_RECV);
+}
+
+uint8_t goose_ior_submit_send_close(int64_t h, int64_t slot, int64_t gen, ior_bytes data) {
+    return ior_win_submit_send_common(h, slot, gen, data, IOR_AFTER_CLOSE);
+}
+
+void goose_ior_submit_close(int64_t h, int64_t slot, int64_t gen) {
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots) return;
+    if (r->slots[slot].gen != (uint32_t)gen) return;
+    ior_win_begin_close(r, (int32_t)slot);
+}
+
+uint8_t goose_ior_submit_file_read(int64_t h, int64_t fd, int64_t offset, int64_t len, int64_t tag) {
+    ior_ring *r = ior_get(h);
+    if (!r || fd < 0 || offset < 0 || len <= 0) return 0;
+    if (len > r->rx_buf_size) len = r->rx_buf_size;
+    int32_t bid = ior_win_rx_alloc(r);
+    if (bid < 0) return 0;
+    HANDLE fh = (HANDLE)_get_osfhandle((int)fd);
+    int32_t res = -1;
+    if (fh != INVALID_HANDLE_VALUE) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)(offset & 0xFFFFFFFFULL);
+        ov.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
+        DWORD got = 0;
+        BOOL ok = ReadFile(fh, r->rx_slab + (size_t)bid * (size_t)r->rx_buf_size, (DWORD)len, &got, &ov);
+        if (ok) {
+            res = (int32_t)got;
+        } else {
+            DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF) {
+                res = 0;
+            } else if (err == ERROR_IO_PENDING) {
+                if (GetOverlappedResult(fh, &ov, &got, TRUE)) res = (int32_t)got;
+                else if (GetLastError() == ERROR_HANDLE_EOF) res = 0;
+            }
+        }
+    }
+    ior_win_file_res *fr = (ior_win_file_res *)malloc(sizeof(ior_win_file_res));
+    if (!fr) { ior_win_rx_free(r, bid); return 0; }
+    fr->tag = tag;
+    fr->buf_id = res > 0 ? bid : -1;
+    fr->res = res;
+    if (res <= 0) ior_win_rx_free(r, bid);
+    if (!PostQueuedCompletionStatus(r->iocp, 0, (ULONG_PTR)IOR_WIN_KEY_FILE, (LPOVERLAPPED)fr)) {
+        if (fr->buf_id >= 0) ior_win_rx_free(r, fr->buf_id);
+        free(fr);
+        return 0;
+    }
+    return 1;
+}
+
+uint8_t goose_ior_submit_timeout(int64_t h, int64_t timeout_ms, int64_t tag) {
+    ior_ring *r = ior_get(h);
+    if (!r || timeout_ms < 0) return 0;
+    for (int i = 0; i < IOR_MAX_TIMERS; i++) {
+        if (!r->timers[i].active) {
+            r->timers[i].active = 1;
+            r->timers[i].tag = tag;
+            r->timers[i].deadline_ms = ior_now_ms() + (uint64_t)timeout_ms;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int64_t goose_ior_wake_fd(int64_t h) { (void)h; return -1; }
+
+void goose_ior_wake(int64_t h) {
+    AcquireSRWLockShared(&ior_mu);
+    ior_ring *r = ior_get(h);
+    if (r && r->iocp) PostQueuedCompletionStatus(r->iocp, 0, (ULONG_PTR)IOR_WIN_KEY_WAKE, NULL);
+    ReleaseSRWLockShared(&ior_mu);
+}
+
+int64_t goose_ior_backend(int64_t h) {
+    return ior_get(h) ? IOR_BE_IOCP : 0;
+}
+
+static void ior_win_adopt_client(ior_ring *r, SOCKET cfd,
+                                 gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev_gens,
+                                 gs_rref ev_aux, gs_rref ev_lens, int64_t *nev) {
+    int one = 1;
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+    int32_t sidx = ior_win_slot_alloc(r);
+    if (sidx < 0) { closesocket(cfd); return; }
+    if (!CreateIoCompletionPort((HANDLE)cfd, r->iocp, (ULONG_PTR)IOR_WIN_KEY_SOCKET, 0)) {
+        ior_win_slot_free(r, sidx);
+        closesocket(cfd);
+        return;
+    }
+    ior_win_slot *sl = &r->slots[sidx];
+    sl->sock = cfd;
+    sl->state = IOR_SLOT_ACTIVE;
+    sl->gen = ++r->next_gen;
+    sl->rx_in_flight = 0;
+    sl->tx_in_flight = 0;
+    sl->tx_after = IOR_AFTER_NONE;
+    sl->tx_q_len = 0;
+    sl->tx_q_has_after = 0;
+    if (!ior_win_post_recv(r, sidx)) {
+        ior_win_begin_close(r, sidx);
+        return;
+    }
+    ior_push_i64(ev_kinds, IOR_EV_ACCEPT);
+    ior_push_i64(ev_slots, sidx);
+    ior_push_i64(ev_gens, sl->gen);
+    ior_push_i64(ev_aux, (int64_t)cfd);
+    ior_push_i64(ev_lens, 0);
+    (*nev)++;
+}
+
+int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev_gens,
+                       gs_rref ev_aux, gs_rref ev_lens, int64_t timeout_ms) {
+    ior_ring *r = ior_get(h);
+    if (!r) return -1;
+    int64_t nev = 0;
+    if (r->q_count > 0) {
+        for (int32_t i = 0; i < r->q_count; i++) {
+            ior_push_i64(ev_kinds, r->q[i].k);
+            ior_push_i64(ev_slots, r->q[i].s);
+            ior_push_i64(ev_gens, r->q[i].g);
+            ior_push_i64(ev_aux, r->q[i].a);
+            ior_push_i64(ev_lens, r->q[i].l);
+            nev++;
+        }
+        r->q_count = 0;
+    }
+    if (r->owns_listener && r->listener && r->listener->active) {
+        for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+            if (!r->listener->accepts[i].in_flight) ior_win_post_accept(r->listener, &r->listener->accepts[i]);
+        }
+    }
+
+    uint64_t now = ior_now_ms();
+    DWORD wait_ms = timeout_ms < 0 ? INFINITE : (DWORD)(timeout_ms > 60000 ? 60000 : timeout_ms);
+    for (int i = 0; i < IOR_MAX_TIMERS; i++) {
+        if (!r->timers[i].active) continue;
+        if (r->timers[i].deadline_ms <= now) {
+            r->timers[i].active = 0;
+            ior_push_i64(ev_kinds, IOR_EV_TIMEOUT);
+            ior_push_i64(ev_slots, r->timers[i].tag);
+            ior_push_i64(ev_gens, 0);
+            ior_push_i64(ev_aux, 0);
+            ior_push_i64(ev_lens, 0);
+            nev++;
+        } else {
+            uint64_t rem = r->timers[i].deadline_ms - now;
+            if (rem > 60000ULL) rem = 60000ULL;
+            if (wait_ms == INFINITE || rem < (uint64_t)wait_ms) wait_ms = (DWORD)rem;
+        }
+    }
+    if (nev > 0) wait_ms = 0;
+
+    OVERLAPPED_ENTRY entries[256];
+    ULONG removed = 0;
+    BOOL ok = GetQueuedCompletionStatusEx(r->iocp, entries, 256, &removed, wait_ms, FALSE);
+    if (!ok) {
+        if (GetLastError() == WAIT_TIMEOUT) {
+            uint64_t now2 = ior_now_ms();
+            for (int i = 0; i < IOR_MAX_TIMERS; i++) {
+                if (r->timers[i].active && r->timers[i].deadline_ms <= now2) {
+                    r->timers[i].active = 0;
+                    ior_push_i64(ev_kinds, IOR_EV_TIMEOUT);
+                    ior_push_i64(ev_slots, r->timers[i].tag);
+                    ior_push_i64(ev_gens, 0);
+                    ior_push_i64(ev_aux, 0);
+                    ior_push_i64(ev_lens, 0);
+                    nev++;
+                }
+            }
+        }
+        return nev;
+    }
+
+    for (ULONG i = 0; i < removed; i++) {
+        ULONG_PTR key = entries[i].lpCompletionKey;
+        LPOVERLAPPED ov = entries[i].lpOverlapped;
+        DWORD nbytes = entries[i].dwNumberOfBytesTransferred;
+        if (key == IOR_WIN_KEY_WAKE) {
+            ior_push_i64(ev_kinds, IOR_EV_WAKE);
+            ior_push_i64(ev_slots, -1);
+            ior_push_i64(ev_gens, 0);
+            ior_push_i64(ev_aux, 0);
+            ior_push_i64(ev_lens, 0);
+            nev++;
+            continue;
+        }
+        if (key == IOR_WIN_KEY_FILE && ov) {
+            ior_win_file_res *fr = (ior_win_file_res *)ov;
+            ior_push_i64(ev_kinds, IOR_EV_FILE_READ);
+            ior_push_i64(ev_slots, fr->tag);
+            ior_push_i64(ev_gens, 0);
+            ior_push_i64(ev_aux, fr->buf_id);
+            ior_push_i64(ev_lens, fr->res);
+            free(fr);
+            nev++;
+            continue;
+        }
+        if (key == IOR_WIN_KEY_HANDOFF) {
+            SOCKET cfd = (SOCKET)(uintptr_t)ov;
+            ior_win_adopt_client(r, cfd, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev);
+            continue;
+        }
+        if (key == IOR_WIN_KEY_ACCEPT && ov && r->listener) {
+            ior_win_listener *lst = r->listener;
+            ior_win_accept_ctx *ac = (ior_win_accept_ctx *)ov;
+            ac->in_flight = 0;
+            SOCKET cfd = ac->accept_sock;
+            ac->accept_sock = INVALID_SOCKET;
+            BOOL aok = (entries[i].Internal == 0 && cfd != INVALID_SOCKET);
+            if (lst->active) ior_win_post_accept(lst, ac);
+            if (!aok) {
+                if (cfd != INVALID_SOCKET) closesocket(cfd);
+                continue;
+            }
+            setsockopt(cfd, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                       (const char *)&lst->listen_sock, sizeof(lst->listen_sock));
+            int adopt_local = 0;
+            AcquireSRWLockShared(&ior_mu);
+            LONG nw = lst->n_workers;
+            ior_ring *target = r;
+            if (nw > 1) {
+                ULONG idx = ((ULONG)InterlockedIncrement(&lst->rr) - 1u) % (ULONG)nw;
+                target = lst->workers[idx];
+            }
+            if (!target || target == r) {
+                adopt_local = 1;
+            } else {
+                if (!PostQueuedCompletionStatus(target->iocp, 0, (ULONG_PTR)IOR_WIN_KEY_HANDOFF,
+                                                (LPOVERLAPPED)(uintptr_t)cfd)) {
+                    closesocket(cfd);
+                }
+            }
+            ReleaseSRWLockShared(&ior_mu);
+            if (adopt_local) {
+                ior_win_adopt_client(r, cfd, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev);
+            }
+            continue;
+        }
+        if (key == IOR_WIN_KEY_SOCKET && ov) {
+            ior_win_ov *wov = (ior_win_ov *)ov;
+            int32_t sidx = wov->slot;
+            if (sidx < 0 || sidx >= r->max_slots) continue;
+            ior_win_slot *sl = &r->slots[sidx];
+            if (wov->op == IOR_WIN_OP_RECV) {
+                sl->rx_in_flight = 0;
+                int32_t bid = wov->buf_id;
+                if (sl->state != IOR_SLOT_ACTIVE || sl->gen != wov->gen ||
+                    entries[i].Internal != 0 || nbytes == 0) {
+                    ior_win_rx_free(r, bid);
+                    if (sl->state == IOR_SLOT_ACTIVE && sl->gen == wov->gen) {
+                        uint32_t g = sl->gen;
+                        ior_win_begin_close(r, sidx);
+                        ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                        ior_push_i64(ev_slots, sidx);
+                        ior_push_i64(ev_gens, g);
+                        ior_push_i64(ev_aux, 0);
+                        ior_push_i64(ev_lens, 0);
+                        nev++;
+                    } else if (sl->state == IOR_SLOT_CLOSING && !sl->rx_in_flight && !sl->tx_in_flight) {
+                        ior_win_slot_free(r, sidx);
+                    }
+                    continue;
+                }
+                ior_push_i64(ev_kinds, IOR_EV_RECV);
+                ior_push_i64(ev_slots, sidx);
+                ior_push_i64(ev_gens, sl->gen);
+                ior_push_i64(ev_aux, bid);
+                ior_push_i64(ev_lens, (int64_t)nbytes);
+                nev++;
+            } else if (wov->op == IOR_WIN_OP_SEND) {
+                sl->tx_in_flight = 0;
+                if (sl->state != IOR_SLOT_ACTIVE || sl->gen != wov->gen ||
+                    entries[i].Internal != 0 || nbytes == 0) {
+                    if (sl->state == IOR_SLOT_ACTIVE && sl->gen == wov->gen) {
+                        uint32_t g = sl->gen;
+                        ior_win_begin_close(r, sidx);
+                        ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                        ior_push_i64(ev_slots, sidx);
+                        ior_push_i64(ev_gens, g);
+                        ior_push_i64(ev_aux, 0);
+                        ior_push_i64(ev_lens, 0);
+                        nev++;
+                    } else if (sl->state == IOR_SLOT_CLOSING && !sl->rx_in_flight && !sl->tx_in_flight) {
+                        ior_win_slot_free(r, sidx);
+                    }
+                    continue;
+                }
+                sl->tx_off += (int32_t)nbytes;
+                if (sl->tx_off < sl->tx_len) {
+                    if (!ior_win_post_send(r, sidx)) {
+                        uint32_t g = sl->gen;
+                        ior_win_begin_close(r, sidx);
+                        ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                        ior_push_i64(ev_slots, sidx);
+                        ior_push_i64(ev_gens, g);
+                        ior_push_i64(ev_aux, 0);
+                        ior_push_i64(ev_lens, 0);
+                        nev++;
+                    }
+                    continue;
+                }
+                /* If more data was queued while this send was in flight, swap & send it next! */
+                if (sl->tx_q_len > 0) {
+                    uint8_t *tmp_b = sl->tx_buf; int32_t tmp_c = sl->tx_cap;
+                    sl->tx_buf = sl->tx_q; sl->tx_cap = sl->tx_q_cap; sl->tx_len = sl->tx_q_len; sl->tx_off = 0;
+                    sl->tx_q = tmp_b; sl->tx_q_cap = tmp_c; sl->tx_q_len = 0;
+                    if (sl->tx_q_has_after) {
+                        if (sl->tx_q_after > sl->tx_after) sl->tx_after = sl->tx_q_after;
+                        sl->tx_q_has_after = 0;
+                    }
+                    if (!ior_win_post_send(r, sidx)) {
+                        uint32_t g = sl->gen;
+                        ior_win_begin_close(r, sidx);
+                        ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                        ior_push_i64(ev_slots, sidx);
+                        ior_push_i64(ev_gens, g);
+                        ior_push_i64(ev_aux, 0);
+                        ior_push_i64(ev_lens, 0);
+                        nev++;
+                    }
+                    continue;
+                }
+                uint8_t after = (sl->tx_q_has_after && sl->tx_q_after > sl->tx_after) ? sl->tx_q_after : sl->tx_after;
+                sl->tx_after = IOR_AFTER_NONE;
+                sl->tx_q_has_after = 0;
+                if (after == IOR_AFTER_RECV) {
+                    if (!sl->rx_in_flight && !ior_win_post_recv(r, sidx)) {
+                        uint32_t g = sl->gen;
+                        ior_win_begin_close(r, sidx);
+                        ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                        ior_push_i64(ev_slots, sidx);
+                        ior_push_i64(ev_gens, g);
+                        ior_push_i64(ev_aux, 0);
+                        ior_push_i64(ev_lens, 0);
+                        nev++;
+                    }
+                } else if (after == IOR_AFTER_CLOSE) {
+                    uint32_t g = sl->gen;
+                    ior_win_begin_close(r, sidx);
+                    ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                    ior_push_i64(ev_slots, sidx);
+                    ior_push_i64(ev_gens, g);
+                    ior_push_i64(ev_aux, 0);
+                    ior_push_i64(ev_lens, 0);
+                    nev++;
+                } else {
+                    ior_push_i64(ev_kinds, IOR_EV_SEND_DONE);
+                    ior_push_i64(ev_slots, sidx);
+                    ior_push_i64(ev_gens, sl->gen);
+                    ior_push_i64(ev_aux, 0);
+                    ior_push_i64(ev_lens, sl->tx_len);
+                    nev++;
+                }
+            }
+        }
+    }
+    return nev;
+}
+
+/* ============================================================================
+   LINUX TRUE COMPLETION IO_URING PROACTOR (+ EPOLL & POSIX POLL FALLBACKS)
+   ============================================================================ */
+#else
+
+#include <pthread.h>
+static pthread_mutex_t ior_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* 64-bit user_data encoding for io_uring SQEs:
+   bits  0..3  (4b): op tag
+   bits  4..27 (24b): slot / op index
+   bits 28..63 (36b): generation / tag */
+#define IOR_UD_NONE    0u
+#define IOR_UD_ACCEPT  1u
+#define IOR_UD_RECV    2u
+#define IOR_UD_SEND    3u
+#define IOR_UD_CLOSE   4u
+#define IOR_UD_WAKE    5u
+#define IOR_UD_FILE    6u
+#define IOR_UD_TIMEOUT 7u
+
+static inline uint64_t ior_pack_ud(uint32_t op, uint32_t slot, uint64_t gen) {
+    return ((uint64_t)(op & 0xFu)) |
+           (((uint64_t)(slot & 0xFFFFFFu)) << 4) |
+           ((gen & 0xFFFFFFFFFULL) << 28);
+}
+
+static inline int32_t ior_net_buf_count(int32_t rx_bufs) {
+    int32_t fbufs = rx_bufs >= 256 ? IOR_MAX_FILEOPS : (rx_bufs / 4);
+    if (fbufs < 4) fbufs = 4;
+    return rx_bufs - fbufs;
+}
+
+#ifdef IOR_HAS_URING_PROACTOR
+typedef struct {
+    int ring_fd;
+    void *sq_ptr; size_t sq_sz;
+    void *cq_ptr; size_t cq_sz;
+    struct io_uring_sqe *sqes; size_t sqes_sz;
+    uint32_t *sq_head;
+    uint32_t *sq_tail;
+    uint32_t *sq_mask;
+    uint32_t *sq_array;
+    uint32_t *cq_head;
+    uint32_t *cq_tail;
+    uint32_t *cq_mask;
+    struct io_uring_cqe *cqes;
+    uint32_t sq_entries;
+    /* Provided buffer ring (bgid 0). */
+    struct io_uring_buf_ring *pbuf;
+    size_t pbuf_sz;
+    uint32_t pbuf_mask;
+    uint16_t pbuf_tail;
+    uint16_t pbuf_dirty;
+} ior_uring_hw;
+#endif
+
+typedef struct {
+    int      fd;          /* non-direct fd (epoll/poll fallback only) */
+    uint8_t  state;
+    uint8_t  rx_in_flight;
+    uint8_t  tx_in_flight;
+    uint8_t  tx_linked;   /* 1 when active SEND was linked via IOSQE_IO_LINK */
+    uint8_t  tx_after;
+    uint8_t  tx_q_after;
+    uint8_t  tx_q_has_after;
+    uint8_t  close_pending;
+    uint8_t  emit_close;
+    uint8_t  recv_rearm;
+    uint8_t  want_write;  /* epoll/poll fallback */
+    uint32_t gen;
+    uint8_t *tx_buf;
+    int32_t  tx_cap;
+    int32_t  tx_len;
+    int32_t  tx_off;
+    uint8_t *tx_q;
+    int32_t  tx_q_cap;
+    int32_t  tx_q_len;
+} ior_posix_slot;
+
+typedef struct {
+    int64_t  tag;
+    int32_t  buf_id;
+    int32_t  res;
+    uint8_t  active;
+} ior_file_slot;
+
+typedef struct {
+    int64_t  tag;
+    uint64_t deadline_ms;
+    uint8_t  active;
+#ifdef IOR_HAS_URING_PROACTOR
+    struct __kernel_timespec ts;
+#endif
+} ior_timer_slot;
+
+typedef struct {
+    int             backend;
+    int             listen_fd;
+    int             wake_fd;
+    int             wake_wfd;     /* POSIX self-pipe write end (non-Linux) */
+    uint64_t        wake_buf;
+    int32_t         max_slots;
+    int32_t         rx_bufs;
+    int32_t         rx_buf_size;
+    uint8_t        *rx_slab;
+    int32_t        *rx_free;
+    int32_t         rx_free_top;
+    ior_posix_slot *slots;
+    int32_t        *slot_free;    /* fallback only */
+    int32_t         slot_free_top;
+    uint32_t        next_gen;
+    ior_file_slot   file_ops[IOR_MAX_FILEOPS];
+    ior_timer_slot  timers[IOR_MAX_TIMERS];
+    ior_ev_item    *q;
+    int32_t         q_count;
+    int32_t         q_cap;
+    struct pollfd  *poll_fds;
+    int32_t        *poll_map;
+    int32_t         poll_cap;
+#ifdef IOR_HAS_URING_PROACTOR
+    ior_uring_hw    u;
+    int             accept_armed;
+    int             accept_rearm;
+    int             any_recv_rearm;
+    int             any_close_rearm;
+#endif
+#ifdef __linux__
+    int             epfd;
+#endif
+} ior_ring;
+
+static ior_ring *ior_rings[IOR_MAX_RINGS];
+
+static ior_ring *ior_get(int64_t h) {
+    if (h < 1 || h > IOR_MAX_RINGS) return NULL;
+    return ior_rings[h - 1];
+}
+
+static void ior_q_push(ior_ring *r, int64_t k, int64_t s, int64_t g, int64_t a, int64_t l) {
+    ior_evq_push(&r->q, &r->q_count, &r->q_cap, k, s, g, a, l);
+}
+
+static int32_t ior_rx_alloc(ior_ring *r) {
+    if (r->rx_free_top <= 0) return -1;
+    return r->rx_free[--r->rx_free_top];
+}
+
+static void ior_rx_free_local(ior_ring *r, int32_t bid) {
+    if (bid < 0 || bid >= r->rx_bufs || r->rx_free_top >= r->rx_bufs) return;
+    r->rx_free[r->rx_free_top++] = bid;
+}
+
+static int ior_set_nb(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    return fl >= 0 && fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
+}
+
+#ifdef IOR_HAS_URING_PROACTOR
+static inline uint32_t ior_u_pending(ior_uring_hw *u) {
+    uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
+    return *u->sq_tail - head;
+}
+
+static inline void ior_u_pbuf_flush(ior_uring_hw *u) {
+    if (u->pbuf_dirty) {
+        atomic_store_explicit((_Atomic uint16_t *)&u->pbuf->tail, u->pbuf_tail, memory_order_release);
+        u->pbuf_dirty = 0;
+    }
+}
+
+static inline void ior_u_pbuf_push(ior_ring *r, uint16_t bid) {
+    ior_uring_hw *u = &r->u;
+    struct io_uring_buf *b = &u->pbuf->bufs[u->pbuf_tail & u->pbuf_mask];
+    b->addr = (uint64_t)(uintptr_t)(r->rx_slab + (size_t)bid * (size_t)r->rx_buf_size);
+    b->len = (uint32_t)r->rx_buf_size;
+    b->bid = bid;
+    u->pbuf_tail++;
+    u->pbuf_dirty = 1;
+}
+
+static void ior_u_flush(ior_uring_hw *u) {
+    ior_u_pbuf_flush(u);
+    for (;;) {
+        uint32_t n = ior_u_pending(u);
+        if (n == 0) return;
+        int rc = (int)syscall(__NR_io_uring_enter, u->ring_fd, n, 0, IORING_ENTER_GETEVENTS, NULL, 0);
+        if (rc >= 0 || errno != EINTR) return;
+    }
+}
+
+static int ior_u_reserve_sqes(ior_uring_hw *u, uint32_t count, uint32_t *out_tail) {
+    uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
+    uint32_t tail = *u->sq_tail;
+    if (u->sq_entries - (tail - head) < count + 2u) {
+        ior_u_flush(u);
+        head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
+        if (u->sq_entries - (tail - head) < count) return 0;
+    }
+    *out_tail = tail;
+    return 1;
+}
+
+static inline struct io_uring_sqe *ior_u_at(ior_uring_hw *u, uint32_t tail_pos) {
+    uint32_t idx = tail_pos & *u->sq_mask;
+    struct io_uring_sqe *sqe = &u->sqes[idx];
+    memset(sqe, 0, sizeof(*sqe));
+    u->sq_array[idx] = idx;
+    return sqe;
+}
+
+static inline void ior_u_commit(ior_uring_hw *u, uint32_t new_tail) {
+    atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, new_tail, memory_order_release);
+}
+
+static int ior_u_arm_accept(ior_ring *r) {
+    if (r->listen_fd < 0) return 0;
+    uint32_t t = 0;
+    if (!ior_u_reserve_sqes(&r->u, 1, &t)) return 0;
+    struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+    sqe->opcode = IORING_OP_ACCEPT;
+    sqe->fd = r->listen_fd;
+    sqe->ioprio = IORING_ACCEPT_MULTISHOT;
+    sqe->file_index = IORING_FILE_INDEX_ALLOC;
+    sqe->user_data = ior_pack_ud(IOR_UD_ACCEPT, 0, 0);
+    ior_u_commit(&r->u, t + 1);
+    r->accept_armed = 1;
+    r->accept_rearm = 0;
+    return 1;
+}
+
+static int ior_u_arm_wake(ior_ring *r) {
+    if (r->wake_fd < 0) return 0;
+    uint32_t t = 0;
+    if (!ior_u_reserve_sqes(&r->u, 1, &t)) return 0;
+    struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+    sqe->opcode = IORING_OP_POLL_ADD;
+    sqe->fd = r->wake_fd;
+    sqe->poll32_events = POLLIN;
+    sqe->user_data = ior_pack_ud(IOR_UD_WAKE, 0, 0);
+    ior_u_commit(&r->u, t + 1);
+    return 1;
+}
+
+static int ior_u_arm_recv(ior_ring *r, int32_t slot, uint32_t gen) {
+    ior_posix_slot *sl = &r->slots[slot];
+    if (sl->rx_in_flight) return 1;
+    uint32_t t = 0;
+    if (!ior_u_reserve_sqes(&r->u, 1, &t)) return 0;
+    struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+    sqe->opcode = IORING_OP_RECV;
+    sqe->flags = IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT;
+    sqe->fd = slot;
+    sqe->buf_group = 0;
+    sqe->len = (uint32_t)r->rx_buf_size;
+    sqe->user_data = ior_pack_ud(IOR_UD_RECV, (uint32_t)slot, gen);
+    ior_u_commit(&r->u, t + 1);
+    sl->rx_in_flight = 1;
+    sl->recv_rearm = 0;
+    return 1;
+}
+
+static int ior_u_arm_close(ior_ring *r, int32_t slot, uint32_t gen, uint8_t emit_ev) {
+    ior_posix_slot *sl = &r->slots[slot];
+    if (sl->state == IOR_SLOT_FREE) return 1;
+    sl->tx_q_len = 0;
+    sl->tx_q_has_after = 0;
+    sl->emit_close |= emit_ev;
+    if (sl->tx_in_flight) {
+        /* Never recycle direct slot while kernel SEND is still reading sl->tx_buf. */
+        sl->close_pending = 1;
+        return 1;
+    }
+    uint32_t need = sl->rx_in_flight ? 2u : 1u;
+    uint32_t t = 0;
+    if (!ior_u_reserve_sqes(&r->u, need, &t)) {
+        sl->close_pending = 1;
+        r->any_close_rearm = 1;
+        return 0;
+    }
+    sl->state = IOR_SLOT_CLOSING;
+    sl->close_pending = 0;
+    if (need == 2u) {
+        /* Cancel any in-flight RECV so kernel releases its file ref and sends TCP FIN immediately. */
+        struct io_uring_sqe *c_sqe = ior_u_at(&r->u, t);
+        c_sqe->opcode = IORING_OP_ASYNC_CANCEL;
+        c_sqe->addr = ior_pack_ud(IOR_UD_RECV, (uint32_t)slot, gen);
+        c_sqe->flags = IOSQE_IO_HARDLINK;
+        c_sqe->user_data = ior_pack_ud(IOR_UD_NONE, 0, 0);
+        struct io_uring_sqe *sqe = ior_u_at(&r->u, t + 1);
+        sqe->opcode = IORING_OP_CLOSE;
+        sqe->fd = 0;
+        sqe->file_index = (uint32_t)slot + 1u;
+        sqe->user_data = ior_pack_ud(IOR_UD_CLOSE, (uint32_t)slot, gen);
+        ior_u_commit(&r->u, t + 2);
+    } else {
+        struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+        sqe->opcode = IORING_OP_CLOSE;
+        sqe->fd = 0;
+        sqe->file_index = (uint32_t)slot + 1u;
+        sqe->user_data = ior_pack_ud(IOR_UD_CLOSE, (uint32_t)slot, gen);
+        ior_u_commit(&r->u, t + 1);
+    }
+    return 1;
+}
+
+static int ior_u_submit_tx_now(ior_ring *r, int32_t slot) {
+    ior_posix_slot *sl = &r->slots[slot];
+    uint8_t after = sl->tx_after;
+    int can_link = (sl->tx_off == 0 && sl->tx_len <= 16384 && !sl->rx_in_flight &&
+                    (after == IOR_AFTER_RECV || after == IOR_AFTER_CLOSE));
+    if (can_link) {
+        uint32_t t = 0;
+        if (!ior_u_reserve_sqes(&r->u, 2, &t)) return 0;
+        struct io_uring_sqe *s1 = ior_u_at(&r->u, t);
+        s1->opcode = IORING_OP_SEND;
+        s1->flags = IOSQE_FIXED_FILE | IOSQE_IO_LINK;
+        s1->fd = slot;
+        s1->addr = (uint64_t)(uintptr_t)sl->tx_buf;
+        s1->len = (uint32_t)sl->tx_len;
+        s1->msg_flags = MSG_NOSIGNAL | MSG_WAITALL;
+        s1->user_data = ior_pack_ud(IOR_UD_SEND, (uint32_t)slot, sl->gen);
+
+        struct io_uring_sqe *s2 = ior_u_at(&r->u, t + 1);
+        if (after == IOR_AFTER_RECV) {
+            s2->opcode = IORING_OP_RECV;
+            s2->flags = IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT;
+            s2->fd = slot;
+            s2->buf_group = 0;
+            s2->len = (uint32_t)r->rx_buf_size;
+            s2->user_data = ior_pack_ud(IOR_UD_RECV, (uint32_t)slot, sl->gen);
+            sl->rx_in_flight = 1;
+        } else {
+            sl->state = IOR_SLOT_CLOSING;
+            sl->emit_close = 1;
+            s2->opcode = IORING_OP_CLOSE;
+            s2->fd = 0;
+            s2->file_index = (uint32_t)slot + 1u;
+            s2->user_data = ior_pack_ud(IOR_UD_CLOSE, (uint32_t)slot, sl->gen);
+        }
+        sl->tx_in_flight = 1;
+        sl->tx_linked = 1;
+        ior_u_commit(&r->u, t + 2);
+        return 1;
+    }
+    uint32_t t = 0;
+    if (!ior_u_reserve_sqes(&r->u, 1, &t)) return 0;
+    struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+    sqe->opcode = IORING_OP_SEND;
+    sqe->flags = IOSQE_FIXED_FILE;
+    sqe->fd = slot;
+    sqe->addr = (uint64_t)(uintptr_t)(sl->tx_buf + sl->tx_off);
+    sqe->len = (uint32_t)(sl->tx_len - sl->tx_off);
+    sqe->msg_flags = MSG_NOSIGNAL;
+    sqe->user_data = ior_pack_ud(IOR_UD_SEND, (uint32_t)slot, sl->gen);
+    sl->tx_in_flight = 1;
+    sl->tx_linked = 0;
+    ior_u_commit(&r->u, t + 1);
+    return 1;
+}
+
+static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
+    ior_uring_hw *u = &r->u;
+    memset(u, 0, sizeof(*u));
+    u->ring_fd = -1;
+    struct io_uring_params p;
+    memset(&p, 0, sizeof(p));
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+    p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+#endif
+    int fd = (int)syscall(__NR_io_uring_setup, 1024u, &p);
+    if (fd < 0) {
+        memset(&p, 0, sizeof(p));
+        fd = (int)syscall(__NR_io_uring_setup, 1024u, &p);
+    }
+    if (fd < 0) return 0;
+#ifdef IORING_FEAT_EXT_ARG
+    if (!(p.features & IORING_FEAT_EXT_ARG)) { close(fd); return 0; }
+#else
+    close(fd); return 0;
+#endif
+    size_t sring_sz = p.sq_off.array + (size_t)p.sq_entries * sizeof(uint32_t);
+    size_t cring_sz = p.cq_off.cqes + (size_t)p.cq_entries * sizeof(struct io_uring_cqe);
+    if (p.features & IORING_FEAT_SINGLE_MMAP) {
+        if (cring_sz > sring_sz) sring_sz = cring_sz;
+        cring_sz = sring_sz;
+    }
+    void *sq_ptr = mmap(NULL, sring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+    if (sq_ptr == MAP_FAILED) { close(fd); return 0; }
+    void *cq_ptr = sq_ptr;
+    if (!(p.features & IORING_FEAT_SINGLE_MMAP)) {
+        cq_ptr = mmap(NULL, cring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+        if (cq_ptr == MAP_FAILED) { munmap(sq_ptr, sring_sz); close(fd); return 0; }
+    }
+    size_t sqes_sz = (size_t)p.sq_entries * sizeof(struct io_uring_sqe);
+    struct io_uring_sqe *sqes = (struct io_uring_sqe *)mmap(NULL, sqes_sz, PROT_READ | PROT_WRITE,
+                                                            MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+    if (sqes == MAP_FAILED) {
+        if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
+        munmap(sq_ptr, sring_sz);
+        close(fd);
+        return 0;
+    }
+    int *ftab = (int *)malloc((size_t)max_slots * sizeof(int));
+    if (!ftab) {
+        munmap(sqes, sqes_sz);
+        if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
+        munmap(sq_ptr, sring_sz);
+        close(fd);
+        return 0;
+    }
+    for (int32_t i = 0; i < max_slots; i++) ftab[i] = -1;
+    int rrc = (int)syscall(__NR_io_uring_register, fd, IORING_REGISTER_FILES, ftab, (unsigned)max_slots);
+    free(ftab);
+    if (rrc != 0) {
+        munmap(sqes, sqes_sz);
+        if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
+        munmap(sq_ptr, sring_sz);
+        close(fd);
+        return 0;
+    }
+    size_t pbuf_sz = (size_t)rx_bufs * sizeof(struct io_uring_buf);
+    if (pbuf_sz < 4096) pbuf_sz = 4096;
+    void *pbuf_mem = NULL;
+    if (posix_memalign(&pbuf_mem, 4096, pbuf_sz) != 0 || !pbuf_mem) {
+        munmap(sqes, sqes_sz);
+        if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
+        munmap(sq_ptr, sring_sz);
+        close(fd);
+        return 0;
+    }
+    memset(pbuf_mem, 0, pbuf_sz);
+    struct io_uring_buf_reg reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.ring_addr = (uint64_t)(uintptr_t)pbuf_mem;
+    reg.ring_entries = (uint32_t)rx_bufs;
+    reg.bgid = 0;
+    if (syscall(__NR_io_uring_register, fd, IORING_REGISTER_PBUF_RING, &reg, 1u) != 0) {
+        free(pbuf_mem);
+        munmap(sqes, sqes_sz);
+        if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
+        munmap(sq_ptr, sring_sz);
+        close(fd);
+        return 0;
+    }
+    u->ring_fd = fd;
+    u->sq_ptr = sq_ptr; u->sq_sz = sring_sz;
+    u->cq_ptr = cq_ptr; u->cq_sz = cring_sz;
+    u->sqes = sqes; u->sqes_sz = sqes_sz;
+    u->sq_head = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.head);
+    u->sq_tail = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.tail);
+    u->sq_mask = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.ring_mask);
+    u->sq_array = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.array);
+    u->cq_head = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.head);
+    u->cq_tail = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.tail);
+    u->cq_mask = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.ring_mask);
+    u->cqes = (struct io_uring_cqe *)((uint8_t *)cq_ptr + p.cq_off.cqes);
+    u->sq_entries = p.sq_entries;
+    u->pbuf = (struct io_uring_buf_ring *)pbuf_mem;
+    u->pbuf_sz = pbuf_sz;
+    u->pbuf_mask = (uint32_t)rx_bufs - 1u;
+    u->pbuf_tail = 0;
+    u->pbuf_dirty = 0;
+    int32_t net_bufs = ior_net_buf_count(rx_bufs);
+    for (int32_t i = 0; i < net_bufs; i++) ior_u_pbuf_push(r, (uint16_t)i);
+    ior_u_pbuf_flush(u);
+    r->rx_free_top = 0;
+    for (int32_t i = net_bufs; i < rx_bufs; i++) r->rx_free[r->rx_free_top++] = i;
+    return 1;
+}
+
+static void ior_u_free(ior_uring_hw *u) {
+    if (u->ring_fd < 0) return;
+    munmap(u->sqes, u->sqes_sz);
+    if (u->cq_ptr != u->sq_ptr) munmap(u->cq_ptr, u->cq_sz);
+    munmap(u->sq_ptr, u->sq_sz);
+    close(u->ring_fd);
+    free(u->pbuf);
+    u->ring_fd = -1;
+}
+#endif
+
+static int32_t ior_round_pow2(int64_t n) {
+    int32_t p = 64;
+    while (p < n && p < 32768) p <<= 1;
+    return p;
+}
+
+int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size) {
+    pthread_mutex_lock(&ior_mu);
+    signal(SIGPIPE, SIG_IGN);
+    int ridx = -1;
+    for (int i = 0; i < IOR_MAX_RINGS; i++) if (!ior_rings[i]) { ridx = i; break; }
+    if (ridx < 0) { pthread_mutex_unlock(&ior_mu); return -1; }
+    if (max_slots < 16) max_slots = 16;
+    if (max_slots > 32768) max_slots = 32768;
+    int32_t p2_bufs = ior_round_pow2(rx_bufs < 64 ? 64 : rx_bufs);
+    if (rx_buf_size < 1024) rx_buf_size = 1024;
+    if (rx_buf_size > 65536) rx_buf_size = 65536;
+
+    ior_ring *r = (ior_ring *)calloc(1, sizeof(ior_ring));
+    if (!r) { pthread_mutex_unlock(&ior_mu); return -1; }
+    r->listen_fd = -1;
+    r->wake_fd = -1;
+    r->wake_wfd = -1;
+#ifdef __linux__
+    r->epfd = -1;
+    r->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+#else
+    {
+        int pfds[2];
+        if (pipe(pfds) == 0) {
+            ior_set_nb(pfds[0]); ior_set_nb(pfds[1]);
+            r->wake_fd = pfds[0]; r->wake_wfd = pfds[1];
+        }
+    }
+#endif
+    r->max_slots = (int32_t)max_slots;
+    r->rx_bufs = p2_bufs;
+    r->rx_buf_size = (int32_t)rx_buf_size;
+    r->rx_slab = (uint8_t *)malloc((size_t)p2_bufs * (size_t)rx_buf_size);
+    r->rx_free = (int32_t *)malloc((size_t)p2_bufs * sizeof(int32_t));
+    r->slots = (ior_posix_slot *)calloc((size_t)max_slots, sizeof(ior_posix_slot));
+    r->slot_free = (int32_t *)malloc((size_t)max_slots * sizeof(int32_t));
+    if (!r->rx_slab || !r->rx_free || !r->slots || !r->slot_free) {
+        if (r->wake_fd >= 0) close(r->wake_fd);
+        if (r->wake_wfd >= 0) close(r->wake_wfd);
+        free(r->rx_slab); free(r->rx_free); free(r->slots); free(r->slot_free); free(r);
+        pthread_mutex_unlock(&ior_mu);
+        return -1;
+    }
+    for (int32_t i = 0; i < r->max_slots; i++) {
+        r->slots[i].fd = -1;
+        r->slot_free[i] = r->max_slots - 1 - i;
+    }
+    r->slot_free_top = r->max_slots;
+    r->next_gen = 1;
+
+    const char *fb = getenv("GOOSE_IOR_FALLBACK");
+#ifdef IOR_HAS_URING_PROACTOR
+    if ((!fb || fb[0] != '1') && ior_u_init(r, r->max_slots, r->rx_bufs)) {
+        r->backend = IOR_BE_URING;
+        ior_u_arm_wake(r);
+    }
+#else
+    (void)fb;
+#endif
+    if (r->backend == 0) {
+        for (int32_t i = 0; i < r->rx_bufs; i++) r->rx_free[i] = r->rx_bufs - 1 - i;
+        r->rx_free_top = r->rx_bufs;
+#ifdef __linux__
+        r->epfd = epoll_create1(EPOLL_CLOEXEC);
+        if (r->epfd < 0) {
+            if (r->wake_fd >= 0) close(r->wake_fd);
+            free(r->rx_slab); free(r->rx_free); free(r->slots); free(r->slot_free); free(r);
+            pthread_mutex_unlock(&ior_mu);
+            return -1;
+        }
+        if (r->wake_fd >= 0) {
+            struct epoll_event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.events = EPOLLIN;
+            ev.data.u64 = ior_pack_ud(IOR_UD_WAKE, 0, 0);
+            epoll_ctl(r->epfd, EPOLL_CTL_ADD, r->wake_fd, &ev);
+        }
+        r->backend = IOR_BE_EPOLL;
+#else
+        r->backend = IOR_BE_POLL;
+#endif
+    }
+    ior_rings[ridx] = r;
+    pthread_mutex_unlock(&ior_mu);
+    return (int64_t)(ridx + 1);
+}
+
+void goose_ior_ring_free(int64_t h) {
+    pthread_mutex_lock(&ior_mu);
+    ior_ring *r = ior_get(h);
+    if (!r) { pthread_mutex_unlock(&ior_mu); return; }
+    ior_rings[h - 1] = NULL;
+    pthread_mutex_unlock(&ior_mu);
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) ior_u_free(&r->u);
+#endif
+#ifdef __linux__
+    if (r->epfd >= 0) close(r->epfd);
+#endif
+    if (r->listen_fd >= 0) close(r->listen_fd);
+    if (r->wake_fd >= 0) close(r->wake_fd);
+    if (r->wake_wfd >= 0) close(r->wake_wfd);
+    for (int32_t i = 0; i < r->max_slots; i++) {
+        if (r->slots[i].fd >= 0) close(r->slots[i].fd);
+        free(r->slots[i].tx_buf);
+        free(r->slots[i].tx_q);
+    }
+    free(r->q);
+    free(r->poll_fds);
+    free(r->poll_map);
+    free(r->rx_slab);
+    free(r->rx_free);
+    free(r->slots);
+    free(r->slot_free);
+    free(r);
+}
+
+static int ior_register_listen(ior_ring *r, int s) {
+    r->listen_fd = s;
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) {
+        if (!ior_u_arm_accept(r)) { r->listen_fd = -1; return 0; }
+        return 1;
+    }
+#endif
+#ifdef __linux__
+    if (r->backend == IOR_BE_EPOLL) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.u64 = ior_pack_ud(IOR_UD_ACCEPT, 0, 0);
+        if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, s, &ev) != 0) { r->listen_fd = -1; return 0; }
+        return 1;
+    }
+#endif
+    return 1;
+}
+
+int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    ior_ring *r = ior_get(h);
+    if (!r || r->listen_fd >= 0 || port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    if (reuseport) setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#else
+    (void)reuseport;
+#endif
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (host.len > 0) {
+        char hbuf[64];
+        memcpy(hbuf, host.data, (size_t)host.len);
+        hbuf[host.len] = 0;
+        if (inet_pton(AF_INET, hbuf, &addr.sin_addr) != 1) { close(s); return -1; }
+    } else {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 4096) != 0) {
+        close(s);
+        return -1;
+    }
+    if ((r->backend != IOR_BE_URING && !ior_set_nb(s)) || !ior_register_listen(r, s)) {
+        close(s);
+        r->listen_fd = -1;
+        return -1;
+    }
+    return (int64_t)s;
+}
+
+uint8_t goose_ior_adopt_listen(int64_t h, int64_t listen_fd) {
+    ior_ring *r = ior_get(h);
+    if (!r || r->listen_fd >= 0 || listen_fd < 0) return 0;
+    if (r->backend != IOR_BE_URING && !ior_set_nb((int)listen_fd)) return 0;
+    return ior_register_listen(r, (int)listen_fd) ? 1 : 0;
+}
+
+int64_t goose_ior_local_port(int64_t h) {
+    ior_ring *r = ior_get(h);
+    if (!r || r->listen_fd < 0) return -1;
+    struct sockaddr_in addr;
+    socklen_t len = sizeof(addr);
+    if (getsockname(r->listen_fd, (struct sockaddr *)&addr, &len) != 0) return -1;
+    return (int64_t)ntohs(addr.sin_port);
+}
+
+int64_t goose_ior_rx_into(int64_t h, int64_t buf_id, int64_t len, gs_rref out) {
+    ior_ring *r = ior_get(h);
+    if (!r || buf_id < 0 || buf_id >= r->rx_bufs || len <= 0) return 0;
+    if (len > r->rx_buf_size) len = r->rx_buf_size;
+    memcpy((uint8_t *)out.stk->top, r->rx_slab + (size_t)buf_id * (size_t)r->rx_buf_size, (size_t)len);
+    out.stk->top += len;
+    out.hdr->len += len;
+    return len;
+}
+
+void goose_ior_rx_release(int64_t h, int64_t buf_id) {
+    ior_ring *r = ior_get(h);
+    if (!r || buf_id < 0 || buf_id >= r->rx_bufs) return;
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) {
+        if (buf_id < ior_net_buf_count(r->rx_bufs)) ior_u_pbuf_push(r, (uint16_t)buf_id);
+        else ior_rx_free_local(r, (int32_t)buf_id);
+        return;
+    }
+#endif
+    ior_rx_free_local(r, (int32_t)buf_id);
+}
+
+int64_t goose_ior_rx_consume(int64_t h, int64_t buf_id, int64_t len, gs_rref out) {
+    ior_ring *r = ior_get(h);
+    if (!r || buf_id < 0 || buf_id >= r->rx_bufs) return 0;
+    int64_t copied = 0;
+    if (len > 0) {
+        if (len > r->rx_buf_size) len = r->rx_buf_size;
+        memcpy((uint8_t *)out.stk->top, r->rx_slab + (size_t)buf_id * (size_t)r->rx_buf_size, (size_t)len);
+        out.stk->top += len;
+        out.hdr->len += len;
+        copied = len;
+    }
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) {
+        if (buf_id < ior_net_buf_count(r->rx_bufs)) ior_u_pbuf_push(r, (uint16_t)buf_id);
+        else ior_rx_free_local(r, (int32_t)buf_id);
+        return copied;
+    }
+#endif
+    ior_rx_free_local(r, (int32_t)buf_id);
+    return copied;
+}
+
+static void ior_fb_close_slot(ior_ring *r, int32_t sidx) {
+    ior_posix_slot *sl = &r->slots[sidx];
+    if (sl->state == IOR_SLOT_FREE) return;
+    if (sl->fd >= 0) {
+        close(sl->fd);
+        sl->fd = -1;
+    }
+    sl->state = IOR_SLOT_FREE;
+    sl->tx_in_flight = 0;
+    sl->tx_after = IOR_AFTER_NONE;
+    sl->tx_q_len = 0;
+    sl->tx_q_has_after = 0;
+    sl->want_write = 0;
+    if (r->slot_free_top < r->max_slots) r->slot_free[r->slot_free_top++] = sidx;
+}
+
+static void ior_fb_mod_epoll(ior_ring *r, int32_t sidx, int want_wr) {
+#ifdef __linux__
+    if (r->backend != IOR_BE_EPOLL) return;
+    ior_posix_slot *sl = &r->slots[sidx];
+    if (sl->fd < 0 || sl->want_write == (uint8_t)want_wr) return;
+    sl->want_write = (uint8_t)want_wr;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLRDHUP | (want_wr ? EPOLLOUT : 0);
+    ev.data.u64 = ior_pack_ud(IOR_UD_RECV, (uint32_t)sidx, sl->gen);
+    epoll_ctl(r->epfd, EPOLL_CTL_MOD, sl->fd, &ev);
+#else
+    ior_posix_slot *sl = &r->slots[sidx];
+    sl->want_write = (uint8_t)want_wr;
+#endif
+}
+
+uint8_t goose_ior_submit_recv(int64_t h, int64_t slot, int64_t gen) {
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots) return 0;
+    ior_posix_slot *sl = &r->slots[slot];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen) return 0;
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) {
+        return ior_u_arm_recv(r, (int32_t)slot, sl->gen) ? 1 : 0;
+    }
+#endif
+    return 1;
+}
+
+static uint8_t ior_submit_send_common(int64_t h, int64_t slot, int64_t gen, ior_bytes data, uint8_t after) {
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots || data.len < 0 || data.len > IOR_TX_MAX_BYTES || (data.len > 0 && !data.data)) return 0;
+    ior_posix_slot *sl = &r->slots[slot];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen) return 0;
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) {
+        if (sl->tx_in_flight) {
+            if (data.len > 0 && !ior_buf_append(&sl->tx_q, &sl->tx_q_cap, &sl->tx_q_len, data.data, data.len)) {
+                ior_u_arm_close(r, (int32_t)slot, sl->gen, 1);
+                return 0;
+            }
+            if (!sl->tx_q_has_after || after >= sl->tx_q_after) {
+                sl->tx_q_after = after;
+                sl->tx_q_has_after = 1;
+            }
+            return 1;
+        }
+        if (data.len == 0) {
+            if (after == IOR_AFTER_CLOSE) ior_u_arm_close(r, (int32_t)slot, sl->gen, 1);
+            else if (after == IOR_AFTER_RECV) {
+                if (!ior_u_arm_recv(r, (int32_t)slot, sl->gen)) {
+                    ior_u_arm_close(r, (int32_t)slot, sl->gen, 1);
+                    return 0;
+                }
+            } else {
+                ior_q_push(r, IOR_EV_SEND_DONE, slot, sl->gen, 0, 0);
+            }
+            return 1;
+        }
+        sl->tx_len = 0;
+        if (!ior_buf_append(&sl->tx_buf, &sl->tx_cap, &sl->tx_len, data.data, data.len)) {
+            ior_u_arm_close(r, (int32_t)slot, sl->gen, 1);
+            return 0;
+        }
+        sl->tx_off = 0;
+        sl->tx_after = after;
+        if (!ior_u_submit_tx_now(r, (int32_t)slot)) {
+            ior_u_arm_close(r, (int32_t)slot, sl->gen, 1);
+            return 0;
+        }
+        return 1;
+    }
+#endif
+    /* epoll / poll fallback: try immediate non-blocking send, queue unsent tail on EAGAIN. */
+    int64_t off = 0;
+    if (!sl->tx_in_flight) {
+        while (off < data.len) {
+            int flags = 0;
+#ifdef MSG_NOSIGNAL
+            flags = MSG_NOSIGNAL;
+#endif
+            ssize_t n = send(sl->fd, data.data + off, (size_t)(data.len - off), flags);
+            if (n > 0) { off += n; continue; }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+            uint32_t g = sl->gen;
+            ior_fb_close_slot(r, (int32_t)slot);
+            ior_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+            return 0;
+        }
+        if (off >= data.len) {
+            if (after == IOR_AFTER_CLOSE) {
+                uint32_t g = sl->gen;
+                ior_fb_close_slot(r, (int32_t)slot);
+                ior_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+            } else if (after == IOR_AFTER_NONE) {
+                ior_q_push(r, IOR_EV_SEND_DONE, slot, sl->gen, 0, data.len);
+            }
+            return 1;
+        }
+    }
+    int32_t exist = sl->tx_in_flight ? (sl->tx_len - sl->tx_off) : 0;
+    if (exist > 0 && sl->tx_off > 0) memmove(sl->tx_buf, sl->tx_buf + sl->tx_off, (size_t)exist);
+    sl->tx_off = 0;
+    sl->tx_len = exist;
+    if (!ior_buf_append(&sl->tx_buf, &sl->tx_cap, &sl->tx_len, data.data + off, data.len - off)) {
+        uint32_t g = sl->gen;
+        ior_fb_close_slot(r, (int32_t)slot);
+        ior_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+        return 0;
+    }
+    uint8_t was_tx = sl->tx_in_flight;
+    sl->tx_in_flight = 1;
+    if (!was_tx || after > sl->tx_after) sl->tx_after = after;
+    ior_fb_mod_epoll(r, (int32_t)slot, 1);
+    return 1;
+}
+
+uint8_t goose_ior_submit_send(int64_t h, int64_t slot, int64_t gen, ior_bytes data) {
+    return ior_submit_send_common(h, slot, gen, data, IOR_AFTER_NONE);
+}
+
+uint8_t goose_ior_submit_send_recv(int64_t h, int64_t slot, int64_t gen, ior_bytes data) {
+    return ior_submit_send_common(h, slot, gen, data, IOR_AFTER_RECV);
+}
+
+uint8_t goose_ior_submit_send_close(int64_t h, int64_t slot, int64_t gen, ior_bytes data) {
+    return ior_submit_send_common(h, slot, gen, data, IOR_AFTER_CLOSE);
+}
+
+void goose_ior_submit_close(int64_t h, int64_t slot, int64_t gen) {
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots) return;
+    if (r->slots[slot].state != IOR_SLOT_ACTIVE || r->slots[slot].gen != (uint32_t)gen) return;
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) {
+        ior_u_arm_close(r, (int32_t)slot, (uint32_t)gen, 0);
+        return;
+    }
+#endif
+    ior_fb_close_slot(r, (int32_t)slot);
+}
+
+uint8_t goose_ior_submit_file_read(int64_t h, int64_t fd, int64_t offset, int64_t len, int64_t tag) {
+    ior_ring *r = ior_get(h);
+    if (!r || fd < 0 || offset < 0 || len <= 0) return 0;
+    if (len > r->rx_buf_size) len = r->rx_buf_size;
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) {
+        int32_t bid = ior_rx_alloc(r);
+        if (bid < 0) return 0;
+        int fslot = -1;
+        for (int i = 0; i < IOR_MAX_FILEOPS; i++) if (!r->file_ops[i].active) { fslot = i; break; }
+        if (fslot < 0) { ior_rx_free_local(r, bid); return 0; }
+        uint32_t t = 0;
+        if (!ior_u_reserve_sqes(&r->u, 1, &t)) { ior_rx_free_local(r, bid); return 0; }
+        struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+        r->file_ops[fslot].active = 1;
+        r->file_ops[fslot].tag = tag;
+        r->file_ops[fslot].buf_id = bid;
+        sqe->opcode = IORING_OP_READ;
+        sqe->fd = (int)fd;
+        sqe->off = (uint64_t)offset;
+        sqe->addr = (uint64_t)(uintptr_t)(r->rx_slab + (size_t)bid * (size_t)r->rx_buf_size);
+        sqe->len = (uint32_t)len;
+        sqe->user_data = ior_pack_ud(IOR_UD_FILE, (uint32_t)fslot, (uint64_t)tag);
+        ior_u_commit(&r->u, t + 1);
+        return 1;
+    }
+#endif
+    int32_t bid = ior_rx_alloc(r);
+    if (bid < 0) return 0;
+    ssize_t nr = pread((int)fd, r->rx_slab + (size_t)bid * (size_t)r->rx_buf_size, (size_t)len, (off_t)offset);
+    if (nr <= 0) {
+        ior_rx_free_local(r, bid);
+        ior_q_push(r, IOR_EV_FILE_READ, tag, 0, -1, (int64_t)nr);
+    } else {
+        ior_q_push(r, IOR_EV_FILE_READ, tag, 0, bid, (int64_t)nr);
+    }
+    return 1;
+}
+
+uint8_t goose_ior_submit_timeout(int64_t h, int64_t timeout_ms, int64_t tag) {
+    ior_ring *r = ior_get(h);
+    if (!r || timeout_ms < 0) return 0;
+    int tslot = -1;
+    for (int i = 0; i < IOR_MAX_TIMERS; i++) if (!r->timers[i].active) { tslot = i; break; }
+    if (tslot < 0) return 0;
+    r->timers[tslot].active = 1;
+    r->timers[tslot].tag = tag;
+    r->timers[tslot].deadline_ms = ior_now_ms() + (uint64_t)timeout_ms;
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) {
+        r->timers[tslot].ts.tv_sec = timeout_ms / 1000;
+        r->timers[tslot].ts.tv_nsec = (timeout_ms % 1000) * 1000000LL;
+        uint32_t t = 0;
+        if (!ior_u_reserve_sqes(&r->u, 1, &t)) { r->timers[tslot].active = 0; return 0; }
+        struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+        sqe->opcode = IORING_OP_TIMEOUT;
+        sqe->addr = (uint64_t)(uintptr_t)&r->timers[tslot].ts;
+        sqe->len = 1;
+        sqe->user_data = ior_pack_ud(IOR_UD_TIMEOUT, (uint32_t)tslot, (uint64_t)tag);
+        ior_u_commit(&r->u, t + 1);
+        return 1;
+    }
+#endif
+    return 1;
+}
+
+int64_t goose_ior_wake_fd(int64_t h) {
+    ior_ring *r = ior_get(h);
+    return r ? (int64_t)r->wake_fd : -1;
+}
+
+void goose_ior_wake(int64_t h) {
+    pthread_mutex_lock(&ior_mu);
+    ior_ring *r = ior_get(h);
+    if (r) {
+        int wfd = r->wake_wfd >= 0 ? r->wake_wfd : r->wake_fd;
+        if (wfd >= 0) {
+            uint64_t one = 1;
+            ssize_t _w = write(wfd, &one, sizeof(one));
+            (void)_w;
+        }
+    }
+    pthread_mutex_unlock(&ior_mu);
+}
+
+int64_t goose_ior_backend(int64_t h) {
+    ior_ring *r = ior_get(h);
+    return r ? r->backend : 0;
+}
+
+static void ior_fire_expired_timers(ior_ring *r, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev_gens,
+                                    gs_rref ev_aux, gs_rref ev_lens, int64_t *nev, int *tmo) {
+    uint64_t now = ior_now_ms();
+    for (int i = 0; i < IOR_MAX_TIMERS; i++) {
+        if (!r->timers[i].active) continue;
+        if (r->timers[i].deadline_ms <= now) {
+            r->timers[i].active = 0;
+            ior_push_i64(ev_kinds, IOR_EV_TIMEOUT);
+            ior_push_i64(ev_slots, r->timers[i].tag);
+            ior_push_i64(ev_gens, 0);
+            ior_push_i64(ev_aux, 0);
+            ior_push_i64(ev_lens, 0);
+            (*nev)++;
+        } else if (tmo) {
+            uint64_t rem = r->timers[i].deadline_ms - now;
+            if (rem > 60000ULL) rem = 60000ULL;
+            if (*tmo < 0 || (int)rem < *tmo) *tmo = (int)rem;
+        }
+    }
+}
+
+int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev_gens,
+                       gs_rref ev_aux, gs_rref ev_lens, int64_t timeout_ms) {
+    ior_ring *r = ior_get(h);
+    if (!r) return -1;
+    int64_t nev = 0;
+    if (r->q_count > 0) {
+        for (int32_t i = 0; i < r->q_count; i++) {
+            ior_push_i64(ev_kinds, r->q[i].k);
+            ior_push_i64(ev_slots, r->q[i].s);
+            ior_push_i64(ev_gens, r->q[i].g);
+            ior_push_i64(ev_aux, r->q[i].a);
+            ior_push_i64(ev_lens, r->q[i].l);
+            nev++;
+        }
+        r->q_count = 0;
+        timeout_ms = 0;
+    }
+
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) {
+        ior_uring_hw *u = &r->u;
+        ior_u_pbuf_flush(u);
+        if (r->accept_rearm && !r->accept_armed) ior_u_arm_accept(r);
+        if (r->any_close_rearm) {
+            r->any_close_rearm = 0;
+            for (int32_t s = 0; s < r->max_slots; s++) {
+                if (r->slots[s].close_pending && r->slots[s].state != IOR_SLOT_FREE && !r->slots[s].tx_in_flight) {
+                    if (!ior_u_arm_close(r, s, r->slots[s].gen, 0)) r->any_close_rearm = 1;
+                }
+            }
+        }
+        if (r->any_recv_rearm) {
+            r->any_recv_rearm = 0;
+            for (int32_t s = 0; s < r->max_slots; s++) {
+                if (r->slots[s].recv_rearm && r->slots[s].state == IOR_SLOT_ACTIVE) {
+                    if (!ior_u_arm_recv(r, s, r->slots[s].gen)) r->any_recv_rearm = 1;
+                }
+            }
+        }
+        uint32_t to_submit = ior_u_pending(u);
+        uint32_t cq_head = *u->cq_head;
+        uint32_t cq_tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
+        if (cq_head == cq_tail && nev == 0) {
+            if (timeout_ms >= 0) {
+                struct __kernel_timespec ts;
+                ts.tv_sec = timeout_ms / 1000;
+                ts.tv_nsec = (timeout_ms % 1000) * 1000000LL;
+                struct io_uring_getevents_arg arg;
+                memset(&arg, 0, sizeof(arg));
+                arg.ts = (uint64_t)(uintptr_t)&ts;
+                int rc = (int)syscall(__NR_io_uring_enter, u->ring_fd, to_submit,
+                                      timeout_ms > 0 ? 1u : 0u,
+                                      IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+                                      &arg, sizeof(arg));
+                if (rc < 0 && errno != ETIME && errno != EINTR) return nev;
+            } else {
+                int rc = (int)syscall(__NR_io_uring_enter, u->ring_fd, to_submit, 1u,
+                                      IORING_ENTER_GETEVENTS, NULL, 0);
+                if (rc < 0 && errno != EINTR) return nev;
+            }
+            cq_tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
+        } else if (to_submit > 0) {
+            /* Passing IORING_ENTER_GETEVENTS runs DEFER_TASKRUN completions in the same syscall. */
+            int rc = (int)syscall(__NR_io_uring_enter, u->ring_fd, to_submit, 0u,
+                                  IORING_ENTER_GETEVENTS, NULL, 0);
+            (void)rc;
+            cq_tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
+        }
+
+        uint32_t mask = *u->cq_mask;
+        int reaped = 0;
+        while (cq_head != cq_tail && reaped < 256) {
+            struct io_uring_cqe cqe = u->cqes[cq_head & mask];
+            cq_head++;
+            reaped++;
+            uint32_t op = (uint32_t)(cqe.user_data & 0xFu);
+            int32_t slot = (int32_t)((cqe.user_data >> 4) & 0xFFFFFFu);
+            uint64_t gen = cqe.user_data >> 28;
+            if (op == IOR_UD_ACCEPT) {
+                if (!(cqe.flags & IORING_CQE_F_MORE)) {
+                    r->accept_armed = 0;
+                    if (cqe.res == -EBADF || cqe.res == -EINVAL || cqe.res == -ECANCELED) {
+                        r->accept_rearm = 0; /* fatal listener error; do not spin */
+                    } else if (cqe.res == -ENFILE || cqe.res == -EMFILE || cqe.res == -ENOSPC || cqe.res == -EAGAIN) {
+                        r->accept_rearm = 1; /* defer until next close/wait instead of spinning */
+                    } else {
+                        ior_u_arm_accept(r);
+                    }
+                }
+                if (cqe.res >= 0 && cqe.res < r->max_slots) {
+                    int32_t didx = cqe.res;
+                    ior_posix_slot *sl = &r->slots[didx];
+                    sl->state = IOR_SLOT_ACTIVE;
+                    sl->gen = ++r->next_gen;
+                    sl->rx_in_flight = 0;
+                    sl->tx_in_flight = 0;
+                    sl->tx_linked = 0;
+                    sl->tx_after = IOR_AFTER_NONE;
+                    sl->tx_q_len = 0;
+                    sl->tx_q_has_after = 0;
+                    sl->close_pending = 0;
+                    sl->emit_close = 0;
+                    sl->recv_rearm = 0;
+                    if (!ior_u_arm_recv(r, didx, sl->gen)) {
+                        ior_u_arm_close(r, didx, sl->gen, 0);
+                        continue;
+                    }
+                    ior_push_i64(ev_kinds, IOR_EV_ACCEPT);
+                    ior_push_i64(ev_slots, didx);
+                    ior_push_i64(ev_gens, sl->gen);
+                    ior_push_i64(ev_aux, didx);
+                    ior_push_i64(ev_lens, 0);
+                    nev++;
+                }
+            } else if (op == IOR_UD_RECV) {
+                int has_buf = (cqe.flags & IORING_CQE_F_BUFFER) != 0;
+                int32_t bid = has_buf ? (int32_t)(cqe.flags >> IORING_CQE_BUFFER_SHIFT) : -1;
+                if (slot < 0 || slot >= r->max_slots) {
+                    if (has_buf) ior_u_pbuf_push(r, (uint16_t)bid);
+                    continue;
+                }
+                ior_posix_slot *sl = &r->slots[slot];
+                if (sl->gen == (uint32_t)gen) sl->rx_in_flight = 0;
+                if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen) {
+                    if (has_buf) ior_u_pbuf_push(r, (uint16_t)bid);
+                    continue;
+                }
+                if (cqe.res > 0 && has_buf) {
+                    ior_push_i64(ev_kinds, IOR_EV_RECV);
+                    ior_push_i64(ev_slots, slot);
+                    ior_push_i64(ev_gens, sl->gen);
+                    ior_push_i64(ev_aux, bid);
+                    ior_push_i64(ev_lens, cqe.res);
+                    nev++;
+                } else {
+                    if (has_buf) ior_u_pbuf_push(r, (uint16_t)bid);
+                    if (cqe.res == -ENOBUFS) {
+                        sl->recv_rearm = 1;
+                        r->any_recv_rearm = 1;
+                    } else if (cqe.res != -ECANCELED) {
+                        ior_u_arm_close(r, slot, sl->gen, 1);
+                    }
+                }
+            } else if (op == IOR_UD_SEND) {
+                if (slot < 0 || slot >= r->max_slots) continue;
+                ior_posix_slot *sl = &r->slots[slot];
+                if ((sl->state != IOR_SLOT_ACTIVE && sl->state != IOR_SLOT_CLOSING) ||
+                    sl->gen != (uint32_t)gen) continue;
+                int was_linked = sl->tx_linked;
+                sl->tx_in_flight = 0;
+                sl->tx_linked = 0;
+                if (cqe.res <= 0 || sl->close_pending) {
+                    ior_u_arm_close(r, slot, sl->gen, cqe.res <= 0 ? 1 : 0);
+                    continue;
+                }
+                sl->tx_off += cqe.res;
+                if (sl->tx_off < sl->tx_len) {
+                    if (was_linked) {
+                        /* MSG_WAITALL short send only occurs on peer disconnect/error; close cleanly. */
+                        ior_u_arm_close(r, slot, sl->gen, 1);
+                    } else if (!ior_u_submit_tx_now(r, slot)) {
+                        ior_u_arm_close(r, slot, sl->gen, 1);
+                    }
+                    continue;
+                }
+                /* Full send completed. Flush any queued concurrent TX next. */
+                if (sl->tx_q_len > 0) {
+                    uint8_t *tmp_b = sl->tx_buf; int32_t tmp_c = sl->tx_cap;
+                    sl->tx_buf = sl->tx_q; sl->tx_cap = sl->tx_q_cap; sl->tx_len = sl->tx_q_len; sl->tx_off = 0;
+                    sl->tx_q = tmp_b; sl->tx_q_cap = tmp_c; sl->tx_q_len = 0;
+                    if (sl->tx_q_has_after) {
+                        if (sl->tx_q_after > sl->tx_after) sl->tx_after = sl->tx_q_after;
+                        sl->tx_q_has_after = 0;
+                    }
+                    if (!ior_u_submit_tx_now(r, slot)) {
+                        ior_u_arm_close(r, slot, sl->gen, 1);
+                    }
+                    continue;
+                }
+                if (!was_linked) {
+                    uint8_t after = (sl->tx_q_has_after && sl->tx_q_after > sl->tx_after) ? sl->tx_q_after : sl->tx_after;
+                    sl->tx_after = IOR_AFTER_NONE;
+                    sl->tx_q_has_after = 0;
+                    if (after == IOR_AFTER_RECV) {
+                        if (!ior_u_arm_recv(r, slot, sl->gen)) ior_u_arm_close(r, slot, sl->gen, 1);
+                    } else if (after == IOR_AFTER_CLOSE) {
+                        ior_u_arm_close(r, slot, sl->gen, 1);
+                    } else {
+                        ior_push_i64(ev_kinds, IOR_EV_SEND_DONE);
+                        ior_push_i64(ev_slots, slot);
+                        ior_push_i64(ev_gens, sl->gen);
+                        ior_push_i64(ev_aux, 0);
+                        ior_push_i64(ev_lens, sl->tx_len);
+                        nev++;
+                    }
+                } else {
+                    uint8_t prev_after = sl->tx_after;
+                    uint8_t q_after = sl->tx_q_has_after ? sl->tx_q_after : IOR_AFTER_NONE;
+                    sl->tx_after = IOR_AFTER_NONE;
+                    sl->tx_q_has_after = 0;
+                    if (q_after == IOR_AFTER_CLOSE && prev_after != IOR_AFTER_CLOSE) {
+                        ior_u_arm_close(r, slot, sl->gen, 1);
+                    }
+                }
+            } else if (op == IOR_UD_CLOSE) {
+                if (cqe.res != -ECANCELED && slot >= 0 && slot < r->max_slots &&
+                    r->slots[slot].state == IOR_SLOT_CLOSING &&
+                    r->slots[slot].gen == (uint32_t)gen) {
+                    uint8_t emit_ev = r->slots[slot].emit_close;
+                    r->slots[slot].state = IOR_SLOT_FREE;
+                    r->slots[slot].rx_in_flight = 0;
+                    r->slots[slot].tx_in_flight = 0;
+                    r->slots[slot].emit_close = 0;
+                    if (emit_ev) {
+                        ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                        ior_push_i64(ev_slots, slot);
+                        ior_push_i64(ev_gens, (int64_t)gen);
+                        ior_push_i64(ev_aux, 0);
+                        ior_push_i64(ev_lens, 0);
+                        nev++;
+                    }
+                }
+            } else if (op == IOR_UD_WAKE) {
+                if (cqe.res >= 0) {
+                    uint64_t v = 0;
+                    while (read(r->wake_fd, &v, sizeof(v)) > 0) {}
+                    ior_u_arm_wake(r);
+                    ior_push_i64(ev_kinds, IOR_EV_WAKE);
+                    ior_push_i64(ev_slots, -1);
+                    ior_push_i64(ev_gens, 0);
+                    ior_push_i64(ev_aux, 0);
+                    ior_push_i64(ev_lens, 0);
+                    nev++;
+                } else if (cqe.res != -ECANCELED && cqe.res != -EBADF) {
+                    ior_u_arm_wake(r);
+                }
+            } else if (op == IOR_UD_FILE) {
+                if (slot >= 0 && slot < IOR_MAX_FILEOPS && r->file_ops[slot].active) {
+                    int64_t ftag = r->file_ops[slot].tag;
+                    int32_t bid = r->file_ops[slot].buf_id;
+                    r->file_ops[slot].active = 0;
+                    if (cqe.res <= 0) {
+                        ior_rx_free_local(r, bid);
+                        bid = -1;
+                    }
+                    ior_push_i64(ev_kinds, IOR_EV_FILE_READ);
+                    ior_push_i64(ev_slots, ftag);
+                    ior_push_i64(ev_gens, 0);
+                    ior_push_i64(ev_aux, bid);
+                    ior_push_i64(ev_lens, cqe.res);
+                    nev++;
+                }
+            } else if (op == IOR_UD_TIMEOUT) {
+                if (slot >= 0 && slot < IOR_MAX_TIMERS && r->timers[slot].active) {
+                    int64_t ttag = r->timers[slot].tag;
+                    r->timers[slot].active = 0;
+                    ior_push_i64(ev_kinds, IOR_EV_TIMEOUT);
+                    ior_push_i64(ev_slots, ttag);
+                    ior_push_i64(ev_gens, 0);
+                    ior_push_i64(ev_aux, 0);
+                    ior_push_i64(ev_lens, 0);
+                    nev++;
+                }
+            }
+        }
+        atomic_store_explicit((_Atomic uint32_t *)u->cq_head, cq_head, memory_order_release);
+        return nev;
+    }
+#endif
+
+    /* Fallback epoll / POSIX poll proactor emulation. */
+    int tmo = timeout_ms < 0 ? -1 : (timeout_ms > 60000 ? 60000 : (int)timeout_ms);
+    ior_fire_expired_timers(r, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev, &tmo);
+    if (nev > 0) tmo = 0;
+
+#ifdef __linux__
+    if (r->backend == IOR_BE_EPOLL) {
+        struct epoll_event evs[256];
+        int n = epoll_wait(r->epfd, evs, 256, tmo);
+        if (n <= 0) {
+            ior_fire_expired_timers(r, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev, NULL);
+            return nev;
+        }
+        for (int i = 0; i < n; i++) {
+            uint64_t ud = evs[i].data.u64;
+            uint32_t op = (uint32_t)(ud & 0xFu);
+            int32_t slot = (int32_t)((ud >> 4) & 0xFFFFFFu);
+            uint32_t gen = (uint32_t)(ud >> 28);
+            if (op == IOR_UD_WAKE) {
+                uint64_t v = 0;
+                ssize_t _r = read(r->wake_fd, &v, sizeof(v));
+                (void)_r;
+                ior_push_i64(ev_kinds, IOR_EV_WAKE);
+                ior_push_i64(ev_slots, -1);
+                ior_push_i64(ev_gens, 0);
+                ior_push_i64(ev_aux, 0);
+                ior_push_i64(ev_lens, 0);
+                nev++;
+            } else if (op == IOR_UD_ACCEPT) {
+                for (;;) {
+                    int cfd = accept4(r->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (cfd < 0) break;
+                    if (r->slot_free_top <= 0) { close(cfd); break; }
+                    int32_t sidx = r->slot_free[--r->slot_free_top];
+                    ior_posix_slot *sl = &r->slots[sidx];
+                    sl->fd = cfd;
+                    sl->state = IOR_SLOT_ACTIVE;
+                    sl->gen = ++r->next_gen;
+                    sl->tx_in_flight = 0;
+                    sl->tx_after = IOR_AFTER_NONE;
+                    sl->want_write = 0;
+                    struct epoll_event cev;
+                    memset(&cev, 0, sizeof(cev));
+                    cev.events = EPOLLIN | EPOLLRDHUP;
+                    cev.data.u64 = ior_pack_ud(IOR_UD_RECV, (uint32_t)sidx, sl->gen);
+                    if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, cfd, &cev) != 0) {
+                        ior_fb_close_slot(r, sidx);
+                        continue;
+                    }
+                    ior_push_i64(ev_kinds, IOR_EV_ACCEPT);
+                    ior_push_i64(ev_slots, sidx);
+                    ior_push_i64(ev_gens, sl->gen);
+                    ior_push_i64(ev_aux, cfd);
+                    ior_push_i64(ev_lens, 0);
+                    nev++;
+                }
+            } else if (op == IOR_UD_RECV && slot >= 0 && slot < r->max_slots) {
+                ior_posix_slot *sl = &r->slots[slot];
+                if (sl->state != IOR_SLOT_ACTIVE || sl->gen != gen) continue;
+                if ((evs[i].events & EPOLLOUT) && sl->tx_in_flight) {
+                    while (sl->tx_off < sl->tx_len) {
+                        ssize_t wn = send(sl->fd, sl->tx_buf + sl->tx_off,
+                                          (size_t)(sl->tx_len - sl->tx_off), MSG_NOSIGNAL);
+                        if (wn > 0) { sl->tx_off += (int32_t)wn; continue; }
+                        if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+                        uint32_t g = sl->gen;
+                        ior_fb_close_slot(r, slot);
+                        ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                        ior_push_i64(ev_slots, slot);
+                        ior_push_i64(ev_gens, g);
+                        ior_push_i64(ev_aux, 0);
+                        ior_push_i64(ev_lens, 0);
+                        nev++;
+                        goto next_ep;
+                    }
+                    if (sl->tx_off >= sl->tx_len) {
+                        sl->tx_in_flight = 0;
+                        uint8_t after = sl->tx_after;
+                        sl->tx_after = IOR_AFTER_NONE;
+                        ior_fb_mod_epoll(r, slot, 0);
+                        if (after == IOR_AFTER_CLOSE) {
+                            uint32_t g = sl->gen;
+                            ior_fb_close_slot(r, slot);
+                            ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                            ior_push_i64(ev_slots, slot);
+                            ior_push_i64(ev_gens, g);
+                            ior_push_i64(ev_aux, 0);
+                            ior_push_i64(ev_lens, 0);
+                            nev++;
+                            goto next_ep;
+                        } else if (after == IOR_AFTER_NONE) {
+                            ior_push_i64(ev_kinds, IOR_EV_SEND_DONE);
+                            ior_push_i64(ev_slots, slot);
+                            ior_push_i64(ev_gens, sl->gen);
+                            ior_push_i64(ev_aux, 0);
+                            ior_push_i64(ev_lens, sl->tx_len);
+                            nev++;
+                        }
+                    }
+                }
+                if (evs[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+                    int32_t bid = ior_rx_alloc(r);
+                    if (bid < 0) continue;
+                    ssize_t nr = recv(sl->fd, r->rx_slab + (size_t)bid * (size_t)r->rx_buf_size,
+                                      (size_t)r->rx_buf_size, 0);
+                    if (nr > 0) {
+                        ior_push_i64(ev_kinds, IOR_EV_RECV);
+                        ior_push_i64(ev_slots, slot);
+                        ior_push_i64(ev_gens, sl->gen);
+                        ior_push_i64(ev_aux, bid);
+                        ior_push_i64(ev_lens, (int64_t)nr);
+                        nev++;
+                    } else {
+                        ior_rx_free_local(r, bid);
+                        if (nr == 0 || !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                            uint32_t g = sl->gen;
+                            ior_fb_close_slot(r, slot);
+                            ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                            ior_push_i64(ev_slots, slot);
+                            ior_push_i64(ev_gens, g);
+                            ior_push_i64(ev_aux, 0);
+                            ior_push_i64(ev_lens, 0);
+                            nev++;
+                        }
+                    }
+                }
+            next_ep:;
+            }
+        }
+        return nev;
+    }
+#endif
+
+    /* Generic POSIX `poll()` fallback (macOS / BSD) with cached pollfd/map arrays. */
+    int32_t cap_p = r->max_slots + 2;
+    if (r->poll_cap < cap_p) {
+        struct pollfd *npf = (struct pollfd *)realloc(r->poll_fds, (size_t)cap_p * sizeof(struct pollfd));
+        int32_t *npm = (int32_t *)realloc(r->poll_map, (size_t)cap_p * sizeof(int32_t));
+        if (!npf || !npm) {
+            if (npf) r->poll_fds = npf;
+            if (npm) r->poll_map = npm;
+            return nev;
+        }
+        r->poll_fds = npf;
+        r->poll_map = npm;
+        r->poll_cap = cap_p;
+    }
+    struct pollfd *pfds = r->poll_fds;
+    int32_t *pmap = r->poll_map;
+    int np = 0;
+    if (r->wake_fd >= 0) { pfds[np].fd = r->wake_fd; pfds[np].events = POLLIN; pfds[np].revents = 0; pmap[np++] = -2; }
+    if (r->listen_fd >= 0) { pfds[np].fd = r->listen_fd; pfds[np].events = POLLIN; pfds[np].revents = 0; pmap[np++] = -1; }
+    for (int32_t s = 0; s < r->max_slots; s++) {
+        if (r->slots[s].state == IOR_SLOT_ACTIVE && r->slots[s].fd >= 0) {
+            pfds[np].fd = r->slots[s].fd;
+            pfds[np].events = POLLIN | (r->slots[s].tx_in_flight ? POLLOUT : 0);
+            pfds[np].revents = 0;
+            pmap[np++] = s;
+        }
+    }
+    int pr = poll(pfds, (nfds_t)np, tmo);
+    if (pr <= 0) {
+        ior_fire_expired_timers(r, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev, NULL);
+        return nev;
+    }
+    for (int i = 0; i < np; i++) {
+        if (!pfds[i].revents) continue;
+        int32_t tag = pmap[i];
+        if (tag == -2) {
+            uint64_t v = 0;
+            while (read(r->wake_fd, &v, sizeof(v)) > 0) {}
+            ior_push_i64(ev_kinds, IOR_EV_WAKE);
+            ior_push_i64(ev_slots, -1); ior_push_i64(ev_gens, 0); ior_push_i64(ev_aux, 0); ior_push_i64(ev_lens, 0);
+            nev++;
+        } else if (tag == -1) {
+            for (;;) {
+                int cfd = accept(r->listen_fd, NULL, NULL);
+                if (cfd < 0) break;
+                if (!ior_set_nb(cfd) || r->slot_free_top <= 0) { close(cfd); break; }
+                int one = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                int32_t sidx = r->slot_free[--r->slot_free_top];
+                ior_posix_slot *sl = &r->slots[sidx];
+                sl->fd = cfd; sl->state = IOR_SLOT_ACTIVE; sl->gen = ++r->next_gen;
+                sl->tx_in_flight = 0; sl->tx_after = IOR_AFTER_NONE; sl->want_write = 0;
+                ior_push_i64(ev_kinds, IOR_EV_ACCEPT);
+                ior_push_i64(ev_slots, sidx); ior_push_i64(ev_gens, sl->gen);
+                ior_push_i64(ev_aux, cfd); ior_push_i64(ev_lens, 0);
+                nev++;
+            }
+        } else {
+            ior_posix_slot *sl = &r->slots[tag];
+            if (sl->state != IOR_SLOT_ACTIVE) continue;
+            if ((pfds[i].revents & POLLOUT) && sl->tx_in_flight) {
+                while (sl->tx_off < sl->tx_len) {
+                    ssize_t wn = send(sl->fd, sl->tx_buf + sl->tx_off, (size_t)(sl->tx_len - sl->tx_off), 0);
+                    if (wn > 0) { sl->tx_off += (int32_t)wn; continue; }
+                    if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+                    uint32_t g = sl->gen; ior_fb_close_slot(r, tag);
+                    ior_push_i64(ev_kinds, IOR_EV_CLOSE); ior_push_i64(ev_slots, tag);
+                    ior_push_i64(ev_gens, g); ior_push_i64(ev_aux, 0); ior_push_i64(ev_lens, 0);
+                    nev++; goto next_poll;
+                }
+                if (sl->tx_off >= sl->tx_len) {
+                    sl->tx_in_flight = 0;
+                    uint8_t after = sl->tx_after; sl->tx_after = IOR_AFTER_NONE;
+                    if (after == IOR_AFTER_CLOSE) {
+                        uint32_t g = sl->gen; ior_fb_close_slot(r, tag);
+                        ior_push_i64(ev_kinds, IOR_EV_CLOSE); ior_push_i64(ev_slots, tag);
+                        ior_push_i64(ev_gens, g); ior_push_i64(ev_aux, 0); ior_push_i64(ev_lens, 0);
+                        nev++; goto next_poll;
+                    } else if (after == IOR_AFTER_NONE) {
+                        ior_push_i64(ev_kinds, IOR_EV_SEND_DONE); ior_push_i64(ev_slots, tag);
+                        ior_push_i64(ev_gens, sl->gen); ior_push_i64(ev_aux, 0); ior_push_i64(ev_lens, sl->tx_len);
+                        nev++;
+                    }
+                }
+            }
+            if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) {
+                int32_t bid = ior_rx_alloc(r);
+                if (bid < 0) continue;
+                ssize_t nr = recv(sl->fd, r->rx_slab + (size_t)bid * (size_t)r->rx_buf_size, (size_t)r->rx_buf_size, 0);
+                if (nr > 0) {
+                    ior_push_i64(ev_kinds, IOR_EV_RECV); ior_push_i64(ev_slots, tag);
+                    ior_push_i64(ev_gens, sl->gen); ior_push_i64(ev_aux, bid); ior_push_i64(ev_lens, (int64_t)nr);
+                    nev++;
+                } else {
+                    ior_rx_free_local(r, bid);
+                    if (nr == 0 || !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                        uint32_t g = sl->gen; ior_fb_close_slot(r, tag);
+                        ior_push_i64(ev_kinds, IOR_EV_CLOSE); ior_push_i64(ev_slots, tag);
+                        ior_push_i64(ev_gens, g); ior_push_i64(ev_aux, 0); ior_push_i64(ev_lens, 0);
+                        nev++;
+                    }
+                }
+            }
+        next_poll:;
+        }
+    }
+    return nev;
+}
+
+#endif

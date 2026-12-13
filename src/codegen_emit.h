@@ -631,15 +631,17 @@ GOOSE_IMPL void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const 
     vector<string> versions(SIMD_LEVELS + 1);
     // Every version above the baseline has FMA, so math's mul_add fuses in
     // it whatever the target's mode (runtime.h).
+    auto h = ParseFnHintNotes(sp->sf->notes);
+    const char *sattr = h.cold ? "GS_COLD " : (h.hot ? "GS_HOT " : "");
     for (int lv = SIMD_LEVELS; lv >= 1; lv--) {
         versions[lv] = Unique(cat(name, "_simd", lv));
         names.push_back(versions[lv]);
         Append(code, "#if GS_SIMD >= ", lv,
                "\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE fused\nGS_SIMD_TARGET", lv,
-               " static ", ret, " ", versions[lv], "(", params, ") {\n", fnbody,
+               " static ", sattr, ret, " ", versions[lv], "(", params, ") {\n", fnbody,
                "}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE GS_MUL_ADD_BASE\n#endif\n");
     }
-    Append(code, FnLink(), ret, " ", name, "(", params, ") {\n",
+    Append(code, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n",
            "#if GS_SIMD >= 1\n    switch (gs_simd_level()) {\n");
     for (int lv = SIMD_LEVELS; lv >= 1; lv--) {
         if (lv > 1) Append(code, "#if GS_SIMD >= ", lv, "\n");

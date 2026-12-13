@@ -1,5 +1,6 @@
-// Goose Fourneau — Complete 12-Route Roux/Fourneau Dragrace Server (Tier 1 + Tier 2).
+// Goose Fourneau — Complete Official Dragrace Server (Tier 1 + Tier 2 + RealWorld Conduit).
 #platform web(port = 8080, workers = 1, db = true)
+import conduit;
 const JWT_SECRET = "goose-fourneau-dragrace-jwt-key"
 const CAT_NAMES = ["Roux", "Skyr & ber", "Crème", "<b>Stew</b>", "Hákarl", "Kjöt \"s\"", "O'Brien", "Pylsa"]
 const CAT_MONS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
@@ -46,10 +47,7 @@ fn render_catalog(w: u8[>..]&) {
 """
 }
 
-@init_db fn init_conduit_db(db: i64) {
-    sqlite::exec_ok(db, "CREATE TABLE articles (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL) STRICT;")
-    sqlite::tx(db) { for k in 1..21 { sqlite::exec_ok(db, "INSERT INTO articles(slug, title, body) VALUES ('article-${k}', 'Goose Fourneau #${k}', 'Zero-alloc HTML & SQLite WAL article body #${k}');") } }
-}
+@init_db fn init_conduit_db(db: i64) = conduit::init_schema(db)
 
 @!web::static_text("/plaintext", "Hello, World!")
 @!web::static_text("/health", "ok")
@@ -64,12 +62,11 @@ fn render_catalog(w: u8[>..]&) {
     if !ok { r.text(400, "bad datastar query"); return }
     r.datastar(cnt + 1)
 }
-@web::get("/api/articles") fn handle_conduit_list(r: linear WebRes) = r.json_query("SELECT id, slug, title FROM articles ORDER BY id DESC LIMIT 20") { out, q =>
-    out.append("{\"articles\":[")
-    q.each<struct { id: i64, slug: const u8[:], title: const u8[:] }>() { idx, row => if idx > 0 { out.push(',') }; json::write_obj(out, row) }
-    out.append("]}")
-}
-@web::post("/api/articles") fn handle_conduit_create(r: linear WebRes) { let seq = r.next_seq + 1; r.db_write("INSERT INTO articles(slug, title, body) VALUES (?1, ?2, ?3)", "post-${seq}", "Benchmark Article", "WAL group-commit write") }
+@web::get("/api/articles") fn handle_conduit_list(r: linear WebRes) = conduit::handle_list(r)
+@web::get("/api/articles/:slug") fn handle_conduit_get(r: linear WebRes) = conduit::handle_get(r)
+@web::post("/api/articles/:slug/comments") fn handle_conduit_comment(r: linear WebRes) = conduit::handle_comment(r)
+@web::post("/api/articles/:slug/favorite") fn handle_conduit_favorite(r: linear WebRes) = conduit::handle_favorite(r)
+@web::post("/api/articles") fn handle_conduit_create(r: linear WebRes) { let seq = r.next_seq + 1; r.db_write("INSERT INTO articles(slug, title, description, body, author_id, created_at, updated_at) VALUES (?1, ?2, 'bench', ?3, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')", "post-${seq}", "Benchmark Article", "WAL group-commit write") }
 @web::get("/articles") fn handle_conduit_ssr(r: linear WebRes) = r.html_query("SELECT id, slug, title, body FROM articles ORDER BY id DESC LIMIT 20") { w, q =>
     #html"""<!doctype html><html><head><meta charset="utf-8"><title>Goose Fourneau Conduit</title></head><body><section id="articles"><h1>Goose Fourneau Conduit</h1><ul>"""
     q.each<struct { id: i64, slug: const u8[:], title: const u8[:], body: const u8[:] }>() { _, a => #html"""<li data-id="${a.id}"><a href="/articles/${a.slug}">${a.title}</a><p>${a.body}</p></li>""" }

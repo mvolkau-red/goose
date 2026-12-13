@@ -4,7 +4,7 @@
 // thread-per-core worker `main()` backed by `stdlib/web_rt.goose`, and runs Stage 2 checks.
 namespace web;
 
-import std, comptime, checks, web_routes;
+import std, comptime, checks, web_routes, dispatch;
 
 struct Params {
     port:       i64  = 8080,
@@ -14,7 +14,7 @@ struct Params {
 }
 
 fn prelude(p: Params) {
-    emit("import std, os, fs, html, http, http_io, sse, crypto, json, gzip, sim, web_routes, web_rt");
+    emit("import std, os, fs, html, http, http_io, io_ring, sse, crypto, json, gzip, sim, web_routes, web_rt");
     if p.db { emit(", sqlite"); }
     emit(";\ntype WebRes = web_rt::Ctx&;\n");
 }
@@ -73,11 +73,11 @@ fn emit_router() {
         }
     }
 
-    emit("fn __web_dispatch(ctx: web_rt::Ctx&) {\n");
+    emit("@hot\nfn __web_dispatch(ctx: web_rt::Ctx&) {\n");
     emit("    let port = http::open_response(ctx.conn_fd);\n");
     emit("    let path = web_rt::ctx_path(ctx);\n");
     emit("    let meth = web_rt::ctx_method(ctx);\n");
-    var first = true;
+    var rspecs: dispatch::RouteSpec[>..] = [];
     var rcount: i64 = 0;
     var cur_sr: i64 = 0;
     for rn in rnotes {
@@ -88,31 +88,19 @@ fn emit_router() {
         if rn.owner.len > 0 && (rt.mime.len > 0 || rt.body.len > 0 || rt.close) {
             abort(str("web platform: static route note attached to ", rn.owner, "; use standalone @!web::static_text / @!web::static_route"));
         }
-        var pm_esc: u8[>..] = [];
-        var pp_esc: u8[>..] = [];
-        ct_escape_quoted(rt.method, pm_esc);
-        ct_escape_quoted(rt.path, pp_esc);
-        emit(if first { "    if " } else { "    else if " });
-        first = false;
-        emit("path == \"");
-        emit(pp_esc[..]);
-        if rt.method != "*" {
-            emit("\" && meth == \"");
-            emit(pm_esc[..]);
-        }
+        var bcode: u8[>..] = [];
         if rn.owner.len == 0 {
             var mime_esc: u8[>..] = [];
             var body_esc: u8[>..] = [];
             ct_escape_quoted(rt.mime, mime_esc);
             ct_escape_quoted(rt.body, body_esc);
-            emit("\" { ");
-            if rt.close { emit("ctx.close_after = true; "); }
+            if rt.close { bcode.append("ctx.close_after = true; "); }
             let ka_name = if rt.close { str("__WEB_SR_", cur_sr, "_CL") } else { str("__WEB_SR_", cur_sr, "_KA") };
             let cl_name = str("__WEB_SR_", cur_sr, "_CL");
-            emit("web_rt::send_raw_or_h2(ctx, port, ctx.wbuf, ");
-            emit(ka_name[..]); emit(", "); emit(cl_name[..]);
-            emit(", 200, \""); emit(mime_esc[..]); emit("\", \""); emit(body_esc[..]);
-            emit("\"); }\n");
+            bcode.append("web_rt::send_raw_or_h2(ctx, port, ctx.wbuf, ");
+            bcode.append(ka_name[..]); bcode.append(", "); bcode.append(cl_name[..]);
+            bcode.append(", 200, \""); bcode.append(mime_esc[..]); bcode.append("\", \""); bcode.append(body_esc[..]);
+            bcode.append("\");");
             cur_sr += 1;
         } else {
             var nparams: i64 = -1;
@@ -122,19 +110,19 @@ fn emit_router() {
             if nparams != 1 && nparams != 3 {
                 abort(str("web platform: route handler ", rn.owner, " must take 1 (linear WebRes) or 3 (ctx, port, w) parameters, found ", nparams));
             }
-            emit("\" { ");
-            emit(rn.owner);
+            bcode.append(rn.owner);
             if nparams == 1 {
-                emit("(web_rt::open_res(ctx, port)); }\n");
+                bcode.append("(web_rt::open_res(ctx, port));");
             } else {
-                emit("(ctx, port, ctx.wbuf); }\n");
+                bcode.append("(ctx, port, ctx.wbuf);");
             }
         }
+        rspecs.push(dispatch::RouteSpec { method: rt.method, path: rt.path, body: bcode[..] });
         rcount += 1;
     }
-    emit(if first { "    if " } else { "    else if " });
-    emit("ctx.allow_quit && path == \"/quit\" { web_rt::send_bytes(ctx, port, ctx.wbuf, 200, \"text/plain\", \"bye\"); ctx.quit_req = true; }\n");
-    emit("    else { web_rt::send_bytes(ctx, port, ctx.wbuf, 404, \"text/plain\", \"not found\"); }\n");
+    let fb = "if ctx.allow_quit && path == \"/quit\" { web_rt::send_bytes(ctx, port, ctx.wbuf, 200, \"text/plain\", \"bye\"); ctx.quit_req = true; } else { web_rt::send_bytes(ctx, port, ctx.wbuf, 404, \"text/plain\", \"not found\"); }";
+    let dcode = dispatch::emit_route_dispatch("path", "meth", rspecs[..], fb);
+    emit(dcode[..]);
     emit("}\n");
     emit(str("export fn goose_web_route_count() -> i64 { return ", rcount, "; }\n"));
     emit("fn __web_init_db(db: i64) {\n");
@@ -163,17 +151,28 @@ fn entry(p: Params) {
     emit("    var own_db = false;\n");
     emit("    var writer: i64 = -1;\n");
     if p.db {
-        emit("    if cfg.db_path.len > 0 { db_path.append(cfg.db_path[..]); } else {\n");
+        emit("    var preseeded = false;\n");
+        emit("    if cfg.db_path.len > 0 {\n");
+        emit("        db_path.append(cfg.db_path[..]);\n");
+        emit("        if file_exists(db_path[..]) { preseeded = true; }\n");
+        emit("    } else {\n");
         emit("        let td, ok = temp_dir();\n");
         emit("        assert(ok);\n");
         emit("        db_path.append(fs::join(td[..], str(\"goose_web_\", pid(), \".sqlite\")[..])[..]);\n");
         emit("        own_db = true;\n");
         emit("    }\n");
-        emit("    web_rt::cleanup_db_files(db_path[..]);\n");
-        emit("    let idb = sqlite::open(db_path[..]);\n");
-        emit("    assert(idb != 0);\n");
-        emit("    __web_init_db(idb);\n");
-        emit("    sqlite::close(idb);\n");
+        emit("    if !preseeded {\n");
+        emit("        web_rt::cleanup_db_files(db_path[..]);\n");
+        emit("        let idb = sqlite::open(db_path[..]);\n");
+        emit("        assert(idb != 0);\n");
+        emit("        __web_init_db(idb);\n");
+        emit("        sqlite::close(idb);\n");
+        emit("    } else {\n");
+        emit("        // Set WAL + synchronous=NORMAL once before spawning workers so concurrent open never contends.\n");
+        emit("        let idb = sqlite::open(db_path[..]);\n");
+        emit("        assert(idb != 0);\n");
+        emit("        sqlite::close(idb);\n");
+        emit("    }\n");
         emit("    writer = sqlite::start_writer(db_path[..]);\n");
     }
     emit("    var tls_ctx: i64 = 0;\n");
@@ -259,8 +258,20 @@ fn entry_sim(p: Params) {
             let rt = rnotes[idx].val;
             var me: u8[>..] = [];
             var pe: u8[>..] = [];
+            var sim_path: u8[>..] = [];
+            var pi: i64 = 0;
+            while pi < rt.path.len {
+                if rt.path[pi] == ':' {
+                    sim_path.append("article-1");
+                    pi += 1;
+                    while pi < rt.path.len && rt.path[pi] != '/' { pi += 1; }
+                } else {
+                    sim_path.push(rt.path[pi]);
+                    pi += 1;
+                }
+            }
             ct_escape_quoted(if rt.method == "*" { "GET" } else { rt.method }, me);
-            ct_escape_quoted(rt.path, pe);
+            ct_escape_quoted(sim_path[..], pe);
             emit(if idx == 0 { "        if " } else { "        else if " });
             emit(str("choice == ", idx, " { meth = \""));
             emit(me[..]);

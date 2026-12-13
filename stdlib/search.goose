@@ -71,9 +71,17 @@ pure fn lut_has(lut: const NibbleLut&, b: u8) -> bool {
     return (lut.lo[(b & 15) as i64] & lut.hi[(b >> 4) as i64]) != 0;
 }
 
+@inline(always)
 pure inline fn find_any(lut: const NibbleLut&, s: const u8[:]) -> i64
     ensures result >= -1 && result < s.len
 {
+    if s.len < 16 {
+        for i in 0..s.len {
+            let b = s[i];
+            if (lut.lo[(b & 15) as i64] & lut.hi[(b >> 4) as i64]) != 0 { return i; }
+        }
+        return -1;
+    }
     return nibble_find16_raw(lut.lo[..], lut.hi[..], s);
 }
 

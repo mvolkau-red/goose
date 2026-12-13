@@ -884,9 +884,11 @@ GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
     if (K->sf->ns == "gpu" && curspec && Ast::IsGpuKernel(curspec->sf)) return nullptr;
     auto &info = inlineinfo[K];
     if (!K->live || !K->body) return nullptr;
+    auto hints = ParseFnHintNotes(K->sf->notes);
+    if (hints.noinl) { K->outofline = true; return nullptr; }
     auto ncuhere = loopdepth > 0 && !colddepth ? ncu * LOOPNCU : ncu;
-    // An `inline fn` passes the size rules wherever inlining is on.
-    auto small = (K->sf->isinline && nc > 0) || info.nodecount < nc || info.nodecount * K->uses < ncuhere;
+    // An `inline fn` or `@inline` / `@inline(always)` passes the size rules wherever inlining is on.
+    auto small = ((K->sf->isinline || hints.inl) && nc > 0) || info.nodecount < nc || info.nodecount * K->uses < ncuhere;
     if (info.noinline) {
         // Goose would inline it here but cannot: let the C compiler do it.
         if (info.c_inlinable && small && !K->outofline) K->cinline = true;

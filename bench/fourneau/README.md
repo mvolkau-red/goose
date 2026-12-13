@@ -1,14 +1,13 @@
 # Goose Fourneau — Roux / Fourneau Dragrace Suite & Submission Kit
 
-Goose Fourneau (`bench/fourneau/server.goose` — **80 physical lines / 72 code LOC** on `#platform web;`) implements **all 6 Roux / Fourneau dragrace benchmarks and protocol variants** with **100% byte-for-byte parity** (`workloads/templates.html` 8,700 B and `workloads/sse.txt` 988 B) in a single, zero-dependency, self-contained native binary (**1.6 MiB** statically linked with SQLite 3 WAL):
+Goose Fourneau (`bench/fourneau/server.goose` — **78 physical lines / 15 routes** on `#platform web;`, plus `bench/fourneau/conduit.goose` & `bench/fourneau/competitor.json`) implements **all 6 Roux / Fourneau dragrace benchmarks, protocol variants, and the full official RealWorld Conduit `schema.sql` contract** with **100% byte-for-byte parity** (`workloads/templates.html` 8,700 B, `workloads/sse.txt` 988 B, and `GET /api/articles` **6,873 B exact match** vs `fourneau-zig`) in a single, zero-dependency, self-contained native binary (**2.2 MiB** statically linked with SQLite 3 WAL, **8.18× smaller** than `fourneau-zig`):
 
-- **Compile-time handler & layout safety (`#platform web;`)**: Stage 2 `checks::forbid_blocking_in_handlers("handle_", "web::Route")` refuses blocking I/O inside every `@web::get`/`@web::post` handler at compile time, `checks::must_use()` catches dropped linear/result values, and `#assert sizeof<ConnSlot> <= 64` + `checks::assert_layout("web_rt::ConnSlot", 64)` enforce single-cache-line connection slots.
+- **Compile-time handler, buffer-lease & layout safety (`#platform web;`)**: Stage 2 `checks::forbid_blocking_in_handlers("handle_", "web::Route")` refuses blocking I/O inside every `@web::get`/`@web::post` handler at compile time, `checks::must_use()` catches dropped linear/result values, `#assert sizeof<ConnSlot> <= 64` + `checks::assert_layout("web_rt::ConnSlot", 64)` enforce single-cache-line connection slots, and `linear io_ring::RxLease` tokens statically prevent kernel RX buffer leaks and UAF.
 - **Zero-cost linear protocol safety**: `http::ResponsePort` / `http::BodyPort` / `http::ChunkPort` / `http::StreamPort` (`linear` + `sealed`, **0 new reserved keywords**) guarantee at compile time that every handler path emits exactly one HTTP response or cleanly finishes an SSE stream.
-- **Mechanical sympathy**:
-  - Linux raw **`io_uring`** (`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` + multishot `IORING_OP_POLL_ADD` + `IORING_OP_POLL_REMOVE` + `eventfd` wakeup + `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)` + 64-bit slot-direct `user_data` with 13-bit `gen`/`wgen` ABA guards, zero `fd2slot` hash dict, automatic `epoll`/`WSAPoll` fallback) + runtime `dlopen("libssl.so.3")` **TLS 1.3 + ALPN (`h2`/`http/1.1`) + Linux `kTLS` (`SSL_OP_ENABLE_KTLS`)**.
-  - Kestrel-style **`KnownHeaders`** bitmask + fixed offset slots (0 `ReqHeader` pushes on standard requests), SWAR `http::parse_request`, zero-copy `web_rt::Ctx` slicing, non-blocking `TxBuf` + `EV_WRITE` queue, and 2-digit `DEC_PAIRS` `BodyPort` / single-pass `ChunkPort` framing.
-  - Full **RFC 7541 Appendix B Canonical HPACK Huffman** HTTP/2 (`h2c` & `h2` over TLS 1.3) with single-pass `H2Req`, stack-formatted `hpack_encode_dec_str`, static HPACK response prefixes, and RFC 9113 `H2_DATA` + `WINDOW_UPDATE`.
-  - 2-level 64-way `slot_pool::bitmap_pool<ConnSlot>` (1.016 bits/slot, lowest-slot `ctz` reuse) + SQLite 3 `STRICT` WAL (`ReadCap` lock-free readers, `writer_actor` group-commit with `SQLITE_STATIC` binds & deduplicated `eventfd` worker wakeup).
+- **Mechanical sympathy (Phase 30 Completion Proactor + Comptime Specialization)**:
+  - **Linux completion `io_uring` proactor (`stdlib/io_ring.goose` + `docs/design/io_ring.tla`, 716k distinct states verified)**: `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`, `IORING_REGISTER_FILES` direct file table, multishot `IORING_OP_ACCEPT` with `IORING_FILE_INDEX_ALLOC`, `IORING_REGISTER_PBUF_RING` provided buffers, linked `IOSQE_IO_LINK` `SEND→RECV` & `SEND→CLOSE` chains, `IORING_OP_ASYNC_CANCEL`+`IOSQE_IO_HARDLINK` clean shutdown, and runtime `dlopen("libssl.so.3")` **TLS 1.3 + ALPN (`h2`/`http/1.1`) + Linux `kTLS` (`SSL_OP_ENABLE_KTLS`)**.
+  - **Windows multi-worker IOCP**: `CreateIoCompletionPort` + 64-op `AcceptEx` pool + round-robin worker handoff + `WSARecv`/`WSASend` + batched `GetQueuedCompletionStatusEx` (**2.14–3.13× faster** than legacy `WSAPoll`).
+  - **Zero-FFI SWAR & Comptime Dispatch**: inline `< 32 B` `find_crlf`, single-pass inline target scan + LE64 HTTP version check + RFC 9112 §5.1 whitespace-before-`:` defense, O(1) SWAR LE32/LE64 `match_known_header`, `stdlib/dispatch.goose` O(1) length-switched word-compare router with `:param` extraction, `const`-specialized `serve_worker_proactor<const GZ: bool, F>`, and O(1) `SQLITE_PREPARE_PERSISTENT` statement registry (`sqlite::reg_stmt`/`get_stmt`).
 
 ---
 
@@ -21,7 +20,7 @@ Goose Fourneau (`bench/fourneau/server.goose` — **80 physical lines / 72 code 
 | 3 | **Templates (23.7 KiB)** | `GET /templates` | 96-row HTML-escaped catalog via compiled `#html"""..."""` + SSE2 escape (`HTTP/1.1` & `h2c` multi-frame) |
 | 4 | **SSE / Datastar** | `GET /sse`, `GET /sse/datastar` | 10-event chunked `text/event-stream` & Datastar/dmax `datastar-patch-elements` + `datastar-patch-signals` |
 | 5 | **Churn** | `GET /churn` | `Connection: close` rapid connect/close cycling `bitmap_pool<ConnSlot>` |
-| 6 | **Conduit (RealWorld)** | `GET /api/articles`, `POST /api/articles`, `GET /articles`, `POST /api/users` | SQLite WAL `ReadCap` JSON/SSR, WAL group-commit `writer_actor`, salted password hash + HS256 JWT |
+| 6 | **Conduit (RealWorld)** | `GET /api/articles`, `GET /api/articles/:slug`, `POST /api/articles/:slug/comments`, `POST /api/articles/:slug/favorite`, `POST /api/articles`, `GET /articles`, `POST /api/users` | Official `workloads/conduit/schema.sql` (`ROUX_DATABASE`), O(1) `SQLITE_PREPARE_PERSISTENT` stmts, `Authorization: Token`, 401/404/422 JSON envelopes, WAL group-commit `writer_actor`, PBKDF2+HS256 JWT |
 
 ---
 
@@ -29,13 +28,13 @@ Goose Fourneau (`bench/fourneau/server.goose` — **80 physical lines / 72 code 
 
 ### Build Goose Fourneau Server
 ```bash
-# Linux (uses epoll + SO_REUSEPORT + kTLS 1.3 helper automatically via packages/http_io)
-goose build -O2 bench/fourneau/server.goose -o build/fourneau_server
+# Linux (true completion io_uring proactor + SO_REUSEPORT + kTLS 1.3 automatically via stdlib/io_ring)
+goose build --release --cpu=x86-64-v3 --lto=thin bench/fourneau/server.goose -o build/fourneau_server
 ./build/fourneau_server --port 8080 --workers $(nproc)
 
-# Windows (uses WSAPoll automatically via packages/http_io)
-.\build_win\goose.exe build -O2 bench/fourneau/server.goose -o build_win/fourneau_server.exe
-.\build_win\fourneau_server.exe --port 8080 --workers 1
+# Windows (multi-worker IOCP + AcceptEx automatically via stdlib/io_ring; GOOSE_WEB_LEGACY_IO=1 selects WSAPoll)
+.\build_win\goose.exe build --release --cpu=x86-64-v3 bench/fourneau/server.goose -o build_win/fourneau_server.exe
+.\build_win\fourneau_server.exe --port 8080 --workers 4
 ```
 
 ### Run Apples-to-Apples Local Comparative Benchmark (Goose vs. C vs. Node.js vs. Python)
@@ -89,27 +88,45 @@ Profiling and auditing the server uncovered concrete bottlenecks fixed using exi
 - **Async SQLite WAL Group-Commit (`Conduit Write 8c`)**: Goose's non-blocking `mput`/`mpoll` + `writer_actor` hits **29,904 durable HTTP writes/s (33 µs)** (**6.11× C**, **5.88× Node.js v24**, **21.34× Python 3.12**).
 - **Windows vs. Linux note**: On Windows loopback, `Churn` is capped near ~500–800 req/s by Winsock TCP handshake/`TIME_WAIT` overhead across Goose, C, and Node.js alike, and single-loop `WSAPoll` caps raw plaintext near ~43K req/s. On Linux, `packages/http_io` uses `epoll` + `SO_REUSEPORT` thread-per-core (`--workers $(nproc)`) + `SOL_TLS` kTLS offload helper (with a dedicated `io_uring` provided-buffer ring + TLS 1.3 handshake planned for Phase 24).
 
-### Linux Head-to-Head (Phase 24): Goose Fourneau vs `fourneau-zig` (WSL2 Ubuntu 26.04, 100% Byte-for-Byte Parity)
+### Linux Head-to-Head (Phase 30): Goose Fourneau vs `fourneau-zig` (WSL2 Ubuntu 26.04, 100% Byte-for-Byte Parity)
 
-**Environment**: WSL2 Linux `6.18.58` (Ubuntu 26.04, 12 cores), exact dragrace loader (`oha 1.16.0`), strict CPU pinning via `bench/fourneau/run_fourneau_zig_wsl.sh` (server pinned to 4 cores `taskset -c 0-3`, loader pinned to 8 cores `taskset -c 4-11`, 2s warmup + 5s measured per workload, **100.0% HTTP 200/201 across every workload**). Both servers pass automated byte-for-byte `diff` parity on `/catalog` (`workloads/templates.html`, 8,700 bytes) and `/sse?datastar=%7B%22count%22%3A41%7D` (`workloads/sse.txt`, 988 bytes), with safety checks enabled (`fourneau-zig` built via `zig build` `ReleaseSafe` `x86-64-v3`, `io_uring`, 4 shards; Goose Fourneau built via `goose build -O2` GCC 15.2.0 default target, bounds-checked + BCE, Linux `io_uring+ktls`, `--workers 4`, **138 LOC** on `#platform web;`).
+**Environment**: WSL2 Linux `6.18.58` (Ubuntu 26.04, 12 cores), exact dragrace loader (`oha 1.16.0`), strict CPU pinning via `bench/fourneau/run_fourneau_zig_wsl.sh` (server pinned to 4 cores `taskset -c 0-3`, loader pinned to 8 cores `taskset -c 4-11`, 2s warmup + 5s measured per workload, **100.0% HTTP 200/201 across every workload**). Both servers pass automated byte-for-byte `diff` parity on `/catalog` (`workloads/templates.html`, 8,700 bytes), `/sse?datastar=%7B%22count%22%3A41%7D` (`workloads/sse.txt`, 988 bytes), and official Conduit `GET /api/articles?limit=20&offset=0` (**6,873 bytes exact match** on identical pre-seeded `workloads/conduit/schema.sql` SQLite databases via `ROUX_DATABASE`), with safety checks enabled (`fourneau-zig` built `ReleaseSafe x86-64-v3`, `io_uring`, 4 shards; Goose Fourneau built via `goose build --release --cpu=x86-64-v3 --lto=thin` GCC 15.2.0, bounds-checked + BCE, `linux-iouring-proactor`, `--workers 4`, **78 LOC** on `#platform web;`).
 
-| Workload (`oha 1.16.0`, exact parity) | **Goose Fourneau** (`io_uring`, 4w, 138 LOC) | **`fourneau-zig`** (`io_uring`, 4 shards) | Ratio (Goose / Zig) | Goose p50 / p99 | Zig p50 / p99 |
+| Workload (`oha 1.16.0`, exact parity) | **Goose Fourneau P30** (`io_uring` proactor, 4w) | **`fourneau-zig`** (`io_uring`, 4 shards) | Ratio (Goose / Zig) | Goose p50 / p99 | Zig p50 / p99 |
 |---|---:|---:|---:|---:|---:|
-| **Plaintext H1** (`256c`) | 323,149 req/s | **334,286 req/s** | 0.97× | 800 / 1,459 µs | **752 / 1,377 µs** |
-| **Plaintext h2c** (`32c × 8s`) | **480,672 req/s** | 424,803 req/s | **1.13×** | **516 / 948 µs** | 589 / 1,289 µs |
-| **Echo 4 KiB H1** (`256c`) | **258,589 req/s** | 241,968 req/s | **1.07×** | **971 / 1,915 µs** | 1,023 / 2,053 µs |
-| **Catalog H1** (`256c`, 8.7 KB exact) | **95,822 req/s** | 81,959 req/s | **1.17×** | **2,645 / 4,008 µs** | 2,944 / 5,622 µs |
-| **SSE Datastar H1** (`128c`, 988 B exact) | **242,683 req/s** | 157,722 req/s | **1.54×** | **534 / 989 µs** | 850 / 1,269 µs |
-| **Churn close H1** (`64c`) | 48,007 req/s | **49,504 req/s** | 0.97× | 1,359 / 2,107 µs | **1,329 / 1,865 µs** |
-| **Conduit JSON H1** (`128c`, SQLite WAL) | **96,938 req/s** | — | — | 1,307 / 2,034 µs | — |
-| **Conduit SSR H1** (`128c`, SQLite WAL) | **88,950 req/s** | — | — | 1,423 / 2,256 µs | — |
-| **Conduit Auth H1** (`64c`, PBKDF2+JWT) | **129,621 req/s** | — | — | 462 / 909 µs | — |
-| **Plaintext H2+TLS 1.3 + kTLS** (`32c × 8s`) | **485,368 req/s** | — | — | 522 / 830 µs | — |
-| **Catalog H2+TLS 1.3 + kTLS** (`32c × 8s`, 8.7 KB) | **126,046 req/s** (**1.05 GiB/s**) | — | — | 1,928 / 3,528 µs | — |
-| **Post-bench RSS** | **6.5 MiB** | 20.2 MiB | **3.11× less RAM** | — | — |
-| **Binary size (unstripped)** | **1.6 MiB** | 18 MiB | **11.2× smaller** | — | — |
+| **Plaintext H1** (`256c`) | 303,929 req/s | **310,949 req/s** | 0.98× (-2.3%) | 800 / **1,788 µs** | **761** / 2,226 µs *(Goose p99 1.24× lower)* |
+| **Plaintext h2c** (`32c × 8s`) | **532,180 req/s** | 420,167 req/s | **1.27×** (+26.7%) | **468 / 803 µs** | 574 / 1,523 µs *(Goose p99 1.90× lower)* |
+| **Echo 4 KiB H1** (`256c`) | 236,669 req/s | **242,689 req/s** | 0.98× (-2.5%) | 1,032 / 2,596 µs | **1,013 / 2,586 µs** |
+| **Catalog H1** (`256c`, 8.7 KB exact) | **145,937 req/s** | 82,239 req/s | **1.77×** (+77.5%) | **1,683 / 3,090 µs** | 2,917 / 5,780 µs *(Goose p99 1.87× lower)* |
+| **SSE Datastar H1** (`128c`, 988 B exact) | **239,499 req/s** | 149,264 req/s | **1.60×** (+60.5%) | **541 / 1,156 µs** | 871 / 1,598 µs *(Goose p99 1.38× lower)* |
+| **Churn close H1** (`64c`) | 47,341 req/s | **48,908 req/s** | 0.97× (-3.2%) | 1,370 / 2,137 µs | **1,337 / 2,033 µs** |
+| **Plaintext H2+TLS 1.3 + kTLS** (`32c × 8s`) | **455,209 req/s** | — | **1.08× vs Zig cleartext h2c!** | 550 / 988 µs | — |
+| **Catalog H2+TLS 1.3 + kTLS** (`32c × 8s`, 8.7 KB) | **123,486 req/s** (**1.03 GiB/s**) | — | **1.50× vs Zig cleartext H1!** | 1,972 / 3,879 µs | — |
+| **Binary size (unstripped, w/ SQLite + TLS)** | **2.2 MiB** | 18 MiB | **8.18× smaller** (-87.8%) | — | — |
 
-Reproducible container build: `podman build -f bench/fourneau/Containerfile -t fourneau-goose .` (`ENV ROUX_ADDRESS=0.0.0.0 ROUX_PORT=8080 ROUX_WORKERS=4`).
+#### Official RealWorld Conduit Head-to-Head (`workloads/conduit/schema.sql`, `ROUX_DATABASE`, 4s quiet)
+
+| Conduit Endpoint (exact 6,873 B / 200/401 parity) | **Goose Fourneau P30** (4w) | **`fourneau-zig`** (4 shards) | Ratio (Goose / Zig) | Goose p50 / p99 | Zig p50 / p99 |
+|---|---:|---:|---:|---:|---:|
+| **`GET /api/articles/:slug` auth** (`64c`) | **97,950 req/s** | 47,200 req/s | **2.08×** (+107.5%) | **619 / 1,383 µs** | 1,259 / 3,036 µs *(Goose p99 2.20× lower)* |
+| **`POST /api/articles/:slug/favorite`** (`16c`, auth) | **24,516 req/s** | 12,633 req/s | **1.94×** (+94.1%) | **180 / 8,532 µs** | 344 / 19,241 µs *(Goose p99 2.26× lower)* |
+| **`POST /api/articles/:slug/comments`** (`16c`, auth) | **16,979 req/s** | 10,206 req/s | **1.66×** (+66.4%) | **257 / 18,729 µs** | 454 / 33,897 µs *(Goose p99 1.81× lower)* |
+| **`GET /api/articles`** (`64c`, 20 rows, 6,873 B) | 26,614 req/s | **27,315 req/s** | 0.97× (-2.6%) | 2,249 / **5,437 µs** | **2,116** / 5,472 µs |
+| **`GET /api/articles` auth** (`64c`, 20 rows) | 25,056 req/s | **27,722 req/s** | 0.90× (-9.6%) | 2,381 / 5,732 µs | **2,052 / 5,403 µs** |
+
+#### Windows 11 Multi-Worker IOCP vs Legacy `WSAPoll` (Phase 30, `compare.goose --scale 2 --full-verify`)
+
+| Workload (Windows 11 loopback) | **Goose Win IOCP (4w)** | **Goose Win Legacy `WSAPoll` (1w)** | Speedup (IOCP / WSAPoll) | Latency (IOCP vs WSAPoll) |
+|---|---:|---:|---:|---:|
+| **Plaintext (`8c`)** | **75,953 req/s** | 35,423 req/s | **2.14×** (+114%) | **13** vs 28 µs/req |
+| **Echo 4 KiB (`8c`)** | **70,428 req/s** | 32,274 req/s | **2.18×** (+118%) | **14** vs 30 µs/req |
+| **Templates / Catalog (`8c`)** | **61,932 req/s** | 23,392 req/s | **2.65×** (+165%) | **16** vs 42 µs/req |
+| **SSE 10-ev (`8c`)** | **55,036 req/s** | 34,755 req/s | **1.58×** (+58%) | **18** vs 28 µs/req |
+| **Churn close (`4c`)** | **774 req/s** | 424 req/s | **1.83×** (+83%) | **1,291** vs 2,354 µs/req |
+| **Conduit Read (`8c`)** | **19,281 req/s** | 6,152 req/s | **3.13×** (+213%) | **51** vs 162 µs/req |
+| **Conduit Write (`1c` / `8c`)** | **6,707 / 13,194 req/s** | 4,186 / 10,614 req/s | **1.60× / 1.24×** | **149 / 75** vs 238 / 94 µs/req |
+
+Reproducible container & dragrace kit: `bench/fourneau/competitor.json` + `podman build -f bench/fourneau/Containerfile -t fourneau-goose .` (`ENV ROUX_ADDRESS=0.0.0.0 ROUX_PORT=8080 ROUX_WORKERS=4`).
 
 ---
 

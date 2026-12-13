@@ -1,0 +1,117 @@
+// General completion-based proactor I/O engine (`stdlib/io_ring.goose`):
+//   - Linux: true completion `io_uring` (registered direct files, multishot `ACCEPT_DIRECT`,
+//     `PBUF_RING` provided buffers, linked `SEND->RECV` & `SEND->CLOSE` chains, `IORING_OP_READ`,
+//     `IORING_OP_TIMEOUT`), with automatic `epoll` fallback.
+//   - Windows: multi-worker IOCP (`CreateIoCompletionPort` + `AcceptEx` round-robin handoff +
+//     `WSARecv`/`WSASend` + batched `GetQueuedCompletionStatusEx`).
+//   - Compile-time linear `RxLease` tokens statically prevent RX buffer leaks and UAF.
+//   - Verified by `docs/design/io_ring.tla`.
+import std, http_io;
+
+namespace io_ring;
+
+const EV_ACCEPT:    i64 = 1;
+const EV_RECV:      i64 = 2;
+const EV_SEND_DONE: i64 = 3;
+const EV_CLOSE:     i64 = 4;
+const EV_WAKE:      i64 = 5;
+const EV_FILE_READ: i64 = 6;
+const EV_TIMEOUT:   i64 = 7;
+
+// Completion-shaped operation descriptor (usable directly or yielded from a `coro fn`).
+enum Op {
+    Recv          { slot: i64, gen: i64 },
+    Send          { slot: i64, gen: i64, data: const u8[:] },
+    SendThenRecv  { slot: i64, gen: i64, data: const u8[:] },
+    SendThenClose { slot: i64, gen: i64, data: const u8[:] },
+    Close         { slot: i64, gen: i64 },
+    FileRead      { fd: i64, offset: i64, len: i64, tag: i64 },
+    Timeout       { timeout_ms: i64, tag: i64 },
+}
+
+// Sealed linear lease over one kernel-provided RX buffer (`buf_id`).
+// Must be consumed via `release(lease)` or `consume_into(lease, out)`.
+sealed struct RxLease {
+    ring_h: i64,
+    slot:   i64,
+    buf_id: i32,
+    len:    i32,
+}
+
+trusted fn acquire_rx(h: i64, slot: i64, buf_id: i64, len: i64) -> linear RxLease {
+    return RxLease { ring_h: h, slot: slot, buf_id: buf_id as! i32, len: len as! i32 };
+}
+
+fn rx_len(lease: const RxLease&) -> i64 = lease.len;
+fn rx_slot(lease: const RxLease&) -> i64 = lease.slot;
+
+fn copy_into(lease: const RxLease&, out: u8[>..]&) -> i64 {
+    if lease.buf_id < 0 || lease.len <= 0 { return 0; }
+    return http_io::ior_rx_into(lease.ring_h, lease.buf_id, lease.len, out);
+}
+
+trusted fn release(lease: linear RxLease) {
+    if lease.buf_id >= 0 {
+        http_io::ior_rx_release(lease.ring_h, lease.buf_id);
+    }
+}
+
+// Copies bytes into `out` and releases the provided buffer back to the ring in one FFI call.
+trusted fn consume_into(lease: linear RxLease, out: u8[>..]&) -> i64 {
+    if lease.buf_id < 0 { return 0; }
+    return http_io::ior_rx_consume(lease.ring_h, lease.buf_id, lease.len, out);
+}
+
+fn ring_new(max_slots: i64 = 4096, rx_bufs: i64 = 512, rx_buf_size: i64 = 4096) -> i64 =
+    http_io::ior_ring_new(max_slots, rx_bufs, rx_buf_size);
+
+fn ring_free(h: i64) { http_io::ior_ring_free(h); }
+
+fn listen(h: i64, host: const u8[:], port: i64, reuseport: bool = true) -> i64 =
+    http_io::ior_listen(h, host, port, reuseport);
+
+fn adopt_listen(h: i64, listen_fd: i64) -> bool = http_io::ior_adopt_listen(h, listen_fd);
+fn local_port(h: i64) -> i64 = http_io::ior_local_port(h);
+fn wake_fd(h: i64) -> i64 = http_io::ior_wake_fd(h);
+fn wake(h: i64) { http_io::ior_wake(h); }
+
+fn backend_name(h: i64) -> const u8[:] {
+    return match http_io::ior_backend(h) {
+        1 => "linux-iouring-proactor",
+        2 => "windows-iocp",
+        3 => "linux-epoll-proactor",
+        _ => "posix-poll-proactor",
+    };
+}
+
+fn submit_recv(h: i64, slot: i64, gen: i64) -> bool = http_io::ior_submit_recv(h, slot, gen);
+fn submit_send(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send(h, slot, gen, data);
+fn submit_send_recv(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send_recv(h, slot, gen, data);
+fn submit_send_close(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send_close(h, slot, gen, data);
+fn submit_close(h: i64, slot: i64, gen: i64) { http_io::ior_submit_close(h, slot, gen); }
+fn submit_file_read(h: i64, fd: i64, offset: i64, len: i64, tag: i64) -> bool =
+    http_io::ior_submit_file_read(h, fd, offset, len, tag);
+fn submit_timeout(h: i64, timeout_ms: i64, tag: i64) -> bool =
+    http_io::ior_submit_timeout(h, timeout_ms, tag);
+
+fn submit(h: i64, op: Op) -> bool {
+    return match op {
+        .Recv(r)          => submit_recv(h, r.slot, r.gen),
+        .Send(s)          => submit_send(h, s.slot, s.gen, s.data),
+        .SendThenRecv(s)  => submit_send_recv(h, s.slot, s.gen, s.data),
+        .SendThenClose(s) => submit_send_close(h, s.slot, s.gen, s.data),
+        .Close(c)         => { submit_close(h, c.slot, c.gen); true },
+        .FileRead(f)      => submit_file_read(h, f.fd, f.offset, f.len, f.tag),
+        .Timeout(t)       => submit_timeout(h, t.timeout_ms, t.tag),
+    };
+}
+
+fn wait(h: i64, kinds: i64[>..]&, slots: i64[>..]&, gens: i64[>..]&,
+        aux: i64[>..]&, lens: i64[>..]&, timeout_ms: i64 = 50) -> i64 {
+    kinds.clear();
+    slots.clear();
+    gens.clear();
+    aux.clear();
+    lens.clear();
+    return http_io::ior_wait(h, kinds, slots, gens, aux, lens, timeout_ms);
+}

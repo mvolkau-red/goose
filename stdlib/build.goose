@@ -283,6 +283,11 @@ struct CompileGoose {
     target:    u8[],
     cc:        u8[],
     fast:      bool = false,
+    release:   bool = false,
+    cpu:       u8[], // e.g. "x86-64-v3" or "native"
+    lto:       u8[], // "" | "thin" | "full"
+    pgo_gen:   u8[], // profile output directory
+    pgo_use:   u8[], // profile path/directory
     opt_flag:  u8[], // e.g. "-O2"
     extra:     u8[], // space-separated extra goose flags
 }
@@ -292,6 +297,11 @@ fn run_compile_goose(spec: const CompileGoose&) -> proc::Out {
     proc::sh_push_arg(argv, if spec.goose_exe.len > 0 { spec.goose_exe[..] } else { "goose" });
     proc::sh_push_arg(argv, "build");
     if spec.fast { proc::sh_push_arg(argv, "--fast"); }
+    if spec.release { proc::sh_push_arg(argv, "--release"); }
+    if spec.cpu.len > 0 { proc::sh_push_arg(argv, str("--cpu=", spec.cpu[..])[..]); }
+    if spec.lto.len > 0 { proc::sh_push_arg(argv, str("--lto=", spec.lto[..])[..]); }
+    if spec.pgo_gen.len > 0 { proc::sh_push_arg(argv, str("--pgo-gen=", spec.pgo_gen[..])[..]); }
+    if spec.pgo_use.len > 0 { proc::sh_push_arg(argv, str("--pgo-use=", spec.pgo_use[..])[..]); }
     if spec.opt_flag.len > 0 { proc::sh_push_arg(argv, spec.opt_flag[..]); }
     if spec.target.len > 0 {
         proc::sh_push_arg(argv, "--target");

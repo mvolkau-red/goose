@@ -171,19 +171,25 @@ R"GSRT(/* Configuration; all overridable from the compile command line. */
 #endif
 
 )GSRT"
-R"GSRT(#ifdef _MSC_VER
-#define GS_NORETURN __declspec(noreturn)
-#define GS_NOINLINE __declspec(noinline)
-#define GS_LIKELY(x) (x)
-#define GS_UNLIKELY(x) (x)
-#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+R"GSRT(#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 #define GS_NORETURN __attribute__((noreturn, cold, noinline))
 #define GS_NOINLINE __attribute__((noinline))
+#define GS_HOT __attribute__((hot))
+#define GS_COLD __attribute__((cold))
 #define GS_LIKELY(x) __builtin_expect(!!(x), 1)
 #define GS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#elif defined(_MSC_VER)
+#define GS_NORETURN __declspec(noreturn)
+#define GS_NOINLINE __declspec(noinline)
+#define GS_HOT
+#define GS_COLD
+#define GS_LIKELY(x) (x)
+#define GS_UNLIKELY(x) (x)
 #else
 #define GS_NORETURN __attribute__((noreturn))
 #define GS_NOINLINE __attribute__((noinline))
+#define GS_HOT
+#define GS_COLD
 #define GS_LIKELY(x) (x)
 #define GS_UNLIKELY(x) (x)
 #endif

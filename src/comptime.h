@@ -1094,9 +1094,60 @@ inline void EvaluateComptimeNotes(Ast &ast, const ComptimeEnv &env) {
 
     string prog = "import std, comptime;\n";
     if (ast.platform.active) prog += ast.platform.imports_src;
-    prog += ast.root_imports_src;
+    // Keep only root imports referenced by candidate note expressions (directly or via a
+    // root namespace alias) so Stage-0 note evaluation never pulls in unrelated runtime
+    // or native-C packages (which `#run` cannot load and which aren't parsed yet at Stage 0).
+    set<string> kept_mods = { "std", "comptime" };
+    {
+        auto any_mentions = [&](string_view nm) {
+            if (nm.empty()) return false;
+            for (auto &ch : chunks) if (mentions(ch, nm)) return true;
+            return false;
+        };
+        auto parse_mod_leaf = [](string_view line) -> string_view {
+            auto semi = line.find(';');
+            auto body = semi == string_view::npos ? line : line.substr(0, semi);
+            if (body.rfind("import ", 0) != 0) return {};
+            auto spec = body.substr(7);
+            if (auto fr = spec.find(" from "); fr != string_view::npos) spec = spec.substr(0, fr);
+            while (!spec.empty() && (spec.front() == ' ' || spec.front() == '\t')) spec.remove_prefix(1);
+            while (!spec.empty() && (spec.back() == ' ' || spec.back() == '\t')) spec.remove_suffix(1);
+            if (auto dot = spec.rfind('.'); dot != string_view::npos) spec = spec.substr(dot + 1);
+            return spec;
+        };
+        // Collect namespaces already pulled in by platform imports (e.g. web_routes).
+        if (ast.platform.active) {
+            size_t p = 0;
+            while (p < ast.platform.imports_src.size()) {
+                auto nl = ast.platform.imports_src.find('\n', p);
+                if (nl == string::npos) nl = ast.platform.imports_src.size();
+                auto leaf = parse_mod_leaf(string_view(ast.platform.imports_src.data() + p, nl - p));
+                if (!leaf.empty()) kept_mods.insert(string(leaf));
+                p = nl < ast.platform.imports_src.size() ? nl + 1 : nl;
+            }
+        }
+        size_t pos = 0;
+        while (pos < ast.root_imports_src.size()) {
+            auto nl = ast.root_imports_src.find('\n', pos);
+            if (nl == string::npos) nl = ast.root_imports_src.size();
+            string_view line(ast.root_imports_src.data() + pos, nl - pos);
+            pos = nl < ast.root_imports_src.size() ? nl + 1 : nl;
+            auto mod_id = parse_mod_leaf(line);
+            if (mod_id.empty()) continue;
+            bool needed = any_mentions(mod_id);
+            if (!needed) {
+                for (auto &al : ast.nsaliases)
+                    if (al.fileidx == 0 && al.target == mod_id && any_mentions(al.name)) { needed = true; break; }
+            }
+            if (needed) {
+                Append(prog, line, "\n");
+                kept_mods.insert(string(mod_id));
+            }
+        }
+    }
     for (auto &al : ast.nsaliases)
-        if (al.fileidx == 0) Append(prog, "namespace ", al.name, " = ", al.target, ";\n");
+        if (al.fileidx == 0 && kept_mods.count(string(al.target)))
+            Append(prog, "namespace ", al.name, " = ", al.target, ";\n");
     for (auto &rd : rdecls)
         if (rd.keep) prog += rd.text;
 

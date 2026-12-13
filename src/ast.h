@@ -454,6 +454,29 @@ inline bool HasNote(const vector<Note> &notes, string_view name) {
     return false;
 }
 
+struct FnHintFlags {
+    bool hot = false;
+    bool cold = false;
+    bool inl = false;
+    bool noinl = false;
+};
+
+inline FnHintFlags ParseFnHintNotes(const vector<Note> &notes) {
+    FnHintFlags f;
+    for (auto &n : notes) {
+        if (n.name == "hot") f.hot = true;
+        else if (n.name == "cold") { f.cold = true; f.noinl = true; }
+        else if (n.name == "inline") {
+            string_view arg(n.args);
+            while (!arg.empty() && (arg.front() == ' ' || arg.front() == '\t')) arg.remove_prefix(1);
+            while (!arg.empty() && (arg.back() == ' ' || arg.back() == '\t')) arg.remove_suffix(1);
+            if (arg == "never") f.noinl = true;
+            else if (arg.empty() || arg == "always") f.inl = true;
+        }
+    }
+    return f;
+}
+
 struct Field {
     string_view name;
     Line line;                  // Of the name, or of `pad`.

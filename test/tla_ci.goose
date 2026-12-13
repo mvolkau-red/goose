@@ -2,7 +2,7 @@
 //   - docs/design/par_pool.tla (spin-then-futex par for pool)
 //   - docs/design/tla_bfs_sharded.tla (owner-sharded distributed BFS)
 //   - docs/design/cache_and_lsp.tla (atomic cache publication & LSP cancellation + @sometimes)
-//   - docs/design/http2_conn.tla, sqlite_wal_actor.tla, fourneau_conn.tla, gpu_stream.tla
+//   - docs/design/http2_conn.tla, sqlite_wal_actor.tla, fourneau_conn.tla, gpu_stream.tla, io_ring.tla
 //   - docs/design/addressed_queues.tla (Fault="none" + killing all 7 seeded faults!)
 //
 // Usage: goose run test/tla_ci.goose -- <tlc_exe_path>
@@ -56,6 +56,8 @@ fn main() {
                   "docs/design/fourneau_conn.tla", "docs/design/fourneau_conn.cfg");
     check_spec_ok(t, tlc, "gpu_stream.tla verified (+ @sometimes overlap & ABA drop reachability)",
                   "docs/design/gpu_stream.tla", "docs/design/gpu_stream.cfg");
+    check_spec_ok(t, tlc, "io_ring.tla verified (+ @sometimes linked SEND->RECV/CLOSE, ECANCELED & ABA)",
+                  "docs/design/io_ring.tla", "docs/design/io_ring.cfg");
     check_spec_ok(t, tlc, "addressed_queues.tla (Fault=none) verified (0 errors)",
                   "docs/design/addressed_queues.tla", "docs/design/addressed_queues.cfg");
     // Negative liveness check: without fairness, addressed_queues_unfair.cfg MUST fail Termination.

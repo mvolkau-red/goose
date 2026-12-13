@@ -37,6 +37,28 @@ extern fn tls_send(ssl: i64, data: const u8[:]) -> i64 = "goose_hio_tls_send";
 extern fn tls_free(ssl: i64) = "goose_hio_tls_free";
 extern fn backend_raw(h: i64) -> i64 = "goose_hio_backend";
 
+// General completion-based proactor I/O (`stdlib/io_ring.goose`) raw bindings.
+extern fn ior_ring_new(max_slots: i64, rx_bufs: i64, rx_buf_size: i64) -> i64 = "goose_ior_ring_new";
+extern fn ior_ring_free(h: i64) = "goose_ior_ring_free";
+extern fn ior_listen(h: i64, host: const u8[:], port: i64, reuseport: bool) -> i64 = "goose_ior_listen";
+extern fn ior_adopt_listen(h: i64, listen_fd: i64) -> bool = "goose_ior_adopt_listen";
+extern fn ior_local_port(h: i64) -> i64 = "goose_ior_local_port";
+extern fn ior_rx_into(h: i64, buf_id: i64, len: i64, out: u8[>..]&) -> i64 = "goose_ior_rx_into";
+extern fn ior_rx_release(h: i64, buf_id: i64) = "goose_ior_rx_release";
+extern fn ior_rx_consume(h: i64, buf_id: i64, len: i64, out: u8[>..]&) -> i64 = "goose_ior_rx_consume";
+extern fn ior_submit_recv(h: i64, slot: i64, gen: i64) -> bool = "goose_ior_submit_recv";
+extern fn ior_submit_send(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = "goose_ior_submit_send";
+extern fn ior_submit_send_recv(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = "goose_ior_submit_send_recv";
+extern fn ior_submit_send_close(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = "goose_ior_submit_send_close";
+extern fn ior_submit_close(h: i64, slot: i64, gen: i64) = "goose_ior_submit_close";
+extern fn ior_submit_file_read(h: i64, fd: i64, offset: i64, len: i64, tag: i64) -> bool = "goose_ior_submit_file_read";
+extern fn ior_submit_timeout(h: i64, timeout_ms: i64, tag: i64) -> bool = "goose_ior_submit_timeout";
+extern fn ior_wake_fd(h: i64) -> i64 = "goose_ior_wake_fd";
+extern fn ior_wake(h: i64) = "goose_ior_wake";
+extern fn ior_backend(h: i64) -> i64 = "goose_ior_backend";
+extern fn ior_wait(h: i64, ev_kinds: i64[>..]&, ev_slots: i64[>..]&, ev_gens: i64[>..]&,
+                   ev_aux: i64[>..]&, ev_lens: i64[>..]&, timeout_ms: i64) -> i64 = "goose_ior_wait";
+
 fn loop_new(max_conns: i64 = 1024) -> i64 { return loop_new_raw(max_conns); }
 fn listen(h: i64, host: const u8[:], port: i64, reuseport: bool = true) -> i64 { return listen_raw(h, host, port, reuseport); }
 fn recv(fd: i64, out: u8[>..]&, max_bytes: i64 = 16384) -> i64 { return recv_raw(fd, out, max_bytes); }
