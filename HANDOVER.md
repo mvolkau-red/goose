@@ -2,19 +2,27 @@
 
 **Gfork** is the official name of this Goose fork (`https://github.com/mvolkau-red/goose`, branch `fork`, [PR #1](https://github.com/mvolkau-red/goose/pull/1)), tracking upstream [aardappel/goose](https://github.com/aardappel/goose) `master` (currently synced to `53f6ea2a`).
 
-> **Start here for every task:** load and follow the two repository skills before editing code:
-> 1. **[`.agents/skills/gfork/SKILL.md`](.agents/skills/gfork/SKILL.md)** — the executable **Gfork** engineering loop (upstream sync, 0-keyword & general-mechanism rules, multi-round `/ponytails` + semantic compression convergence, quiet benchmarking with `×` factors, cross-platform verification gate, PR #1 hygiene).
-> 2. **[`.agents/skills/ponytails/SKILL.md`](.agents/skills/ponytails/SKILL.md)** — lazy senior dev & mechanical sympathy principles ("smallest complete change", inline/reduce state/semantic compression, 3-round review loop).
+> **Start here for the next agent:**
+> 1. Load and follow **[`.agents/skills/gfork/SKILL.md`](.agents/skills/gfork/SKILL.md)** and **[`.agents/skills/ponytails/SKILL.md`](.agents/skills/ponytails/SKILL.md)** before editing code.
+> 2. **Begin implementation at [`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) (Phases 31–35), starting with Phase 31 / Stage 31A** (`#`/`@`/`$` sigil hygiene, `lsp_protocol.py` sync, observable unbounded comptime).
 
 ---
 
-## 1. Current Roadmap Status — All Planned Phases Complete
+## 1. Roadmap Status — Start Here (Phases 31–35)
 
-Every phase across all three roadmap documents is **100% implemented, verified (Windows 11 + WSL2 Ubuntu 26.04 + WASI), audited to `CONVERGED (0 P0, 0 P1, 0 P2)`, benchmarked, committed, and pushed**:
+### Active Next Roadmap (START HERE)
+- **[`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) — Phases 31–35 (NEXT)**:
+  - **Phase 31**: Strict `#`/`@`/`$` Sigil Hygiene (31A) + `lsp_protocol.py` sync + Observable Unbounded Comptime → Beyond-Spock `--exact`/Z3 Arrays+CTI+BMC/CTL/LTL/POR/`--trace` v2 (31B) → Native Goose `@spec`, `tla2goose --lift` & Verified GPU-Resident Exact BFS (31C).
+  - **Phase 32**: General "Jepsen-at-Home" & TigerBeetle VOPR Framework (`BlockIo`/`SimBlockDev`, `linearize.goose`, `elle.goose`, V4 `--check-coverage`/swarm/shrink/GPU VOPR).
+  - **Phase 33**: Spec-first `GforkCore` (Durability + HA + DR) + `GforkKV` (real Podman/WSL2 Jepsen & cluster-wipe PITR drills) + Zero-SQL `GforkRecords` & official Conduit showdown.
+  - **Phase 34**: Zero-SQL `GforkColumns` (DuckDB + verified GPU `@monoid` analytics) + async WAL→Columnar CDC + Phase 30 carry-over polish (`io_ring` `CQE_SKIP`/`SEND_ZC`, `dispatch` in `http`/`cli`).
+  - **Phase 35**: Blood/Unison BLAKE3-256 content-addressed codebase/proof store in `GforkKV` + `effects<F>()` hash-addressed distributed compute.
+  - Primary research blueprints: [`research_beyond_spock_native_specs_and_unbounded_comptime.md`](docs/design/research_beyond_spock_native_specs_and_unbounded_comptime.md), [`research_gforkdb_verified_storage_and_jepsen_at_home.md`](docs/design/research_gforkdb_verified_storage_and_jepsen_at_home.md), [`research_blood_language.md`](docs/design/research_blood_language.md).
 
-- [docs/design/next_horizon_plan.md](docs/design/next_horizon_plan.md) — **Phases 11–15**: DONE
-- [docs/design/next_stage_plan_phases16_19.md](docs/design/next_stage_plan_phases16_19.md) — **Phases 16–21**: DONE
-- [docs/design/followup_plan_phases22_plus.md](docs/design/followup_plan_phases22_plus.md) — **Phase 0 & Phases 22–30**: DONE (Phase 30 landed at `53397031`)
+### Completed Roadmaps (All Verified Win + WSL2 + WASI, `/ponytails` Converged)
+- [docs/design/next_horizon_plan.md](docs/design/next_horizon_plan.md) — **Phases 11–15**: ✅ DONE
+- [docs/design/next_stage_plan_phases16_19.md](docs/design/next_stage_plan_phases16_19.md) — **Phases 16–21**: ✅ DONE
+- [docs/design/followup_plan_phases22_plus.md](docs/design/followup_plan_phases22_plus.md) — **Phase 0 & Phases 22–30**: ✅ DONE (`53397031`)
 
 ### Headline Capabilities & Measured Performance (Baseline for Future Regressions)
 
@@ -60,20 +68,14 @@ Every phase across all three roadmap documents is **100% implemented, verified (
 
 ## 4. Known Quirks & Pre-Existing Upstream Notes
 
-1. **`test/lsp_protocol.py` (2 pre-existing upstream fixture mismatches)**: `reference.md §25` omits `eprint`, and `test/lsp/broken_decls.goose:17` (`fn apply(f, x: i64)`) is now valid grouped-param syntax since Phase 27C. All actual LSP tests and `test/format.py` pass cleanly.
+1. **`test/lsp_protocol.py` (2 pre-existing upstream fixture mismatches — scheduled to fix in Phase 31A)**: `reference.md §25` omits `eprint`, and `test/lsp/broken_decls.goose:17` (`fn apply(f, x: i64)`) is now valid grouped-param syntax since Phase 27C.
 2. **PR #1 body maintenance**: keep the canonical markdown in a clean UTF-8 file and verify `BAD_CHARS=0` (no U+FFFD / `0x80..0x9F`) before running `gh pr edit 1 --body-file ...`.
 3. **Always clean before commit**: remove `.work/` and any `comptime-generated/` directories generated by `goose check`/`sim`/`build` tests.
 
 ---
 
-## 5. Consciously Parked / Future Opportunities
+## 5. Carry-Over & Parked Ledger
 
-These were evaluated empirically and intentionally left out of Phases 0–30; revisit only when profiled workloads or user goals warrant them:
-
-1. **Multi-competitor dragrace expansion**: benchmark `bench/fourneau/competitor.json` against `axum`, `go`, and `roux` (in addition to `fourneau-zig`) and submit upstream to `fourneau-dragrace`.
-2. **Conduit `GET /api/articles` (20-row list) micro-optimization**: currently `0.97×` (`0.90×` auth) vs `fourneau-zig` while single-article & write endpoints lead by `1.66–2.08×` — check SQLite correlated tag subquery vs single `LEFT JOIN` / cached row serialization if pushing list >1.1×.
-3. **Linux `io_ring` RSS tuning**: `rx_bufs = 512 × 8 KiB` uses 33.9 MiB post-bench RSS across 4 workers (vs Zig's 19.7 MiB); dynamic/tiered PBUF_RING (`256 × 4 KiB` + large-body spillover) could drop RSS under 15 MiB without losing Echo 4 KiB throughput.
-4. **Value-semantic extensions (deferred from Phase 26)**: `freeze(pool)`, `local` view structs, linear coroutine `cancel(f)` — only if profiled ergonomics/safety demand them.
-5. **16 B SoA AST + MIR → TPDE direct native backend (parked after Phase 29B)**: resident `goose dev` already hits **32.9–45.3 ms** (`16.7–21.0×`) and cold `--fast` hits **104–152k LOC/s**; revisit only for >500k-LOC cold release builds.
-6. **Bounded `#syntax` DSL islands (`#sql`/`#wire`/`#routes`)**: general `#syntax jai` was permanently parked after empirical audit; only consider bounded islands if `#platform` + typed `@!expr` notes + `#tag"""..."""` hit a concrete ceiling.
-7. **GPU compute expansion**: Vulkan/SPIR-V host runtime adapter (PTX + GLSL→SPIR-V emitters already ship in Phase 28), multi-kernel fused pipelines to amortize PCIe, or GPU-resident workloads (GPU TLA+ frontier hashing remains parked based on SAXPY PCIe break-even measurements).
+All carry-over items from Phases 0–30 are audited in **Section 1 of [`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md)**:
+- **Scheduled in Phases 31–34**: `lsp_protocol.py` sync (**31A**), VRAM-resident GPU Exact BFS (**31C**), `io_ring` `CQE_SKIP`/`SEND_ZC` & `dispatch.goose` in `http`/`cli` (**34C**), zero-SQL `GforkRecords` Conduit showdown (**33C**).
+- **Still consciously parked (trigger-gated)**: 16 B `NodeIdx` SoA AST + MIR → TPDE direct native backend, `freeze(pool)` / `local` views / linear coro `cancel(f)`, bounded `#syntax` DSL islands, and secondary web polish (Brotli/Zstd streaming, ACME HTTP-01, `goose dev` Tier 3 live `AppState` migration).

@@ -34,7 +34,7 @@ Execute these 7 steps in order for every phase or substantial change:
 ### 1. Upstream & Ecosystem Sync
 - Check upstream `origin/master` (and periodically survey prominent `aardappel/goose` forks/PRs for high-value fixes or idioms).
 - Merge upstream cleanly into `fork` without dropping Gfork features or tests.
-- Re-read active roadmap docs (`docs/design/followup_plan_phases22_plus.md`, `HANDOVER.md`) in case research or phase notes changed; deduplicate, mark completed/obsolete items, and capture newly uncovered synergies.
+- Re-read active roadmap docs (`docs/design/followup_plan_phases31_plus.md`, `HANDOVER.md`) in case research or phase notes changed; deduplicate, mark completed/obsolete items, and capture newly uncovered synergies.
 
 ### 2. Plan & Scope
 - Confirm exact files touched, verification tests, TLA+/Z3 coverage, and benchmark exit gates before writing code.
@@ -78,7 +78,7 @@ All of the following must pass before committing:
 - **WSL2**: `phase30_verify`, `tla_ci` (**19/19** using `/home/dadhi/tlc_27c`), `phase29a_verify`, `phase29b_verify`, and `PYTHONPATH=scripts:test python3 test/format.py /home/dadhi/goose_wsl_unity/goose`.
 
 ### 7. Docs, PR #1, Clean, Commit & Push
-- Update roadmap docs ([docs/design/followup_plan_phases22_plus.md](../../../docs/design/followup_plan_phases22_plus.md)), [docs/fork_changes.md](../../../docs/fork_changes.md), subsystem READMEs ([bench/fourneau/README.md](../../../bench/fourneau/README.md), [bench/gpu/README.md](../../../bench/gpu/README.md)), and [HANDOVER.md](../../../HANDOVER.md) with measured numbers and `×` factors.
+- Update active roadmap doc ([docs/design/followup_plan_phases31_plus.md](../../../docs/design/followup_plan_phases31_plus.md)), [docs/fork_changes.md](../../../docs/fork_changes.md), subsystem READMEs ([bench/fourneau/README.md](../../../bench/fourneau/README.md), [bench/gpu/README.md](../../../bench/gpu/README.md)), and [HANDOVER.md](../../../HANDOVER.md) with measured numbers and `×` factors.
 - Update **PR #1** description (`gh pr edit 1 --body-file ...`) — verify **0 corrupted UTF-8 bytes** (`BAD_CHARS=0`, no U+FFFD or C1 controls `0x80..0x9F`) before editing!
 - Delete all temporary `.work/` and `comptime-generated/` directories before committing; verify spotless `git status --short`.
 - Commit cleanly on `fork` and push `git push origin fork`.
