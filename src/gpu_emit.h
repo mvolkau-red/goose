@@ -95,6 +95,7 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                 if (asg->lval && asg->lval->exprtype && asg->lval->exprtype->kind == TY_INT)
                     check_div_rhs(asg->rhs, asg->line);
             } else if (auto ie = Is<IfExpr>(n)) {
+                if (ie->lowered) { walk(ie->lowered); return; }
                 walk(ie->cond);
                 VarDef *guarded = nullptr;
                 if (auto b = Is<Binary>(ie->cond); b && (b->op == T_NEQ || b->op == T_GT)) {
@@ -176,6 +177,7 @@ inline bool IsWide64(const TypeExpr *t) {
 inline int ElemBytes(const TypeExpr *t) {
     if (!t) return 4;
     if (t->kind == TY_BOOL) return 1;
+    if (Ast::IsGpuUnitEnum(t)) return Ast::GpuUnitEnumBytes(t);
     if (t->kind == TY_INT && (t->intstorage == IS_U8 || t->intstorage == IS_I8)) return 1;
     if (t->kind == TY_INT && (t->intstorage == IS_U16 || t->intstorage == IS_I16)) return 2;
     if (t->kind == TY_INT && (t->intstorage == IS_U64 || t->intstorage == IS_I64)) return 8;
@@ -227,10 +229,23 @@ struct PtxEmitter {
     map<VarDef *, ValReg> vregs;
     map<VarDef *, SliceParam> slices;
     map<VarDef *, SmemTile> smem;
-    vector<pair<string, string>> loop_labels; // (continue_lbl, break_lbl)
-    string exit_lbl = "L_EXIT";
-    string active_ret_reg;
-    RegKind active_ret_kind = RK_U32;
+    struct BreakScope {
+        bool is_loop = false;
+        bool pm_block = false;
+        string cont_lbl;
+        string brk_lbl;
+        ValReg res;
+        bool has_val = false;
+    };
+    struct RetTarget {
+        SFunction *sf = nullptr;
+        string lbl;
+        string reg;
+        RegKind kind = RK_U32;
+        bool has_val = false;
+    };
+    vector<BreakScope> scopes;
+    vector<RetTarget> ret_stack;
     bool bad = false;
 
     explicit PtxEmitter(Ast &_ast) : ast(_ast) {}
@@ -266,6 +281,7 @@ struct PtxEmitter {
             if (t->intstorage == IS_I64) return RK_S64;
             if (t->intstorage == IS_I32 || t->intstorage == IS_I8 || t->intstorage == IS_I16) return RK_S32;
         }
+        if (Ast::IsGpuUnitEnum(t)) return RK_U32;
         return RK_U32;
     }
 
@@ -280,6 +296,7 @@ struct PtxEmitter {
         if (!t) return "u32";
         if (t->kind == TY_FLT) return "f32";
         if (t->kind == TY_BOOL) return "u8";
+        if (Ast::IsGpuUnitEnum(t)) return Ast::GpuUnitEnumBytes(t) == 2 ? "u16" : "u8";
         if (t->kind == TY_INT) {
             if (t->intstorage == IS_U8) return "u8";
             if (t->intstorage == IS_I8) return "s8";
@@ -543,6 +560,19 @@ struct PtxEmitter {
         }
     }
 
+    void EmitRetScope(SFunction *sf, Block *b, bool has_val, RegKind rk, const string &dst_reg, const char *pfx) {
+        auto end_lbl = NewLbl(pfx);
+        ret_stack.push_back({ sf, end_lbl, has_val ? dst_reg : string(), rk, has_val });
+        auto tv = EmitBlock(b, has_val);
+        if (has_val && b && b->tail && b->tail->exprtype && b->tail->exprtype->kind != TY_VOID &&
+            !Is<Return>(b->tail) && !Is<Break>(b->tail) && !Is<Continue>(b->tail)) {
+            auto ctv = ToReg(tv, rk);
+            Emit(cat("mov.", MovTy(rk), " ", dst_reg, ", ", ctv.reg, ";"));
+        }
+        ret_stack.pop_back();
+        Emit(cat(end_lbl, ":"));
+    }
+
     ValReg EmitExpr(Node *n) {
         if (!n || bad) return { "%r0", RK_U32 };
         if (auto il = Is<IntLit>(n)) {
@@ -633,9 +663,22 @@ struct PtxEmitter {
             return v;
         }
         if (auto ib = Is<InlineBlock>(n)) {
-            return EmitBlock(ib->body, ib->exprtype && ib->exprtype->kind != TY_VOID);
+            bool has_val = ib->exprtype && ib->exprtype->kind != TY_VOID;
+            auto rk = has_val ? KindOf(ib->exprtype) : RK_U32;
+            auto rreg = has_val ? AllocFor(rk) : string("%r0");
+            EmitRetScope(ib->sf, ib->body, has_val, rk, rreg, "IB_END");
+            return { rreg, rk };
+        }
+        if (auto b = Is<Block>(n)) {
+            return EmitBlock(b, b->exprtype && b->exprtype->kind != TY_VOID);
         }
         if (auto d = Is<Dot>(n)) {
+            if (d->variantconst && d->einst) {
+                auto vi = d->einst->en->VariantIndex(d->variantconst);
+                auto r = AllocR();
+                Emit(cat("mov.u32 ", r, ", ", vi, ";"));
+                return { r, RK_U32 };
+            }
             ValReg res;
             if (d->name == "len" && TryEmitLenOf(d->obj, res)) return res;
             if (TryEmitMemLoad(n, res)) return res;
@@ -755,7 +798,212 @@ struct PtxEmitter {
             }
             return { dst, opk };
         }
+        if (auto eb = Is<EarlyBlock>(n)) {
+            bool has_val = eb->exprtype && eb->exprtype->kind != TY_VOID;
+            ValReg res { "%r0", RK_U32 };
+            if (has_val) {
+                res.kind = KindOf(eb->exprtype);
+                res.reg = AllocFor(res.kind);
+            }
+            auto l_end = NewLbl("EB_END");
+            scopes.push_back({ false, eb->pm_block, "", l_end, res, has_val });
+            auto tv = EmitBlock(eb->body, has_val);
+            if (has_val && eb->body && eb->body->tail && eb->body->tail->exprtype &&
+                eb->body->tail->exprtype->kind != TY_VOID && !Is<Break>(eb->body->tail) &&
+                !Is<Return>(eb->body->tail) && !Is<Continue>(eb->body->tail)) {
+                auto ctv = ToReg(tv, res.kind);
+                Emit(cat("mov.", MovTy(res.kind), " ", res.reg, ", ", ctv.reg, ";"));
+            }
+            Emit(cat(l_end, ":"));
+            scopes.pop_back();
+            return res;
+        }
+        if (auto me = Is<MatchExpr>(n)) {
+            if (me->lowered) return EmitExpr(me->lowered);
+            bool has_val = me->exprtype && me->exprtype->kind != TY_VOID;
+            ValReg sv = EmitExpr(me->scrutinee);
+            auto st = me->scrutinee->exprtype;
+            SEnum *sen = (st && st->kind == TY_ENUM && st->enu) ? st->enu->en : nullptr;
+
+            // Strict trap-free scalar check for zero-divergence speculative `setp`/`selp` lowering.
+            function<bool(Node *)> is_pure_scalar = [&](Node *x) -> bool {
+                if (!x) return true;
+                if (Is<Assign>(x) || Is<IncDec>(x) || Is<While>(x) || Is<ForLoop>(x) ||
+                    Is<Break>(x) || Is<Continue>(x) || Is<Return>(x) || Is<EarlyBlock>(x) ||
+                    Is<VarDecl>(x) || Is<Index>(x) || Is<IfExpr>(x) || Is<InlineBlock>(x))
+                    return false;
+                if (auto bin = Is<Binary>(x); bin && (bin->op == T_DIV || bin->op == T_MOD)) {
+                    if (bin->exprtype && bin->exprtype->kind == TY_INT) {
+                        auto il = Is<IntLit>(bin->right);
+                        if (!il || il->val == 0) return false;
+                    }
+                }
+                if (auto sub_m = Is<MatchExpr>(x); sub_m && sub_m->lowered) return false;
+                if (auto c = Is<Call>(x)) {
+                    if (IsGpuCall(c, "workgroup_barrier") || IsGpuCall(c, "warp_ballot") ||
+                        IsGpuCall(c, "warp_alloc_u32") || (c->spec && Ast::IsGpuAtomic(c->spec->sf)))
+                        return false;
+                    if (c->spec && c->spec->body) return false;
+                }
+                if (auto b = Is<Block>(x)) {
+                    if (!b->stmts.empty()) return false;
+                    return is_pure_scalar(b->tail);
+                }
+                bool ok = true;
+                RunChildren(x, [&](Node *ch) { if (ok && !is_pure_scalar(ch)) ok = false; });
+                return ok;
+            };
+
+            auto emit_const_of = [&](int64_t val, RegKind k) -> string {
+                auto r = AllocFor(k);
+                if (Is64(k)) {
+                    if (k == RK_S64) Emit(cat("mov.s64 ", r, ", ", val, ";"));
+                    else Emit(cat("mov.u64 ", r, ", ", (uint64_t)val, ";"));
+                } else {
+                    if (k == RK_S32) Emit(cat("mov.s32 ", r, ", ", (int32_t)val, ";"));
+                    else Emit(cat("mov.u32 ", r, ", ", (uint32_t)val, ";"));
+                }
+                return r;
+            };
+
+            auto emit_pat_pred = [&](const MatchArm &arm) -> string {
+                string p;
+                auto or_pred = [&](const string &q) {
+                    if (p.empty()) { p = q; return; }
+                    auto comb = AllocP();
+                    Emit(cat("or.pred ", comb, ", ", p, ", ", q, ";"));
+                    p = comb;
+                };
+                if (arm.pat.kind == P_WILDCARD) {
+                    auto t = AllocP();
+                    Emit(cat("setp.ne.u32 ", t, ", 1, 0;"));
+                    return t;
+                }
+                if (!arm.variants.empty() && sen) {
+                    auto sv32 = ToReg(sv, RK_U32);
+                    for (auto v : arm.variants) {
+                        auto vi = sen->VariantIndex(v);
+                        auto q = AllocP();
+                        Emit(cat("setp.eq.u32 ", q, ", ", sv32.reg, ", ", vi, ";"));
+                        or_pred(q);
+                    }
+                    return p;
+                }
+                if (!arm.ranges.empty()) {
+                    RegKind cmpk = sv.kind == RK_PRED ? RK_U32 : sv.kind;
+                    auto svc = ToReg(sv, cmpk);
+                    const char *ity = IntTy(cmpk);
+                    for (auto &rng : arm.ranges) {
+                        if (rng.lo == rng.hi) {
+                            auto c = emit_const_of(rng.lo, cmpk);
+                            auto q = AllocP();
+                            Emit(cat("setp.eq.", ity, " ", q, ", ", svc.reg, ", ", c, ";"));
+                            or_pred(q);
+                        } else {
+                            auto clo = emit_const_of(rng.lo, cmpk);
+                            auto chi = emit_const_of(rng.hi, cmpk);
+                            auto q1 = AllocP(), q2 = AllocP(), q = AllocP();
+                            Emit(cat("setp.ge.", ity, " ", q1, ", ", svc.reg, ", ", clo, ";"));
+                            Emit(cat("setp.le.", ity, " ", q2, ", ", svc.reg, ", ", chi, ";"));
+                            Emit(cat("and.pred ", q, ", ", q1, ", ", q2, ";"));
+                            or_pred(q);
+                        }
+                    }
+                    return p;
+                }
+                Fail(me->line, "gpu_ptx: unsupported match pattern");
+                auto f = AllocP();
+                Emit(cat("setp.ne.u32 ", f, ", 0, 0;"));
+                return f;
+            };
+
+            bool can_branchless = has_val && !me->arms.empty();
+            if (can_branchless) {
+                for (auto &arm : me->arms) {
+                    if (!is_pure_scalar(arm.guard) || !is_pure_scalar(arm.body)) {
+                        can_branchless = false;
+                        break;
+                    }
+                }
+            }
+
+            if (can_branchless) {
+                RegKind rk = KindOf(me->exprtype);
+                ValReg acc { AllocFor(rk), rk };
+                size_t start_rev = me->arms.size();
+                if (me->arms.back().pat.kind == P_WILDCARD && !me->arms.back().guard) {
+                    auto dv = ToReg(EmitExpr(me->arms.back().body), rk);
+                    Emit(cat("mov.", MovTy(rk), " ", acc.reg, ", ", dv.reg, ";"));
+                    start_rev = me->arms.size() - 1;
+                } else {
+                    if (rk == RK_F32) Emit(cat("mov.f32 ", acc.reg, ", 0f00000000;"));
+                    else if (rk == RK_PRED) Emit(cat("setp.ne.u32 ", acc.reg, ", 0, 0;"));
+                    else if (Is64(rk)) Emit(cat("mov.u64 ", acc.reg, ", 0;"));
+                    else Emit(cat("mov.u32 ", acc.reg, ", 0;"));
+                }
+                for (size_t ri = start_rev; ri > 0; ri--) {
+                    auto &arm = me->arms[ri - 1];
+                    auto pm = emit_pat_pred(arm);
+                    if (arm.guard) {
+                        auto gp = ToReg(EmitExpr(arm.guard), RK_PRED);
+                        auto comb = AllocP();
+                        Emit(cat("and.pred ", comb, ", ", pm, ", ", gp.reg, ";"));
+                        pm = comb;
+                    }
+                    auto av = ToReg(EmitExpr(arm.body), rk);
+                    auto nxt = AllocFor(rk);
+                    if (rk == RK_PRED) {
+                        auto np = AllocP(), t1 = AllocP(), t2 = AllocP();
+                        Emit(cat("not.pred ", np, ", ", pm, ";"));
+                        Emit(cat("and.pred ", t1, ", ", pm, ", ", av.reg, ";"));
+                        Emit(cat("and.pred ", t2, ", ", np, ", ", acc.reg, ";"));
+                        Emit(cat("or.pred ", nxt, ", ", t1, ", ", t2, ";"));
+                    } else {
+                        const char *sty = rk == RK_F32 ? "f32" : Is64(rk) ? "b64" : "b32";
+                        Emit(cat("selp.", sty, " ", nxt, ", ", av.reg, ", ", acc.reg, ", ", pm, ";"));
+                    }
+                    acc.reg = nxt;
+                }
+                return acc;
+            }
+
+            // Structured branch fallback: short-circuit pattern check BEFORE evaluating `arm.guard`.
+            ValReg res { "%r0", RK_U32 };
+            if (has_val) {
+                res.kind = KindOf(me->exprtype);
+                res.reg = AllocFor(res.kind);
+            }
+            auto l_end = NewLbl("M_END");
+            for (size_t i = 0; i < me->arms.size(); i++) {
+                auto &arm = me->arms[i];
+                auto l_next = NewLbl("M_ARM");
+                if (arm.pat.kind != P_WILDCARD) {
+                    auto pm = emit_pat_pred(arm);
+                    Emit(cat("@!", pm, " bra ", l_next, ";"));
+                }
+                if (arm.guard) {
+                    auto gp = ToReg(EmitExpr(arm.guard), RK_PRED);
+                    Emit(cat("@!", gp.reg, " bra ", l_next, ";"));
+                }
+                Node *tail_node = arm.body;
+                if (auto ab = Is<Block>(arm.body)) tail_node = ab->tail;
+                bool diverges = Is<Return>(tail_node) || Is<Break>(tail_node) || Is<Continue>(tail_node);
+                ValReg av;
+                if (auto ab = Is<Block>(arm.body)) av = EmitBlock(ab, has_val && !diverges);
+                else if (has_val && !diverges) av = EmitExpr(arm.body);
+                else EmitStmt(arm.body);
+                if (has_val && !diverges) {
+                    av = ToReg(av, res.kind);
+                    Emit(cat("mov.", MovTy(res.kind), " ", res.reg, ", ", av.reg, ";"));
+                }
+                Emit(cat("bra ", l_end, ";"));
+                Emit(cat(l_next, ":"));
+            }
+            Emit(cat(l_end, ":"));
+            return res;
+        }
         if (auto ie = Is<IfExpr>(n)) {
+            if (ie->lowered) return EmitExpr(ie->lowered);
             auto cond = ToReg(EmitExpr(ie->cond), RK_PRED);
             bool has_val = ie->exprtype && ie->exprtype->kind != TY_VOID;
             ValReg res { "%r0", RK_U32 };
@@ -810,6 +1058,17 @@ struct PtxEmitter {
             if (IsGpuCall(c, "bdim_x")) { auto r = AllocR(); Emit(cat("mov.u32 ", r, ", %ntid.x;")); return { r, RK_U32 }; }
             if (IsGpuCall(c, "bdim_y")) { auto r = AllocR(); Emit(cat("mov.u32 ", r, ", %ntid.y;")); return { r, RK_U32 }; }
             if (IsGpuCall(c, "workgroup_barrier")) { Emit("bar.sync 0;"); return { "%r0", RK_U32 }; }
+            if (IsGpuCall(c, "warp_lane")) {
+                auto r = AllocR();
+                Emit(cat("mov.u32 ", r, ", %laneid;"));
+                return { r, RK_U32 };
+            }
+            if (IsGpuCall(c, "warp_ballot") && c->args.size() == 1) {
+                auto pv = ToReg(EmitExpr(c->args[0]), RK_PRED);
+                auto dst = AllocR();
+                Emit(cat("vote.sync.ballot.b32 ", dst, ", ", pv.reg, ", 0xffffffff;"));
+                return { dst, RK_U32 };
+            }
             auto resolve_atomic_addr = [&](int eb) -> string {
                 auto bid = Is<Ident>(c->args[0]);
                 if (!bid || !bid->vdef || !slices.count(bid->vdef) || slices[bid->vdef].is_soa) {
@@ -818,6 +1077,32 @@ struct PtxEmitter {
                 }
                 return AddrOf(slices[bid->vdef].ptr_reg, EmitExpr(c->args[1]), eb);
             };
+            if (IsGpuCall(c, "warp_alloc_u32") && c->args.size() == 3) {
+                auto addr = resolve_atomic_addr(4);
+                auto pa = ToReg(EmitExpr(c->args[2]), RK_PRED);
+                auto mask = AllocR(), cnt = AllocR(), lt = AllocR(), lo = AllocR(), rank = AllocR();
+                auto base = AllocR(), rev = AllocR(), ldr = AllocR(), bcast = AllocR(), slot = AllocR(), out = AllocR();
+                auto pr0 = AllocP(), pldr = AllocP();
+                auto l_join = NewLbl("WARP_ALLOC");
+                Emit(cat("vote.sync.ballot.b32 ", mask, ", ", pa.reg, ", 0xffffffff;"));
+                Emit(cat("popc.b32 ", cnt, ", ", mask, ";"));
+                Emit(cat("mov.u32 ", lt, ", %lanemask_lt;"));
+                Emit(cat("and.b32 ", lo, ", ", mask, ", ", lt, ";"));
+                Emit(cat("popc.b32 ", rank, ", ", lo, ";"));
+                Emit(cat("setp.eq.u32 ", pr0, ", ", rank, ", 0;"));
+                Emit(cat("and.pred ", pldr, ", ", pa.reg, ", ", pr0, ";"));
+                Emit(cat("mov.u32 ", base, ", 0;"));
+                Emit(cat("@!", pldr, " bra ", l_join, ";"));
+                Emit(cat("atom.global.add.u32 ", base, ", [", addr, "], ", cnt, ";"));
+                Emit(cat(l_join, ":"));
+                Emit(cat("brev.b32 ", rev, ", ", mask, ";"));
+                Emit(cat("clz.b32 ", ldr, ", ", rev, ";"));
+                Emit(cat("min.u32 ", ldr, ", ", ldr, ", 31;"));
+                Emit(cat("shfl.sync.idx.b32 ", bcast, ", ", base, ", ", ldr, ", 31, 0xffffffff;"));
+                Emit(cat("add.u32 ", slot, ", ", bcast, ", ", rank, ";"));
+                Emit(cat("selp.u32 ", out, ", ", slot, ", 4294967295, ", pa.reg, ";"));
+                return { out, RK_U32 };
+            }
             if (IsGpuCall(c, "atomic_cas_u64") && c->args.size() == 4) {
                 auto addr = resolve_atomic_addr(8);
                 auto ev = ToReg(EmitExpr(c->args[2]), RK_U64);
@@ -887,23 +1172,7 @@ struct PtxEmitter {
                 }
                 auto rk = KindOf(c->spec->rets[0]);
                 auto rreg = AllocFor(rk);
-                auto end_inl = NewLbl("INL_END");
-                auto old_exit = exit_lbl;
-                auto old_ret_reg = active_ret_reg;
-                auto old_ret_kind = active_ret_kind;
-                exit_lbl = end_inl;
-                active_ret_reg = rreg;
-                active_ret_kind = rk;
-                auto tailv = EmitBlock(c->spec->body, true);
-                if (c->spec->body->tail && c->spec->body->tail->exprtype &&
-                    c->spec->body->tail->exprtype->kind != TY_VOID && !Is<Return>(c->spec->body->tail)) {
-                    auto tv = ToReg(tailv, rk);
-                    Emit(cat("mov.", MovTy(rk), " ", rreg, ", ", tv.reg, ";"));
-                }
-                exit_lbl = old_exit;
-                active_ret_reg = old_ret_reg;
-                active_ret_kind = old_ret_kind;
-                Emit(cat(end_inl, ":"));
+                EmitRetScope(c->spec->sf, c->spec->body, true, rk, rreg, "INL_END");
                 vregs = std::move(saved_vregs);
                 return { rreg, rk };
             }
@@ -926,6 +1195,12 @@ struct PtxEmitter {
                     int64_t nbytes = cnt * ElemBytes(elem);
                     Append(smem_decls, "    .shared .align 16 .b8 ", sym, "[", nbytes, "];\n");
                     smem[def] = { sym, elem, cnt };
+                    continue;
+                }
+                if (!def->isvar && def->type && def->type->kind == TY_SLICE &&
+                    i < vd->inits.size() && Is<Ident>(vd->inits[i]) &&
+                    slices.count(Is<Ident>(vd->inits[i])->vdef)) {
+                    slices[def] = slices[Is<Ident>(vd->inits[i])->vdef];
                     continue;
                 }
                 if (IsF64(def->type)) {
@@ -1001,9 +1276,9 @@ struct PtxEmitter {
             Emit(cat(l_top, ":"));
             auto c = ToReg(EmitExpr(w->cond), RK_PRED);
             Emit(cat("@!", c.reg, " bra ", l_end, ";"));
-            loop_labels.push_back({ l_top, l_end });
+            scopes.push_back({ true, false, l_top, l_end, { "%r0", RK_U32 }, false });
             EmitBlock(w->body);
-            loop_labels.pop_back();
+            scopes.pop_back();
             Emit(cat("bra ", l_top, ";"));
             Emit(cat(l_end, ":"));
             return;
@@ -1028,29 +1303,53 @@ struct PtxEmitter {
             auto p = AllocP();
             Emit(cat("setp.ge.", ity, " ", p, ", ", iv, ", ", ev.reg, ";"));
             Emit(cat("@", p, " bra ", l_end, ";"));
-            loop_labels.push_back({ l_step, l_end });
+            scopes.push_back({ true, false, l_step, l_end, { "%r0", RK_U32 }, false });
             EmitBlock(fl->body);
-            loop_labels.pop_back();
+            scopes.pop_back();
             Emit(cat(l_step, ":"));
             Emit(cat("add.", ity, " ", iv, ", ", iv, ", 1;"));
             Emit(cat("bra ", l_top, ";"));
             Emit(cat(l_end, ":"));
             return;
         }
-        if (Is<Break>(st)) {
-            if (!loop_labels.empty()) Emit(cat("bra ", loop_labels.back().second, ";"));
+        if (auto br = Is<Break>(st)) {
+            for (int si = (int)scopes.size() - 1; si >= 0; si--) {
+                if (br->pm_exit ? !scopes[si].pm_block : scopes[si].pm_block) continue;
+                if (scopes[si].has_val && br->val) {
+                    auto v = ToReg(EmitExpr(br->val), scopes[si].res.kind);
+                    Emit(cat("mov.", MovTy(scopes[si].res.kind), " ", scopes[si].res.reg, ", ", v.reg, ";"));
+                }
+                Emit(cat("bra ", scopes[si].brk_lbl, ";"));
+                return;
+            }
+            Fail(br->line, "gpu_ptx: break outside loop or block");
             return;
         }
         if (Is<Continue>(st)) {
-            if (!loop_labels.empty()) Emit(cat("bra ", loop_labels.back().first, ";"));
+            for (int si = (int)scopes.size() - 1; si >= 0; si--) {
+                if (!scopes[si].is_loop) continue;
+                Emit(cat("bra ", scopes[si].cont_lbl, ";"));
+                return;
+            }
+            Fail(st->line, "gpu_ptx: continue outside loop");
             return;
         }
         if (auto r = Is<Return>(st)) {
-            if (!active_ret_reg.empty() && !r->vals.empty()) {
-                auto v = ToReg(EmitExpr(r->vals[0]), active_ret_kind);
-                Emit(cat("mov.", MovTy(active_ret_kind), " ", active_ret_reg, ", ", v.reg, ";"));
+            int rti = -1;
+            for (int ri = (int)ret_stack.size() - 1; ri >= 0; ri--) {
+                if (!r->target || ret_stack[ri].sf == r->target) { rti = ri; break; }
             }
-            Emit(cat("bra ", exit_lbl, ";"));
+            if (rti < 0 && !ret_stack.empty()) rti = (int)ret_stack.size() - 1;
+            if (rti >= 0) {
+                RetTarget rt = ret_stack[rti]; // copy by value: EmitExpr may push/reallocate ret_stack
+                if (rt.has_val && !r->vals.empty()) {
+                    auto v = ToReg(EmitExpr(r->vals[0]), rt.kind);
+                    Emit(cat("mov.", MovTy(rt.kind), " ", rt.reg, ", ", v.reg, ";"));
+                }
+                Emit(cat("bra ", rt.lbl, ";"));
+            } else {
+                Emit("bra L_EXIT;");
+            }
             return;
         }
         if (auto b = Is<Block>(st)) { EmitBlock(b); return; }
@@ -1133,8 +1432,10 @@ struct PtxEmitter {
                 vregs[p] = k == RK_PRED ? ToReg({ r, RK_U32 }, RK_PRED) : ValReg { r, k };
             }
         }
+        ret_stack.push_back({ fn->sf, "L_EXIT", "", RK_U32, false });
         EmitBlock(fn->body);
-        Append(body, exit_lbl, ":\n    ret;\n");
+        ret_stack.pop_back();
+        Append(body, "L_EXIT:\n    ret;\n");
         return FinishPtx(string(fn->sf->name), params_src, bx, by, bz);
     }
 
@@ -1178,23 +1479,7 @@ struct PtxEmitter {
             Emit(cat("mov.", MovTy(pk), " ", pb, ", ", b_reg, ";"));
             vregs[fn->params[0]] = { pa, pk };
             vregs[fn->params[1]] = { pb, pk };
-            auto l_ce = NewLbl("COMB_END");
-            auto old_exit = exit_lbl;
-            auto old_rr = active_ret_reg;
-            auto old_rk = active_ret_kind;
-            exit_lbl = l_ce;
-            active_ret_reg = dst_reg;
-            active_ret_kind = pk;
-            auto tailv = EmitBlock(fn->body, true);
-            if (fn->body->tail && fn->body->tail->exprtype &&
-                fn->body->tail->exprtype->kind != TY_VOID && !Is<Return>(fn->body->tail)) {
-                auto tv = ToReg(tailv, pk);
-                Emit(cat("mov.", MovTy(pk), " ", dst_reg, ", ", tv.reg, ";"));
-            }
-            exit_lbl = old_exit;
-            active_ret_reg = old_rr;
-            active_ret_kind = old_rk;
-            Emit(cat(l_ce, ":"));
+            EmitRetScope(fn->sf, fn->body, true, pk, dst_reg, "COMB_END");
         };
 
         auto l_gloop = NewLbl("GLOOP");
@@ -1566,6 +1851,10 @@ struct GlslEmitter {
                 if (smem_info.count(def)) continue; // Declared at file scope as `shared`.
                 if (IsWide64(def->type)) {
                     Fail(vd->line, cat("gpu_glsl: 64-bit local `", def->name, "` is not supported in GLSL/SPIR-V kernels"));
+                    return;
+                }
+                if ((def->type && def->type->kind == TY_SLICE) || Ast::IsGpuUnitEnum(def->type)) {
+                    Fail(vd->line, cat("gpu_glsl: slice alias or unit-enum local `", def->name, "` is not supported in GLSL/SPIR-V kernels"));
                     return;
                 }
                 Indent();

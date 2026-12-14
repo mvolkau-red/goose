@@ -841,7 +841,8 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     auto h = ComptimeHash(14695981039346656037ull, cat(CompilerVersion(), RuntimeVersion(),
                                                        AbsolutePath(dir.empty() ? "." : dir), '\0',
                                                        sub.target.os, '\0', sub.target.arch, '\0',
-                                                       sub.target.ptr_bits, '\0', sub.target.debug ? "1" : "0"));
+                                                       sub.target.ptr_bits, '\0', sub.target.debug ? "1" : "0",
+                                                       '\0', sub.target.release ? "1" : "0"));
     if (env.steps > 0) h = ComptimeHash(h, cat("steps:", env.steps));
     for (auto &[file, text] : sub.sources) h = ComptimeHash(h, *text);
     for (auto &[file, hash] : inp.filehashes) h = ComptimeHash(h, cat(file, hash));
@@ -1051,7 +1052,8 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
         auto base_h = ComptimeHash(14695981039346656037ull, cat(CompilerVersion(), RuntimeVersion(),
                                                                 AbsolutePath(dir.empty() ? "." : dir), '\0',
                                                                 tgt.os, '\0', tgt.arch, '\0',
-                                                                tgt.ptr_bits, '\0', tgt.debug ? "1" : "0"));
+                                                                tgt.ptr_bits, '\0', tgt.debug ? "1" : "0",
+                                                                '\0', tgt.release ? "1" : "0"));
         if (env.steps > 0) base_h = ComptimeHash(base_h, cat("steps:", env.steps));
 
         vector<size_t> grp;
@@ -1782,7 +1784,7 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
 
     auto key = ComptimeHashHex(cat("constcheck1\n", CompilerVersion(), RuntimeVersion(), steps, '\0',
                                    ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
-                                   ast.target.debug ? "1" : "0", "\n", vtext));
+                                   ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0", "\n", vtext));
     auto entry = cat(GooseHome(), "/constcheck/", key, ".ok");
     auto diag_entry = cat(GooseHome(), "/constcheck/", key, ".diag");
     if (FileExists(entry)) {
@@ -1901,7 +1903,7 @@ inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
 
     auto key = ComptimeHashHex(cat("expects1\n", CompilerVersion(), RuntimeVersion(), steps, '\0',
                                    ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
-                                   ast.target.debug ? "1" : "0", "\n", vtext));
+                                   ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0", "\n", vtext));
     auto entry = cat(GooseHome(), "/expects/", key, ".ok");
     if (FileExists(entry)) {
         RecordComptimeTrace(env.stats, env.trace, cat("@expect (", expects.size(), ")"), 0.0, "cached");
@@ -2026,7 +2028,8 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         ParseProgram(sub, vpath, env.stdlibdirs, DirOf(env.exe),
                      [&](const string &p) -> const string * { return p == vpath ? &vtext : nullptr; });
         string target_sig = cat(sub.target.os, '\0', sub.target.arch, '\0',
-                                sub.target.ptr_bits, '\0', sub.target.debug ? "1" : "0");
+                                sub.target.ptr_bits, '\0', sub.target.debug ? "1" : "0",
+                                '\0', sub.target.release ? "1" : "0");
         // Binary hash depends ONLY on the checker code & compiler/target — NOT `tables_hash`,
         // so editing the checked program reuses the cached `--release` native checker binary!
         uint64_t bin_h = ComptimeHash(14695981039346656037ull,

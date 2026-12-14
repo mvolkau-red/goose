@@ -1220,6 +1220,7 @@ Commands:
   dev        Watch .goose files and hot-reload via TinyCC.
   sim        Run a deterministic simulation (`stdlib/sim.goose`) and optional
              TLA+ trace verification.
+  query      Run read-only compiler queries (`validity`, `--format=text|json`).
   fix        Run a Goose codemod script over Stage 1 reflection tables and
              format edited files.
   fetch      Fetch the packages a program declares.
@@ -1276,12 +1277,33 @@ runs the program, and optionally verifies the recorded JSONL trace against a
 TLA+ specification.
 
 Options:
-  --seed N              Seed for the deterministic PRNG (default 1).
-  --steps N             Maximum simulation steps (default 1000).
-  --trace file.jsonl    Write JSONL state trace snapshots to file.
-  --verify-tla Spec.tla Verify the recorded JSONL trace against Spec.tla via
-                        tools/tla/tlc.goose.
+  --seed N                  Seed for the deterministic PRNG (default 1).
+  --steps N                 Maximum simulation steps (default 1000).
+  --trace file.jsonl        Write JSONL state trace snapshots to file.
+  --verify-tla Spec.tla     Verify the recorded JSONL trace against Spec.tla via
+                            tools/tla/tlc.goose.
+  --check-coverage          Enforce V4 check/sometimes coverage and report
+                            fault fire counts.
+  --verify-determinism      Run twice with the same seed and verify identical
+                            exit code, output, and `sim::record_hash` state hash.
+  --explore-schedules N     Explore up to N deterministic schedule-tree branches
+                            over `sim::choose`, shrinking any failing schedule.
+  --explore-depth D         Maximum schedule-tree branching depth (default 8).
+  --replay-schedule CSV     Replay a specific choice vector (e.g. '0,0,1').
 )", DEBUGOPTION, COMPILEOPTIONS);
+    if (topic == "query") return cat(
+R"(usage: goose query validity <file.goose> <Fn|*> <sources> <invalidators> [options]
+
+Runs read-only compiler queries over typechecked AST/dataflow tables.
+
+Subcommands:
+  validity <file> <Fn|*> <sources> <invalidators>
+      Intra-procedural dataflow check flagging any handle/slot-index/offset from
+      comma-separated <sources> used after a call to <invalidators>.
+
+Options:
+  --format=text|json        Output format (default text).
+)", COMPILEOPTIONS);
     if (topic == "run") return cat(
 R"(usage: goose run file.goose [options] [-- program args...]
        goose file.goose [options] [-- program args...]
@@ -1644,9 +1666,10 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 }
 
 #include "comptime.h"
+#include "query.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "check", "test", "do", "dev", "sim", "fix", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "check", "test", "do", "dev", "sim", "query", "fix", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // The edit distance between two words, for the command a mistyped one meant.
@@ -2250,10 +2273,11 @@ int Main(int argc, char **argv) {
     if (verb == "format")
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime, auditpolicy;
-    string simtrace, simtla, codemodfile;
-    bool simtrace_auto = false;
+    string simtrace, simtla, simreplay_sched, codemodfile;
+    bool simtrace_auto = false, sim_check_cov = false, sim_verify_det = false;
     uint64_t simseed = 1;
-    int64_t simsteps = 1000;
+    int64_t simsteps = 1000, sim_explore_n = 0, sim_explore_depth = 8;
+    string query_kind, query_fn, query_sources, query_invalidators;
     double comptimelimit = 0;
     int64_t comptimesteps = 0;
     int64_t comptimemem = -1;
@@ -2368,9 +2392,38 @@ int Main(int argc, char **argv) {
         }
         else if (arg == "--audit-policy" && i + 1 < argc) auditpolicy = argv[++i];
         else if (arg == "--expects") runexpects = true;
-        else if (arg == "--steps" && i + 1 < argc) simsteps = strtoll(argv[++i], nullptr, 10);
+        else if (arg == "--steps" && i + 1 < argc) {
+            char *end = nullptr;
+            const char *val = argv[++i];
+            simsteps = strtoll(val, &end, 10);
+            if (!end || end == val || *end || simsteps < 0) {
+                fprintf(stderr, "--steps takes a non-negative integer: %s\n", val);
+                return 1;
+            }
+        }
         else if (arg == "--trace" && i + 1 < argc) simtrace = argv[++i];
         else if (arg == "--verify-tla" && i + 1 < argc) simtla = argv[++i];
+        else if (arg == "--check-coverage") sim_check_cov = true;
+        else if (arg == "--verify-determinism") sim_verify_det = true;
+        else if (arg == "--explore-schedules" && i + 1 < argc) {
+            char *end = nullptr;
+            const char *val = argv[++i];
+            sim_explore_n = strtoll(val, &end, 10);
+            if (!end || end == val || *end || sim_explore_n < 0) {
+                fprintf(stderr, "--explore-schedules takes a non-negative integer: %s\n", val);
+                return 1;
+            }
+        }
+        else if (arg == "--explore-depth" && i + 1 < argc) {
+            char *end = nullptr;
+            const char *val = argv[++i];
+            sim_explore_depth = strtoll(val, &end, 10);
+            if (!end || end == val || *end || sim_explore_depth <= 0) {
+                fprintf(stderr, "--explore-depth takes a positive integer: %s\n", val);
+                return 1;
+            }
+        }
+        else if (arg == "--replay-schedule" && i + 1 < argc) simreplay_sched = argv[++i];
         else if (arg == "--codemod" && i + 1 < argc) codemodfile = argv[++i];
         else if (arg == "--stacks") stacks = true;
         else if (arg == "--stack-reserve" && i + 1 < argc) {
@@ -2636,6 +2689,14 @@ int Main(int argc, char **argv) {
         if (verb == "sim") {
             runexpects = true;
             simseed = propopts.seed;
+            if (sim_explore_n < 0 || sim_explore_depth <= 0) {
+                fprintf(stderr, "goose sim: --explore-schedules must be >= 0 and --explore-depth >= 1\n");
+                return 1;
+            }
+            if (sim_explore_n > 0 && !simtla.empty()) {
+                fprintf(stderr, "goose sim: --verify-tla cannot be combined with --explore-schedules\n");
+                return 1;
+            }
             if (simtrace.empty() && !simtla.empty()) {
                 simtrace = cat(GooseHome(), "/sim_trace_", RandomHex16(), ".jsonl");
                 simtrace_auto = true;
@@ -2643,7 +2704,208 @@ int Main(int argc, char **argv) {
             SetEnvVar("GOOSE_SIM_SEED", cat(simseed));
             SetEnvVar("GOOSE_SIM_STEPS", cat(simsteps));
             if (!simtrace.empty()) SetEnvVar("GOOSE_SIM_TRACE", simtrace);
+            if (sim_check_cov) SetEnvVar("GOOSE_SIM_CHECK_COV", "1");
+            if (!simreplay_sched.empty()) SetEnvVar("GOOSE_SIM_SCHEDULE", simreplay_sched);
+
+            // Multi-run modes (`--verify-determinism`, `--explore-schedules N`): build once into a
+            // fast temporary executable so child `abort()`s are caught cleanly without killing us.
+            if (sim_verify_det || sim_explore_n > 0) {
+                if (files.size() != 1) {
+                    fprintf(stderr, "goose sim --verify-determinism/--explore-schedules takes exactly one .goose file\n");
+                    return 1;
+                }
+                string tmpdir = cat(GooseHome(), "/sim_work_", RandomHex16());
+                std::error_code ec;
+                filesystem::create_directories(filesystem::path(tmpdir), ec);
+                #ifdef _WIN32
+                    string sim_bin = cat(tmpdir, "/sim_bin.exe");
+                #else
+                    string sim_bin = cat(tmpdir, "/sim_bin");
+                #endif
+                vector<string> bcmd = { exe, "build", debug ? "--debug" : "--fast", "-o", sim_bin };
+                if (debuginfo) bcmd.push_back("-g");
+                if (!stdlibdir.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlibdir); }
+                if (noz3) bcmd.push_back("--no-z3");
+                if (nobce) bcmd.push_back("--no-bce");
+                for (auto &d : cdefines) { bcmd.push_back("-D"); bcmd.push_back(d); }
+                bcmd.push_back(files[0]);
+                SetEnvVar("GOOSE_SIM_BUILD", "1");
+                auto bres = RunProcess(bcmd);
+                UnsetEnvVar("GOOSE_SIM_BUILD");
+                if (!bres.started || bres.code != 0) {
+                    if (!bres.output.empty()) fputs(bres.output.c_str(), stderr);
+                    filesystem::remove_all(filesystem::path(tmpdir), ec);
+                    if (simtrace_auto) filesystem::remove(filesystem::path(simtrace), ec);
+                    return 1;
+                }
+                vector<string> rcmd = { sim_bin };
+                for (auto &a : progargs) rcmd.push_back(a);
+
+                auto fmt_sched = [](const vector<int64_t> &v) -> string {
+                    string s;
+                    for (size_t k = 0; k < v.size(); k++) {
+                        if (k > 0) s.push_back(',');
+                        Append(s, v[k]);
+                    }
+                    return s;
+                };
+
+                int final_rc = 0;
+                if (sim_verify_det) {
+                    string h1p = cat(tmpdir, "/h1.txt"), h2p = cat(tmpdir, "/h2.txt");
+                    SetEnvVar("GOOSE_SIM_HASH_OUT", h1p);
+                    auto r1 = RunProcess(rcmd);
+                    string h1; LoadFile(h1p, h1);
+                    SetEnvVar("GOOSE_SIM_HASH_OUT", h2p);
+                    auto r2 = RunProcess(rcmd);
+                    string h2; LoadFile(h2p, h2);
+                    UnsetEnvVar("GOOSE_SIM_HASH_OUT");
+                    if (!r1.started || !r2.started || r1.code != r2.code || r1.output != r2.output || h1 != h2) {
+                        fprintf(stderr, "sim determinism: NON-DETERMINISTIC (seed=%llu)\n"
+                                        "  run1: code=%d hash=%s\n  run2: code=%d hash=%s\n",
+                                (unsigned long long)simseed, r1.code, h1.c_str(), r2.code, h2.c_str());
+                        final_rc = 1;
+                    } else if (r1.code != 0) {
+                        if (!r1.output.empty()) fputs(r1.output.c_str(), stderr);
+                        final_rc = r1.code;
+                    } else {
+                        printf("sim determinism: VERIFIED (seed=%llu, hash=%s)\n",
+                               (unsigned long long)simseed, h1.empty() ? "stdout-exact" : h1.c_str());
+                    }
+                    if (final_rc == 0 && !simtla.empty()) {
+                        string tlc;
+                        for (auto &cand : { cat(DirOf(exe), "tools/tla/tlc.goose"),
+                                            cat(DirOf(exe), "../tools/tla/tlc.goose"),
+                                            string("tools/tla/tlc.goose") }) {
+                            if (FileExists(cand)) { tlc = cand; break; }
+                        }
+                        if (tlc.empty()) {
+                            fprintf(stderr, "error: tools/tla/tlc.goose not found for --verify-tla\n");
+                            final_rc = 1;
+                        } else {
+                            final_rc = RunPassthrough({ exe, "run", "--cache", tlc, "--", "--trace", simtrace, simtla });
+                        }
+                    }
+                }
+
+                if (final_rc == 0 && sim_explore_n > 0) {
+                    string exp_path = cat(tmpdir, "/explore.txt");
+                    SetEnvVar("GOOSE_SIM_EXPLORE_OUT", exp_path);
+                    deque<vector<int64_t>> q;
+                    set<vector<int64_t>> queued;
+                    q.push_back({});
+                    queued.insert({});
+                    int64_t explored = 0;
+                    bool bug_found = false;
+                    vector<int64_t> bug_sched;
+                    string bug_out;
+
+                    auto run_sched = [&](const vector<int64_t> &sc, vector<pair<int64_t, int64_t>> &realized) -> ProcessResult {
+                        realized.clear();
+                        filesystem::remove(filesystem::path(exp_path), ec);
+                        if (sc.empty()) UnsetEnvVar("GOOSE_SIM_SCHEDULE");
+                        else SetEnvVar("GOOSE_SIM_SCHEDULE", fmt_sched(sc));
+                        auto pr = RunProcess(rcmd);
+                        string etxt;
+                        if (LoadFile(exp_path, etxt) && !etxt.empty()) {
+                            size_t pos = 0;
+                            while (pos < etxt.size()) {
+                                size_t comma = etxt.find(',', pos);
+                                string tok = comma == string::npos ? etxt.substr(pos) : etxt.substr(pos, comma - pos);
+                                size_t sl = tok.find('/');
+                                if (sl != string::npos) {
+                                    int64_t tk = strtoll(tok.substr(0, sl).c_str(), nullptr, 10);
+                                    int64_t ar = strtoll(tok.substr(sl + 1).c_str(), nullptr, 10);
+                                    realized.push_back({ tk, ar });
+                                }
+                                if (comma == string::npos) break;
+                                pos = comma + 1;
+                            }
+                        }
+                        return pr;
+                    };
+
+                    while (!q.empty() && explored < sim_explore_n) {
+                        auto cur = std::move(q.front());
+                        q.pop_front();
+                        explored++;
+                        vector<pair<int64_t, int64_t>> realized;
+                        auto pr = run_sched(cur, realized);
+                        if (!pr.started || pr.code != 0) {
+                            bug_found = true;
+                            bug_sched = cur;
+                            bug_out = pr.output;
+                            break;
+                        }
+                        int64_t lim = min((int64_t)realized.size(), sim_explore_depth);
+                        for (int64_t d = (int64_t)cur.size(); d < lim; d++) {
+                            int64_t ar = realized[d].second;
+                            int64_t tk = realized[d].first;
+                            if (ar <= 1) continue;
+                            for (int64_t alt = 0; alt < ar; alt++) {
+                                if (alt == tk) continue;
+                                vector<int64_t> child;
+                                child.reserve((size_t)d + 1);
+                                for (int64_t k = 0; k < d; k++) child.push_back(realized[k].first);
+                                child.push_back(alt);
+                                if (queued.insert(child).second) q.push_back(std::move(child));
+                            }
+                        }
+                    }
+
+                    if (bug_found) {
+                        vector<pair<int64_t, int64_t>> dummy;
+                        while (!bug_sched.empty()) {
+                            vector<int64_t> shorter(bug_sched.begin(), bug_sched.end() - 1);
+                            auto pr = run_sched(shorter, dummy);
+                            if (pr.started && pr.code != 0) bug_sched = std::move(shorter);
+                            else break;
+                        }
+                        string csv = fmt_sched(bug_sched);
+                        if (csv.empty()) {
+                            printf("sim schedule explorer: BUG FOUND after %lld schedule(s)\n"
+                                   "  minimal schedule: (default)\n"
+                                   "  reproduce: goose sim %s --seed %llu\n",
+                                   (long long)explored, files[0].c_str(), (unsigned long long)simseed);
+                        } else {
+                            printf("sim schedule explorer: BUG FOUND after %lld schedule(s)\n"
+                                   "  minimal schedule: %s\n"
+                                   "  reproduce: goose sim %s --seed %llu --replay-schedule '%s'\n",
+                                   (long long)explored, csv.c_str(), files[0].c_str(),
+                                   (unsigned long long)simseed, csv.c_str());
+                        }
+                        if (!bug_out.empty()) fputs(bug_out.c_str(), stderr);
+                        final_rc = 1;
+                    } else {
+                        printf("sim schedule explorer: PASS (%lld schedule(s) explored, max_depth=%lld, 0 failures)\n",
+                               (long long)explored, (long long)sim_explore_depth);
+                    }
+                    UnsetEnvVar("GOOSE_SIM_EXPLORE_OUT");
+                    UnsetEnvVar("GOOSE_SIM_SCHEDULE");
+                }
+                if (simtrace_auto) filesystem::remove(filesystem::path(simtrace), ec);
+                filesystem::remove_all(filesystem::path(tmpdir), ec);
+                return final_rc;
+            }
         }
+    } else if (verb == "query") {
+        if (files.size() != 5 || files[0] != "validity") {
+            fprintf(stderr, "usage: goose query validity <file.goose> <Fn|*> <sources> <invalidators> [--format=text|json]\n");
+            return 1;
+        }
+        if (verdict_format == "sarif") {
+            fprintf(stderr, "goose query validity supports --format=text or json, not sarif\n");
+            return 1;
+        }
+        query_kind = files[0];
+        string qfile = files[1];
+        query_fn = files[2];
+        query_sources = files[3];
+        query_invalidators = files[4];
+        files = { qfile };
+        nocgen = true;
+        nobce = true;
+        noz3 = true;
     } else if (verb == "check") {
         nocgen = true;
     } else if (verb == "fetch") {
@@ -2799,8 +3061,12 @@ int Main(int argc, char **argv) {
         ast.target.arch = targetspec.arch;
         ast.target.ptr_bits = targetspec.ptr_bits;
         ast.target.debug = debug || checkedbuild;
+        ast.target.release = releasebuild && !checkedbuild;
         if (verb == "test") ast.platform_mode = "test";
-        else if (verb == "sim") ast.platform_mode = "sim";
+        else if (verb == "sim" || getenv("GOOSE_SIM_BUILD")) {
+            ast.platform_mode = "sim";
+            if (getenv("GOOSE_SIM_BUILD")) runexpects = true;
+        }
         ast.comptime = [&](Ast::ComptimeRequest &rq, string &name) {
             return RunComptime(rq, name, ctenv);
         };
@@ -2903,6 +3169,9 @@ int Main(int argc, char **argv) {
         if (stats) fprintf(msgs, "purity: %d of %d function body(ies) pure, %d declared, %.1f ms\n",
                            purity->npure, purity->nbodies, purity->ndeclared, st.purity_ms);
         if (!ast.errors.empty()) return 1;
+        if (verb == "query" && query_kind == "validity") {
+            return RunQueryValidity(ast, query_fn, query_sources, query_invalidators, verdict_format, stdout);
+        }
         if (verb == "fix") {
             if (codemodfile.empty()) {
                 fprintf(stderr, "error: goose fix requires --codemod <script.goose>\n");

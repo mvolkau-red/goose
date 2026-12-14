@@ -59,6 +59,8 @@
 | FFI / `trusted` supply-chain perimeter | `goose check --audit --format=json --audit-policy policy.txt file.goose` |
 | Profile slow `#run` / `#check` blocks | `goose check --comptime-trace file.goose` |
 | Prove TLA+ spec unbounded (Z3) or lift to native `@spec` | `goose --tla-prove Spec.smt2` / `tla2goose --lift Spec.tla Spec.cfg` |
+| Deterministic VOPR / schedule search / replay | `goose sim file.goose --seed 1 --check-coverage --verify-determinism` / `--explore-schedules 64 --explore-depth 6` / `--replay-schedule '1,1,0'` |
+| Intra-procedural stale-handle validity check | `goose query validity file.goose FnName alloc_slot compact [--format=json]` |
 | Build & install pure-Goose CLI suite (`ggrep`/`gfd`/`gdu`/`gjq`/`gawk`) | `goose do cli-tools` (installs into `$GOOSE_HOME/bin/`) |
 | Canonical formatting gate | `goose format --verify file.goose` |
 

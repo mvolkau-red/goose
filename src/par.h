@@ -450,6 +450,7 @@ struct ParCheck {
                    t->intstorage == IS_U64 || t->intstorage == IS_I64 ||
                    t->intstorage == IS_U8 || t->intstorage == IS_I8 ||
                    t->intstorage == IS_U16 || t->intstorage == IS_I16;
+        if (Ast::IsGpuUnitEnum(t)) return true;
         return false;
     }
 
@@ -457,6 +458,7 @@ struct ParCheck {
         if (!t) return 0;
         if (t->kind == TY_BOOL) return 1;
         if (t->kind == TY_FLT) return t->fltstorage == FS_F32 ? 4 : 8;
+        if (Ast::IsGpuUnitEnum(t)) return Ast::GpuUnitEnumBytes(t);
         if (t->kind == TY_INT) {
             switch (t->intstorage) {
                 case IS_I8: case IS_U8: return 1;
@@ -518,6 +520,15 @@ struct ParCheck {
         set<VarDef *> tainted_atomic_bufs;                      // buf mutated by non-const-index atomic
         set<VarDef *> varying;
         set<VarDef *> smem_vars;
+        map<VarDef *, VarDef *> slice_alias;
+        auto resolve_slice_base = [&](VarDef *v) -> VarDef * {
+            while (v) {
+                auto it = slice_alias.find(v);
+                if (it == slice_alias.end()) break;
+                v = it->second;
+            }
+            return v;
+        };
         int64_t total_smem = 0;
 
         auto strip_cast = [](Node *n) -> Node * {
@@ -537,6 +548,7 @@ struct ParCheck {
             if (auto c = Is<Call>(n)) {
                 if (IsGpuIntrinsic(c, "gid_x") || IsGpuIntrinsic(c, "gid_y") ||
                     IsGpuIntrinsic(c, "tid_x") || IsGpuIntrinsic(c, "tid_y") ||
+                    IsGpuIntrinsic(c, "warp_lane") || IsGpuIntrinsic(c, "warp_ballot") ||
                     IsGpuAtomicIntrinsic(c))
                     return true;
                 for (auto a : c->args) if (is_varying(a)) return true;
@@ -550,14 +562,19 @@ struct ParCheck {
 
         auto extract_atomic_slot_src = [&](Node *n, pair<VarDef *, int64_t> &out_src) -> bool {
             n = strip_cast(n);
-            if (auto c = Is<Call>(n); IsGpuIntrinsic(c, "atomic_add_u32") && c->args.size() == 3) {
+            if (auto c = Is<Call>(n); c && c->args.size() == 3 &&
+                (IsGpuIntrinsic(c, "atomic_add_u32") || IsGpuIntrinsic(c, "warp_alloc_u32"))) {
                 auto bid = Is<Ident>(c->args[0]);
+                auto base = bid ? resolve_slice_base(bid->vdef) : nullptr;
                 auto ki = Is<IntLit>(strip_cast(c->args[1]));
-                auto di = Is<IntLit>(strip_cast(c->args[2]));
-                if (bid && bid->vdef && param_set.count(bid->vdef) &&
-                    ki && !ki->uns && ki->val >= 0 && ki->val <= (int64_t)UINT32_MAX &&
-                    di && !di->uns && di->val == 1) {
-                    out_src = { bid->vdef, ki->val };
+                bool stride_ok = IsGpuIntrinsic(c, "warp_alloc_u32");
+                if (!stride_ok) {
+                    auto di = Is<IntLit>(strip_cast(c->args[2]));
+                    stride_ok = di && !di->uns && di->val == 1;
+                }
+                if (base && param_set.count(base) &&
+                    ki && !ki->uns && ki->val >= 0 && ki->val <= (int64_t)UINT32_MAX && stride_ok) {
+                    out_src = { base, ki->val };
                     return true;
                 }
             }
@@ -688,6 +705,15 @@ struct ParCheck {
                         }
                         smem_vars.insert(def);
                         total_smem += cnt * eb;
+                    } else if (auto rid = (!def->isvar && def->type && def->type->kind == TY_SLICE &&
+                                           i < vd->inits.size()) ? Is<Ident>(vd->inits[i]) : nullptr) {
+                        auto base = resolve_slice_base(rid->vdef);
+                        if (base && param_set.count(base)) {
+                            slice_alias[def] = base;
+                        } else {
+                            Error(vd->line, cat("#gpu::kernel `", fn->sf->qname, "` local `", def->name, "` must be a GPU scalar or SharedTile"));
+                            return;
+                        }
                     } else if (!IsGpuScalar(def->type)) {
                         Error(vd->line, cat("#gpu::kernel `", fn->sf->qname, "` local `", def->name, "` must be a GPU scalar or SharedTile"));
                         return;
@@ -708,22 +734,22 @@ struct ParCheck {
                 if (c->spec->sf->ns == "gpu" || c->spec->sf->ns == "math") {
                     if (IsGpuAtomicIntrinsic(c)) {
                         auto aid = c->args.size() >= 1 ? Is<Ident>(c->args[0]) : nullptr;
-                        if (!aid || !aid->vdef || !param_set.count(aid->vdef) ||
-                            !aid->vdef->type || aid->vdef->type->kind != TY_SLICE) {
+                        auto base = aid ? resolve_slice_base(aid->vdef) : nullptr;
+                        if (!base || !param_set.count(base) || !base->type || base->type->kind != TY_SLICE) {
                             Error(c->line, cat("#gpu::kernel `", fn->sf->qname,
                                                "`: GPU atomic intrinsic target must be a slice parameter"));
                             return;
                         }
-                        atomic_params.insert(aid->vdef);
-                        // Any mutating atomic other than `atomic_add_u32(buf, const_k >= 0, 1)` taints that slot/buffer
-                        // so it cannot be trusted as a monotonic unique slot allocator for `IK_ATOMIC_SLOT`.
+                        atomic_params.insert(base);
+                        // Any mutating atomic other than `atomic_add_u32(buf, const_k >= 0, 1)` or `warp_alloc_u32`
+                        // taints that slot/buffer so it cannot be trusted as a monotonic unique slot allocator.
                         if (!IsGpuIntrinsic(c, "atomic_load_u64")) {
                             pair<VarDef *, int64_t> ok_add1;
                             if (!extract_atomic_slot_src(c, ok_add1)) {
                                 auto ki = c->args.size() >= 2 ? Is<IntLit>(strip_cast(c->args[1])) : nullptr;
                                 if (ki && !ki->uns && ki->val >= 0 && ki->val <= (int64_t)UINT32_MAX)
-                                    tainted_atomic_slots.insert({ aid->vdef, ki->val });
-                                else tainted_atomic_bufs.insert(aid->vdef);
+                                    tainted_atomic_slots.insert({ base, ki->val });
+                                else tainted_atomic_bufs.insert(base);
                             }
                         }
                     }
@@ -747,10 +773,11 @@ struct ParCheck {
         bool changed = true;
         int fix_iters = 0;
         set<Node *> var_exit_loops;
+        struct ParBreakScope { bool is_loop = false; bool pm_block = false; Node *loop_node = nullptr; bool var_exit = false; };
         while (changed && fix_iters++ < 64) {
             changed = false;
             int ctrl_var = 0;
-            Node *cur_loop = nullptr;
+            vector<ParBreakScope> pscopes;
             function<void(Node *)> prop = [&](Node *n) {
                 if (!n) return;
                 if (auto vd = Is<VarDecl>(n)) {
@@ -795,12 +822,57 @@ struct ParCheck {
                     }
                     return;
                 }
-                if (Is<Break>(n) || Is<Continue>(n)) {
-                    if (ctrl_var > 0 && cur_loop && var_exit_loops.insert(cur_loop).second)
-                        changed = true;
+                if (auto eb = Is<EarlyBlock>(n)) {
+                    pscopes.push_back({ false, eb->pm_block, nullptr, false });
+                    prop(eb->body);
+                    if (pscopes.back().var_exit) ctrl_var--;
+                    pscopes.pop_back();
+                    return;
+                }
+                if (auto br = Is<Break>(n)) {
+                    if (br->val) prop(br->val);
+                    if (ctrl_var > 0) {
+                        for (int si = (int)pscopes.size() - 1; si >= 0; si--) {
+                            if (br->pm_exit ? !pscopes[si].pm_block : pscopes[si].pm_block) continue;
+                            if (pscopes[si].is_loop) {
+                                if (pscopes[si].loop_node && var_exit_loops.insert(pscopes[si].loop_node).second)
+                                    changed = true;
+                            } else if (!pscopes[si].var_exit) {
+                                pscopes[si].var_exit = true;
+                                ctrl_var++;
+                            }
+                            break;
+                        }
+                    }
+                    return;
+                }
+                if (Is<Continue>(n)) {
+                    if (ctrl_var > 0) {
+                        for (int si = (int)pscopes.size() - 1; si >= 0; si--) {
+                            if (!pscopes[si].is_loop) continue;
+                            if (pscopes[si].loop_node && var_exit_loops.insert(pscopes[si].loop_node).second)
+                                changed = true;
+                            break;
+                        }
+                    }
+                    return;
+                }
+                if (auto me = Is<MatchExpr>(n); me && !me->lowered) {
+                    prop(me->scrutinee);
+                    int added = 0;
+                    if (is_varying(me->scrutinee)) { ctrl_var++; added++; }
+                    for (auto &arm : me->arms) {
+                        if (arm.guard) {
+                            prop(arm.guard);
+                            if (is_varying(arm.guard)) { ctrl_var++; added++; }
+                        }
+                        if (arm.body) prop(arm.body);
+                    }
+                    ctrl_var -= added;
                     return;
                 }
                 if (auto ie = Is<IfExpr>(n)) {
+                    if (ie->lowered) { prop(ie->lowered); return; }
                     prop(ie->cond);
                     bool vc = is_varying(ie->cond);
                     if (vc) ctrl_var++;
@@ -812,12 +884,11 @@ struct ParCheck {
                 if (auto w = Is<While>(n)) {
                     prop(w->cond);
                     bool vc = is_varying(w->cond) || var_exit_loops.count(w) > 0;
-                    auto prev_loop = cur_loop;
-                    cur_loop = w;
+                    pscopes.push_back({ true, false, w, false });
                     if (vc) ctrl_var++;
                     prop(w->body);
                     if (vc) ctrl_var--;
-                    cur_loop = prev_loop;
+                    pscopes.pop_back();
                     return;
                 }
                 if (auto fl = Is<ForLoop>(n)) {
@@ -825,12 +896,11 @@ struct ParCheck {
                     if (fl->vdef && vc) {
                         if (varying.insert(fl->vdef).second) changed = true;
                     }
-                    auto prev_loop = cur_loop;
-                    cur_loop = fl;
+                    pscopes.push_back({ true, false, fl, false });
                     if (vc) ctrl_var++;
                     prop(fl->body);
                     if (vc) ctrl_var--;
-                    cur_loop = prev_loop;
+                    pscopes.pop_back();
                     return;
                 }
                 RunChildren(n, prop);
@@ -862,7 +932,7 @@ struct ParCheck {
             if (auto d = Is<Dot>(obj)) obj = d->obj; // p.x[i] = ... or tile.data[i] = ...
             auto id = Is<Ident>(obj);
             if (!id || !id->vdef) return false;
-            base_out = id->vdef;
+            base_out = resolve_slice_base(id->vdef);
             is_smem_out = smem_vars.count(base_out) > 0;
             return true;
         };
@@ -930,7 +1000,9 @@ struct ParCheck {
             bool found = false;
             function<void(Node *)> scan = [&](Node *x) {
                 if (!x || found) return;
-                if (auto c = Is<Call>(x); IsGpuIntrinsic(c, "workgroup_barrier")) { found = true; return; }
+                if (auto c = Is<Call>(x); IsGpuIntrinsic(c, "workgroup_barrier") ||
+                                          IsGpuIntrinsic(c, "warp_ballot") ||
+                                          IsGpuIntrinsic(c, "warp_alloc_u32")) { found = true; return; }
                 RunChildren(x, scan);
             };
             scan(root);
@@ -939,13 +1011,44 @@ struct ParCheck {
         auto subtree_has_varying_loop_exit = [&](Node *root, int base_div) -> bool {
             bool found = false;
             int dd = base_div;
+            vector<ParBreakScope> sscopes;
             function<void(Node *)> scan = [&](Node *x) {
                 if (!x || found) return;
-                if (Is<Break>(x) || Is<Continue>(x) || Is<Return>(x)) {
+                if (auto eb = Is<EarlyBlock>(x)) {
+                    sscopes.push_back({ false, eb->pm_block, nullptr, false });
+                    scan(eb->body);
+                    if (sscopes.back().var_exit) dd--;
+                    sscopes.pop_back();
+                    return;
+                }
+                if (auto br = Is<Break>(x)) {
+                    if (br->val) scan(br->val);
+                    bool handled = false;
+                    for (int si = (int)sscopes.size() - 1; si >= 0; si--) {
+                        if (br->pm_exit ? !sscopes[si].pm_block : sscopes[si].pm_block) continue;
+                        if (dd > 0 && !sscopes[si].var_exit) { sscopes[si].var_exit = true; dd++; }
+                        handled = true;
+                        break;
+                    }
+                    if (!handled && dd > 0) found = true;
+                    return;
+                }
+                if (Is<Continue>(x) || Is<Return>(x)) {
                     if (dd > 0) found = true;
                     return;
                 }
+                if (auto me = Is<MatchExpr>(x); me && !me->lowered) {
+                    int added = 0;
+                    if (is_varying(me->scrutinee)) { dd++; added++; }
+                    for (auto &arm : me->arms) {
+                        if (arm.guard) { scan(arm.guard); if (is_varying(arm.guard)) { dd++; added++; } }
+                        if (arm.body) scan(arm.body);
+                    }
+                    dd -= added;
+                    return;
+                }
                 if (auto ie = Is<IfExpr>(x)) {
+                    if (ie->lowered) { scan(ie->lowered); return; }
                     bool vc = is_varying(ie->cond);
                     if (vc) dd++;
                     scan(ie->thenb);
@@ -955,10 +1058,41 @@ struct ParCheck {
                 }
                 // Inner loops absorb their own break/continue, only Return escapes (tracking inner loop divergence).
                 if (Is<While>(x) || Is<ForLoop>(x)) {
+                    vector<ParBreakScope> rscopes;
                     function<void(Node *)> scan_ret = [&](Node *y) {
                         if (!y || found) return;
+                        if (auto eb = Is<EarlyBlock>(y)) {
+                            rscopes.push_back({ false, eb->pm_block, nullptr, false });
+                            scan_ret(eb->body);
+                            if (rscopes.back().var_exit) dd--;
+                            rscopes.pop_back();
+                            return;
+                        }
+                        if (auto br = Is<Break>(y)) {
+                            if (br->val) scan_ret(br->val);
+                            for (int si = (int)rscopes.size() - 1; si >= 0; si--) {
+                                if (br->pm_exit ? !rscopes[si].pm_block : rscopes[si].pm_block) continue;
+                                if (!rscopes[si].is_loop && dd > 0 && !rscopes[si].var_exit) {
+                                    rscopes[si].var_exit = true;
+                                    dd++;
+                                }
+                                break;
+                            }
+                            return;
+                        }
                         if (Is<Return>(y) && dd > 0) { found = true; return; }
+                        if (auto me2 = Is<MatchExpr>(y); me2 && !me2->lowered) {
+                            int added = 0;
+                            if (is_varying(me2->scrutinee)) { dd++; added++; }
+                            for (auto &arm : me2->arms) {
+                                if (arm.guard) { scan_ret(arm.guard); if (is_varying(arm.guard)) { dd++; added++; } }
+                                if (arm.body) scan_ret(arm.body);
+                            }
+                            dd -= added;
+                            return;
+                        }
                         if (auto ie2 = Is<IfExpr>(y)) {
+                            if (ie2->lowered) { scan_ret(ie2->lowered); return; }
                             bool vc = is_varying(ie2->cond);
                             if (vc) dd++;
                             scan_ret(ie2->thenb);
@@ -968,16 +1102,20 @@ struct ParCheck {
                         }
                         if (auto w2 = Is<While>(y)) {
                             bool vc = is_varying(w2->cond) || var_exit_loops.count(w2) > 0;
+                            rscopes.push_back({ true, false, w2, false });
                             if (vc) dd++;
                             scan_ret(w2->body);
                             if (vc) dd--;
+                            rscopes.pop_back();
                             return;
                         }
                         if (auto fl2 = Is<ForLoop>(y)) {
                             bool vc = is_varying(fl2->iter) || var_exit_loops.count(fl2) > 0;
+                            rscopes.push_back({ true, false, fl2, false });
                             if (vc) dd++;
                             scan_ret(fl2->body);
                             if (vc) dd--;
+                            rscopes.pop_back();
                             return;
                         }
                         RunChildren(y, scan_ret);
@@ -991,11 +1129,36 @@ struct ParCheck {
             return found;
         };
 
-        struct LoopSmem { set<VarDef *> brk_d, brk_x, cnt_d, cnt_x; };
-        vector<LoopSmem> loop_smem;
+        struct CfgScope {
+            bool is_loop = false;
+            bool pm_block = false;
+            Node *loop_node = nullptr;
+            bool var_exit = false;
+            set<VarDef *> brk_d, brk_x, cnt_d, cnt_x;
+        };
+        vector<CfgScope> cfg_scopes;
 
         function<void(Node *)> walk_cfg = [&](Node *n) {
             if (!n || bad) return;
+            if (auto c = Is<Call>(n); IsGpuIntrinsic(c, "warp_ballot") || IsGpuIntrinsic(c, "warp_alloc_u32")) {
+                if (((int64_t)bx * by * bz) % 32 != 0) {
+                    Error(c->line, cat("#gpu::kernel `", fn->sf->qname,
+                                       "`: ", c->spec->sf->name, "() requires block thread count to be a multiple of 32"));
+                    return;
+                }
+                if (div_depth > 0 || saw_varying_return || saw_varying_loop_jump) {
+                    Error(c->line, cat("#gpu::kernel `", fn->sf->qname,
+                                       "`: ", c->spec->sf->name, "() must be called in warp-uniform control flow (pass thread condition as predicate arg)"));
+                    return;
+                }
+                if (IsGpuIntrinsic(c, "warp_alloc_u32") && c->args.size() >= 2 && is_varying(c->args[1])) {
+                    Error(c->line, cat("#gpu::kernel `", fn->sf->qname,
+                                       "`: warp_alloc_u32() counter index must be warp-uniform (not thread-varying)"));
+                    return;
+                }
+                for (auto a : c->args) walk_cfg(a);
+                return;
+            }
             if (auto c = Is<Call>(n); IsGpuIntrinsic(c, "workgroup_barrier")) {
                 if (div_depth > 0 || saw_varying_return || saw_varying_loop_jump) {
                     Error(c->line, cat("#gpu::kernel `", fn->sf->qname,
@@ -1006,12 +1169,49 @@ struct ParCheck {
                 smem_xread.clear();
                 return;
             }
+            if (auto eb = Is<EarlyBlock>(n)) {
+                cfg_scopes.push_back({ false, eb->pm_block, nullptr, false, {}, {}, {}, {} });
+                walk_cfg(eb->body);
+                smem_dirty.insert(cfg_scopes.back().brk_d.begin(), cfg_scopes.back().brk_d.end());
+                smem_xread.insert(cfg_scopes.back().brk_x.begin(), cfg_scopes.back().brk_x.end());
+                if (cfg_scopes.back().var_exit) div_depth--;
+                cfg_scopes.pop_back();
+                return;
+            }
             if (auto b = Is<Block>(n)) {
                 for (auto st : b->stmts) walk_cfg(st);
                 if (b->tail) walk_cfg(b->tail);
                 return;
             }
+            if (auto me = Is<MatchExpr>(n); me && !me->lowered) {
+                walk_cfg(me->scrutinee);
+                int added = 0;
+                bool vsc = is_varying(me->scrutinee);
+                if (vsc) { div_depth++; added++; }
+                auto smem_before = smem_dirty;
+                auto xread_before = smem_xread;
+                set<VarDef *> smem_join, xread_join;
+                bool any_div = vsc;
+                for (auto &arm : me->arms) {
+                    if (!any_div) {
+                        smem_dirty = smem_before;
+                        smem_xread = xread_before;
+                    }
+                    if (arm.guard) {
+                        walk_cfg(arm.guard);
+                        if (is_varying(arm.guard)) { div_depth++; added++; any_div = true; }
+                    }
+                    if (arm.body) walk_cfg(arm.body);
+                    smem_join.insert(smem_dirty.begin(), smem_dirty.end());
+                    xread_join.insert(smem_xread.begin(), smem_xread.end());
+                }
+                smem_dirty = std::move(smem_join);
+                smem_xread = std::move(xread_join);
+                div_depth -= added;
+                return;
+            }
             if (auto ie = Is<IfExpr>(n)) {
+                if (ie->lowered) { walk_cfg(ie->lowered); return; }
                 walk_cfg(ie->cond);
                 bool vcond = is_varying(ie->cond);
                 bool t0 = is_tid0_cond(ie->cond);
@@ -1047,10 +1247,10 @@ struct ParCheck {
                 }
                 bool saved_lj = saw_varying_loop_jump;
                 auto sd0 = smem_dirty, sx0 = smem_xread;
-                loop_smem.emplace_back();
+                cfg_scopes.push_back({ true, false, w, false, {}, {}, {}, {} });
                 walk_cfg(w->body);
-                smem_dirty.insert(loop_smem.back().cnt_d.begin(), loop_smem.back().cnt_d.end());
-                smem_xread.insert(loop_smem.back().cnt_x.begin(), loop_smem.back().cnt_x.end());
+                smem_dirty.insert(cfg_scopes.back().cnt_d.begin(), cfg_scopes.back().cnt_d.end());
+                smem_xread.insert(cfg_scopes.back().cnt_x.begin(), cfg_scopes.back().cnt_x.end());
                 if (!bad && (smem_dirty != sd0 || smem_xread != sx0)) {
                     walk_cfg(w->cond);
                     walk_cfg(w->body);
@@ -1058,9 +1258,9 @@ struct ParCheck {
                 // Account for 0-iteration bypass and any `break` paths skipping a post-break barrier.
                 smem_dirty.insert(sd0.begin(), sd0.end());
                 smem_xread.insert(sx0.begin(), sx0.end());
-                smem_dirty.insert(loop_smem.back().brk_d.begin(), loop_smem.back().brk_d.end());
-                smem_xread.insert(loop_smem.back().brk_x.begin(), loop_smem.back().brk_x.end());
-                loop_smem.pop_back();
+                smem_dirty.insert(cfg_scopes.back().brk_d.begin(), cfg_scopes.back().brk_d.end());
+                smem_xread.insert(cfg_scopes.back().brk_x.begin(), cfg_scopes.back().brk_x.end());
+                cfg_scopes.pop_back();
                 saw_varying_loop_jump = saved_lj;
                 if (vc) div_depth--;
                 return;
@@ -1077,37 +1277,48 @@ struct ParCheck {
                 }
                 bool saved_lj = saw_varying_loop_jump;
                 auto sd0 = smem_dirty, sx0 = smem_xread;
-                loop_smem.emplace_back();
+                cfg_scopes.push_back({ true, false, fl, false, {}, {}, {}, {} });
                 walk_cfg(fl->body);
-                smem_dirty.insert(loop_smem.back().cnt_d.begin(), loop_smem.back().cnt_d.end());
-                smem_xread.insert(loop_smem.back().cnt_x.begin(), loop_smem.back().cnt_x.end());
+                smem_dirty.insert(cfg_scopes.back().cnt_d.begin(), cfg_scopes.back().cnt_d.end());
+                smem_xread.insert(cfg_scopes.back().cnt_x.begin(), cfg_scopes.back().cnt_x.end());
                 if (!bad && (smem_dirty != sd0 || smem_xread != sx0)) walk_cfg(fl->body);
                 smem_dirty.insert(sd0.begin(), sd0.end());
                 smem_xread.insert(sx0.begin(), sx0.end());
-                smem_dirty.insert(loop_smem.back().brk_d.begin(), loop_smem.back().brk_d.end());
-                smem_xread.insert(loop_smem.back().brk_x.begin(), loop_smem.back().brk_x.end());
-                loop_smem.pop_back();
+                smem_dirty.insert(cfg_scopes.back().brk_d.begin(), cfg_scopes.back().brk_d.end());
+                smem_xread.insert(cfg_scopes.back().brk_x.begin(), cfg_scopes.back().brk_x.end());
+                cfg_scopes.pop_back();
                 saw_varying_loop_jump = saved_lj;
                 if (vc) div_depth--;
                 return;
             }
-            if (Is<Return>(n)) {
+            if (auto r = Is<Return>(n)) {
+                for (auto rv : r->vals) walk_cfg(rv);
                 if (div_depth > 0 || saw_varying_loop_jump) saw_varying_return = true;
                 return;
             }
-            if (Is<Break>(n)) {
-                if (div_depth > 0) saw_varying_loop_jump = true;
-                if (!loop_smem.empty()) {
-                    loop_smem.back().brk_d.insert(smem_dirty.begin(), smem_dirty.end());
-                    loop_smem.back().brk_x.insert(smem_xread.begin(), smem_xread.end());
+            if (auto br = Is<Break>(n)) {
+                if (br->val) walk_cfg(br->val);
+                for (int si = (int)cfg_scopes.size() - 1; si >= 0; si--) {
+                    if (br->pm_exit ? !cfg_scopes[si].pm_block : cfg_scopes[si].pm_block) continue;
+                    cfg_scopes[si].brk_d.insert(smem_dirty.begin(), smem_dirty.end());
+                    cfg_scopes[si].brk_x.insert(smem_xread.begin(), smem_xread.end());
+                    if (cfg_scopes[si].is_loop) {
+                        if (div_depth > 0) saw_varying_loop_jump = true;
+                    } else if (div_depth > 0 && !cfg_scopes[si].var_exit) {
+                        cfg_scopes[si].var_exit = true;
+                        div_depth++;
+                    }
+                    break;
                 }
                 return;
             }
             if (Is<Continue>(n)) {
                 if (div_depth > 0) saw_varying_loop_jump = true;
-                if (!loop_smem.empty()) {
-                    loop_smem.back().cnt_d.insert(smem_dirty.begin(), smem_dirty.end());
-                    loop_smem.back().cnt_x.insert(smem_xread.begin(), smem_xread.end());
+                for (int si = (int)cfg_scopes.size() - 1; si >= 0; si--) {
+                    if (!cfg_scopes[si].is_loop) continue;
+                    cfg_scopes[si].cnt_d.insert(smem_dirty.begin(), smem_dirty.end());
+                    cfg_scopes[si].cnt_x.insert(smem_xread.begin(), smem_xread.end());
+                    break;
                 }
                 return;
             }
@@ -1149,6 +1360,7 @@ struct ParCheck {
         function<void(Node *)> check_reads = [&](Node *n) {
             if (!n || bad) return;
             if (auto ie = Is<IfExpr>(n)) {
+                if (ie->lowered) { check_reads(ie->lowered); return; }
                 check_reads(ie->cond);
                 bool t0 = is_tid0_cond(ie->cond);
                 if (t0) r_tid0++;
@@ -1174,20 +1386,21 @@ struct ParCheck {
                 auto obj = ix->obj;
                 if (auto d = Is<Dot>(obj)) obj = d->obj;
                 if (auto id = Is<Ident>(obj); id && id->vdef) {
-                    if (atomic_params.count(id->vdef)) {
+                    auto base = resolve_slice_base(id->vdef);
+                    if (atomic_params.count(base)) {
                         Error(ix->line, cat("#gpu::kernel `", fn->sf->qname,
-                                            "`: buffer `", id->vdef->name,
+                                            "`: buffer `", base->name,
                                             "` uses GPU atomics; read it via `gpu::atomic_load_u64` / atomic intrinsics"));
                         return;
                     }
-                    auto it = written_param_kind.find(id->vdef);
+                    auto it = written_param_kind.find(base);
                     if (it != written_param_kind.end()) {
                         auto rk = classify_idx(ix->idx);
                         bool ok_read = (it->second != IK_ATOMIC_SLOT) && (rk == it->second) &&
                                        (it->second != IK_BID_X || r_tid0 > 0);
                         if (!ok_read) {
                             Error(ix->line, cat("#gpu::kernel `", fn->sf->qname,
-                                                "`: output buffer `", id->vdef->name,
+                                                "`: output buffer `", base->name,
                                                 "` is written by the kernel and may only be read at the thread's own index"));
                             return;
                         }

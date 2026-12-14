@@ -3580,7 +3580,20 @@ struct Ast {
         if (!sf || sf->ns != "gpu") return false;
         return sf->name == "atomic_cas_u64" || sf->name == "atomic_cas_u32" ||
                sf->name == "atomic_add_u32" || sf->name == "atomic_or_u32" ||
-               sf->name == "atomic_load_u64";
+               sf->name == "atomic_load_u64" || sf->name == "warp_alloc_u32";
+    }
+
+    static bool IsGpuUnitEnum(const TypeExpr *t) {
+        if (!t || t->kind != TY_ENUM || !t->enu || !t->enu->en || t->enu->varmode ||
+            t->enu->en->variants.empty()) return false;
+        for (auto &v : t->enu->en->variants)
+            if (v.has_payload || !v.fields.empty()) return false;
+        return true;
+    }
+
+    static int GpuUnitEnumBytes(const TypeExpr *t) {
+        return (t && t->kind == TY_ENUM && t->enu && t->enu->en &&
+                t->enu->en->variants.size() > 256) ? 2 : 1;
     }
 
     static bool IsSharedTileType(const TypeExpr *t, TypeExpr **elem_out = nullptr, int64_t *n_out = nullptr) {
@@ -4235,6 +4248,7 @@ struct Ast {
         string host_os = os;
         string host_arch = arch;
         bool debug = false;
+        bool release = false;
     } target;
 
     TypeExpr *NewConstValType(Node *val, TypeExpr *valtype, Line l) {

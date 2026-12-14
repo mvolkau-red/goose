@@ -355,6 +355,7 @@ struct Parser {
             if (id->name == "HOST_OS") return { ParseConstVal::STR, false, 0, false, ast.target.host_os };
             if (id->name == "HOST_ARCH") return { ParseConstVal::STR, false, 0, false, ast.target.host_arch };
             if (id->name == "BUILD_DEBUG") return { ParseConstVal::BOOL, ast.target.debug, 0, false, {} };
+            if (id->name == "BUILD_RELEASE") return { ParseConstVal::BOOL, ast.target.release, 0, false, {} };
             if (auto g = ast.LookupGlobal(id->name, id->ns); g && !g->isvar && g->inits.size() == 1)
                 return EvalParseConstNode(g->inits[0], depth + 1);
             return {};
@@ -413,7 +414,7 @@ struct Parser {
     bool EvalParseConstCond(Node *cond) {
         auto v = EvalParseConstNode(cond);
         if (v.kind != ParseConstVal::BOOL)
-            Error("file/struct const if condition must evaluate to a bool constant (TARGET_OS, TARGET_ARCH, TARGET_PTR_BITS, HOST_*, BUILD_DEBUG, or file consts)");
+            Error("file/struct const if condition must evaluate to a bool constant (TARGET_OS, TARGET_ARCH, TARGET_PTR_BITS, HOST_*, BUILD_DEBUG, BUILD_RELEASE, or file consts)");
         return v.b;
     }
 

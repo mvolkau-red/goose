@@ -67,6 +67,17 @@ fn atomic_or_u32(buf: u32[:], idx: u32, val: u32) -> u32 {
 }
 fn atomic_load_u64(buf: const u64[:], idx: u32) -> u64 = buf[idx]
 
+// Warp-level collective intrinsics (PTX 6.0 `vote.sync.ballot.b32`, `%laneid`, and 1-atomic/warp
+// compacted slot allocation `warp_alloc_u32`; CPU single-lane fallbacks for twin verification).
+pure fn warp_ballot(pred: bool) -> u32 = if pred { 1 } else { 0 }
+pure fn warp_lane() -> u32 = 0
+fn warp_alloc_u32(buf: u32[:], idx: u32, active: bool) -> u32 {
+    if !active { return 0xffffffff }
+    let old = buf[idx]
+    buf[idx] = old + 1
+    return old
+}
+
 // Linear GPU handles (enforced statically at compile time: no VRAM leaks, no unawaited DMA).
 sealed struct DeviceContext {
     dev:         i32,

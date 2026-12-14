@@ -321,3 +321,95 @@ fn assert_layout(struct_name: const u8[:], max_size: i64, want_align: i64 = 0) {
     }
     check_error("<checks>", 1, str("struct `", struct_name, "` not found in decl_layouts()"));
 }
+
+// 11. Stage 2 Dogfood Stdlib API Coverage Matrix: reports how many imported stdlib functions
+//     are transitively exercised from non-stdlib program code (optionally gated by `min_pct`).
+fn stdlib_coverage(module_filter: const u8[:] = "", min_pct: i64 = 0) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let edges = decl_call_edges();
+    let nf = fns.len;
+
+    // Build flat CSR adjacency over `decl_call_edges` for O(V + E) transitive BFS.
+    var deg: i64[>..] = [];
+    deg.resize(nf, 0);
+    for e in edges {
+        if e.caller >= 0 && e.caller < nf && e.callee >= 0 && e.callee < nf {
+            deg[e.caller] += 1;
+        }
+    }
+    var head: i64[>..] = [];
+    head.resize(nf + 1, 0);
+    for i in 0..nf { head[i + 1] = head[i] + deg[i]; }
+    var fill: i64[>..] = [];
+    for i in 0..nf { fill.push(head[i]); }
+    var adj: i64[>..] = [];
+    adj.resize(head[nf], 0);
+    for e in edges {
+        if e.caller >= 0 && e.caller < nf && e.callee >= 0 && e.callee < nf {
+            let p = fill[e.caller];
+            adj[p] = e.callee;
+            fill[e.caller] = p + 1;
+        }
+    }
+
+    var reached: bool[>..] = [];
+    reached.resize(nf, false);
+    var q: i64[>..] = [];
+    for i in 0..nf {
+        if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) == 0 {
+            reached[i] = true;
+            q.push(i);
+        }
+    }
+    var qh: i64 = 0;
+    while qh < q.len {
+        let u = q[qh];
+        qh += 1;
+        for ei in head[u]..head[u + 1] {
+            let v = adj[ei];
+            if !reached[v] {
+                reached[v] = true;
+                q.push(v);
+            }
+        }
+    }
+
+    var total: i64 = 0;
+    var hit: i64 = 0;
+    var unhit_sample: u8[>..] = [];
+    var unhit_shown: i64 = 0;
+    for i in 0..nf {
+        if i >= locs.len || (locs[i].flags & FN_LOC_STDLIB) == 0 { continue; }
+        let file = decl_str(pool, locs[i].file);
+        if module_filter.len > 0 && !path_contains(file, module_filter) { continue; }
+        let nm = decl_str(pool, fns[i].name);
+        let bn = base_name(nm);
+        if bn.len >= 2 && bn[0] == '_' && bn[1] == '_' { continue; }
+        total += 1;
+        if reached[i] {
+            hit += 1;
+        } else if unhit_shown < 8 {
+            if unhit_shown > 0 { unhit_sample.append(", "); }
+            unhit_sample.append(nm);
+            unhit_shown += 1;
+        }
+    }
+    if total == 0 {
+        if module_filter.len > 0 || min_pct > 0 {
+            check_error("<stdlib-coverage>", 1,
+                        str("stdlib_coverage matched 0 stdlib functions (filter=`", module_filter, "`)"));
+        }
+        return;
+    }
+    let pct: i64 = (hit * 100) / total;
+    if min_pct > 0 && pct < min_pct {
+        check_error("<stdlib-coverage>", 1,
+                    str("stdlib coverage ", hit, "/", total, " (", pct, "%) below minimum ", min_pct,
+                        "% (filter=`", module_filter, "`, sample unhit: ", unhit_sample[..], ")"));
+    } else if min_pct <= 0 {
+        check_note("<stdlib-coverage>", 1,
+                   str("stdlib coverage ", hit, "/", total, " (", pct, "%) (filter=`", module_filter, "`)"));
+    }
+}
