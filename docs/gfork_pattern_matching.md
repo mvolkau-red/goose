@@ -16,6 +16,13 @@ To avoid surprising gaps across language constructs while keeping zero hidden ru
 2. **Refutable Matching** (*may fail at runtime and branch — exhaustiveness or fallback checked*):
    - Enum variants (`Shape.Circle c`, `.Some(v)`), integer/bool literals & ranges (`1..10`, `1..=10`), byte-slice string patterns (`"/lots/${id: i64}"`), dynamic slices (`[head, ..tail]`), binary bitstrings (`#bits`), inline `#extract`, and `#match_expansion`.
    - **Target Parity**: Works across **all refutable sites** — `match`, `expr is Pat` (`if x is Pat`, `guard x is Pat else`), and **Case Functions** (closed-enum tag dispatch — see §3 for why arbitrary runtime value/string clauses stay in `match`/`#match_expansion` rather than cross-file overload resolution).
+3. **Orthogonal Recursive Composition (One `Pat` Grammar, One `CheckPat` Pass)**:
+   - Every pattern slot — inside enum payloads, struct fields, slice elements, `#bits` payloads, `#extract` outputs, **and interpolated string captures (`"${pat: ExtractorOrType}"`)** — accepts **any deeper pattern** recursively!
+   - Examples that work automatically with zero special cases:
+     - String → deeper struct/slice/range: `"/events/${Date { y: 2026, m, d }: parse_date}"`, `"/lots/${1..=100: i64}/bid"`, `"/path/${[head, ..rest]: split('/')}"`.
+     - Struct / Slice / `#bits` → deeper string/struct/range: `Req { method: .POST, path: "/lots/${id: i64}/bid" }`, `["--port", "${p: 1024..=65535}", ..rest]`, `#bits(kind: u8 as FrameKind.Data, len: u16be, body: bytes(len) is "/rpc/${op}")`.
+     - Nested Case-Function header destructuring: `fn render(Shape.Rect { origin: Point { x, y }, size: [w, h] })`.
+     - Compiler simplicity win (`/ponytails`): one recursive `Pat` AST + one `CheckPat` lowering pass is *smaller* and cleaner than separate flat matchers, and enforces `linear`/`&`/BCE/Z3 uniformly at every depth.
 
 ---
 
@@ -32,7 +39,7 @@ Legend: **✅ Supported** · **🟡 Partial** · **⬜ Planned (Stage 32D / 34�
 | **Arm Guards (`if cond`) & `#for`/`#if` Arms** | ✅ | 🟡 *(via `&& cond`)* | 🚫 *(not total tag table)* | 🚫 | 🚫 | 🚫 | `parser.h:3436-3442`; `#for` expands variants/arms at comptime. |
 | **Struct & Anonymous Record (`S { a, b, .. }`, `.{ a, b }`)** | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D: `E.V { a, b }`)* | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D)* | Irrefutable when fields have no literal sub-patterns; refutable (`S { a: 0, b }`) in `match`/`is` only. |
 | **Newtype / Tuple Struct (`Kr(v)`)** | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D)* | Single-field unwrap (irrefutable) or nested literal check (refutable in `match`/`is`). |
-| **Nested Patterns (`Some(Article { slug, .. })`)** | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D: payload destructure)* | ⬜ *(32D: irrefutable)* | ⬜ *(32D: irrefutable)* | ⬜ *(32D: irrefutable)* | Currently 1-level only; 32D enables arbitrary nesting with full `byref`/linearity/BCE parity. |
+| **Nested & Composed Patterns (`Some(S { p: "/a/${[h, ..t]: split('/')}" })`)** | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D: nested irrefutable payload)* | ⬜ *(32D: nested irrefutable)* | ⬜ *(32D: nested irrefutable)* | ⬜ *(32D: nested irrefutable)* | One unified recursive `Pat` AST + `CheckPat` pass: arbitrary nesting across enums, structs, slices, `StrPat` `${pat: Extractor}`, `#bits`, and `#extract` with full `byref`/linearity/BCE/Z3 parity. |
 | **Fixed-Size Array (`[a, b]`)** | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D)* | ⬜ *(32D)* | Exact length statically known ⇒ irrefutable across all 6 sites (0 bounds checks). |
 | **Dynamic Slice (`[a, "--f", v, ..rest]`)** | ⬜ *(32D)* | ⬜ *(32D)* | 🚫 *(refutable)* | 🚫 *(refutable)* | 🚫 *(refutable)* | 🚫 *(refutable)* | Length-checked once per arm; BCE/Z3 prove 0 element bounds checks. |
 | **Binary / Bitstring (`#bits(...)`)** | ⬜ *(32D)* | ⬜ *(32D)* | 🚫 *(refutable)* | 🚫 *(refutable)* | 🚫 *(refutable)* | 🚫 *(refutable)* | Lowers to single bounds check + `load_be16`/`load_le64` bitmask ops (WAL, HTTP/2, Zstd, ELF). |

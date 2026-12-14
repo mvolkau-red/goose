@@ -74,6 +74,38 @@ Any pattern that **always matches statically** (`Struct { a, b, .. }`, `.{ a, b 
 - **Case Functions (Spec §8.2)** gain **multi-position enum dispatch** (`fn collide(a: Shape.Circle, b: Shape.Rect)` → compiled 2D tag table `tag_a * N + tag_b` with full exhaustiveness, 0 vtables) alongside irrefutable payload destructuring in headers!
 - **Why refutable value/string/slice clauses stay OUT of cross-file function overloading**: Goose overload resolution is statically type-directed (or closed-enum tag tables). Allowing arbitrary runtime value/string/slice clauses across files breaks O(1) prefix-trie fusion and introduces fragile import-order precedence bugs. Central `match` (or `#match_expansion`) handles those cleanly and exhaustively in one place.
 
+### 3.3 Orthogonal Recursive Composition (One `Pat` Grammar, One `CheckPat` Lowering)
+Instead of hardcoding flat special cases (where string captures only bind a bare identifier and structs cannot contain string/slice patterns), **every pattern slot in Gfork is recursively a full `Pat`** lowered by one unified `CheckPat(val, pat)` compiler pass:
+
+```goose
+// 1. Interpolated string -> deeper struct, slice, range, or enum pattern on the spot:
+match path {
+    "/events/${Date { y: 2026, m, d }: parse_date}" => list_day(m, d)
+    "/files/${[dir, ..rest]: split('/')}"           => serve_tree(dir, rest)
+    "/lots/${id: 1..=10000}/bid"                    => bid_active(id)
+    _                                               => not_found()
+}
+
+// 2. Struct / Slice / Binary #bits -> deeper StrPat, Struct, Range, Enum:
+match argv {
+    ["--bind", "${host}:${port: 1..=65535}", ..rest] => run_server(host, port, rest)
+    ["-o", out, ..rest]                              => set_out(out, rest)
+    _                                                => usage()
+}
+
+match req {
+    Req { method: .POST, path: "/lots/${id: i64}/bid", auth: .Some(User { id: uid, active: true, .. }) } =>
+        post_bid(id, uid)
+    _ => reject()
+}
+
+// 3. Nested irrefutable destructuring in Case Functions, fn, let, for:
+fn render(Shape.Rect { origin: Point { x, y }, size: [w, h] }) = ...
+```
+
+- **Why this is *simpler*, not heavier (`/ponytails`)**: One recursive `Pat` AST + one `CheckPat` pass replaces 5 separate flat matchers, guarantees zero arbitrary "works here but not inside `${...}` or inside a struct/slice" surprises, and propagates `linear`, `&`, BCE, and Z3 proofs uniformly at every nesting level.
+- **Note on `${pat: ExtractorOrType}`**: When `pat` is a bare identifier (`"${id: i64}"`), it binds `id` directly (90% case); when `pat` is a deeper pattern (`"${Date { y: 2026, m, d }: parse_date}"` or `"${[head, ..tail]: split('/')}"`), the extracted value is immediately matched against `pat` before the arm commits (backtracking cleanly to the next arm if the inner pattern fails!).
+
 ---
 
 ## 4. Zero-Overhead Extensible Pattern Matching for ANY Data Structure (Jai `for_expansion` Analogy)
