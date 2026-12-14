@@ -157,3 +157,28 @@ With the main agent completing **Stage 32C** and about to enter **Phase 33 (Jeps
 | --- | --- | --- | --- |
 | **Stage 32D (Right after 32C, BEFORE Phase 33!)** | **Core Engine + Parity + Extensibility**:<br>1. Multi-scrutinee `match a, b` + multi-arg Case Functions (`fn f(E1.A, E2.B)`).<br>2. O(1) length-switch + prefix-trie + `load_le64` `StrPat` codegen + `${name}`/`${_}`/typed `${id: T}` captures + shadowed-arm warnings.<br>3. Struct, `.{...}`, newtype, nested, fixed-array, & dynamic-slice patterns with **6-site irrefutable parity** (`match`, `is`, `let`/`var`, `for`, `fn`/Case-Fn params, closures).<br>4. Inline `#extract` + Jai-style `#match_expansion` + `#bits` binary frame matcher. | - **Phase 33** immediately uses `match state, ev` + struct/slice patterns in `SimBlockDev`, `linearize.goose`, `elle.goose`.<br>- **Phase 34A** immediately uses `#bits` for `GforkCore` 4 KiB superblocks & CRC32C WAL frames, and multi-dispatch `match`/Case Fns for VSR-lite (`@spec` 1:1).<br>- **Phase 34C** immediately uses central O(1) `match r.method(), r.path()` in `examples/live_auction.goose`, `examples/live_grid.goose`, and `bench/fourneau/server.goose` (retiring `dispatch.goose` route codegen!). | **Win**: Unifies routing, binary parsing, CLI args, state machines, and custom DS matching at O(1)/zero-alloc speed before writing 5,000+ LOC of Phases 33–35.<br>**Cost**: ~850–950 LOC across `src/{ast,parser,typecheck*,codegen_nodes,dump,format}.h` + `tree-sitter` + `format.py`, 0 new reserved keywords. |
 | **Phase 34C / 35B** | **Eve-Style Relational Patterns & Auto Read-Set Derivation** over `GforkRecords` / `GforkColumns` | Pure-`stdlib/` `#match_expansion` compiling declarative joins to SwissTable/`soa`/`#gpu::kernel` + auto-deriving WAL watch read-sets for Datastar `UI = f(state)`. | **Win**: Eve's unified DB+UI model at `-O3`/GPU speed.<br>**Cost**: Pure stdlib (`0` extra compiler complexity). |
+
+---
+
+## 7. GPU Pattern Matching (`#gpu::kernel` — Mechanical Sympathy, Break-Even & 6 Engines)
+
+Grounded in our measured GTX 1050 Ti (`sm_61`, `112 GB/s` GDDR5 peak, `49,152 B` SMEM/block, `~2–4 GB/s` PCIe) baselines in [docs/benchmarks.md](../benchmarks.md) (`98.9 GB/s` SAXPY, `83.2 GB/s` Z3 `@monoid` reduce, `94.90 Mstates/s` / `50.5–61.9×` GPU Exact BFS):
+
+### 7.1 Honest PCIe & Warp-Divergence Break-Even Rule
+- **Keep on CPU AVX2 (`12–16 GB/s`)**: Single-request HTTP routing, small host-RAM files (`< 4–16 MB`), pointer-chasing ASTs, and backtracking regex (PCIe transfer is slower than CPU AVX2).
+- **GPU wins huge (`4–60×`)** whenever data is **VRAM-resident** (`GforkColumns` `GpuColCache`, `gpu_bfs.goose` seen-table/frontiers), **compute-per-byte is high** (multi-pattern DFA, multi-hop graph/relational joins, multi-step BFS/VOPR), or **output is tiny** (`@monoid` scalar/histogram, sparse hit indices, or failing VOPR seed).
+
+### 7.2 Six High-Leverage GPU Pattern Engines (All Z3-Proved Abortfree + Race-Free)
+1. **Branchless Columnar Filtering (`GforkColumns`, 60–90 GB/s)**: Pure value-returning `match` arms over `soa struct` rows lower to predicated PTX (`setp`/`selp`, 0 warp divergence) feeding directly into our `83.2 GB/s` Z3 `@monoid` SMEM tree reduction.
+2. **Bit-Packed State-Machine Patterns (`#bits` + `match` in GPU Exact BFS & GPU VOPR)**: Replaces manual `u64` bit-twiddling with declarative `@spec` / VOPR transition patterns compiled to branchless register shifts inside `gpu_bfs.goose` (`94.9+ Mstates/s`) and Phase 33C's `2,048–16,384`-seed parallel GPU VOPR.
+3. **Zero-Divergence SMEM DFA / Multi-Pattern String & Regex (`#match_expansion` → `SharedTile`)**: Equivalence-class compressed 256–512-state DFAs / Aho-Corasick tries fit in **8–16 KiB** of 1-cycle `SharedTile<u8, N>` (`state = smem_dfa[state * K + class_lut[byte]]` — zero divergence across all 32 warp lanes!) for VRAM log/column regex & multi-literal filtering.
+4. **Parallel Binary `#bits` Page / Frame Scrubbing**: Coalesced `load_le32`/`load_le64` bitfield validation across tens of thousands of fixed-stride 4 KiB `GforkCore` pages / WAL sectors / telemetry frames.
+5. **Eve / Datalog Relational Joins & Subgraph Patterns (CSR / `soa` WCOJ)**: Warp-cooperative sorted-list intersection & hash-joins over VRAM-resident CSR/SoA tables (`Edge(a,b), Edge(b,c), Edge(c,a)` or multi-table OLAP joins — **10–50×** vs CPU).
+6. **GPU Relational E-Matching (`stdlib/egraph.goose`, POPL 2022 style)**: Compiles algebraic rewrite patterns into relational joins over flat SoA e-node tables (`op`, `child0`, `child1`, `eclass`) for sub-millisecond equality saturation.
+
+### 7.3 Two Tiny PTX Primitives Unlocking All Six Engines (Wins / Cost)
+
+| Primitive | Phase | Exact Lowering (`src/gpu_emit.h` + `stdlib/gpu.goose`) | Wins | Cost |
+| --- | --- | --- | --- | --- |
+| **`gpu::warp_ballot(pred: bool) -> u32`** | **33C / 35B** | PTX 6.0 `vote.ballot.sync.b32` + `popc.b32` for intra-warp stream compaction (1 `atomic_add_u32` per 32-thread warp instead of 32). | **3–10× faster** sparse hit compaction across `GforkColumns` filters, GPU DFA hits, relational joins, AND speeds up `gpu_bfs.goose` frontier append! | ~30 LOC in `src/gpu_emit.h` + `stdlib/gpu.goose`; 0 new keywords. |
+| **Branchless GPU `match` & `#bits` Lowering** | **33C** | Lowers pure scalar `match` arms (enum tags, ranges, `#bits` unpacks) inside `#gpu::kernel` to predicated `setp`/`selp` + `.const`/`SharedTile` LUTs. | Zero warp-divergence cliff; identical pattern syntax on CPU & GPU for VOPR, Exact BFS, and `GforkColumns`. | ~80 LOC in `src/gpu_emit.h` reusing Stage 32D's unified `Pat` lowering. |
