@@ -322,6 +322,31 @@ fn assert_layout(struct_name: const u8[:], max_size: i64, want_align: i64 = 0) {
     check_error("<checks>", 1, str("struct `", struct_name, "` not found in decl_layouts()"));
 }
 
+// Shared O(V + E) flat CSR adjacency builder over `decl_call_edges`.
+fn build_call_csr(nf: i64, edges: const CallEdgeRow[:], head: i64[>..]&, adj: i64[>..]&) {
+    var deg: i64[>..] = [];
+    deg.resize(nf, 0);
+    for e in edges {
+        if e.caller >= 0 && e.caller < nf && e.callee >= 0 && e.callee < nf {
+            deg[e.caller] += 1;
+        }
+    }
+    head.clear();
+    head.resize(nf + 1, 0);
+    for i in 0..nf { head[i + 1] = head[i] + deg[i]; }
+    var fill: i64[>..] = [];
+    for i in 0..nf { fill.push(head[i]); }
+    adj.clear();
+    adj.resize(head[nf], 0);
+    for e in edges {
+        if e.caller >= 0 && e.caller < nf && e.callee >= 0 && e.callee < nf {
+            let p = fill[e.caller];
+            adj[p] = e.callee;
+            fill[e.caller] = p + 1;
+        }
+    }
+}
+
 // 11. Stage 2 Dogfood Stdlib API Coverage Matrix: reports how many imported stdlib functions
 //     are transitively exercised from non-stdlib program code (optionally gated by `min_pct`).
 fn stdlib_coverage(module_filter: const u8[:] = "", min_pct: i64 = 0) {
@@ -331,28 +356,9 @@ fn stdlib_coverage(module_filter: const u8[:] = "", min_pct: i64 = 0) {
     let edges = decl_call_edges();
     let nf = fns.len;
 
-    // Build flat CSR adjacency over `decl_call_edges` for O(V + E) transitive BFS.
-    var deg: i64[>..] = [];
-    deg.resize(nf, 0);
-    for e in edges {
-        if e.caller >= 0 && e.caller < nf && e.callee >= 0 && e.callee < nf {
-            deg[e.caller] += 1;
-        }
-    }
     var head: i64[>..] = [];
-    head.resize(nf + 1, 0);
-    for i in 0..nf { head[i + 1] = head[i] + deg[i]; }
-    var fill: i64[>..] = [];
-    for i in 0..nf { fill.push(head[i]); }
     var adj: i64[>..] = [];
-    adj.resize(head[nf], 0);
-    for e in edges {
-        if e.caller >= 0 && e.caller < nf && e.callee >= 0 && e.callee < nf {
-            let p = fill[e.caller];
-            adj[p] = e.callee;
-            fill[e.caller] = p + 1;
-        }
-    }
+    build_call_csr(nf, edges[..], head, adj);
 
     var reached: bool[>..] = [];
     reached.resize(nf, false);
@@ -411,5 +417,143 @@ fn stdlib_coverage(module_filter: const u8[:] = "", min_pct: i64 = 0) {
     } else if min_pct <= 0 {
         check_note("<stdlib-coverage>", 1,
                    str("stdlib coverage ", hit, "/", total, " (", pct, "%) (filter=`", module_filter, "`)"));
+    }
+}
+
+// 12. Deterministic simulation effect gate (M2 preset): fail-closed gate forbidding
+//     non-pure externs (OS I/O, clock, entropy, io_ring, tcp, sqlite, FFI), thread fns,
+//     and concurrency/process builtins inside sim modules or `@<note_name>` functions.
+pure fn is_sim_allowed_extern(cname: const u8[:]) -> bool {
+    if cname == "gs_mul_wide" || cname == "gs_add_carry" || cname == "gs_sub_borrow" { return true; }
+    if cname == "gs_find_any" || cname == "gs_byte_mask64" || cname == "gs_byte_set_pair" { return true; }
+    if cname == "frexp" || cname == "ldexp" || cname == "gs_f64_digits" || cname == "gs_lut16" { return true; }
+    if starts_with(cname, "gs_slice_pool_") || starts_with(cname, "gs_ct_") { return true; }
+    return false;
+}
+
+pure fn is_sim_forbidden_builtin(tgt: const u8[:]) -> bool {
+    if starts_with(tgt, "thread_spawn:") || tgt == "thread_wait" || tgt == "hardware_threads" || tgt == "exit" {
+        return true;
+    }
+    if starts_with(tgt, "mput:") || tgt == "mput_all" || starts_with(tgt, "mget:") || starts_with(tgt, "mpoll:") {
+        return true;
+    }
+    if starts_with(tgt, "qput:") || tgt == "qget" || tgt == "qpoll" || tgt == "qlimit" { return true; }
+    return false;
+}
+
+fn forbid_os_io_in_sim(file_substr: const u8[:] = "", note_name: const u8[:] = "sim") {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let effs = decl_effects();
+    let edges = decl_call_edges();
+    let nodes = decl_body_nodes();
+    let nf = fns.len;
+
+    // Identify functions in simulation scope (by file filter, `@<note_name>`, or typed note).
+    var in_sim: bool[>..] = [];
+    in_sim.resize(nf, false);
+    if file_substr.len > 0 {
+        for i in 0..nf {
+            if i >= locs.len || (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+            if path_contains(decl_str(pool, locs[i].file), file_substr) {
+                in_sim[i] = true;
+            }
+        }
+    }
+    if note_name.len > 0 {
+        var owners: (const u8[:])[>..] = [];
+        for n in decl_notes() {
+            if decl_str(pool, n.name) == note_name {
+                let ow = decl_str(pool, n.owner);
+                if ow.len > 0 { owners.push(ow); }
+            }
+        }
+        for nv in decl_note_vals() {
+            if decl_str(pool, nv.type_name) == note_name {
+                let ow = decl_str(pool, nv.owner);
+                if ow.len > 0 { owners.push(ow); }
+            }
+        }
+        for owner in owners {
+            for i in 0..nf {
+                if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+                if decl_str(pool, fns[i].name) == owner { in_sim[i] = true; }
+            }
+        }
+    }
+
+    // Mark every function that directly has a forbidden non-pure extern, thread fn, or concurrency builtin.
+    var bad_eff: i64[>..] = [];
+    bad_eff.resize(nf, -1); // >= 0: index into `effs`
+    var bad_node: i64[>..] = [];
+    bad_node.resize(nf, -1); // >= 0: index into `nodes`
+    for ei in 0..effs.len {
+        let ef = effs[ei];
+        if ef.fn_ < 0 || ef.fn_ >= nf { continue; }
+        let det = decl_str(pool, ef.detail);
+        if ef.kind == EFFECT_THREAD {
+            if bad_eff[ef.fn_] < 0 { bad_eff[ef.fn_] = ei; }
+        } else if ef.kind == EFFECT_EXTERN {
+            if (fns[ef.fn_].flags & DECL_PURE) == 0 && !is_sim_allowed_extern(det) {
+                if bad_eff[ef.fn_] < 0 { bad_eff[ef.fn_] = ei; }
+            }
+        }
+    }
+    for ni in 0..nodes.len {
+        let bn = nodes[ni];
+        if bn.kind != 1 || bn.fn_ < 0 || bn.fn_ >= nf { continue; }
+        if is_sim_forbidden_builtin(decl_str(pool, bn.target)) {
+            if bad_node[bn.fn_] < 0 { bad_node[bn.fn_] = ni; }
+        }
+    }
+
+    var head: i64[>..] = [];
+    var adj: i64[>..] = [];
+    build_call_csr(nf, edges[..], head, adj);
+
+    var seen: i64[>..] = [];
+    seen.resize(nf, -1);
+    var q: i64[>..] = [];
+    for root in 0..nf {
+        if !in_sim[root] { continue; }
+        q.clear();
+        q.push(root);
+        seen[root] = root;
+        var qh: i64 = 0;
+        var hit_eff: i64 = -1;
+        var hit_node: i64 = -1;
+        var hit_fn: i64 = -1;
+        while qh < q.len {
+            let u = q[qh];
+            qh += 1;
+            if bad_eff[u] >= 0 {
+                hit_eff = bad_eff[u];
+                hit_fn = u;
+                break;
+            }
+            if bad_node[u] >= 0 {
+                hit_node = bad_node[u];
+                hit_fn = u;
+                break;
+            }
+            for ei in head[u]..head[u + 1] {
+                let v = adj[ei];
+                if seen[v] != root {
+                    seen[v] = root;
+                    q.push(v);
+                }
+            }
+        }
+        if hit_eff >= 0 || hit_node >= 0 {
+            let rfile = if root < locs.len { decl_str(pool, locs[root].file) } else { "<sim>" };
+            let rline = if root < locs.len { locs[root].line } else { 1 };
+            let detail = if hit_eff >= 0 { decl_str(pool, effs[hit_eff].detail) } else { decl_str(pool, nodes[hit_node].target) };
+            check_error(rfile, rline,
+                        str("non-deterministic OS I/O/clock/thread escape in sim fn `",
+                            decl_str(pool, fns[root].name), "` reaching `",
+                            decl_str(pool, fns[hit_fn].name), "` (", detail, ")"));
+        }
     }
 }

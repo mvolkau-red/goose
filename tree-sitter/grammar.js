@@ -265,7 +265,7 @@ module.exports = grammar({
 
     // `#insert #run f(args);` at file scope: the program f runs at compile
     // time, and the text it emits is declarations of this file.
-    insert_declaration: $ => seq('#', 'insert', '#', 'run', field('call', $._expression), ';'),
+    insert_declaration: $ => seq('#', 'insert', optional(seq('(', 'whole_program', ')')), '#', 'run', field('call', $._expression), ';'),
 
     // `name`, `ns::name`, or `::name`.
     scoped_identifier: $ => prec(1, seq(

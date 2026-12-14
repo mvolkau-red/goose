@@ -7,9 +7,18 @@
 namespace goose {
 
 vector<Import> ParseFileTop(Ast &ast, const string &filename, const string &source, int fileidx,
-                            function<int(const string &, string, Line)> addsource) {
+                            function<int(const string &, string, Line)> addsource,
+                            string_view filens,
+                            const unordered_map<string_view, string_view> *nsaliases,
+                            bool is_sub) {
     Parser parser(ast, filename, source, fileidx);
     parser.addsource = std::move(addsource);
+    if (is_sub) {
+        parser.is_sub_parser = true;
+        parser.filens = filens;
+        if (nsaliases) parser.nsaliases = *nsaliases;
+        parser.declseen = true;
+    }
     parser.ParseTop();
     return std::move(parser.imports);
 }

@@ -1,0 +1,1863 @@
+// Phase 34A1: Single-Node Verified `GforkCore` Storage Substrate.
+//
+// Combines:
+//   - Double-buffered 4 KiB A/B superblocks + CRC32C + `O_DIRECT` + parent-dir `fsync`
+//   - Zero-overhead static dispatch across `storage_sim::SimBlockDev` and `storage_sim::DirectIoRing`
+//   - Per-worker lock-free SPSC WAL rings + CRC32C hash-chained group-commit WAL (`#bits` codec)
+//   - FASTER/WiscKey 3-Zone Hybrid Log (`sealed struct HybridLogBounds`: Hot -> Warm -> Cold `O_DIRECT`
+//     BLAKE3-256 immutable segments — NEVER `mmap` cold DB files!)
+//   - Shared flat zero-allocation KV byte arena + short-lived MVCC epoch reclamation
+//   - BLAKE3-256 content-addressed online incremental snapshots + continuous WAL archiving + PITR
+//   - Unified Reactive WAL Watch (`CommitNotice` + two-tier `>16`-key overflow filter + `sealed struct SubRingState`),
+//     transactional named `_cursors/<group>` with `max_lag_lsn`/`max_lag_ms` bounds, and unpinned
+//     temporal `snap_as_of(lsn)` (never pins Hot/Warm MVCC epochs)
+//   - Native `@spec::model` formal verification (`GforkHybridLogSpec` & `GforkWatchSpec`)
+import std, os, sim, storage_sim, blake3, trace_ir, spec;
+
+namespace gfork_core;
+
+const PAGE_SIZE:        i64 = 4096;
+const SB_SLOT_A_OFF:    i64 = 0;
+const SB_SLOT_B_OFF:    i64 = 4096;
+const WAL_START_OFF:    i64 = 8192;
+const DEFAULT_WAL_ZONE: i64 = 131072; // 128 KiB (32 pages)
+const DEFAULT_DISK_CAP: i64 = 524288; // 512 KiB default sim/test image
+const WORKER_RING_CAP:  i64 = 64;     // Power-of-2 per-worker SPSC ring capacity
+
+const SB_MAGIC:       u32 = 0x47465342; // "GFSB"
+const SB_VERSION:     u32 = 1;
+const SB_SEG_BYTES:   i64 = 72;
+const SB_MAX_SEGS:    i64 = 50; // 60 + 50*72 = 3660 <= 4096
+
+const WAL_PAGE_MAGIC: u32 = 0x47465750; // "GFWP"
+const WAL_PAGE_HDR:   i64 = 16;
+const WAL_REC_MAGIC:  u32 = 0x47465746; // "GFWF"
+const WAL_REC_HDR:    i64 = 36;
+
+const COLD_SEG_MAGIC: u32 = 0x47464353; // "GFCS"
+const COLD_SEG_HDR:   i64 = 24;
+
+const OP_PUT:            u8 = 1;
+const OP_DEL:            u8 = 2;
+const OP_CURSOR_ADVANCE: u8 = 3;
+const CURSOR_TABLE_ID:   u8 = 63; // Reserved internal table id for `_cursors/<group>`.
+
+const BLOOM_OVERFLOW_THRESHOLD: i64 = 16;
+const BLOOM_OVERFLOW_SENTINEL:  u64 = 18446744073709551615;
+const U64_MAX:                  u64 = 18446744073709551615;
+
+// ============================================================================
+// 1. Sealed Invariants & Core Types
+// ============================================================================
+
+// FASTER/WiscKey 3-Zone Hybrid Log monotonic boundary invariant:
+//   flushed <= head <= ro <= tail
+//   - (ro, tail]  : Hot Mutable RAM
+//   - (head, ro]  : Warm Read-Only Immutable RAM
+//   - [1, head]   : Cold O_DIRECT BLAKE3-256 segments (durable <= flushed)
+sealed struct HybridLogBounds invariant self.flushed <= self.head && self.head <= self.ro && self.ro <= self.tail {
+    flushed: u64 = 0,
+    head:    u64 = 0,
+    ro:      u64 = 0,
+    tail:    u64 = 0,
+}
+
+fn bounds_advance_tail(b: HybridLogBounds&, new_tail: u64) -> bool {
+    if new_tail < b.tail { return false; }
+    b = HybridLogBounds { flushed: b.flushed, head: b.head, ro: b.ro, tail: new_tail };
+    return true;
+}
+
+fn bounds_freeze_warm(b: HybridLogBounds&) {
+    b = HybridLogBounds { flushed: b.flushed, head: b.head, ro: b.tail, tail: b.tail };
+}
+
+fn bounds_flush_cold(b: HybridLogBounds&, new_head: u64) -> bool {
+    if new_head < b.head || new_head > b.ro { return false; }
+    b = HybridLogBounds { flushed: new_head, head: new_head, ro: b.ro, tail: b.tail };
+    return true;
+}
+
+// On recovery, replayed WAL records (`flushed_lsn < lsn <= committed_lsn`) land in Hot RAM
+// `(ro, tail]` with `ro = fl`, so subsequent `freeze_warm` + `flush_cold` flush them cleanly.
+fn bounds_recover(b: HybridLogBounds&, flushed_lsn: u64, committed_lsn: u64) {
+    let fl = if flushed_lsn <= committed_lsn { flushed_lsn } else { committed_lsn };
+    b = HybridLogBounds { flushed: fl, head: fl, ro: fl, tail: committed_lsn };
+}
+
+// Slow-client-isolated bounded ring indices (32-byte sealed struct; backing slots mutated in place).
+sealed struct SubRingState invariant self.cap > 0 && self.cap <= 64 && self.head <= self.tail && (self.tail - self.head) <= self.cap {
+    cap:      i64  = 64,
+    head:     i64  = 0,
+    tail:     i64  = 0,
+    evicted:  bool = false,
+    last_lsn: u64  = 0,
+}
+
+struct SubRing {
+    state:      SubRingState = SubRingState {},
+    table_mask: u64          = U64_MAX,
+    key_filter: u64          = 0,
+    notices:    i64[64]      = [-1; 64],
+}
+
+fn sub_new(cap: i64 = 64, table_mask: u64 = U64_MAX, key_filter: u64 = 0) -> SubRing {
+    let c = if cap < 2 { 2 } else if cap > 64 { 64 } else { cap };
+    return SubRing {
+        state: SubRingState { cap: c, head: 0, tail: 0, evicted: false, last_lsn: 0 },
+        table_mask: table_mask,
+        key_filter: key_filter,
+        notices: [-1; 64],
+    };
+}
+
+fn sub_push_notice(s: SubRing&, notice_idx: i64) -> bool {
+    let st = s.state;
+    if st.evicted { return false; }
+    if (st.tail - st.head) >= st.cap {
+        s.state = SubRingState { cap: st.cap, head: st.head, tail: st.tail, evicted: true, last_lsn: st.last_lsn };
+        return false;
+    }
+    s.notices[st.tail % st.cap] = notice_idx;
+    s.state = SubRingState { cap: st.cap, head: st.head, tail: st.tail + 1, evicted: false, last_lsn: st.last_lsn };
+    return true;
+}
+
+fn sub_pop_notice(s: SubRing&, out_idx: i64&) -> bool {
+    let st = s.state;
+    if st.head >= st.tail { return false; }
+    out_idx = s.notices[st.head % st.cap];
+    s.state = SubRingState { cap: st.cap, head: st.head + 1, tail: st.tail, evicted: st.evicted, last_lsn: st.last_lsn };
+    return true;
+}
+
+fn sub_set_last_lsn(s: SubRing&, lsn: u64) {
+    let st = s.state;
+    s.state = SubRingState { cap: st.cap, head: st.head, tail: st.tail, evicted: st.evicted, last_lsn: lsn };
+}
+
+fn sub_reset_after_resync(s: SubRing&, synced_lsn: u64) {
+    let st = s.state;
+    s.state = SubRingState { cap: st.cap, head: 0, tail: 0, evicted: false, last_lsn: synced_lsn };
+}
+
+// ============================================================================
+// 2. Little-Endian Helpers & `#bits` Zero-Bounds-Check Codecs
+// ============================================================================
+
+inline fn put_u16_le(dst: u8[:], off: i64, v: u16) {
+    dst[off] = (v & 0xFF) as! u8;
+    dst[off + 1] = ((v >> 8) & 0xFF) as! u8;
+}
+
+inline fn put_u32_le(dst: u8[:], off: i64, v: u32) {
+    dst[off] = (v & 0xFF) as! u8;
+    dst[off + 1] = ((v >> 8) & 0xFF) as! u8;
+    dst[off + 2] = ((v >> 16) & 0xFF) as! u8;
+    dst[off + 3] = ((v >> 24) & 0xFF) as! u8;
+}
+
+inline fn put_u64_le(dst: u8[:], off: i64, v: u64) {
+    for i in 0..8 {
+        dst[off + i] = ((v >> ((i * 8) as u64)) & 0xFF) as! u8;
+    }
+}
+
+pure fn key_hash64(table_id: u8, key: const u8[:]) -> u64 {
+    let t64: u64 = table_id;
+    var h: u64 = 14695981039346656037 ^ t64;
+    for b in key {
+        let b64: u64 = b;
+        h = (h ^ b64) * 1099511628211;
+    }
+    return if h == 0 { 1 } else { h };
+}
+
+struct ColdSegDesc {
+    seg_id:    u64    = 0,
+    min_lsn:   u64    = 0,
+    max_lsn:   u64    = 0,
+    disk_off:  u64    = 0,
+    disk_len:  u32    = 0,
+    rec_count: u32    = 0,
+    digest:    u8[32] = [0; 32],
+}
+
+struct SuperblockData {
+    valid:          bool = false,
+    gen:            u64  = 0,
+    committed_lsn:  u64  = 0,
+    flushed_lsn:    u64  = 0,
+    wal_tail_off:   u64  = 0,
+    last_crc:       u32  = 0,
+    cold_seg_count: u32  = 0,
+    cold_next_off:  u64  = 0,
+}
+
+fn encode_superblock(sb: const SuperblockData&, segs: const ColdSegDesc[:], page_out: u8[>..]&) -> bool {
+    if segs.len > SB_MAX_SEGS { return false; }
+    page_out.clear();
+    page_out.resize(PAGE_SIZE, 0);
+    let nsegs = segs.len;
+    put_u32_le(page_out[..], 0, SB_MAGIC);
+    put_u32_le(page_out[..], 4, SB_VERSION);
+    put_u64_le(page_out[..], 8, sb.gen);
+    put_u64_le(page_out[..], 16, sb.committed_lsn);
+    put_u64_le(page_out[..], 24, sb.flushed_lsn);
+    put_u64_le(page_out[..], 32, sb.wal_tail_off);
+    put_u32_le(page_out[..], 40, sb.last_crc);
+    put_u32_le(page_out[..], 44, nsegs as! u32);
+    put_u64_le(page_out[..], 48, sb.cold_next_off);
+    for i in 0..nsegs {
+        let base = 60 + i * SB_SEG_BYTES;
+        put_u64_le(page_out[..], base + 0, segs[i].seg_id);
+        put_u64_le(page_out[..], base + 8, segs[i].min_lsn);
+        put_u64_le(page_out[..], base + 16, segs[i].max_lsn);
+        put_u64_le(page_out[..], base + 24, segs[i].disk_off);
+        put_u32_le(page_out[..], base + 32, segs[i].disk_len);
+        put_u32_le(page_out[..], base + 36, segs[i].rec_count);
+        for j in 0..32 { page_out[base + 40 + j] = segs[i].digest[j]; }
+    }
+    var crc = storage_sim::crc32c_chain(page_out[0..56], 0);
+    if nsegs > 0 {
+        crc = storage_sim::crc32c_chain(page_out[60..60 + nsegs * SB_SEG_BYTES], crc);
+    }
+    put_u32_le(page_out[..], 56, crc);
+    return true;
+}
+
+// Decodes & verifies a 4 KiB superblock page using Stage 32D `#bits` (single bounds check).
+fn decode_superblock(page: const u8[:], segs_out: ColdSegDesc[>..]&) -> SuperblockData {
+    segs_out.clear();
+    if page.len < PAGE_SIZE { return SuperblockData { .. }; }
+    let parsed = match page[0..60] {
+        #bits(magic: u32le, ver: u32le, gen: u64le, clsn: u64le, flsn: u64le,
+              wtail: u64le, lcrc: u32le, nsegs: u32le, cnext: u64le, stored_crc: u32le) => {
+            if magic != SB_MAGIC || ver != SB_VERSION || nsegs > SB_MAX_SEGS || flsn > clsn {
+                SuperblockData { .. }
+            } else {
+                var calc = storage_sim::crc32c_chain(page[0..56], 0);
+                let ns: i64 = nsegs;
+                if ns > 0 {
+                    calc = storage_sim::crc32c_chain(page[60..60 + ns * SB_SEG_BYTES], calc);
+                }
+                if calc != stored_crc {
+                    SuperblockData { .. }
+                } else {
+                    SuperblockData {
+                        valid: true,
+                        gen: gen,
+                        committed_lsn: clsn,
+                        flushed_lsn: flsn,
+                        wal_tail_off: wtail,
+                        last_crc: lcrc,
+                        cold_seg_count: nsegs,
+                        cold_next_off: cnext,
+                    }
+                }
+            }
+        },
+        _ => SuperblockData { .. },
+    };
+    if !parsed.valid { return parsed; }
+    for i in 0..(parsed.cold_seg_count as i64) {
+        let base = 60 + i * SB_SEG_BYTES;
+        var d = match page[base..base + 40] {
+            #bits(sid: u64le, minl: u64le, maxl: u64le, doff: u64le, dlen: u32le, rcnt: u32le) =>
+                ColdSegDesc { seg_id: sid, min_lsn: minl, max_lsn: maxl, disk_off: doff, disk_len: dlen, rec_count: rcnt, .. },
+            _ => ColdSegDesc { .. },
+        };
+        for j in 0..32 { d.digest[j] = page[base + 40 + j]; }
+        segs_out.push(d);
+    }
+    return parsed;
+}
+
+struct DecodedWalFrame {
+    ok:        bool = false,
+    op:        u8   = 0,
+    table_id:  u8   = 0,
+    key_len:   i64  = 0,
+    val_len:   i64  = 0,
+    lsn:       u64  = 0,
+    ts:        u64  = 0,
+    prev_crc:  u32  = 0,
+    frame_crc: u32  = 0,
+    total_len: i64  = 0,
+}
+
+fn encode_wal_frame(op: u8, table_id: u8, key: const u8[:], val: const u8[:],
+                    lsn: u64, ts: u64, prev_crc: u32, out: u8[>..]&) -> u32 {
+    let start = out.len;
+    out.resize(start + WAL_REC_HDR, 0);
+    put_u32_le(out[..], start + 0, WAL_REC_MAGIC);
+    out[start + 4] = op;
+    out[start + 5] = table_id;
+    put_u16_le(out[..], start + 6, key.len as! u16);
+    put_u32_le(out[..], start + 8, val.len as! u32);
+    put_u64_le(out[..], start + 12, lsn);
+    put_u64_le(out[..], start + 20, ts);
+    put_u32_le(out[..], start + 28, prev_crc);
+    out.append(key);
+    out.append(val);
+    var crc = storage_sim::crc32c_chain(out[start..start + 32], prev_crc);
+    crc = storage_sim::crc32c_chain(key, crc);
+    crc = storage_sim::crc32c_chain(val, crc);
+    put_u32_le(out[..], start + 32, crc);
+    return crc;
+}
+
+// Parses & validates a CRC32C hash-chained WAL frame using Stage 32D `#bits`.
+fn decode_wal_frame(buf: const u8[:], expected_prev_crc: u32) -> DecodedWalFrame {
+    if buf.len < WAL_REC_HDR { return DecodedWalFrame { .. }; }
+    return match buf[0..WAL_REC_HDR] {
+        #bits(magic: u32le, op: u8, tid: u8, klen: u16le, vlen: u32le,
+              lsn: u64le, ts: u64le, pcrc: u32le, fcrc: u32le) => {
+            let kl: i64 = klen;
+            let vl: i64 = vlen;
+            let tot = WAL_REC_HDR + kl + vl;
+            if magic != WAL_REC_MAGIC || pcrc != expected_prev_crc || tot > buf.len {
+                DecodedWalFrame { .. }
+            } else {
+                var calc = storage_sim::crc32c_chain(buf[0..32], pcrc);
+                calc = storage_sim::crc32c_chain(buf[WAL_REC_HDR..WAL_REC_HDR + kl], calc);
+                calc = storage_sim::crc32c_chain(buf[WAL_REC_HDR + kl..tot], calc);
+                if calc != fcrc {
+                    DecodedWalFrame { .. }
+                } else {
+                    DecodedWalFrame {
+                        ok: true,
+                        op: op,
+                        table_id: tid,
+                        key_len: kl,
+                        val_len: vl,
+                        lsn: lsn,
+                        ts: ts,
+                        prev_crc: pcrc,
+                        frame_crc: fcrc,
+                        total_len: tot,
+                    }
+                }
+            }
+        },
+        _ => DecodedWalFrame { .. },
+    };
+}
+
+// ============================================================================
+// 3. Flat-Arena Data Structures & Static BlockIo Dispatch
+// ============================================================================
+
+struct CoreConfig {
+    wal_zone_bytes: i64 = DEFAULT_WAL_ZONE,
+    disk_cap_bytes: i64 = DEFAULT_DISK_CAP,
+    n_workers:      i64 = 4,
+    max_lag_lsn:    u64 = 256,
+    max_lag_ms:     u64 = 30000,
+}
+
+struct ByteSpan {
+    off: i64 = 0,
+    len: i64 = 0,
+}
+
+// POD KV entry indexing into a flat byte arena (zero per-entry heap allocations!).
+struct KvRec {
+    table_id: u8   = 0,
+    deleted:  bool = false,
+    lsn:      u64  = 0,
+    ts:       u64  = 0,
+    epoch:    u64  = 0,
+    k_off:    i64  = 0,
+    k_len:    i64  = 0,
+    v_off:    i64  = 0,
+    v_len:    i64  = 0,
+    next:     i64  = -1,
+    active:   bool = true,
+}
+
+// Shared flat-arena intrusive hash index helper (reused by both `GforkCore` and `TempSnap`).
+// Searches exact `(table_id, key)` match; when `include_inactive` is true, also finds evicted
+// slots so subsequent writes reuse the slot in place with zero zombie chain growth.
+fn arena_index_find(buckets: dictionary<u64, i64>&, nodes: const KvRec[:], arena: const u8[:],
+                    table_id: u8, key: const u8[:], include_inactive: bool) -> i64 {
+    let kh = key_hash64(table_id, key);
+    let head_opt = ::get(buckets, kh);
+    if head_opt == null { return -1; }
+    var idx = head_opt;
+    while idx >= 0 {
+        let r = nodes[idx];
+        if (include_inactive || r.active) && r.table_id == table_id && arena[r.k_off..r.k_off + r.k_len] == key {
+            return idx;
+        }
+        idx = r.next;
+    }
+    return -1;
+}
+
+// Inserts or updates `(table_id, key)` in place (enforcing `lsn >= existing.lsn` when `monotonic`).
+fn arena_index_put(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8[>..]&,
+                   table_id: u8, deleted: bool, lsn: u64, ts: u64, epoch: u64,
+                   key: const u8[:], val: const u8[:], monotonic: bool) -> KvRec {
+    let existing = arena_index_find(buckets, nodes[..], arena[..], table_id, key, true);
+    if monotonic && existing >= 0 && nodes[existing].active && lsn < nodes[existing].lsn {
+        return nodes[existing];
+    }
+    let ko = arena.len;
+    arena.append(key);
+    let vo = arena.len;
+    arena.append(val);
+    var rec = KvRec {
+        table_id: table_id,
+        deleted: deleted,
+        lsn: lsn,
+        ts: ts,
+        epoch: epoch,
+        k_off: ko,
+        k_len: key.len,
+        v_off: vo,
+        v_len: val.len,
+        next: -1,
+        active: true,
+    };
+    if existing >= 0 {
+        rec.next = nodes[existing].next;
+        nodes[existing] = rec;
+    } else {
+        let kh = key_hash64(table_id, key);
+        let prev = ::get(buckets, kh);
+        rec.next = if prev != null { prev } else { -1 };
+        let ni = nodes.len;
+        nodes.push(rec);
+        let _ = buckets.insert(kh, ni);
+    }
+    return rec;
+}
+
+struct WalReq {
+    op:       u8  = OP_PUT,
+    table_id: u8  = 0,
+    ts:       u64 = 0,
+    k_off:    i64 = 0,
+    k_len:    i64 = 0,
+    v_off:    i64 = 0,
+    v_len:    i64 = 0,
+}
+
+struct KeyRef {
+    table_id: u8  = 0,
+    key_hash: u64 = 0,
+}
+
+struct CommitNotice {
+    lsn:          u64 = 0,
+    table_mask:   u64 = 0,
+    key_bloom_64: u64 = 0,
+    overflow_off: i64 = 0,
+    overflow_len: i64 = 0,
+}
+
+enum WatchStatus {
+    Ok,
+    Empty,
+    NeedResync,
+}
+
+struct DurableCursor {
+    acked_lsn:  u64    = 0,
+    updated_ms: u64    = 0,
+    unhealthy:  bool   = false,
+    group_len:  i64    = 0,
+    group:      u8[64] = [0; 64],
+}
+
+pure fn cursor_name(cur: const DurableCursor&) -> const u8[:] {
+    return cur.group[..cur.group_len];
+}
+
+struct ChunkKey {
+    digest: u8[32],
+}
+
+root struct ContentStore {
+    chunks: dictionary<ChunkKey, ByteSpan> = dictionary<ChunkKey, ByteSpan> {},
+    data:   u8[>..]                        = [],
+}
+
+root struct SnapshotManifest {
+    base_lsn:      u64                = 0,
+    manifest_hash: u8[32]             = [0; 32],
+    segs:          ColdSegDesc[>..]   = [],
+    cursors:       DurableCursor[>..] = [],
+}
+
+// Unpinned historical point-in-time snapshot (`snap_as_of` & `restore_until`).
+root struct TempSnap {
+    as_of_lsn: u64                  = 0,
+    valid:     bool                 = false,
+    arena:     u8[>..]              = [],
+    recs:      KvRec[>..]           = [],
+    buckets:   dictionary<u64, i64> = dictionary<u64, i64> {},
+    cursors:   DurableCursor[>..]   = [],
+}
+
+struct EpochManager {
+    current_epoch:    u64      = 1,
+    active_readers:   i64      = 0,
+    min_pinned_epoch: u64      = 0,
+    reclaimed_count:  i64      = 0,
+    pinned_epochs:    u64[>..] = [],
+}
+
+fn pin_epoch(em: EpochManager&) -> u64 {
+    let ep = em.current_epoch;
+    em.pinned_epochs.push(ep);
+    em.active_readers += 1;
+    if em.min_pinned_epoch == 0 || ep < em.min_pinned_epoch {
+        em.min_pinned_epoch = ep;
+    }
+    return ep;
+}
+
+fn unpin_epoch(em: EpochManager&, ep: u64) {
+    for i in 0..em.pinned_epochs.len {
+        if em.pinned_epochs[i] == ep {
+            let last = em.pinned_epochs.len - 1;
+            em.pinned_epochs[i] = em.pinned_epochs[last];
+            em.pinned_epochs.pop();
+            break;
+        }
+    }
+    em.active_readers = em.pinned_epochs.len;
+    var m: u64 = 0;
+    for p in em.pinned_epochs {
+        if m == 0 || p < m { m = p; }
+    }
+    em.min_pinned_epoch = m;
+}
+
+root struct GforkCore {
+    cfg:              CoreConfig                 = CoreConfig { .. },
+    dir_path:         u8[>..]                    = [],
+    dir_synced:       bool                       = false,
+
+    // Hybrid Log bounds & WAL durability metadata.
+    // shortcut: fixed page-aligned WAL zone per single-node run; Stage 34A2/34B adds WAL segment rotation.
+    bounds:           HybridLogBounds            = HybridLogBounds {},
+    sb_gen:           u64                        = 0,
+    wal_tail_off:     u64                        = 0,
+    wal_page_seq:     u64                        = 1,
+    last_crc:         u32                        = 0,
+    cold_next_off:    u64                        = 0,
+    next_seg_id:      u64                        = 1,
+    min_retained_lsn: u64                        = 1,
+
+    // Per-worker lock-free SPSC WAL ingestion rings (flat SoA, 0 MPSC contention).
+    n_workers:        i64                        = 4,
+    w_heads:          i64[>..]                   = [],
+    w_tails:          i64[>..]                   = [],
+    w_slots:          WalReq[>..]                = [],
+    w_arena:          u8[>..]                    = [],
+
+    // Hot Mutable RAM & Warm Read-Only Immutable RAM backed by flat byte arena.
+    kv_arena:         u8[>..]                    = [],
+    hot_buckets:      dictionary<u64, i64>       = dictionary<u64, i64> {},
+    hot_nodes:        KvRec[>..]                 = [],
+    hot_active_count: i64                        = 0,
+    hot_log:          KvRec[>..]                 = [],
+    warm_log:         KvRec[>..]                 = [],
+    deferred_evict:   KvRec[>..]                 = [],
+    cold_segs:        ColdSegDesc[>..]           = [],
+    epochs:           EpochManager               = EpochManager { .. },
+
+    // Continuous WAL archive for PITR `restore_until` & unpinned `snap_as_of`.
+    // shortcut: single-node archive retains frames from LSN 1 for full CRC chain verification.
+    wal_archive:      u8[>..]                    = [],
+
+    // Reactive WAL watch notices + two-tier overflow exact-key ring + durable named cursors.
+    // shortcut: notices/overflow append-only in single-node V1; pruned on WAL rotation in Stage 34B.
+    notices:          CommitNotice[>..]          = [],
+    notice_overflow:  KeyRef[>..]                = [],
+    cursors:          DurableCursor[>..]         = [],
+    now_ms:           u64                        = 0,
+}
+
+// Monomorphized zero-overhead BlockIo overloads (`SimBlockDev` vs `DirectIoRing`).
+fn bio_write(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    return storage_sim::sim_dev_write_block(dev, s, off, data);
+}
+fn bio_write(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    return storage_sim::direct_write_block(dev, off, data);
+}
+
+fn bio_read(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
+    return storage_sim::sim_dev_read_block(dev, s, off, len, out);
+}
+fn bio_read(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
+    return storage_sim::direct_read_block(dev, off, len, out);
+}
+
+fn bio_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&) -> storage_sim::IoResult {
+    return storage_sim::sim_dev_fsync(dev, s);
+}
+fn bio_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&) -> storage_sim::IoResult {
+    return storage_sim::direct_fsync(dev, true);
+}
+
+fn bio_dir_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
+    return storage_sim::sim_dev_dir_fsync(dev, s);
+}
+fn bio_dir_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
+    return storage_sim::direct_dir_fsync(dir_path);
+}
+
+pure fn align_page_up(n: i64) -> i64 {
+    if n <= PAGE_SIZE { return PAGE_SIZE; }
+    return ((n + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+}
+
+fn init_workers(c: GforkCore&) {
+    let nw = if c.cfg.n_workers < 1 { 1 } else { c.cfg.n_workers };
+    c.n_workers = nw;
+    c.w_heads.clear();
+    c.w_tails.clear();
+    c.w_slots.clear();
+    c.w_arena.clear();
+    c.w_heads.resize(nw, 0);
+    c.w_tails.resize(nw, 0);
+    c.w_slots.resize(nw * WORKER_RING_CAP, WalReq { .. });
+}
+
+fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
+    var cfg = cfg_in;
+    cfg.wal_zone_bytes = align_page_up(cfg.wal_zone_bytes);
+    let min_cap = WAL_START_OFF + cfg.wal_zone_bytes + PAGE_SIZE;
+    cfg.disk_cap_bytes = align_page_up(if cfg.disk_cap_bytes < min_cap { min_cap } else { cfg.disk_cap_bytes });
+    c.cfg = cfg;
+    c.bounds = HybridLogBounds {};
+    c.sb_gen = 0;
+    c.wal_tail_off = 0;
+    c.wal_page_seq = 1;
+    c.last_crc = 0;
+    c.cold_next_off = (WAL_START_OFF + cfg.wal_zone_bytes) as u64;
+    c.next_seg_id = 1;
+    c.min_retained_lsn = 1;
+    init_workers(c);
+    c.kv_arena.clear();
+    c.hot_buckets.clear();
+    c.hot_nodes.clear();
+    c.hot_active_count = 0;
+    c.hot_log.clear();
+    c.warm_log.clear();
+    c.deferred_evict.clear();
+    c.cold_segs.clear();
+    c.epochs = EpochManager { .. };
+    c.wal_archive.clear();
+    c.notices.clear();
+    c.notice_overflow.clear();
+    c.cursors.clear();
+}
+
+fn write_superblock_durable<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    let next_gen = c.sb_gen + 1;
+    let sb = SuperblockData {
+        valid: true,
+        gen: next_gen,
+        committed_lsn: c.bounds.tail,
+        flushed_lsn: c.bounds.flushed,
+        wal_tail_off: c.wal_tail_off,
+        last_crc: c.last_crc,
+        cold_seg_count: c.cold_segs.len as! u32,
+        cold_next_off: c.cold_next_off,
+    };
+    var page: u8[>..] = [];
+    if !encode_superblock(sb, c.cold_segs[..], page) { return false; }
+    let slot_off = if (next_gen & 1) == 1 { SB_SLOT_A_OFF } else { SB_SLOT_B_OFF };
+    let wr = bio_write(dev, s, slot_off, page[..]);
+    if !storage_sim::io_ok(wr) { return false; }
+    let fr = bio_fsync(dev, s);
+    if !storage_sim::io_ok(fr) { return false; }
+    if !c.dir_synced {
+        if !bio_dir_fsync(dev, s, c.dir_path[..]) { return false; }
+        c.dir_synced = true;
+    }
+    c.sb_gen = next_gen;
+    return true;
+}
+
+fn open_sim(c: GforkCore&, dev: storage_sim::SimBlockDev&, s: sim::Sim&,
+            cfg: CoreConfig = CoreConfig { .. },
+            faults: storage_sim::FaultConfig = storage_sim::FaultConfig { .. }) -> bool {
+    c.dir_path.clear();
+    c.dir_synced = false;
+    reset_core_state(c, cfg);
+    storage_sim::sim_dev_init(dev, c.cfg.disk_cap_bytes, faults, true, storage_sim::SECTOR_SIZE);
+    return write_superblock_durable(c, dev, s);
+}
+
+fn open_direct(c: GforkCore&, dev: storage_sim::DirectIoRing&, s: sim::Sim&,
+               dir_path: const u8[:], file_path: const u8[:],
+               cfg: CoreConfig = CoreConfig { .. }, create_fresh: bool = true) -> bool {
+    c.dir_path.clear();
+    c.dir_path.append(dir_path);
+    c.dir_synced = !create_fresh;
+    if !storage_sim::direct_open(dev, file_path, true, create_fresh, 65536, PAGE_SIZE) {
+        return false;
+    }
+    reset_core_state(c, cfg);
+    var ok = false;
+    if create_fresh {
+        var zeros: u8[>..] = [];
+        zeros.resize(PAGE_SIZE, 0);
+        if storage_sim::io_ok(bio_write(dev, s, SB_SLOT_B_OFF, zeros[..])) {
+            ok = write_superblock_durable(c, dev, s);
+        }
+    } else {
+        ok = recover(c, dev, s);
+    }
+    if !ok { storage_sim::direct_close(dev); }
+    return ok;
+}
+
+// ============================================================================
+// 4. Per-Worker Lock-Free SPSC Enqueue & Group-Commit WAL Flusher
+// ============================================================================
+
+fn enqueue_req(c: GforkCore&, worker_id: i64, op: u8, table_id: u8,
+               key: const u8[:], val: const u8[:], ts: u64 = 0) -> bool {
+    if worker_id < 0 || worker_id >= c.n_workers { return false; }
+    if op == OP_CURSOR_ADVANCE {
+        if table_id != CURSOR_TABLE_ID || key.len == 0 || key.len > 64 || val.len != 8 { return false; }
+    } else if (op != OP_PUT && op != OP_DEL) || table_id >= CURSOR_TABLE_ID {
+        return false;
+    }
+    if key.len > 65535 || WAL_REC_HDR + key.len + val.len > PAGE_SIZE - WAL_PAGE_HDR {
+        return false;
+    }
+    let h = c.w_heads[worker_id];
+    let t = c.w_tails[worker_id];
+    if (t - h) >= WORKER_RING_CAP { return false; }
+    let k_off = c.w_arena.len;
+    c.w_arena.append(key);
+    let v_off = c.w_arena.len;
+    c.w_arena.append(val);
+    let slot = worker_id * WORKER_RING_CAP + (t & (WORKER_RING_CAP - 1));
+    c.w_slots[slot] = WalReq {
+        op: op,
+        table_id: table_id,
+        ts: ts,
+        k_off: k_off,
+        k_len: key.len,
+        v_off: v_off,
+        v_len: val.len,
+    };
+    c.w_tails[worker_id] = t + 1;
+    return true;
+}
+
+fn enqueue_put(c: GforkCore&, worker_id: i64, table_id: u8,
+               key: const u8[:], val: const u8[:], ts: u64 = 0) -> bool {
+    return enqueue_req(c, worker_id, OP_PUT, table_id, key, val, ts);
+}
+
+fn enqueue_del(c: GforkCore&, worker_id: i64, table_id: u8,
+               key: const u8[:], ts: u64 = 0) -> bool {
+    return enqueue_req(c, worker_id, OP_DEL, table_id, key, "", ts);
+}
+
+fn enqueue_cursor_advance(c: GforkCore&, worker_id: i64, group: const u8[:],
+                          acked_lsn: u64, ts_ms: u64 = 0) -> bool {
+    var payload: u8[8] = [0; 8];
+    put_u64_le(payload[..], 0, acked_lsn);
+    return enqueue_req(c, worker_id, OP_CURSOR_ADVANCE, CURSOR_TABLE_ID, group, payload[..], ts_ms);
+}
+
+fn apply_cursor_update(cursors: DurableCursor[>..]&, group: const u8[:], acked_lsn: u64, ts_ms: u64) {
+    if group.len == 0 || group.len > 64 { return; }
+    for i in 0..cursors.len {
+        if cursor_name(cursors[i]) == group {
+            if acked_lsn > cursors[i].acked_lsn {
+                cursors[i].acked_lsn = acked_lsn;
+                if ts_ms > cursors[i].updated_ms { cursors[i].updated_ms = ts_ms; }
+                cursors[i].unhealthy = false;
+            }
+            return;
+        }
+    }
+    var nc = DurableCursor { acked_lsn: acked_lsn, updated_ms: ts_ms, unhealthy: false, group_len: group.len, .. };
+    for j in 0..group.len { nc.group[j] = group[j]; }
+    cursors.push(nc);
+}
+
+fn apply_entry_mem(c: GforkCore&, op: u8, table_id: u8, key: const u8[:], val: const u8[:],
+                   lsn: u64, ts: u64) {
+    if op == OP_CURSOR_ADVANCE {
+        if val.len >= 8 {
+            let ack = match val[0..8] {
+                #bits(v: u64le) => v,
+                _ => 0 as u64,
+            };
+            apply_cursor_update(c.cursors, key, ack, ts);
+        }
+        return;
+    }
+    let was_active = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false) >= 0;
+    let rec = arena_index_put(c.hot_buckets, c.hot_nodes, c.kv_arena,
+                              table_id, op == OP_DEL, lsn, ts, c.epochs.current_epoch, key, val, false);
+    if !was_active { c.hot_active_count += 1; }
+    c.hot_log.push(rec);
+}
+
+struct CommitResult {
+    ok:        bool = false,
+    count:     i64  = 0,
+    first_lsn: u64  = 0,
+    last_lsn:  u64  = 0,
+}
+
+// Group-commits all queued worker SPSC writes into CRC32C hash-chained WAL pages + `fsync`,
+// then publishes post-commit `CommitNotice` (0 phantom pushes!).
+fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
+    var batch: WalReq[>..] = [];
+    for wi in 0..c.n_workers {
+        var h = c.w_heads[wi];
+        let t = c.w_tails[wi];
+        while h < t {
+            batch.push(c.w_slots[wi * WORKER_RING_CAP + (h & (WORKER_RING_CAP - 1))]);
+            h += 1;
+        }
+        c.w_heads[wi] = t;
+    }
+    if batch.len == 0 {
+        return CommitResult { ok: true, count: 0, first_lsn: c.bounds.tail, last_lsn: c.bounds.tail };
+    }
+
+    var pages: u8[>..] = [];
+    var cur_page: u8[>..] = [];
+    cur_page.resize(WAL_PAGE_HDR, 0);
+    var cur_crc = c.last_crc;
+    var next_lsn = c.bounds.tail;
+    let first_lsn = next_lsn + 1;
+    var seq = c.wal_page_seq;
+    var staged_frames: u8[>..] = [];
+
+    for i in 0..batch.len {
+        let req = batch[i];
+        let key = c.w_arena[req.k_off..req.k_off + req.k_len];
+        let val = c.w_arena[req.v_off..req.v_off + req.v_len];
+        let fbytes = WAL_REC_HDR + key.len + val.len;
+        if cur_page.len + fbytes > PAGE_SIZE {
+            let used = cur_page.len;
+            put_u32_le(cur_page[..], 0, WAL_PAGE_MAGIC);
+            put_u32_le(cur_page[..], 4, used as! u32);
+            put_u64_le(cur_page[..], 8, seq);
+            seq += 1;
+            cur_page.resize(PAGE_SIZE, 0);
+            pages.append(cur_page[..]);
+            cur_page.clear();
+            cur_page.resize(WAL_PAGE_HDR, 0);
+        }
+        next_lsn += 1;
+        let fstart = cur_page.len;
+        cur_crc = encode_wal_frame(req.op, req.table_id, key, val, next_lsn, req.ts, cur_crc, cur_page);
+        staged_frames.append(cur_page[fstart..]);
+    }
+    if cur_page.len > WAL_PAGE_HDR {
+        let used = cur_page.len;
+        put_u32_le(cur_page[..], 0, WAL_PAGE_MAGIC);
+        put_u32_le(cur_page[..], 4, used as! u32);
+        put_u64_le(cur_page[..], 8, seq);
+        seq += 1;
+        cur_page.resize(PAGE_SIZE, 0);
+        pages.append(cur_page[..]);
+    }
+
+    if (c.wal_tail_off as i64) + pages.len > c.cfg.wal_zone_bytes {
+        c.w_arena.clear();
+        return CommitResult { ok: false, .. };
+    }
+
+    let disk_off = WAL_START_OFF + (c.wal_tail_off as i64);
+    let wr = bio_write(dev, s, disk_off, pages[..]);
+    if !storage_sim::io_ok(wr) { c.w_arena.clear(); return CommitResult { ok: false, .. }; }
+    let fr = bio_fsync(dev, s);
+    if !storage_sim::io_ok(fr) { c.w_arena.clear(); return CommitResult { ok: false, .. }; }
+
+    // Durable! Now apply to RAM, archive, HybridLog bounds, and reactive CommitNotice.
+    c.wal_tail_off += (pages.len as u64);
+    c.wal_page_seq = seq;
+    c.last_crc = cur_crc;
+    c.epochs.current_epoch += 1;
+    let _ = bounds_advance_tail(c.bounds, next_lsn);
+
+    var table_mask: u64 = 0;
+    var bloom: u64 = 0;
+    var ov_off: i64 = c.notice_overflow.len;
+    var ov_len: i64 = 0;
+    let is_overflow = batch.len > BLOOM_OVERFLOW_THRESHOLD;
+
+    for i in 0..batch.len {
+        let req = batch[i];
+        let key = c.w_arena[req.k_off..req.k_off + req.k_len];
+        let val = c.w_arena[req.v_off..req.v_off + req.v_len];
+        let lsn = first_lsn + (i as u64);
+        apply_entry_mem(c, req.op, req.table_id, key, val, lsn, req.ts);
+        let tid = req.table_id;
+        if tid < 64 { table_mask |= (1 as u64) << tid; }
+        let kh = key_hash64(tid, key);
+        if is_overflow {
+            c.notice_overflow.push(KeyRef { table_id: tid, key_hash: kh });
+            ov_len += 1;
+        } else {
+            bloom |= (1 as u64) << (kh & 63);
+        }
+    }
+    c.w_arena.clear();
+    if is_overflow {
+        bloom = BLOOM_OVERFLOW_SENTINEL;
+    } else {
+        ov_off = 0;
+    }
+
+    c.wal_archive.append(staged_frames[..]);
+
+    // Publish post-commit reactive `CommitNotice` strictly AFTER fsync (0 phantom pushes!).
+    c.notices.push(CommitNotice {
+        lsn: next_lsn,
+        table_mask: table_mask,
+        key_bloom_64: bloom,
+        overflow_off: ov_off,
+        overflow_len: ov_len,
+    });
+    return CommitResult { ok: true, count: batch.len, first_lsn: first_lsn, last_lsn: next_lsn };
+}
+
+fn put<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], val: const u8[:], ts: u64 = 0) -> u64, bool {
+    if !enqueue_put(c, 0, table_id, key, val, ts) { return 0, false; }
+    let r = commit_batch(c, dev, s);
+    return r.last_lsn, r.ok;
+}
+
+fn del<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], ts: u64 = 0) -> u64, bool {
+    if !enqueue_del(c, 0, table_id, key, ts) { return 0, false; }
+    let r = commit_batch(c, dev, s);
+    return r.last_lsn, r.ok;
+}
+
+fn advance_cursor<D>(c: GforkCore&, dev: D&, s: sim::Sim&, group: const u8[:], acked_lsn: u64, ts_ms: u64 = 0) -> u64, bool {
+    if !enqueue_cursor_advance(c, 0, group, acked_lsn, ts_ms) { return 0, false; }
+    let r = commit_batch(c, dev, s);
+    return r.last_lsn, r.ok;
+}
+
+// ============================================================================
+// 5. 3-Zone Hybrid Log Transitions (Hot -> Warm -> Cold O_DIRECT BLAKE3)
+// ============================================================================
+
+fn freeze_warm(c: GforkCore&) {
+    for e in c.hot_log { c.warm_log.push(e); }
+    c.hot_log.clear();
+    bounds_freeze_warm(c.bounds);
+}
+
+fn encode_cold_segment(seg_id: u64, entries: const KvRec[:], arena: const u8[:], out: u8[>..]&) -> ColdSegDesc {
+    out.clear();
+    out.resize(COLD_SEG_HDR, 0);
+    var min_lsn: u64 = 0;
+    var max_lsn: u64 = 0;
+    for e in entries {
+        if min_lsn == 0 || e.lsn < min_lsn { min_lsn = e.lsn; }
+        if e.lsn > max_lsn { max_lsn = e.lsn; }
+        let p = out.len;
+        out.resize(p + 24, 0);
+        out[p + 0] = e.table_id;
+        out[p + 1] = if e.deleted { 1 } else { 0 };
+        put_u16_le(out[..], p + 2, e.k_len as! u16);
+        put_u32_le(out[..], p + 4, e.v_len as! u32);
+        put_u64_le(out[..], p + 8, e.lsn);
+        put_u64_le(out[..], p + 16, e.ts);
+        out.append(arena[e.k_off..e.k_off + e.k_len]);
+        out.append(arena[e.v_off..e.v_off + e.v_len]);
+    }
+    let payload_len = out.len;
+    put_u32_le(out[..], 0, COLD_SEG_MAGIC);
+    put_u32_le(out[..], 4, entries.len as! u32);
+    put_u64_le(out[..], 8, seg_id);
+    put_u64_le(out[..], 16, payload_len as u64);
+    let aligned_len = ((payload_len + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    out.resize(aligned_len, 0);
+    let digest = blake3::hash(out[..]);
+    return ColdSegDesc {
+        seg_id: seg_id,
+        min_lsn: min_lsn,
+        max_lsn: max_lsn,
+        disk_off: 0,
+        disk_len: aligned_len as! u32,
+        rec_count: entries.len as! u32,
+        digest: digest,
+    };
+}
+
+// Verifies BLAKE3-256 digest of a raw Cold segment and decodes entries into `out_recs` + `out_arena`.
+fn decode_cold_segment(raw: const u8[:], expected_digest: const u8[32]&,
+                       out_recs: KvRec[>..]&, out_arena: u8[>..]&) -> bool {
+    out_recs.clear();
+    out_arena.clear();
+    if raw.len < COLD_SEG_HDR { return false; }
+    let actual = blake3::hash(raw);
+    if !blake3::digest_eq(actual, expected_digest) { return false; }
+    var ok_hdr = false;
+    var nrecs: i64 = 0;
+    var payload_len: i64 = 0;
+    match raw[0..COLD_SEG_HDR] {
+        #bits(magic: u32le, n: u32le, sid: u64le, plen: u64le) => {
+            ok_hdr = magic == COLD_SEG_MAGIC && (plen as i64) <= raw.len && (plen as i64) >= COLD_SEG_HDR;
+            nrecs = n;
+            payload_len = plen as i64;
+        },
+        _ => {},
+    };
+    if !ok_hdr { return false; }
+    var pos: i64 = COLD_SEG_HDR;
+    for _ in 0..nrecs {
+        if pos + 24 > payload_len { return false; }
+        var tid: u8 = 0;
+        var del_b: u8 = 0;
+        var kl: i64 = 0;
+        var vl: i64 = 0;
+        var lsn: u64 = 0;
+        var ts: u64 = 0;
+        match raw[pos..pos + 24] {
+            #bits(t: u8, d: u8, k: u16le, v: u32le, l: u64le, tm: u64le) => {
+                tid = t;
+                del_b = d;
+                kl = k;
+                vl = v;
+                lsn = l;
+                ts = tm;
+            },
+            _ => { return false; },
+        };
+        pos += 24;
+        if pos + kl + vl > payload_len { return false; }
+        let ko = out_arena.len;
+        out_arena.append(raw[pos..pos + kl]);
+        pos += kl;
+        let vo = out_arena.len;
+        out_arena.append(raw[pos..pos + vl]);
+        pos += vl;
+        out_recs.push(KvRec {
+            table_id: tid,
+            deleted: del_b != 0,
+            lsn: lsn,
+            ts: ts,
+            epoch: 0,
+            k_off: ko,
+            k_len: kl,
+            v_off: vo,
+            v_len: vl,
+            next: -1,
+            active: true,
+        });
+    }
+    return true;
+}
+
+// Evaluates Stardust-style `max_lag_lsn` / `max_lag_ms` health bounds for named cursors
+// and returns the effective retention watermark (unhealthy lagging cursors are shed!).
+fn update_cursor_health_and_pin(c: GforkCore&) -> u64 {
+    var pin = c.bounds.tail;
+    for i in 0..c.cursors.len {
+        let lag_lsn = if c.bounds.tail > c.cursors[i].acked_lsn { c.bounds.tail - c.cursors[i].acked_lsn } else { 0 };
+        let lag_ms = if c.now_ms > c.cursors[i].updated_ms { c.now_ms - c.cursors[i].updated_ms } else { 0 };
+        if lag_lsn > c.cfg.max_lag_lsn || lag_ms > c.cfg.max_lag_ms {
+            c.cursors[i].unhealthy = true;
+        } else {
+            c.cursors[i].unhealthy = false;
+            if c.cursors[i].acked_lsn < pin { pin = c.cursors[i].acked_lsn; }
+        }
+    }
+    return pin;
+}
+
+// Reclaims Cold-flushed Hot nodes whose LIVE epoch is strictly older than active MVCC readers,
+// and compacts `kv_arena`/`hot_nodes` once all RAM zones are empty & unpinned.
+fn reclaim_epochs(c: GforkCore&) {
+    let evict_before = if c.epochs.active_readers == 0 {
+        c.epochs.current_epoch + 1
+    } else {
+        c.epochs.min_pinned_epoch
+    };
+    var still_pinned: KvRec[>..] = [];
+    for e in c.deferred_evict {
+        let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..],
+                                  e.table_id, c.kv_arena[e.k_off..e.k_off + e.k_len], false);
+        if hi < 0 || c.hot_nodes[hi].lsn > c.bounds.head { continue; }
+        if c.hot_nodes[hi].epoch < evict_before {
+            c.hot_nodes[hi].active = false;
+            if c.hot_active_count > 0 { c.hot_active_count -= 1; }
+            c.epochs.reclaimed_count += 1;
+        } else {
+            still_pinned.push(e);
+        }
+    }
+    c.deferred_evict.clear();
+    for e in still_pinned { c.deferred_evict.push(e); }
+
+    if c.hot_active_count == 0 && c.hot_log.len == 0 && c.warm_log.len == 0 &&
+       c.deferred_evict.len == 0 && c.epochs.active_readers == 0 {
+        c.kv_arena.clear();
+        c.hot_nodes.clear();
+        c.hot_buckets.clear();
+    }
+}
+
+// Flushes Warm Read-Only Immutable RAM to a Cold `O_DIRECT` BLAKE3-256 segment, flips the A/B
+// superblock durably, advances `flushed = head = ro`, and evicts unpinned cold entries from RAM!
+fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    if c.warm_log.len == 0 {
+        let saved_bounds = c.bounds;
+        if c.bounds.head < c.bounds.ro {
+            let _ = bounds_flush_cold(c.bounds, c.bounds.ro);
+        }
+        if !write_superblock_durable(c, dev, s) {
+            c.bounds = saved_bounds;
+            return false;
+        }
+        reclaim_epochs(c);
+        let cursor_pin = update_cursor_health_and_pin(c);
+        let new_ret = min(cursor_pin, c.bounds.head);
+        if new_ret > c.min_retained_lsn { c.min_retained_lsn = new_ret; }
+        return true;
+    }
+    if c.cold_segs.len >= SB_MAX_SEGS { return false; }
+
+    var seg_bytes: u8[>..] = [];
+    var desc = encode_cold_segment(c.next_seg_id, c.warm_log[..], c.kv_arena[..], seg_bytes);
+    if (c.cold_next_off as i64) + seg_bytes.len > c.cfg.disk_cap_bytes {
+        return false;
+    }
+    desc.disk_off = c.cold_next_off;
+
+    let wr = bio_write(dev, s, desc.disk_off as i64, seg_bytes[..]);
+    if !storage_sim::io_ok(wr) { return false; }
+    let fr = bio_fsync(dev, s);
+    if !storage_sim::io_ok(fr) { return false; }
+
+    let saved_bounds = c.bounds;
+    let saved_next_off = c.cold_next_off;
+    let saved_seg_id = c.next_seg_id;
+    c.cold_segs.push(desc);
+    c.cold_next_off += (seg_bytes.len as u64);
+    c.next_seg_id += 1;
+    let _ = bounds_flush_cold(c.bounds, c.bounds.ro);
+    if !write_superblock_durable(c, dev, s) {
+        c.cold_segs.pop();
+        c.bounds = saved_bounds;
+        c.cold_next_off = saved_next_off;
+        c.next_seg_id = saved_seg_id;
+        return false;
+    }
+
+    for e in c.warm_log { c.deferred_evict.push(e); }
+    c.warm_log.clear();
+    reclaim_epochs(c);
+
+    let cursor_pin = update_cursor_health_and_pin(c);
+    let new_ret = min(cursor_pin, c.bounds.head);
+    if new_ret > c.min_retained_lsn { c.min_retained_lsn = new_ret; }
+    return true;
+}
+
+// Point lookup across Hot -> Warm -> Cold `O_DIRECT` (BLAKE3-verified, never `mmap`!).
+// Returns `(found, io_ok)`: `io_ok == false` if a Cold segment failed BLAKE3 or disk read.
+fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], out_val: u8[>..]&) -> bool, bool {
+    out_val.clear();
+    let ep = pin_epoch(c.epochs);
+    let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+    if hi >= 0 {
+        let rec = c.hot_nodes[hi];
+        if !rec.deleted { out_val.append(c.kv_arena[rec.v_off..rec.v_off + rec.v_len]); }
+        unpin_epoch(c.epochs, ep);
+        return !rec.deleted, true;
+    }
+    var wi = c.warm_log.len - 1;
+    while wi >= 0 {
+        let e = c.warm_log[wi];
+        if e.table_id == table_id && c.kv_arena[e.k_off..e.k_off + e.k_len] == key {
+            if !e.deleted { out_val.append(c.kv_arena[e.v_off..e.v_off + e.v_len]); }
+            unpin_epoch(c.epochs, ep);
+            return !e.deleted, true;
+        }
+        wi -= 1;
+    }
+    unpin_epoch(c.epochs, ep);
+
+    // Cold O_DIRECT read (newest segment to oldest), verifying BLAKE3-256 on every read.
+    var si = c.cold_segs.len - 1;
+    var seg_buf: u8[>..] = [];
+    var recs: KvRec[>..] = [];
+    var s_arena: u8[>..] = [];
+    while si >= 0 {
+        let desc = c.cold_segs[si];
+        let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) {
+            return false, false;
+        }
+        if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) {
+            return false, false;
+        }
+        var ei = recs.len - 1;
+        while ei >= 0 {
+            let e = recs[ei];
+            if e.table_id == table_id && s_arena[e.k_off..e.k_off + e.k_len] == key {
+                if e.deleted { return false, true; }
+                out_val.append(s_arena[e.v_off..e.v_off + e.v_len]);
+                return true, true;
+            }
+            ei -= 1;
+        }
+        si -= 1;
+    }
+    return false, true;
+}
+
+// ============================================================================
+// 6. Crash Recovery (Double A/B Superblock + CRC32C Chained WAL Replay)
+// ============================================================================
+
+fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    var page_a: u8[>..] = [];
+    var page_b: u8[>..] = [];
+    var segs_a: ColdSegDesc[>..] = [];
+    var segs_b: ColdSegDesc[>..] = [];
+
+    let ra = bio_read(dev, s, SB_SLOT_A_OFF, PAGE_SIZE, page_a);
+    let rb = bio_read(dev, s, SB_SLOT_B_OFF, PAGE_SIZE, page_b);
+    let sba = if storage_sim::io_ok(ra) && page_a.len >= PAGE_SIZE {
+        decode_superblock(page_a[..], segs_a)
+    } else {
+        SuperblockData { .. }
+    };
+    let sbb = if storage_sim::io_ok(rb) && page_b.len >= PAGE_SIZE {
+        decode_superblock(page_b[..], segs_b)
+    } else {
+        SuperblockData { .. }
+    };
+    if !sba.valid && !sbb.valid { return false; }
+
+    let use_a = sba.valid && (!sbb.valid || sba.gen >= sbb.gen);
+    let sb = if use_a { sba } else { sbb };
+
+    c.sb_gen = sb.gen;
+    c.cold_segs.clear();
+    var max_seg_id: u64 = 0;
+    if use_a {
+        for d in segs_a {
+            c.cold_segs.push(d);
+            if d.seg_id > max_seg_id { max_seg_id = d.seg_id; }
+        }
+    } else {
+        for d in segs_b {
+            c.cold_segs.push(d);
+            if d.seg_id > max_seg_id { max_seg_id = d.seg_id; }
+        }
+    }
+    c.cold_next_off = sb.cold_next_off;
+    c.next_seg_id = max_seg_id + 1;
+    c.min_retained_lsn = 1;
+
+    c.kv_arena.clear();
+    c.hot_buckets.clear();
+    c.hot_nodes.clear();
+    c.hot_active_count = 0;
+    c.hot_log.clear();
+    c.warm_log.clear();
+    c.deferred_evict.clear();
+    c.epochs = EpochManager { .. };
+    c.wal_archive.clear();
+    c.cursors.clear();
+    c.notices.clear();
+    c.notice_overflow.clear();
+    init_workers(c);
+
+    var cur_crc: u32 = 0;
+    var cur_lsn: u64 = 0;
+    var valid_tail_off: u64 = 0;
+    var cur_seq: u64 = 1;
+    var matched_sb_crc = sb.wal_tail_off == 0 && sb.last_crc == 0;
+
+    var page_buf: u8[>..] = [];
+    var tmp_ops: u8[>..] = [];
+    var tmp_tids: u8[>..] = [];
+    var tmp_lsns: u64[>..] = [];
+    var tmp_ts: u64[>..] = [];
+    var tmp_fstart: i64[>..] = [];
+    var tmp_flen: i64[>..] = [];
+    var tmp_ko: i64[>..] = [];
+    var tmp_kl: i64[>..] = [];
+    var tmp_vo: i64[>..] = [];
+    var tmp_vl: i64[>..] = [];
+
+    var poff: i64 = 0;
+    while poff + PAGE_SIZE <= c.cfg.wal_zone_bytes {
+        let rr = bio_read(dev, s, WAL_START_OFF + poff, PAGE_SIZE, page_buf);
+        if rr.status == storage_sim::IoStatus.Eio { return false; }
+        if !storage_sim::io_ok(rr) || page_buf.len < PAGE_SIZE { break; }
+        var ok_hdr = false;
+        var used: i64 = 0;
+        match page_buf[0..WAL_PAGE_HDR] {
+            #bits(magic: u32le, u: u32le, seq: u64le) => {
+                ok_hdr = magic == WAL_PAGE_MAGIC && (u as i64) > WAL_PAGE_HDR && (u as i64) <= PAGE_SIZE && seq == cur_seq;
+                used = u as i64;
+            },
+            _ => {},
+        };
+        if !ok_hdr { break; }
+        var pos: i64 = WAL_PAGE_HDR;
+        var page_ok = true;
+        var page_crc = cur_crc;
+        var page_lsn = cur_lsn;
+        tmp_ops.clear();
+        tmp_tids.clear();
+        tmp_lsns.clear();
+        tmp_ts.clear();
+        tmp_fstart.clear();
+        tmp_flen.clear();
+        tmp_ko.clear();
+        tmp_kl.clear();
+        tmp_vo.clear();
+        tmp_vl.clear();
+        while pos < used {
+            let fr = decode_wal_frame(page_buf[pos..used], page_crc);
+            if !fr.ok || fr.lsn != page_lsn + 1 {
+                page_ok = false;
+                break;
+            }
+            tmp_ops.push(fr.op);
+            tmp_tids.push(fr.table_id);
+            tmp_lsns.push(fr.lsn);
+            tmp_ts.push(fr.ts);
+            tmp_fstart.push(pos);
+            tmp_flen.push(fr.total_len);
+            tmp_ko.push(pos + WAL_REC_HDR);
+            tmp_kl.push(fr.key_len);
+            tmp_vo.push(pos + WAL_REC_HDR + fr.key_len);
+            tmp_vl.push(fr.val_len);
+            page_crc = fr.frame_crc;
+            page_lsn = fr.lsn;
+            pos += fr.total_len;
+        }
+        if !page_ok { break; }
+        for i in 0..tmp_ops.len {
+            c.wal_archive.append(page_buf[tmp_fstart[i]..tmp_fstart[i] + tmp_flen[i]]);
+            if tmp_lsns[i] > sb.flushed_lsn || tmp_ops[i] == OP_CURSOR_ADVANCE {
+                let k = page_buf[tmp_ko[i]..tmp_ko[i] + tmp_kl[i]];
+                let v = page_buf[tmp_vo[i]..tmp_vo[i] + tmp_vl[i]];
+                apply_entry_mem(c, tmp_ops[i], tmp_tids[i], k, v, tmp_lsns[i], tmp_ts[i]);
+            }
+        }
+        cur_crc = page_crc;
+        cur_lsn = page_lsn;
+        valid_tail_off = (poff + PAGE_SIZE) as u64;
+        if valid_tail_off == sb.wal_tail_off && cur_crc == sb.last_crc {
+            matched_sb_crc = true;
+        }
+        cur_seq += 1;
+        poff += PAGE_SIZE;
+    }
+
+    // Fail closed if committed superblock WAL watermark or CRC chain is missing/corrupt!
+    if cur_lsn < sb.committed_lsn || cur_lsn < sb.flushed_lsn || valid_tail_off < sb.wal_tail_off || !matched_sb_crc {
+        return false;
+    }
+
+    bounds_recover(c.bounds, sb.flushed_lsn, cur_lsn);
+    c.wal_tail_off = valid_tail_off;
+    c.wal_page_seq = cur_seq;
+    c.last_crc = cur_crc;
+    // Notices are not rebuilt on recovery, so any subscriber behind `cur_lsn` must resync.
+    c.min_retained_lsn = if cur_lsn == U64_MAX { U64_MAX } else { cur_lsn + 1 };
+    return true;
+}
+
+// ============================================================================
+// 7. BLAKE3-256 Incremental Snapshots & PITR `restore_until`
+// ============================================================================
+
+fn compute_manifest_hash(base_lsn: u64, segs: const ColdSegDesc[:],
+                         cursors: const DurableCursor[:], out: u8[32]&) {
+    var mh = blake3::Hasher { .. };
+    var hdr_b: u8[24] = [0; 24];
+    put_u64_le(hdr_b[..], 0, base_lsn);
+    put_u64_le(hdr_b[..], 8, segs.len as u64);
+    put_u64_le(hdr_b[..], 16, cursors.len as u64);
+    blake3::update(mh, hdr_b[..]);
+    for desc in segs {
+        blake3::update(mh, desc.digest[..]);
+    }
+    var cb: u8[24] = [0; 24];
+    for cur in cursors {
+        put_u64_le(cb[..], 0, cur.acked_lsn);
+        put_u64_le(cb[..], 8, cur.updated_ms);
+        put_u64_le(cb[..], 16, cur.group_len as u64);
+        blake3::update(mh, cb[..]);
+        blake3::update(mh, cursor_name(cur));
+    }
+    blake3::finalize(mh, out);
+}
+
+fn create_snapshot<D>(c: GforkCore&, dev: D&, s: sim::Sim&,
+                      store: ContentStore&, man_out: SnapshotManifest&) -> bool {
+    man_out.base_lsn = 0;
+    man_out.segs.clear();
+    man_out.cursors.clear();
+    freeze_warm(c);
+    if !flush_cold(c, dev, s) { return false; }
+    man_out.base_lsn = c.bounds.flushed;
+    var seg_buf: u8[>..] = [];
+    for desc in c.cold_segs {
+        let ck = ChunkKey { digest: desc.digest };
+        if !store.chunks.contains(ck) {
+            let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+            if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) {
+                return false;
+            }
+            let actual = blake3::hash(seg_buf[..]);
+            if !blake3::digest_eq(actual, desc.digest) { return false; }
+            let doff = store.data.len;
+            store.data.append(seg_buf[..]);
+            let _ = store.chunks.insert(ck, ByteSpan { off: doff, len: seg_buf.len });
+        }
+        man_out.segs.push(desc);
+    }
+    for cur in c.cursors {
+        man_out.cursors.push(cur);
+    }
+    compute_manifest_hash(man_out.base_lsn, man_out.segs[..], man_out.cursors[..], man_out.manifest_hash);
+    return true;
+}
+
+// PITR: restores exact KV state & durable cursors as of `target_lsn` from a BLAKE3-256
+// snapshot + continuous WAL archive (fails closed on tampered manifest, chunk, CRC chain, or truncated WAL!).
+fn restore_until(target_lsn: u64, snap: const SnapshotManifest&, store: ContentStore&,
+                 wal_archive: const u8[:], out: TempSnap&) -> bool {
+    out.as_of_lsn = target_lsn;
+    out.valid = false;
+    out.arena.clear();
+    out.recs.clear();
+    out.buckets.clear();
+    out.cursors.clear();
+    if target_lsn < snap.base_lsn { return false; }
+
+    var expected_mh: u8[32] = [0; 32];
+    compute_manifest_hash(snap.base_lsn, snap.segs[..], snap.cursors[..], expected_mh);
+    if !blake3::digest_eq(expected_mh, snap.manifest_hash) { return false; }
+
+    var recs: KvRec[>..] = [];
+    var s_arena: u8[>..] = [];
+    for desc in snap.segs {
+        let ck = ChunkKey { digest: desc.digest };
+        let sp_opt = ::get(store.chunks, ck);
+        if sp_opt == null { return false; }
+        let sp = sp_opt;
+        if !decode_cold_segment(store.data[sp.off..sp.off + sp.len], desc.digest, recs, s_arena) { return false; }
+        for e in recs {
+            if e.lsn <= target_lsn {
+                let _ = arena_index_put(out.buckets, out.recs, out.arena,
+                                        e.table_id, e.deleted, e.lsn, e.ts, 0,
+                                        s_arena[e.k_off..e.k_off + e.k_len],
+                                        s_arena[e.v_off..e.v_off + e.v_len], true);
+            }
+        }
+    }
+    for cur in snap.cursors {
+        out.cursors.push(cur);
+    }
+
+    if target_lsn > snap.base_lsn {
+        var pos: i64 = 0;
+        var cur_crc: u32 = 0;
+        var prev_lsn: u64 = 0;
+        while prev_lsn < target_lsn && pos < wal_archive.len {
+            let fr = decode_wal_frame(wal_archive[pos..], cur_crc);
+            if !fr.ok || fr.lsn != prev_lsn + 1 { return false; }
+            cur_crc = fr.frame_crc;
+            prev_lsn = fr.lsn;
+            if fr.lsn > snap.base_lsn {
+                let key = wal_archive[pos + WAL_REC_HDR..pos + WAL_REC_HDR + fr.key_len];
+                let val = wal_archive[pos + WAL_REC_HDR + fr.key_len..pos + fr.total_len];
+                if fr.op == OP_CURSOR_ADVANCE {
+                    if val.len >= 8 {
+                        let ack = match val[0..8] { #bits(v: u64le) => v, _ => 0 as u64 };
+                        apply_cursor_update(out.cursors, key, ack, fr.ts);
+                    }
+                } else {
+                    let _ = arena_index_put(out.buckets, out.recs, out.arena,
+                                            fr.table_id, fr.op == OP_DEL, fr.lsn, fr.ts, 0,
+                                            key, val, true);
+                }
+            }
+            pos += fr.total_len;
+        }
+        if prev_lsn < target_lsn { return false; }
+    }
+    out.valid = true;
+    return true;
+}
+
+// ============================================================================
+// 8. Unified Reactive WAL Watch & Unpinned Temporal `snap_as_of`
+// ============================================================================
+
+pure fn notice_matches(c: const GforkCore&, n: const CommitNotice&, table_mask: u64, key_filter: u64) -> bool {
+    if (n.table_mask & table_mask) == 0 { return false; }
+    if key_filter == 0 { return true; }
+    if n.key_bloom_64 != BLOOM_OVERFLOW_SENTINEL {
+        let bit = (1 as u64) << (key_filter & 63);
+        return (n.key_bloom_64 & bit) != 0;
+    }
+    for i in n.overflow_off..n.overflow_off + n.overflow_len {
+        let kr = c.notice_overflow[i];
+        if kr.key_hash == key_filter && (kr.table_id < 64 && ((table_mask & ((1 as u64) << kr.table_id)) != 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Reconnectable gap-free WAL watch wired through `SubRing`: enforces `min_retained_lsn`
+// compaction bounds and `sub.state.cap` slow-client eviction isolation.
+fn watch_from(c: const GforkCore&, sub: SubRing&, last_lsn: u64, min_lsn: u64,
+              out: CommitNotice[>..]&) -> WatchStatus {
+    out.clear();
+    if sub.state.evicted { return WatchStatus.NeedResync; }
+    let start_after = if min_lsn > 0 && (min_lsn - 1) > last_lsn { min_lsn - 1 } else { last_lsn };
+    let want_next = if start_after == U64_MAX { U64_MAX } else { start_after + 1 };
+    if want_next < c.min_retained_lsn {
+        return WatchStatus.NeedResync;
+    }
+    // Enqueue all matching notices after `start_after` into `sub`; overflow triggers slow-client eviction.
+    for ni in 0..c.notices.len {
+        let n = c.notices[ni];
+        if n.lsn <= start_after { continue; }
+        if notice_matches(c, n, sub.table_mask, sub.key_filter) {
+            if !sub_push_notice(sub, ni) {
+                return WatchStatus.NeedResync;
+            }
+        }
+    }
+    var nidx: i64 = -1;
+    while sub_pop_notice(sub, nidx) {
+        if nidx >= 0 && nidx < c.notices.len {
+            let n = c.notices[nidx];
+            out.push(n);
+            if n.lsn > sub.state.last_lsn { sub_set_last_lsn(sub, n.lsn); }
+        }
+    }
+    return if out.len > 0 { WatchStatus.Ok } else { WatchStatus.Empty };
+}
+
+// Unified Temporal `snap_as_of(lsn)`: reads Cold O_DIRECT segments (BLAKE3 verified) + WAL archive
+// into a bounded `TempSnap` WITHOUT ever pinning Hot/Warm MVCC epochs!
+fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: TempSnap&) -> bool {
+    out.as_of_lsn = target_lsn;
+    out.valid = false;
+    out.arena.clear();
+    out.recs.clear();
+    out.buckets.clear();
+    out.cursors.clear();
+    if target_lsn > c.bounds.tail { return false; }
+
+    var seg_buf: u8[>..] = [];
+    var recs: KvRec[>..] = [];
+    var s_arena: u8[>..] = [];
+    var max_cold_lsn: u64 = 0;
+    for desc in c.cold_segs {
+        if desc.min_lsn > target_lsn { continue; }
+        let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
+        if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return false; }
+        for e in recs {
+            if e.lsn <= target_lsn {
+                let _ = arena_index_put(out.buckets, out.recs, out.arena,
+                                        e.table_id, e.deleted, e.lsn, e.ts, 0,
+                                        s_arena[e.k_off..e.k_off + e.k_len],
+                                        s_arena[e.v_off..e.v_off + e.v_len], true);
+                if e.lsn > max_cold_lsn { max_cold_lsn = e.lsn; }
+            }
+        }
+    }
+
+    if target_lsn > 0 {
+        var pos: i64 = 0;
+        var cur_crc: u32 = 0;
+        var prev_lsn: u64 = 0;
+        while prev_lsn < target_lsn && pos < c.wal_archive.len {
+            let fr = decode_wal_frame(c.wal_archive[pos..], cur_crc);
+            if !fr.ok || fr.lsn != prev_lsn + 1 { return false; }
+            cur_crc = fr.frame_crc;
+            prev_lsn = fr.lsn;
+            let key = c.wal_archive[pos + WAL_REC_HDR..pos + WAL_REC_HDR + fr.key_len];
+            let val = c.wal_archive[pos + WAL_REC_HDR + fr.key_len..pos + fr.total_len];
+            if fr.op == OP_CURSOR_ADVANCE {
+                if val.len >= 8 {
+                    let ack = match val[0..8] { #bits(v: u64le) => v, _ => 0 as u64 };
+                    apply_cursor_update(out.cursors, key, ack, fr.ts);
+                }
+            } else if fr.lsn > max_cold_lsn {
+                let _ = arena_index_put(out.buckets, out.recs, out.arena,
+                                        fr.table_id, fr.op == OP_DEL, fr.lsn, fr.ts, 0,
+                                        key, val, true);
+            }
+            pos += fr.total_len;
+        }
+        if prev_lsn < target_lsn { return false; }
+    }
+    out.valid = true;
+    return true;
+}
+
+fn temp_snap_get(snap: TempSnap&, table_id: u8, key: const u8[:], out_val: u8[>..]&) -> bool {
+    out_val.clear();
+    let idx = arena_index_find(snap.buckets, snap.recs[..], snap.arena[..], table_id, key, false);
+    if idx < 0 { return false; }
+    let rec = snap.recs[idx];
+    if rec.deleted { return false; }
+    out_val.append(snap.arena[rec.v_off..rec.v_off + rec.v_len]);
+    return true;
+}
+
+// Pluggable `inspect_html` view hook (M3 integration for `gfork_dash`).
+fn inspect_html(c: const GforkCore&, out: u8[>..]&) {
+    let ks: (const u8[:])[6] = ["flushed_lsn", "head_lsn", "ro_lsn", "tail_lsn", "cold_segments", "active_epochs"];
+    let v0 = str(c.bounds.flushed);
+    let v1 = str(c.bounds.head);
+    let v2 = str(c.bounds.ro);
+    let v3 = str(c.bounds.tail);
+    let v4 = str(c.cold_segs.len);
+    let v5 = str(c.epochs.active_readers);
+    let vs: (const u8[:])[6] = [v0[..], v1[..], v2[..], v3[..], v4[..], v5[..]];
+    trace_ir::inspect_card_html("GforkCore HybridLog", ks[..], vs[..], out);
+}
+
+// ============================================================================
+// 9. Formal `@spec::model` Specifications (`gfork_hybrid_log` & `gfork_watch`)
+// ============================================================================
+
+@spec::model("gfork_hybrid_log")
+struct HybridLogModel {
+    wal_appended:  u8 = 0, // Unfsynced WAL append
+    disk_lsn:      u8 = 0, // Durable fsynced WAL LSN (committed tail)
+    ro:            u8 = 0, // Warm read-only watermark
+    cold_written:  u8 = 0, // Cold segment written to disk (pre-superblock flip)
+    flushed:       u8 = 0, // Durable superblock-flipped Cold watermark
+    head:          u8 = 0, // In-RAM head evicted up to flushed
+    mvcc_pins:     u8 = 0, // Short-lived Hot/Warm MVCC reader pins
+    snaps_taken:   u8 = 0, // Unpinned temporal `snap_as_of` count
+    crashes:       u8 = 0,
+}
+
+const HL_MAX_LSN: u8 = 3;
+
+fn hl_step(cur: const HybridLogModel&, em: spec::Emitter<HybridLogModel>&) {
+    // 0: Stage unfsynced WAL append
+    if cur.wal_appended < HL_MAX_LSN && cur.wal_appended == cur.disk_lsn {
+        var n = cur;
+        n.wal_appended += 1;
+        spec::emit(em, 0, n);
+    }
+    // 1: Fsync WAL batch -> durable tail advances
+    if cur.disk_lsn < cur.wal_appended {
+        var n = cur;
+        n.disk_lsn = n.wal_appended;
+        spec::emit(em, 1, n);
+    }
+    // 2: Freeze Hot -> Warm Read-Only RAM
+    if cur.ro < cur.disk_lsn {
+        var n = cur;
+        n.ro = n.disk_lsn;
+        spec::emit(em, 2, n);
+    }
+    // 3: Write Cold BLAKE3 segment (pre-superblock flip; crash here drops uncommitted cold seg)
+    if cur.cold_written < cur.ro {
+        var n = cur;
+        n.cold_written = n.ro;
+        spec::emit(em, 3, n);
+    }
+    // 4: Atomic A/B superblock flip -> advances `flushed = head = cold_written`
+    if cur.flushed < cur.cold_written {
+        var n = cur;
+        n.flushed = n.cold_written;
+        n.head = n.cold_written;
+        spec::emit(em, 4, n);
+    }
+    // 5: Temporal `snap_as_of` (advances `snaps_taken` while NEVER modifying `mvcc_pins`!)
+    if cur.disk_lsn > 0 && cur.snaps_taken < 1 {
+        var n = cur;
+        n.snaps_taken += 1;
+        spec::emit(em, 5, n);
+    }
+    // 6/7: Short-lived MVCC pin / unpin
+    if cur.mvcc_pins < 1 {
+        var n = cur;
+        n.mvcc_pins += 1;
+        spec::emit(em, 6, n);
+    }
+    if cur.mvcc_pins > 0 {
+        var n = cur;
+        n.mvcc_pins -= 1;
+        spec::emit(em, 7, n);
+    }
+    // 8 (fault): Crash drops unfsynced WAL (`wal_appended -> disk_lsn`) and unflipped Cold seg
+    // (`cold_written -> flushed`) and resets `ro = flushed` (Hot recovery)!
+    if cur.crashes < 1 && (cur.wal_appended > cur.disk_lsn || cur.cold_written > cur.flushed || cur.disk_lsn > 0) {
+        var n = cur;
+        n.crashes += 1;
+        n.mvcc_pins = 0;
+        n.wal_appended = n.disk_lsn;
+        n.cold_written = n.flushed;
+        n.head = n.flushed;
+        n.ro = n.flushed;
+        spec::emit(em, 8, n);
+    }
+}
+
+fn ::spec_step(cur: const gfork_core::HybridLogModel&, em: spec::Emitter<gfork_core::HybridLogModel>&) {
+    gfork_core::hl_step(cur, em);
+}
+
+pure fn ::spec_inv(st: const gfork_core::HybridLogModel&, idx: i64) -> bool {
+    return match idx {
+        0 => st.flushed <= st.head && st.head <= st.ro && st.ro <= st.disk_lsn && st.disk_lsn <= st.wal_appended,
+        1 => st.flushed <= st.cold_written && st.cold_written <= st.disk_lsn,
+        _ => st.mvcc_pins <= 1,
+    };
+}
+
+pure fn ::spec_wit(st: const gfork_core::HybridLogModel&, idx: i64) -> bool {
+    return match idx {
+        0 => st.flushed == gfork_core::HL_MAX_LSN && st.snaps_taken == 1 && st.mvcc_pins == 0,
+        _ => st.crashes == 1 && st.disk_lsn > st.flushed && st.ro == st.flushed,
+    };
+}
+
+pure fn ::spec_temp(st: const gfork_core::HybridLogModel&, idx: i64, is_q: bool) -> bool {
+    return st.flushed == gfork_core::HL_MAX_LSN;
+}
+
+fn verify_hybrid_log_spec(rep: spec::VerifyReport&) {
+    let inits: HybridLogModel[1] = [HybridLogModel {}];
+    let acts: (const u8[:])[9] = [
+        "stage_wal", "fsync_wal", "freeze_warm", "write_cold",
+        "flip_sb", "snap_as_of", "pin", "unpin", "crash",
+    ];
+    let invs: (const u8[:])[3] = ["zone_order", "cold_sb_order", "bounded_mvcc_pins"];
+    let wits: (const u8[:])[2] = ["unpinned_snap_at_cold_flush", "crash_recovers_to_hot"];
+    let temps: spec::TemporalDesc[1] = [spec::TemporalDesc { name: "can_flush_cold", kind: spec::TEMP_POSSIBLE }];
+    spec::verify_exact(
+        inits[..], acts[..], invs[..], wits[..], temps[..],
+        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: true, progress_every: 0, .. },
+        rep
+    );
+}
+
+@spec::model("gfork_watch")
+struct WatchModel {
+    staged_lsn:       u8   = 0,
+    committed_lsn:    u8   = 0,
+    emitted_lsn:      u8   = 0,
+    min_retained_lsn: u8   = 1,
+    sub_last_lsn:     u8   = 0,
+    ring_len:         u8   = 0,
+    evicted:          bool = false,
+}
+
+const WM_MAX_LSN:  u8 = 4;
+const WM_RING_CAP: u8 = 2;
+
+fn wm_step(cur: const WatchModel&, em: spec::Emitter<WatchModel>&) {
+    // 0: Stage pre-fsync write (must NOT emit notice yet!)
+    if cur.staged_lsn < WM_MAX_LSN && cur.staged_lsn == cur.committed_lsn {
+        var n = cur;
+        n.staged_lsn += 1;
+        spec::emit(em, 0, n);
+    }
+    // 1: Commit durable fsync (advances `committed_lsn`, notice still pending)
+    if cur.committed_lsn < cur.staged_lsn {
+        var n = cur;
+        n.committed_lsn = n.staged_lsn;
+        spec::emit(em, 1, n);
+    }
+    // 2: Post-commit emit into bounded SubRing (only when `emitted_lsn < committed_lsn`)
+    if cur.emitted_lsn < cur.committed_lsn {
+        var n = cur;
+        n.emitted_lsn += 1;
+        if !n.evicted {
+            if n.ring_len < WM_RING_CAP {
+                n.ring_len += 1;
+            } else {
+                n.evicted = true;
+            }
+        }
+        spec::emit(em, 2, n);
+    }
+    // 3: Subscriber consumes next retained notice monotonically
+    if !cur.evicted && cur.ring_len > 0 && cur.sub_last_lsn < cur.emitted_lsn &&
+       (cur.sub_last_lsn + 1) >= cur.min_retained_lsn {
+        var n = cur;
+        n.ring_len -= 1;
+        n.sub_last_lsn += 1;
+        spec::emit(em, 3, n);
+    }
+    // 4: Subscriber resyncs after eviction OR compaction gap (including `sub_last_lsn == 0` when `min_retained_lsn > 1`)
+    if cur.evicted || (cur.sub_last_lsn + 1 < cur.min_retained_lsn) {
+        var n = cur;
+        n.evicted = false;
+        n.ring_len = 0;
+        n.sub_last_lsn = n.committed_lsn;
+        spec::emit(em, 4, n);
+    }
+    // 5: Compaction advances `min_retained_lsn`
+    if cur.min_retained_lsn < cur.committed_lsn {
+        var n = cur;
+        n.min_retained_lsn += 1;
+        spec::emit(em, 5, n);
+    }
+}
+
+fn ::spec_step(cur: const gfork_core::WatchModel&, em: spec::Emitter<gfork_core::WatchModel>&) {
+    gfork_core::wm_step(cur, em);
+}
+
+pure fn ::spec_inv(st: const gfork_core::WatchModel&, idx: i64) -> bool {
+    return match idx {
+        0 => st.emitted_lsn <= st.committed_lsn && st.committed_lsn <= st.staged_lsn,
+        1 => st.sub_last_lsn <= st.committed_lsn,
+        _ => st.ring_len <= gfork_core::WM_RING_CAP,
+    };
+}
+
+pure fn ::spec_wit(st: const gfork_core::WatchModel&, idx: i64) -> bool {
+    return match idx {
+        0 => st.evicted,
+        _ => !st.evicted && st.sub_last_lsn == gfork_core::WM_MAX_LSN,
+    };
+}
+
+pure fn ::spec_temp(st: const gfork_core::WatchModel&, idx: i64, is_q: bool) -> bool {
+    return if is_q { !st.evicted && st.sub_last_lsn == st.committed_lsn } else { st.evicted };
+}
+
+fn verify_watch_spec(rep: spec::VerifyReport&) {
+    let inits: WatchModel[1] = [WatchModel {}];
+    let acts: (const u8[:])[6] = ["stage_write", "commit_fsync", "emit_notice", "sub_consume", "sub_resync", "compact"];
+    let invs: (const u8[:])[3] = ["no_phantom_push", "monotonic_sub", "bounded_ring"];
+    let wits: (const u8[:])[2] = ["slow_client_evicted", "caught_up_after_resync"];
+    let temps: spec::TemporalDesc[1] = [spec::TemporalDesc { name: "evicted_can_resync", kind: spec::TEMP_LEADSTO }];
+    spec::verify_exact(
+        inits[..], acts[..], invs[..], wits[..], temps[..],
+        spec::VerifyOpts { check_deadlock: false, check_coverage: true, check_temporal: true, progress_every: 0, .. },
+        rep
+    );
+}

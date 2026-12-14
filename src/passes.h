@@ -115,7 +115,10 @@ struct TextChange {
 
 // Frontend & formatter (tu_parser.cpp)
 vector<Import> ParseFileTop(Ast &ast, const string &filename, const string &source, int fileidx,
-                            function<int(const string &, string, Line)> addsource);
+                            function<int(const string &, string, Line)> addsource,
+                            string_view filens = {},
+                            const unordered_map<string_view, string_view> *nsaliases = nullptr,
+                            bool is_sub = false);
 uint64_t ScanFileInterface(const string &source, const string &filename, vector<FnBodySpan> &spans);
 Block *ParseFnBodyAt(Ast &ast, const string &filename, const string &sub_src, int fileidx,
                      int start_line, SFunction *sf);

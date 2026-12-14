@@ -538,7 +538,8 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             !sub->shaders.empty() || !sub->top_locals.empty() || sub->has_platform ||
             sub->nbakes != 0 || !sub->sources.empty() || !sub->unknowntypes.empty() ||
             !sub->corostates.empty() || !sub->vardefs.empty() ||
-            !sub->top_const_asserts.empty() || !sub->check_requests.empty())
+            !sub->top_const_asserts.empty() || !sub->check_requests.empty() ||
+            !sub->whole_program_inserts.empty())
             return false;
         // Inline `struct { ... }` types use Ast::structs.size() for `__anon_t<N>`; bail to serial.
         for (auto st : sub->structs) if (st->isanon) return false;
@@ -593,18 +594,18 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         ast.parsed_subs.push_back(std::move(sub));
         return true;
     };
-    auto drain_queue = [&]() {
-        auto make_addsource = [&](int pkg) {
-            return [&, pkg](const string &name, string text, Line site) {
-                auto idx = (int)ast.sources.size();
-                ast.sources.emplace_back(name, make_unique<string>(std::move(text)));
-                ast.filepkg.push_back(pkg);
-                importsof.emplace_back();
-                ast.runsites[idx] = site;
-                ast.ReadLineMap(idx);
-                return idx;
-            };
+    auto make_addsource = [&](int pkg) {
+        return [&, pkg](const string &name, string text, Line site) {
+            auto idx = (int)ast.sources.size();
+            ast.sources.emplace_back(name, make_unique<string>(std::move(text)));
+            ast.filepkg.push_back(pkg);
+            importsof.emplace_back();
+            ast.runsites[idx] = site;
+            ast.ReadLineMap(idx);
+            return idx;
         };
+    };
+    auto drain_queue = [&]() {
         while (!queue.empty()) {
             // Parallel per-file batch parse when >= 2 independent imported files are queued.
             // shortcut: drains queued wave BFS-style rather than LIFO DFS; global init order is
@@ -743,8 +744,59 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             enqueue_imports(filename, path, fileidx, pkg, imports);
         }
     };
+    auto propagate_emitted_imports = [&](int emitted_idx) {
+        int orig = emitted_idx;
+        for (auto it = ast.runsites.find(orig); it != ast.runsites.end(); it = ast.runsites.find(orig))
+            orig = it->second.fileidx;
+        if (orig != emitted_idx && orig >= 0 && orig < (int)importsof.size()) {
+            importsof[orig].insert(importsof[orig].end(), importsof[emitted_idx].begin(), importsof[emitted_idx].end());
+        }
+    };
     drain_queue();
     if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
+    // Stage-1.5 `#insert(whole_program) #run`: runs post-parse, pre-TC once all imported
+    // modules have populated Stage-1 reflection tables; emitted imports/decls drain cleanly.
+    size_t wp_idx = 0;
+    auto drain_whole_program = [&]() {
+        while (wp_idx < ast.whole_program_inserts.size() && ast.errors.empty() && ast.comptime) {
+            auto di = ast.whole_program_inserts[wp_idx++];
+            int depth = 0;
+            for (auto f = di.rq.line.fileidx; ast.runsites.count(f); f = ast.runsites[f].fileidx) depth++;
+            if (depth >= 8) {
+                Diagnostic d;
+                d.where = LocOf(di.rq.line);
+                d.message = "#insert(whole_program) #run nests too deep";
+                ast.Report(d);
+                break;
+            }
+            string emname = cat(di.rq.file, "#run", di.rq.nth);
+            string text;
+            try {
+                text = ast.comptime(di.rq, emname);
+            } catch (CompileError &e) {
+                if (!e.diags.empty() && e.diags[0].where.fileidx < 0) {
+                    for (auto &d : e.diags) ast.Report(d);
+                } else {
+                    Diagnostic d;
+                    d.where = LocOf(di.rq.line);
+                    d.message = e.msg;
+                    ast.Report(d);
+                }
+                continue;
+            }
+            if (text.empty() || !ast.errors.empty()) continue;
+            auto idx = make_addsource(di.pkg)(emname, std::move(text), di.rq.line);
+            string emfile = ast.sources[idx].first;
+            const string &emsrc = *ast.sources[idx].second;
+            auto emimps = ParseFileTop(ast, emfile, emsrc, idx, make_addsource(di.pkg),
+                                       di.filens, &di.nsaliases, true);
+            enqueue_imports(emfile, di.rq.origin, idx, di.pkg, emimps);
+            propagate_emitted_imports(idx);
+            drain_queue();
+            if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
+        }
+    };
+    drain_whole_program();
     if (!ran_platform_entry && ast.platform.active && ast.errors.empty() && ast.comptime) {
         ran_platform_entry = true;
         const auto &pname = ast.platform.name;
@@ -771,28 +823,18 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 Diagnostic d;
                 d.where = LocOf(ast.platform.line);
                 d.message = e.msg;
-                d.text = e.msg;
                 ast.Report(d);
             }
             if (!text.empty() && ast.errors.empty()) {
-                auto idx = (int)ast.sources.size();
-                ast.sources.emplace_back(emname, make_unique<string>(std::move(text)));
-                ast.filepkg.push_back(0);
-                importsof.emplace_back();
-                ast.runsites[idx] = ast.platform.line;
-                ast.ReadLineMap(idx);
-                auto emimps = ParseFileTop(ast, ast.sources[idx].first, *ast.sources[idx].second, idx,
-                    [&](const string &name, string subtext, Line site) {
-                        auto sidx = (int)ast.sources.size();
-                        ast.sources.emplace_back(name, make_unique<string>(std::move(subtext)));
-                        ast.filepkg.push_back(0);
-                        importsof.emplace_back();
-                        ast.runsites[sidx] = site;
-                        ast.ReadLineMap(sidx);
-                        return sidx;
-                    });
-                enqueue_imports(ast.sources[idx].first, rootpath, idx, 0, emimps);
+                auto idx = make_addsource(0)(emname, std::move(text), ast.platform.line);
+                string emfile = ast.sources[idx].first;
+                const string &emsrc = *ast.sources[idx].second;
+                auto emimps = ParseFileTop(ast, emfile, emsrc, idx, make_addsource(0));
+                enqueue_imports(emfile, rootpath, idx, 0, emimps);
+                propagate_emitted_imports(idx);
                 drain_queue();
+                if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
+                drain_whole_program();
             }
         }
         if (ast.platform_has_hook(pname, "check")) {

@@ -1619,10 +1619,17 @@ struct Parser {
         return next.tok == T_TAGSTR;
     }
 
-    // `insert # run` after the first `#`.
-    void ExpectInsertRun() {
+    // `insert # run` after the first `#`. When `whole_program` is non-null, also accepts `#insert(whole_program) #run`.
+    void ExpectInsertRun(bool *whole_program = nullptr) {
         if (!AtWord("insert")) Error("expected #insert #run expression; #import module; or #import_file \"path\" as name; after #");
         lex.Next();
+        if (IsNext(T_LPAREN)) {
+            if (!whole_program) Error("#insert(whole_program) is only valid at file scope");
+            if (!AtWord("whole_program")) Error("expected `whole_program` in #insert(...)");
+            lex.Next();
+            Expect(T_RPAREN, "#insert(whole_program)");
+            *whole_program = true;
+        }
         Expect(T_HASH, "directive");
         if (!AtWord("run")) Error("expected #run after #insert");
         lex.Next();
@@ -1769,13 +1776,23 @@ struct Parser {
         }
         if (!notes.empty()) Error("cannot attach notes to #insert / tagged directive");
         Ast::ComptimeRequest rq;
+        bool whole_program = false;
         if (lex.tok == T_TAGSTR) {
             rq = MakeTaggedRequest(line, lex.stag, lex.sval);
             lex.Next();
             IsNext(T_SEMI);
         } else {
-            ExpectInsertRun();
+            ExpectInsertRun(&whole_program);
             rq = ParseRunToSemi(line);
+        }
+        if (whole_program) {
+            if (tentative) Error("#insert(whole_program) in a place the parser tries before it knows what it is");
+            declseen = true;
+            if (!ast.comptime) return;
+            PopulateRequest(rq);
+            int pkg = (fileidx >= 0 && fileidx < (int)ast.filepkg.size()) ? ast.filepkg[fileidx] : 0;
+            ast.whole_program_inserts.push_back({ std::move(rq), pkg, filens, nsaliases });
+            return;
         }
         string name, text;
         if (!RunProgram(rq, line, name, text)) return;
