@@ -106,6 +106,7 @@ struct Regex {
     placed:      bool,         // whether every group has a fixed place
     has_anchors: bool,         // uses leftmost-first PikeVM for ^ $ \A \z \b \B
     anchored_bo: u8,           // 1 = leading \A / ^, 2 = leading (?m)^
+    lit_anchor:  u8,           // 1 = ^lit/\Alit, 2 = lit$/lit\z, 3 = ^lit$/\Alit\z (single-line)
     entry:       i32,          // where the program starts an anchored match
     classes:     u8[256],      // byte -> its column in the DFAs
     skip:        Skip,
@@ -193,7 +194,7 @@ fn nothing() -> Regex {
     let dead = Dfa { start: 0, match_end: 1, special: 1, trans: [0] };
     let none: ByteSet = byte_set([false; 256]);
     return Regex {
-        groups:  1, nullable: false, placed: false, has_anchors: false, anchored_bo: 0, entry: 0,
+        groups:  1, nullable: false, placed: false, has_anchors: false, anchored_bo: 0, lit_anchor: 0, entry: 0,
         classes: [0; 256], skip: Skip.Scan,
         filter:  Prefilter { len: 0, at1: 0, at2: 0, set1: none, set2: none }, inner: none,
         fwd:     dead, rev: dead, before: dead, places: [], prog: [Inst.Match], sets: [], literal: [],
@@ -652,10 +653,22 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
         if r == 3 { 0 } else { r }
     }
 
-    recursive fn exact_literal(n: i32, out: u8[>..]&) -> bool {
+    recursive fn extract_lit(n: i32, out: u8[>..]&, la: u8&) -> bool {
         match nodes[n] {
             Empty => true,
+            Anchor a => {
+                if a.kind == ANCH_TEXT_B && out.len == 0 && (la & 2) == 0 {
+                    la |= 1;
+                    return true;
+                }
+                if a.kind == ANCH_TEXT_E {
+                    la |= 2;
+                    return true;
+                }
+                false
+            },
             Bytes b => {
+                if (la & 2) != 0 { return false; }
                 var cnt = 0;
                 var ch: u8 = 0;
                 for c in 256 {
@@ -665,8 +678,8 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
                 out.push(ch);
                 true
             },
-            Cat c => exact_literal(c.first, out) && exact_literal(c.second, out),
-            Group g => exact_literal(g.sub, out),
+            Cat c => extract_lit(c.first, out, la) && extract_lit(c.second, out, la),
+            Group g => extract_lit(g.sub, out, la),
             _ => false,
         }
     }
@@ -674,8 +687,12 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
     let root = parse_alt();
     if more() { fail("unmatched )"); }
 
-    var lit_buf: u8[>..] = [];
-    if !has_anchors && !exact_literal(root, lit_buf) { lit_buf.clear(); }
+    var lit_buf:    u8[>..] = [];
+    var lit_anchor: u8      = 0;
+    if !extract_lit(root, lit_buf, lit_anchor) || lit_buf.len == 0 || (has_anchors && lit_anchor == 0) {
+        lit_buf.clear();
+        lit_anchor = 0;
+    }
     let is_lit = !has_anchors && lit_buf.len > 0;
     let no_dfa = has_anchors || is_lit;
 
@@ -695,7 +712,7 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
     // start the rest of the pattern after a leading part of its
     // concatenation, the rarest one the leading part cannot consume.
     var prefix: (bool[256])[>..] = [];
-    if !is_lit { prefix = prefix_sets(prog, sets, entry); }
+    if !is_lit && lit_anchor == 0 { prefix = prefix_sets(prog, sets, entry); }
     let filter, filter_share = choose_filter(prefix);
     var skip = Skip.Scan;
     var bprog: Inst[>..] = [];
@@ -754,6 +771,7 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
         placed:      placed,
         has_anchors: has_anchors,
         anchored_bo: if has_anchors { leading_bo(root) } else { 0 },
+        lit_anchor:  lit_anchor,
         entry:       entry,
         classes:     classes,
         skip:        skip,
@@ -1184,8 +1202,29 @@ fn pike_find(re: Regex&, text: u8[:], at: i64) -> i64, i64 {
     return best_start, best_end;
 }
 
+pure fn anchored_lit_find(re: const Regex&, text: const u8[:], at: i64) -> i64, i64 {
+    if at < 0 || at > text.len { return -1, -1; }
+    let l = re.literal.len;
+    if re.lit_anchor == 1 {
+        if at == 0 && text.len >= l && text[..l] == re.literal { return 0, l; }
+        return -1, -1;
+    }
+    if re.lit_anchor == 2 {
+        if text.len >= l && text.len - l >= at && text[text.len - l..] == re.literal {
+            return text.len - l, text.len;
+        }
+        return -1, -1;
+    }
+    if at == 0 && text.len == l && text == re.literal { return 0, l; }
+    return -1, -1;
+}
+
 // The end of the leftmost-first match that starts at or after `at`, or -1.
 fn find_end(re: Regex&, text: u8[:], at: i64) -> i64 {
+    if re.lit_anchor != 0 {
+        let _, e = anchored_lit_find(re, text, at);
+        return e;
+    }
     if re.has_anchors {
         let _, e = pike_find(re, text, at);
         return e;
@@ -1250,6 +1289,7 @@ fn find_start(re: Regex&, text: u8[:], at: i64, end: i64) -> i64 {
 // The leftmost-first match: where it starts and where it ends; -1, -1 if
 // there is none.
 fn find(re: Regex&, text: u8[:]) -> i64, i64 {
+    if re.lit_anchor != 0 { return anchored_lit_find(re, text, 0); }
     if re.has_anchors { return pike_find(re, text, 0); }
     let e = find_end(re, text, 0);
     if e < 0 { return -1, -1; }
@@ -1257,6 +1297,7 @@ fn find(re: Regex&, text: u8[:]) -> i64, i64 {
 }
 
 fn find_from(re: Regex&, text: u8[:], at: i64) -> i64, i64 {
+    if re.lit_anchor != 0 { return anchored_lit_find(re, text, at); }
     if re.has_anchors { return pike_find(re, text, at); }
     let e = find_end(re, text, at);
     if e < 0 { return -1, -1; }

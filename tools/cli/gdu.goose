@@ -426,11 +426,11 @@ fn measure_target(target: const u8[:], opts: DuOpts, seen: InodeSet&,
         seed_depths.push(1);
     }
 
-    let hw = if opts.threads > 0 { opts.threads } else { hardware_threads() };
+    let hw = if opts.threads > 0 { opts.threads } else { min(hardware_threads(), 4) };
     var nw = if hw > 1 { hw } else { 1 };
 
-    // Under `-s` (eff_depth == 0), expand shallow level-1 trees one level so all cores stay saturated.
-    if eff_depth == 0 && nw > 1 && seed_offs.len > 0 && seed_offs.len < nw * 2 {
+    // Under `-s` (eff_depth == 0), expand shallow level-1 trees one level only if fewer dirs than workers.
+    if eff_depth == 0 && nw > 1 && seed_offs.len > 0 && seed_offs.len < nw {
         var n_offs:   i32[>..] = [];
         var n_lens:   i32[>..] = [];
         var n_depths: i32[>..] = [];
@@ -475,10 +475,11 @@ fn measure_target(target: const u8[:], opts: DuOpts, seen: InodeSet&,
     #if TARGET_OS != "wasi" {
         if nw > 1 {
             ran_par = true;
+            // Spawn `nw - 1` helper threads for partitions `1..nw` and execute partition `0` on main.
             let reply_to = worker_id();
             var wids: i64[>..] = [];
             var pay:  u8[>..]  = [];
-            for w in 0..nw {
+            for w in 1..nw {
                 let tid = thread_spawn(du_worker, reply_to);
                 wids.push(tid);
                 pay.clear();
@@ -491,7 +492,20 @@ fn measure_target(target: const u8[:], opts: DuOpts, seen: InodeSet&,
                 }
                 let _ = mput(tid, DuJobMsg { max_depth: eff_depth, payload: copy(pay) });
             }
-            for _ in 0..nw {
+            var main_hl: u8[>..] = [];
+            var si0:     i64     = 0;
+            while si0 < seed_offs.len {
+                let dp = seed_text[seed_offs[si0]..seed_offs[si0] + seed_lens[si0]];
+                let sb, sd, sf = scan_subtree_du(dp, seed_depths[si0], eff_depth, etext, entries, main_hl);
+                rb += sb;
+                rd += sd;
+                rf += sf;
+                si0 += nw;
+            }
+            if main_hl.len > 0 {
+                apply_tagged_hardlinks(main_hl[..], 0, entries, seen, rb, rd, rf);
+            }
+            for _ in 1..nw {
                 let res = mget<DuOutMsg>();
                 rb += res.sum_bytes;
                 rd += res.sum_disk;

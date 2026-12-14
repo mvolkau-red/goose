@@ -510,7 +510,7 @@ fn compile_grep_pattern(pat: const u8[:], opts: GrepOpts, err: u8[>..]&) -> rege
     if opts.word_regexp { full.append(")\\b"); }
     let re = regex::compile(full[..], err);
     if err.len > 0 { return re, needle, false; }
-    if !opts.word_regexp && literal_is_single_line(re.literal) {
+    if !re.has_anchors && !opts.word_regexp && literal_is_single_line(re.literal) {
         needle.append(re.literal);
     }
     return re, needle, true;
@@ -760,11 +760,11 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
     expand_dir_from_raw(root, "", 0, root_gi, gf, opts, raw[..], seed_text, seeds);
     if seeds.len == 0 { return 0; }
 
-    let hw = if opts.threads > 0 { opts.threads } else { hardware_threads() };
+    let hw = if opts.threads > 0 { opts.threads } else { min(hardware_threads(), 3) };
     var nw = if hw > 1 { hw } else { 1 };
 
-    // If top-level dir has few subdirs, expand one more level to saturate all CPU cores.
-    if nw > 1 && seeds.len < nw * 2 && (opts.max_depth < 0 || opts.max_depth > 2) {
+    // If top-level dir has fewer subdirs than workers, expand one level to keep all workers busy.
+    if nw > 1 && seeds.len < nw && (opts.max_depth < 0 || opts.max_depth > 2) {
         var expanded: SeedItem[>..] = [];
         var sub_raw:  u8[>..]       = [];
         for i in 0..seeds.len {
@@ -807,10 +807,11 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
             hdr.append(gf_blob[..]);
             fs::pack_gitignore(hdr, root_gi);
 
+            // Spawn `nw - 1` helper threads for partitions `1..nw` and execute partition `0` on main!
             let reply_to = worker_id();
             var wids: i64[>..] = [];
             var pay:  u8[>..]  = [];
-            for w in 0..nw {
+            for w in 1..nw {
                 let tid = thread_spawn(grep_worker, reply_to);
                 wids.push(tid);
                 pay.clear();
@@ -828,8 +829,25 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
                 }
                 let _ = mput(tid, GrepJobMsg { opts: opts, payload: copy(pay) });
             }
-            var total: i64 = 0;
-            for _ in 0..nw {
+            var fbuf:  u8[>..] = [];
+            var dbuf:  u8[>..] = [];
+            var out:   u8[>..] = [];
+            var total: i64     = 0;
+            var si0:   i64     = 0;
+            while si0 < seeds.len {
+                let s = seeds[si0];
+                let full = seed_text[s.full_off..s.full_off + s.full_len];
+                let rel = seed_text[s.rel_off..s.rel_off + s.rel_len];
+                if s.kind == 'f' {
+                    total += process_file(full, opts, re, needle, fbuf, dbuf, out);
+                } else {
+                    total += walk_and_search_dir(full, rel, s.depth, root_gi, gf, opts, re, needle,
+                                                 fbuf, dbuf, out);
+                }
+                si0 += nw;
+            }
+            if out.len > 0 { write_stdout(out[..]); }
+            for _ in 1..nw {
                 let res = mget<GrepOutMsg>();
                 if res.out.len > 0 { write_stdout(res.out[..]); }
                 total += res.matches;

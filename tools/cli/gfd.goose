@@ -218,11 +218,12 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
 
             child_f.clear();
             if cur_full[..] == "." { child_f.append(name); } else { fs::join(child_f, cur_full[..], name); }
-            child_r.clear();
-            if cur_rel.len == 0 { child_r.append(name); } else { fs::join(child_r, cur_rel[..], name); }
-
             let is_d = kind == 'd';
-            if wopts.respect_gitignore && fs::is_ignored(gi, child_r[..], is_d) { continue; }
+            if wopts.respect_gitignore {
+                child_r.clear();
+                if cur_rel.len == 0 { child_r.append(name); } else { fs::join(child_r, cur_rel[..], name); }
+                if fs::is_ignored(gi, child_r[..], is_d) { continue; }
+            }
 
             if entry_matches(kind, child_f[..], name, opts, el, pat, pat_norm, re, mscratch) {
                 emit_entry(out, opts, kind, child_f[..]);
@@ -232,10 +233,13 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                 let cf_off = pbuf.len as! i32;
                 pbuf.append(child_f[..]);
                 let cr_off = pbuf.len as! i32;
-                pbuf.append(child_r[..]);
+                let cr_len: i32 = if wopts.respect_gitignore {
+                    pbuf.append(child_r[..]);
+                    child_r.len as! i32
+                } else { 0 };
                 stack.push(fs::DirTask {
                     full_off: cf_off, full_len: child_f.len as! i32,
-                    rel_off:  cr_off, rel_len: child_r.len as! i32,
+                    rel_off:  cr_off, rel_len: cr_len,
                     depth:    next_depth, rule_end: -1,
                 });
             }
@@ -362,11 +366,11 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
     var total = expand_fd_dir(root, "", 0, root_gi, el, opts, pat, pat_norm, re,
                               raw[..], root_out, seed_text, seeds);
 
-    let hw = if opts.threads > 0 { opts.threads } else { hardware_threads() };
+    let hw = if opts.threads > 0 { opts.threads } else { min(hardware_threads(), 3) };
     var nw = if hw > 1 { hw } else { 1 };
 
-    // Expand one extra level when top-level dir has few subdirs so all CPU cores stay saturated.
-    if nw > 1 && seeds.len > 0 && seeds.len < nw * 2 && (opts.max_depth < 0 || opts.max_depth > 2) {
+    // Expand one extra level only when top-level dir has fewer subdirs than workers.
+    if nw > 1 && seeds.len > 0 && seeds.len < nw && (opts.max_depth < 0 || opts.max_depth > 2) {
         var expanded: fs::DirTask[>..] = [];
         var sub_raw:  u8[>..]          = [];
         for i in 0..seeds.len {
@@ -406,10 +410,11 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
             hdr.append(ext_blob[..]);
             fs::pack_gitignore(hdr, root_gi);
 
+            // Spawn `nw - 1` helper threads for partitions `1..nw`, run partition `0` on main!
             let reply_to = worker_id();
             var wids: i64[>..] = [];
             var pay:  u8[>..]  = [];
-            for w in 0..nw {
+            for w in 1..nw {
                 let tid = thread_spawn(fd_worker, reply_to);
                 wids.push(tid);
                 pay.clear();
@@ -426,7 +431,17 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
                 }
                 let _ = mput(tid, FdJobMsg { opts: opts, payload: copy(pay) });
             }
-            for _ in 0..nw {
+            var main_out: u8[>..] = [];
+            var si0:      i64     = 0;
+            while si0 < seeds.len {
+                let t = seeds[si0];
+                total += walk_fd_dir(seed_text[t.full_off..t.full_off + t.full_len],
+                                     seed_text[t.rel_off..t.rel_off + t.rel_len],
+                                     t.depth, root_gi, el, opts, pat, pat_norm, re, main_out);
+                si0 += nw;
+            }
+            if main_out.len > 0 { write_stdout(main_out[..]); }
+            for _ in 1..nw {
                 let res = mget<FdOutMsg>();
                 if res.out.len > 0 { write_stdout(res.out[..]); }
                 total += res.count;
