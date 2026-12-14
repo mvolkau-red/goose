@@ -139,10 +139,12 @@ All 5 tools are **100% pure Goose** (`--release --cpu=x86-64-v3 --lto=thin`, 0 C
 
 ---
 
-## 8. Upcoming Storage, Reactive CQRS & OLAP Targets *(Phases 34–35)*
+## 8. Upcoming Storage (`GforkKV` / `GforkRecords` / `GforkColumns`) & Reactive CQRS Targets *(Phases 34–35)*
 
-| Workload | Baseline | Projected Gfork Target | Primary Mechanical Driver |
+| Workload | Competitors / Baseline | Projected Gfork Target | Primary Mechanical Driver |
 | --- | ---: | ---: | --- |
+| **`GforkKV` Embedded YCSB (≤ RAM & 4× > RAM)** | **LMDB / MDBX**, **RocksDB**, **SQLite** | **10–30 ns** hot embedded reads; **1-IOPS** cold NVMe (beats LMDB `mmap` stalls > RAM & RocksDB compaction p99) | 3-Zone Hybrid Log (`O_DIRECT` BLAKE3 segments) + 5–9 B/slot `soa` SwissTable + lock-free MVCC |
+| **`GforkKV` Networked `memtier` (P1 / P16) & Pub/Sub** | **Valkey**, **Dragonfly**, **Garnet**, **NATS JetStream KV** | **1–4M+ ops/s** (4–8c, `Volatile` cache mode); beats NATS JetStream KV + passes **real Jepsen/Elle** (`QuorumSync`) | Share-nothing Virtual Shards (`SINGLE_ISSUER` `io_ring`), `#bits` binary wire / thin RESP3, `StrPat` WAL watch |
 | **Conduit `GET /api/articles`** (6,873 B) | Goose+SQLite 26.6k / Zig 27.3k req/s | **150k – 220k req/s** (**5.6 – 8.3×**) | `GforkRecords` lock-free MVCC `soa` + O(1) `fav_count` + zero SQL/FFI |
 | **Conduit `GET /:slug`** | Goose+SQLite 98.0k / Zig 47.2k req/s | **195k – 260k req/s** (**2.0–2.7×** SQLite / **4.1–5.5×** Zig) | 1-probe SwissTable + zero-copy arena → `json::format_string` |
 | **Conduit `POST /favorite` & `/comments`** | Goose+SQLite 24.5k / 17.0k req/s | **70k–115k** / **55k–90k req/s** (**2.9–5.3×**) | `GforkCore` `io_ring` `O_DIRECT` group-commit WAL |
@@ -162,4 +164,5 @@ All 5 tools are **100% pure Goose** (`--release --cpu=x86-64-v3 --lto=thin`, 0 C
 | `goose dev --bench-edit <file>` | Resident Dev single-function edit latency | `goose dev --bench-edit tools/tla/tlc.goose` |
 | `bench/gpu/bench_gpu.goose` & `gpu_bfs_bench.goose` | Live GTX 1050 Ti SAXPY, Mandelbrot, `@monoid` Reduce & GPU Exact BFS | `goose build --release bench/gpu/gpu_bfs_bench.goose -o gpu_bfs_bench && ./gpu_bfs_bench` |
 | `bench/cli/compare.goose` & `run_cli_bench_wsl.sh` | Pure-Goose `ggrep`/`gfd`/`gdu`/`gjq`/`gawk` vs fastest Rust/C/Go rivals | `goose run bench/cli/compare.goose` · `RUNS=5 bash bench/cli/run_cli_bench_wsl.sh` |
+| `bench/gfork_kv/` *(Stage 34B)* | `GforkKV` embedded YCSB (vs LMDB/RocksDB) & networked `memtier` (vs Valkey/Dragonfly/Garnet/NATS) | `goose run bench/gfork_kv/compare.goose` |
 | `bench/plb/`, `bench/plb2/`, `bench/bddicken/`, `bench/kostya*` | Upstream cross-language microbenchmarks | See individual directory `README.md` |
