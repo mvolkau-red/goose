@@ -80,7 +80,7 @@ inline bool BreaksWithValue(Node *body) {
     auto found = false;
     function<void(Node *)> walk = [&](Node *n) {
         if (found) return;
-        if (auto b = Is<Break>(n); b && b->val) {
+        if (auto b = Is<Break>(n); b && b->val && !b->pm_exit) {
             found = true;
             return;
         }
@@ -88,7 +88,12 @@ inline bool BreaksWithValue(Node *body) {
             walk(f->iter);
             return;
         }
-        if (Is<LoopExpr>(n) || Is<While>(n) || Is<EarlyBlock>(n) || Is<FunVal>(n)) return;
+        if (auto eb = Is<EarlyBlock>(n)) {
+            if (!eb->pm_block) return;
+            n->Children(walk);
+            return;
+        }
+        if (Is<LoopExpr>(n) || Is<While>(n) || Is<FunVal>(n)) return;
         n->Children(walk);
     };
     walk(body);
@@ -2457,7 +2462,9 @@ struct TypeCheck {
     Val CheckFor(ForLoop *x, TypeExpr *expected = nullptr);
     int RealFrameIndex();
     Frame &CurRealFrame() { return frames[RealFrameIndex()]; }
-    int FindBreakScope(bool forcontinue);
+    int FindBreakScope(bool forcontinue, bool pm_exit = false);
+    Val LowerRichMatch(MatchExpr *m, TypeExpr *expected, bool wantvalue);
+    bool PatHasBindings(Node *at, TypeExpr *t, const RPat *p);
     void CheckBreak(Break *b);
     [[noreturn]] void JumpLeavesDefer(Node *at, const char *what);
     // A loop or block exits in the join of the states at its breaks
@@ -2527,7 +2534,7 @@ struct TypeCheck {
     void JudgeCallCasts(vector<SFunction *> &cands, MatchInfo &best, vector<Node *> &argnodes,
                         vector<Val> &argvals, const function<bool(vector<Val> &)> &resolves);
     void RecheckArgs(Call *c, vector<SFunction *> &cands, MatchInfo &mi, FnSpec *denv,
-                     vector<Node *> &argnodes, int skip, const function<void()> &atskip,
+                     vector<Node *> &argnodes, int skip, const function<void(size_t)> &atskip,
                      const FlowMark &entry);
     // A call checked as an operand of a call that is `discovering` is checked
     // again, in full, in that call's phase 2, so its own phase 2 waits for
@@ -3917,6 +3924,8 @@ struct TypeCheck {
                             is->expr = fix_self(is->expr);
                         } else if (auto me = Is<MatchExpr>(x)) {
                             me->scrutinee = fix_self(me->scrutinee);
+                            for (auto &es : me->extra_scrutinees) es = fix_self(es);
+                            if (me->lowered) me->lowered = fix_self(me->lowered);
                             for (auto &arm : me->arms) {
                                 if (arm.guard) arm.guard = fix_self(arm.guard);
                                 arm.body = fix_self(arm.body);

@@ -137,6 +137,14 @@ All 5 tools are **100% pure Goose** (`--release --cpu=x86-64-v3 --lto=thin`, 0 C
 
 *Note on `frawk`: no prebuilt `x86_64-linux` release binary was published on GitHub, so `gawk` was tested live against `mawk`, GNU `gawk`, and `goawk`. Install all 5 native binaries into `$GOOSE_HOME/bin/` via `goose do cli-tools`.*
 
+### 7.1 Stage 32D O(1) `StrPat` Prefix-Trie & `gs_pm_le64` Dispatch Microbenchmark *(WSL2 GCC 15.2.0 `--profile fast`, 10M rotating 16-route HTTP dispatch)*
+
+| Dispatch Strategy | Measured Latency | Speedup (`×`) | Allocations | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Linear `if` / `==` chain (baseline) | **48.4–57.3 ns/op** | 1.00× | 0 | O(N) sequential byte compares across 16 routes |
+| **Stage 32D O(1) `StrPat` length-switch + prefix-trie + `gs_pm_le64`** | **18.9–20.7 ns/op** | **2.55–2.91×** *(median **2.56×**)* | **0** | Inline `gs_pm_le64`/`32`/`16` word compares + discriminating-byte trie; dogfooded in `http::mime_for_ext` & `stdlib/platform/web.goose` |
+| **Stage 32D Typed Capture `"/api/articles/${id: i64}"`** | **49.7–70.2 ns/op** | — | **0** | Inline `gs_pm_parse_i64` + prefix/suffix word-compare (0 heap allocs) |
+
 ---
 
 ## 8. Upcoming Storage (`GforkKV` / `GforkRecords` / `GforkColumns`) & Reactive CQRS Targets *(Phases 34–35)*

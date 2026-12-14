@@ -1,7 +1,7 @@
 # Writing Goose / Gfork from Rust, Go & Zig Priors (Agent Guide)
 
 > **Purpose**: Token-budgeted, zero-hallucination cheat sheet for AI coding agents and systems developers writing **Gfork** (Goose fork). Read this once before editing any `.goose` file.
-> **Full References**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal Methods](gfork_verification_and_formal.md) · [Language Spec](reference.md) · [llms.txt](llms.txt)
+> **Full References**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Pattern Matching](gfork_pattern_matching.md) · [Verification & Formal Methods](gfork_verification_and_formal.md) · [Language Spec](reference.md) · [llms.txt](llms.txt)
 
 ---
 
@@ -33,6 +33,11 @@
 4. **Control flow & expressions**:
    - `let x = 1;` (immutable), `var x: i64 = 0;` (mutable). Optional semicolons on block-ended statements.
    - `if cond { a } else { b }` and `match x { 0 => a, _ => b }` are expressions.
+   - **Unified Pattern Matching & 6-Site Destructuring (Stage 32D)**:
+     - O(1) `StrPat` prefix-trie + inline `gs_pm_le64`: `match path { "/health" => 1, "/lots/${id: i64}/bid" => id, "/ports/${p: 1024..=65535}" => p, "/skip/${_}/tail/${k}" => k.len, "/$${esc}" => 0, _ => -1 }`.
+     - Multi-scrutinee `match a, b { .GET | .HEAD, "/ping" => ..., _, _ => ... }` (O(1) 2-level Enum+`StrPat` specialization, zero tuple alloc) & multi-arg Case Functions (`fn combine(a: Tok.Num, b: Tok.Str) -> i64 = ...`).
+     - Irrefutable destructuring works identically across all 6 sites (`let`/`var`, `for`, `fn`/Case-Fn headers, closures, `match`, `is`): `let Point { x, y } = p;`, `let .{ id, slug } = r;`, `let Kr(v) = k;`, `let [a, b] = arr;`, `for Point { &x, y }, i in pts { x += y; }`, `fn area(Shape.Rect { origin: Point { x, y }, size: [w, h] }) -> i64 = w * h + x + y;`. Refutable patterns (dynamic slices `[a, b]`, enum variants) require `match` or `guard x is Pat else { ... }`.
+     - Recursive composition & zero-overhead extensibility: `"/events/${Date { y: 2026, m, d }: parse_date}"`, `["--bind", "${h}:${p: 1024..=65535}", ..rest]`, `#bits(ver: u4, len: u16be, body: bytes(len) is "/rpc/${op}", ..rest)`, `#extract pure fn f(x) -> A, B, bool`, and Stage-1 `match #expand(sc) { ... }` + `#body(i)`.
    - Multi-return & parallel multi-assign: `fn f() -> i64, bool { return 42, true; }` called via `let v, ok = f();`; parallel swap/assign `a, b = b, a;` / `lot.bid, lot.uid = amt, uid;` evaluates all RHS before assigning targets. Discard with `let _ = expr;`.
    - Integer casts: `x as u32` (widening/checked), `x as! u64` (explicit narrowing/unchecked escape, tracked by `--verdict`).
    - **No function-value fields/arrays**: Goose functions are not first-class storable pointers; use generic `<F>` parameters or ADL overloads (`::spec_step(cur, em)`).

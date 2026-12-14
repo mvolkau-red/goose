@@ -286,7 +286,7 @@ GOOSE_IMPL const set<const Ident *> &CodeGen::SingleUses(FnSpec *sp) {
         }
         if (auto vd = Is<VarDecl>(n))
             for (auto v : vd->defs) u[v].declloop = loop;
-        if (auto m = Is<MatchExpr>(n))
+        if (auto m = Is<MatchExpr>(n); m && !m->lowered)
             for (auto &a : m->arms) {
                 if (a.binder) u[a.binder].declloop = loop;
                 for (auto c : a.captures) u[c].declloop = loop;
@@ -383,7 +383,7 @@ GOOSE_IMPL const set<const VarDef *> &CodeGen::WritableAliased(FnSpec *sp) {
         else if (auto fl = Is<ForLoop>(n);
                  fl && fl->vdef && !fl->vdef->copybind && (!fl->vdef->type || !fl->vdef->type->cq))
             mark(fl->iter);
-        else if (auto m = Is<MatchExpr>(n)) {
+        else if (auto m = Is<MatchExpr>(n); m && !m->lowered) {
             for (auto &arm : m->arms)
                 if (arm.pat.byref && arm.binder && (!arm.binder->type || !arm.binder->type->cq))
                     mark(m->scrutinee);
@@ -1074,99 +1074,104 @@ GOOSE_IMPL vector<string> CodeGen::EmitFvCall(Call *c, Dst d0) {
 GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *alldst) {
     auto sp0 = c->dispatch[0];
     auto an = CallArgNodes(c, sp0->params.size());
-    auto pos = c->dispatcharg;
-    // The scrutinee.
-    auto sn = an[pos];
-    auto st = sn->exprtype;
-    TypeExpr *enumtype = nullptr;
-    auto isref = false;
-    if (st->kind == TY_REF && st->ref->sub->kind == TY_ENUM) {
-        enumtype = st->ref->sub;
-        isref = true;
-    } else {
-        assert(st->kind == TY_ENUM);
-        enumtype = st;
+    // Unified 1D & multi-position (2D/ND) Case-Function tag dispatch.
+    vector<int> dpos = c->dispatchargs;
+    if (dpos.empty()) dpos.push_back(c->dispatcharg);
+    size_t nd = dpos.size();
+    vector<TypeExpr *> dets(nd);
+    vector<bool> disref(nd, false);
+    vector<decltype(EIOf(dets[0]))> deis(nd);
+    vector<size_t> dcnt(nd);
+    vector<int64_t> dts(nd);
+    vector<string> dp(nd), dcopied(nd), dsv(nd), dtag(nd);
+    vector<vector<string>> dsnap(nd);
+    vector<int> pos_to_k(an.size(), -1);
+    for (size_t k = 0; k < nd; k++) {
+        int p = dpos[k];
+        pos_to_k[p] = (int)k;
+        auto st = an[p]->exprtype;
+        if (st->kind == TY_REF && st->ref->sub->kind == TY_ENUM) {
+            dets[k] = st->ref->sub; disref[k] = true;
+        } else {
+            assert(st->kind == TY_ENUM);
+            dets[k] = st;
+        }
+        deis[k] = EIOf(dets[k]);
+        dcnt[k] = deis[k]->en->variants.size();
+        dts[k] = TagSize(deis[k]->en);
+        dsnap[k].resize(dcnt[k]);
     }
-    auto varmode = enumtype->enu->varmode;
-    auto ei = EIOf(enumtype);
-    auto ts = TagSize(ei->en);
-    string p, copied, sv, tag;
-    vector<string> snap(ei->en->variants.size());
-    auto scrutinee = [&]() {
-        if (varmode) {
-            if (isref) {
+    auto decode_idxs = [&](size_t flat, vector<size_t> &idxs) {
+        idxs.assign(nd, 0);
+        size_t rem = flat;
+        for (int k = (int)nd - 1; k >= 0; k--) {
+            idxs[k] = rem % dcnt[k];
+            rem /= dcnt[k];
+        }
+    };
+    // Evaluate every argument in source order; dispatched positions take a minimal
+    // snapshot (wholecopy only when some case takes a variable-size variant by value).
+    vector<vector<string>> shared(an.size());
+    for (size_t i = 0; i < an.size(); i++) {
+        int k = pos_to_k[i];
+        if (k < 0) {
+            [[maybe_unused]] auto lent = EmitArg(sp0, an, i, shared[i], true);
+            assert(!lent);
+            continue;
+        }
+        auto sn = an[i];
+        auto et = dets[k];
+        auto ei = deis[k];
+        if (et->enu->varmode) {
+            if (disref[k]) {
                 auto x = GenX(sn);
-                p = T();
-                L(CT(st), " ", p, " = ", x, ";");
+                dp[k] = T();
+                L(CT(sn->exprtype), " ", dp[k], " = ", x, ";");
             } else {
-                p = GenPtr(sn);
+                dp[k] = GenPtr(sn);
             }
-            tag = cat("*(", IntCT(TagStore(ei->en)), " *)", p);
-            // A reference input can also decay to a by-value case parameter.
-            // Copy its value now; reference cases retain the original pointer.
-            // Only a variable-size variant needs the whole value on a data
-            // stack. A fixed-size one is copied on its own and an empty one
-            // not at all, so a call into a recursive cycle, whose by-value
-            // parameters are fixed-size (§7.8), holds no stack across it.
-            auto wholecopy = false;
-            for (size_t vi = 0; vi < snap.size(); vi++)
-                wholecopy |= c->dispatch[vi]->argtypes[pos]->kind != TY_REF &&
-                             IsBytesT(VariantType(enumtype, (int)vi));
+            dtag[k] = cat("*(", IntCT(TagStore(ei->en)), " *)", dp[k]);
+            bool wholecopy = false;
+            vector<bool> need_snap(dcnt[k], false);
+            vector<size_t> idxs;
+            for (size_t flat = 0; flat < c->dispatch.size(); flat++) {
+                decode_idxs(flat, idxs);
+                auto vi = idxs[k];
+                if (c->dispatch[flat]->argtypes[i]->kind == TY_REF) continue;
+                if (IsBytesT(VariantType(et, (int)vi))) wholecopy = true;
+                else if (!VariantEmpty(ei, vi)) need_snap[vi] = true;
+            }
             if (wholecopy) {
                 string stk;
-                copied = BytesTemp(stk);
+                dcopied[k] = BytesTemp(stk);
                 auto sz = T();
-                L("int64_t ", sz, " = ", SizeX(enumtype, p), ";");
-                L("GS_MEMCPY(", Top(stk), ", ", p, ", (size_t)", sz, ");");
+                L("int64_t ", sz, " = ", SizeX(et, dp[k]), ";");
+                L("GS_MEMCPY(", Top(stk), ", ", dp[k], ", (size_t)", sz, ");");
                 Bump(stk, sz);
             } else {
-                for (size_t vi = 0; vi < snap.size(); vi++) {
-                    if (c->dispatch[vi]->argtypes[pos]->kind == TY_REF ||
-                        VariantEmpty(ei, vi))
-                        continue;
-                    auto vt = VariantType(enumtype, (int)vi);
-                    snap[vi] = T();
-                    FixedLocal(vt, snap[vi], "{0}");
+                for (size_t vi = 0; vi < dcnt[k]; vi++) {
+                    if (!need_snap[vi]) continue;
+                    auto vt = VariantType(et, (int)vi);
+                    dsnap[k][vi] = T();
+                    FixedLocal(vt, dsnap[k][vi], "{0}");
                     auto tagk = TagConst(ei, (int)vi), vct = CT(vt);
-                    L("if (", tag, " == ", tagk, ") ", snap[vi], " = *(", vct, " *)(", p, " + ", ts,
-                      ");");
+                    L("if (", dtag[k], " == ", tagk, ") ", dsnap[k][vi], " = *(", vct, " *)(",
+                      dp[k], " + ", dts[k], ");");
                 }
             }
         } else {
-            auto value = GenXD(sn, enumtype);
-            sv = T();
-            FixedLocal(enumtype, sv, value);
-            tag = cat(sv, ".tag");
-        }
-    };
-    // Evaluate every argument in source order, including the dispatched
-    // argument; its position is not necessarily the first one. The others
-    // become the C arguments every arm passes, read before the switch (the
-    // cases agree on those parameters' types).
-    vector<vector<string>> shared(an.size());
-    // Read before the switch, they count as read before later arguments
-    // that run statements, so none is lent (EmitArg): the arms' results
-    // may go wherever their destination is.
-    for (size_t i = 0; i < an.size(); i++) {
-        if ((int)i == pos) scrutinee();
-        else {
-            [[maybe_unused]] auto lent = EmitArg(sp0, an, i, shared[i], true);
-            assert(!lent);
+            auto value = GenXD(sn, et);
+            dsv[k] = T();
+            FixedLocal(et, dsv[k], value);
+            dtag[k] = cat(dsv[k], ".tag");
         }
     }
     // Shared return channels.
-    vector<string> retex(sp0->rets.size());
-    vector<string> dststk(sp0->rets.size());
-    vector<string> dstlen(sp0->rets.size());
-    // Set when a T[] result lands in a slot of another length storage: tag
-    // dispatch has no element-run form (C.3), so every arm writes the value
-    // in its own layout, and the slot's prefix replaces the arms' after the
-    // switch.
+    vector<string> retex(sp0->rets.size()), dststk(sp0->rets.size()), dstlen(sp0->rets.size());
     Dst reprefix;
     for (size_t i = 0; i < sp0->rets.size(); i++) {
         auto rt = sp0->rets[i];
-        Dst dd = alldst && i < alldst->size() ? (*alldst)[i]
-                                              : (i == 0 ? d0 : Dst {});
+        Dst dd = alldst && i < alldst->size() ? (*alldst)[i] : (i == 0 ? d0 : Dst {});
         if (IsResz(rt)) {
             if (dd.k == DK_STACK && !dd.lenlv.empty()) {
                 dststk[i] = dd.s;
@@ -1189,54 +1194,70 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
             retex[i] = tv;
         }
     }
-    L("switch (", tag, ") {");
-    for (size_t vi = 0; vi < ei->en->variants.size(); vi++) {
-        auto sp = c->dispatch[vi];
+    if (nd == 1) {
+        L("switch (", dtag[0], ") {");
+    } else {
+        string flat_tag = cat("(int64_t)(", dtag[0], ")");
+        for (size_t k = 1; k < nd; k++)
+            flat_tag = cat("((", flat_tag, ") * ", dcnt[k], "LL + (int64_t)(", dtag[k], "))");
+        auto ftag_v = T();
+        L("int64_t ", ftag_v, " = ", flat_tag, ";");
+        L("switch (", ftag_v, ") {");
+    }
+    vector<size_t> idxs;
+    for (size_t flat = 0; flat < c->dispatch.size(); flat++) {
+        auto sp = c->dispatch[flat];
         auto &ki = SInfo(sp);
-        L("case ", TagConst(ei, (int)vi), ": {");
+        decode_idxs(flat, idxs);
+        if (nd == 1) L("case ", TagConst(deis[0], (int)flat), ": {");
+        else L("case ", flat, "LL: {");
         ind++;
         PushSc(SC_PLAIN);
-        auto vt = VariantType(enumtype, (int)vi);
-        auto byref = sp->argtypes[pos]->kind == TY_REF;
-        string varg;
-        string payload = varmode ? cat("(", byref ? p : copied, " + ", ts, ")") : "";
-        if (byref) {
-            if (IsBytesT(vt)) varg = payload;
-            else {
+        vector<string> vargs(nd);
+        for (size_t k = 0; k < nd; k++) {
+            int p = dpos[k];
+            auto et = dets[k];
+            auto ei = deis[k];
+            auto vi = idxs[k];
+            auto vt = VariantType(et, (int)vi);
+            auto byref = sp->argtypes[p]->kind == TY_REF;
+            string payload = et->enu->varmode ? cat("(", byref ? dp[k] : dcopied[k], " + ", dts[k], ")") : "";
+            if (byref) {
+                if (IsBytesT(vt)) vargs[k] = payload;
+                else {
+                    auto tv = T();
+                    L(CT(vt), " *", tv, " = (", CT(vt), " *)(", payload, ");");
+                    vargs[k] = tv;
+                }
+            } else if (IsBytesT(vt)) {
+                vargs[k] = payload;
+            } else if (VariantEmpty(ei, vi)) {
                 auto tv = T();
-                L(CT(vt), " *", tv, " = (", CT(vt), " *)(", payload, ");");
-                varg = tv;
+                FixedLocal(vt, tv, "{0}");
+                vargs[k] = tv;
+            } else if (!dsnap[k][vi].empty()) {
+                vargs[k] = dsnap[k][vi];
+            } else if (!payload.empty()) {
+                auto tv = T();
+                FixedLocal(vt, tv, cat("*(", CT(vt), " *)(", payload, ")"));
+                vargs[k] = tv;
+            } else {
+                auto tv = T();
+                FixedLocal(vt, tv, cat(dsv[k], ".u.v_", Sanitize(ei->en->variants[vi].name)));
+                vargs[k] = tv;
             }
-        } else if (IsBytesT(vt)) {
-            // The whole by-value enum was already copied before later
-            // arguments ran. Its payload is the callee's private value.
-            varg = payload;
-        } else if (VariantEmpty(ei, vi)) {
-            auto tv = T();
-            FixedLocal(vt, tv, "{0}");
-            varg = tv;
-        } else if (!snap[vi].empty()) {
-            varg = snap[vi];
-        } else if (!payload.empty()) {
-            auto tv = T();
-            FixedLocal(vt, tv, cat("*(", CT(vt), " *)(", payload, ")"));
-            varg = tv;
-        } else {
-            auto tv = T();
-            FixedLocal(vt, tv, cat(sv, ".u.v_", Sanitize(ei->en->variants[vi].name)));
-            varg = tv;
         }
-        // Assemble the arm's call.
         vector<string> args;
         for (size_t i = 0; i < an.size(); i++) {
-            if ((int)i != pos) {
+            int k = pos_to_k[i];
+            if (k < 0) {
                 args.insert(args.end(), shared[i].begin(), shared[i].end());
                 continue;
             }
             auto pt = sp->argtypes[i];
             if (IsResz(pt)) Fail(c->line, "resizable by-value dispatch payloads are unsupported");
-            if (PtrAbi(pt)) args.push_back(cat("&", varg));
-            else PushArg(args, pt, IsPoolParam(sp, i), varg);
+            if (PtrAbi(pt)) args.push_back(cat("&", vargs[k]));
+            else PushArg(args, pt, IsPoolParam(sp, i), vargs[k]);
         }
         for (auto fv : ki.freevars) EmitFvArg(c->FreeVarArg(fv), args);
         for (size_t i = 0; i < sp->rets.size(); i++) {

@@ -47,6 +47,8 @@ GOOSE_IMPL Val TypeCheck::CheckCall(Call *c, TypeExpr *expected) {
     // A node may be re-checked in argument phase 2; reset annotations.
     c->spec = nullptr;
     c->dispatch.clear();
+    c->dispatcharg = -1;
+    c->dispatchargs.clear();
     c->builtin = -1;
     c->rettypes.clear();
     c->fmtspecs.clear();
@@ -637,14 +639,15 @@ GOOSE_IMPL Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpe
 // and leaving the flow as phase 1 did.
 GOOSE_IMPL void TypeCheck::RecheckArgs(Call *c, vector<SFunction *> &cands, MatchInfo &mi,
                                    FnSpec *denv, vector<Node *> &argnodes, int skip,
-                                   const function<void()> &atskip, const FlowMark &entry) {
+                                   const function<void(size_t)> &atskip, const FlowMark &entry) {
     auto waits = Phase2Waits(c);
     if (waits) phase2waits.insert(c);
     else RewindFlow(entry);
     DestScope ds(*this, Dest {});
     for (size_t i = 0; i < mi.paramtypes.size(); i++) {
-        if ((int)i == skip) {
-            atskip();
+        if ((int)i == skip ||
+            (skip == -2 && std::find(c->dispatchargs.begin(), c->dispatchargs.end(), (int)i) != c->dispatchargs.end())) {
+            atskip(i);
             continue;
         }
         UnrefForValueParam(argnodes[i], mi.paramtypes[i]);
@@ -1424,108 +1427,243 @@ GOOSE_IMPL Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpe
         enumtype = et;
         byref = isref;
     }
-    if (found < 0) {
-        if (withdefaults)
-            Error(c, cat("call to ", name, " dispatches on a variant only with every argument "
-                         "written: a dispatched call passes no case's defaults (§8.2)"));
-        return Val {};
-    }
-    // Without a cast, the call resolves as it does where no overload takes
-    // it (ResolveCall) and it dispatches at the same position, each variant
-    // to the same case.
-    JudgeCallCasts(cands, matches[0], argnodes, argvals, [&](vector<Val> &trial) {
-        vector<MatchInfo> ties, conv;
-        MatchCandidates(c, cands, env, trial, ties, conv, nullptr, name);
-        if (!ties.empty()) return false;
-        auto alike = false;
-        for (size_t pos = 0; pos < trial.size(); pos++) {
+    vector<size_t> dpos;
+    vector<TypeExpr *> dets;
+    vector<bool> drefs;
+    if (found >= 0) {
+        dpos = { (size_t)found };
+        dets = { enumtype };
+        drefs = { byref };
+    } else {
+        // Stage 32D: Multi-position Case-Function dispatch (`fn collide(a: Shape.Circle, b: Shape.Rect)` -> 2D/ND tag table).
+        vector<size_t> epos;
+        vector<TypeExpr *> etypes;
+        vector<bool> erefs;
+        for (size_t pos = 0; pos < argvals.size(); pos++) {
             auto isref = false;
-            auto et = adtat(trial, pos, isref);
-            vector<MatchInfo> vm;
-            if (!et || !dispatches(trial, pos, et, isref, false, vm)) continue;
-            if ((int)pos != found) return false;
-            alike = true;
-            for (size_t vi = 0; vi < vm.size(); vi++)
-                alike = alike && SameMatch(vm[vi], matches[vi]);
+            if (auto et = adtat(argvals, pos, isref); et && !et->enu->en->variants.empty()) {
+                epos.push_back(pos);
+                etypes.push_back(et);
+                erefs.push_back(isref);
+            }
         }
-        return alike;
-    });
-    if (ClassOf(enumtype) == SC_RESIZABLE)
-        Error(c, "dispatching a resizable ADT payload is not supported by the C backend "
-                 "yet; match its tag without a payload binder, or use a standalone "
-                 "resizable struct");
-    // The cases take the payload as match binders do (§8.1): a fixed-mode one
-    // by value only, and one holding self-relative references by reference.
-    auto en = enumtype->enu->en;
-    for (size_t vi = 0; vi < en->variants.size(); vi++) {
-        auto vt = ast.VariantTypeOf(enumtype, &en->variants[vi], c->line);
-        if (matches[vi].paramtypes[found]->kind == TY_REF) {
-            if (!enumtype->enu->varmode)
-                Error(c, cat("cannot pass the payload of fixed-mode ", en->name,
-                             " by reference to a case of ", name, " (§3.5); take it by "
-                             "value: ", TypeStr(vt)));
-        } else if (HasRelRefT(vt)) {
-            Error(c, cat("cannot copy the payload of ", en->variants[vi].name, ", which "
-                         "contains self-relative references, into a case of ", name,
-                         " taking it by value (§3.9); take it by reference: ", TypeStr(vt),
-                         "&"));
+        if (epos.size() >= 2) {
+            auto try_multi = [&](const vector<size_t> &cand_pos, const vector<TypeExpr *> &cand_et,
+                                 const vector<bool> &cand_ref, vector<MatchInfo> &out_m) -> bool {
+                size_t total = 1;
+                for (auto et : cand_et) {
+                    total *= et->enu->en->variants.size();
+                    if (total > 256) return false;
+                }
+                out_m.clear();
+                out_m.reserve(total);
+                vector<Val> saved;
+                for (auto p : cand_pos) saved.push_back(argvals[p]);
+                vector<size_t> idxs(cand_pos.size(), 0);
+                for (size_t flat = 0; flat < total; flat++) {
+                    size_t rem = flat;
+                    for (int k = (int)cand_pos.size() - 1; k >= 0; k--) {
+                        size_t n = cand_et[k]->enu->en->variants.size();
+                        idxs[k] = rem % n;
+                        rem /= n;
+                    }
+                    for (size_t k = 0; k < cand_pos.size(); k++) {
+                        auto vt = ast.VariantTypeOf(cand_et[k], &cand_et[k]->enu->en->variants[idxs[k]], c->line);
+                        argvals[cand_pos[k]].type = cand_ref[k] ? ast.RefTo(vt, c->line) : vt;
+                    }
+                    MatchInfo onlymatch, onlyconv;
+                    int count = 0, conv = 0;
+                    for (auto sf : cands) {
+                        MatchInfo mi;
+                        mi.sf = sf;
+                        mi.env = env;
+                        string why;
+                        if (!TryMatch(sf, c, argvals, mi, why, false)) continue;
+                        bool all_var = true;
+                        for (size_t k = 0; k < cand_pos.size(); k++) {
+                            auto pt = mi.paramtypes[cand_pos[k]];
+                            if ((pt->kind == TY_REF ? pt->ref->sub : pt)->kind != TY_VARIANT) {
+                                all_var = false; break;
+                            }
+                        }
+                        if (!all_var) continue;
+                        if (mi.tier == MatchInfo::INTTOFLOAT) { onlyconv = mi; conv++; }
+                        else { onlymatch = mi; count++; }
+                    }
+                    if (!count) { count = conv; onlymatch = onlyconv; }
+                    if (count != 1) {
+                        for (size_t k = 0; k < cand_pos.size(); k++) argvals[cand_pos[k]] = saved[k];
+                        return false;
+                    }
+                    out_m.push_back(onlymatch);
+                }
+                for (size_t k = 0; k < cand_pos.size(); k++) argvals[cand_pos[k]] = saved[k];
+                return true;
+            };
+            int pair_hits = 0;
+            for (size_t a = 0; a < epos.size(); a++) {
+                for (size_t b = a + 1; b < epos.size(); b++) {
+                    vector<size_t> dp = { epos[a], epos[b] };
+                    vector<TypeExpr *> de = { etypes[a], etypes[b] };
+                    vector<bool> dr = { erefs[a], erefs[b] };
+                    vector<MatchInfo> vm;
+                    if (try_multi(dp, de, dr, vm)) {
+                        if (++pair_hits > 1)
+                            Error(c, cat("ambiguous multi-argument dispatch for call to ", name));
+                        dpos = std::move(dp); dets = std::move(de); drefs = std::move(dr);
+                        matches = std::move(vm);
+                    }
+                }
+            }
+            if (dpos.empty() && epos.size() >= 3) {
+                int tri_hits = 0;
+                for (size_t a = 0; a < epos.size(); a++) {
+                    for (size_t b = a + 1; b < epos.size(); b++) {
+                        for (size_t d = b + 1; d < epos.size(); d++) {
+                            vector<size_t> dp = { epos[a], epos[b], epos[d] };
+                            vector<TypeExpr *> de = { etypes[a], etypes[b], etypes[d] };
+                            vector<bool> dr = { erefs[a], erefs[b], erefs[d] };
+                            vector<MatchInfo> vm;
+                            if (try_multi(dp, de, dr, vm)) {
+                                if (++tri_hits > 1)
+                                    Error(c, cat("ambiguous multi-argument dispatch for call to ", name));
+                                dpos = std::move(dp); dets = std::move(de); drefs = std::move(dr);
+                                matches = std::move(vm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (dpos.empty()) {
+            if (withdefaults)
+                Error(c, cat("call to ", name, " dispatches on a variant only with every argument "
+                             "written: a dispatched call passes no case's defaults (§8.2)"));
+            return Val {};
         }
     }
-    // Phase 2 checks the dispatch argument against no parameter: a construct
-    // dispatched by reference binds its branches so here, and the copy a
-    // construct dispatched by value would take of a branch is reported here.
-    auto bindsbranches = byref && !IsPlainRef(argvals[found].type);
-    auto bind = [&]() {
+    size_t nd = dpos.size();
+    auto is_dpos = [&](size_t p) {
+        for (auto dp : dpos) if (dp == p) return true;
+        return false;
+    };
+    auto decode_idxs = [&](size_t flat, vector<size_t> &idxs) {
+        idxs.assign(nd, 0);
+        size_t rem = flat;
+        for (int k = (int)nd - 1; k >= 0; k--) {
+            size_t n = dets[k]->enu->en->variants.size();
+            idxs[k] = rem % n;
+            rem /= n;
+        }
+    };
+    // Without a cast, a single-position call resolves as it does where no overload takes
+    // it (ResolveCall) and dispatches at the same position, each variant to the same case.
+    if (nd == 1) {
+        JudgeCallCasts(cands, matches[0], argnodes, argvals, [&](vector<Val> &trial) {
+            vector<MatchInfo> ties, conv;
+            MatchCandidates(c, cands, env, trial, ties, conv, nullptr, name);
+            if (!ties.empty()) return false;
+            auto alike = false;
+            for (size_t pos = 0; pos < trial.size(); pos++) {
+                auto isref = false;
+                auto et = adtat(trial, pos, isref);
+                vector<MatchInfo> vm;
+                if (!et || !dispatches(trial, pos, et, isref, false, vm)) continue;
+                if ((int)pos != found) return false;
+                alike = true;
+                for (size_t vi = 0; vi < vm.size(); vi++)
+                    alike = alike && SameMatch(vm[vi], matches[vi]);
+            }
+            return alike;
+        });
+    }
+    for (size_t k = 0; k < nd; k++) {
+        if (ClassOf(dets[k]) == SC_RESIZABLE)
+            Error(c, "dispatching a resizable ADT payload is not supported by the C backend "
+                     "yet; match its tag without a payload binder, or use a standalone "
+                     "resizable struct");
+    }
+    // The cases take each payload as match binders do (§8.1): a fixed-mode one
+    // by value only, and one holding self-relative references by reference.
+    vector<size_t> idxs;
+    for (size_t flat = 0; flat < matches.size(); flat++) {
+        decode_idxs(flat, idxs);
+        for (size_t k = 0; k < nd; k++) {
+            auto p = dpos[k];
+            auto en = dets[k]->enu->en;
+            auto vt = ast.VariantTypeOf(dets[k], &en->variants[idxs[k]], c->line);
+            if (matches[flat].paramtypes[p]->kind == TY_REF) {
+                if (!dets[k]->enu->varmode)
+                    Error(c, cat("cannot pass the payload of fixed-mode ", en->name,
+                                 " by reference to a case of ", name, " (§3.5); take it by "
+                                 "value: ", TypeStr(vt)));
+            } else if (HasRelRefT(vt)) {
+                Error(c, cat("cannot copy the payload of ", en->variants[idxs[k]].name, ", which "
+                             "contains self-relative references, into a case of ", name,
+                             " taking it by value (§3.9); take it by reference: ", TypeStr(vt),
+                             "&"));
+            }
+        }
+    }
+    // Phase 2 checks dispatch arguments against no parameter: constructs dispatched
+    // by reference bind their branches here, and value copies are reported here.
+    vector<bool> bindsbranches(nd, false);
+    auto bind_pos = [&](size_t k) {
+        auto p = dpos[k];
         DestScope ds(*this, Dest {});
         SlotScope ss(*this, false);
-        argvals[found] = CheckValue(argnodes[found], ast.RefTo(enumtype, c->line), true);
+        argvals[p] = CheckValue(argnodes[p], ast.RefTo(dets[k], c->line), true);
     };
-    if (bindsbranches) {
-        if (auto pre = MarkOf(premarks, (size_t)found)) Recheck(*pre, bind);
-        else bind();
+    for (size_t k = 0; k < nd; k++) {
+        auto p = dpos[k];
+        bindsbranches[k] = drefs[k] && !IsPlainRef(argvals[p].type);
+        if (bindsbranches[k]) {
+            if (auto pre = MarkOf(premarks, p)) Recheck(*pre, [&]() { bind_pos(k); });
+            else bind_pos(k);
+        }
+        if (argvals[p].implicitcopy) ImplicitCopyError(argvals[p].implicitcopy);
+        RefCopyWarnings(argvals[p]);
     }
-    if (argvals[found].implicitcopy) ImplicitCopyError(argvals[found].implicitcopy);
-    RefCopyWarnings(argvals[found]);
     {
         FlagScope rs(reachable, entryreach);
-        BindBranchesByRef(argnodes, argvals, matches[0].paramtypes, matches[0].sf, premarks,
-                          found);
+        for (size_t i = 0; i < matches[0].paramtypes.size() && i < argvals.size(); i++)
+            if (!is_dpos(i))
+                BindBranchByRef(argnodes[i], argvals[i], matches[0].paramtypes[i],
+                                matches[0].sf->params[i].type, MarkOf(premarks, i));
     }
-    // Phase 2 for the arguments, in order: the dispatch argument as it was
-    // checked first, a call whose phase 2 waited there in full, and the
-    // others against their parameters, the same for every case.
-    RecheckArgs(c, cands, matches[0], nullptr, argnodes, found, [&]() {
+    c->dispatcharg = (int)dpos[0];
+    c->dispatchargs.clear();
+    for (auto p : dpos) c->dispatchargs.push_back((int)p);
+    // Phase 2 for all arguments, in source order.
+    RecheckArgs(c, cands, matches[0], nullptr, argnodes, -2, [&](size_t p) {
+        size_t k = 0;
+        while (k < nd && dpos[k] != p) k++;
         if (!phase2waits.count(c)) {
-            if (bindsbranches) bind();
-            else CheckWaitingArg(c, argnodes[found], nullptr, true);
+            if (bindsbranches[k]) bind_pos(k);
+            else CheckWaitingArg(c, argnodes[p], nullptr, true);
         }
-        // Value cases receive an enum snapshot before later arguments. A
-        // reference case retains the original storage instead.
         auto byreference = false;
-        for (auto &mi : matches) byreference |= mi.paramtypes[found]->kind == TY_REF;
-        RecordVal(argnodes[found], byreference ? argvals[found] : DecayRef(argvals[found]));
+        for (auto &mi : matches) byreference |= mi.paramtypes[p]->kind == TY_REF;
+        RecordVal(argnodes[p], byreference ? argvals[p] : DecayRef(argvals[p]));
     }, entry);
     auto argsreach = reachable;
-    // Specialize every arm; return types and the other parameters must
-    // agree across the set. One case runs, so the cases are alternatives,
-    // like a match's arms (CheckMatch): each is specialized from the flow
-    // the arguments leave, what it finds of the variables outside it
-    // included (§7.5), and the call leaves the join of the flows of the
-    // cases that may return.
-    c->dispatcharg = found;
     LoadSliceArgs(argvals, matches[0].paramtypes);
     RefSliceArgs(argvals, matches[0].paramtypes, c->line);
     vector<Val> armvals = argvals;
     FnSpec *first = nullptr;
     auto argsflow = SaveFlow();
     FlowState joined;
-    for (size_t vi = 0; vi < en->variants.size(); vi++) {
-        auto &mi = matches[vi];
-        auto vt = ast.VariantTypeOf(enumtype, &en->variants[vi], c->line);
-        armvals[found] = argvals[found];
-        armvals[found].type = byref ? ast.RefTo(vt, c->line) : vt;
-        if (byref && mi.paramtypes[found]->kind != TY_REF && HoldsPlainRef(vt))
-            armvals[found] = DecayRef(armvals[found]);
+    for (size_t flat = 0; flat < matches.size(); flat++) {
+        decode_idxs(flat, idxs);
+        auto &mi = matches[flat];
+        for (size_t k = 0; k < nd; k++) {
+            auto p = dpos[k];
+            auto vt = ast.VariantTypeOf(dets[k], &dets[k]->enu->en->variants[idxs[k]], c->line);
+            armvals[p] = argvals[p];
+            armvals[p].type = drefs[k] ? ast.RefTo(vt, c->line) : vt;
+            if (drefs[k] && mi.paramtypes[p]->kind != TY_REF && HoldsPlainRef(vt))
+                armvals[p] = DecayRef(armvals[p]);
+        }
         RestoreFlow(argsflow);
         auto spec = GetOrCreateSpec(mi, armvals, c);
         ApplyCalleeShrinks(c, spec, armvals, name, argnodes);
@@ -1533,7 +1671,7 @@ GOOSE_IMPL Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpe
         auto flow = SaveFlow();
         auto rec = RecordOf(spec);
         flow.reachable = flow.reachable && (!rec || rec->mayreturn);
-        joined = vi ? JoinFlow(joined, flow) : flow;
+        joined = flat ? JoinFlow(joined, flow) : flow;
         if (first) {
             if (spec->rets.size() != first->rets.size())
                 Error(c, cat("case functions of ", name, " disagree on return counts"));
@@ -1541,9 +1679,8 @@ GOOSE_IMPL Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpe
                 if (!TypeEq(spec->rets[r], first->rets[r]))
                     Error(c, cat("case functions of ", name, " disagree on return types: ",
                                  TypeStr(spec->rets[r]), " vs ", TypeStr(first->rets[r])));
-            for (size_t p = 0; p < matches[vi].paramtypes.size(); p++)
-                if ((int)p != found &&
-                    !TypeEq(matches[vi].paramtypes[p], matches[0].paramtypes[p]))
+            for (size_t p = 0; p < mi.paramtypes.size(); p++)
+                if (!is_dpos(p) && !TypeEq(mi.paramtypes[p], matches[0].paramtypes[p]))
                     Error(c, cat("case functions of ", name,
                                  " disagree on non-dispatch parameter types"));
         } else {
@@ -1551,28 +1688,24 @@ GOOSE_IMPL Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpe
         }
         c->dispatch.push_back(spec);
     }
-    // As at an ordinary call, the cases' rebinds are judged where the
-    // arguments leave the flow, and CalleesReturn says whether the call
-    // returns.
     RestoreFlow(joined);
     reachable = argsreach;
-    // A case taking a non-fixed-size variant by value gets a copy of the
-    // argument, taken before the tag is read and held to the end of the call
-    // on a data stack (EmitDispatch), so also across the other cases. Where
-    // one of them is a call into the caller's cycle, that copy is a non-fixed
-    // temporary argument of the call (§7.8 (a)).
     if (auto curspec = frames.back().spec; curspec && curspec->incycle) {
         FnSpec *into = nullptr;
         for (auto spec : c->dispatch)
             if (spec->incycle && CycleHead(spec) == CycleHead(curspec)) into = spec;
-        for (size_t vi = 0; into && vi < en->variants.size(); vi++) {
-            auto vt = ast.VariantTypeOf(enumtype, &en->variants[vi], c->line);
-            if (matches[vi].paramtypes[found]->kind == TY_REF || !NeedsCycleStack(vt)) continue;
-            Error(c, cat(FrameFnName((int)frames.size() - 1), " calls into its recursive cycle "
-                         "through ", into->sf->name, " while case parameter ",
-                         matches[vi].sf->params[found].name, " holds a by-value copy of "
-                         "non-fixed-size ", TypeStr(vt), " (§7.8): take it by reference: ",
-                         TypeStr(vt), "&"));
+        for (size_t flat = 0; into && flat < matches.size(); flat++) {
+            decode_idxs(flat, idxs);
+            for (size_t k = 0; k < nd; k++) {
+                auto p = dpos[k];
+                auto vt = ast.VariantTypeOf(dets[k], &dets[k]->enu->en->variants[idxs[k]], c->line);
+                if (matches[flat].paramtypes[p]->kind == TY_REF || !NeedsCycleStack(vt)) continue;
+                Error(c, cat(FrameFnName((int)frames.size() - 1), " calls into its recursive cycle "
+                             "through ", into->sf->name, " while case parameter ",
+                             matches[flat].sf->params[p].name, " holds a by-value copy of "
+                             "non-fixed-size ", TypeStr(vt), " (§7.8): take it by reference: ",
+                             TypeStr(vt), "&"));
+            }
         }
     }
     // Like an ordinary call's, the cases' rebinds follow the argument checks.

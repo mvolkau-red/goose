@@ -1464,19 +1464,27 @@ pure fn parse_cookie(header: const u8[:], name: const u8[:]) -> const u8[:], boo
     return header[0..0], false;
 }
 
-// Maps common file extensions (with or without leading '.') to MIME types.
+// Maps common file extensions (with or without leading '.') to MIME types (Stage 32D O(1) `match` trie).
 pure fn mime_for_ext(ext0: const u8[:]) -> const u8[:] {
     let ext = if ext0.len > 0 && ext0[0] == '.' { ext0[1..] } else { ext0 };
-    if eq_ignore_ascii_case(ext, "html") || eq_ignore_ascii_case(ext, "htm") { return "text/html; charset=utf-8"; }
-    if eq_ignore_ascii_case(ext, "css") { return "text/css; charset=utf-8"; }
-    if eq_ignore_ascii_case(ext, "js") || eq_ignore_ascii_case(ext, "mjs") { return "application/javascript; charset=utf-8"; }
-    if eq_ignore_ascii_case(ext, "json") { return "application/json; charset=utf-8"; }
-    if eq_ignore_ascii_case(ext, "txt") { return "text/plain; charset=utf-8"; }
-    if eq_ignore_ascii_case(ext, "svg") { return "image/svg+xml"; }
-    if eq_ignore_ascii_case(ext, "png") { return "image/png"; }
-    if eq_ignore_ascii_case(ext, "jpg") || eq_ignore_ascii_case(ext, "jpeg") { return "image/jpeg"; }
-    if eq_ignore_ascii_case(ext, "webp") { return "image/webp"; }
-    if eq_ignore_ascii_case(ext, "wasm") { return "application/wasm"; }
-    if eq_ignore_ascii_case(ext, "ico") { return "image/x-icon"; }
-    return "application/octet-stream";
+    if ext.len < 2 || ext.len > 4 { return "application/octet-stream"; }
+    var low: u8[4] = [0; 4];
+    for i in 0..ext.len {
+        let c = ext[i];
+        low[i] = if c >= 'A' && c <= 'Z' { c + 32 } else { c };
+    }
+    return match low[..ext.len] {
+        "html", "htm" => "text/html; charset=utf-8",
+        "css"         => "text/css; charset=utf-8",
+        "js", "mjs"   => "application/javascript; charset=utf-8",
+        "json"        => "application/json; charset=utf-8",
+        "txt"         => "text/plain; charset=utf-8",
+        "svg"         => "image/svg+xml",
+        "png"         => "image/png",
+        "jpg", "jpeg" => "image/jpeg",
+        "webp"        => "image/webp",
+        "wasm"        => "application/wasm",
+        "ico"         => "image/x-icon",
+        _             => "application/octet-stream",
+    };
 }

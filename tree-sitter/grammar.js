@@ -424,7 +424,19 @@ module.exports = grammar({
 
     parameter: $ => seq(
       optional('var'),
-      field('name', $.identifier),
+      optional('&'),
+      choice(
+        seq(
+          field('name', $.identifier),
+          optional(choice(
+            seq('.', field('variant', $.identifier), optional(choice($.destr_struct, $.destr_tuple))),
+            $.destr_struct,
+            $.destr_tuple,
+          )),
+        ),
+        seq('.', $.destr_struct),
+        $.destr_slice,
+      ),
       optional(seq(':', field('type', $._type))),
       optional(seq('=', field('default', $._expression))),
     ),
@@ -433,12 +445,36 @@ module.exports = grammar({
     variable_declaration: $ => seq(
       optional(seq('reusable', optional(seq('[', ']')))),
       choice('let', 'var', 'const'),
-      // `assert` is a keyword after `const` (const_assert_statement), and
-      // still a name a declaration there can give.
-      sep1(field('name', choice($._qualified_name, alias('assert', $.identifier))), ','),
+      choice(
+        seq(
+          field('name', $._qualified_name),
+          optional(choice(
+            $.destr_struct,
+            $.destr_tuple,
+            repeat1(seq(',', field('name', choice($._qualified_name, alias('assert', $.identifier))))),
+          )),
+        ),
+        seq(
+          field('name', alias('assert', $.identifier)),
+          repeat(seq(',', field('name', choice($._qualified_name, alias('assert', $.identifier))))),
+        ),
+        $.destr_anon,
+      ),
       optional(seq(':', field('type', $._type))),
       optional(seq(choice('=', '.='), sep1(field('value', $._expression), ','))),
       $._semi,
+    ),
+
+    destr_struct: $ => seq('{', commaSep(choice('..', $.destr_field)), '}'),
+    destr_field: $ => seq(optional('&'), field('name', $.identifier), optional(seq(':', $.destr_item))),
+    destr_tuple: $ => seq('(', commaSep($.destr_item), ')'),
+    destr_slice: $ => seq('[', commaSep(choice(seq('..', optional($.identifier)), $.destr_item)), ']'),
+    destr_body: $ => choice($.destr_struct, $.destr_tuple),
+    destr_anon: $ => choice(seq('.', $.destr_struct), $.destr_slice),
+    destr_item: $ => choice(
+      seq($.identifier, optional($.destr_body)),
+      seq('&', $.identifier),
+      $.destr_anon,
     ),
 
     // --- Types ---
@@ -812,7 +848,10 @@ module.exports = grammar({
     _is_pattern: $ => choice(
       $.wildcard_pattern,
       $.variant_pattern,
+      $.slice_pattern,
+      $.bits_pattern,
       $.range_pattern,
+      $.qualified_pattern,
       $._pattern_bound,
     ),
 
@@ -824,11 +863,14 @@ module.exports = grammar({
     // `#run f(args)`: the value f gives at compile time, as static data;
     // `#insert #run f(args)`: the expression f emits. The operand is the
     // call with what follows it (`.`, `[]`, `as`).
-    run_expression: $ => prec(PREC.UNARY, seq(
-      optional(seq('#', 'insert')),
-      '#',
-      'run',
-      field('call', $._postfix_expression),
+    run_expression: $ => prec(PREC.UNARY, choice(
+      seq(
+        optional(seq('#', 'insert')),
+        '#',
+        'run',
+        field('call', $._postfix_expression),
+      ),
+      seq('#', 'body', '(', field('index', $._value_expression), ')'),
     )),
 
     // `as!` converts unchecked.
@@ -1000,7 +1042,10 @@ module.exports = grammar({
 
     match_expression: $ => seq(
       'match',
-      field('value', $._expression),
+      choice(
+        seq('#', field('expansion', $._qualified_name), '(', commaSep1(field('value', $._expression)), ')'),
+        sep1(field('value', $._expression), ','),
+      ),
       '{',
       commaSep($._match_arm),
       '}',
@@ -1046,8 +1091,116 @@ module.exports = grammar({
       ),
     ),
 
-    // Variants, constants, literals, and ranges: `A, B`, `1..9, -1`.
-    pattern_list: $ => sep1(choice($._pattern_bound, $.range_pattern), ','),
+    struct_pattern_body: $ => seq(
+      '{',
+      commaSep(choice('..', $.struct_pattern_field)),
+      '}',
+    ),
+
+    struct_pattern_field: $ => seq(
+      optional('&'),
+      field('name', $.identifier),
+      optional(seq(':', field('pattern', $.nested_pattern))),
+    ),
+
+    slice_pattern: $ => seq(
+      '[',
+      commaSep(choice(
+        seq('..', optional(field('rest', $.identifier))),
+        $.nested_pattern,
+      )),
+      ']',
+    ),
+
+    bits_pattern: $ => seq(
+      '#',
+      'bits',
+      '(',
+      commaSep($.bits_pattern_field),
+      ')',
+    ),
+
+    bits_pattern_field: $ => choice(
+      seq('..', optional(field('rest', $.identifier))),
+      seq(
+        field('name', $.identifier),
+        ':',
+        field('spec', choice($.identifier, $.primitive_type)),
+        optional(seq('(', field('length', choice($.identifier, $.int_literal)), ')')),
+        optional(choice(
+          seq('is', field('pattern', $.nested_pattern)),
+          seq('==', field('pattern', $._pattern_bound)),
+        )),
+      ),
+    ),
+
+    // Left-factored nested pattern (used inside `{ ... }`, `[ ... ]`, `#bits(...)`, and `(...)`).
+    nested_pattern: $ => choice(
+      $.wildcard_pattern,
+      $.slice_pattern,
+      $.bits_pattern,
+      seq('&', $.identifier),
+      seq(
+        '.',
+        choice(
+          $.struct_pattern_body,
+          seq($.identifier, optional(choice(
+            $.struct_pattern_body,
+            seq('(', commaSep($.nested_pattern), ')'),
+          ))),
+        ),
+      ),
+      seq(
+        $._expression_name,
+        optional(seq('.', $.identifier)),
+        optional(choice(
+          $.struct_pattern_body,
+          seq('(', commaSep($.nested_pattern), ')'),
+        )),
+      ),
+      $.int_literal,
+      $.char_literal,
+      $.string_literal,
+      $.boolean_literal,
+      $.negative_pattern,
+      prec.left(1, seq($.nested_pattern, '|', $.nested_pattern)),
+    ),
+
+    qualified_pattern: $ => seq($._expression_name, '.', field('variant', $.identifier)),
+
+    // Top-level pattern in `match` arms (preserves `HEAD` corpus AST for `_`, `variant_pattern`,
+    // `range_pattern`, `_pattern_bound`, while supporting rich struct/slice/#bits/extractor/OR/multi-scrutinee).
+    rich_pattern: $ => choice(
+      $.slice_pattern,
+      $.bits_pattern,
+      seq('.', $.struct_pattern_body),
+      seq('.', $.identifier, $.struct_pattern_body),
+      seq($.qualified_pattern, optional(choice(
+        $.struct_pattern_body,
+        seq('(', commaSep($.nested_pattern), ')'),
+      ))),
+      seq($._expression_name, $.struct_pattern_body),
+      seq(optional('.'), $.identifier, '(', optional(seq($.nested_pattern, ',', commaSep1($.nested_pattern))), ')'),
+    ),
+
+    _match_pat_elem: $ => choice(
+      $.rich_pattern,
+      $.range_pattern,
+      $._pattern_bound,
+    ),
+
+    or_pattern: $ => seq($._match_pat_elem, repeat1(seq('|', $._match_pat_elem))),
+
+    // Variants, constants, literals, ranges, and rich multi-scrutinee / nested patterns.
+    pattern_list: $ => choice(
+      $.or_pattern,
+      $._match_pat_elem,
+      seq(
+        choice($.wildcard_pattern, $.or_pattern, $._match_pat_elem),
+        ',',
+        sep1(choice($.wildcard_pattern, $.or_pattern, $._match_pat_elem), ','),
+      ),
+    ),
 
     range_pattern: $ => seq(
       field('start', $._pattern_bound),
@@ -1061,6 +1214,7 @@ module.exports = grammar({
       $.int_literal,
       $.char_literal,
       $.string_literal,
+      $.boolean_literal,
       $.negative_pattern,
     ),
 
@@ -1083,24 +1237,40 @@ module.exports = grammar({
     // `simd for`: iterations independent of each other; `par for`: the same,
     // run on the thread pool. `par` is a name elsewhere, so the two words are
     // one token (nothing but white space between them).
+    _for_kw: $ => choice(
+      'for',
+      seq('simd', 'for'),
+      alias(token(seq('par', /\s+/, 'for')), 'par for'),
+      alias(token(seq('par', /\s+/, 'simd', /\s+/, 'for')), 'par simd for'),
+    ),
+
+    _for_binder: $ => choice(
+      seq(field('name', $.identifier), optional($.destr_body)),
+      $.destr_anon,
+    ),
+
+    _for_index: $ => seq(
+      ',',
+      field('index', $.identifier),
+      optional(seq(':', field('index_type', $._type_no_index))),
+    ),
+
+    _for_reduce: $ => seq(
+      'reduce',
+      '(',
+      field('reduce_op', choice('+', '*', '&', '|', '^', 'min', 'max')),
+      ')',
+    ),
+
     for_expression: $ => seq(
-      choice(
-        'for',
-        seq('simd', 'for'),
-        alias(token(seq('par', /\s+/, 'for')), 'par for'),
-        alias(token(seq('par', /\s+/, 'simd', /\s+/, 'for')), 'par simd for'),
-      ),
+      $._for_kw,
       optional('&'),
-      field('name', $.identifier),
+      $._for_binder,
       optional(seq(':', field('type', $._type_no_index))),
-      optional(seq(
-        ',',
-        field('index', $.identifier),
-        optional(seq(':', field('index_type', $._type_no_index))),
-      )),
+      optional($._for_index),
       'in',
       field('iterable', choice($._expression, $.range_expression)),
-      optional(seq('reduce', '(', field('reduce_op', choice('+', '*', '&', '|', '^', 'min', 'max')), ')')),
+      optional($._for_reduce),
       repeat($.invariant_clause),
       field('body', $.block),
     ),
@@ -1165,12 +1335,21 @@ module.exports = grammar({
       '\'',
     )),
 
+    _str_hole_spec: $ => choice(
+      seq(
+        choice($.int_literal, $.char_literal, $.negative_pattern),
+        choice('..', '..='),
+        choice($.int_literal, $.char_literal, $.negative_pattern),
+      ),
+      $._type,
+    ),
+
     string_literal: $ => seq(
       '"',
       repeat(choice(
         alias(token.immediate(prec(1, /[^"\\\r\n$]+/)), $.string_content),
         alias(token.immediate(prec(2, '$${')), $.escape_sequence),
-        seq(token.immediate('${'), $._expression, '}'),
+        seq(token.immediate('${'), $._expression, optional(seq(':', $._str_hole_spec)), '}'),
         alias(token.immediate('$'), $.string_content),
         $.escape_sequence,
       )),

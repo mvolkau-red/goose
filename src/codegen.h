@@ -850,6 +850,7 @@ struct CodeGen {
         SFunction *ibsf = nullptr;            // SC_IB: which returns exit here.
         string brklbl, cntlbl;
         bool usedbrk = false, usedcnt = false;
+        bool pm_block = false;                // Stage 32D: internal pattern-match lowering block.
         Dst dst;                              // Break/IB value destination.
         // A stack dst: the constructions open there on entry, and where its
         // top on entry is declared once an exit needs it (ScopeTop0).
@@ -1560,7 +1561,7 @@ struct CodeGen {
     string DivisorValue(Node *n, string &ok);
     const set<const VarDef *> &RefdLocals();
     vector<string> HoistDivisors(Block *loopbody, Node *cond, const vector<const VarDef *> &binders);
-    void GenBreakPath(Node *val);
+    void GenBreakPath(Node *val, bool pm_exit = false);
 
     // Loops run in blocks of iterations (ForLoop::stripk, ForLoop::sumred):
     // a loop over whole blocks, then the rest one iteration at a time, each
@@ -2240,12 +2241,18 @@ struct CodeGen {
                 for (auto rt : c->rettypes)
                     if (NeedsStack(rt) && !cur_si.needssp) { abi_ok = false; return; }
                 if (!c->dispatch.empty() && !cur_si.needssp) {
-                    auto pos = c->dispatcharg;
-                    auto st = CallArgNodes(c, c->dispatch[0]->params.size())[pos]->exprtype;
-                    if (st->kind == TY_REF) st = st->ref->sub;
-                    if (st->kind == TY_ENUM && st->enu->varmode)
-                        for (auto d : c->dispatch)
-                            if (d->argtypes[pos]->kind != TY_REF) { abi_ok = false; return; }
+                    auto an_c = CallArgNodes(c, c->dispatch[0]->params.size());
+                    auto check_dpos = [&](int pos) {
+                        auto st = an_c[pos]->exprtype;
+                        if (st && st->kind == TY_REF) st = st->ref->sub;
+                        if (st && st->kind == TY_ENUM && st->enu->varmode) {
+                            for (auto d : c->dispatch)
+                                if (d->argtypes[pos]->kind != TY_REF) { abi_ok = false; return; }
+                        }
+                    };
+                    if (!c->dispatchargs.empty()) { for (int pos : c->dispatchargs) check_dpos(pos); }
+                    else check_dpos(c->dispatcharg);
+                    if (!abi_ok) return;
                 }
             } else if (auto vd = Is<VarDecl>(x)) {
                 for (auto d : vd->defs)
@@ -2259,7 +2266,7 @@ struct CodeGen {
                 if (count > NATIVE_VALUE_LIMIT / std::max<int64_t>(FixedSize(al->exprtype->sub), 1)) {
                     abi_ok = false; return;
                 }
-            } else if (auto m = Is<MatchExpr>(x); m && !cur_si.needssp) {
+            } else if (auto m = Is<MatchExpr>(x); m && !m->lowered && !cur_si.needssp) {
                 for (auto &arm : m->arms)
                     if (arm.binder && arm.binder->type && NeedsStack(arm.binder->type)) {
                         abi_ok = false; return;

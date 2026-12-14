@@ -864,7 +864,33 @@ GOOSE_IMPL Val StructUpdate::Check(TypeCheck &tc, TypeExpr *expected) {
 }
 
 GOOSE_IMPL Val IsExpr::Check(TypeCheck &tc, TypeExpr *) {
-    if (!pat.binder.empty())
+    bool has_bind = !pat.binder.empty();
+    if (!has_bind && pat.rpat) {
+        auto snap = tc.SaveFlow();
+        auto probe = expr->Clone(tc.ast);
+        TypeCheck::FlagScope rs(tc.inreturn, false);
+        TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
+        auto ev = tc.CheckV(probe, nullptr);
+        tc.RestoreFlow(snap);
+        has_bind = tc.PatHasBindings(this, ev.type, pat.rpat);
+    } else if (!has_bind && pat.items.size() == 1) {
+        if (auto sl = Is<StrLit>(pat.items[0].lo)) {
+            RPat tmp;
+            tmp.line = sl->line; tmp.kind = RP_STR; tmp.lo = sl;
+            has_bind = tc.PatHasBindings(this, tc.ast.ConstOf(tc.ast.SliceOf(tc.ast.inttypes[IS_U8], line)), &tmp);
+        } else if (!pat.items[0].hi && Is<Ident>(pat.items[0].lo)) {
+            auto snap = tc.SaveFlow();
+            auto probe = expr->Clone(tc.ast);
+            TypeCheck::FlagScope rs(tc.inreturn, false);
+            TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
+            auto ev = tc.CheckV(probe, nullptr);
+            tc.RestoreFlow(snap);
+            auto bare = (ev.type && IsPlainRef(ev.type)) ? ev.type->ref->sub : ev.type;
+            if (bare && bare->kind != TY_ENUM && bare->kind != TY_INT)
+                has_bind = true;
+        }
+    }
+    if (has_bind)
         tc.Error(this, "pattern binding in 'is' is only allowed in an 'if' condition");
     auto m = tc.ast.New<MatchExpr>(line, expr);
     MatchArm okarm;

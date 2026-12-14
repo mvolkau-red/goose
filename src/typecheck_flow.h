@@ -2282,12 +2282,29 @@ GOOSE_IMPL Val TypeCheck::CheckBlockVal(Block *b, TypeExpr *expected, bool wantv
 }
 
 GOOSE_IMPL Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalue) {
+    // Stage 32D: `#match_expansion` already spliced its lowered AST at parse time!
+    if (!m->expansion_name.empty()) {
+        if (!m->lowered)
+            Error(m, cat("#match_expansion #", m->expansion_name, " did not produce a lowered expression"));
+        NodeScope mns(*this, m->lowered);
+        auto res = CheckBranchBody(m->lowered, expected, wantvalue, argpath == m, joinpath == m);
+        m->exprtype = res.type ? res.type : ast.voidtype;
+        return res;
+    }
     // Arms a `const for` generates join the list first, so that every check
     // below is the one a written match gets (const_for.md §5).
     ExpandArms(m->arms);
     if (m->arms.empty()) Error(m, "match has no arms: its const for generated none");
+    // Stage 32D: Multi-scrutinee or rich/nested `RPat` lowers via unified `LowerRichMatch`.
+    bool has_rich = !m->extra_scrutinees.empty();
+    if (!has_rich) {
+        for (auto &arm : m->arms)
+            if (arm.pat.rpat) { has_rich = true; break; }
+    }
+    if (has_rich) return LowerRichMatch(m, expected, wantvalue);
     auto onpath = argpath == m;
     auto onjoin = joinpath == m;
+    auto pre_scrut = SaveFlow();
     Val sv;
     {
         FlagScope rs(inreturn, false);
@@ -2643,6 +2660,29 @@ GOOSE_IMPL Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool want
     } else if (is_bytes(st)) {
         auto haswild = false;
         set<string> seen_exact;
+        vector<StrPat> earlier_caps;
+        auto str_cap_shadows = [](const StrPat &cap_sp, const string &exact) -> bool {
+            // Only guaranteed to shadow when all captures are unconstrained slice/wild captures.
+            for (auto &c : cap_sp.caps) if (c.kind != 0) return false;
+            auto k = cap_sp.capnames.size();
+            size_t minlen = 0;
+            for (auto &l : cap_sp.lits) minlen += l.size();
+            if (exact.size() < minlen) return false;
+            if (!cap_sp.lits[0].empty() &&
+                exact.compare(0, cap_sp.lits[0].size(), cap_sp.lits[0]) != 0) return false;
+            if (!cap_sp.lits[k].empty() &&
+                exact.compare(exact.size() - cap_sp.lits[k].size(), cap_sp.lits[k].size(), cap_sp.lits[k]) != 0)
+                return false;
+            size_t pos = cap_sp.lits[0].size();
+            size_t endv = exact.size() - cap_sp.lits[k].size();
+            for (size_t j = 0; j + 1 < k; j++) {
+                auto &sep = cap_sp.lits[j + 1];
+                auto fnd = exact.find(sep, pos);
+                if (fnd == string::npos || fnd + sep.size() > endv) return false;
+                pos = fnd + sep.size();
+            }
+            return true;
+        };
         auto parse_str_pat = [&](const string &raw, Node *at) -> StrPat {
             StrPat sp;
             string cur;
@@ -2652,31 +2692,110 @@ GOOSE_IMPL Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool want
             auto is_id_cont = [&](char c) {
                 return is_id_start(c) || (c >= '0' && c <= '9');
             };
+            auto trim = [](string_view s) {
+                while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+                while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+                return s;
+            };
+            auto parse_i64_sv = [](string_view s, int64_t &out) -> bool {
+                if (s.empty()) return false;
+                size_t i = 0; bool neg = false;
+                if (s[0] == '-') { neg = true; i = 1; if (i >= s.size()) return false; }
+                uint64_t acc = 0;
+                uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1ull) : (uint64_t)INT64_MAX;
+                for (; i < s.size(); i++) {
+                    if (s[i] < '0' || s[i] > '9') return false;
+                    uint64_t d = (uint64_t)(s[i] - '0');
+                    if (acc > (lim - d) / 10ull) return false;
+                    acc = acc * 10ull + d;
+                }
+                out = neg ? (acc == ((uint64_t)INT64_MAX + 1ull) ? INT64_MIN : -(int64_t)acc) : (int64_t)acc;
+                return true;
+            };
+            auto add_cap = [&](string_view nm, string_view spec, bool is_dollar) {
+                bool is_wild = (nm == "_");
+                if (is_wild && !is_dollar)
+                    Error(at, "use `${_}` for anonymous wildcard capture in string pattern");
+                if (!sp.capnames.empty() && cur.empty())
+                    Error(at, "adjacent captures in string match pattern need a literal separator");
+                if (!is_wild) {
+                    for (auto prev : sp.capnames)
+                        if (prev == nm)
+                            Error(at, cat("duplicate capture name ", nm, " in string match pattern"));
+                }
+                StrCap sc;
+                sc.name = is_wild ? string_view {} : nm;
+                sc.is_wild = is_wild;
+                if (!spec.empty()) {
+                    if (spec == "i64") { sc.kind = 1; sc.int_storage = IS_I64; }
+                    else if (spec == "i32") { sc.kind = 1; sc.int_storage = IS_I32; }
+                    else if (spec == "i16") { sc.kind = 1; sc.int_storage = IS_I16; }
+                    else if (spec == "i8")  { sc.kind = 1; sc.int_storage = IS_I8; }
+                    else if (spec == "u64") { sc.kind = 2; sc.int_storage = IS_U64; }
+                    else if (spec == "u32") { sc.kind = 2; sc.int_storage = IS_U32; }
+                    else if (spec == "u16") { sc.kind = 2; sc.int_storage = IS_U16; }
+                    else if (spec == "u8")  { sc.kind = 2; sc.int_storage = IS_U8; }
+                    else if (spec == "bool") { sc.kind = 3; }
+                    else if (auto dp = spec.find(".."); dp != string_view::npos) {
+                        bool incl = (dp + 2 < spec.size() && spec[dp + 2] == '=');
+                        auto lo_s = trim(spec.substr(0, dp));
+                        auto hi_s = trim(spec.substr(dp + (incl ? 3 : 2)));
+                        int64_t rlo = 0, rhi = 0;
+                        if (!parse_i64_sv(lo_s, rlo) || !parse_i64_sv(hi_s, rhi))
+                            Error(at, cat("invalid integer range in string capture: ", spec));
+                        if (!incl) {
+                            if (rhi == INT64_MIN) Error(at, "empty integer range in string capture");
+                            rhi -= 1;
+                        }
+                        if (rhi < rlo) Error(at, "empty integer range in string capture");
+                        sc.kind = 1; sc.int_storage = IS_I64;
+                        sc.has_range = true; sc.rlo = rlo; sc.rhi = rhi;
+                    } else {
+                        Error(at, cat("unknown string capture type specifier: ", spec));
+                    }
+                }
+                sp.lits.push_back(std::move(cur));
+                cur.clear();
+                sp.capnames.push_back(is_wild ? ast.Intern("_") : nm);
+                sp.caps.push_back(sc);
+            };
             for (size_t i = 0; i < raw.size(); ) {
+                if (raw[i] == '$' && i + 2 < raw.size() && raw[i + 1] == '$' && raw[i + 2] == '{') {
+                    cur += "${"; i += 3; continue;
+                }
+                if (raw[i] == '$' && i + 1 < raw.size() && raw[i + 1] == '$') {
+                    cur.push_back('$'); i += 2; continue;
+                }
                 if (raw[i] == '{' && i + 1 < raw.size() && raw[i + 1] == '{') {
-                    cur.push_back('{');
-                    i += 2;
-                    continue;
+                    cur.push_back('{'); i += 2; continue;
                 }
                 if (raw[i] == '}' && i + 1 < raw.size() && raw[i + 1] == '}') {
-                    cur.push_back('}');
-                    i += 2;
-                    continue;
+                    cur.push_back('}'); i += 2; continue;
+                }
+                if (raw[i] == '$' && i + 1 < raw.size() && raw[i + 1] == '{') {
+                    size_t j = i + 2;
+                    while (j < raw.size() && raw[j] != '}') j++;
+                    if (j < raw.size() && raw[j] == '}') {
+                        string_view hole = trim(string_view(raw.data() + i + 2, j - (i + 2)));
+                        auto colon = hole.find(':');
+                        string_view lhs = trim(colon == string_view::npos ? hole : hole.substr(0, colon));
+                        string_view rhs = colon == string_view::npos ? string_view {} : trim(hole.substr(colon + 1));
+                        if (lhs.empty() || !is_id_start(lhs[0]))
+                            Error(at, cat("invalid capture name in string pattern: ${", hole, "}"));
+                        for (size_t k = 1; k < lhs.size(); k++)
+                            if (!is_id_cont(lhs[k]))
+                                Error(at, cat("invalid capture name in string pattern: ${", hole, "}"));
+                        add_cap(ast.Intern(string(lhs)), rhs, true);
+                        i = j + 1;
+                        continue;
+                    }
                 }
                 if (raw[i] == '{' && i + 1 < raw.size() && is_id_start(raw[i + 1])) {
                     size_t j = i + 2;
                     while (j < raw.size() && is_id_cont(raw[j])) j++;
                     if (j < raw.size() && raw[j] == '}') {
                         auto nm = ast.Intern(string(raw.data() + i + 1, j - (i + 1)));
-                        if (nm == "_") Error(at, "capture name in string pattern cannot be _");
-                        if (!sp.capnames.empty() && cur.empty())
-                            Error(at, "adjacent captures in string match pattern need a literal separator");
-                        for (auto prev : sp.capnames)
-                            if (prev == nm)
-                                Error(at, cat("duplicate capture name ", nm, " in string match pattern"));
-                        sp.lits.push_back(std::move(cur));
-                        cur.clear();
-                        sp.capnames.push_back(nm);
+                        add_cap(nm, {}, false);
                         i = j + 1;
                         continue;
                     }
@@ -2696,7 +2815,7 @@ GOOSE_IMPL Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool want
                 continue;
             }
             if (!arm.pat.binder.empty())
-                Error(arm.pat.items[0].lo, "string match patterns bind captures via {name} inside the string");
+                Error(arm.pat.items[0].lo, "string match patterns bind captures via ${name} inside the string");
             set<string> arm_exact;
             for (auto &pi : arm.pat.items) {
                 auto sl = Is<StrLit>(pi.lo);
@@ -2704,36 +2823,62 @@ GOOSE_IMPL Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool want
                     Error(pi.lo, "string literal expected in string match pattern");
                 auto sp = parse_str_pat(sl->val, pi.lo);
                 if (!sp.capnames.empty() && arm.pat.items.size() > 1)
-                    Error(pi.lo, "a list of string patterns cannot bind {captures}: give the capture pattern an arm of its own");
+                    Error(pi.lo, "a list of string patterns cannot bind captures: give the capture pattern an arm of its own");
                 if (sp.capnames.empty()) {
                     if (seen_exact.count(sp.lits[0]))
                         Error(pi.lo, cat("string pattern \"", sp.lits[0], "\" is already matched by an earlier arm"));
                     if (!arm_exact.insert(sp.lits[0]).second)
                         Error(pi.lo, cat("string pattern \"", sp.lits[0], "\" is listed twice"));
+                    for (auto &ec : earlier_caps) {
+                        if (str_cap_shadows(ec, sp.lits[0])) {
+                            Warn(pi.lo, cat("string pattern \"", sp.lits[0],
+                                            "\" is shadowed by an earlier capture pattern"));
+                            break;
+                        }
+                    }
                 }
                 arm.strpats.push_back(std::move(sp));
             }
             if (!arm.guard) {
-                for (auto &sp : arm.strpats)
+                for (auto &sp : arm.strpats) {
                     if (sp.capnames.empty()) seen_exact.insert(sp.lits[0]);
+                    else earlier_caps.push_back(sp);
+                }
             }
             if (arm.strpats.size() == 1 && !arm.strpats[0].capnames.empty()) {
-                for (auto nm : arm.strpats[0].capnames) {
+                auto &sp0 = arm.strpats[0];
+                for (size_t ci = 0; ci < sp0.capnames.size(); ci++) {
+                    auto &sc = sp0.caps[ci];
+                    if (sc.is_wild) continue;
                     auto cap = ResetLocal(nullptr);
-                    cap->name = nm;
+                    cap->name = sc.name;
                     cap->line = m->line;
                     cap->depth = CurDepth() + 1;
                     cap->ownerspec = frames.back().spec;
                     cap->assigned = cap->maybeassigned = true;
-                    cap->type = captype;
-                    BindProv(cap, sv);
-                    cap->ref.writable = false;
+                    if (sc.kind == 0) {
+                        cap->type = captype;
+                        BindProv(cap, sv);
+                        cap->ref.writable = false;
+                    } else if (sc.kind == 1 || sc.kind == 2) {
+                        cap->type = ast.inttypes[(IntStorage)sc.int_storage];
+                    } else {
+                        cap->type = ast.booltype;
+                    }
                     arm.captures.push_back(cap);
                 }
             }
             DoArm(arm, nullptr);
         }
         if (!haswild) Error(m, "string match requires a _ arm");
+    } else if (st->kind == TY_BOOL || st->kind == TY_STRUCT || st->kind == TY_VARIANT ||
+               st->kind == TY_SLICE || st->kind == TY_ARRAY ||
+               (st->kind == TY_REF && !st->ref->optional &&
+                (st->ref->sub->kind == TY_BOOL || st->ref->sub->kind == TY_STRUCT ||
+                 st->ref->sub->kind == TY_VARIANT || st->ref->sub->kind == TY_ARRAY ||
+                 st->ref->sub->kind == TY_SLICE))) {
+        RestoreFlow(pre_scrut);
+        return LowerRichMatch(m, expected, wantvalue);
     } else {
         Error(m, cat("cannot match on a value of type ", TypeStr(st)));
     }
@@ -3171,10 +3316,20 @@ GOOSE_IMPL int TypeCheck::RealFrameIndex() {
     return 0;
 }
 
-GOOSE_IMPL int TypeCheck::FindBreakScope(bool forcontinue) {
+GOOSE_IMPL int TypeCheck::FindBreakScope(bool forcontinue, bool pm_exit) {
     for (auto i = (int)scopes.size() - 1; i >= frames.back().scopebase; i--) {
-        if (scopes[i].kind == SK_LOOP) return i;
-        if (!forcontinue && scopes[i].kind == SK_BLOCK) return i;
+        if (pm_exit) {
+            if (scopes[i].kind == SK_BLOCK) {
+                auto eb = Is<EarlyBlock>(scopes[i].node);
+                if (eb && eb->pm_block) return i;
+            }
+        } else {
+            if (scopes[i].kind == SK_LOOP) return i;
+            if (!forcontinue && scopes[i].kind == SK_BLOCK) {
+                auto eb = Is<EarlyBlock>(scopes[i].node);
+                if (!eb || !eb->pm_block) return i;
+            }
+        }
         if (scopes[i].kind == SK_FN) break;
         if (scopes[i].kind == SK_EXPANSION) return -2;
         if (scopes[i].kind == SK_DEFER) return -3;
@@ -3189,7 +3344,7 @@ GOOSE_IMPL void TypeCheck::JumpLeavesDefer(Node *at, const char *what) {
 }
 
 GOOSE_IMPL void TypeCheck::CheckBreak(Break *b) {
-    auto si = FindBreakScope(false);
+    auto si = FindBreakScope(false, b->pm_exit);
     if (si == -2) Error(b, "break cannot cross a const for expansion boundary");
     if (si == -3) JumpLeavesDefer(b, "break");
     if (si < 0) Error(b, "break outside of a loop or block");
@@ -3220,6 +3375,7 @@ GOOSE_IMPL void TypeCheck::CheckBreak(Break *b) {
             DestScope ds(*this, unstored ? Dest {} : scopes[si].breakdest);
             v = CheckValue(b->val, expected, false, CopiesBranch(be));
         }
+        if (!reachable) return;
         DeferShrinksAtExit(b->val, v, expected ? expected : v.type, si, "break with");
         // The construct's value is a new one: the break's type and what its
         // references point at, never the operand's storage or literal form,
@@ -3717,7 +3873,35 @@ GOOSE_IMPL void TypeCheck::CheckStmtExpr(Node *n) {
     }
 }
 
+static inline void PmEmitIrrefutable(TypeCheck &tc, Node *val_expr, TypeExpr *val_t,
+                                     const RPat *p, bool is_var, bool top_byref,
+                                     string_view ns, vector<Node *> &out_stmts);
+
 GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
+    // Stage 32D: Local irrefutable destructuring (`let/var Point { x, y } = p`, `.{ a, b }`, `Kr(v)`, `[a, b]`).
+    if (!global && vd->pat) {
+        vd->lowered_stmts.clear();
+        auto tmp_nm = ast.Intern(cat("__pm_d_", vd->line.line, "_", vd->line.col, "_", vars.size()));
+        auto tdecl = ast.New<VarDecl>(vd->line, false);
+        tdecl->names.push_back(tmp_nm);
+        tdecl->inits.push_back(vd->inits[0]);
+        tdecl->type = vd->type;
+        tdecl->byref = vd->byref || RPatHasByRef(vd->pat);
+        tdecl->ns = vd->ns;
+        CheckVarDecl(tdecl, false);
+        vd->lowered_stmts.push_back(tdecl);
+        auto ttype = tdecl->defs.empty() || !tdecl->defs[0] ? nullptr : tdecl->defs[0]->type;
+        if (!ttype) return;
+        vector<Node *> binds;
+        PmEmitIrrefutable(*this, ast.New<Ident>(vd->line, tmp_nm, vd->ns), ttype,
+                          vd->pat, vd->isvar, vd->byref, vd->ns, binds);
+        for (auto s : binds) {
+            auto bvd = Is<VarDecl>(s);
+            if (bvd) CheckVarDecl(bvd, false);
+            vd->lowered_stmts.push_back(s);
+        }
+        return;
+    }
     TypeExpr *ann = nullptr;
     if (vd->type) {
         ConstNamesIn(vd->type);
@@ -4608,3 +4792,5 @@ GOOSE_IMPL void TypeCheck::NoIndexUpdate(Node *at, const char *op, TypeExpr *st)
 }
 
 }  // namespace goose
+
+#include "typecheck_pat.h"

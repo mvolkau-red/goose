@@ -468,7 +468,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                 auto count = LitCount(al);
                 sc.needssp |= count > NATIVE_VALUE_LIMIT /
                     std::max<int64_t>(FixedSize(al->exprtype->sub), 1);
-            } else if (auto m = Is<MatchExpr>(n)) {
+            } else if (auto m = Is<MatchExpr>(n); m && !m->lowered) {
                 if (m->scrutinee && m->scrutinee->exprtype &&
                     m->scrutinee->exprtype->kind == TY_ENUM && EIOf(m->scrutinee->exprtype))
                     sc.enums.push_back(EIOf(m->scrutinee->exprtype));
@@ -519,11 +519,15 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                             sc.needssp |= !SimpleText(FmtContext(c, an[i]), an[i]->exprtype);
                 }
                 if (!c->dispatch.empty()) {
-                    auto pos = c->dispatcharg;
-                    auto st = CallArgNodes(c, c->dispatch[0]->params.size())[pos]->exprtype;
-                    if (st->kind == TY_REF) st = st->ref->sub;
-                    if (st->kind == TY_ENUM && st->enu->varmode)
-                        for (auto d : c->dispatch) sc.needssp |= d->argtypes[pos]->kind != TY_REF;
+                    auto an_c = CallArgNodes(c, c->dispatch[0]->params.size());
+                    auto mark_dpos = [&](int pos) {
+                        auto st = an_c[pos]->exprtype;
+                        if (st && st->kind == TY_REF) st = st->ref->sub;
+                        if (st && st->kind == TY_ENUM && st->enu->varmode)
+                            for (auto d : c->dispatch) sc.needssp |= d->argtypes[pos]->kind != TY_REF;
+                    };
+                    if (!c->dispatchargs.empty()) { for (int pos : c->dispatchargs) mark_dpos(pos); }
+                    else mark_dpos(c->dispatcharg);
                 }
             }
             RunChildren(n, [&](Node *ch) { self(self, ch); });

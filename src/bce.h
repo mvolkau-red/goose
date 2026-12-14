@@ -2822,6 +2822,7 @@ struct BCE {
             return SatAdd(StepsOf(ie->cond, v),
                           std::max(StepsOf(ie->thenb, v), StepsOf(ie->elseb, v)));
         } else if (auto me = Is<MatchExpr>(n)) {
+            if (me->lowered) return StepsOf(me->lowered, v);
             int64_t arms = 0;
             for (auto &arm : me->arms)
                 arms = std::max(arms, SatAdd(StepsOf(arm.guard, v), StepsOf(arm.body, v)));
@@ -3454,18 +3455,26 @@ struct BCE {
     // breaks, and with `iteration` the continues that cut an iteration short
     // as well. A `block { }` binds the breaks inside it but not the
     // continues, which still go to the loop around it.
-    bool HasJumps(Node *n, bool breaks, bool continues) {
+    bool HasJumps(Node *n, bool breaks, bool continues, bool for_pm = false) {
         if (!n) return false;
-        if ((breaks && Is<Break>(n)) || (continues && Is<Continue>(n))) return true;
-        if (Is<While>(n) || Is<LoopExpr>(n) || Is<ForLoop>(n)) return false;
-        if (Is<EarlyBlock>(n)) breaks = false;
+        if (breaks) {
+            if (auto br = Is<Break>(n); br && br->pm_exit == for_pm) return true;
+        }
+        if (continues && Is<Continue>(n)) return true;
+        if (Is<While>(n) || Is<LoopExpr>(n) || Is<ForLoop>(n)) {
+            if (!for_pm) return false;
+            continues = false;
+        }
+        if (auto eb = Is<EarlyBlock>(n)) {
+            if (eb->pm_block == for_pm) breaks = false;
+        }
         if (!breaks && !continues) return false;
         auto found = false;
-        RunChildren(n, [&](Node *ch) { found = found || HasJumps(ch, breaks, continues); });
+        RunChildren(n, [&](Node *ch) { found = found || HasJumps(ch, breaks, continues, for_pm); });
         return found;
     }
 
-    bool HasBreaks(Node *n) { return HasJumps(n, true, false); }
+    bool HasBreaks(Node *n, bool for_pm = false) { return HasJumps(n, true, false, for_pm); }
 
     // A break or continue makes a loop body's per-iteration push count
     // unreliable; a return does not (it leaves the loop for good, and the
@@ -3628,7 +3637,7 @@ struct BCE {
             if (fl->vdef) out.insert(fl->vdef);
             if (fl->idxdef) out.insert(fl->idxdef);
         }
-        if (auto m = Is<MatchExpr>(n))
+        if (auto m = Is<MatchExpr>(n); m && !m->lowered)
             for (auto &arm : m->arms) {
                 if (arm.binder) out.insert(arm.binder);
                 for (auto c : arm.captures) if (c) out.insert(c);
@@ -4242,6 +4251,7 @@ GOOSE_IMPL void SliceExpr::BceMark(BCE &b) {
 }
 
 GOOSE_IMPL void MatchExpr::BceMark(BCE &b) {
+    if (lowered) { Node::BceMark(b); return; }
     for (auto &arm : arms) {
         if (arm.pat.byref) b.MarkAddr(scrutinee);
         b.NoteVar(arm.binder);
@@ -4267,6 +4277,7 @@ GOOSE_IMPL void ForLoop::BceMark(BCE &b) {
 }
 
 GOOSE_IMPL void VarDecl::BceMark(BCE &b) {
+    if (!lowered_stmts.empty()) { Node::BceMark(b); return; }
     for (auto d : defs) {
         b.NoteVar(d);
         b.NoteOwn(d);
@@ -4778,6 +4789,7 @@ GOOSE_IMPL bool IsExpr::BceWalk(BCE &b) {
 }
 
 GOOSE_IMPL bool MatchExpr::BceWalk(BCE &b) {
+    if (lowered) return b.Walk(lowered);
     b.Walk(scrutinee);
     if (b.mode == BCE::M_KILLS) {
         for (auto &arm : arms) {
@@ -4824,7 +4836,7 @@ GOOSE_IMPL bool EarlyBlock::BceWalk(BCE &b) {
         b.Walk(body);
         return true;
     }
-    if (!b.HasBreaks(body)) return b.Walk(body);
+    if (!b.HasBreaks(body, pm_block)) return b.Walk(body);
     auto entry = b.flow;
     b.Walk(body);
     b.flow = std::move(entry);
@@ -5147,6 +5159,10 @@ GOOSE_IMPL bool Defer::BceWalk(BCE &b) {
 }
 
 GOOSE_IMPL bool VarDecl::BceWalk(BCE &b) {
+    if (!lowered_stmts.empty()) {
+        for (auto s : lowered_stmts) b.Walk(s);
+        return true;
+    }
     if (b.InInlineArg(this)) {
         auto ib = b.inlined.back();
         b.inlined.pop_back();

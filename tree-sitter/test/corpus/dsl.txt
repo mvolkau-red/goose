@@ -530,3 +530,264 @@ fn render(raw: const u8[:]) {
           (tagged_interpolation
             expression: (identifier))
           (tagged_string_content))))))
+
+================================================================================
+Phase 32D unified pattern matching, 6-site destructuring, #bits, #extract, #match_expansion
+================================================================================
+
+#extract
+pure fn area(Shape.Circle { r }) -> i64 = r;
+pure fn dist(Point { x, y }, Kr(v)) -> i64 = x + y + v;
+fn demo(m: Method, path: const u8[:], buf: const u8[:], xs: const (const u8[:])[:]) -> i64 {
+    let Point { x: px, y: py } = p;
+    let .{ a, b } = r;
+    let [lo, hi] = arr;
+    for Point { &x, y }, idx in pts { x += y + idx; }
+    if xs is ["-o", out, ..rest] { return out.len + rest.len; }
+    let q = opt is Opt.None;
+    let m1 = match m, path {
+        .GET | .HEAD, "/lots/${id: i64}" => id,
+        .POST, "/ports/${port: 1024..=65535}" => port,
+        _, _ => 0,
+    };
+    let m2 = match buf {
+        #bits(ver: u4, kind: u4, len: u16be, body: bytes(len) is "a" | "b", ..rest) => ver + rest.len,
+        divmod(q, r) => q + r,
+        _ => -1,
+    };
+    return match #expand_dispatch(m1) {
+        10 => break #body(0),
+        _ => m2,
+    };
+}
+
+---
+
+(source_file
+  (note
+    name: (identifier))
+  (function_declaration
+    (function_modifier)
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        variant: (identifier)
+        (destr_struct
+          (destr_field
+            name: (identifier)))))
+    result: (primitive_type)
+    body: (identifier))
+  (function_declaration
+    (function_modifier)
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        (destr_struct
+          (destr_field
+            name: (identifier))
+          (destr_field
+            name: (identifier))))
+      (parameter
+        name: (identifier)
+        (destr_tuple
+          (destr_item
+            (identifier)))))
+    result: (primitive_type)
+    body: (binary_expression
+      left: (binary_expression
+        left: (identifier)
+        right: (identifier))
+      right: (identifier)))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (named_type
+          name: (identifier)))
+      (parameter
+        name: (identifier)
+        type: (const_type
+          (slice_type
+            element: (primitive_type))))
+      (parameter
+        name: (identifier)
+        type: (const_type
+          (slice_type
+            element: (primitive_type))))
+      (parameter
+        name: (identifier)
+        type: (const_type
+          (slice_type
+            element: (parenthesized_type
+              (const_type
+                (slice_type
+                  element: (primitive_type))))))))
+    result: (primitive_type)
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        (destr_struct
+          (destr_field
+            name: (identifier)
+            (destr_item
+              (identifier)))
+          (destr_field
+            name: (identifier)
+            (destr_item
+              (identifier))))
+        value: (identifier))
+      (variable_declaration
+        (destr_anon
+          (destr_struct
+            (destr_field
+              name: (identifier))
+            (destr_field
+              name: (identifier))))
+        value: (identifier))
+      (variable_declaration
+        (destr_anon
+          (destr_slice
+            (destr_item
+              (identifier))
+            (destr_item
+              (identifier))))
+        value: (identifier))
+      (for_expression
+        name: (identifier)
+        (destr_body
+          (destr_struct
+            (destr_field
+              name: (identifier))
+            (destr_field
+              name: (identifier))))
+        index: (identifier)
+        iterable: (identifier)
+        body: (block
+          (assignment_statement
+            left: (identifier)
+            right: (binary_expression
+              left: (identifier)
+              right: (identifier)))))
+      (if_expression
+        condition: (is_expression
+          value: (identifier)
+          pattern: (slice_pattern
+            (nested_pattern
+              (string_literal
+                (string_content)))
+            (nested_pattern
+              (identifier))
+            rest: (identifier)))
+        consequence: (block
+          (expression_statement
+            (return_expression
+              (binary_expression
+                left: (field_expression
+                  value: (identifier)
+                  field: (identifier))
+                right: (field_expression
+                  value: (identifier)
+                  field: (identifier)))))))
+      (variable_declaration
+        name: (identifier)
+        value: (is_expression
+          value: (identifier)
+          pattern: (qualified_pattern
+            (identifier)
+            variant: (identifier))))
+      (variable_declaration
+        name: (identifier)
+        value: (match_expression
+          value: (identifier)
+          value: (identifier)
+          (match_arm
+            pattern: (pattern_list
+              (or_pattern
+                (identifier)
+                (identifier))
+              (string_literal
+                (string_content)
+                (identifier)
+                (primitive_type)))
+            value: (identifier))
+          (match_arm
+            pattern: (pattern_list
+              (identifier)
+              (string_literal
+                (string_content)
+                (identifier)
+                (int_literal)
+                (int_literal)))
+            value: (identifier))
+          (match_arm
+            pattern: (pattern_list
+              (wildcard_pattern)
+              (wildcard_pattern))
+            value: (int_literal))))
+      (variable_declaration
+        name: (identifier)
+        value: (match_expression
+          value: (identifier)
+          (match_arm
+            pattern: (pattern_list
+              (rich_pattern
+                (bits_pattern
+                  (bits_pattern_field
+                    name: (identifier)
+                    spec: (identifier))
+                  (bits_pattern_field
+                    name: (identifier)
+                    spec: (identifier))
+                  (bits_pattern_field
+                    name: (identifier)
+                    spec: (identifier))
+                  (bits_pattern_field
+                    name: (identifier)
+                    spec: (identifier)
+                    length: (identifier)
+                    pattern: (nested_pattern
+                      (nested_pattern
+                        (string_literal
+                          (string_content)))
+                      (nested_pattern
+                        (string_literal
+                          (string_content)))))
+                  (bits_pattern_field
+                    rest: (identifier)))))
+            value: (binary_expression
+              left: (identifier)
+              right: (field_expression
+                value: (identifier)
+                field: (identifier))))
+          (match_arm
+            pattern: (pattern_list
+              (rich_pattern
+                (identifier)
+                (nested_pattern
+                  (identifier))
+                (nested_pattern
+                  (identifier))))
+            value: (binary_expression
+              left: (identifier)
+              right: (identifier)))
+          (match_arm
+            pattern: (wildcard_pattern)
+            value: (unary_expression
+              operand: (int_literal)))))
+      (expression_statement
+        (return_expression
+          (match_expression
+            expansion: (identifier)
+            value: (identifier)
+            (match_arm
+              pattern: (pattern_list
+                (int_literal))
+              value: (break_expression
+                (run_expression
+                  index: (int_literal))))
+            (match_arm
+              pattern: (wildcard_pattern)
+              value: (identifier))))))))

@@ -481,7 +481,10 @@ GOOSE_IMPL string IfExpr::CgX(CodeGen &cg) { return lowered ? lowered->CgX(cg) :
 GOOSE_IMPL string TryExpr::CgX(CodeGen &cg) { return lowered->CgX(cg); }
 GOOSE_IMPL string StructUpdate::CgX(CodeGen &cg) { return lowered->CgX(cg); }
 GOOSE_IMPL string IsExpr::CgX(CodeGen &cg) { return lowered->CgX(cg); }
-GOOSE_IMPL string MatchExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
+GOOSE_IMPL string MatchExpr::CgX(CodeGen &cg) {
+    if (lowered) return lowered->CgX(cg);
+    return cg.CtlValX(this);
+}
 GOOSE_IMPL string EarlyBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 GOOSE_IMPL string LoopExpr::CgX(CodeGen &cg) { return cg.CtlValX(this); }
 GOOSE_IMPL string InlineBlock::CgX(CodeGen &cg) { return cg.CtlValX(this); }
@@ -611,6 +614,7 @@ GOOSE_IMPL void StructUpdate::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(
 GOOSE_IMPL void IsExpr::CgAny(CodeGen &cg, const Dst &d) { lowered->CgAny(cg, d); }
 
 GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
+    if (lowered) { lowered->CgAny(cg, d); return; }
     auto st = scrutinee->exprtype;
     TypeExpr *enumtype = nullptr;
     auto isref = false;
@@ -623,7 +627,7 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     auto hasguard = false;
     for (auto &arm : arms) if (arm.guard) hasguard = true;
 
-    if (!enumtype && !IsIntT(st)) {   // Byte-slice / string match.
+    if (!enumtype && !IsIntT(st)) {   // Byte-slice / string match (Stage 32D: O(1) length-switch + prefix-trie + load_le64).
         auto sd = cg.T(), slen = cg.T();
         if (st->kind == TY_SLICE) {
             auto sx = cg.GenPure(scrutinee);
@@ -636,10 +640,158 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
             cg.L("const uint8_t *", sd, " = (const uint8_t *)(", v.elems, ");");
             cg.L("int64_t ", slen, " = ", v.len, ";");
         }
+        // Strict-aliasing-safe 8/4/2/1-byte little-endian word-compare expression (0 memcmp calls!).
+        auto word_eq = [&](const string &base, const string &off_expr, const string &lit) -> string {
+            if (lit.empty()) return "1";
+            string out;
+            size_t pos = 0;
+            auto addr = [&](size_t o) -> string {
+                if (off_expr.empty()) return o ? cat(base, " + ", o) : base;
+                return o ? cat(base, " + (", off_expr, ") + ", o) : cat(base, " + (", off_expr, ")");
+            };
+            while (pos < lit.size()) {
+                if (!out.empty()) out += " && ";
+                size_t rem = lit.size() - pos;
+                if (rem >= 8) {
+                    uint64_t w = 0;
+                    for (size_t k = 0; k < 8; k++) w |= (uint64_t)(uint8_t)lit[pos + k] << (k * 8);
+                    char hex[32];
+                    snprintf(hex, sizeof(hex), "0x%llxULL", (unsigned long long)w);
+                    Append(out, "gs_pm_le64(", addr(pos), ") == ", hex);
+                    pos += 8;
+                } else if (rem >= 4) {
+                    uint32_t w = 0;
+                    for (size_t k = 0; k < 4; k++) w |= (uint32_t)(uint8_t)lit[pos + k] << (k * 8);
+                    char hex[24];
+                    snprintf(hex, sizeof(hex), "0x%xU", (unsigned)w);
+                    Append(out, "gs_pm_le32(", addr(pos), ") == ", hex);
+                    pos += 4;
+                } else if (rem >= 2) {
+                    uint16_t w = (uint16_t)((uint8_t)lit[pos] | ((uint16_t)(uint8_t)lit[pos + 1] << 8));
+                    char hex[16];
+                    snprintf(hex, sizeof(hex), "0x%xU", (unsigned)w);
+                    Append(out, "gs_pm_le16(", addr(pos), ") == (uint16_t)", hex);
+                    pos += 2;
+                } else {
+                    Append(out, "(", addr(pos), ")[0] == (uint8_t)", (unsigned)(uint8_t)lit[pos]);
+                    pos += 1;
+                }
+            }
+            return out;
+        };
+        auto is_exact_arm = [](const MatchArm &arm) {
+            if (arm.pat.kind != P_LIST || arm.guard || arm.strpats.empty()) return false;
+            for (auto &sp : arm.strpats) if (!sp.capnames.empty()) return false;
+            return true;
+        };
         auto end_lbl = cg.Lbl();
-        for (size_t i = 0; i < arms.size(); i++) {
-            auto &arm = arms[i];
-            if (arm.pat.kind == P_WILDCARD && !arm.guard && i + 1 == arms.size()) {
+        for (size_t i = 0; i < arms.size(); ) {
+            // Group contiguous unguarded exact-literal arms into an O(1) `switch (slen)` + byte-trie!
+            size_t run_end = i;
+            while (run_end < arms.size() && is_exact_arm(arms[run_end])) run_end++;
+            size_t total_exact = 0;
+            for (size_t k = i; k < run_end; k++) total_exact += arms[k].strpats.size();
+            if (total_exact >= 2) {
+                map<size_t, vector<pair<string, size_t>>> by_len;
+                for (size_t k = i; k < run_end; k++)
+                    for (auto &sp : arms[k].strpats)
+                        by_len[sp.lits[0].size()].push_back({ sp.lits[0], k });
+                // Emit shared arm-body labels when an arm has multiple patterns in different buckets.
+                unordered_map<size_t, string> arm_lbl;
+                for (size_t k = i; k < run_end; k++)
+                    if (arms[k].strpats.size() > 1) arm_lbl[k] = cg.Lbl();
+                auto emit_hit = [&](size_t ai) {
+                    if (arm_lbl.count(ai)) {
+                        cg.L("goto ", arm_lbl[ai], ";");
+                    } else {
+                        cg.L("{");
+                        cg.ind++;
+                        cg.PushSc(CodeGen::SC_PLAIN);
+                        cg.GenAt(arms[ai].body, d);
+                        cg.PopSc();
+                        cg.ind--;
+                        cg.L("}");
+                        cg.L("goto ", end_lbl, ";");
+                    }
+                };
+                auto emit_linear_items = [&](const vector<pair<string, size_t>> &items) {
+                    for (auto &[lit, ai] : items) {
+                        if (lit.empty()) {
+                            emit_hit(ai);
+                        } else {
+                            cg.L("if (", word_eq(sd, "", lit), ") {");
+                            cg.ind++;
+                            emit_hit(ai);
+                            cg.ind--;
+                            cg.L("}");
+                        }
+                    }
+                };
+                function<void(const vector<pair<string, size_t>> &, size_t)> emit_trie =
+                    [&](const vector<pair<string, size_t>> &items, size_t len) {
+                        if (items.size() <= 2 || len == 0) { emit_linear_items(items); return; }
+                        // Pick the byte column with the highest distinct-byte fanout for O(1) trie split.
+                        size_t best_col = 0, best_distinct = 1;
+                        for (size_t col = 0; col < len; col++) {
+                            bool seen[256] = {};
+                            size_t dist = 0;
+                            for (auto &[lit, _] : items) {
+                                auto b = (uint8_t)lit[col];
+                                if (!seen[b]) { seen[b] = true; dist++; }
+                            }
+                            if (dist > best_distinct) {
+                                best_distinct = dist;
+                                best_col = col;
+                                if (dist == items.size()) break;
+                            }
+                        }
+                        if (best_distinct <= 1) { emit_linear_items(items); return; }
+                        map<uint8_t, vector<pair<string, size_t>>> buckets;
+                        for (auto &it : items) buckets[(uint8_t)it.first[best_col]].push_back(it);
+                        cg.L("switch (", sd, "[", best_col, "]) {");
+                        for (auto &[b, sub] : buckets) {
+                            cg.L("case ", (unsigned)b, ": {");
+                            cg.ind++;
+                            emit_trie(sub, len);
+                            cg.L("break;");
+                            cg.ind--;
+                            cg.L("}");
+                        }
+                        cg.L("default: break;");
+                        cg.L("}");
+                    };
+                cg.L("switch (", slen, ") {");
+                for (auto &[len, items] : by_len) {
+                    cg.L("case ", len, "LL: {");
+                    cg.ind++;
+                    emit_trie(items, len);
+                    cg.L("break;");
+                    cg.ind--;
+                    cg.L("}");
+                }
+                cg.L("default: break;");
+                cg.L("}");
+                if (!arm_lbl.empty()) {
+                    auto after_exact = cg.Lbl();
+                    cg.L("goto ", after_exact, ";");
+                    for (size_t k = i; k < run_end; k++) {
+                        if (!arm_lbl.count(k)) continue;
+                        cg.L(arm_lbl[k], ": {");
+                        cg.ind++;
+                        cg.PushSc(CodeGen::SC_PLAIN);
+                        cg.GenAt(arms[k].body, d);
+                        cg.PopSc();
+                        cg.ind--;
+                        cg.L("}");
+                        cg.L("goto ", end_lbl, ";");
+                    }
+                    cg.L(after_exact, ":;");
+                }
+                i = run_end;
+                continue;
+            }
+            auto &arm = arms[i++];
+            if (arm.pat.kind == P_WILDCARD && !arm.guard) {
                 cg.L("{");
                 cg.ind++;
                 cg.PushSc(CodeGen::SC_PLAIN);
@@ -652,16 +804,29 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
             auto take = cg.T();
             cg.L("{");
             cg.ind++;
-            cg.PushSc(CodeGen::SC_PLAIN);
             cg.L("uint8_t ", take, " = 0;");
+            auto emit_guarded_body = [&]() {
+                if (arm.guard) {
+                    cg.PushSc(CodeGen::SC_PLAIN);
+                    auto gx = cg.GenPure(arm.guard);
+                    cg.L("if (", gx, ") {");
+                    cg.ind++;
+                    cg.PushSc(CodeGen::SC_PLAIN);
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                    cg.PopSc();
+                    cg.ind--;
+                    cg.L("}");
+                    cg.PopSc();
+                } else {
+                    cg.PushSc(CodeGen::SC_PLAIN);
+                    cg.L(take, " = 1;");
+                    cg.GenAt(arm.body, d);
+                    cg.PopSc();
+                }
+            };
             if (arm.pat.kind == P_WILDCARD) {
-                auto gx = cg.GenPure(arm.guard);
-                cg.L("if (", gx, ") {");
-                cg.ind++;
-                cg.L(take, " = 1;");
-                cg.GenAt(arm.body, d);
-                cg.ind--;
-                cg.L("}");
+                emit_guarded_body();
             } else if (arm.strpats.size() == 1 && !arm.strpats[0].capnames.empty()) {
                 auto &sp = arm.strpats[0];
                 auto k = sp.capnames.size();
@@ -670,12 +835,10 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
                 auto ok = cg.T(), endv = cg.T(), pos = cg.T();
                 cg.L("uint8_t ", ok, " = ", slen, " >= ", minlen, "LL;");
                 if (!sp.lits[0].empty())
-                    cg.L("if (", ok, ") ", ok, " = memcmp(", sd, ", ", cg.CStr(sp.lits[0]), ", ",
-                         sp.lits[0].size(), ") == 0;");
+                    cg.L("if (", ok, ") ", ok, " = (", word_eq(sd, "", sp.lits[0]), ");");
                 cg.L("int64_t ", endv, " = ", slen, " - ", sp.lits[k].size(), "LL;");
                 if (!sp.lits[k].empty())
-                    cg.L("if (", ok, ") ", ok, " = memcmp(", sd, " + ", endv, ", ",
-                         cg.CStr(sp.lits[k]), ", ", sp.lits[k].size(), ") == 0;");
+                    cg.L("if (", ok, ") ", ok, " = (", word_eq(sd, endv, sp.lits[k]), ");");
                 cg.L("int64_t ", pos, " = ", sp.lits[0].size(), "LL;");
                 vector<string> cap_s(k), cap_l(k);
                 for (size_t j = 0; j + 1 < k; j++) {
@@ -686,17 +849,21 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
                     cg.ind++;
                     auto lim = cg.T(), fnd = cg.T(), q = cg.T();
                     cg.L("int64_t ", lim, " = ", endv, " - ", sep.size(), "LL, ", fnd, " = -1;");
-                    cg.L("for (int64_t ", q, " = ", pos, "; ", q, " <= ", lim, "; ", q, "++) {");
-                    cg.ind++;
-                    if (sep.size() == 1)
-                        cg.L("if (", sd, "[", q, "] == (uint8_t)", (unsigned)(uint8_t)sep[0],
-                             ") { ", fnd, " = ", q, "; break; }");
-                    else
-                        cg.L("if (", sd, "[", q, "] == (uint8_t)", (unsigned)(uint8_t)sep[0],
-                             " && memcmp(", sd, " + ", q, ", ", cg.CStr(sep), ", ", sep.size(),
-                             ") == 0) { ", fnd, " = ", q, "; break; }");
-                    cg.ind--;
-                    cg.L("}");
+                    if (sep.size() == 1) {
+                        cg.L("if (", lim, " >= ", pos, ") {");
+                        cg.ind++;
+                        cg.L("const void *", q, " = memchr(", sd, " + ", pos, ", ",
+                             (unsigned)(uint8_t)sep[0], ", (size_t)(", lim, " - ", pos, " + 1));");
+                        cg.L("if (", q, ") ", fnd, " = (int64_t)((const uint8_t *)", q, " - ", sd, ");");
+                        cg.ind--;
+                        cg.L("}");
+                    } else {
+                        cg.L("for (int64_t ", q, " = ", pos, "; ", q, " <= ", lim, "; ", q, "++) {");
+                        cg.ind++;
+                        cg.L("if (", word_eq(sd, q, sep), ") { ", fnd, " = ", q, "; break; }");
+                        cg.ind--;
+                        cg.L("}");
+                    }
                     cg.L("if (", fnd, " < 0) ", ok, " = 0;");
                     cg.L("else { ", cap_l[j], " = ", fnd, " - ", pos, "; ", pos, " = ", fnd,
                          " + ", sep.size(), "LL; }");
@@ -705,27 +872,56 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
                 }
                 cap_s[k - 1] = pos;
                 cap_l[k - 1] = cat("(", endv, " - ", pos, ")");
+                auto cap_ptr = [&](size_t j) { return cat("(", sd, " ? ", sd, " + ", cap_s[j], " : NULL)"); };
+                // Typed captures (`${id: i64}`, `${p: 1..=65535}`, `${ok: bool}`): parse & validate before committing!
+                vector<string> parsed_vars(k);
+                for (size_t j = 0; j < k; j++) {
+                    if (j >= sp.caps.size() || sp.caps[j].kind == 0) continue;
+                    auto &sc = sp.caps[j];
+                    parsed_vars[j] = cg.T();
+                    if (sc.kind == 1) {
+                        auto rng = IntRange((IntStorage)sc.int_storage);
+                        int64_t lo = sc.has_range ? sc.rlo : rng.first;
+                        int64_t hi = sc.has_range ? sc.rhi : rng.second;
+                        cg.L("int64_t ", parsed_vars[j], " = 0;");
+                        cg.L("if (", ok, ") ", ok, " = gs_pm_parse_i64(", cap_ptr(j), ", ",
+                             cap_l[j], ", ", cg.IntStr(lo), ", ", cg.IntStr(hi), ", &", parsed_vars[j], ");");
+                    } else if (sc.kind == 2) {
+                        uint64_t hi = sc.has_range ? (uint64_t)sc.rhi
+                                                   : (sc.int_storage == IS_U64 ? UINT64_MAX : (uint64_t)IntRange((IntStorage)sc.int_storage).second);
+                        cg.L("uint64_t ", parsed_vars[j], " = 0;");
+                        cg.L("if (", ok, ") ", ok, " = gs_pm_parse_u64(", cap_ptr(j), ", ",
+                             cap_l[j], ", ", (unsigned long long)hi, "ULL, &", parsed_vars[j], ");");
+                        if (sc.has_range && sc.rlo > 0)
+                            cg.L("if (", ok, " && ", parsed_vars[j], " < ", (unsigned long long)sc.rlo, "ULL) ", ok, " = 0;");
+                    } else if (sc.kind == 3) {
+                        cg.L("uint8_t ", parsed_vars[j], " = 0;");
+                        cg.L("if (", ok, ") {");
+                        cg.ind++;
+                        cg.L("if (", cap_l[j], " == 4 && gs_pm_le32(", sd, " + ", cap_s[j], ") == 0x65757274U) ", parsed_vars[j], " = 1;");
+                        cg.L("else if (", cap_l[j], " == 5 && gs_pm_le32(", sd, " + ", cap_s[j], ") == 0x736c6166U && (", sd, " + ", cap_s[j], ")[4] == 'e') ", parsed_vars[j], " = 0;");
+                        cg.L("else ", ok, " = 0;");
+                        cg.ind--;
+                        cg.L("}");
+                    }
+                }
                 cg.L("if (", ok, ") {");
                 cg.ind++;
+                size_t bind_i = 0;
                 for (size_t j = 0; j < k; j++) {
-                    auto cap = arm.captures[j];
+                    bool is_wild = j < sp.caps.size() && sp.caps[j].is_wild;
+                    if (is_wild) continue;
+                    auto cap = arm.captures[bind_i++];
                     auto bn = cg.LocalName(cap);
-                    cg.L(cg.CT(cap->type), " ", bn, " = { (uint8_t *)(", sd, " + ", cap_s[j],
-                         "), ", cap_l[j], " };");
+                    if (j < sp.caps.size() && sp.caps[j].kind != 0) {
+                        cg.L(cg.CT(cap->type), " ", bn, " = (", cg.CT(cap->type), ")", parsed_vars[j], ";");
+                    } else {
+                        cg.L(cg.CT(cap->type), " ", bn, " = { (uint8_t *)", cap_ptr(j),
+                             ", ", cap_l[j], " };");
+                    }
                     cg.vnames[cap] = bn;
                 }
-                if (arm.guard) {
-                    auto gx = cg.GenPure(arm.guard);
-                    cg.L("if (", gx, ") {");
-                    cg.ind++;
-                    cg.L(take, " = 1;");
-                    cg.GenAt(arm.body, d);
-                    cg.ind--;
-                    cg.L("}");
-                } else {
-                    cg.L(take, " = 1;");
-                    cg.GenAt(arm.body, d);
-                }
+                emit_guarded_body();
                 cg.ind--;
                 cg.L("}");
             } else {
@@ -734,27 +930,14 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
                     if (!c.empty()) c += " || ";
                     auto &lit = sp.lits[0];
                     if (lit.empty()) Append(c, "(", slen, " == 0)");
-                    else Append(c, "(", slen, " == ", lit.size(), "LL && memcmp(", sd, ", ",
-                                cg.CStr(lit), ", ", lit.size(), ") == 0)");
+                    else Append(c, "(", slen, " == ", lit.size(), "LL && ", word_eq(sd, "", lit), ")");
                 }
                 cg.L("if (", c, ") {");
                 cg.ind++;
-                if (arm.guard) {
-                    auto gx = cg.GenPure(arm.guard);
-                    cg.L("if (", gx, ") {");
-                    cg.ind++;
-                    cg.L(take, " = 1;");
-                    cg.GenAt(arm.body, d);
-                    cg.ind--;
-                    cg.L("}");
-                } else {
-                    cg.L(take, " = 1;");
-                    cg.GenAt(arm.body, d);
-                }
+                emit_guarded_body();
                 cg.ind--;
                 cg.L("}");
             }
-            cg.PopSc();
             cg.L("if (", take, ") goto ", end_lbl, ";");
             cg.ind--;
             cg.L("}");
@@ -993,6 +1176,7 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
 GOOSE_IMPL void EarlyBlock::CgAny(CodeGen &cg, const Dst &d) {
     cg.PushSc(CodeGen::SC_BLOCK);
     auto si = (int)cg.cscopes.size() - 1;
+    cg.cscopes[si].pm_block = pm_block;
     cg.cscopes[si].brklbl = cg.Lbl();
     cg.L("{");
     cg.ind++;
@@ -1273,6 +1457,10 @@ GOOSE_IMPL void AliasDecl::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "inte
 // ---- CgStmt ---------------------------------------------------------------
 
 GOOSE_IMPL void VarDecl::CgStmt(CodeGen &cg) {
+    if (!lowered_stmts.empty()) {
+        for (auto s : lowered_stmts) cg.GenStmt(s);
+        return;
+    }
     // Multi-name binding from one call: wire the call's channels straight
     // into the locals.
     if (names.size() > 1 && inits.size() == 1) {
@@ -1770,7 +1958,7 @@ GOOSE_IMPL void Return::CgStmt(CodeGen &cg) {
     cg.GenFromReturn(this);
 }
 
-GOOSE_IMPL void Break::CgStmt(CodeGen &cg) { cg.GenBreakPath(val); }
+GOOSE_IMPL void Break::CgStmt(CodeGen &cg) { cg.GenBreakPath(val, pm_exit); }
 GOOSE_IMPL void Defer::CgStmt(CodeGen &cg) { cg.RegisterDefer(this); }
 GOOSE_IMPL void Yield::CgStmt(CodeGen &cg) { cg.GenYield(this); }
 GOOSE_IMPL void Continue::CgStmt(CodeGen &cg) {
@@ -1810,7 +1998,7 @@ GOOSE_IMPL void IfExpr::CgStmt(CodeGen &cg) { if (lowered) lowered->CgStmt(cg); 
 GOOSE_IMPL void TryExpr::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
 GOOSE_IMPL void StructUpdate::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
 GOOSE_IMPL void IsExpr::CgStmt(CodeGen &cg) { lowered->CgStmt(cg); }
-GOOSE_IMPL void MatchExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
+GOOSE_IMPL void MatchExpr::CgStmt(CodeGen &cg) { if (lowered) lowered->CgStmt(cg); else cg.GenAny(this, Dst {}); }
 GOOSE_IMPL void EarlyBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 GOOSE_IMPL void LoopExpr::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }
 GOOSE_IMPL void InlineBlock::CgStmt(CodeGen &cg) { cg.GenAny(this, Dst {}); }

@@ -125,11 +125,41 @@ GOOSE_IMPL Node *StructUpdate::Clone1(Ast &ast) const {
     return su;
 }
 
+GOOSE_IMPL RPat *Ast::CloneRPat(const RPat *p) {
+    if (!p) return nullptr;
+    auto c = NewRPat(p->line, p->kind);
+    c->byref = p->byref;
+    c->has_rest = p->has_rest;
+    c->inclusive = p->inclusive;
+    c->bool_val = p->bool_val;
+    c->explicit_dot = p->explicit_dot;
+    c->name = p->name;
+    c->type_name = p->type_name;
+    c->ns = p->ns;
+    c->lo = p->lo ? p->lo->Clone(*this) : nullptr;
+    c->hi = p->hi ? p->hi->Clone(*this) : nullptr;
+    c->variantowner = CloneExpansionType(p->variantowner);
+    c->rest_pos = p->rest_pos;
+    for (auto s : p->subs) c->subs.push_back(CloneRPat(s));
+    for (auto &f : p->fields) c->fields.push_back({ f.name, CloneRPat(f.pat), f.line });
+    for (auto &bf : p->bitfields) {
+        c->bitfields.push_back({ bf.name, bf.spec, bf.len_expr ? bf.len_expr->Clone(*this) : nullptr,
+                                 CloneRPat(bf.sub), bf.line, bf.is_rest });
+    }
+    for (auto &h : p->strholes) {
+        c->strholes.push_back({ CloneRPat(h.sub), h.ext ? h.ext->Clone(*this) : nullptr,
+                                h.builtin_type, CloneRPat(h.range_pat), h.line });
+    }
+    c->strlits = p->strlits;
+    return c;
+}
+
 GOOSE_IMPL Node *IsExpr::Clone1(Ast &ast) const {
     Pattern cp;
     cp.kind = pat.kind;
     cp.binder = pat.binder;
     cp.byref = pat.byref;
+    cp.rpat = ast.CloneRPat(pat.rpat);
     for (auto &it : pat.items) {
         PatItem pi;
         pi.lo = CloneOrNull(ast, it.lo);
@@ -217,6 +247,7 @@ GOOSE_IMPL Node *TryExpr::Clone1(Ast &ast) const {
 GOOSE_IMPL MatchArm CloneArm(Ast &ast, const MatchArm &arm) {
     MatchArm a;
     a.pat = arm.pat;
+    a.pat.rpat = ast.CloneRPat(arm.pat.rpat);
     a.generated = arm.generated;
     a.expansion = CloneOrNull(ast, arm.expansion);
     for (auto &pi : a.pat.items) {
@@ -241,6 +272,10 @@ GOOSE_IMPL MatchArm CloneArm(Ast &ast, const MatchArm &arm) {
 
 GOOSE_IMPL Node *MatchExpr::Clone1(Ast &ast) const {
     auto m = ast.New<MatchExpr>(line, scrutinee->Clone(ast));
+    CloneNodes(ast, extra_scrutinees, m->extra_scrutinees);
+    m->expansion_name = expansion_name;
+    CloneNodes(ast, expansion_args, m->expansion_args);
+    if (!expansion_name.empty() && lowered) m->lowered = lowered->Clone(ast);
     m->arms.reserve(arms.size());
     for (auto &arm : arms) {
         auto a = CloneArm(ast, arm);
@@ -250,7 +285,9 @@ GOOSE_IMPL Node *MatchExpr::Clone1(Ast &ast) const {
 }
 
 GOOSE_IMPL Node *EarlyBlock::Clone1(Ast &ast) const {
-    return ast.New<EarlyBlock>(line, (Block *)body->Clone(ast));
+    auto eb = ast.New<EarlyBlock>(line, (Block *)body->Clone(ast));
+    eb->pm_block = pm_block;
+    return eb;
 }
 
 GOOSE_IMPL Node *While::Clone1(Ast &ast) const {
@@ -264,6 +301,7 @@ GOOSE_IMPL Node *LoopExpr::Clone1(Ast &ast) const {
 GOOSE_IMPL Node *ForLoop::Clone1(Ast &ast) const {
     auto f = ast.New<ForLoop>(line, byref, var, idxvar, iter->Clone(ast),
                               (Block *)body->Clone(ast));
+    f->pat = ast.CloneRPat(pat);
     f->vartype = ast.CloneExpansionType(vartype);
     f->idxtype = ast.CloneExpansionType(idxtype);
     f->simd = simd;
@@ -280,7 +318,9 @@ GOOSE_IMPL Node *Return::Clone1(Ast &ast) const {
 }
 
 GOOSE_IMPL Node *Break::Clone1(Ast &ast) const {
-    return ast.New<Break>(line, CloneOrNull(ast, val));
+    auto b = ast.New<Break>(line, CloneOrNull(ast, val));
+    b->pm_exit = pm_exit;
+    return b;
 }
 
 GOOSE_IMPL Node *Continue::Clone1(Ast &ast) const { return ast.New<Continue>(line); }
@@ -304,7 +344,10 @@ GOOSE_IMPL Node *InlineBlock::Clone1(Ast &ast) const {
 GOOSE_IMPL Node *FunVal::Clone1(Ast &ast) const {
     auto fv = ast.New<FunVal>(line, (Block *)body->Clone(ast));
     fv->params = params;
-    for (auto &p : fv->params) p.type = ast.CloneExpansionType(p.type);
+    for (auto &p : fv->params) {
+        p.type = ast.CloneExpansionType(p.type);
+        p.pat = ast.CloneRPat(p.pat);
+    }
     fv->explicit_params = explicit_params;
     return fv;
 }
@@ -317,6 +360,8 @@ GOOSE_IMPL Node *VarDecl::Clone1(Ast &ast) const {
     vd->byref = byref;
     vd->results = results;
     vd->names = names;
+    vd->pat = ast.CloneRPat(pat);
+    vd->synthetic_header = synthetic_header;
     vd->type = ast.CloneExpansionType(type);
     CloneNodes(ast, inits, vd->inits);
     return vd;
@@ -346,6 +391,7 @@ GOOSE_IMPL Node *FnDecl::Clone1(Ast &ast) const {
     for (auto &g : copy->generics) g.bound = ast.CloneExpansionType(g.bound);
     for (auto &p : copy->params) {
         p.type = ast.CloneExpansionType(p.type);
+        p.pat = ast.CloneRPat(p.pat);
         p.defaultval = CloneOrNull(ast, p.defaultval);
     }
     for (auto &t : copy->rets) t = ast.CloneExpansionType(t);
@@ -632,7 +678,9 @@ GOOSE_IMPL void TryExpr::Children(NodeVisitor f) const {
 }
 
 GOOSE_IMPL void MatchExpr::Children(NodeVisitor f) const {
+    if (lowered) { f(lowered); return; }
     f(scrutinee);
+    for (auto s : extra_scrutinees) f(s);
     ArmChildren(arms, f);
 }
 
@@ -678,6 +726,7 @@ GOOSE_IMPL bool HasYield(const Node *n) {
 GOOSE_IMPL void FunVal::Children(NodeVisitor f) const { f(body); }
 
 GOOSE_IMPL void VarDecl::Children(NodeVisitor f) const {
+    if (!lowered_stmts.empty()) { for (auto s : lowered_stmts) f(s); return; }
     for (auto i : inits) f(i);
 }
 

@@ -430,6 +430,7 @@ struct ContractProver {
         };
         preseed_params();
         for (auto s0 : sp->body->stmts) {
+            if (auto d = Is<VarDecl>(s0); d && d->synthetic_header) continue;
             if (auto i = Is<IfExpr>(s0); i && i->contract == 1) {
                 if (OnlyNames(i->cond, names))
                     if (auto f = E(i->cond); IsBool(f)) k.req.push_back({ KeyOf(i), f });
@@ -1830,6 +1831,14 @@ struct ContractProver {
                 Havoc(n);
                 return (goes && !hasret && rv) ? rv : Fresh(n->exprtype);
             }
+            case NK_EarlyBlock: {
+                auto eb = static_cast<EarlyBlock *>(n);
+                auto saved = st;
+                Exec(eb->body);
+                st = saved;
+                Havoc(n);
+                return Fresh(n->exprtype);
+            }
             case NK_IfExpr: {
                 auto ie = static_cast<IfExpr *>(n);
                 auto goes = true;
@@ -2146,6 +2155,10 @@ struct ContractProver {
             }
             case NK_VarDecl: {
                 auto d = static_cast<VarDecl *>(n);
+                if (!d->lowered_stmts.empty()) {
+                    for (auto s : d->lowered_stmts) if (!Exec(s)) return false;
+                    return true;
+                }
                 if (d->byref && d->defs.size() == 1 && d->inits.size() == 1) {
                     auto id = Is<Ident>(StripRef(d->inits[0]));
                     if (id && id->vdef && d->defs[0]) {
@@ -2456,7 +2469,12 @@ struct ContractProver {
                 CheckMutatorExitInvariants(ret);
                 return false;
             }
-            case NK_Break: case NK_Continue: return false;
+            case NK_Break: {
+                auto br = static_cast<Break *>(n);
+                if (br->val) { Z3_ast bv = nullptr; Branch(br->val, bv); }
+                return false;
+            }
+            case NK_Continue: return false;
             case NK_Call: {
                 auto call = static_cast<Call *>(n);
                 if (call->builtin == B_ABORT || call->builtin == B_EXIT) return false;
@@ -2493,6 +2511,14 @@ struct ContractProver {
                             AssumeStructInv(si, p);
                     }
                 }
+                return true;
+            }
+            case NK_EarlyBlock: {
+                auto eb = static_cast<EarlyBlock *>(n);
+                auto saved = st;
+                Exec(eb->body);
+                st = saved;
+                Havoc(n);
                 return true;
             }
             case NK_While: case NK_LoopExpr: case NK_ForLoop: return Loop(n);
@@ -2590,6 +2616,10 @@ struct ContractProver {
                     }
                     case NK_VarDecl: {
                         auto d = static_cast<VarDecl *>(x);
+                        if (!d->lowered_stmts.empty()) {
+                            for (auto s : d->lowered_stmts) scan(s);
+                            return;
+                        }
                         if (d->byref || d->defs.size() != 1 || d->inits.size() != 1) { ok = false; return; }
                         add_var(d->defs[0]);
                         scan(d->inits[0]);
@@ -2850,6 +2880,11 @@ struct ContractProver {
                     }
                     case NK_VarDecl: {
                         auto d = static_cast<VarDecl *>(x);
+                        if (!d->lowered_stmts.empty()) {
+                            for (auto s : d->lowered_stmts) lia_exec(s, env, guard);
+                            return;
+                        }
+                        if (d->defs.empty() || d->inits.empty()) { step_ok = false; return; }
                         auto it = vidx.find(d->defs[0]);
                         auto val = lia_e(d->inits[0], env, guard);
                         if (it == vidx.end() || !val) { step_ok = false; return; }
@@ -3087,7 +3122,7 @@ struct ContractProver {
             bool any_unproved = false;
             for (size_t k = 0; k < invs.size(); k++)
                 if (entry[k] == 0 && kept[k] != 0) any_unproved = true;
-            if (any_unproved && !HasNode<Break>(body) &&
+            if (any_unproved && !HasLoopBreak(body) &&
                 (w || Is<LoopExpr>(n) || (f && (f->iterkind == IK_RANGE || f->iterkind == IK_COUNT)))) {
                 set<IfExpr *> dummy_dry;
                 struct DryGuard {
@@ -3190,7 +3225,7 @@ struct ContractProver {
         }
         st = saved;
         Havoc(n);
-        auto nobreak = !HasNode<Break>(body);
+        auto nobreak = !HasLoopBreak(body);
         if (w && nobreak) {
             auto cond = E(w->cond);
             if (IsBool(cond)) st.pc.push_back(Z3_mk_not(c, cond));
@@ -3230,6 +3265,19 @@ struct ContractProver {
         return found;
     }
 
+    static bool HasLoopBreak(Node *n) {
+        auto found = false;
+        function<void(Node *)> walk = [&](Node *x) {
+            if (found || !x) return;
+            if (auto br = Is<Break>(x); br && !br->pm_exit) { found = true; return; }
+            if (Is<While>(x) || Is<LoopExpr>(x) || Is<ForLoop>(x)) return;
+            if (auto eb = Is<EarlyBlock>(x); eb && !eb->pm_block) return;
+            x->Children(walk);
+        };
+        walk(n);
+        return found;
+    }
+
     // A branch of an if or match: false when its path ends; v gets its value (null if none).
     bool Branch(Node *b, Z3_ast &v) {
         v = nullptr;
@@ -3245,6 +3293,7 @@ struct ContractProver {
             return goes;
         }
         if (auto em = Is<MatchExpr>(b)) {
+            if (em->lowered) return Branch(em->lowered, v);
             auto goes = true;
             v = MatchValue(em, goes);
             return goes;
@@ -3294,6 +3343,11 @@ struct ContractProver {
     // narrowing (!C_0 && ... && !C_{k-1} && C_k), surviving arm states and values merge
     // via nested ite. Works for both integer ranges/literals and enum variants.
     Z3_ast MatchValue(MatchExpr *m, bool &goes) {
+        if (m->lowered) {
+            Z3_ast lv = nullptr;
+            goes = Branch(m->lowered, lv);
+            return lv;
+        }
         goes = true;
         auto sv = E(m->scrutinee);
         auto stt = m->scrutinee->exprtype;

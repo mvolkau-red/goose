@@ -95,7 +95,7 @@ template<typename F> void NodeVars(Node *n, F f) {
     if (auto id = Is<Ident>(n)) f(id->vdef);
     if (auto vd = Is<VarDecl>(n)) for (auto d : vd->defs) f(d);
     if (auto fl = Is<ForLoop>(n)) { f(fl->vdef); f(fl->idxdef); }
-    if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) {
+    if (auto me = Is<MatchExpr>(n); me && !me->lowered) for (auto &arm : me->arms) {
         f(arm.binder);
         for (auto c : arm.captures) f(c);
     }

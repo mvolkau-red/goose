@@ -337,12 +337,26 @@ GOOSE_IMPL void TypeCheck::GuardLinearArrays(VarDecl *decl, VarDef *d) {
     if (blockpos.empty()) Error(decl, "internal: a linear array declared outside a block");
     auto b = blockpos.back().block;
     auto idx = blockpos.back().idx;
-    if (idx >= b->stmts.size() || b->stmts[idx] != decl)
+    bool is_destructured = idx < b->stmts.size() && Is<VarDecl>(b->stmts[idx]) &&
+                           Is<VarDecl>(b->stmts[idx])->pat != nullptr;
+    if (idx >= b->stmts.size() || (b->stmts[idx] != decl && !is_destructured))
         Error(decl, cat("an array of linear-holding elements (", d->name, ") is declared as a "
                         "statement of its own, with one name"));
-    // A later pass of a loop, or round of a cycle, checks the same body.
-    if (idx + 1 < b->stmts.size())
-        if (auto df = Is<Defer>(b->stmts[idx + 1]); df && df->linearguard == d) return;
+    // A later pass of a loop, or round of a cycle, checks the same body (or sibling destructured fields).
+    size_t scan = idx + 1;
+    while (scan < b->stmts.size()) {
+        if (auto df = Is<Defer>(b->stmts[scan]); df && df->linearguard) {
+            if (df->linearguard == d ||
+                (is_destructured && df->linearguard->name == d->name &&
+                 df->linearguard->line.fileidx == d->line.fileidx &&
+                 df->linearguard->line.line == d->line.line &&
+                 df->linearguard->line.col == d->line.col))
+                return;
+            scan++;
+            continue;
+        }
+        break;
+    }
     auto line = decl->line;
     auto body = ast.New<Block>(line);
     auto check = [&](string_view field) {
@@ -363,7 +377,7 @@ GOOSE_IMPL void TypeCheck::GuardLinearArrays(VarDecl *decl, VarDef *d) {
     for (auto f : fields) check(f);
     auto df = ast.New<Defer>(line, body);
     df->linearguard = d;
-    b->stmts.insert(b->stmts.begin() + (ptrdiff_t)idx + 1, df);
+    b->stmts.insert(b->stmts.begin() + (ptrdiff_t)scan, df);
 }
 
 // A linear value a call or a literal made, which nothing holds yet.

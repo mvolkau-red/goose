@@ -402,12 +402,18 @@ struct GenericParam {
     bool isconst = false;       // `const N: T` compile-time value parameter.
 };
 
+struct RPat;
+
 struct Param {
     string_view name;
     Line line;                  // Of the name.
     TypeExpr *type = nullptr;   // Null = untyped, i.e. generic.
     Node *defaultval = nullptr; // What a call leaving the argument out passes (§7.1).
     bool isvar = false;
+    RPat *pat = nullptr;        // Stage 32D: irrefutable destructuring pattern in param header.
+    bool pat_inferred_type = false; // Type was auto-inferred from `pat` (e.g. `Point { x, y }`).
+    bool anon_unit_param = false;   // Bare Case-Fn unit variant param (`fn area(Shape.Dot)`).
+    bool pat_byref = false;         // `&Point { x, y }` reference destructuring param.
 };
 
 // Strict 2-kind metadata sigil discipline (Phase 31A):
@@ -535,6 +541,67 @@ struct FieldInit {
 
 enum PatKind { P_WILDCARD, P_LIST };
 
+// Stage 32D: Unified recursive pattern AST (one grammar, one CheckPat/LowerPat engine).
+enum RPatKind : uint8_t {
+    RP_WILD = 0,  // `_`
+    RP_BIND,      // `x` or `&x` (disambiguated against enum variant / const global in TypeCheck)
+    RP_INT,       // integer literal / negated / const / range `lo..hi` / `lo..=hi`
+    RP_BOOL,      // `true` / `false`
+    RP_STR,       // `"..."` (exact or interpolated `${pat: ext}` / `{name}`)
+    RP_VARIANT,   // `E.V`, `.V`, `.V(sub)`, `E.V { f: p, .. }`, `V &x`
+    RP_STRUCT,    // `Point { x, y: p, .. }` or `.{ a, b }` (`type_name` empty for anon record)
+    RP_NEWTYP,    // `Name(sub0, ...)` — newtype unwrap, enum variant, or `#extract` fn call
+    RP_SLICE,     // `[p0, p1]` or `[p0, p1, ..rest]` or `[..head, last]`
+    RP_BITS,      // `#bits(f: u8, len: u16be, body: bytes(len), ..rest)`
+    RP_OR,        // `p0 | p1`
+    RP_TUPLE,     // `p0, p1` (multi-scrutinee)
+};
+
+struct RPatField {
+    string_view name;
+    RPat *pat = nullptr;
+    Line line;
+};
+
+struct RPatBitField {
+    string_view name;        // binding name or `_`
+    string_view spec;        // `u8`, `u16be`, `u16le`, `u32be`, `u32le`, `u64be`, `u64le`, `u1..u7`, `bytes`
+    Node *len_expr = nullptr; // length expression for `bytes(len_expr)`
+    RPat *sub = nullptr;     // optional `is SubPat` or `== const` check
+    Line line;
+    bool is_rest = false;    // `..rest`
+};
+
+struct RPatStrHole {
+    RPat *sub = nullptr;       // parsed inner pattern (identifier or nested struct/slice/range)
+    Node *ext = nullptr;       // optional extractor expression (e.g. `parse_date`, `split('/')`)
+    string_view builtin_type;  // optional builtin type name (`i64`, `u16`, `bool`, etc.)
+    RPat *range_pat = nullptr; // optional range constraint (`1..=65535`)
+    Line line;
+};
+
+struct RPat {
+    Line line;
+    RPatKind kind = RP_WILD;
+    bool byref = false;       // `&x`
+    bool has_rest = false;    // `..` in struct/slice/bits
+    bool inclusive = false;   // `lo..=hi`
+    bool bool_val = false;    // `true` / `false`
+    bool explicit_dot = false; // `.V` vs `E.V`
+    string_view name;         // binder / variant / rest name / newtype or extractor name
+    string_view type_name;    // struct / enum qualifier name (empty for `.{}` / `.V`)
+    string_view ns;           // namespace where pattern was written
+    Node *lo = nullptr;       // RP_INT bound or RP_STR `StrLit*`
+    Node *hi = nullptr;       // RP_INT range upper bound
+    TypeExpr *variantowner = nullptr;
+    vector<RPat *> subs;      // children (RP_VARIANT payload, RP_NEWTYP args, RP_SLICE elems, RP_OR, RP_TUPLE)
+    int rest_pos = -1;        // RP_SLICE: index of `..rest` (-1 = exact length)
+    vector<RPatField> fields; // RP_STRUCT
+    vector<RPatBitField> bitfields; // RP_BITS
+    vector<RPatStrHole> strholes;   // RP_STR recursive `${pat: ext}` holes
+    vector<string> strlits;         // RP_STR literal segments (k+1 for k holes)
+};
+
 // One item of a pattern list: a value, or a half-open range when hi is set.
 // Its bounds are literals and unchecked Idents, either one maybe negated. A
 // bare name is a variant in an ADT's match and a constant in an integer's.
@@ -552,6 +619,7 @@ struct Pattern {
     vector<PatItem> items;      // P_LIST: any one of them matches.
     string_view binder;         // A lone variant's optional payload binding.
     bool byref = false;         // `Variant &b`: bind the payload by reference (§8.1).
+    RPat *rpat = nullptr;       // Stage 32D: non-null for rich/nested/multi-scrutinee/struct/slice/bits/extract patterns.
 };
 
 // The first and last value an integer arm's value or range matches.
@@ -559,11 +627,34 @@ struct ArmRange {
     int64_t lo = 0, hi = 0;
 };
 
-// One string match pattern: k+1 literal segments and k zero-copy capture names
+// Stage 32D: One capture slot inside a fast-path `StrPat` (`{x}`, `${x}`, `${_}`, `${id: i64}`, `${p: 1..=65535}`).
+struct StrCap {
+    string_view name;           // empty when `is_wild`
+    bool is_wild = false;       // `${_}`
+    uint8_t kind = 0;           // 0 = const u8[:], 1 = signed int, 2 = unsigned int, 3 = bool
+    int int_storage = 0;        // IntStorage when kind == 1 or 2
+    bool has_range = false;
+    int64_t rlo = 0, rhi = 0;
+};
+
+void DumpPattern(string &s, const Pattern &pat, int ind);
+
+static inline bool RPatHasByRef(const RPat *p) {
+    if (!p) return false;
+    if (p->byref) return true;
+    for (auto s : p->subs) if (RPatHasByRef(s)) return true;
+    for (auto &f : p->fields) if (RPatHasByRef(f.pat)) return true;
+    for (auto &bf : p->bitfields) if (RPatHasByRef(bf.sub)) return true;
+    for (auto &h : p->strholes) if (RPatHasByRef(h.sub)) return true;
+    return false;
+}
+
+// One string match pattern: k+1 literal segments and k zero-copy/typed captures
 // (k == 0 for an exact literal match).
 struct StrPat {
     vector<string> lits;
     vector<string_view> capnames;
+    vector<StrCap> caps;        // aligned 1:1 with `capnames` (Stage 32D)
 };
 
 struct MatchArm {
@@ -1303,8 +1394,9 @@ NODE(Call)
     bool implicit = false;
     // Filled by typecheck: exactly one resolution among these.
     FnSpec *spec = nullptr;             // A direct call to one specialization.
-    LazyVec<FnSpec *> dispatch;         // Case-function tag dispatch, per variant.
-    int dispatcharg = -1;               //   which argument dispatches.
+    LazyVec<FnSpec *> dispatch;         // Case-function tag dispatch, per variant (or Cartesian product).
+    int dispatcharg = -1;               //   first dispatched argument (or -1).
+    vector<int> dispatchargs;           //   Stage 32D: all dispatched arg positions (1 or 2+ for multi-arg Case Fns).
     int builtin = -1;                   // BuiltinKind, builtins.h (members included).
     Block *fvbody = nullptr;            // Call of a function value: checked body instance.
     Node *defaultinit = nullptr;        // Per-use default construction, visible to every pass.
@@ -1531,7 +1623,11 @@ NODE(MatchExpr)
     BCE_WALK
     BCE_MARK
     Node *scrutinee;
+    vector<Node *> extra_scrutinees; // Stage 32D: multi-scrutinee `match a, b, ...`
     vector<MatchArm> arms;
+    Node *lowered = nullptr;         // Stage 32D: lowered AST for rich/nested/multi-scrutinee/bits/extract match
+    string_view expansion_name;      // Stage 32D: `#match_expansion` target (`match #name(x) { ... }`)
+    vector<Node *> expansion_args;
     MatchExpr(Line l, Node *_scrutinee) : Node(l, NKind), scrutinee(_scrutinee) {}
 NODE_END
 
@@ -1539,6 +1635,7 @@ NODE(EarlyBlock)                // "block { }": breakable early-out construct.
     BCE_WALK
     Block *body;
     vector<Break *> breaks;     // Filled by typecheck: the breaks giving it a value.
+    bool pm_block = false;      // Stage 32D: internal pattern-match lowering block (user `break` skips past).
     EarlyBlock(Line l, Block *_body) : Node(l, NKind), body(_body) {}
 NODE_END
 
@@ -1623,6 +1720,7 @@ NODE(ForLoop)
     bool byref;                 // for &x in ...
     string_view var;
     string_view idxvar;         // Optional second binding; empty if absent.
+    RPat *pat = nullptr;        // Stage 32D: irrefutable destructuring pattern (`for Point { x, y } in pts`).
     // The integer types written for a range's or count's binder and for an
     // array's index binder (`for i: i32 in a..b`, `for x, i: u8 in arr`).
     TypeExpr *vartype = nullptr, *idxtype = nullptr;
@@ -1738,6 +1836,7 @@ NODE_END
 NODE(Break)
     BCE_WALK
     Node *val;
+    bool pm_exit = false;       // Stage 32D: exits enclosing synthetic `EarlyBlock::pm_block`.
     Break(Line l, Node *_val) : Node(l, NKind), val(_val) {}
 NODE_END
 
@@ -1823,6 +1922,9 @@ NODE(VarDecl)
     string_view doc;            // The comment lines above it (Lexer::doc).
     LazyVec<Note> notes;
     vector<string_view> names;  // let a, b = f();
+    RPat *pat = nullptr;        // Stage 32D: irrefutable destructuring (`let Point { x, y } = p`).
+    vector<Node *> lowered_stmts; // Stage 32D: lowered destructuring VarDecls (checked/emitted in-scope).
+    bool synthetic_header = false; // Stage 32D: synthesized from for/fn/closure header (skipped by Dump).
     // The results of `a, b = f();`, which the assignments after it in its
     // block take (Parser::ParseMultiAssign).
     bool results = false;
@@ -3134,6 +3236,15 @@ struct Ast {
     // A deque, so that a file spliced in while another is parsed does not move
     // the name the parser of that one holds.
     deque<pair<string, unique_ptr<string>>> sources;   // (filename, contents).
+    deque<RPat> rpats;                                 // Stage 32D: arena for recursive `RPat` nodes.
+    RPat *NewRPat(Line l, RPatKind k) {
+        rpats.emplace_back();
+        auto &r = rpats.back();
+        r.line = l;
+        r.kind = k;
+        return &r;
+    }
+    RPat *CloneRPat(const RPat *p);
 
     // `#insert #run` (docs/design/contracts_smt_comptime.md 2): the driver sets
     // `comptime` to run a request and give back the text the run emitted, which the

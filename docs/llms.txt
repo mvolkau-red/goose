@@ -6,7 +6,9 @@
 ## Start Here (90% Everyday Reference)
 - [docs/agents.md](agents.md): Concise guide to writing Goose/Gfork from Rust/Go/Zig priors, ownership/root-struct rules, 90/10 CLI cheat sheet, and common pitfalls.
 - [docs/gfork_cli_flags.md](gfork_cli_flags.md): Authoritative CLI verbs, build profiles (`--fast`, `--profile checked`, `--release`), `--verdict`, `--audit --format=json`, `--comptime-trace`, TLA+ tools, and `GOOSE_*` env vars.
-- [docs/gfork_comptime.md](gfork_comptime.md): Strict `#`/`@`/`$` sigils, 17 `ConstQuery` ops, `#run`/`#insert #run`/`#check #run`, `#comptime(native)`, `#budget(...)`, 20 flat SoA reflection tables, and `#html`/`#template`.
+- [docs/gfork_comptime.md](gfork_comptime.md): Strict `#`/`@`/`$` sigils, 17 `ConstQuery` ops, `#run`/`#insert #run`/`#check #run`, `#comptime(native)`, `#budget(...)`, 20 flat SoA reflection tables, `#extract`/`#bits`/`#match_expansion`, and `#html`/`#template`.
+- [docs/gfork_pattern_matching.md](gfork_pattern_matching.md): Unified recursive `RPat` pattern matching, O(1) `StrPat` prefix-trie + `gs_pm_le64`, multi-scrutinee `match`, 6-site irrefutable destructuring, multi-arg Case Functions, `#extract`, `#bits`, and `#match_expansion`.
+- [docs/benchmarks.md](benchmarks.md): Master Gfork performance ledger (HTTP/Fourneau, compiler speed, TLA+/GPU Exact BFS, SIMD/SWAR, Phase 32 CLI suite & Stage 32D O(1) `StrPat` trie).
 - [docs/gfork_verification_and_formal.md](gfork_verification_and_formal.md): `linear`/`sealed struct invariant`, Z3 SMT + k-induction + Spacer CHC, `--verdict` `surviving_traps`, native Goose `@spec` (`stdlib/spec.goose`) + live LSP badges, `tla2goose --lift`, embedded TLA+/PlusCal suite (`tools/tla/`), and verified GPU compute + GPU-resident exact BFS (`stdlib/gpu_bfs.goose`).
 
 ## Core Language & Architecture

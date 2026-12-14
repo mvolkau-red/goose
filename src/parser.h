@@ -50,6 +50,7 @@ struct Parser {
     // Rust-style restriction: no struct literals / trailing blocks directly in
     // if/while/for/match/guard scrutinee position, so `if x {` is unambiguous.
     bool no_struct_lit = false;
+    bool in_guard_cond = false;
     vector<Node *> *oldsink = nullptr;   // while an ensures clause parses: where `old(e)` operands go
 
     // Inside the condition of a `const if` or a `const assert`, where
@@ -72,6 +73,8 @@ struct Parser {
     bool stmt_ended = false;
 
     SFunction *curfn = nullptr;      // The function whose body is being parsed.
+    int pm_syn_seq = 0;              // Stage 32D: unique synthetic header param/binder counter.
+    vector<Node *> *pm_exp_bodies = nullptr; // Stage 32D: active `#match_expansion` arm bodies for `#body(i)`.
     // A for binder's type is followed by the loop's own `in`, so an index
     // type there needs parentheses: `for w: (u32 in nodes) in edges`.
     bool forbindtype = false;
@@ -1931,6 +1934,16 @@ struct Parser {
     // `#run f(args)`, `#insert #run f(args)`, and `#tag"""..."""` in an expression.
     Node *ParseRunExpr(Line line) {
         lex.Next();
+        if (pm_exp_bodies && AtWord("body")) {
+            lex.Next();
+            Expect(T_LPAREN, "#body(i)");
+            if (lex.tok != T_INTLIT || lex.ival < 0 || (size_t)lex.ival >= pm_exp_bodies->size())
+                Error("#body(i) index out of range for #match_expansion arms");
+            auto idx = (size_t)lex.ival;
+            lex.Next();
+            Expect(T_RPAREN, "#body(i)");
+            return (*pm_exp_bodies)[idx]->Clone(ast);
+        }
         if (lex.tok == T_TAGSTR) {
             auto rq = MakeTaggedRequest(line, lex.stag, lex.sval);
             lex.Next();
@@ -2405,15 +2418,60 @@ struct Parser {
             ParseGenerics(sf->generics, kept);
             if (lex.tok == T_LPAREN) Role(R_LIST);
             Expect(T_LPAREN, "function declaration");
+            // Stage 32D: Detect irrefutable destructuring parameter (`Point { x, y }`, `Shape.Rect { w, h }`,
+            // `Kr(v)`, `.{ a, b }`, `[a, b]`, `&Point { x, y }`) or anonymous Case-Fn unit variant (`Shape.Dot`).
             while (lex.tok != T_RPAREN) {
                 Param p;
                 p.isvar = IsNext(T_VAR);
                 p.line = CurLine();
-                p.name = ExpectIdent("parameter list");
-                for (auto &prev : sf->params)
-                    if (prev.name == p.name) Error(cat("duplicate parameter name: ", p.name));
-                if (IsNext(T_COLON)) {
-                    p.type = ParseType();
+                bool is_pat_param = !sf->isextern && LooksLikePatHeader(true, true);
+                if (is_pat_param) {
+                    if (lex.tok == T_BITAND) { Role(R_UNARY); lex.Next(); p.pat_byref = true; }
+                    auto rp = ParseRPat(false, false);
+                    p.name = ast.Intern(cat("__pm_p", ++pm_syn_seq));
+                    if (rp->kind == RP_VARIANT && !rp->type_name.empty()) {
+                        // Case-Function header: `Shape.Rect { w, h }` or bare `Shape.Dot`!
+                        auto adt = NewUnresolvedType(rp->type_name, rp->line);
+                        auto vt = ast.NewType(TY_VARIANT, rp->line);
+                        vt->var = ast.NewDetail<TypeVariant>();
+                        vt->var->adt = adt;
+                        vt->var->name = rp->name;
+                        p.type = p.pat_byref ? ast.RefTo(vt, rp->line) : vt;
+                        p.pat_inferred_type = true;
+                        if (rp->subs.empty()) {
+                            p.anon_unit_param = true;
+                        } else {
+                            p.pat = rp->subs[0];
+                        }
+                    } else if (rp->kind == RP_STRUCT && !rp->type_name.empty()) {
+                        p.pat = rp;
+                        if (IsNext(T_COLON)) {
+                            p.type = ParseType();
+                        } else {
+                            auto nt = NewUnresolvedType(rp->type_name, rp->line);
+                            p.type = p.pat_byref ? ast.RefTo(nt, rp->line) : nt;
+                            p.pat_inferred_type = true;
+                        }
+                    } else if (rp->kind == RP_NEWTYP) {
+                        p.pat = rp;
+                        if (IsNext(T_COLON)) {
+                            p.type = ParseType();
+                        } else {
+                            auto nt = NewUnresolvedType(rp->name, rp->line);
+                            p.type = p.pat_byref ? ast.RefTo(nt, rp->line) : nt;
+                            p.pat_inferred_type = true;
+                        }
+                    } else {
+                        p.pat = rp;
+                        if (IsNext(T_COLON)) p.type = ParseType();
+                    }
+                } else {
+                    p.name = ExpectIdent("parameter list");
+                    for (auto &prev : sf->params)
+                        if (prev.name == p.name) Error(cat("duplicate parameter name: ", p.name));
+                    if (IsNext(T_COLON)) {
+                        p.type = ParseType();
+                    }
                 }
                 if (IsNext(T_ASSIGN)) {
                     // A default is a value of the parameter's type (§7.1), which
@@ -2563,6 +2621,25 @@ struct Parser {
                 PushChecks(pre, sf->requires_, sf->requires_src, "requires");
                 sf->body->stmts.insert(sf->body->stmts.begin(), pre.begin(), pre.end());
             }
+            // Stage 32D: Prepend synthetic irrefutable destructuring headers BEFORE `requires`
+            // so contract clauses can name destructured parameter bindings (`requires r > 0`).
+            size_t nhdrs = 0;
+            if (sf->body) {
+                vector<Node *> hdrs;
+                for (auto &pm : sf->params) {
+                    if (!pm.pat) continue;
+                    auto vd = New<VarDecl>(pm.line, pm.isvar);
+                    vd->pat = pm.pat;
+                    vd->byref = pm.pat_byref;
+                    vd->synthetic_header = true;
+                    vd->ns = curns;
+                    vd->inits.push_back(Finish(New<Ident>(pm.line, pm.name, curns)));
+                    hdrs.push_back(Finish(vd));
+                }
+                nhdrs = hdrs.size();
+                if (!hdrs.empty())
+                    sf->body->stmts.insert(sf->body->stmts.begin(), hdrs.begin(), hdrs.end());
+            }
             if (!sf->olds.empty()) {   // after the requires: an operand may need them to be defined
                 vector<Node *> snaps;
                 for (size_t k = 0; k < sf->olds.size(); k++) {
@@ -2571,7 +2648,7 @@ struct Parser {
                     d->inits.push_back(sf->olds[k]);
                     snaps.push_back(d);
                 }
-                sf->body->stmts.insert(sf->body->stmts.begin() + sf->requires_.size(), snaps.begin(), snaps.end());
+                sf->body->stmts.insert(sf->body->stmts.begin() + nhdrs + sf->requires_.size(), snaps.begin(), snaps.end());
             }
             if (!sf->ensures_.empty()) {
                 if (sf->body->tail) sf->body->tail = EnsureResult(sf->body->tail);
@@ -2713,6 +2790,17 @@ struct Parser {
         vd->reusable = reusable;
         vd->isglobal = isglobal;
         vd->doc = doc;
+        // Stage 32D: Local irrefutable destructuring `let/var Point { x, y } = p`, `.{ a, b }`, `Kr(v)`, `[a, b]`.
+        bool is_pat_decl = !isglobal && !isconst && !reusable && LooksLikePatHeader(false, false);
+        if (is_pat_decl) {
+            vd->pat = ParseRPat(false, false);
+            vd->ns = curns;
+            if (IsNext(T_COLON)) vd->type = ParseType();
+            if (IsNext(T_DOTASSIGN)) vd->byref = true;
+            else Expect(T_ASSIGN, "destructuring declaration");
+            vd->inits.push_back(ParseExpr());
+            return Finish(vd);
+        }
         for (;;) {
             vd->names.push_back(isglobal ? ParseDeclName("global declaration")
                                          : ExpectIdent("variable declaration"));
@@ -3141,7 +3229,11 @@ struct Parser {
             }
             case T_WHILE: {
                 lex.Next();
-                auto cond = ParseScrutinee();
+                auto saved_gc = in_guard_cond;
+                in_guard_cond = false;
+                Node *cond = nullptr;
+                try { cond = ParseScrutinee(); } catch (...) { in_guard_cond = saved_gc; throw; }
+                in_guard_cond = saved_gc;
                 auto e = Finish(New<While>(line, cond, ParseLoopBody("while body")));
                 if (stmt_level) stmt_ended = true;
                 return e;
@@ -3221,7 +3313,11 @@ struct Parser {
     Node *ParseIf() {
         auto line = CurLine();
         lex.Next();
-        auto cond = ParseScrutinee();
+        auto saved_gc = in_guard_cond;
+        in_guard_cond = false;
+        Node *cond = nullptr;
+        try { cond = ParseScrutinee(); } catch (...) { in_guard_cond = saved_gc; throw; }
+        in_guard_cond = saved_gc;
         auto thenb = ParseBlockExpr("if body");
         Node *elseb = nullptr;
         if (IsNext(T_ELSE))
@@ -3261,8 +3357,18 @@ struct Parser {
         auto line = CurLine();
         lex.Next();
         if (lex.tok == T_BITAND) Role(R_UNARY);
-        auto byref = IsNext(T_BITAND);
-        auto var = ExpectIdent("for binding");
+        auto top_byref = IsNext(T_BITAND);
+        // Stage 32D: `for [&]Point { x, y }[, i] in pts`, `for .{ a, b } in rows`, `for [a, b] in pairs`.
+        RPat *fpat = nullptr;
+        string_view var;
+        bool loop_byref = top_byref;
+        if (LooksLikePatHeader(false, false)) {
+            fpat = ParseRPat(false, false);
+            var = ast.Intern(cat("__pm_for_", ++pm_syn_seq));
+            if (RPatHasByRef(fpat)) loop_byref = true;
+        } else {
+            var = ExpectIdent("for binding");
+        }
         TypeExpr *vartype = nullptr, *idxtype = nullptr;
         string_view idxvar;
         {
@@ -3293,7 +3399,17 @@ struct Parser {
             FnScope(Parser &_p, SFunction *sf) : p(_p), saved(_p.curfn) { if (sf) p.curfn = sf; }
             ~FnScope() { p.curfn = saved; }
         } fs(*this, chunk);
-        auto f = New<ForLoop>(line, byref, var, idxvar, iter, ParseLoopBody("for body"));
+        auto f = New<ForLoop>(line, loop_byref, var, idxvar, iter, ParseLoopBody("for body"));
+        f->pat = fpat;
+        if (fpat && f->body) {
+            auto vd = New<VarDecl>(line, false);
+            vd->pat = fpat;
+            vd->byref = top_byref;
+            vd->synthetic_header = true;
+            vd->ns = curns;
+            vd->inits.push_back(Finish(New<Ident>(line, var, curns)));
+            f->body->stmts.insert(f->body->stmts.begin(), Finish(vd));
+        }
         f->vartype = vartype;
         f->idxtype = idxtype;
         f->reduce = red;
@@ -3415,20 +3531,104 @@ struct Parser {
     Node *ParseMatch() {
         auto line = CurLine();
         lex.Next();
-        auto m = New<MatchExpr>(line, ParseScrutinee());
+        string_view exp_name;
+        vector<Node *> exp_args;
+        Node *first_sc = nullptr;
+        vector<Node *> extra_sc;
+        if (lex.tok == T_HASH) {
+            // Stage 32D: `#match_expansion`: `match #name(scrutinee[, args...]) { ... }`
+            lex.Next();
+            exp_name = ParseQualifiedName("match expansion");
+            Expect(T_LPAREN, "match expansion");
+            first_sc = ParseExpr();
+            while (IsNext(T_COMMA)) exp_args.push_back(ParseExpr());
+            Expect(T_RPAREN, "match expansion");
+        } else {
+            first_sc = ParseScrutinee();
+            while (IsNext(T_COMMA)) extra_sc.push_back(ParseScrutinee());
+        }
+        auto m = New<MatchExpr>(line, first_sc);
+        m->extra_scrutinees = std::move(extra_sc);
+        m->expansion_name = exp_name;
+        m->expansion_args = std::move(exp_args);
         auto open = lex.attr.data();
         Expect(T_LCURLY, "match expression");
-        ParseArms(m->arms);
+        ParseArms(m->arms, 1 + m->extra_scrutinees.size());
         if (ArmsTakeComma(m->arms)) RoleAt(open, R_LIST);
         Expect(T_RCURLY, "match expression");
         if (m->arms.empty()) Error("match must have at least one arm");
+        // Stage 32D: Jai-style `#match_expansion`: run comptime expander and splice `#body(i)` inline!
+        if (!m->expansion_name.empty() && ast.comptime && !tentative) {
+            auto esc = [](const string &raw) {
+                string out = "\"";
+                for (size_t i = 0; i < raw.size(); i++) {
+                    unsigned char c = (unsigned char)raw[i];
+                    if (c == '\\') out += "\\\\";
+                    else if (c == '"') out += "\\\"";
+                    else if (c == '$' && i + 1 < raw.size() && raw[i + 1] == '{') out += "$$";
+                    else if (c == '\n') out += "\\n";
+                    else if (c == '\r') out += "\\r";
+                    else if (c == '\t') out += "\\t";
+                    else if (c == 0) out += "\\0";
+                    else out.push_back((char)c);
+                }
+                out.push_back('"');
+                return out;
+            };
+            string sc_src;
+            m->scrutinee->Dump(sc_src, 0);
+            string call_src = cat(m->expansion_name, "(", esc(sc_src), ", [");
+            vector<Node *> arm_bodies;
+            for (size_t i = 0; i < m->arms.size(); i++) {
+                if (!m->arms[i].body || m->arms[i].expansion)
+                    Error("#match_expansion does not support const for/const if arms");
+                if (i) call_src += ", ";
+                string ps;
+                DumpPattern(ps, m->arms[i].pat, 0);
+                if (m->arms[i].guard) {
+                    ps += " if ";
+                    m->arms[i].guard->Dump(ps, 0);
+                }
+                call_src += esc(ps);
+                arm_bodies.push_back(m->arms[i].body);
+            }
+            call_src += "]";
+            for (auto a : m->expansion_args) {
+                string as;
+                a->Dump(as, 0);
+                Append(call_src, ", ", esc(as));
+            }
+            call_src += ")";
+            Ast::ComptimeRequest rq;
+            rq.file = lex.filename;
+            rq.line = line;
+            rq.call = call_src;
+            rq.value = false;
+            rq.nth = ++runs;
+            string ename, emitted;
+            if (RunProgram(rq, line, ename, emitted)) {
+                auto saved_bodies = pm_exp_bodies;
+                pm_exp_bodies = &arm_bodies;
+                Node *exp_node = nullptr;
+                try {
+                    ParseEmitted(ename, std::move(emitted), line, [&] {
+                        exp_node = ParseExpr();
+                    });
+                } catch (...) {
+                    pm_exp_bodies = saved_bodies;
+                    throw;
+                }
+                pm_exp_bodies = saved_bodies;
+                m->lowered = exp_node;
+            }
+        }
         return Finish(m);
     }
 
     // A match's arms up to its `}`: `pattern => expr`, or a `const for` or
     // `const if` whose fragments are arms, separated by commas, a last comma
     // optional.
-    void ParseArms(vector<MatchArm> &arms) {
+    void ParseArms(vector<MatchArm> &arms, size_t nscrut = 1) {
         auto sub = Sub(no_struct_lit);
         YieldValue yv(*this, false);
         while (lex.tok != T_RCURLY) {
@@ -3438,7 +3638,7 @@ struct Parser {
             } else if ((lex.tok == T_CONST || lex.tok == T_HASH) && lex.PeekTok() == T_IF) {
                 arm.expansion = ParseConstIf(false, true);
             } else {
-                arm.pat = ParsePattern();
+                arm.pat = ParsePattern(nscrut);
                 if (IsNext(T_IF)) arm.guard = ParseExpr();
                 Expect(T_FATARROW, "match arm");
                 arm.body = ParseExpr();
@@ -3465,50 +3665,560 @@ struct Parser {
         }
     }
 
-    Pattern ParsePattern() {
-        Pattern p;
-        auto wildcard = [&]() { return lex.tok == T_IDENT && lex.attr == "_"; };
-        if (wildcard()) {
-            lex.Next();
-            if (lex.tok == T_COMMA) Error("_ cannot be listed with other patterns");
-            return p;
-        }
-        p.kind = P_LIST;
-        for (;;) {
-            p.items.push_back(ParsePatternItem());
-            // A bare name is a variant or, in an integer match, a constant:
-            // the scrutinee's type decides (§8.1). Only a lone variant binds
-            // its payload: listed variants' payloads differ in type.
-            auto &item = p.items.back();
-            auto id = Is<Ident>(item.lo);
-            if (id && !item.hi && id->name.find("::") == string_view::npos &&
-                (lex.tok == T_LPAREN || lex.tok == T_BITAND || lex.tok == T_IDENT)) {
-                auto inlist = "a list of patterns binds no payload: give the variant an arm "
-                              "of its own";
-                if (p.items.size() > 1) Error(inlist);
-                bool paren = IsNext(T_LPAREN);
-                if (lex.tok == T_BITAND) Role(R_UNARY);
-                p.byref = IsNext(T_BITAND);
-                p.binder = ExpectIdent("match binding");
-                if (paren) Expect(T_RPAREN, "match binding");
-                if (lex.tok == T_COMMA) Error(inlist);
-                return p;
+    // Stage 32D: Returns true if a string literal contains a complex `${pat: ext}` hole
+    // (nested pattern or non-builtin extractor) that needs recursive `RPat` parsing/lowering.
+    static bool IsBuiltinStrCapType(string_view t) {
+        return t == "i64" || t == "u64" || t == "i32" || t == "u32" ||
+               t == "i16" || t == "u16" || t == "i8" || t == "u8" || t == "bool";
+    }
+    static bool IsSimpleIntRangeSpec(string_view t) {
+        auto p = t.find("..");
+        if (p == string_view::npos) return false;
+        auto lo = t.substr(0, p);
+        auto hi = t.substr(p + (p + 2 < t.size() && t[p + 2] == '=' ? 3 : 2));
+        auto is_int = [](string_view s) {
+            while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+            if (s.empty()) return false;
+            size_t i = (s[0] == '-' ? 1 : 0);
+            if (i >= s.size()) return false;
+            for (; i < s.size(); i++) if (s[i] < '0' || s[i] > '9') return false;
+            return true;
+        };
+        return is_int(lo) && is_int(hi);
+    }
+    static size_t ScanPatHoleEnd(const string &raw, size_t start) {
+        size_t depth = 1, j = start;
+        char quote = 0;
+        while (j < raw.size() && depth > 0) {
+            char c = raw[j];
+            if (quote) {
+                if (c == '\\' && j + 1 < raw.size()) { j += 2; continue; }
+                if (c == quote) quote = 0;
+                j++;
+                continue;
             }
-            if (!IsNext(T_COMMA)) return p;
-            if (wildcard()) Error("_ cannot be listed with other patterns");
+            if (c == '"' || c == '\'') { quote = c; j++; continue; }
+            if (c == '{') depth++;
+            else if (c == '}') depth--;
+            if (depth > 0) j++;
         }
+        return depth == 0 ? j : string::npos;
     }
 
-    PatItem ParsePatternItem() {
-        PatItem r;
-        r.lo = ParsePatternBound();
-        if (IsNext(T_DOTDOT)) {
-            r.hi = ParsePatternBound();
-        } else if (IsNext(T_DOTDOTEQ)) {
-            r.inclusive = true;
-            r.hi = ParsePatternBound();
+    static bool StrLitNeedsRichPat(const string &raw) {
+        for (size_t i = 0; i < raw.size(); ) {
+            if (raw[i] == '$' && i + 2 < raw.size() && raw[i + 1] == '$' && raw[i + 2] == '{') { i += 3; continue; }
+            if (raw[i] == '$' && i + 1 < raw.size() && raw[i + 1] == '$') { i += 2; continue; }
+            if (raw[i] == '$' && i + 1 < raw.size() && raw[i + 1] == '{') {
+                size_t j = ScanPatHoleEnd(raw, i + 2);
+                if (j == string::npos) return false;
+                string_view hole(raw.data() + i + 2, j - (i + 2));
+                // Check if hole is plain `name`, `_`, `name: builtin_type`, or `name: lo..=hi`.
+                auto trim = [](string_view s) {
+                    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+                    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+                    return s;
+                };
+                auto is_ident = [](string_view s) {
+                    if (s.empty()) return false;
+                    auto c0 = s[0];
+                    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_')) return false;
+                    for (size_t k = 1; k < s.size(); k++) {
+                        auto c = s[k];
+                        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+                            return false;
+                    }
+                    return true;
+                };
+                auto colon = hole.find(':');
+                if (colon == string_view::npos) {
+                    if (!is_ident(trim(hole))) return true;
+                } else {
+                    auto lhs = trim(hole.substr(0, colon));
+                    auto rhs = trim(hole.substr(colon + 1));
+                    if (!is_ident(lhs)) return true;
+                    if (!IsBuiltinStrCapType(rhs) && !IsSimpleIntRangeSpec(rhs)) return true;
+                }
+                i = j + 1;
+                continue;
+            }
+            i++;
         }
-        return r;
+        return false;
+    }
+
+    void ParseRPatStrHoles(RPat *p, const string &raw, Line line) {
+        p->strlits.clear();
+        p->strholes.clear();
+        string cur;
+        auto push_hole = [&](const string &hole_src) {
+            p->strlits.push_back(std::move(cur));
+            cur.clear();
+            auto hname = cat(lex.filename, ":", line.line, "#pat");
+            int fidx = addsource
+                ? addsource(hname, string(hole_src), line)
+                : (ast.sources.emplace_back(hname, make_unique<string>(hole_src)),
+                   (int)ast.sources.size() - 1);
+            Parser sub(ast, ast.sources[fidx].first, *ast.sources[fidx].second, fidx);
+            sub.is_sub_parser = true;
+            sub.curns = curns;
+            sub.filens = filens;
+            sub.nsaliases = nsaliases;
+            sub.curfn = curfn;
+            sub.addsource = addsource;
+            RPatStrHole h;
+            h.line = line;
+            h.sub = sub.ParseRPat(true, false);
+            if (sub.IsNext(T_COLON)) {
+                if (IsBuiltinStrCapType(sub.lex.attr)) {
+                    h.builtin_type = ast.Intern(string(sub.lex.attr));
+                    sub.lex.Next();
+                } else {
+                    auto save = sub.lex;
+                    bool is_rng = false;
+                    if (sub.lex.tok == T_INTLIT || sub.lex.tok == T_MINUS ||
+                        sub.lex.tok == T_IDENT || sub.lex.tok == T_COLONCOLON) {
+                        try {
+                            auto r = sub.ParseRPatAtom(false);
+                            if (r->kind == RP_INT && r->hi && sub.lex.tok == T_EOF) {
+                                h.range_pat = r;
+                                is_rng = true;
+                            }
+                        } catch (CompileError &) {}
+                    }
+                    if (!is_rng) {
+                        sub.lex = save;
+                        h.ext = sub.ParseExpr();
+                    }
+                }
+            }
+            if (sub.lex.tok != T_EOF) sub.Error("unexpected token in ${...} string pattern hole");
+            p->strholes.push_back(std::move(h));
+        };
+        for (size_t i = 0; i < raw.size(); ) {
+            if (raw[i] == '$' && i + 2 < raw.size() && raw[i + 1] == '$' && raw[i + 2] == '{') {
+                cur += "${"; i += 3; continue;
+            }
+            if (raw[i] == '$' && i + 1 < raw.size() && raw[i + 1] == '$') {
+                cur.push_back('$'); i += 2; continue;
+            }
+            if (raw[i] == '{' && i + 1 < raw.size() && raw[i + 1] == '{') {
+                cur.push_back('{'); i += 2; continue;
+            }
+            if (raw[i] == '}' && i + 1 < raw.size() && raw[i + 1] == '}') {
+                cur.push_back('}'); i += 2; continue;
+            }
+            if (raw[i] == '$' && i + 1 < raw.size() && raw[i + 1] == '{') {
+                size_t j = ScanPatHoleEnd(raw, i + 2);
+                if (j == string::npos) Error("unterminated ${...} capture in string pattern");
+                push_hole(string(raw.data() + i + 2, j - (i + 2)));
+                i = j + 1;
+                continue;
+            }
+            if (raw[i] == '{') {
+                size_t j = i + 1;
+                auto is_id_start = [](char c) {
+                    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+                };
+                auto is_id_cont = [](char c) {
+                    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+                };
+                if (j < raw.size() && is_id_start(raw[j])) {
+                    size_t k = j + 1;
+                    while (k < raw.size() && is_id_cont(raw[k])) k++;
+                    if (k < raw.size() && raw[k] == '}') {
+                        push_hole(string(raw.data() + j, k - j));
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+            cur.push_back(raw[i++]);
+        }
+        p->strlits.push_back(std::move(cur));
+    }
+
+    RPat *ParseRPatStructBody(Line line, string_view type_name) {
+        Expect(T_LCURLY, "struct pattern");
+        auto p = ast.NewRPat(line, RP_STRUCT);
+        p->type_name = type_name;
+        p->ns = curns;
+        while (lex.tok != T_RCURLY) {
+            if (IsNext(T_DOTDOT)) {
+                p->has_rest = true;
+                IsNext(T_COMMA);
+                break;
+            }
+            auto fline = CurLine();
+            bool byref = false;
+            if (lex.tok == T_BITAND) { Role(R_UNARY); lex.Next(); byref = true; }
+            auto fname = ExpectIdent("struct pattern field");
+            RPat *fpat = nullptr;
+            if (IsNext(T_COLON)) {
+                if (byref) Error("write `field: &name` rather than `&field: pat`");
+                fpat = ParseRPat(true, false);
+            } else {
+                fpat = ast.NewRPat(fline, RP_BIND);
+                fpat->name = fname;
+                fpat->byref = byref;
+                fpat->ns = curns;
+            }
+            p->fields.push_back({ fname, fpat, fline });
+            if (!IsNext(T_COMMA)) break;
+        }
+        Expect(T_RCURLY, "struct pattern");
+        return p;
+    }
+
+    RPat *ParseRPatBits(Line line) {
+        Expect(T_LPAREN, "#bits pattern");
+        auto p = ast.NewRPat(line, RP_BITS);
+        p->ns = curns;
+        while (lex.tok != T_RPAREN) {
+            auto fline = CurLine();
+            if (IsNext(T_DOTDOT)) {
+                RPatBitField bf;
+                bf.line = fline;
+                bf.is_rest = true;
+                if (lex.tok == T_IDENT) { bf.name = lex.attr; lex.Next(); }
+                p->bitfields.push_back(std::move(bf));
+                p->has_rest = true;
+                IsNext(T_COMMA);
+                break;
+            }
+            RPatBitField bf;
+            bf.line = fline;
+            bf.name = ExpectIdent("#bits field name");
+            Expect(T_COLON, "#bits field spec");
+            if (lex.tok == T_IDENT || lex.tok == T_TU8 || lex.tok == T_TI8 || lex.tok == T_TU16 ||
+                lex.tok == T_TI16 || lex.tok == T_TU32 || lex.tok == T_TI32 || lex.tok == T_TU64 ||
+                lex.tok == T_TI64) {
+                bf.spec = lex.attr;
+                lex.Next();
+            } else {
+                Error("#bits width specifier expected (u8, u16be, u32le, u64be, u1..u7, bytes)");
+            }
+            if (bf.spec == "bytes") {
+                Expect(T_LPAREN, "bytes(len)");
+                bf.len_expr = ParseExpr();
+                Expect(T_RPAREN, "bytes(len)");
+            }
+            if (lex.tok == T_IDENT && lex.attr == "is") {
+                lex.Next();
+                bf.sub = ParseRPat(true, false);
+            } else if (IsNext(T_EQ)) {
+                bf.sub = ParseRPatAtom(false);
+            }
+            p->bitfields.push_back(std::move(bf));
+            if (!IsNext(T_COMMA)) break;
+        }
+        Expect(T_RPAREN, "#bits pattern");
+        return p;
+    }
+
+    // Stage 32D: Shared lookahead for irrefutable destructuring headers across `fn`, `let`/`var`, `for`, and closures.
+    bool LooksLikePatHeader(bool allow_variant, bool allow_leading_ref) {
+        auto save = lex;
+        auto rmark = RoleMark();
+        bool ok = false;
+        if (allow_leading_ref && lex.tok == T_BITAND) lex.Next();
+        if (lex.tok == T_LBRACKET || (lex.tok == T_DOT && lex.PeekTok() == T_LCURLY)) {
+            ok = true;
+        } else if (lex.tok == T_IDENT || lex.tok == T_COLONCOLON) {
+            try {
+                Tentatively t(*this);
+                (void)ParseQualifiedName("pattern");
+                if (lex.tok == T_LCURLY || lex.tok == T_LPAREN || (allow_variant && lex.tok == T_DOT))
+                    ok = true;
+            } catch (CompileError &) {}
+        }
+        lex = save;
+        DropRoles(rmark);
+        return ok;
+    }
+
+    // Whether `{ ... }` at the current lexer position is a struct pattern (not an `if` body block)
+    // when parsing inside `expr is Pat`.
+    bool LooksLikeStructPatInIs() {
+        if (lex.tok != T_LCURLY) return false;
+        if (!no_struct_lit) return true;
+        auto save = lex;
+        auto rmark = RoleMark();
+        bool ok = false;
+        try {
+            Tentatively t(*this);
+            (void)ParseRPatStructBody(CurLine(), "");
+            // Inside `if cond { thenb }`, a struct pattern MUST be followed by `{`, `&&`, `||`, `|`, or `)`.
+            // Inside `guard cond else { ... }` / `guard cond;`, `else` or `;` also follows.
+            ok = (lex.tok == T_LCURLY || lex.tok == T_ANDAND || lex.tok == T_OROR ||
+                  lex.tok == T_BITOR || lex.tok == T_RPAREN ||
+                  (in_guard_cond && (lex.tok == T_ELSE || lex.tok == T_SEMI)));
+        } catch (CompileError &) { ok = false; }
+        lex = save;
+        DropRoles(rmark);
+        return ok;
+    }
+
+    RPat *ParseRPatAtom(bool in_is) {
+        auto line = CurLine();
+        if (lex.tok == T_IDENT && lex.attr == "_") {
+            lex.Next();
+            return ast.NewRPat(line, RP_WILD);
+        }
+        if (lex.tok == T_TRUE || lex.tok == T_FALSE) {
+            auto p = ast.NewRPat(line, RP_BOOL);
+            p->bool_val = (lex.tok == T_TRUE);
+            lex.Next();
+            return p;
+        }
+        if (lex.tok == T_HASH) {
+            lex.Next();
+            auto tag = ExpectIdent("# pattern");
+            if (tag == "bits") return ParseRPatBits(line);
+            Error(cat("unknown # pattern: #", tag));
+        }
+        if (lex.tok == T_LBRACKET) {
+            lex.Next();
+            auto p = ast.NewRPat(line, RP_SLICE);
+            p->ns = curns;
+            while (lex.tok != T_RBRACKET) {
+                if (IsNext(T_DOTDOT)) {
+                    if (p->rest_pos >= 0) Error("slice pattern may have at most one `..` rest binding");
+                    p->rest_pos = (int)p->subs.size();
+                    p->has_rest = true;
+                    if (lex.tok == T_IDENT && lex.attr != "_") {
+                        p->name = lex.attr;
+                        lex.Next();
+                    } else if (lex.tok == T_IDENT && lex.attr == "_") {
+                        lex.Next();
+                    }
+                } else {
+                    p->subs.push_back(ParseRPat(true, false));
+                }
+                if (!IsNext(T_COMMA)) break;
+            }
+            Expect(T_RBRACKET, "slice/array pattern");
+            return p;
+        }
+        if (lex.tok == T_STRLIT) {
+            auto sl = New<StrLit>(line, lex.sval, lex.smultiline);
+            lex.Next();
+            auto p = ast.NewRPat(line, RP_STR);
+            p->lo = Finish(sl);
+            p->ns = curns;
+            if (StrLitNeedsRichPat(sl->val)) ParseRPatStrHoles(p, sl->val, line);
+            return p;
+        }
+        if (lex.tok == T_MINUS || lex.tok == T_INTLIT) {
+            auto p = ast.NewRPat(line, RP_INT);
+            p->lo = ParsePatternBound();
+            if (IsNext(T_DOTDOT)) p->hi = ParsePatternBound();
+            else if (IsNext(T_DOTDOTEQ)) { p->inclusive = true; p->hi = ParsePatternBound(); }
+            return p;
+        }
+        if (lex.tok == T_DOT) {
+            lex.Next();
+            if (lex.tok == T_LCURLY) return ParseRPatStructBody(line, "");
+            auto vline = CurLine();
+            auto vname = ExpectIdent("variant pattern");
+            auto p = ast.NewRPat(vline, RP_VARIANT);
+            p->name = vname;
+            p->explicit_dot = true;
+            p->ns = curns;
+            if (!lex.NewlineBefore() && lex.tok == T_LPAREN) {
+                lex.Next();
+                if (lex.tok != T_RPAREN) p->subs.push_back(ParseRPat(true, false));
+                Expect(T_RPAREN, "variant pattern");
+            } else if ((!in_is && lex.tok == T_LCURLY) || (in_is && !lex.NewlineBefore() && LooksLikeStructPatInIs())) {
+                p->subs.push_back(ParseRPatStructBody(CurLine(), ""));
+            } else if (!lex.NewlineBefore() &&
+                       (lex.tok == T_BITAND ||
+                        (lex.tok == T_IDENT && lex.attr != "if" && (!in_is || lex.attr != "is")))) {
+                auto bline = CurLine();
+                auto b = ast.NewRPat(bline, RP_BIND);
+                if (lex.tok == T_BITAND) { Role(R_UNARY); lex.Next(); b->byref = true; }
+                b->name = ExpectIdent("variant binding");
+                b->ns = curns;
+                p->subs.push_back(b);
+            }
+            return p;
+        }
+        if (lex.tok == T_BITAND) {
+            Role(R_UNARY);
+            lex.Next();
+            auto p = ast.NewRPat(line, RP_BIND);
+            p->byref = true;
+            p->name = ExpectIdent("reference pattern binding");
+            p->ns = curns;
+            return p;
+        }
+        if (lex.tok == T_IDENT || lex.tok == T_COLONCOLON) {
+            auto qname = ParseQualifiedName("pattern");
+            // `Enum.Variant` (optionally with `(sub)` or `{ fields }` or `binder`)
+            if (IsNext(T_DOT)) {
+                auto vname = ExpectIdent("variant name");
+                auto p = ast.NewRPat(line, RP_VARIANT);
+                p->type_name = qname;
+                p->name = vname;
+                p->ns = curns;
+                if (!lex.NewlineBefore() && lex.tok == T_LPAREN) {
+                    lex.Next();
+                    if (lex.tok != T_RPAREN) p->subs.push_back(ParseRPat(true, false));
+                    Expect(T_RPAREN, "variant pattern");
+                } else if ((!in_is && lex.tok == T_LCURLY) || (in_is && !lex.NewlineBefore() && LooksLikeStructPatInIs())) {
+                    p->subs.push_back(ParseRPatStructBody(CurLine(), ""));
+                } else if (!lex.NewlineBefore() &&
+                           (lex.tok == T_BITAND ||
+                            (lex.tok == T_IDENT && lex.attr != "if" && (!in_is || lex.attr != "is")))) {
+                    auto bline = CurLine();
+                    auto b = ast.NewRPat(bline, RP_BIND);
+                    if (lex.tok == T_BITAND) { Role(R_UNARY); lex.Next(); b->byref = true; }
+                    b->name = ExpectIdent("variant binding");
+                    b->ns = curns;
+                    p->subs.push_back(b);
+                }
+                return p;
+            }
+            // `Struct { f, g: p, .. }`
+            if ((!in_is && lex.tok == T_LCURLY) || (in_is && !lex.NewlineBefore() && LooksLikeStructPatInIs())) {
+                return ParseRPatStructBody(line, qname);
+            }
+            // `Kr(v)` / `Variant(sub)` / `Extractor(a, b)`
+            if (!lex.NewlineBefore() && lex.tok == T_LPAREN) {
+                lex.Next();
+                auto p = ast.NewRPat(line, RP_NEWTYP);
+                p->name = qname;
+                p->ns = curns;
+                while (lex.tok != T_RPAREN) {
+                    p->subs.push_back(ParseRPat(true, false));
+                    if (!IsNext(T_COMMA)) break;
+                }
+                Expect(T_RPAREN, "pattern");
+                return p;
+            }
+            // Constant integer range `LO..HI` or `LO..=HI`
+            if (lex.tok == T_DOTDOT || lex.tok == T_DOTDOTEQ) {
+                auto p = ast.NewRPat(line, RP_INT);
+                p->lo = Finish(New<Ident>(line, qname, curns));
+                if (IsNext(T_DOTDOTEQ)) p->inclusive = true;
+                else lex.Next();
+                p->hi = ParsePatternBound();
+                return p;
+            }
+            // Bare variant with payload binder `Some x` / `Some &x`
+            if (qname.find("::") == string_view::npos && !lex.NewlineBefore() &&
+                (lex.tok == T_BITAND ||
+                 (lex.tok == T_IDENT && lex.attr != "if" && (!in_is || lex.attr != "is")))) {
+                auto p = ast.NewRPat(line, RP_VARIANT);
+                p->name = qname;
+                p->ns = curns;
+                auto bline = CurLine();
+                auto b = ast.NewRPat(bline, RP_BIND);
+                if (lex.tok == T_BITAND) { Role(R_UNARY); lex.Next(); b->byref = true; }
+                b->name = ExpectIdent("match binding");
+                b->ns = curns;
+                p->subs.push_back(b);
+                return p;
+            }
+            auto p = ast.NewRPat(line, RP_BIND);
+            p->name = qname;
+            p->ns = curns;
+            return p;
+        }
+        Error(cat("pattern expected, found \'", TokStr(), "\'"));
+    }
+
+    RPat *ParseRPat(bool allow_or = true, bool in_is = false) {
+        auto first = ParseRPatAtom(in_is);
+        if (!allow_or || lex.tok != T_BITOR) return first;
+        auto orp = ast.NewRPat(first->line, RP_OR);
+        orp->subs.push_back(first);
+        while (IsNext(T_BITOR)) orp->subs.push_back(ParseRPatAtom(in_is));
+        return orp;
+    }
+
+    // Converts a simple flat `RPat` back to legacy `Pattern` so flat enum/int/StrPat keeps 100%
+    // identical fast-path checking, exhaustiveness & codegen (zero regressions!).
+    bool TryPopulateFlatPattern(RPat *rp, Pattern &out) {
+        if (!rp) return false;
+        if (rp->kind == RP_WILD) { out.kind = P_WILDCARD; return true; }
+        if (rp->kind == RP_INT) {
+            out.kind = P_LIST;
+            out.items.push_back({ rp->lo, rp->hi, rp->inclusive, rp->variantowner });
+            return true;
+        }
+        if (rp->kind == RP_STR && rp->strholes.empty()) {
+            out.kind = P_LIST;
+            out.items.push_back({ rp->lo, nullptr, false, nullptr });
+            return true;
+        }
+        if (rp->kind == RP_BIND && !rp->byref) {
+            out.kind = P_LIST;
+            out.items.push_back({ Finish(New<Ident>(rp->line, rp->name, rp->ns)), nullptr, false, nullptr });
+            return true;
+        }
+        if (rp->kind == RP_VARIANT && rp->type_name.empty()) {
+            if (rp->subs.empty()) {
+                out.kind = P_LIST;
+                out.items.push_back({ Finish(New<Ident>(rp->line, rp->name, rp->ns)), nullptr, false, nullptr });
+                return true;
+            }
+            if (rp->subs.size() == 1 && rp->subs[0]->kind == RP_BIND) {
+                out.kind = P_LIST;
+                out.items.push_back({ Finish(New<Ident>(rp->line, rp->name, rp->ns)), nullptr, false, nullptr });
+                out.binder = rp->subs[0]->name;
+                out.byref = rp->subs[0]->byref;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    Pattern ParsePattern(size_t nscrut = 1) {
+        Pattern p;
+        if (nscrut > 1) {
+            auto tp = ast.NewRPat(CurLine(), RP_TUPLE);
+            tp->subs.push_back(ParseRPat(true, false));
+            while (IsNext(T_COMMA)) tp->subs.push_back(ParseRPat(true, false));
+            if (tp->subs.size() != nscrut)
+                Error(cat("match arm has ", tp->subs.size(), " pattern(s), expected ", nscrut));
+            p.kind = P_LIST;
+            p.rpat = tp;
+            return p;
+        }
+        auto first = ParseRPat(true, false);
+        if (lex.tok == T_COMMA) {
+            // Legacy comma-separated or-list (`1, 2, 3 => ...` or `.A, .B => ...`).
+            vector<RPat *> list = { first };
+            while (IsNext(T_COMMA)) {
+                auto nxt = ParseRPat(true, false);
+                if (nxt->kind == RP_WILD) Error("_ cannot be listed with other patterns");
+                list.push_back(nxt);
+            }
+            if (first->kind == RP_WILD) Error("_ cannot be listed with other patterns");
+            // Check if all items are flat (legacy fast path).
+            bool all_flat = true;
+            Pattern flat;
+            flat.kind = P_LIST;
+            for (auto item : list) {
+                Pattern tmp;
+                if (!TryPopulateFlatPattern(item, tmp) || !tmp.binder.empty() || tmp.items.size() != 1) {
+                    all_flat = false; break;
+                }
+                flat.items.push_back(tmp.items[0]);
+            }
+            if (all_flat) return flat;
+            auto orp = ast.NewRPat(first->line, RP_OR);
+            orp->subs = std::move(list);
+            p.kind = P_LIST;
+            p.rpat = orp;
+            return p;
+        }
+        if (TryPopulateFlatPattern(first, p)) return p;
+        p.kind = P_LIST;
+        p.rpat = first;
+        return p;
     }
 
     // A pattern's value or range bound: a literal (integer or string), or the
@@ -3575,28 +4285,13 @@ struct Parser {
         return isfrom;
     }
 
-    // Single pattern after `expr is ...` (Phase 27C P3.3): `.Variant`, `.Variant(v)`, `Variant v`, `42`, `"hi"`.
+    // Single pattern after `expr is ...` (Stage 32D: supports full recursive `RPat`!).
     Pattern ParseIsPattern() {
         Pattern p;
-        if (lex.tok == T_IDENT && lex.attr == "_") { lex.Next(); return p; }
+        auto rp = ParseRPat(true, true);
+        if (TryPopulateFlatPattern(rp, p)) return p;
         p.kind = P_LIST;
-        p.items.push_back(ParsePatternItem());
-        auto &item = p.items.back();
-        auto id = Is<Ident>(item.lo);
-        if (id && !item.hi && id->name.find("::") == string_view::npos) {
-            if (!lex.NewlineBefore() && lex.tok == T_LPAREN) {
-                lex.Next();
-                if (lex.tok == T_BITAND) Role(R_UNARY);
-                p.byref = IsNext(T_BITAND);
-                p.binder = ExpectIdent("is pattern binding");
-                Expect(T_RPAREN, "is pattern binding");
-            } else if (!lex.NewlineBefore() &&
-                       (lex.tok == T_BITAND || (lex.tok == T_IDENT && lex.attr != "is"))) {
-                if (lex.tok == T_BITAND) Role(R_UNARY);
-                p.byref = IsNext(T_BITAND);
-                p.binder = ExpectIdent("is pattern binding");
-            }
-        }
+        p.rpat = rp;
         return p;
     }
 
@@ -4377,32 +5072,37 @@ struct Parser {
         Expect(T_LCURLY, "function value");
         auto b = New<Block>(line);
         auto fv = New<FunVal>(line, b);
-        if (lex.tok == T_IDENT || lex.tok == T_VAR) {
+        if (lex.tok == T_IDENT || lex.tok == T_COLONCOLON || lex.tok == T_VAR || lex.tok == T_LBRACKET ||
+            lex.tok == T_BITAND || (lex.tok == T_DOT && lex.PeekTok() == T_LCURLY)) {
             // Tentative `params =>` prefix; else the body starts right away
             // with an implicit `it` parameter.
             auto save = lex;
             auto rolemark = RoleMark();
             vector<Param> params;
             auto ok = true;
-            // The lexer at a parameter named as an earlier one: raised inside
-            // the tentative prefix, the error would only backtrack it, so it
-            // is raised from there once the prefix stands.
             optional<Lexer> dup;
             try {
                 Tentatively t(*this);
                 for (;;) {
                     Param p;
                     p.isvar = IsNext(T_VAR);
-                    if (lex.tok != T_IDENT) { ok = false; break; }
                     p.line = CurLine();
-                    p.name = lex.attr;
-                    for (auto &prev : params)
-                        if (prev.name == p.name && !dup) dup = lex;
-                    lex.Next();
-                    if (IsNext(T_COLON)) {
-                        p.type = ParseType();
-                        for (auto it = params.rbegin(); it != params.rend() && !it->type; ++it)
-                            it->type = p.type;
+                    if (LooksLikePatHeader(false, true)) {
+                        if (lex.tok == T_BITAND) { Role(R_UNARY); lex.Next(); p.pat_byref = true; }
+                        p.pat = ParseRPat(false, false);
+                        p.name = ast.Intern(cat("__pm_fp", ++pm_syn_seq));
+                        if (IsNext(T_COLON)) p.type = ParseType();
+                    } else {
+                        if (lex.tok != T_IDENT) { ok = false; break; }
+                        p.name = lex.attr;
+                        for (auto &prev : params)
+                            if (prev.name == p.name && !dup) dup = lex;
+                        lex.Next();
+                        if (IsNext(T_COLON)) {
+                            p.type = ParseType();
+                            for (auto it = params.rbegin(); it != params.rend() && !it->type && !it->pat; ++it)
+                                it->type = p.type;
+                        }
                     }
                     params.push_back(p);
                     if (!IsNext(T_COMMA)) break;
@@ -4419,6 +5119,20 @@ struct Parser {
             }
         }
         ParseBlockBody(b);
+        if (fv->explicit_params) {
+            vector<Node *> hdrs;
+            for (auto &pm : fv->params) {
+                if (!pm.pat) continue;
+                auto vd = New<VarDecl>(pm.line, pm.isvar);
+                vd->pat = pm.pat;
+                vd->byref = pm.pat_byref;
+                vd->synthetic_header = true;
+                vd->ns = curns;
+                vd->inits.push_back(Finish(New<Ident>(pm.line, pm.name, curns)));
+                hdrs.push_back(Finish(vd));
+            }
+            if (!hdrs.empty()) b->stmts.insert(b->stmts.begin(), hdrs.begin(), hdrs.end());
+        }
         Finish(b);
         return Finish(fv);
     }
@@ -4690,7 +5404,11 @@ struct Parser {
     void ParseGuard(Block *b) {
         auto line = CurLine();
         lex.Next();
-        auto cond = ParseScrutinee();
+        auto saved_gc = in_guard_cond;
+        in_guard_cond = true;
+        Node *cond = nullptr;
+        try { cond = ParseScrutinee(); } catch (...) { in_guard_cond = saved_gc; throw; }
+        in_guard_cond = saved_gc;
         Block *elseb = nullptr;
         if (IsNext(T_ELSE)) {
             elseb = ParseBlockExpr("guard else");

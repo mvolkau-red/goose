@@ -262,6 +262,7 @@ GOOSE_IMPL void DumpOperand(string &s, const Node *n, int ind, bool postfix = fa
 // brace; Block and FunVal share the shape.
 GOOSE_IMPL void DumpBlockBody(string &s, const Block *b, int ind) {
     for (auto st : b->stmts) {
+        if (auto vd = Is<VarDecl>(st); vd && vd->synthetic_header) continue;
         NL(s, ind + 1);
         st->Dump(s, ind + 1);
         if (!EndsInBlock(st)) s += ";";
@@ -377,11 +378,132 @@ GOOSE_IMPL void StructUpdate::Dump(string &s, int ind) const {
     s += " }";
 }
 
+static void DumpRPat(string &s, const RPat *p, int ind);
+static void DumpRPatStructFields(string &s, const RPat *p, int ind) {
+    s += "{ ";
+    for (size_t i = 0; i < p->fields.size(); i++) {
+        if (i) s += ", ";
+        auto &f = p->fields[i];
+        if (f.pat && f.pat->kind == RP_BIND && f.pat->byref && f.pat->name == f.name) {
+            Append(s, "&", f.name);
+        } else {
+            s += f.name;
+            if (f.pat && !(f.pat->kind == RP_BIND && !f.pat->byref && f.pat->name == f.name)) {
+                s += ": ";
+                DumpRPat(s, f.pat, ind);
+            }
+        }
+    }
+    if (p->has_rest) {
+        if (!p->fields.empty()) s += ", ";
+        s += "..";
+    }
+    s += " }";
+}
+
+static void DumpRPat(string &s, const RPat *p, int ind) {
+    if (!p) { s += "_"; return; }
+    switch (p->kind) {
+        case RP_WILD: s += "_"; break;
+        case RP_BIND:
+            if (p->byref) s += "&";
+            s += p->name;
+            break;
+        case RP_BOOL: s += p->bool_val ? "true" : "false"; break;
+        case RP_INT:
+            if (p->lo) p->lo->Dump(s, ind);
+            if (p->hi) {
+                s += p->inclusive ? "..=" : "..";
+                p->hi->Dump(s, ind);
+            }
+            break;
+        case RP_STR:
+            if (p->lo) p->lo->Dump(s, ind);
+            break;
+        case RP_VARIANT:
+            if (!p->type_name.empty()) Append(s, p->type_name, ".", p->name);
+            else if (p->explicit_dot) Append(s, ".", p->name);
+            else s += p->name;
+            if (!p->subs.empty()) {
+                if (p->subs.size() == 1 && p->subs[0]->kind == RP_STRUCT && p->subs[0]->type_name.empty()) {
+                    s += " ";
+                    DumpRPatStructFields(s, p->subs[0], ind);
+                } else {
+                    s += "(";
+                    for (size_t i = 0; i < p->subs.size(); i++) {
+                        if (i) s += ", ";
+                        DumpRPat(s, p->subs[i], ind);
+                    }
+                    s += ")";
+                }
+            }
+            break;
+        case RP_STRUCT:
+            if (!p->type_name.empty()) Append(s, p->type_name, " ");
+            else s += ".";
+            DumpRPatStructFields(s, p, ind);
+            break;
+        case RP_NEWTYP:
+            Append(s, p->name, "(");
+            for (size_t i = 0; i < p->subs.size(); i++) {
+                if (i) s += ", ";
+                DumpRPat(s, p->subs[i], ind);
+            }
+            s += ")";
+            break;
+        case RP_SLICE:
+            s += "[";
+            for (size_t i = 0; i <= p->subs.size(); i++) {
+                if ((int)i == p->rest_pos) {
+                    if (i > 0) s += ", ";
+                    s += "..";
+                    if (!p->name.empty()) s += p->name;
+                }
+                if (i < p->subs.size()) {
+                    if (i > 0 || (p->rest_pos >= 0 && (int)i >= p->rest_pos)) s += ", ";
+                    DumpRPat(s, p->subs[i], ind);
+                }
+            }
+            s += "]";
+            break;
+        case RP_BITS:
+            s += "#bits(";
+            for (size_t i = 0; i < p->bitfields.size(); i++) {
+                if (i) s += ", ";
+                auto &bf = p->bitfields[i];
+                if (bf.is_rest) {
+                    s += "..";
+                    if (!bf.name.empty()) s += bf.name;
+                    continue;
+                }
+                Append(s, bf.name, ": ", bf.spec);
+                if (bf.len_expr) { s += "("; bf.len_expr->Dump(s, ind); s += ")"; }
+                if (bf.sub) { s += " is "; DumpRPat(s, bf.sub, ind); }
+            }
+            s += ")";
+            break;
+        case RP_OR:
+            for (size_t i = 0; i < p->subs.size(); i++) {
+                if (i) s += " | ";
+                DumpRPat(s, p->subs[i], ind);
+            }
+            break;
+        case RP_TUPLE:
+            for (size_t i = 0; i < p->subs.size(); i++) {
+                if (i) s += ", ";
+                DumpRPat(s, p->subs[i], ind);
+            }
+            break;
+    }
+}
+
 GOOSE_IMPL void IsExpr::Dump(string &s, int ind) const {
     s += "(";
     expr->Dump(s, ind);
     s += " is ";
-    if (pat.kind == P_WILDCARD) {
+    if (pat.rpat) {
+        DumpRPat(s, pat.rpat, ind);
+    } else if (pat.kind == P_WILDCARD) {
         s += "_";
     } else {
         for (size_t i = 0; i < pat.items.size(); i++) {
@@ -654,6 +776,23 @@ GOOSE_IMPL void TryExpr::Dump(string &s, int ind) const {
 // A match's arms, each on a line of its own at ind + 1, then the closing
 // brace's line at ind: `pattern => expr,`, or a `const for` or `const if`
 // of arms.
+GOOSE_IMPL void DumpPattern(string &s, const Pattern &pat, int ind) {
+    if (pat.rpat) {
+        DumpRPat(s, pat.rpat, ind);
+        return;
+    }
+    if (pat.kind == P_WILDCARD) s += "_";
+    for (auto &pi : pat.items) {
+        if (&pi != &pat.items[0]) s += ", ";
+        pi.lo->Dump(s, ind);
+        if (pi.hi) {
+            s += pi.inclusive ? "..=" : "..";
+            pi.hi->Dump(s, ind);
+        }
+    }
+    if (!pat.binder.empty()) Append(s, pat.byref ? " &" : " ", pat.binder);
+}
+
 GOOSE_IMPL void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
     for (auto &arm : arms) {
         NL(s, ind + 1);
@@ -662,16 +801,7 @@ GOOSE_IMPL void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
             s += ",";
             continue;
         }
-        if (arm.pat.kind == P_WILDCARD) s += "_";
-        for (auto &pi : arm.pat.items) {
-            if (&pi != &arm.pat.items[0]) s += ", ";
-            pi.lo->Dump(s, ind);
-            if (pi.hi) {
-                s += pi.inclusive ? "..=" : "..";
-                pi.hi->Dump(s, ind);
-            }
-        }
-        if (!arm.pat.binder.empty()) Append(s, arm.pat.byref ? " &" : " ", arm.pat.binder);
+        DumpPattern(s, arm.pat, ind);
         if (arm.guard) { s += " if "; DumpOperand(s, arm.guard, ind + 1); }
         s += " => ";
         DumpBeforeComma(arm.body, s, ind + 1);
@@ -682,7 +812,15 @@ GOOSE_IMPL void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
 
 GOOSE_IMPL void MatchExpr::Dump(string &s, int ind) const {
     s += "match ";
-    DumpOperand(s, scrutinee, ind);
+    if (!expansion_name.empty()) {
+        Append(s, "#", expansion_name, "(");
+        DumpOperand(s, scrutinee, ind);
+        for (auto a : expansion_args) { s += ", "; DumpOperand(s, a, ind); }
+        s += ")";
+    } else {
+        DumpOperand(s, scrutinee, ind);
+        for (auto sc : extra_scrutinees) { s += ", "; DumpOperand(s, sc, ind); }
+    }
     s += " {";
     DumpArms(s, arms, ind);
     s += "}";
@@ -708,8 +846,14 @@ GOOSE_IMPL void LoopExpr::Dump(string &s, int ind) const {
 GOOSE_IMPL void ForLoop::Dump(string &s, int ind) const {
     if (simd) s += "simd ";
     s += "for ";
-    if (byref) s += "&";
-    s += var;
+    bool lead_byref = byref;
+    if (pat && body && !body->stmts.empty()) {
+        if (auto vd = Is<VarDecl>(body->stmts[0]); vd && vd->synthetic_header)
+            lead_byref = vd->byref;
+    }
+    if (lead_byref) s += "&";
+    if (pat) DumpRPat(s, pat, ind);
+    else s += var;
     // The loop's own `in` follows a binder's type, so an index type there
     // takes parentheses.
     auto binder = [&](TypeExpr *t) {
@@ -807,8 +951,14 @@ GOOSE_IMPL void FunVal::Dump(string &s, int ind) const {
         for (size_t i = 0; i < params.size(); i++) {
             s += i ? ", " : " ";
             if (params[i].isvar) s += "var ";
-            s += params[i].name;
-            if (params[i].type) { s += ": "; params[i].type->Dump(s); }
+            if (params[i].pat) {
+                if (params[i].pat_byref) s += "&";
+                DumpRPat(s, params[i].pat, ind);
+                if (params[i].type && !params[i].pat_inferred_type) { s += ": "; params[i].type->Dump(s); }
+            } else {
+                s += params[i].name;
+                if (params[i].type) { s += ": "; params[i].type->Dump(s); }
+            }
         }
         s += " =>";
     }
@@ -867,9 +1017,13 @@ GOOSE_IMPL void VarDecl::Dump(string &s, int ind) const {
     // A namespaced global dumps with its qualifier: the dump merges every
     // file into one, so declarations carry their namespace themselves.
     if (isglobal && !ns.empty()) Append(s, ns, "::");
-    for (size_t i = 0; i < names.size(); i++) {
-        if (i) s += ", ";
-        s += names[i];
+    if (pat) {
+        DumpRPat(s, pat, ind);
+    } else {
+        for (size_t i = 0; i < names.size(); i++) {
+            if (i) s += ", ";
+            s += names[i];
+        }
     }
     if (type) { s += ": "; type->Dump(s); }
     for (size_t i = 0; i < inits.size(); i++) {
@@ -951,12 +1105,38 @@ GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
     s += "(";
     for (size_t i = 0; i < sf->params.size(); i++) {
         if (i) s += ", ";
-        if (sf->params[i].isvar) s += "var ";
-        s += sf->params[i].name;
-        if (sf->params[i].type) { s += ": "; sf->params[i].type->Dump(s); }
-        if (sf->params[i].defaultval) {
+        auto &pm = sf->params[i];
+        if (pm.isvar) s += "var ";
+        if (pm.anon_unit_param && pm.type) {
+            if (pm.pat_byref) s += "&";
+            auto bt = (pm.pat_byref && pm.type->kind == TY_REF) ? pm.type->ref->sub : pm.type;
+            bt->Dump(s);
+        } else if (pm.pat) {
+            if (pm.pat_byref) s += "&";
+            auto bt = (pm.pat_inferred_type && pm.type)
+                ? ((pm.pat_byref && pm.type->kind == TY_REF) ? pm.type->ref->sub : pm.type)
+                : nullptr;
+            if (bt && bt->kind == TY_VARIANT) {
+                bt->Dump(s);
+                if (pm.pat->kind == RP_STRUCT && pm.pat->type_name.empty()) {
+                    s += " ";
+                    DumpRPatStructFields(s, pm.pat, ind);
+                } else {
+                    s += "(";
+                    DumpRPat(s, pm.pat, ind);
+                    s += ")";
+                }
+            } else {
+                DumpRPat(s, pm.pat, ind);
+                if (pm.type && !pm.pat_inferred_type) { s += ": "; pm.type->Dump(s); }
+            }
+        } else {
+            s += pm.name;
+            if (pm.type) { s += ": "; pm.type->Dump(s); }
+        }
+        if (pm.defaultval) {
             s += " = ";
-            sf->params[i].defaultval->Dump(s, ind);
+            pm.defaultval->Dump(s, ind);
         }
     }
     s += ")";

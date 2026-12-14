@@ -481,7 +481,7 @@ GOOSE_IMPL const set<const VarDef *> &CodeGen::RefdLocals() {
             fl && (fl->iterkind == IK_ARRAY || fl->iterkind == IK_SLICE) &&
             !(fl->vdef && fl->vdef->copybind))
             mark(fl->iter);
-        if (auto me = Is<MatchExpr>(n))
+        if (auto me = Is<MatchExpr>(n); me && !me->lowered)
             for (auto &arm : me->arms) if (arm.pat.byref) mark(me->scrutinee);
         if (auto c = Is<Call>(n)) {
             if (!c->fmtspecs.empty()) for (auto a : c->args) all(a);
@@ -545,7 +545,7 @@ GOOSE_IMPL vector<string> CodeGen::HoistDivisors(Block *loopbody, Node *cond,
         if (auto a = Is<Assign>(n)) written(a->lval);
         if (auto a = Is<IncDec>(n)) written(a->lval);
         if (auto fl = Is<ForLoop>(n)) { inner.insert(fl->vdef); inner.insert(fl->idxdef); }
-        if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) {
+        if (auto me = Is<MatchExpr>(n); me && !me->lowered) for (auto &arm : me->arms) {
             inner.insert(arm.binder);
             for (auto c : arm.captures) inner.insert(c);
         }
@@ -588,10 +588,15 @@ GOOSE_IMPL vector<string> CodeGen::HoistDivisors(Block *loopbody, Node *cond,
     return added;
 }
 
-GOOSE_IMPL void CodeGen::GenBreakPath(Node *val) {
+GOOSE_IMPL void CodeGen::GenBreakPath(Node *val, bool pm_exit) {
     auto si = -1;
     for (auto i = (int)cscopes.size() - 1; i >= 0; i--) {
-        if (cscopes[i].kind == SC_LOOP || cscopes[i].kind == SC_BLOCK) { si = i; break; }
+        if (pm_exit) {
+            if (cscopes[i].kind == SC_BLOCK && cscopes[i].pm_block) { si = i; break; }
+        } else {
+            if (cscopes[i].kind == SC_LOOP) { si = i; break; }
+            if (cscopes[i].kind == SC_BLOCK && !cscopes[i].pm_block) { si = i; break; }
+        }
         if (cscopes[i].kind == SC_FN) break;
     }
     assert(si >= 0);
@@ -628,7 +633,7 @@ GOOSE_IMPL bool CodeGen::Dupable(Node *n) {
     auto ok = true;
     if (auto vd = Is<VarDecl>(n)) for (auto v : vd->defs) ok = ok && DupLocal(v);
     if (auto fl = Is<ForLoop>(n)) ok = DupLocal(fl->vdef) && DupLocal(fl->idxdef);
-    if (auto me = Is<MatchExpr>(n)) for (auto &arm : me->arms) {
+    if (auto me = Is<MatchExpr>(n); me && !me->lowered) for (auto &arm : me->arms) {
         ok = ok && DupLocal(arm.binder);
         for (auto c : arm.captures) ok = ok && DupLocal(c);
     }

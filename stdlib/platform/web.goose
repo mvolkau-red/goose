@@ -4,7 +4,7 @@
 // thread-per-core worker `main()` backed by `stdlib/web_rt.goose`, and runs Stage 2 checks.
 namespace web;
 
-import std, comptime, checks, web_routes, dispatch;
+import std, comptime, checks, web_routes;
 
 struct Params {
     port:       i64  = 8080,
@@ -24,6 +24,34 @@ fn has_bad_header_byte(s: const u8[:], allow_space: bool = false) -> bool {
         if b < 0x20 || b == 0x7f || (!allow_space && b == 0x20) { return true; }
     }
     return false;
+}
+
+struct WebRouteEmit {
+    method: u8[],
+    path:   u8[],
+    body:   u8[],
+    colon:  i64,
+}
+
+fn append_str_lit(out: u8[>..]&, s: const u8[:]) {
+    for i in 0..s.len {
+        let b = s[i];
+        if b == '\\' { out.append("\\\\"); }
+        else if b == '"' { out.append("\\\""); }
+        else if b == '$' && i + 1 < s.len && s[i + 1] == '{' { out.append("$$"); }
+        else { out.push(b); }
+    }
+}
+
+fn append_pat_lit(out: u8[>..]&, s: const u8[:]) {
+    for b in s {
+        if b == '\\' { out.append("\\\\"); }
+        else if b == '"' { out.append("\\\""); }
+        else if b == '$' { out.append("$$"); }
+        else if b == '{' { out.append("{{"); }
+        else if b == '}' { out.append("}}"); }
+        else { out.push(b); }
+    }
 }
 
 fn emit_router() {
@@ -77,9 +105,9 @@ fn emit_router() {
     emit("    let port = http::open_response(ctx.conn_fd);\n");
     emit("    let path = web_rt::ctx_path(ctx);\n");
     emit("    let meth = web_rt::ctx_method(ctx);\n");
-    var rspecs: dispatch::RouteSpec[>..] = [];
-    var rcount: i64                      = 0;
-    var cur_sr: i64                      = 0;
+    var rspecs: WebRouteEmit[>..] = [];
+    var rcount: i64               = 0;
+    var cur_sr: i64               = 0;
     for rn in rnotes {
         let rt = rn.val;
         if rt.method.len == 0 || rt.path.len == 0 || has_bad_header_byte(rt.method) || has_bad_header_byte(rt.path) {
@@ -117,11 +145,91 @@ fn emit_router() {
                 bcode.append("(ctx, port, ctx.wbuf);");
             }
         }
-        rspecs.push(dispatch::RouteSpec { method: rt.method, path: rt.path, body: bcode[..] });
+        let cpos = find_byte(rt.path, ':');
+        rspecs.push(WebRouteEmit { method: rt.method, path: rt.path, body: bcode[..], colon: cpos });
         rcount += 1;
     }
     let fb = "if ctx.allow_quit && path == \"/quit\" { web_rt::send_bytes(ctx, port, ctx.wbuf, 200, \"text/plain\", \"bye\"); ctx.quit_req = true; } else { web_rt::send_bytes(ctx, port, ctx.wbuf, 404, \"text/plain\", \"not found\"); }";
-    let dcode = dispatch::emit_route_dispatch("path", "meth", rspecs[..], fb);
+    // Emit native O(1) prefix-trie + `gs_pm_le64` `match path` directly (Stage 32D).
+    // Exact routes emit `return;` on hit so linear `port` stays live if a different HTTP method
+    // falls through to parameterized `:slug` routes (e.g. `GET /items/new` + `POST /items/:id`).
+    var dcode: u8[>..] = [];
+    var has_exact = false;
+    var has_param = false;
+    for r in rspecs {
+        if r.colon < 0 { has_exact = true; } else { has_param = true; }
+    }
+    var handled: bool[>..] = [];
+    handled.resize(rspecs.len, false);
+    if has_exact {
+        dcode.append("    match path {\n");
+        for r, i in rspecs {
+            if handled[i] || r.colon >= 0 { continue; }
+            let p = r.path[..];
+            dcode.append("        \"");
+            append_pat_lit(dcode, p);
+            dcode.append("\" => {\n            match meth {\n");
+            var star_body: u8[>..] = [];
+            var has_star = false;
+            var seen_meths: u8[>..] = [];
+            for r2, j in rspecs {
+                if j < i || handled[j] || r2.colon >= 0 || r2.path[..] != p { continue; }
+                handled[j] = true;
+                if r2.method[..] == "*" {
+                    if has_star { abort(str("web platform: duplicate wildcard route for ", p)); }
+                    has_star = true;
+                    star_body.append(r2.body[..]);
+                    continue;
+                }
+                // Check for duplicate exact `(method, path)` pair.
+                let needle = str("\n", r2.method[..], "\n");
+                if find_bytes(seen_meths[..], needle[..]) >= 0 {
+                    abort(str("web platform: duplicate route ", r2.method[..], " ", p));
+                }
+                if seen_meths.len == 0 { seen_meths.push('\n'); }
+                seen_meths.append(r2.method[..]);
+                seen_meths.push('\n');
+                dcode.append("                \"");
+                append_pat_lit(dcode, r2.method[..]);
+                format(dcode, "\" => { ", r2.body[..], " return; },\n");
+            }
+            if has_star {
+                format(dcode, "                _ => { ", star_body[..], " return; },\n");
+            } else {
+                dcode.append("                _ => {},\n");
+            }
+            dcode.append("            };\n        },\n");
+        }
+        dcode.append("        _ => {},\n    };\n");
+    }
+    if has_param {
+        dcode.append("    match path {\n");
+        for r in rspecs {
+            let cpos = r.colon;
+            if cpos < 0 { continue; }
+            let p = r.path[..];
+            var send = cpos + 1;
+            while send < p.len && p[send] != '/' { send += 1; }
+            assert(send > cpos + 1);
+            let pfx = p[0..cpos];
+            let sfx = p[send..p.len];
+            assert(find_byte(sfx, ':') < 0);
+            dcode.append("        \"");
+            append_pat_lit(dcode, pfx);
+            dcode.append("$${__p0}");
+            append_pat_lit(dcode, sfx);
+            dcode.append("\" if __p0.len > 0 && find_byte(__p0, '/') < 0");
+            if r.method[..] != "*" {
+                dcode.append(" && meth == \"");
+                append_str_lit(dcode, r.method[..]);
+                dcode.push('"');
+            }
+            format(dcode, " => { ctx.set_param0(__p0); ", r.body[..], " },\n");
+        }
+        format(dcode, "        _ => { ", fb, " },\n    };\n");
+    } else {
+        format(dcode, "    ", fb, "\n");
+    }
     emit(dcode[..]);
     emit("}\n");
     emit(str("export fn goose_web_route_count() -> i64 { return ", rcount, "; }\n"));

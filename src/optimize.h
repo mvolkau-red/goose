@@ -343,7 +343,7 @@ struct Optimizer {
             if (ch == fi->thenb) return fi->flat ? -1 : 0;
             return ch == fi->elseb && !Is<Block>(ch) ? 1 : 0;
         }
-        if (auto m = Is<MatchExpr>(n)) return ch != m->scrutinee ? 2 : 0;
+        if (auto m = Is<MatchExpr>(n)) return (!m->lowered && ch != m->scrutinee) ? 2 : 0;
         if (auto b = Is<Binary>(n))
             return ch == b->right && (b->op == T_ANDAND || b->op == T_OROR) ? 1 : 0;
         if (auto w = Is<While>(n)) return ch == w->cond ? 1 : 0;
@@ -507,6 +507,14 @@ struct Optimizer {
 
     Node *OptStmt(Node *n) {
         if (auto vd = Is<VarDecl>(n)) {
+            if (!vd->lowered_stmts.empty()) {
+                vector<Node *> kept;
+                kept.reserve(vd->lowered_stmts.size());
+                for (auto s : vd->lowered_stmts)
+                    if (auto ns = OptStmt(s)) kept.push_back(ns);
+                vd->lowered_stmts = std::move(kept);
+                return vd->lowered_stmts.empty() ? nullptr : n;
+            }
             for (auto &i : vd->inits) i = Opt(i);
             if (vd->names.size() == 1 && vd->inits.size() == 1 && vd->defs.size() == 1) {
                 auto d = vd->defs[0];
@@ -1147,6 +1155,7 @@ GOOSE_IMPL Node *Call::Cp1(Inliner &inl) const {
     c->spec = spec;
     c->dispatch = dispatch;
     c->dispatcharg = dispatcharg;
+    c->dispatchargs = dispatchargs;
     c->builtin = builtin;
     c->poolcheck = poolcheck;
     c->qtype = qtype;
@@ -1243,7 +1252,9 @@ GOOSE_IMPL Node *IsExpr::Cp1(Inliner &inl) const {
 }
 
 GOOSE_IMPL Node *MatchExpr::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
     auto c = inl.ast.New<MatchExpr>(line, inl.Cp(scrutinee));
+    for (auto s : extra_scrutinees) c->extra_scrutinees.push_back(inl.Cp(s));
     for (auto &arm : arms) {
         MatchArm a;
         a.pat = arm.pat;
@@ -1264,7 +1275,9 @@ GOOSE_IMPL Node *MatchExpr::Cp1(Inliner &inl) const {
 }
 
 GOOSE_IMPL Node *EarlyBlock::Cp1(Inliner &inl) const {
-    return inl.ast.New<EarlyBlock>(line, inl.CpBlock(body));
+    auto eb = inl.ast.New<EarlyBlock>(line, inl.CpBlock(body));
+    eb->pm_block = pm_block;
+    return eb;
 }
 
 GOOSE_IMPL Node *While::Cp1(Inliner &inl) const {
@@ -1304,7 +1317,9 @@ GOOSE_IMPL Node *Return::Cp1(Inliner &inl) const {
 }
 
 GOOSE_IMPL Node *Break::Cp1(Inliner &inl) const {
-    return inl.ast.New<Break>(line, val ? inl.Cp(val) : nullptr);
+    auto b = inl.ast.New<Break>(line, val ? inl.Cp(val) : nullptr);
+    b->pm_exit = pm_exit;
+    return b;
 }
 
 GOOSE_IMPL Node *VarDecl::Cp1(Inliner &inl) const {
@@ -1314,10 +1329,12 @@ GOOSE_IMPL Node *VarDecl::Cp1(Inliner &inl) const {
     c->isglobal = isglobal;
     c->byref = byref;
     c->inline_arg = inline_arg;
+    c->synthetic_header = synthetic_header;
     c->names = names;
     c->type = type;
     c->coroparam = coroparam;
-    for (auto i : inits) c->inits.push_back(inl.Cp(i));
+    for (auto s : lowered_stmts) c->lowered_stmts.push_back(inl.Cp(s));
+    if (lowered_stmts.empty()) for (auto i : inits) c->inits.push_back(inl.Cp(i));
     for (auto d : defs) c->defs.push_back(inl.Remap(d));
     return c;
 }
@@ -1700,6 +1717,7 @@ GOOSE_IMPL Node *IfExpr::Opt(Optimizer &o) {
 }
 
 GOOSE_IMPL Node *MatchExpr::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
     scrutinee = o.Opt(scrutinee);
     MatchArm *sel = nullptr;
     auto hasguard = false;

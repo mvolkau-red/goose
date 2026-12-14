@@ -1460,3 +1460,63 @@ static inline void gs_prefetch_write(const void *p) {
     (void)p;
 #endif
 }
+
+/* Stage 32D zero-overhead pattern matching helpers: strict-aliasing-safe unaligned
+   little-endian word loads (folds to 1 instruction on x86-64/ARM64/TinyCC) and
+   overflow-checked decimal integer parsers for typed StrPat captures (`${id: i64}`). */
+static inline uint64_t gs_pm_le64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return v;
+}
+static inline uint32_t gs_pm_le32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+}
+static inline uint16_t gs_pm_le16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, 2);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = (uint16_t)((v >> 8) | (v << 8));
+#endif
+    return v;
+}
+static inline uint8_t gs_pm_parse_i64(const uint8_t *p, int64_t n, int64_t lo, int64_t hi, int64_t *out) {
+    if (n <= 0) return 0;
+    int64_t i = 0;
+    uint8_t neg = 0;
+    if (p[0] == '-') { neg = 1; i = 1; if (i >= n) return 0; }
+    uint64_t acc = 0;
+    uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1ull) : (uint64_t)INT64_MAX;
+    for (; i < n; i++) {
+        uint8_t c = p[i];
+        if (c < '0' || c > '9') return 0;
+        uint64_t d = (uint64_t)(c - '0');
+        if (acc > (lim - d) / 10ull) return 0;
+        acc = acc * 10ull + d;
+    }
+    int64_t v = neg ? (acc == ((uint64_t)INT64_MAX + 1ull) ? INT64_MIN : -(int64_t)acc) : (int64_t)acc;
+    if (v < lo || v > hi) return 0;
+    *out = v;
+    return 1;
+}
+static inline uint8_t gs_pm_parse_u64(const uint8_t *p, int64_t n, uint64_t hi, uint64_t *out) {
+    if (n <= 0) return 0;
+    uint64_t acc = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (c < '0' || c > '9') return 0;
+        uint64_t d = (uint64_t)(c - '0');
+        if (d > hi || acc > (hi - d) / 10ull) return 0;
+        acc = acc * 10ull + d;
+    }
+    *out = acc;
+    return 1;
+}
