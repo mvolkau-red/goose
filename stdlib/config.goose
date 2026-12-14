@@ -322,12 +322,17 @@ fn merge_lattice_kv<T>(cfg: T&, json_text: const u8[:], env_prefix: const u8[:],
     return true, [];
 }
 
-// Formats a `key=value` summary of every config field.
+// Formats a `key=value` summary of every config field, automatically redacting
+// fields or nested types carrying `@secret` / `#secret` / `@pii` / `#pii`.
 fn format_summary<T>(cfg: const T&, out: u8[>..]&) #requires is_struct<T> {
     #for <N, F> in fields<T> {
         out.append(N);
         out.push('=');
-        format(out, cfg.F);
+        #if holds_note<F, "secret"> || holds_note<F, "pii"> {
+            out.append("[REDACTED]");
+        } else {
+            format(out, cfg.F);
+        }
         out.push('\n');
     }
 }

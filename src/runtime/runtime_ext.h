@@ -64,22 +64,22 @@ static float gs_sqrtf(float x) { return sqrtf(x); }
 
 /* binary's float reads and writes (stdlib/binary.goose): a value from its
    bits and back, which memcpy keeps exactly, NaN payloads included. */
-static float gs_f32_from_bits(uint32_t bits) {
+static GS_INLINE float gs_f32_from_bits(uint32_t bits) {
     float x;
     memcpy(&x, &bits, sizeof x);
     return x;
 }
-static double gs_f64_from_bits(uint64_t bits) {
+static GS_INLINE double gs_f64_from_bits(uint64_t bits) {
     double x;
     memcpy(&x, &bits, sizeof x);
     return x;
 }
-static uint32_t gs_f32_to_bits(float x) {
+static GS_INLINE uint32_t gs_f32_to_bits(float x) {
     uint32_t bits;
     memcpy(&bits, &x, sizeof bits);
     return bits;
 }
-static uint64_t gs_f64_to_bits(double x) {
+static GS_INLINE uint64_t gs_f64_to_bits(double x) {
     uint64_t bits;
     memcpy(&bits, &x, sizeof bits);
     return bits;
@@ -266,7 +266,7 @@ static uint64_t gs_byte_mask64(sl_u8 s, const void *set) {
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
-static int64_t gs_popcount(uint64_t x) {
+static GS_INLINE int64_t gs_popcount(uint64_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_popcountll(x);
 #elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX__)
@@ -279,7 +279,7 @@ static int64_t gs_popcount(uint64_t x) {
     return (int64_t)((x * 0x0101010101010101ULL) >> 56);
 #endif
 }
-static int64_t gs_clz(uint64_t x) {
+static GS_INLINE int64_t gs_clz(uint64_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return x ? __builtin_clzll(x) : 64;
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
@@ -295,7 +295,7 @@ static int64_t gs_clz(uint64_t x) {
     return n;
 #endif
 }
-static int64_t gs_ctz(uint64_t x) {
+static GS_INLINE int64_t gs_ctz(uint64_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return x ? __builtin_ctzll(x) : 64;
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
@@ -315,7 +315,7 @@ static int64_t gs_ctz(uint64_t x) {
    arm64, mul on x86-64) through the divisions' gs_mulhi_u64 where the C
    compiler has 128-bit products, and four 32-bit products elsewhere
    (TinyCC). */
-static uint64_t gs_mul_hi(uint64_t a, uint64_t b) {
+static GS_INLINE uint64_t gs_mul_hi(uint64_t a, uint64_t b) {
 #if GS_HAVE_U128
     return gs_mulhi_u64(a, b);
 #else
@@ -333,7 +333,7 @@ static uint64_t gs_mul_hi(uint64_t a, uint64_t b) {
    curves 5-9% faster than with the halves apart. GCC 9 made slower code of
    it than of the high half from gs_mul_hi and the low one from a * b, which
    older GCCs keep. */
-static uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
+static GS_INLINE uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
 #if (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 14)) && defined(__SIZEOF_INT128__)
     unsigned __int128 p = (unsigned __int128)a * b;
     *lo = (uint64_t)p;
@@ -351,7 +351,7 @@ static uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
 /* std's load_le64 and load_le32: the bytes at s.data + i as one little-endian
    word, one unaligned load (memcpy, which C compilers fold). The caller has
    checked that they lie inside the slice. */
-static uint64_t gs_load_le64(sl_u8 s, int64_t i) {
+static GS_INLINE uint64_t gs_load_le64(sl_u8 s, int64_t i) {
     uint64_t v;
     memcpy(&v, s.data + i, 8);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -359,13 +359,42 @@ static uint64_t gs_load_le64(sl_u8 s, int64_t i) {
 #endif
     return v;
 }
-static uint64_t gs_load_le32(sl_u8 s, int64_t i) {
+static GS_INLINE uint64_t gs_load_le32(sl_u8 s, int64_t i) {
     uint32_t v;
     memcpy(&v, s.data + i, 4);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     v = __builtin_bswap32(v);
 #endif
     return v;
+}
+
+static GS_INLINE uint32_t gs_crc32c_hw(uint32_t init_crc, sl_u8 s) {
+    return gs_crc32c_bytes(init_crc, s.data, s.len);
+}
+static GS_INLINE void gs_copy_nt(sl_u8 dst, sl_u8 src) {
+    int64_t n = dst.len < src.len ? dst.len : src.len;
+    if (n > 0) gs_copy_nt_bytes(dst.data, src.data, n);
+}
+/* Genuine acquire/release 64-bit atomics backing std::AtomicSnap<T> (lock-free MVCC swap). */
+static GS_INLINE uint64_t gs_atomic_load_u64(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return __atomic_load_n((const volatile uint64_t *)p, __ATOMIC_ACQUIRE);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    return (uint64_t)_InterlockedOr64((volatile __int64 *)p, 0);
+#else
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+#endif
+}
+static GS_INLINE void gs_atomic_store_u64(void *p, uint64_t v) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __atomic_store_n((volatile uint64_t *)p, v, __ATOMIC_RELEASE);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    (void)_InterlockedExchange64((volatile __int64 *)p, (__int64)v);
+#else
+    memcpy(p, &v, 8);
+#endif
 }
 
 /* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
@@ -382,11 +411,11 @@ GS_API uint8_t gs_valid_utf8(sl_u8 s);
 
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #include <emmintrin.h>
-static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+static GS_INLINE uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
     __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
     return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)b)));
 }
-static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+static GS_INLINE uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
     __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
     return (uint32_t)_mm_movemask_epi8(g);
 }
@@ -467,7 +496,7 @@ static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
 #include <intrin.h>
 #define GS_ADDC_MSVC 1
 #endif
-static uint64_t gs_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
+static GS_INLINE uint64_t gs_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
     c = c != 0;
 #if defined(GS_ADDC_BUILTIN)
     unsigned long long co;
@@ -486,7 +515,7 @@ static uint64_t gs_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
 #endif
 }
 
-static uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
+static GS_INLINE uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
     c = c != 0;
 #if defined(GS_ADDC_BUILTIN)
     unsigned long long bo;
@@ -509,7 +538,7 @@ static uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
    and clang's byte-swap builtins, and the rotate idiom both GCC and clang
    turn into rol/ror. Under TinyCC they are plain shifts. The count is taken
    modulo the width, so a negative one turns the other way. */
-static uint32_t gs_rotl32(uint32_t x, int64_t n) {
+static GS_INLINE uint32_t gs_rotl32(uint32_t x, int64_t n) {
 #if defined(_MSC_VER) && !defined(__clang__)
     return _rotl(x, (int)(n & 31));
 #else
@@ -517,7 +546,7 @@ static uint32_t gs_rotl32(uint32_t x, int64_t n) {
     return (x << s) | (x >> (-s & 31));
 #endif
 }
-static uint64_t gs_rotl64(uint64_t x, int64_t n) {
+static GS_INLINE uint64_t gs_rotl64(uint64_t x, int64_t n) {
 #if defined(_MSC_VER) && !defined(__clang__)
     return _rotl64(x, (int)(n & 63));
 #else
@@ -525,7 +554,7 @@ static uint64_t gs_rotl64(uint64_t x, int64_t n) {
     return (x << s) | (x >> (-s & 63));
 #endif
 }
-static uint32_t gs_rotr32(uint32_t x, int64_t n) {
+static GS_INLINE uint32_t gs_rotr32(uint32_t x, int64_t n) {
 #if defined(_MSC_VER) && !defined(__clang__)
     return _rotr(x, (int)(n & 31));
 #else
@@ -533,7 +562,7 @@ static uint32_t gs_rotr32(uint32_t x, int64_t n) {
     return (x >> s) | (x << (-s & 31));
 #endif
 }
-static uint64_t gs_rotr64(uint64_t x, int64_t n) {
+static GS_INLINE uint64_t gs_rotr64(uint64_t x, int64_t n) {
 #if defined(_MSC_VER) && !defined(__clang__)
     return _rotr64(x, (int)(n & 63));
 #else
@@ -541,7 +570,7 @@ static uint64_t gs_rotr64(uint64_t x, int64_t n) {
     return (x >> s) | (x << (-s & 63));
 #endif
 }
-static uint16_t gs_byte_swap16(uint16_t x) {
+static GS_INLINE uint16_t gs_byte_swap16(uint16_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_bswap16(x);
 #elif defined(_MSC_VER)
@@ -550,7 +579,7 @@ static uint16_t gs_byte_swap16(uint16_t x) {
     return (uint16_t)((x << 8) | (x >> 8));
 #endif
 }
-static uint32_t gs_byte_swap32(uint32_t x) {
+static GS_INLINE uint32_t gs_byte_swap32(uint32_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_bswap32(x);
 #elif defined(_MSC_VER)
@@ -559,7 +588,7 @@ static uint32_t gs_byte_swap32(uint32_t x) {
     return (x << 24) | ((x & 0xFF00) << 8) | ((x >> 8) & 0xFF00) | (x >> 24);
 #endif
 }
-static uint64_t gs_byte_swap64(uint64_t x) {
+static GS_INLINE uint64_t gs_byte_swap64(uint64_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_bswap64(x);
 #elif defined(_MSC_VER)

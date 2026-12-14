@@ -744,7 +744,7 @@ module.exports = grammar({
     // Compile-time type/layout/note queries (`sizeof<T>`, `has_note<A, "pk">`, `is_int<T>`, etc.).
     const_query: $ => seq(
       field('name', alias(choice(
-        'has_default', 'same', 'holds_linear',
+        'has_default', 'same', 'holds_linear', 'holds_note',
         'has_note', 'note_arg',
         'sizeof', 'alignof', 'offsetof', 'typename',
         'is_int', 'is_signed', 'is_float', 'is_bool', 'is_struct', 'is_enum', 'is_slice', 'is_array',

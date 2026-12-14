@@ -1098,6 +1098,7 @@ GOOSE_IMPL void CodeGen::InitGlobalStack(VarDef *d) {
     if (IsResz(d->type) && IsFrameObj(d->type)) {
         // The tail header is set when the value is constructed.
     } else if (IsResz(d->type)) {
+        AlignStk(stk, ReszElemAlign(d->type));
         L(gnames[d], ".base = ", Top(stk), ";");
         L(gnames[d], ".len = 0;");
     } else {
@@ -1273,7 +1274,13 @@ GOOSE_IMPL string CodeGen::ExportHeader() {
     string header = "#pragma once\n#include <stdint.h>\n"
                     "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n"
                     "#define GS_ALIGN1 __attribute__((aligned(1)))\n"
-                    "#else\n#define GS_ALIGN1\n#endif\n"
+                    "#define GS_ALIGN_PRE(n)\n"
+                    "#define GS_ALIGN_POST(n) __attribute__((aligned(n)))\n"
+                    "#elif defined(_MSC_VER)\n"
+                    "#define GS_ALIGN1\n"
+                    "#define GS_ALIGN_PRE(n) __declspec(align(n))\n"
+                    "#define GS_ALIGN_POST(n)\n"
+                    "#else\n#define GS_ALIGN1\n#define GS_ALIGN_PRE(n)\n#define GS_ALIGN_POST(n)\n#endif\n"
                     "typedef int16_t gs_i16 GS_ALIGN1;\n"
                     "typedef int32_t gs_i32 GS_ALIGN1;\n"
                     "typedef int64_t gs_i64 GS_ALIGN1;\n"

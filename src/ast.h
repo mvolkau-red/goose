@@ -1398,6 +1398,7 @@ NODE(Call)
     int dispatcharg = -1;               //   first dispatched argument (or -1).
     vector<int> dispatchargs;           //   Stage 32D: all dispatched arg positions (1 or 2+ for multi-arg Case Fns).
     int builtin = -1;                   // BuiltinKind, builtins.h (members included).
+    int prefetch_loc = 3;               // prefetch_read/write locality hint (0=NTA..3=T0).
     Block *fvbody = nullptr;            // Call of a function value: checked body instance.
     Node *defaultinit = nullptr;        // Per-use default construction, visible to every pass.
     LazyVec<VarDef *> fvparams;         //   its parameter bindings.
@@ -1760,7 +1761,7 @@ NODE_END
 
 // A compile-time query (`const if`, `const assert`, and value queries like `sizeof<T>`).
 enum QueryKind {
-    Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_LINEAR,
+    Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_LINEAR, Q_HOLDS_NOTE,
     Q_HAS_NOTE, Q_NOTE_ARG,
     Q_SIZEOF, Q_ALIGNOF, Q_OFFSETOF, Q_TYPENAME,
     Q_IS_INT, Q_IS_SIGNED, Q_IS_FLOAT, Q_IS_BOOL, Q_IS_STRUCT, Q_IS_ENUM, Q_IS_SLICE, Q_IS_ARRAY

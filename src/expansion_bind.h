@@ -117,7 +117,7 @@ struct ExpansionBinder {
         }
         if (auto q = Is<ConstQuery>(n)) {
             if (q->query == Q_HAS_DEFAULT || q->query == Q_HAS_NOTE ||
-                q->query == Q_NOTE_ARG || q->query == Q_OFFSETOF) {
+                q->query == Q_NOTE_ARG || q->query == Q_HOLDS_NOTE || q->query == Q_OFFSETOF) {
                 if (!q->name.empty()) {
                     auto b = Find(q->name);
                     if (b.accessor) n->expansionbinding = b.id;

@@ -36,10 +36,10 @@ GOOSE_IMPL const CodeGen::ColInfo &CodeGen::Cols(TypeExpr *row) {
     return colinfos[si] = ci;
 }
 
-// Column k's address, given column 0's.
+// Column k's address, given column 0's (128-byte aligned by gs_cols_place).
 GOOSE_IMPL string CodeGen::ColPtr(const string &base, int k) {
-    if (k == 0) return base;
-    return cat("(*(uint8_t **)((uint8_t *)(", base, ") - ", 8 * k, "))");
+    if (k == 0) return cat("((uint8_t *)GS_ASSUME_ALIGNED((", base, "), 128))");
+    return cat("((uint8_t *)GS_ASSUME_ALIGNED((*(uint8_t **)((uint8_t *)(", base, ") - ", 8 * k, ")), 128))");
 }
 
 // Field f of the row at index `ix`, as a C lvalue in its column.
@@ -158,7 +158,7 @@ GOOSE_IMPL void CodeGen::EmitColsUnpack(string &out, const string &pad, TypeExpr
 // `base` and which starts at the top of `stk`, restores the stack to: the top
 // as it is now, where the value's columns are placed higher up than that.
 GOOSE_IMPL string CodeGen::ColsWatermark(TypeExpr *t, const string &base, const string &stk) {
-    if (!IsColsArr(t) && !(IsFrameObj(t) && IsColsArr(FoTailArr(t)))) return base;
+    if (!IsColsArr(t) && !(IsFrameObj(t) && (IsColsArr(FoTailArr(t)) || ReszElemAlign(t) > 1))) return base;
     auto wm = T();
     L("uint8_t *", wm, " = ", Top(stk), ";");
     return wm;

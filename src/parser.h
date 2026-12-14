@@ -4839,7 +4839,7 @@ struct Parser {
     // of one. Not a call: the angle brackets hold what is known during
     // specialization.
     static bool IsConstQueryName(string_view s) {
-        return s == "has_default" || s == "same" || s == "holds_linear" ||
+        return s == "has_default" || s == "same" || s == "holds_linear" || s == "holds_note" ||
                s == "has_note" || s == "note_arg" ||
                s == "sizeof" || s == "alignof" || s == "offsetof" || s == "typename" ||
                s == "is_int" || s == "is_signed" || s == "is_float" || s == "is_bool" ||
@@ -4850,6 +4850,7 @@ struct Parser {
         auto s = lex.attr;
         auto kind = s == "same" ? Q_SAME
                   : s == "holds_linear" ? Q_HOLDS_LINEAR
+                  : s == "holds_note" ? Q_HOLDS_NOTE
                   : s == "has_default" ? Q_HAS_DEFAULT
                   : s == "has_note" ? Q_HAS_NOTE
                   : s == "note_arg" ? Q_NOTE_ARG
@@ -4870,17 +4871,16 @@ struct Parser {
         Expect(T_LT, "const query");
         if (kind == Q_HAS_DEFAULT) {
             q->name = ExpectIdent("has_default");
-        } else if (kind == Q_HAS_NOTE || kind == Q_NOTE_ARG) {
-            // `has_note<A, "skip">` (accessor binding) or `has_note<MyStruct, "note">` (type).
-            // Record both identifier name and type so ExpansionBinder binds accessors while type fallback works too.
+        } else if (kind == Q_HAS_NOTE || kind == Q_NOTE_ARG || kind == Q_HOLDS_NOTE) {
+            // `has_note<A, "skip">` / `holds_note<A, "secret">` (accessor) or `<MyStruct, "note">` (type).
             if (lex.tok == T_IDENT && lex.PeekTok() == T_COMMA) {
                 q->name = lex.attr;
                 q->types.push_back(ParseType());
             } else {
                 q->types.push_back(ParseType());
             }
-            Expect(T_COMMA, "has_note/note_arg takes (target, \"note_name\")");
-            if (lex.tok != T_STRLIT) Error("has_note/note_arg note name must be a string literal");
+            Expect(T_COMMA, "has_note/note_arg/holds_note takes (target, \"note_name\")");
+            if (lex.tok != T_STRLIT) Error("has_note/note_arg/holds_note note name must be a string literal");
             q->arg = lex.sval;
             lex.Next();
         } else if (kind == Q_OFFSETOF) {

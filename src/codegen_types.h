@@ -3,6 +3,7 @@
 // type identities with on-demand typedefs, the per-type size walkers of
 // bytes values, default values (§4.2) and structural equality (§4.5).
 #pragma once
+#include "type_queries.h"
 
 namespace goose {
 
@@ -276,6 +277,8 @@ GOOSE_IMPL CodeGen::Layout CodeGen::LayoutFields(const vector<Field> &fields,
             }
             continue;
         }
+        auto ea = ftypes[i] ? ExplicitTypeAlign(ftypes[i]) : 1;
+        if (ea > 1) off = (off + ea - 1) / ea * ea;
         lo.offs.push_back(off);
         off += FieldSize(ftypes[i]);
     }
@@ -287,7 +290,10 @@ GOOSE_IMPL const CodeGen::Layout &CodeGen::StructLayout(StructInst *si) {
     auto key = pair<const void *, int>(si, -1);
     auto it = layouts.find(key);
     if (it != layouts.end()) return it->second;
-    return layouts[key] = LayoutFields(si->st->fields, si->ftypes);
+    auto lo = LayoutFields(si->st->fields, si->ftypes);
+    auto sa = ExplicitStructAlign(si);
+    if (sa > 1) lo.size = lo.size == 0 ? sa : ((lo.size + sa - 1) / sa * sa);
+    return layouts[key] = lo;
 }
 
 GOOSE_IMPL const CodeGen::Layout &CodeGen::VariantLayout(EnumInst *ei, int vi) {
@@ -660,19 +666,30 @@ GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
         }
         case TY_STRUCT: {
             auto si = SI(t);
-            Append(d, "struct ", name, " {\n");
+            auto sa = ExplicitTypeAlign(t);
+            if (sa > 1) Append(d, "GS_ALIGN_PRE(", sa, ") struct ", name, " {\n");
+            else Append(d, "struct ", name, " {\n");
             // A struct whose layout counts no bytes (no fields, or only zero-size
             // ones) takes the one byte C gives it.
-            if (EmptyLayout(si->st->fields) || ZeroField(t)) Append(d, "    uint8_t gs_empty;\n");
-            else if (si->st->isroot) {
+            if (EmptyLayout(si->st->fields) || ZeroField(t)) {
+                if (sa > 1) Append(d, "    uint8_t gs_empty[", sa, "];\n");
+                else Append(d, "    uint8_t gs_empty;\n");
+            } else if (si->st->isroot) {
                 for (size_t i = 0; i < si->ftypes.size(); i++) {
                     if (!si->ftypes[i]) continue;
                     Append(d, "    ", CT(ast.RefTo(si->ftypes[i], t->line)), " ",
                            Sanitize(si->st->fields[i].name), ";\n");
                 }
+            } else {
+                EmitCFields(d, si->st->fields, si->ftypes);
+                if (sa > 1) {
+                    auto raw = LayoutFields(si->st->fields, si->ftypes).size;
+                    auto padded = StructLayout(si).size;
+                    if (padded > raw) Append(d, "    uint8_t gs_align_pad[", padded - raw, "];\n");
+                }
             }
-            else EmitCFields(d, si->st->fields, si->ftypes);
-            Append(d, "};\n");
+            if (sa > 1) Append(d, "} GS_ALIGN_POST(", sa, ");\n");
+            else Append(d, "};\n");
             break;
         }
         case TY_VARIANT: {
@@ -745,16 +762,25 @@ GOOSE_IMPL void CodeGen::EmitCFields(string &d, const vector<Field> &fields,
     vector<TypeExpr *> pret(ftypes.begin(), ftypes.begin() + n);
     auto lo = LayoutFields(pre, pret);
     auto npad = 0;
+    int64_t emitted_off = 0;
     for (size_t i = 0; i < n; i++) {
         auto &f = fields[i];
         if (f.ispad) {
             auto next = i + 1 < n ? lo.offs[i + 1] : lo.size;
-            auto sz = next - lo.offs[i];
-            if (sz > 0) Append(d, "    uint8_t gs_pad", npad++, "[", sz, "];\n");
+            auto sz = next - emitted_off;
+            if (sz > 0) {
+                Append(d, "    uint8_t gs_pad", npad++, "[", sz, "];\n");
+                emitted_off += sz;
+            }
             continue;
+        }
+        if (lo.offs[i] > emitted_off) {
+            Append(d, "    uint8_t gs_pad", npad++, "[", lo.offs[i] - emitted_off, "];\n");
+            emitted_off = lo.offs[i];
         }
         if (ZeroField(ftypes[i])) continue;
         Append(d, "    ", CT(ftypes[i], false), " ", Sanitize(f.name), ";\n");
+        emitted_off += FieldSize(ftypes[i]);
     }
     for (auto i = n; i < fields.size(); i++) {
         EmitCoreTypes();
@@ -1367,6 +1393,7 @@ GOOSE_IMPL bool CodeGen::BitwiseEq(TypeExpr *t) {
     if (!IsFix(t)) return false;
     switch (t->kind) {
         case TY_STRUCT: case TY_VARIANT: {
+            if (ExplicitTypeAlign(t) > 1) return false;
             auto any = false;
             for (auto &run : FieldRuns(t))
                 for (size_t i = 0; i < run.fields->size(); i++) {

@@ -26,7 +26,8 @@ GOOSE_IMPL void CodeGen::EmitValStore(const string &stk, TypeExpr *t, const stri
 // C compiler assemble it in a register first.
 GOOSE_IMPL void CodeGen::StoreWhole(const string &p, TypeExpr *t, const string &x) {
     auto sz = FixedSize(t);
-    if (!WholeStore(t)) {
+    auto whole = WholeStore(t);
+    if (!whole && ExplicitTypeAlign(t) <= 1) {
         L("*(", CT(t), " *)", p, " = ", x, ";");
         return;
     }
@@ -34,6 +35,10 @@ GOOSE_IMPL void CodeGen::StoreWhole(const string &p, TypeExpr *t, const string &
     if (!IsCName(v)) {
         v = T();
         FixedLocal(t, v, x);
+    }
+    if (!whole) {
+        L("GS_MEMCPY(", p, ", &", v, ", ", sz, ");");
+        return;
     }
     auto w = T();
     L(sz == 8 ? "uint64_t " : sz == 4 ? "uint32_t " : "uint16_t ", w, ";");
@@ -258,6 +263,7 @@ GOOSE_IMPL void CodeGen::EmitRelSelfStore(const string &stk, TypeExpr *rt, int64
 GOOSE_IMPL bool CodeGen::HasUninitSlots(TypeExpr *t) {
     switch (t->kind) {
         case TY_STRUCT: case TY_ENUM: case TY_VARIANT: {
+            if (t->kind == TY_STRUCT && ExplicitTypeAlign(t) > 1) return true;
             if (t->kind == TY_ENUM && t->enu->varmode) return false;
             if (AnyField(t, [&](TypeExpr *ft) { return HasUninitSlots(ft); })) return true;
             // A fixed-mode enum's slot is as wide as its largest variant, so a
@@ -864,6 +870,7 @@ GOOSE_IMPL void CodeGen::EmitRzCopy(Loc lv, TypeExpr *et, const string &stk, con
         L(CT(et), " ", src, " = ", lv.s, ";");
         L(lenlv, " = ", src, ";");
         auto dh = FoTailHdr(et, lenlv), sh = FoTailHdr(et, src);
+        AlignStk(stk, ReszElemAlign(et));
         L(dh, ".base = ", Top(stk), ";");
         if (IsColsArr(FoTailArr(et))) {
             EmitColsCopy(FoTailArr(et), dh, stk, cat(sh, ".base"), cat(sh, ".len"));
@@ -1417,6 +1424,7 @@ GOOSE_IMPL void CodeGen::GenFrameObjLit(StructLit *sl, StructInst *si, const str
             if (IsFrameObj(ft)) {
                 GenConstruct(init, stk, ft, flv);
             } else {
+                AlignStk(stk, ReszElemAlign(ft));
                 L(flv, ".base = ", Top(stk), ";");
                 L(flv, ".len = 0;");
                 GenConstruct(init, stk, ft, cat(flv, ".len"));

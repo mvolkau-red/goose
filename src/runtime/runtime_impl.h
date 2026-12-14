@@ -774,14 +774,14 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int wri
     for (int64_t k = 0; k < n; k++) total += sz[k];
     int64_t slack = n * (4096 + 8);
     if (e - at <= slack + total) gs_stack_overflow(at);
-    /* A multiple of 64 rows, so every column starts 64-byte cache-line aligned
+    /* A multiple of 128 rows, so every column starts 128-byte aligned
        (even 1-byte columns; the region's end is page-aligned and step is a
-       multiple of 64), and the words at base - 8k are 8-byte aligned. */
-    int64_t rows = (int64_t)((e - at) - slack) / total & ~(int64_t)63;
+       multiple of 128 for all 1..32 columns), matching GS_ASSUME_ALIGNED(p, 128). */
+    int64_t rows = (int64_t)((e - at) - slack) / total & ~(int64_t)127;
     if (!rows) gs_stack_overflow(at);
     uint8_t *c[GS_MAX_COLS];
-    uintptr_t step = (uintptr_t)(4096 / n) & ~(uintptr_t)63, rlast = 0;
-    uint8_t *pos = e;
+    uintptr_t step = (uintptr_t)(4096 / n) & ~(uintptr_t)127, rlast = 0;
+    uint8_t *pos = (uint8_t *)((uintptr_t)e & ~(uintptr_t)127);
     for (int64_t k = n - 1; k >= 0; k--) {
         pos -= rows * sz[k];
         if (k == n - 1) {
@@ -1470,6 +1470,10 @@ static int64_t gs_scan_pair_bytes(const uint8_t *p, int64_t np, const gs_byteset
     return -1;
 }
 
+static volatile int gs_hw_inited;
+static void gs_crc32c_tbl_init(void);
+static void gs_hw_ensure_init(void);
+
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #define GS_SCAN_SSE2 1
 #include <immintrin.h>
@@ -1482,11 +1486,15 @@ static int64_t gs_scan_pair_bytes(const uint8_t *p, int64_t np, const gs_byteset
 /* clang and gcc compile pshufb/vpshufb only into a function that asks for them. */
 #define GS_SSSE3 __attribute__((target("ssse3")))
 #define GS_AVX2  __attribute__((target("avx2")))
+#define GS_SSE42 __attribute__((target("sse4.2")))
+#define GS_CRC_PCLMUL __attribute__((target("sse4.2,pclmul")))
 #define gs_ctz32(x) __builtin_ctz(x)
 #elif defined(_MSC_VER)
 /* Prevent MSVC /O2 from inlining and hoisting SSSE3/AVX2 instructions above CPUID guards. */
 #define GS_SSSE3 __declspec(noinline)
 #define GS_AVX2  __declspec(noinline)
+#define GS_SSE42 __declspec(noinline)
+#define GS_CRC_PCLMUL __declspec(noinline)
 static int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
@@ -1495,6 +1503,8 @@ static int gs_ctz32(unsigned x) {
 #else
 #define GS_SSSE3
 #define GS_AVX2
+#define GS_SSE42
+#define GS_CRC_PCLMUL
 static int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
@@ -1504,6 +1514,8 @@ static int gs_ctz32(unsigned x) {
 
 static int gs_cpu_ssse3;
 static int gs_cpu_avx2;
+static int gs_cpu_sse42;
+static int gs_cpu_pclmul;
 
 static void gs_scan_init(void) {
 #ifdef _WIN32
@@ -1512,6 +1524,8 @@ static void gs_scan_init(void) {
     int maxleaf = r[0];
     __cpuid(r, 1);
     gs_cpu_ssse3 = (r[2] >> 9) & 1;
+    gs_cpu_sse42 = (r[2] >> 20) & 1;
+    gs_cpu_pclmul = (r[2] >> 1) & 1;
     gs_cpu_avx2 = 0;
     if (maxleaf >= 7 && (((unsigned)r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -1527,10 +1541,13 @@ static void gs_scan_init(void) {
         }
     }
 #else
-    unsigned a, b, c, d;
-    gs_cpu_ssse3 = __get_cpuid(1, &a, &b, &c, &d) && ((c >> 9) & 1);
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    int has_leaf1 = __get_cpuid(1, &a, &b, &c, &d);
+    gs_cpu_ssse3 = has_leaf1 && ((c >> 9) & 1);
+    gs_cpu_sse42 = has_leaf1 && ((c >> 20) & 1);
+    gs_cpu_pclmul = has_leaf1 && ((c >> 1) & 1);
     gs_cpu_avx2 = 0;
-    if (__get_cpuid_max(0, 0) >= 7 && __get_cpuid(1, &a, &b, &c, &d) &&
+    if (has_leaf1 && __get_cpuid_max(0, 0) >= 7 &&
         ((c & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
         uint32_t xlo, xhi;
         __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
@@ -1986,7 +2003,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
     /* An executable's main has already raised the limit; a C host of a
        --shared library has not. Record the bounds as they stand. */
     gs_native_stack_init();
-    gs_scan_init();
+    gs_hw_ensure_init();
 }
 
 /* The inverse, on main's thread: its regions and registry, then the fault
@@ -2447,3 +2464,246 @@ GS_API void gs_err_bytes(const uint8_t *p, int64_t len) { fwrite(p, 1, (size_t)l
 /* Host-side per-thread program state for TinyCC JIT / separate-runtime builds. */
 static GS_TLS gs_prog_tls gs_prog_tls_slot;
 GS_API gs_prog_tls *gs_tls_state(void) { return &gs_prog_tls_slot; }
+
+/* Hardware 3-way interleaved SSE4.2 crc32q + PCLMULQDQ combine (plus ARM64 ACLE
+   __crc32cd and race-free slice-by-4 Castagnoli fallback). */
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__TINYC__)
+#include <arm_acle.h>
+#endif
+
+static uint32_t gs_crc32c_tbl[4][256];
+
+static void gs_crc32c_tbl_init(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
+        gs_crc32c_tbl[0][i] = c;
+    }
+    for (int t = 1; t < 4; t++) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t v = gs_crc32c_tbl[t - 1][i];
+            gs_crc32c_tbl[t][i] = gs_crc32c_tbl[0][v & 0xFFu] ^ (v >> 8);
+        }
+    }
+}
+
+/* Race-free one-time init for both gs_rt_start() and callers before it (e.g. --shared libs). */
+static void gs_hw_ensure_init(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    if (GS_LIKELY(__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) == 2)) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&gs_hw_inited, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gs_scan_init();
+        gs_crc32c_tbl_init();
+        __atomic_store_n(&gs_hw_inited, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
+    }
+#elif defined(_MSC_VER)
+    if (GS_LIKELY(_InterlockedOr((volatile long *)&gs_hw_inited, 0) == 2)) return;
+    if (_InterlockedCompareExchange((volatile long *)&gs_hw_inited, 1, 0) == 0) {
+        gs_scan_init();
+        gs_crc32c_tbl_init();
+        _InterlockedExchange((volatile long *)&gs_hw_inited, 2);
+    } else {
+        while (_InterlockedOr((volatile long *)&gs_hw_inited, 0) != 2) gs_cpu_pause();
+    }
+#else
+    if (!gs_hw_inited) {
+        gs_scan_init();
+        gs_crc32c_tbl_init();
+        gs_hw_inited = 2;
+    }
+#endif
+}
+
+static uint32_t gs_crc32c_sw(uint32_t crc, const uint8_t *p, int64_t n) {
+    int64_t i = 0;
+    while (i + 4 <= n) {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        w = __builtin_bswap32(w);
+#endif
+        w ^= crc;
+        crc = gs_crc32c_tbl[3][w & 0xFFu]
+            ^ gs_crc32c_tbl[2][(w >> 8) & 0xFFu]
+            ^ gs_crc32c_tbl[1][(w >> 16) & 0xFFu]
+            ^ gs_crc32c_tbl[0][(w >> 24) & 0xFFu];
+        i += 4;
+    }
+    while (i < n) {
+        crc = gs_crc32c_tbl[0][(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+        i++;
+    }
+    return crc;
+}
+
+#if defined(GS_SCAN_SSE2)
+static GS_SSE42 uint32_t gs_crc32c_sse42_1way(uint32_t crc, const uint8_t *p, int64_t n) {
+    uint64_t c = crc;
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        c = _mm_crc32_u64(c, w);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        c = _mm_crc32_u8((uint32_t)c, *p++);
+        n--;
+    }
+    return (uint32_t)c;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static GS_CRC_PCLMUL GS_INLINE uint64_t gs_crc32c_3way_block(
+#else
+static GS_INLINE uint64_t gs_crc32c_3way_block(
+#endif
+    uint64_t c0, const uint8_t *p, int blk, uint64_t k_long, uint64_t k_short) {
+    uint64_t c1 = 0, c2 = 0;
+    const uint8_t *p1 = p + blk, *p2 = p + 2 * blk;
+    for (int i = 0; i < blk; i += 8) {
+        uint64_t w0, w1, w2;
+        memcpy(&w0, p + i, 8);
+        memcpy(&w1, p1 + i, 8);
+        memcpy(&w2, p2 + i, 8);
+        c0 = _mm_crc32_u64(c0, w0);
+        c1 = _mm_crc32_u64(c1, w1);
+        c2 = _mm_crc32_u64(c2, w2);
+    }
+    uint64_t m0 = (uint64_t)_mm_cvtsi128_si64(
+        _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c0), _mm_cvtsi64_si128((long long)k_long), 0x00));
+    uint64_t m1 = (uint64_t)_mm_cvtsi128_si64(
+        _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c1), _mm_cvtsi64_si128((long long)k_short), 0x00));
+    return _mm_crc32_u64(0, m0) ^ _mm_crc32_u64(0, m1) ^ c2;
+}
+
+static GS_CRC_PCLMUL uint32_t gs_crc32c_sse42_3way(uint32_t crc, const uint8_t *p, int64_t n) {
+    uint64_t c = crc;
+    while (n >= 3072) {
+        c = gs_crc32c_3way_block(c, p, 1024, 0x1a0f717c4ULL, 0x170076faULL);
+        p += 3072;
+        n -= 3072;
+    }
+    while (n >= 768) {
+        c = gs_crc32c_3way_block(c, p, 256, 0xdd7e3b0cULL, 0xb9e02b86ULL);
+        p += 768;
+        n -= 768;
+    }
+    return gs_crc32c_sse42_1way((uint32_t)c, p, n);
+}
+
+static GS_AVX2 void gs_copy_nt_avx2(uint8_t *dst, const uint8_t *src, int64_t n) {
+    uintptr_t mis = (-(uintptr_t)dst) & 31u;
+    if (mis) {
+        memcpy(dst, src, (size_t)mis);
+        dst += mis;
+        src += mis;
+        n -= (int64_t)mis;
+    }
+    while (n >= 128) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + 32));
+        __m256i v2 = _mm256_loadu_si256((const __m256i *)(src + 64));
+        __m256i v3 = _mm256_loadu_si256((const __m256i *)(src + 96));
+        _mm256_stream_si256((__m256i *)(dst + 0), v0);
+        _mm256_stream_si256((__m256i *)(dst + 32), v1);
+        _mm256_stream_si256((__m256i *)(dst + 64), v2);
+        _mm256_stream_si256((__m256i *)(dst + 96), v3);
+        dst += 128;
+        src += 128;
+        n -= 128;
+    }
+    while (n >= 32) {
+        _mm256_stream_si256((__m256i *)dst, _mm256_loadu_si256((const __m256i *)src));
+        dst += 32;
+        src += 32;
+        n -= 32;
+    }
+    _mm_sfence();
+    if (n > 0) memcpy(dst, src, (size_t)n);
+}
+
+static void gs_copy_nt_sse2(uint8_t *dst, const uint8_t *src, int64_t n) {
+    uintptr_t mis = (-(uintptr_t)dst) & 15u;
+    if (mis) {
+        memcpy(dst, src, (size_t)mis);
+        dst += mis;
+        src += mis;
+        n -= (int64_t)mis;
+    }
+    while (n >= 64) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(src + 0));
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(src + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(src + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *)(src + 48));
+        _mm_stream_si128((__m128i *)(dst + 0), v0);
+        _mm_stream_si128((__m128i *)(dst + 16), v1);
+        _mm_stream_si128((__m128i *)(dst + 32), v2);
+        _mm_stream_si128((__m128i *)(dst + 48), v3);
+        dst += 64;
+        src += 64;
+        n -= 64;
+    }
+    while (n >= 16) {
+        _mm_stream_si128((__m128i *)dst, _mm_loadu_si128((const __m128i *)src));
+        dst += 16;
+        src += 16;
+        n -= 16;
+    }
+    _mm_sfence();
+    if (n > 0) memcpy(dst, src, (size_t)n);
+}
+#endif
+
+GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n) {
+    if (n <= 0) return init_crc;
+    gs_hw_ensure_init();
+    uint32_t c = ~init_crc;
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_sse42) {
+        c = (gs_cpu_pclmul && n >= 768) ? gs_crc32c_sse42_3way(c, p, n)
+                                        : gs_crc32c_sse42_1way(c, p, n);
+        return ~c;
+    }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__TINYC__)
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        w = __builtin_bswap64(w);
+#endif
+        c = __crc32cd(c, w);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        c = __crc32cb(c, *p++);
+        n--;
+    }
+    return ~c;
+#endif
+    return ~gs_crc32c_sw(c, p, n);
+}
+
+GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n) {
+    if (n <= 0 || dst == src) return;
+    gs_hw_ensure_init();
+    /* Fall back to memmove on small or overlapping spans for total memory safety. */
+    uintptr_t du = (uintptr_t)dst, su = (uintptr_t)src, un = (uintptr_t)n;
+    if (n < 128 || (du >= su && du - su < un) || (su > du && su - du < un)) {
+        memmove(dst, src, (size_t)n);
+        return;
+    }
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_avx2) {
+        gs_copy_nt_avx2(dst, src, n);
+        return;
+    }
+    gs_copy_nt_sse2(dst, src, n);
+#else
+    memcpy(dst, src, (size_t)n);
+#endif
+}

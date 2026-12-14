@@ -245,6 +245,66 @@ pure fn load_le32(s: const u8[:], i: i64) -> u64 {
 // s[i + k]). SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere.
 pure extern fn load_detail::match_byte16(s: const u8[:], i: i64, b: u8) -> u32 = "gs_match_byte16";
 pure extern fn load_detail::match_high_bit16(s: const u8[:], i: i64) -> u32 = "gs_match_high_bit16";
+pure extern fn bits_detail::crc32c_hw(init_crc: u32, data: const u8[:]) -> u32 = "gs_crc32c_hw";
+extern fn mem_detail::copy_nt(dst: u8[:], src: const u8[:]) = "gs_copy_nt";
+extern fn atomic_detail::load_u64(p: const u64&) -> u64 = "gs_atomic_load_u64";
+extern fn atomic_detail::store_u64(p: u64&, v: u64) = "gs_atomic_store_u64";
+
+// Hardware-accelerated Castagnoli CRC32C (3-way SSE4.2 crc32q + pclmulqdq / ARM64 / portable fallback).
+pure fn crc32c(data: const u8[:], init_crc: u32 = 0) -> u32 {
+    return bits_detail::crc32c_hw(init_crc, data);
+}
+
+// Non-temporal streaming copy (bypasses L1/L2 cache on >=128 B non-overlapping spans;
+// safe memmove fallback on small or overlapping spans).
+fn mem::copy_nt(dst: u8[:], src: const u8[:]) {
+    assert(dst.len == src.len);
+    if dst.len > 0 { mem_detail::copy_nt(dst, src); }
+}
+
+// Cache-line-isolated wrapper (#align(128)) eliminating MESI false sharing on
+// SPSC ring indices, VSR counters, shard headers, and MVCC epoch descriptors.
+#align(128)
+struct CachePadded<T> {
+    val: T,
+}
+
+// Lock-free acquire/release double-buffered snapshot swap (#align(128) isolated slots + epoch):
+// single-writer / multi-reader MVCC snapshot primitive for GforkCore, GforkKV, GforkRecords, and JwksSnapshot.
+#align(128)
+struct AtomicSnap<T> {
+    active: CachePadded<u64>,
+    epoch:  CachePadded<u64>,
+    slots:  CachePadded<T>[2],
+}
+
+fn atomic_snap_init<T>(initial: T) -> AtomicSnap<T> {
+    var s = default<AtomicSnap<T>>();
+    atomic_detail::store_u64(s.active.val, 0);
+    atomic_detail::store_u64(s.epoch.val, 1);
+    s.slots[0].val = initial;
+    s.slots[1].val = initial;
+    return s;
+}
+
+fn atomic_snap_epoch<T>(s: const AtomicSnap<T>&) -> u64 {
+    return atomic_detail::load_u64(s.epoch.val);
+}
+
+fn atomic_snap_read<T>(s: const AtomicSnap<T>&) -> const T& {
+    let idx = (atomic_detail::load_u64(s.active.val) & 1) as i64;
+    return s.slots[idx].val;
+}
+
+fn atomic_snap_publish<T>(s: AtomicSnap<T>&, next: T) -> u64 {
+    let cur = atomic_detail::load_u64(s.active.val);
+    let nxt = ((cur ^ 1) & 1) as i64;
+    s.slots[nxt].val = next;
+    atomic_detail::store_u64(s.active.val, nxt as! u64);
+    let new_ep = atomic_detail::load_u64(s.epoch.val) + 1;
+    atomic_detail::store_u64(s.epoch.val, new_ep);
+    return new_ep;
+}
 pure fn match_byte16(s: const u8[:], i: i64, b: u8) -> u32 {
     assert(i >= 0 && i <= s.len - 16);
     return load_detail::match_byte16(s, i, b);

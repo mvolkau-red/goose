@@ -103,8 +103,12 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_DEFAULT,          "default",          0,  0,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_TUPLE_CTOR,       "__tuple_ctor",     0, 99,   "",   "",  0,              "",            BF_INTERNAL) \
     F(B_COPY,             "copy",             1,  1,   "",   "",  0,              "",            0) \
-    F(B_PREFETCH_READ,    "prefetch_read",    1,  1,   "",   "",  0,              "",            0) \
-    F(B_PREFETCH_WRITE,   "prefetch_write",   1,  1,   "",   "",  0,              "",            0) \
+    F(B_PREFETCH_READ,    "prefetch_read",    1,  2,   "",   "",  0,              "",            0) \
+    F(B_PREFETCH_WRITE,   "prefetch_write",   1,  2,   "",   "",  0,              "",            0) \
+    F(B_LIKELY,           "likely",           1,  1,   "",   "",  0,              "",            0) \
+    F(B_UNLIKELY,         "unlikely",         1,  1,   "",   "",  0,              "",            0) \
+    F(B_SELECT,           "select",           3,  3,   "",   "",  0,              "",            0) \
+    F(B_CPU_PAUSE,        "cpu_pause",        0,  0,   "",   "",  0,              "",            0) \
     F(B_MOVE_FROM,        "move_from",        2,  2,   "",   "",  BR_SLICE,       "",            BF_MEMBER | BF_WRITE | BF_FIXELEM) \
     F(B_TO_BYTES,         "to_bytes",         1,  2,   "",   "",  BR_ANY,         "append to",   BF_MEMBER | BF_OUTARG) \
     F(B_BYTES_OF,         "bytes_of",         1,  1,   "",   "",  BR_ANY,         "",            BF_MEMBER) \
@@ -213,8 +217,12 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_DEFAULT, "default<T>() -> T", "Returns the value a fixed-size `T` has before anything is written to it, declared field defaults applied." },
     { B_TUPLE_CTOR, "__tuple_ctor(args...)", "Internal: lowered positional newtype/tuple struct constructor `T(args...)`." },
     { B_COPY, "copy(x: T) -> T", "Returns a fresh copy of the stored value or reference `x` names." },
-    { B_PREFETCH_READ, "prefetch_read(x)", "Hints the CPU to prefetch the cache line of stored value or reference `x` for reading." },
-    { B_PREFETCH_WRITE, "prefetch_write(x)", "Hints the CPU to prefetch the cache line of stored value or reference `x` for writing." },
+    { B_PREFETCH_READ, "prefetch_read(x)\nprefetch_read(x, locality: i64)", "Hints the CPU to prefetch the cache line of stored value or reference `x` for reading (`locality`: `0`=NTA, `1`=T2, `2`=T1, `3`=T0 default)." },
+    { B_PREFETCH_WRITE, "prefetch_write(x)\nprefetch_write(x, locality: i64)", "Hints the CPU to prefetch the cache line of stored value or reference `x` for writing (`locality`: `0`=NTA, `1`=T2, `2`=T1, `3`=T0 default)." },
+    { B_LIKELY, "likely(cond: bool) -> bool", "Branch prediction hint that `cond` is usually true; returns `cond` unchanged." },
+    { B_UNLIKELY, "unlikely(cond: bool) -> bool", "Branch prediction hint that `cond` is usually false; returns `cond` unchanged." },
+    { B_SELECT, "select(cond: bool, a: T, b: T) -> T", "Branchless conditional select (`cmov`): evaluates `a` and `b` and returns `a` if `cond` else `b`." },
+    { B_CPU_PAUSE, "cpu_pause()", "Emits a CPU spin-wait pause hint (`pause` on x86-64, `yield` on ARM64)." },
     { B_MOVE_FROM, "move_from(dst: T[:], src: T[:])", "Copies fixed-size elements from `src` into equal-length slice `dst` with overlap-safe ordering." },
     { B_TO_BYTES, "to_bytes(a) -> u8[>..]\nto_bytes(a, out)", "Builds a framed image of array or slice `a` (a varint byte count then its element region), fresh as `u8[>..]` or appended to growable `u8` array `out`." },
     { B_BYTES_OF, "bytes_of(a) -> const u8[:]", "Returns the element region of array or slice `a` alone as a read-only `const u8[:]` view without copying." },

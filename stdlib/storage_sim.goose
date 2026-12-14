@@ -34,17 +34,9 @@ pure fn io_ok(r: IoResult) -> bool = match r.status {
     _   => false,
 };
 
-// Castagnoli CRC32C (0x82F63B78) used by storage tests and GforkCore WAL/superblock frames.
+// Castagnoli CRC32C (0x82F63B78) unified onto Tier A-Core hardware 3-way SSE4.2+PCLMULQDQ.
 pure fn crc32c_chain(data: const u8[:], prev_crc: u32 = 0) -> u32 {
-    var crc: u32 = ~prev_crc;
-    for b in data {
-        crc ^= b;
-        for _ in 0..8 {
-            let mask: u32 = 0 - (crc & 1);
-            crc = (crc >> 1) ^ (0x82F63B78 & mask);
-        }
-    }
-    return ~crc;
+    return crc32c(data, prev_crc);
 }
 
 // ============================================================================

@@ -50,6 +50,7 @@
 // codegen_render.h, codegen_emit.h and codegen_merge.h; the per-node CgX /
 // CgAny / CgStmt overrides are codegen_nodes.h.
 #pragma once
+#include "type_queries.h"
 
 namespace goose {
 
@@ -1021,6 +1022,21 @@ struct CodeGen {
     int TopIdx(const string &stk);
     string Top(const string &stk);
     string TopW(const string &stk);
+    int64_t ReszElemAlign(TypeExpr *t) {
+        if (!t) return 1;
+        auto arr = IsFrameObj(t) ? FoTailArr(t) : t;
+        return (arr && arr->kind == TY_ARRAY && !IsColsArr(arr)) ? ExplicitTypeAlign(arr->arr->sub) : 1;
+    }
+    void AlignStk(const string &stk, int64_t ea) {
+        if (ea > 1)
+            L(TopW(stk), " = (uint8_t *)(((uintptr_t)", Top(stk), " + ", ea - 1,
+              "u) & ~(uintptr_t)", ea - 1, "u);");
+    }
+    static void AppendAlignTop(string &b, const string &top_expr, int64_t ea) {
+        if (ea > 1)
+            Append(b, "        ", top_expr, " = (uint8_t *)(((uintptr_t)", top_expr,
+                   " + ", ea - 1, "u) & ~(uintptr_t)", ea - 1, "u);\n");
+    }
 
     // Sync points are marked rather than written, because a stack first used
     // after a call still needs that call's reload: the expansion happens once
@@ -1606,7 +1622,8 @@ struct CodeGen {
     string ScopeTop0(int si);
     string DstTop0(size_t i);
     const NrvoDest *NrvoBoundAt(Node *val, const string &stk, const string &lenlv);
-    string ExitStart(Node *val, const string &stk, const string &lenlv, int open0);
+    string ExitStart(Node *val, const string &stk, const string &lenlv, int open0,
+                     TypeExpr *t = nullptr);
     void LandValue(const string &stk, const string &top0, const string &start, TypeExpr *t,
                    const string &lenlv);
     void GenExitValue(Node *val, int si);

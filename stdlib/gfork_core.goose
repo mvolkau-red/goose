@@ -12,7 +12,7 @@
 //     transactional named `_cursors/<group>` with `max_lag_lsn`/`max_lag_ms` bounds, and unpinned
 //     temporal `snap_as_of(lsn)` (never pins Hot/Warm MVCC epochs)
 //   - Native `@spec::model` formal verification (`GforkHybridLogSpec` & `GforkWatchSpec`)
-import std, os, sim, storage_sim, blake3, trace_ir, spec;
+import std, os, sim, dictionary, storage_sim, blake3, trace_ir, spec;
 
 namespace gfork_core;
 
@@ -192,6 +192,7 @@ struct SuperblockData {
     last_crc:       u32  = 0,
     cold_seg_count: u32  = 0,
     cold_next_off:  u64  = 0,
+    schema_ver:     u32  = 1,
 }
 
 fn encode_superblock(sb: const SuperblockData&, segs: const ColdSegDesc[:], page_out: u8[>..]&) -> bool {
@@ -218,10 +219,12 @@ fn encode_superblock(sb: const SuperblockData&, segs: const ColdSegDesc[:], page
         put_u32_le(page_out[..], base + 36, segs[i].rec_count);
         for j in 0..32 { page_out[base + 40 + j] = segs[i].digest[j]; }
     }
+    put_u32_le(page_out[..], 4092, sb.schema_ver);
     var crc = storage_sim::crc32c_chain(page_out[0..56], 0);
     if nsegs > 0 {
         crc = storage_sim::crc32c_chain(page_out[60..60 + nsegs * SB_SEG_BYTES], crc);
     }
+    crc = storage_sim::crc32c_chain(page_out[4092..4096], crc);
     put_u32_le(page_out[..], 56, crc);
     return true;
 }
@@ -241,6 +244,11 @@ fn decode_superblock(page: const u8[:], segs_out: ColdSegDesc[>..]&) -> Superblo
                 if ns > 0 {
                     calc = storage_sim::crc32c_chain(page[60..60 + ns * SB_SEG_BYTES], calc);
                 }
+                calc = storage_sim::crc32c_chain(page[4092..4096], calc);
+                let sver = match page[4092..4096] {
+                    #bits(sv: u32le) => sv,
+                    _ => 1 as u32,
+                };
                 if calc != stored_crc {
                     SuperblockData { .. }
                 } else {
@@ -253,6 +261,7 @@ fn decode_superblock(page: const u8[:], segs_out: ColdSegDesc[>..]&) -> Superblo
                         last_crc: lcrc,
                         cold_seg_count: nsegs,
                         cold_next_off: cnext,
+                        schema_ver: if sver == 0 { 1 } else { sver },
                     }
                 }
             }
@@ -354,6 +363,7 @@ struct CoreConfig {
     n_workers:      i64 = 4,
     max_lag_lsn:    u64 = 256,
     max_lag_ms:     u64 = 30000,
+    schema_ver:     u32 = 1,
 }
 
 struct ByteSpan {
@@ -552,10 +562,10 @@ root struct GforkCore {
     next_seg_id:      u64                        = 1,
     min_retained_lsn: u64                        = 1,
 
-    // Per-worker lock-free SPSC WAL ingestion rings (flat SoA, 0 MPSC contention).
+    // Per-worker lock-free SPSC WAL ingestion rings (#align(128) CachePadded heads/tails, 0 false sharing).
     n_workers:        i64                        = 4,
-    w_heads:          i64[>..]                   = [],
-    w_tails:          i64[>..]                   = [],
+    w_heads:          CachePadded<i64>[>..]      = [],
+    w_tails:          CachePadded<i64>[>..]      = [],
     w_slots:          WalReq[>..]                = [],
     w_arena:          u8[>..]                    = [],
 
@@ -623,8 +633,8 @@ fn init_workers(c: GforkCore&) {
     c.w_tails.clear();
     c.w_slots.clear();
     c.w_arena.clear();
-    c.w_heads.resize(nw, 0);
-    c.w_tails.resize(nw, 0);
+    c.w_heads.resize(nw, CachePadded<i64> { val: 0 });
+    c.w_tails.resize(nw, CachePadded<i64> { val: 0 });
     c.w_slots.resize(nw * WORKER_RING_CAP, WalReq { .. });
 }
 
@@ -669,6 +679,7 @@ fn write_superblock_durable<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         last_crc: c.last_crc,
         cold_seg_count: c.cold_segs.len as! u32,
         cold_next_off: c.cold_next_off,
+        schema_ver: c.cfg.schema_ver,
     };
     var page: u8[>..] = [];
     if !encode_superblock(sb, c.cold_segs[..], page) { return false; }
@@ -734,8 +745,8 @@ fn enqueue_req(c: GforkCore&, worker_id: i64, op: u8, table_id: u8,
     if key.len > 65535 || WAL_REC_HDR + key.len + val.len > PAGE_SIZE - WAL_PAGE_HDR {
         return false;
     }
-    let h = c.w_heads[worker_id];
-    let t = c.w_tails[worker_id];
+    let h = c.w_heads[worker_id].val;
+    let t = c.w_tails[worker_id].val;
     if (t - h) >= WORKER_RING_CAP { return false; }
     let k_off = c.w_arena.len;
     c.w_arena.append(key);
@@ -751,7 +762,7 @@ fn enqueue_req(c: GforkCore&, worker_id: i64, op: u8, table_id: u8,
         v_off: v_off,
         v_len: val.len,
     };
-    c.w_tails[worker_id] = t + 1;
+    c.w_tails[worker_id].val = t + 1;
     return true;
 }
 
@@ -820,13 +831,13 @@ struct CommitResult {
 fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
     var batch: WalReq[>..] = [];
     for wi in 0..c.n_workers {
-        var h = c.w_heads[wi];
-        let t = c.w_tails[wi];
+        var h = c.w_heads[wi].val;
+        let t = c.w_tails[wi].val;
         while h < t {
             batch.push(c.w_slots[wi * WORKER_RING_CAP + (h & (WORKER_RING_CAP - 1))]);
             h += 1;
         }
-        c.w_heads[wi] = t;
+        c.w_heads[wi].val = t;
     }
     if batch.len == 0 {
         return CommitResult { ok: true, count: 0, first_lsn: c.bounds.tail, last_lsn: c.bounds.tail };
@@ -1250,6 +1261,7 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     let sb = if use_a { sba } else { sbb };
 
     c.sb_gen = sb.gen;
+    c.cfg.schema_ver = sb.schema_ver;
     c.cold_segs.clear();
     var max_seg_id: u64 = 0;
     if use_a {

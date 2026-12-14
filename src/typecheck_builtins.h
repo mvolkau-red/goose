@@ -352,7 +352,67 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             args[0]->exprtype = av.type;
             if (!av.lvalue && !IsPlainRef(av.type))
                 Error(c, cat(d.name, " takes a stored value or reference, not a temporary"));
+            c->prefetch_loc = 3;
+            if (args.size() == 2) {
+                Val lv;
+                bool llit = false;
+                set<VarDecl *> visiting;
+                if (!ConstIntValue(args[1], lv, llit, visiting) || lv.ival < 0 || lv.ival > 3)
+                    Error(args[1], cat(d.name, " locality must be a compile-time integer in 0..3 (0=NTA, 1=T2, 2=T1, 3=T0)"));
+                args[1]->exprtype = ast.inttypes[IS_I64];
+                c->prefetch_loc = (int)lv.ival;
+            }
             return VoidVal();
+        }
+        case B_LIKELY:
+        case B_UNLIKELY: {
+            auto raw = CheckV(args[0], ast.booltype);
+            auto av = DecayRef(raw);
+            if (av.type->kind != TY_BOOL)
+                Error(args[0], cat(d.name, " requires a bool condition, got ", TypeStr(av.type)));
+            args[0]->exprtype = raw.type;
+            Val v;
+            v.type = ast.booltype;
+            c->rettypes.push_back(ast.booltype);
+            return v;
+        }
+        case B_CPU_PAUSE:
+            return VoidVal();
+        case B_SELECT: {
+            CheckCond(args[0]);
+            auto raw_a = CheckV(args[1], callresulttype);
+            auto av = DecayRef(raw_a);
+            auto raw_b = CheckV(args[2], av.type->kind == TY_VOID ? callresulttype : av.type);
+            auto bv = DecayRef(raw_b);
+            Val v;
+            TypeExpr *rt = nullptr;
+            bool is_num = (av.type->kind == TY_INT || av.type->kind == TY_FLT) &&
+                          (bv.type->kind == TY_INT || bv.type->kind == TY_FLT);
+            if (is_num) {
+                rt = UnifyNumeric(c, T_COLON, av, bv, av.type, bv.type);
+                v.type = rt;
+                v.Set(nullptr, true);
+                v.writable = true;
+            } else {
+                v = MergeVals(av, true, bv, true, c, true);
+                rt = v.type;
+            }
+            if (!rt || rt->kind == TY_VOID || ClassOf(rt) != SC_FIXED || HoldsLinear(rt) || HasRelRefT(rt))
+                Error(c, cat("select requires fixed-size non-linear values without relative references, got ",
+                             TypeStr(av.type), " and ", TypeStr(bv.type)));
+            if (is_num) {
+                // Preserve checked exprtype for ref-returning calls & Z3 SourceUnsigned widening;
+                // only adapt bare untyped numeric literals.
+                args[1]->exprtype = ((Is<IntLit>(args[1]) && rt->kind == TY_INT) ||
+                                     (Is<FltLit>(args[1]) && rt->kind == TY_FLT)) ? rt : raw_a.type;
+                args[2]->exprtype = ((Is<IntLit>(args[2]) && rt->kind == TY_INT) ||
+                                     (Is<FltLit>(args[2]) && rt->kind == TY_FLT)) ? rt : raw_b.type;
+            } else {
+                args[1]->exprtype = IsPlainRef(raw_a.type) ? raw_a.type : rt;
+                args[2]->exprtype = IsPlainRef(raw_b.type) ? raw_b.type : rt;
+            }
+            c->rettypes.push_back(rt);
+            return TempCopy(v);
         }
         case B_RESUME: return CheckResume(c, args, precv, callresulttype);
         case B_RESULT: return CheckResult(c, args, precv, callresulttype);

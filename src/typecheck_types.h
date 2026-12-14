@@ -191,6 +191,30 @@ GOOSE_IMPL StructInst *TypeCheck::GetStructInst(TypeExpr *t) {
     if (inst->holdslinear && !st->isroot && inst->sclass != SC_FIXED)
         Error(st->line, cat("struct ", st->name, " holds linear values, so it must be fixed-size: "
                             "keep its variable-size fields in a struct of their own"));
+    {
+        bool has_align = false, align_ok = true;
+        auto al = ParseStructAlign(st->notes, &has_align, &align_ok);
+        if (has_align) {
+            if (!align_ok)
+                Error(st->line, cat("#align on struct ", st->name,
+                                    " requires a single power-of-two byte alignment in 1..4096"));
+            if (al > 1 && (st->isroot || st->issoa || inst->sclass != SC_FIXED))
+                Error(st->line, cat("#align(", al, ") on struct ", st->name,
+                                    " is only supported on fixed-size non-root, non-soa structs"));
+        }
+        if (!st->isroot && (st->issoa || inst->sclass != SC_FIXED)) {
+            int lastreal = LastRealField(st->fields);
+            for (size_t i = 0; i < st->fields.size() && i < inst->ftypes.size(); i++) {
+                if (st->fields[i].ispad) continue;
+                auto ft = inst->ftypes[i];
+                bool ok_fo_tail = !st->issoa && inst->frameobj && (int)i == lastreal &&
+                                  ft && ft->kind == TY_ARRAY && ft->arr->akind != A_FIXED;
+                if ((!ok_fo_tail && ContainsExplicitAlign(ft)) || ExplicitTypeAlign(ft) > 1)
+                    Error(st->line, cat("field ", st->fields[i].name, " of struct ", st->name,
+                                        " has explicit #align(N), which is only supported in fixed-size or root structs"));
+            }
+        }
+    }
     inst->validated = true;
     typechain.pop_back();
     EndTypeBuild();
@@ -280,6 +304,9 @@ GOOSE_IMPL void TypeCheck::BuildVariant(EnumInst *inst, size_t vi) {
             Error(en->line, cat("field ", v.fields[i].name, " of variant ", en->name, ".", v.name,
                                 " holds a linear value (", TypeStr(ft), "): an enum's payloads "
                                 "cannot hold linear values; keep it in a struct field"));
+        if (ContainsExplicitAlign(ft))
+            Error(en->line, cat("field ", v.fields[i].name, " of variant ", en->name, ".", v.name,
+                                " has explicit #align(N), which is not supported inside enum variants"));
         auto c = ClassOf(ft);
         if (c == SC_RESIZABLE) {
             if (i + 1 < (int)v.fields.size())
@@ -850,6 +877,9 @@ GOOSE_IMPL void TypeCheck::ValidateType(TypeExpr *t, Line l, int pos) {
                 Error(l, cat("an array of fixed length cannot hold linear values (",
                              TypeStr(t->arr->sub), "): they enter and leave one at a time, by "
                              "push and pop, so use a growable array"));
+            if ((t->arr->akind == A_LIMITED || t->arr->akind == A_VAR) && ExplicitTypeAlign(t->arr->sub) > 1)
+                Error(l, cat("array of explicit #align(N) elements (", TypeStr(t->arr->sub),
+                             ") must be fixed (`T[N]`) or growable (`T[>..]`, `T[>..<]`)"));
             // One is the variable declaring it for its whole life, which
             // answers for its elements where its scope ends.
             if ((pos == VT_RET || pos == VT_PARAM) && HoldsLinear(t->arr->sub))

@@ -81,8 +81,19 @@ R"GSRT(/* Goose values can start at any byte, including scalars reached through 
    aliases keep the underlying C types and their calling conventions. */
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 #define GS_ALIGN1 __attribute__((aligned(1)))
+#define GS_ALIGN_PRE(n)
+#define GS_ALIGN_POST(n) __attribute__((aligned(n)))
+#define GS_ASSUME_ALIGNED(p, n) __builtin_assume_aligned((p), (n))
+#elif defined(_MSC_VER)
+#define GS_ALIGN1
+#define GS_ALIGN_PRE(n) __declspec(align(n))
+#define GS_ALIGN_POST(n)
+#define GS_ASSUME_ALIGNED(p, n) (p)
 #else
 #define GS_ALIGN1
+#define GS_ALIGN_PRE(n)
+#define GS_ALIGN_POST(n)
+#define GS_ASSUME_ALIGNED(p, n) (p)
 #endif
 typedef int16_t gs_i16 GS_ALIGN1;
 typedef int32_t gs_i32 GS_ALIGN1;
@@ -178,20 +189,30 @@ R"GSRT(#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 #define GS_COLD __attribute__((cold))
 #define GS_LIKELY(x) __builtin_expect(!!(x), 1)
 #define GS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_unpredictable)
+#define GS_UNPREDICTABLE(x) __builtin_unpredictable(!!(x))
+#endif
+#endif
+#ifndef GS_UNPREDICTABLE
+#define GS_UNPREDICTABLE(x) (!!(x))
+#endif
 #elif defined(_MSC_VER)
 #define GS_NORETURN __declspec(noreturn)
 #define GS_NOINLINE __declspec(noinline)
 #define GS_HOT
 #define GS_COLD
-#define GS_LIKELY(x) (x)
-#define GS_UNLIKELY(x) (x)
+#define GS_LIKELY(x) (!!(x))
+#define GS_UNLIKELY(x) (!!(x))
+#define GS_UNPREDICTABLE(x) (!!(x))
 #else
 #define GS_NORETURN __attribute__((noreturn))
 #define GS_NOINLINE __attribute__((noinline))
 #define GS_HOT
 #define GS_COLD
-#define GS_LIKELY(x) (x)
-#define GS_UNLIKELY(x) (x)
+#define GS_LIKELY(x) (!!(x))
+#define GS_UNLIKELY(x) (!!(x))
+#define GS_UNPREDICTABLE(x) (!!(x))
 #endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
@@ -412,9 +433,9 @@ R"GSRT(#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || 
 #define GS_SIMD 0
 #endif
 #if GS_SIMD >= 1
-#define GS_SIMD_TARGET1 __attribute__((target("avx2,fma,bmi,bmi2,lzcnt,popcnt")))
+#define GS_SIMD_TARGET1 __attribute__((target("avx2,fma,bmi,bmi2,lzcnt,popcnt,sse4.2,pclmul")))
 #define GS_SIMD_TARGET2 \
-    __attribute__((target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma,bmi,bmi2,lzcnt,popcnt")))
+    __attribute__((target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma,bmi,bmi2,lzcnt,popcnt,sse4.2,pclmul")))
 
 )GSRT"
 R"GSRT(static inline void gs_cpuid(uint32_t leaf, uint32_t r[4]) {
@@ -429,9 +450,9 @@ static inline int gs_simd_detect(void) {
     gs_cpuid(0, r);
     if (r[0] < 7) return 0;
     gs_cpuid(1, r);
-    /* OSXSAVE, AVX, POPCNT, FMA. */
-    if ((r[2] & (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12)) !=
-        (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12))
+    /* OSXSAVE, AVX, POPCNT, FMA, SSE4.2, PCLMULQDQ (required by GS_SIMD_TARGET1/2). */
+    if ((r[2] & (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12 | 1u << 20 | 1u << 1)) !=
+        (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12 | 1u << 20 | 1u << 1))
         return 0;
     __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(xhi) : "c"(0));
     (void)xhi;
@@ -1286,11 +1307,18 @@ static void *gs_bionic_aligned_alloc(size_t align, size_t size) {
 #endif
 
 )GSRT"
-R"GSRT(static void *gs_aligned_calloc(size_t n) {
+R"GSRT(#if defined(_MSC_VER)
+#define GS_ALIGNOF(T) __alignof(T)
+#else
+#define GS_ALIGNOF(T) __alignof__(T)
+#endif
+
+)GSRT"
+R"GSRT(static GS_INLINE void *gs_aligned_calloc_n(size_t n, size_t align) {
   /* On Mac cache line is 128-byte size. On x86 64 bytes is the
    * line size, but Intel's spatial prefetcher fetches pairs of lines, so
-   * 128‑byte alignment is the safe default for hot per‑thread data. */
-  size_t line = 128;
+   * 128-byte alignment is the safe default for hot per-thread data. */
+  size_t line = align > 128 ? align : 128;
   /* Whole lines: aligned_alloc's C11 contract wants a size multiple of
      the alignment, and whole lines keep the chunk's last line its own
      whatever the allocator packs beside it. */
@@ -1304,6 +1332,11 @@ R"GSRT(static void *gs_aligned_calloc(size_t n) {
     if (!raw) { return NULL; }
     memset(raw, 0, size);
     return raw;
+}
+
+)GSRT"
+R"GSRT(static GS_INLINE void *gs_aligned_calloc(size_t n) {
+    return gs_aligned_calloc_n(n, 128);
 }
 
 )GSRT"
@@ -1572,23 +1605,42 @@ GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t 
 GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set);
 
 )GSRT"
-R"GSRT(/* Cache-line prefetch hints behind prefetch_read / prefetch_write. */
-static inline void gs_prefetch_read(const void *p) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
-    __builtin_prefetch(p, 0, 3);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    _mm_prefetch((const char *)p, _MM_HINT_T0);
-#else
-    (void)p;
+R"GSRT(#if defined(_MSC_VER) && !defined(__TINYC__)
+#include <intrin.h>
 #endif
-}
-static inline void gs_prefetch_write(const void *p) {
+
+)GSRT"
+R"GSRT(/* Hardware 3-way SSE4.2+PCLMULQDQ / ARM64 / portable Castagnoli CRC32C and
+   non-temporal streaming memory copy (runtime_impl.h). */
+GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
+GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
+
+)GSRT"
+R"GSRT(/* Cache-line prefetch hints behind prefetch_read / prefetch_write (locality 0=NTA..3=T0). */
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
-    __builtin_prefetch(p, 1, 3);
+#define GS_PREFETCH_READ(p, loc)  __builtin_prefetch((p), 0, (loc))
+#define GS_PREFETCH_WRITE(p, loc) __builtin_prefetch((p), 1, (loc))
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#define GS_PREFETCH_READ(p, loc)  _mm_prefetch((const char *)(p), (loc) == 0 ? _MM_HINT_NTA : ((loc) == 1 ? _MM_HINT_T2 : ((loc) == 2 ? _MM_HINT_T1 : _MM_HINT_T0)))
+#define GS_PREFETCH_WRITE(p, loc) _mm_prefetch((const char *)(p), (loc) == 0 ? _MM_HINT_NTA : ((loc) == 1 ? _MM_HINT_T2 : ((loc) == 2 ? _MM_HINT_T1 : _MM_HINT_T0)))
 #else
-    (void)p;
+#define GS_PREFETCH_READ(p, loc)  ((void)(p), (void)(loc))
+#define GS_PREFETCH_WRITE(p, loc) ((void)(p), (void)(loc))
+#endif
+
+)GSRT"
+R"GSRT(/* CPU spin-wait hint behind cpu_pause(): avoids memory-order pipeline nukes. */
+static GS_INLINE void gs_cpu_pause(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_ia32_pause();
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    (void)0;
 #endif
 }
 
@@ -2500,14 +2552,14 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int wri
     for (int64_t k = 0; k < n; k++) total += sz[k];
     int64_t slack = n * (4096 + 8);
     if (e - at <= slack + total) gs_stack_overflow(at);
-    /* A multiple of 64 rows, so every column starts 64-byte cache-line aligned
+    /* A multiple of 128 rows, so every column starts 128-byte aligned
        (even 1-byte columns; the region's end is page-aligned and step is a
-       multiple of 64), and the words at base - 8k are 8-byte aligned. */
-    int64_t rows = (int64_t)((e - at) - slack) / total & ~(int64_t)63;
+       multiple of 128 for all 1..32 columns), matching GS_ASSUME_ALIGNED(p, 128). */
+    int64_t rows = (int64_t)((e - at) - slack) / total & ~(int64_t)127;
     if (!rows) gs_stack_overflow(at);
     uint8_t *c[GS_MAX_COLS];
-    uintptr_t step = (uintptr_t)(4096 / n) & ~(uintptr_t)63, rlast = 0;
-    uint8_t *pos = e;
+    uintptr_t step = (uintptr_t)(4096 / n) & ~(uintptr_t)127, rlast = 0;
+    uint8_t *pos = (uint8_t *)((uintptr_t)e & ~(uintptr_t)127);
     for (int64_t k = n - 1; k >= 0; k--) {
         pos -= rows * sz[k];
         if (k == n - 1) {
@@ -3235,6 +3287,11 @@ static int64_t gs_scan_pair_bytes(const uint8_t *p, int64_t np, const gs_byteset
 }
 
 )GSRT"
+R"GSRT(static volatile int gs_hw_inited;
+static void gs_crc32c_tbl_init(void);
+static void gs_hw_ensure_init(void);
+
+)GSRT"
 R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #define GS_SCAN_SSE2 1
 #include <immintrin.h>
@@ -3247,11 +3304,15 @@ R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 /* clang and gcc compile pshufb/vpshufb only into a function that asks for them. */
 #define GS_SSSE3 __attribute__((target("ssse3")))
 #define GS_AVX2  __attribute__((target("avx2")))
+#define GS_SSE42 __attribute__((target("sse4.2")))
+#define GS_CRC_PCLMUL __attribute__((target("sse4.2,pclmul")))
 #define gs_ctz32(x) __builtin_ctz(x)
 #elif defined(_MSC_VER)
 /* Prevent MSVC /O2 from inlining and hoisting SSSE3/AVX2 instructions above CPUID guards. */
 #define GS_SSSE3 __declspec(noinline)
 #define GS_AVX2  __declspec(noinline)
+#define GS_SSE42 __declspec(noinline)
+#define GS_CRC_PCLMUL __declspec(noinline)
 static int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
@@ -3260,6 +3321,8 @@ static int gs_ctz32(unsigned x) {
 #else
 #define GS_SSSE3
 #define GS_AVX2
+#define GS_SSE42
+#define GS_CRC_PCLMUL
 static int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
@@ -3270,6 +3333,8 @@ static int gs_ctz32(unsigned x) {
 )GSRT"
 R"GSRT(static int gs_cpu_ssse3;
 static int gs_cpu_avx2;
+static int gs_cpu_sse42;
+static int gs_cpu_pclmul;
 
 )GSRT"
 R"GSRT(static void gs_scan_init(void) {
@@ -3279,6 +3344,8 @@ R"GSRT(static void gs_scan_init(void) {
     int maxleaf = r[0];
     __cpuid(r, 1);
     gs_cpu_ssse3 = (r[2] >> 9) & 1;
+    gs_cpu_sse42 = (r[2] >> 20) & 1;
+    gs_cpu_pclmul = (r[2] >> 1) & 1;
     gs_cpu_avx2 = 0;
     if (maxleaf >= 7 && (((unsigned)r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -3294,10 +3361,13 @@ R"GSRT(static void gs_scan_init(void) {
         }
     }
 #else
-    unsigned a, b, c, d;
-    gs_cpu_ssse3 = __get_cpuid(1, &a, &b, &c, &d) && ((c >> 9) & 1);
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    int has_leaf1 = __get_cpuid(1, &a, &b, &c, &d);
+    gs_cpu_ssse3 = has_leaf1 && ((c >> 9) & 1);
+    gs_cpu_sse42 = has_leaf1 && ((c >> 20) & 1);
+    gs_cpu_pclmul = has_leaf1 && ((c >> 1) & 1);
     gs_cpu_avx2 = 0;
-    if (__get_cpuid_max(0, 0) >= 7 && __get_cpuid(1, &a, &b, &c, &d) &&
+    if (has_leaf1 && __get_cpuid_max(0, 0) >= 7 &&
         ((c & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
         uint32_t xlo, xhi;
         __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
@@ -3789,7 +3859,7 @@ R"GSRT(GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t
     /* An executable's main has already raised the limit; a C host of a
        --shared library has not. Record the bounds as they stand. */
     gs_native_stack_init();
-    gs_scan_init();
+    gs_hw_ensure_init();
 }
 
 )GSRT"
@@ -4271,6 +4341,261 @@ GS_API void gs_err_bytes(const uint8_t *p, int64_t len) { fwrite(p, 1, (size_t)l
 R"GSRT(/* Host-side per-thread program state for TinyCC JIT / separate-runtime builds. */
 static GS_TLS gs_prog_tls gs_prog_tls_slot;
 GS_API gs_prog_tls *gs_tls_state(void) { return &gs_prog_tls_slot; }
+
+)GSRT"
+R"GSRT(/* Hardware 3-way interleaved SSE4.2 crc32q + PCLMULQDQ combine (plus ARM64 ACLE
+   __crc32cd and race-free slice-by-4 Castagnoli fallback). */
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__TINYC__)
+#include <arm_acle.h>
+#endif
+
+)GSRT"
+R"GSRT(static uint32_t gs_crc32c_tbl[4][256];
+
+)GSRT"
+R"GSRT(static void gs_crc32c_tbl_init(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
+        gs_crc32c_tbl[0][i] = c;
+    }
+    for (int t = 1; t < 4; t++) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t v = gs_crc32c_tbl[t - 1][i];
+            gs_crc32c_tbl[t][i] = gs_crc32c_tbl[0][v & 0xFFu] ^ (v >> 8);
+        }
+    }
+}
+
+)GSRT"
+R"GSRT(/* Race-free one-time init for both gs_rt_start() and callers before it (e.g. --shared libs). */
+static void gs_hw_ensure_init(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    if (GS_LIKELY(__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) == 2)) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&gs_hw_inited, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gs_scan_init();
+        gs_crc32c_tbl_init();
+        __atomic_store_n(&gs_hw_inited, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
+    }
+#elif defined(_MSC_VER)
+    if (GS_LIKELY(_InterlockedOr((volatile long *)&gs_hw_inited, 0) == 2)) return;
+    if (_InterlockedCompareExchange((volatile long *)&gs_hw_inited, 1, 0) == 0) {
+        gs_scan_init();
+        gs_crc32c_tbl_init();
+        _InterlockedExchange((volatile long *)&gs_hw_inited, 2);
+    } else {
+        while (_InterlockedOr((volatile long *)&gs_hw_inited, 0) != 2) gs_cpu_pause();
+    }
+#else
+    if (!gs_hw_inited) {
+        gs_scan_init();
+        gs_crc32c_tbl_init();
+        gs_hw_inited = 2;
+    }
+#endif
+}
+
+)GSRT"
+R"GSRT(static uint32_t gs_crc32c_sw(uint32_t crc, const uint8_t *p, int64_t n) {
+    int64_t i = 0;
+    while (i + 4 <= n) {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        w = __builtin_bswap32(w);
+#endif
+        w ^= crc;
+        crc = gs_crc32c_tbl[3][w & 0xFFu]
+            ^ gs_crc32c_tbl[2][(w >> 8) & 0xFFu]
+            ^ gs_crc32c_tbl[1][(w >> 16) & 0xFFu]
+            ^ gs_crc32c_tbl[0][(w >> 24) & 0xFFu];
+        i += 4;
+    }
+    while (i < n) {
+        crc = gs_crc32c_tbl[0][(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+        i++;
+    }
+    return crc;
+}
+
+)GSRT"
+R"GSRT(#if defined(GS_SCAN_SSE2)
+static GS_SSE42 uint32_t gs_crc32c_sse42_1way(uint32_t crc, const uint8_t *p, int64_t n) {
+    uint64_t c = crc;
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        c = _mm_crc32_u64(c, w);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        c = _mm_crc32_u8((uint32_t)c, *p++);
+        n--;
+    }
+    return (uint32_t)c;
+}
+
+)GSRT"
+R"GSRT(#if defined(__GNUC__) || defined(__clang__)
+static GS_CRC_PCLMUL GS_INLINE uint64_t gs_crc32c_3way_block(
+#else
+static GS_INLINE uint64_t gs_crc32c_3way_block(
+#endif
+    uint64_t c0, const uint8_t *p, int blk, uint64_t k_long, uint64_t k_short) {
+    uint64_t c1 = 0, c2 = 0;
+    const uint8_t *p1 = p + blk, *p2 = p + 2 * blk;
+    for (int i = 0; i < blk; i += 8) {
+        uint64_t w0, w1, w2;
+        memcpy(&w0, p + i, 8);
+        memcpy(&w1, p1 + i, 8);
+        memcpy(&w2, p2 + i, 8);
+        c0 = _mm_crc32_u64(c0, w0);
+        c1 = _mm_crc32_u64(c1, w1);
+        c2 = _mm_crc32_u64(c2, w2);
+    }
+    uint64_t m0 = (uint64_t)_mm_cvtsi128_si64(
+        _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c0), _mm_cvtsi64_si128((long long)k_long), 0x00));
+    uint64_t m1 = (uint64_t)_mm_cvtsi128_si64(
+        _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c1), _mm_cvtsi64_si128((long long)k_short), 0x00));
+    return _mm_crc32_u64(0, m0) ^ _mm_crc32_u64(0, m1) ^ c2;
+}
+
+)GSRT"
+R"GSRT(static GS_CRC_PCLMUL uint32_t gs_crc32c_sse42_3way(uint32_t crc, const uint8_t *p, int64_t n) {
+    uint64_t c = crc;
+    while (n >= 3072) {
+        c = gs_crc32c_3way_block(c, p, 1024, 0x1a0f717c4ULL, 0x170076faULL);
+        p += 3072;
+        n -= 3072;
+    }
+    while (n >= 768) {
+        c = gs_crc32c_3way_block(c, p, 256, 0xdd7e3b0cULL, 0xb9e02b86ULL);
+        p += 768;
+        n -= 768;
+    }
+    return gs_crc32c_sse42_1way((uint32_t)c, p, n);
+}
+
+)GSRT"
+R"GSRT(static GS_AVX2 void gs_copy_nt_avx2(uint8_t *dst, const uint8_t *src, int64_t n) {
+    uintptr_t mis = (-(uintptr_t)dst) & 31u;
+    if (mis) {
+        memcpy(dst, src, (size_t)mis);
+        dst += mis;
+        src += mis;
+        n -= (int64_t)mis;
+    }
+    while (n >= 128) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + 32));
+        __m256i v2 = _mm256_loadu_si256((const __m256i *)(src + 64));
+        __m256i v3 = _mm256_loadu_si256((const __m256i *)(src + 96));
+        _mm256_stream_si256((__m256i *)(dst + 0), v0);
+        _mm256_stream_si256((__m256i *)(dst + 32), v1);
+        _mm256_stream_si256((__m256i *)(dst + 64), v2);
+        _mm256_stream_si256((__m256i *)(dst + 96), v3);
+        dst += 128;
+        src += 128;
+        n -= 128;
+    }
+    while (n >= 32) {
+        _mm256_stream_si256((__m256i *)dst, _mm256_loadu_si256((const __m256i *)src));
+        dst += 32;
+        src += 32;
+        n -= 32;
+    }
+    _mm_sfence();
+    if (n > 0) memcpy(dst, src, (size_t)n);
+}
+
+)GSRT"
+R"GSRT(static void gs_copy_nt_sse2(uint8_t *dst, const uint8_t *src, int64_t n) {
+    uintptr_t mis = (-(uintptr_t)dst) & 15u;
+    if (mis) {
+        memcpy(dst, src, (size_t)mis);
+        dst += mis;
+        src += mis;
+        n -= (int64_t)mis;
+    }
+    while (n >= 64) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(src + 0));
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(src + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(src + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *)(src + 48));
+        _mm_stream_si128((__m128i *)(dst + 0), v0);
+        _mm_stream_si128((__m128i *)(dst + 16), v1);
+        _mm_stream_si128((__m128i *)(dst + 32), v2);
+        _mm_stream_si128((__m128i *)(dst + 48), v3);
+        dst += 64;
+        src += 64;
+        n -= 64;
+    }
+    while (n >= 16) {
+        _mm_stream_si128((__m128i *)dst, _mm_loadu_si128((const __m128i *)src));
+        dst += 16;
+        src += 16;
+        n -= 16;
+    }
+    _mm_sfence();
+    if (n > 0) memcpy(dst, src, (size_t)n);
+}
+#endif
+
+)GSRT"
+R"GSRT(GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n) {
+    if (n <= 0) return init_crc;
+    gs_hw_ensure_init();
+    uint32_t c = ~init_crc;
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_sse42) {
+        c = (gs_cpu_pclmul && n >= 768) ? gs_crc32c_sse42_3way(c, p, n)
+                                        : gs_crc32c_sse42_1way(c, p, n);
+        return ~c;
+    }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__TINYC__)
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        w = __builtin_bswap64(w);
+#endif
+        c = __crc32cd(c, w);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        c = __crc32cb(c, *p++);
+        n--;
+    }
+    return ~c;
+#endif
+    return ~gs_crc32c_sw(c, p, n);
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n) {
+    if (n <= 0 || dst == src) return;
+    gs_hw_ensure_init();
+    /* Fall back to memmove on small or overlapping spans for total memory safety. */
+    uintptr_t du = (uintptr_t)dst, su = (uintptr_t)src, un = (uintptr_t)n;
+    if (n < 128 || (du >= su && du - su < un) || (su > du && su - du < un)) {
+        memmove(dst, src, (size_t)n);
+        return;
+    }
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_avx2) {
+        gs_copy_nt_avx2(dst, src, n);
+        return;
+    }
+    gs_copy_nt_sse2(dst, src, n);
+#else
+    memcpy(dst, src, (size_t)n);
+#endif
+}
 )GSRT"
     ) },
     { "runtime_threads.h", string_view(
@@ -5143,13 +5468,6 @@ static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { __atomic_sto
 static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
 static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-static inline void gs_cpu_pause(void) {
-    #if defined(__x86_64__) || defined(__i386__)
-        __asm__ __volatile__("pause" ::: "memory");
-    #elif defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-    #endif
-}
 #elif defined(_MSC_VER) && !defined(__TINYC__)
 #define GS_PAR_ATOMIC 1
 static inline int64_t gs_at_load64(const volatile int64_t *p) { return InterlockedOr64((volatile LONG64 *)p, 0); }
@@ -5160,10 +5478,8 @@ static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { InterlockedE
 static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return (int32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d); }
 static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return (uint32_t)InterlockedOr((volatile LONG *)p, 0); }
 static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
-static inline void gs_cpu_pause(void) { YieldProcessor(); }
 #else
 #define GS_PAR_ATOMIC 0
-static inline void gs_cpu_pause(void) {}
 #endif
 
 )GSRT"
@@ -5573,22 +5889,22 @@ static float gs_sqrtf(float x) { return sqrtf(x); }
 )GSRT"
 R"GSRT(/* binary's float reads and writes (stdlib/binary.goose): a value from its
    bits and back, which memcpy keeps exactly, NaN payloads included. */
-static float gs_f32_from_bits(uint32_t bits) {
+static GS_INLINE float gs_f32_from_bits(uint32_t bits) {
     float x;
     memcpy(&x, &bits, sizeof x);
     return x;
 }
-static double gs_f64_from_bits(uint64_t bits) {
+static GS_INLINE double gs_f64_from_bits(uint64_t bits) {
     double x;
     memcpy(&x, &bits, sizeof x);
     return x;
 }
-static uint32_t gs_f32_to_bits(float x) {
+static GS_INLINE uint32_t gs_f32_to_bits(float x) {
     uint32_t bits;
     memcpy(&bits, &x, sizeof bits);
     return bits;
 }
-static uint64_t gs_f64_to_bits(double x) {
+static GS_INLINE uint64_t gs_f64_to_bits(double x) {
     uint64_t bits;
     memcpy(&bits, &x, sizeof bits);
     return bits;
@@ -5779,7 +6095,7 @@ R"GSRT(/* std's popcount, clz and ctz (64 for zero): the instruction where the C
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
-static int64_t gs_popcount(uint64_t x) {
+static GS_INLINE int64_t gs_popcount(uint64_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_popcountll(x);
 #elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX__)
@@ -5792,7 +6108,7 @@ static int64_t gs_popcount(uint64_t x) {
     return (int64_t)((x * 0x0101010101010101ULL) >> 56);
 #endif
 }
-static int64_t gs_clz(uint64_t x) {
+static GS_INLINE int64_t gs_clz(uint64_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return x ? __builtin_clzll(x) : 64;
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
@@ -5808,7 +6124,7 @@ static int64_t gs_clz(uint64_t x) {
     return n;
 #endif
 }
-static int64_t gs_ctz(uint64_t x) {
+static GS_INLINE int64_t gs_ctz(uint64_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return x ? __builtin_ctzll(x) : 64;
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
@@ -5828,7 +6144,7 @@ static int64_t gs_ctz(uint64_t x) {
    arm64, mul on x86-64) through the divisions' gs_mulhi_u64 where the C
    compiler has 128-bit products, and four 32-bit products elsewhere
    (TinyCC). */
-static uint64_t gs_mul_hi(uint64_t a, uint64_t b) {
+static GS_INLINE uint64_t gs_mul_hi(uint64_t a, uint64_t b) {
 #if GS_HAVE_U128
     return gs_mulhi_u64(a, b);
 #else
@@ -5847,7 +6163,7 @@ R"GSRT(/* std's mul_wide: the 128-bit product of a and b, its low half through l
    curves 5-9% faster than with the halves apart. GCC 9 made slower code of
    it than of the high half from gs_mul_hi and the low one from a * b, which
    older GCCs keep. */
-static uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
+static GS_INLINE uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
 #if (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 14)) && defined(__SIZEOF_INT128__)
     unsigned __int128 p = (unsigned __int128)a * b;
     *lo = (uint64_t)p;
@@ -5866,7 +6182,7 @@ static uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
 R"GSRT(/* std's load_le64 and load_le32: the bytes at s.data + i as one little-endian
    word, one unaligned load (memcpy, which C compilers fold). The caller has
    checked that they lie inside the slice. */
-static uint64_t gs_load_le64(sl_u8 s, int64_t i) {
+static GS_INLINE uint64_t gs_load_le64(sl_u8 s, int64_t i) {
     uint64_t v;
     memcpy(&v, s.data + i, 8);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -5874,13 +6190,43 @@ static uint64_t gs_load_le64(sl_u8 s, int64_t i) {
 #endif
     return v;
 }
-static uint64_t gs_load_le32(sl_u8 s, int64_t i) {
+static GS_INLINE uint64_t gs_load_le32(sl_u8 s, int64_t i) {
     uint32_t v;
     memcpy(&v, s.data + i, 4);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     v = __builtin_bswap32(v);
 #endif
     return v;
+}
+
+)GSRT"
+R"GSRT(static GS_INLINE uint32_t gs_crc32c_hw(uint32_t init_crc, sl_u8 s) {
+    return gs_crc32c_bytes(init_crc, s.data, s.len);
+}
+static GS_INLINE void gs_copy_nt(sl_u8 dst, sl_u8 src) {
+    int64_t n = dst.len < src.len ? dst.len : src.len;
+    if (n > 0) gs_copy_nt_bytes(dst.data, src.data, n);
+}
+/* Genuine acquire/release 64-bit atomics backing std::AtomicSnap<T> (lock-free MVCC swap). */
+static GS_INLINE uint64_t gs_atomic_load_u64(const void *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return __atomic_load_n((const volatile uint64_t *)p, __ATOMIC_ACQUIRE);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    return (uint64_t)_InterlockedOr64((volatile __int64 *)p, 0);
+#else
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+#endif
+}
+static GS_INLINE void gs_atomic_store_u64(void *p, uint64_t v) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __atomic_store_n((volatile uint64_t *)p, v, __ATOMIC_RELEASE);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    (void)_InterlockedExchange64((volatile __int64 *)p, (__int64)v);
+#else
+    memcpy(p, &v, 8);
+#endif
 }
 
 )GSRT"
@@ -5899,11 +6245,11 @@ GS_API uint8_t gs_valid_utf8(sl_u8 s);
 )GSRT"
 R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #include <emmintrin.h>
-static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
+static GS_INLINE uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
     __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
     return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)b)));
 }
-static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
+static GS_INLINE uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
     __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
     return (uint32_t)_mm_movemask_epi8(g);
 }
@@ -5985,7 +6331,7 @@ R"GSRT(/* std's add_carry and sub_borrow: a + b + c with its carry out through k
 #include <intrin.h>
 #define GS_ADDC_MSVC 1
 #endif
-static uint64_t gs_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
+static GS_INLINE uint64_t gs_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
     c = c != 0;
 #if defined(GS_ADDC_BUILTIN)
     unsigned long long co;
@@ -6005,7 +6351,7 @@ static uint64_t gs_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
 }
 
 )GSRT"
-R"GSRT(static uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
+R"GSRT(static GS_INLINE uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) {
     c = c != 0;
 #if defined(GS_ADDC_BUILTIN)
     unsigned long long bo;
@@ -6029,7 +6375,7 @@ R"GSRT(/* std's rotl, rotr and byte_swap, so each is one instruction rather than
    and clang's byte-swap builtins, and the rotate idiom both GCC and clang
    turn into rol/ror. Under TinyCC they are plain shifts. The count is taken
    modulo the width, so a negative one turns the other way. */
-static uint32_t gs_rotl32(uint32_t x, int64_t n) {
+static GS_INLINE uint32_t gs_rotl32(uint32_t x, int64_t n) {
 #if defined(_MSC_VER) && !defined(__clang__)
     return _rotl(x, (int)(n & 31));
 #else
@@ -6037,7 +6383,7 @@ static uint32_t gs_rotl32(uint32_t x, int64_t n) {
     return (x << s) | (x >> (-s & 31));
 #endif
 }
-static uint64_t gs_rotl64(uint64_t x, int64_t n) {
+static GS_INLINE uint64_t gs_rotl64(uint64_t x, int64_t n) {
 #if defined(_MSC_VER) && !defined(__clang__)
     return _rotl64(x, (int)(n & 63));
 #else
@@ -6045,7 +6391,7 @@ static uint64_t gs_rotl64(uint64_t x, int64_t n) {
     return (x << s) | (x >> (-s & 63));
 #endif
 }
-static uint32_t gs_rotr32(uint32_t x, int64_t n) {
+static GS_INLINE uint32_t gs_rotr32(uint32_t x, int64_t n) {
 #if defined(_MSC_VER) && !defined(__clang__)
     return _rotr(x, (int)(n & 31));
 #else
@@ -6053,7 +6399,7 @@ static uint32_t gs_rotr32(uint32_t x, int64_t n) {
     return (x >> s) | (x << (-s & 31));
 #endif
 }
-static uint64_t gs_rotr64(uint64_t x, int64_t n) {
+static GS_INLINE uint64_t gs_rotr64(uint64_t x, int64_t n) {
 #if defined(_MSC_VER) && !defined(__clang__)
     return _rotr64(x, (int)(n & 63));
 #else
@@ -6061,7 +6407,7 @@ static uint64_t gs_rotr64(uint64_t x, int64_t n) {
     return (x >> s) | (x << (-s & 63));
 #endif
 }
-static uint16_t gs_byte_swap16(uint16_t x) {
+static GS_INLINE uint16_t gs_byte_swap16(uint16_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_bswap16(x);
 #elif defined(_MSC_VER)
@@ -6070,7 +6416,7 @@ static uint16_t gs_byte_swap16(uint16_t x) {
     return (uint16_t)((x << 8) | (x >> 8));
 #endif
 }
-static uint32_t gs_byte_swap32(uint32_t x) {
+static GS_INLINE uint32_t gs_byte_swap32(uint32_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_bswap32(x);
 #elif defined(_MSC_VER)
@@ -6079,7 +6425,7 @@ static uint32_t gs_byte_swap32(uint32_t x) {
     return (x << 24) | ((x & 0xFF00) << 8) | ((x >> 8) & 0xFF00) | (x >> 24);
 #endif
 }
-static uint64_t gs_byte_swap64(uint64_t x) {
+static GS_INLINE uint64_t gs_byte_swap64(uint64_t x) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_bswap64(x);
 #elif defined(_MSC_VER)

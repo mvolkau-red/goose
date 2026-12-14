@@ -596,6 +596,7 @@ GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
         switch (query) {
             case Q_SAME: return "same";
             case Q_HOLDS_LINEAR: return "holds_linear";
+            case Q_HOLDS_NOTE: return "holds_note";
             case Q_HAS_DEFAULT: return "has_default";
             case Q_HAS_NOTE: return "has_note";
             case Q_NOTE_ARG: return "note_arg";
@@ -617,7 +618,7 @@ GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
     Append(s, qname(), "<");
     if (query == Q_HAS_DEFAULT) {
         s += name;
-    } else if (query == Q_HAS_NOTE || query == Q_NOTE_ARG) {
+    } else if (query == Q_HAS_NOTE || query == Q_NOTE_ARG || query == Q_HOLDS_NOTE) {
         if (!types.empty()) types[0]->Dump(s);
         else s += name;
         s += ", ";

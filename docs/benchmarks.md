@@ -1,6 +1,6 @@
 # Gfork Performance & Benchmark Ledger
 
-> **Status**: Authoritative cross-subsystem performance tracker through **Phase 31D** (`HEAD` synced with upstream `aardappel/goose` `a8de9df3`).
+> **Status**: Authoritative cross-subsystem performance tracker through **Stage 34A2 ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `a8de9df3`).
 > **Standing Maintenance Rule**: Whenever a phase affects runtime speed, throughput, latency, memory (RSS), binary size, or compile/verification speed, this document **and** PR #1 **must** be updated in the same commit with **both absolute measurements AND exact win/loss factors (`×` / `%`)** on quiet, uncontended runs.
 > **Companion Guides**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Phases 31–36 Roadmap](design/followup_plan_phases31_plus.md)
 
@@ -118,6 +118,9 @@ All kernels written in pure Goose (`#gpu::kernel` / Z3 `@monoid`), statically pr
 | **AVX2 `search.goose` — CSV (`LUT_CSV`, 16 MiB)** | P0 `scan_tape`: 3.10 GB/s *(pre-P0: 1.50)* | Win Clang: **13.5 GB/s** · WSL2 GCC: **7.93 GB/s** | **4.36×** vs P0 (**9.01×** vs pre-P0) | 32 B AVX2 `gs_scan_mask64_tables_avx2` wired into `stdlib/csv.goose` |
 | **`base64::{encode,decode}_url`** | 71 ms *(2-pass + temp allocs)* | **20 ms** *(0 temp allocs)* | **3.55×** (-71.8%) | Single-pass `simd fn` with RFC 4648 §3.5 canonical trailing-bit check |
 | **`std::parse_uint`** *(+ `parse_int` / `parse_flt`)* | 81 ms *(9 / 11 ms)* | **32 ms** *(7 / 9 ms; raw ~5.3 GB/s)* | **2.53×** *(1.29× / 1.22×)* | Shared SWAR 8-digit `parse_dec_u64` + Eisel–Lemire `gs_f64_from_bits` |
+| **`crc32c` 64 KiB (`stdlib/crc32.goose`, Stage 34A2 Tier A-Core)** | Scalar Castagnoli: 125–244 MB/s *(JIT: 41.6 MB/s)* | Win Clang: **31.21 GB/s** · WSL2 GCC: **30.03 GB/s** · Win JIT: **31.80 GB/s** | **128–131×** Win · **239×** WSL2 · **765×** JIT | 3-way interleaved SSE4.2 `crc32q` + `pclmulqdq` fold (`gs_crc32c_bytes`), unified across `GforkCore` WAL/superblock & `gfork_vsr` |
+| **`blake3` 64 KiB (`stdlib/blake3.goose`, Stage 34A1)** | Pure scalar Goose | WSL2 GCC: **1,014–1,196 MB/s** · Win Clang: **481 MB/s** | **8-way AVX2** | Pure-Goose `simd fn compress_block_8x`, bit-exact on all 11 official BLAKE3 v1.0 vectors |
+| **`GforkCore` 128-op WAL + Cold Flush (`phase34a2_verify`, median-of-7)** | — | Win Clang: **0.075–0.078 ms** · WSL2 GCC: **0.084 ms** | — | Hardware 3-way `crc32c`, `#align(128)` `CachePadded<i64>` SPSC rings, `#bits` WAL codec, BLAKE3-256 Cold segment |
 | **`byte_mask64` / `from_byte_set` / `bits::count`** | Scalar / non-POPCNT | **3.95 GB/s** · **~10.8 GB/s** | **6.43×** (`from_byte_set`) · **3.45×** (`bits::count`) | `-march=x86-64-v2` hardware `popcnt`/`pshufb` + AVX2 block masks |
 | **Core Stdlib Benchmarks** | Prior stdlib / `std::sort` | `http::parse_request` **5.40M req/s** · `radix_sort` **4.0× AOT / 6.3× JIT** · `stable_sort` **2.2–5×** · Schubfach **21×** · SwissTable `dictionary` **1.6–3.8×** / **2.35× less RAM** | See column | SWAR parser, constant-byte-skipping LSD radix, fluxsort, Schubfach, 5–9 B/slot `soa` SwissTable |
 

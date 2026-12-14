@@ -158,6 +158,10 @@ struct Builder {
             f = { "-O0" };
         } else {
             f = { (opts.release || opts.checked) ? "-O3" : "-O2" };
+            if (opts.release && TargetOs() != "wasi" && tc.name != "tcc") {
+                if (IsGcc()) f.push_back("-falign-loops=32");
+                f.push_back("-falign-functions=32");
+            }
             if (!opts.cpu.empty()) {
                 f.push_back(cat(TargetArch() == "aarch64" ? "-mcpu=" : "-march=", opts.cpu));
             } else if (TargetArch() == "x86_64" && tc.name != "zig") {

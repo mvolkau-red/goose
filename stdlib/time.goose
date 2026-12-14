@@ -211,3 +211,65 @@ fn format_http_date(out: u8[>..]&, ns: i64) {
     push_2d(out, dt.sec);
     out.append(" GMT");
 }
+
+// ============================================================================
+// Stage 34A2: Nominal `MonoNs` vs. `WallSec` + Deterministic `Clock` Seam
+// ============================================================================
+// Distinct nominal types prevent mixing wall-clock timestamps (`exp`/`nbf`/HTTP)
+// with monotonic timers (VSR timeouts, `max_lag_ms`, JWKS/DPoP cooldowns) at
+// compile time.
+
+struct MonoNs {
+    ns: i64 = 0,
+}
+
+struct WallSec {
+    sec: i64 = 0,
+}
+
+pure fn mono_from_ns(ns: i64) -> MonoNs { MonoNs { ns: ns } }
+pure fn mono_add_ms(t: MonoNs, ms: i64) -> MonoNs { MonoNs { ns: t.ns + ms * NS_PER_MS } }
+pure fn mono_add_ns(t: MonoNs, d: i64) -> MonoNs { MonoNs { ns: t.ns + d } }
+pure fn mono_diff(now_t: MonoNs, start_t: MonoNs) -> Duration { Duration { ns: now_t.ns - start_t.ns } }
+pure fn mono_elapsed_ms(now_t: MonoNs, start_t: MonoNs) -> i64 { (now_t.ns - start_t.ns) / NS_PER_MS }
+pure fn mono_ge(a: MonoNs, b: MonoNs) -> bool { a.ns >= b.ns }
+pure fn mono_lt(a: MonoNs, b: MonoNs) -> bool { a.ns < b.ns }
+
+pure fn wall_from_sec(sec: i64) -> WallSec { WallSec { sec: sec } }
+pure fn wall_add_sec(w: WallSec, delta_sec: i64) -> WallSec { WallSec { sec: w.sec + delta_sec } }
+pure fn wall_expired(exp: WallSec, now_w: WallSec) -> bool { now_w.sec >= exp.sec }
+
+struct SystemClock {
+    _tag: u8 = 0,
+}
+
+struct SimClock {
+    mono_ns:       i64 = 0,
+    wall_sec:      i64 = 1700000000,
+    wall_rem_ms:   i64 = 0,
+    wall_skew_sec: i64 = 0,
+}
+
+fn system_clock() -> SystemClock { SystemClock { _tag: 0 } }
+fn clock_mono(c: const SystemClock&) -> MonoNs { MonoNs { ns: clock_ns() } }
+fn clock_wall(c: const SystemClock&) -> WallSec { WallSec { sec: time_ns() / NS_PER_SEC } }
+
+pure fn sim_clock_init(mono_ns: i64 = 0, wall_sec: i64 = 1700000000) -> SimClock {
+    SimClock { mono_ns: mono_ns, wall_sec: wall_sec, wall_rem_ms: 0, wall_skew_sec: 0 }
+}
+
+fn sim_clock_advance_ms(c: SimClock&, ms: i64) {
+    if ms <= 0 { return; }
+    c.mono_ns += ms * NS_PER_MS;
+    let total_ms = c.wall_rem_ms + ms;
+    c.wall_sec += total_ms / 1000;
+    c.wall_rem_ms = total_ms % 1000;
+}
+
+// Injects ±skew seconds into wall clock ONLY — MonoNs remains strictly monotonic!
+fn sim_clock_skew_wall(c: SimClock&, delta_sec: i64) {
+    c.wall_skew_sec += delta_sec;
+}
+
+pure fn clock_mono(c: const SimClock&) -> MonoNs { MonoNs { ns: c.mono_ns } }
+pure fn clock_wall(c: const SimClock&) -> WallSec { WallSec { sec: c.wall_sec + c.wall_skew_sec } }

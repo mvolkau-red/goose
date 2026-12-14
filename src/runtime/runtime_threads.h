@@ -810,13 +810,6 @@ static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { __atomic_sto
 static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
 static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-static inline void gs_cpu_pause(void) {
-    #if defined(__x86_64__) || defined(__i386__)
-        __asm__ __volatile__("pause" ::: "memory");
-    #elif defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-    #endif
-}
 #elif defined(_MSC_VER) && !defined(__TINYC__)
 #define GS_PAR_ATOMIC 1
 static inline int64_t gs_at_load64(const volatile int64_t *p) { return InterlockedOr64((volatile LONG64 *)p, 0); }
@@ -827,10 +820,8 @@ static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { InterlockedE
 static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return (int32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d); }
 static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return (uint32_t)InterlockedOr((volatile LONG *)p, 0); }
 static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
-static inline void gs_cpu_pause(void) { YieldProcessor(); }
 #else
 #define GS_PAR_ATOMIC 0
-static inline void gs_cpu_pause(void) {}
 #endif
 
 #define GS_PAR_SPIN 256

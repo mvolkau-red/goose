@@ -525,8 +525,17 @@ GOOSE_IMPL void CodeGen::FixedLocal(TypeExpr *t, string &name, const string &ini
         return;
     }
     auto stk = AllocStk(forlocal);
-    L(CT(t), " *", name, " = (", CT(t), " *)", Top(stk), ";");
-    SaveBase(forlocal, stk, cat("(uint8_t *)", name));
+    auto ea = ExplicitTypeAlign(t);
+    if (ea > 1) {
+        auto pre = T();
+        L("uint8_t *", pre, " = ", Top(stk), ";");
+        SaveBase(forlocal, stk, pre);
+        AlignStk(stk, ea);
+        L(CT(t), " *", name, " = (", CT(t), " *)", Top(stk), ";");
+    } else {
+        L(CT(t), " *", name, " = (", CT(t), " *)", Top(stk), ";");
+        SaveBase(forlocal, stk, cat("(uint8_t *)", name));
+    }
     Bump(stk, cat("sizeof(", CT(t), ")"));
     name = cat("(*", name, ")");
     if (init == "{0}") L("GS_MEMZERO(&", name, ", sizeof(", name, "));");
@@ -935,8 +944,17 @@ GOOSE_IMPL string CodeGen::RzTemp(TypeExpr *t, string &stk) {
         L(base, " = ", Top(stk), ";");
         SaveBase(false, stk, ColsWatermark(t, base, stk));
     } else {
-        L("gs_rhdr ", h, " = { ", Top(stk), ", 0 };");
-        SaveBase(false, stk, ColsWatermark(t, cat(h, ".base"), stk));
+        auto ea = ReszElemAlign(t);
+        if (ea > 1) {
+            auto pre = T();
+            L("uint8_t *", pre, " = ", Top(stk), ";");
+            SaveBase(false, stk, pre);
+            AlignStk(stk, ea);
+            L("gs_rhdr ", h, " = { ", Top(stk), ", 0 };");
+        } else {
+            L("gs_rhdr ", h, " = { ", Top(stk), ", 0 };");
+            SaveBase(false, stk, ColsWatermark(t, cat(h, ".base"), stk));
+        }
     }
     return h;
 }
@@ -1294,8 +1312,9 @@ GOOSE_IMPL string CodeGen::GenXD(Node *n, TypeExpr *want) {
     }
     if (NeedsDeref(n->exprtype, want)) {
         auto sub = n->exprtype->ref->sub;
-        if (want->kind == TY_SLICE && sub->kind == TY_ARRAY) {
-            // The pointee array sliced whole (§3.10).
+        if ((want->kind == TY_SLICE && sub->kind == TY_ARRAY) ||
+            (want->kind == TY_ENUM && sub->kind == TY_VARIANT)) {
+            // The pointee array sliced whole (§3.10) or variant adapted to its enum.
             auto lv = GenLoc(n);
             if (lv.t->kind == TY_REF) DerefLoc(lv);
             return LoadLoc(lv, want, n->line);

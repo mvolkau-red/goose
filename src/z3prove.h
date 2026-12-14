@@ -1616,6 +1616,33 @@ struct ContractProver {
             }
             case NK_Call: {
                 auto call = static_cast<Call *>(n);
+                if (call->builtin == B_LIKELY || call->builtin == B_UNLIKELY) {
+                    if (call->args.size() == 1) {
+                        auto a = E(call->args[0]);
+                        if (a && IsBool(a)) return a;
+                        if (a && IsBv(a)) return Z3_mk_not(c, Z3_mk_eq(c, a, Z3_mk_int64(c, 0, Z3_get_sort(c, a))));
+                    }
+                    return Fresh(n->exprtype, "likely");
+                }
+                if (call->builtin == B_CPU_PAUSE) return nullptr;
+                if (call->builtin == B_PREFETCH_READ || call->builtin == B_PREFETCH_WRITE) {
+                    if (!call->args.empty()) E(call->args[0]);
+                    return nullptr;
+                }
+                if (call->builtin == B_SELECT && call->args.size() == 3) {
+                    auto cond = E(call->args[0]);
+                    auto va = E(call->args[1]);
+                    auto vb = E(call->args[2]);
+                    if (cond && va && vb) {
+                        Z3_ast cb = IsBool(cond) ? cond
+                                  : (IsBv(cond) ? Z3_mk_not(c, Z3_mk_eq(c, cond, Z3_mk_int64(c, 0, Z3_get_sort(c, cond)))) : nullptr);
+                        auto wa = WidenTo(va, call->args[1], n->exprtype);
+                        auto wb = WidenTo(vb, call->args[2], n->exprtype);
+                        if (cb && wa && wb && Z3_get_sort(c, wa) == Z3_get_sort(c, wb))
+                            return Z3_mk_ite(c, cb, wa, wb);
+                    }
+                    return Fresh(n->exprtype, "select");
+                }
                 // Phase 28B/28C: GPU thread-coordinate & barrier intrinsics inside @gpu::kernel
                 // (never inline their CPU stubs; supply exact block-dimension bounds to Z3).
                 if (!snapping && cur && Ast::IsGpuKernel(cur->sf) &&
@@ -2102,7 +2129,9 @@ struct ContractProver {
             if (auto d = Is<VarDecl>(x)) for (auto v : d->defs) if (v) EraseVar(v);
             if (auto cl = Is<Call>(x)) {
                 auto b = cl->builtin;
-                if (b == B_ASSERT || b == B_LEN || b == B_CAP) {
+                if (b == B_ASSERT || b == B_LEN || b == B_CAP ||
+                    b == B_LIKELY || b == B_UNLIKELY || b == B_SELECT ||
+                    b == B_CPU_PAUSE || b == B_PREFETCH_READ || b == B_PREFETCH_WRITE) {
                     // No heap/length mutation.
                 } else if (b == B_PUSH || b == B_POP || b == B_POP_N || b == B_CLEAR || b == B_RESIZE) {
                     auto dot = Is<Dot>(cl->callee);

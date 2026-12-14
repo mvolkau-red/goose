@@ -104,15 +104,37 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         case B_PREFETCH_WRITE: {
             auto lv = GenLoc(an[0]);
             if (lv.t && IsPlainRef(lv.t)) DerefLoc(lv);
-            auto fn = c->builtin == B_PREFETCH_READ ? "gs_prefetch_read" : "gs_prefetch_write";
+            auto fn = c->builtin == B_PREFETCH_READ ? "GS_PREFETCH_READ" : "GS_PREFETCH_WRITE";
+            int loc = c->prefetch_loc;
             if (!lv.colbase.empty()) {
-                L(fn, "(", lv.colbase, ");");
+                L(fn, "(", lv.colbase, ", ", loc, ");");
             } else if (!lv.val) {
-                L(fn, "(", lv.s, ");");
+                L(fn, "(", lv.s, ", ", loc, ");");
             } else if (!lv.s.empty() && (!lv.t || !ZeroField(lv.t))) {
-                L(fn, "(&(", lv.s, "));");
+                L(fn, "(&(", lv.s, "), ", loc, ");");
             }
             return {};
+        }
+        case B_LIKELY:
+        case B_UNLIKELY: {
+            auto x = GenXD(an[0], ast.booltype);
+            auto macro = c->builtin == B_LIKELY ? "GS_LIKELY" : "GS_UNLIKELY";
+            return { cat("((uint8_t)", macro, "(", x, "))") };
+        }
+        case B_CPU_PAUSE:
+            L("gs_cpu_pause();");
+            return {};
+        case B_SELECT: {
+            auto rt = c->rettypes[0];
+            auto cond = Snapshot(ast.booltype, cat("((uint8_t)(!!(", GenTruth(an[0]), ")))"));
+            auto va = T(), vb = T(), tv = T();
+            FixedLocal(rt, va);
+            GenAny(an[1], FreshLv(va, rt));
+            FixedLocal(rt, vb);
+            GenAny(an[2], FreshLv(vb, rt));
+            FixedLocal(rt, tv);
+            L(tv, " = GS_UNPREDICTABLE(", cond, ") ? ", va, " : ", vb, ";");
+            return { tv };
         }
         case B_COPY: {
             if (c->exprtype->kind != TY_SLICE)
@@ -335,6 +357,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                     if (ca) {
                         if (poll) EmitColsPlace(ca, hdr, Top(stk), true);
                     } else {
+                        AlignStk(stk, ReszElemAlign(t));
                         L(hdr, ".base = ", Top(stk), ";");
                     }
                 } else if (poll) {
@@ -1413,6 +1436,7 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
                                cat("p + 8 + ", pre), "*(gs_i64 *)p");
                 Append(b, "        p += sz;\n    }\n");
             } else {
+                AppendAlignTop(b, cat(stk, ".top"), ReszElemAlign(pt));
                 Append(b, "        ", hdr, ".base = ", stk, ".top;\n",
                        "        ", hdr, ".len = *(gs_i64 *)p;\n",
                        "        GS_MEMCPY(", stk, ".top, p + 8 + ", pre,
@@ -1428,15 +1452,26 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
             args.push_back(cat("a", i));
         } else if (PtrAbi(pt)) {
             // The spawn packet belongs exclusively to this worker, so its
-            // fixed argument bytes are already the callee's private copy.
-            Append(b, "    ", CT(pt), " *a", i, " = (", CT(pt), " *)p; p += ",
-                   FixedSize(pt), ";\n");
-            args.push_back(cat("a", i));
+            // fixed argument bytes are already the callee's private copy;
+            // explicit #align(N) types copy into an aligned local first.
+            if (ExplicitTypeAlign(pt) > 1) {
+                Append(b, "    ", CT(pt), " a", i, "; GS_MEMCPY(&a", i, ", p, ",
+                       FixedSize(pt), "); p += ", FixedSize(pt), ";\n");
+                args.push_back(cat("&a", i));
+            } else {
+                Append(b, "    ", CT(pt), " *a", i, " = (", CT(pt), " *)p; p += ",
+                       FixedSize(pt), ";\n");
+                args.push_back(cat("a", i));
+            }
         } else if (!FixedSize(pt)) {
             // A value of no bytes (§3.4): the image holds none to fill the
             // object C gives it.
             Append(b, "    ", CT(pt), " a", i, " = {0};\n");
             args.push_back(cat("a", i));
+        } else if (ExplicitTypeAlign(pt) > 1) {
+            Append(b, "    ", CT(pt), " a", i, "; GS_MEMCPY(&a", i, ", p, ",
+                   FixedSize(pt), "); p += ", FixedSize(pt), ";\n");
+            PushArg(args, pt, IsPoolParam(sp, i), cat("a", i));
         } else {
             Append(b, "    ", CT(pt), " a", i, " = *(", CT(pt), " *)p; p += ",
                    FixedSize(pt), ";\n");
@@ -1447,7 +1482,7 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
     if (ki.needssp) args.push_back("0");
     // A worker has no caller: its function's failures report its declaration.
     if (ki.located) args.push_back(CallerLoc(sp->sf->line));
-    Append(b, "    gs_gl = gs_aligned_calloc(sizeof(gs_globals_t));\n"
+    Append(b, "    gs_gl = gs_aligned_calloc_n(sizeof(gs_globals_t), GS_ALIGNOF(gs_globals_t));\n"
               "    if (!gs_gl) gs_panic(\"out of memory copying globals\");\n");
     for (auto d : ThreadGlobals(sp)) {
         auto gn = gnames[d];
@@ -1464,6 +1499,7 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
                     EmitColsUnpack(b, "        ", FoTailArr(d->type), th, cat(th, ".len"),
                                    cat(stk, "->top"), cat("img + 8 + ", pre), "*(gs_i64 *)img");
                 } else {
+                    AppendAlignTop(b, cat(stk, "->top"), ReszElemAlign(d->type));
                     Append(b, "        ", th, ".base = ", stk, "->top;\n",
                            "        ", th, ".len = *(gs_i64 *)img;\n",
                            "        GS_MEMCPY(", stk, "->top, img + 8 + ", pre, ", (size_t)(sz - 8 - ",
@@ -1480,6 +1516,7 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
                     // [count][elements][freelist count][entries]: fixed-size
                     // elements, so the element bytes are the count's.
                     esz = FixedSize(d->type->arr->sub);
+                    AppendAlignTop(b, cat(stk, "->top"), ReszElemAlign(d->type));
                     Append(b, "        ", gn, ".base = ", stk, "->top;\n",
                            "        ", gn, ".len = *(gs_i64 *)img;\n",
                            "        GS_MEMCPY(", stk, "->top, img + 8, (size_t)(", gn, ".len * ",
@@ -1499,6 +1536,7 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
                            "        ", p.second, "->top += ", p.first, ".len * ", flsz, ";\n");
                 }
             } else {
+                AppendAlignTop(b, cat(stk, "->top"), ReszElemAlign(d->type));
                 Append(b, "        ", gn, ".base = ", stk, "->top;\n",
                        "        ", gn, ".len = *(gs_i64 *)img;\n",
                        "        GS_MEMCPY(", stk, "->top, img + 8, (size_t)(sz - 8));\n",

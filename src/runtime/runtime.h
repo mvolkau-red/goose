@@ -66,8 +66,19 @@
    aliases keep the underlying C types and their calling conventions. */
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 #define GS_ALIGN1 __attribute__((aligned(1)))
+#define GS_ALIGN_PRE(n)
+#define GS_ALIGN_POST(n) __attribute__((aligned(n)))
+#define GS_ASSUME_ALIGNED(p, n) __builtin_assume_aligned((p), (n))
+#elif defined(_MSC_VER)
+#define GS_ALIGN1
+#define GS_ALIGN_PRE(n) __declspec(align(n))
+#define GS_ALIGN_POST(n)
+#define GS_ASSUME_ALIGNED(p, n) (p)
 #else
 #define GS_ALIGN1
+#define GS_ALIGN_PRE(n)
+#define GS_ALIGN_POST(n)
+#define GS_ASSUME_ALIGNED(p, n) (p)
 #endif
 typedef int16_t gs_i16 GS_ALIGN1;
 typedef int32_t gs_i32 GS_ALIGN1;
@@ -158,20 +169,30 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_COLD __attribute__((cold))
 #define GS_LIKELY(x) __builtin_expect(!!(x), 1)
 #define GS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_unpredictable)
+#define GS_UNPREDICTABLE(x) __builtin_unpredictable(!!(x))
+#endif
+#endif
+#ifndef GS_UNPREDICTABLE
+#define GS_UNPREDICTABLE(x) (!!(x))
+#endif
 #elif defined(_MSC_VER)
 #define GS_NORETURN __declspec(noreturn)
 #define GS_NOINLINE __declspec(noinline)
 #define GS_HOT
 #define GS_COLD
-#define GS_LIKELY(x) (x)
-#define GS_UNLIKELY(x) (x)
+#define GS_LIKELY(x) (!!(x))
+#define GS_UNLIKELY(x) (!!(x))
+#define GS_UNPREDICTABLE(x) (!!(x))
 #else
 #define GS_NORETURN __attribute__((noreturn))
 #define GS_NOINLINE __attribute__((noinline))
 #define GS_HOT
 #define GS_COLD
-#define GS_LIKELY(x) (x)
-#define GS_UNLIKELY(x) (x)
+#define GS_LIKELY(x) (!!(x))
+#define GS_UNLIKELY(x) (!!(x))
+#define GS_UNPREDICTABLE(x) (!!(x))
 #endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
@@ -378,9 +399,9 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #define GS_SIMD 0
 #endif
 #if GS_SIMD >= 1
-#define GS_SIMD_TARGET1 __attribute__((target("avx2,fma,bmi,bmi2,lzcnt,popcnt")))
+#define GS_SIMD_TARGET1 __attribute__((target("avx2,fma,bmi,bmi2,lzcnt,popcnt,sse4.2,pclmul")))
 #define GS_SIMD_TARGET2 \
-    __attribute__((target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma,bmi,bmi2,lzcnt,popcnt")))
+    __attribute__((target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma,bmi,bmi2,lzcnt,popcnt,sse4.2,pclmul")))
 
 static inline void gs_cpuid(uint32_t leaf, uint32_t r[4]) {
     __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
@@ -393,9 +414,9 @@ static inline int gs_simd_detect(void) {
     gs_cpuid(0, r);
     if (r[0] < 7) return 0;
     gs_cpuid(1, r);
-    /* OSXSAVE, AVX, POPCNT, FMA. */
-    if ((r[2] & (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12)) !=
-        (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12))
+    /* OSXSAVE, AVX, POPCNT, FMA, SSE4.2, PCLMULQDQ (required by GS_SIMD_TARGET1/2). */
+    if ((r[2] & (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12 | 1u << 20 | 1u << 1)) !=
+        (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12 | 1u << 20 | 1u << 1))
         return 0;
     __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(xhi) : "c"(0));
     (void)xhi;
@@ -1189,11 +1210,17 @@ static void *gs_bionic_aligned_alloc(size_t align, size_t size) {
 #define aligned_alloc gs_bionic_aligned_alloc
 #endif
 
-static void *gs_aligned_calloc(size_t n) {
+#if defined(_MSC_VER)
+#define GS_ALIGNOF(T) __alignof(T)
+#else
+#define GS_ALIGNOF(T) __alignof__(T)
+#endif
+
+static GS_INLINE void *gs_aligned_calloc_n(size_t n, size_t align) {
   /* On Mac cache line is 128-byte size. On x86 64 bytes is the
    * line size, but Intel's spatial prefetcher fetches pairs of lines, so
-   * 128‑byte alignment is the safe default for hot per‑thread data. */
-  size_t line = 128;
+   * 128-byte alignment is the safe default for hot per-thread data. */
+  size_t line = align > 128 ? align : 128;
   /* Whole lines: aligned_alloc's C11 contract wants a size multiple of
      the alignment, and whole lines keep the chunk's last line its own
      whatever the allocator packs beside it. */
@@ -1207,6 +1234,10 @@ static void *gs_aligned_calloc(size_t n) {
     if (!raw) { return NULL; }
     memset(raw, 0, size);
     return raw;
+}
+
+static GS_INLINE void *gs_aligned_calloc(size_t n) {
+    return gs_aligned_calloc_n(n, 128);
 }
 
 static void gs_aligned_free(void *p) {
@@ -1441,23 +1472,39 @@ GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t 
                             const void *b);
 GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set);
 
-/* Cache-line prefetch hints behind prefetch_read / prefetch_write. */
-static inline void gs_prefetch_read(const void *p) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
-    __builtin_prefetch(p, 0, 3);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    _mm_prefetch((const char *)p, _MM_HINT_T0);
-#else
-    (void)p;
+#if defined(_MSC_VER) && !defined(__TINYC__)
+#include <intrin.h>
 #endif
-}
-static inline void gs_prefetch_write(const void *p) {
+
+/* Hardware 3-way SSE4.2+PCLMULQDQ / ARM64 / portable Castagnoli CRC32C and
+   non-temporal streaming memory copy (runtime_impl.h). */
+GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
+GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
+
+/* Cache-line prefetch hints behind prefetch_read / prefetch_write (locality 0=NTA..3=T0). */
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
-    __builtin_prefetch(p, 1, 3);
+#define GS_PREFETCH_READ(p, loc)  __builtin_prefetch((p), 0, (loc))
+#define GS_PREFETCH_WRITE(p, loc) __builtin_prefetch((p), 1, (loc))
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#define GS_PREFETCH_READ(p, loc)  _mm_prefetch((const char *)(p), (loc) == 0 ? _MM_HINT_NTA : ((loc) == 1 ? _MM_HINT_T2 : ((loc) == 2 ? _MM_HINT_T1 : _MM_HINT_T0)))
+#define GS_PREFETCH_WRITE(p, loc) _mm_prefetch((const char *)(p), (loc) == 0 ? _MM_HINT_NTA : ((loc) == 1 ? _MM_HINT_T2 : ((loc) == 2 ? _MM_HINT_T1 : _MM_HINT_T0)))
 #else
-    (void)p;
+#define GS_PREFETCH_READ(p, loc)  ((void)(p), (void)(loc))
+#define GS_PREFETCH_WRITE(p, loc) ((void)(p), (void)(loc))
+#endif
+
+/* CPU spin-wait hint behind cpu_pause(): avoids memory-order pipeline nukes. */
+static GS_INLINE void gs_cpu_pause(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_ia32_pause();
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    (void)0;
 #endif
 }
 

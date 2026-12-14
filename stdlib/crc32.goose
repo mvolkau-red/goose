@@ -51,6 +51,11 @@ pure fn update(init_crc: u32, data: const u8[:]) -> u32 {
 
 pure fn checksum(data: const u8[:]) -> u32 { update(0, data) }
 
+// Hardware-accelerated Castagnoli CRC-32C (`0x82F63B78`, 3-way SSE4.2 crc32q + pclmulqdq
+// on x86-64, __crc32cd on ARM64, slice-by-4 fallback on TinyCC/WASM).
+pure fn crc32c_update(init_crc: u32, data: const u8[:]) -> u32 { crc32c(data, init_crc) }
+pure fn crc32c_checksum(data: const u8[:]) -> u32 { crc32c(data, 0) }
+
 // RFC 1950 Adler-32 (pass `1` initially).
 pure fn adler32_update(init: u32, data: const u8[:]) -> u32 {
     var a: u32 = init & 65535;

@@ -874,8 +874,10 @@ GOOSE_IMPL const CodeGen::NrvoDest *CodeGen::NrvoBoundAt(Node *val, const string
 // Where an exit's value will start on stk, taken before it is built when a
 // construction opened there since the exit's scope was entered (open0) may
 // have placed something in front of it; "" when none can have.
-GOOSE_IMPL string CodeGen::ExitStart(Node *val, const string &stk, const string &lenlv, int open0) {
+GOOSE_IMPL string CodeGen::ExitStart(Node *val, const string &stk, const string &lenlv, int open0,
+                                     TypeExpr *t) {
     if (openat[stk] <= open0 || NrvoBoundAt(val, stk, lenlv)) return "";
+    if (t && !IsFrameObj(t)) AlignStk(stk, ReszElemAlign(t));
     auto start = T();
     L("uint8_t *", start, " = ", Top(stk), ";");
     return start;
@@ -885,15 +887,26 @@ GOOSE_IMPL string CodeGen::ExitStart(Node *val, const string &stk, const string 
 // object's tail header, which lenlv receives, follows its elements.
 GOOSE_IMPL void CodeGen::LandValue(const string &stk, const string &top0, const string &start,
                                TypeExpr *t, const string &lenlv) {
-    L("if (", start, " != ", top0, ") {");
+    auto ea = ReszElemAlign(t);
+    auto dst_expr = top0;
+    auto src_expr = start;
+    if (ea > 1 && t && IsFrameObj(t)) {
+        auto adst = T();
+        L("uint8_t *", adst, " = (uint8_t *)(((uintptr_t)", top0, " + ", ea - 1,
+          "u) & ~(uintptr_t)", ea - 1, "u);");
+        dst_expr = adst;
+        src_expr = cat(FoTailHdr(t, lenlv), ".base");
+    }
+    L("if (", src_expr, " != ", dst_expr, ") {");
     ind++;
     auto n = T();
-    L("int64_t ", n, " = (int64_t)(", Top(stk), " - ", start, ");");
-    L("memmove(", top0, ", ", start, ", (size_t)", n, ");");
-    L(TopW(stk), " = ", top0, " + ", n, ";");
+    L("int64_t ", n, " = (int64_t)(", Top(stk), " - ", src_expr, ");");
+    L("memmove(", dst_expr, ", ", src_expr, ", (size_t)", n, ");");
+    L(TopW(stk), " = ", dst_expr, " + ", n, ";");
     if (t && IsFrameObj(t)) {
         auto th = FoTailHdr(t, lenlv);
-        L(th, ".base = ", top0, " + (", th, ".base - ", start, ");");
+        if (ea > 1) L(th, ".base = ", dst_expr, ";");
+        else L(th, ".base = ", dst_expr, " + (", th, ".base - ", src_expr, ");");
     }
     ind--;
     L("}");
@@ -904,10 +917,11 @@ GOOSE_IMPL void CodeGen::GenExitValue(Node *val, int si) {
     auto d = cscopes[si].dst;
     if (d.k == DK_BRANCH) return GenBranch(val, d.when, d.s, d.exitscope);
     if (d.k != DK_STACK || !NrvoBoundAt(val, d.s, d.lenlv)) NoSelfRelCopy(val);
-    auto start = d.k == DK_STACK ? ExitStart(val, d.s, d.lenlv, cscopes[si].open0) : "";
+    auto vt = d.t ? d.t : val->exprtype;
+    auto start = d.k == DK_STACK ? ExitStart(val, d.s, d.lenlv, cscopes[si].open0, vt) : "";
     GenAny(val, d);
     if (!start.empty())
-        LandValue(d.s, ScopeTop0(si), start, d.t ? d.t : val->exprtype, d.lenlv);
+        LandValue(d.s, ScopeTop0(si), start, vt, d.lenlv);
     if (d.k == DK_STACK) exitvalstk = d.s;
 }
 
@@ -1046,10 +1060,21 @@ GOOSE_IMPL Dst CodeGen::DeclStackLocal(VarDef *d, bool forlocal) {
         }
         return Dst { DK_STACK, stk, t, name };
     }
-    L("gs_rhdr ", name, " = { ", Top(stk), ", 0 };");
-    if (own) {
-        SaveBase(forlocal, stk, ColsWatermark(t, cat(name, ".base"), stk));
-        SaveColsNote(forlocal, t, name);
+    auto ea = ReszElemAlign(t);
+    if (ea > 1) {
+        if (own) {
+            auto pre = T();
+            L("uint8_t *", pre, " = ", Top(stk), ";");
+            SaveBase(forlocal, stk, pre);
+        }
+        AlignStk(stk, ea);
+        L("gs_rhdr ", name, " = { ", Top(stk), ", 0 };");
+    } else {
+        L("gs_rhdr ", name, " = { ", Top(stk), ", 0 };");
+        if (own) {
+            SaveBase(forlocal, stk, ColsWatermark(t, cat(name, ".base"), stk));
+            SaveColsNote(forlocal, t, name);
+        }
     }
     if (d->reusable) {
         // Companion freelist: free slot indices on their own stack.
@@ -1218,7 +1243,7 @@ GOOSE_IMPL void CodeGen::GenNormalReturn(const vector<Node *> &vals) {
                     chans[i] = Dst { DK_LVALUE, cat("(*gs_r", i, ")"), rt };
                 else if (PtrAbi(rt)) chans[i] = FreshLv(cat("(*gs_r", i, ")"), rt);
                 else continue;
-                if (IsBytesT(rt)) starts[i] = ExitStart(c, dst, "", 0);
+                if (IsBytesT(rt)) starts[i] = ExitStart(c, dst, "", 0, rt);
             }
             auto fixed = GenForward(c, sp->rets, chans);
             for (size_t i = 0; i < sp->rets.size(); i++) {
@@ -1254,7 +1279,7 @@ GOOSE_IMPL void CodeGen::GenNormalReturn(const vector<Node *> &vals) {
             }
             NoSelfRelCopy(vals[i]);
             auto lenlv = cat("(*gs_rl", i, ")");
-            auto start = ExitStart(vals[i], dst, lenlv, 0);
+            auto start = ExitStart(vals[i], dst, lenlv, 0, rt);
             GenConstruct(vals[i], dst, rt, lenlv);
             if (!start.empty()) LandValue(dst, DstTop0(i), start, rt, lenlv);
         } else if (IsBytesT(rt)) {
@@ -1369,8 +1394,11 @@ GOOSE_IMPL void CodeGen::GenFromReturn(Return *r) {
     // caller expects them when anything was built in its destination since:
     // the catch moves them down from here (EmitRfCheck).
     for (size_t i = 0; i < rets.size(); i++)
-        if (IsBytesT(rets[i]))
-            L("gs_fval_", tid, "_", i, " = ", Top(cat("gs_fdst_", tid, "_", i)), ";");
+        if (IsBytesT(rets[i])) {
+            auto fstk = cat("gs_fdst_", tid, "_", i);
+            if (!IsFrameObj(rets[i])) AlignStk(fstk, ReszElemAlign(rets[i]));
+            L("gs_fval_", tid, "_", i, " = ", Top(fstk), ";");
+        }
     if (r->vals.size() == rets.size()) {
         for (size_t i = 0; i < rets.size(); i++) {
             if (IsResz(rets[i]))

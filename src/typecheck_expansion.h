@@ -383,6 +383,48 @@ GOOSE_IMPL Node *TypeCheck::EvalConstQueryNode(ConstQuery *q) {
             auto t0 = resolve_type(q->types[0], "holds_linear");
             return ast.New<BoolLit>(q->line, t0->kind != TY_FN && HoldsLinear(t0));
         }
+        case Q_HOLDS_NOTE: {
+            // Ensure nested struct/enum instances behind refs/slices are resolved even when `typesbuilding > 0`.
+            unordered_set<const void *> seen_res;
+            function<void(TypeExpr *)> ensure_insts = [&](TypeExpr *x) {
+                if (!x) return;
+                if (x->kind == TY_SLICE) { ensure_insts(x->sub); return; }
+                if (x->kind == TY_REF) { ensure_insts(x->ref->sub); return; }
+                if (x->kind == TY_ARRAY) { ensure_insts(x->arr->sub); return; }
+                if (x->kind == TY_STRUCT) {
+                    auto si = GetStructInst(x);
+                    if (si && seen_res.insert(si).second)
+                        for (auto ft : si->ftypes) ensure_insts(ft);
+                } else if (x->kind == TY_ENUM) {
+                    auto ei = GetEnumInst(x);
+                    if (ei && seen_res.insert(ei).second)
+                        for (auto &vf : ei->vftypes) for (auto ft : vf) ensure_insts(ft);
+                } else if (x->kind == TY_VARIANT && x->var->adt) {
+                    ensure_insts(x->var->adt);
+                }
+            };
+            unordered_set<const void *> seen;
+            if (q->owner) {
+                auto owner = ast.PlainOf(q->owner);
+                auto &fields = owner->kind == TY_VARIANT ? owner->var->variant->fields
+                                                         : GetStructInst(owner)->st->fields;
+                auto &ftypes = owner->kind == TY_VARIANT
+                                   ? GetEnumInst(owner->var->adt)->vftypes[owner->var->adt->enu->en->VariantIndex(owner->var->variant)]
+                                   : GetStructInst(owner)->ftypes;
+                for (size_t i = 0; i < fields.size(); i++) {
+                    if (fields[i].name == q->field) {
+                        if (i < ftypes.size()) ensure_insts(ftypes[i]);
+                        bool hit = HasNote(fields[i].notes, q->arg) ||
+                                   (i < ftypes.size() && TypeHoldsNote(ftypes[i], q->arg, seen));
+                        return ast.New<BoolLit>(q->line, hit);
+                    }
+                }
+                Error(q, cat("internal: holds_note of unknown field ", q->field));
+            }
+            auto t0 = resolve_type(q->types[0], "holds_note");
+            ensure_insts(t0);
+            return ast.New<BoolLit>(q->line, t0->kind != TY_FN && TypeHoldsNote(t0, q->arg, seen));
+        }
         case Q_TYPENAME: {
             auto t = resolve_type(q->types[0], "typename");
             return ast.New<StrLit>(q->line, TypeStr(t));
