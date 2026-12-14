@@ -15,8 +15,10 @@ const EV_RECV:      i64 = 2;
 const EV_SEND_DONE: i64 = 3;
 const EV_CLOSE:     i64 = 4;
 const EV_WAKE:      i64 = 5;
-const EV_FILE_READ: i64 = 6;
-const EV_TIMEOUT:   i64 = 7;
+const EV_FILE_READ:  i64 = 6;
+const EV_TIMEOUT:    i64 = 7;
+const EV_FILE_WRITE: i64 = 8;
+const EV_FILE_FSYNC: i64 = 9;
 
 // Completion-shaped operation descriptor (usable directly or yielded from a `coro fn`).
 enum Op {
@@ -26,6 +28,8 @@ enum Op {
     SendThenClose { slot: i64, gen: i64, data: const u8[:] },
     Close         { slot: i64, gen: i64 },
     FileRead      { fd: i64, offset: i64, len: i64, tag: i64 },
+    FileWrite     { fd: i64, offset: i64, data: const u8[:], tag: i64 },
+    FileFsync     { fd: i64, datasync: bool, tag: i64 },
     Timeout       { timeout_ms: i64, tag: i64 },
 }
 
@@ -89,8 +93,16 @@ fn submit_send(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io
 fn submit_send_recv(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send_recv(h, slot, gen, data);
 fn submit_send_close(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send_close(h, slot, gen, data);
 fn submit_close(h: i64, slot: i64, gen: i64) { http_io::ior_submit_close(h, slot, gen); }
+fn file_open(path: const u8[:], direct: bool = true, create: bool = true) -> i64 =
+    http_io::ior_file_open(path, direct, create);
+fn file_close(fd: i64) { http_io::ior_file_close(fd); }
+fn dir_fsync(dir_path: const u8[:]) -> bool = http_io::ior_dir_fsync(dir_path);
 fn submit_file_read(h: i64, fd: i64, offset: i64, len: i64, tag: i64) -> bool =
     http_io::ior_submit_file_read(h, fd, offset, len, tag);
+fn submit_file_write(h: i64, fd: i64, offset: i64, data: const u8[:], tag: i64) -> bool =
+    http_io::ior_submit_file_write(h, fd, offset, data, tag);
+fn submit_file_fsync(h: i64, fd: i64, datasync: bool, tag: i64) -> bool =
+    http_io::ior_submit_file_fsync(h, fd, datasync, tag);
 fn submit_timeout(h: i64, timeout_ms: i64, tag: i64) -> bool =
     http_io::ior_submit_timeout(h, timeout_ms, tag);
 
@@ -102,6 +114,8 @@ fn submit(h: i64, op: Op) -> bool {
         .SendThenClose(s) => submit_send_close(h, s.slot, s.gen, s.data),
         .Close(c)         => { submit_close(h, c.slot, c.gen); true },
         .FileRead(f)      => submit_file_read(h, f.fd, f.offset, f.len, f.tag),
+        .FileWrite(f)     => submit_file_write(h, f.fd, f.offset, f.data, f.tag),
+        .FileFsync(f)     => submit_file_fsync(h, f.fd, f.datasync, f.tag),
         .Timeout(t)       => submit_timeout(h, t.timeout_ms, t.tag),
     };
 }
