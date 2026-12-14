@@ -521,6 +521,110 @@ fn ignore_load_dir(gi: GitIgnore&, rel_dir: const u8[:], full_dir: const u8[:],
     if read_file(p[..], scratch) { ignore_add_content(gi, rel_dir, scratch[..]); }
 }
 
+// Loads `.gitignore` / `.ignore` only when present in `read_dir_fast` output `raw`
+// (avoids 2 failed open() syscalls per directory across large trees).
+fn ignore_load_from_raw(gi: GitIgnore&, rel_dir: const u8[:], full_dir: const u8[:],
+                        raw: const u8[:], scratch: u8[>..]&) {
+    var has_gi = false;
+    var has_ig = false;
+    var pos: i64 = 0;
+    while pos < raw.len {
+        let kind = raw[pos];
+        pos += 1;
+        let ns = pos;
+        while pos < raw.len && raw[pos] != 0 { pos += 1; }
+        let name = raw[ns..pos];
+        if pos < raw.len { pos += 1; }
+        if kind == 'f' || kind == 'l' {
+            if name == ".gitignore" { has_gi = true; }
+            else if name == ".ignore" { has_ig = true; }
+        }
+    }
+    if !has_gi && !has_ig { return; }
+    var p: u8[>..] = [];
+    if has_gi {
+        join(p, full_dir, ".gitignore");
+        scratch.clear();
+        if read_file(p[..], scratch) { ignore_add_content(gi, rel_dir, scratch[..]); }
+    }
+    if has_ig {
+        p.clear();
+        join(p, full_dir, ".ignore");
+        scratch.clear();
+        if read_file(p[..], scratch) { ignore_add_content(gi, rel_dir, scratch[..]); }
+    }
+}
+
+fn push_i32_le(out: u8[>..]&, v: i32) {
+    let u = v as! u32;
+    out.push((u & 255) as! u8);
+    out.push(((u >> 8) & 255) as! u8);
+    out.push(((u >> 16) & 255) as! u8);
+    out.push(((u >> 24) & 255) as! u8);
+}
+
+pure fn read_i32_le(b: const u8[:], at: i64) -> i32 {
+    return (load_le32(b, at) as! u32) as! i32;
+}
+
+pure fn parse_nonneg_i64(s: const u8[:]) -> i64, bool {
+    if s.len == 0 { return 0, false; }
+    var v: i64 = 0;
+    for b in s {
+        if b < '0' || b > '9' { return 0, false; }
+        let d = (b - '0') as i64;
+        if v > 922337203685477580 || (v == 922337203685477580 && d > 7) { return 0, false; }
+        v = v * 10 + d;
+    }
+    return v, true;
+}
+
+// Serializes `gi` into `[4B text_len][4B n_rules][text][n_rules * 17B]` for worker `mput` payloads.
+fn pack_gitignore(out: u8[>..]&, gi: const GitIgnore&) {
+    push_i32_le(out, gi.text.len as! i32);
+    push_i32_le(out, gi.rules.len as! i32);
+    out.append(gi.text[..]);
+    for i in 0..gi.rules.len {
+        let r = gi.rules[i];
+        push_i32_le(out, r.pat_off);
+        push_i32_le(out, r.pat_len);
+        push_i32_le(out, r.dir_off);
+        push_i32_le(out, r.dir_len);
+        var fl: u8 = 0;
+        if r.neg { fl |= 1; }
+        if r.dir_only { fl |= 2; }
+        if r.has_slash { fl |= 4; }
+        out.push(fl);
+    }
+}
+
+fn unpack_gitignore(p: const u8[:], off: i64&, gi: GitIgnore&) {
+    let tlen = read_i32_le(p, off) as i64;
+    let nr = read_i32_le(p, off + 4) as i64;
+    off += 8;
+    if tlen > 0 {
+        gi.text.append(p[off..off + tlen]);
+        off += tlen;
+    }
+    for _ in 0..nr {
+        let po = read_i32_le(p, off);
+        let pl = read_i32_le(p, off + 4);
+        let doff = read_i32_le(p, off + 8);
+        let dl = read_i32_le(p, off + 12);
+        let flags = p[off + 16];
+        off += 17;
+        gi.rules.push(IgnoreRule {
+            pat_off:   po,
+            pat_len:   pl,
+            dir_off:   doff,
+            dir_len:   dl,
+            neg:       (flags & 1) != 0,
+            dir_only:  (flags & 2) != 0,
+            has_slash: (flags & 4) != 0,
+        });
+    }
+}
+
 pure fn is_ignored_norm(gi: const GitIgnore&, rel_path: const u8[:], is_dir: bool) -> bool {
     let rel = if rel_path.len >= 2 && rel_path[0] == '.' && rel_path[1] == '/' { rel_path[2..] } else { rel_path };
     let bn = base(rel);
@@ -652,10 +756,15 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
         // Reclaim popped path text immediately so `pbuf` stays O(depth), never O(total_dirs).
         pbuf.resize(task.full_off, 0);
 
+        raw.clear();
+        if !read_dir_fast(cur_full[..], raw) {
+            if is_root_dir { return false; }
+            continue;
+        }
         let saved_rules = gi.rules.len as! i32;
         let saved_text = gi.text.len as! i32;
         if opts.respect_gitignore {
-            ignore_load_dir(gi, cur_rel[..], cur_full[..], scratch);
+            ignore_load_from_raw(gi, cur_rel[..], cur_full[..], raw[..], scratch);
             if gi.rules.len > saved_rules {
                 stack.push(DirTask {
                     full_off: saved_text,
@@ -668,12 +777,6 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
             } else if gi.text.len > saved_text {
                 gi.text.resize(saved_text, 0);
             }
-        }
-
-        raw.clear();
-        if !read_dir_fast(cur_full[..], raw) {
-            if is_root_dir { return false; }
-            continue;
         }
         let next_depth = task.depth + 1;
         var pos: i64 = 0;

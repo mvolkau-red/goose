@@ -7,26 +7,12 @@ namespace fs_par;
 
 // Single-payload message (`mput` structs allow one trailing resizable field).
 struct WalkJobMsg {
-    opts:        fs::WalkOpts,
-    gi_text_len: i64,
-    gi_n_rules:  i64,
-    payload:     u8[>..],
+    opts:    fs::WalkOpts,
+    payload: u8[>..],
 }
 
 struct WalkOutMsg {
     entries: u8[>..],
-}
-
-fn push_u32_le(out: u8[>..]&, v: i32) {
-    let u = v as! u32;
-    out.push((u & 255) as! u8);
-    out.push(((u >> 8) & 255) as! u8);
-    out.push(((u >> 16) & 255) as! u8);
-    out.push(((u >> 24) & 255) as! u8);
-}
-
-pure fn read_i32_le(b: const u8[:], at: i64) -> i32 {
-    return (load_le32(b, at) as! u32) as! i32;
 }
 
 #if TARGET_OS != "wasi" {
@@ -35,27 +21,7 @@ pure fn read_i32_le(b: const u8[:], at: i64) -> i32 {
         let p = job.payload[..];
         var gi = fs::GitIgnore { .. };
         var off: i64 = 0;
-        if job.gi_text_len > 0 {
-            gi.text.append(p[0..job.gi_text_len]);
-            off = job.gi_text_len;
-        }
-        for _ in 0..job.gi_n_rules {
-            let po = read_i32_le(p, off);
-            let pl = read_i32_le(p, off + 4);
-            let doff = read_i32_le(p, off + 8);
-            let dl = read_i32_le(p, off + 12);
-            let flags = p[off + 16];
-            off += 17;
-            gi.rules.push(fs::IgnoreRule {
-                pat_off:   po,
-                pat_len:   pl,
-                dir_off:   doff,
-                dir_len:   dl,
-                neg:       (flags & 1) != 0,
-                dir_only:  (flags & 2) != 0,
-                has_slash: (flags & 4) != 0,
-            });
-        }
+        fs::unpack_gitignore(p, off, gi);
         var local_out: u8[>..] = [];
         while off < p.len {
             let fstart = off;
@@ -77,12 +43,11 @@ pure fn read_i32_le(b: const u8[:], at: i64) -> i32 {
 fn walk_parallel(root: const u8[:], opts: fs::WalkOpts, out: fs::PathArena&) -> bool {
     if !is_dir(root) { return false; }
     if opts.max_depth == 0 { return true; }
-    var root_gi = fs::GitIgnore { .. };
-    var scratch: u8[>..] = [];
-    if opts.respect_gitignore { fs::ignore_load_dir(root_gi, "", root, scratch); }
-
     var raw: u8[>..] = [];
     if !read_dir_fast(root, raw) { return false; }
+    var root_gi = fs::GitIgnore { .. };
+    var scratch: u8[>..] = [];
+    if opts.respect_gitignore { fs::ignore_load_from_raw(root_gi, "", root, raw[..], scratch); }
 
     var seed_text: u8[>..]          = [];
     var seeds:     fs::DirTask[>..] = [];
@@ -131,19 +96,7 @@ fn walk_parallel(root: const u8[:], opts: fs::WalkOpts, out: fs::PathArena&) -> 
         if nw > seeds.len { nw = seeds.len; }
         if nw > 1 {
             var gi_hdr: u8[>..] = [];
-            gi_hdr.append(root_gi.text[..]);
-            for i in 0..root_gi.rules.len {
-                let r = root_gi.rules[i];
-                push_u32_le(gi_hdr, r.pat_off);
-                push_u32_le(gi_hdr, r.pat_len);
-                push_u32_le(gi_hdr, r.dir_off);
-                push_u32_le(gi_hdr, r.dir_len);
-                var fl: u8 = 0;
-                if r.neg { fl |= 1; }
-                if r.dir_only { fl |= 2; }
-                if r.has_slash { fl |= 4; }
-                gi_hdr.push(fl);
-            }
+            fs::pack_gitignore(gi_hdr, root_gi);
 
             let reply_to = worker_id();
             var wids: i64[>..] = [];
@@ -163,10 +116,8 @@ fn walk_parallel(root: const u8[:], opts: fs::WalkOpts, out: fs::PathArena&) -> 
                     si += nw;
                 }
                 let _ = mput(tid, WalkJobMsg {
-                    opts:        opts,
-                    gi_text_len: root_gi.text.len,
-                    gi_n_rules:  root_gi.rules.len,
-                    payload:     copy(pay),
+                    opts:    opts,
+                    payload: copy(pay),
                 });
             }
             for _ in 0..nw {
