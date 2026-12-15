@@ -118,8 +118,59 @@ inline int JitFrame(void *, void *, const char *file, int line, const char *func
 // packages, or loaded from the libraries built for the others. `debug` adds
 // line tables for the C's #line directives and the backtrace JitFrame prints
 // on a crash or an abort.
+// Fail-closed link-time `--comptime-pure` symbol allowlist:
+// Only permits core runtime stack/panic/alloc/mem/fmt/scan/crc/utf8/math and comptime
+// hooks (`gs_ct_*`). Explicitly omits `gs_os_*`, `gs_dl_bind`, `gs_stack_stats`,
+// `gs_trim_memory`, `gs_slice_pool_trim`, threads/queues/mailboxes, PMU, and stdout/stderr.
+// Unknown / future symbols default to `false` (fail-closed).
+inline bool IsJitSymbolAllowedInPure(const char *name) {
+    if (!name) return false;
+    static const unordered_set<string_view> kAllow = {
+        // Core runtime & panic/trap handlers
+        "gs_panic", "gs_abort", "gs_abort_msg", "gs_exit", "gs_stack_overflow",
+        "gs_cols_place", "gs_cols_mark", "gs_cols_note", "gs_cols_release",
+        "gs_idxfail", "gs_divfail", "gs_divovf", "gs_ovf", "gs_ovf_neg",
+        "gs_asfail_i", "gs_asfail_u", "gs_asfail_f",
+        "gs_raise_main_stack", "gs_rt_start", "gs_reserve_region",
+        "gs_release_regions", "gs_rt_stop", "gs_tls_state",
+        "gs_spans_alloc", "gs_spans_regrow", "gs_spans_free",
+        "gs_slice_pool_place", "gs_slice_pool_free", "gs_slice_pool_regrow",
+        // Pure formatting, byte scanning, CRC, UTF-8
+        "gs_fmt_i64", "gs_fmt_u64", "gs_fmt_f64", "gs_fmt_f32", "gs_fmt_bool", "gs_fmt_quoted",
+        "gs_f64_digits", "gs_scan_any", "gs_scan_pair", "gs_scan_mask64",
+        "gs_crc32c_bytes", "gs_crc32_ieee_bytes", "gs_copy_nt_bytes",
+        "gs_jit_match_byte16", "gs_jit_match_high_bit16", "gs_html_escape_scan",
+        "gs_http_find_crlf", "gs_lut16", "gs_nibble_find16", "gs_valid_utf8",
+        // Comptime compiler hooks
+        "gs_ct_emit", "gs_ct_decls", "gs_ct_table", "gs_ct_check",
+        "gs_ct_depth_fail", "gs_ct_progress", "gs_ct_fail",
+        // Pure libc memory/alloc/exit
+        "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen",
+        "malloc", "calloc", "realloc", "free", "posix_memalign", "aligned_alloc",
+        "_aligned_malloc", "_aligned_free", "abs", "exit",
+        // Pure libm (double + float)
+        "sqrt", "sqrtf", "sin", "sinf", "cos", "cosf", "tan", "tanf",
+        "asin", "asinf", "acos", "acosf", "atan", "atanf", "atan2", "atan2f",
+        "exp", "expf", "log", "logf", "log2", "log2f", "log10", "log10f",
+        "pow", "powf", "floor", "floorf", "ceil", "ceilf", "round", "roundf",
+        "trunc", "truncf", "fabs", "fabsf", "fmod", "fmodf", "cbrt", "cbrtf",
+        "hypot", "hypotf", "exp2", "exp2f", "expm1", "expm1f", "log1p", "log1pf",
+        "sinh", "sinhf", "cosh", "coshf", "tanh", "tanhf", "copysign", "copysignf",
+        "ldexp", "ldexpf", "frexp", "frexpf", "acosh", "acoshf", "asinh", "asinhf",
+        "atanh", "atanhf", "erf", "erff", "erfc", "erfcf", "tgamma", "tgammaf",
+        "lgamma", "lgammaf", "logb", "logbf", "rint", "rintf", "nearbyint", "nearbyintf",
+        "fmin", "fminf", "fmax", "fmaxf", "fdim", "fdimf", "nextafter", "nextafterf",
+        "remainder", "remainderf", "fma", "fmaf", "scalbn", "scalbnf",
+        "scalbln", "scalblnf", "ilogb", "ilogbf", "lrint", "lrintf",
+        "llrint", "llrintf", "lround", "lroundf", "llround", "llroundf",
+        "modf", "modff", "remquo", "remquof", "nan", "nanf",
+    };
+    return kAllow.count(string_view(name)) > 0;
+}
+
 inline TCCState *CompileJit(const string &csrc, const string &libpath,
-                            const vector<pair<string, const void *>> &symbols, bool debug) {
+                            const vector<pair<string, const void *>> &symbols, bool debug,
+                            bool pure_only = false) {
     string diags;
     auto s = tcc_new();
     if (!s) throw CompileError { "libtcc: out of memory" };
@@ -149,9 +200,13 @@ inline TCCState *CompileJit(const string &csrc, const string &libpath,
     #else
         auto support = cat(libpath, "/libtcc1.a");
     #endif
-    for (auto p = goose_jit_symbols(); p->name; ++p)
+    for (auto p = goose_jit_symbols(); p->name; ++p) {
+        if (pure_only && !IsJitSymbolAllowedInPure(p->name)) continue;
         tcc_add_symbol(s, p->name, p->address);
-    for (auto &[name, addr] : symbols) tcc_add_symbol(s, name.c_str(), addr);
+    }
+    if (!pure_only) {
+        for (auto &[name, addr] : symbols) tcc_add_symbol(s, name.c_str(), addr);
+    }
     if (tcc_compile_string(s, csrc.c_str()) < 0) fail("compiling the generated C failed");
     if (tcc_add_file(s, support.c_str()) < 0) fail("loading compiler support failed");
     if (tcc_relocate(s) < 0) fail("relocating the generated C failed");

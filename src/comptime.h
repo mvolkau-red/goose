@@ -772,7 +772,7 @@ inline bool HashComptimeSourceGraph(const string &vtext, const string &vpath, co
         return true;
     };
     Blake3 b3;
-    b3.Update("srcgraph2\n");
+    b3.Update("srcgraph3\n");
     b3.Update(vtext);
     set<string> visited;
     vector<pair<string, bool>> queue;
@@ -785,14 +785,32 @@ inline bool HashComptimeSourceGraph(const string &vtext, const string &vpath, co
     }
     for (size_t qi = 0; qi < queue.size(); qi++) {
         auto [fpath, is_std] = queue[qi];
-        string body;
-        if (!LoadFile(fpath, body)) return false;
+        string body_buf;
+        string_view body_sv;
+        string std_b3;
+        if (is_std) {
+            if (auto ce = StdlibFileCache::Instance().Get(fpath)) {
+                body_sv = *ce->bytes;
+                std_b3 = ce->blake3_hex;
+            }
+        }
+        if (std_b3.empty()) {
+            if (is_std) {
+                if (!LoadSource(fpath, body_buf)) return false;
+                body_sv = body_buf;
+                std_b3 = Blake3::HashHex(body_sv);
+            } else {
+                if (!LoadFile(fpath, body_buf)) return false;
+                body_sv = body_buf;
+            }
+        }
         b3.UpdateByte(0x1f);
         b3.Update(fpath);
         b3.UpdateByte(0x1e);
-        b3.Update(body);
+        if (is_std) { b3.Update("b3:"); b3.Update(std_b3); }
+        else b3.Update(body_sv);
         vector<string> sub_mods;
-        if (!extract_imports(body, sub_mods)) return false;
+        if (!extract_imports(body_sv, sub_mods)) return false;
         for (auto &m : sub_mods) {
             auto [p, sub_std] = resolve_mod(dir, !is_std, m);
             if (p.empty()) return false;
@@ -891,10 +909,12 @@ inline void EmitComptimeHeartbeat(const ComptimeRun &r, double elapsed, int64_t 
 // Compiles a typechecked comptime AST `sub` with TinyCC and runs it under `run` + RAII hooks.
 inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const string &exe,
                           const string &dir, int64_t steps, JitReadPolicy read_policy,
-                          function<void(const string &)> on_pre_error = nullptr) {
+                          function<void(const string &)> on_pre_error = nullptr,
+                          bool pure_only = false) {
     RunOptimizer(sub, 0);
     auto stackcfg = StackConfigOf({});
-    CodeGen cg(sub, RuntimeFileText("runtime_ext.h"), false, false, false, stackcfg.maxstacks, false);
+    CodeGen cg(sub, RuntimeFileText("runtime_ext.h"), false, false, false, stackcfg.maxstacks,
+               false, false, false, /*_slim_ext=*/true);
     if (on_pre_error) {
         if (!NativePackagesUsed(sub, cg.usedexterns).empty())
             on_pre_error("a #run program cannot use a package with a native part yet");
@@ -902,7 +922,7 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
             on_pre_error("a #run program cannot combine threads with long-distance `return ... from` on TinyCC");
     }
     auto program = AssembleC(cg, vpath, {}, {}, true, true);
-    auto jit = CompileJit(program, JitLibPath(DirOf(exe)), {}, false);
+    auto jit = CompileJit(program, JitLibPath(DirOf(exe)), {}, false, pure_only);
 
     run.start = clock();
     run.wall_start = chrono::steady_clock::now();
@@ -1124,11 +1144,11 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         for (auto &[file, text] : sub.sources) b3.UpdateSep(*text);
         key = b3.Hex();
     }
-    auto entry = cat(GooseHome(), "/comptime/", key, ".txt");
+    auto entry = cas::ObjectPath(cas::KeyHex("ct", key), "txt");
     auto site_key = cat(rq.file, "#", rq.nth);
 
     string text;
-    auto cached = false, cachedpure = false;
+    auto cached = false, cachedpure = false, cachedpurelinked = false;
     vector<string> reads;   // The files the program opened, from the entry or the run.
     // An entry: its dependencies, one `hash path` line each, the text's `@size`, `---`, the text.
     // An entry whose text is not `@size` bytes long is a torn one, a miss.
@@ -1159,6 +1179,8 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                 }
             } else if (line == "@pure")
                 cachedpure = true;
+            else if (line == "@pure_linked")
+                cachedpurelinked = true;
             else if (line.compare(0, 7, "@value ") == 0)
                 rq.type = line.substr(7);   // A value's type, as the program that made it spells it.
             else if (line.compare(0, 6, "@size ") == 0)
@@ -1168,8 +1190,9 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                 if (ok) reads.push_back(line.substr(65));
             }
         }
-        // Under --comptime-pure an entry that is not of a pure run is run again, to be refused.
-        if (ok && sized && saved.size() - pos == size && (cachedpure || !env.pureonly)) {
+        bool need_pure_link = env.pureonly || rq.auto_pure;
+        if (ok && sized && saved.size() - pos == size &&
+            (!need_pure_link || (cachedpure && cachedpurelinked))) {
             text = saved.substr(pos);
             cached = true;
         }
@@ -1239,7 +1262,9 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
         run.declared = inp.declaredpaths;
         run.allowed_dirs = inp.alloweddirs;
         run.strict = env.strict;
-        auto code = RunComptimeJit(sub, run, vpath, env.exe, dir, env.steps, JIT_READ_TRACK, fail);
+        bool run_pure_only = env.pureonly || rq.auto_pure;
+        auto code = RunComptimeJit(sub, run, vpath, env.exe, dir, env.steps, JIT_READ_TRACK, fail,
+                                   run_pure_only);
         if (!run.refused.empty())
             fail(cat("the #run reads ", run.refused[0], ", which no #import_file declares (--comptime-strict)"));
         if (run.failedat) {
@@ -1280,6 +1305,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
                 Append(saved, "@decls ", ComptimeHashHex(cat(run.decls, '\0', HashDeclTableSemantic(run.tables, ~1ULL))), "\n");
         }
         if (pureprog) Append(saved, "@pure\n");
+        if (pureprog && run_pure_only) Append(saved, "@pure_linked\n");
         if (rq.value) Append(saved, "@value ", rq.type, "\n");
         Append(saved, "@size ", text.size(), "\n---\n", text);
         WriteFileAtomic(entry, saved);   // A cache that cannot be written is only slower.
@@ -1415,11 +1441,11 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
                 for (size_t si = 1; si < probep->sources.size(); si++)
                     b3.UpdateSep(*probep->sources[si].second);
             }
-            cache_entries[idx] = cat(GooseHome(), "/comptime/", b3.Hex(), ".txt");
+            cache_entries[idx] = cas::ObjectPath(cas::KeyHex("ct", b3.Hex()), "txt");
             if (string saved; LoadFile(cache_entries[idx], saved)) {
                 auto pos = saved.find('\n');
                 bool ok = pos != string::npos && saved.compare(0, pos, "goose-comptime 3") == 0;
-                bool sized = false, cachedpure = false;
+                bool sized = false, cachedpure = false, cachedpurelinked = false;
                 size_t sz = 0;
                 string ty;
                 vector<string> cached_reads;
@@ -1443,6 +1469,7 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
                             ok = line.substr(sp + 1) == HashDeclTableSemantic(dt, mask);
                         }
                     } else if (line == "@pure") cachedpure = true;
+                    else if (line == "@pure_linked") cachedpurelinked = true;
                     else if (line.compare(0, 7, "@value ") == 0) ty = line.substr(7);
                     else if (line.compare(0, 6, "@size ") == 0) sized = true, sz = strtoull(line.c_str() + 6, nullptr, 10);
                     else {
@@ -1450,8 +1477,9 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
                         if (ok) cached_reads.push_back(line.substr(65));
                     }
                 }
+                bool need_pure_link = env.pureonly || it.rq.auto_pure;
                 if (ok && sized && !ty.empty() && saved.size() - pos == sz &&
-                    (cachedpure || (!env.pureonly && !it.rq.auto_pure))) {
+                    (!need_pure_link || (cachedpure && cachedpurelinked))) {
                     check_batch_reads(resolved[idx], cached_reads, it.rq);
                     it.rq.type = ty;
                     it.bytes = saved.substr(pos);
@@ -1545,7 +1573,15 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
         run.declared = resolved[grp[0]].declaredpaths;
         run.allowed_dirs = resolved[grp[0]].alloweddirs;
         run.strict = env.strict;
-        auto code = RunComptimeJit(sub, run, vpath, env.exe, dir, env.steps, JIT_READ_TRACK);
+        bool batch_pure_only = env.pureonly || is_auto;
+        int code = -1;
+        try {
+            code = RunComptimeJit(sub, run, vpath, env.exe, dir, env.steps, JIT_READ_TRACK,
+                                  nullptr, batch_pure_only);
+        } catch (const CompileError &) {
+            retry_each();
+            continue;
+        }
         if (code != 0 || run.expired || run.failedat || !run.refused.empty() ||
             run.slots.size() != grp.size() || (pureprog && !run.reads.empty())) {
             retry_each();
@@ -1571,6 +1607,7 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
                     Append(saved, "@decls ", ComptimeHashHex(cat(run.decls, '\0', HashDeclTableSemantic(run.tables, ~1ULL))), "\n");
             }
             if (pureprog) Append(saved, "@pure\n");
+            if (pureprog && batch_pure_only) Append(saved, "@pure_linked\n");
             Append(saved, "@value ", it.rq.type, "\n@size ", it.bytes.size(), "\n---\n", it.bytes);
             if (!cache_entries[idx].empty()) WriteFileAtomic(cache_entries[idx], saved);
             if (env.outer && !it.rq.internal && !it.rq.auto_pure) {
@@ -2476,8 +2513,9 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
                                    ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
                                    ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0",
                                    '\0', ast.target.mode, "\n", vtext));
-    auto entry = cat(GooseHome(), "/constcheck/", key, ".ok");
-    auto diag_entry = cat(GooseHome(), "/constcheck/", key, ".diag");
+    auto cc_key = cas::KeyHex("constcheck", key);
+    auto entry = cas::ObjectPath(cc_key, "ok");
+    auto diag_entry = cas::ObjectPath(cc_key, "diag");
     if (FileExists(entry)) {
         RecordComptimeTrace(env.stats, env.trace, cat("#const_check (", sites.size(), ")"), 0.0, "cached");
         return;
@@ -2533,7 +2571,7 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
     run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
     run.trace = env.trace; run.stats = env.stats;
     run.label = "#const_check";
-    int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE);
+    int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE, nullptr, true);
     if (run.failedat) {
         Diagnostic d;
         d.message = run.failmsg;
@@ -2596,7 +2634,7 @@ inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
                                    ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
                                    ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0",
                                    '\0', ast.target.mode, "\n", vtext));
-    auto entry = cat(GooseHome(), "/expects/", key, ".ok");
+    auto entry = cas::ObjectPath(cas::KeyHex("expects", key), "ok");
     if (FileExists(entry)) {
         RecordComptimeTrace(env.stats, env.trace, cat("@expect (", expects.size(), ")"), 0.0, "cached");
         return (int)expects.size();
@@ -2628,7 +2666,7 @@ inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
     run.mem_limit_mb = ResolveComptimeMemLimitMB(env.mem_mb);
     run.trace = env.trace; run.stats = env.stats;
     run.label = "@expect";
-    int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE);
+    int code = RunComptimeJit(sub, run, vpath, exe, "", steps, JIT_READ_NONE, nullptr, true);
     if (run.failedat) {
         Diagnostic d;
         d.message = run.failmsg;
@@ -2706,6 +2744,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         auto nl = raw.find('\n');
         if (nl == string::npos || raw.compare(0, nl, "goose-check 3") != 0) return false;
         cached_pure = false;
+        bool cached_pure_linked = false;
         size_t pos = nl + 1;
         for (;;) {
             auto eol = raw.find('\n', pos);
@@ -2714,15 +2753,17 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             pos = eol + 1;
             if (ln == "---") break;
             if (ln == "@pure") cached_pure = true;
+            else if (ln == "@pure_linked") cached_pure_linked = true;
             else return false;
         }
-        if (env.pureonly && !cached_pure) return false;
+        if (env.pureonly && !(cached_pure && cached_pure_linked)) return false;
         out_body = raw.substr(pos);
         return true;
     };
-    auto save_check_cache = [&](const string &centry, const string &body, bool is_pure) {
+    auto save_check_cache = [&](const string &centry, const string &body, bool is_pure, bool pure_linked) {
         string s = "goose-check 3\n";
         if (is_pure) s += "@pure\n";
+        if (is_pure && pure_linked) s += "@pure_linked\n";
         s += "---\n";
         s += body;
         WriteFileAtomic(centry, s);
@@ -2801,7 +2842,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         cb3.Update(target_sig); cb3.UpdateByte(0);
         cb3.Update(cat(env.steps, '\0', env.stack_depth, "\n", src_sig));
         it.ch_hex = cb3.Hex();
-        it.centry = cat(home_abs, "/checkcache/", it.ch_hex, ".out");
+        it.centry = cas::ObjectPath(cas::KeyHex("check", it.ch_hex), "out");
         it.from_cache = load_check_cache(it.centry, it.check_out, it.is_pure);
         it.have_output = it.from_cache;
         if (it.from_cache) {
@@ -2869,7 +2910,13 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         run.declared = it0.inp.declaredpaths;
         run.allowed_dirs = it0.inp.alloweddirs;
         run.strict = env.strict;
-        int code = RunComptimeJit(sub, run, bvpath, env.exe, it0.dir, env.steps, JIT_READ_TRACK);
+        int code = -1;
+        try {
+            code = RunComptimeJit(sub, run, bvpath, env.exe, it0.dir, env.steps, JIT_READ_TRACK,
+                                  nullptr, env.pureonly);
+        } catch (const CompileError &) {
+            continue;
+        }
         if (code != 0 || run.expired || run.failedat || !run.refused.empty() || (pureprog && !run.reads.empty()))
             continue; // Fall back to per-item error handling.
         // Split output by `\n__GS_CHK_SEP__<idx>\n`.
@@ -2891,7 +2938,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             items[idx].from_cache = false;
             items[idx].is_pure = pureprog;
             items[idx].reads = run.reads;
-            if (run.reads.empty()) save_check_cache(items[idx].centry, items[idx].check_out, pureprog);
+            if (run.reads.empty()) save_check_cache(items[idx].centry, items[idx].check_out, pureprog, env.pureonly);
         }
     }
 
@@ -2901,24 +2948,25 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         if (it.skip) continue;
         if (!it.have_output && it.want_native) {
             // Tier Native (`#comptime(native)` / `--comptime-opt`): compile once with `--release`
-            // into `$GOOSE_HOME/checkbin/<bin_hash>` (full `par for`, `cuda_rt`, `io_ring`, `sqlite`),
+            // into `$GOOSE_HOME/cas/<aa>/<bin_hash>` (full `par for`, `cuda_rt`, `io_ring`, `sqlite`),
             // stream live stderr progress, enforce time/RAM caps, and cache verdict output.
-            auto checkbin_dir = cat(home_abs, "/checkbin");
-            auto ckpt_dir = cat(home_abs, "/checkckpt/", it.ch_hex);
+            auto bin_cas_key = cas::KeyHex("checkbin", it.bin_hex);
+            auto ckpt_dir = cas::CheckpointDir(cas::KeyHex("checkckpt", it.ch_hex));
+            auto tmp_work = cas::SubDir("tmp");
             std::error_code ec;
-            filesystem::create_directories(checkbin_dir, ec);
+            filesystem::create_directories(tmp_work, ec);
             filesystem::create_directories(ckpt_dir, ec);
             auto uniq = RandomHex16();
             #ifdef _WIN32
-                auto bin_path = cat(checkbin_dir, "/", it.bin_hex, ".exe");
-                auto bin_tmp = cat(checkbin_dir, "/", it.bin_hex, ".", uniq, ".tmp.exe");
+                auto bin_path = cas::ObjectPath(bin_cas_key, "exe");
+                auto bin_tmp = cas::TempPathFor(bin_path, ".tmp.exe");
             #else
-                auto bin_path = cat(checkbin_dir, "/", it.bin_hex);
-                auto bin_tmp = cat(checkbin_dir, "/", it.bin_hex, ".", uniq, ".tmp");
+                auto bin_path = cas::ObjectPath(bin_cas_key);
+                auto bin_tmp = cas::TempPathFor(bin_path, ".tmp");
             #endif
-            auto tbl_path = cat(checkbin_dir, "/", it.ch_hex, ".", uniq, ".tables");
-            auto out_path = cat(checkbin_dir, "/", it.ch_hex, ".", uniq, ".out.tmp");
-            auto fail_path = cat(checkbin_dir, "/", it.ch_hex, ".", uniq, ".fail.tmp");
+            auto tbl_path = cat(tmp_work, "/", it.ch_hex, ".", uniq, ".tables");
+            auto out_path = cat(tmp_work, "/", it.ch_hex, ".", uniq, ".out.tmp");
+            auto fail_path = cat(tmp_work, "/", it.ch_hex, ".", uniq, ".fail.tmp");
             struct TempFilesGuard {
                 vector<string> paths;
                 ~TempFilesGuard() {
@@ -2928,49 +2976,46 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             } tmp_guard;
             tmp_guard.paths = { tbl_path, out_path, fail_path };
             if (!FileExists(bin_path)) {
-                FileLock lock(cat(checkbin_dir, "/", it.bin_hex, ".lock"), "building native #check");
-                if (!FileExists(bin_path)) {
-                    auto vsrc_dir = it.dir.empty() ? checkbin_dir : AbsolutePath(it.dir);
-                    auto vsrc = cat(vsrc_dir, "/.goose_ct_", it.bin_hex, "_", uniq, ".goose");
+                filesystem::create_directories(filesystem::path(bin_path).parent_path(), ec);
+                auto vsrc_dir = it.dir.empty() ? tmp_work : AbsolutePath(it.dir);
+                auto vsrc = cat(vsrc_dir, "/.goose_ct_", it.bin_hex, "_", uniq, ".goose");
+                tmp_guard.paths.push_back(vsrc);
+                tmp_guard.paths.push_back(bin_tmp);
+                if (!WriteFileAtomic(vsrc, it.vtext)) {
+                    vsrc = cat(tmp_work, "/.goose_ct_", it.bin_hex, "_", uniq, ".goose");
                     tmp_guard.paths.push_back(vsrc);
-                    tmp_guard.paths.push_back(bin_tmp);
                     if (!WriteFileAtomic(vsrc, it.vtext)) {
-                        vsrc = cat(checkbin_dir, "/.goose_ct_", it.bin_hex, "_", uniq, ".goose");
-                        tmp_guard.paths.push_back(vsrc);
-                        if (!WriteFileAtomic(vsrc, it.vtext)) {
-                            Diagnostic d;
-                            d.where = LocOf(rq.line);
-                            d.message = d.text = cat("error: #comptime(native) cannot write temporary source: ", vsrc);
-                            ast.Report(d);
-                            continue;
-                        }
-                    }
-                    if (env.trace) {
-                        fprintf(stderr, "[comptime] build native #check: %s\n", rq.call.c_str());
-                        fflush(stderr);
-                    }
-                    vector<string> bargv = { env.exe, "build", "--release", vsrc, "-o", bin_tmp };
-                    for (auto &sd : env.stdlibdirs) {
-                        bargv.push_back("--stdlib");
-                        bargv.push_back(sd);
-                    }
-                    auto bres = RunProcess(bargv, "", false);
-                    if (!bres.started || bres.code != 0) {
                         Diagnostic d;
                         d.where = LocOf(rq.line);
-                        d.message = d.text = cat("error: #comptime(native) #check #run failed to build: ",
-                                                 rq.call, "\n", bres.output);
+                        d.message = d.text = cat("error: #comptime(native) cannot write temporary source: ", vsrc);
                         ast.Report(d);
                         continue;
                     }
-                    ec = RenamePath(bin_tmp, bin_path);
-                    if (ec) {
-                        Diagnostic d;
-                        d.where = LocOf(rq.line);
-                        d.message = d.text = cat("error: #comptime(native) failed to install binary: ", bin_path);
-                        ast.Report(d);
-                        continue;
-                    }
+                }
+                if (env.trace) {
+                    fprintf(stderr, "[comptime] build native #check: %s\n", rq.call.c_str());
+                    fflush(stderr);
+                }
+                vector<string> bargv = { env.exe, "build", "--release", vsrc, "-o", bin_tmp };
+                for (auto &sd : env.stdlibdirs) {
+                    bargv.push_back("--stdlib");
+                    bargv.push_back(sd);
+                }
+                auto bres = RunProcess(bargv, "", false);
+                if (!bres.started || bres.code != 0) {
+                    Diagnostic d;
+                    d.where = LocOf(rq.line);
+                    d.message = d.text = cat("error: #comptime(native) #check #run failed to build: ",
+                                             rq.call, "\n", bres.output);
+                    ast.Report(d);
+                    continue;
+                }
+                if (!cas::PublishFile(bin_tmp, bin_path)) {
+                    Diagnostic d;
+                    d.where = LocOf(rq.line);
+                    d.message = d.text = cat("error: #comptime(native) failed to install binary: ", bin_path);
+                    ast.Report(d);
+                    continue;
                 }
             }
             if (!WriteComptimeTablesFile(tbl_path, snap_tables)) {
@@ -3058,7 +3103,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
                 continue;
             }
             LoadFile(out_path, it.check_out);
-            save_check_cache(it.centry, it.check_out, false);
+            save_check_cache(it.centry, it.check_out, false, false);
             it.have_output = true;
             it.from_cache = false;
             it.is_pure = false;
@@ -3119,7 +3164,8 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             run.declared = it.inp.declaredpaths;
             run.allowed_dirs = it.inp.alloweddirs;
             run.strict = env.strict;
-            int code = RunComptimeJit(sub, run, it.vpath, env.exe, it.dir, env.steps, JIT_READ_TRACK);
+            int code = RunComptimeJit(sub, run, it.vpath, env.exe, it.dir, env.steps, JIT_READ_TRACK,
+                                      nullptr, env.pureonly);
             if (!run.refused.empty()) {
                 Diagnostic d;
                 d.where = LocOf(rq.line);
@@ -3166,7 +3212,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             it.from_cache = false;
             it.is_pure = pureprog;
             it.reads = std::move(run.reads);
-            if (it.reads.empty()) save_check_cache(it.centry, it.check_out, pureprog);
+            if (it.reads.empty()) save_check_cache(it.centry, it.check_out, pureprog, env.pureonly);
         }
         if (!frozen) {
             ast.comptime_tcb.push_back({
@@ -3403,7 +3449,8 @@ inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path
     run.trace = env.trace; run.stats = env.stats;
     run.label = codemod_path;
     run.strict = env.strict;
-    int code = RunComptimeJit(sub, run, codemod_path, env.exe, "", env.steps, JIT_READ_STRICT_ONLY);
+    int code = RunComptimeJit(sub, run, codemod_path, env.exe, "", env.steps, JIT_READ_STRICT_ONLY,
+                              nullptr, env.pureonly);
     if (run.failedat) {
         fprintf(stderr, "%s:%lld: error: %s\n", run.failfile.c_str(), (long long)run.failline, run.failmsg.c_str());
         return 1;

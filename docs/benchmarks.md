@@ -1,6 +1,6 @@
 # Gfork Performance & Benchmark Ledger
 
-> **Status**: Authoritative cross-subsystem performance tracker through **Phase 35 ✅ COMPLETE (Stages 35A–35C)** (`HEAD` synced with upstream `aardappel/goose` `34cdaa04`).
+> **Status**: Authoritative cross-subsystem performance tracker through **Phase 36 / Stage 36A ✅ COMPLETE** (Phases 31–35 ✅ 100% COMPLETE; `HEAD` synced with upstream `aardappel/goose` `34cdaa04`).
 > **Standing Maintenance Rule**: Whenever a phase affects runtime speed, throughput, latency, memory (RSS), binary size, or compile/verification speed, this document **and** PR #1 **must** be updated in the same commit with **both absolute measurements AND exact win/loss factors (`×` / `%`)** on quiet, uncontended runs.
 > **Companion Guides**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Phases 31–36 Roadmap](design/followup_plan_phases31_plus.md)
 
@@ -114,6 +114,7 @@ Single-vCPU (`taskset -c 0` server / `4-11` `k6 v2.4.0`), 50,000 users / 500,000
 | **`tla2goose.goose` cold `-O2` (WSL2 GCC 15.2)** | `--no-shards`: 14.15 s | **6.28 s** (18 shards) | **2.25× faster** (-55.6%) | Auto action-group sub-sharding + parallel GCC + `@objs.rsp` |
 | **Compiler self-build (`-O3`, GCC 15.2)** | 1 TU: 148.0 s clean / 145.0 s edit | **67.9 s** clean / **1.55–19.7 s** edit | **2.18×** clean · **7.4–93.5×** incremental | 15 modular `tu_*.cpp` + CMake PCH + out-of-line `runtime_inline.cpp` |
 | **Phase 31D `--profile checked` Runtime** | `--debug` (`-O0` + `GS_DEBUG`) | **`--profile checked`** (`-O3` + `GS_DEBUG` + contracts ON) | **23.0× faster** than `--debug` | Keeps full runtime overflow/bounds/contract traps at `-O3` speed for VOPR/Jepsen chaos |
+| **Stage 36A Cold/Warm `#run` + Unified BLAKE3 CAS** | Pre-36A cold `#run`: 15–40 ms (`134 KB` raw JIT C headers) · 6 legacy cache dirs | **No-stdlib `#run` WSL2**: **5.99 ms** cold E2E delta (`0.1 ms` JIT exec) / **0.0 ms** warm CAS (`1.55 ms` E2E); **`std` `#run`**: **20.9 ms** cold / **0.0 ms** warm CAS; **multi-stdlib Win**: **210 → 141 ms**; **Z3 rename/move**: **0 re-proofs**; **LSP badges**: **`<1 ms`** semantic CAS | **2.5–6.7×** faster cold `#run` · **`134 → ~14–18 KB`** JIT header slimming | Unified `$GOOSE_HOME/cas/<aa>/<blake3>[.ext]` + `RuntimeExtIndex` `usedexterns` filtering + `StdlibFileCache` + alpha-renamed `AstSemanticHasher` + fail-closed link-time `--comptime-pure` |
 
 ---
 

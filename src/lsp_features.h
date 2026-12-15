@@ -2225,40 +2225,21 @@ inline bool InlayHints(Workspace &ws, const Json &params, JsonOut &j) {
             }
         }
     }
-    // Cached Z3 verdict inlay badges (<1 ms disk lookup, zero solver work on keystrokes).
+    // Cached Z3/spec verdict inlay badges (<1 ms CAS lookup, zero solver work on keystrokes;
+    // survives file rename/move, reformatting, local/param renames, and function moves).
     if (an.ast && f.fileidx >= 0 && f.fileidx < (int)an.ast->sources.size()) {
-        auto vpath = Z3VerdictCachePath(an.ast->sources[(size_t)f.fileidx].first);
-        string vtext;
-        if (!vpath.empty() && LoadFile(vpath, vtext)) {
-            size_t pos = 0;
-            bool hash_ok = false;
-            if (vtext.rfind("#hash ", 0) == 0) {
-                auto eol = vtext.find('\n');
-                auto saved_h = string_view(vtext).substr(6, (eol == string::npos ? vtext.size() : eol) - 6);
-                while (!saved_h.empty() && saved_h.back() == '\r') saved_h.remove_suffix(1);
-                hash_ok = saved_h == Hex16(f.text.text);
-                pos = eol == string::npos ? vtext.size() : eol + 1;
-            }
+        map<int, string> cached_badges;
+        if (ast_hash::LoadCasVerdictBadges(*an.ast, f.fileidx, f.text.text, cached_badges)) {
             auto max_lines = (int)f.text.Lines();
-            while (hash_ok && pos < vtext.size()) {
-                auto eol = vtext.find('\n', pos);
-                auto line_sv = string_view(vtext).substr(pos, (eol == string::npos ? vtext.size() : eol) - pos);
-                auto tab = line_sv.find('\t');
-                if (tab != string_view::npos && tab > 0) {
-                    auto ln = atoi(string(line_sv.substr(0, tab)).c_str());
-                    auto badge = string(line_sv.substr(tab + 1));
-                    while (!badge.empty() && (badge.back() == '\r' || badge.back() == ' ')) badge.pop_back();
-                    if (ln >= 1 && ln <= max_lines && !badge.empty()) {
-                        auto lstart = f.text.OffsetOfPosition(ln - 1, 0);
-                        auto lend = f.text.text.find('\n', lstart);
-                        if (lend == string::npos) lend = f.text.text.size();
-                        if (lend > lstart && f.text.text[lend - 1] == '\r') lend--;
-                        if (lend >= from && lend <= to)
-                            WriteInlayHint(j, f.text, lend, cat("  ", badge), IH_TYPE, false);
-                    }
+            for (auto &[ln, badge] : cached_badges) {
+                if (ln >= 1 && ln <= max_lines && !badge.empty()) {
+                    auto lstart = f.text.OffsetOfPosition(ln - 1, 0);
+                    auto lend = f.text.text.find('\n', lstart);
+                    if (lend == string::npos) lend = f.text.text.size();
+                    if (lend > lstart && f.text.text[lend - 1] == '\r') lend--;
+                    if (lend >= from && lend <= to)
+                        WriteInlayHint(j, f.text, lend, cat("  ", badge), IH_TYPE, false);
                 }
-                if (eol == string::npos) break;
-                pos = eol + 1;
             }
         }
     }

@@ -2119,19 +2119,50 @@ struct GlslEmitter {
 inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const string &)> &compile_comp) {
     VerifyGpuAbortFree(ast, true);
     if (!ast.errors.empty()) return;
+    ast_hash::AstSemanticHasher hasher(ast);
     for (auto &rq : ast.gpu_reqs) {
         if (rq.kind == Ast::GpuEmitReq::PTX) {
+            auto key = cas::KeyHex2("ptx", cat(CompilerVersion(), "|", rq.block_x, ",", rq.block_y, ",",
+                                               rq.block_z, "|", rq.smem_max, "|", rq.fast_math ? "1" : "0"),
+                                    hasher.HashFnSpec(rq.spec));
+            string cached;
+            if (cas::Get(key, cached, "ptx") && !cached.empty()) {
+                ast.shaders[rq.key] = std::move(cached);
+                continue;
+            }
             gpu_detail::PtxEmitter em(ast);
-            ast.shaders[rq.key] = em.EmitKernel(rq.spec, rq.block_x, rq.block_y, rq.block_z, rq.fast_math);
+            auto ptx = em.EmitKernel(rq.spec, rq.block_x, rq.block_y, rq.block_z, rq.fast_math);
+            if (!em.bad && !ptx.empty()) cas::Put(key, ptx, "ptx");
+            ast.shaders[rq.key] = std::move(ptx);
         } else if (rq.kind == Ast::GpuEmitReq::GLSL) {
+            auto key = cas::KeyHex2("glsl", cat(CompilerVersion(), "|", rq.block_x, ",", rq.block_y, ",",
+                                                rq.block_z, "|", rq.smem_max),
+                                    hasher.HashFnSpec(rq.spec));
+            string cached;
+            if (cas::Get(key, cached, "glsl") && !cached.empty()) {
+                ast.shaders[rq.key] = std::move(cached);
+                continue;
+            }
             gpu_detail::GlslEmitter em(ast);
-            ast.shaders[rq.key] = em.EmitKernel(rq.spec, rq.block_x, rq.block_y, rq.block_z);
+            auto glsl = em.EmitKernel(rq.spec, rq.block_x, rq.block_y, rq.block_z);
+            if (!em.bad && !glsl.empty()) cas::Put(key, glsl, "glsl");
+            ast.shaders[rq.key] = std::move(glsl);
         } else if (rq.kind == Ast::GpuEmitReq::SPIRV) {
+            auto key = cas::KeyHex2("spv", cat(CompilerVersion(), "|", rq.block_x, ",", rq.block_y, ",",
+                                               rq.block_z, "|", rq.smem_max),
+                                    hasher.HashFnSpec(rq.spec));
+            string cached;
+            if (cas::Get(key, cached, "spv") && !cached.empty()) {
+                ast.shaders[rq.key] = std::move(cached);
+                continue;
+            }
             gpu_detail::GlslEmitter em(ast);
             auto glsl = em.EmitKernel(rq.spec, rq.block_x, rq.block_y, rq.block_z);
             if (em.bad) continue;
             try {
-                ast.shaders[rq.key] = compile_comp(glsl, cat(rq.spec->sf->name, ".comp"));
+                auto spv = compile_comp(glsl, cat(rq.spec->sf->name, ".comp"));
+                if (!spv.empty()) cas::Put(key, spv, "spv");
+                ast.shaders[rq.key] = std::move(spv);
             } catch (CompileError &e) {
                 Diagnostic d;
                 d.where = LocOf(rq.call_line);
@@ -2141,8 +2172,19 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
         } else if (rq.kind == Ast::GpuEmitReq::REDUCE_PTX) {
             auto it = ast.proved_monoids.find(rq.spec);
             if (it == ast.proved_monoids.end()) continue; // Already reported in VerifyGpuAbortFree.
+            auto key = cas::KeyHex2("ptx_red", cat(CompilerVersion(), "|", rq.block_x, "|",
+                                                   rq.smem_max, "|", it->second.first, "|",
+                                                   it->second.second ? "1" : "0"),
+                                    hasher.HashFnSpec(rq.spec));
+            string cached;
+            if (cas::Get(key, cached, "ptx") && !cached.empty()) {
+                ast.shaders[rq.key] = std::move(cached);
+                continue;
+            }
             gpu_detail::PtxEmitter em(ast);
-            ast.shaders[rq.key] = em.EmitMonoidReduce(rq.spec, it->second.first, rq.block_x, it->second.second);
+            auto ptx = em.EmitMonoidReduce(rq.spec, it->second.first, rq.block_x, it->second.second);
+            if (!em.bad && !ptx.empty()) cas::Put(key, ptx, "ptx");
+            ast.shaders[rq.key] = std::move(ptx);
         }
     }
 }

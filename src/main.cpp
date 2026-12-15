@@ -616,7 +616,8 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                     string path;
                     int pkg = 0;
                     int fileidx = -1;
-                    unique_ptr<string> contents;
+                    shared_ptr<const string> contents;
+                    shared_ptr<const CachedStdlibFile> cached_std;
                     bool loaded_ok = false;
                     bool parallel_ok = false;
                     bool warned = false;
@@ -633,9 +634,19 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                     bi.pkg = pk;
                     batch.push_back(std::move(bi));
                 }
-                // Load files from disk in parallel first.
+                // Load files from disk in parallel first (stdlib hits immutable bytes+token cache).
                 auto load_one = [&](size_t i) {
-                    auto c = make_unique<string>();
+                    if (batch[i].pkg >= 0 && batch[i].pkg < (int)ast.packages.size() &&
+                        ast.packages[batch[i].pkg].stdlib) {
+                        if (auto ce = StdlibFileCache::Instance().Get(batch[i].path)) {
+                            batch[i].loaded_ok = true;
+                            batch[i].parallel_ok = can_parallel_parse(*ce->bytes);
+                            batch[i].contents = ce->bytes;
+                            batch[i].cached_std = std::move(ce);
+                            return;
+                        }
+                    }
+                    auto c = make_shared<string>();
                     if (LoadSource(batch[i].path, *c)) {
                         batch[i].loaded_ok = true;
                         batch[i].parallel_ok = can_parallel_parse(*c);
@@ -686,7 +697,9 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                                 sub->sink = [&bi](const Diagnostic &) { bi.warned = true; };
                                 auto &[fn, src] = ast.sources[bi.fileidx];
                                 try {
-                                    bi.imports = ParseFileTop(*sub, fn, *src, bi.fileidx, {});
+                                    const auto *ct = bi.cached_std ? bi.cached_std->tokens.get() : nullptr;
+                                    const auto *cs = bi.cached_std ? bi.cached_std->svals.get() : nullptr;
+                                    bi.imports = ParseFileTop(*sub, fn, *src, bi.fileidx, {}, {}, nullptr, false, ct, cs);
                                     bi.sub = std::move(sub);
                                 } catch (...) {
                                     bi.sub.reset();
@@ -712,8 +725,10 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                         enqueue_imports(filename, bi.path, bi.fileidx, bi.pkg, bi.imports);
                     } else {
                         bi.sub.reset();
+                        const auto *ct = bi.cached_std ? bi.cached_std->tokens.get() : nullptr;
+                        const auto *cs = bi.cached_std ? bi.cached_std->svals.get() : nullptr;
                         auto imports = ParseFileTop(ast, filename, source, bi.fileidx,
-                                                    make_addsource(bi.pkg));
+                                                    make_addsource(bi.pkg), {}, nullptr, false, ct, cs);
                         enqueue_imports(filename, bi.path, bi.fileidx, bi.pkg, imports);
                     }
                 }
@@ -721,16 +736,26 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             }
             auto [path, pkg] = queue.back();
             queue.pop_back();
-            auto contents = make_unique<string>();
+            shared_ptr<const string> contents;
+            shared_ptr<const CachedStdlibFile> cached_std;
             if (auto text = sources ? sources(path) : nullptr) {
-                *contents = *text;
-                StripBom(*contents);
-            } else if (!LoadSource(path, *contents)) {
-                auto it = importedat.find(path);
-                if (it == importedat.end()) throw CompileError { cat("cannot open file: ", path) };
-                ast.Report(ImportDiagnostic(it->second.first, it->second.second,
-                                            cat("cannot open file: ", path)));
-                continue;
+                auto owned = make_shared<string>(*text);
+                StripBom(*owned);
+                contents = std::move(owned);
+            } else if (pkg >= 0 && pkg < (int)ast.packages.size() && ast.packages[pkg].stdlib) {
+                cached_std = StdlibFileCache::Instance().Get(path);
+                if (cached_std) contents = cached_std->bytes;
+            }
+            if (!contents) {
+                auto owned = make_shared<string>();
+                if (!LoadSource(path, *owned)) {
+                    auto it = importedat.find(path);
+                    if (it == importedat.end()) throw CompileError { cat("cannot open file: ", path) };
+                    ast.Report(ImportDiagnostic(it->second.first, it->second.second,
+                                                cat("cannot open file: ", path)));
+                    continue;
+                }
+                contents = std::move(owned);
             }
             auto fileidx = (int)ast.sources.size();
             ast.sources.emplace_back(path, std::move(contents));
@@ -739,9 +764,12 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             importsof.emplace_back();
             string filename = ast.sources.back().first;
             const string &source = *ast.sources.back().second;
+            const auto *ct = cached_std ? cached_std->tokens.get() : nullptr;
+            const auto *cs = cached_std ? cached_std->svals.get() : nullptr;
             // The text a `#insert #run` makes is a file of this package, which
             // nothing imports and which imports nothing of its own.
-            auto imports = ParseFileTop(ast, filename, source, fileidx, make_addsource(pkg));
+            auto imports = ParseFileTop(ast, filename, source, fileidx, make_addsource(pkg),
+                                        {}, nullptr, false, ct, cs);
             enqueue_imports(filename, path, fileidx, pkg, imports);
         }
     };
@@ -1118,6 +1146,26 @@ static void AppendCDefines(string &out, const vector<string> &cdefines) {
     }
 }
 
+static const string &CachedJitCH() {
+    static const string s = StripCCommentsAndBlankLines(RuntimeSections({ "jit_c.h" }));
+    return s;
+}
+
+static const string &CachedSlimRuntimeH(bool need_threads, bool debug) {
+    static const string tbl[4] = {
+        SlimRuntimeForJit(RuntimeSections({ "runtime.h" }), false, false),
+        SlimRuntimeForJit(RuntimeSections({ "runtime.h" }), false, true),
+        SlimRuntimeForJit(RuntimeSections({ "runtime.h" }), true,  false),
+        SlimRuntimeForJit(RuntimeSections({ "runtime.h" }), true,  true),
+    };
+    return tbl[(need_threads ? 2 : 0) + (debug ? 1 : 0)];
+}
+
+static const string &CachedStrippedRuntimeH() {
+    static const string s = StripCCommentsAndBlankLines(RuntimeSections({ "runtime.h" }));
+    return s;
+}
+
 static string AssembleC(CodeGen &cg, const string &filename, const vector<string> &cdefines,
                         const vector<string> &inc_headers, bool separate, bool embedded = false) {
     string out = cat("/* Generated by the Goose compiler from ", filename,
@@ -1133,9 +1181,27 @@ static string AssembleC(CodeGen &cg, const string &filename, const vector<string
                               : " */\n\n",
                      cg.predefs);
     AppendCDefines(out, cdefines);
+    bool is_dbg = false;
+    bool need_th = cg.usesthreads || cg.usespar || cg.library;
+    bool can_slim_rt = true;
+    auto parse_macro_bool = [&](string_view d, string_view name, bool &flag) {
+        if (d == name) { flag = true; return; }
+        if (d.size() > name.size() && d.compare(0, name.size(), name) == 0 && d[name.size()] == '=') {
+            auto val = d.substr(name.size() + 1);
+            if (val.empty()) { can_slim_rt = false; return; }
+            char *endp = nullptr;
+            string s(val);
+            long v = strtol(s.c_str(), &endp, 0);
+            if (!endp || *endp != 0) { can_slim_rt = false; return; }
+            flag = (v != 0);
+        }
+    };
+    for (auto &d : cdefines) {
+        parse_macro_bool(d, "GS_DEBUG", is_dbg);
+        parse_macro_bool(d, "GS_NEED_THREADS", need_th);
+    }
     if (embedded)
-        Append(out, "#define GS_EMBEDDED_JIT 1\n",
-               RuntimeSections({ "jit_c.h" }));
+        Append(out, "#define GS_EMBEDDED_JIT 1\n", CachedJitCH());
     string ctdefs;
     if (cg.ast.cttick) {
         if (cg.ast.ctsteps > 0)
@@ -1150,10 +1216,15 @@ static string AssembleC(CodeGen &cg, const string &filename, const vector<string
                    "#define GS_CT_LEAVE() (--(gs_tls_state()->ct_depth))\n");
     }
     auto incsec = CodeGen::IncludeSection(inc_headers);
-    if (separate)
-        Append(out, RuntimeSections({ "runtime.h" }), ctdefs, cg.head,
-               RuntimeSections({ "runtime_ext.h" }), incsec, cg.result);
-    else
+    if (separate) {
+        const string &rt_hdr = embedded
+                                   ? (can_slim_rt ? CachedSlimRuntimeH(need_th, is_dbg)
+                                                  : CachedStrippedRuntimeH())
+                                   : RuntimeSections({ "runtime.h" });
+        const string &ext_hdr = cg.slim_ext ? cg.emitted_runtime_ext
+                                            : RuntimeSections({ "runtime_ext.h" });
+        Append(out, rt_hdr, ctdefs, cg.head, ext_hdr, incsec, cg.result);
+    } else
         Append(out, RuntimeSections({ "runtime.h", "runtime_impl.h", "runtime_threads.h" }),
                ctdefs, cg.head, RuntimeSections({ "runtime_ext.h", "runtime_os.h" }), incsec, cg.result);
     if (embedded)
@@ -1162,41 +1233,13 @@ static string AssembleC(CodeGen &cg, const string &filename, const vector<string
     return out;
 }
 
-static string StripBlockComments(string_view s) {
-    string out;
-    out.reserve(s.size());
-    size_t i = 0, n = s.size();
-    while (i < n) {
-        if (s[i] == '"' || s[i] == '\'') {
-            char q = s[i];
-            out.push_back(s[i++]);
-            while (i < n && s[i] != q) {
-                if (s[i] == '\\' && i + 1 < n) out.push_back(s[i++]);
-                out.push_back(s[i++]);
-            }
-            if (i < n) out.push_back(s[i++]);
-        } else if (s[i] == '/' && i + 1 < n && s[i + 1] == '/') {
-            while (i < n && s[i] != '\n') out.push_back(s[i++]);
-        } else if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
-            i = (i + 1 < n) ? i + 2 : n;
-            out.push_back(' ');
-        } else {
-            out.push_back(s[i++]);
-        }
-    }
-    return out;
-}
-
 static string AssembleShardedPreamble(CodeGen &cg, const vector<string> &cdefines, bool fast_tcc) {
     string out = cat("#define GS_SEPARATE_RUNTIME 1\n#define GS_MULTI_TU 1\n"
                      "#define GS_RUNTIME_VERSION ", RuntimeVersion(), "\n", cg.predefs);
     AppendCDefines(out, cdefines);
     if (fast_tcc) Append(out, "#ifdef __TINYC__\n#define GS_EMBEDDED_JIT 1\n",
-                         StripBlockComments(RuntimeSections({ "jit_c.h" })), "#endif\n");
-    auto rt = RuntimeSections({ "runtime.h" });
-    out += fast_tcc ? StripBlockComments(rt) : rt;
+                         CachedJitCH(), "#endif\n");
+    out += fast_tcc ? CachedStrippedRuntimeH() : RuntimeSections({ "runtime.h" });
     return out;
 }
 
@@ -2324,7 +2367,7 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         }
         return h;
     };
-    auto dev_dir = cat(GooseHome(), "/dev");
+    auto dev_dir = cas::SubDir("dev");
     std::error_code mkec;
     filesystem::create_directories(dev_dir, mkec);
     auto bin_path = cat(dev_dir, "/", PathStem(target), "_",
@@ -3527,6 +3570,7 @@ int Main(int argc, char **argv) {
         }
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs);
+        if (!noz3 || verdict || !ast.spec_badges.empty()) ast.SnapshotPreOptFnHashes();
         if (audit) RunAuditReport(ast, msgs, verdict_format);
         if (!auditpolicy.empty()) {
             RunAuditPolicy(ast, auditpolicy);
@@ -3645,8 +3689,9 @@ int Main(int argc, char **argv) {
         bool useshards = verb == "build" && !nocgen && !buildopts.standalone && !buildopts.shared
                          && !buildopts.staticlib && !buildopts.noshards && !buildopts.dryrun && !debuginfo
                          && (buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
+        bool slim_ext = jit && includes.empty() && outfile.empty() && !useshards;
         cgp = make_unique<CodeGen>(ast, runtime_ext_text, norfcheck, library, shared,
-                                   stackcfg.maxstacks, noelide, debuginfo, useshards);
+                                   stackcfg.maxstacks, noelide, debuginfo, useshards, slim_ext);
         auto &cg = *cgp;
         if (stacks) cg.StackReport(msgs, stackcfg);
         // The packages whose native parts the program needs, which a JIT
@@ -3787,16 +3832,16 @@ int Main(int argc, char **argv) {
             auto abs = AbsolutePath(file);
             string dkey;
             for (auto &d : cdefines) Append(dkey, d, "\n");
-            auto key = ComptimeHashHex(cat("script2\n", abs, "\n", optlevel, "\n", nobce, "\n",
-                                           noz3, "\n", contracts_off, "\n", contracts_require_proved,
-                                           "\n", stdlibdir, "\n", ccrequest, "\n", dkey));
-            script_dir = cat(GooseHome(), "/scripts");
+            auto key = cas::KeyHex("script", cat("script2\n", abs, "\n", optlevel, "\n", nobce, "\n",
+                                                 noz3, "\n", contracts_off, "\n", contracts_require_proved,
+                                                 "\n", stdlibdir, "\n", ccrequest, "\n", dkey));
             #ifdef _WIN32
-                script_bin = cat(script_dir, "/", key, ".exe");
+                script_bin = cas::ObjectPath(key, "exe");
             #else
-                script_bin = cat(script_dir, "/", key);
+                script_bin = cas::ObjectPath(key);
             #endif
-            script_deps = cat(script_dir, "/", key, ".deps");
+            script_deps = cas::ObjectPath(key, "deps");
+            script_dir = filesystem::path(script_bin).parent_path().generic_string();
             if (script_cache_hit(script_deps, script_bin))
                 return run_cached_bin(script_bin);
             if (findtc()) {

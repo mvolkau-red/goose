@@ -50,6 +50,7 @@
 // codegen_render.h, codegen_emit.h and codegen_merge.h; the per-node CgX /
 // CgAny / CgStmt overrides are codegen_nodes.h.
 #pragma once
+#include "runtime_filter.h"
 #include "type_queries.h"
 
 namespace goose {
@@ -123,6 +124,8 @@ struct CodeGen {
     // emitted: the prototypes follow it, and a set of pointers would put
     // them in heap-address order, which differs from run to run.
     vector<FnSpec *> usedexterns;
+    bool slim_ext = false;
+    string emitted_runtime_ext;
     // A used extern bound from a shared library (§7.10, the block form) is
     // called through a pointer the runtime fills at start: named by the
     // spec's place among the used externs and its symbol, which is stable
@@ -2580,9 +2583,10 @@ struct CodeGen {
     CodeGen(Ast &_ast, string_view runtime_ext_text,
             bool _norfcheck = false, bool _library = false, bool _sharedlibrary = false,
             int64_t _maxstacks = 0, bool _noelide = false, bool _linedirs = false,
-            bool _multitu = false)
-        : ast(_ast), library(_library), sharedlibrary(_sharedlibrary), multitu(_multitu),
-          norfcheck(_norfcheck), noelide(_noelide), linedirs(_linedirs), maxstacks(_maxstacks) {
+            bool _multitu = false, bool _slim_ext = false)
+        : ast(_ast), slim_ext(_slim_ext), library(_library), sharedlibrary(_sharedlibrary),
+          multitu(_multitu), norfcheck(_norfcheck), noelide(_noelide), linedirs(_linedirs),
+          maxstacks(_maxstacks) {
         auto t_cg0 = chrono::steady_clock::now();
         for (auto t : ast.alltypes)
             if (t->kind == TY_REF && t->ref->pool) poolglobals.insert(t->ref->pool);
@@ -2648,15 +2652,20 @@ struct CodeGen {
                                         : "#define GS_GL (&gs_globals_main)\n");
         // Extern fns: the runtime's own C follows the types it is written
         // against, then user headers, then prototypes for whatever neither
-        // declares.
+        // declares. Under `slim_ext` (cold TinyCC JIT), filter `runtime_ext.h`
+        // strictly to blocks needed by `usedexterns` + `cttick` BEFORE checking
+        // which externs need explicit `ExternProto` (preventing implicit-`int`).
+        if (slim_ext && !runtime_ext_text.empty())
+            emitted_runtime_ext = FilterRuntimeExtForExterns(runtime_ext_text, usedexterns, ast.cttick);
+        string_view ext_view = slim_ext ? string_view(emitted_runtime_ext) : runtime_ext_text;
         string externs, dltables;
-        if (!usedexterns.empty() || !runtime_ext_text.empty()) {
+        if (!usedexterns.empty() || !ext_view.empty()) {
             EmitCoreTypes();
             CT(ast.SliceOf(ast.inttypes[IS_U8], Line {}));
         }
         for (auto sp : usedexterns) {
             if (sp->sf->dylib.empty() &&
-                runtime_ext_text.find(cat(" ", sp->sf->cname, "(")) != string_view::npos)
+                ext_view.find(cat(" ", sp->sf->cname, "(")) != string_view::npos)
                 continue;
             externs += ExternProto(sp);
         }

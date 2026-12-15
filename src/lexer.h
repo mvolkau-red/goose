@@ -105,7 +105,22 @@ inline string QuotedCharAt(const char *p) {
     return s + buf;
 }
 
-// Single-pass SWAR lexer with 256-byte ASCII tables.
+// Pre-tokenized immutable token entry for Stage 36A stdlib cache replay.
+struct CachedToken {
+    TType tok;
+    uint32_t attr_off, attr_len;
+    uint32_t doc_off, doc_len;
+    uint32_t p_off, linestart_off, toklinestart_off;
+    uint32_t prevend_off, prevendlinestart_off, prevtokstart_off;
+    uint32_t stag_off, stag_len;
+    int32_t line, tokline, prevendline, curlies;
+    int32_t sval_idx;
+    int64_t ival;
+    double fval;
+    uint8_t flags;   // bit 0: iuns, bit 1: smultiline
+};
+
+// Single-pass SWAR lexer with 256-byte ASCII tables + optional cached-token replay.
 struct Lexer {
     const char *p = nullptr;         // Scan position in the 0-terminated source.
     const char *linestart = nullptr;
@@ -147,11 +162,53 @@ struct Lexer {
     // (DepthBefore).
     int curlies = 0;
 
+    // Optional Stage 36A cached-token replay (immutable stdlib files).
+    const vector<CachedToken> *ctoks = nullptr;
+    const vector<string> *csvals = nullptr;
+    size_t cidx = 0;
+
+    void ApplyCached(size_t idx) {
+        if (!ctoks || ctoks->empty()) return;
+        if (idx >= ctoks->size()) idx = ctoks->size() - 1;
+        cidx = idx;
+        const auto &ct = (*ctoks)[idx];
+        tok = ct.tok;
+        attr = ct.attr_len ? string_view(source + ct.attr_off, ct.attr_len) : string_view(source + ct.attr_off, 0);
+        doc = ct.doc_len ? string_view(source + ct.doc_off, ct.doc_len) : string_view();
+        p = source + ct.p_off;
+        linestart = source + ct.linestart_off;
+        toklinestart = source + ct.toklinestart_off;
+        prevend = source + ct.prevend_off;
+        prevendlinestart = source + ct.prevendlinestart_off;
+        prevtokstart = source + ct.prevtokstart_off;
+        stag = ct.stag_len ? string_view(source + ct.stag_off, ct.stag_len) : string_view();
+        line = ct.line;
+        tokline = ct.tokline;
+        prevendline = ct.prevendline;
+        curlies = ct.curlies;
+        ival = ct.ival;
+        fval = ct.fval;
+        iuns = (ct.flags & 1) != 0;
+        smultiline = (ct.flags & 2) != 0;
+        if (ct.sval_idx >= 0 && csvals && (size_t)ct.sval_idx < csvals->size())
+            sval = (*csvals)[(size_t)ct.sval_idx];
+        else
+            sval.clear();
+        scanning = false;
+    }
+
     Lexer(string_view _filename, const char *_source, int _fileidx = 0,
-          const char *_end = nullptr)
+          const char *_end = nullptr,
+          const vector<CachedToken> *_ctoks = nullptr,
+          const vector<string> *_csvals = nullptr)
         : p(_source), filename(_filename), source(_source), end(_end), fileidx(_fileidx),
-          prevend(_source), prevendlinestart(_source), prevtokstart(_source) {
+          prevend(_source), prevendlinestart(_source), prevtokstart(_source),
+          ctoks(_ctoks), csvals(_csvals) {
         linestart = p;
+        if (ctoks && !ctoks->empty()) {
+            ApplyCached(0);
+            return;
+        }
         // Skip a POSIX shebang (`#!/usr/bin/env -S goose run`) on line 1, without
         // colliding with a standalone `#!note` attribute on line 1.
         if (p[0] == '#' && p[1] == '!') {
@@ -278,9 +335,14 @@ struct Lexer {
         : p(o.p), linestart(o.linestart), line(o.line), filename(o.filename), source(o.source),
           end(o.end), fileidx(o.fileidx), prevend(o.prevend), prevendlinestart(o.prevendlinestart),
           prevtokstart(o.prevtokstart), prevendline(o.prevendline), tok(o.tok),
-          tokline(o.tokline), toklinestart(o.toklinestart), curlies(o.curlies) {}
+          tokline(o.tokline), toklinestart(o.toklinestart), curlies(o.curlies),
+          ctoks(o.ctoks), csvals(o.csvals), cidx(o.cidx) {}
 
     TType PeekTok() const {
+        if (ctoks && !ctoks->empty()) {
+            size_t ni = cidx + 1 < ctoks->size() ? cidx + 1 : ctoks->size() - 1;
+            return (*ctoks)[ni].tok;
+        }
         Lexer copy(*this, PeekTag {});
         try {
             copy.Next();
@@ -291,6 +353,11 @@ struct Lexer {
     }
 
     pair<TType, string_view> PeekTokAttr() const {
+        if (ctoks && !ctoks->empty()) {
+            size_t ni = cidx + 1 < ctoks->size() ? cidx + 1 : ctoks->size() - 1;
+            const auto &ct = (*ctoks)[ni];
+            return { ct.tok, string_view(source + ct.attr_off, ct.attr_len) };
+        }
         Lexer copy(*this, PeekTag {});
         try {
             copy.Next();
@@ -339,6 +406,8 @@ struct Lexer {
     // the line, or for a """ string after its closing quotes where it has
     // them.
     void SkipBrokenToken() {
+        ctoks = nullptr;
+        csvals = nullptr;
         if (!scanning) return;
         auto start = attr.data();
         if (start[0] == '"' && start[1] == '"' && start[2] == '"') {
@@ -369,6 +438,10 @@ struct Lexer {
     }
 
     void Next() {
+        if (ctoks && !ctoks->empty()) {
+            ApplyCached(cidx + 1);
+            return;
+        }
         prevend = p;
         prevendline = line;
         prevendlinestart = linestart;

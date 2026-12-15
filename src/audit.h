@@ -45,26 +45,26 @@ inline void AuditReport(Ast &ast, FILE *out, const string &format = "text") {
         bymodule[ast.sources[sf->line.fileidx].first].push_back(sf);
     }
     if (format == "json") {
-        fprintf(out, "{\"extern_count\":%d,\"trusted_count\":%d,\"files\":[", externs, trusteds);
+        string jout;
+        Append(jout, "{\"extern_count\":", externs, ",\"trusted_count\":", trusteds, ",\"files\":[");
         bool first_file = true;
         for (auto &[file, fns] : bymodule) {
             std::sort(fns.begin(), fns.end(), [](SFunction *a, SFunction *b) { return a->line.line < b->line.line; });
             auto fileidx = fns[0]->line.fileidx;
             const char *scope = ast.StdlibFile(fileidx) ? "stdlib" : ast.FetchedOrBuiltinFile(fileidx) ? "package" : "program";
-            fprintf(out, "%s{\"file\":%s,\"scope\":\"%s\",\"entries\":[",
-                    first_file ? "" : ",", JsonQ(file).c_str(), scope);
+            Append(jout, first_file ? "" : ",", "{\"file\":", JsonQ(file), ",\"scope\":\"", scope, "\",\"entries\":[");
             first_file = false;
             for (size_t i = 0; i < fns.size(); i++) {
                 auto sf = fns[i];
-                fprintf(out, "%s{\"kind\":\"%s\",\"line\":%d,\"name\":%s",
-                        i ? "," : "", sf->isextern ? "extern" : "trusted", sf->line.line, JsonQ(sf->qname).c_str());
+                Append(jout, i ? "," : "", "{\"kind\":\"", sf->isextern ? "extern" : "trusted",
+                       "\",\"line\":", sf->line.line, ",\"name\":", JsonQ(sf->qname));
                 if (sf->isextern) {
-                    fprintf(out, ",\"cname\":%s", JsonQ(sf->cname).c_str());
-                    if (!sf->dylib.empty()) fprintf(out, ",\"dylib\":%s", JsonQ(sf->dylib).c_str());
+                    Append(jout, ",\"cname\":", JsonQ(sf->cname));
+                    if (!sf->dylib.empty()) Append(jout, ",\"dylib\":", JsonQ(sf->dylib));
                 }
-                fputc('}', out);
+                jout += '}';
             }
-            fprintf(out, "]}");
+            jout += "]}";
         }
         // Only list native packages actually reached by the program (matching NativePackagesUsed).
         set<int> used_pkgs;
@@ -112,7 +112,7 @@ inline void AuditReport(Ast &ast, FILE *out, const string &format = "text") {
                 }
             }
         };
-        fprintf(out, "],\"native_packages\":[");
+        jout += "],\"native_packages\":[";
         bool first_pkg = true;
         for (int pidx : used_pkgs) {
             auto &pkg = ast.packages[pidx];
@@ -120,29 +120,33 @@ inline void AuditReport(Ast &ast, FILE *out, const string &format = "text") {
             string hash_in = cat(pkg.name, "\n", pkg.cmake_target, "\n");
             hash_file_list(pkg.root, pkg.csources, hash_in, &rel_cs);
             hash_file_list(pkg.root, pkg.cheaders, hash_in, &rel_ch);
-            fprintf(out, "%s{\"name\":%s,\"root\":%s,\"cache_key\":%s,\"cmake_target\":%s,\"c_hash\":\"%s\",\"c_sources\":[",
-                    first_pkg ? "" : ",", JsonQ(pkg.name).c_str(), JsonQ(pkg.root).c_str(),
-                    JsonQ(pkg.cachekey).c_str(), JsonQ(pkg.cmake_target).c_str(), Hex16(hash_in).c_str());
+            Append(jout, first_pkg ? "" : ",", "{\"name\":", JsonQ(pkg.name), ",\"root\":", JsonQ(pkg.root),
+                   ",\"cache_key\":", JsonQ(pkg.cachekey), ",\"cmake_target\":", JsonQ(pkg.cmake_target),
+                   ",\"c_hash\":\"", Blake3::HashHex(hash_in), "\",\"c_sources\":[");
             first_pkg = false;
             for (size_t i = 0; i < rel_cs.size(); i++)
-                fprintf(out, "%s%s", i ? "," : "", JsonQ(rel_cs[i]).c_str());
-            fprintf(out, "],\"c_headers\":[");
+                Append(jout, i ? "," : "", JsonQ(rel_cs[i]));
+            jout += "],\"c_headers\":[";
             for (size_t i = 0; i < rel_ch.size(); i++)
-                fprintf(out, "%s%s", i ? "," : "", JsonQ(rel_ch[i]).c_str());
-            fprintf(out, "]}");
+                Append(jout, i ? "," : "", JsonQ(rel_ch[i]));
+            jout += "]}";
         }
-        fprintf(out, "],\"comptime_tcb\":[");
+        jout += "],\"comptime_tcb\":[";
         for (size_t i = 0; i < ast.comptime_tcb.size(); i++) {
             auto &ct = ast.comptime_tcb[i];
-            fprintf(out, "%s{\"kind\":%s,\"call\":%s,\"file\":%s,\"line\":%d,\"native\":%s,\"pure\":%s,\"cached\":%s,\"reads\":[",
-                    i ? "," : "", JsonQ(ct.kind).c_str(), JsonQ(ct.call).c_str(),
-                    JsonQ(ct.file).c_str(), ct.line,
-                    ct.native ? "true" : "false", ct.pure ? "true" : "false", ct.cached ? "true" : "false");
+            Append(jout, i ? "," : "", "{\"kind\":", JsonQ(ct.kind), ",\"call\":", JsonQ(ct.call),
+                   ",\"file\":", JsonQ(ct.file), ",\"line\":", ct.line,
+                   ",\"native\":", ct.native ? "true" : "false",
+                   ",\"pure\":", ct.pure ? "true" : "false",
+                   ",\"cached\":", ct.cached ? "true" : "false", ",\"reads\":[");
             for (size_t ri = 0; ri < ct.reads.size(); ri++)
-                fprintf(out, "%s%s", ri ? "," : "", JsonQ(ct.reads[ri]).c_str());
-            fprintf(out, "]}");
+                Append(jout, ri ? "," : "", JsonQ(ct.reads[ri]));
+            jout += "]}";
         }
-        fprintf(out, "]}\n");
+        auto audit_hash = cas::KeyHex("audit", jout);
+        Append(jout, "],\"audit_hash\":\"", audit_hash, "\"}\n");
+        cas::Put(audit_hash, jout, "audit");
+        fwrite(jout.data(), 1, jout.size(), out);
         return;
     }
     fprintf(out, "audit: %d extern fn, %d trusted fn reached, in %d file(s)\n", externs, trusteds,

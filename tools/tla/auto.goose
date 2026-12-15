@@ -1,26 +1,77 @@
 // Single-command auto TLA+ model checker runner (`#platform script;`).
 // Runs interpreted `tlc` with a time budget (default 2000 ms). If the budget
 // expires or `--compile` is passed, compiles via `tla2goose` + `goose build`
-// into a content-hashed cache under `$GOOSE_HOME/tla_cache/` and executes it.
+// into the unified BLAKE3 CAS (`$GOOSE_HOME/cas/<aa>/<blake3>`) and executes it.
 //
 // Usage:
 //   goose run tools/tla/auto.goose -- [--budget <ms>] [--compile]
 //         [--workers N | -w N] [--no-deadlock] [--lib <dir>]
 //         [--tlc <exe>] [--tla2goose <exe>] [--goose <exe>] Spec.tla [Spec.cfg]
 #platform script;
+import blake3;
 
-fn fnv1a_update(h: u64, data: const u8[:]) -> u64 {
-    var x = h;
-    for b in data {
-        x = (x ^ b) * 1099511628211;
+fn hash_file_stat(h: blake3::Hasher&, path: const u8[:]) {
+    let st, ok = stat(path);
+    if !ok {
+        blake3::update(h, str("BIN:", path, "\0"));
+        return;
     }
-    return x;
+    blake3::update(h, str(path, ":", st.size, ":", st.mtime_ns, "\0"));
 }
 
-fn hash_file_stat(h: u64, path: const u8[:]) -> u64 {
-    let st, ok = stat(path);
-    if !ok { return h; }
-    return fnv1a_update(h, str(path, ":", st.size, ":", st.mtime_ns, "\0"));
+fn hash_file_contents(h: blake3::Hasher&, path: const u8[:]) {
+    var buf: u8[>..] = [];
+    if !read_file(path, buf) { return; }
+    blake3::update(h, str("FILE:", path, ":", buf.len, "\0"));
+    blake3::update(h, buf);
+    blake3::update(h, "\0");
+}
+
+fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
+    let n = if a.len < b.len { a.len } else { b.len };
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len < b.len;
+}
+
+fn hash_tla_dir_sorted(h: blake3::Hasher&, dir: const u8[:]) {
+    if dir.len == 0 { return; }
+    var dir_ents: u8[>..] = [];
+    if !list_dir(dir, dir_ents) { return; }
+    var starts: i64[>..] = [];
+    var ends: i64[>..] = [];
+    var di: i64 = 0;
+    while di < dir_ents.len {
+        var de = di;
+        while de < dir_ents.len && dir_ents[de] != '\n' { de += 1; }
+        let ent = dir_ents[di..de];
+        if ent.len > 4 && ent[ent.len - 4..] == ".tla" {
+            starts.push(di);
+            ends.push(de);
+        }
+        di = de + 1;
+    }
+    // Simple deterministic insertion sort over directory entries.
+    var i: i64 = 1;
+    while i < starts.len {
+        var j = i;
+        while j > 0 && bytes_lt(dir_ents[starts[j]..ends[j]], dir_ents[starts[j - 1]..ends[j - 1]]) {
+            let ts = starts[j];
+            starts[j] = starts[j - 1];
+            starts[j - 1] = ts;
+            let te = ends[j];
+            ends[j] = ends[j - 1];
+            ends[j - 1] = te;
+            j -= 1;
+        }
+        i += 1;
+    }
+    for k in 0..starts.len {
+        var ep: u8[>..] = [];
+        fs::join(ep, dir, dir_ents[starts[k]..ends[k]]);
+        hash_file_contents(h, ep);
+    }
 }
 
 fn path_exists(p: const u8[:]) -> bool {
@@ -28,13 +79,37 @@ fn path_exists(p: const u8[:]) -> bool {
     return ok;
 }
 
-fn hex16(v: u64, out: u8[>..]&) {
-    let digs = "0123456789abcdef";
-    var sh: i64 = 60;
-    while sh >= 0 {
-        out.push(digs[((v >> (sh as! u64)) & 15) as! i64]);
-        sh -= 4;
+fn cas_base_dir(out: u8[>..]&) {
+    if env("GOOSE_CAS_DIR", out) && out.len > 0 { return; }
+    out.clear();
+    if env("GOOSE_HOME", out) && out.len > 0 {
+        out.append("/cas");
+        return;
     }
+    out.clear();
+    #if TARGET_OS == "windows" {
+        if env("USERPROFILE", out) && out.len > 0 {
+            out.append("/.goose/cas");
+            return;
+        }
+        out.clear();
+        if env("HOME", out) && out.len > 0 {
+            out.append("/.goose/cas");
+            return;
+        }
+    } else {
+        if env("HOME", out) && out.len > 0 {
+            out.append("/.goose/cas");
+            return;
+        }
+        out.clear();
+        if env("USERPROFILE", out) && out.len > 0 {
+            out.append("/.goose/cas");
+            return;
+        }
+    }
+    out.clear();
+    out.append("./.goose/cas");
 }
 
 fn pick_bin(explicit: const u8[:], c1: const u8[:], c2: const u8[:], c3: const u8[:], out: u8[>..]&) {
@@ -211,13 +286,13 @@ fn run_main(av: u8[:][:]) -> i64 {
         if ccode == 0 && cout.len > 0 {
             let nprops, okp = parse_u64_after(cout, "props=");
             let dlock, okd = parse_u64_after(cout, "deadlock=");
-            var td: u8[>..] = [];
-            if !env("GOOSE_HOME", td) || td.len == 0 { td.append(".work/goose_home"); }
             var cdir: u8[>..] = [];
-            fs::join(cdir, td, "tla_cache");
-            let _ = fs::make_dirs(cdir);
+            cas_base_dir(cdir);
+            var tmp_dir: u8[>..] = [];
+            fs::join(tmp_dir, cdir, "tmp");
+            let _ = fs::make_dirs(tmp_dir);
             var prove_path: u8[>..] = [];
-            fs::join(prove_path, cdir, str("prove_", pid(), ".smt2"));
+            fs::join(prove_path, tmp_dir, str("prove_", pid(), ".smt2"));
             if write_file(prove_path, cout) {
                 var scmd: u8[>..] = [];
                 push_arg(scmd, goose_bin);
@@ -280,7 +355,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         eprint("[tla-auto] interpreter budget (", budget_ms, " ms) exceeded; compiling specialized checker...");
     }
 
-    // Phase 2: Hash spec + cfg + sibling .tla modules + runtime + compiler versions into GOOSE_HOME/tla_cache/<hash>
+    // Phase 2: Hash spec + cfg + sibling .tla modules + runtime + compiler versions via BLAKE3-256 into $GOOSE_HOME/cas/<aa>/<blake3>
     var spec_bytes: u8[>..] = [];
     if !read_file(spec_path, spec_bytes) {
         eprint("error: cannot read ", spec_path);
@@ -291,76 +366,79 @@ fn run_main(av: u8[:][:]) -> i64 {
         eprint("error: cannot read ", cfg_path);
         return 2;
     }
-    var h: u64 = 14695981039346656037;
-    h = fnv1a_update(h, spec_path);
-    h = fnv1a_update(h, "\0SPEC\0");
-    h = fnv1a_update(h, spec_bytes);
-    h = fnv1a_update(h, "\0CFG\0");
-    h = fnv1a_update(h, cfg_bytes);
-    h = fnv1a_update(h, "\0LIB\0");
-    h = fnv1a_update(h, lib_dir);
-    h = fnv1a_update(h, str("\0SKIP\0", skip_inv_mask));
-    h = hash_file_stat(h, t2g_bin);
-    h = hash_file_stat(h, goose_bin);
-    h = hash_file_stat(h, "tools/tla/vals.goose");
-    h = hash_file_stat(h, "tools/tla/engine.goose");
-    h = hash_file_stat(h, "tools/tla/live.goose");
-    // Hash stats of sibling .tla files in spec's directory so INSTANCE/EXTENDS edits invalidate cache
+    var h = blake3::Hasher { .. };
+    blake3::init(h);
+    blake3::update(h, "cas.v1\0tla\0");
+    blake3::update(h, spec_path);
+    blake3::update(h, "\0SPEC\0");
+    blake3::update(h, spec_bytes);
+    blake3::update(h, "\0CFG\0");
+    blake3::update(h, cfg_bytes);
+    blake3::update(h, "\0LIB\0");
+    blake3::update(h, lib_dir);
+    blake3::update(h, str("\0SKIP\0", skip_inv_mask));
+    hash_file_stat(h, t2g_bin);
+    hash_file_stat(h, goose_bin);
+    hash_file_contents(h, "tools/tla/vals.goose");
+    hash_file_contents(h, "tools/tla/engine.goose");
+    hash_file_contents(h, "tools/tla/live.goose");
+    // Hash sorted `.tla` contents in spec's directory and `--lib` dir so INSTANCE/EXTENDS edits invalidate cache.
     var spec_dir: u8[>..] = [];
     var sl = spec_path.len - 1;
     while sl >= 0 && spec_path[sl] != '/' && spec_path[sl] != '\\' { sl -= 1; }
-    if sl > 0 { spec_dir.append(spec_path[..sl]); } else { spec_dir.append("."); }
-    var dir_ents: u8[>..] = [];
-    if list_dir(spec_dir, dir_ents) {
-        var di: i64 = 0;
-        while di < dir_ents.len {
-            var de = di;
-            while de < dir_ents.len && dir_ents[de] != '\n' { de += 1; }
-            let ent = dir_ents[di..de];
-            if ent.len > 4 && ent[ent.len - 4..] == ".tla" {
-                var ep: u8[>..] = [];
-                fs::join(ep, spec_dir, ent);
-                h = hash_file_stat(h, ep);
-            }
-            di = de + 1;
-        }
+    if sl > 0 { spec_dir.append(spec_path[..sl]); }
+    else if sl == 0 { spec_dir.append("/"); }
+    else { spec_dir.append("."); }
+    hash_tla_dir_sorted(h, spec_dir);
+    if lib_dir.len > 0 && lib_dir != spec_dir {
+        hash_tla_dir_sorted(h, lib_dir);
     }
 
+    var digest: u8[32] = [0; 32];
+    blake3::finalize(h, digest);
     var hash_hex: u8[>..] = [];
-    hex16(h, hash_hex);
+    blake3::to_hex(digest, hash_hex);
 
-    var home: u8[>..] = [];
-    if !env("GOOSE_HOME", home) || home.len == 0 {
-        home.append(".work/goose_home");
-    }
-    var cache_dir: u8[>..] = [];
-    fs::join(cache_dir, home, "tla_cache");
-    if !fs::make_dirs(cache_dir) {
-        eprint("error: cannot create cache dir ", cache_dir);
+    var cas_root: u8[>..] = [];
+    cas_base_dir(cas_root);
+    var shard_dir: u8[>..] = [];
+    fs::join(shard_dir, cas_root, hash_hex[..2]);
+    if !fs::make_dirs(shard_dir) {
+        eprint("error: cannot create CAS dir ", shard_dir);
         return 2;
     }
 
-    var gen_path: u8[>..] = [];
-    fs::join(gen_path, cache_dir, str("tla_", hash_hex, ".goose"));
     var bin_path: u8[>..] = [];
     var tmp_path: u8[>..] = [];
     let pid_v = pid();
     #if TARGET_OS == "windows" {
-        fs::join(bin_path, cache_dir, str("tla_", hash_hex, ".exe"));
-        fs::join(tmp_path, cache_dir, str("tla_", hash_hex, ".", pid_v, ".tmp.exe"));
+        fs::join(bin_path, shard_dir, str(hash_hex, ".tla.exe"));
+        fs::join(tmp_path, shard_dir, str(".", hash_hex, ".", pid_v, ".tmp.exe"));
     } else {
-        fs::join(bin_path, cache_dir, str("tla_", hash_hex));
-        fs::join(tmp_path, cache_dir, str("tla_", hash_hex, ".", pid_v, ".tmp"));
+        fs::join(bin_path, shard_dir, str(hash_hex, ".tla"));
+        fs::join(tmp_path, shard_dir, str(".", hash_hex, ".", pid_v, ".tmp"));
     }
 
     if !path_exists(bin_path) {
-        var dst_v: u8[>..] = []; fs::join(dst_v, cache_dir, "vals.goose");
-        var dst_e: u8[>..] = []; fs::join(dst_e, cache_dir, "engine.goose");
-        var dst_l: u8[>..] = []; fs::join(dst_l, cache_dir, "live.goose");
+        var work_dir: u8[>..] = [];
+        fs::join(work_dir, cas_root, str("tmp/tla_", hash_hex[..12], "_", pid_v));
+        if !fs::make_dirs(work_dir) {
+            eprint("error: cannot create work dir ", work_dir);
+            return 2;
+        }
+        defer {
+            let _ = fs::remove_tree(work_dir);
+            let _ = delete_file(tmp_path);
+        }
+        var gen_path: u8[>..] = [];
+        fs::join(gen_path, work_dir, str("tla_", hash_hex[..16], ".goose"));
+        var dst_v: u8[>..] = []; fs::join(dst_v, work_dir, "vals.goose");
+        var dst_e: u8[>..] = []; fs::join(dst_e, work_dir, "engine.goose");
+        var dst_l: u8[>..] = []; fs::join(dst_l, work_dir, "live.goose");
         if !fs::copy_file("tools/tla/vals.goose", dst_v)
             || !fs::copy_file("tools/tla/engine.goose", dst_e)
             || !fs::copy_file("tools/tla/live.goose", dst_l) {
-            eprint("error: cannot copy tools/tla runtime files into ", cache_dir);
+            eprint("error: cannot copy tools/tla runtime files into ", work_dir);
             return 2;
         }
         var gcmd: u8[>..] = [];

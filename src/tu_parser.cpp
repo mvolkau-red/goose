@@ -10,8 +10,10 @@ vector<Import> ParseFileTop(Ast &ast, const string &filename, const string &sour
                             function<int(const string &, string, Line)> addsource,
                             string_view filens,
                             const unordered_map<string_view, string_view> *nsaliases,
-                            bool is_sub) {
-    Parser parser(ast, filename, source, fileidx);
+                            bool is_sub,
+                            const vector<CachedToken> *ctoks,
+                            const vector<string> *csvals) {
+    Parser parser(ast, filename, source, fileidx, ctoks, csvals);
     parser.addsource = std::move(addsource);
     if (is_sub) {
         parser.is_sub_parser = true;

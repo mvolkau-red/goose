@@ -54,9 +54,14 @@ set(goose_headers
     src/ast_ops.h
     src/passes.h
     src/utils.h
+    src/blake3.h
+    src/cas.h
+    src/ast_hash.h
     src/small_vector.h
     src/flat_map.h
     src/lexer.h
+    src/stdlib_cache.h
+    src/runtime_filter.h
     src/ast.h
     src/dump.h
     src/clone.h

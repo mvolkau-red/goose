@@ -336,28 +336,6 @@ inline string Hex16(string_view a, string_view b = "", string_view c = "") {
     return buf;
 }
 
-// Shared Z3 cache root directory (`GOOSE_HOME/build/z3cache`, `~/.goose/build/z3cache`).
-inline string Z3CacheBaseDir() {
-    if (auto no = getenv("GOOSE_NO_Z3_CACHE"); no && *no && string_view(no) != "0") return "";
-    if (auto h = getenv("GOOSE_HOME"); h && *h) return cat(h, "/build/z3cache");
-    if (auto h = getenv("HOME"); h && *h) return cat(h, "/.goose/build/z3cache");
-    if (auto h = getenv("USERPROFILE"); h && *h) return cat(h, "/.goose/build/z3cache");
-    return "";
-}
-
-// Per-source-file cached verdict badge path shared between z3prove.h (writer) and lsp_features.h (reader).
-inline string Z3VerdictCachePath(const string &filepath) {
-    auto base = Z3CacheBaseDir();
-    if (base.empty() || filepath.empty()) return "";
-    std::error_code ec;
-    auto norm = filesystem::weakly_canonical(filesystem::path(filepath), ec).generic_string();
-    if (ec || norm.empty()) norm = filesystem::path(filepath).lexically_normal().generic_string();
-#ifdef _WIN32
-    for (auto &ch : norm) ch = (char)tolower((unsigned char)ch);
-#endif
-    return cat(base, "/verdicts/", Hex16(norm), ".txt");
-}
-
 // Sanitizes a badge label (no control bytes / tabs / newlines / DEL) and appends it deduplicated.
 inline void MergeVerdictBadge(map<int, string> &lines, int ln, string_view raw) {
     string clean;
@@ -371,20 +349,6 @@ inline void MergeVerdictBadge(map<int, string> &lines, int ln, string_view raw) 
     auto &slot = lines[ln];
     if (slot.empty()) slot = std::move(clean);
     else if (slot.find(clean) == string::npos) Append(slot, " · ", clean);
-}
-
-inline void WriteVerdictBadgeFile(const string &src_path, const string &src_text,
-                                  const map<int, string> &lines) {
-    auto path = Z3VerdictCachePath(src_path);
-    if (path.empty()) return;
-    if (lines.empty()) {
-        std::error_code ec;
-        filesystem::remove(filesystem::path(path), ec);
-        return;
-    }
-    string body = cat("#hash ", Hex16(src_text), "\n");
-    for (auto &[ln, badge] : lines) Append(body, ln, "\t", badge, "\n");
-    WriteFileAtomic(path, body);
 }
 
 using SourceProvider = function<const string *(const string &path)>;

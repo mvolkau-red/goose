@@ -165,7 +165,7 @@ struct ContractProver {
         auto cfg = Z3_mk_config();
         c = Z3_mk_context(cfg);   // terms live as long as the context
         Z3_del_config(cfg);
-        cache_dir = Z3CacheBaseDir();
+        cache_dir = cas::Z3CacheEnabled() ? cas::BaseDir() : string();
         z3_ver = Z3_get_full_version();
         rlimit_sym = Z3_mk_string_symbol(c, "rlimit");
         for (auto g : ast.globals) {
@@ -359,8 +359,9 @@ struct ContractProver {
     }
 
     // Reads the clauses of every function that has some, on the typechecked bodies before the
-    // optimizer rewrites them.
+    // optimizer rewrites them. Also snapshots pre-Opt/pre-Z3 semantic AST hashes for LSP CAS badges.
     void Snapshot() {
+        ast.SnapshotPreOptFnHashes();
         for (auto sp : ast.fnspecs) {
             if (!HasClauses(sp)) continue;
             auto &k = contracts[sp];
@@ -3697,25 +3698,48 @@ struct ContractProver {
         Z3_solver_assert(c, s, Z3_mk_not(c, cond));
 
         auto smt = Z3_solver_to_string(c, s);
-        auto meta = cat(z3_ver, "|", rlimit, "|", model ? "M" : "N");
-        auto key = Hex16(meta, smt ? smt : "");
-        if (auto it = vc_cache.find(key); it != vc_cache.end()) {
-            if (model) *model = it->second.second;
+        string_view smt_sv = smt ? smt : "";
+        auto canon_smt = ast_hash::CanonicalizeSmtForCas(smt_sv);
+        auto meta_n = cat(z3_ver, "|", rlimit, "|N");
+        auto key_canon = cas::KeyHex2("z3", meta_n, canon_smt);
+        // When no counterexample model is needed, alpha-normalized SMT gives 100% CAS hits
+        // across variable/param renames and function reordering. When a model IS requested,
+        // check the alpha-normalized key first (if cached result is 0=proved or 2=unknown,
+        // no model is needed!), and use the exact-name key only for 1=refuted models so
+        // diagnostics still print the user's exact variable names.
+        auto check_cached = [&](const string &k, bool allow_refuted_without_model) -> int {
+            if (auto it = vc_cache.find(k); it != vc_cache.end()) {
+                if (it->second.first != 1 || allow_refuted_without_model || !model) {
+                    if (model) *model = it->second.second;
+                    return it->second.first;
+                }
+            }
+            if (!cache_dir.empty()) {
+                string saved;
+                if (cas::Get(k, saved, "z3") && !saved.empty() && saved[0] >= '0' && saved[0] <= '2') {
+                    int code = saved[0] - '0';
+                    string m = saved.size() > 1 ? saved.substr(1) : string();
+                    vc_cache.emplace(k, make_pair(code, m));
+                    if (code != 1 || allow_refuted_without_model || !model) {
+                        if (model) *model = std::move(m);
+                        return code;
+                    }
+                }
+            }
+            return -1;
+        };
+        if (int hit = check_cached(key_canon, false); hit >= 0) {
             Z3_params_dec_ref(c, p);
             Z3_solver_dec_ref(c, s);
-            return it->second.first;
+            return hit;
         }
-        string diskpath = cache_dir.empty() ? string() : cat(cache_dir, "/", key.substr(0, 2), "/", key);
-        if (!diskpath.empty()) {
-            string saved;
-            if (LoadFile(diskpath, saved) && !saved.empty() && saved[0] >= '0' && saved[0] <= '2') {
-                int code = saved[0] - '0';
-                string m = saved.size() > 1 ? saved.substr(1) : string();
-                vc_cache.emplace(key, make_pair(code, m));
-                if (model) *model = std::move(m);
+        string key_exact;
+        if (model) {
+            key_exact = cas::KeyHex2("z3", cat(z3_ver, "|", rlimit, "|M"), smt_sv);
+            if (int hit = check_cached(key_exact, true); hit >= 0) {
                 Z3_params_dec_ref(c, p);
                 Z3_solver_dec_ref(c, s);
-                return code;
+                return hit;
             }
         }
 
@@ -3729,12 +3753,20 @@ struct ContractProver {
             Z3_model_dec_ref(c, zm);
             *model = m;
         }
-        vc_cache.emplace(key, make_pair(code, m));
-        if (!diskpath.empty()) {
-            string payload;
-            payload.push_back((char)('0' + code));
-            if (code == 1 && !m.empty()) payload += m;
-            WriteFileAtomic(diskpath, payload);
+        if (code != 1 || !model) {
+            vc_cache.emplace(key_canon, make_pair(code, string()));
+            if (!cache_dir.empty()) {
+                string payload(1, (char)('0' + code));
+                cas::Put(key_canon, payload, "z3");
+            }
+        } else {
+            vc_cache.emplace(key_exact, make_pair(code, m));
+            if (!cache_dir.empty()) {
+                string payload;
+                payload.push_back('1');
+                payload += m;
+                cas::Put(key_exact, payload, "z3");
+            }
         }
         Z3_params_dec_ref(c, p);
         Z3_solver_dec_ref(c, s);
@@ -3924,7 +3956,7 @@ struct ContractProver {
             if (auto sit = ast.spec_badges.find((int)fi); sit != ast.spec_badges.end()) {
                 for (auto &[ln, badge] : sit->second) MergeVerdictBadge(merged, ln, badge);
             }
-            WriteVerdictBadgeFile(ast.sources[fi].first, *ast.sources[fi].second, merged);
+            ast_hash::SaveCasVerdictBadges(ast, (int)fi, merged);
         }
     }
 

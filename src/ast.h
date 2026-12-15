@@ -3244,7 +3244,7 @@ struct Ast {
     // contents are heap-boxed so vector growth never moves an SSO buffer.
     // A deque, so that a file spliced in while another is parsed does not move
     // the name the parser of that one holds.
-    deque<pair<string, unique_ptr<string>>> sources;   // (filename, contents).
+    deque<pair<string, shared_ptr<const string>>> sources;   // (filename, contents).
     deque<RPat> rpats;                                 // Stage 32D: arena for recursive `RPat` nodes.
     RPat *NewRPat(Line l, RPatKind k) {
         rpats.emplace_back();
@@ -3604,14 +3604,10 @@ struct Ast {
     bool gpu_verified = false;
     vector<GpuVerdictItem> gpu_verdict_items;
     map<int, map<int, string>> spec_badges;  // fileidx -> line -> inline `@spec` LSP inlay badge
+    unordered_map<const SFunction *, string> pre_opt_fn_hashes;  // Pre-Opt semantic hashes for CAS badges
 
-    void SaveSpecBadges() const {
-        for (auto &[fi, lines] : spec_badges) {
-            if (fi < 0 || fi >= (int)sources.size() || StdlibFile(fi) || !sources[fi].second || lines.empty())
-                continue;
-            WriteVerdictBadgeFile(sources[fi].first, *sources[fi].second, lines);
-        }
-    }
+    void SnapshotPreOptFnHashes();
+    void SaveSpecBadges() const;
 
     static bool IsGpuKernel(const SFunction *sf) {
         if (!sf) return false;

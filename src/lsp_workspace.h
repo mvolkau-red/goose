@@ -371,6 +371,7 @@ struct Workspace {
                 for (auto f : ast.functions)
                     if (f->checkfree) { has_checkfree = true; break; }
                 if (has_checkfree) {
+                    ast.SnapshotPreOptFnHashes();
                     RunOptimizer(ast, DEFAULTOPTLEVEL);
                     RunBcePass(ast, false);
                 }

@@ -118,8 +118,10 @@ struct Parser {
     bool has_top_exec_stmt = false;
     Block *top_block = nullptr;
 
-    Parser(Ast &_ast, string_view filename, const string &source, int _fileidx)
-        : ast(_ast), lex(filename, source.c_str(), _fileidx, source.c_str() + source.size()),
+    Parser(Ast &_ast, string_view filename, const string &source, int _fileidx,
+           const vector<CachedToken> *_ctoks = nullptr,
+           const vector<string> *_csvals = nullptr)
+        : ast(_ast), lex(filename, source.c_str(), _fileidx, source.c_str() + source.size(), _ctoks, _csvals),
           fileidx(_fileidx) {}
 
     [[noreturn]] void Error(const string &msg) { lex.Error(msg); }

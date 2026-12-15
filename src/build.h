@@ -736,11 +736,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     auto exe = ResolveExePath(rootfile, opts, output);
     auto nonce = ((unsigned long long)std::random_device{}() << 32) | std::random_device{}();
     auto publish_obj = [](const string &tmp, const string &dst) -> bool {
-        auto rec = RenamePath(tmp, dst);
-        if (!rec) return true;
-        std::error_code remec;
-        filesystem::remove(filesystem::path(tmp), remec);
-        return PathExists(dst);   // Another concurrent builder already published identical content.
+        return cas::PublishFile(tmp, dst);
     };
 
     struct ShardJob {
@@ -752,17 +748,17 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     auto prepare_shards = [&](const string &cfgtag, const char *objext, string &cachebase,
                               string &common_hash, vector<ShardJob> &jobs,
                               vector<size_t> &missing) {
-        cachebase = cat(GooseHome(), "/build/obj/", cfgtag);
-        common_hash = Hex16(sp.common_h, cfgtag);
+        cachebase = cas::BaseDir();
+        common_hash = cas::KeyHex2("obj_common", cfgtag, sp.common_h);
         jobs.resize(sp.shards.size() + 1);
         jobs[0] = { "main_shard", sp.main_c, true, "" };
         for (size_t i = 0; i < sp.shards.size(); i++)
             jobs[i + 1] = { sp.shards[i].first, sp.shards[i].second, false, "" };
         vector<char> hit(jobs.size(), 0);
         auto hash_one = [&](size_t i) {
-            auto key = Hex16(common_hash, jobs[i].body, jobs[i].is_main ? "M" : "S");
-            jobs[i].objpath = cat(cachebase, "/", key.substr(0, 2), "/", key, ".", objext);
-            hit[i] = (!opts.opt_remarks && PathExists(jobs[i].objpath)) ? 1 : 0;
+            auto key = cas::KeyHex3("obj", common_hash, jobs[i].body, jobs[i].is_main ? "M" : "S");
+            jobs[i].objpath = cas::ObjectPath(key, objext);
+            hit[i] = (!opts.opt_remarks && !jobs[i].objpath.empty() && PathExists(jobs[i].objpath)) ? 1 : 0;
         };
         if (jobs.size() >= 8) {
             atomic<size_t> hi { 0 };
