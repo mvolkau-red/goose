@@ -637,6 +637,13 @@ fn bio_dir_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, dir_path: const u
 fn bio_dir_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
     return storage_sim::direct_dir_fsync(dir_path);
 }
+fn bio_clear_lse(dev: storage_sim::SimBlockDev&, sector: i64) {
+    storage_sim::sim_dev_clear_lse(dev, sector);
+}
+fn bio_clear_lse(dev: storage_sim::DirectIoRing&, sector: i64) {
+    let _ = dev.fd;
+    let _ = sector;
+}
 
 pure fn align_page_up(n: i64) -> i64 {
     if n <= PAGE_SIZE { return PAGE_SIZE; }

@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, sim, binary, storage_sim, gfork_core, gfork_kv, tcp;
+import std, sim, binary, storage_sim, gfork_core, gfork_kv, gfork_vsr, tcp;
 
 namespace gfork_wire;
 
@@ -19,17 +19,21 @@ const MAX_WIRE_VAL:   i64 = 65536;
 const MAX_RX_BUF:     i64 = 1048576;
 const I64_MAX:        i64 = 9223372036854775807;
 
-const OP_PING: u8 = 1;
-const OP_GET:  u8 = 2;
-const OP_SET:  u8 = 3;
-const OP_DEL:  u8 = 4;
-const OP_INCR: u8 = 6;
-const OP_LSN:  u8 = 7;
-const OP_QUIT: u8 = 8;
+const OP_PING:       u8 = 1;
+const OP_GET:        u8 = 2;
+const OP_SET:        u8 = 3;
+const OP_DEL:        u8 = 4;
+const OP_INCR:       u8 = 6;
+const OP_LSN:        u8 = 7;
+const OP_QUIT:       u8 = 8;
+const OP_WAL_TAIL:   u8 = 9;  // Non-voting WAL learner pull (key = u64le from_lsn + u64le from_pos + u64le base_lsn)
+const OP_WATCH_FROM: u8 = 10; // Reactive commit notice watermark poll (key = u64le last_lsn + u64le table_mask)
+const OP_VSR_MSG:    u8 = 11; // Live `#bits`-encoded VsrMsg cluster transport
 
 const ST_OK:        u8 = 0;
 const ST_NOT_FOUND: u8 = 1;
 const ST_ERR:       u8 = 2;
+const ST_MOVED:     u8 = 3;   // Static hash-sharded redirect (`epoch: u64le, shard_id: u32le, addr`)
 
 const RESP_INVALID:    i64 = -1;
 const RESP_INCOMPLETE: i64 = 0;
@@ -64,15 +68,48 @@ fn encode_resp(status: u8, req_id: u32, lsn: u64, val: const u8[:], out: u8[>..]
     if val.len > 0 { out.append(val); }
 }
 
+fn encode_moved_payload(epoch: u64, target_shard: u32, target_addr: const u8[:], out: u8[>..]&) {
+    out.clear();
+    binary::write_u64le(out, epoch);
+    binary::write_u32le(out, target_shard);
+    if target_addr.len > 0 { out.append(target_addr); }
+}
+
+fn decode_moved_payload(buf: const u8[:], epoch: u64&, target_shard: u32&, addr_out: u8[>..]&) -> bool {
+    addr_out.clear();
+    if buf.len < 12 { return false; }
+    var ok = false;
+    match buf[0..12] {
+        #bits(ep: u64le, sh: u32le) => {
+            epoch = ep;
+            target_shard = sh;
+            ok = true;
+        },
+        _ => {},
+    };
+    if !ok { return false; }
+    if buf.len > 12 { addr_out.append(buf[12..]); }
+    return true;
+}
+
 fn decode_resp(buf: const u8[:], pos: i64&, status: u8&, req_id: u32&, lsn: u64&,
                val_off: i64&, val_len: i64&) -> bool {
     if pos < 0 || pos + RESP_HDR_BYTES > buf.len { return false; }
-    let magic: u16 = buf[pos] | ((buf[pos + 1] as u16) << 8);
-    if magic != WIRE_MAGIC { return false; }
-    status = buf[pos + 2];
-    req_id = load_le32(buf, pos + 4) as! u32;
-    lsn = load_le64(buf, pos + 8);
-    let vlen = (load_le32(buf, pos + 16) as! u32) as i64;
+    var ok_hdr = false;
+    var vlen: i64 = 0;
+    match buf[pos..pos + RESP_HDR_BYTES] {
+        #bits(magic: u16le, st: u8, _fl: u8, rid: u32le, rlsn: u64le, vl: u32le) => {
+            if magic == WIRE_MAGIC {
+                status = st;
+                req_id = rid;
+                lsn = rlsn;
+                vlen = vl;
+                ok_hdr = true;
+            }
+        },
+        _ => {},
+    };
+    if !ok_hdr { return false; }
     if vlen < 0 || vlen > MAX_WIRE_VAL || vlen > buf.len - (pos + RESP_HDR_BYTES) { return false; }
     val_off = pos + RESP_HDR_BYTES;
     val_len = vlen;
@@ -81,18 +118,31 @@ fn decode_resp(buf: const u8[:], pos: i64&, status: u8&, req_id: u32&, lsn: u64&
 }
 
 // Dispatches a pipelined batch of 1..N binary requests in a single buffer!
+// Uses `#bits` header decoding and handles `OP_WAL_TAIL` & `OP_WATCH_FROM` for live WAL learners.
 // Returns `(consumed_bytes, close_connection)`.
 fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                              rx: const u8[:], tx: u8[>..]&) -> i64, bool {
     var pos: i64 = 0;
     var val_tmp: u8[>..] = [];
     while pos + REQ_HDR_BYTES <= rx.len {
-        let magic: u16 = rx[pos] | ((rx[pos + 1] as u16) << 8);
-        if magic != WIRE_MAGIC { return pos, true; }
-        let op = rx[pos + 2];
-        let req_id = load_le32(rx, pos + 4) as! u32;
-        let klen = (load_le32(rx, pos + 8) as! u32) as i64;
-        let vlen = (load_le32(rx, pos + 12) as! u32) as i64;
+        var ok_magic = false;
+        var op: u8 = 0;
+        var req_id: u32 = 0;
+        var klen: i64 = 0;
+        var vlen: i64 = 0;
+        match rx[pos..pos + REQ_HDR_BYTES] {
+            #bits(magic: u16le, rop: u8, _fl: u8, rid: u32le, kl: u32le, vl: u32le) => {
+                if magic == WIRE_MAGIC {
+                    ok_magic = true;
+                    op = rop;
+                    req_id = rid;
+                    klen = kl as i64;
+                    vlen = vl;
+                }
+            },
+            _ => {},
+        };
+        if !ok_magic { return pos, true; }
         if klen < 0 || vlen < 0 || klen > MAX_WIRE_KEY || vlen > MAX_WIRE_VAL {
             encode_resp(ST_ERR, req_id, kv.global_lsn, "FRAME_TOO_LARGE", tx);
             return pos, true;
@@ -148,6 +198,99 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             let ns = str(cur);
             let lsn, ok = gfork_kv::kv_put(kv, core, dev, s, key, ns[..]);
             encode_resp(if ok { ST_OK } else { ST_ERR }, req_id, lsn, if ok { ns[..] } else { "IO" }, tx);
+        } else if op == OP_WAL_TAIL {
+            // key = (from_lsn: u64le, from_pos: u64le, base_lsn: u64le) [24 bytes]
+            if key.len != 24 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_WAL_TAIL", tx);
+                continue;
+            }
+            let from_lsn = binary::u64le(key, 0);
+            let from_pos = binary::u64le(key, 8) as i64;
+            let req_base = binary::u64le(key, 16);
+            if from_lsn < core.wal_archive_base_lsn {
+                encode_resp(ST_ERR, req_id, core.wal_archive_base_lsn, "NEED_RESYNC", tx);
+                continue;
+            }
+            let start_pos = if req_base != core.wal_archive_base_lsn { 0 } else { from_pos };
+            if start_pos < 0 || start_pos > core.wal_archive.len {
+                encode_resp(ST_ERR, req_id, core.wal_archive_base_lsn, "NEED_RESYNC", tx);
+                continue;
+            }
+            let avail = core.wal_archive.len - start_pos;
+            // Prefix payload with `(wal_archive_base_lsn: u64le, start_pos: u64le)` (16 B) + whole WAL frames.
+            let max_chunk = MAX_WIRE_VAL - 16;
+            let limit = if avail > max_chunk { start_pos + max_chunk } else { core.wal_archive.len };
+            var cur = start_pos;
+            var bad_align = false;
+            while cur < limit {
+                if cur + gfork_core::WAL_REC_HDR > core.wal_archive.len {
+                    if cur == start_pos { bad_align = true; }
+                    break;
+                }
+                var flen: i64 = 0;
+                var ok_f = false;
+                match core.wal_archive[cur..cur + 12] {
+                    #bits(magic: u32le, _op: u8, _tid: u8, kl: u16le, vl: u32le) => {
+                        if magic == gfork_core::WAL_REC_MAGIC {
+                            flen = gfork_core::WAL_REC_HDR + (kl as i64) + (vl as i64);
+                            ok_f = flen > 0 && flen <= core.wal_archive.len - cur;
+                        }
+                    },
+                    _ => {},
+                };
+                if !ok_f {
+                    if cur == start_pos { bad_align = true; }
+                    break;
+                }
+                if cur + flen > limit {
+                    if cur == start_pos { bad_align = true; }
+                    break;
+                }
+                cur += flen;
+            }
+            if avail > 0 && bad_align {
+                encode_resp(ST_ERR, req_id, core.wal_archive_base_lsn, "NEED_RESYNC", tx);
+                continue;
+            }
+            let take = cur - start_pos;
+            val_tmp.clear();
+            binary::write_u64le(val_tmp, core.wal_archive_base_lsn);
+            binary::write_u64le(val_tmp, start_pos as! u64);
+            if take > 0 { val_tmp.append(core.wal_archive[start_pos..start_pos + take]); }
+            encode_resp(ST_OK, req_id, core.bounds.tail, val_tmp[..], tx);
+        } else if op == OP_WATCH_FROM {
+            // key = (last_lsn: u64le, table_mask: u64le) [16 bytes] -> returns latest matching LSN & count.
+            if key.len != 16 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_WATCH", tx);
+                continue;
+            }
+            let last_lsn = binary::u64le(key, 0);
+            let tmask = binary::u64le(key, 8);
+            if last_lsn < core.bounds.tail && last_lsn + 1 < core.min_retained_lsn {
+                encode_resp(ST_ERR, req_id, core.min_retained_lsn, "NEED_RESYNC", tx);
+                continue;
+            }
+            var max_lsn = last_lsn;
+            var hits: u32 = 0;
+            for n in core.notices {
+                if n.lsn > last_lsn && (n.table_mask & tmask) != 0 {
+                    hits += 1;
+                    if n.lsn > max_lsn { max_lsn = n.lsn; }
+                }
+            }
+            val_tmp.clear();
+            binary::write_u32le(val_tmp, hits);
+            encode_resp(ST_OK, req_id, max_lsn, val_tmp[..], tx);
+        } else if op == OP_VSR_MSG {
+            // val = `#bits`-encoded `VsrMsg` frame (verified with CRC32C before acking).
+            var vm = gfork_vsr::VsrMsg {};
+            var vk: u8[>..] = [];
+            var vv: u8[>..] = [];
+            if gfork_vsr::decode_vsr_msg(val, vm, vk, vv) {
+                encode_resp(ST_OK, req_id, vm.op_no, "VSR_ACK", tx);
+            } else {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_VSR_MSG", tx);
+            }
         } else if op == OP_QUIT {
             encode_resp(ST_OK, req_id, kv.global_lsn, "BYE", tx);
             return pos, true;

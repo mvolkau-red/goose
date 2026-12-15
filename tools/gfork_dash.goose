@@ -10,7 +10,7 @@
 // Usage:
 //   goose run tools/gfork_dash.goose -- --selftest
 //   goose run tools/gfork_dash.goose -- --port=8091 --n-shards=4 --tamper-evident
-import std, os, sim, html, config, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, trace_ir, elle, tcp;
+import std, os, sim, html, config, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, learner, trace_ir, elle, tcp;
 
 struct DashConfig {
     port:           i64     = 8091,
@@ -316,6 +316,27 @@ fn run_dashboard(cfg: const DashConfig&) -> i64 {
         req(gfork_core::snap_as_of(core1, dev1, s, l3, tsnap_now) && tsnap_now.valid, "snap_as_of(l3) failed");
         req(tsnap_find_val(tsnap_now, "orders/eu/103", sv) && sv[..] == "settled", "snap_as_of(l3) missing orders/eu/103");
         req(core1.epochs.active_readers == 0, "snap_as_of pinned MVCC epochs!");
+
+        // 5b. Non-voting WAL Learner replica catch-up + causal `min_lsn` Read-Your-Writes (0% write-quorum tax!).
+        var lr = learner::WalLearner {};
+        var lr_kv = gfork_kv::GforkKV {};
+        var lr_core = gfork_core::GforkCore {};
+        var lr_dev = storage_sim::SimBlockDev {};
+        var lr_s = sim::Sim {};
+        sim::init_seed(lr_s, 7100, 100000);
+        let lr_cfg = gfork_kv::KvConfig {
+            n_shards:       2,
+            durability:     gfork_kv::Durability.AsyncWal,
+            ordered:        true,
+            wal_zone_bytes: 131072, ..
+        };
+        learner::learner_init(lr, 100);
+        req(gfork_kv::kv_open_sim(lr_kv, lr_core, lr_dev, lr_s, lr_cfg), "WalLearner KV open failed");
+        let lpull, n_app = learner::learner_pull_sim(lr, lr_kv, lr_core, lr_dev, lr_s, core1);
+        req(lpull == learner::LearnerPullStatus.Ok && n_app > 0 && lr.applied_lsn == core1.bounds.tail && !lr.is_voting, "WalLearner pull failed");
+        var lval: u8[>..] = [];
+        let lrs, llsn = learner::learner_get_ryw(lr, lr_kv, lr_core, lr_dev, lr_s, "orders/eu/103", l3, lval);
+        req(lrs == learner::LearnerReadStatus.Hit && llsn >= l3 && lval[..] == "settled", "WalLearner RYW failed");
 
         var html_out: u8[>..] = [];
         dash_render_html(ds, kv1, core1, coord, mlog1, trace, hist, tsnap_old, html_out);

@@ -21,3 +21,5 @@ gfork_vsr      gfork_cluster  ./packages/gfork_cluster      local
 gfork_2pc      gfork_cluster  ./packages/gfork_cluster      local
 gfork_wire     gfork_cluster  ./packages/gfork_cluster      local
 merkle_log     gfork_cluster  ./packages/gfork_cluster      local
+learner        gfork_cluster  ./packages/gfork_cluster      local
+shard_router   gfork_cluster  ./packages/gfork_cluster      local

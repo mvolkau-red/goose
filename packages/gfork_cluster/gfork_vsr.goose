@@ -874,24 +874,137 @@ fn serve_repair_chunk<D>(peer_core: const gfork_core::GforkCore&, peer_dev: D&, 
 
 // Damaged replica verifies incoming chunk against `expected_digest`, repairs its disk sector
 // online (clearing any LSE / bit-flip), and fsyncs without going offline!
-fn apply_repair_chunk(r: VsrReplica&, core: const gfork_core::GforkCore&,
-                      dev: storage_sim::SimBlockDev&, s: sim::Sim&,
-                      seg_idx: i64, raw_chunk: const u8[:]) -> bool {
+// Generalized `<D>` across both `SimBlockDev` (fault-injected VOPR) and `DirectIoRing` (live NVMe).
+fn apply_repair_chunk<D>(r: VsrReplica&, core: const gfork_core::GforkCore&,
+                         dev: D&, s: sim::Sim&,
+                         seg_idx: i64, raw_chunk: const u8[:]) -> bool {
     if r.state.halted || seg_idx < 0 || seg_idx >= core.cold_segs.len { return false; }
     let seg = core.cold_segs[seg_idx];
     if raw_chunk.len != seg.disk_len { return false; }
     let actual = blake3::hash(raw_chunk);
     if !blake3::digest_eq(actual, seg.digest) { return false; }
+    let wr = gfork_core::bio_write(dev, s, seg.disk_off as i64, raw_chunk);
+    if !storage_sim::io_ok(wr) || wr.bytes != raw_chunk.len { return false; }
+    let fr = gfork_core::bio_fsync(dev, s);
+    if !storage_sim::io_ok(fr) { return false; }
     let start_sec = (seg.disk_off as i64) / storage_sim::SECTOR_SIZE;
     let n_secs = (seg.disk_len + storage_sim::SECTOR_SIZE - 1) / storage_sim::SECTOR_SIZE;
     for si in 0..n_secs {
-        storage_sim::sim_dev_clear_lse(dev, start_sec + si);
+        gfork_core::bio_clear_lse(dev, start_sec + si);
     }
-    let wr = storage_sim::sim_dev_write_block(dev, s, seg.disk_off as i64, raw_chunk);
-    if !storage_sim::io_ok(wr) { return false; }
-    let fr = storage_sim::sim_dev_fsync(dev, s);
-    if !storage_sim::io_ok(fr) { return false; }
     r.repairs_completed.val += 1;
+    return true;
+}
+
+// ============================================================================
+// 2b. Live `#bits` Wire Framing for `VsrMsg` (TCP / `io_ring` Cluster Transport)
+// ============================================================================
+
+const VSR_WIRE_MAGIC: u32 = 0x56535231; // "VSR1"
+const VSR_WIRE_HDR:   i64 = 68;         // 64-byte header + 4-byte CRC32C over header[0..64] + key + val
+const VSR_MAX_KV:     i64 = 65536;
+
+pure fn vsr_kind_to_u8(k: VsrMsgKind) -> u8 {
+    return match k {
+        VsrMsgKind.Prepare         => 0,
+        VsrMsgKind.PrepareOk       => 1,
+        VsrMsgKind.Commit          => 2,
+        VsrMsgKind.StartViewChange => 3,
+        VsrMsgKind.DoViewChange    => 4,
+        VsrMsgKind.StartView       => 5,
+    };
+}
+
+pure fn u8_to_vsr_kind(b: u8) -> VsrMsgKind, bool {
+    if b == 0 { return VsrMsgKind.Prepare, true; }
+    if b == 1 { return VsrMsgKind.PrepareOk, true; }
+    if b == 2 { return VsrMsgKind.Commit, true; }
+    if b == 3 { return VsrMsgKind.StartViewChange, true; }
+    if b == 4 { return VsrMsgKind.DoViewChange, true; }
+    if b == 5 { return VsrMsgKind.StartView, true; }
+    return VsrMsgKind.Prepare, false;
+}
+
+fn encode_vsr_msg(msg: const VsrMsg&, key: const u8[:], val: const u8[:], out: u8[>..]&) -> bool {
+    if key.len < 0 || val.len < 0 || key.len > VSR_MAX_KV || val.len > VSR_MAX_KV { return false; }
+    if msg.from_id < 0 || msg.to_id < 0 || msg.from_id > 0x7FFFFFFF || msg.to_id > 0x7FFFFFFF { return false; }
+    let base = out.len;
+    out.resize(base + VSR_WIRE_HDR, 0);
+    binary::put_u32le(out[..], base + 0,  VSR_WIRE_MAGIC);
+    out[base + 4] = vsr_kind_to_u8(msg.kind);
+    out[base + 5] = msg.op_kind;
+    out[base + 6] = msg.table_id;
+    out[base + 7] = if msg.is_fence { 1 } else { 0 };
+    binary::put_u32le(out[..], base + 8,  msg.from_id as! u32);
+    binary::put_u32le(out[..], base + 12, msg.to_id as! u32);
+    binary::put_u64le(out[..], base + 16, msg.view);
+    binary::put_u64le(out[..], base + 24, msg.last_normal_view);
+    binary::put_u64le(out[..], base + 32, msg.op_no);
+    binary::put_u64le(out[..], base + 40, msg.commit_no);
+    binary::put_u32le(out[..], base + 48, msg.schema_ver);
+    binary::put_u32le(out[..], base + 52, msg.target_ver);
+    binary::put_u32le(out[..], base + 56, key.len as! u32);
+    binary::put_u32le(out[..], base + 60, val.len as! u32);
+    var c = crc32c(out[base..base + 64], 0);
+    if key.len > 0 { c = crc32c(key, c); }
+    if val.len > 0 { c = crc32c(val, c); }
+    binary::put_u32le(out[..], base + 64, c);
+    if key.len > 0 { out.append(key); }
+    if val.len > 0 { out.append(val); }
+    return true;
+}
+
+fn decode_vsr_msg(buf: const u8[:], out_msg: VsrMsg&, out_key: u8[>..]&, out_val: u8[>..]&) -> bool {
+    out_key.clear();
+    out_val.clear();
+    if buf.len < VSR_WIRE_HDR { return false; }
+    var ok = false;
+    var klen: i64 = 0;
+    var vlen: i64 = 0;
+    var hdr_crc: u32 = 0;
+    var m = VsrMsg {};
+    match buf[0..VSR_WIRE_HDR] {
+        #bits(magic: u32le, kind_b: u8, op_k: u8, tbl: u8, fnc: u8,
+              from_u: u32le, to_u: u32le,
+              vw: u64le, lnv: u64le, opn: u64le, cmt: u64le,
+              sver: u32le, tver: u32le, kl: u32le, vl: u32le, fcrc: u32le) => {
+            let kd, kok = u8_to_vsr_kind(kind_b);
+            klen = kl;
+            vlen = vl;
+            hdr_crc = fcrc;
+            if magic == VSR_WIRE_MAGIC && kok && fnc <= 1 &&
+               from_u <= 0x7FFFFFFF && to_u <= 0x7FFFFFFF &&
+               klen <= VSR_MAX_KV && vlen <= VSR_MAX_KV &&
+               VSR_WIRE_HDR + klen + vlen == buf.len {
+                m.kind = kd;
+                m.op_kind = op_k;
+                m.table_id = tbl;
+                m.is_fence = fnc != 0;
+                m.from_id = from_u;
+                m.to_id = to_u;
+                m.view = vw;
+                m.last_normal_view = lnv;
+                m.op_no = opn;
+                m.commit_no = cmt;
+                m.schema_ver = sver;
+                m.target_ver = tver;
+                m.k_off = 0;
+                m.k_len = klen;
+                m.v_off = 0;
+                m.v_len = vlen;
+                ok = true;
+            }
+        },
+        _ => {},
+    };
+    if !ok { return false; }
+    var calc = crc32c(buf[0..64], 0);
+    if klen > 0 { calc = crc32c(buf[VSR_WIRE_HDR..VSR_WIRE_HDR + klen], calc); }
+    if vlen > 0 { calc = crc32c(buf[VSR_WIRE_HDR + klen..VSR_WIRE_HDR + klen + vlen], calc); }
+    if calc != hdr_crc { return false; }
+    if klen > 0 { out_key.append(buf[VSR_WIRE_HDR..VSR_WIRE_HDR + klen]); }
+    if vlen > 0 { out_val.append(buf[VSR_WIRE_HDR + klen..VSR_WIRE_HDR + klen + vlen]); }
+    out_msg = m;
     return true;
 }
 

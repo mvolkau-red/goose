@@ -507,7 +507,7 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
                 out.I(DT_CALL_EDGE, discarded);
                 out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 1);
                 out.S(DT_BODY_NODE, target); out.I(DT_BODY_NODE, c->line.line);
-            } else if (Is<While>(n) || Is<ForLoop>(n)) {
+            } else if (Is<While>(n) || Is<ForLoop>(n) || Is<LoopExpr>(n)) {
                 out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 2);
                 out.S(DT_BODY_NODE, "loop"); out.I(DT_BODY_NODE, n->line.line);
             } else if (Is<Return>(n)) {

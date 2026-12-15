@@ -23,7 +23,12 @@ const OP_EQ:     u8 = 11;
 const OP_LAND:   u8 = 12;
 const OP_LOR:    u8 = 13;
 const OP_LNOT:   u8 = 14;
-const OP_FILTER: u8 = 15;   // filter(pred = a, rel = b)
+const OP_FILTER:      u8 = 15;   // filter(pred = a, rel = b)
+const OP_SCAN:        u8 = 16;   // scan(imm = table_id)
+const OP_JOIN:        u8 = 17;   // join(left = a, right = b, imm = join_key_id)
+const OP_INDEX_PROBE: u8 = 18;   // index_probe(key_pred = a, rel = b, imm = idx_id)
+const OP_AGG:         u8 = 19;   // agg(rel = a, imm = agg_kind)
+const OP_ZONE_SKIP:   u8 = 20;   // zone_skip(pred = a, rel = b, imm = col_id)
 
 struct ENode {
     op:  u8,
@@ -33,19 +38,53 @@ struct ENode {
 }
 
 pure fn arity(op: u8) -> i64 {
-    if op == OP_CONST || op == OP_VAR { return 0; }
-    if op == OP_NOT || op == OP_LNOT { return 1; }
+    if op == OP_CONST || op == OP_VAR || op == OP_SCAN { return 0; }
+    if op == OP_NOT || op == OP_LNOT || op == OP_AGG { return 1; }
     return 2;
 }
 
-pure fn op_cost(op: u8) -> i64 {
-    return match op {
-        OP_CONST => 0,
-        OP_VAR => 0,
-        OP_MUL => 3,
-        OP_FILTER => 5,
-        _ => 1,
+struct CostModel {
+    mul_cost:         i64 = 3,
+    filter_cost:      i64 = 5,
+    scan_cost:        i64 = 50,
+    join_cost:        i64 = 40,
+    index_probe_cost: i64 = 4,
+    zone_skip_cost:   i64 = 12,
+    agg_cost:         i64 = 6,
+}
+
+pure fn default_cost_model() -> CostModel = CostModel {};
+
+pure fn gpu_cost_model() -> CostModel {
+    return CostModel {
+        mul_cost:         1,
+        filter_cost:      2,
+        scan_cost:        15,
+        join_cost:        25,
+        index_probe_cost: 6,
+        zone_skip_cost:   5,
+        agg_cost:         3,
     };
+}
+
+pure fn op_cost_with(op: u8, cm: const CostModel&) -> i64 {
+    return match op {
+        OP_CONST       => 0,
+        OP_VAR         => 0,
+        OP_MUL         => cm.mul_cost,
+        OP_FILTER      => cm.filter_cost,
+        OP_SCAN        => cm.scan_cost,
+        OP_JOIN        => cm.join_cost,
+        OP_INDEX_PROBE => cm.index_probe_cost,
+        OP_ZONE_SKIP   => cm.zone_skip_cost,
+        OP_AGG         => cm.agg_cost,
+        _              => 1,
+    };
+}
+
+pure fn op_cost(op: u8) -> i64 {
+    let cm = default_cost_model();
+    return op_cost_with(op, cm);
 }
 
 const FLAG_CONST: u8 = 1;
@@ -110,6 +149,19 @@ fn add_bool_var(g: EGraph&, id: i64) -> u32 {
 }
 fn add_un(g: EGraph&, op: u8, a: u32) -> u32 { add(g, ENode { op: op, a: a, b: 0, imm: 0 }) }
 fn add_bin(g: EGraph&, op: u8, a: u32, b: u32) -> u32 { add(g, ENode { op: op, a: a, b: b, imm: 0 }) }
+fn add_scan(g: EGraph&, table_id: i64) -> u32 { add(g, ENode { op: OP_SCAN, a: 0, b: 0, imm: table_id }) }
+fn add_join(g: EGraph&, left: u32, right: u32, join_key_id: i64 = 0) -> u32 {
+    return add(g, ENode { op: OP_JOIN, a: left, b: right, imm: join_key_id });
+}
+fn add_index_probe(g: EGraph&, key_pred: u32, rel: u32, idx_id: i64 = 0) -> u32 {
+    return add(g, ENode { op: OP_INDEX_PROBE, a: key_pred, b: rel, imm: idx_id });
+}
+fn add_zone_skip(g: EGraph&, pred: u32, rel: u32, col_id: i64 = 0) -> u32 {
+    return add(g, ENode { op: OP_ZONE_SKIP, a: pred, b: rel, imm: col_id });
+}
+fn add_agg(g: EGraph&, rel: u32, agg_kind: i64 = 0) -> u32 {
+    return add(g, ENode { op: OP_AGG, a: rel, b: 0, imm: agg_kind });
+}
 
 fn merge(g: EGraph&, a: u32, b: u32) -> bool {
     let ra = find(g, a);
@@ -167,6 +219,22 @@ fn class_const(g: EGraph&, cls: u32) -> i64, bool {
 // only when e-class `cls` is provably normalized to {0, 1}.
 fn class_is_bool(g: EGraph&, cls: u32) -> bool {
     return (g.flags[find(g, cls) as i64] & FLAG_BOOL) != 0;
+}
+
+// Soundness helper: returns true iff e-class `cls` represents a single-table relation for `tid > 0`
+// (contains `OP_SCAN(tid)` or a single-table `FILTER`/`INDEX_PROBE`/`ZONE_SKIP` tagged with `tid`).
+fn class_targets_table(g: EGraph&, cls: u32, tid: i64, limit: i64) -> bool {
+    if tid <= 0 { return false; }
+    let r = find(g, cls);
+    for k in 0..limit {
+        if find(g, g.node_cls[k]) != r { continue; }
+        let nd = g.nodes[k];
+        if nd.op == OP_SCAN && nd.imm == tid { return true; }
+        if (nd.op == OP_FILTER || nd.op == OP_INDEX_PROBE || nd.op == OP_ZONE_SKIP) && nd.imm == tid {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Applies one saturation iteration of Z3-sound algebraic, boolean, and columnar fusion rules.
@@ -263,12 +331,44 @@ fn saturate_step(g: EGraph&) -> i64 {
                 if n.a == n.b && class_is_bool(g, n.a) { mrg(g, cls, n.a, merges); }
                 mrg(g, cls, add_bin(g, OP_LOR, n.b, n.a), merges);
             } else if op == OP_FILTER {
+                // 3a. Filter-policy fusion: FILTER(p1, FILTER(p2, r)) == FILTER(p1 && p2, r) (preserves table tag!)
+                // 3b. Zone-map skip candidate: FILTER(pred, SCAN(tbl)) -> ZONE_SKIP(pred, SCAN(tbl)) (always!)
+                // 3c. Index pushdown: FILTER(EQ(k, v), SCAN(tbl)) -> INDEX_PROBE(EQ(k, v), SCAN(tbl))
+                // 3d. Sound table-tagged filter pushdown below JOIN (immune to JOIN commutativity!):
+                //     `n.imm > 0` names the target `table_id`; only push into whichever side targets `n.imm`.
+                var pred_is_eq = false;
                 for j in 0..n_init {
-                    if find(g, g.node_cls[j]) == find(g, n.b) && g.nodes[j].op == OP_FILTER {
-                        let fused_p = add_bin(g, OP_LAND, n.a, g.nodes[j].a);
-                        mrg(g, cls, add_bin(g, OP_FILTER, fused_p, g.nodes[j].b), merges);
+                    if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == OP_EQ {
+                        pred_is_eq = true;
+                        break;
                     }
                 }
+                for j in 0..n_init {
+                    if find(g, g.node_cls[j]) != find(g, n.b) { continue; }
+                    let child = g.nodes[j];
+                    if child.op == OP_FILTER {
+                        let fused_p = add_bin(g, OP_LAND, n.a, child.a);
+                        let fused_imm = if n.imm == child.imm { n.imm } else { 0 };
+                        mrg(g, cls, add(g, ENode { op: OP_FILTER, a: fused_p, b: child.b, imm: fused_imm }), merges);
+                    } else if child.op == OP_SCAN && (n.imm == 0 || n.imm == child.imm) {
+                        mrg(g, cls, add_zone_skip(g, n.a, n.b, child.imm), merges);
+                        if pred_is_eq {
+                            mrg(g, cls, add_index_probe(g, n.a, n.b, child.imm), merges);
+                        }
+                    } else if child.op == OP_JOIN && n.imm > 0 {
+                        if class_targets_table(g, child.a, n.imm, n_init) {
+                            let pushed_l = add(g, ENode { op: OP_FILTER, a: n.a, b: child.a, imm: n.imm });
+                            mrg(g, cls, add_join(g, pushed_l, child.b, child.imm), merges);
+                        }
+                        if class_targets_table(g, child.b, n.imm, n_init) {
+                            let pushed_r = add(g, ENode { op: OP_FILTER, a: n.a, b: child.b, imm: n.imm });
+                            mrg(g, cls, add_join(g, child.a, pushed_r, child.imm), merges);
+                        }
+                    }
+                }
+            } else if op == OP_JOIN {
+                // Join commutativity: JOIN(l, r) == JOIN(r, l)
+                mrg(g, cls, add_join(g, n.b, n.a, n.imm), merges);
             }
         } else if arity(op) == 1 {
             let ca, ha = class_const(g, n.a);
@@ -276,10 +376,12 @@ fn saturate_step(g: EGraph&) -> i64 {
                 if op == OP_NOT { mrg(g, cls, add_const(g, ~ca), merges); }
                 else if op == OP_LNOT { mrg(g, cls, add_const(g, if ca == 0 { 1 } else { 0 }), merges); }
             }
-            for j in 0..n_init {
-                if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == op {
-                    if op == OP_LNOT && !class_is_bool(g, g.nodes[j].a) { continue; }
-                    mrg(g, cls, g.nodes[j].a, merges);
+            if op == OP_NOT || op == OP_LNOT {
+                for j in 0..n_init {
+                    if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == op {
+                        if op == OP_LNOT && !class_is_bool(g, g.nodes[j].a) { continue; }
+                        mrg(g, cls, g.nodes[j].a, merges);
+                    }
                 }
             }
         }
@@ -297,14 +399,27 @@ fn saturate(g: EGraph&, max_iters: i64 = 16) -> i64 {
     return iters;
 }
 
-// Extracts the lowest-cost equivalent root ENode and its total hardware cost for `root_cls`.
-fn extract_best(g: EGraph&, root_cls: u32) -> ENode, i64 {
+// Extracts the lowest-cost equivalent root ENode and its total cost under `cm`.
+// Note: `OP_INDEX_PROBE` and `OP_ZONE_SKIP` replace full `OP_SCAN` work, so when their
+// relation child is an `OP_SCAN` e-class we charge the probe/zone-skip cost directly instead
+// of adding the full `scan_cost` on top!
+fn extract_best_with(g: EGraph&, root_cls: u32, cm: const CostModel&) -> ENode, i64 {
     let inf: i64 = 1000000000;
     let nc = g.parent.len;
+    if nc == 0 || root_cls >= nc {
+        return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf;
+    }
     var best_cost: i64[>..] = [];
     var best_node: i64[>..] = [];
+    var has_scan:  u8[>..]  = [];
     best_cost.resize(nc, inf);
     best_node.resize(nc, -1);
+    has_scan.resize(nc, 0);
+    for i in 0..g.nodes.len {
+        if g.nodes[i].op == OP_SCAN {
+            has_scan[find(g, g.node_cls[i]) as i64] = 1;
+        }
+    }
 
     var changed = true;
     while changed {
@@ -313,16 +428,22 @@ fn extract_best(g: EGraph&, root_cls: u32) -> ENode, i64 {
             let cls = find(g, g.node_cls[i]) as i64;
             let n = g.nodes[i];
             let ar = arity(n.op);
-            var cost = op_cost(n.op);
+            let raw_c = op_cost_with(n.op, cm);
+            var cost = if raw_c < 0 { 0 } else if raw_c > inf { inf } else { raw_c };
             if ar >= 1 {
                 let ca = best_cost[find(g, n.a) as i64];
                 if ca >= inf { continue; }
-                cost += ca;
+                cost = if cost > inf - ca { inf } else { cost + ca };
             }
             if ar >= 2 {
-                let cb = best_cost[find(g, n.b) as i64];
-                if cb >= inf { continue; }
-                cost += cb;
+                let rb = find(g, n.b) as i64;
+                if (n.op == OP_INDEX_PROBE || n.op == OP_ZONE_SKIP) && has_scan[rb] != 0 {
+                    // Direct index probe or zone-map pruned scan replaces full scan cost!
+                } else {
+                    let cb = best_cost[rb];
+                    if cb >= inf { continue; }
+                    cost = if cost > inf - cb { inf } else { cost + cb };
+                }
             }
             if cost < best_cost[cls] {
                 best_cost[cls] = cost;
@@ -335,4 +456,10 @@ fn extract_best(g: EGraph&, root_cls: u32) -> ENode, i64 {
     let bi = best_node[r];
     if bi < 0 { return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf; }
     return g.nodes[bi], best_cost[r];
+}
+
+// Extracts the lowest-cost equivalent root ENode and its total hardware cost for `root_cls`.
+fn extract_best(g: EGraph&, root_cls: u32) -> ENode, i64 {
+    let cm = default_cost_model();
+    return extract_best_with(g, root_cls, cm);
 }

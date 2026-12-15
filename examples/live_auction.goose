@@ -1,11 +1,11 @@
 // Stage 34C Track 3 — Showcase #1: Real-Time Strictly Serializable Auction (`examples/live_auction.goose`):
 //   - `sealed struct AuctionLot invariant`: Z3-proved bid monotonicity (`highest_bid >= reserve_price >= 0`)
-//   - Level-1 `app::wire([gfork_records::p()], BUILD_MODE)`:
+//   - Level-1 `app::wire([gfork_records::p(), gfork_views::p(), gfork_query::p()], BUILD_MODE)`:
 //       * `LotBoard` (`#policy(read = "public", write = "owner", shared_view = true)`) -> shared Zstd+Brotli SSE!
 //       * `ProxyBid` (`#policy(read = "owner", write = "owner", shared_view = false)`) -> Z3 proves rivals NEVER see max proxy bids!
 //   - `GforkKV` (`QuorumSync`) + `_cursors/settlement` + `_dlq/settlement` + `_idem/<req>` transactional outbox
 //   - `X-Gfork-LSN` causal Read-Your-Writes + `--tui` & `--watch-jsonl` non-web WAL subscribers + `--selftest`
-import std, os, app, comptime, http, sse, sim, storage_sim, gfork_core, gfork_kv, gfork_records;
+import std, os, app, comptime, http, sse, sim, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_query;
 
 sealed struct AuctionLot invariant self.reserve_price >= 0 && self.highest_bid >= self.reserve_price {
     lot_id:         i64 = 0,
@@ -33,7 +33,17 @@ struct ProxyBid {
         max_cents: i64,
 }
 
-#insert(whole_program) #run app::wire([gfork_records::p()], BUILD_MODE);
+#view(table = "LotBoard", op = "sum", field = "highest_bid")
+struct LotVolumeView {}
+
+#query(tables = "LotBoard", fields = "highest_bid,leader_uid", table_ids = "1,2")
+pure fn get_lot_bid(boards: const LotBoardTable&, lot_id: i64) -> i64 {
+    let br = LotBoard_by_pk(boards, lot_id);
+    if br < 0 { return 0; }
+    return boards.hot[br].highest_bid;
+}
+
+#insert(whole_program) #run app::wire([gfork_records::p(), gfork_views::p(), gfork_query::p()], BUILD_MODE);
 
 // Pure Z3-provable auction state reducer (strictly monotone price + non-negative reserve invariant!).
 pure fn reduce_bid(lot: AuctionLot, bidder_uid: i64, amount: i64) -> AuctionLot
@@ -103,9 +113,14 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
     // 1. Initialize public `LotBoard` + private `ProxyBid` tables + shared Zstd/Brotli SSE fan-out!
     var boards = LotBoardTable { .. };
     var proxies = ProxyBidTable { .. };
+    var vol_view = LotVolumeViewState {};
+    var lot_sub = get_lot_bid_subscribe(64);
     let b_row = LotBoard_insert(boards, 1, "vintage-synth", "Vintage Roland Juno-106", 50000, 0);
     let p_row = ProxyBid_insert(proxies, 10, 42, 1, 120000); // User 42's hidden max proxy bid ($1200)
     assert(b_row == 0 && p_row == 0);
+    LotVolumeView_on_insert(vol_view, 50000, 0);
+    assert(LotVolumeView_SHARED_VIEW_SAFE && get_lot_bid_SHARED_VIEW_SAFE);
+    assert(get_lot_bid(boards, 1) == 50000);
 
     // Policy check: rivals (uid=99) CANNOT read User 42's ProxyBid (Z3 proved!); public LotBoard IS shared-safe!
     assert(LotBoard_SHARED_VIEW_SAFE);
@@ -142,6 +157,7 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
             // Keep `LotBoard` columnar table synchronized & verify private `ProxyBid` ceiling never leaks!
             let br = LotBoard_by_pk(boards, 1);
             assert(br >= 0);
+            let old_bid = boards.hot[br].highest_bid;
             boards.hot[br].highest_bid = lot.highest_bid;
             boards.hot[br].leader_uid = lot.highest_bidder;
             let pr = ProxyBid_by_pk(proxies, 10);
@@ -149,6 +165,10 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
             let lsn, ok_p = gfork_kv::kv_put(kv, core, dev, s, "auction/lot/1", str(lot.highest_bid)[..]);
             assert(ok_p && lsn > last_lsn);
             last_lsn = lsn;
+            LotVolumeView_on_update(vol_view, old_bid, lot.highest_bid, lsn);
+            var poll_lsn: u64 = 0;
+            let pst = get_lot_bid_poll(core, lot_sub, poll_lsn);
+            assert(pst == gfork_query::PollStatus.Dirty && poll_lsn >= lsn);
             // Public board broadcast gated at compile time by `LotBoard_SHARED_VIEW_SAFE == true`!
             render_lot_html(lot, lsn, html_buf);
             sse_buf.clear();
@@ -175,6 +195,11 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
     http::write_sse_headers_ext(hdr_buf, http::ENC_ZSTD, last_lsn);
     assert(find_bytes(hdr_buf[..], "Content-Encoding: zstd") >= 0);
     assert(find_bytes(hdr_buf[..], str("X-Gfork-LSN: ", last_lsn)[..]) >= 0);
+
+    // Verify O(1) DBSP-Lite `#view` matches full `rebuild` & loop-free `#query` returns exact final bid!
+    var vol_ref = LotVolumeViewState {};
+    LotVolumeView_rebuild(vol_ref, boards);
+    assert(LotVolumeView_get(vol_view) == LotVolumeView_get(vol_ref) && get_lot_bid(boards, 1) == lot.highest_bid);
 
     // Flush + simulate crash/recover -> confirm highest bid & `_cursors/settlement` survive!
     assert(gfork_kv::kv_flush_cold(kv, core, dev, s, false));

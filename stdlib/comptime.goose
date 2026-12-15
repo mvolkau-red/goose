@@ -368,3 +368,86 @@ fn ct_edit_bytes(file: const u8[:], start_byte: i64, end_byte: i64, replacement:
 fn ct_edit_lines(file: const u8[:], start_line: i64, end_line: i64, replacement: const u8[:]) {
     emit_edit_cmd("EDIT_LINES", file, start_line, end_line, replacement);
 }
+
+// Shared Stage-1/Stage-2 comptime note-argument & namespace-scoped reflection helpers
+// (eliminates verbatim duplication across `gfork_views`, `gfork_query`, etc.).
+pure fn ct_trim(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1; }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1; }
+    return s[a..b];
+}
+
+pure fn ct_unquote(s0: const u8[:]) -> const u8[:] {
+    let s = ct_trim(s0);
+    if s.len >= 2 && s[0] == '"' && s[s.len - 1] == '"' { return s[1..s.len - 1]; }
+    return s;
+}
+
+pure fn ct_short_name(q: const u8[:]) -> const u8[:] {
+    var last: i64 = -1;
+    for i in 0..q.len {
+        if i + 1 < q.len && q[i] == ':' && q[i + 1] == ':' { last = i + 2; }
+    }
+    return if last >= 0 { q[last..] } else { q };
+}
+
+pure fn ct_ns_prefix(q: const u8[:]) -> const u8[:] {
+    var last: i64 = -1;
+    for i in 0..q.len {
+        if i + 1 < q.len && q[i] == ':' && q[i + 1] == ':' { last = i; }
+    }
+    return if last >= 0 { q[..last] } else { q[0..0] };
+}
+
+pure fn ct_is_valid_ident(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    let c0 = s[0];
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false; }
+    for b in s {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+pure fn ct_note_arg(args: const u8[:], key: const u8[:]) -> const u8[:], bool {
+    var i: i64 = 0;
+    while i < args.len {
+        var in_q = false;
+        var j = i;
+        while j < args.len {
+            let c = args[j];
+            if c == '"' && (j == 0 || args[j - 1] != '\\') { in_q = !in_q; }
+            else if c == ',' && !in_q { break; }
+            j += 1;
+        }
+        let seg = ct_trim(args[i..j]);
+        let eq = find_byte(seg, '=');
+        if eq > 0 && ct_trim(seg[..eq]) == key {
+            return ct_unquote(seg[eq + 1..]), true;
+        }
+        i = j + 1;
+    }
+    return args[0..0], false;
+}
+
+pure fn ct_same_ns_match(owner: const u8[:], cand: const u8[:], target: const u8[:]) -> bool {
+    if cand == target { return true; }
+    return ct_ns_prefix(cand) == ct_ns_prefix(owner) && ct_short_name(cand) == target;
+}
+
+pure fn ct_has_struct_in_ns(pool: const u8[:], sts: const DeclStruct[:], owner: const u8[:], target: const u8[:]) -> bool {
+    for st in sts {
+        if ct_same_ns_match(owner, decl_str(pool, st.name), target) { return true; }
+    }
+    return false;
+}
+
+pure fn ct_has_note_in_ns(pool: const u8[:], notes: const DeclNote[:], owner: const u8[:], target: const u8[:]) -> bool {
+    for n in notes {
+        if ct_same_ns_match(owner, decl_str(pool, n.owner), target) { return true; }
+    }
+    return false;
+}

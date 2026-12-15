@@ -4,7 +4,7 @@
 //       * Fat-morph full HTML grid broadcast (`150:1–250:1+` compression ratio over persistent 64 KiB windows!)
 //       * `sealed struct sse::SubRing` slow-client eviction isolating stalled tabs with zero backpressure leak!
 //       * Compile-time `#record` + `#policy(read = "public", shared_view = true)` gate (`GridBoard_SHARED_VIEW_SAFE`)!
-import std, os, app, comptime, http, sse, zstd, brotli, gzip, gfork_records;
+import std, os, app, comptime, http, sse, zstd, brotli, gzip, sim, gfork_core, gfork_records, gfork_views, gfork_query;
 
 const GRID_W: i64 = 32;
 const GRID_H: i64 = 32;
@@ -18,7 +18,17 @@ struct GridBoard {
         tick_count: i64,
 }
 
-#insert(whole_program) #run app::wire([gfork_records::p()], BUILD_MODE);
+#view(table = "GridBoard", op = "count")
+struct ActiveBoardsView {}
+
+#query(tables = "GridBoard", fields = "tick_count", table_ids = "0", key_eq = "grid/1")
+pure fn get_board_tick(boards: const GridBoardTable&, id: i64) -> i64 {
+    let br = GridBoard_by_pk(boards, id);
+    if br < 0 { return 0; }
+    return boards.hot[br].tick_count;
+}
+
+#insert(whole_program) #run app::wire([gfork_records::p(), gfork_views::p(), gfork_query::p()], BUILD_MODE);
 
 fn grid_init_gliders(cells: u8[>..]&) {
     cells.clear();
@@ -81,8 +91,11 @@ fn main() {
     }
 
     var boards = GridBoardTable { .. };
+    var bview = ActiveBoardsViewState {};
     let b_row = GridBoard_insert(boards, 1, 1, 0);
-    assert(b_row == 0 && GridBoard_SHARED_VIEW_SAFE);
+    ActiveBoardsView_on_insert(bview, 0);
+    assert(b_row == 0 && GridBoard_SHARED_VIEW_SAFE && ActiveBoardsView_SHARED_VIEW_SAFE && get_board_tick_SHARED_VIEW_SAFE);
+    assert(ActiveBoardsView_get(bview) == 1 && get_board_tick(boards, 1) == 0);
 
     var stream = sse::SharedStream {};
     // Register mixed browser tabs: 60% Chrome (`zstd`, at least 1), 35% Safari (`br`), remainder legacy (`gzip`).
@@ -119,6 +132,7 @@ fn main() {
         grid_step(cur[..], nxt);
         cur.clear();
         cur.append(nxt[..]);
+        boards.hot[b_row].tick_count = tick;
         render_grid_html(cur[..], tick, html_buf);
         sse_buf.clear();
         sse::datastar_patch_elements_lsn(sse_buf, html_buf[..], "#grid", "outer", tick as! u64);
@@ -141,6 +155,10 @@ fn main() {
     var dec: u8[>..] = [];
     let ok_dec = zstd::decompress(zst_wire[..], dec);
     assert(ok_dec && dec[..] == raw_all[..]);
+    assert(get_board_tick(boards, 1) == n_ticks);
+    var bview_ref = ActiveBoardsViewState {};
+    ActiveBoardsView_rebuild(bview_ref, boards);
+    assert(ActiveBoardsView_get(bview) == ActiveBoardsView_get(bview_ref));
     if n_ticks >= 4 {
         assert(stream.evicted == 1);
         assert(sse::shared_active_count(stream) == total_tabs - 1);

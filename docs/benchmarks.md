@@ -1,6 +1,6 @@
 # Gfork Performance & Benchmark Ledger
 
-> **Status**: Authoritative cross-subsystem performance tracker through **Phase 35 / Stage 35A ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `34cdaa04`).
+> **Status**: Authoritative cross-subsystem performance tracker through **Phase 35 / Stage 35B ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `34cdaa04`).
 > **Standing Maintenance Rule**: Whenever a phase affects runtime speed, throughput, latency, memory (RSS), binary size, or compile/verification speed, this document **and** PR #1 **must** be updated in the same commit with **both absolute measurements AND exact win/loss factors (`×` / `%`)** on quiet, uncontended runs.
 > **Companion Guides**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Phases 31–36 Roadmap](design/followup_plan_phases31_plus.md)
 
@@ -156,7 +156,7 @@ All 5 tools are **100% pure Goose** (`--release --cpu=x86-64-v3 --lto=thin`, 0 C
 
 ---
 
-## 8. Storage (`GforkKV` ✅ 34B · `GforkRecords` ✅ 34C · `GforkColumns` CPU ✅ 35A) & Upcoming Stage 35B GPU Targets *(Phases 34–35)*
+## 8. Storage (`GforkKV` ✅ 34B · `GforkRecords` ✅ 34C · `GforkColumns` CPU ✅ 35A · VRAM `GpuColCache` ✅ 35B) *(Phases 34–35)*
 
 ### 8.1 Stage 34B Measured `GforkKV` vs Vendored SQLite 3.49.1 WAL + Wire P16 (`bench/gfork_kv/compare.goose`)
 Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose` Muratori-style `repeat_test` (`rdtscp` serialized cycles, page faults, and live Linux `perf_event_open` hardware PMU IPC / branch-misses / LLC-misses on WSL2 ext4):
@@ -188,7 +188,16 @@ Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose
 | **10M-Row Filter + 8-Group GroupBy** *(160 MB scanned, 4.9M hits, all threads)* | **4.61 ms** 128B `soa` (**34.70 GB/s**, **2.17 B rows/s**) · **4.70 ms** flat `Table` (**34.06 GB/s**) | **5.75–10.40 ms** 128B `soa` (**15.4–27.8 GB/s**) · **7.02–7.32 ms** flat `Table` (**21.8–22.8 GB/s**, **1.43 B rows/s**) | **DuckDB 2.0.1** (in-memory, all threads): **12.57–18.25 ms min** / **14.41–20.69 ms median** (`8.8–12.7 GB/s`) | **2.19–2.60× faster** than DuckDB 2.0.1 min (**2.50–2.95×** vs median) on WSL2; **34.7 GB/s** on Win11 (`par for`, 0 per-chunk heap allocs, zone maps, 128B scalar `GroupTile8`) |
 | **Zero-ETL Arrow IPC V5 File Read (200k rows, 3.2 MB raw)** | **1.83–6.01 ms** (`0.54–1.80 GB/s`) | **1.47–3.51 ms** (`0.93–2.23 GB/s`) | **PyArrow 26.0.1** bidirectional verified | 100% bit-exact + `.nullable`-exact round-trip & bidirectional read/write parity (`sample_*.arrow`/`.arrows` ↔ `pyarrow_*.arrow`/`.arrows`) |
 | **Zero-ETL Parquet v2 ZSTD Read (200k rows, `392 KiB` vs `3,226 KiB`)** | **8.65 ms** (`379 MB/s` raw, **`8.2×`** Zstd) | **9.71–9.76 ms** (`336–337 MB/s` raw) | **PyArrow 26.0.1 & DuckDB 2.0.1** SQL verified | 100% bidirectional parity across all 9 `ColType`s (incl. `Dec128`/FLBA16, `RLE_DICTIONARY`, Parquet 2.6 `ENC_RLE` bool, nulls, NaN/`-0.0`); **44/44** `phase35a_track2_verify` PASS |
-| **Upcoming Stage 35B VRAM `#gpu::kernel` 10M-Row Filter+GroupBy** | *Target*: **~1.8 ms** (**≥60–85 GB/s** on GTX 1050 Ti) | — | — | VRAM `GpuColCache` + UMA `linear HostView<T>` + SMEM-DFA + `warp_shfl_xor`/`popcount_u32` |
+
+### 8.4 Stage 35B Measured Live GTX 1050 Ti VRAM `GpuColCache`, Warp/Tile Comparator Sorts & DBSP-Lite `#view`/`#query` *(✅ COMPLETE — `bench/gpu/gpu_col_bench.goose`, live GTX 1050 Ti Max-Q `sm_61`, 112 GB/s theoretical GDDR5 peak, 100% `EXACT` parity vs CPU)*
+
+| Workload (Pure Goose `#gpu::kernel`, 64-bit `u64` Sums) | **Measured Kernel Time** | **Effective Bandwidth** | **Throughput** | **vs CPU / DuckDB & Notes** |
+| --- | ---: | ---: | ---: | --- |
+| **`GPU_Fused_FilterSum_10M`** (10M rows, 64-bit `u64` sum) | **0.833 ms** | **96.00 GB/s** *(85.7% peak GDDR5!)* | **12.00 B rows/s** | Single-pass coalesced grid-stride + SMEM `@monoid` tree (`EXACT` vs CPU) |
+| **`GPU_Fused_FilterGroupBy8_10M`** (10M rows, 8 groups, 40-arg launch) | **1.552 ms** | **77.30 GB/s** | **6.44 B rows/s** | **2.97× faster** than Win11 CPU `GforkColumns` (`4.61 ms`), **3.70–4.52×** WSL2 CPU, **8.10–11.76×** DuckDB 2.0.1 (`12.57–18.25 ms`); lifted >32-arg CUDA launch cap + Volta+ ITS `EmitWarpMaskClamp` |
+| **`GPU_WarpSort32_4M`** (4M `u32` via `shfl.sync.bfly.b32` + `selp`) | **0.694 ms** | **48.33 GB/s** | **6.04 B elem/s** | Shares Stage 35A `#insert #run sort_simd::emit_gpu_warp_bitonic_stages(32)` comptime stage generator (`EXACT`) |
+| **`GPU_TileSort256_4M`** (4M `u32` SMEM `SharedTile` comparator network) | **5.705 ms** | **5.88 GB/s** | **735.2 M elem/s** | Zero-divergence shared-memory 256-elem bitonic tile sort (`EXACT`) |
+| **Stage 35B Track 2 DBSP `#view` + `#query` + Non-Voting `WalLearner` + `StaticShardRouter`** | **27/27 PASS** Win + WSL2 | **0% write-quorum tax** | **12/12 Z3 proved** (`0 unknown`) | Abelian group laws proved once by Z3; 0% runtime read-set tracking (`db.subscribe`); frame-aligned >64 KiB `OP_WAL_TAIL` & CRC32C `#bits` VSR wire |
 
 ---
 
@@ -205,4 +214,5 @@ Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose
 | `bench/cli/compare.goose` & `run_cli_bench_wsl.sh` | Pure-Goose `ggrep`/`gfd`/`gdu`/`gjq`/`gawk` vs fastest Rust/C/Go rivals | `goose run bench/cli/compare.goose` · `RUNS=5 bash bench/cli/run_cli_bench_wsl.sh` |
 | `bench/gfork_kv/` *(Stage 34B)* | `GforkKV` embedded YCSB (vs LMDB/RocksDB) & networked `memtier` (vs Valkey/Dragonfly/Garnet/NATS) | `goose run bench/gfork_kv/compare.goose` |
 | `bench/phase35a_columns_bench.goose` *(Stage 35A)* | Tier B SIMD `compact`/`sort_simd`, `@monoid` 4× ILP, 10M-row `GforkColumns` vs DuckDB 2.0.1, Parquet v2 & Arrow IPC | `goose build --release --cpu=native --lto=thin -o bench35a bench/phase35a_columns_bench.goose && ./bench35a` |
+| `bench/gpu/gpu_col_bench.goose` *(Stage 35B)* | Live GTX 1050 Ti VRAM `GpuColCache` 10M Filter+Sum / Filter+GroupBy8 + 4M WarpSort32 / TileSort256 | `goose build --release bench/gpu/gpu_col_bench.goose -o gpu_col_bench && ./gpu_col_bench` |
 | `bench/plb/`, `bench/plb2/`, `bench/bddicken/`, `bench/kostya*` | Upstream cross-language microbenchmarks | See individual directory `README.md` |
