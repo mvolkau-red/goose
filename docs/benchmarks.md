@@ -1,6 +1,6 @@
 # Gfork Performance & Benchmark Ledger
 
-> **Status**: Authoritative cross-subsystem performance tracker through **Phase 35 / Stage 35B ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `34cdaa04`).
+> **Status**: Authoritative cross-subsystem performance tracker through **Phase 35 ✅ COMPLETE (Stages 35A–35C)** (`HEAD` synced with upstream `aardappel/goose` `34cdaa04`).
 > **Standing Maintenance Rule**: Whenever a phase affects runtime speed, throughput, latency, memory (RSS), binary size, or compile/verification speed, this document **and** PR #1 **must** be updated in the same commit with **both absolute measurements AND exact win/loss factors (`×` / `%`)** on quiet, uncontended runs.
 > **Companion Guides**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Phases 31–36 Roadmap](design/followup_plan_phases31_plus.md)
 
@@ -14,18 +14,32 @@
 
 ---
 
-## 1. Core Language Benchmark Suite vs C++ & Safe Rust (`bench/summary.md`) — *Upstream `master` Baseline (Not Yet Re-Run on Gfork)*
-
-> [!NOTE]
-> **Upstream baseline only (`dbd15648`, Oct 16 2026)**: `bench/run_bench.py` has **not yet been re-run on `fork`**. Scheduled for a single clean Gfork refresh (default `-O2` regression check + `--release --cpu=native --lto=thin` comparison) in **Stage 35C** once core compiler/stdlib/SIMD work has settled.
+## 1. Core Language Benchmark Suite vs C++ & Safe Rust (`bench/summary.md` & Stage 35C Gfork Refresh)
 
 16-benchmark whole-process suite (large sizes, geometric mean across `bintrees`, `blur`, `calc`, `graph`, `interp`, `lru`, `particles`, `push`, `records`, `respond`, `scene`, `sexp`, `strlist`, `sum`, `tree`, `words` — see [bench/summary.md](../bench/summary.md) & [bench/results.md](../bench/results.md)):
 
-| Comparison Tier (16 Benchmarks, Geo-Mean) | Goose Speedup (MSVC / Clang) | Goose Peak-RAM Advantage | Highlight Wins & Honest Near-Ties |
+| Comparison Tier (16 Benchmarks, Geo-Mean — Upstream Baseline) | Goose Speedup (MSVC / Clang) | Goose Peak-RAM Advantage | Highlight Wins & Honest Near-Ties |
 | --- | ---: | ---: | --- |
 | **vs Idiomatic C++** | **3.51× / 3.54× faster** | **1.95× less RAM** | Compact variable-mode inline storage (`sexp` **5.04×** less RAM; `bintrees` 204 vs 407 ms) |
 | **vs Expert C++** | **1.24× / 1.26× faster** | **1.32× less RAM** | `checkfree fn bfs` CSR graph: 617 ms vs C++ 761 ms (**1.23×**) |
 | **vs Best Safe Rust** | **1.13× / 1.19× faster** | **1.25× less RAM** | `records` **2.02–2.26×** faster on **3.98×** less RAM; `interp` **1.29–1.41×** on **2.04×** less RAM; `graph` CSR **1.16–1.32×**; `respond` DTO 491 vs 1,338 ms (**2.73×**). Honest near-ties/losses: `calc` 481–491 vs 436 ms, `lru` loses MSVC / wins Clang (`2,068` vs `2,249` ms). |
+
+### 1.1 Stage 35C Gfork Refresh (`bench/run_bench.py --toolchains clang`, WSL2 Clang 21.1.8, Medium, `reps=3`, 0 Checksum Mismatches, 0 Regressions)
+
+| Workload | Gfork Goose | Expert C++ (Clang 21.1.8) | Speedup vs Expert / Idiomatic C++ | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **`grow-only`** | **109.4 ms** | 109.4 ms | **1.00×** / **1.30×** `std::vector` | 0 regressions |
+| **`array+refs`** | **105.8 ms** | 115.1 ms | **1.09×** | Bounds-checked + BCE |
+| **`inline strings`** | **131.3 ms** | 168.1 ms | **1.28×** flat / **2.02×** `vector<string>` | Compact inline var-mode |
+| **`variable enum`** | **155.7 ms** | 267.2 ms | **1.72×** `std::variant` / **2.88×** virtual | **2.65×** less RAM |
+| **`case fns`** | **17.6 ms** | 21.8 ms | **1.24×** | Closed dispatch |
+| **`CSR graph`** | **282.7 ms** | 336.3 ms | **1.19×** | `checkfree fn bfs` |
+| **`open-addr`** | **395.7 ms** | 646.7 ms | **1.63×** / **2.98×** `unordered_map` | SwissTable flat layout |
+| **`sexp/pool`** | **658.0 ms** | 844.9 ms | **1.28×** / **2.54×** | **5.04×** less RAM |
+| **`local pool+ret`** | **198.8 ms** | 220.0 ms | **1.11×** / **3.96×** | Region pool return |
+| **`local pool/tree`** | **114.6 ms** | 152.1 ms | **1.33×** / **9.04×** | Zero-free tree pool |
+| **`streaming`** | **153.6 ms** | 199.1 ms | **1.30×** | Single-pass streaming |
+| **`row slices`** | **40.0 ms** | 48.0 ms | **1.20×** / **1.44×** | Slice views |
 
 ---
 
@@ -60,6 +74,29 @@ Built with `goose build --release --cpu=x86-64-v3 --lto=thin` (bounds-checked + 
 | **Churn Close** | 424 req/s | **774 req/s** | **1.83×** |
 | **Conduit Read** | 6,152 req/s | **19,281 req/s** | **3.13×** |
 | **Conduit Write (1c / 8c)** | 4,186 / 10,614 req/s | **6,707 / 13,194 req/s** | **1.60× / 1.24×** |
+
+### 2.3 Stage 35C `io_ring` v2 + `HmacSha256Key` Refresh & `fourneau-zig + libgfork` C-ABI Dogfood *(WSL2, 4w pinned `0-3`/`4-11`, 5s)*
+
+| Workload | **Goose `io_ring` v2** | **`fourneau-zig`** | Goose / Zig (`×`) | p99 (Goose vs Zig) & Notes |
+| --- | ---: | ---: | ---: | --- |
+| **Plaintext H1** (`256c`) | **282,174 req/s** | 279,260 req/s | **1.01×** | **2,202** vs 2,390 µs (**-7.9%** p99); `RECV_MULTISHOT` + `NO_SQARRAY` + `CQE_SKIP_SUCCESS` + `DEFER_TASKRUN` |
+| **Plaintext h2c** (`32c × 8s`) | **503,709 req/s** | 399,834 req/s | **1.26×** | **887** vs 1,511 µs (**-41.3%** p99) |
+| **Catalog H1** (`256c`, 8.7 KB) | **117,334 req/s** | 72,851 req/s | **1.61×** | **-43.4%** p99; 4 MiB pooled TX slab |
+| **SSE Datastar H1** (`128c`) | **221,692 req/s** | 141,331 req/s | **1.57×** | **-47.7%** p99 |
+| **Churn close H1** (`64c`) | **44,416 req/s** | 44,526 req/s | **1.00×** | **-31.1%** p99 |
+| **Echo 4 KiB H1** (`256c`) | **239,813 req/s** *(8 KiB RX)* / 155,451 *(2 KiB RX)* | 208,713–237,400 req/s | **1.01×** *(8 KiB RX)* | Binary **2.4 vs 18 MiB (`7.5×` smaller)** |
+| **TLS 1.3 + H2 + kTLS** (Plain / Catalog) | **445,383** / **122,176 req/s** | — | **1.11×** vs unencrypted Zig h2c | Conduit Auth (`HmacSha256Key` midstate): **200,434 req/s** (`p99=727 µs`) |
+| **`fourneau-zig + libgfork` (`packages/gfork_bridge/`)** | **`GET /api/articles` 142,948** · **`GET /:slug` 256,338** · **`POST /favorite` 203,439** · **`POST /comments` 185,483 req/s** | `fourneau-zig + SQLite`: `23,725` / `46,666` / `12,909` / `11,998 req/s` | **`6.03×`** / **`5.49×`** / **`15.76×`** / **`15.46×`** | Lock-free `goose_thread_attach()` + `goose build --static-lib --header` crossing Zig `@cImport` FFI |
+
+### 2.4 Stage 35C Quarantined `$12 Server Challenge` 1-vCPU `k6` Showdown (`bench/twelve_dollar/run_k6_wsl.sh`)
+Single-vCPU (`taskset -c 0` server / `4-11` `k6 v2.4.0`), 50,000 users / 500,000 posts SQLite WAL DB (74 MiB), `linux-iouring-proactor` (`idx_direct=true`, Stage 32D `#bits` mmap B-tree+WAL reader + 2-phase quiescent checkpoint + precomputed `HmacSha256Key` + inline micro-batch WAL group commit), 256 VUs, 10s, **0 lines added to `stdlib/`**:
+
+| Metric | **Gfork `$12 Server` (1 vCPU)** | **$12 Challenge Top-3 Tie (310k VUs)** | Advantage (`×`) |
+| --- | ---: | ---: | ---: |
+| **Throughput (`100.00%` 347,132/347,132 checks, `0.00%` err)** | **34,683 req/s** *(projects **~367k VUs**)* | 29,284 req/s (310k VUs) | **1.18× faster** |
+| **Latency (`p50` / `p95` / `p99`)** | **5.74 / 18.53 / 27.78 ms** *(avg 7.06 ms)* | `<150 ms` p99 cap | **5.4× below** p99 target |
+| **Startup RSS / Post-Load RSS / Peak `VmHWM`** | **8.6 MiB** / **85.9 MiB** / **87.3 MiB** *(incl. 74 MiB `.db` mmap)* | 654–1,114 MiB RSS | **8–13× less RAM** |
+| **Stripped Binary Size (incl. SQLite 3.49.1)** | **1.83 MiB** (`1,915,528 B`) | — | Self-contained ELF |
 
 ---
 
@@ -128,21 +165,22 @@ All kernels written in pure Goose (`#gpu::kernel` / Z3 `@monoid`), statically pr
 | **`GforkCore` 128-op WAL + Cold Flush (`phase34a2_verify`, median-of-7)** | — | Win Clang: **0.075–0.078 ms** · WSL2 GCC: **0.084 ms** | — | Hardware 3-way `crc32c`, `#align(128)` `CachePadded<i64>` SPSC rings, `#bits` WAL codec, BLAKE3-256 Cold segment |
 | **`byte_mask64` / `from_byte_set` / `bits::count`** | Scalar / non-POPCNT | **3.95 GB/s** · **~10.8 GB/s** | **6.43×** (`from_byte_set`) · **3.45×** (`bits::count`) | `-march=x86-64-v2` hardware `popcnt`/`pshufb` + AVX2 block masks |
 | **`GforkColumns` Tier B SIMD & `@monoid` 4× ILP (Stage 35A, `bench/phase35a_columns_bench.goose`)** | Scalar `compact_u32` (1.0–1.2 GB/s) · `std::sort` (17.7–18.6 µs @ 2048) · 1× dep loop (15.3 GB/s) | **`compact_u32` (50% rand)**: **11.92 GB/s Win (`11.98×`)** / **19.13–19.86 GB/s WSL2 (`16.5–17.9×`)** · **`sort_simd` 2048**: **11.3–11.4 µs (`1.54–1.62×` `std::sort`)** · **`@monoid` 4× ILP (1M `u64`, `--lto=thin`)**: **46.1–48.0 GB/s (`3.13–3.25×`)** | **12–18×** (`compact`) · **3.1–3.3×** (`@monoid` 4×) · **1.5–1.6×** (`sort_simd`) | Typed `u8x32`/`u32x8`/`u64x4`/`f32x8`/`f64x4` `vsimd`, zero-`pext` 2 KiB LUT `vpermd`, auto 4-acc `@monoid` unrolling, single-scratch `totalOrder` radix sort; §6 `crc32c` **32.77 GB/s** (0 reg) |
+| **Stage 35C SIMD/SWAR + CSV/JSON/Teddy Refresh (1 MiB, `--release --cpu=native --lto=thin`)** | Prior `each_line` / per-block `memset` CSV & JSON | **`vsimd::count_byte`**: **40.65 GB/s** Win / **54.07 GB/s** WSL2 (`0.071–0.080 cyc/B`, `ipc=2.14`) · **`crc32c_64k`**: **32.77 / 28.49 GB/s** (`0.000 llcmiss/Ki`) · **`std::each_line`**: **18.11 / 16.41 GB/s** (`ipc=2.88`) · **`teddy_slim6` (6 pats)**: **7.80 / 7.23 GB/s** (`ipc=3.19`) · **`csv::scan_tape` (8 cols + 10% quoted)**: **5.40 / 4.49 GB/s** (`ipc=3.04`) · **`json::scan_structural` (dense NDJSON)**: **2.26 / 4.33 GB/s** (`ipc=3.26`, `brmiss/Ki=0.0057`) | Pure Goose over Tier B `vsimd` + `clmul64` (0 extra C++ SIMD) | 64B `count_byte` & persistent `each_line`, stack `tmp[64]` zero-`memset` 3-tier CSV & fused `clmul64` JSON Stage-1, Slim/Fat Teddy multi-literal SIMD |
 | **Core Stdlib Benchmarks** | Prior stdlib / `std::sort` | `http::parse_request` **5.40M req/s** · `radix_sort` **4.0× AOT / 6.3× JIT** · `stable_sort` **2.2–5×** · Schubfach **21×** · SwissTable `dictionary` **1.6–3.8×** / **2.35× less RAM** | See column | SWAR parser, constant-byte-skipping LSD radix, fluxsort, Schubfach, 5–9 B/slot `soa` SwissTable |
 
 ---
 
-## 7. Phase 32 Pure-Goose Agent CLI Suite vs Fastest Rust / C / Blood-Class Competitors *(✅ COMPLETE — Stage 32C Verified Win11 + WSL2)*
+## 7. Phase 32 / Stage 35C Wave 2 Pure-Goose Agent CLI Suite vs Fastest Rust / C / Go Competitors *(✅ COMPLETE — Wave 2 Verified Win11 + WSL2)*
 
-All 5 tools are **100% pure Goose** (`--release --cpu=x86-64-v3 --lto=thin`, 0 C deps, 0 `unsafe`, Z3/BCE-verified inner loops, **100% 0-diff parity** against rivals). Measured on WSL2 Ubuntu 26.04 native ext4 (`bench/cli/run_cli_bench_wsl.sh`, median of 5 runs, exact `vfork`+`wait4` child Peak RSS, stripped ELF sizes) and Windows 11 (`bench/cli/compare.goose`, median of 3 runs, Win32 pipe capture):
+All 5 tools are **100% pure Goose** (`--release --cpu=x86-64-v3 --lto=thin`, 0 C deps, 0 `unsafe`, Z3/BCE-verified inner loops, **100% 0-diff parity** against rivals). Measured on WSL2 Ubuntu 26.04 native ext4 (`bench/cli/run_cli_bench_wsl.sh`, idle CPU, exact `vfork`+`wait4` child Peak RSS, stripped ELF sizes) and Windows 11 (`bench/cli/compare.goose`):
 
-| Gfork Tool | Competitors Tested Live (WSL2) | Workload | Gfork WSL2 (ms / RSS / Size) | Fastest Rivals WSL2 (ms / RSS / Size) | Gfork Win11 (ms / PE Size) |
+| Gfork Tool | Competitors Tested Live (WSL2) | Workload | Gfork WSL2 Wave 2 (ms / RSS / Size) | Fastest Rivals WSL2 (ms / RSS / Size) | Gfork Win11 (ms / PE Size) |
 | --- | --- | --- | ---: | --- | ---: |
-| **`ggrep`** | **`rg`** 15.1.0 (Rust), **`ugrep`** 7.5.0 (C++ AVX2 + libzstd/zlib) | 64 MB / 640 files literal · regex `err_[0-9]+` · `-z` 40×40 KB `.zst` *(+ 20 MB single `.zst`/`.gz`)* | **8.09 ms** / **2.85 MiB** · **9.59 ms** / **2.91 MiB** · **`-z` 40-shard: 3.74 ms** / **2.72 MiB** *(**0.26 MiB** = 262 KiB ELF)* | Literal: **`1.26×`** faster `rg` (`10.22 ms`, **`2.62×` less RAM**, **`19.4×` smaller** than `4.97 MiB`) & **`1.02×`** `ugrep` (`8.22 ms`, **`2.63×` less RAM**, `4.5×` smaller); Regex: `0.99×` `rg` / `0.94×` `ugrep` (**`2.56–2.66×` less RAM**); **`-z` 40-shard**: **`4.93×`** faster `rg -z` (`18.45 ms`, **`2.69×` less RAM**) & **`2.30×`** faster `ugrep -z` (`8.63 ms`, **`3.19×` less RAM**); *(single 20 MB `.zst`/`.gz`: `47.0/49.6 ms` vs `rg -z` `29.1/30.9 ms` & C `ugrep -z` `4.17/4.00 ms`)* — **0-diff** | 24 MB literal: **33.7 ms** · regex: **37.6 ms** *(**324 KiB** PE)* |
-| **`gfd`** | **`fd`** 10.3.0 (Rust), **`bfs`** 4.1 (C async BFS) | `-e goose` across 25,000 files / 500 dirs | **6.65 ms** / **3.38 MiB** *(**0.18 MiB** = 182 KiB ELF)* | **`1.46×`** faster `fd` (`9.68 ms`, **`2.45×` less RAM**, **`19.5×` smaller** than `3.47 MiB`), **`4.30×`** faster `bfs` (`28.56 ms`, **`2.20×` less RAM**, `1.6×` smaller) — **0-diff** | 4k files: **51.6 ms** *(**246 KiB** PE)* |
-| **`gdu`** | **`dua`** 3.2.0 (Rust), **`dust`** 1.2.4 (Rust), **`du`** 0.8.0 | `-s` summary across 25,000 files / 500 dirs (`-sb` exact `10240000 == 10240000`) | **15.08 ms** / **2.17 MiB** *(**0.08 MiB** = 78 KiB ELF)* | **`5.35×`** faster `du` (`80.62 ms`, **`4.34×` less RAM**, **`142×` smaller** than `10.83 MiB`), **`3.10×`** faster `dust` (`46.80 ms`, **`5.04×` less RAM**, **`40.4×` smaller**), **`2.61×`** faster `dua` (`39.34 ms`, **`1.70×` less RAM**, **`68.6×` smaller**) | 4k files: **29.0 ms** *(**127 KiB** PE)* |
-| **`gjq`** | **`jaq`** 3.2.0 (Rust), **`jq`** 1.8.1 (C), **`gojq`** 0.12.13 (Go) | 25 MB NDJSON (200k lines): `-r '.name'` · `select(.score>90)\|.name` · `select(.score>90)\|{id,name}` | **64.82 ms** / **3.21 MiB** · **67.33 ms** / **3.09 MiB** · **82.01 ms** / **3.21 MiB** *(**0.24 MiB** = 250 KiB ELF)* | **`.name`**: **`8.05×`** faster `jaq` (`521.6 ms`, **`8.98×` less RAM**), **`6.01×`** faster `jq` (`389.6 ms`, **`2.39×` less RAM**), **`13.93×`** faster `gojq` (`903.3 ms`); **`select\|name`**: **`7.49×`** `jaq` (**`9.35×` less RAM**), **`6.55×`** `jq`, **`10.95×`** `gojq`; **`select\|obj`**: **`6.69×`** `jaq` (**`9.00×` less RAM**), **`5.73×`** `jq` — **`17.6×` smaller** than `jaq` (`4.30 MiB`), **0-diff** w/ full RFC-8259 & last-key-wins validation | Pipe-captured 25 MB: **414.5 ms** / **93.1 ms** / **153.2 ms** *(**279 KiB** PE)* |
-| **`gawk`** | **`mawk`** 1.3.4 (C bytecode), **GNU `gawk`** 5.3.2, **`goawk`** 1.33.0 (Go) | 30 MB CSV (750k rows): field sum · `/^eng,/ && $4>500` · `tot[$1]+=$4` groupby | **78.90 ms** / **2.93 MiB** · **24.52 ms** / **3.06 MiB** · **84.57 ms** / **3.04 MiB** *(**0.34 MiB** = 350 KiB ELF)* | **Sum**: **`5.40×`** faster GNU `gawk` (`426.4 ms`, **`1.55×` less RAM**), **`1.83×`** `mawk` (`144.7 ms`), **`2.29×`** `goawk` (`180.7 ms`, **`3.30×` less RAM**); **Filter**: **`6.72×`** GNU `gawk`, **`1.93×`** `mawk`, **`4.87×`** `goawk`; **GroupBy**: **`5.59×`** GNU `gawk`, **`1.93×`** `mawk`, **`2.52×`** `goawk` — **`2.5×` smaller** than GNU `gawk` & **`10.6×` smaller** than `goawk`, **0-diff** | 30 MB CSV: **167.0 ms** / **69.5 ms** / **209.7 ms** *(**485 KiB** PE)* |
+| **`ggrep`** | **`rg`** 16.0.0 (Rust), **`ugrep`** 7.5.0 (C++ AVX2 + libzstd/zlib) | 64 MB / 640 files literal · `-e` SlimTeddy 6-pat / FatTeddy 14-pat · `-z` 20 MB `.gz`/`.zst` & 40-shard `.zst` | **9.32 ms** literal · **17.08 ms** (`3.75 GB/s`) 6-pat / **36.54 ms** (`1.75 GB/s`) 14-pat · **`-z` `.gz`: 14.48 ms** · **`.zst`: 28.74 ms** · **40-shard `.zst`: 4.56 ms** *(**370 KiB** ELF)* | Literal: `0.93×` `rg` (**`2.43×` less RAM**, **`13.8×` smaller** than `5.0 MiB`); **`-z` 20 MB `.gz`**: **`2.33×`** faster `rg -z` (`33.72 ms`, **`1.50×` less RAM**; `ugrep -z` `3.46 ms`); **`-z` 20 MB `.zst`**: **`1.08×`** faster `rg -z` (`31.15 ms`); **`-z` 40-shard**: **`3.87×`** faster `rg -z` & **`1.94×`** faster `ugrep -z`; `-e` 6-pat: `0.70×` `rg -e` (`11.95 ms`) / `0.64×` `ugrep -e` (`10.96 ms`) — **0-diff** | 24 MB literal: **33.7 ms** · regex: **37.6 ms** *(**324 KiB** PE)* |
+| **`gfd`** | **`fd`** 10.5.2 (Rust), **`bfs`** 4.1 (C async BFS) | `-e goose` across 25,000 files / 500 dirs (`openat` FD-chaining + pull work-stealing) | **6.74 ms** *(**218 KiB** ELF)* | **`1.41×`** faster `fd` (`9.50 ms`, **`2.26×` less RAM**, **`16.4×` smaller** than `3.5 MiB`), **`4.15×`** faster `bfs` (`27.96 ms`) — **0-diff** | 4k files: **51.6 ms** *(**246 KiB** PE)* |
+| **`gdu`** | **`dua`** 3.2.0 (Rust), **`dust`** 1.2.4 (Rust), **GNU `du`** | `-s` summary across 25,000 files / 500 dirs (`openat` + pull work-stealing) | **16.50 ms** / **2.17 MiB** *(**82 KiB** ELF)* | **`4.86×`** faster GNU `du` (`80.16 ms`), **`3.16×`** faster `dust` (`52.16 ms`), **`2.69×`** faster `dua` (`44.34 ms`, **`65×` smaller** than `5.2 MiB`) | 4k files: **29.0 ms** *(**127 KiB** PE)* |
+| **`gjq`** | **`jaq`** 3.2.0 (Rust), **`jq`** 1.8.2 (C), **`gojq`** 0.12.13 (Go) | 25 MB NDJSON (200k lines, ordered parallel + AVX2 `clmul64` + O(1) dedup): `-r '.name'` · `select(.score>90)\|.name` · `select(.score>90)\|{id,name}` | **37.88 ms** · **32.25 ms** · **37.69 ms** *(**302 KiB** ELF)* | **`.name`**: **`14.41×`** faster `jaq`, **`10.23×`** faster `jq`, **`23.68×`** faster `gojq`; **`select\|name`**: **`15.28×`** `jaq`, **`13.34×`** `jq`, **`22.42×`** `gojq`; **`{id,name}`**: **`14.45×`** `jaq`, **`12.16×`** `jq` — **`14.6×` smaller** than `jaq` (`4.3 MiB`), **0-diff** | Pipe-captured 25 MB: **414.5 ms** / **93.1 ms** / **153.2 ms** *(**279 KiB** PE)* |
+| **`gawk`** | **`mawk`** 1.3.4 (C bytecode), **GNU `gawk`** 5.3.2, **`goawk`** 1.33.0 (Go) | 30 MB CSV (750k rows, hardened `@monoid` parallel + `csv::scan_delim_nl_64` + 1-pass `parse_flt_prefix`): sum · `/^eng,/ && $4>500` · `tot[$1]+=$4` groupby | **58.41 ms** · **40.28 ms** · **54.80 ms** *(**438 KiB** ELF)* | **Sum**: **`7.24×`** faster GNU `gawk`, **`2.48×`** `mawk`, **`3.09×`** `goawk`; **Regex+Num**: **`4.12×`** GNU `gawk`, **`1.17×`** `mawk`, **`2.87×`** `goawk`; **GroupBy**: **`8.28×`** GNU `gawk`, **`3.15×`** `mawk`, **`3.88×`** `goawk` — **0-diff** | 30 MB CSV: **167.0 ms** / **69.5 ms** / **209.7 ms** *(**485 KiB** PE)* |
 
 *Note on `frawk`: no prebuilt `x86_64-linux` release binary was published on GitHub, so `gawk` was tested live against `mawk`, GNU `gawk`, and `goawk`. Install all 5 native binaries into `$GOOSE_HOME/bin/` via `goose do cli-tools`.*
 
@@ -167,9 +205,16 @@ Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose
 | **Batched 8-in-Flight MLP `kv_mget_indices` (16-key batches)** | **51.1–62.2M ops/s** *(16.1–19.6 ns/op, `flt=0/0`)* | **42.5–46.0M ops/s** *(21.7–23.5 ns/op, **`ipc=3.29`**, `brmiss/Ki=0.24`, `llcmiss/Ki=0.019`)* | — | Stack-local `<=64` scratch + `ilp::prefetch_pipeline` saturating L1D fill buffers |
 | **Ordered Range Scan (`kv_scan_range`, 64 keys)** | **4.04–4.51M scans/s** *(222–247 ns/scan)* | **4.55–5.90M scans/s** *(170–220 ns/scan, **`ipc=3.57`**, **`brmiss/Ki=0.0040`**)* | SQLite 3.49.1 B-Tree `LIMIT 64`: 2.47–2.79M (Win) / 2.43–2.96M (WSL2) | **1.62–1.67× faster** Win · **1.88–1.99× faster** WSL2 (branchless `select`/cmov binary search confirmed by `0.004 brmiss/Ki`) |
 | **Pipelined Wire Dispatch (`#bits` `0x474B` vs RESP3, P16)** | **27.9–31.9M ops/s** vs **14.4–16.7M ops/s** | **20.7–26.8M ops/s** (`ipc=2.72–2.76`) vs **10.6–14.0M ops/s** | RESP3 P16 front-end | **1.90–1.95× faster** than RESP3 across Win + WSL2 (single-bounds-check `#bits` framing) |
-| **Evicted Cold `O_DIRECT` + BLAKE3-256 Point Reads** | **8.46–9.18k ops/s** *(~109 µs/op unbuffered NVMe)* | **13.16–19.33k ops/s** *(~52–76 µs/op ext4 `O_DIRECT`, `ipc=2.13–2.36`, `flt=0/0`)* | — | Real 4 KiB unbuffered `DirectIoRing` reads + full BLAKE3-256 segment verification (never `mmap`) |
+| **Evicted Cold `O_DIRECT` + BLAKE3-256 Point Reads** | **8.46–9.18k ops/s** *(~109 µs/op unbuffered NVMe)* | **36,573 ops/s** *(Stage 35C pre-registered slab `DirectIoRing`, ~**2×** vs 34B `13.2–19.3k`)* | — | Real 4 KiB unbuffered `DirectIoRing` reads + full BLAKE3-256 segment verification (never `mmap`) |
 
-*Note: External networked `memtier_benchmark` / Valkey / Dragonfly / Garnet binaries are not pre-installed in the local WSL2 container; `bench/gfork_kv/run_bench_wsl.sh` auto-runs `memtier_benchmark` when installed, and `bench/gfork_kv/Containerfile` + `run_jepsen_podman.sh` package the multi-process chaos gate.*
+#### Stage 35C External Networked TCP RESP3 Showdown: `GforkKV` vs `Valkey 9.0.6` *(WSL2 `valkey-benchmark 9.0.6`, `-c 1 -P 16 -n 100000 -r 10000 -d 32`, pinned `taskset -c 0` server / `4-11` loader)*
+
+| Workload (TCP Loopback RESP3, `P16`) | **`GforkKV` (Pure Goose)** | **`Valkey 9.0.6` (C)** | Speedup & Latency / RSS Advantage |
+| --- | ---: | ---: | --- |
+| **`SET` (32 B val, 10k keyspace)** | **181,818 req/s** (`p50=0.071 ms`, `p99=0.191 ms`, RSS `3.0→9.0 MiB`) | 160,772 req/s (`p50=0.079 ms`, `p99=0.239 ms`, RSS `14.2→15.6 MiB`) | **`1.13×` faster**, **`-20%` p99**, **`1.73×` less RSS** |
+| **`GET` (32 B val, 10k keyspace)** | **171,821 req/s** (`p50=0.071 ms`, `p99=0.215 ms`) | 135,318 req/s (`p50=0.087 ms`, `p99=0.247 ms`) | **`1.27×` faster**, **`-13%` p99** |
+
+*Embedded Stage 35C WSL2 refresh (`bench/gfork_kv/compare.goose`): `hot_get` **19.7M ops/s (`46.17×` SQLite)**, `mget_mlp` **50.8M ops/s (`ipc=3.28`)**, `range64` **5.52M scans/s (`1.93×`, `ipc=3.68`)**, `wire_bits_p16` **26.8M ops/s (`2.28×` RESP3)**.*
 
 ### 8.2 Stage 34C Measured Zero-SQL `GforkRecords` Conduit Showdown & Datastar `SharedStream` SSE *(WSL2 4w `io_ring` `--release --cpu=native`, `oha 1.16.0`, pinned cores `0-3`/`4-11`, 100.0% 200 OK, exact 6,686 B payload)*
 
@@ -215,4 +260,5 @@ Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose
 | `bench/gfork_kv/` *(Stage 34B)* | `GforkKV` embedded YCSB (vs LMDB/RocksDB) & networked `memtier` (vs Valkey/Dragonfly/Garnet/NATS) | `goose run bench/gfork_kv/compare.goose` |
 | `bench/phase35a_columns_bench.goose` *(Stage 35A)* | Tier B SIMD `compact`/`sort_simd`, `@monoid` 4× ILP, 10M-row `GforkColumns` vs DuckDB 2.0.1, Parquet v2 & Arrow IPC | `goose build --release --cpu=native --lto=thin -o bench35a bench/phase35a_columns_bench.goose && ./bench35a` |
 | `bench/gpu/gpu_col_bench.goose` *(Stage 35B)* | Live GTX 1050 Ti VRAM `GpuColCache` 10M Filter+Sum / Filter+GroupBy8 + 4M WarpSort32 / TileSort256 | `goose build --release bench/gpu/gpu_col_bench.goose -o gpu_col_bench && ./gpu_col_bench` |
+| `bench/twelve_dollar/run_k6_wsl.sh` *(Stage 35C)* | Quarantined 1-vCPU `$12 Server Challenge` `k6` showdown (`io_ring` v2 + `#bits` mmap SQLite B-tree/WAL + `HmacSha256Key`) | `bash bench/twelve_dollar/run_k6_wsl.sh` |
 | `bench/plb/`, `bench/plb2/`, `bench/bddicken/`, `bench/kostya*` | Upstream cross-language microbenchmarks | See individual directory `README.md` |

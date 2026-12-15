@@ -185,7 +185,7 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
         let task = stack.pop();
         if task.rule_end == -2 {
             if task.parent_fd >= 0 {
-                dir_close(task.parent_fd as i64);
+                dir_close(task.parent_fd);
                 open_fds -= 1;
             }
             continue;
@@ -204,8 +204,8 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
         raw.clear();
         var cur_fd: i64 = -1;
         if TARGET_OS == "linux" {
-            if task.parent_fd >= 0 && task.name_len > 0 && (task.name_len as i64) <= cur_full.len {
-                cur_fd = dir_openat(task.parent_fd as i64, cur_full[cur_full.len - (task.name_len as i64)..]);
+            if task.parent_fd >= 0 && task.name_len > 0 && task.name_len <= cur_full.len {
+                cur_fd = dir_openat(task.parent_fd, cur_full[cur_full.len - task.name_len..]);
             } else if open_fds < 48 {
                 cur_fd = dir_open(cur_full[..]);
             }
