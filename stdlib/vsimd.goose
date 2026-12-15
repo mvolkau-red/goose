@@ -214,6 +214,19 @@ inline fn movemask_u8x16(a: u8x16) -> u32 { return simd_raw::v16_movemask_u8(a);
 inline fn movemask_u8x32(a: u8x32) -> u32 { return simd_raw::v32_movemask_u8(a); }
 inline fn min_u8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_min_u8(a, b, o); return o; }
 inline fn max_u8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_max_u8(a, b, o); return o; }
+inline fn shr4_u8x32(a: u8x32) -> u8x32 {
+    var o = u8x32 { v: [0; 32] };
+    for i in 0..32 { o.v[i] = a.v[i] >> 4; }
+    return o;
+}
+inline fn broadcast16_u8x32(a: u8x16) -> u8x32 {
+    var o = u8x32 { v: [0; 32] };
+    for i in 0..16 {
+        o.v[i] = a.v[i];
+        o.v[16 + i] = a.v[i];
+    }
+    return o;
+}
 
 inline fn cmpeq_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_cmpeq_u32(a, b, o); return o; }
 inline fn cmpgt_i32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_cmpgt_i32(a, b, o); return o; }
@@ -339,10 +352,8 @@ requires mask8 >= 0 && mask8 < 256 {
     return o;
 }
 
-// Expands a 64-bit mask into `base + bit_pos` indices in `out` (requires `out.len >= 64`;
-// before the final byte `n <= 56`, so every 8-lane SIMD store stays within `out[0..64)`).
-// Sparse (<8 bits): tzcnt/blsr; dense (>=8): 2 KiB LUT.
-simd fn mask_to_indices_u32(mask: u64, base: u32, out: u32[:]) -> i64
+// Inline-callable variant so `simd fn` callers stay inside AVX2/BMI2 without losing target attrs.
+inline fn mask_to_indices_u32_in(mask: u64, base: u32, out: u32[:]) -> i64
 requires out.len >= 64 {
     if mask == 0 { return 0; }
     let total = popcount(mask);
@@ -366,4 +377,49 @@ requires out.len >= 64 {
         }
     }
     return n;
+}
+
+// Expands a 64-bit mask into `base + bit_pos` indices in `out` (requires `out.len >= 64`;
+// before the final byte `n <= 56`, so every 8-lane SIMD store stays within `out[0..64)`).
+// Sparse (<8 bits): tzcnt/blsr; dense (>=8): 2 KiB LUT.
+simd fn mask_to_indices_u32(mask: u64, base: u32, out: u32[:]) -> i64
+requires out.len >= 64 {
+    return mask_to_indices_u32_in(mask, base, out);
+}
+
+// Hardware AVX2/SSE2/NEON byte occurrence counter (64 bytes/iter via 2x `u8x32` + `popcount`).
+simd fn count_byte(s: const u8[:], target: u8) -> i64
+ensures result >= 0 && result <= s.len {
+    let vt = splat_u8x32(target);
+    var cnt: i64 = 0;
+    var off: i64 = 0;
+    while off + 64 <= s.len {
+        let m0 = movemask_u8x32(cmpeq_u8x32(load_u8x32(s, off), vt));
+        let m1 = movemask_u8x32(cmpeq_u8x32(load_u8x32(s, off + 32), vt)) as u64;
+        cnt += popcount(m0 | (m1 << 32));
+        off += 64;
+    }
+    if off + 32 <= s.len {
+        let m = movemask_u8x32(cmpeq_u8x32(load_u8x32(s, off), vt)) as u64;
+        cnt += popcount(m);
+        off += 32;
+    }
+    while off < s.len {
+        if s[off] == target { cnt += 1; }
+        off += 1;
+    }
+    return cnt;
+}
+
+// Z3 QF_BV equivalence proof: carry-less multiply by `~0` equals 6-step inclusive prefix-XOR.
+pure fn verify_clmul_prefix_xor(w: u64) -> bool
+ensures result {
+    var x = w;
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    return clmul64_ref(w, 0xFFFFFFFFFFFFFFFF) == x;
 }

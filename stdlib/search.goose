@@ -5,6 +5,7 @@
 // such that byte `b` is in the set iff `(lo[b & 15] & hi[b >> 4]) != 0`. Hardware SSSE3
 // `pshufb` / NEON `vqtbl1q_u8` checks 16 bytes per iteration at ~0.5 cycles/vec via `gs_nibble_find16`.
 import std;
+import vsimd;
 
 namespace search;
 
@@ -172,6 +173,261 @@ pure fn verify_all_luts() -> bool {
         let unres = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                     c == '-' || c == '_' || c == '.' || c == '~';
         if lut_has(LUT_URL_ENC, c) != !unres { return false; }
+    }
+    return true;
+}
+
+// ============================================================================
+// Pure-Goose SIMD Teddy (8-bucket) & FatTeddy (16-bucket) Multi-Literal Prefilter
+// ============================================================================
+// Accelerates multi-literal search (`ggrep -e` / regex alternations) by evaluating
+// 1-byte or 2-byte fingerprints across 32 bytes/iter (Slim, <=8 patterns) or
+// 16 bytes x 16 buckets/iter (Fat, 9..64 patterns) via `vsimd::pshufb_u8x32`.
+// Preserves exact leftmost-first semantics (`@verify::shadow("teddy_find_ref")`).
+
+const TEDDY_MAX_PATS: i64 = 64;
+
+struct Teddy {
+    n_pats:   i64          = 0,
+    min_len:  i64          = 0,
+    fp_len:   i64          = 1,
+    is_fat:   bool         = false,
+    lo0:      u8[32]       = [0; 32],
+    hi0:      u8[32]       = [0; 32],
+    lo1:      u8[32]       = [0; 32],
+    hi1:      u8[32]       = [0; 32],
+    pat_offs: i32[64]      = [0; 64],
+    pat_lens: i32[64]      = [0; 64],
+    bkt_cnt:  i32[16]      = [0; 16],
+    bkt_pats: i32[128]     = [0; 128], // 16 buckets x up to 8 pats/bucket
+    pats:     u8[]         = [],
+}
+
+fn teddy_empty() -> Teddy {
+    return Teddy { .. };
+}
+
+fn teddy_build(patterns: (const u8[:])[:]) -> Teddy {
+    if patterns.len < 2 || patterns.len > TEDDY_MAX_PATS { return teddy_empty(); }
+    var min_l: i64 = 2147483647;
+    for i in 0..patterns.len {
+        let p = patterns[i];
+        if p.len <= 0 || p.len > 1048576 { return teddy_empty(); }
+        if p.len < min_l { min_l = p.len; }
+    }
+    let is_fat = patterns.len > 8;
+    let n_bkts: i64 = if is_fat { 16 } else { 8 };
+    let fp_len: i64 = if min_l >= 2 { 2 } else { 1 };
+    var lo0:      u8[32]   = [0; 32];
+    var hi0:      u8[32]   = [0; 32];
+    var lo1:      u8[32]   = [0; 32];
+    var hi1:      u8[32]   = [0; 32];
+    var pat_offs: i32[64]  = [0; 64];
+    var pat_lens: i32[64]  = [0; 64];
+    var bkt_cnt:  i32[16]  = [0; 16];
+    var bkt_pats: i32[128] = [0; 128];
+    var pats_buf: u8[>..]  = [];
+    for i in 0..patterns.len {
+        let p = patterns[i];
+        pat_offs[i] = pats_buf.len as! i32;
+        pat_lens[i] = p.len as! i32;
+        pats_buf.append(p);
+        let b = i % n_bkts;
+        let slot: i64 = bkt_cnt[b];
+        if slot >= 8 { return teddy_empty(); }
+        bkt_pats[b * 8 + slot] = i as! i32;
+        bkt_cnt[b] = (slot + 1) as! i32;
+        let lane_off = if b < 8 { 0 } else { 16 };
+        let bit = (1 as u8) << ((b & 7) as! u8);
+        let b0 = p[0];
+        let lo_idx0: i64 = b0 & 15;
+        let hi_idx0: i64 = b0 >> 4;
+        lo0[lane_off + lo_idx0] |= bit;
+        hi0[lane_off + hi_idx0] |= bit;
+        if !is_fat {
+            lo0[16 + lo_idx0] |= bit;
+            hi0[16 + hi_idx0] |= bit;
+        }
+        if fp_len >= 2 {
+            let b1 = p[1];
+            let lo_idx1: i64 = b1 & 15;
+            let hi_idx1: i64 = b1 >> 4;
+            lo1[lane_off + lo_idx1] |= bit;
+            hi1[lane_off + hi_idx1] |= bit;
+            if !is_fat {
+                lo1[16 + lo_idx1] |= bit;
+                hi1[16 + hi_idx1] |= bit;
+            }
+        }
+    }
+    return Teddy {
+        n_pats:   patterns.len,
+        min_len:  min_l,
+        fp_len:   fp_len,
+        is_fat:   is_fat,
+        lo0:      lo0,
+        hi0:      hi0,
+        lo1:      lo1,
+        hi1:      hi1,
+        pat_offs: pat_offs,
+        pat_lens: pat_lens,
+        bkt_cnt:  bkt_cnt,
+        bkt_pats: bkt_pats,
+        pats:     copy(pats_buf),
+    };
+}
+
+inline fn teddy_verify_buckets(t: const Teddy&, hay: const u8[:], pos: i64, bmask: u32) -> i64 {
+    var m = bmask;
+    var best: i64 = -1;
+    while m != 0 {
+        let b = ctz(m);
+        let cnt: i64 = t.bkt_cnt[b];
+        for k in 0..cnt {
+            let pid: i64 = t.bkt_pats[b * 8 + k];
+            if best >= 0 && pid >= best { break; }
+            let po: i64 = t.pat_offs[pid];
+            let pl: i64 = t.pat_lens[pid];
+            if pos + pl <= hay.len && hay[pos..pos + pl] == t.pats[po..po + pl] {
+                best = pid;
+            }
+        }
+        m &= m - 1;
+    }
+    return best;
+}
+
+// Pure scalar leftmost-first multi-literal reference (`@verify::shadow` oracle).
+fn teddy_find_ref(t: const Teddy&, hay: const u8[:], at: i64) -> i64, i64 {
+    if t.n_pats <= 0 || at < 0 || at + t.min_len > hay.len { return -1, -1; }
+    let limit = hay.len - t.min_len + 1;
+    for pos in at..limit {
+        for pid in 0..t.n_pats {
+            let po = t.pat_offs[pid] as i64;
+            let pl = t.pat_lens[pid] as i64;
+            if pos + pl <= hay.len && hay[pos..pos + pl] == t.pats[po..po + pl] {
+                return pos, pid;
+            }
+        }
+    }
+    return -1, -1;
+}
+
+simd fn teddy_find_simd(t: const Teddy&, hay: const u8[:], at: i64) -> i64, i64 {
+    if t.n_pats <= 0 || at < 0 || at + t.min_len > hay.len { return -1, -1; }
+    let v_lo0  = vsimd::load_u8x32(t.lo0[..], 0);
+    let v_hi0  = vsimd::load_u8x32(t.hi0[..], 0);
+    let v_lo1  = vsimd::load_u8x32(t.lo1[..], 0);
+    let v_hi1  = vsimd::load_u8x32(t.hi1[..], 0);
+    let v_0f   = vsimd::splat_u8x32(0x0F);
+    let v_zero = vsimd::splat_u8x32(0);
+    let limit  = hay.len - t.min_len + 1;
+    var off    = at;
+    if !t.is_fat {
+        // Slim Teddy (8 buckets, 32 bytes/iter)
+        let simd_end = hay.len - (if t.fp_len >= 2 { 33 } else { 32 });
+        while off <= simd_end && off < limit {
+            let v0 = vsimd::load_u8x32(hay, off);
+            var cand = vsimd::pshufb_u8x32(v_lo0, v0 & v_0f)
+                     & vsimd::pshufb_u8x32(v_hi0, vsimd::shr4_u8x32(v0));
+            if t.fp_len >= 2 {
+                let v1 = vsimd::load_u8x32(hay, off + 1);
+                cand = cand & vsimd::pshufb_u8x32(v_lo1, v1 & v_0f)
+                            & vsimd::pshufb_u8x32(v_hi1, vsimd::shr4_u8x32(v1));
+            }
+            var hit = ~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(cand, v_zero));
+            while hit != 0 {
+                let bit = ctz(hit);
+                let pos = off + bit;
+                if pos < limit {
+                    let pid = teddy_verify_buckets(t, hay, pos, cand.v[bit]);
+                    if pid >= 0 { return pos, pid; }
+                }
+                hit &= hit - 1;
+            }
+            off += 32;
+        }
+    } else {
+        // FatTeddy (16 buckets across lo/hi 128b lanes of u8x32, 16 bytes/iter)
+        let simd_end = hay.len - (if t.fp_len >= 2 { 17 } else { 16 });
+        while off <= simd_end && off < limit {
+            let v0 = vsimd::broadcast16_u8x32(vsimd::load_u8x16(hay, off));
+            var cand = vsimd::pshufb_u8x32(v_lo0, v0 & v_0f)
+                     & vsimd::pshufb_u8x32(v_hi0, vsimd::shr4_u8x32(v0));
+            if t.fp_len >= 2 {
+                let v1 = vsimd::broadcast16_u8x32(vsimd::load_u8x16(hay, off + 1));
+                cand = cand & vsimd::pshufb_u8x32(v_lo1, v1 & v_0f)
+                            & vsimd::pshufb_u8x32(v_hi1, vsimd::shr4_u8x32(v1));
+            }
+            let raw_hit = ~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(cand, v_zero));
+            var hit = (raw_hit & 0xFFFF) | (raw_hit >> 16);
+            while hit != 0 {
+                let bit = ctz(hit);
+                let pos = off + bit;
+                if pos < limit {
+                    let hi_b: u32 = cand.v[16 + bit];
+                    let bmask: u32 = cand.v[bit] | (hi_b << 8);
+                    let pid = teddy_verify_buckets(t, hay, pos, bmask);
+                    if pid >= 0 { return pos, pid; }
+                }
+                hit &= hit - 1;
+            }
+            off += 16;
+        }
+    }
+    // Tail scalar bucket check (exact leftmost-first).
+    while off < limit {
+        let b0 = hay[off];
+        let lo0 = (b0 & 15) as i64;
+        let hi0 = (b0 >> 4) as i64;
+        var bmask = (t.lo0[lo0] & t.hi0[hi0]) as u32;
+        if t.is_fat {
+            bmask |= ((t.lo0[16 + lo0] & t.hi0[16 + hi0]) as u32) << 8;
+        }
+        if t.fp_len >= 2 && bmask != 0 {
+            let b1 = hay[off + 1];
+            let lo1 = (b1 & 15) as i64;
+            let hi1 = (b1 >> 4) as i64;
+            var m1 = (t.lo1[lo1] & t.hi1[hi1]) as u32;
+            if t.is_fat {
+                m1 |= ((t.lo1[16 + lo1] & t.hi1[16 + hi1]) as u32) << 8;
+            }
+            bmask &= m1;
+        }
+        if bmask != 0 {
+            let pid = teddy_verify_buckets(t, hay, off, bmask);
+            if pid >= 0 { return off, pid; }
+        }
+        off += 1;
+    }
+    return -1, -1;
+}
+
+@verify::shadow("teddy_find_ref")
+fn teddy_find(t: const Teddy&, hay: const u8[:], at: i64 = 0) -> i64, i64 {
+    return teddy_find_simd(t, hay, at);
+}
+
+// Verifies that every pattern in `t` has its fingerprint bits properly set in `lo0`/`hi0`/`lo1`/`hi1`.
+fn teddy_verify_masks(t: const Teddy&) -> bool {
+    let n_bkts: i64 = if t.is_fat { 16 } else { 8 };
+    for i in 0..t.n_pats {
+        let po = t.pat_offs[i] as i64;
+        let pl = t.pat_lens[i] as i64;
+        if pl < t.min_len { return false; }
+        let b = i % n_bkts;
+        let b0 = t.pats[po];
+        let lane_off = if b < 8 { 0 } else { 16 };
+        let bit = (1 as u8) << ((b & 7) as! u8);
+        if ((t.lo0[lane_off + ((b0 & 15) as i64)] & t.hi0[lane_off + ((b0 >> 4) as i64)]) & bit) == 0 {
+            return false;
+        }
+        if t.fp_len >= 2 {
+            let b1 = t.pats[po + 1];
+            if ((t.lo1[lane_off + ((b1 & 15) as i64)] & t.hi1[lane_off + ((b1 >> 4) as i64)]) & bit) == 0 {
+                return false;
+            }
+        }
     }
     return true;
 }

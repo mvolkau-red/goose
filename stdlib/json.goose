@@ -7,6 +7,7 @@ namespace json;
 import std;
 import swar;
 import search;
+import vsimd;
 import derive;
 
 // --- writing --------------------------------------------------------------------
@@ -294,18 +295,38 @@ fn skip_space(text: u8[:], pos: i64) -> i64 {
     return p;
 }
 
-// Stage-1 simdjson-style 64-byte structural scanner: emits byte offsets of unquoted
-// JSON structural characters (`{ } [ ] : ,`) using `swar::odd_backslash_mask` and
-// `swar::prefix_xor64`.
-fn scan_structural(text: const u8[:], out: u32[>..]&) {
+// Stage-1 simdjson-style fused 64-byte AVX2 + `clmul64` structural scanner:
+//   - Single 64B load (`2x u8x32`) for `\`, `"`, and `{ } [ ] : ,` via register-resident `pshufb_u8x32`.
+//   - `vsimd::clmul64(unescaped_qt, ~0)` computes 64-bit string mask in 1 PCLMULQDQ instruction.
+//   - Expands structural bits into stack `tmp[64]` via `vsimd::mask_to_indices_u32_in` (0 `memset`!).
+simd fn scan_structural_simd(text: const u8[:], out: u32[>..]&) {
     assert(text.len < 2147483648);
-    let struct_set = byte_set("{}[]:,");
+    // Exact zero-collision 2x16B nibble LUT for `{ } [ ] : ,`:
+    //   0x3A ':' (lo=A,hi=3 -> bit 0), 0x5B '[' & 0x7B '{' (lo=B,hi=5,7 -> bit 1),
+    //   0x2C ',' (lo=C,hi=2 -> bit 2), 0x5D ']' & 0x7D '}' (lo=D,hi=5,7 -> bit 3).
+    let lo_lut = vsimd::u8x32 { v: [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 0, 0
+    ] };
+    let hi_lut = vsimd::u8x32 { v: [
+        0, 0, 4, 1, 0, 10, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 4, 1, 0, 10, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0
+    ] };
+    let v_bs   = vsimd::splat_u8x32('\\');
+    let v_qt   = vsimd::splat_u8x32('"');
+    let v_0f   = vsimd::splat_u8x32(0x0F);
+    let v_zero = vsimd::splat_u8x32(0);
+    var tmp: u32[64] = [0; 64];
     var prev_escaped: u64 = 0;
     var prev_in_str:  u64 = 0;
     var off:          i64 = 0;
     while off + 64 <= text.len {
-        let bs = swar::mask64_byte(text, off, '\\');
-        let qt = swar::mask64_byte(text, off, '"');
+        let v0 = vsimd::load_u8x32(text, off);
+        let v1 = vsimd::load_u8x32(text, off + 32);
+        let bs = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_bs))
+               | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_bs)) as u64) << 32);
+        let qt = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_qt))
+               | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_qt)) as u64) << 32);
         var escaped: u64 = prev_escaped;
         if bs != 0 {
             let em, next_e = swar::odd_backslash_mask(bs, prev_escaped);
@@ -315,19 +336,16 @@ fn scan_structural(text: const u8[:], out: u32[>..]&) {
             prev_escaped = 0;
         }
         let unescaped_qt = qt & ~escaped;
-        let in_str = swar::prefix_xor64(unescaped_qt) ^ prev_in_str;
+        let in_str = vsimd::clmul64(unescaped_qt, 0xFFFFFFFFFFFFFFFF) ^ prev_in_str;
         prev_in_str = ((in_str as! i64) >> 63) as! u64;
-        var st = byte_mask64(text[off..off + 64], struct_set) & ~in_str;
+        let s0 = vsimd::pshufb_u8x32(lo_lut, v0 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v0));
+        let s1 = vsimd::pshufb_u8x32(lo_lut, v1 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v1));
+        let st_raw = (~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(s0, v_zero)))
+                   | (((~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(s1, v_zero))) as u64) << 32);
+        let st = st_raw & ~in_str;
         if st != 0 {
-            let cnt = popcount(st);
-            var w = out.len;
-            out.resize(w + cnt, 0);
-            let base = off as! u32;
-            while st != 0 {
-                out[w] = base + (ctz(st) as! u32);
-                w += 1;
-                st &= st - 1;
-            }
+            let cnt = vsimd::mask_to_indices_u32_in(st, off as! u32, tmp[..]);
+            out.append(tmp[..cnt]);
         }
         off += 64;
     }
@@ -346,6 +364,99 @@ fn scan_structural(text: const u8[:], out: u32[>..]&) {
         }
         off += 1;
     }
+}
+
+fn scan_structural(text: const u8[:], out: u32[>..]&) {
+    scan_structural_simd(text, out);
+}
+
+// Fast AVX2 + `clmul64` depth-0 JSON container (`{...}` or `[...]`) skipper:
+// Given `text[at]` == `'{'` or `'['`, returns the index immediately after the matching closing
+// delimiter (skipping strings and nested containers at 64B/iter), or -1 if malformed/unterminated.
+simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
+    if at < 0 || at >= text.len || (text[at] != '{' && text[at] != '[') { return -1; }
+    let lo_lut = vsimd::u8x32 { v: [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0
+    ] };
+    let hi_lut = vsimd::u8x32 { v: [
+        0, 0, 0, 0, 0, 3, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 3, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0
+    ] };
+    let v_bs   = vsimd::splat_u8x32('\\');
+    let v_qt   = vsimd::splat_u8x32('"');
+    let v_0f   = vsimd::splat_u8x32(0x0F);
+    let v_zero = vsimd::splat_u8x32(0);
+    var depth:        i64 = 1;
+    var brace_bits:   u64 = if text[at] == '{' { 1 } else { 0 };
+    var prev_escaped: u64 = 0;
+    var prev_in_str:  u64 = 0;
+    var off = at + 1;
+    while off + 64 <= text.len {
+        let v0 = vsimd::load_u8x32(text, off);
+        let v1 = vsimd::load_u8x32(text, off + 32);
+        let bs = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_bs))
+               | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_bs)) as u64) << 32);
+        let qt = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_qt))
+               | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_qt)) as u64) << 32);
+        var escaped: u64 = prev_escaped;
+        if bs != 0 {
+            let em, next_e = swar::odd_backslash_mask(bs, prev_escaped);
+            escaped = em;
+            prev_escaped = next_e;
+        } else {
+            prev_escaped = 0;
+        }
+        let in_str = vsimd::clmul64(qt & ~escaped, 0xFFFFFFFFFFFFFFFF) ^ prev_in_str;
+        prev_in_str = ((in_str as! i64) >> 63) as! u64;
+        let b0 = vsimd::pshufb_u8x32(lo_lut, v0 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v0));
+        let b1 = vsimd::pshufb_u8x32(lo_lut, v1 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v1));
+        var br = ((~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(b0, v_zero)))
+               | (((~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(b1, v_zero))) as u64) << 32)) & ~in_str;
+        while br != 0 {
+            let bit = ctz(br);
+            let ch = text[off + bit];
+            if ch == '{' || ch == '[' {
+                if depth >= 64 { return -1; }
+                if ch == '{' { brace_bits |= (1 as u64) << (depth as! u64); }
+                else { brace_bits &= ~((1 as u64) << (depth as! u64)); }
+                depth += 1;
+            } else {
+                depth -= 1;
+                let expect_brace = ((brace_bits >> (depth as! u64)) & 1) != 0;
+                if (ch == '}') != expect_brace { return -1; }
+                if depth == 0 { return off + bit + 1; }
+            }
+            br &= br - 1;
+        }
+        off += 64;
+    }
+    var in_s = prev_in_str != 0;
+    var esc = prev_escaped != 0 && in_s;
+    while off < text.len {
+        let c = text[off];
+        if esc {
+            esc = false;
+        } else if c == '\\' && in_s {
+            esc = true;
+        } else if c == '"' {
+            in_s = !in_s;
+        } else if !in_s {
+            if c == '{' || c == '[' {
+                if depth >= 64 { return -1; }
+                if c == '{' { brace_bits |= (1 as u64) << (depth as! u64); }
+                else { brace_bits &= ~((1 as u64) << (depth as! u64)); }
+                depth += 1;
+            } else if c == '}' || c == ']' {
+                depth -= 1;
+                let expect_brace = ((brace_bits >> (depth as! u64)) & 1) != 0;
+                if (c == '}') != expect_brace { return -1; }
+                if depth == 0 { return off + 1; }
+            }
+        }
+        off += 1;
+    }
+    return -1;
 }
 
 // The string whose opening quote is at text[at - 1], from its first byte:

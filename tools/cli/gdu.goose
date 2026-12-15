@@ -26,10 +26,19 @@ struct DuEntry {
     depth:        i32 = 0,
 }
 
-// Single-payload worker message: `(<full>\0<depth i32>)*`.
-struct DuJobMsg {
+// Work-stealing worker messages for `du_worker`.
+struct DuInitMsg {
     max_depth: i64 = -1,
-    payload:   u8[>..],
+}
+
+struct DuPullMsg {
+    wid: i64 = 0,
+}
+
+struct DuBatchMsg {
+    done:    bool = false,
+    depth:   i32  = 0,
+    payload: u8[>..],
 }
 
 // Packed worker reply (1 trailing `u8[>..]` field):
@@ -119,6 +128,9 @@ struct Frame {
     parent_idx:   i32  = -1,
     entry_idx:    i32  = -1,
     parent_entry: i32  = -1,
+    dir_fd:       i32  = -1,
+    parent_fd:    i32  = -1,
+    name_len:     i32  = 0,
     bytes:        i64  = 0,
     disk:         i64  = 0,
     files:        i64  = 0,
@@ -142,9 +154,10 @@ fn scan_subtree_du(root: const u8[:], start_depth: i64, max_depth: i64,
         parent_idx: -1, entry_idx: -1, parent_entry: -1, ..
     });
 
-    var root_b: i64 = 0;
-    var root_d: i64 = 0;
-    var root_f: i64 = 0;
+    var root_b:   i64 = 0;
+    var root_d:   i64 = 0;
+    var root_f:   i64 = 0;
+    var open_fds: i64 = 0;
 
     while stack.len > 0 {
         let idx = stack.len - 1;
@@ -171,7 +184,28 @@ fn scan_subtree_du(root: const u8[:], start_depth: i64, max_depth: i64,
             var db: i64 = 0;
             var dd: i64 = 0;
             var df: i64 = 0;
-            let ok = read_dir_du(pbuf[p_off..p_off + p_len], dirs, db, dd, df, tmp_hl);
+            var cur_fd: i64 = -1;
+            if TARGET_OS == "linux" {
+                let pfd: i64 = stack[idx].parent_fd;
+                let nlen: i64 = stack[idx].name_len;
+                if pfd >= 0 && nlen > 0 && nlen <= p_len {
+                    cur_fd = dir_openat(pfd, pbuf[p_off + p_len - nlen..p_off + p_len]);
+                } else if open_fds < 48 {
+                    cur_fd = dir_open(pbuf[p_off..p_off + p_len]);
+                }
+            }
+            let ok = if cur_fd >= 0 {
+                read_dir_du_fd(cur_fd, dirs, db, dd, df, tmp_hl)
+            } else {
+                read_dir_du(pbuf[p_off..p_off + p_len], dirs, db, dd, df, tmp_hl)
+            };
+            var pushed_child = false;
+            var child_pfd: i32 = -1;
+            if ok && cur_fd >= 0 && open_fds < 48 && dirs.len > 0 {
+                stack[idx].dir_fd = cur_fd as! i32;
+                open_fds += 1;
+                child_pfd = cur_fd as! i32;
+            }
             if ok {
                 stack[idx].bytes += db;
                 stack[idx].disk += dd;
@@ -198,12 +232,25 @@ fn scan_subtree_du(root: const u8[:], start_depth: i64, max_depth: i64,
                     stack.push(Frame {
                         path_off:  coff, path_len: child.len as! i32,
                         depth:     cur_depth + 1, parent_idx: idx as! i32,
-                        entry_idx: -1, parent_entry: owner_entry, ..
+                        entry_idx: -1, parent_entry: owner_entry,
+                        parent_fd: child_pfd, name_len: name.len as! i32, ..
                     });
+                    pushed_child = true;
                 }
+            }
+            if cur_fd >= 0 && (!pushed_child || child_pfd < 0) {
+                if stack[idx].dir_fd >= 0 {
+                    stack[idx].dir_fd = -1;
+                    open_fds -= 1;
+                }
+                dir_close(cur_fd);
             }
         } else {
             let fr = stack.pop();
+            if fr.dir_fd >= 0 {
+                dir_close(fr.dir_fd);
+                open_fds -= 1;
+            }
             if fr.entry_idx >= 0 {
                 entries[fr.entry_idx].bytes = fr.bytes;
                 entries[fr.entry_idx].disk = fr.disk;
@@ -226,27 +273,26 @@ fn scan_subtree_du(root: const u8[:], start_depth: i64, max_depth: i64,
 
 #if TARGET_OS != "wasi" {
     thread_fn du_worker(reply_to: i64) {
-        let job = mget<DuJobMsg>();
-        let p = job.payload[..];
+        let init = mget<DuInitMsg>();
         var etext:   u8[>..]      = [];
         var entries: DuEntry[>..] = [];
         var hl:      u8[>..]      = [];
         var sb:      i64          = 0;
         var sd:      i64          = 0;
         var sf:      i64          = 0;
+        let my_id = worker_id();
 
-        var off: i64 = 0;
-        while off < p.len {
-            let ps = off;
-            while off < p.len && p[off] != 0 { off += 1; }
-            let dpath = p[ps..off];
-            if off < p.len { off += 1; }
-            let depth = fs::read_i32_le(p, off) as i64;
-            off += 4;
-            let rb, rd, rf = scan_subtree_du(dpath, depth, job.max_depth, etext, entries, hl);
-            sb += rb;
-            sd += rd;
-            sf += rf;
+        loop {
+            let _ = mput(reply_to, DuPullMsg { wid: my_id });
+            let batch = mget<DuBatchMsg>();
+            if batch.done { break; }
+            let p = batch.payload[..];
+            if p.len > 0 {
+                let rb, rd, rf = scan_subtree_du(p, batch.depth, init.max_depth, etext, entries, hl);
+                sb += rb;
+                sd += rd;
+                sf += rf;
+            }
         }
 
         var out: u8[>..] = [];
@@ -429,8 +475,8 @@ fn measure_target(target: const u8[:], opts: DuOpts, seen: InodeSet&,
     let hw = if opts.threads > 0 { opts.threads } else { min(hardware_threads(), 4) };
     var nw = if hw > 1 { hw } else { 1 };
 
-    // Under `-s` (eff_depth == 0), expand shallow level-1 trees one level only if fewer dirs than workers.
-    if eff_depth == 0 && nw > 1 && seed_offs.len > 0 && seed_offs.len < nw {
+    // Under `-s` (eff_depth == 0), expand shallow level-1 trees one level when fewer dirs than 4*workers.
+    if eff_depth == 0 && nw > 1 && seed_offs.len > 0 && seed_offs.len < nw * 4 {
         var n_offs:   i32[>..] = [];
         var n_lens:   i32[>..] = [];
         var n_depths: i32[>..] = [];
@@ -475,37 +521,33 @@ fn measure_target(target: const u8[:], opts: DuOpts, seen: InodeSet&,
     #if TARGET_OS != "wasi" {
         if nw > 1 {
             ran_par = true;
-            // Spawn `nw - 1` helper threads for partitions `1..nw` and execute partition `0` on main.
+            // Dynamic pull-based work-stealing across `nw` workers so skewed subtrees never starve idle cores.
             let reply_to = worker_id();
             var wids: i64[>..] = [];
-            var pay:  u8[>..]  = [];
-            for w in 1..nw {
+            for _ in 0..nw {
                 let tid = thread_spawn(du_worker, reply_to);
                 wids.push(tid);
-                pay.clear();
-                var si = w;
-                while si < seed_offs.len {
+                let _ = mput(tid, DuInitMsg { max_depth: eff_depth });
+            }
+            var next_seed: i64     = 0;
+            var done_sent: i64     = 0;
+            var pay:       u8[>..] = [];
+            while done_sent < nw {
+                let req = mget<DuPullMsg>();
+                if next_seed < seed_offs.len {
+                    let si = next_seed;
+                    next_seed += 1;
+                    pay.clear();
                     pay.append(seed_text[seed_offs[si]..seed_offs[si] + seed_lens[si]]);
-                    pay.push(0);
-                    fs::push_i32_le(pay, seed_depths[si]);
-                    si += nw;
+                    let _ = mput(req.wid, DuBatchMsg {
+                        done: false, depth: seed_depths[si], payload: copy(pay),
+                    });
+                } else {
+                    let _ = mput(req.wid, DuBatchMsg { done: true, depth: 0, payload: [] });
+                    done_sent += 1;
                 }
-                let _ = mput(tid, DuJobMsg { max_depth: eff_depth, payload: copy(pay) });
             }
-            var main_hl: u8[>..] = [];
-            var si0:     i64     = 0;
-            while si0 < seed_offs.len {
-                let dp = seed_text[seed_offs[si0]..seed_offs[si0] + seed_lens[si0]];
-                let sb, sd, sf = scan_subtree_du(dp, seed_depths[si0], eff_depth, etext, entries, main_hl);
-                rb += sb;
-                rd += sd;
-                rf += sf;
-                si0 += nw;
-            }
-            if main_hl.len > 0 {
-                apply_tagged_hardlinks(main_hl[..], 0, entries, seen, rb, rd, rf);
-            }
-            for _ in 1..nw {
+            for _ in 0..nw {
                 let res = mget<DuOutMsg>();
                 rb += res.sum_bytes;
                 rd += res.sum_disk;

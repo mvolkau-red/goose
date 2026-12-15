@@ -1,7 +1,7 @@
 // Pure-Goose high-speed streaming text & field processor (`gawk`, Phase 32C — vs frawk / mawk / gawk / bawk).
 // 0 C deps, 0 unsafe, lazy SIMD/SWAR field splitting (stops at `max_const_field`), zero-copy `$0..$N`
 // slices directly into the input buffer, pre-interned scalar/array slots, and compact stack bytecode VM.
-import std, os, regex, math;
+import std, os, regex, math, csv, vsimd;
 
 // ---- Runtime Values & Associative Arrays -------------------------------------------------
 
@@ -1487,41 +1487,55 @@ fn parse_awk_num_prefix(s: const u8[:]) -> f64, bool, i64, bool {
     let start = p;
     var neg = false;
     if s[p] == '-' { neg = true; p += 1; } else if s[p] == '+' { p += 1; }
+    if p >= s.len { return 0.0, true, 0, false; }
     let dstart = p;
-    var is_flt = false;
+    // POSIX AWK numeric prefixes must start with a digit or `.digit` (never `inf`/`nan`).
+    let c0 = s[p];
+    if c0 < '0' || c0 > '9' {
+        if c0 != '.' || p + 1 >= s.len || s[p + 1] < '0' || s[p + 1] > '9' {
+            return 0.0, true, 0, false;
+        }
+        let fv, consumed, ok_f = parse_flt_prefix(s[start..]);
+        if !ok_f || consumed == 0 { return 0.0, true, 0, false; }
+        var tp = start + consumed;
+        while tp < s.len && (s[tp] == ' ' || s[tp] == '\t') { tp += 1; }
+        return fv, false, 0, tp == s.len;
+    }
     var acc: i64 = 0;
     while p < s.len && s[p] >= '0' && s[p] <= '9' {
-        if p - dstart < 18 { acc = acc * 10 + (s[p] - '0'); }
+        if p - dstart >= 18 {
+            // >18 digits: 1-pass `parse_flt_prefix` (or exact int if no `.`/exp).
+            let fv, consumed, ok_f = parse_flt_prefix(s[start..]);
+            if !ok_f || consumed == 0 { return 0.0, true, 0, false; }
+            var tp = start + consumed;
+            while tp < s.len && (s[tp] == ' ' || s[tp] == '\t') { tp += 1; }
+            let sub = s[start..start + consumed];
+            if find_byte(sub, '.') < 0 && find_byte(sub, 'e') < 0 && find_byte(sub, 'E') < 0 {
+                let iv, ok_i = parse_int(sub);
+                if ok_i { return iv, true, iv, tp == s.len; }
+            }
+            return fv, false, 0, tp == s.len;
+        }
+        acc = acc * 10 + (s[p] - '0');
         p += 1;
     }
-    if p < s.len && s[p] == '.' {
-        is_flt = true;
-        p += 1;
-        while p < s.len && s[p] >= '0' && s[p] <= '9' { p += 1; }
-    }
-    if p == dstart || (p == dstart + 1 && s[dstart] == '.') { return 0.0, true, 0, false; }
-    if p < s.len && (s[p] == 'e' || s[p] == 'E') {
-        var ep = p + 1;
-        if ep < s.len && (s[ep] == '+' || s[ep] == '-') { ep += 1; }
-        let ed = ep;
-        while ep < s.len && s[ep] >= '0' && s[ep] <= '9' { ep += 1; }
-        if ep > ed { is_flt = true; p = ep; }
+    if p < s.len && (s[p] == '.' || s[p] == 'e' || s[p] == 'E') {
+        let is_dot = s[p] == '.';
+        let fv, consumed, ok_f = parse_flt_prefix(s[start..]);
+        if !ok_f || consumed == 0 { return 0.0, true, 0, false; }
+        var tp = start + consumed;
+        while tp < s.len && (s[tp] == ' ' || s[tp] == '\t') { tp += 1; }
+        if !is_dot && start + consumed == p {
+            // Trailing `e`/`E` without exponent digits (e.g. `"12e"`): exact integer prefix.
+            let iv = if neg { -acc } else { acc };
+            return iv, true, iv, tp == s.len;
+        }
+        return fv, false, 0, tp == s.len;
     }
     var tp = p;
     while tp < s.len && (s[tp] == ' ' || s[tp] == '\t') { tp += 1; }
-    let whole = tp == s.len;
-    if !is_flt && p - dstart <= 18 {
-        let iv = if neg { -acc } else { acc };
-        return iv, true, iv, whole;
-    }
-    let sub = s[start..p];
-    if !is_flt {
-        let iv, ok_i = parse_int(sub);
-        if ok_i { return iv, true, iv, whole; }
-    }
-    let fv, ok_f = parse_flt(sub);
-    if ok_f { return fv, false, 0, whole; }
-    return 0.0, true, 0, false;
+    let iv = if neg { -acc } else { acc };
+    return iv, true, iv, tp == s.len;
 }
 
 fn val_to_num(rt: const AwkRt&, src: const u8[:], v: AwkVal) -> f64, bool, i64 {
@@ -1613,17 +1627,35 @@ fn ensure_fields(rt: AwkRt&, src: const u8[:], pr: const AwkProg&, fs_res: regex
         if line.len > 0 {
             let sep = rt.fs_byte;
             var p: i64 = 0;
-            loop {
-                let hit = find_byte(line[p..], sep);
-                if hit < 0 {
-                    rt.f_offs.push((base_off + p) as! i32);
-                    rt.f_lens.push((line.len - p) as! i32);
-                    break;
+            if line.len >= 64 && limit > 4 {
+                var blk: i64 = 0;
+                while blk + 64 <= line.len && rt.f_offs.len < limit {
+                    var sm, _ = csv::scan_delim_nl_64(line, blk, sep);
+                    while sm != 0 {
+                        let bit = ctz(sm);
+                        let pos = blk + bit;
+                        rt.f_offs.push((base_off + p) as! i32);
+                        rt.f_lens.push((pos - p) as! i32);
+                        p = pos + 1;
+                        if rt.f_offs.len >= limit { break; }
+                        sm &= sm - 1;
+                    }
+                    blk += 64;
                 }
-                rt.f_offs.push((base_off + p) as! i32);
-                rt.f_lens.push(hit as! i32);
-                if rt.f_offs.len >= limit { break; }
-                p += hit + 1;
+            }
+            if rt.f_offs.len < limit {
+                loop {
+                    let hit = find_byte(line[p..], sep);
+                    if hit < 0 {
+                        rt.f_offs.push((base_off + p) as! i32);
+                        rt.f_lens.push((line.len - p) as! i32);
+                        break;
+                    }
+                    rt.f_offs.push((base_off + p) as! i32);
+                    rt.f_lens.push(hit as! i32);
+                    if rt.f_offs.len >= limit { break; }
+                    p += hit + 1;
+                }
             }
         }
     } else if rt.fs_re_ok && fs_res.len > 0 && line.len > 0 {
@@ -2482,9 +2514,49 @@ fn set_var_str(rt: AwkRt&, vid: i32, s: const u8[:]) {
 
 fn process_awk_chunk(src: const u8[:], pr: const AwkProg&, rt: AwkRt&,
                      res: regex::Regex[>..]&, fs_res: regex::Regex[>..]&, save_last: bool) {
+    // Detect single-rule anchored prefix prefilter (`/^lit/`) for AVX2 `\n<lit>` chunk skipping.
+    var main_rule_cnt: i64 = 0;
+    var single_ri:     i64 = -1;
+    for ri in 0..pr.rules.len {
+        let rl = pr.rules[ri];
+        if !rl.is_begin && !rl.is_end {
+            main_rule_cnt += 1;
+            single_ri = ri;
+        }
+    }
+    var nl_lit: u8[>..] = [];
+    var use_nl_skip = false;
+    if main_rule_cnt == 1 && pr.rules[single_ri].pf_kind == 2 && pr.rules[single_ri].pf_len > 0 {
+        let rl0 = pr.rules[single_ri];
+        nl_lit.push('\n');
+        nl_lit.append(pr.strs_buf[rl0.pf_off..rl0.pf_off + rl0.pf_len]);
+        use_nl_skip = true;
+    }
+
     var p: i64 = 0;
     var saw_line = false;
+    var skipped_to_eof = false;
     while p < src.len && !rt.exiting {
+        if use_nl_skip && p > 0 {
+            let lit = nl_lit[1..];
+            if src.len - p < lit.len || src[p..p + lit.len] != lit {
+                let hit = find_bytes(src[p - 1..], nl_lit[..]);
+                if hit < 0 {
+                    var rem = vsimd::count_byte(src[p..], '\n');
+                    if src[src.len - 1] != '\n' { rem += 1; }
+                    rt.nr += rem;
+                    rt.fnr += rem;
+                    saw_line = true;
+                    skipped_to_eof = true;
+                    break;
+                }
+                let next_p = (p - 1) + hit + 1;
+                let skipped = vsimd::count_byte(src[p..next_p], '\n');
+                rt.nr += skipped;
+                rt.fnr += skipped;
+                p = next_p;
+            }
+        }
         saw_line = true;
         let nl = find_byte(src[p..], '\n');
         let le_raw = if nl >= 0 { p + nl } else { src.len };
@@ -2542,11 +2614,562 @@ fn process_awk_chunk(src: const u8[:], pr: const AwkProg&, rt: AwkRt&,
     }
     if save_last && saw_line {
         rt.last_line.clear();
-        if rt.line_dirty {
+        if skipped_to_eof && src.len > 0 {
+            let end_idx = if src[src.len - 1] == '\n' { src.len - 1 } else { src.len };
+            let prev_nl = if end_idx > 0 { rfind_byte(src[..end_idx], '\n') } else { -1 };
+            let ls = if prev_nl >= 0 { prev_nl + 1 } else { 0 };
+            let le = if end_idx > ls && src[end_idx - 1] == '\r' { end_idx - 1 } else { end_idx };
+            rt.last_line.append(src[ls..le]);
+        } else if rt.line_dirty {
             rt.last_line.append(rt.line_strs[rt.line_off..rt.line_off + rt.line_len]);
         } else {
             rt.last_line.append(src[rt.line_off..rt.line_off + rt.line_len]);
         }
+    }
+}
+
+// ---- Hardened @monoid Parallel Integer Aggregation ---------------------------------------
+
+fn push_i32_le(out: u8[>..]&, v: i32) {
+    let u = v as! u32;
+    out.push((u & 255) as! u8);
+    out.push(((u >> 8) & 255) as! u8);
+    out.push(((u >> 16) & 255) as! u8);
+    out.push(((u >> 24) & 255) as! u8);
+}
+
+pure fn read_i32_le(b: const u8[:], off: i64) -> i32 {
+    let b0: u32 = b[off];
+    let b1: u32 = b[off + 1];
+    let b2: u32 = b[off + 2];
+    let b3: u32 = b[off + 3];
+    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) as! i32;
+}
+
+fn push_i64_le(out: u8[>..]&, v: i64) {
+    var u = v as! u64;
+    for _ in 0..8 {
+        out.push((u & 255) as! u8);
+        u >>= 8;
+    }
+}
+
+pure fn read_i64_le(b: const u8[:], off: i64) -> i64 {
+    return load_le64(b, off) as! i64;
+}
+
+fn check_monoid_range(pr: const AwkProg&, s: i32, e: i32,
+                      w_vars: u8[64]&, r_vars: u8[64]&, w_arrs: u8[64]&, r_arrs: u8[64]&) -> bool {
+    if s < 0 || e <= s { return true; }
+    for ip in s..e {
+        let ins = pr.code[ip];
+        let op = ins.op;
+        if op == OP_PRINT || op == OP_PRINTF || op == OP_EXIT || op == OP_DEL_ARR
+           || op == OP_STORE_FLD || op == OP_FORIN_INIT || op == OP_FORIN_STEP
+           || op == OP_FORIN_POP || op == OP_STORE_VAR || op == OP_STORE_ARR {
+            return false;
+        }
+        if op == OP_CALL_BI {
+            if ins.a == BI_SUB || ins.a == BI_GSUB || ins.a == BI_SPLIT
+               || ins.a == BI_MATCH || ins.a == BI_ARR_LEN {
+                return false;
+            }
+        } else if op == OP_LOAD_VAR {
+            if ins.a <= VAR_RLENGTH && ins.a != VAR_NF { return false; }
+            if ins.a >= 0 && ins.a < 64 { r_vars[ins.a] = 1; } else { return false; }
+        } else if op == OP_VAR_INC {
+            if ins.a <= VAR_RLENGTH || ins.a >= 64 { return false; }
+            if ip + 1 >= e || pr.code[ip + 1].op != OP_POP { return false; }
+            w_vars[ins.a] = 1;
+        } else if op == OP_VAR_ADD_FC {
+            if ins.a <= VAR_RLENGTH || ins.a >= 64 { return false; }
+            if ip + 1 >= e || pr.code[ip + 1].op != OP_POP { return false; }
+            w_vars[ins.a] = 1;
+        } else if op == OP_ARR_ADD_FC {
+            if ins.a < 0 || ins.a >= 64 { return false; }
+            if ip + 1 >= e || pr.code[ip + 1].op != OP_POP { return false; }
+            w_arrs[ins.a] = 1;
+        } else if op == OP_ARR_INC {
+            if ins.a < 0 || ins.a >= 64 { return false; }
+            if ip + 1 >= e || pr.code[ip + 1].op != OP_POP { return false; }
+            w_arrs[ins.a] = 1;
+        } else if op == OP_ARR_OP_ASN {
+            if ins.a < 0 || ins.a >= 64 { return false; }
+            if ins.b != OP_ADD && ins.b != OP_SUB { return false; }
+            if ip + 1 >= e || pr.code[ip + 1].op != OP_POP { return false; }
+            w_arrs[ins.a] = 1;
+        } else if op == OP_LOAD_ARR || op == OP_IN_ARR {
+            if ins.a < 0 || ins.a >= 64 { return false; }
+            r_arrs[ins.a] = 1;
+        }
+    }
+    return true;
+}
+
+// Checks that every written scalar/array accumulator in `rt` is currently either uninitialized
+// or an exact integer within `[-SAFE_INT_MAX, SAFE_INT_MAX]` (re-checked before every file!).
+fn rt_monoid_state_ok(pr: const AwkProg&, rt: const AwkRt&,
+                      w_vars: u8[64], w_arrs: u8[64]) -> bool {
+    for v in 0..pr.vn_offs.len {
+        if w_vars[v] != 0 {
+            let cur = rt.vars[v];
+            if cur.kind != VK_UNINIT && !(cur.kind == VK_NUM && cur.is_int
+               && cur.inum >= -SAFE_INT_MAX && cur.inum <= SAFE_INT_MAX) {
+                return false;
+            }
+        }
+    }
+    for i in 0..rt.arr_used.len {
+        if rt.arr_used[i] == 1 {
+            let aid = rt.arr_ids[i];
+            if aid >= 0 && aid < 64 && w_arrs[aid] != 0 {
+                let cv = rt.arr_vals[i];
+                if cv.kind != VK_UNINIT && !(cv.kind == VK_NUM && cv.is_int
+                   && cv.inum >= -SAFE_INT_MAX && cv.inum <= SAFE_INT_MAX) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Verifies every main rule only performs strictly write-only additive/subtractive monoid
+// updates (`(Z, +, 0)`) on accumulators and never depends on record order (`NR`/`FNR`/side effects).
+fn can_par_monoid(pr: const AwkProg&, rt: const AwkRt&,
+                  w_vars: u8[64]&, w_arrs: u8[64]&) -> bool {
+    if pr.vn_offs.len > 64 || pr.an_offs.len > 64 { return false; }
+    var r_vars: u8[64] = [0; 64];
+    var r_arrs: u8[64] = [0; 64];
+    for i in 0..64 { w_vars[i] = 0; w_arrs[i] = 0; }
+    var has_main = false;
+    for ri in 0..pr.rules.len {
+        let rl = pr.rules[ri];
+        if rl.is_begin || rl.is_end { continue; }
+        has_main = true;
+        if !check_monoid_range(pr, rl.pat_start, rl.pat_end, w_vars, r_vars, w_arrs, r_arrs) {
+            return false;
+        }
+        if !check_monoid_range(pr, rl.act_start, rl.act_end, w_vars, r_vars, w_arrs, r_arrs) {
+            return false;
+        }
+    }
+    if !has_main { return false; }
+    var any_w = false;
+    for v in 0..pr.vn_offs.len {
+        if w_vars[v] != 0 {
+            if r_vars[v] != 0 { return false; }
+            any_w = true;
+        }
+    }
+    for a in 0..pr.an_offs.len {
+        if w_arrs[a] != 0 {
+            if r_arrs[a] != 0 { return false; }
+            any_w = true;
+        }
+        // Reject if any read-only array was populated in BEGIN (workers don't clone arrays).
+        if r_arrs[a] != 0 && rt.arr_len > 0 { return false; }
+    }
+    if !any_w { return false; }
+    return rt_monoid_state_ok(pr, rt, w_vars, w_arrs);
+}
+
+fn attach_prefilters(pr: AwkProg&, res: const regex::Regex[>..]& ) {
+    for ri in 0..pr.rules.len {
+        let rl = pr.rules[ri];
+        if rl.is_begin || rl.is_end || rl.pat_start < 0 { continue; }
+        let ps = rl.pat_start;
+        let pe = rl.pat_end;
+        if pe >= ps + 2 && pr.code[ps].op == OP_LOAD_FLDC && pr.code[ps].a == 0
+           && pr.code[ps + 1].op == OP_MATCH && pr.code[ps + 1].a >= 0 && pr.code[ps + 1].b == 0 {
+            let is_only = pe == ps + 2;
+            let is_and = pe > ps + 4 && pr.code[ps + 2].op == OP_DUP
+                         && pr.code[ps + 3].op == OP_JMP_FALSE && pr.code[ps + 3].a == pe
+                         && pr.code[ps + 4].op == OP_POP;
+            if is_only || is_and {
+                let re_id = pr.code[ps + 1].a;
+                var idx_r: i32 = 0;
+                for re in res {
+                    if idx_r == re_id {
+                        if re.literal.len > 0 && (!re.has_anchors || re.lit_anchor != 0) {
+                            let loff = pr.strs_buf.len as! i32;
+                            pr.strs_buf.append(re.literal);
+                            pr.rules[ri].pf_kind = re.lit_anchor + 1;
+                            pr.rules[ri].pf_only = is_only;
+                            pr.rules[ri].pf_off = loff;
+                            pr.rules[ri].pf_len = re.literal.len as! i32;
+                            if is_and { pr.rules[ri].pat_start = ps + 5; }
+                        }
+                        break;
+                    }
+                    idx_r += 1;
+                }
+            }
+        }
+    }
+}
+
+struct AwkParJobMsg {
+    idx:     i64  = 0,
+    has_end: bool = false,
+    payload: u8[>..],
+}
+
+struct AwkParOutMsg {
+    idx:     i64  = 0,
+    par_ok:  bool = false,
+    nr:      i64  = 0,
+    payload: u8[>..],
+}
+
+// Evaluates a chunk with zero-initialized write-only accumulators and verifies exact integer
+// bounds (`|v| <= SAFE_INT_MAX`) for sound monoid reduction (falls back to sequential on float/overflow).
+fn run_par_monoid_slice(prog_src: const u8[:], fs_str: const u8[:], init_blob: const u8[:],
+                        w_vars: u8[64], w_arrs: u8[64], chunk: const u8[:], has_end: bool,
+                        out_pay: u8[>..]&) -> bool, i64 {
+    var pr = AwkProg { .. };
+    if !compile_awk(prog_src, pr) { return false, 0; }
+    var res:  regex::Regex[>..] = [];
+    var rerr: u8[>..]           = [];
+    for ri in 0..pr.re_offs.len {
+        let pat = pr.re_pats_buf[pr.re_offs[ri]..pr.re_offs[ri] + pr.re_lens[ri]];
+        rerr.clear();
+        res.push(regex::compile(pat, rerr));
+        if rerr.len > 0 { return false, 0; }
+    }
+    attach_prefilters(pr, res);
+
+    var rt = AwkRt { .. };
+    rt.vars.resize(pr.vn_offs.len, AwkVal { .. });
+    set_var_str(rt, VAR_FS, fs_str);
+    set_var_str(rt, VAR_OFS, " ");
+    set_var_str(rt, VAR_ORS, "\n");
+    set_var_str(rt, VAR_SUBSEP, "\x1c");
+    set_var_str(rt, VAR_FILENAME, "");
+
+    // Restore read-only scalar vars from BEGIN/`-v`; accumulators stay strictly 0!
+    var off: i64 = 0;
+    let n_init = read_i32_le(init_blob, off) as i64;
+    off += 4;
+    for _ in 0..n_init {
+        let vid = read_i32_le(init_blob, off);
+        let kind = init_blob[off + 4];
+        let is_i = init_blob[off + 5] != 0;
+        let slen = read_i32_le(init_blob, off + 6) as i64;
+        off += 10;
+        if kind == VK_NUM {
+            let iv = read_i64_le(init_blob, off);
+            let fbits = load_le64(init_blob, off + 8);
+            off += 16;
+            if vid >= 0 && vid < rt.vars.len && w_vars[vid] == 0 {
+                rt.vars[vid] = AwkVal {
+                    kind: VK_NUM, is_int: is_i, inum: iv, num: float_text::f64_from_bits(fbits), ..
+                };
+            }
+        } else if kind == VK_STR || kind == VK_STRNUM {
+            let sv = init_blob[off..off + slen];
+            off += slen;
+            if vid >= 0 && vid < rt.vars.len && w_vars[vid] == 0 {
+                let so = rt.strs.len as! i32;
+                rt.strs.append(sv);
+                rt.vars[vid] = AwkVal { kind: kind, off: so, len: slen as! i32, .. };
+            }
+        }
+    }
+    var fs_res: regex::Regex[>..] = [];
+    sync_fs_rt(rt, fs_res);
+
+    process_awk_chunk(chunk, pr, rt, res, fs_res, has_end);
+    if rt.exiting || rt.out.len > 0 { return false, 0; }
+
+    // Verify strict integer monoid invariant across every written var and array entry.
+    var n_wv: i32 = 0;
+    for v in 0..pr.vn_offs.len {
+        if w_vars[v] != 0 {
+            let cv = rt.vars[v];
+            if cv.kind == VK_UNINIT { continue; }
+            if !(cv.kind == VK_NUM && cv.is_int && cv.inum >= -SAFE_INT_MAX && cv.inum <= SAFE_INT_MAX) {
+                return false, 0;
+            }
+            n_wv += 1;
+        }
+    }
+    var n_wa: i32 = 0;
+    for i in 0..rt.arr_used.len {
+        if rt.arr_used[i] == 1 {
+            let aid = rt.arr_ids[i];
+            if aid < 0 || aid >= 64 || w_arrs[aid] == 0 { return false, 0; }
+            let cv = rt.arr_vals[i];
+            if cv.kind == VK_UNINIT { continue; }
+            if !(cv.kind == VK_NUM && cv.is_int && cv.inum >= -SAFE_INT_MAX && cv.inum <= SAFE_INT_MAX) {
+                return false, 0;
+            }
+            n_wa += 1;
+        }
+    }
+
+    // Pack `[last_line_len][last_line][n_wv][vid,inum]*[n_wa][aid,klen,key,inum]*`.
+    out_pay.clear();
+    push_i32_le(out_pay, rt.last_line.len as! i32);
+    out_pay.append(rt.last_line[..]);
+    push_i32_le(out_pay, n_wv);
+    for v in 0..pr.vn_offs.len {
+        if w_vars[v] != 0 && rt.vars[v].kind == VK_NUM {
+            push_i32_le(out_pay, v as! i32);
+            push_i64_le(out_pay, rt.vars[v].inum);
+        }
+    }
+    push_i32_le(out_pay, n_wa);
+    for i in 0..rt.arr_used.len {
+        if rt.arr_used[i] == 1 && rt.arr_vals[i].kind == VK_NUM {
+            let ks = rt.arr_keys_buf[rt.arr_k_offs[i]..rt.arr_k_offs[i] + rt.arr_k_lens[i]];
+            push_i32_le(out_pay, rt.arr_ids[i]);
+            push_i32_le(out_pay, ks.len as! i32);
+            out_pay.append(ks);
+            push_i64_le(out_pay, rt.arr_vals[i].inum);
+        }
+    }
+    return true, rt.nr;
+}
+
+#if TARGET_OS != "wasi" {
+    thread_fn awk_par_worker(reply_to: i64) {
+        let job = mget<AwkParJobMsg>();
+        let p = job.payload[..];
+        var off: i64 = 0;
+        let plen = read_i32_le(p, off) as i64;
+        off += 4;
+        let prog_src = p[off..off + plen];
+        off += plen;
+        let flen = read_i32_le(p, off) as i64;
+        off += 4;
+        let fs_str = p[off..off + flen];
+        off += flen;
+        let ilen = read_i32_le(p, off) as i64;
+        off += 4;
+        let init_blob = p[off..off + ilen];
+        off += ilen;
+        var w_vars: u8[64] = [0; 64];
+        var w_arrs: u8[64] = [0; 64];
+        for i in 0..64 { w_vars[i] = p[off + i]; }
+        off += 64;
+        for i in 0..64 { w_arrs[i] = p[off + i]; }
+        off += 64;
+        let chunk = p[off..];
+        var out_pay: u8[>..] = [];
+        let ok, nr = run_par_monoid_slice(prog_src, fs_str, init_blob, w_vars, w_arrs,
+                                          chunk, job.has_end, out_pay);
+        let _ = mput(reply_to, AwkParOutMsg {
+            idx: job.idx, par_ok: ok, nr: nr, payload: copy(out_pay),
+        });
+    }
+}
+
+fn try_run_file_par_monoid(f: const u8[:], prog_src: const u8[:], pr: const AwkProg&,
+                           rt: AwkRt&, w_vars: u8[64], w_arrs: u8[64], has_end: bool,
+                           par_buf: u8[>..]&) -> bool {
+    #if TARGET_OS == "wasi" {
+        return false;
+    }
+    #if TARGET_OS != "wasi" {
+        // Re-check accumulator state before every file so earlier float/overflowed files are never clobbered.
+        if !rt_monoid_state_ok(pr, rt, w_vars, w_arrs) { return false; }
+        let nw = min(hardware_threads(), 4);
+        if nw <= 1 { return false; }
+        let st, ok_st = stat(f);
+        // Cap whole-file parallel load at 128 MiB to preserve O(1) streaming RSS and safe i32 field offsets.
+        if !ok_st || st.size < 524288 || st.size > 134217728 { return false; }
+        par_buf.clear();
+        if !read_file(f, par_buf) {
+            par_buf.clear();
+            return false;
+        }
+        if par_buf.len < 524288 || par_buf.len > 134217728 {
+            if par_buf.len > 134217728 { par_buf.clear(); }
+            return false;
+        }
+
+        var sl_s: i64[8] = [0; 8];
+        var sl_e: i64[8] = [0; 8];
+        var ns:   i64    = 0;
+        var cur_p: i64 = 0;
+        let n = par_buf.len;
+        for pi in 0..nw {
+            if cur_p >= n { break; }
+            var end_p = n;
+            if pi + 1 < nw {
+                let target = ((pi + 1) * n) / nw;
+                if target > cur_p && target < n {
+                    let nl_off = find_byte(par_buf[target..n], '\n');
+                    end_p = if nl_off >= 0 { target + nl_off + 1 } else { n };
+                } else {
+                    let nl_off = find_byte(par_buf[cur_p..n], '\n');
+                    end_p = if nl_off >= 0 { cur_p + nl_off + 1 } else { n };
+                }
+            }
+            sl_s[ns] = cur_p;
+            sl_e[ns] = end_p;
+            ns += 1;
+            cur_p = end_p;
+        }
+        if ns <= 1 { return false; }
+
+        // Pack read-only scalar vars (after BEGIN/`-v`, excluding accumulators & built-ins).
+        var init_blob: u8[>..] = [];
+        var n_init: i32 = 0;
+        for v in (VAR_RLENGTH + 1)..pr.vn_offs.len {
+            if w_vars[v] == 0 && rt.vars[v].kind != VK_UNINIT { n_init += 1; }
+        }
+        push_i32_le(init_blob, n_init);
+        for v in (VAR_RLENGTH + 1)..pr.vn_offs.len {
+            if w_vars[v] == 0 && rt.vars[v].kind != VK_UNINIT {
+                let cv = rt.vars[v];
+                push_i32_le(init_blob, v as! i32);
+                init_blob.push(cv.kind);
+                init_blob.push(if cv.is_int { 1 } else { 0 });
+                if cv.kind == VK_NUM {
+                    push_i32_le(init_blob, 0);
+                    push_i64_le(init_blob, cv.inum);
+                    push_i64_le(init_blob, float_text::bits_of(cv.num) as! i64);
+                } else {
+                    let sv = awk_str_slice(rt, "", cv);
+                    push_i32_le(init_blob, sv.len as! i32);
+                    init_blob.append(sv);
+                }
+            }
+        }
+        var fs_buf: u8[>..] = [];
+        val_append_str(fs_buf, rt, "", rt.vars[VAR_FS]);
+        let fs_str: const u8[:] = fs_buf[..];
+
+        let reply_to = worker_id();
+        var wids: i64[>..] = [];
+        var pay:  u8[>..]  = [];
+        for k in 1..ns {
+            let tid = thread_spawn(awk_par_worker, reply_to);
+            wids.push(tid);
+            pay.clear();
+            push_i32_le(pay, prog_src.len as! i32);
+            pay.append(prog_src);
+            push_i32_le(pay, fs_str.len as! i32);
+            pay.append(fs_str);
+            push_i32_le(pay, init_blob.len as! i32);
+            pay.append(init_blob[..]);
+            for i in 0..64 { pay.push(w_vars[i]); }
+            for i in 0..64 { pay.push(w_arrs[i]); }
+            pay.append(par_buf[sl_s[k]..sl_e[k]]);
+            let _ = mput(tid, AwkParJobMsg {
+                idx: k, has_end: has_end && (k == ns - 1), payload: copy(pay),
+            });
+        }
+        var pay0: u8[>..] = [];
+        let ok0, nr0 = run_par_monoid_slice(prog_src, fs_str, init_blob[..], w_vars, w_arrs,
+                                            par_buf[sl_s[0]..sl_e[0]], false, pay0);
+        var w_pool: u8[>..] = [];
+        var w_off:  i64[8]  = [0; 8];
+        var w_len:  i64[8]  = [0; 8];
+        var w_nr:   i64[8]  = [0; 8];
+        var all_ok = ok0;
+        w_off[0] = 0;
+        w_len[0] = pay0.len;
+        w_nr[0] = nr0;
+        w_pool.append(pay0[..]);
+        for _ in 1..ns {
+            let msg = mget<AwkParOutMsg>();
+            let k = msg.idx;
+            if !msg.par_ok { all_ok = false; }
+            w_nr[k] = msg.nr;
+            w_off[k] = w_pool.len;
+            w_len[k] = msg.payload.len;
+            w_pool.append(msg.payload[..]);
+        }
+        for tid in wids { thread_wait(tid); }
+        if !all_ok { return false; }
+
+        // Dry-run merge overflow check before mutating `rt` (fail-closed -> sequential fallback!).
+        var var_sums: i64[64] = [0; 64];
+        var var_hit:  u8[64]  = [0; 64];
+        for v in 0..pr.vn_offs.len {
+            if w_vars[v] != 0 && rt.vars[v].kind == VK_NUM {
+                var_sums[v] = rt.vars[v].inum;
+                var_hit[v] = 1;
+            }
+        }
+        var m_rt = AwkRt { .. };
+        for i in 0..rt.arr_used.len {
+            if rt.arr_used[i] == 1 {
+                let aid = rt.arr_ids[i];
+                if aid >= 0 && aid < 64 && w_arrs[aid] != 0 && rt.arr_vals[i].kind == VK_NUM {
+                    let ks = rt.arr_keys_buf[rt.arr_k_offs[i]..rt.arr_k_offs[i] + rt.arr_k_lens[i]];
+                    let ms = arr_slot(m_rt, aid, ks, true);
+                    m_rt.arr_vals[ms] = rt.arr_vals[i];
+                }
+            }
+        }
+        var total_nr: i64 = 0;
+        var last_off: i64 = 0;
+        var last_len: i64 = 0;
+        for k in 0..ns {
+            total_nr += w_nr[k];
+            let p = w_pool[w_off[k]..w_off[k] + w_len[k]];
+            var off: i64 = 0;
+            let lll = read_i32_le(p, off) as i64;
+            off += 4;
+            if k == ns - 1 {
+                last_off = w_off[k] + off;
+                last_len = lll;
+            }
+            off += lll;
+            let n_wv = read_i32_le(p, off) as i64;
+            off += 4;
+            for _ in 0..n_wv {
+                let vid = read_i32_le(p, off);
+                let delta = read_i64_le(p, off + 4);
+                off += 12;
+                let s = var_sums[vid] + delta;
+                if s < -SAFE_INT_MAX || s > SAFE_INT_MAX { return false; }
+                var_sums[vid] = s;
+                var_hit[vid] = 1;
+            }
+            let n_wa = read_i32_le(p, off) as i64;
+            off += 4;
+            for _ in 0..n_wa {
+                let aid = read_i32_le(p, off);
+                let klen = read_i32_le(p, off + 4) as i64;
+                off += 8;
+                let ks = p[off..off + klen];
+                off += klen;
+                let delta = read_i64_le(p, off);
+                off += 8;
+                let ms = arr_slot(m_rt, aid, ks, true);
+                let base = if m_rt.arr_vals[ms].kind == VK_NUM { m_rt.arr_vals[ms].inum } else { 0 };
+                let s = base + delta;
+                if s < -SAFE_INT_MAX || s > SAFE_INT_MAX { return false; }
+                m_rt.arr_vals[ms] = AwkVal { kind: VK_NUM, is_int: true, inum: s, num: s, .. };
+            }
+        }
+
+        // All checks passed: commit merged monoid deltas into `rt`!
+        for v in 0..pr.vn_offs.len {
+            if w_vars[v] != 0 && var_hit[v] != 0 {
+                let s = var_sums[v];
+                rt.vars[v] = AwkVal { kind: VK_NUM, is_int: true, inum: s, num: s, .. };
+            }
+        }
+        for i in 0..m_rt.arr_used.len {
+            if m_rt.arr_used[i] == 1 {
+                let ks = m_rt.arr_keys_buf[m_rt.arr_k_offs[i]..m_rt.arr_k_offs[i] + m_rt.arr_k_lens[i]];
+                let ds = arr_slot(rt, m_rt.arr_ids[i], ks, true);
+                rt.arr_vals[ds] = m_rt.arr_vals[i];
+            }
+        }
+        rt.nr += total_nr;
+        rt.fnr = total_nr;
+        if has_end && total_nr > 0 {
+            rt.last_line.clear();
+            rt.last_line.append(w_pool[last_off..last_off + last_len]);
+        }
+        return true;
     }
 }
 
@@ -2651,38 +3274,7 @@ fn main() {
     }
 
     // Attach inline literal/prefix/suffix prefilters for rules starting with `/regex/`.
-    for ri in 0..pr.rules.len {
-        let rl = pr.rules[ri];
-        if rl.is_begin || rl.is_end || rl.pat_start < 0 { continue; }
-        let ps = rl.pat_start;
-        let pe = rl.pat_end;
-        if pe >= ps + 2 && pr.code[ps].op == OP_LOAD_FLDC && pr.code[ps].a == 0
-           && pr.code[ps + 1].op == OP_MATCH && pr.code[ps + 1].a >= 0 && pr.code[ps + 1].b == 0 {
-            let is_only = pe == ps + 2;
-            let is_and = pe > ps + 4 && pr.code[ps + 2].op == OP_DUP
-                         && pr.code[ps + 3].op == OP_JMP_FALSE && pr.code[ps + 3].a == pe
-                         && pr.code[ps + 4].op == OP_POP;
-            if is_only || is_and {
-                let re_id = pr.code[ps + 1].a;
-                var idx_r: i32 = 0;
-                for re in res {
-                    if idx_r == re_id {
-                        if re.literal.len > 0 && (!re.has_anchors || re.lit_anchor != 0) {
-                            let loff = pr.strs_buf.len as! i32;
-                            pr.strs_buf.append(re.literal);
-                            pr.rules[ri].pf_kind = re.lit_anchor + 1;
-                            pr.rules[ri].pf_only = is_only;
-                            pr.rules[ri].pf_off = loff;
-                            pr.rules[ri].pf_len = re.literal.len as! i32;
-                            if is_and { pr.rules[ri].pat_start = ps + 5; }
-                        }
-                        break;
-                    }
-                    idx_r += 1;
-                }
-            }
-        }
-    }
+    attach_prefilters(pr, res);
 
     var rt = AwkRt { .. };
     rt.vars.resize(pr.vn_offs.len, AwkVal { .. });
@@ -2719,9 +3311,12 @@ fn main() {
     // Re-sync FS in case BEGIN modified FS.
     sync_fs_rt(rt, fs_res);
 
-    // Process input files / stdin in streaming 256 KiB chunks (O(1) Peak RSS on giant files!).
+    // Process input files / stdin in streaming 256 KiB chunks (or parallel @monoid on >= 512 KiB files!).
     if !rt.exiting && (has_main_rules || has_end_rules) {
         if files.len == 0 && (has_main_rules || !is_tty(0)) { files.push("-"); }
+        var par_w_vars: u8[64] = [0; 64];
+        var par_w_arrs: u8[64] = [0; 64];
+        let par_elig = has_main_rules && can_par_monoid(pr, rt, par_w_vars, par_w_arrs);
         var fbuf:  u8[>..] = [];
         var carry: u8[>..] = [];
         for f in files {
@@ -2738,6 +3333,16 @@ fn main() {
                 }
             } else {
                 set_var_str(rt, VAR_FILENAME, f);
+                if par_elig && try_run_file_par_monoid(f, prog_src[..], pr, rt, par_w_vars, par_w_arrs,
+                                                       has_end_rules, fbuf) {
+                    continue;
+                }
+                if fbuf.len > 0 {
+                    // Already read into `fbuf` during parallel float/overflow fallback: execute sequentially!
+                    process_awk_chunk(fbuf[..], pr, rt, res, fs_res, has_end_rules);
+                    fbuf.clear();
+                    continue;
+                }
                 var fh, ok_f = open_file(f, FILE_READ);
                 if !ok_f {
                     let _ = close_file(fh);

@@ -262,6 +262,50 @@ fn unescape_jstr_into(raw_inner: const u8[:], out: u8[>..]&) -> bool {
     return ok;
 }
 
+pure fn fnv1a_jkey(s: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for b in s {
+        h ^= b;
+        h *= 1099511628211;
+    }
+    return h;
+}
+
+fn dedup_obj_scratch(d: JDoc&, mark: i64) {
+    let n_pairs = (d.scratch.len - mark) >> 1;
+    var cap: i64 = 64;
+    while cap < n_pairs * 2 { cap *= 2; }
+    var ht: i32[>..] = [];
+    ht.resize(cap, -1);
+    let mask = (cap - 1) as! u64;
+    var w = mark;
+    var qi = mark;
+    while qi < d.scratch.len {
+        let kid = d.scratch[qi];
+        let vid = d.scratch[qi + 1];
+        let kslice = jdoc_str_slice(d, kid);
+        var slot = (fnv1a_jkey(kslice) & mask) as i64;
+        var replaced = false;
+        while ht[slot] >= 0 {
+            let prev = mark + ht[slot];
+            if jdoc_str_slice(d, d.scratch[prev]) == kslice {
+                d.scratch[prev + 1] = vid;
+                replaced = true;
+                break;
+            }
+            slot = (slot + 1) & (cap - 1);
+        }
+        if !replaced {
+            ht[slot] = (w - mark) as! i32;
+            d.scratch[w] = kid;
+            d.scratch[w + 1] = vid;
+            w += 2;
+        }
+        qi += 2;
+    }
+    d.scratch.resize(w, 0);
+}
+
 // Parses one JSON value from `s[p0..end]` into `JDoc`. Returns `val_id, next_pos` (`val_id < 0` on error).
 recursive fn parse_jval(s: const u8[:], p0: i64, end: i64, d: JDoc&, tmp_s: u8[>..]&) -> i32, i64 {
     let p = skip_ws(s, p0, end);
@@ -310,6 +354,7 @@ recursive fn parse_jval(s: const u8[:], p0: i64, end: i64, d: JDoc&, tmp_s: u8[>
         var cur = skip_ws(s, p + 1, end);
         let mark = d.scratch.len;
         if cur < end && s[cur] == '}' { return jdoc_obj(d, d.scratch[mark..]), cur + 1; }
+        var defer_dedup = false;
         loop {
             cur = skip_ws(s, cur, end);
             if cur >= end || s[cur] != '"' { d.scratch.resize(mark, 0); return -1, cur; }
@@ -327,22 +372,29 @@ recursive fn parse_jval(s: const u8[:], p0: i64, end: i64, d: JDoc&, tmp_s: u8[>
             if cur >= end || s[cur] != ':' { d.scratch.resize(mark, 0); return -1, cur; }
             let vid, np = parse_jval(s, cur + 1, end, d, tmp_s);
             if vid < 0 { d.scratch.resize(mark, 0); return -1, np; }
-            // jq semantics: duplicate key overwrites previous key in place.
-            let kslice = jdoc_str_slice(d, kid);
-            var replaced = false;
-            var qi = mark;
-            while qi < d.scratch.len {
-                if jdoc_str_slice(d, d.scratch[qi]) == kslice {
-                    d.scratch[qi + 1] = vid;
-                    replaced = true;
-                    break;
+            // jq semantics: duplicate key overwrites previous key in place (<=16 linear, >16 O(1) hash dedup at `}`).
+            if !defer_dedup && (d.scratch.len - mark) < 32 {
+                let kslice = jdoc_str_slice(d, kid);
+                var replaced = false;
+                var qi = mark;
+                while qi < d.scratch.len {
+                    if jdoc_str_slice(d, d.scratch[qi]) == kslice {
+                        d.scratch[qi + 1] = vid;
+                        replaced = true;
+                        break;
+                    }
+                    qi += 2;
                 }
-                qi += 2;
+                if !replaced { d.scratch.push(kid); d.scratch.push(vid); }
+            } else {
+                defer_dedup = true;
+                d.scratch.push(kid);
+                d.scratch.push(vid);
             }
-            if !replaced { d.scratch.push(kid); d.scratch.push(vid); }
             cur = skip_ws(s, np, end);
             if cur >= end { d.scratch.resize(mark, 0); return -1, cur; }
             if s[cur] == '}' {
+                if defer_dedup { dedup_obj_scratch(d, mark); }
                 let id = jdoc_obj(d, d.scratch[mark..]);
                 d.scratch.resize(mark, 0);
                 return id, cur + 1;
@@ -2141,6 +2193,52 @@ fn run_fast_ndjson(data: const u8[:], fp: const FastPlan&, opts: JqOpts, out: u8
     return true, any_out, last_tr;
 }
 
+// Ordered parallel NDJSON worker messages (for >= 512 KiB chunks).
+struct NdjsonInitMsg {
+    opts:       JqOpts,
+    filter_src: u8[>..],
+}
+
+struct NdjsonWorkMsg {
+    done:  bool = false,
+    idx:   i64  = 0,
+    chunk: u8[>..],
+}
+
+struct NdjsonOutMsg {
+    idx:     i64  = 0,
+    ok:      bool = false,
+    any_out: bool = false,
+    last_tr: bool = false,
+    out:     u8[>..],
+}
+
+#if TARGET_OS != "wasi" {
+    thread_fn ndjson_worker(reply_to: i64) {
+        let init = mget<NdjsonInitMsg>();
+        var pr = Prog { .. };
+        var qp = QParser { .. };
+        pr.root = qp_parse_pipe(init.filter_src[..], qp, pr);
+        var fp = FastPlan { .. };
+        if !qp.err && pr.root >= 0 { try_compile_fast_plan(pr, init.opts, fp); }
+        var wout: u8[>..] = [];
+        loop {
+            let job = mget<NdjsonWorkMsg>();
+            if job.done { break; }
+            wout.clear();
+            var ok_f = false;
+            var a_f = false;
+            var l_f = false;
+            if fp.mode != FP_NONE {
+                ok_f, a_f, l_f = run_fast_ndjson(job.chunk[..], fp, init.opts, wout);
+            }
+            let _ = mput(reply_to, NdjsonOutMsg {
+                idx: job.idx, ok: ok_f, any_out: a_f, last_tr: l_f, out: copy(wout),
+            });
+        }
+    }
+}
+
 // ---- Main Entry Point --------------------------------------------------------------------
 
 fn print_help() {
@@ -2393,7 +2491,7 @@ fn main() {
     }
 
     for f in files {
-        // Streaming 512 KiB chunked fast path for NDJSON files (O(1) Peak RSS on giant files!).
+        // Streaming chunked fast path for NDJSON files (with ordered parallel workers on >= 512 KiB batches!).
         if f != "-" && fp.mode != FP_NONE {
             var fh, ok_o = open_file(f, FILE_READ);
             if !ok_o {
@@ -2409,8 +2507,13 @@ fn main() {
             var first_chunk = true;
             var flushed_any = false;
             var stream_ok = true;
+            var wids:    i64[>..] = [];
+            var w_pool:  u8[>..]  = [];
+            var main_ob: u8[>..]  = [];
+            let par_nw:  i64      = if TARGET_OS != "wasi" { min(hardware_threads(), 4) } else { 1 };
+            let read_sz: i64      = if par_nw > 1 { 4194304 } else { 524288 };
             loop {
-                let nr = file_read(fh, buf, 524288);
+                let nr = file_read(fh, buf, read_sz);
                 let is_eof = nr <= 0;
                 if is_eof && buf.len == 0 { break; }
                 let bom: i64 = if first_chunk && buf.len >= 3
@@ -2423,8 +2526,93 @@ fn main() {
                 }
                 first_chunk = false;
                 let start_out = out.len;
-                let ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+                var ok_f = false;
+                var a_f = false;
+                var l_f = false;
+
+                #if TARGET_OS != "wasi" {
+                    if par_nw > 1 && cut - bom >= 524288 {
+                        var sl_s: i64[8] = [0; 8];
+                        var sl_e: i64[8] = [0; 8];
+                        var ns:   i64    = 0;
+                        let span = cut - bom;
+                        var cur_p = bom;
+                        for pi in 0..par_nw {
+                            if cur_p >= cut { break; }
+                            var end_p = cut;
+                            if pi + 1 < par_nw {
+                                let target = bom + ((pi + 1) * span) / par_nw;
+                                if target > cur_p && target < cut {
+                                    let nl_off = find_byte(buf[target..cut], '\n');
+                                    end_p = if nl_off >= 0 { target + nl_off + 1 } else { cut };
+                                } else {
+                                    let nl_off = find_byte(buf[cur_p..cut], '\n');
+                                    end_p = if nl_off >= 0 { cur_p + nl_off + 1 } else { cut };
+                                }
+                            }
+                            sl_s[ns] = cur_p;
+                            sl_e[ns] = end_p;
+                            ns += 1;
+                            cur_p = end_p;
+                        }
+                        if ns > 1 {
+                            let reply_to = worker_id();
+                            while wids.len < ns - 1 {
+                                let tid = thread_spawn(ndjson_worker, reply_to);
+                                wids.push(tid);
+                                let _ = mput(tid, NdjsonInitMsg { opts: opts, filter_src: copy(filter_src) });
+                            }
+                            var ch_tmp: u8[>..] = [];
+                            for k in 1..ns {
+                                ch_tmp.clear();
+                                ch_tmp.append(buf[sl_s[k]..sl_e[k]]);
+                                let _ = mput(wids[k - 1], NdjsonWorkMsg {
+                                    done: false, idx: k, chunk: copy(ch_tmp),
+                                });
+                            }
+                            main_ob.clear();
+                            let ok0, a0, l0 = run_fast_ndjson(buf[sl_s[0]..sl_e[0]], fp, opts, main_ob);
+                            w_pool.clear();
+                            var w_off:  i64[8]  = [0; 8];
+                            var w_len:  i64[8]  = [0; 8];
+                            var w_any:  bool[8] = [false; 8];
+                            var w_last: bool[8] = [false; 8];
+                            var all_ok = ok0;
+                            for _ in 1..ns {
+                                let msg = mget<NdjsonOutMsg>();
+                                let k = msg.idx;
+                                w_any[k] = msg.any_out;
+                                w_last[k] = msg.last_tr;
+                                w_off[k] = w_pool.len;
+                                w_len[k] = msg.out.len;
+                                w_pool.append(msg.out[..]);
+                                if !msg.ok { all_ok = false; }
+                            }
+                            if all_ok {
+                                ok_f = true;
+                                out.append(main_ob[..]);
+                                if a0 { a_f = true; l_f = l0; }
+                                for k in 1..ns {
+                                    if w_len[k] > 0 { out.append(w_pool[w_off[k]..w_off[k] + w_len[k]]); }
+                                    if w_any[k] { a_f = true; l_f = w_last[k]; }
+                                }
+                            }
+                        } else {
+                            ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+                        }
+                    } else {
+                        ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+                    }
+                }
+                #if TARGET_OS == "wasi" {
+                    ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+                }
                 if !ok_f {
+                    #if TARGET_OS != "wasi" {
+                        for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
+                        for tid in wids { thread_wait(tid); }
+                        wids.clear();
+                    }
                     if !flushed_any {
                         // Roll back ALL output from this file so general fallback starts cleanly at byte 0.
                         out.resize(file_out_start, 0);
@@ -2455,6 +2643,11 @@ fn main() {
                 buf.clear();
                 if carry.len > 0 { buf.append(carry[..]); }
                 if is_eof { break; }
+            }
+            #if TARGET_OS != "wasi" {
+                for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
+                for tid in wids { thread_wait(tid); }
+                wids.clear();
             }
             let _ = close_file(fh);
             if stream_ok { continue; }

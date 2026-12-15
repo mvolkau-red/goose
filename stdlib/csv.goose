@@ -9,6 +9,7 @@ namespace csv;
 import std;
 import swar;
 import search;
+import vsimd;
 
 // F(fields) for each record of `text`, in order: `fields` holds the
 // record's fields, each a slice into the text, so nothing is copied. A
@@ -79,42 +80,70 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
     return true;
 }
 
-// High-throughput flat-tape CSV scanner (`nietras/Sep` architecture):
-// Scans 64 bytes/iter with inlined 4x `match_byte16`, pre-reserves `popcount(d)`
-// slots per block for direct writes, and uses branchless `swar::prefix_xor64` on quoted blocks.
-fn scan_tape(text: const u8[:], sep: u8, col_ends: u32[>..]&) {
+// 64-byte AVX2/SSE2/NEON separator & newline bitmask pair (shared with `gawk`).
+simd fn scan_delim_nl_64(text: const u8[:], off: i64, sep: u8) -> u64, u64
+requires off >= 0 && off + 64 <= text.len {
+    let v0 = vsimd::load_u8x32(text, off);
+    let v1 = vsimd::load_u8x32(text, off + 32);
+    let vs = vsimd::splat_u8x32(sep);
+    let vn = vsimd::splat_u8x32('\n');
+    let sm = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, vs))
+           | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, vs)) as u64) << 32);
+    let nm = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, vn))
+           | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, vn)) as u64) << 32);
+    return sm, nm;
+}
+
+// High-throughput `Sep`-class AVX2 + `clmul64` flat-tape CSV scanner:
+//   - Single 64-byte load (`2x u8x32`) per block for quotes, separators, and newlines.
+//   - 3-tier cascade: (0) skip empty block; (1a) sep-only unquoted -> `vsimd::mask_to_indices_u32_in`
+//     into stack `tmp[64]` (zero `memset`!); (1b) sep+nl unquoted; (2) quoted -> `vsimd::clmul64`.
+simd fn scan_tape_simd(text: const u8[:], sep: u8, col_ends: u32[>..]&) {
     assert(sep != '"' && sep != '\n' && sep != '\r');
     assert(text.len < 2147483648);
+    let vq = vsimd::splat_u8x32('"');
+    let vs = vsimd::splat_u8x32(sep);
+    let vn = vsimd::splat_u8x32('\n');
+    var tmp: u32[64] = [0; 64];
     var in_quote_carry: u64 = 0;
     var off:            i64 = 0;
     while off + 64 <= text.len {
-        let qm = swar::mask64_byte(text, off, '"');
-        let sm = swar::mask64_byte(text, off, sep);
-        let nm = swar::mask64_byte(text, off, '\n');
-        var real_sep: u64 = 0;
-        var real_nl:  u64 = 0;
-        if (qm | in_quote_carry) == 0 {
-            real_sep = sm;
-            real_nl = nm;
-        } else {
-            let in_q = swar::prefix_xor64(qm) ^ in_quote_carry;
+        let v0 = vsimd::load_u8x32(text, off);
+        let v1 = vsimd::load_u8x32(text, off + 32);
+        let qm = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, vq))
+               | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, vq)) as u64) << 32);
+        let sm = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, vs))
+               | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, vs)) as u64) << 32);
+        let nm = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, vn))
+               | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, vn)) as u64) << 32);
+        if (qm | sm | nm | in_quote_carry) == 0 {
+            off += 64;
+            continue;
+        }
+        let base = off as! u32;
+        var real_sep = sm;
+        var real_nl = nm;
+        if (qm | in_quote_carry) != 0 {
+            let in_q = vsimd::clmul64(qm, 0xFFFFFFFFFFFFFFFF) ^ in_quote_carry;
             in_quote_carry = ((in_q as! i64) >> 63) as! u64;
             real_sep = sm & ~in_q;
             real_nl = nm & ~in_q;
         }
         var d = real_sep | real_nl;
         if d != 0 {
-            let cnt = popcount(d);
-            var w = col_ends.len;
-            col_ends.resize(w + cnt, 0);
-            let base = off as! u32;
-            while d != 0 {
-                let bit = ctz(d);
-                let is_nl = ((real_nl >> (bit as! u64)) & 1) != 0;
-                let end_pos = base + (bit as! u32);
-                col_ends[w] = if is_nl { end_pos | 0x80000000 } else { end_pos };
-                w += 1;
-                d &= d - 1;
+            if real_nl == 0 {
+                let cnt = vsimd::mask_to_indices_u32_in(real_sep, base, tmp[..]);
+                col_ends.append(tmp[..cnt]);
+            } else {
+                var w: i64 = 0;
+                while d != 0 {
+                    let bit = ctz(d);
+                    let flag: u32 = if ((real_nl >> (bit as! u64)) & 1) != 0 { 0x80000000 } else { 0 };
+                    tmp[w] = (base + (bit as! u32)) | flag;
+                    w += 1;
+                    d &= d - 1;
+                }
+                col_ends.append(tmp[..w]);
             }
         }
         off += 64;
@@ -133,6 +162,27 @@ fn scan_tape(text: const u8[:], sep: u8, col_ends: u32[>..]&) {
     if text.len > 0 && text[text.len - 1] != '\n' {
         col_ends.push((text.len as! u32) | 0x80000000);
     }
+}
+
+fn scan_tape(text: const u8[:], sep: u8, col_ends: u32[>..]&) {
+    scan_tape_simd(text, sep, col_ends);
+}
+
+// Fast in-place RFC 4180 doubled-quote (`""` -> `"`) unescaper.
+// Skips clean fields in O(N/32) via SIMD `find_byte`; returns the compacted length.
+fn unescape_in_place(buf: u8[:]) -> i64
+ensures result >= 0 && result <= buf.len {
+    let first = find_byte(buf, '"');
+    if first < 0 { return buf.len; }
+    var r = first;
+    var w = first;
+    while r < buf.len {
+        let c = buf[r];
+        buf[w] = c;
+        w += 1;
+        r += if c == '"' && r + 1 < buf.len && buf[r + 1] == '"' { 2 } else { 1 };
+    }
+    return w;
 }
 
 // Appends `s` as a field: as it is, or quoted with its quotes doubled where

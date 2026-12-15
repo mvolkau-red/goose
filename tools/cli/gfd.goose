@@ -178,10 +178,18 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
     var child_f:  u8[>..] = [];
     var child_r:  u8[>..] = [];
     var mscratch: u8[>..] = [];
+    var open_fds: i64     = 0;
     var count:    i64     = 0;
 
     while stack.len > 0 {
         let task = stack.pop();
+        if task.rule_end == -2 {
+            if task.parent_fd >= 0 {
+                dir_close(task.parent_fd as i64);
+                open_fds -= 1;
+            }
+            continue;
+        }
         if task.rule_end >= 0 {
             gi.rules.resize(task.rule_end, fs::IgnoreRule { .. });
             gi.text.resize(task.full_off, 0);
@@ -194,7 +202,19 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
         pbuf.resize(task.full_off, 0);
 
         raw.clear();
-        if !read_dir_fast(cur_full[..], raw) { continue; }
+        var cur_fd: i64 = -1;
+        if TARGET_OS == "linux" {
+            if task.parent_fd >= 0 && task.name_len > 0 && (task.name_len as i64) <= cur_full.len {
+                cur_fd = dir_openat(task.parent_fd as i64, cur_full[cur_full.len - (task.name_len as i64)..]);
+            } else if open_fds < 48 {
+                cur_fd = dir_open(cur_full[..]);
+            }
+        }
+        let ok_read = if cur_fd >= 0 { read_dir_fast_fd(cur_fd, raw) } else { read_dir_fast(cur_full[..], raw) };
+        if !ok_read {
+            if cur_fd >= 0 { dir_close(cur_fd); }
+            continue;
+        }
         let saved_rules = gi.rules.len as! i32;
         let saved_text = gi.text.len as! i32;
         if wopts.respect_gitignore {
@@ -207,6 +227,17 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
             } else if gi.text.len > saved_text {
                 gi.text.resize(saved_text, 0);
             }
+        }
+
+        var child_pfd: i32 = -1;
+        var fd_sentinel_idx: i64 = -1;
+        if cur_fd >= 0 && open_fds < 48 && (opts.max_depth < 0 || task.depth + 1 < opts.max_depth) {
+            fd_sentinel_idx = stack.len;
+            stack.push(fs::DirTask {
+                full_off: 0, full_len: 0, rel_off: 0, rel_len: 0,
+                depth: 0, rule_end: -2, parent_fd: cur_fd as! i32,
+            });
+            child_pfd = cur_fd as! i32;
         }
 
         let next_depth = task.depth + 1;
@@ -241,8 +272,19 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                     full_off: cf_off, full_len: child_f.len as! i32,
                     rel_off:  cr_off, rel_len: cr_len,
                     depth:    next_depth, rule_end: -1,
+                    parent_fd: child_pfd, name_len: name.len as! i32,
                 });
             }
+        }
+        if fd_sentinel_idx >= 0 {
+            if stack.len == fd_sentinel_idx + 1 {
+                let _ = stack.pop();
+                dir_close(cur_fd);
+            } else {
+                open_fds += 1;
+            }
+        } else if cur_fd >= 0 {
+            dir_close(cur_fd);
         }
     }
     return count;

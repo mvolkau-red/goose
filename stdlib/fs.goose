@@ -680,12 +680,14 @@ fn arena_push(a: PathArena&, kind: u8, path: const u8[:]) {
 }
 
 struct DirTask {
-    full_off: i32,
-    full_len: i32,
-    rel_off:  i32,
-    rel_len:  i32,
-    depth:    i32,
-    rule_end: i32, // marker >= 0 means exit frame (pop rules to `rule_end`)
+    full_off:  i32,
+    full_len:  i32,
+    rel_off:   i32,
+    rel_len:   i32,
+    depth:     i32,
+    rule_end:  i32, // >= 0: pop ignore rules; -2: close `parent_fd`; -1: normal dir task
+    parent_fd: i32 = -1,
+    name_len:  i32 = 0,
 }
 
 // Decodes the next non-filtered `<kind><name>\0` entry from `read_dir_fast` output `raw`.
@@ -738,10 +740,18 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
     var scratch:  u8[>..] = [];
     var child_f:  u8[>..] = [];
     var child_r:  u8[>..] = [];
+    var open_fds: i64     = 0;
 
     var first_dir = true;
     while stack.len > 0 {
         let task = stack.pop();
+        if task.rule_end == -2 {
+            if task.parent_fd >= 0 {
+                dir_close(task.parent_fd);
+                open_fds -= 1;
+            }
+            continue;
+        }
         if task.rule_end >= 0 {
             gi.rules.resize(task.rule_end, IgnoreRule { .. });
             gi.text.resize(task.full_off, 0);
@@ -757,7 +767,17 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
         pbuf.resize(task.full_off, 0);
 
         raw.clear();
-        if !read_dir_fast(cur_full[..], raw) {
+        var cur_fd: i64 = -1;
+        if TARGET_OS == "linux" {
+            if task.parent_fd >= 0 && task.name_len > 0 && task.name_len <= cur_full.len {
+                cur_fd = dir_openat(task.parent_fd, cur_full[cur_full.len - task.name_len..]);
+            } else if open_fds < 48 {
+                cur_fd = dir_open(cur_full[..]);
+            }
+        }
+        let ok_read = if cur_fd >= 0 { read_dir_fast_fd(cur_fd, raw) } else { read_dir_fast(cur_full[..], raw) };
+        if !ok_read {
+            if cur_fd >= 0 { dir_close(cur_fd); }
             if is_root_dir { return false; }
             continue;
         }
@@ -777,6 +797,17 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
             } else if gi.text.len > saved_text {
                 gi.text.resize(saved_text, 0);
             }
+        }
+        // Keep `cur_fd` open across immediate children (up to 48 open FDs) for O(1) `openat` chaining!
+        var child_pfd: i32 = -1;
+        var fd_sentinel_idx: i64 = -1;
+        if cur_fd >= 0 && open_fds < 48 && (opts.max_depth < 0 || task.depth + 1 < opts.max_depth) {
+            fd_sentinel_idx = stack.len;
+            stack.push(DirTask {
+                full_off: 0, full_len: 0, rel_off: 0, rel_len: 0,
+                depth: 0, rule_end: -2, parent_fd: cur_fd as! i32,
+            });
+            child_pfd = cur_fd as! i32;
         }
         let next_depth = task.depth + 1;
         var pos: i64 = 0;
@@ -806,12 +837,14 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
                     let cr_off = pbuf.len as! i32;
                     pbuf.append(child_r[..]);
                     stack.push(DirTask {
-                        full_off: cf_off,
-                        full_len: child_f.len as! i32,
-                        rel_off:  cr_off,
-                        rel_len:  child_r.len as! i32,
-                        depth:    next_depth,
-                        rule_end: -1,
+                        full_off:  cf_off,
+                        full_len:  child_f.len as! i32,
+                        rel_off:   cr_off,
+                        rel_len:   child_r.len as! i32,
+                        depth:     next_depth,
+                        rule_end:  -1,
+                        parent_fd: child_pfd,
+                        name_len:  name.len as! i32,
                     });
                 }
             } else if kind == 'f' {
@@ -827,6 +860,16 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
                     out.push(0);
                 }
             }
+        }
+        if fd_sentinel_idx >= 0 {
+            if stack.len == fd_sentinel_idx + 1 {
+                let _ = stack.pop();
+                dir_close(cur_fd);
+            } else {
+                open_fds += 1;
+            }
+        } else if cur_fd >= 0 {
+            dir_close(cur_fd);
         }
     }
     return true;

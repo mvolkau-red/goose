@@ -1,7 +1,7 @@
 // Pure-Goose high-speed parallel grep (`ggrep`, Phase 32B — vs ripgrep / ugrep / bgrep).
 // 0 C deps, 0 unsafe, AVX2 literal prefilter + premultiplied DFA + O(N*M) anchored PikeVM +
 // in-process `.zst` / `.gz` / `.lz4` (frame incl. dependent blocks + raw) + `--json` output.
-import std, os, fs, regex, zstd, gzip, lz4, json;
+import std, os, fs, regex, zstd, gzip, lz4, json, vsimd;
 
 const MAX_DECOMP_BYTES: i64 = 268435456;
 
@@ -260,16 +260,8 @@ fn try_decompress(path: const u8[:], fbuf: const u8[:], dbuf: u8[>..]&) -> bool 
     return false;
 }
 
-pure fn count_newlines(s: const u8[:]) -> i64 {
-    var n: i64 = 0;
-    var p: i64 = 0;
-    while p < s.len {
-        let hit = find_byte(s[p..], '\n');
-        if hit < 0 { break; }
-        n += 1;
-        p += hit + 1;
-    }
-    return n;
+fn count_newlines(s: const u8[:]) -> i64 {
+    return vsimd::count_byte(s, '\n');
 }
 
 pure fn find_line_start(data: const u8[:], pos: i64) -> i64 {
@@ -686,9 +678,17 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
     var child_f:    u8[>..] = [];
     var child_r:    u8[>..] = [];
     var total_hits: i64     = 0;
+    var open_fds:   i64     = 0;
 
     while stack.len > 0 {
         let task = stack.pop();
+        if task.rule_end == -2 {
+            if task.parent_fd >= 0 {
+                dir_close(task.parent_fd);
+                open_fds -= 1;
+            }
+            continue;
+        }
         if task.rule_end >= 0 {
             gi.rules.resize(task.rule_end, fs::IgnoreRule { .. });
             gi.text.resize(task.full_off, 0);
@@ -701,7 +701,19 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
         pbuf.resize(task.full_off, 0);
 
         raw.clear();
-        if !read_dir_fast(cur_full[..], raw) { continue; }
+        var cur_fd: i64 = -1;
+        if TARGET_OS == "linux" {
+            if task.parent_fd >= 0 && task.name_len > 0 && task.name_len <= cur_full.len {
+                cur_fd = dir_openat(task.parent_fd, cur_full[cur_full.len - task.name_len..]);
+            } else if open_fds < 48 {
+                cur_fd = dir_open(cur_full[..]);
+            }
+        }
+        let ok_read = if cur_fd >= 0 { read_dir_fast_fd(cur_fd, raw) } else { read_dir_fast(cur_full[..], raw) };
+        if !ok_read {
+            if cur_fd >= 0 { dir_close(cur_fd); }
+            continue;
+        }
         let saved_rules = gi.rules.len as! i32;
         let saved_text = gi.text.len as! i32;
         if wopts.respect_gitignore {
@@ -714,6 +726,16 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
             } else if gi.text.len > saved_text {
                 gi.text.resize(saved_text, 0);
             }
+        }
+        var child_pfd: i32 = -1;
+        var fd_sentinel_idx: i64 = -1;
+        if cur_fd >= 0 && open_fds < 48 && (opts.max_depth < 0 || task.depth + 1 < opts.max_depth) {
+            fd_sentinel_idx = stack.len;
+            stack.push(fs::DirTask {
+                full_off: 0, full_len: 0, rel_off: 0, rel_len: 0,
+                depth: 0, rule_end: -2, parent_fd: cur_fd as! i32,
+            });
+            child_pfd = cur_fd as! i32;
         }
 
         let next_depth = task.depth + 1;
@@ -739,15 +761,26 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
                     let cr_off = pbuf.len as! i32;
                     pbuf.append(child_r[..]);
                     stack.push(fs::DirTask {
-                        full_off: cf_off, full_len: child_f.len as! i32,
-                        rel_off:  cr_off, rel_len: child_r.len as! i32,
-                        depth:    next_depth, rule_end: -1,
+                        full_off:  cf_off, full_len: child_f.len as! i32,
+                        rel_off:   cr_off, rel_len: child_r.len as! i32,
+                        depth:     next_depth, rule_end: -1,
+                        parent_fd: child_pfd, name_len: name.len as! i32,
                     });
                 }
             } else if kind == 'f' {
                 if glob_accepts(gf, child_r[..], name) {
                     total_hits += process_file(child_f[..], opts, re, needle, fbuf, dbuf, out);
                 }
+            }
+        }
+        if cur_fd >= 0 {
+            if fd_sentinel_idx >= 0 && stack.len == fd_sentinel_idx + 1 {
+                let _ = stack.pop();
+                dir_close(cur_fd);
+            } else if fd_sentinel_idx >= 0 {
+                open_fds += 1;
+            } else {
+                dir_close(cur_fd);
             }
         }
     }

@@ -2198,18 +2198,37 @@ fn each_split<F>(s: u8[:], sep: u8[:]) {
 }
 
 // Yields each line of `s` (splitting on LF or CRLF, omitting a trailing empty line after a final LF).
+// Persistent 64-byte SIMD bitmask scanner (`SimdSharp` style via 4x `match_byte16`):
+// drains every newline in a 64B block with `ctz`/`blsr` before loading the next block.
 fn each_line<F>(s: const u8[:]) {
     var start: i64 = 0;
+    var blk:   i64 = 0;
+    while blk + 64 <= s.len {
+        var m: u64 = match_byte16(s, blk, '\n')
+                   | ((match_byte16(s, blk + 16, '\n') as u64) << 16)
+                   | ((match_byte16(s, blk + 32, '\n') as u64) << 32)
+                   | ((match_byte16(s, blk + 48, '\n') as u64) << 48);
+        while m != 0 {
+            let nl = blk + ctz(m);
+            let end = if nl > start && s[nl - 1] == '\r' { nl - 1 } else { nl };
+            F(s[start..end]);
+            start = nl + 1;
+            m &= m - 1;
+        }
+        blk += 64;
+    }
+    var scan = if blk > start { blk } else { start };
     while start < s.len {
-        let i = find_byte(s[start..], '\n');
+        let i = find_byte(s[scan..], '\n');
         if i < 0 {
             F(s[start..]);
             return;
         }
-        var end = start + i;
-        if end > start && s[end - 1] == '\r' { end -= 1; }
+        let nl = scan + i;
+        let end = if nl > start && s[nl - 1] == '\r' { nl - 1 } else { nl };
         F(s[start..end]);
-        start += i + 1;
+        start = nl + 1;
+        scan = start;
     }
 }
 

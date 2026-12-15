@@ -629,6 +629,12 @@ GS_API uint8_t gs_os_list_dir_kinds(sl_u8 path, gs_rref out);
 GS_API uint8_t gs_os_read_dir_fast(sl_u8 path, gs_rref out);
 GS_API uint8_t gs_os_read_dir_du(sl_u8 path, gs_rref dirs_out, int64_t *bytes_out,
                                  int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
+GS_API int64_t gs_os_dir_open(sl_u8 path);
+GS_API int64_t gs_os_dir_openat(int64_t parent_fd, sl_u8 name);
+GS_API void    gs_os_dir_close(int64_t fd);
+GS_API uint8_t gs_os_read_dir_fast_fd(int64_t fd, gs_rref out);
+GS_API uint8_t gs_os_read_dir_du_fd(int64_t fd, gs_rref dirs_out, int64_t *bytes_out,
+                                    int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
 GS_API uint8_t gs_os_temp_dir(gs_rref out);
 GS_API uint8_t gs_os_cwd(gs_rref out);
 GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t timeout_ms,
