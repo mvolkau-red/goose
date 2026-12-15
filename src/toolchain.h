@@ -198,7 +198,7 @@ inline bool PathExists(const string &path) {
     return filesystem::exists(filesystem::path(path), ec);
 }
 
-// RenamePath, WriteFileMakingDirs, and WriteFileAtomic are defined in utils.h.
+// RenamePath, WriteFileChecked, WriteFileMakingDirs, and WriteFileAtomic are defined in utils.h.
 
 // Writes `text` to `path` unless the file holds it already, so that its
 // modification time, which a build tool goes by, moves only with its

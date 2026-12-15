@@ -1016,11 +1016,22 @@ GOOSE_IMPL int RunFormat(const vector<string> &args) {
                     res.internal.c_str());
         }
     };
+    auto output_status = [](int code) {
+        if (fflush(stdout) == EOF || ferror(stdout)) {
+            fprintf(stderr, "cannot write standard output\n");
+            return 2;
+        }
+        return code;
+    };
     if (paths.empty()) {
         SetBinaryStdio();
         string in;
         char buf[65536];
         for (size_t n; (n = fread(buf, 1, sizeof buf, stdin)) > 0;) in.append(buf, n);
+        if (ferror(stdin)) {
+            fprintf(stderr, "cannot read standard input\n");
+            return 2;
+        }
         auto res = Format(in, "<stdin>", verify);
         if (!res.ok) {
             report("<stdin>", res);
@@ -1030,10 +1041,10 @@ GOOSE_IMPL int RunFormat(const vector<string> &args) {
         if (check) {
             if (res.text == in) return 0;
             printf("<stdin>\n");
-            return 1;
+            return output_status(1);
         }
         fwrite(res.text.data(), 1, res.text.size(), stdout);
-        return 0;
+        return output_status(0);
     }
     auto code = 0;
     vector<string> files;
@@ -1086,7 +1097,7 @@ GOOSE_IMPL int RunFormat(const vector<string> &args) {
         }
     }
     if (verify) printf("goose format --verify: %d file(s) verified, %d skipped\n", verified, skipped);
-    return code;
+    return output_status(code);
 }
 
 }  // namespace goose

@@ -1425,12 +1425,20 @@ GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, int64_t
    Every x86-64 CPU has SSE2, so the comparisons test blocks of 16 bytes
    without any dispatch. The tables take SSSE3's pshufb, which the CPU is
    asked for as the runtime starts, and a search where either set is of kind
-   5 tests both by their tables. Every AArch64 CPU has NEON, whose TBL does
-   the same lookups, so there both tests run without dispatch. NEON has no
-   movemask: a block's result is narrowed to 4 bits a byte (shrn), which
-   gives one 64-bit word with a nibble for each byte, in order. Without
+   5 tests both by their tables. Where the CPU has AVX2 and the operating
+   system saves its registers, which the runtime also asks as it starts, a
+   search over 32 positions or more tests blocks of 32 bytes instead, by
+   the same comparisons and tables (vpshufb looks up each 16-byte half in a
+   copy of the table), from the loops the 16-byte search is written with.
+   clang and gcc build those loops for AVX2 by a target attribute on their
+   functions alone, and MSVC builds AVX2 intrinsics in any function, so the
+   rest of the program is built for the target as before.
+   Every AArch64 CPU has NEON, whose TBL does the same lookups, so there
+   both tests run without dispatch. NEON has no movemask: a block's result
+   is narrowed to 4 bits a byte (shrn), which gives one 64-bit word with a
+   nibble for each byte, in order. Without
    SSSE3 a search by the tables, and on other targets (and big-endian
-   AArch64, and MSVC for ARM64), under TinyCC (which has no intrinsics), or
+   AArch64), under TinyCC (which has no intrinsics), or
    over fewer than 16 positions, every search, tests one byte at a time, a
    single byte by memchr. No load reaches past the range: its last part is
    tested as the range's last whole block, with the positions before it,
@@ -1482,19 +1490,35 @@ static void gs_hw_ensure_init(void);
 #else
 #include <cpuid.h>
 #endif
+#ifndef _M_ARM64EC
+#define GS_SCAN_AVX2 1
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 /* clang and gcc compile pshufb/vpshufb only into a function that asks for them. */
 #define GS_SSSE3 __attribute__((target("ssse3")))
+#define GS_SSSE3_INLINE GS_SSSE3 GS_INLINE
 #define GS_AVX2  __attribute__((target("avx2")))
+#define GS_AVX2_INLINE GS_AVX2 GS_INLINE
+#define GS_AVX2_END() ((void)0)
 #define GS_SSE42 __attribute__((target("sse4.2")))
 #define GS_CRC_PCLMUL __attribute__((target("sse4.2,pclmul")))
+#define GS_CRC_PCLMUL_INLINE GS_CRC_PCLMUL GS_INLINE
 #define gs_ctz32(x) __builtin_ctz(x)
 #elif defined(_MSC_VER)
-/* Prevent MSVC /O2 from inlining and hoisting SSSE3/AVX2 instructions above CPUID guards. */
+/* Prevent MSVC /O2 from inlining outer dispatch targets and hoisting SSSE3/AVX2
+   above CPUID guards; inner helpers stay plain GS_INLINE to avoid C4714 conflicts. */
 #define GS_SSSE3 __declspec(noinline)
+#define GS_SSSE3_INLINE GS_INLINE
 #define GS_AVX2  __declspec(noinline)
+#define GS_AVX2_INLINE GS_INLINE
+#ifdef GS_SCAN_AVX2
+#define GS_AVX2_END() _mm256_zeroupper()
+#else
+#define GS_AVX2_END() ((void)0)
+#endif
 #define GS_SSE42 __declspec(noinline)
 #define GS_CRC_PCLMUL __declspec(noinline)
+#define GS_CRC_PCLMUL_INLINE GS_INLINE
 static int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
@@ -1502,9 +1526,13 @@ static int gs_ctz32(unsigned x) {
 }
 #else
 #define GS_SSSE3
+#define GS_SSSE3_INLINE GS_INLINE
 #define GS_AVX2
+#define GS_AVX2_INLINE GS_INLINE
+#define GS_AVX2_END() ((void)0)
 #define GS_SSE42
 #define GS_CRC_PCLMUL
+#define GS_CRC_PCLMUL_INLINE GS_INLINE
 static int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
@@ -1519,27 +1547,32 @@ static int gs_cpu_pclmul;
 
 static void gs_scan_init(void) {
 #ifdef _WIN32
-    int r[4], r7[4];
-    __cpuid(r, 0);
-    int maxleaf = r[0];
+    int r[4];
     __cpuid(r, 1);
     gs_cpu_ssse3 = (r[2] >> 9) & 1;
     gs_cpu_sse42 = (r[2] >> 20) & 1;
     gs_cpu_pclmul = (r[2] >> 1) & 1;
     gs_cpu_avx2 = 0;
-    if (maxleaf >= 7 && (((unsigned)r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
+#ifdef GS_SCAN_AVX2
+    {
+        int r0[4], r7[4];
+        __cpuid(r0, 0);
+        if (gs_cpu_ssse3 && r0[0] >= 7 &&
+            (((unsigned)r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
 #if defined(_MSC_VER) && !defined(__clang__)
-        uint32_t xlo = (uint32_t)_xgetbv(0);
+            uint32_t xlo = (uint32_t)_xgetbv(0);
 #else
-        uint32_t xlo, xhi;
-        __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
-        (void)xhi;
+            uint32_t xlo, xhi;
+            __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+            (void)xhi;
 #endif
-        if ((xlo & 6u) == 6u) {
-            __cpuidex(r7, 7, 0);
-            gs_cpu_avx2 = (r7[1] >> 5) & 1;
+            if ((xlo & 6u) == 6u) {
+                __cpuidex(r7, 7, 0);
+                gs_cpu_avx2 = (r7[1] >> 5) & 1;
+            }
         }
     }
+#endif
 #else
     unsigned a = 0, b = 0, c = 0, d = 0;
     int has_leaf1 = __get_cpuid(1, &a, &b, &c, &d);
@@ -1547,7 +1580,8 @@ static void gs_scan_init(void) {
     gs_cpu_sse42 = has_leaf1 && ((c >> 20) & 1);
     gs_cpu_pclmul = has_leaf1 && ((c >> 1) & 1);
     gs_cpu_avx2 = 0;
-    if (has_leaf1 && __get_cpuid_max(0, 0) >= 7 &&
+#ifdef GS_SCAN_AVX2
+    if (gs_cpu_ssse3 && has_leaf1 && __get_cpuid_max(0, 0) >= 7 &&
         ((c & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
         uint32_t xlo, xhi;
         __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
@@ -1555,6 +1589,7 @@ static void gs_scan_init(void) {
         if ((xlo & 6u) == 6u && __get_cpuid_count(7, 0, &a, &b, &c, &d))
             gs_cpu_avx2 = (b >> 5) & 1;
     }
+#endif
 #endif
 }
 
@@ -1598,7 +1633,7 @@ static GS_INLINE __m128i gs_bsm_test(const gs_bsm *m, int k, __m128i x) {
 /* The same by the tables: pshufb looks up lo[x & 15] where x < 128 and
    hi[x & 15] where not (it gives 0 for an index with its top bit set), and
    the bit for x's bits 4 to 6, which the entry has or not. */
-static GS_SSSE3 GS_INLINE __m128i gs_bsm_tables(const gs_bsm *m, __m128i x) {
+static GS_SSSE3_INLINE __m128i gs_bsm_tables(const gs_bsm *m, __m128i x) {
     __m128i lo = _mm_shuffle_epi8(m->a, x);
     __m128i hi = _mm_shuffle_epi8(m->b, _mm_xor_si128(x, _mm_set1_epi8(-128)));
     __m128i bit = _mm_shuffle_epi8(m->c, _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi8(7)));
@@ -1615,6 +1650,49 @@ typedef unsigned gs_bmask;
 #define GS_BMASK16(v) ((uint32_t)_mm_movemask_epi8(v))
 #define GS_BMASK_DROP(m, k) ((m) >> (k))
 #define GS_BMASK_FIRST(m) gs_ctz32(m)
+
+#ifdef GS_SCAN_AVX2
+/* The same tests on 32 bytes: a set's registers hold its 16-byte ones
+   twice, which for the tables is a copy for each half's lookups. */
+typedef struct { __m256i a, b, c, flip; } gs_bsm32;
+
+static GS_AVX2_INLINE void gs_bsm32_init(gs_bsm32 *m, const gs_byteset *s, int tables) {
+    gs_bsm h;
+    gs_bsm_init(&h, s, tables);
+    m->a = _mm256_broadcastsi128_si256(h.a);
+    m->b = _mm256_broadcastsi128_si256(h.b);
+    m->c = _mm256_broadcastsi128_si256(h.c);
+    m->flip = _mm256_broadcastsi128_si256(h.flip);
+}
+
+static GS_AVX2_INLINE __m256i gs_bsm32_test(const gs_bsm32 *m, int k, __m256i x) {
+    __m256i r, t;
+    if (k == 1) {
+        r = _mm256_cmpeq_epi8(x, m->a);
+    } else if (k == 2) {
+        r = _mm256_or_si256(_mm256_cmpeq_epi8(x, m->a), _mm256_cmpeq_epi8(x, m->b));
+    } else if (k == 3) {
+        r = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(x, m->a), _mm256_cmpeq_epi8(x, m->b)),
+                            _mm256_cmpeq_epi8(x, m->c));
+    } else {
+        t = _mm256_sub_epi8(x, m->a);
+        r = _mm256_cmpeq_epi8(_mm256_min_epu8(t, m->b), t);
+    }
+    return _mm256_xor_si256(r, m->flip);
+}
+
+static GS_AVX2_INLINE __m256i gs_bsm32_tables(const gs_bsm32 *m, __m256i x) {
+    __m256i lo = _mm256_shuffle_epi8(m->a, x);
+    __m256i hi = _mm256_shuffle_epi8(m->b, _mm256_xor_si256(x, _mm256_set1_epi8((char)0x80)));
+    __m256i bit =
+        _mm256_shuffle_epi8(m->c, _mm256_and_si256(_mm256_srli_epi16(x, 4), _mm256_set1_epi8(7)));
+    return _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_or_si256(lo, hi), bit), bit);
+}
+
+#define GS_LOAD32(q) _mm256_loadu_si256((const __m256i *)(q))
+#define GS_AND32(x, y) _mm256_and_si256(x, y)
+#define GS_BMASK32(v) ((unsigned)_mm256_movemask_epi8(v))
+#endif
 
 #elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN) && \
     (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
@@ -1698,32 +1776,35 @@ static void gs_scan_init(void) {}
 #endif
 
 #if defined(GS_SCAN_SSE2) || defined(GS_SCAN_NEON)
-/* The block loop of a search over n >= 16 positions for the bytes TEST
-   finds in a block. */
-#define GS_ANY_LOOP(TEST)                                                              \
+/* The block loop of a search over n >= W positions for the bytes TEST
+   finds in a block of W bytes, which LOAD loads and MASK turns into a
+   gs_bmask. */
+#define GS_ANY_LOOP_W(TEST, W, LOAD, MASK)                                             \
     int64_t i = 0;                                                                     \
     gs_bmask k;                                                                        \
-    for (; i + 16 <= n; i += 16) {                                                     \
-        k = GS_BMASK(TEST(GS_LOAD(p + i)));                                            \
+    for (; i + (W) <= n; i += (W)) {                                                   \
+        k = MASK(TEST(LOAD(p + i)));                                                   \
         if (k) return i + GS_BMASK_FIRST(k);                                           \
     }                                                                                  \
     if (i == n) return -1;                                                             \
-    k = GS_BMASK_DROP(GS_BMASK(TEST(GS_LOAD(p + n - 16))), 16 - (n - i));              \
+    k = GS_BMASK_DROP(MASK(TEST(LOAD(p + n - (W)))), (W) - (n - i));                   \
     return k ? i + GS_BMASK_FIRST(k) : -1;
 
-/* The same over np >= 16 positions for two sets, d bytes apart. */
-#define GS_PAIR_LOOP(TESTA, TESTB)                                                     \
+/* The same over np >= W positions for two sets, d bytes apart. */
+#define GS_PAIR_LOOP_W(TESTA, TESTB, W, LOAD, MASK, AND)                               \
     int64_t i = 0;                                                                     \
     gs_bmask k;                                                                        \
-    for (; i + 16 <= np; i += 16) {                                                    \
-        k = GS_BMASK(GS_AND(TESTA(GS_LOAD(p + i)), TESTB(GS_LOAD(p + i + d))));        \
+    for (; i + (W) <= np; i += (W)) {                                                  \
+        k = MASK(AND(TESTA(LOAD(p + i)), TESTB(LOAD(p + i + d))));                     \
         if (k) return i + GS_BMASK_FIRST(k);                                           \
     }                                                                                  \
     if (i == np) return -1;                                                            \
-    k = GS_BMASK_DROP(GS_BMASK(GS_AND(TESTA(GS_LOAD(p + np - 16)),                     \
-                                      TESTB(GS_LOAD(p + np - 16 + d)))),               \
-                      16 - (np - i));                                                  \
+    k = GS_BMASK_DROP(MASK(AND(TESTA(LOAD(p + np - (W))), TESTB(LOAD(p + np - (W) + d)))), \
+                      (W) - (np - i));                                                 \
     return k ? i + GS_BMASK_FIRST(k) : -1;
+
+#define GS_ANY_LOOP(TEST) GS_ANY_LOOP_W(TEST, 16, GS_LOAD, GS_BMASK)
+#define GS_PAIR_LOOP(TESTA, TESTB) GS_PAIR_LOOP_W(TESTA, TESTB, 16, GS_LOAD, GS_BMASK, GS_AND)
 
 #define GS_TEST_S(x) gs_bsm_test(&ms, ks, x)
 #define GS_TEST_A(x) gs_bsm_test(&ma, ka, x)
@@ -1771,7 +1852,8 @@ static int64_t gs_scan_any_blocks(const uint8_t *p, int64_t n, const gs_byteset 
 }
 
 #define GS_PAIR_CASE(ka, kb) \
-    case (ka) * 4 + (kb): return gs_scan_pair_k(p, np, a, d, b, ka, kb);
+    case (ka) * 4 + (kb): return GS_PAIR_K(p, np, a, d, b, ka, kb);
+#define GS_PAIR_K gs_scan_pair_k
 
 static int64_t gs_scan_pair_blocks(const uint8_t *p, int64_t np, const gs_byteset *a, int64_t d,
                                    const gs_byteset *b) {
@@ -1783,6 +1865,7 @@ static int64_t gs_scan_pair_blocks(const uint8_t *p, int64_t np, const gs_bytese
         default: return gs_scan_pair_k(p, np, a, d, b, 4, 4);
     }
 }
+#undef GS_PAIR_K
 
 static GS_INLINE uint64_t gs_scan_mask64_k(const uint8_t *p, const gs_byteset *s, int ks) {
     gs_bsm m;
@@ -1804,63 +1887,6 @@ static GS_SSSE3 uint64_t gs_scan_mask64_tables(const uint8_t *p, const gs_bytese
     return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
 }
 
-static GS_AVX2 uint64_t gs_scan_mask64_tables_avx2(const uint8_t *p, const gs_byteset *s) {
-    __m256i vlo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)s->lo));
-    __m256i vhi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)s->hi));
-    __m256i vbit = _mm256_broadcastsi128_si256(
-        _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128));
-    __m256i v80 = _mm256_set1_epi8(-128);
-    __m256i v07 = _mm256_set1_epi8(7);
-    __m256i x0 = _mm256_loadu_si256((const __m256i *)p);
-    __m256i x1 = _mm256_loadu_si256((const __m256i *)(p + 32));
-    __m256i r0, r1;
-    {
-        __m256i lo = _mm256_shuffle_epi8(vlo, x0);
-        __m256i hi = _mm256_shuffle_epi8(vhi, _mm256_xor_si256(x0, v80));
-        __m256i bit = _mm256_shuffle_epi8(vbit, _mm256_and_si256(_mm256_srli_epi16(x0, 4), v07));
-        r0 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_or_si256(lo, hi), bit), bit);
-    }
-    {
-        __m256i lo = _mm256_shuffle_epi8(vlo, x1);
-        __m256i hi = _mm256_shuffle_epi8(vhi, _mm256_xor_si256(x1, v80));
-        __m256i bit = _mm256_shuffle_epi8(vbit, _mm256_and_si256(_mm256_srli_epi16(x1, 4), v07));
-        r1 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_or_si256(lo, hi), bit), bit);
-    }
-    uint64_t m0 = (uint32_t)_mm256_movemask_epi8(r0);
-    uint64_t m1 = (uint32_t)_mm256_movemask_epi8(r1);
-    return m0 | (m1 << 32);
-}
-
-static GS_AVX2 uint64_t gs_scan_mask64_blocks_avx2(const uint8_t *p, const gs_byteset *s) {
-    __m256i va = _mm256_set1_epi8((char)s->bytes[0]);
-    __m256i vb = _mm256_set1_epi8((char)s->bytes[1]);
-    __m256i vc = _mm256_set1_epi8((char)s->bytes[2]);
-    __m256i vflip = s->invert ? _mm256_set1_epi8(-1) : _mm256_setzero_si256();
-    __m256i x0 = _mm256_loadu_si256((const __m256i *)p);
-    __m256i x1 = _mm256_loadu_si256((const __m256i *)(p + 32));
-    __m256i r0, r1;
-    if (s->kind == 1) {
-        r0 = _mm256_cmpeq_epi8(x0, va);
-        r1 = _mm256_cmpeq_epi8(x1, va);
-    } else if (s->kind == 2) {
-        r0 = _mm256_or_si256(_mm256_cmpeq_epi8(x0, va), _mm256_cmpeq_epi8(x0, vb));
-        r1 = _mm256_or_si256(_mm256_cmpeq_epi8(x1, va), _mm256_cmpeq_epi8(x1, vb));
-    } else if (s->kind == 3) {
-        r0 = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(x0, va), _mm256_cmpeq_epi8(x0, vb)),
-                             _mm256_cmpeq_epi8(x0, vc));
-        r1 = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(x1, va), _mm256_cmpeq_epi8(x1, vb)),
-                             _mm256_cmpeq_epi8(x1, vc));
-    } else {
-        __m256i t0 = _mm256_sub_epi8(x0, va);
-        __m256i t1 = _mm256_sub_epi8(x1, va);
-        r0 = _mm256_cmpeq_epi8(_mm256_min_epu8(t0, vb), t0);
-        r1 = _mm256_cmpeq_epi8(_mm256_min_epu8(t1, vb), t1);
-    }
-    uint64_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_xor_si256(r0, vflip));
-    uint64_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_xor_si256(r1, vflip));
-    return m0 | (m1 << 32);
-}
-
 static uint64_t gs_scan_mask64_blocks(const uint8_t *p, const gs_byteset *s) {
     switch (s->kind) {
         case 1: return gs_scan_mask64_k(p, s, 1);
@@ -1869,12 +1895,105 @@ static uint64_t gs_scan_mask64_blocks(const uint8_t *p, const gs_byteset *s) {
         default: return gs_scan_mask64_k(p, s, 4);
     }
 }
+
+#ifdef GS_SCAN_AVX2
+static GS_AVX2 uint64_t gs_scan_mask64_tables_avx2(const uint8_t *p, const gs_byteset *s) {
+    gs_bsm32 m;
+    gs_bsm32_init(&m, s, 1);
+    uint64_t m0 = (uint64_t)GS_BMASK32(gs_bsm32_tables(&m, GS_LOAD32(p)));
+    uint64_t m1 = (uint64_t)GS_BMASK32(gs_bsm32_tables(&m, GS_LOAD32(p + 32)));
+    return m0 | (m1 << 32);
+}
+
+static GS_AVX2_INLINE uint64_t gs_scan_mask64_k32(const uint8_t *p, const gs_byteset *s, int ks) {
+    gs_bsm32 m;
+    gs_bsm32_init(&m, s, 0);
+    uint64_t m0 = (uint64_t)GS_BMASK32(gs_bsm32_test(&m, ks, GS_LOAD32(p)));
+    uint64_t m1 = (uint64_t)GS_BMASK32(gs_bsm32_test(&m, ks, GS_LOAD32(p + 32)));
+    return m0 | (m1 << 32);
+}
+
+static GS_AVX2 uint64_t gs_scan_mask64_blocks_avx2(const uint8_t *p, const gs_byteset *s) {
+    switch (s->kind) {
+        case 1: return gs_scan_mask64_k32(p, s, 1);
+        case 2: return gs_scan_mask64_k32(p, s, 2);
+        case 3: return gs_scan_mask64_k32(p, s, 3);
+        default: return gs_scan_mask64_k32(p, s, 4);
+    }
+}
+
+/* The 32-byte search, for n or np >= 32 on a CPU with AVX2. */
+#define GS_TEST32_S(x) gs_bsm32_test(&ms, ks, x)
+#define GS_TEST32_A(x) gs_bsm32_test(&ma, ka, x)
+#define GS_TEST32_B(x) gs_bsm32_test(&mb, kb, x)
+#define GS_TABLES32_S(x) gs_bsm32_tables(&ms, x)
+#define GS_TABLES32_A(x) gs_bsm32_tables(&ma, x)
+#define GS_TABLES32_B(x) gs_bsm32_tables(&mb, x)
+
+static GS_AVX2_INLINE int64_t gs_scan_any_k32(const uint8_t *p, int64_t n, const gs_byteset *s,
+                                              int ks) {
+    gs_bsm32 ms;
+    gs_bsm32_init(&ms, s, 0);
+    GS_ANY_LOOP_W(GS_TEST32_S, 32, GS_LOAD32, GS_BMASK32)
+}
+
+static GS_AVX2 int64_t gs_scan_any_tables32(const uint8_t *p, int64_t n, const gs_byteset *s) {
+    gs_bsm32 ms;
+    gs_bsm32_init(&ms, s, 1);
+    GS_ANY_LOOP_W(GS_TABLES32_S, 32, GS_LOAD32, GS_BMASK32)
+}
+
+static GS_AVX2_INLINE int64_t gs_scan_pair_k32(const uint8_t *p, int64_t np, const gs_byteset *a,
+                                               int64_t d, const gs_byteset *b, int ka, int kb) {
+    gs_bsm32 ma, mb;
+    gs_bsm32_init(&ma, a, 0);
+    gs_bsm32_init(&mb, b, 0);
+    GS_PAIR_LOOP_W(GS_TEST32_A, GS_TEST32_B, 32, GS_LOAD32, GS_BMASK32, GS_AND32)
+}
+
+static GS_AVX2 int64_t gs_scan_pair_tables32(const uint8_t *p, int64_t np, const gs_byteset *a,
+                                             int64_t d, const gs_byteset *b) {
+    gs_bsm32 ma, mb;
+    gs_bsm32_init(&ma, a, 1);
+    gs_bsm32_init(&mb, b, 1);
+    GS_PAIR_LOOP_W(GS_TABLES32_A, GS_TABLES32_B, 32, GS_LOAD32, GS_BMASK32, GS_AND32)
+}
+
+static GS_AVX2 int64_t gs_scan_any_blocks32(const uint8_t *p, int64_t n, const gs_byteset *s) {
+    switch (s->kind) {
+        case 1: return gs_scan_any_k32(p, n, s, 1);
+        case 2: return gs_scan_any_k32(p, n, s, 2);
+        case 3: return gs_scan_any_k32(p, n, s, 3);
+        default: return gs_scan_any_k32(p, n, s, 4);
+    }
+}
+
+#define GS_PAIR_K gs_scan_pair_k32
+static GS_AVX2 int64_t gs_scan_pair_blocks32(const uint8_t *p, int64_t np, const gs_byteset *a,
+                                             int64_t d, const gs_byteset *b) {
+    switch (a->kind * 4 + b->kind) {
+        GS_PAIR_CASE(1, 1) GS_PAIR_CASE(1, 2) GS_PAIR_CASE(1, 3) GS_PAIR_CASE(1, 4)
+        GS_PAIR_CASE(2, 1) GS_PAIR_CASE(2, 2) GS_PAIR_CASE(2, 3) GS_PAIR_CASE(2, 4)
+        GS_PAIR_CASE(3, 1) GS_PAIR_CASE(3, 2) GS_PAIR_CASE(3, 3) GS_PAIR_CASE(3, 4)
+        GS_PAIR_CASE(4, 1) GS_PAIR_CASE(4, 2) GS_PAIR_CASE(4, 3)
+        default: return gs_scan_pair_k32(p, np, a, d, b, 4, 4);
+    }
+}
+#undef GS_PAIR_K
+#endif
 #endif
 
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set) {
     const gs_byteset *s = (const gs_byteset *)set;
     if (n <= 0) return -1;
     if (s->kind == 0) return s->invert ? 0 : -1;
+#ifdef GS_SCAN_AVX2
+    if (n >= 32 && gs_cpu_avx2) {
+        int64_t r = s->kind != 5 ? gs_scan_any_blocks32(p, n, s) : gs_scan_any_tables32(p, n, s);
+        GS_AVX2_END();
+        return r;
+    }
+#endif
 #ifdef GS_SCAN_SSE2
     if (n >= 16 && s->kind != 5) return gs_scan_any_blocks(p, n, s);
     if (n >= 16 && gs_cpu_ssse3) return gs_scan_any_tables(p, n, s);
@@ -1894,8 +2013,15 @@ GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set) {
     }
 #ifdef GS_SCAN_SSE2
     if (n == 64) {
-        if (s->kind != 5) return gs_cpu_avx2 ? gs_scan_mask64_blocks_avx2(p, s) : gs_scan_mask64_blocks(p, s);
-        if (gs_cpu_avx2) return gs_scan_mask64_tables_avx2(p, s);
+#ifdef GS_SCAN_AVX2
+        if (gs_cpu_avx2) {
+            uint64_t r = s->kind != 5 ? gs_scan_mask64_blocks_avx2(p, s)
+                                      : gs_scan_mask64_tables_avx2(p, s);
+            GS_AVX2_END();
+            return r;
+        }
+#endif
+        if (s->kind != 5) return gs_scan_mask64_blocks(p, s);
         if (gs_cpu_ssse3) return gs_scan_mask64_tables(p, s);
     }
 #elif defined(GS_SCAN_NEON)
@@ -1917,6 +2043,14 @@ GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t 
     /* A set of every byte leaves a search for the other. */
     if (sa->kind == 0) return sa->invert ? gs_scan_any(p + d, np, sb) : -1;
     if (sb->kind == 0) return sb->invert ? gs_scan_any(p, np, sa) : -1;
+#ifdef GS_SCAN_AVX2
+    if (np >= 32 && gs_cpu_avx2) {
+        int64_t r = sa->kind != 5 && sb->kind != 5 ? gs_scan_pair_blocks32(p, np, sa, d, sb)
+                                                   : gs_scan_pair_tables32(p, np, sa, d, sb);
+        GS_AVX2_END();
+        return r;
+    }
+#endif
 #ifdef GS_SCAN_SSE2
     if (np >= 16 && sa->kind != 5 && sb->kind != 5) return gs_scan_pair_blocks(p, np, sa, d, sb);
     if (np >= 16 && gs_cpu_ssse3) return gs_scan_pair_tables(p, np, sa, d, sb);
@@ -2566,11 +2700,7 @@ static GS_SSE42 uint32_t gs_crc32c_sse42_1way(uint32_t crc, const uint8_t *p, in
     return (uint32_t)c;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-static GS_CRC_PCLMUL GS_INLINE uint64_t gs_crc32c_3way_block(
-#else
-static GS_INLINE uint64_t gs_crc32c_3way_block(
-#endif
+static GS_CRC_PCLMUL_INLINE uint64_t gs_crc32c_3way_block(
     uint64_t c0, const uint8_t *p, int blk, uint64_t k_long, uint64_t k_short) {
     uint64_t c1 = 0, c2 = 0;
     const uint8_t *p1 = p + blk, *p2 = p + 2 * blk;
@@ -2661,6 +2791,7 @@ static GS_CRC_PCLMUL uint32_t gs_crc32_ieee_pclmul(uint32_t crc, const uint8_t *
     return (n > 0) ? gs_crc32_sw_tbl(gs_crc32_ieee_tbl, res, p, n) : res;
 }
 
+#ifdef GS_SCAN_AVX2
 static GS_AVX2 void gs_copy_nt_avx2(uint8_t *dst, const uint8_t *src, int64_t n) {
     uintptr_t mis = (-(uintptr_t)dst) & 31u;
     if (mis) {
@@ -2691,6 +2822,7 @@ static GS_AVX2 void gs_copy_nt_avx2(uint8_t *dst, const uint8_t *src, int64_t n)
     _mm_sfence();
     if (n > 0) memcpy(dst, src, (size_t)n);
 }
+#endif
 
 static void gs_copy_nt_sse2(uint8_t *dst, const uint8_t *src, int64_t n) {
     uintptr_t mis = (-(uintptr_t)dst) & 15u;
@@ -2792,10 +2924,13 @@ GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n) {
         return;
     }
 #if defined(GS_SCAN_SSE2)
+#ifdef GS_SCAN_AVX2
     if (gs_cpu_avx2) {
         gs_copy_nt_avx2(dst, src, n);
+        GS_AVX2_END();
         return;
     }
+#endif
     gs_copy_nt_sse2(dst, src, n);
 #else
     memcpy(dst, src, (size_t)n);

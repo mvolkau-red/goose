@@ -4,11 +4,11 @@
 
 #include <limits.h>
 #include <time.h>
+#include <sys/stat.h>
 #ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #if !defined(__wasi__) && !defined(__wasm__)
 #include <dlfcn.h>
@@ -20,10 +20,8 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__linux__)
 #include <sys/random.h>
-#endif
-#ifdef __linux__
 #include <sys/resource.h>
 #ifndef __TINYC__
 #include <sys/syscall.h>
@@ -157,29 +155,83 @@ static FILE *gs_os_open_read(sl_u8 path) {
     return gs_os_fopen(p, "rb");
 }
 
-/* Appends up to max bytes directly into the builder's virtual-memory stack
-   (zero-copy read-file-direct). Starts with a 4 KiB chunk (ramping up to 64 KiB)
-   so small files don't probe/commit 64 KiB ahead on Windows VEH, and stops on short reads. */
-static int64_t gs_os_read_stream(FILE *f, int64_t max, gs_rref out) {
-    int64_t len = out.hdr->len;
-    uint8_t *top = out.stk->top;
+/* A size hint from the open file, not its path. A zero-size regular file
+   can still yield bytes (procfs), and a file can shrink or grow while read,
+   so this is never used as an end-of-file test. */
+static int64_t gs_os_regular_size(FILE *f) {
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_fstat64(_fileno(f), &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return 0;
+#else
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+#endif
+    return st.st_size > 0 ? (int64_t)st.st_size : 0;
+}
+
+/* Read a known-size part straight into the builder's unused data stack.
+   A kernel read cannot rely on Goose's userspace fault handler: stay
+   entirely inside the usable region (not its guard gap), and on Windows
+   commit each destination chunk explicitly. If the hint won't fit, or
+   committing it fails, leave the rest to the ordinary buffered path,
+   which reports a stack overflow only if bytes really overrun the stack. */
+static int64_t gs_os_read_direct(FILE *f, int64_t max, gs_rref out) {
+    gs_region *region = NULL;
+    for (long i = 0; i < gs_nregions; i++) {
+        if (gs_regions[i].stack == out.stk) {
+            region = &gs_regions[i];
+            break;
+        }
+    }
+    if (!region) return 0;
+    uintptr_t used = (uintptr_t)out.stk->top - (uintptr_t)region->base;
+    if (used > region->usable || (uint64_t)max > region->usable - used) return 0;
     int64_t got = 0;
-    size_t chunk = 4096;
     while (got < max) {
         int64_t left = max - got;
-        size_t want = left < (int64_t)chunk ? (size_t)left : chunk;
+        size_t want = left < (1 << 20) ? (size_t)left : (1u << 20);
 #ifdef _WIN32
-        volatile uint8_t *vp = (volatile uint8_t *)out.stk->top;
-        for (size_t off = 0; off < want; off += 4096) vp[off] = 0;
-        vp[want - 1] = 0;
+        uintptr_t at = (uintptr_t)out.stk->top, page = gs_page_size;
+        uintptr_t start = at / page * page;
+        size_t span = (size_t)((at - start + want + page - 1) / page * page);
+        /* There may be decommitted pages below the commit mark after a
+           trim, so commit this range even when it is below the mark. */
+        if (!VirtualAlloc((void *)start, span, MEM_COMMIT, PAGE_READWRITE)) break;
+        if (start + span > (uintptr_t)region->committed)
+            region->committed = (uint8_t *)(start + span);
 #endif
         size_t n = fread(out.stk->top, 1, want, f);
-        if (n == 0) break;
         out.stk->top += n;
         out.hdr->len += (int64_t)n;
         got += (int64_t)n;
         if (n < want) break;
-        if (chunk < 65536) chunk *= 4;
+    }
+    return got;
+}
+
+/* Appends up to max bytes from offset. On a read error, roll back the
+   builder. Read the first chunk the old way: small reads pay no extra
+   stat or region lookup, and streams with no useful size keep working. */
+static int64_t gs_os_read_stream(FILE *f, int64_t offset, int64_t max, gs_rref out) {
+    int64_t len = out.hdr->len;
+    uint8_t *top = out.stk->top;
+    uint8_t buf[65536];
+    int64_t got = 0;
+    while (got < max) {
+        int64_t left = max - got;
+        size_t want = left < (int64_t)sizeof buf ? (size_t)left : sizeof buf;
+        size_t n = fread(buf, 1, want, f);
+        if (n == 0) break;
+        gs_bld_append(out, buf, (int64_t)n);
+        got += (int64_t)n;
+        if (got == (int64_t)sizeof buf && n == sizeof buf && got < max) {
+            int64_t size = gs_os_regular_size(f);
+            if (size > offset && size - offset > got) {
+                int64_t rest = size - offset - got;
+                if (rest > max - got) rest = max - got;
+                got += gs_os_read_direct(f, rest, out);
+            }
+        }
     }
     if (ferror(f)) {
         out.hdr->len = len;
@@ -193,7 +245,7 @@ static int64_t gs_os_read_stream(FILE *f, int64_t max, gs_rref out) {
 GS_API uint8_t gs_os_read_file(sl_u8 path, gs_rref out) {
     FILE *f = gs_os_open_read(path);
     if (!f) return 0;
-    int64_t got = gs_os_read_stream(f, INT64_MAX, out);
+    int64_t got = gs_os_read_stream(f, 0, INT64_MAX, out);
     fclose(f);
     return got >= 0;
 }
@@ -208,7 +260,7 @@ GS_API int64_t gs_os_read_file_range(sl_u8 path, int64_t offset, int64_t max, gs
     off_t pos = (off_t)offset;
     int seek_ok = (int64_t)pos == offset && fseeko(f, pos, SEEK_SET) == 0;
 #endif
-    int64_t got = seek_ok ? gs_os_read_stream(f, max, out) : -1;
+    int64_t got = seek_ok ? gs_os_read_stream(f, offset, max, out) : -1;
     fclose(f);
     return got;
 }
@@ -1286,7 +1338,14 @@ GS_API int64_t gs_os_file_open(sl_u8 path, int64_t mode) {
 
 GS_API int64_t gs_os_file_read(int64_t h, gs_rref out, int64_t max) {
     if (!h || max < 0) return -1;
-    return gs_os_read_stream((FILE *)(uintptr_t)h, max, out);
+    FILE *f = (FILE *)(uintptr_t)h;
+#ifdef _WIN32
+    int64_t off = _ftelli64(f);
+#else
+    int64_t off = (int64_t)ftello(f);
+#endif
+    if (off < 0) off = INT64_MAX;
+    return gs_os_read_stream(f, off, max, out);
 }
 
 GS_API int64_t gs_os_file_write(int64_t h, sl_u8 data) {
@@ -1999,7 +2058,7 @@ GS_API uint32_t gs_jit_match_high_bit16(sl_u8 s, int64_t i) {
     return gs_match_high_bit16(s, i);
 }
 
-#ifdef GS_SCAN_SSE2
+#ifdef GS_SCAN_AVX2
 static GS_AVX2 int64_t gs_html_escape_scan_avx2(const uint8_t *p, int64_t n, int64_t *pos_out) {
     __m256i vlt = _mm256_set1_epi8('<');
     __m256i vgt = _mm256_set1_epi8('>');
@@ -2026,9 +2085,10 @@ static GS_AVX2 int64_t gs_html_escape_scan_avx2(const uint8_t *p, int64_t n, int
 GS_API int64_t gs_html_escape_scan(sl_u8 s) {
     const uint8_t *p = s.data;
     int64_t n = s.len, i = 0;
-#ifdef GS_SCAN_SSE2
+#ifdef GS_SCAN_AVX2
     if (n >= 32 && gs_cpu_avx2) {
         int64_t r = gs_html_escape_scan_avx2(p, n, &i);
+        GS_AVX2_END();
         if (r >= 0) return r;
     }
 #endif
@@ -2123,7 +2183,7 @@ GS_API void gs_lut16(sl_u8 lut, sl_u8 idx, sl_u8 out) {
 
 /* 2x16-byte nibble-LUT byte-class scanner (32B AVX2 `vpshufb` / 16B SSSE3 `pshufb` / NEON / scalar).
    Returns index of first byte `b` in `s` where `(lo[b & 15] & hi[b >> 4]) != 0`, or -1. */
-#ifdef GS_SCAN_SSE2
+#ifdef GS_SCAN_AVX2
 static GS_AVX2 int64_t gs_nibble_find32_avx2(const uint8_t *lo, const uint8_t *hi,
                                              const uint8_t *p, int64_t n, int64_t *pos_out) {
     __m256i vlo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lo));
@@ -2142,6 +2202,8 @@ static GS_AVX2 int64_t gs_nibble_find32_avx2(const uint8_t *lo, const uint8_t *h
     *pos_out = i;
     return -1;
 }
+#endif
+#ifdef GS_SCAN_SSE2
 static GS_SSSE3 int64_t gs_nibble_find16_ssse3(const uint8_t *lo, const uint8_t *hi,
                                                const uint8_t *p, int64_t n, int64_t i, int64_t *pos_out) {
     __m128i vlo = _mm_loadu_si128((const __m128i *)lo);
@@ -2163,11 +2225,14 @@ static GS_SSSE3 int64_t gs_nibble_find16_ssse3(const uint8_t *lo, const uint8_t 
 GS_API int64_t gs_nibble_find16(sl_u8 lo, sl_u8 hi, sl_u8 s) {
     if (lo.len < 16 || hi.len < 16) return -1;
     int64_t i = 0;
-#ifdef GS_SCAN_SSE2
+#ifdef GS_SCAN_AVX2
     if (s.len >= 32 && gs_cpu_avx2) {
         int64_t r = gs_nibble_find32_avx2(lo.data, hi.data, s.data, s.len, &i);
+        GS_AVX2_END();
         if (r >= 0) return r;
     }
+#endif
+#ifdef GS_SCAN_SSE2
     if (i + 16 <= s.len && gs_cpu_ssse3) {
         int64_t r = gs_nibble_find16_ssse3(lo.data, hi.data, s.data, s.len, i, &i);
         if (r >= 0) return r;
@@ -2576,7 +2641,8 @@ GS_API void gs_os_sleep_ms(int64_t ms) {
    and later, what Go and Rust use), else RtlGenRandom (advapi32.dll's
    SystemFunction036), each looked up when first needed, so that a program
    links no library beyond the runtime's (TinyCC's .def files list neither).
-   Elsewhere getentropy(3), 256 bytes a call, else /dev/urandom. */
+   Apple: arc4random_buf(3), which never fails; the iOS SDK declares no
+   getentropy. Elsewhere getentropy(3), 256 bytes a call, else /dev/urandom. */
 #ifdef _WIN32
 typedef BOOL (WINAPI *gs_os_process_prng)(PBYTE, SIZE_T);
 typedef BOOLEAN (WINAPI *gs_os_rtl_gen_random)(PVOID, ULONG);
@@ -2617,22 +2683,30 @@ static int gs_os_entropy(uint8_t *p, size_t n) {
     }
     return 1;
 }
+#elif defined(__APPLE__)
+static int gs_os_entropy(uint8_t *p, size_t n) {
+    arc4random_buf(p, n);
+    return 1;
+}
 #else
 static int gs_os_entropy(uint8_t *p, size_t n) {
     size_t done = 0;
-    /* Bionic declares getentropy from API 28 on, and Android targets
-       before that see nothing to declare: their kernels from 3.17 have
-       the getrandom syscall the call is built on, but the /dev/urandom
-       read below answers every question it does. */
 #if !defined(__ANDROID__) || !defined(__ANDROID_API__) || __ANDROID_API__ >= 28
+    /* getentropy waits until the kernel's generator is seeded. When it
+       fails (a kernel before Linux 3.17, or a sandbox that denies
+       getrandom) there is no fallback: early in boot /dev/urandom answers
+       before the generator is seeded (random(4)), and those bytes could
+       become a key or a nonce. */
     while (done < n) {
         size_t part = n - done > 256 ? 256 : n - done;
-        if (getentropy(p + done, part) != 0) break;
+        if (getentropy(p + done, part) != 0) return 0;
         done += part;
     }
-    if (done == n) return 1;
-#endif
-    /* No getentropy (ENOSYS: a kernel before Linux 3.17): the device. */
+    return 1;
+#else
+    /* Bionic declares getentropy from API 28 on, and Android targets
+       before that see nothing to declare. An app starts long after boot,
+       when the generator behind /dev/urandom has been seeded. */
     FILE *f = fopen("/dev/urandom", "rb");
     if (!f) return 0;
     while (done < n) {
@@ -2642,6 +2716,7 @@ static int gs_os_entropy(uint8_t *p, size_t n) {
     }
     fclose(f);
     return done == n;
+#endif
 }
 #endif
 

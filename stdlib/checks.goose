@@ -428,6 +428,7 @@ pure fn is_sim_allowed_extern(cname: const u8[:]) -> bool {
     if cname == "gs_find_any" || cname == "gs_byte_mask64" || cname == "gs_byte_set_pair" { return true; }
     if cname == "frexp" || cname == "ldexp" || cname == "gs_f64_digits" || cname == "gs_lut16" { return true; }
     if cname == "gs_copy_nt" || cname == "gs_atomic_load_u64" || cname == "gs_atomic_store_u64" { return true; }
+    if cname == "gs_store_le32" || cname == "gs_store_le64" { return true; }
     if starts_with(cname, "gs_slice_pool_") || starts_with(cname, "gs_ct_") { return true; }
     return false;
 }

@@ -3605,6 +3605,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
                     rv->name = p.name;
                     rv->depth = ra.depth;
                     rv->classfrom = argvals ? (*argvals)[i].Root() : nullptr;
+                    if (pt->kind == TY_REF) rv->classpointee = pt->ref->sub;
                     rv->poolclass = true;
                     rv->classpool = ra.pool;
                     rv->growshrink = ra.growshrink;
