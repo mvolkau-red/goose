@@ -637,9 +637,16 @@ GOOSE_IMPL void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const 
         versions[lv] = Unique(cat(name, "_simd", lv));
         names.push_back(versions[lv]);
         Append(code, "#if GS_SIMD >= ", lv,
-               "\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE fused\nGS_SIMD_TARGET", lv,
+               "\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE fused"
+               "\n#undef GS_SIMD_AVX2_MODE\n#define GS_SIMD_AVX2_MODE GS_SIMD_HW_MODE"
+               "\n#undef GS_SIMD_PCLMUL_MODE\n#define GS_SIMD_PCLMUL_MODE GS_SIMD_HW_MODE"
+               "\n#undef GS_SIMD_BMI2_MODE\n#define GS_SIMD_BMI2_MODE GS_SIMD_HW_MODE"
+               "\nGS_SIMD_TARGET", lv,
                " static ", sattr, ret, " ", versions[lv], "(", params, ") {\n", fnbody,
-               "}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE GS_MUL_ADD_BASE\n#endif\n");
+               "}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE GS_MUL_ADD_BASE"
+               "\n#undef GS_SIMD_AVX2_MODE\n#define GS_SIMD_AVX2_MODE GS_SIMD_AVX2_BASE"
+               "\n#undef GS_SIMD_PCLMUL_MODE\n#define GS_SIMD_PCLMUL_MODE GS_SIMD_PCLMUL_BASE"
+               "\n#undef GS_SIMD_BMI2_MODE\n#define GS_SIMD_BMI2_MODE GS_SIMD_BMI2_BASE\n#endif\n");
     }
     Append(code, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n",
            "#if GS_SIMD >= 1\n    switch (gs_simd_level()) {\n");

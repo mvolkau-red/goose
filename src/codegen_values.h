@@ -1971,14 +1971,21 @@ GOOSE_IMPL string CodeGen::GenRangeEq(TypeExpr *elem, const string &ae, const st
 GOOSE_IMPL void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const string &l,
                                      const string &r, const string &dst,
                                      bool lscalar, bool rscalar) {
-    FltStorage fs = FS_F64;
+    VecElem ve = VE_F64;
     int64_t n = 0;
-    const char *o = op == T_PLUS || op == T_PLUSEQ   ? " + "
+    const char *o = op == T_PLUS || op == T_PLUSEQ     ? " + "
                     : op == T_MINUS || op == T_MINUSEQ ? " - "
-                    : op == T_MUL || op == T_MULEQ   ? " * "
-                    : op == T_DIV || op == T_DIVEQ   ? " / "
-                                                     : nullptr;
-    bool vec = o && VecShape(t, fs, n);
+                    : op == T_MUL || op == T_MULEQ     ? " * "
+                    : op == T_DIV || op == T_DIVEQ     ? " / "
+                    : op == T_BITAND || op == T_ANDEQ  ? " & "
+                    : op == T_BITOR || op == T_OREQ    ? " | "
+                    : op == T_XOR || op == T_XOREQ     ? " ^ "
+                                                       : nullptr;
+    bool isbit = op == T_BITAND || op == T_ANDEQ || op == T_BITOR || op == T_OREQ ||
+                 op == T_XOR || op == T_XOREQ;
+    bool isdiv = op == T_DIV || op == T_DIVEQ;
+    bool vec = o && VecShape(t, ve, n) &&
+               ((ve == VE_F32 || ve == VE_F64) ? !isbit : !isdiv);
     // Where the C compiler has vector extensions, one vector operation
     // (GS_VEC, runtime.h); the members below otherwise.
     if (vec) {
@@ -1986,9 +1993,9 @@ GOOSE_IMPL void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const
         // so that the member-by-member form doesn't pay for them; both are
         // read before dst, which may be one of them, is written.
         L("#if GS_VEC");
-        auto a = VecOperand(t, fs, l, lscalar);
-        auto b = VecOperand(t, fs, r, rscalar);
-        auto vt = VecType(fs, n);
+        auto a = VecOperand(t, ve, l, lscalar);
+        auto b = VecOperand(t, ve, r, rscalar);
+        auto vt = VecType(ve, n);
         L("GS_VST(", vt, ", &(", dst, "), ", VecLoad(vt, n, a, lscalar), o,
           VecLoad(vt, n, b, rscalar), ");");
         L("#else");
@@ -1996,27 +2003,30 @@ GOOSE_IMPL void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const
     GenElemwiseLeaves(t, dst, [&](TypeExpr *tt, const string &path) {
         auto a = cat("(", l, ")", lscalar ? string() : path);
         auto c = cat("(", r, ")", rscalar ? string() : path);
+        if (isbit) return cat("(", IntCT(tt->intstorage), ")(", a, o, c, ")");
         return ArithX(op, tt, a, c, line, false, a, c);
     });
     if (vec) L("#endif");
 }
 
-// Elementwise negation (§6.1), member by member as above: member i of the
-// result reads only member i of the operand. As a vector where it can be.
+// Elementwise negation or bitwise complement (§6.1), member by member or as one vector.
 GOOSE_IMPL void CodeGen::GenElemwiseNegInto(TypeExpr *t, Line line, const string &x,
-                                        const string &dst) {
-    FltStorage fs = FS_F64;
+                                        const string &dst, bool bitnot) {
+    VecElem ve = VE_F64;
     int64_t n = 0;
-    bool vec = VecShape(t, fs, n);
+    bool vec = VecShape(t, ve, n) &&
+               (bitnot ? (ve == VE_U8 || ve == VE_U32 || ve == VE_U64)
+                       : (ve == VE_F32 || ve == VE_F64));
     if (vec) {
         L("#if GS_VEC");
-        auto a = VecOperand(t, fs, x, false);
-        auto vt = VecType(fs, n);
-        L("GS_VST(", vt, ", &(", dst, "), -", VecLoad(vt, n, a, false), ");");
+        auto a = VecOperand(t, ve, x, false);
+        auto vt = VecType(ve, n);
+        L("GS_VST(", vt, ", &(", dst, "), ", bitnot ? "~" : "-", VecLoad(vt, n, a, false), ");");
         L("#else");
     }
     GenElemwiseLeaves(t, dst, [&](TypeExpr *tt, const string &path) {
         auto a = cat("(", x, ")", path);
+        if (bitnot) return cat("(", IntCT(tt->intstorage), ")(~(", a, "))");
         if (tt->kind == TY_FLT) return cat("(-", a, ")");
         return cat("gs_neg_", IntSfx(tt->intstorage), "(", a,
                    OvfLocArgs(tt->intstorage, line), ")");
@@ -2024,23 +2034,33 @@ GOOSE_IMPL void CodeGen::GenElemwiseNegInto(TypeExpr *t, Line line, const string
     if (vec) L("#endif");
 }
 
-// Whether t is all floats of one width, 2, 4, 8 or 16 of them in 16, 32 or
-// 64 bytes with no padding: a value GS_VEC can compute on as one vector.
-GOOSE_IMPL bool CodeGen::VecShape(TypeExpr *t, FltStorage &fs, int64_t &n) {
+// Whether t is all floats (f32/f64) or unsigned ints (u8/u32/u64) of one width
+// with exact 16, 32 or 64 bytes and no padding: a value GS_VEC can compute on as one vector.
+GOOSE_IMPL bool CodeGen::VecShape(TypeExpr *t, VecElem &ve, int64_t &n) {
     n = 0;
-    // Anything past 64 bytes is too big for a vector, however it nests:
-    // reject it before visiting its leaves.
     if (FixedSize(t) > 64) return false;
-    int sto = -1;
+    int kind = -1;
     bool ok = true;
     function<void(TypeExpr *)> rec = [&](TypeExpr *tt) {
         if (!ok) return;
         switch (tt->kind) {
-            case TY_FLT:
-                if (sto < 0) sto = tt->fltstorage;
-                else if (sto != tt->fltstorage) ok = false;
+            case TY_FLT: {
+                int k = tt->fltstorage == FS_F32 ? VE_F32 : VE_F64;
+                if (kind < 0) kind = k;
+                else if (kind != k) ok = false;
                 if (++n > 16) ok = false;
                 return;
+            }
+            case TY_INT: {
+                int k = tt->intstorage == IS_U8 ? VE_U8
+                      : tt->intstorage == IS_U32 ? VE_U32
+                      : tt->intstorage == IS_U64 ? VE_U64 : -1;
+                if (k < 0) { ok = false; return; }
+                if (kind < 0) kind = k;
+                else if (kind != k) ok = false;
+                if (++n > 32) ok = false;
+                return;
+            }
             case TY_STRUCT: {
                 auto si = SI(tt);
                 for (size_t i = 0; i < si->st->fields.size(); i++)
@@ -2048,29 +2068,38 @@ GOOSE_IMPL bool CodeGen::VecShape(TypeExpr *t, FltStorage &fs, int64_t &n) {
                 return;
             }
             case TY_ARRAY:
-                if (tt->arr->akind != A_FIXED || ArrSize(tt->arr) > 16) { ok = false; return; }
+                if (tt->arr->akind != A_FIXED || ArrSize(tt->arr) > 32) { ok = false; return; }
                 for (int64_t i = 0; i < ArrSize(tt->arr); i++) rec(tt->arr->sub);
                 return;
             default: ok = false; return;
         }
     };
     rec(t);
-    if (!ok || sto < 0 || (n != 2 && n != 4 && n != 8 && n != 16)) return false;
-    fs = (FltStorage)sto;
-    auto bytes = n * (fs == FS_F32 ? 4 : 8);
-    return (bytes == 16 || bytes == 32 || bytes == 64) && FixedSize(t) == bytes;
+    if (!ok || kind < 0) return false;
+    ve = (VecElem)kind;
+    int64_t elem_sz = ve == VE_U8 ? 1 : (ve == VE_F32 || ve == VE_U32) ? 4 : 8;
+    int64_t bytes = n * elem_sz;
+    bool valid_n = (ve == VE_F32 && (n == 4 || n == 8 || n == 16)) ||
+                   (ve == VE_F64 && (n == 2 || n == 4 || n == 8)) ||
+                   (ve == VE_U8 && (n == 16 || n == 32)) ||
+                   (ve == VE_U32 && (n == 4 || n == 8)) ||
+                   (ve == VE_U64 && (n == 2 || n == 4));
+    return valid_n && FixedSize(t) == bytes;
 }
 
-GOOSE_IMPL string CodeGen::VecType(FltStorage fs, int64_t n) {
-    return cat("gs_v", FltStorageName(fs), "_", n);
+GOOSE_IMPL string CodeGen::VecType(VecElem ve, int64_t n) {
+    const char *nm = ve == VE_F32 ? "f32" : ve == VE_F64 ? "f64"
+                   : ve == VE_U8  ? "u8"  : ve == VE_U32 ? "u32" : "u64";
+    return cat("gs_v", nm, "_", n);
 }
 
 // An operand of a vector operation in a new temp: a scalar of the lanes'
 // type, or a value of type t.
-GOOSE_IMPL string CodeGen::VecOperand(TypeExpr *t, FltStorage fs, const string &x, bool scalar) {
+GOOSE_IMPL string CodeGen::VecOperand(TypeExpr *t, VecElem ve, const string &x, bool scalar) {
     auto v = T();
     if (scalar) {
-        auto ect = fs == FS_F32 ? "float" : "double";
+        const char *ect = ve == VE_F32 ? "float" : ve == VE_F64 ? "double"
+                        : ve == VE_U8  ? "uint8_t" : ve == VE_U32 ? "uint32_t" : "uint64_t";
         L(ect, " ", v, " = (", ect, ")(", x, ");");
     } else {
         L(CT(t), " ", v, " = ", x, ";");

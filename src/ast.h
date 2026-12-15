@@ -1713,6 +1713,9 @@ NODE(ForLoop)
     int stripk = 0;
     vector<Binary *> lanemods;
     bool sumred = false;
+    FnSpec *monoid_fn = nullptr;     // Stage 35A: Z3-proved @monoid / @associative 4x CPU ILP loop
+    bool monoid_rhs_first = false;   // true if acc = combine(term, acc)
+    bool monoid_debug_trap = false;  // true if combiner can trap under GS_DEBUG (signed ovf/shift)
     BCE_MARK
     // `simd for`: the iterations are independent, which ParCheck (par.h) judges and
     // codegen then tells the C compiler (GS_IVDEP).
@@ -3596,6 +3599,7 @@ struct Ast {
     };
     vector<GpuEmitReq> gpu_reqs;
     map<FnSpec *, pair<int64_t, bool>> proved_monoids;  // (identity, z3_proved_commutative)
+    set<FnSpec *> proved_assoc;                         // Z3-proved @associative (non-monoid or monoid)
     int gpu_kernels_total = 0, gpu_kernels_proved = 0, gpu_kernels_failed = 0;
     bool gpu_verified = false;
     vector<GpuVerdictItem> gpu_verdict_items;

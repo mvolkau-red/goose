@@ -646,9 +646,18 @@ GOOSE_IMPL bool CodeGen::Dupable(Node *n) {
 // them one at a time. The caller has checked that the iteration count is
 // fixed at entry.
 GOOSE_IMPL int CodeGen::BlockSize(ForLoop *f) {
-    if (!f->stripk && !f->sumred) return 0;
+    if (!f->stripk && !f->sumred && !f->monoid_fn) return 0;
     if (!DupLocal(f->vdef) || !DupLocal(f->idxdef) || !Dupable(f->body)) return 0;
-    return f->stripk ? f->stripk : SUMBLOCK;
+    if (f->stripk) return f->stripk;
+    if (f->sumred) return SUMBLOCK;
+    if (f->monoid_fn && ast.proved_assoc.count(f->monoid_fn)) {
+        auto &m = ro_sinfo ? *ro_sinfo : sinfo;
+        auto it = m.find(f->monoid_fn);
+        if (it != m.end() && it->second.freevars.empty() && it->second.globals.empty() &&
+            !it->second.needssp && !it->second.hasrf && !it->second.located && it->second.cret == 0)
+            return 4;
+    }
+    return 0;
 }
 
 // Whether at least k iterations are left of a range whose counter ctr, of
@@ -754,44 +763,120 @@ GOOSE_IMPL void CodeGen::GenBlocked(ForLoop *f, int k, const string &more, const
     cscopes[si].straight = StraightCode(f->body);
     {
         NameScope ns(*this);
-        L(f->stripk ? "/* loop shape: strip-mined by " : "/* loop shape: sum terms in blocks of ",
-          k, " */");
-        L("while (", more, ") {");
-        ind++;
-        auto l = T();
-        auto inner = cat("for (int64_t ", l, " = 0; ", l, " < ", k, "; ", l, "++, ", step, ") {");
-        if (f->stripk) {
-            L(inner);
-            ind++;
-            bind();
-            for (auto m : f->lanemods) substs[m] = cat("((", CT(m->exprtype), ")", l, ")");
-            GenBodyCopy(f->body, si);
-            for (auto m : f->lanemods) substs.erase(m);
-            ind--;
-            L("}");
-        } else {
-            auto a = Is<Assign>(f->body->stmts.empty() ? f->body->tail : f->body->stmts[0]);
-            auto sum = GenLoc(a->lval);
-            auto terms = T();
-            L(CT(sum.t), " ", terms, "[", k, "];");
-            L(inner);
+        auto emit_terms = [&](const string &ct, const string &terms, int nterms, Node *expr) {
+            auto l = T();
+            L(ct, " ", terms, "[", nterms, "];");
+            L("for (int64_t ", l, " = 0; ", l, " < ", nterms, "; ", l, "++, ", step, ") {");
             ind++;
             bind();
             PushSc(SC_STMT);
             termjump = false;
-            auto r = GenX(a->rhs);
+            auto r = GenX(expr);
             L(terms, "[", l, "] = ", r, ";");
             PopSc();
             termjump = false;
             EmitRestores(cscopes[si]);
             ind--;
             L("}");
-            auto l2 = T();
-            L("for (int64_t ", l2, " = 0; ", l2, " < ", k, "; ", l2, "++) ", sum.s, " = ", sum.s,
-              " + ", terms, "[", l2, "];");
+        };
+        if (f->monoid_fn && !f->stripk && !f->sumred) {
+            auto a = Is<Assign>(f->body->stmts.empty() ? f->body->tail : f->body->stmts[0]);
+            auto call = Is<Call>(a->rhs);
+            auto rhs_expr = call->args[f->monoid_rhs_first ? 0 : 1];
+            auto acc = GenLoc(a->lval);
+            auto ct = CT(acc.t);
+            auto fn_nm = SInfo(f->monoid_fn).cname;
+            auto mit = ast.proved_monoids.find(f->monoid_fn);
+            bool comm4 = (mit != ast.proved_monoids.end() && mit->second.second);
+            string id_lit;
+            if (comm4) {
+                int64_t iv = mit->second.first;
+                if (acc.t->kind == TY_BOOL) id_lit = iv ? "(uint8_t)1" : "(uint8_t)0";
+                else if (IsUnsigned(acc.t->intstorage))
+                    id_lit = cat("(", ct, ")(", (uint64_t)iv, "ULL)");
+                else if (iv == INT64_MIN)
+                    id_lit = cat("(", ct, ")(-9223372036854775807LL - 1)");
+                else
+                    id_lit = cat("(", ct, ")(", iv, "LL)");
+            }
+            if (f->monoid_debug_trap) L("#if !GS_DEBUG");
+            string a0, a1, a2, a3;
+            if (comm4) {
+                a0 = T(); a1 = T(); a2 = T(); a3 = T();
+                L("/* loop shape: 4x CPU ILP Z3-proved commutative @monoid */");
+                L(ct, " ", a0, " = ", acc.s, ";");
+                L(ct, " ", a1, " = ", id_lit, ";");
+                L(ct, " ", a2, " = ", id_lit, ";");
+                L(ct, " ", a3, " = ", id_lit, ";");
+            } else {
+                L("/* loop shape: 4x CPU ILP Z3-proved @associative balanced tree */");
+            }
+            L("while (", more, ") {");
+            ind++;
+            auto terms = T();
+            emit_terms(ct, terms, 4, rhs_expr);
+            if (comm4) {
+                L(a0, " = ", fn_nm, "(", a0, ", ", terms, "[0]);");
+                L(a1, " = ", fn_nm, "(", a1, ", ", terms, "[1]);");
+                L(a2, " = ", fn_nm, "(", a2, ", ", terms, "[2]);");
+                L(a3, " = ", fn_nm, "(", a3, ", ", terms, "[3]);");
+            } else {
+                auto p01 = T(), p23 = T(), q4 = T();
+                if (f->monoid_rhs_first) {
+                    L(ct, " ", p01, " = ", fn_nm, "(", terms, "[3], ", terms, "[2]);");
+                    L(ct, " ", p23, " = ", fn_nm, "(", terms, "[1], ", terms, "[0]);");
+                    L(ct, " ", q4, " = ", fn_nm, "(", p01, ", ", p23, ");");
+                    L(acc.s, " = ", fn_nm, "(", q4, ", ", acc.s, ");");
+                } else {
+                    L(ct, " ", p01, " = ", fn_nm, "(", terms, "[0], ", terms, "[1]);");
+                    L(ct, " ", p23, " = ", fn_nm, "(", terms, "[2], ", terms, "[3]);");
+                    L(ct, " ", q4, " = ", fn_nm, "(", p01, ", ", p23, ");");
+                    L(acc.s, " = ", fn_nm, "(", acc.s, ", ", q4, ");");
+                }
+            }
+            ind--;
+            L("}");
+            if (comm4) {
+                L(acc.s, " = ", fn_nm, "(", fn_nm, "(", a0, ", ", a1, "), ", fn_nm, "(", a2, ", ",
+                  a3, "));");
+            }
+            if (f->monoid_debug_trap) {
+                L("#else");
+                L("for (; ", cond, "; ", step, ") {");
+                ind++;
+                bind();
+                GenBodyCopy(f->body, si);
+                ind--;
+                L("}");
+                L("#endif");
+            }
+        } else {
+            L(f->stripk ? "/* loop shape: strip-mined by " : "/* loop shape: sum terms in blocks of ",
+              k, " */");
+            L("while (", more, ") {");
+            ind++;
+            if (f->stripk) {
+                auto l = T();
+                L("for (int64_t ", l, " = 0; ", l, " < ", k, "; ", l, "++, ", step, ") {");
+                ind++;
+                bind();
+                for (auto m : f->lanemods) substs[m] = cat("((", CT(m->exprtype), ")", l, ")");
+                GenBodyCopy(f->body, si);
+                for (auto m : f->lanemods) substs.erase(m);
+                ind--;
+                L("}");
+            } else {
+                auto a = Is<Assign>(f->body->stmts.empty() ? f->body->tail : f->body->stmts[0]);
+                auto sum = GenLoc(a->lval);
+                auto terms = T();
+                emit_terms(CT(sum.t), terms, k, a->rhs);
+                auto l2 = T();
+                L("for (int64_t ", l2, " = 0; ", l2, " < ", k, "; ", l2, "++) ", sum.s, " = ", sum.s,
+                  " + ", terms, "[", l2, "];");
+            }
+            ind--;
+            L("}");
         }
-        ind--;
-        L("}");
     }
     if (tail) {
         cscopes[si].saves.clear();

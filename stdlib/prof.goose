@@ -2,7 +2,7 @@
 // Measures wall latency percentiles (min/p50/p95/p99/mean), Linux `/proc/<pid>/stat`
 // user/kernel CPU ticks and peak RSS, exact win/loss factors (`x` and `%`), and
 // automatic regression alerts (`>3%` default threshold).
-import std, os, json;
+import std, os, json, sort_simd;
 
 namespace prof;
 
@@ -86,22 +86,49 @@ fn summarize(samples: const f64[:]) -> Stats {
     if samples.len == 0 { return Stats {}; }
     var tmp: f64[>..] = [];
     var sum: f64      = 0.0;
+    var lo:  f64      = samples[0];
+    var hi:  f64      = samples[0];
     for x in samples {
         tmp.push(x);
         sum += x;
+        if x < lo { lo = x; }
+        if x > hi { hi = x; }
     }
-    sort(tmp[..]);
     let n = tmp.len;
     let i50 = ((n * 50 + 99) / 100) - 1;
     let i95 = ((n * 95 + 99) / 100) - 1;
     let i99 = ((n * 99 + 99) / 100) - 1;
+    var p50: f64 = lo;
+    var p95: f64 = lo;
+    var p99: f64 = lo;
+    if sum != sum {
+        // NaN (or +Inf/-Inf) present: O(N) IEEE-754 totalOrder radix sort avoids NaN pivot hazards.
+        radix_sort_f64(tmp[..]);
+        lo = tmp[0];
+        p50 = tmp[i50];
+        p95 = tmp[i95];
+        p99 = tmp[i99];
+        hi = tmp[n - 1];
+    } else if n <= 64 {
+        sort(tmp[..]);
+        lo = tmp[0];
+        p50 = tmp[i50];
+        p95 = tmp[i95];
+        p99 = tmp[i99];
+        hi = tmp[n - 1];
+    } else {
+        // O(N) Introselect on shrinking prefixes (no full O(N log N) sort).
+        p99 = sort_simd::select_kth(tmp[..], i99);
+        p95 = if i95 == i99 { p99 } else { sort_simd::select_kth(tmp[..i99], i95) };
+        p50 = if i50 == i95 { p95 } else { sort_simd::select_kth(tmp[..i95], i50) };
+    }
     return Stats {
         count:   n,
-        min_val: tmp[0],
-        p50_val: tmp[i50],
-        p95_val: tmp[i95],
-        p99_val: tmp[i99],
-        max_val: tmp[n - 1],
+        min_val: lo,
+        p50_val: p50,
+        p95_val: p95,
+        p99_val: p99,
+        max_val: hi,
         mean:    sum / n,
     };
 }

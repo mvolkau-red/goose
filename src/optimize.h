@@ -128,6 +128,7 @@ struct Optimizer {
     // OptBody to weigh against the size of the body it is optimizing.
     bool deferonce = false;
     vector<FnSpec *> deferred;
+    Call *monoid_hold = nullptr;  // Stage 35A: keep @monoid/@associative loop combiner Call un-inlined for LoopShaper
 
     // Whether control never goes on past statement st: a return, a break, a
     // continue, or abort or exit.
@@ -1563,7 +1564,9 @@ GOOSE_IMPL Node *Call::Opt(Optimizer &o) {
             return o.EmptyBlock(this);
         }
     }
-    if (auto r = o.TryInline(this)) return r;
+    if (this != o.monoid_hold) {
+        if (auto r = o.TryInline(this)) return r;
+    }
     if (auto r = o.TryBaseCase(this)) return r;
     return this;
 }
@@ -1793,11 +1796,40 @@ GOOSE_IMPL Node *LoopExpr::Opt(Optimizer &o) {
 
 GOOSE_IMPL Node *ForLoop::Opt(Optimizer &o) {
     iter = o.OptViewed(iter);
+    auto saved_hold = o.monoid_hold;
+    Node *only = body->stmts.size() == 1 && !body->tail ? body->stmts[0]
+               : body->stmts.empty() ? body->tail : nullptr;
+    if (auto a = Is<Assign>(only); a && a->op == T_ASSIGN && !a->pointee) {
+        auto id = Is<Ident>(a->lval);
+        auto acc = id ? id->vdef : nullptr;
+        if (acc && acc->type &&
+            (acc->type->kind == TY_BOOL ||
+             (acc->type->kind == TY_INT && acc->type->intstorage != IS_VARINT))) {
+            if (auto c = Is<Call>(a->rhs); c && c->spec && c->spec->sf && !c->spec->sf->isextern &&
+                c->builtin < 0 && c->dispatch.empty() && !c->fvbody && c->args.size() == 2) {
+                auto sp = c->spec;
+                if (sp->params.size() == 2 && sp->rets.size() == 1 &&
+                    Optimizer::SameType(acc->type, sp->params[0]->type) &&
+                    Optimizer::SameType(acc->type, sp->params[1]->type) &&
+                    Optimizer::SameType(acc->type, sp->rets[0])) {
+                    auto a0 = Is<Ident>(c->args[0]), a1 = Is<Ident>(c->args[1]);
+                    if ((a0 && a0->vdef == acc) != (a1 && a1->vdef == acc)) {
+                        for (auto &n : sp->sf->notes)
+                            if (n.name == "monoid" || n.name == "associative") {
+                                o.monoid_hold = c;
+                                break;
+                            }
+                    }
+                }
+            }
+        }
+    }
     o.loopdepth++;
     o.loopnodes.push_back(this);
     o.OptBlock(body);
     o.loopnodes.pop_back();
     o.loopdepth--;
+    o.monoid_hold = saved_hold;
     return this;
 }
 

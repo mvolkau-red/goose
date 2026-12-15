@@ -4744,7 +4744,8 @@ GOOSE_IMPL void TypeCheck::CompoundAssign(Assign *a, TypeExpr *st, bool writable
         CheckValue(a->rhs, st);
     } else if (st->kind == TY_FLT && !isbit && !isshift) {
         CheckValue(a->rhs, st);
-    } else if (!isbit && !isshift && ElementwiseOK(st)) {
+    } else if (!isshift && ElementwiseOK(st) &&
+               (!isbit || (ElementwiseScalarType(st) && ElementwiseScalarType(st)->kind == TY_INT))) {
         // Aggregate operands keep exactly the destination's type; a scalar
         // may scale its leaves. Slices and differently typed arrays cannot
         // adapt here merely because plain assignment could copy them.

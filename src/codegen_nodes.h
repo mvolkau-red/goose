@@ -120,12 +120,12 @@ GOOSE_IMPL string Unary::CgX(CodeGen &cg) {
             return cg.LoadLoc(cg.GenLoc(child), exprtype, line);
         return cg.GenRefVal(child, line);
     }
-    if (op == T_MINUS && exprtype &&
+    if ((op == T_MINUS || op == T_BITNOT) && exprtype &&
         (exprtype->kind == TY_STRUCT || exprtype->kind == TY_ARRAY)) {
         auto x = cg.GenVal(child);
         auto tv = cg.T();
         cg.FixedLocal(exprtype, tv);
-        cg.GenElemwiseNegInto(exprtype, line, x, tv);
+        cg.GenElemwiseNegInto(exprtype, line, x, tv, op == T_BITNOT);
         return tv;
     }
     auto x = cg.GenX(child);
@@ -1375,9 +1375,9 @@ GOOSE_IMPL void StructLit::CgAny(CodeGen &cg, const Dst &d) { cg.LeafAny(this, d
 GOOSE_IMPL void Unary::CgAny(CodeGen &cg, const Dst &d) {
     // An elementwise negation writes its members straight into a plain
     // destination, as Binary's does below.
-    if (d.k == DK_LVALUE && op == T_MINUS && exprtype &&
+    if (d.k == DK_LVALUE && (op == T_MINUS || op == T_BITNOT) && exprtype &&
         (exprtype->kind == TY_STRUCT || exprtype->kind == TY_ARRAY)) {
-        cg.GenElemwiseNegInto(exprtype, line, cg.GenVal(child), d.s);
+        cg.GenElemwiseNegInto(exprtype, line, cg.GenVal(child), d.s, op == T_BITNOT);
         return;
     }
     cg.LeafAny(this, d);

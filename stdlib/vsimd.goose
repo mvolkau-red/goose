@@ -1,0 +1,369 @@
+// Mechanical Sympathy Tier B — Typed Portable SIMD Vectors, `clmul64`, `pext`/`pdep`,
+// Non-Temporal Vector Stores & Shared Zero-`pext` `mask_to_indices_u32` (Stage 35A).
+//
+// Value types (`u8x16`, `u8x32`, `u32x8`, `u64x4`, `f32x8`, `f64x4`) lower `+`, `-`, `*`,
+// `&`, `|`, `^`, `~` natively via `GS_VEC` (vector_size) and dispatch intrinsics via
+// `GS_SIMD_*_MODE` (AVX2/BMI2/PCLMUL inside `simd fn` or `--cpu=native`, bit-exact
+// portable fallback on TinyCC/WASM/baseline).
+namespace vsimd;
+import std;
+
+#align(16) struct u8x16 { v: u8[16] }
+#align(32) struct u8x32 { v: u8[32] }
+#align(32) struct u32x8 { v: u32[8] }
+#align(32) struct u64x4 { v: u64[4] }
+#align(32) struct f32x8 { v: f32[8] }
+#align(32) struct f64x4 { v: f64[4] }
+
+// ---- Raw runtime_ext.h bindings (static GS_INLINE, 0 ABI/JIT symbol overhead) ----
+pure extern fn clmul64(a: u64, b: u64) -> u64 = "gs_clmul64";
+pure extern fn pext_u64(a: u64, mask: u64) -> u64 = "gs_pext_u64";
+pure extern fn pdep_u64(a: u64, mask: u64) -> u64 = "gs_pdep_u64";
+extern fn sfence() = "gs_sfence";
+
+// Pure reference implementations (used with `@verify::shadow` and Z3 BV proofs).
+pure fn clmul64_ref(a: u64, b: u64) -> u64 {
+    var r: u64 = 0;
+    for i in 0..64 {
+        if ((b >> (i as! u64)) & 1) != 0 { r ^= a << (i as! u64); }
+    }
+    return r;
+}
+pure fn pext_u64_ref(a: u64, mask: u64) -> u64 {
+    var m = mask;
+    var res: u64 = 0;
+    var bit: u64 = 1;
+    while m != 0 {
+        let lsb: u64 = m & (0 - m);
+        if (a & lsb) != 0 { res |= bit; }
+        bit <<= 1;
+        m &= m - 1;
+    }
+    return res;
+}
+pure fn pdep_u64_ref(a: u64, mask: u64) -> u64 {
+    var m = mask;
+    var res: u64 = 0;
+    var bit: u64 = 1;
+    while m != 0 {
+        let lsb: u64 = m & (0 - m);
+        if (a & bit) != 0 { res |= lsb; }
+        bit <<= 1;
+        m &= m - 1;
+    }
+    return res;
+}
+
+extern fn simd_raw::copy16_u8_in(src: const u8&, dst: u8x16&) = "gs_v16_copy";
+extern fn simd_raw::copy16_u8_out(src: const u8x16&, dst: u8&) = "gs_v16_copy";
+extern fn simd_raw::copy32_u8_in(src: const u8&, dst: u8x32&) = "gs_v32_copy";
+extern fn simd_raw::copy32_u8_out(src: const u8x32&, dst: u8&) = "gs_v32_copy";
+extern fn simd_raw::store_nt_u8(dst: u8&, src: const u8x32&) = "gs_v32_store_nt";
+extern fn simd_raw::copy32_u32_in(src: const u32&, dst: u32x8&) = "gs_v32_copy";
+extern fn simd_raw::copy32_u32_out(src: const u32x8&, dst: u32&) = "gs_v32_copy";
+extern fn simd_raw::store_nt_u32(dst: u32&, src: const u32x8&) = "gs_v32_store_nt";
+extern fn simd_raw::copy32_u64_in(src: const u64&, dst: u64x4&) = "gs_v32_copy";
+extern fn simd_raw::copy32_u64_out(src: const u64x4&, dst: u64&) = "gs_v32_copy";
+extern fn simd_raw::copy32_f32_in(src: const f32&, dst: f32x8&) = "gs_v32_copy";
+extern fn simd_raw::copy32_f32_out(src: const f32x8&, dst: f32&) = "gs_v32_copy";
+extern fn simd_raw::copy32_f64_in(src: const f64&, dst: f64x4&) = "gs_v32_copy";
+extern fn simd_raw::copy32_f64_out(src: const f64x4&, dst: f64&) = "gs_v32_copy";
+
+extern fn simd_raw::v16_pshufb(t: const u8x16&, i: const u8x16&, o: u8x16&) = "gs_v16_pshufb";
+extern fn simd_raw::v32_pshufb(t: const u8x32&, i: const u8x32&, o: u8x32&) = "gs_v32_pshufb";
+extern fn simd_raw::v16_cmpeq_u8(a: const u8x16&, b: const u8x16&, o: u8x16&) = "gs_v16_cmpeq_u8";
+extern fn simd_raw::v32_cmpeq_u8(a: const u8x32&, b: const u8x32&, o: u8x32&) = "gs_v32_cmpeq_u8";
+extern fn simd_raw::v16_movemask_u8(a: const u8x16&) -> u32 = "gs_v16_movemask_u8";
+extern fn simd_raw::v32_movemask_u8(a: const u8x32&) -> u32 = "gs_v32_movemask_u8";
+extern fn simd_raw::v32_min_u8(a: const u8x32&, b: const u8x32&, o: u8x32&) = "gs_v32_min_u8";
+extern fn simd_raw::v32_max_u8(a: const u8x32&, b: const u8x32&, o: u8x32&) = "gs_v32_max_u8";
+
+extern fn simd_raw::v32_cmpeq_u32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_cmpeq_u32";
+extern fn simd_raw::v32_cmpgt_i32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_cmpgt_i32";
+extern fn simd_raw::v32_cmpgt_u32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_cmpgt_u32";
+extern fn simd_raw::v32_min_u32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_min_u32";
+extern fn simd_raw::v32_max_u32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_max_u32";
+extern fn simd_raw::v32_min_i32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_min_i32";
+extern fn simd_raw::v32_max_i32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_max_i32";
+extern fn simd_raw::v32_permd_u32(s: const u32x8&, i: const u32x8&, o: u32x8&) = "gs_v32_permd_u32";
+extern fn simd_raw::v32_permd_f32(s: const f32x8&, i: const u32x8&, o: f32x8&) = "gs_v32_permd_u32";
+extern fn simd_raw::v32_pmovzxbd(s: const u8&, o: u32x8&) = "gs_v32_pmovzxbd";
+extern fn simd_raw::v32_movemask_u32(a: const u32x8&) -> u32 = "gs_v32_movemask_32";
+extern fn simd_raw::v32_blendv_u32(a: const u32x8&, b: const u32x8&, m: const u32x8&, o: u32x8&) = "gs_v32_blendv_32";
+
+extern fn simd_raw::v32_cmplt_f32(a: const f32x8&, b: const f32x8&, o: f32x8&) = "gs_v32_cmplt_f32";
+extern fn simd_raw::v32_cmple_f32(a: const f32x8&, b: const f32x8&, o: f32x8&) = "gs_v32_cmple_f32";
+extern fn simd_raw::v32_cmpeq_f32(a: const f32x8&, b: const f32x8&, o: f32x8&) = "gs_v32_cmpeq_f32";
+extern fn simd_raw::v32_min_f32(a: const f32x8&, b: const f32x8&, o: f32x8&) = "gs_v32_min_f32";
+extern fn simd_raw::v32_max_f32(a: const f32x8&, b: const f32x8&, o: f32x8&) = "gs_v32_max_f32";
+extern fn simd_raw::v32_blendv_f32(a: const f32x8&, b: const f32x8&, m: const f32x8&, o: f32x8&) = "gs_v32_blendv_32";
+extern fn simd_raw::v32_movemask_f32(a: const f32x8&) -> u32 = "gs_v32_movemask_32";
+
+extern fn simd_raw::v32_cmpeq_u64(a: const u64x4&, b: const u64x4&, o: u64x4&) = "gs_v32_cmpeq_u64";
+extern fn simd_raw::v32_cmpgt_i64(a: const u64x4&, b: const u64x4&, o: u64x4&) = "gs_v32_cmpgt_i64";
+extern fn simd_raw::v32_cmpgt_u64(a: const u64x4&, b: const u64x4&, o: u64x4&) = "gs_v32_cmpgt_u64";
+extern fn simd_raw::v32_min_u64(a: const u64x4&, b: const u64x4&, o: u64x4&) = "gs_v32_min_u64";
+extern fn simd_raw::v32_max_u64(a: const u64x4&, b: const u64x4&, o: u64x4&) = "gs_v32_max_u64";
+extern fn simd_raw::v32_movemask_u64(a: const u64x4&) -> u32 = "gs_v32_movemask_64";
+extern fn simd_raw::v32_cmplt_f64(a: const f64x4&, b: const f64x4&, o: f64x4&) = "gs_v32_cmplt_f64";
+extern fn simd_raw::v32_cmple_f64(a: const f64x4&, b: const f64x4&, o: f64x4&) = "gs_v32_cmple_f64";
+extern fn simd_raw::v32_cmpeq_f64(a: const f64x4&, b: const f64x4&, o: f64x4&) = "gs_v32_cmpeq_f64";
+extern fn simd_raw::v32_min_f64(a: const f64x4&, b: const f64x4&, o: f64x4&) = "gs_v32_min_f64";
+extern fn simd_raw::v32_max_f64(a: const f64x4&, b: const f64x4&, o: f64x4&) = "gs_v32_max_f64";
+extern fn simd_raw::v32_blendv_f64(a: const f64x4&, b: const f64x4&, m: const f64x4&, o: f64x4&) = "gs_v32_blendv_64";
+extern fn simd_raw::v32_movemask_f64(a: const f64x4&) -> u32 = "gs_v32_movemask_64";
+
+// ---- Splats ----
+inline fn splat_u8x16(x: u8) -> u8x16 { return u8x16 { v: [x; 16] }; }
+inline fn splat_u8x32(x: u8) -> u8x32 { return u8x32 { v: [x; 32] }; }
+inline fn splat_u32x8(x: u32) -> u32x8 { return u32x8 { v: [x; 8] }; }
+inline fn splat_u64x4(x: u64) -> u64x4 { return u64x4 { v: [x; 4] }; }
+inline fn splat_f32x8(x: f32) -> f32x8 { return f32x8 { v: [x; 8] }; }
+inline fn splat_f64x4(x: f64) -> f64x4 { return f64x4 { v: [x; 4] }; }
+
+// ---- Slice-bounded safe loads / stores (bounds elided by BCE in loops) ----
+inline fn load_u8x16(s: const u8[:], off: i64) -> u8x16
+requires off >= 0 && off <= s.len - 16 {
+    assert(off >= 0 && off <= s.len - 16);
+    var o = u8x16 { v: [0; 16] };
+    simd_raw::copy16_u8_in(s[off], o);
+    return o;
+}
+inline fn store_u8x16(dst: u8[:], off: i64, v: u8x16)
+requires off >= 0 && off <= dst.len - 16 {
+    assert(off >= 0 && off <= dst.len - 16);
+    simd_raw::copy16_u8_out(v, dst[off]);
+}
+inline fn load_u8x32(s: const u8[:], off: i64) -> u8x32
+requires off >= 0 && off <= s.len - 32 {
+    assert(off >= 0 && off <= s.len - 32);
+    var o = u8x32 { v: [0; 32] };
+    simd_raw::copy32_u8_in(s[off], o);
+    return o;
+}
+inline fn store_u8x32(dst: u8[:], off: i64, v: u8x32)
+requires off >= 0 && off <= dst.len - 32 {
+    assert(off >= 0 && off <= dst.len - 32);
+    simd_raw::copy32_u8_out(v, dst[off]);
+}
+inline fn store_nt_u8x32(dst: u8[:], off: i64, v: u8x32)
+requires off >= 0 && off <= dst.len - 32 {
+    assert(off >= 0 && off <= dst.len - 32);
+    simd_raw::store_nt_u8(dst[off], v);
+}
+inline fn load_u32x8(s: const u32[:], off: i64) -> u32x8
+requires off >= 0 && off <= s.len - 8 {
+    assert(off >= 0 && off <= s.len - 8);
+    var o = u32x8 { v: [0; 8] };
+    simd_raw::copy32_u32_in(s[off], o);
+    return o;
+}
+inline fn store_u32x8(dst: u32[:], off: i64, v: u32x8)
+requires off >= 0 && off <= dst.len - 8 {
+    assert(off >= 0 && off <= dst.len - 8);
+    simd_raw::copy32_u32_out(v, dst[off]);
+}
+inline fn store_nt_u32x8(dst: u32[:], off: i64, v: u32x8)
+requires off >= 0 && off <= dst.len - 8 {
+    assert(off >= 0 && off <= dst.len - 8);
+    simd_raw::store_nt_u32(dst[off], v);
+}
+inline fn load_u64x4(s: const u64[:], off: i64) -> u64x4
+requires off >= 0 && off <= s.len - 4 {
+    assert(off >= 0 && off <= s.len - 4);
+    var o = u64x4 { v: [0; 4] };
+    simd_raw::copy32_u64_in(s[off], o);
+    return o;
+}
+inline fn store_u64x4(dst: u64[:], off: i64, v: u64x4)
+requires off >= 0 && off <= dst.len - 4 {
+    assert(off >= 0 && off <= dst.len - 4);
+    simd_raw::copy32_u64_out(v, dst[off]);
+}
+inline fn load_f32x8(s: const f32[:], off: i64) -> f32x8
+requires off >= 0 && off <= s.len - 8 {
+    assert(off >= 0 && off <= s.len - 8);
+    var o = f32x8 { v: [0.0; 8] };
+    simd_raw::copy32_f32_in(s[off], o);
+    return o;
+}
+inline fn store_f32x8(dst: f32[:], off: i64, v: f32x8)
+requires off >= 0 && off <= dst.len - 8 {
+    assert(off >= 0 && off <= dst.len - 8);
+    simd_raw::copy32_f32_out(v, dst[off]);
+}
+inline fn load_f64x4(s: const f64[:], off: i64) -> f64x4
+requires off >= 0 && off <= s.len - 4 {
+    assert(off >= 0 && off <= s.len - 4);
+    var o = f64x4 { v: [0.0; 4] };
+    simd_raw::copy32_f64_in(s[off], o);
+    return o;
+}
+inline fn store_f64x4(dst: f64[:], off: i64, v: f64x4)
+requires off >= 0 && off <= dst.len - 4 {
+    assert(off >= 0 && off <= dst.len - 4);
+    simd_raw::copy32_f64_out(v, dst[off]);
+}
+
+// ---- Value-returning portable vector operations ----
+inline fn pshufb_u8x16(t: u8x16, idx: u8x16) -> u8x16 { var o = u8x16 { v: [0; 16] }; simd_raw::v16_pshufb(t, idx, o); return o; }
+inline fn pshufb_u8x32(t: u8x32, idx: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_pshufb(t, idx, o); return o; }
+inline fn cmpeq_u8x16(a: u8x16, b: u8x16) -> u8x16 { var o = u8x16 { v: [0; 16] }; simd_raw::v16_cmpeq_u8(a, b, o); return o; }
+inline fn cmpeq_u8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_cmpeq_u8(a, b, o); return o; }
+inline fn movemask_u8x16(a: u8x16) -> u32 { return simd_raw::v16_movemask_u8(a); }
+inline fn movemask_u8x32(a: u8x32) -> u32 { return simd_raw::v32_movemask_u8(a); }
+inline fn min_u8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_min_u8(a, b, o); return o; }
+inline fn max_u8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_max_u8(a, b, o); return o; }
+
+inline fn cmpeq_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_cmpeq_u32(a, b, o); return o; }
+inline fn cmpgt_i32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_cmpgt_i32(a, b, o); return o; }
+inline fn cmpgt_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_cmpgt_u32(a, b, o); return o; }
+inline fn min_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_min_u32(a, b, o); return o; }
+inline fn max_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_max_u32(a, b, o); return o; }
+inline fn min_i32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_min_i32(a, b, o); return o; }
+inline fn max_i32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_max_i32(a, b, o); return o; }
+inline fn permd_u32x8(s: u32x8, idx: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_permd_u32(s, idx, o); return o; }
+inline fn permd_f32x8(s: f32x8, idx: u32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_permd_f32(s, idx, o); return o; }
+inline fn movemask_u32x8(a: u32x8) -> u32 { return simd_raw::v32_movemask_u32(a); }
+inline fn blendv_u32x8(a: u32x8, b: u32x8, mask: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_blendv_u32(a, b, mask, o); return o; }
+
+inline fn cmplt_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_cmplt_f32(a, b, o); return o; }
+inline fn cmple_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_cmple_f32(a, b, o); return o; }
+inline fn cmpeq_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_cmpeq_f32(a, b, o); return o; }
+inline fn min_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_min_f32(a, b, o); return o; }
+inline fn max_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_max_f32(a, b, o); return o; }
+inline fn blendv_f32x8(a: f32x8, b: f32x8, mask: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_blendv_f32(a, b, mask, o); return o; }
+inline fn movemask_f32x8(a: f32x8) -> u32 { return simd_raw::v32_movemask_f32(a); }
+
+inline fn cmpeq_u64x4(a: u64x4, b: u64x4) -> u64x4 { var o = u64x4 { v: [0; 4] }; simd_raw::v32_cmpeq_u64(a, b, o); return o; }
+inline fn cmpgt_i64x4(a: u64x4, b: u64x4) -> u64x4 { var o = u64x4 { v: [0; 4] }; simd_raw::v32_cmpgt_i64(a, b, o); return o; }
+inline fn cmpgt_u64x4(a: u64x4, b: u64x4) -> u64x4 { var o = u64x4 { v: [0; 4] }; simd_raw::v32_cmpgt_u64(a, b, o); return o; }
+inline fn min_u64x4(a: u64x4, b: u64x4) -> u64x4 { var o = u64x4 { v: [0; 4] }; simd_raw::v32_min_u64(a, b, o); return o; }
+inline fn max_u64x4(a: u64x4, b: u64x4) -> u64x4 { var o = u64x4 { v: [0; 4] }; simd_raw::v32_max_u64(a, b, o); return o; }
+inline fn movemask_u64x4(a: u64x4) -> u32 { return simd_raw::v32_movemask_u64(a); }
+inline fn cmplt_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_cmplt_f64(a, b, o); return o; }
+inline fn cmple_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_cmple_f64(a, b, o); return o; }
+inline fn cmpeq_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_cmpeq_f64(a, b, o); return o; }
+inline fn min_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_min_f64(a, b, o); return o; }
+inline fn max_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_max_f64(a, b, o); return o; }
+inline fn blendv_f64x4(a: f64x4, b: f64x4, mask: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_blendv_f64(a, b, mask, o); return o; }
+inline fn movemask_f64x4(a: f64x4) -> u32 { return simd_raw::v32_movemask_f64(a); }
+
+inline fn hsum_u32x8(a: u32x8) -> u32 {
+    return a.v[0] + a.v[1] + a.v[2] + a.v[3] + a.v[4] + a.v[5] + a.v[6] + a.v[7];
+}
+inline fn hsum_u64x4(a: u64x4) -> u64 {
+    return a.v[0] + a.v[1] + a.v[2] + a.v[3];
+}
+inline fn hsum_f32x8(a: f32x8) -> f32 {
+    return (a.v[0] + a.v[1]) + (a.v[2] + a.v[3]) + (a.v[4] + a.v[5]) + (a.v[6] + a.v[7]);
+}
+inline fn hsum_f64x4(a: f64x4) -> f64 {
+    return (a.v[0] + a.v[1]) + (a.v[2] + a.v[3]);
+}
+
+// ---- Shared Zero-`pext` 2 KiB L1D Compaction LUT + `mask_to_indices_u32` ----
+// Reused by `sort_simd::compact_*`, `GforkColumns`, and Stage 35C `csv`/`json`/`gawk`.
+const COMPACT_LUT_8: u8[2048] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+    2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0,
+    3, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0, 0, 0, 0,
+    2, 3, 0, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0,
+    2, 4, 0, 0, 0, 0, 0, 0, 0, 2, 4, 0, 0, 0, 0, 0, 1, 2, 4, 0, 0, 0, 0, 0, 0, 1, 2, 4, 0, 0, 0, 0,
+    3, 4, 0, 0, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0, 0, 0, 1, 3, 4, 0, 0, 0, 0, 0, 0, 1, 3, 4, 0, 0, 0, 0,
+    2, 3, 4, 0, 0, 0, 0, 0, 0, 2, 3, 4, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0,
+    5, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0,
+    2, 5, 0, 0, 0, 0, 0, 0, 0, 2, 5, 0, 0, 0, 0, 0, 1, 2, 5, 0, 0, 0, 0, 0, 0, 1, 2, 5, 0, 0, 0, 0,
+    3, 5, 0, 0, 0, 0, 0, 0, 0, 3, 5, 0, 0, 0, 0, 0, 1, 3, 5, 0, 0, 0, 0, 0, 0, 1, 3, 5, 0, 0, 0, 0,
+    2, 3, 5, 0, 0, 0, 0, 0, 0, 2, 3, 5, 0, 0, 0, 0, 1, 2, 3, 5, 0, 0, 0, 0, 0, 1, 2, 3, 5, 0, 0, 0,
+    4, 5, 0, 0, 0, 0, 0, 0, 0, 4, 5, 0, 0, 0, 0, 0, 1, 4, 5, 0, 0, 0, 0, 0, 0, 1, 4, 5, 0, 0, 0, 0,
+    2, 4, 5, 0, 0, 0, 0, 0, 0, 2, 4, 5, 0, 0, 0, 0, 1, 2, 4, 5, 0, 0, 0, 0, 0, 1, 2, 4, 5, 0, 0, 0,
+    3, 4, 5, 0, 0, 0, 0, 0, 0, 3, 4, 5, 0, 0, 0, 0, 1, 3, 4, 5, 0, 0, 0, 0, 0, 1, 3, 4, 5, 0, 0, 0,
+    2, 3, 4, 5, 0, 0, 0, 0, 0, 2, 3, 4, 5, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0,
+    6, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 1, 6, 0, 0, 0, 0, 0, 0, 0, 1, 6, 0, 0, 0, 0, 0,
+    2, 6, 0, 0, 0, 0, 0, 0, 0, 2, 6, 0, 0, 0, 0, 0, 1, 2, 6, 0, 0, 0, 0, 0, 0, 1, 2, 6, 0, 0, 0, 0,
+    3, 6, 0, 0, 0, 0, 0, 0, 0, 3, 6, 0, 0, 0, 0, 0, 1, 3, 6, 0, 0, 0, 0, 0, 0, 1, 3, 6, 0, 0, 0, 0,
+    2, 3, 6, 0, 0, 0, 0, 0, 0, 2, 3, 6, 0, 0, 0, 0, 1, 2, 3, 6, 0, 0, 0, 0, 0, 1, 2, 3, 6, 0, 0, 0,
+    4, 6, 0, 0, 0, 0, 0, 0, 0, 4, 6, 0, 0, 0, 0, 0, 1, 4, 6, 0, 0, 0, 0, 0, 0, 1, 4, 6, 0, 0, 0, 0,
+    2, 4, 6, 0, 0, 0, 0, 0, 0, 2, 4, 6, 0, 0, 0, 0, 1, 2, 4, 6, 0, 0, 0, 0, 0, 1, 2, 4, 6, 0, 0, 0,
+    3, 4, 6, 0, 0, 0, 0, 0, 0, 3, 4, 6, 0, 0, 0, 0, 1, 3, 4, 6, 0, 0, 0, 0, 0, 1, 3, 4, 6, 0, 0, 0,
+    2, 3, 4, 6, 0, 0, 0, 0, 0, 2, 3, 4, 6, 0, 0, 0, 1, 2, 3, 4, 6, 0, 0, 0, 0, 1, 2, 3, 4, 6, 0, 0,
+    5, 6, 0, 0, 0, 0, 0, 0, 0, 5, 6, 0, 0, 0, 0, 0, 1, 5, 6, 0, 0, 0, 0, 0, 0, 1, 5, 6, 0, 0, 0, 0,
+    2, 5, 6, 0, 0, 0, 0, 0, 0, 2, 5, 6, 0, 0, 0, 0, 1, 2, 5, 6, 0, 0, 0, 0, 0, 1, 2, 5, 6, 0, 0, 0,
+    3, 5, 6, 0, 0, 0, 0, 0, 0, 3, 5, 6, 0, 0, 0, 0, 1, 3, 5, 6, 0, 0, 0, 0, 0, 1, 3, 5, 6, 0, 0, 0,
+    2, 3, 5, 6, 0, 0, 0, 0, 0, 2, 3, 5, 6, 0, 0, 0, 1, 2, 3, 5, 6, 0, 0, 0, 0, 1, 2, 3, 5, 6, 0, 0,
+    4, 5, 6, 0, 0, 0, 0, 0, 0, 4, 5, 6, 0, 0, 0, 0, 1, 4, 5, 6, 0, 0, 0, 0, 0, 1, 4, 5, 6, 0, 0, 0,
+    2, 4, 5, 6, 0, 0, 0, 0, 0, 2, 4, 5, 6, 0, 0, 0, 1, 2, 4, 5, 6, 0, 0, 0, 0, 1, 2, 4, 5, 6, 0, 0,
+    3, 4, 5, 6, 0, 0, 0, 0, 0, 3, 4, 5, 6, 0, 0, 0, 1, 3, 4, 5, 6, 0, 0, 0, 0, 1, 3, 4, 5, 6, 0, 0,
+    2, 3, 4, 5, 6, 0, 0, 0, 0, 2, 3, 4, 5, 6, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0,
+    7, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0,
+    2, 7, 0, 0, 0, 0, 0, 0, 0, 2, 7, 0, 0, 0, 0, 0, 1, 2, 7, 0, 0, 0, 0, 0, 0, 1, 2, 7, 0, 0, 0, 0,
+    3, 7, 0, 0, 0, 0, 0, 0, 0, 3, 7, 0, 0, 0, 0, 0, 1, 3, 7, 0, 0, 0, 0, 0, 0, 1, 3, 7, 0, 0, 0, 0,
+    2, 3, 7, 0, 0, 0, 0, 0, 0, 2, 3, 7, 0, 0, 0, 0, 1, 2, 3, 7, 0, 0, 0, 0, 0, 1, 2, 3, 7, 0, 0, 0,
+    4, 7, 0, 0, 0, 0, 0, 0, 0, 4, 7, 0, 0, 0, 0, 0, 1, 4, 7, 0, 0, 0, 0, 0, 0, 1, 4, 7, 0, 0, 0, 0,
+    2, 4, 7, 0, 0, 0, 0, 0, 0, 2, 4, 7, 0, 0, 0, 0, 1, 2, 4, 7, 0, 0, 0, 0, 0, 1, 2, 4, 7, 0, 0, 0,
+    3, 4, 7, 0, 0, 0, 0, 0, 0, 3, 4, 7, 0, 0, 0, 0, 1, 3, 4, 7, 0, 0, 0, 0, 0, 1, 3, 4, 7, 0, 0, 0,
+    2, 3, 4, 7, 0, 0, 0, 0, 0, 2, 3, 4, 7, 0, 0, 0, 1, 2, 3, 4, 7, 0, 0, 0, 0, 1, 2, 3, 4, 7, 0, 0,
+    5, 7, 0, 0, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0, 0, 0, 1, 5, 7, 0, 0, 0, 0, 0, 0, 1, 5, 7, 0, 0, 0, 0,
+    2, 5, 7, 0, 0, 0, 0, 0, 0, 2, 5, 7, 0, 0, 0, 0, 1, 2, 5, 7, 0, 0, 0, 0, 0, 1, 2, 5, 7, 0, 0, 0,
+    3, 5, 7, 0, 0, 0, 0, 0, 0, 3, 5, 7, 0, 0, 0, 0, 1, 3, 5, 7, 0, 0, 0, 0, 0, 1, 3, 5, 7, 0, 0, 0,
+    2, 3, 5, 7, 0, 0, 0, 0, 0, 2, 3, 5, 7, 0, 0, 0, 1, 2, 3, 5, 7, 0, 0, 0, 0, 1, 2, 3, 5, 7, 0, 0,
+    4, 5, 7, 0, 0, 0, 0, 0, 0, 4, 5, 7, 0, 0, 0, 0, 1, 4, 5, 7, 0, 0, 0, 0, 0, 1, 4, 5, 7, 0, 0, 0,
+    2, 4, 5, 7, 0, 0, 0, 0, 0, 2, 4, 5, 7, 0, 0, 0, 1, 2, 4, 5, 7, 0, 0, 0, 0, 1, 2, 4, 5, 7, 0, 0,
+    3, 4, 5, 7, 0, 0, 0, 0, 0, 3, 4, 5, 7, 0, 0, 0, 1, 3, 4, 5, 7, 0, 0, 0, 0, 1, 3, 4, 5, 7, 0, 0,
+    2, 3, 4, 5, 7, 0, 0, 0, 0, 2, 3, 4, 5, 7, 0, 0, 1, 2, 3, 4, 5, 7, 0, 0, 0, 1, 2, 3, 4, 5, 7, 0,
+    6, 7, 0, 0, 0, 0, 0, 0, 0, 6, 7, 0, 0, 0, 0, 0, 1, 6, 7, 0, 0, 0, 0, 0, 0, 1, 6, 7, 0, 0, 0, 0,
+    2, 6, 7, 0, 0, 0, 0, 0, 0, 2, 6, 7, 0, 0, 0, 0, 1, 2, 6, 7, 0, 0, 0, 0, 0, 1, 2, 6, 7, 0, 0, 0,
+    3, 6, 7, 0, 0, 0, 0, 0, 0, 3, 6, 7, 0, 0, 0, 0, 1, 3, 6, 7, 0, 0, 0, 0, 0, 1, 3, 6, 7, 0, 0, 0,
+    2, 3, 6, 7, 0, 0, 0, 0, 0, 2, 3, 6, 7, 0, 0, 0, 1, 2, 3, 6, 7, 0, 0, 0, 0, 1, 2, 3, 6, 7, 0, 0,
+    4, 6, 7, 0, 0, 0, 0, 0, 0, 4, 6, 7, 0, 0, 0, 0, 1, 4, 6, 7, 0, 0, 0, 0, 0, 1, 4, 6, 7, 0, 0, 0,
+    2, 4, 6, 7, 0, 0, 0, 0, 0, 2, 4, 6, 7, 0, 0, 0, 1, 2, 4, 6, 7, 0, 0, 0, 0, 1, 2, 4, 6, 7, 0, 0,
+    3, 4, 6, 7, 0, 0, 0, 0, 0, 3, 4, 6, 7, 0, 0, 0, 1, 3, 4, 6, 7, 0, 0, 0, 0, 1, 3, 4, 6, 7, 0, 0,
+    2, 3, 4, 6, 7, 0, 0, 0, 0, 2, 3, 4, 6, 7, 0, 0, 1, 2, 3, 4, 6, 7, 0, 0, 0, 1, 2, 3, 4, 6, 7, 0,
+    5, 6, 7, 0, 0, 0, 0, 0, 0, 5, 6, 7, 0, 0, 0, 0, 1, 5, 6, 7, 0, 0, 0, 0, 0, 1, 5, 6, 7, 0, 0, 0,
+    2, 5, 6, 7, 0, 0, 0, 0, 0, 2, 5, 6, 7, 0, 0, 0, 1, 2, 5, 6, 7, 0, 0, 0, 0, 1, 2, 5, 6, 7, 0, 0,
+    3, 5, 6, 7, 0, 0, 0, 0, 0, 3, 5, 6, 7, 0, 0, 0, 1, 3, 5, 6, 7, 0, 0, 0, 0, 1, 3, 5, 6, 7, 0, 0,
+    2, 3, 5, 6, 7, 0, 0, 0, 0, 2, 3, 5, 6, 7, 0, 0, 1, 2, 3, 5, 6, 7, 0, 0, 0, 1, 2, 3, 5, 6, 7, 0,
+    4, 5, 6, 7, 0, 0, 0, 0, 0, 4, 5, 6, 7, 0, 0, 0, 1, 4, 5, 6, 7, 0, 0, 0, 0, 1, 4, 5, 6, 7, 0, 0,
+    2, 4, 5, 6, 7, 0, 0, 0, 0, 2, 4, 5, 6, 7, 0, 0, 1, 2, 4, 5, 6, 7, 0, 0, 0, 1, 2, 4, 5, 6, 7, 0,
+    3, 4, 5, 6, 7, 0, 0, 0, 0, 3, 4, 5, 6, 7, 0, 0, 1, 3, 4, 5, 6, 7, 0, 0, 0, 1, 3, 4, 5, 6, 7, 0,
+    2, 3, 4, 5, 6, 7, 0, 0, 0, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 1, 2, 3, 4, 5, 6, 7
+];
+
+inline fn compact_lut_u32x8(mask8: i64) -> u32x8
+requires mask8 >= 0 && mask8 < 256 {
+    assert(mask8 >= 0 && mask8 < 256);
+    var o = u32x8 { v: [0; 8] };
+    simd_raw::v32_pmovzxbd(COMPACT_LUT_8[mask8 * 8], o);
+    return o;
+}
+
+// Expands a 64-bit mask into `base + bit_pos` indices in `out` (requires `out.len >= 64`;
+// before the final byte `n <= 56`, so every 8-lane SIMD store stays within `out[0..64)`).
+// Sparse (<8 bits): tzcnt/blsr; dense (>=8): 2 KiB LUT.
+simd fn mask_to_indices_u32(mask: u64, base: u32, out: u32[:]) -> i64
+requires out.len >= 64 {
+    if mask == 0 { return 0; }
+    let total = popcount(mask);
+    if total < 8 {
+        var m = mask;
+        var n: i64 = 0;
+        while m != 0 {
+            out[n] = base + (ctz(m) as! u32);
+            n += 1;
+            m &= m - 1;
+        }
+        return n;
+    }
+    var n: i64 = 0;
+    for byte_i in 0..8 {
+        let b = ((mask >> ((byte_i * 8) as! u64)) & 255) as! i64;
+        if b != 0 {
+            let idx = compact_lut_u32x8(b) + splat_u32x8(base + ((byte_i * 8) as! u32));
+            store_u32x8(out, n, idx);
+            n += popcount(b as! u64);
+        }
+    }
+    return n;
+}

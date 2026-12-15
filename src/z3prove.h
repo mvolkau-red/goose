@@ -961,10 +961,13 @@ struct ContractProver {
                     check_eq("monoid-right-id", EvalPureBinary(sp, a, id_ast), a);
                     if (monoid_ok) {
                         auto ab = EvalPureBinary(sp, a, b), ba = EvalPureBinary(sp, b, a);
-                        bool is_comm = ab && ba && Query(Z3_mk_eq(c, ab, ba), nullptr) == 0;
-                        ast.proved_monoids[sp] = { id_val, is_comm };
+                        bool comm_ok = ab && ba && Query(Z3_mk_eq(c, ab, ba), nullptr) == 0;
+                        ast.proved_monoids[sp] = { id_val, comm_ok };
+                        ast.proved_assoc.insert(sp);
                     }
                 }
+            } else if (is_assoc && monoid_ok) {
+                ast.proved_assoc.insert(sp);
             }
         }
     }
@@ -1711,6 +1714,25 @@ struct ContractProver {
                 for (auto a : call->args) av.push_back(E(a));
                 if (!snapping) VerifySealedCallArgs(call);
                 if (pure && call->builtin < 0 && call->spec && pure->IsPure(call->spec)) {
+                    // Stage 35A: exact Z3 QF_BV semantics for Tier B scalar bit-ops (`gs_clmul64`).
+                    if (call->spec->sf && call->spec->sf->isextern &&
+                        call->spec->sf->cname == "gs_clmul64" && av.size() == 2 &&
+                        av[0] && av[1] && IsBv(av[0]) && IsBv(av[1]) &&
+                        Z3_get_bv_sort_size(c, Z3_get_sort(c, av[0])) == 64 &&
+                        Z3_get_bv_sort_size(c, Z3_get_sort(c, av[1])) == 64) {
+                        auto s64 = Z3_get_sort(c, av[0]);
+                        auto zero = Z3_mk_unsigned_int64(c, 0, s64);
+                        auto one = Z3_mk_unsigned_int64(c, 1, s64);
+                        Z3_ast acc = zero;
+                        for (int bit = 0; bit < 64; bit++) {
+                            auto sh = Z3_mk_unsigned_int64(c, (uint64_t)bit, s64);
+                            auto bbit = Z3_mk_bvand(c, Z3_mk_bvlshr(c, av[1], sh), one);
+                            auto term = Z3_mk_ite(c, Z3_mk_eq(c, bbit, one),
+                                                  Z3_mk_bvshl(c, av[0], sh), zero);
+                            acc = Z3_mk_bvxor(c, acc, term);
+                        }
+                        return acc;
+                    }
                     // A reference argument is not a value: leave such a call to the general case.
                     auto rs = call->rettypes.size() <= 1 ? SortOf(call->exprtype) : nullptr;
                     auto ok = rs != nullptr;

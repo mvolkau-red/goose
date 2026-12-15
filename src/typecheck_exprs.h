@@ -1851,6 +1851,17 @@ GOOSE_IMPL Val TypeCheck::CheckBinaryResult(Binary *b, Val &lv, Val &rv, const F
             return v;
         }
     }
+    if ((b->op == T_BITAND || b->op == T_BITOR || b->op == T_XOR) &&
+        (!numeric(lt) || !numeric(rt))) {
+        auto sc = ElementwiseScalarType(lt);
+        if (TypeEq(lt, rt) && sc && sc->kind == TY_INT) {
+            Val v;
+            v.type = lt;
+            return v;
+        }
+        Error(b, cat("operator ", TName(b->op), " cannot be applied to ",
+                     TypeStr(lt), " and ", TypeStr(rt)));
+    }
     if ((b->op == T_PLUS || b->op == T_MINUS || b->op == T_MUL || b->op == T_DIV || b->op == T_MOD) &&
         (!numeric(lt) || !numeric(rt))) {
         // Elementwise math on identical struct / fixed array types whose
@@ -2105,7 +2116,14 @@ GOOSE_IMPL Val TypeCheck::NumericUnary(Unary *u, const Val &cv, bool trial) {
             }
             return r;
         case T_BITNOT:
-            if (!IsIntT(t)) return fail(cat("~ requires an integer, got ", TypeStr(t)));
+            if (!IsIntT(t)) {
+                auto sc = ElementwiseScalarType(t);
+                if (sc && sc->kind == TY_INT) {
+                    r.type = t;
+                    return r;
+                }
+                return fail(cat("~ requires an integer, got ", TypeStr(t)));
+            }
             // `~c` of a constant c >= 0 depends on the width it is computed
             // at (`~4` is 251 as a u8), so it adapts as `~(1 << k)` does
             // rather than folding to i64's -5.

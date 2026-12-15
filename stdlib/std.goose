@@ -105,6 +105,69 @@ fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64 {
     return d, k;
 }
 
+// Pure 128-bit unsigned value type (Stage 35A: Z3 BV64-provable, GPU PTX-safe,
+// powers Parquet INT128/DECIMAL and Phase 39B GforkLedger).
+struct U128 { lo: u64, hi: u64 }
+
+pure fn u128_zero() -> U128 { return U128 { lo: 0, hi: 0 }; }
+pure fn u128_from(x: u64) -> U128 { return U128 { lo: x, hi: 0 }; }
+pure fn u128_eq(a: U128, b: U128) -> bool { return a.lo == b.lo && a.hi == b.hi; }
+pure fn u128_lt(a: U128, b: U128) -> bool { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo); }
+pure fn u128_le(a: U128, b: U128) -> bool { return a.hi < b.hi || (a.hi == b.hi && a.lo <= b.lo); }
+pure fn u128_cmp(a: U128, b: U128) -> i64 {
+    if a.hi != b.hi { return if a.hi < b.hi { -1 } else { 1 }; }
+    if a.lo != b.lo { return if a.lo < b.lo { -1 } else { 1 }; }
+    return 0;
+}
+pure fn u128_add(a: U128, b: U128) -> U128 {
+    let lo = a.lo + b.lo;
+    let c: u64 = if lo < a.lo { 1 } else { 0 };
+    return U128 { lo: lo, hi: a.hi + b.hi + c };
+}
+pure fn u128_add_checked(a: U128, b: U128) -> U128, bool {
+    let lo = a.lo + b.lo;
+    let c: u64 = if lo < a.lo { 1 } else { 0 };
+    let h1 = a.hi + b.hi;
+    let ov1 = h1 < a.hi;
+    let hi = h1 + c;
+    let ov2 = hi < h1;
+    return U128 { lo: lo, hi: hi }, !(ov1 || ov2);
+}
+pure fn u128_sub(a: U128, b: U128) -> U128 {
+    let bw: u64 = if a.lo < b.lo { 1 } else { 0 };
+    return U128 { lo: a.lo - b.lo, hi: a.hi - b.hi - bw };
+}
+pure fn u128_sub_checked(a: U128, b: U128) -> U128, bool {
+    if u128_lt(a, b) { return U128 { lo: 0, hi: 0 }, false; }
+    return u128_sub(a, b), true;
+}
+pure fn u128_mul(a: U128, b: U128) -> U128 {
+    return U128 { lo: a.lo * b.lo, hi: mul_hi(a.lo, b.lo) + a.lo * b.hi + a.hi * b.lo };
+}
+pure fn u128_shl(a: U128, n: i64) -> U128 {
+    if n <= 0 { return a; }
+    if n >= 128 { return U128 { lo: 0, hi: 0 }; }
+    if n >= 64 { return U128 { lo: 0, hi: a.lo << ((n - 64) as! u64) }; }
+    let s = n as! u64;
+    return U128 { lo: a.lo << s, hi: (a.hi << s) | (a.lo >> (64 - s)) };
+}
+pure fn u128_shr(a: U128, n: i64) -> U128 {
+    if n <= 0 { return a; }
+    if n >= 128 { return U128 { lo: 0, hi: 0 }; }
+    if n >= 64 { return U128 { lo: a.hi >> ((n - 64) as! u64), hi: 0 }; }
+    let s = n as! u64;
+    return U128 { lo: (a.lo >> s) | (a.hi << (64 - s)), hi: a.hi >> s };
+}
+pure fn u128_from_le_bytes(b: const u8[:], off: i64 = 0) -> U128
+requires off >= 0 && off <= b.len - 16 {
+    return U128 { lo: load_le64(b, off), hi: load_le64(b, off + 8) };
+}
+inline fn u128_to_le_bytes(dst: u8[:], off: i64, v: U128)
+requires off >= 0 && off <= dst.len - 16 {
+    store_le64(dst, off, v.lo);
+    store_le64(dst, off + 8, v.hi);
+}
+
 // x's bits rotated by n, an integer of any type taken modulo the width: a
 // negative n turns the other way. Masking n first makes its conversion to
 // i64 exact at every count type. These and byte_swap are the runtime's, so
@@ -1731,6 +1794,14 @@ pure fn std_parse_eight_digits(w: u64) -> u64 {
     v = (v * 100 + (v >> 16)) & 0x0000FFFF0000FFFF;
     return (v * 10000 + (v >> 32)) & 0x00000000FFFFFFFF;
 }
+pure fn std_is_four_digits(w: u32) -> bool {
+    return ((w & 0xF0F0F0F0) | (((w + 0x06060606) & 0xF0F0F0F0) >> 4)) == 0x33333333;
+}
+pure fn std_parse_four_digits(w: u32) -> u64 {
+    var v = (w - 0x30303030) as u64;
+    v = (v * 10 + (v >> 8)) & 0x00FF00FF;
+    return (v * 100 + (v >> 16)) & 0x0000FFFF;
+}
 
 inline fn parse_dec_u64(s: const u8[:], i0: i64) -> u64, bool {
     var i = i0;
@@ -1813,30 +1884,10 @@ fn parse_uint(s: u8[:], base: i64 = 10) -> u64, bool {
     return v, true;
 }
 
-// A decimal float with optional sign, fraction and exponent, or the inf,
-// -inf and nan that print writes; correctly rounded, false otherwise.
-fn parse_flt(s: const u8[:]) -> f64, bool {
-    var i = 0;
-    var neg = false;
-    if s.len > 0 && (s[0] == '-' || s[0] == '+') {
-        neg = s[0] == '-';
-        i = 1;
-    }
-    // The non-finite spellings print and format write: inf and -inf, and
-    // nan, which they never write negative.
-    if i < s.len {
-        let rest = s[i..];
-        if rest == "inf" {
-            return if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }, true;
-        }
-        if i == 0 && rest == "nan" {
-            return 0.0 / 0.0, true;
-        }
-    }
-    // The significant digits as one integer, with the decimal exponent
-    // adjusted for the digits after the point, so the value is
-    // mant * 10^exp10. SWAR 8-digit chunks while within 19 digits.
-    let start = i;
+// Shared SWAR mantissa + optional decimal-fraction scanner (8-digit & 4-digit SWAR).
+// Returns (mant, end_pos, total_digits, frac_digits).
+inline fn float_text::scan_dec(s: const u8[:], start: i64) -> u64, i64, i64, i64 {
+    var i = start;
     var mant: u64 = 0;
     while i + 8 <= s.len && i - start <= 11 {
         let w = load_le64(s, i);
@@ -1850,7 +1901,6 @@ fn parse_flt(s: const u8[:]) -> f64, bool {
         mant = mant * 10 + d;
         i += 1;
     }
-    let whole = mant;
     var digits = i - start;
     var frac_digits = 0;
     if i < s.len && s[i] == '.' {
@@ -1862,6 +1912,13 @@ fn parse_flt(s: const u8[:]) -> f64, bool {
             mant = mant * 100000000 + std_parse_eight_digits(w);
             i += 8;
         }
+        if i + 4 <= s.len && digits + (i - fstart) <= 15 {
+            let w4 = load_le32(s, i) as! u32;
+            if std_is_four_digits(w4) {
+                mant = mant * 10000 + std_parse_four_digits(w4);
+                i += 4;
+            }
+        }
         while i < s.len {
             let d = s[i] - '0';
             if d >= 10 { break; }
@@ -1871,23 +1928,100 @@ fn parse_flt(s: const u8[:]) -> f64, bool {
         frac_digits = i - fstart;
         digits += frac_digits;
     }
-    if digits == 0 { return 0.0, false; }
+    return mant, i, digits, frac_digits;
+}
+
+// Parses a leading decimal float prefix (or inf / -inf / nan), returning
+// (value, consumed_bytes, ok). Cold inf/nan checks sit behind digits == 0.
+fn parse_flt_prefix(s: const u8[:]) -> f64, i64, bool {
+    var start = 0;
+    var neg = false;
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') {
+        neg = s[0] == '-';
+        start = 1;
+    }
+    let mant, end, digits, frac_digits = float_text::scan_dec(s, start);
+    if digits == 0 {
+        if start + 3 <= s.len && s[start] == 'i' && s[start + 1] == 'n' && s[start + 2] == 'f' {
+            return if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }, start + 3, true;
+        }
+        if start == 0 && s.len >= 3 && s[0] == 'n' && s[1] == 'a' && s[2] == 'n' {
+            return 0.0 / 0.0, 3, true;
+        }
+        return 0.0, 0, false;
+    }
     var exp10 = -frac_digits;
-    // Up to 19 digits fit a u64 exactly. With no exponent either, the value
-    // is that integer over a power of ten. Up to 2^53 the integer converts
-    // exactly, so the division by an exact power of ten is the one rounding,
-    // and with no fraction the conversion is. Converting as an i64 takes one
-    // instruction where a u64 takes several on x86-64, and TinyCC's u64
-    // conversion can be an ulp off from 2^63 on: larger integers go on to
-    // quick.
-    if digits <= 19 && i == s.len && mant >> 63 == 0
+    var i = end;
+    if i < s.len && (s[i] == 'e' || s[i] == 'E') {
+        let e_pos = i;
+        i += 1;
+        var eneg = false;
+        if i < s.len && (s[i] == '-' || s[i] == '+') {
+            eneg = s[i] == '-';
+            i += 1;
+        }
+        var e = 0;
+        var edigits = 0;
+        while i < s.len && s[i] >= '0' && s[i] <= '9' {
+            if e < 100000 { e = e * 10 + (s[i] - '0'); }
+            edigits += 1;
+            i += 1;
+        }
+        if edigits == 0 {
+            i = e_pos;
+        } else {
+            exp10 += if eneg { -e } else { e };
+        }
+    }
+    if digits <= 19 && i == end && mant >> 63 == 0
        && (frac_digits == 0 || mant <= float_text::MAX_EXACT) {
         var v: f64 = mant as! i64;
         if exp10 < 0 { v /= float_text::POW10[-exp10]; }
         if neg { v = -v; }
-        return v, true;
+        return v, i, true;
     }
-    let end = i;
+    var v = 0.0;
+    var settled = false;
+    if digits <= 19 { v, settled = float_text::quick(mant, exp10); }
+    guard settled else {
+        let m, taken, dropped = float_text::significant(s, start, end);
+        let x = float_text::nearest(s, start, end, exp10, m, taken, dropped);
+        return if neg { -x } else { x }, i, true;
+    }
+    if neg { v = -v; }
+    return v, i, true;
+}
+
+// A decimal float with optional sign, fraction and exponent, or the inf,
+// -inf and nan that print writes; correctly rounded, false otherwise.
+fn parse_flt(s: const u8[:]) -> f64, bool {
+    let v, consumed, ok = parse_flt_prefix(s);
+    if !ok || consumed != s.len { return 0.0, false; }
+    return v, true;
+}
+
+// Single-rounding IEEE-754 binary32 decimal parser (reusing POW10_128, 0 extra ROM;
+// avoids double-rounding from `parse_flt(s) as f32`).
+fn parse_f32(s: const u8[:]) -> f32, bool {
+    var start = 0;
+    var neg = false;
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') {
+        neg = s[0] == '-';
+        start = 1;
+    }
+    let mant, end, digits, frac_digits = float_text::scan_dec(s, start);
+    if digits == 0 {
+        if start + 3 == s.len && s[start] == 'i' && s[start + 1] == 'n' && s[start + 2] == 'f' {
+            let inf32 = float_text::f32_from_bits(if neg { 0xFF800000 } else { 0x7F800000 });
+            return inf32, true;
+        }
+        if start == 0 && s.len == 3 && s[0] == 'n' && s[1] == 'a' && s[2] == 'n' {
+            return float_text::f32_from_bits(0x7FC00000), true;
+        }
+        return 0.0, false;
+    }
+    var exp10 = -frac_digits;
+    var i = end;
     if i < s.len && (s[i] == 'e' || s[i] == 'E') {
         i += 1;
         var eneg = false;
@@ -1906,18 +2040,13 @@ fn parse_flt(s: const u8[:]) -> f64, bool {
         exp10 += if eneg { -e } else { e };
     }
     if i != s.len { return 0.0, false; }
-    // What quick leaves open, and more than 19 digits, on which mant
-    // wrapped, nearest settles from the digits themselves.
-    var v = 0.0;
-    var settled = false;
-    if digits <= 19 { v, settled = float_text::quick(mant, exp10, whole, frac_digits, end == s.len); }
-    guard settled else {
-        let m, taken, dropped = float_text::significant(s, start, end);
-        let x = float_text::nearest(s, start, end, exp10, m, taken, dropped);
-        return if neg { -x } else { x }, true;
+    if digits <= 19 {
+        let vf, ok = float_text::eisel_lemire_f32(mant, exp10);
+        if ok { return if neg { -vf } else { vf }, true; }
     }
-    if neg { v = -v; }
-    return v, true;
+    let m, taken, dropped = float_text::significant(s, start, end);
+    let x = float_text::nearest_f32(s, start, end, exp10, m, taken, dropped);
+    return if neg { -x } else { x }, true;
 }
 
 // Bytewise lexicographic: -1, 0, 1 (8-byte SWAR `load_le64` + `ctz` fast path).
@@ -2286,32 +2415,16 @@ fn float_text::scale(v: f64, e: i64) -> f64 {
 // -- reading
 
 // The double nearest to mant * 10^exp10, mant of at most 19 digits, and
-// whether that settles it; `whole` is the integer of the digits before a
-// point, frac_digits how many follow it, and `plain` that no exponent
-// does. Where mant is at most 2^53 and the exponent at most 22 either way,
-// that integer and the power of ten that scales it are both exact, so the
-// one multiply or divide is correctly rounded (Clinger's fast path). Where
-// mant is more, as 17 significant digits make, a plain decimal whose whole
-// part w and fraction's digits f make at most 2^53 each is w + f / 10^k:
-// f / 10^k is rounded once, and adding w rounds again, which gives the
-// correctly rounded sum unless the sum lies within an ulp of f / 10^k of a
-// point halfway between two doubles. Rounding is monotonic, so if the sums
-// with f / 10^k nudged an ulp down and up round alike, that is the answer.
-// Any other number goes to eisel_lemire.
-inline fn float_text::quick(mant: u64, exp10: i64, whole: u64, frac_digits: i64,
-                            plain: bool) -> f64, bool {
-    var v: f64 = mant;
+// whether that settles it. Where mant is at most 2^53 and the exponent at
+// most 22 either way, that integer and the power of ten that scales it are
+// both exact, so the one multiply or divide is correctly rounded (Clinger's
+// fast path). Any other number goes straight to Eisel-Lemire (dropping the
+// old slow `divsd` bracket that lost to Eisel-Lemire on modern x86-64/ARM64).
+inline fn float_text::quick(mant: u64, exp10: i64) -> f64, bool {
     if mant <= MAX_EXACT && exp10 >= -22 && exp10 <= 22 {
+        var v: f64 = mant as! i64;
         if exp10 > 0 { v *= POW10[exp10]; } else if exp10 < 0 { v /= POW10[-exp10]; }
         return v, true;
-    }
-    let frac = mant - whole * POW10_U64[frac_digits];
-    if plain && frac_digits > 0 && whole <= MAX_EXACT && frac <= MAX_EXACT {
-        let w: f64 = whole;
-        let f: f64 = frac;
-        let q = f / POW10[frac_digits];
-        v = w + q * 0.9999999999999998;
-        return v, v == w + q * 1.0000000000000002;
     }
     let x, ok = eisel_lemire(mant, exp10);
     return x, ok;
@@ -2399,13 +2512,121 @@ fn float_text::eisel_lemire(mant: u64, exp10: i64) -> f64, bool {
     return f64_from_bits(((exp2 as! u64) << 52) | (r & 0x000FFFFFFFFFFFFF)), true;
 }
 
-// -- exact rounding
+// Single-rounding Eisel-Lemire for binary32 (reusing POW10_128, 0 extra table bytes).
+fn float_text::eisel_lemire_f32(mant: u64, exp10: i64) -> f32, bool {
+    if mant == 0 { return 0.0, true; }
+    if mant <= 0x00FFFFFF && exp10 >= -10 && exp10 <= 10 {
+        var vf: f32 = mant as! u32;
+        if exp10 > 0 { vf *= POW10[exp10] as f32; }
+        else if exp10 < 0 { vf /= POW10[-exp10] as f32; }
+        return vf, true;
+    }
+    guard exp10 >= POW10_128_MIN && exp10 < POW10_128_MIN + POW10_128.len / 2 else {
+        return 0.0, false;
+    }
+    let lz = clz(mant);
+    let m = mant << lz;
+    var exp2 = ((217706 * exp10) >> 16) + 64 + 127 - lz;
+    let row = 2 * (exp10 - POW10_128_MIN);
+    var hi, lo = mul_wide(m, POW10_128[row]);
+    if (hi & 0x3FFFFFFFFF) == 0x3FFFFFFFFF && lo + m < m {
+        let yhi, ylo = mul_wide(m, POW10_128[row + 1]);
+        var mhi = hi;
+        let mlo = lo + yhi;
+        if mlo < lo { mhi++; }
+        if (mhi & 0x3FFFFFFFFF) == 0x3FFFFFFFFF && mlo + 1 == 0 && ylo + m < m {
+            return 0.0, false;
+        }
+        hi = mhi;
+        lo = mlo;
+    }
+    let top = hi >> 63;
+    let sh = top + 38;
+    var r = hi >> sh;
+    if top == 0 { exp2--; }
+    let low_mask = ((1 as u64) << sh) - 1;
+    if lo == 0 && (hi & low_mask) == 0 && (r & 3) == 1 { return 0.0, false; }
+    r += r & 1;
+    r >>= 1;
+    if r >> 24 > 0 {
+        r >>= 1;
+        exp2++;
+    }
+    guard exp2 >= 1 && exp2 < 0xFF else { return 0.0, false; }
+    return f32_from_bits(((exp2 as! u32) << 23) | ((r as! u32) & 0x007FFFFF)), true;
+}
 
-// The C library's split of a double into a fraction in [0.5, 1) and a power
-// of two, its inverse, and bit-level IEEE-754 assembly.
-extern fn float_text::frexp(x: f64, e: i32&) -> f64;
-extern fn float_text::ldexp(x: f64, e: i32) -> f64;
+// Pure-bit IEEE-754 assembly (zero libm frexp/ldexp FFI -> 100% deterministic in #run/WASM).
+pure extern fn float_text::f32_from_bits(bits: u32) -> f32 = "gs_f32_from_bits";
+pure extern fn float_text::f32_to_bits(v: f32) -> u32 = "gs_f32_to_bits";
 pure extern fn float_text::f64_from_bits(bits: u64) -> f64 = "gs_f64_from_bits";
+pure extern fn float_text::f64_to_bits(v: f64) -> u64 = "gs_f64_to_bits";
+
+pure fn float_text::f64_from_mk(m: u64, k: i64) -> f64 {
+    if m == 0 { return 0.0; }
+    if k == -1074 && m < 0x0010000000000000 { return f64_from_bits(m); }
+    let be = k + 1075;
+    if be >= 0x7FF { return 1.0 / 0.0; }
+    return f64_from_bits(((be as! u64) << 52) | (m & 0x000FFFFFFFFFFFFF));
+}
+
+pure fn float_text::f32_from_mk(m: u64, k: i64) -> f32 {
+    if m == 0 { return 0.0; }
+    if k == -149 && m < 0x00800000 { return f32_from_bits(m as! u32); }
+    let be = k + 150;
+    if be >= 0xFF { return f32_from_bits(0x7F800000); }
+    return f32_from_bits(((be as! u32) << 23) | ((m as! u32) & 0x007FFFFF));
+}
+
+fn float_text::nearest_f32(text: u8[:], from: i64, to: i64, e10: i64, mant: u64, taken: i64,
+                           dropped: i64) -> f32 {
+    let digits = taken + dropped;
+    if digits == 0 || digits + e10 < -46 { return 0.0; }
+    if digits + e10 > 40 { return f32_from_bits(0x7F800000); }
+    if dropped == 0 {
+        let vf, ok = eisel_lemire_f32(mant, e10);
+        if ok { return vf; }
+    }
+    let est = scale(mant, e10 + dropped) as f32;
+    var db: u32[>..] = [];
+    for c in text[from..to] {
+        if c != '.' { big_mul_add(db, 10, c - '0'); }
+    }
+    let MAX_F32: u64 = 16777216;
+    var m: u64 = 0;
+    var k: i64 = -149;
+    let eb = f32_to_bits(est);
+    let ebe = ((eb >> 23) & 0xFF) as! i64;
+    if ebe >= 0xFF {
+        m = MAX_F32 - 1;
+        k = 104;
+    } else if ebe == 0 {
+        m = eb & 0x007FFFFF;
+        k = -149;
+    } else {
+        m = (eb & 0x007FFFFF) | 0x00800000;
+        k = ebe - 150;
+    }
+    loop {
+        let up = compare_exact(db, e10, 2 * m + 1, k - 1);
+        if up > 0 || (up == 0 && (m & 1) == 1) {
+            m++;
+            if m == MAX_F32 { m = MAX_F32 / 2; k++; }
+            if k > 104 { return f32_from_bits(0x7F800000); }
+            continue;
+        }
+        if m == 0 { break; }
+        let down = if m == MAX_F32 / 2 && k > -149 { compare_exact(db, e10, 4 * m - 1, k - 2) }
+                   else { compare_exact(db, e10, 2 * m - 1, k - 1) };
+        if down < 0 || (down == 0 && (m & 1) == 1) {
+            m--;
+            if m < MAX_F32 / 2 && k > -149 { m = 2 * m + 1; k--; }
+            continue;
+        }
+        break;
+    }
+    return f32_from_mk(m, k);
+}
 
 // The digits of the shortest form of x, finite and not zero, by magnitude:
 // the runtime's own, what print writes, into out, which holds at least 17.
@@ -2431,13 +2652,14 @@ fn float_text::round_exact(text: u8[:], from: i64, to: i64, e10: i64, v: f64) ->
         m = MAX_EXACT - 1;
         k = 971;
     } else if v > 0.0 {
-        var e: i32 = 0;
-        let f = frexp(v, e);
-        m = (f * 9007199254740992.0) as! u64;
-        k = e - 53;
-        if k < -1074 {
-            m >>= -1074 - k;
+        let vb = bits_of(v);
+        let vbe = ((vb >> 52) & 0x7FF) as! i64;
+        if vbe == 0 {
+            m = vb & 0x000FFFFFFFFFFFFF;
             k = -1074;
+        } else {
+            m = (vb & 0x000FFFFFFFFFFFFF) | 0x0010000000000000;
+            k = vbe - 1075;
         }
     }
     loop {
@@ -2459,7 +2681,7 @@ fn float_text::round_exact(text: u8[:], from: i64, to: i64, e10: i64, v: f64) ->
         }
         break;
     }
-    return ldexp(m, k as! i32);
+    return f64_from_mk(m, k);
 }
 
 // round_exact for w * 10^e10, |e10| <= 27, where the numbers it compares
@@ -2487,7 +2709,7 @@ fn float_text::round_near(w: u64, e10: i64, v: f64) -> f64 {
         }
         break;
     }
-    return if m == m0 && k == k0 { v } else { ldexp(m, k as! i32) };
+    return if m == m0 && k == k0 { v } else { f64_from_mk(m, k) };
 }
 
 // w * 10^e10 against h * 2^p, as compare_exact. That is w * 5^e10 against
@@ -2961,43 +3183,69 @@ fn eytzinger_lower_bound(eyt: const i64[:], key: i64) -> i64 {
     return k >> shift;
 }
 
-// Generic 8-bit LSD Radix Sort for unsigned integers (`u32`, `u64`):
-// single-pass multi-histogram (`u32` bins halve L1d stack) + skips constant byte lanes.
-fn radix_sort_uint<T>(a: T[:], passes: i64) {
+// Branchless unsigned IEEE-754 totalOrder bit-bijections (-NaN < -Inf < -0.0 < +0.0 < +Inf < +NaN).
+// 100% unsigned arithmetic (no implementation-defined signed shifts), Z3 QF_BV round-trip provable.
+pure fn f32_bits_to_sortable(b: u32) -> u32 {
+    let mask: u32 = 0 - (b >> 31);
+    return b ^ (mask | 0x80000000);
+}
+pure fn sortable_to_f32_bits(u: u32) -> u32 {
+    let mask = ((u >> 31) - 1) | 0x80000000;
+    return u ^ mask;
+}
+pure fn f64_bits_to_sortable(b: u64) -> u64 {
+    let mask: u64 = 0 - (b >> 63);
+    return b ^ (mask | 0x8000000000000000);
+}
+pure fn sortable_to_f64_bits(u: u64) -> u64 {
+    let mask = ((u >> 63) - 1) | 0x8000000000000000;
+    return u ^ mask;
+}
+pure fn f32_to_sortable_u32(x: f32) -> u32 { return f32_bits_to_sortable(float_text::f32_to_bits(x)); }
+pure fn sortable_u32_to_f32(u: u32) -> f32 { return float_text::f32_from_bits(sortable_to_f32_bits(u)); }
+pure fn f64_to_sortable_u64(x: f64) -> u64 { return f64_bits_to_sortable(float_text::f64_to_bits(x)); }
+pure fn sortable_u64_to_f64(u: u64) -> f64 { return float_text::f64_from_bits(sortable_to_f64_bits(u)); }
+
+// Single-scratch fused 8-bit LSD Radix Sort for unsigned/signed ints & totalOrder floats:
+// single-pass multi-histogram (`u32` bins) + skips constant byte lanes + exactly 1 `tmp: T[>..]` alloc.
+fn radix_sort_keyed<T, U, KeyFn>(a: T[:], passes: i64, zero_t: T) {
     let n = a.len;
     if n <= 1 { return; }
     assert(n < 2147483648);
     var hist:    u32[2048] = [0; 2048];
-    var or_all:  T         = 0;
-    var and_all: T         = ~0;
+    var or_all:  U         = 0;
+    var and_all: U         = ~0;
     for x in a {
-        or_all |= x;
-        and_all &= x;
+        let k: U = KeyFn(x);
+        or_all |= k;
+        and_all &= k;
         for pass in 0..passes {
-            hist[pass * 256 + ((x >> ((pass * 8) as! T)) & 255) as! i64] += 1;
+            hist[pass * 256 + ((k >> ((pass * 8) as! U)) & 255) as! i64] += 1;
         }
     }
     let diff = or_all ^ and_all;
     if diff == 0 { return; }
     var tmp: T[>..] = [];
-    tmp.resize(n, 0);
+    tmp.resize(n, zero_t);
     var in_a = true;
     for pass in 0..passes {
-        let shift = (pass * 8) as! T;
+        let shift = (pass * 8) as! U;
         if ((diff >> shift) & 255) != 0 {
             let base = pass * 256;
             var sum: u32 = 0;
             for b in 0..256 { let c = hist[base + b]; hist[base + b] = sum; sum += c; }
             if in_a {
                 for x in a {
-                    let b = base + ((x >> shift) & 255) as! i64;
+                    let k: U = KeyFn(x);
+                    let b = base + ((k >> shift) & 255) as! i64;
                     let dst = hist[b] as i64;
                     tmp[dst] = x;
                     hist[b] = (dst + 1) as! u32;
                 }
             } else {
                 for x in tmp {
-                    let b = base + ((x >> shift) & 255) as! i64;
+                    let k: U = KeyFn(x);
+                    let b = base + ((k >> shift) & 255) as! i64;
                     let dst = hist[b] as i64;
                     a[dst] = x;
                     hist[b] = (dst + 1) as! u32;
@@ -3009,18 +3257,9 @@ fn radix_sort_uint<T>(a: T[:], passes: i64) {
     if !in_a { copy_from(a, tmp[..]); }
 }
 
-fn radix_sort_u32(a: u32[:]) { radix_sort_uint(a, 4); }
-fn radix_sort_u64(a: u64[:]) { radix_sort_uint(a, 8); }
-
-fn radix_sort_signed<S, U>(a: S[:], passes: i64, sign_bit: U) {
-    let n = a.len;
-    if n <= 1 { return; }
-    var keys: U[>..] = [];
-    keys.resize(n, 0);
-    for i in 0..n { keys[i] = (a[i] as! U) ^ sign_bit; }
-    radix_sort_uint(keys[..], passes);
-    for i in 0..n { a[i] = (keys[i] ^ sign_bit) as! S; }
-}
-
-fn radix_sort_i32(a: i32[:]) { radix_sort_signed<i32, u32>(a, 4, 0x80000000); }
-fn radix_sort_i64(a: i64[:]) { radix_sort_signed<i64, u64>(a, 8, 0x8000000000000000); }
+fn radix_sort_u32(a: u32[:]) { radix_sort_keyed<u32, u32>(a, 4, 0) { x => x } }
+fn radix_sort_u64(a: u64[:]) { radix_sort_keyed<u64, u64>(a, 8, 0) { x => x } }
+fn radix_sort_i32(a: i32[:]) { radix_sort_keyed<i32, u32>(a, 4, 0) { x => (x as! u32) ^ 0x80000000 } }
+fn radix_sort_i64(a: i64[:]) { radix_sort_keyed<i64, u64>(a, 8, 0) { x => (x as! u64) ^ 0x8000000000000000 } }
+fn radix_sort_f32(a: f32[:]) { radix_sort_keyed<f32, u32>(a, 4, 0.0) { x => f32_to_sortable_u32(x) } }
+fn radix_sort_f64(a: f64[:]) { radix_sort_keyed<f64, u64>(a, 8, 0.0) { x => f64_to_sortable_u64(x) } }

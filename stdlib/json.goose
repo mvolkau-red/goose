@@ -503,7 +503,6 @@ fn scan_number(text: u8[:], at: i64) -> Number {
         pos++;
     }
     let int_end = pos;
-    let whole = mant;
     let int_digits = int_end - int_start;
     var frac_digits = 0;
     if pos < text.len && text[pos] == '.' {
@@ -534,7 +533,7 @@ fn scan_number(text: u8[:], at: i64) -> Number {
         exp10 += e;
         end = exp_end;
     }
-    var v, ok = float_text::quick(mant, exp10, whole, frac_digits, end == pos);
+    var v, ok = float_text::quick(mant, exp10);
     guard ok else { return scan_number_general(text, at); }
     if neg { v = -v; }
     let is_int = frac_digits == 0 && end == pos && (mant <= MAX_I64 || (neg && mant == MAX_I64 + 1));

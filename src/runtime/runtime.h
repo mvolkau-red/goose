@@ -383,6 +383,12 @@ typedef double gs_vf64_8 __attribute__((vector_size(64), aligned(1), may_alias))
 typedef float gs_vf32_4 __attribute__((vector_size(16), aligned(1), may_alias));
 typedef float gs_vf32_8 __attribute__((vector_size(32), aligned(1), may_alias));
 typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias));
+typedef uint8_t gs_vu8_16 __attribute__((vector_size(16), aligned(1), may_alias));
+typedef uint8_t gs_vu8_32 __attribute__((vector_size(32), aligned(1), may_alias));
+typedef uint32_t gs_vu32_4 __attribute__((vector_size(16), aligned(1), may_alias));
+typedef uint32_t gs_vu32_8 __attribute__((vector_size(32), aligned(1), may_alias));
+typedef uint64_t gs_vu64_2 __attribute__((vector_size(16), aligned(1), may_alias));
+typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias));
 #define GS_VLD(V, p) (*(const V *)(const void *)(p))
 #define GS_VST(V, p, x) ((void)(*(V *)(void *)(p) = (x)))
 #else
@@ -390,7 +396,7 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #define GS_VEC 0
 #endif
 
-#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
+#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__)
 #ifndef GS_SIMD
 #define GS_SIMD 2
 #endif

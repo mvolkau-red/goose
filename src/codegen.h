@@ -1406,13 +1406,15 @@ struct CodeGen {
     string GenSliceEq(TypeExpr *st, const string &l, const string &r);
     string GenRangeEq(TypeExpr *elem, const string &ae, const string &an, const string &be,
                       const string &bn);
+    enum VecElem { VE_F32, VE_F64, VE_U8, VE_U32, VE_U64 };
     void GenElemwiseInto(TypeExpr *t, TType op, Line line, const string &l,
                          const string &r, const string &dst,
                          bool lscalar = false, bool rscalar = false);
-    void GenElemwiseNegInto(TypeExpr *t, Line line, const string &x, const string &dst);
-    bool VecShape(TypeExpr *t, FltStorage &fs, int64_t &n);
-    string VecType(FltStorage fs, int64_t n);
-    string VecOperand(TypeExpr *t, FltStorage fs, const string &x, bool scalar);
+    void GenElemwiseNegInto(TypeExpr *t, Line line, const string &x, const string &dst,
+                            bool bitnot = false);
+    bool VecShape(TypeExpr *t, VecElem &ve, int64_t &n);
+    string VecType(VecElem ve, int64_t n);
+    string VecOperand(TypeExpr *t, VecElem ve, const string &x, bool scalar);
     string VecLoad(const string &vt, int64_t n, const string &v, bool scalar);
     void GenElemwiseLeaves(TypeExpr *t, const string &dst,
                            const function<string(TypeExpr *, const string &)> &leaf);
@@ -1849,7 +1851,7 @@ struct CodeGen {
         bool can_force_inline = sp->sf && !sp->sf->isrec && !sp->incycle && !sp->sf->coro &&
                                 !sp->sf->issimd && !sp->sf->isexport && !sp->sf->isthread;
         bool want_noinline = sp->outofline || h.noinl;
-        bool want_inline = sp->cinline || (h.inl && can_force_inline);
+        bool want_inline = (sp->cinline || h.inl) && can_force_inline;
         if (h.hot && !h.cold) a += "GS_HOT ";
         if (h.cold) a += "GS_COLD ";
         if (want_noinline) a += "GS_NOINLINE ";
