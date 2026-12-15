@@ -1,7 +1,7 @@
 // Zero-allocation RFC 3986 URL parser & percent-encoding codec.
 namespace url;
 
-import std;
+import std, search;
 
 struct Url {
     scheme:   const u8[:],
@@ -113,13 +113,19 @@ pure fn is_unreserved(b: u8) -> bool {
 
 fn encode_component(out: u8[>..]&, s: const u8[:]) {
     let hex = "0123456789ABCDEF";
-    for b in s {
-        if is_unreserved(b) {
-            out.push(b);
-        } else {
+    var pos: i64 = 0;
+    while pos < s.len {
+        let clean = search::scan_fast(search::LUT_URL_ENC, s[pos..]);
+        if clean > 0 {
+            out.append(s[pos..pos + clean]);
+            pos += clean;
+        }
+        if pos < s.len {
+            let b = s[pos];
             out.push('%');
             out.push(hex[(b >> 4) as i64]);
             out.push(hex[(b & 15) as i64]);
+            pos += 1;
         }
     }
 }

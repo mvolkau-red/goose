@@ -26,30 +26,14 @@ fn format_key(out: u8[>..]&, key: u8[:]) {
     out.append("\":");
 }
 
-// s with its quotes, backslashes and control characters escaped (AVX2/SSSE3 nibble-LUT + SWAR).
+// s with its quotes, backslashes and control characters escaped via `search::scan_fast`.
 fn format_escaped(out: u8[>..]&, s: u8[:]) {
     var start: i64 = 0;
     var i:     i64 = 0;
     while i < s.len {
-        if s.len - i >= 16 {
-            let hit = search::find_any(search::LUT_JSON_ESC, s[i..]);
-            if hit < 0 { break; }
-            i += hit;
-        } else {
-            if i + 8 <= s.len {
-                let w = load_le64(s, i);
-                let bad = swar::lt8(w, swar::broadcast8(0x20))
-                        | swar::eq8(w, swar::broadcast8('"'))
-                        | swar::eq8(w, swar::broadcast8('\\'));
-                if bad != 0 { i += swar::first_lane8(bad); } else { i += 8; }
-            }
-            while i < s.len {
-                let c = s[i];
-                if c < 0x20 || c == '"' || c == '\\' { break; }
-                i += 1;
-            }
-            if i >= s.len { break; }
-        }
+        let clean = search::scan_fast(search::LUT_JSON_ESC, s[i..]);
+        i += clean;
+        if i >= s.len { break; }
         let c = s[i];
         out.append(s[start..i]);
         start = i + 1;

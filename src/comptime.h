@@ -1177,9 +1177,24 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
     auto pureprog = cachedpure;
     string impurewhy;
     if (!cached && env.cacheonly) {
-        if (!rq.value && !rq.internal && env.stale_fallback) {
-            auto it = env.stale_fallback->find(site_key);
-            if (it != env.stale_fallback->end()) return it->second;
+        if (!rq.value && !rq.internal) {
+            auto here = DirOf(rq.file);
+            auto nested = here.size() > 19 && here.compare(here.size() - 19, 19, "comptime-generated/") == 0;
+            auto ddir = !env.dumpdir.empty() ? env.dumpdir : nested ? here.substr(0, here.size() - 1) : cat(here, "comptime-generated");
+            auto path = cat(ddir, "/", PathStem(rq.file), ".run", rq.nth, ".goose");
+            if (env.stale_fallback) {
+                auto it = env.stale_fallback->find(site_key);
+                if (it != env.stale_fallback->end()) {
+                    name = path;
+                    return it->second;
+                }
+            }
+            string disk;
+            if (LoadFile(path, disk) && disk.rfind("// Written by the compiler:", 0) == 0) {
+                name = path;
+                if (env.stale_fallback) (*env.stale_fallback)[site_key] = disk;
+                return disk;
+            }
         }
         return "";   // Not run yet: no declarations from it, no error.
     }
@@ -2292,6 +2307,8 @@ void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const str
     env->cacheonly = true;
     env->outer = &ast;
     env->stale_fallback = stale_fallback;
+    ast.comptime_stale_ok = (stale_fallback != nullptr);
+    ast.target.mode = "check";
     ast.comptime = [env](Ast::ComptimeRequest &rq, string &name) { return RunComptime(rq, name, *env); };
     ast.comptime_batch = [env](vector<Ast::BatchBakeItem> &items) { RunComptimeBatch(items, *env); };
     ast.eval_notes_fn = [env](Ast &a) { EvaluateComptimeNotes(a, *env); };

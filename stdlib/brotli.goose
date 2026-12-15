@@ -476,16 +476,17 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
 // ---- Persistent 64 KiB Sliding-Window `BrotliStream` (~80 KiB total RAM for Safari/HTTP SSE!) ----
 
 struct BrotliStream {
-    win:       u8[131072], // 64 KiB persistent history + up to 64 KiB new chunk
     win_len:   i64 = 0,
     htab:      i32[4096],  // 16 KiB L1D-hot LZ77 hash table
     dist_ring: i64[4],     // RFC 7932 §4 distance ring buffer `[4, 11, 15, 16]`
     ring_idx:  i64 = 3,    // most recent entry is `dist_ring[ring_idx & 3]`
     bw:        compress_core::BitWriter,
     started:   bool = false,
+    win:       u8[>..] = [], // Heap-backed 128 KiB buffer (64 KiB persistent history + 64 KiB chunk)
 }
 
 fn brotli_stream_init(s: BrotliStream&, out: u8[>..]&) {
+    if s.win.len < 131072 { s.win.resize(131072, 0); }
     s.win_len = 0;
     for i in 0..4096 { s.htab[i] = -1; }
     // RFC 7932 §4 initial ring buffer: last=4, 2nd=11, 3rd=15, 4th=16 -> index 3 holds 4!

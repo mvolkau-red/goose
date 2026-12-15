@@ -6,7 +6,7 @@
 //   - HTTP/1.1 (`KnownHeaders`, `BodyPort`, `ChunkPort`, `gzip`) + HTTP/2 (`H2Req`, `H2_DATA` buffering,
 //     `WINDOW_UPDATE`, multiplexed H2 SSE) + optional TLS 1.3 ALPN/kTLS (`--tls-cert`/`--tls-key`)
 //   - Async SQLite WAL `writer_actor` with Linux `eventfd` wakeup (zero busy-spin) & Tier-1 `GOOSE_DEV_LISTEN_FD` handoff.
-import std, os, fs, http, http_io, io_ring, sse, crypto, gzip, sqlite, slot_pool, dictionary;
+import std, os, fs, http, http_io, io_ring, sse, crypto, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
 
 namespace web_rt;
 
@@ -48,7 +48,7 @@ struct H2StreamReq {
     query_len:  u16       = 0,
     auth_len:   u16       = 0,
     body_len:   i32       = 0,
-    accept_gz:  bool      = false,
+    accept_enc: u8        = 0,
     method:     u8[16]    = [0; 16],
     path:       u8[256]   = [0; 256],
     query:      u8[1024]  = [0; 1024],
@@ -85,10 +85,12 @@ root struct Ctx {
     is_h2:        bool                          = false,
     h2_from_buf:  bool                          = false,
     keep_alive:   bool                          = true,
-    accept_gz:    bool                          = false,
+    accept_enc:   u8                            = 0,
     enable_gz:    bool                          = false,
     allow_quit:   bool                          = false,
     quit_req:     bool                          = false,
+    draining:     bool                          = false,
+    gfork_lsn:    u64                           = 0,
     close_after:  bool                          = false,
     paused:       bool                          = false,
     rbuf:         u8[>..]                       = [],
@@ -145,16 +147,42 @@ fn h2_write_data_frames(w: u8[>..]&, sid: u32, body: const u8[:]) {
     }
 }
 
-// Writes one HTTP/2 response (HEADERS + 16 KiB DATA frames, optional gzip `content-encoding`).
-fn h2_reply(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[:], body: const u8[:], is_gzip: bool = false) {
+// Writes one HTTP/2 response (HEADERS + 16 KiB DATA frames, optional `content-encoding`, `vary`, & `x-gfork-lsn`).
+fn h2_reply(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[:], body: const u8[:], enc: u8 = 0, gfork_lsn: u64 = 0) {
     hblk.clear();
     http::hpack_encode_response(hblk, status, ctype, body.len);
-    if is_gzip {
+    let ename = http::encoding_name(enc);
+    if ename.len > 0 {
         http::hpack_encode_int(hblk, 26, 4, 0);
-        http::hpack_encode_str(hblk, "gzip");
+        http::hpack_encode_str(hblk, ename);
+        http::hpack_encode_int(hblk, 59, 4, 0);
+        http::hpack_encode_str(hblk, "Accept-Encoding");
+    }
+    if gfork_lsn > 0 {
+        http::hpack_encode_int(hblk, 0, 4, 0);
+        http::hpack_encode_str(hblk, "x-gfork-lsn");
+        http::hpack_encode_str(hblk, str(gfork_lsn)[..]);
     }
     http::h2_write_frame(w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS, sid, hblk);
     h2_write_data_frames(w, sid, body);
+}
+
+pure fn is_compressible_ctype(ctype: const u8[:]) -> bool {
+    if ctype.len >= 6 && (ctype[..6] == "image/" || ctype[..6] == "video/" || ctype[..6] == "audio/") { return false; }
+    if ctype.len >= 10 && ctype[..10] == "font/woff2" { return false; }
+    if ctype.len >= 16 && (ctype[..16] == "application/gzip" || ctype[..16] == "application/zstd") { return false; }
+    if ctype.len >= 15 && ctype[..15] == "application/zip" { return false; }
+    return true;
+}
+
+// Reads optional graceful-drain readiness grace window in ms (default 150 ms so `/readyz` serves 503).
+fn drain_grace_ns() -> i64 {
+    var ev: u8[>..] = [];
+    if env("GOOSE_DRAIN_GRACE_MS", ev) && ev.len > 0 {
+        let v, pok = parse_int(ev[..]);
+        if pok && v >= 0 && v <= 5000 { return v * 1000000; }
+    }
+    return 150000000;
 }
 
 // Fast-path response for static responses (pre-baked verbatim HTTP/1.1 bytes + H2 fallback).
@@ -171,35 +199,66 @@ fn send_raw_or_h2(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
 
 fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
               status: i64, ctype: const u8[:], body: const u8[:]) {
-    if ctx.enable_gz && ctx.accept_gz && body.len >= 512 {
+    var enc: u8 = http::ENC_NONE;
+    if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && body.len >= 512 &&
+       status != 204 && status != 304 && is_compressible_ctype(ctype) {
         ctx.gz_buf.clear();
-        gzip::compress(body, ctx.gz_buf);
-        if ctx.is_h2 {
-            http::abort_response(port);
-            h2_reply(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, ctx.gz_buf[..], true);
-            return;
-        }
-        http::abort_response(port);
-        format(w, "HTTP/1.1 ", status, " ", http::status_reason(status),
-               "\r\nContent-Type: ", ctype,
-               "\r\nContent-Encoding: gzip\r\nContent-Length: ", ctx.gz_buf.len,
-               if ctx.keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
-        w.append(ctx.gz_buf[..]);
-        return;
+        if ctx.accept_enc == http::ENC_ZSTD { zstd::compress(body, ctx.gz_buf); }
+        else if ctx.accept_enc == http::ENC_BR { brotli::compress(body, ctx.gz_buf); }
+        else { gzip::compress(body, ctx.gz_buf); }
+        if ctx.gz_buf.len > 0 && ctx.gz_buf.len < body.len { enc = ctx.accept_enc; }
     }
+    let payload = if enc != http::ENC_NONE { ctx.gz_buf[..] } else { body };
     if ctx.is_h2 {
         http::abort_response(port);
-        h2_reply(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, body);
+        h2_reply(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, payload, enc, ctx.gfork_lsn);
+        return;
+    }
+    if enc != http::ENC_NONE || ctx.gfork_lsn > 0 {
+        http::abort_response(port);
+        format(w, "HTTP/1.1 ", status, " ", http::status_reason(status),
+               "\r\nContent-Type: ", ctype);
+        if enc != http::ENC_NONE {
+            format(w, "\r\nContent-Encoding: ", http::encoding_name(enc), "\r\nVary: Accept-Encoding");
+        }
+        format(w, "\r\nContent-Length: ", payload.len);
+        if ctx.gfork_lsn > 0 { format(w, "\r\nX-Gfork-LSN: ", ctx.gfork_lsn); }
+        w.append(if ctx.keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
+        if payload.len > 0 { w.append(payload); }
         return;
     }
     http::send_response(port, w, status, ctype, body, ctx.keep_alive);
 }
 
+// Built-in production liveness/readiness probes (`/healthz`, `/readyz`), `/quit` & 404 fallback.
+#cold
+fn dispatch_builtin_fallback(ctx: Ctx&, port: linear http::ResponsePort, path: const u8[:]) {
+    if path == "/healthz" {
+        send_bytes(ctx, port, ctx.wbuf, 200, "text/plain", "ok");
+        return;
+    }
+    if path == "/readyz" {
+        if ctx.draining {
+            ctx.keep_alive = false;
+            send_bytes(ctx, port, ctx.wbuf, 503, "text/plain", "draining");
+        } else {
+            send_bytes(ctx, port, ctx.wbuf, 200, "text/plain", "ready");
+        }
+        return;
+    }
+    if ctx.allow_quit && path == "/quit" {
+        send_bytes(ctx, port, ctx.wbuf, 200, "text/plain", "bye");
+        ctx.quit_req = true;
+        return;
+    }
+    send_bytes(ctx, port, ctx.wbuf, 404, "text/plain", "not found");
+}
+
 // Zero-copy streaming body helper: on HTTP/1.1 writes straight into `w` via linear `BodyPort`
-// (or compresses with gzip when `ctx.accept_gz`); on HTTP/2 captures into `ctx.h2_body`.
+// (or compresses when `ctx.accept_enc != ENC_NONE` / stamps `X-Gfork-LSN`); on HTTP/2 captures into `ctx.h2_body`.
 fn send_streamed<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                     status: i64, ctype: const u8[:]) {
-    if ctx.is_h2 || (ctx.enable_gz && ctx.accept_gz) {
+    if ctx.is_h2 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
         ctx.h2_body.clear();
         F(ctx.h2_body);
         send_bytes(ctx, port, w, status, ctype, ctx.h2_body[..]);
@@ -291,6 +350,9 @@ fn auth_token(c: const Ctx&) -> const u8[:] {
 }
 fn db_read(c: const Ctx&) -> i64 = c.rdb_handle;
 fn db_write_handle(c: const Ctx&) -> i64 = if c.wdb_handle != 0 { c.wdb_handle } else { c.rdb_handle };
+fn set_gfork_lsn(c: Ctx&, lsn: u64) { c.gfork_lsn = lsn; }
+pure fn accept_encoding(c: const Ctx&) -> u8 = c.accept_enc;
+pure fn is_draining(c: const Ctx&) -> bool = c.draining;
 
 fn datastar_count(c: Ctx&) -> i64, bool {
     return sse::datastar_parse_count(ctx_query(c), c.scratch);
@@ -360,7 +422,7 @@ fn send_streamed_query<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]
                           status: i64, ctype: const u8[:], sql: const u8[:]) {
     let st = sqlite::prepare(ctx.rdb_handle, sql);
     defer if st != 0 { sqlite::stmt_reset(st); }
-    if ctx.is_h2 || (ctx.enable_gz && ctx.accept_gz) {
+    if ctx.is_h2 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
         ctx.h2_body.clear();
         {
             var q = Query { st: st, buf: ctx.scratch };
@@ -589,6 +651,8 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     var ev_lens:  i64[>..] = [];
     var req = http::Req { .. };
     var running = true;
+    var drain_deadline_ns: i64 = 0;
+    var drain_grace_until_ns: i64 = 0;
 
     fn release_aux(sidx: i64) {
         if sidx < 0 || sidx >= slots.len { return; }
@@ -645,12 +709,13 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         }
     }
 
-    fn dispatch_h2_inline(sidx: i64, sid: u32, accept_gz: bool) {
+    fn dispatch_h2_inline(sidx: i64, sid: u32, accept_enc: u8) {
         ctx.is_h2 = true;
         ctx.h2_from_buf = false;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
-        ctx.accept_gz = accept_gz;
+        ctx.accept_enc = accept_enc;
+        ctx.gfork_lsn = 0;
         ctx.auth_off = 0; ctx.auth_len = 0;
         ctx.conn_fd = sidx;
         ctx.conn_sidx = sidx;
@@ -663,12 +728,13 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     }
 
     fn dispatch_h2_buffered(sidx: i64, sid: u32, meth: const u8[:], path: const u8[:],
-                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_gz: bool) {
+                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_enc: u8) {
         ctx.is_h2 = true;
         ctx.h2_from_buf = true;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
-        ctx.accept_gz = accept_gz;
+        ctx.accept_enc = accept_enc;
+        ctx.gfork_lsn = 0;
         ctx.auth_off = 0; ctx.auth_len = 0;
         ctx.conn_fd = sidx;
         ctx.conn_sidx = sidx;
@@ -719,7 +785,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 if hdr_off > hdr_end { return -1; }
                 if !http::hpack_decode_req(hpack_pool.items[hi], payload[hdr_off..hdr_end], ctx.h2_req) { return -1; }
                 if (fh.flags & http::H2_FLAG_END_STREAM) != 0 {
-                    dispatch_h2_inline(sidx, fh.stream_id, ctx.h2_req.accept_gz);
+                    dispatch_h2_inline(sidx, fh.stream_id, ctx.h2_req.accept_enc);
                 } else {
                     let meth = http::h2_req_method(ctx.h2_req);
                     let path = http::h2_req_path(ctx.h2_req);
@@ -736,7 +802,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     h2d_pool.items[di].query_len = query.len as! u16;
                     h2d_pool.items[di].auth_len = auth.len as! u16;
                     h2d_pool.items[di].body_len = 0;
-                    h2d_pool.items[di].accept_gz = ctx.h2_req.accept_gz;
+                    h2d_pool.items[di].accept_enc = ctx.h2_req.accept_enc;
                     if meth.len > 0 { copy_from(h2d_pool.items[di].method[0..meth.len], meth); }
                     if path.len > 0 { copy_from(h2d_pool.items[di].path[0..path.len], path); }
                     if query.len > 0 { copy_from(h2d_pool.items[di].query[0..query.len], query); }
@@ -778,13 +844,13 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         let ql = h2d_pool.items[di].query_len as i64;
                         let al = h2d_pool.items[di].auth_len as i64;
                         let bl = h2d_pool.items[di].body_len as i64;
-                        let agz = h2d_pool.items[di].accept_gz;
+                        let aenc = h2d_pool.items[di].accept_enc;
                         dispatch_h2_buffered(sidx, fh.stream_id,
                                              h2d_pool.items[di].method[0..ml],
                                              h2d_pool.items[di].path[0..pl],
                                              h2d_pool.items[di].query[0..ql],
                                              h2d_pool.items[di].auth[0..al],
-                                             h2d_pool.items[di].body[0..bl], agz);
+                                             h2d_pool.items[di].body[0..bl], aenc);
                         bp_free(h2d_pool, di);
                         slots[sidx].h2_d_idx = -1;
                     }
@@ -807,13 +873,9 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             ctx.is_h2 = false;
             ctx.h2_from_buf = false;
             ctx.h2_sid = 0;
-            ctx.keep_alive = req.keep_alive;
-            if GZ {
-                let slice = ctx.rbuf[off..off + consumed];
-                ctx.accept_gz = http::accepts_gzip(slice, req);
-            } else {
-                ctx.accept_gz = false;
-            }
+            ctx.keep_alive = if ctx.draining { false } else { req.keep_alive };
+            ctx.gfork_lsn = 0;
+            ctx.accept_enc = if GZ { http::req_accept_encoding(ctx.rbuf[off..off + consumed], req) } else { http::ENC_NONE };
             if (req.kh_mask & ((1 as u32) << (http::KH_AUTHORIZATION as! u32))) != 0 {
                 ctx.auth_off = off + (req.kh_off[http::KH_AUTHORIZATION] as i64);
                 ctx.auth_len = req.kh_len[http::KH_AUTHORIZATION] as i64;
@@ -858,6 +920,25 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     }
 
     while running {
+        if !ctx.draining && signal_fired() != 0 {
+            ctx.draining = true;
+            let now_ns = clock_ns();
+            drain_grace_until_ns = now_ns + drain_grace_ns();
+            drain_deadline_ns = now_ns + 5000000000;
+        }
+        if ctx.draining {
+            let now_ns = clock_ns();
+            var in_fl: i64 = ctx.pending_wr.count;
+            for sl in slots {
+                if sl.fd >= 0 && (sl.in_flight > 0 || sl.h2_d_idx >= 0) {
+                    in_fl += if sl.in_flight > 0 { sl.in_flight } else { 1 };
+                }
+            }
+            if (in_fl == 0 && now_ns >= drain_grace_until_ns) || now_ns >= drain_deadline_ns {
+                running = false;
+                break;
+            }
+        }
         if ctx.pending_wr.count > 0 {
             loop {
                 let ack, got = mpoll<sqlite::WriteAck>();
@@ -1032,6 +1113,8 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     var req = http::Req { .. };
     var next_conn_gen: i64 = 1;
     var running = true;
+    var drain_deadline_ns: i64 = 0;
+    var drain_grace_until_ns: i64 = 0;
 
     fn close_slot(sidx: i64) {
         if sidx < 0 || sidx >= pool.items.len { return; }
@@ -1176,12 +1259,13 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         if want_close { close_slot(sidx); }
     }
 
-    fn dispatch_h2_inline(sidx: i64, sid: u32, accept_gz: bool) {
+    fn dispatch_h2_inline(sidx: i64, sid: u32, accept_enc: u8) {
         ctx.is_h2 = true;
         ctx.h2_from_buf = false;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
-        ctx.accept_gz = accept_gz;
+        ctx.accept_enc = accept_enc;
+        ctx.gfork_lsn = 0;
         ctx.auth_off = 0; ctx.auth_len = 0;
         ctx.conn_fd = pool.items[sidx].fd;
         ctx.conn_sidx = sidx;
@@ -1194,12 +1278,13 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     }
 
     fn dispatch_h2_buffered(sidx: i64, sid: u32, meth: const u8[:], path: const u8[:],
-                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_gz: bool) {
+                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_enc: u8) {
         ctx.is_h2 = true;
         ctx.h2_from_buf = true;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
-        ctx.accept_gz = accept_gz;
+        ctx.accept_enc = accept_enc;
+        ctx.gfork_lsn = 0;
         ctx.auth_off = 0; ctx.auth_len = 0;
         ctx.conn_fd = pool.items[sidx].fd;
         ctx.conn_sidx = sidx;
@@ -1250,7 +1335,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                 if hdr_off > hdr_end { return -1; }
                 if !http::hpack_decode_req(hpack_pool.items[hi], payload[hdr_off..hdr_end], ctx.h2_req) { return -1; }
                 if (fh.flags & http::H2_FLAG_END_STREAM) != 0 {
-                    dispatch_h2_inline(sidx, fh.stream_id, ctx.h2_req.accept_gz);
+                    dispatch_h2_inline(sidx, fh.stream_id, ctx.h2_req.accept_enc);
                 } else {
                     let meth = http::h2_req_method(ctx.h2_req);
                     let path = http::h2_req_path(ctx.h2_req);
@@ -1268,7 +1353,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     h2d_pool.items[di].query_len = query.len as! u16;
                     h2d_pool.items[di].auth_len = auth.len as! u16;
                     h2d_pool.items[di].body_len = 0;
-                    h2d_pool.items[di].accept_gz = ctx.h2_req.accept_gz;
+                    h2d_pool.items[di].accept_enc = ctx.h2_req.accept_enc;
                     if meth.len > 0 { copy_from(h2d_pool.items[di].method[0..meth.len], meth); }
                     if path.len > 0 { copy_from(h2d_pool.items[di].path[0..path.len], path); }
                     if query.len > 0 { copy_from(h2d_pool.items[di].query[0..query.len], query); }
@@ -1312,13 +1397,13 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                         let ql = h2d_pool.items[di].query_len as i64;
                         let al = h2d_pool.items[di].auth_len as i64;
                         let bl = h2d_pool.items[di].body_len as i64;
-                        let agz = h2d_pool.items[di].accept_gz;
+                        let aenc = h2d_pool.items[di].accept_enc;
                         dispatch_h2_buffered(sidx, fh.stream_id,
                                              h2d_pool.items[di].method[0..ml],
                                              h2d_pool.items[di].path[0..pl],
                                              h2d_pool.items[di].query[0..ql],
                                              h2d_pool.items[di].auth[0..al],
-                                             h2d_pool.items[di].body[0..bl], agz);
+                                             h2d_pool.items[di].body[0..bl], aenc);
                         bp_free(h2d_pool, di);
                         pool.items[sidx].h2_d_idx = -1;
                     }
@@ -1338,12 +1423,12 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             let consumed = http::parse_request(ctx.rbuf[off..], req);
             if consumed == 0 { break; }
             if consumed < 0 { should_close = true; break; }
-            let slice = ctx.rbuf[off..off + consumed];
             ctx.is_h2 = false;
             ctx.h2_from_buf = false;
             ctx.h2_sid = 0;
-            ctx.keep_alive = req.keep_alive;
-            ctx.accept_gz = if ctx.enable_gz { http::accepts_gzip(slice, req) } else { false };
+            ctx.keep_alive = if ctx.draining { false } else { req.keep_alive };
+            ctx.gfork_lsn = 0;
+            ctx.accept_enc = if ctx.enable_gz { http::req_accept_encoding(ctx.rbuf[off..off + consumed], req) } else { http::ENC_NONE };
             if (req.kh_mask & ((1 as u32) << (http::KH_AUTHORIZATION as! u32))) != 0 {
                 ctx.auth_off = off + (req.kh_off[http::KH_AUTHORIZATION] as i64);
                 ctx.auth_len = req.kh_len[http::KH_AUTHORIZATION] as i64;
@@ -1437,6 +1522,25 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     }
 
     while running {
+        if !ctx.draining && signal_fired() != 0 {
+            ctx.draining = true;
+            let now_ns = clock_ns();
+            drain_grace_until_ns = now_ns + drain_grace_ns();
+            drain_deadline_ns = now_ns + 5000000000;
+        }
+        if ctx.draining {
+            let now_ns = clock_ns();
+            var in_fl: i64 = ctx.pending_wr.count;
+            for sl in pool.items {
+                if sl.fd >= 0 && (sl.in_flight > 0 || sl.tx_idx >= 0 || sl.h2_d_idx >= 0) {
+                    in_fl += if sl.in_flight > 0 { sl.in_flight } else { 1 };
+                }
+            }
+            if (in_fl == 0 && now_ns >= drain_grace_until_ns) || now_ns >= drain_deadline_ns {
+                running = false;
+                break;
+            }
+        }
         // Drain completed async SQLite WAL group-commit acknowledgements.
         if ctx.pending_wr.count > 0 {
             loop {

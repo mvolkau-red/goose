@@ -168,16 +168,17 @@ fn compress(src: const u8[:], out: u8[>..]&) {
 // ---- Persistent Sliding-Window Streaming GZIP Encoder (`SYNC_FLUSH` for SSE) ----
 
 struct GzipStream {
-    win:      u8[65536],
     win_len:  i64        = 0,
     htab:     i32[4096],
     bw:       compress_core::BitWriter,
     crc:      u32        = 0,
     total_in: u32        = 0,
     started:  bool       = false,
+    win:      u8[>..]    = [], // Heap-backed 64 KiB buffer (32 KiB persistent history + 32 KiB chunk)
 }
 
 fn gzip_stream_init(s: GzipStream&, out: u8[>..]&) {
+    if s.win.len < 65536 { s.win.resize(65536, 0); }
     s.win_len = 0;
     for i in 0..4096 { s.htab[i] = -1; }
     s.bw = compress_core::BitWriter {};

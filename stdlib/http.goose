@@ -4,7 +4,6 @@
 //     (verified by `docs/design/http2_conn.tla`), and HPACK static + dynamic table (RFC 7541)
 //   - Zero-copy route pattern & percent-decoded query parameter extraction
 import std;
-import swar;
 import search;
 
 namespace http;
@@ -192,11 +191,8 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
             if b == ':' || b <= 0x20 || b == 0x7F { crel = ci; break; }
         }
         if crel < 0 && scan_lim < rel {
-            let r2 = search::find_any(search::LUT_HTTP_CTL, raw[pos + scan_lim..line_end]);
-            if r2 >= 0 {
-                crel = scan_lim + r2;
-                if find_byte(raw[pos + scan_lim..pos + crel], ' ') >= 0 { return -1; }
-            }
+            let r2 = search::scan_fast(search::LUT_HTTP_HDR_NAME, raw[pos + scan_lim..line_end]);
+            if scan_lim + r2 < rel { crel = scan_lim + r2; }
         }
         if crel <= 0 || raw[pos + crel] != ':' { return -1; }
         let colon = pos + crel;
@@ -260,10 +256,114 @@ pure fn req_known_header(raw: const u8[:], r: const Req&, kh: i64) -> const u8[:
     return raw[vo..vo + vl];
 }
 
+const ENC_NONE: u8 = 0;
+const ENC_GZIP: u8 = 1;
+const ENC_BR:   u8 = 2;
+const ENC_ZSTD: u8 = 3;
+
+pure fn encoding_name(enc: u8) -> const u8[:] {
+    return match enc {
+        3 => "zstd",
+        2 => "br",
+        1 => "gzip",
+        _ => "",
+    };
+}
+
+// Strict RFC 9110 §12.4.2 qvalue parser returning `0..1000` (`1000` if omitted, `-1` if malformed).
+pure fn ae_parse_q(rest: const u8[:]) -> i64 {
+    var i: i64 = 0;
+    while i < rest.len {
+        while i < rest.len && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == ';') { i += 1; }
+        if i + 2 <= rest.len && (rest[i] == 'q' || rest[i] == 'Q') && rest[i + 1] == '=' {
+            i += 2;
+            if i >= rest.len { return -1; }
+            let lead = rest[i];
+            if lead != '0' && lead != '1' { return -1; }
+            i += 1;
+            var q: i64 = if lead == '1' { 1000 } else { 0 };
+            if i < rest.len && rest[i] == '.' {
+                i += 1;
+                var scale: i64 = 100;
+                var digs: i64 = 0;
+                while i < rest.len && rest[i] >= '0' && rest[i] <= '9' {
+                    if digs >= 3 { return -1; }
+                    let d = (rest[i] - '0') as i64;
+                    if lead == '1' && d != 0 { return -1; }
+                    q += d * scale;
+                    scale /= 10;
+                    digs += 1;
+                    i += 1;
+                }
+            }
+            while i < rest.len && (rest[i] == ' ' || rest[i] == '\t') { i += 1; }
+            if i < rest.len && rest[i] != ';' { return -1; }
+            return q;
+        }
+        while i < rest.len && rest[i] != ';' { i += 1; }
+    }
+    return 1000;
+}
+
+// Strict RFC 9110 §12.5.3 `Accept-Encoding` negotiator:
+//   - Parses q-weights (`0..1000`), `*` wildcard, `x-gzip` alias, and explicit `;q=0` exclusions
+//   - Picks highest `q > 0`, breaking ties by server priority `zstd > br > gzip`
+//   - Returns `(best_enc, gzip_accepted)` so legacy callers check actual gzip acceptability.
+pure fn negotiate_encoding_ex(ae: const u8[:]) -> u8, bool {
+    var q_zst: i64 = -1;
+    var q_br: i64 = -1;
+    var q_gz: i64 = -1;
+    var q_star: i64 = -1;
+    var i: i64 = 0;
+    let n = ae.len;
+    while i < n {
+        while i < n && (ae[i] == ' ' || ae[i] == '\t' || ae[i] == ',') { i += 1; }
+        let start = i;
+        while i < n && ae[i] != ',' { i += 1; }
+        let item = ae[start..i];
+        var semi = item.len;
+        for k in 0..item.len { if item[k] == ';' { semi = k; break; } }
+        var tend = semi;
+        while tend > 0 && (item[tend - 1] == ' ' || item[tend - 1] == '\t') { tend -= 1; }
+        let tok = item[..tend];
+        if tok.len == 0 { continue; }
+        let q = if semi < item.len { ae_parse_q(item[semi..]) } else { 1000 };
+        if q < 0 { continue; }
+        if eq_ignore_ascii_case(tok, "zstd") {
+            if q_zst != 0 { q_zst = q; }
+        } else if eq_ignore_ascii_case(tok, "br") {
+            if q_br != 0 { q_br = q; }
+        } else if eq_ignore_ascii_case(tok, "gzip") || eq_ignore_ascii_case(tok, "x-gzip") {
+            if q_gz != 0 { q_gz = q; }
+        } else if tok == "*" {
+            if q_star != 0 { q_star = q; }
+        }
+    }
+    let ez = if q_zst >= 0 { q_zst } else if q_star >= 0 { q_star } else { 0 };
+    let eb = if q_br >= 0 { q_br } else if q_star >= 0 { q_star } else { 0 };
+    let eg = if q_gz >= 0 { q_gz } else if q_star >= 0 { q_star } else { 0 };
+    var best_q: i64 = 0;
+    var best: u8 = ENC_NONE;
+    if ez > best_q { best_q = ez; best = ENC_ZSTD; }
+    if eb > best_q { best_q = eb; best = ENC_BR; }
+    if eg > best_q { best_q = eg; best = ENC_GZIP; }
+    return best, eg > 0;
+}
+
+pure fn negotiate_encoding(ae: const u8[:]) -> u8 {
+    let enc, _ = negotiate_encoding_ex(ae);
+    return enc;
+}
+
+pure fn req_accept_encoding(raw: const u8[:], r: const Req&) -> u8 {
+    if !req_has_header(r, KH_ACCEPT_ENCODING) { return ENC_NONE; }
+    return negotiate_encoding(req_known_header(raw, r, KH_ACCEPT_ENCODING));
+}
+
 pure fn accepts_gzip(raw: const u8[:], r: const Req&) -> bool {
     if !req_has_header(r, KH_ACCEPT_ENCODING) { return false; }
-    let ae = req_known_header(raw, r, KH_ACCEPT_ENCODING);
-    return find(ae, "gzip") >= 0 || find(ae, "GZIP") >= 0;
+    let _, gz = negotiate_encoding_ex(req_known_header(raw, r, KH_ACCEPT_ENCODING));
+    return gz;
 }
 
 pure fn req_header(raw: const u8[:], r: const Req&, name: const u8[:]) -> const u8[:] {
@@ -296,6 +396,7 @@ pure fn status_reason(code: i64) -> const u8[:] {
         409 => "Conflict",
         422 => "Unprocessable Entity",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     };
 }
@@ -311,6 +412,16 @@ fn write_response(out: u8[>..]&, status: i64, content_type: const u8[:], body: c
 
 fn write_sse_headers(out: u8[>..]&) {
     out.append("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n");
+}
+
+// Writes HTTP/1.1 chunked SSE headers with optional 3-tier `Content-Encoding` (`zstd`/`br`/`gzip`)
+// and causal Read-Your-Writes `X-Gfork-LSN` header.
+fn write_sse_headers_ext(out: u8[>..]&, enc: u8, gfork_lsn: u64 = 0) {
+    out.append("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive");
+    let ename = encoding_name(enc);
+    if ename.len > 0 { format(out, "\r\nContent-Encoding: ", ename, "\r\nVary: Accept-Encoding"); }
+    if gfork_lsn > 0 { format(out, "\r\nX-Gfork-LSN: ", gfork_lsn); }
+    out.append("\r\nTransfer-Encoding: chunked\r\n\r\n");
 }
 
 fn write_chunk(out: u8[>..]&, data: const u8[:]) {
@@ -329,21 +440,15 @@ fn write_chunk_end(out: u8[>..]&) {
 // URL Percent-Decoding, Query Extraction & Zero-Copy Route Matching
 // ============================================================================
 
-// 8-byte SWAR clean-span URL percent-decoder (bulk-appends unescaped runs).
+// Unified `search::scan_fast` URL percent-decoder (bulk-appends unescaped runs).
 fn url_decode(s: const u8[:], out: u8[>..]&) {
-    let pct8 = swar::broadcast8('%');
-    let plus8 = swar::broadcast8('+');
     var i: i64 = 0;
     while i < s.len {
-        let start = i;
-        while i + 8 <= s.len {
-            let w = load_le64(s, i);
-            let m = swar::eq8(w, pct8) | swar::eq8(w, plus8);
-            if m != 0 { i += swar::first_lane8(m); break; }
-            i += 8;
+        let clean = search::scan_fast(search::LUT_URL_DEC, s[i..]);
+        if clean > 0 {
+            out.append(s[i..i + clean]);
+            i += clean;
         }
-        while i < s.len && s[i] != '%' && s[i] != '+' { i += 1; }
-        if i > start { out.append(s[start..i]); }
         if i >= s.len { break; }
         let c = s[i];
         if c == '%' && i + 2 < s.len {
@@ -1010,7 +1115,7 @@ struct H2Req {
     path_off:   i64     = 0, path_len: i64 = 0,
     query_off:  i64     = 0, query_len: i64 = 0,
     auth_off:   i64     = 0, auth_len: i64 = 0,
-    accept_gz:  bool    = false,
+    accept_enc: u8      = 0,
     buf:        u8[>..] = [],
 }
 
@@ -1035,7 +1140,7 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
     r.path_off = 0;   r.path_len = 0;
     r.query_off = 0;  r.query_len = 0;
     r.auth_off = 0;   r.auth_len = 0;
-    r.accept_gz = false;
+    r.accept_enc = ENC_NONE;
     var pos: i64 = 0;
     while pos < blk.len {
         let no, nl, vo, vl, st = hpack_decode_field(t, blk, pos, r.buf);
@@ -1058,7 +1163,8 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
             r.auth_off = vo; r.auth_len = vl;
         } else if nl == 15 && eq_ignore_ascii_case(nm, "accept-encoding") {
             let av = r.buf[vo..vo + vl];
-            if find(av, "gzip") >= 0 || find(av, "GZIP") >= 0 { r.accept_gz = true; }
+            let enc = negotiate_encoding(av);
+            if enc > r.accept_enc { r.accept_enc = enc; }
         }
     }
     return r.method_len > 0 && r.path_len > 0;
@@ -1406,8 +1512,8 @@ fn parse_response(buf: const u8[:], resp: Response&) -> i64 {
         }
         if pos > 65536 { return -1; }
         let hline = buf[pos..pos + rel];
-        let colon = search::find_any(search::LUT_HTTP_CTL, hline);
-        if colon <= 0 || colon > 65535 || hline[colon] != ':' { return -1; }
+        let colon = search::scan_fast(search::LUT_HTTP_HDR_NAME, hline);
+        if colon <= 0 || colon >= hline.len || colon > 65535 || hline[colon] != ':' { return -1; }
         var vs = colon + 1;
         while vs < hline.len && (hline[vs] == ' ' || hline[vs] == '\t') { vs += 1; }
         var ve = hline.len;

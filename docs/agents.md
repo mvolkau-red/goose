@@ -73,3 +73,23 @@
 - **Putting user-defined functions inside `#check #run`** → `#check #run` compiles in a standalone comptime program importing only the file's `import`s; put reusable check logic in an imported module (`stdlib/checks.goose`, `stdlib/spec.goose`, or a local helper module).
 - **Mixing `#` and `@` notes** → codegen/routing/GPU/hints ALWAYS use `#`; verification/contracts/specs ALWAYS use `@`.
 - **Forgetting `--release` when benchmarking** → `goose run` uses TinyCC JIT (`-O0` speed); always benchmark `goose build --release` (or `--profile checked` for chaos tests).
+- **Reading mutable globals in `pure fn`** → `pure fn` forbids reading/writing global `var`s; drop `pure` on helpers that read module-level state.
+- **Editing `comptime-generated/` files** → **NEVER edit `comptime-generated/`**! Compiler diagnostics map back via `//#line` and `runsites`; always fix the source `#record`, `#policy`, `#migrate`, `#config`, or `#web::*` declaration.
+
+---
+
+## 5. Comptime Wiring, `GforkRecords`, `GforkKV`, SSE & Streaming Codecs (Stage 34C)
+
+1. **Progressive Metaprogramming (`app::wire` & `BUILD_MODE`)**:
+   - Use `BUILD_MODE` (`"run"|"build"|"test"|"sim"|"check"`) instead of string hacks.
+   - Prefer Level-1 explicit `#insert(whole_program) #run app::wire([gfork_records::p()], BUILD_MODE);` (or `#platform web` for Level-0 HTTP apps); plugins emit lifecycle hooks, never `fn main()`.
+2. **Zero-SQL `GforkRecords` (`#record`, `#policy`, `#migrate`)**:
+   - Every `#record` struct MUST have one `#pk` field; optional `#unique`, `#index`, `#cold` (offloads blobs to cold varlen arena).
+   - `#policy(read = "public"|"owner"|"none", write = "public"|"owner"|"none", shared_view = true|false)`: only keys `read`, `write`, `shared_view` are valid (unknown/duplicate keys fail closed). **`shared_view = true` REQUIRES `read = "public"`** (otherwise compile error + Z3 refutes `sse::prove_shared_view(false)`!).
+   - `#migrate(from = V1, to = V2, ver = N)` requires a `pure fn` with `requires`/`ensures` and a positive integer `ver`.
+   - `gfork_records` stores use generated `<Rec>Table { .. }`, `<Rec>_insert(...) -> i64`, `<Rec>_by_pk(tbl, pk)`, `<Rec>_by_<uniq>`, `<Rec>_can_read`/`<Rec>_can_write`, and `<Rec>_SHARED_VIEW_SAFE`.
+3. **Reactive SSE, Compression & `GforkKV` Production Primitives**:
+   - `#web::get`/`#web::post`/`#web::sse("/path", shared_view = true|false)` handlers take `r: linear WebRes` (or `r: web_rt::Ctx&`); `sse::SharedStream` (`shared_subscribe`/`shared_unsubscribe`/`shared_broadcast`/`shared_ack`/`shared_finish`) fans out 1 `ZstdStream` + 1 `BrotliStream` + `GzipStream` (always call `*_stream_init`).
+   - HTTP responses negotiate 3-tier `Accept-Encoding` (`zstd` → `br` → `gzip`), expose `/healthz` + `/readyz` (503 during `SIGTERM` drain), and emit `X-Gfork-LSN` via `web_rt::set_gfork_lsn(req, lsn)`.
+   - `gfork_kv`: `kv_idem_claim` takes 7 args (last `cached_out: u8[>..]&`), `kv_dlq_push` takes 8 args (last `payload`), `kv_cursor_lsn(core, group)` takes 2 args, `kv_recover(kv, core, dev, s)` takes 4 args.
+   - `stdlib/os.goose` exports `on_signal()` / `signal_fired()` as unqualified globals (no `os::` prefix). `sizeof<T>` has no parentheses.

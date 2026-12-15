@@ -114,6 +114,9 @@ fn emit_router() {
         if rn.owner.len > 0 && (rt.mime.len > 0 || rt.body.len > 0 || rt.close) {
             abort(str("web platform: static route note attached to ", rn.owner, "; use standalone #!web::static_text / #!web::static_route"));
         }
+        if rt.shared_view && rt.method != "GET" {
+            abort(str("web platform: shared_view SSE route on ", rn.owner, " must use GET"));
+        }
         var bcode: u8[>..] = [];
         if rn.owner.len == 0 {
             var mime_esc: u8[>..] = [];
@@ -162,7 +165,7 @@ fn emit_router() {
         rspecs.push(WebRouteEmit { method: rt.method, path: rt.path, body: bcode[..], colon: cpos });
         rcount += 1;
     }
-    let fb = "if ctx.allow_quit && path == \"/quit\" { web_rt::send_bytes(ctx, port, ctx.wbuf, 200, \"text/plain\", \"bye\"); ctx.quit_req = true; } else { web_rt::send_bytes(ctx, port, ctx.wbuf, 404, \"text/plain\", \"not found\"); }";
+    let fb = "web_rt::dispatch_builtin_fallback(ctx, port, path);";
     // Emit native O(1) prefix-trie + `gs_pm_le64` `match path` directly (Stage 32D).
     // Exact routes emit `return;` on hit so linear `port` stays live if a different HTTP method
     // falls through to parameterized `:slug` routes (e.g. `GET /items/new` + `POST /items/:id`).
@@ -265,6 +268,7 @@ fn entry(p: Params) {
     emit("    web_rt::serve_worker_loop(wid, worker_id(), cfg.host, cfg.port, cfg.writer_tid, cfg.db_path, cfg.use_db, cfg.allow_quit, cfg.enable_gz, cfg.tls_ctx, cfg.db_engine) { ctx => __web_dispatch(ctx); };\n");
     emit("}\n");
     emit("fn main() {\n");
+    emit("    on_signal();\n");
     emit(str("    let cfg = web_rt::parse_cli(", p.port, ", ", p.workers, ", ",
              if p.allow_quit { "true" } else { "false" }, ", ",
              if p.db { "true" } else { "false" }, ");\n"));
@@ -407,7 +411,8 @@ fn entry_sim(p: Params) {
     emit("        ctx.paused = false;\n");
     emit("        ctx.close_after = false;\n");
     emit("        ctx.quit_req = false;\n");
-    emit("        ctx.accept_gz = (sim::next_u64(s) & 3) == 0;\n");
+    emit("        ctx.gfork_lsn = 0;\n");
+    emit("        ctx.accept_enc = (sim::next_u64(s) & 3) as! u8;\n");
     emit("        ctx.rbuf.clear();\n");
     emit("        http::write_request(ctx.rbuf, meth, path, \"sim.local\");\n");
     emit("        let consumed = http::parse_request(ctx.rbuf[..], req);\n");

@@ -10,7 +10,7 @@
 // Usage:
 //   goose run tools/gfork_dash.goose -- --selftest
 //   goose run tools/gfork_dash.goose -- --port=8091 --n-shards=4 --tamper-evident
-import std, os, sim, config, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, trace_ir, elle, tcp;
+import std, os, sim, html, config, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, trace_ir, elle, tcp;
 
 struct DashConfig {
     port:           i64     = 8091,
@@ -58,9 +58,29 @@ fn dash_replay_sse_since(ds: const DashState&, last_event_id: u64, out: u8[>..]&
     return sent;
 }
 
+fn dash_render_time_travel(tsnap: const gfork_core::TempSnap&, max_lsn: u64, out: u8[>..]&) {
+    var live_keys: i64 = 0;
+    for rec in tsnap.recs { if !rec.deleted { live_keys += 1; } }
+    format(out, "<div class=\"card\" id=\"time-travel\"><h3>Time-Travel Scrubber (snap_as_of)</h3>",
+           "<input type=\"range\" min=\"0\" max=\"", max_lsn, "\" value=\"", tsnap.as_of_lsn, "\">",
+           "<p>as_of_lsn=", tsnap.as_of_lsn, " valid=", tsnap.valid, " keys=", live_keys, "</p><ul>");
+    for rec in tsnap.recs {
+        if rec.deleted { continue; }
+        let k = tsnap.arena[rec.k_off..rec.k_off + rec.k_len];
+        let v = tsnap.arena[rec.v_off..rec.v_off + rec.v_len];
+        out.append("<li><code>");
+        html::escape(out, k);
+        out.append("</code> = <span>");
+        html::escape(out, v);
+        out.append("</span></li>");
+    }
+    out.append("</ul></div>\n");
+}
+
 fn dash_render_html(ds: DashState&, kv: const gfork_kv::GforkKV&, core: const gfork_core::GforkCore&,
                     coord: const gfork_2pc::TwoPcCoordinator&, mlog: const merkle_log::MerkleLog&,
-                    trace: const trace_ir::TraceLog&, hist: const elle::ElleHistory&, out: u8[>..]&) {
+                    trace: const trace_ir::TraceLog&, hist: const elle::ElleHistory&,
+                    tsnap: const gfork_core::TempSnap&, out: u8[>..]&) {
     var er = elle::ElleReport {};
     elle::check(hist, er);
     ds.elle_ok = er.ok;
@@ -77,11 +97,55 @@ fn dash_render_html(ds: DashState&, kv: const gfork_kv::GforkKV&, core: const gf
     out.push('\n');
     gfork_2pc::inspect_html(coord, out);
     out.push('\n');
+    dash_render_time_travel(tsnap, core.bounds.tail, out);
     format(out, "<div class=\"card\"><h3>MerkleMMR</h3><p>leaves=", mlog.leaf_count,
            " tamper_evident=", kv.cfg.tamper_evident, "</p></div>\n");
     out.append("<pre class=\"mermaid\">\n");
     trace_ir::emit_mermaid_seq(trace, out);
     out.append("</pre>\n</body></html>\n");
+}
+
+fn parse_as_of_lsn(http_req: const u8[:]) -> u64, bool {
+    // Strictly inspect ONLY the HTTP request-line query string (`?`..`' '` before `\r\n`),
+    // rejecting headers/body spoofing, substring matches (`foo_as_of=`), and trailing garbage (`12abc`).
+    let eol = find(http_req, "\r\n");
+    let rline = if eol >= 0 { http_req[..eol] } else { http_req };
+    let sp1 = find_byte(rline, ' ');
+    if sp1 < 0 || sp1 + 1 >= rline.len { return 0, false; }
+    let rest = rline[sp1 + 1..];
+    let sp2 = find_byte(rest, ' ');
+    let target = if sp2 >= 0 { rest[..sp2] } else { rest };
+    let qm = find_byte(target, '?');
+    if qm < 0 || qm + 1 >= target.len { return 0, false; }
+    let qs = target[qm + 1..];
+    var i: i64 = 0;
+    while i < qs.len {
+        var seg_end = i;
+        while seg_end < qs.len && qs[seg_end] != '&' { seg_end += 1; }
+        let seg = qs[i..seg_end];
+        if seg.len > 6 && seg[..6] == "as_of=" {
+            let val = seg[6..];
+            for b in val { if b < '0' || b > '9' { return 0, false; } }
+            let v, ok = parse_int(val);
+            if !ok || v < 0 { return 0, false; }
+            return v as! u64, true;
+        }
+        i = seg_end + 1;
+    }
+    return 0, false;
+}
+
+fn tsnap_find_val(tsnap: const gfork_core::TempSnap&, key: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    for rec in tsnap.recs {
+        if rec.deleted { continue; }
+        let k = tsnap.arena[rec.k_off..rec.k_off + rec.k_len];
+        if k == key {
+            out.append(tsnap.arena[rec.v_off..rec.v_off + rec.v_len]);
+            return true;
+        }
+    }
+    return false;
 }
 
 pure fn ascii_eq_ci(a: const u8[:], b_lower: const u8[:]) -> bool {
@@ -242,14 +306,35 @@ fn run_dashboard(cfg: const DashConfig&) -> i64 {
         let replayed = dash_replay_sse_since(ds, parsed_eid, sse_buf);
         req(replayed >= 4 && find(sse_buf[..], "wipe+PITR") >= 0, "SSE Last-Event-ID replay failed");
 
+        // 5. Unpinned temporal `snap_as_of(lsn)` time-travel scrubber check!
+        var tsnap_old = gfork_core::TempSnap {};
+        req(gfork_core::snap_as_of(core1, dev1, s, seed_lsns[0], tsnap_old) && tsnap_old.valid, "snap_as_of(lsn0) failed");
+        var sv: u8[>..] = [];
+        req(tsnap_find_val(tsnap_old, "orders/eu/101", sv) && sv[..] == "paid", "snap_as_of(lsn0) missing orders/eu/101");
+        req(!tsnap_find_val(tsnap_old, "orders/eu/103", sv), "snap_as_of(lsn0) leaked future orders/eu/103!");
+        var tsnap_now = gfork_core::TempSnap {};
+        req(gfork_core::snap_as_of(core1, dev1, s, l3, tsnap_now) && tsnap_now.valid, "snap_as_of(l3) failed");
+        req(tsnap_find_val(tsnap_now, "orders/eu/103", sv) && sv[..] == "settled", "snap_as_of(l3) missing orders/eu/103");
+        req(core1.epochs.active_readers == 0, "snap_as_of pinned MVCC epochs!");
+
         var html_out: u8[>..] = [];
-        dash_render_html(ds, kv1, core1, coord, mlog1, trace, hist, html_out);
+        dash_render_html(ds, kv1, core1, coord, mlog1, trace, hist, tsnap_old, html_out);
         req(ds.elle_ok, "Elle verdict failed");
         req(find(html_out[..], "sequenceDiagram") >= 0, "Mermaid sequence missing");
         req(find(html_out[..], "<h3>GforkKV</h3>") >= 0, "GforkKV inspect card missing");
         req(find(html_out[..], "GforkCore HybridLog") >= 0, "GforkCore inspect card missing");
         req(find(html_out[..], "<h3>Gfork2PC</h3>") >= 0, "Gfork2PC inspect card missing");
+        req(find(html_out[..], "id=\"time-travel\"") >= 0, "snap_as_of scrubber card missing");
         req(find(html_out[..], "elle=PASS") >= 0, "Elle PASS missing");
+        // Verify `parse_as_of_lsn` accepts clean query param & rejects header/body spoofing + trailing junk!
+        let p_ok, has_ok = parse_as_of_lsn("GET /?foo=1&as_of=42&bar=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        req(has_ok && p_ok == 42, "parse_as_of_lsn valid failed");
+        let _, has_spoof = parse_as_of_lsn("GET / HTTP/1.1\r\nReferer: http://x/?as_of=99\r\n\r\nas_of=77");
+        req(!has_spoof, "parse_as_of_lsn accepted header/body spoof");
+        let _, has_sub = parse_as_of_lsn("GET /?foo_as_of=12 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        req(!has_sub, "parse_as_of_lsn accepted substring match");
+        let _, has_junk = parse_as_of_lsn("GET /?as_of=12abc HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        req(!has_junk, "parse_as_of_lsn accepted trailing garbage");
         print("gfork_dash selftest: PASS (view=", ds.view, " lsn=", kv0.global_lsn,
               " chaos=", ds.chaos_count, " sse_replayed=", replayed, " html_bytes=", html_out.len, ")\n");
         return 0;
@@ -279,8 +364,13 @@ fn run_dashboard(cfg: const DashConfig&) -> i64 {
                 format(resp, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: ", body.len, "\r\nConnection: close\r\n\r\n");
                 resp.append(body[..]);
             } else {
-                dash_render_html(ds, kv1, core1, coord, mlog1, trace, hist, body);
-                format(resp, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ", body.len, "\r\nConnection: close\r\n\r\n");
+                let target_lsn, has_as_of = parse_as_of_lsn(req_buf[..]);
+                let eff_lsn = if has_as_of { target_lsn } else { core1.bounds.tail };
+                var tsnap = gfork_core::TempSnap {};
+                let _ = gfork_core::snap_as_of(core1, dev1, s, eff_lsn, tsnap);
+                dash_render_html(ds, kv1, core1, coord, mlog1, trace, hist, tsnap, body);
+                format(resp, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Gfork-LSN: ", core1.bounds.tail,
+                       "\r\nContent-Length: ", body.len, "\r\nConnection: close\r\n\r\n");
                 resp.append(body[..]);
             }
             let _ = tcp::send(cfd, resp[..], 2000);

@@ -3275,6 +3275,7 @@ struct Ast {
     };
     // `name` is how the text's file is called in diagnostics; the hook may change it.
     function<string(ComptimeRequest &, string &name)> comptime;
+    bool comptime_stale_ok = false;          // True in LSP editor mode when stale `#insert` fallback is active.
     // Batched single-JIT execution for multiple `#run` value directives in one file.
     function<void(vector<BatchBakeItem> &)> comptime_batch;
     vector<ComptimeRequest> check_requests;  // Stage 2 `#check #run` directives (run post-Purity).

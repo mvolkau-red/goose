@@ -102,11 +102,12 @@ pure inline fn adt_varlen(c: const AdtCol&, arena: const VarArena&, idx: i64) ->
     return arena_view(arena, vh);
 }
 
-// Fast dense scan over the 1-byte `rows.tag` SoA column (zero payload touch!).
+// Fast dense scan over the 1-byte `rows.tag` SoA column (zero payload touch, NTA streaming prefetch!).
 pure fn adt_count_tag(c: const AdtCol&, tag: u8) -> i64 {
     var cnt: i64 = 0;
     let n = c.rows.len;
     for i in 0..n {
+        if (i & 63) == 0 && i + 256 < n { prefetch_read(c.rows[i + 256].tag, 0); }
         if c.rows[i].tag == tag { cnt += 1; }
     }
     return cnt;

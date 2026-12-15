@@ -1579,14 +1579,15 @@ fn encode_block(pe: PredefFseEnc&, win: const u8[:], base: i64, end: i64, htab: 
 // Persistent 64 KiB sliding-window streaming Zstd encoder (~80 KiB total RAM).
 // Ideal for Track 3 Shared-Stream SSE: 1 `ZstdStream` serves 10,000 Chrome/Firefox tabs!
 struct ZstdStream {
-    win:     u8[131072], // 64 KiB persistent history + up to 64 KiB new chunk
     win_len: i64        = 0,
     htab:    i32[4096],  // 16 KiB L1D-hot LZ77 hash table
     pe:      PredefFseEnc,
     started: bool       = false,
+    win:     u8[>..]    = [], // Heap-backed 128 KiB buffer (64 KiB persistent history + 64 KiB chunk)
 }
 
 fn zstd_stream_init(s: ZstdStream&, out: u8[>..]&) {
+    if s.win.len < 131072 { s.win.resize(131072, 0); }
     s.win_len = 0;
     for i in 0..4096 { s.htab[i] = -1; }
     ensure_predef_enc(s.pe);

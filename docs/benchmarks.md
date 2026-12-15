@@ -1,6 +1,6 @@
 # Gfork Performance & Benchmark Ledger
 
-> **Status**: Authoritative cross-subsystem performance tracker through **Stage 34B ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `a8de9df3`).
+> **Status**: Authoritative cross-subsystem performance tracker through **Stage 34C ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `a8de9df3`).
 > **Standing Maintenance Rule**: Whenever a phase affects runtime speed, throughput, latency, memory (RSS), binary size, or compile/verification speed, this document **and** PR #1 **must** be updated in the same commit with **both absolute measurements AND exact win/loss factors (`×` / `%`)** on quiet, uncontended runs.
 > **Companion Guides**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Phases 31–36 Roadmap](design/followup_plan_phases31_plus.md)
 
@@ -119,6 +119,11 @@ All kernels written in pure Goose (`#gpu::kernel` / Z3 `@monoid`), statically pr
 | **`base64::{encode,decode}_url`** | 71 ms *(2-pass + temp allocs)* | **20 ms** *(0 temp allocs)* | **3.55×** (-71.8%) | Single-pass `simd fn` with RFC 4648 §3.5 canonical trailing-bit check |
 | **`std::parse_uint`** *(+ `parse_int` / `parse_flt`)* | 81 ms *(9 / 11 ms)* | **32 ms** *(7 / 9 ms; raw ~5.3 GB/s)* | **2.53×** *(1.29× / 1.22×)* | Shared SWAR 8-digit `parse_dec_u64` + Eisel–Lemire `gs_f64_from_bits` |
 | **`crc32c` 64 KiB (`stdlib/crc32.goose`, Stage 34A2 Tier A-Core)** | Scalar Castagnoli: 125–244 MB/s *(JIT: 41.6 MB/s)* | Win Clang: **31.21 GB/s** · WSL2 GCC: **30.03 GB/s** · Win JIT: **31.80 GB/s** | **128–131×** Win · **239×** WSL2 · **765×** JIT | 3-way interleaved SSE4.2 `crc32q` + `pclmulqdq` fold (`gs_crc32c_bytes`), unified across `GforkCore` WAL/superblock & `gfork_vsr` |
+| **`crc32` IEEE 802.3 (`stdlib/crc32.goose`, Stage 34C Track 1)** | Scalar IEEE CRC32 | Win Clang L2: **27.03 GB/s** · WSL2 GCC DRAM: **14.13 GB/s** | **4-way PCLMULQDQ** | Hardware `pclmulqdq` fold + portable slice-by-4 fallback; accelerates `gzip` + streaming verification |
+| **`gzip::GzipDec` 20 MB (`stdlib/gzip.goose`, Stage 34C Track 1)** | C `zlib 1.3.1`: 36.97 ms | WSL2 GCC: **16.61 ms (1,165.8 MB/s)** · `ggrep -z` `.gz`: **20.96 ms** | **2.23×** vs C `zlib` · **1.64×** vs `ugrep -z` · **1.57×** vs `rg -z` | 10-bit flat canonical Huffman LUT + 64-bit refill + `checkfree` 8 B wildcopy + 128 KiB streaming `ggrep -z` |
+| **`zstd::ZstdDec` 20 MB (`stdlib/zstd.goose`, Stage 34C Track 1)** | C `libzstd 1.5.7`: 31.61 ms | WSL2 GCC: **30.58 ms (633.3 MB/s)** · `ggrep -z` `.zst`: **43.04 ms** | **1.03×** vs C `libzstd` *(0.84× `ugrep -z`, 0.63× `rg -z`)* | 64-bit branchless `load_le64` refill + 4-stream interleaved Huffman + zero double-`memset` |
+| **`brotli::compress` 4 MiB (`stdlib/brotli.goose`, Stage 34C Track 1)** | C `libbrotli 1.2.0`: Q1 565 MB/s (505 KB) / Q4 171 MB/s | WSL2 GCC: **8.74 ms (457.5 MB/s, 469.9 KB)** | **2.67×** vs C `libbrotli` Q4 · **7% smaller** than C Q1 | Pure-Goose RFC 7932 encoder (`compress_core` `BitWriter` + LZ77 hash-chain), 0 static-dict bloat, differential-verified vs `brotli -d` |
+| **Consolidated `search::scan_fast` Scanners (Stage 34C Track 3, WSL2)** | Repeated per-module 3-tier loops | CSV: **17.0 GB/s** (`0.29 cyc/B`) · URL: **3.74 GB/s** (`ipc=3.20`) · JSON: **2.56 GB/s** (`ipc=3.17`) · HTML dense: **0.97 GB/s** (`ipc=2.91`) | **0 regressions** (5 scanners unified) | `#inline(always)` `search::scan_fast` over 9 verified 2×16 B nibble LUTs (`html`, `json`, `csv`, `http`, `url`) |
 | **`blake3` 64 KiB (`stdlib/blake3.goose`, Stage 34A1)** | Pure scalar Goose | WSL2 GCC: **1,014–1,196 MB/s** · Win Clang: **481 MB/s** | **8-way AVX2** | Pure-Goose `simd fn compress_block_8x`, bit-exact on all 11 official BLAKE3 v1.0 vectors |
 | **`GforkCore` 128-op WAL + Cold Flush (`phase34a2_verify`, median-of-7)** | — | Win Clang: **0.075–0.078 ms** · WSL2 GCC: **0.084 ms** | — | Hardware 3-way `crc32c`, `#align(128)` `CachePadded<i64>` SPSC rings, `#bits` WAL codec, BLAKE3-256 Cold segment |
 | **`byte_mask64` / `from_byte_set` / `bits::count`** | Scalar / non-POPCNT | **3.95 GB/s** · **~10.8 GB/s** | **6.43×** (`from_byte_set`) · **3.45×** (`bits::count`) | `-march=x86-64-v2` hardware `popcnt`/`pshufb` + AVX2 block masks |
@@ -165,15 +170,21 @@ Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose
 
 *Note: External networked `memtier_benchmark` / Valkey / Dragonfly / Garnet binaries are not pre-installed in the local WSL2 container; `bench/gfork_kv/run_bench_wsl.sh` auto-runs `memtier_benchmark` when installed, and `bench/gfork_kv/Containerfile` + `run_jepsen_podman.sh` package the multi-process chaos gate.*
 
-### 8.2 Upcoming `GforkRecords` / `GforkColumns` & Reactive CQRS Targets *(Stage 34C – Phase 35)*
+### 8.2 Stage 34C Measured Zero-SQL `GforkRecords` Conduit Showdown & Datastar `SharedStream` SSE *(WSL2 4w `io_ring` `--release --cpu=native`, `oha 1.16.0`, pinned cores `0-3`/`4-11`, 100.0% 200 OK, exact 6,686 B payload)*
+
+| Workload | **Goose + SQLite** | **Goose + `GforkRecords`** | **`fourneau-zig`** | Speedup (`GforkRecords` vs SQLite / Zig) | Latency p99 (`GforkRecords` vs SQLite) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Conduit `GET /api/articles`** (`64c`) | 26,500 req/s | **178,416 req/s** | 27,315 req/s | **6.73× SQLite** · **6.53× Zig** | **0.91 ms** vs 5.72 ms (**6.29×** lower) |
+| **Conduit `GET /api/articles/:slug` auth** (`64c`) | 99,032 req/s | **285,754 req/s** | 47,200 req/s | **2.89× SQLite** · **6.05× Zig** | **0.54 ms** vs 1.54 ms (**2.85×** lower) |
+| **Conduit `POST /:slug/favorite` auth** (`16c`) | 22,119 req/s | **114,775 req/s** | 12,633 req/s | **5.19× SQLite** · **9.09× Zig** | **0.28 ms** vs 8.68 ms (**31.0×** lower) |
+| **Conduit `POST /:slug/comments` auth** (`16c`) | 16,200 req/s | **119,364 req/s** | 10,206 req/s | **7.37× SQLite** · **11.70× Zig** | **0.27 ms** vs 18.82 ms (**69.7×** lower) |
+| **Datastar `examples/live_grid.goose`** (10,000 mixed Chrome/Safari/legacy tabs × 24 ticks) | Raw HTML SSE: `421,590 B` | **Zstd `2,182 B` (193.2×)** · **Brotli `1,926 B` (218.9×)** · **239,977 deliveries in `3.05 ms` Win / `3.22 ms` WSL2** | Binary: **326 KiB Win / 334 KiB WSL2** (`389 KiB` 3-tier compressor RAM) | **193–219×** wire reduction · **~9× smaller** than 3 MiB budget | `sealed struct SubRing` evicts slow tab #0 cleanly; Z3-proved `GridBoard_SHARED_VIEW_SAFE` |
+
+### 8.3 Upcoming `GforkColumns` & Reactive CQRS Targets *(Phase 35)*
 
 | Workload | Competitors / Baseline | Projected Gfork Target | Primary Mechanical Driver |
 | --- | ---: | ---: | --- |
-| **Conduit `GET /api/articles`** (6,873 B) | Goose+SQLite 26.6k / Zig 27.3k req/s | **150k – 220k req/s** (**5.6 – 8.3×**) | `GforkRecords` lock-free MVCC `soa` + O(1) `fav_count` + zero SQL/FFI |
-| **Conduit `GET /:slug`** | Goose+SQLite 98.0k / Zig 47.2k req/s | **195k – 260k req/s** (**2.0–2.7×** SQLite / **4.1–5.5×** Zig) | 1-probe SwissTable + zero-copy arena → `json::format_string` |
-| **Conduit `POST /favorite` & `/comments`** | Goose+SQLite 24.5k / 17.0k req/s | **70k–115k** / **55k–90k req/s** (**2.9–5.3×**) | `GforkCore` `io_ring` `O_DIRECT` group-commit WAL |
-| **Datastar Fat-Morph SSE (`live_grid` / `live_auction`)** | Uncompressed HTML / Go+NATS JetStream | **100:1–200:1** wire compression · **10k+** SSE tabs in <3 MiB binary | `GforkCore` WAL watch + Noria-lite 1-render fan-out + shared Zstd/Brotli streams |
-| **10M-Row Filter + GroupBy OLAP (`GforkColumns`)** | SQLite ~850 ms | CPU `par for` **~18 ms** (**47×**) · GPU VRAM **~1.8 ms** (**470×**) | 2,048-row `soa` morsels + zone maps + AVX2 + VRAM `#gpu::kernel` `@monoid` |
+| **10M-Row Filter + GroupBy OLAP (`GforkColumns`)** | SQLite ~850 ms | CPU `par for` **~18 ms** (**47×**) · GPU VRAM **~1.8 ms** (**470×**) | 2,048-row `soa` morsels + zone maps + Tier B SIMD `compact` + VRAM `#gpu::kernel` `@monoid` |
 
 ---
 

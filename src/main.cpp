@@ -760,7 +760,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     // fixpoint before Phase 1 (`assemble`), giving deterministic plugin composition without order bugs.
     vector<bool> wp_done;
     auto drain_whole_program = [&]() {
-        while (ast.errors.empty() && ast.comptime) {
+        while ((ast.errors.empty() || ast.comptime_stale_ok) && ast.comptime) {
             if (wp_done.size() < ast.whole_program_inserts.size())
                 wp_done.resize(ast.whole_program_inserts.size(), false);
             size_t pick = (size_t)-1;
@@ -796,7 +796,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 }
                 continue;
             }
-            if (text.empty() || !ast.errors.empty()) continue;
+            if (text.empty() || (!ast.errors.empty() && !ast.comptime_stale_ok)) continue;
             auto idx = make_addsource(di.pkg)(emname, std::move(text), di.rq.line);
             string emfile = ast.sources[idx].first;
             const string &emsrc = *ast.sources[idx].second;
@@ -809,7 +809,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         }
     };
     drain_whole_program();
-    if (!ran_platform_entry && ast.platform.active && ast.errors.empty() && ast.comptime) {
+    if (!ran_platform_entry && ast.platform.active && (ast.errors.empty() || ast.comptime_stale_ok) && ast.comptime) {
         ran_platform_entry = true;
         const auto &pname = ast.platform.name;
         string hook;
@@ -827,7 +827,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             rq.imports = ast.platform.imports_src;
             rq.call = cat(pname, "::", hook, "(", ast.platform.params_src, ")");
             rq.nth = 9001;
-            string emname;
+            string emname = cat(rq.file, "#run", rq.nth);
             string text;
             try {
                 text = ast.comptime(rq, emname);
@@ -837,7 +837,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 d.message = e.msg;
                 ast.Report(d);
             }
-            if (!text.empty() && ast.errors.empty()) {
+            if (!text.empty() && (ast.errors.empty() || ast.comptime_stale_ok)) {
                 auto idx = make_addsource(0)(emname, std::move(text), ast.platform.line);
                 string emfile = ast.sources[idx].first;
                 const string &emsrc = *ast.sources[idx].second;

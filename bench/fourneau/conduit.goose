@@ -2,7 +2,7 @@
 //   - `--db-engine=sqlite` (default): vendored SQLite3 (`SQLITE_PREPARE_PERSISTENT`, WAL + synchronous=NORMAL)
 //   - `--db-engine=gfork`:  Zero-SQL `GforkRecords` Hot/Cold `soa` slabs + SwissTable + bitmap favorites
 //   - `--db-engine=shadow`: Runs BOTH SQLite & `GforkRecords` per request, asserting 100% byte-for-byte parity!
-import std, json, html, sqlite, web_rt, conduit_gfork;
+import std, json, html, sqlite, web_rt, conduit_gfork, conduit_kv;
 
 namespace conduit;
 
@@ -225,6 +225,10 @@ fn handle_list(r: linear web_rt::Ctx&) {
     let lim = if lim_raw > 100 { 100 } else { lim_raw };
     let off = query_int(r.query(), "offset", 0);
     let tok = r.auth_token();
+    if unlikely(conduit_kv::is_token_revoked(tok)) {
+        r.bytes(401, "application/json", "{\"errors\":{\"body\":[\"token revoked\"]}}");
+        return;
+    }
     if eng == web_rt::DB_GFORK {
         if !ensure_gfork(r) {
             r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records load error\"]}}");
@@ -268,6 +272,10 @@ fn handle_list(r: linear web_rt::Ctx&) {
 fn handle_get(r: linear web_rt::Ctx&) {
     let eng = r.db_engine;
     let tok = r.auth_token();
+    if unlikely(conduit_kv::is_token_revoked(tok)) {
+        r.bytes(401, "application/json", "{\"errors\":{\"body\":[\"token revoked\"]}}");
+        return;
+    }
     let slug = r.param();
     if eng == web_rt::DB_GFORK {
         if !ensure_gfork(r) {
@@ -347,6 +355,10 @@ fn handle_get(r: linear web_rt::Ctx&) {
 fn handle_comment(r: linear web_rt::Ctx&) {
     let eng = r.db_engine;
     let tok = r.auth_token();
+    if unlikely(conduit_kv::is_token_revoked(tok)) {
+        r.bytes(401, "application/json", "{\"errors\":{\"body\":[\"token revoked\"]}}");
+        return;
+    }
     let slug = r.param();
     if eng == web_rt::DB_GFORK {
         if !ensure_gfork(r) {
@@ -478,6 +490,10 @@ fn handle_comment(r: linear web_rt::Ctx&) {
 fn handle_favorite(r: linear web_rt::Ctx&) {
     let eng = r.db_engine;
     let tok = r.auth_token();
+    if unlikely(conduit_kv::is_token_revoked(tok)) {
+        r.bytes(401, "application/json", "{\"errors\":{\"body\":[\"token revoked\"]}}");
+        return;
+    }
     let slug = r.param();
     if eng == web_rt::DB_GFORK {
         if !ensure_gfork(r) {

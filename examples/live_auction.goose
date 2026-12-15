@@ -1,0 +1,201 @@
+// Stage 34C Track 3 — Showcase #1: Real-Time Strictly Serializable Auction (`examples/live_auction.goose`):
+//   - `sealed struct AuctionLot invariant`: Z3-proved bid monotonicity (`highest_bid >= reserve_price >= 0`)
+//   - Level-1 `app::wire([gfork_records::p()], BUILD_MODE)`:
+//       * `LotBoard` (`#policy(read = "public", write = "owner", shared_view = true)`) -> shared Zstd+Brotli SSE!
+//       * `ProxyBid` (`#policy(read = "owner", write = "owner", shared_view = false)`) -> Z3 proves rivals NEVER see max proxy bids!
+//   - `GforkKV` (`QuorumSync`) + `_cursors/settlement` + `_dlq/settlement` + `_idem/<req>` transactional outbox
+//   - `X-Gfork-LSN` causal Read-Your-Writes + `--tui` & `--watch-jsonl` non-web WAL subscribers + `--selftest`
+import std, os, app, comptime, http, sse, sim, storage_sim, gfork_core, gfork_kv, gfork_records;
+
+sealed struct AuctionLot invariant self.reserve_price >= 0 && self.highest_bid >= self.reserve_price {
+    lot_id:         i64 = 0,
+    reserve_price:  i64 = 0,
+    highest_bid:    i64 = 0,
+    highest_bidder: i64 = 0,
+}
+
+#record
+#policy(read = "public", write = "owner", shared_view = true)
+struct LotBoard {
+    #pk     id:          i64,
+    #unique slug:        u8[],
+            title:       u8[],
+            highest_bid: i64,
+            leader_uid:  i64,
+}
+
+#record
+#policy(read = "owner", write = "owner", shared_view = false)
+struct ProxyBid {
+    #pk id:        i64,
+        owner_id:  i64,
+        lot_id:    i64,
+        max_cents: i64,
+}
+
+#insert(whole_program) #run app::wire([gfork_records::p()], BUILD_MODE);
+
+// Pure Z3-provable auction state reducer (strictly monotone price + non-negative reserve invariant!).
+pure fn reduce_bid(lot: AuctionLot, bidder_uid: i64, amount: i64) -> AuctionLot
+    requires lot.reserve_price >= 0 && lot.highest_bid >= lot.reserve_price && bidder_uid > 0 && amount >= 0
+    ensures result.highest_bid >= lot.highest_bid && result.highest_bid >= result.reserve_price
+{
+    if amount <= lot.highest_bid {
+        return AuctionLot {
+            lot_id: lot.lot_id,
+            reserve_price: lot.reserve_price,
+            highest_bid: lot.highest_bid,
+            highest_bidder: lot.highest_bidder,
+        };
+    }
+    return AuctionLot {
+        lot_id: lot.lot_id,
+        reserve_price: lot.reserve_price,
+        highest_bid: amount,
+        highest_bidder: bidder_uid,
+    };
+}
+
+fn render_lot_html(lot: AuctionLot, lsn: u64, out: u8[>..]&) {
+    out.clear();
+    format(out, "<div id=\"lot-", lot.lot_id, "\" data-lsn=\"", lsn, "\">",
+           "<h2>Lot #", lot.lot_id, "</h2><p>High Bid: $", lot.highest_bid / 100, ".",
+           (lot.highest_bid % 100) / 10, lot.highest_bid % 10,
+           " (bidder #", lot.highest_bidder, ")</p></div>");
+}
+
+fn emit_tui_frame(lot: AuctionLot, lsn: u64, active_tabs: i64) {
+    print("[TUI] LSN=", lsn, " | Lot #", lot.lot_id, " | High=", lot.highest_bid,
+          "c | Leader=u", lot.highest_bidder, " | SSE Tabs=", active_tabs);
+}
+
+fn emit_watch_jsonl(lot: AuctionLot, lsn: u64, out: u8[>..]&) {
+    out.clear();
+    format(out, "{\"lsn\":", lsn, ",\"lot_id\":", lot.lot_id,
+           ",\"highest_bid\":", lot.highest_bid, ",\"leader_uid\":", lot.highest_bidder, "}");
+}
+
+fn verify_auction_recovery(dev: storage_sim::SimBlockDev&, s: sim::Sim&, kcfg: gfork_kv::KvConfig, last_lsn: u64) {
+    storage_sim::sim_dev_crash(dev, s);
+    var core2 = gfork_core::GforkCore {};
+    var kv2 = gfork_kv::GforkKV { cfg: kcfg, .. };
+    assert(gfork_kv::kv_recover(kv2, core2, dev, s));
+    var got: u8[>..] = [];
+    let found, ok_g = gfork_kv::kv_get(kv2, core2, dev, s, "auction/lot/1", got);
+    assert(ok_g && found && got[..] == "80000");
+    let cur_lsn = gfork_kv::kv_cursor_lsn(core2, "settlement");
+    assert(cur_lsn >= last_lsn);
+}
+
+fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
+    var kv = gfork_kv::GforkKV {};
+    var core = gfork_core::GforkCore {};
+    var dev = storage_sim::SimBlockDev {};
+    var s = sim::Sim {};
+    let kcfg = gfork_kv::KvConfig {
+        n_shards:       2,
+        durability:     gfork_kv::Durability.QuorumSync,
+        ordered:        true,
+        wal_zone_bytes: 65536, ..
+    };
+    assert(gfork_kv::kv_open_sim(kv, core, dev, s, kcfg));
+
+    // 1. Initialize public `LotBoard` + private `ProxyBid` tables + shared Zstd/Brotli SSE fan-out!
+    var boards = LotBoardTable { .. };
+    var proxies = ProxyBidTable { .. };
+    let b_row = LotBoard_insert(boards, 1, "vintage-synth", "Vintage Roland Juno-106", 50000, 0);
+    let p_row = ProxyBid_insert(proxies, 10, 42, 1, 120000); // User 42's hidden max proxy bid ($1200)
+    assert(b_row == 0 && p_row == 0);
+
+    // Policy check: rivals (uid=99) CANNOT read User 42's ProxyBid (Z3 proved!); public LotBoard IS shared-safe!
+    assert(LotBoard_SHARED_VIEW_SAFE);
+    assert(!ProxyBid_SHARED_VIEW_SAFE);
+    assert(!__z3_policy_ProxyBid_read_noninterference(42, 99, false));
+    assert(ProxyBid_can_read(42, 42, false));
+
+    let _, _ = sse::shared_subscribe(stream, "zstd, br, gzip"); // Chrome tab
+    let _, _ = sse::shared_subscribe(stream, "br, gzip");       // Safari tab
+    let _, _ = sse::shared_subscribe(stream, "gzip");           // Legacy tab
+
+    var lot = AuctionLot { lot_id: 1, reserve_price: 50000, highest_bid: 50000, highest_bidder: 0 };
+    var html_buf: u8[>..] = [];
+    var sse_buf: u8[>..] = [];
+    var jsonl_buf: u8[>..] = [];
+    var last_lsn: u64 = 0;
+
+    // 2. Process strictly serializable bids with transactional idempotency (`_idem/`) + settlement cursor + DLQ!
+    let bids: i64[3] = [65000, 62000, 80000];
+    let bidders: i64[3] = [7, 9, 42];
+    var cached: u8[>..] = [];
+    for i in 0..3 {
+        let idem_key = str("bid-req-", i);
+        let claimed, ok_ic = gfork_kv::kv_idem_claim(kv, core, dev, s, idem_key[..], "accepted", cached);
+        assert(ok_ic && claimed);
+        // Duplicate replay of the exact same request key is safely deduplicated!
+        let dup_claim, ok_dup = gfork_kv::kv_idem_claim(kv, core, dev, s, idem_key[..], "accepted", cached);
+        assert(ok_dup && !dup_claim && cached[..] == "accepted");
+
+        let next_lot = reduce_bid(lot, bidders[i], bids[i]);
+        let accepted = next_lot.highest_bid > lot.highest_bid;
+        if accepted {
+            lot = next_lot;
+            // Keep `LotBoard` columnar table synchronized & verify private `ProxyBid` ceiling never leaks!
+            let br = LotBoard_by_pk(boards, 1);
+            assert(br >= 0);
+            boards.hot[br].highest_bid = lot.highest_bid;
+            boards.hot[br].leader_uid = lot.highest_bidder;
+            let pr = ProxyBid_by_pk(proxies, 10);
+            assert(pr >= 0 && proxies.hot[pr].max_cents >= lot.highest_bid);
+            let lsn, ok_p = gfork_kv::kv_put(kv, core, dev, s, "auction/lot/1", str(lot.highest_bid)[..]);
+            assert(ok_p && lsn > last_lsn);
+            last_lsn = lsn;
+            // Public board broadcast gated at compile time by `LotBoard_SHARED_VIEW_SAFE == true`!
+            render_lot_html(lot, lsn, html_buf);
+            sse_buf.clear();
+            sse::datastar_patch_elements_lsn(sse_buf, html_buf[..], "#lot-1", "outer", lsn);
+            let sent = sse::shared_broadcast(stream, sse::prove_shared_view(LotBoard_SHARED_VIEW_SAFE), sse_buf[..], lsn);
+            assert(sent == 3);
+            if mode == "tui" { emit_tui_frame(lot, lsn, sse::shared_active_count(stream)); }
+            if mode == "watch-jsonl" {
+                emit_watch_jsonl(lot, lsn, jsonl_buf);
+                print(jsonl_buf[..]);
+            }
+            // Advance durable `_cursors/settlement`!
+            let _, ok_cur = gfork_kv::kv_cursor_advance(kv, core, dev, s, "settlement", lsn);
+            assert(ok_cur);
+        } else {
+            // Quarantine rejected stale/poison bid into `_dlq/settlement`!
+            let dlq_lsn, ok_dlq = gfork_kv::kv_dlq_push(kv, core, dev, s, "settlement", last_lsn + 1, "stale-bid", str(bids[i])[..]);
+            assert(ok_dlq && dlq_lsn > 0);
+        }
+    }
+
+    // 3. Verify `X-Gfork-LSN` header emission + crash/recover failover durability!
+    var hdr_buf: u8[>..] = [];
+    http::write_sse_headers_ext(hdr_buf, http::ENC_ZSTD, last_lsn);
+    assert(find_bytes(hdr_buf[..], "Content-Encoding: zstd") >= 0);
+    assert(find_bytes(hdr_buf[..], str("X-Gfork-LSN: ", last_lsn)[..]) >= 0);
+
+    // Flush + simulate crash/recover -> confirm highest bid & `_cursors/settlement` survive!
+    assert(gfork_kv::kv_flush_cold(kv, core, dev, s, false));
+    verify_auction_recovery(dev, s, kcfg, last_lsn);
+
+    if mode == "selftest" {
+        print("live_auction selftest: PASS (high=", lot.highest_bid, " lsn=", last_lsn,
+              " zst=", stream.zst_bytes, "B br=", stream.br_bytes, "B raw=", stream.raw_bytes, "B)");
+    }
+    return 0;
+}
+
+fn main() {
+    let av = args();
+    var mode: const u8[:] = "selftest";
+    for i in 1..av.len {
+        if av[i] == "--tui" { mode = "tui"; }
+        else if av[i] == "--watch-jsonl" { mode = "watch-jsonl"; }
+        else if av[i] == "--selftest" { mode = "selftest"; }
+    }
+    var stream = sse::SharedStream {};
+    let rc = run_auction(mode, stream);
+    if rc != 0 { exit(rc); }
+}

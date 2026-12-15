@@ -431,13 +431,16 @@ fn write_get_row(arow: i32, tok: const u8[:], out: u8[>..]&) {
     out.push('}');
 }
 
+#cold
+fn write_err(out: u8[>..]&, status: i64, msg: const u8[:]) -> i64 {
+    format(out, "{\"errors\":{\"body\":[\"", msg, "\"]}}");
+    return status;
+}
+
 // `GET /api/articles/:slug`
 fn render_get(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
     let arow = lookup_article_row(slug);
-    if arow < 0 {
-        out.append("{\"errors\":{\"body\":[\"article not found\"]}}");
-        return 404;
-    }
+    if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
     write_get_row(arow, tok, out);
     return 200;
 }
@@ -445,15 +448,9 @@ fn render_get(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
 // `POST /api/articles/:slug/favorite` — idempotent bitmap insert + CRC32C WAL frame!
 fn exec_favorite(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
     let urow = lookup_user_row(tok);
-    if urow < 0 {
-        out.append("{\"errors\":{\"body\":[\"a token is needed\"]}}");
-        return 401;
-    }
+    if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
     let arow = lookup_article_row(slug);
-    if arow < 0 {
-        out.append("{\"errors\":{\"body\":[\"article not found\"]}}");
-        return 404;
-    }
+    if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
     let uid = G_USERS[urow].id;
     let aid = G_ARTICLES[arow].id;
     if gfork_records::junc_put(G_FAVS, (urow as i64) + 1, arow) {
@@ -471,19 +468,10 @@ fn exec_favorite(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
 // `POST /api/articles/:slug/comments` using an already-resolved `urow` (avoids double lookup!).
 fn exec_comment_row(urow: i32, slug: const u8[:], cbody: const u8[:],
                     override_ts: const u8[:], out: u8[>..]&) -> i64 {
-    if urow < 0 {
-        out.append("{\"errors\":{\"body\":[\"a token is needed\"]}}");
-        return 401;
-    }
-    if cbody.len == 0 {
-        out.append("{\"errors\":{\"body\":[\"a comment needs a body\"]}}");
-        return 422;
-    }
+    if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
+    if unlikely(cbody.len == 0) { return write_err(out, 422, "a comment needs a body"); }
     let arow = lookup_article_row(slug);
-    if arow < 0 {
-        out.append("{\"errors\":{\"body\":[\"article not found\"]}}");
-        return 404;
-    }
+    if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
     let cid = G_NEXT_CMT_ID;
     G_NEXT_CMT_ID += 1;
     let aid = G_ARTICLES[arow].id;

@@ -1,6 +1,6 @@
 // Goose Fourneau — Complete Official Dragrace Server (Tier 1 + Tier 2 + RealWorld Conduit).
 #platform web(port = 8080, workers = 1, db = true)
-import conduit;
+import conduit, conduit_kv;
 const JWT_SECRET = "goose-fourneau-dragrace-jwt-key"
 const CAT_NAMES = ["Roux", "Skyr & ber", "Crème", "<b>Stew</b>", "Hákarl", "Kjöt \"s\"", "O'Brien", "Pylsa"]
 const CAT_MONS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
@@ -81,6 +81,15 @@ $for i in 0..96 {
     }
 }
 #web::post("/api/users") fn handle_conduit_register(r: linear WebRes) {
+    if r.query() == "revoke=1" {
+        let tok = r.auth_token()
+        let lsn, ok = conduit_kv::revoke_token(tok)
+        r.set_gfork_lsn(lsn)
+        r.json(if ok { 200 } else { 400 }) { out => format(out, "{\"revoked\":", if ok { "true" } else { "false" }, ",\"lsn\":", lsn, "}") }
+        return
+    }
     _ = r.hash_password("s3cr3t!", "salt42", 4); let tok = r.jwt_sign("{\"sub\":\"bench@fourneau.dev\"}", JWT_SECRET)
+    let lsn = conduit_kv::record_session(tok)
+    r.set_gfork_lsn(lsn)
     r.json(201) { out => out.append("{\"user\":"); json::write_obj(out, .{ email: "bench@fourneau.dev", token: tok }); out.push('}') }
 }

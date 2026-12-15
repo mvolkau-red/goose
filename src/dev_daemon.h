@@ -303,12 +303,153 @@ struct ResidentDevSession {
             cap.ast->errors.resize(err_before);
             return st == RECHECK_ERROR ? 1 : -1;
         }
+        // Migrate frozen ABI parameter sets (`splitroots` / `knownrootparams`) from the
+        // pre-edit `old_params` VarDef*s onto the freshly allocated `sp->params` VarDef*s
+        // so `EmitSingleSpec` matches the shard's existing C prototype identically.
+        if (sp->params.size() != old_params.size()) {
+            sp->body = old_body;
+            sp->params = std::move(old_params);
+            return -1;
+        }
+        vector<size_t> moved_split;
+        vector<pair<size_t, VarDef *>> moved_known;
+        bool param_abi_ok = true;
+        for (size_t pi = 0; pi < old_params.size(); pi++) {
+            if (cap.cg->splitroots.count(old_params[pi])) {
+                if (sp->params[pi]->captured || sp->params[pi]->isvar) { param_abi_ok = false; break; }
+                moved_split.push_back(pi);
+            }
+            if (auto kit = cap.cg->knownrootparams.find(old_params[pi]); kit != cap.cg->knownrootparams.end()) {
+                if (sp->params[pi]->captured || sp->params[pi]->isvar) { param_abi_ok = false; break; }
+                moved_known.push_back({ pi, kit->second });
+            }
+        }
+        // Re-verify `FindSplitRootParams` and `FindKnownRootParams` whole-program invariants on the
+        // edited `sp->body` so a body edit cannot escape a split-root descriptor, pass a different
+        // root owner to a global-specialized `knownrootparams` callee, or introduce opaque calls
+        // (`dispatch`/`fmtspecs`/non-direct) targeting any `splitroots`/`knownrootparams` spec.
+        if (param_abi_ok && sp->body &&
+            (!cap.cg->splitroots.empty() || !cap.cg->knownrootparams.empty())) {
+            unordered_set<const VarDef *> split_aliases;
+            unordered_set<size_t> moved_split_set(moved_split.begin(), moved_split.end());
+            for (size_t pi : moved_split) split_aliases.insert(sp->params[pi]);
+            unordered_map<const VarDef *, VarDef *> known_owner;
+            unordered_map<size_t, VarDef *> moved_known_map;
+            for (auto &[pi, owner] : moved_known) {
+                known_owner[sp->params[pi]] = owner;
+                moved_known_map[pi] = owner;
+            }
+            set<const Node *> handled;
+            auto is_root_ref = [&](const VarDef *v) {
+                return v && v->type && v->type->kind == TY_REF && !v->type->ref->optional &&
+                       v->type->ref->sub && !v->isvar && !v->captured && cap.cg->IsRoot(v->type->ref->sub);
+            };
+            auto is_alias = [&](Node *x) -> bool {
+                auto id = Is<Ident>(x);
+                return id && id->vdef && split_aliases.count(id->vdef) != 0;
+            };
+            auto resolve_known = [&](Node *x) -> VarDef * {
+                if (!x) return nullptr;
+                if (auto un = Is<Unary>(x); un && un->op == T_BITAND) x = un->child;
+                auto id = Is<Ident>(x);
+                if (!id || !id->vdef) return nullptr;
+                if (id->vdef->isglobal && id->vdef->type && cap.cg->IsRoot(id->vdef->type))
+                    return id->vdef;
+                auto it = known_owner.find(id->vdef);
+                return it != known_owner.end() ? it->second : nullptr;
+            };
+            auto has_split_or_known = [&](FnSpec *k) -> bool {
+                if (!k) return false;
+                if (k == sp) return !moved_split.empty() || !moved_known.empty();
+                for (auto p : k->params)
+                    if (cap.cg->splitroots.count(p) || cap.cg->knownrootparams.count(p)) return true;
+                return false;
+            };
+            auto bind_alias = [&](VarDef *d, Node *init) {
+                if (is_alias(init) && is_root_ref(d) && cap.cg->TEq(d->type, init->exprtype)) {
+                    split_aliases.insert(d);
+                    handled.insert(init);
+                }
+                if (is_root_ref(d)) {
+                    if (auto ow = resolve_known(init)) known_owner[d] = ow;
+                }
+            };
+            function<void(Node *)> walk = [&](Node *n) {
+                if (!n || !param_abi_ok) return;
+                if (auto vd = Is<VarDecl>(n); vd && vd->defs.size() == vd->inits.size())
+                    for (size_t i = 0; i < vd->defs.size(); i++) bind_alias(vd->defs[i], vd->inits[i]);
+                if (auto c = Is<Call>(n)) {
+                    if (c->fvbody)
+                        for (size_t i = 0; i < c->fvparams.size() && i < c->args.size(); i++)
+                            bind_alias(c->fvparams[i], c->args[i]);
+                    if (c->spec && c->builtin < 0 && c->dispatch.empty()) {
+                        auto an = cap.cg->CallArgNodes(c, c->spec->params.size());
+                        for (size_t i = 0; i < an.size(); i++) {
+                            if (is_alias(an[i])) {
+                                bool callee_split = (c->spec == sp)
+                                    ? (moved_split_set.count(i) != 0)
+                                    : (cap.cg->splitroots.count(c->spec->params[i]) != 0);
+                                if (callee_split) handled.insert(an[i]);
+                                else { param_abi_ok = false; return; }
+                            }
+                            VarDef *want_owner = nullptr;
+                            if (c->spec == sp) {
+                                if (auto mit = moved_known_map.find(i); mit != moved_known_map.end())
+                                    want_owner = mit->second;
+                            } else if (auto kit = cap.cg->knownrootparams.find(c->spec->params[i]);
+                                       kit != cap.cg->knownrootparams.end()) {
+                                want_owner = kit->second;
+                            }
+                            if (want_owner && resolve_known(an[i]) != want_owner) {
+                                param_abi_ok = false;
+                                return;
+                            }
+                        }
+                    } else if (has_split_or_known(c->spec)) {
+                        param_abi_ok = false;
+                        return;
+                    }
+                    for (auto k : c->dispatch)
+                        if (has_split_or_known(k)) { param_abi_ok = false; return; }
+                    for (auto &[t, k] : c->fmtspecs)
+                        if (has_split_or_known(k)) { param_abi_ok = false; return; }
+                    for (auto &[fv, v] : c->fvremap)
+                        if (split_aliases.count(v)) { param_abi_ok = false; return; }
+                }
+                if (auto d = Is<Dot>(n); d && d->IsField() && d->fieldidx >= 0 && is_alias(d->obj))
+                    handled.insert(d->obj);
+                if (is_alias(n) && !handled.count(n)) { param_abi_ok = false; return; }
+                RunChildren(n, walk);
+            };
+            walk(sp->body);
+        }
+        if (!param_abi_ok) {
+            sp->body = old_body;
+            sp->params = std::move(old_params);
+            return -1;
+        }
+        for (size_t pi : moved_split) {
+            cap.cg->splitroots.erase(old_params[pi]);
+            cap.cg->splitroots.insert(sp->params[pi]);
+        }
+        for (auto &[pi, owner] : moved_known) {
+            cap.cg->knownrootparams.erase(old_params[pi]);
+            cap.cg->knownrootparams[sp->params[pi]] = owner;
+        }
 
         last_ptc_ms = ms_since(t_ptc);
         auto t_cg = chrono::steady_clock::now();
         // Re-emit the edited spec & splice into its shard body.
         string fn_c, static_data;
         if (!cap.cg->EmitSingleSpec(sp, fn_c, static_data)) {
+            for (size_t pi : moved_split) {
+                cap.cg->splitroots.erase(sp->params[pi]);
+                cap.cg->splitroots.insert(old_params[pi]);
+            }
+            for (auto &[pi, owner] : moved_known) {
+                cap.cg->knownrootparams.erase(sp->params[pi]);
+                cap.cg->knownrootparams[old_params[pi]] = owner;
+            }
             sp->body = old_body;
             sp->params = std::move(old_params);
             return -1;

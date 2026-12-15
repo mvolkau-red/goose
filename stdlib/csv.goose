@@ -139,8 +139,8 @@ fn scan_tape(text: const u8[:], sep: u8, col_ends: u32[>..]&) {
 // it holds the separator, a quote or a line break.
 fn format_field(out: u8[>..]&, s: u8[:], sep: u8 = ',') {
     var plain = true;
-    if sep == ',' && s.len >= 16 {
-        plain = search::find_any(search::LUT_CSV, s) < 0;
+    if sep == ',' {
+        plain = search::scan_fast(search::LUT_CSV, s) == s.len;
     } else {
         let sep8 = swar::broadcast8(sep);
         let q8 = swar::broadcast8('"');

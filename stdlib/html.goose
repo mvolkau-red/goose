@@ -3,7 +3,6 @@
 // interpolated values are HTML-escaped unless already wrapped in `html::Html`.
 namespace html;
 import std;
-import swar;
 import search;
 import comptime;
 import template;
@@ -38,36 +37,12 @@ pure fn check_segments(parts: (const u8[:])[:]) -> const u8[:] {
     return "";
 }
 
-// Hybrid SIMD/SWAR HTML escaping:
-//   - Spans >= 16 bytes use AVX2/SSSE3/NEON `search::find_any(search::LUT_HTML, ...)`
-//   - Spans 8..15 bytes use inline 8-byte SWAR (0 FFI overhead)
-//   - Tail < 8 bytes scans inline
+// Unified `search::scan_fast` HTML escaping (16B SSSE3/NEON `pshufb` + inline LUT tail).
 fn escape(out: u8[>..]&, s: const u8[:]) {
     var pos: i64 = 0;
     let n = s.len;
     while pos < n {
-        var clean: i64 = 0;
-        if n - pos >= 16 {
-            let hit = search::find_any(search::LUT_HTML, s[pos..]);
-            clean = if hit < 0 { n - pos } else { hit };
-        } else {
-            var p = pos;
-            if p + 8 <= n {
-                let w = load_le64(s, p);
-                let bad = swar::eq8(w, swar::broadcast8(38))
-                        | swar::eq8(w, swar::broadcast8(60))
-                        | swar::eq8(w, swar::broadcast8(62))
-                        | swar::eq8(w, swar::broadcast8(34))
-                        | swar::eq8(w, swar::broadcast8(39));
-                p += if bad != 0 { swar::first_lane8(bad) } else { 8 };
-            }
-            while p < n {
-                let c = s[p];
-                if c == 38 || c == 60 || c == 62 || c == 34 || c == 39 { break; }
-                p += 1;
-            }
-            clean = p - pos;
-        }
+        let clean = search::scan_fast(search::LUT_HTML, s[pos..]);
         if clean > 0 {
             out.append(s[pos..pos + clean]);
             pos += clean;
