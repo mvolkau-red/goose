@@ -1,53 +1,24 @@
-// Slice-by-8 IEEE 802.3 CRC-32 (`0xEDB88320`) and Adler-32 checksums.
+// Hardware-accelerated IEEE 802.3 CRC-32 (`0xEDB88320`, 4-way PCLMULQDQ / ARM64 / slice-by-4),
+// Castagnoli CRC-32C (`0x82F63B78`), and Adler-32 checksums.
 namespace crc32;
 
 import std;
 
-pure fn build_tables() -> u32[2048] {
-    var tbl: u32[2048] = [0; 2048];
-    for i in 0..256 {
-        var c = i as! u32;
-        for _ in 0..8 {
-            c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB88320 } else { c >> 1 };
-        }
-        tbl[i] = c;
-    }
-    for t in 1..8 {
-        let base = t * 256;
-        let prev = (t - 1) * 256;
-        for i in 0..256 {
-            let v = tbl[prev + i];
-            tbl[base + i] = tbl[(v & 255) as i64] ^ (v >> 8);
-        }
-    }
-    return tbl;
-}
-
-let CRC_TBL: u32[2048] = crc32::build_tables();
-
-// Updates a running IEEE CRC-32 checksum (pass `0` initially) using slice-by-8 SWAR.
-pure fn update(init_crc: u32, data: const u8[:]) -> u32 {
+// Pure bitwise IEEE 802.3 CRC-32 (`0xEDB88320`) reference specification for `@verify::shadow`.
+pure fn ieee_pure_ref(init_crc: u32, data: const u8[:]) -> u32 {
     var crc = ~init_crc;
-    var i: i64 = 0;
-    while i + 8 <= data.len {
-        let lo = (load_le32(data, i) as! u32) ^ crc;
-        let hi = load_le32(data, i + 4) as! u32;
-        crc = CRC_TBL[1792 + ((lo & 255) as i64)]
-            ^ CRC_TBL[1536 + (((lo >> 8) & 255) as i64)]
-            ^ CRC_TBL[1280 + (((lo >> 16) & 255) as i64)]
-            ^ CRC_TBL[1024 + (((lo >> 24) & 255) as i64)]
-            ^ CRC_TBL[768 + ((hi & 255) as i64)]
-            ^ CRC_TBL[512 + (((hi >> 8) & 255) as i64)]
-            ^ CRC_TBL[256 + (((hi >> 16) & 255) as i64)]
-            ^ CRC_TBL[((hi >> 24) & 255) as i64];
-        i += 8;
-    }
-    while i < data.len {
-        crc = CRC_TBL[((crc ^ data[i]) & 255) as i64] ^ (crc >> 8);
-        i += 1;
+    for i in 0..data.len {
+        crc ^= data[i];
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB88320 } else { crc >> 1 };
+        }
     }
     return ~crc;
 }
+
+// Updates a running IEEE CRC-32 checksum (pass `0` initially) using 4-way PCLMULQDQ folding.
+@verify::shadow("crc32::ieee_pure_ref")
+pure fn update(init_crc: u32, data: const u8[:]) -> u32 { crc32_ieee(data, init_crc) }
 
 pure fn checksum(data: const u8[:]) -> u32 { update(0, data) }
 

@@ -1610,9 +1610,10 @@ R"GSRT(#if defined(_MSC_VER) && !defined(__TINYC__)
 #endif
 
 )GSRT"
-R"GSRT(/* Hardware 3-way SSE4.2+PCLMULQDQ / ARM64 / portable Castagnoli CRC32C and
-   non-temporal streaming memory copy (runtime_impl.h). */
+R"GSRT(/* Hardware 3-way SSE4.2+PCLMULQDQ / ARM64 / portable Castagnoli CRC32C,
+   4-way PCLMULQDQ IEEE 802.3 CRC32, and non-temporal streaming memory copy (runtime_impl.h). */
 GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
+GS_API uint32_t gs_crc32_ieee_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
 
 )GSRT"
@@ -4351,20 +4352,27 @@ R"GSRT(/* Hardware 3-way interleaved SSE4.2 crc32q + PCLMULQDQ combine (plus ARM
 
 )GSRT"
 R"GSRT(static uint32_t gs_crc32c_tbl[4][256];
+static uint32_t gs_crc32_ieee_tbl[4][256];
 
 )GSRT"
-R"GSRT(static void gs_crc32c_tbl_init(void) {
+R"GSRT(static void gs_crc32_tbl_init_poly(uint32_t tbl[4][256], uint32_t poly) {
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
-        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
-        gs_crc32c_tbl[0][i] = c;
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (poly & (0u - (c & 1u)));
+        tbl[0][i] = c;
     }
     for (int t = 1; t < 4; t++) {
         for (uint32_t i = 0; i < 256; i++) {
-            uint32_t v = gs_crc32c_tbl[t - 1][i];
-            gs_crc32c_tbl[t][i] = gs_crc32c_tbl[0][v & 0xFFu] ^ (v >> 8);
+            uint32_t v = tbl[t - 1][i];
+            tbl[t][i] = tbl[0][v & 0xFFu] ^ (v >> 8);
         }
     }
+}
+
+)GSRT"
+R"GSRT(static void gs_crc32c_tbl_init(void) {
+    gs_crc32_tbl_init_poly(gs_crc32c_tbl, 0x82F63B78u);
+    gs_crc32_tbl_init_poly(gs_crc32_ieee_tbl, 0xEDB88320u);
 }
 
 )GSRT"
@@ -4399,7 +4407,7 @@ static void gs_hw_ensure_init(void) {
 }
 
 )GSRT"
-R"GSRT(static uint32_t gs_crc32c_sw(uint32_t crc, const uint8_t *p, int64_t n) {
+R"GSRT(static uint32_t gs_crc32_sw_tbl(uint32_t tbl[4][256], uint32_t crc, const uint8_t *p, int64_t n) {
     int64_t i = 0;
     while (i + 4 <= n) {
         uint32_t w;
@@ -4408,17 +4416,22 @@ R"GSRT(static uint32_t gs_crc32c_sw(uint32_t crc, const uint8_t *p, int64_t n) {
         w = __builtin_bswap32(w);
 #endif
         w ^= crc;
-        crc = gs_crc32c_tbl[3][w & 0xFFu]
-            ^ gs_crc32c_tbl[2][(w >> 8) & 0xFFu]
-            ^ gs_crc32c_tbl[1][(w >> 16) & 0xFFu]
-            ^ gs_crc32c_tbl[0][(w >> 24) & 0xFFu];
+        crc = tbl[3][w & 0xFFu]
+            ^ tbl[2][(w >> 8) & 0xFFu]
+            ^ tbl[1][(w >> 16) & 0xFFu]
+            ^ tbl[0][(w >> 24) & 0xFFu];
         i += 4;
     }
     while (i < n) {
-        crc = gs_crc32c_tbl[0][(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+        crc = tbl[0][(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
         i++;
     }
     return crc;
+}
+
+)GSRT"
+R"GSRT(static uint32_t gs_crc32c_sw(uint32_t crc, const uint8_t *p, int64_t n) {
+    return gs_crc32_sw_tbl(gs_crc32c_tbl, crc, p, n);
 }
 
 )GSRT"
@@ -4478,6 +4491,68 @@ R"GSRT(static GS_CRC_PCLMUL uint32_t gs_crc32c_sse42_3way(uint32_t crc, const ui
         n -= 768;
     }
     return gs_crc32c_sse42_1way((uint32_t)c, p, n);
+}
+
+)GSRT"
+R"GSRT(/* 4-way 128-bit (64 B/iter) PCLMULQDQ folding for IEEE 802.3 CRC-32 (0xEDB88320). */
+static GS_CRC_PCLMUL uint32_t gs_crc32_ieee_pclmul(uint32_t crc, const uint8_t *p, int64_t n) {
+    __m128i x0 = _mm_loadu_si128((const __m128i *)(p + 0));
+    __m128i x1 = _mm_loadu_si128((const __m128i *)(p + 16));
+    __m128i x2 = _mm_loadu_si128((const __m128i *)(p + 32));
+    __m128i x3 = _mm_loadu_si128((const __m128i *)(p + 48));
+    x0 = _mm_xor_si128(x0, _mm_cvtsi32_si128((int)crc));
+    p += 64;
+    n -= 64;
+
+)GSRT"
+R"GSRT(    const __m128i k512 = _mm_set_epi64x((long long)0x1c6e41596ULL, (long long)0x154442bd4ULL);
+    while (n >= 64) {
+        __m128i t0 = _mm_clmulepi64_si128(x0, k512, 0x00);
+        __m128i t1 = _mm_clmulepi64_si128(x1, k512, 0x00);
+        __m128i t2 = _mm_clmulepi64_si128(x2, k512, 0x00);
+        __m128i t3 = _mm_clmulepi64_si128(x3, k512, 0x00);
+        x0 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0, k512, 0x11), t0),
+                           _mm_loadu_si128((const __m128i *)(p + 0)));
+        x1 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1, k512, 0x11), t1),
+                           _mm_loadu_si128((const __m128i *)(p + 16)));
+        x2 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x2, k512, 0x11), t2),
+                           _mm_loadu_si128((const __m128i *)(p + 32)));
+        x3 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x3, k512, 0x11), t3),
+                           _mm_loadu_si128((const __m128i *)(p + 48)));
+        p += 64;
+        n -= 64;
+    }
+
+)GSRT"
+R"GSRT(    const __m128i k128 = _mm_set_epi64x((long long)0x0ccaa009eULL, (long long)0x1751997d0ULL);
+    x1 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0, k128, 0x00),
+                                     _mm_clmulepi64_si128(x0, k128, 0x11)), x1);
+    x2 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1, k128, 0x00),
+                                     _mm_clmulepi64_si128(x1, k128, 0x11)), x2);
+    x3 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x2, k128, 0x00),
+                                     _mm_clmulepi64_si128(x2, k128, 0x11)), x3);
+
+)GSRT"
+R"GSRT(    while (n >= 16) {
+        x3 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x3, k128, 0x00),
+                                         _mm_clmulepi64_si128(x3, k128, 0x11)),
+                           _mm_loadu_si128((const __m128i *)p));
+        p += 16;
+        n -= 16;
+    }
+
+)GSRT"
+R"GSRT(    const __m128i mask32 = _mm_set_epi32(0, 0, 0, -1);
+    __m128i r = _mm_xor_si128(_mm_clmulepi64_si128(x3, k128, 0x10), _mm_srli_si128(x3, 8));
+    const __m128i k64 = _mm_cvtsi64_si128((long long)0x163cd6124ULL);
+    r = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(r, mask32), k64, 0x00), _mm_srli_si128(r, 4));
+
+)GSRT"
+R"GSRT(    const __m128i kbar = _mm_set_epi64x((long long)0x1db710641ULL, (long long)0x1f7011641ULL);
+    __m128i q = _mm_clmulepi64_si128(_mm_and_si128(r, mask32), kbar, 0x00);
+    __m128i p2 = _mm_clmulepi64_si128(_mm_and_si128(q, mask32), kbar, 0x10);
+    uint32_t res = (uint32_t)_mm_extract_epi32(_mm_xor_si128(r, p2), 1);
+    return (n > 0) ? gs_crc32_sw_tbl(gs_crc32_ieee_tbl, res, p, n) : res;
 }
 
 )GSRT"
@@ -4574,6 +4649,35 @@ R"GSRT(GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int6
     return ~c;
 #endif
     return ~gs_crc32c_sw(c, p, n);
+}
+
+)GSRT"
+R"GSRT(GS_API uint32_t gs_crc32_ieee_bytes(uint32_t init_crc, const uint8_t *p, int64_t n) {
+    if (n <= 0) return init_crc;
+    gs_hw_ensure_init();
+    uint32_t c = ~init_crc;
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_pclmul && gs_cpu_sse42 && n >= 64) {
+        return ~gs_crc32_ieee_pclmul(c, p, n);
+    }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__TINYC__)
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        w = __builtin_bswap64(w);
+#endif
+        c = __crc32d(c, w);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        c = __crc32b(c, *p++);
+        n--;
+    }
+    return ~c;
+#endif
+    return ~gs_crc32_sw_tbl(gs_crc32_ieee_tbl, c, p, n);
 }
 
 )GSRT"
@@ -6198,10 +6302,25 @@ static GS_INLINE uint64_t gs_load_le32(sl_u8 s, int64_t i) {
 #endif
     return v;
 }
+static GS_INLINE void gs_store_le64(sl_u8 s, int64_t i, uint64_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    memcpy(s.data + i, &v, 8);
+}
+static GS_INLINE void gs_store_le32(sl_u8 s, int64_t i, uint32_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    memcpy(s.data + i, &v, 4);
+}
 
 )GSRT"
 R"GSRT(static GS_INLINE uint32_t gs_crc32c_hw(uint32_t init_crc, sl_u8 s) {
     return gs_crc32c_bytes(init_crc, s.data, s.len);
+}
+static GS_INLINE uint32_t gs_crc32_ieee_hw(uint32_t init_crc, sl_u8 s) {
+    return gs_crc32_ieee_bytes(init_crc, s.data, s.len);
 }
 static GS_INLINE void gs_copy_nt(sl_u8 dst, sl_u8 src) {
     int64_t n = dst.len < src.len ? dst.len : src.len;

@@ -29,22 +29,8 @@ inline fn put_u16le(dst: u8[:], off: i64, v: u16) {
     dst[off] = v as! u8;
     dst[off + 1] = (v >> 8) as! u8;
 }
-inline fn put_u32le(dst: u8[:], off: i64, v: u32) {
-    dst[off] = v as! u8;
-    dst[off + 1] = (v >> 8) as! u8;
-    dst[off + 2] = (v >> 16) as! u8;
-    dst[off + 3] = (v >> 24) as! u8;
-}
-inline fn put_u64le(dst: u8[:], off: i64, v: u64) {
-    dst[off] = v as! u8;
-    dst[off + 1] = (v >> 8) as! u8;
-    dst[off + 2] = (v >> 16) as! u8;
-    dst[off + 3] = (v >> 24) as! u8;
-    dst[off + 4] = (v >> 32) as! u8;
-    dst[off + 5] = (v >> 40) as! u8;
-    dst[off + 6] = (v >> 48) as! u8;
-    dst[off + 7] = (v >> 56) as! u8;
-}
+inline fn put_u32le(dst: u8[:], off: i64, v: u32) { store_le32(dst, off, v); }
+inline fn put_u64le(dst: u8[:], off: i64, v: u64) { store_le64(dst, off, v); }
 
 // Floats keep their bits exactly, NaN payloads included.
 pure extern fn f32_of_bits(bits: u32) -> f32 = "gs_f32_from_bits";

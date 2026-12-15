@@ -367,9 +367,24 @@ static GS_INLINE uint64_t gs_load_le32(sl_u8 s, int64_t i) {
 #endif
     return v;
 }
+static GS_INLINE void gs_store_le64(sl_u8 s, int64_t i, uint64_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    memcpy(s.data + i, &v, 8);
+}
+static GS_INLINE void gs_store_le32(sl_u8 s, int64_t i, uint32_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    memcpy(s.data + i, &v, 4);
+}
 
 static GS_INLINE uint32_t gs_crc32c_hw(uint32_t init_crc, sl_u8 s) {
     return gs_crc32c_bytes(init_crc, s.data, s.len);
+}
+static GS_INLINE uint32_t gs_crc32_ieee_hw(uint32_t init_crc, sl_u8 s) {
+    return gs_crc32_ieee_bytes(init_crc, s.data, s.len);
 }
 static GS_INLINE void gs_copy_nt(sl_u8 dst, sl_u8 src) {
     int64_t n = dst.len < src.len ? dst.len : src.len;

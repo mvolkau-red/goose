@@ -232,6 +232,8 @@ fn hash(x: f64) -> u64 {
 // with a check each are 6x slower than the word.
 pure extern fn load_detail::le64(s: const u8[:], i: i64) -> u64 = "gs_load_le64";
 pure extern fn load_detail::le32(s: const u8[:], i: i64) -> u64 = "gs_load_le32";
+extern fn store_detail::le64(dst: u8[:], i: i64, v: u64) = "gs_store_le64";
+extern fn store_detail::le32(dst: u8[:], i: i64, v: u32) = "gs_store_le32";
 pure fn load_le64(s: const u8[:], i: i64) -> u64 {
     assert(i >= 0 && i <= s.len - 8);
     return load_detail::le64(s, i);
@@ -240,12 +242,21 @@ pure fn load_le32(s: const u8[:], i: i64) -> u64 {
     assert(i >= 0 && i <= s.len - 4);
     return load_detail::le32(s, i);
 }
+fn store_le64(dst: u8[:], i: i64, v: u64) {
+    assert(i >= 0 && i <= dst.len - 8);
+    store_detail::le64(dst, i, v);
+}
+fn store_le32(dst: u8[:], i: i64, v: u32) {
+    assert(i >= 0 && i <= dst.len - 4);
+    store_detail::le32(dst, i, v);
+}
 
 // 16-byte group compare and high-bit extraction into a 16-bit mask (bit k for
 // s[i + k]). SSE2 on x86-64, NEON on ARM64, exact SWAR elsewhere.
 pure extern fn load_detail::match_byte16(s: const u8[:], i: i64, b: u8) -> u32 = "gs_match_byte16";
 pure extern fn load_detail::match_high_bit16(s: const u8[:], i: i64) -> u32 = "gs_match_high_bit16";
 pure extern fn bits_detail::crc32c_hw(init_crc: u32, data: const u8[:]) -> u32 = "gs_crc32c_hw";
+pure extern fn bits_detail::crc32_ieee_hw(init_crc: u32, data: const u8[:]) -> u32 = "gs_crc32_ieee_hw";
 extern fn mem_detail::copy_nt(dst: u8[:], src: const u8[:]) = "gs_copy_nt";
 extern fn atomic_detail::load_u64(p: const u64&) -> u64 = "gs_atomic_load_u64";
 extern fn atomic_detail::store_u64(p: u64&, v: u64) = "gs_atomic_store_u64";
@@ -253,6 +264,10 @@ extern fn atomic_detail::store_u64(p: u64&, v: u64) = "gs_atomic_store_u64";
 // Hardware-accelerated Castagnoli CRC32C (3-way SSE4.2 crc32q + pclmulqdq / ARM64 / portable fallback).
 pure fn crc32c(data: const u8[:], init_crc: u32 = 0) -> u32 {
     return bits_detail::crc32c_hw(init_crc, data);
+}
+// Hardware-accelerated IEEE 802.3 CRC-32 (4-way PCLMULQDQ / ARM64 / slice-by-4 fallback).
+pure fn crc32_ieee(data: const u8[:], init_crc: u32 = 0) -> u32 {
+    return bits_detail::crc32_ieee_hw(init_crc, data);
 }
 
 // Non-temporal streaming copy (bypasses L1/L2 cache on >=128 B non-overlapping spans;

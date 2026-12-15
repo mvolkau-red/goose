@@ -1476,9 +1476,10 @@ GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set);
 #include <intrin.h>
 #endif
 
-/* Hardware 3-way SSE4.2+PCLMULQDQ / ARM64 / portable Castagnoli CRC32C and
-   non-temporal streaming memory copy (runtime_impl.h). */
+/* Hardware 3-way SSE4.2+PCLMULQDQ / ARM64 / portable Castagnoli CRC32C,
+   4-way PCLMULQDQ IEEE 802.3 CRC32, and non-temporal streaming memory copy (runtime_impl.h). */
 GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
+GS_API uint32_t gs_crc32_ieee_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
 
 /* Cache-line prefetch hints behind prefetch_read / prefetch_write (locality 0=NTA..3=T0). */
