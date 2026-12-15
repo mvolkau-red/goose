@@ -66,11 +66,19 @@ $for i in 0..96 {
 #web::get("/api/articles/:slug") fn handle_conduit_get(r: linear WebRes) = conduit::handle_get(r)
 #web::post("/api/articles/:slug/comments") fn handle_conduit_comment(r: linear WebRes) = conduit::handle_comment(r)
 #web::post("/api/articles/:slug/favorite") fn handle_conduit_favorite(r: linear WebRes) = conduit::handle_favorite(r)
-#web::post("/api/articles") fn handle_conduit_create(r: linear WebRes) { let seq = r.next_seq + 1; r.db_write("INSERT INTO articles(slug, title, description, body, author_id, created_at, updated_at) VALUES (?1, ?2, 'bench', ?3, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')", "post-${seq}", "Benchmark Article", "WAL group-commit write") }
-#web::get("/articles") fn handle_conduit_ssr(r: linear WebRes) = r.html_query("SELECT id, slug, title, body FROM articles ORDER BY id DESC LIMIT 20") { w, q =>
-    #html"""<!doctype html><html><head><meta charset="utf-8"><title>Goose Fourneau Conduit</title></head><body><section id="articles"><h1>Goose Fourneau Conduit</h1><ul>"""
-    q.each<struct { id: i64, slug: const u8[:], title: const u8[:], body: const u8[:] }>() { _, a => #html"""<li data-id="${a.id}"><a href="/articles/${a.slug}">${a.title}</a><p>${a.body}</p></li>""" }
-    #html"""</ul></section></body></html>"""
+#web::post("/api/articles") fn handle_conduit_create(r: linear WebRes) {
+    if r.db_engine == web_rt::DB_GFORK { conduit::handle_create_gfork(r); return }
+    if r.db_engine == web_rt::DB_SHADOW { conduit::handle_create_shadow(r); return }
+    let seq = r.next_seq + 1; r.db_write("INSERT INTO articles(slug, title, description, body, author_id, created_at, updated_at) VALUES (?1, ?2, 'bench', ?3, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')", "post-${seq}", "Benchmark Article", "WAL group-commit write")
+}
+#web::get("/articles") fn handle_conduit_ssr(r: linear WebRes) {
+    if r.db_engine == web_rt::DB_GFORK { conduit::handle_ssr_gfork(r); return }
+    if r.db_engine == web_rt::DB_SHADOW { conduit::handle_ssr_shadow(r); return }
+    r.html_query("SELECT id, slug, title, body FROM articles ORDER BY id DESC LIMIT 20") { w, q =>
+        #html"""<!doctype html><html><head><meta charset="utf-8"><title>Goose Fourneau Conduit</title></head><body><section id="articles"><h1>Goose Fourneau Conduit</h1><ul>"""
+        q.each<struct { id: i64, slug: const u8[:], title: const u8[:], body: const u8[:] }>() { _, a => #html"""<li data-id="${a.id}"><a href="/articles/${a.slug}">${a.title}</a><p>${a.body}</p></li>""" }
+        #html"""</ul></section></body></html>"""
+    }
 }
 #web::post("/api/users") fn handle_conduit_register(r: linear WebRes) {
     _ = r.hash_password("s3cr3t!", "salt42", 4); let tok = r.jwt_sign("{\"sub\":\"bench@fourneau.dev\"}", JWT_SECRET)

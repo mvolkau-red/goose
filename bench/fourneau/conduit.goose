@@ -1,8 +1,8 @@
-// Official `fourneau-dragrace` RealWorld Conduit implementation over vendored SQLite3
-// (`workloads/conduit/schema.sql`, WAL + synchronous=NORMAL + 5000ms busy_timeout).
-// Uses `sqlite::reg_stmt` / `sqlite::get_stmt` (`SQLITE_PREPARE_PERSISTENT`) for O(1) statement
-// lookup per worker and zero-alloc `json::format_string` streaming into the response buffer.
-import std, json, sqlite, web_rt;
+// Official `fourneau-dragrace` RealWorld Conduit implementation supporting:
+//   - `--db-engine=sqlite` (default): vendored SQLite3 (`SQLITE_PREPARE_PERSISTENT`, WAL + synchronous=NORMAL)
+//   - `--db-engine=gfork`:  Zero-SQL `GforkRecords` Hot/Cold `soa` slabs + SwissTable + bitmap favorites
+//   - `--db-engine=shadow`: Runs BOTH SQLite & `GforkRecords` per request, asserting 100% byte-for-byte parity!
+import std, json, html, sqlite, web_rt, conduit_gfork;
 
 namespace conduit;
 
@@ -15,8 +15,21 @@ const STMT_FAVORITE:    i64 = 5;
 const STMT_BEGIN:       i64 = 6;
 const STMT_COMMIT:      i64 = 7;
 const STMT_ROLLBACK:    i64 = 8;
+const STMT_ADD_ARTICLE: i64 = 9;
+const STMT_SSR_LIST:    i64 = 10;
 
 const ARTICLE_COLS = "SELECT a.id, a.slug, a.title, a.description, a.body, a.created_at, a.updated_at, u.username, u.bio, u.image, (SELECT count(*) FROM favorites f WHERE f.article_id = a.id), (SELECT group_concat(name, char(31)) FROM (SELECT t.name FROM article_tags at JOIN tags t ON t.id = at.tag_id WHERE at.article_id = a.id ORDER BY t.name)), (CASE WHEN ?1 > 0 THEN EXISTS(SELECT 1 FROM favorites f WHERE f.user_id = ?1 AND f.article_id = a.id) ELSE 0 END) FROM articles a JOIN users u ON u.id = a.author_id";
+
+fn ensure_gfork(r: web_rt::Ctx&) -> bool {
+    if conduit_gfork::is_loaded() { return true; }
+    return conduit_gfork::import_sqlite(r.db_path[..]);
+}
+
+fn shadow_mismatch_msg(route: const u8[:], st_sql: i64, st_gf: i64, a: const u8[:], b: const u8[:]) -> u8[>..] {
+    var msg: u8[>..] = [];
+    format(msg, "{\"errors\":{\"body\":[\"shadow mismatch on ", route, ": sql=", st_sql, "(", a.len, "B) gf=", st_gf, "(", b.len, "B)\"]}}");
+    return msg;
+}
 
 fn init_schema(db: i64) {
     sqlite::exec_ok(db, "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, bio TEXT NOT NULL, image TEXT, token TEXT NOT NULL UNIQUE) STRICT;");
@@ -40,7 +53,7 @@ fn init_schema(db: i64) {
 
 fn ensure_stmts(db: i64) -> bool {
     if db == 0 { return false; }
-    if sqlite::get_stmt(db, STMT_ROLLBACK) != 0 { return true; }
+    if sqlite::get_stmt(db, STMT_SSR_LIST) != 0 { return true; }
     var ok = true;
     ok = ok && sqlite::reg_stmt(db, STMT_LIST, str(ARTICLE_COLS, " ORDER BY a.created_at DESC, a.id DESC LIMIT ?2 OFFSET ?3")[..]);
     ok = ok && sqlite::reg_stmt(db, STMT_COUNT, "SELECT count(*) FROM articles");
@@ -51,6 +64,8 @@ fn ensure_stmts(db: i64) -> bool {
     ok = ok && sqlite::reg_stmt(db, STMT_BEGIN, "BEGIN IMMEDIATE");
     ok = ok && sqlite::reg_stmt(db, STMT_COMMIT, "COMMIT");
     ok = ok && sqlite::reg_stmt(db, STMT_ROLLBACK, "ROLLBACK");
+    ok = ok && sqlite::reg_stmt(db, STMT_ADD_ARTICLE, "INSERT INTO articles(slug, title, description, body, author_id, created_at, updated_at) VALUES (?1, ?2, 'bench', ?3, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z') RETURNING id");
+    ok = ok && sqlite::reg_stmt(db, STMT_SSR_LIST, "SELECT id, slug, title, body FROM articles ORDER BY id DESC LIMIT 20");
     return ok;
 }
 
@@ -129,6 +144,27 @@ fn write_article_row(st: i64, with_body: bool, favorited: bool, out: u8[>..]&, t
     out.push('}');
 }
 
+fn render_sqlite_list(db: i64, viewer_uid: i64, lim: i64, off: i64, out: u8[>..]&) {
+    out.append("{\"articles\":[");
+    let st = sqlite::get_stmt(db, STMT_LIST);
+    let _ = sqlite::bind_i64(st, 1, viewer_uid);
+    let _ = sqlite::bind_i64(st, 2, lim);
+    let _ = sqlite::bind_i64(st, 3, off);
+    var idx: i64 = 0;
+    var tmp: u8[>..] = [];
+    while sqlite::step(st) == 1 {
+        if idx > 0 { out.push(','); }
+        write_article_row(st, false, sqlite::col_i64(st, 12) != 0, out, tmp);
+        idx += 1;
+    }
+    sqlite::stmt_reset(st);
+    let cst = sqlite::get_stmt(db, STMT_COUNT);
+    var cnt: i64 = 0;
+    if sqlite::step(cst) == 1 { cnt = sqlite::col_i64(cst, 0); }
+    sqlite::stmt_reset(cst);
+    format(out, "],\"articlesCount\":", cnt, "}");
+}
+
 fn run_simple_stmt(db: i64, slot: i64) -> bool {
     let st = sqlite::get_stmt(db, slot);
     if st == 0 { return false; }
@@ -184,58 +220,117 @@ fn parse_comment_body(raw: const u8[:], out: u8[>..]&) -> bool {
 }
 
 fn handle_list(r: linear web_rt::Ctx&) {
+    let eng = r.db_engine;
+    let lim_raw = query_int(r.query(), "limit", 20);
+    let lim = if lim_raw > 100 { 100 } else { lim_raw };
+    let off = query_int(r.query(), "offset", 0);
+    let tok = r.auth_token();
+    if eng == web_rt::DB_GFORK {
+        if !ensure_gfork(r) {
+            r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records load error\"]}}");
+            return;
+        }
+        r.json(200) { out =>
+            let _ = conduit_gfork::render_list(lim, off, tok, out);
+        };
+        return;
+    }
+    if eng == web_rt::DB_SHADOW && !ensure_gfork(r) {
+        r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records shadow load error\"]}}");
+        return;
+    }
     let db = r.db_read();
     if !ensure_stmts(db) {
         r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"database error\"]}}");
         return;
     }
     var viewer_uid: i64 = 0;
-    let tok = r.auth_token();
     if tok.len > 0 {
         let uid, ok_u = lookup_uid(db, tok);
         if ok_u { viewer_uid = uid; }
     }
-    let lim_raw = query_int(r.query(), "limit", 20);
-    let lim = if lim_raw > 100 { 100 } else { lim_raw };
-    let off = query_int(r.query(), "offset", 0);
-    r.json(200) { out =>
-        out.append("{\"articles\":[");
-        let st = sqlite::get_stmt(db, STMT_LIST);
-        let _ = sqlite::bind_i64(st, 1, viewer_uid);
-        let _ = sqlite::bind_i64(st, 2, lim);
-        let _ = sqlite::bind_i64(st, 3, off);
-        var idx: i64 = 0;
-        var tmp: u8[>..] = [];
-        while sqlite::step(st) == 1 {
-            if idx > 0 { out.push(','); }
-            write_article_row(st, false, sqlite::col_i64(st, 12) != 0, out, tmp);
-            idx += 1;
+    if eng == web_rt::DB_SHADOW {
+        var sql_out: u8[>..] = [];
+        render_sqlite_list(db, viewer_uid, lim, off, sql_out);
+        var gf_out: u8[>..] = [];
+        let gf_st = conduit_gfork::render_list(lim, off, tok, gf_out);
+        if gf_st != 200 || sql_out[..] != gf_out[..] {
+            let err = shadow_mismatch_msg("GET /api/articles", 200, gf_st, sql_out[..], gf_out[..]);
+            r.bytes(500, "application/json", err[..]);
+            return;
         }
-        sqlite::stmt_reset(st);
-        let cst = sqlite::get_stmt(db, STMT_COUNT);
-        var cnt: i64 = 0;
-        if sqlite::step(cst) == 1 { cnt = sqlite::col_i64(cst, 0); }
-        sqlite::stmt_reset(cst);
-        format(out, "],\"articlesCount\":", cnt, "}");
-    };
+        r.bytes(200, "application/json", sql_out[..]);
+        return;
+    }
+    r.json(200) { out => render_sqlite_list(db, viewer_uid, lim, off, out); };
 }
 
 fn handle_get(r: linear web_rt::Ctx&) {
+    let eng = r.db_engine;
+    let tok = r.auth_token();
+    let slug = r.param();
+    if eng == web_rt::DB_GFORK {
+        if !ensure_gfork(r) {
+            r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records load error\"]}}");
+            return;
+        }
+        let arow = conduit_gfork::lookup_article_row(slug);
+        if arow < 0 {
+            r.bytes(404, "application/json", "{\"errors\":{\"body\":[\"article not found\"]}}");
+            return;
+        }
+        r.json(200) { out => conduit_gfork::write_get_row(arow, tok, out); };
+        return;
+    }
+    if eng == web_rt::DB_SHADOW && !ensure_gfork(r) {
+        r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records shadow load error\"]}}");
+        return;
+    }
     let db = r.db_read();
     if !ensure_stmts(db) {
         r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"database error\"]}}");
         return;
     }
     var viewer_uid: i64 = 0;
-    let tok = r.auth_token();
     if tok.len > 0 {
         let uid, ok_u = lookup_uid(db, tok);
         if ok_u { viewer_uid = uid; }
     }
     let st = sqlite::get_stmt(db, STMT_BY_SLUG);
     let _ = sqlite::bind_i64(st, 1, viewer_uid);
-    let _ = sqlite::bind_text_static(st, 2, r.param());
-    if sqlite::step(st) != 1 {
+    let _ = sqlite::bind_text_static(st, 2, slug);
+    let rc = sqlite::step(st);
+    if rc < 0 {
+        sqlite::stmt_reset(st);
+        r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"database error\"]}}");
+        return;
+    }
+    let found = rc == 1;
+    if eng == web_rt::DB_SHADOW {
+        var sql_out: u8[>..] = [];
+        var sql_st: i64 = 404;
+        if !found {
+            sqlite::stmt_reset(st);
+            sql_out.append("{\"errors\":{\"body\":[\"article not found\"]}}");
+        } else {
+            sql_st = 200;
+            var tmp: u8[>..] = [];
+            sql_out.append("{\"article\":");
+            write_article_row(st, true, sqlite::col_i64(st, 12) != 0, sql_out, tmp);
+            sql_out.push('}');
+            sqlite::stmt_reset(st);
+        }
+        var gf_out: u8[>..] = [];
+        let gf_st = conduit_gfork::render_get(slug, tok, gf_out);
+        if sql_st != gf_st || sql_out[..] != gf_out[..] {
+            let err = shadow_mismatch_msg("GET /api/articles/:slug", sql_st, gf_st, sql_out[..], gf_out[..]);
+            r.bytes(500, "application/json", err[..]);
+            return;
+        }
+        r.bytes(sql_st, "application/json", sql_out[..]);
+        return;
+    }
+    if !found {
         sqlite::stmt_reset(st);
         r.bytes(404, "application/json", "{\"errors\":{\"body\":[\"article not found\"]}}");
         return;
@@ -250,6 +345,34 @@ fn handle_get(r: linear web_rt::Ctx&) {
 }
 
 fn handle_comment(r: linear web_rt::Ctx&) {
+    let eng = r.db_engine;
+    let tok = r.auth_token();
+    let slug = r.param();
+    if eng == web_rt::DB_GFORK {
+        if !ensure_gfork(r) {
+            r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records load error\"]}}");
+            return;
+        }
+        let urow = conduit_gfork::lookup_user_row(tok);
+        if urow < 0 {
+            r.bytes(401, "application/json", "{\"errors\":{\"body\":[\"a token is needed\"]}}");
+            return;
+        }
+        var cbody: u8[>..] = [];
+        if !parse_comment_body(r.body(), cbody) {
+            r.bytes(422, "application/json", "{\"errors\":{\"body\":[\"a comment needs a body\"]}}");
+            return;
+        }
+        var out: u8[>..] = [];
+        let code = conduit_gfork::exec_comment_row(urow, slug, cbody[..], "", out);
+        r.bytes(code, "application/json", out[..]);
+        return;
+    }
+    // Load shadow store BEFORE any SQLite write so post-commit import can never double-count!
+    if eng == web_rt::DB_SHADOW && !ensure_gfork(r) {
+        r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records shadow load error\"]}}");
+        return;
+    }
     let db = r.db_write_handle();
     if !ensure_stmts(db) {
         r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"database error\"]}}");
@@ -257,13 +380,31 @@ fn handle_comment(r: linear web_rt::Ctx&) {
     }
     var author_prof: u8[>..] = [];
     var tmp: u8[>..] = [];
-    let uid, authed = lookup_user(db, r.auth_token(), author_prof, tmp);
+    let uid, authed = lookup_user(db, tok, author_prof, tmp);
     if !authed {
+        if eng == web_rt::DB_SHADOW {
+            var gf_out: u8[>..] = [];
+            let gf_st = conduit_gfork::exec_comment(slug, tok, "", "", gf_out);
+            if gf_st != 401 || gf_out[..] != "{\"errors\":{\"body\":[\"a token is needed\"]}}" {
+                let err = shadow_mismatch_msg("POST /comments (401)", 401, gf_st, "{\"errors\":{\"body\":[\"a token is needed\"]}}", gf_out[..]);
+                r.bytes(500, "application/json", err[..]);
+                return;
+            }
+        }
         r.bytes(401, "application/json", "{\"errors\":{\"body\":[\"a token is needed\"]}}");
         return;
     }
     var cbody: u8[>..] = [];
     if !parse_comment_body(r.body(), cbody) {
+        if eng == web_rt::DB_SHADOW {
+            var gf_out: u8[>..] = [];
+            let gf_st = conduit_gfork::exec_comment(slug, tok, "", "", gf_out);
+            if gf_st != 422 || gf_out[..] != "{\"errors\":{\"body\":[\"a comment needs a body\"]}}" {
+                let err = shadow_mismatch_msg("POST /comments (422)", 422, gf_st, "{\"errors\":{\"body\":[\"a comment needs a body\"]}}", gf_out[..]);
+                r.bytes(500, "application/json", err[..]);
+                return;
+            }
+        }
         r.bytes(422, "application/json", "{\"errors\":{\"body\":[\"a comment needs a body\"]}}");
         return;
     }
@@ -274,12 +415,21 @@ fn handle_comment(r: linear web_rt::Ctx&) {
     let st = sqlite::get_stmt(db, STMT_ADD_COMMENT);
     let _ = sqlite::bind_i64(st, 1, uid);
     let _ = sqlite::bind_text_static(st, 2, cbody[..]);
-    let _ = sqlite::bind_text_static(st, 3, r.param());
+    let _ = sqlite::bind_text_static(st, 3, slug);
     let rc = sqlite::step(st);
     if rc != 1 {
         sqlite::stmt_reset(st);
         let _ = run_simple_stmt(db, STMT_ROLLBACK);
         if rc == 0 {
+            if eng == web_rt::DB_SHADOW {
+                var gf_out: u8[>..] = [];
+                let gf_st = conduit_gfork::exec_comment(slug, tok, cbody[..], "", gf_out);
+                if gf_st != 404 || gf_out[..] != "{\"errors\":{\"body\":[\"article not found\"]}}" {
+                    let err = shadow_mismatch_msg("POST /comments (404)", 404, gf_st, "{\"errors\":{\"body\":[\"article not found\"]}}", gf_out[..]);
+                    r.bytes(500, "application/json", err[..]);
+                    return;
+                }
+            }
             r.bytes(404, "application/json", "{\"errors\":{\"body\":[\"article not found\"]}}");
         } else {
             r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"database error\"]}}");
@@ -295,22 +445,70 @@ fn handle_comment(r: linear web_rt::Ctx&) {
         r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"commit failed\"]}}");
         return;
     }
+    if eng == web_rt::DB_SHADOW {
+        var sql_out: u8[>..] = [];
+        format(sql_out, "{\"comment\":{\"id\":", cid, ",\"createdAt\":");
+        json::format_string(sql_out, created[..]);
+        sql_out.append(",\"updatedAt\":");
+        json::format_string(sql_out, created[..]);
+        sql_out.append(",\"body\":");
+        json::format_string(sql_out, cbody[..]);
+        format(sql_out, ",\"author\":", author_prof[..], "}}");
+        var gf_out: u8[>..] = [];
+        let gf_st = conduit_gfork::exec_comment(slug, tok, cbody[..], created[..], gf_out);
+        if gf_st != 200 || sql_out[..] != gf_out[..] {
+            let err = shadow_mismatch_msg("POST /comments (200)", 200, gf_st, sql_out[..], gf_out[..]);
+            r.bytes(500, "application/json", err[..]);
+            return;
+        }
+        r.bytes(200, "application/json", sql_out[..]);
+        return;
+    }
     r.json(200) { out =>
-        format(out, "{\"comment\":{\"id\":", cid, ",\"createdAt\":\"", created[..],
-               "\",\"updatedAt\":\"", created[..], "\",\"body\":");
+        format(out, "{\"comment\":{\"id\":", cid, ",\"createdAt\":");
+        json::format_string(out, created[..]);
+        out.append(",\"updatedAt\":");
+        json::format_string(out, created[..]);
+        out.append(",\"body\":");
         json::format_string(out, cbody[..]);
         format(out, ",\"author\":", author_prof[..], "}}");
     };
 }
 
 fn handle_favorite(r: linear web_rt::Ctx&) {
+    let eng = r.db_engine;
+    let tok = r.auth_token();
+    let slug = r.param();
+    if eng == web_rt::DB_GFORK {
+        if !ensure_gfork(r) {
+            r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records load error\"]}}");
+            return;
+        }
+        var out: u8[>..] = [];
+        let code = conduit_gfork::exec_favorite(slug, tok, out);
+        r.bytes(code, "application/json", out[..]);
+        return;
+    }
+    if eng == web_rt::DB_SHADOW && !ensure_gfork(r) {
+        r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records shadow load error\"]}}");
+        return;
+    }
     let db = r.db_write_handle();
     if !ensure_stmts(db) {
         r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"database error\"]}}");
         return;
     }
-    let uid, authed = lookup_uid(db, r.auth_token());
+    let uid, authed = lookup_uid(db, tok);
     if !authed {
+        if eng == web_rt::DB_SHADOW {
+            var gf_out: u8[>..] = [];
+            let gf_st = conduit_gfork::exec_favorite(slug, tok, gf_out);
+            if gf_st != 401 || gf_out[..] != "{\"errors\":{\"body\":[\"a token is needed\"]}}" {
+                let err = shadow_mismatch_msg("POST /favorite (401)", 401, gf_st, "{\"errors\":{\"body\":[\"a token is needed\"]}}", gf_out[..]);
+                r.bytes(500, "application/json", err[..]);
+                return;
+            }
+        }
         r.bytes(401, "application/json", "{\"errors\":{\"body\":[\"a token is needed\"]}}");
         return;
     }
@@ -320,7 +518,7 @@ fn handle_favorite(r: linear web_rt::Ctx&) {
     }
     let fst = sqlite::get_stmt(db, STMT_FAVORITE);
     let _ = sqlite::bind_i64(fst, 1, uid);
-    let _ = sqlite::bind_text_static(fst, 2, r.param());
+    let _ = sqlite::bind_text_static(fst, 2, slug);
     let frc = sqlite::step(fst);
     sqlite::stmt_reset(fst);
     if frc != 0 {
@@ -330,11 +528,25 @@ fn handle_favorite(r: linear web_rt::Ctx&) {
     }
     let st = sqlite::get_stmt(db, STMT_BY_SLUG);
     let _ = sqlite::bind_i64(st, 1, uid);
-    let _ = sqlite::bind_text_static(st, 2, r.param());
-    if sqlite::step(st) != 1 {
+    let _ = sqlite::bind_text_static(st, 2, slug);
+    let rc = sqlite::step(st);
+    if rc != 1 {
         sqlite::stmt_reset(st);
         let _ = run_simple_stmt(db, STMT_ROLLBACK);
-        r.bytes(404, "application/json", "{\"errors\":{\"body\":[\"article not found\"]}}");
+        if rc == 0 {
+            if eng == web_rt::DB_SHADOW {
+                var gf_out: u8[>..] = [];
+                let gf_st = conduit_gfork::exec_favorite(slug, tok, gf_out);
+                if gf_st != 404 || gf_out[..] != "{\"errors\":{\"body\":[\"article not found\"]}}" {
+                    let err = shadow_mismatch_msg("POST /favorite (404)", 404, gf_st, "{\"errors\":{\"body\":[\"article not found\"]}}", gf_out[..]);
+                    r.bytes(500, "application/json", err[..]);
+                    return;
+                }
+            }
+            r.bytes(404, "application/json", "{\"errors\":{\"body\":[\"article not found\"]}}");
+        } else {
+            r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"database error\"]}}");
+        }
         return;
     }
     var out: u8[>..] = [];
@@ -348,5 +560,125 @@ fn handle_favorite(r: linear web_rt::Ctx&) {
         r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"commit failed\"]}}");
         return;
     }
+    if eng == web_rt::DB_SHADOW {
+        var gf_out: u8[>..] = [];
+        let gf_st = conduit_gfork::exec_favorite(slug, tok, gf_out);
+        if gf_st != 200 || out[..] != gf_out[..] {
+            let err = shadow_mismatch_msg("POST /favorite (200)", 200, gf_st, out[..], gf_out[..]);
+            r.bytes(500, "application/json", err[..]);
+            return;
+        }
+    }
     r.bytes(200, "application/json", out[..]);
+}
+
+fn handle_create_gfork(r: linear web_rt::Ctx&) {
+    if !ensure_gfork(r) {
+        r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records load error\"]}}");
+        return;
+    }
+    r.next_seq += 1;
+    let seq = r.next_seq;
+    var out: u8[>..] = [];
+    let code = conduit_gfork::exec_create_article(str("post-", seq)[..], "Benchmark Article", "bench", "WAL group-commit write", 1, out);
+    r.bytes(code, "application/json", out[..]);
+}
+
+fn handle_create_shadow(r: linear web_rt::Ctx&) {
+    if !ensure_gfork(r) {
+        r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records shadow load error\"]}}");
+        return;
+    }
+    let db = r.db_write_handle();
+    if !ensure_stmts(db) {
+        r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"database error\"]}}");
+        return;
+    }
+    r.next_seq += 1;
+    let seq = r.next_seq;
+    let slug = str("post-", seq);
+    if !run_simple_stmt(db, STMT_BEGIN) {
+        r.bytes(503, "application/json", "{\"errors\":{\"body\":[\"database busy\"]}}");
+        return;
+    }
+    let st = sqlite::get_stmt(db, STMT_ADD_ARTICLE);
+    let _ = sqlite::bind_text_static(st, 1, slug[..]);
+    let _ = sqlite::bind_text_static(st, 2, "Benchmark Article");
+    let _ = sqlite::bind_text_static(st, 3, "WAL group-commit write");
+    let rc = sqlite::step(st);
+    var sql_out: u8[>..] = [];
+    var sql_st: i64 = 500;
+    if rc == 1 {
+        let id = sqlite::col_i64(st, 0);
+        sqlite::stmt_reset(st);
+        if !run_simple_stmt(db, STMT_COMMIT) {
+            let _ = run_simple_stmt(db, STMT_ROLLBACK);
+            r.bytes(500, "application/json", "{\"ok\":false,\"id\":0}");
+            return;
+        }
+        sql_st = 201;
+        format(sql_out, "{\"ok\":true,\"id\":", id, "}");
+    } else {
+        sqlite::stmt_reset(st);
+        let _ = run_simple_stmt(db, STMT_ROLLBACK);
+        if rc != -19 {
+            // Non-constraint SQLite error (e.g. BUSY/IOERR): do not mutate shadow store.
+            r.bytes(500, "application/json", "{\"ok\":false,\"id\":0}");
+            return;
+        }
+        sql_out.append("{\"ok\":false,\"id\":0}");
+    }
+    var gf_out: u8[>..] = [];
+    let gf_st = conduit_gfork::exec_create_article(slug[..], "Benchmark Article", "bench", "WAL group-commit write", 1, gf_out);
+    if sql_st != gf_st || sql_out[..] != gf_out[..] {
+        let err = shadow_mismatch_msg("POST /api/articles", sql_st, gf_st, sql_out[..], gf_out[..]);
+        r.bytes(500, "application/json", err[..]);
+        return;
+    }
+    r.bytes(sql_st, "application/json", sql_out[..]);
+}
+
+fn handle_ssr_gfork(r: linear web_rt::Ctx&) {
+    if !ensure_gfork(r) {
+        r.bytes(500, "text/plain", "gfork_records load error");
+        return;
+    }
+    r.html(200) { w => conduit_gfork::render_ssr_articles(w); };
+}
+
+fn handle_ssr_shadow(r: linear web_rt::Ctx&) {
+    if !ensure_gfork(r) {
+        r.bytes(500, "text/plain", "gfork_records shadow load error");
+        return;
+    }
+    let db = r.db_read();
+    if !ensure_stmts(db) {
+        r.bytes(500, "text/plain", "database error");
+        return;
+    }
+    var sql_w: u8[>..] = [];
+    sql_w.append("<!doctype html><html><head><meta charset=\"utf-8\"><title>Goose Fourneau Conduit</title></head><body><section id=\"articles\"><h1>Goose Fourneau Conduit</h1><ul>");
+    let st = sqlite::get_stmt(db, STMT_SSR_LIST);
+    var tmp: u8[>..] = [];
+    while sqlite::step(st) == 1 {
+        let id = sqlite::col_i64(st, 0);
+        format(sql_w, "<li data-id=\"", id, "\"><a href=\"/articles/");
+        tmp.clear(); sqlite::col_text(st, 1, tmp); html::escape(sql_w, tmp[..]);
+        sql_w.append("\">");
+        tmp.clear(); sqlite::col_text(st, 2, tmp); html::escape(sql_w, tmp[..]);
+        sql_w.append("</a><p>");
+        tmp.clear(); sqlite::col_text(st, 3, tmp); html::escape(sql_w, tmp[..]);
+        sql_w.append("</p></li>");
+    }
+    sqlite::stmt_reset(st);
+    sql_w.append("</ul></section></body></html>");
+
+    var gf_w: u8[>..] = [];
+    conduit_gfork::render_ssr_articles(gf_w);
+    if sql_w[..] != gf_w[..] {
+        let err = shadow_mismatch_msg("GET /articles", 200, 200, sql_w[..], gf_w[..]);
+        r.bytes(500, "application/json", err[..]);
+        return;
+    }
+    r.bytes(200, "text/html; charset=utf-8", sql_w[..]);
 }

@@ -58,6 +58,10 @@ struct H2StreamReq {
 
 struct PendingWrite { fd: i64, sidx: i64, gen: i64, keep_alive: bool, is_h2: bool, h2_sid: u32 }
 
+const DB_SQLITE: i64 = 0;
+const DB_GFORK:  i64 = 1;
+const DB_SHADOW: i64 = 2;
+
 // Per-worker request context (passed by reference to every `web::Route` handler).
 // Zero-copy request slicing: HTTP/1.1 slices directly into `rbuf`; HTTP/2 slices into `h2_req.buf` / `h2_in_body`.
 root struct Ctx {
@@ -67,6 +71,7 @@ root struct Ctx {
     wake_evfd:    i64                           = -1,
     rdb_handle:   i64                           = 0,
     wdb_handle:   i64                           = 0,
+    db_engine:    i64                           = 0,
     conn_fd:      i64                           = -1,
     conn_sidx:    i64                           = -1,
     conn_gen:     i64                           = 0,
@@ -100,6 +105,7 @@ root struct Ctx {
     h2_hblk:      u8[>..]                       = [],
     h2_body:      u8[>..]                       = [],
     gz_buf:       u8[>..]                       = [],
+    db_path:      u8[>..]                       = [],
     pending_wr:   dictionary<i64, PendingWrite> = dictionary<i64, PendingWrite> {},
 }
 
@@ -224,6 +230,10 @@ fn send_datastar(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&, next_c
 // Submits a non-blocking SQLite WAL group-commit write with `eventfd` worker wakeup.
 fn submit_write3(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                  sql: const u8[:], p1: const u8[:], p2: const u8[:], p3: const u8[:]) -> bool {
+    if ctx.writer_tid < 0 {
+        send_bytes(ctx, port, w, 503, "text/plain", "busy");
+        return false;
+    }
     ctx.next_seq += 1;
     let tag = ctx.next_seq;
     let sent = mput(ctx.writer_tid, sqlite::WriteOp {
@@ -408,6 +418,7 @@ trusted fn db_write(r: linear Ctx&, sql: const u8[:], p1: const u8[:], p2: const
 struct ServerCfg {
     port:       i64  = 8080,
     workers:    i64  = 1,
+    db_engine:  i64  = 0, // 0 = sqlite, 1 = gfork, 2 = shadow
     allow_quit: bool = false,
     use_db:     bool = false,
     enable_gz:  bool = false,
@@ -415,6 +426,22 @@ struct ServerCfg {
     db_path:    u8[] = "",
     tls_cert:   u8[] = "",
     tls_key:    u8[] = "",
+}
+
+pure fn parse_db_engine(s: const u8[:]) -> i64, bool {
+    if eq_ignore_ascii_case(s, "sqlite") { return DB_SQLITE, true; }
+    if eq_ignore_ascii_case(s, "gfork") || eq_ignore_ascii_case(s, "records") { return DB_GFORK, true; }
+    if eq_ignore_ascii_case(s, "shadow") { return DB_SHADOW, true; }
+    return DB_SQLITE, false;
+}
+
+fn require_db_engine(s: const u8[:], src: const u8[:]) -> i64 {
+    let eng, ok = parse_db_engine(s);
+    if !ok {
+        eprint("error: invalid ", src, " `", s, "` (expected sqlite, gfork, records, or shadow)");
+        exit(2);
+    }
+    return eng;
 }
 
 fn cleanup_db_files(db_path: const u8[:]) {
@@ -427,6 +454,7 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
     let av = args();
     var port = def_port;
     var workers = def_workers;
+    var db_engine = DB_SQLITE;
     var allow_quit = def_allow_quit;
     var enable_gz = false;
     var host: u8[>..] = [];
@@ -449,6 +477,8 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
     }
     ev.clear();
     if env("ROUX_DATABASE", ev) && ev.len > 0 { db_path.clear(); db_path.append(ev[..]); }
+    ev.clear();
+    if env("ROUX_DB_ENGINE", ev) && ev.len > 0 { db_engine = require_db_engine(ev[..], "ROUX_DB_ENGINE"); }
     ev.clear();
     if env("ROUX_TLS_CERT", ev) && ev.len > 0 { tls_cert.clear(); tls_cert.append(ev[..]); }
     ev.clear();
@@ -473,6 +503,18 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
             db_path.clear(); db_path.append(av[i + 1]);
             i += 2; continue;
         }
+        if av[i] == "--db-engine" {
+            if i + 1 >= av.len {
+                eprint("error: --db-engine requires a value (sqlite|gfork|shadow)");
+                exit(2);
+            }
+            db_engine = require_db_engine(av[i + 1], "--db-engine");
+            i += 2; continue;
+        }
+        if av[i].len >= 12 && av[i][..12] == "--db-engine=" {
+            db_engine = require_db_engine(av[i][12..], "--db-engine");
+            i += 1; continue;
+        }
         if av[i] == "--tls-cert" && i + 1 < av.len {
             tls_cert.clear(); tls_cert.append(av[i + 1]);
             i += 2; continue;
@@ -485,8 +527,12 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
         if av[i] == "--gzip" { enable_gz = true; i += 1; continue; }
         i += 1;
     }
+    if db_engine == DB_SHADOW && workers > 1 {
+        eprint("note: --db-engine=shadow requires single-worker state consistency (forcing --workers 1)");
+        workers = 1;
+    }
     return ServerCfg {
-        port: port, workers: workers, allow_quit: allow_quit, use_db: use_db, enable_gz: enable_gz,
+        port: port, workers: workers, db_engine: db_engine, allow_quit: allow_quit, use_db: use_db, enable_gz: enable_gz,
         host: host[..], db_path: db_path[..], tls_cert: tls_cert[..], tls_key: tls_key[..],
     };
 }
@@ -498,12 +544,13 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
 #hot
 fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i64,
                                             writer_tid: i64, db_path: const u8[:], use_db: bool,
-                                            allow_quit: bool) {
+                                            allow_quit: bool, db_engine: i64 = 0) {
     var ctx = Ctx {
-        wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid,
+        wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid, db_engine: db_engine,
         next_seq: 1000 + wid * 1000000, enable_gz: GZ, allow_quit: allow_quit, ..
     };
-    if use_db && db_path.len > 0 {
+    if db_path.len > 0 { ctx.db_path.append(db_path); }
+    if use_db && db_path.len > 0 && db_engine != DB_GFORK {
         let rdb = sqlite::open_read_cap(db_path);
         ctx.rdb_handle = sqlite::read_handle(rdb);
         ctx.wdb_handle = sqlite::open(db_path);
@@ -924,30 +971,31 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
 // or the TLS 1.3 / ALPN / kTLS `http_io` loop when `--tls-cert` or `GOOSE_WEB_LEGACY_IO=1` is set.
 fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i64, writer_tid: i64,
                         db_path: const u8[:], use_db: bool, allow_quit: bool, enable_gz: bool,
-                        tls_ctx: i64) {
+                        tls_ctx: i64, db_engine: i64 = 0) {
     var legacy: u8[>..] = [];
     let force_legacy = env("GOOSE_WEB_LEGACY_IO", legacy) && legacy.len > 0 && legacy[0] == '1';
     if tls_ctx == 0 && !force_legacy {
         if enable_gz {
-            serve_worker_proactor<true>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit) { c => F(c); };
+            serve_worker_proactor<true>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine) { c => F(c); };
         } else {
-            serve_worker_proactor<false>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit) { c => F(c); };
+            serve_worker_proactor<false>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine) { c => F(c); };
         }
         return;
     }
-    serve_worker_tls(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, enable_gz, tls_ctx) { c => F(c); };
+    serve_worker_tls(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, enable_gz, tls_ctx, db_engine) { c => F(c); };
 }
 
 // Legacy readiness-based event loop (used for TLS 1.3 / ALPN / kTLS and `GOOSE_WEB_LEGACY_IO=1` A/B baseline).
 #cold
 fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i64, writer_tid: i64,
                        db_path: const u8[:], use_db: bool, allow_quit: bool, enable_gz: bool,
-                       tls_ctx: i64) {
+                       tls_ctx: i64, db_engine: i64 = 0) {
     var ctx = Ctx {
-        wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid,
+        wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid, db_engine: db_engine,
         next_seq: 1000 + wid * 1000000, enable_gz: enable_gz, allow_quit: allow_quit, ..
     };
-    if use_db && db_path.len > 0 {
+    if db_path.len > 0 { ctx.db_path.append(db_path); }
+    if use_db && db_path.len > 0 && db_engine != DB_GFORK {
         let rdb = sqlite::open_read_cap(db_path);
         ctx.rdb_handle = sqlite::read_handle(rdb);
         ctx.wdb_handle = sqlite::open(db_path);

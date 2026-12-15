@@ -259,10 +259,10 @@ fn emit_router() {
 
 fn entry(p: Params) {
     emit_router();
-    emit("struct __WebWorkerInit { port: i64, writer_tid: i64, allow_quit: bool, use_db: bool, enable_gz: bool, tls_ctx: i64, host: u8[], db_path: u8[] }\n");
+    emit("struct __WebWorkerInit { port: i64, writer_tid: i64, db_engine: i64, allow_quit: bool, use_db: bool, enable_gz: bool, tls_ctx: i64, host: u8[], db_path: u8[] }\n");
     emit("thread_fn __web_worker(wid: i64) {\n");
     emit("    let cfg = mget<__WebWorkerInit>();\n");
-    emit("    web_rt::serve_worker_loop(wid, worker_id(), cfg.host, cfg.port, cfg.writer_tid, cfg.db_path, cfg.use_db, cfg.allow_quit, cfg.enable_gz, cfg.tls_ctx) { ctx => __web_dispatch(ctx); };\n");
+    emit("    web_rt::serve_worker_loop(wid, worker_id(), cfg.host, cfg.port, cfg.writer_tid, cfg.db_path, cfg.use_db, cfg.allow_quit, cfg.enable_gz, cfg.tls_ctx, cfg.db_engine) { ctx => __web_dispatch(ctx); };\n");
     emit("}\n");
     emit("fn main() {\n");
     emit(str("    let cfg = web_rt::parse_cli(", p.port, ", ", p.workers, ", ",
@@ -288,13 +288,13 @@ fn entry(p: Params) {
         emit("        assert(idb != 0);\n");
         emit("        __web_init_db(idb);\n");
         emit("        sqlite::close(idb);\n");
-        emit("    } else {\n");
+        emit("    } else if cfg.db_engine != web_rt::DB_GFORK {\n");
         emit("        // Set WAL + synchronous=NORMAL once before spawning workers so concurrent open never contends.\n");
         emit("        let idb = sqlite::open(db_path[..]);\n");
         emit("        assert(idb != 0);\n");
         emit("        sqlite::close(idb);\n");
         emit("    }\n");
-        emit("    writer = sqlite::start_writer(db_path[..]);\n");
+        emit("    if cfg.db_engine != web_rt::DB_GFORK { writer = sqlite::start_writer(db_path[..]); }\n");
     }
     emit("    var tls_ctx: i64 = 0;\n");
     emit("    if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 {\n");
@@ -303,20 +303,20 @@ fn entry(p: Params) {
     emit("        assert(tls_ctx != 0);\n");
     emit("    }\n");
     emit("    if cfg.workers <= 1 {\n");
-    emit("        web_rt::serve_worker_loop(0, -1, cfg.host[..], cfg.port, writer, db_path[..], cfg.use_db, cfg.allow_quit, cfg.enable_gz, tls_ctx) { ctx => __web_dispatch(ctx); };\n");
+    emit("        web_rt::serve_worker_loop(0, -1, cfg.host[..], cfg.port, writer, db_path[..], cfg.use_db, cfg.allow_quit, cfg.enable_gz, tls_ctx, cfg.db_engine) { ctx => __web_dispatch(ctx); };\n");
     emit("    } else {\n");
     emit("        // shortcut: `--allow-quit` is single-worker only (multi-worker uses SIGTERM/process stop).\n");
     emit("        var tids: i64[>..] = [];\n");
     emit("        for w in 0..cfg.workers {\n");
     emit("            let tid = thread_spawn(__web_worker, w);\n");
-    emit("            let _ = mput(tid, __WebWorkerInit { port: cfg.port, writer_tid: writer, allow_quit: cfg.allow_quit, use_db: cfg.use_db, enable_gz: cfg.enable_gz, tls_ctx: tls_ctx, host: copy(cfg.host), db_path: copy(db_path) });\n");
+    emit("            let _ = mput(tid, __WebWorkerInit { port: cfg.port, writer_tid: writer, db_engine: cfg.db_engine, allow_quit: cfg.allow_quit, use_db: cfg.use_db, enable_gz: cfg.enable_gz, tls_ctx: tls_ctx, host: copy(cfg.host), db_path: copy(db_path) });\n");
     emit("            tids.push(tid);\n");
     emit("        }\n");
     emit("        for tid in tids { thread_wait(tid); }\n");
     emit("    }\n");
     emit("    if tls_ctx != 0 { http_io::tls_ctx_free(tls_ctx); }\n");
     if p.db {
-        emit("    sqlite::stop_writer(writer);\n");
+        emit("    if writer >= 0 { sqlite::stop_writer(writer); }\n");
         emit("    if own_db { web_rt::cleanup_db_files(db_path[..]); }\n");
     }
     emit("}\n");
