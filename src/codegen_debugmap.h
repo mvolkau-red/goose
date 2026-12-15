@@ -185,7 +185,7 @@ GOOSE_IMPL string CodeGen::DebugMap() {
     }
     string s = "{ \"version\": 1,\n  \"globals\": { \"block\": \"gs_globals_t\", "
                "\"main\": \"gs_globals_main\", \"thread\": ";
-    s += usesthreads ? "\"gs_gl\"" : "null";
+    s += (usesthreads || library) ? "\"gs_gl\"" : "null";
     Append(s, ", \"vars\": [", gs, gs.empty() ? "] },\n" : " ] },\n");
     s += "  \"functions\": [\n";
     for (size_t i = 0; i < mapfns.size(); i++) Append(s, i ? ",\n" : "", mapfns[i].second);

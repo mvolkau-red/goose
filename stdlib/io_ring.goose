@@ -78,6 +78,11 @@ fn adopt_listen(h: i64, listen_fd: i64) -> bool = http_io::ior_adopt_listen(h, l
 fn local_port(h: i64) -> i64 = http_io::ior_local_port(h);
 fn wake_fd(h: i64) -> i64 = http_io::ior_wake_fd(h);
 fn wake(h: i64) { http_io::ior_wake(h); }
+fn register_file_slab(h: i64, n_bufs: i64, buf_bytes: i64) -> bool =
+    http_io::ior_register_file_slab(h, n_bufs, buf_bytes);
+fn set_skb_clamp(h: i64, rcvbuf: i64, sndbuf: i64) -> bool =
+    http_io::ior_set_skb_clamp(h, rcvbuf, sndbuf);
+fn active_slots(h: i64) -> i64 = http_io::ior_active_slots(h);
 
 fn backend_name(h: i64) -> const u8[:] {
     return match http_io::ior_backend(h) {

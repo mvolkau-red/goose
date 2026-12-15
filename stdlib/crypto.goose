@@ -172,8 +172,13 @@ pure fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
     return (diff64 | diff8) == 0;
 }
 
-// RFC 2104 HMAC-SHA256 (zero heap allocations).
-pure fn hmac_sha256(key: const u8[:], msg: const u8[:]) -> u8[32] {
+// Precomputed HMAC-SHA256 key midstate (eliminates 2 SHA-256 compression blocks per verify!).
+sealed struct HmacSha256Key {
+    ipad_h: u32[8] = SHA256_IV,
+    opad_h: u32[8] = SHA256_IV,
+}
+
+pure fn hmac_sha256_key(key: const u8[:]) -> HmacSha256Key {
     var kblk: u8[64] = [0; 64];
     if key.len > 64 {
         let kh = sha256(key);
@@ -182,75 +187,201 @@ pure fn hmac_sha256(key: const u8[:], msg: const u8[:]) -> u8[32] {
         for i in 0..key.len { kblk[i] = key[i]; }
     }
     var ipad: u8[64] = [0; 64];
-    for i in 0..64 { ipad[i] = kblk[i] ^ 0x36; }
-    let ih = sha256_finish(sha256_block(SHA256_IV, ipad[..], 0), msg, 64 + msg.len);
+    var opad: u8[64] = [0; 64];
+    for i in 0..64 {
+        ipad[i] = kblk[i] ^ 0x36;
+        opad[i] = kblk[i] ^ 0x5c;
+    }
+    return HmacSha256Key {
+        ipad_h: sha256_block(SHA256_IV, ipad[..], 0),
+        opad_h: sha256_block(SHA256_IV, opad[..], 0),
+    };
+}
 
-    var outer: u8[96] = [0; 96];
-    for i in 0..64 { outer[i] = kblk[i] ^ 0x5c; }
-    for i in 0..32 { outer[64 + i] = ih[i]; }
-    return sha256(outer[..]);
+pure fn hmac_sha256_with_key(k: const HmacSha256Key&, msg: const u8[:]) -> u8[32] {
+    let ih = sha256_finish(k.ipad_h, msg, 64 + msg.len);
+    return sha256_finish(k.opad_h, ih[..], 96);
+}
+
+// RFC 2104 HMAC-SHA256 (zero heap allocations).
+pure fn hmac_sha256(key: const u8[:], msg: const u8[:]) -> u8[32] {
+    let hk = hmac_sha256_key(key);
+    return hmac_sha256_with_key(hk, msg);
+}
+
+const JWT_HS256_HDR_B64: const u8[:] = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+
+// Stack-only 32-byte MAC -> 43-byte unpadded Base64URL encoder (zero allocs, no secret-indexed LUT!).
+pure fn b64url_encode32(mac: const u8[32]&) -> u8[43] {
+    var out: u8[43] = [0; 43];
+    var i: i64 = 0;
+    var o: i64 = 0;
+    while i < 30 {
+        let v: u32 = ((mac[i] as u32) << 16) | ((mac[i + 1] as u32) << 8) | mac[i + 2];
+        out[o + 0] = base64::symbol(((v >> 18) & 63) as! u8, true);
+        out[o + 1] = base64::symbol(((v >> 12) & 63) as! u8, true);
+        out[o + 2] = base64::symbol(((v >> 6) & 63) as! u8, true);
+        out[o + 3] = base64::symbol((v & 63) as! u8, true);
+        i += 3;
+        o += 4;
+    }
+    let v2: u32 = ((mac[30] as u32) << 16) | ((mac[31] as u32) << 8);
+    out[40] = base64::symbol(((v2 >> 18) & 63) as! u8, true);
+    out[41] = base64::symbol(((v2 >> 12) & 63) as! u8, true);
+    out[42] = base64::symbol(((v2 >> 6) & 63) as! u8, true);
+    return out;
 }
 
 // Signs an HS256 JWT (`header.payload.sig`) for Conduit authentication.
 fn jwt_sign_hs256(payload_json: const u8[:], secret: const u8[:], out: u8[>..]&) {
-    let hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
-    let start = out.len;
-    base64::encode_url(out, hdr);
-    out.push('.');
-    base64::encode_url(out, payload_json);
-    let mac = hmac_sha256(secret, out[start..]);
-    out.push('.');
-    base64::encode_url(out, mac[..]);
+    let hk = hmac_sha256_key(secret);
+    jwt_sign_hs256_key(payload_json, hk, out);
 }
 
-// Checks that a JSON object header has `"alg": "HS256"` (not merely `"HS256"` anywhere).
-pure fn jwt_hdr_is_hs256(hdr: const u8[:]) -> bool {
-    var i: i64 = 0;
-    while i + 5 < hdr.len {
-        let q = find_byte(hdr[i..], '"');
-        if q < 0 { return false; }
-        i += q;
-        if i + 5 <= hdr.len && hdr[i..i + 5] == "\"alg\"" {
-            var p = i + 5;
-            while p < hdr.len && (hdr[p] == ' ' || hdr[p] == '\t' || hdr[p] == '\r' || hdr[p] == '\n') { p += 1; }
-            if p < hdr.len && hdr[p] == ':' {
-                p += 1;
-                while p < hdr.len && (hdr[p] == ' ' || hdr[p] == '\t' || hdr[p] == '\r' || hdr[p] == '\n') { p += 1; }
-                return p + 7 <= hdr.len && hdr[p..p + 7] == "\"HS256\"";
-            }
+fn jwt_sign_hs256_key(payload_json: const u8[:], key: const HmacSha256Key&, out: u8[>..]&) {
+    let start = out.len;
+    out.append(JWT_HS256_HDR_B64);
+    out.push('.');
+    base64::encode_url(out, payload_json);
+    let mac = hmac_sha256_with_key(key, out[start..]);
+    let sig = b64url_encode32(mac);
+    out.push('.');
+    out.append(sig[..]);
+}
+
+pure fn jwt_ws(b: u8) -> bool {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+}
+
+// Advances past a JSON string starting at `hdr[p] == '"'`. Returns index after closing `"` or -1.
+pure fn jwt_skip_str(hdr: const u8[:], p0: i64) -> i64 {
+    if p0 >= hdr.len || hdr[p0] != '"' { return -1; }
+    var p = p0 + 1;
+    while p < hdr.len {
+        let c = hdr[p];
+        if c == '\\' {
+            p += 2;
+            if p > hdr.len { return -1; }
+            continue;
         }
-        i += 1;
+        if c == '"' { return p + 1; }
+        if c < 0x20 { return -1; }
+        p += 1;
+    }
+    return -1;
+}
+
+// Advances past any JSON value at `p0`. Returns index after value or -1 on malformed JSON.
+pure fn jwt_skip_val(hdr: const u8[:], p0: i64) -> i64 {
+    var p = p0;
+    while p < hdr.len && jwt_ws(hdr[p]) { p += 1; }
+    if p >= hdr.len { return -1; }
+    let c = hdr[p];
+    if c == '"' { return jwt_skip_str(hdr, p); }
+    if c == '{' || c == '[' {
+        var depth: i64 = 1;
+        p += 1;
+        while p < hdr.len && depth > 0 {
+            let b = hdr[p];
+            if b == '"' {
+                p = jwt_skip_str(hdr, p);
+                if p < 0 { return -1; }
+                continue;
+            }
+            if b == '{' || b == '[' { depth += 1; }
+            else if b == '}' || b == ']' { depth -= 1; }
+            p += 1;
+        }
+        return if depth == 0 { p } else { -1 };
+    }
+    // Primitive (number, true, false, null): scan until delimiter or whitespace.
+    let start = p;
+    while p < hdr.len && !jwt_ws(hdr[p]) && hdr[p] != ',' && hdr[p] != '}' && hdr[p] != ']' {
+        p += 1;
+    }
+    return if p > start { p } else { -1 };
+}
+
+// Strictly verifies that a decoded JWT header is a JSON object `{ ... }` containing
+// exactly one top-level `"alg"` member whose string value is `"HS256"` (rejecting
+// escaped-claim spoofing, nested objects, duplicate `"alg"` keys, and trailing garbage).
+pure fn jwt_hdr_is_hs256(hdr: const u8[:]) -> bool {
+    var p: i64 = 0;
+    while p < hdr.len && jwt_ws(hdr[p]) { p += 1; }
+    if p >= hdr.len || hdr[p] != '{' { return false; }
+    p += 1;
+    var alg_count: i64 = 0;
+    var alg_ok = false;
+    var first = true;
+    while p < hdr.len {
+        while p < hdr.len && jwt_ws(hdr[p]) { p += 1; }
+        if p >= hdr.len { return false; }
+        if hdr[p] == '}' {
+            p += 1;
+            while p < hdr.len && jwt_ws(hdr[p]) { p += 1; }
+            return p == hdr.len && alg_count == 1 && alg_ok;
+        }
+        if !first {
+            if hdr[p] != ',' { return false; }
+            p += 1;
+            while p < hdr.len && jwt_ws(hdr[p]) { p += 1; }
+        }
+        first = false;
+        let k_start = p;
+        let k_end = jwt_skip_str(hdr, k_start);
+        if k_end < 0 || find_byte(hdr[k_start..k_end], '\\') >= 0 { return false; }
+        p = k_end;
+        while p < hdr.len && jwt_ws(hdr[p]) { p += 1; }
+        if p >= hdr.len || hdr[p] != ':' { return false; }
+        p += 1;
+        while p < hdr.len && jwt_ws(hdr[p]) { p += 1; }
+        let v_start = p;
+        let v_end = jwt_skip_val(hdr, v_start);
+        if v_end < 0 { return false; }
+        if hdr[k_start..k_end] == "\"alg\"" {
+            alg_count += 1;
+            alg_ok = hdr[v_start..v_end] == "\"HS256\"";
+        }
+        p = v_end;
     }
     return false;
 }
 
-// Verifies an HS256 JWT signature in constant time and decodes its JSON payload into `payload_out`.
-fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], payload_out: u8[>..]&) -> bool {
+// Stack zero-alloc HS256 JWT verification using a precomputed `HmacSha256Key` midstate!
+fn jwt_verify_hs256_key(token: const u8[:], key: const HmacSha256Key&, payload_out: u8[>..]&) -> bool {
     let dot1 = find_byte(token, '.');
     if dot1 <= 0 || dot1 + 2 >= token.len { return false; }
     let d2_rel = find_byte(token[dot1 + 1..], '.');
     if d2_rel <= 0 { return false; }
     let dot2 = dot1 + 1 + d2_rel;
     if token.len - (dot2 + 1) != 43 || find_byte(token[dot2 + 1..], '.') >= 0 { return false; }
-    var hdr: u8[>..] = [];
-    if !base64::decode_url(hdr, token[..dot1]) { return false; }
-    if !jwt_hdr_is_hs256(hdr) { return false; }
-    let mac = hmac_sha256(secret, token[..dot2]);
-    var expected_sig: u8[>..] = [];
-    base64::encode_url(expected_sig, mac[..]);
-    if !ct_eq(token[dot2 + 1..], expected_sig) { return false; }
+    if token[..dot1] != JWT_HS256_HDR_B64 {
+        var hdr: u8[>..] = [];
+        if !base64::decode_url(hdr, token[..dot1]) { return false; }
+        if !jwt_hdr_is_hs256(hdr) { return false; }
+    }
+    let mac = hmac_sha256_with_key(key, token[..dot2]);
+    let expected_sig = b64url_encode32(mac);
+    if !ct_eq(token[dot2 + 1..], expected_sig[..]) { return false; }
     payload_out.clear();
     return base64::decode_url(payload_out, token[dot1 + 1..dot2]);
+}
+
+// Verifies an HS256 JWT signature in constant time and decodes its JSON payload into `payload_out`.
+fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], payload_out: u8[>..]&) -> bool {
+    let hk = hmac_sha256_key(secret);
+    return jwt_verify_hs256_key(token, hk, payload_out);
 }
 
 // Salted iterated HMAC-SHA256 password hash (`pbkdf-lite` for Conduit user auth).
 fn password_hash(password: const u8[:], salt: const u8[:], rounds: i64, out: u8[>..]&)
     requires rounds >= 1
 {
-    var cur = hmac_sha256(salt, password);
+    let hk = hmac_sha256_key(salt);
+    var cur = hmac_sha256_with_key(hk, password);
     var r: i64 = 1;
     while r < rounds {
-        cur = hmac_sha256(salt, cur[..]);
+        cur = hmac_sha256_with_key(hk, cur[..]);
         r += 1;
     }
     out.append(salt);

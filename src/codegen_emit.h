@@ -1061,7 +1061,16 @@ GOOSE_IMPL void CodeGen::EmitGlobalInit() {
         for (size_t i = 0; i < g->defs.size(); i++) {
             auto d = g->defs[i];
             if (gstatic.count(d)) continue;   // Initialized at its declaration.
-            InitGlobalValue(d, g->inits[i]);
+            if (gshared.count(d)) {
+                L("if (init_shared) {");
+                PushSc(SC_STMT);
+                InitGlobalValue(d, g->inits[i]);
+                if (termjump) cscopes.back().saves.clear();
+                PopSc();
+                L("}");
+            } else {
+                InitGlobalValue(d, g->inits[i]);
+            }
         }
         if (termjump) cscopes.back().saves.clear();
         PopSc();
@@ -1071,7 +1080,7 @@ GOOSE_IMPL void CodeGen::EmitGlobalInit() {
     cscopes.clear();
     stackown[nullptr] = std::max(stackown[nullptr], stkmax);
     auto decls = HoistAggregateDecls(body);
-    Append(code, "static void gs_init_globals(void) {\n");
+    Append(code, "static void gs_init_globals(int init_shared) {\n    (void)init_shared;\n");
     code += decls;
     code += body;
     code += "}\n\n";
@@ -1128,6 +1137,7 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
     // at gs_sp 0, over stacks whose tops running Goose code may hold in
     // locals, and on a worker's block it may not even have its stacks.
     Append(data, "#ifndef gs_entry_state\nstatic GS_TLS int gs_entry_state;\n#endif\n");
+    if (library) Append(data, "#ifndef gs_is_attached\nstatic GS_TLS int gs_is_attached;\n#endif\n");
     // Every function is emitted by now, so the counts are final: the main
     // program's stacks, and the most regions it and any one worker hold.
     // The worker thunks follow, each opening its program's block.
@@ -1161,7 +1171,7 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
     for (auto &[m, q] : queues) qnames.push_back(q);
     sort(qnames.begin(), qnames.end());
     for (auto &q : qnames) Append(code, "    gs_qinit(&", q, ");\n");
-    Append(code, "    gs_entry_state = 2;\n    gs_gl = &gs_globals_main;\n    gs_init_globals();\n");
+    Append(code, "    gs_entry_state = 2;\n    gs_gl = &gs_globals_main;\n    gs_init_globals(1);\n");
     Append(code, "    gs_program_initialized = 1;\n}\n\n");
     // A C host starts the program here: its globals, then fn main() if there
     // is one, which may call the exports and can hold the host's own setup.
@@ -1176,8 +1186,36 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
                      "    if (gs_program_initialized) return;\n"
                      "    gs_program_init(argc, argv);\n",
                      MainCall(), "    gs_entry_state = 1;\n}\n\n");
+        Append(code, hostexport, "void goose_thread_attach(void) {\n"
+                     "    if (!gs_program_initialized)\n"
+                     "        gs_panic(\"goose_init must be called before goose_thread_attach\");\n"
+                     "    if (gs_entry_state != 0) return;\n"
+                     "    gs_thread_attach_rt(", mainstacks + globalregions, ");\n"
+                     "    gs_stack_block(", mainstacks, ");\n"
+                     "    gs_gl = gs_aligned_calloc_n(sizeof(gs_globals_t), GS_ALIGNOF(gs_globals_t));\n"
+                     "    if (!gs_gl) gs_panic(\"out of memory allocating thread globals\");\n"
+                     "    gs_is_attached = 1;\n"
+                     "    gs_entry_state = 2;\n"
+                     "    gs_init_globals(0);\n"
+                     "    gs_entry_state = 1;\n}\n\n");
+        Append(code, hostexport, "void goose_thread_detach(void) {\n"
+                     "    if (!gs_is_attached) return;\n"
+                     "    if (gs_entry_state == 2)\n"
+                     "        gs_panic(\"goose_thread_detach cannot be called re-entrantly from inside Goose code\");\n"
+                     "    gs_entry_state = 0;\n"
+                     "    gs_is_attached = 0;\n"
+                     "    gs_aligned_free(gs_gl);\n"
+                     "    gs_gl = NULL;\n"
+                     "    gs_aligned_free(gs_stks);\n"
+                     "    gs_stks = NULL;\n"
+                     "    gs_nstks = 0;\n"
+                     "    gs_thread_detach_rt();\n}\n\n");
         Append(code, hostexport, "void goose_exit(void) {\n"
                      "    if (!gs_program_initialized) return;\n"
+                     "    if (gs_is_attached)\n"
+                     "        gs_panic(\"goose_exit must be called on goose_init's thread, not an attached foreign thread\");\n"
+                     "    if (gs_entry_state != 1)\n"
+                     "        gs_panic(\"goose_exit must be called on goose_init's thread while no Goose code is running\");\n"
                      "    gs_entry_state = 0;\n"
                      "    gs_rt_stop();\n"
                      "    gs_aligned_free(gs_stks);\n"
@@ -1237,8 +1275,8 @@ GOOSE_IMPL void CodeGen::EmitExports() {
                          "    if (!gs_program_initialized)\n"
                          "        gs_panic(\"goose_init must be called before exported functions\");\n"
                          "    if (!gs_entry_state)\n"
-                         "        gs_panic(\"exported functions must be called on the thread the "
-                         "program started on (goose_init's)\");\n"
+                         "        gs_panic(\"exported functions must be called on goose_init's thread "
+                         "or after goose_thread_attach()\");\n"
                          "    gs_panic(reentered);\n"
                          "}\n\n");
         }
@@ -1302,6 +1340,8 @@ GOOSE_IMPL string CodeGen::ExportHeader() {
     header += "#pragma pack(pop)\n\n";
     header += "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
               "void goose_init(int argc, char **argv);\n"
+              "void goose_thread_attach(void);\n"
+              "void goose_thread_detach(void);\n"
               "void goose_exit(void);\n";
     header += exportprotos;
     header += "#ifdef __cplusplus\n}\n#endif\n";

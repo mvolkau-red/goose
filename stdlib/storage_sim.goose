@@ -48,6 +48,7 @@ root struct DirectIoRing {
     fd:           i64      = -1,
     align:        i64      = SECTOR_SIZE,
     max_io_bytes: i64      = 65536,
+    batch_cap:    i64      = 64,
     direct:       bool     = true,
     next_tag:     i64      = 1,
     ev_kinds:     i64[>..] = [],
@@ -78,10 +79,14 @@ fn direct_close(d: DirectIoRing&) {
 fn direct_open(d: DirectIoRing&, path: const u8[:], direct: bool = true,
                create: bool = true, max_io_bytes: i64 = 65536, align: i64 = SECTOR_SIZE) -> bool {
     direct_close(d);
-    let clamped = if max_io_bytes < PAGE_SIZE { PAGE_SIZE } else if max_io_bytes > 65536 { 65536 } else { max_io_bytes };
+    let clamped = if max_io_bytes < PAGE_SIZE { PAGE_SIZE } else if max_io_bytes > 262144 { 262144 } else { max_io_bytes };
     let buf_sz = ((clamped + 4095) / 4096) * 4096;
-    let rh = io_ring::ring_new(64, 32, buf_sz);
+    // Keep network `rx_slab` minimal (16 x 4 KiB) because file I/O uses the dedicated 4 MiB `fslab`.
+    let rh = io_ring::ring_new(64, 16, 4096);
     if rh < 0 { return false; }
+    // Pre-register a >=4 MiB aligned slab (`64 x 64 KiB` or `>=4 MiB`) via `IORING_REGISTER_BUFFERS`!
+    let slab_bufs: i64 = if buf_sz <= 65536 { 64 } else { (4194304 + buf_sz - 1) / buf_sz };
+    let slab_ok = io_ring::register_file_slab(rh, slab_bufs, buf_sz);
     let fd = io_ring::file_open(path, direct, create);
     if fd < 0 {
         io_ring::ring_free(rh);
@@ -90,7 +95,8 @@ fn direct_open(d: DirectIoRing&, path: const u8[:], direct: bool = true,
     d.ring_h = rh;
     d.fd = fd;
     d.align = round_up_sector(align);
-    d.max_io_bytes = buf_sz;
+    d.max_io_bytes = if slab_ok { buf_sz } else { 4096 };
+    d.batch_cap = if slab_ok { slab_bufs } else { 4 };
     d.direct = direct;
     d.next_tag = 1;
     return true;
@@ -107,7 +113,8 @@ fn direct_aligned(d: const DirectIoRing&, offset: i64, len: i64) -> bool {
 fn direct_wait_tag(d: DirectIoRing&, want_kind: i64, want_tag: i64, out_buf: u8[>..]&, is_read: bool) -> IoResult {
     for _ in 0..1024 {
         let n = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
-        if n <= 0 { continue; }
+        if n < 0 { break; }
+        if n == 0 { continue; }
         for i in 0..n {
             let k = d.ev_kinds[i];
             let tg = d.ev_slots[i];
@@ -189,6 +196,144 @@ fn direct_fsync(d: DirectIoRing&, datasync: bool = true) -> IoResult {
     }
     var dummy: u8[>..] = [];
     return direct_wait_tag(d, io_ring::EV_FILE_FSYNC, tag, dummy, false);
+}
+
+// Multi-SQE pipelined batch write: submits up to `d.batch_cap` sector-aligned writes into `io_ring`
+// before reaping all completions in a single batch (`IORING_OP_WRITE_FIXED` on Linux!).
+// Fails closed (`IoStatus.Eio`) on any short write so truncated blocks can never silently succeed.
+fn direct_write_batch(d: DirectIoRing&, offsets: const i64[:], data: const u8[:],
+                      data_offs: const i64[:], lens: const i64[:]) -> IoResult {
+    if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    let n = offsets.len;
+    if data_offs.len != n || lens.len != n { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
+    if n == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
+    for i in 0..n {
+        if !direct_aligned(d, offsets[i], lens[i]) || lens[i] > d.max_io_bytes {
+            return IoResult { status: IoStatus.Unaligned, bytes: 0 };
+        }
+        if data_offs[i] < 0 || data_offs[i] > data.len || lens[i] > data.len - data_offs[i] {
+            return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+        }
+    }
+    let cap = if d.batch_cap > 0 { d.batch_cap } else { 1 };
+    var total: i64 = 0;
+    var base: i64 = 0;
+    while base < n {
+        let batch = if n - base > cap { cap } else { n - base };
+        let t0 = d.next_tag;
+        var submitted: i64 = 0;
+        for j in 0..batch {
+            let idx = base + j;
+            let tg = d.next_tag;
+            d.next_tag += 1;
+            if !io_ring::submit_file_write(d.ring_h, d.fd, offsets[idx], data[data_offs[idx]..data_offs[idx] + lens[idx]], tg) {
+                break;
+            }
+            submitted += 1;
+        }
+        var done: i64 = 0;
+        var any_err = false;
+        for _ in 0..1024 {
+            if done >= submitted { break; }
+            let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
+            if evs < 0 { any_err = true; break; }
+            for k in 0..evs {
+                if d.ev_kinds[k] == io_ring::EV_FILE_WRITE && d.ev_slots[k] >= t0 && d.ev_slots[k] < t0 + submitted {
+                    let idx = base + (d.ev_slots[k] - t0);
+                    let res = d.ev_lens[k];
+                    if res != lens[idx] { any_err = true; } else { total += res; }
+                    done += 1;
+                } else if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_aux[k] >= 0 {
+                    let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
+                    io_ring::release(lease);
+                }
+            }
+        }
+        if submitted < batch || done < submitted || any_err {
+            return IoResult { status: IoStatus.Eio, bytes: -1 };
+        }
+        base += batch;
+    }
+    return IoResult { status: IoStatus.Ok, bytes: total };
+}
+
+// Multi-SQE pipelined batch read: submits up to `d.batch_cap` sector-aligned reads into `io_ring`
+// (`IORING_OP_READ_FIXED` on Linux!) and writes each result into `out` at its exact slot offset.
+// Fails closed (`IoStatus.Eio` + `out.clear()`) on any short/EOF read so callers never observe
+// silently zero-padded pages.
+fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:], out: u8[>..]&) -> IoResult {
+    if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    out.clear();
+    let n = offsets.len;
+    if lens.len != n { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
+    if n == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
+    var out_offs: i64[>..] = [];
+    var total_need: i64 = 0;
+    for i in 0..n {
+        if !direct_aligned(d, offsets[i], lens[i]) || lens[i] > d.max_io_bytes {
+            return IoResult { status: IoStatus.Unaligned, bytes: 0 };
+        }
+        out_offs.push(total_need);
+        total_need += lens[i];
+    }
+    out.resize(total_need, 0);
+    let cap = if d.batch_cap > 0 { d.batch_cap } else { 1 };
+    var scratch: u8[>..] = [];
+    var total_got: i64 = 0;
+    var base: i64 = 0;
+    while base < n {
+        let batch = if n - base > cap { cap } else { n - base };
+        let t0 = d.next_tag;
+        var submitted: i64 = 0;
+        for j in 0..batch {
+            let idx = base + j;
+            let tg = d.next_tag;
+            d.next_tag += 1;
+            if !io_ring::submit_file_read(d.ring_h, d.fd, offsets[idx], lens[idx], tg) {
+                break;
+            }
+            submitted += 1;
+        }
+        var done: i64 = 0;
+        var any_err = false;
+        for _ in 0..1024 {
+            if done >= submitted { break; }
+            let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
+            if evs < 0 { any_err = true; break; }
+            for k in 0..evs {
+                if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_slots[k] >= t0 && d.ev_slots[k] < t0 + submitted {
+                    let rel = d.ev_slots[k] - t0;
+                    let idx = base + rel;
+                    let bid = d.ev_aux[k];
+                    let res = d.ev_lens[k];
+                    if res > 0 && bid >= 0 {
+                        scratch.clear();
+                        let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
+                        let got = io_ring::consume_into(lease, scratch);
+                        if got != lens[idx] {
+                            any_err = true;
+                        } else {
+                            let dst_off = out_offs[idx];
+                            out[dst_off..dst_off + got].copy_from(scratch[..got]);
+                            total_got += got;
+                        }
+                    } else {
+                        any_err = true;
+                    }
+                    done += 1;
+                } else if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_aux[k] >= 0 {
+                    let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
+                    io_ring::release(lease);
+                }
+            }
+        }
+        if submitted < batch || done < submitted || any_err {
+            out.clear();
+            return IoResult { status: IoStatus.Eio, bytes: -1 };
+        }
+        base += batch;
+    }
+    return IoResult { status: IoStatus.Ok, bytes: total_got };
 }
 
 // ============================================================================

@@ -1240,11 +1240,14 @@ typedef struct {
     void *gl;
     int32_t rf;
     int entry_state;
+    int is_attached;
     int64_t ct_depth;
 } gs_prog_tls;
 
 )GSRT"
 R"GSRT(GS_API gs_prog_tls *gs_tls_state(void);
+GS_API void gs_thread_attach_rt(int64_t regions);
+GS_API void gs_thread_detach_rt(void);
 
 )GSRT"
 R"GSRT(#ifndef GS_RUNTIME_OBJECT
@@ -1259,6 +1262,7 @@ R"GSRT(/* The current thread program's stack block: every stack the compiler
 #define gs_gl          (gs_tls_state()->gl)
 #define gs_rf          (gs_tls_state()->rf)
 #define gs_entry_state (gs_tls_state()->entry_state)
+#define gs_is_attached (gs_tls_state()->is_attached)
 #elif defined(GS_MULTI_TU)
 #ifdef GS_MAIN_TU
 GS_TLS gs_stack *gs_stks;
@@ -4018,11 +4022,50 @@ R"GSRT(GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t
 }
 
 )GSRT"
+R"GSRT(static volatile long gs_attached_threads = 0;
+
+)GSRT"
+R"GSRT(GS_API void gs_thread_attach_rt(int64_t regions) {
+    if (gs_regions) return;
+    gs_regions_begin(regions);
+    gs_native_stack_init();
+    gs_tls_state()->ct_depth = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __atomic_add_fetch(&gs_attached_threads, 1, __ATOMIC_ACQ_REL);
+#elif defined(_WIN32)
+    InterlockedIncrement(&gs_attached_threads);
+#else
+    gs_attached_threads++;
+#endif
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_thread_detach_rt(void) {
+    if (!gs_regions) return;
+    gs_release_regions();
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __atomic_sub_fetch(&gs_attached_threads, 1, __ATOMIC_ACQ_REL);
+#elif defined(_WIN32)
+    InterlockedDecrement(&gs_attached_threads);
+#else
+    gs_attached_threads--;
+#endif
+}
+
+)GSRT"
 R"GSRT(/* The inverse, on main's thread: its regions and registry, then the fault
    handling and the arguments. gs_rt_stop (runtime_threads.h) adds the
    thread programs' part; the JIT host calls this directly, since a program
    it runs may return from main with workers still running (jit_runtime.c). */
 static void gs_rt_release(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    if (__atomic_load_n(&gs_attached_threads, __ATOMIC_ACQUIRE) != 0)
+#elif defined(_WIN32)
+    if (InterlockedCompareExchange(&gs_attached_threads, 0, 0) != 0)
+#else
+    if (gs_attached_threads != 0)
+#endif
+        gs_panic("goose_exit: an attached foreign thread has not called goose_thread_detach");
     gs_release_regions();
     gs_fault_uninstall();
     gs_argc = 0;

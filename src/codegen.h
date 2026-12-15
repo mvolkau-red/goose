@@ -2639,13 +2639,13 @@ struct CodeGen {
         EmitExports();
         if (!library) EmitMain();
         MergeSpecs();
-        if (usesthreads || usespar) predefs = "#define GS_NEED_THREADS 1\n";
-        // The instance block: with workers each thread reaches its own
-        // through gs_gl; without them there is only main's.
+        if (usesthreads || usespar || library) predefs = "#define GS_NEED_THREADS 1\n";
+        // The instance block: with workers or C-ABI libraries (goose_thread_attach),
+        // each thread reaches its own globals through gs_gl; without them there is only main's.
         Append(data, "typedef struct {\n", gblock.empty() ? "    uint8_t gs_none;\n" : gblock,
                "} gs_globals_t;\nstatic gs_globals_t gs_globals_main;\n",
-               usesthreads ? "#define GS_GL ((gs_globals_t *)gs_gl)\n"
-                           : "#define GS_GL (&gs_globals_main)\n");
+               (usesthreads || library) ? "#define GS_GL ((gs_globals_t *)gs_gl)\n"
+                                        : "#define GS_GL (&gs_globals_main)\n");
         // Extern fns: the runtime's own C follows the types it is written
         // against, then user headers, then prototypes for whatever neither
         // declares.

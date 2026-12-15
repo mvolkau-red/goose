@@ -36,6 +36,7 @@ struct BuildOptions {
     string pgo_gen;           // --pgo-gen[=dir]: PGO instrumentation directory
     string pgo_use;           // --pgo-use=<path>: PGO profile path/directory
     string pgo_use_hash;      // Content/stat hash of pgo_use so regenerated profiles bust cache
+    bool staticlib = false;   // --static-lib: build a self-contained static archive (.a/.lib)
 
     bool HasCustomProfile() const {
         return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty();
@@ -117,7 +118,7 @@ struct Builder {
             if (!opts.pgo_use.empty())
                 Append(tag, "-pgou_", opts.pgo_use_hash.empty() ? Hex8(opts.pgo_use) : opts.pgo_use_hash);
         }
-        if (include_pic && opts.shared) tag += "-pic";
+        if (include_pic && (opts.shared || opts.staticlib)) tag += "-pic";
         return tag;
     }
 
@@ -188,7 +189,7 @@ struct Builder {
                 }
             }
         }
-        if (opts.shared && tc.style != "msvc" && TargetOs() != "windows") f.push_back("-fPIC");
+        if ((opts.shared || opts.staticlib) && tc.style != "msvc" && TargetOs() != "windows") f.push_back("-fPIC");
         if (with_remarks && opts.opt_remarks && tc.name != "tcc") {
             if (tc.style != "msvc") {
                 if (IsGcc()) {
@@ -321,6 +322,129 @@ struct Builder {
             for (auto &l : SystemLibs()) argv.push_back(l);
         }
         return Run(argv, what, logfile);
+    }
+
+    // Compiles `src` to an object and archives it with `objects` and every native-package
+    // `.o`/`.obj` listed in `rsps` into a self-contained static library (`lib<stem>.a` / `<stem>.lib`).
+    bool ArchiveStatic(const string &src, const vector<string> &objects, const vector<string> &rsps,
+                       const string &outlib, const string &builddir, const string &logfile) const {
+        vector<string> all_objs = objects;
+        if (!src.empty()) {
+            auto main_obj = cat(builddir, "/", PathStem(outlib), tc.style == "msvc" ? ".obj" : ".o");
+            if (!CompileObject(src, main_obj, "compiling static library", logfile)) return false;
+            all_objs.push_back(main_obj);
+        }
+        auto has_file = [](const string &p) {
+            std::error_code ec;
+            return filesystem::is_regular_file(p, ec);
+        };
+        for (auto &rpath : rsps) {
+            string text;
+            if (!LoadFile(rpath, text)) {
+                if (!opts.dryrun) {
+                    fprintf(msgs, "error: reading native package response file failed: %s\n", rpath.c_str());
+                    return false;
+                }
+                continue;
+            }
+            size_t pos = 0;
+            while (pos < text.size()) {
+                size_t nl = text.find('\n', pos);
+                auto line = text.substr(pos, nl == string::npos ? string::npos : nl - pos);
+                pos = nl == string::npos ? text.size() : nl + 1;
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+                size_t s0 = 0;
+                while (s0 < line.size() && (line[s0] == ' ' || line[s0] == '\t')) s0++;
+                line = line.substr(s0);
+                if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
+                    if (tc.style != "msvc") {
+                        string unesc;
+                        for (size_t k = 1; k + 1 < line.size(); k++) {
+                            if (line[k] == '\\' && k + 2 < line.size() &&
+                                (line[k + 1] == '"' || line[k + 1] == '\\')) {
+                                unesc.push_back(line[++k]);
+                            } else unesc.push_back(line[k]);
+                        }
+                        line = std::move(unesc);
+                    } else {
+                        line = line.substr(1, line.size() - 2);
+                    }
+                }
+                bool is_obj = (line.size() > 2 && line.compare(line.size() - 2, 2, ".o") == 0) ||
+                              (line.size() > 4 && line.compare(line.size() - 4, 4, ".obj") == 0);
+                bool is_lib = (line.size() > 2 && line.compare(line.size() - 2, 2, ".a") == 0) ||
+                              (line.size() > 4 && line.compare(line.size() - 4, 4, ".lib") == 0);
+                bool is_path = line.find_first_of("/\\") != string::npos || has_file(line);
+                if (is_obj) all_objs.push_back(line);
+                else if (is_lib && is_path) {
+                    if (tc.style == "msvc") all_objs.push_back(line);
+                    else {
+                        fprintf(msgs, "error: --static-lib cannot nest prebuilt archive %s inside a POSIX static archive; link it separately in the host\n", line.c_str());
+                        return false;
+                    }
+                }
+            }
+        }
+        if (!opts.dryrun) {
+            std::error_code ec;
+            filesystem::remove(outlib, ec);
+        }
+        vector<string> argv;
+        if (tc.style == "msvc") {
+            string libtool;
+            if (IsClangCl()) {
+                auto cand = cat(DirOf(tc.cc), "llvm-lib.exe");
+                if (has_file(cand)) libtool = cand;
+                else libtool = FindOnPath("llvm-lib");
+            }
+            if (libtool.empty()) {
+                auto cand = cat(DirOf(tc.cc), "lib.exe");
+                if (has_file(cand)) libtool = cand;
+                else libtool = FindOnPath("lib");
+            }
+            if (libtool.empty()) libtool = "lib";
+            argv.push_back(libtool);
+            argv.push_back("/nologo");
+            argv.push_back(cat("/OUT:", outlib));
+            for (auto &o : all_objs) argv.push_back(o);
+        } else if (tc.name == "zig") {
+            argv.push_back(tc.cc);
+            argv.push_back("ar");
+            argv.push_back("rcs");
+            argv.push_back(outlib);
+            for (auto &o : all_objs) argv.push_back(o);
+        } else {
+#ifdef _WIN32
+            const char *ar_ext = ".exe";
+#else
+            const char *ar_ext = "";
+#endif
+            string ar;
+            if (!opts.lto.empty()) {
+                if (IsGcc()) ar = FindOnPath("gcc-ar");
+                else {
+                    auto cand = cat(DirOf(tc.cc), "llvm-ar", ar_ext);
+                    if (has_file(cand)) ar = cand;
+                    else ar = FindOnPath("llvm-ar");
+                }
+            }
+            if (ar.empty()) {
+                auto cand = cat(DirOf(tc.cc), "llvm-ar", ar_ext);
+                if (has_file(cand)) ar = cand;
+                else if (!(ar = FindOnPath("llvm-ar")).empty()) {}
+                else {
+                    auto cand2 = cat(DirOf(tc.cc), "ar", ar_ext);
+                    if (has_file(cand2)) ar = cand2;
+                    else ar = FindOnPath("ar");
+                }
+            }
+            if (ar.empty()) ar = "ar";
+            argv.push_back(ar);
+            argv.push_back("rcs");
+            argv.push_back(outlib);
+            for (auto &o : all_objs) argv.push_back(o);
+        }
+        return Run(argv, "archiving static library", logfile);
     }
 
     // Compiles `src` and links it with `objects` and the response files
@@ -460,6 +584,9 @@ inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, c
             if (tos == "windows") exe = cat(DirOf(rootfile), stem, ".dll");
             else if (tos == "macos") exe = cat(DirOf(rootfile), "lib", stem, ".dylib");
             else exe = cat(DirOf(rootfile), "lib", stem, ".so");
+        } else if (opts.staticlib) {
+            if (tos == "windows") exe = cat(DirOf(rootfile), stem, ".lib");
+            else exe = cat(DirOf(rootfile), "lib", stem, ".a");
         } else {
             exe = cat(DirOf(rootfile), stem);
             if (tos == "windows") {
@@ -1004,7 +1131,10 @@ inline int BuildExecutable(const string &rootfile, const string &cfile, const st
         auto exedirpath = filesystem::path(exe).parent_path();
         if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
     }
-    if (!b.Link(cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+    bool ok = opts.staticlib
+        ? b.ArchiveStatic(cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))
+        : b.Link(cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"));
+    if (!ok) return 1;
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
     return 0;
 }

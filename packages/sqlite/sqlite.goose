@@ -19,6 +19,9 @@ extern fn step(st: i64) -> i64 = "goose_sql_step";
 extern fn col_i64(st: i64, col: i64) -> i64 = "goose_sql_col_i64";
 extern fn col_f64(st: i64, col: i64) -> f64 = "goose_sql_col_f64";
 extern fn col_text(st: i64, col: i64, out: u8[>..]&) = "goose_sql_col_text";
+extern fn col_text_len_raw(st: i64, col: i64) -> i64 = "goose_sql_col_text_len";
+extern fn col_text_eq_raw(st: i64, col: i64, expected: const u8[:]) -> bool = "goose_sql_col_text_eq";
+extern fn col_text_json_raw(st: i64, col: i64, out: u8[>..]&) = "goose_sql_col_text_json";
 extern fn col_is_null(st: i64, col: i64) -> bool = "goose_sql_col_is_null";
 extern fn reg_stmt(db: i64, slot: i64, sql: const u8[:]) -> bool = "goose_sql_reg_stmt";
 extern fn get_stmt(db: i64, slot: i64) -> i64 = "goose_sql_get_stmt";
@@ -33,6 +36,56 @@ struct WriteCap { sealed handle: i64 }
 // Linear transaction obligation: every code path after `begin_tx` MUST consume `Tx`
 // via either `commit(tx)` or `rollback(tx)` (compile-time error if leaked or double-closed).
 sealed struct Tx { db: i64 }
+
+// Scoped SQLite row handle: can ONLY be obtained inside `with_row` / `each_row`,
+// guaranteeing column views/encoders never outlive the active `sqlite3_step` cursor!
+sealed struct RowView { st: i64 }
+
+fn row_i64(row: const RowView&, col: i64) -> i64 { return col_i64(row.st, col); }
+fn row_f64(row: const RowView&, col: i64) -> f64 { return col_f64(row.st, col); }
+fn row_is_null(row: const RowView&, col: i64) -> bool { return col_is_null(row.st, col); }
+fn row_text_len(row: const RowView&, col: i64) -> i64 { return col_text_len_raw(row.st, col); }
+fn row_text_eq(row: const RowView&, col: i64, expected: const u8[:]) -> bool {
+    return col_text_eq_raw(row.st, col, expected);
+}
+fn row_text_append(row: const RowView&, col: i64, out: u8[>..]&) { col_text(row.st, col, out); }
+fn row_text_into(row: const RowView&, col: i64, out: u8[>..]&) {
+    out.clear();
+    col_text(row.st, col, out);
+}
+fn row_text_json(row: const RowView&, col: i64, out: u8[>..]&) {
+    col_text_json_raw(row.st, col, out);
+}
+
+// Steps `st` once and invokes `F(row)` with a scoped `RowView`, always resetting `st` on exit.
+// Returns `true` if a row was produced, `false` on `SQLITE_DONE` or error.
+fn with_row<F>(st: i64) -> bool {
+    defer stmt_reset(st);
+    if step(st) != 1 { return false; }
+    let row = RowView { st: st };
+    F(row);
+    return true;
+}
+
+// Steps through all rows of `st`, invoking `F(row)` with a scoped `RowView`.
+// Resets `st` on exit via `defer`; returns rows visited (`>= 0`) or a negative SQLite error code.
+fn each_row<F>(st: i64) -> i64 {
+    defer stmt_reset(st);
+    var n: i64 = 0;
+    while true {
+        let rc = step(st);
+        if rc == 1 {
+            let row = RowView { st: st };
+            F(row);
+            n += 1;
+        } else if rc == 0 {
+            return n;
+        } else {
+            return if rc < 0 { rc } else { -1 };
+        }
+    }
+    return n;
+}
 
 fn open(path: const u8[:]) -> i64 { return open_raw(path, 0); }
 fn open_readonly(path: const u8[:]) -> i64 { return open_raw(path, 1); }

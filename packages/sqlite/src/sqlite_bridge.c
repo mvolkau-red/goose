@@ -1,6 +1,7 @@
 /* Vendored SQLite3 C bridge with per-connection prepared statement cache & WAL tuning. */
 #include "goose.h"
 #include "sqlite3.h"
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -213,6 +214,59 @@ void goose_sql_col_text(int64_t st, int64_t col, gs_rref out) {
     const unsigned char *p = sqlite3_column_text((sqlite3_stmt *)(uintptr_t)st, (int)col);
     int n = sqlite3_column_bytes((sqlite3_stmt *)(uintptr_t)st, (int)col);
     if (p && n > 0) gs_bld_append(out, p, (int64_t)n);
+}
+
+/* Direct zero-intermediate-copy SQLite column text inspection & JSON emission —
+   valid strictly inside scoped `sqlite::with_row` / `sqlite::each_row` callbacks. */
+int64_t goose_sql_col_text_len(int64_t st, int64_t col) {
+    if (!st || col < 0 || col > INT_MAX) return 0;
+    const unsigned char *p = sqlite3_column_text((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    if (!p) return 0;
+    int n = sqlite3_column_bytes((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    return n > 0 ? (int64_t)n : 0;
+}
+
+uint8_t goose_sql_col_text_eq(int64_t st, int64_t col, sql_bytes expected) {
+    if (!st || col < 0 || col > INT_MAX || expected.len < 0) return 0;
+    const unsigned char *p = sqlite3_column_text((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    if (!p) return 0;
+    int n = sqlite3_column_bytes((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    if ((int64_t)n != expected.len) return 0;
+    if (n == 0) return 1;
+    return (expected.data && memcmp(p, expected.data, (size_t)n) == 0) ? 1 : 0;
+}
+
+void goose_sql_col_text_json(int64_t st, int64_t col, gs_rref out) {
+    if (!st || col < 0 || col > INT_MAX ||
+        sqlite3_column_type((sqlite3_stmt *)(uintptr_t)st, (int)col) == SQLITE_NULL) {
+        gs_bld_append(out, "null", 4);
+        return;
+    }
+    const unsigned char *p = sqlite3_column_text((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    int n = p ? sqlite3_column_bytes((sqlite3_stmt *)(uintptr_t)st, (int)col) : 0;
+    static const char hex[] = "0123456789abcdef";
+    gs_bld_append(out, "\"", 1);
+    int run = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned char c = p[i];
+        if (c == '"' || c == '\\' || c < 0x20) {
+            if (i > run) gs_bld_append(out, p + run, (int64_t)(i - run));
+            if (c == '"') gs_bld_append(out, "\\\"", 2);
+            else if (c == '\\') gs_bld_append(out, "\\\\", 2);
+            else if (c == '\b') gs_bld_append(out, "\\b", 2);
+            else if (c == '\f') gs_bld_append(out, "\\f", 2);
+            else if (c == '\n') gs_bld_append(out, "\\n", 2);
+            else if (c == '\r') gs_bld_append(out, "\\r", 2);
+            else if (c == '\t') gs_bld_append(out, "\\t", 2);
+            else {
+                char u[6] = { '\\', 'u', '0', '0', hex[(c >> 4) & 15], hex[c & 15] };
+                gs_bld_append(out, u, 6);
+            }
+            run = i + 1;
+        }
+    }
+    if (n > run) gs_bld_append(out, p + run, (int64_t)(n - run));
+    gs_bld_append(out, "\"", 1);
 }
 
 int64_t goose_sql_last_insert_rowid(int64_t h) {

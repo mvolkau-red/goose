@@ -1417,10 +1417,13 @@ R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
   --standalone          Compile the runtime into the program rather than link
                         the runtime object built once per C compiler.
   --shared              Build a self-contained shared library (.dll, .dylib or
-                        .so). Its export fns and goose_init/goose_exit are the
-                        host entry points; implies --standalone.
-  --header out.h        With --shared: also write the host's header, declaring
-                        the export fns and goose_init/goose_exit.
+                        .so). Its export fns and goose_init/goose_thread_attach/
+                        goose_thread_detach/goose_exit are the host entry points;
+                        implies --standalone.
+  --static-lib          Build a self-contained static archive (.a or .lib) for
+                        embedding in C/Zig/Roc hosts; implies --standalone.
+  --header out.h        With --shared or --static-lib: write the host's C header
+                        declaring export fns and lifecycle entry points.
   -v                    Print each command the build runs and what it prints.
   --dry-run             Print the commands the build would run, and run none.
 )");
@@ -2604,7 +2607,7 @@ int Main(int argc, char **argv) {
     auto noelide = false;
     auto stacks = false;
     auto stats = false;
-    auto forcejit = false, standalone = false, shared = false;
+    auto forcejit = false, standalone = false, shared = false, staticlib = false;
     auto fastbuild = false, noshards = false, releasebuild = false, checkedbuild = false, optremarks = false;
     string profilename;
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
@@ -2782,6 +2785,7 @@ int Main(int argc, char **argv) {
         else if (arg == "--jit") forcejit = true;
         else if (arg == "--standalone") standalone = true;
         else if (arg == "--shared") shared = true;
+        else if (arg == "--static-lib") staticlib = true;
         else if (arg == "--fast") fastbuild = true;
         else if (arg == "--release") releasebuild = true;
         else if (arg == "--opt-remarks") optremarks = true;
@@ -2939,6 +2943,14 @@ int Main(int argc, char **argv) {
     }
     if (shared && verb != "build") {
         fprintf(stderr, "--shared is an option of goose build\n");
+        return 1;
+    }
+    if (staticlib && verb != "build") {
+        fprintf(stderr, "--static-lib is an option of goose build\n");
+        return 1;
+    }
+    if (shared && staticlib) {
+        fprintf(stderr, "--shared and --static-lib cannot be combined\n");
         return 1;
     }
     // What `goose build` builds with; its -o names the executable or shared
@@ -3210,8 +3222,8 @@ int Main(int argc, char **argv) {
         // fetched as its entry is reached.
         parseonly = true;
     } else if (verb == "build") {
-        if (multitest || (!headername.empty() && !shared)) {
-            fprintf(stderr, "goose build takes one program, and --header only with --shared; "
+        if (multitest || (!headername.empty() && !shared && !staticlib)) {
+            fprintf(stderr, "goose build takes one program, and --header only with --shared or --static-lib; "
                             "the flag form (-o out.c) writes the C for a C host\n");
             return 1;
         }
@@ -3246,11 +3258,11 @@ int Main(int argc, char **argv) {
             pgou_hash = HashPgoProfile(pgouse);
             noshards = true;
         }
-        if (shared) standalone = true;
+        if (shared || staticlib) standalone = true;
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
-                                   outname, targetspec, releasebuild, checkedbuild, optremarks, cpuarch, ltomode, pgogen, pgouse, pgou_hash };
+                                   outname, targetspec, releasebuild, checkedbuild, optremarks, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib };
         outname.clear();
     }
     if (files.size() > 1 && !multitest) {
@@ -3283,7 +3295,7 @@ int Main(int argc, char **argv) {
     }
     // A header is for a C host, which supplies its own main and starts the
     // program through goose_init (and may end it through goose_exit).
-    auto library = !headername.empty() || shared;
+    auto library = !headername.empty() || shared || staticlib;
     if (multitest && (tokens || !dumpfile.empty() || !progargs.empty() ||
                       (!outname.empty() && outname.find('%') == string::npos) ||
                       (jit && !nocgen && !parseonly && !dump))) {
@@ -3631,7 +3643,7 @@ int Main(int argc, char **argv) {
         auto runtime_ext_text = RuntimeFileText("runtime_ext.h");
         auto stackcfg = StackConfigOf(cdefines);
         bool useshards = verb == "build" && !nocgen && !buildopts.standalone && !buildopts.shared
-                         && !buildopts.noshards && !buildopts.dryrun && !debuginfo
+                         && !buildopts.staticlib && !buildopts.noshards && !buildopts.dryrun && !debuginfo
                          && (buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
         cgp = make_unique<CodeGen>(ast, runtime_ext_text, norfcheck, library, shared,
                                    stackcfg.maxstacks, noelide, debuginfo, useshards);

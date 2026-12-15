@@ -1149,10 +1149,13 @@ typedef struct {
     void *gl;
     int32_t rf;
     int entry_state;
+    int is_attached;
     int64_t ct_depth;
 } gs_prog_tls;
 
 GS_API gs_prog_tls *gs_tls_state(void);
+GS_API void gs_thread_attach_rt(int64_t regions);
+GS_API void gs_thread_detach_rt(void);
 
 #ifndef GS_RUNTIME_OBJECT
 
@@ -1165,6 +1168,7 @@ GS_API gs_prog_tls *gs_tls_state(void);
 #define gs_gl          (gs_tls_state()->gl)
 #define gs_rf          (gs_tls_state()->rf)
 #define gs_entry_state (gs_tls_state()->entry_state)
+#define gs_is_attached (gs_tls_state()->is_attached)
 #elif defined(GS_MULTI_TU)
 #ifdef GS_MAIN_TU
 GS_TLS gs_stack *gs_stks;

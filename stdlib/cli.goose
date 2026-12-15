@@ -42,64 +42,96 @@ pure fn flag_name_eq(arg: const u8[:], field: const u8[:]) -> bool {
     return true;
 }
 
+enum FlagRes { Miss, Matched, ConsumedNext }
+
+fn apply_flag<T>(cfg: T&, key: const u8[:], raw_key: const u8[:], val: const u8[:],
+                 has_eq: bool, has_next: bool, neg: bool, err: u8[>..]&) -> FlagRes {
+    const for <N, A> in fields<T> {
+        if flag_name_eq(key, N) {
+            if is_bool_field(cfg.A) {
+                if has_eq {
+                    if !set_field(cfg.A, val) {
+                        format(err, "invalid boolean for --", N, ": ", val);
+                    }
+                } else {
+                    let _ = set_field(cfg.A, if neg { "false" } else { "true" });
+                }
+                return FlagRes.Matched;
+            } else if neg {
+                format(err, "--no-", N, " is only valid for boolean flags");
+                return FlagRes.Matched;
+            } else if has_eq {
+                if !set_field(cfg.A, val) {
+                    format(err, "invalid value for --", N, ": ", val);
+                }
+                return FlagRes.Matched;
+            } else if !has_next {
+                format(err, "missing value for --", N);
+                return FlagRes.Matched;
+            } else {
+                if !set_field(cfg.A, val) {
+                    format(err, "invalid value for --", N, ": ", val);
+                }
+                return FlagRes.ConsumedNext;
+            }
+        }
+    }
+    if neg {
+        // Fall back to literal `no_*` struct field name when `--no-<k>` didn't match `<k>`.
+        const for <N, A> in fields<T> {
+            if flag_name_eq(raw_key, N) {
+                if is_bool_field(cfg.A) {
+                    let _ = set_field(cfg.A, "true");
+                    return FlagRes.Matched;
+                } else if !has_next {
+                    format(err, "missing value for --", N);
+                    return FlagRes.Matched;
+                } else {
+                    if !set_field(cfg.A, val) {
+                        format(err, "invalid value for --", N, ": ", val);
+                    }
+                    return FlagRes.ConsumedNext;
+                }
+            }
+        }
+    }
+    return FlagRes.Miss;
+}
+
 fn parse_into<T>(cfg: T&, args: (const u8[:])[:]) -> u8[>..] {
     var err: u8[>..] = [];
-    var key: u8[>..] = [];
-    var val: u8[>..] = [];
     var i:   i64     = 0;
     while i < args.len {
         let a = args[i];
-        if a.len >= 3 && a[0] == '-' && a[1] == '-' {
-            let body = a[2..a.len];
-            let eq = find_byte(body, '=');
-            let raw_key = if eq >= 0 { body[0..eq] } else { body };
-            let has_eq = eq >= 0;
-            var neg = false;
-            key.clear();
-            if !has_eq && raw_key.len > 3 && raw_key[..3] == "no-" {
-                neg = true;
-                key.append(raw_key[3..raw_key.len]);
-            } else {
-                key.append(raw_key);
-            }
-            let has_next = !has_eq && i + 1 < args.len;
-            val.clear();
-            if has_eq {
-                val.append(body[eq + 1..body.len]);
-            } else if has_next {
-                val.append(args[i + 1]);
-            }
-            var matched = false;
-            var consumed_next = false;
-            const for <N, A> in fields<T> {
-                if !matched && flag_name_eq(key, N) {
-                    matched = true;
-                    if is_bool_field(cfg.A) {
-                        if has_eq {
-                            if !set_field(cfg.A, val) {
-                                format(err, "invalid boolean for --", N, ": ", val);
-                            }
-                        } else {
-                            let _ = set_field(cfg.A, if neg { "false" } else { "true" });
-                        }
-                    } else if neg {
-                        format(err, "--no-", N, " is only valid for boolean flags");
-                    } else if has_eq {
-                        if !set_field(cfg.A, val) {
-                            format(err, "invalid value for --", N, ": ", val);
-                        }
-                    } else if !has_next {
-                        format(err, "missing value for --", N);
-                    } else {
-                        consumed_next = true;
-                        if !set_field(cfg.A, val) {
-                            format(err, "invalid value for --", N, ": ", val);
-                        }
-                    }
+        // Stage 32D zero-alloc `StrPat` flag dispatch (no scratch `u8[>..]` copies!).
+        var res = FlagRes.Miss;
+        var is_flag = false;
+        match a {
+            "--${k}=${v}" => {
+                is_flag = true;
+                if k.len > 0 {
+                    res = apply_flag(cfg, k, k, v, true, false, false, err);
                 }
-            }
-            if consumed_next { i += 1; }
-            if !matched {
+            },
+            "--no-${k}" => {
+                is_flag = true;
+                let has_next = i + 1 < args.len;
+                let next_v = if has_next { args[i + 1] } else { a[0..0] };
+                res = apply_flag(cfg, k, a[2..], next_v, false, has_next, true, err);
+            },
+            "--${k}" => {
+                if k.len > 0 {
+                    is_flag = true;
+                    let has_next = i + 1 < args.len;
+                    let next_v = if has_next { args[i + 1] } else { a[0..0] };
+                    res = apply_flag(cfg, k, k, next_v, false, has_next, false, err);
+                }
+            },
+            _ => {},
+        };
+        if is_flag {
+            if res == FlagRes.ConsumedNext { i += 1; }
+            if res == FlagRes.Miss {
                 format(err, "unknown flag: ", a);
                 return err;
             }
