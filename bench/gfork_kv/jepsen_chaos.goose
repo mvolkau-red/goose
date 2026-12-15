@@ -8,7 +8,7 @@
 //
 // Usage:
 //   jepsen_chaos --node-bin <path/to/gfork_node> [--work-dir .work/jepsen]
-import std, os, fs, proc, tcp, gfork_wire, elle, linearize, spec; // spec: @spec::model notes in gfork_core
+import std, os, fs, proc, tcp, gfork_wire, elle, linearize;
 
 root struct ChaosCfg {
     node_bin: u8[>..] = [],

@@ -8,7 +8,7 @@
 //   3. Ordered Range Scan (`select`/cmov binary search) vs SQLite 3.49.1 B-Tree range query
 //   4. Pipelined `#bits` Binary Wire vs RESP3 (P16 batches)
 //   5. Evicted Cold `O_DIRECT` BLAKE3-256 Verified Point Reads (64 flushed keys, 4 KiB direct I/O)
-import std, os, fs, sim, prof, storage_sim, gfork_core, gfork_kv, gfork_wire, sqlite, spec; // spec: @spec::model notes in gfork_core
+import std, os, fs, sim, prof, storage_sim, gfork_core, gfork_kv, gfork_wire, sqlite;
 
 fn req(cond: bool, msg: const u8[:]) {
     if !cond { abort(msg); }

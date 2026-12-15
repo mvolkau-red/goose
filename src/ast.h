@@ -437,12 +437,9 @@ struct Note {
 
 inline bool IsComptimeReservedNote(string_view name) {
     if (name.size() >= 2 && name[0] == ':' && name[1] == ':') name.remove_prefix(2);
-    if (name == "hot" || name == "cold" || name == "inline" || name == "const_check" ||
-        name == "gpu::kernel" || name == "gpu_kernel" || name == "comptime" || name == "budget" ||
-        name == "init_db" || name == "json" || name == "record" || name == "reducer" ||
-        name == "pk" || name == "unique" || name == "index" || name == "skip")
-        return true;
-    return name.size() >= 5 && name.substr(0, 5) == "web::";
+    return name == "hot" || name == "cold" || name == "inline" || name == "const_check" ||
+           name == "gpu::kernel" || name == "gpu_kernel" || name == "comptime" || name == "budget" ||
+           name == "align";
 }
 
 inline bool IsVerifyReservedNote(string_view name) {
@@ -2013,6 +2010,8 @@ struct SFunction {
     // Declared with `checkfree`, or nested in such a function: a bounds
     // check left in any copy of the body is an error (bce.h).
     bool checkfree = false;
+    bool shadow_tested = false; // Stage 34C: marked by `@verify::shadow` (`shadow_tested`, never `proved`)
+    string shadow_ref;
     // Declared with `pure`: purity.h rejects the program if the body writes outside its own
     // locals, reads a mutable global, does I/O or calls what is not pure. On an extern fn it is
     // the declaration's word (a C function with no effect and no reference parameter).
@@ -3284,8 +3283,22 @@ struct Ast {
         int pkg = 0;
         string_view filens;
         unordered_map<string_view, string_view> nsaliases;
+        int phase = 0; // 0 = produce, 1 = assemble (2-phase Stage 1.5 ordering)
     };
-    vector<DeferredInsert> whole_program_inserts; // Stage 1.5 `#insert(whole_program) #run` (post-parse, pre-TC).
+    vector<DeferredInsert> whole_program_inserts; // Stage 1.5 `#insert(whole_program[, produce|assemble]) #run`
+    struct ComptimeTcbEntry {
+        string kind; // "insert" | "run" | "check"
+        string call;
+        string file;
+        int line = 0;
+        bool native = false;
+        bool pure = false;
+        bool cached = false;
+        vector<string> reads;
+    };
+    vector<ComptimeTcbEntry> comptime_tcb;
+    unordered_map<int, int> snippet_origin; // Synthetic Stage-3 snippet fileidx -> originating macro fileidx
+    int wrap_uid = 0;                       // Monotonic ID for `InstrumentFnBody` (prevents double-WRAP_FN collisions)
     vector<ConstAssert *> top_const_asserts; // File-scope `#assert cond [, "msg"];` checks.
     // A `#run` value's bytes, in `shaders` under "bake", a newline and its number (B_BAKED), and the
     // type of the value the program of a `#run` gave (B_CT_BAKE), which the driver reads.
@@ -3377,25 +3390,39 @@ struct Ast {
         if (auto m = linemaps.find(fileidx); m != linemaps.end()) {
             auto best = m->second.end();
             for (auto e = m->second.begin(); e != m->second.end() && e->gen <= line; ++e) best = e;
-            if (best != m->second.end()) return { best->file, best->line + line - best->gen };
+            if (best != m->second.end() && !best->file.empty()) return { best->file, best->line + line - best->gen };
         }
         return { sources[fileidx].first, line };
     }
 
+    int OriginFileOf(int fileidx) const {
+        auto it = snippet_origin.find(fileidx);
+        return it != snippet_origin.end() ? it->second : fileidx;
+    }
+
     // The text of a diagnostic in text a `#run` emitted: its place as `//#line` maps it, and
-    // a last line that says where the run is. Done once.
+    // the full chain of `#run` expansion sites. Done once.
     string RunSiteFix(const Diagnostic &d, string text) const {
         auto site = runsites.find(d.where.fileidx);
         if (site == runsites.end() || text.find("\n  in the text emitted by the #run at ") != string::npos)
             return text;
         auto &gen = sources[d.where.fileidx].first;
         auto [file, line] = PlaceOf(d.where.fileidx, d.where.line);
-        auto note = cat("\n  in the text emitted by the #run at ", sources[site->second.fileidx].first, ":",
-                        site->second.line);
-        if (file != string_view(gen)) {
-            auto head = cat(gen, ":", d.where.line, ":");
-            if (text.compare(0, head.size(), head) == 0) text.replace(0, head.size(), cat(file, ":", line, ":"));
-            Append(note, " (line ", d.where.line, " of ", gen, ")");
+        string note;
+        int cur = d.where.fileidx;
+        for (size_t hops = 0; hops < sources.size(); hops++) {
+            auto it = runsites.find(cur);
+            if (it == runsites.end()) break;
+            auto next = it->second.fileidx;
+            if (next < 0 || next >= (int)sources.size()) break;
+            Append(note, "\n  in the text emitted by the #run at ", sources[next].first, ":", it->second.line);
+            if (hops == 0 && file != string_view(gen)) {
+                auto head = cat(gen, ":", d.where.line, ":");
+                if (text.compare(0, head.size(), head) == 0) text.replace(0, head.size(), cat(file, ":", line, ":"));
+                Append(note, " (line ", d.where.line, " of ", gen, ")");
+            }
+            if (next == cur) break;
+            cur = next;
         }
         return text + note;
     }
@@ -4257,6 +4284,7 @@ struct Ast {
         string host_arch = arch;
         bool debug = false;
         bool release = false;
+        string mode = "run"; // BUILD_MODE: "run" | "build" | "test" | "sim" | "check"
     } target;
 
     TypeExpr *NewConstValType(Node *val, TypeExpr *valtype, Line l) {

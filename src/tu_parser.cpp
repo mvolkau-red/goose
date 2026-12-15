@@ -23,6 +23,17 @@ vector<Import> ParseFileTop(Ast &ast, const string &filename, const string &sour
     return std::move(parser.imports);
 }
 
+Node *ParseStandaloneExpr(Ast &ast, const string &src) {
+    auto saved = std::make_unique<string>(src);
+    int fidx = (int)ast.sources.size();
+    ast.sources.emplace_back("<note-eval>", std::move(saved));
+    Parser p(ast, ast.sources[fidx].first, *ast.sources[fidx].second, fidx);
+    try {
+        Node *e = p.ParseExpr();
+        return (e && p.lex.tok == T_EOF) ? e : nullptr;
+    } catch (...) { return nullptr; }
+}
+
 // Phase 29B: Lexical interface hash + top-level function body byte spans.
 // Hashes every token outside top-level function `{ ... }` bodies so any edit to
 // imports, types, globals, notes, directives, or signatures invalidates cleanly.
@@ -38,18 +49,22 @@ uint64_t ScanFileInterface(const string &source, const string &filename, vector<
         Lexer lex(filename, source.c_str(), 0);
         int depth = 0, pdepth = 0, bdepth = 0;
         bool in_fn_sig = false;
+        bool in_contract = false;
         bool seen_params = false;
         string cur_fn;
         bool expect_fn_name = false;
+        TType prev_tok = T_EOF;
         while (lex.tok != T_EOF) {
             TType tok = lex.tok;
             string_view attr = lex.attr;
             if (depth == 0 && pdepth == 0 && bdepth == 0 && tok == T_FN) {
                 in_fn_sig = true;
+                in_contract = false;
                 seen_params = false;
                 expect_fn_name = true;
                 cur_fn.clear();
                 mix((uint64_t)tok);
+                prev_tok = tok;
                 lex.Next();
                 continue;
             }
@@ -57,14 +72,15 @@ uint64_t ScanFileInterface(const string &source, const string &filename, vector<
                 if (tok == T_IDENT) cur_fn.assign(attr.data(), attr.size());
                 expect_fn_name = false;
             }
-            // Contract clauses (`requires`/`ensures`) may contain struct-literal braces and require full lowering:
-            // hash them as part of the interface so edits there trigger a sound full rebuild.
+            // Contract clauses (`requires`/`ensures`) are hashed into the interface so any edit to a
+            // contract triggers a full rebuild, while body-only edits stay incremental (`ApplyFnContractChecks`).
             if (depth == 0 && pdepth == 0 && bdepth == 0 && in_fn_sig && seen_params &&
                 tok == T_IDENT && (attr == "requires" || attr == "ensures")) {
-                in_fn_sig = false;
-                cur_fn.clear();
+                in_contract = true;
             }
+            if (in_contract && (tok == T_IF || tok == T_MATCH)) return 0;
             if (depth == 0 && pdepth == 0 && bdepth == 0 && in_fn_sig && seen_params && tok == T_LCURLY) {
+                if (in_contract && prev_tok == T_DOT) return 0; // Anonymous struct literal `.{` in contract -> full rebuild.
                 // Skip tokens inside top-level function body, recording exact `{`..`}` byte span.
                 size_t open_off = (size_t)(attr.data() - source.data());
                 mix((uint64_t)T_LCURLY);
@@ -79,14 +95,27 @@ uint64_t ScanFileInterface(const string &source, const string &filename, vector<
                     }
                     lex.Next();
                 }
+                if (in_contract) {
+                    bool ok_after = lex.tok == T_EOF || lex.tok == T_RCURLY || lex.tok == T_SEMI ||
+                                    lex.tok == T_AT || lex.tok == T_HASH || lex.tok == T_FN ||
+                                    lex.tok == T_STRUCT || lex.tok == T_ENUM || lex.tok == T_TYPE ||
+                                    lex.tok == T_LET || lex.tok == T_VAR || lex.tok == T_CONST ||
+                                    lex.tok == T_IMPORT || lex.tok == T_NAMESPACE || lex.tok == T_EXTERN ||
+                                    lex.tok == T_EXPORT || lex.tok == T_THREADFN || lex.tok == T_SIMD ||
+                                    (lex.tok == T_IDENT && lex.attr != "requires" && lex.attr != "ensures");
+                    if (!ok_after) return 0; // Struct literal or non-body brace inside contract -> safe full rebuild.
+                }
                 if (body_depth == 0) spans.push_back({ cur_fn, open_off, close_off });
                 in_fn_sig = false;
+                in_contract = false;
                 seen_params = false;
                 cur_fn.clear();
+                prev_tok = T_RCURLY;
                 continue;
             }
             if (depth == 0 && pdepth == 0 && bdepth == 0 && in_fn_sig && (tok == T_SEMI || tok == T_ASSIGN)) {
                 in_fn_sig = false;
+                in_contract = false;
                 seen_params = false;
                 cur_fn.clear();
             }
@@ -100,6 +129,7 @@ uint64_t ScanFileInterface(const string &source, const string &filename, vector<
             else if (tok == T_RCURLY && depth > 0) depth--;
             mix((uint64_t)tok);
             mix_sv(attr);
+            prev_tok = tok;
             lex.Next();
         }
         return h ? h : 1;
@@ -124,6 +154,24 @@ Block *ParseFnBodyAt(Ast &ast, const string &filename, const string &sub_src, in
             if (na.fileidx == fileidx) parser.nsaliases[na.name] = na.target;
         blk = parser.ParseBlockExpr("function body");
         if (blk && parser.lex.tok != T_EOF) parser.Error("unexpected trailing tokens after function body");
+        if (blk && ast.errors.size() == err_before) {
+            // Shift newly parsed body lines BEFORE ApplyFnContractChecks (whose `requires`/`ensures`/`olds`
+            // already hold absolute original file lines); skip already-absolute `EnsureReturn` checks.
+            int delta = start_line - 1;
+            if (delta > 0) {
+                for (size_t i = first_type; i < ast.alltypes.size(); i++)
+                    if (ast.alltypes[i]->line.fileidx == fileidx) ast.alltypes[i]->line.line += delta;
+                function<void(Node *)> shift = [&](Node *x) {
+                    if (!x) return;
+                    if (auto ie = Is<IfExpr>(x); ie && ie->contract != 0) return;
+                    if (x->line.fileidx == fileidx) x->line.line += delta;
+                    if (x->end.fileidx == fileidx) x->end.line += delta;
+                    x->Children(shift);
+                };
+                shift(blk);
+            }
+            parser.ApplyFnContractChecks(sf, blk);
+        }
     } catch (CompileError &e) {
         if (!e.diags.empty()) {
             for (auto &d : e.diags) ast.Report(d);
@@ -136,19 +184,6 @@ Block *ParseFnBodyAt(Ast &ast, const string &filename, const string &sub_src, in
         return nullptr;
     }
     if (!blk || ast.errors.size() > err_before) return nullptr;
-    // Shift line numbers in the newly parsed block & types back to original file lines.
-    int delta = start_line - 1;
-    if (delta > 0) {
-        for (size_t i = first_type; i < ast.alltypes.size(); i++)
-            if (ast.alltypes[i]->line.fileidx == fileidx) ast.alltypes[i]->line.line += delta;
-        function<void(Node *)> shift = [&](Node *x) {
-            if (!x) return;
-            if (x->line.fileidx == fileidx) x->line.line += delta;
-            if (x->end.fileidx == fileidx) x->end.line += delta;
-            x->Children(shift);
-        };
-        shift(blk);
-    }
     ResolveTypeNames(ast, first_type);
     if (ast.errors.size() > err_before) return nullptr;
     return blk;

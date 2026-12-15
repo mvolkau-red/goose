@@ -680,7 +680,7 @@ fn find_fn_loc(pool: const u8[:], fns: const DeclFn[:], locs: const FnLocRow[:],
 fn emit_report_badge(model_qname: const u8[:], rep: const VerifyReport&) {
     var b: u8[>..] = [];
     if rep.ok {
-        format(b, "✓ @spec ", rep.states, " exact states (depth ", rep.max_depth, ")");
+        format(b, "@spec ", rep.states, " exact states (depth ", rep.max_depth, ")");
     } else {
         format(b, "⚠ @spec FAIL: ", rep.failed_name[..]);
     }
@@ -750,6 +750,12 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
         if enable_hooks && r.val.hook.len > 0 {
             ct_wrap_fn(r.owner, "", r.val.hook);
         }
-        ct_badge_sym(r.owner, str("✓ refines ", r.val.target)[..]);
+        if r.val.req.len > 0 || r.val.ens.len > 0 {
+            ct_badge_sym(r.owner, str("refines ", r.val.target, " (contract)")[..]);
+        } else if enable_hooks && r.val.hook.len > 0 {
+            ct_badge_sym(r.owner, str("refines ", r.val.target, " (hook)")[..]);
+        } else {
+            ct_badge_sym(r.owner, str("refines ", r.val.target, " (declared)")[..]);
+        }
     }
 }

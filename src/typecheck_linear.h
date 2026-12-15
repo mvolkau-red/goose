@@ -141,7 +141,13 @@ GOOSE_IMPL void TypeCheck::TrackLinear(VarDef *vd) {
 // A sealed field is written by the file that declares its struct and by
 // `trusted fn`s, read by all (docs/design/ownership.md, "Fork changes").
 GOOSE_IMPL bool TypeCheck::MayWriteFields(const SStruct *st, const Node *at) {
-    return at->line.fileidx == st->line.fileidx || InTrusted();
+    int orig = ast.OriginFileOf(at->line.fileidx);
+    if (orig != at->line.fileidx) {
+        SFunction *cf = nullptr;
+        for (auto i = frames.size(); i-- > 0;) if (frames[i].sf) { cf = frames[i].sf; break; }
+        return orig == st->line.fileidx && (!cf || cf->line.fileidx == st->line.fileidx);
+    }
+    return orig == st->line.fileidx || InTrusted();
 }
 
 // The error for a write the checker found the path read-only for: a sealed

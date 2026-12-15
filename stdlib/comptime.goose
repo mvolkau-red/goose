@@ -43,22 +43,22 @@ fn checkpoint_dir() -> u8[>..] {
 // where no compiler runs the program, and asking for any of it makes the run depend on the
 // declarations, as `decls` does.
 struct DeclStr { off: i64, len: i64 }
-struct DeclStruct { name: DeclStr }
+struct DeclStruct { name: DeclStr, file: DeclStr, line: i64 }
 // The field of a struct, or of an enum's variant (`owner` is `Enum.Variant`).
-struct DeclField { owner: DeclStr, name: DeclStr, ty: DeclStr }
+struct DeclField { owner: DeclStr, name: DeclStr, ty: DeclStr, file: DeclStr, line: i64 }
 struct DeclEnum { name: DeclStr }
 struct DeclVariant { owner: DeclStr, name: DeclStr }
 struct DeclAlias { name: DeclStr, target: DeclStr }
 // `kind`: 0 for `let`, 1 for `var`, 2 for `const`.
 struct DeclGlobal { kind: i64, name: DeclStr, ty: DeclStr }
 // `flags`: the DECL_* bits.
-struct DeclFn { name: DeclStr, flags: i64 }
+struct DeclFn { name: DeclStr, flags: i64, file: DeclStr, line: i64 }
 struct DeclParam { fn_: i64, name: DeclStr, ty: DeclStr, isvar: i64 }
 struct DeclRet { fn_: i64, ty: DeclStr }
 // `ensures`: 0 for a `requires` clause, 1 for an `ensures` clause.
 struct DeclClause { fn_: i64, ensures: i64, text: DeclStr }
 // Declaration/field `#note` / `@note` metadata (`owner` is `qname` or `Struct.field`).
-struct DeclNote { owner: DeclStr, name: DeclStr, args: DeclStr }
+struct DeclNote { owner: DeclStr, name: DeclStr, args: DeclStr, file: DeclStr, line: i64 }
 
 // Deterministic unique identifier generator per compile-time run (`__gs_<prefix>_<n>`).
 var gs_gensym_counter: i64 = 0;
@@ -104,6 +104,15 @@ fn decl_params() -> DeclParam[>..] { return decl_rows<DeclParam>(8); }
 fn decl_rets() -> DeclRet[>..] { return decl_rows<DeclRet>(9); }
 fn decl_clauses() -> DeclClause[>..] { return decl_rows<DeclClause>(10); }
 fn decl_notes() -> DeclNote[>..] { return decl_rows<DeclNote>(11); }
+
+fn decl_notes_by(pool: const u8[:], name: const u8[:]) -> DeclNote[>..] {
+    let all = decl_notes();
+    var out: DeclNote[>..] = [];
+    for n in all {
+        if decl_str(pool, n.name) == name { out.push(n); }
+    }
+    return out;
+}
 
 // Stage 1 lazy post-Purity flat SoA reflection tables (available in `#check #run`).
 struct CallEdgeRow { caller: i64, callee: i64, file: DeclStr, line: i64, discarded: i64 }
@@ -273,6 +282,25 @@ fn ct_escape_quoted(s: const u8[:], out: u8[>..]&) {
         else if c == '$' && i + 1 < s.len && s[i + 1] == '{' { out.append("$$"); }
         else { out.push(c); }
     }
+}
+
+// Emits a sanitized `//#line <line> "<file>"` directive for code generators (normalizes `\` -> `/`,
+// skips empty/`<unknown>`/`line <= 0` or paths containing `"`, `\n`, `\r`).
+fn emit_line_dir(out: u8[>..]&, file: const u8[:], line: i64) {
+    if file.len == 0 || line <= 0 || file == "<unknown>" { return; }
+    for b in file {
+        if b == '"' || b == '\n' || b == '\r' { return; }
+    }
+    format(out, "//#line ", line, " \"");
+    for b in file {
+        out.push(if b == '\\' { '/' } else { b });
+    }
+    out.append("\"\n");
+}
+
+// Resets subsequent generated lines back to the emitted file's own location.
+fn emit_line_reset(out: u8[>..]&) {
+    out.append("//#line 0 \"\"\n");
 }
 
 fn emit_diag_cmd(kind: const u8[:], file: const u8[:], line: i64, msg: const u8[:]) {

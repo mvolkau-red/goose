@@ -5,7 +5,7 @@
 //
 // Usage:
 //   gfork_node --port 19101 --data .work/node1.img --dir .work --shards 4 --durability quorum|volatile
-import std, os, fs, sim, storage_sim, gfork_core, gfork_kv, gfork_wire, tcp, spec; // spec: @spec::model notes in gfork_core
+import std, os, fs, sim, storage_sim, gfork_core, gfork_kv, gfork_wire, tcp;
 
 root struct NodeConfig {
     host:       u8[>..] = [],

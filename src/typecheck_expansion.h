@@ -95,6 +95,7 @@ GOOSE_IMPL Node *TypeCheck::LookupTargetConst(string_view name, Line l) {
     if (name == "HOST_ARCH") return ast.New<StrLit>(l, ast.target.host_arch);
     if (name == "BUILD_DEBUG") return ast.New<BoolLit>(l, ast.target.debug);
     if (name == "BUILD_RELEASE") return ast.New<BoolLit>(l, ast.target.release);
+    if (name == "BUILD_MODE") return ast.New<StrLit>(l, ast.target.mode);
     return nullptr;
 }
 

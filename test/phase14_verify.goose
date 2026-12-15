@@ -2,7 +2,7 @@
 //   1. SWAR HTTP/1.1 parser, headers, keep-alive, URL decode, query & route params
 //   2. HTTP/2 binary framing, HPACK static+dynamic table roundtrip, & H2Conn flow-control invariants
 //   3. Vendored SQLite 3.49.1 STRICT tables, prepared stmt cache, WAL multi-reader + group-commit
-//      writer actor (`sqlite::writer_actor`), verified against `stdlib/linearizability.goose`!
+//      writer actor (`sqlite::writer_actor`), verified against `stdlib/linearize.goose`!
 //   4. Live `packages/http_io` + `coro fn` loopback HTTP/1.1 server (GET /plaintext + POST /echo)
 import std;
 import os;
@@ -11,14 +11,17 @@ import http;
 import http_io;
 import tcp;
 import sqlite;
-import linearizability;
+import linearize;
 import test;
 
 // ---- Linearizability reference model for SQLite key-value counter (kind 0=READ, 1=SET) ----
-pure fn kv_step(st: i64, kind: i64, arg: i64) -> linearizability::StepResult<i64> {
-    if kind == 0 { return linearizability::StepResult<i64> { next: st, ret: st, ok: true }; }
-    return linearizability::StepResult<i64> { next: arg, ret: arg, ok: true };
+struct KvOp { kind: i64, arg: i64 }
+pure fn kv_step(st: i64, op: KvOp) -> linearize::StepRes<i64, i64> {
+    if op.kind == 0 { return linearize::StepRes<i64, i64> { next: st, res: st, ok: true }; }
+    return linearize::StepRes<i64, i64> { next: op.arg, res: op.arg, ok: true };
 }
+pure fn kv_eq(a: i64, b: i64) -> bool { return a == b; }
+pure fn kv_hash(st: i64) -> u64 { return hash_mix(st as! u64); }
 
 fn test_http1_and_routes(t: test::Suite&) {
     var req = http::Req { .. };
@@ -109,7 +112,7 @@ fn test_sqlite_wal_and_linearizability(t: test::Suite&) {
     test::check(t, "sqlite_wal_readonly_open", rdb != 0);
 
     // Submit 8 burst writes simultaneously so the writer actor group-commits them in a batch!
-    var hist = linearizability::History { .. };
+    var hist = linearize::History<KvOp, i64> { .. };
     var t_clk: i64 = 0;
     for k in 1..9 {
         let _ = mput(writer, sqlite::WriteOp {
@@ -125,7 +128,7 @@ fn test_sqlite_wal_and_linearizability(t: test::Suite&) {
         if !ack.ok { all_acked = false; }
         if ack.batch_size > max_batch { max_batch = ack.batch_size; }
         // Record overlapping burst interval [0..10] for all 8 writes
-        linearizability::record(hist, ack.tag, 1, ack.tag * 10, ack.tag * 10, 0, 10);
+        linearize::record(hist, ack.tag, 0, 10, KvOp { kind: 1, arg: ack.tag * 10 }, ack.tag * 10);
     }
     test::check(t, "sqlite_writer_all_acked", all_acked);
     print("  [sqlite] group-commit max batch_size = ", max_batch);
@@ -138,12 +141,12 @@ fn test_sqlite_wal_and_linearizability(t: test::Suite&) {
     sqlite::col_text(st, 1, lbl);
     test::eq_i64(t, "sqlite_wal_final_val", final_v, 80);
     test::eq_str(t, "sqlite_wal_final_label", lbl, "batched");
-    linearizability::record(hist, 99, 0, 0, final_v, 11, 12);
+    linearize::record(hist, 99, 11, 12, KvOp { kind: 0, arg: 0 }, final_v);
 
     // Verify linearizability of the concurrent burst + WAL read!
     var order: i64[>..] = [];
     test::check(t, "sqlite_wal_history_linearizable",
-                linearizability::check(hist, 0, order, kv_step));
+                linearize::check(hist, 0, order, kv_step, kv_eq, kv_hash).linearizable);
 
     sqlite::close(rdb);
     sqlite::stop_writer(writer);

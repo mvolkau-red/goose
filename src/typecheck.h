@@ -3519,7 +3519,7 @@ struct TypeCheck {
             sp->stale = false;
         };
 
-        sp->body = new_body;
+        sp->body = static_cast<Block *>(new_body->Clone(ast));
         sp->params.clear();
         sp->record = FnRecord {};
         sp->needs.clear();

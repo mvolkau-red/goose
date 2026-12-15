@@ -8,7 +8,7 @@
 //   6. `stdlib/elle.goose` Strict-1SR + fresh-instance crash/recover + BLAKE3 incremental snapshots + PITR `restore_until` (incl. negatives)
 //   7. Reactive WAL Watch (`SubRing` wired, >16-key overflow, `min_retained_lsn` resync, cursor monotonicity/`max_lag_ms`),
 //      unpinned `snap_as_of`, and `@spec` formal verification (`gfork_hybrid_log` + `gfork_watch`)
-import std, os, fs, proc, test, json, sim, storage_sim, blake3, trace_ir, config, elle, gfork_core, spec;
+import std, os, fs, proc, test, json, sim, storage_sim, blake3, trace_ir, config, elle, gfork_core, spec, specs.gfork_core_spec;
 
 fn make_b3_pattern(n: i64) -> u8[>..] {
     var buf: u8[>..] = [];
@@ -80,7 +80,7 @@ fn main() {
 namespace app_a;
 import std;
 
-@config
+#config
 struct NodeCfg {
     port:        i64     = 8080,
     workers:     i64     = 4,
@@ -90,7 +90,7 @@ struct NodeCfg {
     node_name:   u8[>..] = [],
 }
 
-// Sealed runtime config constructed from untrusted `@config` draft with invariant check.
+// Sealed runtime config constructed from untrusted `#config` draft with invariant check.
 sealed struct ValidNodeCfg invariant self.port >= 1024 && self.workers >= 1 {
     port:    i64 = 8080,
     workers: i64 = 4,
@@ -110,7 +110,7 @@ namespace app_b;
 import std;
 
 // Same short name `NodeCfg` in another namespace -> M4 qualifies `load_app_a_NodeCfg` & `load_app_b_NodeCfg`!
-@config
+#config
 struct NodeCfg {
     retries: i64 = 3,
 }
@@ -122,7 +122,7 @@ struct NodeCfg {
 #import checks;
 import std, config, mod_a, mod_b;
 
-// M1: whole-program `#insert` sees `@config` structs across BOTH `mod_a` and `mod_b`!
+// M1: whole-program `#insert` sees `#config` structs across BOTH `mod_a` and `mod_b`!
 #insert(whole_program) #run config::emit_configs();
 
 @sim
@@ -826,9 +826,9 @@ fn main() { let _ = bad_ior_step(); }
                     got_cur && cur_iok && cur_v[..] == "v2_new");
 
         var hl_rep = spec::VerifyReport {};
-        gfork_core::verify_hybrid_log_spec(hl_rep);
+        gfork_core_spec::verify_hybrid_log_spec(hl_rep);
         var wm_rep = spec::VerifyReport {};
-        gfork_core::verify_watch_spec(wm_rep);
+        gfork_core_spec::verify_watch_spec(wm_rep);
         print("  [@spec gfork_hybrid_log: ok=", hl_rep.ok, " states=", hl_rep.states,
               " transitions=", hl_rep.transitions, "]\n");
         print("  [@spec gfork_watch: ok=", wm_rep.ok, " states=", wm_rep.states,

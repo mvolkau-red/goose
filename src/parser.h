@@ -356,6 +356,7 @@ struct Parser {
             if (id->name == "HOST_ARCH") return { ParseConstVal::STR, false, 0, false, ast.target.host_arch };
             if (id->name == "BUILD_DEBUG") return { ParseConstVal::BOOL, ast.target.debug, 0, false, {} };
             if (id->name == "BUILD_RELEASE") return { ParseConstVal::BOOL, ast.target.release, 0, false, {} };
+            if (id->name == "BUILD_MODE") return { ParseConstVal::STR, false, 0, false, ast.target.mode };
             if (auto g = ast.LookupGlobal(id->name, id->ns); g && !g->isvar && g->inits.size() == 1)
                 return EvalParseConstNode(g->inits[0], depth + 1);
             return {};
@@ -414,7 +415,7 @@ struct Parser {
     bool EvalParseConstCond(Node *cond) {
         auto v = EvalParseConstNode(cond);
         if (v.kind != ParseConstVal::BOOL)
-            Error("file/struct const if condition must evaluate to a bool constant (TARGET_OS, TARGET_ARCH, TARGET_PTR_BITS, HOST_*, BUILD_DEBUG, BUILD_RELEASE, or file consts)");
+            Error("file/struct const if condition must evaluate to a bool constant (TARGET_OS, TARGET_ARCH, TARGET_PTR_BITS, HOST_*, BUILD_DEBUG, BUILD_RELEASE, BUILD_MODE, or file consts)");
         return v.b;
     }
 
@@ -1619,14 +1620,26 @@ struct Parser {
         return next.tok == T_TAGSTR;
     }
 
-    // `insert # run` after the first `#`. When `whole_program` is non-null, also accepts `#insert(whole_program) #run`.
-    void ExpectInsertRun(bool *whole_program = nullptr) {
+    // `insert # run` after the first `#`. When `whole_program` is non-null, also accepts
+    // `#insert(whole_program)` and `#insert(whole_program, produce|assemble)`.
+    void ExpectInsertRun(bool *whole_program = nullptr, int *phase_out = nullptr) {
         if (!AtWord("insert")) Error("expected #insert #run expression; #import module; or #import_file \"path\" as name; after #");
         lex.Next();
         if (IsNext(T_LPAREN)) {
             if (!whole_program) Error("#insert(whole_program) is only valid at file scope");
             if (!AtWord("whole_program")) Error("expected `whole_program` in #insert(...)");
             lex.Next();
+            if (IsNext(T_COMMA)) {
+                if (AtWord("produce")) {
+                    lex.Next();
+                    if (phase_out) *phase_out = 0;
+                } else if (AtWord("assemble")) {
+                    lex.Next();
+                    if (phase_out) *phase_out = 1;
+                } else {
+                    Error("expected `produce` or `assemble` after comma in #insert(whole_program, ...)");
+                }
+            }
             Expect(T_RPAREN, "#insert(whole_program)");
             *whole_program = true;
         }
@@ -1777,12 +1790,13 @@ struct Parser {
         if (!notes.empty()) Error("cannot attach notes to #insert / tagged directive");
         Ast::ComptimeRequest rq;
         bool whole_program = false;
+        int wp_phase = 0;
         if (lex.tok == T_TAGSTR) {
             rq = MakeTaggedRequest(line, lex.stag, lex.sval);
             lex.Next();
             IsNext(T_SEMI);
         } else {
-            ExpectInsertRun(&whole_program);
+            ExpectInsertRun(&whole_program, &wp_phase);
             rq = ParseRunToSemi(line);
         }
         if (whole_program) {
@@ -1791,7 +1805,7 @@ struct Parser {
             if (!ast.comptime) return;
             PopulateRequest(rq);
             int pkg = (fileidx >= 0 && fileidx < (int)ast.filepkg.size()) ? ast.filepkg[fileidx] : 0;
-            ast.whole_program_inserts.push_back({ std::move(rq), pkg, filens, nsaliases });
+            ast.whole_program_inserts.push_back({ std::move(rq), pkg, filens, nsaliases, wp_phase });
             return;
         }
         string name, text;
@@ -2634,44 +2648,7 @@ struct Parser {
             }
             // The contract as checks (C1): requires at entry, ensures at the end of the body
             // (each `return` is wrapped where it is parsed).
-            if (!sf->requires_.empty()) {
-                vector<Node *> pre;
-                PushChecks(pre, sf->requires_, sf->requires_src, "requires");
-                sf->body->stmts.insert(sf->body->stmts.begin(), pre.begin(), pre.end());
-            }
-            // Stage 32D: Prepend synthetic irrefutable destructuring headers BEFORE `requires`
-            // so contract clauses can name destructured parameter bindings (`requires r > 0`).
-            size_t nhdrs = 0;
-            if (sf->body) {
-                vector<Node *> hdrs;
-                for (auto &pm : sf->params) {
-                    if (!pm.pat) continue;
-                    auto vd = New<VarDecl>(pm.line, pm.isvar);
-                    vd->pat = pm.pat;
-                    vd->byref = pm.pat_byref;
-                    vd->synthetic_header = true;
-                    vd->ns = curns;
-                    vd->inits.push_back(Finish(New<Ident>(pm.line, pm.name, curns)));
-                    hdrs.push_back(Finish(vd));
-                }
-                nhdrs = hdrs.size();
-                if (!hdrs.empty())
-                    sf->body->stmts.insert(sf->body->stmts.begin(), hdrs.begin(), hdrs.end());
-            }
-            if (!sf->olds.empty()) {   // after the requires: an operand may need them to be defined
-                vector<Node *> snaps;
-                for (size_t k = 0; k < sf->olds.size(); k++) {
-                    auto d = New<VarDecl>(sf->olds[k]->line, false);
-                    d->names.push_back(ast.Intern(cat("__old", k)));
-                    d->inits.push_back(sf->olds[k]);
-                    snaps.push_back(d);
-                }
-                sf->body->stmts.insert(sf->body->stmts.begin() + nhdrs + sf->requires_.size(), snaps.begin(), snaps.end());
-            }
-            if (!sf->ensures_.empty()) {
-                if (sf->body->tail) sf->body->tail = EnsureResult(sf->body->tail);
-                else if (sf->rets.empty()) PushEnsures(sf->body->stmts);
-            }
+            ApplyFnContractChecks(sf, sf->body);
         }
         sf->end = PrevEnd();
         if (sf->iscoro && !sf->brokensig) DeclareFrame(sf);
@@ -5440,14 +5417,58 @@ struct Parser {
         auto ife = Finish(New<IfExpr>(line, cond, rest, elseb));
         if (rest->tail) b->tail = ife; else b->stmts.push_back(ife);
     }
+
+    // Shared lowering of destructuring headers, `requires`, `old(...)` snapshots, and tail/void `ensures`
+    // (used by both full `ParseFn` and `ResidentDevSession`'s incremental `ParseFnBodyAt`).
+    void ApplyFnContractChecks(SFunction *sf, Block *body) {
+        if (!sf || !body) return;
+        if (!sf->requires_.empty()) {
+            vector<Node *> pre;
+            PushChecks(pre, sf->requires_, sf->requires_src, "requires");
+            body->stmts.insert(body->stmts.begin(), pre.begin(), pre.end());
+        }
+        size_t nhdrs = 0;
+        {
+            vector<Node *> hdrs;
+            for (auto &pm : sf->params) {
+                if (!pm.pat) continue;
+                auto vd = New<VarDecl>(pm.line, pm.isvar);
+                vd->pat = pm.pat;
+                vd->byref = pm.pat_byref;
+                vd->synthetic_header = true;
+                vd->ns = curns;
+                vd->inits.push_back(Finish(New<Ident>(pm.line, pm.name, curns)));
+                hdrs.push_back(Finish(vd));
+            }
+            nhdrs = hdrs.size();
+            if (!hdrs.empty())
+                body->stmts.insert(body->stmts.begin(), hdrs.begin(), hdrs.end());
+        }
+        if (!sf->olds.empty()) {
+            vector<Node *> snaps;
+            for (size_t k = 0; k < sf->olds.size(); k++) {
+                auto d = New<VarDecl>(sf->olds[k]->line, false);
+                d->names.push_back(ast.Intern(cat("__old", k)));
+                d->inits.push_back(sf->olds[k]->Clone(ast));
+                snaps.push_back(d);
+            }
+            body->stmts.insert(body->stmts.begin() + nhdrs + sf->requires_.size(), snaps.begin(), snaps.end());
+        }
+        if (!sf->ensures_.empty()) {
+            if (body->tail) body->tail = EnsureResult(body->tail);
+            else if (sf->rets.empty()) PushEnsures(body->stmts);
+        }
+    }
 };
 
 // Creates a synthetic source entry and Parser configured for parsing snippets inside `sf`.
-inline Parser MakeSnippetParser(Ast &ast, SFunction *sf, string tag, string code) {
+inline Parser MakeSnippetParser(Ast &ast, SFunction *sf, string tag, string code,
+                                int origin_fileidx = -1) {
     auto saved = std::make_unique<string>(std::move(code));
     int fidx = (int)ast.sources.size();
     ast.sources.emplace_back(cat("<", tag, ":", sf->qname, ">"), std::move(saved));
     if (ast.filepkg.size() < ast.sources.size()) ast.filepkg.push_back(0);
+    if (origin_fileidx >= 0) ast.snippet_origin[fidx] = origin_fileidx;
     Parser p(ast, ast.sources[fidx].first, *ast.sources[fidx].second, fidx);
     p.curfn = sf;
     p.curns = sf->ns;
@@ -5549,15 +5570,17 @@ inline bool WrapFnExits(Ast &ast, SFunction *sf, EmitStmts &&emit_stmts, MakeTmp
     return true;
 }
 
-GOOSE_IMPL bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string &expr) {
+GOOSE_IMPL bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string &expr,
+                                     int origin_fileidx) {
     if (!sf || !sf->body || sf->isextern) return false;
-    auto p = MakeSnippetParser(ast, sf, "check-contract", expr);
+    if (sf->trusted && origin_fileidx >= 0 && origin_fileidx != sf->line.fileidx) return false;
+    auto p = MakeSnippetParser(ast, sf, "check-contract", expr, origin_fileidx);
     auto old_count = sf->olds.size();
     p.oldsink = is_ensures ? &sf->olds : nullptr;
     Node *clause = nullptr;
     try { clause = p.ParseExpr(); } catch (...) { return false; }
     p.oldsink = nullptr;
-    if (!clause) return false;
+    if (!clause || p.lex.tok != T_EOF) return false;
     auto text = ast.Intern(expr);
     auto emit_check = [&](vector<Node *> &out, const char *kind) -> bool {
         vector<Node *> one = { clause };
@@ -5598,7 +5621,8 @@ GOOSE_IMPL bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, c
 // `ensures_` pollution). Rejects mutable ref/slice/linear/var/generic/void/self-ref targets
 // and validates `ref_name` strictly as a qualified identifier before touching the AST.
 // Note: float `NaN == NaN` evaluates to false, so float targets returning NaN need custom checks.
-GOOSE_IMPL bool InjectShadowWrapper(Ast &ast, SFunction *sf, const string &ref_name) {
+GOOSE_IMPL bool InjectShadowWrapper(Ast &ast, SFunction *sf, const string &ref_name,
+                                    int origin_fileidx) {
     if (!sf || sf->rets.empty() || !sf->generics.empty() || ref_name.empty())
         return false;
     if (sf->iscoro || sf->isthread || sf->isnested) return false;
@@ -5671,7 +5695,7 @@ GOOSE_IMPL bool InjectShadowWrapper(Ast &ast, SFunction *sf, const string &ref_n
                           "    return ", gvars, ";\n"
                           "}");
     // Parse wrapper body FIRST before mutating AST or registering `raw`.
-    auto p = MakeSnippetParser(ast, sf, "shadow-wrap", body_src);
+    auto p = MakeSnippetParser(ast, sf, "shadow-wrap", body_src, origin_fileidx);
     Block *blk = nullptr;
     try { blk = p.ParseBlockExpr("shadow-wrap"); } catch (...) { return false; }
     if (!blk) return false;
@@ -5717,11 +5741,12 @@ GOOSE_IMPL bool InjectShadowWrapper(Ast &ast, SFunction *sf, const string &ref_n
 }
 
 GOOSE_IMPL bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code,
-                                 const string &after_code) {
+                                 const string &after_code, int origin_fileidx) {
     if (!sf || !sf->body || sf->isextern) return false;
+    if (sf->trusted && origin_fileidx >= 0 && origin_fileidx != sf->line.fileidx) return false;
     auto parse_stmts = [&](const string &code, vector<Node *> &out) -> bool {
         if (code.empty()) return true;
-        auto p = MakeSnippetParser(ast, sf, "instrument", cat("{\n", code, "\n}"));
+        auto p = MakeSnippetParser(ast, sf, "instrument", cat("{\n", code, "\n}"), origin_fileidx);
         Block *blk = nullptr;
         try { blk = p.ParseBlockExpr("instrument"); } catch (...) { return false; }
         if (!blk) return false;
@@ -5745,11 +5770,10 @@ GOOSE_IMPL bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_c
         sf->body->stmts.insert(sf->body->stmts.begin() + at, pre.begin(), pre.end());
     }
     if (!after_code.empty()) {
-        int ret_id = 0;
         return WrapFnExits(
             ast, sf,
             [&](vector<Node *> &out) { return parse_stmts(after_code, out); },
-            [&]() { return ast.Intern(cat("__gs_wrap_ret_", ret_id++)); },
+            [&]() { return ast.Intern(cat("__gs_wrap_ret_", ast.wrap_uid++)); },
             /*skip_trailing_ret_fallthrough=*/true);
     }
     return true;

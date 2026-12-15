@@ -9,7 +9,7 @@
 //   8. Cross-shard Durable-Intent 2PC: normal commit, lock-conflict abort, crash-recovery commit & abort
 //   9. Total-Cluster-Annihilation PITR DR: positive restore (0 lost acked writes) + fail-closed tamper rejection
 //  10. Pipelined `#bits` binary wire + RESP3 + `gfork_ckpt` crash-safe spill/checkpoint recovery
-import std, os, fs, sim, time, crc32, prof, ilp, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, gfork_wire, gfork_ckpt, spec;
+import std, os, fs, sim, time, crc32, prof, ilp, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, gfork_wire, gfork_ckpt, spec, specs.gfork_2pc_spec;
 #import checks;
 #check #run checks::verify_shadow_externs();
 
@@ -118,7 +118,7 @@ fn test_3_tier_c_shadow_verify() {
 
 fn test_4_spec_gfork_2pc() {
     var r: spec::VerifyReport = spec::VerifyReport { .. };
-    gfork_2pc::verify_2pc_spec(r);
+    gfork_2pc_spec::verify_2pc_spec(r);
     if !r.ok {
         print("FAIL gfork_2pc @spec: ", r.failed_kind, " ", r.failed_name, " ", r.detail, "\n");
     }

@@ -10,7 +10,8 @@ namespace goose {
 
 // In main.cpp.
 vector<string> StdlibDirs(const string &stdlibdir, const string &exe);
-void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe);
+void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
+                           map<string, string> *stale_fallback);
 void RunEditorChecks(Ast &ast, const Purity &purity, const vector<string> &stdlibdirs, const string &exe);
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
                   const string &exedir, const SourceProvider &sources);
@@ -39,6 +40,7 @@ struct Root {
     // The diagnostics the latest attempt gave each file it reached, by
     // URI, an empty list for one it found none in.
     map<string, vector<PublishedDiagnostic>> published;
+    map<string, string> last_good_inserts; // Last cached `#insert #run` text per site (prevents vanishing symbols mid-edit).
     bool dirty = true;
     chrono::steady_clock::time_point due;
 
@@ -338,7 +340,7 @@ struct Workspace {
                 // The parser and the checker go on past the errors they
                 // recover from, which the sink collects; the passes after
                 // the check want a program without any.
-                InstallEditorComptime(ast, stdlibdirs, exe);
+                InstallEditorComptime(ast, stdlibdirs, exe, &r.last_good_inserts);
                 ParseProgram(ast, r.path, stdlibdirs, DirOf(exe), sources);
                 ResolveTypeNames(ast);
                 an->parsed = true;
@@ -388,6 +390,14 @@ struct Workspace {
         r.dirty = false;
         r.files.clear();
         for (auto &[path, text] : ast.sources) r.files.insert(PathKey(path));
+        if (r.last_good_inserts.size() > 256) {
+            for (auto it = r.last_good_inserts.begin(); it != r.last_good_inserts.end(); ) {
+                auto hash = it->first.rfind('#');
+                string fkey = hash == string::npos ? it->first : PathKey(it->first.substr(0, hash));
+                if (!r.files.count(fkey)) it = r.last_good_inserts.erase(it);
+                else ++it;
+            }
+        }
         if (!an->indexed) an->IndexFiles();
         Publish(r, *an);
         if (an->parsed || !r.analysis) {

@@ -5,7 +5,7 @@
 //      acquire/release AtomicSnap<T>, 128B-aligned soa struct columns, large stack-aligned locals.
 //   2. Core Safety Bleed-Forwards: MonoNs vs WallSec + SimClock sub-second carry & ±60s skew,
 //      transitive holds_note<T, "secret"/"pii"> + automatic config::format_summary redaction.
-//   3. Opt-In stdlib/merkle_log.goose: RFC 6962 BLAKE3-256 MMR inclusion/consistency proofs,
+//   3. Opt-In packages/gfork_cluster/merkle_log.goose: RFC 6962 BLAKE3-256 MMR inclusion/consistency proofs,
 //      checkpoint-bound Dual Proof, 64B Signer seam, anchored compaction epochs, covered_lsn=0
 //      tail retention, and 10 adversarial tamper/fork/truncation/forged-empty-tail rejections.
 //   4. Non-tautological native @spec models `gfork_merkle` and `gfork_vsr` (0 violations/deadlocks).
@@ -20,7 +20,7 @@
 //   8. 5-Node Multi-VSR HA (2-node simultaneous isolation, lagging new primary DoViewChange sync,
 //      quorum=3 failover, 5-node convergence) + stdlib/prof.goose A/B baseline gate.
 
-import std, os, sim, time, crc32, blake3, config, checks, spec, prof, storage_sim, gfork_core, merkle_log, gfork_vsr, trace_ir;
+import std, os, sim, time, crc32, blake3, config, checks, spec, prof, storage_sim, gfork_core, merkle_log, gfork_vsr, trace_ir, specs.merkle_log_spec, specs.gfork_vsr_spec;
 
 #check #run checks::forbid_os_io_in_sim("", "sim");
 
@@ -218,7 +218,7 @@ fn test_time_and_holds_note() -> bool {
 }
 
 // ============================================================================
-// Test 3: stdlib/merkle_log.goose — MMR, Dual Proof, Signer Seam & 10 Attacks
+// Test 3: packages/gfork_cluster/merkle_log.goose — MMR, Dual Proof, Signer Seam & 10 Attacks
 // ============================================================================
 
 @sim
@@ -349,13 +349,13 @@ fn test_merkle_log_and_adversarial() -> bool {
 
 fn test_native_specs() -> bool {
     var rm: spec::VerifyReport = spec::VerifyReport { .. };
-    merkle_log::verify_merkle_spec(rm);
+    merkle_log_spec::verify_merkle_spec(rm);
     if !rm.ok {
         print("FAIL gfork_merkle @spec: ", rm.failed_kind, " ", rm.failed_name, " ", rm.detail);
         return false;
     }
     var rv: spec::VerifyReport = spec::VerifyReport { .. };
-    gfork_vsr::verify_vsr_spec(rv);
+    gfork_vsr_spec::verify_vsr_spec(rv);
     if !rv.ok {
         print("FAIL gfork_vsr @spec: ", rv.failed_kind, " ", rv.failed_name, " ", rv.detail);
         return false;
@@ -858,7 +858,7 @@ fn main() {
     assert(test_time_and_holds_note());
     print("PASS 2/8: Core safety bleed-forwards (MonoNs vs WallSec carry & ±60s skew, transitive holds_note redaction)");
     assert(test_merkle_log_and_adversarial());
-    print("PASS 3/8: stdlib/merkle_log.goose (RFC 6962 MMR + checkpoint-bound Dual Proof + 64B Signer + 10/10 attacks rejected)");
+    print("PASS 3/8: packages/gfork_cluster/merkle_log.goose (RFC 6962 MMR + checkpoint-bound Dual Proof + 64B Signer + 10/10 attacks rejected)");
     assert(test_native_specs());
     print("PASS 4/8: Non-tautological native @spec models (gfork_merkle & gfork_vsr: 0 violations, 0 deadlocks)");
     assert(test_vsr_3node_partition_and_view_change());

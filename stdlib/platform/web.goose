@@ -57,7 +57,7 @@ fn append_pat_lit(out: u8[>..]&, s: const u8[:]) {
 fn emit_router() {
     let pool = decl_pool();
     let rnotes = notes<web::Route>(pool);
-    let raw_notes = decl_notes();
+    let init_notes = decl_notes_by(pool, "init_db");
     let fns = decl_fns();
     let params = decl_params();
     var pcounts: i64[>..] = [];
@@ -94,11 +94,9 @@ fn emit_router() {
     }
 
     var init_db_fn: u8[>..] = [];
-    for n in raw_notes {
-        if decl_str(pool, n.name) == "init_db" {
-            init_db_fn.clear();
-            init_db_fn.append(decl_str(pool, n.owner));
-        }
+    for n in init_notes {
+        init_db_fn.clear();
+        init_db_fn.append(decl_str(pool, n.owner));
     }
 
     emit("#hot\nfn __web_dispatch(ctx: web_rt::Ctx&) {\n");
@@ -132,17 +130,32 @@ fn emit_router() {
             cur_sr += 1;
         } else {
             var nparams: i64 = -1;
+            var hfile: const u8[:] = pool[..0];
+            var hline: i64 = 0;
             for fi in 0..fns.len {
-                if decl_str(pool, fns[fi].name) == rn.owner { nparams = pcounts[fi]; break; }
+                if decl_str(pool, fns[fi].name) == rn.owner {
+                    nparams = pcounts[fi];
+                    hfile = decl_str(pool, fns[fi].file);
+                    hline = fns[fi].line;
+                    break;
+                }
             }
             if nparams != 1 && nparams != 3 {
                 abort(str("web platform: route handler ", rn.owner, " must take 1 (linear WebRes) or 3 (ctx, port, w) parameters, found ", nparams));
+            }
+            if hfile.len > 0 && hline > 0 {
+                bcode.push('\n');
+                emit_line_dir(bcode, hfile, hline);
             }
             bcode.append(rn.owner);
             if nparams == 1 {
                 bcode.append("(web_rt::open_res(ctx, port));");
             } else {
                 bcode.append("(ctx, port, ctx.wbuf);");
+            }
+            if hfile.len > 0 && hline > 0 {
+                bcode.push('\n');
+                emit_line_reset(bcode);
             }
         }
         let cpos = find_byte(rt.path, ':');

@@ -585,7 +585,7 @@ fn impl_inc(x: i64) -> i64 {
     return x + 1;
 }
 
-#check #run spec::check_annotations("✓ @spec 11 exact states");
+#check #run spec::check_annotations("@spec 11 exact states");
 
 fn main() {
     let v = impl_inc(3);

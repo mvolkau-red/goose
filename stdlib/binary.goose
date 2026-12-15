@@ -24,6 +24,28 @@ pure fn u16be(data: const u8[:], at: i64) -> u16 { byte_swap(u16le(data, at)) }
 pure fn u32be(data: const u8[:], at: i64) -> u32 { byte_swap(u32le(data, at)) }
 pure fn u64be(data: const u8[:], at: i64) -> u64 { byte_swap(u64le(data, at)) }
 
+// In-place little-endian stores at an offset the caller has checked.
+inline fn put_u16le(dst: u8[:], off: i64, v: u16) {
+    dst[off] = v as! u8;
+    dst[off + 1] = (v >> 8) as! u8;
+}
+inline fn put_u32le(dst: u8[:], off: i64, v: u32) {
+    dst[off] = v as! u8;
+    dst[off + 1] = (v >> 8) as! u8;
+    dst[off + 2] = (v >> 16) as! u8;
+    dst[off + 3] = (v >> 24) as! u8;
+}
+inline fn put_u64le(dst: u8[:], off: i64, v: u64) {
+    dst[off] = v as! u8;
+    dst[off + 1] = (v >> 8) as! u8;
+    dst[off + 2] = (v >> 16) as! u8;
+    dst[off + 3] = (v >> 24) as! u8;
+    dst[off + 4] = (v >> 32) as! u8;
+    dst[off + 5] = (v >> 40) as! u8;
+    dst[off + 6] = (v >> 48) as! u8;
+    dst[off + 7] = (v >> 56) as! u8;
+}
+
 // Floats keep their bits exactly, NaN payloads included.
 pure extern fn f32_of_bits(bits: u32) -> f32 = "gs_f32_from_bits";
 pure extern fn f64_of_bits(bits: u64) -> f64 = "gs_f64_from_bits";

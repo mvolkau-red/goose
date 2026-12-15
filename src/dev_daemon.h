@@ -188,7 +188,7 @@ struct ResidentDevSession {
             return chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
         };
         if (hot_shared || !cap.valid || !cap.ast || !cap.cg || !cap.link_info.valid ||
-            cap.has_native_pkgs || !cap.ast->gpu_reqs.empty())
+            !cap.ast->gpu_reqs.empty())
             return -1;
 
         // Detect which tracked file(s) changed on disk (fast-path single hinted file when known,
@@ -265,7 +265,6 @@ struct ResidentDevSession {
         auto [edit_fi, sf] = changed_fns[0];
         if (sf->IsGeneric() || sf->isnested || sf->iscoro || sf->coro || sf->isthread ||
             sf->issimd || sf->isextern || sf->ispure || sf->specs.size() != 1 ||
-            !sf->requires_.empty() || !sf->ensures_.empty() || !sf->olds.empty() ||
             Ast::IsGpuKernel(sf))
             return -1;
         auto sp = sf->specs[0];
@@ -332,47 +331,74 @@ struct ResidentDevSession {
 
         last_cg_ms = ms_since(t_cg);
         auto t_cc = chrono::steady_clock::now();
-        // Recompile ONLY the dirty shard via in-process libtcc and link directly into `out_bin`.
+        // Recompile ONLY the dirty shard (libtcc in-process when available, else system CC) and relink.
         edit_seq++;
-        string csrc;
-        csrc.reserve(cap.sharded.common_h.size() + sbody.size() + 4);
-        csrc.append(cap.sharded.common_h);
-        csrc.push_back('\n');
-        csrc.append(sbody);
         #ifdef _WIN32
             unsigned long dev_pid = (unsigned long)_getpid();
         #else
             unsigned long dev_pid = (unsigned long)getpid();
         #endif
-        string obj_path = cat(cap.builddir, "/res_shard_", dev_pid, "_", found_s, "_", edit_seq, ".o");
-        string err;
-        if (!CompileJitObject(csrc, cap.tcc_libpath, obj_path, false, cap.builddir, err, true)) {
+        string obj_ext = (!cap.link_info.use_tcc_obj && cap.link_info.tc.style == "msvc") ? "obj" : "o";
+        string obj_path = cat(cap.builddir, "/res_shard_", dev_pid, "_", found_s, "_", edit_seq, ".", obj_ext);
+        if (cap.link_info.use_tcc_obj) {
+            string csrc;
+            csrc.reserve(cap.sharded.common_h.size() + sbody.size() + 4);
+            csrc.append(cap.sharded.common_h);
+            csrc.push_back('\n');
+            csrc.append(sbody);
+            string err;
+            if (!CompileJitObject(csrc, cap.tcc_libpath, obj_path, false, cap.builddir, err, true)) {
+                std::error_code rmec;
+                filesystem::remove(filesystem::path(obj_path), rmec);
+                fprintf(stderr, "goose dev: incremental libtcc compile failed (%s), falling back to full rebuild\n",
+                        err.c_str());
+                return -1;
+            }
+        } else {
+            string cpath = cat(cap.builddir, "/res_shard_", dev_pid, "_", found_s, "_", edit_seq, ".c");
+            string csrc = cat("#include \"gs_shard_common.h\"\n", sbody);
+            if (!WriteFileAtomic(cpath, csrc)) return -1;
+            Builder b { cap.link_info.tc, cap.link_info.opts, stderr };
+            string log = cat(cap.builddir, "/dev_cc.log");
+            if (!b.CompileObject(cpath, obj_path, "compiling dirty shard", log, {}, "", false)) {
+                std::error_code rmec;
+                filesystem::remove(filesystem::path(obj_path), rmec);
+                filesystem::remove(filesystem::path(cpath), rmec);
+                return -1;
+            }
             std::error_code rmec;
-            filesystem::remove(filesystem::path(obj_path), rmec);
-            fprintf(stderr, "goose dev: incremental libtcc compile failed (%s), falling back to full rebuild\n",
-                    err.c_str());
-            return -1;
+            filesystem::remove(filesystem::path(cpath), rmec);
         }
         auto &old_obj = cap.link_info.shard_objs[found_s];
         if (old_obj.find("/res_shard_") != string::npos) {
             std::error_code rmec;
             filesystem::remove(filesystem::path(old_obj), rmec);
+            filesystem::remove(filesystem::path(cat(old_obj, ".pdb")), rmec);
         }
         old_obj = std::move(obj_path);
 
         last_cc_ms = ms_since(t_cc);
         auto t_link = chrono::steady_clock::now();
         vector<string> objects;
-        objects.reserve(cap.link_info.shard_objs.size() + 2);
+        objects.reserve(cap.link_info.shard_objs.size() + 3);
         objects.push_back(cap.link_info.main_obj);
         for (auto &o : cap.link_info.shard_objs) objects.push_back(o);
         objects.push_back(cap.link_info.runtime_obj);
+        if (!cap.link_info.tcc_support_lib.empty()) objects.push_back(cap.link_info.tcc_support_lib);
 
-        string link_err;
-        if (!CompileJitExecutable("", objects, cap.tcc_libpath, out_bin, false, cap.builddir, link_err)) {
-            fprintf(stderr, "goose dev: incremental libtcc link failed (%s), falling back to full rebuild\n",
-                    link_err.c_str());
-            return -1;
+        if (!cap.link_info.use_sys_linker && cap.link_info.nativersps.empty()) {
+            string link_err;
+            if (!CompileJitExecutable("", objects, cap.tcc_libpath, out_bin, false, cap.builddir, link_err)) {
+                fprintf(stderr, "goose dev: incremental libtcc link failed (%s), falling back to full rebuild\n",
+                        link_err.c_str());
+                return -1;
+            }
+        } else {
+            Builder b { cap.link_info.tc, cap.link_info.opts, stderr };
+            if (!b.Link("", objects, cap.link_info.nativersps, out_bin, cap.builddir,
+                        cat(cap.builddir, "/dev_link.log"))) {
+                return -1;
+            }
         }
         last_link_ms = ms_since(t_link);
 

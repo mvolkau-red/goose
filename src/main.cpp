@@ -12,6 +12,7 @@
 #include "progress.h"
 #include "buildfile.h"
 #include "json.h"
+#include "blake3.h"
 #include "toolchain.h"
 #include "builtin.h"
 #include "build.h"
@@ -754,12 +755,23 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     };
     drain_queue();
     if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
-    // Stage-1.5 `#insert(whole_program) #run`: runs post-parse, pre-TC once all imported
-    // modules have populated Stage-1 reflection tables; emitted imports/decls drain cleanly.
-    size_t wp_idx = 0;
+    // Stage-1.5 `#insert(whole_program[, produce|assemble]) #run`: runs post-parse, pre-TC once
+    // all imported modules have populated Stage-1 reflection tables. Phase 0 (`produce`) drains to
+    // fixpoint before Phase 1 (`assemble`), giving deterministic plugin composition without order bugs.
+    vector<bool> wp_done;
     auto drain_whole_program = [&]() {
-        while (wp_idx < ast.whole_program_inserts.size() && ast.errors.empty() && ast.comptime) {
-            auto di = ast.whole_program_inserts[wp_idx++];
+        while (ast.errors.empty() && ast.comptime) {
+            if (wp_done.size() < ast.whole_program_inserts.size())
+                wp_done.resize(ast.whole_program_inserts.size(), false);
+            size_t pick = (size_t)-1;
+            for (int ph = 0; ph <= 1 && pick == (size_t)-1; ph++) {
+                for (size_t i = 0; i < ast.whole_program_inserts.size(); i++) {
+                    if (!wp_done[i] && ast.whole_program_inserts[i].phase == ph) { pick = i; break; }
+                }
+            }
+            if (pick == (size_t)-1) break;
+            wp_done[pick] = true;
+            auto di = ast.whole_program_inserts[pick];
             int depth = 0;
             for (auto f = di.rq.line.fileidx; ast.runsites.count(f); f = ast.runsites[f].fileidx) depth++;
             if (depth >= 8) {
@@ -1619,6 +1631,7 @@ string DiagnosticsJson(const vector<Diagnostic> &diags, const Ast *ast) {
         Append(s, ", \"line\": ", w.line);
         if (w.col > 0) Append(s, ", \"col\": ", w.col);
         if (w.endline > 0) Append(s, ", \"endLine\": ", w.endline, ", \"endCol\": ", w.endcol);
+        if (ast->runsites.count(w.fileidx) > 0) s += ", \"generated\": true";
     };
     for (size_t i = 0; i < diags.size(); i++) {
         auto &d = diags[i];
@@ -3347,6 +3360,11 @@ int Main(int argc, char **argv) {
         ast.target.ptr_bits = targetspec.ptr_bits;
         ast.target.debug = debug || checkedbuild;
         ast.target.release = releasebuild && !checkedbuild;
+        ast.target.mode = verb == "test" ? "test" :
+                          verb == "sim" ? "sim" :
+                          verb == "build" ? "build" :
+                          (verb == "check" || nocgen) ? "check" : "run";
+        if (auto sb = getenv("GOOSE_SIM_BUILD"); sb && *sb) ast.target.mode = "sim";
         if (verb == "test") ast.platform_mode = "test";
         else if (verb == "sim" || getenv("GOOSE_SIM_BUILD")) {
             ast.platform_mode = "sim";
@@ -3474,7 +3492,8 @@ int Main(int argc, char **argv) {
         }
         if (!ast.check_requests.empty()) {
             auto cenv = make_ctenv(&ctstats);
-            if (RunCheckDirectives(ast, *purity, cenv)) {
+            set<size_t> mutated_checks;
+            if (RunCheckDirectives(ast, *purity, cenv, false, &mutated_checks)) {
                 if (!ast.errors.empty()) return 1;
                 ResetTypeCheckState(ast);
                 TypeCheckProgram(ast, library, nocgen);
@@ -3484,6 +3503,10 @@ int Main(int argc, char **argv) {
                 purity = std::make_unique<Purity>(ast);
                 purity->Run();
                 if (!ast.errors.empty()) return 1;
+                // One-Way Phase Ratchet (Synthesize -> Freeze -> Verify): re-snapshot reflection
+                // tables and run read-only verification directives against the post-edit AST,
+                // forbidding any further AST mutation.
+                RunCheckDirectives(ast, *purity, cenv, true, &mutated_checks);
             }
             if (!ast.errors.empty()) return 1;
         }

@@ -11,8 +11,8 @@
 //   - Unified Reactive WAL Watch (`CommitNotice` + two-tier `>16`-key overflow filter + `sealed struct SubRingState`),
 //     transactional named `_cursors/<group>` with `max_lag_lsn`/`max_lag_ms` bounds, and unpinned
 //     temporal `snap_as_of(lsn)` (never pins Hot/Warm MVCC epochs)
-//   - Native `@spec::model` formal verification (`GforkHybridLogSpec` & `GforkWatchSpec`)
-import std, os, sim, dictionary, storage_sim, blake3, trace_ir, spec;
+//   - Extracted `@spec::model` formal specs live in `stdlib/specs/gfork_core_spec.goose`
+import std, os, sim, binary, dictionary, storage_sim, blake3, trace_ir;
 
 namespace gfork_core;
 
@@ -145,24 +145,6 @@ fn sub_reset_after_resync(s: SubRing&, synced_lsn: u64) {
 // 2. Little-Endian Helpers & `#bits` Zero-Bounds-Check Codecs
 // ============================================================================
 
-inline fn put_u16_le(dst: u8[:], off: i64, v: u16) {
-    dst[off] = (v & 0xFF) as! u8;
-    dst[off + 1] = ((v >> 8) & 0xFF) as! u8;
-}
-
-inline fn put_u32_le(dst: u8[:], off: i64, v: u32) {
-    dst[off] = (v & 0xFF) as! u8;
-    dst[off + 1] = ((v >> 8) & 0xFF) as! u8;
-    dst[off + 2] = ((v >> 16) & 0xFF) as! u8;
-    dst[off + 3] = ((v >> 24) & 0xFF) as! u8;
-}
-
-inline fn put_u64_le(dst: u8[:], off: i64, v: u64) {
-    for i in 0..8 {
-        dst[off + i] = ((v >> ((i * 8) as u64)) & 0xFF) as! u8;
-    }
-}
-
 pure fn key_hash64(table_id: u8, key: const u8[:]) -> u64 {
     let t64: u64 = table_id;
     var h: u64 = 14695981039346656037 ^ t64;
@@ -204,27 +186,27 @@ fn encode_superblock(sb: const SuperblockData&, segs: const ColdSegDesc[:],
     page_out.clear();
     page_out.resize(PAGE_SIZE, 0);
     let nsegs = segs.len;
-    put_u32_le(page_out[..], 0, SB_MAGIC);
-    put_u32_le(page_out[..], 4, SB_VERSION);
-    put_u64_le(page_out[..], 8, sb.gen);
-    put_u64_le(page_out[..], 16, sb.committed_lsn);
-    put_u64_le(page_out[..], 24, sb.flushed_lsn);
-    put_u64_le(page_out[..], 32, sb.wal_tail_off);
-    put_u32_le(page_out[..], 40, sb.last_crc);
-    put_u32_le(page_out[..], 44, nsegs as! u32);
-    put_u64_le(page_out[..], 48, sb.cold_next_off);
+    binary::put_u32le(page_out[..], 0, SB_MAGIC);
+    binary::put_u32le(page_out[..], 4, SB_VERSION);
+    binary::put_u64le(page_out[..], 8, sb.gen);
+    binary::put_u64le(page_out[..], 16, sb.committed_lsn);
+    binary::put_u64le(page_out[..], 24, sb.flushed_lsn);
+    binary::put_u64le(page_out[..], 32, sb.wal_tail_off);
+    binary::put_u32le(page_out[..], 40, sb.last_crc);
+    binary::put_u32le(page_out[..], 44, nsegs as! u32);
+    binary::put_u64le(page_out[..], 48, sb.cold_next_off);
     for i in 0..nsegs {
         let base = 60 + i * SB_SEG_BYTES;
-        put_u64_le(page_out[..], base + 0, segs[i].seg_id);
-        put_u64_le(page_out[..], base + 8, segs[i].min_lsn);
-        put_u64_le(page_out[..], base + 16, segs[i].max_lsn);
-        put_u64_le(page_out[..], base + 24, segs[i].disk_off);
-        put_u32_le(page_out[..], base + 32, segs[i].disk_len);
-        put_u32_le(page_out[..], base + 36, segs[i].rec_count);
+        binary::put_u64le(page_out[..], base + 0, segs[i].seg_id);
+        binary::put_u64le(page_out[..], base + 8, segs[i].min_lsn);
+        binary::put_u64le(page_out[..], base + 16, segs[i].max_lsn);
+        binary::put_u64le(page_out[..], base + 24, segs[i].disk_off);
+        binary::put_u32le(page_out[..], base + 32, segs[i].disk_len);
+        binary::put_u32le(page_out[..], base + 36, segs[i].rec_count);
         for j in 0..32 { page_out[base + 40 + j] = segs[i].digest[j]; }
     }
     // Crash-atomic durable cursor persistence inside the CRC32C-protected superblock page!
-    put_u32_le(page_out[..], SB_CUR_OFF, cursors.len as! u32);
+    binary::put_u32le(page_out[..], SB_CUR_OFF, cursors.len as! u32);
     var cpos = SB_CUR_OFF + 4;
     for cur in cursors {
         let gl = cur.group_len;
@@ -233,17 +215,17 @@ fn encode_superblock(sb: const SuperblockData&, segs: const ColdSegDesc[:],
         cpos += 1;
         for b in 0..gl { page_out[cpos + b] = cur.group[b]; }
         cpos += gl;
-        put_u64_le(page_out[..], cpos, cur.acked_lsn);
-        put_u64_le(page_out[..], cpos + 8, cur.updated_ms);
+        binary::put_u64le(page_out[..], cpos, cur.acked_lsn);
+        binary::put_u64le(page_out[..], cpos + 8, cur.updated_ms);
         cpos += 16;
     }
-    put_u32_le(page_out[..], 4092, sb.schema_ver);
+    binary::put_u32le(page_out[..], 4092, sb.schema_ver);
     var crc = storage_sim::crc32c_chain(page_out[0..56], 0);
     if nsegs > 0 {
         crc = storage_sim::crc32c_chain(page_out[60..60 + nsegs * SB_SEG_BYTES], crc);
     }
     crc = storage_sim::crc32c_chain(page_out[SB_CUR_OFF..4096], crc);
-    put_u32_le(page_out[..], 56, crc);
+    binary::put_u32le(page_out[..], 56, crc);
     return true;
 }
 
@@ -334,20 +316,20 @@ fn encode_wal_frame(op: u8, table_id: u8, key: const u8[:], val: const u8[:],
                     lsn: u64, ts: u64, prev_crc: u32, out: u8[>..]&) -> u32 {
     let start = out.len;
     out.resize(start + WAL_REC_HDR, 0);
-    put_u32_le(out[..], start + 0, WAL_REC_MAGIC);
+    binary::put_u32le(out[..], start + 0, WAL_REC_MAGIC);
     out[start + 4] = op;
     out[start + 5] = table_id;
-    put_u16_le(out[..], start + 6, key.len as! u16);
-    put_u32_le(out[..], start + 8, val.len as! u32);
-    put_u64_le(out[..], start + 12, lsn);
-    put_u64_le(out[..], start + 20, ts);
-    put_u32_le(out[..], start + 28, prev_crc);
+    binary::put_u16le(out[..], start + 6, key.len as! u16);
+    binary::put_u32le(out[..], start + 8, val.len as! u32);
+    binary::put_u64le(out[..], start + 12, lsn);
+    binary::put_u64le(out[..], start + 20, ts);
+    binary::put_u32le(out[..], start + 28, prev_crc);
     out.append(key);
     out.append(val);
     var crc = storage_sim::crc32c_chain(out[start..start + 32], prev_crc);
     crc = storage_sim::crc32c_chain(key, crc);
     crc = storage_sim::crc32c_chain(val, crc);
-    put_u32_le(out[..], start + 32, crc);
+    binary::put_u32le(out[..], start + 32, crc);
     return crc;
 }
 
@@ -815,7 +797,7 @@ fn enqueue_del(c: GforkCore&, worker_id: i64, table_id: u8,
 fn enqueue_cursor_advance(c: GforkCore&, worker_id: i64, group: const u8[:],
                           acked_lsn: u64, ts_ms: u64 = 0) -> bool {
     var payload: u8[8] = [0; 8];
-    put_u64_le(payload[..], 0, acked_lsn);
+    binary::put_u64le(payload[..], 0, acked_lsn);
     return enqueue_req(c, worker_id, OP_CURSOR_ADVANCE, CURSOR_TABLE_ID, group, payload[..], ts_ms);
 }
 
@@ -895,9 +877,9 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
         let fbytes = WAL_REC_HDR + key.len + val.len;
         if cur_page.len + fbytes > PAGE_SIZE {
             let used = cur_page.len;
-            put_u32_le(cur_page[..], 0, WAL_PAGE_MAGIC);
-            put_u32_le(cur_page[..], 4, used as! u32);
-            put_u64_le(cur_page[..], 8, seq);
+            binary::put_u32le(cur_page[..], 0, WAL_PAGE_MAGIC);
+            binary::put_u32le(cur_page[..], 4, used as! u32);
+            binary::put_u64le(cur_page[..], 8, seq);
             seq += 1;
             cur_page.resize(PAGE_SIZE, 0);
             pages.append(cur_page[..]);
@@ -911,9 +893,9 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
     }
     if cur_page.len > WAL_PAGE_HDR {
         let used = cur_page.len;
-        put_u32_le(cur_page[..], 0, WAL_PAGE_MAGIC);
-        put_u32_le(cur_page[..], 4, used as! u32);
-        put_u64_le(cur_page[..], 8, seq);
+        binary::put_u32le(cur_page[..], 0, WAL_PAGE_MAGIC);
+        binary::put_u32le(cur_page[..], 4, used as! u32);
+        binary::put_u64le(cur_page[..], 8, seq);
         seq += 1;
         cur_page.resize(PAGE_SIZE, 0);
         pages.append(cur_page[..]);
@@ -1019,18 +1001,18 @@ fn encode_cold_segment(seg_id: u64, entries: const KvRec[:], arena: const u8[:],
         out.resize(p + 24, 0);
         out[p + 0] = e.table_id;
         out[p + 1] = if e.deleted { 1 } else { 0 };
-        put_u16_le(out[..], p + 2, e.k_len as! u16);
-        put_u32_le(out[..], p + 4, e.v_len as! u32);
-        put_u64_le(out[..], p + 8, e.lsn);
-        put_u64_le(out[..], p + 16, e.ts);
+        binary::put_u16le(out[..], p + 2, e.k_len as! u16);
+        binary::put_u32le(out[..], p + 4, e.v_len as! u32);
+        binary::put_u64le(out[..], p + 8, e.lsn);
+        binary::put_u64le(out[..], p + 16, e.ts);
         out.append(arena[e.k_off..e.k_off + e.k_len]);
         out.append(arena[e.v_off..e.v_off + e.v_len]);
     }
     let payload_len = out.len;
-    put_u32_le(out[..], 0, COLD_SEG_MAGIC);
-    put_u32_le(out[..], 4, entries.len as! u32);
-    put_u64_le(out[..], 8, seg_id);
-    put_u64_le(out[..], 16, payload_len as u64);
+    binary::put_u32le(out[..], 0, COLD_SEG_MAGIC);
+    binary::put_u32le(out[..], 4, entries.len as! u32);
+    binary::put_u64le(out[..], 8, seg_id);
+    binary::put_u64le(out[..], 16, payload_len as u64);
     let aligned_len = ((payload_len + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
     out.resize(aligned_len, 0);
     let digest = blake3::hash(out[..]);
@@ -1504,18 +1486,18 @@ fn compute_manifest_hash(base_lsn: u64, segs: const ColdSegDesc[:],
                          cursors: const DurableCursor[:], out: u8[32]&) {
     var mh = blake3::Hasher { .. };
     var hdr_b: u8[24] = [0; 24];
-    put_u64_le(hdr_b[..], 0, base_lsn);
-    put_u64_le(hdr_b[..], 8, segs.len as u64);
-    put_u64_le(hdr_b[..], 16, cursors.len as u64);
+    binary::put_u64le(hdr_b[..], 0, base_lsn);
+    binary::put_u64le(hdr_b[..], 8, segs.len as u64);
+    binary::put_u64le(hdr_b[..], 16, cursors.len as u64);
     blake3::update(mh, hdr_b[..]);
     for desc in segs {
         blake3::update(mh, desc.digest[..]);
     }
     var cb: u8[24] = [0; 24];
     for cur in cursors {
-        put_u64_le(cb[..], 0, cur.acked_lsn);
-        put_u64_le(cb[..], 8, cur.updated_ms);
-        put_u64_le(cb[..], 16, cur.group_len as u64);
+        binary::put_u64le(cb[..], 0, cur.acked_lsn);
+        binary::put_u64le(cb[..], 8, cur.updated_ms);
+        binary::put_u64le(cb[..], 16, cur.group_len as u64);
         blake3::update(mh, cb[..]);
         blake3::update(mh, cursor_name(cur));
     }
@@ -1755,225 +1737,4 @@ fn inspect_html(c: const GforkCore&, out: u8[>..]&) {
     let v5 = str(c.epochs.active_readers);
     let vs: (const u8[:])[6] = [v0[..], v1[..], v2[..], v3[..], v4[..], v5[..]];
     trace_ir::inspect_card_html("GforkCore HybridLog", ks[..], vs[..], out);
-}
-
-// ============================================================================
-// 9. Formal `@spec::model` Specifications (`gfork_hybrid_log` & `gfork_watch`)
-// ============================================================================
-
-@spec::model("gfork_hybrid_log")
-struct HybridLogModel {
-    wal_appended:  u8 = 0, // Unfsynced WAL append
-    disk_lsn:      u8 = 0, // Durable fsynced WAL LSN (committed tail)
-    ro:            u8 = 0, // Warm read-only watermark
-    cold_written:  u8 = 0, // Cold segment written to disk (pre-superblock flip)
-    flushed:       u8 = 0, // Durable superblock-flipped Cold watermark
-    head:          u8 = 0, // In-RAM head evicted up to flushed
-    mvcc_pins:     u8 = 0, // Short-lived Hot/Warm MVCC reader pins
-    snaps_taken:   u8 = 0, // Unpinned temporal `snap_as_of` count
-    crashes:       u8 = 0,
-}
-
-const HL_MAX_LSN: u8 = 3;
-
-fn hl_step(cur: const HybridLogModel&, em: spec::Emitter<HybridLogModel>&) {
-    // 0: Stage unfsynced WAL append
-    if cur.wal_appended < HL_MAX_LSN && cur.wal_appended == cur.disk_lsn {
-        var n = cur;
-        n.wal_appended += 1;
-        spec::emit(em, 0, n);
-    }
-    // 1: Fsync WAL batch -> durable tail advances
-    if cur.disk_lsn < cur.wal_appended {
-        var n = cur;
-        n.disk_lsn = n.wal_appended;
-        spec::emit(em, 1, n);
-    }
-    // 2: Freeze Hot -> Warm Read-Only RAM
-    if cur.ro < cur.disk_lsn {
-        var n = cur;
-        n.ro = n.disk_lsn;
-        spec::emit(em, 2, n);
-    }
-    // 3: Write Cold BLAKE3 segment (pre-superblock flip; crash here drops uncommitted cold seg)
-    if cur.cold_written < cur.ro {
-        var n = cur;
-        n.cold_written = n.ro;
-        spec::emit(em, 3, n);
-    }
-    // 4: Atomic A/B superblock flip -> advances `flushed = head = cold_written`
-    if cur.flushed < cur.cold_written {
-        var n = cur;
-        n.flushed = n.cold_written;
-        n.head = n.cold_written;
-        spec::emit(em, 4, n);
-    }
-    // 5: Temporal `snap_as_of` (advances `snaps_taken` while NEVER modifying `mvcc_pins`!)
-    if cur.disk_lsn > 0 && cur.snaps_taken < 1 {
-        var n = cur;
-        n.snaps_taken += 1;
-        spec::emit(em, 5, n);
-    }
-    // 6/7: Short-lived MVCC pin / unpin
-    if cur.mvcc_pins < 1 {
-        var n = cur;
-        n.mvcc_pins += 1;
-        spec::emit(em, 6, n);
-    }
-    if cur.mvcc_pins > 0 {
-        var n = cur;
-        n.mvcc_pins -= 1;
-        spec::emit(em, 7, n);
-    }
-    // 8 (fault): Crash drops unfsynced WAL (`wal_appended -> disk_lsn`) and unflipped Cold seg
-    // (`cold_written -> flushed`) and resets `ro = flushed` (Hot recovery)!
-    if cur.crashes < 1 && (cur.wal_appended > cur.disk_lsn || cur.cold_written > cur.flushed || cur.disk_lsn > 0) {
-        var n = cur;
-        n.crashes += 1;
-        n.mvcc_pins = 0;
-        n.wal_appended = n.disk_lsn;
-        n.cold_written = n.flushed;
-        n.head = n.flushed;
-        n.ro = n.flushed;
-        spec::emit(em, 8, n);
-    }
-}
-
-fn ::spec_step(cur: const gfork_core::HybridLogModel&, em: spec::Emitter<gfork_core::HybridLogModel>&) {
-    gfork_core::hl_step(cur, em);
-}
-
-pure fn ::spec_inv(st: const gfork_core::HybridLogModel&, idx: i64) -> bool {
-    return match idx {
-        0 => st.flushed <= st.head && st.head <= st.ro && st.ro <= st.disk_lsn && st.disk_lsn <= st.wal_appended,
-        1 => st.flushed <= st.cold_written && st.cold_written <= st.disk_lsn,
-        _ => st.mvcc_pins <= 1,
-    };
-}
-
-pure fn ::spec_wit(st: const gfork_core::HybridLogModel&, idx: i64) -> bool {
-    return match idx {
-        0 => st.flushed == gfork_core::HL_MAX_LSN && st.snaps_taken == 1 && st.mvcc_pins == 0,
-        _ => st.crashes == 1 && st.disk_lsn > st.flushed && st.ro == st.flushed,
-    };
-}
-
-pure fn ::spec_temp(st: const gfork_core::HybridLogModel&, idx: i64, is_q: bool) -> bool {
-    return st.flushed == gfork_core::HL_MAX_LSN;
-}
-
-fn verify_hybrid_log_spec(rep: spec::VerifyReport&) {
-    let inits: HybridLogModel[1] = [HybridLogModel {}];
-    let acts: (const u8[:])[9] = [
-        "stage_wal", "fsync_wal", "freeze_warm", "write_cold",
-        "flip_sb", "snap_as_of", "pin", "unpin", "crash",
-    ];
-    let invs: (const u8[:])[3] = ["zone_order", "cold_sb_order", "bounded_mvcc_pins"];
-    let wits: (const u8[:])[2] = ["unpinned_snap_at_cold_flush", "crash_recovers_to_hot"];
-    let temps: spec::TemporalDesc[1] = [spec::TemporalDesc { name: "can_flush_cold", kind: spec::TEMP_POSSIBLE }];
-    spec::verify_exact(
-        inits[..], acts[..], invs[..], wits[..], temps[..],
-        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: true, progress_every: 0, .. },
-        rep
-    );
-}
-
-@spec::model("gfork_watch")
-struct WatchModel {
-    staged_lsn:       u8   = 0,
-    committed_lsn:    u8   = 0,
-    emitted_lsn:      u8   = 0,
-    min_retained_lsn: u8   = 1,
-    sub_last_lsn:     u8   = 0,
-    ring_len:         u8   = 0,
-    evicted:          bool = false,
-}
-
-const WM_MAX_LSN:  u8 = 4;
-const WM_RING_CAP: u8 = 2;
-
-fn wm_step(cur: const WatchModel&, em: spec::Emitter<WatchModel>&) {
-    // 0: Stage pre-fsync write (must NOT emit notice yet!)
-    if cur.staged_lsn < WM_MAX_LSN && cur.staged_lsn == cur.committed_lsn {
-        var n = cur;
-        n.staged_lsn += 1;
-        spec::emit(em, 0, n);
-    }
-    // 1: Commit durable fsync (advances `committed_lsn`, notice still pending)
-    if cur.committed_lsn < cur.staged_lsn {
-        var n = cur;
-        n.committed_lsn = n.staged_lsn;
-        spec::emit(em, 1, n);
-    }
-    // 2: Post-commit emit into bounded SubRing (only when `emitted_lsn < committed_lsn`)
-    if cur.emitted_lsn < cur.committed_lsn {
-        var n = cur;
-        n.emitted_lsn += 1;
-        if !n.evicted {
-            if n.ring_len < WM_RING_CAP {
-                n.ring_len += 1;
-            } else {
-                n.evicted = true;
-            }
-        }
-        spec::emit(em, 2, n);
-    }
-    // 3: Subscriber consumes next retained notice monotonically
-    if !cur.evicted && cur.ring_len > 0 && cur.sub_last_lsn < cur.emitted_lsn &&
-       (cur.sub_last_lsn + 1) >= cur.min_retained_lsn {
-        var n = cur;
-        n.ring_len -= 1;
-        n.sub_last_lsn += 1;
-        spec::emit(em, 3, n);
-    }
-    // 4: Subscriber resyncs after eviction OR compaction gap (including `sub_last_lsn == 0` when `min_retained_lsn > 1`)
-    if cur.evicted || (cur.sub_last_lsn + 1 < cur.min_retained_lsn) {
-        var n = cur;
-        n.evicted = false;
-        n.ring_len = 0;
-        n.sub_last_lsn = n.committed_lsn;
-        spec::emit(em, 4, n);
-    }
-    // 5: Compaction advances `min_retained_lsn`
-    if cur.min_retained_lsn < cur.committed_lsn {
-        var n = cur;
-        n.min_retained_lsn += 1;
-        spec::emit(em, 5, n);
-    }
-}
-
-fn ::spec_step(cur: const gfork_core::WatchModel&, em: spec::Emitter<gfork_core::WatchModel>&) {
-    gfork_core::wm_step(cur, em);
-}
-
-pure fn ::spec_inv(st: const gfork_core::WatchModel&, idx: i64) -> bool {
-    return match idx {
-        0 => st.emitted_lsn <= st.committed_lsn && st.committed_lsn <= st.staged_lsn,
-        1 => st.sub_last_lsn <= st.committed_lsn,
-        _ => st.ring_len <= gfork_core::WM_RING_CAP,
-    };
-}
-
-pure fn ::spec_wit(st: const gfork_core::WatchModel&, idx: i64) -> bool {
-    return match idx {
-        0 => st.evicted,
-        _ => !st.evicted && st.sub_last_lsn == gfork_core::WM_MAX_LSN,
-    };
-}
-
-pure fn ::spec_temp(st: const gfork_core::WatchModel&, idx: i64, is_q: bool) -> bool {
-    return if is_q { !st.evicted && st.sub_last_lsn == st.committed_lsn } else { st.evicted };
-}
-
-fn verify_watch_spec(rep: spec::VerifyReport&) {
-    let inits: WatchModel[1] = [WatchModel {}];
-    let acts: (const u8[:])[6] = ["stage_write", "commit_fsync", "emit_notice", "sub_consume", "sub_resync", "compact"];
-    let invs: (const u8[:])[3] = ["no_phantom_push", "monotonic_sub", "bounded_ring"];
-    let wits: (const u8[:])[2] = ["slow_client_evicted", "caught_up_after_resync"];
-    let temps: spec::TemporalDesc[1] = [spec::TemporalDesc { name: "evicted_can_resync", kind: spec::TEMP_LEADSTO }];
-    spec::verify_exact(
-        inits[..], acts[..], invs[..], wits[..], temps[..],
-        spec::VerifyOpts { check_deadlock: false, check_coverage: true, check_temporal: true, progress_every: 0, .. },
-        rep
-    );
 }

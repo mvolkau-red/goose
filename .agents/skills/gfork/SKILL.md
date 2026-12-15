@@ -61,6 +61,7 @@ Run read-only `research` subagents (never trust self-review alone) until **`CONV
 
 ### 5. Quiet, Uncontended Cross-Platform Benchmarks
 - Run benchmarks ONLY when no compiler builds or heavy background tasks are running (idle CPU; pin server/loader cores on Linux).
+- **Never skip real external comparisons (Pre-Authorized Installs)**: If a rival database, CLI tool, load generator, or service container is not yet installed (e.g., `memtier_benchmark`, `k6`, Valkey, Dragonfly, Garnet, RocksDB/LMDB, DuckDB, Polars, `ugrep`, `brotli`, MinIO, Postgres, Keycloak 26, Qdrant, Tantivy, TigerBeetle), **install, build, or pull it** in WSL2, Windows, or Podman to run real apples-to-apples head-to-head comparisons instead of skipping or substituting synthetic estimates. Tear down temporary containers/artifacts afterward.
 - **Always report BOTH absolute metrics AND exact win/loss factors (`×` and `%` delta) vs baseline & competitors, plus a concise "why"**:
   - **WSL2 HTTP Dragrace** (`fourneau-zig` head-to-head + TLS 1.3/kTLS + official Conduit `schema.sql`):
     ```bash

@@ -1,12 +1,12 @@
 // Stage 34A2: Clock-Independent Multi-VSR HA Consensus, Protocol-Aware LSE Online
 // Chunk Repair, Continuous Background Checksum Scrubbing, Crash-Safe Deterministic
-// Bit-Identical Compaction, `version_fence` Rolling Upgrades & Native `@spec::model("gfork_vsr")`.
+// Bit-Identical Compaction & `version_fence` Rolling Upgrades (formal spec in `stdlib/specs/gfork_vsr_spec.goose`).
 //
 // Uses Stage 32D `match role, msg.kind` 2-arg state-machine dispatch (1:1 isomorphic
 // with `gfork_vsr` `@spec`), `time::MonoNs` (strictly immune to `WallSec` ±60s skew),
 // `#align(128)` `CachePadded<u64>` counters, and integrates directly with `GforkCore`
 // and opt-in `merkle_log::MerkleLog`.
-import std, sim, time, blake3, storage_sim, gfork_core, merkle_log, spec, trace_ir;
+import std, sim, time, binary, blake3, storage_sim, gfork_core, merkle_log, trace_ir;
 
 namespace gfork_vsr;
 
@@ -99,24 +99,6 @@ pure fn quorum_size(n_replicas: i64) -> i64 {
 pure fn primary_of(view: u64, n_replicas: i64) -> i64 {
     if n_replicas <= 0 { return 0; }
     return (view % (n_replicas as! u64)) as i64;
-}
-
-inline fn put_u32_le(dst: u8[:], off: i64, v: u32) {
-    dst[off + 0] = (v & 255) as! u8;
-    dst[off + 1] = ((v >> 8) & 255) as! u8;
-    dst[off + 2] = ((v >> 16) & 255) as! u8;
-    dst[off + 3] = ((v >> 24) & 255) as! u8;
-}
-
-inline fn put_u64_le(dst: u8[:], off: i64, v: u64) {
-    dst[off + 0] = (v & 255) as! u8;
-    dst[off + 1] = ((v >> 8) & 255) as! u8;
-    dst[off + 2] = ((v >> 16) & 255) as! u8;
-    dst[off + 3] = ((v >> 24) & 255) as! u8;
-    dst[off + 4] = ((v >> 32) & 255) as! u8;
-    dst[off + 5] = ((v >> 40) & 255) as! u8;
-    dst[off + 6] = ((v >> 48) & 255) as! u8;
-    dst[off + 7] = ((v >> 56) & 255) as! u8;
 }
 
 struct VsrOp {
@@ -309,15 +291,15 @@ fn op_frame_crc(prev_crc: u32, op_no: u64, view: u64, schema_ver: u32,
                 is_fence: bool, target_ver: u32, op_kind: u8, table_id: u8,
                 key: const u8[:], val: const u8[:]) -> u32 {
     var hdr: u8[35] = [0; 35];
-    put_u64_le(hdr[..], 0, op_no);
-    put_u64_le(hdr[..], 8, view);
-    put_u32_le(hdr[..], 16, schema_ver);
+    binary::put_u64le(hdr[..], 0, op_no);
+    binary::put_u64le(hdr[..], 8, view);
+    binary::put_u32le(hdr[..], 16, schema_ver);
     hdr[20] = if is_fence { 1 } else { 0 };
-    put_u32_le(hdr[..], 21, target_ver);
+    binary::put_u32le(hdr[..], 21, target_ver);
     hdr[25] = op_kind;
     hdr[26] = table_id;
-    put_u32_le(hdr[..], 27, key.len as! u32);
-    put_u32_le(hdr[..], 31, val.len as! u32);
+    binary::put_u32le(hdr[..], 27, key.len as! u32);
+    binary::put_u32le(hdr[..], 31, val.len as! u32);
     var c = crc32c(hdr[..], prev_crc);
     if key.len > 0 { c = crc32c(key, c); }
     if val.len > 0 { c = crc32c(val, c); }
@@ -420,11 +402,11 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
         if !enq { safe_halt(r); return false; }
         if r.tamper_evident {
             var op_hdr: u8[26] = [0; 26];
-            put_u64_le(op_hdr[..], 0, op.op_no);
+            binary::put_u64le(op_hdr[..], 0, op.op_no);
             op_hdr[8] = op.op_kind;
             op_hdr[9] = op.table_id;
-            put_u64_le(op_hdr[..], 10, k.len as! u64);
-            put_u64_le(op_hdr[..], 18, v.len as! u64);
+            binary::put_u64le(op_hdr[..], 10, k.len as! u64);
+            binary::put_u64le(op_hdr[..], 18, v.len as! u64);
             blake3::update(batch_hasher, op_hdr[..]);
             blake3::update(batch_hasher, k);
             blake3::update(batch_hasher, v);
@@ -1052,239 +1034,4 @@ fn compact_cold_deterministic<D>(core: gfork_core::GforkCore&, dev: D&,
         let _ = merkle_log::anchor_compaction_epoch(mlog, desc.digest, core.bounds.flushed);
     }
     return true, desc.digest;
-}
-
-// ============================================================================
-// 4. Native `@spec::model("gfork_vsr")` (Per-Replica Views, Diverged Ops, Quorum DVC)
-// ============================================================================
-
-@spec::model("gfork_vsr")
-struct VsrSpecModel {
-    view:           u8[3]   = [0, 0, 0],
-    last_norm_view: u8[3]   = [0, 0, 0],
-    op_no:          u8[3]   = [0, 0, 0],
-    // Tag of uncommitted op 1 / op 2 (encodes the view that proposed it -> detects split-brain divergence!)
-    op1_view:       u8[3]   = [0, 0, 0],
-    commit_no:      u8[3]   = [0, 0, 0],
-    schema_ver:     u8[3]   = [1, 1, 1],
-    corrupt:        bool[3] = [false, false, false],
-    halted:         bool[3] = [false, false, false],
-    max_committed:  u8      = 0,
-    commit1_view:   u8      = 0, // Authoritative view tag once op 1 commits (must NEVER change!)
-    repaired_once:  bool    = false,
-    fenced_once:    bool    = false,
-    vc_after_comm:  bool    = false,
-    hb_phase:       u8      = 0, // toggles 0 <-> 1 for genuine live heartbeat cycles
-}
-
-pure fn spec_healthy(s: const VsrSpecModel&, i: i64) -> bool {
-    return !s.halted[i] && !s.corrupt[i];
-}
-
-fn ::spec_step(cur: const gfork_vsr::VsrSpecModel&, em: spec::Emitter<gfork_vsr::VsrSpecModel>&) {
-    // 0: Active primary in its own view proposes op (bounded op_no < 2).
-    for i in 0..3 {
-        if gfork_vsr::spec_healthy(cur, i) && (cur.view[i] % 3) == i && cur.op_no[i] < 2 {
-            var n = cur;
-            n.op_no[i] += 1;
-            if n.op_no[i] == 1 { n.op1_view[i] = cur.view[i] + 1; }
-            n.last_norm_view[i] = cur.view[i];
-            spec::emit(em, 0, n);
-        }
-    }
-    // 1: Backup in same view receives Prepare from primary (and reconciles uncommitted suffix if needed).
-    for i in 0..3 {
-        let p = (cur.view[i] % 3) as i64;
-        if i != p && cur.view[i] == cur.view[p] &&
-           gfork_vsr::spec_healthy(cur, i) && gfork_vsr::spec_healthy(cur, p) &&
-           cur.op_no[i] < cur.op_no[p] {
-            var n = cur;
-            n.op_no[i] += 1;
-            if n.op_no[i] == 1 { n.op1_view[i] = cur.op1_view[p]; }
-            n.last_norm_view[i] = cur.view[i];
-            spec::emit(em, 1, n);
-        }
-    }
-    // 2: Quorum Commit by primary in its view (requires >= 2 healthy replicas in SAME view with matching op!).
-    for p in 0..3 {
-        if gfork_vsr::spec_healthy(cur, p) && (cur.view[p] % 3) == p {
-            let next_c = cur.commit_no[p] + 1;
-            if next_c <= cur.op_no[p] {
-                var cnt: i64 = 0;
-                for i in 0..3 {
-                    if gfork_vsr::spec_healthy(cur, i) &&
-                       cur.view[i] == cur.view[p] && cur.op_no[i] >= next_c &&
-                       (next_c != 1 || cur.op1_view[i] == cur.op1_view[p]) {
-                        cnt += 1;
-                    }
-                }
-                if cnt >= 2 {
-                    var n = cur;
-                    n.commit_no[p] = next_c;
-                    if next_c > n.max_committed { n.max_committed = next_c; }
-                    if next_c == 1 && n.commit1_view == 0 { n.commit1_view = cur.op1_view[p]; }
-                    for i in 0..3 {
-                        if gfork_vsr::spec_healthy(n, i) &&
-                           n.view[i] == n.view[p] && n.op_no[i] >= next_c && n.commit_no[i] < next_c {
-                            n.commit_no[i] = next_c;
-                        }
-                    }
-                    spec::emit(em, 2, n);
-                }
-            }
-        }
-    }
-    // 3: Quorum of 2 replicas triggers ViewChange into view `nv` (bounded nv <= 2) and elects new primary `np`
-    //    via exact VSR highest `(last_norm_view, op_no)` rule over that specific 2-replica quorum!
-    for q_skip in 0..3 {
-        let a = (q_skip + 1) % 3;
-        let b = (q_skip + 2) % 3;
-        if gfork_vsr::spec_healthy(cur, a) && gfork_vsr::spec_healthy(cur, b) {
-            let nv = max(cur.view[a], cur.view[b]) + 1;
-            let np = (nv % 3) as i64;
-            if nv <= 2 && (np == a || np == b) {
-                let best = if cur.last_norm_view[a] > cur.last_norm_view[b] ||
-                              (cur.last_norm_view[a] == cur.last_norm_view[b] && cur.op_no[a] >= cur.op_no[b]) { a } else { b };
-                let max_c = max(cur.commit_no[a], cur.commit_no[b]);
-                var n = cur;
-                n.view[a] = nv;
-                n.view[b] = nv;
-                n.last_norm_view[a] = nv;
-                n.last_norm_view[b] = nv;
-                // Both quorum members reconcile uncommitted suffixes from `best`!
-                n.op_no[a] = cur.op_no[best];
-                n.op_no[b] = cur.op_no[best];
-                n.op1_view[a] = cur.op1_view[best];
-                n.op1_view[b] = cur.op1_view[best];
-                if max_c > n.commit_no[a] { n.commit_no[a] = max_c; }
-                if max_c > n.commit_no[b] { n.commit_no[b] = max_c; }
-                if cur.max_committed > 0 { n.vc_after_comm = true; }
-                spec::emit(em, 3, n);
-            }
-        }
-    }
-    // 4: Lagging replica catches up via StartView from higher-view primary (reconciles stale uncommitted op!).
-    for i in 0..3 {
-        if gfork_vsr::spec_healthy(cur, i) {
-            for p in 0..3 {
-                if p != i && gfork_vsr::spec_healthy(cur, p) &&
-                   (cur.view[p] % 3) == p && cur.view[p] > cur.view[i] {
-                    var n = cur;
-                    n.view[i] = cur.view[p];
-                    n.last_norm_view[i] = cur.view[p];
-                    n.op_no[i] = cur.op_no[p];
-                    n.op1_view[i] = cur.op1_view[p];
-                    n.commit_no[i] = cur.commit_no[p];
-                    spec::emit(em, 4, n);
-                }
-            }
-        }
-    }
-    // 5: VersionFence rolling upgrade (V2 quorum of r0 & r1 flips schema_ver 1->2; V1-only r2 halts!).
-    if !cur.fenced_once && cur.max_committed >= 1 &&
-       gfork_vsr::spec_healthy(cur, 0) && gfork_vsr::spec_healthy(cur, 1) && cur.view[0] == cur.view[1] {
-        var n = cur;
-        n.fenced_once = true;
-        n.schema_ver[0] = 2;
-        n.schema_ver[1] = 2;
-        if !n.halted[2] { n.halted[2] = true; }
-        spec::emit(em, 5, n);
-    }
-    // 6: LSE / bit-flip fault on any non-corrupt healthy replica (at most 1 fault at a time).
-    if !cur.repaired_once && !cur.corrupt[0] && !cur.corrupt[1] && !cur.corrupt[2] {
-        for i in 0..3 {
-            if gfork_vsr::spec_healthy(cur, i) && cur.op_no[i] > 0 {
-                var n = cur;
-                n.corrupt[i] = true;
-                spec::emit(em, 6, n);
-            }
-        }
-    }
-    // 7: Protocol-aware online LSE repair from healthy peer (or fail-closed safe_halt if no healthy peer!).
-    for i in 0..3 {
-        if cur.corrupt[i] && !cur.halted[i] {
-            var has_peer = false;
-            for peer in 0..3 {
-                if peer != i && gfork_vsr::spec_healthy(cur, peer) && cur.op_no[peer] >= cur.op_no[i] {
-                    has_peer = true;
-                }
-            }
-            var n = cur;
-            if has_peer {
-                n.corrupt[i] = false;
-                n.repaired_once = true;
-            } else {
-                n.halted[i] = true;
-            }
-            spec::emit(em, 7, n);
-        }
-    }
-    // 8: Live heartbeat toggle (genuine non-stuttering liveness at bounded horizon).
-    var nh = cur;
-    nh.hb_phase = if cur.hb_phase == 0 { 1 } else { 0 };
-    spec::emit(em, 8, nh);
-}
-
-pure fn ::spec_inv(s: const gfork_vsr::VsrSpecModel&, idx: i64) -> bool {
-    if idx == 0 {
-        // CommitBoundedByOp
-        for i in 0..3 { if s.commit_no[i] > s.op_no[i] { return false; } }
-        return true;
-    }
-    if idx == 1 {
-        // CommittedOpAgreement (no split-brain: every replica with commit_no >= 1 agrees on op1_view == commit1_view!)
-        if s.commit1_view > 0 {
-            for i in 0..3 {
-                if s.commit_no[i] >= 1 && s.op1_view[i] != s.commit1_view { return false; }
-            }
-        }
-        return true;
-    }
-    if idx == 2 {
-        // CommittedDurability (every primary at the max cluster view retains op_no >= max_committed!)
-        var max_v: u8 = 0;
-        for i in 0..3 { if s.view[i] > max_v { max_v = s.view[i]; } }
-        let p = (max_v % 3) as i64;
-        if s.view[p] == max_v && gfork_vsr::spec_healthy(s, p) {
-            if s.op_no[p] < s.max_committed { return false; }
-        }
-        return true;
-    }
-    if idx == 3 {
-        // VersionFenceSafety: V1-only replica 2 never silently applies schema_ver == 2!
-        return s.schema_ver[2] == 1 && (!s.fenced_once || s.halted[2]);
-    }
-    return true;
-}
-
-pure fn ::spec_wit(s: const gfork_vsr::VsrSpecModel&, idx: i64) -> bool {
-    if idx == 0 { return s.vc_after_comm && s.max_committed >= 1 && s.commit1_view > 0; }
-    if idx == 1 { return s.fenced_once && s.schema_ver[0] == 2 && s.halted[2]; }
-    if idx == 2 { return s.repaired_once && !s.corrupt[0] && !s.corrupt[1] && !s.corrupt[2]; }
-    return false;
-}
-
-pure fn ::spec_temp(s: const gfork_vsr::VsrSpecModel&, idx: i64, is_q: bool) -> bool {
-    if idx == 0 { return s.max_committed >= 2 && s.fenced_once && s.repaired_once; }
-    return false;
-}
-
-fn verify_vsr_spec(rep: spec::VerifyReport&) {
-    let inits: VsrSpecModel[1] = [VsrSpecModel {}];
-    let acts: (const u8[:])[9] = [
-        "propose", "prepare", "quorum_commit", "quorum_view_change",
-        "start_view_catchup", "version_fence", "lse_fault", "lse_repair", "heartbeat",
-    ];
-    let invs: (const u8[:])[4] = [
-        "CommitBoundedByOp", "CommittedOpAgreement", "CommittedDurability", "VersionFenceSafety",
-    ];
-    let wits: (const u8[:])[3] = ["ViewChangeAfterCommit", "VersionFenceHaltsV1", "LseRepairedOnline"];
-    let temps: spec::TemporalDesc[1] = [
-        spec::TemporalDesc { name: "CanCommitFenceAndRepair", kind: spec::TEMP_POSSIBLE },
-    ];
-    spec::verify_exact(
-        inits[..], acts[..], invs[..], wits[..], temps[..],
-        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: true, progress_every: 0, .. },
-        rep,
-    );
 }

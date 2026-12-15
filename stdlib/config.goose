@@ -1,12 +1,13 @@
 // Phase 34A1 (M4): Type-Safe Config Contracts (0 C++).
 // Atomic lattice default + override merging (`defaults < JSON < ENV < CLI`) over any
 // plain config struct via `#for <N, F> in fields<T>`, plus Stage-1.5 `#insert(whole_program)`
-// `@config` loader generation. Pair with a `sealed struct invariant` constructor in your
+// `#config` loader generation. Pair with a `sealed struct invariant` constructor in your
 // domain module to lift untrusted config drafts into Z3-proved sealed runtime configs.
 import std;
 import os;
 import json;
 import comptime;
+import app;
 
 namespace config;
 
@@ -360,30 +361,36 @@ fn append_flat_ident(out: u8[>..]&, qname: const u8[:]) {
     }
 }
 
-// Stage-1.5 `#insert(whole_program) #run config::emit_configs();` generator:
-// scans all parsed structs tagged with `@config` across all imported files, deduplicates
-// owners, qualifies colliding short names (`ns::Cfg` -> `load_ns_Cfg`), and emits both
-// 3-arg (process ENV) and 4-arg (explicit `env_kvs`) `load_<Name>` overloads.
+// Stage-1.5 `#insert(whole_program, produce) #run config::emit_configs();` generator:
+// scans all parsed structs tagged with `#config` across all imported files, deduplicates
+// owners, qualifies colliding short names (`ns::Cfg` -> `load_ns_Cfg`), emits `//#line`
+// source mappings back to each struct's declaring file/line, and emits both 3-arg (process ENV)
+// and 4-arg (explicit `env_kvs`) `load_<Name>` overloads.
 fn emit_configs() {
     let pool = decl_pool();
-    let notes = decl_notes();
+    let notes = decl_notes_by(pool, "config");
     let structs = decl_structs();
 
-    // Collect unique `@config` struct owners across all imported files.
+    // Collect unique `#config` struct owners + source locations across all imported files.
     var owners: (const u8[:])[>..] = [];
+    var files:  (const u8[:])[>..] = [];
+    var lines:  i64[>..]           = [];
     for n in notes {
-        if decl_str(pool, n.name) != "config" { continue; }
         let owner = decl_str(pool, n.owner);
-        var is_st = false;
-        for st in structs {
-            if decl_str(pool, st.name) == owner { is_st = true; break; }
+        var found_idx: i64 = -1;
+        for si in 0..structs.len {
+            if decl_str(pool, structs[si].name) == owner { found_idx = si; break; }
         }
-        if !is_st { continue; }
+        if found_idx < 0 { continue; }
         var dup = false;
         for prev in owners {
             if prev == owner { dup = true; break; }
         }
-        if !dup { owners.push(owner); }
+        if !dup {
+            owners.push(owner);
+            files.push(decl_str(pool, structs[found_idx].file));
+            lines.push(structs[found_idx].line);
+        }
     }
 
     var out: u8[>..] = [];
@@ -400,6 +407,7 @@ fn emit_configs() {
         } else {
             fn_suffix.append(sname);
         }
+        emit_line_dir(out, files[i], lines[i]);
         format(out, "fn load_", fn_suffix[..],
                "(json_text: const u8[:], env_prefix: const u8[:], cli_args: (const u8[:])[:]) -> ",
                owner, ", bool, u8[>..] {\n",
@@ -407,6 +415,7 @@ fn emit_configs() {
                "    let ok, err = config::merge_lattice(cfg, json_text, env_prefix, cli_args);\n",
                "    return cfg, ok, err;\n",
                "}\n");
+        emit_line_dir(out, files[i], lines[i]);
         format(out, "fn load_", fn_suffix[..],
                "(json_text: const u8[:], env_prefix: const u8[:], env_kvs: (const u8[:])[:], cli_args: (const u8[:])[:]) -> ",
                owner, ", bool, u8[>..] {\n",
@@ -414,6 +423,12 @@ fn emit_configs() {
                "    let ok, err = config::merge_lattice_kv(cfg, json_text, env_prefix, env_kvs, cli_args);\n",
                "    return cfg, ok, err;\n",
                "}\n");
+        emit_line_reset(out);
     }
     if out.len > 0 { emit(out); }
+}
+
+// Level-1 `app::wire` plugin descriptor for `#config` structs.
+pure fn p() -> app::Plugin {
+    return app::Plugin { name: "config", import_mod: "config", produce_call: "config::emit_configs()", .. };
 }

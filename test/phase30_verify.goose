@@ -1,6 +1,6 @@
 // Phase 30 Verification Suite — General Release Performance, Completion I/O (`io_ring`),
-// Inline SWAR Search/HTTP, Comptime `dispatch`, Baked JSON/SQLite & Official Conduit Parity.
-import std, os, fs, proc, test, prof, search, http, json, dispatch, io_ring, sqlite;
+// Inline SWAR Search/HTTP, Native `match` Dispatch, Baked JSON/SQLite & Official Conduit Parity.
+import std, os, fs, proc, test, prof, search, http, json, io_ring, sqlite;
 
 fn has_str(hay: const u8[:], needle: const u8[:]) -> bool {
     if needle.len == 0 { return true; }
@@ -153,7 +153,7 @@ fn main() { bad(0); }
                 str("be=", be, " lport=", lport, " wake=", got_wake, " tmo=", got_tmo, " leak_rc=", rc_leak.code));
 
     // -------------------------------------------------------------------------
-    // Test 4: Stage 30C — Inline SWAR `search`/`http` + Comptime `stdlib/dispatch.goose`
+    // Test 4: Stage 30C — Inline SWAR `search`/`http` + Native String `match` Dispatch
     // -------------------------------------------------------------------------
     let luts_ok = search::verify_all_luts();
     var swar_ok = true;
@@ -192,33 +192,27 @@ fn main() { bad(0); }
                 http::match_known_header("Accept-Encoding") == http::KH_ACCEPT_ENCODING &&
                 http::match_known_header("Sec-WebSocket-Key") == http::KH_SEC_WS_KEY &&
                 http::match_known_header("X-Custom") == -1;
-    let disp_gen = fs::join(wdir[..], "disp_gen.goose");
-    let _ = write_file(disp_gen[..], """
-import std, comptime, dispatch;
-fn emit_cli() {
-    var cases: dispatch::Case[>..] = [];
-    cases.push(dispatch::Case { key: "build", body: "return 1;" });
-    cases.push(dispatch::Case { key: "check", body: "return 2;" });
-    cases.push(dispatch::Case { key: "run",   body: "return 3;" });
-    cases.push(dispatch::Case { key: "test",  body: "return 4;" });
-    emit("fn dispatch_cmd(cmd: const u8[:]) -> i64 {\n");
-    let body = dispatch::emit_match("cmd", cases[..], "return -1;");
-    emit(body[..]);
-    emit("}\n");
-    var ci_cases: dispatch::Case[>..] = [];
-    ci_cases.push(dispatch::Case { key: "x-test-1", body: "return 10;" });
-    ci_cases.push(dispatch::Case { key: "content-type", body: "return 20;" });
-    emit("fn dispatch_hdr(h: const u8[:]) -> i64 {\n");
-    let hbody = dispatch::emit_match("h", ci_cases[..], "return -1;", true);
-    emit(hbody[..]);
-    emit("}\n");
-}
-""");
     let disp_src = fs::join(wdir[..], "disp_use.goose");
     let _ = write_file(disp_src[..], """
 import std;
-#import .disp_gen;
-#insert #run emit_cli();
+fn dispatch_cmd(cmd: const u8[:]) -> i64 {
+    return match cmd {
+        "build" => 1,
+        "check" => 2,
+        "run"   => 3,
+        "test"  => 4,
+        _       => -1,
+    };
+}
+fn dispatch_hdr(h: const u8[:]) -> i64 {
+    var lo: u8[>..] = [];
+    for b in h { lo.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }); }
+    return match lo[..] {
+        "x-test-1"     => 10,
+        "content-type" => 20,
+        _              => -1,
+    };
+}
 fn main() {
     assert(dispatch_cmd("build") == 1);
     assert(dispatch_cmd("check") == 2);
@@ -233,7 +227,7 @@ fn main() {
 """);
     let rc_disp = proc::run([exe_s, "run", "--no-z3", disp_src[..]], "", "");
     let disp_ok = rc_disp.code == 0 && has_str(rc_disp.out[..], "DISP_OK");
-    test::check(r, "4_inline_swar_search_http_and_comptime_dispatch",
+    test::check(r, "4_inline_swar_search_http_and_native_match_dispatch",
                 luts_ok && swar_ok && kh_ok && disp_ok,
                 str("luts=", luts_ok, " swar=", swar_ok, " kh=", kh_ok, " disp=", disp_ok, " err=", rc_disp.err[..]));
 

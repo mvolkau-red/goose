@@ -131,6 +131,17 @@ inline void AuditReport(Ast &ast, FILE *out, const string &format = "text") {
                 fprintf(out, "%s%s", i ? "," : "", JsonQ(rel_ch[i]).c_str());
             fprintf(out, "]}");
         }
+        fprintf(out, "],\"comptime_tcb\":[");
+        for (size_t i = 0; i < ast.comptime_tcb.size(); i++) {
+            auto &ct = ast.comptime_tcb[i];
+            fprintf(out, "%s{\"kind\":%s,\"call\":%s,\"file\":%s,\"line\":%d,\"native\":%s,\"pure\":%s,\"cached\":%s,\"reads\":[",
+                    i ? "," : "", JsonQ(ct.kind).c_str(), JsonQ(ct.call).c_str(),
+                    JsonQ(ct.file).c_str(), ct.line,
+                    ct.native ? "true" : "false", ct.pure ? "true" : "false", ct.cached ? "true" : "false");
+            for (size_t ri = 0; ri < ct.reads.size(); ri++)
+                fprintf(out, "%s%s", ri ? "," : "", JsonQ(ct.reads[ri]).c_str());
+            fprintf(out, "]}");
+        }
         fprintf(out, "]}\n");
         return;
     }
@@ -146,6 +157,17 @@ inline void AuditReport(Ast &ast, FILE *out, const string &format = "text") {
                 fprintf(out, "  %d: extern fn %s = \"%s\"", sf->line.line, string(sf->qname).c_str(), sf->cname.c_str());
                 if (!sf->dylib.empty()) fprintf(out, " from \"%s\"", sf->dylib.c_str());
             } else fprintf(out, "  %d: trusted fn %s", sf->line.line, string(sf->qname).c_str());
+            fputc('\n', out);
+        }
+    }
+    if (!ast.comptime_tcb.empty()) {
+        fprintf(out, "comptime TCB: %d directive(s)\n", (int)ast.comptime_tcb.size());
+        for (auto &ct : ast.comptime_tcb) {
+            fprintf(out, "  %s:%d: [%s%s%s%s] %s",
+                    ct.file.c_str(), ct.line, ct.kind.c_str(),
+                    ct.native ? " native" : "", ct.pure ? " pure" : " impure",
+                    ct.cached ? " cached" : "", ct.call.c_str());
+            if (!ct.reads.empty()) fprintf(out, " (reads %d file(s))", (int)ct.reads.size());
             fputc('\n', out);
         }
     }

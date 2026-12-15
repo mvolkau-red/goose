@@ -585,9 +585,15 @@ inline bool CanUseTccObjects(const BuildOptions &opts, bool has_native) {
 // followed by a single fast link.
 struct ResidentLinkInfo {
     bool valid = false;
+    bool use_tcc_obj = true;
+    bool use_sys_linker = false;
     string runtime_obj;
     string main_obj;
     vector<string> shard_objs;
+    vector<string> nativersps;
+    string tcc_support_lib;
+    Toolchain tc;
+    BuildOptions opts;
 };
 
 inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &sp,
@@ -810,12 +816,16 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                             timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
                         if (res_info) {
                             res_info->valid = true;
+                            res_info->use_tcc_obj = true;
+                            res_info->use_sys_linker = false;
                             res_info->runtime_obj = rtobj;
                             res_info->main_obj = jobs[0].objpath;
                             res_info->shard_objs.clear();
                             res_info->shard_objs.reserve(sp.shards.size());
                             for (size_t si = 0; si < sp.shards.size(); si++)
                                 res_info->shard_objs.push_back(jobs[si + 1].objpath);
+                            res_info->nativersps.clear();
+                            res_info->tcc_support_lib.clear();
                         }
                         fprintf(msgs, "built %s\n", exe.c_str());
                         return 0;
@@ -832,6 +842,21 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                     auto support = cat(tcc_libpath, "/libtcc1.a");
                     if (PathExists(support)) objects.push_back(support);
                     if (!b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+                    if (res_info) {
+                        res_info->valid = true;
+                        res_info->use_tcc_obj = true;
+                        res_info->use_sys_linker = true;
+                        res_info->runtime_obj = rtobj;
+                        res_info->main_obj = jobs[0].objpath;
+                        res_info->shard_objs.clear();
+                        res_info->shard_objs.reserve(sp.shards.size());
+                        for (size_t si = 0; si < sp.shards.size(); si++)
+                            res_info->shard_objs.push_back(jobs[si + 1].objpath);
+                        res_info->nativersps = nativersps;
+                        res_info->tcc_support_lib = PathExists(support) ? support : "";
+                        res_info->tc = tc;
+                        res_info->opts = opts;
+                    }
                     if (timings)
                         timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
                     fprintf(msgs, "built %s\n", exe.c_str());
@@ -935,6 +960,21 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     }
     auto t_link0 = chrono::steady_clock::now();
     if (!b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+    if (res_info && !opts.dryrun && !opts.shared) {
+        res_info->valid = true;
+        res_info->use_tcc_obj = false;
+        res_info->use_sys_linker = true;
+        res_info->runtime_obj = rtobj;
+        res_info->main_obj = jobs[0].objpath;
+        res_info->shard_objs.clear();
+        res_info->shard_objs.reserve(sp.shards.size());
+        for (size_t si = 0; si < sp.shards.size(); si++)
+            res_info->shard_objs.push_back(jobs[si + 1].objpath);
+        res_info->nativersps = nativersps;
+        res_info->tcc_support_lib.clear();
+        res_info->tc = tc;
+        res_info->opts = opts;
+    }
     if (timings) timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
     return 0;

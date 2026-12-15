@@ -2,14 +2,14 @@
 //   L1: par.h rejects non-local `return ... from` escaping `par for`
 //   L2: Z3 proves struct field invariants & QF_ABV fixed array contracts + --contracts=prove|check|off
 //   L3: TLA+ @sometimes reachability, LOCAL, ACTION_CONSTRAINT, POSTCONDITION
-//   L4: stdlib/linearizability.goose (linearizable + non-linearizable + ASCII timeline)
+//   L4: stdlib/linearize.goose (linearizable + non-linearizable + ASCII timeline)
 //       + sim::sometimes + P-style bounded-time liveness monitors
 import std;
 import os;
 import proc;
 import fs;
 import sim;
-import linearizability;
+import linearize;
 import test;
 
 // ---- L2: Struct field & QF_ABV fixed array contracts (proved by Z3!) ----
@@ -43,11 +43,20 @@ pure fn array_non_interfere(v1: i64, v2: i64) -> i64
 }
 
 // ---- L4: Sequential reference model for atomic register (kind 0=READ, 1=WRITE) ----
-pure fn reg_step(st: i64, kind: i64, arg: i64) -> linearizability::StepResult<i64> {
-    if kind == 0 {
-        return linearizability::StepResult<i64> { next: st, ret: st, ok: true };
+struct RegOp { kind: i64, arg: i64 }
+
+pure fn reg_step(st: i64, op: RegOp) -> linearize::StepRes<i64, i64> {
+    if op.kind == 0 {
+        return linearize::StepRes<i64, i64> { next: st, res: st, ok: true };
     }
-    return linearizability::StepResult<i64> { next: arg, ret: 0, ok: true };
+    return linearize::StepRes<i64, i64> { next: op.arg, res: 0, ok: true };
+}
+pure fn reg_eq(a: i64, b: i64) -> bool { return a == b; }
+pure fn reg_hash(st: i64) -> u64 { return hash_mix(st as! u64); }
+fn reg_fmt(op: RegOp, res: i64, indet: bool, out: u8[>..]&) {
+    if op.kind == 0 { format(out, "READ()->", res); }
+    else { format(out, "WRITE(", op.arg, ")"); }
+    if indet { out.append("?"); }
 }
 
 fn test_linearizability(t: test::Suite&) {
@@ -57,33 +66,33 @@ fn test_linearizability(t: test::Suite&) {
     //    c2: READ() -> 0  [2..8]   (overlaps write, linearizes before WRITE(10))
     //    c1: WRITE(20) [16..25]
     //    c0: READ() -> 20 [20..30]
-    var h1 = linearizability::History { .. };
-    linearizability::record(h1, 0, 1, 10, 0, 0, 10);
-    linearizability::record(h1, 1, 0, 0, 10, 5, 15);
-    linearizability::record(h1, 2, 0, 0, 0, 2, 8);
-    linearizability::record(h1, 1, 1, 20, 0, 16, 25);
-    linearizability::record(h1, 0, 0, 0, 20, 20, 30);
+    var h1 = linearize::History<RegOp, i64> { .. };
+    linearize::record(h1, 0, 0, 10, RegOp { kind: 1, arg: 10 }, 0);
+    linearize::record(h1, 1, 5, 15, RegOp { kind: 0, arg: 0 }, 10);
+    linearize::record(h1, 2, 2, 8, RegOp { kind: 0, arg: 0 }, 0);
+    linearize::record(h1, 1, 16, 25, RegOp { kind: 1, arg: 20 }, 0);
+    linearize::record(h1, 0, 20, 30, RegOp { kind: 0, arg: 0 }, 20);
 
     var order: i64[>..] = [];
-    let ok1 = linearizability::check(h1, 0, order, reg_step);
+    let ok1 = linearize::check(h1, 0, order, reg_step, reg_eq, reg_hash).linearizable;
     test::check(t, "linearizability_accepts_valid_concurrent_history", ok1 && order.len == 5);
 
     // 2. Non-linearizable stale-read history:
     //    c0: WRITE(10) [0..5]
     //    c1: READ() -> 10 [6..10]
     //    c2: READ() -> 0  [12..15]   (invoked strictly AFTER WRITE(10) returned!)
-    var h2 = linearizability::History { .. };
-    linearizability::record(h2, 0, 1, 10, 0, 0, 5);
-    linearizability::record(h2, 1, 0, 0, 10, 6, 10);
-    linearizability::record(h2, 2, 0, 0, 0, 12, 15);
+    var h2 = linearize::History<RegOp, i64> { .. };
+    linearize::record(h2, 0, 0, 5, RegOp { kind: 1, arg: 10 }, 0);
+    linearize::record(h2, 1, 6, 10, RegOp { kind: 0, arg: 0 }, 10);
+    linearize::record(h2, 2, 12, 15, RegOp { kind: 0, arg: 0 }, 0);
 
-    let ok2 = linearizability::check(h2, 0, order, reg_step);
+    let ok2 = linearize::check(h2, 0, order, reg_step, reg_eq, reg_hash).linearizable;
     test::check(t, "linearizability_rejects_stale_read_history", !ok2);
 
     var tl: u8[>..] = [];
-    linearizability::format_timeline(h2, tl);
+    linearize::format_timeline(h2, tl, reg_fmt);
     test::check(t, "linearizability_formats_ascii_timeline",
-                test::contains(tl, "op#0") && test::contains(tl, "op#2") && test::contains(tl, "[0..5]"));
+                test::contains(tl, "#0") && test::contains(tl, "#2") && test::contains(tl, "[0..5]"));
 }
 
 fn test_sim_sometimes_and_monitors(t: test::Suite&) {

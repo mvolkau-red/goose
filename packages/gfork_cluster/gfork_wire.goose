@@ -1,5 +1,5 @@
 // Stage 34B: Pipelined Binary Wire Codec (`0x474B`) + Optional Thin RESP3 Front-End
-// (`stdlib/gfork_wire.goose`).
+// (`packages/gfork_cluster/gfork_wire.goose`).
 //
 // Provides dual-mode networked access over `GforkKV` (supporting P1..P16 pipelining):
 //   1. Native binary wire framing (`0x474B` magic "GK", 16-byte request header,
@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, sim, storage_sim, gfork_core, gfork_kv, tcp;
+import std, sim, binary, storage_sim, gfork_core, gfork_kv, tcp;
 
 namespace gfork_wire;
 
@@ -35,22 +35,6 @@ const RESP_INVALID:    i64 = -1;
 const RESP_INCOMPLETE: i64 = 0;
 const RESP_OK:         i64 = 1;
 
-inline fn put_u16_le(dst: u8[:], off: i64, v: u16) {
-    dst[off + 0] = (v & 255) as! u8;
-    dst[off + 1] = ((v >> 8) & 255) as! u8;
-}
-
-inline fn put_u32_le(dst: u8[:], off: i64, v: u32) {
-    dst[off + 0] = (v & 255) as! u8;
-    dst[off + 1] = ((v >> 8) & 255) as! u8;
-    dst[off + 2] = ((v >> 16) & 255) as! u8;
-    dst[off + 3] = ((v >> 24) & 255) as! u8;
-}
-
-inline fn put_u64_le(dst: u8[:], off: i64, v: u64) {
-    for b in 0..8 { dst[off + b] = ((v >> (b * 8)) & 255) as! u8; }
-}
-
 // ============================================================================
 // 1. Native Binary Wire Codec (P1..P16 Pipelining, DoS-Bounded)
 // ============================================================================
@@ -58,12 +42,12 @@ inline fn put_u64_le(dst: u8[:], off: i64, v: u64) {
 fn encode_req(op: u8, req_id: u32, key: const u8[:], val: const u8[:], out: u8[>..]&) {
     let base = out.len;
     out.resize(base + REQ_HDR_BYTES, 0);
-    put_u16_le(out[..], base + 0, WIRE_MAGIC);
+    binary::put_u16le(out[..], base + 0, WIRE_MAGIC);
     out[base + 2] = op;
     out[base + 3] = 0;
-    put_u32_le(out[..], base + 4, req_id);
-    put_u32_le(out[..], base + 8, key.len as! u32);
-    put_u32_le(out[..], base + 12, val.len as! u32);
+    binary::put_u32le(out[..], base + 4, req_id);
+    binary::put_u32le(out[..], base + 8, key.len as! u32);
+    binary::put_u32le(out[..], base + 12, val.len as! u32);
     if key.len > 0 { out.append(key); }
     if val.len > 0 { out.append(val); }
 }
@@ -71,12 +55,12 @@ fn encode_req(op: u8, req_id: u32, key: const u8[:], val: const u8[:], out: u8[>
 fn encode_resp(status: u8, req_id: u32, lsn: u64, val: const u8[:], out: u8[>..]&) {
     let base = out.len;
     out.resize(base + RESP_HDR_BYTES, 0);
-    put_u16_le(out[..], base + 0, WIRE_MAGIC);
+    binary::put_u16le(out[..], base + 0, WIRE_MAGIC);
     out[base + 2] = status;
     out[base + 3] = 0;
-    put_u32_le(out[..], base + 4, req_id);
-    put_u64_le(out[..], base + 8, lsn);
-    put_u32_le(out[..], base + 16, val.len as! u32);
+    binary::put_u32le(out[..], base + 4, req_id);
+    binary::put_u64le(out[..], base + 8, lsn);
+    binary::put_u32le(out[..], base + 16, val.len as! u32);
     if val.len > 0 { out.append(val); }
 }
 

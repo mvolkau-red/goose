@@ -1,13 +1,13 @@
-// Stage 34A2: Opt-In Tamper-Evident Cryptographic Ledger (stdlib/merkle_log.goose).
+// Stage 34A2: Opt-In Tamper-Evident Cryptographic Ledger (`packages/gfork_cluster/merkle_log.goose`).
 // RFC 6962 append-only BLAKE3-256 Merkle Mountain Range (MMR) over sealed GforkCore
 // segments + per-group-commit batch linear `prev_blake3` chain Dual Proof +
 // 1-line `Signer` seam (64-byte sig slot: BLAKE3-HMAC witness in 34A2; Ed25519 drop-in
 // in Phase 37A with zero struct rewrite) + compaction-safe anchored epochs + opt-in
-// per-bucket `RetentionPolicy.Forever` + native `@spec::model("gfork_merkle")`.
+// per-bucket `RetentionPolicy.Forever` (formal spec in `stdlib/specs/merkle_log_spec.goose`).
 //
 // Zero-Tax Default Guarantee: 0% overhead unless a bucket/DB explicitly opts into
 // tamper-evident verification.
-import std, blake3, spec;
+import std, binary, blake3;
 
 namespace merkle_log;
 
@@ -20,24 +20,6 @@ const MAX_MMR_LEVEL: i64 = 48;
 enum RetentionPolicy {
     Compactable,
     Forever,
-}
-
-inline fn put_u32_le(dst: u8[:], off: i64, v: u32) {
-    dst[off + 0] = (v & 255) as! u8;
-    dst[off + 1] = ((v >> 8) & 255) as! u8;
-    dst[off + 2] = ((v >> 16) & 255) as! u8;
-    dst[off + 3] = ((v >> 24) & 255) as! u8;
-}
-
-inline fn put_u64_le(dst: u8[:], off: i64, v: u64) {
-    dst[off + 0] = (v & 255) as! u8;
-    dst[off + 1] = ((v >> 8) & 255) as! u8;
-    dst[off + 2] = ((v >> 16) & 255) as! u8;
-    dst[off + 3] = ((v >> 24) & 255) as! u8;
-    dst[off + 4] = ((v >> 32) & 255) as! u8;
-    dst[off + 5] = ((v >> 40) & 255) as! u8;
-    dst[off + 6] = ((v >> 48) & 255) as! u8;
-    dst[off + 7] = ((v >> 56) & 255) as! u8;
 }
 
 // RFC 6962 domain-separated BLAKE3-256 hashes (node combiner delegates to `blake3::hash_pair`).
@@ -56,7 +38,7 @@ fn batch_chain_hash(prev_hash: const u8[32]&, batch_lsn: u64, batch_digest: cons
     var buf: u8[73] = [0; 73];
     buf[0] = BATCH_PREFIX;
     for i in 0..32 { buf[1 + i] = prev_hash[i]; }
-    put_u64_le(buf[..], 33, batch_lsn);
+    binary::put_u64le(buf[..], 33, batch_lsn);
     for i in 0..32 { buf[41 + i] = batch_digest[i]; }
     return blake3::hash(buf[..]);
 }
@@ -65,7 +47,7 @@ fn epoch_anchor_hash(prev_root: const u8[32]&, epoch_id: u64, state_root: const 
     var buf: u8[73] = [0; 73];
     buf[0] = EPOCH_PREFIX;
     for i in 0..32 { buf[1 + i] = prev_root[i]; }
-    put_u64_le(buf[..], 33, epoch_id);
+    binary::put_u64le(buf[..], 33, epoch_id);
     for i in 0..32 { buf[41 + i] = state_root[i]; }
     return blake3::hash(buf[..]);
 }
@@ -101,7 +83,7 @@ struct WitnessSigner {
 fn witness_signer_init(witness_id: u64, seed_label: const u8[:]) -> WitnessSigner {
     var mat: u8[>..] = [];
     mat.resize(8, 0);
-    put_u64_le(mat[..], 0, witness_id);
+    binary::put_u64le(mat[..], 0, witness_id);
     mat.append(seed_label);
     return WitnessSigner {
         key: blake3::derive_key("gfork.merkle_log.witness.v1", mat[..]),
@@ -132,14 +114,14 @@ struct SignedCheckpoint {
 }
 
 fn encode_checkpoint_payload(cp: const SignedCheckpoint&, out: u8[108]&) {
-    put_u32_le(out[..], 0, CP_MAGIC);
-    put_u64_le(out[..], 4, cp.epoch_id);
-    put_u64_le(out[..], 12, cp.tree_size as! u64);
-    put_u64_le(out[..], 20, cp.sealed_lsn);
-    put_u64_le(out[..], 28, cp.lsn);
+    binary::put_u32le(out[..], 0, CP_MAGIC);
+    binary::put_u64le(out[..], 4, cp.epoch_id);
+    binary::put_u64le(out[..], 12, cp.tree_size as! u64);
+    binary::put_u64le(out[..], 20, cp.sealed_lsn);
+    binary::put_u64le(out[..], 28, cp.lsn);
     for i in 0..32 { out[36 + i] = cp.mmr_root[i]; }
     for i in 0..32 { out[68 + i] = cp.chain_head[i]; }
-    put_u64_le(out[..], 100, cp.witness_id);
+    binary::put_u64le(out[..], 100, cp.witness_id);
 }
 
 fn sign_checkpoint<S>(signer: const S&, cp: SignedCheckpoint&) {
@@ -512,147 +494,4 @@ fn verify_dual_proof<S>(signer: const S&, dp: const DualProof&,
     }
     if prev_lsn != dp.target_lsn { return false; }
     return blake3::digest_eq(cur, cp.chain_head);
-}
-
-// ============================================================================
-// 4. Native `@spec::model("gfork_merkle")` (Non-Tautological Exact Model)
-// ============================================================================
-
-@spec::model("gfork_merkle")
-struct MerkleSpecModel {
-    sealed_count:     u8 = 0,
-    sealed_lsn:       u8 = 0,
-    last_lsn:         u8 = 0,
-    tail_len:         u8 = 0,
-    epoch_id:         u8 = 0,
-    witness_size:     u8 = 0,
-    witness_lsn:      u8 = 0,
-    forever_writes:   u8 = 0,
-    forever_retained: u8 = 0,
-    compact_live:     u8 = 0,
-    reader_active:    u8 = 0, // toggles 0 <-> 1 for genuine live read cycles without fake no-op self-loops
-}
-
-// Real abstract DualProof verifier logic shared by `@spec` adversarial probes.
-pure fn spec_verify_dual(old_sz: u8, new_sz: u8, sealed_lsn: u8, target_lsn: u8,
-                         tail_len: u8, cp_sz: u8, cp_sealed: u8, cp_lsn: u8) -> bool {
-    if old_sz == 0 || new_sz < old_sz || new_sz != cp_sz { return false; }
-    if sealed_lsn != cp_sealed || target_lsn != cp_lsn { return false; }
-    if tail_len == 0 { return sealed_lsn == target_lsn; }
-    return sealed_lsn + tail_len == target_lsn;
-}
-
-fn ::spec_step(cur: const merkle_log::MerkleSpecModel&, em: spec::Emitter<merkle_log::MerkleSpecModel>&) {
-    // 0: AppendBatch (compactable bucket write into active linear tail)
-    if cur.last_lsn < 3 && cur.tail_len < 2 {
-        var n = cur;
-        n.last_lsn += 1;
-        n.tail_len += 1;
-        n.compact_live += 1;
-        spec::emit(em, 0, n);
-    }
-    // 1: AppendForeverBatch (`.Forever` audit bucket write into active linear tail)
-    if cur.last_lsn < 3 && cur.tail_len < 2 && cur.forever_writes < 2 {
-        var n = cur;
-        n.last_lsn += 1;
-        n.tail_len += 1;
-        n.forever_writes += 1;
-        n.forever_retained += 1;
-        spec::emit(em, 1, n);
-    }
-    // 2: SealSegment (flushes active tail into append-only MMR)
-    if cur.tail_len > 0 && cur.sealed_count < 3 {
-        var n = cur;
-        n.sealed_count += 1;
-        n.sealed_lsn = cur.last_lsn;
-        n.tail_len = 0;
-        spec::emit(em, 2, n);
-    }
-    // 3: WitnessCheckpoint (signs `(sealed_count, sealed_lsn, last_lsn)` checkpoint)
-    if cur.sealed_count > 0 && (cur.sealed_count > cur.witness_size || cur.last_lsn > cur.witness_lsn) {
-        var n = cur;
-        n.witness_size = cur.sealed_count;
-        n.witness_lsn = cur.last_lsn;
-        spec::emit(em, 3, n);
-    }
-    // 4: AnchorCompactionEpoch (reclaims compactable versions down to 1 while preserving `.Forever`!)
-    if cur.sealed_count > 0 && cur.sealed_count < 3 && cur.epoch_id < 1 && cur.compact_live > 1 {
-        var n = cur;
-        n.epoch_id += 1;
-        n.sealed_count += 1;
-        n.compact_live = 1;
-        // Re-anchors existing tail cleanly (tail_len unchanged, sealed_lsn unchanged if covered_lsn <= sealed_lsn).
-        spec::emit(em, 4, n);
-    }
-    // 5/6: Reader verify begin / finish (non-stuttering live cycle verifying DualProof invariants).
-    if cur.reader_active == 0 {
-        var n = cur;
-        n.reader_active = 1;
-        spec::emit(em, 5, n);
-    } else {
-        var n = cur;
-        n.reader_active = 0;
-        spec::emit(em, 6, n);
-    }
-}
-
-pure fn ::spec_inv(s: const merkle_log::MerkleSpecModel&, idx: i64) -> bool {
-    if idx == 0 {
-        // ConsistentPrefix & TailIntegrity
-        return s.witness_size <= s.sealed_count &&
-               s.witness_lsn <= s.last_lsn &&
-               s.sealed_lsn <= s.last_lsn &&
-               s.sealed_lsn + s.tail_len == s.last_lsn;
-    }
-    if idx == 1 {
-        // ForeverRetained: `.Forever` bucket history is never dropped by compaction!
-        return s.forever_retained == s.forever_writes;
-    }
-    if idx == 2 {
-        // VerifierRejectsTruncationAndForgery: for any witnessed state, truncated tail or forged LSN MUST fail!
-        if s.witness_size == 0 { return true; }
-        let ok_honest = merkle_log::spec_verify_dual(
-            s.witness_size, s.sealed_count, s.sealed_lsn, s.last_lsn,
-            s.tail_len, s.sealed_count, s.sealed_lsn, s.last_lsn);
-        let bad_trunc = s.tail_len > 0 && merkle_log::spec_verify_dual(
-            s.witness_size, s.sealed_count, s.sealed_lsn, s.last_lsn,
-            s.tail_len - 1, s.sealed_count, s.sealed_lsn, s.last_lsn);
-        let bad_lsn = merkle_log::spec_verify_dual(
-            s.witness_size, s.sealed_count, s.sealed_lsn, s.last_lsn + 1,
-            s.tail_len, s.sealed_count, s.sealed_lsn, s.last_lsn);
-        let bad_rollback = s.witness_size > 1 && merkle_log::spec_verify_dual(
-            s.witness_size, s.witness_size - 1, s.sealed_lsn, s.last_lsn,
-            s.tail_len, s.sealed_count, s.sealed_lsn, s.last_lsn);
-        return ok_honest && !bad_trunc && !bad_lsn && !bad_rollback;
-    }
-    return true;
-}
-
-pure fn ::spec_wit(s: const merkle_log::MerkleSpecModel&, idx: i64) -> bool {
-    if idx == 0 { return s.epoch_id == 1 && s.compact_live == 1 && s.forever_retained >= 1; }
-    if idx == 1 { return s.witness_size >= 1 && s.tail_len >= 1 && s.last_lsn > s.sealed_lsn; }
-    return false;
-}
-
-pure fn ::spec_temp(s: const merkle_log::MerkleSpecModel&, idx: i64, is_q: bool) -> bool {
-    if idx == 0 { return s.epoch_id == 1 && s.witness_size == s.sealed_count && s.forever_retained >= 1; }
-    return false;
-}
-
-fn verify_merkle_spec(rep: spec::VerifyReport&) {
-    let inits: MerkleSpecModel[1] = [MerkleSpecModel {}];
-    let acts: (const u8[:])[7] = [
-        "append_batch", "append_forever", "seal_segment", "witness_checkpoint",
-        "anchor_compaction", "reader_begin", "reader_end",
-    ];
-    let invs: (const u8[:])[3] = ["ConsistentPrefixAndTail", "ForeverRetained", "VerifierRejectsForgery"];
-    let wits: (const u8[:])[2] = ["CompactionPreservesForever", "DualProofActiveTail"];
-    let temps: spec::TemporalDesc[1] = [
-        spec::TemporalDesc { name: "CanReachAnchoredWitness", kind: spec::TEMP_POSSIBLE },
-    ];
-    spec::verify_exact(
-        inits[..], acts[..], invs[..], wits[..], temps[..],
-        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: true, progress_every: 0, .. },
-        rep,
-    );
 }

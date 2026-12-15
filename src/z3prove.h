@@ -985,8 +985,15 @@ struct ContractProver {
         return nullptr;
     }
 
-    static bool MayMutateSealed(const SStruct *st, const SFunction *sf) {
-        return st && st->issealed && sf && (sf->trusted || sf->line.fileidx == st->line.fileidx);
+    bool MayMutateSealed(const SStruct *st, const SFunction *sf, const Node *site = nullptr) const {
+        if (!st || !st->issealed || !sf) return false;
+        if (site) {
+            int orig = ast.OriginFileOf(site->line.fileidx);
+            if (orig != site->line.fileidx)
+                return orig == st->line.fileidx && sf->line.fileidx == st->line.fileidx;
+            return orig == st->line.fileidx || sf->trusted;
+        }
+        return sf->trusted || ast.OriginFileOf(sf->line.fileidx) == st->line.fileidx;
     }
 
     static bool SpUsesSealedInv(FnSpec *sp) {
@@ -1797,7 +1804,7 @@ struct ContractProver {
                                 AssumeStructInv(si, tv);
                     }
                 if (b == B_DEFAULT) {
-                    if (auto si = SealedInvInst(n->exprtype); si && cur && MayMutateSealed(si->st, cur->sf)) {
+                    if (auto si = SealedInvInst(n->exprtype); si && cur && MayMutateSealed(si->st, cur->sf, n)) {
                         VarDef tmp {};
                         tmp.type = n->exprtype;
                         auto bv64 = Z3_mk_bv_sort(c, 64);
@@ -1825,7 +1832,7 @@ struct ContractProver {
             case NK_StructLit: {
                 auto sl = static_cast<StructLit *>(n);
                 if (sl->sinst && sl->sinst->st && sl->sinst->st->issealed && !sl->sinst->invariants.empty() &&
-                    cur && MayMutateSealed(sl->sinst->st, cur->sf)) {
+                    cur && MayMutateSealed(sl->sinst->st, cur->sf, sl)) {
                     VarDef tmp {};
                     tmp.type = sl->exprtype;
                     PopulateStructLit(&tmp, sl);
@@ -2212,7 +2219,7 @@ struct ContractProver {
                     auto init = d->inits.size() == d->defs.size() ? d->inits[i] : nullptr;
                     if (auto sl = init ? Is<StructLit>(init) : nullptr; sl && sl->sinst) {
                         PopulateStructLit(v, sl);
-                        if (auto si = SealedInvInst(v->type); si && cur && MayMutateSealed(si->st, cur->sf))
+                        if (auto si = SealedInvInst(v->type); si && cur && MayMutateSealed(si->st, cur->sf, sl))
                             VerifyStructInv(sl, si, v, "construct");
                         continue;
                     }
@@ -2251,7 +2258,7 @@ struct ContractProver {
                                 else if (ft->kind == TY_SLICE || (ft->kind == TY_ARRAY && ft->arr->akind != A_FIXED))
                                     st.flens[{ v, (int)fi }] = Z3_mk_int64(c, 0, bv64);
                             }
-                            if (cur && MayMutateSealed(si->st, cur->sf))
+                            if (cur && MayMutateSealed(si->st, cur->sf, d))
                                 VerifyStructInv(d, si, v, "default init");
                         } else if (auto cc = Is<Call>(init); cc && cc->builtin < 0 &&
                                    cc->spec && cc->spec->sf && !cc->spec->sf->isextern) {
@@ -2406,7 +2413,7 @@ struct ContractProver {
                     if (auto sl = Is<StructLit>(a->rhs); sl && sl->sinst) {
                         EraseFieldsOf(tv);
                         PopulateStructLit(tv, sl);
-                        if (auto si = SealedInvInst(tv->type); si && cur && MayMutateSealed(si->st, cur->sf))
+                        if (auto si = SealedInvInst(tv->type); si && cur && MayMutateSealed(si->st, cur->sf, sl))
                             VerifyStructInv(sl, si, tv, "assign");
                         return true;
                     }
@@ -3929,16 +3936,23 @@ struct ContractProver {
             }
         }
         if (cfg.verdict) {
-            int ext_cnt = 0, trusted_cnt = 0, narrow_cnt = 0;
-            struct TrapSite { int kind_id; const char *kind; int file, line, col; };
+            auto bucket_of = [&](int fi) -> int {
+                if (fi < 0 || fi >= (int)ast.sources.size()) return 0;
+                if (ast.StdlibFile(fi)) return 2;
+                if ((fi < (int)ast.filepkg.size() && ast.filepkg[fi] > 0) || ast.FetchedOrBuiltinFile(fi)) return 1;
+                return 0;
+            };
+            int ext_b[3] = { 0, 0, 0 }, trusted_b[3] = { 0, 0, 0 }, narrow_b[3] = { 0, 0, 0 };
+            struct TrapSite { int kind_id; const char *kind; int file, line, col; int bucket; };
             vector<TrapSite> trap_sites;
             set<tuple<int, int, int, int>> trap_seen;
-            int trap_counts[5] = { 0, 0, 0, 0, 0 }; // 0=bounds, 1=div, 2=overflow, 3=assert, 4=abort
+            int trap_counts_b[3][5] = {}; // [bucket][0=bounds, 1=div, 2=overflow, 3=assert, 4=abort]
             auto add_trap = [&](int kid, const char *kname, const Line &ln) {
-                if (ln.fileidx < 0 || ln.fileidx >= (int)ast.sources.size() || ast.StdlibFile(ln.fileidx)) return;
+                if (ln.fileidx < 0 || ln.fileidx >= (int)ast.sources.size()) return;
                 if (trap_seen.insert({ kid, ln.fileidx, ln.line, ln.col }).second) {
-                    trap_counts[kid]++;
-                    trap_sites.push_back({ kid, kname, ln.fileidx, ln.line, ln.col });
+                    int bk = bucket_of(ln.fileidx);
+                    trap_counts_b[bk][kid]++;
+                    if (bk != 2) trap_sites.push_back({ kid, kname, ln.fileidx, ln.line, ln.col, bk });
                 }
             };
             auto check_arith = [&](TypeExpr *t, bool is_div_mod, bool nonneg, Node *rhs, bool nochk, const Line &ln) {
@@ -3953,10 +3967,11 @@ struct ContractProver {
                 }
             };
             set<SFunction *> seen_fn;
+            vector<SFunction *> shadow_fns;
             function<void(Node *)> scan_body = [&](Node *n) {
                 if (!n) return;
                 if (auto ac = Is<AsCast>(n)) {
-                    if (ac->unchecked && !ac->implicit) narrow_cnt++;
+                    if (ac->unchecked && !ac->implicit) narrow_b[bucket_of(ac->line.fileidx)]++;
                     if (ac->totype && ac->totype->ix && !ac->nobc) add_trap(0, "bounds", ac->line);
                     if (!ac->unchecked && ac->totype && ac->totype->kind == TY_INT &&
                         ac->totype->intstorage != IS_VARINT && ac->child && ac->child->exprtype) {
@@ -4013,18 +4028,28 @@ struct ContractProver {
                 }
                 n->Children(scan_body);
             };
+            for (auto sf : ast.functions)
+                if (sf && sf->shadow_tested) shadow_fns.push_back(sf);
             for (auto sp : ast.fnspecs) {
-                if (!sp->live || !sp->sf || ast.StdlibFile(sp->sf->line.fileidx)) continue;
+                if (!sp->live || !sp->sf) continue;
+                int bk = bucket_of(sp->sf->line.fileidx);
                 if (seen_fn.insert(sp->sf).second) {
-                    ext_cnt += sp->sf->isextern;
-                    trusted_cnt += sp->sf->trusted;
+                    ext_b[bk] += sp->sf->isextern;
+                    trusted_b[bk] += sp->sf->trusted;
                 }
                 if (sp->body) scan_body(sp->body);
             }
             std::sort(trap_sites.begin(), trap_sites.end(), [](const TrapSite &a, const TrapSite &b) {
                 return tie(a.file, a.line, a.col, a.kind_id) < tie(b.file, b.line, b.col, b.kind_id);
             });
+            int trap_counts[5] = {};
+            for (int k = 0; k < 5; k++) trap_counts[k] = trap_counts_b[0][k] + trap_counts_b[1][k];
             int trap_total = trap_counts[0] + trap_counts[1] + trap_counts[2] + trap_counts[3] + trap_counts[4];
+            int ext_cnt = ext_b[0] + ext_b[1], trusted_cnt = trusted_b[0] + trusted_b[1], narrow_cnt = narrow_b[0] + narrow_b[1];
+            auto btot = [&](int bk) {
+                return trap_counts_b[bk][0] + trap_counts_b[bk][1] + trap_counts_b[bk][2] +
+                       trap_counts_b[bk][3] + trap_counts_b[bk][4];
+            };
             VerifyGpuAbortFree(ast, false);
             int kept = total - proven;
             bool pass = kept == 0 && vacuous == 0 && unknown == 0 && overbudget == 0 &&
@@ -4050,16 +4075,37 @@ struct ContractProver {
                     fprintf(cfg.msgs, "%s{\"kind\":\"%s\",\"file\":%s,\"line\":%d,\"col\":%d}",
                             ti ? "," : "", ts.kind, JsonQ(ast.sources[ts.file].first).c_str(), max(1, ts.line), max(1, ts.col));
                 }
+                static const char *const kBNames[3] = { "program", "package", "stdlib" };
                 fprintf(cfg.msgs,
-                        "]},\"escapes\":{\"extern\":%d,\"trusted\":%d,\"narrowing\":%d},"
-                        "\"mutants\":{\"killed\":%d,\"total\":%d,\"survived\":%d},\"items\":[",
-                        ext_cnt, trusted_cnt, narrow_cnt, mut_killed, mut_total, mut_survived);
+                        "]},\"escapes\":{\"extern\":%d,\"trusted\":%d,\"narrowing\":%d},\"buckets\":{",
+                        ext_cnt, trusted_cnt, narrow_cnt);
+                for (int bk = 0; bk < 3; bk++) {
+                    fprintf(cfg.msgs,
+                            "%s\"%s\":{\"traps\":%d,\"bounds\":%d,\"div\":%d,\"overflow\":%d,\"assert\":%d,\"abort\":%d,\"extern\":%d,\"trusted\":%d,\"narrowing\":%d}",
+                            bk ? "," : "", kBNames[bk], btot(bk),
+                            trap_counts_b[bk][0], trap_counts_b[bk][1], trap_counts_b[bk][2],
+                            trap_counts_b[bk][3], trap_counts_b[bk][4],
+                            ext_b[bk], trusted_b[bk], narrow_b[bk]);
+                }
+                fprintf(cfg.msgs, "},\"shadow_tested\":[");
+                for (size_t si = 0; si < shadow_fns.size(); si++) {
+                    auto sf = shadow_fns[si];
+                    auto file = sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.sources.size()
+                                    ? ast.sources[sf->line.fileidx].first : "?";
+                    fprintf(cfg.msgs, "%s{\"fn\":%s,\"ref\":%s,\"file\":%s,\"line\":%d}",
+                            si ? "," : "", JsonQ(sf->qname).c_str(), JsonQ(sf->shadow_ref).c_str(),
+                            JsonQ(file).c_str(), max(1, sf->line.line));
+                }
+                fprintf(cfg.msgs, "],\"mutants\":{\"killed\":%d,\"total\":%d,\"survived\":%d},\"items\":[",
+                        mut_killed, mut_total, mut_survived);
                 bool first = true;
                 auto emit_json_item = [&](const string &rule, const string &lvl, int fi, int ln, int col, const string &msg) {
                     auto file = fi >= 0 && fi < (int)ast.sources.size() ? ast.sources[fi].first : "?";
-                    fprintf(cfg.msgs, "%s{\"rule\":%s,\"level\":%s,\"file\":%s,\"line\":%d,\"col\":%d,\"message\":%s}",
+                    fprintf(cfg.msgs, "%s{\"rule\":%s,\"level\":%s,\"file\":%s,\"line\":%d,\"col\":%d%s,\"message\":%s}",
                             first ? "" : ",", JsonQ(rule).c_str(), JsonQ(lvl).c_str(),
-                            JsonQ(file).c_str(), max(1, ln), max(1, col), JsonQ(msg).c_str());
+                            JsonQ(file).c_str(), max(1, ln), max(1, col),
+                            (fi >= 0 && ast.runsites.count(fi) > 0) ? ",\"generated\":true" : "",
+                            JsonQ(msg).c_str());
                     first = false;
                 };
                 for (auto &it : vitems) emit_json_item(it.rule_id, it.level, it.file, it.line, it.col, it.msg);
@@ -4084,12 +4130,15 @@ struct ContractProver {
                         "\"sliceElided\":%d,\"sliceTotal\":%d,\"survivingTrapsTotal\":%d,"
                         "\"survivingTrapsBounds\":%d,\"survivingTrapsDiv\":%d,\"survivingTrapsOverflow\":%d,"
                         "\"survivingTrapsAssert\":%d,\"survivingTrapsAbort\":%d,"
+                        "\"stdlibTrapsTotal\":%d,\"packageTrapsTotal\":%d,\"programTrapsTotal\":%d,"
+                        "\"shadowTestedCount\":%d,"
                         "\"externEscapes\":%d,\"trustedEscapes\":%d,\"narrowingEscapes\":%d},"
                         "\"results\":[",
                         pass ? "PASS" : "FAIL", proven, total, overbudget, lawproven, lawtotal,
                         ast.gpu_kernels_proved, ast.gpu_kernels_total,
                         b_ie, b_it, b_se, b_st, trap_total,
                         trap_counts[0], trap_counts[1], trap_counts[2], trap_counts[3], trap_counts[4],
+                        btot(2), btot(1), btot(0), (int)shadow_fns.size(),
                         ext_cnt, trusted_cnt, narrow_cnt);
                 bool first = true;
                 auto emit_res = [&](const string &rule, const string &lvl, int fi, int ln, int col, const string &msg) {
@@ -4097,9 +4146,10 @@ struct ContractProver {
                     fprintf(cfg.msgs,
                             "%s{\"ruleId\":%s,\"level\":%s,\"message\":{\"text\":%s},"
                             "\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":%s},"
-                            "\"region\":{\"startLine\":%d,\"startColumn\":%d}}}]}",
+                            "\"region\":{\"startLine\":%d,\"startColumn\":%d}}}]%s}",
                             first ? "" : ",", JsonQ(rule).c_str(), JsonQ(lvl).c_str(),
-                            JsonQ(msg).c_str(), JsonQ(file).c_str(), max(1, ln), max(1, col));
+                            JsonQ(msg).c_str(), JsonQ(file).c_str(), max(1, ln), max(1, col),
+                            (fi >= 0 && ast.runsites.count(fi) > 0) ? ",\"properties\":{\"generated\":true}" : "");
                     first = false;
                 };
                 for (auto &it : vitems) emit_res(it.rule_id, it.level, it.file, it.line, it.col, it.msg);
@@ -4122,10 +4172,16 @@ struct ContractProver {
                 if (bce_sum)
                     fprintf(cfg.msgs, "  bounds:    %d/%d index, %d/%d slice elided\n",
                             b_ie, b_it, b_se, b_st);
-                fprintf(cfg.msgs, "  traps:     %d surviving (%d bounds, %d div, %d overflow, %d assert, %d abort)\n",
-                        trap_total, trap_counts[0], trap_counts[1], trap_counts[2], trap_counts[3], trap_counts[4]);
-                fprintf(cfg.msgs, "  escapes:   %d extern, %d trusted, %d narrowing as! (non-stdlib)\n",
-                        ext_cnt, trusted_cnt, narrow_cnt);
+                fprintf(cfg.msgs, "  traps:     %d surviving (%d bounds, %d div, %d overflow, %d assert, %d abort) [program=%d, package=%d, stdlib=%d]\n",
+                        trap_total, trap_counts[0], trap_counts[1], trap_counts[2], trap_counts[3], trap_counts[4],
+                        btot(0), btot(1), btot(2));
+                fprintf(cfg.msgs, "  escapes:   program(ext=%d,trusted=%d,as!=%d) package(ext=%d,trusted=%d,as!=%d) stdlib(ext=%d,trusted=%d,as!=%d)\n",
+                        ext_b[0], trusted_b[0], narrow_b[0],
+                        ext_b[1], trusted_b[1], narrow_b[1],
+                        ext_b[2], trusted_b[2], narrow_b[2]);
+                if (!shadow_fns.empty())
+                    fprintf(cfg.msgs, "  shadow:    %d function(s) runtime shadow-tested (not Z3-proved)\n",
+                            (int)shadow_fns.size());
                 if (cfg.mutate)
                     fprintf(cfg.msgs, "  mutants:   %d/%d killed (%d survived)\n",
                             mut_killed, mut_total, mut_survived);
