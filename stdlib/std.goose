@@ -305,6 +305,8 @@ fn atomic_snap_publish<T>(s: AtomicSnap<T>&, next: T) -> u64 {
     atomic_detail::store_u64(s.epoch.val, new_ep);
     return new_ep;
 }
+// Tier C `@verify::shadow("pure_ref")` typed verification note descriptor (Stage 34B).
+pure fn verify::shadow(ref_fn: const u8[:]) -> const u8[:] = ref_fn;
 pure fn match_byte16(s: const u8[:], i: i64, b: u8) -> u32 {
     assert(i >= 0 && i <= s.len - 16);
     return load_detail::match_byte16(s, i, b);

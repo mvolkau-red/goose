@@ -687,3 +687,13 @@ GS_API int64_t gs_slice_pool_regrow(gs_rref nodes, void *tree, int64_t len, int6
    `items`, elements of `elem` bytes; 0 means an OS request failed. */
 GS_API uint8_t gs_slice_pool_trim(gs_rref nodes, void *tree, sl_u8 items, int64_t elem,
                                   const gs_loc *at);
+/* Mechanical Sympathy Tier A-Tooling (Stage 34B): serialized cycle counter,
+   PMU/page-fault profiler, thread core pinning, and huge-page buffers. */
+GS_API uint64_t gs_rdtscp(void);
+GS_API int64_t gs_pmu_begin(void);
+GS_API void gs_pmu_end(int64_t handle, sl_u8 out64);
+GS_API uint8_t gs_os_pin_thread(int64_t core_id);
+GS_API uint64_t gs_os_alloc_huge(int64_t bytes);
+GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes);
+GS_API uint8_t gs_os_huge_write(uint64_t ptr, int64_t cap, int64_t off, sl_u8 src);
+GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst);

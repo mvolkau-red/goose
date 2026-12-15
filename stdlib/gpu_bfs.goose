@@ -10,7 +10,7 @@
 // `gpu::atomic_add_u32`, `gpu::atomic_or_u32`).
 namespace gpu_bfs;
 
-import std, fs, os, gpu;
+import std, fs, os, gpu, gfork_ckpt;
 
 struct GpuBfsCfg {
     table_bits:    i64           = 22,     // 2^22 = 4,194,304 exact u64 slots (32 MiB VRAM)
@@ -36,7 +36,7 @@ root struct GpuBfsReport {
     err:           u8[>..] = [],
 }
 
-// ---- Out-of-core exact spill store (partitioned binary u64 files + open-addressed host merge) ----
+// ---- Out-of-core exact spill store (crash-safe GforkKV Hybrid-Log + open-addressed host merge) ----
 root struct DiskSpill {
     dir:       u8[>..]  = [],
     n_files:   i64      = 0,
@@ -60,7 +60,12 @@ fn spill_init(ds: DiskSpill&, dir: const u8[:]) -> bool {
     ds.bytes_io = 0;
     ds.ht.clear();
     ds.ht.resize(4096, 0);
-    if dir.len > 0 { return fs::make_dirs(dir); }
+    if dir.len > 0 {
+        if !fs::make_dirs(dir) { return false; }
+        let stale = str(dir, "/gpu_bfs_spill.gforkkv");
+        if file_exists(stale[..]) { let _ = delete_file(stale[..]); }
+        return true;
+    }
     return true;
 }
 
@@ -114,10 +119,9 @@ fn spill_contains(ds: const DiskSpill&, k: u64) -> bool {
 
 fn spill_write_chunk(ds: DiskSpill&, keys: const u64[:]) -> bool {
     if ds.dir.len == 0 || keys.len == 0 { return true; }
-    var path: u8[>..] = [];
-    fs::join(path, ds.dir[..], str("spill_", ds.n_files, ".bin")[..]);
     let raw_b = bytes_of(keys);
-    if !write_file(path[..], raw_b) { return false; }
+    let kname = str("spill/", ds.n_files);
+    if !gfork_ckpt::ckpt_put_at(ds.dir[..], "gpu_bfs_spill", kname[..], raw_b) { return false; }
     ds.n_files += 1;
     ds.bytes_io += raw_b.len;
     return true;

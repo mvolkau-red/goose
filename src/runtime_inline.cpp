@@ -6525,6 +6525,16 @@ GS_API int64_t gs_slice_pool_regrow(gs_rref nodes, void *tree, int64_t len, int6
    `items`, elements of `elem` bytes; 0 means an OS request failed. */
 GS_API uint8_t gs_slice_pool_trim(gs_rref nodes, void *tree, sl_u8 items, int64_t elem,
                                   const gs_loc *at);
+/* Mechanical Sympathy Tier A-Tooling (Stage 34B): serialized cycle counter,
+   PMU/page-fault profiler, thread core pinning, and huge-page buffers. */
+GS_API uint64_t gs_rdtscp(void);
+GS_API int64_t gs_pmu_begin(void);
+GS_API void gs_pmu_end(int64_t handle, sl_u8 out64);
+GS_API uint8_t gs_os_pin_thread(int64_t core_id);
+GS_API uint64_t gs_os_alloc_huge(int64_t bytes);
+GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes);
+GS_API uint8_t gs_os_huge_write(uint64_t ptr, int64_t cap, int64_t off, sl_u8 src);
+GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst);
 )GSRT"
     ) },
     { "runtime_os.h", string_view(
@@ -6555,7 +6565,13 @@ R"GSRT(#include <limits.h>
 #include <sys/random.h>
 #endif
 #ifdef __linux__
+#include <sys/resource.h>
+#ifndef __TINYC__
 #include <sys/syscall.h>
+#include <linux/perf_event.h>
+#endif
+#elif defined(__APPLE__)
+#include <sys/resource.h>
 #endif
 #endif
 
@@ -9859,6 +9875,274 @@ GS_API uint8_t gs_slice_pool_trim(gs_rref nodes, void *tree, sl_u8 items, int64_
         p.pos[l] = 0;
     }
     return (uint8_t)ok;
+}
+
+)GSRT"
+R"GSRT(/* =========================================================================
+   Mechanical Sympathy Tier A-Tooling (Stage 34B):
+   - gs_rdtscp(): serialized hardware cycle counter (x86-64 / ARM64 / fallback)
+   - gs_pmu_begin/end(): Linux perf_event_open + getrusage (or Win32 K32 page faults)
+   - gs_os_pin_thread(): Linux sched_setaffinity / Windows SetThreadAffinityMask
+   - gs_os_alloc_huge/free_huge/read/write(): THP-hinted / page-aligned zeroed buffer
+   ========================================================================= */
+
+)GSRT"
+R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static int gs_x86_has_rdtscp(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return v;
+    unsigned eax = 0x80000000u, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    int has = 0;
+    if (eax >= 0x80000001u) {
+        eax = 0x80000001u; ebx = ecx = edx = 0;
+        __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+        has = (edx >> 27) & 1;
+    }
+    __atomic_store_n(&cached, has, __ATOMIC_RELAXED);
+    return has;
+}
+#endif
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_rdtscp(void) {
+#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned aux = 0;
+    return (uint64_t)__rdtscp(&aux);
+#else
+    uint32_t lo = 0, hi = 0;
+    if (gs_x86_has_rdtscp()) {
+        __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi) :: "rcx");
+    } else {
+        __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi));
+    }
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+#endif
+#elif !defined(__TINYC__) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    uint64_t v = 0;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return (uint64_t)gs_os_clock_ns();
+#endif
+}
+
+)GSRT"
+R"GSRT(typedef struct {
+    int64_t  t0_ns;
+    uint64_t c0;
+    int64_t  minflt0;
+    int64_t  majflt0;
+#if defined(__linux__) && !defined(__TINYC__)
+    int      fds[4]; /* cycles, instructions, branch_misses, cache_misses */
+    int      hw_ok;
+#endif
+} gs_pmu_ctx;
+
+)GSRT"
+R"GSRT(static void gs_os_page_faults(int64_t *minflt, int64_t *majflt) {
+    *minflt = 0;
+    *majflt = 0;
+#if defined(__linux__) || defined(__APPLE__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        *minflt = (int64_t)ru.ru_minflt;
+        *majflt = (int64_t)ru.ru_majflt;
+    }
+#elif defined(_WIN32)
+    typedef struct {
+        DWORD cb; DWORD PageFaultCount;
+        SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage;
+    } gs_pmc_t;
+    typedef BOOL (WINAPI *gs_k32_pmi_fn)(HANDLE, gs_pmc_t *, DWORD);
+    static void *volatile pmi_ptr = NULL;
+    void *raw = InterlockedCompareExchangePointer(&pmi_ptr, NULL, NULL);
+    if (!raw) {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        void *resolved = k32 ? (void *)(uintptr_t)GetProcAddress(k32, "K32GetProcessMemoryInfo") : NULL;
+        void *sentinel = resolved ? resolved : (void *)(uintptr_t)1;
+        void *prev = InterlockedCompareExchangePointer(&pmi_ptr, sentinel, NULL);
+        raw = prev ? prev : sentinel;
+    }
+    if (raw && raw != (void *)(uintptr_t)1) {
+        gs_k32_pmi_fn pmi_fn = (gs_k32_pmi_fn)(uintptr_t)raw;
+        gs_pmc_t pmc;
+        memset(&pmc, 0, sizeof(pmc));
+        pmc.cb = (DWORD)sizeof(pmc);
+        if (pmi_fn(GetCurrentProcess(), &pmc, pmc.cb)) *minflt = (int64_t)pmc.PageFaultCount;
+    }
+#endif
+}
+
+)GSRT"
+R"GSRT(#if defined(__linux__) && !defined(__TINYC__)
+static int gs_perf_open_hw(uint64_t config) {
+    struct perf_event_attr pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.type = PERF_TYPE_HARDWARE;
+    pe.size = (uint32_t)sizeof(pe);
+    pe.config = config;
+    pe.disabled = 0;
+    pe.exclude_kernel = 1;
+    pe.exclude_hv = 1;
+#ifdef PERF_FLAG_FD_CLOEXEC
+    unsigned long flags = PERF_FLAG_FD_CLOEXEC;
+#else
+    unsigned long flags = 0;
+#endif
+    return (int)syscall(SYS_perf_event_open, &pe, 0, -1, -1, flags);
+}
+#endif
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_pmu_begin(void) {
+    gs_pmu_ctx *ctx = (gs_pmu_ctx *)calloc(1, sizeof(gs_pmu_ctx));
+    if (!ctx) return 0;
+    gs_os_page_faults(&ctx->minflt0, &ctx->majflt0);
+#if defined(__linux__) && !defined(__TINYC__)
+    static const uint64_t cfgs[4] = {
+        PERF_COUNT_HW_CPU_CYCLES,
+        PERF_COUNT_HW_INSTRUCTIONS,
+        PERF_COUNT_HW_BRANCH_MISSES,
+        PERF_COUNT_HW_CACHE_MISSES
+    };
+    for (int i = 0; i < 4; i++) ctx->fds[i] = -1;
+    ctx->hw_ok = 1;
+    for (int i = 0; i < 4; i++) {
+        ctx->fds[i] = gs_perf_open_hw(cfgs[i]);
+        if (ctx->fds[i] < 0) {
+            ctx->hw_ok = 0;
+            for (int j = 0; j < i; j++) {
+                if (ctx->fds[j] >= 0) { close(ctx->fds[j]); ctx->fds[j] = -1; }
+            }
+            break;
+        }
+    }
+#endif
+    ctx->t0_ns = gs_os_clock_ns();
+    ctx->c0 = gs_rdtscp();
+    return (int64_t)(uintptr_t)ctx;
+}
+
+)GSRT"
+R"GSRT(/* Writes 8 int64_t little-endian values into out64 (must be >= 64 bytes):
+   [0]=elapsed_ns, [1]=cycles, [2]=instructions, [3]=branch_misses,
+   [4]=cache_misses, [5]=minor_faults, [6]=major_faults, [7]=hw_pmu_ok (0/1). */
+GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
+    uint64_t c1 = gs_rdtscp();
+    int64_t t1_ns = gs_os_clock_ns();
+    int64_t vals[8];
+    memset(vals, 0, sizeof(vals));
+    gs_pmu_ctx *ctx = (gs_pmu_ctx *)(uintptr_t)handle;
+    if (ctx) {
+#if defined(__linux__) && !defined(__TINYC__)
+        int64_t hw[4] = { 0, 0, 0, 0 };
+        int all_read = ctx->hw_ok;
+        for (int i = 0; i < 4; i++) {
+            if (ctx->fds[i] >= 0) {
+                uint64_t v = 0;
+                if (read(ctx->fds[i], &v, sizeof(v)) == (ssize_t)sizeof(v)) hw[i] = (int64_t)v;
+                else all_read = 0;
+                close(ctx->fds[i]);
+                ctx->fds[i] = -1;
+            }
+        }
+#endif
+        int64_t minflt1 = 0, majflt1 = 0;
+        gs_os_page_faults(&minflt1, &majflt1);
+        vals[0] = t1_ns >= ctx->t0_ns ? (t1_ns - ctx->t0_ns) : 0;
+        vals[1] = c1 >= ctx->c0 ? (int64_t)(c1 - ctx->c0) : 0;
+        vals[5] = minflt1 >= ctx->minflt0 ? (minflt1 - ctx->minflt0) : 0;
+        vals[6] = majflt1 >= ctx->majflt0 ? (majflt1 - ctx->majflt0) : 0;
+#if defined(__linux__) && !defined(__TINYC__)
+        if (all_read) {
+            if (hw[0] > 0) vals[1] = hw[0];
+            vals[2] = hw[1];
+            vals[3] = hw[2];
+            vals[4] = hw[3];
+            vals[7] = 1;
+        }
+#endif
+        free(ctx);
+    }
+    if (out64.data && out64.len >= 64) memcpy(out64.data, vals, 64);
+}
+
+)GSRT"
+R"GSRT(GS_API uint8_t gs_os_pin_thread(int64_t core_id) {
+    if (core_id < 0) return 0;
+#if defined(__linux__) && !defined(__TINYC__)
+    if (core_id >= 1024) return 0;
+    unsigned long mask[1024 / (8 * sizeof(unsigned long))];
+    memset(mask, 0, sizeof(mask));
+    unsigned long bits = (unsigned long)(8 * sizeof(unsigned long));
+    mask[(unsigned long)core_id / bits] = 1UL << ((unsigned long)core_id % bits);
+    return syscall(SYS_sched_setaffinity, 0, sizeof(mask), mask) == 0 ? 1 : 0;
+#elif defined(_WIN32)
+    if (core_id >= (int64_t)(sizeof(DWORD_PTR) * 8)) return 0;
+    DWORD_PTR mask = ((DWORD_PTR)1) << (unsigned)core_id;
+    return SetThreadAffinityMask(GetCurrentThread(), mask) != 0 ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_alloc_huge(int64_t bytes) {
+    if (bytes <= 0 || bytes > ((int64_t)1 << 40) || (uint64_t)bytes > (uint64_t)(SIZE_MAX - 4095u)) return 0;
+    size_t sz = ((size_t)bytes + 4095u) & ~(size_t)4095u;
+#if defined(__linux__) && !defined(__wasi__) && !defined(__wasm__)
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return 0;
+#ifdef MADV_HUGEPAGE
+    (void)madvise(p, sz, MADV_HUGEPAGE);
+#endif
+    return (uint64_t)(uintptr_t)p;
+#elif defined(_WIN32)
+    void *p = VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    return (uint64_t)(uintptr_t)p;
+#else
+    void *p = calloc(1, sz);
+    return (uint64_t)(uintptr_t)p;
+#endif
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes) {
+    if (!ptr || bytes <= 0 || (uint64_t)bytes > (uint64_t)(SIZE_MAX - 4095u)) return;
+    size_t sz = ((size_t)bytes + 4095u) & ~(size_t)4095u;
+#if defined(__linux__) && !defined(__wasi__) && !defined(__wasm__)
+    munmap((void *)(uintptr_t)ptr, sz);
+#elif defined(_WIN32)
+    (void)sz;
+    VirtualFree((void *)(uintptr_t)ptr, 0, MEM_RELEASE);
+#else
+    (void)sz;
+    free((void *)(uintptr_t)ptr);
+#endif
+}
+
+)GSRT"
+R"GSRT(GS_API uint8_t gs_os_huge_write(uint64_t ptr, int64_t cap, int64_t off, sl_u8 src) {
+    if (!ptr || off < 0 || cap < 0 || off > cap || src.len < 0 || src.len > cap - off) return 0;
+    if (src.len > 0) {
+        if (!src.data) return 0;
+        memcpy((uint8_t *)(uintptr_t)ptr + off, src.data, (size_t)src.len);
+    }
+    return 1;
+}
+
+)GSRT"
+R"GSRT(GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst) {
+    if (!ptr || off < 0 || cap < 0 || off > cap || dst.len < 0 || dst.len > cap - off) return 0;
+    if (dst.len > 0) {
+        if (!dst.data) return 0;
+        memcpy(dst.data, (const uint8_t *)(uintptr_t)ptr + off, (size_t)dst.len);
+    }
+    return 1;
 }
 )GSRT"
     ) },

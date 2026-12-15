@@ -5593,6 +5593,129 @@ GOOSE_IMPL bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, c
         /*skip_trailing_ret_fallthrough=*/false);
 }
 
+// Unified Stage-3 `@verify::shadow("pure_ref")` wrapper injector for BOTH `extern fn`
+// and normal/trusted Goose `fn` (single- and multi-return, unnamed/`_` params, zero Z3
+// `ensures_` pollution). Rejects mutable ref/slice/linear/var/generic/void/self-ref targets
+// and validates `ref_name` strictly as a qualified identifier before touching the AST.
+// Note: float `NaN == NaN` evaluates to false, so float targets returning NaN need custom checks.
+GOOSE_IMPL bool InjectShadowWrapper(Ast &ast, SFunction *sf, const string &ref_name) {
+    if (!sf || sf->rets.empty() || !sf->generics.empty() || ref_name.empty())
+        return false;
+    if (sf->iscoro || sf->isthread || sf->isnested) return false;
+    if (!sf->isextern && !sf->body) return false;
+    // Reject linear return types (calling ref_name would duplicate/leak a linear value).
+    for (auto rt : sf->rets) {
+        if (!rt || rt->lq) return false;
+    }
+    // Validate `ref_name` is a strict qualified Goose identifier `[A-Za-z_][A-Za-z0-9_]*(::...)*`.
+    auto valid_qident = [](string_view s) -> bool {
+        if (s.empty()) return false;
+        size_t pos = 0;
+        while (pos < s.size()) {
+            auto sep = s.find("::", pos);
+            auto seg = sep == string_view::npos ? s.substr(pos) : s.substr(pos, sep - pos);
+            if (seg.empty()) return false;
+            unsigned char c0 = (unsigned char)seg[0];
+            if (!(isalpha(c0) || c0 == '_')) return false;
+            for (size_t i = 1; i < seg.size(); i++) {
+                unsigned char c = (unsigned char)seg[i];
+                if (!(isalnum(c) || c == '_')) return false;
+            }
+            if (sep == string_view::npos) break;
+            pos = sep + 2;
+            if (pos >= s.size()) return false;
+        }
+        return true;
+    };
+    if (!valid_qident(ref_name)) return false;
+    if (ref_name == sf->qname) return false;
+    // Reject untyped, mutable, or linear parameters (cannot safely be passed twice to raw + pure_ref).
+    for (auto &pm : sf->params) {
+        if (pm.isvar || !pm.type) return false;
+        if (pm.type->lq) return false;
+        if ((pm.type->kind == TY_REF || pm.type->kind == TY_SLICE) && !pm.type->cq) return false;
+    }
+
+    auto raw_name = ast.Intern(cat("__gs_shadow_raw_", sf->name, "_", ast.functions.size()));
+    auto sep0 = ref_name.find("::");
+    string_view ref_head = sep0 == string::npos ? string_view(ref_name) : string_view(ref_name).substr(0, sep0);
+    vector<string_view> wrapper_pnames;
+    wrapper_pnames.reserve(sf->params.size());
+    string arglist;
+    for (size_t i = 0; i < sf->params.size(); i++) {
+        string_view pn = sf->params[i].name;
+        bool collides = pn.empty() || pn == "_" || pn == "abort" || pn == ref_name ||
+                        pn == ref_head || pn == raw_name || pn.rfind("__gs_sh_", 0) == 0 ||
+                        pn.rfind("__gs_sp", 0) == 0;
+        if (collides) {
+            if (!pn.empty() && pn != "_" && (!sf->requires_.empty() || !sf->ensures_.empty()))
+                return false;
+            pn = ast.Intern(cat("__gs_sp", i));
+        }
+        wrapper_pnames.push_back(pn);
+        if (i) arglist += ", ";
+        arglist += pn;
+    }
+    string gvars, rvars, eqs;
+    for (size_t i = 0; i < sf->rets.size(); i++) {
+        if (i) { gvars += ", "; rvars += ", "; eqs += " && "; }
+        Append(gvars, "__gs_sh_g", i);
+        Append(rvars, "__gs_sh_r", i);
+        Append(eqs, "__gs_sh_g", i, " == __gs_sh_r", i);
+    }
+    auto msg = cat("shadow mismatch: ", sf->qname, " != ", ref_name);
+    string body_src = cat("{\n"
+                          "    let ", gvars, " = ", raw_name, "(", arglist, ");\n"
+                          "    let ", rvars, " = ", ref_name, "(", arglist, ");\n"
+                          "    if !(", eqs, ") { abort(\"", msg, "\"); }\n"
+                          "    return ", gvars, ";\n"
+                          "}");
+    // Parse wrapper body FIRST before mutating AST or registering `raw`.
+    auto p = MakeSnippetParser(ast, sf, "shadow-wrap", body_src);
+    Block *blk = nullptr;
+    try { blk = p.ParseBlockExpr("shadow-wrap"); } catch (...) { return false; }
+    if (!blk) return false;
+
+    auto raw = new SFunction();
+    raw->name = raw_name;
+    raw->ns = sf->ns;
+    raw->qname = ast.QualifiedName(raw->ns, raw->name);
+    raw->line = sf->line;
+    raw->end = sf->end;
+    raw->params = sf->params;
+    for (auto &pm : raw->params) pm.defaultval = nullptr;
+    raw->rets = sf->rets;
+    raw->has_rets = sf->has_rets;
+    raw->ispure = sf->ispure;
+    raw->isrec = sf->isrec;
+    raw->trusted = sf->trusted;
+    raw->checkfree = sf->checkfree;
+    raw->issimd = sf->issimd;
+    raw->isextern = sf->isextern;
+    if (sf->isextern) {
+        raw->cname = sf->cname;
+        raw->dylib = sf->dylib;
+        raw->readsalltops = sf->readsalltops;
+        raw->takesloc = sf->takesloc;
+    }
+    raw->body = sf->body;
+    ast.functions.push_back(raw);
+    ast.NS(raw->ns).functionmap[raw->name].push_back(raw);
+
+    for (size_t i = 0; i < sf->params.size(); i++) sf->params[i].name = wrapper_pnames[i];
+    if (sf->isextern) {
+        sf->isextern = false;
+        sf->cname.clear();
+        sf->dylib.clear();
+        sf->readsalltops = false;
+        sf->takesloc = false;
+    }
+    sf->checkfree = false;
+    sf->issimd = false;
+    sf->body = blk;
+    return true;
+}
+
 GOOSE_IMPL bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code,
                                  const string &after_code) {
     if (!sf || !sf->body || sf->isextern) return false;

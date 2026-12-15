@@ -51,10 +51,23 @@ pure fn update(init_crc: u32, data: const u8[:]) -> u32 {
 
 pure fn checksum(data: const u8[:]) -> u32 { update(0, data) }
 
+// Pure bitwise Castagnoli CRC-32C (`0x82F63B78`) reference specification for `@verify::shadow`.
+pure fn crc32c_pure_ref(init_crc: u32, data: const u8[:]) -> u32 {
+    var crc = ~init_crc;
+    for i in 0..data.len {
+        crc ^= data[i];
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0x82F63B78 } else { crc >> 1 };
+        }
+    }
+    return ~crc;
+}
+
 // Hardware-accelerated Castagnoli CRC-32C (`0x82F63B78`, 3-way SSE4.2 crc32q + pclmulqdq
 // on x86-64, __crc32cd on ARM64, slice-by-4 fallback on TinyCC/WASM).
+@verify::shadow("crc32::crc32c_pure_ref")
 pure fn crc32c_update(init_crc: u32, data: const u8[:]) -> u32 { crc32c(data, init_crc) }
-pure fn crc32c_checksum(data: const u8[:]) -> u32 { crc32c(data, 0) }
+pure fn crc32c_checksum(data: const u8[:]) -> u32 { crc32c_update(0, data) }
 
 // RFC 1950 Adler-32 (pass `1` initially).
 pure fn adler32_update(init: u32, data: const u8[:]) -> u32 {

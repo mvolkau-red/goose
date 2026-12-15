@@ -1258,6 +1258,7 @@ Commands:
   run        Compile a program and run it in this process, which goose
              file.goose does too.
   build      Build an executable or shared library with a C compiler.
+  asm        Inspect optimized machine code for a Goose function (objdump + optional llvm-mca).
   check      Parse and typecheck a program, and run nothing.
   dev        Watch .goose files and hot-reload via TinyCC.
   sim        Run a deterministic simulation (`stdlib/sim.goose`) and optional
@@ -1396,6 +1397,7 @@ R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
   --lto[=thin|full]     Enable cross-TU LTO across shards, runtime and C packages.
   --pgo-gen[=dir]       Build an instrumented binary writing PGO profiles to dir.
   --pgo-use=<path>      Optimize using a collected PGO profile path/directory.
+  --opt-remarks         Print C compiler loop-vectorization optimization remarks.
   --no-shards           Emit and compile a single C translation unit instead of
                         parallel content-cached per-file shards.
   --standalone          Compile the runtime into the program rather than link
@@ -1446,6 +1448,23 @@ Exit status:
   1                     --check found a file that is not.
   2                     A file does not parse or cannot be read or written,
                         or an option is wrong.
+)";
+    if (topic == "asm") return
+R"(usage: goose asm [options] <file.goose> <Fn>
+
+Builds <file.goose> with --release --no-shards, disassembles symbols matching
+<Fn> in Intel syntax (via llvm-objdump or objdump), and prints an automated
+mechanical-sympathy summary (instruction count, SIMD ops, cmov ops, stack
+spills, and bounds/contract trap calls).
+
+Options:
+  --cpu=arch            Target microarchitecture (e.g. native, x86-64-v3).
+  --mca                 Pipe extracted instructions into llvm-mca for port
+                        pressure and throughput analysis (if installed).
+  --opt-remarks         Print C compiler loop-vectorization optimization remarks.
+  --cc name|path        C compiler to use (or GOOSE_CC).
+  --stdlib dir          The standard library's directory (or GOOSE_STDLIB).
+  -v                    Show underlying build and disassembler commands.
 )";
     if (topic == "dev") return
 R"(usage: goose dev [options] <file.goose> [-- args...]
@@ -1711,7 +1730,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #include "query.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "check", "test", "do", "dev", "sim", "query", "fix", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "asm", "check", "test", "do", "dev", "sim", "query", "fix", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // The edit distance between two words, for the command a mistyped one meant.
@@ -1955,6 +1974,228 @@ static string ManPage() {
 }
 
 int Main(int argc, char **argv);
+
+static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
+    string file, fn_filter, cpu, cc, stdlib;
+    bool use_mca = false, opt_remarks = false, verbose = false;
+    for (int i = firstarg; i < argc; i++) {
+        string a = argv[i];
+        if (a == "--mca") use_mca = true;
+        else if (a == "--opt-remarks") opt_remarks = true;
+        else if (a == "-v") verbose = true;
+        else if (a == "--cpu" || a == "--cc" || a == "--stdlib") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: goose asm: %s requires a value\n", a.c_str());
+                return 2;
+            }
+            if (a == "--cpu") cpu = argv[++i];
+            else if (a == "--cc") cc = argv[++i];
+            else stdlib = argv[++i];
+        } else if (a.rfind("--cpu=", 0) == 0) {
+            cpu = a.substr(6);
+            if (cpu.empty()) { fprintf(stderr, "error: goose asm: --cpu= requires a value\n"); return 2; }
+        } else if (!a.empty() && a[0] == '-') {
+            fprintf(stderr, "error: unknown option for goose asm: %s\n", a.c_str());
+            return 2;
+        } else if (file.empty()) file = a;
+        else if (fn_filter.empty()) fn_filter = a;
+        else {
+            fprintf(stderr, "error: unexpected extra argument for goose asm: %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (file.empty() || fn_filter.empty()) {
+        fprintf(stderr, "usage: goose asm [--cpu=native] [--mca] [--opt-remarks] <file.goose> <Fn>\n");
+        return 1;
+    }
+    if (!FileExists(file)) {
+        fprintf(stderr, "error: goose asm: file not found: %s\n", file.c_str());
+        return 2;
+    }
+    auto work = cat(GooseHome(), "/asm/", PathStem(file), "_", RandomHex16());
+    std::error_code ec;
+    filesystem::create_directories(filesystem::path(work), ec);
+    if (ec) {
+        fprintf(stderr, "error: goose asm: cannot create work dir %s: %s\n", work.c_str(), ec.message().c_str());
+        return 1;
+    }
+    struct DirGuard {
+        string path;
+        ~DirGuard() { std::error_code rmec; filesystem::remove_all(filesystem::path(path), rmec); }
+    } work_guard { work };
+    #ifdef _WIN32
+        auto bin = cat(work, "/", PathStem(file), ".exe");
+    #else
+        auto bin = cat(work, "/", PathStem(file));
+    #endif
+    vector<string> bcmd = { exe, "build", "--release", "--no-shards", "-o", bin };
+    if (!cpu.empty()) bcmd.push_back(cat("--cpu=", cpu));
+    if (!cc.empty()) { bcmd.push_back("--cc"); bcmd.push_back(cc); }
+    if (!stdlib.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlib); }
+    if (opt_remarks) bcmd.push_back("--opt-remarks");
+    if (verbose) bcmd.push_back("-v");
+    bcmd.push_back(file);
+    auto bres = RunProcess(bcmd, "", verbose || opt_remarks);
+    if (!bres.started || bres.code != 0) {
+        if (!verbose && !opt_remarks) fputs(bres.output.c_str(), stderr);
+        return bres.code ? bres.code : 1;
+    }
+    string disasm;
+    for (const char *cand : { "llvm-objdump", "objdump" }) {
+        auto probe = RunProcess({ cand, "--version" });
+        if (probe.started && probe.code == 0) { disasm = cand; break; }
+    }
+    if (disasm.empty()) {
+        fprintf(stderr, "error: goose asm: neither llvm-objdump nor objdump was found on PATH\n");
+        return 1;
+    }
+    #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        constexpr bool is_x86 = true;
+    #else
+        constexpr bool is_x86 = false;
+    #endif
+    vector<string> dcmd = { disasm, "-d", "--no-show-raw-insn" };
+    if (is_x86) { dcmd.push_back("-M"); dcmd.push_back("intel"); }
+    dcmd.push_back(bin);
+    if (verbose) fprintf(stderr, "%s\n", CommandLineText(dcmd).c_str());
+    auto dres = RunProcess(dcmd);
+    if (!dres.started || dres.code != 0) {
+        fprintf(stderr, "error: goose asm: %s failed (exit %d)\n%s\n", disasm.c_str(), dres.code, dres.output.c_str());
+        return 1;
+    }
+    // Map Goose `ns::fn` to mangled C form `ns_fn` (Goose emits `<ns>_<fn>_g<N>` or `<fn>_g<N>`).
+    string mangled_filter;
+    for (size_t i = 0; i < fn_filter.size(); i++) {
+        if (fn_filter[i] == ':' && i + 1 < fn_filter.size() && fn_filter[i + 1] == ':') {
+            mangled_filter += '_';
+            i++;
+        } else {
+            mangled_filter += fn_filter[i];
+        }
+    }
+    struct SymBlock { string sym; vector<string> lines; bool exact = false; };
+    vector<SymBlock> matches;
+    SymBlock cur;
+    bool in_sym = false;
+    auto flush_sym = [&] {
+        if (!in_sym) return;
+        string_view norm = cur.sym;
+        if (norm.size() > 1 && norm[0] == '_') norm.remove_prefix(1);
+        auto is_goose_exact = [&](string_view cand, const string &f) {
+            if (cand == f || cand == cat("gs_", f)) return true;
+            if (cand.size() >= f.size() + 2 && cand.substr(0, f.size()) == f &&
+                cand[f.size()] == '_' && cand[f.size() + 1] == 'g') {
+                size_t after = f.size() + 2;
+                if (after == cand.size() || isdigit((unsigned char)cand[after]) ||
+                    cand[after] == '_' || cand[after] == '.')
+                    return true;
+            }
+            return false;
+        };
+        bool exact = is_goose_exact(norm, fn_filter) || is_goose_exact(norm, mangled_filter);
+        bool matched = exact || norm.find(fn_filter) != string_view::npos ||
+                       norm.find(mangled_filter) != string_view::npos;
+        if (matched) {
+            cur.exact = exact;
+            matches.push_back(std::move(cur));
+        }
+        cur = {};
+        in_sym = false;
+    };
+    for (size_t pos = 0; pos < dres.output.size(); ) {
+        auto nl = dres.output.find('\n', pos);
+        if (nl == string::npos) nl = dres.output.size();
+        string line = dres.output.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto lt = line.find('<');
+        auto gt = lt == string::npos ? string::npos : line.find(">:", lt + 1);
+        if (lt != string::npos && gt != string::npos && gt + 2 == line.size()) {
+            flush_sym();
+            cur.sym = line.substr(lt + 1, gt - lt - 1);
+            in_sym = true;
+            continue;
+        }
+        if (in_sym) {
+            if (line.empty()) { flush_sym(); continue; }
+            cur.lines.push_back(std::move(line));
+        }
+    }
+    flush_sym();
+    if (matches.empty()) {
+        fprintf(stderr, "error: goose asm: no symbol matching `%s` found in %s (may have been inlined, dead-stripped, or built with MSVC cl.exe without symbols)\n",
+                fn_filter.c_str(), file.c_str());
+        return 1;
+    }
+    bool any_exact = false;
+    for (auto &m : matches) if (m.exact) { any_exact = true; break; }
+    size_t total_insns = 0, simd_ops = 0, cmov_ops = 0, stack_ops = 0, trap_calls = 0;
+    string mca_body;
+    auto is_mca_skip = [](const string &s) -> bool {
+        auto sp = s.find_first_of(" \t");
+        string_view mn = sp == string::npos ? string_view(s) : string_view(s).substr(0, sp);
+        if (mn == "rep" || mn == "repz" || mn == "repne" || mn == "bnd" || mn == "notrack" ||
+            mn == "data16" || mn == "cs" || mn == "lock") return true;
+        if (mn.rfind("call", 0) == 0 || mn.rfind("jmp", 0) == 0 || mn.rfind("ret", 0) == 0 ||
+            mn.rfind("nop", 0) == 0 || mn == "int3" || mn == "ud2" || mn == "endbr64" ||
+            mn == "b" || mn == "bl" || mn == "br" || mn == "blr" || mn.rfind("b.", 0) == 0 ||
+            mn == "cbz" || mn == "cbnz" || mn == "tbz" || mn == "tbnz") return true;
+        if (is_x86 && !mn.empty() && mn[0] == 'j') return true;
+        if (s.find("rip") != string::npos) return true;
+        return false;
+    };
+    for (auto &m : matches) {
+        if (any_exact && !m.exact) continue;
+        printf("; ==== %s (%s) ====\n", m.sym.c_str(), disasm.c_str());
+        for (auto &l : m.lines) {
+            printf("%s\n", l.c_str());
+            auto colon = l.find(':');
+            if (colon == string::npos) continue;
+            auto rest = l.substr(colon + 1);
+            auto first = rest.find_first_not_of(" \t");
+            if (first == string::npos) continue;
+            auto insn = rest.substr(first);
+            if (insn.empty() || insn[0] == ';' || insn[0] == '.') continue;
+            total_insns++;
+            if (insn.find("xmm") != string::npos || insn.find("ymm") != string::npos ||
+                insn.find("zmm") != string::npos || insn.find("crc32") != string::npos ||
+                insn.find("pclmul") != string::npos || (!is_x86 && insn.find(".16b") != string::npos))
+                simd_ops++;
+            if (insn.find("cmov") != string::npos || (!is_x86 && insn.find("csel") != string::npos)) cmov_ops++;
+            if (insn.find("[rsp") != string::npos || insn.find("[rbp") != string::npos ||
+                (!is_x86 && insn.find("[sp") != string::npos)) stack_ops++;
+            if (insn.find("gs_idxfail") != string::npos || insn.find("gs_abort") != string::npos ||
+                insn.find("gs_slicefail") != string::npos || insn.find("gs_contractfail") != string::npos)
+                trap_calls++;
+            auto clean = insn;
+            if (auto h = clean.find('#'); h != string::npos) clean.resize(h);
+            if (auto a = clean.find('<'); a != string::npos) clean.resize(a);
+            if (!is_mca_skip(clean)) Append(mca_body, "  ", clean, "\n");
+        }
+    }
+    printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu\n",
+           total_insns, simd_ops, cmov_ops, stack_ops, trap_calls);
+    if (use_mca) {
+        auto mprobe = RunProcess({ "llvm-mca", "--version" });
+        if (!mprobe.started || mprobe.code != 0) {
+            fprintf(stderr, "note: llvm-mca not found on PATH; skipping port-pressure analysis\n");
+        } else if (!mca_body.empty()) {
+            auto sfile = cat(work, "/mca.s");
+            WriteFileMakingDirs(sfile, is_x86 ? cat(".intel_syntax noprefix\n.text\n", mca_body)
+                                              : cat(".text\n", mca_body));
+            vector<string> mcmd = { "llvm-mca" };
+            if (!cpu.empty() && cpu != "native") mcmd.push_back(cat("-mcpu=", cpu));
+            mcmd.push_back(sfile);
+            auto mres = RunProcess(mcmd);
+            if (!mres.started || mres.code != 0) {
+                fprintf(stderr, "warning: llvm-mca exited with code %d\n%s", mres.code, mres.output.c_str());
+            } else {
+                printf("\n; ==== llvm-mca ====\n%s", mres.output.c_str());
+            }
+        }
+    }
+    return 0;
+}
 
 static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
     string target;
@@ -2310,6 +2551,7 @@ int Main(int argc, char **argv) {
         return 0;
     }
     if (verb == "dev") return RunDev(exe, argc, argv, firstarg);
+    if (verb == "asm") return RunAsm(exe, argc, argv, firstarg);
     if (verb == "lsp") return RunLsp(exe, vector<string>(argv + firstarg, argv + argc));
     // Deep nesting recurses as compiling does: on the compiler thread's stack too.
     if (verb == "format")
@@ -2348,7 +2590,7 @@ int Main(int argc, char **argv) {
     auto stacks = false;
     auto stats = false;
     auto forcejit = false, standalone = false, shared = false;
-    auto fastbuild = false, noshards = false, releasebuild = false, checkedbuild = false;
+    auto fastbuild = false, noshards = false, releasebuild = false, checkedbuild = false, optremarks = false;
     string profilename;
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
@@ -2527,6 +2769,7 @@ int Main(int argc, char **argv) {
         else if (arg == "--shared") shared = true;
         else if (arg == "--fast") fastbuild = true;
         else if (arg == "--release") releasebuild = true;
+        else if (arg == "--opt-remarks") optremarks = true;
         else if (arg.rfind("--profile=", 0) == 0 || (arg == "--profile" && i + 1 < argc)) {
             string prof = arg.rfind("--profile=", 0) == 0 ? arg.substr(10) : string(argv[++i]);
             if (prof != "fast" && prof != "default" && prof != "checked" && prof != "release") {
@@ -2716,8 +2959,8 @@ int Main(int argc, char **argv) {
                 verdict_format.c_str());
         return 1;
     }
-    if (verb != "build" && (!profilename.empty() || releasebuild || checkedbuild || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty())) {
-        fprintf(stderr, "--release/--profile/--cpu/--lto/--pgo-* are only supported with `goose build`\n");
+    if (verb != "build" && (!profilename.empty() || releasebuild || checkedbuild || optremarks || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty())) {
+        fprintf(stderr, "--release/--profile/--cpu/--lto/--pgo-*/--opt-remarks are only supported with `goose build`\n");
         return 1;
     }
     if (verb == "run" || verb == "sim" || verb == "test") {
@@ -2995,7 +3238,7 @@ int Main(int argc, char **argv) {
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
-                                   outname, targetspec, releasebuild, checkedbuild, cpuarch, ltomode, pgogen, pgouse, pgou_hash };
+                                   outname, targetspec, releasebuild, checkedbuild, optremarks, cpuarch, ltomode, pgogen, pgouse, pgou_hash };
         outname.clear();
     }
     if (files.size() > 1 && !multitest) {

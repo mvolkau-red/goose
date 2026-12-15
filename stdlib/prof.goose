@@ -255,6 +255,129 @@ fn check_baseline(path: const u8[:], metrics: const Metric[:], max_regress_pct: 
     return all_ok;
 }
 
+// ---- Muratori-style Hardware Repetition Tester & PMU Counters (Stage 34B) ----
+extern fn rdtscp() -> u64 = "gs_rdtscp";
+extern fn pmu_begin_raw() -> i64 = "gs_pmu_begin";
+extern fn pmu_end_raw(handle: i64, out64: u8[:]) = "gs_pmu_end";
+
+// Linear sealed PMU handle: statically prevents forging, double-freeing, or leaking perf FDs.
+struct PmuHandle {
+    sealed raw: i64,
+}
+
+struct PmuSample {
+    elapsed_ns:    i64  = 0,
+    cycles:        i64  = 0,
+    instructions:  i64  = 0,
+    branch_misses: i64  = 0,
+    cache_misses:  i64  = 0,
+    minor_faults:  i64  = 0,
+    major_faults:  i64  = 0,
+    hw_pmu_ok:     bool = false,
+}
+
+trusted fn pmu_begin() -> linear PmuHandle {
+    return PmuHandle { raw: pmu_begin_raw() };
+}
+
+trusted fn pmu_end(h: linear PmuHandle) -> PmuSample {
+    var raw: u8[64] = [0; 64];
+    pmu_end_raw(h.raw, raw[..]);
+    return PmuSample {
+        elapsed_ns:    load_le64(raw[..], 0) as! i64,
+        cycles:        load_le64(raw[..], 8) as! i64,
+        instructions:  load_le64(raw[..], 16) as! i64,
+        branch_misses: load_le64(raw[..], 24) as! i64,
+        cache_misses:  load_le64(raw[..], 32) as! i64,
+        minor_faults:  load_le64(raw[..], 40) as! i64,
+        major_faults:  load_le64(raw[..], 48) as! i64,
+        hw_pmu_ok:     load_le64(raw[..], 56) != 0,
+    };
+}
+
+struct RepResult {
+    iters:            i64  = 0,
+    bytes_per_iter:   i64  = 0,
+    min_ns:           i64  = 0,
+    min_cycles:       i64  = 0,
+    cycles_per_byte:  f64  = 0.0,
+    gb_per_sec:       f64  = 0.0,
+    ipc:              f64  = 0.0,
+    br_miss_per_ki:   f64  = 0.0,
+    llc_miss_per_ki:  f64  = 0.0,
+    minor_faults:     i64  = 0,
+    major_faults:     i64  = 0,
+    hw_pmu_ok:        bool = false,
+}
+
+pure fn sample_is_better(s: const PmuSample&, best: const PmuSample&) -> bool {
+    // Prefer serialized RDTSCP/HW cycles when both are positive (avoids coarse-timer 0 ns traps).
+    if s.cycles > 0 && best.cycles > 0 {
+        if s.cycles != best.cycles { return s.cycles < best.cycles; }
+        return s.elapsed_ns > 0 && (best.elapsed_ns == 0 || s.elapsed_ns < best.elapsed_ns);
+    }
+    if s.cycles > 0 && best.cycles <= 0 { return true; }
+    if best.cycles > 0 { return false; }
+    if s.elapsed_ns > 0 && (best.elapsed_ns <= 0 || s.elapsed_ns < best.elapsed_ns) { return true; }
+    return false;
+}
+
+// Runs `F()` repeatedly until at least `min_iters` iterations complete and no new minimum
+// is observed within `max_ms` milliseconds (or `max_iters` is reached), recording the
+// best-run wall time, serialized RDTSCP cycles, GB/s, cycles/byte, page faults, and
+// (on bare-metal Linux with perf_event_open) IPC, branch-misses/Kinst, and LLC misses/Kinst.
+fn repeat_test<F>(bytes_per_iter: i64, min_iters: i64 = 16, max_ms: i64 = 500, max_iters: i64 = 2000) -> RepResult {
+    var best = PmuSample {};
+    var have = false;
+    var iters: i64 = 0;
+    let clamped_ms = clamp(max_ms, 0, 3600000);
+    let deadline_ns = clamped_ms * 1000000;
+    var last_improve = clock_ns();
+    while iters < max_iters {
+        let h = pmu_begin();
+        F();
+        let s = pmu_end(h);
+        iters += 1;
+        if !have || sample_is_better(s, best) {
+            best = s;
+            have = true;
+            last_improve = clock_ns();
+        }
+        if iters >= min_iters && (clock_ns() - last_improve) >= deadline_ns { break; }
+    }
+    var r = RepResult {
+        iters:          iters,
+        bytes_per_iter: bytes_per_iter,
+        min_ns:         best.elapsed_ns,
+        min_cycles:     best.cycles,
+        minor_faults:   best.minor_faults,
+        major_faults:   best.major_faults,
+        hw_pmu_ok:      best.hw_pmu_ok,
+    };
+    if bytes_per_iter > 0 {
+        if best.cycles > 0 { r.cycles_per_byte = (best.cycles as f64) / (bytes_per_iter as f64); }
+        if best.elapsed_ns > 0 { r.gb_per_sec = (bytes_per_iter as f64) / (best.elapsed_ns as f64); }
+    }
+    if best.hw_pmu_ok && best.cycles > 0 && best.instructions > 0 {
+        r.ipc = (best.instructions as f64) / (best.cycles as f64);
+        let kinst = (best.instructions as f64) / 1000.0;
+        r.br_miss_per_ki = (best.branch_misses as f64) / kinst;
+        r.llc_miss_per_ki = (best.cache_misses as f64) / kinst;
+    }
+    return r;
+}
+
+fn format_rep(out: u8[>..]&, label: const u8[:], r: const RepResult&) {
+    format(out, label, ": min=", r.min_ns, "ns cyc=", r.min_cycles, " iters=", r.iters);
+    if r.bytes_per_iter > 0 {
+        format(out, " gb/s=", r.gb_per_sec, " cyc/B=", r.cycles_per_byte);
+    }
+    if r.hw_pmu_ok {
+        format(out, " ipc=", r.ipc, " brmiss/Ki=", r.br_miss_per_ki, " llcmiss/Ki=", r.llc_miss_per_ki);
+    }
+    format(out, " flt=", r.minor_faults, "/", r.major_faults, "\n");
+}
+
 fn match_cli_opt(av: const (const u8[:])[:], i: i64&, flag: const u8[:], out: u8[>..]&) -> bool {
     let a = av[i];
     if a == flag && i + 1 < av.len {

@@ -307,6 +307,7 @@ fn ct_badge(file: const u8[:], line: i64, text: const u8[:]) { emit_diag_cmd("BA
 fn ct_badge_sym(sym_qname: const u8[:], text: const u8[:]) { emit_fn_cmd("BADGE_SYM", sym_qname, text); }
 fn ct_add_requires(fn_qname: const u8[:], expr: const u8[:]) { emit_fn_cmd("REQUIRES", fn_qname, expr); }
 fn ct_add_ensures(fn_qname: const u8[:], expr: const u8[:]) { emit_fn_cmd("ENSURES", fn_qname, expr); }
+fn ct_shadow_check(fn_qname: const u8[:], ref_qname: const u8[:]) { emit_fn_cmd("SHADOW_CHECK", fn_qname, ref_qname); }
 
 // Stage 3 bounded pre-Optimizer instrumentation emitters (max 1 re-check before Optimizer).
 fn ct_insert_before(fn_qname: const u8[:], stmt_code: const u8[:]) { emit_fn_cmd("INSERT_BEFORE", fn_qname, stmt_code); }

@@ -30,6 +30,7 @@ struct BuildOptions {
     TargetSpec target = HostTargetSpec();
     bool release = false;     // --release: -O3 (MSVC /O2 /Ob3) release codegen
     bool checked = false;     // --profile checked: -O3 codegen with GS_DEBUG=1 + runtime contracts ON
+    bool opt_remarks = false; // --opt-remarks: emit C compiler vectorization/inlining optimization remarks
     string cpu;               // --cpu=<arch|native>: target microarchitecture (-march/-mcpu)
     string lto;               // --lto[=thin|full]: cross-TU LTO (-flto=thin|auto / MSVC /GL+/LTCG)
     string pgo_gen;           // --pgo-gen[=dir]: PGO instrumentation directory
@@ -128,7 +129,7 @@ struct Builder {
     // The compile flags of both styles: optimization, or debug information
     // and none of it, then the toolchain's own cflags. Defines go into the C
     // itself (main.cpp), never here.
-    vector<string> CFlags() const {
+    vector<string> CFlags(bool with_remarks = false) const {
         vector<string> f;
         if (tc.style == "msvc") {
             f = { "/nologo" };
@@ -188,6 +189,24 @@ struct Builder {
             }
         }
         if (opts.shared && tc.style != "msvc" && TargetOs() != "windows") f.push_back("-fPIC");
+        if (with_remarks && opts.opt_remarks && tc.name != "tcc") {
+            if (tc.style != "msvc") {
+                if (IsGcc()) {
+                    f.push_back("-fopt-info-vec-optimized");
+                    f.push_back("-fopt-info-vec-missed");
+                } else {
+                    f.push_back("-Rpass=loop-vectorize");
+                    f.push_back("-Rpass-missed=loop-vectorize");
+                    f.push_back("-Rpass-analysis=loop-vectorize");
+                }
+            } else if (IsClangCl()) {
+                f.push_back("/clang:-Rpass=loop-vectorize");
+                f.push_back("/clang:-Rpass-missed=loop-vectorize");
+                f.push_back("/clang:-Rpass-analysis=loop-vectorize");
+            } else {
+                f.push_back("/Qvec-report:2");
+            }
+        }
         for (auto &c : tc.cflags) f.push_back(c);
         return f;
     }
@@ -204,25 +223,26 @@ struct Builder {
     // Runs `argv`, `what` being what it does ("compiling the runtime"), with
     // its output kept in `logfile`. False when it failed, after saying so.
     bool Run(const vector<string> &argv, const string &what, const string &logfile,
-             bool use_progress = true) const {
+             bool use_progress = true, bool stream_out = false) const {
         if (opts.dryrun || opts.verbose) {
             if (use_progress) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
             else ProgressPrint(CommandLineText(argv));
         }
         if (opts.dryrun) return true;
         if (use_progress) fflush(msgs);
+        bool show = opts.verbose || stream_out;
         ProcessResult r;
         if (use_progress) {
             ProgressStep step(what);
-            r = RunProcess(argv, "", opts.verbose);
+            r = RunProcess(argv, "", show);
         } else {
-            r = RunProcess(argv, "", opts.verbose);
+            r = RunProcess(argv, "", show);
         }
         if (!logfile.empty()) WriteFileMakingDirs(logfile, r.output);
         if (r.started && r.code == 0) return true;
         auto msg = cat(what, " failed", r.started ? cat(" (exit ", r.code, ")") : string(), ":\n    ",
                        CommandLineText(argv), "\n");
-        if (!opts.verbose) msg += r.output;
+        if (!show) msg += r.output;
         if (!logfile.empty())
             Append(msg, msg.back() == '\n' ? "" : "\n", "(the output is in ", logfile, ")");
         ProgressPrint(msg);
@@ -247,8 +267,9 @@ struct Builder {
     bool CompileObject(const string &src, const string &obj, const string &what,
                        const string &logfile, const vector<string> &extra = {},
                        const string &depfile = "", bool use_progress = true) const {
+        bool emit_rmk = opts.opt_remarks && what.find("runtime") == string::npos;
         vector<string> argv = CcPrefix();
-        for (auto &f : CFlags()) argv.push_back(f);
+        for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
         for (auto &f : extra) argv.push_back(f);
         if (!depfile.empty()) {
             if (DepFileIsJson()) {
@@ -274,7 +295,7 @@ struct Builder {
             argv.push_back("-o");
             argv.push_back(obj);
         }
-        return Run(argv, what, logfile, use_progress);
+        return Run(argv, what, logfile, use_progress, emit_rmk);
     }
 
     // Links `objects` and the system libraries `libs` (LibFlag spellings)
@@ -309,8 +330,9 @@ struct Builder {
     // position independent already (native.h).
     bool Link(const string &src, const vector<string> &objects, const vector<string> &rsps,
               const string &exe, const string &builddir, const string &logfile) const {
+        bool emit_rmk = !src.empty() && opts.opt_remarks;
         vector<string> argv = CcPrefix();
-        for (auto &f : CFlags()) argv.push_back(f);
+        for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
         auto append_objects = [&] {
             if (objects.size() > 32 && !opts.dryrun) {
                 auto rsp = cat(builddir, "/objs.rsp");
@@ -388,7 +410,7 @@ struct Builder {
             for (auto &r : rsps) argv.push_back(cat("@", r));
             for (auto &l : SystemLibs()) argv.push_back(l);
         }
-        return Run(argv, cat("building ", exe), logfile);
+        return Run(argv, cat("building ", exe), logfile, true, emit_rmk);
     }
 };
 
@@ -607,7 +629,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
         auto hash_one = [&](size_t i) {
             auto key = Hex16(common_hash, jobs[i].body, jobs[i].is_main ? "M" : "S");
             jobs[i].objpath = cat(cachebase, "/", key.substr(0, 2), "/", key, ".", objext);
-            hit[i] = PathExists(jobs[i].objpath) ? 1 : 0;
+            hit[i] = (!opts.opt_remarks && PathExists(jobs[i].objpath)) ? 1 : 0;
         };
         if (jobs.size() >= 8) {
             atomic<size_t> hi { 0 };

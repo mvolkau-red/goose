@@ -132,6 +132,34 @@ trusted fn mmap_read(m: const Mmap&, off: i64, max: i64, out: u8[>..]&) -> i64 {
 }
 trusted fn munmap(m: linear Mmap) { mmap_close_raw(m.base, m.size); }
 
+// Mechanical Sympathy Tier A-Tooling (Stage 34B): core pinning and THP/huge-page buffers.
+extern fn pin_thread(core_id: i64) -> bool = "gs_os_pin_thread";
+extern fn alloc_huge_raw(bytes: i64) -> u64 = "gs_os_alloc_huge";
+extern fn free_huge_raw(ptr: u64, bytes: i64) = "gs_os_free_huge";
+extern fn huge_write_raw(ptr: u64, cap: i64, off: i64, src: const u8[:]) -> bool = "gs_os_huge_write";
+extern fn huge_read_raw(ptr: u64, cap: i64, off: i64, dst: u8[:]) -> bool = "gs_os_huge_read";
+
+struct HugeBuf {
+    sealed base: u64,
+    sealed size: i64,
+}
+// On failure (`ok == false`), still pass the returned `linear HugeBuf` to `free_huge` (safe no-op).
+trusted fn alloc_huge(bytes: i64) -> linear HugeBuf, bool {
+    let b = alloc_huge_raw(bytes);
+    return HugeBuf { base: b, size: if b != 0 { bytes } else { 0 } }, b != 0;
+}
+trusted fn huge_len(h: const HugeBuf&) -> i64 { h.size }
+trusted fn huge_ptr(h: const HugeBuf&) -> u64 { h.base }
+trusted fn huge_write(h: HugeBuf&, off: i64, src: const u8[:]) -> bool {
+    if h.base == 0 || off < 0 || off > h.size || src.len > h.size - off { return false; }
+    return huge_write_raw(h.base, h.size, off, src);
+}
+trusted fn huge_read(h: const HugeBuf&, off: i64, dst: u8[:]) -> bool {
+    if h.base == 0 || off < 0 || off > h.size || dst.len > h.size - off { return false; }
+    return huge_read_raw(h.base, h.size, off, dst);
+}
+trusted fn free_huge(h: linear HugeBuf) { free_huge_raw(h.base, h.size); }
+
 // Subprocess spawn: NUL-separated argv, optional cwd, optional NUL-separated KEY=VAL env overrides,
 // optional timeout_ms (> 0). Appends stdout/stderr; returns exit code (>= 0), -1 spawn error, -2 timeout.
 extern fn exec_raw(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:],

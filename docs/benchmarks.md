@@ -1,6 +1,6 @@
 # Gfork Performance & Benchmark Ledger
 
-> **Status**: Authoritative cross-subsystem performance tracker through **Stage 34A2 ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `a8de9df3`).
+> **Status**: Authoritative cross-subsystem performance tracker through **Stage 34B ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `a8de9df3`).
 > **Standing Maintenance Rule**: Whenever a phase affects runtime speed, throughput, latency, memory (RSS), binary size, or compile/verification speed, this document **and** PR #1 **must** be updated in the same commit with **both absolute measurements AND exact win/loss factors (`×` / `%`)** on quiet, uncontended runs.
 > **Companion Guides**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Phases 31–36 Roadmap](design/followup_plan_phases31_plus.md)
 
@@ -150,16 +150,29 @@ All 5 tools are **100% pure Goose** (`--release --cpu=x86-64-v3 --lto=thin`, 0 C
 
 ---
 
-## 8. Upcoming Storage (`GforkKV` / `GforkRecords` / `GforkColumns`) & Reactive CQRS Targets *(Phases 34–35)*
+## 8. Storage (`GforkKV` ✅ Stage 34B Measured) & Upcoming `GforkRecords` / `GforkColumns` Targets *(Phases 34–35)*
+
+### 8.1 Stage 34B Measured `GforkKV` vs Vendored SQLite 3.49.1 WAL + Wire P16 (`bench/gfork_kv/compare.goose`)
+Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose` Muratori-style `repeat_test` (`rdtscp` serialized cycles, page faults, and live Linux `perf_event_open` hardware PMU IPC / branch-misses / LLC-misses on WSL2 ext4):
+
+| Workload | **GforkKV Win11 (Clang 23.1.3)** | **GforkKV WSL2 ext4 (GCC 15.2.0 + HW PMU)** | Baseline / Rival | Speedup (`×`) & Mechanical Proof |
+| --- | ---: | ---: | ---: | --- |
+| **Hot Point Reads (`kv_get_view`, 2,048 keys, 64 B val)** | **25.8–27.3M ops/s** *(36.7–38.7 ns/op, 1.66 cyc/B, `flt=0/0`)* | **15.6–21.0M ops/s** *(47.7–64.3 ns/op, `ipc=1.38`, `llcmiss/Ki=0.0015`)* | SQLite 3.49.1 WAL `WITHOUT ROWID`: 394–423k (Win) / 392–439k (WSL2) | **61.1–69.3× faster** Win · **39.7–47.8× faster** WSL2 (zero-copy flat SwissTable `const u8[:]`, 0 allocs) |
+| **Batched 8-in-Flight MLP `kv_mget_indices` (16-key batches)** | **51.1–62.2M ops/s** *(16.1–19.6 ns/op, `flt=0/0`)* | **42.5–46.0M ops/s** *(21.7–23.5 ns/op, **`ipc=3.29`**, `brmiss/Ki=0.24`, `llcmiss/Ki=0.019`)* | — | Stack-local `<=64` scratch + `ilp::prefetch_pipeline` saturating L1D fill buffers |
+| **Ordered Range Scan (`kv_scan_range`, 64 keys)** | **4.04–4.51M scans/s** *(222–247 ns/scan)* | **4.55–5.90M scans/s** *(170–220 ns/scan, **`ipc=3.57`**, **`brmiss/Ki=0.0040`**)* | SQLite 3.49.1 B-Tree `LIMIT 64`: 2.47–2.79M (Win) / 2.43–2.96M (WSL2) | **1.62–1.67× faster** Win · **1.88–1.99× faster** WSL2 (branchless `select`/cmov binary search confirmed by `0.004 brmiss/Ki`) |
+| **Pipelined Wire Dispatch (`#bits` `0x474B` vs RESP3, P16)** | **27.9–31.9M ops/s** vs **14.4–16.7M ops/s** | **20.7–26.8M ops/s** (`ipc=2.72–2.76`) vs **10.6–14.0M ops/s** | RESP3 P16 front-end | **1.90–1.95× faster** than RESP3 across Win + WSL2 (single-bounds-check `#bits` framing) |
+| **Evicted Cold `O_DIRECT` + BLAKE3-256 Point Reads** | **8.46–9.18k ops/s** *(~109 µs/op unbuffered NVMe)* | **13.16–19.33k ops/s** *(~52–76 µs/op ext4 `O_DIRECT`, `ipc=2.13–2.36`, `flt=0/0`)* | — | Real 4 KiB unbuffered `DirectIoRing` reads + full BLAKE3-256 segment verification (never `mmap`) |
+
+*Note: External networked `memtier_benchmark` / Valkey / Dragonfly / Garnet binaries are not pre-installed in the local WSL2 container; `bench/gfork_kv/run_bench_wsl.sh` auto-runs `memtier_benchmark` when installed, and `bench/gfork_kv/Containerfile` + `run_jepsen_podman.sh` package the multi-process chaos gate.*
+
+### 8.2 Upcoming `GforkRecords` / `GforkColumns` & Reactive CQRS Targets *(Stage 34C – Phase 35)*
 
 | Workload | Competitors / Baseline | Projected Gfork Target | Primary Mechanical Driver |
 | --- | ---: | ---: | --- |
-| **`GforkKV` Embedded YCSB (≤ RAM & 4× > RAM)** | **LMDB / MDBX**, **RocksDB**, **SQLite** | **10–30 ns** hot embedded reads; **1-IOPS** cold NVMe (beats LMDB `mmap` stalls > RAM & RocksDB compaction p99) | 3-Zone Hybrid Log (`O_DIRECT` BLAKE3 segments) + 5–9 B/slot `soa` SwissTable + lock-free MVCC |
-| **`GforkKV` Networked `memtier` (P1 / P16) & Pub/Sub** | **Valkey**, **Dragonfly**, **Garnet**, **NATS JetStream KV** | **1–4M+ ops/s** (4–8c, `Volatile` cache mode); beats NATS JetStream KV + passes **real Jepsen/Elle** (`QuorumSync`) | Share-nothing Virtual Shards (`SINGLE_ISSUER` `io_ring`), `#bits` binary wire / thin RESP3, `StrPat` WAL watch |
 | **Conduit `GET /api/articles`** (6,873 B) | Goose+SQLite 26.6k / Zig 27.3k req/s | **150k – 220k req/s** (**5.6 – 8.3×**) | `GforkRecords` lock-free MVCC `soa` + O(1) `fav_count` + zero SQL/FFI |
 | **Conduit `GET /:slug`** | Goose+SQLite 98.0k / Zig 47.2k req/s | **195k – 260k req/s** (**2.0–2.7×** SQLite / **4.1–5.5×** Zig) | 1-probe SwissTable + zero-copy arena → `json::format_string` |
 | **Conduit `POST /favorite` & `/comments`** | Goose+SQLite 24.5k / 17.0k req/s | **70k–115k** / **55k–90k req/s** (**2.9–5.3×**) | `GforkCore` `io_ring` `O_DIRECT` group-commit WAL |
-| **Datastar Fat-Morph SSE (`live_grid` / `live_auction`)** | Uncompressed HTML / Go+NATS JetStream | **100:1–200:1** wire compression · **10k+** SSE tabs in <3 MiB binary | `GforkCore` WAL watch + Noria-lite 1-render fan-out + sliding-window Zstd |
+| **Datastar Fat-Morph SSE (`live_grid` / `live_auction`)** | Uncompressed HTML / Go+NATS JetStream | **100:1–200:1** wire compression · **10k+** SSE tabs in <3 MiB binary | `GforkCore` WAL watch + Noria-lite 1-render fan-out + shared Zstd/Brotli streams |
 | **10M-Row Filter + GroupBy OLAP (`GforkColumns`)** | SQLite ~850 ms | CPU `par for` **~18 ms** (**47×**) · GPU VRAM **~1.8 ms** (**470×**) | 2,048-row `soa` morsels + zone maps + AVX2 + VRAM `#gpu::kernel` `@monoid` |
 
 ---

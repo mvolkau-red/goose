@@ -2382,6 +2382,23 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
                     d.message = d.text = cat("error: #check #run: failed to parse ", cmd, " clause for ", fname, ": ", expr);
                     ast.Report(d);
                 }
+            } else if (cmd == "SHADOW_CHECK") {
+                auto t2 = line.find('\t', t1 + 1);
+                if (t2 == string::npos) continue;
+                auto fname = line.substr(t1 + 1, t2 - t1 - 1);
+                auto ref_name = UnescapeDirectiveField(string_view(line).substr(t2 + 1));
+                auto target = find_target_fn(cmd, fname);
+                if (!target) continue;
+                // Zero runtime overhead in `--release` (active in `--profile checked`, `goose test`, `--debug`, JIT).
+                if (ast.target.release) continue;
+                if (InjectShadowWrapper(ast, target, ref_name)) {
+                    need_recheck = true;
+                } else {
+                    Diagnostic d;
+                    d.where = LocOf(rq.line);
+                    d.message = d.text = cat("error: #check #run: failed to inject SHADOW_CHECK for ", fname, " -> ", ref_name);
+                    ast.Report(d);
+                }
             } else if (cmd == "INSERT_BEFORE" || cmd == "WRAP_FN" || cmd == "REGISTER_MUTANT") {
                 auto t2 = line.find('\t', t1 + 1);
                 if (t2 == string::npos) continue;

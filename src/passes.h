@@ -123,6 +123,7 @@ uint64_t ScanFileInterface(const string &source, const string &filename, vector<
 Block *ParseFnBodyAt(Ast &ast, const string &filename, const string &sub_src, int fileidx,
                      int start_line, SFunction *sf);
 bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string &expr);
+bool InjectShadowWrapper(Ast &ast, SFunction *sf, const string &ref_name);
 bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code);
 void ResolveTypeNames(Ast &ast, size_t start_type = 0);
 FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false);
