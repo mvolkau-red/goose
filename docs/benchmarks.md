@@ -1,6 +1,6 @@
 # Gfork Performance & Benchmark Ledger
 
-> **Status**: Authoritative cross-subsystem performance tracker through **Stage 34C ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `a8de9df3`).
+> **Status**: Authoritative cross-subsystem performance tracker through **Phase 35 / Stage 35A ✅ COMPLETE** (`HEAD` synced with upstream `aardappel/goose` `34cdaa04`).
 > **Standing Maintenance Rule**: Whenever a phase affects runtime speed, throughput, latency, memory (RSS), binary size, or compile/verification speed, this document **and** PR #1 **must** be updated in the same commit with **both absolute measurements AND exact win/loss factors (`×` / `%`)** on quiet, uncontended runs.
 > **Companion Guides**: [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Phases 31–36 Roadmap](design/followup_plan_phases31_plus.md)
 
@@ -127,6 +127,7 @@ All kernels written in pure Goose (`#gpu::kernel` / Z3 `@monoid`), statically pr
 | **`blake3` 64 KiB (`stdlib/blake3.goose`, Stage 34A1)** | Pure scalar Goose | WSL2 GCC: **1,014–1,196 MB/s** · Win Clang: **481 MB/s** | **8-way AVX2** | Pure-Goose `simd fn compress_block_8x`, bit-exact on all 11 official BLAKE3 v1.0 vectors |
 | **`GforkCore` 128-op WAL + Cold Flush (`phase34a2_verify`, median-of-7)** | — | Win Clang: **0.075–0.078 ms** · WSL2 GCC: **0.084 ms** | — | Hardware 3-way `crc32c`, `#align(128)` `CachePadded<i64>` SPSC rings, `#bits` WAL codec, BLAKE3-256 Cold segment |
 | **`byte_mask64` / `from_byte_set` / `bits::count`** | Scalar / non-POPCNT | **3.95 GB/s** · **~10.8 GB/s** | **6.43×** (`from_byte_set`) · **3.45×** (`bits::count`) | `-march=x86-64-v2` hardware `popcnt`/`pshufb` + AVX2 block masks |
+| **`GforkColumns` Tier B SIMD & `@monoid` 4× ILP (Stage 35A, `bench/phase35a_columns_bench.goose`)** | Scalar `compact_u32` (1.0–1.2 GB/s) · `std::sort` (17.7–18.6 µs @ 2048) · 1× dep loop (15.3 GB/s) | **`compact_u32` (50% rand)**: **11.92 GB/s Win (`11.98×`)** / **19.13–19.86 GB/s WSL2 (`16.5–17.9×`)** · **`sort_simd` 2048**: **11.3–11.4 µs (`1.54–1.62×` `std::sort`)** · **`@monoid` 4× ILP (1M `u64`, `--lto=thin`)**: **46.1–48.0 GB/s (`3.13–3.25×`)** | **12–18×** (`compact`) · **3.1–3.3×** (`@monoid` 4×) · **1.5–1.6×** (`sort_simd`) | Typed `u8x32`/`u32x8`/`u64x4`/`f32x8`/`f64x4` `vsimd`, zero-`pext` 2 KiB LUT `vpermd`, auto 4-acc `@monoid` unrolling, single-scratch `totalOrder` radix sort; §6 `crc32c` **32.77 GB/s** (0 reg) |
 | **Core Stdlib Benchmarks** | Prior stdlib / `std::sort` | `http::parse_request` **5.40M req/s** · `radix_sort` **4.0× AOT / 6.3× JIT** · `stable_sort` **2.2–5×** · Schubfach **21×** · SwissTable `dictionary` **1.6–3.8×** / **2.35× less RAM** | See column | SWAR parser, constant-byte-skipping LSD radix, fluxsort, Schubfach, 5–9 B/slot `soa` SwissTable |
 
 ---
@@ -155,7 +156,7 @@ All 5 tools are **100% pure Goose** (`--release --cpu=x86-64-v3 --lto=thin`, 0 C
 
 ---
 
-## 8. Storage (`GforkKV` ✅ Stage 34B Measured) & Upcoming `GforkRecords` / `GforkColumns` Targets *(Phases 34–35)*
+## 8. Storage (`GforkKV` ✅ 34B · `GforkRecords` ✅ 34C · `GforkColumns` CPU ✅ 35A) & Upcoming Stage 35B GPU Targets *(Phases 34–35)*
 
 ### 8.1 Stage 34B Measured `GforkKV` vs Vendored SQLite 3.49.1 WAL + Wire P16 (`bench/gfork_kv/compare.goose`)
 Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose` Muratori-style `repeat_test` (`rdtscp` serialized cycles, page faults, and live Linux `perf_event_open` hardware PMU IPC / branch-misses / LLC-misses on WSL2 ext4):
@@ -180,11 +181,14 @@ Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose
 | **Conduit `POST /:slug/comments` auth** (`16c`) | 16,200 req/s | **119,364 req/s** | 10,206 req/s | **7.37× SQLite** · **11.70× Zig** | **0.27 ms** vs 18.82 ms (**69.7×** lower) |
 | **Datastar `examples/live_grid.goose`** (10,000 mixed Chrome/Safari/legacy tabs × 24 ticks) | Raw HTML SSE: `421,590 B` | **Zstd `2,182 B` (193.2×)** · **Brotli `1,926 B` (218.9×)** · **239,977 deliveries in `3.05 ms` Win / `3.22 ms` WSL2** | Binary: **326 KiB Win / 334 KiB WSL2** (`389 KiB` 3-tier compressor RAM) | **193–219×** wire reduction · **~9× smaller** than 3 MiB budget | `sealed struct SubRing` evicts slow tab #0 cleanly; Z3-proved `GridBoard_SHARED_VIEW_SAFE` |
 
-### 8.3 Upcoming `GforkColumns` & Reactive CQRS Targets *(Phase 35)*
+### 8.3 Stage 35A Measured Zero-SQL `GforkColumns` CPU Engine & Zero-ETL Parquet v2 / Arrow IPC vs DuckDB 2.0.1 & PyArrow 26.0.1 *(✅ COMPLETE — Win Clang 23.1.3 & WSL2 GCC 15.2.0 `--release --cpu=native --lto=thin`)*
 
-| Workload | Competitors / Baseline | Projected Gfork Target | Primary Mechanical Driver |
-| --- | ---: | ---: | --- |
-| **10M-Row Filter + GroupBy OLAP (`GforkColumns`)** | SQLite ~850 ms | CPU `par for` **~18 ms** (**47×**) · GPU VRAM **~1.8 ms** (**470×**) | 2,048-row `soa` morsels + zone maps + Tier B SIMD `compact` + VRAM `#gpu::kernel` `@monoid` |
+| Workload | **Gfork `GforkColumns` Win11 (Clang 23.1.3)** | **Gfork `GforkColumns` WSL2 (GCC 15.2.0)** | External Rival (WSL2, Same 10M Dataset) | Speedup (`×`) & Notes |
+| --- | ---: | ---: | ---: | --- |
+| **10M-Row Filter + 8-Group GroupBy** *(160 MB scanned, 4.9M hits, all threads)* | **4.61 ms** 128B `soa` (**34.70 GB/s**, **2.17 B rows/s**) · **4.70 ms** flat `Table` (**34.06 GB/s**) | **5.75–10.40 ms** 128B `soa` (**15.4–27.8 GB/s**) · **7.02–7.32 ms** flat `Table` (**21.8–22.8 GB/s**, **1.43 B rows/s**) | **DuckDB 2.0.1** (in-memory, all threads): **12.57–18.25 ms min** / **14.41–20.69 ms median** (`8.8–12.7 GB/s`) | **2.19–2.60× faster** than DuckDB 2.0.1 min (**2.50–2.95×** vs median) on WSL2; **34.7 GB/s** on Win11 (`par for`, 0 per-chunk heap allocs, zone maps, 128B scalar `GroupTile8`) |
+| **Zero-ETL Arrow IPC V5 File Read (200k rows, 3.2 MB raw)** | **1.83–6.01 ms** (`0.54–1.80 GB/s`) | **1.47–3.51 ms** (`0.93–2.23 GB/s`) | **PyArrow 26.0.1** bidirectional verified | 100% bit-exact + `.nullable`-exact round-trip & bidirectional read/write parity (`sample_*.arrow`/`.arrows` ↔ `pyarrow_*.arrow`/`.arrows`) |
+| **Zero-ETL Parquet v2 ZSTD Read (200k rows, `392 KiB` vs `3,226 KiB`)** | **8.65 ms** (`379 MB/s` raw, **`8.2×`** Zstd) | **9.71–9.76 ms** (`336–337 MB/s` raw) | **PyArrow 26.0.1 & DuckDB 2.0.1** SQL verified | 100% bidirectional parity across all 9 `ColType`s (incl. `Dec128`/FLBA16, `RLE_DICTIONARY`, Parquet 2.6 `ENC_RLE` bool, nulls, NaN/`-0.0`); **44/44** `phase35a_track2_verify` PASS |
+| **Upcoming Stage 35B VRAM `#gpu::kernel` 10M-Row Filter+GroupBy** | *Target*: **~1.8 ms** (**≥60–85 GB/s** on GTX 1050 Ti) | — | — | VRAM `GpuColCache` + UMA `linear HostView<T>` + SMEM-DFA + `warp_shfl_xor`/`popcount_u32` |
 
 ---
 
@@ -200,4 +204,5 @@ Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose
 | `bench/gpu/bench_gpu.goose` & `gpu_bfs_bench.goose` | Live GTX 1050 Ti SAXPY, Mandelbrot, `@monoid` Reduce & GPU Exact BFS | `goose build --release bench/gpu/gpu_bfs_bench.goose -o gpu_bfs_bench && ./gpu_bfs_bench` |
 | `bench/cli/compare.goose` & `run_cli_bench_wsl.sh` | Pure-Goose `ggrep`/`gfd`/`gdu`/`gjq`/`gawk` vs fastest Rust/C/Go rivals | `goose run bench/cli/compare.goose` · `RUNS=5 bash bench/cli/run_cli_bench_wsl.sh` |
 | `bench/gfork_kv/` *(Stage 34B)* | `GforkKV` embedded YCSB (vs LMDB/RocksDB) & networked `memtier` (vs Valkey/Dragonfly/Garnet/NATS) | `goose run bench/gfork_kv/compare.goose` |
+| `bench/phase35a_columns_bench.goose` *(Stage 35A)* | Tier B SIMD `compact`/`sort_simd`, `@monoid` 4× ILP, 10M-row `GforkColumns` vs DuckDB 2.0.1, Parquet v2 & Arrow IPC | `goose build --release --cpu=native --lto=thin -o bench35a bench/phase35a_columns_bench.goose && ./bench35a` |
 | `bench/plb/`, `bench/plb2/`, `bench/bddicken/`, `bench/kostya*` | Upstream cross-language microbenchmarks | See individual directory `README.md` |

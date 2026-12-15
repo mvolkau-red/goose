@@ -457,6 +457,31 @@ fn test_total_order_radix_and_sort_simd(s: test::Suite&) {
     }
     test::check(s, "sort_net_u32_all_sizes_1_to_32", net_ok);
 
+    // Small block sort (32 < N <= 128 -> `sort_block_u32_rec` + `merge_two_u32`)
+    var sm_u32: u32[>..] = [];
+    var sm_u32_ref: u32[>..] = [];
+    var sm_i32: i32[>..] = [];
+    var sm_i32_ref: i32[>..] = [];
+    var sm_f32: f32[>..] = [];
+    var sm_f32_ref: f32[>..] = [];
+    for i in 0..100 {
+        rng = rng * 6364136223846793005 + 1;
+        let v = (rng >> 32) as! u32;
+        sm_u32.push(v); sm_u32_ref.push(v);
+        let iv = (v as! i32);
+        sm_i32.push(iv); sm_i32_ref.push(iv);
+        let fv: f32 = ((i % 37) - 18) * 1.25;
+        sm_f32.push(fv); sm_f32_ref.push(fv);
+    }
+    sort_simd::sort_u32(sm_u32[..]); sort(sm_u32_ref[..]);
+    sort_simd::sort_i32(sm_i32[..]); sort(sm_i32_ref[..]);
+    sort_simd::sort_f32(sm_f32[..]); sort(sm_f32_ref[..]);
+    var sm_ok = true;
+    for i in 0..100 {
+        if sm_u32[i] != sm_u32_ref[i] || sm_i32[i] != sm_i32_ref[i] || sm_f32[i] != sm_f32_ref[i] { sm_ok = false; }
+    }
+    test::check(s, "sort_simd_block_100_u32_i32_f32", sm_ok);
+
     // 2,048-row GforkColumns block sort (u32, i32, f32)
     var blk_u32: u32[>..] = [];
     var ref_u32: u32[>..] = [];

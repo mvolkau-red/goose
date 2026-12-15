@@ -74,6 +74,12 @@ earlier design notes and known gaps are in [docs/design/report_fork.md](design/r
   `--simulate`, `--trace`, `--emit-test` replay, plus `tla2goose.goose` Tier-2 compiler & `--contracts`
   emitting `\* @type:`-typed pure Goose inductive invariants proved by Z3).
 
+**Tier B Portable SIMD, Auto 4× CPU ILP `@monoid`, `GforkColumns` & Zero-ETL Parquet/Arrow IPC (Phase 35 / Stage 35A)**
+- Synced 18 upstream commits (`a8de9df3..34cdaa04`) while preserving Gfork AVX2 nibble-LUTs, RFC 4648 §3.5 canonical Base64URL, and VEH/JIT builders.
+- `stdlib/vsimd.goose`: value-type portable SIMD vectors (`u8x16`/`u8x32`/`u32x8`/`u64x4`/`f32x8`/`f64x4`), `pshufb`/`movemask`/`permd`/`blendv`/`store_nt`, `clmul64`/`pext`/`pdep` (with Z3 BV semantics), and shared zero-`pext` 2 KiB LUT `mask_to_indices_u32`.
+- Generalized `src/optimize_reassoc.h` to auto-4×-unroll Z3-proved `@monoid`/`@associative` reductions (**46.1–48.0 GB/s = 3.13–3.25×** under `--lto=thin`, with debug-safe signed fallback), pure `U128`, `Sep` single-rounding `parse_f32` + pure-bit `round_exact` + `parse_flt_prefix`, unsigned IEEE-754 `totalOrder` single-scratch `radix_sort_{i32,i64,f32,f64}`, `stdlib/sort_simd.goose` (`compact_u32` **12–18×** scalar, $N\le 32$ SIMD comparator networks, $O(N)$ `prof::summarize`).
+- `stdlib/gfork_columns.goose` + `stdlib/parquet.goose` + `stdlib/arrow_ipc.goose`: Zero-SQL flat-slab columnar engine (2,048-row row-groups, 128B `soa` morsels, NaN-safe `totalOrder` zone maps, FOR+BitPack, Hybrid RLE, Adaptive Bounded Streaming Dict, `par for` aggregations/GroupBy/HashJoin/TopK: **4.61 ms / 34.7 GB/s / 2.17 B rows/s** Win11 & **2.19–2.60× faster than DuckDB 2.0.1** on WSL2 10M-row Filter+GroupBy) + full bidirectional zero-ETL Apache Parquet v2 (UNCOMPRESSED/ZSTD, `RLE_DICTIONARY`, `ENC_RLE` bool, `LogicalType`, `Statistics`) & Arrow IPC V5 File/Stream reader/writer verified bit-exact with **PyArrow 26.0.1** and **DuckDB 2.0.1** (`phase35a_track1_verify` **96/96**, `phase35a_track2_verify` **44/44**).
+
 **Verified Mechanical Sympathy, Algebraic Laws & Fourneau Web Stack (Phases 14–21)**
 - Single-command audit gate `goose check --verdict [--contracts-mutate]`, Z3 algebraic law proving
   (`@associative`, `@commutative`, `@monoid(id)` + `EvalPureCall` + `const_globals` folding),
