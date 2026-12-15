@@ -22,6 +22,7 @@
 
 #pragma pack(push, 1)
 typedef struct { const uint8_t *data; int64_t len; } cuda_bytes;
+typedef struct { uint8_t *data; int64_t len; } cuda_mut_u8s;
 typedef struct { const uint64_t *data; int64_t len; } cuda_u64s;
 typedef struct { float *data; int64_t len; } cuda_mut_f32s;
 typedef struct { uint32_t *data; int64_t len; } cuda_mut_u32s;
@@ -40,11 +41,7 @@ typedef void *CUevent;
 
 enum {
     CU_SUCCESS_CODE = 0,
-    CU_ATTR_MAX_THREADS_PER_BLOCK = 1,
-    CU_ATTR_MAX_SHARED_MEMORY_PER_BLOCK = 8,
-    CU_ATTR_MULTIPROCESSOR_COUNT = 16,
-    CU_ATTR_COMPUTE_CAPABILITY_MAJOR = 75,
-    CU_ATTR_COMPUTE_CAPABILITY_MINOR = 76,
+    CU_MEM_ATTACH_GLOBAL = 1,
     CU_JIT_ERROR_LOG_BUFFER = 5,
     CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6,
     CU_STREAM_NON_BLOCKING = 1
@@ -59,6 +56,7 @@ typedef CUresult (CUDAAPI *pfn_cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
 typedef CUresult (CUDAAPI *pfn_cuDevicePrimaryCtxRelease)(CUdevice);
 typedef CUresult (CUDAAPI *pfn_cuCtxSetCurrent)(CUcontext);
 typedef CUresult (CUDAAPI *pfn_cuMemAlloc_v2)(CUdeviceptr *, size_t);
+typedef CUresult (CUDAAPI *pfn_cuMemAllocManaged)(CUdeviceptr *, size_t, unsigned int);
 typedef CUresult (CUDAAPI *pfn_cuMemFree_v2)(CUdeviceptr);
 typedef CUresult (CUDAAPI *pfn_cuMemAllocHost_v2)(void **, size_t);
 typedef CUresult (CUDAAPI *pfn_cuMemFreeHost)(void *);
@@ -93,6 +91,7 @@ static struct {
     pfn_cuDevicePrimaryCtxRelease cuDevicePrimaryCtxRelease;
     pfn_cuCtxSetCurrent cuCtxSetCurrent;
     pfn_cuMemAlloc_v2 cuMemAlloc_v2;
+    pfn_cuMemAllocManaged cuMemAllocManaged;
     pfn_cuMemFree_v2 cuMemFree_v2;
     pfn_cuMemAllocHost_v2 cuMemAllocHost_v2;
     pfn_cuMemFreeHost cuMemFreeHost;
@@ -117,6 +116,9 @@ static struct {
 static char g_last_err[2048];
 
 #ifdef _WIN32
+static __declspec(thread) CUcontext g_tls_ctx = NULL;
+static __declspec(thread) uint64_t g_tls_epoch = 0;
+static volatile LONG64 g_ctx_epoch = 1;
 static SRWLOCK g_cu_mu = SRWLOCK_INIT;
 #define cu_lock() AcquireSRWLockExclusive(&g_cu_mu)
 #define cu_unlock() ReleaseSRWLockExclusive(&g_cu_mu)
@@ -124,7 +126,12 @@ static void *cu_sym(HMODULE h, const char *name) { return (void *)GetProcAddress
 static void cu_close_lib(HMODULE h) { if (h) FreeLibrary(h); }
 static long cu_load_loaded(void) { return InterlockedCompareExchange(&g_cu.loaded, 0, 0); }
 static void cu_store_loaded(long v) { InterlockedExchange(&g_cu.loaded, v); }
+static uint64_t cu_load_epoch(void) { return (uint64_t)InterlockedCompareExchange64(&g_ctx_epoch, 0, 0); }
+static void cu_bump_epoch(void) { InterlockedIncrement64(&g_ctx_epoch); }
 #else
+static __thread CUcontext g_tls_ctx = NULL;
+static __thread uint64_t g_tls_epoch = 0;
+static uint64_t g_ctx_epoch = 1;
 static pthread_mutex_t g_cu_mu = PTHREAD_MUTEX_INITIALIZER;
 #define cu_lock() pthread_mutex_lock(&g_cu_mu)
 #define cu_unlock() pthread_mutex_unlock(&g_cu_mu)
@@ -132,7 +139,168 @@ static void *cu_sym(void *h, const char *name) { return dlsym(h, name); }
 static void cu_close_lib(void *h) { if (h) dlclose(h); }
 static long cu_load_loaded(void) { return __atomic_load_n(&g_cu.loaded, __ATOMIC_ACQUIRE); }
 static void cu_store_loaded(long v) { __atomic_store_n(&g_cu.loaded, v, __ATOMIC_RELEASE); }
+static uint64_t cu_load_epoch(void) { return __atomic_load_n(&g_ctx_epoch, __ATOMIC_ACQUIRE); }
+static void cu_bump_epoch(void) { __atomic_add_fetch(&g_ctx_epoch, 1, __ATOMIC_RELEASE); }
 #endif
+
+/* Bounded reusable pinned host staging pool (64 MiB hard cap, context-scoped LRU eviction). */
+#define STAGE_POOL_MAX_SLOTS 32
+#define STAGE_POOL_MAX_BYTES ((size_t)64 * 1024 * 1024)
+
+typedef struct {
+    void *ptr;
+    CUcontext ctx;
+    size_t cap;
+    int in_use;
+    uint64_t lru;
+} StageSlot;
+
+static StageSlot g_stage_pool[STAGE_POOL_MAX_SLOTS];
+static size_t g_stage_pool_bytes = 0;
+static uint64_t g_stage_lru_clock = 0;
+static int g_active_ctxs = 0;
+
+static void set_errf(const char *fmt, ...);
+
+static int evict_one_idle_locked(CUcontext cur_ctx, void **evicted, int *nev) {
+    int vic = -1;
+    for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
+        if (g_stage_pool[i].ptr && !g_stage_pool[i].in_use && g_stage_pool[i].ctx == cur_ctx) {
+            if (vic < 0 || g_stage_pool[i].lru < g_stage_pool[vic].lru) vic = i;
+        }
+    }
+    if (vic < 0) return 0;
+    evicted[(*nev)++] = g_stage_pool[vic].ptr;
+    g_stage_pool_bytes -= g_stage_pool[vic].cap;
+    g_stage_pool[vic].ptr = NULL;
+    g_stage_pool[vic].ctx = NULL;
+    g_stage_pool[vic].cap = 0;
+    g_stage_pool[vic].lru = 0;
+    return 1;
+}
+
+static void *stage_acquire(size_t nbytes) {
+    if (nbytes == 0 || nbytes > SIZE_MAX - 4096u) return NULL;
+    CUcontext cur_ctx = g_tls_ctx;
+    size_t want = (nbytes + 4095u) & ~(size_t)4095u;
+    if (!cur_ctx || want > STAGE_POOL_MAX_BYTES) {
+        void *direct = NULL;
+        CUresult rc = g_cu.cuMemAllocHost_v2(&direct, nbytes);
+        if (rc != CU_SUCCESS_CODE || !direct) {
+            set_errf("cuMemAllocHost_v2(%llu) failed (rc=%d)", (unsigned long long)nbytes, rc);
+            return NULL;
+        }
+        return direct;
+    }
+
+    void *evicted[STAGE_POOL_MAX_SLOTS];
+    int nev = 0;
+
+    cu_lock();
+    int best = -1;
+    size_t in_use_bytes = 0;
+    int empty_slots = 0;
+    for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
+        if (!g_stage_pool[i].ptr) {
+            empty_slots++;
+            continue;
+        }
+        if (g_stage_pool[i].in_use) {
+            in_use_bytes += g_stage_pool[i].cap;
+            continue;
+        }
+        if (g_stage_pool[i].ctx == cur_ctx &&
+            g_stage_pool[i].cap >= nbytes && g_stage_pool[i].cap <= want * 2u) {
+            if (best < 0 || g_stage_pool[i].cap < g_stage_pool[best].cap) best = i;
+        }
+    }
+    if (best >= 0) {
+        g_stage_pool[best].in_use = 1;
+        g_stage_pool[best].lru = ++g_stage_lru_clock;
+        void *p = g_stage_pool[best].ptr;
+        cu_unlock();
+        return p;
+    }
+
+    if (in_use_bytes + want <= STAGE_POOL_MAX_BYTES) {
+        while (g_stage_pool_bytes + want > STAGE_POOL_MAX_BYTES) {
+            if (!evict_one_idle_locked(cur_ctx, evicted, &nev)) break;
+        }
+        if (empty_slots == 0 && nev == 0) {
+            (void)evict_one_idle_locked(cur_ctx, evicted, &nev);
+        }
+    }
+    cu_unlock();
+
+    for (int i = 0; i < nev; i++) g_cu.cuMemFreeHost(evicted[i]);
+
+    void *fresh = NULL;
+    CUresult rc = g_cu.cuMemAllocHost_v2(&fresh, want);
+    if (rc != CU_SUCCESS_CODE || !fresh) {
+        set_errf("cuMemAllocHost_v2(%llu) failed (rc=%d)", (unsigned long long)want, rc);
+        return NULL;
+    }
+
+    cu_lock();
+    if (g_stage_pool_bytes + want <= STAGE_POOL_MAX_BYTES) {
+        for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
+            if (!g_stage_pool[i].ptr) {
+                g_stage_pool[i].ptr = fresh;
+                g_stage_pool[i].ctx = cur_ctx;
+                g_stage_pool[i].cap = want;
+                g_stage_pool[i].in_use = 1;
+                g_stage_pool[i].lru = ++g_stage_lru_clock;
+                g_stage_pool_bytes += want;
+                break;
+            }
+        }
+    }
+    cu_unlock();
+    return fresh;
+}
+
+static void stage_release(void *ptr) {
+    if (!ptr) return;
+    cu_lock();
+    for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
+        if (g_stage_pool[i].ptr == ptr) {
+            g_stage_pool[i].in_use = 0;
+            g_stage_pool[i].lru = ++g_stage_lru_clock;
+            cu_unlock();
+            return;
+        }
+    }
+    cu_unlock();
+    g_cu.cuMemFreeHost(ptr);
+}
+
+static void stage_pool_drain_ctx(CUcontext ctx, int clear_all_orphans, int can_free) {
+    void *to_free[STAGE_POOL_MAX_SLOTS];
+    int nf = 0;
+    cu_lock();
+    for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
+        if (!g_stage_pool[i].ptr) continue;
+        if (!g_stage_pool[i].in_use && (clear_all_orphans || g_stage_pool[i].ctx == ctx)) {
+            if (can_free && g_stage_pool[i].ctx == ctx) to_free[nf++] = g_stage_pool[i].ptr;
+            g_stage_pool_bytes -= g_stage_pool[i].cap;
+            g_stage_pool[i].ptr = NULL;
+            g_stage_pool[i].ctx = NULL;
+            g_stage_pool[i].cap = 0;
+            g_stage_pool[i].lru = 0;
+        } else if (clear_all_orphans) {
+            /* Clear orphaned in_use entries without freeing live pointers so dead handles can never recycle. */
+            g_stage_pool_bytes -= g_stage_pool[i].cap;
+            g_stage_pool[i].ptr = NULL;
+            g_stage_pool[i].ctx = NULL;
+            g_stage_pool[i].cap = 0;
+            g_stage_pool[i].in_use = 0;
+            g_stage_pool[i].lru = 0;
+        }
+    }
+    if (clear_all_orphans) g_stage_pool_bytes = 0;
+    cu_unlock();
+    for (int i = 0; i < nf; i++) g_cu.cuMemFreeHost(to_free[i]);
+}
 
 static void set_err_locked(const char *msg) {
     if (!msg) { g_last_err[0] = '\0'; return; }
@@ -215,6 +383,8 @@ static int ensure_cuda_loaded(void) {
     LOAD_SYM(cuModuleGetFunction, "cuModuleGetFunction");
     LOAD_SYM(cuLaunchKernel, "cuLaunchKernel");
 #undef LOAD_SYM
+    /* Optional managed memory symbol for UMA/UnifiedZeroCopy paths. */
+    g_cu.cuMemAllocManaged = (pfn_cuMemAllocManaged)cu_sym(lib, "cuMemAllocManaged");
 
     CUresult rc = g_cu.cuInit(0);
     if (rc != CU_SUCCESS_CODE) {
@@ -293,15 +463,52 @@ uint64_t goose_cuda_ctx_open(int32_t dev_idx) {
         set_errf("cuCtxSetCurrent failed (rc=%d)", rc);
         return 0;
     }
+    g_tls_ctx = ctx;
+    g_tls_epoch = cu_load_epoch();
+    cu_lock();
+    g_active_ctxs++;
+    cu_unlock();
     return (uint64_t)(uintptr_t)ctx;
+}
+
+int32_t goose_cuda_ctx_bind(uint64_t ctx_h) {
+    if (!ensure_cuda_loaded() || !ctx_h) return -1;
+    CUcontext c = (CUcontext)(uintptr_t)ctx_h;
+    uint64_t ep = cu_load_epoch();
+    if (g_tls_ctx == c && g_tls_epoch == ep) return 0;
+    CUresult rc = g_cu.cuCtxSetCurrent(c);
+    if (rc == CU_SUCCESS_CODE) {
+        g_tls_ctx = c;
+        g_tls_epoch = ep;
+    } else {
+        set_errf("cuCtxSetCurrent failed (rc=%d)", rc);
+    }
+    return (int32_t)rc;
 }
 
 void goose_cuda_ctx_close(int32_t dev_idx, uint64_t ctx_h) {
     if (!ensure_cuda_loaded() || !ctx_h) return;
+    CUcontext c = (CUcontext)(uintptr_t)ctx_h;
+    int bound = (g_cu.cuCtxSetCurrent(c) == CU_SUCCESS_CODE);
+    int last = 0;
+    cu_lock();
+    if (g_active_ctxs > 0) g_active_ctxs--;
+    if (g_active_ctxs == 0) last = 1;
+    cu_unlock();
+    stage_pool_drain_ctx(c, last, bound);
+    cu_bump_epoch();
+    if (g_tls_ctx == c) { g_tls_ctx = NULL; g_tls_epoch = 0; }
     CUdevice dev = 0;
     if (g_cu.cuDeviceGet(&dev, dev_idx) == CU_SUCCESS_CODE) {
         g_cu.cuDevicePrimaryCtxRelease(dev);
     }
+}
+
+int64_t goose_cuda_staging_pool_bytes(void) {
+    cu_lock();
+    int64_t b = (int64_t)g_stage_pool_bytes;
+    cu_unlock();
+    return b;
 }
 
 uint64_t goose_cuda_stream_create(void) {
@@ -364,6 +571,44 @@ uint64_t goose_cuda_alloc(int64_t nbytes) {
     return (uint64_t)p;
 }
 
+uint64_t goose_cuda_alloc_managed(int64_t nbytes) {
+    if (!ensure_cuda_loaded() || nbytes <= 0 || (uint64_t)nbytes > (uint64_t)SIZE_MAX) return 0;
+    if (!g_cu.cuMemAllocManaged) {
+        set_errf("cuMemAllocManaged unavailable");
+        return 0;
+    }
+    CUdeviceptr p = 0;
+    CUresult rc = g_cu.cuMemAllocManaged(&p, (size_t)nbytes, CU_MEM_ATTACH_GLOBAL);
+    if (rc != CU_SUCCESS_CODE) {
+        set_errf("cuMemAllocManaged(%lld) failed (rc=%d)", (long long)nbytes, rc);
+        return 0;
+    }
+    return (uint64_t)p;
+}
+
+static int managed_range_ok(uint64_t dptr, int64_t off, int64_t len) {
+    if (!dptr || off < 0 || len < 0) return 0;
+    if ((uint64_t)off > (uint64_t)UINTPTR_MAX || (uint64_t)len > (uint64_t)SIZE_MAX) return 0;
+    uintptr_t base = (uintptr_t)dptr;
+    uintptr_t uoff = (uintptr_t)off;
+    size_t ulen = (size_t)len;
+    if (base > UINTPTR_MAX - uoff) return 0;
+    if (base + uoff > UINTPTR_MAX - (uintptr_t)ulen) return 0;
+    return 1;
+}
+
+int32_t goose_cuda_managed_read(uint64_t dptr, int64_t off, cuda_mut_u8s dst) {
+    if (!ensure_cuda_loaded() || !managed_range_ok(dptr, off, dst.len) || (dst.len > 0 && !dst.data)) return -1;
+    if (dst.len > 0) memmove(dst.data, (const uint8_t *)(uintptr_t)dptr + (uintptr_t)off, (size_t)dst.len);
+    return 0;
+}
+
+int32_t goose_cuda_managed_write(uint64_t dptr, int64_t off, cuda_bytes src) {
+    if (!ensure_cuda_loaded() || !managed_range_ok(dptr, off, src.len) || (src.len > 0 && !src.data)) return -1;
+    if (src.len > 0) memmove((uint8_t *)(uintptr_t)dptr + (uintptr_t)off, src.data, (size_t)src.len);
+    return 0;
+}
+
 void goose_cuda_free(uint64_t dptr) {
     if (!ensure_cuda_loaded() || !dptr) return;
     g_cu.cuMemFree_v2((CUdeviceptr)dptr);
@@ -379,38 +624,32 @@ int32_t goose_cuda_memset_u32(uint64_t dptr, uint32_t val, int64_t count, uint64
     return (int32_t)rc;
 }
 
-/* Allocates pinned host staging, copies `src` into it, and issues async H2D DMA.
-   Returns the pinned staging handle (to free once the associated event completes). */
+/* Acquires bounded pooled pinned host staging, copies `src` into it, and issues async H2D DMA.
+   Returns the pinned staging handle (returned to pool once the associated event completes). */
 uint64_t goose_cuda_htod_async_staged(uint64_t dptr, cuda_bytes src, uint64_t stream_h) {
-    if (!ensure_cuda_loaded() || !dptr || src.len <= 0 || !src.data) return 0;
-    void *stage = NULL;
-    CUresult rc = g_cu.cuMemAllocHost_v2(&stage, (size_t)src.len);
-    if (rc != CU_SUCCESS_CODE || !stage) {
-        set_errf("cuMemAllocHost_v2(%lld) failed (rc=%d)", (long long)src.len, rc);
-        return 0;
-    }
+    if (!ensure_cuda_loaded() || !dptr || src.len <= 0 || !src.data ||
+        (uint64_t)src.len > (uint64_t)SIZE_MAX) return 0;
+    void *stage = stage_acquire((size_t)src.len);
+    if (!stage) return 0;
     memcpy(stage, src.data, (size_t)src.len);
-    rc = g_cu.cuMemcpyHtoDAsync_v2((CUdeviceptr)dptr, stage, (size_t)src.len, (CUstream)(uintptr_t)stream_h);
+    CUresult rc = g_cu.cuMemcpyHtoDAsync_v2((CUdeviceptr)dptr, stage, (size_t)src.len, (CUstream)(uintptr_t)stream_h);
     if (rc != CU_SUCCESS_CODE) {
-        g_cu.cuMemFreeHost(stage);
+        stage_release(stage);
         set_errf("cuMemcpyHtoDAsync_v2 failed (rc=%d)", rc);
         return 0;
     }
     return (uint64_t)(uintptr_t)stage;
 }
 
-/* Allocates pinned host staging and issues async D2H DMA. */
+/* Acquires bounded pooled pinned host staging and issues async D2H DMA. */
 uint64_t goose_cuda_dtoh_async_staged(uint64_t dptr, int64_t nbytes, uint64_t stream_h) {
-    if (!ensure_cuda_loaded() || !dptr || nbytes <= 0) return 0;
-    void *stage = NULL;
-    CUresult rc = g_cu.cuMemAllocHost_v2(&stage, (size_t)nbytes);
-    if (rc != CU_SUCCESS_CODE || !stage) {
-        set_errf("cuMemAllocHost_v2(%lld) failed (rc=%d)", (long long)nbytes, rc);
-        return 0;
-    }
-    rc = g_cu.cuMemcpyDtoHAsync_v2(stage, (CUdeviceptr)dptr, (size_t)nbytes, (CUstream)(uintptr_t)stream_h);
+    if (!ensure_cuda_loaded() || !dptr || nbytes <= 0 ||
+        (uint64_t)nbytes > (uint64_t)SIZE_MAX) return 0;
+    void *stage = stage_acquire((size_t)nbytes);
+    if (!stage) return 0;
+    CUresult rc = g_cu.cuMemcpyDtoHAsync_v2(stage, (CUdeviceptr)dptr, (size_t)nbytes, (CUstream)(uintptr_t)stream_h);
     if (rc != CU_SUCCESS_CODE) {
-        g_cu.cuMemFreeHost(stage);
+        stage_release(stage);
         set_errf("cuMemcpyDtoHAsync_v2 failed (rc=%d)", rc);
         return 0;
     }
@@ -419,20 +658,20 @@ uint64_t goose_cuda_dtoh_async_staged(uint64_t dptr, int64_t nbytes, uint64_t st
 
 void goose_cuda_staging_free(uint64_t stage_h) {
     if (!ensure_cuda_loaded() || !stage_h) return;
-    g_cu.cuMemFreeHost((void *)(uintptr_t)stage_h);
+    stage_release((void *)(uintptr_t)stage_h);
 }
 
-/* Writes ULEB128(nbytes) + staged bytes into `out` (compatible with `from_bytes<T[>..]>`), then frees staging. */
+/* Writes ULEB128(nbytes) + staged bytes into `out` (compatible with `from_bytes<T[>..]>`), then releases staging. */
 void goose_cuda_staging_finish_image(uint64_t stage_h, int64_t nbytes, gs_rref out) {
     if (!ensure_cuda_loaded()) return;
     if (!stage_h || nbytes <= 0) {
-        if (stage_h) g_cu.cuMemFreeHost((void *)(uintptr_t)stage_h);
+        if (stage_h) stage_release((void *)(uintptr_t)stage_h);
         append_uleb(out, 0);
         return;
     }
     append_uleb(out, (uint64_t)nbytes);
     gs_bld_append(out, (const void *)(uintptr_t)stage_h, nbytes);
-    g_cu.cuMemFreeHost((void *)(uintptr_t)stage_h);
+    stage_release((void *)(uintptr_t)stage_h);
 }
 
 /* Zero-overhead typed readback into pre-allocated mutable slices (avoids from_bytes copy). */
@@ -442,7 +681,7 @@ static int32_t staging_finish_copy(uint64_t stage_h, int64_t nbytes, void *dst, 
               elem_len <= INT64_MAX / elem_sz && nbytes <= elem_len * elem_sz &&
               (nbytes == 0 || dst != NULL));
     if (ok && nbytes > 0) memcpy(dst, (const void *)(uintptr_t)stage_h, (size_t)nbytes);
-    g_cu.cuMemFreeHost((void *)(uintptr_t)stage_h);
+    stage_release((void *)(uintptr_t)stage_h);
     return ok ? 0 : -1;
 }
 
@@ -522,9 +761,19 @@ int32_t goose_cuda_launch(uint64_t fn_h,
                           uint32_t bx, uint32_t by, uint32_t bz,
                           uint32_t smem_bytes, uint64_t stream_h,
                           cuda_u64s args) {
-    if (!ensure_cuda_loaded() || !fn_h || args.len < 0 || args.len > 32 || (args.len > 0 && !args.data)) return -1;
-    uint64_t slots[32];
-    void *ptrs[32];
+    if (!ensure_cuda_loaded() || !fn_h || args.len < 0 || args.len > 1024 || (args.len > 0 && !args.data)) return -1;
+    uint64_t stack_slots[32];
+    void *stack_ptrs[32];
+    uint64_t *slots = stack_slots;
+    void **ptrs = stack_ptrs;
+    if (args.len > 32) {
+        slots = (uint64_t *)malloc((size_t)args.len * (sizeof(uint64_t) + sizeof(void *)));
+        if (!slots) {
+            set_errf("goose_cuda_launch: OOM for %lld args", (long long)args.len);
+            return -1;
+        }
+        ptrs = (void **)(slots + args.len);
+    }
     for (int64_t i = 0; i < args.len; i++) {
         slots[i] = args.data[i];
         ptrs[i] = &slots[i];
@@ -534,6 +783,7 @@ int32_t goose_cuda_launch(uint64_t fn_h,
         gx, gy, gz, bx, by, bz,
         smem_bytes, (CUstream)(uintptr_t)stream_h,
         args.len > 0 ? ptrs : NULL, NULL);
+    if (slots != stack_slots) free(slots);
     if (rc != CU_SUCCESS_CODE) set_errf("cuLaunchKernel failed (rc=%d)", rc);
     return (int32_t)rc;
 }

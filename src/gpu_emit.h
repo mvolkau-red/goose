@@ -199,6 +199,7 @@ struct PtxEmitter {
     Ast &ast;
     FnSpec *sp = nullptr;
     bool fast_math = false;
+    int cur_bx = 1, cur_by = 1, cur_bz = 1;
 
     int nr = 1, nf = 1, nrd = 1, np = 1, nlbl = 1, nsmem = 0;
     string smem_decls;
@@ -573,6 +574,62 @@ struct PtxEmitter {
         Emit(cat(end_lbl, ":"));
     }
 
+    string EmitSelp(const string &pred, const string &tv, const string &fv, RegKind rk) {
+        auto dst = AllocFor(rk);
+        if (rk == RK_PRED) {
+            auto np = AllocP(), t1 = AllocP(), t2 = AllocP();
+            Emit(cat("not.pred ", np, ", ", pred, ";"));
+            Emit(cat("and.pred ", t1, ", ", pred, ", ", tv, ";"));
+            Emit(cat("and.pred ", t2, ", ", np, ", ", fv, ";"));
+            Emit(cat("or.pred ", dst, ", ", t1, ", ", t2, ";"));
+        } else {
+            const char *sty = rk == RK_F32 ? "f32" : Is64(rk) ? "b64" : "b32";
+            Emit(cat("selp.", sty, " ", dst, ", ", tv, ", ", fv, ", ", pred, ";"));
+        }
+        return dst;
+    }
+
+    // Volta+ (sm_70+ ITS) compliant active-lane membermask & shuffle clamp for warp ops.
+    // Multiples of 32 emit zero extra instructions (`0xffffffff`, `31`).
+    void EmitWarpMaskClamp(string &mask_op, string &clamp_op) {
+        int64_t bt = (int64_t)cur_bx * cur_by * cur_bz;
+        int64_t rem = bt % 32;
+        if (rem == 0) {
+            mask_op = "0xffffffff";
+            clamp_op = "31";
+            return;
+        }
+        uint32_t tmask = (1u << (unsigned)rem) - 1u;
+        uint32_t tclamp = (uint32_t)(rem - 1);
+        if (bt < 32) {
+            mask_op = cat(tmask);
+            clamp_op = cat(tclamp);
+            return;
+        }
+        auto ltid = AllocR();
+        if (cur_by == 1 && cur_bz == 1) {
+            Emit(cat("mov.u32 ", ltid, ", %tid.x;"));
+        } else {
+            auto tx = AllocR(), ty = AllocR(), tz = AllocR(), tmp = AllocR();
+            Emit(cat("mov.u32 ", tx, ", %tid.x;"));
+            Emit(cat("mov.u32 ", ty, ", %tid.y;"));
+            if (cur_bz == 1) {
+                Emit(cat("mad.lo.u32 ", ltid, ", ", ty, ", ", cur_bx, ", ", tx, ";"));
+            } else {
+                Emit(cat("mov.u32 ", tz, ", %tid.z;"));
+                Emit(cat("mad.lo.u32 ", tmp, ", ", tz, ", ", cur_by, ", ", ty, ";"));
+                Emit(cat("mad.lo.u32 ", ltid, ", ", tmp, ", ", cur_bx, ", ", tx, ";"));
+            }
+        }
+        auto pt = AllocP();
+        auto rm = AllocR(), rc = AllocR();
+        Emit(cat("setp.ge.u32 ", pt, ", ", ltid, ", ", bt - rem, ";"));
+        Emit(cat("selp.b32 ", rm, ", ", tmask, ", 0xffffffff, ", pt, ";"));
+        Emit(cat("selp.u32 ", rc, ", ", tclamp, ", 31, ", pt, ";"));
+        mask_op = rm;
+        clamp_op = rc;
+    }
+
     ValReg EmitExpr(Node *n) {
         if (!n || bad) return { "%r0", RK_U32 };
         if (auto il = Is<IntLit>(n)) {
@@ -841,7 +898,8 @@ struct PtxEmitter {
                 if (auto sub_m = Is<MatchExpr>(x); sub_m && sub_m->lowered) return false;
                 if (auto c = Is<Call>(x)) {
                     if (IsGpuCall(c, "workgroup_barrier") || IsGpuCall(c, "warp_ballot") ||
-                        IsGpuCall(c, "warp_alloc_u32") || (c->spec && Ast::IsGpuAtomic(c->spec->sf)))
+                        IsGpuCall(c, "warp_shfl_xor") || IsGpuCall(c, "warp_alloc_u32") ||
+                        (c->spec && Ast::IsGpuAtomic(c->spec->sf)))
                         return false;
                     if (c->spec && c->spec->body) return false;
                 }
@@ -951,18 +1009,7 @@ struct PtxEmitter {
                         pm = comb;
                     }
                     auto av = ToReg(EmitExpr(arm.body), rk);
-                    auto nxt = AllocFor(rk);
-                    if (rk == RK_PRED) {
-                        auto np = AllocP(), t1 = AllocP(), t2 = AllocP();
-                        Emit(cat("not.pred ", np, ", ", pm, ";"));
-                        Emit(cat("and.pred ", t1, ", ", pm, ", ", av.reg, ";"));
-                        Emit(cat("and.pred ", t2, ", ", np, ", ", acc.reg, ";"));
-                        Emit(cat("or.pred ", nxt, ", ", t1, ", ", t2, ";"));
-                    } else {
-                        const char *sty = rk == RK_F32 ? "f32" : Is64(rk) ? "b64" : "b32";
-                        Emit(cat("selp.", sty, " ", nxt, ", ", av.reg, ", ", acc.reg, ", ", pm, ";"));
-                    }
-                    acc.reg = nxt;
+                    acc.reg = EmitSelp(pm, av.reg, acc.reg, rk);
                 }
                 return acc;
             }
@@ -1065,8 +1112,25 @@ struct PtxEmitter {
             }
             if (IsGpuCall(c, "warp_ballot") && c->args.size() == 1) {
                 auto pv = ToReg(EmitExpr(c->args[0]), RK_PRED);
+                string wmask, wclamp;
+                EmitWarpMaskClamp(wmask, wclamp);
                 auto dst = AllocR();
-                Emit(cat("vote.sync.ballot.b32 ", dst, ", ", pv.reg, ", 0xffffffff;"));
+                Emit(cat("vote.sync.ballot.b32 ", dst, ", ", pv.reg, ", ", wmask, ";"));
+                return { dst, RK_U32 };
+            }
+            if (IsGpuCall(c, "warp_shfl_xor") && c->args.size() == 2) {
+                auto vv = ToReg(EmitExpr(c->args[0]), RK_U32);
+                auto mv = ToReg(EmitExpr(c->args[1]), RK_U32);
+                string wmask, wclamp;
+                EmitWarpMaskClamp(wmask, wclamp);
+                auto dst = AllocR();
+                Emit(cat("shfl.sync.bfly.b32 ", dst, ", ", vv.reg, ", ", mv.reg, ", ", wclamp, ", ", wmask, ";"));
+                return { dst, RK_U32 };
+            }
+            if (IsGpuCall(c, "popcount_u32") && c->args.size() == 1) {
+                auto vv = ToReg(EmitExpr(c->args[0]), RK_U32);
+                auto dst = AllocR();
+                Emit(cat("popc.b32 ", dst, ", ", vv.reg, ";"));
                 return { dst, RK_U32 };
             }
             auto resolve_atomic_addr = [&](int eb) -> string {
@@ -1080,11 +1144,13 @@ struct PtxEmitter {
             if (IsGpuCall(c, "warp_alloc_u32") && c->args.size() == 3) {
                 auto addr = resolve_atomic_addr(4);
                 auto pa = ToReg(EmitExpr(c->args[2]), RK_PRED);
+                string wmask, wclamp;
+                EmitWarpMaskClamp(wmask, wclamp);
                 auto mask = AllocR(), cnt = AllocR(), lt = AllocR(), lo = AllocR(), rank = AllocR();
                 auto base = AllocR(), rev = AllocR(), ldr = AllocR(), bcast = AllocR(), slot = AllocR(), out = AllocR();
                 auto pr0 = AllocP(), pldr = AllocP();
                 auto l_join = NewLbl("WARP_ALLOC");
-                Emit(cat("vote.sync.ballot.b32 ", mask, ", ", pa.reg, ", 0xffffffff;"));
+                Emit(cat("vote.sync.ballot.b32 ", mask, ", ", pa.reg, ", ", wmask, ";"));
                 Emit(cat("popc.b32 ", cnt, ", ", mask, ";"));
                 Emit(cat("mov.u32 ", lt, ", %lanemask_lt;"));
                 Emit(cat("and.b32 ", lo, ", ", mask, ", ", lt, ";"));
@@ -1097,8 +1163,8 @@ struct PtxEmitter {
                 Emit(cat(l_join, ":"));
                 Emit(cat("brev.b32 ", rev, ", ", mask, ";"));
                 Emit(cat("clz.b32 ", ldr, ", ", rev, ";"));
-                Emit(cat("min.u32 ", ldr, ", ", ldr, ", 31;"));
-                Emit(cat("shfl.sync.idx.b32 ", bcast, ", ", base, ", ", ldr, ", 31, 0xffffffff;"));
+                Emit(cat("min.u32 ", ldr, ", ", ldr, ", ", wclamp, ";"));
+                Emit(cat("shfl.sync.idx.b32 ", bcast, ", ", base, ", ", ldr, ", ", wclamp, ", ", wmask, ";"));
                 Emit(cat("add.u32 ", slot, ", ", bcast, ", ", rank, ";"));
                 Emit(cat("selp.u32 ", out, ", ", slot, ", 4294967295, ", pa.reg, ";"));
                 return { out, RK_U32 };
@@ -1156,6 +1222,13 @@ struct PtxEmitter {
             if (c->builtin == B_LEN && c->args.size() == 1) {
                 ValReg res;
                 if (TryEmitLenOf(c->args[0], res)) return res;
+            }
+            if (c->builtin == B_SELECT && c->args.size() == 3) {
+                auto cond = ToReg(EmitExpr(c->args[0]), RK_PRED);
+                RegKind rk = KindOf(c->exprtype);
+                auto tv = ToReg(EmitExpr(c->args[1]), rk);
+                auto fv = ToReg(EmitExpr(c->args[2]), rk);
+                return { EmitSelp(cond.reg, tv.reg, fv.reg, rk), rk };
             }
             // Inline pure single-return Goose helper function (copies params into fresh registers).
             if (c->spec && c->spec->body && c->spec->rets.size() == 1) {
@@ -1389,6 +1462,7 @@ struct PtxEmitter {
     string EmitKernel(FnSpec *fn, int bx, int by, int bz, bool fm) {
         sp = fn;
         fast_math = fm;
+        cur_bx = bx; cur_by = by; cur_bz = bz;
         string params_src;
         auto add_param = [&](const string &decl) {
             if (!params_src.empty()) params_src += ",\n";
@@ -1829,12 +1903,25 @@ struct GlslEmitter {
             if (IsGpuCall(c, "bdim_x")) return "gl_WorkGroupSize.x";
             if (IsGpuCall(c, "bdim_y")) return "gl_WorkGroupSize.y";
             if (IsGpuCall(c, "workgroup_barrier")) return "memoryBarrierShared(); barrier()";
+            if (IsGpuCall(c, "popcount_u32") && c->args.size() == 1)
+                return cat("uint(bitCount(uint(", Expr(c->args[0]), ")))");
             if (IsMathCall(c, "sqrt") && c->args.size() == 1) return cat("sqrt(", Expr(c->args[0]), ")");
             if (IsMathCall(c, "mul_add") && c->args.size() == 3)
                 return cat("fma(", Expr(c->args[0]), ", ", Expr(c->args[1]), ", ", Expr(c->args[2]), ")");
             if (c->builtin == B_LEN && c->args.size() == 1) {
                 string lres;
                 if (TryLenExpr(c->args[0], lres)) return lres;
+            }
+            if (c->builtin == B_SELECT && c->args.size() == 3) {
+                if (IsWide64(c->exprtype)) {
+                    Fail(n->line, "gpu_glsl: 64-bit select() is not supported in GLSL/SPIR-V kernels");
+                    return "0u";
+                }
+                auto rt = GlslTy(c->exprtype);
+                auto ts = Expr(c->args[1]), es = Expr(c->args[2]);
+                if (ExprTy(c->args[1]) != rt) ts = cat(rt, "(", ts, ")");
+                if (ExprTy(c->args[2]) != rt) es = cat(rt, "(", es, ")");
+                return cat("(", Expr(c->args[0]), " ? ", ts, " : ", es, ")");
             }
             Fail(n->line, cat("gpu_glsl: unsupported call `", c->spec ? string(c->spec->sf->qname) : string("builtin"), "`"));
             return "0u";

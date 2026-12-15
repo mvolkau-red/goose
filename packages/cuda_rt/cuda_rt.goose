@@ -4,8 +4,15 @@ namespace cuda_rt;
 const ATTR_MAX_THREADS_PER_BLOCK: i32 = 1;
 const ATTR_MAX_SMEM_PER_BLOCK: i32 = 8;
 const ATTR_MULTIPROCESSOR_COUNT: i32 = 16;
+const ATTR_INTEGRATED: i32 = 18;
+const ATTR_CAN_MAP_HOST_MEMORY: i32 = 19;
+const ATTR_UNIFIED_ADDRESSING: i32 = 41;
 const ATTR_CC_MAJOR: i32 = 75;
 const ATTR_CC_MINOR: i32 = 76;
+const ATTR_MANAGED_MEMORY: i32 = 83;
+const ATTR_PAGEABLE_MEMORY_ACCESS: i32 = 88;
+const ATTR_CONCURRENT_MANAGED_ACCESS: i32 = 89;
+const ATTR_DIRECT_MANAGED_MEM_ACCESS_FROM_HOST: i32 = 101;
 
 extern fn available() -> i64 = "goose_cuda_available";
 extern fn last_error(out: u8[>..]&) = "goose_cuda_last_error";
@@ -13,7 +20,9 @@ extern fn device_name(dev_idx: i32, out: u8[>..]&) -> i64 = "goose_cuda_device_n
 extern fn device_attr(dev_idx: i32, attr: i32) -> i32 = "goose_cuda_device_attr";
 
 extern fn ctx_open(dev_idx: i32) -> u64 = "goose_cuda_ctx_open";
+extern fn ctx_bind(ctx: u64) -> i32 = "goose_cuda_ctx_bind";
 extern fn ctx_close(dev_idx: i32, ctx: u64) = "goose_cuda_ctx_close";
+extern fn staging_pool_bytes() -> i64 = "goose_cuda_staging_pool_bytes";
 
 extern fn stream_create() -> u64 = "goose_cuda_stream_create";
 extern fn stream_sync(stream: u64) -> i32 = "goose_cuda_stream_sync";
@@ -26,6 +35,9 @@ extern fn event_elapsed(start_ev: u64, end_ev: u64) -> f32 = "goose_cuda_event_e
 extern fn event_destroy(ev: u64) = "goose_cuda_event_destroy";
 
 extern fn alloc(nbytes: i64) -> u64 = "goose_cuda_alloc";
+extern fn alloc_managed(nbytes: i64) -> u64 = "goose_cuda_alloc_managed";
+extern fn managed_read(dptr: u64, off: i64, dst: u8[:]) -> i32 = "goose_cuda_managed_read";
+extern fn managed_write(dptr: u64, off: i64, src: const u8[:]) -> i32 = "goose_cuda_managed_write";
 extern fn free(dptr: u64) = "goose_cuda_free";
 extern fn memset_u32(dptr: u64, val: u32, count: i64, stream: u64) -> i32 = "goose_cuda_memset_u32";
 

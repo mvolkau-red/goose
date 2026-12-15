@@ -550,7 +550,7 @@ struct ParCheck {
                 if (IsGpuIntrinsic(c, "gid_x") || IsGpuIntrinsic(c, "gid_y") ||
                     IsGpuIntrinsic(c, "tid_x") || IsGpuIntrinsic(c, "tid_y") ||
                     IsGpuIntrinsic(c, "warp_lane") || IsGpuIntrinsic(c, "warp_ballot") ||
-                    IsGpuAtomicIntrinsic(c))
+                    IsGpuIntrinsic(c, "warp_shfl_xor") || IsGpuAtomicIntrinsic(c))
                     return true;
                 for (auto a : c->args) if (is_varying(a)) return true;
                 return false;
@@ -1003,6 +1003,7 @@ struct ParCheck {
                 if (!x || found) return;
                 if (auto c = Is<Call>(x); IsGpuIntrinsic(c, "workgroup_barrier") ||
                                           IsGpuIntrinsic(c, "warp_ballot") ||
+                                          IsGpuIntrinsic(c, "warp_shfl_xor") ||
                                           IsGpuIntrinsic(c, "warp_alloc_u32")) { found = true; return; }
                 RunChildren(x, scan);
             };
@@ -1141,12 +1142,9 @@ struct ParCheck {
 
         function<void(Node *)> walk_cfg = [&](Node *n) {
             if (!n || bad) return;
-            if (auto c = Is<Call>(n); IsGpuIntrinsic(c, "warp_ballot") || IsGpuIntrinsic(c, "warp_alloc_u32")) {
-                if (((int64_t)bx * by * bz) % 32 != 0) {
-                    Error(c->line, cat("#gpu::kernel `", fn->sf->qname,
-                                       "`: ", c->spec->sf->name, "() requires block thread count to be a multiple of 32"));
-                    return;
-                }
+            if (auto c = Is<Call>(n); IsGpuIntrinsic(c, "warp_ballot") ||
+                                      IsGpuIntrinsic(c, "warp_shfl_xor") ||
+                                      IsGpuIntrinsic(c, "warp_alloc_u32")) {
                 if (div_depth > 0 || saw_varying_return || saw_varying_loop_jump) {
                     Error(c->line, cat("#gpu::kernel `", fn->sf->qname,
                                        "`: ", c->spec->sf->name, "() must be called in warp-uniform control flow (pass thread condition as predicate arg)"));

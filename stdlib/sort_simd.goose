@@ -2,7 +2,7 @@
 // (N <= 2048), Branchless Selection/Median/Top-K & Argsort/Sort-KV (Stage 35A).
 // Pay-for-play: zero compile/binary tax when not imported; stdlib/std.goose stays lean.
 namespace sort_simd;
-import std, vsimd;
+import std, vsimd, comptime;
 
 // ---- 1. Zero-`pext` AVX2 Stream Compaction (2 KiB L1D LUT + vpmovzxbd + vpermd) ----
 // Avoids the 18-cycle Zen 1/2 `pext` microcode cliff; ~0.25 cyc/elem at 50% selectivity.
@@ -208,6 +208,27 @@ requires n >= 0 && n <= 1024 && (n == 0 || (n & (n - 1)) == 0) {
         k <<= 1;
     }
     return out;
+}
+
+// Comptime code generator sharing `bitonic_schedule` with Stage 35B GPU warp-shuffle sorts.
+// Emits to stdout for `#insert #run sort_simd::emit_gpu_warp_bitonic_stages(32);`.
+fn emit_gpu_warp_bitonic_stages(n: i64)
+requires n >= 2 && n <= 32 && (n & (n - 1)) == 0 {
+    assert(n >= 2 && n <= 32 && (n & (n - 1)) == 0);
+    let sched = bitonic_schedule(n);
+    var out: u8[>..] = [];
+    for st in sched {
+        let k = st.k;
+        let j = st.j;
+        format(out, "{\n");
+        format(out, "  let p = gpu::warp_shfl_xor(v, ", j, ");\n");
+        format(out, "  let lo = select(v < p, v, p);\n");
+        format(out, "  let hi = select(v < p, p, v);\n");
+        format(out, "  let keep_lo = ((lane & ", j, ") == 0) == ((lane & ", k, ") == 0);\n");
+        format(out, "  v = select(keep_lo, lo, hi);\n");
+        format(out, "}\n");
+    }
+    emit(out[..]);
 }
 
 // Register-resident 8-lane bitonic sorting network over `u32x8` (0 branches, 0 spills).

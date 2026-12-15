@@ -471,20 +471,21 @@ fn k_bad_warp(out: u32[:]) {
 }
 fn main() { let _ = gpu_ptx(k_bad_warp); }
 """);
-    // 6b. Non-multiple-of-32 block for `warp_alloc_u32` rejected!
-    var neg_w32: u8[>..] = [];
-    fs::join(neg_w32, wdir[..], "neg_warp_32.goose");
-    let _ = write_file(neg_w32[..], """
+    // 6b. Stage 35B lifted the hardcoded `% 32` warp block check for portable Vulkan/Metal subgroups:
+    //     non-multiple-of-32 block (`48`) with `warp_alloc_u32` is now accepted by ParCheck.
+    var pos_w48: u8[>..] = [];
+    fs::join(pos_w48, wdir[..], "pos_warp_48.goose");
+    let _ = write_file(pos_w48[..], """
 import gpu;
 #gpu::kernel(48)
-fn k_bad_32(meta: u32[:], out: u32[:]) {
+fn k_ok_48(meta: u32[:], out: u32[:]) {
     let i = gpu::gid_x();
     if 0 < meta.len {
         let s = gpu::warp_alloc_u32(meta, 0, i < 10);
         if i < 10 && s < out.len { out[s] = i; }
     }
 }
-fn main() { let _ = gpu_ptx(k_bad_32); }
+fn main() { let _ = gpu_ptx(k_ok_48); }
 """);
     // 6c. Varying counter index on `warp_alloc_u32` rejected!
     var neg_widx: u8[>..] = [];
@@ -518,17 +519,16 @@ fn k_bad_taint(meta: u32[:], out: u32[:]) {
 fn main() { let _ = gpu_ptx(k_bad_taint); }
 """);
     let r_nw = proc::run([exe_s, "check", cs(neg_wp[..])], "", env_s);
-    let r_n32 = proc::run([exe_s, "check", cs(neg_w32[..])], "", env_s);
+    let r_p48 = proc::run([exe_s, "check", cs(pos_w48[..])], "", env_s);
     let r_nidx = proc::run([exe_s, "check", cs(neg_widx[..])], "", env_s);
     let r_ntaint = proc::run([exe_s, "check", cs(neg_wtaint[..])], "", env_s);
     let d_nw = str(r_nw.out[..], r_nw.err[..]);
-    let d_n32 = str(r_n32.out[..], r_n32.err[..]);
     let d_nidx = str(r_nidx.out[..], r_nidx.err[..]);
     let d_ntaint = str(r_ntaint.out[..], r_ntaint.err[..]);
     test::check(t, "6_ptx_branchless_match_bits_warp_ballot_and_4_neg_guards",
         ptx_ok
         && r_nw.code != 0 && test::contains(d_nw[..], "warp-uniform control flow")
-        && r_n32.code != 0 && test::contains(d_n32[..], "multiple of 32")
+        && r_p48.code == 0
         && r_nidx.code != 0 && test::contains(d_nidx[..], "counter index must be warp-uniform")
         && r_ntaint.code != 0 && test::contains(d_ntaint[..], "must use thread-unique index"));
 
