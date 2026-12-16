@@ -75,7 +75,7 @@ inline int64_t PadAlignOf(const TypeExpr *t, int ptr_bytes = 8) {
         case TY_REF:   return t->ref->lenstorage >= 0
                             ? (t->ref->lenstorage == IS_VARINT ? 1 : IntBytes((IntStorage)t->ref->lenstorage))
                             : ptr_bytes;
-        case TY_SLICE: return ptr_bytes;
+        case TY_SLICE: return 8;
         default:       return 1;
     }
 }
@@ -267,7 +267,7 @@ inline int64_t TypeByteSize(const TypeExpr *t, int ptr_bytes) {
                 (t->ref->sub->arr->akind == A_GROW || t->ref->sub->arr->akind == A_GROWSHRINK))
                 return ptr_bytes * 2;
             return ptr_bytes;
-        case TY_SLICE: return ptr_bytes * 2;
+        case TY_SLICE: return ptr_bytes + 8;
         case TY_ARRAY: {
             auto &a = *t->arr;
             if (a.akind == A_FIXED) {
@@ -278,9 +278,8 @@ inline int64_t TypeByteSize(const TypeExpr *t, int ptr_bytes) {
                 if (a.size < 0) return 0;
                 return LimitedLenBytes(a.size) + a.size * TypeByteSize(a.sub, ptr_bytes);
             }
-            // Resizable array header (`gs_rhdr`: base ptr + len + cap = 3 * ptr_bytes).
-            if (a.akind == A_GROW || a.akind == A_GROWSHRINK) return ptr_bytes * 3;
-            return ptr_bytes * 2;
+            // Resizable array header (`gs_rhdr`: `{ uint8_t *base; int64_t len; }` = ptr_bytes + 8).
+            return ptr_bytes + 8;
         }
         case TY_STRUCT: {
             auto inst = t->struc->inst;
@@ -332,7 +331,7 @@ inline int64_t TypeAlignOf(const TypeExpr *t, int ptr_bytes = 8) {
                 auto ea = TypeAlignOf(t->arr->sub, ptr_bytes);
                 return la > ea ? la : ea;
             }
-            return ptr_bytes;
+            return 8;
         case TY_STRUCT: {
             auto inst = t->struc->inst;
             if (!inst) return 1;

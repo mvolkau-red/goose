@@ -333,3 +333,20 @@ fn run_podman(image: const u8[:], workdir: const u8[:], cmd: const u8[:]) -> pro
 fn run_wasmtime(wasm_path: const u8[:], extra_args: const (const u8[:])[:] = []) -> proc::Out {
     return sh"wasmtime ${wasm_path} ${extra_args}".run();
 }
+
+// Execute a WASI preview1 `.wasm` module directly via Node.js built-in `node:wasi` (Node >= 20).
+fn run_wasm_node(wasm_path: const u8[:], extra_args: const (const u8[:])[:] = [],
+                 preopen_dir: const u8[:] = "") -> proc::Out {
+    let script = "import { WASI } from 'node:wasi'; import { readFile } from 'node:fs/promises'; const [p, pre, ...a] = process.argv.slice(1); const wasi = new WASI({ version: 'preview1', args: [p, ...a], env: process.env, preopens: pre ? { [pre]: pre, '.': pre } : {} }); const m = await WebAssembly.compile(await readFile(p)); const i = await WebAssembly.instantiate(m, wasi.getImportObject()); process.exitCode = wasi.start(i) ?? 0;";
+    var argv: u8[>..] = [];
+    proc::sh_push_arg(argv, "node");
+    proc::sh_push_arg(argv, "--no-warnings");
+    proc::sh_push_arg(argv, "--input-type=module");
+    proc::sh_push_arg(argv, "-e");
+    proc::sh_push_arg(argv, script);
+    proc::sh_push_arg(argv, "--");
+    proc::sh_push_arg(argv, wasm_path);
+    proc::sh_push_arg(argv, preopen_dir);
+    for a in extra_args { proc::sh_push_arg(argv, a); }
+    return exec_argv(argv[..]);
+}

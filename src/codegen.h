@@ -104,6 +104,9 @@ struct CodeGen {
     vector<string> *used_log = nullptr;
     void BailIfWorker() const { if (is_worker) throw WorkerBail {}; }
 
+    int PtrBytes() const { return ast.target.ptr_bits == 32 ? 4 : 8; }
+    bool IsWasmTarget() const { return ast.target.arch == "wasm32" || ast.target.arch == "wasm64"; }
+
     // Output sections, concatenated by Run() in this order (after the
     // driver-prepended runtime): predefs go before the runtime paste.
     string predefs;
@@ -442,7 +445,8 @@ struct CodeGen {
     // This is a C backend storage/ABI choice, not a language size class:
     // packed layout, copying, indexing and lifetime rules stay unchanged.
     static constexpr int64_t NATIVE_VALUE_LIMIT = 4096;
-    bool IsLargeFixed(TypeExpr *t) { return IsFix(t) && FixedSize(t) > NATIVE_VALUE_LIMIT; }
+    int64_t NativeValueLimit() const { return IsWasmTarget() ? 1024 : NATIVE_VALUE_LIMIT; }
+    bool IsLargeFixed(TypeExpr *t) { return IsFix(t) && FixedSize(t) > NativeValueLimit(); }
     // Above this size a fixed parameter is passed by pointer to the caller's
     // copy, and a fixed result is written through an out-pointer, instead of
     // by C value: the C compiler copies a struct passed or returned by value
@@ -1031,14 +1035,31 @@ struct CodeGen {
         return (arr && arr->kind == TY_ARRAY && !IsColsArr(arr)) ? ExplicitTypeAlign(arr->arr->sub) : 1;
     }
     void AlignStk(const string &stk, int64_t ea) {
-        if (ea > 1)
+        if (ea > 1) {
+            L("GS_RESERVE(", stk, ", ", Top(stk), ", ((-(uintptr_t)", Top(stk), ") & ", ea - 1, "u));");
             L(TopW(stk), " = (uint8_t *)(((uintptr_t)", Top(stk), " + ", ea - 1,
               "u) & ~(uintptr_t)", ea - 1, "u);");
+        }
     }
-    static void AppendAlignTop(string &b, const string &top_expr, int64_t ea) {
-        if (ea > 1)
+    static void AppendAlignTop(string &b, const string &stk_expr, const string &top_expr, int64_t ea) {
+        if (ea > 1) {
+            Append(b, "        GS_RESERVE(", stk_expr, ", ", top_expr, ", ((-(uintptr_t)", top_expr,
+                   ") & ", ea - 1, "u));\n");
             Append(b, "        ", top_expr, " = (uint8_t *)(((uintptr_t)", top_expr,
                    " + ", ea - 1, "u) & ~(uintptr_t)", ea - 1, "u);\n");
+        }
+    }
+    void Reserve(const string &stk, const string &n) {
+        L("GS_RESERVE(", stk, ", ", Top(stk), ", ", n, ");");
+    }
+    void ReserveMul(const string &stk, const string &cnt, int64_t esz) {
+        if (esz > 0) L("GS_RESERVE_MUL(", stk, ", ", Top(stk), ", ", cnt, ", ", esz, ");");
+    }
+    void ReserveMul(const string &stk, const string &cnt, const string &esz) {
+        L("GS_RESERVE_MUL(", stk, ", ", Top(stk), ", ", cnt, ", ", esz, ");");
+    }
+    void ReserveCols(const string &base, size_t ncols, const string &new_len) {
+        L("GS_COLS_CHECK(", base, ", ", ncols, ", ", new_len, ");");
     }
 
     // Sync points are marked rather than written, because a stack first used
@@ -2285,7 +2306,7 @@ struct CodeGen {
             } else if (auto al = Is<ArrayLit>(x); al && al->exprtype && al->exprtype->kind == TY_SLICE &&
                        IsFix(al->exprtype->sub) && !cur_si.needssp) {
                 auto count = LitCount(al);
-                if (count > NATIVE_VALUE_LIMIT / std::max<int64_t>(FixedSize(al->exprtype->sub), 1)) {
+                if (count > NativeValueLimit() / std::max<int64_t>(FixedSize(al->exprtype->sub), 1)) {
                     abi_ok = false; return;
                 }
             } else if (auto m = Is<MatchExpr>(x); m && !m->lowered && !cur_si.needssp) {
@@ -2643,7 +2664,9 @@ struct CodeGen {
         EmitExports();
         if (!library) EmitMain();
         MergeSpecs();
-        if (usesthreads || usespar || library) predefs = "#define GS_NEED_THREADS 1\n";
+        if ((usesthreads || usespar) && IsWasmTarget())
+            throw CompileError { cat("threads (`thread_spawn` / `thread_wait` / `par for` / `mput` / `qput`) are not supported on WebAssembly target `", ast.target.arch, "`") };
+        if ((usesthreads || usespar || library) && !IsWasmTarget()) predefs = "#define GS_NEED_THREADS 1\n";
         // The instance block: with workers or C-ABI libraries (goose_thread_attach),
         // each thread reaches its own globals through gs_gl; without them there is only main's.
         Append(data, "typedef struct {\n", gblock.empty() ? "    uint8_t gs_none;\n" : gblock,

@@ -1112,6 +1112,7 @@ GOOSE_IMPL Dst CodeGen::DeclStackLocal(VarDef *d, bool forlocal) {
             // one byte here and is widened at the return only if the count
             // does not fit (EmitPrefixPatch).
             if (nd.prefix) {
+                Reserve(stk, cat(PrefixBytes(nd.ls)));
                 nd.pref = T();
                 L("uint8_t *", nd.pref, " = ", Top(stk), ";");
                 Bump(stk, cat(PrefixBytes(nd.ls)));
@@ -1419,6 +1420,7 @@ GOOSE_IMPL void CodeGen::EmitPrefixPatch(const string &pref, IntStorage ls, cons
     auto tmp = T(), ms = T();
     L("uint8_t ", tmp, "[10];");
     L("int64_t ", ms, " = gs_uleb_write(", tmp, ", (uint64_t)(", count, "));");
+    Reserve(stk, cat("(", ms, " - 1)"));
     L("memmove((", elems, ") + ", ms, " - 1, ", elems, ", (size_t)(", Top(stk), " - (",
       elems, ")));");
     L("GS_MEMCPY(", pref, ", ", tmp, ", (size_t)", ms, ");");

@@ -722,26 +722,20 @@ pure fn is_non_ct_sort_or_search(name: const u8[:]) -> bool {
 //      qualified or unqualified), directing callers to `stdlib/ct_sort.goose`.
 //    - Rejects `match` (and `if`/`loop` in `@constant_time("strict")`), invalid `@constant_time`
 //      mode strings, and allocating/I/O/blocking effects inside user `@constant_time` functions.
-fn constant_time() {
-    let pool = decl_pool();
+// Fixed-point closure of `#secret` nominal types (direct annotations, `#secret` fields,
+// containing structs/enums, and type aliases). Shared by `constant_time()` and `wasm_safe()`.
+fn collect_secret_types(pool: const u8[:], secret_names: DeclStr[>..]&, is_secret_ty: bool[>..]&) {
     let structs = decl_structs();
     let enums = decl_enums();
     let aliases = decl_aliases();
     let fields = decl_fields();
-    let fns = decl_fns();
-    let params = decl_params();
     let notes = decl_notes();
-    let edges = decl_call_edges();
-    let locs = decl_fn_locs();
-    let body = decl_body_nodes();
-    let effs = decl_effects();
 
-    // 1. Fixed-point closure of secret nominal types (structs, enums, and type aliases).
-    var secret_names: DeclStr[>..] = [];
+    secret_names.clear();
     for s in structs { secret_names.push(s.name); }
     for e in enums { secret_names.push(e.name); }
     for a in aliases { secret_names.push(a.name); }
-    var is_secret_ty: bool[>..] = [];
+    is_secret_ty.clear();
     is_secret_ty.resize(secret_names.len, false);
 
     for n in notes {
@@ -794,6 +788,22 @@ fn constant_time() {
             }
         }
     }
+}
+
+fn constant_time() {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let params = decl_params();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+    let locs = decl_fn_locs();
+    let body = decl_body_nodes();
+    let effs = decl_effects();
+
+    // 1. Fixed-point closure of secret nominal types (structs, enums, and type aliases).
+    var secret_names: DeclStr[>..] = [];
+    var is_secret_ty: bool[>..] = [];
+    collect_secret_types(pool, secret_names, is_secret_ty);
 
     // 2. Identify `@constant_time` functions (`1` = standard/loop, `2` = strict) and secret-param fns.
     var ct_mode: u8[>..] = [];
@@ -891,6 +901,124 @@ fn constant_time() {
             check_error(ffile, fline,
                         str("@constant_time function `", decl_str(pool, fns[ef.fn_].name),
                             "` has forbidden non-constant-time effects (", decl_str(pool, ef.detail), ")"));
+        }
+    }
+}
+
+// 14. WebAssembly safety check (`checks::wasm_safe`): verifies non-stdlib functions
+//     have no WASM-forbidden effects (`EF_THREAD`, non-stdlib `extern fn`, and in
+//     `sandbox = true` mode no `Net | Fs | OsTime | Blocking` and optional `Abort`),
+//     and ensures no `export fn` accepts or returns a `#secret`-marked type.
+fn wasm_safe(sandbox: bool = false, allow_abort: bool = true) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let effs = decl_effects();
+    let edges = decl_call_edges();
+    let params = decl_params();
+    let rets = decl_rets();
+
+    // Reachability from runtime entry points (`main`, all `export fn`s, and global initializers
+    // with `caller == -1`), matching `--audit-policy` so compile-time-only helpers aren't flagged.
+    let nf = fns.len;
+    var head: i64[>..] = [];
+    var adj: i64[>..] = [];
+    build_call_csr(nf, edges[..], head, adj);
+    var reached: bool[>..] = [];
+    reached.resize(nf, false);
+    var q: i64[>..] = [];
+    var has_entry = false;
+    for i in 0..nf {
+        let nm = decl_str(pool, fns[i].name);
+        let is_exp = i < locs.len && (locs[i].flags & FN_LOC_EXPORT) != 0;
+        if nm == "main" || is_exp {
+            has_entry = true;
+            if !reached[i] { reached[i] = true; q.push(i); }
+        }
+    }
+    for e in edges {
+        if e.caller == -1 && e.callee >= 0 && e.callee < nf && !reached[e.callee] {
+            reached[e.callee] = true;
+            q.push(e.callee);
+        }
+    }
+    var qh: i64 = 0;
+    while qh < q.len {
+        let u = q[qh];
+        qh += 1;
+        for ei in head[u]..head[u + 1] {
+            let v = adj[ei];
+            if !reached[v] { reached[v] = true; q.push(v); }
+        }
+    }
+
+    // Reject non-stdlib `extern fn` declarations reachable at runtime.
+    for i in 0..nf {
+        if has_entry && !reached[i] { continue; }
+        if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if (fns[i].flags & DECL_EXTERN) != 0 {
+            let ffile = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+            let fline = if i < locs.len { locs[i].line } else { fns[i].line };
+            check_error(ffile, fline,
+                        str("wasm_safe: non-stdlib `extern fn ", decl_str(pool, fns[i].name),
+                            "` is forbidden on WebAssembly targets"));
+        }
+    }
+
+    var bad_mask: i64 = EF_THREAD | EF_NET;
+    if sandbox {
+        bad_mask = bad_mask | EF_FS | EF_OS_TIME | EF_BLOCKING;
+    }
+    if !allow_abort { bad_mask = bad_mask | EF_ABORT; }
+    for ef in effs {
+        if ef.kind != EFFECT_MASK || ef.fn_ < 0 || ef.fn_ >= nf { continue; }
+        if has_entry && !reached[ef.fn_] { continue; }
+        if ef.fn_ < locs.len && (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if (ef.line & bad_mask) != 0 {
+            let ffile = if ef.fn_ < locs.len { decl_str(pool, locs[ef.fn_].file) } else { decl_str(pool, fns[ef.fn_].file) };
+            let fline = if ef.fn_ < locs.len { locs[ef.fn_].line } else { fns[ef.fn_].line };
+            check_error(ffile, fline,
+                        str("wasm_safe: function `", decl_str(pool, fns[ef.fn_].name),
+                            "` has forbidden WASM effect (", decl_str(pool, ef.detail), ")"));
+        }
+    }
+
+    // Reject `#secret`-annotated types (including transitive wrappers, aliases, and `#secret` fields)
+    // crossing any `export fn` WASM boundary.
+    var secret_names: DeclStr[>..] = [];
+    var is_secret_ty: bool[>..] = [];
+    collect_secret_types(pool, secret_names, is_secret_ty);
+    var any_secret = false;
+    for b in is_secret_ty { if b { any_secret = true; break; } }
+    if !any_secret { return; }
+    for i in 0..nf {
+        if i >= locs.len || (locs[i].flags & FN_LOC_EXPORT) == 0 { continue; }
+        let fname = decl_str(pool, fns[i].name);
+        let ffile = decl_str(pool, locs[i].file);
+        let fline = locs[i].line;
+        for p in params {
+            if p.fn_ != i { continue; }
+            let pt = decl_str(pool, p.ty);
+            for ti in 0..secret_names.len {
+                if !is_secret_ty[ti] { continue; }
+                let sn = decl_str(pool, secret_names[ti]);
+                if type_mentions_qname(pt, sn) {
+                    check_error(ffile, fline,
+                                str("wasm_safe: export fn `", fname, "` exposes #secret type `", sn, "` in parameter"));
+                }
+            }
+        }
+        for r in rets {
+            if r.fn_ != i { continue; }
+            let rt = decl_str(pool, r.ty);
+            for ti in 0..secret_names.len {
+                if !is_secret_ty[ti] { continue; }
+                let sn = decl_str(pool, secret_names[ti]);
+                if type_mentions_qname(rt, sn) {
+                    check_error(ffile, fline,
+                                str("wasm_safe: export fn `", fname, "` returns #secret type `", sn, "` across WASM boundary"));
+                }
+            }
         }
     }
 }

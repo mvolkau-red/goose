@@ -126,9 +126,18 @@ typedef double gs_f64 GS_ALIGN1;
 #ifndef GS_MAX_STACKS
 #define GS_MAX_STACKS 1024
 #endif
+#ifndef GS_GROW_CHECK
+#if defined(__wasm__) || defined(__wasi__)
+#define GS_GROW_CHECK 1
+#else
+#define GS_GROW_CHECK 0
+#endif
+#endif
 #ifndef GS_STACK_RESERVE
-#if defined(__wasi__) || defined(__wasm__)
-#define GS_STACK_RESERVE (4ull << 20)     /* Fixed partition per stack on WASI (wasm32). */
+#if defined(__wasm64__)
+#define GS_STACK_RESERVE (4ull << 20)     /* Initial partition per stack on wasm64. */
+#elif defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_RESERVE (256ull << 10)   /* Compact 256 KiB partition on wasm32 (tail grows in-place!). */
 #else
 #define GS_STACK_RESERVE (2048ull << 20)  /* Address space reserved per stack. */
 #endif
@@ -1003,7 +1012,44 @@ static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
 
 typedef struct {
     uint8_t *top;
+#if GS_GROW_CHECK
+    uint8_t *lim;
+#endif
 } gs_stack;
+
+GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#if GS_GROW_CHECK
+#define GS_RESERVE(stk, top, n) \
+    do { \
+        uint64_t gs_n_ = (uint64_t)(n); \
+        uintptr_t gs_t_ = (uintptr_t)(top); \
+        uintptr_t gs_l_ = (uintptr_t)(stk)->lim; \
+        if (GS_UNLIKELY(gs_t_ > gs_l_ || gs_n_ > (uint64_t)(gs_l_ - gs_t_))) \
+            gs_grow_or_overflow((stk), (top), gs_n_); \
+    } while (0)
+#define GS_RESERVE_MUL(stk, top, cnt, esz) \
+    do { \
+        uint64_t gs_c_ = (uint64_t)(cnt); \
+        uint64_t gs_e_ = (uint64_t)(esz); \
+        uintptr_t gs_t_ = (uintptr_t)(top); \
+        uintptr_t gs_l_ = (uintptr_t)(stk)->lim; \
+        if (GS_UNLIKELY(gs_t_ > gs_l_ || (gs_e_ != 0 && gs_c_ > (uint64_t)(gs_l_ - gs_t_) / gs_e_))) { \
+            if (gs_e_ != 0 && gs_c_ > UINT64_MAX / gs_e_) gs_stack_overflow((top)); \
+            gs_grow_or_overflow((stk), (top), gs_c_ * gs_e_); \
+        } \
+    } while (0)
+#define GS_COLS_CHECK(base, ncols, new_len) \
+    do { \
+        int64_t gs_cap_ = 0; \
+        memcpy(&gs_cap_, (const uint8_t *)(base) - 8 * (int64_t)(ncols), 8); \
+        if (GS_UNLIKELY((int64_t)(new_len) > gs_cap_ || (int64_t)(new_len) < 0)) \
+            gs_stack_overflow((base)); \
+    } while (0)
+#else
+#define GS_RESERVE(stk, top, n)             ((void)0)
+#define GS_RESERVE_MUL(stk, top, cnt, esz)  ((void)0)
+#define GS_COLS_CHECK(base, ncols, new_len) ((void)0)
+#endif
 
 /* The program defines what goose.h gives C compiled on its own (gs_stack
    here, gs_rhdr, gs_rref and gs_bld_append after the generated types), so
@@ -1026,6 +1072,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
                         uint64_t budget, int64_t mainregions, int64_t workerregions);
 /* A fresh region, registered to the calling thread program. */
 GS_API uint8_t *gs_reserve_region(gs_stack *stack);
+GS_API void gs_wasm_promote_tail(gs_stack *stack);
 /* The calling thread program's stack use, on stderr (GS_STACK_STATS):
    `stacks` is how many of its indexed data stacks exist. */
 GS_API void gs_stack_stats(int64_t stacks);
@@ -1269,7 +1316,13 @@ static void gs_stack_init(gs_stack *s) {
 static void gs_stack_block(int64_t n) {
     gs_stks = (gs_stack *)gs_aligned_calloc((size_t)(n > 0 ? n : 1) * sizeof(gs_stack));
     if (!gs_stks) gs_panic("out of memory allocating stack block");
+#if GS_GROW_CHECK && (defined(__wasm__) || defined(__wasi__))
+    /* Place primary stack GS(0) last in linear memory so it sits at mem_end
+       and grows seamlessly in-place via `memory.grow` with zero copying. */
+    for (int64_t i = n - 1; i >= 0; i--) gs_stack_init(&gs_stks[i]);
+#else
     for (int64_t i = 0; i < n; i++) gs_stack_init(&gs_stks[i]);
+#endif
     gs_nstks = n;
 }
 
@@ -1328,16 +1381,17 @@ static int64_t gs_thread_spawn(void (*entry)(uint8_t *), const void *args, int64
 
 /* Where a run of cnt elements goes in a pool of len elements, taken off the
    freelist: for alloc_slice, and for a slice realloc_slice moves. */
-GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                              int64_t cnt);
+GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                              int64_t len, int64_t cnt);
 /* realloc_slice growing the non-empty slice [idx, idx + ol), which does not
    end the array, to cnt elements: where it starts now. The caller copies
    the elements where that moved. */
-GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                               int64_t idx, int64_t ol, int64_t cnt);
+GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                               int64_t len, int64_t idx, int64_t ol, int64_t cnt);
 /* free_slice, and what realloc_slice lets go of: [idx, idx + cnt) back on
    the freelist. */
-GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, int64_t idx, int64_t cnt);
+GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                          int64_t idx, int64_t cnt);
 
 /* ---------------------------------------------------------------------------
    varint (§3.6): ULEB128; struct/payload/offset values additionally zigzag. */

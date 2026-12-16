@@ -20,8 +20,10 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__wasi__)
 #include <sys/random.h>
+#endif
+#if defined(__linux__)
 #include <sys/resource.h>
 #ifndef __TINYC__
 #include <sys/syscall.h>
@@ -37,6 +39,12 @@
    holds a NUL byte (where C would end it) or, on Windows, that is not UTF-8
    is refused: cut short or read another way, it could name another file. */
 #define GS_OS_PATH_MAX 4096
+/* Keep C shadow-stack usage tiny on WebAssembly (wasm-ld defaults to 64 KiB unless raised). */
+#if defined(__wasm__) || defined(__wasi__)
+#define GS_OS_IO_BUF 4096
+#else
+#define GS_OS_IO_BUF 65536
+#endif
 
 #ifdef _WIN32
 /* Windows names files in UTF-16, which its wide APIs take as it is; the
@@ -215,7 +223,7 @@ static int64_t gs_os_read_direct(FILE *f, int64_t max, gs_rref out) {
 static int64_t gs_os_read_stream(FILE *f, int64_t offset, int64_t max, gs_rref out) {
     int64_t len = out.hdr->len;
     uint8_t *top = out.stk->top;
-    uint8_t buf[65536];
+    uint8_t buf[GS_OS_IO_BUF];
     int64_t got = 0;
     while (got < max) {
         int64_t left = max - got;
@@ -2188,7 +2196,7 @@ GS_API uint8_t gs_os_read_line(gs_rref out) {
 
 /* All of stdin. */
 GS_API void gs_os_read_stdin(gs_rref out) {
-    uint8_t buf[65536];
+    uint8_t buf[GS_OS_IO_BUF];
     for (;;) {
         size_t n = fread(buf, 1, sizeof buf, stdin);
         if (n == 0) break;
@@ -2198,7 +2206,7 @@ GS_API void gs_os_read_stdin(gs_rref out) {
 
 /* Up to max bytes of stdin; false when none were left. */
 GS_API uint8_t gs_os_read_stdin_max(gs_rref out, int64_t max) {
-    uint8_t buf[65536];
+    uint8_t buf[GS_OS_IO_BUF];
     int64_t got = 0;
     while (got < max) {
         size_t want = max - got < (int64_t)sizeof buf ? (size_t)(max - got) : sizeof buf;
@@ -3011,6 +3019,7 @@ typedef struct {
     uint8_t *base;
     int64_t *n;
     uint8_t **top;
+    gs_stack *stk;
     const gs_loc *at;    /* The call that a corrupt tree is reported at. */
     int64_t h, node[GS_SPAN_DEPTH], pos[GS_SPAN_DEPTH];
 } gs_spcpath;
@@ -3030,7 +3039,7 @@ static GS_NORETURN void gs_spc_corrupt(const gs_spcpath *p) {
 
 #define GS_SPSTART(p, tree, nodes, loc) \
     ((p)->hd = (gs_sphead *)(tree), (p)->base = (nodes).hdr->base, (p)->n = &(nodes).hdr->len, \
-     (p)->top = &(nodes).stk->top, (p)->at = (loc))
+     (p)->top = &(nodes).stk->top, (p)->stk = (nodes).stk, (p)->at = (loc))
 
 static int64_t gs_spc_newnode(gs_spcpath *p) {
     int64_t i = GS_SPCHEAD(p)->chain;
@@ -3039,6 +3048,7 @@ static int64_t gs_spc_newnode(gs_spcpath *p) {
         GS_SPCHEAD(p)->chain = GS_SPLEAF(p, i)->link;
         return i;
     }
+    GS_RESERVE(p->stk, *p->top, GS_SPAN_NODE);
     i = (*p->n)++;
     memset(GS_SPLEAF(p, i), 0, GS_SPAN_NODE);
     *p->top += GS_SPAN_NODE;
@@ -3375,6 +3385,7 @@ static void gs_spc_near(gs_spcpath *p, gs_spcpath *q, int64_t idx, int64_t end, 
     q->base = p->base;
     q->n = p->n;
     q->top = p->top;
+    q->stk = p->stk;
     q->at = p->at;
     q->h = p->h;
     memcpy(q->node, p->node, (size_t)(l + 1) * 8);
@@ -3419,6 +3430,7 @@ GS_API void gs_slice_pool_free(gs_rref nodes, void *tree, int64_t idx, int64_t c
     GS_SPSTART(&p, tree, nodes, at);
     if (*p.n == 0) {
         /* Node 0 stays zero, the chain's end. */
+        GS_RESERVE(p.stk, p.base, GS_SPAN_NODE);
         memset(p.base, 0, GS_SPAN_NODE);
         *p.n = 1;
         *p.top = p.base + GS_SPAN_NODE;

@@ -531,8 +531,10 @@ GOOSE_IMPL void CodeGen::FixedLocal(TypeExpr *t, string &name, const string &ini
         L("uint8_t *", pre, " = ", Top(stk), ";");
         SaveBase(forlocal, stk, pre);
         AlignStk(stk, ea);
+        Reserve(stk, cat("sizeof(", CT(t), ")"));
         L(CT(t), " *", name, " = (", CT(t), " *)", Top(stk), ";");
     } else {
+        Reserve(stk, cat("sizeof(", CT(t), ")"));
         L(CT(t), " *", name, " = (", CT(t), " *)", Top(stk), ";");
         SaveBase(forlocal, stk, cat("(uint8_t *)", name));
     }

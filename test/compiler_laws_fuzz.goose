@@ -1,4 +1,4 @@
-// Stage 36B Track 2: 6-Oracle Differential Compiler-Law Fuzzer (Wave 1).
+// Stage 36B Track 2 + Stage 37A Track 4: 7-Oracle Differential Compiler-Law Fuzzer.
 // Deterministically generates programs across 5 targeted bug-class families:
 //   [0] `#554` multi-return + inlining + narrow `u8`/`u16` widening + Z3 contracts
 //   [1] recursive call-cycle & container reference stores (aliasing/provenance)
@@ -6,13 +6,14 @@
 //   [3] `coro fn` generators + growing arrays + sub-slices + guarded `match`
 //   [4] wrapping `u64` bitwise masks + Euclidean signed `%` + `select` + `par for reduce(+)` + Z3
 //
-// Runs EVERY generated program through all 6 soundness oracles:
+// Runs EVERY generated program through all 7 soundness oracles:
 //   (1) TinyCC JIT (`goose run --no-cache`)
 //   (2) `--profile checked` (debug overflow + runtime checks)
 //   (3) `-O2 --no-bce --contracts=check` (un-elided bounds & runtime contracts)
 //   (4) `--release` (optimized native AOT)
 //   (5) `--release --lto=thin` (ThinLTO cross-unit native AOT)
 //   (6) Z3 `--verdict --format=json` cross-check (`PASS` + runtime abort in checked/check = P0 prover bug!)
+//   (7) WebAssembly (`--release --target wasm32-wasi` + `wasm64-wasi` when toolchain provides libc) via wasmtime/node:wasi
 //
 // Usage:
 //   goose run test/compiler_laws_fuzz.goose -- [<goose_exe>] [cases]
@@ -247,8 +248,14 @@ fn gen_family_u64_par(seed: u64, out: u8[>..]&) {
     out.append("        let picked = select((h & 1) == 0, b + k, b * 2 + 1);\n");
     out.append("        arr.push(picked);\n");
     out.append("    }\n");
-    out.append("    let psum = par for i in 0..n reduce(+) { arr[i] + k };\n");
-    out.append("    print(psum, \":\", h & 0xFFFFFFFF);\n}\n");
+    out.append("    #if TARGET_ARCH == \"wasm32\" || TARGET_ARCH == \"wasm64\" {\n");
+    out.append("        var psum: i64 = 0;\n");
+    out.append("        for i in 0..n { psum += arr[i] + k; }\n");
+    out.append("        print(psum, \":\", h & 0xFFFFFFFF);\n");
+    out.append("    } else {\n");
+    out.append("        let psum = par for i in 0..n reduce(+) { arr[i] + k };\n");
+    out.append("        print(psum, \":\", h & 0xFFFFFFFF);\n");
+    out.append("    }\n}\n");
 }
 
 fn gen_program(family: i64, seed: u64, out: u8[>..]&) {
@@ -265,10 +272,32 @@ fn bin_ext() -> const u8[:] {
     return "";
 }
 
-// Returns: 0 = all 6 oracles passed, 1 = genuine soundness failure (backend divergence,
-// prover bug, or Z3 verdict FAIL on a compilable program), 3 = uniform front-end syntax/type error.
+fn probe_wasm_runner() -> i64 {
+    // Returns: 0 = unavailable, 1 = wasmtime (wasm32 + wasm64), 2 = node:wasi (wasm32).
+    var zo: u8[>..] = [];
+    var ze: u8[>..] = [];
+    if proc::run_args(["zig", "version"], zo, ze) != 0 { return 0; }
+    var wo: u8[>..] = [];
+    var we: u8[>..] = [];
+    if proc::run_args(["wasmtime", "--version"], wo, we) == 0 { return 1; }
+    var no: u8[>..] = [];
+    var ne: u8[>..] = [];
+    if proc::run_args(["node", "--version"], no, ne) == 0 { return 2; }
+    return 0;
+}
+
+fn run_wasm_file(runner: i64, wasm_path: const u8[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
+    if runner == 1 {
+        return proc::run_args(["wasmtime", wasm_path], out, err);
+    }
+    let js = "import { WASI } from 'node:wasi'; import { readFile } from 'node:fs/promises'; const p = process.argv[1]; const wasi = new WASI({ version: 'preview1', args: [p] }); const m = await WebAssembly.compile(await readFile(p)); const i = await WebAssembly.instantiate(m, wasi.getImportObject()); process.exitCode = wasi.start(i) ?? 0;";
+    return proc::run_args(["node", "--no-warnings", "--input-type=module", "-e", js, "--", wasm_path], out, err);
+}
+
+// Returns: 0 = all active oracles (1..6 + Oracle 7 WASM when toolchain available) passed,
+// 1 = genuine soundness failure, 3 = uniform front-end syntax/type error.
 fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:],
-                   diag_out: u8[>..]&) -> i64 {
+                   wasm_runner: i64, diag_out: u8[>..]&) -> i64 {
     diag_out.clear();
     let ext = bin_ext();
 
@@ -328,9 +357,55 @@ fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:
     let z3_pass = c_ver == 0 && (test::contains(err_v, "\"verdict\":\"PASS\"") || test::contains(out_v, "\"verdict\":\"PASS\""));
     let z3_fail = test::contains(err_v, "\"verdict\":\"FAIL\"") || test::contains(out_v, "\"verdict\":\"FAIL\"");
 
+    // Oracle 7: WebAssembly (`wasm32-wasi` + `wasm64-wasi` on wasmtime) bit-exact parity vs native
+    var wasm_ok = true;
+    var wasm_diag: u8[>..] = [];
+    if wasm_runner > 0 {
+        var bin_w32: u8[>..] = [];
+        fs::join(bin_w32, tmp_dir, "oracle_w32.wasm");
+        let bw32_s: const u8[:] = bin_w32;
+        var bo_w32: u8[>..] = [];
+        var be_w32: u8[>..] = [];
+        let b_w32 = proc::run_args([goose_s, "build", "--release", "--target", "wasm32-wasi", fpath, "-o", bw32_s], bo_w32, be_w32);
+        let non_wasm = b_w32 != 0 && test::contains(be_w32, "not supported on WebAssembly");
+        if !non_wasm {
+            var out_w32: u8[>..] = [];
+            var err_w32: u8[>..] = [];
+            let c_w32 = if b_w32 == 0 { run_wasm_file(wasm_runner, bw32_s, out_w32, err_w32) } else { b_w32 };
+            if b_w32 != 0 || c_w32 != 0 || out_w32 != out_jit {
+                wasm_ok = false;
+                format(wasm_diag, " w32=", b_w32, "/", c_w32, ":", out_w32);
+                if be_w32.len > 0 { wasm_diag.append(" be_w32="); wasm_diag.append(be_w32); }
+                if err_w32.len > 0 { wasm_diag.append(" err_w32="); wasm_diag.append(err_w32); }
+            }
+            if wasm_runner == 1 {
+                var bin_w64: u8[>..] = [];
+                fs::join(bin_w64, tmp_dir, "oracle_w64.wasm");
+                let bw64_s: const u8[:] = bin_w64;
+                var bo_w64: u8[>..] = [];
+                var be_w64: u8[>..] = [];
+                let b_w64 = proc::run_args([goose_s, "build", "--target", "wasm64-wasi", fpath, "-o", bw64_s], bo_w64, be_w64);
+                let no_w64_libc = b_w64 != 0 && (test::contains(be_w64, "'string.h' file not found") ||
+                                                 test::contains(be_w64, "unable to find or provide libc"));
+                if !no_w64_libc {
+                    var out_w64: u8[>..] = [];
+                    var err_w64: u8[>..] = [];
+                    let c_w64 = if b_w64 == 0 { run_wasm_file(wasm_runner, bw64_s, out_w64, err_w64) } else { b_w64 };
+                    if b_w64 != 0 || c_w64 != 0 || out_w64 != out_jit {
+                        wasm_ok = false;
+                        format(wasm_diag, " w64=", b_w64, "/", c_w64, ":", out_w64);
+                        if be_w64.len > 0 { wasm_diag.append(" be_w64="); wasm_diag.append(be_w64); }
+                        if err_w64.len > 0 { wasm_diag.append(" err_w64="); wasm_diag.append(err_w64); }
+                    }
+                }
+            }
+        }
+    }
+
     let exec_ok = c_jit == 0 && b_chk == 0 && c_chk == 0 && b_nb == 0 && c_nb == 0 &&
                   b_rel == 0 && c_rel == 0 && b_lto == 0 && c_lto == 0 &&
-                  out_jit == out_chk && out_chk == out_nb && out_nb == out_rel && out_rel == out_lto;
+                  out_jit == out_chk && out_chk == out_nb && out_nb == out_rel && out_rel == out_lto &&
+                  wasm_ok;
     let prover_bug = z3_pass && ((b_chk == 0 && c_chk != 0) || (b_nb == 0 && c_nb != 0));
     if exec_ok && z3_pass && !prover_bug { return 0; }
 
@@ -345,6 +420,7 @@ fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:
            " nobce=", b_nb, "/", c_nb, ":", out_nb,
            " rel=", b_rel, "/", c_rel, ":", out_rel,
            " lto=", b_lto, "/", c_lto, ":", out_lto);
+    if wasm_diag.len > 0 { diag_out.append(wasm_diag); }
     if err_jit.len > 0 { diag_out.append(" err_jit="); diag_out.append(err_jit); }
     if be_chk.len > 0 { diag_out.append(" be_chk="); diag_out.append(be_chk); }
     if err_chk.len > 0 { diag_out.append(" err_chk="); diag_out.append(err_chk); }
@@ -412,11 +488,12 @@ fn main() {
     assert(fs::make_dirs(tmp_dir));
 
     let g_s: const u8[:] = goose;
+    let wasm_runner = probe_wasm_runner();
     var diag: u8[>..] = [];
 
     if check_file.len > 0 {
         let cf_s: const u8[:] = check_file;
-        let rc = run_six_oracles(g_s, cf_s, tmp_dir, diag);
+        let rc = run_six_oracles(g_s, cf_s, tmp_dir, wasm_runner, diag);
         let _ = fs::remove_tree(tmp_dir);
         if rc != 0 { eprint(diag); }
         exit(rc);
@@ -433,7 +510,7 @@ fn main() {
         fs::join(fpath, tmp_dir, str("fuzz_f", fam, ".goose"));
         assert(write_file(fpath, src));
 
-        let ok = run_six_oracles(g_s, fpath, tmp_dir, diag) == 0;
+        let ok = run_six_oracles(g_s, fpath, tmp_dir, wasm_runner, diag) == 0;
         if !ok && keep_fail.len > 0 {
             if fs::make_dirs(keep_fail) {
                 var saved: u8[>..] = [];

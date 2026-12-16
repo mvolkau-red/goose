@@ -13,6 +13,7 @@ namespace goose {
 GOOSE_IMPL void CodeGen::EmitValStore(const string &stk, TypeExpr *t, const string &x) {
     auto sz = FixedSize(t);
     if (sz == 0) { L("(void)(", x, ");"); return; }
+    Reserve(stk, cat(sz));
     StoreWhole(Top(stk), t, x);
     Bump(stk, cat(sz));
 }
@@ -64,8 +65,10 @@ GOOSE_IMPL void CodeGen::EmitLenCheck(IntStorage ls, const string &n) {
 GOOSE_IMPL void CodeGen::EmitLenStore(const string &stk, IntStorage ls, const string &n) {
     EmitLenCheck(ls, n);
     if (ls == IS_VARINT) {
+        Reserve(stk, "10");
         Bump(stk, cat("gs_uleb_write(", Top(stk), ", (uint64_t)(", n, "))"));
     } else {
+        Reserve(stk, cat(IntSize(ls)));
         L("*(", IntCT(ls), " *)", Top(stk), " = (", IntCT(ls), ")(", n, ");");
         Bump(stk, cat(IntSize(ls)));
     }
@@ -87,6 +90,7 @@ GOOSE_IMPL void CodeGen::EmitArrayCount(const string &stk, TypeExpr *at, const s
         case A_LIMITED: {   // Runtime capacity: chosen as the initial length (v1).
             if (check) EmitLenCheck(IS_U32, n);
             auto x = check ? cat("(uint32_t)", n) : n;
+            Reserve(stk, "8");
             L("*(gs_u32 *)", Top(stk), " = ", x, ";");
             L("*(gs_u32 *)(", Top(stk), " + 4) = ", x, ";");
             Bump(stk, "8");
@@ -101,6 +105,7 @@ GOOSE_IMPL void CodeGen::EmitArrayCount(const string &stk, TypeExpr *at, const s
 
 // A varint field or element (§3.6): the i64 value `x`, zigzag-encoded.
 GOOSE_IMPL void CodeGen::EmitVarintStore(const string &stk, const string &x) {
+    Reserve(stk, "10");
     Bump(stk, cat("gs_zig_write(", Top(stk), ", ", x, ")"));
 }
 
@@ -119,14 +124,14 @@ GOOSE_IMPL void CodeGen::EmitRelRangeCheck(TypeExpr *rt, const string &off, Line
     auto bits = IntSize(w) * 8;
     if (bits >= 64) return;
     if (rt->ref->pool) {
-        L("#if GS_STACK_RESERVE >= (1ull << ", bits, ")");
+        L("#if GS_GROW_CHECK || GS_STACK_RESERVE >= (1ull << ", bits, ")");
         L("if ((uint64_t)", off, " > ", (1ull << bits) - 1, "ull) gs_abort(GS_E_RELOFF, ",
           LocArgs(ln), ");");
         L("#endif");
         return;
     }
     auto guarded = inroot && relrootmax <= (1ll << (bits - 1));
-    if (guarded) L("#if GS_STACK_RESERVE > (1ull << ", bits - 1, ")");
+    if (guarded) L("#if GS_GROW_CHECK || GS_STACK_RESERVE > (1ull << ", bits - 1, ")");
     L("if (", off, " < -(1LL << ", bits - 1, ") || ", off, " >= (1LL << ",
       bits - 1, ")) gs_abort(GS_E_RELOFF, ",
       LocArgs(ln), ");");
@@ -204,14 +209,18 @@ GOOSE_IMPL void CodeGen::EmitRelStoreAt(const string &fa, TypeExpr *rt, const st
 GOOSE_IMPL void CodeGen::EmitRelStore(const string &stk, TypeExpr *rt, const string &rv, Line ln,
                                   RelFacts f) {
     auto w = (IntStorage)rt->ref->lenstorage;
-    auto fa = T();
-    L("uint8_t *", fa, " = ", Top(stk), ";");
     if (w == IS_VARINT) {
+        Reserve(stk, "10");
+        auto fa = T();
+        L("uint8_t *", fa, " = ", Top(stk), ";");
         assert(!IsResz(rt->ref->sub));
         auto off = RelOffset(rt, RelOrigin(rt, fa), rv, ln, f);
         Bump(stk, rt->ref->pool ? cat("gs_uleb_write(", fa, ", (uint64_t)", off, ")")
                                 : cat("gs_zig_write(", fa, ", ", off, ")"));
     } else {
+        Reserve(stk, cat(IntSize(w)));
+        auto fa = T();
+        L("uint8_t *", fa, " = ", Top(stk), ";");
         EmitRelStoreAt(fa, rt, rv, ln, true, f);
         Bump(stk, cat(IntSize(w)));
     }
@@ -249,6 +258,7 @@ GOOSE_IMPL void CodeGen::EmitRelSelfAt(const string &fa, TypeExpr *rt, int64_t f
 }
 
 GOOSE_IMPL void CodeGen::EmitRelSelfStore(const string &stk, TypeExpr *rt, int64_t fieldoff, Line ln) {
+    Reserve(stk, cat(IntSize((IntStorage)rt->ref->lenstorage)));
     EmitRelSelfAt(Top(stk), rt, fieldoff, ln);
     Bump(stk, cat(IntSize((IntStorage)rt->ref->lenstorage)));
 }
@@ -394,6 +404,7 @@ GOOSE_IMPL void CodeGen::EmitCopyElems(const string &stk, TypeExpr *elem, const 
                                    const string &n) {
     if (IsFix(elem)) {
         auto esz = FixedSize(elem);
+        ReserveMul(stk, n, esz);
         L(CopyFn(), "(", Top(stk), ", ", src, ", (size_t)((", n, ") * ", esz, "));");
         Bump(stk, cat("(", n, ") * ", esz));
     } else {
@@ -403,6 +414,7 @@ GOOSE_IMPL void CodeGen::EmitCopyElems(const string &stk, TypeExpr *elem, const 
         ind++;
         auto sz = T();
         L("int64_t ", sz, " = ", SizeX(elem, p), ";");
+        Reserve(stk, sz);
         L("GS_MEMCPY(", Top(stk), ", ", p, ", (size_t)", sz, ");");
         Bump(stk, sz);
         L(p, " += ", sz, ";");
@@ -554,9 +566,11 @@ GOOSE_IMPL void CodeGen::GenConstruct(Node *n, const string &stk, TypeExpr *want
         // The zero value of an optional field.
         assert(et->kind == TY_REF);
         if (et->ref->lenstorage == IS_VARINT) {
+            Reserve(stk, "1");
             L("*", Top(stk), " = 0;");
             Bump(stk, "1");
         } else {
+            Reserve(stk, cat(FixedSize(et)));
             L("GS_MEMZERO(", Top(stk), ", ", FixedSize(et), ");");
             Bump(stk, cat(FixedSize(et)));
         }
@@ -567,6 +581,7 @@ GOOSE_IMPL void CodeGen::GenConstruct(Node *n, const string &stk, TypeExpr *want
         assert(et->kind == TY_ARRAY);
         EmitArrayCount(stk, et, lenlv, cat(s->val.size()), false);
         if (!s->val.empty()) {
+            Reserve(stk, cat(s->val.size()));
             L("GS_MEMCPY(", Top(stk), ", ", StrRaw(s->val), ", ", s->val.size(), ");");
             Bump(stk, cat(s->val.size()));
         }
@@ -646,6 +661,7 @@ GOOSE_IMPL void CodeGen::ConstructFromLoc(Loc lv, TypeExpr *et, const string &st
         assert(!lv.val);
         auto sz = T();
         L("int64_t ", sz, " = ", SizeX(et, lv.s), ";");
+        Reserve(stk, sz);
         L("GS_MEMCPY(", Top(stk), ", ", lv.s, ", (size_t)", sz, ");");
         Bump(stk, sz);
         return;
@@ -682,6 +698,7 @@ GOOSE_IMPL void CodeGen::ConstructCall(Call *c, TypeExpr *et, const string &stk,
     auto rt0 = c->rettypes.empty() ? nullptr : c->rettypes[0];
     auto delivered = c->fvbody ? c->fvbody->exprtype : rt0;
     if (c->builtin < 0 && delivered && NeedsResultLocation(delivered) && TEq(delivered, et)) {
+        Reserve(stk, cat(FixedSize(et)));
         auto p = T();
         L(CT(et), " *", p, " = (", CT(et), " *)", Top(stk), ";");
         Bump(stk, cat(FixedSize(et)));
@@ -779,6 +796,7 @@ GOOSE_IMPL void CodeGen::GenAdtAdapted(TypeExpr *from, TypeExpr *to, const Dst &
     if (from->kind == TY_VARIANT && NeedsResultLocation(from)) {
         auto base = d.s;
         if (d.k == DK_STACK) {
+            Reserve(d.s, cat(FixedSize(to)));
             auto p = T();
             L(CT(to), " *", p, " = (", CT(to), " *)", Top(d.s), ";");
             Bump(d.s, cat(FixedSize(to)));
@@ -886,6 +904,7 @@ GOOSE_IMPL void CodeGen::EmitRzCopy(Loc lv, TypeExpr *et, const string &stk, con
     auto len = T();
     L("int64_t ", len, " = ", lv.lenlv, ";");
     if (prefix) {
+        Reserve(stk, cat(prefix));
         L("GS_MEMCPY(", Top(stk), ", ", lv.s, ", ", prefix, ");");
         Bump(stk, cat(prefix));
     }
@@ -955,6 +974,7 @@ GOOSE_IMPL void CodeGen::GenFoAsBytes(Node *n, const string &stk, TypeExpr *t, c
     auto pre = FoBytesPrefix(t);
     string p;
     if (pre) {
+        Reserve(stk, cat(pre));
         p = T();
         L("uint8_t *", p, " = ", Top(stk), ";");
         Bump(stk, cat(pre));
@@ -1002,6 +1022,7 @@ GOOSE_IMPL void CodeGen::GenVarEnumFromLoc(Loc lv, TypeExpr *et, const string &s
         if (!lv.val) {
             auto sz = T();
             L("int64_t ", sz, " = ", SizeX(lv.t, lv.s), ";");
+            Reserve(stk, sz);
             L("GS_MEMCPY(", Top(stk), ", ", lv.s, ", (size_t)", sz, ");");
             Bump(stk, sz);
         } else {
@@ -1019,6 +1040,7 @@ GOOSE_IMPL void CodeGen::GenVarEnumFromLoc(Loc lv, TypeExpr *et, const string &s
         L("case ", TagConst(ei, (int)vi), ":");
         ind++;
         if (psz) {
+            Reserve(stk, cat(psz));
             L("GS_MEMCPY(", Top(stk), ", &", sv, ".u.v_",
               Sanitize(ei->en->variants[vi].name), ", ", psz, ");");
             Bump(stk, cat(psz));
@@ -1084,6 +1106,7 @@ GOOSE_IMPL void CodeGen::FixedLitAtStk(Node *n, const string &stk) {
     auto et = n->exprtype;
     auto Gap = [&](int64_t bytes) {
         if (bytes <= 0) return;
+        Reserve(stk, cat(bytes));
         L("GS_MEMZERO(", Top(stk), ", ", bytes, ");");
         Bump(stk, cat(bytes));
     };
@@ -1299,6 +1322,7 @@ GOOSE_IMPL void CodeGen::StructLitAt(StructLit *sl, const string &base, bool inr
 }
 
 GOOSE_IMPL void CodeGen::EmitValStoreTag(const string &stk, IntStorage ts, const string &x) {
+    Reserve(stk, cat(IntSize(ts)));
     L("*(", IntCT(ts), " *)", Top(stk), " = (", IntCT(ts), ")(", x, ");");
     Bump(stk, cat(IntSize(ts)));
 }
@@ -1319,9 +1343,12 @@ GOOSE_IMPL void CodeGen::GenArrayLit(ArrayLit *al, const string &stk, const stri
         L("int64_t ", t, " = ", cv, ";");
         L("if (", t, " < 0 || ", t, " > (int64_t)UINT32_MAX) "
           "gs_abort(GS_E_CAPRANGE, ", LocArgs(al->line), ");");
+        Reserve(stk, "8");
         L("*(gs_u32 *)", Top(stk), " = (uint32_t)", t, ";");
         L("*(gs_u32 *)(", Top(stk), " + 4) = 0;");
-        Bump(stk, cat("8 + ", t, " * ", FixedSize(elem)));
+        Bump(stk, "8");
+        ReserveMul(stk, t, FixedSize(elem));
+        Bump(stk, cat(t, " * ", FixedSize(elem)));
         return;
     }
     auto count = LitCount(al);
@@ -1453,7 +1480,7 @@ GOOSE_IMPL void CodeGen::GenFieldInits(StructLit *sl, const vector<Field> &field
     for (size_t i = 0; i < fields.size(); i++) {
         if (fields[i].ispad) {
             auto n = fields[i].padsize > 0 ? fields[i].padsize : 0;
-            if (n) { L("GS_MEMZERO(", Top(stk), ", ", n, ");"); Bump(stk, cat(n)); }
+            if (n) { Reserve(stk, cat(n)); L("GS_MEMZERO(", Top(stk), ", ", n, ");"); Bump(stk, cat(n)); }
             continue;
         }
         auto init = sl->InitFor((int)i);
@@ -1461,8 +1488,9 @@ GOOSE_IMPL void CodeGen::GenFieldInits(StructLit *sl, const vector<Field> &field
         if (IsRelRef(ft)) {
             // Relative-reference slot: store from the plain reference.
             if (!init) {
-                if (ft->ref->lenstorage == IS_VARINT) { L("*", Top(stk), " = 0;"); Bump(stk, "1"); }
-                else { L("GS_MEMZERO(", Top(stk), ", ", IntSize((IntStorage)ft->ref->lenstorage), ");");
+                if (ft->ref->lenstorage == IS_VARINT) { Reserve(stk, "1"); L("*", Top(stk), " = 0;"); Bump(stk, "1"); }
+                else { Reserve(stk, cat(IntSize((IntStorage)ft->ref->lenstorage)));
+                       L("GS_MEMZERO(", Top(stk), ", ", IntSize((IntStorage)ft->ref->lenstorage), ");");
                        Bump(stk, cat(IntSize((IntStorage)ft->ref->lenstorage))); }
                 continue;
             }
@@ -1475,6 +1503,7 @@ GOOSE_IMPL void CodeGen::GenFieldInits(StructLit *sl, const vector<Field> &field
         if (!init) {
             // Omitted optional: null (checked by TC that a default exists otherwise).
             assert((ft->kind == TY_REF && ft->ref->optional) || fields[i].hidden);
+            Reserve(stk, cat(FixedSize(ft)));
             L("GS_MEMZERO(", Top(stk), ", ", FixedSize(ft), ");");
             Bump(stk, cat(FixedSize(ft)));
             continue;

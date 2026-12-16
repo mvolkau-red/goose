@@ -457,80 +457,135 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
             out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, packed);
         }
 
-        // Call edges + body nodes across specialized body (or parsed body if unspecialized).
-        Node *root = (!sf->specs.empty() && sf->specs[0]->body) ? sf->specs[0]->body : sf->body;
-        if (!root) continue;
-        set<const Node *> stmt_calls;
-        function<void(Node *)> walk = [&](Node *n) {
-            if (!n) return;
-            if (auto b = Is<Block>(n)) {
-                for (auto st : b->stmts) {
-                    if (auto c = Is<Call>(st)) stmt_calls.insert(c);
-                }
-            }
-            if (auto c = Is<Call>(n)) {
-                int64_t callee_idx = -1;
-                string target_owned;
-                string_view target = "";
-                bool has_ret = false;
-                if (c->builtin >= 0) {
-                    auto &bd = BuiltinByKind(c->builtin);
-                    target = bd.name;
-                    if (c->builtin == B_MPUT) {
-                        has_ret = true;
-                        auto pt = c->args.size() >= 2 ? type(c->args[1]->exprtype) : string();
-                        target_owned = cat("mput:", pt, stmt_calls.count(c) ? "!discard" : "");
-                        target = target_owned;
-                    } else if (c->builtin == B_QPUT) {
-                        has_ret = true;
-                        auto pt = !c->args.empty() ? type(c->args[0]->exprtype) : string();
-                        target_owned = cat("qput:", pt, stmt_calls.count(c) ? "!discard" : "");
-                        target = target_owned;
-                    } else if (c->builtin == B_MGET || c->builtin == B_MPOLL) {
-                        auto rt = !c->tyargs.empty() ? type(c->tyargs[0])
-                                : !c->rettypes.empty() ? type(c->rettypes[0])
-                                : type(c->exprtype);
-                        target_owned = cat(bd.name, ":", rt);
-                        target = target_owned;
-                    } else if (c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) {
-                        string_view wname = "";
-                        if (!c->args.empty()) {
-                            if (auto id = Is<Ident>(c->args[0]); id && id->fnref) wname = id->fnref->qname;
-                            else if (auto id = Is<Ident>(c->args[0])) wname = id->name;
-                        }
-                        target_owned = cat("thread_spawn:", wname);
-                        target = target_owned;
-                    }
-                } else if (c->spec && c->spec->sf) {
-                    auto it = fn_index.find(c->spec->sf);
-                    if (it != fn_index.end()) callee_idx = it->second;
-                    target = c->spec->sf->qname;
-                    has_ret = !c->spec->sf->rets.empty();
-                } else if (auto id = Is<Ident>(c->callee)) {
-                    target = id->name;
-                }
-                int64_t discarded = (stmt_calls.count(c) && has_ret) ? 1 : 0;
-                out.I(DT_CALL_EDGE, fi); out.I(DT_CALL_EDGE, callee_idx);
-                out.S(DT_CALL_EDGE, file_of(c->line)); out.I(DT_CALL_EDGE, c->line.line);
-                out.I(DT_CALL_EDGE, discarded);
-                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 1);
-                out.S(DT_BODY_NODE, target); out.I(DT_BODY_NODE, c->line.line);
-            } else if (Is<While>(n) || Is<ForLoop>(n) || Is<LoopExpr>(n)) {
-                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 2);
-                out.S(DT_BODY_NODE, "loop"); out.I(DT_BODY_NODE, n->line.line);
-            } else if (Is<Return>(n)) {
-                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 3);
-                out.S(DT_BODY_NODE, "return"); out.I(DT_BODY_NODE, n->line.line);
-            } else if (Is<IfExpr>(n)) {
-                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 4);
-                out.S(DT_BODY_NODE, "if"); out.I(DT_BODY_NODE, n->line.line);
-            } else if (Is<MatchExpr>(n)) {
-                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 5);
-                out.S(DT_BODY_NODE, "match"); out.I(DT_BODY_NODE, n->line.line);
-            }
-            RunChildren(n, walk);
+        // Call edges + body nodes across all specializations (or parsed body if unspecialized),
+        // matching `AuditCollect` (direct calls, `c->dispatch`, `c->fmtspecs`, `InlineBlock`).
+        vector<Node *> roots;
+        for (auto sp : sf->specs) if (sp && sp->body) roots.push_back(sp->body);
+        if (roots.empty() && sf->body) roots.push_back(sf->body);
+        if (roots.empty()) continue;
+        set<int64_t> extra_callees;
+        auto emit_extra_edge = [&](FnSpec *dsp, Line cln) {
+            if (!dsp || !dsp->sf) return;
+            auto it = fn_index.find(dsp->sf);
+            if (it == fn_index.end()) return;
+            if (!extra_callees.insert(it->second).second) return;
+            out.I(DT_CALL_EDGE, fi); out.I(DT_CALL_EDGE, it->second);
+            out.S(DT_CALL_EDGE, file_of(cln)); out.I(DT_CALL_EDGE, cln.line);
+            out.I(DT_CALL_EDGE, 0);
         };
-        walk(root);
+        for (size_t ri = 0; ri < roots.size(); ri++) {
+            bool primary = (ri == 0);
+            set<const Node *> stmt_calls;
+            function<void(Node *)> walk = [&](Node *n) {
+                if (!n) return;
+                if (primary) {
+                    if (auto b = Is<Block>(n)) {
+                        for (auto st : b->stmts) {
+                            if (auto c = Is<Call>(st)) stmt_calls.insert(c);
+                        }
+                    }
+                }
+                if (auto c = Is<Call>(n)) {
+                    if (primary) {
+                        int64_t callee_idx = -1;
+                        string target_owned;
+                        string_view target = "";
+                        bool has_ret = false;
+                        if (c->builtin >= 0) {
+                            auto &bd = BuiltinByKind(c->builtin);
+                            target = bd.name;
+                            if (c->builtin == B_MPUT) {
+                                has_ret = true;
+                                auto pt = c->args.size() >= 2 ? type(c->args[1]->exprtype) : string();
+                                target_owned = cat("mput:", pt, stmt_calls.count(c) ? "!discard" : "");
+                                target = target_owned;
+                            } else if (c->builtin == B_QPUT) {
+                                has_ret = true;
+                                auto pt = !c->args.empty() ? type(c->args[0]->exprtype) : string();
+                                target_owned = cat("qput:", pt, stmt_calls.count(c) ? "!discard" : "");
+                                target = target_owned;
+                            } else if (c->builtin == B_MGET || c->builtin == B_MPOLL) {
+                                auto rt = !c->tyargs.empty() ? type(c->tyargs[0])
+                                        : !c->rettypes.empty() ? type(c->rettypes[0])
+                                        : type(c->exprtype);
+                                target_owned = cat(bd.name, ":", rt);
+                                target = target_owned;
+                            } else if (c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) {
+                                string_view wname = "";
+                                if (!c->args.empty()) {
+                                    if (auto id = Is<Ident>(c->args[0]); id && id->fnref) wname = id->fnref->qname;
+                                    else if (auto id = Is<Ident>(c->args[0])) wname = id->name;
+                                }
+                                target_owned = cat("thread_spawn:", wname);
+                                target = target_owned;
+                            }
+                        } else if (c->spec && c->spec->sf) {
+                            auto it = fn_index.find(c->spec->sf);
+                            if (it != fn_index.end()) {
+                                callee_idx = it->second;
+                                extra_callees.insert(callee_idx);
+                            }
+                            target = c->spec->sf->qname;
+                            has_ret = !c->spec->sf->rets.empty();
+                        } else if (auto id = Is<Ident>(c->callee)) {
+                            target = id->name;
+                        }
+                        int64_t discarded = (stmt_calls.count(c) && has_ret) ? 1 : 0;
+                        out.I(DT_CALL_EDGE, fi); out.I(DT_CALL_EDGE, callee_idx);
+                        out.S(DT_CALL_EDGE, file_of(c->line)); out.I(DT_CALL_EDGE, c->line.line);
+                        out.I(DT_CALL_EDGE, discarded);
+                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 1);
+                        out.S(DT_BODY_NODE, target); out.I(DT_BODY_NODE, c->line.line);
+                    } else {
+                        emit_extra_edge(c->spec, c->line);
+                    }
+                    for (auto d : c->dispatch) emit_extra_edge(d, c->line);
+                    for (auto &fs : c->fmtspecs) emit_extra_edge(fs.second, c->line);
+                } else if (auto ib = Is<InlineBlock>(n)) {
+                    emit_extra_edge(ib->spec, ib->line);
+                } else if (primary) {
+                    if (Is<While>(n) || Is<ForLoop>(n) || Is<LoopExpr>(n)) {
+                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 2);
+                        out.S(DT_BODY_NODE, "loop"); out.I(DT_BODY_NODE, n->line.line);
+                    } else if (Is<Return>(n)) {
+                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 3);
+                        out.S(DT_BODY_NODE, "return"); out.I(DT_BODY_NODE, n->line.line);
+                    } else if (Is<IfExpr>(n)) {
+                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 4);
+                        out.S(DT_BODY_NODE, "if"); out.I(DT_BODY_NODE, n->line.line);
+                    } else if (Is<MatchExpr>(n)) {
+                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 5);
+                        out.S(DT_BODY_NODE, "match"); out.I(DT_BODY_NODE, n->line.line);
+                    }
+                }
+                RunChildren(n, walk);
+            };
+            walk(roots[ri]);
+        }
+    }
+    // Emit root-level (global initializer) call edges with caller = -1 so reachability checks see them.
+    {
+        set<int64_t> root_callees;
+        auto emit_root = [&](FnSpec *dsp, Line cln) {
+            if (!dsp || !dsp->sf) return;
+            auto it = fn_index.find(dsp->sf);
+            if (it == fn_index.end() || !root_callees.insert(it->second).second) return;
+            out.I(DT_CALL_EDGE, -1); out.I(DT_CALL_EDGE, it->second);
+            out.S(DT_CALL_EDGE, file_of(cln)); out.I(DT_CALL_EDGE, cln.line);
+            out.I(DT_CALL_EDGE, 0);
+        };
+        function<void(Node *)> rwalk = [&](Node *n) {
+            if (!n) return;
+            if (auto c = Is<Call>(n)) {
+                emit_root(c->spec, c->line);
+                for (auto d : c->dispatch) emit_root(d, c->line);
+                for (auto &fs : c->fmtspecs) emit_root(fs.second, c->line);
+            } else if (auto ib = Is<InlineBlock>(n)) {
+                emit_root(ib->spec, ib->line);
+            }
+            RunChildren(n, rwalk);
+        };
+        for (auto g : ast.globals) for (auto init : g->inits) rwalk(init);
     }
     // Stage 1 resolved struct & field layout tables (`decl_layouts`, `decl_field_layouts`).
     int ptr_bytes = ast.target.ptr_bits / 8;
@@ -920,6 +975,16 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
                           function<void(const string &)> on_pre_error = nullptr,
                           bool pure_only = false) {
     RunOptimizer(sub, 0);
+    // Comptime `#run` always executes on the host TinyCC JIT: enforce host arch and pointer width
+    // during JIT C emission so cross-compiling for WASM never corrupts host layout or blocks host `#run` threads!
+    int saved_ptr_bits = sub.target.ptr_bits;
+    string saved_arch = sub.target.arch;
+    sub.target.ptr_bits = (int)(sizeof(void *) * 8);
+    sub.target.arch = sub.target.host_arch;
+    struct RestoreHostTarget {
+        Ast &a; int pb; string arch;
+        ~RestoreHostTarget() { a.target.ptr_bits = pb; a.target.arch = std::move(arch); }
+    } restore_ht { sub, saved_ptr_bits, std::move(saved_arch) };
     auto stackcfg = StackConfigOf({});
     CodeGen cg(sub, RuntimeFileText("runtime_ext.h"), false, false, false, stackcfg.maxstacks,
                false, false, false, /*_slim_ext=*/true);

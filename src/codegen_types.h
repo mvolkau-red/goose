@@ -251,7 +251,7 @@ GOOSE_IMPL int64_t CodeGen::PadAlign(TypeExpr *t) {
         case TY_REF: return t->ref->lenstorage >= 0 ?
                             (t->ref->lenstorage == IS_VARINT ? 1
                                                              : IntSize((IntStorage)t->ref->lenstorage))
-                            : 8;
+                            : PtrBytes();
         case TY_SLICE: return 8;
         default: return 1;
     }
@@ -313,8 +313,8 @@ GOOSE_IMPL int64_t CodeGen::FixedSize(TypeExpr *t) {
                 assert(t->ref->lenstorage != IS_VARINT);
                 return IntSize((IntStorage)t->ref->lenstorage);
             }
-            return IsResz(t->ref->sub) ? 16 : 8;
-        case TY_SLICE: return 16;
+            return IsResz(t->ref->sub) ? 2 * PtrBytes() : PtrBytes();
+        case TY_SLICE: return PtrBytes() + 8;
         case TY_STRUCT: {
             // An empty struct takes the one byte C gives it.
             auto sz = StructLayout(SI(t)).size;
@@ -571,7 +571,12 @@ GOOSE_IMPL void CodeGen::EmitCoreTypes() {
         "typedef struct { uint8_t *base; int64_t len; } gs_rhdr;\n"
         "typedef struct { gs_rhdr *hdr; gs_stack *stk; } gs_rref;\n"
         "typedef struct { gs_rhdr *hdr; gs_stack *stk; gs_rhdr *fl; gs_stack *flstk; } "
-        "gs_pref;\n\n";
+        "gs_pref;\n"
+        "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__TINYC__)\n";
+    Append(tdecls,
+           "_Static_assert(sizeof(gs_rhdr) == ", PtrBytes() + 8, ", \"gs_rhdr ABI mismatch\");\n",
+           "_Static_assert(sizeof(gs_rref) == ", 2 * PtrBytes(), ", \"gs_rref ABI mismatch\");\n",
+           "#endif\n\n");
     used.insert("gs_rhdr");
     used.insert("gs_rref");
     used.insert("gs_pref");
@@ -642,7 +647,10 @@ GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
                 // slice of its children): the typedef goes first, the body
                 // after it.
                 Append(tdecls, "typedef struct { ", NameCT(t->sub), " *data; int64_t len; } ",
-                       name, ";\n\n");
+                       name, ";\n"
+                       "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__TINYC__)\n"
+                       "_Static_assert(sizeof(", name, ") == ", PtrBytes() + 8, ", \"", name, " ABI size mismatch\");\n"
+                       "#endif\n\n");
                 slicects.insert(name);
                 CT(t->sub);
                 return name;
@@ -722,6 +730,32 @@ GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
         default: assert(false);
     }
     tdecls += d;
+    function<bool(TypeExpr *)> has_zero_len_arr = [&](TypeExpr *x) -> bool {
+        if (!x) return false;
+        if (x->kind == TY_ARRAY) return ArrSize(x->arr) == 0 || has_zero_len_arr(x->arr->sub);
+        if (x->kind == TY_STRUCT) {
+            auto si = SI(x);
+            for (auto ft : si->ftypes) if (has_zero_len_arr(ft)) return true;
+        } else if (x->kind == TY_ENUM) {
+            auto ei = EIOf(x);
+            for (auto &vf : ei->vftypes)
+                for (auto ft : vf) if (has_zero_len_arr(ft)) return true;
+        } else if (x->kind == TY_VARIANT) {
+            auto ei = EIVar(x);
+            auto vi = ei->en->VariantIndex(x->var->variant);
+            for (auto ft : ei->vftypes[vi]) if (has_zero_len_arr(ft)) return true;
+        }
+        return false;
+    };
+    bool check_sa = IsFix(t) && FixedSize(t) > 0 &&
+                    !(t->kind == TY_STRUCT && SI(t)->st->isroot) &&
+                    !has_zero_len_arr(t);
+    if (check_sa) {
+        Append(tdecls,
+               "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__TINYC__)\n",
+               "_Static_assert(sizeof(", name, ") == ", FixedSize(t), ", \"", name, " ABI size mismatch\");\n",
+               "#endif\n");
+    }
     tdecls += "\n";
     return name;
 }

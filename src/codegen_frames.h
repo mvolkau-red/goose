@@ -466,7 +466,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
             } else if (auto al = Is<ArrayLit>(n); al && al->exprtype->kind == TY_SLICE &&
                        IsFix(al->exprtype->sub)) {
                 auto count = LitCount(al);
-                sc.needssp |= count > NATIVE_VALUE_LIMIT /
+                sc.needssp |= count > NativeValueLimit() /
                     std::max<int64_t>(FixedSize(al->exprtype->sub), 1);
             } else if (auto m = Is<MatchExpr>(n); m && !m->lowered) {
                 if (m->scrutinee && m->scrutinee->exprtype &&

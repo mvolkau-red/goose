@@ -51,6 +51,7 @@ GOOSE_IMPL bool CodeGen::SimpleText(Call *c, TypeExpr *t) {
 }
 
 GOOSE_IMPL void CodeGen::RenderLit(Loc &out, const string &text) {
+    Reserve(out.stk, cat(text.size()));
     L("GS_MEMCPY(", Top(out.stk), ", ", StrRaw(text), ", ", text.size(), ");");
     Bump(out.stk, cat(text.size()));
     L(out.lenlv, " += ", text.size(), ";");
@@ -97,6 +98,7 @@ GOOSE_IMPL void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, C
         case TY_INT: {
             auto vt = t->intstorage == IS_VARINT ? ast.inttypes[IS_I64] : t;
             auto x = LoadLoc(lv, vt, ln);
+            Reserve(out.stk, "GS_FMT_MAX");
             if (vt->intstorage == IS_U64)
                 RenderN(out, cat("gs_fmt_u64(", Top(out.stk), ", ", x, ")"));
             else
@@ -105,12 +107,14 @@ GOOSE_IMPL void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, C
         }
         case TY_FLT: {
             auto x = LoadLoc(lv, t, ln);
+            Reserve(out.stk, "GS_FMT_MAX");
             if (IsF32(t)) RenderN(out, cat("gs_fmt_f32(", Top(out.stk), ", ", x, ")"));
             else RenderN(out, cat("gs_fmt_f64(", Top(out.stk), ", (double)(", x, "))"));
             return;
         }
         case TY_BOOL: {
             auto x = LoadLoc(lv, t, ln);
+            Reserve(out.stk, "GS_FMT_MAX");
             RenderN(out, cat("gs_fmt_bool(", Top(out.stk), ", ", x, ")"));
             return;
         }
@@ -142,11 +146,15 @@ GOOSE_IMPL void CodeGen::RenderLoc(Loc &out, Loc lv, TypeExpr *t, bool nested, C
             auto v = ArrayView(lv);
             if (IsU8(elem)) {
                 if (nested) {
+                    auto qn = T();
+                    L("int64_t ", qn, " = ", v.len, ";");
+                    L("GS_RESERVE_MUL(", out.stk, ", ", Top(out.stk), ", (uint64_t)", qn, " + 1u, 2u);");
                     RenderN(out, cat("gs_fmt_quoted(", Top(out.stk), ", (const uint8_t *)(",
-                                     v.elems, "), ", v.len, ")"));
+                                     v.elems, "), ", qn, ")"));
                 } else {
                     auto n = T();
                     L("int64_t ", n, " = ", v.len, ";");
+                    Reserve(out.stk, n);
                     L(CopyFn(), "(", Top(out.stk), ", (const uint8_t *)(", v.elems,
                       "), (size_t)", n, ");");
                     Bump(out.stk, n);
@@ -489,17 +497,20 @@ GOOSE_IMPL CodeGen::Loc CodeGen::RenderToTemp(Node *a, Call *c) {
     return b;
 }
 
+static string FmtValCall(TypeExpr *t, const string &val, const string &dst) {
+    if (t->kind == TY_INT) {
+        if (t->intstorage == IS_U64) return cat("gs_fmt_u64(", dst, ", ", val, ")");
+        return cat("gs_fmt_i64(", dst, ", (int64_t)(", val, "))");
+    }
+    if (t->kind == TY_FLT && t->fltstorage == FS_F32) return cat("gs_fmt_f32(", dst, ", ", val, ")");
+    if (t->kind == TY_FLT) return cat("gs_fmt_f64(", dst, ", (double)(", val, "))");
+    assert(t->kind == TY_BOOL);
+    return cat("gs_fmt_bool(", dst, ", ", val, ")");
+}
+
 // The C expression formatting scalar `a` at `dst`, yielding the byte count.
 GOOSE_IMPL string CodeGen::FmtCall(Node *a, const string &dst) {
-    auto t = a->exprtype;
-    if (t->kind == TY_INT) {
-        if (t->intstorage == IS_U64) return cat("gs_fmt_u64(", dst, ", ", GenX(a), ")");
-        return cat("gs_fmt_i64(", dst, ", (int64_t)(", GenX(a), "))");
-    }
-    if (IsF32(t)) return cat("gs_fmt_f32(", dst, ", ", GenX(a), ")");
-    if (t->kind == TY_FLT) return cat("gs_fmt_f64(", dst, ", (double)(", GenX(a), "))");
-    assert(t->kind == TY_BOOL);
-    return cat("gs_fmt_bool(", dst, ", ", GenX(a), ")");
+    return FmtValCall(a->exprtype, GenX(a), dst);
 }
 
 // Appends the text of `a` to the growable u8 array at lv. On a resizable
@@ -538,7 +549,10 @@ GOOSE_IMPL void CodeGen::EmitFormatInto(Loc lv, Node *a, Line ln, Call *c) {
         L("uint8_t ", src, "[GS_FMT_MAX];");
         L("int64_t ", n, " = ", FmtCall(a, src), ";");
     } else {
-        L("int64_t ", n, " = ", FmtCall(a, Top(lv.stk)), ";");
+        auto fv = T();
+        L(CT(t), " ", fv, " = ", GenX(a), ";");
+        Reserve(lv.stk, "GS_FMT_MAX");
+        L("int64_t ", n, " = ", FmtValCall(t, fv, Top(lv.stk)), ";");
     }
     // Bytes to copy -- a limited array's, under its capacity check, or a
     // rendered or array source into a resizable -- append like any others.
@@ -568,14 +582,19 @@ GOOSE_IMPL vector<string> CodeGen::EmitStr(Call *c, vector<Node *> &an, Dst d0, 
         if (!SimpleText(context, t)) {
             auto b = RenderToTemp(a, context);
             L("int64_t ", n, " = ", b.hdr, ".len;");
+            Reserve(rd.stk, n);
             L("GS_MEMCPY(", Top(rd.stk), ", ", b.hdr, ".base, (size_t)", n, ");");
         } else if (t->kind == TY_ARRAY || t->kind == TY_SLICE) {
             auto se = GenSrcElems(a);
             L("int64_t ", n, " = ", se.n, ";");
+            Reserve(rd.stk, n);
             L(CopyFn(), "(", Top(rd.stk), ", (const uint8_t *)(", se.elems, "), (size_t)",
               n, ");");
         } else {
-            L("int64_t ", n, " = ", FmtCall(a, Top(rd.stk)), ";");
+            auto fv = T();
+            L(CT(t), " ", fv, " = ", GenX(a), ";");
+            Reserve(rd.stk, "GS_FMT_MAX");
+            L("int64_t ", n, " = ", FmtValCall(t, fv, Top(rd.stk)), ";");
         }
         Bump(rd.stk, n);
         L(cnt, " += ", n, ";");

@@ -78,6 +78,7 @@ inline TargetSpec ParseTargetSpec(const string &raw) {
     else if (s == "macos-arm64" || s == "darwin-arm64") s = "aarch64-macos";
     else if (s == "macos-x64" || s == "darwin-x64") s = "x86_64-macos";
     else if (s == "wasi" || s == "wasm") s = "wasm32-wasi";
+    else if (s == "wasm64") s = "wasm64-wasi";
 
     // Reject path traversal or shell-unsafe characters before `triple` enters cache paths or argv.
     if (s.empty() || s[0] == '-' || s.find("..") != string::npos)
@@ -91,6 +92,8 @@ inline TargetSpec ParseTargetSpec(const string &raw) {
     t.triple = s;
     if (s.find("aarch64") != string::npos || s.find("arm64") != string::npos) {
         t.arch = "aarch64"; t.ptr_bits = 64;
+    } else if (s.find("wasm64") != string::npos) {
+        t.arch = "wasm64"; t.ptr_bits = 64;
     } else if (s.find("wasm32") != string::npos) {
         t.arch = "wasm32"; t.ptr_bits = 32;
     } else if (s.find("x86_64") != string::npos || s.find("amd64") != string::npos) {
@@ -109,6 +112,7 @@ inline TargetSpec ParseTargetSpec(const string &raw) {
     if (s.find("musl") != string::npos) t.abi = "musl";
     else if (s.find("msvc") != string::npos) t.abi = "msvc";
     else if (s.find("gnu") != string::npos || s.find("mingw") != string::npos) t.abi = "gnu";
+    else if (s.find("freestanding") != string::npos) t.abi = "freestanding";
     else if (s.find("wasi") != string::npos) t.abi = "wasi";
 
     t.is_cross = (t.os != host.os || t.arch != host.arch || !t.abi.empty());

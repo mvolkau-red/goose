@@ -110,6 +110,7 @@ GOOSE_IMPL void CodeGen::EmitColsCopy(TypeExpr *arr, const string &hdr, const st
     auto at = T();
     L("uint8_t *", at, " = ", Top(stk), ";");
     EmitColsPlace(arr, hdr, at, true);
+    ReserveCols(cat(hdr, ".base"), ci.fld.size(), srclen);
     for (auto k = (int)ci.fld.size() - 1; k >= 0; k--)
         L("if (", srclen, ") memcpy(", ColPtr(cat(hdr, ".base"), k), ", ", ColPtr(srcbase, k),
           ", (size_t)((", srclen, ") * ", ci.sz[k], "));");
@@ -124,6 +125,7 @@ GOOSE_IMPL void CodeGen::EmitColsPack(TypeExpr *arr, const string &srcbase,
     L("uint8_t *", b, " = (uint8_t *)(", srcbase, ");");
     L("int64_t ", n, " = ", srclen, ";");
     for (size_t k = 0; k < ci.fld.size(); k++) {
+        ReserveMul(stk, n, ci.sz[k]);
         L("if (", n, ") { GS_MEMCPY(", Top(stk), ", ", ColPtr(b, (int)k),
           ", (size_t)(", n, " * ", ci.sz[k], ")); }");
         Bump(stk, cat("(", n, " * ", ci.sz[k], ")"));
@@ -141,6 +143,7 @@ GOOSE_IMPL void CodeGen::EmitColsUnpack(string &out, const string &pad, TypeExpr
            ci.szname, ", 1);\n");
     if (!hdr.empty()) Append(out, pad, hdr, ".base = gs_cb;\n");
     Append(out, pad, "int64_t gs_cn = ", cntexpr, ";\n",
+           pad, "GS_COLS_CHECK(gs_cb, ", ci.fld.size(), ", gs_cn);\n",
            pad, cnt, " = gs_cn;\n",
            pad, "if (gs_cn) {\n",
            pad, "    const uint8_t *gs_cp = ", srcptr, ";\n");
@@ -246,7 +249,9 @@ GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line 
             auto ev = RowValue(an[1], row);
             auto n = T();
             L("int64_t ", n, " = ", v.len, ";");
-            ColScatter(row, base(), n, ev);
+            auto b = base();
+            ReserveCols(b, ci.fld.size(), cat(n, " + 1"));
+            ColScatter(row, b, n, ev);
             L(v.lenlv, "++;");
             return {};
         }
@@ -290,6 +295,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line 
             } else {
                 auto fr = fv;
                 auto b = base();
+                ReserveCols(b, ci.fld.size(), nn);
                 auto iv = T();
                 // The last column first, so a length past the region's rows
                 // faults before it overwrites another column.
@@ -320,6 +326,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line 
             L("int64_t ", ol, " = ", v.len, ";");
             L("int64_t ", nn, " = ", sv.len, ";");
             auto b = base();
+            ReserveCols(b, ci.fld.size(), cat(ol, " + ", nn));
             auto sb = T();
             L("uint8_t *", sb, " = (uint8_t *)(", sv.elems, ");");
             for (auto k = last; k >= 0; k--)
@@ -338,6 +345,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line 
 GOOSE_IMPL void CodeGen::ColsFillLit(ArrayLit *al, TypeExpr *row, const string &base, const string &from) {
     auto &ci = Cols(row);
     auto si = SI(row);
+    ReserveCols(base, ci.fld.size(), cat("(", from, ") + ", LitCount(al)));
     if (al->fillval) {
         FillScope fill(*this, al->fillval, row);
         auto fr = RowValue(al->fillval, row);

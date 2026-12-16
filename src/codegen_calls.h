@@ -844,6 +844,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vec
                 L("int64_t ", reprefixcnt, " = 0;");
                 // The run lands behind the destination's prefix: claim
                 // those bytes now and patch the count in afterwards.
+                Reserve(dd.s, cat(PrefixBytes(LenStore(dd.t->arr))));
                 Bump(dd.s, cat(PrefixBytes(LenStore(dd.t->arr))));
                 args.push_back(dd.s);
                 args.push_back(cat("&", reprefixcnt));
@@ -936,6 +937,7 @@ GOOSE_IMPL void CodeGen::EmitReprefix(FnSpec *sp, const Dst &dd, const string &b
         L("int64_t ", ms, " = ", IntSize(ls), ";");
         writepref = cat("*(", IntCT(ls), " *)", base, " = (", IntCT(ls), ")", count, ";");
     }
+    L("if (", ms, " > ", oms, ") { GS_RESERVE(", dd.s, ", ", Top(dd.s), ", (", ms, " - ", oms, ")); }");
     L("memmove(", base, " + ", ms, ", ", base, " + ", oms, ", (size_t)(", Top(dd.s), " - ",
       base, " - ", oms, "));");
     L(writepref);
@@ -1146,6 +1148,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
                 dcopied[k] = BytesTemp(stk);
                 auto sz = T();
                 L("int64_t ", sz, " = ", SizeX(et, dp[k]), ";");
+                Reserve(stk, sz);
                 L("GS_MEMCPY(", Top(stk), ", ", dp[k], ", (size_t)", sz, ");");
                 Bump(stk, sz);
             } else {

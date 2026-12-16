@@ -22,6 +22,7 @@ typedef struct { uint8_t *data; int64_t len; } sl_u8;
    the header's count grows. */
 static void gs_bld_append(gs_rref b, const void *p, int64_t n) {
     if (n <= 0) return;
+    GS_RESERVE(b.stk, b.stk->top, n);
     memcpy(b.stk->top, p, (size_t)n);
     b.stk->top += n;
     b.hdr->len += n;
@@ -774,6 +775,7 @@ GS_API uint8_t gs_os_shared_page_read(uint64_t h, int64_t off, sl_u8 dst);
 
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 #define GS_HAS_X86_TIERB 1
+#define GS_HAS_WASM_SIMD128 0
 #define GS_SIMD_HW_MODE hw
 #if defined(__GNUC__) || defined(__clang__)
 #define GS_TGT_AVX2 __attribute__((target("avx2")))
@@ -799,8 +801,17 @@ GS_API uint8_t gs_os_shared_page_read(uint64_t h, int64_t off, sl_u8 dst);
 #else
 #define GS_SIMD_BMI2_BASE sw
 #endif
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define GS_HAS_X86_TIERB 0
+#define GS_HAS_WASM_SIMD128 1
+#define GS_SIMD_HW_MODE sw
+#define GS_SIMD_AVX2_BASE hw
+#define GS_SIMD_PCLMUL_BASE sw
+#define GS_SIMD_BMI2_BASE sw
 #else
 #define GS_HAS_X86_TIERB 0
+#define GS_HAS_WASM_SIMD128 0
 #define GS_SIMD_HW_MODE sw
 #define GS_SIMD_AVX2_BASE sw
 #define GS_SIMD_PCLMUL_BASE sw
@@ -826,6 +837,11 @@ static GS_INLINE void gs_v32_copy(const void *src, void *dst) { memcpy(dst, src,
 
 /* --- Scalar GF(2) carryless multiply (clmul64) & BMI2 pext/pdep --- */
 static GS_INLINE uint64_t gs_clmul64_sw(uint64_t a, uint64_t b) {
+    if (b == ~0ULL) {
+        a ^= a << 1; a ^= a << 2; a ^= a << 4;
+        a ^= a << 8; a ^= a << 16; a ^= a << 32;
+        return a;
+    }
     uint64_t r = 0;
     for (int i = 0; i < 64; i++) {
         if ((b >> i) & 1ULL) r ^= (a << i);
@@ -1277,6 +1293,144 @@ static GS_TGT_AVX2 GS_INLINE void gs_v32_blendv_64_hw(const void *a, const void 
                                                      _mm256_loadu_pd((const double *)b),
                                                      _mm256_loadu_pd((const double *)mask)));
 }
+#elif GS_HAS_WASM_SIMD128
+/* Stage 37A-4 W2: Deterministic Baseline WebAssembly SIMD128 (`v128`) Backend.
+   Bit-exact parity with x86_64 AVX2 & scalar across all 37 `vsimd` ops:
+   - `pshufb`: masks idx with 0x8F before `wasm_i8x16_swizzle` (matches x86 mod-16 wrap for 16..127!).
+   - `min/max f32/f64`: uses `wasm_f32x4_pmin(b, a)` / `pmax(b, a)` for exact `a < b ? a : b` NaN parity. */
+#define GS_W2_BIN(fn, op) \
+    static GS_INLINE void fn(const void *a, const void *b, void *out) { \
+        const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b; \
+        uint8_t *po = (uint8_t *)out; \
+        wasm_v128_store(po, op(wasm_v128_load(pa), wasm_v128_load(pb))); \
+        wasm_v128_store(po + 16, op(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16))); \
+    }
+
+static GS_INLINE void gs_v16_pshufb_hw(const void *tbl, const void *idx, void *out) {
+    v128_t vt = wasm_v128_load(tbl);
+    v128_t vi = wasm_v128_and(wasm_v128_load(idx), wasm_i8x16_splat((int8_t)0x8F));
+    wasm_v128_store(out, wasm_i8x16_swizzle(vt, vi));
+}
+static GS_INLINE void gs_v32_pshufb_hw(const void *tbl, const void *idx, void *out) {
+    const uint8_t *pt = (const uint8_t *)tbl, *pi = (const uint8_t *)idx;
+    uint8_t *po = (uint8_t *)out;
+    v128_t m = wasm_i8x16_splat((int8_t)0x8F);
+    wasm_v128_store(po, wasm_i8x16_swizzle(wasm_v128_load(pt), wasm_v128_and(wasm_v128_load(pi), m)));
+    wasm_v128_store(po + 16, wasm_i8x16_swizzle(wasm_v128_load(pt + 16), wasm_v128_and(wasm_v128_load(pi + 16), m)));
+}
+static GS_INLINE void gs_v16_cmpeq_u8_hw(const void *a, const void *b, void *out) {
+    wasm_v128_store(out, wasm_i8x16_eq(wasm_v128_load(a), wasm_v128_load(b)));
+}
+GS_W2_BIN(gs_v32_cmpeq_u8_hw, wasm_i8x16_eq)
+static GS_INLINE uint32_t gs_v16_movemask_u8_hw(const void *a) {
+    return (uint32_t)wasm_i8x16_bitmask(wasm_v128_load(a));
+}
+static GS_INLINE uint32_t gs_v32_movemask_u8_hw(const void *a) {
+    const uint8_t *p = (const uint8_t *)a;
+    return (uint32_t)wasm_i8x16_bitmask(wasm_v128_load(p)) |
+           ((uint32_t)wasm_i8x16_bitmask(wasm_v128_load(p + 16)) << 16);
+}
+GS_W2_BIN(gs_v32_min_u8_hw, wasm_u8x16_min)
+GS_W2_BIN(gs_v32_max_u8_hw, wasm_u8x16_max)
+static GS_INLINE void gs_v32_store_nt_hw(void *dst, const void *src) { memcpy(dst, src, 32); }
+GS_W2_BIN(gs_v32_cmpeq_u32_hw, wasm_i32x4_eq)
+GS_W2_BIN(gs_v32_cmpgt_i32_hw, wasm_i32x4_gt)
+GS_W2_BIN(gs_v32_cmpgt_u32_hw, wasm_u32x4_gt)
+GS_W2_BIN(gs_v32_min_u32_hw, wasm_u32x4_min)
+GS_W2_BIN(gs_v32_max_u32_hw, wasm_u32x4_max)
+GS_W2_BIN(gs_v32_min_i32_hw, wasm_i32x4_min)
+GS_W2_BIN(gs_v32_max_i32_hw, wasm_i32x4_max)
+static GS_INLINE void gs_v32_permd_u32_hw(const void *src, const void *idx, void *out) {
+    gs_v32_permd_u32_sw(src, idx, out);
+}
+static GS_INLINE void gs_v32_pmovzxbd_hw(const void *src8, void *out) {
+    uint64_t raw = 0;
+    memcpy(&raw, src8, 8);
+    v128_t u16s = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&raw));
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_u32x4_extend_low_u16x8(u16s));
+    wasm_v128_store(po + 16, wasm_u32x4_extend_high_u16x8(u16s));
+}
+static GS_INLINE uint32_t gs_v32_movemask_32_hw(const void *a) {
+    const uint8_t *p = (const uint8_t *)a;
+    return (uint32_t)wasm_i32x4_bitmask(wasm_v128_load(p)) |
+           ((uint32_t)wasm_i32x4_bitmask(wasm_v128_load(p + 16)) << 4);
+}
+GS_W2_BIN(gs_v32_cmplt_f32_hw, wasm_f32x4_lt)
+GS_W2_BIN(gs_v32_cmple_f32_hw, wasm_f32x4_le)
+GS_W2_BIN(gs_v32_cmpeq_f32_hw, wasm_f32x4_eq)
+static GS_INLINE void gs_v32_min_f32_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_f32x4_pmin(wasm_v128_load(pb), wasm_v128_load(pa)));
+    wasm_v128_store(po + 16, wasm_f32x4_pmin(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+}
+static GS_INLINE void gs_v32_max_f32_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_f32x4_pmax(wasm_v128_load(pb), wasm_v128_load(pa)));
+    wasm_v128_store(po + 16, wasm_f32x4_pmax(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+}
+static GS_INLINE void gs_v32_blendv_32_hw(const void *a, const void *b, const void *mask, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pm = (const uint8_t *)mask;
+    uint8_t *po = (uint8_t *)out;
+    v128_t m0 = wasm_i32x4_shr(wasm_v128_load(pm), 31);
+    v128_t m1 = wasm_i32x4_shr(wasm_v128_load(pm + 16), 31);
+    wasm_v128_store(po, wasm_v128_bitselect(wasm_v128_load(pb), wasm_v128_load(pa), m0));
+    wasm_v128_store(po + 16, wasm_v128_bitselect(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16), m1));
+}
+GS_W2_BIN(gs_v32_cmpeq_u64_hw, wasm_i64x2_eq)
+GS_W2_BIN(gs_v32_cmpgt_i64_hw, wasm_i64x2_gt)
+static GS_INLINE v128_t gs_w_gt_u64(v128_t a, v128_t b) {
+    v128_t bias = wasm_i64x2_splat((int64_t)0x8000000000000000ULL);
+    return wasm_i64x2_gt(wasm_v128_xor(a, bias), wasm_v128_xor(b, bias));
+}
+GS_W2_BIN(gs_v32_cmpgt_u64_hw, gs_w_gt_u64)
+static GS_INLINE void gs_v32_min_u64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    v128_t a0 = wasm_v128_load(pa), b0 = wasm_v128_load(pb);
+    v128_t a1 = wasm_v128_load(pa + 16), b1 = wasm_v128_load(pb + 16);
+    wasm_v128_store(po, wasm_v128_bitselect(a0, b0, gs_w_gt_u64(b0, a0)));
+    wasm_v128_store(po + 16, wasm_v128_bitselect(a1, b1, gs_w_gt_u64(b1, a1)));
+}
+static GS_INLINE void gs_v32_max_u64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    v128_t a0 = wasm_v128_load(pa), b0 = wasm_v128_load(pb);
+    v128_t a1 = wasm_v128_load(pa + 16), b1 = wasm_v128_load(pb + 16);
+    wasm_v128_store(po, wasm_v128_bitselect(a0, b0, gs_w_gt_u64(a0, b0)));
+    wasm_v128_store(po + 16, wasm_v128_bitselect(a1, b1, gs_w_gt_u64(a1, b1)));
+}
+static GS_INLINE uint32_t gs_v32_movemask_64_hw(const void *a) {
+    const uint8_t *p = (const uint8_t *)a;
+    return (uint32_t)wasm_i64x2_bitmask(wasm_v128_load(p)) |
+           ((uint32_t)wasm_i64x2_bitmask(wasm_v128_load(p + 16)) << 2);
+}
+GS_W2_BIN(gs_v32_cmplt_f64_hw, wasm_f64x2_lt)
+GS_W2_BIN(gs_v32_cmple_f64_hw, wasm_f64x2_le)
+GS_W2_BIN(gs_v32_cmpeq_f64_hw, wasm_f64x2_eq)
+static GS_INLINE void gs_v32_min_f64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_f64x2_pmin(wasm_v128_load(pb), wasm_v128_load(pa)));
+    wasm_v128_store(po + 16, wasm_f64x2_pmin(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+}
+static GS_INLINE void gs_v32_max_f64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_f64x2_pmax(wasm_v128_load(pb), wasm_v128_load(pa)));
+    wasm_v128_store(po + 16, wasm_f64x2_pmax(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+}
+static GS_INLINE void gs_v32_blendv_64_hw(const void *a, const void *b, const void *mask, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pm = (const uint8_t *)mask;
+    uint8_t *po = (uint8_t *)out;
+    v128_t m0 = wasm_i64x2_shr(wasm_v128_load(pm), 63);
+    v128_t m1 = wasm_i64x2_shr(wasm_v128_load(pm + 16), 63);
+    wasm_v128_store(po, wasm_v128_bitselect(wasm_v128_load(pb), wasm_v128_load(pa), m0));
+    wasm_v128_store(po + 16, wasm_v128_bitselect(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16), m1));
+}
+#undef GS_W2_BIN
 #endif
 
 #define gs_v16_pshufb(t, i, o) GS_SIMD_CAT(gs_v16_pshufb_, GS_SIMD_AVX2_MODE)((t), (i), (o))

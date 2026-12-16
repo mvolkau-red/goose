@@ -105,6 +105,7 @@ struct Builder {
 
     const string &TargetOs() const { return opts.target.os; }
     const string &TargetArch() const { return opts.target.arch; }
+    bool IsWasm() const { return TargetArch() == "wasm32" || TargetArch() == "wasm64"; }
 
     bool IsGcc() const { return tc.style != "msvc" && (tc.name == "gcc" || tc.name == "cc"); }
     bool IsClangCl() const { return tc.style == "msvc" && tc.name == "clang-cl"; }
@@ -117,6 +118,8 @@ struct Builder {
             if (!opts.pgo_gen.empty()) Append(tag, "-pgog_", Hex8(opts.pgo_gen));
             if (!opts.pgo_use.empty())
                 Append(tag, "-pgou_", opts.pgo_use_hash.empty() ? Hex8(opts.pgo_use) : opts.pgo_use_hash);
+        } else if (IsWasm() && !opts.cpu.empty()) {
+            Append(tag, "-cpu_", opts.cpu);
         }
         if (include_pic && (opts.shared || opts.staticlib)) tag += "-pic";
         return tag;
@@ -164,13 +167,15 @@ struct Builder {
                 if (IsGcc()) f.push_back("-falign-loops=32");
                 f.push_back("-falign-functions=32");
             }
-            if (!opts.cpu.empty()) {
-                f.push_back(cat(TargetArch() == "aarch64" ? "-mcpu=" : "-march=", opts.cpu));
-            } else if (TargetArch() == "x86_64" && tc.name != "zig") {
-                bool hasarch = false;
-                for (auto &c : tc.cflags)
-                    if (c.rfind("-march=", 0) == 0 || c.rfind("-mcpu=", 0) == 0) hasarch = true;
-                if (!hasarch) f.push_back("-march=x86-64-v2");
+            if (!IsWasm()) {
+                if (!opts.cpu.empty()) {
+                    f.push_back(cat(TargetArch() == "aarch64" ? "-mcpu=" : "-march=", opts.cpu));
+                } else if (TargetArch() == "x86_64" && tc.name != "zig") {
+                    bool hasarch = false;
+                    for (auto &c : tc.cflags)
+                        if (c.rfind("-march=", 0) == 0 || c.rfind("-mcpu=", 0) == 0) hasarch = true;
+                    if (!hasarch) f.push_back("-march=x86-64-v2");
+                }
             }
             if (!opts.lto.empty()) {
                 if (opts.lto == "thin") f.push_back(IsGcc() ? "-flto=auto" : "-flto=thin");
@@ -189,7 +194,18 @@ struct Builder {
                 }
             }
         }
-        if ((opts.shared || opts.staticlib) && tc.style != "msvc" && TargetOs() != "windows") f.push_back("-fPIC");
+        if ((opts.shared || opts.staticlib) && tc.style != "msvc" && TargetOs() != "windows" && !IsWasm())
+            f.push_back("-fPIC");
+        if (IsWasm()) {
+            f.push_back("-ffunction-sections");
+            f.push_back("-fdata-sections");
+            if (opts.cpu == "relaxed-simd") {
+                f.push_back("-msimd128");
+                f.push_back("-mrelaxed-simd");
+            } else if (opts.cpu != "no-simd") {
+                f.push_back("-msimd128");
+            }
+        }
         if (with_remarks && opts.opt_remarks && tc.name != "tcc") {
             if (tc.style != "msvc") {
                 if (IsGcc()) {
@@ -498,7 +514,17 @@ struct Builder {
             if (!tc.ldflag.empty() && !(!opts.lto.empty() && (IsGcc() || tc.ldflag == "-fuse-ld=wild")))
                 argv.push_back(tc.ldflag);
             if (TargetOs() == "linux" && opts.fast) argv.push_back("-Wl,--no-eh-frame-hdr");
-            if (opts.shared) {
+            if (IsWasm()) {
+                // Raise C shadow stack to 1 MiB (and place below .data/.bss on toolchains supporting --stack-first).
+                if (tc.name == "zig") argv.push_back("-Wl,-z,stack-size=1048576");
+                else argv.push_back("-Wl,-z,stack-size=1048576,--stack-first");
+                argv.push_back("-Wl,--gc-sections");
+                if (opts.release && !opts.debug) argv.push_back("-Wl,--strip-all");
+                if (opts.shared) {
+                    if (opts.target.abi == "freestanding") argv.push_back("-Wl,--no-entry");
+                    else argv.push_back("-mexec-model=reactor");
+                }
+            } else if (opts.shared) {
                 argv.push_back("-shared");
                 if (TargetOs() == "linux") {
                     argv.push_back("-Xlinker");
@@ -583,6 +609,7 @@ inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, c
         if (opts.shared) {
             if (tos == "windows") exe = cat(DirOf(rootfile), stem, ".dll");
             else if (tos == "macos") exe = cat(DirOf(rootfile), "lib", stem, ".dylib");
+            else if (tos == "wasi") exe = cat(DirOf(rootfile), stem, ".wasm");
             else exe = cat(DirOf(rootfile), "lib", stem, ".so");
         } else if (opts.staticlib) {
             if (tos == "windows") exe = cat(DirOf(rootfile), stem, ".lib");

@@ -145,9 +145,18 @@ R"GSRT(/* Configuration; all overridable from the compile command line. */
 #ifndef GS_MAX_STACKS
 #define GS_MAX_STACKS 1024
 #endif
+#ifndef GS_GROW_CHECK
+#if defined(__wasm__) || defined(__wasi__)
+#define GS_GROW_CHECK 1
+#else
+#define GS_GROW_CHECK 0
+#endif
+#endif
 #ifndef GS_STACK_RESERVE
-#if defined(__wasi__) || defined(__wasm__)
-#define GS_STACK_RESERVE (4ull << 20)     /* Fixed partition per stack on WASI (wasm32). */
+#if defined(__wasm64__)
+#define GS_STACK_RESERVE (4ull << 20)     /* Initial partition per stack on wasm64. */
+#elif defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_RESERVE (256ull << 10)   /* Compact 256 KiB partition on wasm32 (tail grows in-place!). */
 #else
 #define GS_STACK_RESERVE (2048ull << 20)  /* Address space reserved per stack. */
 #endif
@@ -1082,7 +1091,45 @@ R"GSRT(/* ----------------------------------------------------------------------
 )GSRT"
 R"GSRT(typedef struct {
     uint8_t *top;
+#if GS_GROW_CHECK
+    uint8_t *lim;
+#endif
 } gs_stack;
+
+)GSRT"
+R"GSRT(GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#if GS_GROW_CHECK
+#define GS_RESERVE(stk, top, n) \
+    do { \
+        uint64_t gs_n_ = (uint64_t)(n); \
+        uintptr_t gs_t_ = (uintptr_t)(top); \
+        uintptr_t gs_l_ = (uintptr_t)(stk)->lim; \
+        if (GS_UNLIKELY(gs_t_ > gs_l_ || gs_n_ > (uint64_t)(gs_l_ - gs_t_))) \
+            gs_grow_or_overflow((stk), (top), gs_n_); \
+    } while (0)
+#define GS_RESERVE_MUL(stk, top, cnt, esz) \
+    do { \
+        uint64_t gs_c_ = (uint64_t)(cnt); \
+        uint64_t gs_e_ = (uint64_t)(esz); \
+        uintptr_t gs_t_ = (uintptr_t)(top); \
+        uintptr_t gs_l_ = (uintptr_t)(stk)->lim; \
+        if (GS_UNLIKELY(gs_t_ > gs_l_ || (gs_e_ != 0 && gs_c_ > (uint64_t)(gs_l_ - gs_t_) / gs_e_))) { \
+            if (gs_e_ != 0 && gs_c_ > UINT64_MAX / gs_e_) gs_stack_overflow((top)); \
+            gs_grow_or_overflow((stk), (top), gs_c_ * gs_e_); \
+        } \
+    } while (0)
+#define GS_COLS_CHECK(base, ncols, new_len) \
+    do { \
+        int64_t gs_cap_ = 0; \
+        memcpy(&gs_cap_, (const uint8_t *)(base) - 8 * (int64_t)(ncols), 8); \
+        if (GS_UNLIKELY((int64_t)(new_len) > gs_cap_ || (int64_t)(new_len) < 0)) \
+            gs_stack_overflow((base)); \
+    } while (0)
+#else
+#define GS_RESERVE(stk, top, n)             ((void)0)
+#define GS_RESERVE_MUL(stk, top, cnt, esz)  ((void)0)
+#define GS_COLS_CHECK(base, ncols, new_len) ((void)0)
+#endif
 
 )GSRT"
 R"GSRT(/* The program defines what goose.h gives C compiled on its own (gs_stack
@@ -1107,6 +1154,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
                         uint64_t budget, int64_t mainregions, int64_t workerregions);
 /* A fresh region, registered to the calling thread program. */
 GS_API uint8_t *gs_reserve_region(gs_stack *stack);
+GS_API void gs_wasm_promote_tail(gs_stack *stack);
 /* The calling thread program's stack use, on stderr (GS_STACK_STATS):
    `stacks` is how many of its indexed data stacks exist. */
 GS_API void gs_stack_stats(int64_t stacks);
@@ -1372,7 +1420,13 @@ R"GSRT(/* The calling thread program's block of n stacks, each with its region:
 static void gs_stack_block(int64_t n) {
     gs_stks = (gs_stack *)gs_aligned_calloc((size_t)(n > 0 ? n : 1) * sizeof(gs_stack));
     if (!gs_stks) gs_panic("out of memory allocating stack block");
+#if GS_GROW_CHECK && (defined(__wasm__) || defined(__wasi__))
+    /* Place primary stack GS(0) last in linear memory so it sits at mem_end
+       and grows seamlessly in-place via `memory.grow` with zero copying. */
+    for (int64_t i = n - 1; i >= 0; i--) gs_stack_init(&gs_stks[i]);
+#else
     for (int64_t i = 0; i < n; i++) gs_stack_init(&gs_stks[i]);
+#endif
     gs_nstks = n;
 }
 
@@ -1440,16 +1494,17 @@ R"GSRT(#define GS_SPAN_NODE 512
 )GSRT"
 R"GSRT(/* Where a run of cnt elements goes in a pool of len elements, taken off the
    freelist: for alloc_slice, and for a slice realloc_slice moves. */
-GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                              int64_t cnt);
+GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                              int64_t len, int64_t cnt);
 /* realloc_slice growing the non-empty slice [idx, idx + ol), which does not
    end the array, to cnt elements: where it starts now. The caller copies
    the elements where that moved. */
-GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                               int64_t idx, int64_t ol, int64_t cnt);
+GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                               int64_t len, int64_t idx, int64_t ol, int64_t cnt);
 /* free_slice, and what realloc_slice lets go of: [idx, idx + cnt) back on
    the freelist. */
-GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, int64_t idx, int64_t cnt);
+GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                          int64_t idx, int64_t cnt);
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
@@ -2080,7 +2135,7 @@ static size_t gs_overflow_text(char *buf, const gs_region *r) {
 R"GSRT(GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
     for (long i = 0; i < gs_nregions; i++) {
         const gs_region *r = &gs_regions[i];
-        if ((uintptr_t)at - (uintptr_t)r->base < r->size) {
+        if ((uintptr_t)at - (uintptr_t)r->base <= r->size) {
             char msg[GS_OVERFLOW_TEXT];
             fwrite(msg, 1, gs_overflow_text(msg, r), stderr);
             gs_end(1);
@@ -2269,6 +2324,11 @@ R"GSRT(#elif defined(__wasi__) || defined(__wasm__)
 R"GSRT(static size_t gs_page_size = 65536;
 
 )GSRT"
+R"GSRT(typedef struct { uint8_t *base; size_t size; } gs_wasm_free_reg;
+static gs_wasm_free_reg gs_wasm_freelist[128];
+static int gs_wasm_nfree = 0;
+
+)GSRT"
 R"GSRT(static size_t gs_os_page_size(void) { return 65536; }
 static void gs_regions_init(void) { gs_page_size = 65536; }
 static void gs_native_stack_init(void) {}
@@ -2276,14 +2336,40 @@ static void gs_native_stack_free(void) {}
 static void gs_fault_uninstall(void) {}
 
 )GSRT"
-R"GSRT(static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+R"GSRT(/* Contiguous zero-copy linear-memory allocation via WASM `memory.grow`:
+   WASM spec guarantees fresh pages are zero-initialized with zero startup fill loop! */
+static uint8_t *gs_os_reserve(size_t usable, size_t size) {
     (void)usable;
-    return (uint8_t *)calloc(1, size);
+    if (size > SIZE_MAX - 65535u) return NULL;
+    size_t pages = (size + 65535u) / 65536u;
+    if (pages == 0) pages = 1;
+    size_t bytes = pages * 65536u;
+    for (int i = 0; i < gs_wasm_nfree; i++) {
+        if (gs_wasm_freelist[i].size >= bytes) {
+            uint8_t *p = gs_wasm_freelist[i].base;
+            if (gs_wasm_freelist[i].size > bytes) {
+                gs_wasm_freelist[i].base += bytes;
+                gs_wasm_freelist[i].size -= bytes;
+            } else {
+                gs_wasm_freelist[i] = gs_wasm_freelist[--gs_wasm_nfree];
+            }
+            memset(p, 0, bytes);
+            return p;
+        }
+    }
+    size_t prev = (size_t)__builtin_wasm_memory_grow(0, pages);
+    if (prev == (size_t)-1) return NULL;
+    if (sizeof(uintptr_t) == 4 && prev + pages >= 65536u) return NULL;
+    return (uint8_t *)(prev * 65536u);
 }
 
 )GSRT"
 R"GSRT(static void gs_release_region(const gs_region *r) {
-    free(r->base);
+    if (r->base && gs_wasm_nfree < 128) {
+        gs_wasm_freelist[gs_wasm_nfree].base = r->base;
+        gs_wasm_freelist[gs_wasm_nfree].size = r->size;
+        gs_wasm_nfree++;
+    }
 }
 
 )GSRT"
@@ -2514,7 +2600,112 @@ R"GSRT(static GS_NORETURN void gs_end(int code) {
 
 )GSRT"
 R"GSRT(/* The smallest a region gets before a refusal is fatal. */
+#if GS_GROW_CHECK
+#define GS_REGION_MIN (64u << 10)
+#else
 #define GS_REGION_MIN (1u << 20)
+#endif
+
+)GSRT"
+R"GSRT(#if GS_GROW_CHECK
+/* Open-end in-place tail growth on WebAssembly (`memory.grow` with 0 copying/relocation);
+   middle partitions and native torture builds fail closed via `gs_stack_overflow`. */
+GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+#if defined(__wasm__) || defined(__wasi__)
+    size_t cur_pages = (size_t)__builtin_wasm_memory_size(0);
+    uint64_t mem_end = (uint64_t)cur_pages * 65536ull;
+    uintptr_t t_addr = (uintptr_t)top;
+    uintptr_t l_addr = (uintptr_t)stk->lim;
+    if ((uint64_t)l_addr == mem_end && t_addr <= l_addr) {
+        uint64_t avail = (uint64_t)(l_addr - t_addr);
+        if (need <= avail) return;
+        uint64_t deficit = need - avail;
+        uint64_t cur_span = 0;
+        gs_region *reg = NULL;
+        for (long i = 0; i < gs_nregions; i++) {
+            if (gs_regions[i].stack == stk) {
+                reg = &gs_regions[i];
+                cur_span = (uint64_t)reg->usable;
+                break;
+            }
+        }
+        /* Amortize growth (at least +256 KiB or doubling current span, capped at +64 MiB step). */
+        uint64_t extra = deficit;
+        uint64_t min_step = cur_span > (256ull << 10) ? cur_span : (256ull << 10);
+        if (min_step > (64ull << 20)) min_step = (64ull << 20);
+        if (extra < min_step) extra = min_step;
+        uint64_t max_add = (uint64_t)UINTPTR_MAX - (uint64_t)l_addr;
+        if (deficit > max_add) gs_stack_overflow(top);
+        if (extra > max_add) extra = deficit;
+        size_t pages = (size_t)((extra + 65535ull) / 65536ull);
+        if ((uint64_t)pages * 65536ull > max_add) pages = (size_t)(max_add / 65536ull);
+        if (pages == 0 || (uint64_t)pages * 65536ull < deficit) gs_stack_overflow(top);
+        size_t prev = (size_t)__builtin_wasm_memory_grow(0, pages);
+        if (prev == (size_t)-1) {
+            /* Retry with exact minimum pages needed before giving up. */
+            pages = (size_t)((deficit + 65535ull) / 65536ull);
+            if ((uint64_t)pages * 65536ull > max_add) gs_stack_overflow(top);
+            prev = (size_t)__builtin_wasm_memory_grow(0, pages);
+            if (prev == (size_t)-1) gs_stack_overflow(top);
+        }
+        size_t added = pages * 65536u;
+        stk->lim += added;
+        if (reg) {
+            reg->usable += added;
+            reg->size += added;
+        }
+        return;
+    }
+#else
+    (void)stk;
+    (void)need;
+#endif
+    gs_stack_overflow(top);
+}
+#else
+/* Exported for jit_symbols.inc scanner and mixed-TU `-DGS_GROW_CHECK=1` builds. */
+GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+    (void)stk;
+    (void)need;
+    gs_stack_overflow(top);
+}
+#endif
+
+)GSRT"
+R"GSRT(/* On WASM, if `gs_init_globals` allocated global stacks after `GS(0)` and `GS(0)` is
+   still empty, relocate `GS(0)`'s empty region to `mem_end` so `GS(0)` keeps open-end
+   in-place growth while recycling its initial partition onto `gs_wasm_freelist`. */
+GS_API void gs_wasm_promote_tail(gs_stack *stack) {
+#if GS_GROW_CHECK && (defined(__wasm__) || defined(__wasi__))
+    if (!stack) return;
+    uint64_t mem_end = (uint64_t)(size_t)__builtin_wasm_memory_size(0) * 65536ull;
+    if ((uint64_t)(uintptr_t)stack->lim == mem_end) return;
+    for (long i = 0; i < gs_nregions; i++) {
+        gs_region *r = &gs_regions[i];
+        if (r->stack != stack) continue;
+        size_t pad = (size_t)(i % (4096 / 64)) * 64u;
+        if (stack->top != r->base + pad) return;
+        size_t usable = r->usable;
+        size_t pages = (usable + 65535u) / 65536u;
+        if (pages == 0) pages = 1;
+        size_t prev = (size_t)__builtin_wasm_memory_grow(0, pages);
+        if (prev == (size_t)-1 || (sizeof(uintptr_t) == 4 && prev + pages >= 65536u)) return;
+        gs_release_region(r);
+        uint8_t *p = (uint8_t *)(prev * 65536u);
+        size_t bytes = pages * 65536u;
+        r->base = p;
+        r->usable = bytes;
+        r->size = bytes;
+        r->committed = p;
+        r->colsn = 0;
+        stack->lim = p + bytes;
+        stack->top = p + pad;
+        return;
+    }
+#else
+    (void)stack;
+#endif
+}
 
 )GSRT"
 R"GSRT(/* A region of the size new ones currently get. Where the platform refuses
@@ -2545,6 +2736,9 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
     gs_regions[i].stack = stack;
     gs_regions[i].committed = p;
     gs_regions[i].colsn = 0;
+#if GS_GROW_CHECK
+    stack->lim = p + usable;
+#endif
     gs_nregions = i + 1;  /* Publish only the initialized entry. */
 
 )GSRT"
@@ -2583,7 +2777,7 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int wri
     uint8_t *e = NULL;
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
-        if (at >= r->base && at < r->base + r->usable) {
+        if (at >= r->base && at <= r->base + r->usable) {
             reg = r;
             e = r->base + r->usable;
             if (write) { r->colsat = at; r->colsn = n; r->colssz = sz; }
@@ -2593,7 +2787,12 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int wri
     if (!e || n < 1 || n > GS_MAX_COLS) gs_panic("column array on a stack outside any region");
     int64_t total = 0;
     for (int64_t k = 0; k < n; k++) total += sz[k];
-    int64_t slack = n * (4096 + 8);
+#if defined(__wasm__) || defined(__wasi__)
+    /* Compact 128B column alignment on WASM (no 4K cache-aliasing gap needed). */
+    int64_t slack = n * (128 + 8) + 8;
+#else
+    int64_t slack = n * (4096 + 8) + 8;
+#endif
     if (e - at <= slack + total) gs_stack_overflow(at);
     /* A multiple of 128 rows, so every column starts 128-byte aligned
        (even 1-byte columns; the region's end is page-aligned and step is a
@@ -2601,8 +2800,15 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int wri
     int64_t rows = (int64_t)((e - at) - slack) / total & ~(int64_t)127;
     if (!rows) gs_stack_overflow(at);
     uint8_t *c[GS_MAX_COLS];
-    uintptr_t step = (uintptr_t)(4096 / n) & ~(uintptr_t)127, rlast = 0;
     uint8_t *pos = (uint8_t *)((uintptr_t)e & ~(uintptr_t)127);
+#if defined(__wasm__) || defined(__wasi__)
+    for (int64_t k = n - 1; k >= 0; k--) {
+        pos -= rows * sz[k];
+        pos = (uint8_t *)((uintptr_t)pos & ~(uintptr_t)127);
+        c[k] = pos;
+    }
+#else
+    uintptr_t step = (uintptr_t)(4096 / n) & ~(uintptr_t)127, rlast = 0;
     for (int64_t k = n - 1; k >= 0; k--) {
         pos -= rows * sz[k];
         if (k == n - 1) {
@@ -2613,8 +2819,10 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int wri
         }
         c[k] = pos;
     }
+#endif
     if (write) {
         for (int64_t k = 1; k < n; k++) memcpy(c[0] - 8 * k, &c[k], sizeof(uint8_t *));
+        memcpy(c[0] - 8 * n, &rows, sizeof(int64_t));
         reg->colsbase = c[0];
     }
     return c[0];
@@ -2627,7 +2835,12 @@ R"GSRT(/* The soa arrays live while a call that can reach gs_trim_memory runs:
    trim finds how many rows each array has. A header it reads is checked
    against the region it claims to be placed in, and the longest of those
    that agree counts, so a note left by a frame that unwound is harmless. */
-typedef struct { uint8_t *base; int64_t len; } gs_colhdr; /* A gs_rhdr. */
+#pragma pack(push, 1)
+typedef struct { uint8_t *base; int64_t len; } gs_colhdr; /* Matches packed gs_rhdr on 32- & 64-bit targets. */
+#pragma pack(pop)
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__TINYC__)
+_Static_assert(sizeof(gs_colhdr) == sizeof(uint8_t *) + sizeof(int64_t), "gs_colhdr must match packed gs_rhdr");
+#endif
 typedef struct { const gs_colhdr *h; } gs_colnote;
 #define GS_MAX_COLNOTES 256
 static GS_TLS gs_colnote gs_colnotes[GS_MAX_COLNOTES];
@@ -2774,6 +2987,7 @@ typedef struct {
     uint8_t *base;
     int64_t *n;
     uint8_t **top;
+    gs_stack *stk;
     int64_t h, node[GS_SPAN_DEPTH], pos[GS_SPAN_DEPTH];
 } gs_sppath;
 
@@ -2789,6 +3003,7 @@ R"GSRT(static int64_t gs_sp_newnode(gs_sppath *p) {
         GS_SPHEAD(p)->chain = GS_SPLEAF(p, i)->link;
         return i;
     }
+    GS_RESERVE(p->stk, *p->top, GS_SPAN_NODE);
     *p->top += GS_SPAN_NODE;
     return (*p->n)++;
 }
@@ -3057,8 +3272,8 @@ R"GSRT(/* The front of the first span holding cnt, in index order, else the end 
    caller grows the array to the returned index plus cnt. First fit rather
    than best: in index order it packs runs toward the start and leaves the
    end free. */
-GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                              int64_t cnt) {
+GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                              int64_t len, int64_t cnt) {
     gs_sppath p;
     int64_t l, i, k = 0, j, m, c, now, idx, before[GS_SPAN_DEPTH];
     gs_spleaf *lf = NULL;
@@ -3066,6 +3281,7 @@ GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, int64_t 
     p.base = base;
     p.n = n;
     p.top = top;
+    p.stk = stk;
     p.h = GS_SPHEAD(&p)->height;
     i = GS_SPHEAD(&p)->root;
     /* Down the first entry at each level whose largest count holds cnt,
@@ -3175,6 +3391,7 @@ R"GSRT(static void gs_sp_near(gs_sppath *p, gs_sppath *q, int64_t idx, int64_t e
     q->base = p->base;
     q->n = p->n;
     q->top = p->top;
+    q->stk = p->stk;
     q->h = p->h;
     memcpy(q->node, p->node, (size_t)(l + 1) * 8);
     memcpy(q->pos, p->pos, (size_t)(l + 1) * 8);
@@ -3215,14 +3432,17 @@ static void gs_sp_release(gs_sppath *p, gs_spnear *s, int64_t idx, int64_t cnt) 
 
 )GSRT"
 R"GSRT(/* Merged with the spans it touches. */
-GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, int64_t idx, int64_t cnt) {
+GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                          int64_t idx, int64_t cnt) {
     gs_sppath p, q;
     gs_spnear s;
     if (cnt <= 0) return;
     p.base = base;
     p.n = n;
     p.top = top;
+    p.stk = stk;
     if (*n == 0) {
+        GS_RESERVE(stk, base, GS_SPAN_NODE);
         gs_sphead *hd = (gs_sphead *)base;
         *n = 1;
         *top = base + GS_SPAN_NODE;
@@ -3242,18 +3462,19 @@ R"GSRT(/* In place where a free span starts where the slice ends and holds the
    places one of cnt elements. The span after the slice is the one after
    the last span before it, so one descent finds both what growth takes
    from and what the elements merge with. */
-GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                               int64_t idx, int64_t ol, int64_t cnt) {
+GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                               int64_t len, int64_t idx, int64_t ol, int64_t cnt) {
     gs_sppath p, q;
     gs_spnear s;
     int64_t end = idx + ol;
     if (*n == 0) {
-        gs_spans_free(base, n, top, idx, ol);
-        return gs_spans_alloc(base, n, top, len, cnt);
+        gs_spans_free(base, n, top, stk, idx, ol);
+        return gs_spans_alloc(base, n, top, stk, len, cnt);
     }
     p.base = base;
     p.n = n;
     p.top = top;
+    p.stk = stk;
     gs_sp_near(&p, &q, idx, end, &s);
     if (s.nl && s.nl->idx[s.nk] == end &&
         (s.nl->cnt[s.nk] >= cnt - ol || end + s.nl->cnt[s.nk] == len)) {
@@ -3261,7 +3482,7 @@ GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, int64_t
         return idx;
     }
     gs_sp_release(&p, &s, idx, ol);
-    return gs_spans_alloc(base, n, top, len, cnt);
+    return gs_spans_alloc(base, n, top, stk, len, cnt);
 }
 
 )GSRT"
@@ -6178,6 +6399,7 @@ R"GSRT(/* Appends n bytes to the u8[>..] a builder reference points at: the
    the header's count grows. */
 static void gs_bld_append(gs_rref b, const void *p, int64_t n) {
     if (n <= 0) return;
+    GS_RESERVE(b.stk, b.stk->top, n);
     memcpy(b.stk->top, p, (size_t)n);
     b.stk->top += n;
     b.hdr->len += n;
@@ -6948,6 +7170,7 @@ R"GSRT(/* Mechanical Sympathy Tier B (Stage 35A): Portable Typed SIMD Primitives
 )GSRT"
 R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 #define GS_HAS_X86_TIERB 1
+#define GS_HAS_WASM_SIMD128 0
 #define GS_SIMD_HW_MODE hw
 #if defined(__GNUC__) || defined(__clang__)
 #define GS_TGT_AVX2 __attribute__((target("avx2")))
@@ -6973,8 +7196,17 @@ R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !d
 #else
 #define GS_SIMD_BMI2_BASE sw
 #endif
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define GS_HAS_X86_TIERB 0
+#define GS_HAS_WASM_SIMD128 1
+#define GS_SIMD_HW_MODE sw
+#define GS_SIMD_AVX2_BASE hw
+#define GS_SIMD_PCLMUL_BASE sw
+#define GS_SIMD_BMI2_BASE sw
 #else
 #define GS_HAS_X86_TIERB 0
+#define GS_HAS_WASM_SIMD128 0
 #define GS_SIMD_HW_MODE sw
 #define GS_SIMD_AVX2_BASE sw
 #define GS_SIMD_PCLMUL_BASE sw
@@ -7002,6 +7234,11 @@ static GS_INLINE void gs_v32_copy(const void *src, void *dst) { memcpy(dst, src,
 )GSRT"
 R"GSRT(/* --- Scalar GF(2) carryless multiply (clmul64) & BMI2 pext/pdep --- */
 static GS_INLINE uint64_t gs_clmul64_sw(uint64_t a, uint64_t b) {
+    if (b == ~0ULL) {
+        a ^= a << 1; a ^= a << 2; a ^= a << 4;
+        a ^= a << 8; a ^= a << 16; a ^= a << 32;
+        return a;
+    }
     uint64_t r = 0;
     for (int i = 0; i < 64; i++) {
         if ((b >> i) & 1ULL) r ^= (a << i);
@@ -7458,6 +7695,145 @@ static GS_TGT_AVX2 GS_INLINE void gs_v32_blendv_64_hw(const void *a, const void 
                                                      _mm256_loadu_pd((const double *)b),
                                                      _mm256_loadu_pd((const double *)mask)));
 }
+#elif GS_HAS_WASM_SIMD128
+/* Stage 37A-4 W2: Deterministic Baseline WebAssembly SIMD128 (`v128`) Backend.
+   Bit-exact parity with x86_64 AVX2 & scalar across all 37 `vsimd` ops:
+   - `pshufb`: masks idx with 0x8F before `wasm_i8x16_swizzle` (matches x86 mod-16 wrap for 16..127!).
+   - `min/max f32/f64`: uses `wasm_f32x4_pmin(b, a)` / `pmax(b, a)` for exact `a < b ? a : b` NaN parity. */
+#define GS_W2_BIN(fn, op) \
+    static GS_INLINE void fn(const void *a, const void *b, void *out) { \
+        const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b; \
+        uint8_t *po = (uint8_t *)out; \
+        wasm_v128_store(po, op(wasm_v128_load(pa), wasm_v128_load(pb))); \
+        wasm_v128_store(po + 16, op(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16))); \
+    }
+
+)GSRT"
+R"GSRT(static GS_INLINE void gs_v16_pshufb_hw(const void *tbl, const void *idx, void *out) {
+    v128_t vt = wasm_v128_load(tbl);
+    v128_t vi = wasm_v128_and(wasm_v128_load(idx), wasm_i8x16_splat((int8_t)0x8F));
+    wasm_v128_store(out, wasm_i8x16_swizzle(vt, vi));
+}
+static GS_INLINE void gs_v32_pshufb_hw(const void *tbl, const void *idx, void *out) {
+    const uint8_t *pt = (const uint8_t *)tbl, *pi = (const uint8_t *)idx;
+    uint8_t *po = (uint8_t *)out;
+    v128_t m = wasm_i8x16_splat((int8_t)0x8F);
+    wasm_v128_store(po, wasm_i8x16_swizzle(wasm_v128_load(pt), wasm_v128_and(wasm_v128_load(pi), m)));
+    wasm_v128_store(po + 16, wasm_i8x16_swizzle(wasm_v128_load(pt + 16), wasm_v128_and(wasm_v128_load(pi + 16), m)));
+}
+static GS_INLINE void gs_v16_cmpeq_u8_hw(const void *a, const void *b, void *out) {
+    wasm_v128_store(out, wasm_i8x16_eq(wasm_v128_load(a), wasm_v128_load(b)));
+}
+GS_W2_BIN(gs_v32_cmpeq_u8_hw, wasm_i8x16_eq)
+static GS_INLINE uint32_t gs_v16_movemask_u8_hw(const void *a) {
+    return (uint32_t)wasm_i8x16_bitmask(wasm_v128_load(a));
+}
+static GS_INLINE uint32_t gs_v32_movemask_u8_hw(const void *a) {
+    const uint8_t *p = (const uint8_t *)a;
+    return (uint32_t)wasm_i8x16_bitmask(wasm_v128_load(p)) |
+           ((uint32_t)wasm_i8x16_bitmask(wasm_v128_load(p + 16)) << 16);
+}
+GS_W2_BIN(gs_v32_min_u8_hw, wasm_u8x16_min)
+GS_W2_BIN(gs_v32_max_u8_hw, wasm_u8x16_max)
+static GS_INLINE void gs_v32_store_nt_hw(void *dst, const void *src) { memcpy(dst, src, 32); }
+GS_W2_BIN(gs_v32_cmpeq_u32_hw, wasm_i32x4_eq)
+GS_W2_BIN(gs_v32_cmpgt_i32_hw, wasm_i32x4_gt)
+GS_W2_BIN(gs_v32_cmpgt_u32_hw, wasm_u32x4_gt)
+GS_W2_BIN(gs_v32_min_u32_hw, wasm_u32x4_min)
+GS_W2_BIN(gs_v32_max_u32_hw, wasm_u32x4_max)
+GS_W2_BIN(gs_v32_min_i32_hw, wasm_i32x4_min)
+GS_W2_BIN(gs_v32_max_i32_hw, wasm_i32x4_max)
+static GS_INLINE void gs_v32_permd_u32_hw(const void *src, const void *idx, void *out) {
+    gs_v32_permd_u32_sw(src, idx, out);
+}
+static GS_INLINE void gs_v32_pmovzxbd_hw(const void *src8, void *out) {
+    uint64_t raw = 0;
+    memcpy(&raw, src8, 8);
+    v128_t u16s = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&raw));
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_u32x4_extend_low_u16x8(u16s));
+    wasm_v128_store(po + 16, wasm_u32x4_extend_high_u16x8(u16s));
+}
+static GS_INLINE uint32_t gs_v32_movemask_32_hw(const void *a) {
+    const uint8_t *p = (const uint8_t *)a;
+    return (uint32_t)wasm_i32x4_bitmask(wasm_v128_load(p)) |
+           ((uint32_t)wasm_i32x4_bitmask(wasm_v128_load(p + 16)) << 4);
+}
+GS_W2_BIN(gs_v32_cmplt_f32_hw, wasm_f32x4_lt)
+GS_W2_BIN(gs_v32_cmple_f32_hw, wasm_f32x4_le)
+GS_W2_BIN(gs_v32_cmpeq_f32_hw, wasm_f32x4_eq)
+static GS_INLINE void gs_v32_min_f32_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_f32x4_pmin(wasm_v128_load(pb), wasm_v128_load(pa)));
+    wasm_v128_store(po + 16, wasm_f32x4_pmin(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+}
+static GS_INLINE void gs_v32_max_f32_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_f32x4_pmax(wasm_v128_load(pb), wasm_v128_load(pa)));
+    wasm_v128_store(po + 16, wasm_f32x4_pmax(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+}
+static GS_INLINE void gs_v32_blendv_32_hw(const void *a, const void *b, const void *mask, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pm = (const uint8_t *)mask;
+    uint8_t *po = (uint8_t *)out;
+    v128_t m0 = wasm_i32x4_shr(wasm_v128_load(pm), 31);
+    v128_t m1 = wasm_i32x4_shr(wasm_v128_load(pm + 16), 31);
+    wasm_v128_store(po, wasm_v128_bitselect(wasm_v128_load(pb), wasm_v128_load(pa), m0));
+    wasm_v128_store(po + 16, wasm_v128_bitselect(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16), m1));
+}
+GS_W2_BIN(gs_v32_cmpeq_u64_hw, wasm_i64x2_eq)
+GS_W2_BIN(gs_v32_cmpgt_i64_hw, wasm_i64x2_gt)
+static GS_INLINE v128_t gs_w_gt_u64(v128_t a, v128_t b) {
+    v128_t bias = wasm_i64x2_splat((int64_t)0x8000000000000000ULL);
+    return wasm_i64x2_gt(wasm_v128_xor(a, bias), wasm_v128_xor(b, bias));
+}
+GS_W2_BIN(gs_v32_cmpgt_u64_hw, gs_w_gt_u64)
+static GS_INLINE void gs_v32_min_u64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    v128_t a0 = wasm_v128_load(pa), b0 = wasm_v128_load(pb);
+    v128_t a1 = wasm_v128_load(pa + 16), b1 = wasm_v128_load(pb + 16);
+    wasm_v128_store(po, wasm_v128_bitselect(a0, b0, gs_w_gt_u64(b0, a0)));
+    wasm_v128_store(po + 16, wasm_v128_bitselect(a1, b1, gs_w_gt_u64(b1, a1)));
+}
+static GS_INLINE void gs_v32_max_u64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    v128_t a0 = wasm_v128_load(pa), b0 = wasm_v128_load(pb);
+    v128_t a1 = wasm_v128_load(pa + 16), b1 = wasm_v128_load(pb + 16);
+    wasm_v128_store(po, wasm_v128_bitselect(a0, b0, gs_w_gt_u64(a0, b0)));
+    wasm_v128_store(po + 16, wasm_v128_bitselect(a1, b1, gs_w_gt_u64(a1, b1)));
+}
+static GS_INLINE uint32_t gs_v32_movemask_64_hw(const void *a) {
+    const uint8_t *p = (const uint8_t *)a;
+    return (uint32_t)wasm_i64x2_bitmask(wasm_v128_load(p)) |
+           ((uint32_t)wasm_i64x2_bitmask(wasm_v128_load(p + 16)) << 2);
+}
+GS_W2_BIN(gs_v32_cmplt_f64_hw, wasm_f64x2_lt)
+GS_W2_BIN(gs_v32_cmple_f64_hw, wasm_f64x2_le)
+GS_W2_BIN(gs_v32_cmpeq_f64_hw, wasm_f64x2_eq)
+static GS_INLINE void gs_v32_min_f64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_f64x2_pmin(wasm_v128_load(pb), wasm_v128_load(pa)));
+    wasm_v128_store(po + 16, wasm_f64x2_pmin(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+}
+static GS_INLINE void gs_v32_max_f64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_f64x2_pmax(wasm_v128_load(pb), wasm_v128_load(pa)));
+    wasm_v128_store(po + 16, wasm_f64x2_pmax(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+}
+static GS_INLINE void gs_v32_blendv_64_hw(const void *a, const void *b, const void *mask, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pm = (const uint8_t *)mask;
+    uint8_t *po = (uint8_t *)out;
+    v128_t m0 = wasm_i64x2_shr(wasm_v128_load(pm), 63);
+    v128_t m1 = wasm_i64x2_shr(wasm_v128_load(pm + 16), 63);
+    wasm_v128_store(po, wasm_v128_bitselect(wasm_v128_load(pb), wasm_v128_load(pa), m0));
+    wasm_v128_store(po + 16, wasm_v128_bitselect(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16), m1));
+}
+#undef GS_W2_BIN
 #endif
 
 )GSRT"
@@ -7524,8 +7900,10 @@ R"GSRT(#include <limits.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__wasi__)
 #include <sys/random.h>
+#endif
+#if defined(__linux__)
 #include <sys/resource.h>
 #ifndef __TINYC__
 #include <sys/syscall.h>
@@ -7542,6 +7920,12 @@ R"GSRT(/* Paths are UTF-8 on every platform, and reach the C APIs NUL-terminated
    holds a NUL byte (where C would end it) or, on Windows, that is not UTF-8
    is refused: cut short or read another way, it could name another file. */
 #define GS_OS_PATH_MAX 4096
+/* Keep C shadow-stack usage tiny on WebAssembly (wasm-ld defaults to 64 KiB unless raised). */
+#if defined(__wasm__) || defined(__wasi__)
+#define GS_OS_IO_BUF 4096
+#else
+#define GS_OS_IO_BUF 65536
+#endif
 
 )GSRT"
 R"GSRT(#ifdef _WIN32
@@ -7730,7 +8114,7 @@ R"GSRT(/* Appends up to max bytes from offset. On a read error, roll back the
 static int64_t gs_os_read_stream(FILE *f, int64_t offset, int64_t max, gs_rref out) {
     int64_t len = out.hdr->len;
     uint8_t *top = out.stk->top;
-    uint8_t buf[65536];
+    uint8_t buf[GS_OS_IO_BUF];
     int64_t got = 0;
     while (got < max) {
         int64_t left = max - got;
@@ -9784,7 +10168,7 @@ GS_API uint8_t gs_os_read_line(gs_rref out) {
 )GSRT"
 R"GSRT(/* All of stdin. */
 GS_API void gs_os_read_stdin(gs_rref out) {
-    uint8_t buf[65536];
+    uint8_t buf[GS_OS_IO_BUF];
     for (;;) {
         size_t n = fread(buf, 1, sizeof buf, stdin);
         if (n == 0) break;
@@ -9795,7 +10179,7 @@ GS_API void gs_os_read_stdin(gs_rref out) {
 )GSRT"
 R"GSRT(/* Up to max bytes of stdin; false when none were left. */
 GS_API uint8_t gs_os_read_stdin_max(gs_rref out, int64_t max) {
-    uint8_t buf[65536];
+    uint8_t buf[GS_OS_IO_BUF];
     int64_t got = 0;
     while (got < max) {
         size_t want = max - got < (int64_t)sizeof buf ? (size_t)(max - got) : sizeof buf;
@@ -10636,6 +11020,7 @@ R"GSRT(typedef struct {
     uint8_t *base;
     int64_t *n;
     uint8_t **top;
+    gs_stack *stk;
     const gs_loc *at;    /* The call that a corrupt tree is reported at. */
     int64_t h, node[GS_SPAN_DEPTH], pos[GS_SPAN_DEPTH];
 } gs_spcpath;
@@ -10659,7 +11044,7 @@ R"GSRT(static GS_NORETURN void gs_spc_corrupt(const gs_spcpath *p) {
 )GSRT"
 R"GSRT(#define GS_SPSTART(p, tree, nodes, loc) \
     ((p)->hd = (gs_sphead *)(tree), (p)->base = (nodes).hdr->base, (p)->n = &(nodes).hdr->len, \
-     (p)->top = &(nodes).stk->top, (p)->at = (loc))
+     (p)->top = &(nodes).stk->top, (p)->stk = (nodes).stk, (p)->at = (loc))
 
 )GSRT"
 R"GSRT(static int64_t gs_spc_newnode(gs_spcpath *p) {
@@ -10669,6 +11054,7 @@ R"GSRT(static int64_t gs_spc_newnode(gs_spcpath *p) {
         GS_SPCHEAD(p)->chain = GS_SPLEAF(p, i)->link;
         return i;
     }
+    GS_RESERVE(p->stk, *p->top, GS_SPAN_NODE);
     i = (*p->n)++;
     memset(GS_SPLEAF(p, i), 0, GS_SPAN_NODE);
     *p->top += GS_SPAN_NODE;
@@ -11022,6 +11408,7 @@ R"GSRT(static void gs_spc_near(gs_spcpath *p, gs_spcpath *q, int64_t idx, int64_
     q->base = p->base;
     q->n = p->n;
     q->top = p->top;
+    q->stk = p->stk;
     q->at = p->at;
     q->h = p->h;
     memcpy(q->node, p->node, (size_t)(l + 1) * 8);
@@ -11068,6 +11455,7 @@ R"GSRT(GS_API void gs_slice_pool_free(gs_rref nodes, void *tree, int64_t idx, in
     GS_SPSTART(&p, tree, nodes, at);
     if (*p.n == 0) {
         /* Node 0 stays zero, the chain's end. */
+        GS_RESERVE(p.stk, p.base, GS_SPAN_NODE);
         memset(p.base, 0, GS_SPAN_NODE);
         *p.n = 1;
         *p.top = p.base + GS_SPAN_NODE;
@@ -11556,9 +11944,26 @@ R"GSRT(#include <stdint.h>
 #include <string.h>
 
 )GSRT"
+R"GSRT(#ifndef GS_GROW_CHECK
+#if defined(__wasm__) || defined(__wasi__)
+#define GS_GROW_CHECK 1
+#else
+#define GS_GROW_CHECK 0
+#endif
+#endif
+
+)GSRT"
 R"GSRT(typedef struct {
     uint8_t *top;
+#if GS_GROW_CHECK
+    uint8_t *lim;
+#endif
 } gs_stack;
+
+)GSRT"
+R"GSRT(#if GS_GROW_CHECK
+extern void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#endif
 
 )GSRT"
 R"GSRT(#pragma pack(push, 1)
@@ -11572,6 +11977,14 @@ R"GSRT(/* Appends n bytes to the u8[>..] a builder reference points at: the
    the header's count grows. */
 static inline void gs_bld_append(gs_rref b, const void *p, int64_t n) {
     if (n <= 0) return;
+#if GS_GROW_CHECK
+    {
+        uintptr_t gs_t_ = (uintptr_t)b.stk->top;
+        uintptr_t gs_l_ = (uintptr_t)b.stk->lim;
+        if (gs_t_ > gs_l_ || (uint64_t)n > (uint64_t)(gs_l_ - gs_t_))
+            gs_grow_or_overflow(b.stk, b.stk->top, (uint64_t)n);
+    }
+#endif
     memcpy(b.stk->top, p, (size_t)n);
     b.stk->top += n;
     b.hdr->len += n;

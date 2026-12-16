@@ -1129,6 +1129,11 @@ GOOSE_IMPL void CodeGen::InitGlobalStack(VarDef *d) {
     }
 }
 
+static string HostExportAttr(bool sharedlibrary, const string &sym) {
+    if (!sharedlibrary) return "";
+    return cat("#ifdef _WIN32\n__declspec(dllexport)\n#elif defined(__wasm__)\n__attribute__((export_name(\"", sym, "\")))\n#endif\n");
+}
+
 GOOSE_IMPL void CodeGen::EmitProgramInit() {
     Append(data, "static int gs_program_initialized;\n");
     // What an export's wrapper admits a call on (§7.11): 0 on a thread other
@@ -1172,6 +1177,8 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
     sort(qnames.begin(), qnames.end());
     for (auto &q : qnames) Append(code, "    gs_qinit(&", q, ");\n");
     Append(code, "    gs_entry_state = 2;\n    gs_gl = &gs_globals_main;\n    gs_init_globals(1);\n");
+    if (IsWasmTarget() && mainstacks > 0)
+        Append(code, "    gs_wasm_promote_tail(GS(0));\n");
     Append(code, "    gs_program_initialized = 1;\n}\n\n");
     // A C host starts the program here: its globals, then fn main() if there
     // is one, which may call the exports and can hold the host's own setup.
@@ -1180,13 +1187,11 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
     // faults), so that goose_init can start a program in the process again:
     // this one, or another build of it that a host reloads.
     if (library) {
-        auto hostexport = sharedlibrary
-            ? "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n" : "";
-        Append(code, hostexport, "void goose_init(int argc, char **argv) {\n"
+        Append(code, HostExportAttr(sharedlibrary, "goose_init"), "void goose_init(int argc, char **argv) {\n"
                      "    if (gs_program_initialized) return;\n"
                      "    gs_program_init(argc, argv);\n",
                      MainCall(), "    gs_entry_state = 1;\n}\n\n");
-        Append(code, hostexport, "void goose_thread_attach(void) {\n"
+        Append(code, HostExportAttr(sharedlibrary, "goose_thread_attach"), "void goose_thread_attach(void) {\n"
                      "    if (!gs_program_initialized)\n"
                      "        gs_panic(\"goose_init must be called before goose_thread_attach\");\n"
                      "    if (gs_entry_state != 0) return;\n"
@@ -1198,7 +1203,7 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
                      "    gs_entry_state = 2;\n"
                      "    gs_init_globals(0);\n"
                      "    gs_entry_state = 1;\n}\n\n");
-        Append(code, hostexport, "void goose_thread_detach(void) {\n"
+        Append(code, HostExportAttr(sharedlibrary, "goose_thread_detach"), "void goose_thread_detach(void) {\n"
                      "    if (!gs_is_attached) return;\n"
                      "    if (gs_entry_state == 2)\n"
                      "        gs_panic(\"goose_thread_detach cannot be called re-entrantly from inside Goose code\");\n"
@@ -1210,7 +1215,7 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
                      "    gs_stks = NULL;\n"
                      "    gs_nstks = 0;\n"
                      "    gs_thread_detach_rt();\n}\n\n");
-        Append(code, hostexport, "void goose_exit(void) {\n"
+        Append(code, HostExportAttr(sharedlibrary, "goose_exit"), "void goose_exit(void) {\n"
                      "    if (!gs_program_initialized) return;\n"
                      "    if (gs_is_attached)\n"
                      "        gs_panic(\"goose_exit must be called on goose_init's thread, not an attached foreign thread\");\n"
@@ -1235,8 +1240,6 @@ GOOSE_IMPL string CodeGen::MainCall() {
 }
 
 GOOSE_IMPL void CodeGen::EmitExports() {
-    auto hostexport = sharedlibrary
-        ? "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n" : "";
     auto refusal = false;
     for (auto sf : ast.functions) {
         if (!sf->isexport) continue;
@@ -1280,7 +1283,8 @@ GOOSE_IMPL void CodeGen::EmitExports() {
                          "    gs_panic(reentered);\n"
                          "}\n\n");
         }
-        Append(code, hostexport, ret, " ", sf->cname, "(", params, ") {\n"
+        auto fn_export = HostExportAttr(sharedlibrary, sf->cname);
+        Append(code, fn_export, ret, " ", sf->cname, "(", params, ") {\n"
                      "    if (gs_entry_state != 1)\n"
                      "        gs_export_refused(\"export fn ", sf->name, " was called by C that "
                      "Goose code called, before it returned; only a C host may call an export, "
