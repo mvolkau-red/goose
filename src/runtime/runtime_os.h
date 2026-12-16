@@ -26,6 +26,7 @@
 #if defined(__linux__)
 #include <sys/resource.h>
 #ifndef __TINYC__
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <linux/perf_event.h>
 #endif
@@ -3615,28 +3616,27 @@ static void gs_os_page_faults(int64_t *minflt, int64_t *majflt) {
 }
 
 #if defined(__linux__) && !defined(__TINYC__)
-static int gs_perf_open_hw(uint64_t config) {
+static int gs_perf_open_hw(uint64_t config, int group_fd) {
     struct perf_event_attr pe;
     memset(&pe, 0, sizeof(pe));
     pe.type = PERF_TYPE_HARDWARE;
     pe.size = (uint32_t)sizeof(pe);
     pe.config = config;
-    pe.disabled = 0;
+    pe.disabled = (group_fd < 0) ? 1 : 0;
     pe.exclude_kernel = 1;
     pe.exclude_hv = 1;
+    if (group_fd < 0) pe.read_format = PERF_FORMAT_GROUP;
 #ifdef PERF_FLAG_FD_CLOEXEC
     unsigned long flags = PERF_FLAG_FD_CLOEXEC;
 #else
     unsigned long flags = 0;
 #endif
-    return (int)syscall(SYS_perf_event_open, &pe, 0, -1, -1, flags);
+    return (int)syscall(SYS_perf_event_open, &pe, 0, -1, group_fd, flags);
 }
 #endif
 
-GS_API int64_t gs_pmu_begin(void) {
-    gs_pmu_ctx *ctx = (gs_pmu_ctx *)calloc(1, sizeof(gs_pmu_ctx));
-    if (!ctx) return 0;
-    gs_os_page_faults(&ctx->minflt0, &ctx->majflt0);
+static void gs_pmu_ctx_init(gs_pmu_ctx *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
 #if defined(__linux__) && !defined(__TINYC__)
     static const uint64_t cfgs[4] = {
         PERF_COUNT_HW_CPU_CYCLES,
@@ -3647,7 +3647,8 @@ GS_API int64_t gs_pmu_begin(void) {
     for (int i = 0; i < 4; i++) ctx->fds[i] = -1;
     ctx->hw_ok = 1;
     for (int i = 0; i < 4; i++) {
-        ctx->fds[i] = gs_perf_open_hw(cfgs[i]);
+        int gfd = (i == 0) ? -1 : ctx->fds[0];
+        ctx->fds[i] = gs_perf_open_hw(cfgs[i], gfd);
         if (ctx->fds[i] < 0) {
             ctx->hw_ok = 0;
             for (int j = 0; j < i; j++) {
@@ -3657,15 +3658,45 @@ GS_API int64_t gs_pmu_begin(void) {
         }
     }
 #endif
+}
+
+static void gs_pmu_ctx_destroy(gs_pmu_ctx *ctx) {
+    if (!ctx) return;
+#if defined(__linux__) && !defined(__TINYC__)
+    for (int i = 3; i >= 0; i--) {
+        if (ctx->fds[i] >= 0) { close(ctx->fds[i]); ctx->fds[i] = -1; }
+    }
+    ctx->hw_ok = 0;
+#endif
+}
+
+/* Reusable PMU group (Stage 37C-Perf): opens 1 PERF_FORMAT_GROUP leader + 3 siblings ONCE;
+   each begin/end does ioctl(RESET/ENABLE/DISABLE) + 1 atomic read() with 0 calloc / 0 FD churn! */
+GS_API int64_t gs_pmu_group_open(void) {
+    gs_pmu_ctx *ctx = (gs_pmu_ctx *)calloc(1, sizeof(gs_pmu_ctx));
+    if (!ctx) return 0;
+    gs_pmu_ctx_init(ctx);
+    return (int64_t)(uintptr_t)ctx;
+}
+
+GS_API void gs_pmu_group_begin(int64_t handle) {
+    gs_pmu_ctx *ctx = (gs_pmu_ctx *)(uintptr_t)handle;
+    if (!ctx) return;
+    gs_os_page_faults(&ctx->minflt0, &ctx->majflt0);
+#if defined(__linux__) && !defined(__TINYC__)
+    if (ctx->hw_ok && ctx->fds[0] >= 0) {
+        (void)ioctl(ctx->fds[0], PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP);
+        (void)ioctl(ctx->fds[0], PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP);
+    }
+#endif
     ctx->t0_ns = gs_os_clock_ns();
     ctx->c0 = gs_rdtscp();
-    return (int64_t)(uintptr_t)ctx;
 }
 
 /* Writes 8 int64_t little-endian values into out64 (must be >= 64 bytes):
    [0]=elapsed_ns, [1]=cycles, [2]=instructions, [3]=branch_misses,
    [4]=cache_misses, [5]=minor_faults, [6]=major_faults, [7]=hw_pmu_ok (0/1). */
-GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
+GS_API void gs_pmu_group_end(int64_t handle, sl_u8 out64) {
     uint64_t c1 = gs_rdtscp();
     int64_t t1_ns = gs_os_clock_ns();
     int64_t vals[8];
@@ -3673,15 +3704,12 @@ GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
     gs_pmu_ctx *ctx = (gs_pmu_ctx *)(uintptr_t)handle;
     if (ctx) {
 #if defined(__linux__) && !defined(__TINYC__)
-        int64_t hw[4] = { 0, 0, 0, 0 };
-        int all_read = ctx->hw_ok;
-        for (int i = 0; i < 4; i++) {
-            if (ctx->fds[i] >= 0) {
-                uint64_t v = 0;
-                if (read(ctx->fds[i], &v, sizeof(v)) == (ssize_t)sizeof(v)) hw[i] = (int64_t)v;
-                else all_read = 0;
-                close(ctx->fds[i]);
-                ctx->fds[i] = -1;
+        int all_read = 0;
+        uint64_t grp[5] = { 0, 0, 0, 0, 0 }; /* nr, cycles, insns, br_miss, cache_miss */
+        if (ctx->hw_ok && ctx->fds[0] >= 0) {
+            (void)ioctl(ctx->fds[0], PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP);
+            if (read(ctx->fds[0], grp, sizeof(grp)) == (ssize_t)sizeof(grp) && grp[0] == 4) {
+                all_read = 1;
             }
         }
 #endif
@@ -3693,16 +3721,35 @@ GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
         vals[6] = majflt1 >= ctx->majflt0 ? (majflt1 - ctx->majflt0) : 0;
 #if defined(__linux__) && !defined(__TINYC__)
         if (all_read) {
-            if (hw[0] > 0) vals[1] = hw[0];
-            vals[2] = hw[1];
-            vals[3] = hw[2];
-            vals[4] = hw[3];
+            if (grp[1] > 0) vals[1] = (int64_t)grp[1];
+            vals[2] = (int64_t)grp[2];
+            vals[3] = (int64_t)grp[3];
+            vals[4] = (int64_t)grp[4];
             vals[7] = 1;
         }
 #endif
-        free(ctx);
     }
     if (out64.data && out64.len >= 64) memcpy(out64.data, vals, 64);
+}
+
+GS_API void gs_pmu_group_close(int64_t handle) {
+    gs_pmu_ctx *ctx = (gs_pmu_ctx *)(uintptr_t)handle;
+    if (!ctx) return;
+    gs_pmu_ctx_destroy(ctx);
+    free(ctx);
+}
+
+/* Legacy one-shot wrapper: per-call PmuGroup (zero thread-exit FD leak, safe when nested;
+   hot loops use `gs_pmu_group_open`/`begin`/`end`/`close` directly for 0 FD/calloc churn). */
+GS_API int64_t gs_pmu_begin(void) {
+    int64_t h = gs_pmu_group_open();
+    gs_pmu_group_begin(h);
+    return h;
+}
+
+GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
+    gs_pmu_group_end(handle, out64);
+    gs_pmu_group_close(handle);
 }
 
 GS_API uint8_t gs_os_pin_thread(int64_t core_id) {

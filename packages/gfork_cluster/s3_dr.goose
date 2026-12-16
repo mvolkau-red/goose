@@ -16,6 +16,7 @@ import blake3;
 import storage_sim;
 import gfork_core;
 import tls_crypto;
+import string_dictionary;
 
 namespace s3_dr;
 
@@ -120,7 +121,7 @@ fn derive_chunk_subkey(cfg: const AeadCfg&, aad: const u8[32]&, plain_digest: co
     for i in 0..32 { mat[32 + i] = aad[i]; }
     for i in 0..32 { mat[64 + i] = plain_digest[i]; }
     let subkey = blake3::derive_key("gfork.s3dr.chunk.v1", mat[..]);
-    for i in 0..96 { mat[i] = 0; }
+    secure_zero(mat[..]);
     return subkey;
 }
 
@@ -130,7 +131,7 @@ fn derive_aead_obj_digest(cfg: const AeadCfg&, aad: const u8[32]&, plain_digest:
     for i in 0..32 { mat[32 + i] = aad[i]; }
     for i in 0..32 { mat[64 + i] = plain_digest[i]; }
     let obj_d = blake3::derive_key("gfork.s3dr.objkey.v1", mat[..]);
-    for i in 0..96 { mat[i] = 0; }
+    secure_zero(mat[..]);
     return obj_d;
 }
 
@@ -145,7 +146,7 @@ fn seal_chunk_aead(cfg: const AeadCfg&, lsn: u64, chunk_idx: u64, plain_digest: 
     let nonce: u8[12] = [0; 12];
     var ct: u8[>..] = [];
     let ok = tls_crypto::aead_seal(subkey[..], nonce[..], aad[..], plain, ct);
-    for i in 0..32 { subkey[i] = 0; }
+    secure_zero(subkey[..]);
     if !ok { return false; }
     out.append(ct[..]);
     return true;
@@ -160,7 +161,7 @@ fn open_chunk_aead(cfg: const AeadCfg&, lsn: u64, chunk_idx: u64, plain_digest: 
     var subkey = derive_chunk_subkey(cfg, aad, plain_digest);
     let nonce: u8[12] = [0; 12];
     let ok = tls_crypto::aead_open(subkey[..], nonce[..], aad[..], sealed, plain_out);
-    for i in 0..32 { subkey[i] = 0; }
+    secure_zero(subkey[..]);
     return ok;
 }
 
@@ -582,7 +583,7 @@ fn branch_from_s3<C, S>(store: C&, signer: const S&, src_branch: const u8[:],
 fn gc_unreferenced_chunks<C, S>(store: C&, signer: const S&, active_branches: const (const u8[:])[:],
                                 now_wall: time::WallSec, grace_sec: i64) -> i64 {
     if active_branches.len == 0 || grace_sec < 0 { return 0; }
-    var live_keys: u8[][>..] = [];
+    var live_set = string_dictionary<u8> {};
     var mkey: u8[>..] = [];
     var raw: u8[>..] = [];
     var etag: u8[>..] = [];
@@ -599,7 +600,7 @@ fn gc_unreferenced_chunks<C, S>(store: C&, signer: const S&, active_branches: co
         if m.created_wall > max_created { max_created = m.created_wall; }
         for ch in m.chunks {
             gfork_core::chunk_obj_key(ch.obj_digest, ckey);
-            live_keys.push(str(ckey[..]));
+            let _ = insert(live_set, ckey[..], 1 as u8);
         }
     }
     if now_wall.sec < max_created || (now_wall.sec - max_created) < grace_sec { return 0; }
@@ -608,11 +609,7 @@ fn gc_unreferenced_chunks<C, S>(store: C&, signer: const S&, active_branches: co
     if !::obj_list(store, "chunks/", all_chunks) { return 0; }
     var deleted: i64 = 0;
     for ck in all_chunks {
-        var referenced = false;
-        for lk in live_keys {
-            if ck[..] == lk[..] { referenced = true; break; }
-        }
-        if !referenced {
+        if !contains(live_set, ck[..]) {
             if ::obj_del(store, ck[..]) { deleted += 1; }
         }
     }

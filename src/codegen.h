@@ -1451,7 +1451,7 @@ struct CodeGen {
     // top, bumping it. All branches of value-producing control constructs
     // construct to the same destination; calls pass the stack down.
 
-    void Bump(const string &stk, const string &n) { L(TopW(stk), " += ", n, ";"); }
+    void Bump(const string &stk, const string &n) { L("GS_BUMP(", TopW(stk), ", ", n, ");"); }
 
     void EmitValStore(const string &stk, TypeExpr *t, const string &x);
     void StoreWhole(const string &p, TypeExpr *t, const string &x);

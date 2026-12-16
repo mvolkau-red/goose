@@ -9,7 +9,7 @@
 //       and Z3-verified `#migrate(from = V1, to = V2, ver = N)`!
 namespace gfork_records;
 
-import std, binary, comptime, app, sim, gfork_core;
+import std, binary, comptime, app, sim, gfork_core, vsimd;
 
 const I32_MAX: i64 = 2147483647;
 const MAX_IDX_CAP: i64 = 1073741824; // 1 << 30
@@ -102,15 +102,9 @@ pure inline fn adt_varlen(c: const AdtCol&, arena: const VarArena&, idx: i64) ->
     return arena_view(arena, vh);
 }
 
-// Fast dense scan over the 1-byte `rows.tag` SoA column (zero payload touch, NTA streaming prefetch!).
-pure fn adt_count_tag(c: const AdtCol&, tag: u8) -> i64 {
-    var cnt: i64 = 0;
-    let n = c.rows.len;
-    for i in 0..n {
-        if (i & 63) == 0 && i + 256 < n { prefetch_read(c.rows[i + 256].tag, 0); }
-        if c.rows[i].tag == tag { cnt += 1; }
-    }
-    return cnt;
+// Fast AVX2 32B/iter dense scan over the 1-byte `rows.tag` SoA column (zero payload touch!).
+fn adt_count_tag(c: const AdtCol&, tag: u8) -> i64 {
+    return vsimd::count_byte(c.rows.tag[..], tag);
 }
 
 // ============================================================================
@@ -127,12 +121,8 @@ pure inline fn hash_i64(k: i64) -> u64 {
     return x ^ (x >> 31);
 }
 
-pure inline fn hash_bytes(s: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for i in 0..s.len {
-        h ^= s[i];
-        h *= 1099511628211;
-    }
+inline fn hash_bytes(s: const u8[:]) -> u64 {
+    let h = hash(s);
     return if h == 0 { 1 } else { h };
 }
 

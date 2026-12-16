@@ -49,11 +49,44 @@ root struct StreamPartition {
     next_fence:     u64                 = 1,
     max_deliveries: i32                 = 3,
     next_seg_id:    u64                 = 1,
+    first_active:   i64                 = 0,
     msgs:           StreamMsg[>..]      = [],
     payload_arena:  u8[>..]             = [],
     producers:      ProducerSeq[>..]    = [],
+    prod_tab:       i64[>..]            = [],
     cold_segs:      ColdStreamSeg[>..]  = [],
     dlq_offsets:    u64[>..]            = [],
+}
+
+pure fn prod_mix(id: u64) -> u64 {
+    var x = id ^ (id >> 33);
+    x *= 0xFF51AFD7ED558CCD;
+    x ^= x >> 33;
+    return x;
+}
+
+fn prod_rehash(p: StreamPartition&, cap: i64) {
+    p.prod_tab.clear();
+    p.prod_tab.resize(cap, -1);
+    let mask = cap - 1;
+    for i in 0..p.producers.len {
+        var sl = (prod_mix(p.producers[i].producer_id) as! i64) & mask;
+        while p.prod_tab[sl] >= 0 { sl = (sl + 1) & mask; }
+        p.prod_tab[sl] = i;
+    }
+}
+
+fn prod_find_idx(p: const StreamPartition&, producer_id: u64) -> i64 {
+    if p.prod_tab.len == 0 { return -1; }
+    let mask = p.prod_tab.len - 1;
+    var sl = (prod_mix(producer_id) as! i64) & mask;
+    for _ in 0..p.prod_tab.len {
+        let idx = p.prod_tab[sl];
+        if idx < 0 { return -1; }
+        if p.producers[idx].producer_id == producer_id { return idx; }
+        sl = (sl + 1) & mask;
+    }
+    return -1;
 }
 
 pure fn valid_partition_name(name: const u8[:]) -> bool {
@@ -74,9 +107,11 @@ fn partition_init(p: StreamPartition&, name: const u8[:], max_deliveries: i32 = 
     p.next_fence = 1;
     p.max_deliveries = if max_deliveries < 1 { 1 } else { max_deliveries };
     p.next_seg_id = 1;
+    p.first_active = 0;
     p.msgs.clear();
     p.payload_arena.clear();
     p.producers.clear();
+    p.prod_tab.clear();
     p.cold_segs.clear();
     p.dlq_offsets.clear();
     return true;
@@ -90,17 +125,24 @@ fn produce(p: StreamPartition&, producer_id: u64, producer_seq: u64, payload: co
     if payload.len > 0xFFFFFFFF { return 0, false, false; }
     if producer_id != 0 {
         if producer_seq == 0 { return 0, false, false; }
-        var pi: i64 = -1;
-        for i in 0..p.producers.len {
-            if p.producers[i].producer_id == producer_id { pi = i; break; }
-        }
+        let pi = prod_find_idx(p, producer_id);
         if pi >= 0 {
             if producer_seq <= p.producers[pi].last_seq { return 0, false, true; } // Idempotent dup!
             if producer_seq != p.producers[pi].last_seq + 1 { return 0, false, false; } // Gap rejected!
             p.producers[pi].last_seq = producer_seq;
         } else {
             if producer_seq != 1 { return 0, false, false; }
+            let new_idx = p.producers.len;
             p.producers.push(ProducerSeq { producer_id: producer_id, last_seq: 1 });
+            if p.prod_tab.len == 0 || (new_idx + 1) * 2 > p.prod_tab.len {
+                let ncap = if p.prod_tab.len == 0 { 16 } else { p.prod_tab.len * 2 };
+                prod_rehash(p, ncap);
+            } else {
+                let mask = p.prod_tab.len - 1;
+                var sl = (prod_mix(producer_id) as! i64) & mask;
+                while p.prod_tab[sl] >= 0 { sl = (sl + 1) & mask; }
+                p.prod_tab[sl] = new_idx;
+            }
         }
     }
     let off = p.next_offset;
@@ -138,15 +180,24 @@ fn transition_retry_or_dlq(p: StreamPartition&, idx: i64) {
     }
 }
 
+fn advance_first_active(p: StreamPartition&) {
+    while p.first_active < p.msgs.len &&
+          (p.msgs[p.first_active].status == MsgStatus.Acked || p.msgs[p.first_active].status == MsgStatus.Dlq) {
+        p.first_active += 1;
+    }
+}
+
 // Reaps expired leases -> returns to `Ready` or routes to `Dlq` if `deliveries >= max_deliveries`.
 fn reap_expired_leases(p: StreamPartition&, now_mono: time::MonoNs) -> i64 {
+    advance_first_active(p);
     var reaped: i64 = 0;
-    for i in 0..p.msgs.len {
+    for i in p.first_active..p.msgs.len {
         if p.msgs[i].status == MsgStatus.Leased && time::mono_ge(now_mono, p.msgs[i].lease_until) {
             transition_retry_or_dlq(p, i);
             reaped += 1;
         }
     }
+    advance_first_active(p);
     return reaped;
 }
 
@@ -159,7 +210,7 @@ fn claim(p: StreamPartition&, now_mono: time::MonoNs, now_wall_ns: i64,
     out.payload.clear();
     let _ = reap_expired_leases(p, now_mono);
     let vis_ms = clamp(visibility_ms, 1, MAX_LEASE_MS);
-    for i in 0..p.msgs.len {
+    for i in p.first_active..p.msgs.len {
         if p.msgs[i].status == MsgStatus.Ready && p.msgs[i].visible_at_wall_ns <= now_wall_ns {
             let ft = p.next_fence;
             p.next_fence += 1;
@@ -305,6 +356,7 @@ fn seal_cold_segment<C>(p: StreamPartition&, store: C&, up_to_offset: u64) -> bo
     }
     p.msgs.clear();
     for m in keep { p.msgs.push(m); }
+    p.first_active = 0;
     p.payload_arena.clear();
     p.payload_arena.append(new_arena[..]);
     return true;

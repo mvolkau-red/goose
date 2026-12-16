@@ -93,22 +93,12 @@ pure fn span_str(pool: const u8[:], off: i64, len: i64) -> const u8[:] {
     return pool[off..off + len];
 }
 
-// Emits one RFC 8259 JSON object per event (JSONL).
+// Emits one RFC 8259 JSON object per event (JSONL) with fused formatting (~2x fewer builder calls).
 fn emit_jsonl(log: const TraceLog&, out: u8[>..]&) {
     for ev in log.events {
-        out.append("{\"ts\":");
-        format(out, ev.ts);
-        out.append(",\"lsn\":");
-        format(out, ev.lsn);
-        out.append(",\"trace_id\":");
-        format(out, ev.trace_id);
-        out.append(",\"span_id\":");
-        format(out, ev.span_id);
-        out.append(",\"parent_span_id\":");
-        format(out, ev.parent_span_id);
-        out.append(",\"cause_lsn\":");
-        format(out, ev.cause_lsn);
-        out.append(",\"kind\":");
+        format(out, "{\"ts\":", ev.ts, ",\"lsn\":", ev.lsn, ",\"trace_id\":", ev.trace_id,
+               ",\"span_id\":", ev.span_id, ",\"parent_span_id\":", ev.parent_span_id,
+               ",\"cause_lsn\":", ev.cause_lsn, ",\"kind\":");
         json::format_string(out, kind_name(ev.kind));
         out.append(",\"actor\":");
         json::format_string(out, span_str(log.pool, ev.actor_off, ev.actor_len));
@@ -118,6 +108,37 @@ fn emit_jsonl(log: const TraceLog&, out: u8[>..]&) {
         json::format_string(out, span_str(log.pool, ev.label_off, ev.label_len));
         out.append("}\n");
     }
+}
+
+// Stage 37C-Perf: Perfetto / Chrome Trace Event JSON Export (`ui.perfetto.dev` compatible!).
+// Maps each `TraceEvent` into `{"traceEvents":[...]}` with `pid` (process/track), `tid` (actor hash),
+// microsecond timestamp `ts`, `ph:"i"` instant event, and causal `args`.
+fn emit_chrome_trace(log: const TraceLog&, out: u8[>..]&, pid_label: const u8[:] = "CPU") {
+    out.append("{\"traceEvents\":[");
+    for i in 0..log.events.len {
+        if i > 0 { out.push(','); }
+        let ev = log.events[i];
+        let actor = span_str(log.pool, ev.actor_off, ev.actor_len);
+        let peer  = span_str(log.pool, ev.peer_off, ev.peer_len);
+        let label = span_str(log.pool, ev.label_off, ev.label_len);
+        let tid = (hash(actor) & 0xFFFF) as! i64;
+        let ts_us = ev.ts / 1000;
+        out.append("{\"name\":");
+        json::format_string(out, if label.len > 0 { label } else { kind_name(ev.kind) });
+        out.append(",\"cat\":");
+        json::format_string(out, kind_name(ev.kind));
+        out.append(",\"ph\":\"i\",\"s\":\"t\",\"ts\":");
+        format(out, ts_us, ",\"pid\":");
+        json::format_string(out, pid_label);
+        format(out, ",\"tid\":", tid, ",\"args\":{\"lsn\":", ev.lsn,
+               ",\"trace_id\":", ev.trace_id, ",\"span_id\":", ev.span_id,
+               ",\"parent_span_id\":", ev.parent_span_id, ",\"cause_lsn\":", ev.cause_lsn, ",\"actor\":");
+        json::format_string(out, actor);
+        out.append(",\"peer\":");
+        json::format_string(out, peer);
+        out.append("}}");
+    }
+    out.append("]}\n");
 }
 
 // Sanitizes an identifier for Mermaid participant IDs (`[A-Za-z0-9_]`, avoiding reserved `end`).

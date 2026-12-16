@@ -600,8 +600,8 @@ fn get_header(raw_headers: const u8[:], want: const u8[:], out: u8[>..]&) -> boo
     out.clear();
     var p: i64 = 0;
     while p < raw_headers.len {
-        var e = p;
-        while e < raw_headers.len && raw_headers[e] != '\n' { e += 1; }
+        let rel_nl = find_byte(raw_headers[p..], '\n');
+        let e = if rel_nl >= 0 { p + rel_nl } else { raw_headers.len };
         let line = trim_ows(raw_headers[p..e]);
         p = if e < raw_headers.len { e + 1 } else { e };
         let col = find_byte(line, ':');
@@ -614,15 +614,8 @@ fn get_header(raw_headers: const u8[:], want: const u8[:], out: u8[>..]&) -> boo
 }
 
 fn find_header_end(buf: const u8[:]) -> i64 {
-    if buf.len < 4 { return -1; }
-    var i: i64 = 0;
-    while i + 3 < buf.len {
-        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
-            return i + 4;
-        }
-        i += 1;
-    }
-    return -1;
+    let pos = find(buf, "\r\n\r\n");
+    return if pos >= 0 { pos + 4 } else { -1 };
 }
 
 fn parse_dec_i64(s: const u8[:]) -> i64, bool {
@@ -642,9 +635,9 @@ fn decode_chunked_status(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> boo
     out.clear();
     var p: i64 = 0;
     loop {
-        var e = p;
-        while e + 1 < raw.len && !(raw[e] == '\r' && raw[e + 1] == '\n') { e += 1; }
-        if e + 1 >= raw.len { return false, true; }
+        let rel_crlf = find(raw[p..], "\r\n");
+        if rel_crlf < 0 { return false, true; }
+        let e = p + rel_crlf;
         var sz_end = e;
         let semi = find_byte(raw[p..e], ';');
         if semi >= 0 { sz_end = p + semi; }
@@ -665,10 +658,9 @@ fn decode_chunked_status(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> boo
             loop {
                 if p + 1 >= raw.len { return false, true; }
                 if raw[p] == '\r' && raw[p + 1] == '\n' { return true, true; }
-                var te = p;
-                while te + 1 < raw.len && !(raw[te] == '\r' && raw[te + 1] == '\n') { te += 1; }
-                if te + 1 >= raw.len { return false, true; }
-                p = te + 2;
+                let t_rel = find(raw[p..], "\r\n");
+                if t_rel < 0 { return false, true; }
+                p += t_rel + 2;
             }
         }
         if sz > max_bytes || out.len > max_bytes - sz { return false, false; }

@@ -212,12 +212,12 @@ struct Purity {
             m |= EF_BLOCKING;
         if (has("thread") || has("pin_thread") || has("mail") || has("worker_id"))
             m |= EF_THREAD;
-        if (has("huge") || has("alloc") || has("mmap"))
+        if ((has("huge") || has("alloc") || has("mmap")) && !has("alloc_prof_"))
             m |= EF_ALLOC;
         // Fail-closed: any unclassified non-pure extern is assumed potentially blocking / OS-effectful.
         if ((m & (EF_OS_TIME | EF_FS | EF_NET | EF_BLOCKING | EF_THREAD)) == 0) {
-            // Pure stdout/stderr/CLI-arg externs are impure I/O, not network/filesystem/clock.
-            if (has("stdout") || has("stderr") || has("os_arg")) m |= EF_IMPURE;
+            // Pure stdout/stderr/CLI-arg/alloc_prof externs are impure I/O or TLS counters, not net/fs/clock.
+            if (has("stdout") || has("stderr") || has("os_arg") || has("alloc_prof_")) m |= EF_IMPURE;
             else m |= EF_BLOCKING | EF_FS | EF_NET | EF_OS_TIME;
         }
         return m;

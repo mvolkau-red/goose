@@ -1,8 +1,9 @@
-// RFC 6455 WebSocket handshake, framing, and 8-byte SWAR XOR payload masking.
+// RFC 6455 WebSocket handshake, framing, and 32B AVX2/NEON + 8B SWAR XOR payload masking.
 namespace ws;
 
 import std;
 import base64;
+import vsimd;
 
 const OP_CONT:   u8 = 0;
 const OP_TEXT:   u8 = 1;
@@ -70,24 +71,29 @@ fn accept_key(client_key: const u8[:], out: u8[>..]&) {
     base64::encode(out, digest[..]);
 }
 
-// 8-byte SWAR in-place XOR masking/unmasking for RFC 6455 payloads.
-fn mask_payload(buf: u8[:], mask: u8[4]) {
+// 32-byte SIMD (`vsimd::u8x32`) + 8-byte SWAR (`store_le64`) in-place XOR masking/unmasking for RFC 6455.
+simd fn mask_payload(buf: u8[:], mask: u8[4]) {
+    var i: i64 = 0;
+    if buf.len >= 32 {
+        let m32v = vsimd::u8x32 { v: [
+            mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+            mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+            mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+            mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+        ] };
+        while i + 32 <= buf.len {
+            let v = vsimd::load_u8x32(buf, i) ^ m32v;
+            vsimd::store_u8x32(buf, i, v);
+            i += 32;
+        }
+    }
     let m32: u64 = mask[0]
             | ((mask[1] as u64) << 8)
             | ((mask[2] as u64) << 16)
             | ((mask[3] as u64) << 24);
     let m64 = m32 | (m32 << 32);
-    var i: i64 = 0;
     while i + 8 <= buf.len {
-        let w = load_le64(buf, i) ^ m64;
-        buf[i] = (w & 255) as! u8;
-        buf[i + 1] = ((w >> 8) & 255) as! u8;
-        buf[i + 2] = ((w >> 16) & 255) as! u8;
-        buf[i + 3] = ((w >> 24) & 255) as! u8;
-        buf[i + 4] = ((w >> 32) & 255) as! u8;
-        buf[i + 5] = ((w >> 40) & 255) as! u8;
-        buf[i + 6] = ((w >> 48) & 255) as! u8;
-        buf[i + 7] = ((w >> 56) & 255) as! u8;
+        store_le64(buf, i, load_le64(buf, i) ^ m64);
         i += 8;
     }
     while i < buf.len {

@@ -113,7 +113,7 @@ fn format_api_snapshot(out: u8[>..]&) {
 }
 
 // 3b. Coroutine frame size budget: fails compilation if any `coro fn` frame exceeds `max_bytes`.
-fn max_coro_frame(max_bytes: i64) {
+fn max_coro_frame(max_bytes: i64 = 64) {
     let pool = decl_pool();
     let layouts = decl_layouts();
     for row in layouts {
@@ -1170,6 +1170,138 @@ fn audit_coverage() {
                             str("audit_coverage: mutating/privileged handler `", fname,
                                 "` omits @audit / audit::emit / merkle_log::append (or @audit_exempt)"));
             }
+        }
+    }
+}
+
+// 16. Stage 37C-Perf (Bucket D): Static False-Sharing Audit (`checks::no_false_sharing`).
+//     Flags any non-stdlib struct annotated `@shared` / `@per_worker` / `@atomic_slot` (including
+//     every generic instantiation) whose resolved layout stride (`size` or `align`) is below
+//     `min_stride` (default 64 B, or 128 B for spatial-prefetcher safety).
+fn no_false_sharing(min_stride: i64 = 64) {
+    let pool = decl_pool();
+    let structs = decl_structs();
+    let notes = decl_notes();
+    let layouts = decl_layouts();
+    let req = if min_stride < 64 { 64 } else { min_stride };
+
+    for n in notes {
+        let nm = decl_str(pool, n.name);
+        if nm != "shared" && nm != "per_worker" && nm != "atomic_slot" { continue; }
+        let ow = decl_str(pool, n.owner);
+        if ow.len == 0 { continue; }
+        var is_struct = false;
+        var tfile: const u8[:] = pool[0..0];
+        var tline: i64 = 0;
+        for t in structs {
+            if decl_str(pool, t.name) == ow {
+                is_struct = true;
+                tfile = decl_str(pool, t.file);
+                tline = t.line;
+                break;
+            }
+        }
+        if !is_struct || path_contains(tfile, "/stdlib/") { continue; }
+        for lo in layouts {
+            if (lo.is_soa & LAYOUT_CORO) != 0 { continue; }
+            let lo_ow = decl_str(pool, lo.owner);
+            let matched = lo_ow == ow || (lo_ow.len > ow.len && lo_ow[..ow.len] == ow && lo_ow[ow.len] == '<');
+            if matched && (lo.align < req || lo.size < req) {
+                check_error(tfile, tline,
+                            str("no_false_sharing: @", nm, " struct `", lo_ow, "` has size=", lo.size,
+                                " align=", lo.align, " (< ", req, " B); add `#align(", req, ")`"));
+            }
+        }
+    }
+}
+
+// 17. Stage 37C-Perf (Bucket D): `#secret` DSE-Safe Zeroing Lint (`checks::secret_zero_check`).
+//     Flags non-stdlib functions (unless `@secret_zero_exempt`) accepting mutable `#secret`
+//     parameters that contain a manual loop without directly or transitively calling `secure_zero`.
+fn secret_zero_check() {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let params = decl_params();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+    let nodes = decl_body_nodes();
+    let nf = fns.len;
+
+    var secret_names: DeclStr[>..] = [];
+    var is_secret_ty: bool[>..] = [];
+    collect_secret_types(pool, secret_names, is_secret_ty);
+
+    var has_loop: bool[>..] = [];
+    var calls_sz: bool[>..] = [];
+    var exempt: bool[>..] = [];
+    has_loop.resize(nf, false);
+    calls_sz.resize(nf, false);
+    exempt.resize(nf, false);
+    for bn in nodes {
+        if bn.fn_ < 0 || bn.fn_ >= nf { continue; }
+        if bn.kind == BODY_LOOP { has_loop[bn.fn_] = true; }
+        else if bn.kind == BODY_CALL && base_name(decl_str(pool, bn.target)) == "secure_zero" {
+            calls_sz[bn.fn_] = true;
+        }
+    }
+    for n in notes {
+        if decl_str(pool, n.name) == "secret_zero_exempt" {
+            let ow = decl_str(pool, n.owner);
+            for i in 0..nf {
+                if decl_str(pool, fns[i].name) == ow { exempt[i] = true; }
+            }
+        }
+    }
+
+    var head: i64[>..] = [];
+    var adj: i64[>..] = [];
+    build_call_csr(nf, edges[..], head, adj);
+
+    for i in 0..nf {
+        if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if !has_loop[i] || calls_sz[i] || exempt[i] { continue; }
+        var mut_secret = false;
+        for p in params {
+            if p.fn_ != i { continue; }
+            let pt = decl_str(pool, p.ty);
+            if starts_with(pt, "const ") { continue; }
+            let is_mut_param = p.isvar != 0 || ends_with(pt, "&") || ends_with(pt, "[:]") || find(pt, "&<") >= 0;
+            if !is_mut_param { continue; }
+            for ti in 0..secret_names.len {
+                if !is_secret_ty[ti] { continue; }
+                if type_mentions_qname(pt, decl_str(pool, secret_names[ti])) {
+                    mut_secret = true;
+                    break;
+                }
+            }
+            if mut_secret { break; }
+        }
+        if !mut_secret { continue; }
+        // Transitive check: allow functions that delegate wiping to a helper calling `secure_zero`.
+        var vis: bool[>..] = [];
+        vis.resize(nf, false);
+        var q: i64[>..] = [];
+        vis[i] = true;
+        q.push(i);
+        var reached_sz = false;
+        var qh: i64 = 0;
+        while qh < q.len && !reached_sz {
+            let u = q[qh];
+            qh += 1;
+            if calls_sz[u] { reached_sz = true; break; }
+            for ei in head[u]..head[u + 1] {
+                let v = adj[ei];
+                if !vis[v] { vis[v] = true; q.push(v); }
+            }
+        }
+        if !reached_sz {
+            let fname = decl_str(pool, fns[i].name);
+            let ffile = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+            let fline = if i < locs.len { locs[i].line } else { fns[i].line };
+            check_error(ffile, fline,
+                        str("secret_zero_check: fn `", fname,
+                            "` loops over mutable #secret data without calling `secure_zero` (DSE risk)"));
         }
     }
 }

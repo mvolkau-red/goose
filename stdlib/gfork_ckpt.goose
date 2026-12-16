@@ -26,10 +26,7 @@ fn ckpt_cfg() -> gfork_kv::KvConfig {
 
 // Parses `"<gen>:<n_chunks>"` chunked manifest value. Returns `(gen, n_chunks, ok)`.
 pure fn parse_chunk_manifest(mval: const u8[:]) -> i64, i64, bool {
-    var colon: i64 = -1;
-    for i in 0..mval.len {
-        if mval[i] == ':' { colon = i; break; }
-    }
+    let colon = find_byte(mval, ':');
     if colon <= 0 || colon + 1 >= mval.len { return 0, 0, false; }
     let gen, gok = parse_int(mval[0..colon]);
     let n_chunks, nok = parse_int(mval[colon + 1..]);
@@ -77,15 +74,22 @@ fn ckpt_put_at(dir: const u8[:], name: const u8[:], key: const u8[:], val: const
             ok = dok;
         }
     } else {
-        // Crash-atomic overwrite: write all chunks under `new_gen` BEFORE flipping `.__chunks`!
+        // Crash-atomic overwrite: batch up to 32 chunks per WAL `kv_batch_commit` BEFORE flipping `.__chunks`!
         let new_gen = old_gen + 1;
         let n_chunks = (val.len + CKPT_CHUNK_BYTES - 1) / CKPT_CHUNK_BYTES;
-        for ci in 0..n_chunks {
-            let lo = ci * CKPT_CHUNK_BYTES;
-            let hi = min(lo + CKPT_CHUNK_BYTES, val.len);
-            let ckey = str(key, ".__c/", new_gen, "/", ci);
-            let _, pok = gfork_kv::kv_put(kv, core, dev, s, ckey[..], val[lo..hi]);
+        var ci: i64 = 0;
+        while ci < n_chunks && ok {
+            var batch = gfork_kv::KvBatch {};
+            let end_ci = min(ci + 32, n_chunks);
+            for k in ci..end_ci {
+                let lo = k * CKPT_CHUNK_BYTES;
+                let hi = min(lo + CKPT_CHUNK_BYTES, val.len);
+                let ckey = str(key, ".__c/", new_gen, "/", k);
+                gfork_kv::batch_put(batch, ckey[..], val[lo..hi]);
+            }
+            let _, pok = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
             if !pok { ok = false; break; }
+            ci = end_ci;
         }
         if ok {
             let mval = str(new_gen, ":", n_chunks);
@@ -93,11 +97,18 @@ fn ckpt_put_at(dir: const u8[:], name: const u8[:], key: const u8[:], val: const
             ok = mok;
         }
     }
-    // Best-effort cleanup of superseded chunk generation after atomic manifest flip.
+    // Best-effort batched cleanup of superseded chunk generation after atomic manifest flip.
     if ok && old_gen > 0 && old_n > 0 {
-        for ci in 0..old_n {
-            let old_ckey = str(key, ".__c/", old_gen, "/", ci);
-            let _, _ = gfork_kv::kv_del(kv, core, dev, s, old_ckey[..]);
+        var ci: i64 = 0;
+        while ci < old_n {
+            var dbatch = gfork_kv::KvBatch {};
+            let end_ci = min(ci + 32, old_n);
+            for k in ci..end_ci {
+                let old_ckey = str(key, ".__c/", old_gen, "/", k);
+                gfork_kv::batch_del(dbatch, old_ckey[..]);
+            }
+            let _, _ = gfork_kv::kv_batch_commit(kv, core, dev, s, dbatch);
+            ci = end_ci;
         }
     }
     storage_sim::direct_close(dev);

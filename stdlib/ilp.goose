@@ -361,3 +361,52 @@ fn shedder_finish(s: LoadShedder&, rtt_ns: i64, now_ns: i64) {
         s.long_rtt_ns -= (s.long_rtt_ns - s.short_rtt_ns) / 16;
     }
 }
+
+// ---- Stage 37C-Perf (Bucket D): Coroutine-Interleaved Prefetching (VLDB AMAC) ----
+// Multiplexes `W` (clamped 1..16) independent stackless state-machine / `coro fn` frames
+// on a fixed stack ring (0 heap allocations!) so multi-hop pointer-chasing lookups (B-trees,
+// CSR graphs, hash chains, KV probes) issue `prefetch_read(..., 2)` and yield between hops,
+// saturating all 10–16 L1D line-fill buffers (MLP) for 2–4x throughput on LLC/RAM-bound workloads!
+//
+// `F(idx: i64, is_init: bool, slot: C&, keep_alive: bool&)`:
+//   - When `is_init == true`: initialize `slot` for work item `idx` (0..n-1) & issue first prefetch;
+//     set `keep_alive = true` if work remains (default `true`), `false` if already finished.
+//   - When `is_init == false`: advance `slot` one hop (issuing `prefetch_read` for next hop);
+//     leave `keep_alive = true` while still in flight, set `keep_alive = false` when finished!
+fn interleave_coros<C, F>(n: i64, width: i64 = 8) {
+    if n <= 0 { return; }
+    let w = clamp(width, 1, 16);
+    var ring:   C[16]    = [default<C>(); 16];
+    var active: bool[16] = [false; 16];
+    var next_i: i64 = 0;
+    var alive:  i64 = 0;
+
+    // Round-robin AMAC scheduling: advance active lanes and refill idle slots with fresh `default<C>()`.
+    loop {
+        for k in 0..w {
+            if active[k] {
+                var ka = true;
+                F(-1, false, &ring[k], &ka);
+                if !ka {
+                    active[k] = false;
+                    alive -= 1;
+                }
+            }
+            if !active[k] {
+                while next_i < n {
+                    let i = next_i;
+                    next_i += 1;
+                    ring[k] = default<C>();
+                    var ka = true;
+                    F(i, true, &ring[k], &ka);
+                    if ka {
+                        active[k] = true;
+                        alive += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if alive == 0 && next_i >= n { break; }
+    }
+}

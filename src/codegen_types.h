@@ -1062,6 +1062,14 @@ GOOSE_IMPL string CodeGen::VerifyFn(TypeExpr *elem) {
     }
     auto fixed = IsFix(elem);
     auto rel = HasRelRefAny(elem);
+    // Stage 37C-Perf: O(1) verified `from_bytes` fast path for blittable fixed-size types
+    // (no bool/enum/limited-array/rel-ref/indexed-int validation needed; MemoryPack speed even in TCC!).
+    if (fixed && !rel && !NeedsVerifyWalk(elem)) {
+        auto sz = MinBytes(elem);
+        Append(b, "    (void)p; (void)bm;\n    return (n >= 0 && (n % ", sz, ") == 0) ? (n / ", sz, ") : -1;\n}\n\n");
+        code += b;
+        return name;
+    }
     Append(b, "    const uint8_t *e = p + n;\n");
     Append(b, "    int64_t q = 0, cnt = 0;\n");
     Append(b, "    (void)e; (void)bm;\n");

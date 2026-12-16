@@ -169,7 +169,10 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             FixedLocal(rt, vb);
             GenAny(an[2], FreshLv(vb, rt));
             FixedLocal(rt, tv);
-            L(tv, " = GS_UNPREDICTABLE(", cond, ") ? ", va, " : ", vb, ";");
+            if (rt->kind == TY_INT || rt->kind == TY_BOOL)
+                L(tv, " = GS_SELECT_SCALAR(", CT(rt, false), ", ", cond, ", ", va, ", ", vb, ");");
+            else
+                L(tv, " = GS_UNPREDICTABLE(", cond, ") ? ", va, " : ", vb, ";");
             return { tv };
         }
         case B_COPY: {

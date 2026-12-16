@@ -223,6 +223,23 @@ R"GSRT(#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 #define GS_UNLIKELY(x) (!!(x))
 #define GS_UNPREDICTABLE(x) (!!(x))
 #endif
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__) && defined(__x86_64__)
+static inline uint64_t gs_select_cmov_u64(uint8_t cond, uint64_t a, uint64_t b) {
+    uint64_t out = b;
+    __asm__("testb %1, %1\n\tcmovneq %2, %0" : "+r"(out) : "r"(cond), "rm"(a) : "cc");
+    return out;
+}
+#define GS_SELECT_SCALAR(T, c, a, b) ((T)gs_select_cmov_u64((uint8_t)(!!(c)), (uint64_t)(a), (uint64_t)(b)))
+#elif defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__) && defined(__aarch64__)
+static inline uint64_t gs_select_cmov_u64(uint32_t cond, uint64_t a, uint64_t b) {
+    uint64_t out;
+    __asm__("cmp %w1, #0\n\tcsel %0, %2, %3, ne" : "=r"(out) : "r"(cond), "r"(a), "r"(b) : "cc");
+    return out;
+}
+#define GS_SELECT_SCALAR(T, c, a, b) ((T)gs_select_cmov_u64((uint32_t)(!!(c)), (uint64_t)(a), (uint64_t)(b)))
+#else
+#define GS_SELECT_SCALAR(T, c, a, b) (GS_UNPREDICTABLE(c) ? (a) : (b))
+#endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
 #if defined(__GNUC__) || defined(__clang__)
@@ -1290,6 +1307,8 @@ typedef struct {
     int entry_state;
     int is_attached;
     int64_t ct_depth;
+    uint64_t alloc_prof_bytes;
+    uint64_t alloc_prof_ops;
 } gs_prog_tls;
 
 )GSRT"
@@ -1741,6 +1760,84 @@ static GS_INLINE void gs_secure_zero(void *ptr, int64_t len) {
     _ReadWriteBarrier();
 #endif
 }
+
+)GSRT"
+R"GSRT(/* Stage 37C-Perf: Optimization barriers, LLVM-MCA loop markers, and opt-in
+   `-DGS_ALLOC_PROF=1` bump-allocator profiler (0 instructions in release!). */
+static GS_INLINE uint64_t gs_black_box_u64(uint64_t x) {
+    return gs_ct_barrier_u64(x);
+}
+static GS_INLINE double gs_black_box_f64(double x) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && (defined(__x86_64__) || defined(__SSE2__))
+    __asm__ __volatile__("" : "+x"(x));
+    return x;
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && defined(__aarch64__)
+    __asm__ __volatile__("" : "+w"(x));
+    return x;
+#else
+    volatile double v = x;
+    return v;
+#endif
+}
+static GS_INLINE void gs_clobber_memory(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__wasm__) && !defined(__wasi__)
+    __asm__ __volatile__("" ::: "memory");
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
+#endif
+}
+#if defined(__GNUC__) || defined(__clang__)
+#define GS_NOINLINE_UNUSED GS_NOINLINE __attribute__((unused))
+#else
+#define GS_NOINLINE_UNUSED GS_NOINLINE
+#endif
+static GS_NOINLINE_UNUSED void gs_mca_begin(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__wasm__) && !defined(__wasi__)
+    __asm__ __volatile__("" : : "i"(1) : "memory");
+#endif
+}
+static GS_NOINLINE_UNUSED void gs_mca_end(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__wasm__) && !defined(__wasi__)
+    __asm__ __volatile__("" : : "i"(2) : "memory");
+#endif
+}
+
+)GSRT"
+R"GSRT(#if defined(GS_ALLOC_PROF) && GS_ALLOC_PROF
+#if defined(__TINYC__) && GS_NEED_THREADS && defined(GS_SEPARATE_RUNTIME)
+#define gs_alloc_prof_bytes (gs_tls_state()->alloc_prof_bytes)
+#define gs_alloc_prof_ops   (gs_tls_state()->alloc_prof_ops)
+#elif defined(GS_MULTI_TU)
+#ifdef GS_MAIN_TU
+GS_TLS uint64_t gs_alloc_prof_bytes = 0;
+GS_TLS uint64_t gs_alloc_prof_ops   = 0;
+#else
+extern GS_TLS uint64_t gs_alloc_prof_bytes;
+extern GS_TLS uint64_t gs_alloc_prof_ops;
+#endif
+#else
+static GS_TLS uint64_t gs_alloc_prof_bytes = 0;
+static GS_TLS uint64_t gs_alloc_prof_ops   = 0;
+#endif
+static GS_INLINE void gs_alloc_prof_bump(int64_t n) {
+    if (n > 0) {
+        gs_alloc_prof_bytes += (uint64_t)n;
+        gs_alloc_prof_ops += 1;
+    }
+}
+static GS_INLINE void gs_alloc_prof_reset(void) {
+    gs_alloc_prof_bytes = 0;
+    gs_alloc_prof_ops = 0;
+}
+static GS_INLINE int64_t gs_alloc_prof_bytes_get(void) { return (int64_t)gs_alloc_prof_bytes; }
+static GS_INLINE int64_t gs_alloc_prof_ops_get(void)   { return (int64_t)gs_alloc_prof_ops; }
+#define GS_BUMP(top, n) do { int64_t _gs_bn = (int64_t)(n); (top) += _gs_bn; gs_alloc_prof_bump(_gs_bn); } while (0)
+#else
+static GS_INLINE void gs_alloc_prof_reset(void) {}
+static GS_INLINE int64_t gs_alloc_prof_bytes_get(void) { return 0; }
+static GS_INLINE int64_t gs_alloc_prof_ops_get(void)   { return 0; }
+#define GS_BUMP(top, n) ((top) += (n))
+#endif
 
 )GSRT"
 R"GSRT(/* Stage 32D zero-overhead pattern matching helpers: strict-aliasing-safe unaligned
@@ -7144,6 +7241,10 @@ GS_API uint8_t gs_slice_pool_trim(gs_rref nodes, void *tree, sl_u8 items, int64_
 GS_API uint64_t gs_rdtscp(void);
 GS_API int64_t gs_pmu_begin(void);
 GS_API void gs_pmu_end(int64_t handle, sl_u8 out64);
+GS_API int64_t gs_pmu_group_open(void);
+GS_API void gs_pmu_group_begin(int64_t handle);
+GS_API void gs_pmu_group_end(int64_t handle, sl_u8 out64);
+GS_API void gs_pmu_group_close(int64_t handle);
 GS_API uint8_t gs_os_pin_thread(int64_t core_id);
 GS_API uint64_t gs_os_alloc_huge(int64_t bytes);
 GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes);
@@ -7906,6 +8007,7 @@ R"GSRT(#include <limits.h>
 #if defined(__linux__)
 #include <sys/resource.h>
 #ifndef __TINYC__
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <linux/perf_event.h>
 #endif
@@ -11649,29 +11751,28 @@ R"GSRT(static void gs_os_page_faults(int64_t *minflt, int64_t *majflt) {
 
 )GSRT"
 R"GSRT(#if defined(__linux__) && !defined(__TINYC__)
-static int gs_perf_open_hw(uint64_t config) {
+static int gs_perf_open_hw(uint64_t config, int group_fd) {
     struct perf_event_attr pe;
     memset(&pe, 0, sizeof(pe));
     pe.type = PERF_TYPE_HARDWARE;
     pe.size = (uint32_t)sizeof(pe);
     pe.config = config;
-    pe.disabled = 0;
+    pe.disabled = (group_fd < 0) ? 1 : 0;
     pe.exclude_kernel = 1;
     pe.exclude_hv = 1;
+    if (group_fd < 0) pe.read_format = PERF_FORMAT_GROUP;
 #ifdef PERF_FLAG_FD_CLOEXEC
     unsigned long flags = PERF_FLAG_FD_CLOEXEC;
 #else
     unsigned long flags = 0;
 #endif
-    return (int)syscall(SYS_perf_event_open, &pe, 0, -1, -1, flags);
+    return (int)syscall(SYS_perf_event_open, &pe, 0, -1, group_fd, flags);
 }
 #endif
 
 )GSRT"
-R"GSRT(GS_API int64_t gs_pmu_begin(void) {
-    gs_pmu_ctx *ctx = (gs_pmu_ctx *)calloc(1, sizeof(gs_pmu_ctx));
-    if (!ctx) return 0;
-    gs_os_page_faults(&ctx->minflt0, &ctx->majflt0);
+R"GSRT(static void gs_pmu_ctx_init(gs_pmu_ctx *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
 #if defined(__linux__) && !defined(__TINYC__)
     static const uint64_t cfgs[4] = {
         PERF_COUNT_HW_CPU_CYCLES,
@@ -11682,7 +11783,8 @@ R"GSRT(GS_API int64_t gs_pmu_begin(void) {
     for (int i = 0; i < 4; i++) ctx->fds[i] = -1;
     ctx->hw_ok = 1;
     for (int i = 0; i < 4; i++) {
-        ctx->fds[i] = gs_perf_open_hw(cfgs[i]);
+        int gfd = (i == 0) ? -1 : ctx->fds[0];
+        ctx->fds[i] = gs_perf_open_hw(cfgs[i], gfd);
         if (ctx->fds[i] < 0) {
             ctx->hw_ok = 0;
             for (int j = 0; j < i; j++) {
@@ -11692,16 +11794,49 @@ R"GSRT(GS_API int64_t gs_pmu_begin(void) {
         }
     }
 #endif
+}
+
+)GSRT"
+R"GSRT(static void gs_pmu_ctx_destroy(gs_pmu_ctx *ctx) {
+    if (!ctx) return;
+#if defined(__linux__) && !defined(__TINYC__)
+    for (int i = 3; i >= 0; i--) {
+        if (ctx->fds[i] >= 0) { close(ctx->fds[i]); ctx->fds[i] = -1; }
+    }
+    ctx->hw_ok = 0;
+#endif
+}
+
+)GSRT"
+R"GSRT(/* Reusable PMU group (Stage 37C-Perf): opens 1 PERF_FORMAT_GROUP leader + 3 siblings ONCE;
+   each begin/end does ioctl(RESET/ENABLE/DISABLE) + 1 atomic read() with 0 calloc / 0 FD churn! */
+GS_API int64_t gs_pmu_group_open(void) {
+    gs_pmu_ctx *ctx = (gs_pmu_ctx *)calloc(1, sizeof(gs_pmu_ctx));
+    if (!ctx) return 0;
+    gs_pmu_ctx_init(ctx);
+    return (int64_t)(uintptr_t)ctx;
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_pmu_group_begin(int64_t handle) {
+    gs_pmu_ctx *ctx = (gs_pmu_ctx *)(uintptr_t)handle;
+    if (!ctx) return;
+    gs_os_page_faults(&ctx->minflt0, &ctx->majflt0);
+#if defined(__linux__) && !defined(__TINYC__)
+    if (ctx->hw_ok && ctx->fds[0] >= 0) {
+        (void)ioctl(ctx->fds[0], PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP);
+        (void)ioctl(ctx->fds[0], PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP);
+    }
+#endif
     ctx->t0_ns = gs_os_clock_ns();
     ctx->c0 = gs_rdtscp();
-    return (int64_t)(uintptr_t)ctx;
 }
 
 )GSRT"
 R"GSRT(/* Writes 8 int64_t little-endian values into out64 (must be >= 64 bytes):
    [0]=elapsed_ns, [1]=cycles, [2]=instructions, [3]=branch_misses,
    [4]=cache_misses, [5]=minor_faults, [6]=major_faults, [7]=hw_pmu_ok (0/1). */
-GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
+GS_API void gs_pmu_group_end(int64_t handle, sl_u8 out64) {
     uint64_t c1 = gs_rdtscp();
     int64_t t1_ns = gs_os_clock_ns();
     int64_t vals[8];
@@ -11709,15 +11844,12 @@ GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
     gs_pmu_ctx *ctx = (gs_pmu_ctx *)(uintptr_t)handle;
     if (ctx) {
 #if defined(__linux__) && !defined(__TINYC__)
-        int64_t hw[4] = { 0, 0, 0, 0 };
-        int all_read = ctx->hw_ok;
-        for (int i = 0; i < 4; i++) {
-            if (ctx->fds[i] >= 0) {
-                uint64_t v = 0;
-                if (read(ctx->fds[i], &v, sizeof(v)) == (ssize_t)sizeof(v)) hw[i] = (int64_t)v;
-                else all_read = 0;
-                close(ctx->fds[i]);
-                ctx->fds[i] = -1;
+        int all_read = 0;
+        uint64_t grp[5] = { 0, 0, 0, 0, 0 }; /* nr, cycles, insns, br_miss, cache_miss */
+        if (ctx->hw_ok && ctx->fds[0] >= 0) {
+            (void)ioctl(ctx->fds[0], PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP);
+            if (read(ctx->fds[0], grp, sizeof(grp)) == (ssize_t)sizeof(grp) && grp[0] == 4) {
+                all_read = 1;
             }
         }
 #endif
@@ -11729,16 +11861,38 @@ GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
         vals[6] = majflt1 >= ctx->majflt0 ? (majflt1 - ctx->majflt0) : 0;
 #if defined(__linux__) && !defined(__TINYC__)
         if (all_read) {
-            if (hw[0] > 0) vals[1] = hw[0];
-            vals[2] = hw[1];
-            vals[3] = hw[2];
-            vals[4] = hw[3];
+            if (grp[1] > 0) vals[1] = (int64_t)grp[1];
+            vals[2] = (int64_t)grp[2];
+            vals[3] = (int64_t)grp[3];
+            vals[4] = (int64_t)grp[4];
             vals[7] = 1;
         }
 #endif
-        free(ctx);
     }
     if (out64.data && out64.len >= 64) memcpy(out64.data, vals, 64);
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_pmu_group_close(int64_t handle) {
+    gs_pmu_ctx *ctx = (gs_pmu_ctx *)(uintptr_t)handle;
+    if (!ctx) return;
+    gs_pmu_ctx_destroy(ctx);
+    free(ctx);
+}
+
+)GSRT"
+R"GSRT(/* Legacy one-shot wrapper: per-call PmuGroup (zero thread-exit FD leak, safe when nested;
+   hot loops use `gs_pmu_group_open`/`begin`/`end`/`close` directly for 0 FD/calloc churn). */
+GS_API int64_t gs_pmu_begin(void) {
+    int64_t h = gs_pmu_group_open();
+    gs_pmu_group_begin(h);
+    return h;
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
+    gs_pmu_group_end(handle, out64);
+    gs_pmu_group_close(handle);
 }
 
 )GSRT"

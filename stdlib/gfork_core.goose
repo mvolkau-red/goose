@@ -482,43 +482,57 @@ fn arena_index_find(buckets: dictionary<u64, i64>&, nodes: const KvRec[:], arena
     return -1;
 }
 
-// Inserts or updates `(table_id, key)` in place (enforcing `lsn >= existing.lsn` when `monotonic`).
+// Inserts or updates `(table_id, key)` in place using ONE single hash probe (`with_entry`),
+// enforcing `lsn >= existing.lsn` when `monotonic`.
 fn arena_index_put(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8[>..]&,
                    table_id: u8, deleted: bool, lsn: u64, ts: u64, epoch: u64,
                    key: const u8[:], val: const u8[:], monotonic: bool) -> KvRec {
-    let existing = arena_index_find(buckets, nodes[..], arena[..], table_id, key, true);
-    if monotonic && existing >= 0 && nodes[existing].active && lsn < nodes[existing].lsn {
-        return nodes[existing];
-    }
-    let ko = arena.len;
-    arena.append(key);
-    let vo = arena.len;
-    arena.append(val);
-    var rec = KvRec {
-        table_id: table_id,
-        deleted: deleted,
-        lsn: lsn,
-        ts: ts,
-        epoch: epoch,
-        k_off: ko,
-        k_len: key.len,
-        v_off: vo,
-        v_len: val.len,
-        next: -1,
-        active: true,
+    let kh = key_hash64(table_id, key);
+    var out_rec = KvRec {};
+    buckets.with_entry(kh, -1) { head, _ =>
+        var existing: i64 = -1;
+        var idx = head;
+        while idx >= 0 {
+            let r = nodes[idx];
+            if r.table_id == table_id && arena[r.k_off..r.k_off + r.k_len] == key {
+                existing = idx;
+                break;
+            }
+            idx = r.next;
+        }
+        if monotonic && existing >= 0 && nodes[existing].active && lsn < nodes[existing].lsn {
+            out_rec = nodes[existing];
+        } else {
+            let ko = arena.len;
+            arena.append(key);
+            let vo = arena.len;
+            arena.append(val);
+            var rec = KvRec {
+                table_id: table_id,
+                deleted: deleted,
+                lsn: lsn,
+                ts: ts,
+                epoch: epoch,
+                k_off: ko,
+                k_len: key.len,
+                v_off: vo,
+                v_len: val.len,
+                next: -1,
+                active: true,
+            };
+            if existing >= 0 {
+                rec.next = nodes[existing].next;
+                nodes[existing] = rec;
+            } else {
+                rec.next = head;
+                let ni = nodes.len;
+                nodes.push(rec);
+                head = ni;
+            }
+            out_rec = rec;
+        }
     };
-    if existing >= 0 {
-        rec.next = nodes[existing].next;
-        nodes[existing] = rec;
-    } else {
-        let kh = key_hash64(table_id, key);
-        let prev = ::get(buckets, kh);
-        rec.next = if prev != null { prev } else { -1 };
-        let ni = nodes.len;
-        nodes.push(rec);
-        let _ = buckets.insert(kh, ni);
-    }
-    return rec;
+    return out_rec;
 }
 
 struct WalReq {

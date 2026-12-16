@@ -1888,7 +1888,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #include "query.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "asm", "check", "doc", "test", "do", "dev", "sim", "tla", "query", "fix", "explain", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "asm", "bench", "check", "doc", "test", "do", "dev", "sim", "tla", "query", "fix", "explain", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // Stage 36B: Smart Zero-Ceremony CLI Defaults helpers (fail-closed on ambiguity).
@@ -2510,7 +2510,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     bool any_exact = false;
     for (auto &m : matches) if (m.exact) { any_exact = true; break; }
     size_t total_insns = 0, simd_ops = 0, cmov_ops = 0, stack_ops = 0, trap_calls = 0;
-    string mca_body;
+    string mca_body, mca_scoped;
+    bool mca_in_region = false, mca_has_region = false;
     auto is_mca_skip = [](const string &s) -> bool {
         auto sp = s.find_first_of(" \t");
         string_view mn = sp == string::npos ? string_view(s) : string_view(s).substr(0, sp);
@@ -2526,6 +2527,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     };
     for (auto &m : matches) {
         if (any_exact && !m.exact) continue;
+        mca_in_region = false;
         printf("; ==== %s (%s) ====\n", m.sym.c_str(), disasm.c_str());
         for (auto &l : m.lines) {
             printf("%s\n", l.c_str());
@@ -2548,9 +2550,18 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 insn.find("gs_slicefail") != string::npos || insn.find("gs_contractfail") != string::npos)
                 trap_calls++;
             auto clean = insn;
+            if (insn.find("<gs_mca_begin") != string::npos || insn.find("<_gs_mca_begin") != string::npos) {
+                mca_in_region = true; mca_has_region = true; continue;
+            }
+            if (insn.find("<gs_mca_end") != string::npos || insn.find("<_gs_mca_end") != string::npos) {
+                mca_in_region = false; continue;
+            }
             if (auto h = clean.find('#'); h != string::npos) clean.resize(h);
             if (auto a = clean.find('<'); a != string::npos) clean.resize(a);
-            if (!is_mca_skip(clean)) Append(mca_body, "  ", clean, "\n");
+            if (!is_mca_skip(clean)) {
+                Append(mca_body, "  ", clean, "\n");
+                if (mca_in_region) Append(mca_scoped, "  ", clean, "\n");
+            }
         }
     }
     printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu\n",
@@ -2832,9 +2843,10 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         if (!mprobe.started || mprobe.code != 0) {
             fprintf(stderr, "note: llvm-mca not found on PATH; skipping port-pressure analysis\n");
         } else if (!mca_body.empty()) {
+            const string &use_body = (mca_has_region && !mca_scoped.empty()) ? mca_scoped : mca_body;
             auto sfile = cat(work, "/mca.s");
-            WriteFileMakingDirs(sfile, is_x86 ? cat(".intel_syntax noprefix\n.text\n", mca_body)
-                                              : cat(".text\n", mca_body));
+            WriteFileMakingDirs(sfile, is_x86 ? cat(".intel_syntax noprefix\n.text\n# LLVM-MCA-BEGIN\n", use_body, "# LLVM-MCA-END\n")
+                                              : cat(".text\n// LLVM-MCA-BEGIN\n", use_body, "// LLVM-MCA-END\n"));
             vector<string> mcmd = { "llvm-mca" };
             if (!cpu.empty() && cpu != "native") mcmd.push_back(cat("-mcpu=", cpu));
             mcmd.push_back(sfile);
@@ -2847,6 +2859,72 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         }
     }
     return 0;
+}
+
+// Stage 37C-Perf: Thin zero-parser `goose bench` passthrough (~40 LOC, modeled on `goose sim`).
+// Builds target with `--release --cpu=native` (adding `-DGS_ALLOC_PROF=1` iff `--alloc` is passed)
+// and execs the native binary forwarding all flags (`--filter`, `--save-baseline`, `--baseline`,
+// `--max-regress`, `--deterministic`, `--alloc`). `--mca` delegates to `goose asm --mca`.
+static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
+    string file, filter, stdlibdir, cpu = "native";
+    bool alloc_prof = false, use_mca = false, use_callgrind = false;
+    vector<string> fwd;
+    for (int i = firstarg; i < argc; i++) {
+        string a = argv[i];
+        if (a == "--alloc") { alloc_prof = true; fwd.push_back(a); }
+        else if (a == "--mca") { use_mca = true; }
+        else if (a == "--deterministic") { fwd.push_back(a); }
+        else if (a == "--callgrind") { use_callgrind = true; fwd.push_back("--deterministic"); }
+        else if (a == "--cpu" && i + 1 < argc) { cpu = argv[++i]; }
+        else if (a.rfind("--cpu=", 0) == 0) { cpu = a.substr(6); }
+        else if (a == "--stdlib" && i + 1 < argc) { stdlibdir = argv[++i]; }
+        else if (a == "--filter" && i + 1 < argc) { filter = argv[++i]; fwd.push_back(a); fwd.push_back(filter); }
+        else if (a.rfind("--filter=", 0) == 0) { filter = a.substr(9); fwd.push_back(a); }
+        else if ((a == "--baseline" || a == "--save-baseline" || a == "--max-regress") && i + 1 < argc) {
+            fwd.push_back(a); fwd.push_back(argv[++i]);
+        }
+        else if (a.size() > 0 && a[0] != '-' && file.empty()) { file = ResolveGooseStem(a); }
+        else { fwd.push_back(a); }
+    }
+    if (file.empty() || !FileExists(file)) {
+        fprintf(stderr, "usage: goose bench <file.goose> [--filter NAME] [--alloc] [--deterministic] [--mca] [--save-baseline F] [--baseline F] [--max-regress PCT]\n");
+        return 1;
+    }
+    if (use_mca) {
+        if (filter.empty()) {
+            fprintf(stderr, "error: goose bench --mca requires --filter <fn>\n");
+            return 2;
+        }
+        vector<string> acmd = { exe, "asm", "--mca", "--opt-remarks", cat("--cpu=", cpu), file, filter };
+        if (!stdlibdir.empty()) { acmd.push_back("--stdlib"); acmd.push_back(stdlibdir); }
+        return RunPassthrough(acmd);
+    }
+    string tmpdir = cat(GooseHome(), "/bench_work_", RandomHex16());
+    std::error_code ec;
+    filesystem::create_directories(filesystem::path(tmpdir), ec);
+#ifdef _WIN32
+    string bin = cat(tmpdir, "/bench_bin.exe");
+#else
+    string bin = cat(tmpdir, "/bench_bin");
+#endif
+    vector<string> bcmd = { exe, "build", "--release", cat("--cpu=", cpu), "-o", bin };
+    if (alloc_prof) { bcmd.push_back("-D"); bcmd.push_back("GS_ALLOC_PROF=1"); }
+    if (!stdlibdir.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlibdir); }
+    bcmd.push_back(file);
+    int brc = RunPassthrough(bcmd);
+    if (brc != 0) { filesystem::remove_all(filesystem::path(tmpdir), ec); return brc; }
+    vector<string> rcmd;
+    if (use_callgrind) {
+        string cg_out = cat(PathStem(file), ".callgrind.out");
+        rcmd = { "valgrind", "--tool=callgrind", "--cache-sim=yes", cat("--callgrind-out-file=", cg_out), bin };
+        fprintf(stderr, "note: writing callgrind profile to %s\n", cg_out.c_str());
+    } else {
+        rcmd = { bin };
+    }
+    for (auto &f : fwd) rcmd.push_back(f);
+    int rc = RunPassthrough(rcmd);
+    filesystem::remove_all(filesystem::path(tmpdir), ec);
+    return rc;
 }
 
 static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
@@ -3208,6 +3286,7 @@ int Main(int argc, char **argv) {
     }
     if (verb == "dev") return RunDev(exe, argc, argv, firstarg);
     if (verb == "asm") return RunAsm(exe, argc, argv, firstarg);
+    if (verb == "bench") return RunBench(exe, argc, argv, firstarg);
     if (verb == "tla") return RunTla(exe, argc, argv, firstarg);
     if (verb == "explain") {
         string efmt = "text";

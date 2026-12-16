@@ -203,6 +203,23 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_UNLIKELY(x) (!!(x))
 #define GS_UNPREDICTABLE(x) (!!(x))
 #endif
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__) && defined(__x86_64__)
+static inline uint64_t gs_select_cmov_u64(uint8_t cond, uint64_t a, uint64_t b) {
+    uint64_t out = b;
+    __asm__("testb %1, %1\n\tcmovneq %2, %0" : "+r"(out) : "r"(cond), "rm"(a) : "cc");
+    return out;
+}
+#define GS_SELECT_SCALAR(T, c, a, b) ((T)gs_select_cmov_u64((uint8_t)(!!(c)), (uint64_t)(a), (uint64_t)(b)))
+#elif defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__) && defined(__aarch64__)
+static inline uint64_t gs_select_cmov_u64(uint32_t cond, uint64_t a, uint64_t b) {
+    uint64_t out;
+    __asm__("cmp %w1, #0\n\tcsel %0, %2, %3, ne" : "=r"(out) : "r"(cond), "r"(a), "r"(b) : "cc");
+    return out;
+}
+#define GS_SELECT_SCALAR(T, c, a, b) ((T)gs_select_cmov_u64((uint32_t)(!!(c)), (uint64_t)(a), (uint64_t)(b)))
+#else
+#define GS_SELECT_SCALAR(T, c, a, b) (GS_UNPREDICTABLE(c) ? (a) : (b))
+#endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
 #if defined(__GNUC__) || defined(__clang__)
@@ -1198,6 +1215,8 @@ typedef struct {
     int entry_state;
     int is_attached;
     int64_t ct_depth;
+    uint64_t alloc_prof_bytes;
+    uint64_t alloc_prof_ops;
 } gs_prog_tls;
 
 GS_API gs_prog_tls *gs_tls_state(void);
@@ -1603,6 +1622,82 @@ static GS_INLINE void gs_secure_zero(void *ptr, int64_t len) {
     _ReadWriteBarrier();
 #endif
 }
+
+/* Stage 37C-Perf: Optimization barriers, LLVM-MCA loop markers, and opt-in
+   `-DGS_ALLOC_PROF=1` bump-allocator profiler (0 instructions in release!). */
+static GS_INLINE uint64_t gs_black_box_u64(uint64_t x) {
+    return gs_ct_barrier_u64(x);
+}
+static GS_INLINE double gs_black_box_f64(double x) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && (defined(__x86_64__) || defined(__SSE2__))
+    __asm__ __volatile__("" : "+x"(x));
+    return x;
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && defined(__aarch64__)
+    __asm__ __volatile__("" : "+w"(x));
+    return x;
+#else
+    volatile double v = x;
+    return v;
+#endif
+}
+static GS_INLINE void gs_clobber_memory(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__wasm__) && !defined(__wasi__)
+    __asm__ __volatile__("" ::: "memory");
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
+#endif
+}
+#if defined(__GNUC__) || defined(__clang__)
+#define GS_NOINLINE_UNUSED GS_NOINLINE __attribute__((unused))
+#else
+#define GS_NOINLINE_UNUSED GS_NOINLINE
+#endif
+static GS_NOINLINE_UNUSED void gs_mca_begin(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__wasm__) && !defined(__wasi__)
+    __asm__ __volatile__("" : : "i"(1) : "memory");
+#endif
+}
+static GS_NOINLINE_UNUSED void gs_mca_end(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__wasm__) && !defined(__wasi__)
+    __asm__ __volatile__("" : : "i"(2) : "memory");
+#endif
+}
+
+#if defined(GS_ALLOC_PROF) && GS_ALLOC_PROF
+#if defined(__TINYC__) && GS_NEED_THREADS && defined(GS_SEPARATE_RUNTIME)
+#define gs_alloc_prof_bytes (gs_tls_state()->alloc_prof_bytes)
+#define gs_alloc_prof_ops   (gs_tls_state()->alloc_prof_ops)
+#elif defined(GS_MULTI_TU)
+#ifdef GS_MAIN_TU
+GS_TLS uint64_t gs_alloc_prof_bytes = 0;
+GS_TLS uint64_t gs_alloc_prof_ops   = 0;
+#else
+extern GS_TLS uint64_t gs_alloc_prof_bytes;
+extern GS_TLS uint64_t gs_alloc_prof_ops;
+#endif
+#else
+static GS_TLS uint64_t gs_alloc_prof_bytes = 0;
+static GS_TLS uint64_t gs_alloc_prof_ops   = 0;
+#endif
+static GS_INLINE void gs_alloc_prof_bump(int64_t n) {
+    if (n > 0) {
+        gs_alloc_prof_bytes += (uint64_t)n;
+        gs_alloc_prof_ops += 1;
+    }
+}
+static GS_INLINE void gs_alloc_prof_reset(void) {
+    gs_alloc_prof_bytes = 0;
+    gs_alloc_prof_ops = 0;
+}
+static GS_INLINE int64_t gs_alloc_prof_bytes_get(void) { return (int64_t)gs_alloc_prof_bytes; }
+static GS_INLINE int64_t gs_alloc_prof_ops_get(void)   { return (int64_t)gs_alloc_prof_ops; }
+#define GS_BUMP(top, n) do { int64_t _gs_bn = (int64_t)(n); (top) += _gs_bn; gs_alloc_prof_bump(_gs_bn); } while (0)
+#else
+static GS_INLINE void gs_alloc_prof_reset(void) {}
+static GS_INLINE int64_t gs_alloc_prof_bytes_get(void) { return 0; }
+static GS_INLINE int64_t gs_alloc_prof_ops_get(void)   { return 0; }
+#define GS_BUMP(top, n) ((top) += (n))
+#endif
 
 /* Stage 32D zero-overhead pattern matching helpers: strict-aliasing-safe unaligned
    little-endian word loads (folds to 1 instruction on x86-64/ARM64/TinyCC) and

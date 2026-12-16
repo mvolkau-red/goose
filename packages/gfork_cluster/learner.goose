@@ -8,7 +8,7 @@
 //     stale-key-pruning `learner_resync_from_core`, and causal `min_lsn` Read-Your-Writes!
 namespace learner;
 
-import std, sim, binary, gfork_core, gfork_kv, gfork_wire, tcp;
+import std, sim, binary, gfork_core, gfork_kv, gfork_wire, tcp, string_dictionary;
 
 enum LearnerReadStatus {
     Hit,
@@ -23,6 +23,16 @@ enum LearnerPullStatus {
     CrcErr,
     NetErr,
     IoErr,
+}
+
+struct VerifiedFrame {
+    off:       i64 = 0,
+    total_len: i64 = 0,
+    key_len:   i64 = 0,
+    op:        u8  = 0,
+    table_id:  u8  = 0,
+    lsn:       u64 = 0,
+    frame_crc: u32 = 0,
 }
 
 struct WalLearner {
@@ -72,7 +82,8 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
         return LearnerPullStatus.NeedResync, 0;
     }
 
-    // Phase 1: zero-allocation pre-validation pass over all frames in `raw`.
+    // Phase 1: single-pass CRC32C pre-validation recording verified frame descriptors (no double CRC!).
+    var frames: VerifiedFrame[>..] = [];
     var v_off: i64 = 0;
     var v_crc = chk_crc;
     var v_lsn = lr.applied_lsn;
@@ -95,23 +106,25 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
             }
             v_lsn = fr.lsn;
         }
+        frames.push(VerifiedFrame {
+            off: v_off, total_len: fr.total_len, key_len: fr.key_len,
+            op: fr.op, table_id: fr.table_id, lsn: fr.lsn, frame_crc: fr.frame_crc,
+        });
         prev_lsn = fr.lsn;
         has_prev = true;
         v_crc = fr.frame_crc;
         v_off += fr.total_len;
     }
 
-    // Phase 2: all frames verified — commit cursor rotation & apply user KV records (`table_id < TX_TABLE_ID`).
+    // Phase 2: all frames verified — commit cursor rotation & apply without re-running CRC32C!
     lr.wal_base_lsn = chk_base;
     lr.wal_pos = chk_pos;
     lr.wal_crc = chk_crc;
-    var off: i64 = 0;
     var applied: i64 = 0;
-    while off < raw.len {
-        let fr = gfork_core::decode_wal_frame(raw[off..], lr.wal_crc);
-        let k_off = off + gfork_core::WAL_REC_HDR;
+    for fr in frames {
+        let k_off = fr.off + gfork_core::WAL_REC_HDR;
         let k_end = k_off + fr.key_len;
-        let v_end = off + fr.total_len;
+        let v_end = fr.off + fr.total_len;
         if fr.lsn > lr.applied_lsn {
             if fr.table_id < gfork_kv::TX_TABLE_ID {
                 let k = raw[k_off..k_end];
@@ -130,7 +143,6 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
         }
         lr.wal_crc = fr.frame_crc;
         lr.wal_pos += fr.total_len;
-        off += fr.total_len;
     }
     return LearnerPullStatus.Ok, applied;
 }
@@ -224,7 +236,12 @@ fn learner_resync_from_core<DP, DL>(lr: WalLearner&, kv: gfork_kv::GforkKV&, cor
         new_pos += fr.total_len;
     }
 
-    // Collect any existing live user keys in `kv` that are absent or deleted in `snap`, and delete them!
+    // O(N + M) stale-key detection using SwissTable `string_dictionary` (eliminates O(N*M) scan!).
+    var live_set = string_dictionary<u8> {};
+    for rec in snap.recs {
+        if rec.deleted || rec.table_id >= gfork_kv::TX_TABLE_ID { continue; }
+        let _ = insert(live_set, snap.arena[rec.k_off..rec.k_off + rec.k_len], 1 as u8);
+    }
     var stale_keys: u8[>..] = [];
     var stale_offs: i64[>..] = [];
     var stale_lens: i64[>..] = [];
@@ -232,13 +249,7 @@ fn learner_resync_from_core<DP, DL>(lr: WalLearner&, kv: gfork_kv::GforkKV&, cor
         let ent = kv.ents[ei];
         if ent.tomb { continue; }
         let ek = gfork_kv::entry_key(kv, ei);
-        var still_live = false;
-        for rec in snap.recs {
-            if rec.deleted || rec.table_id >= gfork_kv::TX_TABLE_ID { continue; }
-            let rk = snap.arena[rec.k_off..rec.k_off + rec.k_len];
-            if rk == ek { still_live = true; break; }
-        }
-        if !still_live {
+        if !contains(live_set, ek) {
             stale_offs.push(stale_keys.len);
             stale_lens.push(ek.len);
             stale_keys.append(ek);

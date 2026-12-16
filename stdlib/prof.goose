@@ -282,13 +282,46 @@ fn check_baseline(path: const u8[:], metrics: const Metric[:], max_regress_pct: 
     return all_ok;
 }
 
-// ---- Muratori-style Hardware Repetition Tester & PMU Counters (Stage 34B) ----
+// ---- Muratori-style Hardware Repetition Tester & PMU Counters (Stage 34B / 37C-Perf) ----
 extern fn rdtscp() -> u64 = "gs_rdtscp";
 extern fn pmu_begin_raw() -> i64 = "gs_pmu_begin";
 extern fn pmu_end_raw(handle: i64, out64: u8[:]) = "gs_pmu_end";
+extern fn pmu_group_open_raw() -> i64 = "gs_pmu_group_open";
+extern fn pmu_group_begin_raw(handle: i64) = "gs_pmu_group_begin";
+extern fn pmu_group_end_raw(handle: i64, out64: u8[:]) = "gs_pmu_group_end";
+extern fn pmu_group_close_raw(handle: i64) = "gs_pmu_group_close";
+pure extern fn black_box_u64_raw(x: u64) -> u64 = "gs_black_box_u64";
+pure extern fn black_box_f64_raw(x: f64) -> f64 = "gs_black_box_f64";
+pure extern fn clobber_memory() = "gs_clobber_memory";
+pure extern fn mca_begin() = "gs_mca_begin";
+pure extern fn mca_end() = "gs_mca_end";
+extern fn alloc_prof_reset() = "gs_alloc_prof_reset";
+extern fn alloc_prof_bytes() -> i64 = "gs_alloc_prof_bytes_get";
+extern fn alloc_prof_ops() -> i64 = "gs_alloc_prof_ops_get";
 
-// Linear sealed PMU handle: statically prevents forging, double-freeing, or leaking perf FDs.
+// Generic optimization barrier (`prof::black_box<T>`): prevents LLVM/GCC from constant-folding
+// or dead-code-eliminating benchmark inputs/outputs without manual `sink ^= ...` boilerplate!
+fn black_box<T>(x: T) -> T {
+    #if is_int<T> {
+        return black_box_u64_raw(x as! u64) as! T;
+    } else #if same<T, bool> {
+        return black_box_u64_raw(if x { 1 } else { 0 }) != 0;
+    } else #if same<T, f64> {
+        return black_box_f64_raw(x);
+    } else #if same<T, f32> {
+        return black_box_f64_raw(x as f64) as f32;
+    } else {
+        clobber_memory();
+        return x;
+    }
+}
+
+// Linear sealed PMU handle & reusable `PERF_FORMAT_GROUP` handle (0 calloc / 0 per-iter FD churn!).
 struct PmuHandle {
+    sealed raw: i64,
+}
+
+struct PmuGroup {
     sealed raw: i64,
 }
 
@@ -303,13 +336,7 @@ struct PmuSample {
     hw_pmu_ok:     bool = false,
 }
 
-trusted fn pmu_begin() -> linear PmuHandle {
-    return PmuHandle { raw: pmu_begin_raw() };
-}
-
-trusted fn pmu_end(h: linear PmuHandle) -> PmuSample {
-    var raw: u8[64] = [0; 64];
-    pmu_end_raw(h.raw, raw[..]);
+fn decode_pmu_sample(raw: const u8[64]&) -> PmuSample {
     return PmuSample {
         elapsed_ns:    load_le64(raw[..], 0) as! i64,
         cycles:        load_le64(raw[..], 8) as! i64,
@@ -320,6 +347,34 @@ trusted fn pmu_end(h: linear PmuHandle) -> PmuSample {
         major_faults:  load_le64(raw[..], 48) as! i64,
         hw_pmu_ok:     load_le64(raw[..], 56) != 0,
     };
+}
+
+trusted fn pmu_group_open() -> linear PmuGroup {
+    return PmuGroup { raw: pmu_group_open_raw() };
+}
+
+trusted fn pmu_group_begin(g: const PmuGroup&) {
+    pmu_group_begin_raw(g.raw);
+}
+
+trusted fn pmu_group_end(g: const PmuGroup&) -> PmuSample {
+    var raw: u8[64] = [0; 64];
+    pmu_group_end_raw(g.raw, raw[..]);
+    return decode_pmu_sample(raw);
+}
+
+trusted fn pmu_group_close(g: linear PmuGroup) {
+    if g.raw != 0 { pmu_group_close_raw(g.raw); }
+}
+
+trusted fn pmu_begin() -> linear PmuHandle {
+    return PmuHandle { raw: pmu_begin_raw() };
+}
+
+trusted fn pmu_end(h: linear PmuHandle) -> PmuSample {
+    var raw: u8[64] = [0; 64];
+    pmu_end_raw(h.raw, raw[..]);
+    return decode_pmu_sample(raw);
 }
 
 struct RepResult {
@@ -359,11 +414,13 @@ fn repeat_test<F>(bytes_per_iter: i64, min_iters: i64 = 16, max_ms: i64 = 500, m
     var iters: i64 = 0;
     let clamped_ms = clamp(max_ms, 0, 3600000);
     let deadline_ns = clamped_ms * 1000000;
+    let grp = pmu_group_open();
+    defer pmu_group_close(grp);
     var last_improve = clock_ns();
     while iters < max_iters {
-        let h = pmu_begin();
+        pmu_group_begin(grp);
         F();
-        let s = pmu_end(h);
+        let s = pmu_group_end(grp);
         iters += 1;
         if !have || sample_is_better(s, best) {
             best = s;
@@ -549,4 +606,92 @@ fn dudect_t_stat<F0: fn(), F1: fn()>(n_trials: i64 = 4000, warmup: i64 = 400) ->
         leaked_warn:      max_t > 4.5,
         leaked_ci:        max_t > 10.0,
     };
+}
+
+// ---- Stage 37C-Perf: Adaptive `Bench` Harness (used by `#platform bench;` / `goose bench`) ----
+struct Bench {
+    bytes:             i64  = 0,
+    min_ns:            f64  = 0.0,
+    p50_ns:            f64  = 0.0,
+    p99_ns:            f64  = 0.0,
+    gb_per_sec:        f64  = 0.0,
+    ipc:               f64  = 0.0,
+    cycles_per_byte:   f64  = 0.0,
+    insns_per_op:      f64  = 0.0,
+    bump_bytes_per_op: f64  = 0.0,
+    alloc_ops_per_op:  f64  = 0.0,
+    peak_bytes:        i64  = 0,
+    hw_pmu_ok:         bool = false,
+    batch_size:        i64  = 1,
+    epochs:            i64  = 0,
+}
+
+// Runs `F()` with adaptive batching targeting >= 100 us per timed epoch (eliminating timer
+// quantization), reusable `PmuGroup` (0 calloc / 0 FD churn), and opt-in `-DGS_ALLOC_PROF=1` tracking.
+fn bench_run<F>(b: Bench&, min_epochs: i64 = 16, max_ms: i64 = 250) {
+    // 1. Warmup + calibrate batch size so one epoch takes >= 100 us.
+    F();
+    var batch: i64 = 1;
+    while batch < 1048576 {
+        let t0 = clock_ns();
+        for _ in 0..batch { F(); }
+        let dt = clock_ns() - t0;
+        if dt >= 100000 { break; }
+        batch *= 4;
+    }
+    b.batch_size = batch;
+
+    // 2. Measure bump allocations over one clean batch (0 overhead unless `-DGS_ALLOC_PROF=1`).
+    alloc_prof_reset();
+    for _ in 0..batch { F(); }
+    let tot_b = alloc_prof_bytes();
+    b.bump_bytes_per_op = (tot_b as f64) / (batch as f64);
+    b.alloc_ops_per_op  = (alloc_prof_ops() as f64) / (batch as f64);
+    b.peak_bytes        = tot_b;
+
+    // 3. Collect timed epochs with a single reusable `PmuGroup` (0 per-epoch heap allocations so
+    //    `@bench_zero_alloc` passes Axiom A3 `#assert !effects<F>().has(Alloc)`!).
+    let grp = pmu_group_open();
+    defer pmu_group_close(grp);
+    var ns_samples: f64[128] = [0.0; 128];
+    var best = PmuSample {};
+    var have = false;
+    let deadline = clock_ns() + clamp(max_ms, 10, 60000) * 1000000;
+    var ep: i64 = 0;
+    while ep < 128 {
+        pmu_group_begin(grp);
+        for _ in 0..batch { F(); }
+        let s = pmu_group_end(grp);
+        let ns_op = (s.elapsed_ns as f64) / (batch as f64);
+        ns_samples[ep] = ns_op;
+        if !have || sample_is_better(s, best) { best = s; have = true; }
+        ep += 1;
+        if ep >= min_epochs && clock_ns() >= deadline { break; }
+    }
+    if ep > 0 {
+        // In-place insertion sort (ep <= 128): 0 heap allocations so `@bench_zero_alloc` passes Axiom A3!
+        for i in 1..ep {
+            let v = ns_samples[i];
+            var j = i;
+            while j > 0 && ns_samples[j - 1] > v {
+                ns_samples[j] = ns_samples[j - 1];
+                j -= 1;
+            }
+            ns_samples[j] = v;
+        }
+        b.min_ns = ns_samples[0];
+        b.p50_ns = ns_samples[ep >> 1];
+        b.p99_ns = ns_samples[((ep - 1) * 99) / 100];
+    }
+    b.epochs = ep;
+    b.hw_pmu_ok = best.hw_pmu_ok;
+    if b.bytes > 0 {
+        let total_b = (b.bytes as f64) * (batch as f64);
+        if best.elapsed_ns > 0 { b.gb_per_sec = total_b / (best.elapsed_ns as f64); }
+        if best.cycles > 0 { b.cycles_per_byte = (best.cycles as f64) / total_b; }
+    }
+    if best.hw_pmu_ok && best.instructions > 0 {
+        b.insns_per_op = (best.instructions as f64) / (batch as f64);
+        if best.cycles > 0 { b.ipc = (best.instructions as f64) / (best.cycles as f64); }
+    }
 }

@@ -33,12 +33,13 @@ fn extract_trace_states(verdict_json: const u8[:], out_states: csr::CsrBytes&) {
     };
 }
 
-// Parse `--step-state` JSON `"successors": [{"action": ..., "state": {...}}, ...]` and compare exact state JSON.
-fn state_can_step_to(tlc_bin: const u8[:], spec: const u8[:], cfg: const u8[:],
-                     from_state: const u8[:], to_state: const u8[:], timeout_ms: i64) -> bool {
+// Parse `--step-state` JSON `"successors": [{"action": ..., "state": {...}}, ...]` into `out_succs`
+// ONCE per outer state (eliminating 10–60x redundant `tlc` subprocess spawns during shrinking!).
+fn collect_step_successors(tlc_bin: const u8[:], spec: const u8[:], cfg: const u8[:],
+                           from_state: const u8[:], timeout_ms: i64, out_succs: csr::CsrBytes&) -> bool {
+    csr::csr_clear(out_succs);
     let rc, out = step_state(spec, cfg, from_state, tlc_bin, timeout_ms);
     if rc != 0 { return false; }
-    var matched = false;
     var r = json::reader(out);
     if json::peek(r) != '{' { return false; }
     json::each_member(r) { key =>
@@ -50,13 +51,21 @@ fn state_can_step_to(tlc_bin: const u8[:], spec: const u8[:], cfg: const u8[:],
                         let start = r.pos;
                         json::skip(r);
                         let end = r.pos;
-                        if end > start && out[start..end] == to_state { matched = true; }
+                        if end > start { let _ = csr::csr_push(out_succs, out[start..end]); }
                     } else { json::skip(r); }
                 };
             };
         } else { json::skip(r); }
     };
-    return matched;
+    return true;
+}
+
+fn succs_contain(succs: const csr::CsrBytes&, target: const u8[:]) -> bool {
+    let n = csr::csr_len(succs);
+    for k in 0..n {
+        if csr::csr_get(succs, k) == target { return true; }
+    }
+    return false;
 }
 
 fn shrink_trace(spec: const u8[:], cfg: const u8[:], tlc_bin: const u8[:] = "",
@@ -120,20 +129,22 @@ fn shrink_trace(spec: const u8[:], cfg: const u8[:], tlc_bin: const u8[:] = "",
         }
     }
 
-    // Pass 2: 1-step forward shortcutting via `tlc --step-state` (strict budget guard `sc_steps < 64`).
+    // Pass 2: 1-step forward shortcutting via `tlc --step-state` (hoisted once per `cur[i]`, budget `sc_steps < 64`).
     var sc_steps: i64 = 0;
+    var succs = csr::CsrBytes {};
     var i: i64 = 0;
     while i + 2 < cur.len && sc_steps < 64 {
+        sc_steps += 1;
         var jumped: i64 = -1;
-        var j = cur.len - 1;
-        while j > i + 1 && sc_steps < 64 {
-            sc_steps += 1;
-            if state_can_step_to(tools.tlc, t.spec, t.cfg,
-                                 csr::csr_get(states, cur[i]), csr::csr_get(states, cur[j]), timeout_ms) {
-                jumped = j;
-                break;
+        if collect_step_successors(tools.tlc, t.spec, t.cfg, csr::csr_get(states, cur[i]), timeout_ms, succs) {
+            var j = cur.len - 1;
+            while j > i + 1 {
+                if succs_contain(succs, csr::csr_get(states, cur[j])) {
+                    jumped = j;
+                    break;
+                }
+                j -= 1;
             }
-            j -= 1;
         }
         if jumped > i + 1 {
             var nxt: i64[>..] = [];
@@ -141,9 +152,8 @@ fn shrink_trace(spec: const u8[:], cfg: const u8[:], tlc_bin: const u8[:] = "",
             for k in jumped..cur.len { nxt.push(cur[k]); }
             cur.clear();
             for idx in nxt { cur.push(idx); }
-        } else {
-            i += 1;
         }
+        i += 1;
     }
 
     var res: u8[>..] = [];

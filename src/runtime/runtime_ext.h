@@ -751,6 +751,10 @@ GS_API uint8_t gs_slice_pool_trim(gs_rref nodes, void *tree, sl_u8 items, int64_
 GS_API uint64_t gs_rdtscp(void);
 GS_API int64_t gs_pmu_begin(void);
 GS_API void gs_pmu_end(int64_t handle, sl_u8 out64);
+GS_API int64_t gs_pmu_group_open(void);
+GS_API void gs_pmu_group_begin(int64_t handle);
+GS_API void gs_pmu_group_end(int64_t handle, sl_u8 out64);
+GS_API void gs_pmu_group_close(int64_t handle);
 GS_API uint8_t gs_os_pin_thread(int64_t core_id);
 GS_API uint64_t gs_os_alloc_huge(int64_t bytes);
 GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes);

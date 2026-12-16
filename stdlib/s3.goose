@@ -200,13 +200,10 @@ fn sigv4_authorization(method: const u8[:], canonical_uri: const u8[:], canonica
     // Parse any newline-delimited extra headers (`name:val\n`) and sort together with standard headers!
     var ep: i64 = 0;
     while ep < extra_signed_hdrs.len {
-        var nl = ep;
-        while nl < extra_signed_hdrs.len && extra_signed_hdrs[nl] != '\n' { nl += 1; }
+        let rel_nl = find_byte(extra_signed_hdrs[ep..], '\n');
+        let nl = if rel_nl >= 0 { ep + rel_nl } else { extra_signed_hdrs.len };
         let line = extra_signed_hdrs[ep..nl];
-        var col: i64 = -1;
-        for ci in 0..line.len {
-            if line[ci] == ':' { col = ci; break; }
-        }
+        let col = find_byte(line, ':');
         if col > 0 {
             push_sig_hdr(h_arena, hdrs, trim_ows(line[..col]), line[col + 1..]);
         }

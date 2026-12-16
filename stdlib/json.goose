@@ -370,9 +370,35 @@ fn scan_structural(text: const u8[:], out: u32[>..]&) {
     scan_structural_simd(text, out);
 }
 
-// Fast AVX2 + `clmul64` depth-0 JSON container (`{...}` or `[...]`) skipper:
-// Given `text[at]` == `'{'` or `'['`, returns the index immediately after the matching closing
-// delimiter (skipping strings and nested containers at 64B/iter), or -1 if malformed/unterminated.
+// Updates hybrid 64-bit bitset + overflow stack on a structural brace/bracket token.
+// Returns `1` when depth returns to 0, `-1` on mismatched closer, `0` to keep scanning.
+fn skip_step_delim(ch: u8, depth: i64&, brace_bits: u64&, deep_stack: u8[>..]&) -> i64 {
+    if ch == '{' || ch == '[' {
+        if depth < 64 {
+            if ch == '{' { brace_bits |= (1 as u64) << (depth as! u64); }
+            else { brace_bits &= ~((1 as u64) << (depth as! u64)); }
+        } else {
+            deep_stack.push(if ch == '{' { 1 } else { 0 });
+        }
+        depth += 1;
+        return 0;
+    }
+    depth -= 1;
+    let expect_brace = if depth < 64 {
+        ((brace_bits >> (depth as! u64)) & 1) != 0
+    } else {
+        let top = deep_stack[deep_stack.len - 1] != 0;
+        deep_stack.resize(deep_stack.len - 1, 0);
+        top
+    };
+    if (ch == '}') != expect_brace { return -1; }
+    return if depth == 0 { 1 } else { 0 };
+}
+
+// Fast AVX2 + `clmul64` depth-0 JSON container (`{...}` or `[...]`) skipper (structural-only,
+// for trusted/pre-validated JSON via opt-in `json::skip_unchecked`):
+//   - Guards against out-of-string `\` (falling back to exact scalar scan) and supports arbitrary
+//     nesting depth (`>= 64` spills cleanly into `deep_stack` with 0 allocs for depth `< 64`).
 simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
     if at < 0 || at >= text.len || (text[at] != '{' && text[at] != '[') { return -1; }
     let lo_lut = vsimd::u8x32 { v: [
@@ -389,6 +415,7 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
     let v_zero = vsimd::splat_u8x32(0);
     var depth:        i64 = 1;
     var brace_bits:   u64 = if text[at] == '{' { 1 } else { 0 };
+    var deep_stack:   u8[>..] = [];
     var prev_escaped: u64 = 0;
     var prev_in_str:  u64 = 0;
     var off = at + 1;
@@ -399,6 +426,8 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
                | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_bs)) as u64) << 32);
         let qt = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_qt))
                | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_qt)) as u64) << 32);
+        let saved_pe = prev_escaped;
+        let saved_is = prev_in_str;
         var escaped: u64 = prev_escaped;
         if bs != 0 {
             let em, next_e = swar::odd_backslash_mask(bs, prev_escaped);
@@ -408,6 +437,12 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
             prev_escaped = 0;
         }
         let in_str = vsimd::clmul64(qt & ~escaped, 0xFFFFFFFFFFFFFFFF) ^ prev_in_str;
+        // Guard against stray out-of-string `\` (e.g. `{\"a":1}`): drop cleanly to exact scalar loop!
+        if (bs & ~in_str) != 0 {
+            prev_escaped = saved_pe;
+            prev_in_str = saved_is;
+            break;
+        }
         prev_in_str = ((in_str as! i64) >> 63) as! u64;
         let b0 = vsimd::pshufb_u8x32(lo_lut, v0 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v0));
         let b1 = vsimd::pshufb_u8x32(lo_lut, v1 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v1));
@@ -415,18 +450,9 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
                | (((~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(b1, v_zero))) as u64) << 32)) & ~in_str;
         while br != 0 {
             let bit = ctz(br);
-            let ch = text[off + bit];
-            if ch == '{' || ch == '[' {
-                if depth >= 64 { return -1; }
-                if ch == '{' { brace_bits |= (1 as u64) << (depth as! u64); }
-                else { brace_bits &= ~((1 as u64) << (depth as! u64)); }
-                depth += 1;
-            } else {
-                depth -= 1;
-                let expect_brace = ((brace_bits >> (depth as! u64)) & 1) != 0;
-                if (ch == '}') != expect_brace { return -1; }
-                if depth == 0 { return off + bit + 1; }
-            }
+            let st = skip_step_delim(text[off + bit], depth, brace_bits, deep_stack);
+            if st < 0 { return -1; }
+            if st > 0 { return off + bit + 1; }
             br &= br - 1;
         }
         off += 64;
@@ -441,22 +467,27 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
             esc = true;
         } else if c == '"' {
             in_s = !in_s;
-        } else if !in_s {
-            if c == '{' || c == '[' {
-                if depth >= 64 { return -1; }
-                if c == '{' { brace_bits |= (1 as u64) << (depth as! u64); }
-                else { brace_bits &= ~((1 as u64) << (depth as! u64)); }
-                depth += 1;
-            } else if c == '}' || c == ']' {
-                depth -= 1;
-                let expect_brace = ((brace_bits >> (depth as! u64)) & 1) != 0;
-                if (c == '}') != expect_brace { return -1; }
-                if depth == 0 { return off + 1; }
-            }
+        } else if !in_s && (c == '{' || c == '[' || c == '}' || c == ']') {
+            let st = skip_step_delim(c, depth, brace_bits, deep_stack);
+            if st < 0 { return -1; }
+            if st > 0 { return off + 1; }
         }
         off += 1;
     }
     return -1;
+}
+
+// Opt-in structural-only SIMD skipper for trusted/pre-validated JSON (`skip()` remains RFC 8259 strict!).
+fn skip_unchecked(r: Reader&) {
+    if r.error.len > 0 { return; }
+    let c = peek(r);
+    if c == '{' || c == '[' {
+        let end = skip_container_simd(r.text, r.pos);
+        if end < 0 { fail(r, "malformed container in skip_unchecked"); return; }
+        r.pos = end;
+        return;
+    }
+    skip(r);
 }
 
 // The string whose opening quote is at text[at - 1], from its first byte:

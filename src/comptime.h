@@ -605,7 +605,7 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
             int64_t total = 0;
             auto offs = FieldByteOffsets(st->fields, inst->ftypes, total, ptr_bytes);
             int64_t st_sz = total;
-            int64_t st_align = 1;
+            int64_t st_align = ParseStructAlign(st->notes);
             for (size_t i = 0; i < st->fields.size() && i < inst->ftypes.size(); i++) {
                 if (st->fields[i].ispad) continue;
                 auto fa = TypeAlignOf(inst->ftypes[i], ptr_bytes);
@@ -618,6 +618,8 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
                 out.I(DT_FIELD_LAYOUT, fsz);
                 out.I(DT_FIELD_LAYOUT, fa);
             }
+            int64_t ea = ExplicitStructAlign(inst);
+            if (ea > 1) st_sz = st_sz == 0 ? ea : ((st_sz + ea - 1) / ea * ea);
             out.S(DT_LAYOUT, qname);
             out.I(DT_LAYOUT, st_sz);
             out.I(DT_LAYOUT, st_align);

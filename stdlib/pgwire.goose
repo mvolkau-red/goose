@@ -20,10 +20,7 @@ const MAX_HANDSHAKE_MSGS: i64 = 64;
 const PG_BIGINT_MAX:    u64 = 9223372036854775807;
 
 pure fn has_nul(s: const u8[:]) -> bool {
-    for b in s {
-        if b == 0 { return true; }
-    }
-    return false;
+    return find_byte(s, 0) >= 0;
 }
 
 // ---- PBKDF2-HMAC-SHA256 (32-byte DK, RFC 2898 / RFC 7677) ----
@@ -39,7 +36,7 @@ fn pbkdf2_hmac_sha256_32(password: const u8[:], salt: const u8[:], iters: i64) -
         u = crypto::hmac_sha256(password, u[..]);
         for j in 0..32 { out[j] ^= u[j]; }
     }
-    for j in 0..32 { u[j] = 0; }
+    secure_zero(u[..]);
     return out;
 }
 
@@ -129,10 +126,9 @@ fn read_exact(c: PgConn&, n: i64) -> bool {
             c.rx.clear();
             c.rx_pos = 0;
         } else if c.rx_pos > 65536 {
-            var rem: u8[>..] = [];
-            rem.append(c.rx[c.rx_pos..]);
-            c.rx.clear();
-            c.rx.append(rem[..]);
+            let rem_len = c.rx.len - c.rx_pos;
+            move_from(c.rx[..rem_len], c.rx[c.rx_pos..]);
+            c.rx.resize(rem_len, 0);
             c.rx_pos = 0;
         }
         let rem_ns = deadline_ns - clock_ns();
@@ -201,7 +197,9 @@ fn send_msg(c: PgConn&, tag: u8, payload: const u8[:]) -> bool {
     buf.push(tag);
     binary::write_u32be(buf, (payload.len + 4) as! u32);
     buf.append(payload);
-    return send_raw(c, buf[..]);
+    let ok = send_raw(c, buf[..]);
+    if tag == 'p' { secure_zero(buf[..]); }
+    return ok;
 }
 
 // ---- SCRAM-SHA-256 Handshake (RFC 5802 / RFC 7677) ----
@@ -221,7 +219,7 @@ fn scram_sha256_auth(c: PgConn&, password: const u8[:]) -> bool {
     if !random_bytes(rnd[..]) { close(c); return set_err(c, "pgwire: CSPRNG failed"); }
     var cnonce: u8[>..] = [];
     base64::encode(cnonce, rnd[..]);
-    for i in 0..18 { rnd[i] = 0; }
+    secure_zero(rnd[..]);
 
     var client_first_bare: u8[>..] = [];
     client_first_bare.append("n=,r=");
@@ -314,11 +312,14 @@ fn scram_sha256_auth(c: PgConn&, password: const u8[:]) -> bool {
     expected_v.append("v=");
     base64::encode(expected_v, expected_srv_sig[..]);
 
-    // Zeroize secret key material on stack before returning!
-    for i in 0..32 {
-        salted[i] = 0; client_key[i] = 0; stored_key[i] = 0;
-        client_sig[i] = 0; proof[i] = 0; server_key[i] = 0; expected_srv_sig[i] = 0;
-    }
+    // Zeroize secret key material on stack (DSE-proof barrier via `secure_zero`)!
+    secure_zero(salted[..]);
+    secure_zero(client_key[..]);
+    secure_zero(stored_key[..]);
+    secure_zero(client_sig[..]);
+    secure_zero(proof[..]);
+    secure_zero(server_key[..]);
+    secure_zero(expected_srv_sig[..]);
 
     if !send_msg(c, 'p', client_final[..]) { return false; }
 
@@ -398,7 +399,7 @@ fn connect(c: PgConn&, cfg: PgConfig) -> bool {
                 pw.append(cfg.password[..]);
                 pw.push(0);
                 let sok = send_msg(c, 'p', pw[..]);
-                for i in 0..pw.len { pw[i] = 0; }
+                secure_zero(pw[..]);
                 if !sok { close(c); return false; }
             } else {
                 close(c);

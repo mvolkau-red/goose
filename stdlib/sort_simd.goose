@@ -414,7 +414,16 @@ fn sort_i64(a: i64[:]) {
     radix_sort_i64(a);
 }
 fn sort_f64(a: f64[:]) {
-    if a.len <= 1 { return; }
+    let n = a.len;
+    if n <= 1 { return; }
+    if n <= 64 {
+        // IEEE-754 totalOrder small-N crossover (handles NaNs and -0.0 < +0.0 identically to radix_sort_f64!).
+        var keys: u64[64] = [0; 64];
+        for i in 0..n { keys[i] = f64_to_sortable_u64(a[i]); }
+        sort(keys[..n]);
+        for i in 0..n { a[i] = sortable_u64_to_f64(keys[i]); }
+        return;
+    }
     radix_sort_f64(a);
 }
 
