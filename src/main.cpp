@@ -1321,6 +1321,8 @@ Commands:
   dev        Watch .goose files and hot-reload via TinyCC.
   sim        Run a deterministic simulation (`stdlib/sim.goose`) and optional
              TLA+ trace verification.
+  tla        Run TLA+ verification, PR audit, trace/config shrinking, mutation,
+             query, and trace-validation workflows (`packages/gfork_tla/`).
   query      Run read-only compiler queries (`validity`, `effects`, `cache`, `--format=text|json`).
   fix        Apply `--apply-proven` diagnostics or run a Stage 1 `--codemod` script.
   explain    Print offline explanation and before/after examples for diagnostic codes (`G0001`..`G0025`).
@@ -1355,6 +1357,42 @@ goose <command> --help, or goose help <command>, lists a command's options.
 goose help c covers writing the C yourself (goose -o out.c), and goose help
 internals the options for looking into the compiler and testing it. goose
 help --man prints all of the help as a man page.
+)";
+    if (topic == "tla") return
+R"(usage: goose tla <verb> [options] [Spec[.tla]|dir] [Spec.cfg]
+
+Runs Gfork's unified TLA+ engine (`packages/gfork_tla/`). Bare stems like `Raft`
+auto-resolve `Raft.tla` + sibling `Raft.cfg` (checking `./`, `specs/`, `tla/`,
+`docs/design/`, failing closed if ambiguous).
+
+Verbs:
+  audit     Fast Tier (<1s) static + single-BFS audit (--deep, --faults, --unfair,
+            --trace, --base [ref|json], --fail-on error|warn|regression,
+            --format=text|md|json|sarif)
+  shrink    Minimal counterexample trace shrinker (--cfg for config shrink,
+            --core for Init==empty conflicting conjunct core)
+  check     Model check a spec or directory (--adaptive, --exact, --workers auto,
+            --override K=V, --unfair, --max-states M)
+  prove     Unbounded Z3 safety proof (tla2goose --prove + goose --tla-prove)
+  mutate    Parallel native subprocess AST mutation testing (audit --deep)
+  eval      Evaluate TLA+ expression (--expr E --state JSON | --stdin-jsonl)
+  step      List enabled Next transitions from a JSON state (--state JSON)
+  blame     Pinpoint failing conjuncts of an invariant (--inv Name --state JSON)
+  reach     Find shortest trace reaching a predicate (--to Expr)
+  sweep     Parameter matrix sweep (--matrix K=v1,v2)
+  trace     Validate service JSONL trace or history (--check-history elle|linearize)
+  diff-tlc  Exact distinct-state parity vs Java TLC (TLA2TOOLS_JAR / --jar)
+  graph     Export state graph (--format=dot|mermaid)
+  lift      Lift eligible safety spec to native Goose @spec::model (-o out.goose)
+
+Common options:
+  --deep                Enable parallel native subprocess AST mutation testing (audit).
+  --base [ref|json]     Compare against git merge-base/ref or baseline JSON (audit).
+  --faults K=v1,v2      Verify seeded fault overrides fail model checking (audit).
+  --unfair              Verify liveness fails when fairness is removed (audit/check).
+  --format=FMT          Output format: text, md, json, sarif, dot, or mermaid.
+  --fail-on MODE        Audit exit gate: error, warn, or regression.
+  --timeout SEC         Per-invocation timeout in seconds.
 )";
     if (topic == "explain") return
 R"(usage: goose explain [CODE|--list] [--format=text|json]
@@ -1835,7 +1873,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #include "query.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "asm", "check", "test", "do", "dev", "sim", "query", "fix", "explain", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "asm", "check", "test", "do", "dev", "sim", "tla", "query", "fix", "explain", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // Stage 36B: Smart Zero-Ceremony CLI Defaults helpers (fail-closed on ambiguity).
@@ -1859,6 +1897,91 @@ static bool ResolveDefaultEntry(const char *verb_name, string &out) {
         return false;
     }
     return false;
+}
+
+static bool PrebuiltToolIsFresh(const string &bin, const string &pkg_dir) {
+    if (!FileExists(bin)) return false;
+    std::error_code ec;
+    auto bin_mt = filesystem::last_write_time(filesystem::path(bin), ec);
+    if (ec) return false;
+    if (!pkg_dir.empty()) {
+        for (const char *src : { "core.goose", "audit.goose", "shrink.goose", "gfork_tla.goose", "cli.goose" }) {
+            string p = cat(pkg_dir, "/", src);
+            if (!FileExists(p)) continue;
+            auto smt = filesystem::last_write_time(filesystem::path(p), ec);
+            if (!ec && smt > bin_mt) return false;
+        }
+    }
+    return true;
+}
+
+static int RunVerifyTlaTrace(const string &exe, const string &simtrace, const string &simtla) {
+#ifdef _WIN32
+    const char *suf = ".exe";
+#else
+    const char *suf = "";
+#endif
+    auto exedir = DirOf(exe);
+    if (auto env_tlc = getenv("GOOSE_TLC_BIN"); env_tlc && *env_tlc && FileExists(env_tlc))
+        return RunPassthrough({ env_tlc, "--trace", simtrace, simtla });
+    if (!exedir.empty()) {
+        for (auto &bin : { cat(exedir, "tlc", suf), cat(exedir, "../tlc", suf) }) {
+            if (FileExists(bin)) return RunPassthrough({ bin, "--trace", simtrace, simtla });
+        }
+    }
+    vector<string> tlc_srcs;
+    if (!exedir.empty()) {
+        tlc_srcs.push_back(cat(exedir, "tools/tla/tlc.goose"));
+        tlc_srcs.push_back(cat(exedir, "../tools/tla/tlc.goose"));
+    }
+    tlc_srcs.push_back("tools/tla/tlc.goose");
+    for (auto &cand : tlc_srcs) {
+        if (FileExists(cand)) return RunPassthrough({ exe, "run", "--cache", cand, "--", "--trace", simtrace, simtla });
+    }
+    fprintf(stderr, "error: tlc binary and tools/tla/tlc.goose not found for --verify-tla\n");
+    return 1;
+}
+
+static int RunTla(const string &exe, int argc, char **argv, int firstarg) {
+#ifdef _WIN32
+    const char *suf = ".exe";
+#else
+    const char *suf = "";
+#endif
+    auto exedir = DirOf(exe);
+    if (!getenv("GOOSE_BIN") || !*getenv("GOOSE_BIN")) SetEnvVar("GOOSE_BIN", exe);
+    if ((!getenv("GOOSE_TLC_BIN") || !*getenv("GOOSE_TLC_BIN")) && !exedir.empty()) {
+        string tlc_sib = cat(exedir, "tlc", suf);
+        if (FileExists(tlc_sib)) SetEnvVar("GOOSE_TLC_BIN", tlc_sib);
+    }
+    string cli;
+    string pkg_dir;
+    vector<string> cli_cands;
+    if (!exedir.empty()) {
+        cli_cands.push_back(cat(exedir, "packages/gfork_tla/cli.goose"));
+        cli_cands.push_back(cat(exedir, "../packages/gfork_tla/cli.goose"));
+    }
+    cli_cands.push_back("packages/gfork_tla/cli.goose");
+    for (auto &cand : cli_cands) {
+        if (FileExists(cand)) { cli = cand; pkg_dir = DirOf(cand); break; }
+    }
+    if (!exedir.empty()) {
+        for (auto &bin : { cat(exedir, "gfork_tla", suf), cat(exedir, "../gfork_tla", suf) }) {
+            if (PrebuiltToolIsFresh(bin, pkg_dir)) {
+                vector<string> cmd = { bin };
+                for (int i = firstarg; i < argc; i++) cmd.push_back(argv[i]);
+                return RunPassthrough(cmd);
+            }
+        }
+    }
+    if (cli.empty()) {
+        fprintf(stderr, "goose tla: packages/gfork_tla/cli.goose not found (checked %spackages/gfork_tla/cli.goose and CWD)\n",
+                exedir.c_str());
+        return 2;
+    }
+    vector<string> cmd = { exe, "run", "--cache", cli, "--" };
+    for (int i = firstarg; i < argc; i++) cmd.push_back(argv[i]);
+    return RunPassthrough(cmd);
 }
 
 static bool ResolveDefaultTla(const string &goose_file, string &out) {
@@ -2789,6 +2912,7 @@ int Main(int argc, char **argv) {
     }
     if (verb == "dev") return RunDev(exe, argc, argv, firstarg);
     if (verb == "asm") return RunAsm(exe, argc, argv, firstarg);
+    if (verb == "tla") return RunTla(exe, argc, argv, firstarg);
     if (verb == "explain") {
         string efmt = "text";
         if (auto ef = getenv("GOOSE_FORMAT"); ef && *ef) efmt = ef;
@@ -3375,18 +3499,7 @@ int Main(int argc, char **argv) {
                                (unsigned long long)simseed, h1.empty() ? "stdout-exact" : h1.c_str());
                     }
                     if (final_rc == 0 && !simtla.empty()) {
-                        string tlc;
-                        for (auto &cand : { cat(DirOf(exe), "tools/tla/tlc.goose"),
-                                            cat(DirOf(exe), "../tools/tla/tlc.goose"),
-                                            string("tools/tla/tlc.goose") }) {
-                            if (FileExists(cand)) { tlc = cand; break; }
-                        }
-                        if (tlc.empty()) {
-                            fprintf(stderr, "error: tools/tla/tlc.goose not found for --verify-tla\n");
-                            final_rc = 1;
-                        } else {
-                            final_rc = RunPassthrough({ exe, "run", "--cache", tlc, "--", "--trace", simtrace, simtla });
-                        }
+                        final_rc = RunVerifyTlaTrace(exe, simtrace, simtla);
                     }
                 }
 
@@ -4351,18 +4464,7 @@ int Main(int argc, char **argv) {
             fflush(msgs);
             auto rc = RunJit(jit, filename, progargs);
             if (rc == 0 && verb == "sim" && !simtla.empty()) {
-                string tlc;
-                for (auto &cand : { cat(DirOf(exe), "tools/tla/tlc.goose"),
-                                    cat(DirOf(exe), "../tools/tla/tlc.goose"),
-                                    string("tools/tla/tlc.goose") }) {
-                    if (FileExists(cand)) { tlc = cand; break; }
-                }
-                if (tlc.empty()) {
-                    fprintf(stderr, "error: tools/tla/tlc.goose not found for --verify-tla\n");
-                    rc = 1;
-                } else {
-                    rc = RunPassthrough({ exe, "run", "--cache", tlc, "--", "--trace", simtrace, simtla });
-                }
+                rc = RunVerifyTlaTrace(exe, simtrace, simtla);
             }
             if (simtrace_auto) {
                 std::error_code ec;

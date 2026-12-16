@@ -1,0 +1,543 @@
+// Stage 36B Track 3: Unified `goose tla <verb>` CLI Entrypoint.
+// Dispatched directly by `src/main.cpp` when invoked as `goose tla <verb> [args...]`.
+import std;
+import os;
+import fs;
+import gfork_tla;
+
+fn print_help() {
+    print("usage: goose tla <verb> [options] [Spec[.tla]|dir] [Spec.cfg]");
+    print("");
+    print("Verbs:");
+    print("  audit     Fast Tier (<1s) static + single-BFS audit (--deep, --faults, --unfair, --trace, --base, --fail-on, --format)");
+    print("  shrink    Minimal counterexample trace shrinker (--cfg for config shrink, --core for Init==empty core)");
+    print("  check     Model check a spec or directory (--adaptive, --exact, --workers auto, --override K=V, --unfair, --max-states)");
+    print("  prove     Unbounded Z3 safety proof (tla2goose --prove + goose --tla-prove)");
+    print("  mutate    Parallel native subprocess AST mutation testing (alias for audit --deep)");
+    print("  eval      Evaluate arbitrary TLA+ expression (--expr E --state JSON | --stdin-jsonl)");
+    print("  step      Compute enabled Next transitions from a JSON state (--state JSON)");
+    print("  blame     Report failing top-level conjuncts of an invariant (--inv Name --state JSON)");
+    print("  reach     Find shortest witness trace reaching a predicate (--to Expr)");
+    print("  sweep     Parameter matrix sweep (--matrix K=v1,v2,...)");
+    print("  trace     Validate JSONL service trace (--trace log.jsonl) or history (--check-history elle|linearize log.jsonl)");
+    print("  diff-tlc  Side-by-side exact distinct-state parity vs Java TLC (TLA2TOOLS_JAR / --jar)");
+    print("  graph     Export state graph (--format=dot|mermaid)");
+    print("  lift      Lift eligible safety spec to native Goose @spec::model (-o out.goose)");
+}
+
+fn default_format() -> u8[>..] {
+    var env_fmt: u8[>..] = [];
+    if env("GOOSE_FORMAT", env_fmt) && env_fmt.len > 0 { return env_fmt; }
+    env_fmt.append("text");
+    return env_fmt;
+}
+
+fn set_str(dst: u8[>..]&, v: const u8[:]) {
+    dst.clear();
+    dst.append(v);
+}
+
+fn reject_unknown_flag(verb: const u8[:], a: const u8[:]) {
+    if a.len > 0 && a[0] == '-' {
+        eprint("goose tla ", verb, ": unknown option '", a, "'");
+        exit(2);
+    }
+}
+
+fn emit_audit(rep: const gfork_tla::AuditReport&, fmt: const u8[:]) {
+    if fmt == "md" { print(rep.summary_md); }
+    else if fmt == "json" { print(rep.summary_json); }
+    else if fmt == "sarif" { print(rep.summary_sarif); }
+    else { print(rep.summary_text); }
+}
+
+// Helper for `--base [ref|json]`: only consume the next token as `base_ref` if it ends with `.json`
+// OR if another non-flag positional target already exists / follows (so `audit --base par_pool`
+// treats `--base` as bare merge-base and `par_pool` as the spec target!).
+fn has_another_positional_after(av: u8[:][:], idx: i64, already_pos: i64) -> bool {
+    if already_pos > 0 { return true; }
+    var j = idx + 1;
+    while j < av.len {
+        let a = av[j];
+        if a.len > 0 && a[0] == '-' {
+            if (a == "--faults" || a == "--trace" || a == "--fail-on" || a == "--format"
+                || a == "--max-states" || a == "--max-mutants" || a == "--workers" || a == "-w"
+                || a == "--timeout" || a == "--tlc") && j + 1 < av.len {
+                j += 2;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn main() {
+    let av = args();
+    if av.len < 2 || av[1] == "-h" || av[1] == "--help" || av[1] == "help" {
+        print_help();
+        return;
+    }
+    let verb = av[1];
+    var fmt = default_format();
+    var tlc_bin: u8[>..] = [];
+    var timeout_ms: i64 = 0;
+
+    if verb == "audit" || verb == "mutate" {
+        var opts = gfork_tla::AuditOpts { deep: verb == "mutate" };
+        set_str(opts.format, fmt);
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--deep" { opts.deep = true; i += 1; continue; }
+            if a == "--unfair" { opts.unfair = true; i += 1; continue; }
+            if a == "--faults" && i + 1 < av.len { opts.faults.push(av[i + 1][..]); i += 2; continue; }
+            if a == "--trace" && i + 1 < av.len { opts.traces.push(av[i + 1][..]); i += 2; continue; }
+            if a == "--base" {
+                opts.has_base = true;
+                if i + 1 < av.len && av[i + 1].len > 0 && av[i + 1][0] != '-' {
+                    let nxt = av[i + 1];
+                    if gfork_tla::ends_with(nxt, ".json")
+                        || (!file_exists(nxt) && !is_dir(nxt) && has_another_positional_after(av, i + 1, pos.len)) {
+                        set_str(opts.base_ref, nxt);
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1; continue;
+            }
+            if starts_with(a, "--base=") { opts.has_base = true; set_str(opts.base_ref, a[7..]); i += 1; continue; }
+            if a == "--fail-on" && i + 1 < av.len { set_str(opts.fail_on, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--fail-on=") { set_str(opts.fail_on, a[10..]); i += 1; continue; }
+            if a == "--format" && i + 1 < av.len { set_str(opts.format, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--format=") { set_str(opts.format, a[9..]); i += 1; continue; }
+            if a == "--max-states" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--max-states takes a positive integer"); exit(2); } opts.max_states = v; i += 2; continue; }
+            if a == "--max-mutants" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--max-mutants takes a positive integer"); exit(2); } opts.max_mutants = v; i += 2; continue; }
+            if (a == "--workers" || a == "-w") && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--workers takes a count"); exit(2); } opts.workers = v; i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } opts.timeout_ms = v * 1000; i += 2; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(opts.tlc_bin, av[i + 1]); i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla audit [options] <Spec[.tla]|dir> [Spec.cfg]"); exit(2); }
+        var rep = gfork_tla::AuditReport {};
+        if is_dir(pos[0]) {
+            var targets: gfork_tla::Target[>..] = [];
+            gfork_tla::resolve_dir_targets(pos[0], targets);
+            if targets.len == 0 { eprint("no .tla/.cfg pairs found in ", pos[0]); exit(2); }
+            var all_ok = true;
+            if opts.format == "json" {
+                var arr: u8[>..] = [];
+                arr.push('[');
+                var first = true;
+                for tgt in targets {
+                    let ok = gfork_tla::audit(tgt.spec, tgt.cfg, opts, rep);
+                    if !first { arr.push(','); }
+                    first = false;
+                    arr.append(rep.summary_json);
+                    if !ok { all_ok = false; }
+                }
+                arr.push(']');
+                print(arr);
+            } else if opts.format == "sarif" {
+                var sf: u8[>..] = [];
+                sf.append("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"gfork-tla-audit\",\"rules\":[{\"id\":\"tla/audit/error\"},{\"id\":\"tla/audit/dead-action\"},{\"id\":\"tla/audit/unreached-sometimes\"},{\"id\":\"tla/audit/vacuous-clause\"},{\"id\":\"tla/audit/uncaught-fault\"},{\"id\":\"tla/audit/unfair-passed\"},{\"id\":\"tla/audit/surviving-mutant\"},{\"id\":\"tla/audit/trace-failed\"},{\"id\":\"tla/audit/coi-bloat\"},{\"id\":\"tla/audit/static-lint\"}]}},\"results\":[");
+                var first = true;
+                for tgt in targets {
+                    let ok = gfork_tla::audit(tgt.spec, tgt.cfg, opts, rep);
+                    if rep.sarif_results.len > 0 {
+                        if !first { sf.push(','); }
+                        first = false;
+                        sf.append(rep.sarif_results);
+                    }
+                    if !ok { all_ok = false; }
+                }
+                sf.append("]}]}");
+                print(sf);
+            } else {
+                for tgt in targets {
+                    let ok = gfork_tla::audit(tgt.spec, tgt.cfg, opts, rep);
+                    emit_audit(rep, opts.format);
+                    if !ok { all_ok = false; }
+                }
+            }
+            if !all_ok { exit(1); }
+            return;
+        }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let ok = gfork_tla::audit(pos[0], cfg_arg, opts, rep);
+        emit_audit(rep, opts.format);
+        if !ok { exit(1); }
+        return;
+    }
+
+    if verb == "shrink" {
+        var do_cfg = false;
+        var do_core = false;
+        var sim_seed: i64 = 0;
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--cfg" { do_cfg = true; i += 1; continue; }
+            if a == "--core" { do_core = true; i += 1; continue; }
+            if a == "--seed" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok { eprint("--seed takes an integer"); exit(2); } sim_seed = v; i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla shrink [--cfg|--core] <Spec[.tla]> [Spec.cfg]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let tmo = if timeout_ms > 0 { timeout_ms } else { 30000 };
+        var rc: i64 = 0;
+        var out_buf: u8[>..] = [];
+        if do_core {
+            let r, o = gfork_tla::shrink_core(pos[0], cfg_arg, tlc_bin, tmo);
+            rc = r; out_buf.append(o);
+        } else if do_cfg {
+            let r, o = gfork_tla::shrink_cfg(pos[0], cfg_arg, tlc_bin, tmo);
+            rc = r; out_buf.append(o);
+        } else {
+            let r, o = gfork_tla::shrink_trace(pos[0], cfg_arg, tlc_bin, tmo, sim_seed);
+            rc = r; out_buf.append(o);
+        }
+        print(out_buf);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "check" {
+        var opts = gfork_tla::CheckOpts {};
+        set_str(opts.format, fmt);
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--adaptive" { opts.adaptive = true; i += 1; continue; }
+            if a == "--exact" { opts.exact = true; i += 1; continue; }
+            if a == "--no-exact" { opts.exact = false; i += 1; continue; }
+            if a == "--coverage" || a == "--check-coverage" { opts.coverage = true; i += 1; continue; }
+            if a == "--unfair" { opts.unfair = true; i += 1; continue; }
+            if (a == "--workers" || a == "-w") && i + 1 < av.len { set_str(opts.workers, av[i + 1]); i += 2; continue; }
+            if a == "--max-states" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--max-states takes a positive integer"); exit(2); } opts.max_states = v; i += 2; continue; }
+            if a == "--budget" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--budget takes non-negative ms"); exit(2); } opts.budget_ms = v; i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } opts.timeout_ms = v * 1000; i += 2; continue; }
+            if a == "--override" && i + 1 < av.len { opts.overrides.push(av[i + 1][..]); i += 2; continue; }
+            if a == "--lib" && i + 1 < av.len { opts.libs.push(av[i + 1][..]); i += 2; continue; }
+            if a == "--format" && i + 1 < av.len { set_str(opts.format, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--format=") { set_str(opts.format, a[9..]); i += 1; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(opts.tlc_bin, av[i + 1]); i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla check [options] <Spec[.tla]|dir> [Spec.cfg]"); exit(2); }
+        if is_dir(pos[0]) {
+            var targets: gfork_tla::Target[>..] = [];
+            gfork_tla::resolve_dir_targets(pos[0], targets);
+            if targets.len == 0 { eprint("no .tla/.cfg pairs found in ", pos[0]); exit(2); }
+            var fail_rc: i64 = 0;
+            if opts.format == "json" {
+                var arr: u8[>..] = [];
+                arr.push('[');
+                var first = true;
+                for tgt in targets {
+                    let rc, out = gfork_tla::check(tgt.spec, tgt.cfg, opts);
+                    if !first { arr.push(','); }
+                    first = false;
+                    var e = out.len;
+                    while e > 0 && (out[e - 1] == '\n' || out[e - 1] == '\r') { e -= 1; }
+                    if e > 0 && out[0] == '{' { arr.append(out[..e]); }
+                    else { arr.append("{\"verdict\":\"ERROR\",\"message\":"); gfork_tla::json_esc_into(arr, out[..e]); arr.push('}'); }
+                    if rc != 0 && fail_rc == 0 { fail_rc = rc; }
+                }
+                arr.push(']');
+                print(arr);
+            } else if opts.format == "sarif" {
+                var sf: u8[>..] = [];
+                sf.append("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[");
+                var first = true;
+                for tgt in targets {
+                    let rc, out = gfork_tla::check(tgt.spec, tgt.cfg, opts);
+                    let rkey = find(out, "\"runs\":[");
+                    if rkey >= 0 {
+                        let r0 = rkey + 8;
+                        // Strip trailing `]}` (+ newline) from single-spec SARIF envelope to merge runs.
+                        var r1 = out.len;
+                        while r1 > r0 && (out[r1 - 1] == '\n' || out[r1 - 1] == '\r' || out[r1 - 1] == ' ') { r1 -= 1; }
+                        if r1 >= r0 + 2 && out[r1 - 1] == '}' && out[r1 - 2] == ']' { r1 -= 2; }
+                        if r1 > r0 {
+                            if !first { sf.push(','); }
+                            first = false;
+                            sf.append(out[r0..r1]);
+                        }
+                    }
+                    if rc != 0 && fail_rc == 0 { fail_rc = rc; }
+                }
+                sf.append("]}");
+                print(sf);
+            } else {
+                for tgt in targets {
+                    let rc, out = gfork_tla::check(tgt.spec, tgt.cfg, opts);
+                    print(out);
+                    if rc != 0 && fail_rc == 0 { fail_rc = rc; }
+                }
+            }
+            if fail_rc != 0 { exit(fail_rc); }
+            return;
+        }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::check(pos[0], cfg_arg, opts);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "eval" {
+        var expr: u8[>..] = [];
+        var state_j: u8[>..] = [];
+        var stdin_jl = false;
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--expr" && i + 1 < av.len { set_str(expr, av[i + 1]); i += 2; continue; }
+            if a == "--state" && i + 1 < av.len { set_str(state_j, av[i + 1]); i += 2; continue; }
+            if a == "--stdin-jsonl" { stdin_jl = true; i += 1; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 || expr.len == 0 { eprint("usage: goose tla eval <Spec> [Cfg] --expr <Expr> [--state <JSON>|--stdin-jsonl]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::eval_expr(pos[0], cfg_arg, expr, state_j, stdin_jl, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "step" {
+        var state_j: u8[>..] = [];
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--state" && i + 1 < av.len { set_str(state_j, av[i + 1]); i += 2; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 || state_j.len == 0 { eprint("usage: goose tla step <Spec> [Cfg] --state <JSON>"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::step_state(pos[0], cfg_arg, state_j, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "blame" {
+        var inv: u8[>..] = [];
+        var state_j: u8[>..] = [];
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--inv" && i + 1 < av.len { set_str(inv, av[i + 1]); i += 2; continue; }
+            if a == "--state" && i + 1 < av.len { set_str(state_j, av[i + 1]); i += 2; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 || inv.len == 0 || state_j.len == 0 { eprint("usage: goose tla blame <Spec> [Cfg] --inv <Name> --state <JSON>"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::blame_inv(pos[0], cfg_arg, inv, state_j, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "reach" {
+        var pred: u8[>..] = [];
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if (a == "--to" || a == "--pred") && i + 1 < av.len { set_str(pred, av[i + 1]); i += 2; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 || pred.len == 0 { eprint("usage: goose tla reach <Spec> [Cfg] --to <Predicate>"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::reach_pred(pos[0], cfg_arg, pred, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "sweep" {
+        var mats: (const u8[:])[>..] = [];
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--matrix" && i + 1 < av.len { mats.push(av[i + 1]); i += 2; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 || mats.len == 0 { eprint("usage: goose tla sweep <Spec> [Cfg] --matrix K=v1,v2"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::sweep_matrix(pos[0], cfg_arg, mats, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "trace" {
+        var check_hist: u8[>..] = [];
+        var trace_p: u8[>..] = [];
+        var max_stutter: i64 = 2;
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--check-history" && i + 1 < av.len { set_str(check_hist, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--check-history=") { set_str(check_hist, a[16..]); i += 1; continue; }
+            if a == "--trace" && i + 1 < av.len { set_str(trace_p, av[i + 1]); i += 2; continue; }
+            if a == "--trace-max-stutter" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--trace-max-stutter takes a count"); exit(2); } max_stutter = v; i += 2; continue; }
+            if a == "--format" && i + 1 < av.len { set_str(fmt, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--format=") { set_str(fmt, a[9..]); i += 1; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if check_hist.len > 0 {
+            let hp: const u8[:] = if trace_p.len > 0 { trace_p } else if pos.len > 0 { pos[0] } else { "" };
+            if hp.len == 0 { eprint("usage: goose tla trace --check-history elle|linearize <log.jsonl>"); exit(2); }
+            let rc, out = gfork_tla::check_history_jsonl(hp, check_hist);
+            print(out);
+            if rc != 0 { exit(rc); }
+            return;
+        }
+        if pos.len == 0 || trace_p.len == 0 { eprint("usage: goose tla trace <Spec> [Cfg] --trace <log.jsonl>"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::trace_validate(pos[0], cfg_arg, trace_p, max_stutter, fmt, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "prove" {
+        var k: i64 = 4;
+        var bmc: i64 = 16;
+        var rlimit: i64 = 2000000;
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--k" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--k takes a positive integer"); exit(2); } k = v; i += 2; continue; }
+            if a == "--bmc" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--bmc takes a non-negative integer"); exit(2); } bmc = v; i += 2; continue; }
+            if a == "--rlimit" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--rlimit takes a positive integer"); exit(2); } rlimit = v; i += 2; continue; }
+            if a == "--format" && i + 1 < av.len { set_str(fmt, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--format=") { set_str(fmt, a[9..]); i += 1; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla prove <Spec> [Cfg] [--k N] [--bmc N]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::prove_spec(pos[0], cfg_arg, k, bmc, rlimit, fmt, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "diff-tlc" {
+        var jar: u8[>..] = [];
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--jar" && i + 1 < av.len { set_str(jar, av[i + 1]); i += 2; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla diff-tlc <Spec> [Cfg] [--jar tla2tools.jar]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::diff_tlc(pos[0], cfg_arg, jar, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "graph" {
+        var gfmt: u8[>..] = [];
+        gfmt.append("dot");
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--format" && i + 1 < av.len { set_str(gfmt, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--format=") { set_str(gfmt, a[9..]); i += 1; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla graph <Spec> [Cfg] [--format=dot|mermaid]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::dump_graph(pos[0], cfg_arg, gfmt, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "lift" {
+        var out_p: u8[>..] = [];
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if (a == "-o" || a == "--out") && i + 1 < av.len { set_str(out_p, av[i + 1]); i += 2; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla lift <Spec> [Cfg] [-o out.goose]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::lift_spec(pos[0], cfg_arg, out_p, tlc_bin, timeout_ms);
+        if out_p.len == 0 || rc != 0 { print(out); }
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    eprint("unknown goose tla verb: ", verb, " (run `goose tla help` for available verbs)");
+    exit(2);
+}

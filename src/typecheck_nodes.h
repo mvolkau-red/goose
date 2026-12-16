@@ -463,6 +463,7 @@ GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
                                    tc.Where(st->line)));
             auto pos = 0;
             for (auto &fi : inits) {
+                if (fi.fromdefault) { pos++; continue; }
                 while (fi.name.empty() && pos < (int)st->fields.size() && st->fields[pos].ispad) pos++;
                 for (auto i = 0; i < (int)st->fields.size(); i++)
                     if (st->fields[i].sealed && (fi.name.empty() ? i == pos : st->fields[i].name == fi.name))

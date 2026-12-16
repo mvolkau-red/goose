@@ -179,7 +179,12 @@ fn run_main(av: u8[:][:]) -> i64 {
     var trace_path: u8[>..] = [];
     var trace_stutter_s: u8[>..] = [];
     var workers_s: u8[>..] = [];
-    var lib_dir: u8[>..] = [];
+    var lib_dirs: u8[>..] = [];
+    var overrides_s: u8[>..] = [];
+    var unfair_mode = false;
+    var max_states_s: u8[>..] = [];
+    var emit_test_s: u8[>..] = [];
+    var rt_dir_arg: u8[>..] = [];
     var tlc_arg: u8[>..] = [];
     var t2g_arg: u8[>..] = [];
     var goose_arg: u8[>..] = [];
@@ -190,17 +195,34 @@ fn run_main(av: u8[:][:]) -> i64 {
     while i < av.len {
         let a = av[i];
         if a == "--compile" { force_compile = true; i += 1; continue; }
+        if a == "--tier" && i + 1 < av.len {
+            if av[i + 1] == "2" { force_compile = true; }
+            else if av[i + 1] == "1" { force_compile = false; use_spacer = false; budget_ms = 86400000; }
+            else { eprint("error: --tier must be 1 or 2, got: ", av[i + 1]); return 2; }
+            i += 2;
+            continue;
+        }
         if a == "--no-deadlock" { no_deadlock = true; i += 1; continue; }
         if a == "--exact" { exact_mode = true; i += 1; continue; }
         if a == "--por" { por_mode = true; i += 1; continue; }
         if a == "--coverage" { coverage_mode = true; i += 1; continue; }
         if a == "--check-coverage" { coverage_mode = true; check_coverage = true; i += 1; continue; }
+        if a == "--unfair" { unfair_mode = true; i += 1; continue; }
         if a == "--spacer" { use_spacer = true; i += 1; continue; }
         if a == "--no-spacer" { use_spacer = false; i += 1; continue; }
         if a == "--format" && i + 1 < av.len { format_s.clear(); format_s.append(av[i + 1]); i += 2; continue; }
         if a.len >= 9 && a[..9] == "--format=" { format_s.clear(); format_s.append(a[9..]); i += 1; continue; }
         if a == "--trace" && i + 1 < av.len { trace_path.clear(); trace_path.append(av[i + 1]); i += 2; continue; }
         if a == "--trace-max-stutter" && i + 1 < av.len { trace_stutter_s.clear(); trace_stutter_s.append(av[i + 1]); i += 2; continue; }
+        if a == "--emit-test" && i + 1 < av.len { emit_test_s.clear(); emit_test_s.append(av[i + 1]); i += 2; continue; }
+        if a == "--max-states" && i + 1 < av.len { max_states_s.clear(); max_states_s.append(av[i + 1]); i += 2; continue; }
+        if a == "--override" && i + 1 < av.len {
+            if overrides_s.len > 0 { overrides_s.push('\n'); }
+            overrides_s.append(av[i + 1]);
+            i += 2;
+            continue;
+        }
+        if a == "--tla-runtime-dir" && i + 1 < av.len { rt_dir_arg.clear(); rt_dir_arg.append(av[i + 1]); i += 2; continue; }
         if a == "--rlimit" && i + 1 < av.len {
             let v, ok = parse_int(av[i + 1]);
             if ok && v > 0 { spacer_rlimit = v; }
@@ -216,10 +238,19 @@ fn run_main(av: u8[:][:]) -> i64 {
         if (a == "-w" || a == "--workers" || a == "-workers") && i + 1 < av.len {
             workers_s.clear(); workers_s.append(av[i + 1]); i += 2; continue;
         }
-        if a == "--lib" && i + 1 < av.len { lib_dir.clear(); lib_dir.append(av[i + 1]); i += 2; continue; }
+        if a == "--lib" && i + 1 < av.len {
+            if lib_dirs.len > 0 { lib_dirs.push('\n'); }
+            lib_dirs.append(av[i + 1]);
+            i += 2;
+            continue;
+        }
         if a == "--tlc" && i + 1 < av.len { tlc_arg.clear(); tlc_arg.append(av[i + 1]); i += 2; continue; }
         if a == "--tla2goose" && i + 1 < av.len { t2g_arg.clear(); t2g_arg.append(av[i + 1]); i += 2; continue; }
         if a == "--goose" && i + 1 < av.len { goose_arg.clear(); goose_arg.append(av[i + 1]); i += 2; continue; }
+        if a.len > 0 && a[0] == '-' {
+            eprint("error: unknown option ", a);
+            return 2;
+        }
         if spec_path.len == 0 { spec_path.append(a); }
         else if cfg_path.len == 0 { cfg_path.append(a); }
         i += 1;
@@ -245,17 +276,68 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
     }
 
+    // Resolve DirOf(av[0]) for relocatable sibling binary & runtime `.goose` discovery.
+    var self_dir: u8[>..] = [];
+    if av.len > 0 && av[0].len > 0 {
+        var sd = av[0].len - 1;
+        while sd >= 0 && av[0][sd] != '/' && av[0][sd] != '\\' { sd -= 1; }
+        if sd > 0 { self_dir.append(av[0][..sd]); }
+    }
+    var rt_dir: u8[>..] = [];
+    if rt_dir_arg.len > 0 {
+        rt_dir.append(rt_dir_arg);
+    } else {
+        var env_rt: u8[>..] = [];
+        if env("GOOSE_TLA_DIR", env_rt) && env_rt.len > 0 && path_exists(str(env_rt, "/vals.goose")) {
+            rt_dir.append(env_rt);
+        } else if self_dir.len > 0 && path_exists(str(self_dir, "/vals.goose")) {
+            rt_dir.append(self_dir);
+        } else if self_dir.len > 0 && path_exists(str(self_dir, "/../tools/tla/vals.goose")) {
+            rt_dir.append(str(self_dir, "/../tools/tla"));
+        } else {
+            rt_dir.append("tools/tla");
+        }
+    }
+
     var tlc_bin: u8[>..] = [];
     var t2g_bin: u8[>..] = [];
     var goose_bin: u8[>..] = [];
     #if TARGET_OS == "windows" {
-        pick_bin(tlc_arg, "build_win/tlc.exe", "build/tlc.exe", "tlc.exe", tlc_bin);
-        pick_bin(t2g_arg, "build_win/tla2goose.exe", "build/tla2goose.exe", "tla2goose.exe", t2g_bin);
-        pick_bin(goose_arg, "build_win/goose.exe", "build/goose.exe", "goose.exe", goose_bin);
+        if tlc_arg.len == 0 && self_dir.len > 0 && path_exists(str(self_dir, "/tlc.exe")) { tlc_bin.append(str(self_dir, "/tlc.exe")); }
+        else { pick_bin(tlc_arg, "build_win/tlc.exe", "build/tlc.exe", "tlc.exe", tlc_bin); }
+        if t2g_arg.len == 0 && self_dir.len > 0 && path_exists(str(self_dir, "/tla2goose.exe")) { t2g_bin.append(str(self_dir, "/tla2goose.exe")); }
+        else { pick_bin(t2g_arg, "build_win/tla2goose.exe", "build/tla2goose.exe", "tla2goose.exe", t2g_bin); }
+        if goose_arg.len == 0 && self_dir.len > 0 && path_exists(str(self_dir, "/goose.exe")) { goose_bin.append(str(self_dir, "/goose.exe")); }
+        else { pick_bin(goose_arg, "build_win/goose.exe", "build/goose.exe", "goose.exe", goose_bin); }
     } else {
-        pick_bin(tlc_arg, "build/tlc", "tools/tla/tlc", "tlc", tlc_bin);
-        pick_bin(t2g_arg, "build/tla2goose", "tools/tla/tla2goose", "tla2goose", t2g_bin);
-        pick_bin(goose_arg, "build/goose", "goose", "goose", goose_bin);
+        if tlc_arg.len == 0 && self_dir.len > 0 && path_exists(str(self_dir, "/tlc")) { tlc_bin.append(str(self_dir, "/tlc")); }
+        else { pick_bin(tlc_arg, "build/tlc", "tools/tla/tlc", "tlc", tlc_bin); }
+        if t2g_arg.len == 0 && self_dir.len > 0 && path_exists(str(self_dir, "/tla2goose")) { t2g_bin.append(str(self_dir, "/tla2goose")); }
+        else { pick_bin(t2g_arg, "build/tla2goose", "tools/tla/tla2goose", "tla2goose", t2g_bin); }
+        if goose_arg.len == 0 && self_dir.len > 0 && path_exists(str(self_dir, "/goose")) { goose_bin.append(str(self_dir, "/goose")); }
+        else { pick_bin(goose_arg, "build/goose", "goose", "goose", goose_bin); }
+    }
+
+    fn push_tlc_extra_flags(cmd: u8[>..]&) {
+        if unfair_mode { push_arg(cmd, "--unfair"); }
+        if max_states_s.len > 0 { push_arg(cmd, "--max-states"); push_arg(cmd, max_states_s); }
+        if emit_test_s.len > 0 { push_arg(cmd, "--emit-test"); push_arg(cmd, emit_test_s); }
+        var op: i64 = 0;
+        while op < overrides_s.len {
+            var oe = op;
+            while oe < overrides_s.len && overrides_s[oe] != '\n' { oe += 1; }
+            if oe > op { push_arg(cmd, "--override"); push_arg(cmd, overrides_s[op..oe]); }
+            op = oe + 1;
+        }
+    }
+    fn push_lib_args(cmd: u8[>..]&) {
+        var lp: i64 = 0;
+        while lp < lib_dirs.len {
+            var le = lp;
+            while le < lib_dirs.len && lib_dirs[le] != '\n' { le += 1; }
+            if le > lp { push_arg(cmd, lib_dirs[lp..le]); }
+            lp = le + 1;
+        }
     }
 
     fn push_checker_flags(cmd: u8[>..]&) {
@@ -273,13 +355,13 @@ fn run_main(av: u8[:][:]) -> i64 {
     // Skips BFS entirely when all invariants are proved safe (and spec has no temporal/CTL/prob/coverage),
     // or passes `--skip-inv <mask>` to compiled BFS on partial proofs.
     var skip_inv_mask: i64 = 0;
-    if use_spacer && trace_path.len == 0 && !coverage_mode {
+    if use_spacer && trace_path.len == 0 && !coverage_mode && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0 && emit_test_s.len == 0 {
         var ccmd: u8[>..] = [];
         push_arg(ccmd, t2g_bin);
         push_arg(ccmd, "--prove");
         push_arg(ccmd, spec_path);
         push_arg(ccmd, cfg_path);
-        if lib_dir.len > 0 { push_arg(ccmd, lib_dir); }
+        push_lib_args(ccmd);
         var cout: u8[>..] = [];
         var cerr: u8[>..] = [];
         let ccode = exec_raw(ccmd, "", "", 5000, cout, cerr);
@@ -332,17 +414,21 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
     }
 
-    // Phase 1: Try interpreted `tlc` within budget unless `--compile` is forced.
-    if !force_compile && budget_ms > 0 {
+    // Phase 1: Try interpreted `tlc` within budget unless `--compile` is forced (or run directly
+    // when `--override`/`--unfair`/`--max-states`/`--emit-test` are active).
+    let force_interp = overrides_s.len > 0 || unfair_mode || max_states_s.len > 0 || emit_test_s.len > 0;
+    if force_interp || (!force_compile && budget_ms > 0) {
         var cmd: u8[>..] = [];
         push_arg(cmd, tlc_bin);
         push_checker_flags(cmd);
+        push_tlc_extra_flags(cmd);
         push_arg(cmd, spec_path);
         push_arg(cmd, cfg_path);
-        if lib_dir.len > 0 { push_arg(cmd, lib_dir); }
+        push_lib_args(cmd);
         var out: u8[>..] = [];
         var err: u8[>..] = [];
-        let code = exec_raw(cmd, "", "", budget_ms, out, err);
+        let to_ms = if force_interp { 0 } else { budget_ms };
+        let code = exec_raw(cmd, "", "", to_ms, out, err);
         if code == -1 {
             eprint("error: failed to execute ", tlc_bin);
             return 2;
@@ -352,7 +438,9 @@ fn run_main(av: u8[:][:]) -> i64 {
             if err.len > 0 { write_stderr(err); }
             return code;
         }
-        eprint("[tla-auto] interpreter budget (", budget_ms, " ms) exceeded; compiling specialized checker...");
+        if format_s.len == 0 || format_s == "text" {
+            eprint("[tla-auto] interpreter budget (", budget_ms, " ms) exceeded; compiling specialized checker...");
+        }
     }
 
     // Phase 2: Hash spec + cfg + sibling .tla modules + runtime + compiler versions via BLAKE3-256 into $GOOSE_HOME/cas/<aa>/<blake3>
@@ -375,14 +463,17 @@ fn run_main(av: u8[:][:]) -> i64 {
     blake3::update(h, "\0CFG\0");
     blake3::update(h, cfg_bytes);
     blake3::update(h, "\0LIB\0");
-    blake3::update(h, lib_dir);
+    blake3::update(h, lib_dirs);
     blake3::update(h, str("\0SKIP\0", skip_inv_mask));
     hash_file_stat(h, t2g_bin);
     hash_file_stat(h, goose_bin);
-    hash_file_contents(h, "tools/tla/vals.goose");
-    hash_file_contents(h, "tools/tla/engine.goose");
-    hash_file_contents(h, "tools/tla/live.goose");
-    // Hash sorted `.tla` contents in spec's directory and `--lib` dir so INSTANCE/EXTENDS edits invalidate cache.
+    var src_v: u8[>..] = []; fs::join(src_v, rt_dir, "vals.goose");
+    var src_e: u8[>..] = []; fs::join(src_e, rt_dir, "engine.goose");
+    var src_l: u8[>..] = []; fs::join(src_l, rt_dir, "live.goose");
+    hash_file_contents(h, src_v);
+    hash_file_contents(h, src_e);
+    hash_file_contents(h, src_l);
+    // Hash sorted `.tla` contents in spec's directory and `--lib` dirs so INSTANCE/EXTENDS edits invalidate cache.
     var spec_dir: u8[>..] = [];
     var sl = spec_path.len - 1;
     while sl >= 0 && spec_path[sl] != '/' && spec_path[sl] != '\\' { sl -= 1; }
@@ -390,8 +481,14 @@ fn run_main(av: u8[:][:]) -> i64 {
     else if sl == 0 { spec_dir.append("/"); }
     else { spec_dir.append("."); }
     hash_tla_dir_sorted(h, spec_dir);
-    if lib_dir.len > 0 && lib_dir != spec_dir {
-        hash_tla_dir_sorted(h, lib_dir);
+    var hlp: i64 = 0;
+    while hlp < lib_dirs.len {
+        var hle = hlp;
+        while hle < lib_dirs.len && lib_dirs[hle] != '\n' { hle += 1; }
+        if hle > hlp && lib_dirs[hlp..hle] != spec_dir {
+            hash_tla_dir_sorted(h, lib_dirs[hlp..hle]);
+        }
+        hlp = hle + 1;
     }
 
     var digest: u8[32] = [0; 32];
@@ -435,10 +532,10 @@ fn run_main(av: u8[:][:]) -> i64 {
         var dst_v: u8[>..] = []; fs::join(dst_v, work_dir, "vals.goose");
         var dst_e: u8[>..] = []; fs::join(dst_e, work_dir, "engine.goose");
         var dst_l: u8[>..] = []; fs::join(dst_l, work_dir, "live.goose");
-        if !fs::copy_file("tools/tla/vals.goose", dst_v)
-            || !fs::copy_file("tools/tla/engine.goose", dst_e)
-            || !fs::copy_file("tools/tla/live.goose", dst_l) {
-            eprint("error: cannot copy tools/tla runtime files into ", work_dir);
+        if !fs::copy_file(src_v, dst_v)
+            || !fs::copy_file(src_e, dst_e)
+            || !fs::copy_file(src_l, dst_l) {
+            eprint("error: cannot copy TLA runtime files from ", rt_dir, " into ", work_dir);
             return 2;
         }
         var gcmd: u8[>..] = [];
@@ -449,11 +546,30 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
         push_arg(gcmd, spec_path);
         push_arg(gcmd, cfg_path);
-        if lib_dir.len > 0 { push_arg(gcmd, lib_dir); }
+        push_lib_args(gcmd);
         var gout: u8[>..] = [];
         var gerr: u8[>..] = [];
         let gcode = exec_raw(gcmd, "", "", 0, gout, gerr);
         if gcode == -1 { eprint("error: failed to execute ", t2g_bin); return 2; }
+        if gcode == 4 {
+            // Tier-2 unsupported construct / shape escape: cleanly fall back to interpreted Tier-1 `tlc` with no timeout!
+            if format_s.len == 0 || format_s == "text" {
+                eprint("[tla-auto] Tier-2 compiler unsupported construct (exit 4); falling back to interpreted tlc...");
+            }
+            var fcmd: u8[>..] = [];
+            push_arg(fcmd, tlc_bin);
+            push_checker_flags(fcmd);
+            push_tlc_extra_flags(fcmd);
+            push_arg(fcmd, spec_path);
+            push_arg(fcmd, cfg_path);
+            push_lib_args(fcmd);
+            var fout: u8[>..] = [];
+            var ferr: u8[>..] = [];
+            let frc = exec_raw(fcmd, "", "", 0, fout, ferr);
+            if fout.len > 0 { write_stdout(fout); }
+            if ferr.len > 0 { write_stderr(ferr); }
+            return if frc == -1 { 2 } else { frc };
+        }
         if gcode != 0 {
             if gout.len > 0 { write_stdout(gout); }
             if gerr.len > 0 { write_stderr(gerr); }
@@ -483,7 +599,7 @@ fn run_main(av: u8[:][:]) -> i64 {
             return 2;
         }
     } else {
-        eprint("[tla-auto] cache hit: ", bin_path);
+        if format_s.len == 0 || format_s == "text" { eprint("[tla-auto] cache hit: ", bin_path); }
     }
 
     // Phase 3: Run the compiled checker

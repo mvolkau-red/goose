@@ -555,6 +555,7 @@ GOOSE_IMPL string CodeGen::RawMangle(TypeExpr *t) {
             }
             return "c0";
         }
+        case TY_VOID: return "void";
         default: assert(false); return "void";
     }
 }

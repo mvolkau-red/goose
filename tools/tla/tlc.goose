@@ -15,7 +15,7 @@
 #import checks;
 #check #run checks::must_use();
 import std, os;
-import vals, front, interp, engine, live;
+import vals, front, interp, engine, live, audit_ops;
 
 // ---------------------------------------------------------------- actions
 // Successors from a continuation stack (TLC's getNextStates with pending conjuncts).
@@ -207,7 +207,7 @@ recursive fn dump(n: i64, depth: i64) {
     print(outb);
     let k = nd.k;
     if k == N_VAR || k == N_BOUND || k == N_CONSTV || k == N_NUM || k == N_DEF || k == N_AT || k == N_NAT { return; }
-    if k == N_BINDER { dump(nd.b, depth + 1); return; }
+    if k == N_BINDER { if nd.b >= 0 { dump(nd.b, depth + 1); } return; }
     if k == N_UNCHANGED || k == N_PRIME || k == N_NOT || k == N_ENABLED { dump(nd.a, depth + 1); return; }
     if k == N_AND || k == N_OR || k == N_SETENUM || k == N_TUPLE || k == N_APPLY || k == N_BUILTIN || k == N_REC {
         for i in 0..nd.n { dump(kid(n, i), depth + 1); }
@@ -280,17 +280,35 @@ recursive fn hook_apbits_word(w: i64) -> u64 {
     }
     return b;
 }
-// Bit i: the step cur -> nxt takes the fairness action i (kind 2: breaks [~A]_v); the engine adds "changes a variable".
+// Bit i: the step cur -> nxt takes the fairness action i AND changes its subscript `v` (`v' # v`).
 recursive fn hook_ebits() -> u64 {
     var b: u64 = 0;
-    for i in 0..lfs.len { if eval_bool(lfs[i].an, lfs[i].env) != (lfs[i].kind == 2) { b |= (1 as u64) << (i as! u64); } }
+    for i in 0..lfs.len {
+        let lf = lfs[i];
+        var v_changed = false;
+        if lf.sub_u >= 0 {
+            v_changed = !unchanged_holds(lf.sub_u, lf.env);
+        } else {
+            let unv = if user_nv > 0 && user_nv <= nv { user_nv } else { nv };
+            for v in 0..unv { if nxt[v] != cur[v] { v_changed = true; break; } }
+        }
+        if v_changed && (eval_bool(lf.an, lf.env) != (lf.kind == 2)) {
+            b |= (1 as u64) << (i as! u64);
+        }
+    }
     return b;
 }
 fn hook_var_value(v: i64, st: i64[:]) -> i64 { st[v] }
 fn hook_rule_name(kind: i64, i: i64) -> const u8[:] {
-    if kind == 3 { return name_text(defs[sometimes_defs[i]].name); }
-    if kind == 1 && i >= INIT_PRED { return name_text(defs[init_preds[i - INIT_PRED]].name); }
-    return name_text(defs[i].name);
+    var d: i64 = -1;
+    if kind == 3 { d = sometimes_defs[i]; }
+    else if kind == 1 && i >= INIT_PRED { d = init_preds[i - INIT_PRED]; }
+    else { d = i; }
+    if d >= 0 && d < defs.len && defs[d].body >= 0 {
+        let ln = nodes[defs[d].body].line & 1048575;
+        if ln > 0 { verdict_line = ln; }
+    }
+    return name_text(defs[d].name);
 }
 
 recursive fn hook_sometimes() -> u64 {
@@ -452,7 +470,7 @@ fn wire_live_tables() {
     for p in lps { live_kind.push(p.kind); }
     live_wf = 0; live_sf = 0; live_forbid = 0;
     for i in 0..lfs.len {
-        let bit = (1 as u32) << (i as! u32);
+        let bit = (1 as u64) << (i as! u64);
         if lfs[i].kind == 0 { live_wf |= bit; } else if lfs[i].kind == 1 { live_sf |= bit; } else { live_forbid |= bit; }
     }
     ltl_nodes.clear();
@@ -501,6 +519,17 @@ fn main() {
     var sim_depth: i64 = 100;
     var sim_traces: i64 = 1000;
     var cli_no_deadlock = false;
+    var eval_expr_arg: i64 = -1;
+    var state_json_arg: i64 = -1;
+    var stdin_jsonl = false;
+    var step_state_arg: i64 = -1;
+    var blame_inv_arg: i64 = -1;
+    var reach_pred_arg: i64 = -1;
+    var dump_graph_arg: i64 = -1;
+    var audit_json_mode = false;
+    var init_core_mode = false;
+    var list_mutants_mode = false;
+    var mutant_id: i64 = -1;
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
         if av.len > a0 + 1 && av[a0] == "--trace" { trace_arg = a0 + 1; a0 += 2; continue; }
@@ -517,6 +546,43 @@ fn main() {
         if av.len > a0 && av[a0] == "--por" { por_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--coverage" { coverage_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--check-coverage" { coverage_mode = true; check_coverage = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--unfair" { override_unfair = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--audit-json" { audit_json_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--init-core" { init_core_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--list-mutants" { list_mutants_mode = true; a0 += 1; continue; }
+        if av.len > a0 + 1 && av[a0] == "--mutant-id" {
+            let mid, ok = parse_int(av[a0 + 1]);
+            if !ok || mid < 0 { print("--mutant-id takes a non-negative integer"); exit(2); }
+            mutant_id = mid;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--max-states" {
+            let ms, ok = parse_int(av[a0 + 1]);
+            if !ok || ms <= 0 { print("--max-states takes a positive integer"); exit(2); }
+            max_states_limit = ms;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--override" {
+            if cli_overrides.len > 0 { cli_overrides.push('\n'); }
+            cli_overrides.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--lib" {
+            if libs_text.len > 0 { libs_text.push('\n'); }
+            libs_text.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--eval-expr" { eval_expr_arg = a0 + 1; a0 += 2; continue; }
+        if av.len > a0 + 1 && av[a0] == "--state" { state_json_arg = a0 + 1; a0 += 2; continue; }
+        if av.len > a0 && av[a0] == "--stdin-jsonl" { stdin_jsonl = true; a0 += 1; continue; }
+        if av.len > a0 + 1 && av[a0] == "--step-state" { step_state_arg = a0 + 1; a0 += 2; continue; }
+        if av.len > a0 + 1 && av[a0] == "--blame-inv" { blame_inv_arg = a0 + 1; a0 += 2; continue; }
+        if av.len > a0 + 1 && av[a0] == "--reach-pred" { reach_pred_arg = a0 + 1; a0 += 2; continue; }
+        if av.len > a0 + 1 && av[a0] == "--dump-graph" { dump_graph_arg = a0 + 1; a0 += 2; continue; }
         if av.len > a0 + 1 && av[a0] == "--format" { output_format = parse_format_arg(av[a0 + 1]); a0 += 2; continue; }
         if av.len > a0 && starts_with(av[a0], "--format=") { output_format = parse_format_arg(av[a0][9..]); a0 += 1; continue; }
         if av.len > a0 && (av[a0] == "--simulate" || av[a0] == "-simulate") { do_sim = true; a0 += 1; continue; }
@@ -541,9 +607,10 @@ fn main() {
             a0 += 2;
             continue;
         }
-        if av.len > a0 + 1 && (av[a0] == "--workers" || av[a0] == "-workers") {
+        if av.len > a0 + 1 && (av[a0] == "--workers" || av[a0] == "-workers" || av[a0] == "-w") {
             if av[a0 + 1] == "auto" {
-                workers = 4;
+                let ht = hardware_threads();
+                workers = if ht > 1 { ht } else { 1 };
             } else {
                 let w, ok = parse_int(av[a0 + 1]);
                 if !ok || w < 0 { print("--workers takes a count"); exit(2); }
@@ -563,7 +630,6 @@ fn main() {
             cfg_path.append(av[a0 + 1]);
             lib_from = a0 + 2;
         } else {
-            // Auto-discover <Spec>.cfg beside <Spec>.tla if present.
             let sp = av[a0];
             if sp.len >= 4 && sp[sp.len - 4..] == ".tla" {
                 var guess: u8[>..] = [];
@@ -572,16 +638,30 @@ fn main() {
                 if file_exists(guess) { cfg_path.append(guess); }
             }
         }
-        for i in lib_from..av.len { libs_text.append(av[i]); libs_text.push(' '); }
+        for i in lib_from..av.len { if libs_text.len > 0 { libs_text.push('\n'); } libs_text.append(av[i]); }
         load_model(av[a0], cfg_path);
         validate_trace_v2(av[trace_arg]);
         return;
     }
-    if av.len < a0 + 2 { print("usage: tlc [--exact] [--por] [--coverage] [--format=text|json|sarif] [--ast Name] [--workers N] [--trace file.jsonl] Spec.tla [Spec.cfg] [libdir ...] | tlc --selftest"); exit(2); }
+    if av.len < a0 + 1 { print("usage: tlc [--exact] [--por] [--coverage] [--format=text|json|sarif] [--ast Name] [--workers N] [--trace file.jsonl] Spec.tla [Spec.cfg] [libdir ...] | tlc --selftest"); exit(2); }
     spec_label_buf.clear(); spec_label_buf.append(av[a0]);
+    var cfg_path: u8[>..] = [];
+    var lib_from = a0 + 1;
+    if av.len >= a0 + 2 && av[a0 + 1].len >= 4 && av[a0 + 1][av[a0 + 1].len - 4..] == ".cfg" {
+        cfg_path.append(av[a0 + 1]);
+        lib_from = a0 + 2;
+    } else {
+        let sp = av[a0];
+        if sp.len >= 4 && sp[sp.len - 4..] == ".tla" {
+            var guess: u8[>..] = [];
+            guess.append(sp[..sp.len - 4]);
+            guess.append(".cfg");
+            if file_exists(guess) { cfg_path.append(guess); }
+        }
+    }
     let t_start = clock();
-    for i in a0 + 2..av.len { libs_text.append(av[i]); libs_text.push(' '); }
-    load_model(av[a0], av[a0 + 1]);
+    for i in lib_from..av.len { if libs_text.len > 0 { libs_text.push('\n'); } libs_text.append(av[i]); }
+    load_model(av[a0], cfg_path);
     if cli_no_deadlock { check_deadlock = false; }
     sym_perms.clear();
     if symmetry_def >= 0 {
@@ -596,6 +676,47 @@ fn main() {
     }
     load_temporal();
     wire_live_tables();
+    if eval_expr_arg > 0 {
+        let st_s = if state_json_arg > 0 { av[state_json_arg] } else { "" };
+        run_eval_cmd(av[eval_expr_arg], st_s, stdin_jsonl);
+        return;
+    }
+    if step_state_arg > 0 {
+        run_step_cmd(av[step_state_arg]);
+        return;
+    }
+    if blame_inv_arg > 0 {
+        let st_s = if state_json_arg > 0 { av[state_json_arg] } else { "" };
+        run_blame_cmd(av[blame_inv_arg], st_s);
+        return;
+    }
+    if reach_pred_arg > 0 {
+        run_reach_cmd(av[reach_pred_arg]);
+        return;
+    }
+    if dump_graph_arg > 0 {
+        run_dump_graph(av[dump_graph_arg]);
+        return;
+    }
+    if list_mutants_mode {
+        run_list_mutants_json();
+        return;
+    }
+    if audit_json_mode {
+        run_fast_audit_json();
+        return;
+    }
+    if init_core_mode {
+        run_init_core_json();
+        return;
+    }
+    if mutant_id >= 0 {
+        por_mode = false;
+        var ms: MutantSite[>..] = [];
+        collect_all_mutants(ms);
+        if mutant_id >= ms.len { eprint("error: --mutant-id out of range (", mutant_id, " >= ", ms.len, ")"); exit(2); }
+        apply_mutant_site(ms[mutant_id]);
+    }
     if symmetry_def >= 0 && live_need_graph() && output_format == 0 {
         eprint("Warning: SYMMETRY reduction is unsound under temporal/CTL/prob properties; results may be incomplete.\n");
     }

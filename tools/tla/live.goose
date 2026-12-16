@@ -15,11 +15,11 @@ import vals;
 // ---------------------------------------------------------------- shared graph & property state
 var live_checks: i64 = 0;        // fast-path temporal property instances (unbounded via live_words)
 var live_words: i64 = 1;         // u64 words per state in s_bits: max(1, (2*live_checks + 63)/64)
-var live_fair: i64 = 0;          // fairness action instances, at most 32
+var live_fair: i64 = 0;          // fairness action instances, at most 64
 var live_kind: i64[>..] = [];    // kind of each fast-path property (0, 1, 2)
-var live_wf: u32 = 0;            // weakly fair action bits
-var live_sf: u32 = 0;            // strongly fair action bits
-var live_forbid: u32 = 0;        // []<>~A / <>[][~A]_v forbidden-edge bits
+var live_wf: u64 = 0;            // weakly fair action bits
+var live_sf: u64 = 0;            // strongly fair action bits
+var live_forbid: u64 = 0;        // []<>~A / <>[][~A]_v forbidden-edge bits
 var last_sbits: u64 = 0;         // fast-path bits (word 0) of state just checked
 var last_sbits_ext: u64[>..] = []; // words 0..live_words-1 when live_checks > 32
 var n_init: i64 = 0;
@@ -32,7 +32,7 @@ var s_ap_bits: u64[>..] = [];    // state s, word w -> s_ap_bits[s * live_ap_wor
 
 var e_src: u32[>..] = [];
 var e_dst: u64[>..] = [];
-var e_bits: u32[>..] = [];
+var e_bits: u64[>..] = [];
 var e_weight: f64[>..] = [];     // populated only when live_probs.len > 0
 var s_fp: u64[>..] = [];
 var s_bits: u64[>..] = [];       // state s, word w -> s_bits[s * live_words + w]
@@ -41,7 +41,7 @@ var live_dst_is_idx = false;     // true under --exact: e_dst holds exact state 
 // Forward and reverse CSR by state id
 var g_off: i64[>..] = [];
 var g_dst: u32[>..] = [];
-var g_enab: u32[>..] = [];       // fairness bits of edges leaving a state, or-ed
+var g_enab: u64[>..] = [];       // fairness bits of edges leaving a state, or-ed
 var rg_off: i64[>..] = [];
 var rg_dst: u32[>..] = [];
 
@@ -69,8 +69,10 @@ var live_ltls: LiveLtl[>..] = [];
 struct LiveProb { bound_steps: i64, targ_ap: i64, op: i64, threshold: f64, label_off: i64, label_len: i64 }
 var live_probs: LiveProb[>..] = [];
 
+var live_force_graph = false;
+
 fn live_need_graph() -> bool {
-    return live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0 || live_probs.len > 0;
+    return live_force_graph || live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0 || live_probs.len > 0;
 }
 
 fn live_add_label(s: const u8[:]) -> i64, i64 {
@@ -123,7 +125,7 @@ fn live_build() {
         var ptr: i64 = 0;
         for s in 0..n {
             g_off.push(ptr);
-            var en: u32 = 0;
+            var en: u64 = 0;
             while ptr < m && e_src[ptr] == s {
                 g_dst.push(e_dst[ptr] as! u32);
                 en |= e_bits[ptr] & ~live_forbid;
@@ -151,7 +153,7 @@ fn live_build() {
     var ptr: i64 = 0;
     for s in 0..n {
         g_off.push(ptr);
-        var en: u32 = 0;
+        var en: u64 = 0;
         while ptr < m && e_src[ptr] == s {
             if ptr + 16 < m { prefetch_read(tk[(e_dst[ptr + 16] & mask) as! i64]); }
             var j = (e_dst[ptr] & mask) as! i64;
@@ -325,7 +327,7 @@ fn live_print(mem: i64[:], c: i64) {
         for s in mem { if marked(s, c) { leg(cur, s, cyc); cur = s; break; } }
     }
     for k in 0..live_fair {
-        let bit = (1 as u32) << (k as! u32);
+        let bit = (1 as u64) << (k as! u64);
         if (live_forbid & bit) != 0 { continue; }
         var done = false;
         for s in mem {
@@ -813,7 +815,7 @@ fn live_check_ltl_one(ltl: LiveLtl) {
 
     var pe_off: i64[>..] = [];
     var pe_dst: i64[>..] = [];
-    var pe_ebits: u32[>..] = [];
+    var pe_ebits: u64[>..] = [];
     var h: i64 = 0;
     while h < qbfs.len {
         let u = qbfs[h];
@@ -943,9 +945,9 @@ fn live_check_ltl_one(ltl: LiveLtl) {
         // Check non-triviality (at least one internal edge) & all Büchi acceptance sets
         var has_edge = false;
         var seen_acc: u64 = 0;
-        var taken_m: u32 = 0;
-        var any_en: u32 = 0;
-        var all_en: u32 = ~live_forbid;
+        var taken_m: u64 = 0;
+        var any_en: u64 = 0;
+        var all_en: u64 = ~live_forbid;
         for u in mem {
             seen_acc |= b.acc_bits[p_buchi[u]];
             let ms = p_state[u];
@@ -963,7 +965,7 @@ fn live_check_ltl_one(ltl: LiveLtl) {
         if ok && live_fair > 0 {
             for i in 0..live_fair {
                 if !ok || refined { break; }
-                let bit = (1 as u32) << (i as! u32);
+                let bit = (1 as u64) << (i as! u64);
                 if (live_forbid & bit) != 0 || (taken_m & bit) != 0 { continue; }
                 if (live_wf & bit) != 0 {
                     if (all_en & bit) != 0 { ok = false; }
@@ -1059,14 +1061,22 @@ fn live_check_prob() {
     }
     var cur_p: f64[>..] = [];
     var nxt_p: f64[>..] = [];
+    var lo_p: f64[>..] = [];
+    var hi_p: f64[>..] = [];
     var targ: bool[>..] = [];
+    var not_targ: bool[>..] = [];
     var can_reach: bool[>..] = [];
+    var zero_set: bool[>..] = [];
+    var reach_zero: bool[>..] = [];
     for pq in live_probs {
         targ.clear(); targ.resize(n, false);
         for s in 0..n { targ[s] = ap_holds(s, pq.targ_ap); }
-        cur_p.clear(); cur_p.resize(n, 0.0);
-        for s in 0..n { if targ[s] { cur_p[s] = 1.0; } }
+        var p_lo: f64 = 0.0;
+        var p_hi: f64 = 1.0;
+        let fp_eps: f64 = 1e-12;
         if pq.bound_steps >= 0 {
+            cur_p.clear(); cur_p.resize(n, 0.0);
+            for s in 0..n { if targ[s] { cur_p[s] = 1.0; } }
             nxt_p.clear(); nxt_p.resize(n, 0.0);
             for _ in 0..pq.bound_steps {
                 for s in 0..n {
@@ -1077,48 +1087,111 @@ fn live_check_prob() {
                 }
                 for s in 0..n { cur_p[s] = nxt_p[s]; }
             }
+            var pv = cur_p[0];
+            for s0 in 1..n_init {
+                if pq.op <= 1 { if cur_p[s0] > pv { pv = cur_p[s0]; } }
+                else { if cur_p[s0] < pv { pv = cur_p[s0]; } }
+            }
+            let margin = if pq.bound_steps == 0 { 0.0 } else { fp_eps * pq.bound_steps };
+            p_lo = if pv > margin { pv - margin } else { 0.0 };
+            p_hi = if pv + margin < 1.0 { pv + margin } else { 1.0 };
         } else {
-            // Unbounded reachability: Gauss-Seidel over states that can reach target
+            // Stage 36B: Sound two-sided DTMC Interval Iteration with outward IEEE-754 ULP margin.
+            // Exact S_>0 = EF(targ); exact S_0 = ~can_reach; exact S_1 = ~EU(~targ, S_0).
             ctl_eval_ef(targ, can_reach);
+            not_targ.clear(); not_targ.resize(n, false);
+            zero_set.clear(); zero_set.resize(n, false);
+            for s in 0..n {
+                not_targ[s] = !targ[s];
+                zero_set[s] = !can_reach[s];
+            }
+            ctl_eval_eu(not_targ, zero_set, reach_zero);
+            lo_p.clear(); lo_p.resize(n, 0.0);
+            hi_p.clear(); hi_p.resize(n, 0.0);
+            for s in 0..n {
+                let is_one = targ[s] || !reach_zero[s];
+                lo_p[s] = if is_one { 1.0 } else { 0.0 };
+                hi_p[s] = if can_reach[s] { 1.0 } else { 0.0 };
+            }
             for _ in 0..10000 {
-                var diff: f64 = 0.0;
+                var max_gap: f64 = 0.0;
                 for s in 0..n {
-                    if targ[s] || !can_reach[s] { continue; }
-                    var acc: f64 = 0.0;
-                    for e in g_off[s]..g_off[s + 1] { acc += e_prob[e] * cur_p[g_dst[e] as i64]; }
-                    let d = if acc > cur_p[s] { acc - cur_p[s] } else { cur_p[s] - acc };
-                    if d > diff { diff = d; }
-                    cur_p[s] = acc;
+                    if lo_p[s] >= hi_p[s] { continue; }
+                    var acc_lo: f64 = 0.0;
+                    var acc_hi: f64 = 0.0;
+                    for e in g_off[s]..g_off[s + 1] {
+                        let d = g_dst[e] as i64;
+                        let ep = e_prob[e];
+                        acc_lo += ep * lo_p[d];
+                        acc_hi += ep * hi_p[d];
+                    }
+                    // Outward rounding guard: prevent round-to-nearest drift from ever crossing p*.
+                    let cand_lo = if acc_lo > fp_eps { acc_lo - fp_eps } else { 0.0 };
+                    let cand_hi = if acc_hi + fp_eps < 1.0 { acc_hi + fp_eps } else { 1.0 };
+                    if cand_lo > lo_p[s] && cand_lo <= hi_p[s] { lo_p[s] = cand_lo; }
+                    if cand_hi < hi_p[s] && cand_hi >= lo_p[s] { hi_p[s] = cand_hi; }
+                    let gap = hi_p[s] - lo_p[s];
+                    if gap > max_gap { max_gap = gap; }
                 }
-                if diff < 1e-10 { break; }
+                p_lo = lo_p[0];
+                p_hi = hi_p[0];
+                for s0 in 1..n_init {
+                    if pq.op <= 1 {
+                        if lo_p[s0] > p_lo { p_lo = lo_p[s0]; }
+                        if hi_p[s0] > p_hi { p_hi = hi_p[s0]; }
+                    } else {
+                        if lo_p[s0] < p_lo { p_lo = lo_p[s0]; }
+                        if hi_p[s0] < p_hi { p_hi = hi_p[s0]; }
+                    }
+                }
+                let decided_pass = match pq.op {
+                    0 => p_hi < pq.threshold,
+                    1 => p_hi <= pq.threshold,
+                    2 => p_lo > pq.threshold,
+                    _ => p_lo >= pq.threshold,
+                };
+                let decided_fail = match pq.op {
+                    0 => p_lo >= pq.threshold,
+                    1 => p_lo > pq.threshold,
+                    2 => p_hi <= pq.threshold,
+                    _ => p_hi < pq.threshold,
+                };
+                if decided_pass || decided_fail || max_gap < 1e-10 { break; }
             }
         }
-        var p_init = cur_p[0];
-        for s0 in 1..n_init {
-            if pq.op <= 1 { if cur_p[s0] > p_init { p_init = cur_p[s0]; } }
-            else { if cur_p[s0] < p_init { p_init = cur_p[s0]; } }
-        }
-        let ok = match pq.op {
-            0 => p_init < pq.threshold,
-            1 => p_init <= pq.threshold,
-            2 => p_init > pq.threshold,
-            _ => p_init >= pq.threshold,
+        let cert_pass = match pq.op {
+            0 => p_hi < pq.threshold,
+            1 => p_hi <= pq.threshold,
+            2 => p_lo > pq.threshold,
+            _ => p_lo >= pq.threshold,
+        };
+        let cert_fail = match pq.op {
+            0 => p_lo >= pq.threshold,
+            1 => p_lo > pq.threshold,
+            2 => p_hi <= pq.threshold,
+            _ => p_hi < pq.threshold,
         };
         let lbl = live_label(pq.label_off, pq.label_len);
         if output_format == 0 {
-            print("Probabilistic check ", lbl, ": P = ", p_init, if ok { " (PASS)" } else { " (FAIL)" });
+            let tag = if cert_pass { " (PASS)" } else if cert_fail { " (FAIL)" } else { " (INCONCLUSIVE)" };
+            print("Probabilistic check ", lbl, ": P in [", p_lo, ", ", p_hi, "]", tag);
         }
-        if !ok {
-            emit_verdict_and_exit(false, "tla/prob/violated", str("Probabilistic bound violated: ", lbl, " (computed P=", p_init, ")"), 12);
+        if cert_fail {
+            emit_verdict_and_exit(false, "tla/prob/violated", str("Probabilistic bound violated: ", lbl, " (certified P in [", p_lo, ", ", p_hi, "])"), 12);
+        }
+        if !cert_pass {
+            verdict_status_override.clear();
+            verdict_status_override.append("INCONCLUSIVE");
+            emit_verdict_and_exit(false, "tla/prob/inconclusive", str("Probabilistic bound inconclusive: ", lbl, " (interval [", p_lo, ", ", p_hi, "] straddles threshold ", pq.threshold, ")"), 2);
         }
     }
 }
 
 // ---------------------------------------------------------------- master entry point
 fn live_check() {
-    assert(live_fair <= 32);
+    assert(live_fair <= 64);
     for i in 0..live_fair {
-        let bit = (1 as u32) << (i as! u32);
+        let bit = (1 as u64) << (i as! u64);
         assert(((live_wf | live_sf | live_forbid) & bit) != 0);
     }
     live_build();
@@ -1162,9 +1235,9 @@ fn live_check() {
                 }
                 var refined = false;
                 if ok && live_fair > 0 {
-                    var taken_m: u32 = 0;
-                    var any_en: u32 = 0;
-                    var all_en: u32 = ~live_forbid;
+                    var taken_m: u64 = 0;
+                    var any_en: u64 = 0;
+                    var all_en: u64 = ~live_forbid;
                     for s in mem {
                         any_en |= g_enab[s];
                         all_en &= g_enab[s];
@@ -1174,7 +1247,7 @@ fn live_check() {
                     }
                     for i in 0..live_fair {
                         if !ok || refined { break; }
-                        let bit = (1 as u32) << (i as! u32);
+                        let bit = (1 as u64) << (i as! u64);
                         if (live_forbid & bit) != 0 || (taken_m & bit) != 0 { continue; }
                         if (live_wf & bit) != 0 {
                             if (all_en & bit) != 0 { ok = false; }

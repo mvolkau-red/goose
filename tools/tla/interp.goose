@@ -11,7 +11,8 @@ import front;
 // names of the ∀ it came from.
 struct LProp { kind: i64, pn: i64, qn: i64, env: i64, def: i64 }
 // One fairness conjunct instance: 0 is WF_v(A), 1 is SF_v(A), 2 is ◇□[¬A]_v (a step of A is not in the cycle).
-struct LFair { kind: i64, an: i64, env: i64 }
+// `sub_node` holds the resolved subscript expression `v` (for static audit); `sub_u` holds its `unchanged_info` index.
+struct LFair { kind: i64, an: i64, env: i64, sub_node: i64 = -1, sub_u: i64 = -1 }
 // Atomic state propositions for CTL, general LTL Büchi tableau, and DTMC probabilistic queries.
 struct APred { node: i64, env: i64 }
 struct ILtlNode { k: i64, a: i64, b: i64 }   // k: 0=TRUE,1=FALSE,2=AP,3=NAP,4=AND,5=OR,6=X,7=U,8=R
@@ -334,6 +335,61 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                 let x = eval(arg, env);
                 return mk_bool(vk(x) == V_SET);
             }
+            if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT {
+                let op = kid(n, 0);
+                let okind = nodes[op].k;
+                fn apply2(op_n: i64, ok_k: i64, va: i64, vb: i64, cur_env: i64, fln: i64) -> i64 {
+                    if ok_k == N_LAMBDA {
+                        if nodes[op_n].n != 2 { fail(fln, "Fold LAMBDA must take 2 parameters"); }
+                        let e1 = bind(kid(op_n, 0), va, cur_env);
+                        let e2 = bind(kid(op_n, 1), vb, e1);
+                        let r = eval(nodes[op_n].a, e2);
+                        envs.resize(envs.len - 2);
+                        return r;
+                    }
+                    if ok_k == N_DEF {
+                        let d .= defs[nodes[op_n].a];
+                        if d.np != 2 { fail(fln, "Fold operator must take 2 arguments"); }
+                        let e1 = bind(params[d.p0], va, -1);
+                        let e2 = bind(params[d.p0 + 1], vb, e1);
+                        let r = eval(d.body, e2);
+                        envs.resize(envs.len - 2);
+                        return r;
+                    }
+                    fail(fln, "Fold first argument must be a 2-arg operator or LAMBDA");
+                    return 0;
+                }
+                if nd.a == B_FOLDSET {
+                    var acc = eval(kid(n, 1), env);
+                    let setv = eval(kid(n, 2), env);
+                    if vk(setv) != V_SET { fail(ln, "FoldSet third argument must be a set"); }
+                    for j in 0..vlen(setv) { acc = apply2(op, okind, velem(setv, j), acc, env, ln); }
+                    return acc;
+                }
+                if nd.a == B_FOLDLEFT {
+                    var acc = eval(kid(n, 1), env);
+                    let seqv = eval(kid(n, 2), env);
+                    if vk(seqv) != V_FUN { fail(ln, "FoldLeft third argument must be a sequence"); }
+                    let nlen = vlen(seqv) / 2;
+                    for j in 1..nlen + 1 {
+                        let el = fun_at(seqv, mk_int(j));
+                        if el < 0 { fail(ln, "FoldLeft over non-sequence"); }
+                        acc = apply2(op, okind, acc, el, env, ln);
+                    }
+                    return acc;
+                }
+                let seqv = eval(kid(n, 1), env);
+                var acc = eval(kid(n, 2), env);
+                if vk(seqv) != V_FUN { fail(ln, "FoldRight second argument must be a sequence"); }
+                var j = vlen(seqv) / 2;
+                while j >= 1 {
+                    let el = fun_at(seqv, mk_int(j));
+                    if el < 0 { fail(ln, "FoldRight over non-sequence"); }
+                    acc = apply2(op, okind, el, acc, env, ln);
+                    j -= 1;
+                }
+                return acc;
+            }
             let x = eval(kid(n, 0), env);
             if nd.a == B_CARD { if vk(x) != V_SET { fail(ln, "Cardinality of a non-set"); } return mk_int(vlen(x)); }
             if nd.a == B_TOSTRING { return to_string(x); }
@@ -523,6 +579,140 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                 }
                 return mk_fun(mark);
             }
+            if nd.a == B_MAX || nd.a == B_MIN || nd.a == B_SUM {
+                if vk(x) != V_SET { fail(ln, "FiniteSetsExt aggregate over a non-set"); }
+                let slen = vlen(x);
+                if nd.a == B_SUM {
+                    var acc: i64 = 0;
+                    for j in 0..slen { acc += int_of(velem(x, j), ln); }
+                    return mk_int(acc);
+                }
+                if slen == 0 { fail(ln, "Max/Min of empty set"); }
+                var best = int_of(velem(x, 0), ln);
+                for j in 1..slen {
+                    let v = int_of(velem(x, j), ln);
+                    if (nd.a == B_MAX && v > best) || (nd.a == B_MIN && v < best) { best = v; }
+                }
+                return mk_int(best);
+            }
+            if nd.a == B_FRONT {
+                if vk(x) != V_FUN { fail(ln, "Front of a non-sequence"); }
+                let nlen = vlen(x) / 2;
+                if nlen == 0 { fail(ln, "Front of empty sequence"); }
+                let mark = tmp.len;
+                for j in 1..nlen {
+                    let k1 = mk_int(j);
+                    let el = fun_at(x, k1);
+                    if el < 0 { fail(ln, "Front of non-sequence"); }
+                    tmp.push(k1);
+                    tmp.push(el);
+                }
+                return mk_fun(mark);
+            }
+            if nd.a == B_LAST {
+                if vk(x) != V_FUN { fail(ln, "Last of a non-sequence"); }
+                let nlen = vlen(x) / 2;
+                if nlen == 0 { fail(ln, "Last of empty sequence"); }
+                let el = fun_at(x, mk_int(nlen));
+                if el < 0 { fail(ln, "Last of non-sequence"); }
+                return el;
+            }
+            if nd.a == B_CONS {
+                let s = eval(kid(n, 1), env);
+                if vk(s) != V_FUN { fail(ln, "Cons onto a non-sequence"); }
+                let nlen = vlen(s) / 2;
+                let mark = tmp.len;
+                tmp.push(mk_int(1));
+                tmp.push(x);
+                for j in 1..nlen + 1 {
+                    let el = fun_at(s, mk_int(j));
+                    if el < 0 { fail(ln, "Cons onto non-sequence"); }
+                    tmp.push(mk_int(j + 1));
+                    tmp.push(el);
+                }
+                return mk_fun(mark);
+            }
+            if nd.a == B_REVERSE {
+                if vk(x) != V_FUN { fail(ln, "Reverse of a non-sequence"); }
+                let nlen = vlen(x) / 2;
+                let mark = tmp.len;
+                for j in 1..nlen + 1 {
+                    let el = fun_at(x, mk_int(nlen - j + 1));
+                    if el < 0 { fail(ln, "Reverse of non-sequence"); }
+                    tmp.push(mk_int(j));
+                    tmp.push(el);
+                }
+                return mk_fun(mark);
+            }
+            if nd.a == B_RANGE || nd.a == B_TOSET {
+                if vk(x) != V_FUN { fail(ln, "Range/ToSet of a non-function/sequence"); }
+                let mark = tmp.len;
+                let nlen = vlen(x) / 2;
+                for j in 0..nlen { tmp.push(velem(x, j * 2 + 1)); }
+                return mk_set(mark);
+            }
+            if nd.a == B_REMOVEAT {
+                if vk(x) != V_FUN { fail(ln, "RemoveAt of a non-sequence"); }
+                let idx = int_of(eval(kid(n, 1), env), ln);
+                let nlen = vlen(x) / 2;
+                if idx < 1 || idx > nlen { fail(ln, "RemoveAt index out of bounds"); }
+                let mark = tmp.len;
+                var out_i: i64 = 1;
+                for j in 1..nlen + 1 {
+                    if j == idx { continue; }
+                    let el = fun_at(x, mk_int(j));
+                    if el < 0 { fail(ln, "RemoveAt of non-sequence"); }
+                    tmp.push(mk_int(out_i));
+                    tmp.push(el);
+                    out_i += 1;
+                }
+                return mk_fun(mark);
+            }
+            if nd.a == B_INSERTAT {
+                if vk(x) != V_FUN { fail(ln, "InsertAt of a non-sequence"); }
+                let idx = int_of(eval(kid(n, 1), env), ln);
+                let val = eval(kid(n, 2), env);
+                let nlen = vlen(x) / 2;
+                if idx < 1 || idx > nlen + 1 { fail(ln, "InsertAt index out of bounds"); }
+                let mark = tmp.len;
+                var out_i: i64 = 1;
+                for j in 1..nlen + 1 {
+                    if j == idx { tmp.push(mk_int(out_i)); tmp.push(val); out_i += 1; }
+                    let el = fun_at(x, mk_int(j));
+                    if el < 0 { fail(ln, "InsertAt of non-sequence"); }
+                    tmp.push(mk_int(out_i));
+                    tmp.push(el);
+                    out_i += 1;
+                }
+                if idx == nlen + 1 { tmp.push(mk_int(out_i)); tmp.push(val); }
+                return mk_fun(mark);
+            }
+            if nd.a == B_RESTRICT {
+                if vk(x) != V_FUN { fail(ln, "Restrict of a non-function"); }
+                let dom_s = eval(kid(n, 1), env);
+                if vk(dom_s) != V_SET { fail(ln, "Restrict second argument must be a set"); }
+                let mark = tmp.len;
+                let nlen = vlen(x) / 2;
+                for j in 0..nlen {
+                    let k1 = velem(x, j * 2);
+                    if set_has(dom_s, k1) {
+                        tmp.push(k1);
+                        tmp.push(velem(x, j * 2 + 1));
+                    }
+                }
+                return mk_fun(mark);
+            }
+            if nd.a == B_ISINJECTIVE {
+                if vk(x) != V_FUN { fail(ln, "IsInjective of a non-function"); }
+                let nlen = vlen(x) / 2;
+                for i in 0..nlen {
+                    let vi = velem(x, i * 2 + 1);
+                    for j in i + 1..nlen {
+                        if velem(x, j * 2 + 1) == vi { return v_false; }
+                    }
+                }
+                return v_true;
+            }
             if vk(x) == V_STR { return mk_int(vlen(x)); }
             if vk(x) != V_FUN { fail(ln, "Len of a non-sequence"); }
             return mk_int(vlen(x) / 2);
@@ -549,15 +739,42 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             // shortcut: the match with the smallest structural hash: the same on every
             // thread and every run, but not TLC's order when several values match
             let b = nodes[nd.a];
+            if b.c == 2 {
+                // Unbounded sentinel idiom: `CHOOSE x : x \notin S` -> synthesize a fresh model value.
+                var k_try: i64 = 0;
+                while k_try < 1024 {
+                    let cand = mk_mval(str("__sentinel_", k_try));
+                    let e = bind(b.a, cand, env);
+                    let ok = eval_bool(nd.b, e);
+                    envs.pop();
+                    if ok { return cand; }
+                    k_try += 1;
+                }
+                fail(ln, "unbounded CHOOSE found no sentinel");
+            }
             let s = eval(b.b, env);
             if vk(s) != V_SET { fail(ln, "CHOOSE over a non-set"); }
             var best: i64 = -1;
             var best_h: u64 = 0;
             for j in 0..vlen(s) {
                 let x = velem(s, j);
-                let e = bind(b.a, x, env);
-                let ok = eval_bool(nd.b, e);
-                envs.pop();
+                var ok = false;
+                if b.c == 1 {
+                    if vk(x) != V_FUN || vlen(x) != b.n * 2 { fail(ln, "tuple binder over non-tuple"); }
+                    let save_e = envs.len;
+                    var e = bind(-9, x, env);
+                    for ti in 0..b.n {
+                        let el = fun_at(x, mk_int(ti + 1));
+                        if el < 0 { fail(ln, "tuple binder element missing"); }
+                        e = bind(kid(nd.a, ti), el, e);
+                    }
+                    ok = eval_bool(nd.b, e);
+                    envs.resize(save_e);
+                } else {
+                    let e = bind(b.a, x, env);
+                    ok = eval_bool(nd.b, e);
+                    envs.pop();
+                }
                 if !ok { continue; }
                 let h = struct_hash(x);
                 if best < 0 || h < best_h { best = x; best_h = h; }
@@ -600,6 +817,42 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             let b = eval(nd.b, env);
             if vk(a) != V_SET || vk(b) != V_SET { fail(ln, "\\subseteq on a non-set"); }
             return mk_bool(subseteq(a, b));
+        },
+        N_PSUBSET => {
+            let a = eval(nd.a, env);
+            if infinite_set(nd.b) {
+                if vk(a) != V_SET { fail(ln, "\\subset on a non-set"); }
+                // Every finite set is a proper subset of an infinite set iff all its elements belong to it.
+                for j in 0..vlen(a) { if !member(velem(a, j), nd.b, env) { return v_false; } }
+                return v_true;
+            }
+            let b = eval(nd.b, env);
+            if vk(a) != V_SET || vk(b) != V_SET { fail(ln, "\\subset on a non-set"); }
+            return mk_bool(a != b && subseteq(a, b));
+        },
+        N_PSUPSET => {
+            if infinite_set(nd.a) {
+                let b = eval(nd.b, env);
+                if vk(b) != V_SET { fail(ln, "\\supset on a non-set"); }
+                for j in 0..vlen(b) { if !member(velem(b, j), nd.a, env) { return v_false; } }
+                return v_true;
+            }
+            let a = eval(nd.a, env);
+            let b = eval(nd.b, env);
+            if vk(a) != V_SET || vk(b) != V_SET { fail(ln, "\\supset on a non-set"); }
+            return mk_bool(a != b && subseteq(b, a));
+        },
+        N_SUPSETEQ => {
+            if infinite_set(nd.a) {
+                let b = eval(nd.b, env);
+                if vk(b) != V_SET { fail(ln, "\\supseteq on a non-set"); }
+                for j in 0..vlen(b) { if !member(velem(b, j), nd.a, env) { return v_false; } }
+                return v_true;
+            }
+            let a = eval(nd.a, env);
+            let b = eval(nd.b, env);
+            if vk(a) != V_SET || vk(b) != V_SET { fail(ln, "\\supseteq on a non-set"); }
+            return mk_bool(subseteq(b, a));
         },
         N_CUP, N_CAP, N_SETMINUS => {
             if k != N_CAP && nodes[nd.b].k == N_SETENUM && nodes[nd.b].n == 1 {
@@ -720,9 +973,23 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             let mark = tmp.len;
             for j in 0..vlen(s) {
                 let x = velem(s, j);
-                let e = bind(b.a, x, env);
-                let keep = eval_bool(nd.b, e);
-                envs.pop();
+                var keep = false;
+                if b.c == 1 {
+                    if vk(x) != V_FUN || vlen(x) != b.n * 2 { fail(ln, "tuple filter binder over non-tuple"); }
+                    let save_e = envs.len;
+                    var e = bind(-9, x, env);
+                    for ti in 0..b.n {
+                        let el = fun_at(x, mk_int(ti + 1));
+                        if el < 0 { fail(ln, "tuple filter element missing"); }
+                        e = bind(kid(nd.a, ti), el, e);
+                    }
+                    keep = eval_bool(nd.b, e);
+                    envs.resize(save_e);
+                } else {
+                    let e = bind(b.a, x, env);
+                    keep = eval_bool(nd.b, e);
+                    envs.pop();
+                }
                 if keep { tmp.push(x); }
             }
             return mk_set(mark);
@@ -849,7 +1116,22 @@ recursive fn expand_bind(n: i64, bi: i64, env: i64, mode: i64, d: i64) {
     let b = kid(n, bi);
     let dom = eval(nodes[b].b, env);
     if vk(dom) != V_SET { fail(nodes[b].line, "binder over a non-set"); }
-    for j in 0..vlen(dom) { expand_bind(n, bi + 1, bind(nodes[b].a, velem(dom, j), env), mode, d); }
+    if nodes[b].c == 1 {
+        let m = nodes[b].n;
+        for j in 0..vlen(dom) {
+            let tup = velem(dom, j);
+            if vk(tup) != V_FUN || vlen(tup) / 2 != m { fail(nodes[b].line, "tuple binder over a non-tuple"); }
+            var e = bind(-9, tup, env);
+            for k in 0..m {
+                let cv = fun_at(tup, mk_int(k + 1));
+                if cv < 0 { fail(nodes[b].line, "tuple binder over a non-tuple"); }
+                e = bind(kid(b, k), cv, e);
+            }
+            expand_bind(n, bi + 1, e, mode, d);
+        }
+    } else {
+        for j in 0..vlen(dom) { expand_bind(n, bi + 1, bind(nodes[b].a, velem(dom, j), env), mode, d); }
+    }
 }
 
 recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
@@ -864,17 +1146,21 @@ recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
         if k == N_TEMPORAL && nodes[n].c == 3 {
             let wn = name_text(nodes[n].b);
             if nodes[n].n != 1 || !(starts_with(wn, "WF_") || starts_with(wn, "SF_")) { fail(ln, str("unsupported fairness: ", wn)); }
-            lfs.push(LFair { kind: if starts_with(wn, "SF_") { 1 } else { 0 }, an: kid(n, 0), env: env });
+            if !override_unfair {
+                let su = if nodes[n].a >= 0 { unchanged_info(n) } else { -1 };
+                lfs.push(LFair { kind: if starts_with(wn, "SF_") { 1 } else { 0 }, an: kid(n, 0), env: env, sub_node: nodes[n].a, sub_u: su });
+            }
             return;
         }
         if k == N_TEMPORAL && nodes[n].c == 2 {   // ◇□[¬A]_v
             let b1 = nodes[n].a;
             if nodes[b1].k == N_BOXACT {   // <>[][~A]_v is parsed with the box and the brackets as one node
-                lfs.push(LFair { kind: 2, an: nodes[b1].a, env: env });
+                lfs.push(LFair { kind: 2, an: nodes[b1].a, env: env, sub_node: nodes[b1].b, sub_u: unchanged_info(b1) });
                 return;
             }
             if nodes[b1].k == N_TEMPORAL && nodes[b1].c == 1 && nodes[nodes[b1].a].k == N_BOXACT {
-                lfs.push(LFair { kind: 2, an: nodes[nodes[b1].a].a, env: env });
+                let ba = nodes[b1].a;
+                lfs.push(LFair { kind: 2, an: nodes[ba].a, env: env, sub_node: nodes[ba].b, sub_u: unchanged_info(ba) });
                 return;
             }
         }
@@ -1090,7 +1376,7 @@ fn load_temporal() {
     il_labels.clear();
     if spec_def >= 0 { expand_temporal(defs[spec_def].body, -1, 0, -1); }
     for d in tprops { expand_temporal(defs[d].body, -1, 1, d); }
-    if lfs.len > 32 { fail(0, "more than 32 fairness instances"); }
+    if lfs.len > 64 { fail(0, "more than 64 fairness instances"); }
     // Register @ctl queries
     for cs in ctl_specs {
         let pap = ap_add(defs[cs.p_def].body, -1);

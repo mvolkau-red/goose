@@ -3761,6 +3761,8 @@ struct TypeCheck {
         int in_cfor = 0;
         SFunction *cur_owner = nullptr; // nullptr = non-function context (globals, struct defaults, etc.)
         auto note_ref = [&](string_view nm, bool direct_call) {
+            auto col = nm.rfind("::");
+            if (col != string_view::npos) nm = nm.substr(col + 2);
             auto it = refs.find(nm);
             if (it == refs.end() || it->second >= 2) return;
             if (!direct_call || in_cfor || !cur_owner) {
@@ -3772,7 +3774,25 @@ struct TypeCheck {
                 else sole_caller.erase(nm);
             }
         };
-        function<void(Node *)> scan = [&](Node *x) {
+        function<void(Node *)> scan;
+        function<void(const RPat *)> scan_rpat = [&](const RPat *p) {
+            if (!p) return;
+            if (p->kind == RP_NEWTYP && !p->name.empty()) note_ref(p->name, false);
+            if (p->lo) scan(p->lo);
+            if (p->hi) scan(p->hi);
+            for (auto &h : p->strholes) {
+                if (h.ext) scan(h.ext);
+                if (h.sub) scan_rpat(h.sub);
+                if (h.range_pat) scan_rpat(h.range_pat);
+            }
+            for (auto &bf : p->bitfields) {
+                if (bf.len_expr) scan(bf.len_expr);
+                if (bf.sub) scan_rpat(bf.sub);
+            }
+            for (auto &fld : p->fields) scan_rpat(fld.pat);
+            for (auto *sub : p->subs) scan_rpat(sub);
+        };
+        scan = [&](Node *x) {
             if (!x) return;
             switch (x->nkind) {
                 case NK_Call: {
@@ -3793,6 +3813,31 @@ struct TypeCheck {
                     auto d = static_cast<Dot *>(x);
                     note_ref(d->name, false);
                     scan(d->obj);
+                    return;
+                }
+                case NK_ConstQuery: {
+                    auto q = static_cast<ConstQuery *>(x);
+                    if (!q->name.empty()) note_ref(q->name, false);
+                    x->Children(scan);
+                    return;
+                }
+                case NK_MatchExpr: {
+                    auto m = static_cast<MatchExpr *>(x);
+                    for (auto &a : m->arms)
+                        if (a.pat.rpat) scan_rpat(a.pat.rpat);
+                    x->Children(scan);
+                    return;
+                }
+                case NK_IsExpr: {
+                    auto ie = static_cast<IsExpr *>(x);
+                    if (ie->pat.rpat) scan_rpat(ie->pat.rpat);
+                    x->Children(scan);
+                    return;
+                }
+                case NK_VarDecl: {
+                    auto vd = static_cast<VarDecl *>(x);
+                    if (vd->pat) scan_rpat(vd->pat);
+                    x->Children(scan);
                     return;
                 }
                 case NK_ConstFor:

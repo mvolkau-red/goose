@@ -9,7 +9,7 @@
 
 | Sigil | Exclusive Domain | Examples | Never Do |
 | --- | --- | --- | --- |
-| **`#` / `#!`** | **Compile-time, codegen, layout, routing, GPU** | `#if`, `#for`, `#assert`, `#requires`, `#run`, `#insert #run`, `#check #run`, `#comptime(native)`, `#budget(...)`, `#import_file`, `#platform web`, `#hot`, `#cold`, `#inline`, `#gpu::kernel`, `#web::get(...)`, `#!web::static_text(...)` | Never write `@gpu::kernel`, `@hot`, `@web::get`, or `@inline` (rejected by compiler!). |
+| **`#` / `#!`** | **Compile-time, codegen, layout, routing, GPU** | `#if`, `#for`, `#assert`, `#requires`, `#run`, `#insert #run`, `#check #run`, `#comptime(native)`, `#budget(...)`, `#import_file`, `#platform web`, `#hot`, `#cold`, `#inline`, `#mono`, `#gpu::kernel`, `#web::get(...)`, `#!web::static_text(...)` | Never write `@gpu::kernel`, `@hot`, `@web::get`, or `@inline` (rejected by compiler!). |
 | **`@` / `@!`** | **Formal verification, proofs & specs ONLY** | `@monoid(0)`, `@associative`, `@commutative`, `@must_use`, `@expect`, `@sometimes`, `@spec::model`, `@spec::action`, `@spec::invariant`, `@spec::sometimes`, `@spec::temporal`, `@spec::refines` | Zero runtime codegen side effects. Never use `@` for template loops or attributes. |
 | **`$`** | **String interpolation & `#html`/`#template` flow** | `"hi ${x}"`, `${=raw}`, `$for x in xs { ... }`, `$if cond { ... } $else { ... }`, `$do { stmt; }`, `$$` literal | Never use `@for`/`@if` inside templates. |
 | **`const`** | **Immutability & compile-time value generics** | `const N: i64 = 64;`, `const u8[:]`, `fn f<const GZ: bool>()` | Prefer `#if`/`#for`/`#assert` over legacy `const if`/`const for`. |
@@ -25,7 +25,7 @@
    - Build dynamic strings/buffers with `var buf: u8[>..] = [];` + `buf.append("...")` / `format(buf, "x=", x)` / `str("a", 1)[..]`.
 2. **Root structs vs value structs (critical!)**:
    - Any struct owning a dynamic vector (`T[>..]`) MUST be declared **`root struct`** (`root struct Report { err: u8[>..] = [] }`).
-   - **No nested `root struct`s**: a `root struct` cannot contain another `root struct` as a field; pass reusable scratch `root struct`s (like `spec::Emitter<M>&`) as parameters instead!
+   - **No nested `root struct`s**: a `root struct` cannot contain another `root struct` as a field; pass reusable scratch `root struct`s (like `spec::Emitter<M>&`) as parameters instead! Use `stdlib/csr.goose` (`csr::CsrBytes`/`CsrSlice<T>`) for owned random-access string/slice lists, `map_into`/`filter_into` for 0-temp transforms, and `linear binary::PatchScope` for backpatched length headers.
    - Plain `struct` (fixed-size scalars, fixed arrays `T[N]`, slices `const u8[:]`) is copied by value, can be stored in `T[>..]`, and can be passed by value or `const T&`.
 3. **Linear resources & 0-byte sealed witnesses**:
    - `linear` values (`File`, `Mmap`, `proc::Child`, `gpu::DeviceContext`, `gpu::GpuBuf<T>`, `http::ResponsePort`, `io_ring::RxLease`) MUST be consumed along **every** control-flow path (including early returns).
@@ -55,12 +55,13 @@
 | Checked chaos / VOPR binary (`-O3` + `GS_DEBUG` + contracts ON) | `goose build --profile checked file.goose -o app_chk` |
 | Peak release binary | `goose build --release --cpu=native --lto=thin file.goose -o app` |
 | Run `@expect` / `expect` tests | `goose test file.goose` |
-| Full CI verification gate (incl. `surviving_traps`) | `goose check --verdict --format=json file.goose` (or `--format=sarif`) |
-| FFI / `trusted` supply-chain perimeter | `goose check --audit --format=json --audit-policy policy.txt file.goose` |
+| Full CI verification gate (incl. `surviving_traps`) | `goose check --verdict --format=json file.goose` (or `--format=sarif` / `GOOSE_FORMAT=json`) |
+| FFI / `trusted` / effect supply-chain perimeter | `goose check --audit --format=json --audit-policy policy.txt file.goose` |
 | Profile slow `#run` / `#check` blocks | `goose check --comptime-trace file.goose` |
-| Prove TLA+ spec unbounded (Z3) or lift to native `@spec` | `goose --tla-prove Spec.smt2` / `tla2goose --lift Spec.tla Spec.cfg` |
+| Explain error code or apply proven auto-fixes | `goose explain <CODE>` / `goose fix --apply-proven file.goose` |
+| Audit, shrink, check, or query TLA+ specs | `goose tla audit Spec [--deep --base --faults K=v --unfair]` · `goose tla shrink Spec [--cfg\|--core]` · `goose tla check Spec` |
 | Deterministic VOPR / schedule search / replay | `goose sim file.goose --seed 1 --check-coverage --verify-determinism` / `--explore-schedules 64 --explore-depth 6` / `--replay-schedule '1,1,0'` |
-| Intra-procedural stale-handle validity check | `goose query validity file.goose FnName alloc_slot compact [--format=json]` |
+| Static compiler queries (`validity`/`effects`/`cache`) | `goose query validity file.goose Fn src inv` · `goose query effects file.goose Fn --require noalloc,noblock,nopanic` · `goose query cache` |
 | Build & install pure-Goose CLI suite (`ggrep`/`gfd`/`gdu`/`gjq`/`gawk`) | `goose do cli-tools` (installs into `$GOOSE_HOME/bin/`) |
 | Canonical formatting gate | `goose format --verify file.goose` |
 
@@ -74,6 +75,7 @@
 - **Mixing `#` and `@` notes** → codegen/routing/GPU/hints ALWAYS use `#`; verification/contracts/specs ALWAYS use `@`.
 - **Forgetting `--release` when benchmarking** → `goose run` uses TinyCC JIT (`-O0` speed); always benchmark `goose build --release` (or `--profile checked` for chaos tests).
 - **Reading mutable globals in `pure fn`** → `pure fn` forbids reading/writing global `var`s; drop `pure` on helpers that read module-level state.
+- **Transitive effect checks & smart defaults (Stage 36B)**: Query `#requires !effects<f>().has(Alloc)` / `effects<F>()` (`Pure`, `Alloc`, `Blocking`, `OsTime`, `Fs`, `Net`, `Thread`, `Extern`, `Trusted`, `Abort`, `AsNarrow`, `Suspend`) directly instead of string-matching call graphs; bare stems (`goose test foo`, `goose tla audit Raft`) and zero-arg workspace verbs (`goose test`, `goose format`) resolve automatically and fail closed when ambiguous.
 - **Editing `comptime-generated/` files** → **NEVER edit `comptime-generated/`**! Compiler diagnostics map back via `//#line` and `runsites`; always fix the source `#record`, `#policy`, `#migrate`, `#config`, or `#web::*` declaration.
 
 ---

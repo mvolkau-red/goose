@@ -3,7 +3,8 @@
 //   - docs/design/tla_bfs_sharded.tla (owner-sharded distributed BFS)
 //   - docs/design/cache_and_lsp.tla (atomic cache publication & LSP cancellation + @sometimes)
 //   - docs/design/http2_conn.tla, sqlite_wal_actor.tla, fourneau_conn.tla, gpu_stream.tla, io_ring.tla
-//   - docs/design/addressed_queues.tla (Fault="none" + killing all 7 seeded faults!)
+//   - docs/design/addressed_queues.tla (dogfoods `gfork_tla::audit` with `--faults` + `--unfair`: 0 temp `.cfg` files!)
+//   - 4 compiler `@spec` models (`linear_flow`, `lifetime_cycle`, `bce_domain`, `comptime_ratchet`)
 //
 // Usage: goose run test/tla_ci.goose -- <tlc_exe_path>
 import std;
@@ -12,30 +13,18 @@ import proc;
 import fs;
 import test;
 import spec;
+import gfork_tla;
 import specs.linear_flow_spec;
 import specs.lifetime_cycle_spec;
 import specs.bce_domain_spec;
 import specs.comptime_ratchet_spec;
 
-fn check_spec_ok(t: test::Suite&, tlc: const u8[:], label: const u8[:], spec: const u8[:], cfg: const u8[:]) {
-    var out: u8[>..] = [];
-    var err: u8[>..] = [];
-    let code = proc::run3(tlc, spec, cfg, out, err);
-    test::check(t, label, code == 0 && test::contains(out, "No error has been found"), str("code=", code, " ", out, err));
-}
-
-fn check_seeded_fault(t: test::Suite&, tlc: const u8[:], tmp_dir: const u8[:], fault: const u8[:]) {
-    var cfg_path: u8[>..] = [];
-    fs::join(cfg_path, tmp_dir, str("aq_", fault, ".cfg"));
-    var body: u8[>..] = [];
-    format(body, "SPECIFICATION Spec\nCONSTANTS\n    NW = 3\n    Limit = 1\n    Budget = 1\n    Fault = \"", fault, "\"\nINVARIANTS\n    TypeOK NoWrongWorker NoLostMessage NoDuplicate Bounded FIFO DoorbellExact NoStranded\nPROPERTIES\n    NoLostWakeup Termination EventuallyReceived\n");
-    let _ = write_file(cfg_path, body);
-    var out: u8[>..] = [];
-    var err: u8[>..] = [];
-    let code = proc::run3(tlc, "docs/design/addressed_queues.tla", cfg_path, out, err);
-    test::check(t, str("addressed_queues kills fault: ", fault),
-                code == 12 && (test::contains(out, "Error:") || test::contains(out, "violated")),
-                str("code=", code, " out=", out));
+fn check_spec_ok(t: test::Suite&, tlc: const u8[:], label: const u8[:], spec_p: const u8[:], cfg_p: const u8[:]) {
+    var opts = gfork_tla::CheckOpts { exact: false };
+    opts.workers.clear(); opts.workers.append("1");
+    opts.tlc_bin.append(tlc);
+    let rc, out = gfork_tla::check(spec_p, cfg_p, opts);
+    test::check(t, label, rc == 0 && test::contains(out, "No error has been found"), str("code=", rc, " ", out));
 }
 
 fn main() {
@@ -63,31 +52,29 @@ fn main() {
                   "docs/design/gpu_stream.tla", "docs/design/gpu_stream.cfg");
     check_spec_ok(t, tlc, "io_ring.tla verified (+ @sometimes linked SEND->RECV/CLOSE, ECANCELED & ABA)",
                   "docs/design/io_ring.tla", "docs/design/io_ring.cfg");
-    check_spec_ok(t, tlc, "addressed_queues.tla (Fault=none) verified (0 errors)",
-                  "docs/design/addressed_queues.tla", "docs/design/addressed_queues.cfg");
-    // Negative liveness check: without fairness, addressed_queues_unfair.cfg MUST fail Termination.
-    var uout: u8[>..] = [];
-    var uerr: u8[>..] = [];
-    let uc = proc::run3(tlc, "docs/design/addressed_queues.tla", "docs/design/addressed_queues_unfair.cfg", uout, uerr);
-    test::check(t, "addressed_queues_unfair.cfg fails liveness without fairness",
-                uc == 12 && (test::contains(uout, "Error:") || test::contains(uout, "violated")),
-                str("code=", uc, " out=", uout, uerr));
 
-    var tmp_dir: u8[>..] = [];
-    var td: u8[>..] = [];
-    let _ = temp_dir(td);
-    fs::join(tmp_dir, td, "goose_tla_ci_faults");
-    let _ = make_dir(tmp_dir);
-
-    check_seeded_fault(t, tlc, tmp_dir, "typed_queue");
-    check_seeded_fault(t, tlc, tmp_dir, "wake_before_link");
-    check_seeded_fault(t, tlc, tmp_dir, "skip_wake_awake");
-    check_seeded_fault(t, tlc, tmp_dir, "refused_dropped");
-    check_seeded_fault(t, tlc, tmp_dir, "drain_after_check");
-    check_seeded_fault(t, tlc, tmp_dir, "bcast_signal_one");
-    check_seeded_fault(t, tlc, tmp_dir, "no_recheck");
+    // Stage 36B Track 3: Dogfood `gfork_tla::audit` on `addressed_queues.tla` — replaces 7 hand-rolled
+    // temp `.cfg` fault writers + separate unfair `.cfg` check with 0 temp files!
+    var aq_opts = gfork_tla::AuditOpts { unfair: true, timeout_ms: 60000 };
+    aq_opts.tlc_bin.append(tlc);
+    aq_opts.faults.push("Fault=typed_queue,wake_before_link,skip_wake_awake,refused_dropped,drain_after_check,bcast_signal_one,no_recheck");
+    var aq_rep = gfork_tla::AuditReport {};
+    let aq_ok = gfork_tla::audit("docs/design/addressed_queues.tla", "docs/design/addressed_queues.cfg", aq_opts, aq_rep);
+    test::check(t, "addressed_queues.tla verified via gfork_tla::audit (0 errors)",
+                aq_ok && aq_rep.errors == 0 && aq_rep.states_distinct > 0, aq_rep.summary_text);
+    test::check(t, "addressed_queues --unfair fails liveness without fairness (0 temp cfg)",
+                aq_rep.unfair_checked && aq_rep.unfair_failed, aq_rep.summary_text);
+    test::check(t, "addressed_queues kills all 7 seeded faults via --faults (0 temp cfg)",
+                aq_rep.faults_checked == 7 && aq_rep.faults_killed == 7 && aq_rep.faults_uncaught == 0,
+                aq_rep.summary_text);
 
     // Verify @sometimes catches an UNREACHABLE predicate!
+    var td: u8[>..] = [];
+    let _ = temp_dir(td);
+    var tmp_dir: u8[>..] = [];
+    fs::join(tmp_dir, td, str("goose_tla_ci_", pid(), "_", clock_ns()));
+    let _ = make_dir(tmp_dir);
+    defer { let _ = fs::remove_tree(tmp_dir); }
     var bad_tla: u8[>..] = [];
     var bad_cfg: u8[>..] = [];
     fs::join(bad_tla, tmp_dir, "UnreachableSometimes.tla");
@@ -104,8 +91,8 @@ fn main() {
     // Dogfood --simulate on Goose's own par_pool.tla spec
     var out6: u8[>..] = [];
     var err6: u8[>..] = [];
-    let sim_av: const u8[:][] = [tlc, "--simulate", "--seed", "42", "--depth", "80", "--traces", "100",
-                                 "docs/design/par_pool.tla", "docs/design/par_pool.cfg"];
+    let sim_av: (const u8[:])[] = [tlc, "--simulate", "--seed", "42", "--depth", "80", "--traces", "100",
+                                   "docs/design/par_pool.tla", "docs/design/par_pool.cfg"];
     let c6 = proc::run_args(sim_av, out6, err6);
     test::check(t, "par_pool.tla --simulate (100 traces x 80 steps, 0 errors)",
                 c6 == 0 && test::contains(out6, "Simulation completed. No error has been found"),
@@ -141,7 +128,6 @@ fn main() {
     test::check(t, str("4 compiler @spec models verified (", spec_ms, "ms; target <500ms)"),
                 spec_ms < 5000, str("elapsed=", spec_ms, "ms"));
 
-    let _ = fs::remove_tree(tmp_dir);
     let rc = test::finish(t, "tla_ci");
     if rc != 0 { exit(rc); }
 }

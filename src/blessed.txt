@@ -23,3 +23,4 @@ gfork_wire     gfork_cluster  ./packages/gfork_cluster      local
 merkle_log     gfork_cluster  ./packages/gfork_cluster      local
 learner        gfork_cluster  ./packages/gfork_cluster      local
 shard_router   gfork_cluster  ./packages/gfork_cluster      local
+gfork_tla      gfork_tla      ./packages/gfork_tla          local

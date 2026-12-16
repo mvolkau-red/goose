@@ -22,9 +22,15 @@ import front;
 import interp;
 import comptime;
 
+fn fail_unsupported(ln: i64, msg: const u8[:]) {
+    let ls = ln & 1048575;
+    if ls > 0 { eprint("line ", ls, ": ", msg); } else { eprint(msg); }
+    exit(4);
+}
+
 // The evaluator's ENABLED is the action walker's, which the compiler does not have; it never evaluates a
 // node that depends on the state.
-fn enabled_hook(n: i64, env: i64) -> bool { fail(nodes[n].line, "ENABLED at generation"); return false; }
+fn enabled_hook(n: i64, env: i64) -> bool { fail_unsupported(nodes[n].line, "ENABLED at generation"); return false; }
 
 // ---------------------------------------------------------------- output
 var g: u8[>..<] = [];        // the function being generated
@@ -146,13 +152,13 @@ recursive fn sinfo(n: i64) -> u64 {
     else if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
         for i in 0..nd.n {
             let b = kid(n, i);
-            if nodes[b].c == 1 { fail(nodes[b].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
+            if nodes[b].c == 1 { fail_unsupported(nodes[b].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
             m |= shr(sinfo(nodes[b].b), i);
         }
         m |= shr(sinfo(nd.a), nd.n);
     }
     else if k == N_SETFILTER || k == N_CHOOSE {
-        if nodes[nd.a].c == 1 { fail(nodes[nd.a].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
+        if nodes[nd.a].c == 1 || nodes[nd.a].c == 2 { fail_unsupported(nodes[nd.a].line, "tla2goose: tuple/unbounded binders not yet compiled (use `tlc` directly)"); }
         m = sinfo(nodes[nd.a].b) | shr(sinfo(nd.b), 1);
     }
     else if k == N_EXCEPT {
@@ -450,7 +456,8 @@ recursive fn has_loop(n: i64) -> bool {
     var r = k == N_CHOOSE || k == N_SETFILTER || k == N_SETMAP || k == N_EXISTS || k == N_FORALL || k == N_FUNC;
     if !r && (k == N_SUBST) { r = has_loop(nodes[n].a); }
     if !r && (k == N_DEF || k == N_APPLY) { r = has_loop(defs[nodes[n].a].body); }
-    if !r { for i in 0..nodes[n].n { if has_loop(kid(n, i)) { r = true; break; } } }
+    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nodes[n].c == 1);
+    if !r && !raw_kids { for i in 0..nodes[n].n { if has_loop(kid(n, i)) { r = true; break; } } }
     if !r && a_ref(n) { r = has_loop(nodes[n].a); }
     if !r && b_ref(k) { r = has_loop(nodes[n].b); }
     if !r && k == N_IF { r = has_loop(nodes[n].c); }
@@ -1155,7 +1162,11 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         return gunchanged(u, env, n);
     }
     if k == N_FUNCSET || k == N_RECSET {
-        fail(ln, "compiler: [S -> T] or a record set that depends on the state is not supported");
+        fail_unsupported(ln, "compiler: [S -> T] or a record set that depends on the state is not supported");
+        return K_CONST, v_false;
+    }
+    if k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ {
+        fail_unsupported(ln, "compiler: \\subset / \\supset / \\supseteq not yet compiled (Tier-1 fallback)");
         return K_CONST, v_false;
     }
     if k == N_SUBSET {
@@ -1646,7 +1657,7 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         && nd.a != B_ISABAG && nd.a != B_BAGTOS && nd.a != B_STOBAG
         && nd.a != B_BAGIN && nd.a != B_COPIESIN && nd.a != B_BAGCARD
         && nd.a != B_BAGUNION && nd.a != B_SUBBAG {
-        fail(nd.line, "compiler: unsupported builtin (run with interpreted `tlc` instead)");
+        fail_unsupported(nd.line, "compiler: unsupported builtin (run with interpreted `tlc` instead)");
         return K_CONST, v_false;
     }
     let xk, xx = gx(kid(n, 0), env);
@@ -1753,7 +1764,7 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         g.append("}\n");
         return K_ID, t;
     }
-    fail(nd.line, "compiler: unsupported builtin (run with interpreted `tlc` instead)");
+    fail_unsupported(nd.line, "compiler: unsupported builtin (run with interpreted `tlc` instead)");
     return K_CONST, v_false;
 }
 
@@ -2015,7 +2026,7 @@ recursive fn gloops(n: i64, i: i64, env: i64, r: i64) {
     let single = k == N_SETFILTER || k == N_CHOOSE;
     if (single && i == 1) || (!single && i == nodes[n].n) { gbody(n, env, r); return; }
     let b = if single { nodes[n].a } else { kid(n, i) };
-    if nodes[b].c == 1 { fail(nodes[b].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
+    if nodes[b].c == 1 || nodes[b].c == 2 { fail_unsupported(nodes[b].line, "tla2goose: tuple/unbounded binders not yet compiled (use `tlc` directly)"); }
     let sk, sx = gx(nodes[b].b, env);
     let stops = k == N_EXISTS || k == N_FORALL;
     if sk == K_CONST && vk(sx) == V_SET && vlen(sx) <= vunroll {
@@ -2068,7 +2079,7 @@ recursive fn gbody(n: i64, env: i64, r: i64) {
         return;
     }
     if k == N_FUNC {
-        if nd.n != 1 { fail(nd.line, "function with several binders"); }
+        if nd.n != 1 { fail_unsupported(nd.line, "function with several binders"); }
         let vk2, vx = gx(nd.a, env);
         g.append("tmp.push(");
         wref(cenv[env].k, cenv[env].x);
@@ -2664,7 +2675,7 @@ recursive fn ginit_pred(n: i64) -> i64 {
 recursive fn gexists(n: i64, i: i64, env: i64) {
     if i == nodes[n].n { ga(nodes[n].a, env); return; }
     let b = kid(n, i);
-    if nodes[b].c == 1 { fail(nodes[b].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
+    if nodes[b].c == 1 { fail_unsupported(nodes[b].line, "tla2goose: tuple binders not yet compiled (Tier-1 fallback)"); }
     let sk, sx = gx(nodes[b].b, env);
     if sk == K_CONST && vk(sx) != V_SET { wfail(b, "binder over a non-set"); return; }
     if sk == K_CONST && vlen(sx) <= g_unroll {
@@ -2888,7 +2899,7 @@ fn main() {
     }
     if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove|--lift] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
     var libs: u8[>..] = [];
-    for i in a0 + 2..av.len { libs.append(av[i]); libs.push(' '); }
+    for i in a0 + 2..av.len { libs.append(av[i]); libs.push('\n'); }
     cmd_mode = true;   // an error goes to standard output with exit 2 (cgtlc.sh and tests.py read it), not to a compiler
     if contracts_mode {
         tla2goose_emit_contracts(av[a0], av[a0 + 1], libs);
@@ -5736,6 +5747,17 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         begin_fn(str("gen_fair", i), " -> bool", lfs[i].an);
         g_assigned = g_all;
         g_in_prop = true;
+        if lfs[i].sub_u >= 0 {
+            let uk, ux = gunchanged(lfs[i].sub_u, genv_of(lfs[i].env), lfs[i].an);
+            g.append("if "); wbool(uk, ux); g.append(" { return ");
+            g.append(if lfs[i].kind == 2 { "true" } else { "false" });
+            g.append("; }\n");
+        } else {
+            let user_ns = if user_nv > 0 && user_nv < nv { vinfo[user_nv].slot } else { ns };
+            format(g, "var _chg = false;\nfor _v in 0..", user_ns, " { if nxt[_v] != cur[_v] { _chg = true; break; } }\nif !_chg { return ");
+            g.append(if lfs[i].kind == 2 { "true" } else { "false" });
+            g.append("; }\n");
+        }
         let fk, fx = gx(lfs[i].an, genv_of(lfs[i].env));
         g.append("return ");
         wbool(fk, fx);
@@ -5744,7 +5766,10 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     }
     g_in_prop = false;
     prog.append("\nfn hook_ebits() -> u64 {\nvar b: u64 = 0;\n");
-    for i in 0..lfs.len { format(prog, "if gen_fair", i, "() != ", if lfs[i].kind == 2 { "true" } else { "false" }, " { b |= ", 1 << i, "; }\n"); }
+    for i in 0..lfs.len {
+        let bit: u64 = (1 as u64) << (i as! u64);
+        format(prog, "if gen_fair", i, "() != ", if lfs[i].kind == 2 { "true" } else { "false" }, " { b |= ", bit, "; }\n");
+    }
     prog.append("return b;\n}\n");
 
     // names
@@ -5840,7 +5865,8 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
            ";\nsometimes_count = ", sometimes_defs.len, ";\nsometimes_hit = 0;\n");
     for c in 0..lps.len { format(head, "live_kind.push(", lps[c].kind, ");\n"); }
     for i in 0..lfs.len {
-        format(head, if lfs[i].kind == 0 { "live_wf" } else if lfs[i].kind == 1 { "live_sf" } else { "live_forbid" }, " |= ", 1 << i, ";\n");
+        let bit: u64 = (1 as u64) << (i as! u64);
+        format(head, if lfs[i].kind == 0 { "live_wf" } else if lfs[i].kind == 1 { "live_sf" } else { "live_forbid" }, " |= ", bit, ";\n");
     }
     for nd in il_nodes { format(head, "ltl_nodes.push(LtlNode { k: ", nd.k, ", a: ", nd.a, ", b: ", nd.b, " });\n"); }
     fn append_escaped_str(dst: u8[>..<]&, s: const u8[:]) {
