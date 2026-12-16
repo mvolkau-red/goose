@@ -387,6 +387,77 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
         }
         case B_CPU_PAUSE:
             return VoidVal();
+        case B_CT_MASK: {
+            CheckCond(args[0]);
+            Val v;
+            v.type = ast.inttypes[IS_U64];
+            v.writable = true;
+            c->rettypes.push_back(v.type);
+            return TempCopy(v);
+        }
+        case B_CT_SELECT: {
+            CheckCond(args[0]);
+            auto raw_a = CheckV(args[1], callresulttype);
+            auto av = DecayRef(raw_a);
+            auto raw_b = CheckV(args[2], av.type->kind == TY_VOID ? callresulttype : av.type);
+            auto bv = DecayRef(raw_b);
+            Val v;
+            TypeExpr *rt = nullptr;
+            if (av.type->kind == TY_INT && bv.type->kind == TY_INT) {
+                rt = UnifyNumeric(c, T_COLON, av, bv, av.type, bv.type);
+                v.type = rt;
+                v.Set(nullptr, true);
+                v.writable = true;
+            } else if (av.type->kind == TY_BOOL && bv.type->kind == TY_BOOL) {
+                rt = ast.booltype;
+                v.type = rt;
+                v.writable = true;
+            } else {
+                Error(c, cat("ct_select requires fixed-width integer or bool values, got ",
+                             TypeStr(av.type), " and ", TypeStr(bv.type)));
+            }
+            if (rt->kind == TY_INT && rt->intstorage == IS_VARINT)
+                Error(c, "ct_select does not support variable-width varint");
+            args[1]->exprtype = (Is<IntLit>(args[1]) && rt->kind == TY_INT) ? rt : raw_a.type;
+            args[2]->exprtype = (Is<IntLit>(args[2]) && rt->kind == TY_INT) ? rt : raw_b.type;
+            c->rettypes.push_back(rt);
+            return TempCopy(v);
+        }
+        case B_CT_CSWAP: {
+            CheckCond(args[0]);
+            auto check_ct_lval = [&](Node *arg) -> TypeExpr * {
+                auto lv = CheckLValue(arg);
+                auto t = lv.var ? lv.var->type : lv.type;
+                auto throughref = IsPlainRef(t) && !t->lq;
+                auto writable = WholeWritable(lv);
+                if (throughref) {
+                    writable = PointeeWritable(lv, arg);
+                    DerefLValue(lv, arg);
+                    t = lv.type;
+                } else {
+                    NoCopyWrite(arg, lv);
+                    NoLetAssign(arg, lv);
+                    if (lv.var) RequireAssigned(lv.var, arg);
+                }
+                if (!writable || !lv.writable)
+                    Error(arg, cat("ct_cswap target ", ExprStr(arg), " is not writable"));
+                if (lv.letbound)
+                    Error(arg, cat("ct_cswap cannot modify let binding ", lv.letname));
+                if (!t || t->kind != TY_INT || t->intstorage == IS_VARINT || t->lq)
+                    Error(arg, cat("ct_cswap requires a fixed-width integer lvalue, got ",
+                                   t ? TypeStr(t) : string("void")));
+                if (!throughref) arg->exprtype = t;
+                RecordLocation(arg, lv, throughref, c->line);
+                if (lv.var && !throughref) { lv.var->assigned = lv.var->maybeassigned = true; }
+                return ast.PlainOf(t);
+            };
+            auto ta = check_ct_lval(args[1]);
+            auto tb = check_ct_lval(args[2]);
+            if (!TypeEq(ta, tb))
+                Error(c, cat("ct_cswap targets must have the same integer type, got ",
+                             TypeStr(ta), " and ", TypeStr(tb)));
+            return VoidVal();
+        }
         case B_SELECT: {
             CheckCond(args[0]);
             auto raw_a = CheckV(args[1], callresulttype);
@@ -718,6 +789,11 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
     if ((d.flags & BF_FIXELEM) && ClassOf(elem) != SC_FIXED)
         Error(c, cat(".", d.name, " needs fixed-size elements: ", TypeStr(rv.type),
                      " is sequential (§3.3)"));
+    if (d.kind == B_SECURE_ZERO) {
+        if (elem->kind != TY_INT || elem->intstorage != IS_U8)
+            Error(c, cat("secure_zero requires a writable u8 slice/array, got ", TypeStr(rv.type)));
+        return VoidVal();
+    }
     if (d.kind == B_MOVE_FROM) {
         auto sv = CheckElemSliceArg(c, d.name, args[1], elem, elem);
         if (HasRelRefT(elem))
@@ -1220,6 +1296,34 @@ GOOSE_IMPL void TypeCheck::CheckRenderable(Call *c, const char *what, TypeExpr *
     struct PopSeen { vector<TypeExpr *> &types; ~PopSeen() { types.pop_back(); } } pop { seen.path };
     value.type = t;
     if (UserFormat(c, t, value, out, seen.path.size() == 1 ? at : nullptr, hasheader)) return;
+    // `#secret` / `@secret` types and fields cannot be formatted, printed, or interpolated
+    // unless a dedicated redacting `format` overload handles the type explicitly.
+    if (t->kind == TY_STRUCT && HasNote(t->struc->st->notes, "secret"))
+        Error(at, cat(what, " cannot render #secret type ", TypeStr(t),
+                      ": secret values cannot be formatted or logged (use explicit redaction or secret::expose)"));
+    if (t->kind == TY_ENUM && HasNote(t->enu->en->notes, "secret"))
+        Error(at, cat(what, " cannot render #secret type ", TypeStr(t),
+                      ": secret values cannot be formatted or logged"));
+    if (t->kind == TY_STRUCT) {
+        for (auto &f : t->struc->st->fields)
+            if (!f.ispad && HasNote(f.notes, "secret"))
+                Error(at, cat(what, " cannot render ", TypeStr(t), ": field `", f.name,
+                              "` is marked #secret"));
+    } else if (t->kind == TY_ENUM) {
+        for (auto &v : t->enu->en->variants)
+            for (auto &f : v.fields)
+                if (!f.ispad && HasNote(f.notes, "secret"))
+                    Error(at, cat(what, " cannot render ", TypeStr(t), ": variant field `", f.name,
+                                  "` is marked #secret"));
+    } else if (t->kind == TY_VARIANT && t->var->variant) {
+        if (t->var->adt && t->var->adt->kind == TY_ENUM && HasNote(t->var->adt->enu->en->notes, "secret"))
+            Error(at, cat(what, " cannot render #secret type ", TypeStr(t),
+                          ": secret values cannot be formatted or logged"));
+        for (auto &f : t->var->variant->fields)
+            if (!f.ispad && HasNote(f.notes, "secret"))
+                Error(at, cat(what, " cannot render ", TypeStr(t), ": field `", f.name,
+                              "` is marked #secret"));
+    }
     // The argument itself, unless an overload takes it whole, is read where
     // it lies, around the overloads its parts run, so that storage stays in
     // use meanwhile (HeldOperands, the argument being rendered).

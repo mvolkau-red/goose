@@ -400,6 +400,10 @@ struct Purity {
             if (first && ((d.flags & BF_WRITE) || c->builtin == B_TAKE || c->builtin == B_REPLACE ||
                           c->builtin == B_RESUME))
                 if (auto s = StoreWhy(fn, first); !s.empty()) return s;
+            if (c->builtin == B_CT_CSWAP && c->args.size() >= 3) {
+                if (auto s = StoreWhy(fn, c->args[1]); !s.empty()) return s;
+                if (auto s = StoreWhy(fn, c->args[2]); !s.empty()) return s;
+            }
             if (d.flags & BF_OUTARG) {
                 auto k = dot ? 0 : 1;
                 if ((int)c->args.size() > k)
@@ -776,7 +780,7 @@ struct Purity {
                 // Reads only: a clause that grows an array or takes from a place changes what it checks.
                 auto &d = BuiltinByKind(c->builtin);
                 if ((d.flags & (BF_WRITE | BF_OUTARG)) || !BuiltinOk(c->builtin) || c->builtin == B_TAKE ||
-                    c->builtin == B_REPLACE || c->builtin == B_RESUME) {
+                    c->builtin == B_REPLACE || c->builtin == B_RESUME || c->builtin == B_CT_CSWAP) {
                     Error(c->line, cat("a contract clause calls ", d.name, ", which is not a read"));
                     return;
                 }

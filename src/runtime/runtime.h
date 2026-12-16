@@ -1519,6 +1519,37 @@ static GS_INLINE void gs_cpu_pause(void) {
 #endif
 }
 
+/* Stage 37A: Compiler-owned constant-time value barrier & oblivious primitives
+   (zero user #asm). Prevents LLVM/GCC/MSVC/TCC from re-introducing secret-dependent
+   branches across ct_mask / ct_select / ct_cswap, and guarantees secure_zero is
+   never elided by dead-store elimination. */
+static GS_INLINE uint64_t gs_ct_barrier_u64(uint64_t x) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __asm__ __volatile__("" : "+r"(x));
+    return x;
+#else
+    volatile uint64_t v = x;
+    return v;
+#endif
+}
+static GS_INLINE uint64_t gs_ct_mask(uint8_t cond) {
+    return (uint64_t)0 - gs_ct_barrier_u64((uint64_t)(cond != 0));
+}
+static GS_INLINE uint64_t gs_ct_select_u64(uint8_t cond, uint64_t a, uint64_t b) {
+    uint64_t m = gs_ct_mask(cond);
+    return ((a ^ b) & m) ^ b;
+}
+static GS_INLINE void gs_secure_zero(void *ptr, int64_t len) {
+    if (!ptr || len <= 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (int64_t i = 0; i < len; i++) p[i] = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
+#endif
+}
+
 /* Stage 32D zero-overhead pattern matching helpers: strict-aliasing-safe unaligned
    little-endian word loads (folds to 1 instruction on x86-64/ARM64/TinyCC) and
    overflow-checked decimal integer parsers for typed StrPat captures (`${id: i64}`). */

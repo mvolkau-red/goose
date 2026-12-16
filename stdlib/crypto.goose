@@ -155,21 +155,23 @@ fn sha256_hex(msg: const u8[:], out: u8[>..]&) {
     to_hex(d[..], out);
 }
 
-// Constant-time byte-slice equality (8-byte SWAR XOR accumulation, timing-side-channel safe).
+// Constant-time byte-slice equality (8-byte SWAR XOR + overlapping tail word + barrier `ct_mask`).
+@constant_time
 pure fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
     if a.len != b.len { return false; }
-    var diff64: u64 = 0;
-    var i:      i64 = 0;
-    while i + 8 <= a.len {
-        diff64 |= load_le64(a, i) ^ load_le64(b, i);
-        i += 8;
+    if a.len >= 8 {
+        var diff64: u64 = 0;
+        var i: i64 = 0;
+        while i + 8 <= a.len {
+            diff64 |= load_le64(a, i) ^ load_le64(b, i);
+            i += 8;
+        }
+        diff64 |= load_le64(a, a.len - 8) ^ load_le64(b, a.len - 8);
+        return ct_mask(diff64 == 0) != 0;
     }
-    var diff8: u8 = 0;
-    while i < a.len {
-        diff8 |= a[i] ^ b[i];
-        i += 1;
-    }
-    return (diff64 | diff8) == 0;
+    var diff8: u64 = 0;
+    for i in 0..a.len { diff8 |= a[i] ^ b[i]; }
+    return ct_mask(diff8 == 0) != 0;
 }
 
 // Precomputed HMAC-SHA256 key midstate (eliminates 2 SHA-256 compression blocks per verify!).

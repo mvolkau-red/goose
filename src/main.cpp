@@ -2346,24 +2346,27 @@ static string ManPage() {
 int Main(int argc, char **argv);
 
 static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
-    string file, fn_filter, cpu, cc, stdlib;
+    string file, fn_filter, cpu, cc, stdlib, ct_mode;
     bool use_mca = false, opt_remarks = false, verbose = false;
     for (int i = firstarg; i < argc; i++) {
         string a = argv[i];
         if (a == "--mca") use_mca = true;
         else if (a == "--opt-remarks") opt_remarks = true;
         else if (a == "-v") verbose = true;
-        else if (a == "--cpu" || a == "--cc" || a == "--stdlib") {
+        else if (a == "--cpu" || a == "--cc" || a == "--stdlib" || a == "--ct") {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: goose asm: %s requires a value\n", a.c_str());
                 return 2;
             }
             if (a == "--cpu") cpu = argv[++i];
             else if (a == "--cc") cc = argv[++i];
+            else if (a == "--ct") ct_mode = argv[++i];
             else stdlib = argv[++i];
         } else if (a.rfind("--cpu=", 0) == 0) {
             cpu = a.substr(6);
             if (cpu.empty()) { fprintf(stderr, "error: goose asm: --cpu= requires a value\n"); return 2; }
+        } else if (a.rfind("--ct=", 0) == 0) {
+            ct_mode = a.substr(5);
         } else if (!a.empty() && a[0] == '-') {
             fprintf(stderr, "error: unknown option for goose asm: %s\n", a.c_str());
             return 2;
@@ -2374,8 +2377,12 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             return 2;
         }
     }
+    if (!ct_mode.empty() && ct_mode != "strict" && ct_mode != "loop") {
+        fprintf(stderr, "error: goose asm: --ct must be `strict` or `loop`, got `%s`\n", ct_mode.c_str());
+        return 2;
+    }
     if (file.empty() || fn_filter.empty()) {
-        fprintf(stderr, "usage: goose asm [--cpu=native] [--mca] [--opt-remarks] <file.goose> <Fn>\n");
+        fprintf(stderr, "usage: goose asm [--cpu=native] [--mca] [--opt-remarks] [--ct=strict|loop] <file.goose> <Fn>\n");
         return 1;
     }
     file = ResolveGooseStem(file);
@@ -2446,6 +2453,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     }
     struct SymBlock { string sym; vector<string> lines; bool exact = false; };
     vector<SymBlock> matches;
+    unordered_map<string, SymBlock> all_syms;
     SymBlock cur;
     bool in_sym = false;
     auto flush_sym = [&] {
@@ -2466,6 +2474,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         bool exact = is_goose_exact(norm, fn_filter) || is_goose_exact(norm, mangled_filter);
         bool matched = exact || norm.find(fn_filter) != string_view::npos ||
                        norm.find(mangled_filter) != string_view::npos;
+        if (!ct_mode.empty()) all_syms[cur.sym] = cur;
         if (matched) {
             cur.exact = exact;
             matches.push_back(std::move(cur));
@@ -2546,6 +2555,278 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     }
     printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu\n",
            total_insns, simd_ops, cmov_ops, stack_ops, trap_calls);
+    if (!ct_mode.empty()) {
+        // Stage 37A: Binary constant-time audit (--ct=strict|loop) over matched symbol(s)
+        // and any local callees reached via direct `call`/`bl`.
+        auto parse_hex = [](string_view sv, uint64_t &out) -> bool {
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+            if (sv.size() >= 2 && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X')) sv.remove_prefix(2);
+            if (sv.empty() || !isxdigit((unsigned char)sv[0])) return false;
+            uint64_t v = 0;
+            size_t n = 0;
+            while (n < sv.size() && isxdigit((unsigned char)sv[n])) {
+                char ch = sv[n++];
+                uint64_t d = ch <= '9' ? (uint64_t)(ch - '0') : (uint64_t)((ch | 0x20) - 'a' + 10);
+                v = (v << 4) | d;
+            }
+            out = v;
+            return n > 0;
+        };
+        auto is_forbidden_div = [](string_view mn) -> bool {
+            return mn == "div" || mn == "idiv" || mn == "udiv" || mn == "sdiv" ||
+                   mn == "fdiv" || mn == "fdivp" || mn == "fdivr" || mn == "fdivrp" ||
+                   mn == "divss" || mn == "divsd" || mn == "divps" || mn == "divpd" ||
+                   mn == "vdivss" || mn == "vdivsd" || mn == "vdivps" || mn == "vdivpd" ||
+                   mn == "fsqrt" || mn == "sqrtss" || mn == "sqrtsd" || mn == "sqrtps" || mn == "sqrtpd" ||
+                   mn == "vsqrtss" || mn == "vsqrtsd" || mn == "vsqrtps" || mn == "vsqrtpd";
+        };
+        auto is_cond_branch = [&](string_view mn) -> bool {
+            if (is_x86) return !mn.empty() && mn[0] == 'j' && mn != "jmp" && mn != "jmpq";
+            return mn.rfind("b.", 0) == 0 || mn == "cbz" || mn == "cbnz" || mn == "tbz" || mn == "tbnz";
+        };
+        vector<string> queue;
+        unordered_set<string> visited;
+        for (auto &m : matches) {
+            if (any_exact && !m.exact) continue;
+            if (visited.insert(m.sym).second) queue.push_back(m.sym);
+        }
+        size_t n_roots = queue.size();
+        size_t ct_insns = 0, ct_callees = 0;
+        vector<string> ct_violations;
+        auto parse_branch_target = [&](string_view ops, uint64_t &out) -> bool {
+            if (!is_x86) {
+                auto comma = ops.rfind(',');
+                if (comma != string_view::npos) ops.remove_prefix(comma + 1);
+            }
+            return parse_hex(ops, out);
+        };
+        auto is_direct_hex_token = [&](string_view ops) -> bool {
+            while (!ops.empty() && (ops.front() == ' ' || ops.front() == '\t')) ops.remove_prefix(1);
+            auto end = ops.find_first_of(" \t<");
+            auto tok = end == string_view::npos ? ops : ops.substr(0, end);
+            if (tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) tok.remove_prefix(2);
+            if (tok.empty()) return false;
+            for (char ch : tok) if (!isxdigit((unsigned char)ch)) return false;
+            return true;
+        };
+        auto is_export_refused_cold_at = [&](string_view sym, uint64_t tgt) -> bool {
+            auto itc = all_syms.find(string(sym));
+            if (itc == all_syms.end()) return false;
+            const auto &clines = itc->second.lines;
+            for (size_t i = 0; i < clines.size(); i++) {
+                auto colon = clines[i].find(':');
+                if (colon == string::npos) continue;
+                uint64_t a = 0;
+                if (!parse_hex(string_view(clines[i]).substr(0, colon), a) || a != tgt) continue;
+                // Only allow if the block at exact `tgt` is <= 3 setup insns directly calling gs_export_refused.
+                for (size_t step = 0; step <= 3 && i + step < clines.size(); step++) {
+                    const auto &cl = clines[i + step];
+                    if (cl.find("<gs_export_refused") != string::npos) return true;
+                    auto c2 = cl.find(':');
+                    if (c2 == string::npos) return false;
+                    auto r = string_view(cl).substr(c2 + 1);
+                    auto f = r.find_first_not_of(" \t");
+                    if (f == string_view::npos) return false;
+                    r.remove_prefix(f);
+                    auto sp = r.find_first_of(" \t");
+                    string pm(sp == string_view::npos ? r : r.substr(0, sp));
+                    for (char &ch : pm) ch = (char)tolower((unsigned char)ch);
+                    if (pm != "lea" && pm != "mov" && pm != "adrp" && pm != "add" && pm != "endbr64")
+                        return false;
+                }
+                return false;
+            }
+            return false;
+        };
+        for (size_t qi = 0; qi < queue.size(); qi++) {
+            auto it = all_syms.find(queue[qi]);
+            if (it == all_syms.end()) continue;
+            if (qi >= n_roots) ct_callees++;
+            const auto &sb = it->second;
+            struct ParsedInsn { uint64_t addr; string mn; string ops; string raw; };
+            vector<ParsedInsn> pin;
+            vector<pair<uint64_t, uint64_t>> loops;
+            for (auto &l : sb.lines) {
+                auto colon = l.find(':');
+                if (colon == string::npos) continue;
+                uint64_t addr = 0;
+                if (!parse_hex(string_view(l).substr(0, colon), addr)) continue;
+                auto rest = string_view(l).substr(colon + 1);
+                auto first = rest.find_first_not_of(" \t");
+                if (first == string_view::npos) continue;
+                rest.remove_prefix(first);
+                if (rest.empty() || rest[0] == ';' || rest[0] == '.') continue;
+                // Skip x86 prefix words like `rep`, `bnd`, `notrack`, `cs`, `data16`.
+                string mn;
+                for (;;) {
+                    auto sp = rest.find_first_of(" \t");
+                    auto tok = sp == string_view::npos ? rest : rest.substr(0, sp);
+                    if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
+                        tok == "notrack" || tok == "cs" || tok == "ds" || tok == "data16" || tok == "lock") {
+                        if (sp == string_view::npos) { rest = {}; break; }
+                        rest.remove_prefix(sp);
+                        auto n2 = rest.find_first_not_of(" \t");
+                        if (n2 == string_view::npos) { rest = {}; break; }
+                        rest.remove_prefix(n2);
+                        continue;
+                    }
+                    mn = string(tok);
+                    rest = sp == string_view::npos ? string_view() : rest.substr(sp);
+                    auto n2 = rest.find_first_not_of(" \t");
+                    if (n2 != string_view::npos) rest.remove_prefix(n2);
+                    else rest = {};
+                    break;
+                }
+                if (mn.empty()) continue;
+                for (char &ch : mn) ch = (char)tolower((unsigned char)ch);
+                pin.push_back({ addr, mn, string(rest), l });
+                bool is_uncond_jmp = is_x86 ? (mn == "jmp" || mn == "jmpq") : (mn == "b");
+                if (is_cond_branch(mn) || is_uncond_jmp) {
+                    uint64_t tgt = 0;
+                    if (parse_branch_target(rest, tgt) && tgt <= addr) {
+                        // Exclude tail calls to other symbols when recording intra-function loops.
+                        bool other_sym = false;
+                        auto lt = rest.find('<');
+                        auto gt = lt == string_view::npos ? string_view::npos : rest.find('>', lt + 1);
+                        if (lt != string_view::npos && gt != string_view::npos) {
+                            auto ts = rest.substr(lt + 1, gt - lt - 1);
+                            if (auto pl = ts.find('+'); pl != string_view::npos) ts = ts.substr(0, pl);
+                            if (auto at = ts.find('@'); at != string_view::npos) ts = ts.substr(0, at);
+                            if (ts != sb.sym) other_sym = true;
+                        }
+                        if (!other_sym) loops.push_back({ tgt, addr });
+                    }
+                }
+            }
+            // Detect cold C-ABI `export fn` re-entrancy guard (`call gs_export_refused`) so
+            // `goose asm --ct=strict|loop file.goose exported_fn` audits the function body cleanly
+            // without false-failing on Goose's own 1-instruction `gs_entry_state` entry guard.
+            uint64_t export_refused_block = UINT64_MAX;
+            for (size_t pi = 0; pi < pin.size(); pi++) {
+                if (pin[pi].ops.find("<gs_export_refused") != string::npos) {
+                    size_t start = pi;
+                    for (int step = 0; step < 3 && start > 0; step++) {
+                        const auto &pm = pin[start - 1].mn;
+                        if (pm == "lea" || pm == "adrp" || pm == "add" || pm == "mov") start--;
+                        else break;
+                    }
+                    export_refused_block = pin[start].addr;
+                    break;
+                }
+            }
+            auto insn_idx_at = [&](uint64_t a) -> int {
+                for (size_t k = 0; k < pin.size(); k++) if (pin[k].addr == a) return (int)k;
+                return -1;
+            };
+            for (auto &pi : pin) {
+                ct_insns++;
+                if (is_forbidden_div(pi.mn)) {
+                    ct_violations.push_back(cat(sb.sym, ": forbidden variable-latency op: ", pi.raw));
+                    continue;
+                }
+                bool is_call = is_x86 ? (pi.mn == "call" || pi.mn == "callq") : (pi.mn == "bl" || pi.mn == "blr");
+                bool is_jmp  = is_x86 ? (pi.mn == "jmp"  || pi.mn == "jmpq")  : (pi.mn == "b"  || pi.mn == "br");
+                if (is_call || is_jmp) {
+                    auto lt = pi.ops.find('<');
+                    auto gt = lt == string::npos ? string::npos : pi.ops.find('>', lt + 1);
+                    if (pi.mn == "br" || pi.mn == "blr" ||
+                        pi.ops.find('[') != string::npos || pi.ops.find('*') != string::npos ||
+                        pi.ops.find("ptr") != string::npos || !is_direct_hex_token(pi.ops)) {
+                        ct_violations.push_back(cat(sb.sym, ": forbidden indirect branch/call: ", pi.raw));
+                        continue;
+                    }
+                    if (lt != string::npos && gt != string::npos) {
+                        string target_sym = pi.ops.substr(lt + 1, gt - lt - 1);
+                        if (auto pl = target_sym.find('+'); pl != string::npos) target_sym.resize(pl);
+                        if (auto at = target_sym.find('@'); at != string::npos) target_sym.resize(at);
+                        if (target_sym == sb.sym) continue; // intra-function unconditional jump
+                        if (target_sym.find("gs_idxfail") != string::npos ||
+                            target_sym.find("gs_abort") != string::npos ||
+                            target_sym.find("gs_slicefail") != string::npos ||
+                            target_sym.find("gs_contractfail") != string::npos ||
+                            target_sym.find("gs_divzero") != string::npos) {
+                            ct_violations.push_back(cat(sb.sym, ": forbidden trap call: ", pi.raw));
+                            continue;
+                        }
+                        bool allowed_rt = (target_sym == "__stack_chk_fail" ||
+                                           target_sym == "___chkstk_ms" ||
+                                           target_sym == "__chkstk" ||
+                                           target_sym == "gs_export_refused");
+                        if (allowed_rt) continue;
+                        if (all_syms.count(target_sym)) {
+                            if (visited.insert(target_sym).second) queue.push_back(target_sym);
+                        } else {
+                            ct_violations.push_back(cat(sb.sym, ": forbidden external/unaudited call: ", pi.raw));
+                        }
+                    } else if (is_call) {
+                        ct_violations.push_back(cat(sb.sym, ": forbidden unaudited call: ", pi.raw));
+                    }
+                    continue;
+                }
+                if (is_cond_branch(pi.mn)) {
+                    uint64_t tgt = 0;
+                    bool has_tgt = parse_branch_target(pi.ops, tgt);
+                    if (has_tgt && export_refused_block != UINT64_MAX && tgt == export_refused_block)
+                        continue; // C-ABI export re-entrancy guard (not secret-dependent)
+                    // GCC splits cold `gs_export_refused` stub into `<fn.cold>` symbol.
+                    if (has_tgt) {
+                        auto lt = pi.ops.find('<');
+                        auto gt = lt == string::npos ? string::npos : pi.ops.find('>', lt + 1);
+                        if (lt != string::npos && gt != string::npos) {
+                            string tsym = pi.ops.substr(lt + 1, gt - lt - 1);
+                            if (auto pl = tsym.find('+'); pl != string::npos) tsym.resize(pl);
+                            if (tsym.find(".cold") != string::npos && is_export_refused_cold_at(tsym, tgt))
+                                continue;
+                        }
+                    }
+                    if (ct_mode == "strict") {
+                        ct_violations.push_back(cat(sb.sym, ": forbidden branch in --ct=strict: ", pi.raw));
+                    } else {
+                        // --ct=loop: allow backward loop back-edges, __stack_chk_fail, and strict
+                        // pre-loop entry/vectorization guards (outside all loops, never merging a
+                        // diamond before a loop, and never allowing branches when no loop exists).
+                        if (pi.ops.find("__stack_chk_fail") != string::npos) continue;
+                        if (has_tgt && tgt <= pi.addr) continue; // backward loop edge
+                        bool inside_loop = false;
+                        for (auto &[lh, lb] : loops) {
+                            if (pi.addr >= lh && pi.addr <= lb) { inside_loop = true; break; }
+                        }
+                        bool allowed_loop_guard = false;
+                        if (has_tgt && !inside_loop && !loops.empty()) {
+                            bool tgt_in_loop = false;
+                            for (auto &[lh, lb] : loops) {
+                                if (tgt > lh && tgt <= lb) { tgt_in_loop = true; break; }
+                            }
+                            if (!tgt_in_loop) {
+                                int ti = insn_idx_at(tgt);
+                                bool prev_is_uncond_jmp = ti > 0 && (pin[ti - 1].mn == "jmp" ||
+                                    pin[ti - 1].mn == "jmpq" || pin[ti - 1].mn == "b" ||
+                                    pin[ti - 1].mn == "ret" || pin[ti - 1].mn == "retq");
+                                for (auto &[lh, lb] : loops) {
+                                    if (pi.addr < lh && (tgt == lh || tgt > lb || (tgt < lh && prev_is_uncond_jmp))) {
+                                        allowed_loop_guard = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (inside_loop || !allowed_loop_guard) {
+                            ct_violations.push_back(cat(sb.sym, ": forbidden branch in --ct=loop: ", pi.raw));
+                        }
+                    }
+                }
+            }
+        }
+        if (ct_violations.empty()) {
+            printf("; [goose asm --ct=%s] PASS (0 violations across %zu insns, %zu local callees)\n",
+                   ct_mode.c_str(), ct_insns, ct_callees);
+        } else {
+            fprintf(stderr, "; [goose asm --ct=%s] FAIL (%zu violation(s) across %zu insns, %zu local callees):\n",
+                    ct_mode.c_str(), ct_violations.size(), ct_insns, ct_callees);
+            for (auto &v : ct_violations) fprintf(stderr, "  %s\n", v.c_str());
+            return 1;
+        }
+    }
     if (use_mca) {
         auto mprobe = RunProcess({ "llvm-mca", "--version" });
         if (!mprobe.started || mprobe.code != 0) {

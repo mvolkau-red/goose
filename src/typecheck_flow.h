@@ -1646,6 +1646,22 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
             return fs;
         };
 
+        auto make_dummy_ret = [&](TypeExpr *t) -> Node * {
+            if ((t->kind == TY_ARRAY && t->arr->akind != A_FIXED) || t->kind == TY_SLICE)
+                return ast.New<ArrayLit>(line);
+            if (t->kind == TY_REF && t->ref->optional)
+                return ast.New<NullLit>(line);
+            if (t->kind == TY_STRUCT && ClassOf(t) != SC_FIXED) {
+                auto sl = ast.New<StructLit>(line, t);
+                sl->defaultall = true;
+                sl->implicit = true;
+                return sl;
+            }
+            auto c = ast.New<Call>(line, ast.New<Ident>(line, "default", te->ns));
+            c->tyargs.push_back(t);
+            return c;
+        };
+
         // Build early-return statement for `?` failure.
         auto build_failure_return = [&](SVariant *srcerr, string_view errbinder) -> Node * {
             auto tspec = find_target_spec();
@@ -1702,12 +1718,8 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
                     if (t->kind == TY_BOOL) v = ast.New<BoolLit>(line, false);
                     else if (t->kind == TY_REF && t->ref->optional) v = ast.New<NullLit>(line);
                     else Error(te, need);
-                } else if ((t->kind == TY_ARRAY && t->arr->akind != A_FIXED) || t->kind == TY_SLICE) {
-                    v = ast.New<ArrayLit>(line);
                 } else {
-                    auto c = ast.New<Call>(line, ast.New<Ident>(line, "default", te->ns));
-                    c->tyargs.push_back(t);
-                    v = c;
+                    v = make_dummy_ret(t);
                 }
                 r->vals.push_back(v);
             }
@@ -1768,16 +1780,7 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
                 if (i + 1 == nrets) {
                     r->vals.push_back(err_val);
                 } else {
-                    auto t = tspec->rets[i];
-                    if ((t->kind == TY_ARRAY && t->arr->akind != A_FIXED) || t->kind == TY_SLICE)
-                        r->vals.push_back(ast.New<ArrayLit>(line));
-                    else if (t->kind == TY_REF && t->ref->optional)
-                        r->vals.push_back(ast.New<NullLit>(line));
-                    else {
-                        auto c = ast.New<Call>(line, ast.New<Ident>(line, "default", te->ns));
-                        c->tyargs.push_back(t);
-                        r->vals.push_back(c);
-                    }
+                    r->vals.push_back(make_dummy_ret(tspec->rets[i]));
                 }
             }
             return wrap_ensures(r, tspec->sf);
@@ -1928,6 +1931,14 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
                 auto inner_err_ty = call_enum_ok ? d1->type : nullptr;
                 Node *inner_err_node = call_enum_ok ? (Node *)ast.New<Ident>(line, okname, te->ns) : nullptr;
                 auto fail = build_fail_block(inner_err_ty, inner_err_node, nullptr, {});
+                // Stage 37A: On the failure branch of `(linear T, bool|E)?`, the unnameable
+                // synthetic `__tryNv` holds no live resource — discharge it for the early exit
+                // and restore its live linear state on the success continuation.
+                auto saved_d0_lin = d0->lin;
+                if (d0->linear) {
+                    d0->lin.state = LS_EMPTY;
+                    d0->lin.at = te;
+                }
                 if (call_enum_ok) {
                     auto m = ast.New<MatchExpr>(line, ast.New<Ident>(line, okname, te->ns));
                     MatchArm okarm;
@@ -1947,29 +1958,63 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
                     b->stmts.push_back(guard);
                     CheckStmt(guard);
                 }
+                if (d0->linear && reachable) d0->lin = saved_d0_lin;
                 b->tail = try_val_expr(d0);
                 res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
-            } else if (call_enum_ok) {
-                auto m = ast.New<MatchExpr>(line, ast.New<Ident>(line, okname, te->ns));
-                MatchArm okarm;
-                okarm.pat.kind = P_LIST;
-                okarm.pat.items.push_back({ ast.New<Ident>(line, "Ok", te->ns), nullptr, false, nullptr });
-                okarm.body = try_val_expr(d0);
-                MatchArm errarm;
-                errarm.pat.kind = P_WILDCARD;
-                errarm.body = te->dflt;
-                m->arms.push_back(okarm);
-                m->arms.push_back(errarm);
-                b->tail = m;
-                res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
             } else {
+                Node *cond_node = nullptr;
+                if (call_enum_ok) {
+                    auto m = ast.New<MatchExpr>(line, ast.New<Ident>(line, okname, te->ns));
+                    MatchArm okarm;
+                    okarm.pat.kind = P_LIST;
+                    okarm.pat.items.push_back({ ast.New<Ident>(line, "Ok", te->ns), nullptr, false, nullptr });
+                    okarm.body = ast.New<BoolLit>(line, true);
+                    MatchArm errarm;
+                    errarm.pat.kind = P_WILDCARD;
+                    errarm.body = ast.New<BoolLit>(line, false);
+                    m->arms.push_back(okarm);
+                    m->arms.push_back(errarm);
+                    cond_node = m;
+                } else {
+                    cond_node = ast.New<Ident>(line, okname, te->ns);
+                }
                 auto good = ast.New<Block>(line);
                 good->tail = try_val_expr(d0);
                 auto bad = ast.New<Block>(line);
                 bad->tail = te->dflt;
-                auto ife = ast.New<IfExpr>(line, ast.New<Ident>(line, okname, te->ns), good, bad);
+                auto ife = ast.New<IfExpr>(line, cond_node, good, bad);
                 b->tail = ife;
-                res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+                if (d0->linear) {
+                    CheckCond(ife->cond);
+                    auto entry = SaveFlow();
+                    Val tv;
+                    {
+                        PathScope ps(*this, onpath ? ife->thenb : nullptr);
+                        JoinPathScope js(*this, onjoin ? ife->thenb : nullptr);
+                        tv = CheckBlockVal(good, expected, wantvalue);
+                    }
+                    good->exprtype = tv.type ? tv.type : ast.voidtype;
+                    auto aflow = SaveFlow();
+                    RestoreFlow(entry);
+                    d0->lin.state = LS_EMPTY;
+                    d0->lin.at = te;
+                    Val dv;
+                    {
+                        PathScope ps(*this, onpath ? ife->elseb : nullptr);
+                        JoinPathScope js(*this, onjoin ? ife->elseb : nullptr);
+                        dv = CheckBlockVal(bad, expected, wantvalue);
+                    }
+                    bad->exprtype = dv.type ? dv.type : ast.voidtype;
+                    auto bflow = SaveFlow();
+                    RestoreFlow(entry);
+                    MergeFlow(aflow, bflow);
+                    LinearAgree(ife, "if");
+                    res = JoinBranches(tv, aflow.reachable, dv, bflow.reachable, ife, wantvalue, onjoin);
+                    if (!onjoin) res = TempCopy(res);
+                    ife->exprtype = res.type ? res.type : ast.voidtype;
+                } else {
+                    res = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+                }
             }
         } else if (ev.type && IsOptional(ev.type)) {
             // Case 2: optional reference `T?`.

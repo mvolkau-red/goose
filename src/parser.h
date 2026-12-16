@@ -2143,17 +2143,20 @@ struct Parser {
         st->notes = std::move(notes);
         CheckFreshTypeName(st->ns, st->name);
         ParseMembers(st->broken, depth, startp, [&](Ast::DeclMark &kept) {
+            auto parse_invariant = [&]() {
+                if (!st->issealed)
+                    Error("struct `invariant` requires `sealed struct`");
+                lex.Next();
+                st->invariants.push_back(ParseScrutinee());
+                KeepMember(&kept);
+            };
             ParseGenerics(st->generics, &kept);
             while (AtConstRequires() || (lex.tok == T_IDENT && lex.attr == "invariant")) {
                 if (AtConstRequires()) {
                     st->const_requires.push_back(ParseConstRequiresClause());
                     KeepMember(&kept);
                 } else {
-                    if (!st->issealed)
-                        Error("struct `invariant` requires `sealed struct`");
-                    lex.Next();
-                    st->invariants.push_back(ParseScrutinee());
-                    KeepMember(&kept);
+                    parse_invariant();
                 }
             }
             if (lex.tok == T_LPAREN) {
@@ -2172,6 +2175,8 @@ struct Parser {
                     if (!IsNext(T_COMMA)) break;
                 }
                 Expect(T_RPAREN, "tuple struct declaration");
+                // Stage 37A: 1-line branded sealed newtypes (`sealed struct UserId(i64) invariant self._0 > 0;`).
+                while (lex.tok == T_IDENT && lex.attr == "invariant") parse_invariant();
                 IsNext(T_SEMI);
                 return;
             }

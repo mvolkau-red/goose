@@ -1252,7 +1252,9 @@ fn read<T>(text: const u8[:], v: T&) -> bool, u8[>..] {
 }
 
 // Appends v to out as JSON.
-fn write<T>(out: u8[>..]&, v: T&) {
+fn write<T>(out: u8[>..]&, v: T&)
+    #requires !holds_note<T, "secret">, "cannot JSON-serialize a value holding #secret"
+{
     var f = Out { out };
     write_value(f, v);
 }
@@ -1260,7 +1262,9 @@ fn write<T>(out: u8[>..]&, v: T&) {
 // Zero-alloc JSON object serializer for any struct value (works on rvalues with zero boilerplate).
 // Struct field identifiers `N` are valid ASCII identifiers (`[A-Za-z0-9_]+`) known at compile time,
 // so keys append directly with zero runtime escape-scanning or `format_key` overhead.
-fn write_obj<T>(out: u8[>..]&, v: T) #requires is_struct<T> {
+fn write_obj<T>(out: u8[>..]&, v: T)
+    #requires is_struct<T> && !holds_note<T, "secret">, "write_obj requires a non-secret struct"
+{
     var f = Out { out: out };
     f.out.push('{');
     var first = true;

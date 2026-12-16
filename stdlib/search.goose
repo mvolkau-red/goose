@@ -298,7 +298,7 @@ inline fn teddy_verify_buckets(t: const Teddy&, hay: const u8[:], pos: i64, bmas
 }
 
 // Pure scalar leftmost-first multi-literal reference (`@verify::shadow` oracle).
-fn teddy_find_ref(t: const Teddy&, hay: const u8[:], at: i64) -> i64, i64 {
+pure fn teddy_find_ref(t: const Teddy&, hay: const u8[:], at: i64) -> i64, i64 {
     if t.n_pats <= 0 || at < 0 || at + t.min_len > hay.len { return -1, -1; }
     let limit = hay.len - t.min_len + 1;
     for pos in at..limit {

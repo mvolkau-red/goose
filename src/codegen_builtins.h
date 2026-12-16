@@ -124,6 +124,42 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         case B_CPU_PAUSE:
             L("gs_cpu_pause();");
             return {};
+        case B_CT_MASK: {
+            auto cond = Snapshot(ast.booltype, cat("((uint8_t)(!!(", GenTruth(an[0]), ")))"));
+            return { cat("gs_ct_mask(", cond, ")") };
+        }
+        case B_CT_SELECT: {
+            auto rt = c->rettypes[0];
+            auto cond = Snapshot(ast.booltype, cat("((uint8_t)(!!(", GenTruth(an[0]), ")))"));
+            auto va = T(), vb = T(), tv = T();
+            FixedLocal(rt, va);
+            GenAny(an[1], FreshLv(va, rt));
+            FixedLocal(rt, vb);
+            GenAny(an[2], FreshLv(vb, rt));
+            FixedLocal(rt, tv);
+            L(tv, " = (", CT(rt, false), ")gs_ct_select_u64(", cond, ", (uint64_t)", va, ", (uint64_t)", vb, ");");
+            return { tv };
+        }
+        case B_CT_CSWAP: {
+            auto rt = an[1]->exprtype;
+            if (rt && rt->kind == TY_REF) rt = rt->ref->sub;
+            auto cond = Snapshot(ast.booltype, cat("((uint8_t)(!!(", GenTruth(an[0]), ")))"));
+            auto pa = LinearPlace(an[1], rt);
+            auto pb = LinearPlace(an[2], rt);
+            auto va = T(), vb = T(), m = T(), x = T();
+            L("uint64_t ", va, " = (uint64_t)(", pa, ");");
+            L("uint64_t ", vb, " = (uint64_t)(", pb, ");");
+            L("uint64_t ", m, " = gs_ct_mask(", cond, ");");
+            L("uint64_t ", x, " = (", va, " ^ ", vb, ") & ", m, ";");
+            L(pa, " = (", CT(rt, false), ")(", va, " ^ ", x, ");");
+            L(pb, " = (", CT(rt, false), ")(", vb, " ^ ", x, ");");
+            return {};
+        }
+        case B_SECURE_ZERO: {
+            auto dst = ArrayView(RecvLoc(an[0]));
+            L("gs_secure_zero((void *)(", dst.elems, "), ", dst.len, ");");
+            return {};
+        }
         case B_SELECT: {
             auto rt = c->rettypes[0];
             auto cond = Snapshot(ast.booltype, cat("((uint8_t)(!!(", GenTruth(an[0]), ")))"));

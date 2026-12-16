@@ -541,12 +541,35 @@ fn verify_shadow_externs() {
             check_error(ffile, fline, str("@verify::shadow on `", owner, "` requires a non-empty pure reference function name"));
             continue;
         }
+        // Try exact `ref_name`, then namespace-qualified `<owner_ns>::<ref_name>` when `owner` is qualified.
+        var ns_ref: u8[>..] = [];
+        var last_sep: i64 = -1;
+        var si: i64 = 0;
+        while si + 1 < owner.len {
+            if owner[si] == ':' && owner[si + 1] == ':' { last_sep = si; si += 2; continue; }
+            si += 1;
+        }
+        if last_sep >= 0 && find_byte(ref_name, ':') < 0 {
+            ns_ref.append(owner[..last_sep + 2]);
+            ns_ref.append(ref_name);
+        }
         var ri: i64 = -1;
         var r_cnt: i64 = 0;
-        for i in 0..fns.len {
-            if decl_str(pool, fns[i].name) == ref_name {
-                if ri < 0 { ri = i; }
-                r_cnt += 1;
+        // Prefer same-namespace `<owner_ns>::<ref_name>` first, then fall back to exact `ref_name`.
+        if ns_ref.len > 0 {
+            for i in 0..fns.len {
+                if decl_str(pool, fns[i].name) == ns_ref[..] {
+                    if ri < 0 { ri = i; }
+                    r_cnt += 1;
+                }
+            }
+        }
+        if r_cnt == 0 {
+            for i in 0..fns.len {
+                if decl_str(pool, fns[i].name) == ref_name {
+                    if ri < 0 { ri = i; }
+                    r_cnt += 1;
+                }
             }
         }
         if r_cnt == 0 {
@@ -571,7 +594,7 @@ fn verify_shadow_externs() {
         }
         var ref_impure = (fns[ri].flags & DECL_PURE) == 0;
         for ef in effs {
-            if ef.fn_ == ri && ef.kind != EFFECT_PURE {
+            if ef.fn_ == ri && ef.kind != EFFECT_PURE && ef.kind != EFFECT_MASK {
                 ref_impure = true;
                 break;
             }
@@ -641,6 +664,233 @@ fn verify_shadow_externs() {
             }
         }
         if !sig_ok { continue; }
-        ct_shadow_check(owner, ref_name);
+        ct_shadow_check(owner, decl_str(pool, fns[ri].name));
+    }
+}
+
+pure fn is_ident_char_ct(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == ':';
+}
+
+pure fn type_mentions_ident(ty: const u8[:], ident: const u8[:]) -> bool {
+    if ident.len == 0 || ty.len < ident.len { return false; }
+    var i: i64 = 0;
+    while i + ident.len <= ty.len {
+        if ty[i..i + ident.len] == ident {
+            let left_ok = i == 0 || !is_ident_char_ct(ty[i - 1]);
+            let right_ok = i + ident.len == ty.len || !is_ident_char_ct(ty[i + ident.len]);
+            if left_ok && right_ok { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pure fn ident_leaf(name: const u8[:]) -> const u8[:] {
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i + 1 < name.len {
+        if name[i] == ':' && name[i + 1] == ':' { start = i + 2; i += 2; continue; }
+        i += 1;
+    }
+    return name[start..];
+}
+
+pure fn type_mentions_qname(ty: const u8[:], qname: const u8[:]) -> bool {
+    if type_mentions_ident(ty, qname) { return true; }
+    let leaf = ident_leaf(qname);
+    if leaf.len != qname.len && type_mentions_ident(ty, leaf) { return true; }
+    return false;
+}
+
+pure fn is_non_ct_sort_or_search(name: const u8[:]) -> bool {
+    let leaf = ident_leaf(name);
+    if leaf == "sort" || leaf == "stable_sort" || leaf == "bsearch" || leaf == "sort_by" ||
+       leaf == "lower_bound" || leaf == "eytzinger_lower_bound" {
+        return true;
+    }
+    if leaf.len >= 10 && leaf[..10] == "radix_sort" { return true; }
+    if name.len >= 11 && name[..11] == "sort_simd::" { return true; }
+    return false;
+}
+
+// 9. Stage 37A Tier-2 AST Constant-Time Audit (`#check #run checks::constant_time()`):
+//    - Rejects non-constant-time `sort`/`stable_sort`/`radix_sort*`/`sort_simd::*`/`bsearch`/
+//      `lower_bound`/`eytzinger_lower_bound` called inside `@constant_time` functions OR inside
+//      any user function handling a `#secret` type (structs, enums, aliases, direct or transitive,
+//      qualified or unqualified), directing callers to `stdlib/ct_sort.goose`.
+//    - Rejects `match` (and `if`/`loop` in `@constant_time("strict")`), invalid `@constant_time`
+//      mode strings, and allocating/I/O/blocking effects inside user `@constant_time` functions.
+fn constant_time() {
+    let pool = decl_pool();
+    let structs = decl_structs();
+    let enums = decl_enums();
+    let aliases = decl_aliases();
+    let fields = decl_fields();
+    let fns = decl_fns();
+    let params = decl_params();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+    let locs = decl_fn_locs();
+    let body = decl_body_nodes();
+    let effs = decl_effects();
+
+    // 1. Fixed-point closure of secret nominal types (structs, enums, and type aliases).
+    var secret_names: DeclStr[>..] = [];
+    for s in structs { secret_names.push(s.name); }
+    for e in enums { secret_names.push(e.name); }
+    for a in aliases { secret_names.push(a.name); }
+    var is_secret_ty: bool[>..] = [];
+    is_secret_ty.resize(secret_names.len, false);
+
+    for n in notes {
+        if decl_str(pool, n.name) != "secret" { continue; }
+        let owner = decl_str(pool, n.owner);
+        var ty_name = owner;
+        for k in 0..owner.len {
+            if owner[k] == '.' { ty_name = owner[..k]; break; }
+        }
+        for ti in 0..secret_names.len {
+            if decl_str(pool, secret_names[ti]) == ty_name { is_secret_ty[ti] = true; }
+        }
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for f in fields {
+            let fown_raw = decl_str(pool, f.owner);
+            var fown = fown_raw;
+            for k in 0..fown_raw.len {
+                if fown_raw[k] == '.' { fown = fown_raw[..k]; break; }
+            }
+            let fty = decl_str(pool, f.ty);
+            var oi: i64 = -1;
+            for ti in 0..secret_names.len {
+                if decl_str(pool, secret_names[ti]) == fown { oi = ti; break; }
+            }
+            if oi < 0 || is_secret_ty[oi] { continue; }
+            for ti in 0..secret_names.len {
+                if !is_secret_ty[ti] { continue; }
+                if type_mentions_qname(fty, decl_str(pool, secret_names[ti])) {
+                    is_secret_ty[oi] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        let alias_base = structs.len + enums.len;
+        for ai in 0..aliases.len {
+            let oi = alias_base + ai;
+            if is_secret_ty[oi] { continue; }
+            let tgt = decl_str(pool, aliases[ai].target);
+            for ti in 0..secret_names.len {
+                if !is_secret_ty[ti] { continue; }
+                if type_mentions_qname(tgt, decl_str(pool, secret_names[ti])) {
+                    is_secret_ty[oi] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Identify `@constant_time` functions (`1` = standard/loop, `2` = strict) and secret-param fns.
+    var ct_mode: u8[>..] = [];
+    ct_mode.resize(fns.len, 0);
+    for n in notes {
+        if decl_str(pool, n.name) != "constant_time" { continue; }
+        let owner = decl_str(pool, n.owner);
+        let arg = strip_note_quotes(decl_str(pool, n.args));
+        if arg.len > 0 && arg != "strict" && arg != "loop" {
+            check_error(decl_str(pool, n.file), n.line,
+                        str("@constant_time on `", owner, "`: unknown mode `", arg,
+                            "` (expected empty, \"loop\", or \"strict\")"));
+            continue;
+        }
+        let mode: u8 = if arg == "strict" { 2 } else { 1 };
+        for fi in 0..fns.len {
+            if decl_str(pool, fns[fi].name) == owner && ct_mode[fi] < mode {
+                ct_mode[fi] = mode;
+            }
+        }
+    }
+
+    var touches_secret: bool[>..] = [];
+    touches_secret.resize(fns.len, false);
+    for p in params {
+        if p.fn_ < 0 || p.fn_ >= fns.len { continue; }
+        let pty = decl_str(pool, p.ty);
+        for ti in 0..secret_names.len {
+            if !is_secret_ty[ti] { continue; }
+            if type_mentions_qname(pty, decl_str(pool, secret_names[ti])) {
+                touches_secret[p.fn_] = true;
+                break;
+            }
+        }
+    }
+
+    // 3. Reject non-CT sort/search calls from any `@constant_time` or secret-handling user fn
+    //    (covers both resolved call edges and generic/unspecialized `BODY_CALL` targets).
+    for e in edges {
+        if e.caller < 0 || e.caller >= fns.len || e.callee < 0 || e.callee >= fns.len { continue; }
+        if e.caller < locs.len && (locs[e.caller].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if ct_mode[e.caller] == 0 && !touches_secret[e.caller] { continue; }
+        let cname = decl_str(pool, fns[e.callee].name);
+        if is_non_ct_sort_or_search(cname) {
+            check_error(decl_str(pool, e.file), e.line,
+                        str("non-constant-time `", cname, "` called in `", decl_str(pool, fns[e.caller].name),
+                            "` (use `ct_sort::ct_sort_*` for constant-time / #secret data)"));
+        }
+    }
+
+    // 4. Reject secret-branching `match` (and `if`/`loop` in `@constant_time("strict")`),
+    //    unspecialized non-CT calls, and side-effectful ops inside user `@constant_time` functions.
+    for b in body {
+        if b.fn_ < 0 || b.fn_ >= fns.len { continue; }
+        if b.fn_ < locs.len && (locs[b.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let ffile = if b.fn_ < locs.len { decl_str(pool, locs[b.fn_].file) } else { decl_str(pool, fns[b.fn_].file) };
+        if b.kind == BODY_CALL && (ct_mode[b.fn_] != 0 || touches_secret[b.fn_]) {
+            let tgt = decl_str(pool, b.target);
+            if is_non_ct_sort_or_search(tgt) {
+                var already = false;
+                for e in edges {
+                    if e.caller == b.fn_ && e.line == b.line { already = true; break; }
+                }
+                if !already {
+                    check_error(ffile, b.line,
+                                str("non-constant-time `", tgt, "` called in `", decl_str(pool, fns[b.fn_].name),
+                                    "` (use `ct_sort::ct_sort_*` for constant-time / #secret data)"));
+                }
+            }
+        }
+        if ct_mode[b.fn_] == 0 { continue; }
+        if b.kind == BODY_MATCH {
+            check_error(ffile, b.line,
+                        str("@constant_time function `", decl_str(pool, fns[b.fn_].name),
+                            "` contains a `match` branch (use `ct_select`/`ct_mask`/`ct_cswap`)"));
+        } else if ct_mode[b.fn_] == 2 && b.kind == BODY_IF {
+            check_error(ffile, b.line,
+                        str("@constant_time(\"strict\") function `", decl_str(pool, fns[b.fn_].name),
+                            "` contains an `if` branch (use `ct_select`/`ct_mask`/`ct_cswap`)"));
+        } else if ct_mode[b.fn_] == 2 && b.kind == BODY_LOOP {
+            check_error(ffile, b.line,
+                        str("@constant_time(\"strict\") function `", decl_str(pool, fns[b.fn_].name),
+                            "` contains a loop (use `@constant_time(\"loop\")` or unrolled fixed-size ops)"));
+        }
+    }
+    let bad_mask = EF_ALLOC | EF_BLOCKING | EF_NET | EF_FS | EF_OS_TIME | EF_THREAD;
+    for ef in effs {
+        if ef.kind != EFFECT_MASK { continue; }
+        if ef.fn_ < 0 || ef.fn_ >= fns.len { continue; }
+        if ef.fn_ < locs.len && (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if ct_mode[ef.fn_] == 0 { continue; }
+        if (ef.line & bad_mask) != 0 {
+            let ffile = if ef.fn_ < locs.len { decl_str(pool, locs[ef.fn_].file) } else { decl_str(pool, fns[ef.fn_].file) };
+            let fline = if ef.fn_ < locs.len { locs[ef.fn_].line } else { fns[ef.fn_].line };
+            check_error(ffile, fline,
+                        str("@constant_time function `", decl_str(pool, fns[ef.fn_].name),
+                            "` has forbidden non-constant-time effects (", decl_str(pool, ef.detail), ")"));
+        }
     }
 }

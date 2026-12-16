@@ -481,10 +481,11 @@ fn hash_pair(left: const u8[32]&, right: const u8[32]&) -> u8[32] {
     return hash(buf[..]);
 }
 
+@constant_time
 pure fn digest_eq(a: const u8[32]&, b: const u8[32]&) -> bool {
-    var diff: u8 = 0;
+    var diff: u64 = 0;
     for i in 0..32 { diff |= a[i] ^ b[i]; }
-    return diff == 0;
+    return ct_mask(diff == 0) != 0;
 }
 
 fn to_hex(digest: const u8[32]&, out: u8[>..]&) {

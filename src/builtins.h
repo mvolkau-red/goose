@@ -108,6 +108,10 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_LIKELY,           "likely",           1,  1,   "",   "",  0,              "",            0) \
     F(B_UNLIKELY,         "unlikely",         1,  1,   "",   "",  0,              "",            0) \
     F(B_SELECT,           "select",           3,  3,   "",   "",  0,              "",            0) \
+    F(B_CT_MASK,          "ct_mask",          1,  1,   "",   "",  0,              "",            0) \
+    F(B_CT_SELECT,        "ct_select",        3,  3,   "",   "",  0,              "",            0) \
+    F(B_CT_CSWAP,         "ct_cswap",         3,  3,   "",   "",  0,              "",            0) \
+    F(B_SECURE_ZERO,      "secure_zero",      1,  1,   "",   "",  BR_SLICE,       "",            BF_MEMBER | BF_WRITE | BF_FIXELEM) \
     F(B_CPU_PAUSE,        "cpu_pause",        0,  0,   "",   "",  0,              "",            0) \
     F(B_MOVE_FROM,        "move_from",        2,  2,   "",   "",  BR_SLICE,       "",            BF_MEMBER | BF_WRITE | BF_FIXELEM) \
     F(B_TO_BYTES,         "to_bytes",         1,  2,   "",   "",  BR_ANY,         "append to",   BF_MEMBER | BF_OUTARG) \
@@ -223,6 +227,10 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_LIKELY, "likely(cond: bool) -> bool", "Branch prediction hint that `cond` is usually true; returns `cond` unchanged." },
     { B_UNLIKELY, "unlikely(cond: bool) -> bool", "Branch prediction hint that `cond` is usually false; returns `cond` unchanged." },
     { B_SELECT, "select(cond: bool, a: T, b: T) -> T", "Branchless conditional select (`cmov`): evaluates `a` and `b` and returns `a` if `cond` else `b`." },
+    { B_CT_MASK, "ct_mask(cond: bool) -> u64", "Barrier-hardened constant-time mask: returns `0xFFFF_FFFF_FFFF_FFFF` if `cond`, else `0` (zero secret-dependent branches)." },
+    { B_CT_SELECT, "ct_select(cond: bool, a: T, b: T) -> T", "Barrier-hardened constant-time bitwise select over integers/bools: returns `a` if `cond` else `b` without branches." },
+    { B_CT_CSWAP, "ct_cswap(cond: bool, a: T&, b: T&)", "Barrier-hardened constant-time conditional swap of two integer lvalues `a` and `b` when `cond` is true." },
+    { B_SECURE_ZERO, "secure_zero(buf: u8[:])", "Zeroizes every byte of `buf` through a volatile + compiler memory barrier that dead-store elimination cannot remove." },
     { B_CPU_PAUSE, "cpu_pause()", "Emits a CPU spin-wait pause hint (`pause` on x86-64, `yield` on ARM64)." },
     { B_MOVE_FROM, "move_from(dst: T[:], src: T[:])", "Copies fixed-size elements from `src` into equal-length slice `dst` with overlap-safe ordering." },
     { B_TO_BYTES, "to_bytes(a) -> u8[>..]\nto_bytes(a, out)", "Builds a framed image of array or slice `a` (a varint byte count then its element region), fresh as `u8[>..]` or appended to growable `u8` array `out`." },

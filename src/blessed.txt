@@ -17,6 +17,7 @@ http_io        http_io  ./packages/http_io                  local
 sqlite         sqlite   ./packages/sqlite                   local
 cuda_rt        cuda_rt  ./packages/cuda_rt                  local
 vk_rt          vk_rt    ./packages/vk_rt                    local
+tls_crypto     tls_crypto     ./packages/tls_crypto         local
 gfork_cluster  gfork_cluster  ./packages/gfork_cluster      local
 gfork_vsr      gfork_cluster  ./packages/gfork_cluster      local
 gfork_2pc      gfork_cluster  ./packages/gfork_cluster      local

@@ -63,10 +63,11 @@ pure fn is_pow2(n: i64) -> bool {
     return n > 0 && (n & (n - 1)) == 0;
 }
 
+@constant_time
 pure fn sig64_eq(a: const u8[64]&, b: const u8[64]&) -> bool {
-    var diff: u8 = 0;
+    var diff: u64 = 0;
     for i in 0..64 { diff |= a[i] ^ b[i]; }
-    return diff == 0;
+    return ct_mask(diff == 0) != 0;
 }
 
 // ============================================================================
@@ -127,14 +128,14 @@ fn encode_checkpoint_payload(cp: const SignedCheckpoint&, out: u8[108]&) {
 fn sign_checkpoint<S>(signer: const S&, cp: SignedCheckpoint&) {
     var payload: u8[108] = [0; 108];
     encode_checkpoint_payload(cp, payload);
-    cp.sig = sign_bytes(signer, payload[..]);
+    cp.sig = signer.sign_bytes(payload[..]);
 }
 
 fn verify_checkpoint<S>(signer: const S&, cp: const SignedCheckpoint&) -> bool {
     if cp.tree_size < 0 || cp.sealed_lsn > cp.lsn { return false; }
     var payload: u8[108] = [0; 108];
     encode_checkpoint_payload(cp, payload);
-    return verify_bytes(signer, payload[..], cp.sig);
+    return signer.verify_bytes(payload[..], cp.sig);
 }
 
 // ============================================================================

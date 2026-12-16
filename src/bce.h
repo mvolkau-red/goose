@@ -4336,6 +4336,13 @@ GOOSE_IMPL void Dot::BceMark(BCE &b) {
 
 GOOSE_IMPL void Call::BceMark(BCE &b) {
     for (auto p : fvparams) b.NoteOwn(p);
+    if (builtin == B_CT_CSWAP && args.size() >= 3) {
+        for (size_t i = 1; i <= 2; i++) {
+            if (auto id = Is<Ident>(args[i]); id && id->vdef &&
+                (!id->vdef->type || id->vdef->type->kind != TY_REF))
+                b.wbad.insert(id->vdef);
+        }
+    }
     if (!fmtspecs.empty()) {
         auto writesref = false;
         for (auto &fs : fmtspecs) {
@@ -4653,6 +4660,22 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                 // Each stores another value in its place: an empty one, or
                 // its argument.
                 if (rn) BceUnknownWrite(b, rn);
+                break;
+            case B_CT_CSWAP:
+                if (args.size() >= 3) {
+                    for (size_t i = 1; i <= 2; i++) {
+                        b.mono_epoch++;
+                        auto a = args[i];
+                        auto lt = a->exprtype;
+                        if (lt && lt->kind == TY_REF) b.PointeeWriteKill(a, lt->ref->sub);
+                        else if (auto id = Is<Ident>(a); id && id->vdef) b.VarKillWrite(id->vdef);
+                        else b.CompoundLvalWriteKill(a);
+                    }
+                }
+                break;
+            case B_SECURE_ZERO:
+                b.mono_epoch++;
+                b.KillArgStorage(rn);
                 break;
             case B_MOVE_FROM:
                 b.mono_epoch++;

@@ -286,7 +286,7 @@ module.exports = grammar({
       optional(field('type_parameters', $.type_parameters)),
       choice(
         seq(repeat(choice($.const_requires_clause, $.invariant_clause)), field('body', $.field_declaration_list)),
-        seq('(', commaSep($._type), ')', $._semi),
+        seq('(', commaSep($._type), ')', repeat($.invariant_clause), $._semi),
       ),
     ),
 

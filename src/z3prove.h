@@ -1000,6 +1000,13 @@ struct ContractProver {
         return sf->trusted || ast.OriginFileOf(sf->line.fileidx) == st->line.fileidx;
     }
 
+    static StructLit *AsStructLit(Node *n) {
+        if (!n) return nullptr;
+        if (auto sl = Is<StructLit>(n)) return sl;
+        if (auto c = Is<Call>(n); c && c->builtin == B_TUPLE_CTOR) return Is<StructLit>(c->defaultinit);
+        return nullptr;
+    }
+
     static bool SpUsesSealedInv(FnSpec *sp) {
         if (!sp) return false;
         for (auto p : sp->params) if (p && SealedInvInst(p->type)) return true;
@@ -1008,7 +1015,7 @@ struct ContractProver {
         function<void(Node *)> walk = [&](Node *x) {
             if (found || !x) return;
             if (SealedInvInst(x->exprtype)) { found = true; return; }
-            if (auto sl = Is<StructLit>(x); sl && sl->sinst && !sl->sinst->invariants.empty()) { found = true; return; }
+            if (auto sl = AsStructLit(x); sl && sl->sinst && !sl->sinst->invariants.empty()) { found = true; return; }
             x->Children(walk);
         };
         if (sp->body) walk(sp->body);
@@ -1149,7 +1156,7 @@ struct ContractProver {
         }
         // StructLit, StructUpdate (lowered to StructLit), and B_DEFAULT were already verified at expression site;
         // non-extern calls return valid instances when not in broken_sealed.
-        if (Is<StructLit>(v) || Is<StructUpdate>(v)) return;
+        if (AsStructLit(v) || Is<StructUpdate>(v)) return;
         if (auto c = Is<Call>(v); c && (c->builtin == B_DEFAULT || (c->spec && !c->spec->sf->isextern && !broken_sealed.count(si))))
             return;
         // Unmodeled return expression (e.g. if/match/field): verify against fresh unconstrained struct.
@@ -1676,16 +1683,77 @@ struct ContractProver {
                     if (!call->args.empty()) E(call->args[0]);
                     return nullptr;
                 }
-                if (call->builtin == B_SELECT && call->args.size() == 3) {
-                    auto cond = E(call->args[0]);
+                auto to_bool_ast = [&](Z3_ast x) -> Z3_ast {
+                    if (!x) return nullptr;
+                    if (IsBool(x)) return x;
+                    if (IsBv(x)) return Z3_mk_not(c, Z3_mk_eq(c, x, Z3_mk_int64(c, 0, Z3_get_sort(c, x))));
+                    return nullptr;
+                };
+                if (call->builtin == B_CT_MASK && call->args.size() == 1) {
+                    auto cb = to_bool_ast(E(call->args[0]));
+                    auto s64 = Z3_mk_bv_sort(c, 64);
+                    if (cb) return Z3_mk_ite(c, cb, Z3_mk_int64(c, -1, s64), Z3_mk_int64(c, 0, s64));
+                    return Fresh(n->exprtype, "ct_mask");
+                }
+                if (call->builtin == B_CT_CSWAP && call->args.size() == 3) {
+                    auto cb = to_bool_ast(E(call->args[0]));
                     auto va = E(call->args[1]);
                     auto vb = E(call->args[2]);
-                    if (cond && va && vb) {
-                        Z3_ast cb = IsBool(cond) ? cond
-                                  : (IsBv(cond) ? Z3_mk_not(c, Z3_mk_eq(c, cond, Z3_mk_int64(c, 0, Z3_get_sort(c, cond)))) : nullptr);
+                    auto id1 = Is<Ident>(call->args[1]);
+                    auto id2 = Is<Ident>(call->args[2]);
+                    if (cb && va && vb && id1 && id1->vdef && !id1->vdef->isglobal &&
+                        id2 && id2->vdef && !id2->vdef->isglobal &&
+                        Z3_get_sort(c, va) == Z3_get_sort(c, vb)) {
+                        auto t1 = Target(id1->vdef);
+                        auto t2 = Target(id2->vdef);
+                        if (t1 != t2) {
+                            auto na = Z3_mk_ite(c, cb, vb, va);
+                            auto nb = Z3_mk_ite(c, cb, va, vb);
+                            EraseAliasing(t1);
+                            EraseAliasing(t2);
+                            st.vals[t1] = na;
+                            st.vals[t2] = nb;
+                        }
+                        return nullptr;
+                    }
+                    auto v1 = RootVar(call->args[1]);
+                    auto v2 = RootVar(call->args[2]);
+                    if (v1) EraseAliasing(Target(v1));
+                    if (v2) EraseAliasing(Target(v2));
+                    if (!v1 || !v2) {
+                        st.vals.clear();
+                        st.fields.clear();
+                        st.arrs.clear();
+                        st.farrs.clear();
+                    }
+                    return nullptr;
+                }
+                if (call->builtin == B_TUPLE_CTOR && call->defaultinit)
+                    return E(call->defaultinit);
+                if (call->builtin == B_SECURE_ZERO) {
+                    auto dot = Is<Dot>(call->callee);
+                    Node *recv = dot ? dot->obj : (!call->args.empty() ? call->args[0] : nullptr);
+                    if (recv) {
+                        E(recv);
+                        if (auto v = RootVar(StripRef(recv))) {
+                            auto tv = Target(v);
+                            st.arrs.erase(tv);
+                            EraseArrAliasing(tv);
+                        } else {
+                            st.arrs.clear();
+                            st.farrs.clear();
+                        }
+                    }
+                    return nullptr;
+                }
+                if ((call->builtin == B_SELECT || call->builtin == B_CT_SELECT) && call->args.size() == 3) {
+                    auto cb = to_bool_ast(E(call->args[0]));
+                    auto va = E(call->args[1]);
+                    auto vb = E(call->args[2]);
+                    if (cb && va && vb) {
                         auto wa = WidenTo(va, call->args[1], n->exprtype);
                         auto wb = WidenTo(vb, call->args[2], n->exprtype);
-                        if (cb && wa && wb && Z3_get_sort(c, wa) == Z3_get_sort(c, wb))
+                        if (wa && wb && Z3_get_sort(c, wa) == Z3_get_sort(c, wb))
                             return Z3_mk_ite(c, cb, wa, wb);
                     }
                     return Fresh(n->exprtype, "select");
@@ -2210,6 +2278,7 @@ struct ContractProver {
                 auto b = cl->builtin;
                 if (b == B_ASSERT || b == B_LEN || b == B_CAP ||
                     b == B_LIKELY || b == B_UNLIKELY || b == B_SELECT ||
+                    b == B_CT_MASK || b == B_CT_SELECT ||
                     b == B_CPU_PAUSE || b == B_PREFETCH_READ || b == B_PREFETCH_WRITE) {
                     // No heap/length mutation.
                 } else if (b == B_PUSH || b == B_POP || b == B_POP_N || b == B_CLEAR || b == B_RESIZE) {
@@ -2281,7 +2350,7 @@ struct ContractProver {
                 for (size_t i = 0; i < d->inits.size(); i++) {
                     auto init = d->inits[i];
                     bool defer_lit = d->defs.size() == d->inits.size() && d->defs[i] &&
-                                     ((Is<StructLit>(init) && static_cast<StructLit *>(init)->sinst) || Is<ArrayLit>(init));
+                                     ((AsStructLit(init) && AsStructLit(init)->sinst) || Is<ArrayLit>(init));
                     vals.push_back(defer_lit ? nullptr : E(init));
                 }
                 for (size_t i = 0; i < d->defs.size(); i++) {
@@ -2289,7 +2358,7 @@ struct ContractProver {
                     if (!v) continue;
                     EraseVar(v);
                     auto init = d->inits.size() == d->defs.size() ? d->inits[i] : nullptr;
-                    if (auto sl = init ? Is<StructLit>(init) : nullptr; sl && sl->sinst) {
+                    if (auto sl = AsStructLit(init); sl && sl->sinst) {
                         PopulateStructLit(v, sl);
                         if (auto si = SealedInvInst(v->type); si && cur && MayMutateSealed(si->st, cur->sf, sl))
                             VerifyStructInv(sl, si, v, "construct");
@@ -2385,7 +2454,7 @@ struct ContractProver {
             case NK_Assign: {
                 auto a = static_cast<Assign *>(n);
                 bool defer_slit = a->op == T_ASSIGN && Is<Ident>(a->lval) && !a->pointee &&
-                                  Is<StructLit>(a->rhs) && static_cast<StructLit *>(a->rhs)->sinst;
+                                  AsStructLit(a->rhs) && AsStructLit(a->rhs)->sinst;
                 auto rhs = defer_slit ? nullptr : E(a->rhs);
                 auto id = Is<Ident>(a->lval);
                 if (a->op == T_DOTASSIGN && id && id->vdef) {
@@ -2482,7 +2551,7 @@ struct ContractProver {
                 auto tv = Target(v);
                 if (!id || a->pointee) { EraseVar(tv); return true; }
                 if (a->op == T_ASSIGN) {
-                    if (auto sl = Is<StructLit>(a->rhs); sl && sl->sinst) {
+                    if (auto sl = AsStructLit(a->rhs); sl && sl->sinst) {
                         EraseFieldsOf(tv);
                         PopulateStructLit(tv, sl);
                         if (auto si = SealedInvInst(tv->type); si && cur && MayMutateSealed(si->st, cur->sf, sl))
