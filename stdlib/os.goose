@@ -167,6 +167,140 @@ trusted fn huge_read(h: const HugeBuf&, off: i64, dst: u8[:]) -> bool {
 }
 trusted fn free_huge(h: linear HugeBuf) { free_huge_raw(h.base, h.size); }
 
+// Stage 37A-2: Zero-Copy Async Pipeline & CoW Slab Backbone (`linear PageBuf<T>` + `SharedPage<T>`).
+// 16-byte fixed headers moving through `qput`/`qget` with 0 `memcpy` of the backing slab;
+// `freeze_shared` converts unique ownership into coarse atomic-refcounted immutable sharing.
+extern fn shared_page_new_raw(ptr: u64, bytes: i64) -> u64 = "gs_os_shared_page_new";
+extern fn shared_page_clone_raw(h: u64) -> u64 = "gs_os_shared_page_clone";
+extern fn shared_page_release_raw(h: u64) = "gs_os_shared_page_release";
+extern fn shared_page_ptr_raw(h: u64) -> u64 = "gs_os_shared_page_ptr";
+extern fn shared_page_len_raw(h: u64) -> i64 = "gs_os_shared_page_len";
+extern fn shared_page_refs_raw(h: u64) -> u64 = "gs_os_shared_page_refs";
+extern fn shared_page_read_raw(h: u64, off: i64, dst: u8[:]) -> bool = "gs_os_shared_page_read";
+
+struct PageBuf<T> {
+    sealed base:  u64,
+    sealed count: i64,
+}
+
+struct SharedPage<T> {
+    sealed handle: u64,
+    sealed count:  i64,
+}
+
+// On failure (`ok == false`), still pass the returned `linear PageBuf<T>` to `page_free` (safe no-op).
+trusted fn page_alloc<T>(count: i64) -> linear PageBuf<T>, bool {
+    let esz = sizeof<T>;
+    if count <= 0 || esz <= 0 || count > 1099511627776 / esz {
+        return PageBuf<T> { base: 0, count: 0 }, false;
+    }
+    let total = count * esz;
+    let b = alloc_huge_raw(total);
+    if b == 0 { return PageBuf<T> { base: 0, count: 0 }, false; }
+    return PageBuf<T> { base: b, count: count }, true;
+}
+
+trusted fn page_len<T>(p: const PageBuf<T>&) -> i64 { p.count }
+trusted fn page_bytes<T>(p: const PageBuf<T>&) -> i64 { p.count * sizeof<T> }
+trusted fn page_ptr<T>(p: const PageBuf<T>&) -> u64 { p.base }
+
+trusted fn page_write_bytes<T>(p: PageBuf<T>&, byte_off: i64, src: const u8[:]) -> bool {
+    let cap = page_bytes(p);
+    if p.base == 0 || byte_off < 0 || byte_off > cap || src.len > cap - byte_off { return false; }
+    return huge_write_raw(p.base, cap, byte_off, src);
+}
+
+trusted fn page_read_bytes<T>(p: const PageBuf<T>&, byte_off: i64, dst: u8[:]) -> bool {
+    let cap = page_bytes(p);
+    if p.base == 0 || byte_off < 0 || byte_off > cap || dst.len > cap - byte_off { return false; }
+    return huge_read_raw(p.base, cap, byte_off, dst);
+}
+
+trusted fn page_write_slice<T>(p: PageBuf<T>&, elem_off: i64, src: const T[:]) -> bool {
+    if p.base == 0 || elem_off < 0 || elem_off > p.count || src.len > p.count - elem_off { return false; }
+    return page_write_bytes(p, elem_off * sizeof<T>, bytes_of(src));
+}
+
+trusted fn page_free<T>(p: linear PageBuf<T>) {
+    if p.base != 0 { free_huge_raw(p.base, page_bytes(p)); }
+}
+
+// Encapsulated zero-copy thread-queue transfer (moves 16-byte header via `mput`/`qput`
+// without ever exposing a copyable non-linear handle to safe code; frees on send failure).
+#if TARGET_OS != "wasi" {
+trusted fn page_mput<T>(dst_tid: i64, p: linear PageBuf<T>) -> bool {
+    let raw = PageBuf<T> { base: p.base, count: p.count };
+    let _ .= p;
+    if mput(dst_tid, raw) { return true; }
+    if raw.base != 0 { free_huge_raw(raw.base, raw.count * sizeof<T>); }
+    return false;
+}
+trusted fn page_mget<T>() -> linear PageBuf<T> {
+    let raw = mget<PageBuf<T>>();
+    return PageBuf<T> { base: raw.base, count: raw.count };
+}
+trusted fn page_qput<T>(p: linear PageBuf<T>) -> bool {
+    let raw = PageBuf<T> { base: p.base, count: p.count };
+    let _ .= p;
+    if qput(raw) { return true; }
+    if raw.base != 0 { free_huge_raw(raw.base, raw.count * sizeof<T>); }
+    return false;
+}
+trusted fn page_qget<T>() -> linear PageBuf<T> {
+    let raw = qget<PageBuf<T>>();
+    return PageBuf<T> { base: raw.base, count: raw.count };
+}
+trusted fn shared_mput<T>(dst_tid: i64, s: linear SharedPage<T>) -> bool {
+    let raw = SharedPage<T> { handle: s.handle, count: s.count };
+    let _ .= s;
+    if mput(dst_tid, raw) { return true; }
+    if raw.handle != 0 { shared_page_release_raw(raw.handle); }
+    return false;
+}
+trusted fn shared_mget<T>() -> linear SharedPage<T> {
+    let raw = mget<SharedPage<T>>();
+    return SharedPage<T> { handle: raw.handle, count: raw.count };
+}
+trusted fn shared_qput<T>(s: linear SharedPage<T>) -> bool {
+    let raw = SharedPage<T> { handle: s.handle, count: s.count };
+    let _ .= s;
+    if qput(raw) { return true; }
+    if raw.handle != 0 { shared_page_release_raw(raw.handle); }
+    return false;
+}
+trusted fn shared_qget<T>() -> linear SharedPage<T> {
+    let raw = qget<SharedPage<T>>();
+    return SharedPage<T> { handle: raw.handle, count: raw.count };
+}
+}
+
+// Zero-copy freeze: transfers slab ownership from `linear PageBuf<T>` into an immutable `SharedPage<T>`.
+trusted fn freeze_shared<T>(p: linear PageBuf<T>) -> linear SharedPage<T>, bool {
+    let cnt = p.count;
+    let total = page_bytes(p);
+    let h = shared_page_new_raw(p.base, total);
+    if h == 0 { return SharedPage<T> { handle: 0, count: 0 }, false; }
+    return SharedPage<T> { handle: h, count: cnt }, true;
+}
+
+trusted fn shared_clone<T>(s: const SharedPage<T>&) -> linear SharedPage<T> {
+    let h = shared_page_clone_raw(s.handle);
+    return SharedPage<T> { handle: h, count: if h != 0 { s.count } else { 0 } };
+}
+
+trusted fn shared_release<T>(s: linear SharedPage<T>) {
+    if s.handle != 0 { shared_page_release_raw(s.handle); }
+}
+
+trusted fn shared_len<T>(s: const SharedPage<T>&) -> i64 { s.count }
+trusted fn shared_bytes<T>(s: const SharedPage<T>&) -> i64 { shared_page_len_raw(s.handle) }
+trusted fn shared_ptr<T>(s: const SharedPage<T>&) -> u64 { shared_page_ptr_raw(s.handle) }
+trusted fn shared_refs<T>(s: const SharedPage<T>&) -> u64 { shared_page_refs_raw(s.handle) }
+
+trusted fn shared_read_bytes<T>(s: const SharedPage<T>&, byte_off: i64, dst: u8[:]) -> bool {
+    return shared_page_read_raw(s.handle, byte_off, dst);
+}
+
 // Subprocess spawn: NUL-separated argv, optional cwd, optional NUL-separated KEY=VAL env overrides,
 // optional timeout_ms (> 0). Appends stdout/stderr; returns exit code (>= 0), -1 spawn error, -2 timeout.
 extern fn exec_raw(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:],

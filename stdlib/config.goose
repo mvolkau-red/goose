@@ -100,91 +100,15 @@ pure fn flag_matches_field(flag: const u8[:], field_name: const u8[:]) -> bool {
     return true;
 }
 
-fn read_json_field(r: json::Reader&, dst: i64&) -> bool {
-    let v = json::read_int(r);
-    if r.error.len > 0 { return false; }
-    dst = v;
-    return true;
-}
-
-fn read_json_field(r: json::Reader&, dst: i32&) -> bool {
-    let v = json::read_int(r);
-    if r.error.len > 0 || v < -2147483648 || v > 2147483647 { return false; }
-    dst = v as! i32;
-    return true;
-}
-
-// shortcut: json::read_int caps JSON integers at i64::MAX (matches stdlib/json.goose:1109).
-fn read_json_field(r: json::Reader&, dst: u64&) -> bool {
-    let v = json::read_int(r);
-    if r.error.len > 0 || v < 0 { return false; }
-    dst = v as! u64;
-    return true;
-}
-
-fn read_json_field(r: json::Reader&, dst: u32&) -> bool {
-    let v = json::read_int(r);
-    if r.error.len > 0 || v < 0 || v > 4294967295 { return false; }
-    dst = v as! u32;
-    return true;
-}
-
-fn read_json_field(r: json::Reader&, dst: bool&) -> bool {
-    let v = json::read_bool(r);
-    if r.error.len > 0 { return false; }
-    dst = v;
-    return true;
-}
-
-fn read_json_field(r: json::Reader&, dst: f64&) -> bool {
-    let v = json::read_number(r);
-    if r.error.len > 0 || v != v || (v - v) != 0.0 { return false; }
-    dst = v;
-    return true;
-}
-
-fn read_json_field(r: json::Reader&, dst: u8[>..]&) -> bool {
-    var scratch: u8[>..] = [];
-    let s = json::read_string(r, scratch);
-    if r.error.len > 0 { return false; }
-    dst.clear();
-    dst.append(s);
-    return true;
-}
-
-// Atomically applies JSON object overrides onto any plain struct `cfg` using zero-DOM
-// `json::Reader` (preserving unset defaults, rejecting non-object roots and unknown keys,
-// with last-wins duplicate-key semantics).
+// Atomically applies JSON object overrides onto any plain struct `cfg` using canonical
+// `json::decode<T>` (preserving unset defaults, rejecting non-object roots and unknown keys,
+// supporting nested structs, full-range `u64`, escaped keys, and last-wins duplicate keys).
 fn apply_json<T>(cfg: T&, json_text: const u8[:]) -> bool, u8[>..] #requires is_struct<T> {
     let trimmed = trim(json_text);
     if trimmed.len == 0 { return true, []; }
-    var r = json::reader(trimmed);
-    if json::peek(r) != '{' {
-        return false, str("config: JSON root must be an object");
-    }
     var tmp = copy(cfg);
-    var bad_err: u8[>..] = [];
-    json::each_member(r) { key =>
-        if bad_err.len > 0 {
-            json::skip_value(r);
-        } else {
-            var matched = false;
-            #for <N, F> in fields<T> {
-                if key == N {
-                    matched = true;
-                    if !read_json_field(r, tmp.F) {
-                        bad_err = str("config: invalid JSON field `", N, "`");
-                    }
-                }
-            }
-            if !matched {
-                bad_err = str("config: unknown JSON field `", key, "`");
-                json::skip_value(r);
-            }
-        }
-    };
-    if bad_err.len > 0 { return false, copy(bad_err); }
-    if !json::finish(r) { return false, json::message(r); }
+    let ok, err = json::decode<T>(trimmed, tmp, false, false);
+    if !ok { return false, err; }
     cfg = copy(tmp);
     return true, [];
 }

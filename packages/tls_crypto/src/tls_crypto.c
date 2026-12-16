@@ -190,6 +190,8 @@ typedef struct {
     void (*SSL_set_accept_state)(void *ssl);
     long (*SSL_ctrl)(void *ssl, int cmd, long larg, void *parg);
     int (*SSL_set1_host)(void *ssl, const char *hostname);
+    void *(*SSL_get0_param)(void *ssl);
+    int (*X509_VERIFY_PARAM_set1_ip_asc)(void *param, const char *ipasc);
     int (*SSL_set_alpn_protos)(void *ssl, const unsigned char *protos, unsigned int protos_len);
     int (*SSL_do_handshake)(void *ssl);
     int (*SSL_read)(void *ssl, void *buf, int num);
@@ -458,6 +460,8 @@ static void tc_load_once_impl(void) {
     LOAD_S(SSL_set_accept_state);
     LOAD_S(SSL_ctrl);
     LOAD_S(SSL_set1_host);
+    LOAD_S_OPT(SSL_get0_param);
+    LOAD_C_OPT(X509_VERIFY_PARAM_set1_ip_asc);
     LOAD_S_OPT(SSL_set_alpn_protos);
     LOAD_S(SSL_do_handshake);
     LOAD_S(SSL_read);
@@ -654,12 +658,24 @@ uint64_t goose_tls_conn_new(uint64_t ctx_h, int32_t is_server, gtc_sl_cu8 sni, g
             char host[256];
             memcpy(host, sni.data, (size_t)sni.len);
             host[sni.len] = 0;
-            if (g_tc.SSL_ctrl(ssl, TC_SSL_CTRL_SET_TLSEXT_HOSTNAME,
-                              TC_TLSEXT_NAMETYPE_HOST_NAME, host) != 1 ||
-                g_tc.SSL_set1_host(ssl, host) != 1) {
-                tc_capture_ossl_err("SSL_set1_host/SNI");
-                g_tc.SSL_free(ssl);
-                return 0;
+            /* RFC 6066 §3: IP literals must NOT be sent in SNI; verify them via IP-SAN instead. */
+            int is_ip = 0;
+            if (g_tc.SSL_get0_param && g_tc.X509_VERIFY_PARAM_set1_ip_asc) {
+                void *vp = g_tc.SSL_get0_param(ssl);
+                if (vp && g_tc.X509_VERIFY_PARAM_set1_ip_asc(vp, host) == 1) {
+                    is_ip = 1;
+                } else if (g_tc.ERR_clear_error) {
+                    g_tc.ERR_clear_error();
+                }
+            }
+            if (!is_ip) {
+                if (g_tc.SSL_ctrl(ssl, TC_SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                                  TC_TLSEXT_NAMETYPE_HOST_NAME, host) != 1 ||
+                    g_tc.SSL_set1_host(ssl, host) != 1) {
+                    tc_capture_ossl_err("SSL_set1_host/SNI");
+                    g_tc.SSL_free(ssl);
+                    return 0;
+                }
             }
         }
         if (alpn.len > 0) {

@@ -32,17 +32,20 @@ pure fn kind_name(k: EventKind) -> const u8[:] = match k {
 };
 
 struct TraceEvent {
-    ts:        u64       = 0,
-    lsn:       u64       = 0,
-    trace_id:  u64       = 0,
-    span_id:   u64       = 0,
-    kind:      EventKind = EventKind.Note,
-    actor_off: i64       = 0,
-    actor_len: i64       = 0,
-    peer_off:  i64       = 0,
-    peer_len:  i64       = 0,
-    label_off: i64       = 0,
-    label_len: i64       = 0,
+    ts:             u64       = 0,
+    lsn:            u64       = 0,
+    trace_id:       u64       = 0,
+    trace_id_hi:    u64       = 0,
+    span_id:        u64       = 0,
+    parent_span_id: u64       = 0,
+    cause_lsn:      u64       = 0,
+    kind:           EventKind = EventKind.Note,
+    actor_off:      i64       = 0,
+    actor_len:      i64       = 0,
+    peer_off:       i64       = 0,
+    peer_len:       i64       = 0,
+    label_off:      i64       = 0,
+    label_len:      i64       = 0,
 }
 
 root struct TraceLog {
@@ -62,7 +65,8 @@ fn intern_span(pool: u8[>..]&, s: const u8[:]) -> i64, i64 {
 }
 
 fn record(log: TraceLog&, ts: u64, lsn: u64, trace_id: u64, span_id: u64,
-          kind: EventKind, actor: const u8[:], peer: const u8[:], label: const u8[:]) {
+          kind: EventKind, actor: const u8[:], peer: const u8[:], label: const u8[:],
+          parent_span_id: u64 = 0, cause_lsn: u64 = 0, trace_id_hi: u64 = 0) {
     let ao, al = intern_span(log.pool, actor);
     let po, pl = intern_span(log.pool, peer);
     let lo, ll = intern_span(log.pool, label);
@@ -70,7 +74,10 @@ fn record(log: TraceLog&, ts: u64, lsn: u64, trace_id: u64, span_id: u64,
         ts: ts,
         lsn: lsn,
         trace_id: trace_id,
+        trace_id_hi: trace_id_hi,
         span_id: span_id,
+        parent_span_id: parent_span_id,
+        cause_lsn: cause_lsn,
         kind: kind,
         actor_off: ao,
         actor_len: al,
@@ -97,6 +104,10 @@ fn emit_jsonl(log: const TraceLog&, out: u8[>..]&) {
         format(out, ev.trace_id);
         out.append(",\"span_id\":");
         format(out, ev.span_id);
+        out.append(",\"parent_span_id\":");
+        format(out, ev.parent_span_id);
+        out.append(",\"cause_lsn\":");
+        format(out, ev.cause_lsn);
         out.append(",\"kind\":");
         json::format_string(out, kind_name(ev.kind));
         out.append(",\"actor\":");
@@ -253,4 +264,80 @@ fn inspect_html(log: const TraceLog&, title: const u8[:], out: u8[>..]&) {
     emit_mermaid_seq(log, mmd);
     html::escape(out, mmd);
     out.append("</pre></section>\n");
+}
+
+// Lowercase fixed-width 16-hex-char formatter for 64-bit OTLP IDs.
+fn append_hex_u64(out: u8[>..]&, v: u64) {
+    let hex = "0123456789abcdef";
+    var buf: u8[16] = [0; 16];
+    var i: i64 = 15;
+    var x = v;
+    while i >= 0 {
+        buf[i] = hex[(x & 15) as i64];
+        x >>= 4;
+        i -= 1;
+    }
+    out.append(buf);
+}
+
+fn append_otlp_u64_attr(out: u8[>..]&, key: const u8[:], v: u64) {
+    out.append(",{\"key\":\"");
+    out.append(key);
+    if v <= 9223372036854775807 {
+        out.append("\",\"value\":{\"intValue\":\"");
+    } else {
+        out.append("\",\"value\":{\"stringValue\":\"");
+    }
+    format(out, v);
+    out.append("\"}}");
+}
+
+// Emits OpenTelemetry OTLP/HTTP JSON (`ExportTraceServiceRequest`) over a `TraceLog`.
+// Guarantees non-zero W3C/OTLP traceId/spanId, preserves `parent_span_id` and `cause_lsn`.
+fn emit_otlp_json(log: const TraceLog&, service_name: const u8[:], out: u8[>..]&) {
+    out.append("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
+    json::format_string(out, service_name);
+    out.append("}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"gfork.trace_ir\"},\"spans\":[");
+    for i in 0..log.events.len {
+        let ev = log.events[i];
+        if i > 0 { out.push(','); }
+        let tid_hi = ev.trace_id_hi;
+        let tid_lo = if tid_hi == 0 && ev.trace_id == 0 { 1 as u64 } else { ev.trace_id };
+        let sid = if ev.span_id == 0 { 1 as u64 } else { ev.span_id };
+        out.append("{\"traceId\":\"");
+        append_hex_u64(out, tid_hi);
+        append_hex_u64(out, tid_lo);
+        out.append("\",\"spanId\":\"");
+        append_hex_u64(out, sid);
+        out.push('"');
+        if ev.parent_span_id != 0 {
+            out.append(",\"parentSpanId\":\"");
+            append_hex_u64(out, ev.parent_span_id);
+            out.push('"');
+        }
+        out.append(",\"name\":");
+        let lbl = span_str(log.pool, ev.label_off, ev.label_len);
+        json::format_string(out, if lbl.len > 0 { lbl } else { kind_name(ev.kind) });
+        out.append(",\"kind\":1,\"startTimeUnixNano\":\"");
+        format(out, ev.ts);
+        out.append("\",\"endTimeUnixNano\":\"");
+        format(out, ev.ts);
+        out.append("\",\"attributes\":[{\"key\":\"gfork.kind\",\"value\":{\"stringValue\":");
+        json::format_string(out, kind_name(ev.kind));
+        out.append("}},{\"key\":\"gfork.actor\",\"value\":{\"stringValue\":");
+        json::format_string(out, span_str(log.pool, ev.actor_off, ev.actor_len));
+        out.append("}}");
+        append_otlp_u64_attr(out, "gfork.lsn", ev.lsn);
+        if ev.cause_lsn != 0 {
+            append_otlp_u64_attr(out, "gfork.cause_lsn", ev.cause_lsn);
+        }
+        let peer = span_str(log.pool, ev.peer_off, ev.peer_len);
+        if peer.len > 0 {
+            out.append(",{\"key\":\"gfork.peer\",\"value\":{\"stringValue\":");
+            json::format_string(out, peer);
+            out.append("}}");
+        }
+        out.append("]}");
+    }
+    out.append("]}]}]}");
 }

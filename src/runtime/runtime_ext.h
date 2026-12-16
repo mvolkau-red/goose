@@ -430,6 +430,24 @@ static GS_INLINE uint64_t gs_atomic_cas_u64(void *p, uint64_t expected, uint64_t
     return cur;
 #endif
 }
+static GS_INLINE uint64_t gs_atomic_fetch_add_u64(void *p, uint64_t delta) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return __atomic_fetch_add((volatile uint64_t *)p, delta, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    return (uint64_t)_InterlockedExchangeAdd64((volatile __int64 *)p, (__int64)delta);
+#elif defined(__TINYC__) && defined(__x86_64__)
+    uint64_t prev = delta;
+    __asm__ __volatile__("lock xaddq %0, (%1)"
+                         : "+r"(prev) : "r"(p) : "memory", "cc");
+    return prev;
+#else
+    uint64_t cur;
+    memcpy(&cur, p, 8);
+    uint64_t nxt = cur + delta;
+    memcpy(p, &nxt, 8);
+    return cur;
+#endif
+}
 
 /* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
    extraction into a 16-bit mask (bit k = lane k). The caller has checked
@@ -737,6 +755,13 @@ GS_API uint64_t gs_os_alloc_huge(int64_t bytes);
 GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes);
 GS_API uint8_t gs_os_huge_write(uint64_t ptr, int64_t cap, int64_t off, sl_u8 src);
 GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst);
+GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes);
+GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
+GS_API void gs_os_shared_page_release(uint64_t h);
+GS_API uint64_t gs_os_shared_page_ptr(uint64_t h);
+GS_API int64_t gs_os_shared_page_len(uint64_t h);
+GS_API uint64_t gs_os_shared_page_refs(uint64_t h);
+GS_API uint8_t gs_os_shared_page_read(uint64_t h, int64_t off, sl_u8 dst);
 
 /* Mechanical Sympathy Tier B (Stage 35A): Portable Typed SIMD Primitives,
    clmul64, pext/pdep, and non-temporal vector stores.

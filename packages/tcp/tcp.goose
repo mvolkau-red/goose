@@ -11,6 +11,7 @@ extern fn tcp_native::watch(fd: i64) -> i64 = "goose_tcp_watch";
 extern fn send(s: i64, data: const u8[:], timeout_ms: i64) -> bool = "goose_tcp_send";
 extern fn recv(s: i64, out: u8[>..]&, timeout_ms: i64) -> i64 = "goose_tcp_recv";
 extern fn close(s: i64) -> bool = "goose_tcp_close";
+extern fn resolve(host: const u8[:], out_ips: u8[>..]&) -> bool = "goose_tcp_resolve";
 
 fn connect(host: const u8[:], port: i64, timeout_ms: i64) -> i64, bool {
     let s = tcp_native::connect(host, port, timeout_ms);

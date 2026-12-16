@@ -195,28 +195,17 @@ fn lookup_user(db: i64, tok: const u8[:], profile_out: u8[>..]&, tmp: u8[>..]&) 
     return uid, true;
 }
 
+struct CommentPayload { body: u8[>..] = [] }
+struct CommentReq { comment: CommentPayload = CommentPayload {} }
+
 // Parses `{"comment":{"body":"..."}}` extracting the comment body string into `out`.
 fn parse_comment_body(raw: const u8[:], out: u8[>..]&) -> bool {
     out.clear();
-    var r = json::reader(raw);
-    var found = false;
-    json::each_member(r) { k =>
-        if k == "comment" {
-            json::each_member(r) { ck =>
-                if ck == "body" {
-                    out.clear();
-                    let s = json::read_string(r, out);
-                    if out.len == 0 { out.append(s); }
-                    found = true;
-                } else {
-                    json::skip(r);
-                }
-            };
-        } else {
-            json::skip(r);
-        }
-    };
-    return found && json::finish(r) && out.len > 0;
+    var req = CommentReq {};
+    let ok, _ = json::decode(raw, req, false, true);
+    if !ok || req.comment.body.len == 0 { return false; }
+    out.append(req.comment.body[..]);
+    return true;
 }
 
 fn handle_list(r: linear web_rt::Ctx&) {

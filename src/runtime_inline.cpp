@@ -6596,6 +6596,24 @@ static GS_INLINE uint64_t gs_atomic_cas_u64(void *p, uint64_t expected, uint64_t
     return cur;
 #endif
 }
+static GS_INLINE uint64_t gs_atomic_fetch_add_u64(void *p, uint64_t delta) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return __atomic_fetch_add((volatile uint64_t *)p, delta, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    return (uint64_t)_InterlockedExchangeAdd64((volatile __int64 *)p, (__int64)delta);
+#elif defined(__TINYC__) && defined(__x86_64__)
+    uint64_t prev = delta;
+    __asm__ __volatile__("lock xaddq %0, (%1)"
+                         : "+r"(prev) : "r"(p) : "memory", "cc");
+    return prev;
+#else
+    uint64_t cur;
+    memcpy(&cur, p, 8);
+    uint64_t nxt = cur + delta;
+    memcpy(p, &nxt, 8);
+    return cur;
+#endif
+}
 
 )GSRT"
 R"GSRT(/* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
@@ -6909,6 +6927,13 @@ GS_API uint64_t gs_os_alloc_huge(int64_t bytes);
 GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes);
 GS_API uint8_t gs_os_huge_write(uint64_t ptr, int64_t cap, int64_t off, sl_u8 src);
 GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst);
+GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes);
+GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
+GS_API void gs_os_shared_page_release(uint64_t h);
+GS_API uint64_t gs_os_shared_page_ptr(uint64_t h);
+GS_API int64_t gs_os_shared_page_len(uint64_t h);
+GS_API uint64_t gs_os_shared_page_refs(uint64_t h);
+GS_API uint8_t gs_os_shared_page_read(uint64_t h, int64_t off, sl_u8 dst);
 
 )GSRT"
 R"GSRT(/* Mechanical Sympathy Tier B (Stage 35A): Portable Typed SIMD Primitives,
@@ -11400,6 +11425,109 @@ R"GSRT(GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl
         memcpy(dst.data, (const uint8_t *)(uintptr_t)ptr + off, (size_t)dst.len);
     }
     return 1;
+}
+
+)GSRT"
+R"GSRT(/* Stage 37A-2: Coarse atomic-refcounted immutable slab backing `SharedPage<T>`.
+   Zero per-object Arc overhead, zero `memcpy` on freeze, no `atexit()`. */
+typedef struct {
+    uint64_t ptr;
+    int64_t  bytes;
+    volatile uint64_t refs;
+} gs_shared_page;
+
+)GSRT"
+R"GSRT(static uint64_t gs_sp_sub_fetch(volatile uint64_t *p, uint64_t delta) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return __atomic_sub_fetch(p, delta, __ATOMIC_ACQ_REL);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    return (uint64_t)_InterlockedExchangeAdd64((volatile __int64 *)p, -(__int64)delta) - delta;
+#elif defined(__TINYC__) && defined(__x86_64__)
+    uint64_t neg = (uint64_t)(-(int64_t)delta);
+    __asm__ __volatile__("lock xaddq %0, (%1)" : "+r"(neg) : "r"(p) : "memory", "cc");
+    return neg - delta;
+#else
+    return (*p -= delta);
+#endif
+}
+
+)GSRT"
+R"GSRT(static uint64_t gs_sp_load(const volatile uint64_t *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    return (uint64_t)__ldar64((const volatile unsigned __int64 *)p);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    uint64_t v = (uint64_t)__iso_volatile_load64((const volatile __int64 *)p);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return *p;
+#endif
+}
+
+)GSRT"
+R"GSRT(/* Takes ownership of `(ptr, bytes)` allocated by `gs_os_alloc_huge`.
+   If header allocation fails, frees `ptr` so callers never leak. */
+GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes) {
+    if (!ptr || bytes <= 0) return 0;
+    gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
+    if (!sp) {
+        gs_os_free_huge(ptr, bytes);
+        return 0;
+    }
+    sp->ptr = ptr;
+    sp->bytes = bytes;
+    sp->refs = 1;
+    return (uint64_t)(uintptr_t)sp;
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_shared_page_clone(uint64_t h) {
+    if (!h) return 0;
+    gs_shared_page *sp = (gs_shared_page *)(uintptr_t)h;
+    uint64_t cur = gs_sp_load(&sp->refs);
+    for (;;) {
+        if (cur == 0 || cur > (UINT64_MAX >> 1)) return 0;
+        uint64_t prev = gs_atomic_cas_u64((void *)&sp->refs, cur, cur + 1);
+        if (prev == cur) return h;
+        cur = prev;
+    }
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_os_shared_page_release(uint64_t h) {
+    if (!h) return;
+    gs_shared_page *sp = (gs_shared_page *)(uintptr_t)h;
+    if (gs_sp_sub_fetch(&sp->refs, 1) == 0) {
+        gs_os_free_huge(sp->ptr, sp->bytes);
+        free(sp);
+    }
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_shared_page_ptr(uint64_t h) {
+    if (!h) return 0;
+    return ((const gs_shared_page *)(uintptr_t)h)->ptr;
+}
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_os_shared_page_len(uint64_t h) {
+    if (!h) return 0;
+    return ((const gs_shared_page *)(uintptr_t)h)->bytes;
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_shared_page_refs(uint64_t h) {
+    if (!h) return 0;
+    return gs_sp_load(&((const gs_shared_page *)(uintptr_t)h)->refs);
+}
+
+)GSRT"
+R"GSRT(GS_API uint8_t gs_os_shared_page_read(uint64_t h, int64_t off, sl_u8 dst) {
+    if (!h) return 0;
+    const gs_shared_page *sp = (const gs_shared_page *)(uintptr_t)h;
+    return gs_os_huge_read(sp->ptr, sp->bytes, off, dst);
 }
 )GSRT"
     ) },

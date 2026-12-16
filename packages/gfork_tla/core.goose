@@ -73,19 +73,7 @@ fn ends_with(s: const u8[:], suf: const u8[:]) -> bool {
     return s[s.len - suf.len..] == suf;
 }
 
-fn json_esc_into(out: u8[>..]&, s: const u8[:]) {
-    out.push('"');
-    for c in s {
-        if c == '"' { out.append("\\\""); }
-        else if c == '\\' { out.append("\\\\"); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c < 32 { out.push(' '); }
-        else { out.push(c); }
-    }
-    out.push('"');
-}
+fn json_esc_into(out: u8[>..]&, s: const u8[:]) { json::format_string(out, s); }
 
 // Split comma-separated TLA+ value lists while respecting nested `{...}`, `<<...>>`, `[...]`, `(...)`, and `"..."`.
 fn split_tla_csv(s: const u8[:], out: csr::CsrBytes&) {

@@ -561,3 +561,49 @@ int64_t goose_tcp_local_port(int64_t s) {
         return ntohs(((struct sockaddr_in6 *)&addr)->sin6_port);
     return -1;
 }
+
+/* resolve(host, out_ips): resolves host via getaddrinfo and appends newline-separated
+   IPv4/IPv6 text addresses to out_ips. Returns 1 if at least one IP was resolved, else 0. */
+uint8_t goose_tcp_resolve(tcp_bytes host, gs_rref out_ips) {
+    if (!tcp_startup()) return 0;
+    char h[TCP_HOST_MAX];
+    if (tcp_host(host, h) < 0) return 0;
+    struct addrinfo hints, *list = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    if (getaddrinfo(h, NULL, &hints, &list) != 0) return 0;
+    int count = 0;
+    char seen[32][INET6_ADDRSTRLEN];
+    for (struct addrinfo *a = list; a; a = a->ai_next) {
+        char buf[INET6_ADDRSTRLEN];
+        const void *src = NULL;
+        if (!a->ai_addr) continue;
+        if (a->ai_family == AF_INET && a->ai_addrlen >= (tcp_socklen)sizeof(struct sockaddr_in))
+            src = &((const struct sockaddr_in *)a->ai_addr)->sin_addr;
+        else if (a->ai_family == AF_INET6 && a->ai_addrlen >= (tcp_socklen)sizeof(struct sockaddr_in6))
+            src = &((const struct sockaddr_in6 *)a->ai_addr)->sin6_addr;
+        else
+            continue;
+#ifdef _WIN32
+        if (inet_ntop(a->ai_family, (void *)src, buf, sizeof buf)) {
+#else
+        if (inet_ntop(a->ai_family, src, buf, (socklen_t)sizeof buf)) {
+#endif
+            int dup = 0;
+            int nchk = count < 32 ? count : 32;
+            for (int k = 0; k < nchk; k++) {
+                if (strcmp(seen[k], buf) == 0) { dup = 1; break; }
+            }
+            if (dup) continue;
+            size_t len = strlen(buf);
+            gs_bld_append(out_ips, buf, (int64_t)len);
+            gs_bld_append(out_ips, "\n", 1);
+            if (count < 32) memcpy(seen[count], buf, len + 1);
+            count++;
+        }
+    }
+    freeaddrinfo(list);
+    return count > 0 ? 1 : 0;
+}

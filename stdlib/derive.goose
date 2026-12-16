@@ -36,12 +36,13 @@ namespace derive;
 
 // A struct is an object, in any key order: a member that is not a field goes to
 // `unknown_member`, and a field the text does not mention keeps the value it
-// had in v.
+// had in v. Uses compile-time `key.len` + first-byte pre-filtering so the C compiler
+// lowers field dispatch into a length/byte jump table instead of O(F) `memcmp` scans.
 fn read_struct<F, T>(f: F&, v: T&) {
     visit_members(f) { key =>
         var known = false;
         const for <N, A> in fields<T> {
-            if !known && key == N {
+            if !known && key.len == N.len && (N.len == 0 || key[0] == N[0]) && key == N {
                 known = true;
                 enter_member(f, N);
                 read_value(f, v.A);
