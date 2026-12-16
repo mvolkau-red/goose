@@ -370,7 +370,7 @@ fn search_span(path: const u8[:], data: const u8[:], opts: GrepOpts,
     }
 
     // Fast Path 2: Unanchored single-line regex over whole buffer (Skip.Prefix/Inner + DFA!).
-    if !opts.invert && !re.has_anchors && !re.nullable && !opts.can_match_nl {
+    if !opts.invert && !re.looks && !re.nullable && !opts.can_match_nl {
         var hits:        i64 = 0;
         var scan:        i64 = 0;
         var last_nl_pos: i64 = 0;
@@ -637,7 +637,7 @@ fn compile_grep_pattern(pat: const u8[:], opts: GrepOpts, err: u8[>..]&) -> rege
     if opts.word_regexp { full.append(")\\b"); }
     let re = regex::compile(full[..], err);
     if err.len > 0 { return re, needle, false; }
-    if !re.has_anchors && !opts.word_regexp && literal_is_single_line(re.literal) {
+    if !re.looks && !opts.word_regexp && literal_is_single_line(re.literal) {
         needle.append(re.literal);
     }
     return re, needle, true;

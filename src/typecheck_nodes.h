@@ -182,6 +182,13 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
             constresolved->exprtype = v.type;
             return v;
         }
+        if (t->kind == TY_CONSTARG) {
+            genericint = t->constarg;
+            Val v;
+            v.type = tc.ast.inttypes[IS_I64];
+            v.nonneg = *genericint >= 0;
+            return v;
+        }
         tc.Error(this, cat("type parameter ", name, " is bound to the type ", tc.TypeStr(t),
                            ", not a value"));
     }

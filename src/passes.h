@@ -171,7 +171,8 @@ int Z3CheckChcFile(const char *path, unsigned rlimit, FILE *out);
 int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigned rlimit,
                    const string &format, FILE *out);
 
-// Language server (tu_lsp.cpp)
+// Language server & API doc printer (tu_lsp.cpp)
 int RunLsp(const string &exe, const vector<string> &args);
+string DescribeApi(Ast &ast, string_view name, int indexfile = 0, bool shortname = false);
 
 }  // namespace goose

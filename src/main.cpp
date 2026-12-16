@@ -1317,6 +1317,7 @@ Commands:
   build      Build an executable or shared library with a C compiler.
   asm        Inspect optimized machine code for a Goose function (objdump + optional llvm-mca).
   check      Parse and typecheck a program, and run nothing.
+  doc        List a file's signatures or look up a declaration by name.
   test       Run test files (or `test/*.goose` / `build.goose test` with no args) with `@expect` enabled.
   dev        Watch .goose files and hot-reload via TinyCC.
   sim        Run a deterministic simulation (`stdlib/sim.goose`) and optional
@@ -1541,6 +1542,20 @@ nothing.
 
 Options:
 )", COMPILEOPTIONS);
+    if (topic == "doc") return
+R"(usage: goose doc file.goose|module [qualified-name] [options]
+
+Lists the declarations in the file or module, in source order. A module
+name is resolved as an import. With a name, prints each match in that
+module and its imports, with its source location, documentation and members.
+Use a qualified name, or a short name with a module. Parses only: needs no
+main, fetches nothing and runs nothing.
+
+Options:
+  --stdlib dir          The standard library's directory (or GOOSE_STDLIB).
+  --offline             Already the default for doc.
+  --color when          Color diagnostics: auto, always or never.
+)";
     if (topic == "fetch") return
 R"(usage: goose fetch [--update] file.goose
 
@@ -1873,7 +1888,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #include "query.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "asm", "check", "test", "do", "dev", "sim", "tla", "query", "fix", "explain", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "asm", "check", "doc", "test", "do", "dev", "sim", "tla", "query", "fix", "explain", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // Stage 36B: Smart Zero-Ceremony CLI Defaults helpers (fail-closed on ambiguity).
@@ -2842,7 +2857,7 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
 
 int Main(int argc, char **argv) {
     auto exe = ExePath(argv[0]);
-    // The verb forms, `goose run|build|check|fetch|format|toolchain|version|help ...`.
+    // The verb forms, `goose run|build|check|doc|fetch|format|toolchain|version|help ...`.
     // A first argument that is none of them is read as an option or a file,
     // as it always was, so `goose foo.goose` is `goose run foo.goose`.
     string verb;
@@ -2923,6 +2938,7 @@ int Main(int argc, char **argv) {
     if (verb == "format")
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime, auditpolicy;
+    string docmodule, docsource;
     string simtrace, simtla, simreplay_sched, codemodfile;
     bool simtrace_auto = false, simtla_auto = false, sim_check_cov = false, sim_verify_det = false;
     bool apply_proven = false;
@@ -2966,7 +2982,7 @@ int Main(int argc, char **argv) {
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
     auto jsondiag = false;
-    string ccrequest, targettriple, cpuarch, ltomode, pgogen, pgouse;
+    string ccrequest, docname, targettriple, cpuarch, ltomode, pgogen, pgouse;
     // The inlining at its highest: what a run or build defaults to
     // (DEFAULTOPTLEVEL, optimize.h). The C compiler optimizes whatever the
     // level, unless --debug (Builder::CFlags).
@@ -2976,6 +2992,11 @@ int Main(int argc, char **argv) {
     vector<string> cdefines, progargs, includenames, files;
     for (int i = firstarg; i < argc; i++) {
         string arg = argv[i];
+        if (verb == "doc" && !arg.empty() && arg[0] == '-' &&
+            arg != "--stdlib" && arg != "--offline" && arg != "--color") {
+            fprintf(stderr, "unknown option for goose doc: %s (goose help doc lists them)\n", arg.c_str());
+            return 1;
+        }
         // Everything past `--` belongs to the program being run, not here.
         if (arg == "--") {
             for (int j = i + 1; j < argc; j++) progargs.push_back(argv[j]);
@@ -3117,11 +3138,11 @@ int Main(int argc, char **argv) {
         else if (arg == "--check") nocgen = true;
         else if (arg == "--diagnostics" && i + 1 < argc) {
             string how = argv[++i];
-            if (how == "json") jsondiag = true;
-            else if (how != "text") {
+            if (how != "json" && how != "text") {
                 fprintf(stderr, "--diagnostics takes json or text, not %s\n", how.c_str());
                 return 1;
             }
+            jsondiag = how == "json";
         }
         else if (arg == "--no-bce") nobce = true;
         else if (arg == "--no-z3") noz3 = true;
@@ -3649,6 +3670,16 @@ int Main(int argc, char **argv) {
         }
     } else if (verb == "check") {
         nocgen = true;
+    } else if (verb == "doc") {
+        package_nofetch = true;
+        if (files.size() > 2 || (files.size() == 2 && files.back().empty())) {
+            fprintf(stderr, "goose doc takes a file and optionally one qualified name\n");
+            return 1;
+        }
+        if (files.size() == 2) {
+            docname = files.back();
+            files.pop_back();
+        }
     } else if (verb == "fetch") {
         // Parsing is what fetches: every package the root declares is
         // fetched as its entry is reached.
@@ -3716,6 +3747,10 @@ int Main(int argc, char **argv) {
                 verb.empty() ? "goose --help lists the commands and common options."
                              : cat("goose ", verb, " --help lists its options.").c_str());
         return 1;
+    }
+    if (verb == "doc" && !FileExists(files[0]) && !files[0].ends_with(".goose")) {
+        docmodule = files[0];
+        docsource = cat("import ", docmodule, ";\n");
     }
     // With no output file the program is compiled into this process and run,
     // which is what --jit asks for explicitly; a build writes the C to its
@@ -3866,6 +3901,10 @@ int Main(int argc, char **argv) {
             return ApplyProvenFixes(ast, fix_diags, nocgen, msgs);
         }
         auto t_parse = chrono::steady_clock::now();
+        if (!docmodule.empty() && !propsrc)
+            propsrc = [&](const string &path) -> const string * {
+                return path == filename ? &docsource : nullptr;
+            };
         ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
         st.parse_ms = ms_since(t_parse);
         if (stats && ctstats.runs + ctstats.hits)
@@ -3877,6 +3916,16 @@ int Main(int argc, char **argv) {
         // The parser reported what it recovered from as it went; nothing
         // further is asked of a program with a syntax error.
         if (!ast.errors.empty()) return 1;
+        if (verb == "doc") {
+            auto s = DescribeApi(ast, docname, docmodule.empty() ? 0 : 1,
+                                 !docmodule.empty());
+            if (!docname.empty() && s.empty())
+                throw CompileError { cat("no declaration named ", docname, " in ",
+                                         docmodule.empty() ? filename : docmodule,
+                                         " or its imports") };
+            fputs(s.c_str(), stdout);
+            return 0;
+        }
         if (dumpdocs) {
             string s;
             DumpDocs(ast, s);

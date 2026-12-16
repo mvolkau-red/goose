@@ -127,6 +127,7 @@ enum TypeKind {
     TY_STRUCT,      // A nominal struct, with any generic type arguments.
     TY_ENUM,        // A nominal ADT; fixed-mode use, or variable-mode T.. (varmode flag, §3.5).
     TY_GENERIC,     // A generic type parameter name (typecheck validates scope).
+    TY_CONSTARG,    // A bound integer generic argument, never a runtime type.
     TY_UNRESOLVED,  // Parse-time only: a name + args; none survive resolution.
     TY_FN,          // Static function value type; bare `fn` has has_sig false.
     TY_ARRAY,       // The array family minus slices; akind picks the flavor.
@@ -323,6 +324,7 @@ struct TypeName : TypeDetail {       // TY_UNRESOLVED and TY_GENERIC
     vector<TypeExpr *> args;         // Args on a TY_GENERIC are an error (typecheck).
     bool barevariant = false;        // Parsed from `.Variant { ... }`: resolve strictly as enum variant.
     bool varmode = false;            // T.. as written; resolution moves it to TypeEnum.
+    bool integerparam = false;       // This lexical generic names a value, not a type.
     // A TY_GENERIC an exemplar binds a type parameter to (TypeCheck::
     // CheckExemplar): a concrete type equal only to itself, by this detail,
     // which its `const` copies share.
@@ -339,6 +341,7 @@ struct TypeArray : TypeDetail {      // TY_ARRAY
     TypeExpr *sub = nullptr;         // Element type.
     ArrayKind akind = A_FIXED;
     Node *sizeexpr = nullptr;        // A_FIXED size / A_LIMITED capacity (const expr; null for `[..]`).
+    string_view sizeparam;           // A direct integer generic name, until substituted.
     int lenstorage = -1;             // A_VAR length field IntStorage; -1 = default (u32).
     int64_t size = -1;               // Evaluated sizeexpr (typecheck); -1 = not yet / none.
 };
@@ -403,6 +406,7 @@ struct TypeExpr {
     TypeIndex *ix = nullptr;
     union {                          // Active member selected by kind:
         IntStorage intstorage;       //   TY_INT
+        int64_t constarg;              //   TY_CONSTARG (i64)
         FltStorage fltstorage;       //   TY_FLT
         TypeExpr *sub;               //   TY_SLICE (element type)
         TypeStruct *struc;           //   TY_STRUCT
@@ -470,6 +474,7 @@ struct GenericParam {
     Line line;
     TypeExpr *bound = nullptr;  // Optional ": fn(...)" bound, or type of `const N: T` param.
     bool isconst = false;       // `const N: T` compile-time value parameter.
+    bool integer = false;       // An inferred `i64 N`, rather than a type parameter.
 };
 
 // Strict 2-kind metadata sigil discipline (Phase 31A):
@@ -1326,6 +1331,12 @@ inline bool ConstValEq(const TypeExpr *a, const TypeExpr *b) {
 
 NODE(Ident)
     string_view expansionerror;
+    // A direct array extent in a declaration: claimed by the innermost
+    // generic of the name (integer or type) before binding enclosing names.
+    bool extentmatched = false;
+    bool generic_extent = false;
+    // A typed compile-time integer in a checked, specialization-local node.
+    optional<int64_t> genericint;
     BCE_MARK
     BCE_WALK
     string_view name;               // As written: `x`, `ns::x` or `::x`. A qualified
@@ -2996,6 +3007,10 @@ struct FnRecord {
     // normally to propagate that exit. Unknown recursive calls may return.
     bool mayreturn = true;
     vector<RetRoot> retroots;      // Per ret: the checked returns' roots and the prediction.
+    // Per parameter the entry call of a recursive cycle passed nowhere
+    // (RootArg::unknown): where the back edges' arguments point, which the
+    // next round's body takes it to (TypeCheck::KeepsClasses).
+    vector<Roots> given;
     // External optional bindings this body (or a callee) may rebind.
     set<VarDef *> reboundoptionals;
     // Arrays the body may shrink, itself or through its callees (§5.1,
@@ -3927,6 +3942,7 @@ struct Ast {
             case TY_REF: p = (uintptr_t)t->ref; break;
             case TY_VARIANT: p = (uintptr_t)t->var; break;
             case TY_CONSTVAL: p = (uintptr_t)t->cval; break;
+            case TY_CONSTARG: p = (uintptr_t)(uint64_t)t->constarg; break;
         }
         return { p, t->ix, t->aliasuse,
                  (((uint32_t)t->kind + 1u) << 2) | ((uint32_t)cq << 1) | (uint32_t)lq };

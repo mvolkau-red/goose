@@ -54,6 +54,7 @@ GOOSE_IMPL void DumpGenerics(string &s, const vector<GenericParam> &generics) {
     for (size_t i = 0; i < generics.size(); i++) {
         if (i) s += ", ";
         if (generics[i].isconst) s += "const ";
+        else if (generics[i].integer) s += "i64 ";
         s += generics[i].name;
         if (generics[i].bound) { s += ": "; generics[i].bound->Dump(s); }
     }
@@ -100,6 +101,7 @@ GOOSE_IMPL void TypeExpr::Dump(string &s, size_t limit) const {
             s += IntStorageName(intstorage);
             if (ix) Append(s, ix->upto ? " upto " : " in ", ix->name);
             break;
+        case TY_CONSTARG: Append(s, constarg); break;
         case TY_FLT:  s += FltStorageName(fltstorage); break;
         case TY_BOOL: s += "bool"; break;
         case TY_STRUCT:

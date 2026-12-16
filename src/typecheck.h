@@ -115,6 +115,10 @@ struct TypeCheck {
     // at each store and shrink it judges.
     using TypePairCache = flat_map<pair<TypeExpr *, TypeExpr *>, bool>;
     TypePairCache cancontain, reachesthrough;
+    // ReachedThroughRefs' answers for complete type graphs, which the shrink
+    // checks (CanHoldViewInto, HeldViews) ask of the same few types for
+    // every holder in scope at every shrink they judge.
+    unordered_map<TypeExpr *, vector<TypeExpr *>> reachedthrough;
     bool library = false;   // Built for a C host (--header): fn main() is optional.
     bool nomain = false;    // Checking only: a file without fn main() is checked on its own.
     bool skip_unreached = false; // Internal #run/comptime sub-compiles skip unused stdlib checks.
@@ -611,7 +615,7 @@ struct TypeCheck {
             case TY_ENUM:
                 for (auto a : t->enu->args) if (NamesGeneric(a, name)) return true;
                 return false;
-            case TY_ARRAY:   return NamesGeneric(t->arr->sub, name);
+            case TY_ARRAY:   return t->arr->sizeparam == name || NamesGeneric(t->arr->sub, name);
             case TY_SLICE:   return NamesGeneric(t->sub, name);
             case TY_REF:     return NamesGeneric(t->ref->sub, name);
             case TY_VARIANT: return NamesGeneric(t->var->adt, name);
@@ -935,6 +939,7 @@ struct TypeCheck {
 
     // Evaluated A_FIXED size / A_LIMITED capacity, cached in the shared detail.
     int64_t ArraySize(TypeArray *a) {
+        if (!a->sizeparam.empty()) Error(a->sizeexpr, cat("unbound integer generic parameter ", a->sizeparam));
         if (a->size < 0 && a->sizeexpr) {
             auto v = ConstIntOrError(a->sizeexpr, "array size");
             if (v < 0) Error(a->sizeexpr, "array size cannot be negative");
@@ -964,7 +969,7 @@ struct TypeCheck {
     // ConstIntValue takes as globals, checked where they are written.
     void ConstName(Ident *id, const char *what);
     void ConstNames(Node *n, const char *what);
-    void ConstNamesIn(TypeExpr *t);
+    void ConstNamesIn(TypeExpr *t, const vector<GenericParam> *own = nullptr);
     void SignatureNames(const vector<Param> &params, const vector<TypeExpr *> &rets,
                         const vector<GenericParam> &generics);
     void TypeParamSizes(TypeExpr *t, const vector<GenericParam> &generics);
@@ -1018,6 +1023,7 @@ struct TypeCheck {
         switch (a->kind) {
             case TY_INT:  return a->intstorage == b->intstorage && SameIndex(a, b);
             case TY_FLT:  return a->fltstorage == b->fltstorage;
+            case TY_CONSTARG: return a->constarg == b->constarg;
             case TY_BOOL: case TY_VOID: case TY_FN: return true;
             case TY_STRUCT: {
                 if (a->struc->st != b->struc->st) return false;
@@ -1030,6 +1036,7 @@ struct TypeCheck {
             case TY_ARRAY: {
                 auto &x = *a->arr, &y = *b->arr;
                 if (x.akind != y.akind || !TypeEq(x.sub, y.sub)) return false;
+                if (!x.sizeparam.empty() || !y.sizeparam.empty()) return x.sizeparam == y.sizeparam;
                 switch (x.akind) {
                     case A_FIXED:   return ArraySize(a->arr) == ArraySize(b->arr);
                     case A_VAR: {
@@ -1140,6 +1147,8 @@ struct TypeCheck {
                 if (!t->named->expansionerror.empty()) Error(t->line, string(t->named->expansionerror));
                 auto b = LookupBindingOuter(t->named->name);
                 if (!b) return t;  // Unknown name; ValidateType reports it.
+                if (b->kind == TY_CONSTARG)
+                    Error(t->line, cat("integer generic parameter ", t->named->name, " is a value, not a type"));
                 if (!t->named->args.empty())
                     Error(t->line, cat("generic parameter ", t->named->name,
                                        " takes no type arguments"));
@@ -1148,7 +1157,9 @@ struct TypeCheck {
                         Error(t->line, cat("variable mode (..) requires an ADT type, not ",
                                            TypeStr(b)));
                     if (b->enu->varmode) return b;
-                    return ast.EnumOf(b->enu->en, b->enu->args, true, t->line);
+                    auto e = ast.EnumOf(b->enu->en, b->enu->args, true, t->line);
+                    if (b->cq) e = ast.ConstOf(e);
+                    return b->lq ? ast.LinearOf(e) : e;
                 }
                 return b;
             }
@@ -1172,8 +1183,9 @@ struct TypeCheck {
             }
             case TY_ARRAY: {
                 auto sub = Subst(t->arr->sub);
+                auto arg = t->arr->sizeparam.empty() ? nullptr : LookupBindingOuter(t->arr->sizeparam);
                 bool has_bindings = false;
-                if (t->arr->sizeexpr && !Is<IntLit>(t->arr->sizeexpr)) {
+                if (t->arr->sizeparam.empty() && t->arr->sizeexpr && !Is<IntLit>(t->arr->sizeexpr)) {
                     if (extrabindings && !extrabindings->empty()) has_bindings = true;
                     if (!has_bindings && !bindonly) {
                         for (auto it = frames.rbegin(); it != frames.rend() && !has_bindings; ++it) {
@@ -1181,12 +1193,21 @@ struct TypeCheck {
                         }
                     }
                 }
-                if (sub == t->arr->sub && !has_bindings) return t;
+                if (!arg && sub == t->arr->sub && !has_bindings) return t;
                 auto n = ast.NewType(TY_ARRAY, t->line);
                 n->arr = ast.NewDetail<TypeArray>();
                 *n->arr = *t->arr;
                 n->arr->sub = sub;
-                if (has_bindings) {
+                if (arg) {
+                    if (arg->kind != TY_CONSTARG)
+                        Error(t->arr->sizeexpr, cat(t->arr->sizeparam, " is not an integer generic argument"));
+                    // Never cache an instantiation's size in the shared declaration.
+                    auto size = ast.New<IntLit>(t->arr->sizeexpr->line, arg->constarg);
+                    size->fixedtype = ast.inttypes[IS_I64];
+                    n->arr->sizeexpr = size;
+                    n->arr->size = arg->constarg;
+                    n->arr->sizeparam = {};
+                } else if (has_bindings) {
                     n->arr->size = -1;
                     int64_t cv = 0;
                     if (ConstInt(n->arr->sizeexpr, cv)) {
@@ -1551,9 +1572,24 @@ struct TypeCheck {
         return within_a && within_b && a && b && a->componentbase && b->componentbase &&
                a->componentfield != b->componentfield && TypeEq(a->componentbase, b->componentbase);
     }
+    // Whether the storage v names exactly is in no root struct of type t: a
+    // field of another root type, or a variable that is no root struct. A
+    // root struct is never part of another value (§3.4).
+    bool OutsideRootType(VarDef *v, TypeExpr *t) {
+        if (!t) return false;
+        if (v->componentbase) return !TypeEq(v->componentbase, t);
+        return v->type && !IsRefOrSlice(v->type) && ClassOf(LoadType(v->type)) != SC_ROOT;
+    }
     bool ProjectedFrom(VarDef *root, VarDef *base) {
         for (auto r = root; r; r = r->componentowner) if (r == base) return true;
         return false;
+    }
+    // The class parameter p of spec stands for: null for static data, and
+    // where the entry call passed it nowhere, which makes its places the
+    // back edges' (FnRecord::given) and none of them the parameter's own.
+    static VarDef *ParamClass(FnSpec *spec, size_t p) {
+        return p < spec->roots.size() && spec->roots[p].unknown ? nullptr
+                                                                 : spec->params[p]->ref.Root();
     }
     int ClassParam(FnSpec *spec, VarDef *root, bool &view);
     Roots ProjectClass(VarDef *root, VarDef *base, const Roots &args);
@@ -1951,6 +1987,7 @@ struct TypeCheck {
     void NoLimitedLinkDrop(Node *n, TypeExpr *from, TypeExpr *to);
     bool MaySameType(TypeExpr *a, TypeExpr *b);
     void ReachedThroughRefs(TypeExpr *t, vector<TypeExpr *> &out);
+    void ReachedThroughRefsWalk(TypeExpr *t, vector<TypeExpr *> &out);
     bool ReachesThroughRefs(TypeExpr *t, TypeExpr *of);
     void BoundReach(VarDef *r, vector<TypeExpr *> &out);
     TypeExpr *PointeeOf(TypeExpr *t);
@@ -2574,7 +2611,8 @@ struct TypeCheck {
     TypeExpr *LitElemsAt(const Val &av, TypeExpr *dt, bool &tofloat, string *why = nullptr);
     bool HasGenerics(TypeExpr *t);
     bool HasOpaque(TypeExpr *t);
-    bool BindTypes(TypeExpr *pt, TypeExpr *at, vector<pair<string_view, TypeExpr *>> &b);
+    bool BindTypes(TypeExpr *pt, TypeExpr *at, vector<pair<string_view, TypeExpr *>> &b,
+                   bool *extent_mismatch = nullptr);
     TypeExpr *SubstOwn(TypeExpr *pt, vector<pair<string_view, TypeExpr *>> &b);
     Val TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *env, vector<Node *> &argnodes,
                     vector<Val> &argvals, string_view name, const FlowMark &entry,
@@ -2594,6 +2632,7 @@ struct TypeCheck {
     void LoadSliceArgs(vector<Val> &argvals, const vector<TypeExpr *> &ptypes);
     void RefSliceArgs(vector<Val> &argvals, const vector<TypeExpr *> &ptypes, Line at);
     void NoteHeld(Val &av, TypeExpr *slice);
+    bool KeepsClasses(FnSpec *spec, vector<RootArg> &args, const vector<Val> &argvals);
     bool HasView(Val &av, TypeExpr *pt, int reach, SFunction *sf);
     // The class root of parameter p's view in spec's body (FnSpec::views),
     // or null where it has none or the slot holds static data.
@@ -2616,6 +2655,7 @@ struct TypeCheck {
     // on. One whose check ends outside any cycle drops its own.
     string_view FrameFnName(int fi);
     static VarDef *UltimateRoot(VarDef *v);
+    bool SameStorage(VarDef *a, VarDef *b);
     void ValidatePoolArgs(FnSpec *spec, vector<Val> &argvals, Node *callnode);
     // A reference or slice parameter class its creating call rooted exactly,
     // which every call back into the recursive cycle passes on as that call
@@ -4130,6 +4170,9 @@ struct TypeCheck {
     }
 
     void CheckExemplar(SFunction *sf) {
+        // A size is not an opaque type; an arbitrary size would give the
+        // editor false diagnostics. Analyze actual instantiations instead.
+        for (auto &g : sf->generics) if (g.integer) return;
         auto spec = ast.NewFnSpec();
         spec->sf = sf;
         for (auto &g : sf->generics) spec->bindings.push_back({ g.name, OpaqueType(g.name) });

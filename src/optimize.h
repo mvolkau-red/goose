@@ -658,10 +658,14 @@ struct Optimizer {
         // Globals first (fold only), so constant let globals propagate into
         // every body below.
         caninline = false;
-        for (auto g : ast.globals) OptGlobal(g);
+        for (auto g : ast.globals) {
+            ast.CheckCancel();
+            OptGlobal(g);
+        }
         // Every reachable specialization, callees before callers.
         caninline = nc > 0;
         for (auto sp : postorder) {
+            ast.CheckCancel();
             curspec = sp;
             SetupBaseCase(sp);
             OptBody(sp);
@@ -1100,6 +1104,7 @@ GOOSE_IMPL Node *Ident::Cp1(Inliner &inl) const {
     }
     auto c = inl.ast.New<Ident>(line, name, ns);
     c->vdef = inl.Remap(vdef);
+    c->genericint = genericint;
     c->fnref = fnref;
     c->linearmove = linearmove;
     return c;
@@ -1392,6 +1397,12 @@ GOOSE_IMPL Node *Ident::Opt(Optimizer &o) {
     if (constresolved) {
         constresolved = o.Opt(constresolved);
         return constresolved;
+    }
+    if (genericint) {
+        auto n = o.ast.New<IntLit>(line, *genericint);
+        n->fixedtype = exprtype;
+        n->exprtype = exprtype;
+        return n;
     }
     if (vdef) {
         auto it = o.consts.find(vdef);

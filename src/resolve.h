@@ -61,6 +61,12 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast, size_t start_type) {
     // classified on its own, so the arguments are copied out of it.
     for (size_t ti = start_type; ti < ast.alltypes.size(); ti++) {
         auto t = ast.alltypes[ti];
+        if (t->kind == TY_GENERIC && t->named->integerparam && !t->named->expansionbinding) {
+            auto nm = t->named;
+            ErrorAt(t, nm, cat("integer generic parameter ", nm->name, " is a value, not a type"), nm->name);
+            MakeUnknown(t, nm, nm->name);
+            continue;
+        }
         if (t->kind != TY_UNRESOLVED) continue;
         auto nm = t->named;
         if (nm->barevariant) continue; // `.Variant { ... }` resolves strictly as expected-enum variant.

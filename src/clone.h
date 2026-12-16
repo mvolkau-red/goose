@@ -95,6 +95,8 @@ GOOSE_IMPL Node *Ident::Clone1(Ast &ast) const {
     auto n = ast.New<Ident>(line, name, ns);
     n->expansionerror = expansionerror;
     n->barevariant = barevariant;
+    n->extentmatched = extentmatched;
+    n->generic_extent = generic_extent;
     return n;
 }
 

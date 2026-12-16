@@ -821,7 +821,7 @@ GOOSE_IMPL void CodeGen::EmitHoistedCheck(Index *ta, Index *ea, const string &c)
 
 GOOSE_IMPL CodeGen::Loc CodeGen::GenLoc(Node *n) {
     if (auto it = fillvalues.find(n); it != fillvalues.end()) return it->second;
-    if (auto id = Is<Ident>(n)) {
+    if (auto id = Is<Ident>(n); id && !id->genericint) {
         assert(id->vdef);
         return VarLoc(id->vdef);
     }

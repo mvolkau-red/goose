@@ -607,12 +607,12 @@ has the configuration for Neovim, Helix and Emacs.
   order, from a language tour and JSON parser to a threaded Mandelbrot, a
   pool-based file tree, a GPU spinning cube, a 3D physics stress test, and a
   Nuklear to-do app.
-* [Standard library](docs/stdlib.md): forty modules, all written in readable
+* [Standard library](docs/stdlib.md): forty+ modules, all written in readable
   Goose under `stdlib/`. They include core collections (`dictionary`, `ordered_dictionary`,
-  `string_dictionary`, `slot_pool`, `slice_pool`, `bits`), SWAR/formats (`swar`, `json`, `csv`,
+  `string_dictionary`, `slot_pool`, `slice_pool`, `bits`), `time`, SWAR/formats (`swar`, `json`, `csv`,
   `dust`, `base64`, `regex`), web/crypto (`http`, `html`, `sse`, `crypto`, `io_ring`),
-  verification (`tla`, `sim`, `linearizability`, `egraph`, `cap`, `checks`, `test`, `gpu`),
-  and native packages (`gfx` on SDL3 GPU, `physics` on Box3D, `ui` on Nuklear, `audio`, `sqlite`, `tcp`, `http_io`, `cuda_rt`).
+  verification (`tla`, `sim`, `linearize`, `elle`, `egraph`, `cap`, `checks`, `test`, `gpu`),
+  and native packages (`gfx` on SDL3 GPU, `physics` on Box3D, `ui` on Nuklear, `audio`, `sqlite`, `tcp`, `http_io`, `cuda_rt`, `vk_rt`).
 * [The command line](docs/command_line.md): every command and option of
   `goose`, from running and building to writing the C yourself, the
   formatter and the language server.

@@ -2791,7 +2791,7 @@ fn attach_prefilters(pr: AwkProg&, res: const regex::Regex[>..]& ) {
                 var idx_r: i32 = 0;
                 for re in res {
                     if idx_r == re_id {
-                        if re.literal.len > 0 && (!re.has_anchors || re.lit_anchor != 0) {
+                        if re.literal.len > 0 {
                             let loff = pr.strs_buf.len as! i32;
                             pr.strs_buf.append(re.literal);
                             pr.rules[ri].pf_kind = re.lit_anchor + 1;

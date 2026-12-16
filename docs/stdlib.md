@@ -16,6 +16,7 @@
 - [math](#math)
 - [os](#os)
 - [comptime](#comptime)
+- [time](#time)
 - [ffi](#ffi)
 - [binary](#binary)
 - [base64](#base64)
@@ -29,17 +30,17 @@
 
 </details>
 
-The standard library has forty modules under `stdlib/`: twenty core
+The standard library has forty+ modules under `stdlib/`: core
 modules (`std`, `dictionary`, `ordered_dictionary`, `string_dictionary`,
-`slot_pool`, `slice_pool`, `bits`, `vec`, `mat`, `quat`, `math`, `os`,
+`slot_pool`, `slice_pool`, `bits`, `vec`, `mat`, `quat`, `math`, `os`, `time`,
 `comptime`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `exception`),
-plus twenty fork modules for SWAR/web/tooling/verification (`swar`,
+plus fork modules for SWAR/web/tooling/verification/GPU (`swar`,
 `dust`, `derive`, `fs`, `proc`, `cli`, `build`, `test`, `cap`, `checks`,
-`http`, `html`, `sse`, `crypto`, `sql`, `tla`, `sim`, `linearizability`,
-`egraph`, and internal helper `slice_pool_internal`). The `audio`, `gfx`,
-`physics`, and `ui` modules are provided by external native packages
+`http`, `html`, `sse`, `crypto`, `sql`, `tla`, `sim`, `linearize`, `elle`,
+`egraph`, `gpu`, `gpu_bfs`, `gpu_vopr`, and internal helper `slice_pool_internal`). The `audio`, `gfx`,
+`physics`, `ui`, `cuda_rt`, and `vk_rt` modules are provided by external/local native packages
 alongside `stdlib/`.
-See [fork_changes.md](fork_changes.md) for the fork modules' API overview.
+See [fork_changes.md](fork_changes.md) for the fork modules' API overview and [gfork_gpu.md](gfork_gpu.md) for the verified GPU compute guide (`gpu`, `gpu_bfs`, `gpu_vopr`, `cuda_rt`, `vk_rt`).
 Import each module by name,
 for example `import std;`. The compiler locates the library in its source
 tree; use `--stdlib <dir>` or `GOOSE_STDLIB` to select another location.
@@ -70,7 +71,7 @@ For **text rendering, fonts and game HUDs**, start with
 binary file formats, use [`binary`](#binary); `from_bytes` reads Goose's own
 serialization format. Text formats are handled by [`json`](#json),
 [`dust`](#dust), [`csv`](#csv), and [`base64`](#base64), and [`regex`](#regex)
-searches text with regular expressions.
+searches text with regular expressions. [`time`](#time) converts UTC dates and timestamps.
 
 The library uses these conventions:
 
@@ -119,7 +120,7 @@ reference is stored back into re-encodes it. For a
   but its temporary array cannot hold copies of self-relative links (spec
   §3.9).
 * The `std`, `dictionary`, `ordered_dictionary`, `string_dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, and `os` names are global;
-  `bits`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
+  `time`, `bits`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
   `physics`, `ui` and `exception` use their own namespaces, and so do the
   helpers `std` and `json` read and write float text with, in `float_text`,
   and `std`'s ASCII character classes, in `ascii`.
@@ -1568,6 +1569,60 @@ no `comptime` call in the generator. The `decl_*` tables are the declarations of
 named fields, `DeclFn { name, flags }`, `DeclParam { fn_, name, ty, isvar }` and the like
 (the spec lists them).
 
+## time
+
+UTC calendar arithmetic and RFC 3339 timestamps. `import time;` puts the
+functions in namespace `time`. Import `os` separately for the current
+time (`time()` or `time_ns()`).
+
+```goose
+fn days_in_month(y: i64, m: i64) -> i64
+fn date_ok(y: i64, m: i64, d: i64) -> bool
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64
+fn civil_from_days(z: i64) -> i64, i64, i64
+fn format_time(out: u8[>..]&, t: i64)
+fn parse_time(s: const u8[:]) -> i64, bool
+```
+
+The day conversions use the proleptic Gregorian calendar, where day 0 is
+1970-01-01. Months and days are one-based, and civil years include year 0
+and negative years. `days_in_month` returns the length of a month, or 0
+for a month outside 1 through 12; `date_ok` checks whether the three
+fields form a valid date. `days_from_civil` aborts for an invalid date,
+so call `date_ok` first for untrusted fields. Both day conversions use
+ordinary `i64` arithmetic, which can overflow for extreme inputs.
+
+`format_time` appends `YYYY-MM-DDTHH:MM:SSZ` to the caller's builder.
+Its input is whole Unix seconds, in UTC years 0000 through 9999
+(inclusive); a timestamp outside this range aborts.
+
+`parse_time` reads a whole RFC 3339 timestamp with `Z` (or `z`) or a
+numeric offset `+HH:MM` / `-HH:MM`, accepting `T`, `t` or a single space
+between date and time and discarding any fractional part. It returns
+whole Unix seconds in UTC and a trailing success flag. The written year
+must have four digits (0000 through 9999); invalid dates or malformed
+text return `0, false`, as do offsets that put the UTC timestamp outside
+the range of `format_time`. Thus every successful parse can be formatted.
+A possible leap second at 23:59:60 UTC on June 30 or December 31 maps to
+the preceding second, :59. The parser does
+not keep a historical leap-second table. There is no local time or named
+time zone conversion.
+
+```goose
+import std;
+import time;
+
+fn main() {
+    let t, ok = time::parse_time("2026-10-24T14:30:00+02:30");
+    if !ok { abort("invalid timestamp"); }
+    var text: u8[>..] = [];
+    time::format_time(text, t);
+    print(text);                           // 2026-10-24T12:00:00Z
+}
+```
+
+Gfork additionally provides `Duration`, `DateTime`, `from_unix_ns`/`to_unix_ns`/`now`, `format_iso8601`/`parse_iso8601`, `format_http_date`, and nominal `MonoNs`/`WallSec`/`SystemClock`/`SimClock` in `stdlib/time.goose` (see [fork_changes.md](fork_changes.md)).
+
 ## ffi
 
 ```goose
@@ -1854,6 +1909,39 @@ out.push(',');
 json::format_number(out, player.y);
 out.append("]}");
 ```
+
+`format_node(out: u8[>..]&, n: Node&, indent: i64 = 0)` appends
+one value from a successful `parse`. Pass the root for the whole document
+or any child for its value alone, without its key or siblings. The default
+is compact JSON. An indent greater than zero puts nonempty containers one
+member or element per line, with that many spaces per level. Zero means
+compact; negative indentation aborts. Empty containers stay on one line.
+Neither form adds a final newline.
+
+```goose
+import json;
+
+fn main() {
+    var doc:     json::Node[>..] = [];
+    var decoded: u8[>..]         = [];
+    let root, err = json::parse("{\"items\":[1,{\"x\":true}],\"more\":false}", doc, decoded);
+    guard root else { abort(err); }
+    let items = json::member(root, "items");
+    guard items else { abort("no items"); }
+    var out: u8[>..] = [];
+    json::format_node(out, items, 2);
+    print(out);
+}
+```
+
+The writer follows child and sibling links, keeping one reference per open
+container on a local stack without recursion. Compact writing takes time
+linear in the output. Indentation can add quadratically many spaces to a
+deeply nested document. Object order, duplicate keys and `i64` integers
+survive a round trip, but whitespace, escape spelling and number spelling
+need not. Other numbers use `format_number`, so an exponent that overflowed
+to infinity writes as `null`. The writer re-escapes lone surrogate codes as
+`\uXXXX`; like the parser, it does not validate raw UTF-8.
 
 ### The document tree
 
@@ -2233,30 +2321,43 @@ The supported syntax is:
 * escapes `\n \t \r \f \v \xHH` and any punctuation (`\.`, `\\`);
 * groups `(...)`, `(?:...)` and named groups `(?P<name>...)` or
   `(?<name>...)`, whose names are accepted but not used;
-* flags `i` (letters match either case) and `s`, written `(?i)` to apply to
-  the end of the group or `(?i:...)` to apply within, and `(?-i)` to turn
-  one off;
+* flags `i` (letters match either case), `s` and `m` (below), written `(?i)`
+  to apply to the end of the group or `(?i:...)` to apply within, and
+  `(?-i)` to turn one off;
+* the assertions `\A` and `\z`, at the start and the end of the text, `^`
+  and `$`, which are the same but under `m`, where `^` also holds after a
+  newline and `$` before one, and `\b` and `\B`, a word boundary and its
+  absence;
 * alternation `|`;
 * `* + ? {n} {n,} {n,m}`, each made lazy by a `?` after it.
 
 The classes and the case folding are ASCII, as the crate's are with Unicode
-off. Anchors and word boundaries (`^ $ \A \z \b \B`), class set operations
-(`&& -- ~~`), nested classes, Unicode classes and the other flags are not
-supported, and `compile` reports them as errors:
-`regex: anchors are not supported at offset 0 in ^a`. The module's header
-describes two known differences from the crate: an alternation whose
-branches share a repeating prefix is matched as written, as in Perl and
-RE2, and groups at the end of a pattern under a `{0}` are kept.
+off. So are the word boundaries: `\b` holds between a word byte
+(`[0-9A-Za-z_]`) and a byte that is not one or an end of the text, which is
+what the crate's Unicode `\b` comes to on ASCII text. As in the crate, `$`
+without `m` does not hold before a final newline: `a$` does not match
+`"a\n"`. The assertions look at the text beyond where a search starts, so
+the iterating functions find `^` only at 0, and `\b` on `ab cd` at 0, 2, 3
+and 5. Class set operations (`&& -- ~~`), nested classes, Unicode classes,
+the other flags (`x`, `U`, `R` and the rest) and the other word boundaries
+(`\b{start}`, `\<` and the like) are not supported, and `compile` reports
+them as errors: `regex: unsupported flag at offset 2 in (?R)`. The
+module's header describes two known differences from the crate: an
+alternation whose branches share a repeating prefix is matched as written,
+as in Perl and RE2, and groups at the end of a pattern under a `{0}` are
+kept.
 
 `compile` builds complete DFAs up front: one that finds where a match ends,
 and one over the reversed pattern that finds where it starts. A search
-therefore takes one table lookup per byte of text it looks at. When every
-match has rare leading bytes, or a rare byte after a part that cannot
-contain that byte, the search skips through the text with `find_pair` or
-`find_any` (above) and only looks where a match can be. Where the pattern
-gives a group a fixed place in the match, the group is taken from that
-place; otherwise it comes from a backtracker that runs over the match
-alone. `find`, `matches` and `count` use neither.
+therefore takes one table lookup per byte of text it looks at, assertions or
+not: a pattern with assertions has DFA states that also record the kind of
+the byte before. When every match has rare leading bytes, or a rare byte
+after a part that cannot contain that byte, or starts at a line start, the
+search skips through the text with `find_pair` or `find_any` (above) and only
+looks where a match can be; a search for a pattern anchored with `\A` ends
+at its first byte past the start. Where the pattern gives a group a fixed
+place in the match, the group is taken from that place; otherwise it comes
+from a backtracker that runs over the match alone. `find`, `matches` and `count` use neither.
 A DFA can need exponentially many states, and a pattern whose program or
 DFAs would grow too large (`[ab]*a[ab]{20}`, or counted repetitions in the
 thousands) is reported as an error rather than compiled. Make the `Regex`

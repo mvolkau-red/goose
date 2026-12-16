@@ -801,6 +801,8 @@ GOOSE_IMPL void TypeCheck::ValidateLinearField(TypeExpr *ft, const Field &f, str
 GOOSE_IMPL void TypeCheck::ValidateType(TypeExpr *t, Line l, int pos) {
     if (t->lq) ValidateLinear(t, l, pos);
     switch (t->kind) {
+        case TY_CONSTARG:
+            Error(l, "an integer generic argument is a value, not a type");
         case TY_GENERIC:
             if (t->named->opaque) return;
             Error(l, cat("unknown type: ", t->named->name));
@@ -1531,8 +1533,33 @@ GOOSE_IMPL bool TypeCheck::StaticCanContain(TypeExpr *of) {
 }
 
 // The types of the storage a value of type t leads to through the plain
-// references and slices it holds, at any remove, each once.
+// references and slices it holds, at any remove, each once. Into an empty
+// `out`, a complete graph's answer is the one it gave before, as
+// StableTypeQuery's are (a complete graph stays complete); into a non-empty
+// one the walk stops at the types already there, so it is taken each time.
 GOOSE_IMPL void TypeCheck::ReachedThroughRefs(TypeExpr *t, vector<TypeExpr *> &out) {
+    if (out.empty()) {
+        if (auto it = reachedthrough.find(t); it != reachedthrough.end()) {
+            out = it->second;
+#ifndef NDEBUG
+            // Assertion builds compare each cached answer with the walk, up
+            // to TypeEq: a pointee loads into a fresh node (LoadType).
+            vector<TypeExpr *> walked;
+            ReachedThroughRefsWalk(t, walked);
+            assert(TypeArgsEq(walked, out));
+#endif
+            return;
+        }
+        if (!typesbuilding && stabletypes.Ready(t)) {
+            ReachedThroughRefsWalk(t, out);
+            reachedthrough[t] = out;
+            return;
+        }
+    }
+    ReachedThroughRefsWalk(t, out);
+}
+
+GOOSE_IMPL void TypeCheck::ReachedThroughRefsWalk(TypeExpr *t, vector<TypeExpr *> &out) {
     vector<TypeExpr *> work;
     RefPointees(t, work);
     while (!work.empty()) {
@@ -1957,7 +1984,7 @@ GOOSE_IMPL string TypeCheck::LibraryParamArg(VarDef *root) {
     if (!root || !f.spec || !f.call || !ast.StdlibFile(f.sf->line.fileidx)) return "";
     auto an = f.call->ValueArgNodes();
     for (size_t p = 0; p < f.spec->params.size() && p < an.size(); p++)
-        if (f.spec->params[p]->ref.Root() == root) return ExprStr(an[p]);
+        if (ParamClass(f.spec, p) == root) return ExprStr(an[p]);
     return "";
 }
 

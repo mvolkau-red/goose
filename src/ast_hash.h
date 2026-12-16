@@ -235,6 +235,9 @@ struct AstSemanticHasher {
                     HashNode(h, t->cval->val, sub_sc, depth + 1, concrete_mode);
                 }
                 break;
+            case TY_CONSTARG:
+                U64(h, (uint64_t)t->constarg);
+                break;
         }
     }
 
@@ -450,6 +453,12 @@ struct AstSemanticHasher {
                     } else if (concrete_mode && x->fnref) {
                         h.UpdateByte(3);
                         Str(h, x->fnref->qname);
+                    } else if (concrete_mode && x->genericint) {
+                        h.UpdateByte(4);
+                        U64(h, (uint64_t)*x->genericint);
+                    } else if (concrete_mode && x->constresolved) {
+                        h.UpdateByte(5);
+                        HashNode(h, x->constresolved, sc, depth + 1, true);
                     } else {
                         h.UpdateByte(0);
                     }
@@ -854,9 +863,9 @@ struct AstSemanticHasher {
         Scope sc;
         U64(h, (uint64_t)st->generics.size());
         for (auto &g : st->generics) {
-            h.UpdateByte(g.isconst ? 1 : 0);
+            h.UpdateByte((g.isconst ? 1 : 0) | (g.integer ? 2 : 0));
             U64(h, (uint64_t)sc.BindTy(g.name));
-            if (g.isconst) U64(h, (uint64_t)sc.BindVar(g.name));
+            if (g.isconst || g.integer) U64(h, (uint64_t)sc.BindVar(g.name));
             if (g.bound) { h.UpdateByte(1); HashType(h, g.bound, sc); }
             else h.UpdateByte(0);
         }
@@ -890,9 +899,9 @@ struct AstSemanticHasher {
         Scope sc;
         U64(h, (uint64_t)en->generics.size());
         for (auto &g : en->generics) {
-            h.UpdateByte(g.isconst ? 1 : 0);
+            h.UpdateByte((g.isconst ? 1 : 0) | (g.integer ? 2 : 0));
             U64(h, (uint64_t)sc.BindTy(g.name));
-            if (g.isconst) U64(h, (uint64_t)sc.BindVar(g.name));
+            if (g.isconst || g.integer) U64(h, (uint64_t)sc.BindVar(g.name));
             if (g.bound) { h.UpdateByte(1); HashType(h, g.bound, sc); }
             else h.UpdateByte(0);
         }
@@ -950,9 +959,9 @@ struct AstSemanticHasher {
         }
         U64(h, (uint64_t)sf->generics.size());
         for (auto &g : sf->generics) {
-            h.UpdateByte(g.isconst ? 1 : 0);
+            h.UpdateByte((g.isconst ? 1 : 0) | (g.integer ? 2 : 0));
             U64(h, (uint64_t)sc.BindTy(g.name));
-            if (g.isconst) U64(h, (uint64_t)sc.BindVar(g.name));
+            if (g.isconst || g.integer) U64(h, (uint64_t)sc.BindVar(g.name));
             if (g.bound) { h.UpdateByte(1); HashType(h, g.bound, sc, depth + 1, false); }
             else h.UpdateByte(0);
         }
