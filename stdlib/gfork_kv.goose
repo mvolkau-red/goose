@@ -592,6 +592,136 @@ fn kv_del_merkle<D>(kv: GforkKV&, core: gfork_core::GforkCore&, mlog: merkle_log
     return lsn, true;
 }
 
+// Single-node crash-atomic multi-key WAL commit (one `GforkCore` batch, all-or-nothing!).
+fn kv_batch_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                      batch: const KvBatch&) -> u64, bool {
+    if batch.ops.len == 0 { return 0, false; }
+    let blen = batch.buf.len;
+    for op in batch.ops {
+        if op.key_off < 0 || op.key_len < 0 || op.key_off > blen - op.key_len { return 0, false; }
+        if !op.is_del && (op.val_off < 0 || op.val_len < 0 || op.val_off > blen - op.val_len) { return 0, false; }
+        let k = batch.buf[op.key_off..op.key_off + op.key_len];
+        let existing = kv_find_slot(kv, k, kv_hash64(k));
+        if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 { return 0, false; }
+    }
+    let cts = kv.lamport_ts + 1;
+    var applied_lsns: u64[>..] = [];
+    var last_lsn: u64 = 0;
+    if kv.cfg.durability == Durability.Volatile {
+        for _ in 0..batch.ops.len {
+            kv.global_lsn += 1;
+            applied_lsns.push(kv.global_lsn);
+            last_lsn = kv.global_lsn;
+        }
+    } else {
+        if batch.ops.len > gfork_core::WORKER_RING_CAP || core.n_workers <= 0 ||
+           core.w_heads.len < core.n_workers || core.w_tails.len < core.n_workers {
+            return 0, false;
+        }
+        // Never clobber or mis-assign LSNs when any worker ring already has pending ops!
+        for wi in 0..core.n_workers {
+            if core.w_heads[wi].val != core.w_tails[wi].val { return 0, false; }
+        }
+        let max_rec = gfork_core::PAGE_SIZE - gfork_core::WAL_PAGE_HDR;
+        var cur_used = gfork_core::WAL_PAGE_HDR;
+        var n_pages: i64 = 1;
+        for op in batch.ops {
+            let vlen = if op.is_del { 0 } else { op.val_len };
+            if op.key_len > 65535 || gfork_core::WAL_REC_HDR + op.key_len + vlen > max_rec {
+                return 0, false;
+            }
+            let fbytes = gfork_core::WAL_REC_HDR + op.key_len + vlen;
+            if cur_used + fbytes > gfork_core::PAGE_SIZE {
+                n_pages += 1;
+                cur_used = gfork_core::WAL_PAGE_HDR;
+            }
+            cur_used += fbytes;
+        }
+        let needed_bytes = n_pages * gfork_core::PAGE_SIZE;
+        var wal_cap = core.cfg.wal_zone_bytes;
+        if core.cfg.max_unflushed_wal_bytes > 0 && core.cfg.max_unflushed_wal_bytes < wal_cap {
+            wal_cap = core.cfg.max_unflushed_wal_bytes;
+        }
+        if needed_bytes > wal_cap { return 0, false; }
+        if (core.wal_tail_off as i64) + needed_bytes > wal_cap {
+            if !kv_flush_cold(kv, core, dev, s, false) || !gfork_core::rotate_wal(core, dev, s) {
+                return 0, false;
+            }
+            if (core.wal_tail_off as i64) + needed_bytes > wal_cap { return 0, false; }
+        }
+        for op in batch.ops {
+            let k = batch.buf[op.key_off..op.key_off + op.key_len];
+            let v = if op.is_del { "" } else { batch.buf[op.val_off..op.val_off + op.val_len] };
+            let tid = kv_table_id(kv_shard_of(k, kv.cfg.n_shards));
+            let enq_ok = if op.is_del {
+                gfork_core::enqueue_del(core, 0, tid, k, cts)
+            } else {
+                gfork_core::enqueue_put(core, 0, tid, k, v, cts)
+            };
+            if !enq_ok {
+                gfork_core::init_workers(core);
+                return 0, false;
+            }
+        }
+        let cr = gfork_core::commit_batch(core, dev, s);
+        if !cr.ok || cr.count != batch.ops.len { return 0, false; }
+        if cr.last_lsn > kv.global_lsn { kv.global_lsn = cr.last_lsn; }
+        last_lsn = cr.last_lsn;
+        for oi in 0..batch.ops.len {
+            applied_lsns.push(cr.first_lsn + (oi as u64));
+        }
+    }
+    kv.lamport_ts = cts;
+    for oi in 0..batch.ops.len {
+        let op = batch.ops[oi];
+        let k = batch.buf[op.key_off..op.key_off + op.key_len];
+        let v = if op.is_del { "" } else { batch.buf[op.val_off..op.val_off + op.val_len] };
+        let sid = kv_shard_of(k, kv.cfg.n_shards);
+        let lsn = applied_lsns[oi];
+        let _ = kv_upsert_mem(kv, sid, k, v, lsn, cts, op.is_del);
+        kv.hdrs[sid].shard_lsn = lsn;
+        kv.hdrs[sid].commit_ts = cts;
+        kv.hdrs[sid].puts += 1;
+    }
+    return last_lsn, true;
+}
+
+// Atomic delete + post-commit RAM scrub across BOTH `kv.arena` and `core.kv_arena`:
+// wipes plaintext DEK bytes ONLY AFTER `kv_del` succeeds (never leaves an active all-zero key on failure!).
+fn kv_shred_del<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                   key: const u8[:]) -> bool {
+    var kv_off: i64 = -1;
+    var kv_len: i64 = 0;
+    let slot = kv_find_slot(kv, key, kv_hash64(key));
+    if slot >= 0 {
+        let e = kv.ents[kv.tab_ent[slot]];
+        if !e.tomb && e.val_len > 0 && e.val_off >= 0 && e.val_off + e.val_len <= kv.arena.len {
+            kv_off = e.val_off;
+            kv_len = e.val_len;
+        }
+    }
+    var c_off: i64 = -1;
+    var c_len: i64 = 0;
+    let tid = kv_table_id(kv_shard_of(key, kv.cfg.n_shards));
+    let ci = gfork_core::arena_index_find(core.hot_buckets, core.hot_nodes[..], core.kv_arena[..], tid, key, false);
+    if ci >= 0 && ci < core.hot_nodes.len {
+        let cn = core.hot_nodes[ci];
+        if !cn.deleted && cn.v_len > 0 && cn.v_off >= 0 && cn.v_off + cn.v_len <= core.kv_arena.len {
+            c_off = cn.v_off;
+            c_len = cn.v_len;
+        }
+    }
+    let _, ok = kv_del(kv, core, dev, s, key);
+    if !ok { return false; }
+    if kv_off >= 0 && kv_off + kv_len <= kv.arena.len {
+        secure_zero(kv.arena[kv_off..kv_off + kv_len]);
+    }
+    if c_off >= 0 && c_off + c_len <= core.kv_arena.len {
+        secure_zero(core.kv_arena[c_off..c_off + c_len]);
+    }
+    return true;
+}
+
 // Returns whether `key` exists (whether Hot, Warm, or Cold).
 fn kv_exists(kv: const GforkKV&, key: const u8[:]) -> bool {
     let slot = kv_find_slot(kv, key, kv_hash64(key));

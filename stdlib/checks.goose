@@ -1022,3 +1022,154 @@ fn wasm_safe(sandbox: bool = false, allow_abort: bool = true) {
         }
     }
 }
+
+pure fn is_audit_sink_name(nm: const u8[:]) -> bool {
+    return nm == "audit::emit" || starts_with(nm, "merkle_log::append");
+}
+
+// Strict parameter type check: ONLY `oidc::VerifiedViewer` (or `const oidc::VerifiedViewer&` / `oidc::VerifiedViewer&`).
+// Rejects nullable `VerifiedViewer?`, slices `VerifiedViewer[:]`, fn pointers, and forged local structs!
+pure fn is_verified_viewer_param(ty: const u8[:]) -> bool {
+    var s: i64 = 0;
+    var e = ty.len;
+    while s < e && (ty[s] == ' ' || ty[s] == '\t') { s += 1; }
+    while e > s && (ty[e - 1] == ' ' || ty[e - 1] == '\t') { e -= 1; }
+    if starts_with(ty[s..e], "const ") {
+        s += 6;
+        while s < e && (ty[s] == ' ' || ty[s] == '\t') { s += 1; }
+    }
+    if e > s && ty[e - 1] == '&' {
+        e -= 1;
+        while e > s && (ty[e - 1] == ' ' || ty[e - 1] == '\t') { e -= 1; }
+    }
+    return ty[s..e] == "oidc::VerifiedViewer";
+}
+
+// 15. Stage 37B `checks::audit_coverage()`:
+//     (a) Every non-stdlib mutating route (`@web::post`/`put`/`patch`/`delete`/`del`, `@route_mut`,
+//         `@reducer`, `@privileged`, or `web::Route` with non-GET/HEAD/OPTIONS method) MUST carry
+//         `@audit` / `@audit_exempt` OR call (directly or transitively) `audit::emit` / `merkle_log::append*`.
+//     (b) Every non-stdlib route (`@route`, `@route_mut`, `@web::*`, or `web::Route` note) NOT
+//         marked `@public` MUST accept `oidc::VerifiedViewer` (by value or ref — never nullable/slice/forged;
+//         `@audit_exempt` NEVER bypasses AuthN!).
+fn audit_coverage() {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let notes = decl_notes();
+    let nvals = decl_note_vals();
+    let nfields = decl_note_fields();
+    let params = decl_params();
+    let edges = decl_call_edges();
+    let nf = fns.len;
+
+    var is_route:   bool[>..] = [];
+    var is_mut:     bool[>..] = [];
+    var is_public:  bool[>..] = [];
+    var has_audit:  bool[>..] = [];
+    var is_exempt:  bool[>..] = [];
+    var is_sink:    bool[>..] = [];
+    is_route.resize(nf, false);
+    is_mut.resize(nf, false);
+    is_public.resize(nf, false);
+    has_audit.resize(nf, false);
+    is_exempt.resize(nf, false);
+    is_sink.resize(nf, false);
+
+    for i in 0..nf {
+        if is_audit_sink_name(decl_str(pool, fns[i].name)) { is_sink[i] = true; }
+    }
+
+    for n in notes {
+        let nm = decl_str(pool, n.name);
+        let ow = decl_str(pool, n.owner);
+        if ow.len == 0 { continue; }
+        for i in 0..nf {
+            if decl_str(pool, fns[i].name) != ow { continue; }
+            if nm == "route" || nm == "web::get" || nm == "web::head" ||
+               nm == "web::options" || nm == "web::sse" || nm == "web::route" {
+                is_route[i] = true;
+            } else if nm == "route_mut" || nm == "web::post" || nm == "web::put" ||
+                      nm == "web::patch" || nm == "web::delete" || nm == "web::del" {
+                is_route[i] = true;
+                is_mut[i] = true;
+            } else if nm == "reducer" || nm == "privileged" {
+                is_mut[i] = true;
+            } else if nm == "public" {
+                is_public[i] = true;
+            } else if nm == "audit" {
+                has_audit[i] = true;
+            } else if nm == "audit_exempt" {
+                is_exempt[i] = true;
+            }
+        }
+    }
+    for nv in nvals {
+        let tn = decl_str(pool, nv.type_name);
+        let ow = decl_str(pool, nv.owner);
+        if ow.len == 0 { continue; }
+        for i in 0..nf {
+            if decl_str(pool, fns[i].name) != ow { continue; }
+            if tn == "web::Route" || base_name(tn) == "Route" {
+                is_route[i] = true;
+                let sv = note_field_str(pool, nfields[..], nv, "method", "");
+                // Fail-closed: any method other than GET / HEAD / OPTIONS (case-insensitive) is mutating!
+                if !eq_ignore_ascii_case(sv, "GET") && !eq_ignore_ascii_case(sv, "HEAD") && !eq_ignore_ascii_case(sv, "OPTIONS") {
+                    is_mut[i] = true;
+                }
+            }
+        }
+    }
+
+    var head: i64[>..] = [];
+    var adj: i64[>..] = [];
+    build_call_csr(nf, edges[..], head, adj);
+
+    for i in 0..nf {
+        if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let fname = decl_str(pool, fns[i].name);
+        let ffile = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+        let fline = if i < locs.len { locs[i].line } else { fns[i].line };
+
+        if is_route[i] && !is_public[i] {
+            var has_viewer = false;
+            for p in params {
+                if p.fn_ != i { continue; }
+                if is_verified_viewer_param(decl_str(pool, p.ty)) {
+                    has_viewer = true;
+                    break;
+                }
+            }
+            if !has_viewer {
+                check_error(ffile, fline,
+                            str("audit_coverage: non-@public route `", fname,
+                                "` must accept `oidc::VerifiedViewer` (or be annotated @public)"));
+            }
+        }
+
+        if is_mut[i] && !has_audit[i] && !is_exempt[i] {
+            // BFS reachability from `i` to any audit/merkle_log sink.
+            var vis: bool[>..] = [];
+            vis.resize(nf, false);
+            var q: i64[>..] = [];
+            vis[i] = true;
+            q.push(i);
+            var reached_sink = false;
+            var qh: i64 = 0;
+            while qh < q.len && !reached_sink {
+                let u = q[qh];
+                qh += 1;
+                if is_sink[u] { reached_sink = true; break; }
+                for ei in head[u]..head[u + 1] {
+                    let v = adj[ei];
+                    if !vis[v] { vis[v] = true; q.push(v); }
+                }
+            }
+            if !reached_sink {
+                check_error(ffile, fline,
+                            str("audit_coverage: mutating/privileged handler `", fname,
+                                "` omits @audit / audit::emit / merkle_log::append (or @audit_exempt)"));
+            }
+        }
+    }
+}

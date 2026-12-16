@@ -496,3 +496,26 @@ fn verify_dual_proof<S>(signer: const S&, dp: const DualProof&,
     if prev_lsn != dp.target_lsn { return false; }
     return blake3::digest_eq(cur, cp.chain_head);
 }
+
+// ============================================================================
+// 4. Stage 37B GDPR Art. 17 Crypto-Shredding Guard (Immutable `.Forever` MMR)
+// ============================================================================
+// Statically blocks ANY type carrying `#pii` or `#secret` (transitively via `holds_note`)
+// from entering a `.Forever` append-only MerkleLog! Store keyed BLAKE3 pseudonyms in
+// `.Forever` logs and encrypt mutable PII payloads under per-subject DEKs in `.Compactable`
+// storage (`stdlib/oidc.goose::gdpr_*`) so erasing the DEK O(1)-shreds PII with 100% MMR integrity!
+
+fn pseudonymize_pii(hmac_key32: const u8[32]&, subject_id: const u8[:]) -> u8[32] {
+    return blake3::keyed_hash(hmac_key32, subject_id);
+}
+
+// Compile-time GDPR & secret barrier: rejects any `T` transitively carrying `#pii` or `#secret`
+// and hashes `rec` directly so unchecked bytes can never bypass the type barrier!
+fn append_audit_record<T>(log: MerkleLog&, batch_lsn: u64, rec: const T&) -> bool
+    #requires !holds_note<T, "pii"> && !holds_note<T, "secret">
+{
+    var buf: u8[>..] = [];
+    format(buf, rec);
+    let d = blake3::hash(buf[..]);
+    return append_batch(log, batch_lsn, d);
+}

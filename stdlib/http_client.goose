@@ -232,8 +232,7 @@ fn cb_record_failure(cb: CircuitBreaker&, now: time::MonoNs) {
     }
 }
 
-// Formal `@spec` model matching `CircuitBreaker` transitions 1:1.
-@spec::model("circuit_breaker")
+// Formal `@spec` model matching `CircuitBreaker` transitions 1:1 (verified via `verify_circuit_breaker_spec`).
 struct CbSpecModel {
     st:           i8 = 0, // 0=Closed, 1=Open, 2=HalfOpen
     fails:        i8 = 0, // 0..1 (fail_threshold=2)
