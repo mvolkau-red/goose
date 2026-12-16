@@ -35,13 +35,15 @@ const CONV_UTF8:     i32 = 0;
 const CONV_UINT_32:  i32 = 13;
 const CONV_UINT_64:  i32 = 14;
 
-const ENC_PLAIN:          i32 = 0;
-const ENC_RLE:            i32 = 3;
-const ENC_RLE_DICTIONARY: i32 = 8;
-const CODEC_UNCOMPRESSED: i32 = 0;
-const CODEC_ZSTD:         i32 = 6;
-const PAGE_DICTIONARY:    i32 = 2;
-const PAGE_DATA_V2:       i32 = 3;
+const ENC_PLAIN:            i32 = 0;
+const ENC_PLAIN_DICTIONARY: i32 = 2;
+const ENC_RLE:              i32 = 3;
+const ENC_RLE_DICTIONARY:   i32 = 8;
+const CODEC_UNCOMPRESSED:   i32 = 0;
+const CODEC_ZSTD:           i32 = 6;
+const PAGE_DATA_V1:         i32 = 0;
+const PAGE_DICTIONARY:      i32 = 2;
+const PAGE_DATA_V2:         i32 = 3;
 const REP_REQUIRED:       i32 = 0;
 const REP_OPTIONAL:       i32 = 1;
 const MAX_PAGE_UNCOMP:    i64 = 67108864; // 64 MiB untrusted page decompression cap
@@ -534,20 +536,43 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
     return out;
 }
 
-// ---- Parquet v2 Reader ----
+// ---- Parquet v2 Reader & Streaming Zero-I/O Metadata/Page API ----
 struct ReadColChunkMeta {
-    pt:             i32  = 0,
-    codec:          i32  = 0,
-    num_values:     i64  = 0,
-    data_page_off:  i64  = 0,
-    has_dict_off:   bool = false,
-    dict_page_off:  i64  = 0,
+    pt:                 i32   = 0,
+    codec:              i32   = 0,
+    num_values:         i64   = 0,
+    total_uncomp_size:  i64   = 0,
+    total_comp_size:    i64   = 0,
+    data_page_off:      i64   = 0,
+    has_dict_off:       bool  = false,
+    dict_page_off:      i64   = 0,
+    has_stats:          bool  = false,
+    null_count:         i64   = 0,
+    has_min_max:        bool  = false, // True ONLY for modern `min_value`/`max_value` (fields 5/6)
+    minmax_len:         i64   = 0,
+    min_bytes:          u8[8] = [0; 8],
+    max_bytes:          u8[8] = [0; 8],
 }
 
 struct ReadRgDesc {
     num_rows:  i64 = 0,
     col_start: i64 = 0,
     col_count: i64 = 0,
+}
+
+struct MetaColSchema {
+    name_off: i64                    = 0,
+    name_len: i64                    = 0,
+    col_type: gfork_columns::ColType = .I64,
+    nullable: bool                   = false,
+}
+
+root struct ParquetFileMeta {
+    total_rows: i64                     = 0,
+    name_pool:  u8[>..]                 = [],
+    schema:     MetaColSchema[>..]      = [],
+    rgs:        ReadRgDesc[>..]         = [],
+    cols:       ReadColChunkMeta[>..]   = [],
 }
 
 fn parse_col_meta(buf: const u8[:], pos: i64&) -> ReadColChunkMeta, bool {
@@ -563,15 +588,447 @@ fn parse_col_meta(buf: const u8[:], pos: i64&) -> ReadColChunkMeta, bool {
             let v, vok = tc_read_i64(buf, pos); if !vok { return m, false; } m.codec = v as! i32;
         } else if fid == 5 && ft == CT_I64 {
             let v, vok = tc_read_i64(buf, pos); if !vok { return m, false; } m.num_values = v;
+        } else if fid == 6 && ft == CT_I64 {
+            let v, vok = tc_read_i64(buf, pos); if !vok { return m, false; } m.total_uncomp_size = v;
+        } else if fid == 7 && ft == CT_I64 {
+            let v, vok = tc_read_i64(buf, pos); if !vok { return m, false; } m.total_comp_size = v;
         } else if fid == 9 && ft == CT_I64 {
             let v, vok = tc_read_i64(buf, pos); if !vok { return m, false; } m.data_page_off = v;
         } else if fid == 11 && ft == CT_I64 {
             let v, vok = tc_read_i64(buf, pos); if !vok { return m, false; } m.dict_page_off = v; m.has_dict_off = true;
+        } else if fid == 12 && ft == CT_STRUCT {
+            m.has_stats = true;
+            var has_min_v = false;
+            var has_max_v = false;
+            var min_len: i64 = 0;
+            var max_len: i64 = 0;
+            var slid: i64 = 0;
+            loop {
+                let sfid, sft, sok = tc_read_field(buf, pos, slid);
+                if !sok { return m, false; }
+                if sft == 0 { break; }
+                if sfid == 3 && sft == CT_I64 {
+                    let v, vok = tc_read_i64(buf, pos); if !vok { return m, false; } m.null_count = v;
+                } else if sfid == 5 && sft == CT_BINARY {
+                    let bs, bok = tc_read_bin(buf, pos); if !bok { return m, false; }
+                    if bs.len > 0 && bs.len <= 8 {
+                        for k in 0..bs.len { m.max_bytes[k] = bs[k]; }
+                        max_len = bs.len;
+                        has_max_v = true;
+                    }
+                } else if sfid == 6 && sft == CT_BINARY {
+                    let bs, bok = tc_read_bin(buf, pos); if !bok { return m, false; }
+                    if bs.len > 0 && bs.len <= 8 {
+                        for k in 0..bs.len { m.min_bytes[k] = bs[k]; }
+                        min_len = bs.len;
+                        has_min_v = true;
+                    }
+                } else {
+                    // Per Apache Parquet PARQUET-686: skip deprecated signed `min`/`max` (fields 1/2)
+                    // so unsigned columns (`UINT_32`/`UINT_64`) can never suffer false pruning.
+                    if !tc_skip(buf, pos, sft) { return m, false; }
+                }
+            }
+            if has_min_v && has_max_v && min_len == max_len {
+                m.has_min_max = true;
+                m.minmax_len = min_len;
+            }
         } else {
             if !tc_skip(buf, pos, ft) { return m, false; }
         }
     }
     return m, true;
+}
+
+// Pure zero-I/O Thrift `FileMetaData` parser (accepts either a raw footer slice from a
+// `DirectIoRing` tail read OR a full `PAR1...PAR1` Parquet file buffer).
+fn parse_footer_meta(bytes: const u8[:], meta: ParquetFileMeta&) -> bool {
+    meta.total_rows = 0;
+    meta.name_pool.clear();
+    meta.schema.clear();
+    meta.rgs.clear();
+    meta.cols.clear();
+    if bytes.len == 0 { return false; }
+
+    var fslice = bytes;
+    if bytes.len >= 12 &&
+       bytes[bytes.len - 4] == 'P' && bytes[bytes.len - 3] == 'A' &&
+       bytes[bytes.len - 2] == 'R' && bytes[bytes.len - 1] == '1' {
+        let flen = binary::u32le(bytes, bytes.len - 8) as i64;
+        if flen <= 0 || flen > bytes.len - 8 { return false; }
+        fslice = bytes[bytes.len - 8 - flen..bytes.len - 8];
+    }
+
+    var pos: i64 = 0;
+    var lid: i64 = 0;
+    loop {
+        if pos >= fslice.len { return false; }
+        let fid, ft, ok = tc_read_field(fslice, pos, lid);
+        if !ok { return false; }
+        if ft == 0 { break; }
+        if fid == 2 && ft == CT_LIST {
+            let et, cnt, lok = tc_read_list_hdr(fslice, pos);
+            if !lok || et != CT_STRUCT || cnt < 1 || cnt > fslice.len - pos { return false; }
+            for si in 0..cnt {
+                var pt: i32 = -1;
+                var tlen: i32 = 0;
+                var rep: i32 = REP_REQUIRED;
+                var conv: i32 = CONV_NONE;
+                var sname: const u8[:] = fslice[0..0];
+                var slid: i64 = 0;
+                loop {
+                    let sfid, sft, sok = tc_read_field(fslice, pos, slid);
+                    if !sok { return false; }
+                    if sft == 0 { break; }
+                    if sfid == 1 && sft == CT_I32 {
+                        let v, vok = tc_read_i64(fslice, pos); if !vok { return false; } pt = v as! i32;
+                    } else if sfid == 2 && sft == CT_I32 {
+                        let v, vok = tc_read_i64(fslice, pos); if !vok { return false; } tlen = v as! i32;
+                    } else if sfid == 3 && sft == CT_I32 {
+                        let v, vok = tc_read_i64(fslice, pos); if !vok { return false; } rep = v as! i32;
+                    } else if sfid == 4 && sft == CT_BINARY {
+                        let bs, bok = tc_read_bin(fslice, pos); if !bok { return false; } sname = bs;
+                    } else if sfid == 6 && sft == CT_I32 {
+                        let v, vok = tc_read_i64(fslice, pos); if !vok { return false; } conv = v as! i32;
+                    } else if sfid == 10 && sft == CT_STRUCT {
+                        var ltlid: i64 = 0;
+                        loop {
+                            let lfid, lft, lok2 = tc_read_field(fslice, pos, ltlid);
+                            if !lok2 { return false; }
+                            if lft == 0 { break; }
+                            if lfid == 10 && lft == CT_STRUCT {
+                                var bw: i64 = 0;
+                                var is_signed = true;
+                                var ilid: i64 = 0;
+                                loop {
+                                    let ifid, ift, iok = tc_read_field(fslice, pos, ilid);
+                                    if !iok { return false; }
+                                    if ift == 0 { break; }
+                                    if ifid == 1 && ift == CT_I8 {
+                                        if pos >= fslice.len { return false; }
+                                        bw = fslice[pos];
+                                        pos += 1;
+                                    } else if ifid == 2 && (ift == CT_BOOL_TRUE || ift == CT_BOOL_FALSE) {
+                                        is_signed = (ift == CT_BOOL_TRUE);
+                                    } else {
+                                        if !tc_skip(fslice, pos, ift) { return false; }
+                                    }
+                                }
+                                if conv == CONV_NONE && !is_signed {
+                                    if bw == 32 { conv = CONV_UINT_32; }
+                                    else if bw == 64 { conv = CONV_UINT_64; }
+                                }
+                            } else {
+                                if !tc_skip(fslice, pos, lft) { return false; }
+                            }
+                        }
+                    } else {
+                        if !tc_skip(fslice, pos, sft) { return false; }
+                    }
+                }
+                if si > 0 {
+                    let ct, ctok = parquet_to_col_type(pt, conv, tlen);
+                    if !ctok { return false; }
+                    let noff = meta.name_pool.len;
+                    for b in sname { meta.name_pool.push(b); }
+                    meta.schema.push(MetaColSchema {
+                        name_off: noff, name_len: sname.len, col_type: ct, nullable: rep == REP_OPTIONAL,
+                    });
+                }
+            }
+        } else if fid == 3 && ft == CT_I64 {
+            let v, vok = tc_read_i64(fslice, pos); if !vok { return false; } meta.total_rows = v;
+        } else if fid == 4 && ft == CT_LIST {
+            let et, cnt, lok = tc_read_list_hdr(fslice, pos);
+            if !lok || et != CT_STRUCT || cnt < 0 || cnt > fslice.len - pos { return false; }
+            for _ in 0..cnt {
+                var rgd = ReadRgDesc { col_start: meta.cols.len };
+                var glid: i64 = 0;
+                loop {
+                    let gfid, gft, gok = tc_read_field(fslice, pos, glid);
+                    if !gok { return false; }
+                    if gft == 0 { break; }
+                    if gfid == 1 && gft == CT_LIST {
+                        let cet, ccnt, clok = tc_read_list_hdr(fslice, pos);
+                        if !clok || cet != CT_STRUCT || ccnt < 0 || ccnt > fslice.len - pos { return false; }
+                        for _ in 0..ccnt {
+                            var cm = ReadColChunkMeta {};
+                            var clid: i64 = 0;
+                            loop {
+                                let cfid, cft, cok = tc_read_field(fslice, pos, clid);
+                                if !cok { return false; }
+                                if cft == 0 { break; }
+                                if cfid == 3 && cft == CT_STRUCT {
+                                    let parsed, pok = parse_col_meta(fslice, pos);
+                                    if !pok { return false; }
+                                    cm = parsed;
+                                } else {
+                                    if !tc_skip(fslice, pos, cft) { return false; }
+                                }
+                            }
+                            meta.cols.push(cm);
+                            rgd.col_count += 1;
+                        }
+                    } else if gfid == 3 && gft == CT_I64 {
+                        let v, vok = tc_read_i64(fslice, pos); if !vok { return false; } rgd.num_rows = v;
+                    } else {
+                        if !tc_skip(fslice, pos, gft) { return false; }
+                    }
+                }
+                meta.rgs.push(rgd);
+            }
+        } else {
+            if !tc_skip(fslice, pos, ft) { return false; }
+        }
+    }
+    return meta.schema.len > 0;
+}
+
+pure fn meta_col_index(meta: const ParquetFileMeta&, name: const u8[:]) -> i64 {
+    for ci in 0..meta.schema.len {
+        let sc = meta.schema[ci];
+        if sc.name_len == name.len {
+            var eq = true;
+            for k in 0..name.len {
+                if meta.name_pool[sc.name_off + k] != name[k] { eq = false; break; }
+            }
+            if eq { return ci; }
+        }
+    }
+    return -1;
+}
+
+pure fn meta_col_byte_span(meta: const ParquetFileMeta&, rg_idx: i64, col_idx: i64) -> i64, i64 {
+    if rg_idx < 0 || rg_idx >= meta.rgs.len { return 0, 0; }
+    let rg = meta.rgs[rg_idx];
+    if col_idx < 0 || col_idx >= rg.col_count { return 0, 0; }
+    let cm = meta.cols[rg.col_start + col_idx];
+    if cm.data_page_off < 0 || cm.total_comp_size < 0 { return 0, 0; }
+    var start_off = cm.data_page_off;
+    if cm.has_dict_off && cm.dict_page_off >= 0 && cm.dict_page_off < start_off {
+        start_off = cm.dict_page_off;
+    }
+    return start_off, cm.total_comp_size;
+}
+
+// Zero-I/O Parquet Statistics row-group predicate pushdown (`col > thresh`).
+// Returns `false` ONLY when ColumnMetaData `min_value`/`max_value` prove 0 rows in `rg_idx` match.
+pure fn meta_rg_may_match_u32_gt(meta: const ParquetFileMeta&, rg_idx: i64, col_idx: i64, thresh: u32) -> bool {
+    if rg_idx < 0 || rg_idx >= meta.rgs.len { return true; }
+    let rg = meta.rgs[rg_idx];
+    if col_idx < 0 || col_idx >= rg.col_count || col_idx >= meta.schema.len { return true; }
+    let sc = meta.schema[col_idx];
+    let cm = meta.cols[rg.col_start + col_idx];
+    if cm.has_stats && cm.null_count >= rg.num_rows && rg.num_rows > 0 { return false; }
+    if !cm.has_min_max || cm.minmax_len != 4 { return true; }
+    if sc.col_type == gfork_columns::ColType.U32 {
+        let hi = binary::u32le(cm.max_bytes[..], 0);
+        return hi > thresh;
+    }
+    if sc.col_type == gfork_columns::ColType.I32 {
+        let lo = binary::u32le(cm.min_bytes[..], 0) as! i32;
+        let hi = binary::u32le(cm.max_bytes[..], 0) as! i32;
+        // Negative i32 bit patterns reinterpret to >= 0x80000000 as u32; only prune if all non-negative.
+        if lo >= 0 && thresh <= 0x7fffffff { return hi > (thresh as! i32); }
+    }
+    return true;
+}
+
+// Pure streaming multi-page column chunk decoder for arbitrary row-group sizes (including
+// >2048-row external DuckDB/PyArrow row groups). Supports DataPage V1 + V2, PLAIN +
+// RLE/PLAIN_DICTIONARY, and UNCOMPRESSED + ZSTD codecs on u32 / i32 physical columns.
+// shortcut: nullable rows (`defs[r] == 0`) materialize as `0` (callers needing null bitmaps use `read_table`).
+const MAX_STREAM_CHUNK_VALS: i64 = 67108864; // 64M u32 values (256 MiB) untrusted OOM cap
+
+fn decode_u32_col_chunk(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
+                        nullable: bool, out_vals: u32[>..]&) -> bool {
+    out_vals.clear();
+    if cm.num_values < 0 || cm.num_values > MAX_STREAM_CHUNK_VALS { return false; }
+    if cm.num_values == 0 { return true; }
+    if cm.pt != PT_INT32 { return false; }
+
+    var dict_vals: u32[>..] = [];
+    var has_dict = false;
+    var tmp_page: u8[>..] = [];
+    var defs: u32[>..] = [];
+    var codes: u32[>..] = [];
+    var pos: i64 = 0;
+
+    while out_vals.len < cm.num_values {
+        if pos >= chunk_bytes.len { return false; }
+        var ptype: i32 = -1;
+        var p_uncomp: i64 = 0;
+        var p_comp: i64 = 0;
+        var v1_nvals: i64 = -1;
+        var v1_enc: i32 = ENC_PLAIN;
+        var v2_nvals: i64 = -1;
+        var v2_enc: i32 = ENC_PLAIN;
+        var v2_def_len: i64 = 0;
+        var v2_rep_len: i64 = 0;
+        var v2_is_comp = true;
+        var d_nvals: i64 = 0;
+        var plid: i64 = 0;
+        loop {
+            let pfid, pft, pok = tc_read_field(chunk_bytes, pos, plid);
+            if !pok { return false; }
+            if pft == 0 { break; }
+            if pfid == 1 && pft == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } ptype = v as! i32; }
+            else if pfid == 2 && pft == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } p_uncomp = v; }
+            else if pfid == 3 && pft == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } p_comp = v; }
+            else if pfid == 5 && pft == CT_STRUCT {
+                var v1l: i64 = 0;
+                loop {
+                    let f1, t1, o1 = tc_read_field(chunk_bytes, pos, v1l);
+                    if !o1 { return false; }
+                    if t1 == 0 { break; }
+                    if f1 == 1 && t1 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v1_nvals = v; }
+                    else if f1 == 2 && t1 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v1_enc = v as! i32; }
+                    else { if !tc_skip(chunk_bytes, pos, t1) { return false; } }
+                }
+            } else if pfid == 7 && pft == CT_STRUCT {
+                var dl: i64 = 0;
+                loop {
+                    let fd, td, od = tc_read_field(chunk_bytes, pos, dl);
+                    if !od { return false; }
+                    if td == 0 { break; }
+                    if fd == 1 && td == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } d_nvals = v; }
+                    else { if !tc_skip(chunk_bytes, pos, td) { return false; } }
+                }
+            } else if pfid == 8 && pft == CT_STRUCT {
+                var v2l: i64 = 0;
+                loop {
+                    let f2, t2, o2 = tc_read_field(chunk_bytes, pos, v2l);
+                    if !o2 { return false; }
+                    if t2 == 0 { break; }
+                    if f2 == 1 && t2 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v2_nvals = v; }
+                    else if f2 == 4 && t2 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v2_enc = v as! i32; }
+                    else if f2 == 5 && t2 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v2_def_len = v; }
+                    else if f2 == 6 && t2 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v2_rep_len = v; }
+                    else if f2 == 7 { v2_is_comp = (t2 == CT_BOOL_TRUE); }
+                    else { if !tc_skip(chunk_bytes, pos, t2) { return false; } }
+                }
+            } else { if !tc_skip(chunk_bytes, pos, pft) { return false; } }
+        }
+        if p_comp < 0 || p_comp > chunk_bytes.len - pos { return false; }
+        let payload = chunk_bytes[pos..pos + p_comp];
+        pos += p_comp;
+
+        if ptype == PAGE_DICTIONARY {
+            if !decompress_page_payload(payload, cm.codec, p_uncomp, tmp_page) { return false; }
+            if d_nvals < 0 || d_nvals > tmp_page.len / 4 { return false; }
+            dict_vals.clear();
+            for k in 0..d_nvals { dict_vals.push(binary::u32le(tmp_page[..], k * 4)); }
+            has_dict = true;
+            continue;
+        }
+
+        var page_nvals: i64 = 0;
+        var enc: i32 = ENC_PLAIN;
+        var has_defs = false;
+        var nn_count: i64 = 0;
+        var val_off: i64 = 0;
+        let rem_vals = cm.num_values - out_vals.len;
+        let max_page_vals = MAX_PAGE_UNCOMP / 4;
+        if ptype == PAGE_DATA_V2 {
+            if v2_nvals < 0 || v2_nvals > rem_vals || v2_nvals > max_page_vals ||
+               v2_rep_len != 0 || v2_def_len < 0 || v2_def_len > p_comp || v2_def_len > p_uncomp {
+                return false;
+            }
+            page_nvals = v2_nvals;
+            enc = v2_enc;
+            if v2_def_len > 0 {
+                has_defs = true;
+                defs.resize(page_nvals, 0);
+                if !gfork_columns::decode_rle_hybrid(payload[0..v2_def_len], 1, page_nvals, defs[..]) {
+                    return false;
+                }
+                nn_count = 0;
+                for r in 0..page_nvals { if defs[r] != 0 { nn_count += 1; } }
+            } else {
+                nn_count = page_nvals;
+            }
+            let vc = if v2_is_comp { cm.codec } else { CODEC_UNCOMPRESSED };
+            if !decompress_page_payload(payload[v2_def_len..p_comp], vc, p_uncomp - v2_def_len, tmp_page) {
+                return false;
+            }
+            val_off = 0;
+        } else if ptype == PAGE_DATA_V1 {
+            if v1_nvals < 0 || v1_nvals > rem_vals || v1_nvals > max_page_vals { return false; }
+            page_nvals = v1_nvals;
+            enc = v1_enc;
+            if !decompress_page_payload(payload, cm.codec, p_uncomp, tmp_page) { return false; }
+            val_off = 0;
+            if nullable {
+                if 4 > tmp_page.len { return false; }
+                let dlen = binary::u32le(tmp_page[..], 0) as i64;
+                if dlen < 0 || dlen > tmp_page.len - 4 { return false; }
+                has_defs = true;
+                defs.resize(page_nvals, 0);
+                if !gfork_columns::decode_rle_hybrid(tmp_page[4..4 + dlen], 1, page_nvals, defs[..]) {
+                    return false;
+                }
+                nn_count = 0;
+                for r in 0..page_nvals { if defs[r] != 0 { nn_count += 1; } }
+                val_off = 4 + dlen;
+            } else {
+                nn_count = page_nvals;
+            }
+        } else {
+            return false;
+        }
+
+        if enc == ENC_PLAIN {
+            if nn_count > (tmp_page.len - val_off) / 4 { return false; }
+            var vp = val_off;
+            let base_out = out_vals.len;
+            out_vals.resize(base_out + page_nvals, 0);
+            if !has_defs {
+                for r in 0..page_nvals {
+                    out_vals[base_out + r] = binary::u32le(tmp_page[..], vp);
+                    vp += 4;
+                }
+            } else {
+                for r in 0..page_nvals {
+                    if defs[r] != 0 {
+                        out_vals[base_out + r] = binary::u32le(tmp_page[..], vp);
+                        vp += 4;
+                    }
+                }
+            }
+        } else if (enc == ENC_RLE_DICTIONARY || enc == ENC_PLAIN_DICTIONARY) && has_dict {
+            if nn_count > 0 {
+                if val_off >= tmp_page.len { return false; }
+                let bw = tmp_page[val_off] as i64;
+                codes.resize(nn_count, 0);
+                if !gfork_columns::decode_rle_hybrid(tmp_page[val_off + 1..], bw, nn_count, codes[..]) {
+                    return false;
+                }
+            }
+            let base_out = out_vals.len;
+            out_vals.resize(base_out + page_nvals, 0);
+            var ci_idx: i64 = 0;
+            if !has_defs {
+                for r in 0..page_nvals {
+                    let c = codes[ci_idx] as i64;
+                    if c < 0 || c >= dict_vals.len { return false; }
+                    out_vals[base_out + r] = dict_vals[c];
+                    ci_idx += 1;
+                }
+            } else {
+                for r in 0..page_nvals {
+                    if defs[r] != 0 {
+                        let c = codes[ci_idx] as i64;
+                        if c < 0 || c >= dict_vals.len { return false; }
+                        out_vals[base_out + r] = dict_vals[c];
+                        ci_idx += 1;
+                    }
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    return out_vals.len == cm.num_values;
 }
 
 fn decompress_page_payload(raw: const u8[:], codec: i32, uncomp_len: i64, out: u8[>..]&) -> bool {
@@ -600,139 +1057,27 @@ fn read_table(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
     }
     let flen = binary::u32le(bytes, n - 8) as i64;
     if flen <= 0 || flen > n - 12 { return false; }
-    var pos = n - 8 - flen;
     let footer_end = n - 8;
     let data_slice = bytes[0..footer_end];
 
-    var rgs_desc: ReadRgDesc[>..] = [];
-    var all_cols: ReadColChunkMeta[>..] = [];
-    var lid: i64 = 0;
-    loop {
-        if pos >= footer_end { return false; }
-        let fid, ft, ok = tc_read_field(data_slice, pos, lid);
-        if !ok { return false; }
-        if ft == 0 { break; }
-        if fid == 2 && ft == CT_LIST {
-            let et, cnt, lok = tc_read_list_hdr(data_slice, pos);
-            if !lok || et != CT_STRUCT || cnt < 1 || cnt > footer_end - pos { return false; }
-            for si in 0..cnt {
-                var pt: i32 = -1;
-                var tlen: i32 = 0;
-                var rep: i32 = REP_REQUIRED;
-                var conv: i32 = CONV_NONE;
-                var sname: const u8[:] = data_slice[0..0];
-                var slid: i64 = 0;
-                loop {
-                    let sfid, sft, sok = tc_read_field(data_slice, pos, slid);
-                    if !sok { return false; }
-                    if sft == 0 { break; }
-                    if sfid == 1 && sft == CT_I32 {
-                        let v, vok = tc_read_i64(data_slice, pos); if !vok { return false; } pt = v as! i32;
-                    } else if sfid == 2 && sft == CT_I32 {
-                        let v, vok = tc_read_i64(data_slice, pos); if !vok { return false; } tlen = v as! i32;
-                    } else if sfid == 3 && sft == CT_I32 {
-                        let v, vok = tc_read_i64(data_slice, pos); if !vok { return false; } rep = v as! i32;
-                    } else if sfid == 4 && sft == CT_BINARY {
-                        let bs, bok = tc_read_bin(data_slice, pos); if !bok { return false; } sname = bs;
-                    } else if sfid == 6 && sft == CT_I32 {
-                        let v, vok = tc_read_i64(data_slice, pos); if !vok { return false; } conv = v as! i32;
-                    } else if sfid == 10 && sft == CT_STRUCT {
-                        var ltlid: i64 = 0;
-                        loop {
-                            let lfid, lft, lok2 = tc_read_field(data_slice, pos, ltlid);
-                            if !lok2 { return false; }
-                            if lft == 0 { break; }
-                            if lfid == 10 && lft == CT_STRUCT {
-                                var bw: i64 = 0;
-                                var is_signed = true;
-                                var ilid: i64 = 0;
-                                loop {
-                                    let ifid, ift, iok = tc_read_field(data_slice, pos, ilid);
-                                    if !iok { return false; }
-                                    if ift == 0 { break; }
-                                    if ifid == 1 && ift == CT_I8 {
-                                        if pos >= data_slice.len { return false; }
-                                        bw = data_slice[pos];
-                                        pos += 1;
-                                    } else if ifid == 2 && (ift == CT_BOOL_TRUE || ift == CT_BOOL_FALSE) {
-                                        is_signed = (ift == CT_BOOL_TRUE);
-                                    } else {
-                                        if !tc_skip(data_slice, pos, ift) { return false; }
-                                    }
-                                }
-                                if conv == CONV_NONE && !is_signed {
-                                    if bw == 32 { conv = CONV_UINT_32; }
-                                    else if bw == 64 { conv = CONV_UINT_64; }
-                                }
-                            } else {
-                                if !tc_skip(data_slice, pos, lft) { return false; }
-                            }
-                        }
-                    } else {
-                        if !tc_skip(data_slice, pos, sft) { return false; }
-                    }
-                }
-                if si > 0 {
-                    let ct, ctok = parquet_to_col_type(pt, conv, tlen);
-                    if !ctok { return false; }
-                    gfork_columns::table_add_col(tbl, sname, ct, rep == REP_OPTIONAL);
-                }
-            }
-        } else if fid == 4 && ft == CT_LIST {
-            let et, cnt, lok = tc_read_list_hdr(data_slice, pos);
-            if !lok || et != CT_STRUCT || cnt < 0 || cnt > footer_end - pos { return false; }
-            for _ in 0..cnt {
-                var rgd = ReadRgDesc { col_start: all_cols.len };
-                var glid: i64 = 0;
-                loop {
-                    let gfid, gft, gok = tc_read_field(data_slice, pos, glid);
-                    if !gok { return false; }
-                    if gft == 0 { break; }
-                    if gfid == 1 && gft == CT_LIST {
-                        let cet, ccnt, clok = tc_read_list_hdr(data_slice, pos);
-                        if !clok || cet != CT_STRUCT || ccnt < 0 || ccnt > footer_end - pos { return false; }
-                        for _ in 0..ccnt {
-                            var cm = ReadColChunkMeta {};
-                            var clid: i64 = 0;
-                            loop {
-                                let cfid, cft, cok = tc_read_field(data_slice, pos, clid);
-                                if !cok { return false; }
-                                if cft == 0 { break; }
-                                if cfid == 3 && cft == CT_STRUCT {
-                                    let parsed, pok = parse_col_meta(data_slice, pos);
-                                    if !pok { return false; }
-                                    cm = parsed;
-                                } else {
-                                    if !tc_skip(data_slice, pos, cft) { return false; }
-                                }
-                            }
-                            all_cols.push(cm);
-                            rgd.col_count += 1;
-                        }
-                    } else if gfid == 3 && gft == CT_I64 {
-                        let v, vok = tc_read_i64(data_slice, pos); if !vok { return false; } rgd.num_rows = v;
-                    } else {
-                        if !tc_skip(data_slice, pos, gft) { return false; }
-                    }
-                }
-                rgs_desc.push(rgd);
-            }
-        } else {
-            if !tc_skip(data_slice, pos, ft) { return false; }
-        }
+    var meta = ParquetFileMeta {};
+    if !parse_footer_meta(bytes[footer_end - flen..footer_end], meta) { return false; }
+    for sc in meta.schema {
+        gfork_columns::table_add_col(tbl, meta.name_pool[sc.name_off..sc.name_off + sc.name_len],
+                                     sc.col_type, sc.nullable);
     }
 
     let ncols = tbl.schema.len;
     var dp: u8[>..] = [];
     var vbuf: u8[>..] = [];
-    for rgd in rgs_desc {
+    for rgd in meta.rgs {
         if rgd.col_count != ncols || rgd.num_rows < 0 || rgd.num_rows > gfork_columns::RG_ROWS {
             return false;
         }
         gfork_columns::push_rg_header(tbl, rgd.num_rows);
         for ci in 0..ncols {
             let spec = tbl.schema[ci];
-            let cm = all_cols[rgd.col_start + ci];
+            let cm = meta.cols[rgd.col_start + ci];
             var dict_offs: u32[>..] = [];
             var dict_data: u8[>..] = [];
             var has_dict = false;

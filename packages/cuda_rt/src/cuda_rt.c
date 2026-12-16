@@ -70,6 +70,7 @@ typedef CUresult (CUDAAPI *pfn_cuStreamDestroy_v2)(CUstream);
 typedef CUresult (CUDAAPI *pfn_cuEventCreate)(CUevent *, unsigned int);
 typedef CUresult (CUDAAPI *pfn_cuEventRecord)(CUevent, CUstream);
 typedef CUresult (CUDAAPI *pfn_cuEventSynchronize)(CUevent);
+typedef CUresult (CUDAAPI *pfn_cuEventQuery)(CUevent);
 typedef CUresult (CUDAAPI *pfn_cuEventElapsedTime)(float *, CUevent, CUevent);
 typedef CUresult (CUDAAPI *pfn_cuEventDestroy_v2)(CUevent);
 typedef CUresult (CUDAAPI *pfn_cuModuleLoadDataEx)(CUmodule *, const void *, unsigned int, int *, void **);
@@ -105,6 +106,7 @@ static struct {
     pfn_cuEventCreate cuEventCreate;
     pfn_cuEventRecord cuEventRecord;
     pfn_cuEventSynchronize cuEventSynchronize;
+    pfn_cuEventQuery cuEventQuery;
     pfn_cuEventElapsedTime cuEventElapsedTime;
     pfn_cuEventDestroy_v2 cuEventDestroy_v2;
     pfn_cuModuleLoadDataEx cuModuleLoadDataEx;
@@ -376,6 +378,7 @@ static int ensure_cuda_loaded(void) {
     LOAD_SYM(cuEventCreate, "cuEventCreate");
     LOAD_SYM(cuEventRecord, "cuEventRecord");
     LOAD_SYM(cuEventSynchronize, "cuEventSynchronize");
+    g_cu.cuEventQuery = (pfn_cuEventQuery)cu_sym(lib, "cuEventQuery");
     LOAD_SYM(cuEventElapsedTime, "cuEventElapsedTime");
     LOAD_SYM(cuEventDestroy_v2, "cuEventDestroy_v2");
     LOAD_SYM(cuModuleLoadDataEx, "cuModuleLoadDataEx");
@@ -545,6 +548,14 @@ int32_t goose_cuda_event_record(uint64_t ev_h, uint64_t stream_h) {
 int32_t goose_cuda_event_sync(uint64_t ev_h) {
     if (!ensure_cuda_loaded() || !ev_h) return -1;
     return (int32_t)g_cu.cuEventSynchronize((CUevent)(uintptr_t)ev_h);
+}
+
+int32_t goose_cuda_event_query(uint64_t ev_h) {
+    if (!ensure_cuda_loaded() || !ev_h || !g_cu.cuEventQuery) return -1;
+    CUresult rc = g_cu.cuEventQuery((CUevent)(uintptr_t)ev_h);
+    if (rc == CU_SUCCESS_CODE) return 1;
+    if (rc == 600) return 0; /* CUDA_ERROR_NOT_READY */
+    return -1;
 }
 
 float goose_cuda_event_elapsed(uint64_t start_ev, uint64_t end_ev) {

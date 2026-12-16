@@ -426,6 +426,7 @@ GOOSE_IMPL bool TypeCheck::HeldRefsMayPointInto(VarDef *v, const Prov &p, TypeEx
 // slice a field or an element holds is as writable as the slot's type says.
 GOOSE_IMPL Prov TypeCheck::SlotView(const Prov &p, TypeExpr *slice) {
     Prov out = p;
+    out.colidx = -1;
     out.alts.clear();
     if (slice->cq) out.writable = false;
     for (auto &a : p.alts) {
@@ -1217,6 +1218,7 @@ GOOSE_IMPL Val TypeCheck::MergeVals(const Val &a, bool areach, const Val &b, boo
     v.reusable = a.reusable & b.reusable;
     v.byteview = a.byteview || b.byteview;
     v.freshview = a.freshview || b.freshview;
+    v.colidx = (a.colidx == b.colidx) ? a.colidx : -1;
     return v;
 }
 
@@ -4626,6 +4628,11 @@ GOOSE_IMPL bool TypeCheck::CheckRefRebindRoot(Node *at, VarDef *vd, const Val &r
     }
     if (rv.freshview && !vd->ref.freshview) {
         vd->ref.freshview = true;
+        NoteFact(vd);
+        changed = true;
+    }
+    if (vd->ref.colidx >= 0 && rv.colidx != vd->ref.colidx) {
+        vd->ref.colidx = -1;
         NoteFact(vd);
         changed = true;
     }

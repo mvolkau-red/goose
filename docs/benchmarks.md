@@ -245,6 +245,18 @@ Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose
 | **`GPU_TileSort256_4M`** (4M `u32` SMEM `SharedTile` comparator network) | **5.705 ms** | **5.88 GB/s** | **735.2 M elem/s** | Zero-divergence shared-memory 256-elem bitonic tile sort (`EXACT`) |
 | **Stage 35B Track 2 DBSP `#view` + `#query` + Non-Voting `WalLearner` + `StaticShardRouter`** | **27/27 PASS** Win + WSL2 | **0% write-quorum tax** | **12/12 Z3 proved** (`0 unknown`) | Abelian group laws proved once by Z3; 0% runtime read-set tracking (`db.subscribe`); frame-aligned >64 KiB `OP_WAL_TAIL` & CRC32C `#bits` VSR wire |
 
+### 8.5 Stage 36C Measured Zero-ETL Parquet/Arrow ↔ Multi-Backend GPU (CUDA + Zero-SDK Vulkan dGPU/UMA) & Pennycook $\Phi$ Showcase *(✅ COMPLETE — `bench/gpu/parquet_gpu_showcase.goose`, 16,777,216-row ZSTD Parquet, 16 × 1M RGs, 25% zero-I/O Statistics RG pruned → 12,582,912 active rows, 100% bit-exact parity `sum=471849903962, hits=6291332` across all 8 engines incl. DuckDB 2.0.1 & PyArrow 26.0.1)*
+
+| Platform / Engine (`SELECT SUM(val), COUNT(*) WHERE val > 50000`) | **Resident Kernel / Scan** | **Effective Bandwidth** | **E2E (incl. Transfer / File)** | **Notes & Portability** |
+| --- | ---: | ---: | ---: | --- |
+| **Gfork Zero-SDK Vulkan — NVIDIA GTX 1050 Ti** (`MemoryTier.Discrete`, `gpu_bundle`) | **`0.616 ms`** | **`81.71 GB/s`** *(73.0% peak GDDR5!)* | `9.61–11.61 ms` | **3.65× faster** than 12T CPU AVX2; **4% faster** than native CUDA PTX on the same GPU! |
+| **Gfork Zero-SDK CUDA — NVIDIA GTX 1050 Ti** (`MemoryTier.Discrete`, `gpu_bundle`) | **`0.642–0.649 ms`** | **`77.53–78.39 GB/s`** | `8.94–12.45 ms` | Same single pure-Goose `gpu_bundle(k_hybrid_filter_sum_u32)` (`<=256` grid-stride blocks, 3 KB D2H) |
+| **Gfork Zero-SDK Vulkan — Intel UHD Graphics 630 UMA** (`MemoryTier.UnifiedCoherent`, `gpu_bundle`) | **`3.020–3.213 ms`** | **`15.66–16.67 GB/s`** | **`7.96–9.59 ms`** | Zero-copy UMA (`0x000f` `HOST_CACHED|HOST_COHERENT`) **beats discrete PCIe E2E by 12–23%!** |
+| **Gfork CPU AVX2 12T `par for` + Z3 `@monoid(0)`** (`gpu_hybrid::cpu_eval_morsels_u32`) | **`2.252–3.708 ms`** | **`13.58–22.35 GB/s`** | `2.25–3.71 ms` (in-RAM) | 50 ns bypass gate keeps tiny batches (`<16` UMA / `<64` Discrete morsels) strictly on CPU |
+| **Gfork Dual-GPU Concurrent** (Intel UHD 630 UMA 20% + GTX 1050 Ti CUDA 80%) | — | — | **`18.00–18.81 ms`** | Simultaneous Vulkan UMA + CUDA dGPU folded via Z3 `@monoid(0)` `agg_add_u64` (bit-exact) |
+| **External Rivals (Cold/Warm Disk Parquet → Filter → Sum)** | — | — | **DuckDB 2.0.1 `23.81–25.37 ms`** · **PyArrow 26.0.1 `47.89–51.04 ms`** | 100% bit-exact parity (`sum=471849903962, hits=6291332`); Gfork streaming `DirectIoRing` + zero-I/O Stats prune + single-thread ZSTD decode: `136–149 ms`, plus Arrow IPC V5 summary export (`818 B`, bit-exact) |
+| **Pennycook Performance Portability $\Phi(a, p, H)$** (`gpu_hybrid::pennycook_phi`, 4 live platforms) | **Application $\Phi_{\text{app}} = 0.987–0.990$** | **Architectural $\Phi_{\text{arch}} = 0.576–0.673$** | — | Harmonic mean across `{CPU AVX2, CUDA GTX 1050 Ti, Vulkan GTX 1050 Ti, Vulkan Intel UHD 630 UMA}` from **one** verified Goose kernel |
+
 ---
 
 ## 9. Reproducibility Index (All Benchmark Harnesses in `bench/`)
@@ -261,5 +273,6 @@ Built with `goose build --release --cpu=native`, measured via `stdlib/prof.goose
 | `bench/gfork_kv/` *(Stage 34B)* | `GforkKV` embedded YCSB (vs LMDB/RocksDB) & networked `memtier` (vs Valkey/Dragonfly/Garnet/NATS) | `goose run bench/gfork_kv/compare.goose` |
 | `bench/phase35a_columns_bench.goose` *(Stage 35A)* | Tier B SIMD `compact`/`sort_simd`, `@monoid` 4× ILP, 10M-row `GforkColumns` vs DuckDB 2.0.1, Parquet v2 & Arrow IPC | `goose build --release --cpu=native --lto=thin -o bench35a bench/phase35a_columns_bench.goose && ./bench35a` |
 | `bench/gpu/gpu_col_bench.goose` *(Stage 35B)* | Live GTX 1050 Ti VRAM `GpuColCache` 10M Filter+Sum / Filter+GroupBy8 + 4M WarpSort32 / TileSort256 | `goose build --release bench/gpu/gpu_col_bench.goose -o gpu_col_bench && ./gpu_col_bench` |
+| `bench/gpu/parquet_gpu_showcase.goose` *(Stage 36C)* | Zero-ETL 16.78M-row ZSTD Parquet ↔ CUDA + Zero-SDK Vulkan (GTX 1050 Ti + Intel UHD 630 UMA) + Dual-GPU + Pennycook $\Phi$ vs DuckDB/PyArrow | `goose build --release bench/gpu/parquet_gpu_showcase.goose -o pq_gpu && ./pq_gpu` |
 | `bench/twelve_dollar/run_k6_wsl.sh` *(Stage 35C)* | Quarantined 1-vCPU `$12 Server Challenge` `k6` showdown (`io_ring` v2 + `#bits` mmap SQLite B-tree/WAL + `HmacSha256Key`) | `bash bench/twelve_dollar/run_k6_wsl.sh` |
 | `bench/plb/`, `bench/plb2/`, `bench/bddicken/`, `bench/kostya*` | Upstream cross-language microbenchmarks | See individual directory `README.md` |

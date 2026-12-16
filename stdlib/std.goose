@@ -323,6 +323,7 @@ pure extern fn bits_detail::crc32_ieee_hw(init_crc: u32, data: const u8[:]) -> u
 extern fn mem_detail::copy_nt(dst: u8[:], src: const u8[:]) = "gs_copy_nt";
 extern fn atomic_detail::load_u64(p: const u64&) -> u64 = "gs_atomic_load_u64";
 extern fn atomic_detail::store_u64(p: u64&, v: u64) = "gs_atomic_store_u64";
+extern fn atomic_detail::cas_u64(p: u64&, expected: u64, desired: u64) -> u64 = "gs_atomic_cas_u64";
 
 // Hardware-accelerated Castagnoli CRC32C (3-way SSE4.2 crc32q + pclmulqdq / ARM64 / portable fallback).
 pure fn crc32c(data: const u8[:], init_crc: u32 = 0) -> u32 {

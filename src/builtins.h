@@ -119,6 +119,7 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_GPU_GLSL,         "gpu_glsl",         1,  1,   "",   "",  0,              "",            0) \
     F(B_GPU_SPIRV,        "gpu_spirv",        1,  1,   "",   "",  0,              "",            0) \
     F(B_GPU_REDUCE_PTX,   "gpu_reduce_ptx",   1,  2,   "",   "",  0,              "",            0) \
+    F(B_GPU_BUNDLE,       "gpu_bundle",       1,  2,   "",   "",  0,              "",            0) \
     F(B_CT_BAKE,          "__ct_bake",        1,  1,   "",   "",  0,              "",            0) \
     F(B_BAKED,            "__baked",          1,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_FILE,             "src_file",         0,  0,   "",   "",  0,              "",            0) \
@@ -233,6 +234,7 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_GPU_GLSL, "gpu_glsl(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `#gpu::kernel` function directly to GLSL 450 compute shader source as static `const u8[:]`." },
     { B_GPU_SPIRV, "gpu_spirv(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `#gpu::kernel` function via GLSL 450 and vendored `cute_spirv` to a portable SPIR-V/MSL/HLSL shader blob." },
     { B_GPU_REDUCE_PTX, "gpu_reduce_ptx(monoid_fn) -> const u8[:]\ngpu_reduce_ptx(monoid_fn, block_x: i64) -> const u8[:]", "Compiles a Z3-verified `@monoid(id)` pure binary combiner into a deterministic two-level shared-memory tree reduction PTX 6.0 kernel." },
+    { B_GPU_BUNDLE, "gpu_bundle(kernel_or_monoid_fn) -> const u8[:]\ngpu_bundle(monoid_fn, block_x: i64) -> const u8[:]", "Compiles a verified `#gpu::kernel` or `@monoid(id)` reducer into a single portable `GBDL` bundle containing PTX 6.0, SPIR-V/MSL/HLSL (`GSHD`), and unified host argument metadata." },
     { B_CT_BAKE, "__ct_bake(v)", "Internal: what a `#run` value's program does with the value: hands its bytes to the compiler (docs/goose_spec.md 11.4)." },
     { B_BAKED, "__baked<T>(id: i64)", "Internal: what `#run f(args)` becomes in the program being compiled: the value the run gave, as static data (docs/goose_spec.md 11.4)." },
     { B_FILE, "src_file() -> const u8[:]", "Returns the base file name of the source file containing the call as `const u8[:]` (or of the caller when evaluated as an omitted default)." },

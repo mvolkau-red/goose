@@ -1254,7 +1254,7 @@ struct ContractProver {
         }
         set<FnSpec *> gpu_req_specs;
         for (auto &rq : ast.gpu_reqs)
-            if (rq.spec && rq.kind != Ast::GpuEmitReq::REDUCE_PTX) gpu_req_specs.insert(rq.spec);
+            if (rq.spec && rq.kind != Ast::GpuEmitReq::REDUCE_PTX && !rq.is_reduce) gpu_req_specs.insert(rq.spec);
 
         auto run_spec = [&](FnSpec *sp, bool is_gpu) {
             st = State {};

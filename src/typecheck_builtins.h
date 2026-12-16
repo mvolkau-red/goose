@@ -235,23 +235,28 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
         case B_GPU_PTX:
         case B_GPU_GLSL:
         case B_GPU_SPIRV:
-        case B_GPU_REDUCE_PTX: {
+        case B_GPU_REDUCE_PTX:
+        case B_GPU_BUNDLE: {
             auto fid = Is<Ident>(args[0]);
             if (!fid) Error(args[0], cat(d.name, " expects a function name as its first argument"));
             bool is_reduce = c->builtin == B_GPU_REDUCE_PTX;
-            vector<SFunction *> matches;
+            vector<SFunction *> k_matches, m_matches;
             for (auto sf : ast.LookupFunctions(fid->name, fid->ns)) {
-                if (is_reduce) {
-                    bool has_monoid = false;
-                    for (auto &n : sf->notes)
-                        if (n.name == "monoid") has_monoid = true;
-                    if (has_monoid) matches.push_back(sf);
-                } else if (Ast::IsGpuKernel(sf)) {
-                    matches.push_back(sf);
-                }
+                if (Ast::IsGpuKernel(sf)) k_matches.push_back(sf);
+                for (auto &n : sf->notes)
+                    if (n.name == "monoid") { m_matches.push_back(sf); break; }
+            }
+            vector<SFunction *> matches;
+            if (c->builtin == B_GPU_BUNDLE) {
+                if (!k_matches.empty()) matches = std::move(k_matches);
+                else if (!m_matches.empty()) { matches = std::move(m_matches); is_reduce = true; }
+            } else {
+                matches = is_reduce ? std::move(m_matches) : std::move(k_matches);
             }
             if (matches.empty())
-                Error(args[0], is_reduce
+                Error(args[0], c->builtin == B_GPU_BUNDLE
+                    ? cat(d.name, ": `", fid->name, "` is neither a `#gpu::kernel` nor a `@monoid(id)` function")
+                    : is_reduce
                     ? cat(d.name, ": `", fid->name, "` is not a `@monoid(id)` function")
                     : cat(d.name, ": `", fid->name, "` is not annotated with `#gpu::kernel` / `#gpu_kernel`"));
             if (matches.size() > 1)
@@ -262,22 +267,26 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             Ast::GpuEmitReq req;
             req.spec = sp;
             req.call_line = c->line;
+            req.is_reduce = is_reduce;
             if (c->builtin == B_GPU_PTX) req.kind = Ast::GpuEmitReq::PTX;
             else if (c->builtin == B_GPU_GLSL) req.kind = Ast::GpuEmitReq::GLSL;
             else if (c->builtin == B_GPU_SPIRV) req.kind = Ast::GpuEmitReq::SPIRV;
+            else if (c->builtin == B_GPU_BUNDLE) req.kind = Ast::GpuEmitReq::BUNDLE;
             else req.kind = Ast::GpuEmitReq::REDUCE_PTX;
             if (is_reduce) {
                 req.block_x = 256;
                 if (args.size() >= 2) {
                     auto il = Is<IntLit>(args[1]);
                     if (!il || il->val < 32 || il->val > 1024 || (il->val & (il->val - 1)) != 0)
-                        Error(args[1], "gpu_reduce_ptx block size must be a power-of-two integer literal in 32..1024");
+                        Error(args[1], cat(d.name, " block size must be a power-of-two integer literal in 32..1024"));
                     req.block_x = (int)il->val;
                 }
             } else {
+                if (args.size() >= 2)
+                    Error(args[1], cat(d.name, ": optional block_x argument is only valid for `@monoid(id)` reducers"));
                 ast.GpuKernelConfig(sf, req.block_x, req.block_y, req.block_z, req.smem_max, req.fast_math);
             }
-            req.key = cat("gpu:", (int)req.kind, ":", sf->qname, ":", req.block_x, "x", req.block_y, "x", req.block_z);
+            req.key = cat("gpu:", (int)req.kind, ":", is_reduce ? "r:" : "k:", sf->qname, ":", req.block_x, "x", req.block_y, "x", req.block_z);
             auto &slot = ast.shaders[req.key];
             bool dup = false;
             for (auto &ex : ast.gpu_reqs) if (ex.key == req.key) { dup = true; break; }
@@ -670,6 +679,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             v.reusable = false;
             v.byteview = true;
             v.freshview = true;
+            v.colidx = -1;
             c->rettypes.push_back(v.type);
             return v;
         }

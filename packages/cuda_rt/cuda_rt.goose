@@ -31,6 +31,7 @@ extern fn stream_destroy(stream: u64) = "goose_cuda_stream_destroy";
 extern fn event_create() -> u64 = "goose_cuda_event_create";
 extern fn event_record(ev: u64, stream: u64) -> i32 = "goose_cuda_event_record";
 extern fn event_sync(ev: u64) -> i32 = "goose_cuda_event_sync";
+extern fn event_query(ev: u64) -> i32 = "goose_cuda_event_query";
 extern fn event_elapsed(start_ev: u64, end_ev: u64) -> f32 = "goose_cuda_event_elapsed";
 extern fn event_destroy(ev: u64) = "goose_cuda_event_destroy";
 

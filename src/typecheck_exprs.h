@@ -79,6 +79,7 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
                 lv.letbound = lv.fotail = lv.isvarint = lv.fromstorage = lv.isslot = false;
                 lv.throughref = false;
                 lv.reusable = 0;
+                lv.colidx = d->colidx;
                 n->exprtype = st;
                 Val cv;
                 cv.type = st;
@@ -292,6 +293,7 @@ GOOSE_IMPL void TypeCheck::ReadBackLVal(LVal &lv) {
     for (auto &a : lv.alts) a.slotread = slotread;
     lv.freshview = false;
     lv.reached = nullptr;
+    lv.colidx = -1;
     lv.intemp = false;
     lv.writable = lv.isslot ? SlotLoadWritable(lv.type, lv.writable)
                             : lv.writable && !lv.type->cq;

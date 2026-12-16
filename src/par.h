@@ -909,11 +909,22 @@ struct ParCheck {
             prop(fn->body);
         }
 
-        // 3. Walk CFG: verify write-disjointness, uniform workgroup_barrier(), and SMEM RAW/WAR barrier discipline.
-        map<VarDef *, IdxKind> written_param_kind;
-        map<VarDef *, pair<VarDef *, int64_t>> written_atomic_src;
+        // 3. Walk CFG: verify write-disjointness (per-(base, colidx) for SoA slices), uniform workgroup_barrier(), and SMEM RAW/WAR barrier discipline.
+        map<pair<VarDef *, int>, IdxKind> written_param_kind;
+        map<pair<VarDef *, int>, pair<VarDef *, int64_t>> written_atomic_src;
         set<VarDef *> smem_dirty;
         set<VarDef *> smem_xread;
+        auto soa_col_index = [&](VarDef *base, Dot *d) -> int {
+            if (!base || !base->type || base->type->kind != TY_SLICE || !base->type->sub) return -1;
+            auto st_t = base->type->sub;
+            if (st_t->kind != TY_STRUCT || !st_t->struc || !st_t->struc->st || !st_t->struc->st->issoa) return -1;
+            if (d->colidx >= 0) return d->colidx;
+            if (d->fieldidx >= 0) return d->fieldidx;
+            auto &flds = st_t->struc->st->fields;
+            for (size_t fi = 0; fi < flds.size(); fi++)
+                if (flds[fi].name == d->name) return (int)fi;
+            return -1;
+        };
         auto is_tid0_cond = [&](Node *cond) -> bool {
             auto b = Is<Binary>(cond);
             if (!b || b->op != T_EQ) return false;
@@ -923,18 +934,24 @@ struct ParCheck {
             };
             return is_t0(b->left, b->right) || is_t0(b->right, b->left);
         };
-        auto extract_store_target = [&](Node *lhs, VarDef *&base_out, Node *&idx_out, bool &is_smem_out) -> bool {
-            base_out = nullptr; idx_out = nullptr; is_smem_out = false;
-            if (auto d = Is<Dot>(lhs)) lhs = d->obj; // p[i].x = ...
-            auto ix = Is<Index>(lhs);
+        auto extract_mem_target = [&](Node *n, VarDef *&base_out, int &col_out, Node *&idx_out, bool &is_smem_out) -> bool {
+            base_out = nullptr; col_out = -1; idx_out = nullptr; is_smem_out = false;
+            Dot *outer_d = Is<Dot>(n);
+            Node *cur = outer_d ? outer_d->obj : n; // p[i].x
+            auto ix = Is<Index>(cur);
             if (!ix) return false;
             idx_out = ix->idx;
             auto obj = ix->obj;
-            if (auto d = Is<Dot>(obj)) obj = d->obj; // p.x[i] = ... or tile.data[i] = ...
+            Dot *inner_d = Is<Dot>(obj);
+            if (inner_d) obj = inner_d->obj; // p.x[i] or tile.data[i]
             auto id = Is<Ident>(obj);
             if (!id || !id->vdef) return false;
             base_out = resolve_slice_base(id->vdef);
             is_smem_out = smem_vars.count(base_out) > 0;
+            if (!is_smem_out) {
+                if (outer_d) col_out = soa_col_index(base_out, outer_d);
+                else if (inner_d) col_out = soa_col_index(base_out, inner_d);
+            }
             return true;
         };
         int div_depth = 0;
@@ -943,9 +960,10 @@ struct ParCheck {
         bool saw_varying_loop_jump = false;
         auto check_store_lval = [&](Node *lval, Line ln) {
             VarDef *base = nullptr;
+            int col = -1;
             Node *idx = nullptr;
             bool is_smem = false;
-            if (!extract_store_target(lval, base, idx, is_smem)) return;
+            if (!extract_mem_target(lval, base, col, idx, is_smem)) return;
             auto ik = classify_idx(idx);
             if (is_smem) {
                 if (!is_1d || ik != IK_TID_X) {
@@ -965,17 +983,21 @@ struct ParCheck {
                                   "`: cannot mix non-atomic store with GPU atomic ops on buffer `", base->name, "`"));
                     return;
                 }
+                pair<VarDef *, int> key { base, col };
                 bool slot_ok = false;
                 pair<VarDef *, int64_t> asrc { nullptr, -1 };
                 if (ik == IK_ATOMIC_SLOT && extract_atomic_slot_src(idx, asrc)) {
                     bool tainted = tainted_atomic_bufs.count(asrc.first) > 0 ||
                                    tainted_atomic_slots.count(asrc) > 0;
                     if (!tainted) {
-                        auto ait = written_atomic_src.find(base);
-                        if (ait == written_atomic_src.end()) {
-                            written_atomic_src[base] = asrc;
-                            slot_ok = true;
-                        } else if (ait->second == asrc) {
+                        bool conflict = false;
+                        for (auto &[wk, wasrc] : written_atomic_src) {
+                            if (wk.first != base) continue;
+                            bool overlaps = (wk.second == col) || (wk.second == -1) || (col == -1);
+                            if (overlaps && wasrc != asrc) { conflict = true; break; }
+                        }
+                        if (!conflict) {
+                            written_atomic_src[key] = asrc;
                             slot_ok = true;
                         }
                     }
@@ -988,13 +1010,16 @@ struct ParCheck {
                                   "` must use thread-unique index (`gid_x` in 1D, `gid_y * width + gid_x` in 2D, `bid_x` under `tid_x == 0`, or a single clean `atomic_add_u32(counter, const_slot, 1)` allocator)"));
                     return;
                 }
-                auto it = written_param_kind.find(base);
-                if (it != written_param_kind.end() && it->second != ik) {
-                    Error(ln, cat("#gpu::kernel `", fn->sf->qname,
-                                  "`: output buffer `", base->name, "` cannot mix different thread index kinds"));
-                    return;
+                for (auto &[wk, wkind] : written_param_kind) {
+                    if (wk.first != base) continue;
+                    bool overlaps = (wk.second == col) || (wk.second == -1) || (col == -1);
+                    if (overlaps && wkind != ik) {
+                        Error(ln, cat("#gpu::kernel `", fn->sf->qname,
+                                      "`: output buffer `", base->name, "` cannot mix different thread index kinds"));
+                        return;
+                    }
                 }
-                written_param_kind[base] = ik;
+                written_param_kind[key] = ik;
             }
         };
         auto subtree_has_barrier = [&](Node *root) -> bool {
@@ -1354,8 +1379,31 @@ struct ParCheck {
         walk_cfg(fn->body);
         if (bad) return;
 
-        // 4. Verify no written output buffer is read at a non-self index (prevents RAW/WAR races).
+        // 4. Verify no written output buffer (or written SoA column) is read at a non-self index (prevents RAW/WAR races).
         int r_tid0 = 0;
+        auto check_param_read = [&](VarDef *base, int col, Node *idx, Line ln) {
+            if (!base || !param_set.count(base)) return;
+            if (atomic_params.count(base)) {
+                Error(ln, cat("#gpu::kernel `", fn->sf->qname,
+                              "`: buffer `", base->name,
+                              "` uses GPU atomics; read it via `gpu::atomic_load_u64` / atomic intrinsics"));
+                return;
+            }
+            for (auto &[wk, wkind] : written_param_kind) {
+                if (wk.first != base) continue;
+                bool overlaps = (wk.second == col) || (wk.second == -1) || (col == -1);
+                if (!overlaps) continue;
+                auto rk = classify_idx(idx);
+                bool ok_read = (wkind != IK_ATOMIC_SLOT) && (rk == wkind) &&
+                               (wkind != IK_BID_X || r_tid0 > 0);
+                if (!ok_read) {
+                    Error(ln, cat("#gpu::kernel `", fn->sf->qname,
+                                  "`: output buffer `", base->name,
+                                  "` is written by the kernel and may only be read at the thread's own index"));
+                    return;
+                }
+            }
+        };
         function<void(Node *)> check_reads = [&](Node *n) {
             if (!n || bad) return;
             if (auto ie = Is<IfExpr>(n)) {
@@ -1381,29 +1429,18 @@ struct ParCheck {
                 if (auto ix = Is<Index>(lv)) check_reads(ix->idx);
                 return;
             }
+            if (auto d = Is<Dot>(n); d && d->IsField() && Is<Index>(d->obj)) {
+                VarDef *base = nullptr; int col = -1; Node *idx = nullptr; bool is_smem = false;
+                if (extract_mem_target(d, base, col, idx, is_smem) && !is_smem) {
+                    check_param_read(base, col, idx, d->line);
+                    check_reads(idx);
+                    return;
+                }
+            }
             if (auto ix = Is<Index>(n)) {
-                auto obj = ix->obj;
-                if (auto d = Is<Dot>(obj)) obj = d->obj;
-                if (auto id = Is<Ident>(obj); id && id->vdef) {
-                    auto base = resolve_slice_base(id->vdef);
-                    if (atomic_params.count(base)) {
-                        Error(ix->line, cat("#gpu::kernel `", fn->sf->qname,
-                                            "`: buffer `", base->name,
-                                            "` uses GPU atomics; read it via `gpu::atomic_load_u64` / atomic intrinsics"));
-                        return;
-                    }
-                    auto it = written_param_kind.find(base);
-                    if (it != written_param_kind.end()) {
-                        auto rk = classify_idx(ix->idx);
-                        bool ok_read = (it->second != IK_ATOMIC_SLOT) && (rk == it->second) &&
-                                       (it->second != IK_BID_X || r_tid0 > 0);
-                        if (!ok_read) {
-                            Error(ix->line, cat("#gpu::kernel `", fn->sf->qname,
-                                                "`: output buffer `", base->name,
-                                                "` is written by the kernel and may only be read at the thread's own index"));
-                            return;
-                        }
-                    }
+                VarDef *base = nullptr; int col = -1; Node *idx = nullptr; bool is_smem = false;
+                if (extract_mem_target(ix, base, col, idx, is_smem) && !is_smem) {
+                    check_param_read(base, col, idx, ix->line);
                 }
             }
             RunChildren(n, check_reads);

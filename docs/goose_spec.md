@@ -5410,6 +5410,7 @@ The language's own functions:
 | `embed_file(path) -> const u8[:]` | the bytes of a file, read when the program is compiled, as a view of static data; `path` is a string literal (or a `let`/`const` global holding one), relative to the file with the call; each distinct file is read once |
 | `gpu_ptx(kernel_fn) -> const u8[:]`, `gpu_glsl(kernel_fn) -> const u8[:]`, `gpu_spirv(kernel_fn) -> const u8[:]` | compile-time PTX 6.0, GLSL 450, or SPIR-V emission for a proven `abortfree` `#gpu::kernel` function |
 | `gpu_reduce_ptx(monoid_fn) -> const u8[:]`, `gpu_reduce_ptx(monoid_fn, block_x: i64) -> const u8[:]` | compile-time PTX 6.0 two-level shared-memory tree reduction for a Z3-verified `@monoid(id)` combiner |
+| `gpu_bundle(kernel_or_monoid_fn) -> const u8[:]`, `gpu_bundle(monoid_fn, block_x: i64) -> const u8[:]` | compile-time portable `GBDL` GPU bundle carrying PTX 6.0, SPIR-V/MSL/HLSL (`GSHD`), and unified host argument metadata |
 | `src_file() -> const u8[:]` | the base name of the file that contains the call, a view of static data. In a default, the call that left the argument out (`docs/design/call_location.md`) |
 | `src_line() -> i64` | the 1-based line of that same call |
 

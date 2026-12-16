@@ -673,6 +673,7 @@ GOOSE_IMPL Val Dot::Check(TypeCheck &tc, TypeExpr *) {
             v.SetProv(ov);
             v.writable = w;
             v.reusable = false;
+            v.colidx = this->colidx;
             return v;
         }
     }

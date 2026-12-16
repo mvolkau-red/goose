@@ -138,21 +138,22 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
         }
     }
 
-    // Verify every `gpu_reduce_ptx` request has a Z3-verified `@monoid(id)` combiner + abortfree body.
+    // Verify every `gpu_reduce_ptx` / `gpu_bundle(monoid)` request has a Z3-verified `@monoid(id)` combiner + abortfree body.
     for (auto &rq : ast.gpu_reqs) {
-        if (rq.kind != Ast::GpuEmitReq::REDUCE_PTX) continue;
+        if (rq.kind != Ast::GpuEmitReq::REDUCE_PTX && !rq.is_reduce) continue;
+        const char *bname = rq.kind == Ast::GpuEmitReq::BUNDLE ? "gpu_bundle" : "gpu_reduce_ptx";
         ast.gpu_kernels_total++;
         if (!ast.proved_monoids.count(rq.spec)) {
             ast.gpu_kernels_failed++;
-            report_fail(rq.call_line, cat("gpu_reduce_ptx(`", rq.spec->sf->qname,
+            report_fail(rq.call_line, cat(bname, "(`", rq.spec->sf->qname,
                                           "`): combiner `@monoid` law was not proved by Z3 (run without --no-z3 and ensure associativity + identity hold)"));
-        } else if (check_body_abortfree(rq.spec, "gpu_reduce_ptx") > 0) {
+        } else if (check_body_abortfree(rq.spec, bname) > 0) {
             ast.gpu_kernels_failed++;
         } else {
             ast.gpu_kernels_proved++;
             ast.gpu_verdict_items.push_back({ rq.call_line.fileidx, rq.call_line.line, rq.call_line.col,
                                               "goose/gpu/proved", "note",
-                                              cat("gpu_reduce_ptx `", rq.spec->sf->qname, "` proved @monoid associative + identity") });
+                                              cat(bname, " `", rq.spec->sf->qname, "` proved @monoid associative + identity") });
         }
     }
 }
@@ -165,6 +166,91 @@ inline bool IsGpuCall(const Call *c, const char *leaf) {
 
 inline bool IsMathCall(const Call *c, const char *leaf) {
     return c && c->spec && c->spec->sf && c->spec->sf->ns == "math" && c->spec->sf->name == leaf;
+}
+
+// Stage 36C: Post-Opt dead-column pruning — collect referenced column indices per SoA slice param.
+// If a whole-row `p[i]` reference appears (col == -1), marks all columns live.
+inline map<VarDef *, set<int>> CollectGpuUsedCols(FnSpec *fn) {
+    map<VarDef *, set<int>> used;
+    if (!fn || !fn->body) return used;
+    set<VarDef *> soa_params;
+    for (auto p : fn->params) {
+        if (p && p->type && p->type->kind == TY_SLICE && p->type->sub &&
+            p->type->sub->kind == TY_STRUCT && p->type->sub->struc &&
+            p->type->sub->struc->st && p->type->sub->struc->st->issoa && p->type->sub->struc->inst)
+            soa_params.insert(p);
+    }
+    if (soa_params.empty()) return used;
+    map<VarDef *, VarDef *> alias;
+    auto resolve = [&](VarDef *v) -> VarDef * {
+        int hops = 0;
+        while (v && hops++ < 32) {
+            auto it = alias.find(v);
+            if (it == alias.end()) break;
+            v = it->second;
+        }
+        return v;
+    };
+    auto col_idx = [&](VarDef *base, Dot *d) -> int {
+        auto si = base->type->sub->struc->inst;
+        if (d->colidx >= 0 && d->colidx < (int)si->st->fields.size()) return d->colidx;
+        if (d->fieldidx >= 0 && d->fieldidx < (int)si->st->fields.size()) return d->fieldidx;
+        for (size_t fi = 0; fi < si->st->fields.size(); fi++)
+            if (si->st->fields[fi].name == d->name) return (int)fi;
+        return -1;
+    };
+    auto mark_all = [&](VarDef *base) {
+        auto si = base->type->sub->struc->inst;
+        for (size_t fi = 0; fi < si->st->fields.size(); fi++) used[base].insert((int)fi);
+    };
+    function<void(Node *)> walk = [&](Node *n) {
+        if (!n) return;
+        if (auto vd = Is<VarDecl>(n)) {
+            for (size_t i = 0; i < vd->defs.size(); i++) {
+                if (i < vd->inits.size() && vd->inits[i]) {
+                    if (auto id = Is<Ident>(vd->inits[i]); id && id->vdef &&
+                        vd->defs[i]->type && vd->defs[i]->type->kind == TY_SLICE) {
+                        alias[vd->defs[i]] = resolve(id->vdef);
+                        continue;
+                    }
+                    walk(vd->inits[i]);
+                }
+            }
+            return;
+        }
+        if (auto d = Is<Dot>(n); d && d->name != "len") {
+            if (auto ix = Is<Index>(d->obj)) {
+                if (auto id = Is<Ident>(ix->obj); id && id->vdef) {
+                    auto b = resolve(id->vdef);
+                    if (soa_params.count(b)) {
+                        int c = col_idx(b, d);
+                        if (c >= 0) used[b].insert(c);
+                        else mark_all(b);
+                        walk(ix->idx);
+                        return;
+                    }
+                }
+            }
+            if (auto id = Is<Ident>(d->obj); id && id->vdef) {
+                auto b = resolve(id->vdef);
+                if (soa_params.count(b)) {
+                    int c = col_idx(b, d);
+                    if (c >= 0) used[b].insert(c);
+                    else mark_all(b);
+                    return;
+                }
+            }
+        }
+        if (auto ix = Is<Index>(n)) {
+            if (auto id = Is<Ident>(ix->obj); id && id->vdef) {
+                auto b = resolve(id->vdef);
+                if (soa_params.count(b)) mark_all(b);
+            }
+        }
+        RunChildren(n, walk);
+    };
+    walk(fn->body);
+    return used;
 }
 
 inline bool IsFloat32(const TypeExpr *t) { return t && t->kind == TY_FLT; }
@@ -1469,6 +1555,7 @@ struct PtxEmitter {
             if (!params_src.empty()) params_src += ",\n";
             Append(params_src, "    ", decl);
         };
+        auto used_cols = CollectGpuUsedCols(fn);
         for (size_t i = 0; i < fn->params.size(); i++) {
             auto p = fn->params[i];
             auto t = p->type;
@@ -1478,7 +1565,9 @@ struct PtxEmitter {
                 if (t->sub->kind == TY_STRUCT && t->sub->struc->st->issoa && t->sub->struc->inst) {
                     sparam.is_soa = true;
                     auto si = t->sub->struc->inst;
+                    auto ucit = used_cols.find(p);
                     for (size_t fi = 0; fi < si->st->fields.size(); fi++) {
+                        if (ucit == used_cols.end() || !ucit->second.count((int)fi)) continue;
                         auto fnm = string(si->st->fields[fi].name);
                         auto pn = cat("p_", p->name, "_col_", fnm);
                         add_param(cat(".param .u64 ", pn));
@@ -1677,21 +1766,44 @@ struct PtxEmitter {
 
 // ------------------------------------------------------------------
 // Direct GLSL 450 Compute Emitter (piped into cute_spirv for SPIR-V/MSL/HLSL)
+// Stage 36C: 32-bit atomics w/ statement-level result hoisting, workgroup-shared
+// warp_alloc_u32 (0 subgroup extensions), unit enums, slice aliases, MatchExpr,
+// EarlyBlock/InlineBlock, helper functions, dead-column pruning, and @monoid reduce.
 // ------------------------------------------------------------------
 struct GlslEmitter {
     Ast &ast;
     string out;
+    string stmt_pre;
     int ind = 1;
     bool bad = false;
+    bool quiet = false;
+    bool uses_warp_alloc = false;
+    bool in_cond_rhs = false;
     int nsmem = 0;
     int ntmp = 0;
+    int cur_bx = 1, cur_by = 1;
+    enum ScopeKind { SK_LOOP, SK_EARLY, SK_PM, SK_INLINE };
+    vector<ScopeKind> scope_stack;
+    string cur_ret_ty;
     map<VarDef *, pair<string, int64_t>> smem_info; // VarDef -> (unique glsl sym, count)
+    map<VarDef *, string> slice_alias;              // slice local alias -> base GLSL ident
+    map<VarDef *, string> var_names;                // VarDef -> unique GLSL identifier (handles shadowing & InlineBlock)
+    set<string> used_var_names;
+    map<FnSpec *, string> helper_syms;              // reachable pure helper -> GLSL fn name
+    vector<FnSpec *> helper_order;
+    struct EbScope {
+        string var; string ty; bool has_val = false;
+        int target_depth = 0; bool pm_block = false; FnSpec *spec = nullptr;
+    };
+    vector<EbScope> eb_scopes;
+    vector<EbScope> ib_scopes;
 
-    explicit GlslEmitter(Ast &_ast) : ast(_ast) {}
+    explicit GlslEmitter(Ast &_ast, bool _quiet = false) : ast(_ast), quiet(_quiet) {}
 
     void Fail(Line at, const string &msg) {
         if (bad) return;
         bad = true;
+        if (quiet) return;
         Diagnostic d;
         d.where = LocOf(at);
         d.message = msg;
@@ -1709,23 +1821,61 @@ struct GlslEmitter {
         if (!t) return "uint";
         if (t->kind == TY_FLT) return "float";
         if (t->kind == TY_BOOL) return "bool";
+        if (Ast::IsGpuUnitEnum(t)) return "uint";
         if (t->kind == TY_INT && (t->intstorage == IS_I32 || t->intstorage == IS_I64 || t->intstorage == IS_I8 || t->intstorage == IS_I16))
             return "int";
         return "uint";
     }
 
+    static string ZeroLit(const string &dt) {
+        if (dt == "float") return "0.0";
+        if (dt == "bool") return "false";
+        if (dt == "int") return "0";
+        return "0u";
+    }
+
     static string GlslId(string_view nm) { return cat("g_", nm); }
-    void Indent() { for (int i = 0; i < ind; i++) out += "    "; }
+    string VarName(VarDef *vd) {
+        if (!vd) return "_v";
+        if (auto it = var_names.find(vd); it != var_names.end()) return it->second;
+        string base = GlslId(vd->name);
+        string nm = base;
+        int suf = 2;
+        while (used_var_names.count(nm)) nm = cat(base, "_", suf++);
+        used_var_names.insert(nm);
+        var_names[vd] = nm;
+        return nm;
+    }
+    void IndentTo(string &dst) const { for (int i = 0; i < ind; i++) dst += "    "; }
+    void Indent() { IndentTo(out); }
+    void FlushPre() {
+        if (!stmt_pre.empty()) {
+            out += stmt_pre;
+            stmt_pre.clear();
+        }
+    }
+
+    string ResolveSliceName(Node *n) {
+        if (auto id = Is<Ident>(n); id && id->vdef) {
+            if (auto it = slice_alias.find(id->vdef); it != slice_alias.end()) return it->second;
+            return GlslId(id->name);
+        }
+        return "";
+    }
 
     string ExprTy(const Node *n) {
         if (!n) return "uint";
         if (auto c = Is<Call>(n)) {
             if (IsGpuCall(c, "gid_x") || IsGpuCall(c, "gid_y") || IsGpuCall(c, "tid_x") ||
                 IsGpuCall(c, "tid_y") || IsGpuCall(c, "bid_x") || IsGpuCall(c, "bid_y") ||
-                IsGpuCall(c, "bdim_x") || IsGpuCall(c, "bdim_y") || c->builtin == B_LEN)
+                IsGpuCall(c, "bdim_x") || IsGpuCall(c, "bdim_y") || IsGpuCall(c, "popcount_u32") ||
+                IsGpuCall(c, "atomic_add_u32") || IsGpuCall(c, "atomic_or_u32") ||
+                IsGpuCall(c, "atomic_cas_u32") || IsGpuCall(c, "warp_alloc_u32") || c->builtin == B_LEN)
                 return "uint";
+            if (c->spec && !c->spec->rets.empty()) return GlslTy(c->spec->rets[0]);
         }
         if (auto d = Is<Dot>(n)) {
+            if (d->variantconst && d->einst) return "uint";
             if (d->name == "len") return "uint";
             if (d->IsField()) {
                 auto ot = d->obj ? d->obj->exprtype : nullptr;
@@ -1767,8 +1917,144 @@ struct GlslEmitter {
             res = cat((uint32_t)sit->second.second, "u");
             return true;
         }
-        res = cat(GlslId(id->name), "_len");
+        auto sn = ResolveSliceName(id);
+        res = cat(sn.empty() ? GlslId(id->name) : sn, "_len");
         return true;
+    }
+
+    string MatchPatCond(const MatchArm &arm, const string &svar, const string &sty, SEnum *sen) {
+        if (arm.pat.kind == P_WILDCARD) return "true";
+        string cond;
+        auto add_or = [&](const string &q) {
+            if (cond.empty()) cond = q;
+            else cond = cat("(", cond, " || ", q, ")");
+        };
+        if (!arm.variants.empty() && sen) {
+            for (auto v : arm.variants) {
+                auto vi = (uint32_t)sen->VariantIndex(v);
+                add_or(cat("(", svar, " == ", vi, "u)"));
+            }
+            return cond.empty() ? "false" : cond;
+        }
+        if (!arm.ranges.empty()) {
+            bool is_int = (sty == "int");
+            auto lit = [&](int64_t val) -> string {
+                return is_int ? cat((int32_t)val) : cat((uint32_t)val, "u");
+            };
+            for (auto &rng : arm.ranges) {
+                if (rng.lo == rng.hi) add_or(cat("(", svar, " == ", lit(rng.lo), ")"));
+                else add_or(cat("(", svar, " >= ", lit(rng.lo), " && ", svar, " <= ", lit(rng.hi), ")"));
+            }
+            return cond.empty() ? "false" : cond;
+        }
+        return "";
+    }
+
+    // Unified block emitter with optional tail value sink (assign to `assign_var` or `return`).
+    static bool IsValueTail(Node *t) {
+        return t && t->exprtype && t->exprtype->kind != TY_VOID &&
+               !Is<Return>(t) && !Is<Break>(t) && !Is<Continue>(t);
+    }
+
+    void EmitBlockWithSink(Block *b, const string *assign_var, const string *assign_ty, const string *ret_ty = nullptr) {
+        if (!b || bad) return;
+        for (auto st : b->stmts) Stmt(st);
+        if (b->tail) {
+            if (assign_var && assign_ty && IsValueTail(b->tail)) {
+                auto tv = Expr(b->tail);
+                if (ExprTy(b->tail) != *assign_ty) tv = cat(*assign_ty, "(", tv, ")");
+                FlushPre(); Indent(); Append(out, *assign_var, " = ", tv, ";\n");
+            } else if (ret_ty && *ret_ty != "void" && IsValueTail(b->tail)) {
+                auto tv = Expr(b->tail);
+                if (ExprTy(b->tail) != *ret_ty) tv = cat(*ret_ty, "(", tv, ")");
+                FlushPre(); Indent(); Append(out, "return ", tv, ";\n");
+            } else {
+                Stmt(b->tail);
+            }
+        }
+        FlushPre();
+    }
+
+    // Emit a statement/block into a temporary string so hoisted expressions can flush into `stmt_pre`.
+    string CaptureBlock(Block *b, const string *assign_var = nullptr, const string *assign_ty = nullptr) {
+        string saved_out = std::move(out);
+        string saved_pre = std::move(stmt_pre);
+        out.clear(); stmt_pre.clear();
+        EmitBlockWithSink(b, assign_var, assign_ty);
+        string captured = std::move(out);
+        out = std::move(saved_out);
+        stmt_pre = std::move(saved_pre);
+        return captured;
+    }
+
+    string EmitMatchTo(MatchExpr *me, const string *dst_var, const string *dst_ty) {
+        if (me->lowered) {
+            if (dst_var && dst_ty && IsValueTail(me->lowered)) {
+                auto v = Expr(me->lowered);
+                if (ExprTy(me->lowered) != *dst_ty) v = cat(*dst_ty, "(", v, ")");
+                string r;
+                if (!stmt_pre.empty()) { r += stmt_pre; stmt_pre.clear(); }
+                IndentTo(r); Append(r, *dst_var, " = ", v, ";\n");
+                return r;
+            }
+            string saved_out = std::move(out); out.clear();
+            Stmt(me->lowered); FlushPre();
+            string r = std::move(out); out = std::move(saved_out); return r;
+        }
+        auto sv = Expr(me->scrutinee);
+        auto sty = ExprTy(me->scrutinee);
+        if (sty == "bool") { sv = cat("uint(", sv, ")"); sty = "uint"; }
+        auto st = me->scrutinee->exprtype;
+        SEnum *sen = (st && st->kind == TY_ENUM && st->enu) ? st->enu->en : nullptr;
+        auto svar = cat("_ms_", ntmp++);
+        string code;
+        if (!stmt_pre.empty()) { code += stmt_pre; stmt_pre.clear(); }
+        IndentTo(code);
+        Append(code, sty, " ", svar, " = ", sv, ";\n");
+        bool first = true;
+        for (size_t ai = 0; ai < me->arms.size(); ai++) {
+            auto &arm = me->arms[ai];
+            auto cond = MatchPatCond(arm, svar, sty, sen);
+            if (cond.empty()) {
+                Fail(me->line, "gpu_glsl: unsupported match pattern");
+                return "";
+            }
+            bool unguarded_wild = (arm.pat.kind == P_WILDCARD && !arm.guard);
+            if (arm.guard) {
+                bool prev_cr = in_cond_rhs; in_cond_rhs = true;
+                auto gs = Expr(arm.guard);
+                in_cond_rhs = prev_cr;
+                cond = (arm.pat.kind == P_WILDCARD) ? gs : cat("(", cond, " && (", gs, "))");
+            }
+            IndentTo(code);
+            if (unguarded_wild && !first) {
+                code += "else {\n";
+            } else {
+                Append(code, first ? "if (" : "else if (", cond, ") {\n");
+            }
+            first = false;
+            ind++;
+            if (auto b = Is<Block>(arm.body)) {
+                code += CaptureBlock(b, dst_var, dst_ty);
+            } else if (dst_var && dst_ty && IsValueTail(arm.body)) {
+                string saved_pre = std::move(stmt_pre); stmt_pre.clear();
+                auto tv = Expr(arm.body);
+                if (ExprTy(arm.body) != *dst_ty) tv = cat(*dst_ty, "(", tv, ")");
+                if (!stmt_pre.empty()) { code += stmt_pre; stmt_pre.clear(); }
+                stmt_pre = std::move(saved_pre);
+                IndentTo(code);
+                Append(code, *dst_var, " = ", tv, ";\n");
+            } else {
+                string saved_out = std::move(out); out.clear();
+                Stmt(arm.body); FlushPre();
+                code += out; out = std::move(saved_out);
+            }
+            ind--;
+            IndentTo(code);
+            code += "}\n";
+            if (unguarded_wild) break;
+        }
+        return code;
     }
 
     string Expr(Node *n) {
@@ -1814,7 +2100,9 @@ struct GlslEmitter {
                 }
                 return gt == "uint" ? cat((uint32_t)id->vdef->constval, "u") : cat((int32_t)id->vdef->constval);
             }
-            return GlslId(id->name);
+            auto sn = ResolveSliceName(id);
+            if (!sn.empty() && id->vdef && slice_alias.count(id->vdef)) return sn;
+            return id->vdef ? VarName(id->vdef) : GlslId(id->name);
         }
         if (auto ca = Is<AsCast>(n)) {
             auto ct = ca->totype ? ca->totype : ca->exprtype;
@@ -1832,11 +2120,13 @@ struct GlslEmitter {
             return inner;
         }
         if (auto d = Is<Dot>(n)) {
+            if (d->variantconst && d->einst)
+                return cat((uint32_t)d->einst->en->VariantIndex(d->variantconst), "u");
             string lres;
             if (d->name == "len" && TryLenExpr(d->obj, lres)) return lres;
             if (auto ix = Is<Index>(d->obj)) {
-                if (auto id = Is<Ident>(ix->obj))
-                    return cat(GlslId(id->name), "_col_", d->name, "[", Expr(ix->idx), "]");
+                auto sn = ResolveSliceName(ix->obj);
+                if (!sn.empty()) return cat(sn, "_col_", d->name, "[", Expr(ix->idx), "]");
             }
             Fail(n->line, cat("gpu_glsl: unsupported field access `.", d->name, "`"));
             return "0u";
@@ -1846,7 +2136,8 @@ struct GlslEmitter {
                 if (auto id = Is<Ident>(d->obj); id && id->vdef) {
                     if (auto sit = smem_info.find(id->vdef); sit != smem_info.end())
                         return cat(sit->second.first, "[", Expr(ix->idx), "]");
-                    return cat(GlslId(id->name), "_col_", d->name, "[", Expr(ix->idx), "]");
+                    auto sn = ResolveSliceName(id);
+                    return cat(sn.empty() ? GlslId(id->name) : sn, "_col_", d->name, "[", Expr(ix->idx), "]");
                 }
             }
             return cat(Expr(ix->obj), "[", Expr(ix->idx), "]");
@@ -1856,7 +2147,11 @@ struct GlslEmitter {
             return cat("(", op, Expr(u->child), ")");
         }
         if (auto b = Is<Binary>(n)) {
-            auto ls = Expr(b->left), rs = Expr(b->right);
+            auto ls = Expr(b->left);
+            bool prev_cr = in_cond_rhs;
+            if (b->op == T_ANDAND || b->op == T_OROR) in_cond_rhs = true;
+            auto rs = Expr(b->right);
+            in_cond_rhs = prev_cr;
             auto lt = ExprTy(b->left), rt = ExprTy(b->right);
             if (b->op == T_SHL || b->op == T_SHR) {
                 return cat("(", ls, b->op == T_SHL ? " << " : " >> ", "(uint(", rs, ") & 31u))");
@@ -1882,17 +2177,86 @@ struct GlslEmitter {
             return cat("(", ls, " ", op, " ", rs, ")");
         }
         if (auto ie = Is<IfExpr>(n); ie && ie->exprtype && ie->exprtype->kind != TY_VOID && ie->elseb) {
+            if (ie->lowered) return Expr(ie->lowered);
             auto eb = Is<Block>(ie->elseb);
+            auto rt = GlslTy(ie->exprtype);
+            if (!in_cond_rhs) {
+                auto tmp = cat("_ifv_", ntmp++);
+                auto cond_s = Expr(ie->cond);
+                IndentTo(stmt_pre); Append(stmt_pre, rt, " ", tmp, " = ", ZeroLit(rt), ";\n");
+                IndentTo(stmt_pre); Append(stmt_pre, "if (", cond_s, ") {\n");
+                ind++; stmt_pre += CaptureBlock(ie->thenb, &tmp, &rt); ind--;
+                IndentTo(stmt_pre); stmt_pre += "} else {\n";
+                ind++;
+                if (eb) {
+                    stmt_pre += CaptureBlock(eb, &tmp, &rt);
+                } else {
+                    string sp = std::move(stmt_pre); stmt_pre.clear();
+                    auto ev = Expr(ie->elseb);
+                    if (ExprTy(ie->elseb) != rt) ev = cat(rt, "(", ev, ")");
+                    string sub_pre = std::move(stmt_pre); stmt_pre = std::move(sp);
+                    stmt_pre += sub_pre;
+                    IndentTo(stmt_pre); Append(stmt_pre, tmp, " = ", ev, ";\n");
+                }
+                ind--;
+                IndentTo(stmt_pre); stmt_pre += "}\n";
+                return tmp;
+            }
             if (!ie->thenb->stmts.empty() || !ie->thenb->tail || (eb && (!eb->stmts.empty() || !eb->tail))) {
-                Fail(n->line, "gpu_glsl: value `if` expression with inner statements is not supported");
+                Fail(n->line, "gpu_glsl: block if-expr inside short-circuit RHS");
                 return "0u";
             }
-            auto rt = GlslTy(ie->exprtype);
             auto tn = ie->thenb->tail, en = eb ? eb->tail : ie->elseb;
             auto ts = Expr(tn), es = Expr(en);
             if (ExprTy(tn) != rt) ts = cat(rt, "(", ts, ")");
             if (ExprTy(en) != rt) es = cat(rt, "(", es, ")");
             return cat("(", Expr(ie->cond), " ? ", ts, " : ", es, ")");
+        }
+        if (auto me = Is<MatchExpr>(n)) {
+            if (in_cond_rhs) { Fail(n->line, "gpu_glsl: match expression inside short-circuit RHS"); return "0u"; }
+            if (me->lowered) return Expr(me->lowered);
+            auto rt = GlslTy(me->exprtype);
+            auto tmp = cat("_mv_", ntmp++);
+            IndentTo(stmt_pre); Append(stmt_pre, rt, " ", tmp, " = ", ZeroLit(rt), ";\n");
+            stmt_pre += EmitMatchTo(me, &tmp, &rt);
+            return tmp;
+        }
+        if (auto eb = Is<EarlyBlock>(n)) {
+            if (in_cond_rhs) { Fail(n->line, "gpu_glsl: early block inside short-circuit RHS"); return "0u"; }
+            bool has_val = eb->exprtype && eb->exprtype->kind != TY_VOID;
+            auto rt = has_val ? GlslTy(eb->exprtype) : string("uint");
+            auto tmp = has_val ? cat("_ebv_", ntmp++) : string("");
+            auto lp = cat("_ebl_", ntmp++);
+            if (has_val) { IndentTo(stmt_pre); Append(stmt_pre, rt, " ", tmp, " = ", ZeroLit(rt), ";\n"); }
+            IndentTo(stmt_pre); Append(stmt_pre, "for (int ", lp, " = 0; ", lp, " < 1; ", lp, "++) {\n");
+            scope_stack.push_back(eb->pm_block ? SK_PM : SK_EARLY);
+            eb_scopes.push_back({ tmp, rt, has_val, (int)scope_stack.size(), eb->pm_block, nullptr });
+            ind++;
+            stmt_pre += CaptureBlock(eb->body, has_val ? &tmp : nullptr, has_val ? &rt : nullptr);
+            ind--;
+            eb_scopes.pop_back();
+            scope_stack.pop_back();
+            IndentTo(stmt_pre); stmt_pre += "}\n";
+            return has_val ? tmp : "0u";
+        }
+        if (auto ib = Is<InlineBlock>(n)) {
+            if (in_cond_rhs) { Fail(n->line, "gpu_glsl: inline block inside short-circuit RHS"); return "0u"; }
+            if (!ib->body) return "0u";
+            bool has_val = ib->exprtype && ib->exprtype->kind != TY_VOID;
+            auto rt = has_val ? GlslTy(ib->exprtype) : string("uint");
+            auto tmp = has_val ? cat("_ibv_", ntmp++) : string("");
+            auto lp = cat("_ibl_", ntmp++);
+            if (has_val) { IndentTo(stmt_pre); Append(stmt_pre, rt, " ", tmp, " = ", ZeroLit(rt), ";\n"); }
+            IndentTo(stmt_pre); Append(stmt_pre, "for (int ", lp, " = 0; ", lp, " < 1; ", lp, "++) {\n");
+            scope_stack.push_back(SK_INLINE);
+            ib_scopes.push_back({ tmp, rt, has_val, (int)scope_stack.size(), false, ib->spec });
+            ind++;
+            stmt_pre += CaptureBlock(ib->body, has_val ? &tmp : nullptr, has_val ? &rt : nullptr);
+            ind--;
+            ib_scopes.pop_back();
+            scope_stack.pop_back();
+            IndentTo(stmt_pre); stmt_pre += "}\n";
+            return has_val ? tmp : "0u";
         }
         if (auto c = Is<Call>(n)) {
             if (IsGpuCall(c, "gid_x")) return "gl_GlobalInvocationID.x";
@@ -1901,11 +2265,62 @@ struct GlslEmitter {
             if (IsGpuCall(c, "tid_y")) return "gl_LocalInvocationID.y";
             if (IsGpuCall(c, "bid_x")) return "gl_WorkGroupID.x";
             if (IsGpuCall(c, "bid_y")) return "gl_WorkGroupID.y";
-            if (IsGpuCall(c, "bdim_x")) return "gl_WorkGroupSize.x";
-            if (IsGpuCall(c, "bdim_y")) return "gl_WorkGroupSize.y";
+            if (IsGpuCall(c, "bdim_x")) return cat((uint32_t)cur_bx, "u");
+            if (IsGpuCall(c, "bdim_y")) return cat((uint32_t)cur_by, "u");
             if (IsGpuCall(c, "workgroup_barrier")) return "memoryBarrierShared(); barrier()";
             if (IsGpuCall(c, "popcount_u32") && c->args.size() == 1)
                 return cat("uint(bitCount(uint(", Expr(c->args[0]), ")))");
+            // Statement-level hoisted 32-bit atomics (100% cute_spirv SPIR-V + HLSL + MSL safe).
+            if ((IsGpuCall(c, "atomic_add_u32") || IsGpuCall(c, "atomic_or_u32")) && c->args.size() == 3) {
+                if (in_cond_rhs) { Fail(n->line, "gpu_glsl: GPU atomic inside short-circuit RHS is not supported"); return "0u"; }
+                auto buf = Expr(c->args[0]);
+                auto idx = Expr(c->args[1]);
+                auto val = Expr(c->args[2]);
+                auto tmp = cat("_at_", ntmp++);
+                const char *fnm = IsGpuCall(c, "atomic_add_u32") ? "atomicAdd" : "atomicOr";
+                IndentTo(stmt_pre);
+                Append(stmt_pre, "uint ", tmp, " = ", fnm, "(", buf, "[uint(", idx, ")], uint(", val, "));\n");
+                return tmp;
+            }
+            if (IsGpuCall(c, "atomic_cas_u32") && c->args.size() == 4) {
+                if (in_cond_rhs) { Fail(n->line, "gpu_glsl: GPU atomic inside short-circuit RHS is not supported"); return "0u"; }
+                auto buf = Expr(c->args[0]);
+                auto idx = Expr(c->args[1]);
+                auto exp = Expr(c->args[2]);
+                auto des = Expr(c->args[3]);
+                auto tmp = cat("_at_", ntmp++);
+                IndentTo(stmt_pre);
+                Append(stmt_pre, "uint ", tmp, " = atomicCompSwap(", buf, "[uint(", idx, ")], uint(", exp, "), uint(", des, "));\n");
+                return tmp;
+            }
+            // Workgroup-shared warp_alloc_u32 compaction (0 subgroup extensions; 1 global atomic per workgroup!).
+            if (IsGpuCall(c, "warp_alloc_u32") && c->args.size() == 3) {
+                if (in_cond_rhs) { Fail(n->line, "gpu_glsl: warp_alloc_u32 inside short-circuit RHS is not supported"); return "0u"; }
+                uses_warp_alloc = true;
+                auto buf = Expr(c->args[0]);
+                auto idx = Expr(c->args[1]);
+                auto act = Expr(c->args[2]);
+                int id = ntmp++;
+                auto tmp = cat("_wa_res_", id);
+                IndentTo(stmt_pre); Append(stmt_pre, "uint ", tmp, " = 4294967295u;\n");
+                IndentTo(stmt_pre); stmt_pre += "{\n"; ind++;
+                IndentTo(stmt_pre); Append(stmt_pre, "bool _wa_act_", id, " = ", act, ";\n");
+                IndentTo(stmt_pre); Append(stmt_pre, "uint _wa_idx_", id, " = uint(", idx, ");\n");
+                IndentTo(stmt_pre); stmt_pre += "if (gl_LocalInvocationIndex == 0u) { _g_wa_cnt = 0u; }\n";
+                IndentTo(stmt_pre); stmt_pre += "memoryBarrierShared(); barrier();\n";
+                IndentTo(stmt_pre); Append(stmt_pre, "uint _wa_off_", id, " = 0u;\n");
+                IndentTo(stmt_pre); Append(stmt_pre, "if (_wa_act_", id, ") { _wa_off_", id, " = atomicAdd(_g_wa_cnt, 1u); }\n");
+                IndentTo(stmt_pre); stmt_pre += "memoryBarrierShared(); barrier();\n";
+                IndentTo(stmt_pre); stmt_pre += "if (gl_LocalInvocationIndex == 0u) {\n"; ind++;
+                IndentTo(stmt_pre); Append(stmt_pre, "uint _wa_tot_", id, " = _g_wa_cnt;\n");
+                IndentTo(stmt_pre); Append(stmt_pre, "if (_wa_tot_", id, " > 0u) { _g_wa_base = atomicAdd(", buf, "[_wa_idx_", id, "], _wa_tot_", id, "); }\n");
+                IndentTo(stmt_pre); stmt_pre += "else { _g_wa_base = 0u; }\n";
+                ind--; IndentTo(stmt_pre); stmt_pre += "}\n";
+                IndentTo(stmt_pre); stmt_pre += "memoryBarrierShared(); barrier();\n";
+                IndentTo(stmt_pre); Append(stmt_pre, "if (_wa_act_", id, ") { ", tmp, " = _g_wa_base + _wa_off_", id, "; }\n");
+                ind--; IndentTo(stmt_pre); stmt_pre += "}\n";
+                return tmp;
+            }
             if (IsMathCall(c, "sqrt") && c->args.size() == 1) return cat("sqrt(", Expr(c->args[0]), ")");
             if (IsMathCall(c, "mul_add") && c->args.size() == 3)
                 return cat("fma(", Expr(c->args[0]), ", ", Expr(c->args[1]), ", ", Expr(c->args[2]), ")");
@@ -1919,10 +2334,23 @@ struct GlslEmitter {
                     return "0u";
                 }
                 auto rt = GlslTy(c->exprtype);
+                auto cs = Expr(c->args[0]);
                 auto ts = Expr(c->args[1]), es = Expr(c->args[2]);
                 if (ExprTy(c->args[1]) != rt) ts = cat(rt, "(", ts, ")");
                 if (ExprTy(c->args[2]) != rt) es = cat(rt, "(", es, ")");
-                return cat("(", Expr(c->args[0]), " ? ", ts, " : ", es, ")");
+                return cat("(", cs, " ? ", ts, " : ", es, ")");
+            }
+            if (c->spec && helper_syms.count(c->spec)) {
+                string call = cat(helper_syms[c->spec], "(");
+                for (size_t i = 0; i < c->args.size(); i++) {
+                    if (i > 0) call += ", ";
+                    auto as = Expr(c->args[i]);
+                    auto pt = i < c->spec->params.size() ? GlslTy(c->spec->params[i]->type) : ExprTy(c->args[i]);
+                    if (ExprTy(c->args[i]) != pt) as = cat(pt, "(", as, ")");
+                    call += as;
+                }
+                call += ")";
+                return call;
             }
             Fail(n->line, cat("gpu_glsl: unsupported call `", c->spec ? string(c->spec->sf->qname) : string("builtin"), "`"));
             return "0u";
@@ -1941,27 +2369,32 @@ struct GlslEmitter {
                     Fail(vd->line, cat("gpu_glsl: 64-bit local `", def->name, "` is not supported in GLSL/SPIR-V kernels"));
                     return;
                 }
-                if ((def->type && def->type->kind == TY_SLICE) || Ast::IsGpuUnitEnum(def->type)) {
-                    Fail(vd->line, cat("gpu_glsl: slice alias or unit-enum local `", def->name, "` is not supported in GLSL/SPIR-V kernels"));
+                if (def->type && def->type->kind == TY_SLICE) {
+                    if (i < vd->inits.size() && vd->inits[i]) {
+                        auto sn = ResolveSliceName(vd->inits[i]);
+                        if (!sn.empty()) { slice_alias[def] = sn; continue; }
+                    }
+                    Fail(vd->line, cat("gpu_glsl: slice local `", def->name, "` must alias a slice parameter"));
                     return;
                 }
-                Indent();
                 auto dt = GlslTy(def->type);
-                Append(out, dt, " ", GlslId(def->name));
+                string rhs;
                 if (i < vd->inits.size() && vd->inits[i]) {
-                    auto iv = Expr(vd->inits[i]);
-                    if (ExprTy(vd->inits[i]) != dt) iv = cat(dt, "(", iv, ")");
-                    Append(out, " = ", iv);
+                    rhs = Expr(vd->inits[i]);
+                    if (ExprTy(vd->inits[i]) != dt) rhs = cat(dt, "(", rhs, ")");
                 } else {
-                    Append(out, " = ", dt == "float" ? "0.0" : dt == "bool" ? "false" : dt == "int" ? "0" : "0u");
+                    rhs = ZeroLit(dt);
                 }
-                out += ";\n";
+                FlushPre();
+                Indent();
+                Append(out, dt, " ", VarName(def), " = ", rhs, ";\n");
             }
             return;
         }
         if (auto a = Is<Assign>(st)) {
             auto lv = Expr(a->lval), rv = Expr(a->rhs);
             auto lt = ExprTy(a->lval), rt = ExprTy(a->rhs);
+            FlushPre();
             if (a->op == T_MODEQ) {
                 Indent();
                 if (lt == "int") {
@@ -1989,12 +2422,17 @@ struct GlslEmitter {
             return;
         }
         if (auto inc = Is<IncDec>(st)) {
+            auto lv = Expr(inc->lval);
+            FlushPre();
             Indent();
-            Append(out, Expr(inc->lval), inc->op == T_INC ? "++;\n" : "--;\n");
+            Append(out, lv, inc->op == T_INC ? "++;\n" : "--;\n");
             return;
         }
         if (auto ie = Is<IfExpr>(st)) {
-            Indent(); Append(out, "if (", Expr(ie->cond), ") {\n");
+            if (ie->lowered) { Stmt(ie->lowered); return; }
+            auto cs = Expr(ie->cond);
+            FlushPre();
+            Indent(); Append(out, "if (", cs, ") {\n");
             ind++; BlockOut(ie->thenb); ind--;
             if (ie->elseb) {
                 Indent(); out += "} else {\n";
@@ -2006,9 +2444,30 @@ struct GlslEmitter {
             Indent(); out += "}\n";
             return;
         }
+        if (auto me = Is<MatchExpr>(st)) {
+            out += EmitMatchTo(me, nullptr, nullptr);
+            return;
+        }
+        if (auto eb = Is<EarlyBlock>(st)) {
+            auto lp = cat("_ebl_", ntmp++);
+            Indent(); Append(out, "for (int ", lp, " = 0; ", lp, " < 1; ", lp, "++) {\n");
+            scope_stack.push_back(eb->pm_block ? SK_PM : SK_EARLY);
+            eb_scopes.push_back({ "", "", false, (int)scope_stack.size(), eb->pm_block, nullptr });
+            ind++; BlockOut(eb->body); ind--;
+            eb_scopes.pop_back();
+            scope_stack.pop_back();
+            Indent(); out += "}\n";
+            return;
+        }
         if (auto w = Is<While>(st)) {
-            Indent(); Append(out, "while (", Expr(w->cond), ") {\n");
+            bool prev_cr = in_cond_rhs; in_cond_rhs = true;
+            auto cs = Expr(w->cond);
+            in_cond_rhs = prev_cr;
+            FlushPre();
+            Indent(); Append(out, "while (", cs, ") {\n");
+            scope_stack.push_back(SK_LOOP);
             ind++; BlockOut(w->body); ind--;
+            scope_stack.pop_back();
             Indent(); out += "}\n";
             return;
         }
@@ -2019,23 +2478,102 @@ struct GlslEmitter {
                 return;
             }
             auto vt = GlslTy(fl->vdef->type);
-            auto vn = GlslId(fl->vdef->name);
+            auto vn = VarName(fl->vdef);
             auto endv = cat("_end_", ntmp++);
+            auto his = Expr(rng->hi);
+            auto los = Expr(rng->lo);
+            FlushPre();
             Indent();
-            Append(out, vt, " ", endv, " = ", vt, "(", Expr(rng->hi), ");\n");
+            Append(out, vt, " ", endv, " = ", vt, "(", his, ");\n");
             Indent();
-            Append(out, "for (", vt, " ", vn, " = ", vt, "(", Expr(rng->lo), "); ",
+            Append(out, "for (", vt, " ", vn, " = ", vt, "(", los, "); ",
                    vn, " < ", endv, "; ", vn, "++) {\n");
+            scope_stack.push_back(SK_LOOP);
             ind++; BlockOut(fl->body); ind--;
+            scope_stack.pop_back();
             Indent(); out += "}\n";
             return;
         }
-        if (auto ib = Is<InlineBlock>(st)) { BlockOut(ib->body); return; }
-        if (Is<Break>(st)) { Indent(); out += "break;\n"; return; }
-        if (Is<Continue>(st)) { Indent(); out += "continue;\n"; return; }
-        if (Is<Return>(st)) { Indent(); out += "return;\n"; return; }
+        if (auto ib = Is<InlineBlock>(st)) {
+            auto lp = cat("_ibl_", ntmp++);
+            Indent(); Append(out, "for (int ", lp, " = 0; ", lp, " < 1; ", lp, "++) {\n");
+            scope_stack.push_back(SK_INLINE);
+            ib_scopes.push_back({ "", "", false, (int)scope_stack.size(), false, ib->spec });
+            ind++; BlockOut(ib->body); ind--;
+            ib_scopes.pop_back();
+            scope_stack.pop_back();
+            Indent(); out += "}\n";
+            return;
+        }
+        if (auto br = Is<Break>(st)) {
+            int cur_depth = (int)scope_stack.size();
+            if (br->val) {
+                if (eb_scopes.empty() || cur_depth != eb_scopes.back().target_depth) {
+                    Fail(br->line, "gpu_glsl: value break across inner loop/block is not supported");
+                    return;
+                }
+                if (eb_scopes.back().has_val) {
+                    auto bv = Expr(br->val);
+                    if (ExprTy(br->val) != eb_scopes.back().ty) bv = cat(eb_scopes.back().ty, "(", bv, ")");
+                    FlushPre();
+                    Indent(); Append(out, eb_scopes.back().var, " = ", bv, ";\n");
+                }
+            } else if (br->pm_exit) {
+                if (eb_scopes.empty() || !eb_scopes.back().pm_block || cur_depth != eb_scopes.back().target_depth) {
+                    Fail(br->line, "gpu_glsl: pattern-match exit across inner loop is not supported");
+                    return;
+                }
+            } else {
+                if (scope_stack.empty() || (scope_stack.back() != SK_LOOP && scope_stack.back() != SK_EARLY)) {
+                    Fail(br->line, "gpu_glsl: break across pattern-match/inline block is not supported");
+                    return;
+                }
+            }
+            Indent(); out += "break;\n";
+            return;
+        }
+        if (Is<Continue>(st)) {
+            if (scope_stack.empty() || scope_stack.back() != SK_LOOP) {
+                Fail(st->line, "gpu_glsl: continue across early/inline block is not supported");
+                return;
+            }
+            Indent(); out += "continue;\n";
+            return;
+        }
+        if (auto r = Is<Return>(st)) {
+            if (!ib_scopes.empty()) {
+                if (r->targetspec && ib_scopes.back().spec && r->targetspec != ib_scopes.back().spec) {
+                    Fail(r->line, "gpu_glsl: non-local return out of inlined helper is not supported");
+                    return;
+                }
+                if ((int)scope_stack.size() != ib_scopes.back().target_depth) {
+                    Fail(r->line, "gpu_glsl: return inside loop/nested block within inlined helper is not supported");
+                    return;
+                }
+                if (!r->vals.empty() && r->vals[0] && ib_scopes.back().has_val) {
+                    auto rv = Expr(r->vals[0]);
+                    if (ExprTy(r->vals[0]) != ib_scopes.back().ty) rv = cat(ib_scopes.back().ty, "(", rv, ")");
+                    FlushPre();
+                    Indent(); Append(out, ib_scopes.back().var, " = ", rv, ";\n");
+                }
+                Indent(); out += "break;\n";
+                return;
+            }
+            if (!r->vals.empty() && r->vals[0]) {
+                auto rv = Expr(r->vals[0]);
+                if (!cur_ret_ty.empty() && cur_ret_ty != "void" && ExprTy(r->vals[0]) != cur_ret_ty)
+                    rv = cat(cur_ret_ty, "(", rv, ")");
+                FlushPre();
+                Indent(); Append(out, "return ", rv, ";\n");
+            } else {
+                Indent(); out += "return;\n";
+            }
+            return;
+        }
         if (auto b = Is<Block>(st)) { BlockOut(b); return; }
-        Indent(); Append(out, Expr(st), ";\n");
+        auto es = Expr(st);
+        FlushPre();
+        if (!es.empty()) { Indent(); Append(out, es, ";\n"); }
     }
 
     void BlockOut(Block *b) {
@@ -2044,24 +2582,108 @@ struct GlslEmitter {
         if (b->tail) Stmt(b->tail);
     }
 
+    void CollectHelpers(FnSpec *root) {
+        set<FnSpec *> visiting, visited;
+        function<void(FnSpec *)> dfs = [&](FnSpec *cur_sp) {
+            if (!cur_sp || !cur_sp->body || bad) return;
+            function<void(Node *)> scan = [&](Node *x) {
+                if (!x || bad) return;
+                if (auto c = Is<Call>(x)) {
+                    if (c->spec && c->spec->body && !c->spec->sf->isextern &&
+                        c->spec->sf->ns != "gpu" && c->spec->sf->ns != "math") {
+                        auto hsp = c->spec;
+                        if (visiting.count(hsp)) {
+                            Fail(c->line, cat("gpu_glsl: recursive helper `", hsp->sf->qname, "` is not supported"));
+                            return;
+                        }
+                        if (!visited.count(hsp)) {
+                            visiting.insert(hsp);
+                            dfs(hsp);
+                            visiting.erase(hsp);
+                            visited.insert(hsp);
+                            helper_syms[hsp] = cat("_gh_", helper_order.size());
+                            helper_order.push_back(hsp);
+                        }
+                    }
+                }
+                RunChildren(x, scan);
+            };
+            scan(cur_sp->body);
+        };
+        dfs(root);
+    }
+
+    string EmitHelpersSrc() {
+        string hsrc;
+        for (auto hsp : helper_order) {
+            if (bad) return "";
+            if (hsp->rets.size() > 1) {
+                Fail(hsp->sf->line, cat("gpu_glsl: multi-return helper `", hsp->sf->qname, "` is not supported"));
+                return "";
+            }
+            string rty = hsp->rets.empty() ? "void" : GlslTy(hsp->rets[0]);
+            if (!hsp->rets.empty() && IsWide64(hsp->rets[0])) {
+                Fail(hsp->sf->line, cat("gpu_glsl: 64-bit return helper `", hsp->sf->qname, "` is not supported"));
+                return "";
+            }
+            auto saved_vn = std::move(var_names);
+            auto saved_uvn = std::move(used_var_names);
+            var_names.clear(); used_var_names.clear();
+            Append(hsrc, rty, " ", helper_syms[hsp], "(");
+            for (size_t i = 0; i < hsp->params.size(); i++) {
+                auto hp = hsp->params[i];
+                if (hp->type->kind == TY_SLICE || IsWide64(hp->type)) {
+                    Fail(hsp->sf->line, cat("gpu_glsl: helper `", hsp->sf->qname, "` param `", hp->name, "` must be 32-bit scalar"));
+                    return "";
+                }
+                if (i > 0) hsrc += ", ";
+                Append(hsrc, GlslTy(hp->type), " ", VarName(hp));
+            }
+            hsrc += ") {\n";
+            string saved_out = std::move(out); out.clear();
+            string saved_pre = std::move(stmt_pre); stmt_pre.clear();
+            string saved_ret = std::move(cur_ret_ty); cur_ret_ty = rty;
+            int saved_ind = ind; ind = 1;
+            EmitBlockWithSink(hsp->body, nullptr, nullptr, &rty);
+            hsrc += out;
+            hsrc += "}\n\n";
+            out = std::move(saved_out);
+            stmt_pre = std::move(saved_pre);
+            cur_ret_ty = std::move(saved_ret);
+            ind = saved_ind;
+            var_names = std::move(saved_vn);
+            used_var_names = std::move(saved_uvn);
+        }
+        return hsrc;
+    }
+
     string EmitKernel(FnSpec *fn, int bx, int by, int bz) {
-        Append(out, "#version 450\nlayout(local_size_x = ", bx, ", local_size_y = ", by,
+        cur_bx = bx; cur_by = by;
+        string hdr;
+        Append(hdr, "#version 450\nlayout(local_size_x = ", bx, ", local_size_y = ", by,
                ", local_size_z = ", bz, ") in;\n\n");
         int ro_bind = 0, rw_bind = 0;
         string ubo;
+        auto used_cols = CollectGpuUsedCols(fn);
+        var_names.clear(); used_var_names.clear();
         for (auto p : fn->params) {
+            auto pnm = GlslId(p->name);
+            var_names[p] = pnm;
+            used_var_names.insert(pnm);
             auto t = p->type;
             if (t->kind == TY_SLICE && t->sub) {
                 bool ro = t->cq || t->sub->cq;
                 if (t->sub->kind == TY_STRUCT && t->sub->struc->st->issoa && t->sub->struc->inst) {
                     auto si = t->sub->struc->inst;
+                    auto ucit = used_cols.find(p);
                     for (size_t fi = 0; fi < si->st->fields.size(); fi++) {
+                        if (ucit == used_cols.end() || !ucit->second.count((int)fi)) continue;
                         if (!IsGlslBufElem(si->ftypes[fi])) {
                             Fail(fn->sf->line, cat("gpu_glsl: SoA field `", si->st->fields[fi].name, "` must be 32-bit scalar (f32/u32/i32) for std430"));
                             return "";
                         }
                         auto fnm = string(si->st->fields[fi].name);
-                        Append(out, "layout(std430, set = ", ro ? 0 : 1, ", binding = ",
+                        Append(hdr, "layout(std430, set = ", ro ? 0 : 1, ", binding = ",
                                ro ? ro_bind++ : rw_bind++, ") ", ro ? "readonly " : "",
                                "buffer Buf_", p->name, "_col_", fnm, " { ", GlslTy(si->ftypes[fi]),
                                " ", GlslId(p->name), "_col_", fnm, "[]; };\n");
@@ -2071,13 +2693,14 @@ struct GlslEmitter {
                         Fail(fn->sf->line, cat("gpu_glsl: buffer `", p->name, "` element type must be 32-bit scalar (f32/u32/i32) for std430"));
                         return "";
                     }
-                    Append(out, "layout(std430, set = ", ro ? 0 : 1, ", binding = ",
+                    Append(hdr, "layout(std430, set = ", ro ? 0 : 1, ", binding = ",
                            ro ? ro_bind++ : rw_bind++, ") ", ro ? "readonly " : "",
                            "buffer Buf_", p->name, " { ", GlslTy(t->sub), " ", GlslId(p->name), "[]; };\n");
                 }
                 Append(ubo, "    uint ", GlslId(p->name), "_len;\n");
+                used_var_names.insert(cat(GlslId(p->name), "_len"));
             } else {
-                if (!IsGlslBufElem(t)) {
+                if (!IsGlslBufElem(t) && !Ast::IsGpuUnitEnum(t)) {
                     Fail(fn->sf->line, cat("gpu_glsl: uniform param `", p->name, "` must be 32-bit scalar (f32/u32/i32) for std140"));
                     return "";
                 }
@@ -2085,7 +2708,7 @@ struct GlslEmitter {
             }
         }
         if (!ubo.empty())
-            Append(out, "layout(std140, set = 2, binding = 0) uniform Params {\n", ubo, "};\n\n");
+            Append(hdr, "layout(std140, set = 2, binding = 0) uniform Params {\n", ubo, "};\n\n");
 
         // Hoist SharedTile<T, N> locals to GLSL `shared` declarations.
         function<void(Node *)> collect_smem = [&](Node *n) {
@@ -2100,20 +2723,181 @@ struct GlslEmitter {
                         }
                         auto sym = cat("smem_", nsmem++);
                         smem_info[def] = { sym, cnt };
-                        Append(out, "shared ", GlslTy(elem), " ", sym, "[", cnt, "];\n");
+                        Append(hdr, "shared ", GlslTy(elem), " ", sym, "[", cnt, "];\n");
                     }
                 }
             }
             RunChildren(n, collect_smem);
         };
         collect_smem(fn->body);
+        CollectHelpers(fn);
         if (bad) return "";
-        out += "\nvoid main() {\n";
+        string hsrc = EmitHelpersSrc();
+        if (bad) return "";
+        out.clear(); stmt_pre.clear(); cur_ret_ty = "void"; ind = 1;
         BlockOut(fn->body);
-        out += "}\n";
-        return out;
+        FlushPre();
+        if (bad) return "";
+        if (uses_warp_alloc) {
+            hdr += "shared uint _g_wa_cnt;\nshared uint _g_wa_base;\n";
+        }
+        return cat(hdr, "\n", hsrc, "void main() {\n", out, "}\n");
+    }
+
+    // Stage 36C: Portable GLSL 450 workgroup tree reduction for Z3-verified `@monoid(id)`.
+    // Matches PtxEmitter::EmitMonoidReduce semantics 1:1 (comm: coalesced grid-stride + seq tree;
+    // assoc-only: contiguous chunk + order-preserving adjacent-pair tree; `g_gdim` = launched `gx`).
+    string EmitMonoidReduceGlsl(FnSpec *fn, int64_t id_val, int block_x, bool is_comm) {
+        auto pt = fn->params[0]->type;
+        if (!pt || pt->kind != TY_INT || (pt->intstorage != IS_U32 && pt->intstorage != IS_I32)) {
+            Fail(fn->sf->line, "gpu_bundle: @monoid reducer element type must be 32-bit u32/i32 for SPIR-V");
+            return "";
+        }
+        string ty = GlslTy(pt);
+        string id_lit = ty == "int" ? cat((int32_t)id_val) : cat((uint32_t)id_val, "u");
+        CollectHelpers(fn);
+        if (bad) return "";
+        string hsrc = EmitHelpersSrc();
+        if (bad) return "";
+
+        // Emit combiner helper `_red_comb(ty a, ty b) -> ty`.
+        var_names.clear(); used_var_names.clear();
+        string p0n = VarName(fn->params[0]);
+        string p1n = VarName(fn->params[1]);
+        string comb = cat(ty, " _red_comb(", ty, " ", p0n,
+                          ", ", ty, " ", p1n, ") {\n");
+        out.clear(); stmt_pre.clear(); cur_ret_ty = ty; ind = 1;
+        EmitBlockWithSink(fn->body, nullptr, nullptr, &ty);
+        if (bad) return "";
+        comb += out;
+        comb += "}\n\n";
+
+        string src;
+        Append(src, "#version 450\nlayout(local_size_x = ", block_x, ", local_size_y = 1, local_size_z = 1) in;\n\n");
+        Append(src, "layout(std430, set = 0, binding = 0) readonly buffer Buf_in { ", ty, " g_in[]; };\n");
+        Append(src, "layout(std430, set = 1, binding = 0) buffer Buf_out { ", ty, " g_out[]; };\n");
+        src += "layout(std140, set = 2, binding = 0) uniform Params {\n    uint g_n;\n    uint g_gdim;\n};\n\n";
+        Append(src, "shared ", ty, " smem_red[", block_x, "];\n\n", hsrc, comb);
+        src += "void main() {\n";
+        src += "    uint tid = gl_LocalInvocationID.x;\n";
+        src += "    uint bid = gl_WorkGroupID.x;\n";
+        Append(src, "    uint bdim = ", block_x, "u;\n");
+        src += "    uint gdim = (g_gdim > 0u) ? g_gdim : 1u;\n";
+        src += "    uint gid = bid * bdim + tid;\n";
+        src += "    uint tot = gdim * bdim;\n";
+        Append(src, "    ", ty, " acc = ", id_lit, ";\n");
+        src += "    if (g_n > 0u) {\n";
+        if (is_comm) {
+            src += "        for (uint idx = gid; idx < g_n; idx += tot) {\n";
+            src += "            acc = _red_comb(acc, g_in[idx]);\n";
+            src += "            if (g_n - idx <= tot) { break; }\n";
+            src += "        }\n";
+        } else {
+            src += "        uint ept = ((g_n - 1u) / tot) + 1u;\n";
+            src += "        uint start = gid * ept;\n";
+            src += "        if (gid <= (g_n - 1u) / ept) {\n";
+            src += "            uint end = (g_n - start < ept) ? g_n : (start + ept);\n";
+            src += "            for (uint idx = start; idx < end; idx++) {\n";
+            src += "                acc = _red_comb(acc, g_in[idx]);\n";
+            src += "            }\n";
+            src += "        }\n";
+        }
+        src += "    }\n";
+        src += "    smem_red[tid] = acc;\n";
+        src += "    memoryBarrierShared(); barrier();\n";
+        if (is_comm) {
+            Append(src, "    for (uint s = ", block_x / 2, "u; s > 0u; s >>= 1u) {\n");
+            src += "        if (tid < s) { smem_red[tid] = _red_comb(smem_red[tid], smem_red[tid + s]); }\n";
+            src += "        memoryBarrierShared(); barrier();\n";
+            src += "    }\n";
+        } else {
+            Append(src, "    for (uint s = 1u; s < ", block_x, "u; s <<= 1u) {\n");
+            src += "        if ((tid & ((s << 1u) - 1u)) == 0u) { smem_red[tid] = _red_comb(smem_red[tid], smem_red[tid + s]); }\n";
+            src += "        memoryBarrierShared(); barrier();\n";
+            src += "    }\n";
+        }
+        src += "    if (tid == 0u) { g_out[bid] = smem_red[0]; }\n";
+        src += "}\n";
+        return src;
     }
 };
+
+inline string BuildGpuBundleMeta(FnSpec *fn, bool is_reduce) {
+    string meta;
+    if (is_reduce) {
+        // Matches EmitMonoidReduce ABI: [n: u32, auto gx: u32 ('G'), in_buf, out_buf].
+        meta.push_back('S');
+        meta.push_back('G');
+        meta.push_back('r');
+        meta.push_back('w');
+        return meta;
+    }
+    auto used_cols = CollectGpuUsedCols(fn);
+    for (auto p : fn->params) {
+        auto t = p->type;
+        if (t->kind == TY_SLICE && t->sub) {
+            bool ro = t->cq || t->sub->cq;
+            if (t->sub->kind == TY_STRUCT && t->sub->struc->st->issoa && t->sub->struc->inst) {
+                auto si = t->sub->struc->inst;
+                auto ucit = used_cols.find(p);
+                vector<uint8_t> cols;
+                for (size_t fi = 0; fi < si->st->fields.size(); fi++)
+                    if (ucit != used_cols.end() && ucit->second.count((int)fi))
+                        cols.push_back((uint8_t)fi);
+                meta.push_back('A');
+                meta.push_back(ro ? 1 : 0);
+                meta.push_back((uint8_t)cols.size());
+                for (auto c : cols) meta.push_back(c);
+            } else {
+                meta.push_back(ro ? 'R' : 'W');
+            }
+        } else if (IsWide64(t)) {
+            meta.push_back('Q');
+        } else {
+            meta.push_back('S');
+        }
+    }
+    return meta;
+}
+
+inline string PackGpuBundle(const string &ptx, const string &gshd, const string &meta,
+                            int bx, int by, int bz, bool is_reduce, uint8_t param_count) {
+    auto push_u16 = [](string &s, uint16_t v) {
+        s.push_back((char)(v & 0xff)); s.push_back((char)((v >> 8) & 0xff));
+    };
+    auto push_u32 = [](string &s, uint32_t v) {
+        for (int k = 0; k < 4; k++) s.push_back((char)((v >> (k * 8)) & 0xff));
+    };
+    uint32_t hdr_sz = 44;
+    uint32_t meta_off = hdr_sz;
+    uint32_t meta_len = (uint32_t)meta.size();
+    uint32_t ptx_off = (meta_off + meta_len + 3u) & ~3u;
+    uint32_t ptx_len = (uint32_t)ptx.size();
+    uint32_t gshd_off = (ptx_off + ptx_len + 3u) & ~3u;
+    uint32_t gshd_len = (uint32_t)gshd.size();
+    uint8_t flags = (is_reduce ? 1u : 0u) | (ptx_len ? 2u : 0u) | (gshd_len ? 4u : 0u);
+    string b;
+    b.reserve(gshd_off + gshd_len);
+    b.append("GBDL", 4);
+    push_u16(b, 1);
+    b.push_back((char)flags);
+    b.push_back((char)param_count);
+    push_u32(b, (uint32_t)bx);
+    push_u32(b, (uint32_t)by);
+    push_u32(b, (uint32_t)bz);
+    push_u32(b, ptx_off);
+    push_u32(b, ptx_len);
+    push_u32(b, gshd_off);
+    push_u32(b, gshd_len);
+    push_u32(b, meta_off);
+    push_u32(b, meta_len);
+    b.append(meta);
+    while (b.size() < ptx_off) b.push_back(0);
+    b.append(ptx);
+    while (b.size() < gshd_off) b.push_back(0);
+    b.append(gshd);
+    return b;
+}
 
 } // namespace gpu_detail
 
@@ -2123,7 +2907,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
     ast_hash::AstSemanticHasher hasher(ast);
     for (auto &rq : ast.gpu_reqs) {
         if (rq.kind == Ast::GpuEmitReq::PTX) {
-            auto key = cas::KeyHex2("ptx", cat(CompilerVersion(), "|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("ptx", cat(CompilerVersion(), "|v2|", rq.block_x, ",", rq.block_y, ",",
                                                rq.block_z, "|", rq.smem_max, "|", rq.fast_math ? "1" : "0"),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -2136,7 +2920,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
             if (!em.bad && !ptx.empty()) cas::Put(key, ptx, "ptx");
             ast.shaders[rq.key] = std::move(ptx);
         } else if (rq.kind == Ast::GpuEmitReq::GLSL) {
-            auto key = cas::KeyHex2("glsl", cat(CompilerVersion(), "|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("glsl", cat(CompilerVersion(), "|v2|", rq.block_x, ",", rq.block_y, ",",
                                                 rq.block_z, "|", rq.smem_max),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -2149,7 +2933,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
             if (!em.bad && !glsl.empty()) cas::Put(key, glsl, "glsl");
             ast.shaders[rq.key] = std::move(glsl);
         } else if (rq.kind == Ast::GpuEmitReq::SPIRV) {
-            auto key = cas::KeyHex2("spv", cat(CompilerVersion(), "|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("spv", cat(CompilerVersion(), "|v2|", rq.block_x, ",", rq.block_y, ",",
                                                rq.block_z, "|", rq.smem_max),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -2186,6 +2970,46 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
             auto ptx = em.EmitMonoidReduce(rq.spec, it->second.first, rq.block_x, it->second.second);
             if (!em.bad && !ptx.empty()) cas::Put(key, ptx, "ptx");
             ast.shaders[rq.key] = std::move(ptx);
+        } else if (rq.kind == Ast::GpuEmitReq::BUNDLE) {
+            int64_t id_val = 0; bool is_comm = false;
+            if (rq.is_reduce) {
+                auto it = ast.proved_monoids.find(rq.spec);
+                if (it == ast.proved_monoids.end()) continue;
+                id_val = it->second.first;
+                is_comm = it->second.second;
+            }
+            auto key = cas::KeyHex2("bundle", cat(CompilerVersion(), "|v4|", rq.is_reduce ? "r|" : "k|",
+                                                  rq.block_x, ",", rq.block_y, ",", rq.block_z, "|",
+                                                  rq.smem_max, "|", rq.fast_math ? "1" : "0", "|",
+                                                  id_val, "|", is_comm ? "1" : "0"),
+                                    hasher.HashFnSpec(rq.spec));
+            string cached;
+            if (cas::Get(key, cached, "gbin") && !cached.empty()) {
+                ast.shaders[rq.key] = std::move(cached);
+                continue;
+            }
+            gpu_detail::PtxEmitter pem(ast);
+            string ptx = rq.is_reduce
+                ? pem.EmitMonoidReduce(rq.spec, id_val, rq.block_x, is_comm)
+                : pem.EmitKernel(rq.spec, rq.block_x, rq.block_y, rq.block_z, rq.fast_math);
+            if (pem.bad) continue;
+            string gshd;
+            gpu_detail::GlslEmitter gem(ast, /*quiet=*/true); // soft-fail SPIR-V for PTX-only 64-bit kernels/reducers
+            string glsl = rq.is_reduce
+                ? gem.EmitMonoidReduceGlsl(rq.spec, id_val, rq.block_x, is_comm)
+                : gem.EmitKernel(rq.spec, rq.block_x, rq.block_y, rq.block_z);
+            if (!gem.bad && !glsl.empty()) {
+                try {
+                    gshd = compile_comp(glsl, cat(rq.spec->sf->name, ".comp"));
+                } catch (CompileError &) {
+                    gshd.clear();
+                }
+            }
+            auto meta = gpu_detail::BuildGpuBundleMeta(rq.spec, rq.is_reduce);
+            uint8_t pcnt = rq.is_reduce ? 3 : (uint8_t)rq.spec->params.size();
+            auto blob = gpu_detail::PackGpuBundle(ptx, gshd, meta, rq.block_x, rq.block_y, rq.block_z, rq.is_reduce, pcnt);
+            if (!blob.empty()) cas::Put(key, blob, "gbin");
+            ast.shaders[rq.key] = std::move(blob);
         }
     }
 }

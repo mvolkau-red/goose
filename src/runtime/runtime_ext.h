@@ -411,6 +411,25 @@ static GS_INLINE void gs_atomic_store_u64(void *p, uint64_t v) {
     memcpy(p, &v, 8);
 #endif
 }
+static GS_INLINE uint64_t gs_atomic_cas_u64(void *p, uint64_t expected, uint64_t desired) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __atomic_compare_exchange_n((volatile uint64_t *)p, &expected, desired, 0,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    return expected;
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    return (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)p, (__int64)desired, (__int64)expected);
+#elif defined(__TINYC__) && defined(__x86_64__)
+    uint64_t prev = expected;
+    __asm__ __volatile__("lock cmpxchgq %2, (%1)"
+                         : "+a"(prev) : "r"(p), "r"(desired) : "memory", "cc");
+    return prev;
+#else
+    uint64_t cur;
+    memcpy(&cur, p, 8);
+    if (cur == expected) memcpy(p, &desired, 8);
+    return cur;
+#endif
+}
 
 /* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
    extraction into a 16-bit mask (bit k = lane k). The caller has checked

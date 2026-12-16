@@ -962,6 +962,7 @@ struct Prov : Roots {
     // that its roots lead to (TypeCheck::GrowShrinkTaint).
     bool freshview = false;
     int reusable = 0;            // Root is a reusable pool (§5.4): its RU_ kind.
+    int colidx = -1;             // Stage 36C: SoA column index (>=0) for per-column SliceRestrict disjointness.
     // Where the path to the pointee crossed a reference or slice: the type of
     // the last one's pointee, which the fields and elements stepped into
     // after it lie in by value, as storage the root owns or bounds. Whatever
@@ -2723,6 +2724,7 @@ template<typename F> void NamedArraysIn(TypeExpr *t, set<TypeExpr *> &seen, F f)
 // its depth stands, and the provenance bits.
 struct RootArg {
     int cls = 0;
+    int colidx = -1;             // Stage 36C: SoA column index (>=0) when exact non-byteview column slice.
     int ownerparam = -1;
     int ownerfield = -1;
     bool writable = true;
@@ -2814,8 +2816,8 @@ struct RootArg {
     // whose classes differ only here still passes the arrays they describe.
     int depthkey = 0;
     bool operator==(const RootArg &o) const {
-        return cls == o.cls && ownerparam == o.ownerparam && ownerfield == o.ownerfield &&
-               writable == o.writable && reusable == o.reusable &&
+        return cls == o.cls && colidx == o.colidx && ownerparam == o.ownerparam &&
+               ownerfield == o.ownerfield && writable == o.writable && reusable == o.reusable &&
                growshrink == o.growshrink && gsvia == o.gsvia && slotread == o.slotread &&
                byteview == o.byteview && pool == o.pool && heldexact == o.heldexact &&
                unknown == o.unknown;
@@ -3667,12 +3669,13 @@ struct Ast {
     // Phase 28B/28C: verified GPU kernel emission requests, Z3-proved @monoid
     // combiners, and `--verdict` GPU proof summary.
     struct GpuEmitReq {
-        enum Kind { PTX, GLSL, SPIRV, REDUCE_PTX } kind = PTX;
+        enum Kind { PTX, GLSL, SPIRV, REDUCE_PTX, BUNDLE } kind = PTX;
         FnSpec *spec = nullptr;
         string key;         // Pointer-stable key in `shaders`.
         int block_x = 256, block_y = 1, block_z = 1;
         int64_t smem_max = 49152;
         bool fast_math = false;
+        bool is_reduce = false;
         Line call_line;
     };
     struct GpuVerdictItem {

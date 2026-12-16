@@ -115,3 +115,6 @@ Populated as zero-copy flat SoA tables accessible in `#insert #run` (Stage 1: ta
 
 **Wins of SoA reflection tables**: Constant-time bulk scans, identical ABI across TinyCC JIT and `#comptime(native)`, zero GC/heap pointer chasing, directly powers `goose fix --codemod` (`ct_edit_bytes`/`ct_edit_lines`) and `stdlib/checks.goose`.
 **Cost**: Read-only snapshot per compilation stage (Stage-1 `#insert #run` sees declarations parsed so far; Stage-2 `#check #run` sees the whole program after typechecking/purity).
+
+### Compile-Time GPU Bundle Emission (`gpu_bundle`, Stage 36C)
+- `gpu_bundle(fn[, block_x]) -> const u8[:]` auto-detects `#gpu::kernel` or Z3-verified `@monoid(id)` reducers and emits a BLAKE3-CAS-cached `"GBDL"` v1 blob packing both verified PTX 6.0 and `GSHD` v1 SPIR-V 1.3 + param-tag demux metadata (with automatic dead-column pruning on `soa struct` slices and PTX-only soft-fail for 64-bit-only kernels). Zero new syntax or keywords.

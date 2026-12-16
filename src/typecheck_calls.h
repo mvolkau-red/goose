@@ -1945,6 +1945,7 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
                                   a.root->ref.byteview;
                        }));
         if (ra.exact) ra.pool = PoolOf(r);
+        ra.colidx = (pt->kind == TY_SLICE && ra.exact && !ra.byteview) ? argvals[i].colidx : -1;
         classify(ra, r);
     }
     // Preserve an owner's relationship to a separately supplied component.
@@ -3639,6 +3640,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
             vd->ref.writable = ra.writable;
             vd->ref.reusable = ra.reusable;
             vd->ref.byteview = ra.byteview;
+            vd->ref.colidx = ra.colidx;
         } else if (HoldsPlainRef(pt)) {
             // A holder parameter: its contents are bounded by the class
             // root its call sites agreed on, and are that array exactly only

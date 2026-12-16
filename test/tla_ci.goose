@@ -52,6 +52,8 @@ fn main() {
                   "docs/design/gpu_stream.tla", "docs/design/gpu_stream.cfg");
     check_spec_ok(t, tlc, "io_ring.tla verified (+ @sometimes linked SEND->RECV/CLOSE, ECANCELED & ABA)",
                   "docs/design/io_ring.tla", "docs/design/io_ring.cfg");
+    check_spec_ok(t, tlc, "gpu_hybrid.tla verified (+ @sometimes bypass, overlap, shrink & backoff)",
+                  "docs/design/gpu_hybrid.tla", "docs/design/gpu_hybrid.cfg");
 
     // Stage 36B Track 3: Dogfood `gfork_tla::audit` on `addressed_queues.tla` — replaces 7 hand-rolled
     // temp `.cfg` fault writers + separate unfair `.cfg` check with 0 temp files!

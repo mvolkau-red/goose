@@ -636,9 +636,16 @@ GOOSE_IMPL bool CodeGen::SliceRestrict(FnSpec *sp, size_t i) {
         auto &ra = s->roots[i];
         if (!ra.exact || ra.cls <= 0 || ra.depthkey == 0 || ra.unknown) return false;
         if (s->sf->isextern || s->sf->isexport || !SInfo(s).freevars.empty()) return false;
-        for (size_t j = 0; j < s->roots.size(); j++)
-            if (j != i && (s->roots[j].cls == ra.cls || (j < s->views.size() && s->views[j].cls == ra.cls)))
-                return false;
+        for (size_t j = 0; j < s->roots.size(); j++) {
+            if (j == i) continue;
+            if (j < s->views.size() && s->views[j].cls == ra.cls) return false;
+            if (s->roots[j].cls == ra.cls) {
+                bool distinct_soa_cols = ra.colidx >= 0 && s->roots[j].colidx >= 0 &&
+                                         ra.colidx != s->roots[j].colidx &&
+                                         !ra.byteview && !s->roots[j].byteview;
+                if (!distinct_soa_cols) return false;
+            }
+        }
         return true;
     };
     // The specializations of one function whose C is the same but for the qualifier would no

@@ -4872,6 +4872,7 @@ standard library, written in Goose under `stdlib/` and documented in
 | `embed_file(path)`, `embed_shader(…)` | a file's bytes, or a compiled shader, read at compile time | [21](#embed_file) |
 | `gpu_ptx(kernel_fn) -> const u8[:]`, `gpu_glsl(kernel_fn) -> const u8[:]`, `gpu_spirv(kernel_fn) -> const u8[:]` | compile-time PTX 6.0 / GLSL 450 / SPIR-V emission for a proven `abortfree` `#gpu::kernel` | [25](#25-builtins) |
 | `gpu_reduce_ptx(monoid_fn) -> const u8[:]`, `gpu_reduce_ptx(monoid_fn, block_x: i64) -> const u8[:]` | compile-time PTX 6.0 workgroup tree reduction for a Z3-verified `@monoid(id)` combiner | [25](#25-builtins) |
+| `gpu_bundle(kernel_or_monoid_fn) -> const u8[:]`, `gpu_bundle(monoid_fn, block_x: i64) -> const u8[:]` | compile-time portable `GBDL` GPU bundle (PTX 6.0 + SPIR-V/MSL/HLSL `GSHD` + host arg metadata) | [25](#25-builtins) |
 | `src_file()`, `src_line()` | the call's file name and line; a default reports the call that omitted it | [21](#src_file-and-src_line) |
 
 The array members, `.len`, `.cap`, `.push`, `.append`, `.pop`, `.pop_n`,
