@@ -2456,6 +2456,7 @@ struct Parser {
             // `Kr(v)`, `.{ a, b }`, `[a, b]`, `&Point { x, y }`) or anonymous Case-Fn unit variant (`Shape.Dot`).
             while (lex.tok != T_RPAREN) {
                 Param p;
+                if (lex.tok == T_HASH) { string_view pdoc; ParseNotes(p.notes, pdoc); }
                 p.isvar = IsNext(T_VAR);
                 p.line = CurLine();
                 bool is_pat_param = !sf->isextern && LooksLikePatHeader(true, true);
@@ -4824,11 +4825,50 @@ struct Parser {
                s == "has_note" || s == "note_arg" ||
                s == "sizeof" || s == "alignof" || s == "offsetof" || s == "typename" ||
                s == "is_int" || s == "is_signed" || s == "is_float" || s == "is_bool" ||
-               s == "is_struct" || s == "is_enum" || s == "is_slice" || s == "is_array";
+               s == "is_struct" || s == "is_enum" || s == "is_slice" || s == "is_array" ||
+               s == "effects";
     }
 
     Node *ParseConstQuery(Line line) {
         auto s = lex.attr;
+        if (s == "effects") {
+            lex.Next();
+            auto q = New<ConstQuery>(line, Q_EFFECTS_MASK, string_view {});
+            Role(R_ANGLE_OPEN);
+            Expect(T_LT, "effects query");
+            auto first = ExpectIdent("effects target");
+            if (IsNext(T_COLONCOLON)) {
+                q->explicit_ns = true;
+                string ns_acc(ResolveTagNS(first));
+                auto seg = ExpectIdent("effects target function");
+                while (IsNext(T_COLONCOLON)) {
+                    Append(ns_acc, "::", seg);
+                    seg = ExpectIdent("effects target function");
+                }
+                q->fn_ns = ast.Intern(ns_acc);
+                q->name = seg;
+            } else {
+                q->fn_ns = curns;
+                q->name = first;
+            }
+            ExpectClosingAngle("effects query");
+            Expect(T_LPAREN, "effects<F>() requires ()");
+            Expect(T_RPAREN, "effects<F>() takes no arguments");
+            if (IsNext(T_DOT)) {
+                auto meth = ExpectIdent("effects<F>() method");
+                if (meth != "has") Error(cat("effects<F>() only supports .has(<Effect>), got .", meth));
+                Expect(T_LPAREN, "effects<F>().has(...)");
+                if (lex.tok == T_STRLIT) {
+                    q->arg = string(lex.sval);
+                    lex.Next();
+                } else {
+                    q->arg = string(ExpectIdent("effect name"));
+                }
+                Expect(T_RPAREN, "effects<F>().has(...)");
+                q->query = Q_EFFECTS_HAS;
+            }
+            return Finish(q);
+        }
         auto kind = s == "same" ? Q_SAME
                   : s == "holds_linear" ? Q_HOLDS_LINEAR
                   : s == "holds_note" ? Q_HOLDS_NOTE

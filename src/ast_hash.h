@@ -708,7 +708,14 @@ struct AstSemanticHasher {
             case NK_ConstQuery: {
                 auto x = static_cast<const ConstQuery *>(n);
                 h.UpdateByte((uint8_t)x->query);
-                Str(h, x->name);
+                Str(h, x->fn_ns);
+                if (x->query == Q_EFFECTS_HAS || x->query == Q_EFFECTS_MASK) {
+                    int tid = x->explicit_ns ? -1 : sc.LookupTy(x->name);
+                    if (tid >= 0) { Tag(h, "$t"); U64(h, (uint64_t)tid); }
+                    else Str(h, x->name);
+                } else {
+                    Str(h, x->name);
+                }
                 Str(h, x->arg);
                 U64(h, (uint64_t)x->types.size());
                 for (auto t : x->types) HashType(h, t, sc, depth + 1, concrete_mode);
@@ -951,6 +958,7 @@ struct AstSemanticHasher {
         }
         U64(h, (uint64_t)sf->params.size());
         for (auto &pm : sf->params) {
+            HashNotes(h, pm.notes);
             h.UpdateByte((pm.isvar ? 1 : 0) | (pm.pat_byref ? 2 : 0) |
                          (pm.anon_unit_param ? 4 : 0) | (pm.type ? 8 : 0) |
                          (pm.defaultval ? 16 : 0));
@@ -1024,6 +1032,7 @@ struct AstSemanticHasher {
             }
             U64(h, (uint64_t)sp->sf->params.size());
             for (auto &pm : sp->sf->params) {
+                HashNotes(h, pm.notes);
                 Str(h, pm.name);  // Preserved verbatim for PTX/GLSL buffer bindings!
                 sc.BindVar(pm.name);
             }

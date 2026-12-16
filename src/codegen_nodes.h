@@ -432,7 +432,7 @@ GOOSE_IMPL string AsCast::CgX(CodeGen &cg) {
             return cat("(", tct, ")GS_F2I(", x, ", ", f32, ", ", cg.IntStr(lo), ", ",
                        cg.IntStr(hi), ", ", named(), ")");
         }
-        if (unchecked || cg.TEq(st, tt)) return cat("(", tct, ")(", x, ")");
+        if (unchecked || nochk || cg.TEq(st, tt)) return cat("(", tct, ")(", x, ")");
         if (su64) {
             // From u64: value-preserving iff it does not exceed the target's
             // maximum (all targets' maxima fit an unsigned compare).

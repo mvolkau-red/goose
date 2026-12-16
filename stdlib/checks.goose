@@ -239,16 +239,16 @@ fn forbid_blocking_in_handlers(handler_prefix: const u8[:], note_name: const u8[
             }
         }
     }
-    let edges = decl_call_edges();
-    for e in edges {
-        if e.caller < 0 || e.caller >= is_handler.len || !is_handler[e.caller] { continue; }
-        if e.callee < 0 || e.callee >= fns.len { continue; }
-        let caller_full = decl_str(pool, fns[e.caller].name);
-        let callee = base_name(decl_str(pool, fns[e.callee].name));
-        if callee == "sleep_ms" || callee == "exec_raw" || callee == "read_file"
-           || callee == "write_file" || callee == "thread_wait" {
-            check_error(decl_str(pool, e.file), e.line,
-                        str("non-blocking handler `", caller_full, "` must not call blocking `", callee, "`"));
+    // Unified Axiom A3 transitive effect check: zero hardcoded function-name lists!
+    for ef in decl_effects() {
+        if ef.kind != EFFECT_MASK || ef.fn_ < 0 || ef.fn_ >= is_handler.len || !is_handler[ef.fn_] { continue; }
+        if (ef.line & EF_BLOCKING) != 0 {
+            let caller_full = decl_str(pool, fns[ef.fn_].name);
+            let rfile = if ef.fn_ < locs.len { decl_str(pool, locs[ef.fn_].file) } else { decl_str(pool, ef.file) };
+            let rline = if ef.fn_ < locs.len { locs[ef.fn_].line } else { 1 };
+            check_error(rfile, rline,
+                        str("non-blocking handler `", caller_full,
+                            "` has transitive Blocking effect (", decl_str(pool, ef.detail), ")"));
         }
     }
 }
@@ -420,37 +420,13 @@ fn stdlib_coverage(module_filter: const u8[:] = "", min_pct: i64 = 0) {
     }
 }
 
-// 12. Deterministic simulation effect gate (M2 preset): fail-closed gate forbidding
-//     non-pure externs (OS I/O, clock, entropy, io_ring, tcp, sqlite, FFI), thread fns,
-//     and concurrency/process builtins inside sim modules or `@<note_name>` functions.
-pure fn is_sim_allowed_extern(cname: const u8[:]) -> bool {
-    if cname == "gs_mul_wide" || cname == "gs_add_carry" || cname == "gs_sub_borrow" { return true; }
-    if cname == "gs_find_any" || cname == "gs_byte_mask64" || cname == "gs_byte_set_pair" { return true; }
-    if cname == "frexp" || cname == "ldexp" || cname == "gs_f64_digits" || cname == "gs_lut16" { return true; }
-    if cname == "gs_copy_nt" || cname == "gs_atomic_load_u64" || cname == "gs_atomic_store_u64" { return true; }
-    if cname == "gs_store_le32" || cname == "gs_store_le64" { return true; }
-    if starts_with(cname, "gs_slice_pool_") || starts_with(cname, "gs_ct_") { return true; }
-    return false;
-}
-
-pure fn is_sim_forbidden_builtin(tgt: const u8[:]) -> bool {
-    if starts_with(tgt, "thread_spawn:") || tgt == "thread_wait" || tgt == "hardware_threads" || tgt == "exit" {
-        return true;
-    }
-    if starts_with(tgt, "mput:") || tgt == "mput_all" || starts_with(tgt, "mget:") || starts_with(tgt, "mpoll:") {
-        return true;
-    }
-    if starts_with(tgt, "qput:") || tgt == "qget" || tgt == "qpoll" || tgt == "qlimit" { return true; }
-    return false;
-}
-
+// 12. Deterministic simulation effect gate (M2 preset, unified on Axiom A3 transitive
+//     `EFFECT_MASK` bitmask — zero hardcoded function lists or duplicate call-graph BFS).
 fn forbid_os_io_in_sim(file_substr: const u8[:] = "", note_name: const u8[:] = "sim") {
     let pool = decl_pool();
     let fns = decl_fns();
     let locs = decl_fn_locs();
     let effs = decl_effects();
-    let edges = decl_call_edges();
-    let nodes = decl_body_nodes();
     let nf = fns.len;
 
     // Identify functions in simulation scope (by file filter, `@<note_name>`, or typed note).
@@ -486,76 +462,16 @@ fn forbid_os_io_in_sim(file_substr: const u8[:] = "", note_name: const u8[:] = "
         }
     }
 
-    // Mark every function that directly has a forbidden non-pure extern, thread fn, or concurrency builtin.
-    var bad_eff: i64[>..] = [];
-    bad_eff.resize(nf, -1); // >= 0: index into `effs`
-    var bad_node: i64[>..] = [];
-    bad_node.resize(nf, -1); // >= 0: index into `nodes`
-    for ei in 0..effs.len {
-        let ef = effs[ei];
-        if ef.fn_ < 0 || ef.fn_ >= nf { continue; }
-        let det = decl_str(pool, ef.detail);
-        if ef.kind == EFFECT_THREAD {
-            if bad_eff[ef.fn_] < 0 { bad_eff[ef.fn_] = ei; }
-        } else if ef.kind == EFFECT_EXTERN {
-            if (fns[ef.fn_].flags & DECL_PURE) == 0 && !is_sim_allowed_extern(det) {
-                if bad_eff[ef.fn_] < 0 { bad_eff[ef.fn_] = ei; }
-            }
-        }
-    }
-    for ni in 0..nodes.len {
-        let bn = nodes[ni];
-        if bn.kind != 1 || bn.fn_ < 0 || bn.fn_ >= nf { continue; }
-        if is_sim_forbidden_builtin(decl_str(pool, bn.target)) {
-            if bad_node[bn.fn_] < 0 { bad_node[bn.fn_] = ni; }
-        }
-    }
-
-    var head: i64[>..] = [];
-    var adj: i64[>..] = [];
-    build_call_csr(nf, edges[..], head, adj);
-
-    var seen: i64[>..] = [];
-    seen.resize(nf, -1);
-    var q: i64[>..] = [];
-    for root in 0..nf {
-        if !in_sim[root] { continue; }
-        q.clear();
-        q.push(root);
-        seen[root] = root;
-        var qh: i64 = 0;
-        var hit_eff: i64 = -1;
-        var hit_node: i64 = -1;
-        var hit_fn: i64 = -1;
-        while qh < q.len {
-            let u = q[qh];
-            qh += 1;
-            if bad_eff[u] >= 0 {
-                hit_eff = bad_eff[u];
-                hit_fn = u;
-                break;
-            }
-            if bad_node[u] >= 0 {
-                hit_node = bad_node[u];
-                hit_fn = u;
-                break;
-            }
-            for ei in head[u]..head[u + 1] {
-                let v = adj[ei];
-                if seen[v] != root {
-                    seen[v] = root;
-                    q.push(v);
-                }
-            }
-        }
-        if hit_eff >= 0 || hit_node >= 0 {
-            let rfile = if root < locs.len { decl_str(pool, locs[root].file) } else { "<sim>" };
-            let rline = if root < locs.len { locs[root].line } else { 1 };
-            let detail = if hit_eff >= 0 { decl_str(pool, effs[hit_eff].detail) } else { decl_str(pool, nodes[hit_node].target) };
+    let sim_forbidden = EF_OS_TIME | EF_FS | EF_NET | EF_THREAD | EF_EXTERN | EF_BLOCKING;
+    for ef in effs {
+        if ef.kind != EFFECT_MASK || ef.fn_ < 0 || ef.fn_ >= nf || !in_sim[ef.fn_] { continue; }
+        if (ef.line & sim_forbidden) != 0 {
+            let rfile = if ef.fn_ < locs.len { decl_str(pool, locs[ef.fn_].file) } else { "<sim>" };
+            let rline = if ef.fn_ < locs.len { locs[ef.fn_].line } else { 1 };
             check_error(rfile, rline,
                         str("non-deterministic OS I/O/clock/thread escape in sim fn `",
-                            decl_str(pool, fns[root].name), "` reaching `",
-                            decl_str(pool, fns[hit_fn].name), "` (", detail, ")"));
+                            decl_str(pool, fns[ef.fn_].name), "` (effects: ",
+                            decl_str(pool, ef.detail), ")"));
         }
     }
 }

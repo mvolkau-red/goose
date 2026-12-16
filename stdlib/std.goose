@@ -917,6 +917,32 @@ fn fold<T, A, F>(xs: const T[:], acc: A) -> A {
     return a;
 }
 
+// Stage 36B: Destination-fused zero-temp push combinators (0 intermediate `[>..]` buffers).
+fn map_into<T, U, F>(xs: const T[:], dst: U[>..]&) {
+    for &x in xs { dst.push(F(x)); }
+}
+
+fn filter_into<T, F>(xs: const T[:], dst: T[>..]&) {
+    for &x in xs { if F(x) { dst.push(copy(x)); } }
+}
+
+fn filter_map_into<T, U, F>(xs: const T[:], dst: U[>..]&) {
+    for &x in xs {
+        let v, ok = F(x);
+        if ok { dst.push(v); }
+    }
+}
+
+fn zip_each<A, B, F>(a: const A[:], b: const B[:]) {
+    let n = if a.len < b.len { a.len } else { b.len };
+    for i in 0..n { F(a[i], b[i]); }
+}
+
+fn zip_map_into<A, B, U, F>(a: const A[:], b: const B[:], dst: U[>..]&) {
+    let n = if a.len < b.len { a.len } else { b.len };
+    for i in 0..n { dst.push(F(a[i], b[i])); }
+}
+
 fn sum<T>(xs: const T[:]) -> T {
     var s = default<T>();
     for &x in xs { s += x; }

@@ -612,6 +612,8 @@ GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
             case Q_IS_ENUM: return "is_enum";
             case Q_IS_SLICE: return "is_slice";
             case Q_IS_ARRAY: return "is_array";
+            case Q_EFFECTS_HAS: return "effects_has";
+            case Q_EFFECTS_MASK: return "effects";
         }
         return "query";
     };

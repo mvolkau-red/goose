@@ -56,6 +56,7 @@ set(goose_headers
     src/utils.h
     src/blake3.h
     src/cas.h
+    src/diagnostics.h
     src/ast_hash.h
     src/small_vector.h
     src/flat_map.h

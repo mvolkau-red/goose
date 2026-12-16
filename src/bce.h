@@ -1345,10 +1345,8 @@ struct BCE {
         // A value read out of storage or returned by a call has no base, but
         // a narrow integer type still bounds it.
         if (Is<Index>(n) || Is<Dot>(n) || Is<Call>(n))
-            return Derived(n, [&] {
-                return IsIndexT(n->exprtype) ? IndexTypeTerm(n->exprtype) : TypeRangeTerm(n);
-            });
-        // An if's value, as the join named it (IfExpr::BceWalk).
+            return Derived(n, [&] { return StorageOrCallTerm(n); });
+        // An if's value, cached in `derived` by `IfExpr::BceWalk`.
         if (Is<IfExpr>(n) && !IsIndexT(n->exprtype)) {
             auto it = mode == M_KILLS ? derived.end() : derived.find(n);
             return it != derived.end() && it->second.second == nextgen ? it->second.first : Term {};
@@ -1358,6 +1356,74 @@ struct BCE {
         return {};
     }
 
+    // Stage 36B: `#mono` 1-edge BCE difference constraint (`offs[i] <= offs[i + 1]`).
+    // Keyed by `(pid, pgen, mono_epoch)`; gated to `sealed` fields or `trusted` functions,
+    // sub-64-bit integers only (never clamps `u64`), and invalidated on ANY write, call, or join.
+    int mono_epoch = 0;
+    map<tuple<int, int, int>, vector<pair<Term, Base>>> mono_reads;
+
+    bool IsMonoArray(Node *obj) const {
+        if (!obj) return false;
+        if (auto u = Is<Unary>(obj); u && u->op == T_BITAND) obj = u->child;
+        bool in_trusted = judging && judging->sf && judging->sf->trusted;
+        if (auto id = Is<Ident>(obj); id && id->vdef)
+            return in_trusted && HasNote(id->vdef->notes, "mono");
+        if (auto d = Is<Dot>(obj); d && d->IsField() && d->obj && d->obj->exprtype) {
+            auto t = d->obj->exprtype;
+            if (t->kind == TY_REF && t->ref) t = t->ref->sub;
+            if (t && t->kind == TY_STRUCT && t->struc && t->struc->inst &&
+                d->fieldidx >= 0 && d->fieldidx < (int)t->struc->inst->st->fields.size()) {
+                auto &fld = t->struc->inst->st->fields[d->fieldidx];
+                return HasNote(fld.notes, "mono") &&
+                       (fld.sealed || t->struc->inst->st->issealed || in_trusted);
+            }
+        }
+        return false;
+    }
+
+    Term MonoIndexTerm(Index *ix) {
+        if (mode == M_KILLS || !ix || !IsMonoArray(ix->obj)) return {};
+        auto pid = PlaceOf(ix->obj);
+        if (pid < 0) return {};
+        auto it = TermOf(ix->idx);
+        if (!it.ok || !CmpAdmissible(it)) return {};
+        auto t = ix->exprtype;
+        if (!t || t->kind != TY_INT || t->intstorage == IS_VARINT || IntBits(t->intstorage) >= 64)
+            return {};
+        Base m = TmpBase();
+        auto [lo, hi] = IntRange(t->intstorage);
+        tmpival[m.id] = { lo, hi };
+        if (lo >= 0) AddFactB(Zero(), m, 0);
+        auto key = tuple<int, int, int> { pid, LenBase(pid).gen, mono_epoch };
+        auto &prev = mono_reads[key];
+        for (auto &[pit, pbase] : prev) {
+            if (Query(pit.b, it.b, SatSub(it.off, pit.off))) AddFactB(pbase, m, 0);
+            if (Query(it.b, pit.b, SatSub(pit.off, it.off))) AddFactB(m, pbase, 0);
+        }
+        if (prev.size() < 4) prev.push_back({ it, m });
+        return Term { true, m, 0 };
+    }
+
+    Term IndexOfTerm(Call *c, Node *rn) {
+        if (mode == M_KILLS || !c || !rn) return {};
+        auto lent = LenTermOf(rn);
+        if (!lent.ok) return {};
+        Base m = TmpBase();
+        tmpival[m.id] = { 0, LENMAX };
+        AddFactB(Zero(), m, 0);
+        AddFactB(m, lent.b, SatSub(lent.off, 1));
+        return Term { true, m, 0 };
+    }
+
+    // A value read out of storage or returned by a call has no base, but
+    // a narrow integer type still bounds it.
+    Term StorageOrCallTerm(Node *n) {
+        if (auto ix = Is<Index>(n)) {
+            auto t = MonoIndexTerm(ix);
+            if (t.ok) return t;
+        }
+        return IsIndexT(n->exprtype) ? IndexTypeTerm(n->exprtype) : TypeRangeTerm(n);
+    }
     // The storage range of a value of a sub-64-bit integer type (§6.2: every
     // operation computes at its type, so no such value lies outside it).
     Term TypeRangeTerm(Node *n) {
@@ -1644,6 +1710,7 @@ struct BCE {
     // A rebind is told apart from a shrink: the invariants survive it
     // where a write restates them after it (LeLenHolds).
     void BumpPlace(int pid, int dir, bool rebind = false) {   // dir: +1 grow, -1 shrink, 0 unknown.
+        mono_epoch++;
         if (!freshvars || !freshvars->count(places[pid].rootv)) anybump = true;
         auto old = LenBase(pid);
         flow.pgen.Set(pid, ++nextgen);
@@ -1785,6 +1852,7 @@ struct BCE {
     }
 
     void StorageWriteKill(int tk, VarDef *tu, VarDef *chainroot, TypeExpr *only = nullptr) {
+        mono_epoch++;
         NoteStorage(UltTarget(tk, tu));
         for (size_t i = 0; i < places.size(); i++)
             if (!OtherArray((int)i, only) && AffectedByWrite((int)i, -1, tk, tu, chainroot))
@@ -1958,6 +2026,7 @@ struct BCE {
     // A write into the storage place recvpid names, by the aliasing rules of
     // a direct write to it.
     void KillPlaceWrite(int recvpid, TypeExpr *only = nullptr) {
+        mono_epoch++;
         for (size_t i = 0; i < places.size(); i++)
             if (!OtherArray((int)i, only) &&
                 AffectedByWrite((int)i, recvpid, UK_OPAQUE, nullptr, nullptr))
@@ -1972,6 +2041,7 @@ struct BCE {
     // parameter kept, which stands for this body's arguments to it -- may
     // name whatever is reachable.
     void KillClassWrite(VarDef *cls, TypeExpr *only = nullptr) {
+        mono_epoch++;
         auto own = ownclasses.count(cls) != 0;
         for (size_t i = 0; i < places.size(); i++) {
             if (OtherArray((int)i, only)) continue;
@@ -1998,6 +2068,7 @@ struct BCE {
     // one, or into one, measures the slice or array it holds -- which is
     // never a resizable array (§3.4).
     void ElementWriteKill(int tk, VarDef *tu) {
+        mono_epoch++;
         if (tk == UK_STATIC) return;   // Static data is never writable.
         NoteStorage(UltTarget(tk, tu));
         for (size_t i = 0; i < places.size(); i++) {
@@ -2911,6 +2982,7 @@ struct BCE {
     }
 
     void PointeeWriteKill(Node *lval, TypeExpr *pt) {
+        mono_epoch++;
         // A slice stored through a reference to one replaces the slice its
         // slot holds; what that slice viewed is not written.
         auto slice = pt && pt->kind == TY_SLICE;
@@ -3687,6 +3759,7 @@ struct BCE {
     // whose base a flow states nothing about is left out: what that flow
     // knows of it is only its axioms, which hold of the joined value anyway.
     Flow Meet(const Flow &a, const Flow &b, span<const Phi> vals = {}) {
+        mono_epoch++;
         Flow r;
         for (auto &f : a.facts)
             for (auto &g : b.facts)
@@ -3813,6 +3886,8 @@ struct BCE {
         wkinds.clear();
         relpids.clear();
         derived.clear();
+        mono_reads.clear();
+        mono_epoch = 0;
         effectfulterms.clear();
         cands.clear();
         ge0.clear();
@@ -3899,6 +3974,7 @@ struct BCE {
             flow = Flow {};
             SeedEntryFacts(sp);
             derived.clear();
+            mono_reads.clear();
             Walk(sp->body);
             auto dropped = false;
             for (auto it = u64ok.begin(); it != u64ok.end();) {
@@ -3951,6 +4027,7 @@ struct BCE {
         flow = Flow {};
         SeedEntryFacts(sp);
         derived.clear();
+        mono_reads.clear();
         Walk(sp->body);
     }
 
@@ -4426,6 +4503,7 @@ GOOSE_IMPL bool SliceExpr::BceWalk(BCE &b) {
 // an assignment of it kills (Assign::BceWalk), for the builtins that
 // exchange a linear value where it lies (take, replace).
 inline void BceUnknownWrite(BCE &b, Node *lval) {
+    b.mono_epoch++;
     auto lt = lval->exprtype;
     if (lt && lt->kind == TY_REF) {
         auto ch = b.ChainOf(lval);
@@ -4512,7 +4590,7 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
     // that exist.
     auto pinrecv = b.mode != BCE::M_KILLS &&
                    (builtin == B_PUSH || builtin == B_APPEND || builtin == B_RESIZE ||
-                    builtin == B_POP_N);
+                    builtin == B_POP_N || builtin == B_INDEX_OF || builtin == B_ALLOC_INDEX);
     auto recvpid = -1, recvgen = 0;
     auto pin = [&](Node *rn) {
         recvpid = b.PlaceOf(rn);
@@ -4561,11 +4639,27 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                 if (rn) BceUnknownWrite(b, rn);
                 break;
             case B_MOVE_FROM:
+                b.mono_epoch++;
                 // The copy writes the slice captured before the source ran.
                 // A source-side rebind can give the receiver another target.
                 if (b.HasKillEffects(arg0))
                     b.StorageWriteKill(BCE::UK_OPAQUE, nullptr, nullptr);
                 else b.KillArgStorage(rn);
+                break;
+            case B_INDEX_OF:
+                if (b.mode != BCE::M_KILLS && !recvmoved && rn) {
+                    bool whole_safe = poolcheck;
+                    if (!whole_safe && rn->exprtype) {
+                        auto rt = rn->exprtype;
+                        if (rt->kind == TY_REF && rt->ref) rt = rt->ref->sub;
+                        if (rt && rt->kind == TY_ARRAY && rt->arr && rt->arr->akind != A_LIMITED)
+                            whole_safe = true;
+                    }
+                    if (whole_safe) {
+                        auto t = b.IndexOfTerm(this, rn);
+                        if (t.ok) b.derived[this] = { t, b.nextgen };
+                    }
+                }
                 break;
             case B_PUSH:
                 if (recvmoved) b.GrowShrinkKill(rn, 0);
@@ -4578,7 +4672,14 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                                                                                : INT64_MIN);
                 break;
             }
-            case B_ALLOC_INDEX: case B_ALLOC_REF: case B_ALLOC_SLICE: case B_REALLOC_SLICE:
+            case B_ALLOC_INDEX:
+                b.GrowShrinkKill(rn, 1, INT64_MIN, true);
+                if (b.mode != BCE::M_KILLS && !recvmoved && rn) {
+                    auto t = b.IndexOfTerm(this, rn);
+                    if (t.ok) b.derived[this] = { t, b.nextgen };
+                }
+                break;
+            case B_ALLOC_REF: case B_ALLOC_SLICE: case B_REALLOC_SLICE:
                 b.GrowShrinkKill(rn, 1, INT64_MIN, true);
                 break;
             case B_FORMAT:
@@ -4671,6 +4772,7 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
         }
         return true;
     }
+    if (builtin < 0) b.mono_epoch++;
     if (fvbody) {
         // The function value is this body's own code, bound to the call's
         // arguments: its checks are judged from scratch (it runs inside the
@@ -4684,6 +4786,7 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
             b.Walk(fvbody);
             b.loopdepth--;
             b.flow = std::move(saved);
+            b.mono_epoch++;
         }
         for (auto p : fvparams) if (p) b.BumpVar(p, false);
         b.StripKills(fvbody);
@@ -4730,6 +4833,7 @@ GOOSE_IMPL bool Block::BceWalk(BCE &b) {
 GOOSE_IMPL bool IfExpr::BceWalk(BCE &b) {
     if (lowered) return b.Walk(lowered);
     b.Walk(cond);
+    b.mono_epoch++;
     if (b.mode == BCE::M_KILLS) {
         b.Walk(thenb);
         b.Walk(elseb);
@@ -4741,6 +4845,7 @@ GOOSE_IMPL bool IfExpr::BceWalk(BCE &b) {
     auto fellthen = b.Walk(thenb);
     auto thenf = std::move(b.flow);
     b.flow = std::move(base);
+    b.mono_epoch++;
     if (killfree) b.CondFacts(cond, false);
     auto fellelse = b.Walk(elseb);
     // An earlier walk's value base, which this one replaces or drops.
@@ -4768,6 +4873,7 @@ GOOSE_IMPL bool IfExpr::BceWalk(BCE &b) {
         }
     }
     b.flow = b.Meet(thenf, b.flow, val);
+    b.mono_epoch++;
     if (!val.empty()) b.derived[this] = { BCE::Term { true, val[0].p, 0 }, b.nextgen };
     return true;
 }
@@ -4809,6 +4915,7 @@ GOOSE_IMPL bool MatchExpr::BceWalk(BCE &b) {
     auto anyfell = false;
     for (auto &arm : arms) {
         b.flow = base;
+        b.mono_epoch++;
         if (admissible && arm.pat.kind != P_WILDCARD) {
             // Several values and ranges bound the scrutinee by their hull.
             auto lo = arm.ranges[0].lo, hi = arm.ranges[0].hi;
@@ -4828,6 +4935,7 @@ GOOSE_IMPL bool MatchExpr::BceWalk(BCE &b) {
     }
     if (!anyfell) { b.flow = std::move(base); return false; }
     b.flow = std::move(acc);
+    b.mono_epoch++;
     return true;
 }
 
@@ -4867,7 +4975,9 @@ GOOSE_IMPL bool While::BceWalk(BCE &b) {
     auto exitf = b.flow;
     auto killfree = !b.HasKillEffects(cond);
     if (killfree) b.CondFacts(cond, true);
+    b.mono_epoch++;
     b.Walk(body);
+    b.mono_epoch++;
     if (condbreaks) {
         b.flow = std::move(top);
     } else {
@@ -4894,7 +5004,9 @@ GOOSE_IMPL bool LoopExpr::BceWalk(BCE &b) {
     b.StripKills(body, !lv.Empty() ? &kills : nullptr);
     if (b.mode == BCE::M_JUDGE) BCE::FinishLoopViews(lv, kills, hoistrefs, hoistfields);
     auto exitf = b.flow;
+    b.mono_epoch++;
     b.Walk(body);
+    b.mono_epoch++;
     b.flow = std::move(exitf);
     b.loopdepth--;
     return true;
@@ -5044,7 +5156,9 @@ GOOSE_IMPL bool ForLoop::BceWalk(BCE &b) {
     }
     if ((iterkind == IK_RANGE || iterkind == IK_COUNT) && idxdef)
         b.AddFactB(BCE::Zero(), b.VarBase(idxdef), 0);
+    b.mono_epoch++;
     b.Walk(body);
+    b.mono_epoch++;
     b.flow = std::move(exitf);
     b.loopdepth--;
     if (!pushpids.empty()) {
@@ -5150,7 +5264,9 @@ GOOSE_IMPL bool Defer::BceWalk(BCE &b) {
         auto saved = std::move(b.flow);
         b.flow = BCE::Flow {};
         b.loopdepth++;
+        b.mono_epoch++;
         b.Walk(body);
+        b.mono_epoch++;
         b.loopdepth--;
         b.flow = std::move(saved);
     }
@@ -5210,6 +5326,7 @@ GOOSE_IMPL bool Assign::BceWalk(BCE &b) {
     b.WalkLvalParts(lval);
     auto gen = b.nextgen;
     b.Walk(rhs);
+    if (Is<Index>(lval)) b.mono_epoch++;
     if (op == T_DOTASSIGN) {
         auto ch = b.ChainOf(lval);
         if (Is<Ident>(lval) && ch.kind == BCE::CH_OK) {
@@ -5305,6 +5422,7 @@ GOOSE_IMPL bool Assign::BceWalk(BCE &b) {
 
 GOOSE_IMPL bool IncDec::BceWalk(BCE &b) {
     b.WalkLvalParts(lval);
+    if (Is<Index>(lval)) b.mono_epoch++;
     auto lt = lval->exprtype;
     if (lt && lt->kind == TY_REF) {
         b.PointeeWriteKill(lval, lt->ref->sub);

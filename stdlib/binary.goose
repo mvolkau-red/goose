@@ -283,3 +283,60 @@ fn write_u64be(out: u8[>..]&, v: u64) {
 fn write_i64be(out: u8[>..]&, v: i64) { write_u64be(out, v as! u64); }
 fn write_f32be(out: u8[>..]&, v: f32) { write_u32be(out, bits_of_f32(v)); }
 fn write_f64be(out: u8[>..]&, v: f64) { write_u64be(out, bits_of_f64(v)); }
+
+// ---- Stage 36B: Zero-temp linear length-prefix PatchScope (Axiom A1) ----
+// Reserves a fixed 4-byte or 8-byte length prefix directly in `out`, then patches
+// the exact payload byte count in place on `seal_*_scope` (0 scratch `[>..]` buffers).
+// Because `PatchScope` is returned as `linear PatchScope`, forgetting to seal a frame
+// on any path is a compile-time error!
+sealed struct PatchScope {
+    off:   i64,
+    start: i64,
+}
+
+fn put_u32be(dst: u8[:], off: i64, v: u32) {
+    assert(off >= 0 && off <= dst.len - 4);
+    dst[off] = (v >> 24) as! u8;
+    dst[off + 1] = (v >> 16) as! u8;
+    dst[off + 2] = (v >> 8) as! u8;
+    dst[off + 3] = v as! u8;
+}
+
+trusted fn open_u32_scope(out: u8[>..]&) -> linear PatchScope {
+    let off = out.len;
+    write_u32le(out, 0);
+    return PatchScope { off: off, start: out.len };
+}
+
+trusted fn seal_u32_scope(out: u8[>..]&, s: linear PatchScope) -> i64 {
+    let n = out.len - s.start;
+    assert(n >= 0 && n <= 0xFFFFFFFF && s.off >= 0 && s.off <= out.len - 4);
+    put_u32le(out[..], s.off, n as! u32);
+    return n;
+}
+
+trusted fn open_u32be_scope(out: u8[>..]&) -> linear PatchScope {
+    let off = out.len;
+    write_u32be(out, 0);
+    return PatchScope { off: off, start: out.len };
+}
+
+trusted fn seal_u32be_scope(out: u8[>..]&, s: linear PatchScope) -> i64 {
+    let n = out.len - s.start;
+    assert(n >= 0 && n <= 0xFFFFFFFF && s.off >= 0 && s.off <= out.len - 4);
+    put_u32be(out[..], s.off, n as! u32);
+    return n;
+}
+
+trusted fn open_u64_scope(out: u8[>..]&) -> linear PatchScope {
+    let off = out.len;
+    write_u64le(out, 0);
+    return PatchScope { off: off, start: out.len };
+}
+
+trusted fn seal_u64_scope(out: u8[>..]&, s: linear PatchScope) -> i64 {
+    let n = out.len - s.start;
+    assert(n >= 0 && s.off >= 0 && s.off <= out.len - 8);
+    put_u64le(out[..], s.off, n as! u64);
+    return n;
+}

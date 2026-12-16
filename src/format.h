@@ -10,6 +10,11 @@
 // before a closing bracket, and a parse to the same dump and documentation.
 // Format is pure, so the language server can call it as well.
 #pragma once
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace goose {
 
@@ -971,6 +976,7 @@ inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
         std::error_code ec2;
         if (e.is_directory(ec2)) {
             if ((!name.empty() && name[0] == '.') || name == "comptime-generated" ||
+                name == "build" || name == "third_party" ||
                 filesystem::exists(e.path() / "CMakeCache.txt", ec2))
                 it.disable_recursion_pending();
             continue;
@@ -985,6 +991,14 @@ inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
 // `goose format [--check] [path...]`, or `goose format [-]` for standard
 // input. Exits with 0 where every file is formatted (or now is), 1 where
 // --check found one that is not, and 2 on any error, which wins.
+inline bool IsStdinTty() {
+#ifdef _WIN32
+    return _isatty(_fileno(stdin)) != 0;
+#else
+    return isatty(STDIN_FILENO) != 0;
+#endif
+}
+
 GOOSE_IMPL int RunFormat(const vector<string> &args) {
     auto check = false, verify = false, usestdin = false;
     vector<string> paths;
@@ -1023,6 +1037,9 @@ GOOSE_IMPL int RunFormat(const vector<string> &args) {
         }
         return code;
     };
+    if (paths.empty() && !usestdin && IsStdinTty()) {
+        paths.push_back(".");
+    }
     if (paths.empty()) {
         SetBinaryStdio();
         string in;

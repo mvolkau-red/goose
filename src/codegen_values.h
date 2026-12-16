@@ -636,9 +636,22 @@ GOOSE_IMPL string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const 
         case T_MINUS: return cat("gs_sub_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_MUL:   return cat("gs_mul_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_DIV: case T_MOD:
-            if (!nonneg) return DivX(op == T_DIV, s, l, r, line);
-            return cat("(", ct, ")((uint64_t)(", lx, op == T_DIV ? ") / " : ") % ", "(uint64_t)(",
-                       rx, "))");
+            if (nonneg)
+                return cat("(", ct, ")((uint64_t)(", lx, op == T_DIV ? ") / " : ") % ", "(uint64_t)(",
+                           rx, "))");
+            if (nochk) {
+                if (IsUnsigned(s))
+                    return cat("(", ct, ")(", lx, op == T_DIV ? " / " : " % ", rx, ")");
+                if (op == T_DIV)
+                    return cat("(", ct, ")((int64_t)(", lx, ") / (int64_t)(", rx, "))");
+                // Signed Euclidean `%` with Z3-discharged zero/MIN-div-(-1) check (unsigned add avoids UB on INT64_MIN).
+                auto a = T(), b = T(), rem = T();
+                L("int64_t ", a, " = (int64_t)(", lx, "), ", b, " = (int64_t)(", rx, ");");
+                L("int64_t ", rem, " = ", a, " % ", b, "; if (", rem, " < 0) ", rem,
+                  " = (int64_t)((uint64_t)", rem, " + (", b, " < 0 ? ((uint64_t)0 - (uint64_t)", b, ") : (uint64_t)", b, "));");
+                return cat("(", ct, ")(", rem, ")");
+            }
+            return DivX(op == T_DIV, s, l, r, line);
         case T_BITAND: return cat("(", ct, ")(", lx, " & ", rx, ")");
         case T_BITOR:  return cat("(", ct, ")(", lx, " | ", rx, ")");
         case T_XOR:    return cat("(", ct, ")(", lx, " ^ ", rx, ")");

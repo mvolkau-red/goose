@@ -12,6 +12,7 @@
 #include "stdlib_cache.h"
 #include "ast.h"
 #include "ast_ops.h"
+#include "diagnostics.h"
 #include "ast_hash.h"
 #include "builtins.h"
 #include "gfx.h"

@@ -145,8 +145,16 @@ void ResetTypeCheckState(Ast &ast);
 
 // Optimizer & static checks (tu_optimize.cpp)
 void RunParCheck(Ast &ast);
+struct Purity;
+struct SFunction;
+struct AuditSnapshot {
+    set<SFunction *> found;
+    set<FnSpec *> reached_specs;
+};
+AuditSnapshot CaptureAuditSnapshot(Ast &ast);
 void RunAuditReport(Ast &ast, FILE *msgs, const string &format = "text");
-void RunAuditPolicy(Ast &ast, const string &policy_path);
+void RunAuditPolicy(Ast &ast, const string &policy_path, const Purity *purity = nullptr,
+                    const AuditSnapshot *snap = nullptr);
 OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool fast = false);
 
 // Bounds-check elimination (tu_bce.cpp)

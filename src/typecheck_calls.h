@@ -3590,6 +3590,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
         auto vd = NewVar(p.name, pt, p.line.line ? p.line : sf->line, p.isvar,
                          i < oldparams.size() ? oldparams[i] : nullptr);
         vd->isparam = true;
+        vd->notes = p.notes;
         vd->assigned = vd->maybeassigned = true;
         TrackLinear(vd);
         for (auto li : spec->litparams) if (li == (int)i) vd->unsized = true;

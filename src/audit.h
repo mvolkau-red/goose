@@ -10,11 +10,12 @@
 
 namespace goose {
 
-inline void AuditCollect(Ast &ast, set<SFunction *> &found) {
+inline void AuditCollect(Ast &ast, set<SFunction *> &found, set<FnSpec *> *reached_specs = nullptr) {
     set<FnSpec *> seen;
     function<void(Node *)> walk;
     function<void(FnSpec *)> reach = [&](FnSpec *sp) {
         if (!sp || !seen.insert(sp).second) return;
+        if (reached_specs) reached_specs->insert(sp);
         if (sp->sf->isextern || sp->sf->trusted) found.insert(sp->sf);
         if (sp->body) walk(sp->body);
     };
@@ -25,6 +26,7 @@ inline void AuditCollect(Ast &ast, set<SFunction *> &found) {
             for (auto &fs : c->fmtspecs) reach(fs.second);
             for (auto d : c->dispatch) reach(d);
         }
+        if (auto ib = Is<InlineBlock>(n)) reach(ib->spec);
         RunChildren(n, walk);
     };
     auto mainsf = ast.MainFunction();
@@ -177,13 +179,17 @@ inline void AuditReport(Ast &ast, FILE *out, const string &format = "text") {
     }
 }
 
-// --audit-policy <file>: enforces which modules may reach `extern fn` or `trusted fn`.
+// --audit-policy <file>: enforces which modules may reach `extern fn`, `trusted fn`,
+// or transitive Axiom A3 effects (`allow-effect` / `deny-effect`).
 // Policy file lines:
 //   allow-extern  <stdlib|package|path-substring>
 //   allow-trusted <stdlib|package|path-substring>
 //   deny-extern   <stdlib|package|path-substring>
 //   deny-trusted  <stdlib|package|path-substring>
-inline void AuditCheckPolicy(Ast &ast, const string &policy_path) {
+//   allow-effect  <EffectName> <stdlib|package|*|path-substring>
+//   deny-effect   <EffectName> <stdlib|package|*|path-substring>
+inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *purity = nullptr,
+                             const AuditSnapshot *snap = nullptr) {
     auto report_err = [&](string msg) {
         Diagnostic d;
         d.message = d.text = std::move(msg);
@@ -195,7 +201,9 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path) {
         return;
     }
     struct Rule { bool is_ext; bool is_allow; string pat; };
+    struct EffRule { uint32_t bit; string eff_name; bool is_allow; string pat; };
     vector<Rule> rules;
+    vector<EffRule> eff_rules;
     auto trim = [](string s) {
         auto a = s.find_first_not_of(" \t\r\n");
         if (a == string::npos) return string();
@@ -216,15 +224,32 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path) {
             continue;
         }
         auto verb = line.substr(0, sp);
-        auto pat = trim(line.substr(sp + 1));
-        if (pat.empty()) {
+        auto rest = trim(line.substr(sp + 1));
+        if (rest.empty()) {
             report_err(cat("audit-policy: ", policy_path, ":", lineno, ": missing pattern after ", verb));
             continue;
         }
-        if (verb == "allow-extern") rules.push_back({ true, true, pat });
-        else if (verb == "allow-trusted") rules.push_back({ false, true, pat });
-        else if (verb == "deny-extern") rules.push_back({ true, false, pat });
-        else if (verb == "deny-trusted") rules.push_back({ false, false, pat });
+        if (verb == "allow-extern") rules.push_back({ true, true, rest });
+        else if (verb == "allow-trusted") rules.push_back({ false, true, rest });
+        else if (verb == "deny-extern") rules.push_back({ true, false, rest });
+        else if (verb == "deny-trusted") rules.push_back({ false, false, rest });
+        else if (verb == "allow-effect" || verb == "deny-effect") {
+            auto sp2 = rest.find_first_of(" \t");
+            if (sp2 == string::npos) {
+                report_err(cat("audit-policy: ", policy_path, ":", lineno,
+                               ": expected '", verb, " <EffectName> <pattern>'"));
+                continue;
+            }
+            auto ename = rest.substr(0, sp2);
+            auto pat = trim(rest.substr(sp2 + 1));
+            uint32_t bit = ParseEffectBit(ename);
+            if (!bit || bit == EF_PURE_SENTINEL || pat.empty()) {
+                report_err(cat("audit-policy: ", policy_path, ":", lineno,
+                               ": invalid effect name or pattern '", rest, "'"));
+                continue;
+            }
+            eff_rules.push_back({ bit, ename, verb == "allow-effect", pat });
+        }
         else report_err(cat("audit-policy: ", policy_path, ":", lineno, ": unknown directive '", verb, "'"));
     }
     auto match_pat = [&](int fileidx, const string &norm, const string &p) -> bool {
@@ -233,8 +258,11 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path) {
         if (p == "package" && ast.FetchedOrBuiltinFile(fileidx)) return true;
         return norm.find(p) != string::npos;
     };
-    set<SFunction *> found;
-    AuditCollect(ast, found);
+    set<SFunction *> found_local;
+    set<FnSpec *> reached_local;
+    if (!snap) AuditCollect(ast, found_local, &reached_local);
+    const auto &found = snap ? snap->found : found_local;
+    const auto &reached_specs = snap ? snap->reached_specs : reached_local;
     for (auto sf : found) {
         auto fidx = sf->line.fileidx;
         const auto &file = ast.sources[fidx].first;
@@ -257,6 +285,48 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path) {
                             sf->qname, " in ", file, " is disallowed by ", policy_path);
             d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
             ast.Report(d);
+        }
+    }
+    if (!eff_rules.empty() && purity) {
+        // Collect unique effect bits referenced by rules.
+        vector<uint32_t> bits;
+        for (auto &er : eff_rules)
+            if (find(bits.begin(), bits.end(), er.bit) == bits.end()) bits.push_back(er.bit);
+        set<pair<SFunction *, uint32_t>> reported;
+        for (auto sp : reached_specs) {
+            if (!sp || sp->isfunval || !sp->sf) continue;
+            auto sf = sp->sf;
+            int fidx = sf->line.fileidx;
+            if (fidx < 0 || fidx >= (int)ast.sources.size()) continue;
+            uint32_t mask = purity->EffectsOf(sp);
+            const auto &file = ast.sources[fidx].first;
+            auto norm = file;
+            for (auto &c : norm) if (c == '\\') c = '/';
+            for (uint32_t bit : bits) {
+                if ((mask & bit) == 0) continue;
+                bool has_allow = false, decided = false, ok = true;
+                string ename;
+                for (auto &er : eff_rules) {
+                    if (er.bit != bit) continue;
+                    if (ename.empty()) ename = er.eff_name;
+                    if (er.is_allow) has_allow = true;
+                    if (!decided && match_pat(fidx, norm, er.pat)) {
+                        ok = er.is_allow;
+                        decided = true;
+                    }
+                }
+                if (!decided && has_allow) ok = false;
+                if (!ok && reported.insert({ sf, bit }).second) {
+                    Diagnostic d;
+                    d.where = { fidx, sf->line.line, sf->line.col, sf->line.line, sf->line.col };
+                    auto blame = purity->DescribeEffect(sp, bit);
+                    d.message = cat("--audit-policy: fn ", sf->qname, " in ", file,
+                                    " has disallowed transitive effect ", ename,
+                                    blame.empty() ? "" : cat(" (", blame, ")"));
+                    d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
+                    ast.Report(d);
+                }
+            }
         }
     }
 }

@@ -417,10 +417,15 @@ GOOSE_IMPL Node *ConstFor::Clone1(Ast &ast) const {
 GOOSE_IMPL Node *ConstQuery::Clone1(Ast &ast) const {
     auto q = ast.New<ConstQuery>(line, query, name);
     q->arg = arg;
+    q->fn_ns = fn_ns;
     for (auto t : types) q->types.push_back(ast.CloneExpansionType(t));
     q->owner = owner;
     q->field = field;
     q->resolved = CloneOrNull(ast, resolved);
+    q->explicit_ns = explicit_ns;
+    q->resolved_sf = resolved_sf;
+    q->resolved_spec = resolved_spec;
+    q->resolved_fv_body = resolved_fv_body;
     return q;
 }
 

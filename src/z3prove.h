@@ -1407,6 +1407,8 @@ struct ContractProver {
         }
         if (auto cl = Is<Call>(n); cl && cl->builtin < 0 && cl->spec && cl->spec->rets.size() == 1)
             return cl->spec->rets[0];
+        if (auto ib = Is<InlineBlock>(n); ib && ib->spec && ib->spec->rets.size() == 1)
+            return ib->spec->rets[0];
         if (auto ix = Is<Index>(n); ix && ix->obj && ix->obj->exprtype) {
             auto ot = ix->obj->exprtype;
             if (ot->kind == TY_REF && ot->ref) ot = ot->ref->sub;
@@ -1596,6 +1598,40 @@ struct ContractProver {
                 auto a = E(ac->child);
                 auto to = SortOf(n->exprtype);
                 if (!a || !IsBv(a) || !to || !IsBvSort(to)) return nullptr;
+                // Stage 36B: Z3 narrowing integer `as` check discharge (`AsCast::nochk`).
+                if (!dry && !ovfoff && !snapping && !ac->unchecked && !ac->nochk &&
+                    ac->totype && ac->totype->kind == TY_INT && ac->totype->intstorage != IS_VARINT &&
+                    ac->child && ac->child->exprtype && ac->child->exprtype->kind == TY_INT &&
+                    ac->child->exprtype->intstorage != IS_VARINT &&
+                    ac->child->exprtype->intstorage != ac->totype->intstorage) {
+                    auto st_is = ac->child->exprtype->intstorage;
+                    auto tt_is = ac->totype->intstorage;
+                    if (Width(a) == (unsigned)IntBits(st_is) && SourceUnsigned(ac->child) == IsUnsigned(st_is)) {
+                        auto asort = Z3_get_sort(c, a);
+                        Z3_ast ok = nullptr;
+                        if (SourceUnsigned(ac->child)) {
+                            uint64_t src_hi = (st_is == IS_U64) ? UINT64_MAX : (uint64_t)IntRange(st_is).second;
+                            uint64_t dst_hi = (tt_is == IS_U64) ? UINT64_MAX : (uint64_t)IntRange(tt_is).second;
+                            if (src_hi > dst_hi)
+                                ok = Z3_mk_bvule(c, a, Z3_mk_unsigned_int64(c, dst_hi, asort));
+                        } else if (tt_is == IS_U64) {
+                            ok = Z3_mk_bvsge(c, a, Z3_mk_int64(c, 0, asort));
+                        } else {
+                            auto [slo, shi] = IntRange(st_is);
+                            auto [lo, hi] = IntRange(tt_is);
+                            Z3_ast lo_ok = slo < lo ? Z3_mk_bvsge(c, a, Z3_mk_int64(c, lo, asort)) : nullptr;
+                            Z3_ast hi_ok = shi > hi ? Z3_mk_bvsle(c, a, Z3_mk_int64(c, hi, asort)) : nullptr;
+                            ok = (lo_ok && hi_ok) ? And(lo_ok, hi_ok) : (lo_ok ? lo_ok : hi_ok);
+                        }
+                        if (ok) {
+                            auto keep = rlimit;
+                            rlimit = keep / 10;
+                            auto verdict = Query(ok, nullptr);
+                            rlimit = keep;
+                            if (verdict == 0) ac->nochk = true;
+                        }
+                    }
+                }
                 auto w = Width(a), tw = Z3_get_bv_sort_size(c, to);
                 if (tw == w) return a;
                 if (tw < w) return Z3_mk_extract(c, tw - 1, 0, a);
@@ -2045,24 +2081,36 @@ struct ContractProver {
                 r = Widen(r, SourceUnsigned(b->right), Width(l));
             }
         }
-        Overflow(b->op, l, r, b->exprtype, b->nochk, b->line);
+        Overflow(b->op, l, r, b->exprtype, b->nochk, b->line, b->nonneg);
         return BinOp(b->op, l, r, u);
     }
 
-    // A signed `+`, `-` or `*` is checked in a debug build. Proved free of overflow from the path's
-    // facts (the values wrap, so what holds is true of a release build too), the check is dropped.
-    // Not judged where a clause is read at a state other than the one the program evaluates it in
-    // (ovfoff), and nothing is assumed after: in a release build the operation wraps and goes on.
+    // A signed `+`, `-` or `*` (debug overflow), or integer `/` / `%` (div-by-zero / MIN/-1),
+    // proved trap-free from path facts drops its runtime check (`nochk = true`).
     int ovftotal = 0, ovfproved = 0, ovfoff = 0;
     map<pair<int, int>, pair<int, int>> ovflines;   // (file, line) -> (proved, kept), for z3: annotations
-    void Overflow(TType op, Z3_ast l, Z3_ast r, TypeExpr *t, bool &nochk, const Line &ln) {
+    void Overflow(TType op, Z3_ast l, Z3_ast r, TypeExpr *t, bool &nochk, const Line &ln, bool nonneg = false) {
         if (dry || ovfoff || snapping || nochk || !IsBv(l) || !IsBv(r) || Width(l) != Width(r)) return;
-        if (!t || !IsIntT(t) || IsUnsigned(t->intstorage) || t->intstorage == IS_VARINT) return;
+        if (t && t->kind == TY_REF && t->ref) t = t->ref->sub;
+        if (!t || !IsIntT(t) || t->intstorage == IS_VARINT || Width(l) != (unsigned)IntBits(t->intstorage)) return;
+        bool is_div_mod = (op == T_DIV || op == T_MOD);
+        if (!is_div_mod && IsUnsigned(t->intstorage)) return;
+        if (is_div_mod && nonneg) return;
         Z3_ast ok;
         switch (op) {
             case T_PLUS: ok = And(Z3_mk_bvadd_no_overflow(c, l, r, true), Z3_mk_bvadd_no_underflow(c, l, r)); break;
             case T_MINUS: ok = And(Z3_mk_bvsub_no_overflow(c, l, r), Z3_mk_bvsub_no_underflow(c, l, r, true)); break;
             case T_MUL: ok = And(Z3_mk_bvmul_no_overflow(c, l, r, true), Z3_mk_bvmul_no_underflow(c, l, r)); break;
+            case T_DIV: case T_MOD: {
+                auto sort = Z3_get_sort(c, r);
+                ok = Z3_mk_not(c, Z3_mk_eq(c, r, Z3_mk_int64(c, 0, sort)));
+                if (!IsUnsigned(t->intstorage)) {
+                    auto minv = Z3_mk_int64(c, IntRange(t->intstorage).first, sort);
+                    auto neg1 = Z3_mk_int64(c, -1, sort);
+                    ok = And(ok, Z3_mk_not(c, And(Z3_mk_eq(c, l, minv), Z3_mk_eq(c, r, neg1))));
+                }
+                break;
+            }
             default: return;
         }
         ovftotal++;
@@ -2077,8 +2125,9 @@ struct ContractProver {
         auto proved = verdict == 0;
         if (report) {
             auto file = ln.fileidx < (int)ast.sources.size() ? ast.sources[ln.fileidx].first.c_str() : "?";
-            fprintf(out, "overflow %s:%d: %s (%.1f ms)\n", file, ln.line,
-                    proved ? "proved free of overflow" : verdict == 2 ? "kept (unknown: rlimit)" : "kept", ms);
+            fprintf(out, "%s %s:%d: %s (%.1f ms)\n", is_div_mod ? "divmod" : "overflow", file, ln.line,
+                    proved ? (is_div_mod ? "proved free of div-by-zero/overflow" : "proved free of overflow")
+                           : verdict == 2 ? "kept (unknown: rlimit)" : "kept", ms);
         }
         if (proved) { nochk = true; ovfproved++; }
         (proved ? ovflines[{ ln.fileidx, ln.line }].first : ovflines[{ ln.fileidx, ln.line }].second)++;
@@ -2538,10 +2587,12 @@ struct ContractProver {
                 auto call = static_cast<Call *>(n);
                 if (call->builtin == B_ABORT || call->builtin == B_EXIT) return false;
                 if (call->builtin == B_ASSERT && call->args.size() == 1) {
+                    if (auto bl = Is<BoolLit>(call->args[0]); bl && !bl->val) return false;
                     auto a = E(call->args[0]);
                     if (IsBool(a)) {
+                        // Never elide an assert vacuously under an UNSAT path condition.
                         if (!dry && !call->nobc && IsSideEffectFree(call->args[0]) &&
-                            Query(a, nullptr) == 0) {
+                            Query(a, nullptr) == 0 && Query(Z3_mk_false(c), nullptr) != 0) {
                             call->nobc = true;
                             assertproved++;
                         }
@@ -4009,79 +4060,8 @@ struct ContractProver {
                     if (bk != 2) trap_sites.push_back({ kid, kname, ln.fileidx, ln.line, ln.col, bk });
                 }
             };
-            auto check_arith = [&](TypeExpr *t, bool is_div_mod, bool nonneg, Node *rhs, bool nochk, const Line &ln) {
-                if (!t || t->kind != TY_INT) return;
-                bool is_u = IsUnsigned(t->intstorage);
-                if (is_div_mod && !nonneg) {
-                    auto ri = Is<IntLit>(rhs);
-                    bool safe_lit = ri && ri->val != 0 && (is_u || ri->val != -1);
-                    if (!safe_lit) add_trap(1, "div", ln);
-                } else if (!is_div_mod && !is_u && t->intstorage != IS_VARINT && !nochk) {
-                    add_trap(2, "overflow", ln);
-                }
-            };
             set<SFunction *> seen_fn;
             vector<SFunction *> shadow_fns;
-            function<void(Node *)> scan_body = [&](Node *n) {
-                if (!n) return;
-                if (auto ac = Is<AsCast>(n)) {
-                    if (ac->unchecked && !ac->implicit) narrow_b[bucket_of(ac->line.fileidx)]++;
-                    if (ac->totype && ac->totype->ix && !ac->nobc) add_trap(0, "bounds", ac->line);
-                    if (!ac->unchecked && ac->totype && ac->totype->kind == TY_INT &&
-                        ac->totype->intstorage != IS_VARINT && ac->child && ac->child->exprtype) {
-                        auto st = ac->child->exprtype;
-                        auto is = ac->totype->intstorage;
-                        if (st->kind == TY_FLT) {
-                            add_trap(2, "overflow", ac->line);
-                        } else if (st->kind == TY_INT && st->intstorage != IS_VARINT && st->intstorage != is) {
-                            bool traps = st->intstorage == IS_U64;
-                            if (!traps) {
-                                auto [slo, shi] = IntRange(st->intstorage);
-                                auto [lo, hi] = IntRange(is);
-                                traps = (slo < lo || shi > hi);
-                            }
-                            if (traps) add_trap(2, "overflow", ac->line);
-                        }
-                    }
-                } else if (auto ix = Is<Index>(n)) {
-                    if (!ix->nobc) add_trap(0, "bounds", ix->line);
-                } else if (auto se = Is<SliceExpr>(n)) {
-                    if (!se->nobc) add_trap(0, "bounds", se->line);
-                } else if (auto cl = Is<Call>(n)) {
-                    if ((cl->builtin == B_POP || cl->builtin == B_POP_N) && !cl->nobc)
-                        add_trap(0, "bounds", cl->line);
-                    else if (cl->builtin < 0 && cl->spec && Ast::IsGpuAtomic(cl->spec->sf) && !cl->nobc)
-                        add_trap(0, "bounds", cl->line);
-                    else if (cl->builtin == B_ASSERT && !cl->nobc)
-                        add_trap(3, "assert", cl->line);
-                    else if (cl->builtin == B_ABORT)
-                        add_trap(4, "abort", cl->line);
-                } else if (auto u = Is<Unary>(n)) {
-                    if (u->op == T_MINUS && u->exprtype && u->exprtype->kind == TY_INT &&
-                        !IsUnsigned(u->exprtype->intstorage) && u->exprtype->intstorage != IS_VARINT) {
-                        auto il = Is<IntLit>(u->child);
-                        auto lo = IntRange(u->exprtype->intstorage).first;
-                        if (!il || il->val == lo) add_trap(2, "overflow", u->line);
-                    }
-                } else if (auto b = Is<Binary>(n)) {
-                    if (b->op == T_DIV || b->op == T_MOD)
-                        check_arith(b->exprtype, true, b->nonneg, b->right, false, b->line);
-                    else if (b->op == T_PLUS || b->op == T_MINUS || b->op == T_MUL)
-                        check_arith(b->exprtype, false, false, nullptr, b->nochk, b->line);
-                } else if (auto a = Is<Assign>(n)) {
-                    auto t = a->lval ? a->lval->exprtype : nullptr;
-                    if (t && t->kind == TY_REF && t->ref) t = t->ref->sub;
-                    if (a->op == T_DIVEQ || a->op == T_MODEQ)
-                        check_arith(t, true, false, a->rhs, false, a->line);
-                    else if (a->op == T_PLUSEQ || a->op == T_MINUSEQ || a->op == T_MULEQ)
-                        check_arith(t, false, false, nullptr, a->nochk, a->line);
-                } else if (auto id = Is<IncDec>(n)) {
-                    auto t = id->lval ? id->lval->exprtype : nullptr;
-                    if (t && t->kind == TY_REF && t->ref) t = t->ref->sub;
-                    check_arith(t, false, false, nullptr, id->nochk, id->line);
-                }
-                n->Children(scan_body);
-            };
             for (auto sf : ast.functions)
                 if (sf && sf->shadow_tested) shadow_fns.push_back(sf);
             for (auto sp : ast.fnspecs) {
@@ -4091,7 +4071,11 @@ struct ContractProver {
                     ext_b[bk] += sp->sf->isextern;
                     trusted_b[bk] += sp->sf->trusted;
                 }
-                if (sp->body) scan_body(sp->body);
+                if (sp->body) {
+                    ScanBodyTraps(sp->body, add_trap, [&](const Line &ln) {
+                        narrow_b[bucket_of(ln.fileidx)]++;
+                    });
+                }
             }
             std::sort(trap_sites.begin(), trap_sites.end(), [](const TrapSite &a, const TrapSite &b) {
                 return tie(a.file, a.line, a.col, a.kind_id) < tie(b.file, b.line, b.col, b.kind_id);

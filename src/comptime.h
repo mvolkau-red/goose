@@ -425,7 +425,7 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
         out.I(DT_FN_LOC, fi); out.S(DT_FN_LOC, ffile);
         out.I(DT_FN_LOC, sf->line.line); out.I(DT_FN_LOC, loc_flags);
 
-        // Effects: 0=pure, 1=impure, 2=extern, 3=trusted, 4=thread
+        // Effects: 0=pure, 1=impure, 2=extern, 3=trusted, 4=thread, 5=transitive Axiom A3 bitmask (in `line`)
         if (sf->isextern) {
             out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 2); out.S(DT_EFFECT, sf->cname);
             out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
@@ -447,6 +447,14 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
                 out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 1); out.S(DT_EFFECT, why);
                 out.S(DT_EFFECT, file_of(at)); out.I(DT_EFFECT, at.line);
             }
+        }
+        {
+            uint32_t mask = purity->EffectsOfFn(sf);
+            bool isp = purity->IsPureFn(sf);
+            int64_t packed = (int64_t)mask | (isp ? ((int64_t)1 << 31) : 0);
+            auto desc = FormatEffectMask(mask, isp);
+            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 5); out.S(DT_EFFECT, desc);
+            out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, packed);
         }
 
         // Call edges + body nodes across specialized body (or parsed body if unspecialized).

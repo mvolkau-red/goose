@@ -1,0 +1,389 @@
+// Stage 36B: Comptime Foreign Glue Generator (`packages/gfork_bridge/glue.goose`).
+//
+// Zero-C++ pure-Goose Stage-2 (`#check #run`) reflection generator that reads
+// `export fn` signatures (`decl_fn_locs` `FN_LOC_EXPORT`, `decl_params`, `decl_rets`)
+// and `#record` struct schemas (`decl_notes`, `decl_structs`, `decl_fields`) to emit
+// zero-drift Zig (`gfork.zig`, `align(1)` matching `#pragma pack(push, 1)`) and
+// Roc (`Gfork.roc`, `hosted [...]`) bindings matching Gfork's exact C-ABI.
+namespace gfork_glue;
+
+import std, comptime, os;
+
+pure fn trim_ws(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b: i64 = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n') { a += 1; }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n') { b -= 1; }
+    return s[a..b];
+}
+
+pure fn base_ident(q: const u8[:]) -> const u8[:] {
+    var i: i64 = q.len;
+    while i >= 2 {
+        if q[i - 2] == ':' && q[i - 1] == ':' { return q[i..]; }
+        i -= 1;
+    }
+    return q;
+}
+
+pure fn is_const_u8_slice(raw: const u8[:]) -> bool {
+    let t = trim_ws(raw);
+    return t == "const u8[:]" || t == "const u8[]";
+}
+
+pure fn is_mut_u8_slice(raw: const u8[:]) -> bool {
+    let t = trim_ws(raw);
+    return t == "u8[:]" || t == "u8[]";
+}
+
+pure fn is_any_u8_slice(raw: const u8[:]) -> bool {
+    return is_const_u8_slice(raw) || is_mut_u8_slice(raw);
+}
+
+pure fn is_ident_name(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    for b in s {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == ':';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+pure fn map_zig_scalar(t: const u8[:]) -> const u8[:], bool {
+    if t == "i8" { return "i8", true; }
+    if t == "i16" { return "i16", true; }
+    if t == "i32" { return "i32", true; }
+    if t == "i64" { return "i64", true; }
+    if t == "u8" { return "u8", true; }
+    if t == "u16" { return "u16", true; }
+    if t == "u32" { return "u32", true; }
+    if t == "u64" { return "u64", true; }
+    if t == "f32" { return "f32", true; }
+    if t == "f64" { return "f64", true; }
+    if t == "bool" { return "bool", true; }
+    return "", false;
+}
+
+fn append_zig_type(out: u8[>..]&, raw: const u8[:], file: const u8[:], line: i64) -> bool {
+    let t = trim_ws(raw);
+    if is_const_u8_slice(t) { out.append("SliceU8"); return true; }
+    if is_mut_u8_slice(t) { out.append("MutSliceU8"); return true; }
+    let sc, ok = map_zig_scalar(t);
+    if ok { out.append(sc); return true; }
+    if t.len >= 2 && t[t.len - 1] == '&' {
+        var inner = trim_ws(t[..t.len - 1]);
+        var is_const = false;
+        if inner.len > 6 && inner[0..6] == "const " {
+            is_const = true;
+            inner = trim_ws(inner[6..]);
+        }
+        let isc, iok = map_zig_scalar(inner);
+        if iok {
+            out.append(if is_const { "*const " } else { "*" });
+            out.append(isc);
+            return true;
+        }
+        if is_ident_name(inner) {
+            out.append(if is_const { "*const " } else { "*" });
+            out.append(base_ident(inner));
+            return true;
+        }
+    }
+    if is_ident_name(t) { out.append(base_ident(t)); return true; }
+    check_error(file, line, str("gfork_glue: unsupported C-ABI type for Zig binding: `", t, "`"));
+    return false;
+}
+
+pure fn map_roc_type(raw: const u8[:]) -> const u8[:], bool {
+    let t = trim_ws(raw);
+    if is_any_u8_slice(t) { return "List U8", true; }
+    if t == "i8" { return "I8", true; }
+    if t == "i16" { return "I16", true; }
+    if t == "i32" { return "I32", true; }
+    if t == "i64" { return "I64", true; }
+    if t == "u8" { return "U8", true; }
+    if t == "u16" { return "U16", true; }
+    if t == "u32" { return "U32", true; }
+    if t == "u64" { return "U64", true; }
+    if t == "f32" { return "F32", true; }
+    if t == "f64" { return "F64", true; }
+    if t == "bool" { return "Bool", true; }
+    if is_ident_name(t) { return base_ident(t), true; }
+    return "", false;
+}
+
+fn is_record_struct(pool: const u8[:], notes: const DeclNote[:], sname: const u8[:]) -> bool {
+    for n in notes {
+        if decl_str(pool, n.owner) == sname && decl_str(pool, n.name) == "record" {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Emits a complete, zero-drift `gfork.zig` binding module from live Stage-2 reflection tables.
+// Every struct field carries `align(1)` to match Goose's `#pragma pack(push, 1)` C-ABI!
+fn emit_zig(out: u8[>..]&) -> bool {
+    var ok_all = true;
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let params = decl_params();
+    let rets = decl_rets();
+    let structs = decl_structs();
+    let fields = decl_fields();
+    let notes = decl_notes();
+
+    out.append("// Auto-generated by packages/gfork_bridge/glue.goose from Goose reflection tables.\n");
+    out.append("pub const SliceU8 = extern struct {\n");
+    out.append("    data: [*]const u8 align(1),\n");
+    out.append("    len: i64 align(1),\n");
+    out.append("    pub fn from(s: []const u8) SliceU8 { return .{ .data = s.ptr, .len = @intCast(s.len) }; }\n");
+    out.append("};\n\n");
+    out.append("pub const MutSliceU8 = extern struct {\n");
+    out.append("    data: [*]u8 align(1),\n");
+    out.append("    len: i64 align(1),\n");
+    out.append("    pub fn from(s: []u8) MutSliceU8 { return .{ .data = s.ptr, .len = @intCast(s.len) }; }\n");
+    out.append("};\n\n");
+    out.append("pub extern \"c\" fn goose_init(argc: c_int, argv: ?[*]?[*:0]u8) void;\n");
+    out.append("pub extern \"c\" fn goose_thread_attach() void;\n");
+    out.append("pub extern \"c\" fn goose_thread_detach() void;\n");
+    out.append("pub extern \"c\" fn goose_exit() void;\n\n");
+
+    // Emit `extern struct` definitions for `#record`-annotated structs with `align(1)`.
+    for si in 0..structs.len {
+        let sname = decl_str(pool, structs[si].name);
+        if !is_record_struct(pool, notes[..], sname) { continue; }
+        let sfile = decl_str(pool, structs[si].file);
+        out.append("pub const ");
+        out.append(base_ident(sname));
+        out.append(" = extern struct {\n");
+        for fi in 0..fields.len {
+            if decl_str(pool, fields[fi].owner) != sname { continue; }
+            out.append("    ");
+            out.append(decl_str(pool, fields[fi].name));
+            out.append(": ");
+            if !append_zig_type(out, decl_str(pool, fields[fi].ty), sfile, fields[fi].line) { ok_all = false; }
+            out.append(" align(1),\n");
+        }
+        out.append("};\n\n");
+    }
+
+    // Emit `extern "c"` declarations + ergonomic Zig slice wrappers for every `export fn`.
+    for i in 0..fns.len {
+        if i >= locs.len || (locs[i].flags & FN_LOC_EXPORT) == 0 { continue; }
+        let fname = base_ident(decl_str(pool, fns[i].name));
+        let ffile = decl_str(pool, locs[i].file);
+        let fline = locs[i].line;
+
+        var ret_idx: i64 = -1;
+        var ret_cnt: i64 = 0;
+        for ri in 0..rets.len {
+            if rets[ri].fn_ == i {
+                if ret_idx < 0 { ret_idx = ri; }
+                ret_cnt += 1;
+            }
+        }
+        let ret_ty = if ret_idx >= 0 { decl_str(pool, rets[ret_idx].ty) } else { "" };
+        let has_slice_ret = ret_cnt == 1 && is_const_u8_slice(ret_ty);
+
+        out.append("pub extern \"c\" fn ");
+        out.append(fname);
+        out.append("(");
+        var need_comma = false;
+        var any_slice_param = false;
+        for pi in 0..params.len {
+            if params[pi].fn_ != i { continue; }
+            if need_comma { out.append(", "); }
+            let pt = decl_str(pool, params[pi].ty);
+            if is_any_u8_slice(pt) { any_slice_param = true; }
+            out.append(decl_str(pool, params[pi].name));
+            out.append(": ");
+            if !append_zig_type(out, pt, ffile, fline) { ok_all = false; }
+            need_comma = true;
+        }
+        if has_slice_ret {
+            if need_comma { out.append(", "); }
+            out.append("out_len: *i64");
+        }
+        out.append(") ");
+        if ret_cnt == 0 {
+            out.append("void");
+        } else if has_slice_ret {
+            out.append("?[*]const u8");
+        } else {
+            if !append_zig_type(out, ret_ty, ffile, fline) { ok_all = false; }
+        }
+        out.append(";\n");
+
+        if any_slice_param || has_slice_ret {
+            out.append("pub inline fn ");
+            out.append(fname);
+            out.append("_slice(");
+            need_comma = false;
+            for pi in 0..params.len {
+                if params[pi].fn_ != i { continue; }
+                if need_comma { out.append(", "); }
+                let pn = decl_str(pool, params[pi].name);
+                let pt = decl_str(pool, params[pi].ty);
+                out.append(pn);
+                out.append(": ");
+                if is_const_u8_slice(pt) { out.append("[]const u8"); }
+                else if is_mut_u8_slice(pt) { out.append("[]u8"); }
+                else if !append_zig_type(out, pt, ffile, fline) { ok_all = false; }
+                need_comma = true;
+            }
+            out.append(") ");
+            if ret_cnt == 0 { out.append("void"); }
+            else if has_slice_ret { out.append("[]const u8"); }
+            else if !append_zig_type(out, ret_ty, ffile, fline) { ok_all = false; }
+            out.append(" {\n");
+            if has_slice_ret { out.append("    var n: i64 = 0;\n    const p = "); }
+            else if ret_cnt > 0 { out.append("    return "); }
+            else { out.append("    "); }
+            out.append(fname);
+            out.append("(");
+            need_comma = false;
+            for pi in 0..params.len {
+                if params[pi].fn_ != i { continue; }
+                if need_comma { out.append(", "); }
+                let pn = decl_str(pool, params[pi].name);
+                let pt = decl_str(pool, params[pi].ty);
+                if is_const_u8_slice(pt) {
+                    out.append("SliceU8.from(");
+                    out.append(pn);
+                    out.append(")");
+                } else if is_mut_u8_slice(pt) {
+                    out.append("MutSliceU8.from(");
+                    out.append(pn);
+                    out.append(")");
+                } else {
+                    out.append(pn);
+                }
+                need_comma = true;
+            }
+            if has_slice_ret {
+                if need_comma { out.append(", "); }
+                out.append("&n");
+            }
+            out.append(");\n");
+            if has_slice_ret {
+                out.append("    if (p == null or n <= 0) return &.{};\n");
+                out.append("    return p.?[0..@intCast(n)];\n");
+            }
+            out.append("}\n");
+        }
+    }
+    return ok_all;
+}
+
+// Emits a zero-drift Roc hosted module (`Gfork.roc`) from live Stage-2 reflection tables.
+fn emit_roc(out: u8[>..]&) -> bool {
+    var ok_all = true;
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let params = decl_params();
+    let rets = decl_rets();
+    let structs = decl_structs();
+    let fields = decl_fields();
+    let notes = decl_notes();
+
+    out.append("# Auto-generated by packages/gfork_bridge/glue.goose from Goose reflection tables.\n");
+    out.append("hosted [\n");
+    for i in 0..fns.len {
+        if i >= locs.len || (locs[i].flags & FN_LOC_EXPORT) == 0 { continue; }
+        out.append("    ");
+        out.append(base_ident(decl_str(pool, fns[i].name)));
+        out.append("!,\n");
+    }
+    for si in 0..structs.len {
+        let sname = decl_str(pool, structs[si].name);
+        if is_record_struct(pool, notes[..], sname) {
+            out.append("    ");
+            out.append(base_ident(sname));
+            out.append(",\n");
+        }
+    }
+    out.append("]\n\n");
+
+    for si in 0..structs.len {
+        let sname = decl_str(pool, structs[si].name);
+        if !is_record_struct(pool, notes[..], sname) { continue; }
+        let sfile = decl_str(pool, structs[si].file);
+        out.append(base_ident(sname));
+        out.append(" : {\n");
+        for fi in 0..fields.len {
+            if decl_str(pool, fields[fi].owner) != sname { continue; }
+            let rt, ok = map_roc_type(decl_str(pool, fields[fi].ty));
+            if !ok {
+                ok_all = false;
+                check_error(sfile, fields[fi].line, str("gfork_glue: unsupported Roc field type: `", decl_str(pool, fields[fi].ty), "`"));
+                continue;
+            }
+            out.append("    ");
+            out.append(decl_str(pool, fields[fi].name));
+            out.append(" : ");
+            out.append(rt);
+            out.append(",\n");
+        }
+        out.append("}\n\n");
+    }
+
+    for i in 0..fns.len {
+        if i >= locs.len || (locs[i].flags & FN_LOC_EXPORT) == 0 { continue; }
+        let fname = base_ident(decl_str(pool, fns[i].name));
+        let ffile = decl_str(pool, locs[i].file);
+        let fline = locs[i].line;
+        out.append(fname);
+        out.append("! : ");
+        var pc: i64 = 0;
+        for pi in 0..params.len {
+            if params[pi].fn_ != i { continue; }
+            if pc > 0 { out.append(", "); }
+            let rt, ok = map_roc_type(decl_str(pool, params[pi].ty));
+            if !ok {
+                ok_all = false;
+                check_error(ffile, fline, str("gfork_glue: unsupported Roc param type: `", decl_str(pool, params[pi].ty), "`"));
+            } else {
+                out.append(rt);
+            }
+            pc += 1;
+        }
+        if pc == 0 { out.append("{}"); }
+        out.append(" => ");
+        var ret_idx: i64 = -1;
+        for ri in 0..rets.len {
+            if rets[ri].fn_ == i { ret_idx = ri; break; }
+        }
+        if ret_idx < 0 {
+            out.append("{}");
+        } else {
+            let rt, ok = map_roc_type(decl_str(pool, rets[ret_idx].ty));
+            if !ok {
+                ok_all = false;
+                check_error(ffile, fline, str("gfork_glue: unsupported Roc return type: `", decl_str(pool, rets[ret_idx].ty), "`"));
+            } else {
+                out.append(rt);
+            }
+        }
+        out.append("\n");
+    }
+    return ok_all;
+}
+
+// Writes `gfork.zig` and `Gfork.roc` to the requested output paths when invoked from `#check #run`.
+fn write_glue(zig_path: const u8[:], roc_path: const u8[:]) {
+    if zig_path.len > 0 {
+        var zb: u8[>..] = [];
+        if emit_zig(zb) && !write_file(zig_path, zb) {
+            check_error(zig_path, 1, str("gfork_glue: failed to write ", zig_path));
+        }
+    }
+    if roc_path.len > 0 {
+        var rb: u8[>..] = [];
+        if emit_roc(rb) && !write_file(roc_path, rb) {
+            check_error(roc_path, 1, str("gfork_glue: failed to write ", roc_path));
+        }
+    }
+}

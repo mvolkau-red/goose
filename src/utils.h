@@ -93,11 +93,15 @@ struct Diagnostic {
     bool warning = false;
     DiagLoc where;
     string message;
+    string code;                // Stage 36B: stable diagnostic code (e.g. "G0001")
     // The lines after the message, innermost first: the instantiation chain
     // and the const for expansions an error was reached through, each with
     // the place it names where it names one.
     struct Related { DiagLoc where; string message; };
     vector<Related> related;
+    // Stage 36B: machine-actionable fixes ("proven" = semantics-preserving, "compiles" = suggest-only).
+    struct Fix { string kind; string description; DiagLoc where; string replacement; };
+    vector<Fix> fixes;
     string text;                // As the terminal shows it.
 };
 

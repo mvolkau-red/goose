@@ -1317,12 +1317,13 @@ Commands:
   build      Build an executable or shared library with a C compiler.
   asm        Inspect optimized machine code for a Goose function (objdump + optional llvm-mca).
   check      Parse and typecheck a program, and run nothing.
+  test       Run test files (or `test/*.goose` / `build.goose test` with no args) with `@expect` enabled.
   dev        Watch .goose files and hot-reload via TinyCC.
   sim        Run a deterministic simulation (`stdlib/sim.goose`) and optional
              TLA+ trace verification.
-  query      Run read-only compiler queries (`validity`, `--format=text|json`).
-  fix        Run a Goose codemod script over Stage 1 reflection tables and
-             format edited files.
+  query      Run read-only compiler queries (`validity`, `effects`, `cache`, `--format=text|json`).
+  fix        Apply `--apply-proven` diagnostics or run a Stage 1 `--codemod` script.
+  explain    Print offline explanation and before/after examples for diagnostic codes (`G0001`..`G0025`).
   fetch      Fetch the packages a program declares.
   format     Rewrite Goose files in the standard layout.
   toolchain  Report the C compiler, cmake and git found, and GOOSE_HOME.
@@ -1355,15 +1356,33 @@ goose help c covers writing the C yourself (goose -o out.c), and goose help
 internals the options for looking into the compiler and testing it. goose
 help --man prints all of the help as a man page.
 )";
-    if (topic == "fix") return cat(
-R"(usage: goose fix --codemod script.goose [options] file.goose
+    if (topic == "explain") return
+R"(usage: goose explain [CODE|--list] [--format=text|json]
 
-Runs a Goose codemod script with Stage 1 flat SoA reflection tables populated
-for file.goose, validates non-overlapping `SourceEdit`s emitted via
-`ct_edit_bytes` / `ct_edit_lines`, applies them atomically, and formats every
-modified file with `goose format`.
+Prints offline documentation, cause, and before/after fix examples for a Goose
+diagnostic code (e.g. G0001..G0025), or lists all known diagnostic codes.
 
 Options:
+  --list, -l           List every diagnostic code and its fix class (`proven`/`compiles`).
+  --format=text|json   Output format (default text, or GOOSE_FORMAT env).
+)";
+    if (topic == "test") return cat(
+R"(usage: goose test [file.goose...] [options]
+
+Runs Goose test program(s) with top-level `expect` / `@expect` checks enabled.
+With no file argument, runs every `test/*.goose` file in sorted order (or
+delegates to `goose do test` when `build.goose` is present).
+)", DEBUGOPTION, COMPILEOPTIONS);
+    if (topic == "fix") return cat(
+R"(usage: goose fix --apply-proven [--check] file.goose
+       goose fix --codemod script.goose [--check] [options] file.goose
+
+Applies strictly semantics-preserving (`proven`) diagnostic fixes, or executes a
+Goose codemod script over Stage 1 reflection tables, validates non-overlapping
+edits, applies them atomically, and formats every modified file.
+
+Options:
+  --apply-proven        Apply strictly `proven` diagnostic fixes (skips `compiles` suggestions).
   --codemod file.goose  The codemod script to execute against file.goose.
   --check               Dry-run: report files that would change and exit 1 if
                         edits are pending, without modifying files on disk.
@@ -1393,16 +1412,22 @@ Options:
 )", DEBUGOPTION, COMPILEOPTIONS);
     if (topic == "query") return cat(
 R"(usage: goose query validity <file.goose> <Fn|*> <sources> <invalidators> [options]
+       goose query effects <file.goose> [Fn|*] [--require CSV] [options]
+       goose query cache [file.goose] [options]
 
-Runs read-only compiler queries over typechecked AST/dataflow tables.
+Runs read-only compiler queries over typechecked AST/effect/CAS tables.
 
 Subcommands:
   validity <file> <Fn|*> <sources> <invalidators>
-      Intra-procedural dataflow check flagging any handle/slot-index/offset from
-      comma-separated <sources> used after a call to <invalidators>.
+      Intra-procedural dataflow check flagging handles from <sources> used after <invalidators>.
+  effects <file> [Fn|*] [--require pure,noalloc,noblock,nopanic,nosuspend,...]
+      Reports transitive Axiom A3 effects and blame chains per matching function.
+  cache [file]
+      Inspects unified BLAKE3-256 CAS totals and per-file/per-function badge hit status.
 
 Options:
-  --format=text|json        Output format (default text).
+  --require CSV             Comma-separated effect requirements for `query effects`.
+  --format=text|json        Output format (default text, or GOOSE_FORMAT env).
 )", COMPILEOPTIONS);
     if (topic == "run") return cat(
 R"(usage: goose run file.goose [options] [-- program args...]
@@ -1686,7 +1711,26 @@ string DiagnosticsJson(const vector<Diagnostic> &diags, const Ast *ast) {
         Append(s, i ? ",\n  {" : "\n  {", "\"severity\": \"", d.warning ? "warning" : "error",
                "\", \"message\": ");
         JsonQuote(s, d.message);
+        if (!d.code.empty()) {
+            s += ", \"code\": ";
+            JsonQuote(s, d.code);
+        }
         where(d.where);
+        if (!d.fixes.empty()) {
+            s += ", \"fixes\": [";
+            for (size_t j = 0; j < d.fixes.size(); j++) {
+                auto &fx = d.fixes[j];
+                Append(s, j ? ", {" : "{", "\"class\": ");
+                JsonQuote(s, fx.kind);
+                s += ", \"description\": ";
+                JsonQuote(s, fx.description);
+                s += ", \"replacement\": ";
+                JsonQuote(s, fx.replacement);
+                where(fx.where);
+                s += "}";
+            }
+            s += "]";
+        }
         if (!d.related.empty()) {
             s += ", \"related\": [";
             for (size_t j = 0; j < d.related.size(); j++) {
@@ -1791,8 +1835,135 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #include "query.h"
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "asm", "check", "test", "do", "dev", "sim", "query", "fix", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "asm", "check", "test", "do", "dev", "sim", "query", "fix", "explain", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
+
+// Stage 36B: Smart Zero-Ceremony CLI Defaults helpers (fail-closed on ambiguity).
+static string ResolveGooseStem(const string &arg) {
+    if (arg.empty() || arg[0] == '-' || FileExists(arg)) return arg;
+    if (arg.size() < 6 || arg.compare(arg.size() - 6, 6, ".goose") != 0) {
+        string cand = arg + ".goose";
+        if (FileExists(cand)) return cand;
+    }
+    return arg;
+}
+
+static bool ResolveDefaultEntry(const char *verb_name, string &out) {
+    vector<string> cands;
+    for (const char *p : { "main.goose", "src/main.goose" })
+        if (FileExists(p)) cands.push_back(p);
+    if (cands.size() == 1) { out = cands[0]; return true; }
+    if (cands.size() > 1) {
+        fprintf(stderr, "goose %s: ambiguous workspace entry (found %s and %s); specify a file explicitly\n",
+                verb_name, cands[0].c_str(), cands[1].c_str());
+        return false;
+    }
+    return false;
+}
+
+static bool ResolveDefaultTla(const string &goose_file, string &out) {
+    auto stem = PathStem(goose_file);
+    auto dir = DirOf(goose_file);
+    vector<string> raw;
+    if (!dir.empty()) raw.push_back(cat(dir, stem, ".tla"));
+    raw.push_back(cat(stem, ".tla"));
+    raw.push_back(cat("specs/", stem, ".tla"));
+    vector<string> found;
+    for (auto &c : raw) {
+        if (!FileExists(c)) continue;
+        auto ac = AbsolutePath(c);
+        bool dup = false;
+        for (auto &f : found) if (AbsolutePath(f) == ac) { dup = true; break; }
+        if (!dup) found.push_back(c);
+    }
+    if (found.size() == 1) { out = found[0]; return true; }
+    if (found.size() > 1) {
+        fprintf(stderr, "goose sim --verify-tla: ambiguous .tla spec (matches:");
+        for (auto &f : found) fprintf(stderr, " %s", f.c_str());
+        fprintf(stderr, "); pass the path explicitly\n");
+        return false;
+    }
+    string checked;
+    for (size_t i = 0; i < raw.size(); i++) Append(checked, i ? ", " : "", raw[i]);
+    fprintf(stderr, "goose sim --verify-tla: no matching .tla spec found for %s (checked %s)\n",
+            goose_file.c_str(), checked.c_str());
+    return false;
+}
+
+// Applies strictly `proven` fixes extracted from diagnostics (`goose fix --apply-proven`).
+static int ApplyProvenFixes(const Ast &ast, const vector<Diagnostic> &diags, bool check_only, FILE *msgs) {
+    struct SpanEdit { size_t start, end; string repl; };
+    map<string, vector<SpanEdit>> by_file;
+    map<string, size_t> expected_len;
+    int skipped_compiles = 0;
+    for (auto &d : diags) {
+        for (auto &fx : d.fixes) {
+            if (fx.kind != "proven") { skipped_compiles++; continue; }
+            if (fx.where.fileidx < 0 || fx.where.fileidx >= (int)ast.sources.size()) continue;
+            if (ast.StdlibFile(fx.where.fileidx) || ast.FetchedOrBuiltinFile(fx.where.fileidx) ||
+                ast.runsites.count(fx.where.fileidx)) continue;
+            auto &fpath = ast.sources[fx.where.fileidx].first;
+            if (!ast.sources[fx.where.fileidx].second) continue;
+            string_view src = *ast.sources[fx.where.fileidx].second;
+            size_t s = DiagLineColToOffset(src, fx.where.line, fx.where.col);
+            size_t e = fx.where.endline > 0 ? DiagLineColToOffset(src, fx.where.endline, fx.where.endcol) : s;
+            if (e < s || e > src.size()) continue;
+            by_file[fpath].push_back({ s, e, fx.replacement });
+            expected_len[fpath] = src.size();
+        }
+    }
+    if (by_file.empty()) {
+        fprintf(msgs, "goose fix --apply-proven: 0 proven fixes found (%d compiles-only suggestion(s) skipped)\n",
+                skipped_compiles);
+        return 0;
+    }
+    int files_changed = 0, applied = 0;
+    for (auto &[fpath, edits] : by_file) {
+        string text;
+        if (!LoadSource(fpath, text)) {
+            fprintf(stderr, "goose fix --apply-proven: cannot read %s\n", fpath.c_str());
+            return 1;
+        }
+        if (text.size() != expected_len[fpath]) {
+            fprintf(stderr, "goose fix --apply-proven: %s changed on disk during analysis; aborting\n", fpath.c_str());
+            return 1;
+        }
+        sort(edits.begin(), edits.end(), [](const SpanEdit &a, const SpanEdit &b) {
+            return a.start != b.start ? a.start < b.start : a.end < b.end;
+        });
+        vector<SpanEdit> clean;
+        for (auto &ed : edits) {
+            if (!clean.empty()) {
+                auto &prev = clean.back();
+                if (prev.start == ed.start && prev.end == ed.end && prev.repl == ed.repl) continue;
+                if (ed.start < prev.end || (ed.start == prev.start && prev.start == prev.end)) continue;
+            }
+            clean.push_back(ed);
+        }
+        string updated = text;
+        for (auto it = clean.rbegin(); it != clean.rend(); ++it) {
+            if (it->end <= updated.size()) {
+                updated.replace(it->start, it->end - it->start, it->repl);
+                applied++;
+            }
+        }
+        if (updated == text) continue;
+        files_changed++;
+        if (check_only) {
+            fprintf(msgs, "would apply %zu proven fix(es) to %s\n", clean.size(), fpath.c_str());
+        } else {
+            auto fmt = Format(updated, fpath, false);
+            const string &final_text = fmt.ok ? fmt.text : updated;
+            if (!WriteFileAtomic(fpath, final_text)) {
+                fprintf(stderr, "goose fix --apply-proven: failed to write %s\n", fpath.c_str());
+                return 1;
+            }
+        }
+    }
+    fprintf(msgs, "goose fix --apply-proven: %s %d proven fix(es) across %d file(s) (%d compiles-only skipped)\n",
+            check_only ? "would apply" : "applied", applied, files_changed, skipped_compiles);
+    return check_only && files_changed > 0 ? 1 : 0;
+}
 
 // The edit distance between two words, for the command a mistyped one meant.
 static size_t EditDistance(string_view a, string_view b) {
@@ -2069,6 +2240,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         fprintf(stderr, "usage: goose asm [--cpu=native] [--mca] [--opt-remarks] <file.goose> <Fn>\n");
         return 1;
     }
+    file = ResolveGooseStem(file);
     if (!FileExists(file)) {
         fprintf(stderr, "error: goose asm: file not found: %s\n", file.c_str());
         return 2;
@@ -2284,9 +2456,13 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         else if (target.empty()) target = a;
     }
     if (target.empty()) {
-        fprintf(stderr, "usage: goose dev [--once] [--hot] [--bench-edit <file>] [--handoff-port N] [--interval-ms N] <file.goose> [-- args...]\n");
-        return 1;
+        if (!ResolveDefaultEntry("dev", target)) {
+            if (!FileExists("main.goose") && !FileExists("src/main.goose"))
+                fprintf(stderr, "usage: goose dev [--once] [--hot] [--bench-edit <file>] [--handoff-port N] [--interval-ms N] <file.goose> [-- args...]\n");
+            return 1;
+        }
     }
+    target = ResolveGooseStem(target);
     std::error_code tec;
     if (!filesystem::is_regular_file(target, tec)) {
         fprintf(stderr, "error: goose dev: file not found: %s\n", target.c_str());
@@ -2573,7 +2749,7 @@ int Main(int argc, char **argv) {
     // mistyped, not a program: `goose biuld x.goose`.
     if (verb.empty() && argc > 1 && argv[1][0] != '-') {
         string v = argv[1];
-        if (v.find_first_of("/\\.") == string::npos && !PathExists(v)) {
+        if (v.find_first_of("/\\.") == string::npos && !PathExists(v) && !FileExists(v + ".goose")) {
             string near;
             for (auto known : VERBS)
                 if (EditDistance(v, known) <= 2 && near.empty()) near = known;
@@ -2613,16 +2789,22 @@ int Main(int argc, char **argv) {
     }
     if (verb == "dev") return RunDev(exe, argc, argv, firstarg);
     if (verb == "asm") return RunAsm(exe, argc, argv, firstarg);
+    if (verb == "explain") {
+        string efmt = "text";
+        if (auto ef = getenv("GOOSE_FORMAT"); ef && *ef) efmt = ef;
+        return RunExplain(vector<string>(argv + firstarg, argv + argc), efmt, stdout);
+    }
     if (verb == "lsp") return RunLsp(exe, vector<string>(argv + firstarg, argv + argc));
     // Deep nesting recurses as compiling does: on the compiler thread's stack too.
     if (verb == "format")
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime, auditpolicy;
     string simtrace, simtla, simreplay_sched, codemodfile;
-    bool simtrace_auto = false, sim_check_cov = false, sim_verify_det = false;
+    bool simtrace_auto = false, simtla_auto = false, sim_check_cov = false, sim_verify_det = false;
+    bool apply_proven = false;
     uint64_t simseed = 1;
     int64_t simsteps = 1000, sim_explore_n = 0, sim_explore_depth = 8;
-    string query_kind, query_fn, query_sources, query_invalidators;
+    string query_kind, query_fn, query_sources, query_invalidators, query_require;
     double comptimelimit = 0;
     int64_t comptimesteps = 0;
     int64_t comptimemem = -1;
@@ -2642,6 +2824,10 @@ int Main(int argc, char **argv) {
     int z3bounds = 0;
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
     string verdict_format = "text";
+    if (auto ef = getenv("GOOSE_FORMAT"); ef && *ef) {
+        string ev(ef);
+        if (ev == "text" || ev == "json" || ev == "sarif") verdict_format = ev;
+    }
     string tla_spacer_file;
     string tla_prove_file;
     unsigned tla_spacer_rlimit = 2000000;
@@ -2747,7 +2933,20 @@ int Main(int argc, char **argv) {
             }
         }
         else if (arg == "--trace" && i + 1 < argc) simtrace = argv[++i];
-        else if (arg == "--verify-tla" && i + 1 < argc) simtla = argv[++i];
+        else if (arg == "--verify-tla") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                string nxt = argv[i + 1];
+                if (nxt.size() >= 4 && nxt.compare(nxt.size() - 4, 4, ".tla") == 0) {
+                    simtla = argv[++i];
+                } else if (!files.empty()) {
+                    simtla = argv[++i];
+                } else {
+                    simtla_auto = true;
+                }
+            } else {
+                simtla_auto = true;
+            }
+        }
         else if (arg == "--check-coverage") sim_check_cov = true;
         else if (arg == "--verify-determinism") sim_verify_det = true;
         else if (arg == "--explore-schedules" && i + 1 < argc) {
@@ -2770,6 +2969,14 @@ int Main(int argc, char **argv) {
         }
         else if (arg == "--replay-schedule" && i + 1 < argc) simreplay_sched = argv[++i];
         else if (arg == "--codemod" && i + 1 < argc) codemodfile = argv[++i];
+        else if (arg == "--apply-proven") apply_proven = true;
+        else if (arg.rfind("--require=", 0) == 0) {
+            if (!query_require.empty()) query_require += ',';
+            query_require += arg.substr(10);
+        } else if (arg == "--require" && i + 1 < argc) {
+            if (!query_require.empty()) query_require += ',';
+            query_require += argv[++i];
+        }
         else if (arg == "--stacks") stacks = true;
         else if (arg == "--stack-reserve" && i + 1 < argc) {
             uint64_t size;
@@ -3030,6 +3237,49 @@ int Main(int argc, char **argv) {
         fprintf(stderr, "--release/--profile/--cpu/--lto/--pgo-*/--opt-remarks are only supported with `goose build`\n");
         return 1;
     }
+    // Stage 36B: Smart Zero-Ceremony CLI Defaults — resolve bare `.goose` stems & zero-arg workspaces.
+    if (verb != "query") {
+        for (auto &f : files) f = ResolveGooseStem(f);
+    }
+    if (files.empty() && (verb == "check" || verb == "build")) {
+        string def_entry;
+        if (ResolveDefaultEntry(verb.c_str(), def_entry)) files.push_back(def_entry);
+        else if (FileExists("main.goose") && FileExists("src/main.goose")) return 1;
+    } else if (files.empty() && verb == "test") {
+        std::error_code tec;
+        if (filesystem::is_directory("test", tec) && !tec) {
+            vector<string> tfiles;
+            filesystem::directory_iterator it("test", tec), end;
+            for (; !tec && it != end; it.increment(tec)) {
+                std::error_code fec;
+                if (it->is_regular_file(fec) && !fec && it->path().extension() == ".goose")
+                    tfiles.push_back(it->path().generic_string());
+            }
+            sort(tfiles.begin(), tfiles.end());
+            if (tfiles.size() == 1) {
+                files.push_back(tfiles[0]);
+            } else if (tfiles.size() > 1) {
+                int failed = 0;
+                for (auto &tf : tfiles) {
+                    vector<string> tcmd = { exe, "test" };
+                    if (noz3) tcmd.push_back("--no-z3");
+                    if (nobce) tcmd.push_back("--no-bce");
+                    if (!stdlibdir.empty()) { tcmd.push_back("--stdlib"); tcmd.push_back(stdlibdir); }
+                    tcmd.push_back(tf);
+                    int trc = RunPassthrough(tcmd);
+                    if (trc != 0) failed++;
+                }
+                return failed ? 1 : 0;
+            }
+        }
+        if (files.empty() && FileExists("build.goose")) {
+            vector<string> dcmd = { exe, "do", "test" };
+            return RunPassthrough(dcmd);
+        }
+    }
+    if (verb == "sim" && simtla_auto && !files.empty()) {
+        if (!ResolveDefaultTla(files[0], simtla)) return 1;
+    }
     if (verb == "run" || verb == "sim" || verb == "test") {
         if (!outname.empty()) {
             fprintf(stderr, "goose %s takes no -o: it compiles and runs the program in this "
@@ -3241,23 +3491,49 @@ int Main(int argc, char **argv) {
             }
         }
     } else if (verb == "query") {
-        if (files.size() != 5 || files[0] != "validity") {
-            fprintf(stderr, "usage: goose query validity <file.goose> <Fn|*> <sources> <invalidators> [--format=text|json]\n");
-            return 1;
-        }
         if (verdict_format == "sarif") {
-            fprintf(stderr, "goose query validity supports --format=text or json, not sarif\n");
+            fprintf(stderr, "goose query supports --format=text or json, not sarif\n");
             return 1;
         }
-        query_kind = files[0];
-        string qfile = files[1];
-        query_fn = files[2];
-        query_sources = files[3];
-        query_invalidators = files[4];
-        files = { qfile };
-        nocgen = true;
-        nobce = true;
-        noz3 = true;
+        if (!files.empty() && files[0] == "validity" && files.size() == 5) {
+            query_kind = "validity";
+            string qfile = ResolveGooseStem(files[1]);
+            query_fn = files[2];
+            query_sources = files[3];
+            query_invalidators = files[4];
+            files = { qfile };
+            nocgen = true;
+            nobce = true;
+            noz3 = true;
+        } else if (!files.empty() && files[0] == "effects" && (files.size() == 2 || files.size() == 3)) {
+            query_kind = "effects";
+            string qfile = ResolveGooseStem(files[1]);
+            query_fn = files.size() == 3 ? files[2] : "*";
+            files = { qfile };
+            nocgen = true;
+            // Run BCE + Z3 when nopanic/noabort is requested so EF_ABORT reflects post-Z3 surviving traps.
+            string rlow = query_require;
+            for (auto &ch : rlow) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            bool need_traps = (rlow.find("panic") != string::npos || rlow.find("abort") != string::npos);
+            if (!need_traps) { nobce = true; noz3 = true; }
+        } else if (!files.empty() && files[0] == "cache" && (files.size() == 1 || files.size() == 2)) {
+            query_kind = "cache";
+            if (files.size() == 1) {
+                return RunQueryCache(nullptr, "", verdict_format, stdout);
+            }
+            string qfile = ResolveGooseStem(files[1]);
+            files = { qfile };
+            nocgen = true;
+            nobce = true;
+            noz3 = true;
+        } else {
+            fprintf(stderr,
+                    "usage:\n"
+                    "  goose query validity <file.goose> <Fn|*> <sources> <invalidators> [--format=text|json]\n"
+                    "  goose query effects <file.goose> [Fn|*] [--require noalloc,noblock,nopanic,nosuspend] [--format=text|json]\n"
+                    "  goose query cache [file.goose] [--format=text|json]\n");
+            return 1;
+        }
     } else if (verb == "check") {
         nocgen = true;
     } else if (verb == "fetch") {
@@ -3454,12 +3730,37 @@ int Main(int argc, char **argv) {
                 ast.propmode = true;
             }
         }
+        if (verb == "fix" && apply_proven) {
+            vector<Diagnostic> fix_diags;
+            ast.sink = [&](const Diagnostic &d) { fix_diags.push_back(d); };
+            try {
+                ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
+                if (ast.errors.empty()) {
+                    ResolveTypeNames(ast);
+                    if (ast.errors.empty()) TypeCheckProgram(ast, library, nocgen);
+                    if (ast.errors.empty()) {
+                        Purity p(ast);
+                        p.Run();
+                    }
+                }
+            } catch (CompileError &e) {
+                if (e.diags.empty() && !e.msg.empty()) {
+                    PrintDiagnosticText(e.msg);
+                    return 1;
+                }
+                for (auto d : e.diags) { ast.Classify(d); fix_diags.push_back(std::move(d)); }
+            }
+            return ApplyProvenFixes(ast, fix_diags, nocgen, msgs);
+        }
         auto t_parse = chrono::steady_clock::now();
         ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
         st.parse_ms = ms_since(t_parse);
         if (stats && ctstats.runs + ctstats.hits)
             fprintf(msgs, "comptime: %d run(s), %d cache hit(s), %.1f ms, %d with a pure generator\n",
                     ctstats.runs, ctstats.hits, ctstats.ms, ctstats.pure);
+        if (verb == "query" && query_kind == "cache") {
+            return RunQueryCache(&ast, filename, verdict_format, stdout);
+        }
         // The parser reported what it recovered from as it went; nothing
         // further is asked of a program with a syntax error.
         if (!ast.errors.empty()) return 1;
@@ -3524,12 +3825,18 @@ int Main(int argc, char **argv) {
         if (stats) fprintf(msgs, "purity: %d of %d function body(ies) pure, %d declared, %.1f ms\n",
                            purity->npure, purity->nbodies, purity->ndeclared, st.purity_ms);
         if (!ast.errors.empty()) return 1;
+        purity->EvalDeferredEffectAsserts(false);
+        if (!ast.errors.empty()) return 1;
         if (verb == "query" && query_kind == "validity") {
             return RunQueryValidity(ast, query_fn, query_sources, query_invalidators, verdict_format, stdout);
         }
+        if (verb == "query" && query_kind == "effects" && nobce && noz3) {
+            purity->RefreshTrapEffects();
+            return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout);
+        }
         if (verb == "fix") {
             if (codemodfile.empty()) {
-                fprintf(stderr, "error: goose fix requires --codemod <script.goose>\n");
+                fprintf(stderr, "error: goose fix requires --codemod <script.goose> or --apply-proven\n");
                 return 1;
             }
             auto cenv = make_ctenv(&ctstats);
@@ -3548,12 +3855,15 @@ int Main(int argc, char **argv) {
             if (RunCheckDirectives(ast, *purity, cenv, false, &mutated_checks)) {
                 if (!ast.errors.empty()) return 1;
                 ResetTypeCheckState(ast);
+                ast.deferred_effect_asserts.clear();
                 TypeCheckProgram(ast, library, nocgen);
                 if (!ast.errors.empty()) return 1;
                 RunParCheck(ast);
                 if (!ast.errors.empty()) return 1;
                 purity = std::make_unique<Purity>(ast);
                 purity->Run();
+                if (!ast.errors.empty()) return 1;
+                purity->EvalDeferredEffectAsserts(false);
                 if (!ast.errors.empty()) return 1;
                 // One-Way Phase Ratchet (Synthesize -> Freeze -> Verify): re-snapshot reflection
                 // tables and run read-only verification directives against the post-edit AST,
@@ -3572,10 +3882,8 @@ int Main(int argc, char **argv) {
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs);
         if (!noz3 || verdict || !ast.spec_badges.empty()) ast.SnapshotPreOptFnHashes();
         if (audit) RunAuditReport(ast, msgs, verdict_format);
-        if (!auditpolicy.empty()) {
-            RunAuditPolicy(ast, auditpolicy);
-            if (!ast.errors.empty()) return 1;
-        }
+        AuditSnapshot pre_opt_audit;
+        if (!auditpolicy.empty()) pre_opt_audit = CaptureAuditSnapshot(ast);
         string dumpspecs;
         auto t_opt = chrono::steady_clock::now();
         auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr,
@@ -3613,6 +3921,21 @@ int Main(int argc, char **argv) {
             st.z3_ms = ms_since(t_z3);
         } else if (!ast.spec_badges.empty()) {
             ast.SaveSpecBadges();
+        }
+        // Stage 36B: refresh post-BCE/Z3 surviving traps into `EF_ABORT`, check trap-sensitive
+        // `effects<F>()` & enforce `--audit-policy` (incl. `deny-effect Abort`).
+        if (!ast.deferred_effect_asserts.empty() || !auditpolicy.empty() ||
+            (verb == "query" && query_kind == "effects")) {
+            purity->RefreshTrapEffects();
+            purity->EvalDeferredEffectAsserts(true);
+            if (!ast.errors.empty()) return 1;
+            if (!auditpolicy.empty()) {
+                RunAuditPolicy(ast, auditpolicy, purity.get(), &pre_opt_audit);
+                if (!ast.errors.empty()) return 1;
+            }
+            if (verb == "query" && query_kind == "effects") {
+                return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout);
+            }
         }
         // Phase 28B/28C: verify GPU kernels abortfree + emit PTX/GLSL/SPIR-V/reduce blobs.
         bool has_gpu = !ast.gpu_reqs.empty();
@@ -4057,9 +4380,13 @@ int Main(int argc, char **argv) {
             if (e.diags.empty()) {
                 Diagnostic d;
                 d.message = d.text = e.msg;
+                if (astp) astp->Classify(d);
                 found.push_back(std::move(d));
             } else {
-                found.insert(found.end(), e.diags.begin(), e.diags.end());
+                for (auto d : e.diags) {
+                    if (astp) astp->Classify(d);
+                    found.push_back(std::move(d));
+                }
             }
             code = 1;
         }

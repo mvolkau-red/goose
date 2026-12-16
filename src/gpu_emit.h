@@ -90,9 +90,10 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                     }
                 }
             } else if (auto bin = Is<Binary>(n); bin && (bin->op == T_DIV || bin->op == T_MOD)) {
-                if (bin->exprtype && bin->exprtype->kind == TY_INT) check_div_rhs(bin->right, bin->line);
+                if (bin->exprtype && bin->exprtype->kind == TY_INT && !bin->nonneg && !bin->nochk)
+                    check_div_rhs(bin->right, bin->line);
             } else if (auto asg = Is<Assign>(n); asg && (asg->op == T_DIVEQ || asg->op == T_MODEQ)) {
-                if (asg->lval && asg->lval->exprtype && asg->lval->exprtype->kind == TY_INT)
+                if (asg->lval && asg->lval->exprtype && asg->lval->exprtype->kind == TY_INT && !asg->nochk)
                     check_div_rhs(asg->rhs, asg->line);
             } else if (auto ie = Is<IfExpr>(n)) {
                 if (ie->lowered) { walk(ie->lowered); return; }

@@ -426,3 +426,186 @@ inline int RunQueryValidity(Ast &ast, const string &fn_pat, const string &source
     }
     return findings.empty() ? 0 : 1;
 }
+
+// Stage 36B: `goose query effects <file> <Fn|*> [--require noalloc,noblock,nopanic,nosuspend,...]`
+// Reports transitive Axiom A3 effects per matching function with exact blame chains.
+inline int RunQueryEffects(Ast &ast, const Purity &purity,
+                           const string &fn_pat, const string &req_csv,
+                           const string &fmt, FILE *out) {
+    using namespace query_detail;
+    auto reqs = SplitCsv(req_csv);
+    struct ReqSpec { string raw; uint32_t forbid_bit; bool require_pure; };
+    vector<ReqSpec> parsed_reqs;
+    for (auto &r : reqs) {
+        string low = r;
+        for (auto &ch : low) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        if (low == "pure") {
+            parsed_reqs.push_back({ r, 0u, true });
+            continue;
+        }
+        string_view stem = low;
+        if (stem.rfind("no", 0) != 0 || stem.size() <= 2) {
+            fprintf(stderr, "goose query effects: unknown --require item '%s' "
+                            "(expected pure, noalloc, noblock, nopanic/noabort, nosuspend, noostime, nofs, nonet, nothread, noextern, notrusted, nonarrow)\n",
+                    r.c_str());
+            return 1;
+        }
+        stem.remove_prefix(2);
+        uint32_t bit = ParseEffectBit(stem);
+        if (!bit || bit == EF_PURE_SENTINEL) {
+            fprintf(stderr, "goose query effects: unknown --require item '%s' "
+                            "(expected pure, noalloc, noblock, nopanic/noabort, nosuspend, noostime, nofs, nonet, nothread, noextern, notrusted, nonarrow)\n",
+                    r.c_str());
+            return 1;
+        }
+        parsed_reqs.push_back({ r, bit, false });
+    }
+
+    struct FnEffRow {
+        string name, file;
+        int line = 0;
+        bool is_pure = false;
+        uint32_t mask = 0;
+        vector<pair<string, string>> violations;  // (req_name, blame)
+    };
+    vector<FnEffRow> rows;
+    int total_violations = 0;
+    set<SFunction *> seen_sf;
+    for (auto sp : ast.fnspecs) {
+        if (!sp || sp->isfunval || !sp->sf) continue;
+        auto sf = sp->sf;
+        if (sf->line.fileidx < 0 || sf->line.fileidx >= (int)ast.sources.size()) continue;
+        if (fn_pat == "*" && ast.StdlibFile(sf->line.fileidx)) continue;
+        if (fn_pat != "*" && sf->name != fn_pat && sf->qname != fn_pat) continue;
+        if (!seen_sf.insert(sf).second) continue;
+
+        FnEffRow row;
+        row.name = string(sf->qname);
+        row.file = ast.sources[sf->line.fileidx].first;
+        row.line = sf->line.line;
+        row.is_pure = purity.IsPureFn(sf);
+        row.mask = purity.EffectsOfFn(sf);
+        for (auto &rq : parsed_reqs) {
+            if (rq.require_pure && !row.is_pure) {
+                string bl = "impure";
+                for (auto cand : sf->specs) {
+                    if (cand && !cand->isfunval && purity.impure.count(cand)) {
+                        bl = purity.Describe(cand);
+                        break;
+                    }
+                }
+                row.violations.push_back({ rq.raw, bl });
+                total_violations++;
+            } else if (!rq.require_pure && (row.mask & rq.forbid_bit) != 0) {
+                string bl;
+                for (auto cand : sf->specs) {
+                    if (cand && !cand->isfunval && (purity.EffectsOf(cand) & rq.forbid_bit)) {
+                        bl = purity.DescribeEffect(cand, rq.forbid_bit);
+                        break;
+                    }
+                }
+                row.violations.push_back({ rq.raw, bl });
+                total_violations++;
+            }
+        }
+        rows.push_back(std::move(row));
+    }
+
+    if (rows.empty()) {
+        fprintf(stderr, "goose query effects: no matching function `%s`\n", fn_pat.c_str());
+        return 1;
+    }
+
+    if (fmt == "json") {
+        fprintf(out, "{\"query\":\"effects\",\"fn\":%s,\"ok\":%s,\"functions\":[",
+                JsonQ(fn_pat).c_str(), total_violations == 0 ? "true" : "false");
+        for (size_t i = 0; i < rows.size(); i++) {
+            auto &r = rows[i];
+            fprintf(out, "%s{\"fn\":%s,\"file\":%s,\"line\":%d,\"pure\":%s,\"mask\":%u,\"effects\":%s,\"violations\":[",
+                    i ? "," : "", JsonQ(r.name).c_str(), JsonQ(r.file).c_str(), r.line,
+                    r.is_pure ? "true" : "false", r.mask,
+                    JsonQ(FormatEffectMask(r.mask, r.is_pure)).c_str());
+            for (size_t j = 0; j < r.violations.size(); j++) {
+                fprintf(out, "%s{\"require\":%s,\"blame\":%s}",
+                        j ? "," : "", JsonQ(r.violations[j].first).c_str(),
+                        JsonQ(r.violations[j].second).c_str());
+            }
+            fprintf(out, "]}");
+        }
+        fprintf(out, "]}\n");
+    } else {
+        fprintf(out, "query effects: %s (%zu fn(s), %d violation(s))\n",
+                total_violations == 0 ? "OK" : "FAIL", rows.size(), total_violations);
+        for (auto &r : rows) {
+            fprintf(out, "  %s (%s:%d): [%s]\n", r.name.c_str(), r.file.c_str(), r.line,
+                    FormatEffectMask(r.mask, r.is_pure).c_str());
+            for (auto &[rq, bl] : r.violations)
+                fprintf(out, "    FAIL --require %s: %s\n", rq.c_str(), bl.c_str());
+        }
+    }
+    return total_violations == 0 ? 0 : 1;
+}
+
+// Stage 36B: `goose query cache [<file.goose>]` — inspects unified BLAKE3-256 CAS state & per-fn keys.
+inline int RunQueryCache(const Ast *ast, const string &filename, const string &fmt, FILE *out) {
+    using namespace query_detail;
+    auto base = cas::BaseDir();
+    uint64_t total_objs = 0, total_bytes = 0;
+    std::error_code ec;
+    if (!base.empty() && filesystem::exists(filesystem::path(base), ec)) {
+        filesystem::recursive_directory_iterator it(
+            filesystem::path(base), filesystem::directory_options::skip_permission_denied, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            std::error_code fec;
+            if (it->is_regular_file(fec) && !fec) {
+                total_objs++;
+                auto sz = it->file_size(fec);
+                if (!fec) total_bytes += sz;
+            }
+        }
+    }
+    string file_b3, verdict_key;
+    bool verdict_hit = false;
+    struct FnCacheRow { string name, fn_hash, badge_key; bool badge_hit; };
+    vector<FnCacheRow> fn_rows;
+    if (ast && !ast->sources.empty() && ast->sources[0].second) {
+        file_b3 = Blake3::HashHex(*ast->sources[0].second);
+        verdict_key = cas::KeyHex("verdict", file_b3);
+        verdict_hit = cas::Exists(verdict_key, "badges");
+        ast_hash::AstSemanticHasher hasher(*ast);
+        for (auto sf : ast->functions) {
+            if (!sf || sf->line.fileidx != 0 || sf->line.line <= 0) continue;
+            string fh = hasher.HashFunction(sf);
+            string bk = cas::KeyHex("fn_badge", fh);
+            fn_rows.push_back({ string(sf->qname), fh, bk, cas::Exists(bk, "badges") });
+        }
+    }
+    if (fmt == "json") {
+        fprintf(out, "{\"query\":\"cache\",\"cas_dir\":%s,\"objects\":%llu,\"bytes\":%llu",
+                JsonQ(base).c_str(), (unsigned long long)total_objs, (unsigned long long)total_bytes);
+        if (!filename.empty()) {
+            fprintf(out, ",\"file\":%s,\"blake3\":%s,\"verdict_key\":%s,\"verdict_hit\":%s,\"functions\":[",
+                    JsonQ(filename).c_str(), JsonQ(file_b3).c_str(), JsonQ(verdict_key).c_str(),
+                    verdict_hit ? "true" : "false");
+            for (size_t i = 0; i < fn_rows.size(); i++) {
+                auto &r = fn_rows[i];
+                fprintf(out, "%s{\"fn\":%s,\"ast_hash\":%s,\"badge_hit\":%s}",
+                        i ? "," : "", JsonQ(r.name).c_str(), JsonQ(r.fn_hash).c_str(),
+                        r.badge_hit ? "true" : "false");
+            }
+            fprintf(out, "]");
+        }
+        fprintf(out, "}\n");
+    } else {
+        fprintf(out, "query cache: cas_dir=%s objects=%llu bytes=%llu\n",
+                base.c_str(), (unsigned long long)total_objs, (unsigned long long)total_bytes);
+        if (!filename.empty()) {
+            fprintf(out, "  file: %s blake3=%s verdict_badge=%s\n",
+                    filename.c_str(), file_b3.c_str(), verdict_hit ? "HIT" : "MISS");
+            for (auto &r : fn_rows)
+                fprintf(out, "  fn %s: ast=%s badge=%s\n",
+                        r.name.c_str(), r.fn_hash.substr(0, 16).c_str(), r.badge_hit ? "HIT" : "MISS");
+        }
+    }
+    return 0;
+}

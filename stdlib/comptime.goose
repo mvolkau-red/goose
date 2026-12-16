@@ -125,6 +125,22 @@ const EFFECT_IMPURE = 1;
 const EFFECT_EXTERN = 2;
 const EFFECT_TRUSTED = 3;
 const EFFECT_THREAD = 4;
+const EFFECT_MASK = 5;  // `row.line` holds the transitive Axiom A3 bitmask (`EF_*`), `row.detail` its CSV summary.
+
+// Transitive Axiom A3 effect bits (matching `src/purity.h` `enum EffectBit`).
+const EF_ALLOC:     i64 = 1;
+const EF_BLOCKING:  i64 = 2;
+const EF_OS_TIME:   i64 = 4;
+const EF_FS:        i64 = 8;
+const EF_NET:       i64 = 16;
+const EF_THREAD:    i64 = 32;
+const EF_EXTERN:    i64 = 64;
+const EF_TRUSTED:   i64 = 128;
+const EF_ABORT:     i64 = 256;
+const EF_AS_NARROW: i64 = 512;
+const EF_IMPURE:    i64 = 1024;
+const EF_SUSPEND:   i64 = 2048;
+const EF_PURE:      i64 = 2147483648;
 
 const FN_LOC_TRUSTED = 1;
 const FN_LOC_STDLIB = 2;

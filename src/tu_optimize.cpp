@@ -6,6 +6,7 @@
 #include "optimize_loops.h"
 #include "optimize_reassoc.h"
 #include "par.h"
+#include "purity.h"
 #include "audit.h"
 
 namespace goose {
@@ -14,12 +15,19 @@ void RunParCheck(Ast &ast) {
     ParCheck(ast).Run();
 }
 
+AuditSnapshot CaptureAuditSnapshot(Ast &ast) {
+    AuditSnapshot snap;
+    AuditCollect(ast, snap.found, &snap.reached_specs);
+    return snap;
+}
+
 void RunAuditReport(Ast &ast, FILE *msgs, const string &format) {
     AuditReport(ast, msgs, format);
 }
 
-void RunAuditPolicy(Ast &ast, const string &policy_path) {
-    AuditCheckPolicy(ast, policy_path);
+void RunAuditPolicy(Ast &ast, const string &policy_path, const Purity *purity,
+                    const AuditSnapshot *snap) {
+    AuditCheckPolicy(ast, policy_path, purity, snap);
 }
 
 OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs, bool fast) {

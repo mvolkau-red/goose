@@ -43,6 +43,74 @@ struct Line {
 // Where a diagnostic at a place, or over a node's extent, is.
 inline DiagLoc LocOf(Line l) { return { l.fileidx, l.line, l.col, 0, 0 }; }
 
+// Transitive effect bits (Axiom A3: effects<F>()). `Pure` is represented by `EF_PURE_SENTINEL`
+// in queries and corresponds to `Purity::IsPure(sp)` (zero observable side-effects / I/O / mutation).
+enum EffectBit : uint32_t {
+    EF_NONE      = 0u,
+    EF_ALLOC     = 1u << 0,   // heap/region growth (push/append/resize/format/str/alloc_*/to_bytes)
+    EF_BLOCKING  = 1u << 1,   // blocking wait/sleep/exec/sync-I/O/sqlite/blocking-net
+    EF_OS_TIME   = 1u << 2,   // wall/mono clock, OS RNG/entropy, env, pid, PMU
+    EF_FS        = 1u << 3,   // filesystem / file / dir / mmap / sqlite / io_ring file ops
+    EF_NET       = 1u << 4,   // tcp / udp / http / tls / socket / io_ring net ops
+    EF_THREAD    = 1u << 5,   // thread fn, thread_spawn/wait, queues, mailboxes, hardware_threads
+    EF_EXTERN    = 1u << 6,   // non-pure extern fn (excluding pure/math/atomic/comptime intrinsics)
+    EF_TRUSTED   = 1u << 7,   // trusted fn
+    EF_ABORT     = 1u << 8,   // surviving trap (bounds, div/mod, overflow, assert, abort)
+    EF_AS_NARROW = 1u << 9,   // explicit `as!` unchecked narrowing cast
+    EF_IMPURE    = 1u << 10,  // state mutation (ref/slice/global write, var global read, print/exit)
+    EF_SUSPEND   = 1u << 11,  // coroutine suspend (`coro fn`, `yield`, `resume`)
+    EF_PURE_SENTINEL = 1u << 31,
+};
+
+inline constexpr int EF_BIT_COUNT = 12;
+
+inline uint32_t ParseEffectBit(string_view s) {
+    auto eq_ci = [](string_view a, string_view b) -> bool {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); i++) {
+            char ca = a[i], cb = b[i];
+            if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    if (eq_ci(s, "Pure")) return EF_PURE_SENTINEL;
+    if (eq_ci(s, "Alloc")) return EF_ALLOC;
+    if (eq_ci(s, "Blocking") || eq_ci(s, "Block")) return EF_BLOCKING;
+    if (eq_ci(s, "OsTime") || eq_ci(s, "os_time")) return EF_OS_TIME;
+    if (eq_ci(s, "Fs")) return EF_FS;
+    if (eq_ci(s, "Net")) return EF_NET;
+    if (eq_ci(s, "Thread")) return EF_THREAD;
+    if (eq_ci(s, "Extern")) return EF_EXTERN;
+    if (eq_ci(s, "Trusted")) return EF_TRUSTED;
+    if (eq_ci(s, "Abort") || eq_ci(s, "Panic")) return EF_ABORT;
+    if (eq_ci(s, "AsNarrow") || eq_ci(s, "as_narrow") || eq_ci(s, "Narrow")) return EF_AS_NARROW;
+    if (eq_ci(s, "Impure")) return EF_IMPURE;
+    if (eq_ci(s, "Suspend")) return EF_SUSPEND;
+    return 0u;
+}
+
+inline const char *EffectBitName(int bit_idx) {
+    static const char *const kNames[EF_BIT_COUNT] = {
+        "Alloc", "Blocking", "OsTime", "Fs", "Net", "Thread",
+        "Extern", "Trusted", "Abort", "AsNarrow", "Impure", "Suspend"
+    };
+    return (bit_idx >= 0 && bit_idx < EF_BIT_COUNT) ? kNames[bit_idx] : "Unknown";
+}
+
+inline string FormatEffectMask(uint32_t mask, bool is_pure) {
+    string out;
+    if (is_pure) out = "Pure";
+    for (int i = 0; i < EF_BIT_COUNT; i++) {
+        if ((mask & (1u << i)) == 0) continue;
+        if (!out.empty()) out += ",";
+        out += EffectBitName(i);
+    }
+    if (out.empty()) out = "None";
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Type expressions. During parsing, a type name cannot generally be looked up
 // yet (top-level declarations are order-independent), so names parse as
@@ -404,20 +472,6 @@ struct GenericParam {
     bool isconst = false;       // `const N: T` compile-time value parameter.
 };
 
-struct RPat;
-
-struct Param {
-    string_view name;
-    Line line;                  // Of the name.
-    TypeExpr *type = nullptr;   // Null = untyped, i.e. generic.
-    Node *defaultval = nullptr; // What a call leaving the argument out passes (§7.1).
-    bool isvar = false;
-    RPat *pat = nullptr;        // Stage 32D: irrefutable destructuring pattern in param header.
-    bool pat_inferred_type = false; // Type was auto-inferred from `pat` (e.g. `Point { x, y }`).
-    bool anon_unit_param = false;   // Bare Case-Fn unit variant param (`fn area(Shape.Dot)`).
-    bool pat_byref = false;         // `&Point { x, y }` reference destructuring param.
-};
-
 // Strict 2-kind metadata sigil discipline (Phase 31A):
 //   `#` / `#!` = Compile-time execution, codegen & reflection metadata.
 //   `@` / `@!` = Formal methods, specifications, proofs & verification ONLY.
@@ -437,11 +491,26 @@ struct Note {
     NoteKind kind = NK_VERIFY;
 };
 
+struct RPat;
+
+struct Param {
+    string_view name;
+    Line line;                  // Of the name.
+    TypeExpr *type = nullptr;   // Null = untyped, i.e. generic.
+    Node *defaultval = nullptr; // What a call leaving the argument out passes (§7.1).
+    bool isvar = false;
+    RPat *pat = nullptr;        // Stage 32D: irrefutable destructuring pattern in param header.
+    bool pat_inferred_type = false; // Type was auto-inferred from `pat` (e.g. `Point { x, y }`).
+    bool anon_unit_param = false;   // Bare Case-Fn unit variant param (`fn area(Shape.Dot)`).
+    bool pat_byref = false;         // `&Point { x, y }` reference destructuring param.
+    vector<Note> notes;             // Stage 36B: param notes (e.g. `#mono offs: const u32[:]`).
+};
+
 inline bool IsComptimeReservedNote(string_view name) {
     if (name.size() >= 2 && name[0] == ':' && name[1] == ':') name.remove_prefix(2);
     return name == "hot" || name == "cold" || name == "inline" || name == "const_check" ||
            name == "gpu::kernel" || name == "gpu_kernel" || name == "comptime" || name == "budget" ||
-           name == "align";
+           name == "align" || name == "mono";
 }
 
 inline bool IsVerifyReservedNote(string_view name) {
@@ -1515,6 +1584,8 @@ NODE(AsCast)
     // the array as indexing it would, in every build; nobc is that check
     // proven redundant (bce.h).
     bool nobc = false;
+    // Stage 36B: narrowing integer range check proven redundant by Z3 (z3prove.h).
+    bool nochk = false;
     // Filled by typecheck: the concrete type the cast converts to. exprtype
     // can be wider: it is the slot the result lands in (an i8 cast stored
     // into an i64), and the cast still wraps and checks at its own type.
@@ -1766,13 +1837,15 @@ enum QueryKind {
     Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_LINEAR, Q_HOLDS_NOTE,
     Q_HAS_NOTE, Q_NOTE_ARG,
     Q_SIZEOF, Q_ALIGNOF, Q_OFFSETOF, Q_TYPENAME,
-    Q_IS_INT, Q_IS_SIGNED, Q_IS_FLOAT, Q_IS_BOOL, Q_IS_STRUCT, Q_IS_ENUM, Q_IS_SLICE, Q_IS_ARRAY
+    Q_IS_INT, Q_IS_SIGNED, Q_IS_FLOAT, Q_IS_BOOL, Q_IS_STRUCT, Q_IS_ENUM, Q_IS_SLICE, Q_IS_ARRAY,
+    Q_EFFECTS_HAS, Q_EFFECTS_MASK
 };
 
 NODE(ConstQuery)
     QueryKind query;
-    string_view name;               // has_default / has_note / note_arg / offsetof: accessor or field name.
-    string arg;                     // has_note / note_arg: note name literal.
+    string_view name;               // has_default / has_note / note_arg / offsetof / effects: target name.
+    string arg;                     // has_note / note_arg / effects: note or effect name literal.
+    string_view fn_ns;              // effects<ns::f>(): namespace of target function.
     vector<TypeExpr *> types;       // Type operands.
     // Filled by cloning under an expansion, as a Dot's accessor is: the
     // field the binding stands for, in its owning struct or variant type.
@@ -1780,6 +1853,11 @@ NODE(ConstQuery)
     string_view field;
     // Resolved literal when used as a value expression (`sizeof<T>`, `note_arg<...>`, etc.).
     Node *resolved = nullptr;
+    // Stage 36B: resolved function/specialization/closure target for deferred `effects<F>()` queries.
+    bool explicit_ns = false;
+    SFunction *resolved_sf = nullptr;
+    FnSpec *resolved_spec = nullptr;
+    const Node *resolved_fv_body = nullptr;
     ConstQuery(Line l, QueryKind _query, string_view _name)
         : Node(l, NKind), query(_query), name(_name) {}
 NODE_END
@@ -3446,8 +3524,11 @@ struct Ast {
                                                     : string_view()));
     }
 
+    void Classify(Diagnostic &d) const;
+
     void Warn(Diagnostic d) {
         d.warning = true;
+        Classify(d);
         d.text = DiagnosticText(d);
         Emit(d);
     }
@@ -3456,6 +3537,7 @@ struct Ast {
     // as text or through the sink, and kept in `errors`.
     void Report(Diagnostic d) {
         d.warning = false;
+        Classify(d);
         if (d.text.empty()) d.text = DiagnosticText(d);
         else d.text = RunSiteFix(d, d.text);
         errors.push_back(d);
@@ -3605,6 +3687,14 @@ struct Ast {
     vector<GpuVerdictItem> gpu_verdict_items;
     map<int, map<int, string>> spec_badges;  // fileidx -> line -> inline `@spec` LSP inlay badge
     unordered_map<const SFunction *, string> pre_opt_fn_hashes;  // Pre-Opt semantic hashes for CAS badges
+    // Stage 36B: deferred `#requires`/`#assert`/`const assert` containing `effects<F>()`,
+    // evaluated post-Purity (non-Abort bits) and post-BCE+Z3 (Abort bit).
+    struct DeferredEffectAssert {
+        ConstAssert *ca = nullptr;
+        FnSpec *caller_spec = nullptr;
+        bool has_abort = false;
+    };
+    vector<DeferredEffectAssert> deferred_effect_asserts;
 
     void SnapshotPreOptFnHashes();
     void SaveSpecBadges() const;

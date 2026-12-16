@@ -171,9 +171,65 @@ GOOSE_IMPL TypeExpr *TypeCheck::EvalConstArg(TypeExpr *arg, TypeExpr *expected_t
     return ast.NewConstValType(c, vt, l);
 }
 
+GOOSE_IMPL bool TypeCheck::TryDeferEffectAssert(ConstAssert *ca) {
+    if (!ca || !ca->cond) return false;
+    bool has_eff = false;
+    function<void(const Node *)> scan = [&](const Node *n) {
+        if (!n) return;
+        if (auto q = Is<ConstQuery>(n); q && (q->query == Q_EFFECTS_HAS || q->query == Q_EFFECTS_MASK))
+            has_eff = true;
+        n->Children(scan);
+    };
+    scan(ca->cond);
+    if (!has_eff) return false;
+
+    auto cloned_ca = (ConstAssert *)ca->Clone(ast);
+    bool needs_abort = false;
+    function<void(Node *)> resolve = [&](Node *n) {
+        if (!n) return;
+        if (auto q = Is<ConstQuery>(n); q && (q->query == Q_EFFECTS_HAS || q->query == Q_EFFECTS_MASK)) {
+            if (q->query == Q_EFFECTS_HAS) {
+                uint32_t bit = ParseEffectBit(q->arg);
+                if (!bit) Error(q, cat("unknown effect name `", q->arg,
+                                       "` (expected Pure, Alloc, Blocking, OsTime, Fs, Net, Thread, Extern, Trusted, Abort, AsNarrow, Impure, Suspend)"));
+                if (bit == EF_ABORT) needs_abort = true;
+            } else {
+                needs_abort = true;  // Full bitmask includes EF_ABORT, so evaluate post-BCE+Z3.
+            }
+            // Resolve target: 1) current specialization's generic fnval binding `F` (only if unqualified);
+            //                 2) named function lookup (fail-closed on ambiguous overloads).
+            FnSpec *cur_sp = frames.empty() ? nullptr : frames.back().spec;
+            if (cur_sp && !q->explicit_ns) {
+                for (auto &[gn, bind] : cur_sp->fnvals) {
+                    if (gn == q->name) {
+                        if (bind.named) q->resolved_sf = bind.named;
+                        else if (bind.fv && bind.fv->body) q->resolved_fv_body = bind.fv->body->Origin();
+                        break;
+                    }
+                }
+            }
+            if (!q->resolved_sf && !q->resolved_fv_body) {
+                auto fns = ast.LookupFunctions(q->name, q->fn_ns);
+                if (fns.size() == 1) {
+                    q->resolved_sf = fns[0];
+                } else if (fns.size() > 1) {
+                    Error(q, cat("effects<", q->name, ">(): ambiguous overloaded function `", q->name, "`"));
+                } else {
+                    Error(q, cat("effects<", q->name, ">(): unknown function `", q->name, "`"));
+                }
+            }
+        }
+        n->Children(resolve);
+    };
+    resolve(cloned_ca->cond);
+    ast.deferred_effect_asserts.push_back({ cloned_ca, frames.empty() ? nullptr : frames.back().spec, needs_abort });
+    return true;
+}
+
 GOOSE_IMPL void TypeCheck::CheckConstRequires(const vector<ConstAssert *> &reqs) {
     Saved<const char *> what(constcondition, "const requires condition");
     for (auto ca : reqs) {
+        if (TryDeferEffectAssert(ca)) continue;
         if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
     }
 }
@@ -489,6 +545,9 @@ GOOSE_IMPL Node *TypeCheck::EvalConstQueryNode(ConstQuery *q) {
             auto t = ast.PlainOf(resolve_type(q->types[0], "is_array"));
             return ast.New<BoolLit>(q->line, t->kind == TY_ARRAY);
         }
+        case Q_EFFECTS_HAS:
+        case Q_EFFECTS_MASK:
+            Error(q, "effects<F>() is only valid inside #requires, #assert, or const assert");
     }
     Error(q, "internal: unknown const query");
 }
@@ -555,7 +614,9 @@ GOOSE_IMPL Block *TypeCheck::ExpandSelection(ConstIf *ci) {
 // not, which the instantiation trace takes to the call that made it so.
 GOOSE_IMPL Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {
     Saved<const char *> what(constcondition, "const assert condition");
-    if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
+    if (!TryDeferEffectAssert(ca)) {
+        if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
+    }
     auto out = ast.New<Block>(ca->line);
     out->origin = ca->Origin();
     out->expansiontrace = ca->expansiontrace;

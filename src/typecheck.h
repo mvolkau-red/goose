@@ -1290,6 +1290,7 @@ struct TypeCheck {
     Node *LookupConstParam(string_view name, Line l);
     TypeExpr *EvalConstArg(TypeExpr *arg, TypeExpr *expected_ty, Line l);
     Node *EvalConstQueryNode(ConstQuery *q);
+    bool TryDeferEffectAssert(ConstAssert *ca);
     void CheckConstRequires(const vector<ConstAssert *> &reqs);
     void BindGenerics(vector<GenericParam> &generics, vector<TypeExpr *> &args, string_view what,
                       string_view name, Line l, vector<pair<string_view, TypeExpr *>> &out);
@@ -3654,6 +3655,7 @@ struct TypeCheck {
         for (auto ca : ast.top_const_asserts) {
             CheckRoot([&] {
                 Saved<const char *> what(constcondition, "#assert condition");
+                if (TryDeferEffectAssert(ca)) return;
                 if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
             });
         }
