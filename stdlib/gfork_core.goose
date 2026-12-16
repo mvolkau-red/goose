@@ -166,26 +166,31 @@ struct ColdSegDesc {
 }
 
 struct SuperblockData {
-    valid:          bool = false,
-    gen:            u64  = 0,
-    committed_lsn:  u64  = 0,
-    flushed_lsn:    u64  = 0,
-    wal_tail_off:   u64  = 0,
-    last_crc:       u32  = 0,
-    cold_seg_count: u32  = 0,
-    cold_next_off:  u64  = 0,
-    schema_ver:     u32  = 1,
+    valid:          bool   = false,
+    gen:            u64    = 0,
+    committed_lsn:  u64    = 0,
+    flushed_lsn:    u64    = 0,
+    wal_tail_off:   u64    = 0,
+    last_crc:       u32    = 0,
+    cold_seg_count: u32    = 0,
+    cold_next_off:  u64    = 0,
+    schema_ver:     u32    = 1,
+    ind_magic:      u32    = 0,
+    ind_off:        u64    = 0,
+    ind_len:        u32    = 0,
+    ind_digest:     u8[32] = [0; 32],
 }
 
 const SB_CUR_OFF:      i64 = 3516; // 60 + SB_MAX_SEGS(48) * SB_SEG_BYTES(72)
-const SB_CUR_END:      i64 = 4092; // 576 bytes reserved for crash-atomic durable cursors
+const SB_CUR_END:      i64 = 4044; // 528 bytes for crash-atomic durable cursors
+const SB_IND_OFF:      i64 = 4044; // 48 bytes for indirect BLAKE3 overflow manifest pointer
+const SB_IND_MAGIC:    u32 = 0x58444E49; // "INDX"
 
 fn encode_superblock(sb: const SuperblockData&, segs: const ColdSegDesc[:],
                      cursors: const DurableCursor[:], page_out: u8[>..]&) -> bool {
-    if segs.len > SB_MAX_SEGS { return false; }
+    let nsegs = if segs.len > SB_MAX_SEGS { SB_MAX_SEGS } else { segs.len };
     page_out.clear();
     page_out.resize(PAGE_SIZE, 0);
-    let nsegs = segs.len;
     binary::put_u32le(page_out[..], 0, SB_MAGIC);
     binary::put_u32le(page_out[..], 4, SB_VERSION);
     binary::put_u64le(page_out[..], 8, sb.gen);
@@ -219,6 +224,11 @@ fn encode_superblock(sb: const SuperblockData&, segs: const ColdSegDesc[:],
         binary::put_u64le(page_out[..], cpos + 8, cur.updated_ms);
         cpos += 16;
     }
+    // Indirect BLAKE3 cold-segment overflow manifest pointer (lifts SB_MAX_SEGS=48 ceiling).
+    binary::put_u32le(page_out[..], SB_IND_OFF + 0, sb.ind_magic);
+    binary::put_u64le(page_out[..], SB_IND_OFF + 4, sb.ind_off);
+    binary::put_u32le(page_out[..], SB_IND_OFF + 12, sb.ind_len);
+    for j in 0..32 { page_out[SB_IND_OFF + 16 + j] = sb.ind_digest[j]; }
     binary::put_u32le(page_out[..], 4092, sb.schema_ver);
     var crc = storage_sim::crc32c_chain(page_out[0..56], 0);
     if nsegs > 0 {
@@ -229,13 +239,58 @@ fn encode_superblock(sb: const SuperblockData&, segs: const ColdSegDesc[:],
     return true;
 }
 
+// Encodes overflow cold-segment descriptors `[SB_MAX_SEGS..]` into a 4 KiB-aligned page + BLAKE3 digest.
+fn encode_indirect_manifest(extra_segs: const ColdSegDesc[:], out_buf: u8[>..]&, digest_out: u8[32]&) {
+    out_buf.clear();
+    let raw_len = 8 + extra_segs.len * SB_SEG_BYTES;
+    let aligned_len = ((raw_len + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    out_buf.resize(aligned_len, 0);
+    binary::put_u32le(out_buf[..], 0, SB_IND_MAGIC);
+    binary::put_u32le(out_buf[..], 4, extra_segs.len as! u32);
+    for i in 0..extra_segs.len {
+        let base = 8 + i * SB_SEG_BYTES;
+        binary::put_u64le(out_buf[..], base + 0, extra_segs[i].seg_id);
+        binary::put_u64le(out_buf[..], base + 8, extra_segs[i].min_lsn);
+        binary::put_u64le(out_buf[..], base + 16, extra_segs[i].max_lsn);
+        binary::put_u64le(out_buf[..], base + 24, extra_segs[i].disk_off);
+        binary::put_u32le(out_buf[..], base + 32, extra_segs[i].disk_len);
+        binary::put_u32le(out_buf[..], base + 36, extra_segs[i].rec_count);
+        for j in 0..32 { out_buf[base + 40 + j] = extra_segs[i].digest[j]; }
+    }
+    digest_out = blake3::hash(out_buf[..]);
+}
+
+fn decode_indirect_manifest(buf: const u8[:], expected_digest: const u8[32]&, segs_out: ColdSegDesc[>..]&) -> bool {
+    segs_out.clear();
+    if buf.len < PAGE_SIZE { return false; }
+    let actual = blake3::hash(buf);
+    if !blake3::digest_eq(actual, expected_digest) { return false; }
+    let magic = binary::u32le(buf, 0);
+    let cnt = binary::u32le(buf, 4) as i64;
+    if magic != SB_IND_MAGIC || cnt < 0 || 8 + cnt * SB_SEG_BYTES > buf.len { return false; }
+    for i in 0..cnt {
+        let base = 8 + i * SB_SEG_BYTES;
+        var d = ColdSegDesc {
+            seg_id:    binary::u64le(buf, base + 0),
+            min_lsn:   binary::u64le(buf, base + 8),
+            max_lsn:   binary::u64le(buf, base + 16),
+            disk_off:  binary::u64le(buf, base + 24),
+            disk_len:  binary::u32le(buf, base + 32),
+            rec_count: binary::u32le(buf, base + 36),
+        };
+        for j in 0..32 { d.digest[j] = buf[base + 40 + j]; }
+        segs_out.push(d);
+    }
+    return true;
+}
+
 // Decodes & verifies a 4 KiB superblock page using Stage 32D `#bits` (single bounds check).
 fn decode_superblock(page: const u8[:], segs_out: ColdSegDesc[>..]&,
                      cursors_out: DurableCursor[>..]&) -> SuperblockData {
     segs_out.clear();
     cursors_out.clear();
     if page.len < PAGE_SIZE { return SuperblockData { .. }; }
-    let parsed = match page[0..60] {
+    var parsed = match page[0..60] {
         #bits(magic: u32le, ver: u32le, gen: u64le, clsn: u64le, flsn: u64le,
               wtail: u64le, lcrc: u32le, nsegs: u32le, cnext: u64le, stored_crc: u32le) => {
             if magic != SB_MAGIC || ver != SB_VERSION || nsegs > SB_MAX_SEGS || flsn > clsn {
@@ -271,6 +326,10 @@ fn decode_superblock(page: const u8[:], segs_out: ColdSegDesc[>..]&,
         _ => SuperblockData { .. },
     };
     if !parsed.valid { return parsed; }
+    parsed.ind_magic = binary::u32le(page, SB_IND_OFF + 0);
+    parsed.ind_off = binary::u64le(page, SB_IND_OFF + 4);
+    parsed.ind_len = binary::u32le(page, SB_IND_OFF + 12);
+    for j in 0..32 { parsed.ind_digest[j] = page[SB_IND_OFF + 16 + j]; }
     for i in 0..(parsed.cold_seg_count as i64) {
         let base = 60 + i * SB_SEG_BYTES;
         var d = match page[base..base + 40] {
@@ -506,9 +565,160 @@ struct ChunkKey {
     digest: u8[32],
 }
 
+struct ContentObjEntry {
+    alive: bool = false,
+    k_off: i64  = 0,
+    k_len: i64  = 0,
+    v_off: i64  = 0,
+    v_len: i64  = 0,
+    ver:   u64  = 0,
+}
+
 root struct ContentStore {
-    chunks: dictionary<ChunkKey, ByteSpan> = dictionary<ChunkKey, ByteSpan> {},
-    data:   u8[>..]                        = [],
+    chunks:   dictionary<ChunkKey, ByteSpan> = dictionary<ChunkKey, ByteSpan> {},
+    data:     u8[>..]                        = [],
+    objs:     ContentObjEntry[>..]           = [],
+    next_ver: u64                            = 1,
+}
+
+// Shared `<C>` ObjectStore ADL implementation for in-memory `ContentStore` (0 external deps!).
+fn cs_find_obj(st: const ContentStore&, key: const u8[:]) -> i64 {
+    for i in 0..st.objs.len {
+        let e = st.objs[i];
+        if e.alive && e.k_len == key.len && st.data[e.k_off..e.k_off + e.k_len] == key {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn cs_fmt_etag(ver: u64, out: u8[>..]&) {
+    out.clear();
+    out.append("\"cs-");
+    format(out, ver);
+    out.push('"');
+}
+
+fn cs_hex_nib(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return b - '0'; }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10; }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10; }
+    return -1;
+}
+
+fn cs_parse_chunk_key(key: const u8[:], dig_out: u8[32]&) -> bool {
+    if key.len != 71 || key[..7] != "chunks/" { return false; }
+    for i in 0..32 {
+        let hi = cs_hex_nib(key[7 + i * 2]);
+        let lo = cs_hex_nib(key[7 + i * 2 + 1]);
+        if hi < 0 || lo < 0 { return false; }
+        dig_out[i] = ((hi << 4) | lo) as! u8;
+    }
+    return true;
+}
+
+fn cs_put_raw(st: ContentStore&, idx: i64, key: const u8[:], data: const u8[:]) -> u64 {
+    let ver = st.next_ver;
+    st.next_ver += 1;
+    let voff = st.data.len;
+    st.data.append(data);
+    if idx >= 0 {
+        st.objs[idx].alive = true;
+        st.objs[idx].v_off = voff;
+        st.objs[idx].v_len = data.len;
+        st.objs[idx].ver = ver;
+    } else {
+        let koff = st.data.len;
+        st.data.append(key);
+        st.objs.push(ContentObjEntry {
+            alive: true, k_off: koff, k_len: key.len, v_off: voff, v_len: data.len, ver: ver,
+        });
+    }
+    // Keep `st.chunks` mirror in sync for `"chunks/<64hex>"` keys (zero split-brain with `store.chunks.count`).
+    var dig: u8[32] = [0; 32];
+    if cs_parse_chunk_key(key, dig) {
+        let _ = st.chunks.insert(ChunkKey { digest: dig }, ByteSpan { off: voff, len: data.len });
+    }
+    return ver;
+}
+
+fn ::obj_has(st: gfork_core::ContentStore&, key: const u8[:]) -> bool {
+    return gfork_core::cs_find_obj(st, key) >= 0;
+}
+
+fn ::obj_put(st: gfork_core::ContentStore&, key: const u8[:], data: const u8[:], etag_out: u8[>..]&) -> bool {
+    let idx = gfork_core::cs_find_obj(st, key);
+    let ver = gfork_core::cs_put_raw(st, idx, key, data);
+    gfork_core::cs_fmt_etag(ver, etag_out);
+    return true;
+}
+
+fn ::obj_put_if_absent(st: gfork_core::ContentStore&, key: const u8[:], data: const u8[:], etag_out: u8[>..]&) -> i64 {
+    etag_out.clear();
+    if gfork_core::cs_find_obj(st, key) >= 0 { return storage_sim::OBJ_412; }
+    let ver = gfork_core::cs_put_raw(st, -1, key, data);
+    gfork_core::cs_fmt_etag(ver, etag_out);
+    return storage_sim::OBJ_OK;
+}
+
+fn ::obj_put_cas(st: gfork_core::ContentStore&, key: const u8[:], expected_etag: const u8[:],
+                 data: const u8[:], etag_out: u8[>..]&) -> i64 {
+    etag_out.clear();
+    let idx = gfork_core::cs_find_obj(st, key);
+    if idx < 0 { return storage_sim::OBJ_412; }
+    var cur_et: u8[>..] = [];
+    gfork_core::cs_fmt_etag(st.objs[idx].ver, cur_et);
+    if cur_et[..] != expected_etag { return storage_sim::OBJ_412; }
+    let ver = gfork_core::cs_put_raw(st, idx, key, data);
+    gfork_core::cs_fmt_etag(ver, etag_out);
+    return storage_sim::OBJ_OK;
+}
+
+fn ::obj_get(st: gfork_core::ContentStore&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> bool {
+    out.clear();
+    etag_out.clear();
+    let idx = gfork_core::cs_find_obj(st, key);
+    if idx < 0 { return false; }
+    let e = st.objs[idx];
+    out.append(st.data[e.v_off..e.v_off + e.v_len]);
+    gfork_core::cs_fmt_etag(e.ver, etag_out);
+    return true;
+}
+
+fn ::obj_get_range(st: gfork_core::ContentStore&, key: const u8[:], off: i64, len: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    if off < 0 || len <= 0 { return false; }
+    let idx = gfork_core::cs_find_obj(st, key);
+    if idx < 0 { return false; }
+    let e = st.objs[idx];
+    if off >= e.v_len { return false; }
+    var avail = e.v_len - off;
+    if avail > len { avail = len; }
+    out.append(st.data[e.v_off + off..e.v_off + off + avail]);
+    return true;
+}
+
+fn ::obj_del(st: gfork_core::ContentStore&, key: const u8[:]) -> bool {
+    let idx = gfork_core::cs_find_obj(st, key);
+    if idx < 0 { return true; } // Idempotent S3 DELETE semantics
+    st.objs[idx].alive = false;
+    var dig: u8[32] = [0; 32];
+    if gfork_core::cs_parse_chunk_key(key, dig) {
+        let _ = st.chunks.remove(gfork_core::ChunkKey { digest: dig });
+    }
+    return true;
+}
+
+fn ::obj_list(st: gfork_core::ContentStore&, prefix: const u8[:], keys_out: u8[][>..]&) -> bool {
+    keys_out.clear();
+    for e in st.objs {
+        if !e.alive { continue; }
+        let k = st.data[e.k_off..e.k_off + e.k_len];
+        if k.len >= prefix.len && k[..prefix.len] == prefix {
+            keys_out.push(str(k));
+        }
+    }
+    return true;
 }
 
 root struct SnapshotManifest {
@@ -606,6 +816,11 @@ root struct GforkCore {
     notices:          CommitNotice[>..]          = [],
     notice_overflow:  KeyRef[>..]                = [],
     cursors:          DurableCursor[>..]         = [],
+    // Cached indirect manifest pointer (avoids rewriting identical overflow pages on metadata-only superblock flips).
+    ind_seg_count:    i64                        = 0,
+    ind_off:          u64                        = 0,
+    ind_len:          u32                        = 0,
+    ind_digest:       u8[32]                     = [0; 32],
     now_ms:           u64                        = 0,
 }
 
@@ -691,21 +906,59 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     c.notices.clear();
     c.notice_overflow.clear();
     c.cursors.clear();
+    c.ind_seg_count = 0;
+    c.ind_off = 0;
+    c.ind_len = 0;
+    c.ind_digest = [0; 32];
 }
 
 fn write_superblock_durable<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     let next_gen = c.sb_gen + 1;
-    let sb = SuperblockData {
+    // Validate cursor fit BEFORE issuing any indirect-manifest disk write.
+    var cpos = SB_CUR_OFF + 4;
+    for cur in c.cursors {
+        let gl = cur.group_len;
+        if gl <= 0 || gl > 64 || cpos + 17 + gl > SB_CUR_END { return false; }
+        cpos += 17 + gl;
+    }
+    var sb = SuperblockData {
         valid: true,
         gen: next_gen,
         committed_lsn: c.bounds.tail,
         flushed_lsn: c.bounds.flushed,
         wal_tail_off: c.wal_tail_off,
         last_crc: c.last_crc,
-        cold_seg_count: c.cold_segs.len as! u32,
+        cold_seg_count: (if c.cold_segs.len > SB_MAX_SEGS { SB_MAX_SEGS } else { c.cold_segs.len }) as! u32,
         cold_next_off: c.cold_next_off,
         schema_ver: c.cfg.schema_ver,
     };
+    // Spill segments `[SB_MAX_SEGS..]` into a BLAKE3-verified indirect manifest page on disk.
+    // Reuse the cached indirect page when `cold_segs` count hasn't changed; never roll back
+    // `c.cold_next_off` once a `bio_write` has been issued so live pages can never be overwritten.
+    if c.cold_segs.len > SB_MAX_SEGS {
+        if c.ind_seg_count == c.cold_segs.len && c.ind_len >= (PAGE_SIZE as! u32) {
+            sb.ind_magic = SB_IND_MAGIC;
+            sb.ind_off = c.ind_off;
+            sb.ind_len = c.ind_len;
+            sb.ind_digest = c.ind_digest;
+        } else {
+            var ind_buf: u8[>..] = [];
+            var ind_dig: u8[32] = [0; 32];
+            encode_indirect_manifest(c.cold_segs[SB_MAX_SEGS..], ind_buf, ind_dig);
+            if (c.cold_next_off as i64) + ind_buf.len > c.cfg.disk_cap_bytes { return false; }
+            let ind_off = c.cold_next_off;
+            c.cold_next_off += (ind_buf.len as u64);
+            let iwr = bio_write(dev, s, ind_off as i64, ind_buf[..]);
+            if !storage_sim::io_ok(iwr) { return false; }
+            let ifr = bio_fsync(dev, s);
+            if !storage_sim::io_ok(ifr) { return false; }
+            sb.cold_next_off = c.cold_next_off;
+            sb.ind_magic = SB_IND_MAGIC;
+            sb.ind_off = ind_off;
+            sb.ind_len = ind_buf.len as! u32;
+            sb.ind_digest = ind_dig;
+        }
+    }
     var page: u8[>..] = [];
     if !encode_superblock(sb, c.cold_segs[..], c.cursors[..], page) { return false; }
     let slot_off = if (next_gen & 1) == 1 { SB_SLOT_A_OFF } else { SB_SLOT_B_OFF };
@@ -718,6 +971,12 @@ fn write_superblock_durable<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         c.dir_synced = true;
     }
     c.sb_gen = next_gen;
+    if sb.ind_magic == SB_IND_MAGIC {
+        c.ind_seg_count = c.cold_segs.len;
+        c.ind_off = sb.ind_off;
+        c.ind_len = sb.ind_len;
+        c.ind_digest = sb.ind_digest;
+    }
     return true;
 }
 
@@ -1166,8 +1425,6 @@ fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         if new_ret > c.min_retained_lsn { c.min_retained_lsn = new_ret; }
         return true;
     }
-    if c.cold_segs.len >= SB_MAX_SEGS { return false; }
-
     var seg_bytes: u8[>..] = [];
     var desc = encode_cold_segment(c.next_seg_id, c.warm_log[..], c.kv_arena[..], seg_bytes);
     if (c.cold_next_off as i64) + seg_bytes.len > c.cfg.disk_cap_bytes {
@@ -1181,7 +1438,6 @@ fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     if !storage_sim::io_ok(fr) { return false; }
 
     let saved_bounds = c.bounds;
-    let saved_next_off = c.cold_next_off;
     let saved_seg_id = c.next_seg_id;
     c.cold_segs.push(desc);
     c.cold_next_off += (seg_bytes.len as u64);
@@ -1190,7 +1446,6 @@ fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     if !write_superblock_durable(c, dev, s) {
         c.cold_segs.pop();
         c.bounds = saved_bounds;
-        c.cold_next_off = saved_next_off;
         c.next_seg_id = saved_seg_id;
         return false;
     }
@@ -1313,6 +1568,27 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
 // 6. Crash Recovery (Double A/B Superblock + CRC32C Chained WAL Replay)
 // ============================================================================
 
+fn try_load_indirect<D>(sb: const SuperblockData&, c: const GforkCore&, dev: D&, s: sim::Sim&,
+                        extra_segs: ColdSegDesc[>..]&) -> bool {
+    extra_segs.clear();
+    if sb.ind_magic == 0 { return true; }
+    if sb.ind_magic != SB_IND_MAGIC { return false; }
+    if (sb.cold_seg_count as i64) != SB_MAX_SEGS { return false; }
+    let ind_len_u64 = sb.ind_len as u64;
+    let cold_base = (WAL_START_OFF + c.cfg.wal_zone_bytes) as u64;
+    if sb.ind_len < (PAGE_SIZE as! u32) ||
+       (sb.ind_off & 4095) != 0 || (sb.ind_len & 4095) != 0 ||
+       sb.ind_off < cold_base ||
+       sb.ind_off > (0x7FFFFFFFFFFFFFFF as u64) - ind_len_u64 ||
+       (sb.ind_off as i64) + (sb.ind_len as i64) > c.cfg.disk_cap_bytes {
+        return false;
+    }
+    var ind_buf: u8[>..] = [];
+    let irr = bio_read(dev, s, sb.ind_off as i64, sb.ind_len as i64, ind_buf);
+    if !storage_sim::io_ok(irr) || ind_buf.len < (sb.ind_len as i64) { return false; }
+    return decode_indirect_manifest(ind_buf[..], sb.ind_digest, extra_segs);
+}
+
 fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     var page_a: u8[>..] = [];
     var page_b: u8[>..] = [];
@@ -1335,7 +1611,15 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     };
     if !sba.valid && !sbb.valid { return false; }
 
-    let use_a = sba.valid && (!sbb.valid || sba.gen >= sbb.gen);
+    var use_a = sba.valid && (!sbb.valid || sba.gen >= sbb.gen);
+    var extra_segs: ColdSegDesc[>..] = [];
+    if !try_load_indirect(if use_a { sba } else { sbb }, c, dev, s, extra_segs) {
+        // Fall back to the other valid A/B superblock slot if the newer slot's indirect manifest failed!
+        let alt_valid = if use_a { sbb.valid } else { sba.valid };
+        if !alt_valid { return false; }
+        use_a = !use_a;
+        if !try_load_indirect(if use_a { sba } else { sbb }, c, dev, s, extra_segs) { return false; }
+    }
     let sb = if use_a { sba } else { sbb };
 
     c.sb_gen = sb.gen;
@@ -1352,6 +1636,21 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
             c.cold_segs.push(d);
             if d.seg_id > max_seg_id { max_seg_id = d.seg_id; }
         }
+    }
+    for d in extra_segs {
+        c.cold_segs.push(d);
+        if d.seg_id > max_seg_id { max_seg_id = d.seg_id; }
+    }
+    if sb.ind_magic == SB_IND_MAGIC {
+        c.ind_seg_count = c.cold_segs.len;
+        c.ind_off = sb.ind_off;
+        c.ind_len = sb.ind_len;
+        c.ind_digest = sb.ind_digest;
+    } else {
+        c.ind_seg_count = 0;
+        c.ind_off = 0;
+        c.ind_len = 0;
+        c.ind_digest = [0; 32];
     }
     c.cold_next_off = sb.cold_next_off;
     c.next_seg_id = max_seg_id + 1;
@@ -1513,6 +1812,30 @@ fn compute_manifest_hash(base_lsn: u64, segs: const ColdSegDesc[:],
 
 fn create_snapshot<D>(c: GforkCore&, dev: D&, s: sim::Sim&,
                       store: ContentStore&, man_out: SnapshotManifest&) -> bool {
+    return create_snapshot_obj(c, dev, s, store, man_out);
+}
+
+// PITR: restores exact KV state & durable cursors as of `target_lsn` from a BLAKE3-256
+// snapshot + continuous WAL archive (fails closed on tampered manifest, chunk, CRC chain, or truncated WAL!).
+fn restore_until(target_lsn: u64, snap: const SnapshotManifest&, store: ContentStore&,
+                 wal_archive: const u8[:], out: TempSnap&) -> bool {
+    return restore_until_obj(target_lsn, snap, store, wal_archive, out);
+}
+
+// Generic `<C>` ObjectStore chunk key formatting (`chunks/<64hex>`).
+fn chunk_obj_key(digest: const u8[32]&, out: u8[>..]&) {
+    let hex = "0123456789abcdef";
+    out.clear();
+    out.append("chunks/");
+    for b in digest {
+        out.push(hex[((b >> 4) & 15) as i64]);
+        out.push(hex[(b & 15) as i64]);
+    }
+}
+
+// Monomorphized `<D, C>` snapshot upload over ANY `ObjectStore` (`ContentStore`, `SimS3`, `S3Client`).
+fn create_snapshot_obj<D, C>(c: GforkCore&, dev: D&, s: sim::Sim&,
+                             store: C&, man_out: SnapshotManifest&) -> bool {
     man_out.base_lsn = 0;
     man_out.segs.clear();
     man_out.cursors.clear();
@@ -1520,32 +1843,39 @@ fn create_snapshot<D>(c: GforkCore&, dev: D&, s: sim::Sim&,
     if !flush_cold(c, dev, s) { return false; }
     man_out.base_lsn = c.bounds.flushed;
     var seg_buf: u8[>..] = [];
+    var kbuf: u8[>..] = [];
+    var etag: u8[>..] = [];
+    var vbuf: u8[>..] = [];
     for desc in c.cold_segs {
-        let ck = ChunkKey { digest: desc.digest };
-        if !store.chunks.contains(ck) {
+        chunk_obj_key(desc.digest, kbuf);
+        if !::obj_has(store, kbuf[..]) {
             let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
-            if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) {
-                return false;
-            }
+            if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
             let actual = blake3::hash(seg_buf[..]);
             if !blake3::digest_eq(actual, desc.digest) { return false; }
-            let doff = store.data.len;
-            store.data.append(seg_buf[..]);
-            let _ = store.chunks.insert(ck, ByteSpan { off: doff, len: seg_buf.len });
+            var uploaded = false;
+            for _ in 0..3 {
+                let rc = ::obj_put_if_absent(store, kbuf[..], seg_buf[..], etag);
+                if rc == storage_sim::OBJ_OK { uploaded = true; break; }
+                // Reconcile 412 or AmbiguousPut by reading back and verifying exact BLAKE3 digest!
+                if ::obj_get(store, kbuf[..], vbuf, etag) {
+                    let vdig = blake3::hash(vbuf[..]);
+                    if blake3::digest_eq(vdig, desc.digest) { uploaded = true; break; }
+                    return false;
+                }
+            }
+            if !uploaded { return false; }
         }
         man_out.segs.push(desc);
     }
-    for cur in c.cursors {
-        man_out.cursors.push(cur);
-    }
+    for cur in c.cursors { man_out.cursors.push(cur); }
     compute_manifest_hash(man_out.base_lsn, man_out.segs[..], man_out.cursors[..], man_out.manifest_hash);
     return true;
 }
 
-// PITR: restores exact KV state & durable cursors as of `target_lsn` from a BLAKE3-256
-// snapshot + continuous WAL archive (fails closed on tampered manifest, chunk, CRC chain, or truncated WAL!).
-fn restore_until(target_lsn: u64, snap: const SnapshotManifest&, store: ContentStore&,
-                 wal_archive: const u8[:], out: TempSnap&) -> bool {
+// Monomorphized `<C>` PITR restore over ANY `ObjectStore` (`ContentStore`, `SimS3`, `S3Client`).
+fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C&,
+                        wal_archive: const u8[:], out: TempSnap&) -> bool {
     out.as_of_lsn = target_lsn;
     out.valid = false;
     out.arena.clear();
@@ -1553,19 +1883,19 @@ fn restore_until(target_lsn: u64, snap: const SnapshotManifest&, store: ContentS
     out.buckets.clear();
     out.cursors.clear();
     if target_lsn < snap.base_lsn { return false; }
-
     var expected_mh: u8[32] = [0; 32];
     compute_manifest_hash(snap.base_lsn, snap.segs[..], snap.cursors[..], expected_mh);
     if !blake3::digest_eq(expected_mh, snap.manifest_hash) { return false; }
 
     var recs: KvRec[>..] = [];
     var s_arena: u8[>..] = [];
+    var kbuf: u8[>..] = [];
+    var cbuf: u8[>..] = [];
+    var etag: u8[>..] = [];
     for desc in snap.segs {
-        let ck = ChunkKey { digest: desc.digest };
-        let sp_opt = ::get(store.chunks, ck);
-        if sp_opt == null { return false; }
-        let sp = sp_opt;
-        if !decode_cold_segment(store.data[sp.off..sp.off + sp.len], desc.digest, recs, s_arena) { return false; }
+        chunk_obj_key(desc.digest, kbuf);
+        if !::obj_get(store, kbuf[..], cbuf, etag) { return false; }
+        if !decode_cold_segment(cbuf[..], desc.digest, recs, s_arena) { return false; }
         for e in recs {
             if e.lsn <= target_lsn {
                 let _ = arena_index_put(out.buckets, out.recs, out.arena,
@@ -1575,10 +1905,7 @@ fn restore_until(target_lsn: u64, snap: const SnapshotManifest&, store: ContentS
             }
         }
     }
-    for cur in snap.cursors {
-        out.cursors.push(cur);
-    }
-
+    for cur in snap.cursors { out.cursors.push(cur); }
     if target_lsn > snap.base_lsn {
         var pos: i64 = 0;
         var cur_crc: u32 = 0;

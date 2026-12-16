@@ -1,0 +1,601 @@
+// Stage 37A-3: Pure-Goose S3 / MinIO / R2 Object Store Client (AWS SigV4).
+// - Implements the shared `<C>` `ObjectStore` ADL seam (`::obj_has`, `::obj_put`,
+//   `::obj_get`, `::obj_get_range`, `::obj_put_if_absent` via `If-None-Match: *`,
+//   `::obj_put_cas` via `If-Match: <etag>`, `::obj_del`, `::obj_list` w/ ListObjectsV2 pagination).
+// - Reuses `stdlib/http_client.goose`, `stdlib/crypto.goose` (SHA-256 / HMAC-SHA256),
+//   `stdlib/storage_sim.goose` (`OBJ_*` constants), and `stdlib/time.goose`.
+import std;
+import time;
+import crypto;
+import storage_sim;
+import http_client;
+
+namespace s3;
+
+const OBJ_OK:  i64 = storage_sim::OBJ_OK;
+const OBJ_412: i64 = storage_sim::OBJ_412;
+const OBJ_ERR: i64 = storage_sim::OBJ_ERR;
+
+const MAX_LIST_PAGES: i64 = 1000;
+
+struct S3Config {
+    endpoint:      u8[] = "",       // e.g. "http://127.0.0.1:9000" or "https://s3.us-east-1.amazonaws.com"
+    region:        u8[] = "us-east-1",
+    bucket:        u8[] = "",
+    access_key:    u8[] = "",
+    secret_key:    u8[] = "",
+    session_token: u8[] = "",
+    allow_local:   bool = false,    // false = SSRF-safe public HTTPS by default!
+    timeout_ms:    i64  = 15000,
+}
+
+root struct S3Client {
+    endpoint:      u8[>..]               = [],
+    region:        u8[>..]               = [],
+    bucket:        u8[>..]               = [],
+    access_key:    u8[>..]               = [],
+    secret_key:    u8[>..]               = [],
+    session_token: u8[>..]               = [],
+    allow_local:   bool                  = false,
+    timeout_ms:    i64                   = 15000,
+    dns:           http_client::DnsCache = http_client::DnsCache {},
+    last_status:   i64                   = 0,
+    last_err:      u8[>..]               = [],
+}
+
+fn client_init(c: S3Client&, cfg: S3Config) {
+    c.endpoint.clear();      c.endpoint.append(cfg.endpoint[..]);
+    c.region.clear();        c.region.append(cfg.region[..]);
+    c.bucket.clear();        c.bucket.append(cfg.bucket[..]);
+    c.access_key.clear();    c.access_key.append(cfg.access_key[..]);
+    c.secret_key.clear();    c.secret_key.append(cfg.secret_key[..]);
+    c.session_token.clear(); c.session_token.append(cfg.session_token[..]);
+    c.allow_local = cfg.allow_local;
+    c.timeout_ms  = cfg.timeout_ms;
+    c.dns.ttl_ms  = 60000;
+    c.last_status = 0;
+    c.last_err.clear();
+}
+
+// ---- RFC 3986 URI Percent-Encoding for AWS SigV4 ----
+
+pure fn is_unreserved(b: u8) -> bool {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+           b == '-' || b == '_' || b == '.' || b == '~';
+}
+
+fn uri_encode(s: const u8[:], encode_slash: bool, out: u8[>..]&) {
+    let hex = "0123456789ABCDEF";
+    for b in s {
+        if is_unreserved(b) || (!encode_slash && b == '/') {
+            out.push(b);
+        } else {
+            out.push('%');
+            out.push(hex[((b >> 4) & 15) as i64]);
+            out.push(hex[(b & 15) as i64]);
+        }
+    }
+}
+
+pure fn hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return b - '0'; }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10; }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10; }
+    return -1;
+}
+
+// Formats UTC `WallSec` into AWS SigV4 `amz_date` (`YYYYMMDDTHHMMSSZ`, 16B) and `date_stamp` (`YYYYMMDD`, 8B).
+fn format_amz_dates(wall: time::WallSec, amz_date: u8[>..]&, date_stamp: u8[>..]&) {
+    amz_date.clear();
+    date_stamp.clear();
+    var rfc: u8[>..] = [];
+    time::format_time(rfc, wall.sec); // "YYYY-MM-DDTHH:MM:SSZ" (20B)
+    date_stamp.append(rfc[0..4]);
+    date_stamp.append(rfc[5..7]);
+    date_stamp.append(rfc[8..10]);
+    amz_date.append(date_stamp[..]);
+    amz_date.push('T');
+    amz_date.append(rfc[11..13]);
+    amz_date.append(rfc[14..16]);
+    amz_date.append(rfc[17..19]);
+    amz_date.push('Z');
+}
+
+// Extracts canonical `Host` header value from an origin-only endpoint URL (stripping default `:443`/`:80`
+// to match `http_client`'s wire `Host:` header verbatim, and rejecting non-root paths/queries/fragments).
+pure fn endpoint_host(ep: const u8[:]) -> const u8[:] {
+    var start: i64 = 0;
+    var is_https = false;
+    if ep.len >= 8 && eq_ignore_ascii_case(ep[..8], "https://") {
+        start = 8;
+        is_https = true;
+    } else if ep.len >= 7 && eq_ignore_ascii_case(ep[..7], "http://") {
+        start = 7;
+    } else {
+        return "";
+    }
+    var trimmed_end = ep.len;
+    while trimmed_end > start && ep[trimmed_end - 1] == '/' { trimmed_end -= 1; }
+    let auth = ep[start..trimmed_end];
+    if auth.len == 0 { return ""; }
+    for b in auth {
+        if b == '/' || b == '?' || b == '#' || b == '@' || b == ' ' || b == '\r' || b == '\n' {
+            return "";
+        }
+    }
+    if is_https && auth.len > 4 && auth[auth.len - 4..] == ":443" {
+        return auth[..auth.len - 4];
+    }
+    if !is_https && auth.len > 3 && auth[auth.len - 3..] == ":80" {
+        return auth[..auth.len - 3];
+    }
+    return auth;
+}
+
+pure fn trim_ows(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t') { a += 1; }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') { b -= 1; }
+    return s[a..b];
+}
+
+struct SigHdr {
+    n_off: i64 = 0,
+    n_len: i64 = 0,
+    v_off: i64 = 0,
+    v_len: i64 = 0,
+}
+
+fn push_sig_hdr(arena: u8[>..]&, list: SigHdr[>..]&, name: const u8[:], val: const u8[:]) {
+    let no = arena.len;
+    for b in name {
+        arena.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b });
+    }
+    let nl = arena.len - no;
+    let tv = trim_ows(val);
+    let vo = arena.len;
+    var prev_sp = false;
+    for b in tv {
+        if b == ' ' || b == '\t' {
+            if !prev_sp { arena.push(' '); prev_sp = true; }
+        } else {
+            arena.push(b);
+            prev_sp = false;
+        }
+    }
+    let vl = arena.len - vo;
+    list.push(SigHdr { n_off: no, n_len: nl, v_off: vo, v_len: vl });
+}
+
+pure fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
+    let m = if a.len < b.len { a.len } else { b.len };
+    for i in 0..m {
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len < b.len;
+}
+
+// Computes AWS Signature Version 4 `Authorization` header value (sorts all canonical headers alphabetically
+// and applies SigV4 Trimall, deterministic & testable against official AWS vectors).
+fn sigv4_authorization(method: const u8[:], canonical_uri: const u8[:], canonical_query: const u8[:],
+                       host: const u8[:], region: const u8[:], service: const u8[:],
+                       access_key: const u8[:], secret_key: const u8[:],
+                       amz_date: const u8[:], date_stamp: const u8[:],
+                       payload_sha256_hex: const u8[:],
+                       extra_signed_hdrs: const u8[:], // optional "name:val\n..." lines
+                       extra_signed_names: const u8[:], // kept for API compatibility
+                       session_token: const u8[:],
+                       auth_out: u8[>..]&) {
+    let _ = extra_signed_names;
+    auth_out.clear();
+    var h_arena: u8[>..] = [];
+    var hdrs: SigHdr[>..] = [];
+    push_sig_hdr(h_arena, hdrs, "host", host);
+    push_sig_hdr(h_arena, hdrs, "x-amz-content-sha256", payload_sha256_hex);
+    push_sig_hdr(h_arena, hdrs, "x-amz-date", amz_date);
+    if session_token.len > 0 {
+        push_sig_hdr(h_arena, hdrs, "x-amz-security-token", session_token);
+    }
+    // Parse any newline-delimited extra headers (`name:val\n`) and sort together with standard headers!
+    var ep: i64 = 0;
+    while ep < extra_signed_hdrs.len {
+        var nl = ep;
+        while nl < extra_signed_hdrs.len && extra_signed_hdrs[nl] != '\n' { nl += 1; }
+        let line = extra_signed_hdrs[ep..nl];
+        var col: i64 = -1;
+        for ci in 0..line.len {
+            if line[ci] == ':' { col = ci; break; }
+        }
+        if col > 0 {
+            push_sig_hdr(h_arena, hdrs, trim_ows(line[..col]), line[col + 1..]);
+        }
+        ep = nl + 1;
+    }
+    // Insertion sort by lowercase header name (<= 8 headers).
+    for i in 1..hdrs.len {
+        let cur = hdrs[i];
+        var j = i - 1;
+        while j >= 0 && bytes_lt(h_arena[cur.n_off..cur.n_off + cur.n_len],
+                                 h_arena[hdrs[j].n_off..hdrs[j].n_off + hdrs[j].n_len]) {
+            hdrs[j + 1] = hdrs[j];
+            j -= 1;
+        }
+        hdrs[j + 1] = cur;
+    }
+
+    var canon_hdrs: u8[>..] = [];
+    var signed_hdrs: u8[>..] = [];
+    for i in 0..hdrs.len {
+        let h = hdrs[i];
+        let nm = h_arena[h.n_off..h.n_off + h.n_len];
+        let vl = h_arena[h.v_off..h.v_off + h.v_len];
+        canon_hdrs.append(nm);
+        canon_hdrs.push(':');
+        canon_hdrs.append(vl);
+        canon_hdrs.push('\n');
+        if i > 0 { signed_hdrs.push(';'); }
+        signed_hdrs.append(nm);
+    }
+
+    var canon_req: u8[>..] = [];
+    canon_req.append(method);
+    canon_req.push('\n');
+    canon_req.append(canonical_uri);
+    canon_req.push('\n');
+    canon_req.append(canonical_query);
+    canon_req.push('\n');
+    canon_req.append(canon_hdrs[..]);
+    canon_req.push('\n');
+    canon_req.append(signed_hdrs[..]);
+    canon_req.push('\n');
+    canon_req.append(payload_sha256_hex);
+
+    var canon_hash: u8[>..] = [];
+    crypto::sha256_hex(canon_req[..], canon_hash);
+
+    var scope: u8[>..] = [];
+    scope.append(date_stamp);
+    scope.push('/');
+    scope.append(region);
+    scope.push('/');
+    scope.append(service);
+    scope.append("/aws4_request");
+
+    var sts: u8[>..] = [];
+    sts.append("AWS4-HMAC-SHA256\n");
+    sts.append(amz_date);
+    sts.push('\n');
+    sts.append(scope[..]);
+    sts.push('\n');
+    sts.append(canon_hash[..]);
+
+    var k_init: u8[>..] = [];
+    k_init.append("AWS4");
+    k_init.append(secret_key);
+    let k_date = crypto::hmac_sha256(k_init[..], date_stamp);
+    let k_region = crypto::hmac_sha256(k_date[..], region);
+    let k_service = crypto::hmac_sha256(k_region[..], service);
+    let k_signing = crypto::hmac_sha256(k_service[..], "aws4_request");
+    let sig = crypto::hmac_sha256(k_signing[..], sts[..]);
+
+    var sig_hex: u8[>..] = [];
+    crypto::to_hex(sig[..], sig_hex);
+
+    auth_out.append("AWS4-HMAC-SHA256 Credential=");
+    auth_out.append(access_key);
+    auth_out.push('/');
+    auth_out.append(scope[..]);
+    auth_out.append(", SignedHeaders=");
+    auth_out.append(signed_hdrs[..]);
+    auth_out.append(", Signature=");
+    auth_out.append(sig_hex[..]);
+}
+
+// Internal signed S3 HTTP request execution.
+fn s3_exec(c: S3Client&, method: const u8[:], key: const u8[:], query: const u8[:],
+           body: const u8[:], extra_name: const u8[:], extra_val: const u8[:],
+           resp: http_client::Response&) -> bool {
+    c.last_status = 0;
+    c.last_err.clear();
+    let host = endpoint_host(c.endpoint[..]);
+    if host.len == 0 || c.bucket.len == 0 {
+        c.last_err.append("s3: invalid endpoint or empty bucket");
+        return false;
+    }
+
+    var canon_uri: u8[>..] = [];
+    canon_uri.push('/');
+    uri_encode(c.bucket[..], true, canon_uri);
+    if key.len > 0 {
+        if key[0] != '/' { canon_uri.push('/'); }
+        uri_encode(key, false, canon_uri);
+    }
+
+    var url: u8[>..] = [];
+    var ep_len = c.endpoint.len;
+    while ep_len > 0 && c.endpoint[ep_len - 1] == '/' { ep_len -= 1; }
+    url.append(c.endpoint[..ep_len]);
+    url.append(canon_uri[..]);
+    if query.len > 0 {
+        url.push('?');
+        url.append(query);
+    }
+
+    let sc = time::system_clock();
+    let wall = time::clock_wall(sc);
+    var amz_date: u8[>..] = [];
+    var date_stamp: u8[>..] = [];
+    format_amz_dates(wall, amz_date, date_stamp);
+
+    var payload_hex: u8[>..] = [];
+    crypto::sha256_hex(body, payload_hex);
+
+    var extra_canon: u8[>..] = [];
+    if extra_name.len > 0 {
+        extra_canon.append(extra_name);
+        extra_canon.push(':');
+        extra_canon.append(extra_val);
+        extra_canon.push('\n');
+    }
+
+    var auth_val: u8[>..] = [];
+    sigv4_authorization(method, canon_uri[..], query, host, c.region[..], "s3",
+                        c.access_key[..], c.secret_key[..],
+                        amz_date[..], date_stamp[..], payload_hex[..],
+                        extra_canon[..], "", c.session_token[..], auth_val);
+
+    var hdrs: http_client::Header[>..] = [];
+    hdrs.push(http_client::Header { name: "x-amz-content-sha256", value: payload_hex[..] });
+    hdrs.push(http_client::Header { name: "x-amz-date", value: amz_date[..] });
+    if c.session_token.len > 0 {
+        hdrs.push(http_client::Header { name: "x-amz-security-token", value: c.session_token[..] });
+    }
+    if extra_name.len > 0 {
+        hdrs.push(http_client::Header { name: extra_name, value: extra_val });
+    }
+    hdrs.push(http_client::Header { name: "Authorization", value: auth_val[..] });
+
+    let opts = http_client::RequestOpts {
+        timeout_ms:    c.timeout_ms,
+        allow_local:   c.allow_local,
+        max_redirects: 0,
+    };
+    http_client::request(method, url[..], hdrs[..], body, opts, c.dns, resp);
+    c.last_status = resp.status;
+    if !resp.ok {
+        c.last_err.append(resp.err[..]);
+        return false;
+    }
+    return true;
+}
+
+pure fn contains_sub(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len == 0 || needle.len > hay.len { return false; }
+    for i in 0..hay.len - needle.len + 1 {
+        if hay[i..i + needle.len] == needle { return true; }
+    }
+    return false;
+}
+
+// Creates bucket if missing (sends LocationConstraint outside `us-east-1` and verifies ownership on 409).
+fn ensure_bucket(c: S3Client&) -> bool {
+    var body: u8[>..] = [];
+    if c.region.len > 0 && c.region[..] != "us-east-1" {
+        body.append("<CreateBucketConfiguration><LocationConstraint>");
+        body.append(c.region[..]);
+        body.append("</LocationConstraint></CreateBucketConfiguration>");
+    }
+    var resp = http_client::Response {};
+    if !s3_exec(c, "PUT", "", "", body[..], "", "", resp) { return false; }
+    if resp.status == 200 || resp.status == 204 { return true; }
+    if resp.status == 409 {
+        if contains_sub(resp.body[..], "BucketAlreadyOwnedByYou") { return true; }
+        // Some S3-compatible servers return generic 409; verify ownership via HEAD bucket == 200.
+        var hresp = http_client::Response {};
+        if s3_exec(c, "HEAD", "", "", "", "", "", hresp) && hresp.status == 200 { return true; }
+    }
+    return false;
+}
+
+// ---- Shared `<C>` ObjectStore ADL Seam ----
+
+fn ::obj_has(c: s3::S3Client&, key: const u8[:]) -> bool {
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "HEAD", key, "", "", "", "", resp) { return false; }
+    return resp.status == 200;
+}
+
+fn ::obj_put(c: s3::S3Client&, key: const u8[:], data: const u8[:], etag_out: u8[>..]&) -> bool {
+    etag_out.clear();
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "PUT", key, "", data, "", "", resp) { return false; }
+    if resp.status < 200 || resp.status >= 300 { return false; }
+    let _ = http_client::get_header(resp.headers[..], "etag", etag_out);
+    return true;
+}
+
+fn ::obj_put_if_absent(c: s3::S3Client&, key: const u8[:], data: const u8[:], etag_out: u8[>..]&) -> i64 {
+    etag_out.clear();
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "PUT", key, "", data, "If-None-Match", "*", resp) { return s3::OBJ_ERR; }
+    if resp.status == 412 || resp.status == 409 { return s3::OBJ_412; }
+    if resp.status >= 200 && resp.status < 300 {
+        let _ = http_client::get_header(resp.headers[..], "etag", etag_out);
+        return s3::OBJ_OK;
+    }
+    return s3::OBJ_ERR;
+}
+
+fn ::obj_put_cas(c: s3::S3Client&, key: const u8[:], expected_etag: const u8[:],
+                 data: const u8[:], etag_out: u8[>..]&) -> i64 {
+    etag_out.clear();
+    if expected_etag.len == 0 { return s3::OBJ_ERR; }
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "PUT", key, "", data, "If-Match", expected_etag, resp) { return s3::OBJ_ERR; }
+    if resp.status == 412 || resp.status == 409 || resp.status == 404 { return s3::OBJ_412; }
+    if resp.status >= 200 && resp.status < 300 {
+        let _ = http_client::get_header(resp.headers[..], "etag", etag_out);
+        return s3::OBJ_OK;
+    }
+    return s3::OBJ_ERR;
+}
+
+fn ::obj_get(c: s3::S3Client&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> bool {
+    out.clear();
+    etag_out.clear();
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "GET", key, "", "", "", "", resp) { return false; }
+    if resp.status != 200 { return false; }
+    out.append(resp.body[..]);
+    let _ = http_client::get_header(resp.headers[..], "etag", etag_out);
+    return true;
+}
+
+fn ::obj_get_range(c: s3::S3Client&, key: const u8[:], off: i64, len: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    if off < 0 || len <= 0 || off > 0x7FFFFFFFFFFFFFFF - len { return false; }
+    var rng: u8[>..] = [];
+    rng.append("bytes=");
+    format(rng, off);
+    rng.push('-');
+    format(rng, off + len - 1);
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "GET", key, "", "", "Range", rng[..], resp) { return false; }
+    if resp.status == 206 {
+        if resp.body.len > len { return false; }
+        out.append(resp.body[..]);
+        return true;
+    }
+    if resp.status == 200 {
+        if off >= resp.body.len { return false; }
+        var end = off + len;
+        if end > resp.body.len { end = resp.body.len; }
+        out.append(resp.body[off..end]);
+        return true;
+    }
+    return false;
+}
+
+fn ::obj_del(c: s3::S3Client&, key: const u8[:]) -> bool {
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "DELETE", key, "", "", "", "", resp) { return false; }
+    return resp.status == 204 || resp.status == 200;
+}
+
+// Decodes basic named and numeric (`&#...;` / `&#x...;`) XML entities.
+fn xml_unescape(raw: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var k: i64 = 0;
+    while k < raw.len {
+        if raw[k] == '&' {
+            if k + 5 <= raw.len && raw[k..k + 5] == "&amp;"  { out.push('&');  k += 5; continue; }
+            if k + 4 <= raw.len && raw[k..k + 4] == "&lt;"   { out.push('<');  k += 4; continue; }
+            if k + 4 <= raw.len && raw[k..k + 4] == "&gt;"   { out.push('>');  k += 4; continue; }
+            if k + 6 <= raw.len && raw[k..k + 6] == "&quot;" { out.push('"');  k += 6; continue; }
+            if k + 6 <= raw.len && raw[k..k + 6] == "&apos;" { out.push('\''); k += 6; continue; }
+            if k + 4 <= raw.len && raw[k + 1] == '#' {
+                var semi: i64 = -1;
+                var scan = k + 2;
+                while scan < raw.len && scan < k + 10 {
+                    if raw[scan] == ';' { semi = scan; break; }
+                    scan += 1;
+                }
+                if semi > k + 2 {
+                    var cp: i64 = 0;
+                    var ok_n = true;
+                    if raw[k + 2] == 'x' || raw[k + 2] == 'X' {
+                        if semi == k + 3 { ok_n = false; }
+                        for d in k + 3..semi {
+                            let hv = hex_val(raw[d]);
+                            if hv < 0 { ok_n = false; break; }
+                            cp = cp * 16 + hv;
+                        }
+                    } else {
+                        for d in k + 2..semi {
+                            if raw[d] < '0' || raw[d] > '9' { ok_n = false; break; }
+                            cp = cp * 10 + (raw[d] - '0');
+                        }
+                    }
+                    if ok_n && cp >= 0 && cp <= 127 {
+                        out.push(cp as! u8);
+                        k = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(raw[k]);
+        k += 1;
+    }
+}
+
+// Extracts text inside the first `<open>...</close>` element starting at `start_pos`.
+fn find_xml_tag(xml: const u8[:], open_tag: const u8[:], close_tag: const u8[:],
+                start_pos: i64, val_out: u8[>..]&) -> i64 {
+    val_out.clear();
+    if start_pos < 0 || start_pos + open_tag.len + close_tag.len > xml.len { return -1; }
+    var found: i64 = -1;
+    for i in start_pos..xml.len - open_tag.len + 1 {
+        if xml[i..i + open_tag.len] == open_tag { found = i + open_tag.len; break; }
+    }
+    if found < 0 { return -1; }
+    var end: i64 = -1;
+    for j in found..xml.len - close_tag.len + 1 {
+        if xml[j..j + close_tag.len] == close_tag { end = j; break; }
+    }
+    if end < 0 { return -1; }
+    xml_unescape(xml[found..end], val_out);
+    return end + close_tag.len;
+}
+
+// Parses ListObjectsV2 XML `<Key>` entries + `<IsTruncated>` + `<NextContinuationToken>`.
+// Returns `(is_truncated)`.
+fn parse_list_page_xml(xml: const u8[:], keys_out: u8[][>..]&, next_token_out: u8[>..]&) -> bool {
+    next_token_out.clear();
+    var p: i64 = 0;
+    var val: u8[>..] = [];
+    while true {
+        let nxt = find_xml_tag(xml, "<Key>", "</Key>", p, val);
+        if nxt < 0 { break; }
+        keys_out.push(str(val[..]));
+        p = nxt;
+    }
+    var trunc_s: u8[>..] = [];
+    let is_trunc = find_xml_tag(xml, "<IsTruncated>", "</IsTruncated>", 0, trunc_s) >= 0 &&
+                   eq_ignore_ascii_case(trunc_s[..], "true");
+    if is_trunc {
+        let _ = find_xml_tag(xml, "<NextContinuationToken>", "</NextContinuationToken>", 0, next_token_out);
+    }
+    return is_trunc;
+}
+
+fn ::obj_list(c: s3::S3Client&, prefix: const u8[:], keys_out: u8[][>..]&) -> bool {
+    keys_out.clear();
+    var token: u8[>..] = [];
+    var next_tok: u8[>..] = [];
+    for _ in 0..s3::MAX_LIST_PAGES {
+        // Canonical query parameters MUST be sorted alphabetically for AWS SigV4:
+        // `continuation-token` < `list-type` < `prefix`!
+        var q: u8[>..] = [];
+        if token.len > 0 {
+            q.append("continuation-token=");
+            s3::uri_encode(token[..], true, q);
+            q.push('&');
+        }
+        q.append("list-type=2");
+        if prefix.len > 0 {
+            q.append("&prefix=");
+            s3::uri_encode(prefix, true, q);
+        }
+        var resp = http_client::Response {};
+        if !s3::s3_exec(c, "GET", "", q[..], "", "", "", resp) { return false; }
+        if resp.status != 200 { return false; }
+        let is_trunc = s3::parse_list_page_xml(resp.body[..], keys_out, next_tok);
+        if !is_trunc { return true; }
+        if next_tok.len == 0 { return false; } // Fail closed: truncated response without continuation token!
+        token.clear();
+        token.append(next_tok[..]);
+    }
+    return false; // Exceeded MAX_LIST_PAGES -> fail closed rather than silently truncating!
+}

@@ -23,9 +23,10 @@ const HASH_EMPTY:  u64 = 0;
 const TX_TABLE_ID: u8  = 62;
 
 enum Durability {
-    QuorumSync, // Durable CRC32C WAL fsync (+ VSR quorum in multi-node clusters)
-    AsyncWal,   // shortcut: single-node V1 uses fsync-per-batch WAL; Stage 34C/35 batches async group-commit
-    Volatile,   // Pure in-memory Hot RAM cache (0 disk I/O)
+    QuorumSync,  // Durable CRC32C WAL fsync (+ VSR quorum in multi-node clusters)
+    AsyncWal,    // shortcut: single-node V1 uses fsync-per-batch WAL; Stage 34C/35 batches async group-commit
+    Volatile,    // Pure in-memory Hot RAM cache (0 disk I/O)
+    S3BatchSync, // Opt-in durable local WAL + synchronous S3 micro-batch replication (`packages/gfork_cluster/s3_dr.goose`)
 }
 
 struct KvConfig {
@@ -160,8 +161,9 @@ pure fn kv_match_pattern(pattern: const u8[:], key: const u8[:]) -> bool {
 root struct GforkKV {
     cfg:        KvConfig                   = KvConfig {},
     hdrs:       ShardHeader[60]            = [ShardHeader {}; 60],
-    global_lsn: u64                        = 0,
-    lamport_ts: u64                        = 0,
+    global_lsn:    u64                        = 0,
+    lamport_ts:    u64                        = 0,
+    s3_synced_lsn: u64                        = 0,
     // Hot power-of-two flat open-addressed SwissTable-style index
     tab_cap:    i64                        = 0,
     tab_mask:   i64                        = 0,
@@ -194,6 +196,7 @@ fn kv_reset_mem(kv: GforkKV&, cfg_in: KvConfig, init_cap: i64 = 256) {
     }
     kv.global_lsn = 0;
     kv.lamport_ts = 0;
+    kv.s3_synced_lsn = 0;
     var cap: i64 = 64;
     while cap < init_cap { cap <<= 1; }
     kv.tab_cap = cap;
@@ -1074,16 +1077,16 @@ fn kv_dr_seal_archive<S>(arch: DrArchive&, mlog: const merkle_log::MerkleLog&,
     arch.is_sealed = true;
 }
 
-fn kv_dr_backup<D, S>(kv: GforkKV&, core: gfork_core::GforkCore&, mlog: const merkle_log::MerkleLog&,
-                      dev: D&, s: sim::Sim&, signer: const S&, witness_id: u64,
-                      snap: gfork_core::SnapshotManifest&, store: gfork_core::ContentStore&,
-                      arch: DrArchive&) -> bool {
+fn kv_dr_backup_obj<D, C, S>(kv: GforkKV&, core: gfork_core::GforkCore&, mlog: const merkle_log::MerkleLog&,
+                             dev: D&, s: sim::Sim&, signer: const S&, witness_id: u64,
+                             snap: gfork_core::SnapshotManifest&, store: C&,
+                             arch: DrArchive&) -> bool {
     arch.wal_frames.clear();
     arch.wal_count = 0;
     arch.wal_chain = blake3::hash("gfork.dr.wal.v1");
     arch.is_sealed = false;
     if !kv_flush_cold(kv, core, dev, s, false) { return false; }
-    let ok = gfork_core::create_snapshot(core, dev, s, store, snap);
+    let ok = gfork_core::create_snapshot_obj(core, dev, s, store, snap);
     if !ok { return false; }
     arch.snap_hash = snap.manifest_hash;
     arch.base_lsn = snap.base_lsn;
@@ -1091,6 +1094,13 @@ fn kv_dr_backup<D, S>(kv: GforkKV&, core: gfork_core::GforkCore&, mlog: const me
     arch.has_merkle = kv.cfg.tamper_evident;
     kv_dr_seal_archive(arch, mlog, signer, witness_id);
     return true;
+}
+
+fn kv_dr_backup<D, S>(kv: GforkKV&, core: gfork_core::GforkCore&, mlog: const merkle_log::MerkleLog&,
+                      dev: D&, s: sim::Sim&, signer: const S&, witness_id: u64,
+                      snap: gfork_core::SnapshotManifest&, store: gfork_core::ContentStore&,
+                      arch: DrArchive&) -> bool {
+    return kv_dr_backup_obj(kv, core, mlog, dev, s, signer, witness_id, snap, store, arch);
 }
 
 fn kv_dr_archive_frame(arch: DrArchive&, lsn: u64, op: u8, shard_id: i64, key: const u8[:], val: const u8[:]) {
@@ -1117,20 +1127,25 @@ fn kv_dr_archive_del(arch: DrArchive&, lsn: u64, shard_id: i64, key: const u8[:]
     kv_dr_archive_frame(arch, lsn, 2, shard_id, key, "");
 }
 
-// Fail-closed Total-Cluster-Annihilation PITR DR restore:
-//   1. Verifies witness signature over `(base_lsn, max_lsn, wal_count, merkle_n, wal_chain, mmr_root, snap_hash)`
-//      and cryptographically binds `arch.snap_hash == snap.manifest_hash`.
-//   2. Verifies `arch.max_lsn >= expected_min_lsn` and `arch.merkle_n >= expected_min_leaves`.
-//   3. Recomputes the BLAKE3 WAL chain across every archived frame, requiring strictly increasing LSNs
-//      `> snap.base_lsn`, exact `wal_count`, zero trailing garbage bytes, `last_lsn == arch.max_lsn`
-//      (when `wal_count > 0`), and final LSN `>= expected_min_lsn`!
-//   4. Zeroes target disk completely, restores BLAKE3-verified snapshot + WAL + cursors, and durably
-//      advances `core_out` LSN floor to `>= arch.max_lsn` so subsequent writes/recoveries never regress.
-fn kv_dr_restore_verified<S>(cfg: KvConfig, dev: storage_sim::SimBlockDev&, s: sim::Sim&,
-                             snap: const gfork_core::SnapshotManifest&, store: gfork_core::ContentStore&,
-                             arch: const DrArchive&, signer: const S&,
-                             expected_min_lsn: u64, expected_min_leaves: i64,
-                             kv_out: GforkKV&, core_out: gfork_core::GforkCore&) -> bool {
+// Commits pending local writes to `<C>` ObjectStore as a durable micro-batch (for `Durability::S3BatchSync`).
+fn kv_sync_s3_batch<D, C>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          store: C&, snap_out: gfork_core::SnapshotManifest&) -> bool {
+    if !kv_flush_cold(kv, core, dev, s, false) { return false; }
+    if !gfork_core::create_snapshot_obj(core, dev, s, store, snap_out) { return false; }
+    if snap_out.base_lsn > kv.s3_synced_lsn { kv.s3_synced_lsn = snap_out.base_lsn; }
+    return true;
+}
+
+pure fn kv_is_s3_durable(kv: const GforkKV&, lsn: u64) -> bool {
+    return lsn == 0 || kv.s3_synced_lsn >= lsn;
+}
+
+// Shared pre-verification for DR restore: verifies witness signature, optional Merkle checkpoint,
+// full BLAKE3 WAL chain, strictly increasing LSNs, and restores snapshot via `<C>` ObjectStore.
+fn kv_dr_preverify<C, S>(cfg: KvConfig, snap: const gfork_core::SnapshotManifest&, store: C&,
+                         arch: const DrArchive&, signer: const S&,
+                         expected_min_lsn: u64, expected_min_leaves: i64,
+                         restored_snap: gfork_core::TempSnap&) -> bool {
     if !arch.is_sealed || arch.max_lsn < expected_min_lsn || arch.base_lsn != snap.base_lsn {
         return false;
     }
@@ -1144,45 +1159,37 @@ fn kv_dr_restore_verified<S>(cfg: KvConfig, dev: storage_sim::SimBlockDev&, s: s
         if !blake3::digest_eq(arch.merkle_cp.mmr_root, arch.merkle_root) { return false; }
         if arch.merkle_cp.tree_size != arch.merkle_n { return false; }
     }
-    // Pre-verify full archived WAL chain integrity & strictly increasing LSNs BEFORE wiping target disk!
     var vpos: i64 = 0;
     var vcnt: i64 = 0;
     var vchain = blake3::hash("gfork.dr.wal.v1");
     var last_lsn = snap.base_lsn;
     while vpos < arch.wal_frames.len {
-        if vpos + 18 > arch.wal_frames.len { return false; } // Truncated header / trailing garbage!
+        if vpos + 18 > arch.wal_frames.len { return false; }
         let flsn = load_le64(arch.wal_frames[..], vpos);
         let fop = arch.wal_frames[vpos + 8];
         let klen = (load_le32(arch.wal_frames[..], vpos + 10) as! u32) as i64;
         let vlen = (load_le32(arch.wal_frames[..], vpos + 14) as! u32) as i64;
         if (fop != 1 && fop != 2) || klen < 0 || vlen < 0 || (fop == 2 && vlen != 0) { return false; }
         let flen = 18 + klen + (if fop == 1 { vlen } else { 0 });
-        if vpos + flen > arch.wal_frames.len { return false; } // Truncated payload!
-        if flsn <= last_lsn { return false; } // Non-monotonic / replayed frame!
+        if vpos + flen > arch.wal_frames.len { return false; }
+        if flsn <= last_lsn { return false; }
         vchain = dr_chain_step(vchain, arch.wal_frames[vpos..vpos + flen]);
         last_lsn = flsn;
         vcnt += 1;
         vpos += flen;
     }
-    if vcnt != arch.wal_count || !blake3::digest_eq(vchain, arch.wal_chain) || last_lsn < expected_min_lsn {
+    if vcnt != arch.wal_count || !blake3::digest_eq(vchain, arch.wal_chain) {
         return false;
     }
-    if arch.wal_count > 0 && last_lsn != arch.max_lsn { return false; }
-    var restored_snap = gfork_core::TempSnap {};
-    if !gfork_core::restore_until(snap.base_lsn, snap, store, "", restored_snap) {
-        return false;
-    }
-    // Total-cluster annihilation: zero entire disk before restore!
-    for i in 0..dev.durable.len { dev.durable[i] = 0; }
-    dev.pending.clear();
-    dev.pending_data.clear();
-    kv_reset_mem(kv_out, cfg);
-    let ccfg = gfork_core::CoreConfig {
-        wal_zone_bytes: cfg.wal_zone_bytes,
-        disk_cap_bytes: dev.durable.len,
-    };
-    if !gfork_core::open_sim(core_out, dev, s, ccfg) { return false; }
+    if arch.wal_count > 0 && (last_lsn != arch.max_lsn || last_lsn < expected_min_lsn) { return false; }
+    return gfork_core::restore_until_obj(snap.base_lsn, snap, store, "", restored_snap);
+}
 
+fn kv_dr_apply_verified<D>(cfg: KvConfig, dev: D&, s: sim::Sim&,
+                           snap: const gfork_core::SnapshotManifest&,
+                           arch: const DrArchive&, restored_snap: const gfork_core::TempSnap&,
+                           kv_out: GforkKV&, core_out: gfork_core::GforkCore&) -> bool {
+    kv_reset_mem(kv_out, cfg);
     for i in 0..restored_snap.recs.len {
         let n = restored_snap.recs[i];
         if n.table_id >= TX_TABLE_ID { continue; }
@@ -1215,7 +1222,6 @@ fn kv_dr_restore_verified<S>(cfg: KvConfig, dev: storage_sim::SimBlockDev&, s: s
         let _, cok = kv_cursor_advance(kv_out, core_out, dev, s, gfork_core::cursor_name(c), c.acked_lsn, c.updated_ms);
         if !cok { return false; }
     }
-    // Durably advance `core_out` LSN floor so post-DR writes & crash recoveries never regress below `arch.max_lsn`!
     if arch.max_lsn > core_out.bounds.tail {
         if !kv_flush_cold(kv_out, core_out, dev, s, false) { return false; }
         if !gfork_core::advance_lsn_floor(core_out, dev, s, arch.max_lsn) { return false; }
@@ -1223,6 +1229,46 @@ fn kv_dr_restore_verified<S>(cfg: KvConfig, dev: storage_sim::SimBlockDev&, s: s
     if arch.max_lsn > kv_out.global_lsn { kv_out.global_lsn = arch.max_lsn; }
     if arch.max_lsn > kv_out.lamport_ts { kv_out.lamport_ts = arch.max_lsn; }
     return true;
+}
+
+// Generic `<D, C, S>` fail-closed PITR DR restore onto any freshly opened empty block device `D`
+// (`SimBlockDev` or `DirectIoRing`) from any `<C>` `ObjectStore` (`ContentStore`, `SimS3`, `s3::S3Client`).
+fn kv_dr_restore_verified_obj<D, C, S>(cfg: KvConfig, dev: D&, s: sim::Sim&,
+                                       snap: const gfork_core::SnapshotManifest&, store: C&,
+                                       arch: const DrArchive&, signer: const S&,
+                                       expected_min_lsn: u64, expected_min_leaves: i64,
+                                       kv_out: GforkKV&, core_out: gfork_core::GforkCore&) -> bool {
+    // Fail closed if `core_out` is not a freshly opened empty target device (prevents silent merge!).
+    if core_out.bounds.tail != 0 || core_out.cold_segs.len != 0 ||
+       core_out.cursors.len != 0 || core_out.cfg.disk_cap_bytes == 0 {
+        return false;
+    }
+    var restored_snap = gfork_core::TempSnap {};
+    if !kv_dr_preverify(cfg, snap, store, arch, signer, expected_min_lsn, expected_min_leaves, restored_snap) {
+        return false;
+    }
+    return kv_dr_apply_verified(cfg, dev, s, snap, arch, restored_snap, kv_out, core_out);
+}
+
+// Fail-closed Total-Cluster-Annihilation PITR DR restore on `SimBlockDev` + `ContentStore` (zeroes target disk first).
+fn kv_dr_restore_verified<S>(cfg: KvConfig, dev: storage_sim::SimBlockDev&, s: sim::Sim&,
+                             snap: const gfork_core::SnapshotManifest&, store: gfork_core::ContentStore&,
+                             arch: const DrArchive&, signer: const S&,
+                             expected_min_lsn: u64, expected_min_leaves: i64,
+                             kv_out: GforkKV&, core_out: gfork_core::GforkCore&) -> bool {
+    var restored_snap = gfork_core::TempSnap {};
+    if !kv_dr_preverify(cfg, snap, store, arch, signer, expected_min_lsn, expected_min_leaves, restored_snap) {
+        return false;
+    }
+    for i in 0..dev.durable.len { dev.durable[i] = 0; }
+    dev.pending.clear();
+    dev.pending_data.clear();
+    let ccfg = gfork_core::CoreConfig {
+        wal_zone_bytes: cfg.wal_zone_bytes,
+        disk_cap_bytes: dev.durable.len,
+    };
+    if !gfork_core::open_sim(core_out, dev, s, ccfg) { return false; }
+    return kv_dr_apply_verified(cfg, dev, s, snap, arch, restored_snap, kv_out, core_out);
 }
 
 // ============================================================================

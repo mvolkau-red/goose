@@ -1123,3 +1123,261 @@ fn sim_clock_random_jump(clk: SimClock&, s: sim::Sim&, node: i64) {
     let off = if r >= lim { (r - lim) as! i64 } else { -((lim - r) as! i64) };
     clk.offsets_ms[node] = off;
 }
+
+// ============================================================================
+// 5. Deterministic Fault-Injecting S3 Object Store Simulator (`SimS3`, Stage 37A-3)
+// ============================================================================
+// Implements the shared `<C>` `ObjectStore` ADL seam (`::obj_has`, `::obj_put`,
+// `::obj_get`, `::obj_get_range`, `::obj_put_if_absent`, `::obj_put_cas`,
+// `::obj_del`, `::obj_list`) with zero OS/network I/O so 100k VOPR seeds run in ms.
+// Models: AmbiguousPut (500/503 AFTER durable commit), 412 CAS races, stale/non-atomic
+// LIST, and truncated or bit-flipped ranged GETs.
+
+const OBJ_OK:  i64 = 0;
+const OBJ_412: i64 = 412;
+const OBJ_ERR: i64 = -1;
+
+struct SimS3Faults {
+    ambiguous_put_ppm: i64 = 0, // commits durably, then returns OBJ_ERR
+    cas_race_ppm:      i64 = 0, // returns OBJ_412 on conditional PUT
+    stale_list_ppm:    i64 = 0, // omits newest key or includes stale deleted key
+    corrupt_range_ppm: i64 = 0, // bit-flip or 1B truncation on ranged GET
+}
+
+struct SimS3Entry {
+    alive:    bool = false,
+    k_off:    i64  = 0,
+    k_len:    i64  = 0,
+    v_off:    i64  = 0,
+    v_len:    i64  = 0,
+    etag_ver: u64  = 0,
+}
+
+root struct SimS3 {
+    faults:                SimS3Faults      = SimS3Faults {},
+    rng_state:             u64              = 0x517CC1B727220A95,
+    next_etag:             u64              = 1,
+    gets:                  i64              = 0,
+    puts:                  i64              = 0,
+    dels:                  i64              = 0,
+    ambiguous_injected:    i64              = 0,
+    corrupt_injected:      i64              = 0,
+    inject_ambiguous_next: bool             = false,
+    inject_412_next:       bool             = false,
+    inject_corrupt_next:   bool             = false,
+    inject_stale_list:     bool             = false,
+    entries:               SimS3Entry[>..]  = [],
+    arena:                 u8[>..]          = [],
+}
+
+fn sim_s3_init(st: SimS3&, seed: u64 = 1, faults: SimS3Faults = SimS3Faults {}) {
+    st.faults = faults;
+    st.rng_state = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed };
+    st.next_etag = 1;
+    st.gets = 0;
+    st.puts = 0;
+    st.dels = 0;
+    st.ambiguous_injected = 0;
+    st.corrupt_injected = 0;
+    st.inject_ambiguous_next = false;
+    st.inject_412_next = false;
+    st.inject_corrupt_next = false;
+    st.inject_stale_list = false;
+    st.entries.clear();
+    st.arena.clear();
+}
+
+fn sim_s3_roll(st: SimS3&, ppm: i64) -> bool {
+    if ppm <= 0 { return false; }
+    if ppm >= 1000000 { return true; }
+    st.rng_state += 0x9E3779B97F4A7C15;
+    var x = st.rng_state;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB;
+    x = x ^ (x >> 31);
+    return (x % 1000000) < (ppm as! u64);
+}
+
+fn sim_s3_find_any(st: const SimS3&, key: const u8[:]) -> i64 {
+    for i in 0..st.entries.len {
+        let e = st.entries[i];
+        if e.k_len == key.len && st.arena[e.k_off..e.k_off + e.k_len] == key {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn sim_s3_find(st: const SimS3&, key: const u8[:]) -> i64 {
+    let idx = sim_s3_find_any(st, key);
+    if idx >= 0 && st.entries[idx].alive { return idx; }
+    return -1;
+}
+
+fn sim_s3_format_etag(ver: u64, out: u8[>..]&) {
+    out.clear();
+    out.append("\"etag-");
+    format(out, ver);
+    out.push('"');
+}
+
+fn sim_s3_store_commit(st: SimS3&, idx: i64, key: const u8[:], data: const u8[:]) -> u64 {
+    let ver = st.next_etag;
+    st.next_etag += 1;
+    let voff = st.arena.len;
+    st.arena.append(data);
+    let slot = if idx >= 0 { idx } else { sim_s3_find_any(st, key) };
+    if slot >= 0 {
+        st.entries[slot].alive = true;
+        st.entries[slot].v_off = voff;
+        st.entries[slot].v_len = data.len;
+        st.entries[slot].etag_ver = ver;
+    } else {
+        let koff = st.arena.len;
+        st.arena.append(key);
+        st.entries.push(SimS3Entry {
+            alive: true, k_off: koff, k_len: key.len,
+            v_off: voff, v_len: data.len, etag_ver: ver,
+        });
+    }
+    return ver;
+}
+
+fn ::obj_has(st: storage_sim::SimS3&, key: const u8[:]) -> bool {
+    return storage_sim::sim_s3_find(st, key) >= 0;
+}
+
+fn ::obj_put(st: storage_sim::SimS3&, key: const u8[:], data: const u8[:], etag_out: u8[>..]&) -> bool {
+    etag_out.clear();
+    st.puts += 1;
+    let idx = storage_sim::sim_s3_find(st, key);
+    let ver = storage_sim::sim_s3_store_commit(st, idx, key, data);
+    if st.inject_ambiguous_next || storage_sim::sim_s3_roll(st, st.faults.ambiguous_put_ppm) {
+        st.inject_ambiguous_next = false;
+        st.ambiguous_injected += 1;
+        return false; // Committed durably, but client observes 500/503!
+    }
+    storage_sim::sim_s3_format_etag(ver, etag_out);
+    return true;
+}
+
+fn ::obj_put_if_absent(st: storage_sim::SimS3&, key: const u8[:], data: const u8[:], etag_out: u8[>..]&) -> i64 {
+    etag_out.clear();
+    st.puts += 1;
+    if st.inject_412_next || storage_sim::sim_s3_roll(st, st.faults.cas_race_ppm) {
+        st.inject_412_next = false;
+        return storage_sim::OBJ_412;
+    }
+    if storage_sim::sim_s3_find(st, key) >= 0 { return storage_sim::OBJ_412; }
+    let ver = storage_sim::sim_s3_store_commit(st, -1, key, data);
+    if st.inject_ambiguous_next || storage_sim::sim_s3_roll(st, st.faults.ambiguous_put_ppm) {
+        st.inject_ambiguous_next = false;
+        st.ambiguous_injected += 1;
+        return storage_sim::OBJ_ERR;
+    }
+    storage_sim::sim_s3_format_etag(ver, etag_out);
+    return storage_sim::OBJ_OK;
+}
+
+fn ::obj_put_cas(st: storage_sim::SimS3&, key: const u8[:], expected_etag: const u8[:],
+                 data: const u8[:], etag_out: u8[>..]&) -> i64 {
+    etag_out.clear();
+    st.puts += 1;
+    if st.inject_412_next || storage_sim::sim_s3_roll(st, st.faults.cas_race_ppm) {
+        st.inject_412_next = false;
+        return storage_sim::OBJ_412;
+    }
+    let idx = storage_sim::sim_s3_find(st, key);
+    if idx < 0 { return storage_sim::OBJ_412; }
+    var cur_et: u8[>..] = [];
+    storage_sim::sim_s3_format_etag(st.entries[idx].etag_ver, cur_et);
+    if cur_et[..] != expected_etag { return storage_sim::OBJ_412; }
+    let ver = storage_sim::sim_s3_store_commit(st, idx, key, data);
+    if st.inject_ambiguous_next || storage_sim::sim_s3_roll(st, st.faults.ambiguous_put_ppm) {
+        st.inject_ambiguous_next = false;
+        st.ambiguous_injected += 1;
+        return storage_sim::OBJ_ERR;
+    }
+    storage_sim::sim_s3_format_etag(ver, etag_out);
+    return storage_sim::OBJ_OK;
+}
+
+fn ::obj_get(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> bool {
+    out.clear();
+    etag_out.clear();
+    st.gets += 1;
+    let idx = storage_sim::sim_s3_find(st, key);
+    if idx < 0 { return false; }
+    let e = st.entries[idx];
+    out.append(st.arena[e.v_off..e.v_off + e.v_len]);
+    storage_sim::sim_s3_format_etag(e.etag_ver, etag_out);
+    if st.inject_corrupt_next {
+        st.inject_corrupt_next = false;
+        st.corrupt_injected += 1;
+        if out.len > 0 { out[out.len / 2] ^= 0x01; }
+    }
+    return true;
+}
+
+fn ::obj_get_range(st: storage_sim::SimS3&, key: const u8[:], off: i64, len: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    st.gets += 1;
+    if off < 0 || len <= 0 { return false; }
+    let idx = storage_sim::sim_s3_find(st, key);
+    if idx < 0 { return false; }
+    let e = st.entries[idx];
+    if off >= e.v_len { return false; }
+    var avail = e.v_len - off;
+    if avail > len { avail = len; }
+    out.append(st.arena[e.v_off + off..e.v_off + off + avail]);
+    if st.inject_corrupt_next || storage_sim::sim_s3_roll(st, st.faults.corrupt_range_ppm) {
+        st.inject_corrupt_next = false;
+        st.corrupt_injected += 1;
+        if out.len > 1 && (st.rng_state & 1) == 0 {
+            out.pop(); // 1-byte truncation!
+        } else if out.len > 0 {
+            out[0] ^= 0x80; // 1-bit flip!
+        }
+    }
+    return true;
+}
+
+fn ::obj_del(st: storage_sim::SimS3&, key: const u8[:]) -> bool {
+    st.dels += 1;
+    let idx = storage_sim::sim_s3_find(st, key);
+    if idx < 0 { return true; } // Idempotent S3 DELETE semantics (204)
+    st.entries[idx].alive = false;
+    return true;
+}
+
+fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&) -> bool {
+    keys_out.clear();
+    let stale = st.inject_stale_list || storage_sim::sim_s3_roll(st, st.faults.stale_list_ppm);
+    st.inject_stale_list = false;
+    var newest_idx: i64 = -1;
+    var newest_ver: u64 = 0;
+    if stale {
+        for i in 0..st.entries.len {
+            let e = st.entries[i];
+            if !e.alive { continue; }
+            let k = st.arena[e.k_off..e.k_off + e.k_len];
+            if k.len < prefix.len || k[..prefix.len] != prefix { continue; }
+            if e.etag_ver > newest_ver {
+                newest_ver = e.etag_ver;
+                newest_idx = i;
+            }
+        }
+    }
+    for i in 0..st.entries.len {
+        let e = st.entries[i];
+        let k = st.arena[e.k_off..e.k_off + e.k_len];
+        if k.len < prefix.len || k[..prefix.len] != prefix { continue; }
+        if e.alive {
+            if stale && i == newest_idx { continue; } // Stale LIST omits most recently written matching key!
+            keys_out.push(str(k));
+        } else if stale {
+            keys_out.push(str(k)); // Stale LIST resurrects recently deleted matching key!
+        }
+    }
+    return true;
+}
