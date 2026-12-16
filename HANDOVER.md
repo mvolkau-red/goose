@@ -1,14 +1,41 @@
 # Gfork — Agent Handover & Current State
 
-**Gfork** is the official name of this Goose fork (`https://github.com/mvolkau-red/goose`, branch `fork`, [PR #1](https://github.com/mvolkau-red/goose/pull/1)), tracking upstream [aardappel/goose](https://github.com/aardappel/goose) `master` (currently synced to `34cdaa04`).
+**Gfork** is the official name of this Goose fork (`https://github.com/mvolkau-red/goose`, branch `fork`, [PR #1](https://github.com/mvolkau-red/goose/pull/1)), tracking upstream [aardappel/goose](https://github.com/aardappel/goose) `master` (currently synced to `34cdaa04`; `origin/master` is at `b5b45a59`, **23 commits ahead — merge before Stage 37A!**).
 
-> **Start here for the next agent:**
-> 1. Load and follow **[`.agents/skills/gfork/SKILL.md`](.agents/skills/gfork/SKILL.md)** and **[`.agents/skills/ponytails/SKILL.md`](.agents/skills/ponytails/SKILL.md)** before editing code.
-> 2. **Phases 31–36 (`docs/design/followup_plan_phases31_plus.md`) are ✅ 100% COMPLETE!** See [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md) for the next trigger-gated roadmap (Phases 37+).
+> **START HERE — Mandatory Protocol for the Next Agent Session (Phases 37–40+):**
+> 1. **Load Skills First (`/gfork` + `/ponytails`)**: Read and follow **[`.agents/skills/gfork/SKILL.md`](.agents/skills/gfork/SKILL.md)** and **[`.agents/skills/ponytails/SKILL.md`](.agents/skills/ponytails/SKILL.md)** before any planning, coding, or reviewing.
+> 2. **Automatic Upstream Sync & Plan Recheck Before EVERY New Phase**: Automatically check/fetch `origin/master` (`aardappel/goose`) and integrate new upstream commits cleanly into `fork` **before starting each new phase** (without regressing Gfork features). Also re-read [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md) and its linked `docs/design/research_*.md` blueprints at the start of every phase to pick up user research amendments, and reflect your findings back into the plan without losing details.
+>    - **Immediate first step**: Execute the **Upstream 23-Commit Sync Prerequisite (`origin/master` `34cdaa04..b5b45a59`)** listed at the top of Phase 37 before writing Stage 37A code.
+> 3. **Auto-Proceed Across Stages & Phases**: Once a stage or phase passes all verification gates and you output its results, **proceed automatically to the next stage/phase** without waiting for user confirmation.
+> 4. **Mandatory Multi-Round `/ponytails` Audits + Semantic & Syntax Compression Passes**: After implementing every stage/track, launch parallel read-only `research` subagents (C/C++ Auditor + Goose/TLA+/Docs Auditor) — never trust self-review alone — and explicitly run a **Semantic & Syntax Compression Pass** checking:
+>    - **95/5 One-Way Pit-of-Success** (one canonical safe/fast API, no duplicate lenient/strict or legacy wrappers),
+>    - **20%→80% Leverage & Net-Negative LOC Bias** (delete duplicated parsers/helpers, keep `stdlib/` pristine & `docs/agents.md <= 110 lines`, isolate specialized engines in opt-in `packages/`),
+>    - **Perf-on-the-Floor Hunting** (no linear field dispatch, scalar `skip()`, runtime re-serialization of compile-time constants, or `O(N^2)` scans),
+>    - **CAS & Formal Soundness** (every new reflection/note/doc feature hashes cleanly in `src/ast_hash.h`; `//` comments remain 0-recompile; TLA+ specs have non-vacuous `@sometimes`).
+>    - Iterate Fix → Rebuild Win + WSL2 (`0` warnings) → Re-verify → Round 3+ Convergence Reviewer until **`VERDICT: CONVERGED (0 P0, 0 P1, 0 P2)`**.
+> 5. **Use Real External Tools, Rivals & Services Where Feasible (Pre-Authorized Installs)**: Never skip real parity checks, integration suites, or head-to-head benchmarks because a tool/library/container is missing. You are **pre-authorized** to install, build, or pull needed tools via `uv`, `apt-get`, `winget`, or Podman (e.g., `pyarrow`, `duckdb`, `wasmtime`, `node`, `roc` 0.1.0, MinIO, Postgres, Keycloak 26, `k6`, `memtier_benchmark`, Valkey, Qdrant, Tantivy, TigerBeetle). Run quiet, uncontended comparisons, report **both absolute numbers and exact `×` factors**, and clean up temporary containers/artifacts afterward.
+> 6. **Strict Time-Boxing & Active Progress Checks**: ALWAYS pass `NotificationTimeoutSeconds` on **every** non-daemon `run_command` (`60–90s` quick checks/incremental builds, `120–180s` full builds/test suites/benchmarks, `240–300s` WSL2 unity `-j 2`), enforce explicit timeouts/step bounds inside tests & fuzzers, actively monitor/report progress (`update_steps`/`update_focus`; inspect/kill stalled background tasks promptly on timeout wakeup), and **NEVER run heavy Windows `build_win` and WSL2 builds concurrently**.
 
 ---
 
-## 1. Roadmap Status — Start Here (Phases 31–36)
+## 1. Roadmap Status — Active Next Horizon (Phases 37–40+)
+
+### Active Next Roadmap: [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md) (Phases 37–40+ — NEXT UP)
+- **Prerequisite (Do First)**: Merge upstream `origin/master` **`34cdaa04..b5b45a59` (23 commits)** — reuse `stdlib/time.goose` (#416) for SigV4/OIDC/RFC3339, keep `json::format_node` (#574), keep `///` `doc_of` & `doc_serve` strictly composable atop upstream `goose doc` (#575), leverage inferred `i64` array-extent generics (#552), keep `regex` anchors (#557), rebase `bce.h` on `1a26fceb`, and preserve `ReachedThroughRefs` 5× WASM check speedup (#520).
+- **Phase 37 — Zero-Trust Auth, S3 CAS Backbone, Hardened WASM (W0–W2) & Open Bridges**:
+  - **Stage 37A**: `packages/tls_crypto/` (zero-SDK `dlopen`/`LoadLibraryA` TLS 1.3 memory-BIO + RS256/PS256/ES256/Ed25519 + `@verify::shadow`), `stdlib/secret.goose` + `SafeExternalUrl` + 3-tier CT (`ct_mask`/`ct_select`/`ct_cswap`, `checks::constant_time()`, `stdlib/ct_sort.goose`, `goose asm --ct=strict|loop`, `prof::dudect_t_stat`) + `stdlib/math.goose` probability/log-tail helpers + `defer`+`linear`+`?` + 1-line branded `sealed` newtypes; **ONE-way strict `json::decode<T>`/`encode<T>`** (compile-time `len`+first-byte dispatch, `.rodata` key literals, SIMD `skip_container_simd`, net-negative LOC); `stdlib/http_client.goose` + `CancelCtx` + `@spec` `CircuitBreaker`; `linear PageBuf<T>`/`SharedPage<T>`; `trace_ir` causal fields + `log`/`metrics`/OTLP; shared `<C>` `ObjectStore` + `stdlib/s3.goose` + `SimS3` VOPR + `packages/gfork_cluster/{s3_dr,gfork_stream}.goose`; `stdlib/pgwire.goose` client; Roc 0.1.0 Zig host dogfood + UDS/SHM sidecar; **Hardened WASM W0–W2** (ABI/shadow-stack lock, 100% pre-write `GS_GROW_CHECK` + `wasm64-wasi`, `v128` SIMD128 + zero-C++ JS/TS/WIT bridge + Oracle 7 fuzzing).
+  - **Stage 37B**: Spec-first `oidc_bff_flow.tla` / `@spec::model OidcBffModel` → 90% `stdlib/oidc.goose` (OAuth 2.1, PKCE `S256`, PAR, RFC 9207 `iss`, Refresh Rotation + Family Revocation, Back-Channel Logout `<1 ms` VSR kill, `VerifiedViewer` BFF plugin) + `checks::audit_coverage()` + GDPR crypto-shredding + 6 drop-in proved patterns + `MockOidcIdp` VOPR/parser-fuzz gate.
+  - **Stage 37C**: Real **Keycloak 26 + MinIO Podman CI**, `tools/evidence_bundle.goose`, `examples/live_auction.goose` & `<150 KiB` Edge WASM policy/OIDC isolate dogfoods, optional demand-gated `packages/gfork_auth_ext/`.
+- **Phase 38 — Lean 5-Axiom Verification Closure (`--spec-audit`, `--verdict --claims`, `@law`, `@scenario`, `#doc`)**:
+  - **Stage 38A**: Single `Z3_solver_get_unsat_core` (`z3prove.h` + `tu_z3.cpp`) → anti-vacuity/anti-spec-hacking/fault-recovery `--spec-audit` (Goose `@spec` + `gfork_tla`) + proof-carrying BCE/Z3 `--verdict --claims` (dual Farkas + loop-hoisted WASM `GS_GROW_CHECK` + `<120 KiB` `verify_claims.wasm`) + unified `@law` dispatcher.
+  - **Stage 38B**: `decl_field_access` SoA table, CAS-sound `///` `doc_of<A|T|V>` + `SVariant.notes`, reified DUST/JSON `QueryPlan`, 3-tier `@scenario` (`ChaosDriver` + `BudgetSnapshot` + `#extract`), `#vocab` + read-only advisors.
+  - **Stage 38C**: Symbol-checked `#doc"""..."""` + `tools/doc_serve.goose` (embedding `<350 KiB` `tlc.wasm`) + enriched Evidence Bundles.
+- **Phase 39 — Flagship Verified Domain Engines & Verified WebGPU Twin (Opt-In `packages/`)**:
+  - **Stage 39A**: `packages/gfork_search/` (SPFresh+RaBitQ 1b/4b + GPU VRAM + u16 BMW/BMP vs Turbopuffer/Qdrant/Tantivy) + demand-gated `WgslEmitter` (`gpu_wgsl`).
+  - **Stage 39B**: `packages/gfork_ledger/` (128 B Account/Transfer, 8,190-batch, 5 Z3/GPU-VOPR invariants vs TigerBeetle).
+  - **Stage 39C**: `packages/gfork_opt/` (MF-MOBO, TuRBO/MORBO, f64 AVX2 + f32 GPU Matheron, 0-C++ AD, SAVI + DtACI/PID/CRC).
+- **Phase 40 (Demand-Gated Post-39, 0 C++ LOC, 0 `stdlib/` Bloat)**: `40A` (`gfork_opt` K1/K2 bandits/CRC + `packages/gfork_decide/` System-1 `Decision<T>`) → `40B` (`packages/gfork_evolve/` local verified kernel/rewrite evolver) → `40C` (`packages/gfork_prism/` CPU sparse-CSR sound MDP MEC+OVI + conformal IMDPs).
+- **Explicitly Pruned Traps**: See `docs/design/future_plan_phases37_plus.md` ("Explicitly Pruned Fundamental Traps") — never re-introduce IaC exporters, `#system`/`#choreo` DSLs, `pgwire` server/SQL parser, C++ row polymorphism, C++ compiler AD, or standalone LLM clones.
 
 ### Completed Roadmaps (Phases 0–36 — ✅ 100% COMPLETE)
 - **[`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md) — Phases 31–36 (✅ 100% COMPLETE)**:
@@ -59,32 +86,35 @@
 ## 3. Local Machine & Build Environment (Windows 11 + WSL2 Ubuntu 26.04)
 
 - **Windows 11 host (`e:\Dev\goose`)**:
-  - Build dir: `build_win/` (`cmake --build build_win --config Release -j 8` → `build_win\goose.exe`, `build_win\goose_lsp_test.exe`, Clang + Z3 4.15+).
+  - Build dir: `build_win/` (`cmake --build build_win --config Release -j 8` → `build_win\goose.exe`, `build_win\goose_lsp_test.exe`, Clang 23.1.3 + Z3 4.15+).
   - Isolated test `GOOSE_HOME`: `$env:GOOSE_HOME = 'e:\Dev\goose\.work\goose_home_win'` (delete `.work/` before committing!).
-  - GPU: NVIDIA GTX 1050 Ti (`sm_61`) via `nvcuda.dll`.
+  - **Dual-GPU**: NVIDIA GTX 1050 Ti (`sm_61`, `nvcuda.dll` + Vulkan dev 0 `Discrete`) **AND** Intel UHD Graphics 630 (Vulkan dev 1 `UnifiedCoherent` `0x000f`).
+  - Native Python data/parity venv (`uv`): `C:\Users\Dell XPS\.venv_gfork_win\Scripts\python.exe` (`pyarrow 26.0.1`, `duckdb 2.0.1`).
 - **WSL2 Ubuntu 26.04 (`/mnt/e/Dev/goose`)**:
-  - Build dir (native ext4, unity build): `/home/dadhi/goose_wsl_unity/` (`cmake --build /home/dadhi/goose_wsl_unity -j 8` → `/home/dadhi/goose_wsl_unity/goose`, Clang 21 + GCC 15.2 + Z3 4.13.3 + Zig 0.17.1).
-  - Pre-built tools:
-    - `/home/dadhi/tlc_27c` — compiled Goose TLA+ model checker used by `test/tla_ci.goose`.
+  - Build dir (native ext4, unity build, `-DGOOSE_BUILD_LSP_TESTS=ON`): `/home/dadhi/goose_wsl_unity/` (`cmake --build /home/dadhi/goose_wsl_unity -j 2` → `/home/dadhi/goose_wsl_unity/goose`, `/home/dadhi/goose_wsl_unity/goose_lsp_test`; Clang 21 + GCC 15.2 + Z3 4.13.3 + Zig 0.17.1; prefer `-j 2` on unity rebuilds and never build Windows + WSL2 concurrently).
+  - Pre-installed tools & venvs:
+    - `/home/dadhi/.venv_gfork/bin/python` — `uv` venv with `pyarrow`, `duckdb` (install additional Python/CLI rivals here or via `apt-get` as needed).
+    - Fresh TLA+ checker: rebuild from `tools/tla/tlc.goose` (e.g., `/home/dadhi/goose_wsl_unity/goose build tools/tla/tlc.goose -o /tmp/tlc_wsl`) when running `test/tla_ci.goose` — note that legacy `/home/dadhi/tlc_27c` is from Phase 27C and lacks Stage 36B's `--audit-json`.
     - `/home/dadhi/tools/oha` — `oha 1.16.0` HTTP load generator.
     - `/home/dadhi/bench_ref/fourneau-dragrace/` — reference dragrace repo (`competitors/fourneau-zig/zig-out/bin/fourneau-zig`, `workloads/{templates.html,sse.txt,conduit/schema.sql}`).
-    - `/home/dadhi/fourneau_goose30` — latest Phase 30 `--release --cpu=x86-64-v3 --lto=thin` binary.
-  - GPU: `/usr/lib/wsl/lib/libcuda.so.1` (GTX 1050 Ti `sm_61` passthrough).
-  - Container runtime: Podman (`bench/fourneau/Containerfile`).
+    - `/home/dadhi/fourneau_goose30` — compiled `--release --cpu=x86-64-v3 --lto=thin` dragrace reference binary.
+  - GPU: `/usr/lib/wsl/lib/libcuda.so.1` (GTX 1050 Ti `sm_61` passthrough) + Mesa `llvmpipe` Vulkan (`libvulkan.so.1`).
+  - Container runtime: Podman (`bench/fourneau/Containerfile` — use for MinIO, Postgres, Keycloak 26, etc., and tear down temporary containers afterward).
 
 ---
 
 ## 4. Known Quirks & Pre-Existing Upstream Notes
 
-1. **`test/lsp_protocol.py`**: **100% GREEN** since Phase 31A (synced `eprint` + 4 GPU builtins in `docs/reference.md §25` / `docs/goose_spec.md §12` and restored Goose §7.1 untyped polymorphic parameters). Note: `lsp_protocol.py` writes temporary `test/buffer_imports/` and `test/rename_safety.goose` during runs — remove them if present before committing.
+1. **`test/lsp_protocol.py` & `test/format.py`**: **100% GREEN** since Phase 31A; invoke with `PYTHONPATH=scripts` (or `PYTHONPATH=scripts:test` in WSL2). Note: `lsp_protocol.py` writes temporary `test/buffer_imports/` and `test/rename_safety.goose` during runs — remove them if present before committing.
 2. **Linux `TCC_OUTPUT_EXE` (`libtcc` direct link) runtime rule**: Never call `atexit(...)` inside `src/runtime/*.h` — glibc expands `atexit` to `__cxa_atexit(..., &__dso_handle)`, which TinyCC's direct ELF linker does not define. Use explicit `fflush(...)` / shutdown hooks instead.
-2. **PR #1 body maintenance**: keep the canonical markdown in a clean UTF-8 file and verify `BAD_CHARS=0` (no U+FFFD / `0x80..0x9F`) before running `gh pr edit 1 --body-file ...`.
-3. **Always clean before commit**: remove `.work/` and any `comptime-generated/` directories generated by `goose check`/`sim`/`build` tests.
+3. **PR #1 body maintenance**: keep the canonical markdown in a clean UTF-8 file and verify `BAD_CHARS=0` (no U+FFFD / `0x80..0x9F`) before running `gh pr edit 1 --body-file ...`.
+4. **Always clean before commit**: remove `.work/` and any `comptime-generated/` directories generated by `goose check`/`sim`/`build` tests.
+5. **Working-tree research docs**: `docs/design/future_plan_phases37_plus.md`, `docs/design/research_*.md`, and local `.agents/skills/gfork/SKILL.md` refinements are user research/playbook files — keep them intact and never revert them when syncing upstream or cleaning temporary files.
 
 ---
 
 ## 5. Carry-Over & Parked Ledger
 
-All carry-over items from Phases 0–30 are audited in **Section 1 of [`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md)**:
-- **Scheduled in Phases 31–34**: `lsp_protocol.py` sync (**31A**), VRAM-resident GPU Exact BFS (**31C**), `io_ring` `CQE_SKIP`/`SEND_ZC` & `dispatch.goose` in `http`/`cli` (**34C**), zero-SQL `GforkRecords` Conduit showdown (**33C**).
+All Phases 0–36 items (including Phases 31–36 carry-over items audited in Section 1 of [`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md)) are **100% DONE**.
+- **Active next work**: Phases 37–40+ in [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md) (starting with the upstream 23-commit sync `34cdaa04..b5b45a59`, then Stage 37A).
 - **Still consciously parked (trigger-gated)**: 16 B `NodeIdx` SoA AST + MIR → TPDE direct native backend, `freeze(pool)` / `local` views / linear coro `cancel(f)`, bounded `#syntax` DSL islands, and secondary web polish (Brotli/Zstd streaming, ACME HTTP-01, `goose dev` Tier 3 live `AppState` migration).
