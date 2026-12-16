@@ -1,0 +1,456 @@
+// Stage 36B Track 2: Bounded-Budget Compiler Regression Watchdog (`tools/regression_watchdog.goose`).
+// Runs deterministic 6-oracle fuzz seeds under a strict monotonic wall-clock budget,
+// delta-shrinks any failing reproducer (`ddmin` line minimization using the full 6-oracle check),
+// deduplicates reports by BLAKE3-256 fingerprint across seeds and prior runs, emits `.goose` + `.json`
+// repro bundles, and supports 1-command `--replay <seed> [--family <0..4>]`.
+//
+// Usage:
+//   goose run tools/regression_watchdog.goose -- [--goose <exe>] [--budget-ms <ms>]
+//       [--max-cases <N>] [--seed <u64>] [--family <0..4>] [--replay <seed>]
+//       [--out-dir <dir>] [--selftest]
+import std;
+import os;
+import proc;
+import fs;
+import blake3;
+import time;
+
+const FUZZER_PATH: const u8[:] = "test/compiler_laws_fuzz.goose";
+const WATCHDOG_PATH: const u8[:] = "tools/regression_watchdog.goose";
+
+fn parse_u64_arg(s: const u8[:]) -> u64, bool {
+    var tmp: u8[>..] = [];
+    tmp.append(s);
+    return parse_uint(tmp[..], 10);
+}
+
+// Split source text into line byte ranges `[lo, hi)` (including trailing `\n` when present).
+fn split_lines(src: const u8[:], starts: i64[>..]&, ends: i64[>..]&) {
+    starts.clear();
+    ends.clear();
+    var pos: i64 = 0;
+    while pos < src.len {
+        let s = pos;
+        while pos < src.len && src[pos] != '\n' { pos += 1; }
+        if pos < src.len && src[pos] == '\n' { pos += 1; }
+        starts.push(s);
+        ends.push(pos);
+    }
+}
+
+fn rebuild_from_mask(src: const u8[:], starts: const i64[:], ends: const i64[:],
+                     keep: const u8[:], out: u8[>..]&) {
+    out.clear();
+    for i in 0..keep.len {
+        if keep[i] != 0 && i < starts.len && i < ends.len {
+            out.append(src[starts[i]..ends[i]]);
+        }
+    }
+}
+
+// Generic `ddmin` line-level delta shrinker: retains the minimal subset of lines for which
+// trailing block `F(candidate)` returns `true`, respecting a hard monotonic wall-clock deadline.
+fn delta_shrink<F>(src: const u8[:], out: u8[>..]&, clk: const time::SystemClock&,
+                   t0: time::MonoNs, budget_ms: i64) -> i64 {
+    var starts: i64[>..] = [];
+    var ends: i64[>..] = [];
+    split_lines(src, starts, ends);
+    let n = starts.len;
+    if n <= 1 {
+        out.clear();
+        out.append(src);
+        return n;
+    }
+    var keep: u8[>..] = [];
+    for _ in 0..n { keep.push(1); }
+    var cand: u8[>..] = [];
+    var gran: i64 = 2;
+    var active: i64 = n;
+    var steps: i64 = 0;
+    while active > 1 && steps < 64 {
+        if budget_ms > 0 && time::mono_elapsed_ms(time::clock_mono(clk), t0) >= budget_ms {
+            break;
+        }
+        var reduced = false;
+        let chunk = if active / gran > 0 { active / gran } else { 1 };
+        var cidx: i64 = 0;
+        while cidx < active && steps < 64 {
+            if budget_ms > 0 && time::mono_elapsed_ms(time::clock_mono(clk), t0) >= budget_ms {
+                break;
+            }
+            var trial: u8[>..] = [];
+            trial.append(keep[..]);
+            var seen: i64 = 0;
+            var dropped: i64 = 0;
+            for i in 0..n {
+                if trial[i] != 0 {
+                    if seen >= cidx && seen < cidx + chunk {
+                        trial[i] = 0;
+                        dropped += 1;
+                    }
+                    seen += 1;
+                }
+            }
+            if dropped > 0 && dropped < active {
+                rebuild_from_mask(src, starts[..], ends[..], trial[..], cand);
+                steps += 1;
+                if F(cand[..]) {
+                    keep.clear();
+                    keep.append(trial[..]);
+                    active -= dropped;
+                    reduced = true;
+                    break;
+                }
+            }
+            cidx += chunk;
+        }
+        if reduced {
+            if gran > 2 { gran -= 1; }
+        } else {
+            if chunk == 1 { break; }
+            gran = if gran * 2 < active { gran * 2 } else { active };
+        }
+    }
+    rebuild_from_mask(src, starts[..], ends[..], keep[..], out);
+    return active;
+}
+
+fn json_escape(s: const u8[:], out: u8[>..]&) {
+    out.push('"');
+    for i in 0..s.len {
+        let c = s[i];
+        if c == '"' { out.append("\\\""); }
+        else if c == '\\' { out.append("\\\\"); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c < 32 { out.push(' '); }
+        else { out.push(c); }
+    }
+    out.push('"');
+}
+
+// Evaluates a candidate program against ALL 6 soundness oracles by delegating to
+// `test/compiler_laws_fuzz.goose --check-file` (zero oracle drift; catches Z3 prover bugs too).
+// Preserves `last_reason_out` untouched when a shrink probe passes (so rejected drops never wipe it).
+fn check_candidate_fails_6oracle(goose_s: const u8[:], work_dir: const u8[:], tag: const u8[:],
+                                 src: const u8[:], last_reason_out: u8[>..]&) -> bool {
+    var fp: u8[>..] = [];
+    fs::join(fp, work_dir, str(tag, ".goose"));
+    if !write_file(fp, src) { return false; }
+    let fp_s: const u8[:] = fp;
+
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let rc = proc::run_args([goose_s, "run", FUZZER_PATH, "--", goose_s, "--check-file", fp_s], out, err);
+    // Exit code 1 = genuine soundness divergence / Z3 verdict FAIL on a compilable candidate;
+    // Exit code 3 = uniform syntax/type error (MUST return false so ddmin never collapses to `"}\n"`!).
+    if rc == 1 {
+        last_reason_out.clear();
+        if err.len > 0 { last_reason_out.append(err[..]); }
+        else { last_reason_out.append(out[..]); }
+        return true;
+    }
+    return false;
+}
+
+// Strip auto-generated `// ... seed=<N>` header lines before hashing so identical bugs across
+// different seeds always normalize to the exact same BLAKE3-256 fingerprint.
+fn fingerprint_failure(kind: const u8[:], minimized: const u8[:], hex_out: u8[>..]&) {
+    var payload: u8[>..] = [];
+    payload.append(kind);
+    payload.push('\n');
+    var pos: i64 = 0;
+    while pos < minimized.len {
+        let s = pos;
+        while pos < minimized.len && minimized[pos] != '\n' { pos += 1; }
+        if pos < minimized.len && minimized[pos] == '\n' { pos += 1; }
+        let line = minimized[s..pos];
+        if line.len >= 2 && line[0] == '/' && line[1] == '/' && find_bytes(line, "seed=") >= 0 {
+            continue;
+        }
+        payload.append(line);
+    }
+    hex_out.clear();
+    blake3::hash_hex(payload[..], hex_out);
+}
+
+fn record_dedup_report(out_dir: const u8[:], seen_sigs: u8[>..]&, sig_hex: const u8[:],
+                       seed: u64, fam: i64, reason: const u8[:], minimized: const u8[:]) -> bool {
+    var key: u8[>..] = [];
+    key.push('|');
+    key.append(sig_hex);
+    key.push('|');
+    if find_bytes(seen_sigs[..], key[..]) >= 0 {
+        return false; // Duplicate failure class already recorded in this run.
+    }
+    if !fs::make_dirs(out_dir) {
+        eprint("watchdog: failed to create output directory ", out_dir);
+        return false;
+    }
+    let short_sig = if sig_hex.len >= 16 { sig_hex[0..16] } else { sig_hex };
+
+    var jpath: u8[>..] = [];
+    fs::join(jpath, out_dir, str("bug_", short_sig, ".json"));
+    if file_exists(jpath) {
+        seen_sigs.append(key[..]);
+        return false; // Duplicate already recorded in a prior run in `out_dir`.
+    }
+
+    var gpath: u8[>..] = [];
+    fs::join(gpath, out_dir, str("bug_", short_sig, ".goose"));
+    if !write_file(gpath, minimized) {
+        eprint("watchdog: failed to write reproducer ", gpath);
+        return false;
+    }
+
+    var j: u8[>..] = [];
+    j.append("{\"blake3\":");
+    json_escape(sig_hex, j);
+    format(j, ",\"seed\":", seed, ",\"family\":", fam, ",\"replay\":");
+    json_escape(str("goose run tools/regression_watchdog.goose -- --replay ", seed, " --family ", fam), j);
+    j.append(",\"reason\":");
+    json_escape(reason, j);
+    j.append(",\"reproducer\":");
+    json_escape(gpath[..], j);
+    j.append("}\n");
+    if !write_file(jpath, j) {
+        eprint("watchdog: failed to write metadata ", jpath);
+        return false;
+    }
+    seen_sigs.append(key[..]);
+    return true;
+}
+
+// Self-test: verifies `ddmin` delta-shrinking, BLAKE3 dedup (incl. seed-header normalization &
+// cross-run disk dedup), live 6-oracle clean + failing probes (incl. Z3 Oracle 6!), and `--replay` on Family 1.
+fn run_selftest(goose_s: const u8[:]) -> i64 {
+    var td: u8[>..] = [];
+    let _ = temp_dir(td);
+    var work: u8[>..] = [];
+    fs::join(work, td, str("goose_watchdog_st_", pid()));
+    let _ = fs::remove_tree(work);
+    assert(fs::make_dirs(work));
+    defer { let _ = fs::remove_tree(work); }
+
+    let clk = time::system_clock();
+    let t0 = time::clock_mono(clk);
+
+    // 1. Verify `ddmin` delta-shrinking collapses a 12-line noisy program to the 1 trigger line.
+    let noisy = "// Family 1 seed=101\n// header 2\nlet a = 1;\nlet b = 2;\nlet c = 3;\n// TRIGGER_FAULT\nlet d = 4;\nlet e = 5;\nlet f = 6;\nlet g = 7;\nlet h = 8;\nlet z = 9;\n";
+    var shrunk: u8[>..] = [];
+    let kept = delta_shrink(noisy, shrunk, clk, t0, 5000) { cand => find_bytes(cand, "TRIGGER_FAULT") >= 0 };
+    assert(kept == 1 && shrunk == "// TRIGGER_FAULT\n");
+
+    // 2. Verify BLAKE3-256 deduplication across different seed headers + cross-run disk dedup.
+    var seen: u8[>..] = [];
+    var sig1: u8[>..] = [];
+    var sig2: u8[>..] = [];
+    fingerprint_failure("fam1", "// Family 1 seed=101\n// TRIGGER_FAULT\n", sig1);
+    fingerprint_failure("fam1", "// Family 1 seed=999\n// TRIGGER_FAULT\n", sig2);
+    assert(sig1.len == 64 && sig1 == sig2);
+    var bdir: u8[>..] = [];
+    fs::join(bdir, work, "nested/bugs");
+    let r1 = record_dedup_report(bdir, seen, sig1[..], 101, 1, "synthetic_mismatch", shrunk[..]);
+    let r2 = record_dedup_report(bdir, seen, sig2[..], 202, 1, "synthetic_mismatch", shrunk[..]);
+    assert(r1 && !r2);
+    var fresh_seen: u8[>..] = [];
+    let r3 = record_dedup_report(bdir, fresh_seen, sig1[..], 303, 1, "synthetic_mismatch", shrunk[..]);
+    assert(!r3); // Cross-run dedup via existing `.json` file.
+    var jpath: u8[>..] = [];
+    fs::join(jpath, bdir, str("bug_", sig1[0..16], ".json"));
+    var jbody: u8[>..] = [];
+    assert(read_file(jpath, jbody));
+    assert(find_bytes(jbody[..], "\"seed\":101") >= 0 &&
+           find_bytes(jbody[..], "\"family\":1") >= 0 &&
+           find_bytes(jbody[..], "--replay 101 --family 1") >= 0);
+
+    // 3. Verify live 6-oracle probe: 0 FP on clean program, rejects ill-formed `"}\n"` syntax error,
+    //    AND catches a genuine Z3 Oracle-6 failure on a compilable program!
+    var reason: u8[>..] = [];
+    let clean_src = "pure fn id(x: i64) -> i64 requires x >= 0 ensures result == x { return x; }\nfn main() { print(id(42)); }\n";
+    assert(!check_candidate_fails_6oracle(goose_s, work, "clean_probe", clean_src, reason));
+    assert(!check_candidate_fails_6oracle(goose_s, work, "syntax_err_probe", "}\n", reason));
+
+    let z3_fail_src = "import os;\npure fn bad(x: i64) -> i64 requires x > 10 { return x; }\nfn main() { print(bad(arg_count() + 11)); }\n";
+    // `arg_count()` is unbounded in Z3 so `x > 10` is kept (Oracle 6 fails), while runtime passes!
+    assert(check_candidate_fails_6oracle(goose_s, work, "z3_fail_probe", z3_fail_src, reason));
+    assert(find_bytes(reason[..], "z3_rc=1") >= 0);
+
+    // 4. Verify watchdog's own `--replay` branch on Family 1 (guards against Family-0-only regression!).
+    var ro: u8[>..] = [];
+    var re: u8[>..] = [];
+    let rc_rep = proc::run_args([goose_s, "run", WATCHDOG_PATH, "--",
+                                 "--goose", goose_s, "--replay", "20269135", "--family", "1"], ro, re);
+    assert(rc_rep == 0 && find_bytes(ro[..], "6oracle_fam1_seed_20269135") >= 0);
+
+    print("regression_watchdog --selftest: PASS (ddmin 12->1, BLAKE3+disk dedup, 6-oracle clean/syntax/Z3, Family 1 --replay)");
+    return 0;
+}
+
+fn main() {
+    let av = args();
+    var goose: u8[>..] = [];
+    #if TARGET_OS == "windows" { goose.append("build_win/goose.exe"); }
+    else { goose.append("build/goose"); }
+
+    var budget_ms: i64 = 15000;
+    var max_cases: i64 = 5;
+    var base_seed: u64 = 20261216;
+    var has_replay = false;
+    var replay_seed: u64 = 0;
+    var only_family: i64 = -1;
+    var out_dir: u8[>..] = [];
+    var selftest = false;
+
+    var i: i64 = 1;
+    while i < av.len {
+        if av[i] == "--goose" && i + 1 < av.len {
+            goose.clear();
+            goose.append(av[i + 1]);
+            i += 2;
+        } else if av[i] == "--budget-ms" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v <= 0 { eprint("error: invalid --budget-ms ", av[i + 1]); exit(2); }
+            budget_ms = v;
+            i += 2;
+        } else if av[i] == "--max-cases" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v <= 0 { eprint("error: invalid --max-cases ", av[i + 1]); exit(2); }
+            max_cases = v;
+            i += 2;
+        } else if av[i] == "--seed" && i + 1 < av.len {
+            let v, ok = parse_u64_arg(av[i + 1]);
+            if !ok { eprint("error: invalid --seed ", av[i + 1]); exit(2); }
+            base_seed = v;
+            i += 2;
+        } else if av[i] == "--family" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v < 0 || v >= 5 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
+            only_family = v;
+            i += 2;
+        } else if av[i] == "--replay" && i + 1 < av.len {
+            let v, ok = parse_u64_arg(av[i + 1]);
+            if !ok { eprint("error: invalid --replay ", av[i + 1]); exit(2); }
+            has_replay = true;
+            replay_seed = v;
+            i += 2;
+        } else if av[i] == "--out-dir" && i + 1 < av.len {
+            out_dir.clear();
+            out_dir.append(av[i + 1]);
+            i += 2;
+        } else if av[i] == "--selftest" {
+            selftest = true;
+            i += 1;
+        } else {
+            eprint("error: unknown option ", av[i]);
+            exit(2);
+        }
+    }
+
+    let g_s: const u8[:] = goose;
+    if !file_exists(FUZZER_PATH) {
+        eprint("error: cannot find ", FUZZER_PATH, " (run from repository root)");
+        exit(2);
+    }
+    let has_path_sep = find_bytes(g_s, "/") >= 0 || find_bytes(g_s, "\\") >= 0;
+    if has_path_sep && !file_exists(g_s) {
+        eprint("error: goose binary not found: ", g_s);
+        exit(2);
+    }
+
+    if selftest {
+        exit(run_selftest(g_s));
+    }
+
+    var td: u8[>..] = [];
+    let _ = temp_dir(td);
+    if out_dir.len == 0 {
+        fs::join(out_dir, td, str("goose_watchdog_bugs_", pid()));
+    }
+
+    if has_replay {
+        let fam = if only_family >= 0 { only_family } else { 0 };
+        let rs = str(replay_seed);
+        let fs_s = str(fam);
+        let rs_s: const u8[:] = rs;
+        let fam_s: const u8[:] = fs_s;
+        let od_s: const u8[:] = out_dir;
+        var ro: u8[>..] = [];
+        var re: u8[>..] = [];
+        let rc = proc::run_args([g_s, "run", FUZZER_PATH, "--",
+                                 g_s, "1", "--seed", rs_s, "--family", fam_s,
+                                 "--keep-fail", od_s], ro, re);
+        print(ro);
+        if re.len > 0 { eprint(re); }
+        exit(rc);
+    }
+
+    let rc = run_watchdog_loop(g_s, td[..], out_dir[..], budget_ms, max_cases, base_seed, only_family);
+    if rc != 0 { exit(rc); }
+}
+
+fn run_watchdog_loop(g_s: const u8[:], td: const u8[:], out_dir: const u8[:],
+                     budget_ms: i64, max_cases: i64, base_seed: u64, only_family: i64) -> i64 {
+    var work: u8[>..] = [];
+    fs::join(work, td, str("goose_watchdog_work_", pid()));
+    let _ = fs::remove_tree(work);
+    assert(fs::make_dirs(work));
+    defer { let _ = fs::remove_tree(work); }
+
+    let clk = time::system_clock();
+    let t0 = time::clock_mono(clk);
+    var ran: i64 = 0;
+    var unique_bugs: i64 = 0;
+    var seen_sigs: u8[>..] = [];
+
+    for ci in 0..max_cases {
+        let elapsed = time::mono_elapsed_ms(time::clock_mono(clk), t0);
+        if ci > 0 && elapsed >= budget_ms {
+            print("watchdog: time budget reached (", elapsed, "ms / ", budget_ms, "ms) after ", ran, " case(s)");
+            break;
+        }
+        let seed: u64 = base_seed + (ci as! u64) * 7919;
+        let fam = if only_family >= 0 { only_family } else { ci % 5 };
+        let ss = str(seed);
+        let fs_s = str(fam);
+        let seed_s: const u8[:] = ss;
+        let fam_s: const u8[:] = fs_s;
+        let wk_s: const u8[:] = work;
+        var fo: u8[>..] = [];
+        var fe: u8[>..] = [];
+        let rc = proc::run_args([g_s, "run", FUZZER_PATH, "--",
+                                 g_s, "1", "--seed", seed_s, "--family", fam_s,
+                                 "--keep-fail", wk_s], fo, fe);
+        ran += 1;
+        if rc != 0 {
+            var fail_path: u8[>..] = [];
+            fs::join(fail_path, work, str("fail_f", fam, "_seed_", seed, ".goose"));
+            var fsrc: u8[>..] = [];
+            var minimized: u8[>..] = [];
+            var reason: u8[>..] = [];
+            if read_file(fail_path, fsrc) {
+                let _ = delta_shrink(fsrc[..], minimized, clk, t0, budget_ms) { cand =>
+                    check_candidate_fails_6oracle(g_s, work, "shrink_probe", cand, reason)
+                };
+                if reason.len == 0 {
+                    reason.append(fo[..]);
+                    reason.append(fe[..]);
+                }
+            } else {
+                eprint("watchdog: fuzzer failed to launch/save reproducer (rc=", rc, "): ", fo, fe);
+                return 2;
+            }
+            var sig: u8[>..] = [];
+            fingerprint_failure(str("fam", fam), minimized[..], sig);
+            if record_dedup_report(out_dir, seen_sigs, sig[..], seed, fam, reason[..], minimized[..]) {
+                unique_bugs += 1;
+                eprint("watchdog: NEW unique failure [", sig[0..16], "] seed=", seed, " fam=", fam);
+            }
+        }
+    }
+
+    let total_ms = time::mono_elapsed_ms(time::clock_mono(clk), t0);
+    print("watchdog: ran=", ran, " unique_bugs=", unique_bugs, " elapsed=", total_ms, "ms");
+    return if unique_bugs > 0 { 1 } else { 0 };
+}

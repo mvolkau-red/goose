@@ -1,10 +1,22 @@
-// L5 Goose-native differential compiler-law fuzzer:
-// Deterministically generates programs exercising arithmetic, BCE array loops,
-// match guards, coro fn generators, linear ownership, par for reduce, and Z3 contracts,
-// then runs each under TinyCC JIT, AOT -O0, AOT -O2, and AOT -O2 --no-bce,
-// asserting identical stdout and exit code across all 4 modes!
+// Stage 36B Track 2: 6-Oracle Differential Compiler-Law Fuzzer (Wave 1).
+// Deterministically generates programs across 5 targeted bug-class families:
+//   [0] `#554` multi-return + inlining + narrow `u8`/`u16` widening + Z3 contracts
+//   [1] recursive call-cycle & container reference stores (aliasing/provenance)
+//   [2] `linear` + `defer` + `replace` + move + early return ownership
+//   [3] `coro fn` generators + growing arrays + sub-slices + guarded `match`
+//   [4] wrapping `u64` bitwise masks + Euclidean signed `%` + `select` + `par for reduce(+)` + Z3
 //
-// Usage: goose run test/compiler_laws_fuzz.goose -- <goose_exe> [cases]
+// Runs EVERY generated program through all 6 soundness oracles:
+//   (1) TinyCC JIT (`goose run --no-cache`)
+//   (2) `--profile checked` (debug overflow + runtime checks)
+//   (3) `-O2 --no-bce --contracts=check` (un-elided bounds & runtime contracts)
+//   (4) `--release` (optimized native AOT)
+//   (5) `--release --lto=thin` (ThinLTO cross-unit native AOT)
+//   (6) Z3 `--verdict --format=json` cross-check (`PASS` + runtime abort in checked/check = P0 prover bug!)
+//
+// Usage:
+//   goose run test/compiler_laws_fuzz.goose -- [<goose_exe>] [cases]
+//       [--seed <u64>] [--family <0..4>] [--keep-fail <dir>] [--check-file <path>]
 import std;
 import os;
 import proc;
@@ -19,126 +31,419 @@ fn rng_next(st: u64&) -> u64 {
     return z ^ (z >> 31);
 }
 
-fn gen_program(seed: u64, out: u8[>..]&) {
+fn parse_u64_arg(s: const u8[:]) -> u64, bool {
+    var tmp: u8[>..] = [];
+    tmp.append(s);
+    return parse_uint(tmp[..], 10);
+}
+
+// Family 0: `#554` multi-return + inlining + unsigned narrow widening (`u8`/`u16` vs `i64`) + Z3 contracts.
+fn gen_family_multiret(seed: u64, out: u8[>..]&) {
     var r = seed;
-    let a = ((rng_next(r) % 31) as! i64) + 1;
-    let b = ((rng_next(r) % 17) as! i64) + 2;
-    let c = ((rng_next(r) % 13) as! i64) - 6;
-    let n = ((rng_next(r) % 24) as! i64) + 8;
-    let k = ((rng_next(r) % 7) as! i64) + 1;
+    let a = ((rng_next(r) % 80) as! i64) + 130;     // [130..209]: high bit set in u8 (guards sign-ext bug)
+    let w16 = ((rng_next(r) % 20000) as! i64) + 33000; // [33000..52999]: high bit set in u16
+    let b = ((rng_next(r) % 19) as! i64) + 3;
+    let n = ((rng_next(r) % 16) as! i64) + 6;
+    let k = ((rng_next(r) % 11) as! i64) + 1;
 
     out.clear();
-    format(out, "// Auto-generated differential law test seed=", seed, "\n");
+    format(out, "// Family 0 (#554 multi-return + narrow u8/u16 widening + Z3) seed=", seed, "\n");
+    out.append("import std, os;\n\n");
+    out.append("pure fn narrow_byte(x: i64) -> u8\n");
+    out.append("    requires x >= 0 && x <= 255\n");
+    out.append("    ensures result == x\n");
+    out.append("{\n    return x as u8;\n}\n\n");
+    out.append("pure fn narrow_u16(x: i64) -> u16\n");
+    out.append("    requires x >= 0 && x <= 65535\n");
+    out.append("    ensures result == x\n");
+    out.append("{\n    return x as u16;\n}\n\n");
+    out.append("pure fn divmod_pair(x: i64, d: i64) -> i64, i64, bool\n");
+    out.append("    requires d > 0 && d <= 64 && x >= -10000 && x <= 10000\n");
+    out.append("{\n    let q = x / d;\n    let rem = x % d;\n    return q, rem, (rem == 0);\n}\n\n");
+    out.append("fn step_triple(x: i64, y: i64, d: i64) -> i64, i64\n");
+    out.append("    requires d > 0 && d <= 64 && x >= -5000 && x <= 5000 && y >= -5000 && y <= 5000\n");
+    out.append("{\n");
+    out.append("    let q1, r1, z1 = divmod_pair(x, d);\n");
+    out.append("    let q2, r2, _ = divmod_pair(y, d);\n");
+    out.append("    if z1 { return q1 + q2, r1 + r2 + 1; }\n");
+    out.append("    return q1 - q2, r1 * 3 + r2;\n");
+    out.append("}\n\n");
+    out.append("fn main() {\n");
+    format(out, "    let base: i64 = if arg_count() > 999 { ", a - 10, " } else { ", a, " };\n");
+    format(out, "    let wide: i64 = if arg_count() > 999 { ", w16 - 10, " } else { ", w16, " };\n");
+    out.append("    assert(narrow_byte(base) == base);\n");
+    out.append("    assert(narrow_u16(wide) == wide);\n");
+    format(out, "    let d: i64 = ", b, ";\n");
+    format(out, "    let n: i64 = ", n, ";\n");
+    format(out, "    let k: i64 = ", k, ";\n");
+    out.append("    var acc_a: i64 = 0;\n    var acc_b: i64 = 0;\n");
+    out.append("    for i in 0..n {\n");
+    out.append("        let x = (i * 17 - 120) + k;\n");
+    out.append("        let y = (i * 13 + 7) - k * 2;\n");
+    out.append("        let u, v = step_triple(x, y, d);\n");
+    out.append("        acc_a += u;\n        acc_b += v;\n");
+    out.append("    }\n");
+    out.append("    print(acc_a, \":\", acc_b, \":\", narrow_byte(base), \":\", narrow_u16(wide));\n}\n");
+}
+
+// Family 1: Recursive call-cycle & container reference stores (provenance & aliasing).
+fn gen_family_cycle_stores(seed: u64, out: u8[>..]&) {
+    var r = seed;
+    let depth = ((rng_next(r) % 6) as! i64) + 4;
+    let mult = ((rng_next(r) % 9) as! i64) + 2;
+    let bias = ((rng_next(r) % 15) as! i64) + 1;
+
+    out.clear();
+    format(out, "// Family 1 (recursive call-cycle & container ref stores) seed=", seed, "\n");
     out.append("import std;\n\n");
-    out.append("struct Token { v: i64 }\n");
-    out.append("trusted fn make_tok(v: i64) -> linear Token { return Token { v: v }; }\n");
-    out.append("trusted fn consume(t: linear Token) -> i64 { return t.v; }\n\n");
-    out.append("coro fn gen_seq(cnt: i64, step: i64) -> i64 {\n");
-    out.append("    var x: i64 = 1;\n");
-    out.append("    for i in 0..cnt {\n");
+    out.append("struct Box { a: i64, b: i64 }\n\n");
+    out.append("pure fn clamp_idx(i: i64, n: i64) -> i64\n");
+    out.append("    requires n == 8\n");
+    out.append("    ensures result >= 0 && result < n\n");
+    out.append("{\n    return i & 7;\n}\n\n");
+    out.append("recursive fn cycle_a(xs: Box[8]&, d: i64, m: i64) -> i64 {\n");
+    out.append("    if d <= 0 { return xs[0].a + xs[7].b; }\n");
+    out.append("    let idx = clamp_idx(d * m, 8);\n");
+    out.append("    let slot .= xs[idx];\n");
+    out.append("    slot.a = (slot.a + d * 3 + 1) % 997;\n");
+    out.append("    return slot.a + cycle_b(xs, d - 1, m);\n");
+    out.append("}\n\n");
+    out.append("recursive fn cycle_b(xs: Box[8]&, d: i64, m: i64) -> i64 {\n");
+    out.append("    if d <= 0 { return xs[1].b; }\n");
+    out.append("    let idx = clamp_idx(d + m, 8);\n");
+    out.append("    xs[idx].b = (xs[idx].b + xs[idx].a + d) % 991;\n");
+    out.append("    return xs[idx].b + cycle_a(xs, d - 1, m);\n");
+    out.append("}\n\n");
+    out.append("fn main() {\n");
+    out.append("    var arr: Box[8] = [Box { a: 1, b: 2 }; 8];\n");
+    format(out, "    for i in 0..8 { arr[i].a = i + ", bias, "; arr[i].b = i * 2 + 1; }\n");
+    format(out, "    let r = cycle_a(arr, ", depth, ", ", mult, ");\n");
+    out.append("    var chk: i64 = 0;\n");
+    out.append("    for i in 0..8 { chk += arr[i].a * 7 + arr[i].b; }\n");
+    out.append("    print(r, \":\", chk);\n}\n");
+}
+
+// Family 2: `linear` + `defer` + `replace` + move + early return ownership.
+fn gen_family_linear_defer(seed: u64, out: u8[>..]&) {
+    var r = seed;
+    let n = ((rng_next(r) % 12) as! i64) + 5;
+    let base = ((rng_next(r) % 50) as! i64) + 10;
+    let thr = ((rng_next(r) % 6) as! i64) + 2;
+
+    out.clear();
+    format(out, "// Family 2 (linear + defer + replace + move + early return) seed=", seed, "\n");
+    out.append("import std;\n\n");
+    out.append("sealed struct Ticket { id: i64, weight: i64 }\n");
+    out.append("trusted fn mint_ticket(id: i64, w: i64) -> linear Ticket { return Ticket { id: id, weight: w }; }\n");
+    out.append("trusted fn burn_ticket(t: linear Ticket, log: i64&) { log += t.id * 11 + t.weight; }\n\n");
+    out.append("pure fn bounded_w(i: i64) -> i64\n");
+    out.append("    requires i >= 0 && i <= 100\n");
+    out.append("    ensures result >= 1 && result <= 301\n");
+    out.append("{\n    return i * 3 + 1;\n}\n\n");
+    out.append("fn process_one(i: i64, thr: i64, log: i64&) -> i64\n");
+    out.append("    requires i >= 0 && i <= 100\n");
+    out.append("{\n");
+    out.append("    let w = bounded_w(i);\n");
+    out.append("    let t = mint_ticket(i, w);\n");
+    out.append("    defer burn_ticket(t, log);\n");
+    out.append("    if i % thr == 0 {\n");
+    out.append("        var r = mint_ticket(i + 50, w);\n");
+    out.append("        let old = replace(r, mint_ticket(i + 100, w));\n");
+    out.append("        burn_ticket(old, log);\n");
+    out.append("        burn_ticket(r, log);\n");
+    out.append("        return i * 5;\n");
+    out.append("    }\n");
+    out.append("    let t2 = mint_ticket(i + 200, w);\n");
+    out.append("    burn_ticket(t2, log);\n");
+    out.append("    return i * 2 + 1;\n");
+    out.append("}\n\n");
+    out.append("fn main() {\n");
+    format(out, "    var log: i64 = ", base, ";\n");
+    out.append("    var ret_sum: i64 = 0;\n");
+    format(out, "    for i in 0..", n, " { ret_sum += process_one(i, ", thr, ", log); }\n");
+    out.append("    print(log, \":\", ret_sum);\n}\n");
+}
+
+// Family 3: `coro fn` + growing arrays + sub-slices + guarded `match`.
+fn gen_family_coro_grow(seed: u64, out: u8[>..]&) {
+    var r = seed;
+    let cnt = ((rng_next(r) % 18) as! i64) + 6;
+    let step = ((rng_next(r) % 13) as! i64) + 2;
+    let bias = ((rng_next(r) % 11) as! i64) - 5;
+
+    out.clear();
+    format(out, "// Family 3 (coro fn + growing arrays + sub-slices + match guards) seed=", seed, "\n");
+    out.append("import std;\n\n");
+    out.append("coro fn seq_gen(n: i64, step: i64) -> i64 {\n");
+    out.append("    var x: i64 = 3;\n");
+    out.append("    for i in 0..n {\n");
     out.append("        yield x;\n");
-    out.append("        x = (x * 3 + step) % 997;\n");
+    out.append("        if i % 2 == 0 { x = (x * 5 + step) % 509; }\n");
+    out.append("        else { x = (x + i * 7 + 1) % 509; }\n");
     out.append("    }\n");
     out.append("    return x;\n");
     out.append("}\n\n");
     out.append("pure fn classify(x: i64) -> i64\n");
+    out.append("    requires x >= -1000 && x <= 1000\n");
     out.append("    ensures result >= 0\n");
     out.append("{\n");
     out.append("    return match x {\n");
-    out.append("        0..=10 if x % 2 == 0 => x * 2,\n");
-    out.append("        0..=10 => x + 5,\n");
-    out.append("        11..=50 => x - 3,\n");
+    out.append("        0..=20 if x % 2 == 0 => x * 2,\n");
+    out.append("        0..=20 => x + 7,\n");
+    out.append("        21..=200 => x - 5,\n");
     out.append("        _ if x < 0 => -x,\n");
-    out.append("        _ => x % 100,\n");
+    out.append("        _ => x % 97,\n");
     out.append("    };\n");
     out.append("}\n\n");
+    out.append("fn sum_slice(s: const i64[:]) -> i64 {\n");
+    out.append("    var acc: i64 = 0;\n");
+    out.append("    for i in 0..s.len { acc = (acc * 31 + s[i]) % 1000003; }\n");
+    out.append("    return acc;\n");
+    out.append("}\n\n");
     out.append("fn main() {\n");
-    format(out, "    let n: i64 = ", n, ";\n");
-    format(out, "    let a: i64 = ", a, ";\n");
-    format(out, "    let b: i64 = ", b, ";\n");
-    format(out, "    let c: i64 = ", c, ";\n");
-    format(out, "    let k: i64 = ", k, ";\n");
-    out.append("    var arr: i64[>..] = [];\n");
-    out.append("    for i in 0..n { arr.push((i * a + b) ^ (i + k)); }\n");
-    out.append("    var s1: i64 = 0;\n");
-    out.append("    for i in 0..arr.len { s1 += classify(arr[i] + c); }\n");
-    out.append("    var g = gen_seq { cnt: n, step: a };\n");
-    out.append("    var s2: i64 = 0;\n");
+    format(out, "    var g = seq_gen { n: ", cnt, ", step: ", step, " };\n");
+    out.append("    var xs: i64[>..] = [];\n");
     out.append("    loop {\n");
     out.append("        let v, ok = resume(g);\n");
     out.append("        if !ok { break; }\n");
-    out.append("        s2 = (s2 + v) % 1000003;\n");
+    format(out, "        if v >= -500 && v <= 500 { xs.push(classify(v + ", bias, ")); }\n");
     out.append("    }\n");
-    out.append("    let s3 = par for i in 0..n reduce(+) { arr[i] + k };\n");
-    out.append("    let tok = make_tok(s1 + s2 + s3);\n");
-    out.append("    print(consume(tok));\n");
-    out.append("}\n");
+    out.append("    let mid = xs.len / 2;\n");
+    out.append("    let h1 = sum_slice(xs[0..mid]);\n");
+    out.append("    let h2 = sum_slice(xs[mid..xs.len]);\n");
+    out.append("    print(xs.len, \":\", h1, \":\", h2);\n}\n");
+}
+
+// Family 4: Wrapping `u64` bitwise masks + Euclidean signed `%` + `select` + `par for reduce(+)` + Z3.
+fn gen_family_u64_par(seed: u64, out: u8[>..]&) {
+    var r = seed;
+    let n = ((rng_next(r) % 32) as! i64) + 16;
+    let a = ((rng_next(r) % 29) as! i64) + 3;
+    let k = ((rng_next(r) % 15) as! i64) + 1;
+    let mask_seed = rng_next(r);
+
+    out.clear();
+    format(out, "// Family 4 (wrapping u64 + Euclidean % + select + par for + Z3) seed=", seed, "\n");
+    out.append("import std;\n\n");
+    out.append("pure fn mix_u64(x: u64, c: u64) -> u64 {\n");
+    out.append("    var v = x * 0x9e3779b97f4a7c15 + c;\n");
+    out.append("    v = (v ^ (v >> 29)) * 0xbf58476d1ce4e5b9;\n");
+    out.append("    return v ^ (v >> 31);\n");
+    out.append("}\n\n");
+    out.append("pure fn euclid_bucket(x: i64, m: i64) -> i64\n");
+    out.append("    requires m > 0 && m <= 64 && x >= -100000 && x <= 100000\n");
+    out.append("    ensures result >= 0 && result < m\n");
+    out.append("{\n    return x % m;\n}\n\n");
+    out.append("fn main() {\n");
+    format(out, "    let n: i64 = ", n, ";\n");
+    format(out, "    let a: i64 = ", a, ";\n");
+    format(out, "    let k: i64 = ", k, ";\n");
+    format(out, "    var h: u64 = ", mask_seed, ";\n");
+    out.append("    var arr: i64[>..] = [];\n");
+    out.append("    for i in 0..n {\n");
+    out.append("        h = mix_u64(h, (i as! u64) + 1);\n");
+    out.append("        let neg = ((i * a) - 500);\n");
+    out.append("        let b = euclid_bucket(neg, a);\n");
+    out.append("        let picked = select((h & 1) == 0, b + k, b * 2 + 1);\n");
+    out.append("        arr.push(picked);\n");
+    out.append("    }\n");
+    out.append("    let psum = par for i in 0..n reduce(+) { arr[i] + k };\n");
+    out.append("    print(psum, \":\", h & 0xFFFFFFFF);\n}\n");
+}
+
+fn gen_program(family: i64, seed: u64, out: u8[>..]&) {
+    let f = family % 5;
+    if f == 0 { gen_family_multiret(seed, out); return; }
+    if f == 1 { gen_family_cycle_stores(seed, out); return; }
+    if f == 2 { gen_family_linear_defer(seed, out); return; }
+    if f == 3 { gen_family_coro_grow(seed, out); return; }
+    gen_family_u64_par(seed, out);
+}
+
+fn bin_ext() -> const u8[:] {
+    #if TARGET_OS == "windows" { return ".exe"; }
+    return "";
+}
+
+// Returns: 0 = all 6 oracles passed, 1 = genuine soundness failure (backend divergence,
+// prover bug, or Z3 verdict FAIL on a compilable program), 3 = uniform front-end syntax/type error.
+fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:],
+                   diag_out: u8[>..]&) -> i64 {
+    diag_out.clear();
+    let ext = bin_ext();
+
+    // Oracle 1: TinyCC JIT (`goose run --no-cache`)
+    var out_jit: u8[>..] = [];
+    var err_jit: u8[>..] = [];
+    let c_jit = proc::run_args([goose_s, "run", "--no-cache", fpath], out_jit, err_jit);
+
+    // Oracle 2: `--profile checked` (reuses fixed binary path to avoid disk accumulation)
+    var bin_chk: u8[>..] = [];
+    fs::join(bin_chk, tmp_dir, str("oracle_chk", ext));
+    let bchk_s: const u8[:] = bin_chk;
+    var bo_chk: u8[>..] = [];
+    var be_chk: u8[>..] = [];
+    let b_chk = proc::run_args([goose_s, "build", "--profile", "checked", fpath, "-o", bchk_s], bo_chk, be_chk);
+    var out_chk: u8[>..] = [];
+    var err_chk: u8[>..] = [];
+    let c_chk = if b_chk == 0 { proc::run_args([bchk_s], out_chk, err_chk) } else { b_chk };
+
+    // Oracle 3: `-O2 --no-bce --contracts=check`
+    var bin_nb: u8[>..] = [];
+    fs::join(bin_nb, tmp_dir, str("oracle_nobce", ext));
+    let bnb_s: const u8[:] = bin_nb;
+    var bo_nb: u8[>..] = [];
+    var be_nb: u8[>..] = [];
+    let b_nb = proc::run_args([goose_s, "build", "-O2", "--no-bce", "--contracts=check", fpath, "-o", bnb_s], bo_nb, be_nb);
+    var out_nb: u8[>..] = [];
+    var err_nb: u8[>..] = [];
+    let c_nb = if b_nb == 0 { proc::run_args([bnb_s], out_nb, err_nb) } else { b_nb };
+
+    // Oracle 4: `--release`
+    var bin_rel: u8[>..] = [];
+    fs::join(bin_rel, tmp_dir, str("oracle_rel", ext));
+    let brel_s: const u8[:] = bin_rel;
+    var bo_rel: u8[>..] = [];
+    var be_rel: u8[>..] = [];
+    let b_rel = proc::run_args([goose_s, "build", "--release", fpath, "-o", brel_s], bo_rel, be_rel);
+    var out_rel: u8[>..] = [];
+    var err_rel: u8[>..] = [];
+    let c_rel = if b_rel == 0 { proc::run_args([brel_s], out_rel, err_rel) } else { b_rel };
+
+    // Oracle 5: `--release --lto=thin`
+    var bin_lto: u8[>..] = [];
+    fs::join(bin_lto, tmp_dir, str("oracle_lto", ext));
+    let blto_s: const u8[:] = bin_lto;
+    var bo_lto: u8[>..] = [];
+    var be_lto: u8[>..] = [];
+    let b_lto = proc::run_args([goose_s, "build", "--release", "--lto=thin", fpath, "-o", blto_s], bo_lto, be_lto);
+    var out_lto: u8[>..] = [];
+    var err_lto: u8[>..] = [];
+    let c_lto = if b_lto == 0 { proc::run_args([blto_s], out_lto, err_lto) } else { b_lto };
+
+    // Oracle 6: Z3 `--verdict --format=json` cross-check
+    var out_v: u8[>..] = [];
+    var err_v: u8[>..] = [];
+    let c_ver = proc::run_args([goose_s, "check", "--verdict", "--format=json", fpath], out_v, err_v);
+    let z3_pass = c_ver == 0 && (test::contains(err_v, "\"verdict\":\"PASS\"") || test::contains(out_v, "\"verdict\":\"PASS\""));
+    let z3_fail = test::contains(err_v, "\"verdict\":\"FAIL\"") || test::contains(out_v, "\"verdict\":\"FAIL\"");
+
+    let exec_ok = c_jit == 0 && b_chk == 0 && c_chk == 0 && b_nb == 0 && c_nb == 0 &&
+                  b_rel == 0 && c_rel == 0 && b_lto == 0 && c_lto == 0 &&
+                  out_jit == out_chk && out_chk == out_nb && out_nb == out_rel && out_rel == out_lto;
+    let prover_bug = z3_pass && ((b_chk == 0 && c_chk != 0) || (b_nb == 0 && c_nb != 0));
+    if exec_ok && z3_pass && !prover_bug { return 0; }
+
+    let all_compile_failed = c_jit != 0 && b_chk != 0 && b_nb != 0 && b_rel != 0 && b_lto != 0 &&
+                             !z3_pass && !z3_fail;
+
+    format(diag_out,
+           "prover_bug=", prover_bug,
+           " z3_rc=", c_ver,
+           " jit=", c_jit, ":", out_jit,
+           " chk=", b_chk, "/", c_chk, ":", out_chk,
+           " nobce=", b_nb, "/", c_nb, ":", out_nb,
+           " rel=", b_rel, "/", c_rel, ":", out_rel,
+           " lto=", b_lto, "/", c_lto, ":", out_lto);
+    if err_jit.len > 0 { diag_out.append(" err_jit="); diag_out.append(err_jit); }
+    if be_chk.len > 0 { diag_out.append(" be_chk="); diag_out.append(be_chk); }
+    if err_chk.len > 0 { diag_out.append(" err_chk="); diag_out.append(err_chk); }
+    if be_nb.len > 0 { diag_out.append(" be_nb="); diag_out.append(be_nb); }
+    if err_nb.len > 0 { diag_out.append(" err_nb="); diag_out.append(err_nb); }
+    if be_rel.len > 0 { diag_out.append(" be_rel="); diag_out.append(be_rel); }
+    if err_rel.len > 0 { diag_out.append(" err_rel="); diag_out.append(err_rel); }
+    if be_lto.len > 0 { diag_out.append(" be_lto="); diag_out.append(be_lto); }
+    if err_lto.len > 0 { diag_out.append(" err_lto="); diag_out.append(err_lto); }
+    if err_v.len > 0 { diag_out.append(" err_v="); diag_out.append(err_v); }
+    return if all_compile_failed { 3 } else { 1 };
 }
 
 fn main() {
     let av = args();
     var goose: u8[>..] = [];
-    if av.len > 1 { goose.append(av[1]); } else { goose.append("build_win/goose.exe"); }
-    var cases: i64 = 6;
-    if av.len > 2 {
-        let v, ok = parse_int(av[2]);
-        if ok && v > 0 { cases = v; }
+    var i: i64 = 1;
+    if av.len > 1 && av[1].len > 0 && av[1][0] != '-' {
+        goose.append(av[1]);
+        i = 2;
+    } else {
+        #if TARGET_OS == "windows" { goose.append("build_win/goose.exe"); }
+        else { goose.append("build/goose"); }
+    }
+    var cases: i64 = 5;
+    var base_seed: u64 = 20261216;
+    var only_family: i64 = -1;
+    var keep_fail: u8[>..] = [];
+    var check_file: u8[>..] = [];
+    while i < av.len {
+        if av[i] == "--seed" && i + 1 < av.len {
+            let v, ok = parse_u64_arg(av[i + 1]);
+            if !ok { eprint("error: invalid --seed ", av[i + 1]); exit(2); }
+            base_seed = v;
+            i += 2;
+        } else if av[i] == "--family" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v < 0 || v >= 5 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
+            only_family = v;
+            i += 2;
+        } else if av[i] == "--keep-fail" && i + 1 < av.len {
+            keep_fail.clear();
+            keep_fail.append(av[i + 1]);
+            i += 2;
+        } else if av[i] == "--check-file" && i + 1 < av.len {
+            check_file.clear();
+            check_file.append(av[i + 1]);
+            i += 2;
+        } else if av[i].len > 0 && av[i][0] == '-' {
+            eprint("error: unknown option ", av[i]);
+            exit(2);
+        } else {
+            let v, ok = parse_int(av[i]);
+            if !ok || v <= 0 { eprint("error: invalid case count ", av[i]); exit(2); }
+            cases = v;
+            i += 1;
+        }
     }
 
     var td: u8[>..] = [];
     let _ = temp_dir(td);
     var tmp_dir: u8[>..] = [];
-    fs::join(tmp_dir, td, "goose_l5_fuzz");
-    let _ = make_dir(tmp_dir);
+    fs::join(tmp_dir, td, str("goose_l5_6oracle_", pid()));
+    let _ = fs::remove_tree(tmp_dir);
+    assert(fs::make_dirs(tmp_dir));
 
-    var t = test::begin(20261208);
+    let g_s: const u8[:] = goose;
+    var diag: u8[>..] = [];
+
+    if check_file.len > 0 {
+        let cf_s: const u8[:] = check_file;
+        let rc = run_six_oracles(g_s, cf_s, tmp_dir, diag);
+        let _ = fs::remove_tree(tmp_dir);
+        if rc != 0 { eprint(diag); }
+        exit(rc);
+    }
+
+    var t = test::begin(20261216);
     var src: u8[>..] = [];
 
-    for i in 0..cases {
-        let seed: u64 = 1000 + (i as! u64) * 7919;
-        gen_program(seed, src);
+    for ci in 0..cases {
+        let fam = if only_family >= 0 { only_family } else { ci % 5 };
+        let seed: u64 = base_seed + (ci as! u64) * 7919;
+        gen_program(fam, seed, src);
         var fpath: u8[>..] = [];
-        fs::join(fpath, tmp_dir, str("fuzz_", i, ".goose"));
-        let _ = write_file(fpath, src);
+        fs::join(fpath, tmp_dir, str("fuzz_f", fam, ".goose"));
+        assert(write_file(fpath, src));
 
-        let g_s: const u8[:] = goose;
-        let fp_s: const u8[:] = fpath;
-        var out_jit: u8[>..] = []; var err_jit: u8[>..] = [];
-        let c_jit = proc::run_args([g_s, "run", "--no-cache", fp_s], out_jit, err_jit);
-
-        var bin0: u8[>..] = [];
-        fs::join(bin0, tmp_dir, str("fuzz_", i, "_O0.exe"));
-        let b0_s: const u8[:] = bin0;
-        var bo: u8[>..] = []; var be: u8[>..] = [];
-        let b0 = proc::run_args([g_s, "build", "-O0", fp_s, "-o", b0_s], bo, be);
-        var out_o0: u8[>..] = []; var err_o0: u8[>..] = [];
-        let c_o0 = if b0 == 0 { proc::run_args([b0_s], out_o0, err_o0) } else { b0 };
-
-        var bin2: u8[>..] = [];
-        fs::join(bin2, tmp_dir, str("fuzz_", i, "_O2.exe"));
-        let b2_s: const u8[:] = bin2;
-        bo.clear(); be.clear();
-        let b2 = proc::run_args([g_s, "build", "-O2", fp_s, "-o", b2_s], bo, be);
-        var out_o2: u8[>..] = []; var err_o2: u8[>..] = [];
-        let c_o2 = if b2 == 0 { proc::run_args([b2_s], out_o2, err_o2) } else { b2 };
-
-        var bin_nb: u8[>..] = [];
-        fs::join(bin_nb, tmp_dir, str("fuzz_", i, "_nobce.exe"));
-        let bnb_s: const u8[:] = bin_nb;
-        bo.clear(); be.clear();
-        let bnb = proc::run_args([g_s, "build", "-O2", "--no-bce", fp_s, "-o", bnb_s], bo, be);
-        var out_nb: u8[>..] = []; var err_nb: u8[>..] = [];
-        let c_nb = if bnb == 0 { proc::run_args([bnb_s], out_nb, err_nb) } else { bnb };
-
-        let ok = c_jit == 0 && c_o0 == 0 && c_o2 == 0 && c_nb == 0
-                 && out_jit == out_o0
-                 && out_o0 == out_o2
-                 && out_o2 == out_nb;
-        test::check(t, str("l5_diff_seed_", seed), ok,
-                    str("jit=", c_jit, ":", out_jit,
-                        " O0=", c_o0, ":", out_o0,
-                        " O2=", c_o2, ":", out_o2,
-                        " nobce=", c_nb, ":", out_nb, " err=", be));
+        let ok = run_six_oracles(g_s, fpath, tmp_dir, diag) == 0;
+        if !ok && keep_fail.len > 0 {
+            if fs::make_dirs(keep_fail) {
+                var saved: u8[>..] = [];
+                fs::join(saved, keep_fail, str("fail_f", fam, "_seed_", seed, ".goose"));
+                if !write_file(saved, src) {
+                    eprint("warning: failed to write reproducer ", saved);
+                }
+            }
+        }
+        test::check(t, str("6oracle_fam", fam, "_seed_", seed), ok, diag);
     }
 
     let _ = fs::remove_tree(tmp_dir);

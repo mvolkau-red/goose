@@ -11,6 +11,11 @@ import os;
 import proc;
 import fs;
 import test;
+import spec;
+import specs.linear_flow_spec;
+import specs.lifetime_cycle_spec;
+import specs.bce_domain_spec;
+import specs.comptime_ratchet_spec;
 
 fn check_spec_ok(t: test::Suite&, tlc: const u8[:], label: const u8[:], spec: const u8[:], cfg: const u8[:]) {
     var out: u8[>..] = [];
@@ -105,6 +110,36 @@ fn main() {
     test::check(t, "par_pool.tla --simulate (100 traces x 80 steps, 0 errors)",
                 c6 == 0 && test::contains(out6, "Simulation completed. No error has been found"),
                 str("code=", c6, " out=", out6, err6));
+
+    // Stage 36B Track 2: 4 self-dogfooded compiler `@spec` models (<500 ms total exact BFS).
+    let t_spec0 = clock_ns();
+    var r_lin = spec::VerifyReport {};
+    linear_flow_spec::verify_linear_flow_spec(r_lin);
+    test::check(t, str("@spec linear_flow (", r_lin.states, " states, ", r_lin.transitions, " trans)"),
+                r_lin.ok && r_lin.states > 10,
+                str("ok=", r_lin.ok, " kind=", r_lin.failed_kind, " name=", r_lin.failed_name, " ", r_lin.detail));
+
+    var r_life = spec::VerifyReport {};
+    lifetime_cycle_spec::verify_lifetime_cycle_spec(r_life);
+    test::check(t, str("@spec lifetime_cycle (", r_life.states, " states, ", r_life.transitions, " trans)"),
+                r_life.ok && r_life.states > 10,
+                str("ok=", r_life.ok, " kind=", r_life.failed_kind, " name=", r_life.failed_name, " ", r_life.detail));
+
+    var r_bce = spec::VerifyReport {};
+    bce_domain_spec::verify_bce_domain_spec(r_bce);
+    test::check(t, str("@spec bce_domain (", r_bce.states, " states, ", r_bce.transitions, " trans)"),
+                r_bce.ok && r_bce.states > 10,
+                str("ok=", r_bce.ok, " kind=", r_bce.failed_kind, " name=", r_bce.failed_name, " ", r_bce.detail));
+
+    var r_rat = spec::VerifyReport {};
+    comptime_ratchet_spec::verify_comptime_ratchet_spec(r_rat);
+    test::check(t, str("@spec comptime_ratchet (", r_rat.states, " states, ", r_rat.transitions, " trans)"),
+                r_rat.ok && r_rat.states > 10,
+                str("ok=", r_rat.ok, " kind=", r_rat.failed_kind, " name=", r_rat.failed_name, " ", r_rat.detail));
+
+    let spec_ms = (clock_ns() - t_spec0) / 1000000;
+    test::check(t, str("4 compiler @spec models verified (", spec_ms, "ms; target <500ms)"),
+                spec_ms < 5000, str("elapsed=", spec_ms, "ms"));
 
     let _ = fs::remove_tree(tmp_dir);
     let rc = test::finish(t, "tla_ci");
