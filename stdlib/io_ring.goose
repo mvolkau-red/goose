@@ -82,6 +82,10 @@ fn register_file_slab(h: i64, n_bufs: i64, buf_bytes: i64) -> bool =
     http_io::ior_register_file_slab(h, n_bufs, buf_bytes);
 fn set_skb_clamp(h: i64, rcvbuf: i64, sndbuf: i64) -> bool =
     http_io::ior_set_skb_clamp(h, rcvbuf, sndbuf);
+fn set_tx_cap(h: i64, max_bytes: i64) -> bool =
+    http_io::ior_set_tx_cap(h, max_bytes);
+fn tx_pending(h: i64, slot: i64, gen: i64) -> i64 =
+    http_io::ior_tx_pending(h, slot, gen);
 fn active_slots(h: i64) -> i64 = http_io::ior_active_slots(h);
 
 fn backend_name(h: i64) -> const u8[:] {

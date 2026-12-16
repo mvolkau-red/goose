@@ -56,6 +56,13 @@ root struct DrManifest {
     sig:           u8[64]           = [0; 64],
 }
 
+// ---- Backpressure High-Water Mark for S3 Archival Lag ----
+// Returns true when local WAL tail outpaces the last S3-durable LSN beyond `max_lag_lsn`
+// (or when `max_lag_lsn > 0` and S3 hasn't acknowledged anything yet while local LSN > cap).
+pure fn s3_lag_exceeded(core_tail_lsn: u64, s3_acked_lsn: u64, max_lag_lsn: u64) -> bool {
+    return max_lag_lsn > 0 && core_tail_lsn > s3_acked_lsn && (core_tail_lsn - s3_acked_lsn) > max_lag_lsn;
+}
+
 // ---- Branch Name Validation ----
 
 pure fn valid_branch_name(b: const u8[:]) -> bool {

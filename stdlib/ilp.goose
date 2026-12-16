@@ -258,3 +258,106 @@ fn rolling_insert(rs: RollingSet&, h: u64, now: time::MonoNs) -> bool {
     if inserted { rs.active_count += 1; }
     return inserted;
 }
+
+// ---- Opt-In CoDel + Gradient2 Adaptive Concurrency Load Shedder (Stage 37A-3b) ----
+// Little's-Law adaptive concurrency limit (`min_limit <= limit <= max_limit`) combining
+// short/long EWMA `MonoNs` RTT gradient (`Gradient2`) and CoDel sojourn interval tracking.
+// Health probes (`/healthz`, `/readyz`) are unconditionally exempt so orchestrators never
+// kill healthy pods during overload; excess traffic sheds pre-parse/pre-auth with 503 + Retry-After.
+// Formal safety & liveness (`limit >= min_limit && limit <= max_limit`, `AG EF Accepting`)
+// verified via `@spec::model("load_shedder")`.
+struct LoadShedder {
+    limit:           i64  = 64,
+    min_limit:       i64  = 4,
+    max_limit:       i64  = 1024,
+    in_flight:       i64  = 0,
+    short_rtt_ns:    i64  = 0,
+    long_rtt_ns:     i64  = 0,
+    target_ns:       i64  = 5000000,   // 5 ms CoDel target sojourn
+    interval_ns:     i64  = 100000000, // 100 ms CoDel observation interval
+    first_above_ns:  i64  = 0,
+    above_active:    bool = false,
+    dropping:        bool = false,
+    admitted_total:  i64  = 0,
+    shed_total:      i64  = 0,
+}
+
+pure fn shedder_new(min_limit: i64 = 4, max_limit: i64 = 1024,
+                    target_ns: i64 = 5000000, interval_ns: i64 = 100000000) -> LoadShedder {
+    let mn = if min_limit < 1 { 1 } else { min_limit };
+    let mx = if max_limit < mn { mn } else { max_limit };
+    let init_lim = if mn > mx / 4 { mx } else { max(mn, mn * 4) };
+    return LoadShedder {
+        limit:       init_lim,
+        min_limit:   mn,
+        max_limit:   mx,
+        target_ns:   if target_ns < 1000 { 1000 } else { target_ns },
+        interval_ns: if interval_ns < 1000 { 1000 } else { interval_ns },
+    };
+}
+
+pure fn shedder_is_exempt(path: const u8[:]) -> bool {
+    return path == "/healthz" || path == "/readyz";
+}
+
+// Attempts admission for a request on `path`. Returns `true` if admitted (caller MUST call
+// `shedder_finish` when done, unless exempt), or `false` if shed (caller emits 503 + Retry-After).
+fn shedder_try_admit(s: LoadShedder&, path: const u8[:]) -> bool {
+    if shedder_is_exempt(path) {
+        s.admitted_total += 1;
+        return true;
+    }
+    // Under sustained CoDel congestion, throttle admission to `max(min_limit, limit / 2)`
+    // while keeping at least `min_limit` slots open so recovery is always reachable!
+    let eff_limit = if s.dropping { max(s.min_limit, s.limit / 2) } else { s.limit };
+    if s.in_flight >= eff_limit {
+        s.shed_total += 1;
+        return false;
+    }
+    s.in_flight += 1;
+    s.admitted_total += 1;
+    return true;
+}
+
+// Records completion of one admitted non-exempt request with measured `rtt_ns` at monotonic `now_ns`.
+fn shedder_finish(s: LoadShedder&, rtt_ns: i64, now_ns: i64) {
+    if s.in_flight > 0 { s.in_flight -= 1; }
+    let rtt = if rtt_ns < 1000 { 1000 } else if rtt_ns > 60000000000 { 60000000000 } else { rtt_ns };
+    if s.short_rtt_ns == 0 {
+        s.short_rtt_ns = rtt;
+        s.long_rtt_ns = rtt;
+    } else {
+        // Overflow-safe EWMA: Short (alpha = 1/4) vs Long (alpha = 1/32).
+        s.short_rtt_ns += (rtt - s.short_rtt_ns) / 4;
+        s.long_rtt_ns += (rtt - s.long_rtt_ns) / 32;
+    }
+
+    // CoDel sojourn tracking: enter dropping only after RTT stays > target_ns for interval_ns.
+    if rtt > s.target_ns {
+        if !s.above_active {
+            s.above_active = true;
+            s.first_above_ns = now_ns;
+        } else if now_ns >= s.first_above_ns && (now_ns - s.first_above_ns) >= s.interval_ns {
+            s.dropping = true;
+        }
+    } else {
+        s.above_active = false;
+        s.first_above_ns = 0;
+        s.dropping = false;
+    }
+
+    // Gradient2 Little's-Law limit adjustment (strictly clamped to [min_limit, max_limit]).
+    if s.dropping || s.short_rtt_ns > s.long_rtt_ns * 2 {
+        // Multiplicative decrease (0.85x, at least -1) on congestion.
+        let next_lim = (s.limit * 85) / 100;
+        let dec = if next_lim >= s.limit { s.limit - 1 } else { next_lim };
+        s.limit = max(s.min_limit, dec);
+    } else if s.short_rtt_ns <= s.long_rtt_ns + s.long_rtt_ns / 10 {
+        // Additive increase (+1) when latency gradient is healthy.
+        s.limit = min(s.max_limit, s.limit + 1);
+    }
+    // Pull long baseline slowly down toward short when healthy so stale spikes decay.
+    if s.long_rtt_ns > s.short_rtt_ns {
+        s.long_rtt_ns -= (s.long_rtt_ns - s.short_rtt_ns) / 16;
+    }
+}

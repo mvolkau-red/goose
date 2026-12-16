@@ -6,38 +6,305 @@
 //   - HTTP/1.1 (`KnownHeaders`, `BodyPort`, `ChunkPort`, `gzip`) + HTTP/2 (`H2Req`, `H2_DATA` buffering,
 //     `WINDOW_UPDATE`, multiplexed H2 SSE) + optional TLS 1.3 ALPN/kTLS (`--tls-cert`/`--tls-key`)
 //   - Async SQLite WAL `writer_actor` with Linux `eventfd` wakeup (zero busy-spin) & Tier-1 `GOOSE_DEV_LISTEN_FD` handoff.
-import std, os, fs, http, http_io, io_ring, sse, crypto, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
+import std, os, fs, http, http_io, io_ring, ilp, sse, crypto, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
 
 namespace web_rt;
 
-// Cache-dense connection slot (49 bytes <= 64-byte L1 cache line).
+const MAX_PENDING_WR:        i64 = 4096;
+const SLOWLORIS_TIMEOUT_SEC: u32 = 10;
+const IDLE_TIMEOUT_SEC:      u32 = 60;
+const H2_MAX_PENDING_BYTES:  i64 = 262144; // 256 KiB per-connection outbound H2 DATA cap
+
+// Cache-dense connection slot (53 bytes <= 64-byte L1 cache line).
 struct ConnSlot {
-    fd:        i64  = -1,
-    gen:       i64  = 0,
-    tls_ssl:   i64  = 0,
-    rem_idx:   i32  = -1,
-    tx_idx:    i32  = -1,
-    h2_idx:    i32  = -1,
-    h2_d_idx:  i32  = -1,
-    in_flight: i32  = 0,
-    is_h2:     bool = false,
-    h2_ready:  bool = false,
-    seen_data: bool = false,
-    tls_ready: bool = false,
-    close_tx:  bool = false,
+    fd:          i64  = -1,
+    gen:         i64  = 0,
+    tls_ssl:     i64  = 0,
+    rem_idx:     i32  = -1,
+    tx_idx:      i32  = -1,
+    h2_idx:      i32  = -1,
+    h2_d_idx:    i32  = -1,
+    in_flight:   i32  = 0,
+    last_rx_sec: u32  = 0,
+    is_h2:       bool = false,
+    h2_ready:    bool = false,
+    seen_data:   bool = false,
+    tls_ready:   bool = false,
+    close_tx:    bool = false,
 }
 #assert sizeof<ConnSlot> <= 64, "ConnSlot must fit inside one 64-byte L1 cache line";
+
+const H2_FLOW_MAX_STREAMS: i64 = 16;
+
+// On-demand 256 KiB HTTP/2 flow-control queue buffer (allocated ONLY when a peer
+// exhausts its flow-control window; 0 bytes on idle or fast H2 connections!).
+struct H2FlowBuf {
+    buf: u8[262144] = [0; 262144],
+}
+
+// RFC 9113 HTTP/2 outbound flow-control state (tiny fixed metadata; 0 bytes on HTTP/1.1!).
+struct H2FlowState {
+    conn_send_win:   i64      = http::H2_INIT_WIN,
+    init_stream_win: i64      = http::H2_INIT_WIN,
+    stalled_sec:     u32      = 0,
+    buf_idx:         i32      = -1,
+    n_pending:       i32      = 0,
+    buf_len:         i32      = 0,
+    pending_bytes:   i32      = 0,
+    sids:            u32[16]  = [0; 16],
+    offs:            i32[16]  = [0; 16],
+    lens:            i32[16]  = [0; 16],
+    wins:            i64[16]  = [0; 16],
+    ends:            bool[16] = [false; 16],
+}
+
+// Combined per-HTTP/2-connection state (allocated ONLY for H2 connections; 0 bytes on HTTP/1.1).
+struct H2ConnState {
+    hpack: http::HpackTable = http::HpackTable { .. },
+    flow:  H2FlowState      = H2FlowState { .. },
+}
+
+fn h2_flow_release(fs: H2FlowState&, fb_pool: bitmap_pool<H2FlowBuf>&) {
+    if fs.buf_idx >= 0 {
+        bp_free(fb_pool, fs.buf_idx);
+        fs.buf_idx = -1;
+    }
+    fs.conn_send_win = http::H2_INIT_WIN;
+    fs.init_stream_win = http::H2_INIT_WIN;
+    fs.stalled_sec = 0;
+    fs.n_pending = 0;
+    fs.buf_len = 0;
+    fs.pending_bytes = 0;
+}
+
+// Compacts live queued DATA & pre-response stream window credits in-place, freeing `H2FlowBuf` when empty.
+fn h2_flow_compact(fs: H2FlowState&, fb_pool: bitmap_pool<H2FlowBuf>&) {
+    let bi = fs.buf_idx as i64;
+    var dst: i64 = 0;
+    var dst_off: i64 = 0;
+    var rem_total: i64 = 0;
+    for i in 0..(fs.n_pending as i64) {
+        let ln = fs.lens[i] as i64;
+        let is_pre = ln == 0 && fs.sids[i] != 0 && !fs.ends[i];
+        if ln <= 0 && !is_pre { continue; }
+        let src_off = fs.offs[i] as i64;
+        if ln > 0 && bi >= 0 && dst_off != src_off {
+            // `dst_off <= src_off` always holds -> forward loop is strictly overlap-safe.
+            for k in 0..ln { fb_pool.items[bi].buf[dst_off + k] = fb_pool.items[bi].buf[src_off + k]; }
+        }
+        fs.sids[dst] = fs.sids[i];
+        fs.offs[dst] = if ln > 0 { dst_off as! i32 } else { 0 };
+        fs.lens[dst] = ln as! i32;
+        fs.wins[dst] = fs.wins[i];
+        fs.ends[dst] = fs.ends[i];
+        dst += 1;
+        if ln > 0 {
+            dst_off += ln;
+            rem_total += ln;
+        }
+    }
+    fs.n_pending = dst as! i32;
+    fs.buf_len = dst_off as! i32;
+    fs.pending_bytes = rem_total as! i32;
+    if rem_total == 0 {
+        fs.stalled_sec = 0;
+        if fs.buf_idx >= 0 {
+            bp_free(fb_pool, fs.buf_idx);
+            fs.buf_idx = -1;
+        }
+    }
+}
+
+// Two-pass validate-then-apply RFC 9113 §6.5 SETTINGS frame (`SETTINGS_INITIAL_WINDOW_SIZE`, ID=0x0004).
+// Leaves `fs` untouched and returns `false` on malformed length or `FLOW_CONTROL_ERROR` (> 2^31 - 1).
+fn h2_apply_settings(fs: H2FlowState&, payload: const u8[:]) -> bool {
+    if (payload.len % 6) != 0 { return false; }
+    var sim_init = fs.init_stream_win;
+    var off: i64 = 0;
+    while off + 6 <= payload.len {
+        let sid_id: i64 = ((payload[off] as i64) << 8) | payload[off + 1];
+        let val: i64 = ((payload[off + 2] as i64) << 24) | ((payload[off + 3] as i64) << 16) |
+                       ((payload[off + 4] as i64) << 8) | payload[off + 5];
+        if sid_id == 4 {
+            if val > http::H2_MAX_WIN { return false; }
+            let cum_delta = val - fs.init_stream_win;
+            for i in 0..(fs.n_pending as i64) {
+                if fs.lens[i] > 0 || (fs.sids[i] != 0 && !fs.ends[i]) {
+                    if fs.wins[i] + cum_delta > http::H2_MAX_WIN { return false; }
+                }
+            }
+            sim_init = val;
+        }
+        off += 6;
+    }
+    let net_delta = sim_init - fs.init_stream_win;
+    if net_delta != 0 {
+        fs.init_stream_win = sim_init;
+        for i in 0..(fs.n_pending as i64) {
+            if fs.lens[i] > 0 || (fs.sids[i] != 0 && !fs.ends[i]) {
+                fs.wins[i] += net_delta;
+            }
+        }
+    }
+    return true;
+}
+
+// Applies inbound RFC 9113 §6.9 WINDOW_UPDATE frame (`sid == 0` connection, `sid > 0` stream).
+// Tracks pre-response stream window credits (`ends=false, lens=0`) and rejects 0-inc / overflow (> 2^31-1).
+fn h2_apply_window_update(fs: H2FlowState&, fb_pool: bitmap_pool<H2FlowBuf>&, sid: u32, payload: const u8[:]) -> bool {
+    if payload.len != 4 { return false; }
+    let inc: i64 = (((payload[0] & 0x7F) as i64) << 24) | ((payload[1] as i64) << 16) |
+                   ((payload[2] as i64) << 8) | payload[3];
+    if inc <= 0 { return false; }
+    if sid == 0 {
+        if fs.conn_send_win + inc > http::H2_MAX_WIN { return false; }
+        fs.conn_send_win += inc;
+        return true;
+    }
+    for i in 0..(fs.n_pending as i64) {
+        if fs.sids[i] == sid && (fs.lens[i] > 0 || !fs.ends[i]) {
+            if fs.wins[i] + inc > http::H2_MAX_WIN { return false; }
+            fs.wins[i] += inc;
+            return true;
+        }
+    }
+    // Pre-response stream WINDOW_UPDATE: validate overflow & record credit until response DATA arrives.
+    if fs.init_stream_win + inc > http::H2_MAX_WIN { return false; }
+    if fs.n_pending >= H2_FLOW_MAX_STREAMS { h2_flow_compact(fs, fb_pool); }
+    let np = fs.n_pending as i64;
+    if np >= H2_FLOW_MAX_STREAMS { return false; }
+    fs.sids[np] = sid;
+    fs.offs[np] = 0;
+    fs.lens[np] = 0;
+    fs.wins[np] = fs.init_stream_win + inc;
+    fs.ends[np] = false;
+    fs.n_pending = (np + 1) as! i32;
+    return true;
+}
+
+// Drops any queued outbound DATA or pre-response window credit for a reset stream (`RST_STREAM`).
+fn h2_flow_rst_stream(fs: H2FlowState&, fb_pool: bitmap_pool<H2FlowBuf>&, sid: u32) {
+    for i in 0..(fs.n_pending as i64) {
+        if fs.sids[i] == sid {
+            fs.sids[i] = 0;
+            fs.lens[i] = 0;
+            fs.ends[i] = true;
+        }
+    }
+    h2_flow_compact(fs, fb_pool);
+}
+
+// Drains queued outbound HTTP/2 DATA frames respecting both connection & per-stream peer windows.
+// Preserves `stalled_sec` until all queued bytes finish so 1-byte WINDOW_UPDATE trickles cannot pin slots forever.
+fn h2_drain_flow(fs: H2FlowState&, fb_pool: bitmap_pool<H2FlowBuf>&, w: u8[>..]&, now_sec: u32) {
+    if fs.pending_bytes <= 0 || fs.buf_idx < 0 { fs.stalled_sec = 0; return; }
+    let bi = fs.buf_idx as i64;
+    for i in 0..(fs.n_pending as i64) {
+        var ln = fs.lens[i] as i64;
+        if ln <= 0 { continue; }
+        var off = fs.offs[i] as i64;
+        var swin = fs.wins[i];
+        let sid = fs.sids[i];
+        while ln > 0 && fs.conn_send_win > 0 && swin > 0 {
+            let chunk = min(ln, min(http::H2_MAX_FRAME_SIZE, min(fs.conn_send_win, swin)));
+            let is_last = (chunk == ln) && fs.ends[i];
+            let fl: u8 = if is_last { http::H2_FLAG_END_STREAM } else { 0 };
+            http::h2_write_frame(w, http::H2_DATA, fl, sid, fb_pool.items[bi].buf[off..off + chunk]);
+            fs.conn_send_win -= chunk;
+            swin -= chunk;
+            off += chunk;
+            ln -= chunk;
+        }
+        fs.offs[i] = off as! i32;
+        fs.lens[i] = ln as! i32;
+        fs.wins[i] = swin;
+        if ln == 0 { fs.sids[i] = 0; }
+    }
+    h2_flow_compact(fs, fb_pool);
+    if fs.pending_bytes > 0 && fs.stalled_sec == 0 { fs.stalled_sec = now_sec; }
+}
+
+// Writes HTTP/2 DATA frames for `sid` respecting RFC 9113 peer flow-control windows (including
+// pre-response `WINDOW_UPDATE` credits), queueing any remainder up to `H2_MAX_PENDING_BYTES`.
+fn h2_write_data_flow(fs: H2FlowState&, fb_pool: bitmap_pool<H2FlowBuf>&,
+                      w: u8[>..]&, sid: u32, body: const u8[:], now_sec: u32) -> bool {
+    var swin = fs.init_stream_win;
+    for i in 0..(fs.n_pending as i64) {
+        if fs.sids[i] == sid && fs.lens[i] == 0 && !fs.ends[i] {
+            swin = fs.wins[i];
+            fs.sids[i] = 0;
+            fs.ends[i] = true;
+            break;
+        }
+    }
+    if body.len == 0 {
+        http::h2_write_frame(w, http::H2_DATA, http::H2_FLAG_END_STREAM, sid, body);
+        return true;
+    }
+    var off: i64 = 0;
+    while off < body.len && fs.conn_send_win > 0 && swin > 0 {
+        let chunk = min(body.len - off, min(http::H2_MAX_FRAME_SIZE, min(fs.conn_send_win, swin)));
+        let fl: u8 = if off + chunk == body.len { http::H2_FLAG_END_STREAM } else { 0 };
+        http::h2_write_frame(w, http::H2_DATA, fl, sid, body[off..off + chunk]);
+        fs.conn_send_win -= chunk;
+        swin -= chunk;
+        off += chunk;
+    }
+    let rem = body.len - off;
+    if rem > 0 {
+        if fs.n_pending >= H2_FLOW_MAX_STREAMS || fs.buf_len + rem > H2_MAX_PENDING_BYTES {
+            h2_flow_compact(fs, fb_pool);
+        }
+        let bl = fs.buf_len as i64;
+        let np = fs.n_pending as i64;
+        if np >= H2_FLOW_MAX_STREAMS || bl + rem > H2_MAX_PENDING_BYTES { return false; }
+        if fs.buf_idx < 0 {
+            fs.buf_idx = bp_alloc(fb_pool, H2FlowBuf { .. }) as! i32;
+        }
+        let bi = fs.buf_idx as i64;
+        copy_from(fb_pool.items[bi].buf[bl..bl + rem], body[off..]);
+        fs.sids[np] = sid;
+        fs.offs[np] = bl as! i32;
+        fs.lens[np] = rem as! i32;
+        fs.wins[np] = swin;
+        fs.ends[np] = true;
+        fs.n_pending = (np + 1) as! i32;
+        fs.buf_len = (bl + rem) as! i32;
+        fs.pending_bytes = (fs.pending_bytes + rem) as! i32;
+        if fs.stalled_sec == 0 { fs.stalled_sec = now_sec; }
+    }
+    return true;
+}
+
+pure fn should_evict_conn(sl: const ConnSlot&, h2_stalled_sec: u32, now_sec: u32,
+                          slowloris_sec: u32, idle_sec: u32) -> bool {
+    let age: u32 = if now_sec >= sl.last_rx_sec { now_sec - sl.last_rx_sec } else { 0 };
+    let slow_hdr = sl.in_flight == 0 && (!sl.seen_data || sl.rem_idx >= 0 || sl.h2_d_idx >= 0) && age > slowloris_sec;
+    let idle_ka = sl.in_flight == 0 && sl.h2_d_idx < 0 && age > idle_sec;
+    let h2_stall = sl.is_h2 && h2_stalled_sec > 0 && now_sec >= h2_stalled_sec &&
+                   (now_sec - h2_stalled_sec) > slowloris_sec;
+    return slow_hdr || idle_ka || h2_stall;
+}
+
+fn env_i64_or(name: const u8[:], fallback: i64, lo: i64, hi: i64) -> i64 {
+    var ev: u8[>..] = [];
+    if env(name, ev) && ev.len > 0 {
+        let v, ok = parse_int(ev[..]);
+        if ok && v >= lo && v <= hi { return v; }
+    }
+    return fallback;
+}
 
 struct RemBuf {
     len: i64       = 0,
     buf: u8[16384] = [0; 16384],
 }
 
-// Allocated from `tx_pool` ONLY when a non-blocking send returns partial / EAGAIN.
+// Allocated from `tx_pool` ONLY when a non-blocking send returns partial / EAGAIN (256 KiB cap).
 struct TxBuf {
-    off: i64       = 0,
-    len: i64       = 0,
-    buf: u8[32768] = [0; 32768],
+    off: i64        = 0,
+    len: i64        = 0,
+    buf: u8[262144] = [0; 262144],
 }
 
 // Allocated from `h2_data_pool` ONLY for HTTP/2 requests carrying DATA frames (`POST /echo`, `POST /api/...`).
@@ -56,7 +323,16 @@ struct H2StreamReq {
     body:       u8[16384] = [0; 16384],
 }
 
-struct PendingWrite { fd: i64, sidx: i64, gen: i64, keep_alive: bool, is_h2: bool, h2_sid: u32 }
+struct PendingWrite {
+    fd:            i64,
+    sidx:          i64,
+    gen:           i64,
+    keep_alive:    bool,
+    is_h2:         bool,
+    h2_sid:        u32,
+    shed_tracked:  bool = false,
+    shed_admit_ns: i64  = 0,
+}
 
 const DB_SQLITE: i64 = 0;
 const DB_GFORK:  i64 = 1;
@@ -84,6 +360,8 @@ root struct Ctx {
     auth_off:     i64                           = 0, auth_len: i64 = 0,
     is_h2:        bool                          = false,
     h2_from_buf:  bool                          = false,
+    h2_flow_on:   bool                          = false,
+    h2_has_body:  bool                          = false,
     keep_alive:   bool                          = true,
     accept_enc:   u8                            = 0,
     enable_gz:    bool                          = false,
@@ -91,8 +369,10 @@ root struct Ctx {
     quit_req:     bool                          = false,
     draining:     bool                          = false,
     gfork_lsn:    u64                           = 0,
-    close_after:  bool                          = false,
-    paused:       bool                          = false,
+    close_after:   bool                          = false,
+    paused:        bool                          = false,
+    shed_tracked:  bool                          = false,
+    shed_admit_ns: i64                           = 0,
     rbuf:         u8[>..]                       = [],
     wbuf:         u8[>..]                       = [],
     param0:       u8[>..]                       = [],
@@ -147,10 +427,32 @@ fn h2_write_data_frames(w: u8[>..]&, sid: u32, body: const u8[:]) {
     }
 }
 
-// Writes one HTTP/2 response (HEADERS + 16 KiB DATA frames, optional `content-encoding`, `vary`, & `x-gfork-lsn`).
-fn h2_reply(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[:], body: const u8[:], enc: u8 = 0, gfork_lsn: u64 = 0) {
+fn send_503_retry_after(ctx: Ctx&, w: u8[>..]&, retry_after_sec: i64 = 1, msg: const u8[:] = "overloaded") {
+    if ctx.is_h2 {
+        ctx.h2_hblk.clear();
+        http::hpack_encode_response(ctx.h2_hblk, 503, "text/plain", msg.len);
+        http::hpack_encode_int(ctx.h2_hblk, 53, 4, 0); // retry-after
+        http::hpack_encode_dec_str(ctx.h2_hblk, max(0, retry_after_sec));
+        http::h2_write_frame(w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS, ctx.h2_sid, ctx.h2_hblk);
+        if ctx.h2_flow_on {
+            ctx.h2_body.clear();
+            ctx.h2_body.append(msg);
+            ctx.h2_has_body = true;
+        } else {
+            h2_write_data_frames(w, ctx.h2_sid, msg);
+        }
+        return;
+    }
+    format(w, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nRetry-After: ",
+           retry_after_sec, "\r\nContent-Length: ", msg.len,
+           if ctx.keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" },
+           msg);
+}
+
+fn h2_write_resp_headers(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[:],
+                         body_len: i64, enc: u8 = 0, gfork_lsn: u64 = 0) {
     hblk.clear();
-    http::hpack_encode_response(hblk, status, ctype, body.len);
+    http::hpack_encode_response(hblk, status, ctype, body_len);
     let ename = http::encoding_name(enc);
     if ename.len > 0 {
         http::hpack_encode_int(hblk, 26, 4, 0);
@@ -164,7 +466,66 @@ fn h2_reply(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[
         http::hpack_encode_str(hblk, str(gfork_lsn)[..]);
     }
     http::h2_write_frame(w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS, sid, hblk);
+}
+
+// Writes one HTTP/2 response (HEADERS + 16 KiB DATA frames, optional `content-encoding`, `vary`, & `x-gfork-lsn`).
+fn h2_reply(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[:], body: const u8[:], enc: u8 = 0, gfork_lsn: u64 = 0) {
+    h2_write_resp_headers(w, hblk, sid, status, ctype, body.len, enc, gfork_lsn);
     h2_write_data_frames(w, sid, body);
+}
+
+fn h2_reply_ctx(ctx: Ctx&, w: u8[>..]&, status: i64, ctype: const u8[:], body: const u8[:], enc: u8 = 0) {
+    if !ctx.h2_flow_on {
+        h2_reply(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, body, enc, ctx.gfork_lsn);
+        return;
+    }
+    h2_write_resp_headers(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, body.len, enc, ctx.gfork_lsn);
+    ctx.h2_body.clear();
+    if body.len > 0 { ctx.h2_body.append(body); }
+    ctx.h2_has_body = true;
+}
+
+// Sends a response already rendered into `ctx.h2_body` (zero-copy, statically alias-free!).
+fn send_staged_h2_body(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
+                       status: i64, ctype: const u8[:]) {
+    var enc: u8 = http::ENC_NONE;
+    if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && ctx.h2_body.len >= 512 &&
+       status != 204 && status != 304 && is_compressible_ctype(ctype) {
+        ctx.gz_buf.clear();
+        if ctx.accept_enc == http::ENC_ZSTD { zstd::compress(ctx.h2_body[..], ctx.gz_buf); }
+        else if ctx.accept_enc == http::ENC_BR { brotli::compress(ctx.h2_body[..], ctx.gz_buf); }
+        else { gzip::compress(ctx.h2_body[..], ctx.gz_buf); }
+        if ctx.gz_buf.len > 0 && ctx.gz_buf.len < ctx.h2_body.len { enc = ctx.accept_enc; }
+    }
+    if ctx.is_h2 {
+        http::abort_response(port);
+        if enc != http::ENC_NONE {
+            h2_reply_ctx(ctx, w, status, ctype, ctx.gz_buf[..], enc);
+            return;
+        }
+        h2_write_resp_headers(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, ctx.h2_body.len, 0, ctx.gfork_lsn);
+        if ctx.h2_flow_on {
+            ctx.h2_has_body = true;
+        } else {
+            h2_write_data_frames(w, ctx.h2_sid, ctx.h2_body[..]);
+        }
+        return;
+    }
+    let payload = if enc != http::ENC_NONE { ctx.gz_buf[..] } else { ctx.h2_body[..] };
+    if enc != http::ENC_NONE || ctx.gfork_lsn > 0 {
+        http::abort_response(port);
+        format(w, "HTTP/1.1 ", status, " ", http::status_reason(status),
+               "\r\nContent-Type: ", ctype);
+        if enc != http::ENC_NONE {
+            format(w, "\r\nContent-Encoding: ", http::encoding_name(enc), "\r\nVary: Accept-Encoding");
+        }
+        format(w, "\r\nContent-Length: ", payload.len);
+        if ctx.gfork_lsn > 0 { format(w, "\r\nX-Gfork-LSN: ", ctx.gfork_lsn); }
+        w.append(if ctx.keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
+        if payload.len > 0 { w.append(payload); }
+        return;
+    }
+    http::send_response(port, w, status, ctype, ctx.h2_body[..], ctx.keep_alive);
 }
 
 pure fn is_compressible_ctype(ctype: const u8[:]) -> bool {
@@ -177,12 +538,7 @@ pure fn is_compressible_ctype(ctype: const u8[:]) -> bool {
 
 // Reads optional graceful-drain readiness grace window in ms (default 150 ms so `/readyz` serves 503).
 fn drain_grace_ns() -> i64 {
-    var ev: u8[>..] = [];
-    if env("GOOSE_DRAIN_GRACE_MS", ev) && ev.len > 0 {
-        let v, pok = parse_int(ev[..]);
-        if pok && v >= 0 && v <= 5000 { return v * 1000000; }
-    }
-    return 150000000;
+    return env_i64_or("GOOSE_DRAIN_GRACE_MS", 150, 0, 5000) * 1000000;
 }
 
 // Fast-path response for static responses (pre-baked verbatim HTTP/1.1 bytes + H2 fallback).
@@ -191,7 +547,7 @@ fn send_raw_or_h2(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                   status: i64, ctype: const u8[:], body: const u8[:]) {
     if ctx.is_h2 {
         http::abort_response(port);
-        h2_reply(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, body);
+        h2_reply_ctx(ctx, w, status, ctype, body);
         return;
     }
     http::send_response_raw(port, w, if ctx.keep_alive { raw_ka } else { raw_cl });
@@ -211,7 +567,7 @@ fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     let payload = if enc != http::ENC_NONE { ctx.gz_buf[..] } else { body };
     if ctx.is_h2 {
         http::abort_response(port);
-        h2_reply(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, payload, enc, ctx.gfork_lsn);
+        h2_reply_ctx(ctx, w, status, ctype, payload, enc);
         return;
     }
     if enc != http::ENC_NONE || ctx.gfork_lsn > 0 {
@@ -261,7 +617,7 @@ fn send_streamed<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     if ctx.is_h2 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
         ctx.h2_body.clear();
         F(ctx.h2_body);
-        send_bytes(ctx, port, w, status, ctype, ctx.h2_body[..]);
+        send_staged_h2_body(ctx, port, w, status, ctype);
         return;
     }
     let bp = http::begin_response(port, w, status, ctype, ctx.keep_alive);
@@ -278,7 +634,11 @@ fn send_datastar(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&, next_c
         http::h2_write_frame(w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS, ctx.h2_sid, ctx.h2_hblk);
         ctx.h2_body.clear();
         sse::datastar_write_dragrace_stream(ctx.h2_body, next_count, false);
-        http::h2_write_frame(w, http::H2_DATA, http::H2_FLAG_END_STREAM, ctx.h2_sid, ctx.h2_body[..]);
+        if ctx.h2_flow_on {
+            ctx.h2_has_body = true;
+        } else {
+            h2_write_data_frames(w, ctx.h2_sid, ctx.h2_body[..]);
+        }
         return;
     }
     let sp = http::start_sse_response(port, w);
@@ -289,8 +649,9 @@ fn send_datastar(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&, next_c
 // Submits a non-blocking SQLite WAL group-commit write with `eventfd` worker wakeup.
 fn submit_write3(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                  sql: const u8[:], p1: const u8[:], p2: const u8[:], p3: const u8[:]) -> bool {
-    if ctx.writer_tid < 0 {
-        send_bytes(ctx, port, w, 503, "text/plain", "busy");
+    if ctx.writer_tid < 0 || ctx.pending_wr.count >= MAX_PENDING_WR {
+        http::abort_response(port);
+        send_503_retry_after(ctx, w, 1, "busy");
         return false;
     }
     ctx.next_seq += 1;
@@ -306,15 +667,41 @@ fn submit_write3(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     });
     if sent {
         ctx.pending_wr.insert(tag, PendingWrite {
-            fd:         ctx.conn_fd, sidx: ctx.conn_sidx, gen: ctx.conn_gen,
-            keep_alive: ctx.keep_alive, is_h2: ctx.is_h2, h2_sid: ctx.h2_sid,
+            fd:            ctx.conn_fd, sidx: ctx.conn_sidx, gen: ctx.conn_gen,
+            keep_alive:    ctx.keep_alive, is_h2: ctx.is_h2, h2_sid: ctx.h2_sid,
+            shed_tracked:  ctx.shed_tracked, shed_admit_ns: ctx.shed_admit_ns,
         });
         http::abort_response(port);
         ctx.paused = true;
         return true;
     }
-    send_bytes(ctx, port, w, 503, "text/plain", "busy");
+    http::abort_response(port);
+    send_503_retry_after(ctx, w, 1, "busy");
     return false;
+}
+
+// Shared handler dispatch with optional CoDel+Gradient2 load shedding (`shed_on = false` -> 0 overhead).
+// When `ctx.paused == true` (async DB write), completion is deferred to the `WriteAck` drain path!
+fn dispatch_with_shedder<F>(ctx: Ctx&, shed_on: bool, shedder: ilp::LoadShedder&, path: const u8[:]) {
+    ctx.shed_tracked = false;
+    ctx.shed_admit_ns = 0;
+    if !shed_on {
+        F(ctx);
+        return;
+    }
+    if !ilp::shedder_try_admit(shedder, path) {
+        send_503_retry_after(ctx, ctx.wbuf, 1, "overloaded");
+        return;
+    }
+    let tracked = !ilp::shedder_is_exempt(path);
+    let t0: i64 = if tracked { clock_ns() } else { 0 };
+    ctx.shed_tracked = tracked;
+    ctx.shed_admit_ns = t0;
+    F(ctx);
+    if tracked && !ctx.paused {
+        let t1 = clock_ns();
+        ilp::shedder_finish(shedder, t1 - t0, t1);
+    }
 }
 
 // ============================================================================
@@ -428,7 +815,7 @@ fn send_streamed_query<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]
             var q = Query { st: st, buf: ctx.scratch };
             F(ctx.h2_body, q);
         }
-        send_bytes(ctx, port, w, status, ctype, ctx.h2_body[..]);
+        send_staged_h2_body(ctx, port, w, status, ctype);
         return;
     }
     let bp = http::begin_response(port, w, status, ctype, ctx.keep_alive);
@@ -478,16 +865,16 @@ trusted fn db_write(r: linear Ctx&, sql: const u8[:], p1: const u8[:], p2: const
 }
 
 struct ServerCfg {
-    port:       i64  = 8080,
-    workers:    i64  = 1,
-    db_engine:  i64  = 0, // 0 = sqlite, 1 = gfork, 2 = shadow
-    allow_quit: bool = false,
-    use_db:     bool = false,
-    enable_gz:  bool = false,
-    host:       u8[] = "127.0.0.1",
-    db_path:    u8[] = "",
-    tls_cert:   u8[] = "",
-    tls_key:    u8[] = "",
+    port:              i64  = 8080,
+    workers:           i64  = 1,
+    db_engine:         i64  = 0, // 0 = sqlite, 1 = gfork, 2 = shadow
+    allow_quit:        bool = false,
+    use_db:            bool = false,
+    enable_gz:         bool = false,
+    host:              u8[] = "127.0.0.1",
+    db_path:           u8[] = "",
+    tls_cert:          u8[] = "",
+    tls_key:           u8[] = "",
 }
 
 pure fn parse_db_engine(s: const u8[:]) -> i64, bool {
@@ -606,7 +993,8 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
 #hot
 fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i64,
                                             writer_tid: i64, db_path: const u8[:], use_db: bool,
-                                            allow_quit: bool, db_engine: i64 = 0) {
+                                            allow_quit: bool, db_engine: i64 = 0,
+                                            slowloris_override_sec: i64 = 0) {
     var ctx = Ctx {
         wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid, db_engine: db_engine,
         next_seq: 1000 + wid * 1000000, enable_gz: GZ, allow_quit: allow_quit, ..
@@ -623,6 +1011,14 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     let rx_bufs = if TARGET_OS == "windows" { 1024 } else { 512 };
     let ring = io_ring::ring_new(1024, rx_bufs, 8192);
     assert(ring > 0);
+    let tx_cap = env_i64_or("GOOSE_TX_CAP", 262144, 4096, 67108864);
+    let _ = io_ring::set_tx_cap(ring, tx_cap);
+    let slowloris_sec = (if slowloris_override_sec > 0 { slowloris_override_sec }
+                         else { env_i64_or("GOOSE_SLOWLORIS_SEC", SLOWLORIS_TIMEOUT_SEC as i64, 1, 3600) }) as! u32;
+    let idle_sec = env_i64_or("GOOSE_IDLE_SEC", IDLE_TIMEOUT_SEC as i64, 1, 86400) as! u32;
+    let max_conc = env_i64_or("GOOSE_MAX_CONCURRENCY", 0, 0, 100000);
+    let shed_on = max_conc > 0;
+    var shedder = ilp::shedder_new(max(1, max_conc / 16), max(1, max_conc));
     ctx.wake_evfd = io_ring::wake_fd(ring);
 
     var lfd:     i64     = -1;
@@ -642,7 +1038,8 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
 
     var slots: ConnSlot[>..] = [];
     var rem_pool = bitmap_pool<RemBuf> {};
-    var hpack_pool = bitmap_pool<http::HpackTable> {};
+    var h2_pool = bitmap_pool<H2ConnState> {};
+    var h2fb_pool = bitmap_pool<H2FlowBuf> {};
     var h2d_pool = bitmap_pool<H2StreamReq> {};
     var ev_kinds: i64[>..] = [];
     var ev_slots: i64[>..] = [];
@@ -653,6 +1050,9 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     var running = true;
     var drain_deadline_ns: i64 = 0;
     var drain_grace_until_ns: i64 = 0;
+    let boot_ns: i64 = clock_ns();
+    var now_sec: u32 = 1;
+    var last_sweep_sec: u32 = 1;
 
     fn release_aux(sidx: i64) {
         if sidx < 0 || sidx >= slots.len { return; }
@@ -664,7 +1064,8 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         }
         let hi = slots[sidx].h2_idx as i64;
         if hi >= 0 {
-            bp_free(hpack_pool, hi);
+            h2_flow_release(h2_pool.items[hi].flow, h2fb_pool);
+            bp_free(h2_pool, hi);
             slots[sidx].h2_idx = -1;
         }
         let di = slots[sidx].h2_d_idx as i64;
@@ -709,9 +1110,12 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         }
     }
 
-    fn dispatch_h2_inline(sidx: i64, sid: u32, accept_enc: u8) {
+    fn dispatch_h2_inline(sidx: i64, sid: u32, accept_enc: u8) -> bool {
+        let hi = slots[sidx].h2_idx as i64;
         ctx.is_h2 = true;
         ctx.h2_from_buf = false;
+        ctx.h2_flow_on = true;
+        ctx.h2_has_body = false;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
         ctx.accept_enc = accept_enc;
@@ -722,15 +1126,26 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.conn_gen = slots[sidx].gen;
         ctx.close_after = false;
         ctx.paused = false;
-        F(ctx);
+        let p = ctx_path(ctx);
+        dispatch_with_shedder(ctx, shed_on, shedder, p) { c => F(c); };
+        ctx.h2_flow_on = false;
+        var flow_ok = true;
+        if ctx.h2_has_body {
+            flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);
+            ctx.h2_has_body = false;
+        }
         if ctx.paused { slots[sidx].in_flight += 1; }
         if ctx.quit_req { running = false; }
+        return flow_ok;
     }
 
     fn dispatch_h2_buffered(sidx: i64, sid: u32, meth: const u8[:], path: const u8[:],
-                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_enc: u8) {
+                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_enc: u8) -> bool {
+        let hi = slots[sidx].h2_idx as i64;
         ctx.is_h2 = true;
         ctx.h2_from_buf = true;
+        ctx.h2_flow_on = true;
+        ctx.h2_has_body = false;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
         ctx.accept_enc = accept_enc;
@@ -746,9 +1161,16 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_in_query.clear(); ctx.h2_in_query.append(query);
         ctx.h2_in_auth.clear(); ctx.h2_in_auth.append(auth);
         ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
-        F(ctx);
+        dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
+        ctx.h2_flow_on = false;
+        var flow_ok = true;
+        if ctx.h2_has_body {
+            flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);
+            ctx.h2_has_body = false;
+        }
         if ctx.paused { slots[sidx].in_flight += 1; }
         if ctx.quit_req { running = false; }
+        return flow_ok;
     }
 
     fn process_h2(sidx: i64) -> i64 {
@@ -767,8 +1189,18 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             if total == 0 { break; }
             if total < 0 { return -1; }
             let payload = ctx.rbuf[pos + 9..pos + total];
-            if fh.ftype == http::H2_SETTINGS && (fh.flags & http::H2_FLAG_ACK) == 0 {
-                http::h2_write_frame(ctx.wbuf, http::H2_SETTINGS, http::H2_FLAG_ACK, 0, "");
+            if fh.ftype == http::H2_SETTINGS {
+                if fh.stream_id != 0 { return -1; }
+                if (fh.flags & http::H2_FLAG_ACK) != 0 {
+                    if payload.len != 0 { return -1; }
+                } else {
+                    if !h2_apply_settings(h2_pool.items[hi].flow, payload) { return -1; }
+                    http::h2_write_frame(ctx.wbuf, http::H2_SETTINGS, http::H2_FLAG_ACK, 0, "");
+                    h2_drain_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, now_sec);
+                }
+            } else if fh.ftype == http::H2_WINDOW_UPDATE {
+                if !h2_apply_window_update(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id, payload) { return -1; }
+                h2_drain_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, now_sec);
             } else if fh.ftype == http::H2_PING && (fh.flags & http::H2_FLAG_ACK) == 0 {
                 if fh.stream_id != 0 || payload.len != 8 { return -1; }
                 http::h2_write_frame(ctx.wbuf, http::H2_PING, http::H2_FLAG_ACK, 0, payload);
@@ -783,9 +1215,9 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 }
                 if (fh.flags & http::H2_FLAG_PRIORITY) != 0 { hdr_off += 5; }
                 if hdr_off > hdr_end { return -1; }
-                if !http::hpack_decode_req(hpack_pool.items[hi], payload[hdr_off..hdr_end], ctx.h2_req) { return -1; }
+                if !http::hpack_decode_req(h2_pool.items[hi].hpack, payload[hdr_off..hdr_end], ctx.h2_req) { return -1; }
                 if (fh.flags & http::H2_FLAG_END_STREAM) != 0 {
-                    dispatch_h2_inline(sidx, fh.stream_id, ctx.h2_req.accept_enc);
+                    if !dispatch_h2_inline(sidx, fh.stream_id, ctx.h2_req.accept_enc) { return -1; }
                 } else {
                     let meth = http::h2_req_method(ctx.h2_req);
                     let path = http::h2_req_path(ctx.h2_req);
@@ -809,6 +1241,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     if auth.len > 0 { copy_from(h2d_pool.items[di].auth[0..auth.len], auth); }
                 }
             } else if fh.ftype == http::H2_RST_STREAM && fh.stream_id != 0 {
+                h2_flow_rst_stream(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id);
                 let di = slots[sidx].h2_d_idx as i64;
                 if di >= 0 && h2d_pool.items[di].sid == fh.stream_id {
                     bp_free(h2d_pool, di);
@@ -845,14 +1278,15 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         let al = h2d_pool.items[di].auth_len as i64;
                         let bl = h2d_pool.items[di].body_len as i64;
                         let aenc = h2d_pool.items[di].accept_enc;
-                        dispatch_h2_buffered(sidx, fh.stream_id,
-                                             h2d_pool.items[di].method[0..ml],
-                                             h2d_pool.items[di].path[0..pl],
-                                             h2d_pool.items[di].query[0..ql],
-                                             h2d_pool.items[di].auth[0..al],
-                                             h2d_pool.items[di].body[0..bl], aenc);
+                        let ok_f = dispatch_h2_buffered(sidx, fh.stream_id,
+                                                        h2d_pool.items[di].method[0..ml],
+                                                        h2d_pool.items[di].path[0..pl],
+                                                        h2d_pool.items[di].query[0..ql],
+                                                        h2d_pool.items[di].auth[0..al],
+                                                        h2d_pool.items[di].body[0..bl], aenc);
                         bp_free(h2d_pool, di);
                         slots[sidx].h2_d_idx = -1;
+                        if !ok_f { return -1; }
                     }
                 }
             }
@@ -892,7 +1326,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             ctx.p_off = off + req.path_off;   ctx.p_len = req.path_len;
             ctx.q_off = off + req.query_off;  ctx.q_len = req.query_len;
             ctx.b_off = off + req.body_off;   ctx.b_len = req.body_len;
-            F(ctx);
+            dispatch_with_shedder(ctx, shed_on, shedder, ctx_path(ctx)) { c => F(c); };
             if ctx.paused {
                 slots[sidx].in_flight += 1;
                 pause_pipeline = true;
@@ -902,6 +1336,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             off += consumed;
             if should_close || pause_pipeline { break; }
         }
+        if off > 0 { slots[sidx].last_rx_sec = now_sec; }
         if !should_close && off < ctx.rbuf.len && !stash_rem(sidx, ctx.rbuf[off..]) {
             should_close = true;
         }
@@ -950,7 +1385,13 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     let ka = pw.keep_alive;
                     let is_h2 = pw.is_h2;
                     let h2_sid = pw.h2_sid;
+                    let s_tr = pw.shed_tracked;
+                    let s_ns = pw.shed_admit_ns;
                     let _ = ctx.pending_wr.remove(ack.tag);
+                    if s_tr {
+                        let t1 = clock_ns();
+                        ilp::shedder_finish(shedder, t1 - s_ns, t1);
+                    }
                     if cidx >= 0 && cidx < slots.len &&
                        slots[cidx].fd >= 0 && slots[cidx].gen == target_gen {
                         if slots[cidx].in_flight > 0 { slots[cidx].in_flight -= 1; }
@@ -959,8 +1400,17 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         if is_h2 {
                             ctx.scratch.clear();
                             format(ctx.scratch, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
-                            h2_reply(ctx.wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch[..]);
-                            let _ = io_ring::submit_send(ring, cidx, target_gen, ctx.wbuf[..]);
+                            let hi = slots[cidx].h2_idx as i64;
+                            if hi >= 0 {
+                                h2_write_resp_headers(ctx.wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch.len);
+                                if !h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, h2_sid, ctx.scratch[..], now_sec) ||
+                                   !io_ring::submit_send(ring, cidx, target_gen, ctx.wbuf[..]) {
+                                    close_conn(cidx, target_gen);
+                                }
+                            } else {
+                                h2_reply(ctx.wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch[..]);
+                                if !io_ring::submit_send(ring, cidx, target_gen, ctx.wbuf[..]) { close_conn(cidx, target_gen); }
+                            }
                         } else {
                             let bp = http::begin_response(http::open_response(cidx), ctx.wbuf, st_code, "application/json", ka);
                             format(ctx.wbuf, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
@@ -969,8 +1419,9 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                                 release_aux(cidx);
                                 let _ = io_ring::submit_send_close(ring, cidx, target_gen, ctx.wbuf[..]);
                             } else {
-                                let _ = io_ring::submit_send(ring, cidx, target_gen, ctx.wbuf[..]);
-                                if slots[cidx].in_flight == 0 && slots[cidx].rem_idx >= 0 {
+                                if !io_ring::submit_send(ring, cidx, target_gen, ctx.wbuf[..]) {
+                                    close_conn(cidx, target_gen);
+                                } else if slots[cidx].in_flight == 0 && slots[cidx].rem_idx >= 0 {
                                     ctx.rbuf.clear();
                                     take_rem(cidx);
                                     if ctx.rbuf.len > 0 { process_h1_proactor(cidx, target_gen); }
@@ -985,6 +1436,19 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         // On Linux, `writer_actor` wakes `eventfd` directly; on Windows/macOS, 0ms poll avoids the 15.6ms timer tick.
         let poll_ms: i64 = if ctx.pending_wr.count > 0 && ctx.wake_evfd < 0 { 0 } else { 100 };
         let nev = io_ring::wait(ring, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, poll_ms);
+        let elapsed_s = (clock_ns() - boot_ns) / 1000000000;
+        now_sec = (if elapsed_s >= 0 { elapsed_s + 1 } else { 1 }) as! u32;
+        if now_sec != last_sweep_sec {
+            last_sweep_sec = now_sec;
+            for si in 0..slots.len {
+                if slots[si].fd < 0 { continue; }
+                let hi = slots[si].h2_idx as i64;
+                let h2_st: u32 = if hi >= 0 { h2_pool.items[hi].flow.stalled_sec } else { 0 };
+                if should_evict_conn(slots[si], h2_st, now_sec, slowloris_sec, idle_sec) {
+                    close_conn(si, slots[si].gen);
+                }
+            }
+        }
         for ei in 0..nev {
             let k = ev_kinds[ei];
             let sidx = ev_slots[ei];
@@ -1010,7 +1474,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     slots[sidx].seen_data = true;
                     if ctx.rbuf[0..4] == "PRI " {
                         slots[sidx].is_h2 = true;
-                        slots[sidx].h2_idx = bp_alloc(hpack_pool, http::HpackTable { .. }) as! i32;
+                        slots[sidx].h2_idx = bp_alloc(h2_pool, H2ConnState { .. }) as! i32;
                     }
                 }
                 if slots[sidx].is_h2 {
@@ -1018,10 +1482,15 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     let h2_used = process_h2(sidx);
                     if h2_used < 0 || !stash_rem(sidx, ctx.rbuf[h2_used..]) {
                         close_conn(sidx, g);
-                    } else if ctx.wbuf.len > 0 {
-                        if !io_ring::submit_send_recv(ring, sidx, g, ctx.wbuf[..]) { close_conn(sidx, g); }
                     } else {
-                        if !io_ring::submit_recv(ring, sidx, g) { close_conn(sidx, g); }
+                        if h2_used > 0 && slots[sidx].h2_ready && slots[sidx].h2_d_idx < 0 {
+                            slots[sidx].last_rx_sec = now_sec;
+                        }
+                        if ctx.wbuf.len > 0 {
+                            if !io_ring::submit_send_recv(ring, sidx, g, ctx.wbuf[..]) { close_conn(sidx, g); }
+                        } else {
+                            if !io_ring::submit_recv(ring, sidx, g) { close_conn(sidx, g); }
+                        }
                     }
                 } else {
                     process_h1_proactor(sidx, g);
@@ -1032,7 +1501,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 } else if slots[sidx].fd >= 0 {
                     release_aux(sidx);
                 }
-                slots[sidx] = ConnSlot { fd: sidx, gen: g, tls_ready: true, .. };
+                slots[sidx] = ConnSlot { fd: sidx, gen: g, last_rx_sec: now_sec, tls_ready: true, .. };
             } else if k == io_ring::EV_CLOSE {
                 if sidx >= 0 && sidx < slots.len && slots[sidx].gen == g {
                     release_aux(sidx);
@@ -1070,7 +1539,7 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
 #cold
 fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i64, writer_tid: i64,
                        db_path: const u8[:], use_db: bool, allow_quit: bool, enable_gz: bool,
-                       tls_ctx: i64, db_engine: i64 = 0) {
+                       tls_ctx: i64, db_engine: i64 = 0, slowloris_override_sec: i64 = 0) {
     var ctx = Ctx {
         wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid, db_engine: db_engine,
         next_seq: 1000 + wid * 1000000, enable_gz: enable_gz, allow_quit: allow_quit, ..
@@ -1105,7 +1574,8 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     var pool = bitmap_pool<ConnSlot> {};
     var rem_pool = bitmap_pool<RemBuf> {};
     var tx_pool = bitmap_pool<TxBuf> {};
-    var hpack_pool = bitmap_pool<http::HpackTable> {};
+    var h2_pool = bitmap_pool<H2ConnState> {};
+    var h2fb_pool = bitmap_pool<H2FlowBuf> {};
     var h2d_pool = bitmap_pool<H2StreamReq> {};
     var fds:   i64[>..] = [];
     var slots: i64[>..] = [];
@@ -1115,6 +1585,16 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     var running = true;
     var drain_deadline_ns: i64 = 0;
     var drain_grace_until_ns: i64 = 0;
+    let tx_cap = env_i64_or("GOOSE_TX_CAP", 262144, 4096, 262144);
+    let slowloris_sec = (if slowloris_override_sec > 0 { slowloris_override_sec }
+                         else { env_i64_or("GOOSE_SLOWLORIS_SEC", SLOWLORIS_TIMEOUT_SEC as i64, 1, 3600) }) as! u32;
+    let idle_sec = env_i64_or("GOOSE_IDLE_SEC", IDLE_TIMEOUT_SEC as i64, 1, 86400) as! u32;
+    let max_conc = env_i64_or("GOOSE_MAX_CONCURRENCY", 0, 0, 100000);
+    let shed_on = max_conc > 0;
+    var shedder = ilp::shedder_new(max(1, max_conc / 16), max(1, max_conc));
+    let boot_ns: i64 = clock_ns();
+    var now_sec: u32 = 1;
+    var last_sweep_sec: u32 = 1;
 
     fn close_slot(sidx: i64) {
         if sidx < 0 || sidx >= pool.items.len { return; }
@@ -1140,7 +1620,8 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         }
         let hi = pool.items[sidx].h2_idx as i64;
         if hi >= 0 {
-            bp_free(hpack_pool, hi);
+            h2_flow_release(h2_pool.items[hi].flow, h2fb_pool);
+            bp_free(h2_pool, hi);
             pool.items[sidx].h2_idx = -1;
         }
         let di = pool.items[sidx].h2_d_idx as i64;
@@ -1203,7 +1684,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                 return true;
             }
             let rem_len = data.len - off;
-            if rem_len > 32768 { close_slot(sidx); return false; }
+            if rem_len > tx_cap { close_slot(sidx); return false; }
             let ti = bp_alloc(tx_pool, TxBuf { .. });
             copy_from(tx_pool.items[ti].buf[0..rem_len], data[off..]);
             tx_pool.items[ti].off = 0;
@@ -1218,8 +1699,8 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         let cur_off = tx_pool.items[ti].off;
         let cur_len = tx_pool.items[ti].len;
         let used = cur_len - cur_off;
-        if used + data.len > 32768 { close_slot(sidx); return false; }
-        if cur_off > 0 && cur_len + data.len > 32768 {
+        if used + data.len > tx_cap { close_slot(sidx); return false; }
+        if cur_off > 0 && cur_len + data.len > tx_cap {
             for k in 0..used { tx_pool.items[ti].buf[k] = tx_pool.items[ti].buf[cur_off + k]; }
             tx_pool.items[ti].off = 0;
             tx_pool.items[ti].len = used;
@@ -1259,9 +1740,12 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         if want_close { close_slot(sidx); }
     }
 
-    fn dispatch_h2_inline(sidx: i64, sid: u32, accept_enc: u8) {
+    fn dispatch_h2_inline(sidx: i64, sid: u32, accept_enc: u8) -> bool {
+        let hi = pool.items[sidx].h2_idx as i64;
         ctx.is_h2 = true;
         ctx.h2_from_buf = false;
+        ctx.h2_flow_on = true;
+        ctx.h2_has_body = false;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
         ctx.accept_enc = accept_enc;
@@ -1272,15 +1756,26 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         ctx.conn_gen = pool.items[sidx].gen;
         ctx.close_after = false;
         ctx.paused = false;
-        F(ctx);
+        let p = ctx_path(ctx);
+        dispatch_with_shedder(ctx, shed_on, shedder, p) { c => F(c); };
+        ctx.h2_flow_on = false;
+        var flow_ok = true;
+        if ctx.h2_has_body {
+            flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);
+            ctx.h2_has_body = false;
+        }
         if ctx.paused { pool.items[sidx].in_flight += 1; }
         if ctx.quit_req { running = false; }
+        return flow_ok;
     }
 
     fn dispatch_h2_buffered(sidx: i64, sid: u32, meth: const u8[:], path: const u8[:],
-                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_enc: u8) {
+                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_enc: u8) -> bool {
+        let hi = pool.items[sidx].h2_idx as i64;
         ctx.is_h2 = true;
         ctx.h2_from_buf = true;
+        ctx.h2_flow_on = true;
+        ctx.h2_has_body = false;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
         ctx.accept_enc = accept_enc;
@@ -1296,9 +1791,16 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         ctx.h2_in_query.clear(); ctx.h2_in_query.append(query);
         ctx.h2_in_auth.clear(); ctx.h2_in_auth.append(auth);
         ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
-        F(ctx);
+        dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
+        ctx.h2_flow_on = false;
+        var flow_ok = true;
+        if ctx.h2_has_body {
+            flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);
+            ctx.h2_has_body = false;
+        }
         if ctx.paused { pool.items[sidx].in_flight += 1; }
         if ctx.quit_req { running = false; }
+        return flow_ok;
     }
 
     fn process_h2(sidx: i64) -> i64 {
@@ -1317,8 +1819,18 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             if total == 0 { break; }
             if total < 0 { return -1; }
             let payload = ctx.rbuf[pos + 9..pos + total];
-            if fh.ftype == http::H2_SETTINGS && (fh.flags & http::H2_FLAG_ACK) == 0 {
-                http::h2_write_frame(ctx.wbuf, http::H2_SETTINGS, http::H2_FLAG_ACK, 0, "");
+            if fh.ftype == http::H2_SETTINGS {
+                if fh.stream_id != 0 { return -1; }
+                if (fh.flags & http::H2_FLAG_ACK) != 0 {
+                    if payload.len != 0 { return -1; }
+                } else {
+                    if !h2_apply_settings(h2_pool.items[hi].flow, payload) { return -1; }
+                    http::h2_write_frame(ctx.wbuf, http::H2_SETTINGS, http::H2_FLAG_ACK, 0, "");
+                    h2_drain_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, now_sec);
+                }
+            } else if fh.ftype == http::H2_WINDOW_UPDATE {
+                if !h2_apply_window_update(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id, payload) { return -1; }
+                h2_drain_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, now_sec);
             } else if fh.ftype == http::H2_PING && (fh.flags & http::H2_FLAG_ACK) == 0 {
                 if fh.stream_id != 0 || payload.len != 8 { return -1; }
                 http::h2_write_frame(ctx.wbuf, http::H2_PING, http::H2_FLAG_ACK, 0, payload);
@@ -1333,9 +1845,9 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                 }
                 if (fh.flags & http::H2_FLAG_PRIORITY) != 0 { hdr_off += 5; }
                 if hdr_off > hdr_end { return -1; }
-                if !http::hpack_decode_req(hpack_pool.items[hi], payload[hdr_off..hdr_end], ctx.h2_req) { return -1; }
+                if !http::hpack_decode_req(h2_pool.items[hi].hpack, payload[hdr_off..hdr_end], ctx.h2_req) { return -1; }
                 if (fh.flags & http::H2_FLAG_END_STREAM) != 0 {
-                    dispatch_h2_inline(sidx, fh.stream_id, ctx.h2_req.accept_enc);
+                    if !dispatch_h2_inline(sidx, fh.stream_id, ctx.h2_req.accept_enc) { return -1; }
                 } else {
                     let meth = http::h2_req_method(ctx.h2_req);
                     let path = http::h2_req_path(ctx.h2_req);
@@ -1360,6 +1872,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     if auth.len > 0 { copy_from(h2d_pool.items[di].auth[0..auth.len], auth); }
                 }
             } else if fh.ftype == http::H2_RST_STREAM && fh.stream_id != 0 {
+                h2_flow_rst_stream(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id);
                 let di = pool.items[sidx].h2_d_idx as i64;
                 if di >= 0 && h2d_pool.items[di].sid == fh.stream_id {
                     bp_free(h2d_pool, di);
@@ -1398,14 +1911,15 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                         let al = h2d_pool.items[di].auth_len as i64;
                         let bl = h2d_pool.items[di].body_len as i64;
                         let aenc = h2d_pool.items[di].accept_enc;
-                        dispatch_h2_buffered(sidx, fh.stream_id,
-                                             h2d_pool.items[di].method[0..ml],
-                                             h2d_pool.items[di].path[0..pl],
-                                             h2d_pool.items[di].query[0..ql],
-                                             h2d_pool.items[di].auth[0..al],
-                                             h2d_pool.items[di].body[0..bl], aenc);
+                        let ok_f = dispatch_h2_buffered(sidx, fh.stream_id,
+                                                        h2d_pool.items[di].method[0..ml],
+                                                        h2d_pool.items[di].path[0..pl],
+                                                        h2d_pool.items[di].query[0..ql],
+                                                        h2d_pool.items[di].auth[0..al],
+                                                        h2d_pool.items[di].body[0..bl], aenc);
                         bp_free(h2d_pool, di);
                         pool.items[sidx].h2_d_idx = -1;
+                        if !ok_f { return -1; }
                     }
                 }
             }
@@ -1445,7 +1959,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             ctx.p_off = off + req.path_off;   ctx.p_len = req.path_len;
             ctx.q_off = off + req.query_off;  ctx.q_len = req.query_len;
             ctx.b_off = off + req.body_off;   ctx.b_len = req.body_len;
-            F(ctx);
+            dispatch_with_shedder(ctx, shed_on, shedder, ctx_path(ctx)) { c => F(c); };
             if ctx.paused {
                 pool.items[sidx].in_flight += 1;
                 pause_pipeline = true;
@@ -1455,6 +1969,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             off += consumed;
             if should_close || pause_pipeline { break; }
         }
+        if off > 0 { pool.items[sidx].last_rx_sec = now_sec; }
         if !should_close && off < ctx.rbuf.len && !stash_rem(sidx, ctx.rbuf[off..]) {
             should_close = true;
         }
@@ -1472,10 +1987,11 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         let _ = http_io::set_write(lp, fd, sidx, false);
         if hs == 0 { return false; }
         pool.items[sidx].tls_ready = true;
+        pool.items[sidx].last_rx_sec = now_sec;
         if http_io::tls_alpn_is_h2(ssl) != 0 {
             pool.items[sidx].is_h2 = true;
             pool.items[sidx].seen_data = true;
-            pool.items[sidx].h2_idx = bp_alloc(hpack_pool, http::HpackTable { .. }) as! i32;
+            pool.items[sidx].h2_idx = bp_alloc(h2_pool, H2ConnState { .. }) as! i32;
         }
         return true;
     }
@@ -1505,7 +2021,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             pool.items[sidx].seen_data = true;
             if ctx.rbuf[0..4] == "PRI " {
                 pool.items[sidx].is_h2 = true;
-                pool.items[sidx].h2_idx = bp_alloc(hpack_pool, http::HpackTable { .. }) as! i32;
+                pool.items[sidx].h2_idx = bp_alloc(h2_pool, H2ConnState { .. }) as! i32;
             }
         }
         if pool.items[sidx].is_h2 {
@@ -1514,6 +2030,9 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             if h2_used < 0 || !stash_rem(sidx, ctx.rbuf[h2_used..]) {
                 close_slot(sidx);
             } else {
+                if h2_used > 0 && pool.items[sidx].h2_ready && pool.items[sidx].h2_d_idx < 0 {
+                    pool.items[sidx].last_rx_sec = now_sec;
+                }
                 let _ = flush_or_queue(sidx, ctx.wbuf[..], false);
             }
             return;
@@ -1554,7 +2073,13 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     let ka = pw.keep_alive;
                     let is_h2 = pw.is_h2;
                     let h2_sid = pw.h2_sid;
+                    let s_tr = pw.shed_tracked;
+                    let s_ns = pw.shed_admit_ns;
                     let _ = ctx.pending_wr.remove(ack.tag);
+                    if s_tr {
+                        let t1 = clock_ns();
+                        ilp::shedder_finish(shedder, t1 - s_ns, t1);
+                    }
                     if cidx >= 0 && cidx < pool.items.len &&
                        pool.items[cidx].fd == target_fd && pool.items[cidx].gen == target_gen {
                         if pool.items[cidx].in_flight > 0 { pool.items[cidx].in_flight -= 1; }
@@ -1563,8 +2088,18 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                         if is_h2 {
                             ctx.scratch.clear();
                             format(ctx.scratch, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
-                            h2_reply(ctx.wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch[..]);
-                            let _ = flush_or_queue(cidx, ctx.wbuf[..], false);
+                            let hi = pool.items[cidx].h2_idx as i64;
+                            if hi >= 0 {
+                                h2_write_resp_headers(ctx.wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch.len);
+                                if !h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, h2_sid, ctx.scratch[..], now_sec) {
+                                    close_slot(cidx);
+                                } else {
+                                    let _ = flush_or_queue(cidx, ctx.wbuf[..], false);
+                                }
+                            } else {
+                                h2_reply(ctx.wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch[..]);
+                                let _ = flush_or_queue(cidx, ctx.wbuf[..], false);
+                            }
                         } else {
                             let bp = http::begin_response(http::open_response(target_fd), ctx.wbuf, st_code, "application/json", ka);
                             format(ctx.wbuf, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
@@ -1584,6 +2119,19 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         // On Linux, `writer_actor` wakes `eventfd` directly — no busy-spin! On Windows, 0ms poll avoids the 15.6ms WSAPoll timer tick.
         let poll_ms: i64 = if ctx.pending_wr.count > 0 && ctx.wake_evfd < 0 { 0 } else { 100 };
         let nev = http_io::poll_slots(lp, fds, slots, kinds, poll_ms);
+        let elapsed_s = (clock_ns() - boot_ns) / 1000000000;
+        now_sec = (if elapsed_s >= 0 { elapsed_s + 1 } else { 1 }) as! u32;
+        if now_sec != last_sweep_sec {
+            last_sweep_sec = now_sec;
+            for si in 0..pool.items.len {
+                if pool.items[si].fd < 0 { continue; }
+                let hi = pool.items[si].h2_idx as i64;
+                let h2_st: u32 = if hi >= 0 { h2_pool.items[hi].flow.stalled_sec } else { 0 };
+                if should_evict_conn(pool.items[si], h2_st, now_sec, slowloris_sec, idle_sec) {
+                    close_slot(si);
+                }
+            }
+        }
         for ei in 0..nev {
             let fd = fds[ei];
             let sidx = slots[ei];
@@ -1600,7 +2148,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                         continue;
                     }
                     let nsidx = bp_alloc(pool, ConnSlot {
-                        fd: cfd, gen: g, tls_ssl: ssl, tls_ready: ssl == 0, ..
+                        fd: cfd, gen: g, tls_ssl: ssl, last_rx_sec: now_sec, tls_ready: ssl == 0, ..
                     });
                     if !http_io::attach_slot(lp, cfd, nsidx) {
                         close_slot(nsidx);

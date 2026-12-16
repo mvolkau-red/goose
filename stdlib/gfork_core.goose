@@ -434,12 +434,13 @@ fn decode_wal_frame(buf: const u8[:], expected_prev_crc: u32) -> DecodedWalFrame
 // ============================================================================
 
 struct CoreConfig {
-    wal_zone_bytes: i64 = DEFAULT_WAL_ZONE,
-    disk_cap_bytes: i64 = DEFAULT_DISK_CAP,
-    n_workers:      i64 = 4,
-    max_lag_lsn:    u64 = 256,
-    max_lag_ms:     u64 = 30000,
-    schema_ver:     u32 = 1,
+    wal_zone_bytes:          i64 = DEFAULT_WAL_ZONE,
+    disk_cap_bytes:          i64 = DEFAULT_DISK_CAP,
+    max_unflushed_wal_bytes: i64 = 0, // 0 = unlimited; >0 sheds writes when WAL exceeds watermark
+    n_workers:               i64 = 4,
+    max_lag_lsn:             u64 = 256,
+    max_lag_ms:              u64 = 30000,
+    schema_ver:              u32 = 1,
 }
 
 struct ByteSpan {
@@ -1167,7 +1168,12 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
         pages.append(cur_page[..]);
     }
 
-    if (c.wal_tail_off as i64) + pages.len > c.cfg.wal_zone_bytes {
+    let wal_cap = if c.cfg.max_unflushed_wal_bytes > 0 && c.cfg.max_unflushed_wal_bytes < c.cfg.wal_zone_bytes {
+        c.cfg.max_unflushed_wal_bytes
+    } else {
+        c.cfg.wal_zone_bytes
+    };
+    if pages.len > wal_cap - (c.wal_tail_off as i64) {
         c.w_arena.clear();
         return CommitResult { ok: false, .. };
     }
