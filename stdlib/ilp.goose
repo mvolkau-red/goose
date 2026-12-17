@@ -320,8 +320,18 @@ fn shedder_try_admit(s: LoadShedder&, path: const u8[:]) -> bool {
 }
 
 // Records completion of one admitted non-exempt request with measured `rtt_ns` at monotonic `now_ns`.
-fn shedder_finish(s: LoadShedder&, rtt_ns: i64, now_ns: i64) {
+// When `overloaded == true` (e.g. fast-fail 503 from downstream `MAX_PENDING_WR` or full WAL),
+// shrinks `limit` multiplicatively WITHOUT feeding the tiny fast-fail RTT into `short_rtt_ns`
+// (fixing the fast-fail overload-amplification bug where ~5 us rejects incremented `limit += 1`!).
+fn shedder_finish_status(s: LoadShedder&, rtt_ns: i64, now_ns: i64, overloaded: bool) {
     if s.in_flight > 0 { s.in_flight -= 1; }
+    if overloaded {
+        s.dropping = true;
+        let next_lim = (s.limit * 85) / 100;
+        let dec = if next_lim >= s.limit { s.limit - 1 } else { next_lim };
+        s.limit = max(s.min_limit, dec);
+        return;
+    }
     let rtt = if rtt_ns < 1000 { 1000 } else if rtt_ns > 60000000000 { 60000000000 } else { rtt_ns };
     if s.short_rtt_ns == 0 {
         s.short_rtt_ns = rtt;
@@ -360,6 +370,93 @@ fn shedder_finish(s: LoadShedder&, rtt_ns: i64, now_ns: i64) {
     if s.long_rtt_ns > s.short_rtt_ns {
         s.long_rtt_ns -= (s.long_rtt_ns - s.short_rtt_ns) / 16;
     }
+}
+
+fn shedder_finish(s: LoadShedder&, rtt_ns: i64, now_ns: i64) {
+    shedder_finish_status(s, rtt_ns, now_ns, false);
+}
+
+// ---- Track 37C-Perf-3B: Theory-of-Constraints Cross-Stage Drum-Buffer-Rope (`DbrRope`) ----
+// Links ingress admission directly to proportional Green/Yellow/Red (0..1000 permille) Drum
+// buffer penetration across WAL, S3 lag, `pending_wr`, `tx_pending`, and UMA DDR4 pressure.
+// Cost: ~1 ns acquire atomic load on a `#align(128)` `CachePadded<u64>` when enabled, 0% when off.
+// Health endpoints (`/healthz`, `/readyz`) are unconditionally exempt (`AG EF Accepting`).
+enum DbrZone { Green, Yellow, Red }
+
+const DBR_YELLOW_DEFAULT: i64 = 500; // 50.0% Drum buffer penetration
+const DBR_RED_DEFAULT:    i64 = 850; // 85.0% Drum buffer penetration
+
+struct DbrRope {
+    pressure:        CachePadded<u64> = CachePadded<u64> { val: 0 }, // 0..1000 permille
+    yellow_permille: i64              = DBR_YELLOW_DEFAULT,
+    red_permille:    i64              = DBR_RED_DEFAULT,
+}
+
+pure fn dbr_new(yellow_permille: i64 = DBR_YELLOW_DEFAULT,
+                red_permille: i64 = DBR_RED_DEFAULT) -> DbrRope {
+    let y = clamp(yellow_permille, 100, 950);
+    let r = clamp(red_permille, y + 50, 1000);
+    return DbrRope {
+        pressure:        CachePadded<u64> { val: 0 },
+        yellow_permille: y,
+        red_permille:    r,
+    };
+}
+
+// Computes bounded Drum stage penetration in permille (`0..1000`), overflow-safe for large byte caps.
+pure fn dbr_stage_permille(used: i64, cap: i64) -> i64 {
+    if used <= 0 { return 0; }
+    if cap <= 0 { return 1000; }
+    if used >= cap { return 1000; }
+    // Avoid `used * 1000` overflow when `used > i64_max / 1000`.
+    if used <= 9000000000000000 { return (used * 1000) / cap; }
+    return ((used / 1000) * 1000) / max(1, cap / 1000);
+}
+
+fn dbr_publish_permille(rope: DbrRope&, permille: i64) {
+    let cl = clamp(permille, 0, 1000) as u64;
+    atomic_detail::store_u64(rope.pressure.val, cl);
+}
+
+// Publishes the worst-case (maximum) Drum pressure across up to 5 downstream stages
+// (e.g., WAL, S3 replication lag, `pending_wr`, `tx_pending`, UMA DDR4 pressure).
+fn dbr_publish_max5(rope: DbrRope&, p0: i64, p1: i64, p2: i64, p3: i64, p4: i64) {
+    let m = max(max(max(p0, p1), max(p2, p3)), p4);
+    dbr_publish_permille(rope, m);
+}
+
+fn dbr_pressure_permille(rope: const DbrRope&) -> i64 {
+    return clamp(atomic_detail::load_u64(rope.pressure.val) as! i64, 0, 1000);
+}
+
+pure fn dbr_zone_of(permille: i64, yellow_permille: i64, red_permille: i64) -> DbrZone {
+    if permille >= red_permille { return DbrZone.Red; }
+    if permille >= yellow_permille { return DbrZone.Yellow; }
+    return DbrZone.Green;
+}
+
+fn dbr_zone(rope: const DbrRope&) -> DbrZone {
+    return dbr_zone_of(dbr_pressure_permille(rope), rope.yellow_permille, rope.red_permille);
+}
+
+// Evaluates proportional DBR Rope admission for a request on `path`.
+//   - Exempt (`/healthz`, `/readyz`): ALWAYS admitted.
+//   - Green (`< yellow_permille`): admit all.
+//   - Yellow (`[yellow, red)`): always admit `priority_hi`; proportionally shed normal traffic
+//     linearly from 0% shed at `yellow` to 100% shed at `red` using deterministic hash of `seq`.
+//   - Red (`>= red_permille`): shed all non-exempt traffic until Drum drains.
+fn dbr_admit(rope: const DbrRope&, path: const u8[:], priority_hi: bool, seq: u64) -> bool {
+    if shedder_is_exempt(path) { return true; }
+    let p = dbr_pressure_permille(rope);
+    let r = clamp(rope.red_permille, 0, 1000);
+    let y = clamp(rope.yellow_permille, 0, 1000);
+    // Fail-closed: check Red before Green so even raw misconfigured structs (`y >= r`) match `dbr_zone_of`!
+    if p >= r { return false; }
+    if p < y { return true; }
+    if priority_hi { return true; }
+    let drop_permille = dbr_stage_permille(p - y, r - y);
+    let bucket: i64 = (((seq * 2654435761) >> 22) % 1000) as i64;
+    return bucket >= drop_permille;
 }
 
 // ---- Stage 37C-Perf (Bucket D): Coroutine-Interleaved Prefetching (VLDB AMAC) ----

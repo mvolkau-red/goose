@@ -380,8 +380,9 @@ root struct Ctx {
     gfork_lsn:    u64                           = 0,
     close_after:   bool                          = false,
     paused:        bool                          = false,
-    shed_tracked:  bool                          = false,
-    shed_admit_ns: i64                           = 0,
+    shed_tracked:   bool                          = false,
+    shed_fast_fail: bool                          = false,
+    shed_admit_ns:  i64                           = 0,
     rbuf:         u8[>..]                       = [],
     wbuf:         u8[>..]                       = [],
     param0:       u8[>..]                       = [],
@@ -437,6 +438,7 @@ fn h2_write_data_frames(w: u8[>..]&, sid: u32, body: const u8[:]) {
 }
 
 fn send_503_retry_after(ctx: Ctx&, w: u8[>..]&, retry_after_sec: i64 = 1, msg: const u8[:] = "overloaded") {
+    ctx.shed_fast_fail = true;
     if ctx.is_h2 {
         ctx.h2_hblk.clear();
         http::hpack_encode_response(ctx.h2_hblk, 503, "text/plain", msg.len);
@@ -740,10 +742,16 @@ fn submit_write3(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     return false;
 }
 
+// Reports downstream write-queue Drum buffer penetration in permille (`0..1000`) for `ilp::DbrRope`.
+pure fn pending_wr_pressure_permille(ctx: const Ctx&) -> i64 {
+    return ilp::dbr_stage_permille(ctx.pending_wr.count, MAX_PENDING_WR);
+}
+
 // Shared handler dispatch with optional CoDel+Gradient2 load shedding (`shed_on = false` -> 0 overhead).
 // When `ctx.paused == true` (async DB write), completion is deferred to the `WriteAck` drain path!
 fn dispatch_with_shedder<F>(ctx: Ctx&, shed_on: bool, shedder: ilp::LoadShedder&, path: const u8[:]) {
     ctx.shed_tracked = false;
+    ctx.shed_fast_fail = false;
     ctx.shed_admit_ns = 0;
     if !shed_on {
         F(ctx);
@@ -760,7 +768,7 @@ fn dispatch_with_shedder<F>(ctx: Ctx&, shed_on: bool, shedder: ilp::LoadShedder&
     F(ctx);
     if tracked && !ctx.paused {
         let t1 = clock_ns();
-        ilp::shedder_finish(shedder, t1 - t0, t1);
+        ilp::shedder_finish_status(shedder, t1 - t0, t1, ctx.shed_fast_fail);
     }
 }
 

@@ -609,24 +609,32 @@ fn dudect_t_stat<F0: fn(), F1: fn()>(n_trials: i64 = 4000, warmup: i64 = 400) ->
 }
 
 // ---- Stage 37C-Perf: Adaptive `Bench` Harness (used by `#platform bench;` / `goose bench`) ----
+// Note: `bench_run` is a closed-loop throughput micro-oracle (use open-loop `oha`/`k6` for real p99.9!).
 struct Bench {
-    bytes:             i64  = 0,
-    min_ns:            f64  = 0.0,
-    p50_ns:            f64  = 0.0,
-    p99_ns:            f64  = 0.0,
-    gb_per_sec:        f64  = 0.0,
-    ipc:               f64  = 0.0,
-    cycles_per_byte:   f64  = 0.0,
-    insns_per_op:      f64  = 0.0,
-    bump_bytes_per_op: f64  = 0.0,
-    alloc_ops_per_op:  f64  = 0.0,
-    peak_bytes:        i64  = 0,
-    hw_pmu_ok:         bool = false,
-    batch_size:        i64  = 1,
-    epochs:            i64  = 0,
-    gpu_ms:            f64  = 0.0,
-    host_overhead_us:  f64  = 0.0,
-    pennycook_phi:     f64  = 0.0,
+    bytes:              i64  = 0,
+    min_ns:             f64  = 0.0,
+    p50_ns:             f64  = 0.0,
+    p99_ns:             f64  = 0.0,
+    gb_per_sec:         f64  = 0.0,
+    ipc:                f64  = 0.0,
+    cycles_per_byte:    f64  = 0.0,
+    cycles_per_op:      f64  = 0.0,
+    insns_per_op:       f64  = 0.0,
+    br_miss_per_ki:     f64  = 0.0,
+    llc_miss_per_ki:    f64  = 0.0,
+    minor_faults:       i64  = 0,
+    major_faults:       i64  = 0,
+    io_bytes_per_op:    f64  = 0.0,
+    io_syscalls_per_op: f64  = 0.0,
+    bump_bytes_per_op:  f64  = 0.0,
+    alloc_ops_per_op:   f64  = 0.0,
+    peak_bytes:         i64  = 0,
+    hw_pmu_ok:          bool = false,
+    batch_size:         i64  = 1,
+    epochs:             i64  = 0,
+    gpu_ms:             f64  = 0.0,
+    host_overhead_us:   f64  = 0.0,
+    pennycook_phi:      f64  = 0.0,
 }
 
 // Runs `F()` with adaptive batching targeting >= 100 us per timed epoch (eliminating timer
@@ -644,13 +652,26 @@ fn bench_run<F>(b: Bench&, min_epochs: i64 = 16, max_ms: i64 = 250) {
     }
     b.batch_size = batch;
 
-    // 2. Measure bump allocations over one clean batch (0 overhead unless `-DGS_ALLOC_PROF=1`).
+    // 2. Measure bump allocations & OS I/O over one clean batch (0 alloc overhead unless `-DGS_ALLOC_PROF=1`).
+    // Calibrate `proc_io_stats()` self-overhead once so Linux `/proc/self/io` reads never trigger false `IO_OFFCPU`!
+    let c0 = proc_io_stats();
+    let c1 = proc_io_stats();
+    let io_self = proc_io_delta(c0, c1);
+    let io0 = proc_io_stats();
     alloc_prof_reset();
     for _ in 0..batch { F(); }
     let tot_b = alloc_prof_bytes();
+    let tot_ops = alloc_prof_ops();
+    let io1 = proc_io_stats();
+    let iod_raw = proc_io_delta(io0, io1);
+    let iod = if io_self.ok { proc_io_delta(io_self, iod_raw) } else { iod_raw };
     b.bump_bytes_per_op = (tot_b as f64) / (batch as f64);
-    b.alloc_ops_per_op  = (alloc_prof_ops() as f64) / (batch as f64);
+    b.alloc_ops_per_op  = (tot_ops as f64) / (batch as f64);
     b.peak_bytes        = tot_b;
+    if iod.ok && (iod.syscr > 0 || iod.syscw > 0) {
+        b.io_bytes_per_op    = ((iod.rchar + iod.wchar) as f64) / (batch as f64);
+        b.io_syscalls_per_op = ((iod.syscr + iod.syscw) as f64) / (batch as f64);
+    }
 
     // 3. Collect timed epochs with a single reusable `PmuGroup` (0 per-epoch heap allocations so
     //    `@bench_zero_alloc` passes Axiom A3 `#assert !effects<F>().has(Alloc)`!).
@@ -688,6 +709,9 @@ fn bench_run<F>(b: Bench&, min_epochs: i64 = 16, max_ms: i64 = 250) {
     }
     b.epochs = ep;
     b.hw_pmu_ok = best.hw_pmu_ok;
+    b.minor_faults = best.minor_faults;
+    b.major_faults = best.major_faults;
+    if best.cycles > 0 { b.cycles_per_op = (best.cycles as f64) / (batch as f64); }
     if b.bytes > 0 {
         let total_b = (b.bytes as f64) * (batch as f64);
         if best.elapsed_ns > 0 { b.gb_per_sec = total_b / (best.elapsed_ns as f64); }
@@ -696,7 +720,174 @@ fn bench_run<F>(b: Bench&, min_epochs: i64 = 16, max_ms: i64 = 250) {
     if best.hw_pmu_ok && best.instructions > 0 {
         b.insns_per_op = (best.instructions as f64) / (batch as f64);
         if best.cycles > 0 { b.ipc = (best.instructions as f64) / (best.cycles as f64); }
+        let kinst = (best.instructions as f64) / 1000.0;
+        b.br_miss_per_ki = (best.branch_misses as f64) / kinst;
+        b.llc_miss_per_ki = (best.cache_misses as f64) / kinst;
     }
+}
+
+// ---- Track 37C-Perf-3B: 7-Class Roofline/PMU/IO/GPU Triage & Gunther USL Fit ----
+enum BottleneckClass { Compute, MemBw, LlcLat, Branch, Alloc, IoOffCpu, GpuOvh }
+
+pure fn bottleneck_name(c: BottleneckClass) -> const u8[:] {
+    return match c {
+        .Compute  => "COMPUTE",
+        .MemBw    => "MEM_BW",
+        .LlcLat   => "LLC_LAT",
+        .Branch   => "BRANCH",
+        .Alloc    => "ALLOC",
+        .IoOffCpu => "IO_OFFCPU",
+        .GpuOvh   => "GPU_OVH",
+    };
+}
+
+// Classifies a `Bench` measurement into one of 7 physical constraints for ToC / Roofline triage.
+pure fn triage_bottleneck(b: Bench, peak_mem_gbs: f64 = 30.0) -> BottleneckClass {
+    if b.gpu_ms > 0.0 && b.host_overhead_us > b.gpu_ms * 250.0 {
+        return BottleneckClass.GpuOvh;
+    }
+    if b.major_faults > 0 || b.io_syscalls_per_op >= 0.5 || b.io_bytes_per_op >= 512.0 {
+        return BottleneckClass.IoOffCpu;
+    }
+    if b.alloc_ops_per_op >= 1.0 || b.bump_bytes_per_op >= 256.0 {
+        return BottleneckClass.Alloc;
+    }
+    if b.hw_pmu_ok && b.br_miss_per_ki >= 5.0 {
+        return BottleneckClass.Branch;
+    }
+    if b.hw_pmu_ok && b.llc_miss_per_ki >= 5.0 {
+        return BottleneckClass.LlcLat;
+    }
+    if b.bytes > 0 && peak_mem_gbs > 0.0 && b.gb_per_sec >= peak_mem_gbs * 0.65 {
+        return BottleneckClass.MemBw;
+    }
+    if b.hw_pmu_ok && b.ipc > 0.0 && b.ipc < 0.8 && b.bytes > 0 {
+        return BottleneckClass.LlcLat;
+    }
+    return BottleneckClass.Compute;
+}
+
+struct UslFit {
+    alpha:      f64  = 0.0, // Contention / serialization fraction
+    beta:       f64  = 0.0, // Coherency / crosstalk quadratic drag (>0 => retrograde!)
+    t1:         f64  = 0.0, // Fitted 1-worker throughput
+    n_peak:     f64  = 0.0, // Predicted peak concurrency `sqrt((1 - alpha) / beta)` when beta > 0
+    r2:         f64  = 0.0, // Coefficient of determination on throughput T(N)
+    retrograde: bool = false,
+    ok:         bool = false,
+}
+
+// Fits Gunther's Universal Scalability Law `T(N) = T1 * N / (1 + alpha*(N-1) + beta*N*(N-1))`
+// via exact 3x3 scaled normal-equation least squares on `Y(N) = N / T(N) = c0 + c1*(N-1) + c2*N*(N-1)`.
+// Requires >= 3 distinct finite positive concurrency points `(N_i, T_i)` with finite `T_i > 0`.
+pure fn usl_fit(ns: const f64[:], ts: const f64[:]) -> UslFit {
+    let m = ns.len;
+    if m < 3 || ts.len != m { return UslFit {}; }
+    var d0: f64 = 0.0; var d1: f64 = 0.0; var d2: f64 = 0.0;
+    var ndist: i64 = 0;
+    var max_n: f64 = 0.0;
+    for i in 0..m {
+        let n = ns[i];
+        let t = ts[i];
+        if !(n > 0.0 && n - n == 0.0) || !(t > 0.0 && t - t == 0.0) { return UslFit {}; }
+        if n > max_n { max_n = n; }
+        if ndist == 0 { d0 = n; ndist = 1; }
+        else if ndist == 1 && n != d0 { d1 = n; ndist = 2; }
+        else if ndist == 2 && n != d0 && n != d1 { d2 = n; ndist = 3; }
+    }
+    let _ = d2;
+    if ndist < 3 || !(max_n > 0.0) { return UslFit {}; }
+    let inv_s = 1.0 / max_n;
+    let inv_s2 = inv_s * inv_s;
+    var aug: f64[12] = [0.0; 12];
+    for i in 0..m {
+        let n = ns[i];
+        let t = ts[i];
+        let x1: f64 = (n - 1.0) * inv_s;
+        let x2: f64 = n * (n - 1.0) * inv_s2;
+        let y:  f64 = n / t;
+        let xs: f64[3] = [1.0, x1, x2];
+        for r in 0..3 {
+            aug[r * 4 + 3] += xs[r] * y;
+            for c in 0..3 { aug[r * 4 + c] += xs[r] * xs[c]; }
+        }
+    }
+    var max_diag: f64 = 0.0;
+    for d in 0..3 {
+        let v = abs(aug[d * 4 + d]);
+        if !(v - v == 0.0) { return UslFit {}; }
+        if v > max_diag { max_diag = v; }
+    }
+    let tol = max(1e-18, max_diag * 1e-12);
+    // Gaussian elimination with partial pivoting on scaled 3x3 normal equations.
+    for col in 0..3 {
+        var piv = col;
+        var best = abs(aug[col * 4 + col]);
+        for r in (col + 1)..3 {
+            let v = abs(aug[r * 4 + col]);
+            if v > best { best = v; piv = r; }
+        }
+        if !(best > tol && best - best == 0.0) { return UslFit {}; }
+        if piv != col {
+            for c in col..4 {
+                let tmp = aug[col * 4 + c];
+                aug[col * 4 + c] = aug[piv * 4 + c];
+                aug[piv * 4 + c] = tmp;
+            }
+        }
+        let diag = aug[col * 4 + col];
+        for r in (col + 1)..3 {
+            let fac = aug[r * 4 + col] / diag;
+            for c in col..4 { aug[r * 4 + c] -= fac * aug[col * 4 + c]; }
+        }
+    }
+    var coef: f64[3] = [0.0; 3];
+    var row: i64 = 2;
+    while row >= 0 {
+        var rhs = aug[row * 4 + 3];
+        for c in (row + 1)..3 { rhs -= aug[row * 4 + c] * coef[c]; }
+        coef[row] = rhs / aug[row * 4 + row];
+        row -= 1;
+    }
+    let c0 = coef[0];
+    let c1 = coef[1] * inv_s;
+    let c2 = coef[2] * inv_s2;
+    if !(c0 > 0.0 && c0 - c0 == 0.0) { return UslFit {}; }
+    let t1 = 1.0 / c0;
+    let alpha = c1 / c0;
+    let beta = c2 / c0;
+    if !(t1 > 0.0 && t1 - t1 == 0.0 && alpha - alpha == 0.0 && beta - beta == 0.0) { return UslFit {}; }
+    let retrograde = beta > 1e-6;
+    let n_peak = if retrograde && (1.0 - alpha) > 0.0 {
+        sqrt((1.0 - alpha) / beta)
+    } else {
+        0.0
+    };
+    var mean_t: f64 = 0.0;
+    for i in 0..m { mean_t += ts[i]; }
+    mean_t /= m;
+    var ss_res: f64 = 0.0;
+    var ss_tot: f64 = 0.0;
+    for i in 0..m {
+        let n = ns[i];
+        let denom = 1.0 + alpha * (n - 1.0) + beta * n * (n - 1.0);
+        let pred = if denom > 1e-12 { (t1 * n) / denom } else { 0.0 };
+        let dr = ts[i] - pred;
+        let dt = ts[i] - mean_t;
+        ss_res += dr * dr;
+        ss_tot += dt * dt;
+    }
+    let r2 = if ss_tot > 1e-18 { 1.0 - (ss_res / ss_tot) } else { 1.0 };
+    if !(r2 - r2 == 0.0) { return UslFit {}; }
+    return UslFit {
+        alpha:      alpha,
+        beta:       beta,
+        t1:         t1,
+        n_peak:     n_peak,
+        r2:         r2,
+        retrograde: retrograde,
+        ok:         true,
+    };
 }
 
 // ---- Stage 37C-Perf-2 Wave 1: Process I/O Accounting (`/proc/self/io` / Win32 `GetProcessIoCounters`) ----

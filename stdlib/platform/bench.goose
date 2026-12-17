@@ -116,8 +116,8 @@ fn entry(p: Params) {
     emit("    }\n");
     emit("    var __metrics: prof::Metric[>..] = [];\n");
     emit("    var __ran: i64 = 0;\n");
-    emit("    if __gpu { print(\"bench | gpu_ms | host_overhead_us | achieved_GB/s | pennycook_phi\"); }\n");
-    emit("    else { print(\"bench | min_ns | p50_ns | p99_ns | GB/s | bump_B/op | IPC\"); }\n");
+    emit("    if __gpu { print(\"bench | gpu_ms | host_overhead_us | achieved_GB/s | pennycook_phi | class\"); }\n");
+    emit("    else { print(\"bench | min_ns | p50_ns | p99_ns | GB/s | bump_B/op | IPC | class\"); }\n");
 
     for i in 0..nf {
         if !is_bench[i] || (fns[i].flags & (DECL_EXTERN | DECL_GENERIC | DECL_THREAD)) != 0 { continue; }
@@ -127,13 +127,16 @@ fn entry(p: Params) {
         emit("        "); emit(nm); emit("(__b);\n");
         emit("        if __gpu {\n");
         emit("            let __gbs = if __b.bytes > 0 && __b.gpu_ms > 0.0 { (__b.bytes as f64) / (__b.gpu_ms * 1e6) } else { __b.gb_per_sec };\n");
+        emit("            __b.gb_per_sec = __gbs;\n");
         emit("            __metrics.push(prof::Metric { name: \""); emit(nm); emit("\", unit: \"gpu_ms\", value: __b.gpu_ms, higher_is_better: false });\n");
-        emit("            print(\""); emit(nm); emit(" | \", __b.gpu_ms, \" | \", __b.host_overhead_us, \" | \", __gbs, \" | \", __b.pennycook_phi);\n");
+        emit("            let __cls = prof::bottleneck_name(prof::triage_bottleneck(__b));\n");
+        emit("            print(\""); emit(nm); emit(" | \", __b.gpu_ms, \" | \", __b.host_overhead_us, \" | \", __gbs, \" | \", __b.pennycook_phi, \" | \", __cls);\n");
         emit("        } else {\n");
         emit("            let __use_insns = __det && __b.hw_pmu_ok && __b.insns_per_op > 0.0;\n");
         emit("            let __metric = if __use_insns { __b.insns_per_op } else { __b.min_ns };\n");
         emit("            __metrics.push(prof::Metric { name: \""); emit(nm); emit("\", unit: if __use_insns { \"insns\" } else { \"ns\" }, value: __metric, higher_is_better: false });\n");
-        emit("            print(\""); emit(nm); emit(" | \", __b.min_ns, \" | \", __b.p50_ns, \" | \", __b.p99_ns, \" | \", __b.gb_per_sec, \" | \", if __alloc { __b.bump_bytes_per_op } else { 0.0 }, \" | \", __b.ipc);\n");
+        emit("            let __cls = prof::bottleneck_name(prof::triage_bottleneck(__b));\n");
+        emit("            print(\""); emit(nm); emit(" | \", __b.min_ns, \" | \", __b.p50_ns, \" | \", __b.p99_ns, \" | \", __b.gb_per_sec, \" | \", if __alloc { __b.bump_bytes_per_op } else { 0.0 }, \" | \", __b.ipc, \" | \", __cls);\n");
         emit("        }\n");
         emit("        __ran += 1;\n");
         emit("    }\n");
@@ -151,6 +154,6 @@ fn entry(p: Params) {
     emit("        }\n");
     emit("        write_stdout(__rep[..]);\n");
     emit("    }\n");
-    emit("    print(\"bench: \", __ran, \" completed\");\n");
+    emit("    print(\"bench: \", __ran, \" completed (closed-loop throughput micro-oracle; use open-loop oha/k6 for tail p99.9)\");\n");
     emit("}\n");
 }

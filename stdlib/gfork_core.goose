@@ -1182,6 +1182,20 @@ struct CommitResult {
     last_lsn:  u64  = 0,
 }
 
+// Reports WAL Drum buffer penetration in permille (`0..1000`) for cross-stage `ilp::DbrRope`.
+pure fn wal_pressure_permille(c: const GforkCore&) -> i64 {
+    let wal_cap = if c.cfg.max_unflushed_wal_bytes > 0 && c.cfg.max_unflushed_wal_bytes < c.cfg.wal_zone_bytes {
+        c.cfg.max_unflushed_wal_bytes
+    } else {
+        c.cfg.wal_zone_bytes
+    };
+    if c.wal_tail_off == 0 { return 0; }
+    if wal_cap <= 0 || c.wal_tail_off >= (wal_cap as u64) { return 1000; }
+    let used = c.wal_tail_off as! i64;
+    if used <= 9000000000000000 { return (used * 1000) / wal_cap; }
+    return ((used / 1000) * 1000) / max(1, wal_cap / 1000);
+}
+
 // Group-commits all queued worker SPSC writes into CRC32C hash-chained WAL pages + `fsync`,
 // then publishes post-commit `CommitNotice` (0 phantom pushes!).
 fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
