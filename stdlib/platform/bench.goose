@@ -103,19 +103,21 @@ fn entry(p: Params) {
     emit("    var __save_p: u8[>..] = []; var __base_p: u8[>..] = []; var __max_reg: f64 = 5.0;\n");
     emit("    prof::parse_baseline_args(__av[..], __base_p, __save_p, __max_reg);\n");
     emit("    var __flt: u8[>..] = []; __flt.append(\""); emit(flt_esc[..]); emit("\");\n");
-    emit("    var __alloc = false; var __det = false;\n");
+    emit("    var __alloc = false; var __det = false; var __gpu = false;\n");
     emit("    var __ai: i64 = 1;\n");
     emit("    while __ai < __argv.len {\n");
     emit("        let a = __argv[__ai];\n");
     emit("        if a == \"--alloc\" { __alloc = true; __ai += 1; continue; }\n");
     emit("        if a == \"--deterministic\" { __det = true; __ai += 1; continue; }\n");
+    emit("        if a == \"--gpu\" { __gpu = true; __ai += 1; continue; }\n");
     emit("        if a == \"--filter\" && __ai + 1 < __argv.len { __flt.clear(); __flt.append(__argv[__ai + 1]); __ai += 2; continue; }\n");
     emit("        if starts_with(a, \"--filter=\") { __flt.clear(); __flt.append(a[9..]); __ai += 1; continue; }\n");
     emit("        __ai += 1;\n");
     emit("    }\n");
     emit("    var __metrics: prof::Metric[>..] = [];\n");
     emit("    var __ran: i64 = 0;\n");
-    emit("    print(\"bench | min_ns | p50_ns | p99_ns | GB/s | bump_B/op | IPC\");\n");
+    emit("    if __gpu { print(\"bench | gpu_ms | host_overhead_us | achieved_GB/s | pennycook_phi\"); }\n");
+    emit("    else { print(\"bench | min_ns | p50_ns | p99_ns | GB/s | bump_B/op | IPC\"); }\n");
 
     for i in 0..nf {
         if !is_bench[i] || (fns[i].flags & (DECL_EXTERN | DECL_GENERIC | DECL_THREAD)) != 0 { continue; }
@@ -123,10 +125,16 @@ fn entry(p: Params) {
         emit("    if __flt.len == 0 || find(\""); emit(nm); emit("\", __flt[..]) >= 0 {\n");
         emit("        var __b = prof::Bench {};\n");
         emit("        "); emit(nm); emit("(__b);\n");
-        emit("        let __use_insns = __det && __b.hw_pmu_ok && __b.insns_per_op > 0.0;\n");
-        emit("        let __metric = if __use_insns { __b.insns_per_op } else { __b.min_ns };\n");
-        emit("        __metrics.push(prof::Metric { name: \""); emit(nm); emit("\", unit: if __use_insns { \"insns\" } else { \"ns\" }, value: __metric, higher_is_better: false });\n");
-        emit("        print(\""); emit(nm); emit(" | \", __b.min_ns, \" | \", __b.p50_ns, \" | \", __b.p99_ns, \" | \", __b.gb_per_sec, \" | \", if __alloc { __b.bump_bytes_per_op } else { 0.0 }, \" | \", __b.ipc);\n");
+        emit("        if __gpu {\n");
+        emit("            let __gbs = if __b.bytes > 0 && __b.gpu_ms > 0.0 { (__b.bytes as f64) / (__b.gpu_ms * 1e6) } else { __b.gb_per_sec };\n");
+        emit("            __metrics.push(prof::Metric { name: \""); emit(nm); emit("\", unit: \"gpu_ms\", value: __b.gpu_ms, higher_is_better: false });\n");
+        emit("            print(\""); emit(nm); emit(" | \", __b.gpu_ms, \" | \", __b.host_overhead_us, \" | \", __gbs, \" | \", __b.pennycook_phi);\n");
+        emit("        } else {\n");
+        emit("            let __use_insns = __det && __b.hw_pmu_ok && __b.insns_per_op > 0.0;\n");
+        emit("            let __metric = if __use_insns { __b.insns_per_op } else { __b.min_ns };\n");
+        emit("            __metrics.push(prof::Metric { name: \""); emit(nm); emit("\", unit: if __use_insns { \"insns\" } else { \"ns\" }, value: __metric, higher_is_better: false });\n");
+        emit("            print(\""); emit(nm); emit(" | \", __b.min_ns, \" | \", __b.p50_ns, \" | \", __b.p99_ns, \" | \", __b.gb_per_sec, \" | \", if __alloc { __b.bump_bytes_per_op } else { 0.0 }, \" | \", __b.ipc);\n");
+        emit("        }\n");
         emit("        __ran += 1;\n");
         emit("    }\n");
     }

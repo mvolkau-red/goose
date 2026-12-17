@@ -305,6 +305,7 @@ struct PtxEmitter {
         string len_reg;     // %r holding element count
         TypeExpr *elem = nullptr;
         bool is_soa = false;
+        bool is_const = false;
         vector<pair<string, string>> col_ptrs; // field_name -> %rd
         vector<TypeExpr *> col_types;
     };
@@ -497,8 +498,9 @@ struct PtxEmitter {
         return addr;
     }
 
-    bool ResolveMemAccess(Node *n, bool &is_shared, string &base_rd, TypeExpr *&elem_ty, Node *&idx_node) {
+    bool ResolveMemAccess(Node *n, bool &is_shared, string &base_rd, TypeExpr *&elem_ty, Node *&idx_node, bool *is_const_out = nullptr) {
         is_shared = false; base_rd.clear(); elem_ty = nullptr; idx_node = nullptr;
+        if (is_const_out) *is_const_out = false;
         // Case A: p[i].field (SoA element dot)
         string soa_col;
         if (auto d = Is<Dot>(n); d && d->IsField()) {
@@ -527,6 +529,7 @@ struct PtxEmitter {
                     if (pit->second.col_ptrs[k].first == d->name) {
                         base_rd = pit->second.col_ptrs[k].second;
                         elem_ty = pit->second.col_types[k];
+                        if (is_const_out) *is_const_out = pit->second.is_const;
                         return true;
                     }
                 }
@@ -542,6 +545,7 @@ struct PtxEmitter {
                 if (pit->second.col_ptrs[k].first == soa_col) {
                     base_rd = pit->second.col_ptrs[k].second;
                     elem_ty = pit->second.col_types[k];
+                    if (is_const_out) *is_const_out = pit->second.is_const;
                     return true;
                 }
             }
@@ -549,6 +553,7 @@ struct PtxEmitter {
         }
         base_rd = pit->second.ptr_reg;
         elem_ty = pit->second.elem;
+        if (is_const_out) *is_const_out = pit->second.is_const;
         return true;
     }
 
@@ -570,13 +575,14 @@ struct PtxEmitter {
     }
 
     bool TryEmitMemLoad(Node *n, ValReg &out_reg) {
-        bool sh = false; string base; TypeExpr *ety = nullptr; Node *idxn = nullptr;
-        if (!ResolveMemAccess(n, sh, base, ety, idxn)) return false;
+        bool sh = false, ro = false; string base; TypeExpr *ety = nullptr; Node *idxn = nullptr;
+        if (!ResolveMemAccess(n, sh, base, ety, idxn, &ro)) return false;
         auto idx = EmitExpr(idxn);
         auto addr = AddrOf(base, idx, ElemBytes(ety));
         auto k = KindOf(ety);
         auto dst = AllocFor(k == RK_PRED ? RK_U32 : k);
-        Emit(cat("ld.", sh ? "shared." : "global.", PtxElemTy(ety), " ", dst, ", [", addr, "];"));
+        const char *sp_mod = sh ? "shared." : (ro ? "global.nc." : "global.");
+        Emit(cat("ld.", sp_mod, PtxElemTy(ety), " ", dst, ", [", addr, "];"));
         out_reg = k == RK_PRED ? ToReg({ dst, RK_U32 }, RK_PRED) : ValReg { dst, k };
         return true;
     }
@@ -972,7 +978,7 @@ struct PtxEmitter {
             // Strict trap-free scalar check for zero-divergence speculative `setp`/`selp` lowering.
             function<bool(Node *)> is_pure_scalar = [&](Node *x) -> bool {
                 if (!x) return true;
-                if (Is<Assign>(x) || Is<IncDec>(x) || Is<While>(x) || Is<ForLoop>(x) ||
+                if (Is<Assign>(x) || Is<IncDec>(x) || Is<While>(x) || Is<LoopExpr>(x) || Is<ForLoop>(x) ||
                     Is<Break>(x) || Is<Continue>(x) || Is<Return>(x) || Is<EarlyBlock>(x) ||
                     Is<VarDecl>(x) || Is<Index>(x) || Is<IfExpr>(x) || Is<InlineBlock>(x))
                     return false;
@@ -1443,6 +1449,21 @@ struct PtxEmitter {
             Emit(cat(l_end, ":"));
             return;
         }
+        if (auto lp = Is<LoopExpr>(st)) {
+            if (lp->exprtype && lp->exprtype->kind != TY_VOID) {
+                Fail(lp->line, "gpu_ptx: value-returning `loop` expression is not supported in GPU kernels");
+                return;
+            }
+            auto l_top = NewLbl("LP_TOP");
+            auto l_end = NewLbl("LP_END");
+            Emit(cat(l_top, ":"));
+            scopes.push_back({ true, false, l_top, l_end, { "%r0", RK_U32 }, false });
+            EmitBlock(lp->body);
+            scopes.pop_back();
+            Emit(cat("bra ", l_top, ";"));
+            Emit(cat(l_end, ":"));
+            return;
+        }
         if (auto fl = Is<ForLoop>(st)) {
             auto rng = Is<RangeExpr>(fl->iter);
             if (!rng || !fl->vdef) {
@@ -1522,7 +1543,7 @@ struct PtxEmitter {
         if (b->tail) {
             if (!want_val || Is<Break>(b->tail) || Is<Continue>(b->tail) || Is<Return>(b->tail) ||
                 Is<Assign>(b->tail) || Is<IncDec>(b->tail) || Is<VarDecl>(b->tail) ||
-                Is<While>(b->tail) || Is<ForLoop>(b->tail)) {
+                Is<While>(b->tail) || Is<LoopExpr>(b->tail) || Is<ForLoop>(b->tail)) {
                 EmitStmt(b->tail);
                 return { "%r0", RK_U32 };
             }
@@ -1561,6 +1582,7 @@ struct PtxEmitter {
             auto t = p->type;
             if (t->kind == TY_SLICE && t->sub) {
                 SliceParam sparam;
+                sparam.is_const = t->cq || t->sub->cq;
                 sparam.len_reg = AllocR();
                 if (t->sub->kind == TY_STRUCT && t->sub->struc->st->issoa && t->sub->struc->inst) {
                     sparam.is_soa = true;
@@ -1665,7 +1687,7 @@ struct PtxEmitter {
             Emit(cat("shl.b64 ", rd_off, ", ", rd_idx, ", 2;"));
             Emit(cat("add.u64 ", rd_addr, ", ", rd_in, ", ", rd_off, ";"));
             auto velem = AllocFor(pk), vnext = AllocFor(pk);
-            Emit(cat("ld.global.", pty, " ", velem, ", [", rd_addr, "];"));
+            Emit(cat("ld.global.nc.", pty, " ", velem, ", [", rd_addr, "];"));
             emit_combine_into(val, velem, vnext);
             Emit(cat("mov.b32 ", val, ", ", vnext, ";"));
             Emit(cat("add.u64 ", rd_idx, ", ", rd_idx, ", ", rd_step, ";"));
@@ -1690,7 +1712,7 @@ struct PtxEmitter {
             Emit(cat("shl.b64 ", rd_off, ", ", rd_idx, ", 2;"));
             Emit(cat("add.u64 ", rd_addr, ", ", rd_in, ", ", rd_off, ";"));
             auto velem = AllocFor(pk), vnext = AllocFor(pk);
-            Emit(cat("ld.global.", pty, " ", velem, ", [", rd_addr, "];"));
+            Emit(cat("ld.global.nc.", pty, " ", velem, ", [", rd_addr, "];"));
             emit_combine_into(val, velem, vnext);
             Emit(cat("mov.b32 ", val, ", ", vnext, ";"));
             Emit(cat("add.u64 ", rd_idx, ", ", rd_idx, ", 1;"));
@@ -1703,8 +1725,10 @@ struct PtxEmitter {
         Emit("bar.sync 0;");
 
         // Uniform power-of-two shared-memory tree reduction:
-        // - Commutative (Z3-proved): bank-conflict-free sequential addressing (stride = bx/2 .. 1).
+        // - Commutative (Z3-proved): bank-conflict-free sequential addressing down to warp 0,
+        //   followed by 5 lock-step `shfl.sync.bfly.b32` warp reductions when block_x >= 32 (cuts 256-thread barriers 9 -> 4!).
         // - Non-commutative: order-preserving adjacent-pair tree (step = 1 .. bx/2, (tid & (2*step-1)) == 0).
+        bool use_warp_tail = is_comm && block_x >= 32 && (block_x & (block_x - 1)) == 0 && eb == 4;
         auto r_stride = AllocR();
         Emit(cat("mov.u32 ", r_stride, ", ", is_comm ? (block_x / 2) : 1, ";"));
         auto l_loop = NewLbl("RED_LOOP");
@@ -1713,7 +1737,11 @@ struct PtxEmitter {
         Emit(cat(l_loop, ":"));
         auto p_end = AllocP();
         if (is_comm) {
-            Emit(cat("setp.eq.u32 ", p_end, ", ", r_stride, ", 0;"));
+            if (use_warp_tail) {
+                Emit(cat("setp.lt.u32 ", p_end, ", ", r_stride, ", 32;"));
+            } else {
+                Emit(cat("setp.eq.u32 ", p_end, ", ", r_stride, ", 0;"));
+            }
             Emit(cat("@", p_end, " bra ", l_done, ";"));
             auto p_act = AllocP();
             Emit(cat("setp.ge.u32 ", p_act, ", ", r_tid, ", ", r_stride, ";"));
@@ -1749,14 +1777,32 @@ struct PtxEmitter {
         Emit(cat("bra ", l_loop, ";"));
 
         Emit(cat(l_done, ":"));
-        auto p_t0 = AllocP();
         auto l_ret = NewLbl("RED_RET");
+        string res_v;
+        if (use_warp_tail) {
+            auto p_w0 = AllocP();
+            Emit(cat("setp.ge.u32 ", p_w0, ", ", r_tid, ", 32;"));
+            Emit(cat("@", p_w0, " bra ", l_ret, ";"));
+            auto addr_w = AddrOf(rd_smem, { r_tid, RK_U32 }, eb);
+            auto wv = AllocFor(pk);
+            Emit(cat("ld.shared.", pty, " ", wv, ", [", addr_w, "];"));
+            for (int delta = 16; delta >= 1; delta >>= 1) {
+                auto wp = AllocFor(pk), wr = AllocFor(pk);
+                Emit(cat("shfl.sync.bfly.b32 ", wp, ", ", wv, ", ", delta, ", 31, 0xffffffff;"));
+                emit_combine_into(wv, wp, wr);
+                Emit(cat("mov.b32 ", wv, ", ", wr, ";"));
+            }
+            res_v = wv;
+        }
+        auto p_t0 = AllocP();
         Emit(cat("setp.ne.u32 ", p_t0, ", ", r_tid, ", 0;"));
         Emit(cat("@", p_t0, " bra ", l_ret, ";"));
-        auto v0 = AllocFor(pk);
-        Emit(cat("ld.shared.", pty, " ", v0, ", [", rd_smem, "];"));
+        if (!use_warp_tail) {
+            res_v = AllocFor(pk);
+            Emit(cat("ld.shared.", pty, " ", res_v, ", [", rd_smem, "];"));
+        }
         auto addr_out = AddrOf(rd_out, { r_bid, RK_U32 }, eb);
-        Emit(cat("st.global.", pty, " [", addr_out, "], ", v0, ";"));
+        Emit(cat("st.global.", pty, " [", addr_out, "], ", res_v, ";"));
         Emit(cat(l_ret, ":\n    ret;"));
 
         string params_src = "    .param .u32 p_n,\n    .param .u64 p_in,\n    .param .u64 p_out";
@@ -2267,7 +2313,7 @@ struct GlslEmitter {
             if (IsGpuCall(c, "bid_y")) return "gl_WorkGroupID.y";
             if (IsGpuCall(c, "bdim_x")) return cat((uint32_t)cur_bx, "u");
             if (IsGpuCall(c, "bdim_y")) return cat((uint32_t)cur_by, "u");
-            if (IsGpuCall(c, "workgroup_barrier")) return "memoryBarrierShared(); barrier()";
+            if (IsGpuCall(c, "workgroup_barrier")) return "barrier()";
             if (IsGpuCall(c, "popcount_u32") && c->args.size() == 1)
                 return cat("uint(bitCount(uint(", Expr(c->args[0]), ")))");
             // Statement-level hoisted 32-bit atomics (100% cute_spirv SPIR-V + HLSL + MSL safe).
@@ -2307,16 +2353,16 @@ struct GlslEmitter {
                 IndentTo(stmt_pre); Append(stmt_pre, "bool _wa_act_", id, " = ", act, ";\n");
                 IndentTo(stmt_pre); Append(stmt_pre, "uint _wa_idx_", id, " = uint(", idx, ");\n");
                 IndentTo(stmt_pre); stmt_pre += "if (gl_LocalInvocationIndex == 0u) { _g_wa_cnt = 0u; }\n";
-                IndentTo(stmt_pre); stmt_pre += "memoryBarrierShared(); barrier();\n";
+                IndentTo(stmt_pre); stmt_pre += "barrier();\n";
                 IndentTo(stmt_pre); Append(stmt_pre, "uint _wa_off_", id, " = 0u;\n");
                 IndentTo(stmt_pre); Append(stmt_pre, "if (_wa_act_", id, ") { _wa_off_", id, " = atomicAdd(_g_wa_cnt, 1u); }\n");
-                IndentTo(stmt_pre); stmt_pre += "memoryBarrierShared(); barrier();\n";
+                IndentTo(stmt_pre); stmt_pre += "barrier();\n";
                 IndentTo(stmt_pre); stmt_pre += "if (gl_LocalInvocationIndex == 0u) {\n"; ind++;
                 IndentTo(stmt_pre); Append(stmt_pre, "uint _wa_tot_", id, " = _g_wa_cnt;\n");
                 IndentTo(stmt_pre); Append(stmt_pre, "if (_wa_tot_", id, " > 0u) { _g_wa_base = atomicAdd(", buf, "[_wa_idx_", id, "], _wa_tot_", id, "); }\n");
                 IndentTo(stmt_pre); stmt_pre += "else { _g_wa_base = 0u; }\n";
                 ind--; IndentTo(stmt_pre); stmt_pre += "}\n";
-                IndentTo(stmt_pre); stmt_pre += "memoryBarrierShared(); barrier();\n";
+                IndentTo(stmt_pre); stmt_pre += "barrier();\n";
                 IndentTo(stmt_pre); Append(stmt_pre, "if (_wa_act_", id, ") { ", tmp, " = _g_wa_base + _wa_off_", id, "; }\n");
                 ind--; IndentTo(stmt_pre); stmt_pre += "}\n";
                 return tmp;
@@ -2467,6 +2513,18 @@ struct GlslEmitter {
             Indent(); Append(out, "while (", cs, ") {\n");
             scope_stack.push_back(SK_LOOP);
             ind++; BlockOut(w->body); ind--;
+            scope_stack.pop_back();
+            Indent(); out += "}\n";
+            return;
+        }
+        if (auto lp = Is<LoopExpr>(st)) {
+            if (lp->exprtype && lp->exprtype->kind != TY_VOID) {
+                Fail(lp->line, "gpu_glsl: value-returning `loop` expression is not supported in GPU kernels");
+                return;
+            }
+            Indent(); out += "while (true) {\n";
+            scope_stack.push_back(SK_LOOP);
+            ind++; BlockOut(lp->body); ind--;
             scope_stack.pop_back();
             Indent(); out += "}\n";
             return;
@@ -2684,7 +2742,7 @@ struct GlslEmitter {
                         }
                         auto fnm = string(si->st->fields[fi].name);
                         Append(hdr, "layout(std430, set = ", ro ? 0 : 1, ", binding = ",
-                               ro ? ro_bind++ : rw_bind++, ") ", ro ? "readonly " : "",
+                               ro ? ro_bind++ : rw_bind++, ") ", ro ? "readonly restrict " : "restrict ",
                                "buffer Buf_", p->name, "_col_", fnm, " { ", GlslTy(si->ftypes[fi]),
                                " ", GlslId(p->name), "_col_", fnm, "[]; };\n");
                     }
@@ -2694,7 +2752,7 @@ struct GlslEmitter {
                         return "";
                     }
                     Append(hdr, "layout(std430, set = ", ro ? 0 : 1, ", binding = ",
-                           ro ? ro_bind++ : rw_bind++, ") ", ro ? "readonly " : "",
+                           ro ? ro_bind++ : rw_bind++, ") ", ro ? "readonly restrict " : "restrict ",
                            "buffer Buf_", p->name, " { ", GlslTy(t->sub), " ", GlslId(p->name), "[]; };\n");
                 }
                 Append(ubo, "    uint ", GlslId(p->name), "_len;\n");
@@ -2709,8 +2767,13 @@ struct GlslEmitter {
         }
         if (!ubo.empty())
             Append(hdr, "layout(std140, set = 2, binding = 0) uniform Params {\n", ubo, "};\n\n");
+        if (ro_bind + rw_bind + (ubo.empty() ? 0 : 1) > 31) {
+            Fail(fn->sf->line, "gpu_glsl: kernel exceeds 31-buffer portable/Metal binding limit");
+            return "";
+        }
 
         // Hoist SharedTile<T, N> locals to GLSL `shared` declarations.
+        int64_t glsl_smem_bytes = 0;
         function<void(Node *)> collect_smem = [&](Node *n) {
             if (!n || bad) return;
             if (auto vd = Is<VarDecl>(n)) {
@@ -2721,6 +2784,11 @@ struct GlslEmitter {
                             Fail(vd->line, cat("gpu_glsl: SharedTile `", def->name, "` element must be 32-bit scalar (f32/u32/i32)"));
                             return;
                         }
+                        if (cnt < 0 || cnt > (INT64_MAX - glsl_smem_bytes) / 4) {
+                            Fail(vd->line, "gpu_glsl: SharedTile size overflows 32768-byte portable/Metal cap");
+                            return;
+                        }
+                        glsl_smem_bytes += cnt * 4;
                         auto sym = cat("smem_", nsmem++);
                         smem_info[def] = { sym, cnt };
                         Append(hdr, "shared ", GlslTy(elem), " ", sym, "[", cnt, "];\n");
@@ -2739,7 +2807,16 @@ struct GlslEmitter {
         FlushPre();
         if (bad) return "";
         if (uses_warp_alloc) {
+            if (glsl_smem_bytes > INT64_MAX - 8) {
+                Fail(fn->sf->line, "gpu_glsl: shared memory usage overflows 32768-byte portable/Metal cap");
+                return "";
+            }
+            glsl_smem_bytes += 8;
             hdr += "shared uint _g_wa_cnt;\nshared uint _g_wa_base;\n";
+        }
+        if (glsl_smem_bytes > 32768) {
+            Fail(fn->sf->line, cat("gpu_glsl: shared memory usage (", glsl_smem_bytes, " bytes) exceeds 32768-byte portable/Metal cap"));
+            return "";
         }
         return cat(hdr, "\n", hsrc, "void main() {\n", out, "}\n");
     }
@@ -2774,8 +2851,8 @@ struct GlslEmitter {
 
         string src;
         Append(src, "#version 450\nlayout(local_size_x = ", block_x, ", local_size_y = 1, local_size_z = 1) in;\n\n");
-        Append(src, "layout(std430, set = 0, binding = 0) readonly buffer Buf_in { ", ty, " g_in[]; };\n");
-        Append(src, "layout(std430, set = 1, binding = 0) buffer Buf_out { ", ty, " g_out[]; };\n");
+        Append(src, "layout(std430, set = 0, binding = 0) readonly restrict buffer Buf_in { ", ty, " g_in[]; };\n");
+        Append(src, "layout(std430, set = 1, binding = 0) restrict buffer Buf_out { ", ty, " g_out[]; };\n");
         src += "layout(std140, set = 2, binding = 0) uniform Params {\n    uint g_n;\n    uint g_gdim;\n};\n\n";
         Append(src, "shared ", ty, " smem_red[", block_x, "];\n\n", hsrc, comb);
         src += "void main() {\n";
@@ -2804,16 +2881,16 @@ struct GlslEmitter {
         }
         src += "    }\n";
         src += "    smem_red[tid] = acc;\n";
-        src += "    memoryBarrierShared(); barrier();\n";
+        src += "    barrier();\n";
         if (is_comm) {
             Append(src, "    for (uint s = ", block_x / 2, "u; s > 0u; s >>= 1u) {\n");
             src += "        if (tid < s) { smem_red[tid] = _red_comb(smem_red[tid], smem_red[tid + s]); }\n";
-            src += "        memoryBarrierShared(); barrier();\n";
+            src += "        barrier();\n";
             src += "    }\n";
         } else {
             Append(src, "    for (uint s = 1u; s < ", block_x, "u; s <<= 1u) {\n");
             src += "        if ((tid & ((s << 1u) - 1u)) == 0u) { smem_red[tid] = _red_comb(smem_red[tid], smem_red[tid + s]); }\n";
-            src += "        memoryBarrierShared(); barrier();\n";
+            src += "        barrier();\n";
             src += "    }\n";
         }
         src += "    if (tid == 0u) { g_out[bid] = smem_red[0]; }\n";
@@ -2861,7 +2938,7 @@ inline string BuildGpuBundleMeta(FnSpec *fn, bool is_reduce) {
 }
 
 inline string PackGpuBundle(const string &ptx, const string &gshd, const string &meta,
-                            int bx, int by, int bz, bool is_reduce, uint8_t param_count) {
+                            int bx, int by, int bz, bool is_reduce, uint8_t param_count, bool pure_elem = false) {
     auto push_u16 = [](string &s, uint16_t v) {
         s.push_back((char)(v & 0xff)); s.push_back((char)((v >> 8) & 0xff));
     };
@@ -2875,7 +2952,7 @@ inline string PackGpuBundle(const string &ptx, const string &gshd, const string 
     uint32_t ptx_len = (uint32_t)ptx.size();
     uint32_t gshd_off = (ptx_off + ptx_len + 3u) & ~3u;
     uint32_t gshd_len = (uint32_t)gshd.size();
-    uint8_t flags = (is_reduce ? 1u : 0u) | (ptx_len ? 2u : 0u) | (gshd_len ? 4u : 0u);
+    uint8_t flags = (is_reduce ? 1u : 0u) | (ptx_len ? 2u : 0u) | (gshd_len ? 4u : 0u) | (pure_elem ? 8u : 0u);
     string b;
     b.reserve(gshd_off + gshd_len);
     b.append("GBDL", 4);
@@ -2907,7 +2984,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
     ast_hash::AstSemanticHasher hasher(ast);
     for (auto &rq : ast.gpu_reqs) {
         if (rq.kind == Ast::GpuEmitReq::PTX) {
-            auto key = cas::KeyHex2("ptx", cat(CompilerVersion(), "|v2|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("ptx", cat(CompilerVersion(), "|v3|", rq.block_x, ",", rq.block_y, ",",
                                                rq.block_z, "|", rq.smem_max, "|", rq.fast_math ? "1" : "0"),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -2920,7 +2997,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
             if (!em.bad && !ptx.empty()) cas::Put(key, ptx, "ptx");
             ast.shaders[rq.key] = std::move(ptx);
         } else if (rq.kind == Ast::GpuEmitReq::GLSL) {
-            auto key = cas::KeyHex2("glsl", cat(CompilerVersion(), "|v2|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("glsl", cat(CompilerVersion(), "|v3|", rq.block_x, ",", rq.block_y, ",",
                                                 rq.block_z, "|", rq.smem_max),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -2933,7 +3010,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
             if (!em.bad && !glsl.empty()) cas::Put(key, glsl, "glsl");
             ast.shaders[rq.key] = std::move(glsl);
         } else if (rq.kind == Ast::GpuEmitReq::SPIRV) {
-            auto key = cas::KeyHex2("spv", cat(CompilerVersion(), "|v2|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("spv", cat(CompilerVersion(), "|v3|", rq.block_x, ",", rq.block_y, ",",
                                                rq.block_z, "|", rq.smem_max),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -2957,7 +3034,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
         } else if (rq.kind == Ast::GpuEmitReq::REDUCE_PTX) {
             auto it = ast.proved_monoids.find(rq.spec);
             if (it == ast.proved_monoids.end()) continue; // Already reported in VerifyGpuAbortFree.
-            auto key = cas::KeyHex2("ptx_red", cat(CompilerVersion(), "|", rq.block_x, "|",
+            auto key = cas::KeyHex2("ptx_red", cat(CompilerVersion(), "|v2|", rq.block_x, "|",
                                                    rq.smem_max, "|", it->second.first, "|",
                                                    it->second.second ? "1" : "0"),
                                     hasher.HashFnSpec(rq.spec));
@@ -2978,10 +3055,11 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
                 id_val = it->second.first;
                 is_comm = it->second.second;
             }
-            auto key = cas::KeyHex2("bundle", cat(CompilerVersion(), "|v4|", rq.is_reduce ? "r|" : "k|",
+            bool pure_elem = !rq.is_reduce && ast.gpu_pure_elem.count(rq.spec) > 0;
+            auto key = cas::KeyHex2("bundle", cat(CompilerVersion(), "|v5|", rq.is_reduce ? "r|" : "k|",
                                                   rq.block_x, ",", rq.block_y, ",", rq.block_z, "|",
                                                   rq.smem_max, "|", rq.fast_math ? "1" : "0", "|",
-                                                  id_val, "|", is_comm ? "1" : "0"),
+                                                  id_val, "|", is_comm ? "1" : "0", "|", pure_elem ? "1" : "0"),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
             if (cas::Get(key, cached, "gbin") && !cached.empty()) {
@@ -3007,7 +3085,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
             }
             auto meta = gpu_detail::BuildGpuBundleMeta(rq.spec, rq.is_reduce);
             uint8_t pcnt = rq.is_reduce ? 3 : (uint8_t)rq.spec->params.size();
-            auto blob = gpu_detail::PackGpuBundle(ptx, gshd, meta, rq.block_x, rq.block_y, rq.block_z, rq.is_reduce, pcnt);
+            auto blob = gpu_detail::PackGpuBundle(ptx, gshd, meta, rq.block_x, rq.block_y, rq.block_z, rq.is_reduce, pcnt, pure_elem);
             if (!blob.empty()) cas::Put(key, blob, "gbin");
             ast.shaders[rq.key] = std::move(blob);
         }

@@ -10,6 +10,8 @@
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
+#include <unistd.h>
 #define CUDAAPI
 #endif
 
@@ -44,7 +46,9 @@ enum {
     CU_MEM_ATTACH_GLOBAL = 1,
     CU_JIT_ERROR_LOG_BUFFER = 5,
     CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6,
-    CU_STREAM_NON_BLOCKING = 1
+    CU_STREAM_NON_BLOCKING = 1,
+    CU_MEMHOSTREGISTER_DEVICEMAP = 2,
+    CU_MEMHOSTREGISTER_READ_ONLY = 8
 };
 
 typedef CUresult (CUDAAPI *pfn_cuInit)(unsigned int);
@@ -60,6 +64,10 @@ typedef CUresult (CUDAAPI *pfn_cuMemAllocManaged)(CUdeviceptr *, size_t, unsigne
 typedef CUresult (CUDAAPI *pfn_cuMemFree_v2)(CUdeviceptr);
 typedef CUresult (CUDAAPI *pfn_cuMemAllocHost_v2)(void **, size_t);
 typedef CUresult (CUDAAPI *pfn_cuMemFreeHost)(void *);
+typedef CUresult (CUDAAPI *pfn_cuMemHostRegister_v2)(void *, size_t, unsigned int);
+typedef CUresult (CUDAAPI *pfn_cuMemHostUnregister)(void *);
+typedef CUresult (CUDAAPI *pfn_cuMemHostGetDevicePointer_v2)(CUdeviceptr *, void *, unsigned int);
+typedef CUresult (CUDAAPI *pfn_cuFuncGetAttribute)(int *, int, CUfunction);
 typedef CUresult (CUDAAPI *pfn_cuMemcpyHtoDAsync_v2)(CUdeviceptr, const void *, size_t, CUstream);
 typedef CUresult (CUDAAPI *pfn_cuMemcpyDtoHAsync_v2)(void *, CUdeviceptr, size_t, CUstream);
 typedef CUresult (CUDAAPI *pfn_cuMemcpyDtoH_v2)(void *, CUdeviceptr, size_t);
@@ -96,6 +104,10 @@ static struct {
     pfn_cuMemFree_v2 cuMemFree_v2;
     pfn_cuMemAllocHost_v2 cuMemAllocHost_v2;
     pfn_cuMemFreeHost cuMemFreeHost;
+    pfn_cuMemHostRegister_v2 cuMemHostRegister_v2;
+    pfn_cuMemHostUnregister cuMemHostUnregister;
+    pfn_cuMemHostGetDevicePointer_v2 cuMemHostGetDevicePointer_v2;
+    pfn_cuFuncGetAttribute cuFuncGetAttribute;
     pfn_cuMemcpyHtoDAsync_v2 cuMemcpyHtoDAsync_v2;
     pfn_cuMemcpyDtoHAsync_v2 cuMemcpyDtoHAsync_v2;
     pfn_cuMemcpyDtoH_v2 cuMemcpyDtoH_v2;
@@ -148,6 +160,8 @@ static void cu_bump_epoch(void) { __atomic_add_fetch(&g_ctx_epoch, 1, __ATOMIC_R
 /* Bounded reusable pinned host staging pool (64 MiB hard cap, context-scoped LRU eviction). */
 #define STAGE_POOL_MAX_SLOTS 32
 #define STAGE_POOL_MAX_BYTES ((size_t)64 * 1024 * 1024)
+#define DIRECT_STAGE_MAX 64
+#define LIVE_CTX_MAX 64
 
 typedef struct {
     void *ptr;
@@ -157,28 +171,154 @@ typedef struct {
     uint64_t lru;
 } StageSlot;
 
+typedef struct {
+    void *ptr;
+    CUcontext ctx;
+} DirectStageEntry;
+
+typedef struct {
+    CUcontext ctx;
+    int refs;
+    int timed_out;
+} LiveCtxEntry;
+
 static StageSlot g_stage_pool[STAGE_POOL_MAX_SLOTS];
+static DirectStageEntry g_direct_stage[DIRECT_STAGE_MAX];
+static LiveCtxEntry g_live_ctxs[LIVE_CTX_MAX];
 static size_t g_stage_pool_bytes = 0;
 static uint64_t g_stage_lru_clock = 0;
 static int g_active_ctxs = 0;
 
 static void set_errf(const char *fmt, ...);
 
-static int evict_one_idle_locked(CUcontext cur_ctx, void **evicted, int *nev) {
+static int ctx_is_live_locked(CUcontext ctx) {
+    if (!ctx) return 0;
+    for (int i = 0; i < LIVE_CTX_MAX; i++) {
+        if (g_live_ctxs[i].ctx == ctx && g_live_ctxs[i].refs > 0) return 1;
+    }
+    return 0;
+}
+
+static int ctx_is_timed_out_locked(CUcontext ctx) {
+    if (!ctx) return 0;
+    for (int i = 0; i < LIVE_CTX_MAX; i++) {
+        if (g_live_ctxs[i].ctx == ctx && g_live_ctxs[i].refs > 0) return g_live_ctxs[i].timed_out;
+    }
+    return 0;
+}
+
+static void ctx_mark_timed_out(CUcontext ctx) {
+    if (!ctx) return;
+    cu_lock();
+    for (int i = 0; i < LIVE_CTX_MAX; i++) {
+        if (g_live_ctxs[i].ctx == ctx && g_live_ctxs[i].refs > 0) {
+            g_live_ctxs[i].timed_out = 1;
+            break;
+        }
+    }
+    cu_unlock();
+}
+
+static void ctx_register_locked(CUcontext ctx) {
+    int free_i = -1;
+    for (int i = 0; i < LIVE_CTX_MAX; i++) {
+        if (g_live_ctxs[i].ctx == ctx) {
+            g_live_ctxs[i].refs++;
+            return;
+        }
+        if (g_live_ctxs[i].refs == 0 && free_i < 0) free_i = i;
+    }
+    if (free_i >= 0) {
+        g_live_ctxs[free_i].ctx = ctx;
+        g_live_ctxs[free_i].refs = 1;
+        g_live_ctxs[free_i].timed_out = 0;
+    }
+}
+
+static int ctx_unregister_locked(CUcontext ctx) {
+    for (int i = 0; i < LIVE_CTX_MAX; i++) {
+        if (g_live_ctxs[i].ctx == ctx && g_live_ctxs[i].refs > 0) {
+            g_live_ctxs[i].refs--;
+            if (g_live_ctxs[i].refs == 0) {
+                g_live_ctxs[i].ctx = NULL;
+                g_live_ctxs[i].timed_out = 0;
+                return 1; /* last reference to this context */
+            }
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void direct_stage_record_locked(void *ptr, CUcontext ctx) {
+    if (!ptr || !ctx) return;
+    for (int i = 0; i < DIRECT_STAGE_MAX; i++) {
+        if (!g_direct_stage[i].ptr) {
+            g_direct_stage[i].ptr = ptr;
+            g_direct_stage[i].ctx = ctx;
+            return;
+        }
+    }
+}
+
+static CUcontext direct_stage_take_locked(void *ptr) {
+    for (int i = 0; i < DIRECT_STAGE_MAX; i++) {
+        if (g_direct_stage[i].ptr == ptr) {
+            CUcontext c = g_direct_stage[i].ctx;
+            g_direct_stage[i].ptr = NULL;
+            g_direct_stage[i].ctx = NULL;
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static int evict_one_idle_locked(CUcontext cur_ctx, void **evicted, CUcontext *evicted_ctx, int *nev) {
     int vic = -1;
+    /* First prefer an idle slot belonging to cur_ctx; fall back to oldest idle slot on any STILL-LIVE ctx. */
     for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
         if (g_stage_pool[i].ptr && !g_stage_pool[i].in_use && g_stage_pool[i].ctx == cur_ctx) {
             if (vic < 0 || g_stage_pool[i].lru < g_stage_pool[vic].lru) vic = i;
         }
     }
+    if (vic < 0) {
+        for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
+            if (g_stage_pool[i].ptr && !g_stage_pool[i].in_use && ctx_is_live_locked(g_stage_pool[i].ctx)) {
+                if (vic < 0 || g_stage_pool[i].lru < g_stage_pool[vic].lru) vic = i;
+            }
+        }
+    }
     if (vic < 0) return 0;
-    evicted[(*nev)++] = g_stage_pool[vic].ptr;
+    evicted[*nev] = g_stage_pool[vic].ptr;
+    evicted_ctx[*nev] = g_stage_pool[vic].ctx;
+    (*nev)++;
     g_stage_pool_bytes -= g_stage_pool[vic].cap;
     g_stage_pool[vic].ptr = NULL;
     g_stage_pool[vic].ctx = NULL;
     g_stage_pool[vic].cap = 0;
     g_stage_pool[vic].lru = 0;
     return 1;
+}
+
+/* Must be called while holding g_cu_mu so ctxs[i] cannot be concurrently closed by goose_cuda_ctx_close! */
+static void free_evicted_host_ptrs_locked(CUcontext restore_ctx, void **ptrs, CUcontext *ctxs, int n) {
+    if (n <= 0) return;
+    CUcontext bound = restore_ctx;
+    for (int i = 0; i < n; i++) {
+        if (!ptrs[i] || !ctxs[i]) continue;
+        if (ctxs[i] != restore_ctx && !ctx_is_live_locked(ctxs[i])) continue;
+        if (ctxs[i] != bound) {
+            if (g_cu.cuCtxSetCurrent(ctxs[i]) != CU_SUCCESS_CODE) continue;
+            bound = ctxs[i];
+        }
+        g_cu.cuMemFreeHost(ptrs[i]);
+    }
+    if (restore_ctx && bound != restore_ctx) {
+        if (g_cu.cuCtxSetCurrent(restore_ctx) != CU_SUCCESS_CODE) {
+            g_tls_ctx = NULL;
+            g_tls_epoch = 0;
+        }
+    }
 }
 
 static void *stage_acquire(size_t nbytes) {
@@ -192,10 +332,16 @@ static void *stage_acquire(size_t nbytes) {
             set_errf("cuMemAllocHost_v2(%llu) failed (rc=%d)", (unsigned long long)nbytes, rc);
             return NULL;
         }
+        if (cur_ctx) {
+            cu_lock();
+            direct_stage_record_locked(direct, cur_ctx);
+            cu_unlock();
+        }
         return direct;
     }
 
     void *evicted[STAGE_POOL_MAX_SLOTS];
+    CUcontext evicted_ctx[STAGE_POOL_MAX_SLOTS];
     int nev = 0;
 
     cu_lock();
@@ -226,15 +372,14 @@ static void *stage_acquire(size_t nbytes) {
 
     if (in_use_bytes + want <= STAGE_POOL_MAX_BYTES) {
         while (g_stage_pool_bytes + want > STAGE_POOL_MAX_BYTES) {
-            if (!evict_one_idle_locked(cur_ctx, evicted, &nev)) break;
+            if (!evict_one_idle_locked(cur_ctx, evicted, evicted_ctx, &nev)) break;
         }
         if (empty_slots == 0 && nev == 0) {
-            (void)evict_one_idle_locked(cur_ctx, evicted, &nev);
+            (void)evict_one_idle_locked(cur_ctx, evicted, evicted_ctx, &nev);
         }
     }
+    free_evicted_host_ptrs_locked(cur_ctx, evicted, evicted_ctx, nev);
     cu_unlock();
-
-    for (int i = 0; i < nev; i++) g_cu.cuMemFreeHost(evicted[i]);
 
     void *fresh = NULL;
     CUresult rc = g_cu.cuMemAllocHost_v2(&fresh, want);
@@ -244,6 +389,7 @@ static void *stage_acquire(size_t nbytes) {
     }
 
     cu_lock();
+    int stored = 0;
     if (g_stage_pool_bytes + want <= STAGE_POOL_MAX_BYTES) {
         for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
             if (!g_stage_pool[i].ptr) {
@@ -253,10 +399,12 @@ static void *stage_acquire(size_t nbytes) {
                 g_stage_pool[i].in_use = 1;
                 g_stage_pool[i].lru = ++g_stage_lru_clock;
                 g_stage_pool_bytes += want;
+                stored = 1;
                 break;
             }
         }
     }
+    if (!stored) direct_stage_record_locked(fresh, cur_ctx);
     cu_unlock();
     return fresh;
 }
@@ -272,25 +420,40 @@ static void stage_release(void *ptr) {
             return;
         }
     }
+    CUcontext owner = direct_stage_take_locked(ptr);
+    if (!owner) owner = g_tls_ctx;
+    if (owner && ctx_is_live_locked(owner)) {
+        void *one_p[1] = { ptr };
+        CUcontext one_c[1] = { owner };
+        free_evicted_host_ptrs_locked(g_tls_ctx, one_p, one_c, 1);
+    }
     cu_unlock();
-    g_cu.cuMemFreeHost(ptr);
 }
 
-static void stage_pool_drain_ctx(CUcontext ctx, int clear_all_orphans, int can_free) {
+/* Caller holds g_cu_mu. Only frees slots belonging to `ctx` (still bound) or other STILL-LIVE contexts. */
+static void stage_pool_drain_ctx_locked(CUcontext ctx, int clear_all_orphans, int can_free) {
     void *to_free[STAGE_POOL_MAX_SLOTS];
+    CUcontext to_free_ctx[STAGE_POOL_MAX_SLOTS];
     int nf = 0;
-    cu_lock();
     for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
         if (!g_stage_pool[i].ptr) continue;
         if (!g_stage_pool[i].in_use && (clear_all_orphans || g_stage_pool[i].ctx == ctx)) {
-            if (can_free && g_stage_pool[i].ctx == ctx) to_free[nf++] = g_stage_pool[i].ptr;
+            if (can_free && g_stage_pool[i].ctx == ctx) {
+                to_free[nf] = g_stage_pool[i].ptr;
+                to_free_ctx[nf] = ctx;
+                nf++;
+            } else if (clear_all_orphans && g_stage_pool[i].ctx && g_stage_pool[i].ctx != ctx &&
+                       ctx_is_live_locked(g_stage_pool[i].ctx)) {
+                to_free[nf] = g_stage_pool[i].ptr;
+                to_free_ctx[nf] = g_stage_pool[i].ctx;
+                nf++;
+            }
             g_stage_pool_bytes -= g_stage_pool[i].cap;
             g_stage_pool[i].ptr = NULL;
             g_stage_pool[i].ctx = NULL;
             g_stage_pool[i].cap = 0;
             g_stage_pool[i].lru = 0;
         } else if (clear_all_orphans) {
-            /* Clear orphaned in_use entries without freeing live pointers so dead handles can never recycle. */
             g_stage_pool_bytes -= g_stage_pool[i].cap;
             g_stage_pool[i].ptr = NULL;
             g_stage_pool[i].ctx = NULL;
@@ -300,8 +463,7 @@ static void stage_pool_drain_ctx(CUcontext ctx, int clear_all_orphans, int can_f
         }
     }
     if (clear_all_orphans) g_stage_pool_bytes = 0;
-    cu_unlock();
-    for (int i = 0; i < nf; i++) g_cu.cuMemFreeHost(to_free[i]);
+    free_evicted_host_ptrs_locked(can_free ? ctx : NULL, to_free, to_free_ctx, nf);
 }
 
 static void set_err_locked(const char *msg) {
@@ -386,8 +548,12 @@ static int ensure_cuda_loaded(void) {
     LOAD_SYM(cuModuleGetFunction, "cuModuleGetFunction");
     LOAD_SYM(cuLaunchKernel, "cuLaunchKernel");
 #undef LOAD_SYM
-    /* Optional managed memory symbol for UMA/UnifiedZeroCopy paths. */
+    /* Optional managed/host-register/occupancy symbols for UMA, zero-copy SharedPage, and telemetry. */
     g_cu.cuMemAllocManaged = (pfn_cuMemAllocManaged)cu_sym(lib, "cuMemAllocManaged");
+    g_cu.cuMemHostRegister_v2 = (pfn_cuMemHostRegister_v2)cu_sym(lib, "cuMemHostRegister_v2");
+    g_cu.cuMemHostUnregister = (pfn_cuMemHostUnregister)cu_sym(lib, "cuMemHostUnregister");
+    g_cu.cuMemHostGetDevicePointer_v2 = (pfn_cuMemHostGetDevicePointer_v2)cu_sym(lib, "cuMemHostGetDevicePointer_v2");
+    g_cu.cuFuncGetAttribute = (pfn_cuFuncGetAttribute)cu_sym(lib, "cuFuncGetAttribute");
 
     CUresult rc = g_cu.cuInit(0);
     if (rc != CU_SUCCESS_CODE) {
@@ -469,6 +635,7 @@ uint64_t goose_cuda_ctx_open(int32_t dev_idx) {
     g_tls_ctx = ctx;
     g_tls_epoch = cu_load_epoch();
     cu_lock();
+    ctx_register_locked(ctx);
     g_active_ctxs++;
     cu_unlock();
     return (uint64_t)(uintptr_t)ctx;
@@ -492,19 +659,31 @@ int32_t goose_cuda_ctx_bind(uint64_t ctx_h) {
 void goose_cuda_ctx_close(int32_t dev_idx, uint64_t ctx_h) {
     if (!ensure_cuda_loaded() || !ctx_h) return;
     CUcontext c = (CUcontext)(uintptr_t)ctx_h;
-    int bound = (g_cu.cuCtxSetCurrent(c) == CU_SUCCESS_CODE);
-    int last = 0;
+    CUcontext prev_ctx = g_tls_ctx;
     cu_lock();
+    int bound = (g_cu.cuCtxSetCurrent(c) == CU_SUCCESS_CODE);
+    int last_for_ctx = ctx_unregister_locked(c);
+    int last_global = 0;
     if (g_active_ctxs > 0) g_active_ctxs--;
-    if (g_active_ctxs == 0) last = 1;
-    cu_unlock();
-    stage_pool_drain_ctx(c, last, bound);
+    if (g_active_ctxs == 0) last_global = 1;
+    if (last_for_ctx || last_global) {
+        stage_pool_drain_ctx_locked(c, last_global, bound);
+    }
     cu_bump_epoch();
-    if (g_tls_ctx == c) { g_tls_ctx = NULL; g_tls_epoch = 0; }
     CUdevice dev = 0;
     if (g_cu.cuDeviceGet(&dev, dev_idx) == CU_SUCCESS_CODE) {
         g_cu.cuDevicePrimaryCtxRelease(dev);
     }
+    /* Fix g_tls_ctx desync: cuCtxSetCurrent(c) overwrote the thread's current context! */
+    if (prev_ctx && prev_ctx != c && ctx_is_live_locked(prev_ctx) &&
+        g_cu.cuCtxSetCurrent(prev_ctx) == CU_SUCCESS_CODE) {
+        g_tls_ctx = prev_ctx;
+        g_tls_epoch = cu_load_epoch();
+    } else {
+        g_tls_ctx = NULL;
+        g_tls_epoch = 0;
+    }
+    cu_unlock();
 }
 
 int64_t goose_cuda_staging_pool_bytes(void) {
@@ -566,6 +745,62 @@ float goose_cuda_event_elapsed(uint64_t start_ev, uint64_t end_ev) {
     return ms;
 }
 
+static double cu_now_ms(void) {
+#ifdef _WIN32
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
+}
+
+static int cu_is_device_lost_rc(CUresult rc) {
+    return rc == 702 /* LAUNCH_TIMEOUT */ || rc == 700 /* ILLEGAL_ADDRESS */ ||
+           rc == 719 /* LAUNCH_FAILED */  || rc == 709 /* CONTEXT_IS_DESTROYED */ ||
+           rc == 999 /* UNKNOWN */        || rc == 100 /* NO_DEVICE */;
+}
+
+/* Bounded event wait returning 0=Ok, 1=Timeout, 2=DeviceLost, -1=Error (never hangs indefinitely on TDR). */
+int32_t goose_cuda_event_wait_ms(uint64_t ev_h, int64_t timeout_ms) {
+    if (!ensure_cuda_loaded() || !ev_h) return -1;
+    CUevent ev = (CUevent)(uintptr_t)ev_h;
+    if (!g_cu.cuEventQuery) {
+        CUresult rc = g_cu.cuEventSynchronize(ev);
+        if (rc == CU_SUCCESS_CODE) return 0;
+        if (cu_is_device_lost_rc(rc)) { ctx_mark_timed_out(g_tls_ctx); return 2; }
+        return -1;
+    }
+    double t0 = cu_now_ms();
+    double limit = (timeout_ms > 0) ? (double)timeout_ms : 1500.0;
+    int spins = 0;
+    for (;;) {
+        CUresult rc = g_cu.cuEventQuery(ev);
+        if (rc == CU_SUCCESS_CODE) return 0;
+        if (rc != 600) { /* not CUDA_ERROR_NOT_READY */
+            set_errf("cuEventQuery failed (rc=%d)", rc);
+            if (cu_is_device_lost_rc(rc)) { ctx_mark_timed_out(g_tls_ctx); return 2; }
+            return -1;
+        }
+        if ((cu_now_ms() - t0) >= limit) {
+            ctx_mark_timed_out(g_tls_ctx);
+            set_errf("CUDA event wait timed out after %.1f ms", limit);
+            return 1;
+        }
+        spins++;
+        if (spins > 64) {
+#ifdef _WIN32
+            Sleep(spins > 256 ? 1 : 0);
+#else
+            usleep(spins > 256 ? 1000 : 50);
+#endif
+        }
+    }
+}
+
 void goose_cuda_event_destroy(uint64_t ev_h) {
     if (!ensure_cuda_loaded() || !ev_h) return;
     g_cu.cuEventDestroy_v2((CUevent)(uintptr_t)ev_h);
@@ -620,8 +855,64 @@ int32_t goose_cuda_managed_write(uint64_t dptr, int64_t off, cuda_bytes src) {
     return 0;
 }
 
+int32_t goose_cuda_managed_read_u32(uint64_t dptr, cuda_mut_u32s dst) {
+    if (!ensure_cuda_loaded() || dst.len < 0 || dst.len > INT64_MAX / 4 ||
+        (uint64_t)dst.len > (uint64_t)(SIZE_MAX / 4u)) return -1;
+    int64_t nb = dst.len * 4;
+    if (!managed_range_ok(dptr, 0, nb) || (nb > 0 && !dst.data)) return -1;
+    if (nb > 0) memmove(dst.data, (const void *)(uintptr_t)dptr, (size_t)nb);
+    return 0;
+}
+
+int32_t goose_cuda_managed_read_f32(uint64_t dptr, cuda_mut_f32s dst) {
+    if (!ensure_cuda_loaded() || dst.len < 0 || dst.len > INT64_MAX / 4 ||
+        (uint64_t)dst.len > (uint64_t)(SIZE_MAX / 4u)) return -1;
+    int64_t nb = dst.len * 4;
+    if (!managed_range_ok(dptr, 0, nb) || (nb > 0 && !dst.data)) return -1;
+    if (nb > 0) memmove(dst.data, (const void *)(uintptr_t)dptr, (size_t)nb);
+    return 0;
+}
+
+/* Zero-copy read-only host page registration for Axiom A1 `GpuSharedRo<T>`. */
+uint64_t goose_cuda_host_register(uint64_t host_ptr, int64_t nbytes) {
+    if (!ensure_cuda_loaded() || !host_ptr || nbytes <= 0 || (uint64_t)nbytes > (uint64_t)SIZE_MAX) return 0;
+    if (!g_cu.cuMemHostRegister_v2 || !g_cu.cuMemHostGetDevicePointer_v2) return 0;
+    void *p = (void *)(uintptr_t)host_ptr;
+    CUresult rc = g_cu.cuMemHostRegister_v2(p, (size_t)nbytes,
+                                            CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_READ_ONLY);
+    /* Windows WDDM drivers may reject READ_ONLY (CUDA_ERROR_NOT_SUPPORTED=801); retry with DEVICEMAP alone. */
+    if (rc != CU_SUCCESS_CODE) {
+        rc = g_cu.cuMemHostRegister_v2(p, (size_t)nbytes, CU_MEMHOSTREGISTER_DEVICEMAP);
+    }
+    if (rc != CU_SUCCESS_CODE) return 0;
+    CUdeviceptr dptr = 0;
+    rc = g_cu.cuMemHostGetDevicePointer_v2(&dptr, p, 0);
+    if (rc != CU_SUCCESS_CODE || !dptr) {
+        if (g_cu.cuMemHostUnregister) g_cu.cuMemHostUnregister(p);
+        return 0;
+    }
+    return (uint64_t)dptr;
+}
+
+void goose_cuda_host_unregister(uint64_t host_ptr) {
+    if (!ensure_cuda_loaded() || !host_ptr || !g_cu.cuMemHostUnregister) return;
+    (void)g_cu.cuMemHostUnregister((void *)(uintptr_t)host_ptr);
+}
+
+int32_t goose_cuda_func_attr(uint64_t fn_h, int32_t attr) {
+    if (!ensure_cuda_loaded() || !fn_h || !g_cu.cuFuncGetAttribute) return -1;
+    int val = 0;
+    if (g_cu.cuFuncGetAttribute(&val, attr, (CUfunction)(uintptr_t)fn_h) != CU_SUCCESS_CODE) return -1;
+    return (int32_t)val;
+}
+
 void goose_cuda_free(uint64_t dptr) {
     if (!ensure_cuda_loaded() || !dptr) return;
+    /* Do not block indefinitely in cuMemFree_v2 on a context that already hit a GPU TDR timeout. */
+    cu_lock();
+    int to = ctx_is_timed_out_locked(g_tls_ctx);
+    cu_unlock();
+    if (to) return;
     g_cu.cuMemFree_v2((CUdeviceptr)dptr);
 }
 

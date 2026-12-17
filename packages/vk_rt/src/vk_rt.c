@@ -31,6 +31,7 @@ static double vk_now_ms(void) {
 #include <dlfcn.h>
 #include <time.h>
 #include <pthread.h>
+#include <unistd.h>
 typedef void *vk_dl_t;
 static vk_dl_t vk_dl_open(const char *p) { return dlopen(p, RTLD_LAZY | RTLD_LOCAL); }
 static void *vk_dl_sym(vk_dl_t h, const char *s) { return dlsym(h, s); }
@@ -102,6 +103,9 @@ typedef void (VK_CALL *PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS 0
 #define VK_NOT_READY 1
+#define VK_TIMEOUT 2
+#define VK_INCOMPLETE 5
+#define VK_ERROR_DEVICE_LOST (-4)
 #define VK_WHOLE_SIZE (~0ULL)
 #define VK_MAKE_API_VERSION(v, ma, mi, pa) ((((uint32_t)(v))<<29)|(((uint32_t)(ma))<<22)|(((uint32_t)(mi))<<12)|((uint32_t)(pa)))
 
@@ -116,6 +120,7 @@ typedef void (VK_CALL *PFN_vkVoidFunction)(void);
 #define VK_STYPE_QUERY_POOL_CREATE_INFO           11
 #define VK_STYPE_BUFFER_CREATE_INFO               12
 #define VK_STYPE_SHADER_MODULE_CREATE_INFO        16
+#define VK_STYPE_PIPELINE_CACHE_CREATE_INFO       17
 #define VK_STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO 18
 #define VK_STYPE_COMPUTE_PIPELINE_CREATE_INFO     29
 #define VK_STYPE_PIPELINE_LAYOUT_CREATE_INFO      30
@@ -127,6 +132,12 @@ typedef void (VK_CALL *PFN_vkVoidFunction)(void);
 #define VK_STYPE_COMMAND_BUFFER_ALLOCATE_INFO     40
 #define VK_STYPE_COMMAND_BUFFER_BEGIN_INFO        42
 #define VK_STYPE_MEMORY_BARRIER                   46
+#define VK_STYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO   1000072008u
+#define VK_STYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT  1000178000u
+#define VK_STYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT   1000178001u
+#define VK_STYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT 1000178002u
+#define VK_STYPE_PHYSICAL_DEVICE_PROPERTIES_2         1000059001u
+#define VK_EXT_MEM_HANDLE_HOST_ALLOC_BIT              0x00000080u
 
 #define VK_QUEUE_COMPUTE_BIT            0x00000002u
 #define VK_MEM_DEVICE_LOCAL_BIT         0x00000001u
@@ -144,11 +155,13 @@ typedef void (VK_CALL *PFN_vkVoidFunction)(void);
 #define VK_CMD_BUF_ONE_TIME_SUBMIT_BIT  0x00000001u
 #define VK_PIPELINE_BIND_COMPUTE        1u
 #define VK_STAGE_COMPUTE_BIT            0x00000800u
+#define VK_STAGE_TRANSFER_BIT           0x00001000u
 #define VK_STAGE_HOST_BIT               0x00004000u
 #define VK_ACCESS_SHADER_READ_BIT       0x00000020u
 #define VK_ACCESS_SHADER_WRITE_BIT      0x00000040u
+#define VK_ACCESS_TRANSFER_READ_BIT     0x00000800u
+#define VK_ACCESS_TRANSFER_WRITE_BIT    0x00001000u
 #define VK_ACCESS_HOST_READ_BIT         0x00002000u
-#define VK_INCOMPLETE                   5
 #define VK_QUERY_TYPE_TIMESTAMP         2u
 #define VK_QUERY_RESULT_64_BIT          0x00000001u
 #define VK_QUERY_RESULT_WAIT_BIT        0x00000002u
@@ -250,14 +263,22 @@ typedef struct { uint32_t sType; const void *pNext; VkFlags flags; uint32_t quer
 typedef struct { uint32_t sType; const void *pNext; uint32_t waitSemaphoreCount; const VkSemaphore *pWaitSemaphores; const VkFlags *pWaitDstStageMask; uint32_t commandBufferCount; const VkCommandBuffer *pCommandBuffers; uint32_t signalSemaphoreCount; const VkSemaphore *pSignalSemaphores; } VkSubmitInfo;
 typedef struct { VkDeviceSize srcOffset; VkDeviceSize dstOffset; VkDeviceSize size; } VkBufferCopy;
 typedef struct { uint32_t sType; const void *pNext; VkFlags srcAccessMask; VkFlags dstAccessMask; } VkMemoryBarrier;
+typedef struct { uint32_t sType; const void *pNext; VkFlags flags; size_t initialDataSize; const void *pInitialData; } VkPipelineCacheCreateInfo;
+typedef struct { uint32_t sType; const void *pNext; uint32_t handleTypes; } VkExternalMemoryBufferCreateInfo;
+typedef struct { uint32_t sType; const void *pNext; uint32_t handleType; void *pHostPointer; } VkImportMemoryHostPointerInfoEXT;
+typedef struct { uint32_t sType; void *pNext; uint32_t memoryTypeBits; } VkMemoryHostPointerPropertiesEXT;
+typedef struct { uint32_t sType; void *pNext; VkDeviceSize minImportedHostPointerAlignment; } VkPhysicalDeviceExternalMemoryHostPropertiesEXT;
+typedef struct { uint32_t sType; void *pNext; VkPhysicalDeviceProperties properties; } VkPhysicalDeviceProperties2;
 
 /* ---- Function pointer types ---- */
 typedef PFN_vkVoidFunction (VK_CALL *PFN_vkGetInstanceProcAddr)(VkInstance, const char *);
 typedef PFN_vkVoidFunction (VK_CALL *PFN_vkGetDeviceProcAddr)(VkDevice, const char *);
 typedef VkResult (VK_CALL *PFN_vkEnumerateInstanceExtensionProperties)(const char *, uint32_t *, VkExtensionProperties *);
+typedef VkResult (VK_CALL *PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
 typedef VkResult (VK_CALL *PFN_vkCreateInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
 typedef VkResult (VK_CALL *PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
 typedef void (VK_CALL *PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+typedef void (VK_CALL *PFN_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
 typedef void (VK_CALL *PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
 typedef void (VK_CALL *PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
 typedef VkResult (VK_CALL *PFN_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
@@ -282,16 +303,20 @@ typedef VkResult (VK_CALL *PFN_vkCreateDescriptorSetLayout)(VkDevice, const VkDe
 typedef void (VK_CALL *PFN_vkDestroyDescriptorSetLayout)(VkDevice, VkDescriptorSetLayout, const void *);
 typedef VkResult (VK_CALL *PFN_vkCreatePipelineLayout)(VkDevice, const VkPipelineLayoutCreateInfo *, const void *, VkPipelineLayout *);
 typedef void (VK_CALL *PFN_vkDestroyPipelineLayout)(VkDevice, VkPipelineLayout, const void *);
+typedef VkResult (VK_CALL *PFN_vkCreatePipelineCache)(VkDevice, const VkPipelineCacheCreateInfo *, const void *, VkPipelineCache *);
+typedef void (VK_CALL *PFN_vkDestroyPipelineCache)(VkDevice, VkPipelineCache, const void *);
 typedef VkResult (VK_CALL *PFN_vkCreateComputePipelines)(VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo *, const void *, VkPipeline *);
 typedef void (VK_CALL *PFN_vkDestroyPipeline)(VkDevice, VkPipeline, const void *);
 typedef VkResult (VK_CALL *PFN_vkCreateDescriptorPool)(VkDevice, const VkDescriptorPoolCreateInfo *, const void *, VkDescriptorPool *);
 typedef void (VK_CALL *PFN_vkDestroyDescriptorPool)(VkDevice, VkDescriptorPool, const void *);
+typedef VkResult (VK_CALL *PFN_vkResetDescriptorPool)(VkDevice, VkDescriptorPool, VkFlags);
 typedef VkResult (VK_CALL *PFN_vkAllocateDescriptorSets)(VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *);
 typedef void (VK_CALL *PFN_vkUpdateDescriptorSets)(VkDevice, uint32_t, const VkWriteDescriptorSet *, uint32_t, const void *);
 typedef VkResult (VK_CALL *PFN_vkCreateCommandPool)(VkDevice, const VkCommandPoolCreateInfo *, const void *, VkCommandPool *);
 typedef void (VK_CALL *PFN_vkDestroyCommandPool)(VkDevice, VkCommandPool, const void *);
 typedef VkResult (VK_CALL *PFN_vkAllocateCommandBuffers)(VkDevice, const VkCommandBufferAllocateInfo *, VkCommandBuffer *);
 typedef void (VK_CALL *PFN_vkFreeCommandBuffers)(VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer *);
+typedef VkResult (VK_CALL *PFN_vkResetCommandBuffer)(VkCommandBuffer, VkFlags);
 typedef VkResult (VK_CALL *PFN_vkBeginCommandBuffer)(VkCommandBuffer, const VkCommandBufferBeginInfo *);
 typedef VkResult (VK_CALL *PFN_vkEndCommandBuffer)(VkCommandBuffer);
 typedef void (VK_CALL *PFN_vkCmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline);
@@ -304,11 +329,13 @@ typedef void (VK_CALL *PFN_vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, ui
 typedef void (VK_CALL *PFN_vkCmdWriteTimestamp)(VkCommandBuffer, VkFlags, VkQueryPool, uint32_t);
 typedef VkResult (VK_CALL *PFN_vkCreateFence)(VkDevice, const VkFenceCreateInfo *, const void *, VkFence *);
 typedef void (VK_CALL *PFN_vkDestroyFence)(VkDevice, VkFence, const void *);
+typedef VkResult (VK_CALL *PFN_vkResetFences)(VkDevice, uint32_t, const VkFence *);
 typedef VkResult (VK_CALL *PFN_vkWaitForFences)(VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t);
 typedef VkResult (VK_CALL *PFN_vkGetFenceStatus)(VkDevice, VkFence);
 typedef VkResult (VK_CALL *PFN_vkCreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo *, const void *, VkQueryPool *);
 typedef void (VK_CALL *PFN_vkDestroyQueryPool)(VkDevice, VkQueryPool, const void *);
 typedef VkResult (VK_CALL *PFN_vkGetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void *, VkDeviceSize, VkFlags);
+typedef VkResult (VK_CALL *PFN_vkGetMemoryHostPointerPropertiesEXT)(VkDevice, uint32_t, const void *, VkMemoryHostPointerPropertiesEXT *);
 
 /* ---- Global loader state ---- */
 #ifdef _WIN32
@@ -335,12 +362,23 @@ static _Thread_local char g_vk_err[512];
 static PFN_vkGetInstanceProcAddr g_vkGetInstanceProcAddr;
 static PFN_vkGetDeviceProcAddr g_vkGetDeviceProcAddr;
 static PFN_vkEnumerateInstanceExtensionProperties g_vkEnumInstExts;
+static PFN_vkEnumerateDeviceExtensionProperties g_vkEnumDevExts;
 static PFN_vkCreateInstance g_vkCreateInstance;
 static PFN_vkEnumeratePhysicalDevices g_vkEnumPhysicalDevices;
 static PFN_vkGetPhysicalDeviceProperties g_vkGetPhysicalDeviceProperties;
+static PFN_vkGetPhysicalDeviceProperties2 g_vkGetPhysicalDeviceProperties2;
 static PFN_vkGetPhysicalDeviceMemoryProperties g_vkGetPhysicalDeviceMemoryProperties;
 static PFN_vkGetPhysicalDeviceQueueFamilyProperties g_vkGetPhysicalDeviceQueueFamilyProperties;
 static PFN_vkCreateDevice g_vkCreateDevice;
+#ifdef _WIN32
+static volatile LONG64 g_vk_default_timeout_ns = 1500000000LL; /* 1500 ms bounded TDR default */
+static uint64_t gvk_load_timeout_ns(void) { return (uint64_t)InterlockedCompareExchange64(&g_vk_default_timeout_ns, 0, 0); }
+static void gvk_store_timeout_ns(uint64_t v) { InterlockedExchange64(&g_vk_default_timeout_ns, (LONG64)v); }
+#else
+static uint64_t g_vk_default_timeout_ns = 1500000000ULL;
+static uint64_t gvk_load_timeout_ns(void) { return __atomic_load_n(&g_vk_default_timeout_ns, __ATOMIC_ACQUIRE); }
+static void gvk_store_timeout_ns(uint64_t v) { __atomic_store_n(&g_vk_default_timeout_ns, v, __ATOMIC_RELEASE); }
+#endif
 
 static void gvk_set_err(const char *msg) {
     if (!msg) msg = "unknown Vulkan error";
@@ -451,7 +489,11 @@ static void gvk_init_impl(void) {
     if (r != VK_SUCCESS || !g_vk_inst) { gvk_set_res("vkCreateInstance", r); return; }
 
     g_vkEnumPhysicalDevices = (PFN_vkEnumeratePhysicalDevices)g_vkGetInstanceProcAddr(g_vk_inst, "vkEnumeratePhysicalDevices");
+    g_vkEnumDevExts = (PFN_vkEnumerateDeviceExtensionProperties)g_vkGetInstanceProcAddr(g_vk_inst, "vkEnumerateDeviceExtensionProperties");
     g_vkGetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceProperties");
+    g_vkGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceProperties2");
+    if (!g_vkGetPhysicalDeviceProperties2)
+        g_vkGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceProperties2KHR");
     g_vkGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceMemoryProperties");
     g_vkGetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceQueueFamilyProperties");
     g_vkCreateDevice = (PFN_vkCreateDevice)g_vkGetInstanceProcAddr(g_vk_inst, "vkCreateDevice");
@@ -501,6 +543,9 @@ static void gvk_ensure_init(void) {
 #endif
 
 /* ---- Device context & objects ---- */
+#define GVK_PASS_POOL_SIZE 8
+#define GVK_HAZ_CAP 64
+
 typedef struct VkCtxObj VkCtxObj;
 typedef struct VkBufObj {
     VkCtxObj *ctx;
@@ -509,6 +554,9 @@ typedef struct VkBufObj {
     uint64_t size;
     void *mapped;
     int is_coherent;
+    int is_imported;
+    int is_internal; /* owned by ctx itself (stage / pooled ubo), not counted in live_children */
+    struct VkBufObj *next_retired;
 } VkBufObj;
 
 typedef struct VkPipeObj {
@@ -519,6 +567,7 @@ typedef struct VkPipeObj {
     VkPipeline pipe;
     uint32_t num_ro, num_rw, num_ubo;
     uint32_t ubo_size;
+    struct VkPipeObj *next_retired;
 } VkPipeObj;
 
 typedef struct VkPassObj {
@@ -528,13 +577,32 @@ typedef struct VkPassObj {
     VkDescriptorPool dpool;
     VkQueryPool qpool;
     int has_ts;
+    int ended;
     int submitted;
     int ndisp;
+    int pooled;      /* 1 = belongs to ctx->pass_pool[pool_idx] */
+    int in_use;      /* 1 = checked out to caller or in-flight */
+    int pool_idx;
     double host_t0;
     VkBufObj *ubo_buf;
     uint64_t ubo_off;
     uint64_t ubo_cap;
+    /* Automatic RAW / WAW / WAR hazard tracker across dispatches within a pass. */
+    VkBuffer written[GVK_HAZ_CAP];
+    uint32_t n_written;
+    VkBuffer read[GVK_HAZ_CAP];
+    uint32_t n_read;
+    int haz_overflow;
+    uint32_t barriers_emitted;
+    struct VkPassObj *next_retired;
 } VkPassObj;
+
+typedef struct VkRetiredOneshot {
+    VkCommandBuffer cmd;
+    VkFence fence;
+    VkBufObj *detached_stage;
+    struct VkRetiredOneshot *next;
+} VkRetiredOneshot;
 
 struct VkCtxObj {
     int dev_idx;
@@ -543,12 +611,31 @@ struct VkCtxObj {
     uint32_t ts_bits;
     float ts_period;
     uint64_t min_ubo_align;
+    uint64_t min_host_ptr_align;
+    int has_ext_host_mem;
+    int has_timed_out;
+    int closing;
+    int live_children;
+    int inflight_passes;
+#ifdef _WIN32
+    SRWLOCK mu;
+#else
+    pthread_mutex_t mu;
+#endif
     VkDevice dev;
     VkQueue queue;
     VkCommandPool cpool;
+    VkPipelineCache pcache;
     VkPhysicalDeviceMemoryProperties mprops;
-    /* Reusable staging buffer (bounded 64 MiB cap) for Discrete transfers. */
+    /* Reusable staging buffer (bounded 64 MiB cap) for Discrete transfers (guarded by mu). */
     VkBufObj *stage;
+    /* Pooled reusable compute passes (0 vkAllocateMemory/vkCreateDescriptorPool per pass). */
+    VkPassObj *pass_pool[GVK_PASS_POOL_SIZE];
+    /* Retired lists drained cleanly in gvk_ctx_destroy_now after DeviceWaitIdle (0 VVL DestroyDevice leaks). */
+    VkPassObj *retired_passes;
+    VkBufObj *retired_bufs;
+    VkPipeObj *retired_pipes;
+    VkRetiredOneshot *retired_oneshots;
     /* Device function pointers. */
     PFN_vkDestroyDevice DestroyDevice;
     PFN_vkGetDeviceQueue GetDeviceQueue;
@@ -571,16 +658,20 @@ struct VkCtxObj {
     PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout;
     PFN_vkCreatePipelineLayout CreatePipelineLayout;
     PFN_vkDestroyPipelineLayout DestroyPipelineLayout;
+    PFN_vkCreatePipelineCache CreatePipelineCache;
+    PFN_vkDestroyPipelineCache DestroyPipelineCache;
     PFN_vkCreateComputePipelines CreateComputePipelines;
     PFN_vkDestroyPipeline DestroyPipeline;
     PFN_vkCreateDescriptorPool CreateDescriptorPool;
     PFN_vkDestroyDescriptorPool DestroyDescriptorPool;
+    PFN_vkResetDescriptorPool ResetDescriptorPool;
     PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
     PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
     PFN_vkCreateCommandPool CreateCommandPool;
     PFN_vkDestroyCommandPool DestroyCommandPool;
     PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
     PFN_vkFreeCommandBuffers FreeCommandBuffers;
+    PFN_vkResetCommandBuffer ResetCommandBuffer;
     PFN_vkBeginCommandBuffer BeginCommandBuffer;
     PFN_vkEndCommandBuffer EndCommandBuffer;
     PFN_vkCmdBindPipeline CmdBindPipeline;
@@ -593,12 +684,45 @@ struct VkCtxObj {
     PFN_vkCmdWriteTimestamp CmdWriteTimestamp;
     PFN_vkCreateFence CreateFence;
     PFN_vkDestroyFence DestroyFence;
+    PFN_vkResetFences ResetFences;
     PFN_vkWaitForFences WaitForFences;
     PFN_vkGetFenceStatus GetFenceStatus;
     PFN_vkCreateQueryPool CreateQueryPool;
     PFN_vkDestroyQueryPool DestroyQueryPool;
     PFN_vkGetQueryPoolResults GetQueryPoolResults;
+    PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
 };
+
+static void gvk_ctx_lock(VkCtxObj *c) {
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&c->mu);
+#else
+    pthread_mutex_lock(&c->mu);
+#endif
+}
+static void gvk_ctx_unlock(VkCtxObj *c) {
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&c->mu);
+#else
+    pthread_mutex_unlock(&c->mu);
+#endif
+}
+static void gvk_ctx_destroy_now(VkCtxObj *c);
+static void gvk_ctx_retain_child(VkCtxObj *c) {
+    if (!c) return;
+    gvk_ctx_lock(c);
+    c->live_children++;
+    gvk_ctx_unlock(c);
+}
+static void gvk_ctx_release_child(VkCtxObj *c) {
+    if (!c) return;
+    int do_destroy = 0;
+    gvk_ctx_lock(c);
+    if (c->live_children > 0) c->live_children--;
+    if (c->closing && c->live_children == 0) do_destroy = 1;
+    gvk_ctx_unlock(c);
+    if (do_destroy) gvk_ctx_destroy_now(c);
+}
 
 #define LOAD_DEV(c, fn) do { (c)->fn = (PFN_vk##fn)g_vkGetDeviceProcAddr((c)->dev, "vk" #fn); if (!(c)->fn) { gvk_set_err("missing device fn vk" #fn); return 0; } } while (0)
 
@@ -624,16 +748,20 @@ static int gvk_load_dev_fns(VkCtxObj *c) {
     LOAD_DEV(c, DestroyDescriptorSetLayout);
     LOAD_DEV(c, CreatePipelineLayout);
     LOAD_DEV(c, DestroyPipelineLayout);
+    LOAD_DEV(c, CreatePipelineCache);
+    LOAD_DEV(c, DestroyPipelineCache);
     LOAD_DEV(c, CreateComputePipelines);
     LOAD_DEV(c, DestroyPipeline);
     LOAD_DEV(c, CreateDescriptorPool);
     LOAD_DEV(c, DestroyDescriptorPool);
+    LOAD_DEV(c, ResetDescriptorPool);
     LOAD_DEV(c, AllocateDescriptorSets);
     LOAD_DEV(c, UpdateDescriptorSets);
     LOAD_DEV(c, CreateCommandPool);
     LOAD_DEV(c, DestroyCommandPool);
     LOAD_DEV(c, AllocateCommandBuffers);
     LOAD_DEV(c, FreeCommandBuffers);
+    LOAD_DEV(c, ResetCommandBuffer);
     LOAD_DEV(c, BeginCommandBuffer);
     LOAD_DEV(c, EndCommandBuffer);
     LOAD_DEV(c, CmdBindPipeline);
@@ -646,16 +774,22 @@ static int gvk_load_dev_fns(VkCtxObj *c) {
     LOAD_DEV(c, CmdWriteTimestamp);
     LOAD_DEV(c, CreateFence);
     LOAD_DEV(c, DestroyFence);
+    LOAD_DEV(c, ResetFences);
     LOAD_DEV(c, WaitForFences);
     LOAD_DEV(c, GetFenceStatus);
     LOAD_DEV(c, CreateQueryPool);
     LOAD_DEV(c, DestroyQueryPool);
     LOAD_DEV(c, GetQueryPoolResults);
+    if (c->has_ext_host_mem) {
+        c->GetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+            g_vkGetDeviceProcAddr(c->dev, "vkGetMemoryHostPointerPropertiesEXT");
+        if (!c->GetMemoryHostPointerPropertiesEXT) c->has_ext_host_mem = 0;
+    }
     return 1;
 }
 
 static VkBufObj *gvk_alloc_buf_ex(VkCtxObj *c, uint64_t nbytes, VkFlags usage,
-                                  uint32_t req_flags, uint32_t pref_flags, int want_map) {
+                                  uint32_t req_flags, uint32_t pref_flags, int want_map, int is_internal) {
     if (!c) return NULL;
     if (nbytes < 4) nbytes = 4;
     VkBufferCreateInfo bci;
@@ -700,52 +834,111 @@ static VkBufObj *gvk_alloc_buf_ex(VkCtxObj *c, uint64_t nbytes, VkFlags usage,
     o->size = nbytes;
     o->mapped = mapped;
     o->is_coherent = (c->mprops.memoryTypes[mt].propertyFlags & VK_MEM_HOST_COHERENT_BIT) != 0;
+    o->is_internal = is_internal;
+    if (!is_internal) gvk_ctx_retain_child(c);
     return o;
 }
 
-static void gvk_free_buf(VkBufObj *o) {
+static void gvk_destroy_buf_hw(VkBufObj *o) {
     if (!o) return;
     VkCtxObj *c = o->ctx;
     if (c && c->dev) {
-        if (o->mapped) c->UnmapMemory(c->dev, o->mem);
+        if (o->mapped && !o->is_imported) c->UnmapMemory(c->dev, o->mem);
         if (o->buf) c->DestroyBuffer(c->dev, o->buf, NULL);
         if (o->mem) c->FreeMemory(c->dev, o->mem, NULL);
     }
     free(o);
 }
 
+static void gvk_free_buf(VkBufObj *o) {
+    if (!o) return;
+    VkCtxObj *c = o->ctx;
+    int was_internal = o->is_internal;
+    if (c && !was_internal) {
+        int defer_retire = 0;
+        gvk_ctx_lock(c);
+        if (c->has_timed_out) {
+            o->next_retired = c->retired_bufs;
+            c->retired_bufs = o;
+            defer_retire = 1;
+        }
+        gvk_ctx_unlock(c);
+        if (!defer_retire) gvk_destroy_buf_hw(o);
+        gvk_ctx_release_child(c);
+    } else {
+        gvk_destroy_buf_hw(o);
+    }
+}
+
 #define GVK_MAX_STAGE (64ULL << 20)
 
-static VkBufObj *gvk_ensure_stage(VkCtxObj *c, uint64_t need) {
+/* Caller MUST hold c->mu. */
+static VkBufObj *gvk_ensure_stage_locked(VkCtxObj *c, uint64_t need) {
     if (need > GVK_MAX_STAGE) need = GVK_MAX_STAGE;
     if (c->stage && c->stage->size >= need) return c->stage;
     uint64_t cap = need < (1ULL << 20) ? (1ULL << 20) : need;
-    if (c->stage) { gvk_free_buf(c->stage); c->stage = NULL; }
+    if (c->stage) { gvk_destroy_buf_hw(c->stage); c->stage = NULL; }
     VkBufObj *nb = gvk_alloc_buf_ex(c, cap, VK_BUF_TRANSFER_SRC_BIT | VK_BUF_TRANSFER_DST_BIT,
                                     VK_MEM_HOST_VISIBLE_BIT | VK_MEM_HOST_COHERENT_BIT,
-                                    VK_MEM_HOST_CACHED_BIT, 1);
+                                    VK_MEM_HOST_CACHED_BIT, 1, 1);
     if (!nb) return NULL;
     c->stage = nb;
     return nb;
 }
 
-static int gvk_run_oneshot(VkCtxObj *c, VkCommandBuffer cmd) {
+/* Caller MUST hold c->mu. On timeout/device-lost, retires cmd+fence+stage instead of freeing mid-DMA. */
+static int gvk_run_oneshot_locked(VkCtxObj *c, VkCommandBuffer cmd, int detach_stage_on_timeout) {
     VkResult r = c->EndCommandBuffer(cmd);
-    if (r != VK_SUCCESS) { gvk_set_res("vkEndCommandBuffer", r); return -1; }
+    if (r != VK_SUCCESS) {
+        c->FreeCommandBuffers(c->dev, c->cpool, 1, &cmd);
+        gvk_set_res("vkEndCommandBuffer", r);
+        return -1;
+    }
     VkFenceCreateInfo fci; memset(&fci, 0, sizeof(fci)); fci.sType = VK_STYPE_FENCE_CREATE_INFO;
     VkFence f = 0;
     r = c->CreateFence(c->dev, &fci, NULL, &f);
-    if (r != VK_SUCCESS) { gvk_set_res("vkCreateFence", r); return -1; }
+    if (r != VK_SUCCESS) {
+        c->FreeCommandBuffers(c->dev, c->cpool, 1, &cmd);
+        gvk_set_res("vkCreateFence", r);
+        return -1;
+    }
     VkSubmitInfo si; memset(&si, 0, sizeof(si)); si.sType = VK_STYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
     r = c->QueueSubmit(c->queue, 1, &si, f);
-    if (r == VK_SUCCESS) r = c->WaitForFences(c->dev, 1, &f, 1, ~0ULL);
-    c->DestroyFence(c->dev, f, NULL);
-    if (r != VK_SUCCESS) { gvk_set_res("vkQueueSubmit/Wait", r); return -1; }
-    return 0;
+    if (r != VK_SUCCESS) {
+        c->DestroyFence(c->dev, f, NULL);
+        c->FreeCommandBuffers(c->dev, c->cpool, 1, &cmd);
+        if (r == VK_ERROR_DEVICE_LOST) c->has_timed_out = 1;
+        gvk_set_res("vkQueueSubmit", r);
+        return -1;
+    }
+    r = c->WaitForFences(c->dev, 1, &f, 1, gvk_load_timeout_ns());
+    if (r == VK_SUCCESS) {
+        c->DestroyFence(c->dev, f, NULL);
+        c->FreeCommandBuffers(c->dev, c->cpool, 1, &cmd);
+        return 0;
+    }
+    /* Timeout or DeviceLost: NEVER free in-flight cmd/fence or overwrite c->stage mid-DMA! */
+    c->has_timed_out = 1;
+    VkRetiredOneshot *ro = (VkRetiredOneshot *)calloc(1, sizeof(VkRetiredOneshot));
+    if (ro) {
+        ro->cmd = cmd;
+        ro->fence = f;
+        if (detach_stage_on_timeout && c->stage) {
+            ro->detached_stage = c->stage;
+            c->stage = NULL;
+        }
+        ro->next = c->retired_oneshots;
+        c->retired_oneshots = ro;
+    } else if (detach_stage_on_timeout && c->stage) {
+        c->stage = NULL;
+    }
+    gvk_set_res("vkWaitForFences", r);
+    return -1;
 }
 
-static VkCommandBuffer gvk_begin_oneshot(VkCtxObj *c) {
+/* Caller MUST hold c->mu. */
+static VkCommandBuffer gvk_begin_oneshot_locked(VkCtxObj *c) {
     VkCommandBufferAllocateInfo ai; memset(&ai, 0, sizeof(ai));
     ai.sType = VK_STYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ai.commandPool = c->cpool;
@@ -760,6 +953,12 @@ static VkCommandBuffer gvk_begin_oneshot(VkCtxObj *c) {
         return NULL;
     }
     return cmd;
+}
+
+static void gvk_uma_sync_inflight(VkCtxObj *c) {
+    gvk_ctx_lock(c);
+    if (c->inflight_passes > 0) (void)c->QueueWaitIdle(c->queue);
+    gvk_ctx_unlock(c);
 }
 
 /* ---- Exported Goose FFI functions ---- */
@@ -824,10 +1023,54 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
+    /* Probe device extensions: mandatory VK_KHR_portability_subset (MoltenVK) + optional VK_EXT_external_memory_host (Vulkan 1.1+). */
+    const char *dev_exts[2];
+    uint32_t dev_ext_cnt = 0;
+    int has_ext_host_mem = 0;
+    uint64_t min_host_align = 0;
+    int is_vk11 = (g_vk_props[dev_idx].apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0));
+    if (g_vkEnumDevExts) {
+        uint32_t ec = 0;
+        if (g_vkEnumDevExts(pdev, NULL, &ec, NULL) == VK_SUCCESS && ec > 0) {
+            VkExtensionProperties *ep = (VkExtensionProperties *)malloc(sizeof(VkExtensionProperties) * ec);
+            if (ep) {
+                if (g_vkEnumDevExts(pdev, NULL, &ec, ep) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < ec; i++) {
+                        if (strcmp(ep[i].extensionName, "VK_KHR_portability_subset") == 0) {
+                            dev_exts[dev_ext_cnt++] = "VK_KHR_portability_subset";
+                        } else if (is_vk11 && g_vkGetPhysicalDeviceProperties2 &&
+                                   strcmp(ep[i].extensionName, "VK_EXT_external_memory_host") == 0) {
+                            VkPhysicalDeviceExternalMemoryHostPropertiesEXT eh;
+                            memset(&eh, 0, sizeof(eh));
+                            eh.sType = VK_STYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+                            VkPhysicalDeviceProperties2 p2;
+                            memset(&p2, 0, sizeof(p2));
+                            p2.sType = VK_STYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                            p2.pNext = &eh;
+                            g_vkGetPhysicalDeviceProperties2(pdev, &p2);
+                            if (eh.minImportedHostPointerAlignment >= 4096 &&
+                                (eh.minImportedHostPointerAlignment & (eh.minImportedHostPointerAlignment - 1)) == 0) {
+                                dev_exts[dev_ext_cnt++] = "VK_EXT_external_memory_host";
+                                has_ext_host_mem = 1;
+                                min_host_align = eh.minImportedHostPointerAlignment;
+                            }
+                        }
+                        if (dev_ext_cnt == 2) break;
+                    }
+                }
+                free(ep);
+            }
+        }
+    }
+
     VkDeviceCreateInfo dci; memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    if (dev_ext_cnt > 0) {
+        dci.enabledExtensionCount = dev_ext_cnt;
+        dci.ppEnabledExtensionNames = dev_exts;
+    }
 
     VkDevice dev = NULL;
     VkResult r = g_vkCreateDevice(pdev, &dci, NULL, &dev);
@@ -839,6 +1082,11 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
         if (dd) dd(dev, NULL);
         return 0;
     }
+#ifdef _WIN32
+    InitializeSRWLock(&c->mu);
+#else
+    pthread_mutex_init(&c->mu, NULL);
+#endif
     c->dev_idx = dev_idx;
     c->tier = g_vk_tier[dev_idx];
     c->qfam = (uint32_t)qfam;
@@ -846,11 +1094,16 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
     c->ts_period = g_vk_props[dev_idx].limits.timestampPeriod;
     c->min_ubo_align = g_vk_props[dev_idx].limits.minUniformBufferOffsetAlignment;
     if (c->min_ubo_align < 16) c->min_ubo_align = 16;
+    c->min_host_ptr_align = min_host_align;
+    c->has_ext_host_mem = has_ext_host_mem;
     c->dev = dev;
     c->mprops = g_vk_mprops[dev_idx];
     if (!gvk_load_dev_fns(c)) {
         PFN_vkDestroyDevice dd = (PFN_vkDestroyDevice)g_vkGetDeviceProcAddr(dev, "vkDestroyDevice");
         if (dd) dd(dev, NULL);
+#ifndef _WIN32
+        pthread_mutex_destroy(&c->mu);
+#endif
         free(c);
         return 0;
     }
@@ -861,20 +1114,92 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
     cpci.flags = VK_CMD_POOL_RESET_BIT;
     cpci.queueFamilyIndex = c->qfam;
     r = c->CreateCommandPool(c->dev, &cpci, NULL, &c->cpool);
-    if (r != VK_SUCCESS) { c->DestroyDevice(c->dev, NULL); free(c); gvk_set_res("vkCreateCommandPool", r); return 0; }
+    if (r != VK_SUCCESS) {
+        c->DestroyDevice(c->dev, NULL);
+#ifndef _WIN32
+        pthread_mutex_destroy(&c->mu);
+#endif
+        free(c);
+        gvk_set_res("vkCreateCommandPool", r);
+        return 0;
+    }
+    VkPipelineCacheCreateInfo pcci; memset(&pcci, 0, sizeof(pcci));
+    pcci.sType = VK_STYPE_PIPELINE_CACHE_CREATE_INFO;
+    (void)c->CreatePipelineCache(c->dev, &pcci, NULL, &c->pcache);
     return (uint64_t)(uintptr_t)c;
+}
+
+static void gvk_pass_destroy_hw(VkPassObj *p);
+static void gvk_pipe_destroy_hw(VkPipeObj *p);
+
+static void gvk_ctx_destroy_now(VkCtxObj *c) {
+    if (!c) return;
+    if (c->dev) {
+        c->DeviceWaitIdle(c->dev);
+        for (int i = 0; i < GVK_PASS_POOL_SIZE; i++) {
+            if (c->pass_pool[i]) {
+                gvk_pass_destroy_hw(c->pass_pool[i]);
+                c->pass_pool[i] = NULL;
+            }
+        }
+        while (c->retired_passes) {
+            VkPassObj *rp = c->retired_passes;
+            c->retired_passes = rp->next_retired;
+            gvk_pass_destroy_hw(rp);
+        }
+        while (c->retired_oneshots) {
+            VkRetiredOneshot *ro = c->retired_oneshots;
+            c->retired_oneshots = ro->next;
+            if (ro->fence) c->DestroyFence(c->dev, ro->fence, NULL);
+            if (ro->cmd) c->FreeCommandBuffers(c->dev, c->cpool, 1, &ro->cmd);
+            if (ro->detached_stage) gvk_destroy_buf_hw(ro->detached_stage);
+            free(ro);
+        }
+        while (c->retired_pipes) {
+            VkPipeObj *rk = c->retired_pipes;
+            c->retired_pipes = rk->next_retired;
+            gvk_pipe_destroy_hw(rk);
+        }
+        while (c->retired_bufs) {
+            VkBufObj *rb = c->retired_bufs;
+            c->retired_bufs = rb->next_retired;
+            gvk_destroy_buf_hw(rb);
+        }
+        if (c->stage) { gvk_destroy_buf_hw(c->stage); c->stage = NULL; }
+        if (c->pcache) { c->DestroyPipelineCache(c->dev, c->pcache, NULL); c->pcache = 0; }
+        if (c->cpool) { c->DestroyCommandPool(c->dev, c->cpool, NULL); c->cpool = 0; }
+        c->DestroyDevice(c->dev, NULL);
+        c->dev = NULL;
+    }
+#ifndef _WIN32
+    pthread_mutex_destroy(&c->mu);
+#endif
+    free(c);
 }
 
 void goose_vk_ctx_close(uint64_t ctx_h) {
     VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
     if (!c) return;
-    if (c->dev) {
-        c->DeviceWaitIdle(c->dev);
-        if (c->stage) { gvk_free_buf(c->stage); c->stage = NULL; }
-        if (c->cpool) c->DestroyCommandPool(c->dev, c->cpool, NULL);
-        c->DestroyDevice(c->dev, NULL);
+    int do_destroy = 0;
+    gvk_ctx_lock(c);
+    c->closing = 1;
+    if (c->dev) c->DeviceWaitIdle(c->dev);
+    /* Drain idle pooled passes now; any live children (buffers/pipes/in-flight passes) defer final destroy. */
+    for (int i = 0; i < GVK_PASS_POOL_SIZE; i++) {
+        if (c->pass_pool[i] && !c->pass_pool[i]->in_use) {
+            gvk_pass_destroy_hw(c->pass_pool[i]);
+            c->pass_pool[i] = NULL;
+        }
     }
-    free(c);
+    if (c->live_children == 0) do_destroy = 1;
+    gvk_ctx_unlock(c);
+    if (do_destroy) gvk_ctx_destroy_now(c);
+}
+
+void goose_vk_set_timeout_ms(int64_t ms) {
+    if (ms <= 0) gvk_store_timeout_ns(1500000000ULL);
+    else if (ms > 600000) gvk_store_timeout_ns(600000000000ULL);
+    else gvk_store_timeout_ns((uint64_t)ms * 1000000ULL);
 }
 
 int32_t goose_vk_ctx_memory_tier(uint64_t ctx_h) {
@@ -885,7 +1210,9 @@ int32_t goose_vk_ctx_memory_tier(uint64_t ctx_h) {
 int32_t goose_vk_ctx_sync(uint64_t ctx_h) {
     VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
     if (!c || !c->queue) return -1;
+    gvk_ctx_lock(c);
     VkResult r = c->QueueWaitIdle(c->queue);
+    gvk_ctx_unlock(c);
     if (r != VK_SUCCESS) { gvk_set_res("vkQueueWaitIdle", r); return -1; }
     return 0;
 }
@@ -905,11 +1232,85 @@ uint64_t goose_vk_alloc(uint64_t ctx_h, int64_t nbytes, int32_t shared) {
         pref = VK_MEM_HOST_COHERENT_BIT | VK_MEM_HOST_CACHED_BIT;
         want_map = 1;
     }
-    VkBufObj *b = gvk_alloc_buf_ex(c, (uint64_t)(nbytes > 0 ? nbytes : 4), usage, req, pref, want_map);
+    VkBufObj *b = gvk_alloc_buf_ex(c, (uint64_t)(nbytes > 0 ? nbytes : 4), usage, req, pref, want_map, 0);
     if (!b && want_map) {
-        b = gvk_alloc_buf_ex(c, (uint64_t)(nbytes > 0 ? nbytes : 4), usage, VK_MEM_DEVICE_LOCAL_BIT, 0, 0);
+        b = gvk_alloc_buf_ex(c, (uint64_t)(nbytes > 0 ? nbytes : 4), usage, VK_MEM_DEVICE_LOCAL_BIT, 0, 0, 0);
     }
     return (uint64_t)(uintptr_t)b;
+}
+
+/* Zero-copy host page import via VK_EXT_external_memory_host (for Axiom A1 `GpuSharedRo<T>`). */
+uint64_t goose_vk_import_host_ro(uint64_t ctx_h, uint64_t host_ptr, int64_t nbytes) {
+    VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
+    if (!c || !c->has_ext_host_mem || !c->GetMemoryHostPointerPropertiesEXT ||
+        !c->min_host_ptr_align || !host_ptr || nbytes <= 0)
+        return 0;
+    uint64_t align = c->min_host_ptr_align;
+    if ((host_ptr & (align - 1ULL)) != 0) return 0;
+    if ((uint64_t)nbytes > (~0ULL - (align - 1ULL))) return 0;
+    uint64_t alloc_sz = ((uint64_t)nbytes + (align - 1ULL)) & ~(align - 1ULL);
+    uint64_t os_pg = 4096ULL;
+#ifndef _WIN32
+    long spg = sysconf(_SC_PAGESIZE);
+    if (spg > 4096) os_pg = (uint64_t)spg;
+#endif
+    if ((uint64_t)nbytes > (~0ULL - (os_pg - 1ULL))) return 0;
+    uint64_t committed_sz = ((uint64_t)nbytes + (os_pg - 1ULL)) & ~(os_pg - 1ULL);
+    if (alloc_sz > committed_sz) return 0;
+    void *ptr = (void *)(uintptr_t)host_ptr;
+
+    VkMemoryHostPointerPropertiesEXT hpp; memset(&hpp, 0, sizeof(hpp));
+    hpp.sType = VK_STYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    VkResult r = c->GetMemoryHostPointerPropertiesEXT(c->dev, VK_EXT_MEM_HANDLE_HOST_ALLOC_BIT, ptr, &hpp);
+    if (r != VK_SUCCESS || hpp.memoryTypeBits == 0) return 0;
+
+    VkExternalMemoryBufferCreateInfo emb; memset(&emb, 0, sizeof(emb));
+    emb.sType = VK_STYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    emb.handleTypes = VK_EXT_MEM_HANDLE_HOST_ALLOC_BIT;
+
+    VkBufferCreateInfo bci; memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STYPE_BUFFER_CREATE_INFO;
+    bci.pNext = &emb;
+    bci.size = alloc_sz;
+    bci.usage = VK_BUF_STORAGE_BUFFER_BIT | VK_BUF_TRANSFER_SRC_BIT;
+    VkBuffer buf = 0;
+    r = c->CreateBuffer(c->dev, &bci, NULL, &buf);
+    if (r != VK_SUCCESS) return 0;
+
+    VkMemoryRequirements mr;
+    c->GetBufferMemoryRequirements(c->dev, buf, &mr);
+    uint32_t comb_bits = mr.memoryTypeBits & hpp.memoryTypeBits;
+    int mt = gvk_find_mem(&c->mprops, comb_bits, VK_MEM_HOST_VISIBLE_BIT, VK_MEM_HOST_COHERENT_BIT);
+    if (mt < 0) mt = gvk_find_mem(&c->mprops, comb_bits, 0, 0);
+    if (mt < 0 || mr.size > alloc_sz) { c->DestroyBuffer(c->dev, buf, NULL); return 0; }
+
+    VkImportMemoryHostPointerInfoEXT imp; memset(&imp, 0, sizeof(imp));
+    imp.sType = VK_STYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    imp.handleType = VK_EXT_MEM_HANDLE_HOST_ALLOC_BIT;
+    imp.pHostPointer = ptr;
+
+    VkMemoryAllocateInfo mai; memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &imp;
+    mai.allocationSize = alloc_sz;
+    mai.memoryTypeIndex = (uint32_t)mt;
+    VkDeviceMemory mem = 0;
+    r = c->AllocateMemory(c->dev, &mai, NULL, &mem);
+    if (r != VK_SUCCESS) { c->DestroyBuffer(c->dev, buf, NULL); return 0; }
+    r = c->BindBufferMemory(c->dev, buf, mem, 0);
+    if (r != VK_SUCCESS) { c->FreeMemory(c->dev, mem, NULL); c->DestroyBuffer(c->dev, buf, NULL); return 0; }
+
+    VkBufObj *o = (VkBufObj *)calloc(1, sizeof(VkBufObj));
+    if (!o) { c->FreeMemory(c->dev, mem, NULL); c->DestroyBuffer(c->dev, buf, NULL); return 0; }
+    o->ctx = c;
+    o->buf = buf;
+    o->mem = mem;
+    o->size = (uint64_t)nbytes;
+    o->mapped = NULL;
+    o->is_coherent = 1;
+    o->is_imported = 1;
+    gvk_ctx_retain_child(c);
+    return (uint64_t)(uintptr_t)o;
 }
 
 void goose_vk_free(uint64_t buf_h) {
@@ -951,15 +1352,22 @@ int32_t goose_vk_memset_u32(uint64_t ctx_h, uint64_t buf_h, uint32_t val, int64_
     if ((uint64_t)count > b->size / 4ULL) return -1;
     uint64_t nbytes = (uint64_t)count * 4ULL;
     if (b->mapped) {
+        gvk_uma_sync_inflight(c);
         uint32_t *p = (uint32_t *)b->mapped;
         for (int64_t i = 0; i < count; i++) p[i] = val;
         return goose_vk_host_flush(buf_h);
     }
-    VkCommandBuffer cmd = gvk_begin_oneshot(c);
-    if (!cmd) return -1;
+    gvk_ctx_lock(c);
+    VkCommandBuffer cmd = gvk_begin_oneshot_locked(c);
+    if (!cmd) { gvk_ctx_unlock(c); return -1; }
     c->CmdFillBuffer(cmd, b->buf, 0, nbytes, val);
-    int rc = gvk_run_oneshot(c, cmd);
-    c->FreeCommandBuffers(c->dev, c->cpool, 1, &cmd);
+    VkMemoryBarrier mb; memset(&mb, 0, sizeof(mb));
+    mb.sType = VK_STYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    c->CmdPipelineBarrier(cmd, VK_STAGE_TRANSFER_BIT, VK_STAGE_COMPUTE_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    int rc = gvk_run_oneshot_locked(c, cmd, 0);
+    gvk_ctx_unlock(c);
     return rc;
 }
 
@@ -971,26 +1379,33 @@ int32_t goose_vk_upload_bytes(uint64_t ctx_h, uint64_t buf_h, int64_t off, gvk_s
     if (!src.data) return -1;
     if ((uint64_t)off > b->size || (uint64_t)src.len > b->size - (uint64_t)off) return -1;
     if (b->mapped) {
+        gvk_uma_sync_inflight(c);
         memcpy((uint8_t *)b->mapped + off, src.data, (size_t)src.len);
         return goose_vk_host_flush(buf_h);
     }
     uint64_t total = (uint64_t)src.len;
-    VkBufObj *st = gvk_ensure_stage(c, total);
-    if (!st) return -1;
+    gvk_ctx_lock(c);
+    VkBufObj *st = gvk_ensure_stage_locked(c, total);
+    if (!st) { gvk_ctx_unlock(c); return -1; }
     uint64_t done = 0;
     while (done < total) {
         uint64_t chunk = total - done;
         if (chunk > st->size) chunk = st->size;
         memcpy(st->mapped, src.data + done, (size_t)chunk);
-        VkCommandBuffer cmd = gvk_begin_oneshot(c);
-        if (!cmd) return -1;
+        VkCommandBuffer cmd = gvk_begin_oneshot_locked(c);
+        if (!cmd) { gvk_ctx_unlock(c); return -1; }
         VkBufferCopy reg = { 0, (uint64_t)off + done, chunk };
         c->CmdCopyBuffer(cmd, st->buf, b->buf, 1, &reg);
-        int rc = gvk_run_oneshot(c, cmd);
-        c->FreeCommandBuffers(c->dev, c->cpool, 1, &cmd);
-        if (rc != 0) return rc;
+        VkMemoryBarrier mb; memset(&mb, 0, sizeof(mb));
+        mb.sType = VK_STYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        c->CmdPipelineBarrier(cmd, VK_STAGE_TRANSFER_BIT, VK_STAGE_COMPUTE_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        int rc = gvk_run_oneshot_locked(c, cmd, 1);
+        if (rc != 0) { gvk_ctx_unlock(c); return rc; }
         done += chunk;
     }
+    gvk_ctx_unlock(c);
     return 0;
 }
 
@@ -1000,26 +1415,39 @@ static int32_t gvk_download_raw(VkCtxObj *c, VkBufObj *b, int64_t off, void *dst
     if (!dst) return -1;
     if ((uint64_t)off > b->size || nbytes > b->size - (uint64_t)off) return -1;
     if (b->mapped) {
+        gvk_uma_sync_inflight(c);
         if (goose_vk_host_invalidate((uint64_t)(uintptr_t)b) != 0) return -1;
         memcpy(dst, (const uint8_t *)b->mapped + off, (size_t)nbytes);
         return 0;
     }
-    VkBufObj *st = gvk_ensure_stage(c, nbytes);
-    if (!st) return -1;
+    gvk_ctx_lock(c);
+    VkBufObj *st = gvk_ensure_stage_locked(c, nbytes);
+    if (!st) { gvk_ctx_unlock(c); return -1; }
     uint64_t done = 0;
     while (done < nbytes) {
         uint64_t chunk = nbytes - done;
         if (chunk > st->size) chunk = st->size;
-        VkCommandBuffer cmd = gvk_begin_oneshot(c);
-        if (!cmd) return -1;
+        VkCommandBuffer cmd = gvk_begin_oneshot_locked(c);
+        if (!cmd) { gvk_ctx_unlock(c); return -1; }
+        VkMemoryBarrier pre_mb; memset(&pre_mb, 0, sizeof(pre_mb));
+        pre_mb.sType = VK_STYPE_MEMORY_BARRIER;
+        pre_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        pre_mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        c->CmdPipelineBarrier(cmd, VK_STAGE_COMPUTE_BIT | VK_STAGE_TRANSFER_BIT, VK_STAGE_TRANSFER_BIT,
+                              0, 1, &pre_mb, 0, NULL, 0, NULL);
         VkBufferCopy reg = { (uint64_t)off + done, 0, chunk };
         c->CmdCopyBuffer(cmd, b->buf, st->buf, 1, &reg);
-        int rc = gvk_run_oneshot(c, cmd);
-        c->FreeCommandBuffers(c->dev, c->cpool, 1, &cmd);
-        if (rc != 0) return rc;
+        VkMemoryBarrier post_mb; memset(&post_mb, 0, sizeof(post_mb));
+        post_mb.sType = VK_STYPE_MEMORY_BARRIER;
+        post_mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post_mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        c->CmdPipelineBarrier(cmd, VK_STAGE_TRANSFER_BIT, VK_STAGE_HOST_BIT, 0, 1, &post_mb, 0, NULL, 0, NULL);
+        int rc = gvk_run_oneshot_locked(c, cmd, 1);
+        if (rc != 0) { gvk_ctx_unlock(c); return rc; }
         memcpy((uint8_t *)dst + done, st->mapped, (size_t)chunk);
         done += chunk;
     }
+    gvk_ctx_unlock(c);
     return 0;
 }
 
@@ -1035,27 +1463,40 @@ int32_t goose_vk_download_image(uint64_t ctx_h, uint64_t buf_h, int64_t nbytes, 
     if (nbytes == 0) return 0;
     if ((uint64_t)nbytes > b->size) return -1;
     if (b->mapped) {
+        gvk_uma_sync_inflight(c);
         if (goose_vk_host_invalidate(buf_h) != 0) return -1;
         gs_bld_append(out, b->mapped, nbytes);
         return 0;
     }
     uint64_t total = (uint64_t)nbytes;
-    VkBufObj *st = gvk_ensure_stage(c, total);
-    if (!st) return -1;
+    gvk_ctx_lock(c);
+    VkBufObj *st = gvk_ensure_stage_locked(c, total);
+    if (!st) { gvk_ctx_unlock(c); return -1; }
     uint64_t done = 0;
     while (done < total) {
         uint64_t chunk = total - done;
         if (chunk > st->size) chunk = st->size;
-        VkCommandBuffer cmd = gvk_begin_oneshot(c);
-        if (!cmd) return -1;
+        VkCommandBuffer cmd = gvk_begin_oneshot_locked(c);
+        if (!cmd) { gvk_ctx_unlock(c); return -1; }
+        VkMemoryBarrier pre_mb; memset(&pre_mb, 0, sizeof(pre_mb));
+        pre_mb.sType = VK_STYPE_MEMORY_BARRIER;
+        pre_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        pre_mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        c->CmdPipelineBarrier(cmd, VK_STAGE_COMPUTE_BIT | VK_STAGE_TRANSFER_BIT, VK_STAGE_TRANSFER_BIT,
+                              0, 1, &pre_mb, 0, NULL, 0, NULL);
         VkBufferCopy reg = { done, 0, chunk };
         c->CmdCopyBuffer(cmd, b->buf, st->buf, 1, &reg);
-        int rc = gvk_run_oneshot(c, cmd);
-        c->FreeCommandBuffers(c->dev, c->cpool, 1, &cmd);
-        if (rc != 0) return rc;
+        VkMemoryBarrier post_mb; memset(&post_mb, 0, sizeof(post_mb));
+        post_mb.sType = VK_STYPE_MEMORY_BARRIER;
+        post_mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post_mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        c->CmdPipelineBarrier(cmd, VK_STAGE_TRANSFER_BIT, VK_STAGE_HOST_BIT, 0, 1, &post_mb, 0, NULL, 0, NULL);
+        int rc = gvk_run_oneshot_locked(c, cmd, 1);
+        if (rc != 0) { gvk_ctx_unlock(c); return rc; }
         gs_bld_append(out, st->mapped, (int64_t)chunk);
         done += chunk;
     }
+    gvk_ctx_unlock(c);
     return 0;
 }
 
@@ -1126,6 +1567,7 @@ uint64_t goose_vk_pipe_create(uint64_t ctx_h, gvk_sl_cu8 gshd) {
     VkPipeObj *p = (VkPipeObj *)calloc(1, sizeof(VkPipeObj));
     if (!p) { c->DestroyShaderModule(c->dev, mod, NULL); return 0; }
     p->ctx = c; p->mod = mod;
+    gvk_ctx_retain_child(c);
     p->num_ro = h.num_storage_buffers_ro;
     p->num_rw = h.num_storage_buffers_rw;
     p->num_ubo = h.num_uniform_buffers;
@@ -1166,13 +1608,12 @@ uint64_t goose_vk_pipe_create(uint64_t ctx_h, gvk_sl_cu8 gshd) {
     cpci.stage.module = p->mod;
     cpci.stage.pName = "main";
     cpci.layout = p->layout;
-    r = c->CreateComputePipelines(c->dev, 0, 1, &cpci, NULL, &p->pipe);
+    r = c->CreateComputePipelines(c->dev, c->pcache, 1, &cpci, NULL, &p->pipe);
     if (r != VK_SUCCESS) { gvk_set_res("vkCreateComputePipelines", r); goose_vk_pipe_destroy((uint64_t)(uintptr_t)p); return 0; }
     return (uint64_t)(uintptr_t)p;
 }
 
-void goose_vk_pipe_destroy(uint64_t pipe_h) {
-    VkPipeObj *p = (VkPipeObj *)(uintptr_t)pipe_h;
+static void gvk_pipe_destroy_hw(VkPipeObj *p) {
     if (!p) return;
     VkCtxObj *c = p->ctx;
     if (c && c->dev) {
@@ -1184,8 +1625,28 @@ void goose_vk_pipe_destroy(uint64_t pipe_h) {
     free(p);
 }
 
-/* ---- Compute pass (begin / dispatch / non-blocking submit / poll / await) ---- */
-static void gvk_pass_cleanup(VkPassObj *p) {
+void goose_vk_pipe_destroy(uint64_t pipe_h) {
+    VkPipeObj *p = (VkPipeObj *)(uintptr_t)pipe_h;
+    if (!p) return;
+    VkCtxObj *c = p->ctx;
+    if (c) {
+        int defer_retire = 0;
+        gvk_ctx_lock(c);
+        if (c->has_timed_out) {
+            p->next_retired = c->retired_pipes;
+            c->retired_pipes = p;
+            defer_retire = 1;
+        }
+        gvk_ctx_unlock(c);
+        if (!defer_retire) gvk_pipe_destroy_hw(p);
+        gvk_ctx_release_child(c);
+    } else {
+        free(p);
+    }
+}
+
+/* ---- Compute pass (VkPassSlot[8] pool + automatic RAW/WAW/WAR inference + bounded timeouts) ---- */
+static void gvk_pass_destroy_hw(VkPassObj *p) {
     if (!p) return;
     VkCtxObj *c = p->ctx;
     if (c && c->dev) {
@@ -1193,26 +1654,32 @@ static void gvk_pass_cleanup(VkPassObj *p) {
         if (p->qpool) c->DestroyQueryPool(c->dev, p->qpool, NULL);
         if (p->dpool) c->DestroyDescriptorPool(c->dev, p->dpool, NULL);
         if (p->cmd) c->FreeCommandBuffers(c->dev, c->cpool, 1, &p->cmd);
-        if (p->ubo_buf) gvk_free_buf(p->ubo_buf);
+        if (p->ubo_buf) gvk_destroy_buf_hw(p->ubo_buf);
     }
     free(p);
 }
 
-uint64_t goose_vk_pass_begin(uint64_t ctx_h) {
-    VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
-    if (!c) return 0;
+/* Allocates HW resources for a pass; c->cpool alloc is locked under c->mu. */
+static VkPassObj *gvk_pass_alloc_hw(VkCtxObj *c, int pooled, int pool_idx) {
     VkPassObj *p = (VkPassObj *)calloc(1, sizeof(VkPassObj));
-    if (!p) return 0;
+    if (!p) return NULL;
     p->ctx = c;
+    p->pooled = pooled;
+    p->pool_idx = pool_idx;
 
     VkCommandBufferAllocateInfo ai; memset(&ai, 0, sizeof(ai));
     ai.sType = VK_STYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ai.commandPool = c->cpool;
     ai.commandBufferCount = 1;
-    if (c->AllocateCommandBuffers(c->dev, &ai, &p->cmd) != VK_SUCCESS) { gvk_pass_cleanup(p); return 0; }
+    gvk_ctx_lock(c);
+    VkResult cr = c->AllocateCommandBuffers(c->dev, &ai, &p->cmd);
+    gvk_ctx_unlock(c);
+    if (cr != VK_SUCCESS) { gvk_pass_destroy_hw(p); return NULL; }
 
     VkFenceCreateInfo fci; memset(&fci, 0, sizeof(fci)); fci.sType = VK_STYPE_FENCE_CREATE_INFO;
-    if (c->CreateFence(c->dev, &fci, NULL, &p->fence) != VK_SUCCESS) { gvk_pass_cleanup(p); return 0; }
+    if (c->CreateFence(c->dev, &fci, NULL, &p->fence) != VK_SUCCESS) {
+        gvk_ctx_lock(c); gvk_pass_destroy_hw(p); gvk_ctx_unlock(c); return NULL;
+    }
 
     VkDescriptorPoolSize psizes[2] = {
         { VK_DESC_STORAGE_BUFFER, 512 },
@@ -1223,13 +1690,16 @@ uint64_t goose_vk_pass_begin(uint64_t ctx_h) {
     dpci.maxSets = 192;
     dpci.poolSizeCount = 2;
     dpci.pPoolSizes = psizes;
-    if (c->CreateDescriptorPool(c->dev, &dpci, NULL, &p->dpool) != VK_SUCCESS) { gvk_pass_cleanup(p); return 0; }
+    if (c->CreateDescriptorPool(c->dev, &dpci, NULL, &p->dpool) != VK_SUCCESS) {
+        gvk_ctx_lock(c); gvk_pass_destroy_hw(p); gvk_ctx_unlock(c); return NULL;
+    }
 
-    /* Small host-visible UBO ring for up to 64 dispatches per pass (64 KiB). */
     p->ubo_cap = 65536;
     p->ubo_buf = gvk_alloc_buf_ex(c, p->ubo_cap, VK_BUF_UNIFORM_BUFFER_BIT,
-                                  VK_MEM_HOST_VISIBLE_BIT | VK_MEM_HOST_COHERENT_BIT, 0, 1);
-    if (!p->ubo_buf) { gvk_pass_cleanup(p); return 0; }
+                                  VK_MEM_HOST_VISIBLE_BIT | VK_MEM_HOST_COHERENT_BIT, 0, 1, 1);
+    if (!p->ubo_buf) {
+        gvk_ctx_lock(c); gvk_pass_destroy_hw(p); gvk_ctx_unlock(c); return NULL;
+    }
 
     if (c->ts_bits > 0 && c->ts_period > 0.0f && c->ts_period < 1e6f) {
         VkQueryPoolCreateInfo qci; memset(&qci, 0, sizeof(qci));
@@ -1238,16 +1708,121 @@ uint64_t goose_vk_pass_begin(uint64_t ctx_h) {
         qci.queryCount = 2;
         if (c->CreateQueryPool(c->dev, &qci, NULL, &p->qpool) == VK_SUCCESS) p->has_ts = 1;
     }
+    return p;
+}
+
+static void gvk_pass_release(VkPassObj *p, int can_recycle) {
+    if (!p) return;
+    VkCtxObj *c = p->ctx;
+    int was_submitted = p->submitted;
+    p->submitted = 0;
+    p->ended = 0;
+    if (c) {
+        int recycle_ok = 0;
+        gvk_ctx_lock(c);
+        if (was_submitted && c->inflight_passes > 0) c->inflight_passes--;
+        if (p->pooled && can_recycle && !c->closing) {
+            p->in_use = 0;
+            recycle_ok = 1;
+        } else {
+            if (p->pooled && p->pool_idx >= 0 && p->pool_idx < GVK_PASS_POOL_SIZE &&
+                c->pass_pool[p->pool_idx] == p) {
+                c->pass_pool[p->pool_idx] = NULL;
+            }
+            if (!can_recycle) {
+                /* Timed out / DeviceLost: move to retired list drained in gvk_ctx_destroy_now after DeviceWaitIdle! */
+                c->has_timed_out = 1;
+                p->next_retired = c->retired_passes;
+                c->retired_passes = p;
+            }
+        }
+        if (!recycle_ok && can_recycle) {
+            /* Holding c->mu protects c->cpool during FreeCommandBuffers. */
+            gvk_pass_destroy_hw(p);
+        }
+        gvk_ctx_unlock(c);
+        gvk_ctx_release_child(c);
+    } else {
+        free(p);
+    }
+}
+
+uint64_t goose_vk_pass_begin(uint64_t ctx_h) {
+    VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
+    if (!c) return 0;
+    VkPassObj *p = NULL;
+    int free_slot = -1;
+    gvk_ctx_lock(c);
+    if (c->closing) { gvk_ctx_unlock(c); return 0; }
+    /* Retain child BEFORE unlocking so concurrent ctx_close can never free c underneath us! */
+    c->live_children++;
+    for (int i = 0; i < GVK_PASS_POOL_SIZE; i++) {
+        if (c->pass_pool[i] && !c->pass_pool[i]->in_use) {
+            p = c->pass_pool[i];
+            p->in_use = 1;
+            break;
+        }
+        if (!c->pass_pool[i] && free_slot < 0) free_slot = i;
+    }
+    if (p) {
+        if (c->ResetFences(c->dev, 1, &p->fence) != VK_SUCCESS ||
+            c->ResetDescriptorPool(c->dev, p->dpool, 0) != VK_SUCCESS ||
+            c->ResetCommandBuffer(p->cmd, 0) != VK_SUCCESS) {
+            if (p->pool_idx >= 0 && p->pool_idx < GVK_PASS_POOL_SIZE && c->pass_pool[p->pool_idx] == p)
+                c->pass_pool[p->pool_idx] = NULL;
+            gvk_pass_destroy_hw(p);
+            p = NULL;
+        }
+    }
+    gvk_ctx_unlock(c);
+
+    if (!p) {
+        int want_pool = (free_slot >= 0) ? 1 : 0;
+        p = gvk_pass_alloc_hw(c, want_pool, free_slot);
+        if (!p) { gvk_ctx_release_child(c); return 0; }
+        p->in_use = 1;
+        if (want_pool) {
+            gvk_ctx_lock(c);
+            if (!c->closing && !c->pass_pool[free_slot]) {
+                c->pass_pool[free_slot] = p;
+            } else {
+                p->pooled = 0;
+                p->pool_idx = -1;
+            }
+            gvk_ctx_unlock(c);
+        }
+    }
+    p->ended = 0;
+    p->submitted = 0;
+    p->ndisp = 0;
+    p->ubo_off = 0;
+    p->n_written = 0;
+    p->n_read = 0;
+    p->haz_overflow = 0;
+    p->barriers_emitted = 0;
 
     VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_CMD_BUF_ONE_TIME_SUBMIT_BIT;
-    if (c->BeginCommandBuffer(p->cmd, &bi) != VK_SUCCESS) { gvk_pass_cleanup(p); return 0; }
-    if (p->has_ts) {
+    gvk_ctx_lock(c);
+    VkResult br = c->BeginCommandBuffer(p->cmd, &bi);
+    if (br == VK_SUCCESS && p->has_ts) {
         c->CmdResetQueryPool(p->cmd, p->qpool, 0, 2);
         c->CmdWriteTimestamp(p->cmd, VK_STAGE_COMPUTE_BIT, p->qpool, 0);
     }
+    gvk_ctx_unlock(c);
+    if (br != VK_SUCCESS) { gvk_pass_release(p, 1); return 0; }
     return (uint64_t)(uintptr_t)p;
+}
+
+static int gvk_buf_in_list(const VkBuffer *arr, uint32_t n, VkBuffer b) {
+    for (uint32_t i = 0; i < n; i++) if (arr[i] == b) return 1;
+    return 0;
+}
+static void gvk_buf_add_list(VkBuffer *arr, uint32_t *n, int *ovf, VkBuffer b) {
+    if (gvk_buf_in_list(arr, *n, b)) return;
+    if (*n < GVK_HAZ_CAP) arr[(*n)++] = b;
+    else *ovf = 1;
 }
 
 int32_t goose_vk_pass_dispatch(uint64_t pass_h, uint64_t pipe_h,
@@ -1255,7 +1830,7 @@ int32_t goose_vk_pass_dispatch(uint64_t pass_h, uint64_t pipe_h,
                                gvk_sl_cu64 ro_bufs, gvk_sl_cu64 rw_bufs, gvk_sl_cu32 ubo_u32s) {
     VkPassObj *p = (VkPassObj *)(uintptr_t)pass_h;
     VkPipeObj *k = (VkPipeObj *)(uintptr_t)pipe_h;
-    if (!p || !k || p->submitted || k->ctx != p->ctx) return -1;
+    if (!p || !k || p->submitted || p->ended || k->ctx != p->ctx) return -1;
     if (ro_bufs.len < 0 || rw_bufs.len < 0 || ubo_u32s.len < 0 ||
         (uint64_t)ro_bufs.len != (uint64_t)k->num_ro || (uint64_t)rw_bufs.len != (uint64_t)k->num_rw ||
         (ro_bufs.len > 0 && !ro_bufs.data) || (rw_bufs.len > 0 && !rw_bufs.data) ||
@@ -1266,12 +1841,23 @@ int32_t goose_vk_pass_dispatch(uint64_t pass_h, uint64_t pipe_h,
     }
     VkCtxObj *c = p->ctx;
 
-    if (p->ndisp > 0) {
-        VkMemoryBarrier mb; memset(&mb, 0, sizeof(mb));
-        mb.sType = VK_STYPE_MEMORY_BARRIER;
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        c->CmdPipelineBarrier(p->cmd, VK_STAGE_COMPUTE_BIT, VK_STAGE_COMPUTE_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    /* Validate ALL buffer handles and UBO ring capacity BEFORE mutating hazard state or recording commands! */
+    for (uint32_t i = 0; i < k->num_ro; i++) {
+        VkBufObj *b = (VkBufObj *)(uintptr_t)ro_bufs.data[i];
+        if (!b || b->ctx != c) { gvk_set_err("invalid/cross-ctx RO buffer in vk dispatch"); return -1; }
+    }
+    for (uint32_t i = 0; i < k->num_rw; i++) {
+        VkBufObj *b = (VkBufObj *)(uintptr_t)rw_bufs.data[i];
+        if (!b || b->ctx != c) { gvk_set_err("invalid/cross-ctx RW buffer in vk dispatch"); return -1; }
+    }
+    uint64_t ubo_bytes = 0, alloc_sz = 0, ubo_off = 0;
+    if (k->num_ubo > 0) {
+        ubo_bytes = (uint64_t)ubo_u32s.len * 4ULL;
+        alloc_sz = k->ubo_size > ubo_bytes ? k->ubo_size : ubo_bytes;
+        if (alloc_sz < 16) alloc_sz = 16;
+        uint64_t align = c->min_ubo_align;
+        ubo_off = (p->ubo_off + align - 1) & ~(align - 1);
+        if (ubo_off + alloc_sz > p->ubo_cap) { gvk_set_err("vk pass UBO ring overflow"); return -1; }
     }
 
     VkDescriptorSet sets[3] = { 0, 0, 0 };
@@ -1283,13 +1869,28 @@ int32_t goose_vk_pass_dispatch(uint64_t pass_h, uint64_t pipe_h,
     VkResult r = c->AllocateDescriptorSets(c->dev, &dsai, sets);
     if (r != VK_SUCCESS) { gvk_set_res("vkAllocateDescriptorSets", r); return -1; }
 
+    /* Automatic RAW / WAW / WAR hazard inference: emit barrier ONLY when a real buffer dependency exists! */
+    int need_barrier = 0;
+    if (p->ndisp > 0) {
+        if (p->haz_overflow) need_barrier = 1;
+        for (uint32_t i = 0; !need_barrier && i < k->num_ro; i++) {
+            VkBufObj *b = (VkBufObj *)(uintptr_t)ro_bufs.data[i];
+            if (gvk_buf_in_list(p->written, p->n_written, b->buf)) need_barrier = 1; /* RAW */
+        }
+        for (uint32_t i = 0; !need_barrier && i < k->num_rw; i++) {
+            VkBufObj *b = (VkBufObj *)(uintptr_t)rw_bufs.data[i];
+            if (gvk_buf_in_list(p->written, p->n_written, b->buf) ||                  /* WAW */
+                gvk_buf_in_list(p->read, p->n_read, b->buf))                         /* WAR */
+                need_barrier = 1;
+        }
+    }
+
     VkDescriptorBufferInfo binfos[65];
     VkWriteDescriptorSet writes[65];
     uint32_t nw = 0;
 
     for (uint32_t i = 0; i < k->num_ro; i++) {
         VkBufObj *b = (VkBufObj *)(uintptr_t)ro_bufs.data[i];
-        if (!b || b->ctx != c) { gvk_set_err("invalid/cross-ctx RO buffer in vk dispatch"); return -1; }
         binfos[nw].buffer = b->buf; binfos[nw].offset = 0; binfos[nw].range = VK_WHOLE_SIZE;
         memset(&writes[nw], 0, sizeof(writes[nw]));
         writes[nw].sType = VK_STYPE_WRITE_DESCRIPTOR_SET;
@@ -1300,7 +1901,6 @@ int32_t goose_vk_pass_dispatch(uint64_t pass_h, uint64_t pipe_h,
     }
     for (uint32_t i = 0; i < k->num_rw; i++) {
         VkBufObj *b = (VkBufObj *)(uintptr_t)rw_bufs.data[i];
-        if (!b || b->ctx != c) { gvk_set_err("invalid/cross-ctx RW buffer in vk dispatch"); return -1; }
         binfos[nw].buffer = b->buf; binfos[nw].offset = 0; binfos[nw].range = VK_WHOLE_SIZE;
         memset(&writes[nw], 0, sizeof(writes[nw]));
         writes[nw].sType = VK_STYPE_WRITE_DESCRIPTOR_SET;
@@ -1310,17 +1910,11 @@ int32_t goose_vk_pass_dispatch(uint64_t pass_h, uint64_t pipe_h,
         nw++;
     }
     if (k->num_ubo > 0) {
-        uint64_t ubo_bytes = (uint64_t)ubo_u32s.len * 4ULL;
-        uint64_t alloc_sz = k->ubo_size > ubo_bytes ? k->ubo_size : ubo_bytes;
-        if (alloc_sz < 16) alloc_sz = 16;
-        uint64_t align = c->min_ubo_align;
-        uint64_t off = (p->ubo_off + align - 1) & ~(align - 1);
-        if (off + alloc_sz > p->ubo_cap) { gvk_set_err("vk pass UBO ring overflow"); return -1; }
-        memset((uint8_t *)p->ubo_buf->mapped + off, 0, (size_t)alloc_sz);
-        if (ubo_bytes > 0) memcpy((uint8_t *)p->ubo_buf->mapped + off, ubo_u32s.data, (size_t)ubo_bytes);
-        p->ubo_off = off + alloc_sz;
+        memset((uint8_t *)p->ubo_buf->mapped + ubo_off, 0, (size_t)alloc_sz);
+        if (ubo_bytes > 0) memcpy((uint8_t *)p->ubo_buf->mapped + ubo_off, ubo_u32s.data, (size_t)ubo_bytes);
+        p->ubo_off = ubo_off + alloc_sz;
 
-        binfos[nw].buffer = p->ubo_buf->buf; binfos[nw].offset = off; binfos[nw].range = alloc_sz;
+        binfos[nw].buffer = p->ubo_buf->buf; binfos[nw].offset = ubo_off; binfos[nw].range = alloc_sz;
         memset(&writes[nw], 0, sizeof(writes[nw]));
         writes[nw].sType = VK_STYPE_WRITE_DESCRIPTOR_SET;
         writes[nw].dstSet = sets[2]; writes[nw].dstBinding = 0;
@@ -1330,36 +1924,73 @@ int32_t goose_vk_pass_dispatch(uint64_t pass_h, uint64_t pipe_h,
     }
 
     if (nw > 0) c->UpdateDescriptorSets(c->dev, nw, writes, 0, NULL);
+    gvk_ctx_lock(c);
+    if (need_barrier) {
+        VkMemoryBarrier mb; memset(&mb, 0, sizeof(mb));
+        mb.sType = VK_STYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        c->CmdPipelineBarrier(p->cmd, VK_STAGE_COMPUTE_BIT, VK_STAGE_COMPUTE_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        p->n_written = 0;
+        p->n_read = 0;
+        p->haz_overflow = 0;
+        p->barriers_emitted++;
+    }
+    for (uint32_t i = 0; i < k->num_ro; i++)
+        gvk_buf_add_list(p->read, &p->n_read, &p->haz_overflow, ((VkBufObj *)(uintptr_t)ro_bufs.data[i])->buf);
+    for (uint32_t i = 0; i < k->num_rw; i++)
+        gvk_buf_add_list(p->written, &p->n_written, &p->haz_overflow, ((VkBufObj *)(uintptr_t)rw_bufs.data[i])->buf);
     c->CmdBindPipeline(p->cmd, VK_PIPELINE_BIND_COMPUTE, k->pipe);
     c->CmdBindDescriptorSets(p->cmd, VK_PIPELINE_BIND_COMPUTE, k->layout, 0, 3, sets, 0, NULL);
     c->CmdDispatch(p->cmd, gx, gy, gz);
+    gvk_ctx_unlock(c);
     p->ndisp++;
     return 0;
+}
+
+int32_t goose_vk_pass_barriers(uint64_t pass_h) {
+    VkPassObj *p = (VkPassObj *)(uintptr_t)pass_h;
+    return p ? (int32_t)p->barriers_emitted : 0;
 }
 
 int32_t goose_vk_pass_submit(uint64_t pass_h) {
     VkPassObj *p = (VkPassObj *)(uintptr_t)pass_h;
     if (!p || p->submitted) return -1;
     VkCtxObj *c = p->ctx;
-    if (p->ndisp > 0) {
-        /* Make GPU compute writes visible to subsequent UMA host reads after fence wait (Vulkan 1.1+). */
-        VkMemoryBarrier hmb; memset(&hmb, 0, sizeof(hmb));
-        hmb.sType = VK_STYPE_MEMORY_BARRIER;
-        hmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        hmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        c->CmdPipelineBarrier(p->cmd, VK_STAGE_COMPUTE_BIT, VK_STAGE_HOST_BIT, 0, 1, &hmb, 0, NULL, 0, NULL);
+    gvk_ctx_lock(c);
+    if (!p->ended) {
+        if (p->ndisp > 0) {
+            /* Make GPU compute writes visible to subsequent UMA host reads after fence wait (Vulkan 1.1+). */
+            VkMemoryBarrier hmb; memset(&hmb, 0, sizeof(hmb));
+            hmb.sType = VK_STYPE_MEMORY_BARRIER;
+            hmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            hmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            c->CmdPipelineBarrier(p->cmd, VK_STAGE_COMPUTE_BIT, VK_STAGE_HOST_BIT, 0, 1, &hmb, 0, NULL, 0, NULL);
+        }
+        if (p->has_ts) c->CmdWriteTimestamp(p->cmd, VK_STAGE_COMPUTE_BIT, p->qpool, 1);
+        VkResult er = c->EndCommandBuffer(p->cmd);
+        if (er != VK_SUCCESS) {
+            gvk_ctx_unlock(c);
+            gvk_set_res("vkEndCommandBuffer", er);
+            return -1;
+        }
+        p->ended = 1;
     }
-    if (p->has_ts) c->CmdWriteTimestamp(p->cmd, VK_STAGE_COMPUTE_BIT, p->qpool, 1);
-    VkResult r = c->EndCommandBuffer(p->cmd);
-    if (r != VK_SUCCESS) { gvk_set_res("vkEndCommandBuffer", r); return -1; }
     p->host_t0 = vk_now_ms();
     VkSubmitInfo si; memset(&si, 0, sizeof(si));
     si.sType = VK_STYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &p->cmd;
-    r = c->QueueSubmit(c->queue, 1, &si, p->fence);
-    if (r != VK_SUCCESS) { gvk_set_res("vkQueueSubmit", r); return -1; }
+    VkResult r = c->QueueSubmit(c->queue, 1, &si, p->fence);
+    if (r != VK_SUCCESS) {
+        if (r == VK_ERROR_DEVICE_LOST) c->has_timed_out = 1;
+        gvk_ctx_unlock(c);
+        gvk_set_res("vkQueueSubmit", r);
+        return (r == VK_ERROR_DEVICE_LOST) ? -2 : -1;
+    }
     p->submitted = 1;
+    c->inflight_passes++;
+    gvk_ctx_unlock(c);
     return 0;
 }
 
@@ -1372,30 +2003,51 @@ int32_t goose_vk_pass_poll(uint64_t pass_h) {
     return -1;
 }
 
-float goose_vk_pass_await(uint64_t pass_h) {
+/* Bounded-timeout await returning status: 0=Ok, 1=Timeout, 2=DeviceLost, -1=Error. */
+int32_t goose_vk_pass_await_status(uint64_t pass_h, int64_t timeout_ms, gvk_sl_f32 out_ms) {
     VkPassObj *p = (VkPassObj *)(uintptr_t)pass_h;
-    if (!p) return 0.0f;
+    if (!p) return -1;
     VkCtxObj *c = p->ctx;
     if (!p->submitted) {
-        if (goose_vk_pass_submit(pass_h) != 0) { gvk_pass_cleanup(p); return -1.0f; }
+        int32_t sr = goose_vk_pass_submit(pass_h);
+        if (sr != 0) {
+            gvk_pass_release(p, sr == -2 ? 0 : 1);
+            return sr == -2 ? 2 : -1;
+        }
     }
-    VkResult r = c->WaitForFences(c->dev, 1, &p->fence, 1, ~0ULL);
+    uint64_t tns;
+    if (timeout_ms <= 0) tns = gvk_load_timeout_ns();
+    else if (timeout_ms > 600000) tns = 600000000000ULL;
+    else tns = (uint64_t)timeout_ms * 1000000ULL;
+    VkResult r = c->WaitForFences(c->dev, 1, &p->fence, 1, tns);
     if (r != VK_SUCCESS) {
         gvk_set_res("vkWaitForFences", r);
-        gvk_pass_cleanup(p);
-        return -1.0f;
+        /* NEVER recycle slot unless WaitForFences == VK_SUCCESS! */
+        gvk_pass_release(p, 0);
+        if (r == VK_TIMEOUT) return 1;
+        if (r == VK_ERROR_DEVICE_LOST) return 2;
+        return -1;
     }
     double host_ms = vk_now_ms() - p->host_t0;
     float elapsed = host_ms >= 0.0 ? (float)host_ms : 0.0f;
     if (p->has_ts) {
         uint64_t ts[2] = { 0, 0 };
         if (c->GetQueryPoolResults(c->dev, p->qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
-                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
-            ts[1] >= ts[0]) {
-            double gpu_ms = (double)(ts[1] - ts[0]) * (double)c->ts_period * 1e-6;
+                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            uint64_t mask = (c->ts_bits >= 64u) ? ~0ULL : ((1ULL << c->ts_bits) - 1ULL);
+            uint64_t delta = (ts[1] - ts[0]) & mask;
+            double gpu_ms = (double)delta * (double)c->ts_period * 1e-6;
             if (gpu_ms >= 0.0 && gpu_ms < 600000.0) elapsed = (float)gpu_ms;
         }
     }
-    gvk_pass_cleanup(p);
-    return elapsed;
+    if (out_ms.data && out_ms.len > 0) out_ms.data[0] = elapsed;
+    gvk_pass_release(p, 1);
+    return 0;
+}
+
+float goose_vk_pass_await(uint64_t pass_h) {
+    float ms = -1.0f;
+    gvk_sl_f32 sl = { &ms, 1 };
+    int32_t st = goose_vk_pass_await_status(pass_h, 0, sl);
+    return (st == 0) ? ms : -1.0f;
 }

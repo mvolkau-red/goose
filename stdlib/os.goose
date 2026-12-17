@@ -301,6 +301,12 @@ trusted fn shared_release<T>(s: linear SharedPage<T>) {
     if s.handle != 0 { shared_page_release_raw(s.handle); }
 }
 
+trusted fn shared_into_raw<T>(s: linear SharedPage<T>) -> u64 {
+    let h = s.handle;
+    let _ .= s;
+    return h;
+}
+
 trusted fn shared_len<T>(s: const SharedPage<T>&) -> i64 { s.count }
 trusted fn shared_bytes<T>(s: const SharedPage<T>&) -> i64 { shared_page_len_raw(s.handle) }
 trusted fn shared_ptr<T>(s: const SharedPage<T>&) -> u64 { shared_page_ptr_raw(s.handle) }

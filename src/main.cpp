@@ -2887,7 +2887,7 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
         else { fwd.push_back(a); }
     }
     if (file.empty() || !FileExists(file)) {
-        fprintf(stderr, "usage: goose bench <file.goose> [--filter NAME] [--alloc] [--deterministic] [--mca] [--save-baseline F] [--baseline F] [--max-regress PCT]\n");
+        fprintf(stderr, "usage: goose bench <file.goose> [--filter NAME] [--alloc] [--deterministic] [--gpu] [--mca] [--save-baseline F] [--baseline F] [--max-regress PCT]\n");
         return 1;
     }
     if (use_mca) {

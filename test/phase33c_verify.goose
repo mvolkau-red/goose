@@ -457,7 +457,7 @@ fn main() {
         && test::contains(ptx_vopr, "vote.sync.ballot.b32")
         && test::contains(ptx_vopr, "shfl.sync.idx.b32")
         && test::contains(ptx_bits, "vote.sync.ballot.b32")
-        && test::contains(ptx_bits, "ld.global.u8");
+        && test::contains(ptx_bits, "ld.global.nc.u8");
 
     // 6a. `warp_ballot` inside varying `if` rejected!
     var neg_wp: u8[>..] = [];

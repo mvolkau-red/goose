@@ -624,6 +624,9 @@ struct Bench {
     hw_pmu_ok:         bool = false,
     batch_size:        i64  = 1,
     epochs:            i64  = 0,
+    gpu_ms:            f64  = 0.0,
+    host_overhead_us:  f64  = 0.0,
+    pennycook_phi:     f64  = 0.0,
 }
 
 // Runs `F()` with adaptive batching targeting >= 100 us per timed epoch (eliminating timer

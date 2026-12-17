@@ -46,6 +46,7 @@ struct TraceEvent {
     peer_len:       i64       = 0,
     label_off:      i64       = 0,
     label_len:      i64       = 0,
+    dur_ns:         u64       = 0,
 }
 
 root struct TraceLog {
@@ -66,7 +67,7 @@ fn intern_span(pool: u8[>..]&, s: const u8[:]) -> i64, i64 {
 
 fn record(log: TraceLog&, ts: u64, lsn: u64, trace_id: u64, span_id: u64,
           kind: EventKind, actor: const u8[:], peer: const u8[:], label: const u8[:],
-          parent_span_id: u64 = 0, cause_lsn: u64 = 0, trace_id_hi: u64 = 0) {
+          parent_span_id: u64 = 0, cause_lsn: u64 = 0, trace_id_hi: u64 = 0, dur_ns: u64 = 0) {
     let ao, al = intern_span(log.pool, actor);
     let po, pl = intern_span(log.pool, peer);
     let lo, ll = intern_span(log.pool, label);
@@ -85,6 +86,7 @@ fn record(log: TraceLog&, ts: u64, lsn: u64, trace_id: u64, span_id: u64,
         peer_len: pl,
         label_off: lo,
         label_len: ll,
+        dur_ns: dur_ns,
     });
 }
 
@@ -106,6 +108,7 @@ fn emit_jsonl(log: const TraceLog&, out: u8[>..]&) {
         json::format_string(out, span_str(log.pool, ev.peer_off, ev.peer_len));
         out.append(",\"label\":");
         json::format_string(out, span_str(log.pool, ev.label_off, ev.label_len));
+        if ev.dur_ns > 0 { format(out, ",\"dur_ns\":", ev.dur_ns); }
         out.append("}\n");
     }
 }
@@ -127,8 +130,12 @@ fn emit_chrome_trace(log: const TraceLog&, out: u8[>..]&, pid_label: const u8[:]
         json::format_string(out, if label.len > 0 { label } else { kind_name(ev.kind) });
         out.append(",\"cat\":");
         json::format_string(out, kind_name(ev.kind));
-        out.append(",\"ph\":\"i\",\"s\":\"t\",\"ts\":");
-        format(out, ts_us, ",\"pid\":");
+        if ev.dur_ns > 0 {
+            let dur_us = ev.dur_ns / 1000;
+            format(out, ",\"ph\":\"X\",\"ts\":", ts_us, ",\"dur\":", if dur_us > 0 { dur_us } else { 1 as u64 }, ",\"pid\":");
+        } else {
+            format(out, ",\"ph\":\"i\",\"s\":\"t\",\"ts\":", ts_us, ",\"pid\":");
+        }
         json::format_string(out, pid_label);
         format(out, ",\"tid\":", tid, ",\"args\":{\"lsn\":", ev.lsn,
                ",\"trace_id\":", ev.trace_id, ",\"span_id\":", ev.span_id,
@@ -342,7 +349,7 @@ fn emit_otlp_json(log: const TraceLog&, service_name: const u8[:], out: u8[>..]&
         out.append(",\"kind\":1,\"startTimeUnixNano\":\"");
         format(out, ev.ts);
         out.append("\",\"endTimeUnixNano\":\"");
-        format(out, ev.ts);
+        format(out, ev.ts + ev.dur_ns);
         out.append("\",\"attributes\":[{\"key\":\"gfork.kind\",\"value\":{\"stringValue\":");
         json::format_string(out, kind_name(ev.kind));
         out.append("}},{\"key\":\"gfork.actor\",\"value\":{\"stringValue\":");

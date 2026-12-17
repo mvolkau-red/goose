@@ -3,9 +3,10 @@
 // witnesses, `const` generics, and Phase 27C typed `#gpu::kernel(...)` notes.
 namespace gpu;
 
-import std, os, binary, cuda_rt, vk_rt;
+import std, os, binary, trace_ir, cuda_rt, vk_rt;
 
-const GPU_SMEM_BYTES: i64 = 49152; // 48 KiB default per-block shared memory (sm_61+)
+const GPU_SMEM_BYTES: i64 = 32768; // 32 KiB portable per-workgroup shared memory cap (Vulkan/Metal/CUDA)
+const BUNDLE_FLAG_PURE_ELEMENTWISE: u8 = 8; // 1-bit flag: no barrier/warp/SMEM/atomics (safe Metal dispatchThreads:)
 
 // 0-byte unforgeable proof witnesses (erased at codegen — sizeof == 0).
 sealed struct Synced {}
@@ -81,11 +82,20 @@ fn warp_alloc_u32(buf: u32[:], idx: u32, active: bool) -> u32 {
     return old
 }
 
-// Runtime-probed GPU memory architecture & portable execution backend (Stages 35B & 36C).
+// Runtime-probed GPU memory architecture, execution backend & recoverable device status (Stages 35B, 36C, 37C-GPU).
 enum MemoryTier { Discrete, UnifiedZeroCopy, UnifiedCoherent }
 enum Backend { Cuda, Vulkan, CpuEmu }
+enum DeviceStatus { Ok, Timeout, DeviceLost }
 
-// Module-local CPU-emulation byte-slab arena for `Backend.CpuEmu` (`GOOSE_GPU_BACKEND=emu`).
+// Test-only fault-injection latch: forces next `try_await_compute` to report `Timeout` cleanly.
+var g_fault_inject_timeout: u64 = 0;
+fn set_fault_inject_timeout(on: bool) {
+    atomic_detail::store_u64(g_fault_inject_timeout, if on { 1 } else { 0 });
+}
+
+// Module-local CPU-emulation byte-slab arena for `Backend.CpuEmu` (`GOOSE_GPU_BACKEND=emu`),
+// guarded by an atomic spinlock so multi-threaded CpuEmu calls never race on `g_emu_*`.
+var g_emu_lock:     u64      = 0
 var g_emu_data:     u8[>..]  = []
 var g_emu_offs:     i64[>..] = []
 var g_emu_lens:     i64[>..] = []
@@ -93,8 +103,17 @@ var g_emu_caps:     i64[>..] = []
 var g_emu_live:     u8[>..]  = []
 var g_emu_live_cnt: i64      = 0
 
+fn emu_lock() {
+    while atomic_detail::cas_u64(g_emu_lock, 0, 1) != 0 {}
+}
+fn emu_unlock() {
+    atomic_detail::store_u64(g_emu_lock, 0)
+}
+
 fn emu_alloc_bytes(nbytes: i64) -> i64, u64 {
     if nbytes <= 0 { return -1, 0 }
+    emu_lock()
+    defer emu_unlock()
     for i in 0..g_emu_live.len {
         if g_emu_live[i] == 0 && g_emu_caps[i] >= nbytes && (g_emu_caps[i] / 2) <= nbytes {
             g_emu_live[i] = 1
@@ -118,6 +137,8 @@ fn emu_alloc_bytes(nbytes: i64) -> i64, u64 {
 }
 
 fn emu_free_id(id: i64) {
+    emu_lock()
+    defer emu_unlock()
     assert(id >= 0 && id < g_emu_live.len && g_emu_live[id] != 0)
     g_emu_live[id] = 0
     g_emu_live_cnt -= 1
@@ -130,20 +151,85 @@ fn emu_free_id(id: i64) {
     }
 }
 
-fn emu_check_span(id: i64, off: i64, nbytes: i64) -> i64 {
+fn emu_check_span_locked(id: i64, off: i64, nbytes: i64) -> i64 {
     assert(id >= 0 && id < g_emu_live.len && g_emu_live[id] != 0)
     assert(off >= 0 && nbytes >= 0 && off <= g_emu_lens[id] && nbytes <= g_emu_lens[id] - off)
     return g_emu_offs[id] + off
 }
 
 fn emu_write_raw(id: i64, off: i64, src: const u8[:]) {
-    let base = emu_check_span(id, off, src.len)
+    emu_lock()
+    defer emu_unlock()
+    let base = emu_check_span_locked(id, off, src.len)
     for i in 0..src.len { g_emu_data[base + i] = src[i] }
 }
 
 fn emu_read_raw(id: i64, off: i64, dst: u8[:]) {
-    let base = emu_check_span(id, off, dst.len)
+    emu_lock()
+    defer emu_unlock()
+    let base = emu_check_span_locked(id, off, dst.len)
     for i in 0..dst.len { dst[i] = g_emu_data[base + i] }
+}
+
+fn emu_fill_u32(id: i64, nbytes: i64, val: u32) {
+    emu_lock()
+    defer emu_unlock()
+    let off = emu_check_span_locked(id, 0, nbytes)
+    let cnt = nbytes / 4
+    for i in 0..cnt { binary::put_u32le(g_emu_data[..], off + i * 4, val) }
+}
+
+fn emu_read_u32s(id: i64, dst: u32[:]) {
+    emu_lock()
+    defer emu_unlock()
+    let off = emu_check_span_locked(id, 0, dst.len * 4)
+    for i in 0..dst.len { dst[i] = binary::u32le(g_emu_data[..], off + i * 4) }
+}
+
+fn emu_read_f32s(id: i64, dst: f32[:]) {
+    emu_lock()
+    defer emu_unlock()
+    let off = emu_check_span_locked(id, 0, dst.len * 4)
+    for i in 0..dst.len { dst[i] = binary::f32_of_bits(binary::u32le(g_emu_data[..], off + i * 4)) }
+}
+
+fn emu_read_i32s(id: i64, dst: i32[:]) {
+    emu_lock()
+    defer emu_unlock()
+    let off = emu_check_span_locked(id, 0, dst.len * 4)
+    for i in 0..dst.len { dst[i] = binary::u32le(g_emu_data[..], off + i * 4) as! i32 }
+}
+
+fn emu_read_u64s(id: i64, dst: u64[:]) {
+    emu_lock()
+    defer emu_unlock()
+    let off = emu_check_span_locked(id, 0, dst.len * 8)
+    for i in 0..dst.len { dst[i] = binary::u64le(g_emu_data[..], off + i * 8) }
+}
+
+fn emu_append_to_buf(id: i64, nbytes: i64, out: u8[>..]&) {
+    emu_lock()
+    defer emu_unlock()
+    let off = emu_check_span_locked(id, 0, nbytes)
+    out.append(g_emu_data[off..off + nbytes])
+}
+
+fn emu_write_u64_at(id: i64, idx: i64, val: u64) {
+    emu_lock()
+    defer emu_unlock()
+    let off = emu_check_span_locked(id, idx * 8, 8)
+    binary::put_u64le(g_emu_data[..], off, val)
+}
+
+fn emu_read_u32_by_ptr(dptr: u64, fallback: u32) -> u32 {
+    if (dptr & 0xFFFFFFFFF0000000) != 0xE0000000 { return fallback }
+    emu_lock()
+    defer emu_unlock()
+    let eid = ((dptr & 0x0FFFFFFF) as i64) - 1
+    if eid >= 0 && eid < g_emu_live.len && g_emu_live[eid] != 0 && g_emu_lens[eid] >= 4 {
+        return binary::u32le(g_emu_data[..], g_emu_offs[eid])
+    }
+    return fallback
 }
 
 fn emu_append_uleb(out: u8[>..]&, v0: u64) {
@@ -226,8 +312,28 @@ sealed struct Kernel {
     mod_h:    u64,
     fn_h:     u64,
     backend:  Backend,
+    block_x:  u32,
+    block_y:  u32,
+    block_z:  u32,
+    flags:    u8,
     meta:     u8[64],
     meta_len: u8,
+}
+
+// Axiom A1 linear read-only GPU view over an immutable `SharedPage<T>`:
+// Uses `VK_EXT_external_memory_host` (Vulkan) or `cuMemHostRegister` (CUDA) for zero-copy GPU reads,
+// falling back transparently to a device buffer copy when the driver lacks host-pointer import.
+sealed struct GpuSharedRo<T> {
+    ctx:       u64,
+    dptr:      u64,
+    host_ptr:  u64,
+    page_h:    u64,
+    len:       i64,
+    bytes:     i64,
+    zero_copy: bool,
+    owned_buf: bool,
+    emu_id:    i64,
+    backend:   Backend,
 }
 
 sealed struct ComputePass {
@@ -529,9 +635,7 @@ trusted fn memset_raw_u32(ctx: const DeviceContext&, r: const RawBuf&, val: u32)
     assert(ctx.ctx != 0 && ctx.stream != 0 && r.dptr != 0 && r.bytes >= 0 && (r.bytes % 4) == 0)
     assert(ctx.backend == r.backend && ctx.ctx == r.ctx)
     if r.backend == Backend.CpuEmu {
-        let off = emu_check_span(r.emu_id, 0, r.bytes)
-        let cnt = r.bytes / 4
-        for i in 0..cnt { binary::put_u32le(g_emu_data[..], off + i * 4, val) }
+        emu_fill_u32(r.emu_id, r.bytes, val)
         return
     }
     if r.backend == Backend.Vulkan {
@@ -547,8 +651,7 @@ trusted fn readback_raw_u32s(ctx: const DeviceContext&, r: const RawBuf&, dst: u
     assert(ctx.backend == r.backend && ctx.ctx == r.ctx)
     if dst.len == 0 { return }
     if r.backend == Backend.CpuEmu {
-        let off = emu_check_span(r.emu_id, 0, dst.len * 4)
-        for i in 0..dst.len { dst[i] = binary::u32le(g_emu_data[..], off + i * 4) }
+        emu_read_u32s(r.emu_id, dst)
         return
     }
     if r.backend == Backend.Vulkan {
@@ -564,8 +667,7 @@ trusted fn readback_raw_f32s(ctx: const DeviceContext&, r: const RawBuf&, dst: f
     assert(ctx.backend == r.backend && ctx.ctx == r.ctx)
     if dst.len == 0 { return }
     if r.backend == Backend.CpuEmu {
-        let off = emu_check_span(r.emu_id, 0, dst.len * 4)
-        for i in 0..dst.len { dst[i] = binary::f32_of_bits(binary::u32le(g_emu_data[..], off + i * 4)) }
+        emu_read_f32s(r.emu_id, dst)
         return
     }
     if r.backend == Backend.Vulkan {
@@ -584,8 +686,7 @@ trusted fn readback_raw_u64s(ctx: const DeviceContext&, r: const RawBuf&, dst: u
     assert(ctx.backend == r.backend && ctx.ctx == r.ctx)
     if dst.len == 0 { return }
     if r.backend == Backend.CpuEmu {
-        let off = emu_check_span(r.emu_id, 0, dst.len * 8)
-        for i in 0..dst.len { dst[i] = binary::u64le(g_emu_data[..], off + i * 8) }
+        emu_read_u64s(r.emu_id, dst)
         return
     }
     if r.backend == Backend.Vulkan {
@@ -613,8 +714,10 @@ trusted fn acquire_host<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>) -> 
         } else {
             let sid, _ = emu_alloc_bytes(buf.bytes)
             assert(sid >= 0)
-            let off = emu_check_span(sid, 0, buf.bytes)
-            assert(vk_rt::download_bytes(ctx.ctx, buf.dptr, 0, g_emu_data[off..off + buf.bytes]) == 0)
+            var tmp: u8[>..] = []
+            tmp.resize(buf.bytes, 0)
+            assert(vk_rt::download_bytes(ctx.ctx, buf.dptr, 0, tmp[..]) == 0)
+            emu_write_raw(sid, 0, tmp[..])
             stg_id = sid
         }
     } else if buf.backend == Backend.Cuda {
@@ -663,36 +766,26 @@ trusted fn host_write<T>(hv: HostView<T>&, src: const T[:]) {
 trusted fn host_read_u32(hv: const HostView<u32>&, dst: u32[:]) {
     assert(dst.len == hv.len)
     if hv.backend == Backend.CpuEmu {
-        let off = emu_check_span(hv.emu_id, 0, hv.bytes)
-        for i in 0..hv.len { dst[i] = binary::u32le(g_emu_data[..], off + i * 4) }
+        emu_read_u32s(hv.emu_id, dst)
     } else if hv.backend == Backend.Vulkan && hv.shared {
         assert(vk_rt::download_u32(hv.ctx, hv.dptr, dst) == 0)
     } else if hv.backend == Backend.Cuda && hv.shared {
-        var tmp: u8[>..] = []
-        tmp.resize(hv.bytes, 0)
-        assert(cuda_rt::managed_read(hv.dptr, 0, tmp[..]) == 0)
-        for i in 0..hv.len { dst[i] = binary::u32le(tmp[..], i * 4) }
+        assert(cuda_rt::managed_read_u32(hv.dptr, dst) == 0)
     } else {
-        let off = emu_check_span(hv.stg_id, 0, hv.bytes)
-        for i in 0..hv.len { dst[i] = binary::u32le(g_emu_data[..], off + i * 4) }
+        emu_read_u32s(hv.stg_id, dst)
     }
 }
 
 trusted fn host_read_f32(hv: const HostView<f32>&, dst: f32[:]) {
     assert(dst.len == hv.len)
     if hv.backend == Backend.CpuEmu {
-        let off = emu_check_span(hv.emu_id, 0, hv.bytes)
-        for i in 0..hv.len { dst[i] = binary::f32_of_bits(binary::u32le(g_emu_data[..], off + i * 4)) }
+        emu_read_f32s(hv.emu_id, dst)
     } else if hv.backend == Backend.Vulkan && hv.shared {
         assert(vk_rt::download_f32(hv.ctx, hv.dptr, dst) == 0)
     } else if hv.backend == Backend.Cuda && hv.shared {
-        var tmp: u8[>..] = []
-        tmp.resize(hv.bytes, 0)
-        assert(cuda_rt::managed_read(hv.dptr, 0, tmp[..]) == 0)
-        for i in 0..hv.len { dst[i] = binary::f32_of_bits(binary::u32le(tmp[..], i * 4)) }
+        assert(cuda_rt::managed_read_f32(hv.dptr, dst) == 0)
     } else {
-        let off = emu_check_span(hv.stg_id, 0, hv.bytes)
-        for i in 0..hv.len { dst[i] = binary::f32_of_bits(binary::u32le(g_emu_data[..], off + i * 4)) }
+        emu_read_f32s(hv.stg_id, dst)
     }
 }
 
@@ -703,17 +796,21 @@ trusted fn release_to_gpu<T>(ctx: const DeviceContext&, view: linear HostView<T>
         if view.shared {
             if view.dirty { assert(vk_rt::host_flush(view.dptr) == 0) }
         } else {
-            let off = emu_check_span(view.stg_id, 0, view.bytes)
             if view.dirty {
-                assert(vk_rt::upload_bytes(ctx.ctx, view.dptr, 0, g_emu_data[off..off + view.bytes]) == 0)
+                var tmp: u8[>..] = []
+                tmp.resize(view.bytes, 0)
+                emu_read_raw(view.stg_id, 0, tmp[..])
+                assert(vk_rt::upload_bytes(ctx.ctx, view.dptr, 0, tmp[..]) == 0)
             }
             emu_free_id(view.stg_id)
         }
     } else if view.backend == Backend.Cuda && !view.shared {
-        let off = emu_check_span(view.stg_id, 0, view.bytes)
         if view.dirty {
+            var tmp: u8[>..] = []
+            tmp.resize(view.bytes, 0)
+            emu_read_raw(view.stg_id, 0, tmp[..])
             assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
-            let stg = cuda_rt::htod_async_staged(view.dptr, g_emu_data[off..off + view.bytes], ctx.stream)
+            let stg = cuda_rt::htod_async_staged(view.dptr, tmp[..], ctx.stream)
             assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
             cuda_rt::staging_free(stg)
         }
@@ -824,9 +921,8 @@ trusted fn await_upload<T>(p: linear PendingUpload<T>) -> linear GpuBuf<T>, Sync
 trusted fn await_download<T>(p: linear PendingDownload<T>) -> linear GpuBuf<T>, T[>..], Synced {
     var img: u8[>..] = []
     if p.backend == Backend.CpuEmu {
-        let off = emu_check_span(p.emu_id, 0, p.bytes)
         emu_append_uleb(img, p.bytes as! u64)
-        img.append(g_emu_data[off..off + p.bytes])
+        emu_append_to_buf(p.emu_id, p.bytes, img)
     } else if p.backend == Backend.Vulkan {
         emu_append_uleb(img, p.bytes as! u64)
         assert(vk_rt::download_image(p.ctx, p.dptr, p.bytes, img) == 0)
@@ -850,8 +946,7 @@ trusted fn await_download<T>(p: linear PendingDownload<T>) -> linear GpuBuf<T>, 
 trusted fn await_download_f32(p: linear PendingDownload<f32>, dst: f32[:]) -> linear GpuBuf<f32>, Synced {
     if p.backend == Backend.CpuEmu {
         assert(p.len <= dst.len)
-        let off = emu_check_span(p.emu_id, 0, p.len * 4)
-        for i in 0..p.len { dst[i] = binary::f32_of_bits(binary::u32le(g_emu_data[..], off + i * 4)) }
+        emu_read_f32s(p.emu_id, dst[0..p.len])
     } else if p.backend == Backend.Vulkan {
         assert(p.len <= dst.len && vk_rt::download_f32(p.ctx, p.dptr, dst[0..p.len]) == 0)
     } else {
@@ -873,8 +968,7 @@ trusted fn await_download_f32(p: linear PendingDownload<f32>, dst: f32[:]) -> li
 trusted fn await_download_u32(p: linear PendingDownload<u32>, dst: u32[:]) -> linear GpuBuf<u32>, Synced {
     if p.backend == Backend.CpuEmu {
         assert(p.len <= dst.len)
-        let off = emu_check_span(p.emu_id, 0, p.len * 4)
-        for i in 0..p.len { dst[i] = binary::u32le(g_emu_data[..], off + i * 4) }
+        emu_read_u32s(p.emu_id, dst[0..p.len])
     } else if p.backend == Backend.Vulkan {
         assert(p.len <= dst.len && vk_rt::download_u32(p.ctx, p.dptr, dst[0..p.len]) == 0)
     } else {
@@ -896,8 +990,7 @@ trusted fn await_download_u32(p: linear PendingDownload<u32>, dst: u32[:]) -> li
 trusted fn await_download_i32(p: linear PendingDownload<i32>, dst: i32[:]) -> linear GpuBuf<i32>, Synced {
     if p.backend == Backend.CpuEmu {
         assert(p.len <= dst.len)
-        let off = emu_check_span(p.emu_id, 0, p.len * 4)
-        for i in 0..p.len { dst[i] = binary::u32le(g_emu_data[..], off + i * 4) as! i32 }
+        emu_read_i32s(p.emu_id, dst[0..p.len])
     } else if p.backend == Backend.Vulkan {
         assert(p.len <= dst.len && vk_rt::download_i32(p.ctx, p.dptr, dst[0..p.len]) == 0)
     } else {
@@ -919,8 +1012,7 @@ trusted fn await_download_i32(p: linear PendingDownload<i32>, dst: i32[:]) -> li
 trusted fn await_download_u64(p: linear PendingDownload<u64>, dst: u64[:]) -> linear GpuBuf<u64>, Synced {
     if p.backend == Backend.CpuEmu {
         assert(p.len <= dst.len)
-        let off = emu_check_span(p.emu_id, 0, p.len * 8)
-        for i in 0..p.len { dst[i] = binary::u64le(g_emu_data[..], off + i * 8) }
+        emu_read_u64s(p.emu_id, dst[0..p.len])
     } else if p.backend == Backend.Vulkan {
         assert(p.len <= dst.len && vk_rt::download_u64(p.ctx, p.dptr, dst[0..p.len]) == 0)
     } else {
@@ -944,9 +1036,7 @@ trusted fn memset_u32<T>(ctx: const DeviceContext&, buf: const GpuBuf<T>&, val: 
     assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && (buf.bytes % 4) == 0)
     assert(ctx.backend == buf.backend && ctx.ctx == buf.ctx)
     if buf.backend == Backend.CpuEmu {
-        let off = emu_check_span(buf.emu_id, 0, buf.bytes)
-        let cnt = buf.bytes / 4
-        for i in 0..cnt { binary::put_u32le(g_emu_data[..], off + i * 4, val) }
+        emu_fill_u32(buf.emu_id, buf.bytes, val)
         return
     }
     if buf.backend == Backend.Vulkan {
@@ -980,8 +1070,7 @@ trusted fn readback_u32s(ctx: const DeviceContext&, buf: const GpuBuf<u32>&, dst
     assert(ctx.backend == buf.backend && ctx.ctx == buf.ctx)
     if dst.len == 0 { return }
     if buf.backend == Backend.CpuEmu {
-        let off = emu_check_span(buf.emu_id, 0, dst.len * 4)
-        for i in 0..dst.len { dst[i] = binary::u32le(g_emu_data[..], off + i * 4) }
+        emu_read_u32s(buf.emu_id, dst)
         return
     }
     if buf.backend == Backend.Vulkan {
@@ -997,8 +1086,7 @@ trusted fn readback_u64s(ctx: const DeviceContext&, buf: const GpuBuf<u64>&, dst
     assert(ctx.backend == buf.backend && ctx.ctx == buf.ctx)
     if dst.len == 0 { return }
     if buf.backend == Backend.CpuEmu {
-        let off = emu_check_span(buf.emu_id, 0, dst.len * 8)
-        for i in 0..dst.len { dst[i] = binary::u64le(g_emu_data[..], off + i * 8) }
+        emu_read_u64s(buf.emu_id, dst)
         return
     }
     if buf.backend == Backend.Vulkan {
@@ -1016,8 +1104,7 @@ trusted fn write_u64_at(ctx: const DeviceContext&, buf: const GpuBuf<u64>&, idx:
     assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && idx >= 0 && idx < buf.len)
     assert(ctx.backend == buf.backend && ctx.ctx == buf.ctx)
     if buf.backend == Backend.CpuEmu {
-        let off = emu_check_span(buf.emu_id, idx * 8, 8)
-        binary::put_u64le(g_emu_data[..], off, val)
+        emu_write_u64_at(buf.emu_id, idx, val)
         return
     }
     let one: u64[1] = [val]
@@ -1033,15 +1120,16 @@ trusted fn write_u64_at(ctx: const DeviceContext&, buf: const GpuBuf<u64>&, idx:
 
 trusted fn empty_kernel(b: Backend) -> linear Kernel {
     let m: u8[64] = [0; 64]
-    return Kernel { ctx: 0, mod_h: 0, fn_h: 0, backend: b, meta: m, meta_len: 0 }
+    return Kernel { ctx: 0, mod_h: 0, fn_h: 0, backend: b, block_x: 256, block_y: 1, block_z: 1, flags: 0, meta: m, meta_len: 0 }
 }
 
-trusted fn load_ptx(ctx: const DeviceContext&, ptx: const u8[:], entry: const u8[:]) -> linear Kernel, bool {
+trusted fn load_ptx(ctx: const DeviceContext&, ptx: const u8[:], entry: const u8[:],
+                    bx: u32 = 0, by: u32 = 0, bz: u32 = 0, bflags: u8 = 0) -> linear Kernel, bool {
     assert(ctx.ctx != 0 && ctx.stream != 0)
     let m0: u8[64] = [0; 64]
     if ctx.backend == Backend.CpuEmu {
         let ok = ptx.len > 0 && entry.len > 0 && find_bytes(ptx, ".version") >= 0 && find_bytes(ptx, entry) >= 0
-        return Kernel { ctx: ctx.ctx, mod_h: if ok { 1 } else { 0 }, fn_h: if ok { 1 } else { 0 }, backend: Backend.CpuEmu, meta: m0, meta_len: 0 }, ok
+        return Kernel { ctx: ctx.ctx, mod_h: if ok { 1 } else { 0 }, fn_h: if ok { 1 } else { 0 }, backend: Backend.CpuEmu, block_x: bx, block_y: by, block_z: bz, flags: bflags, meta: m0, meta_len: 0 }, ok
     }
     if ctx.backend != Backend.Cuda { return empty_kernel(ctx.backend), false }
     assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
@@ -1052,22 +1140,30 @@ trusted fn load_ptx(ctx: const DeviceContext&, ptx: const u8[:], entry: const u8
         cuda_rt::module_unload(m)
         return empty_kernel(Backend.Cuda), false
     }
-    return Kernel { ctx: ctx.ctx, mod_h: m, fn_h: f, backend: Backend.Cuda, meta: m0, meta_len: 0 }, true
+    return Kernel { ctx: ctx.ctx, mod_h: m, fn_h: f, backend: Backend.Cuda, block_x: bx, block_y: by, block_z: bz, flags: bflags, meta: m0, meta_len: 0 }, true
 }
 
-trusted fn load_spirv(ctx: const DeviceContext&, gshd: const u8[:], meta_tags: const u8[:]) -> linear Kernel, bool {
+trusted fn load_spirv(ctx: const DeviceContext&, gshd: const u8[:], meta_tags: const u8[:], bflags: u8 = 0) -> linear Kernel, bool {
     assert(ctx.ctx != 0 && ctx.stream != 0)
     var m0: u8[64] = [0; 64]
     if meta_tags.len > 64 { return empty_kernel(ctx.backend), false }
     for i in 0..meta_tags.len { m0[i] = meta_tags[i] }
+    let bx = if gshd.len >= 20 { binary::u32le(gshd, 8) } else { 256 as u32 }
+    let by = if gshd.len >= 20 { binary::u32le(gshd, 12) } else { 1 as u32 }
+    let bz = if gshd.len >= 20 { binary::u32le(gshd, 16) } else { 1 as u32 }
     if ctx.backend == Backend.CpuEmu {
         let ok = gshd.len >= 56 && gshd[0] == 'G' && gshd[1] == 'S' && gshd[2] == 'H' && gshd[3] == 'D'
-        return Kernel { ctx: ctx.ctx, mod_h: if ok { 1 } else { 0 }, fn_h: if ok { 1 } else { 0 }, backend: Backend.CpuEmu, meta: m0, meta_len: meta_tags.len as! u8 }, ok
+        return Kernel { ctx: ctx.ctx, mod_h: if ok { 1 } else { 0 }, fn_h: if ok { 1 } else { 0 }, backend: Backend.CpuEmu, block_x: bx, block_y: by, block_z: bz, flags: bflags, meta: m0, meta_len: meta_tags.len as! u8 }, ok
     }
     if ctx.backend != Backend.Vulkan { return empty_kernel(ctx.backend), false }
     let pipe = vk_rt::pipe_create(ctx.ctx, gshd)
     if pipe == 0 { return empty_kernel(Backend.Vulkan), false }
-    return Kernel { ctx: ctx.ctx, mod_h: pipe, fn_h: pipe, backend: Backend.Vulkan, meta: m0, meta_len: meta_tags.len as! u8 }, true
+    return Kernel { ctx: ctx.ctx, mod_h: pipe, fn_h: pipe, backend: Backend.Vulkan, block_x: bx, block_y: by, block_z: bz, flags: bflags, meta: m0, meta_len: meta_tags.len as! u8 }, true
+}
+
+pure fn bundle_is_pure_elementwise(bundle: const u8[:]) -> bool {
+    if bundle.len < 44 || bundle[0] != 'G' || bundle[1] != 'B' || bundle[2] != 'D' || bundle[3] != 'L' { return false }
+    return (bundle[6] & BUNDLE_FLAG_PURE_ELEMENTWISE) != 0
 }
 
 // Unified portable kernel loader for `gpu_bundle(fn)` (`GBDL` v1): dispatches cleanly to CUDA PTX,
@@ -1078,6 +1174,10 @@ trusted fn load_bundle(ctx: const DeviceContext&, bundle: const u8[:], entry: co
     }
     let ver = binary::u16le(bundle, 4)
     if ver != 1 { return empty_kernel(ctx.backend), false }
+    let bflags   = bundle[6]
+    let bx       = binary::u32le(bundle, 8)
+    let by       = binary::u32le(bundle, 12)
+    let bz       = binary::u32le(bundle, 16)
     let ptx_off  = binary::u32le(bundle, 20) as i64
     let ptx_len  = binary::u32le(bundle, 24) as i64
     let gshd_off = binary::u32le(bundle, 28) as i64
@@ -1091,13 +1191,94 @@ trusted fn load_bundle(ctx: const DeviceContext&, bundle: const u8[:], entry: co
     }
     if ctx.backend == Backend.Vulkan {
         if gshd_len == 0 { return empty_kernel(Backend.Vulkan), false }
-        return load_spirv(ctx, bundle[gshd_off..gshd_off + gshd_len], bundle[meta_off..meta_off + meta_len])
+        return load_spirv(ctx, bundle[gshd_off..gshd_off + gshd_len], bundle[meta_off..meta_off + meta_len], bflags)
     }
     if ptx_len == 0 { return empty_kernel(ctx.backend), false }
-    return load_ptx(ctx, bundle[ptx_off..ptx_off + ptx_len], entry)
+    return load_ptx(ctx, bundle[ptx_off..ptx_off + ptx_len], entry, bx, by, bz, bflags)
 }
 
 pure fn kernel_valid(k: const Kernel&) -> bool = k.fn_h != 0
+pure fn kernel_is_pure_elementwise(k: const Kernel&) -> bool = (k.flags & BUNDLE_FLAG_PURE_ELEMENTWISE) != 0
+
+// Axiom A1 zero-copy read-only GPU pin over immutable `SharedPage<T>`:
+// Retains the SharedPage refcount and maps it directly into GPU address space via
+// `VK_EXT_external_memory_host` (Vulkan) or `cuMemHostRegister` (CUDA), falling back to a safe copy.
+trusted fn share_ro<T>(ctx: const DeviceContext&, page: const SharedPage<T>&) -> linear GpuSharedRo<T>, bool {
+    let n = shared_len(page)
+    let nb = shared_bytes(page)
+    let hptr = shared_ptr(page)
+    if ctx.ctx == 0 || n <= 0 || nb <= 0 || hptr == 0 {
+        return GpuSharedRo<T> { ctx: 0, dptr: 0, host_ptr: 0, page_h: 0, len: 0, bytes: 0, zero_copy: false, owned_buf: false, emu_id: -1, backend: ctx.backend }, false
+    }
+    let ph = shared_into_raw<T>(shared_clone(page))
+    if ph == 0 {
+        return GpuSharedRo<T> { ctx: 0, dptr: 0, host_ptr: 0, page_h: 0, len: 0, bytes: 0, zero_copy: false, owned_buf: false, emu_id: -1, backend: ctx.backend }, false
+    }
+    if ctx.backend == Backend.CpuEmu {
+        let eid, ep = emu_alloc_bytes(nb)
+        if eid < 0 {
+            shared_page_release_raw(ph)
+            return GpuSharedRo<T> { ctx: 0, dptr: 0, host_ptr: 0, page_h: 0, len: 0, bytes: 0, zero_copy: false, owned_buf: false, emu_id: -1, backend: Backend.CpuEmu }, false
+        }
+        var tmp: u8[>..] = []
+        tmp.resize(nb, 0)
+        assert(shared_read_bytes(page, 0, tmp[..]))
+        emu_write_raw(eid, 0, tmp[..])
+        return GpuSharedRo<T> { ctx: ctx.ctx, dptr: ep, host_ptr: hptr, page_h: ph, len: n, bytes: nb, zero_copy: false, owned_buf: false, emu_id: eid, backend: Backend.CpuEmu }, true
+    }
+    if ctx.backend == Backend.Vulkan {
+        let imp = vk_rt::import_host_ro(ctx.ctx, hptr, nb)
+        if imp != 0 {
+            return GpuSharedRo<T> { ctx: ctx.ctx, dptr: imp, host_ptr: hptr, page_h: ph, len: n, bytes: nb, zero_copy: true, owned_buf: true, emu_id: -1, backend: Backend.Vulkan }, true
+        }
+        // Portable fallback when VK_EXT_external_memory_host is not advertised on this driver.
+        let vp = vk_rt::alloc(ctx.ctx, nb, 1)
+        if vp == 0 {
+            shared_page_release_raw(ph)
+            return GpuSharedRo<T> { ctx: 0, dptr: 0, host_ptr: 0, page_h: 0, len: 0, bytes: 0, zero_copy: false, owned_buf: false, emu_id: -1, backend: Backend.Vulkan }, false
+        }
+        var tmp: u8[>..] = []
+        tmp.resize(nb, 0)
+        assert(shared_read_bytes(page, 0, tmp[..]))
+        assert(vk_rt::upload_bytes(ctx.ctx, vp, 0, tmp[..]) == 0)
+        return GpuSharedRo<T> { ctx: ctx.ctx, dptr: vp, host_ptr: hptr, page_h: ph, len: n, bytes: nb, zero_copy: false, owned_buf: true, emu_id: -1, backend: Backend.Vulkan }, true
+    }
+    assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+    let dp = cuda_rt::host_register(hptr, nb)
+    if dp != 0 {
+        return GpuSharedRo<T> { ctx: ctx.ctx, dptr: dp, host_ptr: hptr, page_h: ph, len: n, bytes: nb, zero_copy: true, owned_buf: false, emu_id: -1, backend: Backend.Cuda }, true
+    }
+    let fb = cuda_rt::alloc(nb)
+    if fb == 0 {
+        shared_page_release_raw(ph)
+        return GpuSharedRo<T> { ctx: 0, dptr: 0, host_ptr: 0, page_h: 0, len: 0, bytes: 0, zero_copy: false, owned_buf: false, emu_id: -1, backend: Backend.Cuda }, false
+    }
+    var tmp: u8[>..] = []
+    tmp.resize(nb, 0)
+    assert(shared_read_bytes(page, 0, tmp[..]))
+    let stg = cuda_rt::htod_async_staged(fb, tmp[..], ctx.stream)
+    assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
+    cuda_rt::staging_free(stg)
+    return GpuSharedRo<T> { ctx: ctx.ctx, dptr: fb, host_ptr: hptr, page_h: ph, len: n, bytes: nb, zero_copy: false, owned_buf: true, emu_id: -1, backend: Backend.Cuda }, true
+}
+
+trusted fn shared_ro_ptr<T>(s: const GpuSharedRo<T>&) -> u64 = s.dptr
+trusted fn shared_ro_len<T>(s: const GpuSharedRo<T>&) -> i64 = s.len
+trusted fn shared_ro_is_zero_copy<T>(s: const GpuSharedRo<T>&) -> bool = s.zero_copy
+
+trusted fn unshare_ro<T>(s: linear GpuSharedRo<T>) {
+    if s.backend == Backend.CpuEmu {
+        if s.emu_id >= 0 { emu_free_id(s.emu_id) }
+    } else if s.backend == Backend.Vulkan {
+        if s.dptr != 0 { vk_rt::free(s.dptr) }
+    } else if s.backend == Backend.Cuda && s.dptr != 0 {
+        if s.ctx != 0 { let _ = cuda_rt::ctx_bind(s.ctx) }
+        if s.owned_buf { cuda_rt::free(s.dptr) }
+        else if s.host_ptr != 0 { cuda_rt::host_unregister(s.host_ptr) }
+    }
+    if s.page_h != 0 { shared_page_release_raw(s.page_h) }
+    let _ .= s
+}
 
 trusted fn unload(k: linear Kernel) {
     if k.backend == Backend.Vulkan {
@@ -1138,6 +1319,13 @@ trusted fn dispatch(pass: ComputePass&, k: const Kernel&,
                     bx: u32, by: u32, bz: u32,
                     smem: u32, args: const u64[:]) {
     assert(pass.backend == k.backend && pass.ctx == k.ctx && k.fn_h != 0)
+    // Validate compiled workgroup dimensions whenever known (from GBDL/GSHD) and enforce 1D grid guard.
+    if k.block_x > 0 {
+        assert(bx == k.block_x && by == k.block_y && bz == k.block_z)
+    }
+    if by == 1 && bz == 1 && (k.block_y <= 1 && k.block_z <= 1) {
+        assert(gy == 1 && gz == 1)
+    }
     if pass.backend == Backend.CpuEmu {
         assert(gx > 0 && gy > 0 && gz > 0 && bx > 0 && by > 0 && bz > 0)
         return
@@ -1243,25 +1431,78 @@ trusted fn poll_compute(p: const PendingCompute&) -> bool {
     return cuda_rt::event_query(p.end_ev) == 1
 }
 
-trusted fn await_compute(p: linear PendingCompute) -> Synced, f32 {
+// Recoverable bounded-timeout compute await: returns `DeviceStatus::{Ok, Timeout, DeviceLost}`
+// without crashing so `gpu_hybrid` can finish 100% of morsels on CPU AVX2 under GPU TDR.
+trusted fn try_await_compute(p: linear PendingCompute, timeout_ms: i64 = 1500) -> DeviceStatus, f32 {
+    if atomic_detail::cas_u64(g_fault_inject_timeout, 1, 0) == 1 {
+        if p.backend == Backend.Vulkan {
+            var ms_buf: f32[1] = [0.0]
+            let _ = vk_rt::pass_await_status(p.stream, timeout_ms, ms_buf[..])
+        } else if p.backend == Backend.Cuda {
+            if p.ctx != 0 { let _ = cuda_rt::ctx_bind(p.ctx) }
+            let _ = cuda_rt::event_wait_ms(p.end_ev, timeout_ms)
+            cuda_rt::event_destroy(p.start_ev)
+            cuda_rt::event_destroy(p.end_ev)
+        }
+        let _ .= p
+        return DeviceStatus.Timeout, 0.0
+    }
     if p.backend == Backend.CpuEmu {
         let _ .= p
-        return Synced {}, 0.0
+        return DeviceStatus.Ok, 0.0
     }
     if p.backend == Backend.Vulkan {
-        let ms = vk_rt::pass_await(p.stream)
+        var ms_buf: f32[1] = [0.0]
+        let st = vk_rt::pass_await_status(p.stream, timeout_ms, ms_buf[..])
         let _ .= p
-        assert(ms >= 0.0)
-        return Synced {}, ms
+        if st == 0 { return DeviceStatus.Ok, ms_buf[0] }
+        if st == 1 { return DeviceStatus.Timeout, 0.0 }
+        return DeviceStatus.DeviceLost, 0.0
     }
-    if p.ctx != 0 { assert(cuda_rt::ctx_bind(p.ctx) == 0) }
-    let r2 = cuda_rt::event_sync(p.end_ev)
-    let ms = cuda_rt::event_elapsed(p.start_ev, p.end_ev)
+    if p.ctx != 0 {
+        if cuda_rt::ctx_bind(p.ctx) != 0 {
+            let _ .= p
+            return DeviceStatus.DeviceLost, 0.0
+        }
+    }
+    let st = cuda_rt::event_wait_ms(p.end_ev, timeout_ms)
+    let ms = if st == 0 { cuda_rt::event_elapsed(p.start_ev, p.end_ev) } else { 0.0 }
+    // cuEventDestroy_v2 defers resource reclamation cleanly if event is still pending.
     cuda_rt::event_destroy(p.start_ev)
     cuda_rt::event_destroy(p.end_ev)
-    assert(r2 == 0)
     let _ .= p
+    if st == 0 { return DeviceStatus.Ok, ms }
+    if st == 1 { return DeviceStatus.Timeout, 0.0 }
+    return DeviceStatus.DeviceLost, 0.0
+}
+
+trusted fn await_compute(p: linear PendingCompute) -> Synced, f32 {
+    let st, ms = try_await_compute(p, 1500)
+    assert(st == DeviceStatus.Ok && ms >= 0.0)
     return Synced {}, ms
+}
+
+// Kernel occupancy & Perfetto `pid="GPU"` trace bridge (Track 37C-GPU).
+trusted fn kernel_regs(k: const Kernel&) -> i32 {
+    if k.backend == Backend.Cuda && k.fn_h != 0 {
+        if k.ctx != 0 { let _ = cuda_rt::ctx_bind(k.ctx) }
+        return cuda_rt::func_attr(k.fn_h, cuda_rt::FUNC_ATTR_NUM_REGS)
+    }
+    return 0
+}
+
+fn record_trace_span(log: trace_ir::TraceLog&, backend_label: const u8[:], kernel_name: const u8[:],
+                     start_ns: u64, gpu_ms: f32, host_overhead_us: f64, bytes_moved: i64, regs: i32 = 0) {
+    let dur_ns: u64 = if gpu_ms > 0.0 && gpu_ms < 1e12 { (gpu_ms * 1000000.0) as! u64 } else { 1000 }
+    let lbl = str(kernel_name, " gpu_ms=", gpu_ms, " ovh_us=", host_overhead_us,
+                  " bytes=", bytes_moved, " regs=", regs)
+    trace_ir::record(log, start_ns, bytes_moved as! u64, 0, 0, trace_ir::EventKind.Call,
+                     backend_label, "GPU", lbl[..], 0, 0, 0, dur_ns)
+}
+
+fn pass_barriers_emitted(pass: const ComputePass&) -> i32 {
+    if pass.backend == Backend.Vulkan { return vk_rt::pass_barriers(pass.stream) }
+    return 0
 }
 
 trusted fn end_compute(pass: linear ComputePass) -> Synced, f32 {
@@ -1311,13 +1552,7 @@ trusted fn reduce_passes(ctx: const DeviceContext&, k: const Kernel&,
 
 trusted fn readback_u32_scalar(ctx: const DeviceContext&, dptr: u64, fallback: u32) -> u32 {
     if ctx.backend == Backend.CpuEmu {
-        if (dptr & 0xFFFFFFFFF0000000) == 0xE0000000 {
-            let eid = ((dptr & 0x0FFFFFFF) as i64) - 1
-            if eid >= 0 && eid < g_emu_live.len && g_emu_live[eid] != 0 && g_emu_lens[eid] >= 4 {
-                return binary::u32le(g_emu_data[..], g_emu_offs[eid])
-            }
-        }
-        return fallback
+        return emu_read_u32_by_ptr(dptr, fallback)
     }
     var out_val: u32[1] = [fallback]
     if ctx.backend == Backend.Vulkan {

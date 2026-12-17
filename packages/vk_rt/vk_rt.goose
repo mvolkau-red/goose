@@ -20,8 +20,10 @@ extern fn ctx_open(dev_idx: i32) -> u64 = "goose_vk_ctx_open";
 extern fn ctx_close(ctx: u64) = "goose_vk_ctx_close";
 extern fn ctx_memory_tier(ctx: u64) -> i32 = "goose_vk_ctx_memory_tier";
 extern fn ctx_sync(ctx: u64) -> i32 = "goose_vk_ctx_sync";
+extern fn set_timeout_ms(ms: i64) = "goose_vk_set_timeout_ms";
 
 extern fn alloc(ctx: u64, nbytes: i64, shared: i32) -> u64 = "goose_vk_alloc";
+extern fn import_host_ro(ctx: u64, host_ptr: u64, nbytes: i64) -> u64 = "goose_vk_import_host_ro";
 extern fn free(buf: u64) = "goose_vk_free";
 extern fn buf_is_mapped(buf: u64) -> i32 = "goose_vk_buf_is_mapped";
 extern fn memset_u32(ctx: u64, buf: u64, val: u32, count: i64) -> i32 = "goose_vk_memset_u32";
@@ -45,6 +47,8 @@ extern fn pass_dispatch(pass: u64, pipe: u64,
                         ro_bufs: const u64[:],
                         rw_bufs: const u64[:],
                         ubo_u32s: const u32[:]) -> i32 = "goose_vk_pass_dispatch";
+extern fn pass_barriers(pass: u64) -> i32 = "goose_vk_pass_barriers";
 extern fn pass_submit(pass: u64) -> i32 = "goose_vk_pass_submit";
 extern fn pass_poll(pass: u64) -> i32 = "goose_vk_pass_poll";
 extern fn pass_await(pass: u64) -> f32 = "goose_vk_pass_await";
+extern fn pass_await_status(pass: u64, timeout_ms: i64, out_ms: f32[:]) -> i32 = "goose_vk_pass_await_status";

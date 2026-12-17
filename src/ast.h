@@ -3688,7 +3688,7 @@ struct Ast {
         FnSpec *spec = nullptr;
         string key;         // Pointer-stable key in `shaders`.
         int block_x = 256, block_y = 1, block_z = 1;
-        int64_t smem_max = 49152;
+        int64_t smem_max = 32768;
         bool fast_math = false;
         bool is_reduce = false;
         Line call_line;
@@ -3699,6 +3699,7 @@ struct Ast {
     };
     vector<GpuEmitReq> gpu_reqs;
     map<FnSpec *, pair<int64_t, bool>> proved_monoids;  // (identity, z3_proved_commutative)
+    set<FnSpec *> gpu_pure_elem;  // Track 37C-GPU: pure elementwise kernels (no barrier/warp/SMEM/atomics)
     set<FnSpec *> proved_assoc;                         // Z3-proved @associative (non-monoid or monoid)
     int gpu_kernels_total = 0, gpu_kernels_proved = 0, gpu_kernels_failed = 0;
     bool gpu_verified = false;
@@ -3761,7 +3762,7 @@ struct Ast {
 
     void GpuKernelConfig(const SFunction *sf, int &bx, int &by, int &bz,
                          int64_t &smem_max, bool &fast_math) const {
-        bx = 256; by = 1; bz = 1; smem_max = 49152; fast_math = false;
+        bx = 256; by = 1; bz = 1; smem_max = 32768; fast_math = false;
         if (!sf) return;
         // First check Stage-0 evaluated Phase 27C typed note fields (`@gpu::kernel(.{ ... })`).
         for (auto &en : eval_notes) {

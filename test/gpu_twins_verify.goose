@@ -267,7 +267,7 @@ fn main() {
     let drs0, ok_rs = gpu::alloc<f32>(ctx, rn)
     let drd0, ok_rd = gpu::alloc<f32>(ctx, rn)
     let krev, ok_kr = gpu::load_ptx(ctx, rev_ptx, "k_block_reverse")
-    assert(ok_rs && ok_rd && ok_kr && test::contains(rev_glsl, "memoryBarrierShared(); barrier()"))
+    assert(ok_rs && ok_rd && ok_kr && test::contains(rev_glsl, "barrier()") && !test::contains(rev_glsl, "memoryBarrierShared"))
     let drs1, _ = gpu::await_upload<f32>(gpu::upload_async<f32>(ctx, drs0, rsrc[..]))
     var pass4 = gpu::begin_compute(ctx)
     let rev_args: u64[4] = [

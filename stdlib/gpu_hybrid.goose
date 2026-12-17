@@ -126,26 +126,29 @@ fn k_hybrid_filter_compact_u32(vals: const u32[:], thresh: u32,
 }
 
 struct HybridConfig {
-    min_gpu_morsels_uma:  i64 = 16,
-    min_gpu_morsels_disc: i64 = 64,
-    cpu_wave_morsels:     i64 = 16,
-    init_gpu_batch:       i64 = 32,
-    max_gpu_batch:        i64 = 256,
-    backoff_ratio:        f64 = 0.25,
+    min_gpu_morsels_uma:  i64  = 16,
+    min_gpu_morsels_disc: i64  = 64,
+    cpu_wave_morsels:     i64  = 16,
+    init_gpu_batch:       i64  = 32,
+    max_gpu_batch:        i64  = 256,
+    backoff_ratio:        f64  = 0.25,
+    timeout_ms:           i64  = 1500, // bounded GPU TDR wait before CPU AVX2 fallback
     force_hybrid:         bool = false, // for tests on small datasets
 }
 
 struct HybridStats {
-    total_morsels: i64 = 0,
-    cpu_morsels:   i64 = 0,
-    gpu_morsels:   i64 = 0,
-    gpu_batches:   i64 = 0,
-    overlap_waves: i64 = 0,
-    bypassed:      bool = false,
-    backed_off:    bool = false,
-    cpu_ms:        f64 = 0.0,
-    gpu_ms:        f64 = 0.0,
-    total_ms:      f64 = 0.0,
+    total_morsels:    i64  = 0,
+    cpu_morsels:      i64  = 0,
+    gpu_morsels:      i64  = 0,
+    gpu_batches:      i64  = 0,
+    gpu_faults:       i64  = 0,
+    overlap_waves:    i64  = 0,
+    bypassed:         bool = false,
+    backed_off:       bool = false,
+    cpu_ms:           f64  = 0.0,
+    gpu_ms:           f64  = 0.0,
+    host_overhead_us: f64  = 0.0,
+    total_ms:         f64  = 0.0,
 }
 
 struct FilterSumResult {
@@ -254,11 +257,10 @@ fn cpu_eval_morsels_u32(vals: const u32[:], thresh: u32, m_lo: i64, m_hi: i64,
     return sum, hits
 }
 
-// Pure-Goose Hybrid CPU+GPU Filter+Sum over flat `vals: const u32[:]` in 2,048-row morsels.
-// Runs identically on CUDA, Vulkan (Intel UHD 630 UMA + GTX 1050 Ti), or CpuEmu (50 ns bypass).
-fn filter_sum_u32(ctx: const gpu::DeviceContext&, gpu_ok: bool,
-                  vals: const u32[:], thresh: u32,
-                  cfg: HybridConfig = HybridConfig {}) -> FilterSumResult {
+// Cached compiled pipeline handle so repeated hybrid queries avoid per-call SPIR-V/PTX rebuilds.
+fn filter_sum_u32_with_kernel(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
+                              vals: const u32[:], thresh: u32,
+                              cfg: HybridConfig = HybridConfig {}) -> FilterSumResult {
     let t_all0 = clock_ns()
     let morsel_rows: i64 = gfork_columns::RG_ROWS
     let n = vals.len
@@ -267,13 +269,12 @@ fn filter_sum_u32(ctx: const gpu::DeviceContext&, gpu_ok: bool,
     var res = FilterSumResult {}
     res.stats.total_morsels = m_total
 
-    // 50 ns bypass gate: stay strictly on CPU `par for` when GPU is absent/emulated or batch is tiny.
     let min_m = if gpu::memory_tier(ctx) == gpu::MemoryTier.Discrete {
         cfg.min_gpu_morsels_disc
     } else {
         cfg.min_gpu_morsels_uma
     }
-    if !gpu_ok || gpu::backend(ctx) == gpu::Backend.CpuEmu || (!cfg.force_hybrid && m_total < min_m) {
+    if !gpu::kernel_valid(kern) || gpu::backend(ctx) == gpu::Backend.CpuEmu || (!cfg.force_hybrid && m_total < min_m) {
         res.stats.bypassed = true
         let c0 = clock_ns()
         let s, h = cpu_eval_morsels_u32(vals, thresh, 0, m_total, morsel_rows)
@@ -282,20 +283,6 @@ fn filter_sum_u32(ctx: const gpu::DeviceContext&, gpu_ok: bool,
         res.stats.total_ms = (clock_ns() - t_all0) / 1e6
         res.sum = s
         res.hits = h
-        return res
-    }
-
-    let bdl = gpu_bundle(k_hybrid_filter_sum_u32)
-    let kern, kok = gpu::load_bundle(ctx, bdl, "k_hybrid_filter_sum_u32")
-    if !kok {
-        gpu::unload(kern)
-        res.stats.bypassed = true
-        let c0 = clock_ns()
-        let s, h = cpu_eval_morsels_u32(vals, thresh, 0, m_total, morsel_rows)
-        res.stats.cpu_ms = (clock_ns() - c0) / 1e6
-        res.sum = s; res.hits = h
-        res.stats.cpu_morsels = m_total
-        res.stats.total_ms = (clock_ns() - t_all0) / 1e6
         return res
     }
 
@@ -314,7 +301,6 @@ fn filter_sum_u32(ctx: const gpu::DeviceContext&, gpu_ok: bool,
     let d_cnt, ok_cnt = gpu::alloc_shared<u32>(ctx, max_blks)
     if !(ok_in && ok_lo && ok_hi && ok_cnt) {
         gpu::free<u32>(d_in); gpu::free<u32>(d_lo); gpu::free<u32>(d_hi); gpu::free<u32>(d_cnt)
-        gpu::unload(kern)
         res.stats.bypassed = true
         let c0 = clock_ns()
         let s, h = cpu_eval_morsels_u32(vals, thresh, 0, m_total, morsel_rows)
@@ -397,15 +383,32 @@ fn filter_sum_u32(ctx: const gpu::DeviceContext&, gpu_ok: bool,
                 if gpu::poll_compute(pc) { break }
             }
 
-            let gt_end0 = clock_ns()
-            let _, kms = gpu::await_compute(pc)
+            // Bounded-timeout recoverable await: on GPU TDR / DeviceLost, latch backoff and
+            // replay the in-flight batch on CPU AVX2 so 100% of morsels still complete!
+            let dst, kms = gpu::try_await_compute(pc, cfg.timeout_ms)
+            if dst != gpu::DeviceStatus.Ok {
+                backed_off = true
+                res.stats.backed_off = true
+                res.stats.gpu_faults += 1
+                let ct0 = clock_ns()
+                let cs, ccnt = cpu_eval_morsels_u32(vals, thresh, g_lo, g_hi, morsel_rows)
+                res.stats.cpu_ms += (clock_ns() - ct0) / 1e6
+                total_sum = gfork_columns::agg_add_u64(total_sum, cs)
+                total_hits = gfork_columns::agg_add_u64(total_hits, ccnt)
+                res.stats.cpu_morsels += (g_hi - g_lo)
+                continue
+            }
+
+            let gt_rb0 = clock_ns()
             gpu::readback_u32s(ctx, d_lo, h_lo[0..nblks as i64])
             gpu::readback_u32s(ctx, d_hi, h_hi[0..nblks as i64])
             gpu::readback_u32s(ctx, d_cnt, h_cnt[0..nblks as i64])
-            let g_finish_ms = (clock_ns() - gt_end0) / 1e6
+            let g_readback_ms = (clock_ns() - gt_rb0) / 1e6
             let gdt_wall = (clock_ns() - gt0) / 1e6
-            let gdt = if kms > 0.0 { g_upload_ms + kms + g_finish_ms } else if gdt_wall > c_overlap_ms { gdt_wall - c_overlap_ms } else { gdt_wall }
+            // Fix EWMA double-count: `g_readback_ms` excludes `await_compute` blocking time!
+            let gdt = if kms > 0.0 { g_upload_ms + kms + g_readback_ms } else if gdt_wall > c_overlap_ms { gdt_wall - c_overlap_ms } else { gdt_wall }
             res.stats.gpu_ms += if kms > 0.0 { kms } else { gdt }
+            res.stats.host_overhead_us += (g_upload_ms + g_readback_ms) * 1000.0
 
             var gsum: u64 = 0
             var ghits: u64 = 0
@@ -451,10 +454,63 @@ fn filter_sum_u32(ctx: const gpu::DeviceContext&, gpu_ok: bool,
     gpu::free<u32>(d_lo)
     gpu::free<u32>(d_hi)
     gpu::free<u32>(d_cnt)
-    gpu::unload(kern)
     res.sum = total_sum
     res.hits = total_hits
     res.stats.total_ms = (clock_ns() - t_all0) / 1e6
+    return res
+}
+
+// Load reusable compiled pipeline once for repeated `filter_sum_u32_with_kernel` calls.
+fn load_filter_sum_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
+    let bdl = gpu_bundle(k_hybrid_filter_sum_u32)
+    return gpu::load_bundle(ctx, bdl, "k_hybrid_filter_sum_u32")
+}
+
+// Pure-Goose Hybrid CPU+GPU Filter+Sum over flat `vals: const u32[:]` in 2,048-row morsels.
+// Runs identically on CUDA, Vulkan (Intel UHD 630 UMA + GTX 1050 Ti), or CpuEmu (50 ns bypass).
+fn filter_sum_u32(ctx: const gpu::DeviceContext&, gpu_ok: bool,
+                  vals: const u32[:], thresh: u32,
+                  cfg: HybridConfig = HybridConfig {}) -> FilterSumResult {
+    let t_all0 = clock_ns()
+    let morsel_rows: i64 = gfork_columns::RG_ROWS
+    let n = vals.len
+    if n <= 0 { return FilterSumResult {} }
+    let m_total = (n + morsel_rows - 1) / morsel_rows
+    let min_m = if gpu::memory_tier(ctx) == gpu::MemoryTier.Discrete {
+        cfg.min_gpu_morsels_disc
+    } else {
+        cfg.min_gpu_morsels_uma
+    }
+    if !gpu_ok || gpu::backend(ctx) == gpu::Backend.CpuEmu || (!cfg.force_hybrid && m_total < min_m) {
+        var res = FilterSumResult {}
+        res.stats.total_morsels = m_total
+        res.stats.bypassed = true
+        let c0 = clock_ns()
+        let s, h = cpu_eval_morsels_u32(vals, thresh, 0, m_total, morsel_rows)
+        res.stats.cpu_ms = (clock_ns() - c0) / 1e6
+        res.stats.cpu_morsels = m_total
+        res.stats.total_ms = (clock_ns() - t_all0) / 1e6
+        res.sum = s
+        res.hits = h
+        return res
+    }
+    let kern, kok = load_filter_sum_kernel(ctx)
+    if !kok {
+        gpu::unload(kern)
+        var res = FilterSumResult {}
+        res.stats.total_morsels = m_total
+        res.stats.bypassed = true
+        let c0 = clock_ns()
+        let s, h = cpu_eval_morsels_u32(vals, thresh, 0, m_total, morsel_rows)
+        res.stats.cpu_ms = (clock_ns() - c0) / 1e6
+        res.stats.cpu_morsels = m_total
+        res.stats.total_ms = (clock_ns() - t_all0) / 1e6
+        res.sum = s
+        res.hits = h
+        return res
+    }
+    let res = filter_sum_u32_with_kernel(ctx, kern, vals, thresh, cfg)
+    gpu::unload(kern)
     return res
 }
 
@@ -480,7 +536,12 @@ fn dual_gpu_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const gpu::D
     let bdl = gpu_bundle(k_hybrid_filter_sum_u32)
     let ka, oka = gpu::load_bundle(ctx_a, bdl, "k_hybrid_filter_sum_u32")
     let kb, okb = gpu::load_bundle(ctx_b, bdl, "k_hybrid_filter_sum_u32")
-    assert(oka && okb)
+    if !oka || !okb {
+        gpu::unload(ka); gpu::unload(kb)
+        let nm = (n + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS
+        let cs, ch = cpu_eval_morsels_u32(vals, thresh, 0, nm, gfork_columns::RG_ROWS)
+        return cs, ch, (clock_ns() - t0) / 1e6
+    }
 
     let raw_ba = gpu::grid_1d(n_a as u32, 256)
     let raw_bb = gpu::grid_1d(n_b as u32, 256)
@@ -494,7 +555,14 @@ fn dual_gpu_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const gpu::D
     let lo_b, o6 = gpu::alloc_shared<u32>(ctx_b, if blks_b > 0 { blks_b as i64 } else { 1 })
     let hi_b, o7 = gpu::alloc_shared<u32>(ctx_b, if blks_b > 0 { blks_b as i64 } else { 1 })
     let cn_b, o8 = gpu::alloc_shared<u32>(ctx_b, if blks_b > 0 { blks_b as i64 } else { 1 })
-    assert(o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8)
+    if !(o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8) {
+        gpu::free<u32>(in_a); gpu::free<u32>(lo_a); gpu::free<u32>(hi_a); gpu::free<u32>(cn_a)
+        gpu::free<u32>(in_b); gpu::free<u32>(lo_b); gpu::free<u32>(hi_b); gpu::free<u32>(cn_b)
+        gpu::unload(ka); gpu::unload(kb)
+        let nm = (n + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS
+        let cs, ch = cpu_eval_morsels_u32(vals, thresh, 0, nm, gfork_columns::RG_ROWS)
+        return cs, ch, (clock_ns() - t0) / 1e6
+    }
 
     if n_a > 0 { gpu::upload_slice<u32>(ctx_a, in_a, vals[0..n_a]) }
     if n_b > 0 { gpu::upload_slice<u32>(ctx_b, in_b, vals[n_a..n]) }
@@ -523,33 +591,47 @@ fn dual_gpu_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const gpu::D
     }
     let pcb = gpu::submit_compute(pb)
 
-    let _, _ = gpu::await_compute(pca)
-    let _, _ = gpu::await_compute(pcb)
+    let sta, _ = gpu::try_await_compute(pca, 1500)
+    let stb, _ = gpu::try_await_compute(pcb, 1500)
 
     var sum: u64 = 0
     var hits: u64 = 0
     if blks_a > 0 {
-        var rlo: u32[>..] = []; rlo.resize(blks_a as i64, 0)
-        var rhi: u32[>..] = []; rhi.resize(blks_a as i64, 0)
-        var rcn: u32[>..] = []; rcn.resize(blks_a as i64, 0)
-        gpu::readback_u32s(ctx_a, lo_a, rlo[..])
-        gpu::readback_u32s(ctx_a, hi_a, rhi[..])
-        gpu::readback_u32s(ctx_a, cn_a, rcn[..])
-        for i in 0..(blks_a as i64) {
-            sum = gfork_columns::agg_add_u64(sum, ((rhi[i] as u64) << 32) | rlo[i])
-            hits = gfork_columns::agg_add_u64(hits, rcn[i])
+        if sta != gpu::DeviceStatus.Ok {
+            let nm_a = (n_a + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS
+            let cs, ch = cpu_eval_morsels_u32(vals[0..n_a], thresh, 0, nm_a, gfork_columns::RG_ROWS)
+            sum = gfork_columns::agg_add_u64(sum, cs)
+            hits = gfork_columns::agg_add_u64(hits, ch)
+        } else {
+            var rlo: u32[>..] = []; rlo.resize(blks_a as i64, 0)
+            var rhi: u32[>..] = []; rhi.resize(blks_a as i64, 0)
+            var rcn: u32[>..] = []; rcn.resize(blks_a as i64, 0)
+            gpu::readback_u32s(ctx_a, lo_a, rlo[..])
+            gpu::readback_u32s(ctx_a, hi_a, rhi[..])
+            gpu::readback_u32s(ctx_a, cn_a, rcn[..])
+            for i in 0..(blks_a as i64) {
+                sum = gfork_columns::agg_add_u64(sum, ((rhi[i] as u64) << 32) | rlo[i])
+                hits = gfork_columns::agg_add_u64(hits, rcn[i])
+            }
         }
     }
     if blks_b > 0 {
-        var rlo: u32[>..] = []; rlo.resize(blks_b as i64, 0)
-        var rhi: u32[>..] = []; rhi.resize(blks_b as i64, 0)
-        var rcn: u32[>..] = []; rcn.resize(blks_b as i64, 0)
-        gpu::readback_u32s(ctx_b, lo_b, rlo[..])
-        gpu::readback_u32s(ctx_b, hi_b, rhi[..])
-        gpu::readback_u32s(ctx_b, cn_b, rcn[..])
-        for i in 0..(blks_b as i64) {
-            sum = gfork_columns::agg_add_u64(sum, ((rhi[i] as u64) << 32) | rlo[i])
-            hits = gfork_columns::agg_add_u64(hits, rcn[i])
+        if stb != gpu::DeviceStatus.Ok {
+            let nm_b = (n_b + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS
+            let cs, ch = cpu_eval_morsels_u32(vals[n_a..n], thresh, 0, nm_b, gfork_columns::RG_ROWS)
+            sum = gfork_columns::agg_add_u64(sum, cs)
+            hits = gfork_columns::agg_add_u64(hits, ch)
+        } else {
+            var rlo: u32[>..] = []; rlo.resize(blks_b as i64, 0)
+            var rhi: u32[>..] = []; rhi.resize(blks_b as i64, 0)
+            var rcn: u32[>..] = []; rcn.resize(blks_b as i64, 0)
+            gpu::readback_u32s(ctx_b, lo_b, rlo[..])
+            gpu::readback_u32s(ctx_b, hi_b, rhi[..])
+            gpu::readback_u32s(ctx_b, cn_b, rcn[..])
+            for i in 0..(blks_b as i64) {
+                sum = gfork_columns::agg_add_u64(sum, ((rhi[i] as u64) << 32) | rlo[i])
+                hits = gfork_columns::agg_add_u64(hits, rcn[i])
+            }
         }
     }
 

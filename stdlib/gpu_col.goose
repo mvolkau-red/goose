@@ -28,8 +28,8 @@ fn k_filter_project_u32(n: u32, thresh: f32, metrics: const f32[:], vals: const 
 fn k_fused_filter_sum_u32(n: u32, thresh: f32, metrics: const f32[:], vals: const u32[:],
                           block_sums: u64[:], block_cnts: u32[:]) {
     if block_sums.len == 0 { return; }
-    var s_sum: gpu::SharedTile<u64, 256>;
-    var s_cnt: gpu::SharedTile<u32, 256>;
+    var s_sum: gpu::SharedTile<u64, 256> = gpu::SharedTile<u64, 256> { data: [0; 256] };
+    var s_cnt: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] };
     let tid = gpu::tid_x();
     let bid = gpu::bid_x();
     let grid_stride: u64 = (block_sums.len as! u64) * 256;
@@ -46,32 +46,39 @@ fn k_fused_filter_sum_u32(n: u32, thresh: f32, metrics: const f32[:], vals: cons
         acc_c += select(hit, 1 as u32, 0 as u32);
         i += grid_stride;
     }
-    s_sum.data[tid] = acc_s;
-    s_cnt.data[tid] = acc_c;
-    gpu::workgroup_barrier();
-    var stride: u32 = 128;
-    while stride > 0 {
-        var os: u64 = 0;
-        var oc: u32 = 0;
-        if tid < stride {
-            let p = tid + stride;
-            if p < 256 {
-                os = s_sum.data[p];
-                oc = s_cnt.data[p];
-            }
-        }
-        gpu::workgroup_barrier();
-        if tid < stride {
-            s_sum.data[tid] = s_sum.data[tid] + os;
-            s_cnt.data[tid] = s_cnt.data[tid] + oc;
-        }
-        gpu::workgroup_barrier();
-        stride = stride >> 1;
+    // Warp-level `shfl.sync.bfly` 64-bit + 32-bit reduction cuts block barriers from 17 -> 1!
+    var s_lo: u32 = (acc_s & 0xffffffff) as! u32;
+    var s_hi: u32 = (acc_s >> 32) as! u32;
+    var c_w: u32 = acc_c;
+    var sh_m: u32 = 16;
+    while sh_m > 0 {
+        let p_lo = gpu::warp_shfl_xor(s_lo, sh_m);
+        let p_hi = gpu::warp_shfl_xor(s_hi, sh_m);
+        let p_c  = gpu::warp_shfl_xor(c_w, sh_m);
+        let n_lo = s_lo + p_lo;
+        let cry  = select(n_lo < s_lo, 1 as u32, 0 as u32);
+        s_lo = n_lo;
+        s_hi = s_hi + p_hi + cry;
+        c_w  = c_w + p_c;
+        sh_m = sh_m >> 1;
     }
+    if tid < 256 {
+        s_sum.data[tid] = ((s_hi as u64) << 32) | s_lo;
+        s_cnt.data[tid] = c_w;
+    }
+    gpu::workgroup_barrier();
     if tid == 0 {
+        var tot_s: u64 = 0;
+        var tot_c: u32 = 0;
+        var w: u32 = 0;
+        while w < 256 {
+            tot_s += s_sum.data[w];
+            tot_c += s_cnt.data[w];
+            w += 32;
+        }
         if bid < block_sums.len && bid < block_cnts.len {
-            block_sums[bid] = s_sum.data[0];
-            block_cnts[bid] = s_cnt.data[0];
+            block_sums[bid] = tot_s;
+            block_cnts[bid] = tot_c;
         }
     }
 }
@@ -88,8 +95,8 @@ fn k_fused_filter_groupby8_u32(
     out_c4: u32[:], out_c5: u32[:], out_c6: u32[:], out_c7: u32[:]
 ) {
     if out_s0.len == 0 { return; }
-    var s_a: gpu::SharedTile<u64, 256>;
-    var s_b: gpu::SharedTile<u32, 256>;
+    var s_a: gpu::SharedTile<u64, 256> = gpu::SharedTile<u64, 256> { data: [0; 256] };
+    var s_b: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] };
     let tid = gpu::tid_x();
     let bid = gpu::bid_x();
     let grid_stride: u64 = (out_s0.len as! u64) * 256;
@@ -117,6 +124,11 @@ fn k_fused_filter_groupby8_u32(
         s7 += select(g == 7, v, 0 as u64); c7 += select(g == 7, one, 0 as u32);
         i += grid_stride;
     }
+    // Warp-level `shfl.sync.bfly` reduction across all 8 groups + lane-indexed SMEM write:
+    // cuts workgroup barriers from 144 -> 1 while keeping SharedTile usage at only 3 KiB!
+    var lane_s: u64 = 0;
+    var lane_c: u32 = 0;
+    let lane = tid & 31;
     var g_idx: u32 = 0;
     while g_idx < 8 {
         var sv: u64 = s0; var cv: u32 = c0;
@@ -127,40 +139,57 @@ fn k_fused_filter_groupby8_u32(
         else if g_idx == 5 { sv = s5; cv = c5; }
         else if g_idx == 6 { sv = s6; cv = c6; }
         else if g_idx == 7 { sv = s7; cv = c7; }
-        if tid < 256 {
-            s_a.data[tid] = sv;
-            s_b.data[tid] = cv;
+        var glo: u32 = (sv & 0xffffffff) as! u32;
+        var ghi: u32 = (sv >> 32) as! u32;
+        var gc: u32 = cv;
+        var sh_m: u32 = 16;
+        while sh_m > 0 {
+            let plo = gpu::warp_shfl_xor(glo, sh_m);
+            let phi = gpu::warp_shfl_xor(ghi, sh_m);
+            let pc  = gpu::warp_shfl_xor(gc, sh_m);
+            let nlo = glo + plo;
+            let cry = select(nlo < glo, 1 as u32, 0 as u32);
+            glo = nlo;
+            ghi = ghi + phi + cry;
+            gc  = gc + pc;
+            sh_m = sh_m >> 1;
         }
-        gpu::workgroup_barrier();
-        var stride: u32 = 128;
-        while stride > 0 {
-            var oa: u64 = 0; var ob: u32 = 0;
-            if tid < stride {
-                let p = tid + stride;
-                if p < 256 { oa = s_a.data[p]; ob = s_b.data[p]; }
-            }
-            gpu::workgroup_barrier();
-            if tid < stride && tid < 256 {
-                s_a.data[tid] = s_a.data[tid] + oa;
-                s_b.data[tid] = s_b.data[tid] + ob;
-            }
-            gpu::workgroup_barrier();
-            stride = stride >> 1;
+        let wsum: u64 = ((ghi as u64) << 32) | glo;
+        if lane == g_idx {
+            lane_s = wsum;
+            lane_c = gc;
         }
-        if tid == 0 {
-            let rs = s_a.data[0];
-            let rc = s_b.data[0];
-            if g_idx == 0 && bid < out_s0.len && bid < out_c0.len { out_s0[bid] = rs; out_c0[bid] = rc; }
-            else if g_idx == 1 && bid < out_s1.len && bid < out_c1.len { out_s1[bid] = rs; out_c1[bid] = rc; }
-            else if g_idx == 2 && bid < out_s2.len && bid < out_c2.len { out_s2[bid] = rs; out_c2[bid] = rc; }
-            else if g_idx == 3 && bid < out_s3.len && bid < out_c3.len { out_s3[bid] = rs; out_c3[bid] = rc; }
-            else if g_idx == 4 && bid < out_s4.len && bid < out_c4.len { out_s4[bid] = rs; out_c4[bid] = rc; }
-            else if g_idx == 5 && bid < out_s5.len && bid < out_c5.len { out_s5[bid] = rs; out_c5[bid] = rc; }
-            else if g_idx == 6 && bid < out_s6.len && bid < out_c6.len { out_s6[bid] = rs; out_c6[bid] = rc; }
-            else if g_idx == 7 && bid < out_s7.len && bid < out_c7.len { out_s7[bid] = rs; out_c7[bid] = rc; }
-        }
-        gpu::workgroup_barrier();
         g_idx += 1;
+    }
+    if tid < 256 {
+        s_a.data[tid] = lane_s;
+        s_b.data[tid] = lane_c;
+    }
+    gpu::workgroup_barrier();
+    if tid == 0 {
+        var g_out: u32 = 0;
+        while g_out < 8 {
+            var rs: u64 = 0;
+            var rc: u32 = 0;
+            var w: u32 = 0;
+            while w < 256 {
+                let slot = w + g_out;
+                if slot < 256 {
+                    rs += s_a.data[slot];
+                    rc += s_b.data[slot];
+                }
+                w += 32;
+            }
+            if g_out == 0 && bid < out_s0.len && bid < out_c0.len { out_s0[bid] = rs; out_c0[bid] = rc; }
+            else if g_out == 1 && bid < out_s1.len && bid < out_c1.len { out_s1[bid] = rs; out_c1[bid] = rc; }
+            else if g_out == 2 && bid < out_s2.len && bid < out_c2.len { out_s2[bid] = rs; out_c2[bid] = rc; }
+            else if g_out == 3 && bid < out_s3.len && bid < out_c3.len { out_s3[bid] = rs; out_c3[bid] = rc; }
+            else if g_out == 4 && bid < out_s4.len && bid < out_c4.len { out_s4[bid] = rs; out_c4[bid] = rc; }
+            else if g_out == 5 && bid < out_s5.len && bid < out_c5.len { out_s5[bid] = rs; out_c5[bid] = rc; }
+            else if g_out == 6 && bid < out_s6.len && bid < out_c6.len { out_s6[bid] = rs; out_c6[bid] = rc; }
+            else if g_out == 7 && bid < out_s7.len && bid < out_c7.len { out_s7[bid] = rs; out_c7[bid] = rc; }
+            g_out += 1;
+        }
     }
 }
 

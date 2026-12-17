@@ -25,10 +25,11 @@ VARIABLES
     backoff,        \* True if GPU backed off (gpu_mpms < 0.25 * cpu_mpms)
     bypass_taken,   \* True if 50ns bypass gate was taken
     shrunk_once,    \* True if anti-straggler shrink reduced batch size
-    overlapped      \* True if CPU processed a morsel while GPU batch was in flight
+    overlapped,     \* True if CPU processed a morsel while GPU batch was in flight
+    timeout_recov   \* True if GPU TDR/DeviceLost fault recovered cleanly on CPU AVX2
 
 vars == <<total, head, tail, cpu_claimed, gpu_claimed, done, gpu_inflight,
-          gpu_batch, backoff, bypass_taken, shrunk_once, overlapped>>
+          gpu_batch, backoff, bypass_taken, shrunk_once, overlapped, timeout_recov>>
 
 Range(lo, hi) == {k \in 0..M : k >= lo /\ k < hi}
 
@@ -45,6 +46,7 @@ Init ==
     /\ bypass_taken = FALSE
     /\ shrunk_once = FALSE
     /\ overlapped = FALSE
+    /\ timeout_recov = FALSE
 
 \* 50 ns bypass gate when remaining work is below MinGpu threshold (before any GPU claim).
 BypassToCpu ==
@@ -54,7 +56,7 @@ BypassToCpu ==
     /\ cpu_claimed' = Range(0, total)
     /\ done' = Range(0, total)
     /\ bypass_taken' = TRUE
-    /\ UNCHANGED <<total, tail, gpu_claimed, gpu_inflight, gpu_batch, backoff, shrunk_once, overlapped>>
+    /\ UNCHANGED <<total, tail, gpu_claimed, gpu_inflight, gpu_batch, backoff, shrunk_once, overlapped, timeout_recov>>
 
 \* CPU AVX2 workers claim 1..CpuChunk morsels from `head` (even while GPU is in flight!).
 CpuClaimAndRun ==
@@ -67,7 +69,7 @@ CpuClaimAndRun ==
             /\ cpu_claimed' = cpu_claimed \cup batch
             /\ done' = done \cup batch
             /\ overlapped' = (overlapped \/ (gpu_inflight # {}))
-    /\ UNCHANGED <<total, tail, gpu_claimed, gpu_inflight, gpu_batch, backoff, bypass_taken, shrunk_once>>
+    /\ UNCHANGED <<total, tail, gpu_claimed, gpu_inflight, gpu_batch, backoff, bypass_taken, shrunk_once, timeout_recov>>
 
 \* GPU feeder claims EWMA batch from `tail` with anti-straggler shrink `<= max(1, rem \div 2)`.
 GpuClaimAndSubmit ==
@@ -86,9 +88,9 @@ GpuClaimAndSubmit ==
           /\ gpu_claimed' = gpu_claimed \cup batch
           /\ gpu_inflight' = batch
           /\ shrunk_once' = (shrunk_once \/ (capped < gpu_batch))
-    /\ UNCHANGED <<total, head, cpu_claimed, done, gpu_batch, backoff, bypass_taken, overlapped>>
+    /\ UNCHANGED <<total, head, cpu_claimed, done, gpu_batch, backoff, bypass_taken, overlapped, timeout_recov>>
 
-\* Non-blocking GPU batch completes (`await_compute`) and updates EWMA batch / backoff state.
+\* Non-blocking GPU batch completes (`try_await_compute` Ok) and updates EWMA batch / backoff state.
 GpuHarvest ==
     /\ gpu_inflight # {}
     /\ done' = done \cup gpu_inflight
@@ -96,7 +98,19 @@ GpuHarvest ==
     /\ \E next_b \in {1, 2, 3}, next_bo \in {FALSE, TRUE} :
         /\ gpu_batch' = next_b
         /\ backoff' = next_bo
-    /\ UNCHANGED <<total, head, tail, cpu_claimed, gpu_claimed, bypass_taken, shrunk_once, overlapped>>
+    /\ UNCHANGED <<total, head, tail, cpu_claimed, gpu_claimed, bypass_taken, shrunk_once, overlapped, timeout_recov>>
+
+\* Bounded-timeout GPU TDR / DeviceLost recovery: latches backoff = TRUE and re-executes
+\* the failed GPU batch on CPU AVX2 so 100% of morsels complete without deadlock!
+GpuTimeout ==
+    /\ gpu_inflight # {}
+    /\ cpu_claimed' = cpu_claimed \cup gpu_inflight
+    /\ gpu_claimed' = gpu_claimed \ gpu_inflight
+    /\ done' = done \cup gpu_inflight
+    /\ gpu_inflight' = {}
+    /\ backoff' = TRUE
+    /\ timeout_recov' = TRUE
+    /\ UNCHANGED <<total, head, tail, gpu_batch, bypass_taken, shrunk_once, overlapped>>
 
 \* Terminal stuttering once all morsels are claimed and harvested.
 DoneStutter ==
@@ -109,9 +123,15 @@ Next ==
     \/ CpuClaimAndRun
     \/ GpuClaimAndSubmit
     \/ GpuHarvest
+    \/ GpuTimeout
     \/ DoneStutter
 
-Spec == Init /\ [][Next]_vars
+Spec ==
+    /\ Init
+    /\ [][Next]_vars
+    /\ WF_vars(BypassToCpu)
+    /\ WF_vars(CpuClaimAndRun)
+    /\ WF_vars(GpuHarvest \/ GpuTimeout)
 
 \* ---- Safety Invariants ----
 TypeOK ==
@@ -122,6 +142,12 @@ TypeOK ==
     /\ gpu_claimed \subseteq Range(0, total)
     /\ done \subseteq Range(0, total)
     /\ gpu_inflight \subseteq gpu_claimed
+    /\ gpu_batch \in 1..M
+    /\ backoff \in BOOLEAN
+    /\ bypass_taken \in BOOLEAN
+    /\ shrunk_once \in BOOLEAN
+    /\ overlapped \in BOOLEAN
+    /\ timeout_recov \in BOOLEAN
 
 BoundsOrdered == head <= tail
 
@@ -142,6 +168,11 @@ AntiStragglerShrink == shrunk_once
 \* @sometimes
 GpuBackoff == backoff
 \* @sometimes
+TimeoutRecovered == timeout_recov
+\* @sometimes
 AllCompleted == head = tail /\ gpu_inflight = {} /\ done = Range(0, total)
+
+\* ---- Temporal Liveness Property ----
+EventuallyAllCompleted == <>AllCompleted
 
 ====

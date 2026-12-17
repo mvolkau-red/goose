@@ -14,6 +14,10 @@ const ATTR_PAGEABLE_MEMORY_ACCESS: i32 = 88;
 const ATTR_CONCURRENT_MANAGED_ACCESS: i32 = 89;
 const ATTR_DIRECT_MANAGED_MEM_ACCESS_FROM_HOST: i32 = 101;
 
+const FUNC_ATTR_MAX_THREADS_PER_BLOCK: i32 = 0;
+const FUNC_ATTR_SHARED_SIZE_BYTES: i32 = 1;
+const FUNC_ATTR_NUM_REGS: i32 = 4;
+
 extern fn available() -> i64 = "goose_cuda_available";
 extern fn last_error(out: u8[>..]&) = "goose_cuda_last_error";
 extern fn device_name(dev_idx: i32, out: u8[>..]&) -> i64 = "goose_cuda_device_name";
@@ -32,13 +36,19 @@ extern fn event_create() -> u64 = "goose_cuda_event_create";
 extern fn event_record(ev: u64, stream: u64) -> i32 = "goose_cuda_event_record";
 extern fn event_sync(ev: u64) -> i32 = "goose_cuda_event_sync";
 extern fn event_query(ev: u64) -> i32 = "goose_cuda_event_query";
+extern fn event_wait_ms(ev: u64, timeout_ms: i64) -> i32 = "goose_cuda_event_wait_ms";
 extern fn event_elapsed(start_ev: u64, end_ev: u64) -> f32 = "goose_cuda_event_elapsed";
 extern fn event_destroy(ev: u64) = "goose_cuda_event_destroy";
 
 extern fn alloc(nbytes: i64) -> u64 = "goose_cuda_alloc";
 extern fn alloc_managed(nbytes: i64) -> u64 = "goose_cuda_alloc_managed";
 extern fn managed_read(dptr: u64, off: i64, dst: u8[:]) -> i32 = "goose_cuda_managed_read";
+extern fn managed_read_u32(dptr: u64, dst: u32[:]) -> i32 = "goose_cuda_managed_read_u32";
+extern fn managed_read_f32(dptr: u64, dst: f32[:]) -> i32 = "goose_cuda_managed_read_f32";
 extern fn managed_write(dptr: u64, off: i64, src: const u8[:]) -> i32 = "goose_cuda_managed_write";
+extern fn host_register(host_ptr: u64, nbytes: i64) -> u64 = "goose_cuda_host_register";
+extern fn host_unregister(host_ptr: u64) = "goose_cuda_host_unregister";
+extern fn func_attr(fn_h: u64, attr: i32) -> i32 = "goose_cuda_func_attr";
 extern fn free(dptr: u64) = "goose_cuda_free";
 extern fn memset_u32(dptr: u64, val: u32, count: i64, stream: u64) -> i32 = "goose_cuda_memset_u32";
 

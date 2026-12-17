@@ -3771,34 +3771,50 @@ GS_API uint8_t gs_os_pin_thread(int64_t core_id) {
 }
 
 GS_API uint64_t gs_os_alloc_huge(int64_t bytes) {
-    if (bytes <= 0 || bytes > ((int64_t)1 << 40) || (uint64_t)bytes > (uint64_t)(SIZE_MAX - 4095u)) return 0;
-    size_t sz = ((size_t)bytes + 4095u) & ~(size_t)4095u;
-#if defined(__linux__) && !defined(__wasi__) && !defined(__wasm__)
-    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (bytes <= 0 || bytes > ((int64_t)1 << 40)) return 0;
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__) && !defined(__wasm__)
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t pg = (ps > 4096) ? (size_t)ps : (size_t)4096;
+    if ((uint64_t)bytes > (uint64_t)(SIZE_MAX - (pg - 1u))) return 0;
+    size_t sz = ((size_t)bytes + (pg - 1u)) & ~(pg - 1u);
+    int mflags = MAP_PRIVATE |
+#ifdef MAP_ANONYMOUS
+        MAP_ANONYMOUS;
+#else
+        MAP_ANON;
+#endif
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, mflags, -1, 0);
     if (p == MAP_FAILED) return 0;
 #ifdef MADV_HUGEPAGE
     (void)madvise(p, sz, MADV_HUGEPAGE);
 #endif
     return (uint64_t)(uintptr_t)p;
 #elif defined(_WIN32)
+    if ((uint64_t)bytes > (uint64_t)(SIZE_MAX - 4095u)) return 0;
+    size_t sz = ((size_t)bytes + 4095u) & ~(size_t)4095u;
     void *p = VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     return (uint64_t)(uintptr_t)p;
 #else
+    if ((uint64_t)bytes > (uint64_t)(SIZE_MAX - 4095u)) return 0;
+    size_t sz = ((size_t)bytes + 4095u) & ~(size_t)4095u;
     void *p = calloc(1, sz);
     return (uint64_t)(uintptr_t)p;
 #endif
 }
 
 GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes) {
-    if (!ptr || bytes <= 0 || (uint64_t)bytes > (uint64_t)(SIZE_MAX - 4095u)) return;
-    size_t sz = ((size_t)bytes + 4095u) & ~(size_t)4095u;
-#if defined(__linux__) && !defined(__wasi__) && !defined(__wasm__)
+    if (!ptr || bytes <= 0) return;
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__) && !defined(__wasm__)
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t pg = (ps > 4096) ? (size_t)ps : (size_t)4096;
+    if ((uint64_t)bytes > (uint64_t)(SIZE_MAX - (pg - 1u))) return;
+    size_t sz = ((size_t)bytes + (pg - 1u)) & ~(pg - 1u);
     munmap((void *)(uintptr_t)ptr, sz);
 #elif defined(_WIN32)
-    (void)sz;
+    (void)bytes;
     VirtualFree((void *)(uintptr_t)ptr, 0, MEM_RELEASE);
 #else
-    (void)sz;
+    (void)bytes;
     free((void *)(uintptr_t)ptr);
 #endif
 }
