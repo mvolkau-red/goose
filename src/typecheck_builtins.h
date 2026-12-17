@@ -387,6 +387,42 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
         }
         case B_CPU_PAUSE:
             return VoidVal();
+        case B_RAW_SLICE: {
+            if (!InTrusted())
+                Error(c, "__raw_slice may only be called inside a `trusted fn`");
+            auto ov = CheckV(args[0], nullptr);
+            args[0]->exprtype = ov.type;
+            NoTemporaryLiteral(args[0], ov.type);
+            if (!ov.lvalue && !IsPlainRef(ov.type))
+                Error(args[0], "__raw_slice owner must be a stored value or reference");
+            auto ot = ov.type;
+            if (ot && ot->kind == TY_REF) ot = ot->ref->sub;
+            if (ot) ot = LoadType(ot);
+            if (ot && ot->kind == TY_STRUCT && ot->struc && ot->struc->st) ot->struc->st->rawviewed = true;
+            CheckArg(args[1], ast.inttypes[IS_U64]);
+            CheckArg(args[2], ast.inttypes[IS_I64]);
+            Val v;
+            v.type = cu8slice;
+            v.SetProv(ov);
+            v.writable = false;
+            v.reusable = false;
+            v.byteview = true;
+            v.freshview = true;
+            v.colidx = -1;
+            c->rettypes.push_back(v.type);
+            return v;
+        }
+        case B_REQUIRE_STATIC: {
+            if (!InTrusted())
+                Error(c, "__require_static may only be called inside a `trusted fn`");
+            auto sv = DecayRef(CheckV(args[0], cu8slice));
+            args[0]->exprtype = sv.type;
+            if (!sv.type || sv.type->kind != TY_SLICE || !IsU8(sv.type->sub))
+                Error(args[0], "__require_static requires a `const u8[:]` slice");
+            if (sv.unknown || !sv.Exact() || sv.Root() != nullptr)
+                Error(c, "shared_from_static requires static rodata (a string literal, `#embed_file`, or `#run` slice), not stack, heap, or mutable global memory");
+            return VoidVal();
+        }
         case B_CT_MASK: {
             CheckCond(args[0]);
             Val v;
@@ -4260,10 +4296,30 @@ GOOSE_IMPL void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val
     // bounds it, of every other array it may be (ShrinkTargets). An
     // external's type is its root's own, which a parameter class takes from
     // its call site. A callee's are applied once all of them are known.
+    // Non-grow-shrink linear / `__raw_slice`-viewed types follow the same grow-only
+    // shrink rules (checking named views, holder structs, and `slotread` slices).
+    auto has_rawviewed = [&](auto &self, TypeExpr *t) -> bool {
+        if (!t) return false;
+        if (t->kind == TY_STRUCT && t->struc && t->struc->st && t->struc->st->rawviewed) return true;
+        if (t->kind == TY_ARRAY) return self(self, t->arr->sub);
+        return AnyField(t, [&](TypeExpr *ft) { return self(self, ft); });
+    };
+    auto linear_or_rawviewed = [&](TypeExpr *t) {
+        if (!t || ContainsGrowShrink(t)) return false;
+        if (t->lq || HoldsLinear(t)) return true;
+        auto lt = LoadType(t);
+        return lt && has_rawviewed(has_rawviewed, lt);
+    };
+    auto is_linear_root = [&](VarDef *r) {
+        auto v = r;
+        while (v && !v->type && v->classfrom) v = v->classfrom;
+        return v && (v->linear || (v->type && linear_or_rawviewed(v->type)));
+    };
     auto shrink = [&](const Roots &roots, TypeExpr *arr, const char *how,
                       ShrinkBalance balance, const FnRecord::ShrinkOrder *order,
                       bool classbound = false) {
-        auto growonly = arr ? GrowOnlyTail(arr) : IsGrowOnlyRootVar(roots.Root());
+        auto growonly = arr ? (GrowOnlyTail(arr) || linear_or_rawviewed(arr))
+                            : (IsGrowOnlyRootVar(roots.Root()) || is_linear_root(roots.Root()));
         for (auto &t : ShrinkTargets(roots, arr, false, classbound && growonly))
             hits.push_back({ t.root, t.bound ? arr : nullptr, arr, growonly,
                              growonly ? SB_UNBALANCED : balance,
@@ -4317,8 +4373,9 @@ GOOSE_IMPL void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val
             continue;
         }
         // What shrinks through a parameter is its pointee: a resizable one,
-        // which every other parameter in its class points into.
-        if (!argvals[i].Root() || pt->kind != TY_REF || ClassOf(pt->ref->sub) != SC_RESIZABLE)
+        // or a linear/raw-viewed owner replaced through a reference.
+        if (!argvals[i].Root() || pt->kind != TY_REF ||
+            (ClassOf(pt->ref->sub) != SC_RESIZABLE && !linear_or_rawviewed(pt->ref->sub)))
             continue;
         shrink(argvals[i], LoadType(pt->ref->sub), "shrinks", entry->second,
                orderof((int)i, nullptr, nullptr));

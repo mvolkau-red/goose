@@ -172,12 +172,22 @@ trusted fn free_huge(h: linear HugeBuf) { free_huge_raw(h.base, h.size); }
 // 16-byte fixed headers moving through `qput`/`qget` with 0 `memcpy` of the backing slab;
 // `freeze_shared` converts unique ownership into coarse atomic-refcounted immutable sharing.
 extern fn shared_page_new_raw(ptr: u64, bytes: i64) -> u64 = "gs_os_shared_page_new";
+extern fn shared_page_from_static_raw(s: const u8[:]) -> u64 = "gs_os_shared_page_from_static";
+extern fn mmap_open_shared_raw(path: const u8[:]) -> u64 = "gs_os_mmap_open_shared";
 extern fn shared_page_clone_raw(h: u64) -> u64 = "gs_os_shared_page_clone";
 extern fn shared_page_release_raw(h: u64) = "gs_os_shared_page_release";
+extern fn shared_page_kind_raw(h: u64) -> i64 = "gs_os_shared_page_kind";
+extern fn shared_page_release_fn_raw() -> u64 = "gs_os_shared_page_release_fn";
 extern fn shared_page_ptr_raw(h: u64) -> u64 = "gs_os_shared_page_ptr";
 extern fn shared_page_len_raw(h: u64) -> i64 = "gs_os_shared_page_len";
 extern fn shared_page_refs_raw(h: u64) -> u64 = "gs_os_shared_page_refs";
 extern fn shared_page_read_raw(h: u64, off: i64, dst: u8[:]) -> bool = "gs_os_shared_page_read";
+
+const SP_HUGE_ALLOC:    i64 = 0;
+const SP_MMAP_RO:       i64 = 1;
+const SP_STATIC_RODATA: i64 = 2;
+const SP_IORING_PBUF:   i64 = 3;
+const SP_GPU_UMA:       i64 = 4;
 
 struct PageBuf<T> {
     sealed base:  u64,
@@ -312,6 +322,38 @@ trusted fn shared_len<T>(s: const SharedPage<T>&) -> i64 { s.count }
 trusted fn shared_bytes<T>(s: const SharedPage<T>&) -> i64 { shared_page_len_raw(s.handle) }
 trusted fn shared_ptr<T>(s: const SharedPage<T>&) -> u64 { shared_page_ptr_raw(s.handle) }
 trusted fn shared_refs<T>(s: const SharedPage<T>&) -> u64 { shared_page_refs_raw(s.handle) }
+trusted fn shared_kind<T>(s: const SharedPage<T>&) -> i64 { shared_page_kind_raw(s.handle) }
+trusted fn shared_release_fn_ptr() -> u64 { shared_page_release_fn_raw() }
+
+// Zero-copy read-only mmap backed by unified `linear SharedPage<u8>` (0 `memcpy`, auto-unmapped on last release).
+trusted fn mmap_open_shared(path: const u8[:]) -> linear SharedPage<u8>, bool {
+    let h = mmap_open_shared_raw(path);
+    if h == 0 { return SharedPage<u8> { handle: 0, count: 0 }, false; }
+    return SharedPage<u8> { handle: h, count: shared_page_len_raw(h) }, true;
+}
+
+// Wraps static/rodata bytes (`#embed_file`, string literal, `#run` slice) into a zero-copy
+// `linear SharedPage<u8>`. Compile-time checked via `__require_static` (rejects stack/heap/global slices).
+trusted fn shared_from_static(s: const u8[:]) -> linear SharedPage<u8>, bool {
+    __require_static(s);
+    let h = shared_page_from_static_raw(s);
+    if h == 0 { return SharedPage<u8> { handle: 0, count: 0 }, false; }
+    return SharedPage<u8> { handle: h, count: s.len }, true;
+}
+
+// Zero-copy borrow of a `SharedPage<T>`'s raw bytes as a provenance-bound `const u8[:]` (Axiom A1).
+// Attempting to use the returned slice after `shared_release(page)` is a compile-time error!
+trusted fn shared_view<T>(s: const SharedPage<T>&) -> const u8[:] {
+    let p = shared_page_ptr_raw(s.handle);
+    let n = shared_page_len_raw(s.handle);
+    return __raw_slice(s, p, n);
+}
+
+// Scoped zero-copy borrow callback over a `SharedPage<T>`'s raw bytes (Axiom A1).
+trusted fn with_shared_slice<T, F>(s: const SharedPage<T>&) {
+    let v = shared_view(s);
+    F(v);
+}
 
 trusted fn shared_read_bytes<T>(s: const SharedPage<T>&, byte_off: i64, dst: u8[:]) -> bool {
     return shared_page_read_raw(s.handle, byte_off, dst);

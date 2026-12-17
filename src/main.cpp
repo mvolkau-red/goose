@@ -3172,13 +3172,14 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
     }
     intptr_t child = 0;
     ResidentDevSession sess { exe, target, hot_shared };
-    auto rebuild_and_spawn = [&]() {
+    auto rebuild_and_spawn = [&](const string &changed_hint = {}) {
         // Build to a sibling temp path first so syntax errors keep the previous server running
         // and `--hot` shared libraries are never overwritten in-place while mmap'd.
         auto tmp_path = cat(bin_path, ".tmp");
         bool was_inc = false;
         double ms = 0;
-        int brc = sess.Rebuild(tmp_path, Main, was_inc, ms);
+        int brc = sess.Rebuild(tmp_path, Main, was_inc, ms, changed_hint);
+        if (brc == 2) return;  // Duplicate OS event or whitespace-only edit; nothing to republish.
         if (brc != 0) {
             std::error_code rmec;
             filesystem::remove(tmp_path, rmec);
@@ -3207,11 +3208,40 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
                      target.c_str(), ms, was_inc ? "incremental" : "full");
     };
     auto stamp = scan_stamp();
-    fprintf(stderr, "goose dev: watching %s (%s)\n", target.c_str(),
-            hot_shared ? "Tier 2 --shared --fast hot-swap" : "Tier 1 sharded --fast reload");
+#ifdef _WIN32
+    auto watch_root = filesystem::path(target).parent_path();
+    if (watch_root.empty()) watch_root = ".";
+    WinDirWatcher win_watcher;
+    bool use_win_watcher = win_watcher.Init(watch_root.string());
+#endif
+    fprintf(stderr, "goose dev: watching %s (%s%s)\n", target.c_str(),
+            hot_shared ? "Tier 2 --shared --fast hot-swap" : "Tier 1 sharded --fast reload",
+#ifdef _WIN32
+            use_win_watcher ? ", ReadDirectoryChangesW" : ""
+#else
+            ""
+#endif
+            );
     rebuild_and_spawn();
     for (;;) {
+#ifdef _WIN32
+        if (use_win_watcher) {
+            string hint;
+            auto wr = win_watcher.Wait(interval_ms, hint);
+            if (wr == WinDirWatcher::W_FAILED) {
+                win_watcher.Close();
+                use_win_watcher = false;
+            } else if (wr == WinDirWatcher::W_CHANGED && !hint.empty()) {
+                rebuild_and_spawn(hint);
+                stamp = scan_stamp();
+                continue;
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+        }
+#else
         std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+#endif
         auto ns = scan_stamp();
         if (ns != stamp) {
             stamp = ns;

@@ -790,8 +790,6 @@ struct CodeGen {
     // is passed whole.
     vector<pair<string, string>> ParamFields(TypeExpr *t, bool pool);
     bool SliceRestrict(FnSpec *sp, size_t i);
-    unordered_map<SFunction *, vector<FnSpec *>> specsof;   // livespecs by function, for SliceRestrict.
-    const unordered_map<SFunction *, vector<FnSpec *>> *ro_specsof = nullptr;
     void PushArg(vector<string> &args, TypeExpr *t, bool pool, const string &v);
     // The entry code reassembling the parameters ParamFields passes as
     // members, which SigParams' declaring form collects for the function's
@@ -2441,7 +2439,7 @@ struct CodeGen {
     }
 
     // Lightweight worker clone for lock-free parallel EmitSpec: shares frozen large
-    // lookup tables (`used`, `sinfo`, `specsof`) by const pointer with zero copying
+    // lookup tables (`used`, `sinfo`) by const pointer with zero copying
     // and bails back to serial on any global table miss for 100% byte-identical C.
     CodeGen(const CodeGen &m, WorkerTag)
         : ast(m.ast), is_worker(true), usedexterns(m.usedexterns), usesthreads(m.usesthreads),
@@ -2455,7 +2453,7 @@ struct CodeGen {
           slicects(m.slicects), tagenums(m.tagenums), tagprefix(m.tagprefix), tagbases(m.tagbases),
           zerovars(m.zerovars), varianttypes(m.varianttypes), sizefns(m.sizefns), eqfns(m.eqfns),
           verifyfns(m.verifyfns), ro_sinfo(&m.sinfo), maxstacks(m.maxstacks), fromids(m.fromids),
-          fromemitted(m.fromemitted), ro_specsof(&m.specsof), ernames(m.ernames),
+          fromemitted(m.fromemitted), ernames(m.ernames),
           gstkexprs(m.gstkexprs), gnames(m.gnames), gstks(m.gstks), gpools(m.gpools),
           poolglobals(m.poolglobals), capturedvars(m.capturedvars),
           knownrootparams(m.knownrootparams), splitroots(m.splitroots), strdata(m.strdata),
@@ -2518,9 +2516,7 @@ struct CodeGen {
             for (auto sp : livespecs) EmitSpec(sp);
             return;
         }
-        // Pre-populate specsof once before launching workers so ro_specsof is complete.
-        if (specsof.empty())
-            for (auto s : livespecs) specsof[s->sf].push_back(s);
+        // Launch workers directly; SliceRestrict is per-spec and reads only `sp`.
         atomic<size_t> next { 0 };
         atomic<size_t> nbail { 0 };
         atomic<bool> fatal { false };

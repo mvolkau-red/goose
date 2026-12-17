@@ -214,6 +214,7 @@ GOOSE_IMPL bool TypeCheck::MayBeViewed(VarDef *r) {
 }
 
 GOOSE_IMPL bool TypeCheck::Viewable(TypeExpr *t) {
+    if (t->kind == TY_STRUCT && t->struc && t->struc->st && t->struc->st->rawviewed) return true;
     if (t->kind == TY_ARRAY) {
         string why;
         return ImageSafe(t->arr->sub, why) || Viewable(t->arr->sub);

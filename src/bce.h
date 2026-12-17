@@ -302,6 +302,9 @@ struct BCE {
     // `(n + 31) >> 5` one. A quotient is `exact` once x's term is known to
     // be the value the machine divided rather than one that wrapped.
     struct Lin { int tmp; Term x; int64_t m; bool quot, exact; };
+    // A canonicalized overflow-free sum/difference base: `tmp == lb + rb + off`
+    // (or `lb - rb + off` when `minus`), where both operands lie inside CCAP.
+    struct Sum { int tmp; Base lb, rb; int64_t off; bool minus; };
 
     // The generation of each variable or place id a kill has bumped, by id;
     // the others are at 0. A body bumps few, and a flow is copied at every
@@ -346,6 +349,7 @@ struct BCE {
         vector<Fact> facts;
         Gens vgen, pgen;   // By var id / place id.
         small_vector<Lin, 4> lins;
+        small_vector<Sum, 4> sums;
         // Sorted var ids whose current value a write has placed against a
         // re-bindable place's length since its last rebind (LeLenHolds).
         small_vector<int, 4> lestated;
@@ -1074,20 +1078,56 @@ struct BCE {
         return IvalTerm(t, lo, hi);
     }
 
-    // `a + b` / `a - b` where neither side is a constant, so the difference
-    // domain has no term for it: the intervals add. Both ends came out of
-    // BoundsOf inside CCAP, so the sum cannot overflow the i64 the facts are
-    // computed in.
-    Term IvalSumTerm(Binary *b, const Term &lt, const Term &rt) {
+    static constexpr size_t MAXSUMS = 16;
+
+    static bool BaseLt(const Base &a, const Base &b) {
+        if (a.kind != b.kind) return a.kind < b.kind;
+        if (a.id != b.id) return a.id < b.id;
+        return a.gen < b.gen;
+    }
+
+    Sum *SumOf(const Base &b) {
+        if (b.kind != BK_TMP) return nullptr;
+        for (auto &s : flow.sums) if (s.tmp == b.id) return &s;
+        return nullptr;
+    }
+
+    void AddSum(const Sum &s) {
+        auto &ss = flow.sums;
+        if (ss.size() >= MAXSUMS) {
+            size_t drop = 0;
+            for (size_t i = 0; i < ss.size(); i++)
+                if (!Mentioned(TmpB(ss[i].tmp))) { drop = i; break; }
+            ss.erase(ss.begin() + drop);
+        }
+        ss.push_back(s);
+    }
+
+    Term FindOrMakeSum(TypeExpr *t, const Term &lt, const Term &rt, bool minus) {
         if (mode == M_KILLS) return {};
         auto li = BoundsOf(lt), ri = BoundsOf(rt);
         if (!li.ok || !ri.ok) return {};
-        auto minus = b->op == T_MINUS;
         auto lo = minus ? li.lo - ri.hi : li.lo + ri.lo;
         auto hi = minus ? li.hi - ri.lo : li.hi + ri.hi;
-        if (lo < -CCAP || hi > CCAP) return {};
-        auto s = IvalTerm(OpType(b), lo, hi);
-        if (!s.ok) return {};
+        if (lo < -CCAP || hi > CCAP || !FitsType(t, lo, hi)) return {};
+        auto off = minus ? SatSub(lt.off, rt.off) : SatAdd(lt.off, rt.off);
+        Base lb = lt.b, rb = rt.b;
+        if (!minus && BaseLt(rb, lb)) std::swap(lb, rb);
+        Term s;
+        if (SmallOff(off)) {
+            for (auto &e : flow.sums) {
+                if (e.minus == minus && e.off == off && e.lb == lb && e.rb == rb) {
+                    s = Term { true, TmpB(e.tmp), 0 };
+                    break;
+                }
+            }
+        }
+        if (!s.ok) {
+            s = IvalTerm(t, lo, hi);
+            if (!s.ok) return {};
+            if (SmallOff(off) && lb.kind != BK_ZERO && rb.kind != BK_ZERO)
+                AddSum(Sum { s.b.id, lb, rb, off, minus });
+        }
         // Against an operand whose partner varies little, the result is that
         // operand plus a small range: `i * 4 + b` for b in 0..3 stays within
         // three of `i * 4`, which a length of `n * 4` bounds. The partner
@@ -1099,9 +1139,12 @@ struct BCE {
         };
         if (minus) {
             near(lt, -ri.hi, -ri.lo);
+            if (ri.lo >= 0 && SmallOff(lt.off)) AddFactB(s.b, lt.b, lt.off);
         } else {
             near(lt, ri.lo, ri.hi);
             near(rt, li.lo, li.hi);
+            if (ri.lo >= 0 && SmallOff(lt.off)) AddFactB(lt.b, s.b, SatSub(0, lt.off));
+            if (li.lo >= 0 && SmallOff(rt.off)) AddFactB(rt.b, s.b, SatSub(0, rt.off));
         }
         return s;
     }
@@ -1309,7 +1352,7 @@ struct BCE {
             }
             // Two moving operands: no difference term, but the intervals add.
             if (rt.b.kind != BK_ZERO)
-                return Derived(n, [&] { return IvalSumTerm(b, lt, rt); });
+                return Derived(n, [&] { return FindOrMakeSum(OpType(b), lt, rt, b->op == T_MINUS); });
             if (t->intstorage != IS_I64)
                 return Derived(n, [&] {
                     return NarrowStepTerm(t, lt, b->op == T_PLUS ? rt.off : SatSub(0, rt.off));
@@ -2669,6 +2712,11 @@ struct BCE {
         for (auto &l : flow.lins)
             if (l.x.b == vb) l.x.off = SatSub(l.x.off, c);
         erase_if(flow.lins, [](const Lin &l) { return !SmallOff(l.x.off); });
+        for (auto &s : flow.sums) {
+            if (s.lb == vb) s.off = SatSub(s.off, c);
+            if (s.rb == vb) s.off = s.minus ? SatAdd(s.off, c) : SatSub(s.off, c);
+        }
+        erase_if(flow.sums, [](const Sum &s) { return !SmallOff(s.off); });
     }
 
     void ShiftWrite(VarDef *v, int64_t c) {
@@ -3256,6 +3304,13 @@ struct BCE {
         // stating it as a length would only contradict `0 <= len`.
         if (lot.b == hit.b) return d < 0 ? Term {} : Term { true, Zero(), d };
         if (lot.b.kind == BK_ZERO) return Term { true, hit.b, d };
+        if (auto *hs = SumOf(hit.b); hs && !hs->minus) {
+            auto off = SatAdd(hs->off, d);
+            if (SmallOff(off)) {
+                if (hs->lb == lot.b) return (hs->rb.kind == BK_ZERO && off < 0) ? Term {} : Term { true, hs->rb, off };
+                if (hs->rb == lot.b) return (hs->lb.kind == BK_ZERO && off < 0) ? Term {} : Term { true, hs->lb, off };
+            }
+        }
         if (mode == M_KILLS || !CmpAdmissible(lot) || !CmpAdmissible(hit)) return {};
         auto m = TmpBase();
         int64_t minlen = 0;
@@ -3352,12 +3407,25 @@ struct BCE {
         auto le = [&](const Term &x, const Term &y, int64_t d) {   // x <= y + d.
             AddFactB(x.b, y.b, SatAdd(SatSub(y.off, x.off), d));
         };
+        auto relate_diff = [&](const Term &x, const Term &y, int64_t d, TypeExpr *ty) {
+            auto *ys = SumOf(y.b);
+            if (!ys || !ys->minus) return;
+            Base lb = ys->lb, rb = ys->rb;
+            int64_t yoff = SatAdd(SatAdd(ys->off, y.off), d);
+            if (!SmallOff(yoff)) return;
+            if (x.b.kind == BK_ZERO) {
+                AddFactB(rb, lb, SatSub(yoff, x.off));
+                return;
+            }
+            auto st = FindOrMakeSum(ty, x, Term { true, rb, 0 }, false);
+            if (st.ok) AddFactB(st.b, lb, yoff);
+        };
         switch (op) {
-            case T_LT:   le(lt, rt, -1); break;
-            case T_LTEQ: le(lt, rt, 0); break;
-            case T_GT:   le(rt, lt, -1); break;
-            case T_GTEQ: le(rt, lt, 0); break;
-            case T_EQ:   le(lt, rt, 0); le(rt, lt, 0); break;
+            case T_LT:   le(lt, rt, -1); relate_diff(lt, rt, -1, ltype); break;
+            case T_LTEQ: le(lt, rt, 0); relate_diff(lt, rt, 0, ltype); break;
+            case T_GT:   le(rt, lt, -1); relate_diff(rt, lt, -1, rtype); break;
+            case T_GTEQ: le(rt, lt, 0); relate_diff(rt, lt, 0, rtype); break;
+            case T_EQ:   le(lt, rt, 0); le(rt, lt, 0); relate_diff(lt, rt, 0, ltype); relate_diff(rt, lt, 0, rtype); break;
             default:
                 // != alone bounds nothing, but against a side the facts
                 // already order it is strict: `len != 0` is `len >= 1`.
@@ -3806,6 +3874,12 @@ struct BCE {
                 if (l.tmp == k.tmp && l.x.b == k.x.b && l.x.off == k.x.off) {
                     r.lins.push_back(l);
                     r.lins.back().exact = l.exact && k.exact;
+                    break;
+                }
+        for (auto &s : a.sums)
+            for (auto &k : b.sums)
+                if (s.tmp == k.tmp && s.minus == k.minus && s.off == k.off && s.lb == k.lb && s.rb == k.rb) {
+                    r.sums.push_back(s);
                     break;
                 }
         r.vgen = Gens::Max(a.vgen, b.vgen);

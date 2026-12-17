@@ -7,6 +7,19 @@
 #pragma once
 #ifdef _WIN32
 #include <process.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #else
 #include <unistd.h>
 #endif
@@ -180,7 +193,7 @@ struct ResidentDevSession {
 
     double last_scan_ms = 0, last_ptc_ms = 0, last_cg_ms = 0, last_cc_ms = 0, last_link_ms = 0;
 
-    // Result: 0 = ok, 1 = syntax/type error (keep old exe), -1 = need full rebuild.
+    // Result: 0 = ok (wrote out_bin), 1 = syntax/type error (keep old exe), 2 = unchanged (no rebuild needed), -1 = need full rebuild.
     int TryIncrementalRebuild(const string &out_bin, const string &changed_hint = {}) {
         last_scan_ms = last_ptc_ms = last_cg_ms = last_cc_ms = last_link_ms = 0;
         auto t_start = chrono::steady_clock::now();
@@ -200,7 +213,10 @@ struct ResidentDevSession {
             for (size_t i = 0; i < files.size(); i++) {
                 if (files[i].norm_path == hnorm) {
                     if (!LoadFile(files[i].abs_path, new_src)) return -1;
-                    if (new_src == files[i].source) return 0;
+                    if (new_src == files[i].source) {
+                        FileStamp(files[i].abs_path, files[i].mtime, files[i].fsize);
+                        return 2;
+                    }
                     changed_idx = (int)i;
                     break;
                 }
@@ -224,7 +240,7 @@ struct ResidentDevSession {
                 }
             }
         }
-        if (changed_idx < 0) return 0;  // No file content changed.
+        if (changed_idx < 0) return 2;  // No file content changed.
 
         auto &tf = files[changed_idx];
         vector<FnBodySpan> new_spans;
@@ -256,7 +272,7 @@ struct ResidentDevSession {
             tf.spans = std::move(new_spans);
             FileStamp(tf.abs_path, tf.mtime, tf.fsize);
             last_scan_ms = ms_since(t_start);
-            return 0;
+            return 2;
         }
 
         // Only incrementally patch single-function body edits (multi-function edits fall back cleanly
@@ -560,9 +576,9 @@ struct ResidentDevSession {
                 ms_out = chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
                 return 0;
             }
-            if (irc == 1) {
+            if (irc == 1 || irc == 2) {
                 ms_out = chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
-                return 1;
+                return irc;
             }
         }
         int rc = FullBuild(out_bin, run_main);
@@ -570,5 +586,139 @@ struct ResidentDevSession {
         return rc;
     }
 };
+
+#ifdef _WIN32
+// Wave 3A: Native Windows `ReadDirectoryChangesW` watcher for `goose dev`.
+// Delivers instant change wakeups + single-file `changed_hint` directly to `ResidentDevSession`,
+// eliminating periodic N-file `FileStamp` polling overhead on Windows.
+struct WinDirWatcher {
+    enum WaitResult { W_TIMEOUT = 0, W_CHANGED = 1, W_FAILED = -1 };
+    HANDLE dir = INVALID_HANDLE_VALUE;
+    HANDLE evt = NULL;
+    OVERLAPPED ov {};
+    alignas(DWORD) uint8_t buf[16384];
+    string root_dir;
+    bool pending = false;
+
+    WinDirWatcher() = default;
+    WinDirWatcher(const WinDirWatcher &) = delete;
+    WinDirWatcher &operator=(const WinDirWatcher &) = delete;
+    WinDirWatcher(WinDirWatcher &&) = delete;
+    WinDirWatcher &operator=(WinDirWatcher &&) = delete;
+
+    bool Init(const string &watch_dir) {
+        Close();
+        root_dir = ForwardSlashes(AbsolutePath(watch_dir));
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, root_dir.c_str(), -1, NULL, 0);
+        if (wlen <= 0) return false;
+        wstring wdir((size_t)wlen, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, root_dir.c_str(), -1, wdir.data(), wlen);
+        dir = CreateFileW(wdir.c_str(), FILE_LIST_DIRECTORY,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          NULL, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+        if (dir == INVALID_HANDLE_VALUE) return false;
+        evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!evt) { Close(); return false; }
+        if (!Arm()) { Close(); return false; }
+        return true;
+    }
+
+    bool Arm() {
+        if (dir == INVALID_HANDLE_VALUE || !evt) return false;
+        ResetEvent(evt);
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = evt;
+        DWORD bytes = 0;
+        BOOL ok = ReadDirectoryChangesW(
+            dir, buf, (DWORD)sizeof(buf), TRUE,
+            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE,
+            &bytes, &ov, NULL);
+        if (!ok && GetLastError() != ERROR_IO_PENDING) return false;
+        pending = true;
+        return true;
+    }
+
+    // Waits up to `timeout_ms` for any change; sets `hint_out` when a single `.goose` file changed.
+    WaitResult Wait(int timeout_ms, string &hint_out) {
+        hint_out.clear();
+        if (!pending && !Arm()) return W_FAILED;
+        DWORD w = WaitForSingleObject(evt, (DWORD)(timeout_ms < 0 ? 0 : timeout_ms));
+        if (w == WAIT_TIMEOUT) return W_TIMEOUT;
+        if (w != WAIT_OBJECT_0) return W_FAILED;
+        DWORD got = 0;
+        pending = false;
+        bool saw_any = false;
+        string single_hint;
+        int goose_cnt = 0;
+        if (GetOverlappedResult(dir, &ov, &got, FALSE)) {
+            if (got == 0 || got > sizeof(buf)) {
+                // Kernel notification buffer overflow: fall back to full scan without a hint.
+                saw_any = true;
+            } else {
+                const DWORD hdr_sz = (DWORD)offsetof(FILE_NOTIFY_INFORMATION, FileName);
+                DWORD off = 0;
+                while (off <= got && got - off >= hdr_sz) {
+                    auto *fni = (const FILE_NOTIFY_INFORMATION *)(buf + off);
+                    DWORD avail = got - off - hdr_sz;
+                    DWORD fn_bytes = fni->FileNameLength;
+                    if (fn_bytes > 0 && fn_bytes <= avail) {
+                        int nchars = (int)(fn_bytes / sizeof(WCHAR));
+                        if (nchars > 0) {
+                            int ulen = WideCharToMultiByte(CP_UTF8, 0, fni->FileName, nchars, NULL, 0, NULL, NULL);
+                            if (ulen > 0) {
+                                string rel((size_t)ulen, '\0');
+                                WideCharToMultiByte(CP_UTF8, 0, fni->FileName, nchars, rel.data(), ulen, NULL, NULL);
+                                auto nrel = ForwardSlashes(rel);
+                                bool is_ignored_dir = nrel.rfind(".git/", 0) == 0 ||
+                                    (nrel.rfind("build", 0) == 0 && nrel.find('/') != string::npos);
+                                if (!is_ignored_dir) {
+                                    saw_any = true;
+                                    if (nrel.size() > 6 && nrel.compare(nrel.size() - 6, 6, ".goose") == 0) {
+                                        string full = cat(root_dir, "/", nrel);
+                                        if (goose_cnt == 0) single_hint = full;
+                                        else if (single_hint != full) single_hint.clear();
+                                        goose_cnt++;
+                                    } else {
+                                        single_hint.clear();
+                                        goose_cnt = 2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (fni->NextEntryOffset == 0 || fni->NextEntryOffset > got - off) break;
+                    off += fni->NextEntryOffset;
+                }
+            }
+        } else {
+            return W_FAILED;
+        }
+        if (!Arm()) return W_FAILED;
+        if (saw_any) {
+            hint_out = single_hint;
+            return W_CHANGED;
+        }
+        return W_TIMEOUT;
+    }
+
+    void Close() {
+        if (dir != INVALID_HANDLE_VALUE) {
+            if (pending) {
+                CancelIoEx(dir, &ov);
+                DWORD dummy = 0;
+                (void)GetOverlappedResult(dir, &ov, &dummy, TRUE);
+                pending = false;
+            }
+            CloseHandle(dir);
+            dir = INVALID_HANDLE_VALUE;
+        }
+        if (evt) { CloseHandle(evt); evt = NULL; }
+        pending = false;
+    }
+
+    ~WinDirWatcher() { Close(); }
+};
+#endif
 
 }  // namespace goose

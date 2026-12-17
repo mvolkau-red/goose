@@ -201,6 +201,19 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         }
         case B_TO_BYTES: return EmitToBytes(an, d0, ln);
         case B_BYTES_OF: return EmitBytesOf(c, an, ln);
+        case B_RAW_SLICE: {
+            if (an[0]->exprtype && IsPlainRef(an[0]->exprtype)) (void)GenX(an[0]);
+            else (void)GenLoc(an[0]);
+            auto pv = GenPure(an[1]);
+            auto lv = GenPure(an[2]);
+            auto p = T(), n = T(), s = T();
+            L("uint64_t ", p, " = (uint64_t)(", pv, ");");
+            L("int64_t ", n, " = (int64_t)(", lv, ");");
+            L(CT(c->rettypes[0]), " ", s, " = (", p, " && ", n, " > 0) ? (", CT(c->rettypes[0]),
+              "){ (uint8_t *)(uintptr_t)", p, ", ", n, " } : (", CT(c->rettypes[0]), "){ NULL, 0 };");
+            return { s };
+        }
+        case B_REQUIRE_STATIC: (void)GenX(an[0]); return {};
         case B_FROM_BYTES: return EmitFromBytes(c, an, d0, ln);
         case B_DEFAULT: {
             auto t = c->rettypes[0];

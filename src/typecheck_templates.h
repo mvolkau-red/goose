@@ -188,7 +188,7 @@ template<typename F> void TypeCheck::HoldForSequence(ForLoop *fl, const Val &v, 
 
 template<typename F> void TypeCheck::HeldOperands(F f) {
     for (auto &e : cur.nodepath) {
-        auto own = e.discovering || (&e == &cur.nodepath.back() && Is<Call>(e.node));
+        auto own = e.discovering || (!checkowncall && &e == &cur.nodepath.back() && Is<Call>(e.node));
         auto i = 0;
         ForOperands(e.node, [&](Node *ch, HoldKind kind) {
             auto at = i++;

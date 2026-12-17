@@ -116,6 +116,8 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_MOVE_FROM,        "move_from",        2,  2,   "",   "",  BR_SLICE,       "",            BF_MEMBER | BF_WRITE | BF_FIXELEM) \
     F(B_TO_BYTES,         "to_bytes",         1,  2,   "",   "",  BR_ANY,         "append to",   BF_MEMBER | BF_OUTARG) \
     F(B_BYTES_OF,         "bytes_of",         1,  1,   "",   "",  BR_ANY,         "",            BF_MEMBER) \
+    F(B_RAW_SLICE,        "__raw_slice",      3,  3,   "",   "",  0,              "",            0) \
+    F(B_REQUIRE_STATIC,   "__require_static", 1,  1,   "",   "",  0,              "",            0) \
     F(B_FROM_BYTES,       "from_bytes",       1,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_EMBED_SHADER,     "embed_shader",     1, 99,   "",   "",  0,              "",            0) \
     F(B_EMBED_FILE,       "embed_file",       1,  1,   "",   "",  0,              "",            0) \
@@ -235,6 +237,8 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_MOVE_FROM, "move_from(dst: T[:], src: T[:])", "Copies fixed-size elements from `src` into equal-length slice `dst` with overlap-safe ordering." },
     { B_TO_BYTES, "to_bytes(a) -> u8[>..]\nto_bytes(a, out)", "Builds a framed image of array or slice `a` (a varint byte count then its element region), fresh as `u8[>..]` or appended to growable `u8` array `out`." },
     { B_BYTES_OF, "bytes_of(a) -> const u8[:]", "Returns the element region of array or slice `a` alone as a read-only `const u8[:]` view without copying." },
+    { B_RAW_SLICE, "__raw_slice(owner, ptr: u64, len: i64) -> const u8[:]", "Trusted-only zero-copy scoped borrow: constructs a read-only `const u8[:]` from `(ptr, len)` whose provenance is tied to `owner` (statically preventing use-after-release of linear owners)." },
+    { B_REQUIRE_STATIC, "__require_static(s: const u8[:])", "Trusted-only compile-time assertion that `s` is rooted strictly in static read-only data (string literal, `#embed_file`, or `#run` baked slice)." },
     { B_FROM_BYTES, "from_bytes<A>(b: u8[:]) -> A, bool", "Verifies untrusted image `b` and copies it into a fresh array `A` (`T[>..]`, `T[>..<]`, or `T[]`), or returns an empty array and `false`." },
     { B_EMBED_SHADER, "embed_shader(path: const u8[:]) -> const u8[:]\nembed_shader(stage: const u8[:], source: const u8[:]...) -> const u8[:]", "Compiles GLSL at compile time from file `path` or stage (`\"vert\"`, `\"frag\"`, `\"comp\"`) and `source` strings into a static `const u8[:]` shader blob." },
     { B_EMBED_FILE, "embed_file(path: const u8[:]) -> const u8[:]", "Reads file `path` (relative to the calling source file) at compile time into static `const u8[:]` data." },

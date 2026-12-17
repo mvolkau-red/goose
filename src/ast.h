@@ -2196,6 +2196,7 @@ struct SStruct {
     bool isroot = false;       // Explicit owning layout (docs/design/root_structs.md).
     bool issoa = false;    // `soa struct`: arrays of it store each field as a column (docs/design/soa_structs.md).
     bool issealed = false; // `sealed struct`: constructed and mutated only in its declaring file or `trusted fn`.
+    bool rawviewed = false; // True when any `trusted fn` has created a `__raw_slice` view tied to this struct.
     bool istuple = false;  // Newtype/positional struct `struct Kr(i64)` (Phase 27C P3.2).
     bool isanon = false;   // Anonymous structural record `struct { ... }` / `.{ ... }` (Phase 27C P1).
     vector<Note> notes;

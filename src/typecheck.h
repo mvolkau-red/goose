@@ -1523,6 +1523,9 @@ struct TypeCheck {
     // shrink scans otherwise take one for the path to the array, which a
     // shrink leaves valid (CanHoldViewInto).
     bool pathslive = false;
+    bool checkowncall = false;
+    void CheckLinearConsumeBorrows(VarDef *vd, const char *op, Node *at);
+    void CheckLinearPlaceBorrows(const LVal &lv, TypeExpr *t, const char *op, Node *at);
     struct PathsScope {
         TypeCheck &tc;
         bool saved;

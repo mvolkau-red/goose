@@ -1,6 +1,7 @@
 // Server-Sent Events (SSE) zero-alloc frame writer, Datastar & dmax hypermedia SSE helpers,
 // and bounded multi-tab pub/sub hub with backpressure slow-client eviction.
 import std;
+import os;
 import http;
 import json;
 import zstd;
@@ -532,11 +533,7 @@ pure fn prove_shared_view(viewer_indep: bool) -> SharedViewProof
     return SharedViewProof {};
 }
 
-// Broadcasts public SSE bytes to all active shared-stream tiers. Requires a `SharedViewProof` witness
-// constructed from `<Record>_SHARED_VIEW_SAFE` so viewer-dependent rows can never enter a shared stream!
-fn shared_broadcast(ss: SharedStream&, proof: SharedViewProof, raw_sse: const u8[:], lsn: u64 = 0) -> i64 {
-    let _ = proof;
-    if raw_sse.len == 0 { return 0; }
+fn shared_compress_tiers(ss: SharedStream&, raw_sse: const u8[:], lsn: u64) {
     ss.zst_frame.clear();
     ss.br_frame.clear();
     ss.gz_frame.clear();
@@ -558,6 +555,21 @@ fn shared_broadcast(ss: SharedStream&, proof: SharedViewProof, raw_sse: const u8
     ss.raw_bytes += raw_sse.len;
     ss.frames_sent += 1;
     if lsn > ss.last_lsn { ss.last_lsn = lsn; }
+}
+
+pure fn shared_tier_len(ss: const SharedStream&, enc: u8, raw_len: i64) -> i64 {
+    if enc == http::ENC_ZSTD { return ss.zst_frame.len; }
+    if enc == http::ENC_BR { return ss.br_frame.len; }
+    if enc == http::ENC_GZIP { return ss.gz_frame.len; }
+    return raw_len;
+}
+
+// Broadcasts public SSE bytes to all active shared-stream tiers. Requires a `SharedViewProof` witness
+// constructed from `<Record>_SHARED_VIEW_SAFE` so viewer-dependent rows can never enter a shared stream!
+fn shared_broadcast(ss: SharedStream&, proof: SharedViewProof, raw_sse: const u8[:], lsn: u64 = 0) -> i64 {
+    let _ = proof;
+    if raw_sse.len == 0 { return 0; }
+    shared_compress_tiers(ss, raw_sse, lsn);
 
     var sent: i64 = 0;
     for w in 0..ss.live_bits.len {
@@ -568,10 +580,7 @@ fn shared_broadcast(ss: SharedStream&, proof: SharedViewProof, raw_sse: const u8
             m &= m - 1;
             if i >= ss.sub_ring.len { break; }
             let enc = ss.sub_enc[i];
-            let sz = if enc == http::ENC_ZSTD { ss.zst_frame.len }
-                     else if enc == http::ENC_BR { ss.br_frame.len }
-                     else if enc == http::ENC_GZIP { ss.gz_frame.len }
-                     else { raw_sse.len };
+            let sz = shared_tier_len(ss, enc, raw_sse.len);
             let nr, ok = sub_ring_push(ss.sub_ring[i], sz);
             ss.sub_ring[i] = nr;
             if ok {
@@ -591,6 +600,87 @@ fn shared_finish(ss: SharedStream&, zst_tail: u8[>..]&, br_tail: u8[>..]&, gz_ta
     if ss.zst_inited { zstd::zstd_stream_finish(ss.zst, zst_tail); ss.zst_inited = false; ss.zst_hdr.clear(); }
     if ss.br_inited { brotli::brotli_stream_finish(ss.br, br_tail); ss.br_inited = false; ss.br_hdr.clear(); }
     if ss.gz_inited { gzip::gzip_stream_finish(ss.gz, gz_tail); ss.gz_inited = false; ss.gz_hdr.clear(); }
+}
+
+// Freezes a byte slice ONCE into an immutable `linear SharedPage<u8>` for zero-copy fan-out.
+fn shared_freeze_bytes(src: const u8[:]) -> linear SharedPage<u8>, bool {
+    if src.len <= 0 { return shared_empty<u8>(), true; }
+    var pb, ok = page_alloc<u8>(src.len);
+    if !ok {
+        page_free(pb);
+        return shared_empty<u8>(), false;
+    }
+    if !page_write_bytes(pb, 0, src) {
+        page_free(pb);
+        return shared_empty<u8>(), false;
+    }
+    return freeze_shared(pb);
+}
+
+fn shared_freeze_if(active: bool, src: const u8[:]) -> linear SharedPage<u8>, bool {
+    if !active { return shared_empty<u8>(), true; }
+    return shared_freeze_bytes(src);
+}
+
+// Zero-copy shared-stream fan-out: compresses each active tier ONCE, freezes each active tier
+// ONCE into a `linear SharedPage<u8>`, enforces bounded `SubRing` backpressure, and invokes
+// `F(slot_idx, enc, tier_page)` with 0 per-subscriber `memcpy` (ideal for `io_ring::submit_send_shared`).
+fn shared_broadcast_with<F>(ss: SharedStream&, proof: SharedViewProof, raw_sse: const u8[:],
+                            lsn: u64 = 0) -> i64 {
+    let _ = proof;
+    if raw_sse.len == 0 { return 0; }
+    shared_compress_tiers(ss, raw_sse, lsn);
+
+    let p_none, ok_none = shared_freeze_if(ss.n_none > 0, raw_sse);
+    defer shared_release(p_none);
+    let p_gz, ok_gz = shared_freeze_if(ss.n_gz > 0, ss.gz_frame[..]);
+    defer shared_release(p_gz);
+    let p_br, ok_br = shared_freeze_if(ss.n_br > 0, ss.br_frame[..]);
+    defer shared_release(p_br);
+    let p_zst, ok_zst = shared_freeze_if(ss.n_zst > 0, ss.zst_frame[..]);
+    defer shared_release(p_zst);
+
+    var sent: i64 = 0;
+    for w in 0..ss.live_bits.len {
+        var m = ss.live_bits[w];
+        while m != 0 {
+            let b = ctz(m);
+            let i = w * 64 + b;
+            m &= m - 1;
+            if i >= ss.sub_ring.len { break; }
+            let enc = ss.sub_enc[i];
+            let tier_ready = if enc == http::ENC_ZSTD { ok_zst }
+                             else if enc == http::ENC_BR { ok_br }
+                             else if enc == http::ENC_GZIP { ok_gz }
+                             else { ok_none };
+            if !tier_ready {
+                // Evict compressed-tier subscribers if freezing failed so their stream cannot desync;
+                // never inflate `SubRing.pending` when `F` is not invoked.
+                if enc != http::ENC_NONE {
+                    ss.live_bits[w] &= ~((1 as u64) << (b as! u64));
+                    ss.evicted += 1;
+                    shared_dec_tier(ss, enc);
+                }
+                continue;
+            }
+            let sz = shared_tier_len(ss, enc, raw_sse.len);
+            let nr, ok = sub_ring_push(ss.sub_ring[i], sz);
+            ss.sub_ring[i] = nr;
+            if ok {
+                if enc == http::ENC_ZSTD { F(i, enc, p_zst); }
+                else if enc == http::ENC_BR { F(i, enc, p_br); }
+                else if enc == http::ENC_GZIP { F(i, enc, p_gz); }
+                else { F(i, enc, p_none); }
+                sent += 1;
+                ss.delivered += 1;
+            } else {
+                ss.live_bits[w] &= ~((1 as u64) << (b as! u64));
+                ss.evicted += 1;
+                shared_dec_tier(ss, enc);
+            }
+        }
+    }
+    return sent;
 }
 
 pure fn shared_active_count(ss: const SharedStream&) -> i64 {

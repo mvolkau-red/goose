@@ -199,6 +199,23 @@ static void ior_tx_pool_free(ior_tx_pool *p) {
     free(p->tx_l_free);             p->tx_l_free = NULL; p->tx_l_free_top = 0;
 }
 
+static int ior_tx_sp_release(uint64_t *sp_handle, void (**sp_rel)(uint64_t),
+                             int32_t *pool_id, uint8_t **buf,
+                             int32_t *cap, int32_t *len, int32_t *off) {
+    if (!*sp_handle) return 0;
+    void (*rel)(uint64_t) = *sp_rel;
+    uint64_t sph = *sp_handle;
+    *sp_handle = 0;
+    *sp_rel = NULL;
+    *pool_id = -1;
+    *buf = NULL;
+    *cap = 0;
+    *len = 0;
+    *off = 0;
+    if (rel) rel(sph);
+    return 1;
+}
+
 static void ior_tx_pool_release(ior_tx_pool *p, int32_t *pool_id, uint8_t **buf,
                                 int32_t *cap, int32_t *len, int32_t *off) {
     if (*pool_id >= 0) {
@@ -325,6 +342,8 @@ typedef struct {
     int32_t  tx_cap;
     int32_t  tx_len;
     int32_t  tx_off;
+    uint64_t tx_sp_handle;
+    void   (*tx_sp_rel)(uint64_t);
     uint8_t *tx_q;
     int32_t  tx_q_cap;
     int32_t  tx_q_len;
@@ -444,6 +463,8 @@ static void ior_win_rx_free(ior_ring *r, int64_t bid) {
 }
 
 static void ior_win_tx_release(ior_ring *r, ior_win_slot *sl) {
+    if (ior_tx_sp_release(&sl->tx_sp_handle, &sl->tx_sp_rel, &sl->tx_pool_id,
+                          &sl->tx_buf, &sl->tx_cap, &sl->tx_len, &sl->tx_off)) return;
     ior_tx_pool_release(&r->tx_pool, &sl->tx_pool_id, &sl->tx_buf, &sl->tx_cap, &sl->tx_len, &sl->tx_off);
 }
 
@@ -883,21 +904,33 @@ int64_t goose_ior_local_port(int64_t h) {
     return port;
 }
 
+static const uint8_t *ior_win_rx_resolve(ior_ring *r, int64_t buf_id, int32_t *max_len_out) {
+    if (buf_id >= IOR_FSLAB_BID_BASE) {
+        int64_t fid = buf_id - IOR_FSLAB_BID_BASE;
+        if (!r->fslab || fid < 0 || fid >= (int64_t)r->fslab_bufs) return NULL;
+        *max_len_out = r->fslab_blk;
+        return r->fslab + (size_t)fid * (size_t)r->fslab_blk;
+    }
+    if (buf_id < 0 || buf_id >= (int64_t)r->rx_bufs) return NULL;
+    *max_len_out = r->rx_buf_size;
+    return r->rx_slab + (size_t)buf_id * (size_t)r->rx_buf_size;
+}
+
+uint64_t goose_ior_rx_ptr(int64_t h, int64_t buf_id, int64_t len) {
+    ior_ring *r = ior_get(h);
+    if (!r || len <= 0) return 0;
+    int32_t max_len = 0;
+    const uint8_t *src = ior_win_rx_resolve(r, buf_id, &max_len);
+    if (!src || len > (int64_t)max_len) return 0;
+    return (uint64_t)(uintptr_t)src;
+}
+
 int64_t goose_ior_rx_into(int64_t h, int64_t buf_id, int64_t len, gs_rref out) {
     ior_ring *r = ior_get(h);
     if (!r || len <= 0) return 0;
-    const uint8_t *src = NULL;
     int32_t max_len = 0;
-    if (buf_id >= IOR_FSLAB_BID_BASE) {
-        int64_t fid = buf_id - IOR_FSLAB_BID_BASE;
-        if (!r->fslab || fid < 0 || fid >= (int64_t)r->fslab_bufs) return 0;
-        src = r->fslab + (size_t)fid * (size_t)r->fslab_blk;
-        max_len = r->fslab_blk;
-    } else {
-        if (buf_id < 0 || buf_id >= (int64_t)r->rx_bufs) return 0;
-        src = r->rx_slab + (size_t)buf_id * (size_t)r->rx_buf_size;
-        max_len = r->rx_buf_size;
-    }
+    const uint8_t *src = ior_win_rx_resolve(r, buf_id, &max_len);
+    if (!src) return 0;
     if (len > max_len) len = max_len;
     uint8_t *dst = (uint8_t *)out.stk->top;
     for (int64_t p = 0; p < len; p += 4096) ((volatile uint8_t *)dst)[p] = 0;
@@ -1072,6 +1105,54 @@ uint8_t goose_ior_submit_send_recv(int64_t h, int64_t slot, int64_t gen, ior_byt
 
 uint8_t goose_ior_submit_send_close(int64_t h, int64_t slot, int64_t gen, ior_bytes data) {
     return ior_win_submit_send_common(h, slot, gen, data, IOR_AFTER_CLOSE);
+}
+
+/* Takes ownership of one refcount on `sp_handle` and releases it via `rel_fn` on EVERY path. */
+uint8_t goose_ior_submit_send_shared(int64_t h, int64_t slot, int64_t gen,
+                                     uint64_t sp_handle, uint64_t ptr, int64_t len,
+                                     uint64_t rel_fn_u64, int64_t after_i64) {
+    void (*rel_fn)(uint64_t) = (void (*)(uint64_t))(uintptr_t)rel_fn_u64;
+    uint8_t after = (after_i64 == IOR_AFTER_CLOSE) ? IOR_AFTER_CLOSE
+                  : (after_i64 == IOR_AFTER_RECV)  ? IOR_AFTER_RECV : IOR_AFTER_NONE;
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots || len < 0 || len > IOR_TX_MAX_BYTES || (len > 0 && !ptr)) {
+        if (sp_handle && rel_fn) rel_fn(sp_handle);
+        return 0;
+    }
+    ior_win_slot *sl = &r->slots[slot];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen) {
+        if (sp_handle && rel_fn) rel_fn(sp_handle);
+        return 0;
+    }
+    if (sl->tx_in_flight || len == 0 || !sp_handle || !rel_fn) {
+        ior_bytes b = { (const uint8_t *)(uintptr_t)ptr, len };
+        uint8_t ok = ior_win_submit_send_common(h, slot, gen, b, after);
+        if (sp_handle && rel_fn) rel_fn(sp_handle);
+        return ok;
+    }
+    if (len > r->tx_q_max) {
+        if (rel_fn) rel_fn(sp_handle);
+        uint32_t g = sl->gen;
+        ior_win_begin_close(r, (int32_t)slot);
+        ior_win_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+        return 0;
+    }
+    sl->tx_pool_id = -1;
+    sl->tx_buf = (uint8_t *)(uintptr_t)ptr;
+    sl->tx_cap = 0;
+    sl->tx_len = (int32_t)len;
+    sl->tx_off = 0;
+    sl->tx_sp_handle = sp_handle;
+    sl->tx_sp_rel = rel_fn;
+    sl->tx_after = after;
+    if (!ior_win_post_send(r, (int32_t)slot)) {
+        ior_win_tx_release(r, sl);
+        uint32_t g = sl->gen;
+        ior_win_begin_close(r, (int32_t)slot);
+        ior_win_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
+        return 0;
+    }
+    return 1;
 }
 
 void goose_ior_submit_close(int64_t h, int64_t slot, int64_t gen) {
@@ -1859,6 +1940,8 @@ typedef struct {
     int32_t  tx_cap;
     int32_t  tx_len;
     int32_t  tx_off;
+    uint64_t tx_sp_handle;
+    void   (*tx_sp_rel)(uint64_t);
     uint8_t *tx_q;
     int32_t  tx_q_cap;
     int32_t  tx_q_len;
@@ -1964,6 +2047,8 @@ static void ior_rx_free_local(ior_ring *r, int64_t bid) {
 }
 
 static void ior_posix_tx_release(ior_ring *r, ior_posix_slot *sl) {
+    if (ior_tx_sp_release(&sl->tx_sp_handle, &sl->tx_sp_rel, &sl->tx_pool_id,
+                          &sl->tx_buf, &sl->tx_cap, &sl->tx_len, &sl->tx_off)) return;
     ior_tx_pool_release(&r->tx_pool, &sl->tx_pool_id, &sl->tx_buf, &sl->tx_cap, &sl->tx_len, &sl->tx_off);
 }
 
@@ -2664,21 +2749,33 @@ int64_t goose_ior_local_port(int64_t h) {
     return (int64_t)ntohs(addr.sin_port);
 }
 
+static const uint8_t *ior_posix_rx_resolve(ior_ring *r, int64_t buf_id, int32_t *max_len_out) {
+    if (buf_id >= IOR_FSLAB_BID_BASE) {
+        int64_t fid = buf_id - IOR_FSLAB_BID_BASE;
+        if (!r->fslab || fid < 0 || fid >= (int64_t)r->fslab_bufs) return NULL;
+        *max_len_out = r->fslab_blk;
+        return r->fslab + (size_t)fid * (size_t)r->fslab_blk;
+    }
+    if (buf_id < 0 || buf_id >= (int64_t)r->rx_bufs) return NULL;
+    *max_len_out = r->rx_buf_size;
+    return r->rx_slab + (size_t)buf_id * (size_t)r->rx_buf_size;
+}
+
+uint64_t goose_ior_rx_ptr(int64_t h, int64_t buf_id, int64_t len) {
+    ior_ring *r = ior_get(h);
+    if (!r || len <= 0) return 0;
+    int32_t max_len = 0;
+    const uint8_t *src = ior_posix_rx_resolve(r, buf_id, &max_len);
+    if (!src || len > (int64_t)max_len) return 0;
+    return (uint64_t)(uintptr_t)src;
+}
+
 int64_t goose_ior_rx_into(int64_t h, int64_t buf_id, int64_t len, gs_rref out) {
     ior_ring *r = ior_get(h);
     if (!r || len <= 0) return 0;
-    const uint8_t *src = NULL;
     int32_t max_len = 0;
-    if (buf_id >= IOR_FSLAB_BID_BASE) {
-        int64_t fid = buf_id - IOR_FSLAB_BID_BASE;
-        if (!r->fslab || fid < 0 || fid >= (int64_t)r->fslab_bufs) return 0;
-        src = r->fslab + (size_t)fid * (size_t)r->fslab_blk;
-        max_len = r->fslab_blk;
-    } else {
-        if (buf_id < 0 || buf_id >= (int64_t)r->rx_bufs) return 0;
-        src = r->rx_slab + (size_t)buf_id * (size_t)r->rx_buf_size;
-        max_len = r->rx_buf_size;
-    }
+    const uint8_t *src = ior_posix_rx_resolve(r, buf_id, &max_len);
+    if (!src) return 0;
     if (len > max_len) len = max_len;
     memcpy((uint8_t *)out.stk->top, src, (size_t)len);
     out.stk->top += len;
@@ -2945,6 +3042,52 @@ uint8_t goose_ior_submit_send_recv(int64_t h, int64_t slot, int64_t gen, ior_byt
 
 uint8_t goose_ior_submit_send_close(int64_t h, int64_t slot, int64_t gen, ior_bytes data) {
     return ior_submit_send_common(h, slot, gen, data, IOR_AFTER_CLOSE);
+}
+
+/* Takes ownership of one refcount on `sp_handle` and releases it via `rel_fn` on EVERY path. */
+uint8_t goose_ior_submit_send_shared(int64_t h, int64_t slot, int64_t gen,
+                                     uint64_t sp_handle, uint64_t ptr, int64_t len,
+                                     uint64_t rel_fn_u64, int64_t after_i64) {
+    void (*rel_fn)(uint64_t) = (void (*)(uint64_t))(uintptr_t)rel_fn_u64;
+    uint8_t after = (after_i64 == IOR_AFTER_CLOSE) ? IOR_AFTER_CLOSE
+                  : (after_i64 == IOR_AFTER_RECV)  ? IOR_AFTER_RECV : IOR_AFTER_NONE;
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots || len < 0 || len > IOR_TX_MAX_BYTES || (len > 0 && !ptr)) {
+        if (sp_handle && rel_fn) rel_fn(sp_handle);
+        return 0;
+    }
+    ior_posix_slot *sl = &r->slots[slot];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen) {
+        if (sp_handle && rel_fn) rel_fn(sp_handle);
+        return 0;
+    }
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING && !sl->tx_in_flight && len > 0 && sp_handle && rel_fn) {
+        if (len > r->tx_q_max) {
+            rel_fn(sp_handle);
+            ior_u_arm_close(r, (int32_t)slot, sl->gen, 1);
+            return 0;
+        }
+        sl->tx_pool_id = -1;
+        sl->tx_buf = (uint8_t *)(uintptr_t)ptr;
+        sl->tx_cap = 0;
+        sl->tx_len = (int32_t)len;
+        sl->tx_off = 0;
+        sl->tx_sp_handle = sp_handle;
+        sl->tx_sp_rel = rel_fn;
+        sl->tx_after = after;
+        if (!ior_u_submit_tx_now(r, (int32_t)slot)) {
+            ior_posix_tx_release(r, sl);
+            ior_u_arm_close(r, (int32_t)slot, sl->gen, 1);
+            return 0;
+        }
+        return 1;
+    }
+#endif
+    ior_bytes b = { (const uint8_t *)(uintptr_t)ptr, len };
+    uint8_t ok = ior_submit_send_common(h, slot, gen, b, after);
+    if (sp_handle && rel_fn) rel_fn(sp_handle);
+    return ok;
 }
 
 void goose_ior_submit_close(int64_t h, int64_t slot, int64_t gen) {

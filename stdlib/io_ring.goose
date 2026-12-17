@@ -6,7 +6,7 @@
 //     `WSARecv`/`WSASend` + batched `GetQueuedCompletionStatusEx`).
 //   - Compile-time linear `RxLease` tokens statically prevent RX buffer leaks and UAF.
 //   - Verified by `docs/design/io_ring.tla`.
-import std, http_io;
+import std, os, http_io;
 
 namespace io_ring;
 
@@ -49,6 +49,20 @@ trusted fn acquire_rx(h: i64, slot: i64, buf_id: i64, len: i64) -> linear RxLeas
 
 fn rx_len(lease: const RxLease&) -> i64 = lease.len;
 fn rx_slot(lease: const RxLease&) -> i64 = lease.slot;
+
+// Zero-copy provenance-bound read-only view directly over the kernel-provided RX buffer (Axiom A1).
+// Attempting to use the returned slice after `release(lease)` / `consume_into(lease, ...)` is a compile error!
+trusted fn rx_view(lease: const RxLease&) -> const u8[:] {
+    if lease.buf_id < 0 || lease.len <= 0 { return __raw_slice(lease, 0 as u64, 0); }
+    let p = http_io::ior_rx_ptr(lease.ring_h, lease.buf_id, lease.len);
+    return __raw_slice(lease, p, if p != 0 { lease.len } else { 0 });
+}
+
+// Scoped zero-copy callback over one `RxLease`'s kernel-provided RX buffer (0 `memcpy`, Axiom A1).
+trusted fn with_rx_slice<F>(lease: const RxLease&) {
+    let v = rx_view(lease);
+    F(v);
+}
 
 fn copy_into(lease: const RxLease&, out: u8[>..]&) -> i64 {
     if lease.buf_id < 0 || lease.len <= 0 { return 0; }
@@ -136,6 +150,36 @@ fn submit_recv(h: i64, slot: i64, gen: i64) -> bool = http_io::ior_submit_recv(h
 fn submit_send(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send(h, slot, gen, data);
 fn submit_send_recv(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send_recv(h, slot, gen, data);
 fn submit_send_close(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send_close(h, slot, gen, data);
+
+// Zero-copy SharedPage send: bumps atomic refcount once, hands `sp->ptr + off` directly to
+// `IORING_OP_SEND` / `WSASend` (0 `memcpy`, 0 TX-pool/heap alloc), and decrements refcount on CQE completion.
+trusted fn submit_send_shared_impl<T>(h: i64, slot: i64, gen: i64, sp: const SharedPage<T>&,
+                                      off: i64, len: i64, after: i64) -> bool {
+    let total = shared_bytes(sp);
+    if off < 0 || len < 0 || off > total || len > total - off { return false; }
+    if len == 0 {
+        return http_io::ior_submit_send_shared(h, slot, gen, 0, 0, 0, 0, after);
+    }
+    let base = shared_ptr(sp);
+    if base == 0 { return false; }
+    let cloned = shared_clone(sp);
+    let raw_h = shared_into_raw(cloned);
+    if raw_h == 0 { return false; }
+    return http_io::ior_submit_send_shared(h, slot, gen, raw_h, base + (off as! u64), len,
+                                           shared_release_fn_ptr(), after);
+}
+
+trusted fn submit_send_shared<T>(h: i64, slot: i64, gen: i64, sp: const SharedPage<T>&,
+                                 off: i64, len: i64) -> bool =
+    submit_send_shared_impl(h, slot, gen, sp, off, len, 0);
+
+trusted fn submit_send_shared_recv<T>(h: i64, slot: i64, gen: i64, sp: const SharedPage<T>&,
+                                      off: i64, len: i64) -> bool =
+    submit_send_shared_impl(h, slot, gen, sp, off, len, 1);
+
+trusted fn submit_send_shared_close<T>(h: i64, slot: i64, gen: i64, sp: const SharedPage<T>&,
+                                       off: i64, len: i64) -> bool =
+    submit_send_shared_impl(h, slot, gen, sp, off, len, 2);
 fn submit_close(h: i64, slot: i64, gen: i64) { http_io::ior_submit_close(h, slot, gen); }
 fn file_open(path: const u8[:], direct: bool = true, create: bool = true) -> i64 =
     http_io::ior_file_open(path, direct, create);

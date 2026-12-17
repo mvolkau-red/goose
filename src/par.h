@@ -222,7 +222,7 @@ struct ParCheck {
         if (c->builtin >= 0) {
             switch (c->builtin) {
                 case B_ASSERT: case B_ABORT: case B_LEN: case B_CAP: case B_DEFAULT: case B_TUPLE_CTOR: case B_COPY:
-                case B_INDEX_OF: case B_RANGE_INDEX: case B_BYTES_OF: case B_HARDWARE_THREADS:
+                case B_INDEX_OF: case B_RANGE_INDEX: case B_BYTES_OF: case B_RAW_SLICE: case B_REQUIRE_STATIC: case B_HARDWARE_THREADS:
                 case B_FILE: case B_LINE: case B_PREFETCH_READ: case B_PREFETCH_WRITE:
                 case B_LIKELY: case B_UNLIKELY: case B_SELECT: case B_CT_MASK: case B_CT_SELECT: case B_CPU_PAUSE:
                     return "";

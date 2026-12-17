@@ -235,6 +235,30 @@ GOOSE_IMPL void TypeCheck::UseLinear(VarDef *vd, const Node *at) {
                       ": every path must leave a linear value held, or consumed"));
 }
 
+GOOSE_IMPL void TypeCheck::CheckLinearConsumeBorrows(VarDef *vd, const char *op, Node *at) {
+    if (!vd || frames.empty() || !frames.back().spec) return;
+    struct OwnScope {
+        TypeCheck &tc;
+        bool saved;
+        OwnScope(TypeCheck &t) : tc(t), saved(t.checkowncall) { tc.checkowncall = true; }
+        ~OwnScope() { tc.checkowncall = saved; }
+    } scope(*this);
+    UsedAfterCache liveness;
+    GrowOnlyShrinkAt(at, op, vd, string(vd->name), nullptr, nullptr, false, &liveness);
+}
+
+GOOSE_IMPL void TypeCheck::CheckLinearPlaceBorrows(const LVal &lv, TypeExpr *t, const char *op, Node *at) {
+    if (frames.empty() || !frames.back().spec) return;
+    UsedAfterCache liveness;
+    auto lt = t ? LoadType(t) : nullptr;
+    for (auto &tgt : ShrinkTargets(lv.AsRoots(), lt, false, true)) {
+        if (!tgt.root) continue;
+        GrowOnlyShrinkAt(at, op, tgt.root, string(tgt.root->name),
+                         tgt.bound ? lt : nullptr, lt, tgt.viaclass, &liveness);
+        NoteShrinkEvent(at, tgt.root, tgt.bound ? lt : nullptr, op, lt);
+    }
+}
+
 // vd's value passes to what `at` hands it to.
 GOOSE_IMPL void TypeCheck::ConsumeVar(VarDef *vd, Node *at) {
     if (!reachable) return;
@@ -259,6 +283,10 @@ GOOSE_IMPL void TypeCheck::ConsumeVar(VarDef *vd, Node *at) {
             UseLinear(vd, at);
     }
     NoteDeferLinear(vd);
+    // Axiom A1: consuming a linear owner while any borrowed reference, `__raw_slice` view,
+    // held operand (including sibling call arguments), holder, or cross-function view into it
+    // is still used is a compile error.
+    if (vd && vd->linear) CheckLinearConsumeBorrows(vd, "consume", at);
     o.state = LS_CONSUMED;
     o.empty = 0;
     o.claim = 0;
@@ -702,6 +730,7 @@ GOOSE_IMPL Val TypeCheck::CheckTake(Call *c, vector<Node *> &args) {
         Error(c, cat("cannot take ", ExprStr(args[0]), " through a non-writable value (const, "
                      "or a read-only instantiation, §9.5): take writes the empty value back"));
     }
+    CheckLinearPlaceBorrows(lv, t, "take", args[0]);
     if (lv.var && IsOptional(lv.var->type)) {
         lv.var->narrowed = nullptr;
         if (auto spec = CurRealFrame().spec; spec && lv.var->ownerspec != spec)
@@ -787,6 +816,9 @@ GOOSE_IMPL Val TypeCheck::CheckReplace(Call *c, vector<Node *> &args) {
         SlotScope ss(*this, true);
         nv = CheckValue(args[1], t);
     }
+    // Check live borrows AFTER evaluating `args[1]` (which runs before the swap at runtime)
+    // and BEFORE adding `nv`'s binding to `lv.var`.
+    CheckLinearPlaceBorrows(lv, t, "replace", args[0]);
     // A variable now points where either value did.
     if (lv.var && IsRefOrSlice(t) && !lv.var->isglobal) AddBinding(lv.var, nv);
     if (lv.var && IsOptional(lv.var->type)) {

@@ -634,30 +634,22 @@ GOOSE_IMPL vector<pair<string, string>> CodeGen::ParamFields(TypeExpr *t, bool p
 // not a global, which the body could name; the body names no variable of an
 // enclosing function; and no C caller can have aliased two arguments.
 GOOSE_IMPL bool CodeGen::SliceRestrict(FnSpec *sp, size_t i) {
-    auto one = [&](FnSpec *s) {
-        auto &ra = s->roots[i];
-        if (!ra.exact || ra.cls <= 0 || ra.depthkey == 0 || ra.unknown) return false;
-        if (s->sf->isextern || s->sf->isexport || !SInfo(s).freevars.empty()) return false;
-        for (size_t j = 0; j < s->roots.size(); j++) {
-            if (j == i) continue;
-            if (j < s->views.size() && s->views[j].cls == ra.cls) return false;
-            if (s->roots[j].cls == ra.cls) {
-                bool distinct_soa_cols = ra.colidx >= 0 && s->roots[j].colidx >= 0 &&
-                                         ra.colidx != s->roots[j].colidx &&
-                                         !ra.byteview && !s->roots[j].byteview;
-                if (!distinct_soa_cols) return false;
-            }
+    // Per-spec `restrict`: MergeSpecs compares full emitted C text (including
+    // parameter qualifiers), so non-aliasing specializations get `__restrict`
+    // without blocking identically-qualified specializations from merging.
+    auto &ra = sp->roots[i];
+    if (!ra.exact || ra.cls <= 0 || ra.depthkey == 0 || ra.unknown) return false;
+    if (sp->sf->isextern || sp->sf->isexport || !SInfo(sp).freevars.empty()) return false;
+    for (size_t j = 0; j < sp->roots.size(); j++) {
+        if (j == i) continue;
+        if (j < sp->views.size() && sp->views[j].cls == ra.cls) return false;
+        if (sp->roots[j].cls == ra.cls) {
+            bool distinct_soa_cols = ra.colidx >= 0 && sp->roots[j].colidx >= 0 &&
+                                     ra.colidx != sp->roots[j].colidx &&
+                                     !ra.byteview && !sp->roots[j].byteview;
+            if (!distinct_soa_cols) return false;
         }
-        return true;
-    };
-    // The specializations of one function whose C is the same but for the qualifier would no
-    // longer merge (MergeSpecs): it is on the parameter of all of them or of none.
-    if (!ro_specsof && specsof.empty())
-        for (auto s : livespecs) specsof[s->sf].push_back(s);
-    const auto &smap = ro_specsof ? *ro_specsof : specsof;
-    if (auto it = smap.find(sp->sf); it != smap.end())
-        for (auto s : it->second)
-            if (!one(s)) return false;
+    }
     return true;
 }
 

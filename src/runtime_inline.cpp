@@ -7276,8 +7276,12 @@ GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes);
 GS_API uint8_t gs_os_huge_write(uint64_t ptr, int64_t cap, int64_t off, sl_u8 src);
 GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst);
 GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes);
+GS_API uint64_t gs_os_shared_page_from_static(sl_u8 s);
+GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path);
 GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
 GS_API void gs_os_shared_page_release(uint64_t h);
+GS_API int64_t gs_os_shared_page_kind(uint64_t h);
+GS_API uint64_t gs_os_shared_page_release_fn(void);
 GS_API uint64_t gs_os_shared_page_ptr(uint64_t h);
 GS_API int64_t gs_os_shared_page_len(uint64_t h);
 GS_API uint64_t gs_os_shared_page_refs(uint64_t h);
@@ -9777,6 +9781,7 @@ R"GSRT(GS_API uint64_t gs_os_mmap_open(sl_u8 path, int64_t *len_out) {
 #else
     if (!GetFileSizeEx(fh, &li)) { CloseHandle(fh); return 0; }
 #endif
+    if (li.QuadPart < 0 || (uint64_t)li.QuadPart > (uint64_t)(SIZE_MAX >> 1)) { CloseHandle(fh); return 0; }
     if (li.QuadPart == 0) {
         CloseHandle(fh);
         if (len_out) *len_out = 0;
@@ -9794,10 +9799,11 @@ R"GSRT(GS_API uint64_t gs_os_mmap_open(sl_u8 path, int64_t *len_out) {
     (void)len_out;
     return 0;
 #else
-    int fd = open(p, O_RDONLY);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) { close(fd); return 0; }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > (uint64_t)(SIZE_MAX >> 1)) { close(fd); return 0; }
     if (st.st_size == 0) {
         close(fd);
         if (len_out) *len_out = 0;
@@ -12124,21 +12130,30 @@ R"GSRT(GS_API uint8_t gs_os_huge_write(uint64_t ptr, int64_t cap, int64_t off, s
 
 )GSRT"
 R"GSRT(GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst) {
-    if (!ptr || off < 0 || cap < 0 || off > cap || dst.len < 0 || dst.len > cap - off) return 0;
+    if (off < 0 || cap < 0 || off > cap || dst.len < 0 || dst.len > cap - off) return 0;
     if (dst.len > 0) {
-        if (!dst.data) return 0;
+        if (!ptr || !dst.data) return 0;
         memcpy(dst.data, (const uint8_t *)(uintptr_t)ptr + off, (size_t)dst.len);
     }
     return 1;
 }
 
 )GSRT"
-R"GSRT(/* Stage 37A-2: Coarse atomic-refcounted immutable slab backing `SharedPage<T>`.
-   Zero per-object Arc overhead, zero `memcpy` on freeze, no `atexit()`. */
-typedef struct {
+R"GSRT(/* Stage 37A-2 / Wave 3A: Unified linear zero-copy slab backing `SharedPage<T>`.
+   32-byte atomic-refcounted descriptor dispatching teardown by backing kind. */
+#define GS_SP_HUGE_ALLOC    0u
+#define GS_SP_MMAP_RO       1u
+#define GS_SP_STATIC_RODATA 2u
+#define GS_SP_IORING_PBUF   3u
+#define GS_SP_GPU_UMA       4u
+
+)GSRT"
+R"GSRT(typedef struct {
     uint64_t ptr;
     int64_t  bytes;
     volatile uint64_t refs;
+    uint32_t kind;
+    uint32_t pad;
 } gs_shared_page;
 
 )GSRT"
@@ -12184,6 +12199,46 @@ GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes) {
     sp->ptr = ptr;
     sp->bytes = bytes;
     sp->refs = 1;
+    sp->kind = GS_SP_HUGE_ALLOC;
+    return (uint64_t)(uintptr_t)sp;
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_shared_page_from_static(sl_u8 s) {
+    if (s.len < 0 || (s.len > 0 && !s.data)) return 0;
+    gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
+    if (!sp) return 0;
+    sp->ptr = s.len > 0 ? (uint64_t)(uintptr_t)s.data : 0;
+    sp->bytes = s.len;
+    sp->refs = 1;
+    sp->kind = GS_SP_STATIC_RODATA;
+    return (uint64_t)(uintptr_t)sp;
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path) {
+    int64_t sz = 0;
+    uint64_t base = gs_os_mmap_open(path, &sz);
+    if (!base) return 0;
+    gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
+    if (!sp) {
+        gs_os_mmap_close(base, sz);
+        return 0;
+    }
+    sp->ptr = (sz > 0 && base != (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel) ? base : 0;
+    sp->bytes = sz;
+    sp->refs = 1;
+    sp->kind = GS_SP_MMAP_RO;
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__)
+    if (sp->ptr && sz > 0) {
+#ifdef MADV_WILLNEED
+        (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_WILLNEED);
+#endif
+#ifdef MADV_HUGEPAGE
+        if (sz >= 2 * 1024 * 1024) (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_HUGEPAGE);
+#endif
+    }
+#endif
     return (uint64_t)(uintptr_t)sp;
 }
 
@@ -12205,9 +12260,30 @@ R"GSRT(GS_API void gs_os_shared_page_release(uint64_t h) {
     if (!h) return;
     gs_shared_page *sp = (gs_shared_page *)(uintptr_t)h;
     if (gs_sp_sub_fetch(&sp->refs, 1) == 0) {
-        gs_os_free_huge(sp->ptr, sp->bytes);
+        switch (sp->kind) {
+            case GS_SP_HUGE_ALLOC:
+                gs_os_free_huge(sp->ptr, sp->bytes);
+                break;
+            case GS_SP_MMAP_RO:
+                gs_os_mmap_close(sp->ptr, sp->bytes);
+                break;
+            case GS_SP_STATIC_RODATA:
+            default:
+                break;
+        }
         free(sp);
     }
+}
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_os_shared_page_kind(uint64_t h) {
+    if (!h) return -1;
+    return (int64_t)((const gs_shared_page *)(uintptr_t)h)->kind;
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_shared_page_release_fn(void) {
+    return (uint64_t)(uintptr_t)&gs_os_shared_page_release;
 }
 
 )GSRT"
