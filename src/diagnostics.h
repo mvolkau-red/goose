@@ -227,7 +227,7 @@ inline void Ast::Classify(Diagnostic &d) const {
         }
     } else if (d.warning && has("unreachable") && has("match")) {
         d.code = "G0005";
-    } else if (has("linear") && (has("not consumed") || has("unconsumed") || has("must be consumed") || has("still live"))) {
+    } else if (has("is still held at") || (has("linear") && (has("not consumed") || has("unconsumed") || has("must be consumed") || has("still live")))) {
         d.code = "G0006";
         d.fixes.push_back({ "compiles", "pass linear value to its consuming destructor on all exit paths", d.where, "" });
     } else if (has("linear") && (has("already") || has("moved") || has("consumed"))) {

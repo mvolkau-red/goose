@@ -1710,10 +1710,82 @@ GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
                           cat(ctr, " < ", hiv), !whole);
             return;
         }
+        // Stage 38A W3: Hoist GS_GROW_CHECK out of simple unconditional counted scalar-push loops
+        // (0% tax vs 2.5x Clang -O2 LICM miss). Strictly requires: no early exit (`return`/`break`/`continue`/
+        // `defer`/`try`/`yield`), unconditional top-level `a.push(...)` (`branch_depth == 0`), scalar-only
+        // body ops, and zero pre-loop C side-effects before eligibility is confirmed.
+        string hoisted_stk;
+        if (reduce == RED_NONE && body) {
+            Call *push_call = nullptr;
+            bool ok_hoist = true;
+            int branch_depth = 0;
+            function<void(Node *)> scan_hoist = [&](Node *x) {
+                if (!ok_hoist || !x) return;
+                if (Is<While>(x) || Is<ForLoop>(x) || Is<LoopExpr>(x) || Is<ArrayLit>(x) ||
+                    Is<StrInterp>(x) || Is<StructLit>(x) || Is<InlineBlock>(x) ||
+                    Is<Return>(x) || Is<Break>(x) || Is<Continue>(x) || Is<Defer>(x) ||
+                    Is<EarlyBlock>(x) || Is<Yield>(x) || Is<FunVal>(x) ||
+                    Is<StructUpdate>(x) || Is<TryExpr>(x)) { ok_hoist = false; return; }
+                if (auto u = Is<Unary>(x); u && u->op == T_BITAND) { ok_hoist = false; return; }
+                if (auto vd = Is<VarDecl>(x)) {
+                    for (auto d0 : vd->defs)
+                        if (d0 && d0->type && !IsIntT(d0->type) && d0->type->kind != TY_FLT && d0->type->kind != TY_BOOL)
+                            { ok_hoist = false; return; }
+                }
+                if (auto a = Is<Assign>(x)) {
+                    if (!a->lval || !a->lval->exprtype ||
+                        (!IsIntT(a->lval->exprtype) && a->lval->exprtype->kind != TY_FLT && a->lval->exprtype->kind != TY_BOOL))
+                        { ok_hoist = false; return; }
+                }
+                if (auto cl = Is<Call>(x)) {
+                    if (cl->builtin == B_PUSH && branch_depth == 0 && !push_call) { push_call = cl; }
+                    else { ok_hoist = false; return; }
+                }
+                auto b_op = Is<Binary>(x);
+                bool is_branch = Is<IfExpr>(x) || Is<MatchExpr>(x) || Is<IsExpr>(x) ||
+                                 (b_op && (b_op->op == T_ANDAND || b_op->op == T_OROR));
+                if (is_branch) branch_depth++;
+                RunChildren(x, scan_hoist);
+                if (is_branch) branch_depth--;
+            };
+            scan_hoist(body);
+            if (ok_hoist && push_call) {
+                auto pan = push_call->ArgNodes();
+                if (pan.size() >= 2) if (auto rid = Is<Ident>(pan[0]); rid && rid->vdef) {
+                    auto vt = rid->vdef->type;
+                    if (vt && vt->kind == TY_REF && vt->ref) vt = vt->ref->sub;
+                    if (vt && vt->kind == TY_ARRAY && vt->arr &&
+                        (vt->arr->akind == A_GROW || vt->arr->akind == A_GROWSHRINK) &&
+                        !IsColsArr(vt)) {
+                        auto et = vt->arr->sub;
+                        int64_t esz = et ? cg.FixedSize(et) : 0;
+                        if (esz > 0 && (IsIntT(et) || et->kind == TY_FLT || et->kind == TY_BOOL)) {
+                            auto lv = cg.VarLoc(rid->vdef);
+                            if (lv.t && lv.t->kind == TY_REF) {
+                                if (lv.aliaspath || lv.t->ref->lenstorage >= 0) lv.stk.clear();
+                                else cg.DerefLoc(lv);
+                            }
+                            if (!lv.stk.empty() && !cg.hoisted_grow_stks.count(lv.stk)) {
+                                hoisted_stk = lv.stk;
+                                cg.L("#if GS_GROW_CHECK");
+                                cg.L("if (", hiv, " > ", lov, ") {");
+                                cg.ind++;
+                                cg.ReserveMul(hoisted_stk, cat("((uint64_t)", hiv, " - (uint64_t)", lov, ")"), esz);
+                                cg.ind--;
+                                cg.L("}");
+                                cg.L("#endif");
+                                cg.hoisted_grow_stks.insert(hoisted_stk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (simd || cg.IterationsIndependent(this)) cg.loophint = "GS_IVDEP";
         cg.GenLoopBody(bind, body, d,
             cat("for (", ict, " ", ctr, " = ", lov, "; ", ctr, " < ", hiv, "; ", step, ") {"),
             nullptr, 0, { vdef, idxdef });
+        if (!hoisted_stk.empty()) cg.hoisted_grow_stks.erase(hoisted_stk);
         return;
     }
     // Arrays and slices. The length re-reads each iteration (growth during

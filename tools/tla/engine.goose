@@ -47,6 +47,12 @@ var chk_ver: i64 = 0;
 var raw_slot: bool[>..] = [];
 var sometimes_count: i64 = 0;    // number of `\* @sometimes` reachability predicates (<= 64)
 var sometimes_hit: u64 = 0;      // bit i set once sometimes predicate i held in any visited state
+var track_post_fault: bool = false;
+var action_is_fault: bool[>..] = [];
+var state_post_fault: u8[>..] = [];
+var pf_edge_src: i64[>..] = [];
+var pf_edge_dst: i64[>..] = [];
+var sometimes_post_fault_hit: u64 = 0;
 var trace_mode = false;
 var trace_collect: i64[>..] = [];      // collected successor slot rows during trace v2
 var trace_collect_act: i64[>..] = [];  // action id for each collected successor
@@ -674,7 +680,7 @@ recursive fn emit() {
     }
     let rec_graph = live_need_graph();
     // shortcut: up to 15 sibling successors of the same state may increment `wgen` before a mid-batch violation breaks in `flush_emit_batch()`.
-    if !rec_graph && !use_exact && !initmode && !por_mode && wseen.len >= 4096 {
+    if !rec_graph && !use_exact && !initmode && !por_mode && !track_post_fault && wseen.len >= 4096 {
         let need_sl = EMIT_BATCH * nv;
         if eb_slots.len < need_sl { eb_slots.resize(need_sl, 0); }
         let slot = ((((fp >> 32) * (wseen.len as! u64)) >> 32)) as! i64;
@@ -713,7 +719,20 @@ recursive fn emit() {
             for w in 0..live_ap_words { s_ap_bits.push(last_apbits[w]); }
             pack_push(nxt);
             parent.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
+            if track_post_fault {
+                let pf_rg: u8 = if (cur_index >= 0 && cur_index < state_post_fault.len && state_post_fault[cur_index] != 0) ||
+                                   (cur_action_id >= 0 && cur_action_id < action_is_fault.len && action_is_fault[cur_action_id]) { 1 } else { 0 };
+                state_post_fault.push(pf_rg);
+            }
             nstates += 1;
+        }
+        if track_post_fault && cur_index >= 0 && dst_idx >= 0 {
+            pf_edge_src.push(cur_index);
+            pf_edge_dst.push(dst_idx);
+            if cur_action_id >= 0 && cur_action_id < action_is_fault.len && action_is_fault[cur_action_id] &&
+               dst_idx < state_post_fault.len {
+                state_post_fault[dst_idx] = 1;
+            }
         }
         if cur_index >= 0 {
             e_src.push(cur_index as! u32);
@@ -727,6 +746,14 @@ recursive fn emit() {
     if use_exact {
         if !is_worker {
             new_here = !exact_probe_or_add(stab, stab_n, fp, nxt, -1);
+            if track_post_fault && !new_here && cur_index >= 0 && exact_last_idx >= 0 {
+                pf_edge_src.push(cur_index);
+                pf_edge_dst.push(exact_last_idx);
+                if cur_action_id >= 0 && cur_action_id < action_is_fault.len && action_is_fault[cur_action_id] &&
+                   exact_last_idx < state_post_fault.len {
+                    state_post_fault[exact_last_idx] = 1;
+                }
+            }
         } else {
             new_here = true;   // main thread performs exact deduplication in drain()
         }
@@ -1043,7 +1070,18 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
         i += extra_ap;
         let fp = if !remapped { fp_lo | (fp_hi << 32) } else { state_fp(nxt) };
         if use_exact {
-            if exact_probe_or_add(stab, stab_n, fp, nxt, nstates) { continue; }
+            if exact_probe_or_add(stab, stab_n, fp, nxt, nstates) {
+                if track_post_fault && exact_last_idx >= 0 && exact_last_idx < state_post_fault.len {
+                    if par != 4294967295 {
+                        pf_edge_src.push(par as i64);
+                        pf_edge_dst.push(exact_last_idx);
+                    }
+                    let pf_old: u8 = if (par != 4294967295 && (par as i64) < state_post_fault.len && state_post_fault[par as i64] != 0) ||
+                                        (act_id >= 0 && act_id < action_is_fault.len && action_is_fault[act_id]) { 1 } else { 0 };
+                    if pf_old != 0 { state_post_fault[exact_last_idx] = 1; }
+                }
+                continue;
+            }
         } else if !(wseen_all && !remapped && !por_mode) {
             if fps_add(stab, stab_n, fp) { continue; }
         }
@@ -1063,6 +1101,11 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
         }
         pack_push(nxt);
         parent.push(par);
+        if track_post_fault {
+            let pf_new: u8 = if (par != 4294967295 && (par as i64) < state_post_fault.len && state_post_fault[par as i64] != 0) ||
+                                (act_id >= 0 && act_id < action_is_fault.len && action_is_fault[act_id]) { 1 } else { 0 };
+            state_post_fault.push(pf_new);
+        }
         nstates += 1;
     }
 }
@@ -1790,12 +1833,12 @@ fn search(workers_asked: i64) {
         act_firings.clear(); act_firings.resize(na, 0);
         act_distinct.clear(); act_distinct.resize(na, 0);
     }
-    let workers = if rec_graph || por_mode || coverage_mode || TARGET_OS == "wasi" { 0 } else { workers_asked };
+    let workers = if rec_graph || por_mode || coverage_mode || track_post_fault || TARGET_OS == "wasi" { 0 } else { workers_asked };
     if workers > 0 || use_exact || por_mode { wseen_all = false; }
     pack_init();
     var all_raw = raw_slot.len >= nv && nv > 0;
     for s in 0..nv { if all_raw && !raw_slot[s] { all_raw = false; } }
-    let use_sharded = workers > 1 && !rec_graph && !por_mode && !coverage_mode && !trace_mode && emit_test_path.len == 0 && all_raw;
+    let use_sharded = workers > 1 && !rec_graph && !por_mode && !coverage_mode && !track_post_fault && !trace_mode && emit_test_path.len == 0 && all_raw;
     // Spawn persistent level-BFS workers BEFORE `hook_init()` populates `sts`/`parent`/`stab`/`wout`
     // so workers do not inherit 8x deep copies of 1M+ initial states (post-spawn values sync via ValDelta).
     worker_ids.clear();
@@ -1817,6 +1860,7 @@ fn search(workers_asked: i64) {
     }
     initmode = true;
     cur_index = -1;
+    cur_action_id = -1;
     hook_init();
     initmode = false;
     generated += wgen;

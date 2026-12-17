@@ -70,6 +70,8 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     prover->bce = bce;
     prover->bounds_mode = cfg.z3bounds;
     prover->pure = &purity;
+    prover->spec_audit = (cfg.verdict_mode == "audit" || cfg.verdict_mode == "full");
+    prover->collect_claims = (cfg.verdict_mode == "claims" || cfg.verdict_mode == "full");
     if (cfg.mutate) prover->Mutate();
     prover->Run();
     return prover->FinishAndReport(bce, cfg);
@@ -85,6 +87,44 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
 }
 
 #ifdef GOOSE_Z3
+// Stage 38A: Single shared Z3 unsat-core extractor (`core.minimize=true`, 0 ms when unused).
+static bool Z3ExtractUnsatCore(Z3_context ctx, unsigned rlimit,
+                               const vector<Z3_ast> &assertions,
+                               vector<unsigned> &core_indices) {
+    core_indices.clear();
+    if (assertions.empty()) return false;
+    auto s = Z3_mk_solver(ctx);
+    Z3_solver_inc_ref(ctx, s);
+    auto p = Z3_mk_params(ctx);
+    Z3_params_inc_ref(ctx, p);
+    if (rlimit > 0) Z3_params_set_uint(ctx, p, Z3_mk_string_symbol(ctx, "rlimit"), rlimit);
+    Z3_params_set_uint(ctx, p, Z3_mk_string_symbol(ctx, "timeout"), 5000);
+    Z3_params_set_bool(ctx, p, Z3_mk_string_symbol(ctx, "core.minimize"), true);
+    Z3_solver_set_params(ctx, s, p);
+    auto bsort = Z3_mk_bool_sort(ctx);
+    unordered_map<Z3_ast, unsigned> lit_to_idx;
+    for (unsigned i = 0; i < assertions.size(); i++) {
+        auto lit = Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, cat("__uc_", i).c_str()), bsort);
+        lit_to_idx[lit] = i;
+        Z3_solver_assert_and_track(ctx, s, assertions[i], lit);
+    }
+    bool is_unsat = (Z3_solver_check(ctx, s) == Z3_L_FALSE);
+    if (is_unsat) {
+        auto core = Z3_solver_get_unsat_core(ctx, s);
+        Z3_ast_vector_inc_ref(ctx, core);
+        unsigned n = Z3_ast_vector_size(ctx, core);
+        for (unsigned j = 0; j < n; j++) {
+            auto a = Z3_ast_vector_get(ctx, core, j);
+            if (auto it = lit_to_idx.find(a); it != lit_to_idx.end()) core_indices.push_back(it->second);
+        }
+        Z3_ast_vector_dec_ref(ctx, core);
+        std::sort(core_indices.begin(), core_indices.end());
+    }
+    Z3_params_dec_ref(ctx, p);
+    Z3_solver_dec_ref(ctx, s);
+    return is_unsat;
+}
+
 static bool RunSpacerChc(const char *src_or_path, bool is_file, unsigned rlimit,
                          vector<Z3_lbool> &out_res, bool log_unknown) {
     out_res.clear();
@@ -405,6 +445,8 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
         bool cti_checked_all_bmc = true;
         string cti_diff;
         vector<Z3_ast> cti_s0_vals;   // nullptr for non-scalar / don't-care vars
+        bool tautology = false;
+        string subsumed_by;
     };
     vector<InvResult> results(ni);
     for (size_t i = 0; i < ni; i++) { results[i].idx = invs[i].idx; results[i].name = invs[i].name; }
@@ -603,6 +645,75 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
         }
     }
 
+    // Stage 38A: Unbounded Z3 spec-audit on Init (unsat-core) + Invariants (tautology & TypeOK/pairwise subsumption).
+    vector<unsigned> init_unsat_core;
+    {
+        auto audit_slv = Z3_mk_solver(ctx);
+        Z3_solver_inc_ref(ctx, audit_slv);
+        Z3_solver_set_params(ctx, audit_slv, slv_params);
+        Z3_ast init0 = inst1(init_ast, 0);
+        Z3_solver_push(ctx, audit_slv);
+        Z3_solver_assert(ctx, audit_slv, init0);
+        if (Z3_solver_check(ctx, audit_slv) == Z3_L_FALSE) {
+            vector<Z3_ast> conjs;
+            function<void(Z3_ast)> flatten_and = [&](Z3_ast a) {
+                if (Z3_get_ast_kind(ctx, a) == Z3_APP_AST) {
+                    auto app = Z3_to_app(ctx, a);
+                    if (Z3_get_decl_kind(ctx, Z3_get_app_decl(ctx, app)) == Z3_OP_AND) {
+                        unsigned na = Z3_get_app_num_args(ctx, app);
+                        for (unsigned ai = 0; ai < na; ai++) flatten_and(Z3_get_app_arg(ctx, app, ai));
+                        return;
+                    }
+                }
+                conjs.push_back(a);
+            };
+            flatten_and(init0);
+            if (conjs.empty()) conjs.push_back(init0);
+            Z3ExtractUnsatCore(ctx, rlimit, conjs, init_unsat_core);
+        }
+        Z3_solver_pop(ctx, audit_slv, 1);
+
+        vector<Z3_ast> inv0(ni);
+        vector<bool> inv_sat(ni, false);
+        for (size_t i = 0; i < ni; i++) inv0[i] = inst1(inv_asts[i], 0);
+        for (size_t i = 0; i < ni; i++) {
+            Z3_solver_push(ctx, audit_slv);
+            Z3_solver_assert(ctx, audit_slv, Z3_mk_not(ctx, inv0[i]));
+            if (Z3_solver_check(ctx, audit_slv) == Z3_L_FALSE) results[i].tautology = true;
+            Z3_solver_pop(ctx, audit_slv, 1);
+            if (!results[i].tautology) {
+                Z3_solver_push(ctx, audit_slv);
+                Z3_solver_assert(ctx, audit_slv, inv0[i]);
+                if (Z3_solver_check(ctx, audit_slv) == Z3_L_TRUE) inv_sat[i] = true;
+                Z3_solver_pop(ctx, audit_slv, 1);
+            }
+        }
+        // Check TypeOK subsumption first, then pairwise subsumption (capped at ni <= 16 for O(1) latency).
+        // Skip unsatisfiable invariants (`!inv_sat[j]`) so a broken invariant cannot falsely subsume valid ones.
+        size_t typeok_idx = ni;
+        for (size_t j = 0; j < ni; j++)
+            if (invs[j].name == "TypeOK") { typeok_idx = j; break; }
+        for (size_t i = 0; i < ni; i++) {
+            if (results[i].tautology) continue;
+            auto check_sub = [&](size_t j) -> bool {
+                if (j == i || j >= ni || results[j].tautology || !inv_sat[j]) return false;
+                Z3_solver_push(ctx, audit_slv);
+                Z3_solver_assert(ctx, audit_slv, inv0[j]);
+                Z3_solver_assert(ctx, audit_slv, Z3_mk_not(ctx, inv0[i]));
+                bool sub = (Z3_solver_check(ctx, audit_slv) == Z3_L_FALSE);
+                Z3_solver_pop(ctx, audit_slv, 1);
+                if (sub) { results[i].subsumed_by = invs[j].name; return true; }
+                return false;
+            };
+            if (typeok_idx < ni && check_sub(typeok_idx)) continue;
+            if (ni <= 16) {
+                for (size_t j = 0; j < ni; j++)
+                    if (j != typeok_idx && check_sub(j)) break;
+            }
+        }
+        Z3_solver_dec_ref(ctx, audit_slv);
+    }
+
     Z3_solver_dec_ref(ctx, step_slv);
     Z3_solver_dec_ref(ctx, bmc_slv);
     Z3_ast_vector_dec_ref(ctx, parsed);
@@ -681,10 +792,28 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
     string spec_q = JsonQ(spec_name);
     bool pass = (ok == results.size() && bad == 0 && unk == 0);
     if (format == "json") {
-        fprintf(dst, "{\"verdict\":\"%s\",\"tool\":\"tla-prove\",\"spec\":%s,"
-                     "\"proved\":%u,\"total\":%zu,\"unsafe\":%u,\"unknown\":%u,\"mask\":%llu,\"items\":[",
+        fprintf(dst, "{\"verdict\":\"%s\",\"tool\":\"tla-prove\",\"spec\":%s,\"z3_unbounded\":true,"
+                     "\"proved\":%u,\"total\":%zu,\"unsafe\":%u,\"unknown\":%u,\"mask\":%llu,"
+                     "\"init_unsat_core\":[",
                 pass ? "PASS" : "FAIL", spec_q.c_str(),
                 ok, results.size(), bad, unk, (unsigned long long)mask);
+        for (size_t i = 0; i < init_unsat_core.size(); i++)
+            fprintf(dst, "%s%u", i == 0 ? "" : ",", init_unsat_core[i]);
+        fprintf(dst, "],\"tautologies\":[");
+        bool tf = true;
+        for (auto &r : results) {
+            if (!r.tautology) continue;
+            fprintf(dst, "%s%s", tf ? "" : ",", JsonQ(r.name).c_str());
+            tf = false;
+        }
+        fprintf(dst, "],\"subsumed\":[");
+        bool sf = true;
+        for (auto &r : results) {
+            if (r.subsumed_by.empty()) continue;
+            fprintf(dst, "%s{\"inv\":%s,\"by\":%s}", sf ? "" : ",", JsonQ(r.name).c_str(), JsonQ(r.subsumed_by).c_str());
+            sf = false;
+        }
+        fprintf(dst, "],\"items\":[");
         for (size_t i = 0; i < results.size(); i++) {
             const char *st, *rule, *lvl;
             desc_of(results[i], st, rule, lvl);

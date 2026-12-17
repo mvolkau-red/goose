@@ -137,6 +137,7 @@ struct BCE {
     map<pair<int, int>, pair<int, int>> lineout;   // (file, line) -> (elided, kept).
     vector<BceHotCheck> hotchecks;
     set<const Node *> hotnodes;
+    vector<BceClaim> *claims = nullptr;
     void NoteKeptCheck(const Node *n, Line l, const char *kind) {
         hotchecks.push_back({ l.fileidx, l.line, loopdepth, kind });
         if (loopdepth >= 1 && n) hotnodes.insert(n);
@@ -881,6 +882,7 @@ struct BCE {
         auto d = Dist(l, r);
         return d != INF && d <= c;
     }
+    void RecordClaim(const char *kind, Line l, const vector<tuple<Base, Base, int64_t>> &qs, Node *cond = nullptr);
 
     // The smallest c for which `l <= r + c` is provable, INF when nothing is.
     int64_t Dist(Base l, Base r) {
@@ -3124,7 +3126,7 @@ struct BCE {
         if (mode == M_JUDGE) {
             idxtotal++;
             auto ok = proven();
-            if (ok) { ix->nobc = true; idxelided++; }
+            if (ok) { ix->nobc = true; idxelided++; if (claims) RecordClaim("index", ix->line, {{Zero(), it.b, it.off}, {it.b, lent.b, SatSub(SatSub(lent.off, it.off), 1)}}); }
             RecordLine(ix->line, ok);
             if (!ok) {
                 NoteKeptCheck(ix, ix->line, "index");
@@ -3161,7 +3163,7 @@ struct BCE {
         if (mode == M_JUDGE) {
             idxtotal++;
             auto ok = proven();
-            if (ok) { ac->nobc = true; idxelided++; }
+            if (ok) { ac->nobc = true; idxelided++; if (claims) RecordClaim("index_cast", ac->line, {{Zero(), xt.b, xt.off}, {xt.b, lent.b, SatAdd(SatSub(lent.off, xt.off), slack)}}); }
             RecordLine(ac->line, ok);
             if (!ok) KeptInCheckfree(ac->line, KeptWhy(ac->child, nullptr, xt, lent, slack, t));
         }
@@ -3346,7 +3348,7 @@ struct BCE {
                   Query(Zero(), lot.b, lot.off) &&
                   Query(lot.b, hit.b, SatSub(hit.off, lot.off)) &&
                   Query(hit.b, lent.b, SatSub(lent.off, hit.off));
-        if (ok) { se->nobc = true; slelided++; }
+        if (ok) { se->nobc = true; slelided++; if (claims) RecordClaim("slice", se->line, {{Zero(), lot.b, lot.off}, {lot.b, hit.b, SatSub(hit.off, lot.off)}, {hit.b, lent.b, SatSub(lent.off, hit.off)}}); }
         RecordLine(se->line, ok);
         if (!ok) {
             NoteKeptCheck(se, se->line, "slice");
@@ -4815,8 +4817,10 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                 // put the length at one or more, that check cannot fire.
                 auto lt = b.mode == BCE::M_KILLS || !rn ? BCE::Term {} : b.LenTermOf(rn);
                 if (b.mode == BCE::M_JUDGE && lt.ok &&
-                    b.Query(BCE::Zero(), lt.b, BCE::SatSub(lt.off, 1)))
+                    b.Query(BCE::Zero(), lt.b, BCE::SatSub(lt.off, 1))) {
                     nobc = true;
+                    if (b.claims) b.RecordClaim("pop", line, {{BCE::Zero(), lt.b, BCE::SatSub(lt.off, 1)}});
+                }
                 else if (b.mode == BCE::M_JUDGE && !nobc)
                     b.NoteKeptCheck(this, line, "pop");
                 b.GrowShrinkKill(rn, -1, -1);
@@ -4834,8 +4838,10 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                 auto nt = fresh ? b.TermOf(arg0) : BCE::Term {};
                 if (b.mode == BCE::M_JUDGE && lt.ok && nt.ok &&
                     b.Query(BCE::Zero(), nt.b, nt.off) &&
-                    b.Query(nt.b, lt.b, BCE::SatSub(lt.off, nt.off)))
+                    b.Query(nt.b, lt.b, BCE::SatSub(lt.off, nt.off))) {
                     nobc = true;
+                    if (b.claims) b.RecordClaim("pop_n", line, {{BCE::Zero(), nt.b, nt.off}, {nt.b, lt.b, BCE::SatSub(lt.off, nt.off)}});
+                }
                 else if (b.mode == BCE::M_JUDGE && !nobc)
                     b.NoteKeptCheck(this, line, "pop_n");
                 auto k = nt.ok && nt.b.kind == BCE::BK_ZERO && nt.off >= 0 ? nt.off : -1;
@@ -4869,6 +4875,7 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                     if (b.mode == BCE::M_JUDGE && ok) {
                         nobc = true;
                         b.assertelided++;
+                        if (b.claims) b.RecordClaim("assert", line, {}, cond);
                     }
                     b.CondFacts(cond, true);
                 } else if (b.probing) {
@@ -4914,7 +4921,7 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
             if (!ok) b.probefail = true;
         } else {
             b.idxtotal++;
-            if (ok) { nobc = true; b.idxelided++; }
+            if (ok) { nobc = true; b.idxelided++; if (b.claims) b.RecordClaim("gpu_atomic", line, {{BCE::Zero(), it.b, it.off}, {it.b, lent.b, BCE::SatSub(BCE::SatSub(lent.off, it.off), 1)}}); }
             else b.NoteKeptCheck(this, line, "index");
         }
     }
@@ -4956,6 +4963,7 @@ GOOSE_IMPL bool IfExpr::BceWalk(BCE &b) {
         b.PureCond(cond) && b.ProvenCond(cond, true)) {
         nobc = true;
         b.assertelided++;
+        if (b.claims) b.RecordClaim("requires", line, {}, cond);
         b.CondFacts(cond, true);
         return true;
     }

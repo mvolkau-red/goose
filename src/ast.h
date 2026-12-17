@@ -1504,6 +1504,8 @@ NODE(Call)
     // pop: the array is provably non-empty here (bce.h); codegen omits the
     // emptiness check.
     bool nobc = false;
+    // Lowered from a `requires`/`ensures`/`invariant` contract check (`abort(...)`).
+    bool from_contract = false;
     TypeExpr *qtype = nullptr;  // qlimit<T>: T, which names the queue (§11.2).
     const string *shaderblob = nullptr;  // embed_shader's compiled blob or embed_file's bytes, in Ast::shaders.
     // A call of a coroutine from a coroutine's body (coroutines.md 4.4), as

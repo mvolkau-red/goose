@@ -25,6 +25,10 @@ void RunAuditReport(Ast &ast, FILE *msgs, const string &format) {
     AuditReport(ast, msgs, format);
 }
 
+string RunAuditReportJson(Ast &ast) {
+    return AuditReportJson(ast);
+}
+
 void RunAuditPolicy(Ast &ast, const string &policy_path, const Purity *purity,
                     const AuditSnapshot *snap) {
     AuditCheckPolicy(ast, policy_path, purity, snap);

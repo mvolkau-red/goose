@@ -1,23 +1,26 @@
-// Stage 36B Track 2 + Stage 37A Track 4: 7-Oracle Differential Compiler-Law Fuzzer.
-// Deterministically generates programs across 5 targeted bug-class families:
+// Stage 36B Track 2 + Stage 37A Track 4 + Stage 38A V2/V3/V4: 9-Oracle Differential Compiler-Law Fuzzer.
+// Deterministically generates programs across 6 targeted bug-class families:
 //   [0] `#554` multi-return + inlining + narrow `u8`/`u16` widening + Z3 contracts
 //   [1] recursive call-cycle & container reference stores (aliasing/provenance)
 //   [2] `linear` + `defer` + `replace` + move + early return ownership
 //   [3] `coro fn` generators + growing arrays + sub-slices + guarded `match`
 //   [4] wrapping `u64` bitwise masks + Euclidean signed `%` + `select` + `par for reduce(+)` + Z3
+//   [5] Stage 38A V2: `vsimd` FMA (`fma_f32x8`) + `i16x16`/`i8x32` widening/dot + WASM `v128` bit-exact parity
 //
-// Runs EVERY generated program through all 7 soundness oracles:
+// Runs EVERY generated program through all 9 soundness oracles:
 //   (1) TinyCC JIT (`goose run --no-cache`)
 //   (2) `--profile checked` (debug overflow + runtime checks)
 //   (3) `-O2 --no-bce --contracts=check` (un-elided bounds & runtime contracts)
 //   (4) `--release` (optimized native AOT)
 //   (5) `--release --lto=thin` (ThinLTO cross-unit native AOT)
-//   (6) Z3 `--verdict --format=json` cross-check (`PASS` + runtime abort in checked/check = P0 prover bug!)
+//   (6) Z3 + BCE `--verdict=claims --format=json` cross-check + Stage 38A V3 `tools/verify_claims.goose`!
 //   (7) WebAssembly (`--release --target wasm32-wasi` + `wasm64-wasi` when toolchain provides libc) via wasmtime/node:wasi
+//   (8) Stage 38A V2: `-O2 -DGS_GROW_CHECK=1` pre-write stack-growth guard parity
+//   (9) Stage 38A V4: TinyCC `@expect` comptime vs `--release` AOT parity oracle (embedded in families 0/4/5)
 //
 // Usage:
 //   goose run test/compiler_laws_fuzz.goose -- [<goose_exe>] [cases]
-//       [--seed <u64>] [--family <0..4>] [--keep-fail <dir>] [--check-file <path>]
+//       [--seed <u64>] [--family <0..5>] [--keep-fail <dir>] [--check-file <path>]
 import std;
 import os;
 import proc;
@@ -258,13 +261,61 @@ fn gen_family_u64_par(seed: u64, out: u8[>..]&) {
     out.append("    }\n}\n");
 }
 
+// Family 5 (Stage 38A V2 + V4): `vsimd` FMA + `i16x16`/`i8x32` widening/dot + `@expect` TinyCC vs `--release` AOT parity.
+fn gen_family_vsimd_expect(seed: u64, out: u8[>..]&) {
+    var r = seed;
+    let s0 = ((rng_next(r) % 50) as! i64) + 1;
+    let s1 = ((rng_next(r) % 40) as! i64) + 3;
+    let bias = ((rng_next(r) % 12) as! i64) + 1;
+
+    out.clear();
+    format(out, "// Family 5 (vsimd FMA + i16x16/i8x32 + @expect TinyCC vs AOT parity) seed=", seed, "\n");
+    out.append("import std, vsimd;\n\n");
+    out.append("pure fn scalar_expect_kernel(a: i64, b: i64) -> i64\n");
+    out.append("    requires b > 0 && b <= 64 && a >= -10000 && a <= 10000\n");
+    out.append("    ensures result >= 0\n");
+    out.append("{\n    let m = a % b;\n    return m * m + (a & 15);\n}\n\n");
+    format(out, "@expect(scalar_expect_kernel(", -s0 * 7 - bias, ", ", s1, ") == ",
+           ((-s0 * 7 - bias) % s1) * ((-s0 * 7 - bias) % s1) + ((-s0 * 7 - bias) & 15), ")\n");
+    out.append("simd fn eval_i16_dot(a: vsimd::u8x16, b: vsimd::u8x16) -> i32 {\n");
+    out.append("    let wa = vsimd::cvtepi8_i16x16(a);\n");
+    out.append("    let wb = vsimd::cvtepi8_i16x16(b);\n");
+    out.append("    let sum = vsimd::add_i16x16(wa, wb);\n");
+    out.append("    return vsimd::hsum_i16x16(sum);\n");
+    out.append("}\n\n");
+    out.append("simd fn eval_fma_f32(a: vsimd::f32x8, b: vsimd::f32x8, c: vsimd::f32x8) -> i64 {\n");
+    out.append("    let r = vsimd::fma_f32x8(a, b, c);\n");
+    out.append("    var acc: i64 = 0;\n");
+    out.append("    for i in 0..8 { acc += (r.v[i] * 16.0) as! i64; }\n");
+    out.append("    return acc;\n");
+    out.append("}\n\n");
+    out.append("fn main() {\n");
+    out.append("    var u1 = vsimd::u8x16 { v: [0; 16] };\n");
+    out.append("    var u2 = vsimd::u8x16 { v: [0; 16] };\n");
+    format(out, "    for i in 0..16 { u1.v[i] = ((i * ", s0, " + ", bias, ") & 255) as! u8; u2.v[i] = ((i * ", s1, " + 129) & 255) as! u8; }\n");
+    out.append("    let d1 = eval_i16_dot(u1, u2);\n");
+    out.append("    var ua = vsimd::u8x32 { v: [0; 32] };\n");
+    out.append("    var ib = vsimd::u8x32 { v: [0; 32] };\n");
+    format(out, "    for i in 0..32 { ua.v[i] = ((i * ", s0, " + 7) & 255) as! u8; ib.v[i] = ((i * ", s1, " + 131) & 255) as! u8; }\n");
+    out.append("    let mub = vsimd::maddubs_u8_i8(ua, ib);\n");
+    out.append("    let sgn = vsimd::sign_i8x32(ua, ib);\n");
+    format(out, "    var fa = vsimd::f32x8 { v: [", (s0 % 7) + 1, ".0, 1.0, 1.5, 2.0, -0.5, -1.0, 2.5, 3.0] };\n");
+    format(out, "    var fb = vsimd::f32x8 { v: [2.0, ", (s1 % 5) + 1, ".0, 4.0, 1.5, 2.0, 3.0, 0.5, 1.0] };\n");
+    format(out, "    var fc = vsimd::f32x8 { v: [1.0, 2.0, 0.5, -1.0, 4.0, 5.0, 0.25, ", (bias % 4) + 1, ".0] };\n");
+    out.append("    let ff = eval_fma_f32(fa, fb, fc);\n");
+    format(out, "    let ex = scalar_expect_kernel(", -s0 * 7 - bias, ", ", s1, ");\n");
+    out.append("    print(d1, \":\", mub.v[0], \":\", sgn.v[3], \":\", ff, \":\", ex);\n");
+    out.append("}\n");
+}
+
 fn gen_program(family: i64, seed: u64, out: u8[>..]&) {
-    let f = family % 5;
+    let f = family % 6;
     if f == 0 { gen_family_multiret(seed, out); return; }
     if f == 1 { gen_family_cycle_stores(seed, out); return; }
     if f == 2 { gen_family_linear_defer(seed, out); return; }
     if f == 3 { gen_family_coro_grow(seed, out); return; }
-    gen_family_u64_par(seed, out);
+    if f == 4 { gen_family_u64_par(seed, out); return; }
+    gen_family_vsimd_expect(seed, out);
 }
 
 fn bin_ext() -> const u8[:] {
@@ -294,10 +345,10 @@ fn run_wasm_file(runner: i64, wasm_path: const u8[:], out: u8[>..]&, err: u8[>..
     return proc::run_args(["node", "--no-warnings", "--input-type=module", "-e", js, "--", wasm_path], out, err);
 }
 
-// Returns: 0 = all active oracles (1..6 + Oracle 7 WASM when toolchain available) passed,
+// Returns: 0 = all active oracles (1..8 + V3 verify_claims + V4 @expect parity) passed,
 // 1 = genuine soundness failure, 3 = uniform front-end syntax/type error.
 fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:],
-                   wasm_runner: i64, diag_out: u8[>..]&) -> i64 {
+                   wasm_runner: i64, verify_claims_bin: const u8[:], diag_out: u8[>..]&) -> i64 {
     diag_out.clear();
     let ext = bin_ext();
 
@@ -350,12 +401,41 @@ fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:
     var err_lto: u8[>..] = [];
     let c_lto = if b_lto == 0 { proc::run_args([blto_s], out_lto, err_lto) } else { b_lto };
 
-    // Oracle 6: Z3 `--verdict --format=json` cross-check
+    // Oracle 6 + Stage 38A V3: Z3+BCE `--verdict=claims --format=json` + independent `verify_claims.goose`!
     var out_v: u8[>..] = [];
     var err_v: u8[>..] = [];
-    let c_ver = proc::run_args([goose_s, "check", "--verdict", "--format=json", fpath], out_v, err_v);
-    let z3_pass = c_ver == 0 && (test::contains(err_v, "\"verdict\":\"PASS\"") || test::contains(out_v, "\"verdict\":\"PASS\""));
-    let z3_fail = test::contains(err_v, "\"verdict\":\"FAIL\"") || test::contains(out_v, "\"verdict\":\"FAIL\"");
+    let c_ver = proc::run_args([goose_s, "check", "--verdict=claims", "--format=json", fpath], out_v, err_v);
+    var ver_all: u8[>..] = [];
+    ver_all.append(out_v[..]);
+    ver_all.append(err_v[..]);
+    let z3_pass = c_ver == 0 && test::contains(ver_all[..], "\"verdict\":\"PASS\"");
+    let z3_fail = test::contains(ver_all[..], "\"verdict\":\"FAIL\"");
+    var claims_ok = true;
+    var claims_diag: u8[>..] = [];
+    if z3_pass && verify_claims_bin.len > 0 {
+        var man_path: u8[>..] = [];
+        fs::join(man_path, tmp_dir, "oracle_verdict_claims.json");
+        let _ = write_file(man_path[..], ver_all[..]);
+        var vc_out: u8[>..] = [];
+        var vc_err: u8[>..] = [];
+        let c_vc = proc::run_args([verify_claims_bin, man_path[..]], vc_out, vc_err);
+        if c_vc != 0 {
+            claims_ok = false;
+            format(claims_diag, " verify_claims_rc=", c_vc, " ", vc_out[..], " ", vc_err[..]);
+        }
+    }
+
+    // Oracle 8 (Stage 38A V2): `-O2 -DGS_GROW_CHECK=1` pre-write stack-growth guard parity!
+    var bin_gc: u8[>..] = [];
+    fs::join(bin_gc, tmp_dir, str("oracle_growchk", ext));
+    let bgc_s: const u8[:] = bin_gc;
+    var bo_gc: u8[>..] = [];
+    var be_gc: u8[>..] = [];
+    let b_gc = proc::run_args([goose_s, "build", "--standalone", "-O2", "-DGS_GROW_CHECK=1", fpath, "-o", bgc_s], bo_gc, be_gc);
+    var out_gc: u8[>..] = [];
+    var err_gc: u8[>..] = [];
+    let c_gc = if b_gc == 0 { proc::run_args([bgc_s], out_gc, err_gc) } else { b_gc };
+    let grow_ok = b_gc == 0 && c_gc == 0 && out_gc == out_jit;
 
     // Oracle 7: WebAssembly (`wasm32-wasi` + `wasm64-wasi` on wasmtime) bit-exact parity vs native
     var wasm_ok = true;
@@ -405,9 +485,9 @@ fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:
     let exec_ok = c_jit == 0 && b_chk == 0 && c_chk == 0 && b_nb == 0 && c_nb == 0 &&
                   b_rel == 0 && c_rel == 0 && b_lto == 0 && c_lto == 0 &&
                   out_jit == out_chk && out_chk == out_nb && out_nb == out_rel && out_rel == out_lto &&
-                  wasm_ok;
+                  wasm_ok && grow_ok;
     let prover_bug = z3_pass && ((b_chk == 0 && c_chk != 0) || (b_nb == 0 && c_nb != 0));
-    if exec_ok && z3_pass && !prover_bug { return 0; }
+    if exec_ok && z3_pass && claims_ok && !prover_bug { return 0; }
 
     let all_compile_failed = c_jit != 0 && b_chk != 0 && b_nb != 0 && b_rel != 0 && b_lto != 0 &&
                              !z3_pass && !z3_fail;
@@ -419,7 +499,9 @@ fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:
            " chk=", b_chk, "/", c_chk, ":", out_chk,
            " nobce=", b_nb, "/", c_nb, ":", out_nb,
            " rel=", b_rel, "/", c_rel, ":", out_rel,
-           " lto=", b_lto, "/", c_lto, ":", out_lto);
+           " lto=", b_lto, "/", c_lto, ":", out_lto,
+           " grow=", b_gc, "/", c_gc, ":", out_gc);
+    if claims_diag.len > 0 { diag_out.append(claims_diag); }
     if wasm_diag.len > 0 { diag_out.append(wasm_diag); }
     if err_jit.len > 0 { diag_out.append(" err_jit="); diag_out.append(err_jit); }
     if be_chk.len > 0 { diag_out.append(" be_chk="); diag_out.append(be_chk); }
@@ -430,6 +512,8 @@ fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:
     if err_rel.len > 0 { diag_out.append(" err_rel="); diag_out.append(err_rel); }
     if be_lto.len > 0 { diag_out.append(" be_lto="); diag_out.append(be_lto); }
     if err_lto.len > 0 { diag_out.append(" err_lto="); diag_out.append(err_lto); }
+    if be_gc.len > 0 { diag_out.append(" be_gc="); diag_out.append(be_gc); }
+    if err_gc.len > 0 { diag_out.append(" err_gc="); diag_out.append(err_gc); }
     if err_v.len > 0 { diag_out.append(" err_v="); diag_out.append(err_v); }
     return if all_compile_failed { 3 } else { 1 };
 }
@@ -441,11 +525,14 @@ fn main() {
     if av.len > 1 && av[1].len > 0 && av[1][0] != '-' {
         goose.append(av[1]);
         i = 2;
+    } else if env("GOOSE_BIN", goose) && goose.len > 0 && file_exists(goose[..]) {
+    } else if env("GOOSE_EXE", goose) && goose.len > 0 && file_exists(goose[..]) {
     } else {
+        goose.clear();
         #if TARGET_OS == "windows" { goose.append("build_win/goose.exe"); }
         else { goose.append("build/goose"); }
     }
-    var cases: i64 = 5;
+    var cases: i64 = 6;
     var base_seed: u64 = 20261216;
     var only_family: i64 = -1;
     var keep_fail: u8[>..] = [];
@@ -458,7 +545,7 @@ fn main() {
             i += 2;
         } else if av[i] == "--family" && i + 1 < av.len {
             let v, ok = parse_int(av[i + 1]);
-            if !ok || v < 0 || v >= 5 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
+            if !ok || v < 0 || v >= 6 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
             only_family = v;
             i += 2;
         } else if av[i] == "--keep-fail" && i + 1 < av.len {
@@ -489,11 +576,23 @@ fn main() {
 
     let g_s: const u8[:] = goose;
     let wasm_runner = probe_wasm_runner();
+    // Build `tools/verify_claims.goose` once per run for Oracle 6 (V3); fail closed on build error!
+    var vc_bin: u8[>..] = [];
+    if file_exists("tools/verify_claims.goose") {
+        fs::join(vc_bin, tmp_dir, str("verify_claims", bin_ext()));
+        var vbo: u8[>..] = []; var vbe: u8[>..] = [];
+        if proc::run_args([g_s, "build", "--fast", "tools/verify_claims.goose", "-o", vc_bin[..]], vbo, vbe) != 0 {
+            eprint("error: failed to build tools/verify_claims.goose:\n", vbe[..]);
+            let _ = fs::remove_tree(tmp_dir);
+            exit(2);
+        }
+    }
+    let vc_s: const u8[:] = vc_bin[..];
     var diag: u8[>..] = [];
 
     if check_file.len > 0 {
         let cf_s: const u8[:] = check_file;
-        let rc = run_six_oracles(g_s, cf_s, tmp_dir, wasm_runner, diag);
+        let rc = run_six_oracles(g_s, cf_s, tmp_dir, wasm_runner, vc_s, diag);
         let _ = fs::remove_tree(tmp_dir);
         if rc != 0 { eprint(diag); }
         exit(rc);
@@ -503,14 +602,14 @@ fn main() {
     var src: u8[>..] = [];
 
     for ci in 0..cases {
-        let fam = if only_family >= 0 { only_family } else { ci % 5 };
+        let fam = if only_family >= 0 { only_family } else { ci % 6 };
         let seed: u64 = base_seed + (ci as! u64) * 7919;
         gen_program(fam, seed, src);
         var fpath: u8[>..] = [];
         fs::join(fpath, tmp_dir, str("fuzz_f", fam, ".goose"));
         assert(write_file(fpath, src));
 
-        let ok = run_six_oracles(g_s, fpath, tmp_dir, wasm_runner, diag) == 0;
+        let ok = run_six_oracles(g_s, fpath, tmp_dir, wasm_runner, vc_s, diag) == 0;
         if !ok && keep_fail.len > 0 {
             if fs::make_dirs(keep_fail) {
                 var saved: u8[>..] = [];

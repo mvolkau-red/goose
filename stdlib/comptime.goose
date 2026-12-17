@@ -55,7 +55,10 @@ struct DeclGlobal { kind: i64, name: DeclStr, ty: DeclStr }
 struct DeclFn { name: DeclStr, flags: i64, file: DeclStr, line: i64 }
 struct DeclParam { fn_: i64, name: DeclStr, ty: DeclStr, isvar: i64 }
 struct DeclRet { fn_: i64, ty: DeclStr }
-// `ensures`: 0 for a `requires` clause, 1 for an `ensures` clause.
+// `ensures`: 0 for a `requires` clause, 1 for an `ensures` clause, 2 for a struct `invariant` (`fn_` is `-(struct_idx + 1)`).
+const CLAUSE_REQUIRES  = 0;
+const CLAUSE_ENSURES   = 1;
+const CLAUSE_INVARIANT = 2;
 struct DeclClause { fn_: i64, ensures: i64, text: DeclStr }
 // Declaration/field `#note` / `@note` metadata (`owner` is `qname` or `Struct.field`).
 struct DeclNote { owner: DeclStr, name: DeclStr, args: DeclStr, file: DeclStr, line: i64 }
@@ -146,6 +149,7 @@ const FN_LOC_TRUSTED = 1;
 const FN_LOC_STDLIB = 2;
 const FN_LOC_EXPORT = 4;
 const FN_LOC_EXTERN = 8;
+const FN_LOC_PKG = 16;
 
 const BODY_CALL = 1;
 const BODY_LOOP = 2;

@@ -1064,7 +1064,9 @@ struct CodeGen {
                    " + ", ea - 1, "u) & ~(uintptr_t)", ea - 1, "u);\n");
         }
     }
+    unordered_set<string> hoisted_grow_stks;
     void Reserve(const string &stk, const string &n) {
+        if (hoisted_grow_stks.count(stk)) return;
         L("GS_RESERVE(", stk, ", ", Top(stk), ", ", n, ");");
     }
     void ReserveMul(const string &stk, const string &cnt, int64_t esz) {

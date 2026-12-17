@@ -72,6 +72,25 @@ struct BceHotCheck {
     const char *kind = "";
 };
 
+struct BceWitnessEdge {
+    int from = 0, to = 0;
+    int64_t w = 0;
+};
+
+struct BceSubProof {
+    string kind;   // "shortest_path", "neg_cycle", "cond_proved"
+    int src = 0, dst = 0;
+    int64_t bound = 0;
+    vector<BceWitnessEdge> edges;
+};
+
+struct BceClaim {
+    string kind;
+    string fn_name;
+    int file = 0, line = 0, col = 0;
+    vector<BceSubProof> subproofs;
+};
+
 struct BceSummary {
     map<FnSpec *, BceEffects> effects;
     map<FnSpec *, int> nsites;
@@ -79,6 +98,7 @@ struct BceSummary {
     map<pair<int, int>, pair<int, int>> lineout;
     vector<BceHotCheck> hotchecks;
     set<const Node *> hotnodes;   // Kept Index/SliceExpr/Call nodes at loopdepth >= 1
+    vector<BceClaim> claims;      // Stage 38A: dual-Farkas witnesses when `--verdict=claims|full`
     int idxelided = 0, idxtotal = 0;
     int slelided = 0, sltotal = 0;
     int annotation_fails = 0;
@@ -101,6 +121,8 @@ struct Z3RunConfig {
     bool verdict = false;
     string verdict_format = "text";   // "text", "json", "sarif"
     FILE *msgs = nullptr;
+    string verdict_mode;              // "", "audit", "claims", "full"
+    string audit_json;
 };
 
 struct FormatResult {
@@ -153,12 +175,13 @@ struct AuditSnapshot {
 };
 AuditSnapshot CaptureAuditSnapshot(Ast &ast);
 void RunAuditReport(Ast &ast, FILE *msgs, const string &format = "text");
+string RunAuditReportJson(Ast &ast);
 void RunAuditPolicy(Ast &ast, const string &policy_path, const Purity *purity = nullptr,
                     const AuditSnapshot *snap = nullptr);
 OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool fast = false);
 
 // Bounds-check elimination (tu_bce.cpp)
-BceSummary RunBcePass(Ast &ast, bool verify_annotations);
+BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims = false);
 
 // Z3 contract prover (tu_z3.cpp)
 struct Z3Session;

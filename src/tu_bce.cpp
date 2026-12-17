@@ -1,14 +1,16 @@
 // Goose compiler — bounds-check elimination translation unit.
 #include "tu_common.h"
 #include "bce.h"
+#include "bce_claims.h"
 
 namespace goose {
 
-BceSummary RunBcePass(Ast &ast, bool verify_annotations) {
+BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims) {
+    BceSummary out;
     BCE bce(ast);
+    if (collect_claims) bce.claims = &out.claims;
     bce.RunAll();
     if (!bce.checkfreefails.empty()) throw bce.CheckfreeError();
-    BceSummary out;
     if (verify_annotations) out.annotation_fails = bce.VerifyAnnotations();
     out.effects = std::move(bce.effects);
     out.nsites = std::move(bce.nsites);

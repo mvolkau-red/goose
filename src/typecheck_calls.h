@@ -3227,14 +3227,19 @@ GOOSE_IMPL bool TypeCheck::ExternParamOk(TypeExpr *t, string &why) {
 // extern is compiled against the Goose type itself (goose.h) and agrees.
 GOOSE_IMPL bool TypeCheck::DylibValueOk(SFunction *sf, TypeExpr *t, string &why) {
     if (sf->dylib.empty() || t->kind == TY_REF || t->kind == TY_SLICE) return true;
-    auto padded = Reaches(t, [&](TypeExpr *t) {
-        if (t->kind != TY_STRUCT) return false;
-        for (auto &f : GetStructInst(t)->st->fields) if (f.ispad) return true;
+    auto bad_abi = Reaches(t, [&](TypeExpr *x) {
+        if (x->kind != TY_STRUCT) return false;
+        if (ExplicitTypeAlign(x) > 1) return true;
+        auto inst = GetStructInst(x);
+        for (size_t i = 0; i < inst->st->fields.size(); i++) {
+            if (inst->st->fields[i].ispad) return true;
+            if (i < inst->ftypes.size() && TypeAlignOf(inst->ftypes[i]) > 1) return true;
+        }
         return false;
     });
-    if (!padded) return true;
-    why = "a struct with pad passes by value unlike the library's own struct, whose padding "
-          "the calling convention leaves out; pass it by reference (§7.10)";
+    if (!bad_abi) return true;
+    why = "Goose structs are `#pragma pack(1)` and do not match the C dylib calling convention "
+          "for structs with padding, `#align(N)`, or multi-byte aligned fields; pass by reference (`T&`) (§7.10)";
     return false;
 }
 

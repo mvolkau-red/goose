@@ -1617,6 +1617,7 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
                 for (size_t i = 0; i < sf->ensures_.size(); i++) {
                     auto q = sf->ensures_[i];
                     auto a = ast.New<Call>(q->line, ast.New<Ident>(q->line, ast.propmode ? "__contract_fail" : "abort", te->ns));
+                    a->from_contract = true;
                     a->args.push_back(ast.New<StrLit>(q->line, cat("ensures failed: ", sf->ensures_src[i])));
                     auto fail = ast.New<Block>(q->line);
                     fail->stmts.push_back(a);

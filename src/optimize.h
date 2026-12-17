@@ -1165,6 +1165,7 @@ GOOSE_IMPL Node *Call::Cp1(Inliner &inl) const {
     c->builtin = builtin;
     c->prefetch_loc = prefetch_loc;
     c->poolcheck = poolcheck;
+    c->from_contract = from_contract;
     c->qtype = qtype;
     c->shaderblob = shaderblob;
     c->rettypes = rettypes;

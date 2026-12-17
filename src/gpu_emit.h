@@ -30,28 +30,36 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
         int errs = 0;
         // Track statically known non-zero immutable variables (from `if d != 0` / `if d > 0`).
         set<VarDef *> nonzero_vars;
+        set<VarDef *> pos_vars;
         set<FnSpec *> visited_helpers;
         auto strip_widen_int_cast = [](Node *n) -> Node * {
             while (auto ca = Is<AsCast>(n)) {
                 auto ct = ca->totype ? ca->totype : ca->exprtype;
                 auto ft = ca->child ? ca->child->exprtype : nullptr;
                 if (auto cid = Is<Ident>(ca->child); cid && cid->vdef && cid->vdef->type) ft = cid->vdef->type;
-                if (!ct || !ft || ct->kind != TY_INT || ft->kind != TY_INT ||
-                    IntBits(ct->intstorage) < IntBits(ft->intstorage))
-                    break;
+                if (!ct || !ft || ct->kind != TY_INT || ft->kind != TY_INT) break;
+                bool same_sign = IsUnsigned(ct->intstorage) == IsUnsigned(ft->intstorage);
+                bool ok_widen = (same_sign && IntBits(ct->intstorage) >= IntBits(ft->intstorage)) ||
+                                (IsUnsigned(ft->intstorage) && !IsUnsigned(ct->intstorage) &&
+                                 IntBits(ct->intstorage) > IntBits(ft->intstorage));
+                if (!ok_widen) break;
                 n = ca->child;
             }
             return n;
         };
-        auto check_div_rhs = [&](Node *rhs, Line at) {
+        auto check_div_rhs = [&](Node *rhs, TypeExpr *ty, Line at) {
             auto r = strip_widen_int_cast(rhs);
             auto il = Is<IntLit>(r);
             auto id = Is<Ident>(r);
-            bool safe = (il && il->val != 0) || (id && id->vdef && nonzero_vars.count(id->vdef) > 0);
+            bool is_u = ty && ty->kind == TY_INT && IsUnsigned(ty->intstorage);
+            bool safe = is_u
+                ? ((il && il->val != 0) || (id && id->vdef && nonzero_vars.count(id->vdef) > 0))
+                : ((il && il->val != 0 && il->val != -1) || (id && id->vdef && pos_vars.count(id->vdef) > 0));
             if (!safe) {
                 errs++;
                 report_fail(at, cat(label, " `", root_sp->sf->qname,
-                                    "` is not abortfree: integer division/modulo divisor not proven non-zero"));
+                                    is_u ? "` is not abortfree: unsigned division/modulo divisor not proven non-zero"
+                                         : "` is not abortfree: signed division/modulo divisor not proven non-zero and != -1"));
             }
         };
         function<void(Node *)> walk = [&](Node *n) {
@@ -84,29 +92,40 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                            cl->spec->sf->ns != "gpu" && cl->spec->sf->ns != "math") {
                     if (visited_helpers.insert(cl->spec).second) {
                         auto saved_nz = std::move(nonzero_vars);
+                        auto saved_pos = std::move(pos_vars);
                         nonzero_vars.clear();
+                        pos_vars.clear();
                         walk(cl->spec->body);
                         nonzero_vars = std::move(saved_nz);
+                        pos_vars = std::move(saved_pos);
                     }
                 }
             } else if (auto bin = Is<Binary>(n); bin && (bin->op == T_DIV || bin->op == T_MOD)) {
                 if (bin->exprtype && bin->exprtype->kind == TY_INT && !bin->nonneg && !bin->nochk)
-                    check_div_rhs(bin->right, bin->line);
+                    check_div_rhs(bin->right, bin->exprtype, bin->line);
             } else if (auto asg = Is<Assign>(n); asg && (asg->op == T_DIVEQ || asg->op == T_MODEQ)) {
-                if (asg->lval && asg->lval->exprtype && asg->lval->exprtype->kind == TY_INT && !asg->nochk)
-                    check_div_rhs(asg->rhs, asg->line);
+                auto lt = asg->lval ? asg->lval->exprtype : nullptr;
+                if (lt && lt->kind == TY_REF && lt->ref) lt = lt->ref->sub;
+                if (lt && lt->kind == TY_INT && !asg->nochk)
+                    check_div_rhs(asg->rhs, lt, asg->line);
             } else if (auto ie = Is<IfExpr>(n)) {
                 if (ie->lowered) { walk(ie->lowered); return; }
                 walk(ie->cond);
                 VarDef *guarded = nullptr;
+                bool is_gt = false;
                 if (auto b = Is<Binary>(ie->cond); b && (b->op == T_NEQ || b->op == T_GT)) {
                     auto l = strip_widen_int_cast(b->left), r = strip_widen_int_cast(b->right);
                     if (auto id = Is<Ident>(l); id && id->vdef && !id->vdef->isvar)
-                        if (auto il = Is<IntLit>(r); il && il->val == 0) guarded = id->vdef;
+                        if (auto il = Is<IntLit>(r); il && il->val == 0) {
+                            guarded = id->vdef;
+                            is_gt = (b->op == T_GT);
+                        }
                 }
-                bool inserted = guarded && nonzero_vars.insert(guarded).second;
+                bool ins_nz = guarded && nonzero_vars.insert(guarded).second;
+                bool ins_pos = guarded && is_gt && pos_vars.insert(guarded).second;
                 walk(ie->thenb);
-                if (inserted) nonzero_vars.erase(guarded);
+                if (ins_nz) nonzero_vars.erase(guarded);
+                if (ins_pos) pos_vars.erase(guarded);
                 if (ie->elseb) walk(ie->elseb);
                 return;
             }
@@ -1824,6 +1843,7 @@ struct GlslEmitter {
     bool bad = false;
     bool quiet = false;
     bool uses_warp_alloc = false;
+    bool uses_emod = false;
     bool in_cond_rhs = false;
     int nsmem = 0;
     int ntmp = 0;
@@ -2212,7 +2232,8 @@ struct GlslEmitter {
                 lt = rt = ut;
             }
             if (b->op == T_MOD && lt == "int") {
-                return cat("(((", ls, " % ", rs, ") < 0) ? ((", ls, " % ", rs, ") + abs(", rs, ")) : (", ls, " % ", rs, "))");
+                uses_emod = true;
+                return cat("_gs_emod(", ls, ", ", rs, ")");
             }
             const char *op = b->op == T_PLUS ? "+" : b->op == T_MINUS ? "-" : b->op == T_MUL ? "*" :
                              b->op == T_DIV ? "/" : b->op == T_MOD ? "%" : b->op == T_BITAND ? "&" :
@@ -2444,11 +2465,9 @@ struct GlslEmitter {
             if (a->op == T_MODEQ) {
                 Indent();
                 if (lt == "int") {
-                    auto dv = cat("_mod_r", ntmp++);
-                    auto rm = cat("_mod_m", ntmp++);
+                    uses_emod = true;
                     if (rt != "int") rv = cat("int(", rv, ")");
-                    Append(out, "{ int ", dv, " = ", rv, "; int ", rm, " = ", lv, " % ", dv,
-                           "; ", lv, " = (", rm, " < 0) ? (", rm, " + abs(", dv, ")) : ", rm, "; }\n");
+                    Append(out, lv, " = _gs_emod(", lv, ", ", rv, ");\n");
                 } else {
                     if (rt != lt) rv = cat(lt, "(", rv, ")");
                     Append(out, lv, " %= ", rv, ";\n");
@@ -2806,6 +2825,7 @@ struct GlslEmitter {
         BlockOut(fn->body);
         FlushPre();
         if (bad) return "";
+        if (uses_emod) hdr += "int _gs_emod(int a, int b) { int r = a % b; return (r < 0) ? int(uint(r) + ((b < 0) ? (0u - uint(b)) : uint(b))) : r; }\n";
         if (uses_warp_alloc) {
             if (glsl_smem_bytes > INT64_MAX - 8) {
                 Fail(fn->sf->line, "gpu_glsl: shared memory usage overflows 32768-byte portable/Metal cap");
@@ -2854,6 +2874,7 @@ struct GlslEmitter {
         Append(src, "layout(std430, set = 0, binding = 0) readonly restrict buffer Buf_in { ", ty, " g_in[]; };\n");
         Append(src, "layout(std430, set = 1, binding = 0) restrict buffer Buf_out { ", ty, " g_out[]; };\n");
         src += "layout(std140, set = 2, binding = 0) uniform Params {\n    uint g_n;\n    uint g_gdim;\n};\n\n";
+        if (uses_emod) src += "int _gs_emod(int a, int b) { int r = a % b; return (r < 0) ? int(uint(r) + ((b < 0) ? (0u - uint(b)) : uint(b))) : r; }\n";
         Append(src, "shared ", ty, " smem_red[", block_x, "];\n\n", hsrc, comb);
         src += "void main() {\n";
         src += "    uint tid = gl_LocalInvocationID.x;\n";

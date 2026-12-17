@@ -3361,10 +3361,7 @@ int Main(int argc, char **argv) {
     int z3bounds = 0;
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
     string verdict_format = "text";
-    if (auto ef = getenv("GOOSE_FORMAT"); ef && *ef) {
-        string ev(ef);
-        if (ev == "text" || ev == "json" || ev == "sarif") verdict_format = ev;
-    }
+    string verdict_mode;
     string tla_spacer_file;
     string tla_prove_file;
     unsigned tla_spacer_rlimit = 2000000;
@@ -3378,6 +3375,13 @@ int Main(int argc, char **argv) {
     string optremarks_flt;
     string profilename;
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
+    if (auto ef = getenv("GOOSE_FORMAT"); ef && *ef) {
+        string ev(ef);
+        if (ev == "text" || ev == "json" || ev == "sarif") {
+            verdict_format = ev;
+            if (ev == "json") json = true;
+        }
+    }
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
     auto jsondiag = false;
     string ccrequest, docname, targettriple, cpuarch, ltomode, pgogen, pgouse;
@@ -3456,13 +3460,24 @@ int Main(int argc, char **argv) {
         else if (arg == "--filter" && i + 1 < argc) propopts.filters.push_back(argv[++i]);
         else if (arg == "--specs") specs = true;
         else if (arg == "--audit") audit = true;
-        else if (arg == "--verdict") { verdict = true; nocgen = true; }
+        else if (arg == "--verdict" || arg.rfind("--verdict=", 0) == 0) {
+            verdict = true; nocgen = true;
+            if (arg.rfind("--verdict=", 0) == 0) {
+                verdict_mode = arg.substr(10);
+                if (verdict_mode != "audit" && verdict_mode != "claims" && verdict_mode != "full") {
+                    fprintf(stderr, "--verdict takes audit, claims, or full, not %s\n", verdict_mode.c_str());
+                    return 1;
+                }
+            }
+        }
+        else if (arg == "--spec-audit") { verdict = true; nocgen = true; verdict_mode = "audit"; }
         else if (arg.rfind("--format=", 0) == 0 || (arg == "--format" && i + 1 < argc)) {
             verdict_format = arg.rfind("--format=", 0) == 0 ? arg.substr(9) : string(argv[++i]);
             if (verdict_format != "text" && verdict_format != "json" && verdict_format != "sarif") {
                 fprintf(stderr, "--format takes text, json, or sarif, not %s\n", verdict_format.c_str());
                 return 1;
             }
+            if (verdict_format == "json") json = true;
         }
         else if (arg == "--audit-policy" && i + 1 < argc) auditpolicy = argv[++i];
         else if (arg == "--expects") runexpects = true;
@@ -3771,13 +3786,12 @@ int Main(int argc, char **argv) {
         }
         if (!has_gs_debug) cdefines.push_back("GS_DEBUG=1");
     }
+    if (verdict_mode == "audit" || verdict_mode == "full") {
+        contractsmutate = true;
+        audit = true;
+    }
     if (audit && !verdict && verdict_format == "sarif") {
         fprintf(stderr, "--audit supports --format=text or json, not sarif\n");
-        return 1;
-    }
-    if (audit && verdict && verdict_format != "text") {
-        fprintf(stderr, "--audit and --verdict cannot both emit structured --format=%s; run them separately\n",
-                verdict_format.c_str());
         return 1;
     }
     if (verb != "build" && (!profilename.empty() || releasebuild || checkedbuild || optremarks || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty())) {
@@ -4445,7 +4459,11 @@ int Main(int argc, char **argv) {
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs);
         if (!noz3 || verdict || !ast.spec_badges.empty()) ast.SnapshotPreOptFnHashes();
-        if (audit) RunAuditReport(ast, msgs, verdict_format);
+        string audit_json;
+        if (audit) {
+            if (verdict && verdict_format == "json") audit_json = RunAuditReportJson(ast);
+            else if (!(verdict && verdict_format == "sarif")) RunAuditReport(ast, msgs, verdict_format);
+        }
         AuditSnapshot pre_opt_audit;
         if (!auditpolicy.empty()) pre_opt_audit = CaptureAuditSnapshot(ast);
         string dumpspecs;
@@ -4463,7 +4481,8 @@ int Main(int argc, char **argv) {
         BceSummary bce;
         if (!nobce) {
             auto t_bce = chrono::steady_clock::now();
-            bce = RunBcePass(ast, bcetest);
+            bool want_bce_claims = verdict && (verdict_mode == "claims" || verdict_mode == "full");
+            bce = RunBcePass(ast, bcetest, want_bce_claims);
             st.bce_ms = ms_since(t_bce);
             if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
                     bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
@@ -4480,7 +4499,8 @@ int Main(int argc, char **argv) {
         if (!noz3 || contracts_off || verdict) {
             auto t_z3 = chrono::steady_clock::now();
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
-                               contracts_require_proved, contracts_off, verdict, verdict_format, msgs };
+                               contracts_require_proved, contracts_off, verdict, verdict_format, msgs,
+                               verdict_mode, audit_json };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
             st.z3_ms = ms_since(t_z3);
         } else if (!ast.spec_badges.empty()) {

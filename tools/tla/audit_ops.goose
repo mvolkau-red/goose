@@ -500,10 +500,31 @@ fn run_fast_audit_json() {
     exact_mode = true;
     coverage_mode = true;
     check_coverage = false;
+    // Stage 38A: O(1) `state_post_fault[s]` tracking for fault-recovery `@sometimes` witnesses.
+    let na_pre = hook_nactions();
+    action_is_fault.clear();
+    state_post_fault.clear();
+    pf_edge_src.clear();
+    pf_edge_dst.clear();
+    sometimes_post_fault_hit = 0;
+    var has_fault_actions = false;
+    for a in 0..na_pre {
+        let an = hook_action_name(a);
+        let is_f = find(an, "Fault") >= 0 || find(an, "fault") >= 0 || find(an, "Crash") >= 0 ||
+                   find(an, "crash") >= 0 || find(an, "Drop") >= 0 || find(an, "drop") >= 0 ||
+                   find(an, "Partition") >= 0 || find(an, "partition") >= 0 ||
+                   find(an, "Corrupt") >= 0 || find(an, "corrupt") >= 0 ||
+                   find(an, "Fail") >= 0 || find(an, "fail") >= 0 ||
+                   find(an, "Attack") >= 0 || find(an, "attack") >= 0;
+        action_is_fault.push(is_f);
+        if is_f { has_fault_actions = true; }
+    }
+    track_post_fault = has_fault_actions;
     let saved_fmt = output_format;
     output_format = 1;
     suppress_pass_verdict = true;
     search(0);
+    track_post_fault = false;
     suppress_pass_verdict = false;
     output_format = saved_fmt;
 
@@ -714,6 +735,84 @@ fn run_fast_audit_json() {
         }
     }
 
+    var post_fault_states: i64 = 0;
+    let pf_untracked_sym = has_fault_actions && !use_exact;
+    if has_fault_actions && !pf_untracked_sym && state_post_fault.len > 0 {
+        // O(V + E) CSR BFS propagation of post-fault reachability across tree (`parent`) and cross/back (`pf_edge_*`) edges.
+        let nv_pf = state_post_fault.len;
+        var deg: i64[>..] = [];
+        deg.resize(nv_pf + 1, 0);
+        for s in 0..nv_pf {
+            let p = parent[s];
+            if p != 4294967295 && (p as i64) < nv_pf { deg[(p as i64) + 1] += 1; }
+        }
+        for ei in 0..pf_edge_src.len {
+            let u = pf_edge_src[ei];
+            let v = pf_edge_dst[ei];
+            if u >= 0 && u < nv_pf && v >= 0 && v < nv_pf { deg[u + 1] += 1; }
+        }
+        for s in 0..nv_pf { deg[s + 1] += deg[s]; }
+        var cur_off: i64[>..] = [];
+        cur_off.resize(nv_pf, 0);
+        for s in 0..nv_pf { cur_off[s] = deg[s]; }
+        var adj: i64[>..] = [];
+        adj.resize(deg[nv_pf], 0);
+        for s in 0..nv_pf {
+            let p = parent[s];
+            if p != 4294967295 && (p as i64) < nv_pf {
+                let pu = p as i64;
+                adj[cur_off[pu]] = s;
+                cur_off[pu] += 1;
+            }
+        }
+        for ei in 0..pf_edge_src.len {
+            let u = pf_edge_src[ei];
+            let v = pf_edge_dst[ei];
+            if u >= 0 && u < nv_pf && v >= 0 && v < nv_pf {
+                adj[cur_off[u]] = v;
+                cur_off[u] += 1;
+            }
+        }
+        var q: i64[>..] = [];
+        for s in 0..nv_pf { if state_post_fault[s] != 0 { q.push(s); } }
+        var qh: i64 = 0;
+        while qh < q.len {
+            let u = q[qh];
+            qh += 1;
+            for ei in deg[u]..deg[u + 1] {
+                let v = adj[ei];
+                if state_post_fault[v] == 0 {
+                    state_post_fault[v] = 1;
+                    q.push(v);
+                }
+            }
+        }
+        pf_edge_src.clear();
+        pf_edge_dst.clear();
+
+        let all_some_mask: u64 = if sometimes_defs.len >= 64 { 0xFFFFFFFFFFFFFFFF }
+                                 else if sometimes_defs.len > 0 { ((1 as u64) << (sometimes_defs.len as! u64)) - 1 }
+                                 else { 0 };
+        for s in 0..nv_pf {
+            if state_post_fault[s] != 0 {
+                post_fault_states += 1;
+                if sometimes_defs.len > 0 && (sometimes_post_fault_hit & all_some_mask) != all_some_mask {
+                    u_row.clear();
+                    unpack_into(s, 1, u_row);
+                    for v in 0..nv { cur[v] = u_row[v]; }
+                    cur_ver += 1;
+                    for si in 0..sometimes_defs.len {
+                        if si < 64 && ((sometimes_post_fault_hit >> (si as! u64)) & 1) == 0 {
+                            if eval_bool(defs[sometimes_defs[si]].body, -1) {
+                                sometimes_post_fault_hit |= ((1 as u64) << (si as! u64));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Emit unified JSON audit report.
     var j: u8[>..] = [];
     format(j, "{\"states_distinct\":", n, ",\"states_generated\":", generated, ",\"depth\":", final_depth,
@@ -734,6 +833,26 @@ fn run_fast_audit_json() {
             if us > 0 { j.push(','); }
             us += 1;
             json_escape_into(j, name_text(defs[sometimes_defs[i]].name));
+        }
+    }
+    j.append("],\"fault_actions\":[");
+    var fa_c: i64 = 0;
+    for a in 0..na {
+        if a < action_is_fault.len && action_is_fault[a] {
+            if fa_c > 0 { j.push(','); }
+            fa_c += 1;
+            json_escape_into(j, hook_action_name(a));
+        }
+    }
+    format(j, "],\"post_fault_states\":", post_fault_states, ",\"post_fault_unreached_sometimes\":[");
+    var pfus: i64 = 0;
+    if has_fault_actions && !pf_untracked_sym {
+        for i in 0..sometimes_defs.len {
+            if i < 64 && ((sometimes_post_fault_hit >> (i as! u64)) & 1) == 0 {
+                if pfus > 0 { j.push(','); }
+                pfus += 1;
+                json_escape_into(j, name_text(defs[sometimes_defs[i]].name));
+            }
         }
     }
     j.append("],\"vacuous_clauses\":[");

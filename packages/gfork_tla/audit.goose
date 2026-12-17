@@ -40,6 +40,9 @@ root struct AuditReport {
     depth:                 i64     = 0,
     dead_actions:          i64     = 0,
     unreached_sometimes:   i64     = 0,
+    fault_actions_count:   i64     = 0,
+    post_fault_states:     i64     = 0,
+    post_fault_unreached:  i64     = 0,
     vacuous_warn:          i64     = 0,
     vacuous_info:          i64     = 0,
     sole_blockers:         i64     = 0,
@@ -172,6 +175,12 @@ fn parse_fast_audit_json(raw: const u8[:], rep: AuditReport&) -> bool {
             json::each_element(r) { json::skip(r); rep.unlisted_preds += 1; };
         } else if key == "symmetry_hints" {
             json::each_element(r) { json::skip(r); rep.symmetry_hints += 1; };
+        } else if key == "fault_actions" {
+            json::each_element(r) { json::skip(r); rep.fault_actions_count += 1; };
+        } else if key == "post_fault_states" {
+            rep.post_fault_states = json::read_int(r);
+        } else if key == "post_fault_unreached_sometimes" {
+            json::each_element(r) { json::skip(r); rep.post_fault_unreached += 1; };
         } else {
             json::skip(r);
         }
@@ -404,6 +413,9 @@ fn format_audit_outputs(rep: AuditReport&) {
                rep.mutants_survived, " survived, ", rep.mutants_invalid, " invalid, ",
                rep.mutants_budget, " budget, ", rep.mutants_dead_skipped, " dead-skipped\n");
     }
+    if rep.fault_actions_count > 0 {
+        format(txt, "  post-fault: ", rep.post_fault_states, " states, unreached_sometimes=", rep.post_fault_unreached, "\n");
+    }
     if rep.traces_checked > 0 {
         format(txt, "  traces: ", rep.traces_checked - rep.traces_failed, "/", rep.traces_checked,
                " valid (cand_cap_hits=", rep.trace_cand_cap_hits, ")\n");
@@ -443,6 +455,9 @@ fn format_audit_outputs(rep: AuditReport&) {
         let denom = rep.mutants_killed + rep.mutants_survived + rep.mutants_budget;
         format(md, "| AST Mutants (`--deep`) | `", rep.mutants_killed, "/", denom, "` killed | surv=`", rep.mutants_survived, "` inv=`", rep.mutants_invalid, "` bud=`", rep.mutants_budget, "` skip=`", rep.mutants_dead_skipped, "` |\n");
     }
+    if rep.fault_actions_count > 0 {
+        format(md, "| Post-Fault Recovery | `", rep.post_fault_states, "` states | unreached_sometimes=`", rep.post_fault_unreached, "` |\n");
+    }
     if rep.traces_checked > 0 {
         format(md, "| Production Traces | `", rep.traces_checked - rep.traces_failed, "/", rep.traces_checked, "` valid | cap_hits=`", rep.trace_cand_cap_hits, "` |\n");
     }
@@ -465,6 +480,9 @@ fn format_audit_outputs(rep: AuditReport&) {
            ",\"depth\":", rep.depth,
            ",\"dead_actions\":", rep.dead_actions,
            ",\"unreached_sometimes\":", rep.unreached_sometimes,
+           ",\"fault_actions\":", rep.fault_actions_count,
+           ",\"post_fault_states\":", rep.post_fault_states,
+           ",\"post_fault_unreached\":", rep.post_fault_unreached,
            ",\"vacuous_warn\":", rep.vacuous_warn, ",\"vacuous_info\":", rep.vacuous_info,
            ",\"sole_blockers\":", rep.sole_blockers,
            ",\"must_assign\":", rep.must_assign, ",\"must_prime\":", rep.must_prime,
@@ -500,6 +518,7 @@ fn format_audit_outputs(rep: AuditReport&) {
     if rep.err_msg.len > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/error", "error", rep.err_msg); }
     if rep.dead_actions > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/dead-action", "warning", str(rep.dead_actions, " dead action(s) never fired")); }
     if rep.unreached_sometimes > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/unreached-sometimes", "error", str(rep.unreached_sometimes, " @sometimes witness(es) never reached")); }
+    if rep.post_fault_unreached > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/post-fault-unreached", "warning", str(rep.post_fault_unreached, " @sometimes recovery witness(es) never reached after fault")); }
     if rep.vacuous_warn > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/vacuous-clause", "warning", str(rep.vacuous_warn, " vacuous implication/forall clause(s)")); }
     if rep.faults_uncaught > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/uncaught-fault", "error", str(rep.faults_uncaught, " seeded fault(s) were not caught")); }
     if rep.unfair_checked && !rep.unfair_failed { push_sarif(res_items, first_r, spec_lbl, "tla/audit/unfair-passed", "error", "liveness passed without fairness (--unfair)"); }
@@ -514,7 +533,7 @@ fn format_audit_outputs(rep: AuditReport&) {
     rep.sarif_results.append(res_items);
 
     var sf: u8[>..] = [];
-    sf.append("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"gfork-tla-audit\",\"rules\":[{\"id\":\"tla/audit/error\"},{\"id\":\"tla/audit/dead-action\"},{\"id\":\"tla/audit/unreached-sometimes\"},{\"id\":\"tla/audit/vacuous-clause\"},{\"id\":\"tla/audit/uncaught-fault\"},{\"id\":\"tla/audit/unfair-passed\"},{\"id\":\"tla/audit/surviving-mutant\"},{\"id\":\"tla/audit/trace-failed\"},{\"id\":\"tla/audit/coi-bloat\"},{\"id\":\"tla/audit/static-lint\"}]}},\"results\":[");
+    sf.append("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"gfork-tla-audit\",\"rules\":[{\"id\":\"tla/audit/error\"},{\"id\":\"tla/audit/dead-action\"},{\"id\":\"tla/audit/unreached-sometimes\"},{\"id\":\"tla/audit/post-fault-unreached\"},{\"id\":\"tla/audit/vacuous-clause\"},{\"id\":\"tla/audit/uncaught-fault\"},{\"id\":\"tla/audit/unfair-passed\"},{\"id\":\"tla/audit/surviving-mutant\"},{\"id\":\"tla/audit/trace-failed\"},{\"id\":\"tla/audit/coi-bloat\"},{\"id\":\"tla/audit/static-lint\"}]}},\"results\":[");
     sf.append(res_items);
     sf.append("]}]}");
     rep.summary_sarif.clear();
@@ -536,6 +555,7 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     rep.errors = 0; rep.warnings = 0;
     rep.states_distinct = 0; rep.states_generated = 0; rep.depth = 0;
     rep.dead_actions = 0; rep.unreached_sometimes = 0;
+    rep.fault_actions_count = 0; rep.post_fault_states = 0; rep.post_fault_unreached = 0;
     rep.vacuous_warn = 0; rep.vacuous_info = 0;
     rep.sole_blockers = 0; rep.must_assign = 0; rep.must_prime = 0; rep.vacuous_fairness = 0;
     rep.const_vars = 0; rep.coi_bloat_vars = 0; rep.unlisted_preds = 0; rep.symmetry_hints = 0;
@@ -739,13 +759,15 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
         if rep.must_prime > brep.must_prime { rep.regressions += rep.must_prime - brep.must_prime; }
         if rep.vacuous_fairness > brep.vacuous_fairness { rep.regressions += rep.vacuous_fairness - brep.vacuous_fairness; }
         if rep.coi_bloat_vars > brep.coi_bloat_vars { rep.regressions += rep.coi_bloat_vars - brep.coi_bloat_vars; }
+        if rep.post_fault_unreached > brep.post_fault_unreached { rep.regressions += rep.post_fault_unreached - brep.post_fault_unreached; }
     }
 
     // 7. Tally errors & warnings + evaluate `--fail-on` gate.
     rep.errors = rep.unreached_sometimes + rep.faults_uncaught + rep.traces_failed;
     if rep.unfair_checked && !rep.unfair_failed { rep.errors += 1; }
     rep.warnings = rep.dead_actions + rep.vacuous_warn + rep.must_assign + rep.must_prime
-                 + rep.vacuous_fairness + rep.mutants_survived + rep.coi_bloat_vars;
+                 + rep.vacuous_fairness + rep.mutants_survived + rep.coi_bloat_vars
+                 + rep.post_fault_unreached;
 
     let eff_fail = if opts.fail_on.len > 0 { opts.fail_on[..] }
                    else if rep.has_base_diff { "regression" }

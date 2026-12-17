@@ -9,6 +9,7 @@
 
 import std;
 import comptime;
+import blake3;
 
 namespace checks;
 
@@ -1341,5 +1342,83 @@ fn no_untrusted_unchecked_skip() {
                         str("no_untrusted_unchecked_skip: fn `", fname,
                             "` calls `", tgt, "` without `@trusted_json_input` (use strict `json::skip` on untrusted input)"));
         }
+    }
+}
+
+pure fn is_non_program_path(p: const u8[:]) -> bool {
+    return path_contains(p, "/stdlib/") || path_contains(p, "/packages/") ||
+           starts_with(p, "stdlib/") || starts_with(p, "stdlib\\") ||
+           starts_with(p, "packages/") || starts_with(p, "packages\\");
+}
+
+// 19. Stage 38A: Deterministic BLAKE3 spec-lock digest matching `VerdictManifest.spec_lock_blake3`.
+//     Covers top-level program functions, `requires`/`ensures` clauses, struct `invariant` clauses
+//     (`ensures == CLAUSE_INVARIANT`, `fn_ == -(struct_idx + 1)`), and `@spec::*`/`@monoid`/`@associative`/`@commutative` notes.
+fn spec_lock_digest(out_hex: u8[>..]&) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let structs = decl_structs();
+    let clauses = decl_clauses();
+    let notes = decl_notes();
+
+    var buf: u8[>..] = [];
+    for i in 0..fns.len {
+        let ffile = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+        if i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        if i >= locs.len && is_non_program_path(ffile) { continue; }
+        let nm = decl_str(pool, fns[i].name);
+        if starts_with(nm, "__gs") { continue; }
+        format(buf, "fn:", nm, "\n");
+        for c in clauses {
+            if c.fn_ == i && c.ensures == CLAUSE_REQUIRES {
+                format(buf, "req:", decl_str(pool, c.text), "\n");
+            }
+        }
+        for c in clauses {
+            if c.fn_ == i && c.ensures == CLAUSE_ENSURES {
+                format(buf, "ens:", decl_str(pool, c.text), "\n");
+            }
+        }
+        for nt in notes {
+            if decl_str(pool, nt.owner) != nm { continue; }
+            if decl_str(pool, nt.file) != ffile { continue; }
+            let nn = decl_str(pool, nt.name);
+            if starts_with(nn, "spec::") || nn == "monoid" || nn == "associative" || nn == "commutative" {
+                format(buf, "note:", nn, "(", decl_str(pool, nt.args), ")\n");
+            }
+        }
+    }
+    for i in 0..structs.len {
+        let sfile = decl_str(pool, structs[i].file);
+        if is_non_program_path(sfile) { continue; }
+        let sn = decl_str(pool, structs[i].name);
+        if starts_with(sn, "__anon_") { continue; }
+        let inv_key = -(i + 1);
+        for c in clauses {
+            if c.fn_ == inv_key && c.ensures == CLAUSE_INVARIANT {
+                format(buf, "inv:", sn, ":", decl_str(pool, c.text), "\n");
+            }
+        }
+        for nt in notes {
+            if decl_str(pool, nt.owner) != sn { continue; }
+            if decl_str(pool, nt.file) != sfile { continue; }
+            let nn = decl_str(pool, nt.name);
+            if starts_with(nn, "spec::") {
+                format(buf, "snote:", sn, ":", nn, "(", decl_str(pool, nt.args), ")\n");
+            }
+        }
+    }
+    out_hex.clear();
+    blake3::hash_hex(buf[..], out_hex);
+}
+
+// 20. Stage 38A: Fail compilation via `#check #run checks::spec_diff("...")` if program specs drifted.
+fn spec_diff(expected_hex: const u8[:]) {
+    var cur: u8[>..] = [];
+    spec_lock_digest(cur);
+    if cur[..] != expected_hex {
+        check_error("<spec-diff>", 1,
+                    str("spec-lock drift: expected ", expected_hex, ", got ", cur[..]));
     }
 }

@@ -159,6 +159,18 @@ struct ContractProver {
     string cache_dir;
     string z3_ver;
     Z3_symbol rlimit_sym;
+    Z3_symbol core_min_sym;
+    bool spec_audit = false;
+    bool collect_claims = false;
+    struct Z3Claim {
+        string kind;
+        int file = -1, line = 0;
+        int pc_total = 0;
+        vector<int> core_ids;
+        string smt_hash;
+    };
+    vector<Z3Claim> z3_claims;
+    int unused_assumptions_total = 0;
 
     ContractProver(Ast &_ast, unsigned _rlimit, bool _report, FILE *_out)
         : ast(_ast), rlimit(_rlimit), report(_report), out(_out) {
@@ -168,6 +180,7 @@ struct ContractProver {
         cache_dir = cas::Z3CacheEnabled() ? cas::BaseDir() : string();
         z3_ver = Z3_get_full_version();
         rlimit_sym = Z3_mk_string_symbol(c, "rlimit");
+        core_min_sym = Z3_mk_string_symbol(c, "core.minimize");
         for (auto g : ast.globals) {
             if (!g || !g->isconst || g->defs.size() != 1 || g->inits.size() != 1) continue;
             auto vd = g->defs[0];
@@ -269,7 +282,7 @@ struct ContractProver {
                 }
                 x->Children(clauses);
             };
-            clauses(sp->body);
+            if (!sites.empty() || !dels.empty()) clauses(sp->body);
             auto base = DryRun(sp->body);
             // One mutant: the clause failures it caused that the body did not have, reported per clause.
             auto judge = [&](Node *s, const string &what, const set<IfExpr *> &got) {
@@ -3806,31 +3819,56 @@ struct ContractProver {
     unordered_map<string, pair<int, string>> vc_cache;
 
     // Does the path condition imply cond? 0 proved, 1 not (model: one the abstraction
-    // allows), 2 unknown (rlimit).
-    int Query(Z3_ast cond, string *model) {
+    // allows), 2 unknown (rlimit). When `core_out != nullptr` (Stage 38A `--verdict=audit|claims|full`),
+    // extracts minimized unsat-core premise indices into `st.pc` (`-1` = negated goal) via `"|C"` CAS.
+    int Query(Z3_ast cond, string *model, vector<int> *core_out = nullptr, string *smt_hash_out = nullptr) {
         auto s = Z3_mk_solver(c);
         Z3_solver_inc_ref(c, s);
         auto p = Z3_mk_params(c);
         Z3_params_inc_ref(c, p);
         Z3_params_set_uint(c, p, rlimit_sym, rlimit);
+        if (core_out) Z3_params_set_bool(c, p, core_min_sym, true);
         Z3_solver_set_params(c, s, p);
-        for (auto a : st.pc) Z3_solver_assert(c, s, a);
-        Z3_solver_assert(c, s, Z3_mk_not(c, cond));
+        unordered_map<Z3_ast, int> lit_idx;
+        if (core_out) {
+            core_out->clear();
+            auto bsort = Z3_mk_bool_sort(c);
+            for (size_t i = 0; i < st.pc.size(); i++) {
+                auto lit = Z3_mk_const(c, Z3_mk_string_symbol(c, cat("__gs_uc_p_", i).c_str()), bsort);
+                lit_idx[lit] = (int)i;
+                Z3_solver_assert_and_track(c, s, st.pc[i], lit);
+            }
+            auto glit = Z3_mk_const(c, Z3_mk_string_symbol(c, "__gs_uc_goal"), bsort);
+            lit_idx[glit] = -1;
+            Z3_solver_assert_and_track(c, s, Z3_mk_not(c, cond), glit);
+        } else {
+            for (auto a : st.pc) Z3_solver_assert(c, s, a);
+            Z3_solver_assert(c, s, Z3_mk_not(c, cond));
+        }
 
         auto smt = Z3_solver_to_string(c, s);
         string_view smt_sv = smt ? smt : "";
         auto canon_smt = ast_hash::CanonicalizeSmtForCas(smt_sv);
-        auto meta_n = cat(z3_ver, "|", rlimit, "|N");
+        auto meta_n = cat(z3_ver, "|", rlimit, core_out ? "|C" : "|N");
         auto key_canon = cas::KeyHex2("z3", meta_n, canon_smt);
-        // When no counterexample model is needed, alpha-normalized SMT gives 100% CAS hits
-        // across variable/param renames and function reordering. When a model IS requested,
-        // check the alpha-normalized key first (if cached result is 0=proved or 2=unknown,
-        // no model is needed!), and use the exact-name key only for 1=refuted models so
-        // diagnostics still print the user's exact variable names.
+        if (smt_hash_out) *smt_hash_out = key_canon;
+        auto parse_core = [&](const string &csv) {
+            if (!core_out) return;
+            core_out->clear();
+            size_t pos = 0;
+            while (pos < csv.size()) {
+                size_t comma = csv.find(',', pos);
+                auto tok = csv.substr(pos, comma == string::npos ? string::npos : comma - pos);
+                if (!tok.empty()) core_out->push_back(atoi(tok.c_str()));
+                if (comma == string::npos) break;
+                pos = comma + 1;
+            }
+        };
         auto check_cached = [&](const string &k, bool allow_refuted_without_model) -> int {
             if (auto it = vc_cache.find(k); it != vc_cache.end()) {
                 if (it->second.first != 1 || allow_refuted_without_model || !model) {
-                    if (model) *model = it->second.second;
+                    if (core_out && it->second.first == 0) parse_core(it->second.second);
+                    else if (model && it->second.first == 1) *model = it->second.second;
                     return it->second.first;
                 }
             }
@@ -3841,7 +3879,8 @@ struct ContractProver {
                     string m = saved.size() > 1 ? saved.substr(1) : string();
                     vc_cache.emplace(k, make_pair(code, m));
                     if (code != 1 || allow_refuted_without_model || !model) {
-                        if (model) *model = std::move(m);
+                        if (core_out && code == 0) parse_core(m);
+                        else if (model && code == 1) *model = std::move(m);
                         return code;
                     }
                 }
@@ -3866,7 +3905,20 @@ struct ContractProver {
         auto r = Z3_solver_check(c, s);
         int code = r == Z3_L_FALSE ? 0 : r == Z3_L_TRUE ? 1 : 2;
         string m;
-        if (r == Z3_L_TRUE && model) {
+        string core_csv;
+        if (r == Z3_L_FALSE && core_out) {
+            auto core = Z3_solver_get_unsat_core(c, s);
+            Z3_ast_vector_inc_ref(c, core);
+            unsigned n = Z3_ast_vector_size(c, core);
+            for (unsigned j = 0; j < n; j++) {
+                auto a = Z3_ast_vector_get(c, core, j);
+                if (auto it = lit_idx.find(a); it != lit_idx.end()) core_out->push_back(it->second);
+            }
+            Z3_ast_vector_dec_ref(c, core);
+            std::sort(core_out->begin(), core_out->end());
+            for (size_t j = 0; j < core_out->size(); j++)
+                Append(core_csv, j ? "," : "", (*core_out)[j]);
+        } else if (r == Z3_L_TRUE && model) {
             auto zm = Z3_solver_get_model(c, s);
             Z3_model_inc_ref(c, zm);
             m = Z3_model_to_string(c, zm);
@@ -3874,9 +3926,10 @@ struct ContractProver {
             *model = m;
         }
         if (code != 1 || !model) {
-            vc_cache.emplace(key_canon, make_pair(code, string()));
+            vc_cache.emplace(key_canon, make_pair(code, core_out && code == 0 ? core_csv : string()));
             if (!cache_dir.empty()) {
                 string payload(1, (char)('0' + code));
+                if (core_out && code == 0) payload += core_csv;
                 cas::Put(key_canon, payload, "z3");
             }
         } else {
@@ -3939,7 +3992,22 @@ struct ContractProver {
     // Is the clause implied by the path condition? Proven: the check's condition becomes true.
     void Judge(IfExpr *ife, Z3_ast cond) {
         string model;
-        auto r = IsBool(cond) ? Query(cond, &model) : 3;
+        vector<int> core_ids;
+        string smt_hash;
+        bool want_core = !dry && (collect_claims || spec_audit);
+        auto r = IsBool(cond) ? Query(cond, &model, want_core ? &core_ids : nullptr,
+                                      want_core ? &smt_hash : nullptr) : 3;
+        if (r == 0 && want_core) {
+            int used_pc = 0;
+            for (int id : core_ids) if (id >= 0) used_pc++;
+            int pc_tot = (int)st.pc.size();
+            if (pc_tot > used_pc) unused_assumptions_total += (pc_tot - used_pc);
+            auto &ol = ife->Origin()->line;
+            z3_claims.push_back({
+                ife->contract == 1 ? "requires" : ife->contract == 2 ? "ensures" : "invariant",
+                ol.fileidx, ol.line, pc_tot, std::move(core_ids), std::move(smt_hash)
+            });
+        }
         // A function's own entry check waits for the verdicts of its calls (Finish).
         if (r != 0 && ife->contract == 1 && !inl && !dry && cur && Closed(cur)) {
             entries.push_back({ cur, ife, r, model });
@@ -4085,6 +4153,8 @@ struct ContractProver {
         int mut_total = (int)mutants.size(), mut_killed = 0;
         for (auto &m : mutants) mut_killed += m.killed;
         int mut_survived = mut_total - mut_killed;
+        int unbroken = 0;
+        for (auto &b : breaks) unbroken += (b.second == 0);
         if (cfg.stats) {
             if (total)
                 fprintf(cfg.msgs, "contracts: %d check(s), %d proved by z3 (%d vacuously), %d not proved, "
@@ -4103,13 +4173,14 @@ struct ContractProver {
                 fprintf(cfg.msgs, "z3 bounds: %d of %d index, %d of %d pop, %d of %d slice check(s) BCE kept proved (%d assert elided)\n",
                         idxproved, idxtotal, popproved, poptotal, sliceproved, slicetotal, assertproved);
             if (mut_total) {
-                int unbroken = 0;
-                for (auto &b : breaks) unbroken += b.second == 0;
                 fprintf(cfg.msgs, "mutants: %d made, %d killed, %d survived; %d of %d clause(s) no mutant breaks\n",
                         mut_total, mut_killed, mut_survived, unbroken, (int)breaks.size());
             }
         }
         if (cfg.verdict) {
+            // Stage 38A F5: Detect constant-folded statically-false contracts (`requires false` / `ensures false`)
+            // that Optimizer lowered into unconditional `B_ABORT("requires failed: ...")` erasing the IfExpr!
+            int folded_false_contracts = 0;
             auto bucket_of = [&](int fi) -> int {
                 if (fi < 0 || fi >= (int)ast.sources.size()) return 0;
                 if (ast.StdlibFile(fi)) return 2;
@@ -4133,6 +4204,28 @@ struct ContractProver {
             vector<SFunction *> shadow_fns;
             for (auto sf : ast.functions)
                 if (sf && sf->shadow_tested) shadow_fns.push_back(sf);
+            set<pair<int, int>> folded_seen;
+            function<void(Node *)> scan_folded_false = [&](Node *n) {
+                if (!n) return;
+                if (auto cl = Is<Call>(n); cl && cl->builtin == B_ABORT && cl->from_contract) {
+                    if (bucket_of(cl->line.fileidx) == 0 &&
+                        folded_seen.insert({ cl->line.fileidx, cl->line.line }).second) {
+                        string msg_s = (!cl->args.empty() && Is<StrLit>(cl->args[0]))
+                                           ? string(Is<StrLit>(cl->args[0])->val) : string("contract failed");
+                        folded_false_contracts++;
+                        vitems.push_back({ cl->line.fileidx, cl->line.line, cl->line.col,
+                                           "goose/contract/folded-false", "error",
+                                           cat("statically-false contract lowered to unconditional abort: ", msg_s) });
+                    }
+                }
+                // Do not descend into live contract `IfExpr::elseb` (only unconditional folded aborts count!).
+                if (auto ie = Is<IfExpr>(n); ie && ie->contract) {
+                    scan_folded_false(ie->cond);
+                    scan_folded_false(ie->thenb);
+                    return;
+                }
+                RunChildren(n, scan_folded_false);
+            };
             for (auto sp : ast.fnspecs) {
                 if (!sp->live || !sp->sf) continue;
                 int bk = bucket_of(sp->sf->line.fileidx);
@@ -4144,8 +4237,43 @@ struct ContractProver {
                     ScanBodyTraps(sp->body, add_trap, [&](const Line &ln) {
                         narrow_b[bucket_of(ln.fileidx)]++;
                     });
+                    scan_folded_false(sp->body);
                 }
             }
+            // Stage 38A: Deterministic BLAKE3 spec-lock digest over top-level program decl_fns + clauses + struct invariants + @spec::* notes
+            // (matches `ComptimeDeclTables` & `checks::spec_lock_digest` 100%).
+            string spec_lock_in;
+            for (auto d : ast.topdecls) {
+                if (auto fd = Is<FnDecl>(d); fd && fd->sf) {
+                    auto sf = fd->sf;
+                    if (bucket_of(sf->line.fileidx) != 0) continue;
+                    if (sf->qname.rfind("__gs", 0) == 0) continue;
+                    Append(spec_lock_in, "fn:", sf->qname, "\n");
+                    for (auto &c_s : sf->requires_src) Append(spec_lock_in, "req:", c_s, "\n");
+                    for (auto &c_s : sf->ensures_src) Append(spec_lock_in, "ens:", c_s, "\n");
+                    for (auto &nt : sf->notes)
+                        if (nt.name.rfind("spec::", 0) == 0 || nt.name == "monoid" || nt.name == "associative" || nt.name == "commutative")
+                            Append(spec_lock_in, "note:", nt.name, "(", nt.args, ")\n");
+                }
+            }
+            for (auto d : ast.topdecls) {
+                if (auto sd = Is<StructDecl>(d); sd && sd->st) {
+                    auto st_d = sd->st;
+                    if (st_d->isanon || bucket_of(st_d->line.fileidx) != 0) continue;
+                    for (auto inv : st_d->invariants) {
+                        string itxt;
+                        bool prev_dw = dumpwritten;
+                        dumpwritten = true;
+                        inv->Dump(itxt, 0);
+                        dumpwritten = prev_dw;
+                        Append(spec_lock_in, "inv:", st_d->qname, ":", itxt, "\n");
+                    }
+                    for (auto &nt : st_d->notes)
+                        if (nt.name.rfind("spec::", 0) == 0)
+                            Append(spec_lock_in, "snote:", st_d->qname, ":", nt.name, "(", nt.args, ")\n");
+                }
+            }
+            auto spec_lock_hex = Blake3::HashHex(spec_lock_in);
             std::sort(trap_sites.begin(), trap_sites.end(), [](const TrapSite &a, const TrapSite &b) {
                 return tie(a.file, a.line, a.col, a.kind_id) < tie(b.file, b.line, b.col, b.kind_id);
             });
@@ -4159,20 +4287,26 @@ struct ContractProver {
             };
             VerifyGpuAbortFree(ast, false);
             int kept = total - proven;
+            bool fail_unbroken = (mut_total > 0 && unbroken > 0);
             bool pass = kept == 0 && vacuous == 0 && unknown == 0 && overbudget == 0 &&
-                        lawfailed == 0 && ast.gpu_kernels_failed == 0 && (!cfg.mutate || mut_survived == 0);
+                        lawfailed == 0 && ast.gpu_kernels_failed == 0 &&
+                        folded_false_contracts == 0 &&
+                        (!cfg.mutate || (mut_survived == 0 && !fail_unbroken));
             int b_ie = bce_sum ? bce_sum->idxelided + idxproved : idxproved;
             int b_it = bce_sum ? bce_sum->idxtotal : idxtotal;
             int b_se = bce_sum ? bce_sum->slelided + sliceproved : sliceproved;
             int b_st = bce_sum ? bce_sum->sltotal : slicetotal;
+            const char *mode_s = cfg.verdict_mode.empty() ? "default" : cfg.verdict_mode.c_str();
             if (cfg.verdict_format == "json") {
                 fprintf(cfg.msgs,
-                        "{\"verdict\":\"%s\",\"contracts\":{\"proved\":%d,\"total\":%d,\"vacuous\":%d,\"kept\":%d,\"unknown\":%d,\"overbudget\":%d},"
+                        "{\"verdict\":\"%s\",\"mode\":\"%s\",\"spec_lock_blake3\":\"%s\","
+                        "\"contracts\":{\"proved\":%d,\"total\":%d,\"vacuous\":%d,\"kept\":%d,\"unknown\":%d,\"overbudget\":%d,\"folded_false\":%d},"
                         "\"laws\":{\"proved\":%d,\"total\":%d,\"failed\":%d},"
                         "\"gpu_kernels\":{\"proved\":%d,\"total\":%d,\"failed\":%d},"
                         "\"bounds\":{\"index_elided\":%d,\"index_total\":%d,\"pop_elided\":%d,\"pop_total\":%d,\"slice_elided\":%d,\"slice_total\":%d,\"assert_elided\":%d},"
                         "\"surviving_traps\":{\"total\":%d,\"bounds\":%d,\"div\":%d,\"overflow\":%d,\"assert\":%d,\"abort\":%d,\"sites\":[",
-                        pass ? "PASS" : "FAIL", proven, total, vacuous, kept, unknown, overbudget,
+                        pass ? "PASS" : "FAIL", mode_s, spec_lock_hex.c_str(),
+                        proven, total, vacuous, kept, unknown, overbudget, folded_false_contracts,
                         lawproven, lawtotal, lawfailed,
                         ast.gpu_kernels_proved, ast.gpu_kernels_total, ast.gpu_kernels_failed,
                         b_ie, b_it, popproved, poptotal, b_se, b_st, assertproved,
@@ -4203,8 +4337,50 @@ struct ContractProver {
                             si ? "," : "", JsonQ(sf->qname).c_str(), JsonQ(sf->shadow_ref).c_str(),
                             JsonQ(file).c_str(), max(1, sf->line.line));
                 }
-                fprintf(cfg.msgs, "],\"mutants\":{\"killed\":%d,\"total\":%d,\"survived\":%d},\"items\":[",
-                        mut_killed, mut_total, mut_survived);
+                fprintf(cfg.msgs, "],\"mutants\":{\"killed\":%d,\"total\":%d,\"survived\":%d,\"unbroken\":%d,\"clauses_tested\":%d},"
+                        "\"spec_audit\":{\"folded_false\":%d,\"unbroken\":%d,\"unused_assumptions\":%d,\"program_aborts\":%d,\"program_trusted\":%d,\"program_narrowing\":%d}",
+                        mut_killed, mut_total, mut_survived, unbroken, (int)breaks.size(),
+                        folded_false_contracts, unbroken, unused_assumptions_total,
+                        trap_counts_b[0][4], trusted_b[0], narrow_b[0]);
+                if (!cfg.audit_json.empty()) {
+                    fprintf(cfg.msgs, ",\"audit\":%s", cfg.audit_json.c_str());
+                }
+                if (collect_claims) {
+                    fprintf(cfg.msgs, ",\"claims\":{\"z3\":[");
+                    for (size_t ci = 0; ci < z3_claims.size(); ci++) {
+                        auto &zc = z3_claims[ci];
+                        auto file = zc.file >= 0 && zc.file < (int)ast.sources.size() ? ast.sources[zc.file].first : "?";
+                        fprintf(cfg.msgs, "%s{\"kind\":%s,\"file\":%s,\"line\":%d,\"pc_total\":%d,\"smt_hash\":\"%s\",\"core\":[",
+                                ci ? "," : "", JsonQ(zc.kind).c_str(), JsonQ(file).c_str(),
+                                max(1, zc.line), zc.pc_total, zc.smt_hash.c_str());
+                        for (size_t j = 0; j < zc.core_ids.size(); j++)
+                            fprintf(cfg.msgs, "%s%d", j ? "," : "", zc.core_ids[j]);
+                        fprintf(cfg.msgs, "]}");
+                    }
+                    fprintf(cfg.msgs, "],\"bce\":[");
+                    if (bce_sum) {
+                        for (size_t bi = 0; bi < bce_sum->claims.size(); bi++) {
+                            auto &bc = bce_sum->claims[bi];
+                            auto file = bc.file >= 0 && bc.file < (int)ast.sources.size() ? ast.sources[bc.file].first : "?";
+                            fprintf(cfg.msgs, "%s{\"kind\":%s,\"fn\":%s,\"file\":%s,\"line\":%d,\"col\":%d,\"subproofs\":[",
+                                    bi ? "," : "", JsonQ(bc.kind).c_str(), JsonQ(bc.fn_name).c_str(),
+                                    JsonQ(file).c_str(), max(1, bc.line), max(1, bc.col));
+                            for (size_t si = 0; si < bc.subproofs.size(); si++) {
+                                auto &sp = bc.subproofs[si];
+                                fprintf(cfg.msgs, "%s{\"kind\":%s,\"src\":%d,\"dst\":%d,\"bound\":%lld,\"edges\":[",
+                                        si ? "," : "", JsonQ(sp.kind).c_str(), sp.src, sp.dst, (long long)sp.bound);
+                                for (size_t ei = 0; ei < sp.edges.size(); ei++) {
+                                    auto &ed = sp.edges[ei];
+                                    fprintf(cfg.msgs, "%s[%d,%d,%lld]", ei ? "," : "", ed.from, ed.to, (long long)ed.w);
+                                }
+                                fprintf(cfg.msgs, "]}");
+                            }
+                            fprintf(cfg.msgs, "]}");
+                        }
+                    }
+                    fprintf(cfg.msgs, "]}");
+                }
+                fprintf(cfg.msgs, ",\"items\":[");
                 bool first = true;
                 auto emit_json_item = [&](const string &rule, const string &lvl, int fi, int ln, int col, const string &msg) {
                     auto file = fi >= 0 && fi < (int)ast.sources.size() ? ast.sources[fi].first : "?";
@@ -4220,6 +4396,12 @@ struct ContractProver {
                 for (auto &m : mutants)
                     if (!m.killed)
                         emit_json_item("goose/mutant/survived", "warning", m.file, m.line, 1, cat("mutant survived: ", m.what));
+                if (mut_total > 0) {
+                    for (auto &b : breaks)
+                        if (b.second == 0)
+                            emit_json_item("goose/mutant/unbroken", "warning", b.first.first, b.first.second, 1,
+                                           "contract clause unbroken by all generated mutants (possible tautology)");
+                }
                 fprintf(cfg.msgs, "]}\n");
             } else if (cfg.verdict_format == "sarif") {
                 fprintf(cfg.msgs,
@@ -4228,7 +4410,7 @@ struct ContractProver {
                         "\"rules\":[{\"id\":\"goose/contract/proved\"},{\"id\":\"goose/contract/kept\"},{\"id\":\"goose/contract/vacuous\"},"
                         "{\"id\":\"goose/contract/unknown\"},{\"id\":\"goose/law/associative\"},{\"id\":\"goose/law/commutative\"},"
                         "{\"id\":\"goose/law/monoid-left-id\"},{\"id\":\"goose/law/monoid-right-id\"},{\"id\":\"goose/law/invalid\"},"
-                        "{\"id\":\"goose/gpu/proved\"},{\"id\":\"goose/gpu/failed\"},{\"id\":\"goose/mutant/survived\"},"
+                        "{\"id\":\"goose/gpu/proved\"},{\"id\":\"goose/gpu/failed\"},{\"id\":\"goose/mutant/survived\"},{\"id\":\"goose/mutant/unbroken\"},{\"id\":\"goose/contract/folded-false\"},"
                         "{\"id\":\"goose/trap/bounds\"},{\"id\":\"goose/trap/div\"},{\"id\":\"goose/trap/overflow\"},"
                         "{\"id\":\"goose/trap/assert\"},{\"id\":\"goose/trap/abort\"}]}},"
                         "\"properties\":{\"verdict\":\"%s\",\"contractsProved\":%d,\"contractsTotal\":%d,\"overbudget\":%d,"
@@ -4264,14 +4446,20 @@ struct ContractProver {
                 for (auto &m : mutants)
                     if (!m.killed)
                         emit_res("goose/mutant/survived", "warning", m.file, m.line, 1, cat("mutant survived: ", m.what));
+                if (mut_total > 0) {
+                    for (auto &b : breaks)
+                        if (b.second == 0)
+                            emit_res("goose/mutant/unbroken", "warning", b.first.first, b.first.second, 1,
+                                     "contract clause unbroken by all generated mutants (possible tautology)");
+                }
                 for (auto &ts : trap_sites)
                     emit_res(cat("goose/trap/", ts.kind), "note", ts.file, ts.line, ts.col,
                              cat("surviving runtime ", ts.kind, " trap"));
                 fprintf(cfg.msgs, "]}]}\n");
             } else {
-                fprintf(cfg.msgs, "verdict: %s\n", pass ? "PASS" : "FAIL");
-                fprintf(cfg.msgs, "  contracts: %d/%d proved (%d vacuous, %d kept, %d unknown)\n",
-                        proven, total, vacuous, kept, unknown);
+                fprintf(cfg.msgs, "verdict: %s (mode=%s, spec_lock=%s)\n", pass ? "PASS" : "FAIL", mode_s, spec_lock_hex.c_str());
+                fprintf(cfg.msgs, "  contracts: %d/%d proved (%d vacuous, %d kept, %d unknown, %d folded_false)\n",
+                        proven, total, vacuous, kept, unknown, folded_false_contracts);
                 fprintf(cfg.msgs, "  laws:      %d/%d proved (%d failed)\n", lawproven, lawtotal, lawfailed);
                 if (ast.gpu_kernels_total > 0)
                     fprintf(cfg.msgs, "  gpu:       %d/%d kernels proved abortfree + race-free (%d failed)\n",
@@ -4290,8 +4478,8 @@ struct ContractProver {
                     fprintf(cfg.msgs, "  shadow:    %d function(s) runtime shadow-tested (not Z3-proved)\n",
                             (int)shadow_fns.size());
                 if (cfg.mutate)
-                    fprintf(cfg.msgs, "  mutants:   %d/%d killed (%d survived)\n",
-                            mut_killed, mut_total, mut_survived);
+                    fprintf(cfg.msgs, "  mutants:   %d/%d killed (%d survived, %d unbroken)\n",
+                            mut_killed, mut_total, mut_survived, unbroken);
             }
             if (!pass) return 1;
         }

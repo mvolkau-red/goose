@@ -514,6 +514,7 @@ struct Parser {
         for (size_t i = 0; i < clauses.size(); i++) {
             auto q = clauses[i];
             auto a = New<Call>(q->line, New<Ident>(q->line, ast.propmode ? "__contract_fail" : "abort", curns));
+            a->from_contract = true;
             a->args.push_back(New<StrLit>(q->line, cat(what, " failed: ", texts[i])));
             auto fail = New<Block>(q->line);
             fail->stmts.push_back(a);

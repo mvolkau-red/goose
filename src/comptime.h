@@ -307,7 +307,7 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
                 if (!f.notes.empty()) emitnotes(cat(owner, ".", f.name), f.notes);
             }
     };
-    int64_t nfns = 0;
+    int64_t nfns = 0, nstructs = 0;
     unordered_map<const SFunction *, int64_t> fn_index;
     vector<const SFunction *> fn_list;
     for (auto d : ast.topdecls) {
@@ -353,7 +353,17 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
             out.S(DT_STRUCT, sd->st->qname);
             out.S(DT_STRUCT, file_of(sd->st->line)); out.I(DT_STRUCT, sd->st->line.line);
             if (!sd->st->notes.empty()) emitnotes(sd->st->qname, sd->st->notes);
+            for (auto inv : sd->st->invariants) {
+                string itxt;
+                bool prev_dw = dumpwritten;
+                dumpwritten = true;
+                inv->Dump(itxt, 0);
+                dumpwritten = prev_dw;
+                row({ "invariant", sd->st->qname, itxt });
+                out.I(DT_CLAUSE, -(nstructs + 1)); out.I(DT_CLAUSE, 2); out.S(DT_CLAUSE, itxt);
+            }
             fields(sd->st->qname, sd->st->fields);
+            nstructs++;
         } else if (auto ed = Is<EnumDecl>(d)) {
             row({ "enum", ed->en->qname });
             out.S(DT_ENUM, ed->en->qname);
@@ -421,7 +431,9 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
         int64_t loc_flags = (sf->trusted ? 1 : 0) |
                             (ast.StdlibFile(sf->line.fileidx) ? 2 : 0) |
                             (sf->isexport ? 4 : 0) |
-                            (sf->isextern ? 8 : 0);
+                            (sf->isextern ? 8 : 0) |
+                            (((sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.filepkg.size() && ast.filepkg[sf->line.fileidx] > 0) ||
+                              ast.FetchedOrBuiltinFile(sf->line.fileidx)) ? 16 : 0);
         out.I(DT_FN_LOC, fi); out.S(DT_FN_LOC, ffile);
         out.I(DT_FN_LOC, sf->line.line); out.I(DT_FN_LOC, loc_flags);
 
@@ -1955,7 +1967,7 @@ inline void EvaluateComptimeNotes(Ast &ast, const ComptimeEnv &env) {
                             r = neg ? (prod == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)prod) : (int64_t)prod;
                         }
                     } else if (b->op == T_DIV) { if (rv.ival == 0 || (lv.ival == INT64_MIN && rv.ival == -1)) return false; r = lv.ival / rv.ival; }
-                    else if (b->op == T_MOD) { if (rv.ival == 0 || (lv.ival == INT64_MIN && rv.ival == -1)) return false; r = lv.ival % rv.ival; }
+                    else if (b->op == T_MOD) { if (rv.ival == 0) return false; r = EuclidMod(lv.ival, rv.ival); }
                     else if (b->op == T_SHL) {
                         if (lv.ival < 0 || rv.ival < 0 || rv.ival >= 63) return false;
                         uint64_t ur = (uint64_t)lv.ival << (unsigned)rv.ival;
