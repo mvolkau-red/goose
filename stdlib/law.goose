@@ -131,16 +131,16 @@ fn emit_proofs() {
                 fail(str("@law::idempotent on `", owner, "` requires signature fn(T) -> T"), "<law>", 1);
             }
             let pn = p_names[0];
-            format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ")", req_s[..],
-                   " -> bool ensures result { return ", owner, "(", owner, "(", pn, ")) == ", owner, "(", pn, "); }\n");
+            format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
+                   " ensures result { return ", owner, "(", owner, "(", pn, ")) == ", owner, "(", pn, "); }\n");
             z3_count += 1;
         } else if kind == "roundtrip" {
             if p_tys.len != 1 || arg.len == 0 {
                 fail(str("@law::roundtrip on `", owner, "` requires 1 parameter and non-empty decode target"), "<law>", 1);
             }
             let pn = p_names[0];
-            format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ")", req_s[..],
-                   " -> bool ensures result { return ", arg, "(", owner, "(", pn, ")) == ", pn, "; }\n");
+            format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
+                   " ensures result { return ", arg, "(", owner, "(", pn, ")) == ", pn, "; }\n");
             z3_count += 1;
         } else if kind == "equiv" {
             if p_tys.len < 1 || p_tys.len > 2 || arg.len == 0 {
@@ -148,13 +148,13 @@ fn emit_proofs() {
             }
             if p_tys.len == 1 {
                 let pn = p_names[0];
-                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ")", req_s[..],
-                       " -> bool ensures result { return ", owner, "(", pn, ") == ", arg, "(", pn, "); }\n");
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
+                       " ensures result { return ", owner, "(", pn, ") == ", arg, "(", pn, "); }\n");
             } else {
                 let p0 = p_names[0];
                 let p1 = p_names[1];
-                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", p0, ": ", p_tys[0], ", ", p1, ": ", p_tys[1], ")", req_s[..],
-                       " -> bool ensures result { return ", owner, "(", p0, ", ", p1, ") == ", arg, "(", p0, ", ", p1, "); }\n");
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", p0, ": ", p_tys[0], ", ", p1, ": ", p_tys[1], ") -> bool", req_s[..],
+                       " ensures result { return ", owner, "(", p0, ", ", p1, ") == ", arg, "(", p0, ", ", p1, "); }\n");
             }
             z3_count += 1;
         } else if kind == "conservation" {
@@ -162,8 +162,8 @@ fn emit_proofs() {
                 fail(str("@law::conservation on `", owner, "` requires fn(T) -> T and non-empty measure target"), "<law>", 1);
             }
             let pn = p_names[0];
-            format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ")", req_s[..],
-                   " -> bool ensures result { return ", arg, "(", owner, "(", pn, ")) == ", arg, "(", pn, "); }\n");
+            format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
+                   " ensures result { return ", arg, "(", owner, "(", pn, ")) == ", arg, "(", pn, "); }\n");
             z3_count += 1;
         } else if kind == "commutative" {
             if p_tys.len != 2 || p_tys[0] != p_tys[1] {

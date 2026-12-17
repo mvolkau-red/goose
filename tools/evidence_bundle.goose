@@ -1,30 +1,38 @@
-// Stage 37C: Ed25519-Signed BLAKE3 Compliance Evidence Bundle Tool (`tools/evidence_bundle.goose`).
+// Stage 37C / 38C: Ed25519-Signed BLAKE3 Compliance Evidence Bundle Tool (`tools/evidence_bundle.goose`).
 // Packages static audit artifacts (`checks::audit_coverage`, `--audit --format=json` summary,
-// `--audit-policy` verdict, and RFC 6962 `merkle_log::SignedCheckpoint`) into one canonical
-// BLAKE3-hashed, domain-separated Ed25519-signed JSON bundle (`schema: "gfork.evidence.v1"`).
+// `--audit-policy` verdict, Stage 38A F5 `VerdictManifest` (`--verdict=full`), `--spec-lock` digest,
+// Stage 38C `#doc` living-spec digest, Stage 38B F3 `cas.v2` key, and RFC 6962
+// `merkle_log::SignedCheckpoint` + witness pubkey) into one canonical BLAKE3-hashed, domain-separated
+// Ed25519-signed JSON bundle (`schema: "gfork.evidence.v2"`).
 //
 // Usage:
 //   goose run tools/evidence_bundle.goose -- --selftest
-//   goose run tools/evidence_bundle.goose -- --verify <bundle.json> --pub <pub.pem>
-//   goose run tools/evidence_bundle.goose -- --verify <bundle.json> --allow-unpinned
-import std, os, json, base64, blake3, tls_crypto, merkle_log;
+//   goose run tools/evidence_bundle.goose -- --emit <target.goose> --out <bundle.json> --pub-out <pub.pem> [--doc-digest <doc.blake3>] [--cas-store] [--require-pass]
+//   goose run tools/evidence_bundle.goose -- --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned) [--allow-failed]
+import std, os, proc, json, base64, blake3, tls_crypto, merkle_log, cas, doc;
 
-const EVIDENCE_SCHEMA: const u8[:] = "gfork.evidence.v1";
+const EVIDENCE_SCHEMA: const u8[:] = "gfork.evidence.v2";
 
 // All fields required (no defaults -> strict `json::decode` rejects any omitted field!).
 root struct EvidenceClaims {
-    schema:              u8[>..],
-    target:              u8[>..],
-    created_wall_sec:    i64,
-    audit_coverage_ok:   bool,
-    audit_perimeter_ok:  bool,
-    audit_policy_ok:     bool,
-    audit_json_blake3:   u8[>..],
-    policy_name:         u8[>..],
-    merkle_tree_size:    i64,
-    merkle_root_hex:     u8[>..],
-    merkle_chain_hex:    u8[>..],
-    merkle_sig_hex:      u8[>..],
+    schema:                  u8[>..],
+    target:                  u8[>..],
+    created_wall_sec:        i64,
+    audit_coverage_ok:       bool,
+    audit_perimeter_ok:      bool,
+    audit_policy_ok:         bool,
+    verdict_full_ok:         bool,
+    audit_json_blake3:       u8[>..],
+    verdict_manifest_blake3: u8[>..],
+    spec_lock_blake3:        u8[>..],
+    doc_digest_blake3:       u8[>..],
+    cas_key_hex:             u8[>..],
+    policy_name:             u8[>..],
+    merkle_tree_size:        i64,
+    merkle_pub_hex:          u8[>..],
+    merkle_root_hex:         u8[>..],
+    merkle_chain_hex:        u8[>..],
+    merkle_sig_hex:          u8[>..],
 }
 
 root struct EvidenceEnvelope {
@@ -44,11 +52,24 @@ fn hex_encode(src: const u8[:], out: u8[>..]&) {
     }
 }
 
+pure fn is_lower_hex(s: const u8[:], want_len: i64) -> bool {
+    if s.len != want_len { return false; }
+    for b in s {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f');
+        if !ok { return false; }
+    }
+    return true;
+}
+
 fn reset_claims(c: EvidenceClaims&) {
     c.schema.clear(); c.target.clear(); c.created_wall_sec = 0;
-    c.audit_coverage_ok = false; c.audit_perimeter_ok = false; c.audit_policy_ok = false;
-    c.audit_json_blake3.clear(); c.policy_name.clear(); c.merkle_tree_size = 0;
-    c.merkle_root_hex.clear(); c.merkle_chain_hex.clear(); c.merkle_sig_hex.clear();
+    c.audit_coverage_ok = false; c.audit_perimeter_ok = false;
+    c.audit_policy_ok = false; c.verdict_full_ok = false;
+    c.audit_json_blake3.clear(); c.verdict_manifest_blake3.clear();
+    c.spec_lock_blake3.clear(); c.doc_digest_blake3.clear(); c.cas_key_hex.clear();
+    c.policy_name.clear(); c.merkle_tree_size = 0;
+    c.merkle_pub_hex.clear(); c.merkle_root_hex.clear();
+    c.merkle_chain_hex.clear(); c.merkle_sig_hex.clear();
 }
 
 // Domain-separated Ed25519 signing input preventing cross-protocol signature confusion.
@@ -57,19 +78,47 @@ fn signing_input(digest_hex: const u8[:], out: u8[>..]&) {
     format(out, EVIDENCE_SCHEMA, "\n", digest_hex);
 }
 
-// Builds and Ed25519-signs a compliance evidence bundle JSON document.
+// Computes the deterministic semantic F3 `cas.v2` key binding target + verdict + spec_lock + doc + audit.
+fn derive_evidence_cas_key(target: const u8[:], vm_hex: const u8[:], spec_lock_hex: const u8[:],
+                           doc_hex: const u8[:], audit_hex: const u8[:], out_hex: u8[>..]&) {
+    var payload: u8[>..] = [];
+    format(payload, target, "\n", vm_hex, "\n", spec_lock_hex, "\n", doc_hex, "\n", audit_hex);
+    cas::key_hex("evidence1", payload[..], out_hex);
+}
+
+// Builds and Ed25519-signs a `gfork.evidence.v2` compliance evidence bundle.
+// `spec_lock_hex` and `doc_digest_hex` MUST already be canonical 64-char lowercase hex BLAKE3 digests
+// (e.g. `VerdictManifest.spec_lock_blake3` and `doc::digest_hex(...)`) — never double-hashed!
 fn build_bundle(target: const u8[:], created_wall_sec: i64,
-                audit_coverage_ok: bool, audit_perimeter_ok: bool, audit_policy_ok: bool,
-                audit_json: const u8[:], policy_name: const u8[:],
-                ckpt: const merkle_log::SignedCheckpoint&,
+                audit_coverage_ok: bool, audit_perimeter_ok: bool,
+                audit_policy_ok: bool, verdict_full_ok: bool,
+                audit_json: const u8[:], verdict_manifest_json: const u8[:],
+                spec_lock_hex: const u8[:], doc_digest_hex: const u8[:],
+                policy_name: const u8[:],
+                ckpt: const merkle_log::SignedCheckpoint&, merkle_pub32: const u8[:],
                 priv_pem: const u8[:], pub_pem: const u8[:],
-                out_json: u8[>..]&) -> bool {
+                out_json: u8[>..]&, out_cas_key: u8[>..]&) -> bool {
     out_json.clear();
-    if target.len == 0 || priv_pem.len == 0 || pub_pem.len == 0 { return false; }
+    out_cas_key.clear();
+    if target.len == 0 || created_wall_sec <= 0 || priv_pem.len == 0 || pub_pem.len == 0 ||
+       policy_name.len == 0 || (policy_name == "none" && audit_policy_ok) ||
+       ckpt.tree_size <= 0 || merkle_pub32.len != 32 ||
+       !is_lower_hex(spec_lock_hex, 64) || !is_lower_hex(doc_digest_hex, 64) {
+        return false;
+    }
 
     var audit_hex: u8[>..] = [];
     let ad = blake3::hash(audit_json);
     hex_encode(ad[..], audit_hex);
+
+    var vm_hex: u8[>..] = [];
+    let vmd = blake3::hash(verdict_manifest_json);
+    hex_encode(vmd[..], vm_hex);
+
+    derive_evidence_cas_key(target, vm_hex[..], spec_lock_hex, doc_digest_hex, audit_hex[..], out_cas_key);
+
+    var mpub_hex: u8[>..] = [];
+    hex_encode(merkle_pub32, mpub_hex);
 
     var root_hex: u8[>..] = [];
     hex_encode(ckpt.mmr_root[..], root_hex);
@@ -83,13 +132,21 @@ fn build_bundle(target: const u8[:], created_wall_sec: i64,
     var claims = EvidenceClaims {
         schema: [], target: [], created_wall_sec: created_wall_sec,
         audit_coverage_ok: audit_coverage_ok, audit_perimeter_ok: audit_perimeter_ok,
-        audit_policy_ok: audit_policy_ok, audit_json_blake3: [], policy_name: [],
-        merkle_tree_size: ckpt.tree_size, merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
+        audit_policy_ok: audit_policy_ok, verdict_full_ok: verdict_full_ok,
+        audit_json_blake3: [], verdict_manifest_blake3: [],
+        spec_lock_blake3: [], doc_digest_blake3: [], cas_key_hex: [],
+        policy_name: [], merkle_tree_size: ckpt.tree_size,
+        merkle_pub_hex: [], merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
     };
     claims.schema.append(EVIDENCE_SCHEMA);
     claims.target.append(target);
     claims.audit_json_blake3.append(audit_hex[..]);
+    claims.verdict_manifest_blake3.append(vm_hex[..]);
+    claims.spec_lock_blake3.append(spec_lock_hex);
+    claims.doc_digest_blake3.append(doc_digest_hex);
+    claims.cas_key_hex.append(out_cas_key[..]);
     claims.policy_name.append(policy_name);
+    claims.merkle_pub_hex.append(mpub_hex[..]);
     claims.merkle_root_hex.append(root_hex[..]);
     claims.merkle_chain_hex.append(chain_hex[..]);
     claims.merkle_sig_hex.append(msig_hex[..]);
@@ -121,8 +178,9 @@ fn build_bundle(target: const u8[:], created_wall_sec: i64,
     return true;
 }
 
-// Strictly decodes an evidence bundle, checks schema + required fields + BLAKE3 digest +
-// domain-separated Ed25519 signature, and pins `expected_pub_pem` when non-empty.
+// Strictly decodes an evidence bundle, validating schema, required lowercase hex digests,
+// positive timestamps/tree_size, F3 `cas.v2` semantic key integrity, BLAKE3 digest, and
+// domain-separated Ed25519 signature (pinning `expected_pub_pem` when non-empty).
 fn verify_bundle(bundle_json: const u8[:], expected_pub_pem: const u8[:],
                  claims_out: EvidenceClaims&) -> bool {
     reset_claims(claims_out);
@@ -145,10 +203,160 @@ fn verify_bundle(bundle_json: const u8[:], expected_pub_pem: const u8[:],
     }
     let ok_c, _ = json::decode<EvidenceClaims>(env.claims_json[..], claims_out, true, false);
     if !ok_c || claims_out.schema[..] != EVIDENCE_SCHEMA || claims_out.target.len == 0 ||
-       claims_out.audit_json_blake3.len != 64 || claims_out.merkle_root_hex.len != 64 {
+       claims_out.policy_name.len == 0 ||
+       (claims_out.policy_name[..] == "none" && claims_out.audit_policy_ok) ||
+       claims_out.created_wall_sec <= 0 || claims_out.merkle_tree_size <= 0 ||
+       !is_lower_hex(claims_out.audit_json_blake3[..], 64) ||
+       !is_lower_hex(claims_out.verdict_manifest_blake3[..], 64) ||
+       !is_lower_hex(claims_out.spec_lock_blake3[..], 64) ||
+       !is_lower_hex(claims_out.doc_digest_blake3[..], 64) ||
+       !is_lower_hex(claims_out.cas_key_hex[..], 64) ||
+       !is_lower_hex(claims_out.merkle_pub_hex[..], 64) ||
+       !is_lower_hex(claims_out.merkle_root_hex[..], 64) ||
+       !is_lower_hex(claims_out.merkle_chain_hex[..], 64) ||
+       !is_lower_hex(claims_out.merkle_sig_hex[..], 128) {
         reset_claims(claims_out);
         return false;
     }
+    var expected_cas: u8[>..] = [];
+    derive_evidence_cas_key(claims_out.target[..], claims_out.verdict_manifest_blake3[..],
+                            claims_out.spec_lock_blake3[..], claims_out.doc_digest_blake3[..],
+                            claims_out.audit_json_blake3[..], expected_cas);
+    if claims_out.cas_key_hex[..] != expected_cas[..] {
+        reset_claims(claims_out);
+        return false;
+    }
+    return true;
+}
+
+fn resolve_goose_bin(out: u8[>..]&) {
+    out.clear();
+    if env("GOOSE_BIN", out) && out.len > 0 { return; }
+    out.clear();
+    if env("GOOSE_EXE", out) && out.len > 0 { return; }
+    out.clear();
+    #if TARGET_OS == "windows" {
+        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
+    } else {
+        if file_exists("build/goose") { out.append("build/goose"); return; }
+    }
+    out.append("goose");
+}
+
+// Parses top-level `"verdict"` and `"spec_lock_blake3"` from `VerdictManifest` JSON strictly.
+fn parse_verdict_manifest(verdict_json: const u8[:], verdict_pass_out: bool&, spec_lock_out: u8[>..]&) -> bool {
+    verdict_pass_out = false;
+    spec_lock_out.clear();
+    let trimmed = trim(verdict_json);
+    if trimmed.len == 0 || trimmed[0] != '{' { return false; }
+    var r = json::reader(trimmed);
+    var scratch: u8[>..] = [];
+    var tmp_sl: u8[64] = [0; 64];
+    var seen_verdict = false;
+    var seen_sl = false;
+    json::each_member_decoded(r) { key =>
+        if key == "verdict" {
+            scratch.clear();
+            let v = json::read_string(r, scratch);
+            if v == "PASS" { verdict_pass_out = true; seen_verdict = true; }
+            else if v == "FAIL" { verdict_pass_out = false; seen_verdict = true; }
+        } else if key == "spec_lock_blake3" {
+            scratch.clear();
+            let sl = json::read_string(r, scratch);
+            if is_lower_hex(sl, 64) {
+                for j in 0..64 { tmp_sl[j] = sl[j]; }
+                seen_sl = true;
+            }
+        } else {
+            json::skip(r);
+        }
+    };
+    if !json::finish(r) || !seen_verdict || !seen_sl { return false; }
+    spec_lock_out.append(tmp_sl[..]);
+    return true;
+}
+
+fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: const u8[:],
+                   doc_digest_path: const u8[:], store_cas: bool, require_pass: bool) -> bool {
+    if out_path.len == 0 && !store_cas {
+        write_stderr("evidence_bundle: --emit requires --out <bundle.json> and/or --cas-store\n");
+        return false;
+    }
+    let src, ok_src = read_file(target);
+    if !ok_src || src.len == 0 {
+        write_stderr(str("evidence_bundle: cannot read target `", target, "`\n")[..]);
+        return false;
+    }
+    var gbin: u8[>..] = [];
+    resolve_goose_bin(gbin);
+    let gbin_s: const u8[:] = gbin[..];
+    var v_out: u8[>..] = [];
+    var v_err: u8[>..] = [];
+    let rc = proc::run_args([gbin_s, "check", "--verdict=full", "--format=json", target], v_out, v_err);
+    let manifest_raw: const u8[:] = if v_out.len > 0 { v_out[..] } else { v_err[..] };
+    if rc < 0 || manifest_raw.len == 0 {
+        write_stderr("evidence_bundle: failed to execute `goose check --verdict=full --format=json`\n");
+        return false;
+    }
+    var manifest_pass = false;
+    var spec_lock_hex: u8[>..] = [];
+    if !parse_verdict_manifest(manifest_raw, manifest_pass, spec_lock_hex) {
+        write_stderr("evidence_bundle: malformed VerdictManifest JSON (missing verdict or 64-hex spec_lock_blake3)\n");
+        return false;
+    }
+    let verdict_ok = (rc == 0) && manifest_pass;
+    if require_pass && !verdict_ok {
+        write_stderr(str("evidence_bundle: --require-pass failed (`--verdict=full` exited ", rc, ")\n")[..]);
+        return false;
+    }
+
+    // Use explicit `--doc-digest <doc.blake3>` from `doc_serve` when provided, else hash source via `doc::digest_hex`.
+    var doc_hex: u8[>..] = [];
+    if doc_digest_path.len > 0 {
+        let raw_d, ok_d = read_file(doc_digest_path);
+        let td = trim(raw_d[..]);
+        if !ok_d || !is_lower_hex(td, 64) {
+            write_stderr("evidence_bundle: invalid --doc-digest (expected 64 lowercase hex chars)\n");
+            return false;
+        }
+        doc_hex.append(td);
+    } else {
+        doc::digest_hex(src[..], doc_hex);
+    }
+
+    var priv_pem: u8[>..] = [];
+    var pub_pem: u8[>..] = [];
+    if tls_crypto::keygen_pem(tls_crypto::ALG_ED25519, priv_pem, pub_pem) != 1 { return false; }
+    defer secure_zero(priv_pem[..]);
+
+    var log = merkle_log::MerkleLog {};
+    let d0 = blake3::hash(manifest_raw);
+    let _ = merkle_log::append_leaf_digest(log, d0, 1);
+    let ed, ok_ed = tls_crypto::ed25519_signer_generate();
+    defer tls_crypto::ed25519_signer_zeroize(ed);
+    if !ok_ed { return false; }
+    let ckpt = merkle_log::make_checkpoint(log, ed, 1);
+
+    // Note: `--verdict=full` runs `--audit` + mutation testing (not `--audit-policy`), so
+    // `audit_policy_ok` stays honestly `false` with `policy_name = "none"` unless evaluated.
+    var bundle: u8[>..] = [];
+    var cas_key: u8[>..] = [];
+    if !build_bundle(target, time_ns() / 1000000000,
+                     verdict_ok, verdict_ok, false, verdict_ok,
+                     manifest_raw, manifest_raw, spec_lock_hex[..], doc_hex[..], "none",
+                     ckpt, ed.pub[..], priv_pem[..], pub_pem[..], bundle, cas_key) {
+        return false;
+    }
+    var env_cas_key: u8[>..] = [];
+    cas::key_hex("evidence_env1", bundle[..], env_cas_key);
+    if out_path.len > 0 && !write_file(out_path, bundle[..]) { return false; }
+    if pub_out_path.len > 0 && !write_file(pub_out_path, pub_pem[..]) { return false; }
+    if store_cas {
+        if !cas::put(env_cas_key[..], "evidence.json", bundle[..]) { return false; }
+    }
+    print("evidence_bundle: EMIT target=", target, " verdict_full=", verdict_ok,
+          " spec_lock=", spec_lock_hex[..], " cas_key=", cas_key[..],
+          " cas_obj=", env_cas_key[..], " bytes=", bundle.len);
     return true;
 }
 
@@ -171,20 +379,46 @@ fn selftest() -> bool {
     if !ok_ed { return false; }
     let ckpt = merkle_log::make_checkpoint(log, ed, 1);
 
-    var bundle: u8[>..] = [];
-    if !build_bundle("examples/live_auction.goose", 1734372000, true, true, true,
-                     "{\"trusted\":0,\"extern\":0}", "zero_trust.policy",
-                     ckpt, priv_pem[..], pub_pem[..], bundle) {
+    let sl_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var doc_hex: u8[>..] = [];
+    doc::digest_hex("# Living Doc\n@ref(reduce_bid)", doc_hex);
+
+    // Reject non-hex spec_lock_hex at build time!
+    var dummy_b: u8[>..] = [];
+    var dummy_k: u8[>..] = [];
+    if build_bundle("examples/live_auction.goose", 1734372000, true, true, true, true,
+                    "{}", "{}", "not-valid-hex", doc_hex[..], "p",
+                    ckpt, ed.pub[..], priv_pem[..], pub_pem[..], dummy_b, dummy_k) {
         return false;
     }
+
+    var bundle: u8[>..] = [];
+    var cas_key: u8[>..] = [];
+    if !build_bundle("examples/live_auction.goose", 1734372000, true, true, true, true,
+                     "{\"trusted\":0,\"extern\":0}",
+                     "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+                     sl_hex, doc_hex[..], "zero_trust.policy",
+                     ckpt, ed.pub[..], priv_pem[..], pub_pem[..], bundle, cas_key) {
+        return false;
+    }
+    if cas_key.len != 64 { return false; }
+
     var got = EvidenceClaims {
         schema: [], target: [], created_wall_sec: 0,
-        audit_coverage_ok: false, audit_perimeter_ok: false, audit_policy_ok: false,
-        audit_json_blake3: [], policy_name: [], merkle_tree_size: 0,
-        merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
+        audit_coverage_ok: false, audit_perimeter_ok: false,
+        audit_policy_ok: false, verdict_full_ok: false,
+        audit_json_blake3: [], verdict_manifest_blake3: [],
+        spec_lock_blake3: [], doc_digest_blake3: [], cas_key_hex: [],
+        policy_name: [], merkle_tree_size: 0,
+        merkle_pub_hex: [], merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
     };
     if !verify_bundle(bundle[..], pub_pem[..], got) { return false; }
-    if !got.audit_coverage_ok || !got.audit_perimeter_ok || got.merkle_tree_size != 1 { return false; }
+    // Verify `spec_lock_blake3` is preserved verbatim (NOT double-hashed!)
+    if !got.audit_coverage_ok || !got.audit_perimeter_ok || !got.verdict_full_ok ||
+       got.merkle_tree_size != 1 || got.spec_lock_blake3[..] != sl_hex ||
+       got.doc_digest_blake3[..] != doc_hex[..] || got.cas_key_hex[..] != cas_key[..] {
+        return false;
+    }
 
     // Wrong pinned pubkey MUST fail (and reset `got`)!
     if verify_bundle(bundle[..], other_pub[..], got) || got.audit_coverage_ok { return false; }
@@ -209,7 +443,14 @@ fn main() {
     let av = args();
     var verify_path: const u8[:] = "";
     var pub_path: const u8[:] = "";
+    var emit_target: const u8[:] = "";
+    var out_path: const u8[:] = "";
+    var pub_out_path: const u8[:] = "";
+    var doc_digest_path: const u8[:] = "";
     var allow_unpinned = false;
+    var allow_failed = false;
+    var store_cas = false;
+    var require_pass = false;
     var do_selftest = false;
     var i: i64 = 1;
     while i < av.len {
@@ -217,6 +458,12 @@ fn main() {
             do_selftest = true;
         } else if av[i] == "--allow-unpinned" {
             allow_unpinned = true;
+        } else if av[i] == "--allow-failed" {
+            allow_failed = true;
+        } else if av[i] == "--cas-store" {
+            store_cas = true;
+        } else if av[i] == "--require-pass" {
+            require_pass = true;
         } else if av[i] == "--verify" {
             if i + 1 >= av.len || av[i + 1].len == 0 {
                 write_stderr("evidence_bundle: --verify requires <bundle.json>\n");
@@ -231,11 +478,45 @@ fn main() {
             }
             pub_path = av[i + 1];
             i += 1;
+        } else if av[i] == "--emit" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                write_stderr("evidence_bundle: --emit requires <target.goose>\n");
+                exit(2);
+            }
+            emit_target = av[i + 1];
+            i += 1;
+        } else if av[i] == "--out" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                write_stderr("evidence_bundle: --out requires <bundle.json>\n");
+                exit(2);
+            }
+            out_path = av[i + 1];
+            i += 1;
+        } else if av[i] == "--pub-out" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                write_stderr("evidence_bundle: --pub-out requires <pub.pem>\n");
+                exit(2);
+            }
+            pub_out_path = av[i + 1];
+            i += 1;
+        } else if av[i] == "--doc-digest" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                write_stderr("evidence_bundle: --doc-digest requires <doc.blake3>\n");
+                exit(2);
+            }
+            doc_digest_path = av[i + 1];
+            i += 1;
         } else {
             write_stderr(str("evidence_bundle: unknown option `", av[i], "`\n")[..]);
             exit(2);
         }
         i += 1;
+    }
+    if emit_target.len > 0 {
+        if !emit_for_target(emit_target, out_path, pub_out_path, doc_digest_path, store_cas, require_pass) {
+            exit(1);
+        }
+        return;
     }
     if verify_path.len > 0 {
         if pub_path.len == 0 && !allow_unpinned {
@@ -252,20 +533,29 @@ fn main() {
         }
         var c = EvidenceClaims {
             schema: [], target: [], created_wall_sec: 0,
-            audit_coverage_ok: false, audit_perimeter_ok: false, audit_policy_ok: false,
-            audit_json_blake3: [], policy_name: [], merkle_tree_size: 0,
-            merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
+            audit_coverage_ok: false, audit_perimeter_ok: false,
+            audit_policy_ok: false, verdict_full_ok: false,
+            audit_json_blake3: [], verdict_manifest_blake3: [],
+            spec_lock_blake3: [], doc_digest_blake3: [], cas_key_hex: [],
+            policy_name: [], merkle_tree_size: 0,
+            merkle_pub_hex: [], merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
         };
         if !verify_bundle(raw[..], expected_pub[..], c) {
-            write_stderr("evidence_bundle: FAIL (invalid digest, pubkey pin, or Ed25519 signature)\n");
+            write_stderr("evidence_bundle: FAIL (invalid digest, cas_key, pubkey pin, or Ed25519 signature)\n");
+            exit(1);
+        }
+        if !allow_failed && (!c.verdict_full_ok || !c.audit_coverage_ok || !c.audit_perimeter_ok ||
+                             (c.policy_name[..] != "none" && !c.audit_policy_ok)) {
+            write_stderr("evidence_bundle: FAIL (bundle signature valid, but compliance verdict is FAIL; pass --allow-failed to inspect)\n");
             exit(1);
         }
         print("evidence_bundle: PASS target=", c.target[..], " tree_size=", c.merkle_tree_size,
-              " audit_coverage=", c.audit_coverage_ok);
+              " verdict_full=", c.verdict_full_ok, " spec_lock=", c.spec_lock_blake3[..],
+              " cas_key=", c.cas_key_hex[..]);
         return;
     }
     if !do_selftest && av.len > 1 {
-        write_stderr("usage: evidence_bundle [--selftest | --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned)]\n");
+        write_stderr("usage: evidence_bundle [--selftest | --emit <file> --out <json> | --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned)]\n");
         exit(2);
     }
     assert(selftest());
