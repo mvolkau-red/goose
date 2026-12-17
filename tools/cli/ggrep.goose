@@ -39,7 +39,10 @@ struct GrepInitMsg {
     payload: u8[>..],
 }
 
-// Dynamic pull work-stealing seed message (`payload` = `<full>\0<rel>`).
+// Dynamic pull work-stealing seed message:
+//   - `kind == 'f'`: single file (`<full>\0<rel>`)
+//   - `kind == 'b'`: batched flat files (`<full_0>\0<full_1>\0...`) amortizing mailbox IPC on flat dirs!
+//   - `kind == 'd'`: directory subtree (`<full>\0<rel>`)
 struct GrepSeedMsg {
     done:    bool = false,
     kind:    u8   = 0,
@@ -856,14 +859,26 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
             var hits: i64 = 0;
             if ok_re {
                 let sp = sm.payload[..];
-                let z = find_byte(sp, 0);
-                let full = if z >= 0 { sp[..z] } else { sp };
-                let rel = if z >= 0 && z + 1 <= sp.len { sp[z + 1..] } else { "" };
-                if sm.kind == 'f' {
-                    hits = process_file(full, opts, re, needle[..], fbuf, dbuf, out);
+                if sm.kind == 'b' {
+                    var p0: i64 = 0;
+                    while p0 < sp.len {
+                        let z = find_byte(sp[p0..], 0);
+                        let end = if z >= 0 { p0 + z } else { sp.len };
+                        if end > p0 {
+                            hits += process_file(sp[p0..end], opts, re, needle[..], fbuf, dbuf, out);
+                        }
+                        p0 = if z >= 0 { end + 1 } else { sp.len };
+                    }
                 } else {
-                    hits = walk_and_search_dir(full, rel, sm.depth as i64, gi, gf, opts, re, needle[..],
-                                               fbuf, dbuf, out);
+                    let z = find_byte(sp, 0);
+                    let full = if z >= 0 { sp[..z] } else { sp };
+                    let rel = if z >= 0 && z + 1 <= sp.len { sp[z + 1..] } else { "" };
+                    if sm.kind == 'f' {
+                        hits = process_file(full, opts, re, needle[..], fbuf, dbuf, out);
+                    } else {
+                        hits = walk_and_search_dir(full, rel, sm.depth, gi, gf, opts, re, needle[..],
+                                                   fbuf, dbuf, out);
+                    }
                 }
             }
             let _ = mput(reply_to, GrepOutMsg { wid: wid, matches: hits, out: copy(out) });
@@ -930,6 +945,28 @@ fn expand_dir_from_raw(dir_full: const u8[:], dir_rel: const u8[:], dir_depth: i
     }
 }
 
+fn pack_next_seed(seed_text: const u8[:], seeds: const SeedItem[:], file_batch: i64,
+                  next_seed: i64&, pay: u8[>..]&) -> u8, i32 {
+    let s0 = seeds[next_seed];
+    pay.clear();
+    if s0.kind == 'f' && file_batch > 1 {
+        var cnt: i64 = 0;
+        while next_seed < seeds.len && cnt < file_batch && seeds[next_seed].kind == 'f' {
+            let sf = seeds[next_seed];
+            pay.append(seed_text[sf.full_off..sf.full_off + sf.full_len]);
+            pay.push(0);
+            next_seed += 1;
+            cnt += 1;
+        }
+        return 'b', s0.depth;
+    }
+    next_seed += 1;
+    pay.append(seed_text[s0.full_off..s0.full_off + s0.full_len]);
+    pay.push(0);
+    pay.append(seed_text[s0.rel_off..s0.rel_off + s0.rel_len]);
+    return s0.kind, s0.depth;
+}
+
 fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
                        gf: const GlobFilter&, re: regex::Regex&, needle: const u8[:]) -> i64 {
     if opts.max_depth == 0 { return 0; }
@@ -992,37 +1029,34 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
             hdr.append(gf_blob[..]);
             fs::pack_gitignore(hdr, root_gi);
 
-            // Spawn `nw` pull work-stealing workers; main streams stdout & dispatches next unclaimed seed!
+            // Pack next seed (batching up to `file_batch` consecutive flat `'f'` seeds into one `'b'`
+            // message to eliminate per-file mailbox ping-pong on wide flat directories).
+            let file_batch = max(1, min(32, seeds.len / (nw * 4)));
+            var next_seed: i64 = 0;
+
+            // Spawn `nw` pull work-stealing workers; main streams stdout & dispatches next unclaimed seed/batch!
             let reply_to = worker_id();
             var wids: i64[>..] = [];
             var pay:  u8[>..]  = [];
+            var inflight: i64 = 0;
             for w in 0..nw {
+                if next_seed >= seeds.len { break; }
                 let tid = thread_spawn(grep_worker, reply_to);
                 wids.push(tid);
                 let _ = mput(tid, GrepInitMsg { wid: w, opts: opts, payload: copy(hdr) });
-                let s = seeds[w];
-                pay.clear();
-                pay.append(seed_text[s.full_off..s.full_off + s.full_len]);
-                pay.push(0);
-                pay.append(seed_text[s.rel_off..s.rel_off + s.rel_len]);
-                let _ = mput(tid, GrepSeedMsg { done: false, kind: s.kind, depth: s.depth, payload: copy(pay) });
+                let sk, sd = pack_next_seed(seed_text[..], seeds[..], file_batch, next_seed, pay);
+                let _ = mput(tid, GrepSeedMsg { done: false, kind: sk, depth: sd, payload: copy(pay) });
+                inflight += 1;
             }
-            var next_seed: i64 = nw;
-            var inflight:  i64 = nw;
-            var total:     i64 = 0;
+            var total: i64 = 0;
             while inflight > 0 {
                 let res = mget<GrepOutMsg>();
                 if res.out.len > 0 { write_stdout(res.out[..]); }
                 total += res.matches;
                 let tid = wids[res.wid];
                 if next_seed < seeds.len {
-                    let s = seeds[next_seed];
-                    next_seed += 1;
-                    pay.clear();
-                    pay.append(seed_text[s.full_off..s.full_off + s.full_len]);
-                    pay.push(0);
-                    pay.append(seed_text[s.rel_off..s.rel_off + s.rel_len]);
-                    let _ = mput(tid, GrepSeedMsg { done: false, kind: s.kind, depth: s.depth, payload: copy(pay) });
+                    let sk, sd = pack_next_seed(seed_text[..], seeds[..], file_batch, next_seed, pay);
+                    let _ = mput(tid, GrepSeedMsg { done: false, kind: sk, depth: sd, payload: copy(pay) });
                 } else {
                     let _ = mput(tid, GrepSeedMsg { done: true, kind: 0, depth: 0, payload: [] });
                     inflight -= 1;
