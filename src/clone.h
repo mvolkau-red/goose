@@ -236,6 +236,7 @@ GOOSE_IMPL Node *IfExpr::Clone1(Ast &ast) const {
     auto c = ast.New<IfExpr>(line, cond->Clone(ast), (Block *)thenb->Clone(ast),
                              CloneOrNull(ast, elseb));
     c->contract = contract;
+    c->nobc = nobc;
     return c;
 }
 

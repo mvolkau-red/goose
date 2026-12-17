@@ -33,6 +33,7 @@ inline void ScanBodyTraps(Node *root, OnTrap &&on_trap, OnNarrow &&on_narrow) {
         // Skip dead branches of constant-folded `if` (incl. Z3-proved `requires`/`ensures` checks).
         if (auto ie = Is<IfExpr>(n)) {
             if (ie->lowered) { walk(ie->lowered); return; }
+            if (ie->contract == 1 && ie->nobc) return;
             if (auto bl = Is<BoolLit>(ie->cond)) {
                 if (bl->val) walk(ie->thenb);
                 else if (ie->elseb) walk(ie->elseb);

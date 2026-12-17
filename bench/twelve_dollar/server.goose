@@ -248,7 +248,10 @@ fn skip_json_val(s: const u8[:], p0: i64) -> i64 {
         return cl + 1;
     }
     if c == '{' || c == '[' {
-        return json::skip_container_simd(s, p0);
+        var jr = json::reader(s[p0..]);
+        json::skip(jr);
+        if jr.error.len > 0 { return -1; }
+        return p0 + jr.pos;
     }
     var p = p0;
     while p < s.len && s[p] != ',' && s[p] != '}' && s[p] != ']'

@@ -127,9 +127,9 @@ inline bool IsJitSymbolAllowedInPure(const char *name) {
     if (!name) return false;
     static const unordered_set<string_view> kAllow = {
         // Core runtime & panic/trap handlers
-        "gs_panic", "gs_abort", "gs_abort_msg", "gs_exit", "gs_stack_overflow",
+        "gs_panic", "gs_abort", "gs_abort_loc", "gs_abort_msg", "gs_exit", "gs_stack_overflow",
         "gs_cols_place", "gs_cols_mark", "gs_cols_note", "gs_cols_release",
-        "gs_idxfail", "gs_divfail", "gs_divovf", "gs_ovf", "gs_ovf_neg",
+        "gs_idxfail", "gs_idxfail_at", "gs_divfail", "gs_divovf", "gs_ovf", "gs_ovf_neg",
         "gs_asfail_i", "gs_asfail_u", "gs_asfail_f",
         "gs_raise_main_stack", "gs_rt_start", "gs_reserve_region",
         "gs_release_regions", "gs_rt_stop", "gs_tls_state",

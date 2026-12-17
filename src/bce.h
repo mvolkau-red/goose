@@ -4878,6 +4878,13 @@ GOOSE_IMPL bool IfExpr::BceWalk(BCE &b) {
         b.Walk(elseb);
         return true;
     }
+    if (contract == 1 && !b.ast.propmode && b.mode == BCE::M_JUDGE && !b.probing &&
+        b.PureCond(cond) && b.ProvenCond(cond, true)) {
+        nobc = true;
+        b.assertelided++;
+        b.CondFacts(cond, true);
+        return true;
+    }
     auto killfree = !b.HasKillEffects(cond);
     auto base = b.flow;
     if (killfree) b.CondFacts(cond, true);

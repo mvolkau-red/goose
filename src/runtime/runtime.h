@@ -293,8 +293,15 @@ typedef struct {
     int line;
 } gs_loc;
 
+typedef struct {
+    const char *file;
+    int line;
+    int err;
+} gs_trap;
+
 GS_API GS_NORETURN void gs_panic(const char *msg);
 GS_API GS_NORETURN void gs_abort(int err, const char *file, int line);
+GS_API GS_NORETURN void gs_abort_loc(const gs_trap *t);
 /* The program's own abort(msg) (§9.3): the message is Goose bytes, not a C
    string, so it goes out with an explicit length. */
 GS_API GS_NORETURN void gs_abort_msg(const uint8_t *msg, int64_t len, const char *file,
@@ -310,6 +317,7 @@ GS_API int gs_cols_mark(void);
 GS_API void gs_cols_note(const void *h);
 GS_API void gs_cols_release(int mark);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
+GS_API GS_NORETURN void gs_idxfail_at(int64_t i, int64_t n, const gs_loc *at);
 GS_API GS_NORETURN void gs_divfail(const char *file, int line);
 GS_API GS_NORETURN void gs_divovf(const char *file, int line);
 /* The debug build's failing overflow and `as` checks. */
@@ -332,6 +340,9 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
 #define GS_IDX(i, n, f, l) \
     (GS_LIKELY((uint64_t)(i) < (uint64_t)(n)) ? (i) \
                                               : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
+#define GS_IDX_AT(i, n, at) \
+    (GS_LIKELY((uint64_t)(i) < (uint64_t)(n)) ? (i) \
+                                              : (gs_idxfail_at((int64_t)(i), (n), (at)), (int64_t)0))
 
 /* Statically unreachable spots (e.g. an ADT tag no variant matches): checked
    in debug builds, an optimizer hint in release. */

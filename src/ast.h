@@ -1655,6 +1655,7 @@ NODE(IfExpr)
     bool flat = false;
     // A check the parser lowered from a `requires` (1) or `ensures` (2) clause (z3prove.h).
     int8_t contract = 0;
+    bool nobc = false;            // BCE proved `contract == 1` (`requires`) redundant in release codegen.
     MatchExpr *lowered = nullptr; // Lowered `if e is Pat(v)` match (Phase 27C P3.3).
     IfExpr(Line l, Node *_cond, Block *_thenb, Node *_elseb)
         : Node(l, NKind), cond(_cond), thenb(_thenb), elseb(_elseb) {}

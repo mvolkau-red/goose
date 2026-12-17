@@ -320,8 +320,16 @@ typedef struct {
 } gs_loc;
 
 )GSRT"
+R"GSRT(typedef struct {
+    const char *file;
+    int line;
+    int err;
+} gs_trap;
+
+)GSRT"
 R"GSRT(GS_API GS_NORETURN void gs_panic(const char *msg);
 GS_API GS_NORETURN void gs_abort(int err, const char *file, int line);
+GS_API GS_NORETURN void gs_abort_loc(const gs_trap *t);
 /* The program's own abort(msg) (§9.3): the message is Goose bytes, not a C
    string, so it goes out with an explicit length. */
 GS_API GS_NORETURN void gs_abort_msg(const uint8_t *msg, int64_t len, const char *file,
@@ -337,6 +345,7 @@ GS_API int gs_cols_mark(void);
 GS_API void gs_cols_note(const void *h);
 GS_API void gs_cols_release(int mark);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
+GS_API GS_NORETURN void gs_idxfail_at(int64_t i, int64_t n, const gs_loc *at);
 GS_API GS_NORETURN void gs_divfail(const char *file, int line);
 GS_API GS_NORETURN void gs_divovf(const char *file, int line);
 /* The debug build's failing overflow and `as` checks. */
@@ -360,6 +369,9 @@ R"GSRT(/* Bounds check as one unsigned compare; the index operand must be side-e
 #define GS_IDX(i, n, f, l) \
     (GS_LIKELY((uint64_t)(i) < (uint64_t)(n)) ? (i) \
                                               : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
+#define GS_IDX_AT(i, n, at) \
+    (GS_LIKELY((uint64_t)(i) < (uint64_t)(n)) ? (i) \
+                                              : (gs_idxfail_at((int64_t)(i), (n), (at)), (int64_t)0))
 
 )GSRT"
 R"GSRT(/* Statically unreachable spots (e.g. an ADT tag no variant matches): checked
@@ -2046,6 +2058,11 @@ R"GSRT(GS_API GS_NORETURN void gs_abort(int err, const char *file, int line) {
 }
 
 )GSRT"
+R"GSRT(GS_API GS_NORETURN void gs_abort_loc(const gs_trap *t) {
+    gs_abort(t->err, t->file, t->line);
+}
+
+)GSRT"
 R"GSRT(GS_API GS_NORETURN void gs_abort_msg(const uint8_t *msg, int64_t len, const char *file,
                                      int line) {
     gs_fail(msg, len, file, line);
@@ -2059,6 +2076,11 @@ R"GSRT(GS_API GS_NORETURN void gs_exit(int64_t code) {
 )GSRT"
 R"GSRT(GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line) {
     gs_failf(file, line, "index %lld out of bounds (length %lld)", (long long)i, (long long)n);
+}
+
+)GSRT"
+R"GSRT(GS_API GS_NORETURN void gs_idxfail_at(int64_t i, int64_t n, const gs_loc *at) {
+    gs_idxfail(i, n, at->file, at->line);
 }
 
 )GSRT"
@@ -6959,6 +6981,7 @@ static GS_INLINE uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
     return (uint32_t)_mm_movemask_epi8(g);
 }
 #elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
+#define GS_HAS_ARM64_NEON 1
 #include <arm_neon.h>
 static uint32_t gs_neon_pack16(uint8x16_t mask) {
     static const uint8_t w[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
@@ -7245,6 +7268,7 @@ GS_API int64_t gs_pmu_group_open(void);
 GS_API void gs_pmu_group_begin(int64_t handle);
 GS_API void gs_pmu_group_end(int64_t handle, sl_u8 out64);
 GS_API void gs_pmu_group_close(int64_t handle);
+GS_API uint8_t gs_os_proc_io(sl_u8 out48);
 GS_API uint8_t gs_os_pin_thread(int64_t core_id);
 GS_API uint64_t gs_os_alloc_huge(int64_t bytes);
 GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes);
@@ -7442,6 +7466,37 @@ static GS_INLINE void gs_v32_max_u8_sw(const void *a, const void *b, void *out) 
     uint8_t r[32];
     for (int i = 0; i < 32; i++) r[i] = pa[i] > pb[i] ? pa[i] : pb[i];
     memcpy(out, r, 32);
+}
+#ifndef GS_HAS_ARM64_NEON
+#define GS_HAS_ARM64_NEON 0
+#endif
+
+)GSRT"
+R"GSRT(static GS_INLINE void gs_v32_shr4_u8_sw(const void *a, void *out) {
+    const uint8_t *pa = (const uint8_t *)a;
+    uint8_t *po = (uint8_t *)out;
+#if GS_HAS_ARM64_NEON
+    vst1q_u8(po, vshrq_n_u8(vld1q_u8(pa), 4));
+    vst1q_u8(po + 16, vshrq_n_u8(vld1q_u8(pa + 16), 4));
+#else
+    uint8_t r[32];
+    for (int i = 0; i < 32; i++) r[i] = (uint8_t)(pa[i] >> 4);
+    memcpy(po, r, 32);
+#endif
+}
+static GS_INLINE void gs_v32_broadcast16_u8_sw(const void *a, void *out) {
+    const uint8_t *pa = (const uint8_t *)a;
+    uint8_t *po = (uint8_t *)out;
+#if GS_HAS_ARM64_NEON
+    uint8x16_t v = vld1q_u8(pa);
+    vst1q_u8(po, v);
+    vst1q_u8(po + 16, v);
+#else
+    uint8_t r[16];
+    memcpy(r, pa, 16);
+    memcpy(po, r, 16);
+    memcpy(po + 16, r, 16);
+#endif
 }
 static GS_INLINE void gs_v32_store_nt_sw(void *dst, const void *src) {
     memcpy(dst, src, 32);
@@ -7659,6 +7714,15 @@ static GS_TGT_AVX2 GS_INLINE void gs_v32_max_u8_hw(const void *a, const void *b,
                         _mm256_max_epu8(_mm256_loadu_si256((const __m256i *)a),
                                         _mm256_loadu_si256((const __m256i *)b)));
 }
+static GS_TGT_AVX2 GS_INLINE void gs_v32_shr4_u8_hw(const void *a, void *out) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)a);
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_and_si256(_mm256_srli_epi16(v, 4), _mm256_set1_epi8(0x0F)));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_broadcast16_u8_hw(const void *a, void *out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)a)));
+}
 static GS_TGT_AVX2 GS_INLINE void gs_v32_store_nt_hw(void *dst, const void *src) {
     __m256i v = _mm256_loadu_si256((const __m256i *)src);
     if (((uintptr_t)dst & 31u) == 0) _mm256_stream_si256((__m256i *)dst, v);
@@ -7743,15 +7807,15 @@ static GS_TGT_AVX2 GS_INLINE void gs_v32_cmpeq_u64_hw(const void *a, const void 
                                            _mm256_loadu_si256((const __m256i *)b)));
 }
 static GS_TGT_AVX2 GS_INLINE void gs_v32_cmpgt_i64_hw(const void *a, const void *b, void *out) {
-    _mm256_storeu_si256((__m256i *)out,
+)GSRT"
+R"GSRT(    _mm256_storeu_si256((__m256i *)out,
                         _mm256_cmpgt_epi64(_mm256_loadu_si256((const __m256i *)a),
                                            _mm256_loadu_si256((const __m256i *)b)));
 }
 static GS_TGT_AVX2 GS_INLINE void gs_v32_cmpgt_u64_hw(const void *a, const void *b, void *out) {
     __m256i bias = _mm256_set1_epi64x((long long)0x8000000000000000ULL);
     _mm256_storeu_si256((__m256i *)out,
-)GSRT"
-R"GSRT(                        _mm256_cmpgt_epi64(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *)a), bias),
+                        _mm256_cmpgt_epi64(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *)a), bias),
                                            _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)b), bias)));
 }
 static GS_TGT_AVX2 GS_INLINE void gs_v32_min_u64_hw(const void *a, const void *b, void *out) {
@@ -7836,6 +7900,18 @@ static GS_INLINE uint32_t gs_v32_movemask_u8_hw(const void *a) {
 }
 GS_W2_BIN(gs_v32_min_u8_hw, wasm_u8x16_min)
 GS_W2_BIN(gs_v32_max_u8_hw, wasm_u8x16_max)
+static GS_INLINE void gs_v32_shr4_u8_hw(const void *a, void *out) {
+    const uint8_t *pa = (const uint8_t *)a;
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, wasm_u8x16_shr(wasm_v128_load(pa), 4));
+    wasm_v128_store(po + 16, wasm_u8x16_shr(wasm_v128_load(pa + 16), 4));
+}
+static GS_INLINE void gs_v32_broadcast16_u8_hw(const void *a, void *out) {
+    v128_t v = wasm_v128_load(a);
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, v);
+    wasm_v128_store(po + 16, v);
+}
 static GS_INLINE void gs_v32_store_nt_hw(void *dst, const void *src) { memcpy(dst, src, 32); }
 GS_W2_BIN(gs_v32_cmpeq_u32_hw, wasm_i32x4_eq)
 GS_W2_BIN(gs_v32_cmpgt_i32_hw, wasm_i32x4_gt)
@@ -7946,6 +8022,8 @@ R"GSRT(#define gs_v16_pshufb(t, i, o) GS_SIMD_CAT(gs_v16_pshufb_, GS_SIMD_AVX2_M
 #define gs_v32_movemask_u8(a) GS_SIMD_CAT(gs_v32_movemask_u8_, GS_SIMD_AVX2_MODE)((a))
 #define gs_v32_min_u8(a, b, o) GS_SIMD_CAT(gs_v32_min_u8_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_max_u8(a, b, o) GS_SIMD_CAT(gs_v32_max_u8_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_shr4_u8(a, o) GS_SIMD_CAT(gs_v32_shr4_u8_, GS_SIMD_AVX2_MODE)((a), (o))
+#define gs_v32_broadcast16_u8(a, o) GS_SIMD_CAT(gs_v32_broadcast16_u8_, GS_SIMD_AVX2_MODE)((a), (o))
 #define gs_v32_store_nt(d, s) GS_SIMD_CAT(gs_v32_store_nt_, GS_SIMD_AVX2_MODE)((d), (s))
 #define gs_v32_cmpeq_u32(a, b, o) GS_SIMD_CAT(gs_v32_cmpeq_u32_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_cmpgt_i32(a, b, o) GS_SIMD_CAT(gs_v32_cmpgt_i32_, GS_SIMD_AVX2_MODE)((a), (b), (o))
@@ -11893,6 +11971,49 @@ GS_API int64_t gs_pmu_begin(void) {
 R"GSRT(GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
     gs_pmu_group_end(handle, out64);
     gs_pmu_group_close(handle);
+}
+
+)GSRT"
+R"GSRT(/* Stage 37C-Perf-2 Wave 1: Process I/O syscall & byte accounting (`/proc/self/io` on Linux,
+   `GetProcessIoCounters` on Windows). Writes 6 little-endian int64_t counters into out48:
+   [0]=rchar, [1]=wchar, [2]=syscr, [3]=syscw, [4]=read_bytes, [5]=write_bytes. */
+GS_API uint8_t gs_os_proc_io(sl_u8 out48) {
+    if (!out48.data || out48.len < 48) return 0;
+    int64_t vals[6] = { 0, 0, 0, 0, 0, 0 };
+    uint8_t ok = 0;
+#if defined(__linux__)
+    FILE *fp = fopen("/proc/self/io", "r");
+    if (fp) {
+        char line[128];
+        while (fgets(line, (int)sizeof(line), fp)) {
+            char key[32];
+            unsigned long long v = 0;
+            if (sscanf(line, "%31[^:]: %llu", key, &v) == 2) {
+                if (strcmp(key, "rchar") == 0) vals[0] = (int64_t)v;
+                else if (strcmp(key, "wchar") == 0) vals[1] = (int64_t)v;
+                else if (strcmp(key, "syscr") == 0) vals[2] = (int64_t)v;
+                else if (strcmp(key, "syscw") == 0) vals[3] = (int64_t)v;
+                else if (strcmp(key, "read_bytes") == 0) vals[4] = (int64_t)v;
+                else if (strcmp(key, "write_bytes") == 0) vals[5] = (int64_t)v;
+            }
+        }
+        fclose(fp);
+        ok = 1;
+    }
+#elif defined(_WIN32)
+    IO_COUNTERS ic;
+    if (GetProcessIoCounters(GetCurrentProcess(), &ic)) {
+        vals[0] = (int64_t)ic.ReadTransferCount;
+        vals[1] = (int64_t)ic.WriteTransferCount;
+        vals[2] = (int64_t)ic.ReadOperationCount;
+        vals[3] = (int64_t)ic.WriteOperationCount;
+        vals[4] = (int64_t)ic.ReadTransferCount;
+        vals[5] = (int64_t)ic.WriteTransferCount;
+        ok = 1;
+    }
+#endif
+    if (out48.data && out48.len >= 48) memcpy(out48.data, vals, 48);
+    return ok;
 }
 
 )GSRT"

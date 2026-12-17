@@ -51,13 +51,12 @@ GOOSE_IMPL void CodeGen::MarkCoroEntry() {
 
 GOOSE_IMPL string CodeGen::CoroEntry(FnSpec *sp) {
     string s;
-    auto loc = LocArgs(sp->sf->line);
     Append(s, "    switch (", corotag, ") {\n");
     Append(s, "        case ", (int)CORO_TAG_NEW, ": break;\n");
     for (size_t i = 0; i < corolabels.size(); i++)
         Append(s, "        case ", (int)CORO_TAG_YIELD + (int)i, ": goto ", corolabels[i], ";\n");
-    Append(s, "        case ", (int)CORO_TAG_DONE, ": gs_abort(GS_E_CORODONE, ", loc, ");\n");
-    Append(s, "        default: gs_abort(GS_E_COROSTATE, ", loc, ");\n    }\n");
+    Append(s, "        case ", (int)CORO_TAG_DONE, ": ", AbortCall("GS_E_CORODONE", sp->sf->line), ";\n");
+    Append(s, "        default: ", AbortCall("GS_E_COROSTATE", sp->sf->line), ";\n    }\n");
     // A debug build marks the frame as running, which a resume from inside
     // its own body then finds (4.10).
     Append(s, "#if GS_DEBUG\n    ", corotag, " = ", (int)CORO_TAG_RUNNING, ";\n#endif\n");
@@ -107,7 +106,7 @@ GOOSE_IMPL string CodeGen::GenYield(Yield *y) {
     for (auto v : y->accepts)
         Append(other, other.empty() ? "" : " && ", rx, ".tag != ",
                TagConst(ei, ei->en->VariantIndex(v)));
-    L("if (", other, ") gs_abort(GS_E_COROANSWER, ", LocArgs(y->line), ");");
+    L("if (", other, ") ", AbortCall("GS_E_COROANSWER", y->line), ";");
     if (y->accepts.size() != 1) return rx;
     // One variant: the value is its payload.
     auto v = y->accepts[0];

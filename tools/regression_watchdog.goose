@@ -288,6 +288,69 @@ fn run_selftest(goose_s: const u8[:]) -> i64 {
     return 0;
 }
 
+// Stage 37C-Perf-2 Wave 1: Parse `; [goose asm summary] insns=N simd=N cmov=N stack_mem=N traps=N`
+// and enforce CI codegen summary gates (`traps <= max_traps`, `stack_mem <= max_stack`).
+struct AsmSummary {
+    insns:     i64  = 0,
+    simd_ops:  i64  = 0,
+    cmov:      i64  = 0,
+    stack_mem: i64  = 0,
+    traps:     i64  = 0,
+    ok:        bool = false,
+}
+
+fn parse_kv_i64(line: const u8[:], key: const u8[:]) -> i64, bool {
+    let idx = find_bytes(line, key);
+    if idx < 0 { return 0, false; }
+    var p = idx + key.len;
+    var end = p;
+    while end < line.len && line[end] >= '0' && line[end] <= '9' { end += 1; }
+    if end == p { return 0, false; }
+    return parse_int(line[p..end]);
+}
+
+fn parse_asm_summary(out: const u8[:]) -> AsmSummary {
+    let tag = "[goose asm summary]";
+    let idx = find_bytes(out, tag);
+    if idx < 0 { return AsmSummary {}; }
+    let tail = out[idx..];
+    let ins, ok1 = parse_kv_i64(tail, "insns=");
+    let smd, ok2 = parse_kv_i64(tail, "simd=");
+    let cmv, ok3 = parse_kv_i64(tail, "cmov=");
+    let stk, ok4 = parse_kv_i64(tail, "stack_mem=");
+    let trp, ok5 = parse_kv_i64(tail, "traps=");
+    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 { return AsmSummary {}; }
+    return AsmSummary { insns: ins, simd_ops: smd, cmov: cmv, stack_mem: stk, traps: trp, ok: true };
+}
+
+fn run_asm_gate(goose_s: const u8[:], file_s: const u8[:], fn_s: const u8[:],
+                max_traps: i64, max_stack: i64, min_simd: i64) -> i64 {
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let rc = proc::run_args([goose_s, "asm", "--cpu=native", file_s, fn_s], out, err);
+    if rc != 0 {
+        eprint("watchdog asm-gate: goose asm failed (rc=", rc, ") for ", file_s, " ", fn_s, ": ", err);
+        return 1;
+    }
+    let s = parse_asm_summary(out[..]);
+    if !s.ok {
+        eprint("watchdog asm-gate: missing `[goose asm summary]` for ", file_s, " ", fn_s);
+        return 1;
+    }
+    let traps_ok = max_traps < 0 || s.traps <= max_traps;
+    let stack_ok = max_stack < 0 || s.stack_mem <= max_stack;
+    let simd_ok  = min_simd <= 0 || s.simd_ops >= min_simd;
+    if !traps_ok || !stack_ok || !simd_ok {
+        eprint("watchdog asm-gate FAIL ", fn_s, ": insns=", s.insns, " simd=", s.simd_ops,
+               " (min=", min_simd, ") stack_mem=", s.stack_mem, " (max=", max_stack,
+               ") traps=", s.traps, " (max=", max_traps, ")");
+        return 1;
+    }
+    print("watchdog asm-gate PASS ", fn_s, ": insns=", s.insns, " simd=", s.simd_ops,
+          " cmov=", s.cmov, " stack_mem=", s.stack_mem, " traps=", s.traps);
+    return 0;
+}
+
 fn main() {
     let av = args();
     var goose: u8[>..] = [];
@@ -302,6 +365,11 @@ fn main() {
     var only_family: i64 = -1;
     var out_dir: u8[>..] = [];
     var selftest = false;
+    var asm_file: u8[>..] = [];
+    var asm_fn: u8[>..] = [];
+    var max_traps: i64 = 0;
+    var max_stack: i64 = -1;
+    var min_simd: i64 = 0;
 
     var i: i64 = 1;
     while i < av.len {
@@ -342,6 +410,25 @@ fn main() {
         } else if av[i] == "--selftest" {
             selftest = true;
             i += 1;
+        } else if av[i] == "--asm-gate" && i + 2 < av.len {
+            asm_file.clear(); asm_file.append(av[i + 1]);
+            asm_fn.clear();   asm_fn.append(av[i + 2]);
+            i += 3;
+        } else if av[i] == "--max-traps" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok { eprint("error: invalid --max-traps ", av[i + 1]); exit(2); }
+            max_traps = v;
+            i += 2;
+        } else if av[i] == "--max-stack" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok { eprint("error: invalid --max-stack ", av[i + 1]); exit(2); }
+            max_stack = v;
+            i += 2;
+        } else if av[i] == "--min-simd" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok { eprint("error: invalid --min-simd ", av[i + 1]); exit(2); }
+            min_simd = v;
+            i += 2;
         } else {
             eprint("error: unknown option ", av[i]);
             exit(2);
@@ -349,6 +436,9 @@ fn main() {
     }
 
     let g_s: const u8[:] = goose;
+    if asm_file.len > 0 && asm_fn.len > 0 {
+        exit(run_asm_gate(g_s, asm_file[..], asm_fn[..], max_traps, max_stack, min_simd));
+    }
     if !file_exists(FUZZER_PATH) {
         eprint("error: cannot find ", FUZZER_PATH, " (run from repository root)");
         exit(2);

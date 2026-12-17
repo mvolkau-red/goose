@@ -1094,9 +1094,9 @@ GOOSE_IMPL void CodeGen::EmitGlobalInit() {
 // (at most, for a bound) the length of the array t names (§3.11).
 GOOSE_IMPL string CodeGen::IndexTypeCheck(const string &x, TypeExpr *t, Line ln) {
     auto n = GlobalLenLv(t->ix->arr);
-    if (!t->ix->upto) return cat("GS_IDX(", x, ", ", n, ", ", LocArgs(ln), ")");
-    return cat("(GS_LIKELY((uint64_t)(", x, ") <= (uint64_t)(", n, ")) ? (", x, ") : (gs_idxfail((int64_t)(",
-               x, "), (", n, "), ", LocArgs(ln), "), (int64_t)0))");
+    if (!t->ix->upto) return cat("GS_IDX_AT(", x, ", ", n, ", ", CallerLoc(ln), ")");
+    return cat("(GS_LIKELY((uint64_t)(", x, ") <= (uint64_t)(", n, ")) ? (", x, ") : (gs_idxfail_at((int64_t)(",
+               x, "), (", n, "), ", CallerLoc(ln), "), (int64_t)0))");
 }
 
 // A resizable global's receiving lvalue: its header's count, or the

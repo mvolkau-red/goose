@@ -487,6 +487,8 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                 if (d->obj && d->obj->exprtype && d->obj->exprtype->kind == TY_ENUM &&
                     EIOf(d->obj->exprtype))
                     sc.enums.push_back(EIOf(d->obj->exprtype));
+            } else if (Is<Index>(n) && !si.located) {
+                sc.callerlocs.push_back(n->line);
             }
             if (auto from = AdtFrom(n)) sc.needssp |= NeedsStack(from);
             if (auto c = Is<Call>(n)) {

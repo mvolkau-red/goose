@@ -350,6 +350,7 @@ struct CodeGen {
     map<string, string> filerefs;
     vector<string> fileidx_refs; // O(1) fast cache indexed by fileidx when no #insert linemap exists
     map<pair<int, int>, string> locrefs;
+    map<tuple<string, int, int>, string> traprefs;
 
     // Where line l is for a person: the file and line a `//#line` in the text a #run
     // emitted gives it (Ast::PlaceOf), else its own.
@@ -401,6 +402,22 @@ struct CodeGen {
             it = locrefs.emplace(key, name).first;
         }
         return cat("&", it->second);
+    }
+
+    // Compact 1-arg cold trap (`gs_abort_loc(&gs_tN)`): deduplicates `(err, file, line)` into
+    // `.rodata` `static const gs_trap` so every cold trap call loads 1 RIP-relative pointer instead
+    // of 3 register arguments (smaller I-cache footprint, better Clang/GCC inlining, exact file:line).
+    string AbortCall(const char *err, Line l) {
+        if (AtCaller(l)) return cat("gs_abort(", err, ", gs_at->file, gs_at->line)");
+        auto key = make_tuple(string(err), l.fileidx, l.line);
+        auto it = traprefs.find(key);
+        if (it == traprefs.end()) {
+            auto file = FileRef(l);
+            auto name = Unique(cat("gs_t", traprefs.size()));
+            Append(data, "static const gs_trap ", name, " = { ", file, ", ", PlaceLine(l), ", ", err, " };\n");
+            it = traprefs.emplace(std::move(key), std::move(name)).first;
+        }
+        return cat("gs_abort_loc(&", it->second, ")");
     }
 
     // The trailing arguments of a gs_add/sub/mul/neg helper call: a signed
@@ -2342,6 +2359,7 @@ struct CodeGen {
         auto prev_filerefs = filerefs;
         auto prev_fileidx_refs = fileidx_refs;
         auto prev_locrefs = locrefs;
+        auto prev_traprefs = traprefs;
         string saved_code;
         saved_code.swap(code);
         bool emit_ok = true;
@@ -2358,6 +2376,7 @@ struct CodeGen {
         filerefs = std::move(prev_filerefs);
         fileidx_refs = std::move(prev_fileidx_refs);
         locrefs = std::move(prev_locrefs);
+        traprefs = std::move(prev_traprefs);
         if (!emit_ok || tdecls.size() != prev_tdecls || protos.size() != prev_protos ||
             usedexterns.size() != prev_externs || pdata.size() != prev_pdata ||
             erqueue.size() != prev_erq || renderqueue.size() != prev_rq ||
@@ -2429,6 +2448,7 @@ struct CodeGen {
           usespar(m.usespar), library(m.library), sharedlibrary(m.sharedlibrary), multitu(m.multitu),
           norfcheck(m.norfcheck), noelide(m.noelide), linedirs(m.linedirs),
           filerefs(m.filerefs), fileidx_refs(m.fileidx_refs), locrefs(m.locrefs),
+          traprefs(m.traprefs),
           layouts(m.layouts), colinfos(m.colinfos), ro_used(&m.used), ixmangles(m.ixmangles),
           manglecache(m.manglecache), mangleowners(m.mangleowners), mangles(m.mangles),
           ctypes(m.ctypes), corebuiltins(m.corebuiltins), cdefined(m.cdefined),

@@ -133,6 +133,10 @@ GS_API GS_NORETURN void gs_abort(int err, const char *file, int line) {
     gs_fail(gs_errmsgs[err], (int64_t)strlen(gs_errmsgs[err]), file, line);
 }
 
+GS_API GS_NORETURN void gs_abort_loc(const gs_trap *t) {
+    gs_abort(t->err, t->file, t->line);
+}
+
 GS_API GS_NORETURN void gs_abort_msg(const uint8_t *msg, int64_t len, const char *file,
                                      int line) {
     gs_fail(msg, len, file, line);
@@ -144,6 +148,10 @@ GS_API GS_NORETURN void gs_exit(int64_t code) {
 
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line) {
     gs_failf(file, line, "index %lld out of bounds (length %lld)", (long long)i, (long long)n);
+}
+
+GS_API GS_NORETURN void gs_idxfail_at(int64_t i, int64_t n, const gs_loc *at) {
+    gs_idxfail(i, n, at->file, at->line);
 }
 
 GS_API GS_NORETURN void gs_divfail(const char *file, int line) {

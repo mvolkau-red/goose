@@ -1305,3 +1305,41 @@ fn secret_zero_check() {
         }
     }
 }
+
+// 18. Stage 37C-Perf-2 (Wave 1): Guard against calling opt-in unchecked JSON container skippers
+//     (`json::skip_unchecked` / `json::skip_container_simd`) on untrusted input unless the caller
+//     is explicitly annotated `@trusted_json_input`.
+fn no_untrusted_unchecked_skip() {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let notes = decl_notes();
+    let nodes = decl_body_nodes();
+    let nf = fns.len;
+
+    var exempt: bool[>..] = [];
+    exempt.resize(nf, false);
+    for n in notes {
+        if decl_str(pool, n.name) == "trusted_json_input" {
+            let ow = decl_str(pool, n.owner);
+            for i in 0..nf {
+                if decl_str(pool, fns[i].name) == ow { exempt[i] = true; }
+            }
+        }
+    }
+
+    for bn in nodes {
+        if bn.fn_ < 0 || bn.fn_ >= nf || bn.kind != BODY_CALL { continue; }
+        if bn.fn_ < locs.len && (locs[bn.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if exempt[bn.fn_] { continue; }
+        let tgt = base_name(decl_str(pool, bn.target));
+        if tgt == "skip_unchecked" || tgt == "skip_container_simd" {
+            let fname = decl_str(pool, fns[bn.fn_].name);
+            let ffile = if bn.fn_ < locs.len { decl_str(pool, locs[bn.fn_].file) } else { decl_str(pool, fns[bn.fn_].file) };
+            let fline = if bn.fn_ < locs.len { locs[bn.fn_].line } else { fns[bn.fn_].line };
+            check_error(ffile, fline,
+                        str("no_untrusted_unchecked_skip: fn `", fname,
+                            "` calls `", tgt, "` without `@trusted_json_input` (use strict `json::skip` on untrusted input)"));
+        }
+    }
+}

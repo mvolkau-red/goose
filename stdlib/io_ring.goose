@@ -88,6 +88,40 @@ fn tx_pending(h: i64, slot: i64, gen: i64) -> i64 =
     http_io::ior_tx_pending(h, slot, gen);
 fn active_slots(h: i64) -> i64 = http_io::ior_active_slots(h);
 
+// Non-atomic per-ring telemetry counters (owned strictly by the single polling worker: 0 atomics).
+struct Stats {
+    sqes_submitted:    i64 = 0,
+    cqes_reaped:       i64 = 0,
+    syscalls:          i64 = 0,
+    tx_pool_hits:      i64 = 0,
+    tx_heap_fallbacks: i64 = 0,
+    enobufs:           i64 = 0,
+}
+
+fn stats(h: i64) -> Stats {
+    var raw: u8[48] = [0; 48];
+    if !http_io::ior_stats(h, raw[..]) { return Stats {}; }
+    return Stats {
+        sqes_submitted:    load_le64(raw[..], 0) as! i64,
+        cqes_reaped:       load_le64(raw[..], 8) as! i64,
+        syscalls:          load_le64(raw[..], 16) as! i64,
+        tx_pool_hits:      load_le64(raw[..], 24) as! i64,
+        tx_heap_fallbacks: load_le64(raw[..], 32) as! i64,
+        enobufs:           load_le64(raw[..], 40) as! i64,
+    };
+}
+
+pure fn stats_delta(a: const Stats&, b: const Stats&) -> Stats {
+    return Stats {
+        sqes_submitted:    if b.sqes_submitted >= a.sqes_submitted { b.sqes_submitted - a.sqes_submitted } else { 0 },
+        cqes_reaped:       if b.cqes_reaped >= a.cqes_reaped { b.cqes_reaped - a.cqes_reaped } else { 0 },
+        syscalls:          if b.syscalls >= a.syscalls { b.syscalls - a.syscalls } else { 0 },
+        tx_pool_hits:      if b.tx_pool_hits >= a.tx_pool_hits { b.tx_pool_hits - a.tx_pool_hits } else { 0 },
+        tx_heap_fallbacks: if b.tx_heap_fallbacks >= a.tx_heap_fallbacks { b.tx_heap_fallbacks - a.tx_heap_fallbacks } else { 0 },
+        enobufs:           if b.enobufs >= a.enobufs { b.enobufs - a.enobufs } else { 0 },
+    };
+}
+
 fn backend_name(h: i64) -> const u8[:] {
     return match http_io::ior_backend(h) {
         1 => "linux-iouring-proactor",

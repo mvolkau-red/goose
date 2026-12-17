@@ -65,6 +65,7 @@
 
 #pragma pack(push, 1)
 typedef struct { const uint8_t *data; int64_t len; } ior_bytes;
+typedef struct { uint8_t *data; int64_t len; } ior_bytes_mut;
 #pragma pack(pop)
 
 /* Event kinds delivered to Goose `io_ring::wait`. */
@@ -288,6 +289,12 @@ struct ior_ring_s {
     ior_ev_item      *q;
     int32_t           q_count;
     int32_t           q_cap;
+    int64_t           st_sqes;
+    int64_t           st_cqes;
+    int64_t           st_syscalls;
+    int64_t           st_tx_pool_hits;
+    int64_t           st_tx_heap_fallbacks;
+    int64_t           st_enobufs;
 };
 
 static SRWLOCK ior_mu = SRWLOCK_INIT;
@@ -354,6 +361,7 @@ static int ior_win_tx_load(ior_ring *r, ior_win_slot *sl, const uint8_t *src, in
     }
     if (r->tx_slab && len <= IOR_TX_POOL_BLK && r->tx_free_top > 0) {
         int32_t pid = r->tx_free[--r->tx_free_top];
+        r->st_tx_pool_hits++;
         sl->tx_pool_id = pid;
         sl->tx_buf = r->tx_slab + (size_t)pid * (size_t)IOR_TX_POOL_BLK;
         sl->tx_cap = IOR_TX_POOL_BLK;
@@ -364,6 +372,7 @@ static int ior_win_tx_load(ior_ring *r, ior_win_slot *sl, const uint8_t *src, in
     }
     uint8_t *hb = (uint8_t *)malloc((size_t)len);
     if (!hb) return 0;
+    r->st_tx_heap_fallbacks++;
     memcpy(hb, src, (size_t)len);
     sl->tx_pool_id = -1;
     sl->tx_buf = hb;
@@ -428,10 +437,15 @@ static int ior_win_post_recv(ior_ring *r, int32_t sidx) {
     wb.len = (ULONG)r->rx_buf_size;
     DWORD flags = 0;
     int rc = WSARecv(sl->sock, &wb, 1, NULL, &flags, &sl->rx_ov.ov, NULL);
-    if (rc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
-        ior_win_rx_free(r, bid);
-        return 0;
+    if (rc == SOCKET_ERROR) {
+        int werr = WSAGetLastError();
+        if (werr != WSA_IO_PENDING) {
+            if (werr == WSAENOBUFS) r->st_enobufs++;
+            ior_win_rx_free(r, bid);
+            return 0;
+        }
     }
+    r->st_sqes++;
     sl->rx_in_flight = 1;
     return 1;
 }
@@ -448,7 +462,14 @@ static int ior_win_post_send(ior_ring *r, int32_t sidx) {
     wb.buf = (CHAR *)(sl->tx_buf + sl->tx_off);
     wb.len = (ULONG)(sl->tx_len - sl->tx_off);
     int rc = WSASend(sl->sock, &wb, 1, NULL, 0, &sl->tx_ov.ov, NULL);
-    if (rc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) return 0;
+    if (rc == SOCKET_ERROR) {
+        int werr = WSAGetLastError();
+        if (werr != WSA_IO_PENDING) {
+            if (werr == WSAENOBUFS) r->st_enobufs++;
+            return 0;
+        }
+    }
+    r->st_sqes++;
     sl->tx_in_flight = 1;
     return 1;
 }
@@ -813,6 +834,15 @@ uint8_t goose_ior_set_skb_clamp(int64_t h, int64_t rcvbuf, int64_t sndbuf) {
 int64_t goose_ior_active_slots(int64_t h) {
     ior_ring *r = ior_get(h);
     return r ? (int64_t)r->active_slots : 0;
+}
+
+uint8_t goose_ior_stats(int64_t h, ior_bytes_mut out48) {
+    ior_ring *r = ior_get(h);
+    if (!r || !out48.data || out48.len < 48) return 0;
+    int64_t vals[6] = { r->st_sqes, r->st_cqes, r->st_syscalls,
+                        r->st_tx_pool_hits, r->st_tx_heap_fallbacks, r->st_enobufs };
+    memcpy(out48.data, vals, 48);
+    return 1;
 }
 
 uint8_t goose_ior_set_tx_cap(int64_t h, int64_t max_bytes) {
@@ -1203,6 +1233,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
 
     OVERLAPPED_ENTRY entries[256];
     ULONG removed = 0;
+    r->st_syscalls++;
     BOOL ok = GetQueuedCompletionStatusEx(r->iocp, entries, 256, &removed, wait_ms, FALSE);
     if (!ok) {
         if (GetLastError() == WAIT_TIMEOUT) {
@@ -1221,6 +1252,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
         }
         return nev;
     }
+    r->st_cqes += (int64_t)removed;
 
     for (ULONG i = 0; i < removed; i++) {
         ULONG_PTR key = entries[i].lpCompletionKey;
@@ -1563,6 +1595,12 @@ typedef struct {
 #ifdef __linux__
     int             epfd;
 #endif
+    int64_t         st_sqes;
+    int64_t         st_cqes;
+    int64_t         st_syscalls;
+    int64_t         st_tx_pool_hits;
+    int64_t         st_tx_heap_fallbacks;
+    int64_t         st_enobufs;
 } ior_ring;
 
 static ior_ring *ior_rings[IOR_MAX_RINGS];
@@ -1624,6 +1662,7 @@ static int ior_posix_tx_load(ior_ring *r, ior_posix_slot *sl, const uint8_t *src
     }
     if (r->tx_slab && len <= IOR_TX_POOL_BLK && r->tx_free_top > 0) {
         int32_t pid = r->tx_free[--r->tx_free_top];
+        r->st_tx_pool_hits++;
         sl->tx_pool_id = pid;
         sl->tx_buf = r->tx_slab + (size_t)pid * (size_t)IOR_TX_POOL_BLK;
         sl->tx_cap = IOR_TX_POOL_BLK;
@@ -1634,6 +1673,7 @@ static int ior_posix_tx_load(ior_ring *r, ior_posix_slot *sl, const uint8_t *src
     }
     uint8_t *hb = (uint8_t *)malloc((size_t)len);
     if (!hb) return 0;
+    r->st_tx_heap_fallbacks++;
     memcpy(hb, src, (size_t)len);
     sl->tx_pool_id = -1;
     sl->tx_buf = hb;
@@ -2376,6 +2416,15 @@ int64_t goose_ior_active_slots(int64_t h) {
     return r ? (int64_t)r->active_slots : 0;
 }
 
+uint8_t goose_ior_stats(int64_t h, ior_bytes_mut out48) {
+    ior_ring *r = ior_get(h);
+    if (!r || !out48.data || out48.len < 48) return 0;
+    int64_t vals[6] = { r->st_sqes, r->st_cqes, r->st_syscalls,
+                        r->st_tx_pool_hits, r->st_tx_heap_fallbacks, r->st_enobufs };
+    memcpy(out48.data, vals, 48);
+    return 1;
+}
+
 uint8_t goose_ior_set_tx_cap(int64_t h, int64_t max_bytes) {
     ior_ring *r = ior_get(h);
     if (!r || max_bytes < 4096 || max_bytes > IOR_TX_MAX_BYTES) return 0;
@@ -2893,6 +2942,8 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
         uint32_t cq_head = *u->cq_head;
         uint32_t cq_tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
         if (cq_head == cq_tail && nev == 0) {
+            r->st_syscalls++;
+            r->st_sqes += (int64_t)to_submit;
             if (timeout_ms >= 0) {
                 struct __kernel_timespec ts;
                 ts.tv_sec = timeout_ms / 1000;
@@ -2913,6 +2964,8 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             cq_tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
         } else if (to_submit > 0) {
             /* Passing IORING_ENTER_GETEVENTS runs DEFER_TASKRUN completions in the same syscall. */
+            r->st_syscalls++;
+            r->st_sqes += (int64_t)to_submit;
             int rc = (int)syscall(__NR_io_uring_enter, u->ring_fd, to_submit, 0u,
                                   IORING_ENTER_GETEVENTS, NULL, 0);
             (void)rc;
@@ -2994,6 +3047,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                         sl->recv_rearm = 1;
                         r->any_recv_rearm = 1;
                     } else if (cqe.res == -ENOBUFS) {
+                        r->st_enobufs++;
                         sl->recv_rearm = 1;
                         r->any_recv_rearm = 1;
                     } else if (cqe.res != -ECANCELED) {
@@ -3144,6 +3198,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                 }
             }
         }
+        r->st_cqes += (int64_t)reaped;
         atomic_store_explicit((_Atomic uint32_t *)u->cq_head, cq_head, memory_order_release);
         return nev;
     }
@@ -3157,11 +3212,13 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
 #ifdef __linux__
     if (r->backend == IOR_BE_EPOLL) {
         struct epoll_event evs[256];
+        r->st_syscalls++;
         int n = epoll_wait(r->epfd, evs, 256, tmo);
         if (n <= 0) {
             ior_fire_expired_timers(r, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev, NULL);
             return nev;
         }
+        r->st_cqes += (int64_t)n;
         for (int i = 0; i < n; i++) {
             uint64_t ud = evs[i].data.u64;
             uint32_t op = (uint32_t)(ud & 0xFu);
@@ -3312,11 +3369,13 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             pmap[np++] = s;
         }
     }
+    r->st_syscalls++;
     int pr = poll(pfds, (nfds_t)np, tmo);
     if (pr <= 0) {
         ior_fire_expired_timers(r, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev, NULL);
         return nev;
     }
+    r->st_cqes += (int64_t)pr;
     for (int i = 0; i < np; i++) {
         if (!pfds[i].revents) continue;
         int32_t tag = pmap[i];

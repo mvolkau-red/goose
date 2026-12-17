@@ -125,16 +125,14 @@ GOOSE_IMPL void CodeGen::EmitRelRangeCheck(TypeExpr *rt, const string &off, Line
     if (bits >= 64) return;
     if (rt->ref->pool) {
         L("#if GS_GROW_CHECK || GS_STACK_RESERVE >= (1ull << ", bits, ")");
-        L("if ((uint64_t)", off, " > ", (1ull << bits) - 1, "ull) gs_abort(GS_E_RELOFF, ",
-          LocArgs(ln), ");");
+        L("if ((uint64_t)", off, " > ", (1ull << bits) - 1, "ull) ", AbortCall("GS_E_RELOFF", ln), ";");
         L("#endif");
         return;
     }
     auto guarded = inroot && relrootmax <= (1ll << (bits - 1));
     if (guarded) L("#if GS_GROW_CHECK || GS_STACK_RESERVE > (1ull << ", bits - 1, ")");
     L("if (", off, " < -(1LL << ", bits - 1, ") || ", off, " >= (1LL << ",
-      bits - 1, ")) gs_abort(GS_E_RELOFF, ",
-      LocArgs(ln), ");");
+      bits - 1, ")) ", AbortCall("GS_E_RELOFF", ln), ";");
     if (guarded) L("#endif");
 }
 
@@ -189,8 +187,7 @@ GOOSE_IMPL string CodeGen::RelOffset(TypeExpr *rt, const string &org, const stri
     else
         L("int64_t ", off, " = ", distance, ";");
     if (rt->ref->optional && !rt->ref->pool && !f.apart)
-        L("if (", f.nonnull ? string() : cat(addr, " && "), "!", off, ") gs_abort(GS_E_RELNULL, ",
-          LocArgs(ln), ");");
+        L("if (", f.nonnull ? string() : cat(addr, " && "), "!", off, ") ", AbortCall("GS_E_RELNULL", ln), ";");
     return off;
 }
 
@@ -1341,8 +1338,7 @@ GOOSE_IMPL void CodeGen::GenArrayLit(ArrayLit *al, const string &stk, const stri
         auto cv = GenX(al->capexpr);
         auto t = T();
         L("int64_t ", t, " = ", cv, ";");
-        L("if (", t, " < 0 || ", t, " > (int64_t)UINT32_MAX) "
-          "gs_abort(GS_E_CAPRANGE, ", LocArgs(al->line), ");");
+        L("if (", t, " < 0 || ", t, " > (int64_t)UINT32_MAX) ", AbortCall("GS_E_CAPRANGE", al->line), ";");
         Reserve(stk, "8");
         L("*(gs_u32 *)", Top(stk), " = (uint32_t)", t, ";");
         L("*(gs_u32 *)(", Top(stk), " + 4) = 0;");

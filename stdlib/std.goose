@@ -297,20 +297,20 @@ pure extern fn load_detail::le64(s: const u8[:], i: i64) -> u64 = "gs_load_le64"
 pure extern fn load_detail::le32(s: const u8[:], i: i64) -> u64 = "gs_load_le32";
 extern fn store_detail::le64(dst: u8[:], i: i64, v: u64) = "gs_store_le64";
 extern fn store_detail::le32(dst: u8[:], i: i64, v: u32) = "gs_store_le32";
-pure fn load_le64(s: const u8[:], i: i64) -> u64 {
-    assert(i >= 0 && i <= s.len - 8);
+pure inline fn load_le64(s: const u8[:], i: i64) -> u64
+requires i >= 0 && i <= s.len - 8 {
     return load_detail::le64(s, i);
 }
-pure fn load_le32(s: const u8[:], i: i64) -> u64 {
-    assert(i >= 0 && i <= s.len - 4);
+pure inline fn load_le32(s: const u8[:], i: i64) -> u64
+requires i >= 0 && i <= s.len - 4 {
     return load_detail::le32(s, i);
 }
-fn store_le64(dst: u8[:], i: i64, v: u64) {
-    assert(i >= 0 && i <= dst.len - 8);
+inline fn store_le64(dst: u8[:], i: i64, v: u64)
+requires i >= 0 && i <= dst.len - 8 {
     store_detail::le64(dst, i, v);
 }
-fn store_le32(dst: u8[:], i: i64, v: u32) {
-    assert(i >= 0 && i <= dst.len - 4);
+inline fn store_le32(dst: u8[:], i: i64, v: u32)
+requires i >= 0 && i <= dst.len - 4 {
     store_detail::le32(dst, i, v);
 }
 

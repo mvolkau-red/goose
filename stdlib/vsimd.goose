@@ -77,6 +77,8 @@ extern fn simd_raw::v16_movemask_u8(a: const u8x16&) -> u32 = "gs_v16_movemask_u
 extern fn simd_raw::v32_movemask_u8(a: const u8x32&) -> u32 = "gs_v32_movemask_u8";
 extern fn simd_raw::v32_min_u8(a: const u8x32&, b: const u8x32&, o: u8x32&) = "gs_v32_min_u8";
 extern fn simd_raw::v32_max_u8(a: const u8x32&, b: const u8x32&, o: u8x32&) = "gs_v32_max_u8";
+extern fn simd_raw::v32_shr4_u8(a: const u8x32&, o: u8x32&) = "gs_v32_shr4_u8";
+extern fn simd_raw::v32_broadcast16_u8(a: const u8x16&, o: u8x32&) = "gs_v32_broadcast16_u8";
 
 extern fn simd_raw::v32_cmpeq_u32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_cmpeq_u32";
 extern fn simd_raw::v32_cmpgt_i32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_cmpgt_i32";
@@ -214,12 +216,14 @@ inline fn movemask_u8x16(a: u8x16) -> u32 { return simd_raw::v16_movemask_u8(a);
 inline fn movemask_u8x32(a: u8x32) -> u32 { return simd_raw::v32_movemask_u8(a); }
 inline fn min_u8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_min_u8(a, b, o); return o; }
 inline fn max_u8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_max_u8(a, b, o); return o; }
-inline fn shr4_u8x32(a: u8x32) -> u8x32 {
+inline fn shr4_u8x32(a: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_shr4_u8(a, o); return o; }
+inline fn broadcast16_u8x32(a: u8x16) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_broadcast16_u8(a, o); return o; }
+pure fn shr4_u8x32_ref(a: u8x32) -> u8x32 {
     var o = u8x32 { v: [0; 32] };
     for i in 0..32 { o.v[i] = a.v[i] >> 4; }
     return o;
 }
-inline fn broadcast16_u8x32(a: u8x16) -> u8x32 {
+pure fn broadcast16_u8x32_ref(a: u8x16) -> u8x32 {
     var o = u8x32 { v: [0; 32] };
     for i in 0..16 {
         o.v[i] = a.v[i];

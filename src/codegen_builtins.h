@@ -84,12 +84,12 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             if (BranchChain(an[0])) {
                 auto ok = Lbl();
                 GenBranch(an[0], true, ok);
-                L("gs_abort(GS_E_ASSERT, ", LocArgs(ln), ");");
+                L(AbortCall("GS_E_ASSERT", ln), ";");
                 L(ok, ":;");
                 return {};
             }
             auto x = GenTruth(an[0]);
-            L("if (GS_UNLIKELY(!(", x, "))) gs_abort(GS_E_ASSERT, ", LocArgs(ln), ");");
+            L("if (GS_UNLIKELY(!(", x, "))) ", AbortCall("GS_E_ASSERT", ln), ";");
             return {};
         }
         case B_ABORT: {
@@ -578,7 +578,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                 NoteLen(lv.stk, v.lenlv, lv.lenroot);
                 // On empty, the stack top would drop below the elements.
                 if (!c->nobc)
-                    L("if (", v.len, " <= 0) gs_abort(GS_E_POP, ", LocArgs(ln), ");");
+                    L("if (", v.len, " <= 0) ", AbortCall("GS_E_POP", ln), ";");
                 L(v.lenlv, "--;");
                 // The array tops its stack: the element region ends at top.
                 L(TopW(lv.stk), " -= ", esz, ";");
@@ -587,7 +587,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                 auto nl = T();
                 L("int64_t ", nl, " = ", v.len, " - 1;");
                 // On empty, the stored length would wrap.
-                if (!c->nobc) L("if (", nl, " < 0) gs_abort(GS_E_POP, ", LocArgs(ln), ");");
+                if (!c->nobc) L("if (", nl, " < 0) ", AbortCall("GS_E_POP", ln), ";");
                 L(v.lenlv, " = (", LenCast(lv), ")", nl, ";");
                 at = cat("(", ElemAddr(v, nl), ")");
             }
@@ -613,8 +613,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             // One unsigned compare rejects both a count past the length and
             // a negative one, which wraps to above any length.
             if (!c->nobc)
-                L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") gs_abort(GS_E_POPN, ",
-                  LocArgs(ln), ");");
+                L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") ", AbortCall("GS_E_POPN", ln), ";");
             L(v.lenlv, " = (", LenCast(lv), ")(", ol, " - (int64_t)(", nn, "));");
             if (ak == A_GROWSHRINK || ak == A_GROW)
                 L(TopW(lv.stk), " -= (int64_t)(", nn, ") * ", FixedSize(v.elem), ";");
@@ -641,8 +640,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             // A negative target length shrinks past empty: the same
             // corruption as a pop on an empty array. An unsigned `n` above
             // INT64_MAX casts negative and is rejected here as well.
-            L("if ((int64_t)(", nn, ") < 0) gs_abort(GS_E_RESIZENEG, ", LocArgs(ln),
-              ");");
+            L("if ((int64_t)(", nn, ") < 0) ", AbortCall("GS_E_RESIZENEG", ln), ";");
             L("if (", nn, " < ", ol, ") {");
             ind++;
             L(v.lenlv, " = (", LenCast(lv), ")", nn, ";");
@@ -652,11 +650,10 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L("} else if (", nn, " > ", ol, ") {");
             ind++;
             if (fv.empty()) {
-                L("gs_abort(GS_E_RESIZEFILL, ", LocArgs(ln), ");");
+                L(AbortCall("GS_E_RESIZEFILL", ln), ";");
             } else {
                 if (ak == A_LIMITED)
-                    L("if (", nn, " > ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
-                      LocArgs(ln), ");");
+                    L("if (", nn, " > ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
                 // The new slots of a resizable are filled through a cursor of
                 // their own, so no element store can be taken to change the
                 // stack's top (a byte store may alias it in C), and the top
@@ -730,7 +727,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             // (including its unsigned comparison for negative/large indices).
             auto x = GenPure(an[1]);
             auto i = T();
-            L("int64_t ", i, " = GS_IDX(", x, ", ", lv.lenlv, ", ", LocArgs(ln), ");");
+            L("int64_t ", i, " = GS_IDX_AT(", x, ", ", lv.lenlv, ", ", CallerLoc(ln), ");");
             Reserve(lv.flstk, "8");
             L("*(gs_i64 *)", Top(lv.flstk), " = ", i, ";");
             L(TopW(lv.flstk), " += 8;");
@@ -913,7 +910,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitPush(vector<Node *> &an, Line ln) {
     if (ak == A_LIMITED) {
         auto nl = T();
         L("int64_t ", nl, " = ", v.len, ";");
-        L("if (", nl, " >= ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ", LocArgs(ln), ");");
+        L("if (", nl, " >= ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
         auto e = T();
         L(CT(elem), " *", e, " = (", CT(elem), " *)(", ElemAddr(v, nl), ");");
         StoreElemAt(an[1], elem, e, ev, ln);
@@ -1021,8 +1018,7 @@ GOOSE_IMPL void CodeGen::EmitAppend(vector<Node *> &an, Line ln) {
         if (ak == A_LIMITED) {
             ol = T();
             L("int64_t ", ol, " = ", v.len, ";");
-            L("if (", ol, " + ", count, " > ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
-              LocArgs(ln), ");");
+            L("if (", ol, " + ", count, " > ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
             at = ElemAddr(v, ol);
         } else {
             ReserveMul(lv.stk, cat(count), FixedSize(elem));
@@ -1047,8 +1043,7 @@ GOOSE_IMPL void CodeGen::EmitAppend(vector<Node *> &an, Line ln) {
     if (ak == A_LIMITED) {
         auto ol = T();
         L("int64_t ", ol, " = ", v.len, ";");
-        L("if (", ol, " + ", nn, " > ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
-          LocArgs(ln), ");");
+        L("if (", ol, " + ", nn, " > ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
         L(CopyFn(), "(", ElemAddr(v, ol), ", ", se.elems, ", (size_t)(", nn, " * ",
           FixedSize(elem), "));");
         L(v.lenlv, " = (", LenCast(lv), ")(", ol, " + ", nn, ");");
@@ -1130,7 +1125,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitSlicePool(Call *c, vector<Node *> &an, Li
         L("uint64_t ", off, " = (uint64_t)((uintptr_t)", sv, ".data - (uintptr_t)", v.elems, ");");
         L("if (", off, " % ", esz, " || ", off, " / ", esz, " >= (uint64_t)", lv.lenlv,
           " || (uint64_t)", sv, ".len > (uint64_t)", lv.lenlv, " - ", off, " / ", esz,
-          ") gs_abort(GS_E_POOLSLICE, ", LocArgs(ln), ");");
+          ") ", AbortCall("GS_E_POOLSLICE", ln), ";");
         L(i, " = (int64_t)(", off, " / ", esz, ");");
         ind--;
         L("}");
@@ -1235,7 +1230,7 @@ GOOSE_IMPL string CodeGen::FailCall(const char *error, Node *msg, Line ln) {
     if (auto s = msg ? Is<StrLit>(msg) : nullptr)
         return cat("gs_abort_msg(", StrRaw(s->val), ", ", s->val.size(), ", ",
                    LocArgs(ln), ")");
-    return cat("gs_abort(", error, ", ", LocArgs(ln), ")");
+    return AbortCall(error, ln);
 }
 
 // Grows a slice pool's element region to `end` elements where it is shorter.
@@ -1676,7 +1671,7 @@ GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
 // big-endian host fails loudly rather than writing bytes only it can read.
 GOOSE_IMPL void CodeGen::EmitLeCheck(Line ln) {
     EmitCoreTypes();
-    L("if (!gs_is_le()) gs_abort(GS_E_ENDIAN, ", LocArgs(ln), ");");
+    L("if (!gs_is_le()) ", AbortCall("GS_E_ENDIAN", ln), ";");
 }
 
 // The element region of a to_bytes/bytes_of receiver: a byte pointer, and
@@ -1719,8 +1714,7 @@ GOOSE_IMPL void CodeGen::AppendBytes(const Loc &lv, const string &src, const str
     if (lv.t->arr->akind == A_LIMITED) {
         auto ol = T();
         L("int64_t ", ol, " = ", v.len, ";");
-        L("if (", ol, " + ", n, " > ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
-          LocArgs(ln), ");");
+        L("if (", ol, " + ", n, " > ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
         L(CopyFn(), "(", ElemAddr(v, ol), ", ", src, ", (size_t)", n, ");");
         L(v.lenlv, " = (", LenCast(lv), ")(", ol, " + ", n, ");");
         return;

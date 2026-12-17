@@ -3752,6 +3752,48 @@ GS_API void gs_pmu_end(int64_t handle, sl_u8 out64) {
     gs_pmu_group_close(handle);
 }
 
+/* Stage 37C-Perf-2 Wave 1: Process I/O syscall & byte accounting (`/proc/self/io` on Linux,
+   `GetProcessIoCounters` on Windows). Writes 6 little-endian int64_t counters into out48:
+   [0]=rchar, [1]=wchar, [2]=syscr, [3]=syscw, [4]=read_bytes, [5]=write_bytes. */
+GS_API uint8_t gs_os_proc_io(sl_u8 out48) {
+    if (!out48.data || out48.len < 48) return 0;
+    int64_t vals[6] = { 0, 0, 0, 0, 0, 0 };
+    uint8_t ok = 0;
+#if defined(__linux__)
+    FILE *fp = fopen("/proc/self/io", "r");
+    if (fp) {
+        char line[128];
+        while (fgets(line, (int)sizeof(line), fp)) {
+            char key[32];
+            unsigned long long v = 0;
+            if (sscanf(line, "%31[^:]: %llu", key, &v) == 2) {
+                if (strcmp(key, "rchar") == 0) vals[0] = (int64_t)v;
+                else if (strcmp(key, "wchar") == 0) vals[1] = (int64_t)v;
+                else if (strcmp(key, "syscr") == 0) vals[2] = (int64_t)v;
+                else if (strcmp(key, "syscw") == 0) vals[3] = (int64_t)v;
+                else if (strcmp(key, "read_bytes") == 0) vals[4] = (int64_t)v;
+                else if (strcmp(key, "write_bytes") == 0) vals[5] = (int64_t)v;
+            }
+        }
+        fclose(fp);
+        ok = 1;
+    }
+#elif defined(_WIN32)
+    IO_COUNTERS ic;
+    if (GetProcessIoCounters(GetCurrentProcess(), &ic)) {
+        vals[0] = (int64_t)ic.ReadTransferCount;
+        vals[1] = (int64_t)ic.WriteTransferCount;
+        vals[2] = (int64_t)ic.ReadOperationCount;
+        vals[3] = (int64_t)ic.WriteOperationCount;
+        vals[4] = (int64_t)ic.ReadTransferCount;
+        vals[5] = (int64_t)ic.WriteTransferCount;
+        ok = 1;
+    }
+#endif
+    if (out48.data && out48.len >= 48) memcpy(out48.data, vals, 48);
+    return ok;
+}
+
 GS_API uint8_t gs_os_pin_thread(int64_t core_id) {
     if (core_id < 0) return 0;
 #if defined(__linux__) && !defined(__TINYC__)

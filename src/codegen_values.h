@@ -725,7 +725,7 @@ GOOSE_IMPL CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool n
     auto statlen = lv.t->kind == TY_ARRAY && lv.t->arr->akind == A_FIXED
                        ? ArrSize(lv.t->arr) : -1;
     if (nobc || (il && statlen >= 0 && il->val >= 0 && il->val < statlen)) ix = idx;
-    else ix = cat("GS_IDX((int64_t)(", idx, "), ", v.len, ", ", LocArgs(ln), ")");
+    else ix = cat("GS_IDX_AT((int64_t)(", idx, "), ", v.len, ", ", CallerLoc(ln), ")");
     if (lv.t->kind == TY_ARRAY && IsColsArr(lv.t)) return ColRowLoc(lv, v.elem, v.elems, ix);
     if (v.typedelems) {
         Loc r;
@@ -814,11 +814,9 @@ GOOSE_IMPL void CodeGen::EmitHoistedCheck(Index *ta, Index *ea, const string &c)
     while (lv.t->kind == TY_REF) DerefLoc(lv);
     auto v = ArrayView(lv);
     auto idx = GenPure(ta->idx);
-    auto tf = LocFile(ta->line), ef = LocFile(ea->line);
-    auto tl = LocLine(ta->line), el = LocLine(ea->line);
-    auto file = tf == ef ? tf : cat("(", c, ") ? ", tf, " : ", ef);
-    auto line = tl == el ? tl : cat("(", c, ") ? ", tl, " : ", el);
-    L("(void)GS_IDX((int64_t)(", idx, "), ", v.len, ", ", file, ", ", line, ");");
+    auto ta_loc = CallerLoc(ta->line), ea_loc = CallerLoc(ea->line);
+    auto loc = ta_loc == ea_loc ? ta_loc : cat("(", c, ") ? ", ta_loc, " : ", ea_loc);
+    L("(void)GS_IDX_AT((int64_t)(", idx, "), ", v.len, ", ", loc, ");");
 }
 
 GOOSE_IMPL CodeGen::Loc CodeGen::GenLoc(Node *n) {
@@ -1215,8 +1213,7 @@ GOOSE_IMPL void CodeGen::CopyIntoLimited(Loc lv, TypeExpr *et, Line ln, const st
     auto v = ArrayView(lv);
     auto nn = T();
     L("int64_t ", nn, " = ", v.len, ";");
-    L("if (", nn, " > ", ArrSize(et->arr),
-      ") gs_abort(GS_E_CAPACITY, ", LocArgs(ln), ");");
+    L("if (", nn, " > ", ArrSize(et->arr), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
     L(overlap ? "gs_memmove" : CopyFn(), "(", dst, ".e, ", v.elems, ", (size_t)(", nn, " * ",
       FixedSize(et->arr->sub), "));");
     L(dst, ".len = (", IntCT(LenStore(et->arr)), ")", nn, ";");
@@ -2225,7 +2222,7 @@ GOOSE_IMPL string CodeGen::GenSlice(SliceExpr *se, const string &into) {
     L("int64_t ", hiv, " = ", hi, ";");
     if (!se->nobc)
         L("if (", lov, " < 0 || ", hiv, " < ", lov, " || ", hiv, " > ", lenv,
-          ") gs_abort(GS_E_SLICE, ", LocArgs(se->line), ");");
+          ") ", AbortCall("GS_E_SLICE", se->line), ";");
     // Adapted contexts (slice constructing an array) leave an array
     // exprtype on the node; the slice value's own type comes from the
     // source element.

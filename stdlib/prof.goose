@@ -698,3 +698,50 @@ fn bench_run<F>(b: Bench&, min_epochs: i64 = 16, max_ms: i64 = 250) {
         if best.cycles > 0 { b.ipc = (best.instructions as f64) / (best.cycles as f64); }
     }
 }
+
+// ---- Stage 37C-Perf-2 Wave 1: Process I/O Accounting (`/proc/self/io` / Win32 `GetProcessIoCounters`) ----
+extern fn prof_detail::os_proc_io(out48: u8[:]) -> bool = "gs_os_proc_io";
+
+struct ProcIoStats {
+    rchar:       i64  = 0,
+    wchar:       i64  = 0,
+    syscr:       i64  = 0,
+    syscw:       i64  = 0,
+    read_bytes:  i64  = 0,
+    write_bytes: i64  = 0,
+    ok:          bool = false,
+}
+
+fn proc_io_stats() -> ProcIoStats {
+    var raw: u8[48] = [0; 48];
+    if !prof_detail::os_proc_io(raw[..]) { return ProcIoStats {}; }
+    return ProcIoStats {
+        rchar:       load_le64(raw[..], 0) as! i64,
+        wchar:       load_le64(raw[..], 8) as! i64,
+        syscr:       load_le64(raw[..], 16) as! i64,
+        syscw:       load_le64(raw[..], 24) as! i64,
+        read_bytes:  load_le64(raw[..], 32) as! i64,
+        write_bytes: load_le64(raw[..], 40) as! i64,
+        ok:          true,
+    };
+}
+
+pure fn proc_io_delta(a: const ProcIoStats&, b: const ProcIoStats&) -> ProcIoStats {
+    if !a.ok || !b.ok { return ProcIoStats {}; }
+    return ProcIoStats {
+        rchar:       if b.rchar >= a.rchar { b.rchar - a.rchar } else { 0 },
+        wchar:       if b.wchar >= a.wchar { b.wchar - a.wchar } else { 0 },
+        syscr:       if b.syscr >= a.syscr { b.syscr - a.syscr } else { 0 },
+        syscw:       if b.syscw >= a.syscw { b.syscw - a.syscw } else { 0 },
+        read_bytes:  if b.read_bytes >= a.read_bytes { b.read_bytes - a.read_bytes } else { 0 },
+        write_bytes: if b.write_bytes >= a.write_bytes { b.write_bytes - a.write_bytes } else { 0 },
+        ok:          true,
+    };
+}
+
+fn format_proc_io(out: u8[>..]&, label: const u8[:], s: const ProcIoStats&) {
+    if !s.ok { format(out, label, ": proc_io=unavailable\n"); return; }
+    format(out, label, ": rchar=", s.rchar, " wchar=", s.wchar,
+           " syscr=", s.syscr, " syscw=", s.syscw,
+           " read_B=", s.read_bytes, " write_B=", s.write_bytes, "\n");
+}

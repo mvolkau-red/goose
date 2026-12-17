@@ -66,6 +66,7 @@ extern fn ior_set_skb_clamp(h: i64, rcvbuf: i64, sndbuf: i64) -> bool = "goose_i
 extern fn ior_set_tx_cap(h: i64, max_bytes: i64) -> bool = "goose_ior_set_tx_cap";
 extern fn ior_tx_pending(h: i64, slot: i64, gen: i64) -> i64 = "goose_ior_tx_pending";
 extern fn ior_active_slots(h: i64) -> i64 = "goose_ior_active_slots";
+extern fn ior_stats(h: i64, out48: u8[:]) -> bool = "goose_ior_stats";
 extern fn ior_wait(h: i64, ev_kinds: i64[>..]&, ev_slots: i64[>..]&, ev_gens: i64[>..]&,
                    ev_aux: i64[>..]&, ev_lens: i64[>..]&, timeout_ms: i64) -> i64 = "goose_ior_wait";
 

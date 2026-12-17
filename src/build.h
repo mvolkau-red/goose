@@ -30,7 +30,8 @@ struct BuildOptions {
     TargetSpec target = HostTargetSpec();
     bool release = false;     // --release: -O3 (MSVC /O2 /Ob3) release codegen
     bool checked = false;     // --profile checked: -O3 codegen with GS_DEBUG=1 + runtime contracts ON
-    bool opt_remarks = false; // --opt-remarks: emit C compiler vectorization/inlining optimization remarks
+    bool opt_remarks = false; // --opt-remarks[=inline,vec,slp,regalloc]: emit C compiler optimization remarks
+    string opt_remarks_filter; // optional CSV filter (inline,vec,slp,regalloc,all); empty => loop-vectorize
     string cpu;               // --cpu=<arch|native>: target microarchitecture (-march/-mcpu)
     string lto;               // --lto[=thin|full]: cross-TU LTO (-flto=thin|auto / MSVC /GL+/LTCG)
     string pgo_gen;           // --pgo-gen[=dir]: PGO instrumentation directory
@@ -207,19 +208,48 @@ struct Builder {
             }
         }
         if (with_remarks && opts.opt_remarks && tc.name != "tcc") {
-            if (tc.style != "msvc") {
-                if (IsGcc()) {
+            bool want_vec = false, want_slp = false, want_inline = false, want_regalloc = false;
+            if (opts.opt_remarks_filter.empty()) {
+                want_vec = true;
+            } else {
+                size_t p = 0;
+                const string &flt = opts.opt_remarks_filter;
+                while (p < flt.size()) {
+                    size_t c = flt.find(',', p);
+                    string tok = flt.substr(p, c == string::npos ? string::npos : c - p);
+                    if (tok == "vec") want_vec = true;
+                    else if (tok == "slp") want_slp = true;
+                    else if (tok == "inline") want_inline = true;
+                    else if (tok == "regalloc") want_regalloc = true;
+                    else if (tok == "all") { want_vec = want_slp = want_inline = want_regalloc = true; }
+                    if (c == string::npos) break;
+                    p = c + 1;
+                }
+                if (!want_vec && !want_slp && !want_inline && !want_regalloc) want_vec = true;
+            }
+            if (tc.style != "msvc" && IsGcc()) {
+                if (want_vec || want_slp) {
                     f.push_back("-fopt-info-vec-optimized");
                     f.push_back("-fopt-info-vec-missed");
-                } else {
-                    f.push_back("-Rpass=loop-vectorize");
-                    f.push_back("-Rpass-missed=loop-vectorize");
-                    f.push_back("-Rpass-analysis=loop-vectorize");
                 }
-            } else if (IsClangCl()) {
-                f.push_back("/clang:-Rpass=loop-vectorize");
-                f.push_back("/clang:-Rpass-missed=loop-vectorize");
-                f.push_back("/clang:-Rpass-analysis=loop-vectorize");
+                if (want_inline) {
+                    f.push_back("-fopt-info-inline-optimized");
+                    f.push_back("-fopt-info-inline-missed");
+                }
+            } else if (tc.style != "msvc" || IsClangCl()) {
+                string re;
+                auto add_re = [&](const char *pat) {
+                    if (!re.empty()) re += "|";
+                    re += pat;
+                };
+                if (want_vec) add_re("loop-vectorize");
+                if (want_slp) add_re("slp-vectorizer");
+                if (want_inline) add_re("inline");
+                if (want_regalloc) add_re("regalloc");
+                const char *pfx = IsClangCl() ? "/clang:" : "";
+                f.push_back(cat(pfx, "-Rpass=", re));
+                f.push_back(cat(pfx, "-Rpass-missed=", re));
+                f.push_back(cat(pfx, "-Rpass-analysis=", re));
             } else {
                 f.push_back("/Qvec-report:2");
             }

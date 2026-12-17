@@ -68,10 +68,13 @@ fn bw_put_aligned_bytes(bw: BitWriter&, out: u8[>..]&, data: const u8[:]) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Overlap-safe 8-byte `wildcopy8` (requires `dst_off + mlen + 16 <= dst.len`)
+// 2. Overlap-safe 8-byte `wildcopy8` (requires `dst_off + mlen + 8 <= dst.len`)
 // ---------------------------------------------------------------------------
 
-inline fn wildcopy8(dst: u8[:], dst_off: i64, src_off: i64, mlen: i64) {
+inline fn wildcopy8(dst: u8[:], dst_off: i64, src_off: i64, mlen: i64)
+requires dst_off >= 0 && src_off >= 0 && src_off < dst_off && mlen >= 0 &&
+         dst_off <= dst.len - 8 && mlen <= dst.len - 8 - dst_off {
+    if mlen <= 0 { return; }
     let dist = dst_off - src_off;
     let end = dst_off + mlen;
     if dist >= 8 {

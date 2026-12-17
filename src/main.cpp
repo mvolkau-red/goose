@@ -2346,12 +2346,16 @@ static string ManPage() {
 int Main(int argc, char **argv);
 
 static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
-    string file, fn_filter, cpu, cc, stdlib, ct_mode;
+    string file, fn_filter, cpu, cc, stdlib, ct_mode, opt_remarks_flt;
     bool use_mca = false, opt_remarks = false, verbose = false;
     for (int i = firstarg; i < argc; i++) {
         string a = argv[i];
         if (a == "--mca") use_mca = true;
         else if (a == "--opt-remarks") opt_remarks = true;
+        else if (a.rfind("--opt-remarks=", 0) == 0) {
+            opt_remarks = true;
+            opt_remarks_flt = a.substr(14);
+        }
         else if (a == "-v") verbose = true;
         else if (a == "--cpu" || a == "--cc" || a == "--stdlib" || a == "--ct") {
             if (i + 1 >= argc) {
@@ -2410,7 +2414,10 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     if (!cpu.empty()) bcmd.push_back(cat("--cpu=", cpu));
     if (!cc.empty()) { bcmd.push_back("--cc"); bcmd.push_back(cc); }
     if (!stdlib.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlib); }
-    if (opt_remarks) bcmd.push_back("--opt-remarks");
+    if (opt_remarks) {
+        if (opt_remarks_flt.empty()) bcmd.push_back("--opt-remarks");
+        else bcmd.push_back(cat("--opt-remarks=", opt_remarks_flt));
+    }
     if (verbose) bcmd.push_back("-v");
     bcmd.push_back(file);
     auto bres = RunProcess(bcmd, "", verbose || opt_remarks);
@@ -2848,7 +2855,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             WriteFileMakingDirs(sfile, is_x86 ? cat(".intel_syntax noprefix\n.text\n# LLVM-MCA-BEGIN\n", use_body, "# LLVM-MCA-END\n")
                                               : cat(".text\n// LLVM-MCA-BEGIN\n", use_body, "// LLVM-MCA-END\n"));
             vector<string> mcmd = { "llvm-mca" };
-            if (!cpu.empty() && cpu != "native") mcmd.push_back(cat("-mcpu=", cpu));
+            if (!cpu.empty()) mcmd.push_back(cat("-mcpu=", cpu));
             mcmd.push_back(sfile);
             auto mres = RunProcess(mcmd);
             if (!mres.started || mres.code != 0) {
@@ -3338,6 +3345,7 @@ int Main(int argc, char **argv) {
     auto stats = false;
     auto forcejit = false, standalone = false, shared = false, staticlib = false;
     auto fastbuild = false, noshards = false, releasebuild = false, checkedbuild = false, optremarks = false;
+    string optremarks_flt;
     string profilename;
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
@@ -3544,6 +3552,10 @@ int Main(int argc, char **argv) {
         else if (arg == "--fast") fastbuild = true;
         else if (arg == "--release") releasebuild = true;
         else if (arg == "--opt-remarks") optremarks = true;
+        else if (arg.rfind("--opt-remarks=", 0) == 0) {
+            optremarks = true;
+            optremarks_flt = arg.substr(14);
+        }
         else if (arg.rfind("--profile=", 0) == 0 || (arg == "--profile" && i + 1 < argc)) {
             string prof = arg.rfind("--profile=", 0) == 0 ? arg.substr(10) : string(argv[++i]);
             if (prof != "fast" && prof != "default" && prof != "checked" && prof != "release") {
@@ -4085,7 +4097,7 @@ int Main(int argc, char **argv) {
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
-                                   outname, targetspec, releasebuild, checkedbuild, optremarks, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib };
+                                   outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib };
         outname.clear();
     }
     if (files.size() > 1 && !multitest) {

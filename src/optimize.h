@@ -1220,6 +1220,7 @@ GOOSE_IMPL Node *IfExpr::Cp1(Inliner &inl) const {
                                  elseb ? inl.Cp(elseb) : nullptr);
     c->flat = flat;
     c->contract = contract;
+    c->nobc = nobc;
     return c;
 }
 

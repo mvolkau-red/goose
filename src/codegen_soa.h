@@ -258,7 +258,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line 
         case B_POP: {
             auto n = T();
             L("int64_t ", n, " = ", v.len, " - 1;");
-            if (!c->nobc) L("if (", n, " < 0) gs_abort(GS_E_POP, ", LocArgs(ln), ");");
+            if (!c->nobc) L("if (", n, " < 0) ", AbortCall("GS_E_POP", ln), ";");
             L(v.lenlv, " = ", n, ";");
             auto t = T();
             FixedLocal(row, t, ColGather(row, base(), n));
@@ -269,8 +269,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line 
             auto ol = T();
             L("int64_t ", ol, " = ", v.len, ";");
             if (!c->nobc)
-                L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") gs_abort(GS_E_POPN, ", LocArgs(ln),
-                  ");");
+                L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") ", AbortCall("GS_E_POPN", ln), ";");
             L(v.lenlv, " = ", ol, " - (int64_t)(", nn, ");");
             return {};
         }
@@ -283,7 +282,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line 
             if (an.size() > 2) fv = RowValue(an[2], row);
             auto ol = T();
             L("int64_t ", ol, " = ", v.len, ";");
-            L("if ((int64_t)(", nn, ") < 0) gs_abort(GS_E_RESIZENEG, ", LocArgs(ln), ");");
+            L("if ((int64_t)(", nn, ") < 0) ", AbortCall("GS_E_RESIZENEG", ln), ";");
             L("if (", nn, " < ", ol, ") {");
             ind++;
             L(v.lenlv, " = ", nn, ";");
@@ -291,7 +290,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitColsOp(Call *c, vector<Node *> &an, Line 
             L("} else if (", nn, " > ", ol, ") {");
             ind++;
             if (fv.empty()) {
-                L("gs_abort(GS_E_RESIZEFILL, ", LocArgs(ln), ");");
+                L(AbortCall("GS_E_RESIZEFILL", ln), ";");
             } else {
                 auto fr = fv;
                 auto b = base();
