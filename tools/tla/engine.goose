@@ -527,9 +527,57 @@ recursive fn failing_invariant() -> i64 {
     return bad;
 }
 
-// todo: @optimize at 12 million successors the probe of wseen (a cache miss on a 32 MB table) and the hash of
-// every slot are the biggest single costs left: pack the slots by their domain and index a bitmap when the
-// product of the domains is small, or batch the probes and prefetch.
+// Batched 16-ahead `prefetch_read` queue in `emit()` (flushed per step for 100% deterministic FIFO order!).
+const EMIT_BATCH: i64 = 16;
+var eb_cnt:   i64       = 0;
+var eb_fp:    u64[16]   = [0; 16];
+var eb_ord:   i64[16]   = [0; 16];
+var eb_act:   i64[16]   = [0; 16];
+var eb_slots: i64[>..]  = [];
+var eb_sav:   i64[>..]  = [];
+
+inline fn shard_owner(fp: u64, nw: i64) -> i64 {
+    // Lemire fastrange over low 32 bits (independent of `fps_add`'s top 32 bits, 0 division!).
+    return (((fp & 0xFFFFFFFF) * (nw as! u64)) >> 32) as! i64;
+}
+
+recursive fn flush_emit_batch() {
+    if eb_cnt == 0 { return; }
+    let n_b = eb_cnt;
+    eb_cnt = 0;
+    let save_ord = ord;
+    let save_act = cur_action_id;
+    if eb_sav.len < nv { eb_sav.resize(nv, 0); }
+    for v in 0..nv { eb_sav[v] = nxt[v]; }
+    for bi in 0..n_b {
+        if vio_kind != 0 { break; }
+        let fp = eb_fp[bi];
+        ord = eb_ord[bi];
+        cur_action_id = eb_act[bi];
+        let base = bi * nv;
+        for v in 0..nv { nxt[v] = eb_slots[base + v]; }
+        nxt_ver += 1;
+        let new_here = !fps_add(wseen, wseen_n, fp);
+        if new_here {
+            let d = failing_invariant();
+            if d >= 0 { record_violation(1, d, true); break; }
+        }
+        let dp = hook_prop();
+        if dp >= 0 { record_violation(2, dp, true); break; }
+        if new_here {
+            wout.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
+            wout.push((fp & 4294967295) as! u32);
+            wout.push((fp >> 32) as! u32);
+            for v in 0..nv { wout.push(nxt[v] as! u32); }
+            if coverage_mode { wout.push((if cur_action_id < 0 { 4294967295 } else { cur_action_id as! u32 })); }
+        }
+    }
+    ord = save_ord;
+    cur_action_id = save_act;
+    for v in 0..nv { nxt[v] = eb_sav[v]; }
+    nxt_ver += 1;
+}
+
 // Owner-sharded distributed BFS state (active inside shard_worker when workers > 1 and all slots are raw).
 const SHARD_BATCH: i64 = 64;
 var sharded_mode = false;
@@ -596,12 +644,13 @@ recursive fn emit() {
         for v in 0..nv { sim_succs.push(nxt[v]); }
         return;
     }
+    if vio_kind != 0 { return; }
     wgen += 1;
     nsucc += 1;
     ord += 1;
     let fp = state_fp(nxt);
     if sharded_mode {
-        let ow = ((fp >> 33) as! i64) % shard_nw;
+        let ow = shard_owner(fp, shard_nw);
         let nd = shard_cur_depth + 1;
         var is_new = false;
         if ow == shard_wid {
@@ -624,6 +673,22 @@ recursive fn emit() {
         return;
     }
     let rec_graph = live_need_graph();
+    // shortcut: up to 15 sibling successors of the same state may increment `wgen` before a mid-batch violation breaks in `flush_emit_batch()`.
+    if !rec_graph && !use_exact && !initmode && !por_mode && wseen.len >= 4096 {
+        let need_sl = EMIT_BATCH * nv;
+        if eb_slots.len < need_sl { eb_slots.resize(need_sl, 0); }
+        let slot = ((((fp >> 32) * (wseen.len as! u64)) >> 32)) as! i64;
+        prefetch_read(wseen[slot], 2);
+        let bi = eb_cnt;
+        eb_fp[bi] = fp;
+        eb_ord[bi] = ord;
+        eb_act[bi] = cur_action_id;
+        let base = bi * nv;
+        for v in 0..nv { eb_slots[base + v] = nxt[v]; }
+        eb_cnt = bi + 1;
+        if eb_cnt >= EMIT_BATCH { flush_emit_batch(); }
+        return;
+    }
     if rec_graph && use_exact {
         // Exact graph mode (single-threaded): resolve/insert immediately so e_dst holds exact state indices (0 collisions).
         let seen = exact_probe_or_add(stab, stab_n, fp, nxt, -1);
@@ -718,6 +783,7 @@ recursive fn run_action_step(a: i64) {
     cur_action_weight = hook_action_weight(a);
     if coverage_mode && a >= 0 && a < act_attempts.len { act_attempts[a] += 1; }
     hook_next_action(a);
+    if eb_cnt > 0 { flush_emit_batch(); }
 }
 
 recursive fn expand_cur_state() {
@@ -789,6 +855,7 @@ recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
         nsucc = 0;
         ord = 0;
         expand_cur_state();
+        if eb_cnt > 0 { flush_emit_batch(); }
         if vio_kind != 0 { return; }
         if check_deadlock && nsucc == 0 { record_violation(3, -1, false); return; }
     }
@@ -1572,7 +1639,7 @@ fn search_sharded(workers: i64, init_gen: i64) {
     for i in 0..n_init_local {
         for v in 0..nv { nxt[v] = init_u[i * nv + v]; }
         let fp = state_fp(nxt);
-        let ow = ((fp >> 33) as! i64) % workers;
+        let ow = shard_owner(fp, workers);
         let c = b_cnt[ow];
         let base = (ow * SHARD_BATCH + c) * stride;
         b_buf[base] = (fp & 4294967295) as! u32;

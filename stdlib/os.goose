@@ -50,6 +50,7 @@ extern fn dir_open(path: const u8[:]) -> i64 = "gs_os_dir_open";
 extern fn dir_openat(parent_fd: i64, name: const u8[:]) -> i64 = "gs_os_dir_openat";
 extern fn dir_close(fd: i64) = "gs_os_dir_close";
 extern fn read_dir_fast_fd(fd: i64, out: u8[>..]&) -> bool = "gs_os_read_dir_fast_fd";
+extern fn read_file_at(parent_fd: i64, name: const u8[:], out: u8[>..]&) -> bool = "gs_os_read_file_at";
 extern fn read_dir_du_fd(fd: i64, dirs_out: u8[>..]&, bytes_out: i64&, disk_out: i64&,
                          files_out: i64&, hardlinks_out: u8[>..]&) -> bool = "gs_os_read_dir_du_fd";
 extern fn temp_dir(out: u8[>..]&) -> bool = "gs_os_temp_dir";

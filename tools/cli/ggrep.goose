@@ -29,17 +29,26 @@ struct GrepOpts {
     can_match_nl:  bool = false,
 }
 
-// Single-payload worker message (1 trailing `u8[>..]` field):
+// Worker init message (sent once per worker):
 //   [4B pat_len][pat bytes]
 //   [4B glob_blob_len][glob blob: (<neg u8><pat>\0)*]
 //   [packed GitIgnore via `fs::pack_gitignore`]
-//   [entries: (<kind u8: 'f'|'d'><full>\0<rel>\0<depth i32>)*]
-struct GrepJobMsg {
+struct GrepInitMsg {
+    wid:     i64 = 0,
     opts:    GrepOpts,
     payload: u8[>..],
 }
 
+// Dynamic pull work-stealing seed message (`payload` = `<full>\0<rel>`).
+struct GrepSeedMsg {
+    done:    bool = false,
+    kind:    u8   = 0,
+    depth:   i32  = 0,
+    payload: u8[>..],
+}
+
 struct GrepOutMsg {
+    wid:     i64 = 0,
     matches: i64 = 0,
     out:     u8[>..],
 }
@@ -369,7 +378,7 @@ fn search_span(path: const u8[:], data: const u8[:], opts: GrepOpts,
         return hits;
     }
 
-    // Fast Path 2: Unanchored single-line regex over whole buffer (Skip.Prefix/Inner + DFA!).
+    // Fast Path 2: Unanchored single-line regex over whole buffer (Pure Teddy / Skip.Prefix/Inner + DFA!).
     if !opts.invert && !re.looks && !re.nullable && !opts.can_match_nl {
         var hits:        i64 = 0;
         var scan:        i64 = 0;
@@ -590,19 +599,30 @@ fn try_search_compressed(path: const u8[:], fbuf: const u8[:], opts: GrepOpts,
     return 0, false;
 }
 
-fn process_file(path: const u8[:], opts: GrepOpts, re: regex::Regex&, needle: const u8[:],
-                fbuf: u8[>..]&, dbuf: u8[>..]&, out: u8[>..]&) -> i64 {
+fn process_file_at(path: const u8[:], parent_fd: i64, name: const u8[:],
+                   opts: GrepOpts, re: regex::Regex&, needle: const u8[:],
+                   fbuf: u8[>..]&, dbuf: u8[>..]&, out: u8[>..]&) -> i64 {
     if opts.list_files {
         emit_file_only(out, opts, path);
         return 1;
     }
     fbuf.clear();
-    if !read_file(path, fbuf) { return 0; }
+    let ok_rd = if TARGET_OS == "linux" && parent_fd >= 0 && name.len > 0 {
+        read_file_at(parent_fd, name, fbuf)
+    } else {
+        read_file(path, fbuf)
+    };
+    if !ok_rd { return 0; }
     if opts.search_zip {
         let hits, ok = try_search_compressed(path, fbuf[..], opts, re, needle, dbuf, out);
         if ok { return hits; }
     }
     return search_buffer(path, fbuf[..], opts, re, needle, out);
+}
+
+fn process_file(path: const u8[:], opts: GrepOpts, re: regex::Regex&, needle: const u8[:],
+                fbuf: u8[>..]&, dbuf: u8[>..]&, out: u8[>..]&) -> i64 {
+    return process_file_at(path, -1, "", opts, re, needle, fbuf, dbuf, out);
 }
 
 // Checks only pattern instructions (excluding the 2-inst unanchored `(?s:.)*?` tail appended by regex::build).
@@ -769,7 +789,7 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
                 }
             } else if kind == 'f' {
                 if glob_accepts(gf, child_r[..], name) {
-                    total_hits += process_file(child_f[..], opts, re, needle, fbuf, dbuf, out);
+                    total_hits += process_file_at(child_f[..], cur_fd, name, opts, re, needle, fbuf, dbuf, out);
                 }
             }
         }
@@ -789,8 +809,9 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
 
 #if TARGET_OS != "wasi" {
     thread_fn grep_worker(reply_to: i64) {
-        let job = mget<GrepJobMsg>();
-        let p = job.payload[..];
+        let init = mget<GrepInitMsg>();
+        let wid = init.wid;
+        let p = init.payload[..];
         var off: i64 = 0;
         let pat_len = fs::read_i32_le(p, off) as i64;
         off += 4;
@@ -798,8 +819,8 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
         off += pat_len;
 
         var err: u8[>..] = [];
-        var re, needle, ok_re = compile_grep_pattern(pat, job.opts, err);
-        var opts = job.opts;
+        var re, needle, ok_re = compile_grep_pattern(pat, init.opts, err);
+        var opts = init.opts;
         if needle.len > 0 { opts.use_literal = true; }
         else if ok_re { opts.can_match_nl = regex_can_match_nl(re); }
 
@@ -825,33 +846,28 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
         var gi = fs::GitIgnore { .. };
         fs::unpack_gitignore(p, off, gi);
 
-        var fbuf:  u8[>..] = [];
-        var dbuf:  u8[>..] = [];
-        var out:   u8[>..] = [];
-        var total: i64     = 0;
-        if ok_re {
-            while off < p.len {
-                let kind = p[off];
-                off += 1;
-                let fs_s = off;
-                while off < p.len && p[off] != 0 { off += 1; }
-                let full = p[fs_s..off];
-                if off < p.len { off += 1; }
-                let rs_s = off;
-                while off < p.len && p[off] != 0 { off += 1; }
-                let rel = p[rs_s..off];
-                if off < p.len { off += 1; }
-                let depth = fs::read_i32_le(p, off) as i64;
-                off += 4;
-                if kind == 'f' {
-                    total += process_file(full, opts, re, needle[..], fbuf, dbuf, out);
+        var fbuf: u8[>..] = [];
+        var dbuf: u8[>..] = [];
+        var out:  u8[>..] = [];
+        loop {
+            let sm = mget<GrepSeedMsg>();
+            if sm.done { break; }
+            out.clear();
+            var hits: i64 = 0;
+            if ok_re {
+                let sp = sm.payload[..];
+                let z = find_byte(sp, 0);
+                let full = if z >= 0 { sp[..z] } else { sp };
+                let rel = if z >= 0 && z + 1 <= sp.len { sp[z + 1..] } else { "" };
+                if sm.kind == 'f' {
+                    hits = process_file(full, opts, re, needle[..], fbuf, dbuf, out);
                 } else {
-                    total += walk_and_search_dir(full, rel, depth, gi, gf, opts, re, needle[..],
-                                                 fbuf, dbuf, out);
+                    hits = walk_and_search_dir(full, rel, sm.depth as i64, gi, gf, opts, re, needle[..],
+                                               fbuf, dbuf, out);
                 }
             }
+            let _ = mput(reply_to, GrepOutMsg { wid: wid, matches: hits, out: copy(out) });
         }
-        let _ = mput(reply_to, GrepOutMsg { matches: total, out: copy(out) });
     }
 }
 
@@ -928,11 +944,11 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
     expand_dir_from_raw(root, "", 0, root_gi, gf, opts, raw[..], seed_text, seeds);
     if seeds.len == 0 { return 0; }
 
-    let hw = if opts.threads > 0 { opts.threads } else { min(hardware_threads(), 3) };
+    let hw = if opts.threads > 0 { opts.threads } else { min(hardware_threads(), 8) };
     var nw = if hw > 1 { hw } else { 1 };
 
-    // If top-level dir has fewer subdirs than workers, expand one level to keep all workers busy.
-    if nw > 1 && seeds.len < nw && (opts.max_depth < 0 || opts.max_depth > 2) {
+    // Expand one level if top-level dir has fewer seeds than `nw * 4` so pull work-stealing stays balanced.
+    if nw > 1 && seeds.len / 4 < nw && (opts.max_depth < 0 || opts.max_depth > 2) {
         var expanded: SeedItem[>..] = [];
         var sub_raw:  u8[>..]       = [];
         for i in 0..seeds.len {
@@ -955,6 +971,7 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
             }
         }
         seeds = copy(expanded);
+        if seeds.len == 0 { return 0; }
     }
 
     if nw > seeds.len { nw = seeds.len; }
@@ -975,50 +992,41 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
             hdr.append(gf_blob[..]);
             fs::pack_gitignore(hdr, root_gi);
 
-            // Spawn `nw - 1` helper threads for partitions `1..nw` and execute partition `0` on main!
+            // Spawn `nw` pull work-stealing workers; main streams stdout & dispatches next unclaimed seed!
             let reply_to = worker_id();
             var wids: i64[>..] = [];
             var pay:  u8[>..]  = [];
-            for w in 1..nw {
+            for w in 0..nw {
                 let tid = thread_spawn(grep_worker, reply_to);
                 wids.push(tid);
+                let _ = mput(tid, GrepInitMsg { wid: w, opts: opts, payload: copy(hdr) });
+                let s = seeds[w];
                 pay.clear();
-                pay.append(hdr[..]);
-                var si = w;
-                while si < seeds.len {
-                    let s = seeds[si];
-                    pay.push(s.kind);
-                    pay.append(seed_text[s.full_off..s.full_off + s.full_len]);
-                    pay.push(0);
-                    pay.append(seed_text[s.rel_off..s.rel_off + s.rel_len]);
-                    pay.push(0);
-                    fs::push_i32_le(pay, s.depth);
-                    si += nw;
-                }
-                let _ = mput(tid, GrepJobMsg { opts: opts, payload: copy(pay) });
+                pay.append(seed_text[s.full_off..s.full_off + s.full_len]);
+                pay.push(0);
+                pay.append(seed_text[s.rel_off..s.rel_off + s.rel_len]);
+                let _ = mput(tid, GrepSeedMsg { done: false, kind: s.kind, depth: s.depth, payload: copy(pay) });
             }
-            var fbuf:  u8[>..] = [];
-            var dbuf:  u8[>..] = [];
-            var out:   u8[>..] = [];
-            var total: i64     = 0;
-            var si0:   i64     = 0;
-            while si0 < seeds.len {
-                let s = seeds[si0];
-                let full = seed_text[s.full_off..s.full_off + s.full_len];
-                let rel = seed_text[s.rel_off..s.rel_off + s.rel_len];
-                if s.kind == 'f' {
-                    total += process_file(full, opts, re, needle, fbuf, dbuf, out);
-                } else {
-                    total += walk_and_search_dir(full, rel, s.depth, root_gi, gf, opts, re, needle,
-                                                 fbuf, dbuf, out);
-                }
-                si0 += nw;
-            }
-            if out.len > 0 { write_stdout(out[..]); }
-            for _ in 1..nw {
+            var next_seed: i64 = nw;
+            var inflight:  i64 = nw;
+            var total:     i64 = 0;
+            while inflight > 0 {
                 let res = mget<GrepOutMsg>();
                 if res.out.len > 0 { write_stdout(res.out[..]); }
                 total += res.matches;
+                let tid = wids[res.wid];
+                if next_seed < seeds.len {
+                    let s = seeds[next_seed];
+                    next_seed += 1;
+                    pay.clear();
+                    pay.append(seed_text[s.full_off..s.full_off + s.full_len]);
+                    pay.push(0);
+                    pay.append(seed_text[s.rel_off..s.rel_off + s.rel_len]);
+                    let _ = mput(tid, GrepSeedMsg { done: false, kind: s.kind, depth: s.depth, payload: copy(pay) });
+                } else {
+                    let _ = mput(tid, GrepSeedMsg { done: true, kind: 0, depth: 0, payload: [] });
+                    inflight -= 1;
+                }
             }
             for tid in wids { thread_wait(tid); }
             return total;

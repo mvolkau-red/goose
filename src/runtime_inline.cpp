@@ -7184,6 +7184,7 @@ GS_API int64_t gs_os_dir_open(sl_u8 path);
 GS_API int64_t gs_os_dir_openat(int64_t parent_fd, sl_u8 name);
 GS_API void    gs_os_dir_close(int64_t fd);
 GS_API uint8_t gs_os_read_dir_fast_fd(int64_t fd, gs_rref out);
+GS_API uint8_t gs_os_read_file_at(int64_t parent_fd, sl_u8 name, gs_rref out);
 GS_API uint8_t gs_os_read_dir_du_fd(int64_t fd, gs_rref dirs_out, int64_t *bytes_out,
                                     int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
 GS_API uint8_t gs_os_temp_dir(gs_rref out);
@@ -9047,6 +9048,31 @@ R"GSRT(GS_API uint8_t gs_os_read_dir_fast_fd(int64_t fd, gs_rref out) {
     return gs_os_read_dir_fast_fd_impl((int)fd, out);
 #else
     (void)fd;
+    (void)out;
+    return 0;
+#endif
+}
+
+)GSRT"
+R"GSRT(GS_API uint8_t gs_os_read_file_at(int64_t parent_fd, sl_u8 name, gs_rref out) {
+#ifdef GS_HOSTED_JIT
+    if (gs_jit_hooks.readfile) return 0;
+#endif
+#if defined(__linux__) && defined(SYS_getdents64)
+    if (parent_fd < 0 || parent_fd > INT_MAX) return 0;
+    gs_os_char cname[GS_OS_PATH_MAX + 2];
+    int n = gs_os_native(name, cname);
+    if (n <= 0) return 0;
+    int fd = openat((int)parent_fd, cname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return 0; }
+    int64_t got = gs_os_read_stream(f, 0, INT64_MAX, out);
+    fclose(f);
+    return got >= 0;
+#else
+    (void)parent_fd;
+    (void)name;
     (void)out;
     return 0;
 #endif

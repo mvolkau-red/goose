@@ -175,86 +175,115 @@ pure fn scan_jnum(s: const u8[:], p0: i64, end: i64) -> i64, bool {
     return p, is_flt;
 }
 
-// Skips one complete, RFC-8259-validated JSON value starting at `p0` inside `s[..end]`.
+// Parses an object `"key" :` prefix at `cur`, returning the value start offset (or -1 on error).
+inline fn skip_obj_key_colon(s: const u8[:], cur: i64, end: i64, has_ws: bool&) -> i64 {
+    if cur >= end || s[cur] != '"' { return -1; }
+    let cl, esc = scan_jstr(s, cur + 1, end);
+    if cl < 0 { return -1; }
+    if esc && !json::valid_escapes(s, cur + 1, cl) { return -1; }
+    let colon = skip_ws(s, cl + 1, end);
+    if colon > cl + 1 { has_ws = true; }
+    if colon >= end || s[colon] != ':' { return -1; }
+    let vs = skip_ws(s, colon + 1, end);
+    if vs > colon + 1 { has_ws = true; }
+    return vs;
+}
+
+// Iterative, RFC-8259-strict JSON value skipper starting at `p0` inside `s[..end]` (0 recursion!).
 // Sets `has_ws = true` if unquoted whitespace appears inside an object/array (needed for `-c`).
-// Returns byte index right after the value, or -1 on malformed JSON or depth >= 64.
-recursive fn fast_skip_value(s: const u8[:], p0: i64, end: i64, depth: i64, has_ws: bool&) -> i64 {
-    if p0 >= end || depth >= 64 { return -1; }
-    let c = s[p0];
-    if c == '"' {
-        let cl, esc = scan_jstr(s, p0 + 1, end);
-        if cl < 0 { return -1; }
-        if esc && !json::valid_escapes(s, p0 + 1, cl) { return -1; }
-        return cl + 1;
-    }
-    if c == '[' {
-        var cur = skip_ws(s, p0 + 1, end);
-        if cur > p0 + 1 { has_ws = true; }
-        if cur < end && s[cur] == ']' { return cur + 1; }
-        while cur < end {
-            let ve = fast_skip_value(s, cur, end, depth + 1, has_ws);
-            if ve < 0 { return -1; }
-            let nx = skip_ws(s, ve, end);
-            if nx > ve { has_ws = true; }
-            if nx >= end { return -1; }
-            if s[nx] == ']' { return nx + 1; }
-            if s[nx] != ',' { return -1; }
-            cur = skip_ws(s, nx + 1, end);
-            if cur > nx + 1 { has_ws = true; }
-        }
-        return -1;
-    }
-    if c == '{' {
-        var cur = skip_ws(s, p0 + 1, end);
-        if cur > p0 + 1 { has_ws = true; }
-        if cur < end && s[cur] == '}' { return cur + 1; }
-        while cur < end {
-            if s[cur] != '"' { return -1; }
-            let cl, esc = scan_jstr(s, cur + 1, end);
+// Returns byte index right after the value, or -1 on malformed JSON or nesting >= 64.
+fn fast_skip_value(s: const u8[:], p0: i64, end: i64, has_ws: bool&) -> i64 {
+    if p0 >= end { return -1; }
+    // Explicit container stack: 0 = array, 1 = object.
+    var st: u8[64] = [0; 64];
+    var sp: i64 = 0;
+    var p = p0;
+
+    loop {
+        if p >= end { return -1; }
+        let c = s[p];
+        var next_p: i64 = -1;
+        if c == '"' {
+            let cl, esc = scan_jstr(s, p + 1, end);
             if cl < 0 { return -1; }
-            if esc && !json::valid_escapes(s, cur + 1, cl) { return -1; }
-            let colon = skip_ws(s, cl + 1, end);
-            if colon > cl + 1 { has_ws = true; }
-            if colon >= end || s[colon] != ':' { return -1; }
-            let vs = skip_ws(s, colon + 1, end);
-            if vs > colon + 1 { has_ws = true; }
-            let ve = fast_skip_value(s, vs, end, depth + 1, has_ws);
-            if ve < 0 { return -1; }
-            let nx = skip_ws(s, ve, end);
-            if nx > ve { has_ws = true; }
+            if esc && !json::valid_escapes(s, p + 1, cl) { return -1; }
+            next_p = cl + 1;
+        } else if c == '[' {
+            let cur = skip_ws(s, p + 1, end);
+            if cur > p + 1 { has_ws = true; }
+            if cur < end && s[cur] == ']' {
+                next_p = cur + 1;
+            } else {
+                if sp >= 63 { return -1; }
+                st[sp] = 0;
+                sp += 1;
+                p = cur;
+                continue;
+            }
+        } else if c == '{' {
+            let cur = skip_ws(s, p + 1, end);
+            if cur > p + 1 { has_ws = true; }
+            if cur < end && s[cur] == '}' {
+                next_p = cur + 1;
+            } else {
+                if sp >= 63 { return -1; }
+                let vs = skip_obj_key_colon(s, cur, end, has_ws);
+                if vs < 0 { return -1; }
+                st[sp] = 1;
+                sp += 1;
+                p = vs;
+                continue;
+            }
+        } else if c == 't' {
+            if p + 4 <= end && s[p..p + 4] == "true" {
+                let e = p + 4;
+                if e == end || s[e] == ',' || s[e] == '}' || s[e] == ']' || is_json_ws(s[e]) { next_p = e; }
+            }
+            if next_p < 0 { return -1; }
+        } else if c == 'f' {
+            if p + 5 <= end && s[p..p + 5] == "false" {
+                let e = p + 5;
+                if e == end || s[e] == ',' || s[e] == '}' || s[e] == ']' || is_json_ws(s[e]) { next_p = e; }
+            }
+            if next_p < 0 { return -1; }
+        } else if c == 'n' {
+            if p + 4 <= end && s[p..p + 4] == "null" {
+                let e = p + 4;
+                if e == end || s[e] == ',' || s[e] == '}' || s[e] == ']' || is_json_ws(s[e]) { next_p = e; }
+            }
+            if next_p < 0 { return -1; }
+        } else {
+            let ne, _ = scan_jnum(s, p, end);
+            if ne < 0 { return -1; }
+            if ne < end && s[ne] != ',' && s[ne] != '}' && s[ne] != ']' && !is_json_ws(s[ne]) { return -1; }
+            next_p = ne;
+        }
+
+        // Value finished at `next_p`; unwind enclosing containers until we hit `,` or finish root.
+        loop {
+            if sp == 0 { return next_p; }
+            let nx = skip_ws(s, next_p, end);
+            if nx > next_p { has_ws = true; }
             if nx >= end { return -1; }
-            if s[nx] == '}' { return nx + 1; }
-            if s[nx] != ',' { return -1; }
-            cur = skip_ws(s, nx + 1, end);
-            if cur > nx + 1 { has_ws = true; }
+            if st[sp - 1] == 0 {
+                if s[nx] == ']' { sp -= 1; next_p = nx + 1; continue; }
+                if s[nx] != ',' { return -1; }
+                let cur = skip_ws(s, nx + 1, end);
+                if cur > nx + 1 { has_ws = true; }
+                p = cur;
+                break;
+            } else {
+                if s[nx] == '}' { sp -= 1; next_p = nx + 1; continue; }
+                if s[nx] != ',' { return -1; }
+                let cur = skip_ws(s, nx + 1, end);
+                if cur > nx + 1 { has_ws = true; }
+                let vs = skip_obj_key_colon(s, cur, end, has_ws);
+                if vs < 0 { return -1; }
+                p = vs;
+                break;
+            }
         }
-        return -1;
     }
-    if c == 't' {
-        if p0 + 4 <= end && s[p0..p0 + 4] == "true" {
-            let e = p0 + 4;
-            if e == end || s[e] == ',' || s[e] == '}' || s[e] == ']' || is_json_ws(s[e]) { return e; }
-        }
-        return -1;
-    }
-    if c == 'f' {
-        if p0 + 5 <= end && s[p0..p0 + 5] == "false" {
-            let e = p0 + 5;
-            if e == end || s[e] == ',' || s[e] == '}' || s[e] == ']' || is_json_ws(s[e]) { return e; }
-        }
-        return -1;
-    }
-    if c == 'n' {
-        if p0 + 4 <= end && s[p0..p0 + 4] == "null" {
-            let e = p0 + 4;
-            if e == end || s[e] == ',' || s[e] == '}' || s[e] == ']' || is_json_ws(s[e]) { return e; }
-        }
-        return -1;
-    }
-    let ne, _ = scan_jnum(s, p0, end);
-    if ne < 0 { return -1; }
-    if ne < end && s[ne] != ',' && s[ne] != '}' && s[ne] != ']' && !is_json_ws(s[ne]) { return -1; }
-    return ne;
 }
 
 fn unescape_jstr_into(raw_inner: const u8[:], out: u8[>..]&) -> bool {
@@ -1701,11 +1730,15 @@ root struct FastPlan {
     keys_buf:      u8[>..],
     pred_segs:     FastSeg[>..],
     out_segs:      FastSeg[>..], // for FP_PATH
-    // For FP_OBJ: each field has output key `ok_off/len` and segment range `seg_off/len` in `out_segs`.
-    ok_offs:  i32[>..],
-    ok_lens:  i32[>..],
-    seg_offs: i32[>..],
-    seg_lens: i32[>..],
+    // For FP_OBJ: each field has raw key `ok_off/len`, pre-escaped `ek_off/len` (`{"k":` or `,"k":`),
+    // and segment range `seg_off/len` in `out_segs`.
+    ok_offs:      i32[>..],
+    ok_lens:      i32[>..],
+    esc_keys_buf: u8[>..],
+    ek_offs:      i32[>..],
+    ek_lens:      i32[>..],
+    seg_offs:     i32[>..],
+    seg_lens:     i32[>..],
 }
 
 recursive fn collect_path_segs(pr: const Prog&, eid: i32, keys_buf: u8[>..]&, segs: FastSeg[>..]&) -> bool {
@@ -1799,6 +1832,11 @@ fn try_compile_fast_plan(pr: const Prog&, opts: JqOpts, fp: FastPlan&) {
             }
             let oko = fp.keys_buf.len as! i32;
             fp.keys_buf.append(ks);
+            let eko = fp.esc_keys_buf.len as! i32;
+            fp.esc_keys_buf.push(if i == 0 { '{' } else { ',' });
+            json::format_string(fp.esc_keys_buf, ks);
+            fp.esc_keys_buf.push(':');
+            let ekl = (fp.esc_keys_buf.len as! i32) - eko;
             let so = fp.out_segs.len as! i32;
             if !collect_path_segs(pr, ve_id, fp.keys_buf, fp.out_segs) || fp.out_segs.len == so {
                 fp.mode = FP_NONE;
@@ -1806,6 +1844,8 @@ fn try_compile_fast_plan(pr: const Prog&, opts: JqOpts, fp: FastPlan&) {
             }
             fp.ok_offs.push(oko);
             fp.ok_lens.push(ks.len as! i32);
+            fp.ek_offs.push(eko);
+            fp.ek_lens.push(ekl);
             fp.seg_offs.push(so);
             fp.seg_lens.push((fp.out_segs.len as! i32) - so);
         }
@@ -1852,7 +1892,7 @@ fn fast_step(s: const u8[:], p0: i64, end: i64, seg: FastSeg, keys_buf: const u8
         var idx:     i64 = 0;
         while cur < end {
             var vws = false;
-            let ve = fast_skip_value(s, cur, end, 0, vws);
+            let ve = fast_skip_value(s, cur, end, vws);
             if ve < 0 { return -2, -2; }
             if vws { has_ws = true; }
             if idx == seg.idx { found_s = cur; found_e = ve; }
@@ -1898,7 +1938,7 @@ fn fast_step(s: const u8[:], p0: i64, end: i64, seg: FastSeg, keys_buf: const u8
         let vs = skip_ws(s, colon + 1, end);
         if vs > colon + 1 { has_ws = true; }
         var vws = false;
-        let ve = fast_skip_value(s, vs, end, 0, vws);
+        let ve = fast_skip_value(s, vs, end, vws);
         if ve < 0 { return -2, -2; }
         if vws { has_ws = true; }
         if eq {
@@ -2027,7 +2067,7 @@ fn fast_scan_top_once(s: const u8[:], ls: i64, le: i64, fp: const FastPlan&, une
         if colon >= le || s[colon] != ':' { return false, false; }
         let vs = skip_ws(s, colon + 1, le);
         var vws = false;
-        let ve = fast_skip_value(s, vs, le, 0, vws);
+        let ve = fast_skip_value(s, vs, le, vws);
         if ve < 0 { return false, false; }
 
         if fp.has_pred && kslice == pk {
@@ -2126,11 +2166,9 @@ fn run_fast_ndjson(data: const u8[:], fp: const FastPlan&, opts: JqOpts, out: u8
                 any_out = true;
                 last_tr = raw != "null" && raw != "false";
             } else {
-                out.push('{');
                 for fi in 0..n_top {
-                    if fi > 0 { out.push(','); }
-                    json::format_string(out, fp.keys_buf[fp.ok_offs[fi]..fp.ok_offs[fi] + fp.ok_lens[fi]]);
-                    out.push(':');
+                    let eko = fp.ek_offs[fi];
+                    out.append(fp.esc_keys_buf[eko..eko + fp.ek_lens[fi]]);
                     if out_vs[fi] < 0 {
                         out.append("null");
                     } else {
@@ -2166,11 +2204,9 @@ fn run_fast_ndjson(data: const u8[:], fp: const FastPlan&, opts: JqOpts, out: u8
             last_tr = raw != "null" && raw != "false";
         } else if fp.mode == FP_OBJ {
             if line_ws { return false, false, false; }
-            out.push('{');
             for fi in 0..fp.ok_offs.len {
-                if fi > 0 { out.push(','); }
-                json::format_string(out, fp.keys_buf[fp.ok_offs[fi]..fp.ok_offs[fi] + fp.ok_lens[fi]]);
-                out.push(':');
+                let eko = fp.ek_offs[fi];
+                out.append(fp.esc_keys_buf[eko..eko + fp.ek_lens[fi]]);
                 let so = fp.seg_offs[fi];
                 let sl = fp.seg_lens[fi];
                 var val_ws = false;

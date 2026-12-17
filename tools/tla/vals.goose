@@ -47,7 +47,11 @@ struct VH { off: i64, h: u64, k: u32, len: u32 }
 var vh: VH[>..] = [];
 var words: u32[>..<] = [];
 var sbytes: u8[>..<] = [];
-var vtab: i64[>..<] = [];      // open addressing: value id + 1, 0 = empty
+// Hash-tagged open addressing: `(h & 0xFFFFFFFF00000000) | (id + 1)`, 0 = empty (eliminates `vh` cache misses on collisions!).
+var vtab: u64[>..<] = [];
+const SMALL_INT_MIN: i64 = -64;
+const SMALL_INT_LEN: i64 = 1088; // [-64..1023] O(1) LUT
+var small_int_lut: i64[1088] = [-1; 1088];
 var tmp: i64[>..<] = [];       // scratch for building payloads (balanced use)
 
 fn vk(v: i64) -> i64 { vh[v].k }
@@ -67,9 +71,10 @@ fn same_payload(k: i64, off: i64, len: i64, h: u64, w: i64) -> bool {
 
 fn vtab_put(id: i64) {
     let mask = vtab.len - 1;
-    var i = (vh[id].h & (mask as! u64)) as! i64;
+    let h = vh[id].h;
+    var i = (h & (mask as! u64)) as! i64;
     while vtab[i] != 0 { i = (i + 1) & mask; }
-    vtab[i] = id + 1;
+    vtab[i] = (h & 0xFFFFFFFF00000000) | ((id + 1) as! u64);
 }
 
 // Interns the payload just placed at the top of words or sbytes (or the
@@ -81,30 +86,44 @@ fn intern(k: i64, off: i64, len: i64) -> i64 {
     else { for j in off..off + len { h = hash_mix(h ^ words[j]); } }
     if vtab.len == 0 { vtab.resize(1024, 0); }
     let mask = vtab.len - 1;
+    let htag = h & 0xFFFFFFFF00000000;
     var i = (h & (mask as! u64)) as! i64;
     loop {
         let e = vtab[i];
         if e == 0 { break; }
-        if same_payload(k, off, len, h, e - 1) {
-            if k == V_STR || k == V_MVAL { sbytes.resize(off); } else if k == V_SET || k == V_FUN { words.resize(off); }
-            return e - 1;
+        if (e & 0xFFFFFFFF00000000) == htag {
+            let wid = ((e & 0xFFFFFFFF) as i64) - 1;
+            if same_payload(k, off, len, h, wid) {
+                if k == V_STR || k == V_MVAL { sbytes.resize(off); } else if k == V_SET || k == V_FUN { words.resize(off); }
+                return wid;
+            }
         }
         i = (i + 1) & mask;
     }
     vh.push(VH { off: off, h: h, k: k as! u32, len: len as! u32 });
     let id = vh.len - 1;
+    assert(id < 4294967294);
+    if k == V_INT && off >= SMALL_INT_MIN && off < SMALL_INT_MIN + SMALL_INT_LEN {
+        small_int_lut[off - SMALL_INT_MIN] = id;
+    }
     if vh.len * 2 > vtab.len {
         let n = vtab.len * 2;
         vtab.clear();
         vtab.resize(n, 0);
         for j in 0..vh.len { vtab_put(j); }
     } else {
-        vtab[i] = id + 1;
+        vtab[i] = htag | ((id + 1) as! u64);
     }
     return id;
 }
 
-fn mk_int(x: i64) -> i64 { intern(V_INT, x, 0) }
+fn mk_int(x: i64) -> i64 {
+    if x >= SMALL_INT_MIN && x < SMALL_INT_MIN + SMALL_INT_LEN {
+        let cached = small_int_lut[x - SMALL_INT_MIN];
+        if cached >= 0 { return cached; }
+    }
+    return intern(V_INT, x, 0);
+}
 var v_false: i64 = 0;
 var v_true: i64 = 0;
 var v_empty: i64 = 0;

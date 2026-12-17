@@ -1301,23 +1301,30 @@ root struct AwkRt {
     tmp1:         u8[>..],
     tmp2:         u8[>..],
     // Current line & lazy field table (`f_off[k], f_len[k]` point into `src` or `line_strs`).
-    line_off:   i64  = 0,
-    line_len:   i64  = 0,
-    line_dirty: bool = false,     // true if $0 was rewritten into `line_strs`
-    f_offs:     i32[>..],
-    f_lens:     i32[>..],
-    fields_ok:  bool = false,
-    nf:         i64  = 0,
-    nr:         i64  = 0,
-    fnr:        i64  = 0,
-    exiting:    bool = false,
-    exit_code:  i64  = 0,
-    next_line:  bool = false,
+    line_off:      i64  = 0,
+    line_len:      i64  = 0,
+    line_dirty:    bool = false,  // true if $0 was rewritten into `line_strs`
+    line_sm:       u64  = 0,      // cached single-byte FS bitmask for current `<64B` line (0 rescan!)
+    line_sm_valid: bool = false,
+    f_offs:        i32[>..],
+    f_lens:        i32[>..],
+    fields_ok:     bool = false,
+    nf:            i64  = 0,
+    nr:            i64  = 0,
+    fnr:           i64  = 0,
+    exiting:       bool = false,
+    exit_code:     i64  = 0,
+    next_line:     bool = false,
     // FS configuration.
     fs_single: bool = false,
     fs_ws:     bool = true,
     fs_byte:   u8   = ' ',
     fs_re_ok:  bool = false,
+    // Dynamic regex cache (up to 64 compiled patterns stored in `res` — avoids per-line `regex::compile`!).
+    dyn_re_pats: u8[>..],
+    dyn_re_offs: i32[>..],
+    dyn_re_lens: i32[>..],
+    dyn_re_ids:  i32[>..],
 }
 
 fn arr_grow(rt: AwkRt&) {
@@ -1627,34 +1634,49 @@ fn ensure_fields(rt: AwkRt&, src: const u8[:], pr: const AwkProg&, fs_res: regex
         if line.len > 0 {
             let sep = rt.fs_byte;
             var p: i64 = 0;
-            if line.len >= 64 && limit > 4 {
-                var blk: i64 = 0;
-                while blk + 64 <= line.len && rt.f_offs.len < limit {
-                    var sm, _ = csv::scan_delim_nl_64(line, blk, sep);
-                    while sm != 0 {
-                        let bit = ctz(sm);
-                        let pos = blk + bit;
-                        rt.f_offs.push((base_off + p) as! i32);
-                        rt.f_lens.push((pos - p) as! i32);
-                        p = pos + 1;
-                        if rt.f_offs.len >= limit { break; }
-                        sm &= sm - 1;
-                    }
-                    blk += 64;
-                }
-            }
-            if rt.f_offs.len < limit {
-                loop {
-                    let hit = find_byte(line[p..], sep);
-                    if hit < 0 {
-                        rt.f_offs.push((base_off + p) as! i32);
-                        rt.f_lens.push((line.len - p) as! i32);
-                        break;
-                    }
+            if rt.line_sm_valid && !rt.line_dirty {
+                var sm = rt.line_sm;
+                while sm != 0 && rt.f_offs.len < limit {
+                    let pos = ctz(sm);
                     rt.f_offs.push((base_off + p) as! i32);
-                    rt.f_lens.push(hit as! i32);
-                    if rt.f_offs.len >= limit { break; }
-                    p += hit + 1;
+                    rt.f_lens.push((pos - p) as! i32);
+                    p = pos + 1;
+                    sm &= sm - 1;
+                }
+                if rt.f_offs.len < limit {
+                    rt.f_offs.push((base_off + p) as! i32);
+                    rt.f_lens.push((line.len - p) as! i32);
+                }
+            } else {
+                if line.len >= 64 && limit > 4 {
+                    var blk: i64 = 0;
+                    while blk + 64 <= line.len && rt.f_offs.len < limit {
+                        var sm, _ = csv::scan_delim_nl_64(line, blk, sep);
+                        while sm != 0 {
+                            let bit = ctz(sm);
+                            let pos = blk + bit;
+                            rt.f_offs.push((base_off + p) as! i32);
+                            rt.f_lens.push((pos - p) as! i32);
+                            p = pos + 1;
+                            if rt.f_offs.len >= limit { break; }
+                            sm &= sm - 1;
+                        }
+                        blk += 64;
+                    }
+                }
+                if rt.f_offs.len < limit {
+                    loop {
+                        let hit = find_byte(line[p..], sep);
+                        if hit < 0 {
+                            rt.f_offs.push((base_off + p) as! i32);
+                            rt.f_lens.push((line.len - p) as! i32);
+                            break;
+                        }
+                        rt.f_offs.push((base_off + p) as! i32);
+                        rt.f_lens.push(hit as! i32);
+                        if rt.f_offs.len >= limit { break; }
+                        p += hit + 1;
+                    }
                 }
             }
         }
@@ -1847,7 +1869,92 @@ fn match_re_at(res: regex::Regex[>..]&, idx: i32, text: const u8[:]) -> bool {
     return false;
 }
 
+fn find_re_at(res: regex::Regex[>..]&, idx: i32, text: const u8[:], at: i64) -> i64, i64 {
+    var ri: i32 = 0;
+    for re in res {
+        if ri == idx { return regex::find_from(re, text, at); }
+        ri += 1;
+    }
+    return -1, -1;
+}
+
+fn sub_with_re(re: regex::Regex&, is_gsub: bool, tgt: const u8[:],
+               repl: const u8[:], rebuilt: u8[>..]&) -> i64 {
+    if !is_gsub {
+        let ms, me = regex::find(re, tgt);
+        if me >= 0 {
+            rebuilt.append(tgt[..ms]);
+            append_sub_repl(rebuilt, repl, tgt[ms..me]);
+            rebuilt.append(tgt[me..]);
+            return 1;
+        }
+        rebuilt.append(tgt);
+        return 0;
+    }
+    var rep_cnt: i64 = 0;
+    var last:    i64 = 0;
+    regex::each_match(re, tgt) { ms, me =>
+        rebuilt.append(tgt[last..ms]);
+        append_sub_repl(rebuilt, repl, tgt[ms..me]);
+        last = me;
+        rep_cnt += 1;
+    };
+    rebuilt.append(tgt[last..]);
+    return rep_cnt;
+}
+
+fn sub_re_at(res: regex::Regex[>..]&, idx: i32, is_gsub: bool, tgt: const u8[:],
+             repl: const u8[:], rebuilt: u8[>..]&) -> i64 {
+    var ri: i32 = 0;
+    for re in res {
+        if ri == idx { return sub_with_re(re, is_gsub, tgt, repl, rebuilt); }
+        ri += 1;
+    }
+    rebuilt.append(tgt);
+    return 0;
+}
+
+fn split_with_re(rt: AwkRt&, re: regex::Regex&, aid: i32, text: const u8[:]) -> i64 {
+    var cnt: i64 = 0;
+    var p:   i64 = 0;
+    loop {
+        let ms, me = regex::find_from(re, text, p);
+        let e = if me < 0 || ms == me { text.len } else { ms };
+        cnt += 1;
+        var kb: u8[>..] = [];
+        format(kb, cnt);
+        let sl = arr_slot(rt, aid, kb[..], true);
+        let vo = rt.strs.len as! i32;
+        rt.strs.append(text[p..e]);
+        rt.arr_vals[sl] = AwkVal { kind: VK_STRNUM, off: vo, len: (e - p) as! i32, .. };
+        if me < 0 || ms == me { break; }
+        p = me;
+    }
+    return cnt;
+}
+
+// Returns cached index into `res` (up to 64 dynamic regexes), `-1` on invalid regex, `-2` if cache full.
+fn get_cached_dyn_re(rt: AwkRt&, res: regex::Regex[>..]&, pat: const u8[:]) -> i32 {
+    for i in 0..rt.dyn_re_offs.len {
+        let o = rt.dyn_re_offs[i];
+        let l = rt.dyn_re_lens[i];
+        if rt.dyn_re_pats[o..o + l] == pat { return rt.dyn_re_ids[i]; }
+    }
+    if rt.dyn_re_offs.len >= 64 { return -2; }
+    var rerr: u8[>..] = [];
+    let rid = res.len as! i32;
+    res.push(regex::compile(pat, rerr));
+    let out_id: i32 = if rerr.len > 0 { -1 } else { rid };
+    let po = rt.dyn_re_pats.len as! i32;
+    rt.dyn_re_pats.append(pat);
+    rt.dyn_re_offs.push(po);
+    rt.dyn_re_lens.push(pat.len as! i32);
+    rt.dyn_re_ids.push(out_id);
+    return out_id;
+}
+
 fn sync_fs_rt(rt: AwkRt&, fs_res: regex::Regex[>..]&) {
+    rt.line_sm_valid = false;
     var fs_buf: u8[>..] = [];
     val_append_str(fs_buf, rt, "", rt.vars[VAR_FS]);
     let fs_s = fs_buf[..];
@@ -1937,6 +2044,7 @@ fn rt_set_field(rt: AwkRt&, src: const u8[:], pr: const AwkProg&, fs_res: regex:
         rt.line_off = lo;
         rt.line_len = text.len;
         rt.line_dirty = true;
+        rt.line_sm_valid = false;
         rt.fields_ok = false;
     } else if idx > 0 && idx <= 65536 {
         ensure_fields(rt, src, pr, fs_res);
@@ -2177,9 +2285,14 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
                 val_append_str(rt.tmp1, rt, src, pat_v);
                 rt.tmp2.clear();
                 val_append_str(rt.tmp2, rt, src, target);
-                var rerr: u8[>..] = [];
-                var dyn_re = regex::compile(rt.tmp1[..], rerr);
-                if rerr.len == 0 { hit = regex::is_match(dyn_re, rt.tmp2[..]); }
+                let rid = get_cached_dyn_re(rt, res, rt.tmp1[..]);
+                if rid >= 0 {
+                    hit = match_re_at(res, rid, rt.tmp2[..]);
+                } else if rid == -2 {
+                    var rerr: u8[>..] = [];
+                    var dyn_re = regex::compile(rt.tmp1[..], rerr);
+                    if rerr.len == 0 { hit = regex::is_match(dyn_re, rt.tmp2[..]); }
+                }
             }
             if ins.b != 0 { hit = !hit; }
             let r: i64 = if hit { 1 } else { 0 };
@@ -2397,23 +2510,17 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
                                 p = e + 1;
                             }
                         } else {
-                            var rerr: u8[>..] = [];
-                            var sep_re = regex::compile(rt.tmp2[..], rerr);
-                            if rerr.len == 0 {
-                                var p: i64 = 0;
-                                loop {
-                                    let ms, me = regex::find_from(sep_re, rt.tmp1[..], p);
-                                    let e = if me < 0 || ms == me { rt.tmp1.len } else { ms };
-                                    cnt += 1;
-                                    var kb: u8[>..] = [];
-                                    format(kb, cnt);
-                                    let sl = arr_slot(rt, aid, kb[..], true);
-                                    let vo = rt.strs.len as! i32;
-                                    rt.strs.append(rt.tmp1[p..e]);
-                                    rt.arr_vals[sl] = AwkVal { kind: VK_STRNUM, off: vo, len: (e - p) as! i32, .. };
-                                    if me < 0 || ms == me { break; }
-                                    p = me;
+                            let rid = get_cached_dyn_re(rt, res, rt.tmp2[..]);
+                            if rid >= 0 {
+                                var ri: i32 = 0;
+                                for re in res {
+                                    if ri == rid { cnt = split_with_re(rt, re, aid, rt.tmp1[..]); break; }
+                                    ri += 1;
                                 }
+                            } else if rid == -2 {
+                                var rerr: u8[>..] = [];
+                                var sep_re = regex::compile(rt.tmp2[..], rerr);
+                                if rerr.len == 0 { cnt = split_with_re(rt, sep_re, aid, rt.tmp1[..]); }
                             }
                         }
                     }
@@ -2445,31 +2552,16 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
                     let vv = rt_load_var(rt, src, pr, fs_res, idx_v as! i32);
                     val_append_str(tgt, rt, src, vv);
                 }
-                var rerr: u8[>..] = [];
-                var sre = regex::compile(rt.tmp1[..], rerr);
+                let rid = get_cached_dyn_re(rt, res, rt.tmp1[..]);
                 var rep_cnt: i64     = 0;
                 var rebuilt: u8[>..] = [];
-                if rerr.len == 0 {
-                    if bi == BI_SUB {
-                        let ms, me = regex::find(sre, tgt[..]);
-                        if me >= 0 {
-                            rebuilt.append(tgt[..ms]);
-                            append_sub_repl(rebuilt, rt.tmp2[..], tgt[ms..me]);
-                            rebuilt.append(tgt[me..]);
-                            rep_cnt = 1;
-                        } else {
-                            rebuilt.append(tgt[..]);
-                        }
-                    } else {
-                        var last: i64 = 0;
-                        regex::each_match(sre, tgt[..]) { ms, me =>
-                            rebuilt.append(tgt[last..ms]);
-                            append_sub_repl(rebuilt, rt.tmp2[..], tgt[ms..me]);
-                            last = me;
-                            rep_cnt += 1;
-                        };
-                        rebuilt.append(tgt[last..]);
-                    }
+                if rid >= 0 {
+                    rep_cnt = sub_re_at(res, rid, bi == BI_GSUB, tgt[..], rt.tmp2[..], rebuilt);
+                } else if rid == -2 {
+                    var rerr: u8[>..] = [];
+                    var sre = regex::compile(rt.tmp1[..], rerr);
+                    if rerr.len == 0 { rep_cnt = sub_with_re(sre, bi == BI_GSUB, tgt[..], rt.tmp2[..], rebuilt); }
+                    else { rebuilt.append(tgt[..]); }
                 } else {
                     rebuilt.append(tgt[..]);
                 }
@@ -2487,13 +2579,19 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
                 if argc >= 1 { val_append_str(rt.tmp1, rt, src, rt.stack[base]); }
                 if argc >= 2 { val_append_str(rt.tmp2, rt, src, rt.stack[base + 1]); }
                 rt.stack.resize(base, AwkVal { .. });
-                var rerr: u8[>..] = [];
-                var mre = regex::compile(rt.tmp2[..], rerr);
+                let rid = get_cached_dyn_re(rt, res, rt.tmp2[..]);
                 var pos:  i64 = 0;
                 var mlen: i64 = -1;
-                if rerr.len == 0 {
-                    let ms, me = regex::find(mre, rt.tmp1[..]);
+                if rid >= 0 {
+                    let ms, me = find_re_at(res, rid, rt.tmp1[..], 0);
                     if me >= 0 { pos = ms + 1; mlen = me - ms; }
+                } else if rid == -2 {
+                    var rerr: u8[>..] = [];
+                    var mre = regex::compile(rt.tmp2[..], rerr);
+                    if rerr.len == 0 {
+                        let ms, me = regex::find(mre, rt.tmp1[..]);
+                        if me >= 0 { pos = ms + 1; mlen = me - ms; }
+                    }
                 }
                 rt.vars[VAR_RSTART] = AwkVal { kind: VK_NUM, is_int: true, inum: pos, num: pos, .. };
                 rt.vars[VAR_RLENGTH] = AwkVal { kind: VK_NUM, is_int: true, inum: mlen, num: mlen, .. };
@@ -2536,6 +2634,13 @@ fn process_awk_chunk(src: const u8[:], pr: const AwkProg&, rt: AwkRt&,
     var p: i64 = 0;
     var saw_line = false;
     var skipped_to_eof = false;
+    // Cached 64B `(sm, nm)` block scanner for single-byte `FS` (guarded against `\r\n`, empty lines & `FS` mutations!).
+    var blk_valid = false;
+    var blk_off: i64 = 0;
+    var blk_sm:  u64 = 0;
+    var blk_nm:  u64 = 0;
+    var blk_sep: u8  = 0;
+
     while p < src.len && !rt.exiting {
         if use_nl_skip && p > 0 {
             let lit = nl_lit[1..];
@@ -2558,9 +2663,50 @@ fn process_awk_chunk(src: const u8[:], pr: const AwkProg&, rt: AwkRt&,
             }
         }
         saw_line = true;
-        let nl = find_byte(src[p..], '\n');
-        let le_raw = if nl >= 0 { p + nl } else { src.len };
+        var le_raw: i64 = src.len;
+        var has_nl = false;
+        rt.line_sm_valid = false;
+        var used_blk_nl = false;
+        var blk_sh: u64 = 0;
+        let can_blk = !use_nl_skip && rt.fs_single && !rt.fs_ws && rt.fs_byte != '\n' && rt.fs_byte != '\r';
+        if can_blk {
+            if !blk_valid || blk_sep != rt.fs_byte || p < blk_off || p >= blk_off + 64 {
+                if p + 64 <= src.len {
+                    let s64, n64 = csv::scan_delim_nl_64(src, p, rt.fs_byte);
+                    blk_off = p;
+                    blk_sm = s64;
+                    blk_nm = n64;
+                    blk_sep = rt.fs_byte;
+                    blk_valid = true;
+                } else {
+                    blk_valid = false;
+                }
+            }
+            if blk_valid {
+                blk_sh = (p - blk_off) as! u64;
+                let rem_nm = blk_nm >> blk_sh;
+                if rem_nm != 0 {
+                    le_raw = p + ctz(rem_nm);
+                    has_nl = true;
+                    used_blk_nl = true;
+                } else {
+                    let nl = find_byte(src[blk_off + 64..], '\n');
+                    if nl >= 0 { le_raw = blk_off + 64 + nl; has_nl = true; }
+                }
+            }
+        } else {
+            blk_valid = false;
+        }
+        if !blk_valid {
+            let nl = find_byte(src[p..], '\n');
+            if nl >= 0 { le_raw = p + nl; has_nl = true; }
+        }
         let le = if le_raw > p && src[le_raw - 1] == '\r' { le_raw - 1 } else { le_raw };
+        if used_blk_nl && le > p {
+            let mask = ((1 as u64) << ((le - p) as! u64)) - 1;
+            rt.line_sm = (blk_sm >> blk_sh) & mask;
+            rt.line_sm_valid = true;
+        }
         rt.nr += 1;
         rt.fnr += 1;
         rt.line_off = p;
@@ -2571,7 +2717,7 @@ fn process_awk_chunk(src: const u8[:], pr: const AwkProg&, rt: AwkRt&,
         if rt.line_strs.len > 0 { rt.line_strs.clear(); }
         if rt.stack.len > 0 { rt.stack.clear(); }
         if rt.iters.len > 0 { rt.iters.clear(); }
-        p = if nl >= 0 { le_raw + 1 } else { src.len };
+        p = if has_nl { le_raw + 1 } else { src.len };
 
         for ri in 0..pr.rules.len {
             let rl = pr.rules[ri];
