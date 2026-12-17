@@ -1,6 +1,6 @@
 # Phase 28 Verified GPU Compute Benchmarks (Live NVIDIA GeForce GTX 1050 Ti `sm_61`)
 
-All GPU kernels below are written in pure Goose (`@gpu::kernel` and Z3-verified `@monoid(0)` combiners), statically proven **abortfree + race-free** (0 unproven bounds, 0 integer div-by-zero, 0 data races, structurally uniform `workgroup_barrier()`), lowered directly to PTX 6.0 (`sm_61`) & GLSL 450 / SPIR-V (`cute_spirv`), and executed live on the NVIDIA CUDA Driver API (`nvcuda.dll` on Windows, `/usr/lib/wsl/lib/libcuda.so.1` on WSL2) with **zero CUDA Toolkit / SDK installed**.
+All GPU kernels below are written in pure Goose (`#gpu::kernel` and Z3-verified `@monoid(0)` combiners), statically proven **abortfree + race-free** (0 unproven bounds, 0 integer div-by-zero, 0 data races, structurally uniform `workgroup_barrier()`), lowered directly to PTX 6.0 (`sm_61`) & GLSL 450 / SPIR-V (`cute_spirv`), and executed live on the NVIDIA CUDA Driver API (`nvcuda.dll` on Windows, `/usr/lib/wsl/lib/libcuda.so.1` on WSL2) with **zero CUDA Toolkit / SDK installed**.
 
 ## Hardware & Build Configuration
 - **GPU**: NVIDIA GeForce GTX 1050 Ti with Max-Q Design (`sm_61`, 6 SMs, 49,152 B SMEM/block, 112 GB/s theoretical GDDR5 peak)

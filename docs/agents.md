@@ -95,3 +95,7 @@
    - HTTP responses negotiate 3-tier `Accept-Encoding` (`zstd` → `br` → `gzip`), expose `/healthz` + `/readyz` (503 during `SIGTERM` drain), and emit `X-Gfork-LSN` via `web_rt::set_gfork_lsn(req, lsn)`.
    - `gfork_kv`: `kv_idem_claim` takes 7 args (last `cached_out: u8[>..]&`), `kv_dlq_push` takes 8 args (last `payload`), `kv_cursor_lsn(core, group)` takes 2 args, `kv_recover(kv, core, dev, s)` takes 4 args.
    - `stdlib/os.goose` exports `on_signal()` / `signal_fired()` as unqualified globals (no `os::` prefix). `sizeof<T>` has no parentheses.
+4. **Phase 37 Additions (Auth, CT, SIMD, GPU Hybrid, Bench & ToC)**:
+   - `#platform bench;` + `@bench(zero_alloc = true)` + `goose bench [--alloc|--deterministic|--gpu]` (prints 7-class Roofline triage; throughput micro-oracle — use open-loop `oha`/`k6` for real `p99.9`), plus `prof::usl_fit(ns, ts)` for Gunther USL crosstalk detection.
+   - `vsimd`: `fma_f32x8`/`fma_f64x4` + 5 bit-exact `i16x16`/`u16x16`/`i8x32` ops (`add_i16x16`, `cvtepi8_i16x16`, `madd_i16`, `maddubs_u8_i8`, `sign_i8x32`); `ilp`: `interleave_coros<C>` (VLDB AMAC), `LoadShedder` (`shedder_finish_status`), & cross-stage `DbrRope` (`dbr_admit`).
+   - `gpu_hybrid`: portable `default_config_for(op, tier, residency)`, persistent `HybridState`, & zero-copy `linear GpuSharedRo<T>` over `SharedPage<T>`; `#secret` CT lints (`checks::constant_time()`, `goose asm --ct=strict|loop`), `checks::wasm_safe()`, `checks::no_untrusted_unchecked_skip()`, and `tools/evidence_bundle.goose`.

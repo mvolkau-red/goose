@@ -16,14 +16,15 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Library and tools
 
-* [Standard library](stdlib.md): forty modules under `stdlib/` — core data
+* [Standard library](stdlib.md): forty+ modules under `stdlib/` — core data
   structures (`std`, `dictionary`, `ordered_dictionary`, `string_dictionary`,
   `slot_pool`, `slice_pool`, `bits`), math (`vec`, `mat`, `quat`, `math`), OS/tooling
   (`os`, `fs`, `proc`, `cli`, `build`, `comptime`, `ffi`, `test`), formats/SWAR (`binary`,
   `base64`, `csv`, `json`, `dust`, `derive`, `regex`, `swar`), web/crypto (`http`, `html`,
-  `sse`, `crypto`, `sql`), verification (`tla`, `sim`,
-  `linearizability`, `egraph`, `cap`, `checks`, `exception`), plus `gfx`,
-  `audio`, `physics` and `ui` packages.
+  `sse`, `crypto`, `sql`), verification & GPU (`tla`, `sim`,
+  `linearize`, `elle`, `egraph`, `cap`, `checks`, `exception`, `gpu`, `gpu_bfs`, `gpu_vopr`), plus `gfx`,
+  `audio`, `physics`, `ui`, and `cuda_rt` packages.
+* [Verified GPU Compute (`#gpu::kernel`)](gfork_gpu.md): zero-SDK CUDA PTX 6.0 & GLSL/SPIR-V lowering, static Z3/BCE abortfree + race-free proofs, linear DMA handles (`stdlib/gpu.goose`), GPU Exact BFS (`gpu_bfs`), and GPU multi-seed VOPR (`gpu_vopr`).
 * [The command line](command_line.md): every command and option of
   `goose`: running, building and checking programs, what the compiler
   prints, writing the C yourself, the formatter and the language server.
