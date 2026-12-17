@@ -421,6 +421,12 @@ struct FaultConfig {
     slow_io_ppm:               i64  = 0,     // Gray slowness (100x latency spike on Sim.now_ms)
     base_io_ms:                i64  = 1,     // Normal virtual I/O latency
     drop_unfsynced_dir_create: bool = true,  // File vanishes on crash if created without dir_fsync
+    // Realistic NVMe/SSD latency & queue-depth model (all 0 by default -> bit-identical legacy clock).
+    jitter_ms:                 i64  = 0,     // Deterministic uniform [0..jitter_ms] per-I/O jitter
+    qd_slope_ms:               i64  = 0,     // Additional ms per queued/in-flight I/O above QD=1
+    fsync_extra_ms:            i64  = 0,     // Extra barrier latency on fsync / dir_fsync
+    tail_p99_ppm:              i64  = 0,     // Tail-latency spike probability (ppm)
+    tail_mult:                 i64  = 10,    // Tail-latency multiplier when `tail_p99_ppm` triggers
 }
 
 struct PendingWrite {
@@ -469,6 +475,12 @@ root struct SimBlockDev {
     stat_misdirects:  i64               = 0,
     stat_stale_reads: i64               = 0,
     stat_slow_ios:    i64               = 0,
+    // Queue-depth & latency-distribution telemetry (updated deterministically per I/O).
+    inflight_qd:      i64               = 0,
+    stat_max_qd:      i64               = 0,
+    stat_total_io_ms: i64               = 0,
+    stat_max_io_ms:   i64               = 0,
+    stat_tail_ios:    i64               = 0,
     // Optional crash-boundary recording for exhaustive replay.
     recording:         bool              = false,
     init_dir_dirty:    bool              = false,
@@ -524,6 +536,11 @@ fn sim_dev_init(dev: SimBlockDev&, capacity_bytes: i64, cfg: FaultConfig = Fault
     dev.stat_misdirects = 0;
     dev.stat_stale_reads = 0;
     dev.stat_slow_ios = 0;
+    dev.inflight_qd = 0;
+    dev.stat_max_qd = 0;
+    dev.stat_total_io_ms = 0;
+    dev.stat_max_io_ms = 0;
+    dev.stat_tail_ios = 0;
     dev.recording = false;
     dev.init_dir_dirty = false;
     dev.init_snapshot.clear();
@@ -560,13 +577,48 @@ fn sim_dev_commit_sector(dev: SimBlockDev&, lba: i64, src: const u8[:]) {
     dev.lse_bad[lba] = 0;
 }
 
-fn sim_dev_advance_clock(dev: SimBlockDev&, s: sim::Sim&) {
+fn sim_dev_set_qd(dev: SimBlockDev&, qd: i64) {
+    let q = if qd < 0 { 0 } else { qd };
+    dev.inflight_qd = q;
+    if q > dev.stat_max_qd { dev.stat_max_qd = q; }
+}
+
+const MAX_SIM_IO_MS: i64 = 1000000000;
+
+fn sim_dev_advance_clock(dev: SimBlockDev&, s: sim::Sim&, is_fsync: bool = false) {
     var dt = dev.cfg.base_io_ms;
     if dt <= 0 { dt = 1; }
+    if dt > MAX_SIM_IO_MS { dt = MAX_SIM_IO_MS; }
+    if is_fsync && dev.cfg.fsync_extra_ms > 0 {
+        let ex = min(dev.cfg.fsync_extra_ms, MAX_SIM_IO_MS);
+        dt = min(dt + ex, MAX_SIM_IO_MS);
+    }
+    if dev.cfg.qd_slope_ms > 0 {
+        let pend_qd = dev.pending.len + 1;
+        let eff_qd = if dev.inflight_qd > pend_qd { dev.inflight_qd } else { pend_qd };
+        if eff_qd > dev.stat_max_qd { dev.stat_max_qd = eff_qd; }
+        if eff_qd > 1 {
+            let slope = min(dev.cfg.qd_slope_ms, MAX_SIM_IO_MS);
+            let q_extra = if (eff_qd - 1) > MAX_SIM_IO_MS / max(slope, 1) { MAX_SIM_IO_MS } else { (eff_qd - 1) * slope };
+            dt = min(dt + q_extra, MAX_SIM_IO_MS);
+        }
+    }
+    if dev.cfg.jitter_ms > 0 {
+        let jspan: u64 = (dev.cfg.jitter_ms as u64) + 1;
+        let j = min((sim::next_u64(s) % jspan) as! i64, MAX_SIM_IO_MS);
+        dt = min(dt + j, MAX_SIM_IO_MS);
+    }
     if sim_roll(s, dev.cfg.slow_io_ppm) {
-        dt *= 100;
+        dt = if dt > MAX_SIM_IO_MS / 100 { MAX_SIM_IO_MS } else { dt * 100 };
         dev.stat_slow_ios += 1;
     }
+    if dev.cfg.tail_p99_ppm > 0 && sim_roll(s, dev.cfg.tail_p99_ppm) {
+        let m = clamp(dev.cfg.tail_mult, 2, 10000);
+        dt = if dt > MAX_SIM_IO_MS / m { MAX_SIM_IO_MS } else { dt * m };
+        dev.stat_tail_ios += 1;
+    }
+    dev.stat_total_io_ms += dt;
+    if dt > dev.stat_max_io_ms { dev.stat_max_io_ms = dt; }
     s.now_ms += dt;
 }
 
@@ -702,7 +754,7 @@ fn sim_dev_fsync(dev: SimBlockDev&, s: sim::Sim&, datasync: bool = true) -> IoRe
     let _ = datasync;
     if !dev.open { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
     dev.stat_fsyncs += 1;
-    sim_dev_advance_clock(dev, s);
+    sim_dev_advance_clock(dev, s, true);
     if dev.recording {
         dev.log_ops.push(BoundaryOp { kind: LOG_FSYNC, offset: 0, len: 0, data_off: 0 });
     }
@@ -716,7 +768,7 @@ fn sim_dev_fsync(dev: SimBlockDev&, s: sim::Sim&, datasync: bool = true) -> IoRe
 
 fn sim_dev_dir_fsync(dev: SimBlockDev&, s: sim::Sim&) -> bool {
     if !dev.open { return false; }
-    sim_dev_advance_clock(dev, s);
+    sim_dev_advance_clock(dev, s, true);
     if dev.recording {
         dev.log_ops.push(BoundaryOp { kind: LOG_DIR_FSYNC, offset: 0, len: 0, data_off: 0 });
     }

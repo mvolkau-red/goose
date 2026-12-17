@@ -1217,61 +1217,95 @@ fn par_filter_sum_f64(tbl: const Table&, key_col: i64, thresh: f64, val_col: i64
                                     nrg, tbl.schema.len, key_col, thresh, val_col);
 }
 
-// 128-byte scalar-only 8-group accumulator (0 fixed arrays => 0 data-stack use in `par for`!).
-#align(128) struct GroupTile8 {
-    s0: f64 = 0.0, s1: f64 = 0.0, s2: f64 = 0.0, s3: f64 = 0.0,
-    s4: f64 = 0.0, s5: f64 = 0.0, s6: f64 = 0.0, s7: f64 = 0.0,
-    c0: i64 = 0,   c1: i64 = 0,   c2: i64 = 0,   c3: i64 = 0,
-    c4: i64 = 0,   c5: i64 = 0,   c6: i64 = 0,   c7: i64 = 0,
+// 1024-byte (8 x 128B cache-line pairs) worker-local 64-group accumulator (`#align(128)` -> 0 false sharing,
+// fits native & WASM stack budget, eliminates 8-group multi-pass rescans and 8-way branch chains).
+#align(128) struct GroupTile64 {
+    sums:   f64[64] = [0.0; 64],
+    counts: i64[64] = [0; 64],
 }
 
-pure inline fn tile8_acc(t0: GroupTile8, g: i64, v: f64) -> GroupTile8 {
-    var t = t0;
-    if g == 0 { t.s0 += v; t.c0 += 1; }
-    else if g == 1 { t.s1 += v; t.c1 += 1; }
-    else if g == 2 { t.s2 += v; t.c2 += 1; }
-    else if g == 3 { t.s3 += v; t.c3 += 1; }
-    else if g == 4 { t.s4 += v; t.c4 += 1; }
-    else if g == 5 { t.s5 += v; t.c5 += 1; }
-    else if g == 6 { t.s6 += v; t.c6 += 1; }
-    else if g == 7 { t.s7 += v; t.c7 += 1; }
-    return t;
+inline fn gt_f32_mask8(p: const f32[:], r: i64, thresh: f32) -> u64 {
+    let b0: u64 = if p[r] > thresh { 1 } else { 0 };
+    let b1: u64 = if p[r + 1] > thresh { 2 } else { 0 };
+    let b2: u64 = if p[r + 2] > thresh { 4 } else { 0 };
+    let b3: u64 = if p[r + 3] > thresh { 8 } else { 0 };
+    let b4: u64 = if p[r + 4] > thresh { 16 } else { 0 };
+    let b5: u64 = if p[r + 5] > thresh { 32 } else { 0 };
+    let b6: u64 = if p[r + 6] > thresh { 64 } else { 0 };
+    let b7: u64 = if p[r + 7] > thresh { 128 } else { 0 };
+    return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7;
 }
 
-pure fn morsel_groupby_tile8(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
-                             vwords: const u64[:],
-                             pc: const ChunkMeta&, gc: const ChunkMeta&, vc: const ChunkMeta&,
-                             thresh: f32, t_zone: u64, g_base: i64) -> GroupTile8 {
-    var t = GroupTile8 {};
-    if !zone_may_match_gt(pc.zone, t_zone) { return t; }
-    let p_off = pc.off;
-    let g_off = gc.off;
-    let v_off = vc.off;
-    let check_null = pc.has_null || gc.has_null || vc.has_null;
-    for r in 0..pc.len {
-        if check_null && (!valid_at(vwords, pc.valid_off, r) ||
-                          !valid_at(vwords, gc.valid_off, r) ||
-                          !valid_at(vwords, vc.valid_off, r)) {
-            continue;
-        }
-        if f32s[p_off + r] > thresh {
-            let g: i64 = u32s[g_off + r] - g_base;
-            t = tile8_acc(t, g, f64s[v_off + r]);
+simd fn worker_groupby_tile64(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
+                                   vwords: const u64[:], chunks: const ChunkMeta[:],
+                                   rg_lo: i64, rg_hi: i64, ncols: i64,
+                                   pred_col: i64, thresh: f32, t_zone: u64,
+                                   group_col: i64, val_col: i64, g_base: i64) -> GroupTile64 {
+    var sums: f64[64] = [0.0; 64];
+    var counts: i64[64] = [0; 64];
+    for rg_i in rg_lo..rg_hi {
+        let pc = chunks[rg_i * ncols + pred_col];
+        if !zone_may_match_gt(pc.zone, t_zone) { continue; }
+        let gc = chunks[rg_i * ncols + group_col];
+        let vc = chunks[rg_i * ncols + val_col];
+        let n = pc.len;
+        let p_off = pc.off;
+        let g_off = gc.off;
+        let v_off = vc.off;
+        if !pc.has_null && !gc.has_null && !vc.has_null {
+            let p_sl = f32s[p_off..p_off + n];
+            var r: i64 = 0;
+            while r + 8 <= n {
+                var m = gt_f32_mask8(p_sl, r, thresh);
+                while m != 0 {
+                    let lane = ctz(m);
+                    let idx = r + lane;
+                    let g = u32s[g_off + idx] - g_base;
+                    if g >= 0 && g < 64 {
+                        sums[g] += f64s[v_off + idx];
+                        counts[g] += 1;
+                    }
+                    m &= m - 1;
+                }
+                r += 8;
+            }
+            while r < n {
+                if p_sl[r] > thresh {
+                    let g = u32s[g_off + r] - g_base;
+                    if g >= 0 && g < 64 {
+                        sums[g] += f64s[v_off + r];
+                        counts[g] += 1;
+                    }
+                }
+                r += 1;
+            }
+        } else {
+            for r in 0..n {
+                if !valid_at(vwords, pc.valid_off, r) ||
+                   !valid_at(vwords, gc.valid_off, r) ||
+                   !valid_at(vwords, vc.valid_off, r) {
+                    continue;
+                }
+                if f32s[p_off + r] > thresh {
+                    let g = u32s[g_off + r] - g_base;
+                    if g >= 0 && g < 64 {
+                        sums[g] += f64s[v_off + r];
+                        counts[g] += 1;
+                    }
+                }
+            }
         }
     }
-    return t;
+    return GroupTile64 { sums: sums, counts: counts };
 }
 
-inline fn tile8_merge(t: const GroupTile8&, g_base: i64, num_groups: i64,
-                      out_sums: f64[>..]&, out_counts: i64[>..]&) {
-    if g_base + 0 < num_groups { out_sums[g_base + 0] += t.s0; out_counts[g_base + 0] += t.c0; }
-    if g_base + 1 < num_groups { out_sums[g_base + 1] += t.s1; out_counts[g_base + 1] += t.c1; }
-    if g_base + 2 < num_groups { out_sums[g_base + 2] += t.s2; out_counts[g_base + 2] += t.c2; }
-    if g_base + 3 < num_groups { out_sums[g_base + 3] += t.s3; out_counts[g_base + 3] += t.c3; }
-    if g_base + 4 < num_groups { out_sums[g_base + 4] += t.s4; out_counts[g_base + 4] += t.c4; }
-    if g_base + 5 < num_groups { out_sums[g_base + 5] += t.s5; out_counts[g_base + 5] += t.c5; }
-    if g_base + 6 < num_groups { out_sums[g_base + 6] += t.s6; out_counts[g_base + 6] += t.c6; }
-    if g_base + 7 < num_groups { out_sums[g_base + 7] += t.s7; out_counts[g_base + 7] += t.c7; }
+inline fn tile64_merge(t: const GroupTile64&, g_base: i64, num_groups: i64,
+                       out_sums: f64[>..]&, out_counts: i64[>..]&) {
+    let lim = min(64, num_groups - g_base);
+    for g in 0..lim {
+        out_sums[g_base + g] += t.sums[g];
+        out_counts[g_base + g] += t.counts[g];
+    }
 }
 
 fn par_filter_groupby_inner(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
@@ -1279,23 +1313,26 @@ fn par_filter_groupby_inner(f32s: const f32[:], u32s: const u32[:], f64s: const 
                             nrg: i64, ncols: i64, pred_col: i64, thresh: f32,
                             group_col: i64, num_groups: i64, val_col: i64,
                             out_sums: f64[>..]&, out_counts: i64[>..]&) {
+    if nrg <= 0 || num_groups <= 0 { return; }
     let t_zone = f32_to_zone_u64(thresh);
-    var partials: GroupTile8[>..] = [];
-    partials.resize(nrg, GroupTile8 {});
+    let hw = max(hardware_threads(), 1);
+    let nw = min(hw, nrg);
+    var partials: GroupTile64[>..] = [];
+    partials.resize(nw, GroupTile64 {});
     var g_base: i64 = 0;
     while g_base < num_groups {
-        par for rg_i in 0..nrg {
-            partials[rg_i] = morsel_groupby_tile8(
-                f32s, u32s, f64s, vwords,
-                chunks[rg_i * ncols + pred_col],
-                chunks[rg_i * ncols + group_col],
-                chunks[rg_i * ncols + val_col],
-                thresh, t_zone, g_base);
+        par for wi in 0..nw {
+            let lo = (wi * nrg) / nw;
+            let hi = ((wi + 1) * nrg) / nw;
+            partials[wi] = worker_groupby_tile64(
+                f32s, u32s, f64s, vwords, chunks,
+                lo, hi, ncols, pred_col, thresh, t_zone,
+                group_col, val_col, g_base);
         }
-        for rg_i in 0..nrg {
-            tile8_merge(partials[rg_i], g_base, num_groups, out_sums, out_counts);
+        for wi in 0..nw {
+            tile64_merge(partials[wi], g_base, num_groups, out_sums, out_counts);
         }
-        g_base += 8;
+        g_base += 64;
     }
 }
 
@@ -1361,6 +1398,29 @@ pure fn probe_word64_i64(l_i64s: const i64[:], vwords: const u64[:], c: const Ch
     return hits;
 }
 
+// Single-pass parallel probe: stores the first matching right-side row directly in `first_hit[row]`
+// (zero second-pass re-hashing or random `heads[]` lookups during materialization!).
+fn par_probe_rows_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: const ChunkMeta[:],
+                      l_ncols: i64, l_col: i64, heads: const i64[:], r_keys: const i64[:],
+                      r_next: const i64[:], mask: u64, total_rows: i64, first_hit: i64[:]) {
+    par for row in 0..total_rows {
+        let c = l_chunks[(row >> 11) * l_ncols + l_col];
+        let loc = row & 2047;
+        if c.has_null && !valid_at(vwords, c.valid_off, loc) {
+            first_hit[row] = -1;
+        } else {
+            let k = l_i64s[c.off + loc];
+            var cur = heads[(hash_i64(k) & mask) as! i64];
+            var found: i64 = -1;
+            while cur >= 0 {
+                if r_keys[cur] == k { found = cur; break; }
+                cur = r_next[cur];
+            }
+            first_hit[row] = found;
+        }
+    }
+}
+
 fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col: i64) -> JoinMatch[>..] {
     var result: JoinMatch[>..] = [];
     if left.total_rows == 0 || right.total_rows == 0 { return result; }
@@ -1373,6 +1433,7 @@ fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col:
     var r_next: i64[>..] = [];
     r_keys.resize(right.total_rows, 0);
     r_next.resize(right.total_rows, -1);
+    var has_dups = false;
     var r_row: i64 = 0;
     let r_ncols = right.schema.len;
     for rgi in 0..right.rg_rows.len {
@@ -1381,6 +1442,13 @@ fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col:
             if chunk_is_valid(right, c, i) {
                 let k = right.i64s[c.off + i];
                 let slot = (hash_i64(k) & mask) as! i64;
+                if !has_dups {
+                    var scan = heads[slot];
+                    while scan >= 0 {
+                        if r_keys[scan] == k { has_dups = true; break; }
+                        scan = r_next[scan];
+                    }
+                }
                 r_keys[r_row] = k;
                 r_next[r_row] = heads[slot];
                 heads[slot] = r_row;
@@ -1390,6 +1458,35 @@ fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col:
     }
     let nrg = left.rg_rows.len;
     let l_ncols = left.schema.len;
+    var uniform_rgs = true;
+    for rg_i in 0..nrg {
+        if rg_i + 1 < nrg && left.rg_rows[rg_i] != RG_ROWS {
+            uniform_rgs = false;
+            break;
+        }
+    }
+    if uniform_rgs {
+        var first_hit: i64[>..] = [];
+        first_hit.resize(left.total_rows, -1);
+        par_probe_rows_i64(left.i64s[..], left.valid_words[..], left.chunks[..], l_ncols, l_col,
+                           heads[..], r_keys[..], r_next[..], mask, left.total_rows, first_hit[..]);
+        for row in 0..left.total_rows {
+            var cur = first_hit[row];
+            if cur < 0 { continue; }
+            result.push(JoinMatch { left_row: row, right_row: cur });
+            if has_dups {
+                let k = r_keys[cur];
+                cur = r_next[cur];
+                while cur >= 0 {
+                    if r_keys[cur] == k {
+                        result.push(JoinMatch { left_row: row, right_row: cur });
+                    }
+                    cur = r_next[cur];
+                }
+            }
+        }
+        return result;
+    }
     var l_bases: i64[>..] = [];
     l_bases.resize(nrg, 0);
     var acc_r: i64 = 0;
@@ -1480,39 +1577,67 @@ fn append_soa_morsel(st: SoaMorselTable&, grps: const u32[:], metrics: const f32
     st.zones.push(zm);
 }
 
-pure fn morsel_soa_groupby_tile8(grps: const u32[:], metrics: const f32[:], vals: const f64[:],
-                                 zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
-                                 mi: i64, thresh: f32, t_zone: u64, g_base: i64) -> GroupTile8 {
-    var t = GroupTile8 {};
-    if !zone_may_match_gt(zones[mi], t_zone) { return t; }
-    let s0 = starts[mi];
-    let e0 = s0 + lens[mi];
-    for i in s0..e0 {
-        if metrics[i] > thresh {
-            let g: i64 = grps[i] - g_base;
-            t = tile8_acc(t, g, vals[i]);
+simd fn worker_soa_groupby_tile64(grps: const u32[:], metrics: const f32[:], vals: const f64[:],
+                                       zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
+                                       m_lo: i64, m_hi: i64, thresh: f32, t_zone: u64, g_base: i64) -> GroupTile64 {
+    var sums: f64[64] = [0.0; 64];
+    var counts: i64[64] = [0; 64];
+    for mi in m_lo..m_hi {
+        if !zone_may_match_gt(zones[mi], t_zone) { continue; }
+        let s0 = starts[mi];
+        let n = lens[mi];
+        let m_sl = metrics[s0..s0 + n];
+        var r: i64 = 0;
+        while r + 8 <= n {
+            var m = gt_f32_mask8(m_sl, r, thresh);
+            while m != 0 {
+                let lane = ctz(m);
+                let idx = s0 + r + lane;
+                let g = grps[idx] - g_base;
+                if g >= 0 && g < 64 {
+                    sums[g] += vals[idx];
+                    counts[g] += 1;
+                }
+                m &= m - 1;
+            }
+            r += 8;
+        }
+        while r < n {
+            if m_sl[r] > thresh {
+                let g = grps[s0 + r] - g_base;
+                if g >= 0 && g < 64 {
+                    sums[g] += vals[s0 + r];
+                    counts[g] += 1;
+                }
+            }
+            r += 1;
         }
     }
-    return t;
+    return GroupTile64 { sums: sums, counts: counts };
 }
 
 fn par_soa_groupby_inner(grps: const u32[:], metrics: const f32[:], vals: const f64[:],
                          zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
                          thresh: f32, num_groups: i64, out_sums: f64[>..]&, out_counts: i64[>..]&) {
     let nm = zones.len;
+    if nm <= 0 || num_groups <= 0 { return; }
     let t_zone = f32_to_zone_u64(thresh);
-    var partials: GroupTile8[>..] = [];
-    partials.resize(nm, GroupTile8 {});
+    let hw = max(hardware_threads(), 1);
+    let nw = min(hw, nm);
+    var partials: GroupTile64[>..] = [];
+    partials.resize(nw, GroupTile64 {});
     var g_base: i64 = 0;
     while g_base < num_groups {
-        par for mi in 0..nm {
-            partials[mi] = morsel_soa_groupby_tile8(grps, metrics, vals, zones, starts, lens,
-                                                    mi, thresh, t_zone, g_base);
+        par for wi in 0..nw {
+            let lo = (wi * nm) / nw;
+            let hi = ((wi + 1) * nm) / nw;
+            partials[wi] = worker_soa_groupby_tile64(grps, metrics, vals, zones, starts, lens,
+                                                     lo, hi, thresh, t_zone, g_base);
         }
-        for mi in 0..nm {
-            tile8_merge(partials[mi], g_base, num_groups, out_sums, out_counts);
+        for wi in 0..nw {
+            tile64_merge(partials[wi], g_base, num_groups, out_sums, out_counts);
         }
-        g_base += 8;
+        g_base += 64;
     }
 }
 

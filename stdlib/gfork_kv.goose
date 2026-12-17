@@ -170,11 +170,16 @@ root struct GforkKV {
     tab_used:   i64                        = 0,
     tab_h:      u64[>..]                   = [],
     tab_ent:    i64[>..]                   = [],
-    // Dense KV entry table + grow-only byte arena (zero-copy Hot/Warm reads!)
-    ents:       KvEntry[>..]               = [],
-    arena:      u8[>..]                    = [],
-    // Optional sorted key-index (`ordered == true`, stores only 8B entry indices!)
-    ord_ents:   i64[>..]                   = [],
+    // Dense KV entry table + grow-only byte arena (zero-copy Hot/Warm reads + watermark compaction!)
+    ents:             KvEntry[>..]         = [],
+    arena:            u8[>..]              = [],
+    live_arena_bytes: i64                  = 0,
+    arena_gen:        u64                  = 0,
+    // Optional 2-level ordered index (`ordered == true`: L1 sorted dir + L2 128-slot leaf blocks!)
+    ord_dir_blk:      i64[>..]             = [],
+    ord_dir_min:      i64[>..]             = [],
+    ord_leaf_len:     i64[>..]             = [],
+    ord_leaf_ents:    i64[>..]             = [],
     // Event ring for `kv_watch_pattern`: stores `(lsn, entry_idx)` in commit order
     ev_lsn:     u64[>..]                   = [],
     ev_ent:     i64[>..]                   = [],
@@ -208,7 +213,12 @@ fn kv_reset_mem(kv: GforkKV&, cfg_in: KvConfig, init_cap: i64 = 256) {
     kv.tab_ent.resize(cap, -1);
     kv.ents.clear();
     kv.arena.clear();
-    kv.ord_ents.clear();
+    kv.live_arena_bytes = 0;
+    kv.arena_gen += 1;
+    kv.ord_dir_blk.clear();
+    kv.ord_dir_min.clear();
+    kv.ord_leaf_len.clear();
+    kv.ord_leaf_ents.clear();
     kv.ev_lsn.clear();
     kv.ev_ent.clear();
     kv.leaf_dig.clear();
@@ -275,35 +285,144 @@ fn kv_find_slot(kv: const GforkKV&, key: const u8[:], h: u64) -> i64 {
     return -1;
 }
 
-// Branchless binary search over `ord_ents` using `select` (`cmov`), zero value duplication.
-pure fn kv_lower_bound(kv: const GforkKV&, key: const u8[:]) -> i64 {
+const ORD_LEAF_CAP: i64 = 128;
+
+// Level-1 directory search: rightmost block whose `min_key <= key` (clamped to 0).
+pure fn kv_ord_find_dir(kv: const GforkKV&, key: const u8[:]) -> i64 {
+    let n = kv.ord_dir_min.len;
+    if n <= 1 { return 0; }
     var lo: i64 = 0;
-    var hi: i64 = kv.ord_ents.len;
+    var hi: i64 = n;
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1);
-        let cmp = bytes_cmp(entry_key(kv, kv.ord_ents[mid]), key);
-        let lt = cmp < 0;
+        let le = bytes_cmp(entry_key(kv, kv.ord_dir_min[mid]), key) <= 0;
+        lo = select(le, mid + 1, lo);
+        hi = select(le, hi, mid);
+    }
+    return if lo > 0 { lo - 1 } else { 0 };
+}
+
+// Branchless binary search inside one L2 leaf block `[base..base + len)` using `select` (`cmov`).
+pure fn kv_ord_leaf_lb(kv: const GforkKV&, bi: i64, key: const u8[:]) -> i64 {
+    let base = bi * ORD_LEAF_CAP;
+    var lo: i64 = 0;
+    var hi: i64 = kv.ord_leaf_len[bi];
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let lt = bytes_cmp(entry_key(kv, kv.ord_leaf_ents[base + mid]), key) < 0;
         lo = select(lt, mid + 1, lo);
         hi = select(lt, hi, mid);
     }
     return lo;
 }
 
+fn kv_ord_alloc_leaf(kv: GforkKV&) -> i64 {
+    let bi = kv.ord_leaf_len.len;
+    kv.ord_leaf_len.push(0);
+    let old = kv.ord_leaf_ents.len;
+    kv.ord_leaf_ents.resize(old + ORD_LEAF_CAP, -1);
+    return bi;
+}
+
 fn kv_ordered_insert(kv: GforkKV&, ei: i64) {
     if !kv.cfg.ordered { return; }
-    let key = entry_key(kv, ei);
-    let pos = kv_lower_bound(kv, key);
-    if pos < kv.ord_ents.len && entry_key(kv, kv.ord_ents[pos]) == key {
-        kv.ord_ents[pos] = ei;
+    if kv.ord_dir_blk.len == 0 {
+        let bi = kv_ord_alloc_leaf(kv);
+        kv.ord_leaf_ents[bi * ORD_LEAF_CAP] = ei;
+        kv.ord_leaf_len[bi] = 1;
+        kv.ord_dir_blk.push(bi);
+        kv.ord_dir_min.push(ei);
         return;
     }
-    kv.ord_ents.push(ei);
-    var i = kv.ord_ents.len - 1;
-    while i > pos {
-        kv.ord_ents[i] = kv.ord_ents[i - 1];
-        i -= 1;
+    let key = entry_key(kv, ei);
+    let di = kv_ord_find_dir(kv, key);
+    let bi = kv.ord_dir_blk[di];
+    let base = bi * ORD_LEAF_CAP;
+    let blen = kv.ord_leaf_len[bi];
+    let pos = kv_ord_leaf_lb(kv, bi, key);
+    if pos < blen && entry_key(kv, kv.ord_leaf_ents[base + pos]) == key {
+        kv.ord_leaf_ents[base + pos] = ei;
+        if pos == 0 { kv.ord_dir_min[di] = ei; }
+        return;
     }
-    kv.ord_ents[pos] = ei;
+    if blen < ORD_LEAF_CAP {
+        var i = blen;
+        while i > pos {
+            kv.ord_leaf_ents[base + i] = kv.ord_leaf_ents[base + i - 1];
+            i -= 1;
+        }
+        kv.ord_leaf_ents[base + pos] = ei;
+        kv.ord_leaf_len[bi] = blen + 1;
+        if pos == 0 { kv.ord_dir_min[di] = ei; }
+        return;
+    }
+    // Split full 128-entry leaf into two 64-entry halves, then insert into the matching half.
+    let half = ORD_LEAF_CAP >> 1;
+    let nbi = kv_ord_alloc_leaf(kv);
+    let nbase = nbi * ORD_LEAF_CAP;
+    for j in 0..half {
+        kv.ord_leaf_ents[nbase + j] = kv.ord_leaf_ents[base + half + j];
+    }
+    kv.ord_leaf_len[bi] = half;
+    kv.ord_leaf_len[nbi] = blen - half;
+    if pos <= half {
+        var i = half;
+        while i > pos {
+            kv.ord_leaf_ents[base + i] = kv.ord_leaf_ents[base + i - 1];
+            i -= 1;
+        }
+        kv.ord_leaf_ents[base + pos] = ei;
+        kv.ord_leaf_len[bi] = half + 1;
+        if pos == 0 { kv.ord_dir_min[di] = ei; }
+    } else {
+        let rpos = pos - half;
+        var i = kv.ord_leaf_len[nbi];
+        while i > rpos {
+            kv.ord_leaf_ents[nbase + i] = kv.ord_leaf_ents[nbase + i - 1];
+            i -= 1;
+        }
+        kv.ord_leaf_ents[nbase + rpos] = ei;
+        kv.ord_leaf_len[nbi] += 1;
+    }
+    let nmin = kv.ord_leaf_ents[nbase];
+    kv.ord_dir_blk.push(nbi);
+    kv.ord_dir_min.push(nmin);
+    var k = kv.ord_dir_blk.len - 1;
+    while k > di + 1 {
+        kv.ord_dir_blk[k] = kv.ord_dir_blk[k - 1];
+        kv.ord_dir_min[k] = kv.ord_dir_min[k - 1];
+        k -= 1;
+    }
+    kv.ord_dir_blk[di + 1] = nbi;
+    kv.ord_dir_min[di + 1] = nmin;
+}
+
+// Reclaims dead/overwritten and Cold-evicted (`is_cold == true`) value bytes from `kv.arena`
+// while preserving all `ents` indices (O(1) hash table, 2-level ordered index & events stay intact).
+fn kv_compact_arena(kv: GforkKV&) -> i64 {
+    let old_len = kv.arena.len;
+    if old_len == 0 { return 0; }
+    var na: u8[>..] = [];
+    for i in 0..kv.ents.len {
+        let e = kv.ents[i];
+        let ko = na.len;
+        if e.key_len > 0 { na.append(kv.arena[e.key_off..e.key_off + e.key_len]); }
+        kv.ents[i].key_off = ko;
+        if !e.tomb && !e.is_cold && e.val_len > 0 {
+            let vo = na.len;
+            na.append(kv.arena[e.val_off..e.val_off + e.val_len]);
+            kv.ents[i].val_off = vo;
+        } else {
+            kv.ents[i].val_off = 0;
+            kv.ents[i].val_len = 0;
+        }
+    }
+    secure_zero(kv.arena[..]);
+    kv.arena.clear();
+    kv.arena.append(na[..]);
+    kv.live_arena_bytes = kv.arena.len;
+    kv.arena_gen += 1;
+    return if old_len > kv.arena.len { old_len - kv.arena.len } else { 0 };
 }
 
 fn kv_upsert_mem(kv: GforkKV&, shard_id: i64, key: const u8[:], val: const u8[:],
@@ -328,12 +447,15 @@ fn kv_upsert_mem(kv: GforkKV&, shard_id: i64, key: const u8[:], val: const u8[:]
         slot = (slot + 1) & mask;
     }
     let vo = kv.arena.len;
-    if !is_del && val.len > 0 { kv.arena.append(val); }
+    let new_vlen = if is_del { 0 } else { val.len };
+    if new_vlen > 0 { kv.arena.append(val); }
     var ei: i64 = -1;
     if found_slot >= 0 {
         ei = kv.tab_ent[found_slot];
+        let old_vlen = if !kv.ents[ei].tomb && !kv.ents[ei].is_cold { kv.ents[ei].val_len } else { 0 };
+        kv.live_arena_bytes = max(0, kv.live_arena_bytes - old_vlen) + new_vlen;
         kv.ents[ei].val_off = vo;
-        kv.ents[ei].val_len = if is_del { 0 } else { val.len };
+        kv.ents[ei].val_len = new_vlen;
         kv.ents[ei].lsn = lsn;
         kv.ents[ei].commit_ts = commit_ts;
         kv.ents[ei].tomb = is_del;
@@ -342,13 +464,14 @@ fn kv_upsert_mem(kv: GforkKV&, shard_id: i64, key: const u8[:], val: const u8[:]
     } else {
         let ko = kv.arena.len;
         kv.arena.append(key);
+        kv.live_arena_bytes += key.len + new_vlen;
         ei = kv.ents.len;
         kv.ents.push(KvEntry {
             shard_id:  shard_id,
             key_off:   ko,
             key_len:   key.len,
             val_off:   vo,
-            val_len:   if is_del { 0 } else { val.len },
+            val_len:   new_vlen,
             lsn:       lsn,
             commit_ts: commit_ts,
             hash:      h,
@@ -365,6 +488,9 @@ fn kv_upsert_mem(kv: GforkKV&, shard_id: i64, key: const u8[:], val: const u8[:]
         kv.ev_lsn.push(lsn);
         kv.ev_ent.push(ei);
     }
+    if kv.arena.len >= 65536 && kv.live_arena_bytes * 2 <= kv.arena.len {
+        let _ = kv_compact_arena(kv);
+    }
     return ei;
 }
 
@@ -380,7 +506,12 @@ fn kv_rebuild_from_core(kv: GforkKV&, core: const gfork_core::GforkCore&) {
     kv.tab_ent.resize(cap, -1);
     kv.ents.clear();
     kv.arena.clear();
-    kv.ord_ents.clear();
+    kv.live_arena_bytes = 0;
+    kv.arena_gen += 1;
+    kv.ord_dir_blk.clear();
+    kv.ord_dir_min.clear();
+    kv.ord_leaf_len.clear();
+    kv.ord_leaf_ents.clear();
     kv.ev_lsn.clear();
     kv.ev_ent.clear();
     kv.leaf_dig.clear();
@@ -476,6 +607,7 @@ fn kv_flush_cold<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim:
                 kv.ents[i].is_cold = true;
             }
         }
+        let _ = kv_compact_arena(kv);
     }
     return true;
 }
@@ -690,6 +822,8 @@ fn kv_batch_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: si
 // wipes plaintext DEK bytes ONLY AFTER `kv_del` succeeds (never leaves an active all-zero key on failure!).
 fn kv_shred_del<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                    key: const u8[:]) -> bool {
+    let kv_gen0 = kv.arena_gen;
+    let core_gen0 = core.arena_gen;
     var kv_off: i64 = -1;
     var kv_len: i64 = 0;
     let slot = kv_find_slot(kv, key, kv_hash64(key));
@@ -713,10 +847,12 @@ fn kv_shred_del<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::
     }
     let _, ok = kv_del(kv, core, dev, s, key);
     if !ok { return false; }
-    if kv_off >= 0 && kv_off + kv_len <= kv.arena.len {
+    // If compaction ran inside `kv_del`, it already excluded & scrubbed the deleted value bytes;
+    // only scrub at the cached offset when `arena_gen` is unchanged so live bytes are never touched!
+    if kv.arena_gen == kv_gen0 && kv_off >= 0 && kv_off + kv_len <= kv.arena.len {
         secure_zero(kv.arena[kv_off..kv_off + kv_len]);
     }
-    if c_off >= 0 && c_off + c_len <= core.kv_arena.len {
+    if core.arena_gen == core_gen0 && c_off >= 0 && c_off + c_len <= core.kv_arena.len {
         secure_zero(core.kv_arena[c_off..c_off + c_len]);
     }
     return true;
@@ -805,17 +941,25 @@ fn kv_mget_indices(kv: GforkKV&, keys_buf: const u8[:], key_offs: const i64[:], 
     kv_mget_probe(kv, keys_buf, key_offs, key_lens, hashes[..], slots[..], out_ents);
 }
 
-// Ordered range scan `[start_key, end_key)` (requires `cfg.ordered == true`).
+// Ordered range scan `[start_key, end_key)` over the 2-level ordered index (requires `cfg.ordered == true`).
 fn kv_scan_range(kv: const GforkKV&, start_key: const u8[:], end_key: const u8[:],
                  limit: i64, out_ents: i64[>..]&) {
     out_ents.clear();
-    if !kv.cfg.ordered || limit <= 0 { return; }
-    var pos = kv_lower_bound(kv, start_key);
-    let stop = if end_key.len > 0 { kv_lower_bound(kv, end_key) } else { kv.ord_ents.len };
-    while pos < stop && out_ents.len < limit {
-        let ei = kv.ord_ents[pos];
-        if !kv.ents[ei].tomb { out_ents.push(ei); }
-        pos += 1;
+    if !kv.cfg.ordered || limit <= 0 || kv.ord_dir_blk.len == 0 { return; }
+    var di = kv_ord_find_dir(kv, start_key);
+    var pos = kv_ord_leaf_lb(kv, kv.ord_dir_blk[di], start_key);
+    while di < kv.ord_dir_blk.len && out_ents.len < limit {
+        let bi = kv.ord_dir_blk[di];
+        let base = bi * ORD_LEAF_CAP;
+        let blen = kv.ord_leaf_len[bi];
+        while pos < blen && out_ents.len < limit {
+            let ei = kv.ord_leaf_ents[base + pos];
+            if end_key.len > 0 && bytes_cmp(entry_key(kv, ei), end_key) >= 0 { return; }
+            if !kv.ents[ei].tomb { out_ents.push(ei); }
+            pos += 1;
+        }
+        di += 1;
+        pos = 0;
     }
 }
 
@@ -995,7 +1139,7 @@ fn kv_tx_prepare_staged<D>(kv: GforkKV&, core: gfork_core::GforkCore&, coord: gf
             }
         }
     }
-    // Acquire participant key locks (placeholders do NOT emit watch events or pollute `ord_ents`!).
+    // Acquire participant key locks (placeholders do NOT emit watch events or pollute ordered index!).
     for op in batch.ops {
         let k = batch.buf[op.key_off..op.key_off + op.key_len];
         let sid = kv_shard_of(k, kv.cfg.n_shards);

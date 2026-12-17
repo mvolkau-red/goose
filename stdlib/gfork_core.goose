@@ -165,6 +165,42 @@ struct ColdSegDesc {
     digest:    u8[32] = [0; 32],
 }
 
+// In-memory 128-bit Bloom filter + sorted `(key_hash64 -> seg_byte_off)` directory per Cold segment.
+// Keeps `ColdSegDesc` on-disk 72B superblock ABI 100% unchanged while eliminating negative disk reads.
+struct ColdSegIndex {
+    seg_id:   u64 = 0,
+    bloom_lo: u64 = 0,
+    bloom_hi: u64 = 0,
+    dir_off:  i64 = 0,
+    dir_len:  i64 = 0,
+}
+
+pure fn cold_bloom_bits(kh: u64) -> u64, u64 {
+    let h2 = (kh ^ (kh >> 33)) * 0xff51afd7ed558ccd;
+    let h3 = (h2 ^ (h2 >> 33)) * 0xc4ceb9fe1a85ec53;
+    let b_lo = ((1 as u64) << (kh & 63)) | ((1 as u64) << ((h2 >> 6) & 63));
+    let b_hi = ((1 as u64) << (h2 & 63)) | ((1 as u64) << ((h3 >> 6) & 63));
+    return b_lo, b_hi;
+}
+
+// Binary search returning `[lo, hi)` of entries in `hashes[dir_off..dir_off + dir_len]` matching `kh`.
+pure fn cold_dir_find_range(hashes: const u64[:], dir_off: i64, dir_len: i64, kh: u64) -> i64, i64 {
+    if dir_len <= 0 { return dir_off, dir_off; }
+    var lo = dir_off;
+    var hi = dir_off + dir_len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let lt = hashes[mid] < kh;
+        lo = select(lt, mid + 1, lo);
+        hi = select(lt, hi, mid);
+    }
+    let start = lo;
+    var end = start;
+    let lim = dir_off + dir_len;
+    while end < lim && hashes[end] == kh { end += 1; }
+    return start, end;
+}
+
 struct SuperblockData {
     valid:          bool   = false,
     gen:            u64    = 0,
@@ -812,6 +848,7 @@ root struct GforkCore {
 
     // Hot Mutable RAM & Warm Read-Only Immutable RAM backed by flat byte arena.
     kv_arena:         u8[>..]                    = [],
+    arena_gen:        u64                        = 0,
     hot_buckets:      dictionary<u64, i64>       = dictionary<u64, i64> {},
     hot_nodes:        KvRec[>..]                 = [],
     hot_active_count: i64                        = 0,
@@ -819,6 +856,11 @@ root struct GforkCore {
     warm_log:         KvRec[>..]                 = [],
     deferred_evict:   KvRec[>..]                 = [],
     cold_segs:        ColdSegDesc[>..]           = [],
+    cold_idx:         ColdSegIndex[>..]          = [],
+    cold_dir_hash:    u64[>..]                   = [],
+    cold_dir_off:     u32[>..]                   = [],
+    cold_bloom_skips: i64                        = 0,
+    cold_disk_reads:  i64                        = 0,
     epochs:           EpochManager               = EpochManager { .. },
 
     // Continuous WAL archive for PITR `restore_until` & unpinned `snap_as_of`.
@@ -859,6 +901,15 @@ fn bio_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&) -> storage_sim::IoRes
 }
 fn bio_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&) -> storage_sim::IoResult {
     return storage_sim::direct_fsync(dev, true);
+}
+
+fn bio_write_sync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
+    if !storage_sim::io_ok(wr) { return wr; }
+    return storage_sim::sim_dev_fsync(dev, s);
+}
+fn bio_write_sync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    return storage_sim::direct_write_sync(dev, off, data, true);
 }
 
 fn bio_dir_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
@@ -915,6 +966,12 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     c.warm_log.clear();
     c.deferred_evict.clear();
     c.cold_segs.clear();
+    c.cold_idx.clear();
+    c.cold_dir_hash.clear();
+    c.cold_dir_off.clear();
+    c.cold_bloom_skips = 0;
+    c.cold_disk_reads = 0;
+    c.arena_gen += 1;
     c.epochs = EpochManager { .. };
     c.wal_archive.clear();
     c.wal_archive_base_lsn = 0;
@@ -1193,10 +1250,8 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
     }
 
     let disk_off = WAL_START_OFF + (c.wal_tail_off as i64);
-    let wr = bio_write(dev, s, disk_off, pages[..]);
+    let wr = bio_write_sync(dev, s, disk_off, pages[..]);
     if !storage_sim::io_ok(wr) { c.w_arena.clear(); return CommitResult { ok: false, .. }; }
-    let fr = bio_fsync(dev, s);
-    if !storage_sim::io_ok(fr) { c.w_arena.clear(); return CommitResult { ok: false, .. }; }
 
     // Durable! Now apply to RAM, archive, HybridLog bounds, and reactive CommitNotice.
     c.wal_tail_off += (pages.len as u64);
@@ -1378,6 +1433,87 @@ fn decode_cold_segment(raw: const u8[:], expected_digest: const u8[32]&,
     return true;
 }
 
+// Direct offset probe inside a BLAKE3-verified Cold segment buffer (`0` full-segment decode).
+// Returns `(matched, deleted)`; appends value into `out_val` when `matched && !deleted`.
+fn cold_probe_record_at(raw: const u8[:], off: i64, table_id: u8, key: const u8[:],
+                        out_val: u8[>..]&) -> bool, bool {
+    if off < COLD_SEG_HDR || off + 24 > raw.len { return false, false; }
+    var tid: u8 = 0;
+    var del_b: u8 = 0;
+    var kl: i64 = 0;
+    var vl: i64 = 0;
+    match raw[off..off + 24] {
+        #bits(t: u8, d: u8, k: u16le, v: u32le, _l: u64le, _tm: u64le) => {
+            tid = t;
+            del_b = d;
+            kl = k;
+            vl = v;
+        },
+        _ => { return false, false; },
+    };
+    let kstart = off + 24;
+    if kstart + kl + vl > raw.len { return false, false; }
+    if tid != table_id || kl != key.len { return false, false; }
+    if raw[kstart..kstart + kl] != key { return false, false; }
+    if del_b != 0 { return true, true; }
+    if vl > 0 { out_val.append(raw[kstart + kl..kstart + kl + vl]); }
+    return true, false;
+}
+
+// Records the 128-bit Bloom filter + `(hash, offset)` sorted directory for Cold segment slot `si`.
+fn cold_index_record(c: GforkCore&, si: i64, seg_id: u64, entries: const KvRec[:], arena: const u8[:]) {
+    if si < 0 || seg_id == 0 { return; }
+    if c.cold_idx.len <= si {
+        c.cold_idx.resize(si + 1, ColdSegIndex {});
+    }
+    var blo: u64 = 0;
+    var bhi: u64 = 0;
+    let n = entries.len;
+    var hs: u64[>..] = [];
+    var os: u32[>..] = [];
+    var pos: i64 = COLD_SEG_HDR;
+    for i in 0..n {
+        if pos > 4294967295 { return; }
+        let e = entries[i];
+        let kh = key_hash64(e.table_id, arena[e.k_off..e.k_off + e.k_len]);
+        let b0, b1 = cold_bloom_bits(kh);
+        blo |= b0;
+        bhi |= b1;
+        hs.push(kh);
+        os.push(pos as! u32);
+        pos += 24 + e.k_len + e.v_len;
+    }
+    // Shell sort `(hs, os)` by `(hash asc, offset asc)` so equal-hash lookups scan newest offset first.
+    var gap = n >> 1;
+    while gap > 0 {
+        for i in gap..n {
+            let kh = hs[i];
+            let of = os[i];
+            var j = i;
+            while j >= gap && (hs[j - gap] > kh || (hs[j - gap] == kh && os[j - gap] > of)) {
+                hs[j] = hs[j - gap];
+                os[j] = os[j - gap];
+                j -= gap;
+            }
+            hs[j] = kh;
+            os[j] = of;
+        }
+        gap >>= 1;
+    }
+    let dir_off = c.cold_dir_hash.len;
+    for i in 0..n {
+        c.cold_dir_hash.push(hs[i]);
+        c.cold_dir_off.push(os[i]);
+    }
+    c.cold_idx[si] = ColdSegIndex {
+        seg_id: seg_id,
+        bloom_lo: blo,
+        bloom_hi: bhi,
+        dir_off: dir_off,
+        dir_len: n,
+    };
+}
+
 // Evaluates Stardust-style `max_lag_lsn` / `max_lag_ms` health bounds for named cursors
 // and returns the effective retention watermark (unhealthy lagging cursors are shed!).
 fn update_cursor_health_and_pin(c: GforkCore&) -> u64 {
@@ -1395,8 +1531,63 @@ fn update_cursor_health_and_pin(c: GforkCore&) -> u64 {
     return pin;
 }
 
+fn compact_rec_log(recs: KvRec[>..]&, old_arena: const u8[:], na: u8[>..]&) {
+    for i in 0..recs.len {
+        let r = recs[i];
+        let ko = na.len;
+        if r.k_len > 0 { na.append(old_arena[r.k_off..r.k_off + r.k_len]); }
+        let vo = na.len;
+        if r.v_len > 0 { na.append(old_arena[r.v_off..r.v_off + r.v_len]); }
+        recs[i].k_off = ko;
+        recs[i].v_off = vo;
+    }
+}
+
 // Reclaims Cold-flushed Hot nodes whose LIVE epoch is strictly older than active MVCC readers,
-// and compacts `kv_arena`/`hot_nodes` once all RAM zones are empty & unpinned.
+// and compacts `kv_arena`/`hot_nodes` via live-watermark compaction once unpinned.
+fn compact_arena(c: GforkCore&, min_bytes: i64 = 4096) -> i64 {
+    if c.epochs.active_readers != 0 || c.kv_arena.len < min_bytes { return 0; }
+    var live_bytes: i64 = 0;
+    for r in c.hot_nodes {
+        if r.active { live_bytes += r.k_len + r.v_len; }
+    }
+    for r in c.hot_log { live_bytes += r.k_len + r.v_len; }
+    for r in c.warm_log { live_bytes += r.k_len + r.v_len; }
+    for r in c.deferred_evict { live_bytes += r.k_len + r.v_len; }
+    if live_bytes * 2 > c.kv_arena.len { return 0; }
+    let old_len = c.kv_arena.len;
+    var na: u8[>..] = [];
+    var new_hot: KvRec[>..] = [];
+    c.hot_buckets.clear();
+    for i in 0..c.hot_nodes.len {
+        var r = c.hot_nodes[i];
+        if !r.active { continue; }
+        let ko = na.len;
+        if r.k_len > 0 { na.append(c.kv_arena[r.k_off..r.k_off + r.k_len]); }
+        let vo = na.len;
+        if r.v_len > 0 { na.append(c.kv_arena[r.v_off..r.v_off + r.v_len]); }
+        r.k_off = ko;
+        r.v_off = vo;
+        let kh = key_hash64(r.table_id, na[ko..ko + r.k_len]);
+        let idx = new_hot.len;
+        c.hot_buckets.with_entry(kh, -1) { head, _ =>
+            r.next = head;
+            head = idx;
+        };
+        new_hot.push(r);
+    }
+    c.hot_nodes.clear();
+    for r in new_hot { c.hot_nodes.push(r); }
+    compact_rec_log(c.hot_log, c.kv_arena[..], na);
+    compact_rec_log(c.warm_log, c.kv_arena[..], na);
+    compact_rec_log(c.deferred_evict, c.kv_arena[..], na);
+    secure_zero(c.kv_arena[..]);
+    c.kv_arena.clear();
+    c.kv_arena.append(na[..]);
+    c.arena_gen += 1;
+    return if old_len > c.kv_arena.len { old_len - c.kv_arena.len } else { 0 };
+}
+
 fn reclaim_epochs(c: GforkCore&) {
     let evict_before = if c.epochs.active_readers == 0 {
         c.epochs.current_epoch + 1
@@ -1421,10 +1612,16 @@ fn reclaim_epochs(c: GforkCore&) {
 
     if c.hot_active_count == 0 && c.hot_log.len == 0 && c.warm_log.len == 0 &&
        c.deferred_evict.len == 0 && c.epochs.active_readers == 0 {
-        c.kv_arena.clear();
+        if c.kv_arena.len > 0 {
+            secure_zero(c.kv_arena[..]);
+            c.kv_arena.clear();
+            c.arena_gen += 1;
+        }
         c.hot_nodes.clear();
         c.hot_buckets.clear();
+        return;
     }
+    let _ = compact_arena(c, 4096);
 }
 
 // Flushes Warm Read-Only Immutable RAM to a Cold `O_DIRECT` BLAKE3-256 segment, flips the A/B
@@ -1470,6 +1667,7 @@ fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         return false;
     }
 
+    cold_index_record(c, c.cold_segs.len - 1, desc.seg_id, c.warm_log[..], c.kv_arena[..]);
     for e in c.warm_log { c.deferred_evict.push(e); }
     c.warm_log.clear();
     reclaim_epochs(c);
@@ -1555,13 +1753,48 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
     }
     unpin_epoch(c.epochs, ep);
 
-    // Cold O_DIRECT read (newest segment to oldest), verifying BLAKE3-256 on every read.
+    // Cold O_DIRECT read (newest segment to oldest) with 128-bit Bloom skip + O(log N) offset seek,
+    // preserving full BLAKE3-256 verification on every disk read.
+    let kh = key_hash64(table_id, key);
+    let b_lo, b_hi = cold_bloom_bits(kh);
     var si = c.cold_segs.len - 1;
     var seg_buf: u8[>..] = [];
     var recs: KvRec[>..] = [];
     var s_arena: u8[>..] = [];
     while si >= 0 {
         let desc = c.cold_segs[si];
+        let has_idx = si < c.cold_idx.len && c.cold_idx[si].seg_id == desc.seg_id;
+        if has_idx {
+            let idx = c.cold_idx[si];
+            if (idx.bloom_lo & b_lo) != b_lo || (idx.bloom_hi & b_hi) != b_hi {
+                c.cold_bloom_skips += 1;
+                si -= 1;
+                continue;
+            }
+            let lo, hi = cold_dir_find_range(c.cold_dir_hash[..], idx.dir_off, idx.dir_len, kh);
+            if lo >= hi {
+                c.cold_bloom_skips += 1;
+                si -= 1;
+                continue;
+            }
+            c.cold_disk_reads += 1;
+            let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+            if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) {
+                return false, false;
+            }
+            let actual = blake3::hash(seg_buf[..]);
+            if !blake3::digest_eq(actual, desc.digest) { return false, false; }
+            var p = hi - 1;
+            while p >= lo {
+                let off = c.cold_dir_off[p] as i64;
+                let matched, deleted = cold_probe_record_at(seg_buf[..], off, table_id, key, out_val);
+                if matched { return !deleted, true; }
+                p -= 1;
+            }
+            si -= 1;
+            continue;
+        }
+        c.cold_disk_reads += 1;
         let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
         if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) {
             return false, false;
@@ -1569,6 +1802,7 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
         if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) {
             return false, false;
         }
+        cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..]);
         var ei = recs.len - 1;
         while ei >= 0 {
             let e = recs[ei];
@@ -1645,6 +1879,12 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     c.sb_gen = sb.gen;
     c.cfg.schema_ver = sb.schema_ver;
     c.cold_segs.clear();
+    c.cold_idx.clear();
+    c.cold_dir_hash.clear();
+    c.cold_dir_off.clear();
+    c.cold_bloom_skips = 0;
+    c.cold_disk_reads = 0;
+    c.arena_gen += 1;
     var max_seg_id: u64 = 0;
     if use_a {
         for d in segs_a {

@@ -8,12 +8,12 @@ import search;
 
 namespace http;
 
-pure extern fn find_crlf_raw(s: const u8[:]) -> i64 ensures result >= -1 && result < s.len && (result < 0 || result + 1 < s.len) = "gs_http_find_crlf";
+pure extern fn find_crlf(s: const u8[:]) -> i64 ensures result >= -1 && result < s.len && (result < 0 || result + 1 < s.len) = "gs_http_find_crlf";
 
 // Zero-FFI inline fast path for short HTTP lines (< 32 B) and empty header-terminator `\r\n`,
 // delegating longer lines to SSE2 `gs_http_find_crlf`.
 #inline(always)
-pure inline fn find_crlf(s: const u8[:]) -> i64
+pure inline fn find_crlf_fast(s: const u8[:]) -> i64
     ensures result >= -1 && result < s.len && (result < 0 || result + 1 < s.len)
 {
     if s.len < 2 { return -1; }
@@ -23,7 +23,7 @@ pure inline fn find_crlf(s: const u8[:]) -> i64
         if s[i] == '\r' && s[i + 1] == '\n' { return i; }
     }
     if lim >= s.len - 1 { return -1; }
-    let r = find_crlf_raw(s[lim..]);
+    let r = find_crlf(s[lim..]);
     if r < 0 { return -1; }
     return lim + r;
 }
@@ -120,7 +120,7 @@ fn req_reset(r: Req&) {
 #hot
 fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     req_reset(r);
-    let eol0 = find_crlf(raw);
+    let eol0 = find_crlf_fast(raw);
     if eol0 < 0 { return 0; }
     // Fast 4-byte `load_le32` HTTP method dispatch ("GET ", "POST", "PUT ").
     var sp1: i64 = -1;
@@ -175,7 +175,7 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     var pos = eol0 + 2;
     loop {
         if pos >= raw.len { return 0; }
-        let rel = find_crlf(raw[pos..]);
+        let rel = find_crlf_fast(raw[pos..]);
         if rel < 0 { return 0; }
         if rel == 0 {
             pos += 2;
@@ -1505,7 +1505,7 @@ fn parse_response(buf: const u8[:], resp: Response&) -> i64 {
     resp.headers.clear();
     resp.body_off = 0;
     resp.body_len = 0;
-    let first_end = find_crlf(buf);
+    let first_end = find_crlf_fast(buf);
     if first_end < 0 { return if buf.len > 8192 { -1 } else { 0 }; }
     let line = buf[..first_end];
     if line.len < 12 || line[0..7] != "HTTP/1." || (line[7] != '0' && line[7] != '1') || line[8] != ' ' {
@@ -1520,7 +1520,7 @@ fn parse_response(buf: const u8[:], resp: Response&) -> i64 {
     var cl: i64 = 0;
     var saw_cl = false;
     loop {
-        let rel = find_crlf(buf[pos..]);
+        let rel = find_crlf_fast(buf[pos..]);
         if rel < 0 { return if buf.len - pos > 32768 { -1 } else { 0 }; }
         if rel == 0 {
             pos += 2;

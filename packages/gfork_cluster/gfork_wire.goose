@@ -117,13 +117,56 @@ fn decode_resp(buf: const u8[:], pos: i64&, status: u8&, req_id: u32&, lsn: u64&
     return true;
 }
 
+// Flushes a coalesced P1..P64 `SET` batch with ONE linked `WRITE_FIXED -> FDATASYNC` syscall,
+// encoding `ST_OK` / `+OK` replies ONLY AFTER `kv_batch_commit` completes durably!
+fn flush_wire_set_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                           batch: gfork_kv::KvBatch&, rids: u32[>..]&, is_resp3: bool, tx: u8[>..]&) {
+    let n = batch.ops.len;
+    if n == 0 { return; }
+    var batch_ok = false;
+    var last_lsn: u64 = 0;
+    if n > 1 {
+        let l, ok = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
+        last_lsn = l;
+        batch_ok = ok;
+    }
+    if batch_ok {
+        let first_lsn = last_lsn - ((n - 1) as u64);
+        for i in 0..n {
+            if is_resp3 {
+                tx.append("+OK\r\n");
+            } else {
+                encode_resp(ST_OK, rids[i], first_lsn + (i as u64), "OK", tx);
+            }
+        }
+    } else {
+        // Single-op fast path or per-op fallback preserving exact per-op linearizability.
+        for i in 0..n {
+            let op = batch.ops[i];
+            let k = batch.buf[op.key_off..op.key_off + op.key_len];
+            let v = batch.buf[op.val_off..op.val_off + op.val_len];
+            let lsn, pok = gfork_kv::kv_put(kv, core, dev, s, k, v);
+            if is_resp3 {
+                tx.append(if pok { "+OK\r\n" } else { "-ERR write\r\n" });
+            } else {
+                encode_resp(if pok { ST_OK } else { ST_ERR }, rids[i], lsn, if pok { "OK" } else { "ERR" }, tx);
+            }
+        }
+    }
+    gfork_kv::batch_clear(batch);
+    rids.clear();
+}
+
 // Dispatches a pipelined batch of 1..N binary requests in a single buffer!
+// Coalesces consecutive `OP_SET` frames (up to P64) into one post-`fdatasync` `kv_batch_commit`.
 // Uses `#bits` header decoding and handles `OP_WAL_TAIL` & `OP_WATCH_FROM` for live WAL learners.
 // Returns `(consumed_bytes, close_connection)`.
 fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                              rx: const u8[:], tx: u8[>..]&) -> i64, bool {
     var pos: i64 = 0;
     var val_tmp: u8[>..] = [];
+    var set_batch = gfork_kv::KvBatch {};
+    var set_rids: u32[>..] = [];
     while pos + REQ_HDR_BYTES <= rx.len {
         var ok_magic = false;
         var op: u8 = 0;
@@ -142,8 +185,12 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             },
             _ => {},
         };
-        if !ok_magic { return pos, true; }
+        if !ok_magic {
+            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
+            return pos, true;
+        }
         if klen < 0 || vlen < 0 || klen > MAX_WIRE_KEY || vlen > MAX_WIRE_VAL {
+            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
             encode_resp(ST_ERR, req_id, kv.global_lsn, "FRAME_TOO_LARGE", tx);
             return pos, true;
         }
@@ -152,6 +199,18 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
         let key = rx[pos + REQ_HDR_BYTES..pos + REQ_HDR_BYTES + klen];
         let val = rx[pos + REQ_HDR_BYTES + klen..pos + need];
         pos += need;
+        if op == OP_SET {
+            if set_batch.ops.len >= gfork_core::WORKER_RING_CAP {
+                flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
+            }
+            gfork_kv::batch_put(set_batch, key, val);
+            set_rids.push(req_id);
+            continue;
+        }
+        // Flush any queued `OP_SET` batch before any read/del/control op for strict RYW linearizability.
+        if set_batch.ops.len > 0 {
+            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
+        }
         if op == OP_PING {
             encode_resp(ST_OK, req_id, kv.global_lsn, "PONG", tx);
         } else if op == OP_LSN {
@@ -167,9 +226,6 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
                 else if !found { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); }
                 else { encode_resp(ST_OK, req_id, kv.global_lsn, val_tmp[..], tx); }
             }
-        } else if op == OP_SET {
-            let lsn, ok = gfork_kv::kv_put(kv, core, dev, s, key, val);
-            encode_resp(if ok { ST_OK } else { ST_ERR }, req_id, lsn, if ok { "OK" } else { "ERR" }, tx);
         } else if op == OP_DEL {
             let existed = gfork_kv::kv_exists(kv, key);
             let lsn, ok = gfork_kv::kv_del(kv, core, dev, s, key);
@@ -298,6 +354,9 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             encode_resp(ST_ERR, req_id, kv.global_lsn, "UNKNOWN_OP", tx);
         }
     }
+    if set_batch.ops.len > 0 {
+        flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
+    }
     return pos, false;
 }
 
@@ -361,7 +420,8 @@ fn parse_resp_frame(rx: const u8[:], pos: i64&, arg_offs: i64[>..]&, arg_lens: i
     return RESP_OK;
 }
 
-// Dispatches pipelined RESP3 commands directly over `GforkKV` (Cold-safe `EXISTS`/`MGET`/`INCR`).
+// Dispatches pipelined RESP3 commands directly over `GforkKV` (Cold-safe `EXISTS`/`MGET`/`INCR`,
+// coalescing consecutive `SET` commands into a single post-`fdatasync` `kv_batch_commit`).
 fn dispatch_resp3_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                               rx: const u8[:], tx: u8[>..]&) -> i64, bool {
     var pos: i64 = 0;
@@ -369,16 +429,31 @@ fn dispatch_resp3_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCor
     var alen: i64[>..] = [];
     var val_tmp: u8[>..] = [];
     var mget_ents: i64[>..] = [];
+    var set_batch = gfork_kv::KvBatch {};
+    var set_rids: u32[>..] = [];
     while pos < rx.len {
         var next_pos = pos;
         let pst = parse_resp_frame(rx, next_pos, aoff, alen);
         if pst == RESP_INCOMPLETE { break; }
         if pst == RESP_INVALID {
+            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, true, tx);
             tx.append("-ERR protocol\r\n");
             return pos, true;
         }
         pos = next_pos;
         let cmd = rx[aoff[0]..aoff[0] + alen[0]];
+        if ascii_eq_ci(cmd, "SET") && aoff.len >= 3 {
+            let k = rx[aoff[1]..aoff[1] + alen[1]];
+            let v = rx[aoff[2]..aoff[2] + alen[2]];
+            if set_batch.ops.len >= gfork_core::WORKER_RING_CAP {
+                flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, true, tx);
+            }
+            gfork_kv::batch_put(set_batch, k, v);
+            continue;
+        }
+        if set_batch.ops.len > 0 {
+            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, true, tx);
+        }
         if ascii_eq_ci(cmd, "PING") {
             tx.append("+PONG\r\n");
         } else if ascii_eq_ci(cmd, "GET") && aoff.len >= 2 {
@@ -393,11 +468,6 @@ fn dispatch_resp3_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCor
                 else if !found { tx.append("_\r\n"); }
                 else { resp_write_bulk(tx, val_tmp[..]); }
             }
-        } else if ascii_eq_ci(cmd, "SET") && aoff.len >= 3 {
-            let k = rx[aoff[1]..aoff[1] + alen[1]];
-            let v = rx[aoff[2]..aoff[2] + alen[2]];
-            let _, ok = gfork_kv::kv_put(kv, core, dev, s, k, v);
-            tx.append(if ok { "+OK\r\n" } else { "-ERR write\r\n" });
         } else if ascii_eq_ci(cmd, "DEL") && aoff.len >= 2 {
             var removed: i64 = 0;
             var io_err = false;
@@ -484,7 +554,25 @@ fn dispatch_resp3_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCor
             tx.append("-ERR unknown command\r\n");
         }
     }
+    if set_batch.ops.len > 0 {
+        flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, true, tx);
+    }
     return pos, false;
+}
+
+// Shared auto-detecting dispatcher (`0x474B` binary vs `*` RESP3) used by both `tcp` & `io_ring`.
+// Returns `(consumed_bytes, close_connection)`.
+fn dispatch_auto_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                             rx: const u8[:], tx: u8[>..]&) -> i64, bool {
+    if rx.len == 0 { return 0, false; }
+    if rx.len == 1 && rx[0] == 0x4B { return 0, false; }
+    if rx.len >= 2 && rx[0] == 0x4B && rx[1] == 0x47 {
+        return dispatch_wire_pipeline(kv, core, dev, s, rx, tx);
+    }
+    if rx[0] == '*' {
+        return dispatch_resp3_pipeline(kv, core, dev, s, rx, tx);
+    }
+    return 0, true;
 }
 
 // Auto-detects binary (`0x474B`) vs RESP3 (`*`) with DoS-bounded RX buffering & 1-byte read handling.
@@ -495,21 +583,8 @@ fn serve_connection<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev
         let n = tcp::recv(conn, rx, 10000);
         if n <= 0 { break; }
         if rx.len > MAX_RX_BUF { break; }
-        if rx.len == 1 && rx[0] == 0x4B { continue; } // Wait for 2nd magic byte (`0x47`)
         tx.clear();
-        var consumed: i64 = 0;
-        var quit = false;
-        if rx.len >= 2 && rx[0] == 0x4B && rx[1] == 0x47 {
-            let c, q = dispatch_wire_pipeline(kv, core, dev, s, rx[..], tx);
-            consumed = c;
-            quit = q;
-        } else if rx.len >= 1 && rx[0] == '*' {
-            let c, q = dispatch_resp3_pipeline(kv, core, dev, s, rx[..], tx);
-            consumed = c;
-            quit = q;
-        } else {
-            break;
-        }
+        let consumed, quit = dispatch_auto_pipeline(kv, core, dev, s, rx[..], tx);
         if tx.len > 0 {
             if !tcp::send(conn, tx[..], 10000) { break; }
         }
