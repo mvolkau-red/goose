@@ -123,9 +123,11 @@ struct TailRecursion {
         if (auto vd = Is<VarDecl>(n); vd && !vd->results && vd->defs.size() == 1 &&
                                       vd->inits.size() == 1)
             bound[vd->defs[0]] = vd->inits[0];
-        if (auto m = Is<MatchExpr>(n))
-            for (auto &arm : m->arms)
+        if (auto m = Is<MatchExpr>(n); m && !m->lowered)
+            for (auto &arm : m->arms) {
                 if (arm.binder) bound[arm.binder] = m->scrutinee;
+                for (auto c : arm.captures) bound[c] = m->scrutinee;
+            }
         RunChildren(n, [&](Node *ch) { CollectBound(ch); });
     }
 
@@ -178,11 +180,13 @@ struct TailRecursion {
     bool Abandons(Node *n, bool breaks = true) {
         if (!n) return false;
         if (auto r = Is<Return>(n); r && r->target == sp->sf) return true;
-        if (breaks && Is<Break>(n)) return true;
+        if (breaks) {
+            if (auto br = Is<Break>(n); br && !br->pm_exit) return true;
+        }
         if (auto fl = Is<ForLoop>(n))
             return Abandons(fl->iter, breaks) || Abandons(fl->body, false);
-        if (Is<EarlyBlock>(n) || Is<While>(n) || Is<LoopExpr>(n))
-            breaks = false;
+        if (auto eb = Is<EarlyBlock>(n); eb && !eb->pm_block) breaks = false;
+        else if (Is<While>(n) || Is<LoopExpr>(n)) breaks = false;
         auto found = false;
         RunChildren(n, [&](Node *ch) { found = found || Abandons(ch, breaks); });
         return found;
@@ -362,11 +366,13 @@ struct TailRecursion {
             return;
         }
         if (auto fi = Is<IfExpr>(n)) {
+            if (fi->lowered) { RwWalk(fi->lowered); return; }
             RwWalk(fi->thenb);
             if (fi->elseb) RwSlot(fi->elseb);
             return;
         }
         if (auto me = Is<MatchExpr>(n)) {
+            if (me->lowered) { RwWalk(me->lowered); return; }
             RwWalk(me->scrutinee);
             for (auto &arm : me->arms) RwSlot(arm.body);
             return;

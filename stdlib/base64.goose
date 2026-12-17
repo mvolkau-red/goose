@@ -16,7 +16,7 @@ let INVALID: u8 = 255;
 // The character of a 6-bit value (RFC 4648, table 1): an offset added to
 // it, chosen by range. Unsigned arithmetic wraps, so negative offsets
 // are written modulo 256.
-fn symbol(b: u8, url: bool = false) -> u8 {
+pure fn symbol(b: u8, url: bool = false) -> u8 {
     var d: u8 = 'A';
     if b >= 26 { d = 'a' - 26; }
     if b >= 52 { d = 252; }             // '0' - 52

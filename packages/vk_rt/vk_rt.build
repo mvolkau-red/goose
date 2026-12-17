@@ -1,0 +1,3 @@
+// Zero-SDK Vulkan Compute API package (runtime LoadLibrary/dlopen of vulkan-1.dll / libvulkan.so.1 / libMoltenVK.dylib).
+c_sources = ["src/vk_rt.c"];
+c_libs_linux = ["dl", "pthread"];

@@ -88,6 +88,13 @@ def check_runtime_io(exe, base, *, jit):
                                        f"{mode}: wanted {want}, got exit {code}:\n{out}{err}")
         if tc.IS_WINDOWS:
             return
+        # A Windows drive under WSL (/mnt/c, drvfs without metadata) keeps no modes: a file
+        # chmod-ed 600 reads back 777, so there is nothing to keep.
+        probe = root / "mode_probe.txt"
+        probe.write_text("")
+        probe.chmod(0o600)
+        if stat.S_IMODE(probe.stat().st_mode) != 0o600:
+            return
         for mode in (0o600, 0o755):
             target = root / f"kept_{mode:o}.txt"
             target.write_text("old")

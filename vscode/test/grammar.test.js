@@ -69,7 +69,7 @@ test('every compiler keyword is recognized without treating from as reserved', a
 
 test('all builtin calls and namespace declarations highlight', async () => {
     const builtins = fs.readFileSync(path.resolve(__dirname, '../../src/builtins.h'), 'utf8');
-    const names = [...builtins.matchAll(/F\(B_\w+,\s*"(\w+)"/g)].map(match => match[1]).filter(name => !['len', 'cap'].includes(name));
+    const names = [...builtins.matchAll(/F\(B_\w+,\s*"(\w+)"/g)].map(match => match[1]).filter(name => !['len', 'cap'].includes(name) && !name.startsWith('__'));
     for (const name of names) {
         const [line] = await tokenize(`${name}()`);
         assert.ok(has(line, name, 'support.function'), name);

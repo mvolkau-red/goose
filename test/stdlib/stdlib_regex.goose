@@ -173,7 +173,7 @@ fn main() {
     show("\\B^", ". x_\n\nb");
     show(" *\\z()+?|\\b ^+", "aA.axx x\n\n.x");
     show("(?-m:\\z^a)?\\A?", " A\nxb \n\nbA");
-    show("(?:)(|([ab])*)${1,}", "A..xx\n.");
+    show("(?:)(|([ab])*)$${1,}", "A..xx\n.");
     show("(?m)$|()(?s:.)b|(?s:.)", "A.b");
 
     // The skip loops: sparse matches in long texts, counted against a plain

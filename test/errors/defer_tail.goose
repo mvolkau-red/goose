@@ -1,4 +1,4 @@
-// error: ';' expected after expression, found '}'
+// error: ';' expected after expression, found 'print'
 fn main() {
-    defer print("no")
+    defer print("no") print("two");
 }

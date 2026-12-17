@@ -8,7 +8,9 @@ submodule and an abandoned checkout. A .. in a repository's path stays in the
 cache's pkg/."""
 import os
 import shutil
+import tempfile
 import subprocess
+import time
 from pathlib import Path
 
 import toolchain as tc
@@ -36,7 +38,12 @@ def check_git_packages(exe, base, *, jit):
                 pass
         shutil.rmtree(path)
 
-    base = (Path(base) / "git-packages").resolve()
+    # Git and lock-file traffic on a Windows drive under WSL (/mnt/c) runs ~30x slower than on
+    # local storage (303 s vs 10 s for this check), so the repositories and the package cache
+    # live in a fixed temp directory, cleaned at the start of each run.
+    local = Path(tempfile.gettempdir()) / f"goose-git-packages-{os.getuid() if hasattr(os, 'getuid') else 0}"
+    home = str(local / "home")
+    base = local / "git-packages"
     rmtree(base)
     # What an earlier run left in the cache, so that this one fetches.
     for cached in (Path(home) / "pkg").glob("gitpkg-*"):
@@ -103,7 +110,7 @@ def check_git_packages(exe, base, *, jit):
 
     # These repositories and their submodule are local; allow Git's file
     # transport only in these test processes, without changing user config.
-    env = dict(os.environ, GIT_ALLOW_PROTOCOL="file")
+    env = dict(os.environ, GIT_ALLOW_PROTOCOL="file", GOOSE_HOME=home)
 
     def goose(*args):
         r = subprocess.run([exe, *args], cwd=base, env=env, capture_output=True, timeout=60)
@@ -214,6 +221,52 @@ def check_git_packages(exe, base, *, jit):
     if "updating the package gitpkg" not in err:
         raise RuntimeError(f"goose fetch --update did not report the update:\n{out}{err}")
     expect(use_tag, "6")
+
+    # A build without --update, run while another process updates the package, uses the checkout
+    # it had, whole: the update is not in place. A post-checkout hook holds the update (in the
+    # old checkout, and in the new one's clone) until the test lets it go.
+    entry(7)
+    run_git("commit", "-q", "-am", "three")
+    run_git("tag", "-f", "v1", "HEAD")
+    run_git("fetch", "-q", "--tags", "--force", str(work), cwd=bare)
+    started, release = base / "hook-started", base / "hook-release"
+    template = base / "git-template"
+    hook = (f"#!/bin/sh\ntouch '{started.as_posix()}'\nn=0\n"
+            f"while [ ! -e '{release.as_posix()}' ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done\n")
+    (template / "hooks").mkdir(parents=True)
+    hooks = [template / "hooks" / "post-checkout", caches[0] / ".git" / "hooks" / "post-checkout"]
+    for h in hooks:
+        tc.write_text(h, hook)
+        h.chmod(0o755)
+    updater = subprocess.Popen([exe, "fetch", "--update", use_tag], cwd=base,
+                               env=dict(env, GIT_TEMPLATE_DIR=str(template)),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        for _ in range(300):
+            if started.exists() or updater.poll() is not None:
+                break
+            time.sleep(0.1)
+        if not started.exists():
+            raise RuntimeError("the update did not reach the checkout hook:\n" +
+                               tc.decode(updater.communicate(timeout=60)[0]))
+        reader = subprocess.run([exe, "run" if jit else "check", use_tag], cwd=base, env=env,
+                                capture_output=True, timeout=60)
+        out, err = tc.decode(reader.stdout), tc.decode(reader.stderr)
+        if reader.returncode != 0 or (jit and out.strip() != "6"):
+            raise RuntimeError("a build while the package was updating did not use the checkout "
+                               f"it had (exit {reader.returncode}):\n{out}{err}")
+        tc.write_text(release, "")
+        output = tc.decode(updater.communicate(timeout=60)[0])
+        if updater.returncode != 0:
+            raise RuntimeError(f"the held update (exit {updater.returncode}):\n{output}")
+    finally:
+        tc.write_text(release, "")
+        if updater.poll() is None:
+            updater.kill()
+            updater.communicate()
+        for h in hooks:
+            h.unlink(missing_ok=True)
+    expect(use_tag, "7")
 
     # A fetched package's deprecated calls are its authors' to change; a
     # pinned version builds without warnings the importing program cannot fix.

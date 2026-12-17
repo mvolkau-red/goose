@@ -1,0 +1,97 @@
+// Stage 36B: Zero-overhead Compressed Sparse Row (CSR) arenas (`CsrBytes` & `CsrSlice<T>`).
+//
+// Stores variable-length byte slices or typed rows in two flat contiguous buffers:
+//   - `#mono offs: u32[>..] = [0]` (monotone non-decreasing prefix offsets; `offs.len == rows + 1`)
+//   - `data: u8[>..]` / `T[>..]`   (packed flat payload, 0 per-row heap allocations)
+//
+// `CsrBytes` matches Apache Arrow Utf8/Binary IPC layout directly (`offs_bytes`/`data_bytes`).
+namespace csr;
+
+root struct CsrBytes {
+    #mono sealed offs: u32[>..] = [0],
+    data:              u8[>..]  = [],
+}
+
+fn csr_clear(c: CsrBytes&) {
+    c.offs.clear();
+    c.offs.push(0);
+    c.data.clear();
+}
+
+fn csr_init(c: CsrBytes&) {
+    csr_clear(c);
+}
+
+pure fn csr_len(c: const CsrBytes&) -> i64 {
+    return if c.offs.len > 0 { c.offs.len - 1 } else { 0 };
+}
+
+fn csr_push(c: CsrBytes&, s: const u8[:]) -> i64 {
+    if c.offs.len == 0 { c.offs.push(0); }
+    let idx = c.offs.len - 1;
+    c.data.append(s);
+    assert(c.data.len <= 0xFFFFFFFF);
+    c.offs.push(c.data.len as! u32);
+    return idx;
+}
+
+pure fn csr_get(c: const CsrBytes&, i: i64) -> const u8[:] {
+    assert(i >= 0 && i < c.offs.len - 1);
+    let lo = c.offs[i] as i64;
+    let hi = c.offs[i + 1] as i64;
+    assert(hi <= c.data.len);
+    return c.data[lo..hi];
+}
+
+pure fn csr_offs_bytes(c: const CsrBytes&) -> const u8[:] {
+    return bytes_of(c.offs[..]);
+}
+
+pure fn csr_data_bytes(c: const CsrBytes&) -> const u8[:] {
+    return c.data[..];
+}
+
+// Generic typed CSR container (e.g. CSR adjacency lists, ragged rows, multi-value maps).
+root struct CsrSlice<T> {
+    #mono sealed offs: u32[>..] = [0],
+    data:              T[>..]   = [],
+}
+
+fn slice_clear<T>(c: CsrSlice<T>&) {
+    c.offs.clear();
+    c.offs.push(0);
+    c.data.clear();
+}
+
+pure fn slice_len<T>(c: const CsrSlice<T>&) -> i64 {
+    return if c.offs.len > 0 { c.offs.len - 1 } else { 0 };
+}
+
+fn slice_push<T>(c: CsrSlice<T>&, xs: const T[:]) -> i64 {
+    if c.offs.len == 0 { c.offs.push(0); }
+    let idx = c.offs.len - 1;
+    c.data.append(xs);
+    assert(c.data.len <= 0xFFFFFFFF);
+    c.offs.push(c.data.len as! u32);
+    return idx;
+}
+
+fn slice_push_elem<T>(c: CsrSlice<T>&, x: T) {
+    c.data.push(x);
+}
+
+fn slice_end_row<T>(c: CsrSlice<T>&) -> i64 {
+    if c.offs.len == 0 { c.offs.push(0); }
+    let idx = c.offs.len - 1;
+    assert(c.data.len <= 0xFFFFFFFF);
+    c.offs.push(c.data.len as! u32);
+    return idx;
+}
+
+pure fn slice_get<T>(c: const CsrSlice<T>&, i: i64) -> const T[:] {
+    assert(i >= 0 && i < c.offs.len - 1);
+    let lo = c.offs[i] as i64;
+    let hi = c.offs[i + 1] as i64;
+    assert(hi <= c.data.len);
+    return c.data[lo..hi];
+}

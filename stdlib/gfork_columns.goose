@@ -1,0 +1,1655 @@
+// GforkColumns — Zero-SQL In-Process Columnar Analytical Engine (Phase 35 / Stage 35A).
+// Flat-slab `root struct Table` with immutable 2,048-row row-groups (0 per-chunk heap allocs),
+// 128B-aligned `soa struct` morsels, NaN-safe totalOrder zone maps with -0.0 == +0.0
+// canonicalization, FOR+BitPack / Hybrid RLE / Adaptive Bounded Streaming Dict
+// (1-entry MRU, max_str_len=32, max_cap=4096, max_probe=16 -> RAW_VARLEN bailout) / Zstd
+// codecs, Tier B AVX2/SWAR predicate filters + zero-pext compaction, and par-for morsel
+// aggregations, GroupBy, hash joins, and SIMD OrderBy/TopK.
+import std;
+import binary;
+import vsimd;
+import sort_simd;
+import search;
+import regex;
+
+namespace gfork_columns;
+
+const RG_ROWS: i64 = 2048;
+const RG_WORDS: i64 = 32; // 2048 / 64
+
+// Adaptive Bounded Streaming Dict caps (SepStringHashPool-inspired DoS/OOM bounds).
+const DICT_MAX_STR_LEN: i64 = 32;
+const DICT_MAX_CAP: i64 = 4096;
+const DICT_MAX_PROBE: i64 = 16;
+const DICT_SLOTS: i64 = 8192; // 2x DICT_MAX_CAP => <=50% load factor
+
+enum ColType { I32, I64, U32, U64, F32, F64, Bool, Str, Dec128 }
+enum Codec { Plain, ForBitpack, Rle, Dict, RawVarlen, Zstd }
+
+// ---- NaN-safe totalOrder & SQL -0.0 == +0.0 Canonicalization ----
+pure fn i32_to_sortable_u64(x: i32) -> u64 {
+    return (x as! u32) ^ 0x80000000;
+}
+pure fn i64_to_sortable_u64(x: i64) -> u64 {
+    return (x as! u64) ^ 0x8000000000000000;
+}
+pure fn canon_f32(x: f32) -> f32 {
+    return if x == 0.0 { 0.0 } else { x };
+}
+pure fn canon_f64(x: f64) -> f64 {
+    return if x == 0.0 { 0.0 } else { x };
+}
+pure fn f32_to_zone_u64(x: f32) -> u64 {
+    return f32_to_sortable_u32(canon_f32(x));
+}
+pure fn f64_to_zone_u64(x: f64) -> u64 {
+    return f64_to_sortable_u64(canon_f64(x));
+}
+
+// Per-column zone map over a 2,048-row immutable row-group.
+struct ZoneMap {
+    min_u64:        u64  = ~0 as u64,
+    max_u64:        u64  = 0,
+    null_count:     i64  = 0,
+    non_null_count: i64  = 0,
+    has_nan:        bool = false,
+}
+
+inline fn zone_update(z: ZoneMap&, key: u64) {
+    if z.non_null_count == 0 {
+        z.min_u64 = key;
+        z.max_u64 = key;
+    } else {
+        if key < z.min_u64 { z.min_u64 = key; }
+        if key > z.max_u64 { z.max_u64 = key; }
+    }
+    z.non_null_count += 1;
+}
+
+pure fn zone_may_match_eq(z: const ZoneMap&, key: u64) -> bool {
+    return z.non_null_count > 0 && key >= z.min_u64 && key <= z.max_u64;
+}
+pure fn zone_may_match_gt(z: const ZoneMap&, key: u64) -> bool {
+    return z.non_null_count > 0 && z.max_u64 > key;
+}
+pure fn zone_may_match_ge(z: const ZoneMap&, key: u64) -> bool {
+    return z.non_null_count > 0 && z.max_u64 >= key;
+}
+pure fn zone_may_match_lt(z: const ZoneMap&, key: u64) -> bool {
+    return z.non_null_count > 0 && z.min_u64 < key;
+}
+pure fn zone_may_match_le(z: const ZoneMap&, key: u64) -> bool {
+    return z.non_null_count > 0 && z.min_u64 <= key;
+}
+pure fn zone_may_match_between(z: const ZoneMap&, lo: u64, hi: u64) -> bool {
+    return z.non_null_count > 0 && lo <= hi && z.max_u64 >= lo && z.min_u64 <= hi;
+}
+
+// ---- Stack-Resident 2,048-Row Selection Bitmask (256 B, 0 heap allocs) ----
+struct SelMask {
+    len:   i64     = 0,
+    words: u64[32] = [0; 32],
+}
+
+inline fn sel_all(n: i64) -> SelMask {
+    assert(n >= 0 && n <= RG_ROWS);
+    var m = SelMask { len: n, words: [0; 32] };
+    let full = n >> 6;
+    for w in 0..full { m.words[w] = ~0 as u64; }
+    let rem = n & 63;
+    if rem > 0 { m.words[full] = ((1 as u64) << (rem as! u64)) - 1; }
+    return m;
+}
+
+inline fn sel_and(a: const SelMask&, b: const SelMask&) -> SelMask {
+    let n = if a.len < b.len { a.len } else { b.len };
+    var out = SelMask { len: n, words: [0; 32] };
+    let nw = (n + 63) >> 6;
+    for w in 0..nw { out.words[w] = a.words[w] & b.words[w]; }
+    return out;
+}
+
+inline fn sel_or(a: const SelMask&, b: const SelMask&) -> SelMask {
+    let n = if a.len < b.len { a.len } else { b.len };
+    var out = SelMask { len: n, words: [0; 32] };
+    let nw = (n + 63) >> 6;
+    for w in 0..nw { out.words[w] = a.words[w] | b.words[w]; }
+    let rem = n & 63;
+    if rem > 0 { out.words[nw - 1] &= ((1 as u64) << (rem as! u64)) - 1; }
+    return out;
+}
+
+inline fn sel_count(m: const SelMask&) -> i64 {
+    let nw = (m.len + 63) >> 6;
+    var c: i64 = 0;
+    for w in 0..nw { c += popcount(m.words[w]); }
+    return c;
+}
+
+inline fn sel_get(m: const SelMask&, idx: i64) -> bool {
+    if idx < 0 || idx >= m.len { return false; }
+    return ((m.words[idx >> 6] >> ((idx & 63) as! u64)) & 1) != 0;
+}
+
+// Expands SelMask into row indices using shared Tier B `vsimd::mask_to_indices_u32`.
+simd fn sel_to_indices(m: const SelMask&, out: u32[:]) -> i64
+requires out.len >= RG_ROWS {
+    assert(out.len >= m.len);
+    let nw = (m.len + 63) >> 6;
+    var n: i64 = 0;
+    var tmp: u32[64] = [0; 64];
+    for w in 0..nw {
+        let word = m.words[w];
+        if word != 0 {
+            let k = vsimd::mask_to_indices_u32(word, (w << 6) as! u32, tmp[..]);
+            for j in 0..k { out[n + j] = tmp[j]; }
+            n += k;
+        }
+    }
+    return n;
+}
+
+// ---- Adaptive Bounded Streaming Dict Intern Pool ----
+root struct DictPool {
+    dict_offs:  u32[>..] = [],
+    dict_data:  u8[>..]  = [],
+    slots_hash: u64[>..] = [],
+    slots_code: i32[>..] = [],
+    dict_count: i64      = 0,
+    last_code:  i32      = -1,
+    last_off:   u32      = 0,
+    last_len:   u32      = 0,
+    bailed:     bool     = false,
+}
+
+fn dict_pool_init(p: DictPool&) {
+    p.dict_offs.clear();
+    p.dict_data.clear();
+    p.dict_offs.push(0);
+    p.slots_hash.clear();
+    p.slots_code.clear();
+    p.slots_hash.resize(DICT_SLOTS, 0);
+    p.slots_code.resize(DICT_SLOTS, -1);
+    p.dict_count = 0;
+    p.last_code = -1;
+    p.last_off = 0;
+    p.last_len = 0;
+    p.bailed = false;
+}
+
+inline fn dict_hash_bytes(s: const u8[:]) -> u64 {
+    var h: u64 = 0xCBF29CE484222325 ^ (s.len as! u64);
+    for b in s {
+        h ^= b;
+        h *= 0x100000001B3;
+    }
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCD;
+    h ^= h >> 33;
+    return h | 1;
+}
+
+inline fn dict_eq(data: const u8[:], off: u32, slen: u32, s: const u8[:]) -> bool {
+    if slen != s.len { return false; }
+    let o: i64 = off;
+    for i in 0..s.len {
+        if data[o + i] != s[i] { return false; }
+    }
+    return true;
+}
+
+// Interns `s` into bounded `DictPool`, returning code >= 0 or -1 on bailout to RAW_VARLEN.
+fn dict_intern(p: DictPool&, s: const u8[:]) -> i32 {
+    if p.bailed { return -1; }
+    if s.len > DICT_MAX_STR_LEN { p.bailed = true; return -1; }
+    if p.last_code >= 0 && dict_eq(p.dict_data[..], p.last_off, p.last_len, s) {
+        return p.last_code;
+    }
+    let h = dict_hash_bytes(s);
+    let mask = (DICT_SLOTS - 1) as! u64;
+    var slot = (h & mask) as! i64;
+    for _ in 0..DICT_MAX_PROBE {
+        let sh = p.slots_hash[slot];
+        if sh == 0 {
+            if p.dict_count >= DICT_MAX_CAP { p.bailed = true; return -1; }
+            let code = p.dict_count as! i32;
+            let off = p.dict_data.len as! u32;
+            for b in s { p.dict_data.push(b); }
+            p.dict_offs.push(p.dict_data.len as! u32);
+            p.dict_count += 1;
+            p.slots_hash[slot] = h;
+            p.slots_code[slot] = code;
+            p.last_code = code;
+            p.last_off = off;
+            p.last_len = s.len as! u32;
+            return code;
+        }
+        if sh == h {
+            let code = p.slots_code[slot];
+            let off = p.dict_offs[code as i64];
+            let slen = p.dict_offs[(code as i64) + 1] - off;
+            if dict_eq(p.dict_data[..], off, slen, s) {
+                p.last_code = code;
+                p.last_off = off;
+                p.last_len = slen;
+                return code;
+            }
+        }
+        slot = (slot + 1) & (DICT_SLOTS - 1);
+    }
+    p.bailed = true;
+    return -1;
+}
+
+// ---- Bit-Width, BitPacking (FOR + BitPack) & Parquet-Compatible Hybrid RLE/BitPack ----
+pure fn bit_width_u64(v: u64) -> i64 {
+    if v == 0 { return 0; }
+    return 64 - clz(v);
+}
+
+inline fn put_uleb128(out: u8[>..]&, v0: u64) {
+    var v = v0;
+    loop {
+        var b = (v & 0x7F) as! u8;
+        v >>= 7;
+        if v != 0 { b |= 0x80; }
+        out.push(b);
+        if v == 0 { break; }
+    }
+}
+
+inline fn read_uleb128(buf: const u8[:], pos: i64&) -> u64, bool {
+    if pos < 0 { return 0, false; }
+    var out: u64 = 0;
+    var shift: u64 = 0;
+    while pos < buf.len && shift < 64 {
+        let b = buf[pos];
+        pos += 1;
+        if shift == 63 && b > 1 { return 0, false; }
+        out |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 { return out, true; }
+        shift += 7;
+    }
+    return 0, false;
+}
+
+simd fn bitpack_u32(vals: const u32[:], bw: i64, out: u8[>..]&) {
+    assert(bw >= 0 && bw <= 32);
+    if bw == 0 || vals.len == 0 { return; }
+    let n = vals.len;
+    var i: i64 = 0;
+    if bw == 8 {
+        while i + 8 <= n {
+            var w: u64 = 0;
+            for k in 0..8 { w |= ((vals[i + k] & 0xFF) as u64) << ((k * 8) as! u64); }
+            binary::write_u64le(out, w);
+            i += 8;
+        }
+    } else if bw == 4 {
+        while i + 16 <= n {
+            var lo: u64 = 0;
+            var hi: u64 = 0;
+            for k in 0..8 {
+                lo |= ((vals[i + k] & 0xF) as u64) << ((k * 4) as! u64);
+                hi |= ((vals[i + 8 + k] & 0xF) as u64) << ((k * 4) as! u64);
+            }
+            binary::write_u64le(out, lo | (hi << 32));
+            i += 16;
+        }
+    } else if bw == 1 {
+        while i + 64 <= n {
+            var w: u64 = 0;
+            for k in 0..64 { w |= ((vals[i + k] & 1) as u64) << (k as! u64); }
+            binary::write_u64le(out, w);
+            i += 64;
+        }
+    }
+    var acc: u64 = 0;
+    var bits: i64 = 0;
+    let mask: u64 = if bw == 32 { 0xFFFFFFFF } else { ((1 as u64) << (bw as! u64)) - 1 };
+    while i < n {
+        let v64: u64 = vals[i];
+        acc |= (v64 & mask) << (bits as! u64);
+        bits += bw;
+        while bits >= 8 {
+            out.push((acc & 0xFF) as! u8);
+            acc >>= 8;
+            bits -= 8;
+        }
+        i += 1;
+    }
+    if bits > 0 { out.push((acc & 0xFF) as! u8); }
+}
+
+simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32[:]) -> bool {
+    if bw < 0 || bw > 32 || count < 0 || count > dst.len || pos < 0 || pos > src.len { return false; }
+    if bw == 0 {
+        for i in 0..count { dst[i] = 0; }
+        return true;
+    }
+    let need_bytes = (count >> 3) * bw + (((count & 7) * bw + 7) >> 3);
+    if need_bytes > src.len - pos { return false; }
+    let end_pos = pos + need_bytes;
+    var i: i64 = 0;
+    if bw == 1 {
+        while i + 64 <= count {
+            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
+            let w = load_le64(src, pos);
+            pos += 8;
+            for k in 0..64 { dst[i + k] = ((w >> (k as! u64)) & 1) as! u32; }
+            i += 64;
+        }
+    } else if bw == 2 {
+        while i + 32 <= count {
+            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
+            let w = load_le64(src, pos);
+            pos += 8;
+            for k in 0..32 { dst[i + k] = ((w >> ((k * 2) as! u64)) & 3) as! u32; }
+            i += 32;
+        }
+    } else if bw == 4 {
+        // Zero-`pext` nibble unpack (avoids 18-cycle AMD Zen PEXT microcode stall).
+        while i + 16 <= count {
+            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
+            let w = load_le64(src, pos);
+            pos += 8;
+            for k in 0..16 { dst[i + k] = ((w >> ((k * 4) as! u64)) & 0xF) as! u32; }
+            i += 16;
+        }
+    } else if bw == 8 {
+        while i + 8 <= count {
+            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
+            let w = load_le64(src, pos);
+            pos += 8;
+            for k in 0..8 { dst[i + k] = ((w >> ((k * 8) as! u64)) & 0xFF) as! u32; }
+            i += 8;
+        }
+    } else if bw == 16 {
+        while i + 4 <= count {
+            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
+            let w = load_le64(src, pos);
+            pos += 8;
+            for k in 0..4 { dst[i + k] = ((w >> ((k * 16) as! u64)) & 0xFFFF) as! u32; }
+            i += 4;
+        }
+    } else if bw == 32 {
+        while i + 2 <= count {
+            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
+            let w = load_le64(src, pos);
+            pos += 8;
+            dst[i]     = (w & 0xFFFFFFFF) as! u32;
+            dst[i + 1] = (w >> 32) as! u32;
+            i += 2;
+        }
+    }
+    var acc: u64 = 0;
+    var bits: i64 = 0;
+    let mask: u64 = if bw == 32 { 0xFFFFFFFF } else { ((1 as u64) << (bw as! u64)) - 1 };
+    while i < count {
+        while bits < bw {
+            if pos >= end_pos { return false; }
+            acc |= (src[pos] as u64) << (bits as! u64);
+            pos += 1;
+            bits += 8;
+        }
+        dst[i] = (acc & mask) as! u32;
+        acc >>= (bw as! u64);
+        bits -= bw;
+        i += 1;
+    }
+    pos = end_pos;
+    return true;
+}
+
+simd fn encode_for_u32(vals: const u32[:], out: u8[>..]&) {
+    let n = vals.len;
+    binary::write_u32le(out, n as! u32);
+    if n == 0 { binary::write_u32le(out, 0); out.push(0); return; }
+    var lo = vals[0];
+    var hi = vals[0];
+    for v in vals {
+        if v < lo { lo = v; }
+        if v > hi { hi = v; }
+    }
+    let bw = bit_width_u64(hi - lo);
+    binary::write_u32le(out, lo);
+    out.push(bw as! u8);
+    if bw == 0 { return; }
+    var deltas: u32[>..] = [];
+    deltas.resize(n, 0);
+    let vbase = vsimd::splat_u32x8(lo);
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let v = vsimd::load_u32x8(vals, i) - vbase;
+        vsimd::store_u32x8(deltas[..], i, v);
+        i += 8;
+    }
+    while i < n { deltas[i] = vals[i] - lo; i += 1; }
+    bitpack_u32(deltas[..], bw, out);
+}
+
+simd fn decode_for_u32(src: const u8[:], out: u32[>..]&, max_n: i64 = 67108864) -> bool {
+    if src.len < 9 { return false; }
+    let n = binary::u32le(src, 0) as i64;
+    let base = binary::u32le(src, 4);
+    let bw = src[8] as i64;
+    if bw < 0 || bw > 32 || n < 0 || n > max_n { return false; }
+    if bw > 0 && ((n * bw + 7) >> 3) > src.len - 9 { return false; }
+    out.resize(n, 0);
+    if n == 0 { return true; }
+    if bw == 0 {
+        for i in 0..n { out[i] = base; }
+        return true;
+    }
+    var pos: i64 = 9;
+    if !bitunpack_u32(src, pos, n, bw, out[..]) { return false; }
+    let vbase = vsimd::splat_u32x8(base);
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let v = vsimd::load_u32x8(out[..], i) + vbase;
+        vsimd::store_u32x8(out[..], i, v);
+        i += 8;
+    }
+    while i < n { out[i] += base; i += 1; }
+    return true;
+}
+
+fn encode_rle_hybrid(vals: const u32[:], bw: i64, out: u8[>..]&) {
+    assert(bw >= 0 && bw <= 32);
+    let n = vals.len;
+    if n == 0 { return; }
+    let val_bytes = (bw + 7) >> 3;
+    var i: i64 = 0;
+    while i < n {
+        let v = vals[i];
+        var run: i64 = 1;
+        while i + run < n && vals[i + run] == v { run += 1; }
+        if run >= 8 || bw == 0 {
+            put_uleb128(out, (run as! u64) << 1);
+            for b in 0..val_bytes { out.push(((v >> ((b * 8) as! u32)) & 0xFF) as! u8); }
+            i += run;
+        } else {
+            let start = i;
+            var lit: i64 = 0;
+            while i < n && lit < 512 {
+                let cv = vals[i];
+                var r: i64 = 1;
+                while i + r < n && vals[i + r] == cv && r < 8 { r += 1; }
+                if r >= 8 && (lit & 7) == 0 && lit > 0 { break; }
+                i += 1;
+                lit += 1;
+            }
+            let groups = (lit + 7) >> 3;
+            put_uleb128(out, ((groups as! u64) << 1) | 1);
+            var padded: u32[>..] = [];
+            padded.resize(groups * 8, 0);
+            for k in 0..lit { padded[k] = vals[start + k]; }
+            bitpack_u32(padded[..], bw, out);
+        }
+    }
+}
+
+fn decode_rle_hybrid(src: const u8[:], bw: i64, count: i64, out: u32[:]) -> bool {
+    if bw < 0 || bw > 32 || count < 0 || count > out.len { return false; }
+    let val_bytes = (bw + 7) >> 3;
+    var pos: i64 = 0;
+    var written: i64 = 0;
+    while written < count {
+        let h, ok = read_uleb128(src, pos);
+        if !ok { return false; }
+        if (h & 1) == 0 {
+            let run = (h >> 1) as! i64;
+            if run <= 0 || val_bytes > src.len - pos { return false; }
+            var v: u32 = 0;
+            for b in 0..val_bytes {
+                v |= (src[pos + b] as u32) << ((b * 8) as! u32);
+            }
+            pos += val_bytes;
+            let rem = count - written;
+            let take = if run < rem { run } else { rem };
+            for k in 0..take { out[written + k] = v; }
+            written += take;
+        } else {
+            let groups = (h >> 1) as! i64;
+            if groups <= 0 || groups > 8192 { return false; }
+            let need_bytes = groups * bw;
+            if need_bytes > src.len - pos { return false; }
+            let total_vals = groups * 8;
+            let rem = count - written;
+            if total_vals <= rem {
+                if !bitunpack_u32(src, pos, total_vals, bw, out[written..written + total_vals]) { return false; }
+                written += total_vals;
+            } else {
+                let full_groups = rem >> 3;
+                let full = full_groups << 3;
+                if full > 0 {
+                    if !bitunpack_u32(src, pos, full, bw, out[written..written + full]) { return false; }
+                    written += full;
+                }
+                let left_rem = count - written;
+                if left_rem > 0 {
+                    var tail8: u32[8] = [0; 8];
+                    if !bitunpack_u32(src, pos, 8, bw, tail8[..]) { return false; }
+                    for k in 0..left_rem { out[written + k] = tail8[k]; }
+                    written += left_rem;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// ---- Flat-Slab Columnar Storage (`root struct Table`, 0 per-chunk heap allocs) ----
+struct ColSpec {
+    col_type: ColType = ColType.I64,
+    nullable: bool    = false,
+    name_off: i64     = 0,
+    name_len: i64     = 0,
+}
+
+struct ChunkMeta {
+    col_type:   ColType = ColType.I64,
+    codec:      Codec   = Codec.Plain,
+    len:        i64     = 0,
+    off:        i64     = 0, // start index into typed slab (or u32s for Dict codes, str_offs for RawVarlen)
+    dict_off:   i64     = 0, // start index into dict_offs (has dict_count + 1 entries)
+    dict_count: i64     = 0,
+    str_base:   i64     = 0, // base offset into str_data or dict_data
+    valid_off:  i64     = -1, // -1 if non-null; else start index in tbl.valid_words
+    has_null:   bool    = false,
+    zone:       ZoneMap = ZoneMap {},
+}
+
+root struct Table {
+    schema:      ColSpec[>..]   = [],
+    name_pool:   u8[>..]        = [],
+    rg_rows:     i64[>..]       = [],
+    chunks:      ChunkMeta[>..] = [], // flat [rg_i * schema.len + ci]
+    valid_words: u64[>..]       = [], // 32 u64 words per nullable chunk (0 bytes for non-null!)
+    total_rows:  i64            = 0,
+    // Contiguous typed slabs (zero nested heap allocations)
+    i32s:       i32[>..]       = [],
+    i64s:       i64[>..]       = [],
+    u32s:       u32[>..]       = [],
+    u64s:       u64[>..]       = [],
+    f32s:       f32[>..]       = [],
+    f64s:       f64[>..]       = [],
+    bools:      u8[>..]        = [],
+    decs:       U128[>..]      = [],
+    str_offs:   u32[>..]       = [],
+    str_data:   u8[>..]        = [],
+    dict_offs:  u32[>..]       = [],
+    dict_data:  u8[>..]        = [],
+}
+
+fn table_reset(tbl: Table&) {
+    tbl.schema.clear();
+    tbl.name_pool.clear();
+    tbl.rg_rows.clear();
+    tbl.chunks.clear();
+    tbl.valid_words.clear();
+    tbl.total_rows = 0;
+    tbl.i32s.clear();
+    tbl.i64s.clear();
+    tbl.u32s.clear();
+    tbl.u64s.clear();
+    tbl.f32s.clear();
+    tbl.f64s.clear();
+    tbl.bools.clear();
+    tbl.decs.clear();
+    tbl.str_offs.clear();
+    tbl.str_data.clear();
+    tbl.dict_offs.clear();
+    tbl.dict_data.clear();
+}
+
+fn table_add_col(tbl: Table&, name: const u8[:], col_type: ColType, nullable: bool = false) {
+    let off = tbl.name_pool.len;
+    for b in name { tbl.name_pool.push(b); }
+    tbl.schema.push(ColSpec {
+        col_type: col_type,
+        nullable: nullable,
+        name_off: off,
+        name_len: name.len,
+    });
+}
+
+inline fn col_name(tbl: const Table&, ci: i64) -> const u8[:] {
+    let sp = tbl.schema[ci];
+    return tbl.name_pool[sp.name_off..sp.name_off + sp.name_len];
+}
+
+inline fn chunk_at(tbl: const Table&, rg_i: i64, ci: i64) -> const ChunkMeta& {
+    return tbl.chunks[rg_i * tbl.schema.len + ci];
+}
+
+pure fn valid_at(vwords: const u64[:], voff: i64, row: i64) -> bool {
+    if voff < 0 { return true; }
+    return ((vwords[voff + (row >> 6)] >> ((row & 63) as! u64)) & 1) != 0;
+}
+
+inline fn chunk_is_valid(tbl: const Table&, cm: const ChunkMeta&, row: i64) -> bool {
+    return valid_at(tbl.valid_words[..], cm.valid_off, row);
+}
+
+inline fn str_get(tbl: const Table&, cm: const ChunkMeta&, row: i64) -> const u8[:] {
+    if cm.codec == Codec.Dict {
+        let code: i64 = tbl.u32s[cm.off + row];
+        let s = cm.str_base + tbl.dict_offs[cm.dict_off + code];
+        let e = cm.str_base + tbl.dict_offs[cm.dict_off + code + 1];
+        return tbl.dict_data[s..e];
+    }
+    let s = cm.str_base + tbl.str_offs[cm.off + row];
+    let e = cm.str_base + tbl.str_offs[cm.off + row + 1];
+    return tbl.str_data[s..e];
+}
+
+inline fn dict_entry(tbl: const Table&, cm: const ChunkMeta&, code: i64) -> const u8[:] {
+    let s = cm.str_base + tbl.dict_offs[cm.dict_off + code];
+    let e = cm.str_base + tbl.dict_offs[cm.dict_off + code + 1];
+    return tbl.dict_data[s..e];
+}
+
+fn init_chunk_meta(tbl: Table&, ct: ColType, n: i64, valid_mask: const u64[:], has_null: bool) -> ChunkMeta {
+    assert(n >= 0 && n <= RG_ROWS);
+    var cm = ChunkMeta { col_type: ct, codec: Codec.Plain, len: n, valid_off: -1, has_null: has_null };
+    if has_null {
+        cm.valid_off = tbl.valid_words.len;
+        let nw = (n + 63) >> 6;
+        for w in 0..nw { tbl.valid_words.push(if w < valid_mask.len { valid_mask[w] } else { 0 }); }
+    }
+    return cm;
+}
+
+fn push_rg_header(tbl: Table&, num_rows: i64) {
+    assert(num_rows >= 0 && num_rows <= RG_ROWS);
+    tbl.rg_rows.push(num_rows);
+    tbl.total_rows += num_rows;
+}
+
+// ---- Chunk Appenders (compute NaN-safe totalOrder zone maps once at ingest) ----
+fn append_i32_chunk(tbl: Table&, vals: const i32[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.I32, vals.len, valid_mask, has_null);
+    cm.off = tbl.i32s.len;
+    for i in 0..vals.len {
+        tbl.i32s.push(vals[i]);
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, i32_to_sortable_u64(vals[i])); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn append_u32_chunk(tbl: Table&, vals: const u32[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.U32, vals.len, valid_mask, has_null);
+    cm.off = tbl.u32s.len;
+    for i in 0..vals.len {
+        tbl.u32s.push(vals[i]);
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, vals[i]); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn append_i64_chunk(tbl: Table&, vals: const i64[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.I64, vals.len, valid_mask, has_null);
+    cm.off = tbl.i64s.len;
+    for i in 0..vals.len {
+        tbl.i64s.push(vals[i]);
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, i64_to_sortable_u64(vals[i])); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn append_u64_chunk(tbl: Table&, vals: const u64[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.U64, vals.len, valid_mask, has_null);
+    cm.off = tbl.u64s.len;
+    for i in 0..vals.len {
+        tbl.u64s.push(vals[i]);
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, vals[i]); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn append_f32_chunk(tbl: Table&, vals: const f32[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.F32, vals.len, valid_mask, has_null);
+    cm.off = tbl.f32s.len;
+    for i in 0..vals.len {
+        let x = vals[i];
+        tbl.f32s.push(x);
+        if !chunk_is_valid(tbl, cm, i) { cm.zone.null_count += 1; }
+        else if x != x { cm.zone.has_nan = true; }
+        else { zone_update(cm.zone, f32_to_zone_u64(x)); }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn append_f64_chunk(tbl: Table&, vals: const f64[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.F64, vals.len, valid_mask, has_null);
+    cm.off = tbl.f64s.len;
+    for i in 0..vals.len {
+        let x = vals[i];
+        tbl.f64s.push(x);
+        if !chunk_is_valid(tbl, cm, i) { cm.zone.null_count += 1; }
+        else if x != x { cm.zone.has_nan = true; }
+        else { zone_update(cm.zone, f64_to_zone_u64(x)); }
+    }
+    tbl.chunks.push(cm);
+}
+
+// 1-copy Little-Endian raw-buffer chunk appenders (eliminates intermediate typed arrays on Arrow IPC ingest).
+fn append_i32_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 4 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.I32, n, valid_mask, has_null);
+    let base = tbl.i32s.len;
+    cm.off = base;
+    tbl.i32s.resize(base + n, 0);
+    for i in 0..n {
+        let v = load_le32(raw, i * 4) as! i32;
+        tbl.i32s[base + i] = v;
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, i32_to_sortable_u64(v)); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_u32_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 4 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.U32, n, valid_mask, has_null);
+    let base = tbl.u32s.len;
+    cm.off = base;
+    tbl.u32s.resize(base + n, 0);
+    for i in 0..n {
+        let v = load_le32(raw, i * 4) as! u32;
+        tbl.u32s[base + i] = v;
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, v); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_i64_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 8 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.I64, n, valid_mask, has_null);
+    let base = tbl.i64s.len;
+    cm.off = base;
+    tbl.i64s.resize(base + n, 0);
+    for i in 0..n {
+        let v = load_le64(raw, i * 8) as! i64;
+        tbl.i64s[base + i] = v;
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, i64_to_sortable_u64(v)); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_u64_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 8 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.U64, n, valid_mask, has_null);
+    let base = tbl.u64s.len;
+    cm.off = base;
+    tbl.u64s.resize(base + n, 0);
+    for i in 0..n {
+        let v = load_le64(raw, i * 8);
+        tbl.u64s[base + i] = v;
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, v); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_f32_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 4 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.F32, n, valid_mask, has_null);
+    let base = tbl.f32s.len;
+    cm.off = base;
+    tbl.f32s.resize(base + n, 0.0);
+    for i in 0..n {
+        let x = binary::f32_of_bits(load_le32(raw, i * 4) as! u32);
+        tbl.f32s[base + i] = x;
+        if !chunk_is_valid(tbl, cm, i) { cm.zone.null_count += 1; }
+        else if x != x { cm.zone.has_nan = true; }
+        else { zone_update(cm.zone, f32_to_zone_u64(x)); }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_f64_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 8 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.F64, n, valid_mask, has_null);
+    let base = tbl.f64s.len;
+    cm.off = base;
+    tbl.f64s.resize(base + n, 0.0);
+    for i in 0..n {
+        let x = binary::f64_of_bits(load_le64(raw, i * 8));
+        tbl.f64s[base + i] = x;
+        if !chunk_is_valid(tbl, cm, i) { cm.zone.null_count += 1; }
+        else if x != x { cm.zone.has_nan = true; }
+        else { zone_update(cm.zone, f64_to_zone_u64(x)); }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_bool_chunk(tbl: Table&, vals: const u8[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.Bool, vals.len, valid_mask, has_null);
+    cm.off = tbl.bools.len;
+    for i in 0..vals.len {
+        let b: u8 = if vals[i] != 0 { 1 } else { 0 };
+        tbl.bools.push(b);
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, b); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn append_dec128_chunk(tbl: Table&, vals: const U128[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.Dec128, vals.len, valid_mask, has_null);
+    cm.off = tbl.decs.len;
+    for i in 0..vals.len {
+        tbl.decs.push(vals[i]);
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, vals[i].hi); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+// Appends string chunk via Adaptive Bounded Streaming Dict (auto-fallback to RawVarlen).
+fn append_str_chunk(tbl: Table&, strs: const u8[:][:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.Str, strs.len, valid_mask, has_null);
+    var pool = DictPool {};
+    dict_pool_init(pool);
+    var codes: u32[>..] = [];
+    codes.resize(strs.len, 0);
+    for i in 0..strs.len {
+        if !chunk_is_valid(tbl, cm, i) {
+            cm.zone.null_count += 1;
+            continue;
+        }
+        cm.zone.non_null_count += 1;
+        if !pool.bailed {
+            let code = dict_intern(pool, strs[i]);
+            if code >= 0 { codes[i] = code as! u32; }
+        }
+    }
+    if !pool.bailed {
+        cm.codec = Codec.Dict;
+        cm.off = tbl.u32s.len;
+        for c in codes { tbl.u32s.push(c); }
+        cm.dict_off = tbl.dict_offs.len;
+        cm.dict_count = pool.dict_count;
+        cm.str_base = tbl.dict_data.len;
+        for o in pool.dict_offs { tbl.dict_offs.push(o); }
+        for b in pool.dict_data { tbl.dict_data.push(b); }
+    } else {
+        cm.codec = Codec.RawVarlen;
+        cm.off = tbl.str_offs.len;
+        cm.str_base = tbl.str_data.len;
+        var rel: u32 = 0;
+        tbl.str_offs.push(0);
+        for i in 0..strs.len {
+            if chunk_is_valid(tbl, cm, i) {
+                for b in strs[i] { tbl.str_data.push(b); }
+                rel += strs[i].len as! u32;
+            }
+            tbl.str_offs.push(rel);
+        }
+    }
+    tbl.chunks.push(cm);
+}
+
+// Direct Dict append (zero re-hashing when loading Parquet RLE_DICTIONARY pages!).
+fn append_dict_str_chunk(tbl: Table&, codes: const u32[:], d_offs: const u32[:], d_data: const u8[:],
+                         valid_mask: const u64[:], has_null: bool) {
+    assert(d_offs.len >= 1);
+    var cm = init_chunk_meta(tbl, ColType.Str, codes.len, valid_mask, has_null);
+    cm.codec = Codec.Dict;
+    cm.off = tbl.u32s.len;
+    for i in 0..codes.len {
+        tbl.u32s.push(codes[i]);
+        if chunk_is_valid(tbl, cm, i) { cm.zone.non_null_count += 1; }
+        else { cm.zone.null_count += 1; }
+    }
+    cm.dict_off = tbl.dict_offs.len;
+    cm.dict_count = d_offs.len - 1;
+    cm.str_base = tbl.dict_data.len;
+    for o in d_offs { tbl.dict_offs.push(o); }
+    for b in d_data { tbl.dict_data.push(b); }
+    tbl.chunks.push(cm);
+}
+
+inline fn sel_mask_valid(m: SelMask&, tbl: const Table&, cm: const ChunkMeta&) {
+    if cm.has_null {
+        let nw = (cm.len + 63) >> 6;
+        for w in 0..nw { m.words[w] &= tbl.valid_words[cm.valid_off + w]; }
+    }
+}
+
+// ---- Tier B AVX2/SWAR Predicate Filters -> 2,048-bit SelMask ----
+simd fn filter_gt_u32(tbl: const Table&, cm: const ChunkMeta&, thresh: u32) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if !zone_may_match_gt(cm.zone, thresh) { return m; }
+    let vals = tbl.u32s[cm.off..cm.off + cm.len];
+    let n = cm.len;
+    let vt = vsimd::splat_u32x8(thresh);
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let v = vsimd::load_u32x8(vals, i);
+        let b8 = vsimd::movemask_u32x8(vsimd::cmpgt_u32x8(v, vt)) as u64;
+        m.words[i >> 6] |= b8 << ((i & 63) as! u64);
+        i += 8;
+    }
+    while i < n {
+        if vals[i] > thresh { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+        i += 1;
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+simd fn filter_eq_u32(tbl: const Table&, cm: const ChunkMeta&, target: u32) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if !zone_may_match_eq(cm.zone, target) { return m; }
+    let vals = tbl.u32s[cm.off..cm.off + cm.len];
+    let n = cm.len;
+    let vt = vsimd::splat_u32x8(target);
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let v = vsimd::load_u32x8(vals, i);
+        let b8 = vsimd::movemask_u32x8(vsimd::cmpeq_u32x8(v, vt)) as u64;
+        m.words[i >> 6] |= b8 << ((i & 63) as! u64);
+        i += 8;
+    }
+    while i < n {
+        if vals[i] == target { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+        i += 1;
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+simd fn filter_gt_f32(tbl: const Table&, cm: const ChunkMeta&, thresh: f32) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if thresh != thresh { return m; }
+    if !zone_may_match_gt(cm.zone, f32_to_zone_u64(thresh)) { return m; }
+    let vals = tbl.f32s[cm.off..cm.off + cm.len];
+    let n = cm.len;
+    let vt = vsimd::splat_f32x8(thresh);
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let v = vsimd::load_f32x8(vals, i);
+        let b8 = vsimd::movemask_f32x8(vsimd::cmplt_f32x8(vt, v)) as u64;
+        m.words[i >> 6] |= b8 << ((i & 63) as! u64);
+        i += 8;
+    }
+    while i < n {
+        if vals[i] > thresh { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+        i += 1;
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+simd fn filter_gt_f64(tbl: const Table&, cm: const ChunkMeta&, thresh: f64) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if thresh != thresh { return m; }
+    if !zone_may_match_gt(cm.zone, f64_to_zone_u64(thresh)) { return m; }
+    let vals = tbl.f64s[cm.off..cm.off + cm.len];
+    let n = cm.len;
+    let vt = vsimd::splat_f64x4(thresh);
+    var i: i64 = 0;
+    while i + 4 <= n {
+        let v = vsimd::load_f64x4(vals, i);
+        let b4 = vsimd::movemask_f64x4(vsimd::cmplt_f64x4(vt, v)) as u64;
+        m.words[i >> 6] |= b4 << ((i & 63) as! u64);
+        i += 4;
+    }
+    while i < n {
+        if vals[i] > thresh { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+        i += 1;
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+simd fn filter_eq_f64(tbl: const Table&, cm: const ChunkMeta&, target: f64) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if target != target { return m; }
+    if !zone_may_match_eq(cm.zone, f64_to_zone_u64(target)) { return m; }
+    let vals = tbl.f64s[cm.off..cm.off + cm.len];
+    let n = cm.len;
+    let vt = vsimd::splat_f64x4(target);
+    var i: i64 = 0;
+    while i + 4 <= n {
+        let v = vsimd::load_f64x4(vals, i);
+        let b4 = vsimd::movemask_f64x4(vsimd::cmpeq_f64x4(v, vt)) as u64;
+        m.words[i >> 6] |= b4 << ((i & 63) as! u64);
+        i += 4;
+    }
+    while i < n {
+        if vals[i] == target { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+        i += 1;
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+simd fn filter_str_eq(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[:]) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if cm.zone.non_null_count == 0 { return m; }
+    if cm.codec == Codec.Dict {
+        var found: i64 = -1;
+        for d in 0..cm.dict_count {
+            let sv = dict_entry(tbl, cm, d);
+            if sv.len == needle.len && compare(sv, needle) == 0 { found = d; break; }
+        }
+        if found < 0 { return m; }
+        let codes = tbl.u32s[cm.off..cm.off + cm.len];
+        let vt = vsimd::splat_u32x8(found as! u32);
+        var i: i64 = 0;
+        while i + 8 <= cm.len {
+            let v = vsimd::load_u32x8(codes, i);
+            let b8 = vsimd::movemask_u32x8(vsimd::cmpeq_u32x8(v, vt)) as u64;
+            m.words[i >> 6] |= b8 << ((i & 63) as! u64);
+            i += 8;
+        }
+        while i < cm.len {
+            if codes[i] == (found as! u32) { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+            i += 1;
+        }
+    } else {
+        for i in 0..cm.len {
+            if chunk_is_valid(tbl, cm, i) {
+                let s = str_get(tbl, cm, i);
+                if s.len == needle.len && compare(s, needle) == 0 {
+                    m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+                }
+            }
+        }
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[:]) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if cm.zone.non_null_count == 0 { return m; }
+    if needle.len == 0 {
+        m = sel_all(cm.len);
+        sel_mask_valid(m, tbl, cm);
+        return m;
+    }
+    if cm.codec == Codec.Dict {
+        var hit: u8[>..] = [];
+        hit.resize(cm.dict_count, 0);
+        var any_hit = false;
+        for d in 0..cm.dict_count {
+            if find_bytes(dict_entry(tbl, cm, d), needle) >= 0 { hit[d] = 1; any_hit = true; }
+        }
+        if !any_hit { return m; }
+        for i in 0..cm.len {
+            let code = tbl.u32s[cm.off + i] as i64;
+            if code < cm.dict_count && hit[code] != 0 { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+        }
+    } else {
+        let lut = search::build_nibble_lut([needle[0]]);
+        for i in 0..cm.len {
+            if chunk_is_valid(tbl, cm, i) {
+                let sv = str_get(tbl, cm, i);
+                let first = search::scan_fast(lut, sv);
+                if first >= 0 && find_bytes(sv[first..], needle) >= 0 {
+                    m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+                }
+            }
+        }
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+fn filter_str_regex(tbl: const Table&, cm: const ChunkMeta&, re: const regex::Regex&) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if cm.zone.non_null_count == 0 { return m; }
+    if cm.codec == Codec.Dict {
+        var hit: u8[>..] = [];
+        hit.resize(cm.dict_count, 0);
+        var any_hit = false;
+        for d in 0..cm.dict_count {
+            if regex::matches(re, dict_entry(tbl, cm, d)) { hit[d] = 1; any_hit = true; }
+        }
+        if !any_hit { return m; }
+        for i in 0..cm.len {
+            let code = tbl.u32s[cm.off + i] as i64;
+            if code < cm.dict_count && hit[code] != 0 { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+        }
+    } else {
+        for i in 0..cm.len {
+            if chunk_is_valid(tbl, cm, i) && regex::matches(re, str_get(tbl, cm, i)) {
+                m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+            }
+        }
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+// Zero-pext SIMD column compaction helpers (delegating to `sort_simd::compact_*`).
+simd fn compact_col_u32(tbl: const Table&, cm: const ChunkMeta&, sel: const SelMask&, dst: u32[:]) -> i64 {
+    return sort_simd::compact_u32(tbl.u32s[cm.off..cm.off + cm.len], sel.words[..], dst);
+}
+simd fn compact_col_f32(tbl: const Table&, cm: const ChunkMeta&, sel: const SelMask&, dst: f32[:]) -> i64 {
+    return sort_simd::compact_f32(tbl.f32s[cm.off..cm.off + cm.len], sel.words[..], dst);
+}
+simd fn compact_col_u64(tbl: const Table&, cm: const ChunkMeta&, sel: const SelMask&, dst: u64[:]) -> i64 {
+    return sort_simd::compact_u64(tbl.u64s[cm.off..cm.off + cm.len], sel.words[..], dst);
+}
+
+// ---- Zero-SQL Parallel Morsel Execution (`par for`, Zone-Map Skip, @monoid 4x ILP) ----
+@monoid(0)
+pure fn agg_add_u64(a: u64, b: u64) -> u64 { return a + b; }
+
+fn sum_u64_chunk_ilp(vals: const u64[:]) -> u64 {
+    var acc: u64 = 0;
+    for v in vals { acc = agg_add_u64(acc, v); }
+    return acc;
+}
+
+pure fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
+                              kc: const ChunkMeta&, vc: const ChunkMeta&,
+                              thresh: f64, t_zone: u64) -> f64, i64 {
+    if !zone_may_match_gt(kc.zone, t_zone) { return 0.0, 0; }
+    var s: f64 = 0.0;
+    var cnt: i64 = 0;
+    let k_off = kc.off;
+    let v_off = vc.off;
+    if !kc.has_null && !vc.has_null {
+        for r in 0..kc.len {
+            if f64s[k_off + r] > thresh {
+                s += f64s[v_off + r];
+                cnt += 1;
+            }
+        }
+    } else {
+        for r in 0..kc.len {
+            if valid_at(vwords, kc.valid_off, r) && valid_at(vwords, vc.valid_off, r) &&
+               f64s[k_off + r] > thresh {
+                s += f64s[v_off + r];
+                cnt += 1;
+            }
+        }
+    }
+    return s, cnt;
+}
+
+fn par_filter_sum_f64_inner(f64s: const f64[:], vwords: const u64[:], chunks: const ChunkMeta[:],
+                            nrg: i64, ncols: i64, key_col: i64, thresh: f64, val_col: i64) -> f64, i64 {
+    var sums: f64[>..] = [];
+    var cnts: i64[>..] = [];
+    sums.resize(nrg, 0.0);
+    cnts.resize(nrg, 0);
+    let t_zone = f64_to_zone_u64(thresh);
+    par for rg_i in 0..nrg {
+        let s, c = morsel_filter_sum_f64(f64s, vwords,
+                                         chunks[rg_i * ncols + key_col],
+                                         chunks[rg_i * ncols + val_col], thresh, t_zone);
+        sums[rg_i] = s;
+        cnts[rg_i] = c;
+    }
+    var total_sum: f64 = 0.0;
+    var total_cnt: i64 = 0;
+    for i in 0..nrg {
+        total_sum += sums[i];
+        total_cnt += cnts[i];
+    }
+    return total_sum, total_cnt;
+}
+
+fn par_filter_sum_f64(tbl: const Table&, key_col: i64, thresh: f64, val_col: i64) -> f64, i64 {
+    let nrg = tbl.rg_rows.len;
+    if nrg == 0 || thresh != thresh { return 0.0, 0; }
+    return par_filter_sum_f64_inner(tbl.f64s[..], tbl.valid_words[..], tbl.chunks[..],
+                                    nrg, tbl.schema.len, key_col, thresh, val_col);
+}
+
+// 1024-byte (8 x 128B cache-line pairs) worker-local 64-group accumulator (`#align(128)` -> 0 false sharing,
+// fits native & WASM stack budget, eliminates 8-group multi-pass rescans and 8-way branch chains).
+#align(128) struct GroupTile64 {
+    sums:   f64[64] = [0.0; 64],
+    counts: i64[64] = [0; 64],
+}
+
+inline fn gt_f32_mask8(p: const f32[:], r: i64, thresh: f32) -> u64 {
+    let b0: u64 = if p[r] > thresh { 1 } else { 0 };
+    let b1: u64 = if p[r + 1] > thresh { 2 } else { 0 };
+    let b2: u64 = if p[r + 2] > thresh { 4 } else { 0 };
+    let b3: u64 = if p[r + 3] > thresh { 8 } else { 0 };
+    let b4: u64 = if p[r + 4] > thresh { 16 } else { 0 };
+    let b5: u64 = if p[r + 5] > thresh { 32 } else { 0 };
+    let b6: u64 = if p[r + 6] > thresh { 64 } else { 0 };
+    let b7: u64 = if p[r + 7] > thresh { 128 } else { 0 };
+    return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7;
+}
+
+simd fn worker_groupby_tile64(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
+                                   vwords: const u64[:], chunks: const ChunkMeta[:],
+                                   rg_lo: i64, rg_hi: i64, ncols: i64,
+                                   pred_col: i64, thresh: f32, t_zone: u64,
+                                   group_col: i64, val_col: i64, g_base: i64) -> GroupTile64 {
+    var sums: f64[64] = [0.0; 64];
+    var counts: i64[64] = [0; 64];
+    for rg_i in rg_lo..rg_hi {
+        let pc = chunks[rg_i * ncols + pred_col];
+        if !zone_may_match_gt(pc.zone, t_zone) { continue; }
+        let gc = chunks[rg_i * ncols + group_col];
+        let vc = chunks[rg_i * ncols + val_col];
+        let n = pc.len;
+        let p_off = pc.off;
+        let g_off = gc.off;
+        let v_off = vc.off;
+        if !pc.has_null && !gc.has_null && !vc.has_null {
+            let p_sl = f32s[p_off..p_off + n];
+            var r: i64 = 0;
+            while r + 8 <= n {
+                var m = gt_f32_mask8(p_sl, r, thresh);
+                while m != 0 {
+                    let lane = ctz(m);
+                    let idx = r + lane;
+                    let g = u32s[g_off + idx] - g_base;
+                    if g >= 0 && g < 64 {
+                        sums[g] += f64s[v_off + idx];
+                        counts[g] += 1;
+                    }
+                    m &= m - 1;
+                }
+                r += 8;
+            }
+            while r < n {
+                if p_sl[r] > thresh {
+                    let g = u32s[g_off + r] - g_base;
+                    if g >= 0 && g < 64 {
+                        sums[g] += f64s[v_off + r];
+                        counts[g] += 1;
+                    }
+                }
+                r += 1;
+            }
+        } else {
+            for r in 0..n {
+                if !valid_at(vwords, pc.valid_off, r) ||
+                   !valid_at(vwords, gc.valid_off, r) ||
+                   !valid_at(vwords, vc.valid_off, r) {
+                    continue;
+                }
+                if f32s[p_off + r] > thresh {
+                    let g = u32s[g_off + r] - g_base;
+                    if g >= 0 && g < 64 {
+                        sums[g] += f64s[v_off + r];
+                        counts[g] += 1;
+                    }
+                }
+            }
+        }
+    }
+    return GroupTile64 { sums: sums, counts: counts };
+}
+
+inline fn tile64_merge(t: const GroupTile64&, g_base: i64, num_groups: i64,
+                       out_sums: f64[>..]&, out_counts: i64[>..]&) {
+    let lim = min(64, num_groups - g_base);
+    for g in 0..lim {
+        out_sums[g_base + g] += t.sums[g];
+        out_counts[g_base + g] += t.counts[g];
+    }
+}
+
+fn par_filter_groupby_inner(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
+                            vwords: const u64[:], chunks: const ChunkMeta[:],
+                            nrg: i64, ncols: i64, pred_col: i64, thresh: f32,
+                            group_col: i64, num_groups: i64, val_col: i64,
+                            out_sums: f64[>..]&, out_counts: i64[>..]&) {
+    if nrg <= 0 || num_groups <= 0 { return; }
+    let t_zone = f32_to_zone_u64(thresh);
+    let hw = max(hardware_threads(), 1);
+    let nw = min(hw, nrg);
+    var partials: GroupTile64[>..] = [];
+    partials.resize(nw, GroupTile64 {});
+    var g_base: i64 = 0;
+    while g_base < num_groups {
+        par for wi in 0..nw {
+            let lo = (wi * nrg) / nw;
+            let hi = ((wi + 1) * nrg) / nw;
+            partials[wi] = worker_groupby_tile64(
+                f32s, u32s, f64s, vwords, chunks,
+                lo, hi, ncols, pred_col, thresh, t_zone,
+                group_col, val_col, g_base);
+        }
+        for wi in 0..nw {
+            tile64_merge(partials[wi], g_base, num_groups, out_sums, out_counts);
+        }
+        g_base += 64;
+    }
+}
+
+fn par_filter_groupby_u32_f64(tbl: const Table&, pred_col: i64, thresh: f32,
+                              group_col: i64, num_groups: i64, val_col: i64,
+                              out_sums: f64[>..]&, out_counts: i64[>..]&) {
+    out_sums.clear();
+    out_counts.clear();
+    if num_groups <= 0 { return; }
+    out_sums.resize(num_groups, 0.0);
+    out_counts.resize(num_groups, 0);
+    let nrg = tbl.rg_rows.len;
+    if nrg == 0 || thresh != thresh { return; }
+    par_filter_groupby_inner(tbl.f32s[..], tbl.u32s[..], tbl.f64s[..], tbl.valid_words[..],
+                             tbl.chunks[..], nrg, tbl.schema.len, pred_col, thresh,
+                             group_col, num_groups, val_col, out_sums, out_counts);
+}
+
+struct JoinMatch {
+    left_row:  i64,
+    right_row: i64,
+}
+
+pure fn hash_i64(k: i64) -> u64 {
+    var x = (k as! u64) + 0x9E3779B97F4A7C15;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
+fn par_probe_words_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: const ChunkMeta[:],
+                       l_ncols: i64, l_col: i64, heads: const i64[:], r_keys: const i64[:],
+                       r_next: const i64[:], mask: u64, nwords: i64, hit_words: u64[:]) {
+    par for wid in 0..nwords {
+        let rg_i = wid >> 5;
+        hit_words[wid] = probe_word64_i64(l_i64s, vwords, l_chunks[rg_i * l_ncols + l_col],
+                                          wid & 31, heads, r_keys, r_next, mask);
+    }
+}
+pure fn probe_word64_i64(l_i64s: const i64[:], vwords: const u64[:], c: const ChunkMeta&, w: i64,
+                         heads: const i64[:], r_keys: const i64[:], r_next: const i64[:],
+                         mask: u64) -> u64 {
+    let r0 = w << 6;
+    if r0 >= c.len { return 0; }
+    let r1 = if r0 + 64 < c.len { r0 + 64 } else { c.len };
+    var hits: u64 = 0;
+    for i in r0..r1 {
+        if i + 8 < r1 {
+            let pslot = (hash_i64(l_i64s[c.off + i + 8]) & mask) as! i64;
+            prefetch_read(heads[pslot], 0);
+        }
+        if !valid_at(vwords, c.valid_off, i) { continue; }
+        let k = l_i64s[c.off + i];
+        var cur = heads[(hash_i64(k) & mask) as! i64];
+        while cur >= 0 {
+            if r_keys[cur] == k {
+                hits |= (1 as u64) << ((i - r0) as! u64);
+                break;
+            }
+            cur = r_next[cur];
+        }
+    }
+    return hits;
+}
+
+// Single-pass parallel probe: stores the first matching right-side row directly in `first_hit[row]`
+// (zero second-pass re-hashing or random `heads[]` lookups during materialization!).
+fn par_probe_rows_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: const ChunkMeta[:],
+                      l_ncols: i64, l_col: i64, heads: const i64[:], r_keys: const i64[:],
+                      r_next: const i64[:], mask: u64, total_rows: i64, first_hit: i64[:]) {
+    par for row in 0..total_rows {
+        let c = l_chunks[(row >> 11) * l_ncols + l_col];
+        let loc = row & 2047;
+        if c.has_null && !valid_at(vwords, c.valid_off, loc) {
+            first_hit[row] = -1;
+        } else {
+            let k = l_i64s[c.off + loc];
+            var cur = heads[(hash_i64(k) & mask) as! i64];
+            var found: i64 = -1;
+            while cur >= 0 {
+                if r_keys[cur] == k { found = cur; break; }
+                cur = r_next[cur];
+            }
+            first_hit[row] = found;
+        }
+    }
+}
+
+fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col: i64) -> JoinMatch[>..] {
+    var result: JoinMatch[>..] = [];
+    if left.total_rows == 0 || right.total_rows == 0 { return result; }
+    var cap: i64 = 16;
+    while cap < right.total_rows * 2 { cap <<= 1; }
+    let mask = (cap - 1) as! u64;
+    var heads: i64[>..] = [];
+    heads.resize(cap, -1);
+    var r_keys: i64[>..] = [];
+    var r_next: i64[>..] = [];
+    r_keys.resize(right.total_rows, 0);
+    r_next.resize(right.total_rows, -1);
+    var has_dups = false;
+    var r_row: i64 = 0;
+    let r_ncols = right.schema.len;
+    for rgi in 0..right.rg_rows.len {
+        let c = right.chunks[rgi * r_ncols + r_col];
+        for i in 0..c.len {
+            if chunk_is_valid(right, c, i) {
+                let k = right.i64s[c.off + i];
+                let slot = (hash_i64(k) & mask) as! i64;
+                if !has_dups {
+                    var scan = heads[slot];
+                    while scan >= 0 {
+                        if r_keys[scan] == k { has_dups = true; break; }
+                        scan = r_next[scan];
+                    }
+                }
+                r_keys[r_row] = k;
+                r_next[r_row] = heads[slot];
+                heads[slot] = r_row;
+            }
+            r_row += 1;
+        }
+    }
+    let nrg = left.rg_rows.len;
+    let l_ncols = left.schema.len;
+    var uniform_rgs = true;
+    for rg_i in 0..nrg {
+        if rg_i + 1 < nrg && left.rg_rows[rg_i] != RG_ROWS {
+            uniform_rgs = false;
+            break;
+        }
+    }
+    if uniform_rgs {
+        var first_hit: i64[>..] = [];
+        first_hit.resize(left.total_rows, -1);
+        par_probe_rows_i64(left.i64s[..], left.valid_words[..], left.chunks[..], l_ncols, l_col,
+                           heads[..], r_keys[..], r_next[..], mask, left.total_rows, first_hit[..]);
+        for row in 0..left.total_rows {
+            var cur = first_hit[row];
+            if cur < 0 { continue; }
+            result.push(JoinMatch { left_row: row, right_row: cur });
+            if has_dups {
+                let k = r_keys[cur];
+                cur = r_next[cur];
+                while cur >= 0 {
+                    if r_keys[cur] == k {
+                        result.push(JoinMatch { left_row: row, right_row: cur });
+                    }
+                    cur = r_next[cur];
+                }
+            }
+        }
+        return result;
+    }
+    var l_bases: i64[>..] = [];
+    l_bases.resize(nrg, 0);
+    var acc_r: i64 = 0;
+    for rg_i in 0..nrg {
+        l_bases[rg_i] = acc_r;
+        acc_r += left.rg_rows[rg_i];
+    }
+    let nwords = nrg * RG_WORDS;
+    var hit_words: u64[>..] = [];
+    hit_words.resize(nwords, 0);
+    par_probe_words_i64(left.i64s[..], left.valid_words[..], left.chunks[..], l_ncols, l_col,
+                        heads[..], r_keys[..], r_next[..], mask, nwords, hit_words[..]);
+    for rg_i in 0..nrg {
+        let c = left.chunks[rg_i * l_ncols + l_col];
+        let base = l_bases[rg_i];
+        let nw = (c.len + 63) >> 6;
+        for w in 0..nw {
+            var word = hit_words[rg_i * RG_WORDS + w];
+            while word != 0 {
+                let i = (w << 6) + ctz(word);
+                let k = left.i64s[c.off + i];
+                var cur = heads[(hash_i64(k) & mask) as! i64];
+                while cur >= 0 {
+                    if r_keys[cur] == k {
+                        result.push(JoinMatch { left_row: base + i, right_row: cur });
+                    }
+                    cur = r_next[cur];
+                }
+                word &= word - 1;
+            }
+        }
+    }
+    return result;
+}
+
+fn topk_rows_f64(tbl: const Table&, col: i64, k: i64, idx_out: i64[>..]&) {
+    idx_out.clear();
+    if k <= 0 { return; }
+    var valid_vals: f64[>..] = [];
+    var valid_rows: i64[>..] = [];
+    let ncols = tbl.schema.len;
+    var row_base: i64 = 0;
+    for rgi in 0..tbl.rg_rows.len {
+        let c = tbl.chunks[rgi * ncols + col];
+        for i in 0..c.len {
+            if chunk_is_valid(tbl, c, i) {
+                let x = tbl.f64s[c.off + i];
+                if x == x {
+                    valid_vals.push(x);
+                    valid_rows.push(row_base + i);
+                }
+            }
+        }
+        row_base += c.len;
+    }
+    var local_idx: i64[>..] = [];
+    sort_simd::argtopk_desc(valid_vals[..], k, local_idx);
+    for j in local_idx { idx_out.push(valid_rows[j]); }
+}
+
+// 128-byte aligned SoA 2,048-row morsel table (`GS_ASSUME_ALIGNED(..., 128)` emitted automatically).
+soa struct MorselRow {
+    grp:    u32,
+    metric: f32,
+    val:    f64,
+}
+
+root struct SoaMorselTable {
+    rows:    MorselRow[>..] = [],
+    zones:   ZoneMap[>..]   = [], // 1 zone map per 2,048-row morsel
+    starts:  i64[>..]       = [],
+    lens:    i64[>..]       = [],
+}
+
+fn append_soa_morsel(st: SoaMorselTable&, grps: const u32[:], metrics: const f32[:], vals: const f64[:]) {
+    let n = grps.len;
+    assert(n >= 0 && n <= RG_ROWS && metrics.len == n && vals.len == n);
+    let base = st.rows.len;
+    var zm = ZoneMap {};
+    for i in 0..n {
+        let x = metrics[i];
+        st.rows.push(MorselRow { grp: grps[i], metric: x, val: vals[i] });
+        if x != x { zm.has_nan = true; }
+        else { zone_update(zm, f32_to_zone_u64(x)); }
+    }
+    st.starts.push(base);
+    st.lens.push(n);
+    st.zones.push(zm);
+}
+
+simd fn worker_soa_groupby_tile64(grps: const u32[:], metrics: const f32[:], vals: const f64[:],
+                                       zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
+                                       m_lo: i64, m_hi: i64, thresh: f32, t_zone: u64, g_base: i64) -> GroupTile64 {
+    var sums: f64[64] = [0.0; 64];
+    var counts: i64[64] = [0; 64];
+    for mi in m_lo..m_hi {
+        if !zone_may_match_gt(zones[mi], t_zone) { continue; }
+        let s0 = starts[mi];
+        let n = lens[mi];
+        let m_sl = metrics[s0..s0 + n];
+        var r: i64 = 0;
+        while r + 8 <= n {
+            var m = gt_f32_mask8(m_sl, r, thresh);
+            while m != 0 {
+                let lane = ctz(m);
+                let idx = s0 + r + lane;
+                let g = grps[idx] - g_base;
+                if g >= 0 && g < 64 {
+                    sums[g] += vals[idx];
+                    counts[g] += 1;
+                }
+                m &= m - 1;
+            }
+            r += 8;
+        }
+        while r < n {
+            if m_sl[r] > thresh {
+                let g = grps[s0 + r] - g_base;
+                if g >= 0 && g < 64 {
+                    sums[g] += vals[s0 + r];
+                    counts[g] += 1;
+                }
+            }
+            r += 1;
+        }
+    }
+    return GroupTile64 { sums: sums, counts: counts };
+}
+
+fn par_soa_groupby_inner(grps: const u32[:], metrics: const f32[:], vals: const f64[:],
+                         zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
+                         thresh: f32, num_groups: i64, out_sums: f64[>..]&, out_counts: i64[>..]&) {
+    let nm = zones.len;
+    if nm <= 0 || num_groups <= 0 { return; }
+    let t_zone = f32_to_zone_u64(thresh);
+    let hw = max(hardware_threads(), 1);
+    let nw = min(hw, nm);
+    var partials: GroupTile64[>..] = [];
+    partials.resize(nw, GroupTile64 {});
+    var g_base: i64 = 0;
+    while g_base < num_groups {
+        par for wi in 0..nw {
+            let lo = (wi * nm) / nw;
+            let hi = ((wi + 1) * nm) / nw;
+            partials[wi] = worker_soa_groupby_tile64(grps, metrics, vals, zones, starts, lens,
+                                                     lo, hi, thresh, t_zone, g_base);
+        }
+        for wi in 0..nw {
+            tile64_merge(partials[wi], g_base, num_groups, out_sums, out_counts);
+        }
+        g_base += 64;
+    }
+}
+
+fn par_soa_filter_groupby(st: const SoaMorselTable&, thresh: f32, num_groups: i64,
+                          out_sums: f64[>..]&, out_counts: i64[>..]&) {
+    out_sums.clear();
+    out_counts.clear();
+    if num_groups <= 0 { return; }
+    out_sums.resize(num_groups, 0.0);
+    out_counts.resize(num_groups, 0);
+    if st.zones.len == 0 || thresh != thresh { return; }
+    par_soa_groupby_inner(st.rows.grp[..], st.rows.metric[..], st.rows.val[..],
+                          st.zones[..], st.starts[..], st.lens[..],
+                          thresh, num_groups, out_sums, out_counts);
+}

@@ -58,7 +58,7 @@ namespace goose {
 // The inlining level a run or build takes when no -O is given, which the
 // language server's analyses also take, so that their checkfree verdicts
 // are the ones a default run would print (their Optimizer, lsp_workspace.h).
-constexpr int DEFAULTOPTLEVEL = 2;
+// DEFAULTOPTLEVEL is defined in passes.h.
 
 struct BaseCaseInliner;   // optimize_basecase.h.
 struct Reassociator;      // optimize_reassoc.h.
@@ -128,6 +128,7 @@ struct Optimizer {
     // OptBody to weigh against the size of the body it is optimizing.
     bool deferonce = false;
     vector<FnSpec *> deferred;
+    Call *monoid_hold = nullptr;  // Stage 35A: keep @monoid/@associative loop combiner Call un-inlined for LoopShaper
 
     // Whether control never goes on past statement st: a return, a break, a
     // continue, or abort or exit.
@@ -180,6 +181,7 @@ struct Optimizer {
                        (!a->ix || (a->ix->arr == b->ix->arr && a->ix->upto == b->ix->upto));
             case TY_FLT:  return a->fltstorage == b->fltstorage;
             case TY_BOOL: case TY_VOID: return true;
+            case TY_CONSTVAL: return ConstValEq(a, b);
             default: return false;
         }
     }
@@ -258,8 +260,24 @@ struct Optimizer {
         ast.ForEachRootTree([&](Node *n) { ReachTree(n); });
     }
 
+    bool prune_dead = false;
+
     void ReachTree(Node *n) {
         if (!n) return;
+        if (prune_dead) {
+            if (auto b = Is<Block>(n)) {
+                for (size_t i = 0; i < b->stmts.size(); i++) {
+                    if (Jumps(b->stmts[i])) {
+                        b->stmts.resize(i + 1);
+                        if (b->tail) {
+                            b->tail = nullptr;
+                            b->exprtype = ast.voidtype;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         if (auto c = Is<Call>(n)) {
             if (c->spec) {
                 if (c->builtin < 0) c->spec->uses++;  // thread_spawn is not a call site.
@@ -326,7 +344,7 @@ struct Optimizer {
             if (ch == fi->thenb) return fi->flat ? -1 : 0;
             return ch == fi->elseb && !Is<Block>(ch) ? 1 : 0;
         }
-        if (auto m = Is<MatchExpr>(n)) return ch != m->scrutinee ? 2 : 0;
+        if (auto m = Is<MatchExpr>(n)) return (!m->lowered && ch != m->scrutinee) ? 2 : 0;
         if (auto b = Is<Binary>(n))
             return ch == b->right && (b->op == T_ANDAND || b->op == T_OROR) ? 1 : 0;
         if (auto w = Is<While>(n)) return ch == w->cond ? 1 : 0;
@@ -490,6 +508,14 @@ struct Optimizer {
 
     Node *OptStmt(Node *n) {
         if (auto vd = Is<VarDecl>(n)) {
+            if (!vd->lowered_stmts.empty()) {
+                vector<Node *> kept;
+                kept.reserve(vd->lowered_stmts.size());
+                for (auto s : vd->lowered_stmts)
+                    if (auto ns = OptStmt(s)) kept.push_back(ns);
+                vd->lowered_stmts = std::move(kept);
+                return vd->lowered_stmts.empty() ? nullptr : n;
+            }
             for (auto &i : vd->inits) i = Opt(i);
             if (vd->names.size() == 1 && vd->inits.size() == 1 && vd->defs.size() == 1) {
                 auto d = vd->defs[0];
@@ -610,11 +636,19 @@ struct Optimizer {
     // ------------------------------------------------------------------
     // Driver: constructing the Optimizer runs the whole pass.
 
-    Optimizer(Ast &_ast, int level) : ast(_ast) {
+    Optimizer(Ast &_ast, int level, bool fast = false) : ast(_ast) {
         switch (level) {
             case 0:  nc = 0;  ncu = 0;  break;
             case 1:  nc = 8;  ncu = 48; break;
             default: nc = 16; ncu = 96; break;
+        }
+        // Under `--fast` (-O0, no --specs), CodeGen only needs live-spec discovery
+        // and dead-statement truncation after hard jumps (Jumps); skip Analyze,
+        // folding/propagation maps, Scan, second ReachRoots, and ShapeLoops.
+        if (fast && level == 0) {
+            prune_dead = true;
+            ReachRoots();
+            return;
         }
         // Reachability and use counts from the roots.
         ReachRoots();
@@ -826,12 +860,12 @@ struct Inliner {
 // Restores a construct's or inlined call's outer value type `to` on `v` when
 // `v` is unwrapped into its enclosing expression: either the types already
 // match, or an implicit numeric widening (§6.3) can be represented explicitly.
-inline Node *Optimizer::RestoreType(Node *v, TypeExpr *to) {
+GOOSE_IMPL Node *Optimizer::RestoreType(Node *v, TypeExpr *to) {
     if (SameType(v->exprtype, to)) return v;
     auto from = v->exprtype;
     if (!from || !to) return nullptr;
     auto ok = from->kind == TY_INT && to->kind == TY_INT && !to->ix &&
-              TypeCheck::ImplicitInt(from->intstorage, to->intstorage);
+              ImplicitInt(from->intstorage, to->intstorage);
     if (!ok && from->kind == TY_FLT && to->kind == TY_FLT && IsF32(from) && !IsF32(to))
         ok = true;
     if (!ok) return nullptr;
@@ -854,14 +888,20 @@ inline Node *Optimizer::RestoreType(Node *v, TypeExpr *to) {
     return a;
 }
 
-inline Node *Optimizer::TryInline(Call *c) {
+GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
     if (!caninline || !c->spec || c->builtin >= 0 || !c->dispatch.empty()) return nullptr;
     auto K = c->spec;
+    // A par for's chunk function is what the thread pool runs, never part of its caller.
+    if (K->sf->ispar) return nullptr;
+    // Keep GPU thread-coordinate/barrier intrinsics intact for Z3 & PTX/GLSL lowering.
+    if (K->sf->ns == "gpu" && curspec && Ast::IsGpuKernel(curspec->sf)) return nullptr;
     auto &info = inlineinfo[K];
     if (!K->live || !K->body) return nullptr;
+    auto hints = ParseFnHintNotes(K->sf->notes);
+    if (hints.noinl) { K->outofline = true; return nullptr; }
     auto ncuhere = loopdepth > 0 && !colddepth ? ncu * LOOPNCU : ncu;
-    // An `inline fn` passes the size rules wherever inlining is on.
-    auto small = (K->sf->isinline && nc > 0) || info.nodecount < nc || info.nodecount * K->uses < ncuhere;
+    // An `inline fn` or `#inline` / `#inline(always)` passes the size rules wherever inlining is on.
+    auto small = ((K->sf->isinline || hints.inl) && nc > 0) || info.nodecount < nc || info.nodecount * K->uses < ncuhere;
     if (info.noinline) {
         // Goose would inline it here but cannot: let the C compiler do it.
         if (info.c_inlinable && small && !K->outofline) K->cinline = true;
@@ -931,7 +971,7 @@ inline Node *Optimizer::TryInline(Call *c) {
                 auto end = body->stmts.size() - (popret ? 1 : 0);
                 while (end > 0) {
                     auto fi = Is<IfExpr>(body->stmts[end - 1]);
-                    if (!fi || fi->elseb || fi->flat || fi->thenb->stmts.size() != 1 ||
+                    if (!fi || fi->elseb || fi->flat || fi->lowered || fi->thenb->stmts.size() != 1 ||
                         fi->thenb->tail)
                         break;
                     auto r1 = Is<Return>(fi->thenb->stmts[0]);
@@ -992,28 +1032,53 @@ inline Node *Optimizer::TryInline(Call *c) {
 // kind. Inliner::Cp wraps every call and carries exprtype over; TypeExprs and
 // symbols are shared, VarDefs remap via Inliner::Remap.
 
-inline Node *IntLit::Cp1(Inliner &inl) const { return Clone1(inl.ast); }
-inline Node *FltLit::Cp1(Inliner &inl) const { return Clone1(inl.ast); }
+GOOSE_IMPL Node *IntLit::Cp1(Inliner &inl) const { return Clone1(inl.ast); }
+GOOSE_IMPL Node *FltLit::Cp1(Inliner &inl) const { return Clone1(inl.ast); }
 
 // Specialization eliminates every expansion before these passes.
-inline Node *ConstFor::Cp1(Inliner &) const { assert(false); return nullptr; }
-inline Node *ConstFor::Opt(Optimizer &) { assert(false); return nullptr; }
-inline Node *ConstIf::Cp1(Inliner &) const { assert(false); return nullptr; }
-inline Node *ConstIf::Opt(Optimizer &) { assert(false); return nullptr; }
-inline Node *ConstAssert::Cp1(Inliner &) const { assert(false); return nullptr; }
-inline Node *ConstAssert::Opt(Optimizer &) { assert(false); return nullptr; }
-inline Node *ConstQuery::Cp1(Inliner &) const { assert(false); return nullptr; }
-inline Node *ConstQuery::Opt(Optimizer &) { assert(false); return nullptr; }
-inline Node *BoolLit::Cp1(Inliner &inl) const { return inl.ast.New<BoolLit>(line, val); }
-inline Node *StrLit::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *ConstFor::Cp1(Inliner &) const { assert(false); return nullptr; }
+GOOSE_IMPL Node *ConstFor::Opt(Optimizer &) { assert(false); return nullptr; }
+GOOSE_IMPL Node *ConstIf::Cp1(Inliner &) const { assert(false); return nullptr; }
+GOOSE_IMPL Node *ConstIf::Opt(Optimizer &) { assert(false); return nullptr; }
+GOOSE_IMPL Node *ConstAssert::Cp1(Inliner &) const { assert(false); return nullptr; }
+GOOSE_IMPL Node *ConstAssert::Opt(Optimizer &) { assert(false); return nullptr; }
+GOOSE_IMPL Node *ConstQuery::Cp1(Inliner &inl) const {
+    if (resolved) return inl.Cp(resolved);
+    assert(false);
+    return nullptr;
+}
+GOOSE_IMPL Node *ConstQuery::Opt(Optimizer &o) {
+    if (resolved) {
+        resolved = o.Opt(resolved);
+        return resolved;
+    }
+    assert(false);
+    return nullptr;
+}
+GOOSE_IMPL Node *StrInterp::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
+    vector<Node *> ch;
+    ch.reserve(holes.size());
+    for (auto h : holes) ch.push_back(inl.Cp(h));
+    return inl.ast.New<StrInterp>(line, segs, std::move(ch), ns);
+}
+GOOSE_IMPL Node *StrInterp::Opt(Optimizer &o) {
+    if (lowered) {
+        lowered = o.Opt(lowered);
+        return lowered;
+    }
+    return this;
+}
+GOOSE_IMPL Node *BoolLit::Cp1(Inliner &inl) const { return inl.ast.New<BoolLit>(line, val); }
+GOOSE_IMPL Node *StrLit::Cp1(Inliner &inl) const {
     return inl.ast.New<StrLit>(line, val, multiline);
 }
-inline Node *NullLit::Cp1(Inliner &inl) const { return inl.ast.New<NullLit>(line); }
-inline Node *SelfRef::Cp1(Inliner &inl) const { return inl.ast.New<SelfRef>(line); }
-inline Node *Continue::Cp1(Inliner &inl) const { return inl.ast.New<Continue>(line); }
-inline Node *Defer::Cp1(Inliner &inl) const { return inl.ast.New<Defer>(line, inl.CpBlock(body)); }
+GOOSE_IMPL Node *NullLit::Cp1(Inliner &inl) const { return inl.ast.New<NullLit>(line); }
+GOOSE_IMPL Node *SelfRef::Cp1(Inliner &inl) const { return inl.ast.New<SelfRef>(line); }
+GOOSE_IMPL Node *Continue::Cp1(Inliner &inl) const { return inl.ast.New<Continue>(line); }
+GOOSE_IMPL Node *Defer::Cp1(Inliner &inl) const { return inl.ast.New<Defer>(line, inl.CpBlock(body)); }
 
-inline Node *Yield::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Yield::Cp1(Inliner &inl) const {
     auto y = inl.ast.New<Yield>(line, val ? inl.Cp(val) : nullptr);
     y->hasas = hasas;
     y->as = as;
@@ -1027,7 +1092,8 @@ inline Node *Yield::Cp1(Inliner &inl) const {
     return y;
 }
 
-inline Node *Ident::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Ident::Cp1(Inliner &inl) const {
+    if (constresolved) return inl.Cp(constresolved);
     if (vdef) {
         // A parameter bound to a constant argument substitutes right here.
         auto it = inl.subst.find(vdef);
@@ -1044,7 +1110,7 @@ inline Node *Ident::Cp1(Inliner &inl) const {
     return c;
 }
 
-inline Node *ArrayLit::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *ArrayLit::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<ArrayLit>(line);
     for (auto e : elems) c->elems.push_back(inl.Cp(e));
     if (fillval) c->fillval = inl.Cp(fillval);
@@ -1053,7 +1119,7 @@ inline Node *ArrayLit::Cp1(Inliner &inl) const {
     return c;
 }
 
-inline Node *StructLit::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *StructLit::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<StructLit>(line, type);
     for (auto &fi : inits) c->inits.push_back({ fi.name, inl.Cp(fi.val), fi.fromdefault });
     c->defaultall = defaultall;
@@ -1065,25 +1131,27 @@ inline Node *StructLit::Cp1(Inliner &inl) const {
     return c;
 }
 
-inline Node *Unary::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Unary::Cp1(Inliner &inl) const {
     return inl.ast.New<Unary>(line, op, inl.Cp(child));
 }
 
-inline Node *Binary::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Binary::Cp1(Inliner &inl) const {
     return inl.ast.New<Binary>(line, op, inl.Cp(left), inl.Cp(right));
 }
 
-inline Node *Dot::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Dot::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<Dot>(line, inl.Cp(obj), name, ns);
     c->fieldidx = fieldidx;
     c->member = member;
+    c->colidx = colidx;
     c->variantconst = variantconst;
     c->einst = einst;
     return c;
 }
 
-inline Node *Call::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Call::Cp1(Inliner &inl) const {
     if (lowered) return inl.Cp(lowered);
+    if (builtin == B_TUPLE_CTOR && defaultinit) return inl.Cp(defaultinit);
     auto c = inl.ast.New<Call>(line, inl.Cp(callee));
     c->tyargs = tyargs;
     for (auto a : args) c->args.push_back(inl.Cp(a));
@@ -1093,7 +1161,9 @@ inline Node *Call::Cp1(Inliner &inl) const {
     c->spec = spec;
     c->dispatch = dispatch;
     c->dispatcharg = dispatcharg;
+    c->dispatchargs = dispatchargs;
     c->builtin = builtin;
+    c->prefetch_loc = prefetch_loc;
     c->poolcheck = poolcheck;
     c->qtype = qtype;
     c->shaderblob = shaderblob;
@@ -1112,11 +1182,11 @@ inline Node *Call::Cp1(Inliner &inl) const {
     return c;
 }
 
-inline Node *Index::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Index::Cp1(Inliner &inl) const {
     return inl.ast.New<Index>(line, inl.Cp(obj), inl.Cp(idx));
 }
 
-inline Node *SliceExpr::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *SliceExpr::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<SliceExpr>(line, inl.Cp(obj));
     if (lo) c->lo = inl.Cp(lo);
     if (hi) c->hi = inl.Cp(hi);
@@ -1126,33 +1196,73 @@ inline Node *SliceExpr::Cp1(Inliner &inl) const {
     return c;
 }
 
-inline Node *AsCast::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *AsCast::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<AsCast>(line, inl.Cp(child), type, unchecked);
     c->implicit = implicit;
     c->totype = totype;
     return c;
 }
 
-inline Node *RangeExpr::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *RangeExpr::Cp1(Inliner &inl) const {
     return inl.ast.New<RangeExpr>(line, inl.Cp(lo), inl.Cp(hi));
 }
 
-inline Node *Block::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Block::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<Block>(line);
     for (auto st : stmts) c->stmts.push_back(inl.Cp(st));
     if (tail) c->tail = inl.Cp(tail);
     return c;
 }
 
-inline Node *IfExpr::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *IfExpr::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
     auto c = inl.ast.New<IfExpr>(line, inl.Cp(cond), inl.CpBlock(thenb),
                                  elseb ? inl.Cp(elseb) : nullptr);
     c->flat = flat;
+    c->contract = contract;
+    c->nobc = nobc;
     return c;
 }
 
-inline Node *MatchExpr::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *TryExpr::Cp1(Inliner &inl) const {
+    if (lowered) return inl.CpBlock(lowered);
+    auto c = inl.ast.New<TryExpr>(line, inl.Cp(expr), dflt ? inl.Cp(dflt) : nullptr, kind);
+    c->ns = ns;
+    return c;
+}
+
+GOOSE_IMPL Node *StructUpdate::Cp1(Inliner &inl) const {
+    if (lowered) return inl.CpBlock(lowered);
+    auto c = inl.ast.New<StructUpdate>(line, type, inl.Cp(base));
+    c->ns = ns;
+    for (auto &fi : inits) {
+        auto f = fi;
+        f.val = inl.Cp(fi.val);
+        c->inits.push_back(f);
+    }
+    return c;
+}
+
+GOOSE_IMPL Node *IsExpr::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
+    Pattern cp;
+    cp.kind = pat.kind;
+    cp.binder = pat.binder;
+    cp.byref = pat.byref;
+    for (auto &it : pat.items) {
+        PatItem pi;
+        pi.lo = it.lo ? inl.Cp(it.lo) : nullptr;
+        pi.hi = it.hi ? inl.Cp(it.hi) : nullptr;
+        pi.inclusive = it.inclusive;
+        cp.items.push_back(pi);
+    }
+    return inl.ast.New<IsExpr>(line, inl.Cp(expr), std::move(cp), ns);
+}
+
+GOOSE_IMPL Node *MatchExpr::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
     auto c = inl.ast.New<MatchExpr>(line, inl.Cp(scrutinee));
+    for (auto s : extra_scrutinees) c->extra_scrutinees.push_back(inl.Cp(s));
     for (auto &arm : arms) {
         MatchArm a;
         a.pat = arm.pat;
@@ -1163,38 +1273,45 @@ inline Node *MatchExpr::Cp1(Inliner &inl) const {
         a.variants = arm.variants;
         a.binder = inl.Remap(arm.binder);
         a.ranges = arm.ranges;
+        a.strpats = arm.strpats;
+        for (auto cap : arm.captures) a.captures.push_back(inl.Remap(cap));
+        a.guard = arm.guard ? inl.Cp(arm.guard) : nullptr;
         a.body = inl.Cp(arm.body);
         c->arms.push_back(a);
     }
     return c;
 }
 
-inline Node *EarlyBlock::Cp1(Inliner &inl) const {
-    return inl.ast.New<EarlyBlock>(line, inl.CpBlock(body));
+GOOSE_IMPL Node *EarlyBlock::Cp1(Inliner &inl) const {
+    auto eb = inl.ast.New<EarlyBlock>(line, inl.CpBlock(body));
+    eb->pm_block = pm_block;
+    return eb;
 }
 
-inline Node *While::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *While::Cp1(Inliner &inl) const {
     return inl.ast.New<While>(line, inl.Cp(cond), inl.CpBlock(body));
 }
 
-inline Node *LoopExpr::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *LoopExpr::Cp1(Inliner &inl) const {
     return inl.ast.New<LoopExpr>(line, inl.CpBlock(body));
 }
 
-inline Node *ForLoop::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *ForLoop::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<ForLoop>(line, byref, var, idxvar, inl.Cp(iter), inl.CpBlock(body));
     c->vartype = vartype;
     c->idxtype = idxtype;
     c->vdef = inl.Remap(vdef);
     c->idxdef = inl.Remap(idxdef);
     c->iterkind = iterkind;
+    c->simd = simd;
+    c->reduce = reduce;
     c->coroctr = inl.Remap(coroctr);
     c->coroend = inl.Remap(coroend);
     c->suspends = suspends;
     return c;
 }
 
-inline Node *Return::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Return::Cp1(Inliner &inl) const {
     auto r = inl.ast.New<Return>(line);
     if (finishes) for (auto s : stores) r->stores.push_back(inl.Cp(s));
     else for (auto v : vals) r->vals.push_back(inl.Cp(v));
@@ -1207,73 +1324,81 @@ inline Node *Return::Cp1(Inliner &inl) const {
     return r;
 }
 
-inline Node *Break::Cp1(Inliner &inl) const {
-    return inl.ast.New<Break>(line, val ? inl.Cp(val) : nullptr);
+GOOSE_IMPL Node *Break::Cp1(Inliner &inl) const {
+    auto b = inl.ast.New<Break>(line, val ? inl.Cp(val) : nullptr);
+    b->pm_exit = pm_exit;
+    return b;
 }
 
-inline Node *VarDecl::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *VarDecl::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<VarDecl>(line, isvar);
     c->isconst = isconst;
     c->reusable = reusable;
     c->isglobal = isglobal;
     c->byref = byref;
     c->inline_arg = inline_arg;
+    c->synthetic_header = synthetic_header;
     c->names = names;
     c->type = type;
     c->coroparam = coroparam;
-    for (auto i : inits) c->inits.push_back(inl.Cp(i));
+    for (auto s : lowered_stmts) c->lowered_stmts.push_back(inl.Cp(s));
+    if (lowered_stmts.empty()) for (auto i : inits) c->inits.push_back(inl.Cp(i));
     for (auto d : defs) c->defs.push_back(inl.Remap(d));
     return c;
 }
 
-inline Node *Assign::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *Assign::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<Assign>(line, op, inl.Cp(lval), inl.Cp(rhs));
     c->pointee = pointee;
     return c;
 }
 
-inline Node *IncDec::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *IncDec::Cp1(Inliner &inl) const {
     return inl.ast.New<IncDec>(line, op, inl.Cp(lval));
 }
 
-inline Node *InlineBlock::Cp1(Inliner &inl) const {
+GOOSE_IMPL Node *InlineBlock::Cp1(Inliner &inl) const {
     return inl.ast.New<InlineBlock>(line, sf, spec, inl.CpBlock(body));
 }
 
 // A nested declaration copies inert; its own specializations are separate
 // trees (and any still-called one blocks inlining, see the header comment).
-inline Node *FnDecl::Cp1(Inliner &inl) const { return inl.ast.New<FnDecl>(line, sf); }
+GOOSE_IMPL Node *FnDecl::Cp1(Inliner &inl) const { return inl.ast.New<FnDecl>(line, sf); }
 
 // FunVal templates and top-level declarations never appear inside a checked,
 // inlinable body.
-inline Node *FunVal::Cp1(Inliner &) const { assert(false); return const_cast<FunVal *>(this); }
-inline Node *StructDecl::Cp1(Inliner &) const { assert(false); return const_cast<StructDecl *>(this); }
-inline Node *EnumDecl::Cp1(Inliner &) const { assert(false); return const_cast<EnumDecl *>(this); }
-inline Node *AliasDecl::Cp1(Inliner &) const { assert(false); return const_cast<AliasDecl *>(this); }
+GOOSE_IMPL Node *FunVal::Cp1(Inliner &) const { assert(false); return const_cast<FunVal *>(this); }
+GOOSE_IMPL Node *StructDecl::Cp1(Inliner &) const { assert(false); return const_cast<StructDecl *>(this); }
+GOOSE_IMPL Node *EnumDecl::Cp1(Inliner &) const { assert(false); return const_cast<EnumDecl *>(this); }
+GOOSE_IMPL Node *AliasDecl::Cp1(Inliner &) const { assert(false); return const_cast<AliasDecl *>(this); }
 
 // ---------------------------------------------------------------------------
 // Opt: fold, propagate, and inline below each node, one override per node
 // kind; each returns the possibly replaced node. Children are optimized
 // first, then constant operands combine bottom-up in the same visit.
 
-inline Node *IntLit::Opt(Optimizer &) { return this; }
-inline Node *FltLit::Opt(Optimizer &) { return this; }
-inline Node *BoolLit::Opt(Optimizer &) { return this; }
-inline Node *StrLit::Opt(Optimizer &) { return this; }
-inline Node *NullLit::Opt(Optimizer &) { return this; }
-inline Node *SelfRef::Opt(Optimizer &) { return this; }
-inline Node *Continue::Opt(Optimizer &) { return this; }
+GOOSE_IMPL Node *IntLit::Opt(Optimizer &) { return this; }
+GOOSE_IMPL Node *FltLit::Opt(Optimizer &) { return this; }
+GOOSE_IMPL Node *BoolLit::Opt(Optimizer &) { return this; }
+GOOSE_IMPL Node *StrLit::Opt(Optimizer &) { return this; }
+GOOSE_IMPL Node *NullLit::Opt(Optimizer &) { return this; }
+GOOSE_IMPL Node *SelfRef::Opt(Optimizer &) { return this; }
+GOOSE_IMPL Node *Continue::Opt(Optimizer &) { return this; }
 
 // A body with nothing left in it leaves an empty block behind, which
 // OptStmt drops with the statement.
-inline Node *Defer::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Defer::Opt(Optimizer &o) {
     o.OptBlock(body);
     if (body->stmts.empty() && !body->tail) return body;
     return this;
 }
-inline Node *FnDecl::Opt(Optimizer &) { return this; }   // Inert statement.
+GOOSE_IMPL Node *FnDecl::Opt(Optimizer &) { return this; }   // Inert statement.
 
-inline Node *Ident::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Ident::Opt(Optimizer &o) {
+    if (constresolved) {
+        constresolved = o.Opt(constresolved);
+        return constresolved;
+    }
     if (genericint) {
         auto n = o.ast.New<IntLit>(line, *genericint);
         n->fixedtype = exprtype;
@@ -1290,7 +1415,7 @@ inline Node *Ident::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *Unary::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Unary::Opt(Optimizer &o) {
     child = op == T_BITAND ? o.OptViewed(child) : o.Opt(child);
     // - and ~ compute at their operand's type (§6.1); the node's own exprtype
     // is the slot the result lands in, which can be wider.
@@ -1329,7 +1454,7 @@ inline Node *Unary::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *Binary::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Binary::Opt(Optimizer &o) {
     if (op == T_ANDAND || op == T_OROR) {
         left = o.Opt(left);
         if (auto lb = Is<BoolLit>(left)) {
@@ -1404,7 +1529,7 @@ inline Node *Binary::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *Dot::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Dot::Opt(Optimizer &o) {
     obj = IsField() && o.Viewed(this) ? o.OptViewed(obj) : o.Opt(obj);
     if (member == B_LEN)
         if (auto s = Is<StrLit>(obj)) return o.NewInt(this, (int64_t)s->val.size());
@@ -1425,9 +1550,10 @@ inline Node *Dot::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *Call::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Call::Opt(Optimizer &o) {
     // A coroutine's call is the block the checker restated it as.
     if (lowered) return o.Opt(lowered);
+    if (builtin == B_TUPLE_CTOR && defaultinit) return o.Opt(defaultinit);
     // Before the arguments: a chain of min or max calls is still calls.
     if (auto r = o.TryReassoc(this)) return r;
     // A member builtin works on its receiver where it stands (bytes_of
@@ -1450,26 +1576,28 @@ inline Node *Call::Opt(Optimizer &o) {
             return o.EmptyBlock(this);
         }
     }
-    if (auto r = o.TryInline(this)) return r;
+    if (this != o.monoid_hold) {
+        if (auto r = o.TryInline(this)) return r;
+    }
     if (auto r = o.TryBaseCase(this)) return r;
     return this;
 }
 
-inline Node *Index::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Index::Opt(Optimizer &o) {
     // The element is read after the index runs.
     obj = o.Viewed(this) || !Optimizer::CodeFree(idx) ? o.OptViewed(obj) : o.Opt(obj);
     idx = o.Opt(idx);
     return this;
 }
 
-inline Node *SliceExpr::Opt(Optimizer &o) {
+GOOSE_IMPL Node *SliceExpr::Opt(Optimizer &o) {
     obj = o.OptViewed(obj);
     if (lo) lo = o.Opt(lo);
     if (hi) hi = o.Opt(hi);
     return this;
 }
 
-inline Node *AsCast::Opt(Optimizer &o) {
+GOOSE_IMPL Node *AsCast::Opt(Optimizer &o) {
     child = o.Opt(child);
     auto tt = totype;
     // A conversion into an index type checks against the array's length at
@@ -1517,13 +1645,13 @@ inline Node *AsCast::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *RangeExpr::Opt(Optimizer &o) {
+GOOSE_IMPL Node *RangeExpr::Opt(Optimizer &o) {
     lo = o.Opt(lo);
     hi = o.Opt(hi);
     return this;
 }
 
-inline Node *ArrayLit::Opt(Optimizer &o) {
+GOOSE_IMPL Node *ArrayLit::Opt(Optimizer &o) {
     for (auto &e : elems) e = o.Opt(e);
     if (fillval) fillval = o.OptIn(this, fillval);
     if (fillcount) fillcount = o.Opt(fillcount);
@@ -1531,12 +1659,12 @@ inline Node *ArrayLit::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *StructLit::Opt(Optimizer &o) {
+GOOSE_IMPL Node *StructLit::Opt(Optimizer &o) {
     for (auto &fi : inits) fi.val = o.Opt(fi.val);
     return this;
 }
 
-inline Node *Block::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Block::Opt(Optimizer &o) {
     o.OptBlock(this);
     // A statement-less block is just its tail expression. Branch and body
     // slots are typed Block* and optimized in place elsewhere, so this
@@ -1546,7 +1674,23 @@ inline Node *Block::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *IfExpr::Opt(Optimizer &o) {
+GOOSE_IMPL Node *TryExpr::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
+    return this;
+}
+
+GOOSE_IMPL Node *StructUpdate::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
+    return this;
+}
+
+GOOSE_IMPL Node *IsExpr::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
+    return this;
+}
+
+GOOSE_IMPL Node *IfExpr::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
     cond = o.Opt(cond);
     auto b = Is<BoolLit>(cond);
     if (b) {
@@ -1588,10 +1732,13 @@ inline Node *IfExpr::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *MatchExpr::Opt(Optimizer &o) {
+GOOSE_IMPL Node *MatchExpr::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
     scrutinee = o.Opt(scrutinee);
     MatchArm *sel = nullptr;
-    if (auto iv = Is<IntLit>(scrutinee)) {
+    auto hasguard = false;
+    for (auto &arm : arms) if (arm.guard) hasguard = true;
+    if (!hasguard) if (auto iv = Is<IntLit>(scrutinee)) {
         // An integer match on a constant selects its arm statically (first
         // matching arm; a _ arm is guaranteed present). Compare at the
         // scrutinee's signedness.
@@ -1614,7 +1761,10 @@ inline Node *MatchExpr::Opt(Optimizer &o) {
         }
     }
     o.branchdepth++;
-    for (auto &arm : arms) arm.body = o.OptIn(this, arm.body);
+    for (auto &arm : arms) {
+        if (arm.guard) arm.guard = o.Opt(arm.guard);
+        arm.body = o.OptIn(this, arm.body);
+    }
     o.branchdepth--;
     // The selected arm's value of a type the match widened, as IfExpr::Opt
     // folds a constant condition's branch.
@@ -1626,12 +1776,12 @@ inline Node *MatchExpr::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *EarlyBlock::Opt(Optimizer &o) {
+GOOSE_IMPL Node *EarlyBlock::Opt(Optimizer &o) {
     o.OptBlock(body);
     return this;
 }
 
-inline Node *While::Opt(Optimizer &o) {
+GOOSE_IMPL Node *While::Opt(Optimizer &o) {
     o.loopdepth++;
     o.loopnodes.push_back(this);
     cond = o.OptIn(this, cond);
@@ -1647,7 +1797,7 @@ inline Node *While::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *LoopExpr::Opt(Optimizer &o) {
+GOOSE_IMPL Node *LoopExpr::Opt(Optimizer &o) {
     o.loopdepth++;
     o.loopnodes.push_back(this);
     o.OptBlock(body);
@@ -1656,23 +1806,52 @@ inline Node *LoopExpr::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *ForLoop::Opt(Optimizer &o) {
+GOOSE_IMPL Node *ForLoop::Opt(Optimizer &o) {
     iter = o.OptViewed(iter);
+    auto saved_hold = o.monoid_hold;
+    Node *only = body->stmts.size() == 1 && !body->tail ? body->stmts[0]
+               : body->stmts.empty() ? body->tail : nullptr;
+    if (auto a = Is<Assign>(only); a && a->op == T_ASSIGN && !a->pointee) {
+        auto id = Is<Ident>(a->lval);
+        auto acc = id ? id->vdef : nullptr;
+        if (acc && acc->type &&
+            (acc->type->kind == TY_BOOL ||
+             (acc->type->kind == TY_INT && acc->type->intstorage != IS_VARINT))) {
+            if (auto c = Is<Call>(a->rhs); c && c->spec && c->spec->sf && !c->spec->sf->isextern &&
+                c->builtin < 0 && c->dispatch.empty() && !c->fvbody && c->args.size() == 2) {
+                auto sp = c->spec;
+                if (sp->params.size() == 2 && sp->rets.size() == 1 &&
+                    Optimizer::SameType(acc->type, sp->params[0]->type) &&
+                    Optimizer::SameType(acc->type, sp->params[1]->type) &&
+                    Optimizer::SameType(acc->type, sp->rets[0])) {
+                    auto a0 = Is<Ident>(c->args[0]), a1 = Is<Ident>(c->args[1]);
+                    if ((a0 && a0->vdef == acc) != (a1 && a1->vdef == acc)) {
+                        for (auto &n : sp->sf->notes)
+                            if (n.name == "monoid" || n.name == "associative") {
+                                o.monoid_hold = c;
+                                break;
+                            }
+                    }
+                }
+            }
+        }
+    }
     o.loopdepth++;
     o.loopnodes.push_back(this);
     o.OptBlock(body);
     o.loopnodes.pop_back();
     o.loopdepth--;
+    o.monoid_hold = saved_hold;
     return this;
 }
 
-inline Node *Return::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Return::Opt(Optimizer &o) {
     if (finishes) for (auto &s : stores) s = o.Opt(s);
     else for (auto &v : vals) v = o.Opt(v);
     return this;
 }
 
-inline Node *Yield::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Yield::Opt(Optimizer &o) {
     if (val) val = o.Opt(val);
     for (auto &k : kept) {
         k.store = o.Opt(k.store);
@@ -1681,12 +1860,12 @@ inline Node *Yield::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *Break::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Break::Opt(Optimizer &o) {
     if (val) val = o.Opt(val);
     return this;
 }
 
-inline Node *Assign::Opt(Optimizer &o) {
+GOOSE_IMPL Node *Assign::Opt(Optimizer &o) {
     // The lval is safe to walk: written or address-taken variables are never
     // in consts, so their Idents pass through untouched.
     lval = o.Opt(lval);
@@ -1694,22 +1873,22 @@ inline Node *Assign::Opt(Optimizer &o) {
     return this;
 }
 
-inline Node *IncDec::Opt(Optimizer &o) {
+GOOSE_IMPL Node *IncDec::Opt(Optimizer &o) {
     lval = o.Opt(lval);
     return this;
 }
 
-inline Node *InlineBlock::Opt(Optimizer &o) {
+GOOSE_IMPL Node *InlineBlock::Opt(Optimizer &o) {
     o.OptBlock(body);
     return this;
 }
 
 // VarDecls are handled by Optimizer::OptStmt (they can be dropped, which the
 // return-a-node shape cannot express); the rest never appear inside bodies.
-inline Node *VarDecl::Opt(Optimizer &) { assert(false); return this; }
-inline Node *FunVal::Opt(Optimizer &) { assert(false); return this; }
-inline Node *StructDecl::Opt(Optimizer &) { assert(false); return this; }
-inline Node *EnumDecl::Opt(Optimizer &) { assert(false); return this; }
-inline Node *AliasDecl::Opt(Optimizer &) { assert(false); return this; }
+GOOSE_IMPL Node *VarDecl::Opt(Optimizer &) { assert(false); return this; }
+GOOSE_IMPL Node *FunVal::Opt(Optimizer &) { assert(false); return this; }
+GOOSE_IMPL Node *StructDecl::Opt(Optimizer &) { assert(false); return this; }
+GOOSE_IMPL Node *EnumDecl::Opt(Optimizer &) { assert(false); return this; }
+GOOSE_IMPL Node *AliasDecl::Opt(Optimizer &) { assert(false); return this; }
 
 }  // namespace goose

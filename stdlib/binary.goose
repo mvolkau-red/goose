@@ -17,18 +17,26 @@ fn read_bytes(data: const u8[:], at: i64, size: i64) -> const u8[:], bool {
     return data[at..at + size], true;
 }
 // Little- and big-endian values at an offset the caller has checked.
-fn u16le(data: const u8[:], at: i64) -> u16 { data[at] | (data[at + 1] as u16 << 8) }
-fn u32le(data: const u8[:], at: i64) -> u32 { u16le(data, at) | (u16le(data, at + 2) as u32 << 16) }
-fn u64le(data: const u8[:], at: i64) -> u64 { u32le(data, at) | (u32le(data, at + 4) as u64 << 32) }
-fn u16be(data: const u8[:], at: i64) -> u16 { (data[at] as u16 << 8) | data[at + 1] }
-fn u32be(data: const u8[:], at: i64) -> u32 { (u16be(data, at) as u32 << 16) | u16be(data, at + 2) }
-fn u64be(data: const u8[:], at: i64) -> u64 { (u32be(data, at) as u64 << 32) | u32be(data, at + 4) }
+pure fn u16le(data: const u8[:], at: i64) -> u16 { data[at] | (data[at + 1] as u16 << 8) }
+pure fn u32le(data: const u8[:], at: i64) -> u32 { load_le32(data, at) as! u32 }
+pure fn u64le(data: const u8[:], at: i64) -> u64 { load_le64(data, at) }
+pure fn u16be(data: const u8[:], at: i64) -> u16 { byte_swap(u16le(data, at)) }
+pure fn u32be(data: const u8[:], at: i64) -> u32 { byte_swap(u32le(data, at)) }
+pure fn u64be(data: const u8[:], at: i64) -> u64 { byte_swap(u64le(data, at)) }
+
+// In-place little-endian stores at an offset the caller has checked.
+inline fn put_u16le(dst: u8[:], off: i64, v: u16) {
+    dst[off] = v as! u8;
+    dst[off + 1] = (v >> 8) as! u8;
+}
+inline fn put_u32le(dst: u8[:], off: i64, v: u32) { store_le32(dst, off, v); }
+inline fn put_u64le(dst: u8[:], off: i64, v: u64) { store_le64(dst, off, v); }
 
 // Floats keep their bits exactly, NaN payloads included.
-extern fn f32_of_bits(bits: u32) -> f32 = "gs_f32_from_bits";
-extern fn f64_of_bits(bits: u64) -> f64 = "gs_f64_from_bits";
-extern fn bits_of_f32(v: f32) -> u32 = "gs_f32_to_bits";
-extern fn bits_of_f64(v: f64) -> u64 = "gs_f64_to_bits";
+pure extern fn f32_of_bits(bits: u32) -> f32 = "gs_f32_from_bits";
+pure extern fn f64_of_bits(bits: u64) -> f64 = "gs_f64_from_bits";
+pure extern fn bits_of_f32(v: f32) -> u32 = "gs_f32_to_bits";
+pure extern fn bits_of_f64(v: f64) -> u64 = "gs_f64_to_bits";
 
 fn read_u8(data: const u8[:], at: i64) -> u8, bool {
     if !range_ok(data, at, 1) { return 0, false; }
@@ -108,9 +116,8 @@ fn read_f64be(data: const u8[:], at: i64) -> f64, bool {
 fn read_name(data: const u8[:], at: i64, width: i64) -> const u8[:], bool {
     let field, ok = read_bytes(data, at, width);
     if !ok { return field, false; }
-    var size = 0;
-    while size < field.len && field[size] != 0 { size++; }
-    return field[..size], true;
+    let z = find_byte(field, 0);
+    return if z < 0 { field } else { field[..z] }, true;
 }
 
 // A variable-width byte string must end in a NUL within this slice.
@@ -237,36 +244,99 @@ fn subreader(r: Reader&, size: i64) -> Reader, bool {
 fn write_u8(out: u8[>..]&, v: u8) { out.push(v); }
 fn write_i8(out: u8[>..]&, v: i8) { out.push(v as! u8); }
 fn write_u16le(out: u8[>..]&, v: u16) {
-    out.push(v as! u8);
-    out.push((v >> 8) as! u8);
+    var b: u8[2] = [v as! u8, (v >> 8) as! u8];
+    out.append(b[..]);
 }
 fn write_i16le(out: u8[>..]&, v: i16) { write_u16le(out, v as! u16); }
 fn write_u32le(out: u8[>..]&, v: u32) {
-    write_u16le(out, v as! u16);
-    write_u16le(out, (v >> 16) as! u16);
+    var b: u8[4] = [v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8];
+    out.append(b[..]);
 }
 fn write_i32le(out: u8[>..]&, v: i32) { write_u32le(out, v as! u32); }
 fn write_u64le(out: u8[>..]&, v: u64) {
-    write_u32le(out, v as! u32);
-    write_u32le(out, (v >> 32) as! u32);
+    var b: u8[8] = [
+        v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8,
+        (v >> 32) as! u8, (v >> 40) as! u8, (v >> 48) as! u8, (v >> 56) as! u8,
+    ];
+    out.append(b[..]);
 }
 fn write_i64le(out: u8[>..]&, v: i64) { write_u64le(out, v as! u64); }
 fn write_f32le(out: u8[>..]&, v: f32) { write_u32le(out, bits_of_f32(v)); }
 fn write_f64le(out: u8[>..]&, v: f64) { write_u64le(out, bits_of_f64(v)); }
 fn write_u16be(out: u8[>..]&, v: u16) {
-    out.push((v >> 8) as! u8);
-    out.push(v as! u8);
+    var b: u8[2] = [(v >> 8) as! u8, v as! u8];
+    out.append(b[..]);
 }
 fn write_i16be(out: u8[>..]&, v: i16) { write_u16be(out, v as! u16); }
 fn write_u32be(out: u8[>..]&, v: u32) {
-    write_u16be(out, (v >> 16) as! u16);
-    write_u16be(out, v as! u16);
+    var b: u8[4] = [(v >> 24) as! u8, (v >> 16) as! u8, (v >> 8) as! u8, v as! u8];
+    out.append(b[..]);
 }
 fn write_i32be(out: u8[>..]&, v: i32) { write_u32be(out, v as! u32); }
 fn write_u64be(out: u8[>..]&, v: u64) {
-    write_u32be(out, (v >> 32) as! u32);
-    write_u32be(out, v as! u32);
+    var b: u8[8] = [
+        (v >> 56) as! u8, (v >> 48) as! u8, (v >> 40) as! u8, (v >> 32) as! u8,
+        (v >> 24) as! u8, (v >> 16) as! u8, (v >> 8) as! u8, v as! u8,
+    ];
+    out.append(b[..]);
 }
 fn write_i64be(out: u8[>..]&, v: i64) { write_u64be(out, v as! u64); }
 fn write_f32be(out: u8[>..]&, v: f32) { write_u32be(out, bits_of_f32(v)); }
 fn write_f64be(out: u8[>..]&, v: f64) { write_u64be(out, bits_of_f64(v)); }
+
+// ---- Stage 36B: Zero-temp linear length-prefix PatchScope (Axiom A1) ----
+// Reserves a fixed 4-byte or 8-byte length prefix directly in `out`, then patches
+// the exact payload byte count in place on `seal_*_scope` (0 scratch `[>..]` buffers).
+// Because `PatchScope` is returned as `linear PatchScope`, forgetting to seal a frame
+// on any path is a compile-time error!
+sealed struct PatchScope {
+    off:   i64,
+    start: i64,
+}
+
+fn put_u32be(dst: u8[:], off: i64, v: u32) {
+    assert(off >= 0 && off <= dst.len - 4);
+    dst[off] = (v >> 24) as! u8;
+    dst[off + 1] = (v >> 16) as! u8;
+    dst[off + 2] = (v >> 8) as! u8;
+    dst[off + 3] = v as! u8;
+}
+
+trusted fn open_u32_scope(out: u8[>..]&) -> linear PatchScope {
+    let off = out.len;
+    write_u32le(out, 0);
+    return PatchScope { off: off, start: out.len };
+}
+
+trusted fn seal_u32_scope(out: u8[>..]&, s: linear PatchScope) -> i64 {
+    let n = out.len - s.start;
+    assert(n >= 0 && n <= 0xFFFFFFFF && s.off >= 0 && s.off <= out.len - 4);
+    put_u32le(out[..], s.off, n as! u32);
+    return n;
+}
+
+trusted fn open_u32be_scope(out: u8[>..]&) -> linear PatchScope {
+    let off = out.len;
+    write_u32be(out, 0);
+    return PatchScope { off: off, start: out.len };
+}
+
+trusted fn seal_u32be_scope(out: u8[>..]&, s: linear PatchScope) -> i64 {
+    let n = out.len - s.start;
+    assert(n >= 0 && n <= 0xFFFFFFFF && s.off >= 0 && s.off <= out.len - 4);
+    put_u32be(out[..], s.off, n as! u32);
+    return n;
+}
+
+trusted fn open_u64_scope(out: u8[>..]&) -> linear PatchScope {
+    let off = out.len;
+    write_u64le(out, 0);
+    return PatchScope { off: off, start: out.len };
+}
+
+trusted fn seal_u64_scope(out: u8[>..]&, s: linear PatchScope) -> i64 {
+    let n = out.len - s.start;
+    assert(n >= 0 && s.off >= 0 && s.off <= out.len - 8);
+    put_u64le(out[..], s.off, n as! u64);
+    return n;
+}

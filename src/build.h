@@ -4,6 +4,10 @@
 // Intermediates live under GOOSE_HOME; the executable lands beside the root
 // source unless -o says otherwise.
 #pragma once
+#ifdef __linux__
+#include <unistd.h>
+#include <sys/wait.h>
+#endif
 
 namespace goose {
 
@@ -20,8 +24,57 @@ struct BuildOptions {
     bool dryrun = false;      // --dry-run: print the commands and run nothing
     bool standalone = false;  // --standalone: no runtime object
     bool shared = false;      // --shared: build a self-contained shared library
+    bool fast = false;        // --fast: compile shards in-process with vendored TinyCC
+    bool noshards = false;    // --no-shards: emit and compile one single C translation unit
     string exe;               // -o: the executable/library; "" puts it beside the root source
+    TargetSpec target = HostTargetSpec();
+    bool release = false;     // --release: -O3 (MSVC /O2 /Ob3) release codegen
+    bool checked = false;     // --profile checked: -O3 codegen with GS_DEBUG=1 + runtime contracts ON
+    bool opt_remarks = false; // --opt-remarks[=inline,vec,slp,regalloc]: emit C compiler optimization remarks
+    string opt_remarks_filter; // optional CSV filter (inline,vec,slp,regalloc,all); empty => loop-vectorize
+    string cpu;               // --cpu=<arch|native>: target microarchitecture (-march/-mcpu)
+    string lto;               // --lto[=thin|full]: cross-TU LTO (-flto=thin|auto / MSVC /GL+/LTCG)
+    string pgo_gen;           // --pgo-gen[=dir]: PGO instrumentation directory
+    string pgo_use;           // --pgo-use=<path>: PGO profile path/directory
+    string pgo_use_hash;      // Content/stat hash of pgo_use so regenerated profiles bust cache
+    bool staticlib = false;   // --static-lib: build a self-contained static archive (.a/.lib)
+
+    bool HasCustomProfile() const {
+        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty();
+    }
 };
+
+inline string HashPgoProfile(const string &path) {
+    std::error_code ec;
+    filesystem::path p(path);
+    string sig = path;
+    if (filesystem::is_regular_file(p, ec)) {
+        string bytes;
+        if (LoadFile(path, bytes)) return Hex8(cat(path, "|", Hex8(bytes)));
+        auto sz = filesystem::file_size(p, ec);
+        auto mt = filesystem::last_write_time(p, ec).time_since_epoch().count();
+        Append(sig, "|", (long long)sz, "|", (long long)mt);
+    } else if (filesystem::is_directory(p, ec)) {
+        vector<string> ents;
+        for (auto &de : filesystem::directory_iterator(p, ec)) {
+            if (!de.is_regular_file(ec)) continue;
+            auto sz = de.file_size(ec);
+            auto mt = de.last_write_time(ec).time_since_epoch().count();
+            ents.push_back(cat(de.path().filename().string(), ":", (long long)sz, ":", (long long)mt));
+        }
+        std::sort(ents.begin(), ents.end());
+        for (auto &e : ents) Append(sig, "\n", e);
+    }
+    return Hex8(sig);
+}
+
+inline bool IsValidCpuArch(const string &s) {
+    if (s.empty() || s.size() > 64 || s.find("..") != string::npos) return false;
+    for (unsigned char c : s) {
+        if (!(isalnum(c) || c == '-' || c == '_' || c == '.' || c == '+')) return false;
+    }
+    return s[0] != '-';
+}
 
 inline string AbsolutePath(const string &path) {
     std::error_code ec;
@@ -46,58 +99,197 @@ struct Builder {
     const BuildOptions &opts;
     FILE *msgs;
 
+    vector<string> CcPrefix() const {
+        if (!tc.cc_argv.empty()) return tc.cc_argv;
+        return { tc.cc };
+    }
+
+    const string &TargetOs() const { return opts.target.os; }
+    const string &TargetArch() const { return opts.target.arch; }
+    bool IsWasm() const { return TargetArch() == "wasm32" || TargetArch() == "wasm64"; }
+
+    bool IsGcc() const { return tc.style != "msvc" && (tc.name == "gcc" || tc.name == "cc"); }
+    bool IsClangCl() const { return tc.style == "msvc" && tc.name == "clang-cl"; }
+
+    string ProfileTag(bool include_pic = true) const {
+        string tag = opts.debug ? "debug" : (opts.fast ? "fast" : (opts.checked ? "checked" : (opts.release ? "O3" : "release")));
+        if (!opts.debug && !opts.fast) {
+            if (!opts.cpu.empty()) Append(tag, "-cpu_", opts.cpu);
+            if (!opts.lto.empty()) Append(tag, "-lto_", opts.lto);
+            if (!opts.pgo_gen.empty()) Append(tag, "-pgog_", Hex8(opts.pgo_gen));
+            if (!opts.pgo_use.empty())
+                Append(tag, "-pgou_", opts.pgo_use_hash.empty() ? Hex8(opts.pgo_use) : opts.pgo_use_hash);
+        } else if (IsWasm() && !opts.cpu.empty()) {
+            Append(tag, "-cpu_", opts.cpu);
+        }
+        if (include_pic && (opts.shared || opts.staticlib)) tag += "-pic";
+        return tag;
+    }
+
+    string NativeProfileSuffix() const {
+        if (!opts.HasCustomProfile()) return "";
+        return cat("-", ProfileTag(false));
+    }
+
     // The compile flags of both styles: optimization, or debug information
     // and none of it, then the toolchain's own cflags. Defines go into the C
     // itself (main.cpp), never here.
-    vector<string> CFlags() const {
+    vector<string> CFlags(bool with_remarks = false) const {
         vector<string> f;
         if (tc.style == "msvc") {
             f = { "/nologo" };
             if (opts.debug) f.push_back("/Od"), f.push_back("/Zi");
+            else if (opts.fast) f.push_back("/Od");
+            else if (opts.release || opts.checked) { f.push_back("/O2"); f.push_back("/Ob3"); }
             else f.push_back("/O2");
+            if (!opts.debug && !opts.fast) {
+                if (IsClangCl()) {
+                    if (!opts.cpu.empty())
+                        f.push_back(cat(TargetArch() == "aarch64" ? "/clang:-mcpu=" : "/clang:-march=", opts.cpu));
+                    if (!opts.lto.empty())
+                        f.push_back(opts.lto == "thin" ? "-flto=thin" : "-flto");
+                    if (!opts.pgo_gen.empty())
+                        f.push_back(cat("-fprofile-instr-generate=", opts.pgo_gen, "/goose_%p.profraw"));
+                    else if (!opts.pgo_use.empty())
+                        f.push_back(cat("-fprofile-instr-use=", opts.pgo_use));
+                } else {
+                    if (!opts.cpu.empty() || !opts.pgo_gen.empty() || !opts.pgo_use.empty())
+                        throw CompileError { "--cpu, --pgo-gen, and --pgo-use are not supported with MSVC cl.exe; use --cc clang-cl or --cc clang" };
+                    if (!opts.lto.empty()) f.push_back("/GL");
+                }
+            }
         } else if (opts.debug) {
             f = { "-O0", "-g" };
+        } else if (opts.fast) {
+            f = { "-O0" };
         } else {
-            f = { "-O2" };
+            f = { (opts.release || opts.checked) ? "-O3" : "-O2" };
+            if (opts.release && TargetOs() != "wasi" && tc.name != "tcc") {
+                if (IsGcc()) f.push_back("-falign-loops=32");
+                f.push_back("-falign-functions=32");
+            }
+            if (!IsWasm()) {
+                if (!opts.cpu.empty()) {
+                    f.push_back(cat(TargetArch() == "aarch64" ? "-mcpu=" : "-march=", opts.cpu));
+                } else if (TargetArch() == "x86_64" && tc.name != "zig") {
+                    bool hasarch = false;
+                    for (auto &c : tc.cflags)
+                        if (c.rfind("-march=", 0) == 0 || c.rfind("-mcpu=", 0) == 0) hasarch = true;
+                    if (!hasarch) f.push_back("-march=x86-64-v2");
+                }
+            }
+            if (!opts.lto.empty()) {
+                if (opts.lto == "thin") f.push_back(IsGcc() ? "-flto=auto" : "-flto=thin");
+                else f.push_back(IsGcc() ? "-flto=auto" : "-flto");
+            }
+            if (!opts.pgo_gen.empty()) {
+                bool is_clang = tc.name.find("clang") != string::npos || tc.name == "zig";
+                if (is_clang) f.push_back(cat("-fprofile-instr-generate=", opts.pgo_gen, "/goose_%p.profraw"));
+                else f.push_back(cat("-fprofile-generate=", opts.pgo_gen));
+            } else if (!opts.pgo_use.empty()) {
+                bool is_clang = tc.name.find("clang") != string::npos || tc.name == "zig";
+                if (is_clang) f.push_back(cat("-fprofile-instr-use=", opts.pgo_use));
+                else {
+                    f.push_back(cat("-fprofile-use=", opts.pgo_use));
+                    f.push_back("-fprofile-correction");
+                }
+            }
+        }
+        if ((opts.shared || opts.staticlib) && tc.style != "msvc" && TargetOs() != "windows" && !IsWasm())
+            f.push_back("-fPIC");
+        if (IsWasm()) {
+            f.push_back("-ffunction-sections");
+            f.push_back("-fdata-sections");
+            if (opts.cpu == "relaxed-simd") {
+                f.push_back("-msimd128");
+                f.push_back("-mrelaxed-simd");
+            } else if (opts.cpu != "no-simd") {
+                f.push_back("-msimd128");
+            }
+        }
+        if (with_remarks && opts.opt_remarks && tc.name != "tcc") {
+            bool want_vec = false, want_slp = false, want_inline = false, want_regalloc = false;
+            if (opts.opt_remarks_filter.empty()) {
+                want_vec = true;
+            } else {
+                size_t p = 0;
+                const string &flt = opts.opt_remarks_filter;
+                while (p < flt.size()) {
+                    size_t c = flt.find(',', p);
+                    string tok = flt.substr(p, c == string::npos ? string::npos : c - p);
+                    if (tok == "vec") want_vec = true;
+                    else if (tok == "slp") want_slp = true;
+                    else if (tok == "inline") want_inline = true;
+                    else if (tok == "regalloc") want_regalloc = true;
+                    else if (tok == "all") { want_vec = want_slp = want_inline = want_regalloc = true; }
+                    if (c == string::npos) break;
+                    p = c + 1;
+                }
+                if (!want_vec && !want_slp && !want_inline && !want_regalloc) want_vec = true;
+            }
+            if (tc.style != "msvc" && IsGcc()) {
+                if (want_vec || want_slp) {
+                    f.push_back("-fopt-info-vec-optimized");
+                    f.push_back("-fopt-info-vec-missed");
+                }
+                if (want_inline) {
+                    f.push_back("-fopt-info-inline-optimized");
+                    f.push_back("-fopt-info-inline-missed");
+                }
+            } else if (tc.style != "msvc" || IsClangCl()) {
+                string re;
+                auto add_re = [&](const char *pat) {
+                    if (!re.empty()) re += "|";
+                    re += pat;
+                };
+                if (want_vec) add_re("loop-vectorize");
+                if (want_slp) add_re("slp-vectorizer");
+                if (want_inline) add_re("inline");
+                if (want_regalloc) add_re("regalloc");
+                const char *pfx = IsClangCl() ? "/clang:" : "";
+                f.push_back(cat(pfx, "-Rpass=", re));
+                f.push_back(cat(pfx, "-Rpass-missed=", re));
+                f.push_back(cat(pfx, "-Rpass-analysis=", re));
+            } else {
+                f.push_back("/Qvec-report:2");
+            }
         }
         for (auto &c : tc.cflags) f.push_back(c);
         return f;
     }
 
     // The system libraries a program links beyond the C library, in the cc
-    // style: none on Windows, where they live in the C runtime.
+    // style: decoupled from host `#ifdef _WIN32` via TargetOs().
     vector<string> SystemLibs() const {
-        #ifdef _WIN32
-            return {};
-        #else
-            if (tc.style == "msvc") return {};
-            vector<string> libs = { "-lm", "-pthread" };
-            #ifdef __linux__
-                // dlopen, for the runtime's dynamic externs: in libdl before
-                // glibc 2.34, and in libc since, where the archive left
-                // behind is empty.
-                libs.push_back("-ldl");
-            #endif
-            return libs;
-        #endif
+        if (tc.style == "msvc" || TargetOs() == "windows" || TargetOs() == "wasi") return {};
+        vector<string> libs = { "-lm", "-pthread" };
+        if (TargetOs() == "linux" && opts.target.abi != "musl") libs.push_back("-ldl");
+        return libs;
     }
 
     // Runs `argv`, `what` being what it does ("compiling the runtime"), with
     // its output kept in `logfile`. False when it failed, after saying so.
-    bool Run(const vector<string> &argv, const string &what, const string &logfile) const {
-        if (opts.dryrun || opts.verbose) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
+    bool Run(const vector<string> &argv, const string &what, const string &logfile,
+             bool use_progress = true, bool stream_out = false) const {
+        if (opts.dryrun || opts.verbose) {
+            if (use_progress) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
+            else ProgressPrint(CommandLineText(argv));
+        }
         if (opts.dryrun) return true;
-        fflush(msgs);
+        if (use_progress) fflush(msgs);
+        bool show = opts.verbose || stream_out;
         ProcessResult r;
-        {
+        if (use_progress) {
             ProgressStep step(what);
-            r = RunProcess(argv, "", opts.verbose);
+            r = RunProcess(argv, "", show);
+        } else {
+            r = RunProcess(argv, "", show);
         }
         if (!logfile.empty()) WriteFileMakingDirs(logfile, r.output);
         if (r.started && r.code == 0) return true;
         auto msg = cat(what, " failed", r.started ? cat(" (exit ", r.code, ")") : string(), ":\n    ",
                        CommandLineText(argv), "\n");
-        if (!opts.verbose) msg += r.output;
+        if (!show) msg += r.output;
         if (!logfile.empty())
             Append(msg, msg.back() == '\n' ? "" : "\n", "(the output is in ", logfile, ")");
         ProgressPrint(msg);
@@ -117,12 +309,14 @@ struct Builder {
     // (a package's includes and defines) after the usual ones. With a
     // `depfile`, the compiler writes there the files it read besides `src`
     // (its headers, and any file it #includes): make's rule, or MSVC's JSON
-    // as DepFileIsJson says.
+    // as DepFileIsJson says. When `use_progress` is false, skips constructing
+    // ProgressStep so worker threads can invoke it concurrently without racing.
     bool CompileObject(const string &src, const string &obj, const string &what,
                        const string &logfile, const vector<string> &extra = {},
-                       const string &depfile = "") const {
-        vector<string> argv = { tc.cc };
-        for (auto &f : CFlags()) argv.push_back(f);
+                       const string &depfile = "", bool use_progress = true) const {
+        bool emit_rmk = opts.opt_remarks && what.find("runtime") == string::npos;
+        vector<string> argv = CcPrefix();
+        for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
         for (auto &f : extra) argv.push_back(f);
         if (!depfile.empty()) {
             if (DepFileIsJson()) {
@@ -148,7 +342,7 @@ struct Builder {
             argv.push_back("-o");
             argv.push_back(obj);
         }
-        return Run(argv, what, logfile);
+        return Run(argv, what, logfile, use_progress, emit_rmk);
     }
 
     // Links `objects` and the system libraries `libs` (LibFlag spellings)
@@ -156,7 +350,7 @@ struct Builder {
     // intermediates: a package's JIT library.
     bool LinkShared(const vector<string> &objects, const vector<string> &libs, const string &out,
                     const string &builddir, const string &logfile, const string &what) const {
-        vector<string> argv = { tc.cc };
+        vector<string> argv = CcPrefix();
         if (tc.style == "msvc") {
             argv.push_back("/nologo");
             argv.push_back("/LD");
@@ -166,6 +360,7 @@ struct Builder {
             for (auto &l : libs) argv.push_back(l);
         } else {
             argv.push_back("-shared");
+            if (!tc.ldflag.empty()) argv.push_back(tc.ldflag);
             for (auto &o : objects) argv.push_back(o);
             argv.push_back("-o");
             argv.push_back(out);
@@ -175,6 +370,129 @@ struct Builder {
         return Run(argv, what, logfile);
     }
 
+    // Compiles `src` to an object and archives it with `objects` and every native-package
+    // `.o`/`.obj` listed in `rsps` into a self-contained static library (`lib<stem>.a` / `<stem>.lib`).
+    bool ArchiveStatic(const string &src, const vector<string> &objects, const vector<string> &rsps,
+                       const string &outlib, const string &builddir, const string &logfile) const {
+        vector<string> all_objs = objects;
+        if (!src.empty()) {
+            auto main_obj = cat(builddir, "/", PathStem(outlib), tc.style == "msvc" ? ".obj" : ".o");
+            if (!CompileObject(src, main_obj, "compiling static library", logfile)) return false;
+            all_objs.push_back(main_obj);
+        }
+        auto has_file = [](const string &p) {
+            std::error_code ec;
+            return filesystem::is_regular_file(p, ec);
+        };
+        for (auto &rpath : rsps) {
+            string text;
+            if (!LoadFile(rpath, text)) {
+                if (!opts.dryrun) {
+                    fprintf(msgs, "error: reading native package response file failed: %s\n", rpath.c_str());
+                    return false;
+                }
+                continue;
+            }
+            size_t pos = 0;
+            while (pos < text.size()) {
+                size_t nl = text.find('\n', pos);
+                auto line = text.substr(pos, nl == string::npos ? string::npos : nl - pos);
+                pos = nl == string::npos ? text.size() : nl + 1;
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+                size_t s0 = 0;
+                while (s0 < line.size() && (line[s0] == ' ' || line[s0] == '\t')) s0++;
+                line = line.substr(s0);
+                if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
+                    if (tc.style != "msvc") {
+                        string unesc;
+                        for (size_t k = 1; k + 1 < line.size(); k++) {
+                            if (line[k] == '\\' && k + 2 < line.size() &&
+                                (line[k + 1] == '"' || line[k + 1] == '\\')) {
+                                unesc.push_back(line[++k]);
+                            } else unesc.push_back(line[k]);
+                        }
+                        line = std::move(unesc);
+                    } else {
+                        line = line.substr(1, line.size() - 2);
+                    }
+                }
+                bool is_obj = (line.size() > 2 && line.compare(line.size() - 2, 2, ".o") == 0) ||
+                              (line.size() > 4 && line.compare(line.size() - 4, 4, ".obj") == 0);
+                bool is_lib = (line.size() > 2 && line.compare(line.size() - 2, 2, ".a") == 0) ||
+                              (line.size() > 4 && line.compare(line.size() - 4, 4, ".lib") == 0);
+                bool is_path = line.find_first_of("/\\") != string::npos || has_file(line);
+                if (is_obj) all_objs.push_back(line);
+                else if (is_lib && is_path) {
+                    if (tc.style == "msvc") all_objs.push_back(line);
+                    else {
+                        fprintf(msgs, "error: --static-lib cannot nest prebuilt archive %s inside a POSIX static archive; link it separately in the host\n", line.c_str());
+                        return false;
+                    }
+                }
+            }
+        }
+        if (!opts.dryrun) {
+            std::error_code ec;
+            filesystem::remove(outlib, ec);
+        }
+        vector<string> argv;
+        if (tc.style == "msvc") {
+            string libtool;
+            if (IsClangCl()) {
+                auto cand = cat(DirOf(tc.cc), "llvm-lib.exe");
+                if (has_file(cand)) libtool = cand;
+                else libtool = FindOnPath("llvm-lib");
+            }
+            if (libtool.empty()) {
+                auto cand = cat(DirOf(tc.cc), "lib.exe");
+                if (has_file(cand)) libtool = cand;
+                else libtool = FindOnPath("lib");
+            }
+            if (libtool.empty()) libtool = "lib";
+            argv.push_back(libtool);
+            argv.push_back("/nologo");
+            argv.push_back(cat("/OUT:", outlib));
+            for (auto &o : all_objs) argv.push_back(o);
+        } else if (tc.name == "zig") {
+            argv.push_back(tc.cc);
+            argv.push_back("ar");
+            argv.push_back("rcs");
+            argv.push_back(outlib);
+            for (auto &o : all_objs) argv.push_back(o);
+        } else {
+#ifdef _WIN32
+            const char *ar_ext = ".exe";
+#else
+            const char *ar_ext = "";
+#endif
+            string ar;
+            if (!opts.lto.empty()) {
+                if (IsGcc()) ar = FindOnPath("gcc-ar");
+                else {
+                    auto cand = cat(DirOf(tc.cc), "llvm-ar", ar_ext);
+                    if (has_file(cand)) ar = cand;
+                    else ar = FindOnPath("llvm-ar");
+                }
+            }
+            if (ar.empty()) {
+                auto cand = cat(DirOf(tc.cc), "llvm-ar", ar_ext);
+                if (has_file(cand)) ar = cand;
+                else if (!(ar = FindOnPath("llvm-ar")).empty()) {}
+                else {
+                    auto cand2 = cat(DirOf(tc.cc), "ar", ar_ext);
+                    if (has_file(cand2)) ar = cand2;
+                    else ar = FindOnPath("ar");
+                }
+            }
+            if (ar.empty()) ar = "ar";
+            argv.push_back(ar);
+            argv.push_back("rcs");
+            argv.push_back(outlib);
+            for (auto &o : all_objs) argv.push_back(o);
+        }
+        return Run(argv, "archiving static library", logfile);
+    }
+
     // Compiles `src` and links it with `objects` and the response files
     // `rsps` into `exe`, with `builddir` taking the intermediates: an
     // executable, or with --shared a shared library, whose C holds the
@@ -182,58 +500,97 @@ struct Builder {
     // position independent already (native.h).
     bool Link(const string &src, const vector<string> &objects, const vector<string> &rsps,
               const string &exe, const string &builddir, const string &logfile) const {
-        vector<string> argv = { tc.cc };
-        for (auto &f : CFlags()) argv.push_back(f);
+        bool emit_rmk = !src.empty() && opts.opt_remarks;
+        vector<string> argv = CcPrefix();
+        for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
+        auto append_objects = [&] {
+            if (objects.size() > 32 && !opts.dryrun) {
+                auto rsp = cat(builddir, "/objs.rsp");
+                string list;
+                for (auto &o : objects) {
+                    list.push_back('"');
+                    for (char ch : o) {
+                        if (tc.style != "msvc" && (ch == '\\' || ch == '"')) list.push_back('\\');
+                        list.push_back(ch);
+                    }
+                    list.append("\"\n");
+                }
+                if (!WriteFileMakingDirs(rsp, list))
+                    throw CompileError { cat("cannot write ", rsp) };
+                argv.push_back(cat("@", rsp));
+            } else {
+                for (auto &o : objects) argv.push_back(o);
+            }
+        };
         if (tc.style == "msvc") {
             if (opts.shared) argv.push_back("/LD");
             else argv.push_back("/F67108864");
             argv.push_back(cat("/Fe:", exe));
             argv.push_back(cat("/Fo:", builddir, "/"));
             if (opts.debug) argv.push_back(cat("/Fd:", builddir, "/", PathStem(exe), ".pdb"));
-            argv.push_back(src);
-            for (auto &o : objects) argv.push_back(o);
+            if (!src.empty()) argv.push_back(src);
+            append_objects();
             for (auto &r : rsps) argv.push_back(cat("@", r));
+            if (!opts.debug && !opts.fast && !opts.lto.empty()) {
+                if (IsClangCl()) {
+                    argv.push_back("-fuse-ld=lld");
+                } else {
+                    argv.push_back("/link");
+                    argv.push_back("/LTCG");
+                }
+            }
         } else {
-            if (opts.shared) {
-                // Not on Windows, where clang rejects the flag for its
-                // target (the code is position independent regardless).
-                #ifndef _WIN32
-                    argv.push_back("-fPIC");
-                #endif
+            // GCC GIMPLE LTO and wild do not support cross-linker LTO bitcode; fall back to default linker.
+            if (!tc.ldflag.empty() && !(!opts.lto.empty() && (IsGcc() || tc.ldflag == "-fuse-ld=wild")))
+                argv.push_back(tc.ldflag);
+            if (TargetOs() == "linux" && opts.fast) argv.push_back("-Wl,--no-eh-frame-hdr");
+            if (IsWasm()) {
+                // Raise C shadow stack to 1 MiB (and place below .data/.bss on toolchains supporting --stack-first).
+                if (tc.name == "zig") argv.push_back("-Wl,-z,stack-size=1048576");
+                else argv.push_back("-Wl,-z,stack-size=1048576,--stack-first");
+                argv.push_back("-Wl,--gc-sections");
+                if (opts.release && !opts.debug) argv.push_back("-Wl,--strip-all");
+                if (opts.shared) {
+                    if (opts.target.abi == "freestanding") argv.push_back("-Wl,--no-entry");
+                    else argv.push_back("-mexec-model=reactor");
+                }
+            } else if (opts.shared) {
                 argv.push_back("-shared");
-                #ifdef __linux__
-                    // A host linked by path must record the library's name,
-                    // not its build directory. -Xlinker keeps commas in it.
+                if (TargetOs() == "linux") {
                     argv.push_back("-Xlinker");
                     argv.push_back("-soname");
                     argv.push_back("-Xlinker");
                     argv.push_back(filesystem::path(exe).filename().string());
-                #endif
-                // ld64 otherwise takes the library's install name from -o
-                // as written, often a relative path, which a host linked
-                // against it records and dyld then reads against the
-                // current folder. @rpath lets the host say where to look.
-                #ifdef __APPLE__
+                }
+                if (TargetOs() == "macos") {
                     argv.push_back(cat("-Wl,-install_name,@rpath/", BaseName(exe)));
-                #endif
+                }
             } else {
-                #ifdef _WIN32
-                    auto r = opts.dryrun ? ProcessResult {} : RunProcess({ tc.cc, "-dumpmachine" });
-                    argv.push_back(r.output.find("msvc") != string::npos
-                                       ? "-Wl,/STACK:67108864"
-                                       : "-Wl,--stack,67108864");
-                #elif defined(__APPLE__)
+                if (TargetOs() == "windows") {
+                    if (tc.name == "zig" || opts.target.is_cross) {
+                        argv.push_back(opts.target.abi == "msvc"
+                                           ? "-Wl,/STACK:67108864"
+                                           : "-Wl,--stack,67108864");
+                    } else {
+                        auto probe = CcPrefix();
+                        probe.push_back("-dumpmachine");
+                        auto r = opts.dryrun ? ProcessResult {} : RunProcess(probe);
+                        argv.push_back(r.output.find("msvc") != string::npos
+                                           ? "-Wl,/STACK:67108864"
+                                           : "-Wl,--stack,67108864");
+                    }
+                } else if (TargetOs() == "macos") {
                     argv.push_back("-Wl,-stack_size,0x4000000");
-                #endif
+                }
             }
-            argv.push_back(src);
-            for (auto &o : objects) argv.push_back(o);
+            if (!src.empty()) argv.push_back(src);
+            append_objects();
             argv.push_back("-o");
             argv.push_back(exe);
             for (auto &r : rsps) argv.push_back(cat("@", r));
             for (auto &l : SystemLibs()) argv.push_back(l);
         }
-        return Run(argv, cat("building ", exe), logfile);
+        return Run(argv, cat("building ", exe), logfile, true, emit_rmk);
     }
 };
 
@@ -242,8 +599,7 @@ struct Builder {
 // hash>/<toolchain id>-<config>/goose_runtime.o. "" when it could not be
 // built, after the builder said why.
 inline string RuntimeObject(const Builder &b) {
-    auto dir = cat(GooseHome(), "/build/runtime/", RuntimeVersion(), "/", b.tc.id, "-",
-                   b.opts.debug ? "debug" : "release");
+    auto dir = cat(GooseHome(), "/build/runtime/", RuntimeVersion(), "/", b.tc.id, "-", b.ProfileTag());
     auto obj = cat(dir, "/goose_runtime.", b.tc.style == "msvc" ? "obj" : "o");
     if (PathExists(obj) && !b.opts.dryrun) return obj;
     auto src = cat(dir, "/goose_runtime.c");
@@ -273,6 +629,537 @@ inline string RuntimeObject(const Builder &b) {
     return obj;
 }
 
+// Hex16 is defined in utils.h.
+
+inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, const string &output) {
+    auto exe = opts.exe;
+    if (exe.empty()) {
+        auto stem = output.empty() ? PathStem(rootfile) : output;
+        auto tos = opts.target.os;
+        if (opts.shared) {
+            if (tos == "windows") exe = cat(DirOf(rootfile), stem, ".dll");
+            else if (tos == "macos") exe = cat(DirOf(rootfile), "lib", stem, ".dylib");
+            else if (tos == "wasi") exe = cat(DirOf(rootfile), stem, ".wasm");
+            else exe = cat(DirOf(rootfile), "lib", stem, ".so");
+        } else if (opts.staticlib) {
+            if (tos == "windows") exe = cat(DirOf(rootfile), stem, ".lib");
+            else exe = cat(DirOf(rootfile), "lib", stem, ".a");
+        } else {
+            exe = cat(DirOf(rootfile), stem);
+            if (tos == "windows") {
+                if (exe.size() < 4 || exe.compare(exe.size() - 4, 4, ".exe") != 0) exe += ".exe";
+            } else if (tos == "wasi") {
+                if (exe.size() < 5 || exe.compare(exe.size() - 5, 5, ".wasm") != 0) exe += ".wasm";
+            }
+        }
+    }
+    return exe;
+}
+
+// Declared in jit.h; compiles a C source string directly into a relocatable
+// object file or Linux ELF / Windows PE32+ executable via vendored libtcc (`goose build --fast`).
+bool CompileJitObject(const string &source, const string &libpath, const string &objpath,
+                      bool debuginfo, const string &incdir, string &err,
+                      bool use_goose_inc);
+bool CompileJitExecutable(const string &source, const vector<string> &extra_objs,
+                          const string &libpath, const string &exepath,
+                          bool debuginfo, const string &incdir, string &err);
+
+// Compiles and caches goose_runtime.o using vendored libtcc (ELF .o readable by
+// TinyCC's own PE32+ linker on Windows without invoking an external C compiler).
+inline string TccRuntimeObject(const string &tcc_libpath, bool debug, string *err_out = nullptr) {
+    auto dir = cat(GooseHome(), "/build/runtime/", RuntimeVersion(), "/tcc-",
+                   debug ? "debug" : "release");
+    auto obj = cat(dir, "/goose_runtime.o");
+    if (PathExists(obj)) return obj;
+    std::error_code ec;
+    filesystem::create_directories(filesystem::path(dir), ec);
+    if (ec) {
+        if (err_out) *err_out = cat("cannot create ", dir, ": ", ec.message());
+        return "";
+    }
+    FileLock lock(cat(dir, "/build.lock"), "waiting for another goose compiling the runtime");
+    if (PathExists(obj)) return obj;
+    ProgressStep step("compiling the runtime for libtcc", true);
+    auto tmp = cat(dir, "/goose_runtime.tmp.o");
+    filesystem::remove(filesystem::path(tmp), ec);
+    string err;
+    if (!CompileJitObject(RuntimeObjectSource(), tcc_libpath, tmp, debug, "", err, false)) {
+        filesystem::remove(filesystem::path(tmp), ec);
+        if (err_out) *err_out = std::move(err);
+        return "";
+    }
+    ec = RenamePath(tmp, obj);
+    if (ec) {
+        std::error_code remec;
+        filesystem::remove(filesystem::path(tmp), remec);
+        if (!PathExists(obj)) {
+            if (err_out) *err_out = cat("cannot publish ", obj, ": ", ec.message());
+            return "";
+        }
+    }
+    return obj;
+}
+
+// Reuses any already-built native-host ELF runtime object for this Goose version
+// on Linux so `goose build --fast` avoids spawning `cc --version` when cached.
+inline string FindCachedLinuxRuntimeObject(bool debug) {
+    auto root = cat(GooseHome(), "/build/runtime/", RuntimeVersion());
+    std::error_code ec;
+    if (!filesystem::is_directory(filesystem::path(root), ec)) return "";
+    string suffix = debug ? "-debug" : "-release";
+#if defined(__x86_64__)
+    constexpr uint16_t kHostMachine = 62;   // EM_X86_64
+#elif defined(__aarch64__)
+    constexpr uint16_t kHostMachine = 183;  // EM_AARCH64
+#else
+    constexpr uint16_t kHostMachine = 0;
+#endif
+    auto is_native_elf = [&](const string &p) -> bool {
+        FILE *f = fopen(p.c_str(), "rb");
+        if (!f) return false;
+        unsigned char hdr[20] = {};
+        bool ok = fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
+                  hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
+                  hdr[4] == 2 && hdr[5] == 1;   // ELFCLASS64, ELFDATA2LSB
+        fclose(f);
+        if (!ok) return false;
+        uint16_t mach = (uint16_t)(hdr[18] | ((uint16_t)hdr[19] << 8));
+        return kHostMachine == 0 || mach == kHostMachine;
+    };
+    for (auto &ent : filesystem::directory_iterator(filesystem::path(root), ec)) {
+        if (!ent.is_directory(ec)) continue;
+        auto name = ent.path().filename().string();
+        if (name.size() > suffix.size() &&
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+            name.rfind("tcc-", 0) != 0) {
+            auto cand = cat(ent.path().string(), "/goose_runtime.o");
+            if (is_native_elf(cand)) return cand;
+        }
+    }
+    return "";
+}
+
+struct BuildTimings {
+    double hash_ms = 0;
+    double compile_ms = 0;
+    double link_ms = 0;
+};
+
+// Single source of truth for whether `--fast` sharded builds compile shard `.o`
+// files via in-process TinyCC (`TCC_OUTPUT_OBJ`) and link directly via `TCC_OUTPUT_EXE`
+// (Linux & Windows) or system linker (Linux with native packages).
+inline bool CanUseTccObjects(const BuildOptions &opts, bool has_native) {
+    #if defined(__linux__)
+        (void)has_native;
+        return opts.fast && !opts.shared && !opts.dryrun &&
+               !opts.target.is_cross && opts.target.os == "linux";
+    #elif defined(_WIN32)
+        return opts.fast && !opts.shared && !opts.dryrun && !opts.target.is_cross &&
+               opts.target.os == "windows" && !has_native && !getenv("GOOSE_NO_TCC_EXE");
+    #else
+        (void)opts; (void)has_native;
+        return false;
+    #endif
+}
+
+// Per-file sharded build: content-addressed shard `.o` cache in
+// GOOSE_HOME/build/obj/ + parallel compilation of changed shards (or in-process
+// TinyCC TCC_OUTPUT_OBJ + TCC_OUTPUT_EXE under --fast on Linux & Windows),
+// followed by a single fast link.
+struct ResidentLinkInfo {
+    bool valid = false;
+    bool use_tcc_obj = true;
+    bool use_sys_linker = false;
+    string runtime_obj;
+    string main_obj;
+    vector<string> shard_objs;
+    vector<string> nativersps;
+    string tcc_support_lib;
+    Toolchain tc;
+    BuildOptions opts;
+};
+
+inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &sp,
+                                  const string &builddir, Toolchain &tc,
+                                  const function<bool()> &ensure_tc,
+                                  const BuildOptions &opts, FILE *msgs,
+                                  const vector<string> &nativersps, const string &output,
+                                  const string &tcc_libpath, BuildTimings *timings = nullptr,
+                                  ResidentLinkInfo *res_info = nullptr) {
+    auto t_hash0 = chrono::steady_clock::now();
+    bool use_tcc_obj = CanUseTccObjects(opts, !nativersps.empty());
+
+    auto exe = ResolveExePath(rootfile, opts, output);
+    auto nonce = ((unsigned long long)std::random_device{}() << 32) | std::random_device{}();
+    auto publish_obj = [](const string &tmp, const string &dst) -> bool {
+        return cas::PublishFile(tmp, dst);
+    };
+
+    struct ShardJob {
+        string stem;
+        string_view body;
+        bool is_main;
+        string objpath;
+    };
+    auto prepare_shards = [&](const string &cfgtag, const char *objext, string &cachebase,
+                              string &common_hash, vector<ShardJob> &jobs,
+                              vector<size_t> &missing) {
+        cachebase = cas::BaseDir();
+        common_hash = cas::KeyHex2("obj_common", cfgtag, sp.common_h);
+        jobs.resize(sp.shards.size() + 1);
+        jobs[0] = { "main_shard", sp.main_c, true, "" };
+        for (size_t i = 0; i < sp.shards.size(); i++)
+            jobs[i + 1] = { sp.shards[i].first, sp.shards[i].second, false, "" };
+        vector<char> hit(jobs.size(), 0);
+        auto hash_one = [&](size_t i) {
+            auto key = cas::KeyHex3("obj", common_hash, jobs[i].body, jobs[i].is_main ? "M" : "S");
+            jobs[i].objpath = cas::ObjectPath(key, objext);
+            hit[i] = (!opts.opt_remarks && !jobs[i].objpath.empty() && PathExists(jobs[i].objpath)) ? 1 : 0;
+        };
+        if (jobs.size() >= 8) {
+            atomic<size_t> hi { 0 };
+            unsigned nh = std::min<unsigned>(std::max(1u, std::thread::hardware_concurrency()),
+                                             (unsigned)jobs.size());
+            vector<std::thread> hpool;
+            hpool.reserve(nh);
+            for (unsigned t = 0; t < nh; t++)
+                hpool.emplace_back([&] {
+                    for (;;) {
+                        auto i = hi.fetch_add(1);
+                        if (i >= jobs.size()) break;
+                        hash_one(i);
+                    }
+                });
+            for (auto &th : hpool) th.join();
+        } else {
+            for (size_t i = 0; i < jobs.size(); i++) hash_one(i);
+        }
+        missing.clear();
+        for (size_t i = 0; i < jobs.size(); i++)
+            if (!hit[i]) missing.push_back(i);
+    };
+
+    // Fast in-process libtcc shard compile + cache + link path (Linux ELF & Windows PE32+).
+    if (use_tcc_obj) {
+        string rtobj, rt_err;
+        #ifdef _WIN32
+            rtobj = TccRuntimeObject(tcc_libpath, opts.debug, &rt_err);
+        #else
+            rtobj = FindCachedLinuxRuntimeObject(opts.debug);
+            if (rtobj.empty()) {
+                if (!ensure_tc()) return 1;
+                Builder b { tc, opts, msgs };
+                rtobj = RuntimeObject(b);
+            }
+        #endif
+        if (rtobj.empty() && opts.verbose && !rt_err.empty())
+            ProgressPrint(cat("libtcc runtime fallback: ", rt_err));
+        if (!rtobj.empty()) {
+            string cfgtag = cat("tcc-", opts.debug ? "debug" : "fast");
+            string cachebase, common_hash;
+            vector<ShardJob> jobs;
+            vector<size_t> missing;
+            prepare_shards(cfgtag, "o", cachebase, common_hash, jobs, missing);
+            if (timings)
+                timings->hash_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_hash0).count();
+
+            if (opts.verbose)
+                fprintf(msgs, "shards: %zu total, %zu cached, %zu to compile (libtcc)\n",
+                        jobs.size(), jobs.size() - missing.size(), missing.size());
+
+            auto t_comp0 = chrono::steady_clock::now();
+            bool tcc_ok = true;
+            string tcc_err;
+            if (!missing.empty()) {
+                std::error_code ec;
+                filesystem::create_directories(filesystem::path(cachebase), ec);
+                const string inc = "#include \"gs_shard_common.h\"\n";
+                auto compile_one_tcc = [&](size_t m, string &csrc, string &err_out) -> bool {
+                    auto &j = jobs[missing[m]];
+                    std::error_code lec;
+                    filesystem::create_directories(filesystem::path(j.objpath).parent_path(), lec);
+                    csrc.clear();
+                    csrc.reserve(sp.common_h.size() + j.body.size() + 4);
+                    if (j.is_main) {
+                        auto p = j.body.find(inc);
+                        if (p != string_view::npos) {
+                            csrc.append(j.body.data(), p);
+                            csrc.append(sp.common_h);
+                            csrc.push_back('\n');
+                            csrc.append(j.body.data() + p + inc.size(), j.body.size() - p - inc.size());
+                        } else {
+                            csrc.append(sp.common_h);
+                            csrc.push_back('\n');
+                            csrc.append(j.body.data(), j.body.size());
+                        }
+                    } else {
+                        csrc.append(sp.common_h);
+                        csrc.push_back('\n');
+                        csrc.append(j.body.data(), j.body.size());
+                    }
+                    auto tmp = cat(j.objpath, ".", nonce, ".", m, ".tmp.o");
+                    if (!CompileJitObject(csrc, tcc_libpath, tmp, opts.debug, builddir, err_out, true)) {
+                        filesystem::remove(filesystem::path(tmp), lec);
+                        return false;
+                    }
+                    if (!publish_obj(tmp, j.objpath)) {
+                        err_out = cat("publishing ", j.objpath, " failed");
+                        return false;
+                    }
+                    return true;
+                };
+#ifdef __linux__
+                // libtcc holds process-global state, so parallelize cold multi-shard
+                // builds across short-lived COW fork() workers. Keep ProgressStep out
+                // of scope here so no background ticker thread exists across fork().
+                unsigned nw = missing.size() >= 8
+                    ? (unsigned)std::min<size_t>(std::min<unsigned>(6u, std::max(1u, std::thread::hardware_concurrency())),
+                                                 missing.size() / 2)
+                    : 1u;
+                if (nw > 1) {
+                    fflush(nullptr);
+                    vector<pid_t> pids;
+                    pids.reserve(nw);
+                    bool fork_failed = false;
+                    for (unsigned w = 0; w < nw; w++) {
+                        pid_t pid = fork();
+                        if (pid == 0) {
+                            string csrc, werr;
+                            bool wok = true;
+                            for (size_t m = w; m < missing.size(); m += nw) {
+                                if (!compile_one_tcc(m, csrc, werr)) {
+                                    if (!werr.empty()) {
+                                        fwrite(werr.data(), 1, werr.size(), stderr);
+                                        if (werr.back() != '\n') fputc('\n', stderr);
+                                        fflush(stderr);
+                                    }
+                                    wok = false;
+                                    break;
+                                }
+                            }
+                            _exit(wok ? 0 : 1);
+                        } else if (pid > 0) {
+                            pids.push_back(pid);
+                        } else {
+                            fork_failed = true;
+                            break;
+                        }
+                    }
+                    if (!fork_failed) {
+                        for (pid_t pid : pids) {
+                            int status = 0;
+                            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) tcc_ok = false;
+                        }
+                        if (!tcc_ok) tcc_err = "libtcc parallel shard worker failed (see diagnostics above)";
+                    } else {
+                        for (pid_t pid : pids) {
+                            int status = 0;
+                            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                        }
+                        ProgressStep step(cat("compiling ", missing.size(), " shards (libtcc)"));
+                        string csrc;
+                        for (size_t m = 0; m < missing.size(); m++) {
+                            if (!PathExists(jobs[missing[m]].objpath) &&
+                                !compile_one_tcc(m, csrc, tcc_err)) {
+                                tcc_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    ProgressStep step(cat("compiling ", missing.size(), " shards (libtcc)"));
+                    string csrc;
+                    for (size_t m = 0; m < missing.size(); m++)
+                        if (!compile_one_tcc(m, csrc, tcc_err)) { tcc_ok = false; break; }
+                }
+            }
+            if (timings)
+                timings->compile_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_comp0).count();
+
+            if (tcc_ok) {
+                vector<string> objects;
+                objects.reserve(jobs.size() + 2);
+                for (auto &j : jobs) objects.push_back(j.objpath);
+                objects.push_back(rtobj);
+                std::error_code ec;
+                auto exedirpath = filesystem::path(exe).parent_path();
+                if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
+                auto t_link0 = chrono::steady_clock::now();
+                if (nativersps.empty() && !getenv("GOOSE_NO_TCC_EXE")) {
+                    string exe_err;
+                    if (CompileJitExecutable("", objects, tcc_libpath, exe, opts.debug, builddir, exe_err)) {
+                        if (timings)
+                            timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
+                        if (res_info) {
+                            res_info->valid = true;
+                            res_info->use_tcc_obj = true;
+                            res_info->use_sys_linker = false;
+                            res_info->runtime_obj = rtobj;
+                            res_info->main_obj = jobs[0].objpath;
+                            res_info->shard_objs.clear();
+                            res_info->shard_objs.reserve(sp.shards.size());
+                            for (size_t si = 0; si < sp.shards.size(); si++)
+                                res_info->shard_objs.push_back(jobs[si + 1].objpath);
+                            res_info->nativersps.clear();
+                            res_info->tcc_support_lib.clear();
+                        }
+                        fprintf(msgs, "built %s\n", exe.c_str());
+                        return 0;
+                    }
+                    tcc_err = exe_err;
+                    if (opts.verbose)
+                        ProgressPrint(cat("libtcc direct link fallback (", exe_err, ")"));
+                }
+                #ifdef __linux__
+                    // On Linux, TinyCC ELF objects link cleanly via the system linker even
+                    // with native packages or GOOSE_NO_TCC_EXE.
+                    if (!ensure_tc()) return 1;
+                    Builder b { tc, opts, msgs };
+                    auto support = cat(tcc_libpath, "/libtcc1.a");
+                    if (PathExists(support)) objects.push_back(support);
+                    if (!b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+                    if (res_info) {
+                        res_info->valid = true;
+                        res_info->use_tcc_obj = true;
+                        res_info->use_sys_linker = true;
+                        res_info->runtime_obj = rtobj;
+                        res_info->main_obj = jobs[0].objpath;
+                        res_info->shard_objs.clear();
+                        res_info->shard_objs.reserve(sp.shards.size());
+                        for (size_t si = 0; si < sp.shards.size(); si++)
+                            res_info->shard_objs.push_back(jobs[si + 1].objpath);
+                        res_info->nativersps = nativersps;
+                        res_info->tcc_support_lib = PathExists(support) ? support : "";
+                        res_info->tc = tc;
+                        res_info->opts = opts;
+                    }
+                    if (timings)
+                        timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
+                    fprintf(msgs, "built %s\n", exe.c_str());
+                    return 0;
+                #endif
+            }
+            if (opts.verbose && !tcc_err.empty())
+                ProgressPrint(cat("libtcc --fast fallback to system toolchain: ", tcc_err));
+            // Reset hash timer before falling through to system toolchain compilation.
+            t_hash0 = chrono::steady_clock::now();
+        }
+    }
+
+    if (!ensure_tc()) return 1;
+    Builder b { tc, opts, msgs };
+    auto rtobj = RuntimeObject(b);
+    if (rtobj.empty()) return 1;
+
+    auto objext = tc.style == "msvc" ? "obj" : "o";
+    string cfgtag = cat(tc.id, "-", b.ProfileTag());
+    string cachebase, common_hash;
+    vector<ShardJob> jobs;
+    vector<size_t> missing;
+    prepare_shards(cfgtag, objext, cachebase, common_hash, jobs, missing);
+
+    // Write gs_shard_common.h only when its content changes (avoids gratuitous mtime churn
+    // and never collides with a user header named common.h).
+    auto common_path = cat(builddir, "/gs_shard_common.h");
+    auto common_hash_path = cat(builddir, "/gs_shard_common.hash");
+    {
+        string prev;
+        if (!LoadFile(common_hash_path, prev) || prev != common_hash) {
+            if (!WriteFileAtomic(common_path, sp.common_h))
+                throw CompileError { cat("cannot write ", common_path) };
+            WriteFileAtomic(common_hash_path, common_hash);
+        }
+    }
+    if (timings)
+        timings->hash_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_hash0).count();
+
+    if (opts.verbose)
+        fprintf(msgs, "shards: %zu total, %zu cached, %zu to compile (%s)\n",
+                jobs.size(), jobs.size() - missing.size(), missing.size(), tc.name.c_str());
+
+    auto t_comp0 = chrono::steady_clock::now();
+    if (!missing.empty()) {
+        std::error_code ec;
+        filesystem::create_directories(filesystem::path(cachebase), ec);
+        // Parallel compilation across CPU cores via the system C compiler.
+        ProgressStep step(cat("compiling ", missing.size(), " shards"));
+        atomic<size_t> next { 0 };
+        atomic<bool> failed { false };
+        unsigned nthreads = std::max(1u, std::thread::hardware_concurrency());
+        nthreads = (unsigned)std::min<size_t>(nthreads, missing.size());
+        vector<std::thread> pool;
+        pool.reserve(nthreads);
+        for (unsigned t = 0; t < nthreads; t++) {
+            pool.emplace_back([&, t] {
+                try {
+                    for (;;) {
+                        auto k = next.fetch_add(1);
+                        if (k >= missing.size() || failed.load()) break;
+                        auto &j = jobs[missing[k]];
+                        std::error_code tec;
+                        filesystem::create_directories(filesystem::path(j.objpath).parent_path(), tec);
+                        auto cpath = cat(builddir, "/", j.stem, ".c");
+                        string csrc = j.is_main ? string(j.body) : cat("#include \"gs_shard_common.h\"\n", j.body);
+                        if (!WriteFileAtomic(cpath, csrc)) { failed = true; break; }
+                        auto tmp = cat(j.objpath, ".", nonce, ".", t, ".tmp.", objext);
+                        auto log = cat(builddir, "/", j.stem, ".log");
+                        if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, {},
+                                             "", false)) {
+                            filesystem::remove(filesystem::path(tmp), tec);
+                            failed = true;
+                            break;
+                        }
+                        if (!publish_obj(tmp, j.objpath)) {
+                            failed = true;
+                            break;
+                        }
+                    }
+                } catch (...) {
+                    failed = true;
+                }
+            });
+        }
+        for (auto &th : pool) th.join();
+        if (failed.load()) return 1;
+    }
+    if (timings) timings->compile_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_comp0).count();
+
+    vector<string> objects;
+    objects.reserve(jobs.size() + 2);
+    for (auto &j : jobs) objects.push_back(j.objpath);
+    objects.push_back(rtobj);
+
+    if (!opts.dryrun) {
+        std::error_code ec;
+        auto exedirpath = filesystem::path(exe).parent_path();
+        if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
+    }
+    auto t_link0 = chrono::steady_clock::now();
+    if (!b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+    if (res_info && !opts.dryrun && !opts.shared) {
+        res_info->valid = true;
+        res_info->use_tcc_obj = false;
+        res_info->use_sys_linker = true;
+        res_info->runtime_obj = rtobj;
+        res_info->main_obj = jobs[0].objpath;
+        res_info->shard_objs.clear();
+        res_info->shard_objs.reserve(sp.shards.size());
+        for (size_t si = 0; si < sp.shards.size(); si++)
+            res_info->shard_objs.push_back(jobs[si + 1].objpath);
+        res_info->nativersps = nativersps;
+        res_info->tcc_support_lib.clear();
+        res_info->tc = tc;
+        res_info->opts = opts;
+    }
+    if (timings) timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
+    if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
+    return 0;
+}
+
 // What `goose build` does once the compiler has written the program's C to
 // `cfile` in `builddir`: finds the runtime object for the toolchain `tc`,
 // which built the native parts whose response files are `nativersps`
@@ -291,30 +1178,16 @@ inline int BuildExecutable(const string &rootfile, const string &cfile, const st
         if (obj.empty()) return 1;
         objects.push_back(obj);
     }
-    auto exe = opts.exe;
-    if (exe.empty()) {
-        auto stem = output.empty() ? PathStem(rootfile) : output;
-        if (opts.shared) {
-            #ifdef _WIN32
-                exe = cat(DirOf(rootfile), stem, ".dll");
-            #elif defined(__APPLE__)
-                exe = cat(DirOf(rootfile), "lib", stem, ".dylib");
-            #else
-                exe = cat(DirOf(rootfile), "lib", stem, ".so");
-            #endif
-        } else {
-            exe = cat(DirOf(rootfile), stem);
-            #ifdef _WIN32
-                if (exe.size() < 4 || exe.compare(exe.size() - 4, 4, ".exe") != 0) exe += ".exe";
-            #endif
-        }
-    }
+    auto exe = ResolveExePath(rootfile, opts, output);
     if (!opts.dryrun) {
         std::error_code ec;
         auto exedirpath = filesystem::path(exe).parent_path();
         if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
     }
-    if (!b.Link(cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+    bool ok = opts.staticlib
+        ? b.ArchiveStatic(cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))
+        : b.Link(cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"));
+    if (!ok) return 1;
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
     return 0;
 }

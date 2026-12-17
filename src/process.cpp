@@ -16,16 +16,29 @@
 #endif
 
 #ifdef _WIN32
-    #define WIN32_LEAN_AND_MEAN
-    #define NOMINMAX
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
     #include <windows.h>
+    #define PSAPI_VERSION 2
+    #include <psapi.h>
     #include <io.h>
+    #include <process.h>
 #else
+    #include <signal.h>
     #include <unistd.h>
     #include <dlfcn.h>
     #include <fcntl.h>
     #include <sys/file.h>
+    #include <sys/resource.h>
     #include <sys/stat.h>
+    #include <sys/wait.h>
+    #ifdef __APPLE__
+        #include <sys/sysctl.h>
+    #endif
 #endif
 
 namespace goose {
@@ -85,6 +98,212 @@ ProcessResult RunProcess(const vector<string> &argv, const string &cwd, bool ech
     subprocess_destroy(&p);
     r.code = code;
     return r;
+}
+
+#ifdef _WIN32
+static vector<string> WinQuoteArgv(const vector<string> &argv) {
+    // Windows CRT _spawnv joins argv with spaces without quoting, so any
+    // argument containing spaces splits into multiple argv slots unless quoted.
+    vector<string> quoted;
+    quoted.reserve(argv.size());
+    for (auto &a : argv) {
+        bool need = a.empty() || a.find_first_of(" \t\"") != string::npos;
+        if (!need) { quoted.push_back(a); continue; }
+        string q = "\"";
+        size_t bs = 0;
+        for (char c : a) {
+            if (c == '\\') { bs++; }
+            else if (c == '"') { q.append(bs * 2 + 1, '\\'); q += '"'; bs = 0; }
+            else { q.append(bs, '\\'); q += c; bs = 0; }
+        }
+        q.append(bs * 2, '\\');
+        q += '"';
+        quoted.push_back(std::move(q));
+    }
+    return quoted;
+}
+#endif
+
+int RunPassthrough(const vector<string> &argv) {
+    if (argv.empty()) return -1;
+    fflush(stdout);
+    fflush(stderr);
+    #ifdef _WIN32
+        auto quoted = WinQuoteArgv(argv);
+        vector<const char *> wargs;
+        for (auto &q : quoted) wargs.push_back(q.c_str());
+        wargs.push_back(nullptr);
+        return (int)_spawnv(_P_WAIT, argv[0].c_str(), wargs.data());
+    #else
+        vector<char *> args;
+        args.reserve(argv.size() + 1);
+        for (auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));
+        args.push_back(nullptr);
+        pid_t pid = fork();
+        if (pid < 0) return -1;
+        if (pid == 0) {
+            execv(argv[0].c_str(), args.data());
+            _exit(127);
+        }
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) return -1;
+        }
+        if (WIFEXITED(status)) return WEXITSTATUS(status);
+        if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+        return 1;
+    #endif
+}
+
+intptr_t SpawnPassthrough(const vector<string> &argv) {
+    if (argv.empty()) return 0;
+    fflush(stdout);
+    fflush(stderr);
+    #ifdef _WIN32
+        auto quoted = WinQuoteArgv(argv);
+        vector<const char *> wargs;
+        for (auto &q : quoted) wargs.push_back(q.c_str());
+        wargs.push_back(nullptr);
+        intptr_t h = _spawnv(_P_NOWAIT, argv[0].c_str(), wargs.data());
+        return h == -1 ? 0 : h;
+    #else
+        vector<char *> args;
+        args.reserve(argv.size() + 1);
+        for (auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));
+        args.push_back(nullptr);
+        pid_t pid = fork();
+        if (pid < 0) return 0;
+        if (pid == 0) {
+            execv(argv[0].c_str(), args.data());
+            _exit(127);
+        }
+        return (intptr_t)pid;
+    #endif
+}
+
+int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t mem_mb,
+                          bool &timed_out, bool &mem_exceeded, int64_t *peak_rss_mb) {
+    timed_out = false;
+    mem_exceeded = false;
+    if (peak_rss_mb) *peak_rss_mb = 0;
+    if (limit_sec <= 0 && mem_mb <= 0 && !peak_rss_mb) return RunPassthrough(argv);
+    auto child = SpawnPassthrough(argv);
+    if (!child) return -1;
+    auto t0 = chrono::steady_clock::now();
+    auto last_rss = t0;
+    #ifdef _WIN32
+        HANDLE h = (HANDLE)child;
+        auto capture_peak = [&]() {
+            if (!peak_rss_mb) return;
+            PROCESS_MEMORY_COUNTERS pmc = {};
+            pmc.cb = sizeof(pmc);
+            if (K32GetProcessMemoryInfo(h, &pmc, sizeof(pmc)))
+                *peak_rss_mb = (int64_t)((uint64_t)pmc.PeakWorkingSetSize / (1024ULL * 1024ULL));
+        };
+        for (;;) {
+            DWORD w = WaitForSingleObject(h, 25);
+            if (w == WAIT_OBJECT_0) {
+                capture_peak();
+                DWORD code = 0;
+                GetExitCodeProcess(h, &code);
+                CloseHandle(h);
+                return (int)code;
+            }
+            auto now = chrono::steady_clock::now();
+            if (limit_sec > 0 && chrono::duration<double>(now - t0).count() > limit_sec) {
+                capture_peak();
+                timed_out = true;
+                StopChild(child);
+                return 1;
+            }
+            if (mem_mb > 0 && chrono::duration<double>(now - last_rss).count() >= 0.25) {
+                last_rss = now;
+                PROCESS_MEMORY_COUNTERS pmc = {};
+                pmc.cb = sizeof(pmc);
+                if (K32GetProcessMemoryInfo(h, &pmc, sizeof(pmc))) {
+                    int64_t rss_mb = (int64_t)((uint64_t)pmc.WorkingSetSize / (1024ULL * 1024ULL));
+                    if (rss_mb > mem_mb) {
+                        if (peak_rss_mb)
+                            *peak_rss_mb = (int64_t)((uint64_t)pmc.PeakWorkingSetSize / (1024ULL * 1024ULL));
+                        mem_exceeded = true;
+                        StopChild(child);
+                        return 1;
+                    }
+                }
+            }
+        }
+    #else
+        pid_t pid = (pid_t)child;
+        int status = 0;
+        struct rusage ru = {};
+        for (;;) {
+            pid_t r = wait4(pid, &status, WNOHANG, &ru);
+            if (r > 0) {
+                if (peak_rss_mb && ru.ru_maxrss > 0) {
+                    #ifdef __APPLE__
+                        int64_t m = (int64_t)((uint64_t)ru.ru_maxrss / (1024ULL * 1024ULL));
+                    #else
+                        int64_t m = (int64_t)((uint64_t)ru.ru_maxrss / 1024ULL);
+                    #endif
+                    if (m > *peak_rss_mb) *peak_rss_mb = m;
+                }
+                if (WIFEXITED(status)) return WEXITSTATUS(status);
+                if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+                return 1;
+            }
+            if (r < 0 && errno != EINTR) return -1;
+            auto now = chrono::steady_clock::now();
+            if (limit_sec > 0 && chrono::duration<double>(now - t0).count() > limit_sec) {
+                timed_out = true;
+                StopChild(child);
+                return 1;
+            }
+            #ifdef __linux__
+                if (mem_mb > 0 && chrono::duration<double>(now - last_rss).count() >= 0.25) {
+                    last_rss = now;
+                    char pbuf[64];
+                    snprintf(pbuf, sizeof(pbuf), "/proc/%ld/statm", (long)pid);
+                    if (FILE *f = fopen(pbuf, "rb")) {
+                        unsigned long long szp = 0, rssp = 0;
+                        int n = fscanf(f, "%llu %llu", &szp, &rssp);
+                        fclose(f);
+                        static const long ps = sysconf(_SC_PAGESIZE);
+                        if (n == 2 && ps > 0) {
+                            int64_t rss_mb = (int64_t)(((uint64_t)rssp * (uint64_t)ps) / (1024ULL * 1024ULL));
+                            if (peak_rss_mb && rss_mb > *peak_rss_mb) *peak_rss_mb = rss_mb;
+                            if (rss_mb > mem_mb) {
+                                mem_exceeded = true;
+                                StopChild(child);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            #endif
+            usleep(25000);
+        }
+    #endif
+}
+
+void StopChild(intptr_t child) {
+    if (!child) return;
+    #ifdef _WIN32
+        HANDLE h = (HANDLE)child;
+        TerminateProcess(h, 1);
+        WaitForSingleObject(h, 2000);
+        CloseHandle(h);
+    #else
+        pid_t pid = (pid_t)child;
+        kill(pid, SIGTERM);
+        int status = 0;
+        for (int i = 0; i < 40; i++) {
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r > 0 || (r < 0 && errno != EINTR)) return;
+            usleep(10000);
+        }
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    #endif
 }
 
 static bool IsFile(const string &path) {
@@ -149,6 +368,15 @@ void SetEnvVar(const string &name, const string &value) {
         SetEnvironmentVariableA(name.c_str(), value.c_str());
     #else
         setenv(name.c_str(), value.c_str(), 1);
+    #endif
+}
+
+void UnsetEnvVar(const string &name) {
+    #ifdef _WIN32
+        _putenv_s(name.c_str(), "");
+        SetEnvironmentVariableA(name.c_str(), nullptr);
+    #else
+        unsetenv(name.c_str());
     #endif
 }
 
@@ -275,6 +503,76 @@ string CommandLineText(const vector<string> &argv) {
         s += '"';
     }
     return s;
+}
+
+size_t ProcessPeakRssBytes() {
+    #ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS pmc = {};
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+            return (size_t)pmc.PeakWorkingSetSize;
+        return 0;
+    #else
+        struct rusage ru = {};
+        if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+            #ifdef __APPLE__
+                return (size_t)ru.ru_maxrss;
+            #else
+                return (size_t)ru.ru_maxrss * 1024ULL;
+            #endif
+        }
+        return 0;
+    #endif
+}
+
+size_t ProcessCurrentRssBytes() {
+    #ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS pmc = {};
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+            return (size_t)pmc.WorkingSetSize;
+        return 0;
+    #elif defined(__linux__)
+        if (FILE *f = fopen("/proc/self/statm", "rb")) {
+            unsigned long long size_pages = 0, rss_pages = 0;
+            int n = fscanf(f, "%llu %llu", &size_pages, &rss_pages);
+            fclose(f);
+            static const long ps = sysconf(_SC_PAGESIZE);
+            if (n == 2 && ps > 0) return (size_t)((uint64_t)rss_pages * (uint64_t)ps);
+        }
+        return ProcessPeakRssBytes();
+    #else
+        return ProcessPeakRssBytes();
+    #endif
+}
+
+size_t HostTotalRamBytes() {
+    #ifdef _WIN32
+        MEMORYSTATUSEX ms = {};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            uint64_t tot = (uint64_t)ms.ullTotalPhys;
+            return tot > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)tot;
+        }
+        return 0;
+    #elif defined(__APPLE__)
+        uint64_t mem = 0;
+        size_t len = sizeof(mem);
+        int mib[2] = { CTL_HW, HW_MEMSIZE };
+        if (sysctl(mib, 2, &mem, &len, nullptr, 0) == 0 && mem > 0)
+            return mem > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)mem;
+        return 0;
+    #elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long ps = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && ps > 0) {
+            uint64_t tot = (uint64_t)pages * (uint64_t)ps;
+            return tot > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)tot;
+        }
+        return 0;
+    #else
+        return 0;
+    #endif
 }
 
 }  // namespace goose

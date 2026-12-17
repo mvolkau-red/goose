@@ -14,19 +14,19 @@ namespace goose {
 // Reference variables with reusable-pool provenance are represented as
 // gs_pref so pool operations stay available through them (§5.4). This is
 // a property of the VarDef (provenance), shared by caller and callee.
-inline bool CodeGen::PrefVar(const VarDef *vd) {
+GOOSE_IMPL bool CodeGen::PrefVar(const VarDef *vd) {
     return vd->type && CarriesPool(vd->type) && vd->ref.reusable;
 }
 
 // Whether a value of type `have` needs a pointee load to serve as `want`:
 // optimizer splices can leave a reference-typed tree in a slot whose checked
 // type already decayed, and Dst::t says what the receiver wants.
-inline bool CodeGen::NeedsDeref(TypeExpr *have, TypeExpr *want) {
+GOOSE_IMPL bool CodeGen::NeedsDeref(TypeExpr *have, TypeExpr *want) {
     return have && want && IsPlainRef(have) && want->kind != TY_REF && want->kind != TY_VOID;
 }
 
 // The pointee of a fat reference `x` as a location.
-inline CodeGen::Loc CodeGen::FatRefLoc(const string &x, TypeExpr *sub) {
+GOOSE_IMPL CodeGen::Loc CodeGen::FatRefLoc(const string &x, TypeExpr *sub) {
     Loc lv;
     lv.t = sub;
     lv.stk = cat(x, ".stk");
@@ -42,7 +42,7 @@ inline CodeGen::Loc CodeGen::FatRefLoc(const string &x, TypeExpr *sub) {
     return lv;
 }
 
-inline CodeGen::Loc CodeGen::BytesLoc(const string &ptr, TypeExpr *t, const Loc &from) {
+GOOSE_IMPL CodeGen::Loc CodeGen::BytesLoc(const string &ptr, TypeExpr *t, const Loc &from) {
     Loc l;
     l.t = t;
     l.stk = from.stk;
@@ -64,7 +64,7 @@ inline CodeGen::Loc CodeGen::BytesLoc(const string &ptr, TypeExpr *t, const Loc 
 // reference loc. The stored offset is signed for the self-relative form
 // and unsigned for the `in pool` one, despite both widths being spelled
 // unsigned (§3.9); an int64 holds either.
-inline void CodeGen::RelParts(const Loc &lv, string &faddr, string &off) {
+GOOSE_IMPL void CodeGen::RelParts(const Loc &lv, string &faddr, string &off) {
     auto &r = *lv.t->ref;
     if (r.lenstorage == IS_VARINT) {
         assert(!lv.val);
@@ -82,13 +82,13 @@ inline void CodeGen::RelParts(const Loc &lv, string &faddr, string &off) {
 // What a relative offset is measured from (§3.9): the offset field's own
 // address, or, for an `in pool` reference, the pool's base biased by one
 // so that a target at the base still encodes non-zero and 0 stays null.
-inline string CodeGen::RelOrigin(TypeExpr *rt, const string &faddr) {
+GOOSE_IMPL string CodeGen::RelOrigin(TypeExpr *rt, const string &faddr) {
     auto base = rt->ref->pool ? PoolBase(rt->ref->pool) : faddr;
     if (splitrelroot) base = cat("(uintptr_t)(", base, ")");
     return rt->ref->pool ? cat("(", base, " - 1)") : base;
 }
 
-inline string CodeGen::RelTarget(TypeExpr *rt, const string &faddr, const string &off) {
+GOOSE_IMPL string CodeGen::RelTarget(TypeExpr *rt, const string &faddr, const string &off) {
     auto org = RelOrigin(rt, faddr);
     if (splitrelroot) return cat("(uint8_t *)(", org, " + (uintptr_t)(", off, "))");
     return cat(org, " + ", off);
@@ -98,14 +98,14 @@ inline string CodeGen::RelTarget(TypeExpr *rt, const string &faddr, const string
 // C lvalue. A reference's C type names a struct-like pointee by its forward
 // typedef only (CT), which is all passing the pointer on needs; a member
 // access, a load or a store through it needs the body, so this emits it.
-inline string CodeGen::PointeeLv(const string &p, TypeExpr *t) {
+GOOSE_IMPL string CodeGen::PointeeLv(const string &p, TypeExpr *t) {
     CT(t);
     return cat("(*", p, ")");
 }
 
 // Loads the value of a loc holding a (plain or relative) reference and
 // steps to the pointee. Optional locs never get here (narrowing).
-inline void CodeGen::DerefLoc(Loc &lv) {
+GOOSE_IMPL void CodeGen::DerefLoc(Loc &lv) {
     assert(lv.t->kind == TY_REF);
     if (lv.aliasof || lv.aliaspath) {
         auto nl = lv.aliaspath ? GenLoc(lv.aliaspath) : VarLoc(const_cast<VarDef *>(lv.aliasof));
@@ -180,7 +180,7 @@ inline void CodeGen::DerefLoc(Loc &lv) {
 // address, or, where it has no header of its own, its elements' address and
 // its count's; a stack whose top this body caches keeps its name, being named
 // by a binding nothing rebinds.
-inline void CodeGen::PinLoc(Loc &lv) {
+GOOSE_IMPL void CodeGen::PinLoc(Loc &lv) {
     if (lv.val) {
         auto p = T();
         L(CT(lv.t), " *", p, " = &(", lv.s, ");");
@@ -218,7 +218,7 @@ inline void CodeGen::PinLoc(Loc &lv) {
     lv.viaref = false;
 }
 
-inline CodeGen::Loc CodeGen::VarLoc(VarDef *vd) {
+GOOSE_IMPL CodeGen::Loc CodeGen::VarLoc(VarDef *vd) {
     Loc l;
     l.t = vd->type;
     if (IsRoot(l.t) && !fvptr.count(vd)) l.rootowner = vd;
@@ -319,19 +319,19 @@ inline CodeGen::Loc CodeGen::VarLoc(VarDef *vd) {
 }
 
 // The gs_rhdr lvalue of a resizable variable (frame header form, C.2).
-inline string CodeGen::HdrLv(VarDef *vd) {
+GOOSE_IMPL string CodeGen::HdrLv(VarDef *vd) {
     auto name = VName(vd);
     return fvptr.count(vd) ? cat("(*", name, ")") : name;
 }
 
 // The C type a variable's storage uses (gs_pref for pool references).
-inline string CodeGen::VarCT(const VarDef *vd) {
+GOOSE_IMPL string CodeGen::VarCT(const VarDef *vd) {
     if (PrefVar(vd)) { EmitCoreTypes(); return "gs_pref"; }
     return CT(vd->type);
 }
 
 // The data stack a nonfixed variable's value lives on, if known here.
-inline string CodeGen::VStkOf(const VarDef *vd) {
+GOOSE_IMPL string CodeGen::VStkOf(const VarDef *vd) {
     auto it = vstk.find(vd);
     if (it != vstk.end()) return it->second;
     auto git = gstks.find(vd);
@@ -343,14 +343,14 @@ inline string CodeGen::VStkOf(const VarDef *vd) {
 // `base` (fields/ftypes from a struct instance or a variant), grouped as one
 // operand for the casts and dereferences applied to it. Emits cursor
 // statements when a dynamic-size field precedes the target.
-inline string CodeGen::FieldPtr(const string &base, const vector<Field> &fields,
+GOOSE_IMPL string CodeGen::FieldPtr(const string &base, const vector<Field> &fields,
                                 const vector<TypeExpr *> &ftypes, int fieldidx) {
     int64_t off = 0;
     string cur;   // Cursor variable once dynamic fields intervene.
     for (auto i = 0; i < fieldidx; i++) {
         auto &f = fields[i];
         if (f.ispad) { off += f.padsize > 0 ? f.padsize : 0; continue; }
-        if (IsFix(ftypes[i])) { off += FixedSize(ftypes[i]); continue; }
+        if (IsFix(ftypes[i])) { off += FieldSize(ftypes[i]); continue; }
         if (cur.empty()) {
             cur = T();
             L("uint8_t *", cur, " = ", base, " + ", off, ";");
@@ -366,13 +366,13 @@ inline string CodeGen::FieldPtr(const string &base, const vector<Field> &fields,
 
 // Reads of the length come from a loop-hoisted local where there is one;
 // `lenlv`, which the operations that change the length write, does not.
-inline CodeGen::ArrView CodeGen::ArrayView(const Loc &lv) {
+GOOSE_IMPL CodeGen::ArrView CodeGen::ArrayView(const Loc &lv) {
     auto v = RawArrayView(lv);
     if (!lv.hlen.empty()) v.len = lv.hlen;
     return v;
 }
 
-inline CodeGen::ArrView CodeGen::RawArrayView(const Loc &lv) {
+GOOSE_IMPL CodeGen::ArrView CodeGen::RawArrayView(const Loc &lv) {
     auto t = lv.t;
     ArrView v;
     if (t->kind == TY_SLICE) {
@@ -429,7 +429,7 @@ inline CodeGen::ArrView CodeGen::RawArrayView(const Loc &lv) {
     }
 }
 
-inline bool CodeGen::AddView(VarDef *vd) {
+GOOSE_IMPL bool CodeGen::AddView(VarDef *vd) {
     auto t = vd->type;
     if (views.count(vd) || !t || t->kind != TY_REF) return false;
     if (t->ref->optional || t->ref->lenstorage >= 0) return false;
@@ -459,7 +459,7 @@ inline bool CodeGen::AddView(VarDef *vd) {
 
 // The variable a field path's root names the storage of: an alias stands
 // for its target, which every spelling of the path shares.
-inline const VarDef *CodeGen::FieldRoot(const VarDef *vd) {
+GOOSE_IMPL const VarDef *CodeGen::FieldRoot(const VarDef *vd) {
     for (auto guard = 0; guard < 16; guard++) {
         auto it = refalias.find(vd);
         if (it == refalias.end() || aliaspath.count(vd)) break;
@@ -470,7 +470,7 @@ inline const VarDef *CodeGen::FieldRoot(const VarDef *vd) {
 
 // Reads the view of a grow-only or grow-shrink array held in a field into
 // locals ahead of a loop (`hoistfields`), as AddView does for a reference.
-inline bool CodeGen::AddFieldView(const FieldPath &fp) {
+GOOSE_IMPL bool CodeGen::AddFieldView(const FieldPath &fp) {
     auto vd = const_cast<VarDef *>(FieldRoot(fp.first));
     auto key = pair<const VarDef *, vector<int>>(vd, fp.second);
     auto t = vd->type;
@@ -496,7 +496,7 @@ inline bool CodeGen::AddFieldView(const FieldPath &fp) {
 
 // A field array whose view a loop around this code read out (fieldviews)
 // is read from there; growth still writes the header.
-inline void CodeGen::UseFieldView(Dot *d, Loc &lv) {
+GOOSE_IMPL void CodeGen::UseFieldView(Dot *d, Loc &lv) {
     if (lv.lenlv.empty() || lv.t->kind != TY_ARRAY || !IsResz(lv.t) || IsFrameObj(lv.t)) return;
     vector<int> path;
     Node *cur = d;
@@ -519,14 +519,25 @@ inline void CodeGen::UseFieldView(Dot *d, Loc &lv) {
 // into a huge native frame by HoistAggregateDecls or by a C compiler's
 // inliner. Reuse follows the existing scope watermarks, including
 // break/continue/return-from.
-inline void CodeGen::FixedLocal(TypeExpr *t, string &name, const string &init, bool forlocal) {
+GOOSE_IMPL void CodeGen::FixedLocal(TypeExpr *t, string &name, const string &init, bool forlocal) {
     if (!LargeFixedOnStack(t)) {
         L(CT(t), " ", name, init.empty() ? ";" : cat(" = ", init, ";"));
         return;
     }
     auto stk = AllocStk(forlocal);
-    L(CT(t), " *", name, " = (", CT(t), " *)", Top(stk), ";");
-    SaveBase(forlocal, stk, cat("(uint8_t *)", name));
+    auto ea = ExplicitTypeAlign(t);
+    if (ea > 1) {
+        auto pre = T();
+        L("uint8_t *", pre, " = ", Top(stk), ";");
+        SaveBase(forlocal, stk, pre);
+        AlignStk(stk, ea);
+        Reserve(stk, cat("sizeof(", CT(t), ")"));
+        L(CT(t), " *", name, " = (", CT(t), " *)", Top(stk), ";");
+    } else {
+        Reserve(stk, cat("sizeof(", CT(t), ")"));
+        L(CT(t), " *", name, " = (", CT(t), " *)", Top(stk), ";");
+        SaveBase(forlocal, stk, cat("(uint8_t *)", name));
+    }
     Bump(stk, cat("sizeof(", CT(t), ")"));
     name = cat("(*", name, ")");
     if (init == "{0}") L("GS_MEMZERO(&", name, ", sizeof(", name, "));");
@@ -535,13 +546,13 @@ inline void CodeGen::FixedLocal(TypeExpr *t, string &name, const string &init, b
 
 // Materialize a read now, before a later operand can mutate its storage.
 // A bare C variable is side-effect-free but is not an evaluated value.
-inline string CodeGen::Snapshot(TypeExpr *vt, const string &x) {
+GOOSE_IMPL string CodeGen::Snapshot(TypeExpr *vt, const string &x) {
     auto t = T();
     FixedLocal(vt, t, x);
     return t;
 }
 
-inline string CodeGen::GenPure(Node *n) {
+GOOSE_IMPL string CodeGen::GenPure(Node *n) {
     if (Is<IntLit>(n) || Is<FltLit>(n) || Is<BoolLit>(n)) return GenX(n);
     return Snapshot(n->exprtype, GenX(n));
 }
@@ -550,7 +561,7 @@ inline string CodeGen::GenPure(Node *n) {
 // macros. Those name their operands more than once, so an operand that is
 // not already a C name or a number is read into a temp first; a signed `%`
 // also gets the temp it keeps the remainder in.
-inline string CodeGen::DivX(bool div, IntStorage s, const string &l, const string &r,
+GOOSE_IMPL string CodeGen::DivX(bool div, IntStorage s, const string &l, const string &r,
                             Line line) {
     auto pure = [&](const string &x) {
         auto core = x;
@@ -584,8 +595,8 @@ inline string CodeGen::DivX(bool div, IntStorage s, const string &l, const strin
 // default l and r cast to t, which realizes the implicit widening of
 // operands the typechecker unified without converting them. `nonneg`: a
 // signed `/`, `%` or `>>` computed unsigned (Binary::nonneg).
-inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                              bool nonneg, string lx, string rx) {
+GOOSE_IMPL string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
+                              bool nonneg, string lx, string rx, bool nochk) {
     assert(t->kind == TY_FLT || (t->kind == TY_INT && t->intstorage != IS_VARINT));
     switch (op) {
         case T_PLUSEQ:  op = T_PLUS;   break;
@@ -616,14 +627,33 @@ inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const stri
     }
     auto s = t->intstorage;
     auto sfx = IntSfx(s);
+    // Proved free of overflow (z3prove.h): the wrapping form a release build has, with no debug check.
+    if (nochk && !IsUnsigned(s) && (op == T_PLUS || op == T_MINUS || op == T_MUL)) {
+        auto o = op == T_PLUS ? " + " : op == T_MINUS ? " - " : " * ";
+        return s == IS_I64 ? cat("(int64_t)((uint64_t)(", l, ")", o, "(uint64_t)(", r, "))")
+                           : cat("(", ct, ")((int64_t)(", l, ")", o, "(int64_t)(", r, "))");
+    }
     switch (op) {
         case T_PLUS:  return cat("gs_add_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_MINUS: return cat("gs_sub_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_MUL:   return cat("gs_mul_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_DIV: case T_MOD:
-            if (!nonneg) return DivX(op == T_DIV, s, l, r, line);
-            return cat("(", ct, ")((uint64_t)(", lx, op == T_DIV ? ") / " : ") % ", "(uint64_t)(",
-                       rx, "))");
+            if (nonneg)
+                return cat("(", ct, ")((uint64_t)(", lx, op == T_DIV ? ") / " : ") % ", "(uint64_t)(",
+                           rx, "))");
+            if (nochk) {
+                if (IsUnsigned(s))
+                    return cat("(", ct, ")(", lx, op == T_DIV ? " / " : " % ", rx, ")");
+                if (op == T_DIV)
+                    return cat("(", ct, ")((int64_t)(", lx, ") / (int64_t)(", rx, "))");
+                // Signed Euclidean `%` with Z3-discharged zero/MIN-div-(-1) check (unsigned add avoids UB on INT64_MIN).
+                auto a = T(), b = T(), rem = T();
+                L("int64_t ", a, " = (int64_t)(", lx, "), ", b, " = (int64_t)(", rx, ");");
+                L("int64_t ", rem, " = ", a, " % ", b, "; if (", rem, " < 0) ", rem,
+                  " = (int64_t)((uint64_t)", rem, " + (", b, " < 0 ? ((uint64_t)0 - (uint64_t)", b, ") : (uint64_t)", b, "));");
+                return cat("(", ct, ")(", rem, ")");
+            }
+            return DivX(op == T_DIV, s, l, r, line);
         case T_BITAND: return cat("(", ct, ")(", lx, " & ", rx, ")");
         case T_BITOR:  return cat("(", ct, ")(", lx, " | ", rx, ")");
         case T_XOR:    return cat("(", ct, ")(", lx, " ^ ", rx, ")");
@@ -639,14 +669,14 @@ inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const stri
 // The two minima are written as a subtraction: C has no negative decimal
 // constants, and MSVC's C front end types both magnitudes as unsigned
 // (C90 literal rules), which the negation would carry through.
-inline string CodeGen::IntStr(int64_t v) {
+GOOSE_IMPL string CodeGen::IntStr(int64_t v) {
     if (v == INT64_MIN) return "(-9223372036854775807LL - 1)";
     if (v == INT32_MIN) return "(-2147483647 - 1)";
     if (v > INT32_MAX || v < INT32_MIN) return cat(v, "LL");
     return cat(v);
 }
 
-inline string CodeGen::FltStr(double v, bool f32) {
+GOOSE_IMPL string CodeGen::FltStr(double v, bool f32) {
     // A folded NaN or infinity has no literal spelling; math.h's macros.
     if (v != v) return "NAN";
     if (std::isinf(v)) return v > 0 ? "INFINITY" : "(-INFINITY)";
@@ -663,7 +693,7 @@ inline string CodeGen::FltStr(double v, bool f32) {
 // Indexed element location with bounds check (elided when the BCE pass
 // proved it redundant, or for provably in-range constant indices into
 // fixed arrays).
-inline CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc) {
+GOOSE_IMPL CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc) {
     if (lv.t->kind == TY_REF) DerefLoc(lv);
     auto v = ArrayView(lv);
     if (HasStmts(idxnode)) {
@@ -695,7 +725,8 @@ inline CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc)
     auto statlen = lv.t->kind == TY_ARRAY && lv.t->arr->akind == A_FIXED
                        ? ArrSize(lv.t->arr) : -1;
     if (nobc || (il && statlen >= 0 && il->val >= 0 && il->val < statlen)) ix = idx;
-    else ix = cat("GS_IDX((int64_t)(", idx, "), ", v.len, ", ", LocArgs(ln), ")");
+    else ix = cat("GS_IDX_AT((int64_t)(", idx, "), ", v.len, ", ", CallerLoc(ln), ")");
+    if (lv.t->kind == TY_ARRAY && IsColsArr(lv.t)) return ColRowLoc(lv, v.elem, v.elems, ix);
     if (v.typedelems) {
         Loc r;
         r.t = v.elem;
@@ -730,7 +761,7 @@ static bool CheckFreePath(Node *n) {
 }
 
 // Two check-free paths, or integer constants, that denote the same thing.
-inline bool CodeGen::SamePath(Node *a, Node *b) {
+GOOSE_IMPL bool CodeGen::SamePath(Node *a, Node *b) {
     if (auto ia = Is<Ident>(a)) {
         auto ib = Is<Ident>(b);
         return ib && ia->vdef && ia->vdef == ib->vdef;
@@ -749,7 +780,7 @@ inline bool CodeGen::SamePath(Node *a, Node *b) {
 // check-free path, at an index held in a variable or a constant. Null
 // otherwise, and where there is no check: elided already, or a constant
 // within a fixed array (IndexLoc).
-inline Index *CodeGen::LeadingCheck(Node *arm) {
+GOOSE_IMPL Index *CodeGen::LeadingCheck(Node *arm) {
     auto b = Is<Block>(arm);
     if (!b || b->stmts.empty()) return nullptr;
     auto a = Is<Assign>(b->stmts[0]);
@@ -770,7 +801,7 @@ inline Index *CodeGen::LeadingCheck(Node *arm) {
 }
 
 // Whether two leading checks test the same index against the same array.
-inline bool CodeGen::SameCheck(Index *a, Index *b) {
+GOOSE_IMPL bool CodeGen::SameCheck(Index *a, Index *b) {
     return SamePath(a->obj, b->obj) && SamePath(a->idx, b->idx) &&
            TEq(a->obj->exprtype, b->obj->exprtype);
 }
@@ -778,19 +809,17 @@ inline bool CodeGen::SameCheck(Index *a, Index *b) {
 // The check both arms of an if start with (LeadingCheck), emitted once
 // ahead of the branch on condition `c`: it fails where either arm's would,
 // and reports the location of the arm `c` selects.
-inline void CodeGen::EmitHoistedCheck(Index *ta, Index *ea, const string &c) {
+GOOSE_IMPL void CodeGen::EmitHoistedCheck(Index *ta, Index *ea, const string &c) {
     auto lv = GenLoc(ta->obj);
     while (lv.t->kind == TY_REF) DerefLoc(lv);
     auto v = ArrayView(lv);
     auto idx = GenPure(ta->idx);
-    auto tf = LocFile(ta->line), ef = LocFile(ea->line);
-    auto tl = LocLine(ta->line), el = LocLine(ea->line);
-    auto file = tf == ef ? tf : cat("(", c, ") ? ", tf, " : ", ef);
-    auto line = tl == el ? tl : cat("(", c, ") ? ", tl, " : ", el);
-    L("(void)GS_IDX((int64_t)(", idx, "), ", v.len, ", ", file, ", ", line, ");");
+    auto ta_loc = CallerLoc(ta->line), ea_loc = CallerLoc(ea->line);
+    auto loc = ta_loc == ea_loc ? ta_loc : cat("(", c, ") ? ", ta_loc, " : ", ea_loc);
+    L("(void)GS_IDX_AT((int64_t)(", idx, "), ", v.len, ", ", loc, ");");
 }
 
-inline CodeGen::Loc CodeGen::GenLoc(Node *n) {
+GOOSE_IMPL CodeGen::Loc CodeGen::GenLoc(Node *n) {
     if (auto it = fillvalues.find(n); it != fillvalues.end()) return it->second;
     if (auto id = Is<Ident>(n); id && !id->genericint) {
         assert(id->vdef);
@@ -849,7 +878,7 @@ inline CodeGen::Loc CodeGen::GenLoc(Node *n) {
 // (locnow). A path that emits statements of its own may change an index
 // variable between reading it and using the location, so it takes the
 // ordinary form.
-inline CodeGen::Loc CodeGen::GenLocNow(Node *n) {
+GOOSE_IMPL CodeGen::Loc CodeGen::GenLocNow(Node *n) {
     auto saved = locnow;
     locnow = !HasStmts(n);
     auto lv = GenLoc(n);
@@ -861,7 +890,7 @@ inline CodeGen::Loc CodeGen::GenLocNow(Node *n) {
 // so that it can be evaluated after a destination it is stored to: a
 // variable of a fixed type, a constant, or what Speculatable accepts
 // without any bounds check.
-inline bool CodeGen::QuietValue(Node *n) {
+GOOSE_IMPL bool CodeGen::QuietValue(Node *n) {
     if (auto id = Is<Ident>(n)) return id->vdef && n->exprtype && IsFix(n->exprtype);
     if (Is<IntLit>(n) || Is<FltLit>(n) || Is<BoolLit>(n) || Is<NullLit>(n)) return true;
     int budget = 16;
@@ -879,7 +908,7 @@ inline bool CodeGen::QuietValue(Node *n) {
 // Spelled like the destination's loads, it is also one location to gcc's
 // loop invariant motion, which keeps an element a loop reads and writes in
 // a register (and so lets the loop vectorize) only then.
-inline bool CodeGen::StableDest(Node *n) {
+GOOSE_IMPL bool CodeGen::StableDest(Node *n) {
     auto fixed = [&](TypeExpr *t) {
         if (t && t->kind == TY_REF) {
             if (t->ref->lenstorage >= 0) return (TypeExpr *)nullptr;
@@ -906,7 +935,7 @@ inline bool CodeGen::StableDest(Node *n) {
 
 // A fresh statement-scoped stack for a bytes-class temporary, returned in
 // `stk`; the value's base (also the watermark to restore) is the result.
-inline string CodeGen::BytesTemp(string &stk) {
+GOOSE_IMPL string CodeGen::BytesTemp(string &stk) {
     stk = AllocStk(false);
     auto base = T();
     L("uint8_t *", base, " = ", Top(stk), ";");
@@ -917,7 +946,7 @@ inline string CodeGen::BytesTemp(string &stk) {
 // A fresh header -- or frame object -- for a resizable value of type t,
 // named by the result, on a fresh statement-scoped stack returned in
 // `stk`; the elements are built there next.
-inline string CodeGen::RzTemp(TypeExpr *t, string &stk) {
+GOOSE_IMPL string CodeGen::RzTemp(TypeExpr *t, string &stk) {
     EmitCoreTypes();
     stk = AllocStk(false);
     auto h = T();
@@ -926,22 +955,31 @@ inline string CodeGen::RzTemp(TypeExpr *t, string &stk) {
         auto base = cat(FoTailHdr(t, h), ".base");
         L(CT(t), " ", h, ";");
         L(base, " = ", Top(stk), ";");
-        SaveBase(false, stk, base);
+        SaveBase(false, stk, ColsWatermark(t, base, stk));
     } else {
-        L("gs_rhdr ", h, " = { ", Top(stk), ", 0 };");
-        SaveBase(false, stk, cat(h, ".base"));
+        auto ea = ReszElemAlign(t);
+        if (ea > 1) {
+            auto pre = T();
+            L("uint8_t *", pre, " = ", Top(stk), ";");
+            SaveBase(false, stk, pre);
+            AlignStk(stk, ea);
+            L("gs_rhdr ", h, " = { ", Top(stk), ", 0 };");
+        } else {
+            L("gs_rhdr ", h, " = { ", Top(stk), ", 0 };");
+            SaveBase(false, stk, ColsWatermark(t, cat(h, ".base"), stk));
+        }
     }
     return h;
 }
 
 // What a construction of type t behind header h writes its count to: the
 // whole frame object, or the header's count.
-inline string CodeGen::RzLenLv(TypeExpr *t, const string &h) {
+GOOSE_IMPL string CodeGen::RzLenLv(TypeExpr *t, const string &h) {
     return IsFrameObj(t) ? h : cat(h, ".len");
 }
 
 // The value behind such a header as a location.
-inline CodeGen::Loc CodeGen::RzTempLoc(TypeExpr *t, const string &h, const string &stk) {
+GOOSE_IMPL CodeGen::Loc CodeGen::RzTempLoc(TypeExpr *t, const string &h, const string &stk) {
     Loc l;
     l.t = t;
     l.stk = stk;
@@ -958,7 +996,7 @@ inline CodeGen::Loc CodeGen::RzTempLoc(TypeExpr *t, const string &h, const strin
 
 // A resizable-valued temporary (a call or control result): elements on a
 // fresh statement-scoped stack, header in a temp.
-inline CodeGen::Loc CodeGen::GenRzTmp(Node *n) {
+GOOSE_IMPL CodeGen::Loc CodeGen::GenRzTmp(Node *n) {
     auto t = n->exprtype;
     string stk;
     auto h = RzTemp(t, stk);
@@ -966,19 +1004,30 @@ inline CodeGen::Loc CodeGen::GenRzTmp(Node *n) {
     return RzTempLoc(t, h, stk);
 }
 
-inline CodeGen::Loc CodeGen::MemberLoc(Loc lv, Dot *d) {
+GOOSE_IMPL CodeGen::Loc CodeGen::MemberLoc(Loc lv, Dot *d) {
     assert(d->fieldidx >= 0);
     return FieldLocAt(lv, d->fieldidx);
 }
 
-inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
+GOOSE_IMPL CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
     if (lv.t->kind == TY_STRUCT) {
         auto si = SI(lv.t);
         auto ft = si->ftypes[fieldidx];
+        // A field of a row of an soa array is an element of its column.
+        if (!lv.colbase.empty() && !ZeroField(ft)) {
+            Loc r;
+            r.t = ft;
+            r.val = true;
+            r.s = ColLv(lv.t, lv.colbase, lv.colix, fieldidx);
+            r.stk = lv.stk;
+            r.viaref = lv.viaref || ft->kind == TY_REF;
+            return r;
+        }
         if (si->st->isroot) {
             if (lv.rootowner) return VarLoc(lv.rootowner->components[fieldidx]);
             assert(lv.val);
             Loc r;
+            BailIfWorker();
             r.t = ast.RefTo(ft, lv.t->line);
             r.val = true;
             r.s = cat(lv.s, ".", Sanitize(si->st->fields[fieldidx].name));
@@ -990,12 +1039,14 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
         if (lv.val) {
             Loc r = lv;
             r.t = ft;
-            r.s = cat(lv.s, ".", Sanitize(si->st->fields[fieldidx].name));
+            r.s = FieldC(lv.s, si->st->fields, si->ftypes, (size_t)fieldidx);
             r.viaref = lv.viaref || ft->kind == TY_REF;
             r.hbase.clear();
             r.hlen.clear();
             r.lenlv.clear();
             r.lenroot.clear();
+            r.colbase.clear();
+            r.colix.clear();
             if (IsResz(ft)) {
                 // A frame object's tail: its own header (or a nested
                 // frame object) is the member.
@@ -1018,7 +1069,7 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
     if (lv.val) {
         Loc r = lv;
         r.t = ft;
-        r.s = cat(lv.s, ".", Sanitize(ei->en->variants[vi].fields[fieldidx].name));
+        r.s = FieldC(lv.s, ei->en->variants[vi].fields, ei->vftypes[vi], (size_t)fieldidx);
         r.viaref = lv.viaref || ft->kind == TY_REF;
         return r;
     }
@@ -1032,24 +1083,25 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
 // a bytes-class value. Both follow the node's checked exprtype, which
 // already encodes operand unification and reference decay.
 
-inline bool CodeGen::IsDivergeStmt(Node *n) {
+GOOSE_IMPL bool CodeGen::IsDivergeStmt(Node *n) {
     return Is<Return>(n) || Is<Break>(n) || Is<Continue>(n);
 }
 
-inline string CodeGen::DivergeX(Node *n) {
+GOOSE_IMPL string CodeGen::DivergeX(Node *n) {
     GenStmt2(n);
     return "0";
 }
 
-inline bool CodeGen::IsCtl(Node *n) {
-    return Is<IfExpr>(n) || Is<MatchExpr>(n) || Is<Block>(n) || Is<EarlyBlock>(n) ||
+GOOSE_IMPL bool CodeGen::IsCtl(Node *n) {
+    if (auto fl = Is<ForLoop>(n)) return fl->reduce != RED_NONE;
+    return Is<IfExpr>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<IsExpr>(n) || Is<MatchExpr>(n) || Is<Block>(n) || Is<EarlyBlock>(n) ||
            Is<LoopExpr>(n) || Is<InlineBlock>(n);
 }
 
 // The value of a location, as the given expression type expects: storage
 // widening is implicit in C, varints decode, relative references load,
 // and a reference loc decays to its pointee when the exprtype says so.
-inline string CodeGen::LoadLoc(Loc lv, TypeExpr *et, Line ln) {
+GOOSE_IMPL string CodeGen::LoadLoc(Loc lv, TypeExpr *et, Line ln) {
     if (lv.t->kind == TY_REF && et->kind != TY_REF) {
         DerefLoc(lv);
         return LoadLoc(lv, et, ln);
@@ -1111,7 +1163,7 @@ inline string CodeGen::LoadLoc(Loc lv, TypeExpr *et, Line ln) {
 // A fixed C value built from a differently-represented source: a variant
 // or a variable-mode ADT read into a fixed-mode context, or an array/slice
 // into a static-capacity limited array.
-inline string CodeGen::AdaptToFixed(Loc lv, TypeExpr *et, Line ln) {
+GOOSE_IMPL string CodeGen::AdaptToFixed(Loc lv, TypeExpr *et, Line ln) {
     if (et->kind == TY_ENUM && lv.t->kind == TY_VARIANT) {
         // The variant's own tag, its value the payload.
         assert(lv.val);
@@ -1120,7 +1172,7 @@ inline string CodeGen::AdaptToFixed(Loc lv, TypeExpr *et, Line ln) {
         auto tv = T();
         FixedLocal(et, tv, HasUninitSlots(et) ? "{0}" : "");
         L(tv, ".tag = ", TagConst(ei, vi), ";");
-        if (!EmptyLayout(ei->en->variants[vi].fields))
+        if (!VariantEmpty(ei, vi))
             L(tv, ".u.v_", Sanitize(ei->en->variants[vi].name), " = ", lv.s, ";");
         return tv;
     }
@@ -1156,13 +1208,12 @@ inline string CodeGen::AdaptToFixed(Loc lv, TypeExpr *et, Line ln) {
 // its capacity check (§4.2). The count and the elements are read before
 // anything is written, and with `overlap` they move as memmove moves them,
 // so the source may lie in `dst`'s own slots.
-inline void CodeGen::CopyIntoLimited(Loc lv, TypeExpr *et, Line ln, const string &dst,
+GOOSE_IMPL void CodeGen::CopyIntoLimited(Loc lv, TypeExpr *et, Line ln, const string &dst,
                                      bool overlap) {
     auto v = ArrayView(lv);
     auto nn = T();
     L("int64_t ", nn, " = ", v.len, ";");
-    L("if (", nn, " > ", ArrSize(et->arr),
-      ") gs_abort(GS_E_CAPACITY, ", LocArgs(ln), ");");
+    L("if (", nn, " > ", ArrSize(et->arr), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
     L(overlap ? "gs_memmove" : CopyFn(), "(", dst, ".e, ", v.elems, ", (size_t)(", nn, " * ",
       FixedSize(et->arr->sub), "));");
     L(dst, ".len = (", IntCT(LenStore(et->arr)), ")", nn, ";");
@@ -1170,7 +1221,7 @@ inline void CodeGen::CopyIntoLimited(Loc lv, TypeExpr *et, Line ln, const string
 
 // Whether `n`, for a static-capacity limited destination `want`, is an
 // array or slice of another representation that is copied in (§4.2).
-inline bool CodeGen::AdaptsToLimited(Node *n, TypeExpr *want) {
+GOOSE_IMPL bool CodeGen::AdaptsToLimited(Node *n, TypeExpr *want) {
     auto nt = n->exprtype;
     if (!want || !nt || !IsStaticLimited(want) || fillvalues.count(n)) return false;
     auto st = IsPlainRef(nt) ? nt->ref->sub : nt;
@@ -1183,7 +1234,7 @@ inline bool CodeGen::AdaptsToLimited(Node *n, TypeExpr *want) {
 // type first. That covers a node whose checked type differs from `want`,
 // and a range or a path the checker typed as `want` whose location is such
 // an array or slice. False, with nothing emitted, for anything else.
-inline bool CodeGen::GenIntoLimited(Node *n, TypeExpr *want, const string &dst, bool overlap) {
+GOOSE_IMPL bool CodeGen::GenIntoLimited(Node *n, TypeExpr *want, const string &dst, bool overlap) {
     if (!want || !IsStaticLimited(want) || !n->exprtype || fillvalues.count(n)) return false;
     Loc lv;
     auto dot = Is<Dot>(n);
@@ -1194,6 +1245,7 @@ inline bool CodeGen::GenIntoLimited(Node *n, TypeExpr *want, const string &dst, 
     } else if (auto se = Is<SliceExpr>(n)) {
         lv.val = true;
         lv.s = GenSlice(se);
+        BailIfWorker();
         lv.t = ast.SliceOf(want->arr->sub, n->line);
     } else if (Is<Ident>(n) || Is<Index>(n) || (dot && !dot->variantconst && dot->member < 0)) {
         // What their GenX reads: the location, loaded at `want`.
@@ -1211,13 +1263,13 @@ inline bool CodeGen::GenIntoLimited(Node *n, TypeExpr *want, const string &dst, 
     return true;
 }
 
-inline string CodeGen::BytesAddrOf(const Loc &lv) {
+GOOSE_IMPL string CodeGen::BytesAddrOf(const Loc &lv) {
     return lv.val ? cat("(uint8_t *)&", lv.s) : lv.s;
 }
 
 // &lvalue (§3.8): the reference value. On a location holding a reference,
 // yields the stored reference.
-inline string CodeGen::GenRefVal(Node *child, Line ln) {
+GOOSE_IMPL string CodeGen::GenRefVal(Node *child, Line ln) {
     // A reference to a resizable value points at its frame header (C.2),
     // so it can only be taken of a whole variable.
     if (auto id = Is<Ident>(child); id && id->vdef && IsResz(id->vdef->type)) {
@@ -1249,7 +1301,7 @@ inline string CodeGen::GenRefVal(Node *child, Line ln) {
 
 // GenX, loading the pointee when an optimizer splice left a reference
 // where the context's checked type had already decayed.
-inline string CodeGen::GenXD(Node *n, TypeExpr *want) {
+GOOSE_IMPL string CodeGen::GenXD(Node *n, TypeExpr *want) {
     if (IsDivergeStmt(n)) {
         GenStmt2(n);
         if (want && !IsVoidT(want) && IsFix(want)) {
@@ -1272,8 +1324,9 @@ inline string CodeGen::GenXD(Node *n, TypeExpr *want) {
     }
     if (NeedsDeref(n->exprtype, want)) {
         auto sub = n->exprtype->ref->sub;
-        if (want->kind == TY_SLICE && sub->kind == TY_ARRAY) {
-            // The pointee array sliced whole (§3.10).
+        if ((want->kind == TY_SLICE && sub->kind == TY_ARRAY) ||
+            (want->kind == TY_ENUM && sub->kind == TY_VARIANT)) {
+            // The pointee array sliced whole (§3.10) or variant adapted to its enum.
             auto lv = GenLoc(n);
             if (lv.t->kind == TY_REF) DerefLoc(lv);
             return LoadLoc(lv, want, n->line);
@@ -1286,7 +1339,7 @@ inline string CodeGen::GenXD(Node *n, TypeExpr *want) {
     return GenX(n);
 }
 
-inline string CodeGen::GenTruth(Node *n) {
+GOOSE_IMPL string CodeGen::GenTruth(Node *n) {
     auto x = GenX(n);
     auto t = n->exprtype;
     if (t->kind == TY_REF && IsResz(t->ref->sub)) return cat("(", x, ".hdr != 0)");
@@ -1296,26 +1349,26 @@ inline string CodeGen::GenTruth(Node *n) {
 // Whether a && or || takes the unconditional form of Binary::CgX: in a loop
 // that can be straight-line code, a right operand that can neither fail nor
 // have an effect, evaluated whatever the left gave (§6.11).
-inline bool CodeGen::SpeculativeForm(Binary *b) {
+GOOSE_IMPL bool CodeGen::SpeculativeForm(Binary *b) {
     auto budget = 24;
     return InStraightLoop() && Speculatable(b->right, b->specidx > 0, true, budget);
 }
 
 // n where it is a && or || that GenBranch emits as branches on its operands.
-inline Binary *CodeGen::ChainOp(Node *n) {
+GOOSE_IMPL Binary *CodeGen::ChainOp(Node *n) {
     auto b = Is<Binary>(n);
     return b && (b->op == T_ANDAND || b->op == T_OROR) && !SpeculativeForm(b) ? b : nullptr;
 }
 
 // n where it is an inlined call of a bool function that GenBranch emits as
 // branches from where the callee's value is decided.
-inline InlineBlock *CodeGen::BranchCall(Node *n) {
+GOOSE_IMPL InlineBlock *CodeGen::BranchCall(Node *n) {
     auto ib = Is<InlineBlock>(n);
     return ib && ib->exprtype && ib->exprtype->kind == TY_BOOL && !AdtFrom(ib) ? ib : nullptr;
 }
 
 // Whether a condition, under any `!`s, is one of those.
-inline bool CodeGen::BranchChain(Node *n) {
+GOOSE_IMPL bool CodeGen::BranchChain(Node *n) {
     for (auto u = Is<Unary>(n); u && u->op == T_NOT; u = Is<Unary>(n)) n = u->child;
     return ChainOp(n) || BranchCall(n);
 }
@@ -1325,7 +1378,7 @@ inline bool CodeGen::BranchChain(Node *n) {
 // one unsigned comparison of the two: a negative x converts to above any
 // such y. y is a constant or a length (or capacity) read along a path that
 // cannot fail.
-inline bool CodeGen::RangeTest(Binary *b, Node *&x, Node *&y) {
+GOOSE_IMPL bool CodeGen::RangeTest(Binary *b, Node *&x, Node *&y) {
     auto ors = b->op == T_OROR;
     auto cmp = [&](Node *n, TType op, TType flipped, Node *&l, Node *&r) {
         auto c = Is<Binary>(n);
@@ -1369,7 +1422,7 @@ inline bool CodeGen::RangeTest(Binary *b, Node *&x, Node *&y) {
 // once its truth value is taken, ahead of its branch, so neither path skips
 // them; a branch out of the scopes down to `exitscope`, an inlined call's
 // own and its arguments', restores theirs on its way.
-inline void CodeGen::GenBranch(Node *n, bool when, string lbl, int exitscope) {
+GOOSE_IMPL void CodeGen::GenBranch(Node *n, bool when, string lbl, int exitscope) {
     if (auto u = Is<Unary>(n); u && u->op == T_NOT)
         return GenBranch(u->child, !when, lbl, exitscope);
     auto b = ChainOp(n);
@@ -1456,7 +1509,7 @@ inline void CodeGen::GenBranch(Node *n, bool when, string lbl, int exitscope) {
 // reference, which the left operand may be what narrows (§3.8). In truth
 // position an optional variable stands for its null test, which reads the
 // reference alone. `budget` bounds the work the operand may do for nothing.
-inline bool CodeGen::Speculatable(Node *n, bool idxok, bool truth, int &budget) {
+GOOSE_IMPL bool CodeGen::Speculatable(Node *n, bool idxok, bool truth, int &budget) {
     if (--budget < 0) return false;
     auto t = n->exprtype;
     auto scalar = [](TypeExpr *x) {
@@ -1560,7 +1613,7 @@ inline bool CodeGen::Speculatable(Node *n, bool idxok, bool truth, int &budget) 
 // gave, for Speculatable: a variable but an optional reference, a field of
 // such storage holding a fixed value, or an element of it as Speculatable
 // takes one.
-inline bool CodeGen::SpeculatablePlace(Node *n, bool idxok, int &budget) {
+GOOSE_IMPL bool CodeGen::SpeculatablePlace(Node *n, bool idxok, int &budget) {
     if (--budget < 0) return false;
     if (auto id = Is<Ident>(n)) {
         auto vt = id->vdef ? id->vdef->type : nullptr;
@@ -1590,12 +1643,14 @@ inline bool CodeGen::SpeculatablePlace(Node *n, bool idxok, int &budget) {
 // and a relative-reference-typed one (an `if` choosing a relative field's
 // target) as the plain reference every relative load gives and every
 // relative store encodes (§3.9).
-inline string CodeGen::CtlValX(Node *n) {
+GOOSE_IMPL string CodeGen::CtlValX(Node *n) {
     auto t = T();
     auto vt = n->exprtype;
     if (vt->kind == TY_INT && vt->intstorage == IS_VARINT) vt = ast.inttypes[IS_I64];
-    if (IsRelRef(vt))
+    if (IsRelRef(vt)) {
+        BailIfWorker();
         vt = ast.RefTo(vt->ref->sub, n->line, vt->ref->optional);
+    }
     FixedLocal(vt, t);
     // The type rides along: a spliced body may deliver a reference where
     // the checked value had already decayed (NeedsDeref).
@@ -1604,7 +1659,7 @@ inline string CodeGen::CtlValX(Node *n) {
 }
 
 // A non-control node's value routed to a destination.
-inline void CodeGen::LeafAny(Node *n, const Dst &d) {
+GOOSE_IMPL void CodeGen::LeafAny(Node *n, const Dst &d) {
     if (IsDivergeStmt(n)) { GenStmt2(n); return; }
     if (d.k == DK_STACK) { GenConstruct(n, d.s, d.t, d.lenlv); return; }
     if (d.k == DK_LVALUE) {
@@ -1641,12 +1696,13 @@ inline void CodeGen::LeafAny(Node *n, const Dst &d) {
     L("(void)(", GenVal(n), ");");
 }
 
-inline string CodeGen::GenFixedArrayLit(ArrayLit *al) {
+GOOSE_IMPL string CodeGen::GenFixedArrayLit(ArrayLit *al) {
     auto et = al->exprtype;
     if (et->kind == TY_SLICE) {
         // A literal in slice position: a temporary fixed array, sliced
         // whole (§3.10; rooted as a temporary by the checker).
         auto count = LitCount(al);
+        BailIfWorker();
         auto at = ast.ArrayOf(et->sub, A_FIXED, al->line, count);
         auto save = al->exprtype;
         al->exprtype = at;
@@ -1666,7 +1722,7 @@ inline string CodeGen::GenFixedArrayLit(ArrayLit *al) {
 // Bytes-class value of an expression; optionally reports the data stack
 // it lives on (temporaries land on a fresh statement-scoped stack).
 // Resizable values carry a header and go through GenLoc/GenRzTmp instead.
-inline string CodeGen::GenPtr(Node *n, string *stkout) {
+GOOSE_IMPL string CodeGen::GenPtr(Node *n, string *stkout) {
     assert(!IsResz(n->exprtype));
     if (stkout) stkout->clear();
     if (auto it = fillvalues.find(n); it != fillvalues.end()) {
@@ -1708,7 +1764,7 @@ inline string CodeGen::GenPtr(Node *n, string *stkout) {
     return base;
 }
 
-inline string CodeGen::StrRaw(const string &v) {
+GOOSE_IMPL string CodeGen::StrRaw(const string &v) {
     auto it = strdata.find(v);
     if (it != strdata.end()) return it->second;
     auto name = Unique(cat("gs_str", strdata.size()));
@@ -1725,14 +1781,22 @@ inline string CodeGen::StrRaw(const string &v) {
 // Binary static data, such as an embedded shader: an initializer list, which
 // MSVC takes at any size, where it takes a string literal only in pieces
 // (CStr).
-inline string CodeGen::BlobRaw(const string &v) {
+GOOSE_IMPL string CodeGen::BlobRaw(const string &v) {
     auto it = blobdata.find(v);
     if (it != blobdata.end()) return it->second;
     auto name = Unique(cat("gs_blob", blobdata.size()));
     Append(pdata, "static const uint8_t ", name, "[", v.size() ? v.size() : 1, "] = {");
+    // A #run's table is megabytes of this: the digits are written by hand, without a space.
+    pdata.reserve(pdata.size() + v.size() * 4 + v.size() / 32 + 16);
     for (size_t i = 0; i < v.size(); i++) {
-        if (i % 24 == 0) pdata += "\n   ";
-        Append(pdata, " ", (int)(uint8_t)v[i], ",");
+        if (i % 32 == 0) pdata += '\n';
+        auto b = (uint8_t)v[i];
+        char d[4], *p = d;
+        if (b >= 100) *p++ = (char)('0' + b / 100);
+        if (b >= 10) *p++ = (char)('0' + b / 10 % 10);
+        *p++ = (char)('0' + b % 10);
+        *p++ = ',';
+        pdata.append(d, (size_t)(p - d));
     }
     pdata += "\n};\n";
     auto expr = cat("((uint8_t *)", name, ")");
@@ -1740,7 +1804,7 @@ inline string CodeGen::BlobRaw(const string &v) {
     return expr;
 }
 
-inline string CodeGen::GenStrBytes(StrLit *s) {
+GOOSE_IMPL string CodeGen::GenStrBytes(StrLit *s) {
     auto et = s->exprtype;
     assert(et->kind == TY_ARRAY && et->arr->akind == A_VAR);
     auto key = cat(Mangle(et), "|", s->val);
@@ -1764,8 +1828,9 @@ inline string CodeGen::GenStrBytes(StrLit *s) {
         Append(pdata, "static const uint8_t ", name, "[", enc.size(), "] = ", CStr(enc),
                ";\n");
     } else {
-        Append(pdata, "static const struct { ", IntCT(ls), " len; uint8_t s[",
-               s->val.size() ? s->val.size() : 1, "]; } ", name, " = { ",
+        Append(pdata, "typedef struct { ", IntCT(ls), " len; uint8_t s[",
+               s->val.size() ? s->val.size() : 1, "]; } ", name, "_t;\n",
+               "static const ", name, "_t ", name, " = { ",
                s->val.size(), ", ", CStr(s->val), " };\n");
     }
     auto expr = cat("((uint8_t *)&", name, ")");
@@ -1778,19 +1843,19 @@ inline string CodeGen::GenStrBytes(StrLit *s) {
 
 // Operand exprtype as an operator sees it: a spliced reference reads as
 // its pointee.
-inline TypeExpr *CodeGen::OperandT(TypeExpr *t) {
+GOOSE_IMPL TypeExpr *CodeGen::OperandT(TypeExpr *t) {
     return t && IsPlainRef(t) ? t->ref->sub : t;
 }
 
 // GenX or GenPtr per the operand's rep; operators see spliced references
 // as their pointees.
-inline string CodeGen::GenVal(Node *n) {
+GOOSE_IMPL string CodeGen::GenVal(Node *n) {
     auto et = OperandT(n->exprtype);
     if (et != n->exprtype) return GenXD(n, et);   // Bytes pointees share the currency.
     return IsBytesT(et) ? GenPtr(n) : GenX(n);
 }
 
-inline string CodeGen::GenPureVal(Node *n) {
+GOOSE_IMPL string CodeGen::GenPureVal(Node *n) {
     auto et = OperandT(n->exprtype);
     if (IsBytesT(et)) {
         auto p = T();
@@ -1808,7 +1873,7 @@ inline string CodeGen::GenPureVal(Node *n) {
 // call that C could order after the later operands. A number is converted
 // to the operand's type as the temp would have converted it: a literal 1
 // shifted at u64 must not shift as a C int.
-inline string CodeGen::GenOperandVal(Node *n, bool later) {
+GOOSE_IMPL string CodeGen::GenOperandVal(Node *n, bool later) {
     auto et = OperandT(n->exprtype);
     if (later || IsBytesT(et)) return GenPureVal(n);
     auto x = GenVal(n);
@@ -1817,19 +1882,27 @@ inline string CodeGen::GenOperandVal(Node *n, bool later) {
     return x;
 }
 
-inline bool CodeGen::IsCName(const string &x) {
+GOOSE_IMPL bool CodeGen::IsCName(const string &x) {
     return !x.empty() && !isdigit((unsigned char)x[0]) &&
            all_of(x.begin(), x.end(), [](char c) { return isalnum((unsigned char)c) || c == '_'; });
 }
 
 // Whether n's value may take statements to compute: a call, control
 // expression or string literal in it, or a part deep enough to spill (GenX).
-inline bool CodeGen::HasStmts(Node *n) {
+GOOSE_IMPL bool CodeGen::HasStmts(Node *n) {
     return n && (NestsDeep(n) || EmitsStmts(n));
 }
 
-inline bool CodeGen::EmitsStmts(Node *n) {
+GOOSE_IMPL bool CodeGen::EmitsStmts(Node *n) {
     if (Is<Call>(n) || IsCtl(n) || Is<StrLit>(n) || Is<Yield>(n)) return true;
+    // A row of an soa array and a column's slice read the base and the
+    // length into temporaries first (ColRowLoc, GenColumn).
+    if (auto d = Is<Dot>(n); d && d->colidx >= 0) return true;
+    if (auto ix = Is<Index>(n); ix && ix->obj->exprtype) {
+        auto t = ix->obj->exprtype;
+        if (t->kind == TY_REF) t = t->ref->sub;
+        if (IsColsArr(t)) return true;
+    }
     auto found = false;
     n->Children([&](Node *c) { found = found || EmitsStmts(c); });
     return found;
@@ -1837,7 +1910,7 @@ inline bool CodeGen::EmitsStmts(Node *n) {
 
 // Whether n is `levels` deep or deeper, as an expression whose control
 // expressions are leaves: their C values are temps.
-inline bool CodeGen::NestsDeep(Node *n, int levels) {
+GOOSE_IMPL bool CodeGen::NestsDeep(Node *n, int levels) {
     if (levels <= 1) return true;
     if (IsCtl(n)) return false;
     auto deep = false;
@@ -1845,7 +1918,7 @@ inline bool CodeGen::NestsDeep(Node *n, int levels) {
     return deep;
 }
 
-inline bool CodeGen::Spills(Node *n) {
+GOOSE_IMPL bool CodeGen::Spills(Node *n) {
     auto t = n->exprtype;
     return t && (t->kind == TY_FLT || t->kind == TY_BOOL || (t->kind == TY_INT && !IsVarintT(t))) &&
            NestsDeep(n);
@@ -1853,12 +1926,12 @@ inline bool CodeGen::Spills(Node *n) {
 
 // Equality of two direct operands (§4.5): a slice compares length then
 // elements here, where as a member it compares by identity (EqX).
-inline string CodeGen::GenEquality(TypeExpr *lt, const string &l, const string &r) {
+GOOSE_IMPL string CodeGen::GenEquality(TypeExpr *lt, const string &l, const string &r) {
     if (lt->kind == TY_SLICE) return GenSliceEq(lt, l, r);
     return EqX(lt, l, r);
 }
 
-inline string CodeGen::GenSliceEq(TypeExpr *st, const string &l, const string &r) {
+GOOSE_IMPL string CodeGen::GenSliceEq(TypeExpr *st, const string &l, const string &r) {
     return GenRangeEq(st->sub, cat(l, ".data"), cat(l, ".len"), cat(r, ".data"),
                       cat(r, ".len"));
 }
@@ -1866,7 +1939,7 @@ inline string CodeGen::GenSliceEq(TypeExpr *st, const string &l, const string &r
 // Structural equality of two element ranges (§4.5): length then elements.
 // Either range's elements may be an empty slice's null pointer, which
 // gs_memeq allows.
-inline string CodeGen::GenRangeEq(TypeExpr *elem, const string &ae, const string &an,
+GOOSE_IMPL string CodeGen::GenRangeEq(TypeExpr *elem, const string &ae, const string &an,
                                   const string &be, const string &bn) {
     auto t = T();
     L("uint8_t ", t, " = ", an, " == ", bn, ";");
@@ -1907,17 +1980,24 @@ inline string CodeGen::GenRangeEq(TypeExpr *elem, const string &ae, const string
 // operand, so writing members straight into `dst` is exact even when it
 // aliases an operand (the p.vel = p.vel + g shape). Scalar operands are
 // snapshotted by the caller because they may alias any destination member.
-inline void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const string &l,
+GOOSE_IMPL void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const string &l,
                                      const string &r, const string &dst,
                                      bool lscalar, bool rscalar) {
-    FltStorage fs = FS_F64;
+    VecElem ve = VE_F64;
     int64_t n = 0;
-    const char *o = op == T_PLUS || op == T_PLUSEQ   ? " + "
+    const char *o = op == T_PLUS || op == T_PLUSEQ     ? " + "
                     : op == T_MINUS || op == T_MINUSEQ ? " - "
-                    : op == T_MUL || op == T_MULEQ   ? " * "
-                    : op == T_DIV || op == T_DIVEQ   ? " / "
-                                                     : nullptr;
-    bool vec = o && VecShape(t, fs, n);
+                    : op == T_MUL || op == T_MULEQ     ? " * "
+                    : op == T_DIV || op == T_DIVEQ     ? " / "
+                    : op == T_BITAND || op == T_ANDEQ  ? " & "
+                    : op == T_BITOR || op == T_OREQ    ? " | "
+                    : op == T_XOR || op == T_XOREQ     ? " ^ "
+                                                       : nullptr;
+    bool isbit = op == T_BITAND || op == T_ANDEQ || op == T_BITOR || op == T_OREQ ||
+                 op == T_XOR || op == T_XOREQ;
+    bool isdiv = op == T_DIV || op == T_DIVEQ;
+    bool vec = o && VecShape(t, ve, n) &&
+               ((ve == VE_F32 || ve == VE_F64) ? !isbit : !isdiv);
     // Where the C compiler has vector extensions, one vector operation
     // (GS_VEC, runtime.h); the members below otherwise.
     if (vec) {
@@ -1925,9 +2005,9 @@ inline void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const str
         // so that the member-by-member form doesn't pay for them; both are
         // read before dst, which may be one of them, is written.
         L("#if GS_VEC");
-        auto a = VecOperand(t, fs, l, lscalar);
-        auto b = VecOperand(t, fs, r, rscalar);
-        auto vt = VecType(fs, n);
+        auto a = VecOperand(t, ve, l, lscalar);
+        auto b = VecOperand(t, ve, r, rscalar);
+        auto vt = VecType(ve, n);
         L("GS_VST(", vt, ", &(", dst, "), ", VecLoad(vt, n, a, lscalar), o,
           VecLoad(vt, n, b, rscalar), ");");
         L("#else");
@@ -1935,27 +2015,30 @@ inline void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const str
     GenElemwiseLeaves(t, dst, [&](TypeExpr *tt, const string &path) {
         auto a = cat("(", l, ")", lscalar ? string() : path);
         auto c = cat("(", r, ")", rscalar ? string() : path);
+        if (isbit) return cat("(", IntCT(tt->intstorage), ")(", a, o, c, ")");
         return ArithX(op, tt, a, c, line, false, a, c);
     });
     if (vec) L("#endif");
 }
 
-// Elementwise negation (§6.1), member by member as above: member i of the
-// result reads only member i of the operand. As a vector where it can be.
-inline void CodeGen::GenElemwiseNegInto(TypeExpr *t, Line line, const string &x,
-                                        const string &dst) {
-    FltStorage fs = FS_F64;
+// Elementwise negation or bitwise complement (§6.1), member by member or as one vector.
+GOOSE_IMPL void CodeGen::GenElemwiseNegInto(TypeExpr *t, Line line, const string &x,
+                                        const string &dst, bool bitnot) {
+    VecElem ve = VE_F64;
     int64_t n = 0;
-    bool vec = VecShape(t, fs, n);
+    bool vec = VecShape(t, ve, n) &&
+               (bitnot ? (ve == VE_U8 || ve == VE_U32 || ve == VE_U64)
+                       : (ve == VE_F32 || ve == VE_F64));
     if (vec) {
         L("#if GS_VEC");
-        auto a = VecOperand(t, fs, x, false);
-        auto vt = VecType(fs, n);
-        L("GS_VST(", vt, ", &(", dst, "), -", VecLoad(vt, n, a, false), ");");
+        auto a = VecOperand(t, ve, x, false);
+        auto vt = VecType(ve, n);
+        L("GS_VST(", vt, ", &(", dst, "), ", bitnot ? "~" : "-", VecLoad(vt, n, a, false), ");");
         L("#else");
     }
     GenElemwiseLeaves(t, dst, [&](TypeExpr *tt, const string &path) {
         auto a = cat("(", x, ")", path);
+        if (bitnot) return cat("(", IntCT(tt->intstorage), ")(~(", a, "))");
         if (tt->kind == TY_FLT) return cat("(-", a, ")");
         return cat("gs_neg_", IntSfx(tt->intstorage), "(", a,
                    OvfLocArgs(tt->intstorage, line), ")");
@@ -1963,23 +2046,33 @@ inline void CodeGen::GenElemwiseNegInto(TypeExpr *t, Line line, const string &x,
     if (vec) L("#endif");
 }
 
-// Whether t is all floats of one width, 2, 4, 8 or 16 of them in 16, 32 or
-// 64 bytes with no padding: a value GS_VEC can compute on as one vector.
-inline bool CodeGen::VecShape(TypeExpr *t, FltStorage &fs, int64_t &n) {
+// Whether t is all floats (f32/f64) or unsigned ints (u8/u32/u64) of one width
+// with exact 16, 32 or 64 bytes and no padding: a value GS_VEC can compute on as one vector.
+GOOSE_IMPL bool CodeGen::VecShape(TypeExpr *t, VecElem &ve, int64_t &n) {
     n = 0;
-    // Anything past 64 bytes is too big for a vector, however it nests:
-    // reject it before visiting its leaves.
     if (FixedSize(t) > 64) return false;
-    int sto = -1;
+    int kind = -1;
     bool ok = true;
     function<void(TypeExpr *)> rec = [&](TypeExpr *tt) {
         if (!ok) return;
         switch (tt->kind) {
-            case TY_FLT:
-                if (sto < 0) sto = tt->fltstorage;
-                else if (sto != tt->fltstorage) ok = false;
+            case TY_FLT: {
+                int k = tt->fltstorage == FS_F32 ? VE_F32 : VE_F64;
+                if (kind < 0) kind = k;
+                else if (kind != k) ok = false;
                 if (++n > 16) ok = false;
                 return;
+            }
+            case TY_INT: {
+                int k = tt->intstorage == IS_U8 ? VE_U8
+                      : tt->intstorage == IS_U32 ? VE_U32
+                      : tt->intstorage == IS_U64 ? VE_U64 : -1;
+                if (k < 0) { ok = false; return; }
+                if (kind < 0) kind = k;
+                else if (kind != k) ok = false;
+                if (++n > 32) ok = false;
+                return;
+            }
             case TY_STRUCT: {
                 auto si = SI(tt);
                 for (size_t i = 0; i < si->st->fields.size(); i++)
@@ -1987,29 +2080,38 @@ inline bool CodeGen::VecShape(TypeExpr *t, FltStorage &fs, int64_t &n) {
                 return;
             }
             case TY_ARRAY:
-                if (tt->arr->akind != A_FIXED || ArrSize(tt->arr) > 16) { ok = false; return; }
+                if (tt->arr->akind != A_FIXED || ArrSize(tt->arr) > 32) { ok = false; return; }
                 for (int64_t i = 0; i < ArrSize(tt->arr); i++) rec(tt->arr->sub);
                 return;
             default: ok = false; return;
         }
     };
     rec(t);
-    if (!ok || sto < 0 || (n != 2 && n != 4 && n != 8 && n != 16)) return false;
-    fs = (FltStorage)sto;
-    auto bytes = n * (fs == FS_F32 ? 4 : 8);
-    return (bytes == 16 || bytes == 32 || bytes == 64) && FixedSize(t) == bytes;
+    if (!ok || kind < 0) return false;
+    ve = (VecElem)kind;
+    int64_t elem_sz = ve == VE_U8 ? 1 : (ve == VE_F32 || ve == VE_U32) ? 4 : 8;
+    int64_t bytes = n * elem_sz;
+    bool valid_n = (ve == VE_F32 && (n == 4 || n == 8 || n == 16)) ||
+                   (ve == VE_F64 && (n == 2 || n == 4 || n == 8)) ||
+                   (ve == VE_U8 && (n == 16 || n == 32)) ||
+                   (ve == VE_U32 && (n == 4 || n == 8)) ||
+                   (ve == VE_U64 && (n == 2 || n == 4));
+    return valid_n && FixedSize(t) == bytes;
 }
 
-inline string CodeGen::VecType(FltStorage fs, int64_t n) {
-    return cat("gs_v", FltStorageName(fs), "_", n);
+GOOSE_IMPL string CodeGen::VecType(VecElem ve, int64_t n) {
+    const char *nm = ve == VE_F32 ? "f32" : ve == VE_F64 ? "f64"
+                   : ve == VE_U8  ? "u8"  : ve == VE_U32 ? "u32" : "u64";
+    return cat("gs_v", nm, "_", n);
 }
 
 // An operand of a vector operation in a new temp: a scalar of the lanes'
 // type, or a value of type t.
-inline string CodeGen::VecOperand(TypeExpr *t, FltStorage fs, const string &x, bool scalar) {
+GOOSE_IMPL string CodeGen::VecOperand(TypeExpr *t, VecElem ve, const string &x, bool scalar) {
     auto v = T();
     if (scalar) {
-        auto ect = fs == FS_F32 ? "float" : "double";
+        const char *ect = ve == VE_F32 ? "float" : ve == VE_F64 ? "double"
+                        : ve == VE_U8  ? "uint8_t" : ve == VE_U32 ? "uint32_t" : "uint64_t";
         L(ect, " ", v, " = (", ect, ")(", x, ");");
     } else {
         L(CT(t), " ", v, " = ", x, ";");
@@ -2019,7 +2121,7 @@ inline string CodeGen::VecOperand(TypeExpr *t, FltStorage fs, const string &x, b
 
 // The vector of type vt (n lanes) that the temp v holds, or that it fills
 // every lane of.
-inline string CodeGen::VecLoad(const string &vt, int64_t n, const string &v, bool scalar) {
+GOOSE_IMPL string CodeGen::VecLoad(const string &vt, int64_t n, const string &v, bool scalar) {
     if (!scalar) return cat("GS_VLD(", vt, ", &", v, ")");
     string lanes;
     for (int64_t i = 0; i < n; i++) lanes += cat(i ? ", " : "", v);
@@ -2028,7 +2130,7 @@ inline string CodeGen::VecLoad(const string &vt, int64_t n, const string &v, boo
 
 // Stores leaf(type, path) into dst's member at each numeric leaf path of the
 // struct or fixed array type t.
-inline void CodeGen::GenElemwiseLeaves(TypeExpr *t, const string &dst,
+GOOSE_IMPL void CodeGen::GenElemwiseLeaves(TypeExpr *t, const string &dst,
                                        const function<string(TypeExpr *, const string &)> &leaf) {
     function<void(TypeExpr *, const string &)> rec = [&](TypeExpr *tt, const string &path) {
         switch (tt->kind) {
@@ -2063,7 +2165,7 @@ inline void CodeGen::GenElemwiseLeaves(TypeExpr *t, const string &dst,
 
 // Left-to-right evaluation (§2): when the right operand needs statements,
 // the left's value must be snapshotted before they run.
-inline void CodeGen::ElemwiseOperands(Binary *b, string &l, string &r) {
+GOOSE_IMPL void CodeGen::ElemwiseOperands(Binary *b, string &l, string &r) {
     auto scalar = [&](Node *n) {
         auto t = OperandT(n->exprtype);
         return t->kind == TY_INT || t->kind == TY_FLT;
@@ -2080,7 +2182,7 @@ inline void CodeGen::ElemwiseOperands(Binary *b, string &l, string &r) {
     r = scalar(b->right) ? GenPureVal(b->right) : GenVal(b->right);
 }
 
-inline string CodeGen::GenElemwise(Binary *b, const string &l, const string &r) {
+GOOSE_IMPL string CodeGen::GenElemwise(Binary *b, const string &l, const string &r) {
     auto tv = T();
     FixedLocal(b->exprtype, tv);
     GenElemwiseInto(b->exprtype, b->op, b->line, l, r, tv,
@@ -2093,7 +2195,7 @@ inline string CodeGen::GenElemwise(Binary *b, const string &l, const string &r) 
 // the slice's C type) in that variable's members: the members are computed
 // from temps only, so writing one cannot change the other, and TinyCC is
 // spared building a temp and copying it.
-inline string CodeGen::GenSlice(SliceExpr *se, const string &into) {
+GOOSE_IMPL string CodeGen::GenSlice(SliceExpr *se, const string &into) {
     auto lv = GenLoc(se->obj);
     if (lv.t->kind == TY_REF) DerefLoc(lv);
     auto v = ArrayView(lv);
@@ -2120,10 +2222,11 @@ inline string CodeGen::GenSlice(SliceExpr *se, const string &into) {
     L("int64_t ", hiv, " = ", hi, ";");
     if (!se->nobc)
         L("if (", lov, " < 0 || ", hiv, " < ", lov, " || ", hiv, " > ", lenv,
-          ") gs_abort(GS_E_SLICE, ", LocArgs(se->line), ");");
+          ") ", AbortCall("GS_E_SLICE", se->line), ";");
     // Adapted contexts (slice constructing an array) leave an array
     // exprtype on the node; the slice value's own type comes from the
     // source element.
+    if (se->exprtype->kind != TY_SLICE) BailIfWorker();
     auto et = se->exprtype->kind == TY_SLICE ? se->exprtype : ast.SliceOf(v.elem, se->line);
     string sdata, slen;
     if (IsFix(v.elem)) {

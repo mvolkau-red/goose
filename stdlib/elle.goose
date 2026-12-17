@@ -1,0 +1,913 @@
+// Phase 33B: Adya Direct Serialization Graph (DSG) Transactional Consistency Oracle (`stdlib/elle.goose`).
+//
+// Detects every classic Jepsen / Elle / Adya isolation & durability anomaly:
+//   - G0          (Dirty Write: `ww` cycle)
+//   - G1a         (Aborted Read: committed tx observes a value written by an aborted tx)
+//   - G1b         (Intermediate Read: committed tx observes a non-final write of a multi-write tx)
+//   - G1c         (Circular Information Flow: `ww U wr` cycle)
+//   - G-single    (Snapshot Isolation violation: cycle in `ww U wr U rw` with exactly 1 `rw` edge)
+//   - G2-item     (Item Write Skew: cycle in `ww U wr U rw` with >= 2 item `rw` edges)
+//   - G2          (Phantom Anti-Dependency: cycle involving predicate `rw` edges)
+//   - Strict-1SR  (Strict Serializability / Linearizability violation: cycle in `ww U wr U rw U rt`)
+//   - RYW         (Read-Your-Writes session guarantee violation)
+//   - MR          (Monotonic Reads session guarantee violation)
+//   - Durability  (Lost Acknowledged Write across simulated crash / recovery boundary)
+//
+// Supports List-Append, Register-RW, and Conduit-shaped relational (entity/count/membership) workloads.
+import std;
+import dictionary;
+
+namespace elle;
+
+// ---- Anomaly bitmask flags ----
+const ANOM_NONE:           u32 = 0;
+const ANOM_G0:             u32 = 1 << 0;
+const ANOM_G1A:            u32 = 1 << 1;
+const ANOM_G1B:            u32 = 1 << 2;
+const ANOM_G1C:            u32 = 1 << 3;
+const ANOM_G_SINGLE:       u32 = 1 << 4;
+const ANOM_G2_ITEM:        u32 = 1 << 5;
+const ANOM_G2_PHANTOM:     u32 = 1 << 6;
+const ANOM_STRICT_RT:      u32 = 1 << 7;
+const ANOM_RYW:            u32 = 1 << 8;
+const ANOM_MONOTONIC_READ: u32 = 1 << 9;
+const ANOM_DURABILITY:     u32 = 1 << 10;
+
+// ---- Edge kinds in the Adya DSG ----
+const EDGE_WW:      u8 = 1 << 0;  // Write-Write dependency
+const EDGE_WR:      u8 = 1 << 1;  // Write-Read dependency
+const EDGE_RW:      u8 = 1 << 2;  // Item Read-Write anti-dependency
+const EDGE_PRED_RW: u8 = 1 << 3;  // Predicate Read-Write anti-dependency (phantoms)
+const EDGE_RT:      u8 = 1 << 4;  // Real-time precedence (`t1.end_t < t2.start_t`)
+
+enum TxStatus {
+    Committed,
+    Aborted,
+    Indeterminate,
+}
+
+enum MicroOpKind {
+    ReadReg,      // Register read: observes unique version `val` (0 = initial/absent)
+    WriteReg,     // Register write: writes unique version `val` (> 0)
+    AppendList,   // List-append: appends unique element `val` (> 0) to list `key`
+    ReadList,     // List read: observes list slice `[list_off .. list_off + list_len)`
+    PredRead,     // Predicate/range/Conduit count read on predicate `key`, observing set in `list_vals`
+}
+
+struct MicroOp {
+    kind:     MicroOpKind,
+    key:      i64,
+    val:      i64 = 0,
+    list_off: i64 = 0,
+    list_len: i64 = 0,
+}
+
+struct TxMeta {
+    tx_id:    i64,
+    session:  i64,
+    start_t:  i64,
+    end_t:    i64,
+    status:   TxStatus,
+    op_start: i64,
+    op_len:   i64,
+}
+
+struct DsgEdge {
+    src:  i64,
+    dst:  i64,
+    kind: u8,
+    key:  i64,
+}
+
+// Exact composite dictionary keys (avoid hash-only collision risk).
+struct KvKey {
+    key: i64,
+    val: i64,
+}
+
+struct EdgeKey {
+    src:  i64,
+    dst:  i64,
+    kind: u8,
+}
+
+struct WriteRec {
+    key:       i64,
+    val:       i64,
+    tx:        i64,
+    is_append: bool,
+}
+
+root struct ElleHistory {
+    txs:         TxMeta[>..]  = [],
+    ops:         MicroOp[>..] = [],
+    list_vals:   i64[>..]     = [],
+    // Optional explicit total version order per key (e.g. from final DB state or WAL order).
+    ver_keys:    i64[>..]     = [],
+    ver_vals:    i64[>..]     = [],
+    // Optional crash points: timestamps at which a crash/recovery happened, plus post-crash
+    // final observed durable keys/values (checked for lost acknowledged writes).
+    crash_times: i64[>..]     = [],
+    dur_keys:    i64[>..]     = [],
+    dur_vals:    i64[>..]     = [],
+}
+
+root struct ElleReport {
+    ok:        bool     = true,
+    anomalies: u32      = 0,
+    n_txs:     i64      = 0,
+    n_edges:   i64      = 0,
+    cycle_txs: i64[>..] = [],
+    detail:    u8[>..]  = [],
+}
+
+pure fn is_committed(s: TxStatus) -> bool = match s { .Committed => true, _ => false };
+pure fn is_aborted(s: TxStatus) -> bool = match s { .Aborted => true, _ => false };
+
+fn history_clear(h: ElleHistory&) {
+    h.txs.clear();
+    h.ops.clear();
+    h.list_vals.clear();
+    h.ver_keys.clear();
+    h.ver_vals.clear();
+    h.crash_times.clear();
+    h.dur_keys.clear();
+    h.dur_vals.clear();
+}
+
+// Begin a new transaction; returns its `tx_idx` for adding micro-ops via `tx_*`.
+fn tx_begin(h: ElleHistory&, session: i64, start_t: i64, end_t: i64,
+            status: TxStatus = TxStatus.Committed) -> i64 {
+    assert(end_t >= start_t);
+    let idx = h.txs.len;
+    h.txs.push(TxMeta {
+        tx_id:    idx,
+        session:  session,
+        start_t:  start_t,
+        end_t:    end_t,
+        status:   status,
+        op_start: h.ops.len,
+        op_len:   0,
+    });
+    return idx;
+}
+
+fn tx_push_op(h: ElleHistory&, tx_idx: i64, op: MicroOp) {
+    assert(tx_idx >= 0 && tx_idx == h.txs.len - 1);
+    h.ops.push(op);
+    h.txs[tx_idx].op_len += 1;
+}
+
+fn tx_write_reg(h: ElleHistory&, tx_idx: i64, key: i64, unique_val: i64) {
+    assert(unique_val > 0);
+    tx_push_op(h, tx_idx, MicroOp { kind: MicroOpKind.WriteReg, key: key, val: unique_val });
+}
+
+fn tx_read_reg(h: ElleHistory&, tx_idx: i64, key: i64, observed_val: i64) {
+    assert(observed_val >= 0);
+    tx_push_op(h, tx_idx, MicroOp { kind: MicroOpKind.ReadReg, key: key, val: observed_val });
+}
+
+fn tx_append(h: ElleHistory&, tx_idx: i64, key: i64, unique_elem: i64) {
+    assert(unique_elem > 0);
+    tx_push_op(h, tx_idx, MicroOp { kind: MicroOpKind.AppendList, key: key, val: unique_elem });
+}
+
+fn tx_read_list(h: ElleHistory&, tx_idx: i64, key: i64, observed: const i64[:]) {
+    let off = h.list_vals.len;
+    for v in observed { h.list_vals.push(v); }
+    tx_push_op(h, tx_idx, MicroOp {
+        kind: MicroOpKind.ReadList, key: key, val: 0, list_off: off, list_len: observed.len,
+    });
+}
+
+// Predicate read (range / Conduit filter / favorite-count read): `observed_ids` is the set of
+// unique write versions matched by predicate `pred_key`. Any active write on `pred_key`
+// absent from `observed_ids` creates a `pred_rw` anti-dependency edge (detecting G2 phantoms!).
+fn tx_pred_read(h: ElleHistory&, tx_idx: i64, pred_key: i64, observed_ids: const i64[:]) {
+    let off = h.list_vals.len;
+    for v in observed_ids { h.list_vals.push(v); }
+    tx_push_op(h, tx_idx, MicroOp {
+        kind: MicroOpKind.PredRead, key: pred_key, val: 0, list_off: off, list_len: observed_ids.len,
+    });
+}
+
+// Supply known version order `(key, v1), (key, v2), ...` for register workloads (in commit order).
+fn record_version_order(h: ElleHistory&, key: i64, versions: const i64[:]) {
+    for v in versions {
+        h.ver_keys.push(key);
+        h.ver_vals.push(v);
+    }
+}
+
+// Record a crash boundary and post-recovery durable values (checks `ANOM_DURABILITY`).
+fn record_crash(h: ElleHistory&, crash_t: i64) {
+    h.crash_times.push(crash_t);
+}
+
+fn record_durable_value(h: ElleHistory&, key: i64, val: i64) {
+    h.dur_keys.push(key);
+    h.dur_vals.push(val);
+}
+
+// Build CSR adjacency list for edges matching `kind_mask`. Returns `>= 0` self-loop node if found, else `-1`.
+fn build_csr(n: i64, edges: const DsgEdge[:], kind_mask: u8,
+             off: i64[>..]&, adj: i64[>..]&) -> i64 {
+    off.clear();
+    adj.clear();
+    var deg: i64[>..] = [];
+    for _ in 0..n { deg.push(0); }
+    for e in edges {
+        if (e.kind & kind_mask) == 0 { continue; }
+        if e.src == e.dst { return e.src; }
+        deg[e.src] += 1;
+    }
+    var cur: i64 = 0;
+    for i in 0..n {
+        off.push(cur);
+        cur += deg[i];
+    }
+    off.push(cur);
+    for _ in 0..cur { adj.push(0); }
+    var fill: i64[>..] = [];
+    for i in 0..n { fill.push(off[i]); }
+    for e in edges {
+        if (e.kind & kind_mask) == 0 || e.src == e.dst { continue; }
+        let p = fill[e.src];
+        adj[p] = e.dst;
+        fill[e.src] = p + 1;
+    }
+    return -1;
+}
+
+// Iterative Tarjan SCC over a filtered subset of DSG edges (`kind_mask`).
+// Returns true iff ANY cycle exists (SCC size >= 2, or self-loop), writing one witness into `cycle_out`.
+fn find_cycle(n: i64, edges: const DsgEdge[:], kind_mask: u8, cycle_out: i64[>..]&) -> bool {
+    cycle_out.clear();
+    if n <= 0 || edges.len == 0 { return false; }
+
+    var off: i64[>..] = [];
+    var adj: i64[>..] = [];
+    let self_node = build_csr(n, edges, kind_mask, off, adj);
+    if self_node >= 0 {
+        cycle_out.push(self_node);
+        return true;
+    }
+    if adj.len == 0 { return false; }
+
+    var disc:   i64[>..] = [];
+    var low:    i64[>..] = [];
+    var on_stk: u8[>..]  = [];
+    for _ in 0..n {
+        disc.push(-1);
+        low.push(0);
+        on_stk.push(0);
+    }
+    var tarjan_stk: i64[>..] = [];
+    var dfs_node:   i64[>..] = [];
+    var dfs_edge:   i64[>..] = [];
+    var timer:      i64      = 0;
+
+    for start in 0..n {
+        if disc[start] >= 0 { continue; }
+        disc[start] = timer;
+        low[start] = timer;
+        timer += 1;
+        tarjan_stk.push(start);
+        on_stk[start] = 1;
+        dfs_node.push(start);
+        dfs_edge.push(off[start]);
+
+        while dfs_node.len > 0 {
+            let top = dfs_node.len - 1;
+            let u = dfs_node[top];
+            let ei = dfs_edge[top];
+            if ei < off[u + 1] {
+                dfs_edge[top] = ei + 1;
+                let v = adj[ei];
+                if disc[v] < 0 {
+                    disc[v] = timer;
+                    low[v] = timer;
+                    timer += 1;
+                    tarjan_stk.push(v);
+                    on_stk[v] = 1;
+                    dfs_node.push(v);
+                    dfs_edge.push(off[v]);
+                } else if on_stk[v] != 0 {
+                    if disc[v] < low[u] { low[u] = disc[v]; }
+                }
+            } else {
+                dfs_node.pop();
+                dfs_edge.pop();
+                if dfs_node.len > 0 {
+                    let parent = dfs_node[dfs_node.len - 1];
+                    if low[u] < low[parent] { low[parent] = low[u]; }
+                }
+                if low[u] == disc[u] {
+                    var scc: i64[>..] = [];
+                    while tarjan_stk.len > 0 {
+                        let w = tarjan_stk[tarjan_stk.len - 1];
+                        tarjan_stk.pop();
+                        on_stk[w] = 0;
+                        scc.push(w);
+                        if w == u { break; }
+                    }
+                    if scc.len >= 2 {
+                        for x in scc { cycle_out.push(x); }
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// BFS reachability over a prebuilt CSR graph (`off`, `adj`), writing forward path `from_v -> ... -> to_u`.
+fn can_reach_csr(n: i64, off: const i64[:], adj: const i64[:],
+                 from_v: i64, to_u: i64, path_out: i64[>..]&) -> bool {
+    path_out.clear();
+    if from_v == to_u {
+        path_out.push(from_v);
+        return true;
+    }
+    var seen: u8[>..]  = [];
+    var prev: i64[>..] = [];
+    for _ in 0..n { seen.push(0); prev.push(-1); }
+    var q: i64[>..] = [];
+    var qh: i64 = 0;
+    seen[from_v] = 1;
+    q.push(from_v);
+    while qh < q.len {
+        let u = q[qh];
+        qh += 1;
+        for ei in off[u]..off[u + 1] {
+            let v = adj[ei];
+            if seen[v] != 0 { continue; }
+            seen[v] = 1;
+            prev[v] = u;
+            if v == to_u {
+                var rev: i64[>..] = [];
+                var cur = to_u;
+                while cur >= 0 {
+                    rev.push(cur);
+                    cur = prev[cur];
+                }
+                for ri in 0..rev.len {
+                    path_out.push(rev[rev.len - 1 - ri]);
+                }
+                return true;
+            }
+            q.push(v);
+        }
+    }
+    return false;
+}
+
+fn push_edge(edges: DsgEdge[>..]&, dedup: dictionary<EdgeKey, empty>&,
+             src: i64, dst: i64, kind: u8, key: i64) {
+    if dedup.insert(EdgeKey { src: src, dst: dst, kind: kind }, empty {}) {
+        edges.push(DsgEdge { src: src, dst: dst, kind: kind, key: key });
+    }
+}
+
+fn record_anom(rep: ElleReport&, flag: u32, msg: const u8[:]) {
+    rep.ok = false;
+    rep.anomalies |= flag;
+    if rep.detail.len > 0 { rep.detail.append("; "); }
+    rep.detail.append(msg);
+}
+
+// Check G1a (aborted read), promote observed Indeterminate writers into `tx_active`, and emit `wr`.
+// Returns writer tx index (`-1` if unknown).
+fn observe_val(
+    rep: ElleReport&,
+    val_aborted: dictionary<KvKey, empty>&,
+    val_writer: dictionary<KvKey, i64>&,
+    tx_active: u8[>..]&,
+    edges: DsgEdge[>..]&,
+    edge_dedup: dictionary<EdgeKey, empty>&,
+    reader_tx: i64,
+    key: i64,
+    val: i64,
+    g1a_msg: const u8[:]
+) -> i64 {
+    let kv = KvKey { key: key, val: val };
+    if val_aborted.contains(kv) {
+        record_anom(rep, ANOM_G1A, g1a_msg);
+    }
+    let wt = val_writer.get(kv) ?? -1;
+    if wt >= 0 {
+        tx_active[wt] = 1;
+        if wt != reader_tx {
+            push_edge(edges, edge_dedup, wt, reader_tx, EDGE_WR, key);
+        }
+    }
+    return wt;
+}
+
+// Run full Adya DSG + session + durability analysis over `h`.
+fn check(h: const ElleHistory&, rep: ElleReport&) {
+    rep.ok = true;
+    rep.anomalies = ANOM_NONE;
+    rep.n_txs = h.txs.len;
+    rep.n_edges = 0;
+    rep.cycle_txs.clear();
+    rep.detail.clear();
+
+    let ntx = h.txs.len;
+    if ntx == 0 { return; }
+
+    // 1. Index every written value `(key, val)`:
+    //    - `val_writer`: non-aborted writer tx index
+    //    - `val_aborted`: writes by Aborted txs (G1a)
+    //    - `val_reg_interm`: non-final `WriteReg` within a single tx on the same key (G1b)
+    //    - `val_list_cycle`: cycle `v1->v2->...->vk->v1` for >= 2 `AppendList`s by one tx on the
+    //      same key (any non-empty proper subset observed by another tx is a G1b partial append!)
+    //    - `tx_active`: `1` for Committed txs and any Indeterminate tx whose write takes effect.
+    var val_writer = dictionary<KvKey, i64> {};
+    var val_aborted = dictionary<KvKey, empty> {};
+    var val_reg_interm = dictionary<KvKey, empty> {};
+    var val_list_cycle = dictionary<KvKey, i64> {};
+    var tx_active: u8[>..] = [];
+    for ti in 0..ntx {
+        tx_active.push(if is_committed(h.txs[ti].status) { 1 } else { 0 });
+    }
+
+    for ti in 0..ntx {
+        let tx = h.txs[ti];
+        let ab = is_aborted(tx.status);
+        var last_reg_oi = dictionary<i64, i64> {};
+        var first_app_v = dictionary<i64, i64> {};
+        var prev_app_v  = dictionary<i64, i64> {};
+        for oi in tx.op_start..(tx.op_start + tx.op_len) {
+            let op = h.ops[oi];
+            match op.kind {
+                .WriteReg => { let _ = last_reg_oi.insert(op.key, oi); },
+                _ => {},
+            };
+        }
+        for oi in tx.op_start..(tx.op_start + tx.op_len) {
+            let op = h.ops[oi];
+            match op.kind {
+                .WriteReg => {
+                    if op.val > 0 {
+                        let kv = KvKey { key: op.key, val: op.val };
+                        if ab {
+                            let _ = val_aborted.insert(kv, empty {});
+                        } else {
+                            let _ = val_writer.insert(kv, ti);
+                            let last_oi = last_reg_oi.get(op.key) ?? -1;
+                            if last_oi >= 0 && oi < last_oi {
+                                let _ = val_reg_interm.insert(kv, empty {});
+                            }
+                        }
+                    }
+                },
+                .AppendList => {
+                    if op.val > 0 {
+                        let kv = KvKey { key: op.key, val: op.val };
+                        if ab {
+                            let _ = val_aborted.insert(kv, empty {});
+                        } else {
+                            let _ = val_writer.insert(kv, ti);
+                            let pv = prev_app_v.get(op.key) ?? -1;
+                            if pv >= 0 {
+                                let _ = val_list_cycle.insert(KvKey { key: op.key, val: pv }, op.val);
+                            } else {
+                                let _ = first_app_v.insert(op.key, op.val);
+                            }
+                            let _ = prev_app_v.insert(op.key, op.val);
+                        }
+                    }
+                },
+                _ => {},
+            };
+        }
+        // Close multi-append cycles per key (`last -> first`) when a tx appended >= 2 values to a key.
+        if !ab {
+            for oi in tx.op_start..(tx.op_start + tx.op_len) {
+                let op = h.ops[oi];
+                match op.kind {
+                    .AppendList => {
+                        let fv = first_app_v.get(op.key) ?? -1;
+                        let pv = prev_app_v.get(op.key) ?? -1;
+                        if fv >= 0 && pv >= 0 && fv != pv {
+                            let _ = val_list_cycle.insert(KvKey { key: op.key, val: pv }, fv);
+                        }
+                    },
+                    _ => {},
+                };
+            }
+        }
+    }
+
+    var edges: DsgEdge[>..] = [];
+    var edge_dedup = dictionary<EdgeKey, empty> {};
+
+    // Per-key explicit register version rank and `ww` edges.
+    var ver_rank = dictionary<KvKey, i64> {};
+    var key_next_rank = dictionary<i64, i64> {};
+    var last_tx_for_key = dictionary<i64, i64> {};
+    for vi in 0..h.ver_keys.len {
+        let k = h.ver_keys[vi];
+        let v = h.ver_vals[vi];
+        let kv = KvKey { key: k, val: v };
+        let r = key_next_rank.get(k) ?? 1;
+        let _ = key_next_rank.insert(k, r + 1);
+        let _ = ver_rank.insert(kv, r);
+        let wt = val_writer.get(kv) ?? -1;
+        if wt < 0 { continue; }
+        tx_active[wt] = 1;
+        let prev_t = last_tx_for_key.get(k) ?? -1;
+        if prev_t >= 0 && prev_t != wt {
+            push_edge(edges, edge_dedup, prev_t, wt, EDGE_WW, k);
+        }
+        let _ = last_tx_for_key.insert(k, wt);
+    }
+
+    // Durable values also prove an Indeterminate writer took effect.
+    for di in 0..h.dur_keys.len {
+        let wt = val_writer.get(KvKey { key: h.dur_keys[di], val: h.dur_vals[di] }) ?? -1;
+        if wt >= 0 { tx_active[wt] = 1; }
+    }
+
+    // 2. Process committed reads: check G1a/G1b, promote observed Indeterminate writers, emit `ww`/`wr`.
+    for ti in 0..ntx {
+        let tx = h.txs[ti];
+        if !is_committed(tx.status) { continue; }
+        for oi in tx.op_start..(tx.op_start + tx.op_len) {
+            let op = h.ops[oi];
+            match op.kind {
+                .ReadReg => {
+                    if op.val > 0 {
+                        let wt = observe_val(rep, val_aborted, val_writer, tx_active, edges, edge_dedup,
+                                             ti, op.key, op.val, "G1a: committed tx read aborted register write");
+                        if wt != ti && val_reg_interm.contains(KvKey { key: op.key, val: op.val }) {
+                            record_anom(rep, ANOM_G1B, "G1b: committed tx read intermediate register write");
+                        }
+                    }
+                },
+                .ReadList => {
+                    var obs_set = dictionary<i64, empty> {};
+                    for li in 0..op.list_len {
+                        let _ = obs_set.insert(h.list_vals[op.list_off + li], empty {});
+                    }
+                    var prev_wt: i64 = -1;
+                    for li in 0..op.list_len {
+                        let v = h.list_vals[op.list_off + li];
+                        let wt = observe_val(rep, val_aborted, val_writer, tx_active, edges, edge_dedup,
+                                             ti, op.key, v, "G1a: committed tx read aborted list append");
+                        if wt != ti {
+                            let cyc_nxt = val_list_cycle.get(KvKey { key: op.key, val: v }) ?? -1;
+                            if cyc_nxt >= 0 && !obs_set.contains(cyc_nxt) {
+                                record_anom(rep, ANOM_G1B, "G1b: committed tx read partial multi-append");
+                            }
+                        }
+                        if wt >= 0 {
+                            if prev_wt >= 0 && prev_wt != wt {
+                                push_edge(edges, edge_dedup, prev_wt, wt, EDGE_WW, op.key);
+                            }
+                            prev_wt = wt;
+                        }
+                    }
+                },
+                .PredRead => {
+                    var obs_set = dictionary<i64, empty> {};
+                    for li in 0..op.list_len {
+                        let _ = obs_set.insert(h.list_vals[op.list_off + li], empty {});
+                    }
+                    for li in 0..op.list_len {
+                        let v = h.list_vals[op.list_off + li];
+                        let wt = observe_val(rep, val_aborted, val_writer, tx_active, edges, edge_dedup,
+                                             ti, op.key, v, "G1a: predicate read observed aborted write");
+                        if wt != ti {
+                            let kv = KvKey { key: op.key, val: v };
+                            if val_reg_interm.contains(kv) {
+                                record_anom(rep, ANOM_G1B, "G1b: predicate read observed intermediate register write");
+                            }
+                            let cyc_nxt = val_list_cycle.get(kv) ?? -1;
+                            if cyc_nxt >= 0 && !obs_set.contains(cyc_nxt) {
+                                record_anom(rep, ANOM_G1B, "G1b: predicate read observed partial multi-append");
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            };
+        }
+    }
+
+    // 3. Build a key-indexed CSR of all active (Committed + observed Indeterminate) writes once,
+    //    replacing O(ops * ntx * ops_per_tx) full scans with O(writes_on_key) lookups.
+    var writes_raw: WriteRec[>..] = [];
+    var key_id_map = dictionary<i64, i64> {};
+    var key_counts: i64[>..] = [];
+    for tj in 0..ntx {
+        if tx_active[tj] == 0 { continue; }
+        let txj = h.txs[tj];
+        for oj in txj.op_start..(txj.op_start + txj.op_len) {
+            let opj = h.ops[oj];
+            match opj.kind {
+                .WriteReg | .AppendList => {
+                    if opj.val > 0 {
+                        let is_app = match opj.kind { .AppendList => true, _ => false };
+                        if !is_app && val_reg_interm.contains(KvKey { key: opj.key, val: opj.val }) {
+                            continue;
+                        }
+                        writes_raw.push(WriteRec { key: opj.key, val: opj.val, tx: tj, is_append: is_app });
+                        let kid = key_id_map.get(opj.key) ?? -1;
+                        if kid < 0 {
+                            let _ = key_id_map.insert(opj.key, key_counts.len);
+                            key_counts.push(1);
+                        } else {
+                            key_counts[kid] += 1;
+                        }
+                    }
+                },
+                _ => {},
+            };
+        }
+    }
+    var kw_off: i64[>..] = [];
+    var kw_cur: i64 = 0;
+    for c in key_counts {
+        kw_off.push(kw_cur);
+        kw_cur += c;
+    }
+    kw_off.push(kw_cur);
+    var kw_fill: i64[>..] = [];
+    for i in 0..key_counts.len { kw_fill.push(kw_off[i]); }
+    var kw_writes: WriteRec[>..] = [];
+    for _ in 0..kw_cur { kw_writes.push(WriteRec { key: 0, val: 0, tx: -1, is_append: false }); }
+    for w in writes_raw {
+        let kid = key_id_map.get(w.key) ?? 0;
+        let p = kw_fill[kid];
+        kw_writes[p] = w;
+        kw_fill[kid] = p + 1;
+    }
+
+    // 4. Emit `rw` and `pred_rw` anti-dependency edges using the per-key active write index.
+    for ti in 0..ntx {
+        let tx = h.txs[ti];
+        if !is_committed(tx.status) { continue; }
+        for oi in tx.op_start..(tx.op_start + tx.op_len) {
+            let op = h.ops[oi];
+            let kid = key_id_map.get(op.key) ?? -1;
+            if kid < 0 { continue; }
+            let w_lo = kw_off[kid];
+            let w_hi = kw_off[kid + 1];
+            match op.kind {
+                .ReadReg => {
+                    if op.val == 0 {
+                        for wi in w_lo..w_hi {
+                            let w = kw_writes[wi];
+                            if !w.is_append && w.tx != ti {
+                                push_edge(edges, edge_dedup, ti, w.tx, EDGE_RW, op.key);
+                            }
+                        }
+                    } else {
+                        let my_rank = ver_rank.get(KvKey { key: op.key, val: op.val }) ?? -1;
+                        if my_rank >= 0 {
+                            for wi in w_lo..w_hi {
+                                let w = kw_writes[wi];
+                                if !w.is_append && w.tx != ti {
+                                    let r2 = ver_rank.get(KvKey { key: op.key, val: w.val }) ?? -1;
+                                    if r2 > my_rank {
+                                        push_edge(edges, edge_dedup, ti, w.tx, EDGE_RW, op.key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .ReadList => {
+                    var obs_set = dictionary<i64, empty> {};
+                    for li in 0..op.list_len {
+                        let _ = obs_set.insert(h.list_vals[op.list_off + li], empty {});
+                    }
+                    for wi in w_lo..w_hi {
+                        let w = kw_writes[wi];
+                        if w.is_append && w.tx != ti && !obs_set.contains(w.val) {
+                            push_edge(edges, edge_dedup, ti, w.tx, EDGE_RW, op.key);
+                        }
+                    }
+                },
+                .PredRead => {
+                    var obs_set = dictionary<i64, empty> {};
+                    for li in 0..op.list_len {
+                        let _ = obs_set.insert(h.list_vals[op.list_off + li], empty {});
+                    }
+                    for wi in w_lo..w_hi {
+                        let w = kw_writes[wi];
+                        if w.tx != ti && !obs_set.contains(w.val) {
+                            push_edge(edges, edge_dedup, ti, w.tx, EDGE_PRED_RW, op.key);
+                        }
+                    }
+                },
+                _ => {},
+            };
+        }
+    }
+
+    // 5. Emit real-time (`rt`) edges between committed transactions: `t1.end_t < t2.start_t`.
+    // todo: @perf O(ntx^2) rt edges; sweep-line interval reduction if ntx > 1k.
+    for i in 0..ntx {
+        let t1 = h.txs[i];
+        if !is_committed(t1.status) { continue; }
+        for j in 0..ntx {
+            if i == j { continue; }
+            let t2 = h.txs[j];
+            if tx_active[j] == 0 { continue; }
+            if t1.end_t < t2.start_t {
+                push_edge(edges, edge_dedup, i, j, EDGE_RT, 0);
+            }
+        }
+    }
+
+    rep.n_edges = edges.len;
+
+    // 6. Run Adya DSG cycle classification!
+    var cyc: i64[>..] = [];
+
+    // G0: pure `ww` cycle.
+    if find_cycle(ntx, edges[..], EDGE_WW, cyc) {
+        record_anom(rep, ANOM_G0, "G0: dirty write (ww cycle)");
+        if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
+    }
+
+    // G1c: `ww U wr` cycle (skip redundant Tarjan call if G0 already fired).
+    if (rep.anomalies & ANOM_G0) == 0 {
+        if find_cycle(ntx, edges[..], EDGE_WW | EDGE_WR, cyc) {
+            record_anom(rep, ANOM_G1C, "G1c: circular information flow (ww+wr cycle)");
+            if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
+        }
+    }
+
+    // G-single: exists `rw` or `pred_rw` edge `(u -> v)` where `v` reaches `u` via ONLY `ww U wr`!
+    // Prebuild the `ww U wr` CSR once for O(E_rw * (V + E_ww_wr)).
+    var g_single_found = false;
+    var ww_wr_off: i64[>..] = [];
+    var ww_wr_adj: i64[>..] = [];
+    let _ = build_csr(ntx, edges[..], EDGE_WW | EDGE_WR, ww_wr_off, ww_wr_adj);
+    if ww_wr_adj.len > 0 {
+        var path: i64[>..] = [];
+        for e in edges {
+            if (e.kind & (EDGE_RW | EDGE_PRED_RW)) == 0 { continue; }
+            if can_reach_csr(ntx, ww_wr_off[..], ww_wr_adj[..], e.dst, e.src, path) {
+                g_single_found = true;
+                record_anom(rep, ANOM_G_SINGLE, "G-single: single anti-dependency cycle (breaks Snapshot Isolation)");
+                if rep.cycle_txs.len == 0 { for x in path { rep.cycle_txs.push(x); } }
+                break;
+            }
+        }
+    }
+
+    // G2-item, G2 (phantom), and Strict-1SR (`rt`) — only run stronger checks when not superseded.
+    let no_g0_g1c = (rep.anomalies & (ANOM_G0 | ANOM_G1C)) == 0;
+    if no_g0_g1c && !g_single_found {
+        let has_g2_item = find_cycle(ntx, edges[..], EDGE_WW | EDGE_WR | EDGE_RW, cyc);
+        if has_g2_item {
+            record_anom(rep, ANOM_G2_ITEM, "G2-item: item anti-dependency cycle (write skew)");
+            if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
+        } else {
+            let has_g2_pred = find_cycle(ntx, edges[..], EDGE_WW | EDGE_WR | EDGE_RW | EDGE_PRED_RW, cyc);
+            if has_g2_pred {
+                record_anom(rep, ANOM_G2_PHANTOM, "G2: predicate anti-dependency cycle (phantom)");
+                if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
+            } else if find_cycle(ntx, edges[..], EDGE_WW | EDGE_WR | EDGE_RW | EDGE_PRED_RW | EDGE_RT, cyc) {
+                record_anom(rep, ANOM_STRICT_RT, "Strict-1SR: real-time precedence cycle (stale read)");
+                if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
+            }
+        }
+    }
+
+    // 7. Session guarantees: Read-Your-Writes (RYW) & Monotonic Reads (MR).
+    var ryw_bad = false;
+    var mr_bad = false;
+    for i in 0..ntx {
+        let t1 = h.txs[i];
+        if !is_committed(t1.status) { continue; }
+        for j in 0..ntx {
+            if i == j { continue; }
+            let t2 = h.txs[j];
+            if !is_committed(t2.status) || t1.session != t2.session { continue; }
+            // Strict anti-symmetric session order so equal timestamps `[t..t]` never check backwards.
+            let before = t1.end_t < t2.start_t
+                || (t1.end_t == t2.start_t && (t1.start_t < t2.start_t || (t1.start_t == t2.start_t && i < j)));
+            if !before { continue; }
+            for o1 in t1.op_start..(t1.op_start + t1.op_len) {
+                let op1 = h.ops[o1];
+                for o2 in t2.op_start..(t2.op_start + t2.op_len) {
+                    let op2 = h.ops[o2];
+                    if op1.key != op2.key { continue; }
+                    match op1.kind, op2.kind {
+                        .WriteReg, .ReadReg => {
+                            if op2.val == 0 { ryw_bad = true; }
+                            else if op2.val != op1.val {
+                                let r1 = ver_rank.get(KvKey { key: op1.key, val: op1.val }) ?? -1;
+                                let r2 = ver_rank.get(KvKey { key: op2.key, val: op2.val }) ?? -1;
+                                if r1 >= 0 && r2 >= 0 && r2 < r1 { ryw_bad = true; }
+                            }
+                        },
+                        .AppendList, .ReadList => {
+                            var found_v = false;
+                            for li in 0..op2.list_len {
+                                if h.list_vals[op2.list_off + li] == op1.val { found_v = true; break; }
+                            }
+                            if !found_v { ryw_bad = true; }
+                        },
+                        .ReadReg, .ReadReg => {
+                            if op1.val > 0 && op2.val == 0 { mr_bad = true; }
+                            else if op1.val > 0 && op2.val > 0 && op1.val != op2.val {
+                                let r1 = ver_rank.get(KvKey { key: op1.key, val: op1.val }) ?? -1;
+                                let r2 = ver_rank.get(KvKey { key: op2.key, val: op2.val }) ?? -1;
+                                if r1 >= 0 && r2 >= 0 && r2 < r1 { mr_bad = true; }
+                            }
+                        },
+                        .ReadList, .ReadList => {
+                            if op2.list_len < op1.list_len {
+                                mr_bad = true;
+                            } else {
+                                // `op1` must be an exact prefix of `op2` (catches divergent equal-length lists!).
+                                for li in 0..op1.list_len {
+                                    if h.list_vals[op2.list_off + li] != h.list_vals[op1.list_off + li] {
+                                        mr_bad = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        },
+                        _, _ => {},
+                    };
+                }
+            }
+        }
+    }
+    if ryw_bad { record_anom(rep, ANOM_RYW, "RYW: session failed to read its own prior committed write"); }
+    if mr_bad  { record_anom(rep, ANOM_MONOTONIC_READ, "MR: session read regressed or diverged from an earlier read"); }
+
+    // 8. Crash Durability: every acknowledged committed write before a crash timestamp MUST appear
+    //    in `dur_keys`/`dur_vals` (or for `WriteReg`, be superseded by a later/concurrent durable write).
+    if h.crash_times.len > 0 {
+        var dur_set = dictionary<KvKey, empty> {};
+        var dur_latest_rank = dictionary<i64, i64> {};
+        var dur_latest_end = dictionary<i64, i64> {};
+        var dur_has_indet = dictionary<i64, empty> {};
+        for di in 0..h.dur_keys.len {
+            let dk = h.dur_keys[di];
+            let dv = h.dur_vals[di];
+            let kv = KvKey { key: dk, val: dv };
+            let _ = dur_set.insert(kv, empty {});
+            if val_reg_interm.contains(kv) { continue; }
+            let r = ver_rank.get(kv) ?? -1;
+            if r >= 0 {
+                let prev_r = dur_latest_rank.get(dk) ?? -1;
+                if prev_r < 0 || r > prev_r { let _ = dur_latest_rank.insert(dk, r); }
+            }
+            let wt = val_writer.get(kv) ?? -1;
+            if wt >= 0 {
+                if is_committed(h.txs[wt].status) {
+                    let et = h.txs[wt].end_t;
+                    if !dur_latest_end.contains(dk) || et > (dur_latest_end.get(dk) ?? et) {
+                        let _ = dur_latest_end.insert(dk, et);
+                    }
+                } else if tx_active[wt] != 0 {
+                    let _ = dur_has_indet.insert(dk, empty {});
+                }
+            }
+        }
+        var max_crash: i64 = h.crash_times[0];
+        for ct in h.crash_times { if ct > max_crash { max_crash = ct; } }
+        var lost = false;
+        for ti in 0..ntx {
+            let tx = h.txs[ti];
+            if !is_committed(tx.status) || tx.end_t > max_crash { continue; }
+            for oi in tx.op_start..(tx.op_start + tx.op_len) {
+                let op = h.ops[oi];
+                match op.kind {
+                    .AppendList => {
+                        if op.val > 0 && !dur_set.contains(KvKey { key: op.key, val: op.val }) { lost = true; }
+                    },
+                    .WriteReg => {
+                        let kv = KvKey { key: op.key, val: op.val };
+                        if op.val > 0 && !val_reg_interm.contains(kv) && !dur_set.contains(kv) {
+                            let r = ver_rank.get(kv) ?? -1;
+                            let dr = dur_latest_rank.get(op.key) ?? -1;
+                            let superseded = if r >= 0 && dr >= 0 {
+                                dr > r
+                            } else {
+                                dur_has_indet.contains(op.key)
+                                    || (dur_latest_end.contains(op.key)
+                                        && (dur_latest_end.get(op.key) ?? -1) >= tx.start_t)
+                            };
+                            if !superseded { lost = true; }
+                        }
+                    },
+                    _ => {},
+                };
+            }
+        }
+        if lost { record_anom(rep, ANOM_DURABILITY, "Durability: acknowledged committed write lost across crash"); }
+    }
+}

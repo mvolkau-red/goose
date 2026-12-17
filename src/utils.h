@@ -1,6 +1,9 @@
 // Goose compiler — project-wide utilities.
 #pragma once
 
+#include <random>
+#include <stdexcept>
+
 namespace goose {
 
 // String building: small variadic append/cat helpers, no iostreams.
@@ -90,11 +93,15 @@ struct Diagnostic {
     bool warning = false;
     DiagLoc where;
     string message;
+    string code;                // Stage 36B: stable diagnostic code (e.g. "G0001")
     // The lines after the message, innermost first: the instantiation chain
     // and the const for expansions an error was reached through, each with
     // the place it names where it names one.
     struct Related { DiagLoc where; string message; };
     vector<Related> related;
+    // Stage 36B: machine-actionable fixes ("proven" = semantics-preserving, "compiles" = suggest-only).
+    struct Fix { string kind; string description; DiagLoc where; string replacement; };
+    vector<Fix> fixes;
     string text;                // As the terminal shows it.
 };
 
@@ -266,6 +273,135 @@ inline bool LoadSource(const string &path, string &dest) {
 // Where a file's text comes from before the disk: the text for the path, or
 // null for the disk's. The dump `--roundtrip` parses again is served this
 // way, as an editor's unsaved buffers would be.
+// Renames `from` to `to`. On Windows an antivirus or indexing pass can briefly
+// hold a file just written, so access/sharing errors are retried.
+inline std::error_code RenamePath(const string &from, const string &to) {
+    std::error_code ec;
+    #ifdef _WIN32
+        for (int wait = 1;; wait *= 2) {
+            filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
+            auto held = ec.category() == std::system_category() &&
+                        (ec.value() == 5 || ec.value() == 32);
+            if (held && wait <= 1024) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+                continue;
+            }
+            return ec;
+        }
+    #else
+        filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
+        return ec;
+    #endif
+}
+
+// A buffered write may fail only when the file is closed.
+inline bool WriteFileChecked(const string &path, const string &text) {
+    auto f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    return fclose(f) == 0 && ok;   // A full disk is a failure, not a short file.
+}
+
+// Writes `text` to `path`, creating parent directories as needed. False on failure.
+inline bool WriteFileMakingDirs(const string &path, const string &text) {
+    std::error_code ec;
+    filesystem::create_directories(filesystem::path(path).parent_path(), ec);
+    return WriteFileChecked(path, text);
+}
+
+inline string Hex64(uint64_t v) {
+    char buf[17];
+    snprintf(buf, sizeof buf, "%016llx", (unsigned long long)v);
+    return buf;
+}
+
+inline string RandomHex16() {
+    return Hex64((uint64_t)std::random_device{}() << 32 | std::random_device{}());
+}
+
+// Writes `text` to `path` whole or not at all through a random sibling temp + atomic rename.
+inline bool WriteFileAtomic(const string &path, const string &text) {
+    auto tmp = cat(path, ".", RandomHex16(), ".tmp");
+    if (WriteFileMakingDirs(tmp, text) && !RenamePath(tmp, path)) return true;
+    std::error_code ec;
+    filesystem::remove(filesystem::path(tmp), ec);
+    return false;
+}
+
+// 128-bit FNV-1a-style content hash (two independent 64-bit lanes) for cache keys.
+inline string Hex16(string_view a, string_view b = "", string_view c = "") {
+    auto mix = [](uint64_t h, string_view s) {
+        for (auto ch : s) h = (h ^ (uint8_t)ch) * 1099511628211ull;
+        return (h ^ 0xFFull) * 1099511628211ull;
+    };
+    uint64_t h1 = mix(mix(mix(14695981039346656037ull, a), b), c);
+    uint64_t h2 = mix(mix(mix(1099511628211ull ^ 0x9e3779b97f4a7c15ull, c), a), b);
+    char buf[33];
+    snprintf(buf, sizeof buf, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+    return buf;
+}
+
+// Sanitizes a badge label (no control bytes / tabs / newlines / DEL) and appends it deduplicated.
+inline void MergeVerdictBadge(map<int, string> &lines, int ln, string_view raw) {
+    string clean;
+    clean.reserve(raw.size());
+    for (unsigned char c : raw) clean.push_back((c < 0x20 || c == 0x7F) ? ' ' : (char)c);
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    size_t lead = 0;
+    while (lead < clean.size() && clean[lead] == ' ') lead++;
+    if (lead > 0) clean.erase(0, lead);
+    if (clean.empty()) return;
+    auto &slot = lines[ln];
+    if (slot.empty()) slot = std::move(clean);
+    else if (slot.find(clean) == string::npos) Append(slot, " · ", clean);
+}
+
 using SourceProvider = function<const string *(const string &path)>;
+
+// 8-byte lazily-allocated vector for cold AST fields (saves 16B/field vs std::vector).
+template<typename T> struct LazyVec {
+    vector<T> *p = nullptr;
+    LazyVec() = default;
+    ~LazyVec() { delete p; }
+    LazyVec(const LazyVec &o) : p(o.p && !o.p->empty() ? new vector<T>(*o.p) : nullptr) {}
+    LazyVec &operator=(const LazyVec &o) {
+        if (this == &o) return *this;
+        if (!o.p || o.p->empty()) { delete p; p = nullptr; }
+        else if (p) *p = *o.p;
+        else p = new vector<T>(*o.p);
+        return *this;
+    }
+    LazyVec(LazyVec &&o) noexcept : p(o.p) { o.p = nullptr; }
+    LazyVec &operator=(LazyVec &&o) noexcept { std::swap(p, o.p); return *this; }
+    LazyVec &operator=(vector<T> &&o) {
+        if (&o == p) return *this;
+        if (o.empty()) { delete p; p = nullptr; }
+        else if (p) *p = std::move(o);
+        else p = new vector<T>(std::move(o));
+        return *this;
+    }
+    LazyVec &operator=(const vector<T> &o) {
+        if (&o == p) return *this;
+        if (o.empty()) { delete p; p = nullptr; }
+        else if (p) *p = o;
+        else p = new vector<T>(o);
+        return *this;
+    }
+    bool empty() const { return !p || p->empty(); }
+    size_t size() const { return p ? p->size() : 0; }
+    void clear() { if (p) p->clear(); }
+    void push_back(const T &v) { if (!p) p = new vector<T>(); p->push_back(v); }
+    void push_back(T &&v) { if (!p) p = new vector<T>(); p->push_back(std::move(v)); }
+    const T *begin() const { return p ? p->data() : nullptr; }
+    const T *end() const { return p ? p->data() + p->size() : nullptr; }
+    T *begin() { return p ? p->data() : nullptr; }
+    T *end() { return p ? p->data() + p->size() : nullptr; }
+    const T &operator[](size_t i) const { return (*p)[i]; }
+    T &operator[](size_t i) { return (*p)[i]; }
+    const T &at(size_t i) const { if (!p) throw std::out_of_range("LazyVec::at"); return p->at(i); }
+    T &at(size_t i) { if (!p) throw std::out_of_range("LazyVec::at"); return p->at(i); }
+    static const vector<T> &EmptyVec() { static const vector<T> e; return e; }
+    operator const vector<T> &() const { return p ? *p : EmptyVec(); }
+};
 
 }  // namespace goose

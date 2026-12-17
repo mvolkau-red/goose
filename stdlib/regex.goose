@@ -52,6 +52,7 @@ namespace regex;
 
 import std;
 import dictionary;
+import search;
 
 let MAX_STATES = 10000;     // per DFA
 let MAX_WORK = 50000000;    // per DFA: its states' threads times its columns
@@ -153,8 +154,9 @@ struct Dfa { start: i32, match_end: i32, special: i32, eoi: i32, starts: i32[4],
 
 // How a search gets past text where no match can start, whenever the
 // forward DFA is in its start state: by the prefix test, by the inner byte,
-// to the next line start where every match starts at one, or not at all.
-enum Skip { Scan, Prefix, Inner, Line }
+// to the next line start where every match starts at one, by SIMD Teddy
+// multi-literal prefiltering, or not at all.
+enum Skip { Scan, Prefix, Inner, Line, Teddy }
 
 // The prefix test: every match is at least `len` bytes long, and its bytes
 // at offsets `at1` and `at2` lie in `set1` and `set2`, so a match can only
@@ -167,25 +169,29 @@ struct Prefilter { len: i64, at1: i64, at2: i64, set1: ByteSet, set2: ByteSet }
 struct Place { start: i64, start_back: bool, end: i64, end_back: bool }
 
 struct Regex {
-    groups:   i64,          // capture groups, group 0 being the whole match
-    nullable: bool,         // whether the empty string matches, assertions aside
-    looks:    bool,         // whether the pattern has assertions
-    placed:   bool,         // whether every group has a fixed place
-    entry:    i32,          // where the program starts an anchored match
-    classes:  u8[256],      // byte -> its column in the DFAs
-    skip:     Skip,
-    filter:   Prefilter,
+    groups:     i64,          // capture groups, group 0 being the whole match
+    nullable:   bool,         // whether the empty string matches, assertions aside
+    looks:      bool,         // whether the pattern has assertions
+    placed:     bool,         // whether every group has a fixed place
+    pure_teddy: bool,         // true when entire pattern is a pure multi-literal alternation (skips DFA!)
+    lit_anchor: u8,           // 1 = ^lit/\Alit, 2 = lit$/lit\z, 3 = ^lit$/\Alit\z (single-line)
+    entry:      i32,          // where the program starts an anchored match
+    classes:    u8[256],      // byte -> its column in the DFAs
+    skip:       Skip,
+    filter:     Prefilter,
+    teddy:      search::Teddy,
     // The inner byte: every match has a byte of `inner` right after a part
     // that holds none, so a match can only start where the reverse DFA of
     // that part, `before`, run back from such a byte, matches. For the
     // line skip, the newline.
-    inner:  ByteSet,
-    fwd:    Dfa,            // unanchored and leftmost-first: finds match ends
-    rev:    Dfa,            // the reversed pattern, anchored: finds match starts
-    before: Dfa,
-    places: Place[],
-    prog:   Inst[],
-    sets:   (bool[256])[],
+    inner:   ByteSet,
+    fwd:     Dfa,            // unanchored and leftmost-first: finds match ends
+    rev:     Dfa,            // the reversed pattern, anchored: finds match starts
+    before:  Dfa,
+    places:  Place[],
+    prog:    Inst[],
+    sets:    (bool[256])[],
+    literal: u8[],           // non-empty when the entire pattern is an exact literal
 }
 
 // --- byte sets -----------------------------------------------------------------
@@ -258,9 +264,11 @@ fn nothing() -> Regex {
     let dead = Dfa { start: 0, match_end: 1, special: 1, eoi: 0, starts: [0; 4], trans: [0] };
     let none: ByteSet = byte_set([false; 256]);
     return Regex {
-        groups: 1, nullable: false, looks: false, placed: false, entry: 0, classes: [0; 256], skip: Skip.Scan,
-        filter: Prefilter { len: 0, at1: 0, at2: 0, set1: none, set2: none }, inner: none,
-        fwd:    dead, rev: dead, before: dead, places: [], prog: [Inst.Match], sets: [],
+        groups:  1, nullable: false, looks: false, placed: false, pure_teddy: false, lit_anchor: 0, entry: 0, classes: [0; 256],
+        skip:    Skip.Scan,
+        filter:  Prefilter { len: 0, at1: 0, at2: 0, set1: none, set2: none },
+        teddy:   search::teddy_empty(), inner: none,
+        fwd:     dead, rev: dead, before: dead, places: [], prog: [Inst.Match], sets: [], literal: [],
     };
 }
 
@@ -718,14 +726,126 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
         }
     }
 
+    recursive fn extract_lit(n: i32, out: u8[>..]&, la: u8&) -> bool {
+        match nodes[n] {
+            Empty => true,
+            Look l => {
+                match l.look {
+                    TextStart => {
+                        if out.len == 0 && (la & 2) == 0 {
+                            la |= 1;
+                            return true;
+                        }
+                        false
+                    },
+                    TextEnd => {
+                        la |= 2;
+                        true
+                    },
+                    _ => false,
+                }
+            },
+            Bytes b => {
+                if (la & 2) != 0 { return false; }
+                var cnt = 0;
+                var ch: u8 = 0;
+                for c in 256 {
+                    if sets[b.set][c] { cnt++; ch = c as! u8; }
+                }
+                if cnt != 1 { return false; }
+                out.push(ch);
+                true
+            },
+            Cat c => extract_lit(c.first, out, la) && extract_lit(c.second, out, la),
+            Group g => extract_lit(g.sub, out, la),
+            _ => false,
+        }
+    }
+
+    // Extract leading literal prefixes from top-level alternations for SIMD Teddy prefiltering.
+    // Sets `all_exact = false` if any alternative has non-literal trailing syntax (classes, quantifiers, assertions).
+    recursive fn extract_alt_prefixes(n: i32, out_buf: u8[>..]&, out_offs: i64[>..]&, out_lens: i64[>..]&,
+                                      all_exact: bool&) -> bool {
+        match nodes[n] {
+            Group g => { return extract_alt_prefixes(g.sub, out_buf, out_offs, out_lens, all_exact); },
+            Alt a => {
+                if !extract_alt_prefixes(a.first, out_buf, out_offs, out_lens, all_exact) { return false; }
+                return extract_alt_prefixes(a.second, out_buf, out_offs, out_lens, all_exact);
+            },
+            _ => {
+                if out_offs.len >= search::TEDDY_MAX_PATS { return false; }
+                var lit: u8[>..] = [];
+                var stack: i32[>..] = [n];
+                while stack.len > 0 && lit.len < 64 {
+                    let cur = stack[stack.len - 1];
+                    stack.pop();
+                    match nodes[cur] {
+                        Empty => {},
+                        Group g => { stack.push(g.sub); },
+                        Cat c => { stack.push(c.second); stack.push(c.first); },
+                        Bytes b => {
+                            var single: i64 = -1;
+                            var cnt: i64 = 0;
+                            for ch in 0..256 {
+                                if sets[b.set][ch] {
+                                    single = ch;
+                                    cnt += 1;
+                                    if cnt > 1 { break; }
+                                }
+                            }
+                            if cnt == 1 { lit.push(single as! u8); }
+                            else { all_exact = false; break; }
+                        },
+                        _ => { all_exact = false; break; },
+                    }
+                }
+                if stack.len > 0 { all_exact = false; }
+                if lit.len < 2 { return false; }
+                out_offs.push(out_buf.len);
+                out_lens.push(lit.len);
+                out_buf.append(lit[..]);
+                return true;
+            },
+        }
+    }
+
     let root = parse_alt();
     if more() { fail("unmatched )"); }
+
+    var lit_buf:    u8[>..] = [];
+    var lit_anchor: u8      = 0;
+    if !extract_lit(root, lit_buf, lit_anchor) || lit_buf.len == 0 || (looks && lit_anchor == 0) {
+        lit_buf.clear();
+        lit_anchor = 0;
+    }
+    let is_lit = !looks && lit_buf.len > 0;
+    let pre_no_dfa = is_lit || lit_anchor != 0;
+
+    var tbuf:  u8[>..]            = [];
+    var toffs: i64[>..]           = [];
+    var tlens: i64[>..]           = [];
+    var tpats: (const u8[:])[>..] = [];
+    var all_exact                 = true;
+    if !pre_no_dfa && !(looks && anchored(root, false)) {
+        if extract_alt_prefixes(root, tbuf, toffs, tlens, all_exact) && toffs.len >= 2 {
+            for i in 0..toffs.len {
+                tpats.push(tbuf[toffs[i]..toffs[i] + tlens[i]]);
+            }
+        } else {
+            all_exact = false;
+        }
+    } else {
+        all_exact = false;
+    }
+    let has_teddy = tpats.len >= 2 && tpats.len <= search::TEDDY_MAX_PATS;
+    let pure_teddy = has_teddy && all_exact && !looks;
+    let no_dfa = pre_no_dfa || pure_teddy;
 
     var prog:  Inst[>..] = [];
     var rprog: Inst[>..] = [];
     let top = add(Node.Group { sub: root, index: 0 });
     let entry = emit(prog, top, push(prog, Inst.Match), false);
-    let rentry = emit(rprog, root, push(rprog, Inst.Match), true);
+    let rentry = if no_dfa { 0 as i32 } else { emit(rprog, root, push(rprog, Inst.Match), true) };
 
     // The unanchored start: (?s:.)*? ahead of the pattern, lowest priority.
     sets.push([true; 256]);
@@ -736,30 +856,33 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
     // The prefix test, and the inner byte: of the sets of bytes that can
     // start the rest of the pattern after a leading part of its
     // concatenation, the rarest one the leading part cannot consume.
-    let prefix = prefix_sets(prog, sets, entry);
+    var prefix: (bool[256])[>..] = [];
+    if !no_dfa && !has_teddy { prefix = prefix_sets(prog, sets, entry); }
     let filter, filter_share = choose_filter(prefix);
     var items: i32[>..] = [];
-    flatten(root, items);
     var inner: bool[256] = [false; 256];
     var inner_share = 1.0;
     var inner_at = -1;
-    for t in 1..items.len {
-        var before: bool[256] = [false; 256];
-        for k in t { alphabet(items[k], before); }
-        var start: bool[256] = [false; 256];
-        var empty = true;
-        for k in t..items.len {
-            if !first_bytes(items[k], start) { empty = false; break; }
-        }
-        var share = 0.0;
-        var disjoint = !empty;
-        for c in 256 {
-            if start[c] {
-                share += frequency(c as u8) / 100.0;
-                if before[c] { disjoint = false; }
+    if !no_dfa && !has_teddy {
+        flatten(root, items);
+        for t in 1..items.len {
+            var before: bool[256] = [false; 256];
+            for k in t { alphabet(items[k], before); }
+            var start: bool[256] = [false; 256];
+            var empty = true;
+            for k in t..items.len {
+                if !first_bytes(items[k], start) { empty = false; break; }
             }
+            var share = 0.0;
+            var disjoint = !empty;
+            for c in 256 {
+                if start[c] {
+                    share += frequency(c as u8) / 100.0;
+                    if before[c] { disjoint = false; }
+                }
+            }
+            if disjoint && share < inner_share { inner = start; inner_share = share; inner_at = t; }
         }
-        if disjoint && share < inner_share { inner = start; inner_share = share; inner_at = t; }
     }
     // A skip loop pays where it lets through under a tenth of the
     // positions; the inner byte, each of whose hits costs a backward scan,
@@ -770,19 +893,23 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
     var skip = Skip.Scan;
     var bprog: Inst[>..] = [];
     var bentry = push(bprog, Inst.Match);
-    if looks && anchored(root, false) {
-        // one attempt, at the start of the text: no place to skip to
-    } else if looks && anchored(root, true) && filter_share >= frequency('\n') / 100.0 {
-        skip = Skip.Line;
-        inner = [false; 256];
-        inner['\n'] = true;
-    } else if !looks && prefix.len > 0 && inner_at > 0 && inner_share < 0.1 && inner_share * 4.0 < filter_share {
-        skip = Skip.Inner;
-        var part = items[0];
-        for k in 1..inner_at { part = add(Node.Cat { first: part, second: items[k] }); }
-        bentry = emit(bprog, part, bentry, true);
-    } else if filter_share < 0.1 {
-        skip = Skip.Prefix;
+    if has_teddy {
+        skip = Skip.Teddy;
+    } else if !no_dfa {
+        if looks && anchored(root, false) {
+            // one attempt, at the start of the text: no place to skip to
+        } else if looks && anchored(root, true) && filter_share >= frequency('\n') / 100.0 {
+            skip = Skip.Line;
+            inner = [false; 256];
+            inner['\n'] = true;
+        } else if !looks && prefix.len > 0 && inner_at > 0 && inner_share < 0.1 && inner_share * 4.0 < filter_share {
+            skip = Skip.Inner;
+            var part = items[0];
+            for k in 1..inner_at { part = add(Node.Cat { first: part, second: items[k] }); }
+            bentry = emit(bprog, part, bentry, true);
+        } else if filter_share < 0.1 {
+            skip = Skip.Prefix;
+        }
     }
 
     var places: Place[>..] = [];
@@ -792,7 +919,7 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
     for p in places { if p.start < 0 || p.end < 0 { placed = false; } }
 
     // The bytes the assertions tell apart get byte classes of their own.
-    if looks {
+    if looks && !no_dfa {
         var word: bool[256] = [false; 256];
         add_perl_class(word, 'w');
         var newline: bool[256] = [false; 256];
@@ -800,25 +927,30 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
         sets.push(word);
         sets.push(newline);
     }
-    let classes = byte_classes(sets);
+    let dead = Dfa { start: 0, match_end: 1, special: 1, eoi: 0, starts: [0; 4], trans: [0] };
+    let classes = if no_dfa { [0 as u8; 256] } else { byte_classes(sets) };
     let scans = skip != Skip.Scan;
     var too_big = false;
     let re = Regex {
-        groups:   groups,
-        nullable: prefix.len == 0,
-        looks:    looks,
-        placed:   placed,
-        entry:    entry,
-        classes:  classes,
-        skip:     skip,
-        filter:   filter,
-        inner:    byte_set(inner),
-        fwd:      build_dfa(prog, sets, classes, head, true, scans, looks, too_big),
-        rev:      build_dfa(rprog, sets, classes, rentry, false, false, looks, too_big),
-        before:   build_dfa(bprog, sets, classes, bentry, false, false, looks, too_big),
-        places:   copy(places),
-        prog:     copy(prog),
-        sets:     copy(sets),
+        groups:     groups,
+        nullable:   !no_dfa && !has_teddy && prefix.len == 0,
+        looks:      looks,
+        placed:     placed,
+        pure_teddy: pure_teddy,
+        lit_anchor: lit_anchor,
+        entry:      entry,
+        classes:    classes,
+        skip:       skip,
+        filter:     filter,
+        teddy:      if has_teddy { search::teddy_build(tpats[..]) } else { search::teddy_empty() },
+        inner:      byte_set(inner),
+        fwd:        if no_dfa { copy(dead) } else { build_dfa(prog, sets, classes, head, true, scans, looks, too_big) },
+        rev:        if no_dfa { copy(dead) } else { build_dfa(rprog, sets, classes, rentry, false, false, looks, too_big) },
+        before:     if skip != Skip.Inner { copy(dead) } else { build_dfa(bprog, sets, classes, bentry, false, false, looks, too_big) },
+        places:     copy(places),
+        prog:       copy(prog),
+        sets:       copy(sets),
+        literal:    copy(lit_buf),
     };
     if too_big { stop(str("regex: the pattern's DFA would be too large: ", pattern)); }
     return re;
@@ -1231,12 +1363,18 @@ fn skip_inner(re: Regex&, text: u8[:], i: i64) -> i64 {
     return text.len;
 }
 
+fn skip_teddy(t: const search::Teddy&, text: const u8[:], i: i64) -> i64 {
+    let p, _ = search::teddy_find(t, text, i);
+    return if p >= 0 { p } else { text.len };
+}
+
 // Where the search goes on when the forward DFA is in its start state at
 // i, which no match starts before: the first position a match can start at.
 fn resume(re: Regex&, text: u8[:], i: i64) -> i64 {
     match re.skip {
         Prefix => skip_prefix(re.filter, text, i),
         Inner => skip_inner(re, text, i),
+        Teddy => skip_teddy(re.teddy, text, i),
         Scan => i,
         Line => i,      // find_end_looks takes the line skip itself
     }
@@ -1250,9 +1388,39 @@ fn skip_line(re: Regex&, text: u8[:], i: i64) -> i64 {
     return if k >= 0 { i + k + 1 } else { text.len };
 }
 
+pure fn anchored_lit_find(re: const Regex&, text: const u8[:], at: i64) -> i64, i64 {
+    if at < 0 || at > text.len { return -1, -1; }
+    let l = re.literal.len;
+    if re.lit_anchor == 1 {
+        if at == 0 && text.len >= l && text[..l] == re.literal { return 0, l; }
+        return -1, -1;
+    }
+    if re.lit_anchor == 2 {
+        if text.len >= l && text.len - l >= at && text[text.len - l..] == re.literal {
+            return text.len - l, text.len;
+        }
+        return -1, -1;
+    }
+    if at == 0 && text.len == l && text == re.literal { return 0, l; }
+    return -1, -1;
+}
+
 // The end of the leftmost-first match that starts at or after `at`, or -1.
 fn find_end(re: Regex&, text: u8[:], at: i64) -> i64 {
+    if re.lit_anchor != 0 {
+        let _, e = anchored_lit_find(re, text, at);
+        return e;
+    }
     if re.looks { return find_end_looks(re, text, at); }
+    if re.literal.len > 0 {
+        if at < 0 || at > text.len { return -1; }
+        let p = find_bytes(text[at..], re.literal);
+        return if p >= 0 { at + p + re.literal.len } else { -1 };
+    }
+    if re.pure_teddy {
+        let p, pid = search::teddy_find(re.teddy, text, at);
+        return if p >= 0 { p + re.teddy.pat_lens[pid] } else { -1 };
+    }
     let trans = re.fwd.trans;
     let start = re.fwd.start;
     let special = re.fwd.special;
@@ -1291,6 +1459,7 @@ fn find_end_looks(re: Regex&, text: u8[:], at: i64) -> i64 {
         match re.skip {
             Prefix => skip_prefix(re.filter, text, i),
             Line => skip_line(re, text, i),
+            Teddy => skip_teddy(re.teddy, text, i),
             _ => i,         // the inner byte is not used with assertions
         }
     }
@@ -1364,24 +1533,62 @@ fn scan_back_looks(re: Regex&, d: Dfa&, text: u8[:], lo: i64, end: i64) -> i64 {
 }
 
 // Where the match that ends at `end`, and starts at or after `at`, starts.
-fn find_start(re: Regex&, text: u8[:], at: i64, end: i64) -> i64 { scan_back(re, re.rev, text, at, end) }
+fn find_start(re: Regex&, text: u8[:], at: i64, end: i64) -> i64 {
+    if re.literal.len > 0 { return end - re.literal.len; }
+    if re.pure_teddy {
+        var best: i64 = -1;
+        for pid in 0..re.teddy.n_pats {
+            let po: i64 = re.teddy.pat_offs[pid];
+            let pl: i64 = re.teddy.pat_lens[pid];
+            let s = end - pl;
+            if s >= at && text[s..end] == re.teddy.pats[po..po + pl] {
+                if best < 0 || s < best { best = s; }
+            }
+        }
+        return best;
+    }
+    return scan_back(re, re.rev, text, at, end);
+}
 
 // The leftmost-first match: where it starts and where it ends; -1, -1 if
 // there is none.
 fn find(re: Regex&, text: u8[:]) -> i64, i64 {
-    let e = find_end(re, text, 0);
+    return find_from(re, text, 0);
+}
+
+fn find_from(re: Regex&, text: u8[:], at: i64) -> i64, i64 {
+    if at < 0 || at > text.len { return -1, -1; }
+    if re.lit_anchor != 0 { return anchored_lit_find(re, text, at); }
+    if re.pure_teddy {
+        let p, pid = search::teddy_find(re.teddy, text, at);
+        if p >= 0 { return p, p + re.teddy.pat_lens[pid]; }
+        return -1, -1;
+    }
+    let e = find_end(re, text, at);
     if e < 0 { return -1, -1; }
-    return find_start(re, text, 0, e), e;
+    return find_start(re, text, at, e), e;
 }
 
 // Whether text holds a match, as the crate's is_match: the reverse DFA,
 // which finds where a match starts, is not run.
 fn matches(re: Regex&, text: u8[:]) -> bool { find_end(re, text, 0) >= 0 }
+fn is_match(re: Regex&, text: u8[:]) -> bool { matches(re, text) }
 
 // F(start, end) for every match, left to right, as the regex crate's
 // find_iter yields them: no two overlap, and no empty match comes where the
 // previous match ended.
 fn each_match<F>(re: Regex&, text: u8[:]) {
+    if re.pure_teddy {
+        var at = 0;
+        while at <= text.len {
+            let s, pid = search::teddy_find(re.teddy, text, at);
+            if s < 0 { break; }
+            let e = s + re.teddy.pat_lens[pid];
+            F(s, e);
+            at = e;
+        }
+        return;
+    }
     var at = 0;
     var last_end = -1;
     while at <= text.len {
@@ -1522,4 +1729,91 @@ fn format_replaced<F>(out: u8[>..]&, re: Regex&, text: u8[:]) {
         last = caps.slots[1];
     };
     out.append(text[last..]);
+}
+
+// Compile-time syntax validation for `regex"""..."""` tagged literals.
+#const_check
+pure fn check_quote(pat: const u8[:]) -> const u8[:] {
+    var in_class = false;
+    var class_len: i64 = 0;
+    var parens:    i64 = 0;
+    var prev_atom = false;
+    var i: i64 = 0;
+    while i < pat.len {
+        let c = pat[i];
+        if in_class {
+            if c == 92 {
+                if i + 1 >= pat.len { return "regex: trailing backslash in character class"; }
+                i += 2;
+                class_len += 1;
+                continue;
+            }
+            if c == 93 && class_len > 0 {
+                in_class = false;
+                prev_atom = true;
+                i += 1;
+                continue;
+            }
+            class_len += 1;
+            i += 1;
+            continue;
+        }
+        if c == 92 {
+            if i + 1 >= pat.len { return "regex: trailing backslash"; }
+            prev_atom = true;
+            i += 2;
+            continue;
+        }
+        if c == 91 {
+            in_class = true;
+            class_len = 0;
+            i += 1;
+            if i < pat.len && pat[i] == 94 { i += 1; }
+            continue;
+        }
+        if c == 40 {
+            parens += 1;
+            prev_atom = false;
+            i += 1;
+            if i < pat.len && pat[i] == 63 { i += 1; }
+            continue;
+        }
+        if c == 41 {
+            if parens == 0 { return "regex: unmatched ')'"; }
+            parens -= 1;
+            prev_atom = true;
+            i += 1;
+            continue;
+        }
+        if c == 42 || c == 43 || c == 63 {
+            if !prev_atom { return "regex: quantifier without preceding atom"; }
+            prev_atom = false;
+            i += 1;
+            if i < pat.len && pat[i] == 63 { i += 1; }
+            continue;
+        }
+        if c == 124 {
+            prev_atom = false;
+            i += 1;
+            continue;
+        }
+        if c == 94 || c == 36 {
+            prev_atom = true;
+            i += 1;
+            continue;
+        }
+        prev_atom = true;
+        i += 1;
+    }
+    if in_class { return "regex: unclosed '[' character class"; }
+    if parens != 0 { return "regex: unclosed '(' group"; }
+    return "";
+}
+
+// Entry point for `regex"""..."""` tagged literals; static patterns are
+// checked at compile time via `check_quote`.
+fn from_quote(pat: const u8[:]) -> Regex {
+    var buf: u8[>..] = [];
+    buf.append(pat);
+    return compile(buf);
 }

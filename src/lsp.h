@@ -299,7 +299,7 @@ struct Server {
 };
 
 // `goose lsp [--stdlib dir]`, or `goose lsp --probe`.
-inline int RunLsp(const string &exe, const vector<string> &args) {
+GOOSE_IMPL int RunLsp(const string &exe, const vector<string> &args) {
     string stdlib;
     for (size_t i = 0; i < args.size(); i++) {
         if (args[i] == "--probe") {
@@ -329,6 +329,84 @@ inline int RunLsp(const string &exe, const vector<string> &args) {
     fflush(stdout);
     fflush(stderr);
     _Exit(code);
+}
+
+// The index is just the requested file (source zero). A lookup also sees
+// imports: the file that uses a package need not know where it is installed.
+// Use the same parsed signatures and comments as editor hovers, before any
+// name resolution, specialization or type inference.
+GOOSE_IMPL string DescribeApi(Ast &ast, string_view name, int indexfile,
+                              bool shortname) {
+    string s;
+    auto comment = [&](string_view doc, int indent) {
+        auto text = DocText(doc);
+        for (size_t pos = 0; pos < text.size();) {
+            auto end = text.find('\n', pos);
+            if (end == string::npos) end = text.size();
+            Append(s, string(indent, ' '), string_view(text).substr(pos, end - pos), "\n");
+            pos = end + 1;
+        }
+    };
+    auto fields = [&](const vector<Field> &fs, int indent) {
+        for (auto &f : fs) {
+            if (f.ispad || f.hidden) continue;
+            Append(s, string(indent, ' '), f.isconst ? "let " : "", f.name, ": ",
+                   TypeText(f.type), f.defaultval ? " = ..." : "", "\n");
+            comment(f.doc, indent + 4);
+        }
+    };
+    for (auto d : ast.topdecls) {
+        auto line = d->line;
+        if (name.empty() && line.fileidx != indexfile) continue;
+        auto matches = [&](string_view qname) {
+            if (name.empty() || qname == name) return true;
+            auto sep = qname.rfind("::");
+            return shortname && name.find("::") == string_view::npos &&
+                   qname.substr(sep == string_view::npos ? 0 : sep + 2) == name;
+        };
+        auto show = [&](const string &header, string_view doc) {
+            if (!name.empty()) {
+                if (!s.empty()) s += "\n";
+                Append(s, ast.sources[line.fileidx].first, ":", line.line, "\n");
+            }
+            Append(s, header, "\n");
+            if (!name.empty()) comment(doc, 4);
+        };
+        if (auto fd = Is<FnDecl>(d)) {
+            auto sf = fd->sf;
+            if (matches(sf->qname)) show(FnHeader(sf), sf->doc);
+        } else if (auto sd = Is<StructDecl>(d)) {
+            auto st = sd->st;
+            if (!matches(st->qname)) continue;
+            show(DeclDetail(st), st->doc);
+            if (!name.empty()) fields(st->fields, 4);
+        } else if (auto ed = Is<EnumDecl>(d)) {
+            auto en = ed->en;
+            if (!matches(en->qname)) continue;
+            show(DeclDetail(en), en->doc);
+            if (name.empty()) continue;
+            for (auto &v : en->variants) {
+                Append(s, "    ", v.name, v.has_payload ? " {" : "", "\n");
+                comment(v.doc, 8);
+                fields(v.fields, 8);
+                if (v.has_payload) s += "    }\n";
+            }
+        } else if (auto ad = Is<AliasDecl>(d)) {
+            auto al = ad->al;
+            if (matches(al->qname)) show(DeclDetail(al), al->doc);
+        } else if (auto vd = Is<VarDecl>(d)) {
+            for (auto leaf : vd->names) {
+                auto qname = ast.QualifiedName(vd->ns, leaf);
+                if (!matches(qname)) continue;
+                string header;
+                if (vd->reusable) header = vd->reusable == RU_SLICES ? "reusable[] " : "reusable ";
+                Append(header, VarKeyword(vd), qname);
+                if (vd->type) Append(header, ": ", TypeText(vd->type));
+                show(header, vd->doc);
+            }
+        }
+    }
+    return s;
 }
 
 }  // namespace goose

@@ -18,9 +18,24 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifndef GS_GROW_CHECK
+#if defined(__wasm__) || defined(__wasi__)
+#define GS_GROW_CHECK 1
+#else
+#define GS_GROW_CHECK 0
+#endif
+#endif
+
 typedef struct {
     uint8_t *top;
+#if GS_GROW_CHECK
+    uint8_t *lim;
+#endif
 } gs_stack;
+
+#if GS_GROW_CHECK
+extern void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#endif
 
 #pragma pack(push, 1)
 typedef struct { uint8_t *base; int64_t len; } gs_rhdr;
@@ -32,6 +47,14 @@ typedef struct { gs_rhdr *hdr; gs_stack *stk; } gs_rref;
    the header's count grows. */
 static inline void gs_bld_append(gs_rref b, const void *p, int64_t n) {
     if (n <= 0) return;
+#if GS_GROW_CHECK
+    {
+        uintptr_t gs_t_ = (uintptr_t)b.stk->top;
+        uintptr_t gs_l_ = (uintptr_t)b.stk->lim;
+        if (gs_t_ > gs_l_ || (uint64_t)n > (uint64_t)(gs_l_ - gs_t_))
+            gs_grow_or_overflow(b.stk, b.stk->top, (uint64_t)n);
+    }
+#endif
     memcpy(b.stk->top, p, (size_t)n);
     b.stk->top += n;
     b.hdr->len += n;

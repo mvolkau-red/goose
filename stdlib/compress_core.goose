@@ -1,0 +1,375 @@
+// Shared pure-Goose compression core:
+//   - 64-bit `store_le64` BitWriter (1 store per ~7 bytes, zero per-byte `out.push`)
+//   - Overlap-safe 8-byte `wildcopy8` (`store_le64`/`load_le64` + 1/2/4-byte broadcast)
+//   - Length-limited canonical Huffman builder (`max_bits <= 15`, Kraft-exact)
+//   - `load_le64` + `ctz` LZ77 match extender & 4-byte multiplicative hash
+namespace compress_core;
+
+import std;
+
+// ---------------------------------------------------------------------------
+// 1. 64-bit LSB-first BitWriter (`store_le64` buffered)
+// ---------------------------------------------------------------------------
+
+struct BitWriter {
+    bits: u64     = 0,
+    nb:   i64     = 0,
+    pos:  i64     = 0,
+    buf:  u8[4096] = [0; 4096],
+}
+
+inline fn bw_flush_buf(bw: BitWriter&, out: u8[>..]&) {
+    if bw.pos > 0 {
+        out.append(bw.buf[..bw.pos]);
+        bw.pos = 0;
+    }
+}
+
+inline fn bw_drain_bytes(bw: BitWriter&, out: u8[>..]&) {
+    if bw.pos > 4088 { bw_flush_buf(bw, out); }
+    store_le64(bw.buf[..], bw.pos, bw.bits);
+    let b = bw.nb >> 3;
+    bw.pos += b;
+    bw.bits = if b >= 8 { 0 } else { bw.bits >> ((b << 3) as! u64) };
+    bw.nb &= 7;
+}
+
+// Writes the low `n` bits of `val` (`0 <= n <= 56`, caller ensures `val < (1 << n)`) LSB-first.
+inline fn bw_put(bw: BitWriter&, out: u8[>..]&, val: u64, n: i64) {
+    assert(n >= 0 && n <= 56);
+    if n == 0 { return; }
+    if bw.nb + n >= 64 {
+        bw_drain_bytes(bw, out);
+    }
+    bw.bits |= val << (bw.nb as! u64);
+    bw.nb += n;
+    if bw.nb >= 56 {
+        bw_drain_bytes(bw, out);
+    }
+}
+
+// Pads to next byte boundary with zero bits and flushes all pending bytes to `out`.
+fn bw_flush_all(bw: BitWriter&, out: u8[>..]&) {
+    if bw.nb > 0 {
+        if bw.pos > 4088 { bw_flush_buf(bw, out); }
+        let b = (bw.nb + 7) >> 3;
+        store_le64(bw.buf[..], bw.pos, bw.bits);
+        bw.pos += b;
+        bw.bits = 0;
+        bw.nb = 0;
+    }
+    bw_flush_buf(bw, out);
+}
+
+// Pads to next byte boundary, flushes buffered bits, then appends raw `data`.
+fn bw_put_aligned_bytes(bw: BitWriter&, out: u8[>..]&, data: const u8[:]) {
+    bw_flush_all(bw, out);
+    if data.len > 0 { out.append(data); }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Overlap-safe 8-byte `wildcopy8` (requires `dst_off + mlen + 8 <= dst.len`)
+// ---------------------------------------------------------------------------
+
+inline fn wildcopy8(dst: u8[:], dst_off: i64, src_off: i64, mlen: i64)
+requires dst_off >= 0 && src_off >= 0 && src_off < dst_off && mlen >= 0 &&
+         dst_off <= dst.len - 8 && mlen <= dst.len - 8 - dst_off {
+    if mlen <= 0 { return; }
+    let dist = dst_off - src_off;
+    let end = dst_off + mlen;
+    if dist >= 8 {
+        var s = src_off;
+        var d = dst_off;
+        while d < end {
+            store_le64(dst, d, load_le64(dst, s));
+            s += 8;
+            d += 8;
+        }
+        return;
+    }
+    if dist == 1 {
+        let pat = (dst[src_off] as u64) * 0x0101010101010101;
+        var d = dst_off;
+        while d < end {
+            store_le64(dst, d, pat);
+            d += 8;
+        }
+        return;
+    }
+    if dist == 2 {
+        let p16 = dst[src_off] | ((dst[src_off + 1] as u64) << 8);
+        let pat = p16 * 0x0001000100010001;
+        var d = dst_off;
+        while d < end {
+            store_le64(dst, d, pat);
+            d += 8;
+        }
+        return;
+    }
+    if dist == 4 {
+        let p32 = load_le32(dst, src_off);
+        let pat = p32 | (p32 << 32);
+        var d = dst_off;
+        while d < end {
+            store_le64(dst, d, pat);
+            d += 8;
+        }
+        return;
+    }
+    // dist in {3, 5, 6, 7}: seed one period >= 8 bytes, then 8-byte copy!
+    let step = if dist == 3 { 9 } else { dist * 2 };
+    let seed_end = min(end, dst_off + step);
+    var d = dst_off;
+    var s = src_off;
+    while d < seed_end {
+        dst[d] = dst[s];
+        d += 1;
+        s += 1;
+    }
+    var ps = d - step;
+    while d < end {
+        store_le64(dst, d, load_le64(dst, ps));
+        ps += 8;
+        d += 8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bit reversal & length-limited canonical Huffman builder (`max_bits <= 15`)
+// ---------------------------------------------------------------------------
+
+pure fn rev_bits(code: u32, nbits: i64) -> u32 {
+    var c = code;
+    var r: u32 = 0;
+    for _ in 0..nbits {
+        r = (r << 1) | (c & 1);
+        c >>= 1;
+    }
+    return r;
+}
+
+// Binary min-heap helpers on packed `(weight << 16) | node_idx`.
+fn heap_push(heap: u64[:], hlen: i64&, val: u64) {
+    var i = hlen;
+    hlen += 1;
+    heap[i] = val;
+    while i > 0 {
+        let p = (i - 1) >> 1;
+        if heap[p] <= heap[i] { break; }
+        let tmp = heap[p];
+        heap[p] = heap[i];
+        heap[i] = tmp;
+        i = p;
+    }
+}
+
+fn heap_pop(heap: u64[:], hlen: i64&) -> u64 {
+    let top = heap[0];
+    hlen -= 1;
+    if hlen > 0 {
+        heap[0] = heap[hlen];
+        var i: i64 = 0;
+        while true {
+            let l = i * 2 + 1;
+            let r = l + 1;
+            var m = i;
+            if l < hlen && heap[l] < heap[m] { m = l; }
+            if r < hlen && heap[r] < heap[m] { m = r; }
+            if m == i { break; }
+            let tmp = heap[i];
+            heap[i] = heap[m];
+            heap[m] = tmp;
+            i = m;
+        }
+    }
+    return top;
+}
+
+// Computes length-limited canonical Huffman bit-lengths (`lens[i] in 0..=max_bits`, `max_bits <= 15`)
+// for `freqs.len <= 768` symbols. Returns the number of active symbols (`freqs[i] > 0`).
+fn build_huff_lengths(freqs: const u32[:], max_bits: i64, lens: u8[:]) -> i64 {
+    let n = freqs.len;
+    assert(n <= 768 && lens.len >= n && max_bits >= 1 && max_bits <= 15);
+    for i in 0..n { lens[i] = 0; }
+
+    var active: i64 = 0;
+    var first_sym: i64 = -1;
+    var heap: u64[768] = [0; 768];
+    var hlen: i64 = 0;
+    for i in 0..n {
+        if freqs[i] > 0 {
+            active += 1;
+            if first_sym < 0 { first_sym = i; }
+            heap_push(heap[..], hlen, ((freqs[i] as u64) << 16) | (i as u64));
+        }
+    }
+    if active == 0 { return 0; }
+    assert(active <= (1 << (max_bits as! u64)));
+    if active == 1 {
+        lens[first_sym] = 1;
+        return 1;
+    }
+
+    // Standard Huffman merge: internal nodes indexed `n .. n + active - 2`.
+    var parent: i32[1536] = [-1; 1536];
+    var next_node = n;
+    while hlen > 1 {
+        let a = heap_pop(heap[..], hlen);
+        let b = heap_pop(heap[..], hlen);
+        let wa = a >> 16;
+        let wb = b >> 16;
+        let ia = (a & 0xFFFF) as i64;
+        let ib = (b & 0xFFFF) as i64;
+        let nid = next_node;
+        next_node += 1;
+        parent[ia] = nid as! i32;
+        parent[ib] = nid as! i32;
+        heap_push(heap[..], hlen, ((wa + wb) << 16) | (nid as u64));
+    }
+
+    // Walk up to root to get exact depths.
+    var max_seen: i64 = 0;
+    var sym_depth: i32[768] = [0; 768];
+    for i in 0..n {
+        if freqs[i] == 0 { continue; }
+        var d: i64 = 0;
+        var cur = i;
+        while parent[cur] >= 0 {
+            cur = parent[cur];
+            d += 1;
+        }
+        sym_depth[i] = d as! i32;
+        if d > max_seen { max_seen = d; }
+    }
+
+    if max_seen <= max_bits {
+        for i in 0..n { lens[i] = sym_depth[i] as! u8; }
+        return active;
+    }
+
+    // Clamp to `max_bits` and restore exact Kraft sum `1 << max_bits`.
+    var bl_count: i32[16] = [0; 16];
+    for i in 0..n {
+        if sym_depth[i] > 0 {
+            var d = sym_depth[i] as i64;
+            if d > max_bits { d = max_bits; }
+            sym_depth[i] = d as! i32;
+            bl_count[d] += 1;
+        }
+    }
+
+    let target: i64 = 1 << (max_bits as! u64);
+    var kraft: i64 = 0;
+    for b in 1..(max_bits + 1) {
+        kraft += (bl_count[b] as i64) << ((max_bits - b) as! u64);
+    }
+
+    // While oversubscribed (`kraft > target`), lengthen a symbol of length `< max_bits`.
+    while kraft > target {
+        var b = max_bits - 1;
+        while b >= 1 && bl_count[b] == 0 { b -= 1; }
+        if b < 1 { break; }
+        bl_count[b] -= 1;
+        bl_count[b + 1] += 1;
+        kraft -= 1 << ((max_bits - b - 1) as! u64);
+    }
+    // While undersubscribed (`kraft < target`), shorten the longest possible symbol.
+    while kraft < target {
+        var moved = false;
+        var b: i64 = 2;
+        while b <= max_bits {
+            let gain: i64 = 1 << ((max_bits - b) as! u64);
+            if bl_count[b] > 0 && kraft + gain <= target {
+                bl_count[b] -= 1;
+                bl_count[b - 1] += 1;
+                kraft += gain;
+                moved = true;
+                break;
+            }
+            b += 1;
+        }
+        if !moved { break; }
+    }
+
+    // Assign lengths from `bl_count` to symbols sorted by descending frequency.
+    var order: u16[768] = [0; 768];
+    var m: i64 = 0;
+    for i in 0..n {
+        if freqs[i] > 0 {
+            order[m] = i as! u16;
+            m += 1;
+        }
+    }
+    // Insertion sort by descending frequency (tiny K <= 704, fast on nearly-ordered hist).
+    for i in 1..m {
+        let key = order[i];
+        let kf = freqs[key as i64];
+        var j = i - 1;
+        while j >= 0 && freqs[order[j] as i64] < kf {
+            order[j + 1] = order[j];
+            j -= 1;
+        }
+        order[j + 1] = key;
+    }
+    var oi: i64 = 0;
+    for b in 1..(max_bits + 1) {
+        var c = bl_count[b] as i64;
+        while c > 0 && oi < m {
+            lens[order[oi] as i64] = b as! u8;
+            oi += 1;
+            c -= 1;
+        }
+    }
+    return active;
+}
+
+// Assigns canonical codes (`rev = false` for MSB-first, `rev = true` for LSB-first bit-reversed
+// codes used by Deflate & Brotli) from `lens[0..n]`.
+fn assign_canonical_codes(lens: const u8[:], max_bits: i64, rev: bool, codes: u16[:]) {
+    assert(max_bits >= 1 && max_bits <= 15 && codes.len >= lens.len);
+    var bl_count: u32[16] = [0; 16];
+    for i in 0..lens.len {
+        let l = lens[i] as i64;
+        if l > 0 && l <= max_bits { bl_count[l] += 1; }
+    }
+    var next_code: u32[16] = [0; 16];
+    var code: u32 = 0;
+    for b in 1..(max_bits + 1) {
+        code = (code + bl_count[b - 1]) << 1;
+        next_code[b] = code;
+    }
+    for i in 0..lens.len {
+        let l = lens[i] as i64;
+        if l > 0 && l <= max_bits {
+            let c = next_code[l];
+            next_code[l] = c + 1;
+            codes[i] = (if rev { rev_bits(c, l) } else { c }) as! u16;
+        } else {
+            codes[i] = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Shared `load_le64` + `ctz` LZ77 hash & match-length helpers
+// ---------------------------------------------------------------------------
+
+pure inline fn hash4(v: u32, shift: u32) -> i64 {
+    return (v * 0x1E35A7BD) >> shift;
+}
+
+// Returns length of matching prefix between `src[a..]` and `src[b..]` up to `max_len`.
+pure inline fn match_len_fast(src: const u8[:], a: i64, b: i64, max_len: i64) -> i64 {
+    var m: i64 = 0;
+    while m + 8 <= max_len {
+        let diff = load_le64(src, a + m) ^ load_le64(src, b + m);
+        if diff != 0 {
+            return m + (ctz(diff) >> 3);
+        }
+        m += 8;
+    }
+    while m < max_len && src[a + m] == src[b + m] {
+        m += 1;
+    }
+    return m;
+}

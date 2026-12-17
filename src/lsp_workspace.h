@@ -10,6 +10,9 @@ namespace goose {
 
 // In main.cpp.
 vector<string> StdlibDirs(const string &stdlibdir, const string &exe);
+void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
+                           map<string, string> *stale_fallback);
+void RunEditorChecks(Ast &ast, const Purity &purity, const vector<string> &stdlibdirs, const string &exe);
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
                   const string &exedir, const SourceProvider &sources);
 int RunOnCompilerStack(const function<int()> &fn);
@@ -37,6 +40,7 @@ struct Root {
     // The diagnostics the latest attempt gave each file it reached, by
     // URI, an empty list for one it found none in.
     map<string, vector<PublishedDiagnostic>> published;
+    map<string, string> last_good_inserts; // Last cached `#insert #run` text per site (prevents vanishing symbols mid-edit).
     bool dirty = true;
     bool analysiscurrent = false;
     chrono::steady_clock::time_point due;
@@ -50,6 +54,12 @@ struct Workspace {
     string exe;
     vector<string> stdlibdirs;
     map<string, Document> open;     // By PathKey.
+    struct DiskCacheEntry {
+        filesystem::file_time_type mtime;
+        uintmax_t size = 0;
+        string text;
+    };
+    unordered_map<string, DiskCacheEntry> diskcache;
     vector<unique_ptr<Root>> roots;
     // The commands the client runs itself, which code lenses may name: the
     // protocol has no way to ask, so its initialization options list them
@@ -234,8 +244,9 @@ struct Workspace {
     }
 
     // An incremental edit: the range (protocol positions) in `text` that
-    // `replacement` replaces. Clamped to the text, like OffsetOfPosition.
-    static string Splice(const string &text, const Json &range, const string &replacement) {
+    // `replacement` replaces. Mutates `text` in place (clamped like OffsetOfPosition)
+    // and returns true if the text actually changed.
+    static bool SpliceInPlace(string &text, const Json &range, const string &replacement) {
         TextIndex t;
         t.Index(text);
         auto pos = [&](const Json *p) {
@@ -245,8 +256,11 @@ struct Workspace {
         auto to = range.kind == Json::OBJECT ? pos(range.Get("end")) : text.size();
         from = min(from, text.size());
         to = min(max(to, from), text.size());
-        auto out = text;
-        return out.replace(from, to - from, replacement);
+        if (to - from == replacement.size() &&
+            string_view(text).substr(from, to - from) == replacement)
+            return false;
+        text.replace(from, to - from, replacement);
+        return true;
     }
 
     // Applies one didChange notification: every incremental edit (one with
@@ -262,14 +276,15 @@ struct Workspace {
         auto changed = false;
         for (auto &c : changes.arr) {
             if (c.kind != Json::OBJECT) continue;
-            string next;
-            if (auto r = c.Get("range"); r && r->kind == Json::OBJECT)
-                next = Splice(it->second.text, *r, JsonStr(c.Get("text")));
-            else
-                next = JsonStr(c.Get("text"));
-            if (next != it->second.text) {
-                it->second.text = std::move(next);
-                changed = true;
+            if (auto r = c.Get("range"); r && r->kind == Json::OBJECT) {
+                if (SpliceInPlace(it->second.text, *r, JsonStr(c.Get("text"))))
+                    changed = true;
+            } else {
+                auto next = JsonStr(c.Get("text"));
+                if (next != it->second.text) {
+                    it->second.text = std::move(next);
+                    changed = true;
+                }
             }
         }
         if (changed) Touch(key);
@@ -327,10 +342,37 @@ struct Workspace {
         while (auto next = FirstDue()) Analyze(*next, false);
     }
 
-    // The text of a file as the editor has it, else null for the disk's.
+    // The text of a file as the editor has it, else cached from disk when
+    // unchanged (mtime + size match), else null to let ParseProgram report
+    // missing files as usual.
     const string *TextOf(const string &path) {
-        auto it = open.find(PathKey(path));
-        return it == open.end() ? nullptr : &it->second.text;
+        auto key = PathKey(path);
+        if (auto it = open.find(key); it != open.end()) return &it->second.text;
+        std::error_code ec;
+        auto mt = filesystem::last_write_time(path, ec);
+        if (ec) {
+            diskcache.erase(key);
+            return nullptr;
+        }
+        auto sz = filesystem::file_size(path, ec);
+        if (ec) {
+            diskcache.erase(key);
+            return nullptr;
+        }
+        auto cit = diskcache.find(key);
+        if (cit != diskcache.end() && cit->second.mtime == mt && cit->second.size == sz)
+            return &cit->second.text;
+        string buf;
+        if (!LoadSource(path, buf)) {
+            diskcache.erase(key);
+            return nullptr;
+        }
+        if (diskcache.size() >= 512) diskcache.clear();
+        auto &e = diskcache[key];
+        e.mtime = mt;
+        e.size = sz;
+        e.text = std::move(buf);
+        return &e.text;
     }
 
     // One analysis of a root: the whole program as `check` sees it, from
@@ -352,6 +394,7 @@ struct Workspace {
                 // The parser and the checker go on past the errors they
                 // recover from, which the sink collects; the passes after
                 // the check want a program without any.
+                InstallEditorComptime(ast, stdlibdirs, exe, &r.last_good_inserts);
                 ParseProgram(ast, r.path, stdlibdirs, DirOf(exe), sources);
                 ResolveTypeNames(ast);
                 an->parsed = true;
@@ -366,15 +409,25 @@ struct Workspace {
                 TypeCheckProgram(ast, false, true);
                 an->Build();
                 if (!ast.errors.empty()) return 0;
-                auto hascheckfree = any_of(ast.fnspecs.begin(), ast.fnspecs.end(),
-                                           [](const FnSpec *sp) { return sp->body && sp->sf && sp->sf->checkfree; });
-                if (hascheckfree) {
-                    // At the level a run or build defaults to (DEFAULTOPTLEVEL),
-                    // so that the checkfree verdicts here are theirs.
-                    Optimizer opt(ast, DEFAULTOPTLEVEL);
-                    BCE bce(ast);
-                    bce.RunAll();
-                    if (!bce.checkfreefails.empty()) throw bce.CheckfreeError();
+                RunParCheck(ast);
+                if (!ast.errors.empty()) return 0;
+                Purity purity(ast);
+                purity.Run();
+                for (auto &[sp, _] : purity.impure)
+                    if (sp && sp->sf) an->impure_fns.insert(sp->sf);
+                for (auto f : ast.functions)
+                    if (f->isextern && !f->ispure) an->impure_fns.insert(f);
+                if (!ast.errors.empty()) return 0;
+                RunEditorChecks(ast, purity, stdlibdirs, exe);
+                if (!ast.errors.empty()) return 0;
+                // Only run Optimizer + BCE in the editor when a `checkfree` function exists,
+                // because BCE only emits diagnostics for `checkfree` verdicts (~3x faster edits).
+                auto has_checkfree = any_of(ast.fnspecs.begin(), ast.fnspecs.end(),
+                                            [](const FnSpec *sp) { return sp->body && sp->sf && sp->sf->checkfree; });
+                if (has_checkfree) {
+                    ast.SnapshotPreOptFnHashes();
+                    RunOptimizer(ast, DEFAULTOPTLEVEL);
+                    RunBcePass(ast, false);
                 }
                 return 0;
             });
@@ -393,6 +446,14 @@ struct Workspace {
         r.analysiscurrent = complete;
         r.files.clear();
         for (auto &[path, text] : ast.sources) r.files.insert(PathKey(path));
+        if (r.last_good_inserts.size() > 256) {
+            for (auto it = r.last_good_inserts.begin(); it != r.last_good_inserts.end(); ) {
+                auto hash = it->first.rfind('#');
+                string fkey = hash == string::npos ? it->first : PathKey(it->first.substr(0, hash));
+                if (!r.files.count(fkey)) it = r.last_good_inserts.erase(it);
+                else ++it;
+            }
+        }
         if (!an->indexed) an->IndexFiles();
         Publish(r, *an);
         if (an->parsed || !r.analysis) {

@@ -56,7 +56,8 @@ inline string GenericsText(const vector<GenericParam> &gs) {
 
 // A type's declaration as its header line.
 inline string DeclDetail(const SStruct *st) {
-    return cat(st->isroot ? "root " : "", "struct ", st->qname, GenericsText(st->generics));
+    return cat(st->issealed ? "sealed " : st->isroot ? "root " : st->issoa ? "soa " : "",
+               "struct ", st->qname, GenericsText(st->generics));
 }
 inline string DeclDetail(const SEnum *en) { return cat("enum ", en->qname, GenericsText(en->generics)); }
 inline string DeclDetail(const SAlias *al) { return cat("type ", al->qname, " = ", TypeText(al->type)); }
@@ -137,6 +138,7 @@ inline string FnHeader(const SFunction *sf) {
     if (sf->isexport) s += "export ";
     if (sf->isextern) s += "extern ";
     if (sf->trusted) s += "trusted ";
+    if (sf->ispure) s += "pure ";
     if (sf->checkfree && !sf->isnested) s += "checkfree ";
     if (sf->isinline) s += "inline ";
     if (sf->issimd) s += "simd ";
@@ -833,7 +835,8 @@ inline HoverText HoverIdent(const Located &loc, const Occurrence &occ) {
     if (occ.callee) {
         auto call = ResolvedCall(loc, occ);
         if (auto sf = CalleeOf(call)) return FnHover(sf);
-        if (call && call->builtin >= 0) return BuiltinCallHover(loc, occ, BuiltinByKind(call->builtin));
+        if (call && call->builtin >= 0 && !(BuiltinByKind(call->builtin).flags & BF_INTERNAL))
+            return BuiltinCallHover(loc, occ, BuiltinByKind(call->builtin));
         if (call && call->fvbody) {
             h.header = cat("function value ", id->name);
             return h;
@@ -889,7 +892,8 @@ inline HoverText HoverDot(const Located &loc, const Occurrence &occ) {
     if (occ.callee) {
         auto call = ResolvedCall(loc, occ);
         if (auto sf = CalleeOf(call)) return FnHover(sf);
-        if (call && call->builtin >= 0) return BuiltinCallHover(loc, occ, BuiltinByKind(call->builtin));
+        if (call && call->builtin >= 0 && !(BuiltinByKind(call->builtin).flags & BF_INTERNAL))
+            return BuiltinCallHover(loc, occ, BuiltinByKind(call->builtin));
         auto u = ResolveUfcs(loc, occ.start, d);
         if (u.builtin) return BuiltinHover(*u.builtin);
         if (!u.fns.empty()) return OverloadsHover(u.fns);
@@ -1035,6 +1039,12 @@ inline HoverText HoverOf(const Located &loc, const Occurrence &occ) {
                 });
                 if (c) type = Is<MatchExpr>(c)->arms[(size_t)occ.index].binder->type;
                 found = c;
+            } else if (Is<IsExpr>(occ.node)) {
+                for (auto &[vd, p] : an.defplaces)
+                    if (p.fileidx == loc.fi->fileidx && p.start == occ.start && vd->type) {
+                        type = vd->type;
+                        break;
+                    }
             } else if (auto fv = Is<FunVal>(occ.node)) {
                 if (auto it = an.fvbinders.find(fv); it != an.fvbinders.end()) {
                     vector<string> types;
@@ -1152,8 +1162,12 @@ inline Place DefinitionOf(const Located &loc, const Occurrence &occ) {
             if (auto g = ConstantNamed(an, id)) return PlaceOfVarDef(an, g);
             if (occ.callee)
                 if (auto call = ResolvedCall(loc, occ)) {
-                    auto sf = CalleeOf(call);
-                    return sf ? PlaceOfFn(an, sf) : Place {};
+                    if (call->builtin >= 0 && (BuiltinByKind(call->builtin).flags & BF_INTERNAL)) {
+                        // Fall through to LookupStruct for B_TUPLE_CTOR (`Kr(42)`).
+                    } else {
+                        auto sf = CalleeOf(call);
+                        return sf ? PlaceOfFn(an, sf) : Place {};
+                    }
                 }
             if (auto en = ast.LookupEnum(id->name, id->ns))
                 return PlaceOfName(an, en->line.fileidx, en->name, en->line);
@@ -1351,7 +1365,8 @@ inline bool WorkspaceSymbols(Workspace &ws, const Json &params, JsonOut &j) {
         for (auto sf : ast.functions)
             if (!sf->isnested) write(an, sf->name, sf->ns, SK_FUNCTION, PlaceOfFn(an, sf));
         for (auto st : ast.structs)
-            write(an, st->name, st->ns, SK_STRUCT, PlaceOfName(an, st->line.fileidx, st->name, st->line));
+            if (!st->isanon)
+                write(an, st->name, st->ns, SK_STRUCT, PlaceOfName(an, st->line.fileidx, st->name, st->line));
         for (auto en : ast.enums)
             write(an, en->name, en->ns, SK_ENUM, PlaceOfName(an, en->line.fileidx, en->name, en->line));
         for (auto al : ast.aliases)
@@ -1376,8 +1391,12 @@ enum SemanticType {
     ST_NAMESPACE, ST_TYPE, ST_STRUCT, ST_ENUM, ST_ENUMMEMBER, ST_TYPEPARAMETER, ST_PARAMETER,
     ST_VARIABLE, ST_PROPERTY, ST_FUNCTION, ST_METHOD
 };
-inline const char *const SEMANTIC_MODIFIERS[] = { "declaration", "readonly", "defaultLibrary" };
-enum SemanticModifier { SM_DECLARATION = 1, SM_READONLY = 2, SM_DEFAULTLIBRARY = 4 };
+inline const char *const SEMANTIC_MODIFIERS[] = {
+    "declaration", "readonly", "defaultLibrary", "modification"
+};
+enum SemanticModifier {
+    SM_DECLARATION = 1, SM_READONLY = 2, SM_DEFAULTLIBRARY = 4, SM_MODIFICATION = 8
+};
 
 // The token an occurrence is, or -1 for none.
 inline int SemanticTokenOf(const Located &loc, const Occurrence &occ, int &modifiers) {
@@ -1428,12 +1447,21 @@ inline int SemanticTokenOf(const Located &loc, const Occurrence &occ, int &modif
             }
             if (occ.callee) {
                 auto call = ResolvedCall(loc, occ);
+                if (call && call->builtin >= 0 && (BuiltinByKind(call->builtin).flags & BF_INTERNAL)) {
+                    if (ast.LookupStruct(id->name, id->ns)) return ST_STRUCT;
+                }
                 if (call && call->fvbody) return ST_VARIABLE;
                 auto b = LookupBuiltin(GlobalLeaf(id->name));
                 if ((call && call->builtin >= 0) ||
                     (!call && LocalFnsAt(an, *loc.fi, occ.start, id->name).empty() &&
-                     ast.LookupFunctions(id->name, id->ns).empty() && b && !(b->flags & BF_PROPERTY)))
+                     ast.LookupFunctions(id->name, id->ns).empty() && b && !(b->flags & BF_PROPERTY))) {
                     modifiers = SM_DEFAULTLIBRARY;
+                    auto bk = call && call->builtin >= 0 ? call->builtin : (int)b->kind;
+                    if (!Purity::BuiltinOk(bk)) modifiers |= SM_MODIFICATION;
+                } else if (call && call->spec && call->spec->sf &&
+                           an.impure_fns.count(call->spec->sf)) {
+                    modifiers |= SM_MODIFICATION;
+                }
                 return ST_FUNCTION;
             }
             if (ast.LookupEnum(id->name, id->ns)) return ST_ENUM;
@@ -1452,8 +1480,15 @@ inline int SemanticTokenOf(const Located &loc, const Occurrence &occ, int &modif
             }
             if (occ.callee) {
                 auto call = ResolvedCall(loc, occ);
-                if ((call && call->builtin >= 0) || (!call && ResolveUfcs(loc, occ.start, d).builtin))
+                auto ub = (!call || call->builtin < 0) ? ResolveUfcs(loc, occ.start, d).builtin : nullptr;
+                if ((call && call->builtin >= 0) || ub) {
                     modifiers = SM_DEFAULTLIBRARY;
+                    auto bk = call && call->builtin >= 0 ? call->builtin : (int)ub->kind;
+                    if (!Purity::BuiltinOk(bk)) modifiers |= SM_MODIFICATION;
+                } else if (call && call->spec && call->spec->sf &&
+                           an.impure_fns.count(call->spec->sf)) {
+                    modifiers |= SM_MODIFICATION;
+                }
                 return ST_METHOD;
             }
             if (ResolveDotProperty(an, d))
@@ -1762,7 +1797,8 @@ inline bool IsIdentifier(string_view s) {
 inline bool IsBuiltinUse(const Located &loc, const Occurrence &occ) {
     if (occ.kind == Occurrence::IDENT) {
         if (occ.callee)
-            if (auto call = ResolvedCall(loc, occ); call && call->builtin >= 0) return true;
+            if (auto call = ResolvedCall(loc, occ); call && call->builtin >= 0 &&
+                !(BuiltinByKind(call->builtin).flags & BF_INTERNAL)) return true;
         auto b = LookupBuiltin(GlobalLeaf(Is<Ident>(occ.node)->name));
         return b && !(b->flags & BF_PROPERTY);
     }
@@ -2197,6 +2233,24 @@ inline bool InlayHints(Workspace &ws, const Json &params, JsonOut &j) {
             }
         }
     }
+    // Cached Z3/spec verdict inlay badges (<1 ms CAS lookup, zero solver work on keystrokes;
+    // survives file rename/move, reformatting, local/param renames, and function moves).
+    if (an.ast && f.fileidx >= 0 && f.fileidx < (int)an.ast->sources.size()) {
+        map<int, string> cached_badges;
+        if (ast_hash::LoadCasVerdictBadges(*an.ast, f.fileidx, f.text.text, cached_badges)) {
+            auto max_lines = (int)f.text.Lines();
+            for (auto &[ln, badge] : cached_badges) {
+                if (ln >= 1 && ln <= max_lines && !badge.empty()) {
+                    auto lstart = f.text.OffsetOfPosition(ln - 1, 0);
+                    auto lend = f.text.text.find('\n', lstart);
+                    if (lend == string::npos) lend = f.text.text.size();
+                    if (lend > lstart && f.text.text[lend - 1] == '\r') lend--;
+                    if (lend >= from && lend <= to)
+                        WriteInlayHint(j, f.text, lend, cat("  ", badge), IH_TYPE, false);
+                }
+            }
+        }
+    }
     j.EndArray();
     return true;
 }
@@ -2350,7 +2404,7 @@ struct Completions {
 // file declares, "" for none.
 inline string_view NamespaceOfFile(const Ast &ast, int fileidx) {
     for (auto sf : ast.functions) if (sf->line.fileidx == fileidx && !sf->isnested) return sf->ns;
-    for (auto st : ast.structs) if (st->line.fileidx == fileidx) return st->ns;
+    for (auto st : ast.structs) if (st->line.fileidx == fileidx && !st->isanon) return st->ns;
     for (auto en : ast.enums) if (en->line.fileidx == fileidx) return en->ns;
     for (auto al : ast.aliases) if (al->line.fileidx == fileidx) return al->ns;
     for (auto g : ast.globals) if (g->line.fileidx == fileidx) return g->ns;
@@ -2429,6 +2483,16 @@ inline void ScopeCompletions(const Located &loc, size_t offset, Completions &out
                     out.Add(arm.pat.binder, CK_VARIABLE, 0, cat("match binding ", arm.pat.binder));
                 if (be >= 0) from = be;
             }
+        } else if (auto ie = Is<IfExpr>(n)) {
+            if (contains(ie->thenb)) {
+                const Node *cur = ie->cond;
+                while (auto bin = Is<Binary>(cur)) {
+                    if (bin->op != T_ANDAND) break;
+                    cur = bin->left;
+                }
+                if (auto ise = Is<IsExpr>(cur); ise && !ise->pat.binder.empty())
+                    out.Add(ise->pat.binder, CK_VARIABLE, 0, cat("pattern binding ", ise->pat.binder));
+            }
         } else if (auto fv = Is<FunVal>(n)) {
             if (contains(fv->body)) {
                 if (fv->params.empty()) out.Add("it", CK_VARIABLE, 0, "the block's parameter");
@@ -2450,7 +2514,7 @@ inline void ScopeCompletions(const Located &loc, size_t offset, Completions &out
     for (auto &[nsname, ns] : ast.namespaces)
         NamespaceCompletions(nsname, ns, !nsname.empty() && nsname != filens, out);
     for (auto &b : builtindefs)
-        if (!(b.flags & BF_PROPERTY))
+        if (!(b.flags & (BF_PROPERTY | BF_INTERNAL)))
             out.Add(b.name, CK_FUNCTION, 2, BuiltinCompletionDetail(b), BuiltinDocByKind(b.kind).doc);
     for (int t = T_IMPORT; t <= T_TF64; t++) {
         auto name = string_view(TName((TType)t));

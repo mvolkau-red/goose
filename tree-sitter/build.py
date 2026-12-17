@@ -96,7 +96,7 @@ def check_helix_queries(ts):
 def parse_repository(ts):
     """Parses every .goose file; returns the ones that should have parsed but did not."""
     files = sorted(p for p in ROOT.rglob("*.goose")
-                   if not any(part.startswith(".") or part.startswith("build") or part == "node_modules"
+                   if not any(part.startswith(".") or part.startswith("build") or part in ("node_modules", "comptime-generated")
                               for part in p.relative_to(ROOT).parts))
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
         f.write("\n".join(str(p) for p in files))

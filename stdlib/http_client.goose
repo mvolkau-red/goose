@@ -1,0 +1,1319 @@
+// Stage 37A-2: Hardened HTTP/1.1 & TLS 1.3 HTTPS/1.1 Client + Lean Resilience.
+// - `CancelCtx` (`MonoNs` deadlines & cooperative cancellation)
+// - Deterministic jittered exponential backoff + retry budget
+// - `@spec`-verified `CircuitBreaker` (Closed / Open / HalfOpen)
+// - `getaddrinfo` (`tcp::resolve`) TTL DNS cache (`DnsCache`)
+// - Default SSRF & DNS-rebinding defense (`secret::SafeExternalUrl` + `secret::validate_resolved_ip`
+//   on initial URL and every redirect target, connecting directly to validated IPs!)
+// - Hardened RFC 9110/9112 framing, non-blocking TLS 1.3 memory-BIO (truncation-safe),
+//   W3C `traceparent` injection, & OTLP/HTTP JSON trace exporter.
+import std;
+import time;
+import secret;
+import log;
+import spec;
+import trace_ir;
+import tcp;
+import tls_crypto;
+
+namespace http_client;
+
+// ============================================================================
+// 1. CancelCtx (MonoNs Deadlines & Cancellation)
+// ============================================================================
+
+const MAX_TIMEOUT_MS: i64 = 315360000000; // 10 years in ms (prevents i64 ns overflow)
+
+struct CancelCtx {
+    has_deadline: bool         = false,
+    deadline:     time::MonoNs = time::MonoNs { ns: 0 },
+    cancelled:    bool         = false,
+}
+
+pure fn cancel_none() -> CancelCtx {
+    return CancelCtx { has_deadline: false, deadline: time::MonoNs { ns: 0 }, cancelled: false };
+}
+
+pure fn cancel_with_timeout(now: time::MonoNs, timeout_ms: i64) -> CancelCtx {
+    let ms = if timeout_ms < 0 { 0 } else if timeout_ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { timeout_ms };
+    return CancelCtx { has_deadline: true, deadline: time::mono_add_ms(now, ms), cancelled: false };
+}
+
+fn cancel_now(c: CancelCtx&) {
+    c.cancelled = true;
+}
+
+pure fn is_cancelled(c: const CancelCtx&, now: time::MonoNs) -> bool {
+    if c.cancelled { return true; }
+    if c.has_deadline && time::mono_ge(now, c.deadline) { return true; }
+    return false;
+}
+
+pure fn remaining_ms(c: const CancelCtx&, now: time::MonoNs) -> i64 {
+    if c.cancelled { return 0; }
+    if !c.has_deadline { return 30000; }
+    let rem_ns = c.deadline.ns - now.ns;
+    if rem_ns <= 0 { return 0; }
+    let ms = rem_ns / time::NS_PER_MS;
+    return if ms > 0 { ms } else { 1 };
+}
+
+// ============================================================================
+// 2. Deterministic Jittered Backoff + Retry Budget
+// ============================================================================
+
+struct RetryPolicy {
+    max_attempts:   i64 = 3,
+    base_ms:        i64 = 50,
+    max_backoff_ms: i64 = 2000,
+    budget_tokens:  i64 = 10,
+    max_budget:     i64 = 20,
+    seed:           u64 = 0x9E3779B97F4A7C15,
+}
+
+pure fn retry_default() -> RetryPolicy { return RetryPolicy {}; }
+
+pure fn retry_can_attempt(p: const RetryPolicy&, attempt: i64) -> bool {
+    return attempt >= 0 && attempt < p.max_attempts;
+}
+
+pure fn splitmix64_next(x: u64) -> u64 {
+    var z = x + 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+// Full-jitter backoff in `[0, min(max_backoff_ms, base_ms * 2^attempt)]` (inclusive, overflow-safe).
+fn retry_backoff_ms(p: RetryPolicy&, attempt: i64) -> i64 {
+    let max_b = if p.max_backoff_ms <= 0 { 0 }
+                else if p.max_backoff_ms > 3600000 { 3600000 }
+                else { p.max_backoff_ms };
+    if max_b == 0 { return 0; }
+    let sh = if attempt < 0 { 0 } else if attempt > 16 { 16 } else { attempt };
+    var cap = if p.base_ms <= 0 { 1 } else if p.base_ms > max_b { max_b } else { p.base_ms };
+    var i: i64 = 0;
+    while i < sh && cap < max_b {
+        if cap > max_b / 2 { cap = max_b; break; }
+        cap *= 2;
+        i += 1;
+    }
+    p.seed = splitmix64_next(p.seed);
+    return (p.seed % ((cap + 1) as! u64)) as! i64;
+}
+
+fn retry_consume_budget(p: RetryPolicy&) -> bool {
+    if p.budget_tokens <= 0 { return false; }
+    p.budget_tokens -= 1;
+    return true;
+}
+
+fn retry_record_success(p: RetryPolicy&) {
+    if p.budget_tokens < p.max_budget { p.budget_tokens += 1; }
+}
+
+pure fn is_retryable_status(status: i64) -> bool {
+    return status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
+}
+
+// ============================================================================
+// 3. `@spec`-Verified CircuitBreaker (Closed / Open / HalfOpen)
+// ============================================================================
+
+enum CbState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+struct CircuitBreaker {
+    state:                CbState      = CbState.Closed,
+    failures:             i64          = 0,
+    fail_threshold:       i64          = 5,
+    open_until:           time::MonoNs = time::MonoNs { ns: 0 },
+    cooldown_ms:          i64          = 30000,
+    half_open_in_flight:  i64          = 0,
+    max_half_open_probes: i64          = 1,
+    half_open_successes:  i64          = 0,
+    success_threshold:    i64          = 2,
+}
+
+pure fn cb_init(fail_threshold: i64 = 5, cooldown_ms: i64 = 30000,
+                success_threshold: i64 = 2, max_half_open_probes: i64 = 1) -> CircuitBreaker {
+    let ft = if fail_threshold < 1 { 1 } else { fail_threshold };
+    let cm = if cooldown_ms < 1 { 1 } else if cooldown_ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { cooldown_ms };
+    let st = if success_threshold < 1 { 1 } else { success_threshold };
+    let mp = if max_half_open_probes < 1 { 1 } else { max_half_open_probes };
+    return CircuitBreaker {
+        state:                CbState.Closed,
+        failures:             0,
+        fail_threshold:       ft,
+        open_until:           time::MonoNs { ns: 0 },
+        cooldown_ms:          cm,
+        half_open_in_flight:  0,
+        max_half_open_probes: mp,
+        half_open_successes:  0,
+        success_threshold:    st,
+    };
+}
+
+fn cb_allow(cb: CircuitBreaker&, now: time::MonoNs) -> bool {
+    match cb.state {
+        .Closed => { return true; },
+        .Open => {
+            if time::mono_ge(now, cb.open_until) {
+                cb.state = CbState.HalfOpen;
+                cb.half_open_in_flight = 1;
+                cb.half_open_successes = 0;
+                return true;
+            }
+            return false;
+        },
+        .HalfOpen => {
+            if cb.half_open_in_flight < cb.max_half_open_probes {
+                cb.half_open_in_flight += 1;
+                return true;
+            }
+            return false;
+        },
+    }
+}
+
+// Releases a HalfOpen probe slot if the caller cancelled before observing a result.
+fn cb_release_probe(cb: CircuitBreaker&) {
+    if cb.state == CbState.HalfOpen && cb.half_open_in_flight > 0 {
+        cb.half_open_in_flight -= 1;
+    }
+}
+
+fn cb_record_success(cb: CircuitBreaker&) {
+    match cb.state {
+        .Closed => {
+            cb.failures = 0;
+        },
+        .Open => {},
+        .HalfOpen => {
+            if cb.half_open_in_flight <= 0 { return; }
+            cb.half_open_in_flight -= 1;
+            cb.half_open_successes += 1;
+            if cb.half_open_successes >= cb.success_threshold {
+                cb.state = CbState.Closed;
+                cb.failures = 0;
+                cb.half_open_in_flight = 0;
+                cb.half_open_successes = 0;
+            }
+        },
+    }
+}
+
+fn cb_record_failure(cb: CircuitBreaker&, now: time::MonoNs) {
+    match cb.state {
+        .Closed => {
+            cb.failures += 1;
+            if cb.failures >= cb.fail_threshold {
+                cb.state = CbState.Open;
+                cb.failures = 0;
+                cb.open_until = time::mono_add_ms(now, cb.cooldown_ms);
+                cb.half_open_in_flight = 0;
+                cb.half_open_successes = 0;
+            }
+        },
+        .Open => {
+            // Do not extend `open_until` on late failures from prior requests (prevents livelock).
+        },
+        .HalfOpen => {
+            if cb.half_open_in_flight <= 0 { return; }
+            cb.state = CbState.Open;
+            cb.failures = 0;
+            cb.open_until = time::mono_add_ms(now, cb.cooldown_ms);
+            cb.half_open_in_flight = 0;
+            cb.half_open_successes = 0;
+        },
+    }
+}
+
+// Formal `@spec` model matching `CircuitBreaker` transitions 1:1 (verified via `verify_circuit_breaker_spec`).
+struct CbSpecModel {
+    st:           i8 = 0, // 0=Closed, 1=Open, 2=HalfOpen
+    fails:        i8 = 0, // 0..1 (fail_threshold=2)
+    probes:       i8 = 0, // 0..1 (max_half_open_probes=1)
+    ho_ok:        i8 = 0, // 0..1 (success_threshold=2 -> closes on 2nd)
+    cooldown_due: i8 = 0, // 0=waiting, 1=expired
+    saw_open:     i8 = 0,
+    recovered:    i8 = 0,
+}
+
+fn ::spec_step(s: const http_client::CbSpecModel&, em: spec::Emitter<http_client::CbSpecModel>&) {
+    // 0: ClosedSuccess
+    if s.st == 0 {
+        var n = s;
+        n.fails = 0;
+        spec::emit(em, 0, n);
+    }
+    // 1: ClosedFail (fault)
+    if s.st == 0 {
+        var n = s;
+        n.fails += 1;
+        if n.fails >= 2 {
+            n.st = 1;
+            n.fails = 0;
+            n.probes = 0;
+            n.ho_ok = 0;
+            n.cooldown_due = 0;
+            n.saw_open = 1;
+        }
+        spec::emit(em, 1, n);
+    }
+    // 2: CooldownExpire
+    if s.st == 1 && s.cooldown_due == 0 {
+        var n = s;
+        n.cooldown_due = 1;
+        spec::emit(em, 2, n);
+    }
+    // 3: OpenToHalfOpenProbe
+    if s.st == 1 && s.cooldown_due == 1 {
+        var n = s;
+        n.st = 2;
+        n.probes = 1;
+        n.ho_ok = 0;
+        n.cooldown_due = 0;
+        spec::emit(em, 3, n);
+    }
+    // 4: HalfOpenAdmitProbe (bounded by max_half_open_probes=1)
+    if s.st == 2 && s.probes == 0 {
+        var n = s;
+        n.probes = 1;
+        spec::emit(em, 4, n);
+    }
+    // 5: HalfOpenSuccess
+    if s.st == 2 && s.probes > 0 {
+        var n = s;
+        n.probes -= 1;
+        if n.ho_ok + 1 >= 2 {
+            n.st = 0;
+            n.fails = 0;
+            n.ho_ok = 0;
+            if n.saw_open == 1 { n.recovered = 1; }
+        } else {
+            n.ho_ok += 1;
+        }
+        spec::emit(em, 5, n);
+    }
+    // 6: HalfOpenFail (fault)
+    if s.st == 2 && s.probes > 0 {
+        var n = s;
+        n.st = 1;
+        n.fails = 0;
+        n.probes = 0;
+        n.ho_ok = 0;
+        n.cooldown_due = 0;
+        n.saw_open = 1;
+        spec::emit(em, 6, n);
+    }
+    // 7: HalfOpenReleaseProbe (cancelled probe)
+    if s.st == 2 && s.probes > 0 {
+        var n = s;
+        n.probes -= 1;
+        spec::emit(em, 7, n);
+    }
+}
+
+pure fn ::spec_inv(s: const http_client::CbSpecModel&, idx: i64) -> bool {
+    if idx == 0 {
+        return s.st >= 0 && s.st <= 2 &&
+               !(s.st == 0 && (s.fails < 0 || s.fails >= 2 || s.probes != 0));
+    }
+    if idx == 1 {
+        return !(s.st == 1 && (s.fails != 0 || s.probes != 0 || s.ho_ok != 0)) &&
+               !(s.st == 2 && (s.probes < 0 || s.probes > 1 || s.ho_ok < 0 || s.ho_ok >= 2));
+    }
+    return true;
+}
+
+pure fn ::spec_wit(s: const http_client::CbSpecModel&, idx: i64) -> bool {
+    if idx == 0 { return s.st == 1 && s.saw_open == 1; }
+    if idx == 1 { return s.st == 0 && s.recovered == 1; }
+    return false;
+}
+
+pure fn ::spec_temp(s: const http_client::CbSpecModel&, idx: i64, is_q: bool) -> bool {
+    let _ = is_q;
+    if idx == 0 { return s.st == 0; }
+    return false;
+}
+
+fn verify_circuit_breaker_spec(rep: spec::VerifyReport&) {
+    let inits: CbSpecModel[1] = [CbSpecModel {}];
+    let acts: (const u8[:])[8] = [
+        "ClosedSuccess", "ClosedFail", "CooldownExpire",
+        "OpenToHalfOpenProbe", "HalfOpenAdmitProbe", "HalfOpenSuccess", "HalfOpenFail", "HalfOpenReleaseProbe",
+    ];
+    let invs: (const u8[:])[2] = ["ClosedBounds", "OpenAndHalfOpenProbeCap"];
+    let wits: (const u8[:])[2] = ["TripsOpenOnFailures", "PostFaultRecoveryToClosed"];
+    let temps: spec::TemporalDesc[1] = [
+        spec::TemporalDesc { name: "AlwaysCanRecoverToClosed", kind: spec::TEMP_RESETTABLE },
+    ];
+    spec::verify_exact(
+        inits[..], acts[..], invs[..], wits[..], temps[..],
+        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: true, progress_every: 0, .. },
+        rep,
+    );
+}
+
+// ============================================================================
+// 4. TTL DNS Cache over `tcp::resolve`
+// ============================================================================
+
+const DNS_CACHE_SLOTS: i64 = 64;
+
+struct DnsEntry {
+    valid:      bool         = false,
+    host_len:   i32          = 0,
+    host_buf:   u8[256]      = [0; 256],
+    ip_len:     i32          = 0,
+    ip_buf:     u8[512]      = [0; 512],
+    expires_at: time::MonoNs = time::MonoNs { ns: 0 },
+}
+
+struct DnsCache {
+    ttl_ms:  i64                    = 60000,
+    hits:    i64                    = 0,
+    misses:  i64                    = 0,
+    entries: DnsEntry[DNS_CACHE_SLOTS] = [DnsEntry {}; DNS_CACHE_SLOTS],
+}
+
+fn dns_cache_new(ttl_ms: i64 = 60000) -> DnsCache {
+    let ttl = if ttl_ms < 100 { 100 } else if ttl_ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { ttl_ms };
+    return DnsCache { ttl_ms: ttl };
+}
+
+pure fn fnv1a_host(s: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for b in s {
+        let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b };
+        h = (h ^ lo) * 1099511628211;
+    }
+    return h;
+}
+
+fn dns_resolve_cached(cache: DnsCache&, host: const u8[:], now: time::MonoNs, out_ips: u8[>..]&) -> bool {
+    out_ips.clear();
+    if host.len == 0 || host.len > 255 { return false; }
+    let h = fnv1a_host(host);
+    let slot = (h % (DNS_CACHE_SLOTS as! u64)) as! i64;
+    if cache.entries[slot].valid &&
+       time::mono_lt(now, cache.entries[slot].expires_at) &&
+       eq_ignore_ascii_case(cache.entries[slot].host_buf[..cache.entries[slot].host_len as i64], host) {
+        cache.hits += 1;
+        out_ips.append(cache.entries[slot].ip_buf[..cache.entries[slot].ip_len as i64]);
+        return out_ips.len > 0;
+    }
+    cache.misses += 1;
+    let ok = tcp::resolve(host, out_ips);
+    if ok && out_ips.len > 0 && out_ips.len <= 512 {
+        cache.entries[slot].valid = true;
+        cache.entries[slot].host_len = host.len as! i32;
+        for i in 0..host.len { cache.entries[slot].host_buf[i] = host[i]; }
+        cache.entries[slot].ip_len = out_ips.len as! i32;
+        for i in 0..out_ips.len { cache.entries[slot].ip_buf[i] = out_ips[i]; }
+        cache.entries[slot].expires_at = time::mono_add_ms(now, cache.ttl_ms);
+    }
+    return ok && out_ips.len > 0;
+}
+
+// ============================================================================
+// 5. HTTP/1.1 & TLS 1.3 HTTPS/1.1 Client (SSRF-Safe Redirects + W3C Trace)
+// ============================================================================
+
+struct Header {
+    name:  const u8[:] = "",
+    value: const u8[:] = "",
+}
+
+struct RequestOpts {
+    timeout_ms:         i64           = 15000,
+    max_redirects:      i64           = 5,
+    max_response_bytes: i64           = 16777216,
+    allow_local:        bool          = false, // false = SafeExternalUrl + validate_resolved_ip enforced!
+    verify_tls:         bool          = true,
+    min_tls13:          bool          = true,
+    ca_pem:             const u8[:]   = "",
+    client_cert_pem:    const u8[:]   = "",
+    client_key_pem:     const u8[:]   = "",
+    trace:              log::TraceCtx = log::TraceCtx {},
+}
+
+root struct Response {
+    ok:        bool    = false,
+    status:    i64     = 0,
+    err:       u8[>..] = [],
+    headers:   u8[>..] = [],
+    body:      u8[>..] = [],
+    final_url: u8[>..] = [],
+}
+
+// RFC 9110 §5.6.2 token characters (method names and header field names).
+pure fn is_http_token(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    for b in s {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+                 b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' ||
+                 b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' ||
+                 b == '`' || b == '|' || b == '~';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+// RFC 9110 §5.5 field-value validation (rejects CR/LF/NUL and CTLs except HTAB).
+pure fn is_valid_header_value(s: const u8[:]) -> bool {
+    for b in s {
+        if (b < 0x20 && b != '\t') || b == 0x7f { return false; }
+    }
+    return true;
+}
+
+pure fn has_bad_url_chars(s: const u8[:]) -> bool {
+    for b in s {
+        if b <= 0x20 || b >= 0x7f { return true; }
+    }
+    return false;
+}
+
+pure fn parse_port_str(s: const u8[:]) -> i64, bool {
+    if s.len == 0 || s.len > 5 || s[0] == '0' { return 0, false; }
+    var v: i64 = 0;
+    for b in s {
+        if b < '0' || b > '9' { return 0, false; }
+        v = v * 10 + (b - '0');
+    }
+    if v < 1 || v > 65535 { return 0, false; }
+    return v, true;
+}
+
+root struct ParsedUrl {
+    is_https: bool    = false,
+    host:     u8[>..] = [],
+    port:     i64     = 80,
+    path:     u8[>..] = [],
+}
+
+fn normalize_wire_path(raw_path: const u8[:], out_path: u8[>..]&) {
+    out_path.clear();
+    // Strip `#fragment` (RFC 9110 §7.1: never sent on the wire).
+    let hash_pos = find_byte(raw_path, '#');
+    let p = if hash_pos >= 0 { raw_path[..hash_pos] } else { raw_path };
+    if p.len == 0 {
+        out_path.push('/');
+    } else if p[0] == '?' {
+        out_path.push('/');
+        out_path.append(p);
+    } else {
+        out_path.append(p);
+    }
+}
+
+fn parse_url_any(url: const u8[:], allow_local: bool, out: ParsedUrl&, err: u8[>..]&) -> bool {
+    out.host.clear();
+    out.path.clear();
+    err.clear();
+    if has_bad_url_chars(url) || url.len < 8 {
+        err.append("invalid URL");
+        return false;
+    }
+    if !allow_local {
+        let su, ok = secret::parse_safe_external_url(url);
+        if !ok {
+            err.append("SSRF guard blocked URL (requires public https:// host)");
+            return false;
+        }
+        out.is_https = true;
+        let h = secret::url_host(su);
+        if h.len >= 2 && h[0] == '[' && h[h.len - 1] == ']' {
+            out.host.append(h[1..h.len - 1]);
+        } else {
+            out.host.append(h);
+        }
+        out.port = secret::url_port(su);
+        normalize_wire_path(secret::url_path(su), out.path);
+        return true;
+    }
+    var rest_off: i64 = 0;
+    if url.len >= 8 && eq_ignore_ascii_case(url[..8], "https://") {
+        out.is_https = true;
+        out.port = 443;
+        rest_off = 8;
+    } else if url.len >= 7 && eq_ignore_ascii_case(url[..7], "http://") {
+        out.is_https = false;
+        out.port = 80;
+        rest_off = 7;
+    } else {
+        err.append("unsupported URL scheme");
+        return false;
+    }
+    let rest = url[rest_off..];
+    var slash = rest.len;
+    for i in 0..rest.len {
+        if rest[i] == '/' || rest[i] == '?' || rest[i] == '#' { slash = i; break; }
+    }
+    let auth = rest[..slash];
+    if auth.len == 0 { err.append("empty host"); return false; }
+    for b in auth {
+        if b == '@' || b == '\\' { err.append("invalid authority"); return false; }
+    }
+    if auth[0] == '[' {
+        let rb = find_byte(auth, ']');
+        if rb < 2 { err.append("invalid IPv6 host"); return false; }
+        out.host.append(auth[1..rb]);
+        if rb + 1 < auth.len {
+            if auth[rb + 1] != ':' { err.append("invalid port separator"); return false; }
+            let p, pok = parse_port_str(auth[rb + 2..]);
+            if !pok { err.append("invalid port"); return false; }
+            out.port = p;
+        }
+    } else {
+        let col = find_byte(auth, ':');
+        if col >= 0 {
+            out.host.append(auth[..col]);
+            let p, pok = parse_port_str(auth[col + 1..]);
+            if !pok { err.append("invalid port"); return false; }
+            out.port = p;
+        } else {
+            out.host.append(auth);
+        }
+    }
+    if out.host.len == 0 { err.append("empty host"); return false; }
+    normalize_wire_path(if slash < rest.len { rest[slash..] } else { "" }, out.path);
+    return true;
+}
+
+pure fn trim_ows(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') { a += 1; }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') { b -= 1; }
+    return s[a..b];
+}
+
+// Case-insensitive header lookup over raw `\r\n`-delimited header block.
+fn get_header(raw_headers: const u8[:], want: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    var p: i64 = 0;
+    while p < raw_headers.len {
+        let rel_nl = find_byte(raw_headers[p..], '\n');
+        let e = if rel_nl >= 0 { p + rel_nl } else { raw_headers.len };
+        let line = trim_ows(raw_headers[p..e]);
+        p = if e < raw_headers.len { e + 1 } else { e };
+        let col = find_byte(line, ':');
+        if col > 0 && eq_ignore_ascii_case(trim_ows(line[..col]), want) {
+            out.append(trim_ows(line[col + 1..]));
+            return true;
+        }
+    }
+    return false;
+}
+
+fn find_header_end(buf: const u8[:]) -> i64 {
+    let pos = find(buf, "\r\n\r\n");
+    return if pos >= 0 { pos + 4 } else { -1 };
+}
+
+fn parse_dec_i64(s: const u8[:]) -> i64, bool {
+    let t = trim_ows(s);
+    if t.len == 0 || t.len > 18 { return 0, false; }
+    var v: i64 = 0;
+    for b in t {
+        if b < '0' || b > '9' { return 0, false; }
+        v = v * 10 + (b - '0');
+    }
+    return v, true;
+}
+
+// Decodes RFC 9112 §7.1 chunked transfer coding, requiring final CRLF after `0\r\n` + optional trailers.
+// Returns `(complete, ok)` — `complete == false && ok == true` means more bytes are needed.
+fn decode_chunked_status(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> bool, bool {
+    out.clear();
+    var p: i64 = 0;
+    loop {
+        let rel_crlf = find(raw[p..], "\r\n");
+        if rel_crlf < 0 { return false, true; }
+        let e = p + rel_crlf;
+        var sz_end = e;
+        let semi = find_byte(raw[p..e], ';');
+        if semi >= 0 { sz_end = p + semi; }
+        let sz_s = trim_ows(raw[p..sz_end]);
+        if sz_s.len == 0 || sz_s.len > 15 { return false, false; }
+        var sz: i64 = 0;
+        for b in sz_s {
+            var d: i64 = -1;
+            if b >= '0' && b <= '9' { d = b - '0'; }
+            else if b >= 'a' && b <= 'f' { d = b - 'a' + 10; }
+            else if b >= 'A' && b <= 'F' { d = b - 'A' + 10; }
+            else { return false, false; }
+            sz = (sz << 4) | d;
+        }
+        p = e + 2;
+        if sz == 0 {
+            // Skip optional trailer lines until the terminating empty line `\r\n`.
+            loop {
+                if p + 1 >= raw.len { return false, true; }
+                if raw[p] == '\r' && raw[p + 1] == '\n' { return true, true; }
+                let t_rel = find(raw[p..], "\r\n");
+                if t_rel < 0 { return false, true; }
+                p += t_rel + 2;
+            }
+        }
+        if sz > max_bytes || out.len > max_bytes - sz { return false, false; }
+        if p + sz + 2 > raw.len { return false, true; }
+        out.append(raw[p..p + sz]);
+        p += sz;
+        if raw[p] != '\r' || raw[p + 1] != '\n' { return false, false; }
+        p += 2;
+    }
+}
+
+struct FramingInfo {
+    valid:       bool = false,
+    bodyless:    bool = false,
+    is_chunked:  bool = false,
+    has_cl:      bool = false,
+    content_len: i64  = 0,
+    status:      i64  = 0,
+    hdr_end:     i64  = 0,
+    hdr_start:   i64  = 0,
+}
+
+// Parses status line + framing headers (skipping any 1xx interim responses).
+// Returns `(have_headers, info, err_msg)`.
+fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64,
+                            info: FramingInfo&, err: u8[>..]&) -> bool {
+    info = FramingInfo {};
+    err.clear();
+    var base: i64 = 0;
+    loop {
+        let rel_end = find_header_end(raw[base..]);
+        if rel_end < 0 { return false; }
+        let hend = base + rel_end;
+        let head = raw[base..hend - 4];
+        var nl: i64 = 0;
+        while nl < head.len && head[nl] != '\n' { nl += 1; }
+        let sline = trim_ows(head[..nl]);
+        if sline.len < 12 || !eq_ignore_ascii_case(sline[..5], "HTTP/") {
+            err.append("invalid HTTP status line");
+            return true;
+        }
+        let sp1 = find_byte(sline, ' ');
+        if sp1 < 0 || sp1 + 4 > sline.len {
+            err.append("missing HTTP status code");
+            return true;
+        }
+        // RFC 9112 §4: status-code is exactly 3 digits followed by SP or EOL.
+        if sp1 + 4 < sline.len && sline[sp1 + 4] != ' ' {
+            err.append("bad HTTP status code delimiter");
+            return true;
+        }
+        let sc, ok_sc = parse_dec_i64(sline[sp1 + 1..sp1 + 4]);
+        if !ok_sc || sc < 100 || sc > 599 {
+            err.append("bad HTTP status code");
+            return true;
+        }
+        // Skip 1xx interim responses (e.g. 100 Continue, 103 Early Hints) except 101.
+        if sc >= 100 && sc < 200 && sc != 101 {
+            base = hend;
+            continue;
+        }
+        let hblk = if nl + 1 < head.len { head[nl + 1..] } else { "" };
+        var has_cl = false;
+        var cl_val: i64 = 0;
+        var has_te = false;
+        var p: i64 = 0;
+        while p < hblk.len {
+            var e = p;
+            while e < hblk.len && hblk[e] != '\n' { e += 1; }
+            let line = trim_ows(hblk[p..e]);
+            p = if e < hblk.len { e + 1 } else { e };
+            let col = find_byte(line, ':');
+            if col <= 0 { continue; }
+            let hname = trim_ows(line[..col]);
+            let hval = trim_ows(line[col + 1..]);
+            if eq_ignore_ascii_case(hname, "content-length") {
+                let cv, ok_cv = parse_dec_i64(hval);
+                if !ok_cv || cv < 0 || cv > max_body {
+                    err.append("invalid or oversized Content-Length");
+                    return true;
+                }
+                if has_cl && cv != cl_val {
+                    err.append("conflicting duplicate Content-Length headers");
+                    return true;
+                }
+                has_cl = true;
+                cl_val = cv;
+            } else if eq_ignore_ascii_case(hname, "transfer-encoding") {
+                if has_te || !eq_ignore_ascii_case(hval, "chunked") {
+                    err.append("unsupported or duplicate Transfer-Encoding");
+                    return true;
+                }
+                has_te = true;
+            }
+        }
+        if has_te && has_cl {
+            err.append("ambiguous response with both Transfer-Encoding and Content-Length");
+            return true;
+        }
+        info.valid = true;
+        info.status = sc;
+        info.hdr_start = if nl + 1 < head.len { base + nl + 1 } else { hend - 4 };
+        info.hdr_end = hend;
+        info.bodyless = method == "HEAD" || sc == 204 || sc == 304 || (sc >= 100 && sc < 200);
+        info.is_chunked = has_te;
+        info.has_cl = has_cl;
+        info.content_len = cl_val;
+        return true;
+    }
+}
+
+// Incremental O(N) zero-allocation HTTP response framing tracker (no per-packet rescan or copy).
+struct RecvFraming {
+    headers_seen:   bool        = false,
+    fi:             FramingInfo = FramingInfo {},
+    chunk_pos:      i64         = 0, // offset inside `raw[fi.hdr_end..]`
+    chunk_body_len: i64         = 0,
+    in_trailers:    bool        = false,
+    complete:       bool        = false,
+}
+
+fn recv_framing_advance(st: RecvFraming&, raw: const u8[:], method: const u8[:], max_body: i64) -> bool {
+    if st.complete { return true; }
+    if !st.headers_seen {
+        var err: u8[>..] = [];
+        if !inspect_response_headers(raw, method, max_body, st.fi, err) { return false; }
+        st.headers_seen = true;
+        if !st.fi.valid || st.fi.bodyless {
+            st.complete = true;
+            return true;
+        }
+    }
+    let body = raw[st.fi.hdr_end..];
+    if st.fi.has_cl {
+        if body.len >= st.fi.content_len { st.complete = true; return true; }
+        return false;
+    }
+    if st.fi.is_chunked {
+        loop {
+            if st.in_trailers {
+                if st.chunk_pos + 1 >= body.len { return false; }
+                if body[st.chunk_pos] == '\r' && body[st.chunk_pos + 1] == '\n' {
+                    st.complete = true;
+                    return true;
+                }
+                var te = st.chunk_pos;
+                while te + 1 < body.len && !(body[te] == '\r' && body[te + 1] == '\n') { te += 1; }
+                if te + 1 >= body.len { return false; }
+                st.chunk_pos = te + 2;
+                continue;
+            }
+            var e = st.chunk_pos;
+            while e + 1 < body.len && !(body[e] == '\r' && body[e + 1] == '\n') { e += 1; }
+            if e + 1 >= body.len { return false; }
+            var sz_end = e;
+            let semi = find_byte(body[st.chunk_pos..e], ';');
+            if semi >= 0 { sz_end = st.chunk_pos + semi; }
+            let sz_s = trim_ows(body[st.chunk_pos..sz_end]);
+            if sz_s.len == 0 || sz_s.len > 15 { st.complete = true; return true; }
+            var sz: i64 = 0;
+            for b in sz_s {
+                var d: i64 = -1;
+                if b >= '0' && b <= '9' { d = b - '0'; }
+                else if b >= 'a' && b <= 'f' { d = b - 'a' + 10; }
+                else if b >= 'A' && b <= 'F' { d = b - 'A' + 10; }
+                else { st.complete = true; return true; }
+                sz = (sz << 4) | d;
+            }
+            let data_start = e + 2;
+            if sz == 0 {
+                st.chunk_pos = data_start;
+                st.in_trailers = true;
+                continue;
+            }
+            if sz > max_body || st.chunk_body_len > max_body - sz { st.complete = true; return true; }
+            if data_start + sz + 2 > body.len { return false; }
+            if body[data_start + sz] != '\r' || body[data_start + sz + 1] != '\n' { st.complete = true; return true; }
+            st.chunk_body_len += sz;
+            st.chunk_pos = data_start + sz + 2;
+        }
+    }
+    return false;
+}
+
+// Drains ALL queued ciphertext from TLS `wbio` to TCP (loops past 16 MiB drain cap).
+// Returns `(total_flushed, ok)`.
+fn tls_flush_out(sock: i64, conn: const tls_crypto::TlsConn&, timeout_ms: i64) -> i64, bool {
+    var total: i64 = 0;
+    var wire: u8[>..] = [];
+    loop {
+        wire.clear();
+        let n = tls_crypto::conn_drain_net(conn, wire);
+        if n < 0 { return total, false; }
+        if wire.len == 0 { return total, true; }
+        if !tcp::send(sock, wire[..], timeout_ms) { return total, false; }
+        total += wire.len;
+    }
+}
+
+fn now_mono() -> time::MonoNs {
+    let sc = time::system_clock();
+    return time::clock_mono(sc);
+}
+
+fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
+                  opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
+                  is_cross_origin_redir: bool, method_rewritten_get: bool, resp: Response&) {
+    resp.ok = false;
+    resp.status = 0;
+    resp.err.clear();
+    resp.headers.clear();
+    resp.body.clear();
+    resp.final_url.clear();
+    resp.final_url.append(url);
+
+    let max_body = if opts.max_response_bytes < 0 { 0 }
+                   else if opts.max_response_bytes > 1073741824 { 1073741824 }
+                   else { opts.max_response_bytes };
+    let max_wire = max_body + 65536;
+
+    let now0 = now_mono();
+    if is_cancelled(ctx, now0) { resp.err.append("cancelled or deadline exceeded"); return; }
+    if !is_http_token(method) { resp.err.append("invalid HTTP method"); return; }
+
+    var pu = ParsedUrl {};
+    if !parse_url_any(url, opts.allow_local, pu, resp.err) { return; }
+
+    // Validate & assemble HTTP/1.1 wire request BEFORE any DNS/network side effects!
+    var req: u8[>..] = [];
+    req.append(method);
+    req.push(' ');
+    req.append(pu.path[..]);
+    req.append(" HTTP/1.1\r\nHost: ");
+    let is_v6_host = find_byte(pu.host[..], ':') >= 0;
+    if is_v6_host { req.push('['); req.append(pu.host[..]); req.push(']'); }
+    else { req.append(pu.host[..]); }
+    let def_port = if pu.is_https { 443 } else { 80 };
+    if pu.port != def_port { req.push(':'); format(req, pu.port); }
+    req.append("\r\nConnection: close\r\nUser-Agent: gfork-http/1.0\r\n");
+
+    var has_traceparent = false;
+    for h in hdrs {
+        if !is_http_token(h.name) || !is_valid_header_value(h.value) {
+            resp.err.append("invalid header name or CR/LF/CTL in header value");
+            return;
+        }
+        if eq_ignore_ascii_case(h.name, "host") ||
+           eq_ignore_ascii_case(h.name, "connection") ||
+           eq_ignore_ascii_case(h.name, "transfer-encoding") ||
+           eq_ignore_ascii_case(h.name, "content-length") {
+            resp.err.append("caller cannot override framing header (Host/Connection/Transfer-Encoding/Content-Length)");
+            return;
+        }
+        if is_cross_origin_redir &&
+           (eq_ignore_ascii_case(h.name, "authorization") ||
+            eq_ignore_ascii_case(h.name, "proxy-authorization") ||
+            eq_ignore_ascii_case(h.name, "cookie")) {
+            continue;
+        }
+        if method_rewritten_get && eq_ignore_ascii_case(h.name, "content-type") {
+            continue;
+        }
+        if eq_ignore_ascii_case(h.name, "traceparent") { has_traceparent = true; }
+        req.append(h.name);
+        req.append(": ");
+        req.append(h.value);
+        req.append("\r\n");
+    }
+    if !has_traceparent && log::trace_valid(opts.trace) {
+        req.append("traceparent: ");
+        let _ = log::format_traceparent(req, opts.trace);
+        req.append("\r\n");
+    }
+    if body.len > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        req.append("Content-Length: ");
+        format(req, body.len);
+        req.append("\r\n");
+    }
+    req.append("\r\n");
+    req.append(body);
+
+    // Resolve DNS through TTL cache and validate EVERY resolved IP BEFORE connect() (defeats DNS rebinding!).
+    var ips_buf: u8[>..] = [];
+    if !dns_resolve_cached(cache, pu.host[..], now0, ips_buf) {
+        resp.err.append("DNS resolution failed");
+        return;
+    }
+    var ip_count: i64 = 0;
+    var ip_p: i64 = 0;
+    while ip_p < ips_buf.len {
+        let rel = find_byte(ips_buf[ip_p..], '\n');
+        let e = if rel < 0 { ips_buf.len } else { ip_p + rel };
+        let cand = ips_buf[ip_p..e];
+        ip_p = if e < ips_buf.len { e + 1 } else { e };
+        if cand.len == 0 { continue; }
+        if !opts.allow_local && !secret::validate_resolved_ip(cand) {
+            resp.err.append("SSRF guard blocked resolved private/non-public IP");
+            return;
+        }
+        ip_count += 1;
+    }
+    if ip_count == 0 { resp.err.append("no usable resolved IP"); return; }
+
+    var sock: i64 = 0;
+    var ok_conn = false;
+    var cp: i64 = 0;
+    while cp < ips_buf.len {
+        let rel = find_byte(ips_buf[cp..], '\n');
+        let e = if rel < 0 { ips_buf.len } else { cp + rel };
+        let cand = ips_buf[cp..e];
+        cp = if e < ips_buf.len { e + 1 } else { e };
+        if cand.len == 0 { continue; }
+        let rem0 = remaining_ms(ctx, now_mono());
+        if rem0 <= 0 { resp.err.append("deadline exceeded before connect"); return; }
+        let s_try, ok_try = tcp::connect(cand, pu.port, rem0);
+        if ok_try {
+            sock = s_try;
+            ok_conn = true;
+            break;
+        }
+    }
+    if !ok_conn { resp.err.append("TCP connect failed"); return; }
+    defer { let _ = tcp::close(sock); }
+
+    var raw_resp: u8[>..] = [];
+    var rframe = RecvFraming {};
+    var tls_premature_eof = false;
+    if !pu.is_https {
+        let rem1 = remaining_ms(ctx, now_mono());
+        if rem1 <= 0 || !tcp::send(sock, req[..], rem1) {
+            resp.err.append("HTTP send failed");
+            return;
+        }
+        loop {
+            if recv_framing_advance(rframe, raw_resp[..], method, max_body) { break; }
+            let rem = remaining_ms(ctx, now_mono());
+            if rem <= 0 { resp.err.append("HTTP read deadline exceeded"); return; }
+            let n = tcp::recv(sock, raw_resp, rem);
+            if n == 0 { break; }
+            if n < 0 { resp.err.append("HTTP recv failed"); return; }
+            if raw_resp.len > max_wire {
+                resp.err.append("response exceeded max_response_bytes");
+                return;
+            }
+        }
+    } else {
+        if tls_crypto::available() == 0 { resp.err.append("TLS library unavailable"); return; }
+        let tctx, ok_ctx = tls_crypto::ctx_client(opts.verify_tls, opts.min_tls13,
+                                                  opts.ca_pem, opts.client_cert_pem, opts.client_key_pem);
+        defer tls_crypto::ctx_close(tctx);
+        if !ok_ctx { resp.err.append("TLS client context init failed"); return; }
+        let tconn, ok_tc = tls_crypto::conn_client(tctx, pu.host[..], "\x08http/1.1");
+        defer tls_crypto::conn_close(tconn);
+        if !ok_tc { resp.err.append("TLS connection init failed"); return; }
+
+        // TLS 1.3 non-blocking memory-BIO handshake loop.
+        var rx_tmp: u8[>..] = [];
+        loop {
+            let rem = remaining_ms(ctx, now_mono());
+            if rem <= 0 { resp.err.append("TLS handshake deadline exceeded"); return; }
+            let hr = tls_crypto::conn_handshake(tconn);
+            let _, fok = tls_flush_out(sock, tconn, rem);
+            if !fok { resp.err.append("TLS handshake send failed"); return; }
+            if hr == 1 { break; }
+            if hr < 0 { resp.err.append("TLS handshake failed"); return; }
+            rx_tmp.clear();
+            let n = tcp::recv(sock, rx_tmp, rem);
+            if n <= 0 { resp.err.append("TLS handshake peer EOF/error"); return; }
+            if tls_crypto::conn_feed_net(tconn, rx_tmp[..]) < 0 {
+                resp.err.append("TLS feed_net failed");
+                return;
+            }
+        }
+
+        // Write HTTP request over TLS (handles `WANT_READ`/`WANT_WRITE` `-2` & >16 MiB flush loops).
+        var sent: i64 = 0;
+        while sent < req.len {
+            let rem = remaining_ms(ctx, now_mono());
+            if rem <= 0 { resp.err.append("TLS write deadline exceeded"); return; }
+            let w = tls_crypto::conn_write_app(tconn, req[sent..]);
+            let flushed, fok = tls_flush_out(sock, tconn, rem);
+            if !fok { resp.err.append("TLS cipher send failed"); return; }
+            if w > 0 {
+                sent += w;
+                continue;
+            }
+            if w == -2 {
+                if flushed > 0 { continue; }
+                rx_tmp.clear();
+                let n = tcp::recv(sock, rx_tmp, rem);
+                if n <= 0 { resp.err.append("TLS peer closed during write"); return; }
+                if tls_crypto::conn_feed_net(tconn, rx_tmp[..]) < 0 {
+                    resp.err.append("TLS feed_net failed during write");
+                    return;
+                }
+                continue;
+            }
+            resp.err.append("TLS write_app failed");
+            return;
+        }
+
+        // Read HTTP response over TLS until complete frame or genuine TLS `close_notify` (`r == 0`).
+        loop {
+            if recv_framing_advance(rframe, raw_resp[..], method, max_body) { break; }
+            let rem = remaining_ms(ctx, now_mono());
+            if rem <= 0 { resp.err.append("TLS read deadline exceeded"); return; }
+            let r = tls_crypto::conn_read_app(tconn, raw_resp, 65536);
+            if r > 0 {
+                if raw_resp.len > max_wire {
+                    resp.err.append("response exceeded max_response_bytes");
+                    return;
+                }
+                continue;
+            }
+            if r == 0 { break; } // Authenticated TLS close_notify.
+            if r == -2 {
+                let flushed, fok = tls_flush_out(sock, tconn, rem);
+                if !fok { resp.err.append("TLS flush failed during read"); return; }
+                if flushed > 0 { continue; }
+                rx_tmp.clear();
+                let n = tcp::recv(sock, rx_tmp, rem);
+                if n == 0 {
+                    tls_premature_eof = true;
+                    break;
+                }
+                if n < 0 { resp.err.append("TLS recv failed"); return; }
+                if tls_crypto::conn_feed_net(tconn, rx_tmp[..]) < 0 {
+                    resp.err.append("TLS feed_net failed");
+                    return;
+                }
+                continue;
+            }
+            resp.err.append("TLS read_app error");
+            return;
+        }
+        let _ = tls_crypto::conn_shutdown(tconn);
+        let rem_sd = remaining_ms(ctx, now_mono());
+        if rem_sd > 0 {
+            let _, _ = tls_flush_out(sock, tconn, if rem_sd < 200 { rem_sd } else { 200 });
+        }
+    }
+
+    var fi = FramingInfo {};
+    var ferr: u8[>..] = [];
+    if !inspect_response_headers(raw_resp[..], method, max_body, fi, ferr) {
+        resp.err.append("malformed HTTP response (missing CRLFCRLF)");
+        return;
+    }
+    if !fi.valid {
+        resp.err.append(ferr[..]);
+        return;
+    }
+    resp.status = fi.status;
+    if fi.hdr_start < fi.hdr_end - 4 {
+        resp.headers.append(raw_resp[fi.hdr_start..fi.hdr_end - 4]);
+    }
+    if fi.bodyless {
+        resp.ok = true;
+        return;
+    }
+
+    let raw_body = raw_resp[fi.hdr_end..];
+    if fi.is_chunked {
+        let done, ok_ch = decode_chunked_status(raw_body, max_body, resp.body);
+        if !ok_ch || !done {
+            resp.err.append("malformed or incomplete chunked response body");
+            return;
+        }
+    } else if fi.has_cl {
+        if raw_body.len < fi.content_len {
+            resp.err.append("truncated HTTP response body");
+            return;
+        }
+        resp.body.append(raw_body[..fi.content_len]);
+    } else {
+        // Close-delimited body: under TLS, require authenticated close_notify to defeat truncation attacks!
+        if tls_premature_eof {
+            resp.err.append("TLS truncation: premature TCP EOF without close_notify");
+            return;
+        }
+        if raw_body.len > max_body {
+            resp.err.append("response body exceeded max_response_bytes");
+            return;
+        }
+        resp.body.append(raw_body);
+    }
+    resp.ok = true;
+}
+
+fn append_origin(pu: const ParsedUrl&, out: u8[>..]&) {
+    out.append(if pu.is_https { "https://" } else { "http://" });
+    if find_byte(pu.host[..], ':') >= 0 {
+        out.push('[');
+        out.append(pu.host[..]);
+        out.push(']');
+    } else {
+        out.append(pu.host[..]);
+    }
+    out.push(':');
+    format(out, pu.port);
+}
+
+// Detects RFC 3986 §3.1 URI scheme prefix `ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`
+// appearing before any `/`, `?`, or `#` delimiter.
+pure fn has_uri_scheme(loc: const u8[:]) -> bool {
+    if loc.len < 2 { return false; }
+    let c0 = loc[0];
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false; }
+    for i in 1..loc.len {
+        let c = loc[i];
+        if c == ':' { return true; }
+        if c == '/' || c == '?' || c == '#' { return false; }
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+        if !ok { return false; }
+    }
+    return false;
+}
+
+// RFC 3986 redirect target resolution supporting absolute/explicit schemes (passed verbatim so
+// `parse_url_any` fails closed on non-HTTP(S) schemes like `file:`/`ftp:`/`gopher:`),
+// `//scheme-relative`, `/root-relative`, `?query-relative`, `#fragment-only`, and relative paths.
+fn resolve_redirect_url(cur_pu: const ParsedUrl&, loc: const u8[:], out: u8[>..]&) {
+    out.clear();
+    if loc.len == 0 { return; }
+    if has_uri_scheme(loc) {
+        out.append(loc);
+        return;
+    }
+    if loc.len >= 2 && loc[0] == '/' && loc[1] == '/' {
+        out.append(if cur_pu.is_https { "https:" } else { "http:" });
+        out.append(loc);
+        return;
+    }
+    append_origin(cur_pu, out);
+    if loc[0] == '/' {
+        out.append(loc);
+    } else if loc[0] == '#' {
+        out.append(cur_pu.path[..]);
+        out.append(loc);
+    } else if loc[0] == '?' {
+        let qpos = find_byte(cur_pu.path[..], '?');
+        let base_p = if qpos >= 0 { cur_pu.path[..qpos] } else { cur_pu.path[..] };
+        out.append(base_p);
+        out.append(loc);
+    } else {
+        // Relative path against directory of current path.
+        let qpos = find_byte(cur_pu.path[..], '?');
+        let base_p = if qpos >= 0 { cur_pu.path[..qpos] } else { cur_pu.path[..] };
+        var last_sl: i64 = -1;
+        for i in 0..base_p.len {
+            if base_p[i] == '/' { last_sl = i; }
+        }
+        if last_sl >= 0 { out.append(base_p[..last_sl + 1]); } else { out.push('/'); }
+        out.append(loc);
+    }
+}
+
+// High-level HTTP/HTTPS request with SSRF-safe, downgrade-safe redirect following.
+fn request(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
+           opts: const RequestOpts&, cache: DnsCache&, resp: Response&) {
+    let ctx = cancel_with_timeout(now_mono(), opts.timeout_ms);
+    request_ctx(method, url, hdrs, body, opts, ctx, cache, resp);
+}
+
+fn request_ctx(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
+               opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&, resp: Response&) {
+    var cur_url: u8[>..] = [];
+    cur_url.append(url);
+    var cur_method: u8[>..] = [];
+    cur_method.append(method);
+    var cur_body: u8[>..] = [];
+    cur_body.append(body);
+    var orig_pu = ParsedUrl {};
+    var orig_err: u8[>..] = [];
+    let have_orig = parse_url_any(url, opts.allow_local, orig_pu, orig_err);
+    var cross_origin = false;
+    var method_rewritten_get = false;
+
+    var hops: i64 = 0;
+    loop {
+        send_http_once(cur_method[..], cur_url[..], hdrs, cur_body[..], opts, ctx, cache,
+                       cross_origin, method_rewritten_get, resp);
+        if !resp.ok { return; }
+        let is_redir = resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+                       resp.status == 307 || resp.status == 308;
+        if !is_redir { return; }
+        var loc: u8[>..] = [];
+        if !get_header(resp.headers[..], "location", loc) || loc.len == 0 { return; }
+        if hops >= opts.max_redirects {
+            resp.ok = false;
+            resp.err.clear();
+            resp.err.append("too many redirects");
+            return;
+        }
+        var cur_pu = ParsedUrl {};
+        var cur_err: u8[>..] = [];
+        if !parse_url_any(cur_url[..], opts.allow_local, cur_pu, cur_err) {
+            resp.ok = false;
+            resp.err.clear();
+            resp.err.append(cur_err[..]);
+            return;
+        }
+        var next_url: u8[>..] = [];
+        resolve_redirect_url(cur_pu, loc[..], next_url);
+        var npu = ParsedUrl {};
+        var nerr: u8[>..] = [];
+        if !parse_url_any(next_url[..], opts.allow_local, npu, nerr) {
+            resp.ok = false;
+            resp.err.clear();
+            resp.err.append(nerr[..]);
+            return;
+        }
+        // Always refuse `https:// -> http://` downgrade redirects (even in `allow_local` mode).
+        if cur_pu.is_https && !npu.is_https {
+            resp.ok = false;
+            resp.err.clear();
+            resp.err.append("blocked HTTPS to HTTP downgrade redirect");
+            return;
+        }
+        if have_orig &&
+           (npu.is_https != orig_pu.is_https || npu.port != orig_pu.port ||
+            !eq_ignore_ascii_case(npu.host[..], orig_pu.host[..])) {
+            cross_origin = true;
+        }
+        // Method & body rewrite per RFC 9110 §15.4 + cross-origin body-leak guard.
+        if resp.status == 303 && cur_method[..] != "GET" && cur_method[..] != "HEAD" {
+            cur_method.clear();
+            cur_method.append("GET");
+            cur_body.clear();
+            method_rewritten_get = true;
+        } else if (resp.status == 301 || resp.status == 302) && cur_method[..] == "POST" {
+            cur_method.clear();
+            cur_method.append("GET");
+            cur_body.clear();
+            method_rewritten_get = true;
+        } else if cross_origin && cur_body.len > 0 {
+            resp.ok = false;
+            resp.err.clear();
+            resp.err.append("refusing cross-origin body redirect");
+            return;
+        }
+        cur_url.clear();
+        cur_url.append(next_url[..]);
+        hops += 1;
+    }
+}
+
+// Convenience OTLP/HTTP JSON trace exporter (`POST /v1/traces`).
+fn post_otlp_traces(endpoint_url: const u8[:], service_name: const u8[:], tlog: const trace_ir::TraceLog&,
+                    opts: const RequestOpts&, cache: DnsCache&, resp: Response&) {
+    var payload: u8[>..] = [];
+    trace_ir::emit_otlp_json(tlog, service_name, payload);
+    let hdrs: Header[1] = [Header { name: "Content-Type", value: "application/json" }];
+    request("POST", endpoint_url, hdrs[..], payload[..], opts, cache, resp);
+}

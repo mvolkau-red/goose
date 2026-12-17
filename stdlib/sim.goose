@@ -1,0 +1,452 @@
+// Deterministic simulation & VOPR harness for `goose sim` (Phases 19 + 33C).
+//
+// Provides:
+//   - Seeded SplitMix64 PRNG (via `std::rng`; reads GOOSE_SIM_SEED / GOOSE_SIM_STEPS / GOOSE_SIM_TRACE /
+//     GOOSE_SIM_CHECK_COV / GOOSE_SIM_SCHEDULE / GOOSE_SIM_EXPLORE_OUT / GOOSE_SIM_HASH_OUT / GOOSE_SIM_BUGGIFY)
+//   - Virtual monotonic clock + deterministic min-heap event scheduler (`std::heap_push`/`heap_pop`)
+//   - Swarm testing fault-subset bitmasks (`sim::swarm_init`, `sim::swarm`, `sim::swarm_enabled`)
+//   - Named BUGGIFY fault sites (`sim::fault`, constant `false` in `--release` via `BUILD_RELEASE`)
+//   - Systematic schedule-tree branching & choice-vector replay (`sim::choose`)
+//   - V4 check fire counters, Stateright-style `sometimes` reachability, liveness monitors, & `--check-coverage`
+//   - Deterministic state-hash export (`--verify-determinism`) & generic counterexample shrinkers (`sim::shrink_*`)
+//   - JSONL trace recorder for TLA+ trace validation (`--verify-tla`)
+
+import std;
+import os;
+
+namespace sim;
+
+struct SimEvent {
+    at_ms:   i64,
+    seq:     i64,
+    actor:   i64,
+    kind:    i64,
+    payload: i64,
+}
+
+const PROBE_CHECK: u8 = 0;
+const PROBE_SOME:  u8 = 1;
+const PROBE_MON:   u8 = 2;
+const PROBE_FAULT: u8 = 3;
+
+root struct Sim {
+    seed:           u64           = 1,
+    prng:           rng           = rng { s: 1 },
+    now_ms:         i64           = 0,
+    steps:          i64           = 0,
+    max_steps:      i64           = 1000,
+    fault_rate_ppm: i64           = 0,
+    next_seq:       i64           = 0,
+    swarm_mask:     u64           = 0xffffffffffffffff,
+    swarm_bits:     i64           = 64,
+    buggify_on:     bool          = true,
+    check_cov:      bool          = false,
+    state_hash:     u64           = 0xcbf29ce484222325,
+    trace_path:     u8[>..]       = [],
+    trace_buf:      u8[>..]       = [],
+    hash_out_path:  u8[>..]       = [],
+    explore_path:   u8[>..]       = [],
+    sched_choices:  i64[>..]      = [],
+    sched_pos:      i64           = 0,
+    sched_taken:    i64[>..]      = [],
+    sched_arity:    i64[>..]      = [],
+    events:         SimEvent[>..] = [],
+    // Unified named probe table (V4 check fires, `sometimes` hits, liveness monitors, BUGGIFY fault fires).
+    probe_bytes:   u8[>..]   = [],
+    probe_off:     i64[>..]  = [],
+    probe_len:     i64[>..]  = [],
+    probe_kind:    u8[>..]   = [],
+    probe_val:     i64[>..]  = [], // fires / hits / deadline_ms
+    probe_pending: bool[>..] = [],
+}
+
+pure fn ev_before(a: SimEvent, b: SimEvent) -> bool {
+    a.at_ms < b.at_ms || (a.at_ms == b.at_ms && a.seq < b.seq)
+}
+
+pure fn fnv1a_bytes(s: const u8[:]) -> u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for c in s {
+        h ^= c;
+        h *= 0x100000001b3;
+    }
+    return h;
+}
+
+fn parse_schedule_csv(raw: const u8[:], out: i64[>..]&) -> bool {
+    out.clear();
+    let s = trim(raw);
+    if s.len == 0 { return true; }
+    var ok_all = true;
+    each_split(s, ',') { tok =>
+        let t = trim(tok);
+        if t.len == 0 {
+            ok_all = false;
+        } else {
+            let v, ok = parse_int(t);
+            if !ok || v < 0 { ok_all = false; }
+            else { out.push(v); }
+        }
+    };
+    if !ok_all { out.clear(); }
+    return ok_all;
+}
+
+fn init_seed(s: Sim&, seed: u64, max_steps: i64) {
+    s.seed = seed;
+    s.prng.s = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed };
+    s.now_ms = 0;
+    s.steps = 0;
+    s.max_steps = max_steps;
+    s.fault_rate_ppm = 0;
+    s.next_seq = 0;
+    s.swarm_mask = 0xffffffffffffffff;
+    s.swarm_bits = 64;
+    s.buggify_on = true;
+    s.check_cov = false;
+    s.state_hash = hash_combine(0xcbf29ce484222325, hash_mix(seed));
+    s.trace_path.clear();
+    s.trace_buf.clear();
+    s.hash_out_path.clear();
+    s.explore_path.clear();
+    s.sched_choices.clear();
+    s.sched_pos = 0;
+    s.sched_taken.clear();
+    s.sched_arity.clear();
+    s.events.clear();
+    s.probe_bytes.clear();
+    s.probe_off.clear();
+    s.probe_len.clear();
+    s.probe_kind.clear();
+    s.probe_val.clear();
+    s.probe_pending.clear();
+}
+
+// Initialize from `goose sim` environment variables.
+fn init(s: Sim&) {
+    var buf:  u8[>..] = [];
+    var seed: u64     = 1;
+    if env("GOOSE_SIM_SEED", buf) {
+        let v, ok = parse_uint(buf);
+        if ok { seed = v; }
+    }
+    buf.clear();
+    var max_steps: i64 = 1000;
+    if env("GOOSE_SIM_STEPS", buf) {
+        let v, ok = parse_int(buf);
+        if ok { max_steps = v; }
+    }
+    init_seed(s, seed, max_steps);
+    buf.clear();
+    if env("GOOSE_SIM_TRACE", buf) { s.trace_path.append(buf); }
+    buf.clear();
+    if env("GOOSE_SIM_CHECK_COV", buf) && buf.len > 0 && buf[0] != '0' { s.check_cov = true; }
+    buf.clear();
+    if env("GOOSE_SIM_BUGGIFY", buf) && buf.len > 0 && buf[0] == '0' { s.buggify_on = false; }
+    buf.clear();
+    if env("GOOSE_SIM_HASH_OUT", buf) { s.hash_out_path.append(buf); }
+    buf.clear();
+    if env("GOOSE_SIM_EXPLORE_OUT", buf) { s.explore_path.append(buf); }
+    buf.clear();
+    if env("GOOSE_SIM_SCHEDULE", buf) {
+        if !parse_schedule_csv(buf[..], s.sched_choices) {
+            print("invalid GOOSE_SIM_SCHEDULE: ", buf[..]);
+            abort("invalid GOOSE_SIM_SCHEDULE");
+        }
+    }
+}
+
+fn next_u64(s: Sim&) -> u64 { return rand_u64(s.prng); }
+
+fn next_range(s: Sim&, lo: i64, hi: i64) -> i64 {
+    assert(hi > lo);
+    return rand_range(s.prng, lo, hi - lo);
+}
+
+fn record_hash(s: Sim&, val: u64) {
+    s.state_hash = hash_combine(s.state_hash, hash_mix(val));
+}
+
+// ---- Swarm Testing (FoundationDB / TigerBeetle fault-subset masks) ----
+
+// Deterministically pick a non-empty random subset of `n_fault_kinds` (1..64) fault classes.
+fn swarm_init(s: Sim&, n_fault_kinds: i64) -> u64 {
+    assert(n_fault_kinds >= 1 && n_fault_kinds <= 64);
+    let full: u64 = if n_fault_kinds == 64 { 0xffffffffffffffff } else { ((1 as u64) << (n_fault_kinds as u64)) - 1 };
+    var mask = rand_u64(s.prng) & full;
+    if mask == 0 {
+        let bit = rand_range(s.prng, 0, n_fault_kinds) as u64;
+        mask = (1 as u64) << bit;
+    }
+    s.swarm_mask = mask;
+    s.swarm_bits = n_fault_kinds;
+    record_hash(s, mask);
+    return mask;
+}
+
+fn swarm(s: Sim&, mask: u64, n_fault_kinds: i64 = 64) {
+    assert(n_fault_kinds >= 1 && n_fault_kinds <= 64);
+    let full: u64 = if n_fault_kinds == 64 { 0xffffffffffffffff } else { ((1 as u64) << (n_fault_kinds as u64)) - 1 };
+    let masked = mask & full;
+    s.swarm_mask = masked;
+    s.swarm_bits = n_fault_kinds;
+    record_hash(s, masked);
+}
+
+pure fn swarm_enabled(s: const Sim&, bit: i64) -> bool {
+    if bit < 0 || bit >= 64 || bit >= s.swarm_bits { return false; }
+    return ((s.swarm_mask >> (bit as u64)) & 1) != 0;
+}
+
+fn inject_fault(s: Sim&) -> bool {
+    if BUILD_RELEASE || !s.buggify_on { return false; }
+    if s.fault_rate_ppm <= 0 { return false; }
+    if s.fault_rate_ppm >= 1000000 { return true; }
+    return rand_range(s.prng, 1000000) < s.fault_rate_ppm;
+}
+
+fn schedule(s: Sim&, delay_ms: i64, actor: i64, kind: i64, payload: i64) {
+    assert(delay_ms >= 0);
+    let ev = SimEvent { at_ms: s.now_ms + delay_ms, seq: s.next_seq, actor: actor, kind: kind, payload: payload };
+    s.next_seq += 1;
+    heap_push(s.events, ev) { a, b => ev_before(a, b) };
+}
+
+fn next_event(s: Sim&, out_actor: i64&, out_kind: i64&, out_payload: i64&) -> bool {
+    if s.steps >= s.max_steps || s.events.len == 0 { return false; }
+    let best = heap_pop(s.events) { a, b => ev_before(a, b) };
+    s.now_ms = best.at_ms;
+    s.steps += 1;
+    out_actor = best.actor;
+    out_kind = best.kind;
+    out_payload = best.payload;
+    return true;
+}
+
+// Deterministic scheduling choice point for both seeded VOPR and `goose sim --explore-schedules`.
+// Consumes the next entry of `GOOSE_SIM_SCHEDULE` if present, else draws from the seeded PRNG
+// (identical in both exploration and `--replay-schedule` runs so shortened prefixes reproduce identically).
+fn choose(s: Sim&, n_choices: i64) -> i64 {
+    assert(n_choices > 0);
+    if n_choices == 1 { return 0; }
+    var c: i64 = 0;
+    if s.sched_pos < s.sched_choices.len {
+        let raw = s.sched_choices[s.sched_pos];
+        s.sched_pos += 1;
+        let rem = raw % n_choices;
+        c = if rem < 0 { rem + n_choices } else { rem };
+    } else {
+        c = rand_range(s.prng, 0, n_choices);
+    }
+    s.sched_taken.push(c);
+    s.sched_arity.push(n_choices);
+    record_hash(s, ((c as! u64) << 32) ^ (n_choices as! u64));
+    return c;
+}
+
+fn probe_name(s: const Sim&, i: i64) -> const u8[:] {
+    let o = s.probe_off[i];
+    return s.probe_bytes[o..o + s.probe_len[i]];
+}
+
+fn probe_intern(s: Sim&, kind: u8, name: const u8[:]) -> i64 {
+    for i in 0..s.probe_kind.len {
+        if s.probe_kind[i] == kind && probe_name(s, i) == name { return i; }
+    }
+    let o = s.probe_bytes.len;
+    s.probe_bytes.append(name);
+    s.probe_off.push(o);
+    s.probe_len.push(name.len);
+    s.probe_kind.push(kind);
+    s.probe_val.push(0);
+    s.probe_pending.push(false);
+    return s.probe_kind.len - 1;
+}
+
+// ---- Named BUGGIFY Fault Injection (constant `false` in `--release`!) ----
+
+fn register_fault(s: Sim&, site: const u8[:]) {
+    if BUILD_RELEASE { return; }
+    let _ = probe_intern(s, PROBE_FAULT, site);
+}
+
+fn fault(s: Sim&, site: const u8[:], ppm: i64 = 50000) -> bool {
+    if BUILD_RELEASE { return false; }
+    let idx = probe_intern(s, PROBE_FAULT, site);
+    if !s.buggify_on || ppm <= 0 || s.swarm_bits <= 0 { return false; }
+    let nbits: u64 = if s.swarm_bits > 64 { 64 } else { s.swarm_bits as u64 };
+    let sh = fnv1a_bytes(site);
+    let bit = (sh % nbits) as i64;
+    if !swarm_enabled(s, bit) { return false; }
+    let fired = ppm >= 1000000 || rand_range(s.prng, 1000000) < ppm;
+    if fired {
+        s.probe_val[idx] += 1;
+        record_hash(s, hash_combine(sh, s.probe_val[idx] as! u64));
+    }
+    return fired;
+}
+
+fn register_check(s: Sim&, name: const u8[:]) { let _ = probe_intern(s, PROBE_CHECK, name); }
+
+fn check(s: Sim&, name: const u8[:], cond: bool) {
+    let idx = probe_intern(s, PROBE_CHECK, name);
+    s.probe_val[idx] += 1;
+    if !cond {
+        print("sim check failed: ", name, " seed=", s.seed, " step=", s.steps);
+        abort("simulation check violated");
+    }
+}
+
+fn verify_probe_nonzero(s: const Sim&, kind: u8, label: const u8[:]) -> bool {
+    var ok = true;
+    for i in 0..s.probe_kind.len {
+        if s.probe_kind[i] == kind && s.probe_val[i] == 0 {
+            print(label, probe_name(s, i));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+fn verify_fired(s: const Sim&) -> bool = verify_probe_nonzero(s, PROBE_CHECK, "sim vacuous check (0 fires): ");
+
+fn register_sometimes(s: Sim&, name: const u8[:]) { let _ = probe_intern(s, PROBE_SOME, name); }
+
+fn sometimes(s: Sim&, name: const u8[:], cond: bool) {
+    let idx = probe_intern(s, PROBE_SOME, name);
+    if cond { s.probe_val[idx] += 1; }
+}
+
+fn verify_sometimes(s: const Sim&) -> bool = verify_probe_nonzero(s, PROBE_SOME, "sim unreached sometimes property: ");
+
+fn verify_faults(s: const Sim&) -> bool = verify_probe_nonzero(s, PROBE_FAULT, "sim unfired fault site: ");
+
+fn monitor_expect(s: Sim&, name: const u8[:], timeout_ms: i64) {
+    assert(timeout_ms >= 0);
+    let idx = probe_intern(s, PROBE_MON, name);
+    if !s.probe_pending[idx] {
+        s.probe_pending[idx] = true;
+        s.probe_val[idx] = s.now_ms + timeout_ms;
+    }
+}
+
+fn monitor_satisfy(s: Sim&, name: const u8[:]) {
+    let idx = probe_intern(s, PROBE_MON, name);
+    s.probe_pending[idx] = false;
+}
+
+fn verify_monitors(s: const Sim&, require_settled: bool = true) -> bool {
+    var ok = true;
+    for i in 0..s.probe_kind.len {
+        if s.probe_kind[i] == PROBE_MON && s.probe_pending[i] && (require_settled || s.now_ms > s.probe_val[i]) {
+            print("sim liveness monitor violated: ", probe_name(s, i),
+                  " now_ms=", s.now_ms, " deadline_ms=", s.probe_val[i]);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+fn report_coverage(s: const Sim&, out: u8[>..]&) {
+    var n_chk: i64 = 0; var f_chk: i64 = 0;
+    var n_som: i64 = 0; var f_som: i64 = 0;
+    var n_flt: i64 = 0; var f_flt: i64 = 0;
+    for i in 0..s.probe_kind.len {
+        if s.probe_kind[i] == PROBE_CHECK { n_chk += 1; if s.probe_val[i] > 0 { f_chk += 1; } }
+        else if s.probe_kind[i] == PROBE_SOME { n_som += 1; if s.probe_val[i] > 0 { f_som += 1; } }
+        else if s.probe_kind[i] == PROBE_FAULT { n_flt += 1; if s.probe_val[i] > 0 { f_flt += 1; } }
+    }
+    format(out, "sim coverage: checks=", f_chk, "/", n_chk,
+           " sometimes=", f_som, "/", n_som,
+           " faults=", f_flt, "/", n_flt,
+           " hash=", s.state_hash, "\n");
+    for i in 0..s.probe_kind.len {
+        let tag = if s.probe_kind[i] == PROBE_CHECK { "check" }
+                  else if s.probe_kind[i] == PROBE_SOME { "sometimes" }
+                  else if s.probe_kind[i] == PROBE_FAULT { "fault" }
+                  else { "monitor" };
+        format(out, "  [", tag, "] ", probe_name(s, i), " = ", s.probe_val[i], "\n");
+    }
+}
+
+fn trace_record(s: Sim&, json_line: const u8[:]) {
+    s.trace_buf.append(json_line);
+    s.trace_buf.push('\n');
+}
+
+fn trace_flush(s: Sim&) -> bool {
+    if s.trace_path.len == 0 { return true; }
+    return write_file(s.trace_path, s.trace_buf);
+}
+
+// Flush trace/explore/determinism artifacts and enforce `--check-coverage` V4 probe checks.
+fn finish(s: Sim&) -> bool {
+    var ok = trace_flush(s);
+    if s.explore_path.len > 0 {
+        var ebuf: u8[>..] = [];
+        for i in 0..s.sched_taken.len {
+            if i > 0 { ebuf.push(','); }
+            format(ebuf, s.sched_taken[i], "/", s.sched_arity[i]);
+        }
+        if !write_file(s.explore_path[..], ebuf[..]) { ok = false; }
+    }
+    if s.hash_out_path.len > 0 {
+        var hbuf: u8[>..] = [];
+        format(hbuf, s.state_hash);
+        if !write_file(s.hash_out_path[..], hbuf[..]) { ok = false; }
+    }
+    if !verify_monitors(s, true) { ok = false; }
+    if s.check_cov {
+        var cov: u8[>..] = [];
+        report_coverage(s, cov);
+        print(cov[..]);
+        if !verify_fired(s) { ok = false; }
+        if !verify_sometimes(s) { ok = false; }
+    }
+    return ok;
+}
+
+// ---- Generic Failing-Seed & Operation-Sequence Delta Shrinkers ----
+
+// Reverse-chronological 1-minimal delta shrinker over an op/fault sequence.
+// `Run(ops)` returns `true` if PASS (no bug) and `false` if BUG REPRODUCED.
+fn shrink_ops<Op, Run: fn(const Op[:]) -> bool>(src: const Op[:], out_min: Op[>..]&) -> bool {
+    out_min.clear();
+    for x in src { out_min.push(x); }
+    if Run(out_min[..]) { return false; }
+
+    var trial: Op[>..] = [];
+    var progress = true;
+    while progress && out_min.len > 0 {
+        progress = false;
+        let cur_n = out_min.len;
+        for rskip in 0..cur_n {
+            let skip = cur_n - 1 - rskip;
+            trial.clear();
+            for j in 0..cur_n {
+                if j != skip { trial.push(out_min[j]); }
+            }
+            if !Run(trial[..]) {
+                out_min.clear();
+                for x in trial { out_min.push(x); }
+                progress = true;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+// Binary-search the minimal step count `k in 1..max_steps` at which `seed` fails (`Run(seed, k) == false`).
+// Returns `-1` if `Run(seed, max_steps)` passes.
+fn shrink_steps<Run: fn(u64, i64) -> bool>(seed: u64, max_steps: i64) -> i64 {
+    if max_steps <= 0 || Run(seed, max_steps) { return -1; }
+    var lo: i64 = 1;
+    var hi: i64 = max_steps;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if !Run(seed, mid) { hi = mid; }
+        else { lo = mid + 1; }
+    }
+    return lo;
+}

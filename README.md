@@ -6,6 +6,15 @@
 
 # The Goose Programming Language
 
+> **Gfork** — the official fork of [aardappel/goose](https://github.com/aardappel/goose),
+> tracking upstream `master` on branch `fork`. It adds Z3 contracts & Spacer CHC, compile-time
+> execution (`#run`, `#platform`, `@!expr` notes), resident incremental `goose dev`, verified GPU
+> compute (`@gpu::kernel`), completion `io_ring` (`io_uring`/IOCP), an internalized TLA+ model
+> checker, and a SIMD/SWAR standard library: see [docs/fork_changes.md](docs/fork_changes.md),
+> [HANDOVER.md](HANDOVER.md), the [gfork skill](.agents/skills/gfork/SKILL.md),
+> [docs/design/report_fork.md](docs/design/report_fork.md), and
+> [docs/design/deficiencies.md](docs/design/deficiencies.md).
+
 A memory-safe systems language with no heap allocator, garbage collector, or
 lifetime annotations. In this repository's benchmarks, Goose runs faster than
 C++ and Rust while using less memory.
@@ -537,8 +546,8 @@ build/goose samples/01_tour.goose
 Or build an executable, which is written beside the source. The compiler
 finds a C compiler on the machine (`goose toolchain` shows which one) and
 links the generated C with the runtime and any native modules the program
-uses, including graphics. Programs that use threads must be built this way,
-since TinyCC cannot place thread-local storage.
+uses, including graphics. `goose run` runs single-threaded and threaded programs
+in-process via TinyCC (use `goose build -O2` for optimized binaries and benchmarks).
 
 ```bash
 build/goose build samples/01_tour.goose && samples/01_tour
@@ -598,15 +607,12 @@ has the configuration for Neovim, Helix and Emacs.
   order, from a language tour and JSON parser to a threaded Mandelbrot, a
   pool-based file tree, a GPU spinning cube, a 3D physics stress test, and a
   Nuklear to-do app.
-* [Standard library](docs/stdlib.md): twenty-one modules, all written in readable
-  Goose under `stdlib/`. They include `gfx` for graphics on SDL3's GPU API ([how
-  it is built](https://github.com/aardappel/goose_gfx/blob/main/docs/gfx.md))
-  and `physics` for rigid body physics on Box3D ([how it is
-  built](https://github.com/aardappel/goose_physics/blob/main/docs/physics.md)).
-  The `ui` module provides fonts, [text rendering and game
-  HUDs](docs/stdlib.md#text-rendering-and-game-huds). It also provides windows
-  and widgets on Nuklear, drawn through gfx ([how it is
-  built](https://github.com/aardappel/goose_gfx/blob/main/docs/ui.md)).
+* [Standard library](docs/stdlib.md): forty+ modules, all written in readable
+  Goose under `stdlib/`. They include core collections (`dictionary`, `ordered_dictionary`,
+  `string_dictionary`, `slot_pool`, `slice_pool`, `bits`), `time`, SWAR/formats (`swar`, `json`, `csv`,
+  `dust`, `base64`, `regex`), web/crypto (`http`, `html`, `sse`, `crypto`, `io_ring`),
+  verification (`tla`, `sim`, `linearize`, `elle`, `egraph`, `cap`, `checks`, `test`, `gpu`),
+  and native packages (`gfx` on SDL3 GPU, `physics` on Box3D, `ui` on Nuklear, `audio`, `sqlite`, `tcp`, `http_io`, `cuda_rt`, `vk_rt`).
 * [The command line](docs/command_line.md): every command and option of
   `goose`, from running and building to writing the C yourself, the
   formatter and the language server.

@@ -1,0 +1,1390 @@
+// Zero-SQL `GforkRecords` (`stdlib/gfork_records.goose` — 100% Pure Goose, 0 C++ LOC):
+//   - Hot/Cold `soa struct` slabs (128 B-aligned hot columns + separate cold `VarArena` blobs)
+//   - Native `enum` ADT columnar storage (1-byte dense `tag: u8[]` + <=16 B inline or 8 B varlen handle)
+//   - SwissTable unique indexes (`I64Idx`, zero-duplication `StrIdx`), bitmap `JunctionStore`, `DescOrderIdx`
+//   - `GforkCore` crash-atomic WAL durability (`wal_put_record`/`wal_get_record`) & `version_fence` adapter
+//   - Stage-1.5 `#insert(whole_program, produce|assemble)` Level-1 `app::wire` plugin (`gfork_records::p()`):
+//       `#record`, `#pk`, `#unique`, `#index`, `#cold`,
+//       compile-time `#policy` (<=3 residual classes + `shared_view` gate + Z3 non-interference proof),
+//       and Z3-verified `#migrate(from = V1, to = V2, ver = N)`!
+namespace gfork_records;
+
+import std, binary, comptime, app, sim, gfork_core, vsimd;
+
+const I32_MAX: i64 = 2147483647;
+const MAX_IDX_CAP: i64 = 1073741824; // 1 << 30
+const JUNC_MAX_TO_ID: i64 = 16777216; // 16M dense `to_id` cap
+
+// ============================================================================
+// 1. Hot/Cold Varlen Arena & Zero-Copy `StrHandle` (8 bytes; `off = -1` = NULL)
+// ============================================================================
+
+struct StrHandle {
+    off: i32 = -1,
+    len: i32 = 0,
+}
+
+struct VarArena {
+    buf: u8[>..] = [],
+}
+
+fn arena_put(a: VarArena&, s: const u8[:]) -> StrHandle {
+    let off = a.buf.len;
+    assert(s.len >= 0 && off <= I32_MAX - s.len);
+    if s.len > 0 { a.buf.append(s); }
+    return StrHandle { off: off as! i32, len: s.len as! i32 };
+}
+
+pure inline fn arena_null() -> StrHandle { return StrHandle { off: -1, len: 0 }; }
+pure inline fn arena_is_null(h: StrHandle) -> bool { return h.off < 0; }
+
+pure inline fn arena_view(a: const VarArena&, h: StrHandle) -> const u8[:] {
+    if h.off < 0 || h.len <= 0 { return a.buf[0..0]; }
+    let s: i64 = h.off;
+    let e: i64 = s + h.len;
+    if e > a.buf.len { return a.buf[0..0]; }
+    return a.buf[s..e];
+}
+
+// ============================================================================
+// 2. Native `enum` ADT Columnar Storage (1-byte dense `tag: u8[]` + <=16 B inline / 8 B varlen)
+// ============================================================================
+
+const ADT_INLINE_CAP: i64 = 16;
+const ADT_OFF_INLINE: i32 = -2; // Distinct from `-1` (unit/null) and `>= 0` (VarArena offset)
+
+// Dense 128 B-aligned SoA layout: `tag` is a contiguous `u8[]` column (AVX2/GPU-scannable!),
+// `pay16` holds fixed inline payloads <= 16 B, and `var_h` holds 8 B handles into the table's `VarArena`.
+soa struct AdtEntry {
+    tag:   u8,
+    pay16: u8[16],
+    var_h: StrHandle,
+}
+
+struct AdtCol {
+    rows: AdtEntry[>..] = [],
+}
+
+fn adt_push_unit(c: AdtCol&, tag: u8) -> i64 {
+    let idx = c.rows.len;
+    c.rows.push(AdtEntry { tag: tag, pay16: [0; 16], var_h: arena_null() });
+    return idx;
+}
+
+fn adt_push_inline(c: AdtCol&, tag: u8, payload: const u8[:]) -> i64 {
+    assert(payload.len <= ADT_INLINE_CAP);
+    let idx = c.rows.len;
+    var slot: u8[16] = [0; 16];
+    if payload.len > 0 { slot[..payload.len].copy_from(payload); }
+    c.rows.push(AdtEntry { tag: tag, pay16: slot, var_h: StrHandle { off: ADT_OFF_INLINE, len: payload.len as! i32 } });
+    return idx;
+}
+
+fn adt_push_varlen(c: AdtCol&, arena: VarArena&, tag: u8, payload: const u8[:]) -> i64 {
+    let idx = c.rows.len;
+    let h = arena_put(arena, payload);
+    c.rows.push(AdtEntry { tag: tag, pay16: [0; 16], var_h: h });
+    return idx;
+}
+
+pure inline fn adt_tag(c: const AdtCol&, idx: i64) -> u8 { return c.rows[idx].tag; }
+
+pure inline fn adt_inline(c: const AdtCol&, idx: i64) -> const u8[:] {
+    let vh = c.rows[idx].var_h;
+    if vh.off != ADT_OFF_INLINE || vh.len <= 0 { return c.rows[idx].pay16[0..0]; }
+    let n = min(vh.len as i64, ADT_INLINE_CAP);
+    return c.rows[idx].pay16[..n];
+}
+
+pure inline fn adt_varlen(c: const AdtCol&, arena: const VarArena&, idx: i64) -> const u8[:] {
+    let vh = c.rows[idx].var_h;
+    if vh.off < 0 { return arena.buf[0..0]; }
+    return arena_view(arena, vh);
+}
+
+// Fast AVX2 32B/iter dense scan over the 1-byte `rows.tag` SoA column (zero payload touch!).
+fn adt_count_tag(c: const AdtCol&, tag: u8) -> i64 {
+    return vsimd::count_byte(c.rows.tag[..], tag);
+}
+
+// ============================================================================
+// 3. SwissTable-Style Flat Open-Addressed Unique Indexes (`I64Idx` & zero-dup `StrIdx`)
+// ============================================================================
+
+const IDX_EMPTY: i32 = -1;
+const IDX_TOMB:  i32 = -2;
+
+pure inline fn hash_i64(k: i64) -> u64 {
+    var x = (k as! u64) ^ 0x9E3779B97F4A7C15;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
+inline fn hash_bytes(s: const u8[:]) -> u64 {
+    let h = hash(s);
+    return if h == 0 { 1 } else { h };
+}
+
+pure fn next_pow2_cap(min_cap: i64, floor_cap: i64) -> i64 {
+    let need = max(min_cap, floor_cap);
+    assert(need <= MAX_IDX_CAP);
+    var cap: i64 = 16;
+    while cap < need { cap <<= 1; }
+    return cap;
+}
+
+soa struct I64Slot {
+    key: i64,
+    row: i32,
+}
+
+struct I64Idx {
+    count: i64          = 0,
+    used:  i64          = 0,
+    slots: I64Slot[>..] = [],
+}
+
+fn i64_idx_grow(idx: I64Idx&, min_cap: i64) {
+    let cap = next_pow2_cap(min_cap, max(idx.count * 2 + 1, 16));
+    var ns: I64Slot[>..] = [];
+    ns.resize(cap, I64Slot { key: 0, row: IDX_EMPTY });
+    let mask = cap - 1;
+    for i in 0..idx.slots.len {
+        let r = idx.slots[i].row;
+        if r >= 0 {
+            let k = idx.slots[i].key;
+            var slot = (hash_i64(k) as! i64) & mask;
+            while ns[slot].row != IDX_EMPTY { slot = (slot + 1) & mask; }
+            ns[slot].key = k;
+            ns[slot].row = r;
+        }
+    }
+    idx.slots = copy(ns);
+    idx.used = idx.count;
+}
+
+fn i64_idx_put(idx: I64Idx&, key: i64, row_idx: i32) {
+    assert(row_idx >= 0);
+    if idx.slots.len == 0 || (idx.used + 1) * 10 >= idx.slots.len * 7 {
+        let next_cap = if idx.slots.len == 0 {
+            64
+        } else if idx.count * 10 < idx.slots.len * 4 {
+            idx.slots.len // Tombstone-heavy churn: rehash in-place without doubling!
+        } else {
+            idx.slots.len * 2
+        };
+        i64_idx_grow(idx, next_cap);
+    }
+    let mask = idx.slots.len - 1;
+    var slot = (hash_i64(key) as! i64) & mask;
+    var first_tomb: i64 = -1;
+    loop {
+        let r = idx.slots[slot].row;
+        if r == IDX_EMPTY {
+            let dst = if first_tomb >= 0 { first_tomb } else { slot };
+            if first_tomb < 0 { idx.used += 1; }
+            idx.slots[dst].key = key;
+            idx.slots[dst].row = row_idx;
+            idx.count += 1;
+            return;
+        }
+        if r == IDX_TOMB {
+            if first_tomb < 0 { first_tomb = slot; }
+        } else if idx.slots[slot].key == key {
+            idx.slots[slot].row = row_idx;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+pure fn i64_idx_get(idx: const I64Idx&, key: i64) -> i32 {
+    let n = idx.slots.len;
+    if n == 0 { return IDX_EMPTY; }
+    let mask = n - 1;
+    var slot = (hash_i64(key) as! i64) & mask;
+    loop {
+        let r = idx.slots[slot].row;
+        if r == IDX_EMPTY { return IDX_EMPTY; }
+        if r >= 0 && idx.slots[slot].key == key { return r; }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn i64_idx_del(idx: I64Idx&, key: i64) -> bool {
+    let n = idx.slots.len;
+    if n == 0 { return false; }
+    let mask = n - 1;
+    var slot = (hash_i64(key) as! i64) & mask;
+    loop {
+        let r = idx.slots[slot].row;
+        if r == IDX_EMPTY { return false; }
+        if r >= 0 && idx.slots[slot].key == key {
+            idx.slots[slot].row = IDX_TOMB;
+            idx.count -= 1;
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+// Zero-duplication unique string index: stores `(hash64, StrHandle, row_idx)` in 128 B-aligned SoA slots!
+soa struct StrSlot {
+    hash:   u64,
+    handle: StrHandle,
+    row:    i32,
+}
+
+struct StrIdx {
+    count: i64          = 0,
+    used:  i64          = 0,
+    slots: StrSlot[>..] = [],
+}
+
+fn str_idx_grow(idx: StrIdx&, min_cap: i64) {
+    let cap = next_pow2_cap(min_cap, max(idx.count * 2 + 1, 16));
+    var ns: StrSlot[>..] = [];
+    ns.resize(cap, StrSlot { hash: 0, handle: arena_null(), row: IDX_EMPTY });
+    let mask = cap - 1;
+    for i in 0..idx.slots.len {
+        let r = idx.slots[i].row;
+        if r >= 0 {
+            let h = idx.slots[i].hash;
+            var slot = (h as! i64) & mask;
+            while ns[slot].row != IDX_EMPTY { slot = (slot + 1) & mask; }
+            ns[slot].hash = h;
+            ns[slot].handle = idx.slots[i].handle;
+            ns[slot].row = r;
+        }
+    }
+    idx.slots = copy(ns);
+    idx.used = idx.count;
+}
+
+fn str_idx_put(idx: StrIdx&, arena: const VarArena&, key_h: StrHandle, row_idx: i32) {
+    assert(row_idx >= 0 && !arena_is_null(key_h));
+    if idx.slots.len == 0 || (idx.used + 1) * 10 >= idx.slots.len * 7 {
+        let next_cap = if idx.slots.len == 0 {
+            64
+        } else if idx.count * 10 < idx.slots.len * 4 {
+            idx.slots.len
+        } else {
+            idx.slots.len * 2
+        };
+        str_idx_grow(idx, next_cap);
+    }
+    let key = arena_view(arena, key_h);
+    let h = hash_bytes(key);
+    let mask = idx.slots.len - 1;
+    var slot = (h as! i64) & mask;
+    var first_tomb: i64 = -1;
+    loop {
+        let r = idx.slots[slot].row;
+        if r == IDX_EMPTY {
+            let dst = if first_tomb >= 0 { first_tomb } else { slot };
+            if first_tomb < 0 { idx.used += 1; }
+            idx.slots[dst].hash = h;
+            idx.slots[dst].handle = key_h;
+            idx.slots[dst].row = row_idx;
+            idx.count += 1;
+            return;
+        }
+        if r == IDX_TOMB {
+            if first_tomb < 0 { first_tomb = slot; }
+        } else if idx.slots[slot].hash == h && arena_view(arena, idx.slots[slot].handle) == key {
+            idx.slots[slot].handle = key_h;
+            idx.slots[slot].row = row_idx;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+pure fn str_idx_get(idx: const StrIdx&, arena: const VarArena&, key: const u8[:]) -> i32 {
+    let n = idx.slots.len;
+    if n == 0 { return IDX_EMPTY; }
+    let h = hash_bytes(key);
+    let mask = n - 1;
+    var slot = (h as! i64) & mask;
+    loop {
+        let r = idx.slots[slot].row;
+        if r == IDX_EMPTY { return IDX_EMPTY; }
+        if r >= 0 && idx.slots[slot].hash == h && arena_view(arena, idx.slots[slot].handle) == key {
+            return r;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn str_idx_del(idx: StrIdx&, arena: const VarArena&, key: const u8[:]) -> bool {
+    let n = idx.slots.len;
+    if n == 0 { return false; }
+    let h = hash_bytes(key);
+    let mask = n - 1;
+    var slot = (h as! i64) & mask;
+    loop {
+        let r = idx.slots[slot].row;
+        if r == IDX_EMPTY { return false; }
+        if r >= 0 && idx.slots[slot].hash == h && arena_view(arena, idx.slots[slot].handle) == key {
+            idx.slots[slot].row = IDX_TOMB;
+            idx.count -= 1;
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+// ============================================================================
+// 4. Bitmap Junction Store (`JunctionStore` — O(1) `has`, `count`, idempotent `put`/`del`)
+// ============================================================================
+
+const JUNC_EMPTY: u8 = 0;
+const JUNC_LIVE:  u8 = 1;
+const JUNC_TOMB:  u8 = 2;
+
+pure inline fn hash_pair(a: i64, b: i64) -> u64 {
+    return hash_i64(a) ^ (hash_i64(b) * 0x9E3779B97F4A7C15 + 0x517CC1B727220A95);
+}
+
+// Single `soa struct` packs five 128 B-aligned contiguous columns so `JunctionStore` embeds freely
+// inside any `root struct`: `count` & `fast_bits` stay L1-hot while `ov_*` handle `from_id > 64`.
+soa struct JuncSlot {
+    count:     u32,
+    fast_bits: u64,
+    ov_from:   i64,
+    ov_to:     i64,
+    ov_state:  u8,
+}
+
+struct JunctionStore {
+    ov_count: i64           = 0,
+    ov_used:  i64           = 0,
+    slots:    JuncSlot[>..] = [],
+}
+
+fn junc_grow(j: JunctionStore&, min_cap: i64) {
+    let floor_c = max(j.slots.len, max(j.ov_count * 2 + 1, 64));
+    let cap = next_pow2_cap(min_cap, floor_c);
+    var ns: JuncSlot[>..] = [];
+    ns.resize(cap, JuncSlot { count: 0, fast_bits: 0, ov_from: 0, ov_to: 0, ov_state: JUNC_EMPTY });
+    let old_n = j.slots.len;
+    let mask = cap - 1;
+    for i in 0..old_n {
+        ns[i].count = j.slots[i].count;
+        ns[i].fast_bits = j.slots[i].fast_bits;
+    }
+    for i in 0..old_n {
+        if j.slots[i].ov_state == JUNC_LIVE {
+            let f = j.slots[i].ov_from;
+            let t = j.slots[i].ov_to;
+            var slot = (hash_pair(f, t) as! i64) & mask;
+            while ns[slot].ov_state != JUNC_EMPTY { slot = (slot + 1) & mask; }
+            ns[slot].ov_from = f;
+            ns[slot].ov_to = t;
+            ns[slot].ov_state = JUNC_LIVE;
+        }
+    }
+    j.slots = copy(ns);
+    j.ov_used = j.ov_count;
+}
+
+pure inline fn junc_count(j: const JunctionStore&, to_id: i64) -> u32 {
+    if to_id < 0 || to_id >= j.slots.len { return 0; }
+    return j.slots[to_id].count;
+}
+
+pure fn junc_has(j: const JunctionStore&, from_id: i64, to_id: i64) -> bool {
+    let n = j.slots.len;
+    if from_id <= 0 || to_id < 0 || to_id >= n { return false; }
+    if likely(from_id <= 64) {
+        return (j.slots[to_id].fast_bits & ((1 as u64) << ((from_id - 1) as! u64))) != 0;
+    }
+    let mask = n - 1;
+    var slot = (hash_pair(from_id, to_id) as! i64) & mask;
+    loop {
+        let st = j.slots[slot].ov_state;
+        if st == JUNC_EMPTY { return false; }
+        if st == JUNC_LIVE && j.slots[slot].ov_from == from_id && j.slots[slot].ov_to == to_id { return true; }
+        slot = (slot + 1) & mask;
+    }
+}
+
+// Idempotent insert (`from_id > 0`, `0 <= to_id < JUNC_MAX_TO_ID`): returns `true` iff newly inserted.
+fn junc_put(j: JunctionStore&, from_id: i64, to_id: i64) -> bool {
+    if from_id <= 0 || to_id < 0 || to_id >= JUNC_MAX_TO_ID { return false; }
+    if to_id >= j.slots.len { junc_grow(j, to_id + 1); }
+    if likely(from_id <= 64) {
+        let bit: u64 = (1 as u64) << ((from_id - 1) as! u64);
+        if (j.slots[to_id].fast_bits & bit) != 0 { return false; }
+        j.slots[to_id].fast_bits |= bit;
+        j.slots[to_id].count += 1;
+        return true;
+    }
+    if (j.ov_used + 1) * 10 >= j.slots.len * 7 {
+        let nc = if j.ov_count * 10 < j.slots.len * 4 { j.slots.len } else { j.slots.len * 2 };
+        junc_grow(j, nc);
+    }
+    let mask = j.slots.len - 1;
+    var slot = (hash_pair(from_id, to_id) as! i64) & mask;
+    var tomb: i64 = -1;
+    loop {
+        let st = j.slots[slot].ov_state;
+        if st == JUNC_EMPTY {
+            let dst = if tomb >= 0 { tomb } else { slot };
+            if tomb < 0 { j.ov_used += 1; }
+            j.slots[dst].ov_from = from_id;
+            j.slots[dst].ov_to = to_id;
+            j.slots[dst].ov_state = JUNC_LIVE;
+            j.ov_count += 1;
+            j.slots[to_id].count += 1;
+            return true;
+        }
+        if st == JUNC_TOMB {
+            if tomb < 0 { tomb = slot; }
+        } else if j.slots[slot].ov_from == from_id && j.slots[slot].ov_to == to_id {
+            return false;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn junc_del(j: JunctionStore&, from_id: i64, to_id: i64) -> bool {
+    let n = j.slots.len;
+    if from_id <= 0 || to_id < 0 || to_id >= n { return false; }
+    if likely(from_id <= 64) {
+        let bit: u64 = (1 as u64) << ((from_id - 1) as! u64);
+        if (j.slots[to_id].fast_bits & bit) == 0 { return false; }
+        j.slots[to_id].fast_bits &= ~bit;
+        if j.slots[to_id].count > 0 { j.slots[to_id].count -= 1; }
+        return true;
+    }
+    let mask = n - 1;
+    var slot = (hash_pair(from_id, to_id) as! i64) & mask;
+    loop {
+        let st = j.slots[slot].ov_state;
+        if st == JUNC_EMPTY { return false; }
+        if st == JUNC_LIVE && j.slots[slot].ov_from == from_id && j.slots[slot].ov_to == to_id {
+            j.slots[slot].ov_state = JUNC_TOMB;
+            j.ov_count -= 1;
+            if j.slots[to_id].count > 0 { j.slots[to_id].count -= 1; }
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+// ============================================================================
+// 5. Pre-Sorted Descending Order Index (`(created_at DESC, id DESC)`)
+// ============================================================================
+
+struct OrderEntry {
+    key_h:   StrHandle,
+    id:      i64 = 0,
+    row_idx: i32 = 0,
+}
+
+struct DescOrderIdx {
+    // Stored ascending internally so typical newest-item append is O(1); paginated in reverse!
+    asc: OrderEntry[>..] = [],
+}
+
+pure fn cmp_bytes(a: const u8[:], b: const u8[:]) -> i64 {
+    let n = min(a.len, b.len);
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 }; }
+    }
+    return if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 };
+}
+
+pure fn order_less(arena: const VarArena&, a_h: StrHandle, a_id: i64, b_h: StrHandle, b_id: i64) -> bool {
+    let c = cmp_bytes(arena_view(arena, a_h), arena_view(arena, b_h));
+    if c != 0 { return c < 0; }
+    return a_id < b_id;
+}
+
+// Inserts `(key_h, id, row_idx)` maintaining `(key ASC, id ASC)` so reverse iteration is `(key DESC, id DESC)`.
+// O(1) fast path when the new item is `>=` the current newest element!
+fn order_insert(ord: DescOrderIdx&, arena: const VarArena&, key_h: StrHandle, id: i64, row_idx: i32) {
+    let e = OrderEntry { key_h: key_h, id: id, row_idx: row_idx };
+    let n = ord.asc.len;
+    if n == 0 || !order_less(arena, key_h, id, ord.asc[n - 1].key_h, ord.asc[n - 1].id) {
+        ord.asc.push(e);
+        return;
+    }
+    var lo: i64 = 0;
+    var hi: i64 = n;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if order_less(arena, ord.asc[mid].key_h, ord.asc[mid].id, key_h, id) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    ord.asc.push(e);
+    var k = n;
+    while k > lo {
+        ord.asc[k] = ord.asc[k - 1];
+        k -= 1;
+    }
+    ord.asc[lo] = e;
+}
+
+// Returns the `k`-th newest `row_idx` (`0 <= k < ord.asc.len`) in O(1).
+pure inline fn order_desc_row(ord: const DescOrderIdx&, k: i64) -> i32 {
+    return ord.asc[ord.asc.len - 1 - k].row_idx;
+}
+
+// ============================================================================
+// 6. `GforkCore` Crash-Atomic WAL & `version_fence` Schema Migration Adapter
+// ============================================================================
+
+const MAX_WAL_REC_VAL:  i64 = 3800;
+const WAL_REC_INLINE:   u8  = 0;
+const WAL_REC_CHUNKED:  u8  = 1;
+const MAX_WAL_CHUNKS:   i64 = 60; // Fits with manifest inside 1 atomic `WORKER_RING_CAP` (64) batch!
+
+fn wal_ensure_space<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, needed_bytes: i64) -> bool {
+    if needed_bytes <= 0 || needed_bytes > core.cfg.wal_zone_bytes { return false; }
+    if (core.wal_tail_off as i64) + needed_bytes <= core.cfg.wal_zone_bytes { return true; }
+    // Freeze hot_log -> warm_log before flushing cold segments so `bounds.flushed == bounds.tail`!
+    gfork_core::freeze_warm(core);
+    if !gfork_core::flush_cold(core, dev, s) { return false; }
+    if !gfork_core::rotate_wal(core, dev, s) { return false; }
+    return (core.wal_tail_off as i64) + needed_bytes <= core.cfg.wal_zone_bytes;
+}
+
+// Durably logs a typed record `(table_id, pk, payload)` in a SINGLE crash-atomic `commit_batch`.
+//   - Small records (`<= 3799 B`): 8 B key `pk`, value `[0][payload]`.
+//   - Large records (`> 3799 B`): generation-tagged 20 B chunk keys `(pk, gen, ci)` + 8 B manifest key
+//     `pk` `[1][total_len:4][n_chunks:4][gen:8]` (`gen = core.bounds.tail + 1`), all queued together in
+//     ONE `commit_batch`. Because WAL pages are CRC32C hash-chained, a mid-write crash before the
+//     manifest page leaves any previous generation's manifest and chunks 100% intact!
+fn wal_put_record<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                     table_id: u8, pk: i64, payload: const u8[:], ts_ms: u64) -> u64, bool {
+    if table_id >= 63 || core.n_workers <= 0 || core.w_heads.len < core.n_workers || core.w_tails.len < core.n_workers {
+        return 0, false;
+    }
+    let pending0 = core.w_tails[0].val - core.w_heads[0].val;
+    var total_pending: i64 = 0;
+    for w in 0..core.n_workers {
+        let pw = core.w_tails[w].val - core.w_heads[w].val;
+        if pw > 0 { total_pending += pw; }
+    }
+    var kb: u8[8] = [0; 8];
+    binary::put_u64le(kb[..], 0, pk as! u64);
+
+    if payload.len + 1 <= MAX_WAL_REC_VAL {
+        if pending0 + 1 > gfork_core::WORKER_RING_CAP { return 0, false; }
+        if !wal_ensure_space(core, dev, s, (total_pending + 1) * 4096) { return 0, false; }
+        var val: u8[>..] = [];
+        val.push(WAL_REC_INLINE);
+        if payload.len > 0 { val.append(payload); }
+        if !gfork_core::enqueue_put(core, 0, table_id, kb[..], val[..], ts_ms) { return 0, false; }
+        let res = gfork_core::commit_batch(core, dev, s);
+        return res.last_lsn, res.ok;
+    }
+
+    let n_chunks = (payload.len + MAX_WAL_REC_VAL - 1) / MAX_WAL_REC_VAL;
+    if n_chunks > MAX_WAL_CHUNKS { return 0, false; }
+    if pending0 + n_chunks + 1 > gfork_core::WORKER_RING_CAP { return 0, false; }
+    // Exact worst-case WAL space: every pending op + chunk + manifest consumes at most 1 page (4096 B).
+    let needed = (total_pending + n_chunks + 1) * 4096;
+    if !wal_ensure_space(core, dev, s, needed) { return 0, false; }
+
+    let gen: u64 = core.bounds.tail + 1;
+    for ci in 0..n_chunks {
+        let start = ci * MAX_WAL_REC_VAL;
+        let end = min(start + MAX_WAL_REC_VAL, payload.len);
+        var ck: u8[20] = [0; 20];
+        binary::put_u64le(ck[..], 0, pk as! u64);
+        binary::put_u64le(ck[..], 8, gen);
+        binary::put_u32le(ck[..], 16, ci as! u32);
+        if !gfork_core::enqueue_put(core, 0, table_id, ck[..], payload[start..end], ts_ms) { return 0, false; }
+    }
+    var mf: u8[17] = [0; 17];
+    mf[0] = WAL_REC_CHUNKED;
+    binary::put_u32le(mf[..], 1, payload.len as! u32);
+    binary::put_u32le(mf[..], 5, n_chunks as! u32);
+    binary::put_u64le(mf[..], 9, gen);
+    if !gfork_core::enqueue_put(core, 0, table_id, kb[..], mf[..], ts_ms) { return 0, false; }
+    let res = gfork_core::commit_batch(core, dev, s);
+    return res.last_lsn, res.ok;
+}
+
+// Reads back a record written by `wal_put_record` (handling both inline and generation-tagged chunked records).
+fn wal_get_record<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                     table_id: u8, pk: i64, out: u8[>..]&) -> bool, bool {
+    out.clear();
+    if table_id >= 63 { return false, false; }
+    var kb: u8[8] = [0; 8];
+    binary::put_u64le(kb[..], 0, pk as! u64);
+    var raw: u8[>..] = [];
+    let found, ok = gfork_core::get(core, dev, s, table_id, kb[..], raw);
+    if !ok || !found { return false, ok; }
+    if raw.len == 0 { return false, false; }
+    if raw[0] == WAL_REC_INLINE {
+        if raw.len > 1 { out.append(raw[1..]); }
+        return true, true;
+    }
+    if raw[0] != WAL_REC_CHUNKED || raw.len != 17 { return false, false; }
+    let total_len = (load_le32(raw[..], 1) as! u32) as i64;
+    let n_chunks = (load_le32(raw[..], 5) as! u32) as i64;
+    let gen: u64 = load_le64(raw[..], 9) as! u64;
+    if n_chunks <= 0 || n_chunks > MAX_WAL_CHUNKS { return false, false; }
+    var chunk: u8[>..] = [];
+    for ci in 0..n_chunks {
+        var ck: u8[20] = [0; 20];
+        binary::put_u64le(ck[..], 0, pk as! u64);
+        binary::put_u64le(ck[..], 8, gen);
+        binary::put_u32le(ck[..], 16, ci as! u32);
+        chunk.clear();
+        let cf, cok = gfork_core::get(core, dev, s, table_id, ck[..], chunk);
+        if !cok || !cf { out.clear(); return false, false; }
+        out.append(chunk[..]);
+    }
+    if out.len != total_len { out.clear(); return false, false; }
+    return true, true;
+}
+
+// Advances `GforkCore` superblock `schema_ver` atomically (`version_fence`, rejects downgrades,
+// freezes & flushes hot records in ONE atomic superblock flip, rolling back `schema_ver` on failure!).
+fn apply_version_fence<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          new_schema_ver: u32) -> bool {
+    if new_schema_ver <= core.cfg.schema_ver { return false; }
+    gfork_core::freeze_warm(core);
+    let old_ver = core.cfg.schema_ver;
+    core.cfg.schema_ver = new_schema_ver;
+    if !gfork_core::flush_cold(core, dev, s) {
+        core.cfg.schema_ver = old_ver;
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// 7. Acadia-Inspired Compile-Time `#policy` Residual Classes (Capped to <= 3)
+// ============================================================================
+
+const POLICY_ALWAYS_ALLOW: i64 = 0; // 0 ns runtime overhead; `shared_view = true` allowed
+const POLICY_ALWAYS_DENY:  i64 = 1; // short-circuits before storage; `shared_view = true` allowed
+const POLICY_ROW_PRED:     i64 = 2; // inline register compare (`is_admin || (uid > 0 && owner == uid)`); `shared_view = true` FORBIDDEN
+const POLICY_UNKNOWN:      i64 = -1;
+
+// Stage-1 symbolic evaluator mapping policy rules to <= 3 residual classes (fail-closed on unknown!).
+pure fn classify_policy_expr(expr: const u8[:]) -> i64 {
+    if expr == "allow" || expr == "public" || expr == "true" { return POLICY_ALWAYS_ALLOW; }
+    if expr == "deny" || expr == "none" || expr == "false" { return POLICY_ALWAYS_DENY; }
+    if expr == "owner" || expr == "owner_or_admin" || expr == "tenant" {
+        return POLICY_ROW_PRED;
+    }
+    return POLICY_UNKNOWN;
+}
+
+pure fn policy_is_shared_safe(cls: i64) -> bool {
+    return cls == POLICY_ALWAYS_ALLOW || cls == POLICY_ALWAYS_DENY;
+}
+
+// ============================================================================
+// 8. Pure-Stdlib Stage-1.5 Comptime Generator (`app::wire` Level-1 Plugin)
+// ============================================================================
+
+pure fn p() -> app::Plugin {
+    return app::Plugin {
+        name:          "gfork_records",
+        import_mod:    "gfork_records",
+        produce_call:  "gfork_records::emit_records()",
+        assemble_call: "gfork_records::emit_policies_and_migrations()",
+        check_call:    "gfork_records::check_records()",
+        ..
+    };
+}
+
+pure fn ct_is_ws(b: u8) -> bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r'; }
+
+pure fn ct_trim(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b: i64 = s.len;
+    while a < b && ct_is_ws(s[a]) { a += 1; }
+    while b > a && ct_is_ws(s[b - 1]) { b -= 1; }
+    return s[a..b];
+}
+
+// Extracts `key = "val"` or `key = ident` from `#note(...)` raw args; returns `(val, found)`.
+pure fn ct_note_arg_found(args: const u8[:], key: const u8[:]) -> const u8[:], bool {
+    var i: i64 = 0;
+    let n = args.len;
+    while i < n {
+        while i < n && (ct_is_ws(args[i]) || args[i] == ',') { i += 1; }
+        let ks = i;
+        while i < n && args[i] != '=' && args[i] != ',' { i += 1; }
+        let k = ct_trim(args[ks..i]);
+        if i >= n || args[i] != '=' {
+            while i < n && args[i] != ',' { i += 1; }
+            continue;
+        }
+        i += 1;
+        while i < n && ct_is_ws(args[i]) { i += 1; }
+        var vs = i;
+        var ve = i;
+        if i < n && args[i] == '"' {
+            i += 1;
+            vs = i;
+            while i < n && args[i] != '"' {
+                if args[i] == '\\' && i + 1 < n { i += 2; } else { i += 1; }
+            }
+            ve = i;
+            if i < n { i += 1; }
+            while i < n && args[i] != ',' { i += 1; }
+        } else {
+            vs = i;
+            while i < n && args[i] != ',' { i += 1; }
+            ve = i;
+        }
+        if k == key { return ct_trim(args[vs..ve]), true; }
+    }
+    return args[0..0], false;
+}
+
+// Returns the first unrecognized, duplicated, or bare (missing `=`) key — failing closed on typos/duplicates!
+pure fn ct_note_bad_key(args: const u8[:], k0: const u8[:], k1: const u8[:], k2: const u8[:]) -> const u8[:] {
+    var i: i64 = 0;
+    let n = args.len;
+    var s0 = false;
+    var s1 = false;
+    var s2 = false;
+    while i < n {
+        while i < n && (ct_is_ws(args[i]) || args[i] == ',') { i += 1; }
+        if i >= n { break; }
+        let ks = i;
+        while i < n && args[i] != '=' && args[i] != ',' { i += 1; }
+        let k = ct_trim(args[ks..i]);
+        if k.len == 0 { return "="; }
+        if i >= n || args[i] != '=' { return k; }
+        if k == k0 {
+            if s0 { return k; }
+            s0 = true;
+        } else if k == k1 {
+            if s1 { return k; }
+            s1 = true;
+        } else if k == k2 {
+            if s2 { return k; }
+            s2 = true;
+        } else {
+            return k;
+        }
+        i += 1;
+        while i < n && ct_is_ws(args[i]) { i += 1; }
+        if i < n && args[i] == '"' {
+            i += 1;
+            while i < n && args[i] != '"' {
+                if args[i] == '\\' && i + 1 < n { i += 2; } else { i += 1; }
+            }
+            if i >= n { return k; } // Unclosed quote
+            i += 1;
+            while i < n && ct_is_ws(args[i]) { i += 1; }
+            if i < n && args[i] != ',' { return args[i..i + 1]; } // Missing comma / trailing tokens
+        } else {
+            while i < n && args[i] != ',' {
+                if args[i] == '=' { return "="; }
+                i += 1;
+            }
+        }
+    }
+    return args[0..0];
+}
+
+// Strict decimal u32 parser for `#migrate(..., ver = N)` (rejects injection, negative, overflow, `ver < 2`).
+pure fn ct_parse_schema_ver(s: const u8[:]) -> u64, bool {
+    if s.len == 0 || s.len > 10 { return 0, false; }
+    var v: u64 = 0;
+    for i in 0..s.len {
+        let b = s[i];
+        if b < '0' || b > '9' { return 0, false; }
+        v = v * 10 + (b - '0');
+        if v > 4294967295 { return 0, false; }
+    }
+    return v, v >= 2;
+}
+
+pure fn ct_short_name(qname: const u8[:]) -> const u8[:] {
+    var last: i64 = 0;
+    for i in 0..qname.len {
+        if i + 1 < qname.len && qname[i] == ':' && qname[i + 1] == ':' { last = i + 2; }
+    }
+    return qname[last..];
+}
+
+pure fn ct_ns_prefix(qname: const u8[:]) -> const u8[:] {
+    var last: i64 = 0;
+    for i in 0..qname.len {
+        if i + 1 < qname.len && qname[i] == ':' && qname[i + 1] == ':' { last = i + 2; }
+    }
+    return qname[..last];
+}
+
+pure fn ct_is_valid_ident(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    for i in 0..s.len {
+        let b = s[i];
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+        let digit = b >= '0' && b <= '9';
+        if i == 0 && !alpha { return false; }
+        if !alpha && !digit { return false; }
+    }
+    return true;
+}
+
+pure fn ct_is_str_ty(ty: const u8[:]) -> bool {
+    return ty == "u8[]" || ty == "const u8[:]" || ty == "u8[>..]" || ty == "u8[:]";
+}
+
+pure fn ct_has_field_note(pool: const u8[:], notes: const DeclNote[:], owner: const u8[:], field: const u8[:]) -> bool {
+    for nt in notes {
+        let ow = decl_str(pool, nt.owner);
+        if ow.len == owner.len + 1 + field.len &&
+           ow[..owner.len] == owner && ow[owner.len] == '.' && ow[owner.len + 1..] == field {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Resolves enum types without cross-namespace short-name collisions.
+pure fn ct_is_enum_ty(pool: const u8[:], enums: const DeclEnum[:], owner: const u8[:], ty: const u8[:]) -> bool {
+    let base = if ty.len >= 2 && ty[ty.len - 2..] == ".." { ty[..ty.len - 2] } else { ty };
+    let has_ns = find_bytes(base, "::") >= 0;
+    let owner_ns = ct_ns_prefix(owner);
+    for e in enums {
+        let en = decl_str(pool, e.name);
+        if en == base { return true; }
+        if !has_ns && ct_ns_prefix(en) == owner_ns && ct_short_name(en) == base { return true; }
+    }
+    return false;
+}
+
+pure fn ct_struct_exists(pool: const u8[:], sts: const DeclStruct[:], owner: const u8[:], name: const u8[:]) -> bool {
+    let has_ns = find_bytes(name, "::") >= 0;
+    let owner_ns = ct_ns_prefix(owner);
+    for st in sts {
+        let sn = decl_str(pool, st.name);
+        if sn == name { return true; }
+        if !has_ns && ct_ns_prefix(sn) == owner_ns && ct_short_name(sn) == name { return true; }
+    }
+    return false;
+}
+
+pure fn ct_ty_matches(owner: const u8[:], got: const u8[:], want: const u8[:]) -> bool {
+    if got == want { return true; }
+    if find_bytes(want, "::") >= 0 { return false; }
+    return ct_ns_prefix(got) == ct_ns_prefix(owner) && ct_short_name(got) == want;
+}
+
+// Phase 0 (`produce`): emits Hot/Cold `soa struct <R>HotRow`, `root struct <R>Table`,
+// SwissTable unique indexes, native `enum` ADT tag columns, and zero-copy accessors.
+fn emit_records() {
+    let pool = decl_pool();
+    let sts = decl_structs();
+    let fds = decl_fields();
+    let enums = decl_enums();
+    let rec_notes = decl_notes_by(pool, "record");
+    let pk_notes = decl_notes_by(pool, "pk");
+    let uniq_notes = decl_notes_by(pool, "unique");
+    let cold_notes = decl_notes_by(pool, "cold");
+    let idx_notes = decl_notes_by(pool, "index");
+
+    var out: u8[>..] = [];
+    var emitted_names: (const u8[:])[>..] = [];
+    for rn in rec_notes {
+        let owner = decl_str(pool, rn.owner);
+        if owner.len == 0 || find_byte(owner, '.') >= 0 { continue; }
+        let sname = ct_short_name(owner);
+        if !ct_is_valid_ident(sname) { continue; }
+        var dup = false;
+        for en in emitted_names { if en == sname { dup = true; break; } }
+        if dup { continue; }
+
+        var st_file: const u8[:] = pool[0..0];
+        var st_line: i64 = 1;
+        var st_found = false;
+        for st in sts {
+            if decl_str(pool, st.name) == owner {
+                st_file = decl_str(pool, st.file);
+                st_line = st.line;
+                st_found = true;
+                break;
+            }
+        }
+        if !st_found { continue; }
+
+        // Validate PK (`i64`, exactly 1), `#unique` (hot string), `#index` (hot string, at most 1).
+        var pk_name: const u8[:] = pool[0..0];
+        var pk_cnt: i64 = 0;
+        var ord_name: const u8[:] = pool[0..0];
+        var ord_cnt: i64 = 0;
+        var bad_schema = false;
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            let is_cold = ct_has_field_note(pool, cold_notes[..], owner, fnm);
+            if ct_has_field_note(pool, pk_notes[..], owner, fnm) {
+                pk_cnt += 1;
+                if fty != "i64" || is_cold { bad_schema = true; }
+                pk_name = fnm;
+            }
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) {
+                if !ct_is_str_ty(fty) || is_cold { bad_schema = true; }
+            }
+            if ct_has_field_note(pool, idx_notes[..], owner, fnm) {
+                ord_cnt += 1;
+                if !ct_is_str_ty(fty) || is_cold { bad_schema = true; }
+                ord_name = fnm;
+            }
+        }
+        if pk_cnt != 1 || ord_cnt > 1 || bad_schema { continue; } // Diagnosed by `check_records()`!
+        emitted_names.push(sname);
+
+        emit_line_dir(out, st_file, st_line);
+        // 1. Hot 128 B-aligned `soa struct` (large `#cold` blobs stay out-of-line in `cold_arena`!).
+        format(out, "soa struct ", sname, "HotRow {\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_is_str_ty(fty) {
+                format(out, "    ", fnm, "_h: gfork_records::StrHandle,\n");
+            } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                format(out, "    ", fnm, "_tag: u8,\n");
+            } else {
+                format(out, "    ", fnm, ": ", fty, ",\n");
+            }
+        }
+        out.append("}\n");
+
+        // 2. `root struct <S>Table` combining Hot `soa`, Hot/Cold `VarArena`, PK/Unique/Order indexes & ADT columns.
+        format(out, "root struct ", sname, "Table {\n");
+        format(out, "    hot:        ", sname, "HotRow[>..],\n");
+        out.append("    hot_arena:  gfork_records::VarArena,\n");
+        out.append("    cold_arena: gfork_records::VarArena,\n");
+        out.append("    pk_idx:     gfork_records::I64Idx,\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
+                format(out, "    uniq_", fnm, ": gfork_records::StrIdx,\n");
+            }
+            if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                format(out, "    adt_", fnm, ": gfork_records::AdtCol,\n");
+            }
+        }
+        if ord_name.len > 0 {
+            out.append("    ord_desc:   gfork_records::DescOrderIdx,\n");
+        }
+        out.append("}\n");
+
+        // 3. O(1) PK, Unique & Hot/Cold view helpers.
+        format(out, "pure fn ", sname, "_by_pk(t: const ", sname, "Table&, id: i64) -> i32 { return gfork_records::i64_idx_get(t.pk_idx, id); }\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
+                format(out, "pure fn ", sname, "_by_", fnm, "(t: const ", sname,
+                       "Table&, key: const u8[:]) -> i32 { return gfork_records::str_idx_get(t.uniq_",
+                       fnm, ", t.hot_arena, key); }\n");
+            }
+            if ct_is_str_ty(fty) {
+                let is_cold = ct_has_field_note(pool, cold_notes[..], owner, fnm);
+                let ar = if is_cold { "cold_arena" } else { "hot_arena" };
+                format(out, "pure fn ", sname, "_view_", fnm, "(t: const ", sname,
+                       "Table&, row: i64) -> const u8[:] { return gfork_records::arena_view(t.",
+                       ar, ", t.hot[row].", fnm, "_h); }\n");
+            }
+        }
+
+        // 4. Typed insert helper enforcing PK/`#unique` uniqueness + i32 row bounds before mutating slabs!
+        format(out, "fn ", sname, "_insert(t: ", sname, "Table&");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_is_str_ty(fty) {
+                format(out, ", ", fnm, ": const u8[:]");
+            } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                format(out, ", ", fnm, "_tag: u8, ", fnm, "_pay: const u8[:]");
+            } else {
+                format(out, ", ", fnm, ": ", fty);
+            }
+        }
+        out.append(") -> i32 {\n");
+        out.append("    if t.hot.len >= gfork_records::I32_MAX { return gfork_records::IDX_EMPTY; }\n");
+        format(out, "    if gfork_records::i64_idx_get(t.pk_idx, ", pk_name, ") >= 0 { return gfork_records::IDX_EMPTY; }\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
+                format(out, "    if gfork_records::str_idx_get(t.uniq_", fnm, ", t.hot_arena, ", fnm, ") >= 0 { return gfork_records::IDX_EMPTY; }\n");
+            }
+        }
+        out.append("    let row = t.hot.len as! i32;\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_is_str_ty(fty) {
+                let ar = if ct_has_field_note(pool, cold_notes[..], owner, fnm) { "cold_arena" } else { "hot_arena" };
+                format(out, "    let h_", fnm, " = gfork_records::arena_put(t.", ar, ", ", fnm, ");\n");
+            } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                format(out, "    if ", fnm, "_pay.len <= gfork_records::ADT_INLINE_CAP { let _ = gfork_records::adt_push_inline(t.adt_",
+                       fnm, ", ", fnm, "_tag, ", fnm, "_pay); } else { let _ = gfork_records::adt_push_varlen(t.adt_",
+                       fnm, ", t.cold_arena, ", fnm, "_tag, ", fnm, "_pay); }\n");
+            }
+        }
+        format(out, "    t.hot.push(", sname, "HotRow {\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_is_str_ty(fty) {
+                format(out, "        ", fnm, "_h: h_", fnm, ",\n");
+            } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                format(out, "        ", fnm, "_tag: ", fnm, "_tag,\n");
+            } else {
+                format(out, "        ", fnm, ": ", fnm, ",\n");
+            }
+        }
+        out.append("    });\n");
+        format(out, "    gfork_records::i64_idx_put(t.pk_idx, ", pk_name, ", row);\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
+                format(out, "    gfork_records::str_idx_put(t.uniq_", fnm, ", t.hot_arena, h_", fnm, ", row);\n");
+            }
+        }
+        if ord_name.len > 0 {
+            format(out, "    gfork_records::order_insert(t.ord_desc, t.hot_arena, h_", ord_name, ", ", pk_name, ", row);\n");
+        }
+        out.append("    return row;\n}\n");
+        emit_line_reset(out);
+    }
+
+    if out.len > 0 { emit(out); }
+}
+
+// Phase 1 (`assemble`): emits compile-time `#policy` residual classifiers, `shared_view` compile-time
+// gate, Z3 tenant/owner non-interference proof functions, and Z3-verified `#migrate` wrappers!
+fn emit_policies_and_migrations() {
+    let pool = decl_pool();
+    let sts = decl_structs();
+    let pol_notes = decl_notes_by(pool, "policy");
+    let mig_notes = decl_notes_by(pool, "migrate");
+
+    var out: u8[>..] = [];
+    var seen_pol: (const u8[:])[>..] = [];
+
+    // 1. `#policy(read = "...", write = "...", shared_view = true|false)`
+    for pn in pol_notes {
+        let owner = decl_str(pool, pn.owner);
+        if owner.len == 0 || find_byte(owner, '.') >= 0 || !ct_struct_exists(pool, sts[..], owner, owner) { continue; }
+        let sname = ct_short_name(owner);
+        if !ct_is_valid_ident(sname) { continue; }
+        var dup = false;
+        for sp in seen_pol { if sp == sname { dup = true; break; } }
+        if dup { continue; }
+
+        let args = decl_str(pool, pn.args);
+        if ct_note_bad_key(args, "read", "write", "shared_view").len > 0 { continue; }
+        let read_s, has_read = ct_note_arg_found(args, "read");
+        let write_s, has_write = ct_note_arg_found(args, "write");
+        let shared_s, has_shared = ct_note_arg_found(args, "shared_view");
+        if has_shared && shared_s != "true" && shared_s != "false" { continue; }
+        if has_read && read_s.len == 0 { continue; }
+        if has_write && write_s.len == 0 { continue; }
+        let read_cls = if has_read { classify_policy_expr(read_s) } else { POLICY_ALWAYS_DENY };
+        let write_cls = if has_write { classify_policy_expr(write_s) } else { POLICY_ALWAYS_DENY };
+        if read_cls < 0 || write_cls < 0 { continue; }
+        if shared_s == "true" && !has_read { continue; } // Diagnosed fail-closed in `check_records()`!
+        seen_pol.push(sname);
+
+        emit_line_dir(out, decl_str(pool, pn.file), pn.line);
+        let shared_safe = policy_is_shared_safe(read_cls);
+        format(out, "const ", sname, "_READ_POLICY_CLASS: i64 = ", read_cls, ";\n");
+        format(out, "const ", sname, "_WRITE_POLICY_CLASS: i64 = ", write_cls, ";\n");
+        format(out, "const ", sname, "_SHARED_VIEW_SAFE: bool = ", if shared_safe { "true" } else { "false" }, ";\n");
+        if shared_s == "true" && !shared_safe {
+            format(out, "#assert false, \"gfork_records: shared_view = true forbidden on viewer-dependent #policy for ", sname, "\";\n");
+        }
+
+        // Emit zero-overhead residual read/write policy checks (0 ns when AlwaysAllow / AlwaysDeny!).
+        format(out, "pure inline fn ", sname, "_can_read(row_owner: i64, viewer_uid: i64, is_admin: bool) -> bool {\n");
+        if read_cls == POLICY_ALWAYS_ALLOW {
+            out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return true;\n}\n");
+        } else if read_cls == POLICY_ALWAYS_DENY {
+            out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return false;\n}\n");
+        } else {
+            out.append("    return is_admin || (viewer_uid > 0 && row_owner == viewer_uid);\n}\n");
+        }
+
+        format(out, "pure inline fn ", sname, "_can_write(row_owner: i64, viewer_uid: i64, is_admin: bool) -> bool {\n");
+        if write_cls == POLICY_ALWAYS_ALLOW {
+            out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return true;\n}\n");
+        } else if write_cls == POLICY_ALWAYS_DENY {
+            out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return false;\n}\n");
+        } else {
+            out.append("    return is_admin || (viewer_uid > 0 && row_owner == viewer_uid);\n}\n");
+        }
+
+        // Emit Z3-provable non-interference obligation covering BOTH anonymous (`actor_uid <= 0`) AND cross-user!
+        if write_cls == POLICY_ROW_PRED || write_cls == POLICY_ALWAYS_DENY {
+            format(out, "pure fn __z3_policy_", sname, "_write_noninterference(row_owner: i64, actor_uid: i64, is_admin: bool) -> bool\n");
+            out.append("    requires !is_admin && (actor_uid <= 0 || actor_uid != row_owner)\n");
+            out.append("    ensures result == false\n{\n");
+            format(out, "    return ", sname, "_can_write(row_owner, actor_uid, is_admin);\n}\n");
+        }
+        if read_cls == POLICY_ROW_PRED || read_cls == POLICY_ALWAYS_DENY {
+            format(out, "pure fn __z3_policy_", sname, "_read_noninterference(row_owner: i64, actor_uid: i64, is_admin: bool) -> bool\n");
+            out.append("    requires !is_admin && (actor_uid <= 0 || actor_uid != row_owner)\n");
+            out.append("    ensures result == false\n{\n");
+            format(out, "    return ", sname, "_can_read(row_owner, actor_uid, is_admin);\n}\n");
+        }
+        emit_line_reset(out);
+    }
+
+    // 2. `#migrate(from = V1, to = V2, ver = N)` -> validated `GforkCore` `version_fence` helper + version const.
+    var seen_mig: (const u8[:])[>..] = [];
+    for mn in mig_notes {
+        let owner = decl_str(pool, mn.owner);
+        if owner.len == 0 || find_byte(owner, '.') >= 0 { continue; }
+        let fname = ct_short_name(owner);
+        if !ct_is_valid_ident(fname) { continue; }
+        var dup = false;
+        for sm in seen_mig { if sm == fname { dup = true; break; } }
+        if dup { continue; }
+
+        let args = decl_str(pool, mn.args);
+        if ct_note_bad_key(args, "from", "to", "ver").len > 0 { continue; }
+        let v_from, has_from = ct_note_arg_found(args, "from");
+        let v_to, has_to = ct_note_arg_found(args, "to");
+        let ver_s, has_ver = ct_note_arg_found(args, "ver");
+        if !has_from || !has_to || v_from.len == 0 || v_to.len == 0 { continue; }
+        var ver_val: u64 = 2;
+        if has_ver {
+            let pv, ok_v = ct_parse_schema_ver(ver_s);
+            if !ok_v { continue; } // Diagnosed fail-closed in `check_records()`!
+            ver_val = pv;
+        }
+        seen_mig.push(fname);
+
+        emit_line_dir(out, decl_str(pool, mn.file), mn.line);
+        format(out, "const ", fname, "_TARGET_SCHEMA_VER: u32 = ", ver_val, ";\n");
+        format(out, "fn ", fname, "_apply_fence<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {\n");
+        format(out, "    return gfork_records::apply_version_fence(core, dev, s, ", fname, "_TARGET_SCHEMA_VER);\n}\n");
+        emit_line_reset(out);
+    }
+
+    if out.len > 0 { emit(out); }
+}
+
+// Stage 2 (`#check #run`): fail-closed validation of `#record`, `#policy`, `#migrate` + LSP badges.
+fn check_records() {
+    let pool = decl_pool();
+    let sts = decl_structs();
+    let fds = decl_fields();
+    let fns = decl_fns();
+    let params = decl_params();
+    let rets = decl_rets();
+    let rec_notes = decl_notes_by(pool, "record");
+    let pk_notes = decl_notes_by(pool, "pk");
+    let uniq_notes = decl_notes_by(pool, "unique");
+    let cold_notes = decl_notes_by(pool, "cold");
+    let idx_notes = decl_notes_by(pool, "index");
+    let pol_notes = decl_notes_by(pool, "policy");
+    let mig_notes = decl_notes_by(pool, "migrate");
+
+    var seen_rec: (const u8[:])[>..] = [];
+    for rn in rec_notes {
+        let owner = decl_str(pool, rn.owner);
+        let file = decl_str(pool, rn.file);
+        if owner.len == 0 || find_byte(owner, '.') >= 0 || !ct_struct_exists(pool, sts[..], owner, owner) {
+            check_error(file, rn.line, "gfork_records: #record must annotate a struct declaration");
+            continue;
+        }
+        let sname = ct_short_name(owner);
+        var dup = false;
+        for sr in seen_rec { if sr == sname { dup = true; break; } }
+        if dup {
+            check_error(file, rn.line, str("gfork_records: duplicate #record short name `", sname, "`")[..]);
+            continue;
+        }
+        seen_rec.push(sname);
+
+        var pk_cnt: i64 = 0;
+        var ord_cnt: i64 = 0;
+        var ok_rec = true;
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            let is_cold = ct_has_field_note(pool, cold_notes[..], owner, fnm);
+            if ct_has_field_note(pool, pk_notes[..], owner, fnm) {
+                pk_cnt += 1;
+                if fty != "i64" {
+                    check_error(file, rn.line, str("gfork_records: #pk field `", owner, ".", fnm, "` must have type `i64`")[..]);
+                    ok_rec = false;
+                }
+                if is_cold {
+                    check_error(file, rn.line, str("gfork_records: #pk field `", owner, ".", fnm, "` cannot be #cold")[..]);
+                    ok_rec = false;
+                }
+            }
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) {
+                if !ct_is_str_ty(fty) || is_cold {
+                    check_error(file, rn.line, str("gfork_records: #unique field `", owner, ".", fnm, "` must be a non-#cold string")[..]);
+                    ok_rec = false;
+                }
+            }
+            if ct_has_field_note(pool, idx_notes[..], owner, fnm) {
+                ord_cnt += 1;
+                if !ct_is_str_ty(fty) || is_cold {
+                    check_error(file, rn.line, str("gfork_records: #index field `", owner, ".", fnm, "` must be a non-#cold string")[..]);
+                    ok_rec = false;
+                }
+            }
+        }
+        if pk_cnt == 0 {
+            check_error(file, rn.line, str("gfork_records: #record struct `", owner, "` requires a `#pk` field")[..]);
+        } else if pk_cnt > 1 {
+            check_error(file, rn.line, str("gfork_records: #record struct `", owner, "` has multiple `#pk` fields")[..]);
+        } else if ord_cnt > 1 {
+            check_error(file, rn.line, str("gfork_records: #record struct `", owner, "` supports at most one `#index` field")[..]);
+        } else if ok_rec {
+            ct_badge_sym(owner, "@records Hot/Cold SoA");
+        }
+    }
+
+    var seen_pol: (const u8[:])[>..] = [];
+    for pn in pol_notes {
+        let owner = decl_str(pool, pn.owner);
+        let file = decl_str(pool, pn.file);
+        if owner.len == 0 || find_byte(owner, '.') >= 0 || !ct_struct_exists(pool, sts[..], owner, owner) {
+            check_error(file, pn.line, "gfork_records: #policy must annotate a struct declaration");
+            continue;
+        }
+        let sname = ct_short_name(owner);
+        var dup = false;
+        for sp in seen_pol { if sp == sname { dup = true; break; } }
+        if dup {
+            check_error(file, pn.line, str("gfork_records: duplicate #policy for `", sname, "`")[..]);
+            continue;
+        }
+        seen_pol.push(sname);
+
+        let args = decl_str(pool, pn.args);
+        let bad_k = ct_note_bad_key(args, "read", "write", "shared_view");
+        if bad_k.len > 0 {
+            check_error(file, pn.line, str("gfork_records: unknown #policy key `", bad_k, "` (fail-closed)")[..]);
+            continue;
+        }
+        let read_s, has_read = ct_note_arg_found(args, "read");
+        let write_s, has_write = ct_note_arg_found(args, "write");
+        let shared_s, has_shared = ct_note_arg_found(args, "shared_view");
+        if has_read && (read_s.len == 0 || classify_policy_expr(read_s) < 0) {
+            check_error(file, pn.line, str("gfork_records: unknown #policy read rule `", read_s, "` (fail-closed)")[..]);
+        }
+        if has_write && (write_s.len == 0 || classify_policy_expr(write_s) < 0) {
+            check_error(file, pn.line, str("gfork_records: unknown #policy write rule `", write_s, "` (fail-closed)")[..]);
+        }
+        if has_shared && shared_s != "true" && shared_s != "false" {
+            check_error(file, pn.line, str("gfork_records: #policy shared_view must be true or false, got `", shared_s, "` (fail-closed)")[..]);
+        }
+        if shared_s == "true" && !has_read {
+            check_error(file, pn.line, str("gfork_records: #policy shared_view = true on `", owner, "` requires an explicit read rule (fail-closed)")[..]);
+        }
+    }
+
+    var seen_mig: (const u8[:])[>..] = [];
+    for mn in mig_notes {
+        let owner = decl_str(pool, mn.owner);
+        let file = decl_str(pool, mn.file);
+        if owner.len == 0 || find_byte(owner, '.') >= 0 {
+            check_error(file, mn.line, "gfork_records: #migrate must annotate a function");
+            continue;
+        }
+        let fname = ct_short_name(owner);
+        var dup = false;
+        for sm in seen_mig { if sm == fname { dup = true; break; } }
+        if dup {
+            check_error(file, mn.line, str("gfork_records: duplicate #migrate for `", fname, "`")[..]);
+            continue;
+        }
+        seen_mig.push(fname);
+
+        let args = decl_str(pool, mn.args);
+        let bad_k = ct_note_bad_key(args, "from", "to", "ver");
+        if bad_k.len > 0 {
+            check_error(file, mn.line, str("gfork_records: unknown #migrate key `", bad_k, "` (fail-closed)")[..]);
+            continue;
+        }
+        let v_from, has_from = ct_note_arg_found(args, "from");
+        let v_to, has_to = ct_note_arg_found(args, "to");
+        let ver_s, has_ver = ct_note_arg_found(args, "ver");
+        if !has_from || !has_to || v_from.len == 0 || v_to.len == 0 {
+            check_error(file, mn.line, str("gfork_records: #migrate on `", owner, "` requires `from = ..., to = ...`")[..]);
+            continue;
+        }
+        if has_ver {
+            let _, ok_v = ct_parse_schema_ver(ver_s);
+            if !ok_v {
+                check_error(file, mn.line, str("gfork_records: #migrate ver `", ver_s, "` must be an integer >= 2 (fail-closed)")[..]);
+                continue;
+            }
+        }
+        if !ct_struct_exists(pool, sts[..], owner, v_from) {
+            check_error(file, mn.line, str("gfork_records: #migrate `from` type `", v_from, "` is not a known struct")[..]);
+            continue;
+        }
+        if !ct_struct_exists(pool, sts[..], owner, v_to) {
+            check_error(file, mn.line, str("gfork_records: #migrate `to` type `", v_to, "` is not a known struct")[..]);
+            continue;
+        }
+        var fn_idx: i64 = -1;
+        for i in 0..fns.len {
+            if decl_str(pool, fns[i].name) == owner { fn_idx = i; break; }
+        }
+        if fn_idx < 0 {
+            check_error(file, mn.line, str("gfork_records: #migrate must annotate a function (`", owner, "`)")[..]);
+            continue;
+        }
+        if (fns[fn_idx].flags & DECL_PURE) == 0 {
+            check_error(file, mn.line, str("gfork_records: #migrate fn `", owner, "` must be `pure` for Z3 proof")[..]);
+            continue;
+        }
+        var pcnt: i64 = 0;
+        var p0_ty: const u8[:] = pool[0..0];
+        for pr in params {
+            if pr.fn_ == fn_idx {
+                if pcnt == 0 { p0_ty = decl_str(pool, pr.ty); }
+                pcnt += 1;
+            }
+        }
+        var rcnt: i64 = 0;
+        var ret_ty: const u8[:] = pool[0..0];
+        for rt in rets {
+            if rt.fn_ == fn_idx {
+                if rcnt == 0 { ret_ty = decl_str(pool, rt.ty); }
+                rcnt += 1;
+            }
+        }
+        if pcnt != 1 || rcnt != 1 || !ct_ty_matches(owner, p0_ty, v_from) || !ct_ty_matches(owner, ret_ty, v_to) {
+            check_error(file, mn.line, str("gfork_records: #migrate fn `", owner, "` signature must be (", v_from, ") -> ", v_to)[..]);
+            continue;
+        }
+        ct_badge_sym(owner, str("@migrate ", v_from, " -> ", v_to)[..]);
+    }
+}

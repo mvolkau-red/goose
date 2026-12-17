@@ -4,7 +4,7 @@
 // error: type expected, found '{'
 // error: expected identifier in struct body, found 'fn'
 // error: expected ')' in function declaration, found 'i64'
-// error: expected ';' in variable declaration, found '}'
+// error: expected ';' in variable declaration, found 'let'
 // A declaration with an error past its name stands with what was parsed
 // before the error (docs/design/language_server.md §5 D): a struct or an
 // enum skips to the `}` closing its body, braces balanced, or to a
@@ -18,5 +18,5 @@ struct Q { a: i64,
 fn h() -> i64 { 1 }
 extern fn ext(a: i64, b: i64 i64;
 fn main() {
-    let p = P { x: 1 }
+    let p = P { x: 1 } let q = p;
 }

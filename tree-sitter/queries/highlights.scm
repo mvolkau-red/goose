@@ -68,6 +68,9 @@
 
 (function_modifier) @keyword.modifier
 "root" @keyword.modifier
+"soa" @keyword.modifier
+(field_declaration "sealed" @keyword.modifier)
+(for_expression "simd" @keyword.modifier)
 (extern_block "extern" @keyword.modifier)
 
 ; The queries of a const if condition, keywords there only.
@@ -95,12 +98,21 @@
   "types"
   "in"
   "upto"
+  "requires"
+  "ensures"
+  "invariant"
+  "insert"
+  "run"
 ] @keyword
+
+; `#run`, `#insert #run`, `#import`: the compile-time programs' directives.
+"#" @keyword.directive
 
 "as" @keyword.operator
 
 [
   "import"
+  "import_file"
   "from"
 ] @keyword.import
 
@@ -122,6 +134,7 @@
 [
   "while"
   "for"
+  "par for"
   "loop"
   "break"
   (continue_expression)
@@ -147,7 +160,7 @@
   "++" "--"
   "->" "=>"
   ".."
-  "?"
+  "?" "??"
 ] @operator
 
 [

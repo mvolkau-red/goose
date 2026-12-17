@@ -171,7 +171,7 @@ fn check_adversary() {
 fn check_bad_comparators() {
     var r = rng { 4242 };
     var ok = true;
-    for n in [5, 21, 64, 300, 5000] {
+    for n in [5, 21, 64, 300, 5000, 70000] {
         let xs = shape(1, n, r);
         let want = reference(xs);
         var a = copy(xs);
@@ -262,6 +262,61 @@ fn check_references() {
     print("references: ", ok, " ", pool.len, " ", k == views.len);
 }
 
+// Property test over random sizes up to 100000, so that stable_sort's
+// partitions run through a scratch smaller than the range, and keys from
+// two values to the whole i64 range, in four orders. Each result is a
+// permutation (every position seen once), in order, and for stable_sort
+// equal keys keep their input order.
+struct Pair { key: i64, pos: i64 }
+
+fn property_keys(n: i64, span: i64, order: i64, r: rng&) -> i64[>..] {
+    var ks: i64[>..] = [];
+    for i in n { ks.push(r.rand_int(span)); }
+    if order == 1 { sort(ks); }                 // ascending
+    if order == 2 { sort(ks); reverse(ks); }     // descending, with ties
+    if order == 3 {                              // ascending, with a tenth of it shuffled
+        sort(ks);
+        for k in n / 10 { swap_at(ks, r.rand_int(n), r.rand_int(n)); }
+    }
+    return ks;
+}
+
+fn check_property() {
+    var r = rng { 2024 };
+    var bad = 0;
+    var runs = 0;
+    var spans = [2, 16, 1000, 1000000, 1 << 62];
+    for trial in 60 {
+        // Sizes spread over the scales: 0 .. 100000, about as many small as large.
+        var n = r.rand_int(1 << (r.rand_int(17) + 1)) % 100001;
+        if trial == 0 { n = 0; }
+        if trial == 1 { n = 100000; }
+        let span = spans[trial % 5];
+        let order = (trial / 5) % 4;
+        let ks = property_keys(n, span, order, r);
+        var ps: Pair[>..] = [];
+        for k, i in ks { ps.push(Pair { k, i }); }
+        stable_sort(ps) { a, b => a.key < b.key };
+        var seen: bool[>..] = [];
+        seen.resize(n, false);
+        var ok = true;
+        for p, i in ps {
+            if seen[p.pos] || ks[p.pos] != p.key { ok = false; }
+            seen[p.pos] = true;
+            if i > 0 && (ps[i - 1].key > p.key || (ps[i - 1].key == p.key && ps[i - 1].pos > p.pos)) { ok = false; }
+        }
+        // sort, unstable: the keys in order, and the same multiset.
+        var u = copy(ks);
+        sort(u);
+        var st = copy(ks);
+        stable_sort(st);
+        for i in n { if u[i] != ps[i].key || st[i] != ps[i].key { ok = false; } }
+        if !ok { bad += 1; print("property wrong: size ", n, " span ", span, " order ", order); }
+        runs += 1;
+    }
+    print("property: ", runs, " runs, ", bad, " wrong");
+}
+
 fn main() {
     check_unstable();
     check_stable();
@@ -270,4 +325,5 @@ fn main() {
     check_bad_comparators();
     check_kinds();
     check_references();
+    check_property();
 }
